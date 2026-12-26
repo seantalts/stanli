@@ -88,14 +88,6 @@ void accum_vec(const VecD& grad, double* dst) {
   for (int64_t i = 0; i < k; ++i) dst[i] += grad[i];
 }
 
-void check_finite_mat(const char* fn, const char* arg, const MatD& m) {
-  for (int64_t j = 0; j < m.cols(); ++j)
-    for (int64_t i = 0; i < m.rows(); ++i)
-      if (!std::isfinite(m(i, j)))
-        stanli::checks::throw_domain_error(fn, arg, m(i, j),
-                                           "is not finite, found ");
-}
-
 void check_finite_vec(const char* fn, const char* arg, const VecD& v) {
   for (int64_t i = 0; i < v.size(); ++i)
     if (!std::isfinite(v[i]))
@@ -112,24 +104,6 @@ Eigen::LLT<MatD> factor_spd(const char* fn, const char* arg, const MatD& A) {
     stanli::checks::throw_domain_error(fn, "Matrix",
                                        " is not positive definite", arg);
   return llt;
-}
-
-void check_lower_nonsingular(const char* fn, const char* arg, const MatD& L,
-                             bool require_positive_diag) {
-  const int64_t k = L.rows();
-  for (int64_t j = 0; j < k; ++j) {
-    for (int64_t i = j; i < k; ++i) {
-      if (!std::isfinite(L(i, j)))
-        stanli::checks::throw_domain_error(fn, arg, L(i, j),
-                                           "is not finite, found ");
-    }
-    const double d = L(j, j);
-    if (require_positive_diag ? !(d > 0.0) : (d == 0.0))
-      stanli::checks::throw_domain_error(
-          fn, arg, d,
-          require_positive_diag ? "diagonal must be positive, found "
-                                : "matrix is singular, diagonal is ");
-  }
 }
 
 // 1. OP_BOUNDED_CHOLESKY: in=(M[max_n*max_n], k[1]), idata={max_n} -> L
@@ -177,8 +151,6 @@ void btri_fwd(KernelCtx& ctx) {
   MatD L, B;
   pack_lower(ctx.in[0].data, max_n, k, L);
   pack_rect(ctx.in[1].data, max_n, k, m, B);
-  check_lower_nonsingular(fn, "A", L, false);
-  check_finite_mat(fn, "B", B);
   L.triangularView<Eigen::Lower>().solveInPlace(B);
   scatter_rect_zero(B, ctx.out.data, max_n, max_m);
 }
@@ -208,15 +180,19 @@ void bspd_fwd(KernelCtx& ctx) {
   const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
   const int64_t k = checked_dim(fn, "k", ctx.in[2], max_n);
   const int64_t m = checked_dim(fn, "m", ctx.in[3], max_m);
-  if (k == 0 || m == 0) {
+  if (k == 0) {
     std::fill_n(ctx.out.data, max_n * max_m, 0.0);
     return;
   }
-  MatD A, B;
+  MatD A;
   pack_rect(ctx.in[0].data, max_n, k, k, A);
-  pack_rect(ctx.in[1].data, max_n, k, m, B);
   const Eigen::LLT<MatD> llt = factor_spd(fn, "A", A);
-  check_finite_mat(fn, "B", B);
+  if (m == 0) {
+    std::fill_n(ctx.out.data, max_n * max_m, 0.0);
+    return;
+  }
+  MatD B;
+  pack_rect(ctx.in[1].data, max_n, k, m, B);
   llt.solveInPlace(B);
   scatter_rect_zero(B, ctx.out.data, max_n, max_m);
 }
@@ -252,7 +228,16 @@ void binv_spd_fwd(KernelCtx& ctx) {
   }
   MatD A;
   pack_rect(ctx.in[0].data, max_n, k, k, A);
-  const Eigen::LLT<MatD> llt = factor_spd(fn, "m", A);
+  stanli::checks::check_symmetric(fn, "m", A);
+  stanli::checks::check_not_nan(fn, "m", A);
+  // Symmetrize before factoring so forward matches inverse_spd and
+  // binv_spd_bwd when off-diagonal entries differ within check_symmetric tol.
+  const MatD sym = 0.5 * A + 0.5 * A.transpose();
+  Eigen::LLT<MatD> llt(sym);
+  if (llt.info() != Eigen::Success ||
+      !(llt.matrixL().toDenseMatrix().diagonal().array() > 0.0).all())
+    stanli::checks::throw_domain_error(fn, "Matrix",
+                                       " is not positive definite", "m");
   MatD Inv = MatD::Identity(k, k);
   llt.solveInPlace(Inv);
   scatter_rect_zero(Inv, ctx.out.data, max_n, max_n);
@@ -283,9 +268,19 @@ void blogdet_spd_fwd(KernelCtx& ctx) {
   }
   MatD A;
   pack_rect(ctx.in[0].data, max_n, k, k, A);
-  const Eigen::LLT<MatD> llt = factor_spd(fn, "m", A);
-  ctx.out.data[0] =
-      2.0 * llt.matrixL().toDenseMatrix().diagonal().array().log().sum();
+  stanli::checks::check_symmetric("log_determinant", "M", A);
+  const auto ldlt = A.ldlt();
+  if (ldlt.info() != Eigen::Success) {
+    constexpr double y = 0;
+    stanli::checks::throw_domain_error(fn, "matrix argument", y,
+                                       "failed LDLT factorization");
+  }
+  if (ldlt.isNegative() || (ldlt.vectorD().array() <= 1e-16).any()) {
+    constexpr double y = 0;
+    stanli::checks::throw_domain_error(fn, "matrix argument", y,
+                                       "matrix is negative definite");
+  }
+  ctx.out.data[0] = ldlt.vectorD().array().log().sum();
 }
 
 void blogdet_spd_bwd(KernelCtx& ctx) {
@@ -295,10 +290,10 @@ void blogdet_spd_bwd(KernelCtx& ctx) {
   if (k == 0) return;
   MatD A;
   pack_rect(ctx.in[0].data, max_n, k, k, A);
-  Eigen::LLT<MatD> llt(A);
+  const auto ldlt = A.ldlt();
   MatD Inv = MatD::Identity(k, k);
-  llt.solveInPlace(Inv);
-  accum_rect(ctx.out_adj * Inv, ctx.in_adj[0].data, max_n);
+  ldlt.solveInPlace(Inv);
+  accum_rect(ctx.out_adj * Inv.transpose(), ctx.in_adj[0].data, max_n);
 }
 
 // 6. OP_BOUNDED_DETERMINANT: in=(A, k), idata={max_n} -> scalar
@@ -313,7 +308,6 @@ void bdet_fwd(KernelCtx& ctx) {
   }
   MatD A;
   pack_rect(ctx.in[0].data, max_n, k, k, A);
-  check_finite_mat(fn, "m", A);
   ctx.out.data[0] = A.partialPivLu().determinant();
 }
 
@@ -349,7 +343,6 @@ void bmn_chol_fwd(KernelCtx& ctx) {
   pack_lower(ctx.in[2].data, max_n, k, L);
   stanli::checks::check_not_nan(fn, "y", y);
   check_finite_vec(fn, "mu", mu);
-  check_lower_nonsingular(fn, "L", L, true);
   double lp = mode.propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * k;
   if (mode.propto && (mode.active & 0x7u) == 0u) {
     ctx.out.data[0] = lp;

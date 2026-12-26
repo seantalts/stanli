@@ -716,14 +716,52 @@ void test_errors() {
   at(bad_spd, max_n, 0, 0) = -1.0;
   check_throws("non-SPD leading kxk", kp_chol, pack({bad_spd, {2.0}}));
 
-  // Singular lower-triangular L.
-  auto bad_l = make_lower(max_n, 3, 0.1);
-  at(bad_l, max_n, 1, 1) = 0.0;
-  auto kp_tri = build_kernel_prog(
-      OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW, {max_n * max_n, max_n * 2, 1, 1},
-      {true, true, false, false}, max_n * 2, {(int)max_n, 2});
-  check_throws("singular L", kp_tri,
-               pack({bad_l, make_rect(max_n, 2, 3, 2, 0.2), {3.0}, {2.0}}));
+  // Parity: triangular solve with L=[0] produces non-finite (matches Stan).
+  {
+    auto bad_l = make_lower(max_n, 3, 0.1);
+    at(bad_l, max_n, 1, 1) = 0.0;
+    auto kp_tri = build_kernel_prog(
+        OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW, {max_n * max_n, max_n * 2, 1, 1},
+        {true, true, false, false}, max_n * 2, {(int)max_n, 2});
+    auto r = run_prog(
+        kp_tri, pack({bad_l, make_rect(max_n, 2, 3, 2, 0.2), {3.0}, {2.0}}),
+        make_rect(max_n, 2, 3, 2, 1.0), false, "tri_zero_diag");
+    expect_true("tri zero diag produces non-finite",
+                !std::isfinite(at_c(r.out, max_n, 1, 0)));
+  }
+
+  // Parity: OP_BOUNDED_MDIVIDE_LEFT_SPD validates A even when k > 0 && m == 0.
+  {
+    auto kp_spd = build_kernel_prog(
+        OP_BOUNDED_MDIVIDE_LEFT_SPD, {max_n * max_n, max_n * 2, 1, 1},
+        {true, true, false, false}, max_n * 2, {(int)max_n, 2});
+    check_throws("mdivide_left_spd bad A with m=0", kp_spd,
+                 pack({bad_spd, make_rect(max_n, 2, 0, 0), {2.0}, {0.0}}));
+  }
+
+  // Parity: OP_BOUNDED_LOG_DET_SPD rejects LDLT pivot <= 1e-16.
+  {
+    auto tiny = A;
+    at(tiny, max_n, 0, 0) = 1e-17;
+    auto kp_ld = build_kernel_prog(OP_BOUNDED_LOG_DET_SPD, {max_n * max_n, 1},
+                                   {true, false}, 1, {(int)max_n});
+    check_throws("log_det_spd rejects pivot <= 1e-16", kp_ld,
+                 pack({tiny, {1.0}}));
+  }
+
+  // Parity: OP_BOUNDED_INVERSE_SPD symmetrizes A forward within symmetry tol.
+  {
+    constexpr int64_t mn = 2;
+    std::vector<double> asym{1.0, 0.0, 8e-9, 1.0};
+    auto kp_inv = build_kernel_prog(OP_BOUNDED_INVERSE_SPD, {mn * mn, 1},
+                                    {true, false}, mn * mn, {(int)mn});
+    auto r = run_prog(kp_inv, pack({asym, {2.0}}), {1.0, 0.0, 0.0, 1.0}, false,
+                      "inv_asym");
+    check_close("inv_spd symmetrizes forward (0,1)", at_c(r.out, mn, 0, 1),
+                -4e-9, 1e-14);
+    check_close("inv_spd symmetrizes forward (1,0)", at_c(r.out, mn, 1, 0),
+                -4e-9, 1e-14);
+  }
   // Regression: nonsymmetric upstream adjoint on OP_BOUNDED_INVERSE_SPD at
   // A = I_2 (E_{0,1} = 1) must symmetrize off-diagonal gradients to -0.5.
   {
