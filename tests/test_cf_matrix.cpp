@@ -2283,6 +2283,35 @@ void test_rolled_loop_slice_fast_paths() {
                   }
                   check_close("lse_prod_rolled lp", e.lp, lp, 1e-12);
                 });
+
+  // (5) Fixed-width affine slice log_sum_exp(x[i-1:i]) inside a rolled loop
+  //     must stay on the static 2-element slice (O(1) scratch, never ranged
+  //     OP_LOG_SUM_EXP with O(N) scratch per iteration).
+  const std::string lse_affine_src = R"(
+    data { int<lower=2> N; }
+    parameters { vector[N] x; }
+    model {
+      for (i in 2:N) {
+        target += log_sum_exp(x[i - 1 : i]);
+      }
+    }
+  )";
+  const CompiledModel lse_aff_cm =
+      compile_source("lse_affine_rolled", lse_affine_src, R"({"N": 100})");
+  for (const ir::KernelSite& s : lse_aff_cm.program.program->module->sites) {
+    if (s.opcode == OP_LOG_SUM_EXP) {
+      expect_true("lse_affine_rolled n_in == 1 (static slice)", s.n_in == 1);
+      expect_true("lse_affine_rolled scratch_len <= 2", s.scratch_len <= 2);
+    }
+  }
+  check_u3_eval("lse_affine_rolled eval", lse_affine_src, R"({"N": 4})",
+                {0.2, -0.3, 0.5, 0.1}, [](const Eval& e) {
+                  const std::vector<double> x = {0.2, -0.3, 0.5, 0.1};
+                  double lp = 0.0;
+                  for (int i = 1; i < 4; ++i)
+                    lp += stan::math::log_sum_exp(x[i - 1], x[i]);
+                  check_close("lse_affine_rolled lp", e.lp, lp, 1e-12);
+                });
   ++g_cells_run;
 }
 

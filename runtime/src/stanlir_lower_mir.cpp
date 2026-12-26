@@ -7026,13 +7026,12 @@ std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
   const mir::Expr& arg = e.args[0];
   if (mir::is_unsized(e, mir::UnsizedLeaf::Int)) return std::nullopt;
 
+  if (is_fixed_width_affine_slice_pure(arg)) return std::nullopt;
   // log_sum_exp and prod have dedicated ranged kernels (OP_LOG_SUM_EXP /
   // OP_PROD_VEC) that always stayed rolled inside loops; yielding them here
   // causes outer loops to unroll into large JIT code.
-  if (!is_lse && !is_prod) {
-    if (is_fixed_width_affine_slice_pure(arg)) return std::nullopt;
-    if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
-  }
+  if (!is_lse && !is_prod && rolled_loop_ != nullptr && can_unroll_rolled_)
+    return std::nullopt;
 
   RuntimeRange range;
   bool ad = false;
