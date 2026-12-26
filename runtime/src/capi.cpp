@@ -29,6 +29,7 @@
 #include "copy_doubles.hpp"
 #include "data_document.hpp"
 #include "rapidjson.hpp"
+#include "finite_diff_hessian.hpp"
 #include "service_poll.hpp"
 #include "x87_control.hpp"
 
@@ -2149,44 +2150,9 @@ int stanli_hessian(stanli_model* m, const double* q, double* lp, double* grad,
         for (int64_t i = 0; i < n; ++i) ex.params_data()[i] = x[i];
         return ex.gradient(g);
       };
-      // Central finite differences of direct double gradients: matches
-      // stan::math::internal::finite_diff_hessian_auto's stepsize and
-      // symmetrization without 2n+1 nested reverse-mode var tapes.
       Eigen::VectorXd g(n);
-      const double value = value_and_gradient(q, g.data());
-      // One pair of gradients per coordinate k, with O(n) scratch. Write
-      // T(k, j) = (g+_k[j] - g-_k[j]) / (4 eps_k). Each cell (i, j), i <= j,
-      // is T(j, i) + T(i, j) in that operand order, as in the dense two-pass
-      // form this replaces: row k first keeps T(k, j) for j > k, and the
-      // later row j adds T(j, k) on the left. The bits are therefore those of
-      // the dense form. A rejection or interrupt leaves `hessian` partly
-      // written, which capi.h allows.
-      std::vector<double> x((size_t)n);
-      std::vector<double> gp((size_t)n);
-      std::vector<double> gm((size_t)n);
-      if (n > 0) std::copy_n(q, n, x.data());
-      static const double cbrt_epsilon =
-          std::cbrt(std::numeric_limits<double>::epsilon());
-      for (int64_t k = 0; k < n; ++k) {
-        const double eps = cbrt_epsilon * std::fmax(1.0, std::fabs(q[k]));
-        x[(size_t)k] = q[k] + eps;
-        (void)value_and_gradient(x.data(), gp.data());
-        x[(size_t)k] = q[k] - eps;
-        (void)value_and_gradient(x.data(), gm.data());
-        x[(size_t)k] = q[k];
-        const double d = 4.0 * eps;
-        double* row = hessian + (size_t)k * (size_t)n;
-        for (int64_t i = 0; i < k; ++i) {
-          double& upper = hessian[(size_t)i * (size_t)n + (size_t)k];
-          const double h = (gp[(size_t)i] - gm[(size_t)i]) / d + upper;
-          upper = h;
-          row[i] = h;
-        }
-        const double t = (gp[(size_t)k] - gm[(size_t)k]) / d;
-        row[k] = t + t;
-        for (int64_t j = k + 1; j < n; ++j)
-          row[j] = (gp[(size_t)j] - gm[(size_t)j]) / d;
-      }
+      const double value = stanli::detail::finite_diff_hessian_from_grad(
+          n, q, g.data(), hessian, value_and_gradient);
       *lp = value;
       if (grad != nullptr) std::copy_n(g.data(), n, grad);
       return 0;

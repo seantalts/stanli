@@ -9,6 +9,7 @@
 #include "initialize.hpp"
 #include "pure_executor_model.hpp"
 #include "pure_nuts.hpp"
+#include "service_poll.hpp"
 #include "x87_control.hpp"
 
 #include <stan/callbacks/logger.hpp>
@@ -413,15 +414,10 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
   // Match Stan's timing boundary: initialization and stepsize search are
   // setup, not warmup transitions. In particular, warmup=0 should not report
   // model initialization as warmup time.
-  constexpr auto poll_period = std::chrono::milliseconds(100);
-  auto last_poll = Clock::now() - poll_period;
+  detail::ThrottledPoll poll_throttle(cfg.poll ? &cfg.poll : nullptr);
   const auto stopping = [&]() {
     if (cfg.stop && cfg.stop->load()) return true;
-    if (!cfg.poll) return false;
-    const auto now = Clock::now();
-    if (now - last_poll < poll_period) return false;
-    last_poll = now;
-    if (!cfg.poll()) return false;
+    if (!poll_throttle.stop_requested()) return false;
     if (cfg.stop) cfg.stop->store(true);
     return true;
   };
@@ -573,15 +569,10 @@ std::vector<ChainResult> run_nuts_chains(
   // busy progress stream and a silent one both see it about every period.
   // It runs once before the pool starts as well: a stop that is already
   // pending is then seen by every chain ahead of its first transition.
-  using Clock = std::chrono::steady_clock;
   constexpr auto poll_period = std::chrono::milliseconds(100);
-  auto last_poll = Clock::now() - poll_period;
+  detail::ThrottledPoll poll_throttle(poll ? &poll : nullptr);
   const auto maybe_poll = [&] {
-    if (!poll || stop->load()) return;
-    const auto now = Clock::now();
-    if (now - last_poll < poll_period) return;
-    last_poll = now;
-    if (poll()) stop->store(true);
+    if (!stop->load() && poll_throttle.stop_requested()) stop->store(true);
   };
   maybe_poll();
 
