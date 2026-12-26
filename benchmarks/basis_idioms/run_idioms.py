@@ -41,10 +41,14 @@ _CPPJIT_BLOCK_RE = re.compile(
 _OPCODE_RE = re.compile(r"\(OP_(\w+)\)")
 _SECTION_RE = re.compile(r"\b(graph|runtime|interp|fallback|mixed)\b", re.IGNORECASE)
 _BAILOUT_RE = re.compile(
-    r"(bail(?:out)?|fallback(?!_ops=0\b)|refuse|unsupported|cannot|decline|no_block)",
+    r"(bail(?:out)?|fallback(?!_ops=0\b|=0\b)|refuse|unsupported|cannot|decline|no_block)",
     re.IGNORECASE,
 )
 _FALLBACK_NONZERO_RE = re.compile(r"\bfallback_ops=([1-9]\d*)\b")
+_JIT_FALLBACK_LINE_RE = re.compile(r"^stanli_jit:\s+\S+\s+fallback=([^\s]+)")
+_JIT_STATS_LINE_RE = re.compile(
+    r"^(?:stanli_jit summary:|stanli_jit:\s+\S+\s+compiled\b)"
+)
 _STATS_PREFIX_RE = re.compile(r"^cppjit(?:-(?:blockcount|native|op))?:")
 _ZERO_FALLBACK_STATS_RE = re.compile(r"\bnative_ops=\d+.*\bfallback_ops=0\b")
 _TIMING_RE = re.compile(
@@ -137,10 +141,11 @@ def parse_execution_summary(program_text):
 
 
 def parse_why_output(stderr_text):
-  """Parse STANLI_CPP_JIT_WHY=1 diagnostics into structured categories."""
+  """Parse STANLI_CPP_JIT_WHY=1 and STANLI_JIT_STATS=1 diagnostics."""
   blocks = []
   stats_lines = []
   reasons = []
+  fallback_reasons = []
   for raw in stderr_text.splitlines():
     line = raw.strip()
     if not line:
@@ -162,7 +167,13 @@ def parse_why_output(stderr_text):
           "chunk_scatter": int(m.group(12)),
       })
       continue
-    if _FALLBACK_NONZERO_RE.search(line):
+    jf = _JIT_FALLBACK_LINE_RE.match(line)
+    if jf:
+      fallback_reasons.append(jf.group(1))
+      reasons.append(line)
+    elif _JIT_STATS_LINE_RE.match(line):
+      stats_lines.append(line)
+    elif _FALLBACK_NONZERO_RE.search(line):
       reasons.append(line)
     elif _ZERO_FALLBACK_STATS_RE.search(line) or line.startswith(
         ("cppjit-blockcount:", "cppjit-native:", "cppjit-op:")
@@ -178,6 +189,7 @@ def parse_why_output(stderr_text):
       "fuse_chunk_count": sum(b["fuse_chunk"] for b in blocks),
       "blocks": blocks,
       "stats_lines": stats_lines,
+      "fallback_reasons": fallback_reasons,
       "bailout_reasons": reasons,
   }
 
@@ -190,36 +202,68 @@ def compare_perturbation_pair(pair, base_rec, pert_rec, slowdown_threshold=1.3):
   base_ns = base_rec.get("timing_ns")
   pert_ns = pert_rec.get("timing_ns")
   ratio = (pert_ns / base_ns) if (base_ns and pert_ns and base_ns > 0) else None
-  base_why = base_rec.get("why", {})
-  pert_why = pert_rec.get("why", {})
-  base_exec = base_rec.get("execution", {})
-  pert_exec = pert_rec.get("execution", {})
 
-  base_blocks = base_why.get("block_count", 0)
-  pert_blocks = pert_why.get("block_count", 0)
-  base_commit = base_why.get(
-      "fuse_commit_count",
-      sum(b.get("fuse_commit", 0) for b in base_why.get("blocks", [])),
+  why_available = (
+      "why" in base_rec
+      and "why" in pert_rec
+      and "why_error" not in base_rec
+      and "why_error" not in pert_rec
   )
-  pert_commit = pert_why.get(
-      "fuse_commit_count",
-      sum(b.get("fuse_commit", 0) for b in pert_why.get("blocks", [])),
+  exec_available = (
+      "execution" in base_rec
+      and "execution" in pert_rec
+      and "execution_error" not in base_rec
+      and "execution_error" not in pert_rec
   )
-  base_chunk = base_why.get(
-      "fuse_chunk_count",
-      sum(b.get("fuse_chunk", 0) for b in base_why.get("blocks", [])),
-  )
-  pert_chunk = pert_why.get(
-      "fuse_chunk_count",
-      sum(b.get("fuse_chunk", 0) for b in pert_why.get("blocks", [])),
-  )
-  new_reasons = sorted(set(pert_why.get("bailout_reasons", [])) - set(base_why.get("bailout_reasons", [])))
-  lost_block_fusion = (
-      pert_blocks < base_blocks
-      or pert_commit < base_commit
-      or pert_chunk < base_chunk
-  )
-  opcode_changed = base_exec.get("lp_opcodes") != pert_exec.get("lp_opcodes")
+  diagnostics_incomplete = not (why_available and exec_available)
+
+  new_reasons = []
+  lost_block_fusion = False
+  if why_available:
+    base_why = base_rec["why"]
+    pert_why = pert_rec["why"]
+    base_blocks = base_why.get("block_count", 0)
+    pert_blocks = pert_why.get("block_count", 0)
+    base_commit = base_why.get(
+        "fuse_commit_count",
+        sum(b.get("fuse_commit", 0) for b in base_why.get("blocks", [])),
+    )
+    pert_commit = pert_why.get(
+        "fuse_commit_count",
+        sum(b.get("fuse_commit", 0) for b in pert_why.get("blocks", [])),
+    )
+    base_chunk = base_why.get(
+        "fuse_chunk_count",
+        sum(b.get("fuse_chunk", 0) for b in base_why.get("blocks", [])),
+    )
+    pert_chunk = pert_why.get(
+        "fuse_chunk_count",
+        sum(b.get("fuse_chunk", 0) for b in pert_why.get("blocks", [])),
+    )
+    if "fallback_reasons" in base_why or "fallback_reasons" in pert_why:
+      base_fb = set(base_why.get("fallback_reasons", []))
+      pert_fb = set(pert_why.get("fallback_reasons", []))
+      base_other = {
+          r for r in base_why.get("bailout_reasons", []) if not _JIT_FALLBACK_LINE_RE.match(r)
+      }
+      pert_other = {
+          r for r in pert_why.get("bailout_reasons", []) if not _JIT_FALLBACK_LINE_RE.match(r)
+      }
+      new_reasons = sorted((pert_fb - base_fb) | (pert_other - base_other))
+    else:
+      new_reasons = sorted(
+          set(pert_why.get("bailout_reasons", [])) - set(base_why.get("bailout_reasons", []))
+      )
+    lost_block_fusion = (
+        pert_blocks < base_blocks
+        or pert_commit < base_commit
+        or pert_chunk < base_chunk
+    )
+
+  opcode_changed = False
+  if exec_available:
+    opcode_changed = base_rec["execution"].get("lp_opcodes") != pert_rec["execution"].get("lp_opcodes")
+
   bailout_triggered = bool(new_reasons or lost_block_fusion or opcode_changed)
   slowdown_cliff = ratio is not None and ratio > slowdown_threshold
   base_lp = base_rec.get("lp")
@@ -236,20 +280,18 @@ def compare_perturbation_pair(pair, base_rec, pert_rec, slowdown_threshold=1.3):
       "perturbed_ns": pert_ns,
       "slowdown_ratio": round(ratio, 4) if ratio is not None else None,
       "lp_diff": lp_diff,
+      "diagnostics_incomplete": diagnostics_incomplete,
       "bailout_triggered": bailout_triggered,
       "lost_block_fusion": lost_block_fusion,
       "opcode_changed": opcode_changed,
       "new_reasons": new_reasons,
-      "proposal_candidate": bool(pair_ok and slowdown_cliff and bailout_triggered),
+      "proposal_candidate": bool(pair_ok and not diagnostics_incomplete and slowdown_cliff and bailout_triggered),
   }
-  if "error" in base_rec:
-    report["base_error"] = base_rec["error"]
-  if "error" in pert_rec:
-    report["perturbed_error"] = pert_rec["error"]
-  if "why_error" in base_rec:
-    report["base_why_error"] = base_rec["why_error"]
-  if "why_error" in pert_rec:
-    report["perturbed_why_error"] = pert_rec["why_error"]
+  for field in ("error", "why_error", "execution_error"):
+    if field in base_rec:
+      report[f"base_{field}"] = base_rec[field]
+    if field in pert_rec:
+      report[f"perturbed_{field}"] = pert_rec[field]
   return report
 
 
@@ -301,7 +343,7 @@ def _run_one(entry_id, stan_path, data_path, tmp_dir, args):
   if not args.skip_why and args.bench_bin:
     why = _safe_run_cmd(
         [str(args.bench_bin), str(mir_path), str(data_path), "1"],
-        env={"STANLI_CPP_JIT_WHY": "1"},
+        env={"STANLI_CPP_JIT_WHY": "1", "STANLI_JIT_STATS": "1"},
         timeout=args.timeout,
     )
     record["why"] = parse_why_output(why.stderr)

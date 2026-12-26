@@ -118,6 +118,9 @@ class RunIdiomsTest(unittest.TestCase):
         "cppjit-blockcount: op=12 entries=1 check_fails=0\n"
         "cppjit-native: 12 #1\n"
         "cppjit: fn=log_prob native_ops=10 fallback_ops=0\n"
+        "stanli_jit: log_prob compiled ops=40 code_bytes=512 compile_ms=1.234\n"
+        "stanli_jit summary: compiled=1 fallback=0 jit_runs=2 compile_ms=1.234\n"
+        "stanli_jit: log_prob fallback=below_threshold ops=12\n"
         "cppjit: fn=helper native_ops=4 fallback_ops=2\n"
         "cppjit: bailout on op=19 unsupported dynamic slice\n"
     )
@@ -127,10 +130,12 @@ class RunIdiomsTest(unittest.TestCase):
     self.assertEqual(parsed["fuse_chunk_count"], 1)
     self.assertEqual(parsed["blocks"][0]["fuse_chunk"], 1)
     self.assertEqual(parsed["blocks"][0]["chunk_accs"], 2)
-    self.assertEqual(len(parsed["stats_lines"]), 3)
+    self.assertEqual(len(parsed["stats_lines"]), 5)
+    self.assertEqual(parsed["fallback_reasons"], ["below_threshold"])
     self.assertEqual(
         parsed["bailout_reasons"],
         [
+            "stanli_jit: log_prob fallback=below_threshold ops=12",
             "cppjit: fn=helper native_ops=4 fallback_ops=2",
             "cppjit: bailout on op=19 unsupported dynamic slice",
         ],
@@ -194,7 +199,52 @@ class RunIdiomsTest(unittest.TestCase):
     self.assertEqual(frep["perturbed_status"], "bench_failed")
     self.assertEqual(frep["perturbed_error"], "boom")
     self.assertEqual(frep["perturbed_why_error"], "exit 2")
+    self.assertTrue(frep["diagnostics_incomplete"])
+    self.assertFalse(frep["lost_block_fusion"])
+    self.assertFalse(frep["opcode_changed"])
     self.assertFalse(frep["proposal_candidate"])
+
+    # Probe failure with status=ok must NOT trigger false bailouts or proposal candidates.
+    probe_err_pert = {
+        "status": "ok",
+        "timing_ns": 200.0,
+        "why_error": "timeout after 120s",
+        "execution_error": "manifest failed",
+        "why": {"block_count": 0, "bailout_reasons": []},
+    }
+    prep = run_idioms.compare_perturbation_pair(pair, base, probe_err_pert)
+    self.assertTrue(prep["diagnostics_incomplete"])
+    self.assertFalse(prep["lost_block_fusion"])
+    self.assertFalse(prep["opcode_changed"])
+    self.assertFalse(prep["bailout_triggered"])
+    self.assertFalse(prep["proposal_candidate"])
+    self.assertEqual(prep["perturbed_why_error"], "timeout after 120s")
+    self.assertEqual(prep["perturbed_execution_error"], "manifest failed")
+
+    # Normalized fallback reasons ignore ops= changes across identical fallback causes.
+    fb_base = {
+        "status": "ok",
+        "timing_ns": 100.0,
+        "why": {
+            "block_count": 0,
+            "fallback_reasons": ["below_threshold"],
+            "bailout_reasons": ["stanli_jit: log_prob fallback=below_threshold ops=10"],
+        },
+        "execution": {"lp_opcodes": {}},
+    }
+    fb_pert = {
+        "status": "ok",
+        "timing_ns": 150.0,
+        "why": {
+            "block_count": 0,
+            "fallback_reasons": ["below_threshold"],
+            "bailout_reasons": ["stanli_jit: log_prob fallback=below_threshold ops=12"],
+        },
+        "execution": {"lp_opcodes": {}},
+    }
+    fbrep = run_idioms.compare_perturbation_pair(pair, fb_base, fb_pert)
+    self.assertEqual(fbrep["new_reasons"], [])
+    self.assertFalse(fbrep["bailout_triggered"])
 
   def test_dry_run_and_family_filter(self):
     buf = io.StringIO()
@@ -246,8 +296,9 @@ class RunIdiomsTest(unittest.TestCase):
         return Res(0, stdout="program log_prob\n  %1 = CallKernel.0 (OP_NORMAL_LPDF)\n")
       if exe == "bench_grad":
         if env and env.get("STANLI_CPP_JIT_WHY") == "1":
-          # Must pass positive N=1 (never --points 1 as argv[3]).
+          # Must pass positive N=1 (never --points 1 as argv[3]) and STANLI_JIT_STATS=1.
           self.assertEqual(cmd[3], "1")
+          self.assertEqual(env.get("STANLI_JIT_STATS"), "1")
           return Res(0, stderr="cppjit-block: op=1 fuse_commit=1 fuse_chunk=1 targets=1 shadows=0 hoisted=0 runs=1 iv=0 iv_in_memory=0 chunk_accs=1/8 chunk_scatter=0\n")
         return Res(0, stdout="grad median: 420.5 ns\n")
       return Res(1, stderr="unexpected")
