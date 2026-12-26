@@ -1047,6 +1047,8 @@ class Lowerer {
   // nested in rolled_loop_ and ran to completion before a refusal.
   const mir::Stmt* rolled_loop_ = nullptr;
   size_t rolled_mark_ = 0;
+  // True while lowering a rolled loop that for_stmt can retry unrolled.
+  bool can_unroll_rolled_ = false;
   // Rolled loops, in lowering order, after which a previously known integer
   // became unknown: a refusal may come from such an integer used as an extent
   // or index.
@@ -2695,11 +2697,13 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
     Lowerer& L;
     const mir::Stmt* loop;
     size_t mark;
+    bool can_unroll;
     ~Restore() {
       L.rolled_loop_ = loop;
       L.rolled_mark_ = mark;
+      L.can_unroll_rolled_ = can_unroll;
     }
-  } restore{*this, rolled_loop_, rolled_mark_};
+  } restore{*this, rolled_loop_, rolled_mark_, can_unroll_rolled_};
   struct KeepOutcomes {
     bool& flag;
     bool saved;
@@ -2731,9 +2735,16 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   }
   while (true) {
     if (known_trips) {
+      const int64_t self_trips =
+          std::max<int64_t>(0, (int64_t)hi.kv[0] - (int64_t)lo.kv[0] + 1);
       rolled_outcomes_ = outcomes_for_self;
       rolled_loop_ = self;
       rolled_mark_ = int_loops_.size();
+      can_unroll_rolled_ =
+          open.at.has_value() ||
+          (unroll_loops_ && refusal_catchers_ == 0 &&
+           unroll_loops_->count(self) == 0 && self_trips <= kUnrollRetryMax &&
+           (!exits || self_trips <= kUnrollMax));
       // A loop that may exit early leaves its flags and results unknown
       // after it; unrolled, known values keep them known.
       if (exits) int_loops_.push_back(self);
@@ -6813,6 +6824,8 @@ std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
   const mir::Expr& arg = e.args[0];
   if (mir::is_unsized(e, mir::UnsizedLeaf::Int)) return std::nullopt;
 
+  if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
+
   RuntimeRange range;
   bool ad = false;
   if (const std::optional<RangeArgument> r = runtime_range(arg)) {
@@ -6826,6 +6839,11 @@ std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
              (mir::is_unsized(arg.args[0], mir::UnsizedLeaf::Vector) ||
               mir::is_unsized(arg.args[0], mir::UnsizedLeaf::RowVector)) &&
              arg.args[1].kind != mir::Expr::LitInt) {
+    if (arg.args[1].kind == mir::Expr::Var) {
+      if (const Binding* b = lookup(arg.args[1].name);
+          b && b->val.scalar() && b->val.is_int && b->val.known)
+        return std::nullopt;
+    }
     const bool is_head = arg.name == "head";
     const Val base = expr(arg.args[0]);
     const Val nv = expr(arg.args[1]);
@@ -6868,8 +6886,29 @@ std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
   const uint8_t ad_mask = ad ? 0x1 : 0x0;
   if (is_sum) {
     if (range.base.len == 0) return known_scalar(0.0, false);
-    const uint8_t grouping =
-        (uint8_t)(ad ? SumGrouping::InOrder : SumGrouping::Compensated);
+    if (ad) {
+      // Inline native For loop avoids CallKernel(OP_SUM_VEC) dispatch overhead
+      // inside outer loops (e.g. ch12_m12_6) while matching InOrder summation.
+      const ValueId bv = materialize(range.base);
+      const ValueId one_i = b_.constant_i32(1);
+      Val out;
+      out.v = b_.if_else(
+          b_.cmp(CmpOp::Le, range.lo, range.hi),
+          [&] {
+            const ValueId lo0 = b_.binary(BinaryOp::ISub, range.lo, one_i);
+            const ValueId hi0 = b_.binary(BinaryOp::ISub, range.hi, one_i);
+            const ValueId first = b_.extract(bv, {lo0});
+            return std::vector<ValueId>{b_.for_loop(
+                range.lo, hi0, {first},
+                [&](ValueId i, const std::vector<ValueId>& carried) {
+                  return std::vector<ValueId>{b_.binary(
+                      BinaryOp::Add, carried[0], b_.extract(bv, {i}))};
+                })[0]};
+          },
+          [&] { return std::vector<ValueId>{b_.constant(0.0)}; })[0];
+      return out;
+    }
+    const uint8_t grouping = (uint8_t)SumGrouping::Compensated;
     return ranged_kernel(OP_SUM_VEC, {range}, Val{}, grouping, ad_mask, name);
   }
   if (is_prod) {
@@ -8232,6 +8271,9 @@ Val Lowerer::runtime_outcome_density(const mir::Expr& e,
     const Val v = k < evaluated.size() ? evaluated[k] : expr(source);
     if (k < (size_t)spec.integer_args) {
       if (!v.is_int || v.array_depth() > 1)
+        refuse(e.name + ": integer outcomes must be known");
+      if (rolled_loop_ != nullptr && can_unroll_rolled_ &&
+          (!v.scalar() || spec.glm_layout))
         refuse(e.name + ": integer outcomes must be known");
       const int64_t n = v.scalar() ? 1 : v.len;
       argument.integer = true;
@@ -10333,6 +10375,7 @@ bool Lowerer::try_bounded_declare(const mir::Stmt& s) {
     }
   }
   if (all_static) return false;
+  if (rolled_loop_ != nullptr && can_unroll_rolled_) return false;
   // Evaluate dims and confirm every dynamic dim has a compile-time upper bound.
   std::vector<int64_t> caps;
   std::vector<ValueId> rts;
@@ -10734,6 +10777,8 @@ std::optional<Val> Lowerer::try_bounded_indexed(
       }
     }
     if (!has_rt_between && !base.is_bounded()) return std::nullopt;
+    if (rolled_loop_ != nullptr && can_unroll_rolled_ && !base.is_bounded())
+      return std::nullopt;
     const auto resolve_axis =
         [&](size_t a, ValueId ext, const char* lbl_min,
             const char* lbl_max) -> std::pair<ValueId, ValueId> {
@@ -11357,6 +11402,7 @@ std::optional<Val> Lowerer::try_bounded_reduction(const mir::Expr& e) {
 }
 
 std::optional<Val> Lowerer::try_bounded_linalg(const mir::Expr& e) {
+  if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
   if (e.fn_lib != mir::Expr::Lib::StanLib || e.args.empty())
     return std::nullopt;
   const std::string& nm = e.name;
@@ -12100,6 +12146,43 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
     if (!match_slice_expr(a, &has_rt_slice)) return std::nullopt;
   }
   if (!has_rt_slice) return std::nullopt;
+  if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
+  // Verify at least one slice bound is genuinely unknown at lowering time
+  // (not merely a non-literal data variable like `y[1:N]`, which belongs on
+  // the vectorized static kernel path). Pure syntax/scope check only — NEVER
+  // call try_int()/expr() here, or effectful bounds like lo_lp(x) run twice!
+  std::function<bool(const mir::Expr&)> is_known_int_pure =
+      [&](const mir::Expr& ex) -> bool {
+    if (ex.kind == mir::Expr::LitInt) return true;
+    if (ex.kind == mir::Expr::Var) {
+      if (const Binding* b = lookup(ex.name))
+        return b->val.scalar() && b->val.is_int && b->val.known;
+      return false;
+    }
+    if (ex.kind == mir::Expr::FunApp && ex.fn_lib == mir::Expr::Lib::StanLib &&
+        !ex.args.empty() &&
+        (ex.name == "Plus__" || ex.name == "Minus__" || ex.name == "Times__" ||
+         ex.name == "PMinus__" || ex.name == "PPlus__")) {
+      for (const mir::Expr& sub : ex.args)
+        if (!is_known_int_pure(sub)) return false;
+      return true;
+    }
+    return false;
+  };
+  std::function<bool(const mir::Expr&)> has_unknown_slice =
+      [&](const mir::Expr& n) -> bool {
+    if (is_1d_slice_expr(n)) {
+      return !is_known_int_pure(n.args[1].args[0]) ||
+             !is_known_int_pure(n.args[1].args[1]);
+    }
+    for (const mir::Expr& sub : n.args)
+      if (has_unknown_slice(sub)) return true;
+    return false;
+  };
+  bool any_unknown = false;
+  for (const mir::Expr& a : e.args)
+    if (has_unknown_slice(a)) any_unknown = true;
+  if (!any_unknown) return std::nullopt;
 
   // Each leaf in the argument trees is evaluated ONCE in source order.
   struct SliceLeaf {

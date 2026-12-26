@@ -2145,6 +2145,26 @@ void test_u3b_runtime_slice_densities() {
       /*check_fd=*/false);
 }
 
+void test_u3b_known_data_slice_stays_vectorized() {
+  // Explicit y[1:N] with a compile-time known data variable N MUST stay on the
+  // vectorized OP_NORMAL_LPDF kernel path (never rolled into a scalar For loop
+  // by runtime_slice_loop).
+  const std::string src = R"(
+    data { int<lower=1> N; vector[N] y; }
+    parameters { vector[N] mu; real<lower=0> sigma; }
+    model { target += normal_lpdf(y[1:N] | mu[1:N], sigma); }
+  )";
+  const CompiledModel cm =
+      compile_source("u3b_known_data_slice", src,
+                     R"({"N": 5, "y": [0.1, 0.2, 0.3, 0.4, 0.5]})");
+  bool has_vec_normal = false;
+  for (const ir::KernelSite& s : cm.program.program->module->sites) {
+    if (s.opcode == OP_NORMAL_LPDF) has_vec_normal = true;
+  }
+  expect_true("u3b_known_data_slice uses OP_NORMAL_LPDF", has_vec_normal);
+  ++g_cells_run;
+}
+
 }  // namespace
 
 int main() {
@@ -2157,6 +2177,7 @@ int main() {
   test_u3_true_runtime_paths();
   test_u3b_composed_slice_reductions();
   test_u3b_runtime_slice_densities();
+  test_u3b_known_data_slice_stays_vectorized();
   std::printf("test_cf_matrix: %d cells\n", g_cells_run);
   return finish("test_cf_matrix");
 }
