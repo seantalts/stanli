@@ -2243,6 +2243,46 @@ void test_rolled_loop_slice_fast_paths() {
                   check_close("affine_slice_wraparound_nonempty lp", e.lp, -1.0,
                               1e-12);
                 });
+
+  // (4) log_sum_exp and prod over runtime slices inside rolled loops must stay
+  //     on their ranged kernels (OP_LOG_SUM_EXP / OP_PROD_VEC) without forcing
+  //     enclosing loops to unroll.
+  const std::string lse_prod_src = R"(
+    data { int<lower=2> N; array[N] int<lower=1, upper=4> K; }
+    parameters { vector[4] v; }
+    model {
+      for (i in 1:N) {
+        int k = K[i];
+        target += log_sum_exp(v[1:k]) + prod(v[1:k]);
+      }
+    }
+  )";
+  const CompiledModel lp_cm = compile_source(
+      "lse_prod_rolled", lse_prod_src, R"({"N": 6, "K": [1, 2, 3, 4, 2, 3]})");
+  bool has_lse = false, has_prod = false;
+  for (const ir::KernelSite& s : lp_cm.program.program->module->sites) {
+    if (s.opcode == OP_LOG_SUM_EXP) has_lse = true;
+    if (s.opcode == OP_PROD_VEC) has_prod = true;
+  }
+  expect_true("lse_prod_rolled uses OP_LOG_SUM_EXP", has_lse);
+  expect_true("lse_prod_rolled uses OP_PROD_VEC", has_prod);
+  check_u3_eval("lse_prod_rolled eval", lse_prod_src,
+                R"({"N": 3, "K": [1, 2, 3]})", {0.2, -0.3, 0.5, 0.1},
+                [](const Eval& e) {
+                  const std::vector<double> v = {0.2, -0.3, 0.5, 0.1};
+                  const int K[3] = {1, 2, 3};
+                  double lp = 0.0;
+                  for (int i = 0; i < 3; ++i) {
+                    Eigen::VectorXd s(K[i]);
+                    double p = 1.0;
+                    for (int j = 0; j < K[i]; ++j) {
+                      s[j] = v[j];
+                      p *= v[j];
+                    }
+                    lp += stan::math::log_sum_exp(s) + p;
+                  }
+                  check_close("lse_prod_rolled lp", e.lp, lp, 1e-12);
+                });
   ++g_cells_run;
 }
 
