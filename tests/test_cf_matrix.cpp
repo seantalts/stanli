@@ -2113,6 +2113,36 @@ void test_u3b_runtime_slice_densities() {
   )";
   check_u3_throws("u3b_empty_nb_bad_phi", empty_bad_nb_src,
                   R"({"yi": [1, 2, 3, 4]})", {0.1, 0.2, 0.3, 0.4, -1.0});
+
+  // R2 regression tests:
+  // (1) Singleton sd/variance MUST still evaluate its lane for domain checks
+  //     (e.g. inv_Phi(2.0) throws even though singleton sd returns 0.0).
+  const std::string singleton_domain_src = R"(
+    parameters { vector[2] x; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 2;
+      target += sd(inv_Phi(x[lo:lo]));
+    }
+  )";
+  check_u3_throws("u3b_singleton_sd_domain", singleton_domain_src, "{}",
+                  {2.0, 2.0, 1.0});
+
+  // (2) Shifted/centered two-pass variance/sd handles large common offsets
+  //     without catastrophic cancellation ([1e16, 1e16+2, 1e16+4] -> var = 4).
+  const std::string offset_var_src = R"(
+    parameters { vector[3] x; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 2;
+      target += variance(x[lo:3] + 0.0) + sd(x[lo:3] + 0.0);
+    }
+  )";
+  check_u3_eval(
+      "u3b_variance_large_offset", offset_var_src, "{}",
+      {1e16, 1e16 + 2.0, 1e16 + 4.0, 1.0},
+      [](const Eval& e) {
+        check_close("u3b_variance_large_offset lp", e.lp, 6.0, 1e-12);
+      },
+      /*check_fd=*/false);
 }
 
 }  // namespace

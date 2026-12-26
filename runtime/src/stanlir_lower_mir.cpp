@@ -10363,32 +10363,39 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
     return out;
   }
 
-  // sd / variance: singleton returns disconnected 0.0; N >= 2 uses Welford.
+  // sd / variance: singleton evaluates its lane (preserving domain checks) and
+  // returns a disconnected 0.0; N >= 2 uses centered two-pass variance.
   out.v = b_.if_else(
       b_.cmp(CmpOp::Eq, checked_n, b_.constant_i32(1)),
-      [&] { return std::vector<ValueId>{b_.constant(0.0)}; },
       [&] {
-        const std::vector<ValueId> wf = b_.for_loop(
-            zero_i, checked_nm1, {b_.constant(0.0), b_.constant(0.0)},
+        (void)eval_lane_arg(0, zero_i, true);
+        return std::vector<ValueId>{b_.constant(0.0)};
+      },
+      [&] {
+        const ValueId n_f = b_.cast(CastOp::ToF64, checked_n);
+        const ValueId x0 = eval_lane_arg(0, zero_i, true);
+        const ValueId shifted_total =
+            b_.for_loop(b_.constant_i32(1), checked_nm1, {b_.constant(0.0)},
+                        [&](ValueId k, const std::vector<ValueId>& carried) {
+                          const ValueId d = b_.binary(
+                              BinaryOp::Sub, eval_lane_arg(0, k, true), x0);
+                          return std::vector<ValueId>{
+                              b_.binary(BinaryOp::Add, carried[0], d)};
+                        })[0];
+        const ValueId dmu = b_.binary(BinaryOp::Div, shifted_total, n_f);
+        const ValueId ss = b_.for_loop(
+            zero_i, checked_nm1, {b_.constant(0.0)},
             [&](ValueId k, const std::vector<ValueId>& carried) {
-              const ValueId xk = eval_lane_arg(0, k, true);
-              const ValueId cnt =
-                  b_.cast(CastOp::ToF64,
-                          b_.binary(BinaryOp::IAdd, k, b_.constant_i32(1)));
-              const ValueId delta = b_.binary(BinaryOp::Sub, xk, carried[0]);
-              const ValueId mu =
-                  b_.binary(BinaryOp::Add, carried[0],
-                            b_.binary(BinaryOp::Div, delta, cnt));
-              const ValueId delta2 = b_.binary(BinaryOp::Sub, xk, mu);
-              const ValueId m2 =
-                  b_.binary(BinaryOp::Add, carried[1],
-                            b_.binary(BinaryOp::Mul, delta, delta2));
-              return std::vector<ValueId>{mu, m2};
-            });
+              const ValueId dx =
+                  b_.binary(BinaryOp::Sub, eval_lane_arg(0, k, true), x0);
+              const ValueId d = b_.binary(BinaryOp::Sub, dx, dmu);
+              return std::vector<ValueId>{b_.binary(
+                  BinaryOp::Add, carried[0], b_.binary(BinaryOp::Mul, d, d))};
+            })[0];
         const ValueId denom = b_.cast(CastOp::ToF64, checked_nm1);
-        const ValueId var = b_.binary(BinaryOp::Div, wf[1], denom);
+        const ValueId var = b_.binary(BinaryOp::Div, ss, denom);
         if (is_var) return std::vector<ValueId>{var};
-        const ValueId is_zero = b_.cmp(CmpOp::Le, wf[1], b_.constant(0.0));
+        const ValueId is_zero = b_.cmp(CmpOp::Le, ss, b_.constant(0.0));
         const ValueId safe_var = b_.select(is_zero, b_.constant(1.0), var);
         return std::vector<ValueId>{b_.select(
             is_zero, b_.constant(0.0), b_.unary(UnaryOp::Sqrt, safe_var))};
