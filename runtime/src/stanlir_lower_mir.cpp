@@ -1178,6 +1178,7 @@ class Lowerer {
                                              const Val& v);
   std::optional<Val> try_bounded_reduction(const mir::Expr& e);
   std::optional<Val> try_bounded_elementwise(const mir::Expr& e);
+  std::optional<Val> try_bounded_linalg(const mir::Expr& e);
 
   // --- scopes and flags
   void push_scope() { scopes_.emplace_back(&scope_log_, scopes_.size()); }
@@ -10784,6 +10785,257 @@ std::optional<Val> Lowerer::try_bounded_reduction(const mir::Expr& e) {
   return out;
 }
 
+std::optional<Val> Lowerer::try_bounded_linalg(const mir::Expr& e) {
+  if (e.fn_lib != mir::Expr::Lib::StanLib || e.args.empty())
+    return std::nullopt;
+  const std::string& nm = e.name;
+  const bool is_chol = nm == "cholesky_decompose" && e.args.size() == 1;
+  const bool is_tri = nm == "mdivide_left_tri_low" && e.args.size() == 2;
+  const bool is_spd = nm == "mdivide_left_spd" && e.args.size() == 2;
+  const bool is_inv_spd = nm == "inverse_spd" && e.args.size() == 1;
+  const bool is_logdet = nm == "log_determinant_spd" && e.args.size() == 1;
+  const bool is_det = nm == "determinant" && e.args.size() == 1;
+  const bool is_mn_chol = (nm == "multi_normal_cholesky_lpdf" ||
+                           nm == "multi_normal_cholesky_log") &&
+                          e.args.size() == 3;
+  const bool is_mn = (nm == "multi_normal_lpdf" || nm == "multi_normal_log") &&
+                     e.args.size() == 3;
+  const bool is_qf = nm == "quad_form" && e.args.size() == 2;
+  const bool is_qf_diag = nm == "quad_form_diag" && e.args.size() == 2;
+  const bool is_mm =
+      (nm == "multiply" || nm == "Times__") && e.args.size() == 2;
+  if (!is_chol && !is_tri && !is_spd && !is_inv_spd && !is_logdet && !is_det &&
+      !is_mn_chol && !is_mn && !is_qf && !is_qf_diag && !is_mm)
+    return std::nullopt;
+  if (is_mm &&
+      (mir::language_scalar(e.args[0]) || mir::language_scalar(e.args[1])))
+    return std::nullopt;
+
+  // Zero-effect peek: only intercept if an operand is (or contains) a bounded
+  // Var or a runtime-bounded 1D/2D slice (keeps static calls 100% untouched).
+  std::function<bool(const mir::Expr&, int)> has_bounded_operand =
+      [&](const mir::Expr& a, int depth) -> bool {
+    if (depth > 8) return false;
+    if (a.kind == mir::Expr::Var)
+      if (const Binding* b = lookup(a.name)) return b->val.is_bounded();
+    if (a.kind == mir::Expr::Indexed && !a.args.empty()) {
+      if (a.args[0].kind == mir::Expr::Var)
+        if (const Binding* b = lookup(a.args[0].name); b && b->val.is_bounded())
+          return true;
+      for (size_t k = 1; k < a.args.size(); ++k) {
+        if (a.args[k].kind == mir::Expr::IndexBetween &&
+            a.args[k].args.size() == 2) {
+          long l = 0, h = 0;
+          if (!try_int(a.args[k].args[0], &l) ||
+              !try_int(a.args[k].args[1], &h))
+            return true;
+        }
+      }
+      return has_bounded_operand(a.args[0], depth + 1);
+    }
+    if (a.kind == mir::Expr::FunApp || a.kind == mir::Expr::TernaryIf) {
+      for (const mir::Expr& sub : a.args)
+        if (has_bounded_operand(sub, depth + 1)) return true;
+    }
+    return false;
+  };
+  bool any_maybe = false;
+  for (const mir::Expr& a : e.args)
+    if (has_bounded_operand(a, 0)) any_maybe = true;
+  if (!any_maybe) return std::nullopt;
+
+  std::vector<Val> args;
+  std::vector<bool> ad;
+  bool any_bounded = false;
+  for (const mir::Expr& a : e.args) {
+    Val v = to_real(expr(a));
+    if (v.is_bounded()) any_bounded = true;
+    args.push_back(std::move(v));
+    ad.push_back(autodiff(a));
+  }
+  if (!any_bounded) return std::nullopt;
+
+  auto dim_val = [&](ValueId i32) -> Val {
+    Val d;
+    d.v = b_.cast(CastOp::ToF64, i32);
+    return d;
+  };
+  auto check_dim_eq = [&](ValueId a, ValueId b, const char* msg) -> ValueId {
+    return b_.if_else(
+        b_.cmp(CmpOp::Ne, a, b),
+        [&] {
+          MessageSpec spec;
+          spec.error = MessageError::InvalidArgument;
+          spec.chunks = {nm + ": " + std::string(msg)};
+          b_.message(OpKind::Reject, spec, {});
+          return std::vector<ValueId>{a};
+        },
+        [&] { return std::vector<ValueId>{a}; })[0];
+  };
+  auto repack_1d = [&](const Val& v, int64_t cap) -> Val {
+    if (v.kind != ViewKind::Matrix && v.len == cap) return v;
+    return make_bounded_1d(v, b_.constant_i32(0), active_len(v), cap, v.kind,
+                           false);
+  };
+  auto repack_mat = [&](const Val& v, int64_t max_r, int64_t max_c) -> Val {
+    if (v.kind == ViewKind::Matrix && v.rows == max_r && v.cols == max_c)
+      return v;
+    return make_bounded_matrix(v, b_.constant_i32(0), b_.constant_i32(0),
+                               active_rows(v), active_cols(v), max_r, max_c);
+  };
+  auto out_mat = [&](int64_t max_r, int64_t max_c, ValueId rt_r,
+                     ValueId rt_c) -> Val {
+    Val o;
+    o.kind = ViewKind::Matrix;
+    o.rows = max_r;
+    o.cols = max_c;
+    o.len = max_r * max_c;
+    o.rt_rows = rt_r;
+    o.rt_cols = rt_c;
+    return o;
+  };
+  auto out_vec = [&](int64_t max_n, ViewKind kind, ValueId rt_n) -> Val {
+    Val o;
+    o.kind = kind;
+    o.len = max_n;
+    o.rt_rows = rt_n;
+    return o;
+  };
+
+  if (is_chol || is_inv_spd || is_logdet || is_det) {
+    const Val& A = args[0];
+    if (A.kind != ViewKind::Matrix) refuse(nm + ": argument must be a matrix");
+    const ValueId k =
+        check_dim_eq(active_rows(A), active_cols(A), "matrix must be square");
+    const int64_t max_n = std::max(A.rows, A.cols);
+    const Val Ap = repack_mat(A, max_n, max_n);
+    const uint16_t op = is_chol      ? OP_BOUNDED_CHOLESKY
+                        : is_inv_spd ? OP_BOUNDED_INVERSE_SPD
+                        : is_logdet  ? OP_BOUNDED_LOG_DET_SPD
+                                     : OP_BOUNDED_DETERMINANT;
+    const Val out =
+        (is_chol || is_inv_spd) ? out_mat(max_n, max_n, k, k) : Val{};
+    return kernel(op, {Ap, dim_val(k)}, out, 0, ad[0] ? 0x1 : 0x0,
+                  {(int32_t)max_n}, nm);
+  }
+
+  if (is_tri || is_spd || is_qf) {
+    const Val& A = args[0];
+    const Val& B = args[1];
+    if (A.kind != ViewKind::Matrix)
+      refuse(nm + ": first argument must be a matrix");
+    const bool b_vec = B.kind == ViewKind::Vector;
+    if (!b_vec && B.kind != ViewKind::Matrix)
+      refuse(nm + ": second argument must be a vector or matrix");
+    const ValueId k_sq = check_dim_eq(active_rows(A), active_cols(A),
+                                      "first matrix must be square");
+    const ValueId k =
+        check_dim_eq(k_sq, active_rows(B), "dimensions must match");
+    const int64_t max_n = std::max({A.rows, A.cols, b_vec ? B.len : B.rows});
+    const int64_t max_m = b_vec ? 1 : B.cols;
+    const ValueId m = b_vec ? b_.constant_i32(1) : active_cols(B);
+    const Val Ap = repack_mat(A, max_n, max_n);
+    const Val Bp = b_vec ? repack_1d(B, max_n) : repack_mat(B, max_n, max_m);
+    const uint16_t op = is_tri   ? OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW
+                        : is_spd ? OP_BOUNDED_MDIVIDE_LEFT_SPD
+                                 : OP_BOUNDED_QUAD_FORM;
+    const uint8_t mask = (uint8_t)((ad[0] ? 0x1 : 0x0) | (ad[1] ? 0x2 : 0x0));
+    const Val out = is_qf ? (b_vec ? Val{} : out_mat(max_m, max_m, m, m))
+                          : (b_vec ? out_vec(max_n, ViewKind::Vector, k)
+                                   : out_mat(max_n, max_m, k, m));
+    return kernel(op, {Ap, Bp, dim_val(k), dim_val(m)}, out, 0, mask,
+                  {(int32_t)max_n, (int32_t)max_m}, nm);
+  }
+
+  if (is_qf_diag) {
+    const Val& M = args[0];
+    const Val& v = args[1];
+    if (M.kind != ViewKind::Matrix ||
+        (v.kind != ViewKind::Vector && v.kind != ViewKind::RowVector))
+      refuse(nm + ": expected (matrix, vector|row_vector)");
+    const ValueId k_sq =
+        check_dim_eq(active_rows(M), active_cols(M), "matrix must be square");
+    const ValueId k =
+        check_dim_eq(k_sq, active_len(v), "dimensions must match");
+    const int64_t max_n = std::max({M.rows, M.cols, v.len});
+    const Val Mp = repack_mat(M, max_n, max_n);
+    const Val vp = repack_1d(v, max_n);
+    const uint8_t mask = (uint8_t)((ad[0] ? 0x1 : 0x0) | (ad[1] ? 0x2 : 0x0));
+    return kernel(OP_BOUNDED_QUAD_FORM_DIAG, {Mp, vp, dim_val(k)},
+                  out_mat(max_n, max_n, k, k), 0, mask, {(int32_t)max_n}, nm);
+  }
+
+  if (is_mn_chol || is_mn) {
+    const Val& y = args[0];
+    const Val& mu = args[1];
+    const Val& S = args[2];
+    if ((y.kind != ViewKind::Vector && y.kind != ViewKind::RowVector) ||
+        (mu.kind != ViewKind::Vector && mu.kind != ViewKind::RowVector) ||
+        S.kind != ViewKind::Matrix)
+      refuse(nm + ": expected (vector, vector, matrix)");
+    const ValueId k0 =
+        check_dim_eq(active_len(y), active_len(mu), "y and mu size mismatch");
+    const ValueId k1 =
+        check_dim_eq(active_rows(S), active_cols(S), "matrix must be square");
+    const ValueId k =
+        check_dim_eq(k0, k1, "vector and matrix dimensions must match");
+    const int64_t max_n = std::max({y.len, mu.len, S.rows, S.cols});
+    const Val yp = repack_1d(y, max_n);
+    const Val mup = repack_1d(mu, max_n);
+    const Val Sp = repack_mat(S, max_n, max_n);
+    const uint8_t active = (uint8_t)((ad[0] ? 0x1 : 0x0) | (ad[1] ? 0x2 : 0x0) |
+                                     (ad[2] ? 0x4 : 0x0));
+    const uint8_t variant = DensityMode{active, false, propto_active(e)}.byte();
+    const uint16_t op =
+        is_mn_chol ? OP_BOUNDED_MULTI_NORMAL_CHOLESKY : OP_BOUNDED_MULTI_NORMAL;
+    return kernel(op, {yp, mup, Sp, dim_val(k)}, Val{}, variant, active,
+                  {(int32_t)max_n}, nm);
+  }
+
+  // OP_BOUNDED_MATMUL: Matrix*Matrix, Matrix*Vector, RowVector*Matrix,
+  // RowVector*Vector, Vector*RowVector.
+  const Val& A = args[0];
+  const Val& B = args[1];
+  const bool a_mat = A.kind == ViewKind::Matrix;
+  const bool a_rv = A.kind == ViewKind::RowVector;
+  const bool a_vec = A.kind == ViewKind::Vector;
+  const bool b_mat = B.kind == ViewKind::Matrix;
+  const bool b_vec = B.kind == ViewKind::Vector;
+  const bool b_rv = B.kind == ViewKind::RowVector;
+  const bool outer = a_vec && b_rv;
+  if (!outer && ((!a_mat && !a_rv) || (!b_mat && !b_vec)))
+    refuse(nm + ": unsupported bounded multiplication shapes");
+  const ValueId r = a_mat   ? active_rows(A)
+                    : outer ? active_len(A)
+                            : b_.constant_i32(1);
+  const ValueId k = outer ? b_.constant_i32(1)
+                          : check_dim_eq(a_mat ? active_cols(A) : active_len(A),
+                                         b_mat ? active_rows(B) : active_len(B),
+                                         "inner dimensions must match");
+  const ValueId c = b_mat   ? active_cols(B)
+                    : outer ? active_len(B)
+                            : b_.constant_i32(1);
+  const int64_t max_r = a_mat ? A.rows : (outer ? A.len : 1);
+  const int64_t max_k =
+      outer ? 1 : std::max(a_mat ? A.cols : A.len, b_mat ? B.rows : B.len);
+  const int64_t max_c = b_mat ? B.cols : (outer ? B.len : 1);
+  const Val Ap =
+      a_mat ? repack_mat(A, max_r, max_k) : repack_1d(A, outer ? max_r : max_k);
+  const Val Bp =
+      b_mat ? repack_mat(B, max_k, max_c) : repack_1d(B, outer ? max_c : max_k);
+  const uint8_t mask = (uint8_t)((ad[0] ? 0x1 : 0x0) | (ad[1] ? 0x2 : 0x0));
+  Val out;
+  if ((a_mat && b_mat) || outer)
+    out = out_mat(max_r, max_c, r, c);
+  else if (a_mat && b_vec)
+    out = out_vec(max_r, ViewKind::Vector, r);
+  else if (a_rv && b_mat)
+    out = out_vec(max_c, ViewKind::RowVector, c);
+  return kernel(OP_BOUNDED_MATMUL, {Ap, Bp, dim_val(r), dim_val(k), dim_val(c)},
+                out, 0, mask, {(int32_t)max_r, (int32_t)max_k, (int32_t)max_c},
+                nm);
+}
+
 namespace {
 bool is_elementwise_slice_funapp(const mir::Expr& e);
 }
@@ -12276,6 +12528,7 @@ Val Lowerer::call(const mir::Expr& e) {
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
   if (std::optional<Val> br = try_bounded_reduction(e)) return *br;
+  if (std::optional<Val> bl = try_bounded_linalg(e)) return *bl;
   if (std::optional<Val> be = try_bounded_elementwise(e)) return *be;
   if (std::optional<Val> red = ranged_reduction(e)) return *red;
   if (std::optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
