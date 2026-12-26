@@ -127,6 +127,8 @@ bool match_reduce_loop(const Module& m, OpId loop, ReduceLoopShape* out,
 struct FnConsts {
   std::unordered_map<uint32_t, double> vals;
   std::unordered_set<uint32_t> top_level;
+  // Body regions of forward For loops whose lo or hi bound is not a Const.
+  std::unordered_set<uint32_t> runtime_for_bodies;
 };
 FnConsts collect_fn_consts(const Module& m, const Function& fn);
 

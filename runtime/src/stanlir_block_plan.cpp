@@ -80,6 +80,10 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn) {
     if (x.kind == OpKind::Const && x.n_out == 1)
       c.top_level.insert(m.out(x, 0).v);
   }
+  struct ForBounds {
+    uint32_t body_reg, lo, hi;
+  };
+  std::vector<ForBounds> fors;
   std::vector<RegionId> stack{fn.body};
   while (!stack.empty()) {
     const RegionId r = stack.back();
@@ -88,8 +92,15 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn) {
       const Op x = m.op(oi);
       if (x.kind == OpKind::Const && x.n_out == 1 && x.aux < m.pool.size())
         c.vals[m.out(x, 0).v] = m.pool[x.aux];
+      else if (x.kind == OpKind::For && x.n_regions == 1 && x.n_in >= 2 &&
+               !(x.law & kForReverse))
+        fors.push_back({x.first_region, m.in(x, 0).v, m.in(x, 1).v});
       for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
     }
+  }
+  for (const ForBounds& fb : fors) {
+    if (!(c.vals.count(fb.lo) && c.vals.count(fb.hi)))
+      c.runtime_for_bodies.insert(fb.body_reg);
   }
   return c;
 }
@@ -308,6 +319,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   // the interpreter's commit_deferred and the JIT's deferred scatter commit;
   // inline scatters run only when no_lane_fails() holds). So checks, casts,
   // extracts, and indexed scatters may appear in any order.
+  std::optional<FnConsts> own_consts;
   const auto scan_op = [&](const auto& self, OpId oi, uint32_t mask_cond,
                            bool mask_when_true, bool in_active_if) -> bool {
     const Op x = m.op(oi);
@@ -539,31 +551,12 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             // Only allow compensated AdjMode::Index on runtime-bound For loops
             // so static-bound loops stay completely unchanged.
             if (comp) {
-              bool is_runtime_for = false;
-              if (fn.body.v < m.regions.size()) {
-                std::optional<FnConsts> own_consts;
-                const FnConsts& fc =
-                    consts ? *consts : *(own_consts = collect_fn_consts(m, fn));
-                std::vector<RegionId> stack{fn.body};
-                while (!stack.empty()) {
-                  const RegionId sr = stack.back();
-                  stack.pop_back();
-                  for (OpId soi : m.region(sr).ops) {
-                    const Op so = m.op(soi);
-                    if (so.kind == OpKind::For && so.n_regions == 1 &&
-                        so.first_region == body_reg) {
-                      if (so.n_in >= 2 && !(fc.vals.count(m.in(so, 0).v) &&
-                                            fc.vals.count(m.in(so, 1).v)))
-                        is_runtime_for = true;
-                      stack.clear();
-                      break;
-                    }
-                    for (int k = 0; k < so.n_regions; ++k)
-                      stack.push_back(so.region_id(k));
-                  }
-                }
-              }
-              if (!is_runtime_for) return false;
+              const FnConsts& fc =
+                  consts
+                      ? *consts
+                      : (own_consts ? *own_consts
+                                    : *(own_consts = collect_fn_consts(m, fn)));
+              if (!fc.runtime_for_bodies.count(body_reg)) return false;
             }
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
@@ -1399,6 +1392,7 @@ bool block_simd_eligible(const Module& m, const Function& fn,
 void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return;
   const Function& fn = m.functions[fn_idx];
+  std::optional<FnConsts> consts;
   std::vector<RegionId> stack{fn.body};
   while (!stack.empty()) {
     const RegionId r = stack.back();
@@ -1407,9 +1401,10 @@ void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::For && (op.law & kForBlock) &&
           !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          op.n_regions == 1 &&
-          plan_block_loop(m, fn, op.first_region, nullptr)) {
-        m.or_op_law(oi, kForChunkReduce);
+          op.n_regions == 1) {
+        if (!consts) consts = collect_fn_consts(m, fn);
+        if (plan_block_loop(m, fn, op.first_region, nullptr, &*consts))
+          m.or_op_law(oi, kForChunkReduce);
       }
       for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
     }
