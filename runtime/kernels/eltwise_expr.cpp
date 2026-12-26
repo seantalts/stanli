@@ -97,8 +97,7 @@ void add_bwd_vector(KernelCtx& ctx) {
     if (scal(ctx, k)) {
       if (ow) ctx.in_adj[k].data[0] = 0.0;
       const double* __restrict dout = ctx.out_adj_vec.data;
-      add_sum(ctx.in_adj[k].data[0], ctx.out.len,
-              [dout](int64_t i) { return dout[i]; });
+      add_sum(ctx.in_adj[k].data[0], ctx.out.len, dout);
     } else if (ow) {
       dx_a(ctx, k) = dout_a(ctx);
     } else {
@@ -156,8 +155,7 @@ void sub_bwd_vector(KernelCtx& ctx) {
     if (scal(ctx, 0)) {
       if (ow) ctx.in_adj[0].data[0] = 0.0;
       const double* __restrict dout = ctx.out_adj_vec.data;
-      add_sum(ctx.in_adj[0].data[0], ctx.out.len,
-              [dout](int64_t i) { return dout[i]; });
+      add_sum(ctx.in_adj[0].data[0], ctx.out.len, dout);
     } else if (ow) {
       dx_a(ctx, 0) = dout_a(ctx);
     } else {

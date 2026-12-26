@@ -369,7 +369,7 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
         // then adds the trip sum into in_adj[idx] in descending trip order.
         double trip = 0.0;
         if (pairwise)
-          add_sum(trip, L, [row](int64_t j) { return row[j]; });
+          add_sum(trip, L, row);
         else
           for (int64_t j = 0; j < L; ++j) trip += row[j];
         acc += trip;
@@ -378,7 +378,7 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
         // descending trip order, using add_sum when pairwise is set or
         // sequential addition otherwise.
         if (pairwise)
-          add_sum(acc, L, [row](int64_t j) { return row[j]; });
+          add_sum(acc, L, row);
         else
           for (int64_t j = 0; j < L; ++j) acc += row[j];
       }

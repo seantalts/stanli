@@ -7,6 +7,7 @@
 #include <stanli/block_math.hpp>
 #include <stanli/jit_tier1.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
@@ -32,6 +33,55 @@ double erfc_slope(double x) noexcept {
 double log1p_exp_slope(double x) noexcept {
   return std::fabs(x) <= 700.0 ? block_math::inv_logit_lane(x)
                                : stan::math::inv_logit(x);
+}
+
+namespace {
+
+template <int Blocks>
+[[gnu::always_inline]] inline double pairwise_array_blocks(const double* x,
+                                                           int64_t begin,
+                                                           int64_t end) {
+  int64_t start[Blocks + 1];
+  start[0] = begin;
+  start[Blocks] = end;
+  for (int step = Blocks; step > 1; step /= 2) {
+    for (int j = 0; j < Blocks; j += step)
+      start[j + step / 2] = start[j] + (start[j + step] - start[j]) / 2;
+  }
+  const int64_t m = (end - begin) / Blocks;
+  double sum[Blocks] = {};
+  for (int64_t t = 0; t < m; ++t) {
+    for (int j = 0; j < Blocks; ++j) sum[j] += x[start[j] + t];
+  }
+  for (int j = 0; j < Blocks; ++j)
+    if (start[j] + m < start[j + 1]) sum[j] += x[start[j] + m];
+  for (int width = Blocks; width > 1; width /= 2) {
+    for (int j = 0; j < width / 2; ++j) sum[j] = sum[2 * j] + sum[2 * j + 1];
+  }
+  return sum[0];
+}
+
+double pairwise_sum_array_range(const double* x, int64_t begin, int64_t end) {
+  const int64_t n = end - begin;
+  if (n <= kPairwiseBlock) {
+    double sum = 0.0;
+    for (int64_t i = begin; i < end; ++i) sum += x[i];
+    return sum;
+  }
+  if (n <= 2 * kPairwiseBlock) return pairwise_array_blocks<2>(x, begin, end);
+  if (n <= 4 * kPairwiseBlock && n / 2 > kPairwiseBlock)
+    return pairwise_array_blocks<4>(x, begin, end);
+  if (n <= 8 * kPairwiseBlock && n / 4 > kPairwiseBlock)
+    return pairwise_array_blocks<8>(x, begin, end);
+  const int64_t mid = begin + n / 2;
+  return pairwise_sum_array_range(x, begin, mid) +
+         pairwise_sum_array_range(x, mid, end);
+}
+
+}  // namespace
+
+double pairwise_sum(const double* x, int64_t n) {
+  return pairwise_sum_array_range(x, 0, n);
 }
 
 namespace block_math {
