@@ -5570,6 +5570,12 @@ AdResult ReverseAd::run() {
 
   // Joint FwdBwd: one function containing both forward and reverse sweeps.
   auto mark_chunk_reduce = [&](uint32_t ad_fn, uint32_t bwd_fn) {
+    std::optional<FnConsts> src_consts, ad_consts, bwd_consts;
+    auto eligible = [&](uint32_t fi, std::optional<FnConsts>& cache,
+                        uint32_t body_reg) {
+      if (!cache) cache = collect_fn_consts(m_, m_.functions[fi]);
+      return plan_block_loop(m_, m_.functions[fi], body_reg, nullptr, &*cache);
+    };
     for (const auto& [src_oi, ad_oi] : for_pairs_) {
       const Op sop = m_.op(src_oi);
       const Op aop = m_.op(ad_oi);
@@ -5577,8 +5583,8 @@ AdResult ReverseAd::run() {
           (sop.law & kForBlock) && !(sop.law & (kForReverse | kLoopPushTrip)) &&
           sop.n_out == 0 && (aop.law & kForBlock) &&
           !(aop.law & (kForReverse | kLoopPushTrip)) && aop.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[fn_idx_], sop.first_region) &&
-          block_simd_eligible(m_, m_.functions[ad_fn], aop.first_region)) {
+          eligible(fn_idx_, src_consts, sop.first_region) &&
+          eligible(ad_fn, ad_consts, aop.first_region)) {
         m_.or_op_law(src_oi, kForChunkReduce);
         m_.or_op_law(ad_oi, kForChunkReduce);
       }
@@ -5587,7 +5593,7 @@ AdResult ReverseAd::run() {
       const Op op = m_.op(oi);
       if (op.kind == OpKind::For && (op.law & kForBlock) &&
           !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          block_simd_eligible(m_, m_.functions[bwd_fn], op.first_region))
+          eligible(bwd_fn, bwd_consts, op.first_region))
         m_.or_op_law(oi, kForChunkReduce);
     }
   };

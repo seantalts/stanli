@@ -82,6 +82,7 @@ struct Verifier {
   std::vector<uint8_t> non_bwd_defs;
   bool non_bwd_defs_built = false;
   std::vector<int64_t> cur_cell_len;
+  std::optional<FnConsts> cur_fn_consts;
 
   bool fail(std::string msg, FuncId fn = {}, RegionId reg = {}, OpId op = {}) {
     if (err) {
@@ -1155,7 +1156,8 @@ struct Verifier {
                   "kLoopPushTrip or carried outputs",
                   fn_id, r, oi);
             }
-            if (!plan_block_loop(m, f, r0.v, nullptr)) {
+            if (!cur_fn_consts) cur_fn_consts = collect_fn_consts(m, f);
+            if (!plan_block_loop(m, f, r0.v, nullptr, &*cur_fn_consts)) {
               return fail(
                   "kForChunkReduce requires a block-planner-eligible For body",
                   fn_id, r, oi);
@@ -1707,6 +1709,7 @@ struct Verifier {
       if (!collect_bwd_defs(fn_id, f.body, pre_visited, bwd_defs)) return false;
     }
 
+    cur_fn_consts.reset();
     cur_cell_len = (stage != IrStage::High && f.n_adj_cells > 0)
                        ? compute_adj_cell_lengths(m, f)
                        : std::vector<int64_t>{};
