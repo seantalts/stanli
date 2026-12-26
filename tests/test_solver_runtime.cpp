@@ -589,6 +589,32 @@ model {
               "{}", {std::log(k)}, y + std::log(k), {gy + 1.0}, 1e-6);
 }
 
+// RK45 step limit resets after each output observation (matching Boost.Odeint's
+// checked_observer), so max_num_steps = 5 succeeds across 6 output times.
+void test_rk45_step_budget_resets_per_observation() {
+  const double k = 1.0;
+  double want_lp = 0.0;
+  double want_g = 0.0;
+  for (int i = 1; i <= 6; ++i) {
+    const double t = 0.5 * i;
+    const double y = std::exp(k * t);
+    want_lp += y;
+    want_g += t * y;
+  }
+  check_model("ode_rk45_step_budget_per_obs",
+              R"(
+functions {
+  vector rhs(real t, vector y, real k) { return k * y; }
+}
+parameters { real k; }
+model {
+  array[6] vector[1] ys = ode_rk45_tol(
+      rhs, [1.0]', 0.0, {0.5, 1.0, 1.5, 2.0, 2.5, 3.0}, 1e-6, 1e-6, 5, k);
+  target += sum(ys[:, 1]);
+})",
+              "{}", {k}, want_lp, {want_g}, 1e-5);
+}
+
 }  // namespace
 
 int main() {
@@ -598,5 +624,6 @@ int main() {
   test_map_rect_runtime_int_data();
   test_higher_order_composition();
   test_truthful_vjp_in_ode();
+  test_rk45_step_budget_resets_per_observation();
   return finish("test_solver_runtime");
 }

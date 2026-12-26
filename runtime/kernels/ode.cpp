@@ -700,6 +700,7 @@ void integrate_dopri5_direct(size_t n, const double* y0,
                    h5 * k5[i] + h6 * k6[i] + h7 * d_new[i];
       }
       observe_raw(x_tmp);
+      step_count = 0;
       ++ti;
     }
     if (ti >= n_times) break;
@@ -708,6 +709,8 @@ void integrate_dopri5_direct(size_t n, const double* y0,
       dt = last_t - t;
       deriv_init = false;
     }
+    if (step_count++ >= max_steps)
+      throw no_progress_error("Max number of iterations exceeded.");
 
     double* x_cur = cur_x1 ? x1 : x2;
     double* d_cur = cur_x1 ? d1 : d2;
@@ -788,8 +791,6 @@ void integrate_dopri5_direct(size_t n, const double* y0,
       break;
     }
     cur_x1 = !cur_x1;
-    if (step_count++ >= max_steps)
-      throw no_progress_error("Max number of iterations exceeded.");
   }
 }
 
