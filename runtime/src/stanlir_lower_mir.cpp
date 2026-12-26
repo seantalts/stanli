@@ -9734,6 +9734,15 @@ bool is_slice_loop_density(const DensitySpec& spec, const mir::Expr& e) {
   if (spec.integer_args > 0 && !spec.lane_outcome &&
       spec.evaluation != DensityEvaluationPolicy::AllInteger)
     return false;
+  // Only aggregate additive log-densities (not multiplicative *_cdf/*_ccdf).
+  const auto ends_with = [&](std::string_view suffix) {
+    return e.name.size() >= suffix.size() &&
+           e.name.compare(e.name.size() - suffix.size(), suffix.size(),
+                          suffix) == 0;
+  };
+  if (!ends_with("_lpdf") && !ends_with("_lpmf") && !ends_with("_lcdf") &&
+      !ends_with("_lccdf") && !ends_with("_log"))
+    return false;
   return (int)e.args.size() == spec.arity;
 }
 
@@ -9978,7 +9987,8 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
                                      bool promote_to_real) -> mir::Expr {
     if (node.kind == mir::Expr::Promotion && node.args.size() == 1)
       return self(self, node.args[0], true);
-    if (is_elementwise_slice_funapp(node)) {
+    if (!is_scalar_expr(node) && !is_1d_slice_expr(node) &&
+        is_elementwise_slice_funapp(node)) {
       mir::Expr c = node;
       c.unsized.depth = 0;
       c.args.clear();
@@ -10004,9 +10014,14 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
     return v;
   };
 
-  // Pre-evaluate all leaves in source order.
-  for (const mir::Expr& a : e.args)
-    (void)eval_slice_node(eval_slice_node, a, false);
+  // Pre-evaluate all leaves in source order, tracking which top-level args
+  // contain a slice/container (for empty-slice density parameter validation).
+  std::vector<bool> arg_has_container(e.args.size(), false);
+  for (size_t i = 0; i < e.args.size(); ++i) {
+    const size_t before = container_leaves.size();
+    (void)eval_slice_node(eval_slice_node, e.args[i], false);
+    arg_has_container[i] = container_leaves.size() > before;
+  }
   if (container_leaves.empty()) refuse(name + ": internal missing slice");
 
   // Rewrite each top-level argument into a scalar lane expression.
@@ -10041,8 +10056,84 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
     deferred_error(MessageError::InvalidArgument, msg);
     return known_scalar(0.0, false);
   };
+  const auto emit_empty_density = [&]() -> ValueId {
+    std::vector<std::string> added;
+    std::vector<std::pair<std::string, std::optional<bool>>> saved_formals;
+    mir::Expr call_e = e;
+    call_e.args.clear();
+    call_e.unsized.depth = 0;
+    call_e.unsized.leaf = mir::UnsizedLeaf::Real;
+    bool all_data = true;
+    const auto bind_temp = [&](const std::string& nm, const Val& v, bool ad) {
+      scopes_.back()[nm] = Binding{v, ad};
+      added.push_back(nm);
+      auto fit = frame().formals.find(nm);
+      if (fit != frame().formals.end())
+        saved_formals.emplace_back(nm, fit->second);
+      else
+        saved_formals.emplace_back(nm, std::nullopt);
+      frame().formals[nm] = ad;
+    };
+    for (const SliceLeaf& lf : leaves)
+      if (lf.is_scalar) bind_temp(lf.temp_name, lf.scalar, lf.is_ad);
+    for (size_t i = 0; i < e.args.size(); ++i) {
+      if (!arg_has_container[i]) {
+        all_data = all_data && lane_args[i].data_only;
+        call_e.args.push_back(lane_args[i]);
+        continue;
+      }
+      const bool is_int_arg =
+          dspec->evaluation == DensityEvaluationPolicy::AllInteger ||
+          (int)i < dspec->integer_args;
+      Val empty;
+      empty.known = true;
+      empty.len = 0;
+      empty.is_int = is_int_arg;
+      if (is_int_arg) {
+        empty.kind = ViewKind::Array;
+        empty.dims = {0};
+      } else {
+        empty.kind = ViewKind::Vector;
+      }
+      const std::string enm = "__sl_empty_" + std::to_string(i) + "_" +
+                              std::to_string((uintptr_t)this & 0xFFFFu);
+      bind_temp(enm, empty, false);
+      mir::Expr ev;
+      ev.kind = mir::Expr::Var;
+      ev.name = enm;
+      ev.unsized.depth = is_int_arg ? 1 : 0;
+      ev.unsized.leaf =
+          is_int_arg ? mir::UnsizedLeaf::Int : mir::UnsizedLeaf::Vector;
+      ev.data_only = true;
+      call_e.args.push_back(std::move(ev));
+    }
+    call_e.data_only = all_data;
+    auto cleanup = [&] {
+      for (const std::string& nm : added) scopes_.back().erase(nm);
+      for (const auto& [nm, prev] : saved_formals) {
+        if (prev)
+          frame().formals[nm] = *prev;
+        else
+          frame().formals.erase(nm);
+      }
+    };
+    try {
+      const Val r = density(call_e, *dspec);
+      cleanup();
+      return materialize(to_real(r));
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+
   if (any_zero_base) {
-    if (is_sum || is_dot || is_sqdist || is_dotself || is_density)
+    if (is_density) {
+      Val res;
+      res.v = emit_empty_density();
+      return res;
+    }
+    if (is_sum || is_dot || is_sqdist || is_dotself)
       return known_scalar(0.0, false);
     if (is_prod) return known_scalar(1.0, false);
     if (is_lse || is_max)
@@ -10171,7 +10262,10 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
                           })[0];
           return std::vector<ValueId>{acc};
         },
-        [&] { return std::vector<ValueId>{b_.constant(init_val)}; })[0];
+        [&] {
+          return std::vector<ValueId>{is_density ? emit_empty_density()
+                                                 : b_.constant(init_val)};
+        })[0];
     return out;
   }
 
@@ -10210,20 +10304,31 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
               b_.constant_i32(1), nm1, {first},
               [&](ValueId k, const std::vector<ValueId>& carried) {
                 const ValueId xk = eval_lane_arg(0, k, true);
+                const ValueId is_nan = b_.cmp(CmpOp::Ne, xk, xk);
                 const ValueId better = b_.cmp(CmpOp::Gt, xk, carried[0]);
-                return std::vector<ValueId>{b_.select(better, xk, carried[0])};
+                return std::vector<ValueId>{b_.select(
+                    b_.binary(BinaryOp::Or, is_nan, better), xk, carried[0])};
               })[0];
-          const ValueId se =
-              b_.for_loop(zero_i, nm1, {b_.constant(0.0)},
-                          [&](ValueId k, const std::vector<ValueId>& carried) {
-                            const ValueId xk = eval_lane_arg(0, k, true);
-                            const ValueId term = b_.unary(
-                                UnaryOp::Exp, b_.binary(BinaryOp::Sub, xk, mx));
-                            return std::vector<ValueId>{
-                                b_.binary(BinaryOp::Add, carried[0], term)};
-                          })[0];
-          return std::vector<ValueId>{
-              b_.binary(BinaryOp::Add, mx, b_.unary(UnaryOp::Log, se))};
+          const ValueId mx_is_fin = b_.binary(
+              BinaryOp::And, b_.cmp(CmpOp::Eq, mx, mx),
+              b_.cmp(CmpOp::Ne, b_.unary(UnaryOp::Fabs, mx),
+                     b_.constant(std::numeric_limits<double>::infinity())));
+          return b_.if_else(
+              mx_is_fin,
+              [&] {
+                const ValueId se = b_.for_loop(
+                    zero_i, nm1, {b_.constant(0.0)},
+                    [&](ValueId k, const std::vector<ValueId>& carried) {
+                      const ValueId xk = eval_lane_arg(0, k, true);
+                      const ValueId term = b_.unary(
+                          UnaryOp::Exp, b_.binary(BinaryOp::Sub, xk, mx));
+                      return std::vector<ValueId>{
+                          b_.binary(BinaryOp::Add, carried[0], term)};
+                    })[0];
+                return std::vector<ValueId>{
+                    b_.binary(BinaryOp::Add, mx, b_.unary(UnaryOp::Log, se))};
+              },
+              [&] { return std::vector<ValueId>{mx}; });
         },
         [&] {
           return std::vector<ValueId>{

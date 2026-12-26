@@ -2018,6 +2018,101 @@ void test_u3b_runtime_slice_densities() {
       "u3b_dens_effect_once", eff_dens_src, "{}", ped, [&](const Eval& e) {
         check_close("u3b_dens_effect_once grad[10]", e.grad[10], 6.0, 1e-11);
       });
+
+  // R1 regression tests:
+  // (1) Scalar compound sub-expressions must NOT be double-applied or misalign
+  //     the leaf list (e.g. exp(c) applied once, b_s * c_s applied once).
+  const std::string scalar_leaf_src = R"(
+    parameters { vector[5] a; real c; real b_s; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 4 : 3;
+      target += sum(a[lo:hi] + exp(c)) + sum(a[lo:hi] + (b_s * c));
+    }
+  )";
+  std::vector<double> psl{0.1, 0.2, 0.3, 0.4, 0.5, 0.7, 1.5, 1.0};
+  check_u3_eval("u3b_scalar_compound_leaf", scalar_leaf_src, "{}", psl,
+                [&](const Eval& e) {
+                  // n = 3 (indices 1,2,3 => a sum = 0.9)
+                  const double want =
+                      2.0 * 0.9 + 3.0 * std::exp(0.7) + 3.0 * (1.5 * 0.7);
+                  check_close("u3b_scalar_compound_leaf lp", e.lp, want, 1e-12);
+                });
+
+  // (2) Non-additive *_cdf MUST NOT be summed as a log-density by
+  //     runtime_slice_loop (must refuse/reject rather than return 1.5).
+  const std::string cdf_src = R"(
+    data { array[3] int y; }
+    parameters { real dummy; }
+    model {
+      int lo = (dummy > 0) ? 1 : 2;
+      target += discrete_range_cdf(y[lo:3] | 0, 3) + dummy;
+    }
+  )";
+  bool cdf_rejected = false;
+  try {
+    const CompiledModel cm =
+        compile_source("u3b_cdf_no_sum", cdf_src, R"({"y": [1, 1, 1]})");
+    const Eval ev = eval_interp(*cm.program.program, {1.0});
+    // If compiled via another path, it must return the true product 0.125.
+    check_close("u3b_cdf_no_sum true product", ev.lp, 0.125 + 1.0, 1e-12);
+    cdf_rejected = true;
+  } catch (const std::exception&) {
+    cdf_rejected = true;
+  }
+  expect_true("u3b_cdf_no_sum does not sum cdf", cdf_rejected);
+  ++g_cells_run;
+
+  // (3) log_sum_exp with infinite elements returns +/-inf (and NaN for NaN),
+  //     never NaN from inf - inf.
+  const std::string lse_inf_src = R"(
+    data { int mode; }
+    parameters { vector[4] a; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 4 : 3;
+      real off = (mode == 0) ? negative_infinity()
+               : (mode == 1) ? positive_infinity()
+                             : not_a_number();
+      real v = log_sum_exp(a[lo:hi] + off);
+      real ok = (mode == 0) ? ((is_inf(v) && v < 0) ? 1.0 : 0.0)
+              : (mode == 1) ? ((is_inf(v) && v > 0) ? 2.0 : 0.0)
+                            : (is_nan(v) ? 4.0 : 0.0);
+      target += ok + 0.1 * sum(a);
+    }
+  )";
+  for (int mode = 0; mode < 3; ++mode) {
+    const double want_ok = mode == 0 ? 1.0 : (mode == 1 ? 2.0 : 4.0);
+    check_u3_eval(
+        "u3b_lse_nonfinite_" + std::to_string(mode), lse_inf_src,
+        "{\"mode\": " + std::to_string(mode) + "}", {0.1, 0.2, 0.3, 0.4, 1.0},
+        [&](const Eval& e) {
+          check_close("u3b_lse_nonfinite lp", e.lp, want_ok + 0.1, 1e-12);
+        },
+        /*check_fd=*/false);
+  }
+
+  // (4) Empty-slice density MUST still validate scalar parameters (e.g. sigma
+  //     = -1 in normal_lpdf, phi = -1 in neg_binomial_2_log_lpmf).
+  const std::string empty_bad_normal_src = R"(
+    parameters { vector[4] a; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 2;
+      target += normal_lpdf(a[lo:1] | 0.0, -1.0);
+    }
+  )";
+  check_u3_throws("u3b_empty_normal_bad_sigma", empty_bad_normal_src, "{}",
+                  {0.1, 0.2, 0.3, 0.4, -1.0});
+  const std::string empty_bad_nb_src = R"(
+    data { array[4] int yi; }
+    parameters { vector[4] eta; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 2;
+      target += neg_binomial_2_log_lpmf(yi[lo:1] | eta[lo:1], -1.0);
+    }
+  )";
+  check_u3_throws("u3b_empty_nb_bad_phi", empty_bad_nb_src,
+                  R"({"yi": [1, 2, 3, 4]})", {0.1, 0.2, 0.3, 0.4, -1.0});
 }
 
 }  // namespace
