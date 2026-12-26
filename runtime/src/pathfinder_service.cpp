@@ -55,7 +55,7 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   ph.log_prob_elbo = [&](const Eigen::VectorXd& q) {
     return model.log_prob_value(q);
   };
-  ph.log_prob_opt = [&](const Eigen::VectorXd& q) {
+  ph.log_prob_value = [&](const Eigen::VectorXd& q) {
     return model.log_prob_value(q);
   };
   ph.value_and_grad = [&](const Eigen::VectorXd& q, double& lp,

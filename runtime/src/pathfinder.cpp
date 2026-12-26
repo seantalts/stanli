@@ -70,7 +70,7 @@ PathfinderResult run_pathfinder(Executor& ex, const PathfinderConfig& cfg,
     lp_by_record[record].push_back(lp);
     return lp;
   };
-  hooks.log_prob_opt = [&](const Eigen::VectorXd& q) {
+  hooks.log_prob_value = [&](const Eigen::VectorXd& q) {
     return model.log_prob_value(q);
   };
   hooks.value_and_grad = [&](const Eigen::VectorXd& q, double& lp,

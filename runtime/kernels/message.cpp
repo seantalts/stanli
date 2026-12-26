@@ -23,6 +23,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/rejection.hpp>
 #include <stanli/kernel_call.hpp>
+#include "categorical_impl.hpp"
 #include <stanli/structured_check.hpp>
 #include <algorithm>
 #include <cmath>
@@ -483,31 +484,16 @@ void check_fwd(KernelCtx& ctx) {
   ctx.out.data[0] = 0.0;
 }
 
-int categorical_outcome(double value) {
-  if (!std::isfinite(value) || std::trunc(value) != value ||
-      value < std::numeric_limits<int>::min() ||
-      value > std::numeric_limits<int>::max())
-    throw std::logic_error("malformed integer categorical outcome");
-  return static_cast<int>(value);
-}
-
-// The value of one outcome on doubles, with Stan Math's checks.
-inline double log_sum_exp_vec(const Eigen::Map<const Eigen::VectorXd>& x) {
-  if (x.size() == 0) return -std::numeric_limits<double>::infinity();
-  const double max_val = x.maxCoeff();
-  if (!std::isfinite(max_val)) return max_val;
-  return max_val + std::log((x.array() - max_val).exp().sum());
-}
+using cat_detail::categorical_outcome;
+using cat_detail::log_sum_exp_vec;
 
 double categorical_eval(uint8_t variant, int outcome,
                         const Eigen::Map<const Eigen::VectorXd>& arg) {
   const bool propto = (variant & kCategoricalPropto) != 0;
   if (variant & kCategoricalLogit) {
-    static constexpr const char* function = "categorical_logit_lpmf";
-    stanli::checks::check_bounded(
-        function, "categorical outcome out of support", outcome, 1, arg.size());
-    stanli::checks::check_finite(function, "log odds parameter", arg);
-    return propto ? 0.0 : arg.coeff(outcome - 1) - log_sum_exp_vec(arg);
+    return propto
+               ? 0.0
+               : cat_detail::categorical_logit_row_value(outcome, arg, nullptr);
   }
   static constexpr const char* function = "categorical_lpmf";
   stanli::checks::check_bounded(function, "Number of categories", outcome, 1,
@@ -563,13 +549,11 @@ double categorical_row_value(const KernelCtx& ctx, int64_t r, int outcome,
       stanli::checks::check_simplex(function, "Probabilities parameter", arg);
       return std::log(arg.coeff(outcome - 1));
     }
-    static constexpr const char* function = "categorical_logit_lpmf";
-    stanli::checks::check_bounded(
-        function, "categorical outcome out of support", outcome, 1, arg.size());
-    stanli::checks::check_finite(function, "log odds parameter", arg);
-    const double normalizer = log_sum_exp_vec(arg);
+    double normalizer = 0.0;
+    const double row = cat_detail::categorical_logit_row_value(
+        outcome, arg, values_only(ctx) ? nullptr : &normalizer);
     if (!values_only(ctx)) ctx.scratch[r] = normalizer;
-    return arg.coeff(outcome - 1) - normalizer;
+    return row;
   }
   return categorical_eval(ctx.variant, outcome, arg);
 }
@@ -582,15 +566,8 @@ void categorical_row_adjoint(uint8_t variant, int outcome,
     adj[outcome - 1] += out_adj / arg(outcome - 1);
     return;
   }
-  // Mirror categorical_logit_lpmf's subtraction followed by the scalar
-  // AoS-var log_sum_exp callback (rev/fun/log_sum_exp.hpp). In particular,
-  // update the selected logit first, and form the negative seed with -=
-  // from zero. Packet exp changes low bits and must not replace std::exp.
-  adj[outcome - 1] += out_adj;
-  double normalizer_adj = 0.0;
-  normalizer_adj -= out_adj;
-  for (int64_t i = 0; i < arg.size(); ++i)
-    adj[i] += normalizer_adj * std::exp(arg(i) - normalizer);
+  cat_detail::categorical_logit_row_adjoint(outcome, arg.size(), arg.data(), 1,
+                                            normalizer, adj, out_adj);
 }
 
 void categorical_fwd(KernelCtx& ctx) {
