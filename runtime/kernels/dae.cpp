@@ -37,8 +37,78 @@ namespace {
 
 constexpr const char* kDaeFunction = "dae_tol";
 
+// Reusable IDAS solver workspace cached in DaeState so repeated gradient calls
+// skip SUNDIALS context/memory/matrix/linear-solver creation.
+struct DaeUserData {
+  const DaeSpec* spec = nullptr;
+  CallbackRunner* cb = nullptr;
+  const double* theta = nullptr;
+  int64_t N = 0;
+  int64_t M = 0;
+  int64_t ns = 0;
+  bool yy_lanes = false;
+  bool yp_lanes = false;
+  bool theta_var = false;
+  std::vector<double> f, yy_adj, yp_adj, g;
+  CallbackError cb_err;
+};
+
+struct DaeCache {
+  sundials::Context context;
+  DaeUserData user_data;
+  N_Vector nv_yy = nullptr;
+  N_Vector nv_yp = nullptr;
+  N_Vector* nv_yys = nullptr;
+  N_Vector* nv_yps = nullptr;
+  void* mem = nullptr;
+  SUNMatrix A = nullptr;
+  SUNLinearSolver LS = nullptr;
+  int n_states = 0;
+  int n_sens = 0;
+  bool initialized = false;
+  bool sens_initialized = false;
+
+  DaeCache() = default;
+  DaeCache(const DaeCache&) = delete;
+  DaeCache& operator=(const DaeCache&) = delete;
+  ~DaeCache() { reset(); }
+
+  void reset() {
+    if (LS) {
+      SUNLinSolFree(LS);
+      LS = nullptr;
+    }
+    if (A) {
+      SUNMatDestroy(A);
+      A = nullptr;
+    }
+    if (mem) IDAFree(&mem);
+    if (nv_yys) {
+      N_VDestroyVectorArray(nv_yys, n_sens);
+      nv_yys = nullptr;
+    }
+    if (nv_yps) {
+      N_VDestroyVectorArray(nv_yps, n_sens);
+      nv_yps = nullptr;
+    }
+    if (nv_yy) {
+      N_VDestroy(nv_yy);
+      nv_yy = nullptr;
+    }
+    if (nv_yp) {
+      N_VDestroy(nv_yp);
+      nv_yp = nullptr;
+    }
+    n_states = 0;
+    n_sens = 0;
+    initialized = false;
+    sens_initialized = false;
+  }
+};
+
 struct DaeState : KernelState {
   CallbackRunner runner;
+  DaeCache cache;
 };
 
 KernelState* make_dae_state(const KernelShape&) { return new DaeState(); }
@@ -48,28 +118,30 @@ KernelState* make_dae_state(const KernelShape&) { return new DaeState(); }
 // sensitivity lanes are yy0's when active, then yp0's, then theta's.
 class DaeSolve {
  public:
-  DaeSolve(const DaeSpec& spec, CallbackRunner& cb, const double* theta,
-           int64_t N, bool yy_lanes, bool yp_lanes, bool theta_lanes, int64_t M)
-      : spec_(spec),
-        cb_(cb),
-        theta_(theta),
+  DaeSolve(DaeCache& cache, const DaeSpec& spec, CallbackRunner& cb,
+           const double* theta, int64_t N, bool yy_lanes, bool yp_lanes,
+           bool theta_lanes, int64_t M)
+      : cache_(cache),
         N_(N),
         M_(theta_lanes ? M : 0),
         ns_((yy_lanes ? N : 0) + (yp_lanes ? N : 0) + M_),
         yy_lanes_(yy_lanes),
         yp_lanes_(yp_lanes),
-        theta_var_(theta_lanes) {}
+        theta_var_(theta_lanes) {
+    DaeUserData& ud = cache_.user_data;
+    ud.spec = &spec;
+    ud.cb = &cb;
+    ud.theta = theta;
+    ud.N = N_;
+    ud.M = M_;
+    ud.ns = ns_;
+    ud.yy_lanes = yy_lanes_;
+    ud.yp_lanes = yp_lanes_;
+    ud.theta_var = theta_var_;
+    ud.cb_err.clear();
+  }
   DaeSolve(const DaeSolve&) = delete;
   DaeSolve& operator=(const DaeSolve&) = delete;
-  ~DaeSolve() {
-    if (LS_) SUNLinSolFree(LS_);
-    if (A_) SUNMatDestroy(A_);
-    if (mem_) IDAFree(&mem_);
-    if (nv_yy_) N_VDestroy(nv_yy_);
-    if (nv_yp_) N_VDestroy(nv_yp_);
-    if (nv_yys_) N_VDestroyVectorArray(nv_yys_, (int)ns_);
-    if (nv_yps_) N_VDestroyVectorArray(nv_yps_, (int)ns_);
-  }
 
   // Solves from (yy0, yp0) at t0 to each of ts. Writes the states into
   // out (ts.size() * N) and, with sensitivities, each output's row of the
@@ -80,64 +152,107 @@ class DaeSolve {
            int64_t max_num_steps, double* out, double* J, int64_t W) {
     using stan::math::idas_check;
     const int n = (int)N_;
-    nv_yy_ = N_VNew_Serial(n, context_);
-    if (!nv_yy_) throw std::bad_alloc();
-    nv_yp_ = N_VNew_Serial(n, context_);
-    if (!nv_yp_) throw std::bad_alloc();
-    mem_ = IDACreate(context_);
-    if (!mem_) throw std::bad_alloc();
-    A_ = SUNDenseMatrix(n, n, context_);
-    if (!A_) throw std::bad_alloc();
-    LS_ = SUNLinSol_Dense(nv_yy_, A_, context_);
-    if (!LS_) throw std::bad_alloc();
-    for (int i = 0; i < n; ++i) {
-      NV_Ith_S(nv_yy_, i) = yy0[i];
-      NV_Ith_S(nv_yp_, i) = yp0[i];
-    }
-    CHECK_IDAS_CALL(IDAInit(mem_, idas_res, t0, nv_yy_, nv_yp_));
-    CHECK_IDAS_CALL(IDASetUserData(mem_, static_cast<void*>(this)));
-    CHECK_IDAS_CALL(IDASetLinearSolver(mem_, LS_, A_));
     const int ns = (int)ns_;
-    if (ns > 0) {
-      nv_yys_ = N_VCloneVectorArray(ns, nv_yy_);
-      nv_yps_ = N_VCloneVectorArray(ns, nv_yp_);
-      if (!nv_yys_ || !nv_yps_) throw std::bad_alloc();
-      for (int is = 0; is < ns; ++is) {
-        N_VConst(RCONST(0.0), nv_yys_[is]);
-        N_VConst(RCONST(0.0), nv_yps_[is]);
+    if (!cache_.mem || cache_.n_states != n || cache_.n_sens != ns) {
+      cache_.reset();
+      cache_.nv_yy = N_VNew_Serial(n, cache_.context);
+      if (!cache_.nv_yy) throw std::bad_alloc();
+      cache_.nv_yp = N_VNew_Serial(n, cache_.context);
+      if (!cache_.nv_yp) {
+        cache_.reset();
+        throw std::bad_alloc();
       }
-      if (yy_lanes_)
-        for (int i = 0; i < n; ++i) NV_Ith_S(nv_yys_[i], i) = 1.0;
-      if (yp_lanes_) {
-        const int first = yy_lanes_ ? n : 0;
-        for (int i = 0; i < n; ++i) NV_Ith_S(nv_yps_[i + first], i) = 1.0;
+      cache_.mem = IDACreate(cache_.context);
+      if (!cache_.mem) {
+        cache_.reset();
+        throw std::bad_alloc();
       }
-      CHECK_IDAS_CALL(IDASensInit(mem_, ns, IDA_STAGGERED, idas_sens_res,
-                                  nv_yys_, nv_yps_));
+      cache_.A = SUNDenseMatrix(n, n, cache_.context);
+      if (!cache_.A) {
+        cache_.reset();
+        throw std::bad_alloc();
+      }
+      cache_.LS = SUNLinSol_Dense(cache_.nv_yy, cache_.A, cache_.context);
+      if (!cache_.LS) {
+        cache_.reset();
+        throw std::bad_alloc();
+      }
+      if (ns > 0) {
+        cache_.nv_yys = N_VCloneVectorArray(ns, cache_.nv_yy);
+        cache_.nv_yps = N_VCloneVectorArray(ns, cache_.nv_yp);
+        if (!cache_.nv_yys || !cache_.nv_yps) {
+          cache_.reset();
+          throw std::bad_alloc();
+        }
+      }
+      cache_.n_states = n;
+      cache_.n_sens = ns;
     }
 
-    // idas_integrator::operator().
-    void* mem = mem_;
-    N_Vector& yy = nv_yy_;
-    N_Vector& yp = nv_yp_;
-    N_Vector* yys = nv_yys_;
-    N_Vector* yps = nv_yps_;
-    CHECK_IDAS_CALL(IDASStolerances(mem, rtol, atol));
-    CHECK_IDAS_CALL(IDASetMaxNumSteps(mem, max_num_steps));
-    if (ns > 0) {
-      CHECK_IDAS_CALL(IDASensEEtolerances(mem));
-      CHECK_IDAS_CALL(IDAGetSensConsistentIC(mem, yys, yps));
-    }
-    double t1 = t0;
-    for (size_t i = 0; i < ts.size(); ++i) {
-      check(IDASolve(mem, ts[i], &t1, yy, yp, IDA_NORMAL),
-            "IDASolve(mem, ts[i], &t1, yy, yp, IDA_NORMAL)");
-      if (ns > 0) check(IDAGetSens(mem, &t1, yys), "IDAGetSens(mem, &t1, yys)");
-      for (int k = 0; k < n; ++k) {
-        const int64_t o = (int64_t)i * N_ + k;
-        out[o] = NV_Ith_S(yy, k);
-        for (int j = 0; j < ns; ++j) J[o * W + column(j)] = NV_Ith_S(yys[j], k);
+    try {
+      void* mem = cache_.mem;
+      N_Vector& yy = cache_.nv_yy;
+      N_Vector& yp = cache_.nv_yp;
+      N_Vector* yys = cache_.nv_yys;
+      N_Vector* yps = cache_.nv_yps;
+      for (int i = 0; i < n; ++i) {
+        NV_Ith_S(yy, i) = yy0[i];
+        NV_Ith_S(yp, i) = yp0[i];
       }
+      if (!cache_.initialized) {
+        CHECK_IDAS_CALL(IDAInit(mem, idas_res, t0, yy, yp));
+        CHECK_IDAS_CALL(IDASetLinearSolver(mem, cache_.LS, cache_.A));
+        cache_.initialized = true;
+      } else {
+        CHECK_IDAS_CALL(IDAReInit(mem, t0, yy, yp));
+      }
+      // IDASensInit snapshots ida_user_data once, so pass the stable address
+      // inside DaeCache.
+      CHECK_IDAS_CALL(
+          IDASetUserData(mem, static_cast<void*>(&cache_.user_data)));
+      if (ns > 0) {
+        for (int is = 0; is < ns; ++is) {
+          N_VConst(RCONST(0.0), yys[is]);
+          N_VConst(RCONST(0.0), yps[is]);
+        }
+        if (yy_lanes_)
+          for (int i = 0; i < n; ++i) NV_Ith_S(yys[i], i) = 1.0;
+        if (yp_lanes_) {
+          const int first = yy_lanes_ ? n : 0;
+          for (int i = 0; i < n; ++i) NV_Ith_S(yps[i + first], i) = 1.0;
+        }
+        if (!cache_.sens_initialized) {
+          CHECK_IDAS_CALL(
+              IDASensInit(mem, ns, IDA_STAGGERED, idas_sens_res, yys, yps));
+          cache_.sens_initialized = true;
+        } else {
+          CHECK_IDAS_CALL(IDASensReInit(mem, IDA_STAGGERED, yys, yps));
+        }
+      }
+
+      // idas_integrator::operator().
+      CHECK_IDAS_CALL(IDASStolerances(mem, rtol, atol));
+      CHECK_IDAS_CALL(IDASetMaxNumSteps(mem, max_num_steps));
+      if (ns > 0) {
+        CHECK_IDAS_CALL(IDASensEEtolerances(mem));
+        CHECK_IDAS_CALL(IDAGetSensConsistentIC(mem, yys, yps));
+      }
+      double t1 = t0;
+      for (size_t i = 0; i < ts.size(); ++i) {
+        check(IDASolve(mem, ts[i], &t1, yy, yp, IDA_NORMAL),
+              "IDASolve(mem, ts[i], &t1, yy, yp, IDA_NORMAL)");
+        if (ns > 0)
+          check(IDAGetSens(mem, &t1, yys), "IDAGetSens(mem, &t1, yys)");
+        for (int k = 0; k < n; ++k) {
+          const int64_t o = (int64_t)i * N_ + k;
+          out[o] = NV_Ith_S(yy, k);
+          for (int j = 0; j < ns; ++j)
+            J[o * W + column(j)] = NV_Ith_S(yys[j], k);
+        }
+      }
+    } catch (...) {
+      cache_.reset();
+      throw;
     }
   }
 
@@ -155,22 +270,22 @@ class DaeSolve {
   // the exception that a callback raised inside it: Stan Math's callbacks
   // throw through IDAS, ours return -1 and keep the exception.
   void check(int flag, const char* call) {
-    cb_err_.rethrow();
+    cache_.user_data.cb_err.rethrow();
     stan::math::idas_check(flag, call);
   }
 
   template <typename Fn>
   static int guarded(void* user, Fn&& fn) {
-    auto* self = static_cast<DaeSolve*>(user);
-    return self->cb_err_.guard([&] { fn(*self); });
+    auto* self = static_cast<DaeUserData*>(user);
+    return self->cb_err.guard([&] { fn(*self); });
   }
 
   // dae_system::idas_res: the residual on doubles.
   static int idas_res(double t, N_Vector yy, N_Vector yp, N_Vector rr,
                       void* user) {
-    return guarded(user, [&](DaeSolve& d) {
-      run_callback(d.cb_, t, NV_DATA_S(yy), NV_DATA_S(yp), d.theta_,
-                   d.spec_.x_r.data(), NV_DATA_S(rr));
+    return guarded(user, [&](DaeUserData& d) {
+      run_callback(*d.cb, t, NV_DATA_S(yy), NV_DATA_S(yp), d.theta,
+                   d.spec->x_r.data(), NV_DATA_S(rr));
     });
   }
 
@@ -181,21 +296,21 @@ class DaeSolve {
   static int idas_sens_res(int ns, double t, N_Vector yy, N_Vector yp, N_Vector,
                            N_Vector* yys, N_Vector* yps, N_Vector* ress,
                            void* user, N_Vector, N_Vector, N_Vector) {
-    return guarded(user, [&](DaeSolve& d) {
-      const int n = (int)d.N_;
-      const int m = (int)d.M_;
+    return guarded(user, [&](DaeUserData& d) {
+      const int n = (int)d.N;
+      const int m = (int)d.M;
       for (int i = 0; i < ns; ++i) N_VConst(0.0, ress[i]);
-      d.cb_.pack(t, NV_DATA_S(yy), NV_DATA_S(yp), d.theta_, d.spec_.x_r.data());
-      d.f_.resize((size_t)d.spec_.prog->n_outputs());
-      d.yy_adj_.resize((size_t)n);
-      d.yp_adj_.resize((size_t)n);
-      d.g_.resize((size_t)m);
-      const int64_t n_theta = d.spec_.prog->callback.n_theta;
-      d.cb_.jacobian_rows(d.f_.data(), [&](size_t row, const double* grad) {
+      d.cb->pack(t, NV_DATA_S(yy), NV_DATA_S(yp), d.theta, d.spec->x_r.data());
+      d.f.resize((size_t)d.spec->prog->n_outputs());
+      d.yy_adj.resize((size_t)n);
+      d.yp_adj.resize((size_t)n);
+      d.g.resize((size_t)m);
+      const int64_t n_theta = d.spec->prog->callback.n_theta;
+      d.cb->jacobian_rows(d.f.data(), [&](size_t row, const double* grad) {
         const int i = (int)row;
         for (int k = 0; k < n; ++k) {
-          d.yy_adj_[(size_t)k] = 0.0 + grad[1 + k];
-          d.yp_adj_[(size_t)k] = 0.0 + grad[1 + n + k];
+          d.yy_adj[(size_t)k] = 0.0 + grad[1 + k];
+          d.yp_adj[(size_t)k] = 0.0 + grad[1 + n + k];
         }
         for (int j = 0; j < ns; ++j) {
           auto yysp = N_VGetArrayPointer(yys[j]);
@@ -203,35 +318,24 @@ class DaeSolve {
           auto ressp = N_VGetArrayPointer(ress[j]);
           for (int k = 0; k < n; ++k) {
             ressp[i] +=
-                d.yy_adj_[(size_t)k] * yysp[k] + d.yp_adj_[(size_t)k] * ypsp[k];
+                d.yy_adj[(size_t)k] * yysp[k] + d.yp_adj[(size_t)k] * ypsp[k];
           }
         }
-        if (d.theta_var_) {
+        if (d.theta_var) {
           for (int j = 0; j < m; ++j)
-            d.g_[(size_t)j] = j < n_theta ? 0.0 + grad[1 + 2 * n + j] : 0.0;
+            d.g[(size_t)j] = j < n_theta ? 0.0 + grad[1 + 2 * n + j] : 0.0;
           for (int j = 0; j < m; ++j) {
             auto ressp = N_VGetArrayPointer(ress[ns - m + j]);
-            ressp[i] += d.g_[(size_t)j];
+            ressp[i] += d.g[(size_t)j];
           }
         }
       });
     });
   }
 
-  const DaeSpec& spec_;
-  CallbackRunner& cb_;
-  const double* theta_;
+  DaeCache& cache_;
   const int64_t N_, M_, ns_;
   const bool yy_lanes_, yp_lanes_, theta_var_;
-  sundials::Context context_;
-  N_Vector nv_yy_ = nullptr, nv_yp_ = nullptr;
-  N_Vector* nv_yys_ = nullptr;
-  N_Vector* nv_yps_ = nullptr;
-  void* mem_ = nullptr;
-  SUNMatrix A_ = nullptr;
-  SUNLinearSolver LS_ = nullptr;
-  std::vector<double> f_, yy_adj_, yp_adj_, g_;
-  CallbackError cb_err_;
 };
 
 // dae_tol_impl's checks, in its order, with its messages.
@@ -297,15 +401,18 @@ void dae_fwd(KernelCtx& ctx) {
     throw std::runtime_error("OP_DAE output shape does not match solve times");
 
   CallbackRunner local_runner;
+  DaeCache local_cache;
   CallbackRunner& runner =
       ctx.state ? static_cast<DaeState*>(ctx.state)->runner : local_runner;
+  DaeCache& cache =
+      ctx.state ? static_cast<DaeState*>(ctx.state)->cache : local_cache;
   runner.bind(spec.prog);
   const bool yy_lanes = (mask & 0x1u) != 0;
   const bool yp_lanes = (mask & 0x2u) != 0;
   const bool theta_lanes = (mask & 0x4u) != 0;
   const int64_t W = 2 * S + P;
   if (mask != 0) std::fill(ctx.scratch, ctx.scratch + ctx.out.len * W, 0.0);
-  DaeSolve solve(spec, runner, ctx.in[2].data, S, yy_lanes, yp_lanes,
+  DaeSolve solve(cache, spec, runner, ctx.in[2].data, S, yy_lanes, yp_lanes,
                  theta_lanes, P);
   solve.run(ctx.in[0].data, ctx.in[1].data, t0, ts, rtol, atol, max_steps,
             ctx.out.data, ctx.scratch, W);

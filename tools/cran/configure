@@ -13,8 +13,12 @@ machine=`$CC -dumpmachine 2>/dev/null`
 if [ -z "$machine" ]; then
   machine=`uname -m`
 fi
+apple_accelerate=
 case "$machine" in
   x86_64* | amd64* | i?86*) arch_cppflags= ;;
+  arm64*apple-darwin* | aarch64*apple-darwin*)
+    arch_cppflags="-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false -DSTANLI_ACCELERATE=1"
+    apple_accelerate=1 ;;
   *emscripten*)
     arch_cppflags="-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false -USTAN_THREADS" ;;
   *) arch_cppflags=-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false ;;
@@ -54,6 +58,15 @@ if $cxx $cxxstd -ffp-contract=off $cxxpicflags $cxxflags -S \
 fi
 rm -rf conftest.dir
 libs=`"${R_HOME}/bin/Rscript" tools/ldflags.R "$machine"` || exit 1
+if [ -n "$apple_accelerate" ]; then
+  # On Apple silicon macOS, link Accelerate for the large dense kernels
+  # (matching CMakeLists.txt). dense_blas.cpp and blas_threads.cpp declare
+  # all entry points directly without Accelerate headers or
+  # __builtin_available, weak-importing macOS 13.3+/15+ symbols so the shared
+  # library still loads on macOS 11 and enables acceleration only when
+  # BLASSetThreading exists.
+  libs="$libs -framework Accelerate"
+fi
 # GNU ld holds the symbol tables of every input file in memory while it
 # links. With the debug information from R's -g, that made the link the
 # largest step of the install on Linux: 3.5 GiB with GCC 13.3 and Eigen 3.4,
@@ -84,5 +97,8 @@ case "$arch_cppflags" in
 esac
 case "$libs" in
   *--no-keep-memory*) echo "stanli: linking with -Wl,--no-keep-memory" ;;
+esac
+case "$libs" in
+  *"-framework Accelerate"*) echo "stanli: linking with -framework Accelerate" ;;
 esac
 exit 0

@@ -555,6 +555,21 @@ class ConfigureTest(unittest.TestCase):
             "PKG_CPPFLAGS = -Iinclude "
             "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false\n" + self.LIBS)
 
+    def test_apple_silicon_enables_accelerate(self):
+        for triple in ("arm64-apple-darwin24.0.0",
+                       "aarch64-apple-darwin23.6.0"):
+            with self.subTest(triple=triple):
+                self.assertEqual(
+                    self.run_configure(triple),
+                    "PKG_CPPFLAGS = -Iinclude "
+                    "-DBOOST_MATH_PROMOTE_DOUBLE_POLICY=false "
+                    "-DSTANLI_ACCELERATE=1\n" +
+                    self.LIBS.replace("-ltbb", "-ltbb -framework Accelerate"))
+
+    def test_intel_macos_keeps_accelerate_off(self):
+        self.assertEqual(self.run_configure("x86_64-apple-darwin23.6.0"),
+                         "PKG_CPPFLAGS = -Iinclude \n" + self.LIBS)
+
     def test_emscripten_disables_threads_and_promotion(self):
         self.assertEqual(
             self.run_configure("wasm32-unknown-emscripten"),

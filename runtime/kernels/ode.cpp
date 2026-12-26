@@ -45,7 +45,6 @@
 // Include only the Boost.Odeint steppers, algebras, and integrators used by
 // ode.cpp, ode_ckrk.hpp, and ode_rk45.hpp, and guard out the umbrella
 // <boost/numeric/odeint.hpp> that Stan Math's ode_{ckrk,rk45}.hpp include.
-#include <boost/numeric/odeint/algebra/array_algebra.hpp>
 #include <boost/numeric/odeint/algebra/default_operations.hpp>
 #include <boost/numeric/odeint/algebra/range_algebra.hpp>
 #include <boost/numeric/odeint/algebra/vector_space_algebra.hpp>
@@ -72,7 +71,6 @@
 #include <stan/math/prim/functor/ode_store_sensitivities.hpp>
 
 #include <algorithm>
-#include <array>
 #include <cvodes/cvodes.h>
 #include <exception>
 #include <functional>
@@ -210,18 +208,6 @@ struct DirectRkErrorChecker {
   }
 };
 
-using DirectRkDopri5Base = boost::numeric::odeint::runge_kutta_dopri5<
-    std::vector<double>, double, std::vector<double>, double,
-    boost::numeric::odeint::range_algebra,
-    boost::numeric::odeint::default_operations,
-    boost::numeric::odeint::initially_resizer>;
-using DirectRkDopri5Controlled = boost::numeric::odeint::controlled_runge_kutta<
-    DirectRkDopri5Base, DirectRkErrorChecker,
-    boost::numeric::odeint::default_step_adjuster<double, double>,
-    boost::numeric::odeint::initially_resizer>;
-using DirectRkDopri5Dense =
-    boost::numeric::odeint::dense_output_runge_kutta<DirectRkDopri5Controlled>;
-
 using DirectRkCkrkBase = boost::numeric::odeint::runge_kutta_cash_karp54<
     std::vector<double>, double, std::vector<double>, double,
     boost::numeric::odeint::range_algebra,
@@ -239,9 +225,8 @@ struct DirectRkWorkspace {
   std::vector<double> J_theta;
   std::vector<double> state;
   std::vector<double> times;
+  std::vector<double> dopri5_buf;
   DirectRkTolerances tol;
-  std::optional<DirectRkDopri5Dense> dopri5;
-  size_t dopri5_size = 0;
   std::optional<DirectRkCkrkControlled> ckrk;
   size_t ckrk_size = 0;
 
@@ -252,8 +237,6 @@ struct DirectRkWorkspace {
   DirectRkWorkspace& operator=(DirectRkWorkspace&&) = delete;
 
   void reset_steppers() {
-    dopri5.reset();
-    dopri5_size = 0;
     ckrk.reset();
     ckrk_size = 0;
   }
@@ -355,8 +338,8 @@ class DirectRkDerivative {
     const ir::CallbackLayout& L = program_.callback;
     const size_t n_y = (size_t)L.n_y;
     const size_t n_th = (size_t)L.n_theta;
-    workspace_.f.resize(n_y);
-    workspace_.J_y.resize(n_y * n_y);
+    if (workspace_.f.size() != n_y) workspace_.f.resize(n_y);
+    if (workspace_.J_y.size() != n_y * n_y) workspace_.J_y.resize(n_y * n_y);
     if constexpr (ThetaAutodiff) {
       // Columns past n_th stay zero: no call writes them.
       if (workspace_.J_theta.size() != n_y * theta_source_)
@@ -437,7 +420,7 @@ class DirectRkSystem {
     const size_t expected = expected_size();
     if (z.size() != expected)
       throw std::runtime_error("coupled RK state has unexpected size");
-    dz.resize(expected);
+    if (dz.size() != expected) dz.resize(expected);
     eval_raw(z.data(), dz.data(), t);
   }
 
@@ -596,221 +579,217 @@ DirectSolveSetup prepare_direct_solve(KernelCtx& ctx, const OdeSpec& spec,
                           function_name, rtol,         atol,    max_steps};
 }
 
-// Stack-backed fixed-dimension RHS evaluator (no Boost.Odeint dependency).
-// Shares the same left-to-right sens_rhs_dot grouping as DirectRkSystem so
-// ODE solutions and sensitivities remain bit-identical while keeping f, J_y,
-// and J_theta on the stack with compile-time (S, P) loop bounds.
-// Boost.Odeint steppers live in run_bucketed_direct_rk<KCap> so only 6
-// stepper pairs are instantiated instead of a 2D (S, P) template grid.
-constexpr size_t kMaxBucketedRkCoupled = 24;
+// Contiguous flat-buffer Dormand-Prince 5(4) dense-output integrator matching
+// Boost.Odeint's runge_kutta_dopri5 + controlled_runge_kutta +
+// dense_output_runge_kutta + integrate_times arithmetic and control flow
+// bit-for-bit without instantiating a per-(S, P, K) Boost.Odeint template
+// grid. Uses stack storage for small coupled systems (K <= 24) and reuses
+// workspace.dopri5_buf for larger ones.
+template <class Rhs, class ObserveRaw>
+void integrate_dopri5_direct(size_t n, const double* y0,
+                             const std::vector<double>& times, double atol,
+                             double rtol, int64_t max_steps,
+                             std::vector<double>& heap_buf, Rhs& rhs,
+                             ObserveRaw& observe_raw) {
+  using boost::numeric::odeint::no_progress_error;
+  using boost::numeric::odeint::step_adjustment_error;
+  using boost::numeric::odeint::detail::less_eq_with_sign;
 
-template <size_t S, size_t P, bool YAutodiff, bool ThetaAutodiff>
-class FixedDirectRkRhs {
- public:
-  static constexpr size_t kYLanes = YAutodiff ? S : 0;
-  static constexpr size_t kJThetaSize = S * (ThetaAutodiff ? P : 1);
-
-  FixedDirectRkRhs(const OdeSpec& spec, const double* theta,
-                   DirectRkWorkspace& workspace,
-                   const ir::FastCallbackFn& fast_cb)
-      : layout_(spec.prog->callback),
-        exact_(spec.direct_rk_enabled && spec.direct_rk != nullptr),
-        theta_(theta),
-        x_r_(spec.x_r.data()),
-        workspace_(workspace),
-        fast_cb_(fast_cb) {
-    if (!workspace_.callback) workspace_.callback.reset(spec.prog);
-    if constexpr (ThetaAutodiff) J_theta_.fill(0.0);
-  }
-
-  void eval_raw(const double* z, double* dz, double t) const {
-    if constexpr (!YAutodiff && !ThetaAutodiff) {
-      if (!CallbackRunner::call_values_flat(fast_cb_, layout_, t, z, nullptr,
-                                            theta_, x_r_, dz)) {
-        run_callback(workspace_.callback, t, z, nullptr, theta_, x_r_, dz);
-      }
-      return;
-    }
-
-    double f[S];
-    double J_y[S * S];
-    const size_t n_th = static_cast<size_t>(layout_.n_theta);
-    if (exact_) {
-      const double* inputs[4] = {&t, z, nullptr, nullptr};
-      size_t n_inputs = 2;
-      if (n_th) inputs[n_inputs++] = theta_;
-      if (layout_.n_xr) inputs[n_inputs++] = x_r_;
-      double* cols[4] = {nullptr, J_y, nullptr, nullptr};
-      const int64_t stride[4] = {0, static_cast<int64_t>(S),
-                                 static_cast<int64_t>(P), 0};
-      if constexpr (ThetaAutodiff) {
-        if (n_th) cols[2] = J_theta_.data();
-      }
-      const ir::JacobianIo io{inputs, f, cols, stride};
-      if (fast_cb_.has_jac())
-        CallbackRunner::call_jac_flat(fast_cb_, io, workspace_.callback);
-      else
-        workspace_.callback.jacobian(io);
-    } else {
-      workspace_.callback.pack(t, z, nullptr, theta_, x_r_);
-      workspace_.callback.jacobian_rows(f, [&](size_t r, const double* g) {
-        for (size_t c = 0; c < S; ++c) J_y[r * S + c] = 0.0 + g[1 + c];
-        if constexpr (ThetaAutodiff)
-          for (size_t c = 0; c < n_th; ++c)
-            J_theta_[r * P + c] = 0.0 + g[1 + S + c];
-      });
-    }
-
-    for (size_t output = 0; output < S; ++output) {
-      dz[output] = f[output];
-      const double* jy_row = J_y + output * S;
-      if constexpr (YAutodiff) {
-        for (size_t lane = 0; lane < S; ++lane) {
-          const size_t off = S + S * lane;
-          dz[off + output] = sens_rhs_dot(jy_row, z + off, S, 0.0);
-        }
-      }
-      if constexpr (ThetaAutodiff) {
-        for (size_t lane = 0; lane < P; ++lane) {
-          const size_t off = S + S * (kYLanes + lane);
-          dz[off + output] =
-              sens_rhs_dot(jy_row, z + off, S, J_theta_[output * P + lane]);
-        }
-      }
-    }
-  }
-
- private:
-  ir::CallbackLayout layout_;
-  bool exact_;
-  const double* theta_;
-  const double* x_r_;
-  DirectRkWorkspace& workspace_;
-  ir::FastCallbackFn fast_cb_;
-  mutable std::array<double, kJThetaSize> J_theta_{};
-};
-
-// Exact K-sized stack Boost.Odeint stepper with direct (non-erased) RHS and
-// observer calls. Keeps default_error_checker(atol, rtol) by value and all
-// stepper buffers on the stack (no heap pointer or tolerance-pointer aliasing).
-template <size_t K, class Rhs, class ObserveRaw>
-void run_fixed_k_direct_rk(const OdeSpec& spec, const DirectSolveSetup& setup,
-                           DirectRkWorkspace& workspace, Rhs& rhs,
-                           ObserveRaw& observe_raw) {
-  using boost::numeric::odeint::array_algebra;
-  using boost::numeric::odeint::integrate_times;
-  using boost::numeric::odeint::make_controlled;
-  using boost::numeric::odeint::make_dense_output;
-  using boost::numeric::odeint::max_step_checker;
-  using boost::numeric::odeint::runge_kutta_cash_karp54;
-  using boost::numeric::odeint::runge_kutta_dopri5;
-  using State = std::array<double, K>;
-
-  State state;
-  std::copy_n(workspace.state.data(), K, state.data());
-  auto sys_adapter = [&](const State& z, State& dz, double t) {
-    rhs.eval_raw(z.data(), dz.data(), t);
-  };
-  auto obs_adapter = [&](const State& st, double) { observe_raw(st.data()); };
-
-  if (spec.solver == OdeSpec::RK45) {
-    integrate_times(
-        make_dense_output(
-            setup.atol, setup.rtol,
-            runge_kutta_dopri5<State, double, State, double, array_algebra>()),
-        std::ref(sys_adapter), state, workspace.times.begin(),
-        workspace.times.end(), 0.1, obs_adapter,
-        max_step_checker(setup.max_steps));
+  constexpr size_t kNumBufs = 10;
+  constexpr size_t kStackMaxN = 24;
+  double stack_buf[kNumBufs * kStackMaxN];
+  double* base = nullptr;
+  if (n <= kStackMaxN) {
+    base = stack_buf;
   } else {
-    integrate_times(
-        make_controlled(setup.atol, setup.rtol,
-                        runge_kutta_cash_karp54<State, double, State, double,
-                                                array_algebra>()),
-        std::ref(sys_adapter), state, workspace.times.begin(),
-        workspace.times.end(), 0.1, obs_adapter,
-        max_step_checker(setup.max_steps));
+    const size_t need = kNumBufs * n;
+    if (heap_buf.size() < need) heap_buf.resize(need);
+    base = heap_buf.data();
   }
-}
+  double* x1 = base + 0 * n;
+  double* x2 = base + 1 * n;
+  double* d1 = base + 2 * n;
+  double* d2 = base + 3 * n;
+  double* x_tmp = base + 4 * n;
+  double* k2 = base + 5 * n;
+  double* k3 = base + 6 * n;
+  double* k4 = base + 7 * n;
+  double* k5 = base + 8 * n;
+  double* k6 = base + 9 * n;
 
-template <size_t S, size_t P, bool YAutodiff, bool ThetaAutodiff,
-          class ObserveRaw>
-bool try_fixed_rhs_sp(const KernelCtx& ctx, const OdeSpec& spec,
-                      const DirectSolveSetup& setup,
-                      DirectRkWorkspace& workspace,
-                      const ir::FastCallbackFn& fast_cb,
-                      ObserveRaw& observe_raw) {
-  constexpr size_t kCoupled =
-      S * (1 + (YAutodiff ? S : 0) + (ThetaAutodiff ? P : 0));
-  if constexpr (kCoupled <= kMaxBucketedRkCoupled) {
-    FixedDirectRkRhs<S, P, YAutodiff, ThetaAutodiff> rhs(spec, ctx.in[1].data,
-                                                         workspace, fast_cb);
-    run_fixed_k_direct_rk<kCoupled>(spec, setup, workspace, rhs, observe_raw);
-    return true;
-  } else {
-    (void)ctx, (void)spec, (void)setup, (void)workspace, (void)fast_cb;
-    (void)observe_raw;
-    return false;
-  }
-}
+  constexpr double a2 = 1.0 / 5.0;
+  constexpr double a3 = 3.0 / 10.0;
+  constexpr double a4 = 4.0 / 5.0;
+  constexpr double a5 = 8.0 / 9.0;
 
-template <size_t S, bool YAutodiff, bool ThetaAutodiff, class ObserveRaw>
-bool try_fixed_rhs_s(const KernelCtx& ctx, const OdeSpec& spec,
-                     const DirectSolveSetup& setup,
-                     DirectRkWorkspace& workspace,
-                     const ir::FastCallbackFn& fast_cb,
-                     ObserveRaw& observe_raw) {
-  if constexpr (!ThetaAutodiff) {
-    // P is unused when theta is inactive: one instantiation handles any P
-    // (including P == 0 and P > 6).
-    return try_fixed_rhs_sp<S, 0, YAutodiff, false>(ctx, spec, setup, workspace,
-                                                    fast_cb, observe_raw);
-  } else {
-    switch (setup.theta_source) {
-      case 1:
-        return try_fixed_rhs_sp<S, 1, YAutodiff, true>(
-            ctx, spec, setup, workspace, fast_cb, observe_raw);
-      case 2:
-        return try_fixed_rhs_sp<S, 2, YAutodiff, true>(
-            ctx, spec, setup, workspace, fast_cb, observe_raw);
-      case 3:
-        return try_fixed_rhs_sp<S, 3, YAutodiff, true>(
-            ctx, spec, setup, workspace, fast_cb, observe_raw);
-      case 4:
-        return try_fixed_rhs_sp<S, 4, YAutodiff, true>(
-            ctx, spec, setup, workspace, fast_cb, observe_raw);
-      case 5:
-        return try_fixed_rhs_sp<S, 5, YAutodiff, true>(
-            ctx, spec, setup, workspace, fast_cb, observe_raw);
-      case 6:
-        return try_fixed_rhs_sp<S, 6, YAutodiff, true>(
-            ctx, spec, setup, workspace, fast_cb, observe_raw);
-      default:
-        return false;
+  constexpr double b21 = 1.0 / 5.0;
+  constexpr double b31 = 3.0 / 40.0;
+  constexpr double b32 = 9.0 / 40.0;
+  constexpr double b41 = 44.0 / 45.0;
+  constexpr double b42 = -56.0 / 15.0;
+  constexpr double b43 = 32.0 / 9.0;
+  constexpr double b51 = 19372.0 / 6561.0;
+  constexpr double b52 = -25360.0 / 2187.0;
+  constexpr double b53 = 64448.0 / 6561.0;
+  constexpr double b54 = -212.0 / 729.0;
+  constexpr double b61 = 9017.0 / 3168.0;
+  constexpr double b62 = -355.0 / 33.0;
+  constexpr double b63 = 46732.0 / 5247.0;
+  constexpr double b64 = 49.0 / 176.0;
+  constexpr double b65 = -5103.0 / 18656.0;
+
+  constexpr double c1 = 35.0 / 384.0;
+  constexpr double c3 = 500.0 / 1113.0;
+  constexpr double c4 = 125.0 / 192.0;
+  constexpr double c5 = -2187.0 / 6784.0;
+  constexpr double c6 = 11.0 / 84.0;
+
+  constexpr double dc1 = c1 - 5179.0 / 57600.0;
+  constexpr double dc3 = c3 - 7571.0 / 16695.0;
+  constexpr double dc4 = c4 - 393.0 / 640.0;
+  constexpr double dc5 = c5 - (-92097.0) / 339200.0;
+  constexpr double dc6 = c6 - 187.0 / 2100.0;
+  constexpr double dc7 = -1.0 / 40.0;
+
+  const size_t n_times = times.size();
+  if (n_times == 0) return;
+  const double last_t = times[n_times - 1];
+
+  bool cur_x1 = true;
+  bool deriv_init = false;
+  double t = times[0];
+  double t_old = 0.0;
+  double dt = 0.1;
+  std::copy_n(y0, n, x1);
+  observe_raw(y0);
+
+  size_t ti = 1;
+  int64_t step_count = 0;
+
+  while (ti < n_times) {
+    while (ti < n_times && less_eq_with_sign(times[ti], t, dt)) {
+      const double* x_old = cur_x1 ? x2 : x1;
+      const double* d_old = cur_x1 ? d2 : d1;
+      const double* d_new = cur_x1 ? d1 : d2;
+      const double h = t - t_old;
+      const double theta = (times[ti] - t_old) / h;
+      const double X1 =
+          5.0 * (2558722523.0 - 31403016.0 * theta) / 11282082432.0;
+      const double X3 =
+          100.0 * (882725551.0 - 15701508.0 * theta) / 32700410799.0;
+      const double X4 =
+          25.0 * (443332067.0 - 31403016.0 * theta) / 1880347072.0;
+      const double X5 =
+          32805.0 * (23143187.0 - 3489224.0 * theta) / 199316789632.0;
+      const double X6 = 55.0 * (29972135.0 - 7076736.0 * theta) / 822651844.0;
+      const double X7 = 10.0 * (7414447.0 - 829305.0 * theta) / 29380423.0;
+      const double theta_m_1 = theta - 1.0;
+      const double theta_sq = theta * theta;
+      const double A = theta_sq * (3.0 - 2.0 * theta);
+      const double B = theta_sq * theta_m_1;
+      const double C = theta_sq * theta_m_1 * theta_m_1;
+      const double D = theta * theta_m_1 * theta_m_1;
+      const double h1 = h * (A * c1 - C * X1 + D);
+      const double h3 = h * (A * c3 + C * X3);
+      const double h4 = h * (A * c4 - C * X4);
+      const double h5 = h * (A * c5 + C * X5);
+      const double h6 = h * (A * c6 - C * X6);
+      const double h7 = h * (B + C * X7);
+      for (size_t i = 0; i < n; ++i) {
+        x_tmp[i] = 1.0 * x_old[i] + h1 * d_old[i] + h3 * k3[i] + h4 * k4[i] +
+                   h5 * k5[i] + h6 * k6[i] + h7 * d_new[i];
+      }
+      observe_raw(x_tmp);
+      ++ti;
     }
-  }
-}
+    if (ti >= n_times) break;
 
-template <bool YAutodiff, bool ThetaAutodiff, class ObserveRaw>
-bool try_fixed_rhs_dispatch(const KernelCtx& ctx, const OdeSpec& spec,
-                            const DirectSolveSetup& setup,
-                            DirectRkWorkspace& workspace,
-                            const ir::FastCallbackFn& fast_cb,
-                            ObserveRaw& observe_raw) {
-  switch (setup.states) {
-    case 1:
-      return try_fixed_rhs_s<1, YAutodiff, ThetaAutodiff>(
-          ctx, spec, setup, workspace, fast_cb, observe_raw);
-    case 2:
-      return try_fixed_rhs_s<2, YAutodiff, ThetaAutodiff>(
-          ctx, spec, setup, workspace, fast_cb, observe_raw);
-    case 3:
-      return try_fixed_rhs_s<3, YAutodiff, ThetaAutodiff>(
-          ctx, spec, setup, workspace, fast_cb, observe_raw);
-    case 4:
-      return try_fixed_rhs_s<4, YAutodiff, ThetaAutodiff>(
-          ctx, spec, setup, workspace, fast_cb, observe_raw);
-    default:
-      return false;
+    if (!less_eq_with_sign(t + dt, last_t, dt)) {
+      dt = last_t - t;
+      deriv_init = false;
+    }
+
+    double* x_cur = cur_x1 ? x1 : x2;
+    double* d_cur = cur_x1 ? d1 : d2;
+    double* x_out = cur_x1 ? x2 : x1;
+    double* d_out = cur_x1 ? d2 : d1;
+
+    if (!deriv_init) {
+      rhs.eval_raw(x_cur, d_cur, t);
+      deriv_init = true;
+    }
+    t_old = t;
+    int failed_steps = 0;
+    for (;;) {
+      const double db21 = dt * b21;
+      for (size_t i = 0; i < n; ++i)
+        x_tmp[i] = 1.0 * x_cur[i] + db21 * d_cur[i];
+      rhs.eval_raw(x_tmp, k2, t + dt * a2);
+
+      const double db31 = dt * b31, db32 = dt * b32;
+      for (size_t i = 0; i < n; ++i)
+        x_tmp[i] = 1.0 * x_cur[i] + db31 * d_cur[i] + db32 * k2[i];
+      rhs.eval_raw(x_tmp, k3, t + dt * a3);
+
+      const double db41 = dt * b41, db42 = dt * b42, db43 = dt * b43;
+      for (size_t i = 0; i < n; ++i)
+        x_tmp[i] =
+            1.0 * x_cur[i] + db41 * d_cur[i] + db42 * k2[i] + db43 * k3[i];
+      rhs.eval_raw(x_tmp, k4, t + dt * a4);
+
+      const double db51 = dt * b51, db52 = dt * b52, db53 = dt * b53,
+                   db54 = dt * b54;
+      for (size_t i = 0; i < n; ++i)
+        x_tmp[i] = 1.0 * x_cur[i] + db51 * d_cur[i] + db52 * k2[i] +
+                   db53 * k3[i] + db54 * k4[i];
+      rhs.eval_raw(x_tmp, k5, t + dt * a5);
+
+      const double db61 = dt * b61, db62 = dt * b62, db63 = dt * b63,
+                   db64 = dt * b64, db65 = dt * b65;
+      for (size_t i = 0; i < n; ++i)
+        x_tmp[i] = 1.0 * x_cur[i] + db61 * d_cur[i] + db62 * k2[i] +
+                   db63 * k3[i] + db64 * k4[i] + db65 * k5[i];
+      rhs.eval_raw(x_tmp, k6, t + dt);
+
+      const double dc1_s = dt * c1, dc3_s = dt * c3, dc4_s = dt * c4,
+                   dc5_s = dt * c5, dc6_s = dt * c6;
+      for (size_t i = 0; i < n; ++i)
+        x_out[i] = 1.0 * x_cur[i] + dc1_s * d_cur[i] + dc3_s * k3[i] +
+                   dc4_s * k4[i] + dc5_s * k5[i] + dc6_s * k6[i];
+      rhs.eval_raw(x_out, d_out, t + dt);
+
+      const double e1 = dt * dc1, e3 = dt * dc3, e4 = dt * dc4, e5 = dt * dc5,
+                   e6 = dt * dc6, e7 = dt * dc7;
+      const double abs_dt = 1.0 * std::abs(dt);
+      double max_rel_err = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        const double err = e1 * d_cur[i] + e3 * k3[i] + e4 * k4[i] +
+                           e5 * k5[i] + e6 * k6[i] + e7 * d_out[i];
+        const double scaled =
+            std::abs(err) / (atol + rtol * (1.0 * std::abs(x_cur[i]) +
+                                            abs_dt * std::abs(d_cur[i])));
+        if (scaled > max_rel_err) max_rel_err = scaled;
+      }
+
+      if (max_rel_err > 1.0) {
+        dt *= std::max(0.9 * std::pow(max_rel_err, -1.0 / 3.0), 0.2);
+        if (failed_steps++ >= 500)
+          throw step_adjustment_error(
+              "Max number of iterations exceeded (500). A new step size was "
+              "not found.");
+        continue;
+      }
+      t += dt;
+      if (max_rel_err < 0.5) {
+        constexpr double kMinErr = 1.0 / 3125.0;  // pow(5.0, -5)
+        const double clamped = std::max(kMinErr, max_rel_err);
+        dt *= 0.9 * std::pow(clamped, -1.0 / 5.0);
+      }
+      break;
+    }
+    cur_x1 = !cur_x1;
+    if (step_count++ >= max_steps)
+      throw no_progress_error("Max number of iterations exceeded.");
   }
 }
 
@@ -876,26 +855,10 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
 
   const size_t coupled_size = workspace.state.size();
   try {
-    if constexpr (YAutodiff || ThetaAutodiff) {
-      if (coupled_size <= kMaxBucketedRkCoupled &&
-          try_fixed_rhs_dispatch<YAutodiff, ThetaAutodiff>(
-              ctx, spec, setup, workspace, fast_cb, observe_raw)) {
-        if (time_index != n_ts)
-          throw std::runtime_error(
-              "direct RK observer produced too few states");
-        return;
-      }
-    }
     if (spec.solver == OdeSpec::RK45) {
-      if (!workspace.dopri5 || workspace.dopri5_size != coupled_size) {
-        workspace.dopri5.emplace(
-            DirectRkDopri5Controlled(DirectRkErrorChecker{&workspace.tol}));
-        workspace.dopri5_size = coupled_size;
-      }
-      integrate_times(std::ref(*workspace.dopri5), std::ref(system),
-                      workspace.state, workspace.times.begin(),
-                      workspace.times.end(), 0.1, observer,
-                      max_step_checker(max_steps));
+      integrate_dopri5_direct(coupled_size, workspace.state.data(),
+                              workspace.times, atol, rtol, max_steps,
+                              workspace.dopri5_buf, system, observe_raw);
     } else {
       if (!workspace.ckrk || workspace.ckrk_size != coupled_size) {
         workspace.ckrk.emplace(DirectRkErrorChecker{&workspace.tol});
