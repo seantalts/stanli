@@ -1,3 +1,5 @@
+/// <reference lib="esnext.disposable" />
+
 export interface CompileOptions {
   code: string;
   modelOnly?: boolean;
