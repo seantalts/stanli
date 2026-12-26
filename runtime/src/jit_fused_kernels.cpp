@@ -58,6 +58,18 @@ double helper_exp(double x) noexcept { return std::exp(x); }
 double helper_poisson_exp(double x) noexcept {
   return std::fabs(x) <= 700.0 ? block_math::exp_tab(x) : std::exp(x);
 }
+void helper_poisson_fixup(const double* eta, const double* al, const int32_t* y,
+                          double* lp, double* d, int64_t m) noexcept {
+  for (int64_t i = 0; i < m; ++i) {
+    const double th = eta[i] + al[i];
+    if (!(std::fabs(th) <= 700.0)) {
+      const double e = std::exp(th);
+      const double yd = static_cast<double>(y[i]);
+      lp[i] = yd * th - e;
+      d[i] = yd - e;
+    }
+  }
+}
 double helper_log(double x) noexcept { return std::log(x); }
 double helper_log1p(double x) noexcept { return std::log1p(x); }
 // Resolve direct libm pointers (avoids trampoline call frames).
@@ -866,6 +878,10 @@ void emit_bern_tail_loop(mj::Builder& b, bool use_fma, mj::Block tail_hdr,
 bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
                            std::string* err) {
   const int lanes = target.f64_lanes();
+  if (lanes != 2 && lanes != 4) {
+    if (err) *err = "bernoulli_logit_block requires 2 or 4 f64 lanes";
+    return false;
+  }
   const bool use_fma = target.has_fma;
 
   mj::Function fn;
@@ -899,8 +915,9 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   for (int c = 0; c < n_cols; ++c)
     x_ptr[c] = b.load(mj::Type::I64, x_cols, c * 8, tag_x);
 
-  const mj::Value any_outside = emit_bern_exp_pass(b, lanes, use_fma, yt, d, m,
-                                                   tag_yt, tag_d, target.avx2);
+  const mj::Value any_outside =
+      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tag_yt, tag_d,
+                         target.avx2 || target.isa == mj::Isa::A64);
 
   // --- Loop 2: branch to fused-sums path or plain lp_d path ---
   const mj::Value can_sum = b.band(b.cmp(mj::Cond::Ne, do_sums, b.ci32(0)),
@@ -1204,6 +1221,10 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
 bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
                         std::string* err) {
   const int lanes = target.f64_lanes();
+  if (lanes != 2 && lanes != 4) {
+    if (err) *err = "bernoulli_logit_block_k1 requires 2 or 4 f64 lanes";
+    return false;
+  }
   const bool use_fma = target.has_fma;
 
   mj::Function fn;
@@ -1233,8 +1254,9 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   const mj::MemTag tag_x{5, true, false};
   const mj::MemTag tag_sum{7, false, false};
 
-  const mj::Value any_out = emit_bern_exp_pass(b, lanes, use_fma, yt, d, m,
-                                               tag_yt, tag_d, target.avx2);
+  const mj::Value any_out =
+      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tag_yt, tag_d,
+                         target.avx2 || target.isa == mj::Isa::A64);
 
   const mj::Value can_sum = b.band(b.cmp(mj::Cond::Ne, do_sums, b.ci32(0)),
                                    b.cmp(mj::Cond::Eq, any_out, b.ci32(0)));
@@ -1397,7 +1419,7 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   return mj::compile(fn, target, code, err);
 }
 
-// --- 7. poisson_log_block --------------------------------------------------
+// --- 7. poisson_log_block (2x unrolled, branchless vector loop) ------------
 
 bool build_poisson_block(const mj::Target& target, mj::Code& code,
                          std::string* err) {
@@ -1429,57 +1451,75 @@ bool build_poisson_block(const mj::Target& target, mj::Code& code,
   const mj::Value c700 = b.splat(b.cf64(700.0));
   const mj::Value zero_v = b.splat(b.cf64(0.0));
   const mj::Value all_ones_mv = b.bitcast(b.splat(b.ci64(-1)), mj::Type::MV);
+  const mj::Value zero_mv = b.bitcast(b.splat(b.ci64(0)), mj::Type::MV);
 
-  const mj::Block vhdr = b.block({mj::Type::I64});
+  const mj::Block v2hdr = b.block({mj::Type::I64, mj::Type::MV});
+  const mj::Block v2body = b.block();
+  const mj::Block vhdr = b.block({mj::Type::I64, mj::Type::MV});
   const mj::Block vbody = b.block();
-  const mj::Block vcold = b.block();
-  const mj::Block vstore = b.block({mj::Type::F64V});
+  const mj::Block fix_chk = b.block();
+  const mj::Block fix_call = b.block();
   const mj::Block thdr = b.block({mj::Type::I64});
   const mj::Block tbody = b.block();
   const mj::Block done = b.block();
 
-  b.set_cold(vcold);
+  b.set_cold(fix_call);
 
-  b.br(vhdr, {b.ci64(0)});
+  auto emit_step = [&](mj::Value off8, mj::Value off4, int32_t disp8,
+                       int32_t disp4) -> mj::Value {
+    const mj::Value theta =
+        b.add(b.load(mj::Type::F64V, b.add(eta, off8), disp8, tag_eta),
+              b.load(mj::Type::F64V, b.add(al, off8), disp8, tag_al));
+    const mj::Value in = b.cmp(mj::Cond::Le, b.abs(theta), c700);
+    const mj::Value th_safe = b.vselect(in, theta, zero_v);
+    const mj::Value ev =
+        emit_exp_tab(b, target, th_safe, tab, tag_tab, use_fma);
+    mj::Value yv = b.splat(b.cf64(0.0));
+    for (int l = 0; l < lanes; ++l) {
+      const mj::Value ys = b.i32_to_f64(
+          b.load(mj::Type::I32, b.add(y, off4), disp4 + l * 4, tag_y));
+      yv = (l == 0) ? b.splat(ys) : b.insert(yv, ys, l);
+    }
+    b.store(b.sub(b.mul(yv, theta), ev), b.add(lp, off8), disp8, tag_lp);
+    b.store(b.sub(yv, ev), b.add(d, off8), disp8, tag_d);
+    return in;
+  };
+
+  b.br(v2hdr, {b.ci64(0), zero_mv});
+
+  b.set_block(v2hdr);
+  const mj::Value i2 = b.param(v2hdr, 0);
+  const mj::Value out2 = b.param(v2hdr, 1);
+  b.br_cond(b.cmp(mj::Cond::Le, b.add(i2, b.ci64(2 * lanes)), m), v2body, {},
+            vhdr, {i2, out2});
+
+  b.set_block(v2body);
+  const mj::Value off8_2 = b.shl(i2, b.ci64(3));
+  const mj::Value off4_2 = b.shl(i2, b.ci64(2));
+  const mj::Value in0 = emit_step(off8_2, off4_2, 0, 0);
+  const mj::Value in1 = emit_step(off8_2, off4_2, lanes * 8, lanes * 4);
+  const mj::Value any_bad2 = b.bxor(b.band(in0, in1), all_ones_mv);
+  b.br(v2hdr, {b.add(i2, b.ci64(2 * lanes)), b.bor(out2, any_bad2)});
 
   b.set_block(vhdr);
   const mj::Value i = b.param(vhdr, 0);
-  b.br_cond(b.cmp(mj::Cond::Le, b.add(i, b.ci64(lanes)), m), vbody, {}, thdr,
-            {i});
+  const mj::Value out1 = b.param(vhdr, 1);
+  b.br_cond(b.cmp(mj::Cond::Le, b.add(i, b.ci64(lanes)), m), vbody, {}, fix_chk,
+            {});
 
   b.set_block(vbody);
   const mj::Value off8 = b.shl(i, b.ci64(3));
   const mj::Value off4 = b.shl(i, b.ci64(2));
-  const mj::Value theta =
-      b.add(b.load(mj::Type::F64V, b.add(eta, off8), 0, tag_eta),
-            b.load(mj::Type::F64V, b.add(al, off8), 0, tag_al));
-  const mj::Value in = b.cmp(mj::Cond::Le, b.abs(theta), c700);
-  const mj::Value th_safe = b.vselect(in, theta, zero_v);
-  const mj::Value ev = emit_exp_tab(b, target, th_safe, tab, tag_tab, use_fma);
-  b.br_cond(b.any(b.bxor(in, all_ones_mv)), vcold, {}, vstore, {ev});
+  const mj::Value in = emit_step(off8, off4, 0, 0);
+  b.br(vhdr, {b.add(i, b.ci64(lanes)), b.bor(out1, b.bxor(in, all_ones_mv))});
 
-  b.set_block(vcold);
-  mj::Value ef = ev;
-  for (int l = 0; l < lanes; ++l) {
-    const mj::Value th_l = b.extract(theta, l);
-    const mj::Value ex_l =
-        b.call(reinterpret_cast<const void*>(&helper_poisson_exp),
-               mj::sig_of(&helper_poisson_exp), {th_l}, true);
-    ef = b.insert(ef, ex_l, l);
-  }
-  b.br(vstore, {ef});
+  b.set_block(fix_chk);
+  b.br_cond(b.any(out1), fix_call, {}, thdr, {i});
 
-  b.set_block(vstore);
-  const mj::Value e_fin = b.param(vstore, 0);
-  mj::Value yv = b.splat(b.cf64(0.0));
-  for (int l = 0; l < lanes; ++l) {
-    const mj::Value ys =
-        b.i32_to_f64(b.load(mj::Type::I32, b.add(y, off4), l * 4, tag_y));
-    yv = (l == 0) ? b.splat(ys) : b.insert(yv, ys, l);
-  }
-  b.store(b.sub(b.mul(yv, theta), e_fin), b.add(lp, off8), 0, tag_lp);
-  b.store(b.sub(yv, e_fin), b.add(d, off8), 0, tag_d);
-  b.br(vhdr, {b.add(i, b.ci64(lanes))});
+  b.set_block(fix_call);
+  b.call(reinterpret_cast<const void*>(&helper_poisson_fixup),
+         mj::sig_of(&helper_poisson_fixup), {eta, al, y, lp, d, i}, false);
+  b.br(thdr, {i});
 
   b.set_block(thdr);
   const mj::Value ti = b.param(thdr, 0);
@@ -1580,16 +1620,22 @@ const CacheEntry* get_cache() noexcept {
     const mj::Target target = mj::Target::host();
     if (!mj::host_can_run(target) || !mj::install_supported()) return false;
 
+    // Cap Bernoulli Redux4/Pair2/Inner8 builders to 4 lanes on AVX-512 hosts
+    // (those builders specialize for 2-lane NEON/SSE and 4-lane AVX2).
+    const mj::Target bern_target =
+        target.avx512 ? mj::Target::x64_avx2(target.abi) : target;
+
     mj::Code codes[13];
     std::string err;
     if (!build_glm_eta(target, codes[0], &err) ||
-        !build_bernoulli_k1(target, codes[1], &err) ||
+        !build_bernoulli_k1(bern_target, codes[1], &err) ||
         !build_poisson_block(target, codes[2], &err) ||
         !build_normal_block(target, codes[3], &err)) {
       return false;
     }
     for (int nc = 0; nc <= 8; ++nc) {
-      if (!build_bernoulli_block(target, nc, codes[4 + nc], &err)) return false;
+      if (!build_bernoulli_block(bern_target, nc, codes[4 + nc], &err))
+        return false;
     }
     if (!entry.slab.install(codes, 13, &err)) return false;
 

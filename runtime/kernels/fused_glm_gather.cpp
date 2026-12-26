@@ -217,6 +217,9 @@ Site site_of(const KernelCtx& ctx) {
 [[gnu::always_inline]] inline void block_eta(const Site& s, int64_t b,
                                              int64_t m, double* eta) {
   const int64_t N = s.N, K = s.K;
+// veclift emit_a64 currently emits mov+fmla+mov triplets for vector FMAs
+// (+7.6% on wide-K logistic_regression_rhs); keep AOT loop on ARM64 until
+// fixed.
 #if !defined(STANLI_FGLM_NEON)
   if (!jit_fused::glm_block_eta(s.X + b, N, K, m, s.beta, eta))
 #endif
@@ -710,162 +713,6 @@ struct Inner8 {
 };
 
 #ifdef STANLI_FGLM_NEON
-// bernoulli_logit_glm's elements for one block, as fglm::elements<true>,
-// with the block's sums (Redux4 for lp and d, Pair2 for Cols columns of
-// X^T d) added in the same loop as log1p. The chains of additions that
-// Eigen's order prescribes then overlap with log1p's work instead of
-// running in a pass of their own. Returns false, with no sums added, when
-// an element is outside [-20, 20]: the caller then fixes those elements and
-// adds the sums in separate passes.
-template <int Cols>
-bool bernoulli_block(const double* yt, const double* sign, double* lp,
-                     double* d, int64_t m, const double* const* x, Redux4& lps,
-                     Redux4& ds, Pair2* cols) {
-  if (fglm::exp_pass<true>(yt, d, m) != 0) {
-    int64_t i = 0;
-    for (; i + 2 <= m; i += 2) {
-      float64x2_t l, dv;
-      fglm::lp_d_neon(vld1q_f64(yt + i), vld1q_f64(d + i), vld1q_f64(sign + i),
-                      l, dv);
-      vst1q_f64(lp + i, l);
-      vst1q_f64(d + i, dv);
-    }
-    for (; i < m; ++i)
-      fglm::lp_d_scalar<true>(yt[i], d[i], sign[i], lp[i], d[i]);
-    return false;
-  }
-  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
-  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
-  float64x2_t v[Cols > 0 ? Cols : 1];
-  for (int c = 0; c < Cols; ++c) v[c] = vld1q_f64(cols[c].a);
-  const auto pair = [&](int64_t i, float64x2_t& l, float64x2_t& dv) {
-    fglm::lp_d_neon(vld1q_f64(yt + i), vld1q_f64(d + i), vld1q_f64(sign + i), l,
-                    dv);
-    vst1q_f64(lp + i, l);
-    vst1q_f64(d + i, dv);
-    for (int c = 0; c < Cols; ++c)
-      v[c] = vfmaq_f64(v[c], vld1q_f64(x[c] + i), dv);
-  };
-  int64_t i = 0;
-  for (; i + 4 <= m; i += 4) {
-    float64x2_t l0, d0, l1, d1;
-    pair(i, l0, d0);
-    pair(i + 2, l1, d1);
-    la01 = vaddq_f64(la01, l0);
-    la23 = vaddq_f64(la23, l1);
-    da01 = vaddq_f64(da01, d0);
-    da23 = vaddq_f64(da23, d1);
-  }
-  // A last pair goes to the columns only: Redux4 takes it from lp and d
-  // when it finishes. So does a last odd row, for both.
-  if (i + 2 <= m) {
-    float64x2_t l, dv;
-    pair(i, l, dv);
-    i += 2;
-  }
-  for (; i < m; ++i) fglm::lp_d_scalar<true>(yt[i], d[i], sign[i], lp[i], d[i]);
-  vst1q_f64(lps.a, la01);
-  vst1q_f64(lps.a + 2, la23);
-  vst1q_f64(ds.a, da01);
-  vst1q_f64(ds.a + 2, da23);
-  for (int c = 0; c < Cols; ++c) vst1q_f64(cols[c].a, v[c]);
-  return true;
-}
-
-using BernoulliBlockFn = bool (*)(const double*, const double*, double*,
-                                  double*, int64_t, const double* const*,
-                                  Redux4&, Redux4&, Pair2*);
-
-// The instance for Cols columns, at most eight.
-BernoulliBlockFn bernoulli_block_for(int64_t cols) {
-  switch (cols) {
-    case 0:
-      return bernoulli_block<0>;
-    case 1:
-      return bernoulli_block<1>;
-    case 2:
-      return bernoulli_block<2>;
-    case 3:
-      return bernoulli_block<3>;
-    case 4:
-      return bernoulli_block<4>;
-    case 5:
-      return bernoulli_block<5>;
-    case 6:
-      return bernoulli_block<6>;
-    case 7:
-      return bernoulli_block<7>;
-    default:
-      return bernoulli_block<8>;
-  }
-}
-
-// K == 1 Bernoulli block with Inner8 accumulation order (exact parity with
-// Inner8::add). Returns false, leaving sums untouched, if any |yt| > 20 or NaN.
-bool bernoulli_block_k1(const double* yt, const double* sign, double* lp,
-                        double* d, int64_t m, const double* x0,
-                        int64_t inner8_end, Redux4& lps, Redux4& ds,
-                        Inner8& col1) {
-  if (fglm::exp_pass<true>(yt, d, m) != 0) {
-    int64_t i = 0;
-    for (; i + 2 <= m; i += 2) {
-      float64x2_t l, dv;
-      fglm::lp_d_neon(vld1q_f64(yt + i), vld1q_f64(d + i), vld1q_f64(sign + i),
-                      l, dv);
-      vst1q_f64(lp + i, l);
-      vst1q_f64(d + i, dv);
-    }
-    for (; i < m; ++i)
-      fglm::lp_d_scalar<true>(yt[i], d[i], sign[i], lp[i], d[i]);
-    return false;
-  }
-  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
-  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
-  float64x2_t p0 = vld1q_f64(col1.p[0]), p1 = vld1q_f64(col1.p[1]),
-              p2 = vld1q_f64(col1.p[2]), p3 = vld1q_f64(col1.p[3]);
-  const auto pair = [&](int64_t i, float64x2_t& l, float64x2_t& dv) {
-    fglm::lp_d_neon(vld1q_f64(yt + i), vld1q_f64(d + i), vld1q_f64(sign + i), l,
-                    dv);
-    vst1q_f64(lp + i, l);
-    vst1q_f64(d + i, dv);
-  };
-  int64_t i = 0;
-  for (; i + 8 <= inner8_end; i += 8) {
-    float64x2_t l0, d0, l1, d1, l2, d2, l3, d3;
-    pair(i, l0, d0);
-    pair(i + 2, l1, d1);
-    pair(i + 4, l2, d2);
-    pair(i + 6, l3, d3);
-    p0 = vfmaq_f64(p0, vld1q_f64(x0 + i), d0);
-    p1 = vfmaq_f64(p1, vld1q_f64(x0 + i + 2), d1);
-    p2 = vfmaq_f64(p2, vld1q_f64(x0 + i + 4), d2);
-    p3 = vfmaq_f64(p3, vld1q_f64(x0 + i + 6), d3);
-    la01 = vaddq_f64(vaddq_f64(la01, l0), l2);
-    la23 = vaddq_f64(vaddq_f64(la23, l1), l3);
-    da01 = vaddq_f64(vaddq_f64(da01, d0), d2);
-    da23 = vaddq_f64(vaddq_f64(da23, d1), d3);
-  }
-  for (; i + 4 <= m; i += 4) {
-    float64x2_t l0, d0, l1, d1;
-    pair(i, l0, d0);
-    pair(i + 2, l1, d1);
-    la01 = vaddq_f64(la01, l0);
-    la23 = vaddq_f64(la23, l1);
-    da01 = vaddq_f64(da01, d0);
-    da23 = vaddq_f64(da23, d1);
-  }
-  for (; i < m; ++i) fglm::lp_d_scalar<true>(yt[i], d[i], sign[i], lp[i], d[i]);
-  vst1q_f64(lps.a, la01);
-  vst1q_f64(lps.a + 2, la23);
-  vst1q_f64(ds.a, da01);
-  vst1q_f64(ds.a + 2, da23);
-  vst1q_f64(col1.p[0], p0);
-  vst1q_f64(col1.p[1], p1);
-  vst1q_f64(col1.p[2], p2);
-  vst1q_f64(col1.p[3], p3);
-  return true;
-}
-
 // Single-pass fused NEON Bernoulli-logit block for K == 1 (no gathers or a):
 // computes sign, eta = x0 * beta0, yt = sign * (eta + base), exp(-|yt|), lp,
 // d, Redux4 and Inner8 in one streaming loop. Skips storing lp/d when
@@ -1425,16 +1272,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
   }
   bool theta_bad = false;
 
-#ifdef STANLI_FGLM_NEON
-  // bernoulli_logit_glm adds its sums in the elements' loop: K >= 2 uses
-  // bernoulli_block (Pair2, up to 8 columns); K == 1 uses bernoulli_block_k1
-  // (Inner8).
-  const int64_t bern_cols = beta_sums ? std::min<int64_t>(K, 8) : 0;
-  const BernoulliBlockFn bern_block =
-      s.family == GlmFamily::BernoulliLogit && (!beta_sums || K >= 2)
-          ? bernoulli_block_for(bern_cols)
-          : nullptr;
-#endif
   // The other families' sums, after their elements (block_sums): lp, d and
   // up to four columns of X^T d in one pass, the rest of the columns after.
   const int64_t sum_cols = beta_sums && K >= 2 ? std::min<int64_t>(K, 4) : 0;
@@ -1462,12 +1299,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
     const int32_t* rank_in = rank;
     const int64_t N_in = N, K_in = K, sum_cols_in = sum_cols;
     const BlockSumsFn sums_fn_in = sums_fn;
-#ifdef STANLI_FGLM_NEON
-    const int64_t bern_cols_in = bern_cols;
-    const BernoulliBlockFn bern_block_in = bern_block;
-    const int64_t bern_cols = bern_cols_in;
-    const BernoulliBlockFn bern_block = bern_block_in;
-#endif
     const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
                aux_partial = aux_partial_in, inc_phi = inc_phi_in,
                inc_xab = inc_xab_in, keep_d = keep_d_in;
@@ -1629,7 +1460,6 @@ void fused_glm_fwd(KernelCtx& ctx) {
             sign[i] = 2.0 * y[i] - 1.0;
             eta[i] = sign[i] * (eta[i] + al[i]);
           }
-#if !defined(STANLI_FGLM_NEON)
           {
             static_assert(sizeof(Pair2) == 2 * sizeof(double),
                           "Pair2 must be contiguous for JIT dispatch");
@@ -1663,27 +1493,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
               break;
             }
           }
-#endif
-#ifdef STANLI_FGLM_NEON
-          if (beta_sums && K == 1) {
-            const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
-            if (bernoulli_block_k1(eta, sign, lp, d, m, s.X + b, inner8_end,
-                                   total, dsum, col1)) {
-              summed = true;
-              break;
-            }
-          } else if (bern_block) {
-            const double* x[8];
-            for (int64_t c = 0; c < bern_cols; ++c) x[c] = s.X + c * N + b;
-            if (bern_block(eta, sign, lp, d, m, x, total, dsum, cols)) {
-              summed = true;
-              if (bern_cols < K && beta_sums)
-                pair_columns_block(s.X, N, bern_cols, K - bern_cols, d, b, m,
-                                   cols);
-              break;
-            }
-          } else
-#endif
+
           {
 #ifdef STANLI_FGLM_TABLES
             fglm::elements<true>(eta, sign, lp, d, m);
