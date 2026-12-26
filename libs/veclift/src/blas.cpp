@@ -248,25 +248,24 @@ void org2r(int64_t m, int64_t n, int64_t k, double* a, int64_t lda,
 }
 #endif
 
-template <bool Lower, bool Trans, bool Unit, int TileJ>
-void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
+template <int TileJ>
+void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
+                    const double* a, int64_t lda, double* b,
                     int64_t ldb) noexcept {
-  auto divk = [&](double x, int64_t k) noexcept -> double {
-    if constexpr (Unit) {
-      return x;
-    } else {
-      return x / a[k + k * lda];
-    }
-  };
   double* bp[TileJ];
   for (int t = 0; t < TileJ; ++t) bp[t] = b + t * ldb;
 
-  if constexpr (!Trans && Lower) {
+  if (!trans && lower) {
     for (int64_t k = 0; k < m; ++k) {
       double x[TileJ];
-      for (int t = 0; t < TileJ; ++t) {
-        x[t] = divk(bp[t][k], k);
-        bp[t][k] = x[t];
+      if (unit) {
+        for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
+      } else {
+        const double diag = a[k + k * lda];
+        for (int t = 0; t < TileJ; ++t) {
+          x[t] = bp[t][k] / diag;
+          bp[t][k] = x[t];
+        }
       }
       const double* ak = a + k * lda;
       for (int64_t i = k + 1; i < m; ++i) {
@@ -274,7 +273,7 @@ void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
         for (int t = 0; t < TileJ; ++t) bp[t][i] -= aik * x[t];
       }
     }
-  } else if constexpr (Trans && Lower) {
+  } else if (trans && lower) {
     for (int64_t i = m - 1; i >= 0; --i) {
       double s[TileJ];
       for (int t = 0; t < TileJ; ++t) s[t] = bp[t][i];
@@ -283,14 +282,24 @@ void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
         const double aki = ai[k];
         for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
       }
-      for (int t = 0; t < TileJ; ++t) bp[t][i] = divk(s[t], i);
+      if (unit) {
+        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
+      } else {
+        const double diag = a[i + i * lda];
+        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t] / diag;
+      }
     }
-  } else if constexpr (!Trans && !Lower) {
+  } else if (!trans && !lower) {
     for (int64_t k = m - 1; k >= 0; --k) {
       double x[TileJ];
-      for (int t = 0; t < TileJ; ++t) {
-        x[t] = divk(bp[t][k], k);
-        bp[t][k] = x[t];
+      if (unit) {
+        for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
+      } else {
+        const double diag = a[k + k * lda];
+        for (int t = 0; t < TileJ; ++t) {
+          x[t] = bp[t][k] / diag;
+          bp[t][k] = x[t];
+        }
       }
       const double* ak = a + k * lda;
       for (int64_t i = 0; i < k; ++i) {
@@ -307,21 +316,26 @@ void trsm_left_tile(int64_t m, const double* a, int64_t lda, double* b,
         const double aki = ai[k];
         for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
       }
-      for (int t = 0; t < TileJ; ++t) bp[t][i] = divk(s[t], i);
+      if (unit) {
+        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
+      } else {
+        const double diag = a[i + i * lda];
+        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t] / diag;
+      }
     }
   }
 }
 
-template <bool Lower, bool Trans, bool Unit>
-void trsm_left_dispatch(int64_t m, int64_t n, const double* a, int64_t lda,
-                        double* b, int64_t ldb) noexcept {
+void trsm_left_dispatch(bool lower, bool trans, bool unit, int64_t m, int64_t n,
+                        const double* a, int64_t lda, double* b,
+                        int64_t ldb) noexcept {
   int64_t j = 0;
   for (; j + 7 < n; j += 8)
-    trsm_left_tile<Lower, Trans, Unit, 8>(m, a, lda, b + j * ldb, ldb);
+    trsm_left_tile<8>(lower, trans, unit, m, a, lda, b + j * ldb, ldb);
   for (; j + 3 < n; j += 4)
-    trsm_left_tile<Lower, Trans, Unit, 4>(m, a, lda, b + j * ldb, ldb);
+    trsm_left_tile<4>(lower, trans, unit, m, a, lda, b + j * ldb, ldb);
   for (; j < n; ++j)
-    trsm_left_tile<Lower, Trans, Unit, 1>(m, a, lda, b + j * ldb, ldb);
+    trsm_left_tile<1>(lower, trans, unit, m, a, lda, b + j * ldb, ldb);
 }
 
 template <int64_t N>
@@ -732,33 +746,8 @@ void trsm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
     }
   }
   if (left) {
-    const int mode = (lower ? 4 : 0) | (trans ? 2 : 0) | (unit ? 1 : 0);
-    switch (mode) {
-      case 0:
-        trsm_left_dispatch<false, false, false>(m, n, a, lda, b, ldb);
-        return;
-      case 1:
-        trsm_left_dispatch<false, false, true>(m, n, a, lda, b, ldb);
-        return;
-      case 2:
-        trsm_left_dispatch<false, true, false>(m, n, a, lda, b, ldb);
-        return;
-      case 3:
-        trsm_left_dispatch<false, true, true>(m, n, a, lda, b, ldb);
-        return;
-      case 4:
-        trsm_left_dispatch<true, false, false>(m, n, a, lda, b, ldb);
-        return;
-      case 5:
-        trsm_left_dispatch<true, false, true>(m, n, a, lda, b, ldb);
-        return;
-      case 6:
-        trsm_left_dispatch<true, true, false>(m, n, a, lda, b, ldb);
-        return;
-      default:
-        trsm_left_dispatch<true, true, true>(m, n, a, lda, b, ldb);
-        return;
-    }
+    trsm_left_dispatch(lower, trans, unit, m, n, a, lda, b, ldb);
+    return;
   }
   if (!trans) {
     const int64_t j_start = lower ? (n - 1) : 0;
