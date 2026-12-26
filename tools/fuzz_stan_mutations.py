@@ -1357,7 +1357,170 @@ def parse_args(argv=None):
     ap.add_argument("--per-model-timeout", type=float, default=20.0)
     ap.add_argument("--keep-all", action="store_true",
                     help="Keep all generated mutants in out-dir")
+    ap.add_argument("--fd-worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--fd-manifest", default="", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
+
+
+def _run_fd_worker(
+    lib_path: Path, manifest_path: Path, n_points: int, per_model_timeout: float
+) -> int:
+    """Internal subprocess entry point: run FD checks and stream JSONL events."""
+    import signal as _signal
+
+    slib = StanliLib(lib_path)
+    entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    use_alarm = hasattr(_signal, "setitimer") and hasattr(_signal, "ITIMER_REAL")
+    for entry in entries:
+        name = entry["name"]
+        mir_text = Path(entry["mir"]).read_text(encoding="utf-8")
+        data_json = Path(entry["json"]).read_text(encoding="utf-8")
+        print(json.dumps({"event": "start", "name": name}), flush=True)
+        if use_alarm and per_model_timeout > 0:
+            _signal.setitimer(_signal.ITIMER_REAL, per_model_timeout)
+        try:
+            ok, reason, comps = slib.check_model_fd(
+                name,
+                mir_text,
+                data_json,
+                seed=int(entry["seed"]),
+                n_points=n_points,
+            )
+        finally:
+            if use_alarm and per_model_timeout > 0:
+                _signal.setitimer(_signal.ITIMER_REAL, 0.0)
+        print(
+            json.dumps(
+                {
+                    "event": "result",
+                    "name": name,
+                    "ok": ok,
+                    "reason": reason,
+                    "comps": comps,
+                }
+            ),
+            flush=True,
+        )
+    return 0
+
+
+def _run_fd_checks_subprocess(
+    lib_path: Path,
+    valid_entries: list[tuple[str, Path, Path, str, str, dict, list[str]]],
+    work_dir: Path,
+    out_dir: Path,
+    by_name: dict[str, tuple[str, dict, list[str]]],
+    seed: int,
+    n_points: int,
+    per_model_timeout: float,
+    remaining_s: Optional[float],
+    env: dict[str, str],
+) -> tuple[int, int, list[str], bool]:
+    """Run central FD checks in an isolated timed subprocess."""
+    fd_manifest = work_dir / "fd_manifest.json"
+    payload = [
+        {
+            "name": name,
+            "mir": str(mp),
+            "json": str(jp),
+            "seed": seed ^ ((idx + 1) * 0x9E3779B9),
+        }
+        for idx, (name, mp, jp, _mir, _code, _data, _ops) in enumerate(valid_entries)
+    ]
+    fd_manifest.write_text(json.dumps(payload), encoding="utf-8")
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--fd-worker",
+        "--lib",
+        str(lib_path),
+        "--fd-manifest",
+        str(fd_manifest),
+        "--fd-points",
+        str(n_points),
+        "--per-model-timeout",
+        str(per_model_timeout),
+    ]
+    fd_rc = 0
+    raw_out = ""
+    raw_err = ""
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=remaining_s,
+        )
+        fd_rc = proc.returncode
+        raw_out = proc.stdout or ""
+        raw_err = proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        fd_rc = 124
+        out_s = exc.stdout or ""
+        err_s = exc.stderr or ""
+        raw_out = out_s.decode("utf-8", errors="replace") if isinstance(out_s, bytes) else out_s
+        raw_err = err_s.decode("utf-8", errors="replace") if isinstance(err_s, bytes) else err_s
+
+    checked_models = 0
+    checked_comps = 0
+    fd_fails: list[str] = []
+    saved_repro = False
+    last_started: Optional[str] = None
+    finished: set[str] = set()
+    for line in raw_out.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = ev.get("event")
+        if kind == "start":
+            last_started = ev.get("name")
+        elif kind == "result":
+            name = ev.get("name", "")
+            finished.add(name)
+            checked_models += 1
+            checked_comps += int(ev.get("comps", 0))
+            if not ev.get("ok", True):
+                reason = ev.get("reason") or "FD check failed"
+                msg = f"FAIL_FD [model={name}] {reason}"
+                print(msg, flush=True)
+                fd_fails.append(msg)
+                if name in by_name:
+                    code, data, ops = by_name[name]
+                    _save_repro(out_dir, name, code, data, ops, msg)
+                    saved_repro = True
+
+    if fd_rc != 0:
+        culprit = last_started if (last_started and last_started not in finished) else None
+        detail = f"signal {-fd_rc}" if fd_rc < 0 else (
+            "timeout" if fd_rc == 124 else f"rc={fd_rc}"
+        )
+        msg = (
+            f"FAIL_FD_ABNORMAL {detail}"
+            + (f" [model={culprit}]" if culprit else "")
+        )
+        print(msg, flush=True)
+        fd_fails.append(msg)
+        crash_dir = out_dir / "repros" / (culprit or "_fd_crash")
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        (crash_dir / "fd_output.txt").write_text(
+            raw_out + ("\n" + raw_err if raw_err else ""), encoding="utf-8"
+        )
+        if culprit and culprit in by_name:
+            code, data, ops = by_name[culprit]
+            _save_repro(out_dir, culprit, code, data, ops, msg)
+        else:
+            shutil.copytree(work_dir, crash_dir / "work", dirs_exist_ok=True)
+            (crash_dir / "meta.json").write_text(
+                json.dumps({"rc": fd_rc, "cmd": cmd, "culprit": culprit}, indent=2),
+                encoding="utf-8",
+            )
+        saved_repro = True
+
+    return checked_models, checked_comps, fd_fails, saved_repro
 
 
 def _save_repro(
@@ -1383,6 +1546,15 @@ def _default_lib_path(fuzzer_path: Path) -> Optional[Path]:
 
 def main(argv=None) -> int:
     args = parse_args(argv)
+    if args.fd_worker:
+        if not args.lib or not args.fd_manifest:
+            sys.exit("--fd-worker requires --lib and --fd-manifest")
+        return _run_fd_worker(
+            Path(args.lib).resolve(),
+            Path(args.fd_manifest).resolve(),
+            args.fd_points,
+            args.per_model_timeout,
+        )
     t0 = time.monotonic()
     deadline = (t0 + args.max_seconds) if args.max_seconds > 0 else float("inf")
 
@@ -1422,7 +1594,13 @@ def main(argv=None) -> int:
 
         lib_path: Optional[Path] = None
         if not args.no_fd:
-            lib_path = Path(args.lib).resolve() if args.lib else _default_lib_path(fuzzer)
+            if args.lib:
+                cand_lib = Path(args.lib).resolve()
+                if not cand_lib.is_file():
+                    sys.exit(f"missing --lib: {args.lib}")
+                lib_path = cand_lib
+            else:
+                lib_path = _default_lib_path(fuzzer)
 
         max_attempts = args.max_attempts or (args.target_valid * 4)
         valid_entries: list[tuple[str, Path, Path, str, str, dict, list[str]]] = []
@@ -1480,12 +1658,12 @@ def main(argv=None) -> int:
                 if status != "ok":
                     rejected_stanc += 1
                     continue
+                if len(valid_entries) >= args.target_valid:
+                    continue
                 mp.write_text(payload, encoding="utf-8")
                 valid_entries.append((name, mp, jp, payload, code, sm.data, ops))
                 for op in ops:
                     op_counts[op] = op_counts.get(op, 0) + 1
-                if len(valid_entries) >= args.target_valid:
-                    break
 
         gen_s = time.monotonic() - t0
         print(
@@ -1578,35 +1756,31 @@ def main(argv=None) -> int:
                 flush=True,
             )
 
-        # Central finite-difference gradient check via libstanli C ABI.
+        # Central finite-difference gradient check in an isolated timed subprocess.
         fd_checked_models = 0
         fd_checked_comps = 0
         fd_fails: list[str] = []
-        if lib_path is not None and lib_path.is_file() and not args.no_fd:
-            slib = StanliLib(lib_path)
-            for idx, (name, _mp, jp, mir_text, code, data, ops) in enumerate(valid_entries):
-                if time.monotonic() >= deadline:
-                    print(
-                        f"fuzz_stan_mutations: reached max_seconds={args.max_seconds} "
-                        f"during FD check ({fd_checked_models}/{len(valid_entries)})",
-                        flush=True,
-                    )
-                    break
-                ok, reason, comps = slib.check_model_fd(
-                    name,
-                    mir_text,
-                    jp.read_text(encoding="utf-8"),
-                    seed=args.seed ^ ((idx + 1) * 0x9E3779B9),
+        if lib_path is not None and not args.no_fd:
+            fd_remaining = (
+                None
+                if math.isinf(deadline)
+                else max(1.0, deadline - time.monotonic())
+            )
+            fd_checked_models, fd_checked_comps, fd_fails, fd_saved = (
+                _run_fd_checks_subprocess(
+                    lib_path=lib_path,
+                    valid_entries=valid_entries,
+                    work_dir=work_dir,
+                    out_dir=out_dir,
+                    by_name=by_name,
+                    seed=args.seed,
                     n_points=args.fd_points,
+                    per_model_timeout=args.per_model_timeout,
+                    remaining_s=fd_remaining,
+                    env=env,
                 )
-                fd_checked_models += 1
-                fd_checked_comps += comps
-                if not ok and reason:
-                    line = f"FAIL_FD [model={name}] {reason}"
-                    print(line, flush=True)
-                    fd_fails.append(line)
-                    _save_repro(out_dir, name, code, data, ops, line)
-                    saved_repro = True
+            )
+            saved_repro = saved_repro or fd_saved
 
         total_s = time.monotonic() - t0
         print(

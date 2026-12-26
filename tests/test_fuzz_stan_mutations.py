@@ -349,6 +349,93 @@ class TestFuzzStanMutations(unittest.TestCase):
         self.assertIn("STANLI_EVAL_INTERNAL_ERROR", reason2)
         self.assertIn("invariant violated", reason2)
 
+    def test_compiler_crashes_after_target_valid_are_still_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_check = root / "stanli_check"
+            fake_fuzz = root / "test_stanlir_fuzzer"
+            out_dir = root / "out"
+            fake_check.write_text("", encoding="utf-8")
+            fake_fuzz.write_text("", encoding="utf-8")
+
+            def fake_emit(check, stan_path, timeout_s):
+                idx = int(stan_path.stem.split("_")[-1])
+                if idx == 0:
+                    return "ok", "STANLI6:first"
+                return "crash", "signal 11"
+
+            def fake_run(cmd, env=None, capture_output=True, text=True, timeout=None):
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(fsm, "emit_mir", side_effect=fake_emit), \
+                 mock.patch.object(fsm.subprocess, "run", side_effect=fake_run):
+                rc = fsm.main([
+                    "--stanli-check", str(fake_check),
+                    "--fuzzer", str(fake_fuzz),
+                    "--no-fd",
+                    "--seed", "9",
+                    "--target-valid", "1",
+                    "--max-attempts", "4",
+                    "--jobs", "4",
+                    "--out-dir", str(out_dir),
+                ])
+            self.assertEqual(rc, 1)
+            self.assertTrue((out_dir / "repros" / "mut_9_0001" / "meta.json").is_file())
+
+    def test_missing_explicit_lib_fails_fast(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_check = root / "stanli_check"
+            fake_fuzz = root / "test_stanlir_fuzzer"
+            fake_check.write_text("", encoding="utf-8")
+            fake_fuzz.write_text("", encoding="utf-8")
+            with self.assertRaises(SystemExit) as ctx:
+                fsm.main([
+                    "--stanli-check", str(fake_check),
+                    "--fuzzer", str(fake_fuzz),
+                    "--lib", str(root / "nonexistent-libstanli.so"),
+                    "--target-valid", "1",
+                ])
+            self.assertIn("missing --lib", str(ctx.exception))
+
+    def test_fd_subprocess_crash_attributes_culprit_and_saves_repro(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            out_dir = root / "out"
+            work_dir.mkdir()
+            mp = work_dir / "m1.mir"
+            jp = work_dir / "m1.json"
+            mp.write_text("STANLI6:", encoding="utf-8")
+            jp.write_text("{}", encoding="utf-8")
+            valid = [("m1", mp, jp, "STANLI6:", "model {}", {}, ["while_break"])]
+            by_name = {"m1": ("model {}", {}, ["while_break"])}
+            fake_out = '{"event": "start", "name": "m1"}\n'
+            with mock.patch.object(
+                fsm.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], -signal.SIGSEGV, stdout=fake_out, stderr="segfault"
+                ),
+            ):
+                models, comps, fails, saved = fsm._run_fd_checks_subprocess(
+                    lib_path=root / "libstanli.so",
+                    valid_entries=valid,
+                    work_dir=work_dir,
+                    out_dir=out_dir,
+                    by_name=by_name,
+                    seed=1,
+                    n_points=1,
+                    per_model_timeout=5.0,
+                    remaining_s=10.0,
+                    env={},
+                )
+            self.assertEqual((models, comps), (0, 0))
+            self.assertTrue(saved)
+            self.assertTrue(any("FAIL_FD_ABNORMAL" in f and "m1" in f for f in fails))
+            self.assertTrue((out_dir / "repros" / "m1" / "meta.json").is_file())
+            self.assertTrue((out_dir / "repros" / "m1" / "fd_output.txt").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
