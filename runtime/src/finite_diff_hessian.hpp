@@ -38,12 +38,10 @@ double finite_diff_hessian_from_grad(int64_t n, const double* q,
     (void)eval_val_grad(x.data(), gm.data());
     x[static_cast<size_t>(k)] = q[k];
     const double d = 4.0 * eps;
-    double* row =
-        hessian + static_cast<size_t>(k) * static_cast<size_t>(n);
+    double* row = hessian + static_cast<size_t>(k) * static_cast<size_t>(n);
     for (int64_t i = 0; i < k; ++i) {
-      double& upper =
-          hessian[static_cast<size_t>(i) * static_cast<size_t>(n) +
-                  static_cast<size_t>(k)];
+      double& upper = hessian[static_cast<size_t>(i) * static_cast<size_t>(n) +
+                              static_cast<size_t>(k)];
       const double h =
           (gp[static_cast<size_t>(i)] - gm[static_cast<size_t>(i)]) / d + upper;
       upper = h;
@@ -53,8 +51,7 @@ double finite_diff_hessian_from_grad(int64_t n, const double* q,
         (gp[static_cast<size_t>(k)] - gm[static_cast<size_t>(k)]) / d;
     row[k] = t + t;
     for (int64_t j = k + 1; j < n; ++j)
-      row[j] =
-          (gp[static_cast<size_t>(j)] - gm[static_cast<size_t>(j)]) / d;
+      row[j] = (gp[static_cast<size_t>(j)] - gm[static_cast<size_t>(j)]) / d;
   }
   return value;
 }

@@ -1019,6 +1019,40 @@ static void test_rp_cat_logit_parity() {
     }
     expect_true("rp_cat_logit rejects malformed outcome", rejected);
   }
+  // Data-only propto calls (without kCategoricalArgAutodiff) must still
+  // validate outcome bounds and finite logits before returning 0.0.
+  {
+    const auto run_propto = [&](double outcome, double* arg, int len) {
+      double out = -1.0;
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{&outcome, 1};
+      ctx.in[1] = Desc{arg, len};
+      ctx.out = Desc{&out, 1};
+      ctx.variant =
+          kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalPropto;
+      kernel->forward(ctx);
+      return out;
+    };
+    double valid_logits[2] = {0.25, -0.5};
+    double inf_logits[2] = {0.25, std::numeric_limits<double>::infinity()};
+    expect_eq("categorical logit propto valid returns 0",
+              run_propto(2.0, valid_logits, 2), 0.0);
+    bool threw_oob = false, threw_inf = false;
+    try {
+      (void)run_propto(3.0, valid_logits, 2);
+    } catch (const std::domain_error&) {
+      threw_oob = true;
+    }
+    try {
+      (void)run_propto(1.0, inf_logits, 2);
+    } catch (const std::domain_error&) {
+      threw_inf = true;
+    }
+    expect_true("categorical logit propto rejects out-of-support outcome",
+                threw_oob);
+    expect_true("categorical logit propto rejects non-finite logit", threw_inf);
+  }
 }
 
 // The batched logit form must give each row the bits that a separate

@@ -30,11 +30,12 @@ inline double log_sum_exp_vec(const Eigen::Map<const Eigen::VectorXd>& x) {
 
 inline double categorical_logit_row_value(
     int outcome, const Eigen::Map<const Eigen::VectorXd>& arg,
-    double* out_normalizer) {
+    double* out_normalizer, bool propto = false) {
   static constexpr const char* kFn = "categorical_logit_lpmf";
   stanli::checks::check_bounded(kFn, "categorical outcome out of support",
                                 outcome, 1, arg.size());
   stanli::checks::check_finite(kFn, "log odds parameter", arg);
+  if (propto) return 0.0;
   const double normalizer = log_sum_exp_vec(arg);
   if (out_normalizer != nullptr) *out_normalizer = normalizer;
   return arg.coeff(outcome - 1) - normalizer;

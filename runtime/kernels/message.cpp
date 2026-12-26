@@ -491,9 +491,8 @@ double categorical_eval(uint8_t variant, int outcome,
                         const Eigen::Map<const Eigen::VectorXd>& arg) {
   const bool propto = (variant & kCategoricalPropto) != 0;
   if (variant & kCategoricalLogit) {
-    return propto
-               ? 0.0
-               : cat_detail::categorical_logit_row_value(outcome, arg, nullptr);
+    return cat_detail::categorical_logit_row_value(outcome, arg, nullptr,
+                                                   propto);
   }
   static constexpr const char* function = "categorical_lpmf";
   stanli::checks::check_bounded(function, "Number of categories", outcome, 1,
