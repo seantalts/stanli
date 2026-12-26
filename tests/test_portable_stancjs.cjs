@@ -210,5 +210,113 @@ for (const missing of [undefined, null]) {
          String(unnamed.errors[1]));
 }
 
+// Callback resolver: transitive #includes are resolved lazily and memoized so
+// each unique filename is fetched once per compile (including diagnostics).
+{
+  const files = {
+    "a.stan": "#include b.stan\n",
+    "b.stan": "functions { real add_one(real x) { return x + 1; } }\n",
+  };
+  const calls = [];
+  const code = "#include a.stan\nparameters { real y; }\n" +
+      "model { y ~ normal(add_one(0), 1); }\n";
+  const resolved = compile("embedded_model", code, (name) => {
+    calls.push(name);
+    return Object.prototype.hasOwnProperty.call(files, name) ? files[name] : null;
+  });
+  const mapped = compile("embedded_model", code, files);
+  if (resolved.errors || mapped.errors)
+    fail("resolver transitive include compile failed: " +
+         JSON.stringify([resolved.errors, mapped.errors]));
+  if (String(resolved.result) !== String(mapped.result))
+    fail("resolver and static-map include outputs differ");
+  if (JSON.stringify(calls) !== JSON.stringify(["a.stan", "b.stan"]))
+    fail("resolver calls mismatch: " + JSON.stringify(calls));
+
+  // Duplicate .stanfunctions include: still fetched only once.
+  const dupCalls = [];
+  const dupFiles = {
+    "helper.stanfunctions": "real helper_fn(real x) { return x; }\n",
+  };
+  const dupCode = "functions {\n#include helper.stanfunctions\n#include helper.stanfunctions\n}\n" +
+      "parameters { real y; }\nmodel { y ~ normal(helper_fn(0), 1); }\n";
+  const dupRes = compile("embedded_model", dupCode, (name) => {
+    dupCalls.push(name);
+    return dupFiles[name] || null;
+  });
+  if (dupRes.errors || JSON.stringify(dupCalls) !== JSON.stringify(["helper.stanfunctions"]))
+    fail("resolver duplicate include failed or re-fetched: " +
+         JSON.stringify([dupCalls, dupRes.errors]));
+
+  // Error inside a resolved include: diagnostic prints context without
+  // re-calling the resolver.
+  const errCalls = [];
+  const errCode = "#include bad_inc.stan\nparameters { real y; }\nmodel { y ~ std_normal(); }\n";
+  const errRes = compile("embedded_model", errCode, (name) => {
+    errCalls.push(name);
+    return name === "bad_inc.stan" ? "functions { real f(real x) { return x } }\n" : null;
+  });
+  if (!errRes.errors || errRes.missingInclude !== undefined ||
+      !String(errRes.errors[1]).includes("return x }") ||
+      JSON.stringify(errCalls) !== JSON.stringify(["bad_inc.stan"]))
+    fail("resolved include syntax error handling failed: " +
+         JSON.stringify([errCalls, errRes.missingInclude, errRes.errors]));
+
+  // Missing include sets structured missingInclude in both static and resolver modes.
+  const missCode = "#include missing_file.stan\nparameters { real y; }\nmodel { y ~ std_normal(); }\n";
+  const missStatic = compile("embedded_model", missCode, {});
+  const missResolver = compile("embedded_model", missCode, () => null);
+  if (!missStatic.errors || String(missStatic.missingInclude) !== "missing_file.stan")
+    fail("static missing include missingInclude mismatch: " +
+         JSON.stringify([missStatic.missingInclude, missStatic.errors]));
+  if (!missResolver.errors || String(missResolver.missingInclude) !== "missing_file.stan")
+    fail("resolver missing include missingInclude mismatch: " +
+         JSON.stringify([missResolver.missingInclude, missResolver.errors]));
+
+  // Syntax error before a later #include reports the syntax error without
+  // resolving the later include.
+  const earlyCalls = [];
+  const earlyCode = "parameters { real y }\n#include never_used.stan\nmodel {}\n";
+  const earlyRes = compile("embedded_model", earlyCode, (name) => {
+    earlyCalls.push(name);
+    return null;
+  });
+  if (!earlyRes.errors || earlyRes.missingInclude !== undefined || earlyCalls.length !== 0)
+    fail("syntax error before #include mishandled: " +
+         JSON.stringify([earlyCalls, earlyRes.missingInclude, earlyRes.errors]));
+}
+
+// Newly exposed RNG signatures compile identically on native and JS.
+{
+  const rngCode =
+      "data { int<lower=1> N; int<lower=1> K; matrix[N, K] X; row_vector[K] xr; " +
+      "real alpha; vector[K] beta; vector[K] mu; array[2] vector[K] mus; " +
+      "row_vector[K] mur; array[2] row_vector[K] murs; matrix[K, K] Omega; " +
+      "matrix[N, K] M; matrix[N, N] U; matrix[K, K] V; }\n" +
+      "generated quantities {\n" +
+      "  array[N] int y1 = bernoulli_logit_glm_rng(X, alpha, beta);\n" +
+      "  array[1] int y2 = bernoulli_logit_glm_rng(xr, alpha, beta);\n" +
+      "  vector[K] m1 = multi_normal_prec_rng(mu, Omega);\n" +
+      "  vector[K] m2 = multi_normal_prec_rng(mur, Omega);\n" +
+      "  array[2] vector[K] m3 = multi_normal_prec_rng(mus, Omega);\n" +
+      "  array[2] vector[K] m4 = multi_normal_prec_rng(murs, Omega);\n" +
+      "  matrix[N, K] mn = matrix_normal_prec_rng(M, U, V);\n" +
+      "}\n";
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "stanli-rng-sig-"));
+  try {
+    const model = path.join(root, "rng_sigs.stan");
+    fs.writeFileSync(model, rngCode);
+    const native = execFileSync(nativePath, [model], {maxBuffer: 1 << 28});
+    const js = compile("embedded_model", rngCode);
+    if (js.errors)
+      fail("newly exposed RNG signatures failed in JS: " +
+           Array.from(js.errors).join("\n"));
+    if (!Buffer.from(String(js.result), "utf8").equals(native))
+      fail("newly exposed RNG signatures native/JS bytes differ");
+  } finally {
+    fs.rmSync(root, {recursive: true, force: true});
+  }
+}
+
 console.log(JSON.stringify({portable_mir_measurements: measurements}, null, 2));
 console.log("test_portable_stancjs OK");
