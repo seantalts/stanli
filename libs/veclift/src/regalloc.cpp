@@ -812,11 +812,24 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     }
     const int cls = reg_class(fn.insts[v].type);
     const bool cx = crosses(v);
-    // Hints in order of preference.
+    // Hints in order of preference, plus registers to avoid when an A64 vector
+    // instruction cannot overwrite an operand without a scratch copy.
     int hints[4];
     int nh = 0;
+    uint32_t avoid = 0;
     {
       const Inst& in = fn.insts[v];
+      auto avoid_op = [&](uint32_t u) {
+        if (u != kNone && u < nv && out.loc[u].kind == Loc::Reg &&
+            reg_class(fn.insts[u].type) == cls)
+          avoid |= 1u << out.loc[u].reg;
+      };
+      if (ri.a64 && in.op == Op::Fma && in.type == Type::F64V) {
+        avoid_op(in.a);
+        avoid_op(in.b);
+      } else if (ri.a64 && in.op == Op::Vgather) {
+        avoid_op(in.b);
+      }
       if (in.op == Op::Param) {
         // The registers of the arguments already placed, from the edges
         // that run most often first: a cold path's moves cost little.
@@ -862,11 +875,16 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
           auto dying = [&](uint32_t u) {
             if (u != kNone && u < nv && end[u] == start[v] &&
                 out.loc[u].kind == Loc::Reg &&
-                reg_class(fn.insts[u].type) == cls && nh < 4)
+                reg_class(fn.insts[u].type) == cls && nh < 4 &&
+                !(avoid & (1u << out.loc[u].reg)))
               hints[nh++] = out.loc[u].reg;
           };
-          dying(in.a);
-          if (in.op == Op::Fma) dying(in.c);
+          if (in.op == Op::Fma && ri.a64 && in.type == Type::F64V) {
+            dying(in.c);
+          } else {
+            dying(in.a);
+            if (in.op == Op::Fma) dying(in.c);
+          }
         }
       }
       if (abi_hint[v] >= 0 && nh < 4) hints[nh++] = abi_hint[v];
@@ -878,13 +896,14 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       }
     }
     int pick = -1;
-    auto try_reg = [&](int r, bool want_preserved) {
+    auto try_reg = [&](int r, bool want_preserved, bool skip_avoid = true) {
+      if (skip_avoid && (avoid & (1u << r))) return false;
       if (owner[cls][r] != kNone || reserved(cls, r, v)) return false;
       if (want_preserved && !preserves(cls, r, v)) return false;
       pick = r;
       return true;
     };
-    if (pre[v] >= 0) try_reg(pre[v], true);
+    if (pre[v] >= 0) try_reg(pre[v], true, false);
     if (cx) {
       for (int i = 0; i < nh && pick < 0; ++i)
         if (allocatable(cls, hints[i])) try_reg(hints[i], true);
@@ -895,6 +914,14 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       if (allocatable(cls, hints[i])) try_reg(hints[i], false);
     for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
       try_reg(ri.order[cls][i], false);
+    if (pick < 0 && avoid) {
+      if (cx) {
+        for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
+          try_reg(ri.order[cls][i], true, false);
+      }
+      for (int i = 0; i < ri.norder[cls] && pick < 0; ++i)
+        try_reg(ri.order[cls][i], false, false);
+    }
     if (pick >= 0 && cx && !preserves(cls, pick, v) &&
         (stress ? rnd(2) == 0 : remat(v) || saves_cost(v) > weight[v])) {
       // Saving v around each call costs more than keeping it in its stack
