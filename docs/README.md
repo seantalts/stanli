@@ -39,6 +39,7 @@ language: [Python](../python/README.md), [R](../r/README.md), or
 | [Optimization passes](optimizations.md) | You want a plain-English guide to the major optimization passes `stanli` runs on your model. |
 | [Lowering walkthrough](lowering-walkthrough.md) | You want to trace three small models through every compiler and runtime layer. |
 | [Hacking on stanli](hacking.md) | You want to build `stanli`, modify it, or verify a change. |
+| [Multi-objective hill climbing](hill-climbing.md) | You want to improve speed, code simplicity, build cost, and architectural unity together without overfitting. |
 | [Runtime source map](../runtime/src/README.md) | You are looking for a specific file in the runtime. |
 | [The `stanli-compile` CLI](stanli-compile.md) | You want to supply a custom Stan compiler executable for a source build. |
 | [Releasing](../RELEASING.md) | You are cutting a release. |

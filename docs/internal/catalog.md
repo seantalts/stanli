@@ -34,6 +34,7 @@ paths and hashes in raw records unchanged.
 | [Probability-function coverage](../coverage.md) | Builtin signature coverage and unsupported overloads. |
 | [Coming from cmdstanr](../from-cmdstanr.md) | Human-facing guide or maintained technical contract. |
 | [Hacking on stanli](../hacking.md) | Code ownership, development recipes, diagnostics and validation. |
+| [Multi-objective hill climbing](../hill-climbing.md) | Pareto scorecard, hard ratchets, three-bucket evaluation split, and Two-Stroke optimization workflow. |
 | [How stanli works and why it is fast](../how-it-works.md) | Architecture and execution explained for readers new to the runtime. |
 | [Research index for agents](README.md) | Start here before research; choose one topic. |
 | [Historical plans and reviews](archive/README.md) | How to interpret archived plans and recover full versions. |
