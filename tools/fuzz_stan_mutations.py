@@ -1117,6 +1117,9 @@ def load_fixture_seeds(fixtures_dir: Path, max_seeds: int = 80) -> list[SeedMode
 # Public C ABI central finite-difference gradient checker
 # ---------------------------------------------------------------------------
 
+STANLI_EVAL_INTERNAL_ERROR = 3
+
+
 class StanliLib:
     """Thin ctypes wrapper over libstanli for central FD gradient checks."""
 
@@ -1184,6 +1187,13 @@ class StanliLib:
                 rc = self.lib.stanli_grad(
                     m, buf, 1, ctypes.byref(lp), grad, err_buf, len(err_buf)
                 )
+                if rc == STANLI_EVAL_INTERNAL_ERROR:
+                    msg = err_buf.value.decode("utf-8", errors="replace")
+                    return (
+                        False,
+                        f"STANLI_EVAL_INTERNAL_ERROR at theta={theta}: {msg}",
+                        checked,
+                    )
                 if rc != 0:
                     continue
                 if not math.isfinite(lp.value):
@@ -1197,7 +1207,9 @@ class StanliLib:
                     ulp_noise = max(1.0, abs(lp.value)) * 2.220446049250313e-16 / eps
                     if ulp_noise > 1e-3 * max(1.0, abs(ad_g[i])):
                         continue
-                    fd1 = _central_fd_one(self, m, theta, i, eps)
+                    fd1, fd_err = _central_fd_one(self, m, theta, i, eps)
+                    if fd_err is not None:
+                        return False, fd_err, checked
                     if fd1 is None or not math.isfinite(fd1):
                         continue
                     passed, skipped = fd_check_pair(
@@ -1208,7 +1220,9 @@ class StanliLib:
                         continue
                     # Step-halving kink check: if the point straddles a branch
                     # jump (e.g. `if (p > 0)`), fd(eps) and fd(eps/2) disagree.
-                    fd2 = _central_fd_one(self, m, theta, i, eps * 0.5)
+                    fd2, fd_err2 = _central_fd_one(self, m, theta, i, eps * 0.5)
+                    if fd_err2 is not None:
+                        return False, fd_err2, checked
                     if fd2 is None or not math.isfinite(fd2):
                         continue
                     passed2, skipped2 = fd_check_pair(
@@ -1231,7 +1245,7 @@ class StanliLib:
 
 def _central_fd_one(
     slib: StanliLib, m: int, theta: list[float], idx: int, eps: float
-) -> Optional[float]:
+) -> tuple[Optional[float], Optional[str]]:
     p = len(theta)
     orig = theta[idx]
     err_buf = ctypes.create_string_buffer(1024)
@@ -1239,18 +1253,26 @@ def _central_fd_one(
         theta[idx] = orig + eps
         b_hi = (ctypes.c_double * p)(*theta)
         lp_hi = ctypes.c_double()
-        if slib.lib.stanli_grad(
+        rc_hi = slib.lib.stanli_grad(
             m, b_hi, 1, ctypes.byref(lp_hi), None, err_buf, len(err_buf)
-        ) != 0:
-            return None
+        )
+        if rc_hi == STANLI_EVAL_INTERNAL_ERROR:
+            msg = err_buf.value.decode("utf-8", errors="replace")
+            return None, f"STANLI_EVAL_INTERNAL_ERROR at FD +{eps} param[{idx}] theta={theta}: {msg}"
+        if rc_hi != 0:
+            return None, None
         theta[idx] = orig - eps
         b_lo = (ctypes.c_double * p)(*theta)
         lp_lo = ctypes.c_double()
-        if slib.lib.stanli_grad(
+        rc_lo = slib.lib.stanli_grad(
             m, b_lo, 1, ctypes.byref(lp_lo), None, err_buf, len(err_buf)
-        ) != 0:
-            return None
-        return (lp_hi.value - lp_lo.value) / (2.0 * eps)
+        )
+        if rc_lo == STANLI_EVAL_INTERNAL_ERROR:
+            msg = err_buf.value.decode("utf-8", errors="replace")
+            return None, f"STANLI_EVAL_INTERNAL_ERROR at FD -{eps} param[{idx}] theta={theta}: {msg}"
+        if rc_lo != 0:
+            return None, None
+        return (lp_hi.value - lp_lo.value) / (2.0 * eps), None
     finally:
         theta[idx] = orig
 
@@ -1284,7 +1306,8 @@ def fd_check_pair(
 
 def emit_mir(
     stanli_check: Path, stan_path: Path, timeout_s: float
-) -> tuple[bool, str]:
+) -> tuple[str, str]:
+    """Return (status, payload) where status is 'ok', 'rejected', or 'crash'."""
     try:
         proc = subprocess.run(
             [str(stanli_check), "--emit-mir", str(stan_path)],
@@ -1293,11 +1316,17 @@ def emit_mir(
             timeout=timeout_s,
         )
     except subprocess.TimeoutExpired:
-        return False, "timeout"
-    if proc.returncode != 0 or not proc.stdout.startswith("STANLI6:"):
+        return "crash", f"timeout after {timeout_s:.1f}s"
+    if proc.returncode < 0:
         err = (proc.stderr or proc.stdout).strip().splitlines()
-        return False, (err[-1] if err else f"rc={proc.returncode}")
-    return True, proc.stdout
+        detail = err[-1] if err else ""
+        return "crash", f"signal {-proc.returncode}" + (f": {detail}" if detail else "")
+    if proc.returncode == 0 and proc.stdout.startswith("STANLI6:"):
+        return "ok", proc.stdout
+    if proc.returncode == 0:
+        return "crash", "exit 0 without STANLI6 MIR header"
+    err = (proc.stderr or proc.stdout).strip().splitlines()
+    return "rejected", (err[-1] if err else f"rc={proc.returncode}")
 
 
 def parse_args(argv=None):
@@ -1367,6 +1396,7 @@ def main(argv=None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir = tmp_root / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
+    saved_repro = False
 
     try:
         if args.emit_only:
@@ -1395,13 +1425,15 @@ def main(argv=None) -> int:
             lib_path = Path(args.lib).resolve() if args.lib else _default_lib_path(fuzzer)
 
         max_attempts = args.max_attempts or (args.target_valid * 4)
-        candidates: list[tuple[str, SeedModel, str, list[str]]] = []
         valid_entries: list[tuple[str, Path, Path, str, str, dict, list[str]]] = []
+        compiler_crashes: list[str] = []
         rejected_stanc = 0
         attempts = 0
         op_counts: dict[str, int] = {}
 
         # Generate and filter mutants through stanc3 in batches until target_valid.
+        # Results are applied strictly in generation order so identical seeds
+        # produce identical manifests regardless of worker scheduling.
         batch_size = max(16, args.jobs * 4)
         while len(valid_entries) < args.target_valid and attempts < max_attempts:
             if time.monotonic() >= deadline:
@@ -1427,29 +1459,39 @@ def main(argv=None) -> int:
                 jp.write_text(json.dumps(sm.data), encoding="utf-8")
                 batch.append((name, sm, code, ops, sp, jp, mp))
             with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-                futs = {
-                    pool.submit(emit_mir, stanli_check, sp, args.per_model_timeout): item
-                    for item in batch
-                    for sp in [item[4]]
-                }
-                for fut in as_completed(futs):
-                    name, sm, code, ops, sp, jp, mp = futs[fut]
-                    ok, payload = fut.result()
-                    if not ok:
-                        rejected_stanc += 1
-                        continue
-                    mp.write_text(payload, encoding="utf-8")
-                    valid_entries.append((name, mp, jp, payload, code, sm.data, ops))
-                    for op in ops:
-                        op_counts[op] = op_counts.get(op, 0) + 1
-                    candidates.append((name, sm, code, ops))
-                    if len(valid_entries) >= args.target_valid:
-                        break
+                results = list(
+                    pool.map(
+                        lambda item: emit_mir(
+                            stanli_check, item[4], args.per_model_timeout
+                        ),
+                        batch,
+                    )
+                )
+            for (name, sm, code, ops, _sp, jp, mp), (status, payload) in zip(
+                batch, results
+            ):
+                if status == "crash":
+                    line = f"FAIL_COMPILER [model={name}] {payload}"
+                    print(line, flush=True)
+                    compiler_crashes.append(line)
+                    _save_repro(out_dir, name, code, sm.data, ops, line)
+                    saved_repro = True
+                    continue
+                if status != "ok":
+                    rejected_stanc += 1
+                    continue
+                mp.write_text(payload, encoding="utf-8")
+                valid_entries.append((name, mp, jp, payload, code, sm.data, ops))
+                for op in ops:
+                    op_counts[op] = op_counts.get(op, 0) + 1
+                if len(valid_entries) >= args.target_valid:
+                    break
 
         gen_s = time.monotonic() - t0
         print(
             f"fuzz_stan_mutations: seed={args.seed} attempts={attempts} "
             f"valid={len(valid_entries)} stanc_rejected={rejected_stanc} "
+            f"compiler_crashes={len(compiler_crashes)} "
             f"gen_elapsed={gen_s:.2f}s ops={json.dumps(op_counts, sort_keys=True)}",
             flush=True,
         )
@@ -1480,6 +1522,7 @@ def main(argv=None) -> int:
         ]
         remaining_s = None if math.isinf(deadline) else max(5.0, deadline - time.monotonic())
         fuzzer_rc = 0
+        fuzzer_output = ""
         fuzzer_lines: list[str] = []
         try:
             proc = subprocess.run(
@@ -1490,14 +1533,18 @@ def main(argv=None) -> int:
                 timeout=remaining_s,
             )
             fuzzer_rc = proc.returncode
-            combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-            fuzzer_lines = combined.splitlines()
+            fuzzer_output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+            fuzzer_lines = fuzzer_output.splitlines()
         except subprocess.TimeoutExpired as exc:
             fuzzer_rc = 124
-            out_s = (exc.stdout or "")
+            out_s = exc.stdout or ""
+            err_s = exc.stderr or ""
             if isinstance(out_s, bytes):
                 out_s = out_s.decode("utf-8", errors="replace")
-            fuzzer_lines = out_s.splitlines()
+            if isinstance(err_s, bytes):
+                err_s = err_s.decode("utf-8", errors="replace")
+            fuzzer_output = out_s + ("\n" + err_s if err_s else "")
+            fuzzer_lines = fuzzer_output.splitlines()
             print(f"FAIL: test_stanlir_fuzzer timed out after {remaining_s:.1f}s", flush=True)
 
         fail_re = re.compile(r"^FAIL \[model=([^\s\]]+)")
@@ -1512,6 +1559,24 @@ def main(argv=None) -> int:
                 if mname in by_name:
                     code, data, ops = by_name[mname]
                     _save_repro(out_dir, mname, code, data, ops, line)
+                    saved_repro = True
+
+        # Preserve manifest, generated inputs, and full output on abnormal exit
+        # (crash/signal/timeout or nonzero exit without per-model FAIL lines).
+        if fuzzer_rc < 0 or fuzzer_rc == 124 or (fuzzer_rc != 0 and not four_way_fails):
+            crash_dir = out_dir / "repros" / "_fuzzer_crash"
+            crash_dir.mkdir(parents=True, exist_ok=True)
+            (crash_dir / "fuzzer_output.txt").write_text(fuzzer_output, encoding="utf-8")
+            (crash_dir / "meta.json").write_text(
+                json.dumps({"rc": fuzzer_rc, "cmd": fuzzer_cmd}, indent=2),
+                encoding="utf-8",
+            )
+            shutil.copytree(work_dir, crash_dir / "work", dirs_exist_ok=True)
+            saved_repro = True
+            print(
+                f"FAIL_FUZZER_ABNORMAL rc={fuzzer_rc} saved={crash_dir}",
+                flush=True,
+            )
 
         # Central finite-difference gradient check via libstanli C ABI.
         fd_checked_models = 0
@@ -1541,10 +1606,12 @@ def main(argv=None) -> int:
                     print(line, flush=True)
                     fd_fails.append(line)
                     _save_repro(out_dir, name, code, data, ops, line)
+                    saved_repro = True
 
         total_s = time.monotonic() - t0
         print(
             f"fuzz_stan_mutations: DONE valid={len(valid_entries)} "
+            f"compiler_crashes={len(compiler_crashes)} "
             f"4way_rc={fuzzer_rc} 4way_fails={len(four_way_fails)} "
             f"fd_models={fd_checked_models} fd_comps={fd_checked_comps} "
             f"fd_fails={len(fd_fails)} elapsed={total_s:.2f}s",
@@ -1552,9 +1619,15 @@ def main(argv=None) -> int:
         )
         if args.keep_all and out_dir != tmp_root:
             shutil.copytree(work_dir, out_dir / "work", dirs_exist_ok=True)
-        return 0 if (fuzzer_rc == 0 and not four_way_fails and not fd_fails) else 1
+        ok_all = (
+            not compiler_crashes
+            and fuzzer_rc == 0
+            and not four_way_fails
+            and not fd_fails
+        )
+        return 0 if ok_all else 1
     finally:
-        if out_dir == tmp_root and (args.emit_only or args.keep_all):
+        if out_dir == tmp_root and (args.emit_only or args.keep_all or saved_repro):
             print(f"fuzz_stan_mutations: kept {tmp_root}", flush=True)
         else:
             shutil.rmtree(tmp_root, ignore_errors=True)
