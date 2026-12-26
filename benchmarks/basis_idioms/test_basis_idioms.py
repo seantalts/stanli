@@ -25,7 +25,7 @@ class BasisIdiomsManifestTest(unittest.TestCase):
   def setUp(self):
     self.manifest = generate_data.load_manifest()
 
-  def test_all_seven_families_covered(self):
+  def test_all_eight_families_covered(self):
     expected = {
         "runtime_loops",
         "runtime_containers",
@@ -34,13 +34,14 @@ class BasisIdiomsManifestTest(unittest.TestCase):
         "dense_linalg",
         "solvers_callbacks",
         "mixtures_hmm_ssm",
+        "transforms",
     }
     declared = {f["id"] for f in self.manifest["families"]}
     used = {m["family"] for m in self.manifest["models"]}
     self.assertEqual(declared, expected)
     self.assertEqual(used, expected)
-    self.assertGreaterEqual(len(self.manifest["models"]), 30)
-    self.assertLessEqual(len(self.manifest["models"]), 50)
+    self.assertGreaterEqual(len(self.manifest["models"]), 60)
+    self.assertEqual(len(self.manifest["perturbation_pairs"]), 11)
 
   def test_unique_ids_and_files_exist(self):
     ids = [m["id"] for m in self.manifest["models"]]
@@ -99,7 +100,7 @@ class GenerateDataTest(unittest.TestCase):
         self.assertTrue(set(d1["y"]).issubset({0, 1}))
       if "y" in d1 and m["id"].startswith("glm_poisson"):
         self.assertTrue(all(isinstance(v, int) and v >= 0 for v in d1["y"]))
-      if "w" in d1:
+      if "w" in d1 and m["data_preset"] != "csr_matvec":
         self.assertTrue(all(math.isfinite(v) and v > 0.0 for v in d1["w"]))
 
     with tempfile.TemporaryDirectory() as td:
@@ -253,7 +254,7 @@ class RunIdiomsTest(unittest.TestCase):
     self.assertEqual(rc, 0)
     plan = json.loads(buf.getvalue())
     self.assertEqual(plan["count_models"], 7)
-    self.assertEqual(plan["count_pairs"], 7)
+    self.assertEqual(plan["count_pairs"], 11)
 
   def test_parse_timing_v3_json(self):
     sample = (
@@ -364,7 +365,7 @@ class RunIdiomsTest(unittest.TestCase):
         report = json.loads(out_json.read_text(encoding="utf-8"))
         self.assertEqual(report["n_models"], 1)
         self.assertEqual(report["n_failed"], 1)
-        self.assertEqual(report["n_pairs"], 7)
+        self.assertEqual(report["n_pairs"], 11)
         self.assertGreaterEqual(report["n_pairs_failed"], 1)
         self.assertIn("launch error", report["models"][0]["error"])
         p0 = next(p for p in report["perturbation_pairs"] if p["id"] == "prior_before_loop")

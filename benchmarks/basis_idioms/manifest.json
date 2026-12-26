@@ -28,6 +28,10 @@
     {
       "id": "mixtures_hmm_ssm",
       "description": "Two-component mixtures, forward HMM recursions, and local-level state-space models."
+    },
+    {
+      "id": "transforms",
+      "description": "Constrained parameter transforms: simplex, ordered, Cholesky correlation, bounded vectors, and sum-to-zero vectors."
     }
   ],
   "models": [
@@ -342,6 +346,190 @@
       "data_preset": "series_y",
       "data_params": {"T": 64},
       "description": "Non-centered local-level state-space recursion."
+    },
+    {
+      "id": "glm_cat_k1_c4",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_categorical_logit.stan",
+      "data_preset": "glm_categorical",
+      "data_params": {"N": 256, "K": 1, "C": 4},
+      "description": "categorical_logit_glm with K=1 predictor and C=4 classes."
+    },
+    {
+      "id": "glm_cat_k4_c4",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_categorical_logit.stan",
+      "data_preset": "glm_categorical",
+      "data_params": {"N": 256, "K": 4, "C": 4},
+      "description": "categorical_logit_glm with K=4 predictors and C=4 classes."
+    },
+    {
+      "id": "glm_cat_k16_c4",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_categorical_logit.stan",
+      "data_preset": "glm_categorical",
+      "data_params": {"N": 256, "K": 16, "C": 4},
+      "description": "categorical_logit_glm with K=16 predictors and C=4 classes."
+    },
+    {
+      "id": "glm_cat_k4_c10",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_categorical_logit.stan",
+      "data_preset": "glm_categorical",
+      "data_params": {"N": 256, "K": 4, "C": 10},
+      "description": "categorical_logit_glm with K=4 predictors and C=10 classes."
+    },
+    {
+      "id": "glm_ordered_logistic",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_ordered_logistic.stan",
+      "data_preset": "glm_ordered",
+      "data_params": {"N": 256, "K": 6, "C": 5},
+      "description": "ordered_logistic_glm with K=6 predictors and C=5 ordinal levels."
+    },
+    {
+      "id": "glm_neg_binom_2_log",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_neg_binom_2_log.stan",
+      "data_preset": "glm_poisson",
+      "data_params": {"N": 256, "K": 6},
+      "description": "neg_binomial_2_log_glm count regression."
+    },
+    {
+      "id": "glm_student_t",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_student_t.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 256, "K": 6},
+      "description": "Robust Student-t linear regression GLM."
+    },
+    {
+      "id": "glm_hurdle_poisson",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_hurdle_poisson.stan",
+      "data_preset": "glm_hurdle_poisson",
+      "data_params": {"N": 256, "K": 4},
+      "description": "Two-part hurdle Poisson GLM with logistic zero process."
+    },
+    {
+      "id": "glm_hier_crossed_bernoulli",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_hier_crossed_bernoulli.stan",
+      "data_preset": "crossed_bernoulli",
+      "data_params": {"N": 2000, "G": 100},
+      "description": "Large-G crossed hierarchical Bernoulli logit GLM (N=2000, G=100)."
+    },
+    {
+      "id": "glm_hier_crossed_poisson",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_hier_crossed_poisson.stan",
+      "data_preset": "crossed_poisson",
+      "data_params": {"N": 2000, "G": 100},
+      "description": "Large-G crossed hierarchical Poisson log GLM (N=2000, G=100)."
+    },
+    {
+      "id": "solver_ode_rk45_coupled",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_ode_rk45_coupled.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "Coupled 3-state, 4-parameter ode_rk45 with active y0 and theta."
+    },
+    {
+      "id": "solver_dae",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_dae.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "2-state index-1 linear DAE solved via dae."
+    },
+    {
+      "id": "solver_ode_adjoint_tol_ctl",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_ode_adjoint_tol_ctl.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "1-state linear decay ODE solved via ode_adjoint_tol_ctl."
+    },
+    {
+      "id": "solver_integrate_1d",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_integrate_1d.stan",
+      "data_preset": "scalar_y",
+      "data_params": {"y": 1.2},
+      "description": "1D Gaussian kernel quadrature via integrate_1d."
+    },
+    {
+      "id": "linalg_mvn_cholesky_n32",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_mvn_cholesky.stan",
+      "data_preset": "chol_cov_y",
+      "data_params": {"n": 32},
+      "description": "Multivariate normal Cholesky log-density at n=32."
+    },
+    {
+      "id": "linalg_lkj_hier",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_lkj_hier.stan",
+      "data_preset": "lkj_groups",
+      "data_params": {"G": 20, "K": 4},
+      "description": "Hierarchical Cholesky correlation model with lkj_corr_cholesky."
+    },
+    {
+      "id": "linalg_matmul_crossprod",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_matmul_crossprod.stan",
+      "data_preset": "quad_form_ab",
+      "data_params": {"n": 32},
+      "description": "Dense matrix multiply, crossprod, and tcrossprod at n=32."
+    },
+    {
+      "id": "linalg_csr_matvec",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_csr_matvec.stan",
+      "data_preset": "csr_matvec",
+      "data_params": {"R": 64, "C": 32, "nnz_per_row": 4},
+      "description": "Sparse CSR matrix-vector multiply via csr_matrix_times_vector."
+    },
+    {
+      "id": "transform_simplex",
+      "family": "transforms",
+      "stan_file": "models/transform_simplex.stan",
+      "data_preset": "simplex_counts",
+      "data_params": {"K": 16},
+      "description": "Simplex constrained parameter with multinomial and Dirichlet."
+    },
+    {
+      "id": "transform_ordered",
+      "family": "transforms",
+      "stan_file": "models/transform_ordered.stan",
+      "data_preset": "vec_k_y",
+      "data_params": {"K": 16},
+      "description": "Ordered vector constrained parameter transform."
+    },
+    {
+      "id": "transform_cholesky_corr",
+      "family": "transforms",
+      "stan_file": "models/transform_cholesky_corr.stan",
+      "data_preset": "lkj_groups",
+      "data_params": {"G": 12, "K": 6},
+      "description": "Cholesky correlation factor transform with lkj_corr_cholesky."
+    },
+    {
+      "id": "transform_bounded_vec",
+      "family": "transforms",
+      "stan_file": "models/transform_bounded_vec.stan",
+      "data_preset": "bounded_vec_y",
+      "data_params": {"N": 64, "lo": -2.0, "hi": 3.0},
+      "description": "Doubly bounded vector<lower, upper> constrained parameter transform."
+    },
+    {
+      "id": "transform_sum_to_zero",
+      "family": "transforms",
+      "stan_file": "models/transform_sum_to_zero.stan",
+      "data_preset": "vec_k_y",
+      "data_params": {"K": 16},
+      "description": "sum_to_zero_vector constrained parameter transform."
     }
   ],
   "perturbation_pairs": [
@@ -430,6 +618,56 @@
       "data_params": {"N": 128, "K": 4},
       "expect_equivalent_lp": false,
       "description": "Probes predictor-width transition from K=4 to K=16 on the same normal_id_glm model."
+    },
+    {
+      "id": "vectorized_vs_loop",
+      "perturbation_type": "vectorized_vs_loop",
+      "base_id": "pert_vec_vs_loop_base",
+      "perturbed_id": "pert_vec_vs_loop_alt",
+      "base_stan": "models/pert_vec_vs_loop_base.stan",
+      "perturbed_stan": "models/pert_vec_vs_loop_alt.stan",
+      "data_preset": "reduce_sum_xy",
+      "data_params": {"N": 256},
+      "expect_equivalent_lp": false,
+      "description": "Compares vectorized normal tilde statement against an explicit loop over normal_lpdf."
+    },
+    {
+      "id": "multi_runtime_loops",
+      "perturbation_type": "multi_runtime_loops",
+      "base_id": "pert_multi_rt_loops_base",
+      "perturbed_id": "pert_multi_rt_loops_alt",
+      "base_stan": "models/pert_multi_rt_loops_base.stan",
+      "perturbed_stan": "models/pert_multi_rt_loops_alt.stan",
+      "data_preset": "rt_vec_y",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "expect_equivalent_lp": true,
+      "description": "Splits one runtime-bound density loop into two sequential runtime-bound loops with identical total work."
+    },
+    {
+      "id": "categorical_k_ladder",
+      "perturbation_type": "vary_k",
+      "base_id": "glm_cat_k1_c4",
+      "perturbed_id": "glm_cat_k16_c4",
+      "base_stan": "models/glm_categorical_logit.stan",
+      "perturbed_stan": "models/glm_categorical_logit.stan",
+      "data_preset": "glm_categorical",
+      "base_data_params": {"N": 256, "K": 1, "C": 4},
+      "perturbed_data_params": {"N": 256, "K": 16, "C": 4},
+      "data_params": {"N": 256, "K": 1, "C": 4},
+      "expect_equivalent_lp": false,
+      "description": "Probes categorical_logit_glm transition from cols=1 (fast path) to cols=16."
+    },
+    {
+      "id": "propto_vs_lpdf",
+      "perturbation_type": "propto_vs_lpdf",
+      "base_id": "pert_propto_vs_lpdf_base",
+      "perturbed_id": "pert_propto_vs_lpdf_alt",
+      "base_stan": "models/pert_propto_vs_lpdf_base.stan",
+      "perturbed_stan": "models/pert_propto_vs_lpdf_alt.stan",
+      "data_preset": "vec_y",
+      "data_params": {"N": 256},
+      "expect_equivalent_lp": false,
+      "description": "Compares tilde propto normal likelihood against normalized target += normal_lpdf."
     }
   ]
 }
