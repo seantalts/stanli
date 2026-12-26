@@ -1116,6 +1116,49 @@ void test_bounded_rep_and_fill_constructors() {
                check_close("bounded_rep_data_expr_extent dx", e.grad[0], 3.0,
                            1e-12);
              });
+
+  // (7) Inline bounded constructor calls passed directly into reductions and
+  //     densities without an intermediate local variable.
+  const std::string inline_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = fk > 0.0 ? 3 : 2;
+      target += normal_lpdf(mean(rep_row_vector(0.25 * x, k)) | 0.0, 3.0)
+              + sd(rep_vector(x, k))
+              + normal_lpdf(rep_vector(x, k) | 0.0, 1.0);
+    }
+  )";
+  for (auto [fk, k] :
+       std::vector<std::pair<double, int>>{{-1.0, 2}, {1.0, 3}}) {
+    const double x = 1.2;
+    const double mu = 0.25 * x;
+    const double c_norm = -0.5 * std::log(2.0 * M_PI);
+    const double want =
+        (c_norm - std::log(3.0) - 0.5 * (mu / 3.0) * (mu / 3.0)) + 0.0 +
+        k * (c_norm - 0.5 * x * x);
+    const double want_dx = -(mu / 9.0) * 0.25 - k * x;
+    const std::string label = "bounded_rep_inline_k" + std::to_string(k);
+    check_eval(label, inline_src, "{}", {x, fk}, [&](const Eval& e) {
+      check_close(label + " lp", e.lp, want, 1e-12);
+      check_close(label + " dx", e.grad[0], want_dx, 1e-12);
+    });
+  }
+
+  // (8) Static data-only extent constructor passed directly to mean() stays
+  //     valid via conservative fallback.
+  const std::string static_inline_src = R"(
+    data { vector[2] n; }
+    parameters { real x; }
+    model {
+      target += mean(rep_row_vector(x, to_int(sum(n))));
+    }
+  )";
+  check_eval(
+      "bounded_rep_inline_static_mean", static_inline_src, R"({"n": [1, 2]})",
+      {2.25}, [](const Eval& e) {
+        check_close("bounded_rep_inline_static_mean lp", e.lp, 2.25, 1e-12);
+        check_close("bounded_rep_inline_static_mean dx", e.grad[0], 1.0, 1e-12);
+      });
 }
 
 }  // namespace

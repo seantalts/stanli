@@ -11533,6 +11533,23 @@ std::optional<Val> Lowerer::try_bounded_shape_query(const mir::Expr&,
 bool Lowerer::may_contain_bounded(const mir::Expr& a, bool include_1d_slices,
                                   int depth) {
   if (depth > 8 || mir::language_scalar(a)) return false;
+  auto is_known_int_expr_pure = [&](auto&& self, const mir::Expr& ex) -> bool {
+    if (ex.kind == mir::Expr::LitInt) return true;
+    if (ex.kind == mir::Expr::Var) {
+      if (const Binding* b = lookup(ex.name))
+        return b->val.scalar() && b->val.is_int && b->val.known;
+      return false;
+    }
+    if (ex.kind == mir::Expr::FunApp && ex.fn_lib == mir::Expr::Lib::StanLib &&
+        !ex.args.empty() &&
+        (ex.name == "Plus__" || ex.name == "Minus__" || ex.name == "Times__" ||
+         ex.name == "PMinus__" || ex.name == "PPlus__")) {
+      for (const mir::Expr& sub : ex.args)
+        if (!self(self, sub)) return false;
+      return true;
+    }
+    return false;
+  };
   if (a.kind == mir::Expr::Var)
     if (const Binding* b = lookup(a.name)) return b->val.is_bounded();
   if (a.kind == mir::Expr::Indexed && !a.args.empty()) {
@@ -11547,16 +11564,42 @@ bool Lowerer::may_contain_bounded(const mir::Expr& a, bool include_1d_slices,
       for (size_t k = 1; k < a.args.size(); ++k) {
         if (a.args[k].kind == mir::Expr::IndexBetween &&
             a.args[k].args.size() == 2) {
-          long l = 0, h = 0;
-          if (!try_int(a.args[k].args[0], &l) ||
-              !try_int(a.args[k].args[1], &h))
+          if (!is_known_int_expr_pure(is_known_int_expr_pure,
+                                      a.args[k].args[0]) ||
+              !is_known_int_expr_pure(is_known_int_expr_pure,
+                                      a.args[k].args[1]))
             return true;
         }
       }
     }
     return may_contain_bounded(a.args[0], include_1d_slices, depth + 1);
   }
-  if (a.kind == mir::Expr::FunApp || a.kind == mir::Expr::TernaryIf) {
+  if (a.kind == mir::Expr::FunApp) {
+    if (a.fn_lib == mir::Expr::Lib::StanLib && !a.args.empty()) {
+      if (const BuiltinSpec* ctor = shaped_builtin_spec(
+              a.name, a.args.size(), BuiltinShapePolicy::Constructor)) {
+        if ((ctor->constructor == BuiltinConstructor::Zeros ||
+             ctor->constructor == BuiltinConstructor::Ones) &&
+            a.args.size() == 1 &&
+            !is_known_int_expr_pure(is_known_int_expr_pure, a.args[0]))
+          return true;
+      }
+      if (const BuiltinSpec* sl = shaped_builtin_spec(
+              a.name, a.args.size(), BuiltinShapePolicy::SliceView)) {
+        if (sl->slice == BuiltinSlice::RepVector ||
+            sl->slice == BuiltinSlice::RepRowVector ||
+            sl->slice == BuiltinSlice::RepMatrix ||
+            sl->slice == BuiltinSlice::RepArray) {
+          for (size_t k = 1; k < a.args.size(); ++k)
+            if (!is_known_int_expr_pure(is_known_int_expr_pure, a.args[k]))
+              return true;
+        }
+      }
+    }
+    for (const mir::Expr& sub : a.args)
+      if (may_contain_bounded(sub, include_1d_slices, depth + 1)) return true;
+  }
+  if (a.kind == mir::Expr::TernaryIf) {
     for (const mir::Expr& sub : a.args)
       if (may_contain_bounded(sub, include_1d_slices, depth + 1)) return true;
   }
@@ -11595,14 +11638,13 @@ std::optional<Val> Lowerer::try_bounded_reduction(const mir::Expr& e) {
   Val b;
   if (r2) b = expr(e.args[1]);
   if (!a.is_bounded() && !(r2 && b.is_bounded())) {
-    // Fallback to normal lowering using already-evaluated values.
-    if (r1) {
-      if (is_sum)
-        return sum(a.is_int ? a : to_real(a), a.is_int,
-                   autodiff(e.args[0]) ? SumGrouping::InOrder
-                                       : SumGrouping::Compensated);
-    }
-    refuse(nm + ": unexpected bounded fallback");
+    // Fallback to normal lowering using already-evaluated values. Non-sum
+    // ops (e.g. mean(rep_row_vector(x, to_int(sum(n)))) conservatively flagged
+    // by may_contain_bounded) safely reuse the active_len loop below.
+    if (r1 && is_sum)
+      return sum(a.is_int ? a : to_real(a), a.is_int,
+                 autodiff(e.args[0]) ? SumGrouping::InOrder
+                                     : SumGrouping::Compensated);
   }
   const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
   const ValueId zero_i = b_.constant_i32(0);
