@@ -2192,17 +2192,13 @@ struct BlockGen {
                      mj::MemTag cdt) {
     const Value cv = b().load(Type::F64V, pd, 0, dt);
     const Value ev = b().load(Type::F64V, pc, 0, cdt);
-    const Value sv = b().add(cv, xv);
-    const Value bp = b().sub(sv, cv);
-    const Value err1 = b().add(b().sub(cv, b().sub(sv, bp)), b().sub(xv, bp));
-    const Value z = b().add(b().sub(sv, sv), b().sub(err1, err1));
-    const Value ok = b().all(b().cmp(Cond::Eq, z, z));
+    const Emitter::TwoSumStep ts = e.two_sum_step(cv, xv, /*vector=*/true);
     const mj::Block fast = e.block(), slow = e.block({}, true),
                     done = e.block();
-    b().br_cond(ok, fast, {}, slow, {});
+    b().br_cond(ts.finite_ok, fast, {}, slow, {});
     b().set_block(fast);
-    b().store(sv, pd, 0, dt);
-    b().store(b().add(ev, err1), pc, 0, cdt);
+    b().store(ts.s, pd, 0, dt);
+    b().store(b().add(ev, ts.err), pc, 0, cdt);
     b().br(done, {});
     b().set_block(slow);
     for (int j = 0; j < W; ++j)

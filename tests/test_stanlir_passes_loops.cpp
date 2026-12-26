@@ -4694,6 +4694,42 @@ void test_fold_runtime_sum_to_target() {
   const auto nzi_for = find_op(nzi_opt, OpKind::For);
   expect_true("fold_rt_skip_nonzero_init stays n_out==1",
               nzi_for && nzi_for->n_out == 1);
+
+  // 5. Existing nonzero target must preserve the local accumulator to avoid
+  // intermediate overflow (e.g. target = 1e308, loop terms = [1e308, -1e308]).
+  const Prog existing_target = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(2));
+    const ValueId t0 = bd.extract(bd.param(Type::vec(1)), {i32(bd, 0)});
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    bd.target_add(t0);
+    const ValueId s =
+        bd.for_loop(lo, hi, {bd.constant(0.0)},
+                    [&](ValueId k, const std::vector<ValueId>& c) {
+                      return std::vector<ValueId>{
+                          bd.binary(BinaryOp::Add, c[0], bd.extract(av, {k}))};
+                    })[0];
+    bd.target_add(s);
+  });
+  Prog et_opt = existing_target;
+  pass_vectorize_for_interp(et_opt.m, et_opt.fn, nullptr, true);
+  assert_module_valid(et_opt.m, IrStage::High, "fold_rt_skip_existing_target");
+  const auto et_for = find_op(et_opt, OpKind::For);
+  expect_true("fold_rt_skip_existing_target stays n_out==1",
+              et_for && et_for->n_out == 1);
+  const std::vector<double> et_pt = {1e308, -1e308, 1e308, 0.0, 1.0};
+  for (bool use_jit : {false, true}) {
+    auto cb = compile(existing_target, use_jit);
+    auto ca = compile(et_opt, use_jit);
+    const Outcome ob = evaluate(*cb, et_pt);
+    const Outcome oa = evaluate(*ca, et_pt);
+    const std::string tag = use_jit ? "fold_rt_skip_existing_target jit"
+                                    : "fold_rt_skip_existing_target interp";
+    expect_true(tag + " finite 1e308",
+                !oa.threw && oa.lp == 1e308 && !ob.threw && ob.lp == 1e308);
+    expect_true(tag + " lp bits", std::memcmp(&ob.lp, &oa.lp, 8) == 0);
+  }
 }
 
 }  // namespace

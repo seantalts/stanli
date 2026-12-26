@@ -3887,9 +3887,6 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
   if (!block_loops || m.functions[fn_idx].role != FunctionRole::LogProb)
     return 0;
   const FnInfo I = analyze(m, fn_idx);
-  std::vector<RegionId> regions;
-  walk_regions(m, m.functions[fn_idx].body,
-               [&](RegionId r) { regions.push_back(r); });
 
   const auto is_pos_zero = [&](ValueId v) -> bool {
     const double* p = const_data(m, I, v);
@@ -3974,22 +3971,60 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
     return true;
   };
 
+  const RegionId fn_body = m.functions[fn_idx].body;
+  auto region_may_write_target = [&](auto&& self, RegionId reg) -> bool {
+    for (OpId oi : m.region(reg).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::TargetAdd || op.kind == OpKind::CallKernel ||
+          op.kind == OpKind::CustomVjp)
+        return true;
+      for (int k = 0; k < op.n_regions; ++k)
+        if (self(self, op.region_id(k))) return true;
+    }
+    return false;
+  };
+  auto op_may_write_target = [&](OpId oi) -> bool {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::TargetAdd || op.kind == OpKind::CallKernel ||
+        op.kind == OpKind::CustomVjp)
+      return true;
+    for (int k = 0; k < op.n_regions; ++k)
+      if (region_may_write_target(region_may_write_target, op.region_id(k)))
+        return true;
+    return false;
+  };
+
   int n_folded = 0;
-  for (RegionId r : regions) {
+  // Only fold at top level of fn_body while target is provably still 0.0:
+  // folding into per-trip TargetAdd when target already holds a contribution
+  // can overflow where a local accumulator stays finite (e.g. target = 1e308
+  // plus a loop over [1e308, -1e308]).
+  {
+    const RegionId r = fn_body;
     vector<OpId> ops = m.region(r).ops;
     bool changed = false;
+    bool prior_target_write = false;
     std::vector<uint8_t> drop(ops.size(), 0);
     for (size_t i = 0; i < ops.size(); ++i) {
       if (drop[i]) continue;
+      if (prior_target_write) break;
       const Op prod = m.op(ops[i]);
-      if (prod.n_out != 1) continue;
+      if (prod.n_out != 1) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
       const ValueId prod_out = m.out(prod, 0);
-      if (I.users[prod_out.v].size() != 1) continue;
+      if (I.users[prod_out.v].size() != 1) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
       const OpId ta_oi = I.users[prod_out.v][0].first;
       const Op ta = m.op(ta_oi);
       if (ta.kind != OpKind::TargetAdd || ta.n_in != 1 || ta.n_out != 0 ||
-          (ta.flags & ~(kEffect | kNoAdjoint)))
+          (ta.flags & ~(kEffect | kNoAdjoint))) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
         continue;
+      }
       size_t ta_pos = ops.size();
       bool pure_between = true;
       for (size_t j = i + 1; j < ops.size(); ++j) {
@@ -4002,7 +4037,10 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
           break;
         }
       }
-      if (ta_pos == ops.size() || !pure_between) continue;
+      if (ta_pos == ops.size() || !pure_between) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
 
       OpId loop_oi{};
       bool via_if = false;
@@ -4016,24 +4054,38 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
         if_else = prod.region_id(1);
         const Region& th = m.region(if_then);
         const Region& el = m.region(if_else);
-        if (th.ops.empty() || el.ops.empty()) continue;
+        if (th.ops.empty() || el.ops.empty()) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
         const Op th_y = m.op(th.ops.back());
         const Op el_y = m.op(el.ops.back());
         if (th_y.kind != OpKind::Yield || th_y.n_in != 1 ||
-            el_y.kind != OpKind::Yield || el_y.n_in != 1)
+            el_y.kind != OpKind::Yield || el_y.n_in != 1) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
           continue;
-        if (!is_pos_zero(m.in(el_y, 0))) continue;
+        }
+        if (!is_pos_zero(m.in(el_y, 0))) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
         bool el_pure = true;
         for (size_t k = 0; k + 1 < el.ops.size(); ++k)
           if (m.op(el.ops[k]).kind != OpKind::Const) el_pure = false;
-        if (!el_pure) continue;
+        if (!el_pure) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
         const ValueId th_v = m.in(th_y, 0);
         const OpId th_def = I.def(th_v);
         if (!th_def.valid() || I.op_region[th_def.v] != if_then ||
-            m.op(th_def).kind != OpKind::For || I.users[th_v.v].size() != 1)
+            m.op(th_def).kind != OpKind::For || I.users[th_v.v].size() != 1) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
           continue;
+        }
         loop_oi = th_def;
       } else {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
         continue;
       }
 
@@ -4041,7 +4093,10 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
       const RegionId old_body_r = old_loop.region_id(0);
       OpId red_op{};
       ValueId lane{};
-      if (!body_eligible(loop_oi, old_body_r, &red_op, &lane)) continue;
+      if (!body_eligible(loop_oi, old_body_r, &red_op, &lane)) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
 
       // Snapshot sizes so we can roll back if plan_block_loop declines.
       const size_t n_types = m.types.size(), n_ops = m.num_ops(),
@@ -4075,6 +4130,7 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
 
       if (!block_simd_eligible(m, m.functions[fn_idx], new_body_r.v)) {
         rollback();
+        if (op_may_write_target(ops[i])) prior_target_write = true;
         continue;
       }
 
@@ -4108,6 +4164,7 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
       }
       drop[ta_pos] = 1;
       changed = true;
+      prior_target_write = true;
       ++n_folded;
     }
     if (changed) {
