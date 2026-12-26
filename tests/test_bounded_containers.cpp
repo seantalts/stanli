@@ -1050,6 +1050,53 @@ void test_bounded_rep_and_fill_constructors() {
     }
   )";
   check_throws("bounded_rep_negative_n", neg_src, "{}", {1.0, 1.0});
+
+  // (4) rep_matrix(bounded_vector/row_vector, constant_count) handles bounded
+  //     source dimensions even when the replication count is static.
+  const std::string rep_mat_bounded_src = R"(
+    parameters { real x; real fk; }
+    model {
+      int k = fk > 0.0 ? 4 : 2;
+      vector[k] v = rep_vector(x, k);
+      row_vector[k] rv = rep_row_vector(x + 1.0, k);
+      matrix[k, 3] mv = rep_matrix(v, 3);
+      matrix[3, k] mrv = rep_matrix(rv, 3);
+      target += sum(mv) + sum(mrv);
+    }
+  )";
+  for (auto [fk, k] :
+       std::vector<std::pair<double, int>>{{-1.0, 2}, {1.0, 4}}) {
+    const double x = 1.25;
+    const double want = 3.0 * k * x + 3.0 * k * (x + 1.0);
+    const double want_dx = 6.0 * k;
+    const std::string label = "bounded_rep_matrix_const_k" + std::to_string(k);
+    check_eval(label, rep_mat_bounded_src, "{}", {x, fk}, [&](const Eval& e) {
+      check_close(label + " lp", e.lp, want, 1e-12);
+      check_close(label + " dx", e.grad[0], want_dx, 1e-12);
+    });
+  }
+
+  // (5) Negative zero fill preserves signbit (-0.0 -> 1.0 / v[1] == -inf).
+  const std::string neg_zero_src = R"(
+    parameters { real fk; }
+    model {
+      int k = fk > 0.0 ? 4 : 2;
+      vector[k] v = rep_vector(-0.0, k);
+      target += 1.0 / v[1];
+    }
+  )";
+  for (const auto& [label, fk] : std::vector<std::pair<std::string, double>>{
+           {"bounded_rep_neg_zero_k2", 0.0},
+           {"bounded_rep_neg_zero_k4", 1.0}}) {
+    const CompiledModel cm = compile_source(label, neg_zero_src, "{}");
+    const Eval ie = eval_interp(*cm.program.program, {fk});
+    const Eval je = eval_jit(*cm.program.program, {fk}, label);
+    expect_true(label + " interp == -inf",
+                std::isinf(ie.lp) && std::signbit(ie.lp));
+    expect_true(label + " jit == -inf",
+                std::isinf(je.lp) && std::signbit(je.lp));
+    ++g_cases;
+  }
 }
 
 }  // namespace

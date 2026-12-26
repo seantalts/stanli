@@ -10708,7 +10708,8 @@ Val Lowerer::bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
                                    is_mat ? max_c : 0, max_len, std::move(dims),
                                    is_int, rt_r, is_mat ? rt_c : ValueId{});
   if (max_len == 0) return out;
-  if (fill_val.known && fill_val.kv[0] == 0.0) return out;
+  if (fill_val.known && fill_val.kv[0] == 0.0 && !std::signbit(fill_val.kv[0]))
+    return out;
   const ValueId fv = materialize(to_real(fill_val));
   const ValueId zero_i = b_.constant_i32(0);
   if (!is_mat) {
@@ -13965,7 +13966,10 @@ Val Lowerer::call(const mir::Expr& e) {
         bool all_known = true;
         if (try_bounded_rep) {
           std::vector<Val> ext_vals;
-          bool any_dyn = false;
+          bool any_dyn =
+              slice->slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
+              a.is_bounded() &&
+              (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector);
           for (size_t k = 1; k < e.args.size(); ++k) {
             const Val v = expr(e.args[k]);
             if (!v.scalar() || !v.is_int)
