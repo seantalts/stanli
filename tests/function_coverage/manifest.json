@@ -421,6 +421,7 @@
     "student_t_qf",
     "student_t_rng",
     "sub_col",
+    "sub_row",
     "subtract",
     "sum",
     "tail",
@@ -606,6 +607,7 @@
         "size",
         "softmax",
         "sub_col",
+        "sub_row",
         "sum",
         "tail",
         "tcrossprod",
@@ -1320,7 +1322,7 @@
       ]
     }
   },
-  "name_count": 468,
+  "name_count": 469,
   "recognized_but_unsupported": {},
   "schema": 1,
   "scope": {
