@@ -5011,7 +5011,7 @@ void test_runtime_reduce_local_acc_and_fma() {
                 {make_pt(10, 160), make_pt(0, 0), make_pt(0, 63),
                  make_pt(0, 64), make_pt(0, 127), make_pt(0, 199),
                  make_pt(0, N), make_pt(0, 127, a_nonfin)},
-                /*want_chunk=*/2, /*want_no_tape=*/true, true,
+                /*want_chunk=*/1, /*want_no_tape=*/true, true,
                 {10, 80, 160, N + 10, N + 80, N + 160});
   }
 
@@ -5045,7 +5045,7 @@ void test_runtime_reduce_local_acc_and_fma() {
     check_joint(
         "rt_sum_exp_val_outer_scalar", prog,
         {mk(8, 150, 1.7), mk(0, 63, 1.7), mk(0, 64, 1.7), mk(0, 199, 1.7)},
-        /*want_chunk=*/2, /*want_no_tape=*/true, true,
+        /*want_chunk=*/1, /*want_no_tape=*/true, true,
         {0, 1 + 8, 1 + 80, 1 + 150});
   }
 
@@ -5075,7 +5075,7 @@ void test_runtime_reduce_local_acc_and_fma() {
     };
     check_joint("rt_sum_sq_shared_fma", prog,
                 {mk(4, 140), mk(0, 63), mk(0, 64), mk(0, 199)},
-                /*want_chunk=*/2, /*want_no_tape=*/true, true, {4, 70, 140});
+                /*want_chunk=*/1, /*want_no_tape=*/true, true, {4, 70, 140});
   }
 
   // 6. Explicit non-contracted Fma (aux == 0) must not match match_reduce_loop.
@@ -5225,7 +5225,70 @@ void test_runtime_reduce_local_acc_and_fma() {
     expect_true("precontracted_fma jit finite 1e308", lpj == 1e308);
   }
 
-  // 9. Static-bound FMA-contracted sum stays untouched (no kForChunkReduce).
+  // 9. Value-position cancellation must match forward_double bit-for-bit:
+  //    log(sum([1e16, -1e16, 1, 0, ...])) is 0.0 sequentially, not -inf.
+  {
+    constexpr int K = 64;
+    const Prog prog = build([&](Builder& bd) {
+      const ValueId xv = bd.param(Type::vec(K));
+      const ValueId bounds = bd.param(Type::vec(2), true, false);
+      const ValueId lo =
+          bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+      const ValueId hi =
+          bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+      const ValueId s =
+          bd.for_loop(lo, hi, {bd.constant(0.0)},
+                      [&](ValueId k, const std::vector<ValueId>& c) {
+                        return std::vector<ValueId>{bd.binary(
+                            BinaryOp::Add, c[0], bd.extract(xv, {k}))};
+                      })[0];
+      bd.target_add(bd.unary(UnaryOp::Log, s));
+    });
+    Module jm = prog.m;
+    AdOptions aopt;
+    aopt.joint = true;
+    aopt.contract_fma = true;
+    const AdResult ad = build_reverse_ad(jm, prog.fn, aopt);
+    lower_to_core(jm);
+    int n_chunk = 0, n_tape = 0;
+    scan_fn(jm, ad.fwdbwd_fn, &n_chunk, &n_tape);
+    // Forward stays sequential (exact order); reverse may chunk-reduce.
+    expect_count("rt_val_cancel kForChunkReduce", n_chunk, 1);
+    expect_count("rt_val_cancel no TapePushF64", n_tape, 0);
+
+    InterpRunner ri(jm, ad, prog.fn);
+    InterpRunner rj(jm, ad, prog.fn);
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwdbwd_fn;
+      auto code = JitRunner::compile(jm, e, pol, "rt_val_cancel");
+      expect_true("rt_val_cancel compiled", code && code->compiled());
+      if (code && code->compiled()) rj.set_jit(code);
+    }
+    std::vector<double> pt(K + 2, 0.0);
+    pt[0] = 1e16;
+    pt[1] = -1e16;
+    pt[2] = 1.0;
+    pt[K] = 0.0;
+    pt[K + 1] = (double)(K - 1);
+    const double lp_fwd = ri.forward_double(pt.data());
+    std::vector<double> gi(pt.size(), 0.0), gj(pt.size(), 0.0);
+    const double lp_i = ri.gradient(pt.data(), 1.0, gi.data());
+    const double lp_j = rj.gradient(pt.data(), 1.0, gj.data());
+    expect_true("rt_val_cancel forward_double == 0.0",
+                std::isfinite(lp_fwd) && lp_fwd == 0.0);
+    expect_true("rt_val_cancel interp == forward_double bits",
+                std::memcmp(&lp_i, &lp_fwd, 8) == 0);
+    expect_true("rt_val_cancel jit == forward_double bits",
+                std::memcmp(&lp_j, &lp_fwd, 8) == 0);
+    for (size_t i = 0; i < gi.size(); ++i)
+      expect_true("rt_val_cancel grad bits " + std::to_string(i),
+                  std::memcmp(&gi[i], &gj[i], 8) == 0);
+  }
+
+  // 10. Static-bound FMA-contracted sum stays untouched (no kForChunkReduce).
   {
     const Prog prog = build([&](Builder& bd) {
       const ValueId av = bd.param(Type::vec(N));

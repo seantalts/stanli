@@ -3449,9 +3449,11 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
   if (!rl.fused) {
     clone_into(rl.tmpl, rr);
     b_.set_region(dst);
-    const OpId fwd_oi = b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)},
-                                {}, 0, kForBlock, 0, 1, rr);
-    if (is_runtime_for) bwd_chunk_candidates_.push_back(fwd_oi);
+    // Keep unfused value-position forward reductions in exact sequential
+    // trip order so reassociation cannot flip finite values into -inf/NaN
+    // (e.g. log(sum([1e16, -1e16, 1, 0, ...])) must match forward_double).
+    b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0, kForBlock, 0,
+            1, rr);
   } else {
     // Each trip adds its term to the sums, then pulls the term back with
     // the seed, as gen_reduce_for's reverse loop would with the sums'
