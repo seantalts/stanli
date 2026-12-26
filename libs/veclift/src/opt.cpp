@@ -1133,6 +1133,10 @@ bool Opt::loop_licm(uint32_t li) {
                ((in.aux2 & kMemReadonly) ||
                 (!any_call &&
                  !aliases_any(st_ix, in, [](uint32_t) { return false; })));
+        } else if (in.op == Op::Vgather) {
+          ok = (in.aux2 & kMemMovable) && addr_invariant(in.a) &&
+               addr_invariant(in.b) &&
+               ((in.aux2 & kMemReadonly) || (!any_call && stores.empty()));
         } else if (fn_.is_const(id)) {
           ok = true;  // moves only with code that reads it (below)
         } else {
@@ -1149,8 +1153,8 @@ bool Opt::loop_licm(uint32_t li) {
     for (size_t i = cand.size(); i-- > 0;) {
       const uint32_t id = cand[i];
       const Inst& in = fn_.insts[id];
-      bool always =
-          is_load(in.op) || (reg_class(in.type) == 1 && !fn_.is_const(id));
+      bool always = is_load(in.op) || in.op == Op::Vgather ||
+                    (reg_class(in.type) == 1 && !fn_.is_const(id));
       switch (in.op) {
         case Op::Div:
         case Op::Sext:
@@ -1203,8 +1207,9 @@ bool Opt::loop_licm(uint32_t li) {
       for (const BlockData& bd : fn_.blocks)
         for (uint32_t id : bd.insts) {
           Inst& in = fn_.insts[id];
-          if (is_mem_op(in.op) &&
-              (mark_[in.a] || (is_indexed(in) && mark_[in.b])))
+          if ((is_mem_op(in.op) &&
+               (mark_[in.a] || (is_indexed(in) && mark_[in.b]))) ||
+              (in.op == Op::Vgather && (mark_[in.a] || mark_[in.b])))
             in.aux2 &= (uint8_t)~kMemMovable;
         }
       for (uint32_t id : moved) mark_[id] = 0;
@@ -1760,7 +1765,8 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         // A readonly load gives the same value wherever it runs: the
         // dominating one serves (it has run, so this adds no fault).
-        if (is_pure(in.op) || (is_load(in.op) && (in.aux2 & kMemReadonly))) {
+        if (is_pure(in.op) || ((is_load(in.op) || in.op == Op::Vgather) &&
+                               (in.aux2 & kMemReadonly))) {
           Key k{(uint8_t)in.op,
                 (uint8_t)in.type,
                 in.aux,

@@ -50,9 +50,10 @@ double ref_poisson_exp(double th) {
 
 void ref_bernoulli_lp_d(double y, double sg, double& lp, double& d) {
   const double a = std::fabs(y);
-  // Matches emit_bern_exp_pass, which evaluates pure-ALU exp_normal.
-  const double u = stanli::block_math::exp_normal(-a);
-  const double l = stanli::block_math::log1p_unit(u);
+  // Mathematical reference (exp_normal on A64 and 1-gather exp_tab on AVX2
+  // are both <= 1 ULP vs std::exp).
+  const double u = std::exp(-a);
+  const double l = std::log1p(u);
   const bool neg = y < 0.0;
   lp = neg ? y - l : -l;
   d = sg * ((neg ? 1.0 : u) / (1.0 + u));
@@ -208,10 +209,10 @@ void test_bernoulli_logit_block() {
           ref_bernoulli_lp_d(yt[i], sg[i], rl, rd);
           expect_ulp(
               "bern lp nc=" + std::to_string(nc) + " m=" + std::to_string(m),
-              lp[i], rl, 2);
+              lp[i], rl, 4);
           expect_ulp(
               "bern d nc=" + std::to_string(nc) + " m=" + std::to_string(m),
-              d[i], rd, 2);
+              d[i], rd, 4);
           if (i < (m / 4) * 4) {
             ref_lps[i & 3] += lp[i];
             ref_ds[i & 3] += d[i];

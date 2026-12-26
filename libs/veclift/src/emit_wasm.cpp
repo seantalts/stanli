@@ -991,6 +991,33 @@ void FnEmitter::inst(uint32_t id) {
       out_.simd(in.type == Type::F64V ? 34 : 30);
       out_.u8(in.aux);
       break;
+    case Op::Vgather: {
+      if (local_[id] == kNone) return;
+      const int32_t disp = (int32_t)in.c;
+      out_.simd(12);  // v128.const 0
+      for (int k = 0; k < 16; ++k) out_.u8(0);
+      for (int l = 0; l < 2; ++l) {
+        get(in.a);
+        get(in.b);
+        out_.simd(29);  // i64x2.extract_lane
+        out_.u8((uint8_t)l);
+        if (in.aux > 0) {
+          out_.i64c(in.aux);
+          out_.u8(0x86);  // i64.shl
+        }
+        out_.u8(0x7C);  // i64.add
+        if (disp < 0) {
+          out_.i64c((int64_t)disp);
+          out_.u8(0x7C);  // i64.add
+        }
+        out_.u8(0xA7);  // i32.wrap_i64
+        out_.mem(in.type == Type::F64V ? 0x2B : 0x29, 3,
+                 disp >= 0 ? (uint32_t)disp : 0);
+        out_.simd(in.type == Type::F64V ? 34 : 30);  // replace_lane
+        out_.u8((uint8_t)l);
+      }
+      break;
+    }
     case Op::Vselect:
       if (local_[id] == kNone) return;
       get(in.b);

@@ -868,6 +868,64 @@ void X64Emitter::inst(uint32_t id) {
       as_.bind(skip);
       return W(id, d);
     }
+    case Op::Vgather: {
+      const int base = G(in.a, t_.avx512 ? 1 : 0);
+      int idx = F(in.b, 1);
+      const int dst = D(id, 1);
+      const int32_t disp = (int32_t)in.c;
+      if (t_.avx512) {
+        if (dst == idx) {
+          const int tmp = scratch(1, 1);
+          as_.movapd(tmp, idx, true);
+          idx = tmp;
+        }
+        as_.mov_ri(RAX, 0xFF);
+        as_.kmovw_kr(1, RAX);
+        const Mem m = mem_idx(base, idx, in.aux, disp);
+        as_.evexop(P_66, M_0F38, true, 2, t == Type::F64V ? 0x93 : 0x91, dst, 0,
+                   0, &m, 0, 1, false, 8);
+        return W(id, dst);
+      }
+      if (t_.avx2) {
+        if (dst == idx) {
+          const int tmp = scratch(1, 1);
+          as_.movapd(tmp, idx, true);
+          idx = tmp;
+        }
+        const int mask = scratch(1, 2);
+        as_.vexop(P_66, M_0F, false, true, 0x76, mask, mask, mask, nullptr,
+                  0);  // vpcmpeqd all-ones mask
+        const Mem m = mem_idx(base, idx, in.aux, disp);
+        as_.vexop(P_66, M_0F38, true, true, t == Type::F64V ? 0x93 : 0x91, dst,
+                  mask, 0, &m, 0);
+        return W(id, dst);
+      }
+      if (dst == idx) {
+        const int tmp = scratch(1, 1);
+        as_.movapd(tmp, idx, false);
+        idx = tmp;
+      }
+      const int gtmp = scratch(0, 1);
+      const int ftmp = scratch(1, 2);
+      for (int l = 0; l < t_.lanes; ++l) {
+        as_.movapd(ftmp, idx, false);
+        if (l != 0)
+          as_.sse(P_66, M_0F, 0x15, ftmp, t_.vex ? ftmp : -1, ftmp, nullptr);
+        as_.movq_rx(gtmp, ftmp);
+        const Mem m = mem_idx(base, gtmp, in.aux, disp);
+        if (t == Type::F64V) {
+          as_.movsd_load(ftmp, m);
+        } else {
+          as_.load(true, gtmp, m);
+          as_.movq_xr(ftmp, gtmp);
+        }
+        if (l == 0)
+          as_.movapd(dst, ftmp, false);
+        else
+          as_.sse(P_66, M_0F, 0x14, dst, t_.vex ? dst : -1, ftmp, nullptr);
+      }
+      return W(id, dst);
+    }
     case Op::Vselect: {
       const int m = F(in.a, 0), a = F(in.b, 1), b = F(in.c, 2);
       if (t_.avx512) {

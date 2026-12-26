@@ -857,8 +857,8 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
         if (flows_to[v] != kNone && out.loc[flows_to[v]].kind == Loc::Reg)
           hints[nh++] = out.loc[flows_to[v]].reg;
         // Then an operand that dies at v: the result can overwrite it.
-        if (in.op != Op::Call && !is_mem_op(in.op) && in.op != Op::Alloca &&
-            !fn.is_const(v)) {
+        if (in.op != Op::Call && !is_mem_op(in.op) && in.op != Op::Vgather &&
+            in.op != Op::Alloca && !fn.is_const(v)) {
           auto dying = [&](uint32_t u) {
             if (u != kNone && u < nv && end[u] == start[v] &&
                 out.loc[u].kind == Loc::Reg &&

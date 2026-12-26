@@ -155,6 +155,18 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
             r.l[k] =
                 (v[in.a].l[k] & v[in.b].l[k]) | (~v[in.a].l[k] & v[in.c].l[k]);
           break;
+        case Op::Vgather: {
+          const uint8_t* base = (const uint8_t*)(uintptr_t)v[in.a].l[0];
+          const int64_t disp = (int64_t)(int32_t)in.c;
+          for (int k = 0; k < W; ++k) {
+            const int64_t idx = (int64_t)v[in.b].l[k];
+            const uint8_t* p = base + (idx << in.aux) + disp;
+            if (!check_mem_access(const_cast<uint8_t*>(p), 8, false, id, in))
+              return false;
+            std::memcpy(&r.l[k], p, 8);
+          }
+          break;
+        }
         case Op::Bitcast:
           r = v[in.a];
           break;

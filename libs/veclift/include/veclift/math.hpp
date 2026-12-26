@@ -154,61 +154,34 @@ struct MathEmitter {
     }
 
     void exp_tab_lookup(Value idx, Value& tail, Value& sbits) const {
-      const Value off = me.b.shl(idx, me.b.ci64(4));
       const Value tptr =
           exp_tab_ptr.valid() ? exp_tab_ptr : me.ptr(mt::kExpTab);
       if (!me.is_vec) {
-        const Value entry = me.b.add(tptr, off);
+        const Value entry = me.b.add(tptr, me.b.shl(idx, me.b.ci64(4)));
         tail = me.b.load(Type::F64, entry, 0, tab_tag);
         sbits = me.b.load(Type::I64, entry, 8, tab_tag);
       } else {
-        tail = me.fconst(0.0);
-        sbits = me.iconst(0);
-        for (int l = 0; l < me.lanes; ++l) {
-          const Value off_l = me.b.extract(off, l);
-          const Value p_l = me.b.add(tptr, off_l);
-          const Value t_l = me.b.load(Type::F64, p_l, 0, tab_tag);
-          const Value sb_l = me.b.load(Type::I64, p_l, 8, tab_tag);
-          if (l == 0) {
-            tail = me.b.splat(t_l);
-            sbits = me.b.splat(sb_l);
-          } else {
-            tail = me.b.insert(tail, t_l, l);
-            sbits = me.b.insert(sbits, sb_l, l);
-          }
-        }
+        const Value off = me.b.shl(idx, me.b.ci64(1));  // scale=3 -> 16*idx
+        tail = me.b.vgather(Type::F64V, tptr, off, 3, 0, tab_tag);
+        sbits = me.b.vgather(Type::I64V, tptr, off, 3, 8, tab_tag);
       }
     }
 
     void log_tab_lookup(Value idx, Value& inv_c, Value& log_hi,
                         Value& log_lo) const {
-      const Value off =
-          me.b.shl(me.b.add(idx, me.b.shl(idx, me.b.ci64(1))), me.b.ci64(3));
       const Value tptr = me.ptr(mt::kLogTab);
       if (!me.is_vec) {
+        const Value off =
+            me.b.shl(me.b.add(idx, me.b.shl(idx, me.b.ci64(1))), me.b.ci64(3));
         const Value entry = me.b.add(tptr, off);
         inv_c = me.b.load(Type::F64, entry, 0, tab_tag);
         log_hi = me.b.load(Type::F64, entry, 8, tab_tag);
         log_lo = me.b.load(Type::F64, entry, 16, tab_tag);
       } else {
-        inv_c = me.fconst(0.0);
-        log_hi = me.fconst(0.0);
-        log_lo = me.fconst(0.0);
-        for (int l = 0; l < me.lanes; ++l) {
-          const Value entry = me.b.add(tptr, me.b.extract(off, l));
-          const Value ic_l = me.b.load(Type::F64, entry, 0, tab_tag);
-          const Value lh_l = me.b.load(Type::F64, entry, 8, tab_tag);
-          const Value ll_l = me.b.load(Type::F64, entry, 16, tab_tag);
-          if (l == 0) {
-            inv_c = me.b.splat(ic_l);
-            log_hi = me.b.splat(lh_l);
-            log_lo = me.b.splat(ll_l);
-          } else {
-            inv_c = me.b.insert(inv_c, ic_l, l);
-            log_hi = me.b.insert(log_hi, lh_l, l);
-            log_lo = me.b.insert(log_lo, ll_l, l);
-          }
-        }
+        const Value off = me.b.add(idx, me.b.shl(idx, me.b.ci64(1)));  // 3*idx
+        inv_c = me.b.vgather(Type::F64V, tptr, off, 3, 0, tab_tag);
+        log_hi = me.b.vgather(Type::F64V, tptr, off, 3, 8, tab_tag);
+        log_lo = me.b.vgather(Type::F64V, tptr, off, 3, 16, tab_tag);
       }
     }
   };
