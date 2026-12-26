@@ -544,6 +544,29 @@ class CompareScorecardTests(unittest.TestCase):
     self.assertTrue(
         any("track_reconciliation:loc_mismatch" in r for r in res["reasons"])
     )
+    # Contradictory unity claim cannot qualify LAYER_LOWER when measured unity
+    # is unchanged.
+    base_u = _make_card(text_bytes=1000, loc_total=1000, tiers=3)
+    cand_u = _make_card(text_bytes=1100, loc_total=1100, tiers=3)
+    bogus_u = [
+        {
+            "id": "fake-lower",
+            "kind": "LAYER_LOWER",
+            "text_bytes_delta": 100,
+            "loc_delta": 100,
+            "unity": {"dispatch_tiers": -1},
+        }
+    ]
+    res_u = compare_scorecard.classify(
+        base_u, cand_u, heldout=_good_heldout(), tracks=bogus_u
+    )
+    self.assertEqual(res_u["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(
+        any(
+            "track_reconciliation:unity.dispatch_tiers_mismatch" in r
+            for r in res_u["reasons"]
+        )
+    )
 
   def test_track_rejects_missing_perf_evidence_and_missing_loc(self) -> None:
     r_empty_perf = compare_scorecard.evaluate_track(
@@ -640,6 +663,13 @@ class BinarySizeTests(unittest.TestCase):
     buckets = binary_size.attribute(rows)
     self.assertEqual(buckets["stanli itself"], 0x40)
     self.assertEqual(buckets["Eigen (out-of-line)"], 0x60)
+
+  def test_macho_caml_prefix_attributed_to_stanc3(self) -> None:
+    buckets = binary_size.attribute(
+        [(100, "_camlStanc__entry"), (50, "camlFoo__bar")]
+    )
+    self.assertEqual(buckets["embedded stanc3 (all OCaml)"], 150)
+    self.assertEqual(buckets["unattributed"], 0)
 
   def test_macho_fat_binary_selects_single_arch_slice(self) -> None:
     seen_cmds = []

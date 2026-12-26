@@ -706,6 +706,25 @@ def classify(
             reasons.append(
                 f"track_reconciliation:{tag}_mismatch(claimed={claimed:+},measured={measured:+})"
             )
+      for uk in UNITY_KEYS:
+        claimed_vals = [
+            tr["unity_delta"][uk]
+            for tr in trs
+            if tr["unity_delta"].get(uk) is not None
+        ]
+        if not claimed_vals:
+          continue
+        measured_u = deltas["unity"].get(uk)
+        if measured_u is None:
+          hard_fail = True
+          reasons.append(f"track_reconciliation:unity.{uk}_unmeasured")
+        else:
+          claimed_u = sum(claimed_vals)
+          if claimed_u != measured_u:
+            hard_fail = True
+            reasons.append(
+                f"track_reconciliation:unity.{uk}_mismatch(claimed={claimed_u:+},measured={measured_u:+})"
+            )
 
   if hard_fail:
     out = {

@@ -26,7 +26,7 @@ import sys
 # First match wins. Ordered most specific to least: a density is also a
 # stan::math symbol, and Eigen appears inside both.
 RULES = (
-    ("embedded stanc3 (all OCaml)", re.compile(r"^caml|^camlStanc|_ocaml")),
+    ("embedded stanc3 (all OCaml)", re.compile(r"^_?caml|_ocaml")),
     ("densities and distribution functions",
      re.compile(r"_lpdf|_lpmf|_cdf|_lcdf|_lccdf|_rng\b|stanli::.*densit")),
     ("SUNDIALS", re.compile(r"^_?(N_V|CV|IDA|SUNLin|SUNMat|SUNNonlin|ARK)")),
