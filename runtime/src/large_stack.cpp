@@ -53,7 +53,7 @@ constexpr size_t kBytesPerLevel = size_t{128} * 1024;
 #elif defined(STANLI_UNOPTIMIZED)
 constexpr size_t kBytesPerLevel = size_t{64} * 1024;
 #else
-constexpr size_t kBytesPerLevel = size_t{24} * 1024;
+constexpr size_t kBytesPerLevel = size_t{40} * 1024;
 #endif
 constexpr unsigned kMaxNesting = 40000;
 constexpr unsigned kEmscriptenNesting = 1000;

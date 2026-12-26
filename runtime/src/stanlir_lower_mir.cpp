@@ -185,30 +185,106 @@ inline constexpr int64_t kUnboundedLo = std::numeric_limits<int64_t>::min();
 inline constexpr int64_t kUnboundedHi = std::numeric_limits<int64_t>::max();
 inline constexpr int64_t kMaxBoundedCap = 65536;
 
+struct ValMeta {
+  bool has_int_range = false;
+  int64_t int_lo = kUnboundedLo;
+  int64_t int_hi = kUnboundedHi;
+  ValueId rt_rows;
+  ValueId rt_cols;
+};
+
+template <typename T>
+struct CopyBox {
+  T* ptr = nullptr;
+  CopyBox() = default;
+  ~CopyBox() { delete ptr; }
+  CopyBox(const CopyBox& o) : ptr(o.ptr ? new T(*o.ptr) : nullptr) {}
+  CopyBox(CopyBox&& o) noexcept : ptr(o.ptr) { o.ptr = nullptr; }
+  CopyBox& operator=(const CopyBox& o) {
+    if (this == &o) return *this;
+    if (o.ptr) {
+      if (ptr)
+        *ptr = *o.ptr;
+      else
+        ptr = new T(*o.ptr);
+    } else {
+      delete ptr;
+      ptr = nullptr;
+    }
+    return *this;
+  }
+  CopyBox& operator=(CopyBox&& o) noexcept {
+    if (this == &o) return *this;
+    delete ptr;
+    ptr = o.ptr;
+    o.ptr = nullptr;
+    return *this;
+  }
+  T& ensure() {
+    if (!ptr) ptr = new T();
+    return *ptr;
+  }
+  void reset() {
+    delete ptr;
+    ptr = nullptr;
+  }
+};
+
 struct Val {
   ValueId v;
   ViewKind kind = ViewKind::Flat;
   ViewKind leaf = ViewKind::Flat;
+  bool is_int = false;
+  // The value is known at compile time: kv holds it in storage order.
+  bool known = false;
   int64_t len = 1;
   int64_t rows = 0, cols = 0;
   // Arrays: the outer extents, then the leaf's (the register-program Range
   // convention).
   std::vector<int64_t> dims;
-  bool is_int = false;
-  // The value is known at compile time: kv holds it in storage order.
-  bool known = false;
   std::vector<double> kv;
-  // Optional compile-time inclusive bounds [int_lo, int_hi] for a scalar int.
-  // kUnboundedLo / kUnboundedHi represent an absent side.
-  bool has_int_range = false;
-  int64_t int_lo = kUnboundedLo, int_hi = kUnboundedHi;
-  // Optional runtime active extents for a bounded container backed by static
-  // capacity (`rows`/`cols`/`len`/`dims`). Invalid ValueIds mean static.
-  ValueId rt_rows;
-  ValueId rt_cols;
+  // Rare metadata (integer bounds and bounded-container runtime extents) kept
+  // out-of-line so Val stays compact in deeply recursive lowering frames.
+  CopyBox<ValMeta> meta;
 
   bool scalar() const { return kind == ViewKind::Flat; }
-  bool is_bounded() const { return rt_rows.valid() || rt_cols.valid(); }
+  bool is_bounded() const {
+    return meta.ptr && (meta.ptr->rt_rows.valid() || meta.ptr->rt_cols.valid());
+  }
+  bool has_int_range() const { return meta.ptr && meta.ptr->has_int_range; }
+  int64_t int_lo() const { return meta.ptr ? meta.ptr->int_lo : kUnboundedLo; }
+  int64_t int_hi() const { return meta.ptr ? meta.ptr->int_hi : kUnboundedHi; }
+  ValueId rt_rows() const { return meta.ptr ? meta.ptr->rt_rows : ValueId{}; }
+  ValueId rt_cols() const { return meta.ptr ? meta.ptr->rt_cols : ValueId{}; }
+  void set_rt_rows(ValueId id) {
+    if (id.valid())
+      meta.ensure().rt_rows = id;
+    else if (meta.ptr) {
+      meta.ptr->rt_rows = ValueId{};
+      if (!meta.ptr->has_int_range && !meta.ptr->rt_cols.valid()) meta.reset();
+    }
+  }
+  void set_rt_cols(ValueId id) {
+    if (id.valid())
+      meta.ensure().rt_cols = id;
+    else if (meta.ptr) {
+      meta.ptr->rt_cols = ValueId{};
+      if (!meta.ptr->has_int_range && !meta.ptr->rt_rows.valid()) meta.reset();
+    }
+  }
+  void set_int_range(int64_t lo, int64_t hi) {
+    ValMeta& m = meta.ensure();
+    m.has_int_range = true;
+    m.int_lo = lo;
+    m.int_hi = hi;
+  }
+  void clear_int_range() {
+    if (!meta.ptr) return;
+    meta.ptr->has_int_range = false;
+    meta.ptr->int_lo = kUnboundedLo;
+    meta.ptr->int_hi = kUnboundedHi;
+    if (!meta.ptr->rt_rows.valid() && !meta.ptr->rt_cols.valid()) meta.reset();
+  }
   size_t array_depth() const {
     return kind == ViewKind::Array ? dims.size() - leaf_rank(leaf) : 0;
   }
@@ -221,53 +297,43 @@ void set_int_bounds(Val* v, std::optional<int64_t> lo,
   const int64_t nlo = lo ? *lo : kUnboundedLo;
   const int64_t nhi = hi ? *hi : kUnboundedHi;
   if (nlo != kUnboundedLo && nhi != kUnboundedHi && nlo > nhi) return;
-  v->has_int_range = true;
-  v->int_lo = nlo;
-  v->int_hi = nhi;
+  v->set_int_range(nlo, nhi);
 }
 
 void tighten_int_lo(Val* v, int64_t lo) {
   if (!v->scalar() || !v->is_int || v->known) return;
-  const int64_t cur_lo = v->has_int_range ? v->int_lo : kUnboundedLo;
-  const int64_t cur_hi = v->has_int_range ? v->int_hi : kUnboundedHi;
+  const int64_t cur_lo = v->has_int_range() ? v->int_lo() : kUnboundedLo;
+  const int64_t cur_hi = v->has_int_range() ? v->int_hi() : kUnboundedHi;
   const int64_t nlo = std::max(cur_lo, lo);
   if (cur_hi != kUnboundedHi && nlo > cur_hi) return;
-  v->has_int_range = true;
-  v->int_lo = nlo;
-  v->int_hi = cur_hi;
+  v->set_int_range(nlo, cur_hi);
 }
 
 void tighten_int_hi(Val* v, int64_t hi) {
   if (!v->scalar() || !v->is_int || v->known) return;
-  const int64_t cur_lo = v->has_int_range ? v->int_lo : kUnboundedLo;
-  const int64_t cur_hi = v->has_int_range ? v->int_hi : kUnboundedHi;
+  const int64_t cur_lo = v->has_int_range() ? v->int_lo() : kUnboundedLo;
+  const int64_t cur_hi = v->has_int_range() ? v->int_hi() : kUnboundedHi;
   const int64_t nhi = std::min(cur_hi, hi);
   if (cur_lo != kUnboundedLo && cur_lo > nhi) return;
-  v->has_int_range = true;
-  v->int_lo = cur_lo;
-  v->int_hi = nhi;
+  v->set_int_range(cur_lo, nhi);
 }
 
 Val union_int_bounds(Val out, const Val& a, const Val& b) {
   if (!out.scalar() || !out.is_int || out.known) return out;
   auto lo_of = [](const Val& x) -> int64_t {
     if (x.known) return (int64_t)x.kv[0];
-    return x.has_int_range ? x.int_lo : kUnboundedLo;
+    return x.has_int_range() ? x.int_lo() : kUnboundedLo;
   };
   auto hi_of = [](const Val& x) -> int64_t {
     if (x.known) return (int64_t)x.kv[0];
-    return x.has_int_range ? x.int_hi : kUnboundedHi;
+    return x.has_int_range() ? x.int_hi() : kUnboundedHi;
   };
   const int64_t lo = std::min(lo_of(a), lo_of(b));
   const int64_t hi = std::max(hi_of(a), hi_of(b));
   if (lo != kUnboundedLo || hi != kUnboundedHi) {
-    out.has_int_range = true;
-    out.int_lo = lo;
-    out.int_hi = hi;
+    out.set_int_range(lo, hi);
   } else {
-    out.has_int_range = false;
-    out.int_lo = kUnboundedLo;
-    out.int_hi = kUnboundedHi;
+    out.clear_int_range();
   }
   return out;
 }
@@ -388,7 +454,7 @@ bool same_shape(const Val& a, const Val& b) {
 // Two bindings hold the same value: the same StanLIR value, or the same
 // known contents.
 bool same_value(const Val& a, const Val& b) {
-  if (a.rt_rows != b.rt_rows || a.rt_cols != b.rt_cols) return false;
+  if (a.rt_rows() != b.rt_rows() || a.rt_cols() != b.rt_cols()) return false;
   if (a.known && b.known)
     return a.is_int == b.is_int && a.kv.size() == b.kv.size() &&
            std::equal(a.kv.begin(), a.kv.end(), b.kv.begin(),
@@ -1168,17 +1234,30 @@ class Lowerer {
                       ViewKind kind, bool is_int);
   Val make_bounded_matrix(const Val& base, ValueId r0, ValueId c0, ValueId rt_r,
                           ValueId rt_c, int64_t max_r, int64_t max_c);
-  bool try_bounded_declare(const mir::Stmt& s);
-  std::optional<Val> try_bounded_indexed(const Val& base,
-                                         const std::vector<mir::Expr>& idx);
-  bool try_bounded_assign(const mir::Stmt& s, Binding* target, const Val& base,
-                          const Val& rhs);
-  std::optional<Val> try_bounded_shape_query(const mir::Expr& e,
-                                             const BuiltinSpec& q,
-                                             const Val& v);
-  std::optional<Val> try_bounded_reduction(const mir::Expr& e);
-  std::optional<Val> try_bounded_elementwise(const mir::Expr& e);
-  std::optional<Val> try_bounded_linalg(const mir::Expr& e);
+#if defined(_MSC_VER)
+#define STANLI_LOWER_NOINLINE __declspec(noinline)
+#else
+#define STANLI_LOWER_NOINLINE __attribute__((noinline))
+#endif
+  STANLI_LOWER_NOINLINE bool try_bounded_declare(const mir::Stmt& s);
+  STANLI_LOWER_NOINLINE std::optional<Val> try_bounded_indexed(
+      const Val& base, const std::vector<mir::Expr>& idx);
+  STANLI_LOWER_NOINLINE bool try_bounded_assign(const mir::Stmt& s,
+                                                Binding* target,
+                                                const Val& base,
+                                                const Val& rhs);
+  struct Selection;
+  STANLI_LOWER_NOINLINE std::optional<Val> narrow_bounded_rhs(
+      const std::string& lhs, const Selection& sel, const Val& rhs);
+  STANLI_LOWER_NOINLINE std::optional<Val> try_bounded_shape_query(
+      const mir::Expr& e, const BuiltinSpec& q, const Val& v);
+  STANLI_LOWER_NOINLINE std::optional<Val> try_bounded_reduction(
+      const mir::Expr& e);
+  STANLI_LOWER_NOINLINE std::optional<Val> try_bounded_elementwise(
+      const mir::Expr& e);
+  STANLI_LOWER_NOINLINE std::optional<Val> try_bounded_linalg(
+      const mir::Expr& e);
+#undef STANLI_LOWER_NOINLINE
   bool may_contain_bounded(const mir::Expr& a, bool include_1d_slices = false,
                            int depth = 0);
 
@@ -2061,8 +2140,8 @@ void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
         known_merges.push_back(Merge{si, next->second, v1, v2});
         continue;
       }
-      const bool mr = v1.rt_rows.valid() || v2.rt_rows.valid();
-      const bool mc = v1.rt_cols.valid() || v2.rt_cols.valid();
+      const bool mr = v1.rt_rows().valid() || v2.rt_rows().valid();
+      const bool mc = v1.rt_cols().valid() || v2.rt_cols().valid();
       merges.push_back(Merge{si, next->second, v1, v2, mr, mc});
     }
     if (si < frame().scope_base) continue;
@@ -2112,8 +2191,8 @@ void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
     v.v = outs[k];
     if (v.scalar() && v.is_int)
       v = union_int_bounds(v, merges[k].a, merges[k].b);
-    if (merges[k].merge_rt_r) v.rt_rows = outs[rt_cursor++];
-    if (merges[k].merge_rt_c) v.rt_cols = outs[rt_cursor++];
+    if (merges[k].merge_rt_r) v.set_rt_rows(outs[rt_cursor++]);
+    if (merges[k].merge_rt_c) v.set_rt_cols(outs[rt_cursor++]);
     Scope& scope = scopes_[merges[k].scope];
     auto it = scope.find(merges[k].name);
     if (it != scope.end())
@@ -2877,9 +2956,7 @@ void Lowerer::rolled_for(const mir::Stmt& s, const Val& lo, const Val& hi) {
       Val v = shapes[k];
       v.known = false;
       v.kv.clear();
-      v.has_int_range = false;
-      v.int_lo = kUnboundedLo;
-      v.int_hi = kUnboundedHi;
+      v.clear_int_range();
       v.v = values[k];
       lookup(names[k])->val = v;
     }
@@ -2958,9 +3035,7 @@ void Lowerer::while_loop(const mir::Stmt* loop, const mir::Stmt& body,
       Val v = shapes[k];
       v.known = false;
       v.kv.clear();
-      v.has_int_range = false;
-      v.int_lo = kUnboundedLo;
-      v.int_hi = kUnboundedHi;
+      v.clear_int_range();
       v.v = values[k];
       lookup(names[k])->val = v;
     }
@@ -3879,9 +3954,17 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     return;
   }
   require_assigned(s.lhs);
-  const Selection sel = select(base, s.lhs_idx, true, &s.lhs, &rhs);
+  const bool narrow_rhs =
+      !base.is_bounded() && rhs.is_bounded() && !rhs.scalar();
+  const Selection sel =
+      select(base, s.lhs_idx, true, &s.lhs, narrow_rhs ? nullptr : &rhs);
   if (sel.size_rejected) return;
   target = lookup(s.lhs);
+  if (narrow_rhs) {
+    std::optional<Val> narrowed = narrow_bounded_rhs(s.lhs, sel, rhs);
+    if (!narrowed) return;
+    rhs = std::move(*narrowed);
+  }
   const int64_t cells = (int64_t)sel.offsets.size();
   // Single indexes into an array's axes select one element, which
   // stan::model::assign then assigns whole, or with `:` for each of a
@@ -9964,7 +10047,7 @@ class LowererCalls final : public RegionCalls {
 std::optional<int64_t> Lowerer::int_lo_of(const Val& v) const {
   if (!v.scalar() || !v.is_int) return std::nullopt;
   if (v.known) return (int64_t)v.kv[0];
-  if (v.has_int_range && v.int_lo != kUnboundedLo) return v.int_lo;
+  if (v.has_int_range() && v.int_lo() != kUnboundedLo) return v.int_lo();
   if (v.v.valid()) {
     if (const auto it = value_sets_.find(v.v.v);
         it != value_sets_.end() && !it->second->empty())
@@ -9976,7 +10059,7 @@ std::optional<int64_t> Lowerer::int_lo_of(const Val& v) const {
 std::optional<int64_t> Lowerer::int_hi_of(const Val& v) const {
   if (!v.scalar() || !v.is_int) return std::nullopt;
   if (v.known) return (int64_t)v.kv[0];
-  if (v.has_int_range && v.int_hi != kUnboundedHi) return v.int_hi;
+  if (v.has_int_range() && v.int_hi() != kUnboundedHi) return v.int_hi();
   if (v.v.valid()) {
     if (const auto it = value_sets_.find(v.v.v);
         it != value_sets_.end() && !it->second->empty())
@@ -10121,13 +10204,13 @@ ValueId Lowerer::check_bounded_dim(ValueId d, int64_t cap, const char* label) {
 }
 
 ValueId Lowerer::active_rows(const Val& v) {
-  if (v.rt_rows.valid()) return v.rt_rows;
+  if (v.rt_rows().valid()) return v.rt_rows();
   return b_.constant_i32(
       (int32_t)(v.kind == ViewKind::Matrix ? v.rows : v.len));
 }
 
 ValueId Lowerer::active_cols(const Val& v) {
-  if (v.rt_cols.valid()) return v.rt_cols;
+  if (v.rt_cols().valid()) return v.rt_cols();
   return b_.constant_i32((int32_t)(v.kind == ViewKind::Matrix ? v.cols : 1));
 }
 
@@ -10151,8 +10234,8 @@ Val Lowerer::bounded_zero_container(ViewKind kind, ViewKind leaf, int64_t max_r,
   out.len = max_len;
   out.dims = std::move(dims);
   out.is_int = is_int;
-  out.rt_rows = rt_r;
-  out.rt_cols = rt_c;
+  out.set_rt_rows(rt_r);
+  out.set_rt_cols(rt_c);
   if (max_len == 0) {
     out.known = true;
     return out;
@@ -10230,6 +10313,10 @@ Val Lowerer::make_bounded_matrix(const Val& base, ValueId r0, ValueId c0,
 }
 
 bool Lowerer::try_bounded_declare(const mir::Stmt& s) {
+  // Transformed data (including user functions called from it) must keep
+  // exact sizes for DataMap export and static-offset reads; never widen
+  // declarations to a bounded capacity during prepare_data.
+  if (in_prepare_data_) return false;
   const mir::SizedType& type = s.decl_type;
   const bool is_vec = type.base == "SVector" || type.base == "SRowVector";
   const bool is_mat = type.base == "SMatrix";
@@ -10326,6 +10413,7 @@ bool Lowerer::try_bounded_declare(const mir::Stmt& s) {
 std::optional<Val> Lowerer::try_bounded_indexed(
     const Val& base, const std::vector<mir::Expr>& idx) {
   if (base.scalar() || idx.empty()) return std::nullopt;
+  if (in_prepare_data_ && !base.is_bounded()) return std::nullopt;
   const bool is_1d = base.kind == ViewKind::Vector ||
                      base.kind == ViewKind::RowVector ||
                      (base.kind == ViewKind::Array && base.array_depth() == 1 &&
@@ -10842,6 +10930,85 @@ bool Lowerer::try_bounded_assign(const mir::Stmt& s, Binding* target,
   return false;
 }
 
+std::optional<Val> Lowerer::narrow_bounded_rhs(const std::string& lhs,
+                                               const Selection& sel,
+                                               const Val& rhs) {
+  if (sel.collapsed) refuse("assignment of a container to one element");
+  const auto reject_mismatch = [&](ValueId cond) {
+    b_.if_else(
+        cond,
+        [&] {
+          MessageSpec spec;
+          spec.error = MessageError::InvalidArgument;
+          spec.chunks = {"assign: " + lhs + " size mismatch"};
+          b_.message(OpKind::Reject, spec, {});
+          return std::vector<ValueId>{};
+        },
+        [] { return std::vector<ValueId>{}; });
+  };
+  const int64_t cells = (int64_t)sel.offsets.size();
+  if (rhs.kind == ViewKind::Matrix) {
+    if (sel.shape.kind != ViewKind::Matrix || sel.shape.rows > rhs.rows ||
+        sel.shape.cols > rhs.cols) {
+      MessageSpec spec;
+      spec.error = MessageError::InvalidArgument;
+      spec.chunks = {"assign: " + lhs + " size mismatch"};
+      b_.message(OpKind::Reject, spec, {});
+      return std::nullopt;
+    }
+    const int64_t dst_r = sel.shape.rows, dst_c = sel.shape.cols;
+    reject_mismatch(b_.binary(
+        BinaryOp::Or,
+        b_.cmp(CmpOp::Ne, active_rows(rhs), b_.constant_i32((int32_t)dst_r)),
+        b_.cmp(CmpOp::Ne, active_cols(rhs), b_.constant_i32((int32_t)dst_c))));
+    if (cells == 0) return std::nullopt;
+    Val out = rhs;
+    out.rows = dst_r;
+    out.cols = dst_c;
+    out.len = dst_r * dst_c;
+    out.set_rt_rows(ValueId{});
+    out.set_rt_cols(ValueId{});
+    out.known = false;
+    out.kv.clear();
+    if (dst_r != rhs.rows || dst_c != rhs.cols) {
+      std::vector<int32_t> idxs;
+      idxs.reserve((size_t)out.len);
+      for (int64_t c = 0; c < dst_c; ++c)
+        for (int64_t r = 0; r < dst_r; ++r)
+          idxs.push_back((int32_t)(c * rhs.rows + r));
+      out.v = b_.gather(materialize(rhs), b_.constant_ivec(idxs));
+    }
+    return out;
+  }
+  const bool rhs_1d = rhs.kind == ViewKind::Vector ||
+                      rhs.kind == ViewKind::RowVector ||
+                      (rhs.kind == ViewKind::Array && rhs.array_depth() == 1 &&
+                       rhs.leaf == ViewKind::Flat);
+  if (!rhs_1d)
+    refuse("unsupported assignment from bounded container to " + lhs);
+  if (cells == 0) {
+    reject_mismatch(b_.cmp(CmpOp::Ne, active_len(rhs), b_.constant_i32(0)));
+    return std::nullopt;
+  }
+  if (rhs.len < cells) {
+    deferred_error(MessageError::InvalidArgument,
+                   "assign: " + lhs + " size mismatch");
+    return std::nullopt;
+  }
+  reject_mismatch(
+      b_.cmp(CmpOp::Ne, active_len(rhs), b_.constant_i32((int32_t)cells)));
+  Val out = rhs;
+  out.len = cells;
+  if (out.kind == ViewKind::Array) out.dims = {cells};
+  out.set_rt_rows(ValueId{});
+  out.set_rt_cols(ValueId{});
+  out.known = false;
+  out.kv.clear();
+  if (cells != rhs.len)
+    out.v = b_.gather_run(materialize(rhs), b_.constant_i32(0), (int32_t)cells);
+  return out;
+}
+
 std::optional<Val> Lowerer::try_bounded_shape_query(const mir::Expr&,
                                                     const BuiltinSpec& q,
                                                     const Val& v) {
@@ -11268,15 +11435,15 @@ std::optional<Val> Lowerer::try_bounded_linalg(const mir::Expr& e) {
     o.rows = max_r;
     o.cols = max_c;
     o.len = max_r * max_c;
-    o.rt_rows = rt_r;
-    o.rt_cols = rt_c;
+    o.set_rt_rows(rt_r);
+    o.set_rt_cols(rt_c);
     return o;
   };
   auto out_vec = [&](int64_t max_n, ViewKind kind, ValueId rt_n) -> Val {
     Val o;
     o.kind = kind;
     o.len = max_n;
-    o.rt_rows = rt_n;
+    o.set_rt_rows(rt_n);
     return o;
   };
 
@@ -13342,8 +13509,8 @@ Val Lowerer::call(const mir::Expr& e) {
           out.v = a.v;
           out.known = a.known;
           out.kv = a.kv;
-          out.rt_rows = a.rt_rows;
-          out.rt_cols = ValueId{};
+          out.set_rt_rows(a.rt_rows());
+          out.set_rt_cols(ValueId{});
           return out;
         }
         if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
@@ -13395,8 +13562,8 @@ Val Lowerer::call(const mir::Expr& e) {
         out.v = a.v;
         out.known = a.known;
         out.kv = a.kv;
-        out.rt_rows = a.rt_rows;
-        out.rt_cols = ValueId{};
+        out.set_rt_rows(a.rt_rows());
+        out.set_rt_cols(ValueId{});
         return out;
       }
       refuse(e.name + ": unsupported operation on bounded container");
