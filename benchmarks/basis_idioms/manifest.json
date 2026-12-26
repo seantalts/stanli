@@ -1,0 +1,435 @@
+{
+  "schema_version": 1,
+  "families": [
+    {
+      "id": "runtime_loops",
+      "description": "Runtime-bound loops covering elementwise ops, scalar/FMA reductions, densities, indexed gather/scatter, nested control flow, and 2D nests."
+    },
+    {
+      "id": "runtime_containers",
+      "description": "Runtime-sized vectors, matrices, slices, blocks, linear algebra, and arrays of vectors."
+    },
+    {
+      "id": "glm_hierarchy",
+      "description": "Composed GLMs with links, offsets, weights, varying intercepts, and correlated varying slopes."
+    },
+    {
+      "id": "scaling_ladder",
+      "description": "Size ladders across N = 16..65536 and K = 1..64 to expose quadratic compile cliffs and register spills."
+    },
+    {
+      "id": "dense_linalg",
+      "description": "Dense Cholesky solves, MVN, GP exp-quad covariance, and quadratic forms across n = 2..128."
+    },
+    {
+      "id": "solvers_callbacks",
+      "description": "Higher-order ODE, algebraic root-finding, and reduce_sum callback kernels."
+    },
+    {
+      "id": "mixtures_hmm_ssm",
+      "description": "Two-component mixtures, forward HMM recursions, and local-level state-space models."
+    }
+  ],
+  "models": [
+    {
+      "id": "rt_loop_elementwise",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_elementwise.stan",
+      "data_preset": "rt_vec_y",
+      "data_params": {"N": 128, "lo": 1, "hi": 128},
+      "description": "Runtime-bound elementwise exp/square/log loop with normal priors."
+    },
+    {
+      "id": "rt_loop_sum_reduce",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_sum_reduce.stan",
+      "data_preset": "rt_bounds",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "description": "Runtime-bound scalar sum(exp(.)) reduction used in value position."
+    },
+    {
+      "id": "rt_loop_fma_reduce",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_fma_reduce.stan",
+      "data_preset": "rt_vec_w",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "description": "Runtime-bound reduction combining multiply-add terms into a scalar accumulator."
+    },
+    {
+      "id": "rt_loop_density",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_density.stan",
+      "data_preset": "rt_xy",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "description": "Runtime-bound loop accumulating normal_lpdf over linear predictor."
+    },
+    {
+      "id": "rt_loop_gather_scatter",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_gather_scatter.stan",
+      "data_preset": "rt_gather",
+      "data_params": {"N": 256, "G": 16, "lo": 1, "hi": 256},
+      "description": "Runtime-bound loop with indexed parameter gather and scatter-add accumulation."
+    },
+    {
+      "id": "rt_loop_branch_while",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_branch_while.stan",
+      "data_preset": "rt_mask_y",
+      "data_params": {"N": 128, "lo": 1, "hi": 128},
+      "description": "Runtime-bound loop with data-driven if branch and nested while loop."
+    },
+    {
+      "id": "rt_loop_nested",
+      "family": "runtime_loops",
+      "stan_file": "models/rt_loop_nested.stan",
+      "data_preset": "matrix_y",
+      "data_params": {"M": 16, "N": 24},
+      "description": "Nested 2D runtime-bound normal_lpdf reduction."
+    },
+    {
+      "id": "container_vec_slice",
+      "family": "runtime_containers",
+      "stan_file": "models/container_vec_slice.stan",
+      "data_preset": "vec_slice",
+      "data_params": {"N": 128, "start_idx": 17, "seg_len": 64},
+      "description": "Runtime vector segment slice feeding vectorized normal likelihood."
+    },
+    {
+      "id": "container_vec_linalg",
+      "family": "runtime_containers",
+      "stan_file": "models/container_vec_linalg.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 128, "K": 8},
+      "description": "Runtime matrix-vector product with dot_product and dot_self."
+    },
+    {
+      "id": "container_mat_slice",
+      "family": "runtime_containers",
+      "stan_file": "models/container_mat_slice.stan",
+      "data_preset": "mat_slice",
+      "data_params": {"R": 24, "C": 20, "i0": 3, "j0": 5, "br": 12, "bc": 8},
+      "description": "Runtime matrix block slice multiplied by a runtime-sized vector."
+    },
+    {
+      "id": "container_array_struct",
+      "family": "runtime_containers",
+      "stan_file": "models/container_array_struct.stan",
+      "data_preset": "array_vec_y",
+      "data_params": {"M": 16, "K": 6},
+      "description": "Array of runtime-sized vectors built inside a loop."
+    },
+    {
+      "id": "glm_bernoulli_logit",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_bernoulli_logit.stan",
+      "data_preset": "glm_bernoulli",
+      "data_params": {"N": 256, "K": 8},
+      "description": "Vectorized bernoulli_logit_glm likelihood."
+    },
+    {
+      "id": "glm_poisson_log_offset",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_poisson_log_offset.stan",
+      "data_preset": "glm_poisson_offset",
+      "data_params": {"N": 256, "K": 6},
+      "description": "Poisson log-link GLM with explicit offset vector."
+    },
+    {
+      "id": "glm_normal_weighted",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_normal_weighted.stan",
+      "data_preset": "glm_normal_weighted",
+      "data_params": {"N": 256, "K": 6},
+      "description": "Observation-weighted normal regression likelihood."
+    },
+    {
+      "id": "glm_hier_intercept",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_hier_intercept.stan",
+      "data_preset": "hier_xy",
+      "data_params": {"N": 256, "G": 24},
+      "description": "Non-centered varying-intercept hierarchical normal regression."
+    },
+    {
+      "id": "glm_hier_slope",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_hier_slope.stan",
+      "data_preset": "hier_xy",
+      "data_params": {"N": 256, "G": 24},
+      "description": "Correlated varying-intercept and varying-slope hierarchical model."
+    },
+    {
+      "id": "glm_custom_link",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_custom_link.stan",
+      "data_preset": "glm_bernoulli",
+      "data_params": {"N": 256, "K": 6},
+      "description": "Bernoulli GLM using custom inv_cloglog link function."
+    },
+    {
+      "id": "scale_n_16",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 16, "K": 4},
+      "description": "Scaling ladder N=16, K=4."
+    },
+    {
+      "id": "scale_n_256",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 256, "K": 4},
+      "description": "Scaling ladder N=256, K=4."
+    },
+    {
+      "id": "scale_n_4096",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 4096, "K": 4},
+      "description": "Scaling ladder N=4096, K=4."
+    },
+    {
+      "id": "scale_n_65536",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 65536, "K": 4},
+      "description": "Scaling ladder N=65536, K=4."
+    },
+    {
+      "id": "scale_k_1",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 128, "K": 1},
+      "description": "Scaling ladder N=128, K=1."
+    },
+    {
+      "id": "scale_k_4",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 128, "K": 4},
+      "description": "Scaling ladder N=128, K=4."
+    },
+    {
+      "id": "scale_k_16",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 128, "K": 16},
+      "description": "Scaling ladder N=128, K=16."
+    },
+    {
+      "id": "scale_k_64",
+      "family": "scaling_ladder",
+      "stan_file": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 128, "K": 64},
+      "description": "Scaling ladder N=128, K=64."
+    },
+    {
+      "id": "linalg_cholesky_n2",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_cholesky_solve.stan",
+      "data_preset": "spd_y",
+      "data_params": {"n": 2},
+      "description": "Dense Cholesky decompose and triangular solve at n=2."
+    },
+    {
+      "id": "linalg_cholesky_n8",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_cholesky_solve.stan",
+      "data_preset": "spd_y",
+      "data_params": {"n": 8},
+      "description": "Dense Cholesky decompose and triangular solve at n=8."
+    },
+    {
+      "id": "linalg_cholesky_n32",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_cholesky_solve.stan",
+      "data_preset": "spd_y",
+      "data_params": {"n": 32},
+      "description": "Dense Cholesky decompose and triangular solve at n=32."
+    },
+    {
+      "id": "linalg_cholesky_n128",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_cholesky_solve.stan",
+      "data_preset": "spd_y",
+      "data_params": {"n": 128},
+      "description": "Dense Cholesky decompose and triangular solve at n=128."
+    },
+    {
+      "id": "linalg_mvn_lpdf",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_mvn_lpdf.stan",
+      "data_preset": "spd_y",
+      "data_params": {"n": 8},
+      "description": "Multivariate normal log-density with scaled SPD covariance."
+    },
+    {
+      "id": "linalg_gp_exp_quad",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_gp_exp_quad.stan",
+      "data_preset": "gp_1d",
+      "data_params": {"n": 32},
+      "description": "1D squared-exponential GP covariance, Cholesky, and MVN likelihood."
+    },
+    {
+      "id": "linalg_quad_form",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_quad_form.stan",
+      "data_preset": "quad_form_ab",
+      "data_params": {"n": 16},
+      "description": "Symmetric quadratic form, trace, and log-determinant."
+    },
+    {
+      "id": "solver_ode_rk45",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_ode_rk45.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "1-state linear decay ODE solved via ode_rk45."
+    },
+    {
+      "id": "solver_ode_bdf",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_ode_bdf.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "2-state coupled linear ODE solved via ode_bdf."
+    },
+    {
+      "id": "solver_algebra",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_algebra.stan",
+      "data_preset": "scalar_y",
+      "data_params": {"y": 0.4},
+      "description": "1D smooth root solved via algebra_solver_newton."
+    },
+    {
+      "id": "solver_reduce_sum",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_reduce_sum.stan",
+      "data_preset": "reduce_sum_xy",
+      "data_params": {"N": 128},
+      "description": "reduce_sum callback over vectorized normal_lpdf slices."
+    },
+    {
+      "id": "mix_two_component",
+      "family": "mixtures_hmm_ssm",
+      "stan_file": "models/mix_two_component.stan",
+      "data_preset": "vec_y",
+      "data_params": {"N": 128},
+      "description": "Two-component Gaussian mixture using log_mix."
+    },
+    {
+      "id": "hmm_forward_2state",
+      "family": "mixtures_hmm_ssm",
+      "stan_file": "models/hmm_forward_2state.stan",
+      "data_preset": "series_y",
+      "data_params": {"T": 64},
+      "description": "Two-state discrete HMM forward recursion with log_sum_exp."
+    },
+    {
+      "id": "ssm_local_level",
+      "family": "mixtures_hmm_ssm",
+      "stan_file": "models/ssm_local_level.stan",
+      "data_preset": "series_y",
+      "data_params": {"T": 64},
+      "description": "Non-centered local-level state-space recursion."
+    }
+  ],
+  "perturbation_pairs": [
+    {
+      "id": "prior_before_loop",
+      "perturbation_type": "prior_before_loop",
+      "base_id": "pert_prior_before_loop_base",
+      "perturbed_id": "pert_prior_before_loop_alt",
+      "base_stan": "models/pert_prior_before_loop_base.stan",
+      "perturbed_stan": "models/pert_prior_before_loop_alt.stan",
+      "data_preset": "rt_vec_y",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "expect_equivalent_lp": false,
+      "description": "Checks whether adding a prior before a runtime density loop breaks loop fusion or chunk reduction."
+    },
+    {
+      "id": "value_position",
+      "perturbation_type": "value_position",
+      "base_id": "pert_value_pos_base",
+      "perturbed_id": "pert_value_pos_alt",
+      "base_stan": "models/pert_value_pos_base.stan",
+      "perturbed_stan": "models/pert_value_pos_alt.stan",
+      "data_preset": "rt_bounds",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "expect_equivalent_lp": true,
+      "description": "Moves direct target += terms into a local scalar accumulator added after the loop."
+    },
+    {
+      "id": "fma_form",
+      "perturbation_type": "fma_form",
+      "base_id": "pert_fma_form_base",
+      "perturbed_id": "pert_fma_form_alt",
+      "base_stan": "models/pert_fma_form_base.stan",
+      "perturbed_stan": "models/pert_fma_form_alt.stan",
+      "data_preset": "rt_vec_c",
+      "data_params": {"N": 256, "lo": 1, "hi": 256},
+      "expect_equivalent_lp": true,
+      "description": "Rewrites a + b * c into explicit fma(b, c, a) inside a runtime reduction loop."
+    },
+    {
+      "id": "if_guard_wrap",
+      "perturbation_type": "if_guard_wrap",
+      "base_id": "pert_if_guard_base",
+      "perturbed_id": "pert_if_guard_alt",
+      "base_stan": "models/pert_if_guard_base.stan",
+      "perturbed_stan": "models/pert_if_guard_alt.stan",
+      "data_preset": "rt_flag_y",
+      "data_params": {"N": 256, "lo": 1, "hi": 256, "flag": 1},
+      "expect_equivalent_lp": true,
+      "description": "Wraps a runtime density loop inside an always-true data-controlled if block."
+    },
+    {
+      "id": "runtime_bound",
+      "perturbation_type": "runtime_bound",
+      "base_id": "pert_runtime_bound_base",
+      "perturbed_id": "pert_runtime_bound_alt",
+      "base_stan": "models/pert_runtime_bound_base.stan",
+      "perturbed_stan": "models/pert_runtime_bound_alt.stan",
+      "data_preset": "rt_vec_y",
+      "data_params": {"N": 64, "lo": 1, "hi": 64},
+      "expect_equivalent_lp": true,
+      "description": "Replaces a static loop bound 1:64 with runtime bounds lo:hi evaluating to 1:64."
+    },
+    {
+      "id": "glm_offset_weight",
+      "perturbation_type": "glm_offset_weight",
+      "base_id": "glm_bernoulli_logit",
+      "perturbed_id": "pert_glm_offset_weight_alt",
+      "base_stan": "models/glm_bernoulli_logit.stan",
+      "perturbed_stan": "models/pert_glm_offset_weight_alt.stan",
+      "data_preset": "glm_bernoulli_offset_weight",
+      "data_params": {"N": 256, "K": 8},
+      "expect_equivalent_lp": true,
+      "description": "Replaces bernoulli_logit_glm with an explicit zero-offset, unit-weight loop."
+    },
+    {
+      "id": "glm_varying_k",
+      "perturbation_type": "vary_k",
+      "base_id": "scale_k_4",
+      "perturbed_id": "scale_k_16",
+      "base_stan": "models/scale_glm.stan",
+      "perturbed_stan": "models/scale_glm.stan",
+      "data_preset": "glm_normal",
+      "base_data_params": {"N": 128, "K": 4},
+      "perturbed_data_params": {"N": 128, "K": 16},
+      "data_params": {"N": 128, "K": 4},
+      "expect_equivalent_lp": false,
+      "description": "Probes predictor-width transition from K=4 to K=16 on the same normal_id_glm model."
+    }
+  ]
+}

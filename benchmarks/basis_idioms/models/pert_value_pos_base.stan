@@ -1,0 +1,14 @@
+data {
+  int<lower=1> N;
+  int<lower=1, upper=N> lo;
+  int<lower=lo, upper=N> hi;
+}
+parameters {
+  vector[N] x;
+}
+model {
+  for (i in lo : hi) {
+    target += -exp(0.1 * x[i]);
+  }
+  x ~ std_normal();
+}
