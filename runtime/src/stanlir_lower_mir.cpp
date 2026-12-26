@@ -1427,6 +1427,11 @@ class Lowerer {
   STANLI_LOWER_NOINLINE std::optional<Val> try_bounded_linalg(
       const mir::Expr& e);
 #undef STANLI_LOWER_NOINLINE
+  // One-shot memo for operands already evaluated by a conservative
+  // may_contain_bounded() peek so fallthrough lowering never re-evaluates them.
+  std::map<const mir::Expr*, Val> pre_eval_;
+  const mir::Expr* skip_bounded_expr_ = nullptr;
+  Val fallthrough_with_pre_eval(const mir::Expr& e, std::vector<Val> args);
   bool may_contain_bounded(const mir::Expr& a, bool include_1d_slices = false,
                            int depth = 0);
 
@@ -5356,6 +5361,13 @@ Val known_int_array(const std::vector<long>& values,
 Val Lowerer::expr(const mir::Expr& e) {
   if (e.unsized.leaf == mir::UnsizedLeaf::Complex)
     refuse("complex numbers are not supported yet");
+  if (!pre_eval_.empty()) {
+    if (const auto it = pre_eval_.find(&e); it != pre_eval_.end()) {
+      Val cached = std::move(it->second);
+      pre_eval_.erase(it);
+      return cached;
+    }
+  }
   Val r;
   switch (e.kind) {
     case mir::Expr::LitInt:
@@ -11530,6 +11542,28 @@ std::optional<Val> Lowerer::try_bounded_shape_query(const mir::Expr&,
   }
 }
 
+Val Lowerer::fallthrough_with_pre_eval(const mir::Expr& e,
+                                       std::vector<Val> args) {
+  struct Guard {
+    Lowerer& L;
+    const mir::Expr* prev_skip;
+    std::vector<const mir::Expr*> keys;
+    ~Guard() {
+      L.skip_bounded_expr_ = prev_skip;
+      for (const mir::Expr* k : keys) L.pre_eval_.erase(k);
+    }
+  } guard{*this, skip_bounded_expr_, {}};
+  skip_bounded_expr_ = &e;
+  const size_t n = std::min(e.args.size(), args.size());
+  guard.keys.reserve(n);
+  for (size_t k = 0; k < n; ++k) {
+    const mir::Expr* key = &e.args[k];
+    pre_eval_[key] = std::move(args[k]);
+    guard.keys.push_back(key);
+  }
+  return call(e);
+}
+
 bool Lowerer::may_contain_bounded(const mir::Expr& a, bool include_1d_slices,
                                   int depth) {
   if (depth > 8 || mir::language_scalar(a)) return false;
@@ -11638,13 +11672,13 @@ std::optional<Val> Lowerer::try_bounded_reduction(const mir::Expr& e) {
   Val b;
   if (r2) b = expr(e.args[1]);
   if (!a.is_bounded() && !(r2 && b.is_bounded())) {
-    // Fallback to normal lowering using already-evaluated values. Non-sum
-    // ops (e.g. mean(rep_row_vector(x, to_int(sum(n)))) conservatively flagged
-    // by may_contain_bounded) safely reuse the active_len loop below.
-    if (r1 && is_sum)
-      return sum(a.is_int ? a : to_real(a), a.is_int,
-                 autodiff(e.args[0]) ? SumGrouping::InOrder
-                                     : SumGrouping::Compensated);
+    // Route conservatively flagged static operands back through normal lowering
+    // (preserving compensated reductions and exact kernel dispatch) without
+    // re-evaluating any argument.
+    std::vector<Val> pre;
+    pre.push_back(std::move(a));
+    if (r2) pre.push_back(std::move(b));
+    return fallthrough_with_pre_eval(e, std::move(pre));
   }
   const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
   const ValueId zero_i = b_.constant_i32(0);
@@ -11893,12 +11927,13 @@ std::optional<Val> Lowerer::try_bounded_linalg(const mir::Expr& e) {
   std::vector<bool> ad;
   bool any_bounded = false;
   for (const mir::Expr& a : e.args) {
-    Val v = to_real(expr(a));
+    Val v = expr(a);
     if (v.is_bounded()) any_bounded = true;
     args.push_back(std::move(v));
     ad.push_back(autodiff(a));
   }
-  if (!any_bounded) return std::nullopt;
+  if (!any_bounded) return fallthrough_with_pre_eval(e, std::move(args));
+  for (Val& v : args) v = to_real(v);
 
   auto dim_val = [&](ValueId i32) -> Val {
     Val d;
@@ -12102,14 +12137,15 @@ std::optional<Val> Lowerer::try_bounded_elementwise(const mir::Expr& e) {
   size_t shape_idx = 0;
   for (size_t k = 0; k < e.args.size(); ++k) {
     Val v = expr(e.args[k]);
-    if (!v.is_int) v = to_real(v);
     if (v.is_bounded()) {
       any_bounded = true;
       shape_idx = k;
     }
     args.push_back(std::move(v));
   }
-  if (!any_bounded) return std::nullopt;
+  if (!any_bounded) return fallthrough_with_pre_eval(e, std::move(args));
+  for (Val& v : args)
+    if (!v.is_int) v = to_real(v);
   const Val& shape = args[shape_idx];
   const bool is_mat = shape.kind == ViewKind::Matrix;
   const ValueId rt_r = active_rows(shape);
@@ -13606,12 +13642,16 @@ Val Lowerer::call(const mir::Expr& e) {
     refuse("internal function " + e.name);
   }
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
-  if (std::optional<Val> br = try_bounded_reduction(e)) return *br;
-  if (std::optional<Val> bl = try_bounded_linalg(e)) return *bl;
-  if (std::optional<Val> be = try_bounded_elementwise(e)) return *be;
-  if (std::optional<Val> red = ranged_reduction(e)) return *red;
-  if (std::optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
-  if (std::optional<Val> sl = runtime_slice_loop(e)) return *sl;
+  if (skip_bounded_expr_ == &e) {
+    skip_bounded_expr_ = nullptr;
+  } else {
+    if (std::optional<Val> br = try_bounded_reduction(e)) return *br;
+    if (std::optional<Val> bl = try_bounded_linalg(e)) return *bl;
+    if (std::optional<Val> be = try_bounded_elementwise(e)) return *be;
+    if (std::optional<Val> red = ranged_reduction(e)) return *red;
+    if (std::optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
+    if (std::optional<Val> sl = runtime_slice_loop(e)) return *sl;
+  }
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
     return transform(e, transform_spec);

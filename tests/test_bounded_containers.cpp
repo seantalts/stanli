@@ -1159,6 +1159,48 @@ void test_bounded_rep_and_fill_constructors() {
         check_close("bounded_rep_inline_static_mean lp", e.lp, 2.25, 1e-12);
         check_close("bounded_rep_inline_static_mean dx", e.grad[0], 1.0, 1e-12);
       });
+
+  // (9) Conservatively flagged static extents inside elementwise, linalg, and
+  //     reduction wrappers evaluate effectful _lp arguments exactly ONCE.
+  const std::string single_eval_src = R"(
+    functions {
+      real noisy_lp(real x) {
+        target += x;
+        return x;
+      }
+    }
+    data { vector[2] n; vector[2] v; }
+    parameters { real x; }
+    model {
+      target += sum(exp(rep_vector(noisy_lp(x), to_int(sum(n)))))
+              + sum(rep_matrix(noisy_lp(x), to_int(sum(n)), 2) * v);
+    }
+  )";
+  check_eval(
+      "bounded_rep_single_eval_lp", single_eval_src,
+      R"({"n": [1, 2], "v": [1.0, 2.0]})", {0.1}, [](const Eval& e) {
+        const double want_lp =
+            0.1 + 3.0 * std::exp(0.1) + 0.1 + 3.0 * 3.0 * 0.1;
+        const double want_dx = 1.0 + 3.0 * std::exp(0.1) + 1.0 + 9.0;
+        check_close("bounded_rep_single_eval_lp lp", e.lp, want_lp, 1e-12);
+        check_close("bounded_rep_single_eval_lp dx", e.grad[0], want_dx, 1e-12);
+      });
+
+  // (10) Conservatively flagged static data-only mean() preserves compensated
+  //      summation ([1e16, 1, -1e16] -> 1/3, not naive 0).
+  const std::string comp_mean_src = R"(
+    data { vector[2] n; vector[2] y; }
+    model {
+      target += mean(append_row(rep_vector(1e16, to_int(sum(n))), y));
+    }
+  )";
+  check_eval(
+      "bounded_rep_compensated_mean", comp_mean_src,
+      R"({"n": [1, 0], "y": [1.0, -1e16]})", {},
+      [](const Eval& e) {
+        check_close("bounded_rep_compensated_mean lp", e.lp, 1.0 / 3.0, 1e-12);
+      },
+      /*check_fd=*/false);
 }
 
 }  // namespace
