@@ -72,6 +72,27 @@ namespace pass_detail {
 // ---------------------------------------------------------------------------
 // Renaming
 
+void walk_region_impl(const Module& m, RegionId r,
+                      void (*fn)(void*, OpId, RegionId), void* ctx) {
+  for (OpId oi : m.region(r).ops) {
+    fn(ctx, oi, r);
+    const Op op = m.op(oi);
+    const uint32_t first = op.first_region, n = op.n_regions;
+    for (uint32_t k = 0; k < n; ++k)
+      walk_region_impl(m, RegionId{first + k}, fn, ctx);
+  }
+}
+
+void walk_regions_impl(const Module& m, RegionId r, void (*fn)(void*, RegionId),
+                       void* ctx) {
+  fn(ctx, r);
+  for (OpId oi : m.region(r).ops) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_regions; ++k)
+      walk_regions_impl(m, op.region_id(k), fn, ctx);
+  }
+}
+
 void apply_remap(Module& m, uint32_t fn_idx, const Remap& rm) {
   if (rm.empty()) return;
   walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
@@ -1838,6 +1859,44 @@ bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
   return false;
 }
 
+bool kernel_prop_reqs(uint16_t opcode, int n_in, ValProp prop,
+                      std::pair<int, ValProp> reqs[3], int* n_reqs) {
+  switch (opcode) {
+    case OP_GATHER:
+      if (n_in < 1) return false;
+      reqs[0] = {0, prop};
+      *n_reqs = 1;
+      return true;
+    case OP_PHI:
+    case OP_PHI_APPROX:
+      if (n_in < 1) return false;
+      reqs[0] = {0, ValProp::NotNan};
+      *n_reqs = 1;
+      return true;
+    case OP_CONSTRAIN_POS_ORDERED:
+      if (prop != ValProp::NotNan || n_in < 1) return false;
+      reqs[0] = {0, ValProp::NotNan};
+      *n_reqs = 1;
+      return true;
+    case OP_CONSTRAIN_LOWER:
+    case OP_CONSTRAIN_UPPER:
+      if (prop != ValProp::NotNan || n_in < 2) return false;
+      reqs[0] = {0, ValProp::NotNan};
+      reqs[1] = {1, ValProp::Finite};
+      *n_reqs = 2;
+      return true;
+    case OP_CONSTRAIN_LU:
+      if (n_in < 3) return false;
+      reqs[0] = {0, ValProp::NotNan};
+      reqs[1] = {1, ValProp::Finite};
+      reqs[2] = {2, ValProp::Finite};
+      *n_reqs = 3;
+      return true;
+    default:
+      return false;
+  }
+}
+
 bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
                           ValueId v, ValProp prop, int depth) {
   if (depth > 8) return false;
@@ -1918,35 +1977,15 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
   if (op.kind == OpKind::CallKernel &&
       (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size() &&
       op.n_out >= 1 && m.out(op, 0) == v) {
-    switch (m.sites[op.aux].opcode) {
-      case OP_GATHER:
-        return op.n_in >= 1 &&
-               prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1);
-      case OP_PHI:
-      case OP_PHI_APPROX:
-        return op.n_in >= 1 && prove_prop_at(m, I, at_oi, m.in(op, 0),
-                                             ValProp::NotNan, depth + 1);
-      case OP_CONSTRAIN_POS_ORDERED:
-        return prop == ValProp::NotNan && op.n_in >= 1 &&
-               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
-                             depth + 1);
-      case OP_CONSTRAIN_LOWER:
-      case OP_CONSTRAIN_UPPER:
-        return prop == ValProp::NotNan && op.n_in >= 2 &&
-               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
-                             depth + 1) &&
-               prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
-                             depth + 1);
-      case OP_CONSTRAIN_LU:
-        return op.n_in >= 3 &&
-               prove_prop_at(m, I, at_oi, m.in(op, 0), ValProp::NotNan,
-                             depth + 1) &&
-               prove_prop_at(m, I, at_oi, m.in(op, 1), ValProp::Finite,
-                             depth + 1) &&
-               prove_prop_at(m, I, at_oi, m.in(op, 2), ValProp::Finite,
-                             depth + 1);
-      default:
-        break;
+    std::pair<int, ValProp> reqs[3];
+    int n_reqs = 0;
+    if (kernel_prop_reqs(m.sites[op.aux].opcode, op.n_in, prop, reqs,
+                         &n_reqs)) {
+      for (int i = 0; i < n_reqs; ++i)
+        if (!prove_prop_at(m, I, at_oi, m.in(op, reqs[i].first), reqs[i].second,
+                           depth + 1))
+          return false;
+      return true;
     }
   }
   // A non-NaN value bounded both below and above by finite constants is finite.
@@ -2752,55 +2791,20 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
     } else if (op.kind == OpKind::CallKernel &&
                (KernelCall)op.sub == KernelCall::Forward &&
                op.aux < m.sites.size() && op.n_out >= 1 && m.out(op, 0) == v) {
-      switch (m.sites[op.aux].opcode) {
-        case OP_GATHER:
-          if (op.n_in >= 1 &&
-              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0), prop,
-                                    leaves, depth + 1))
-            return true;
-          break;
-        case OP_PHI:
-        case OP_PHI_APPROX:
-          if (op.n_in >= 1 &&
-              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                    ValProp::NotNan, leaves, depth + 1))
-            return true;
-          break;
-        case OP_CONSTRAIN_POS_ORDERED:
-          if (prop == ValProp::NotNan && op.n_in >= 1 &&
-              expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                    ValProp::NotNan, leaves, depth + 1))
-            return true;
-          break;
-        case OP_CONSTRAIN_LOWER:
-        case OP_CONSTRAIN_UPPER:
-          if (prop == ValProp::NotNan && op.n_in >= 2) {
-            vector<LeafGuard> tmp = *leaves;
-            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                      ValProp::NotNan, &tmp, depth + 1) &&
-                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
-                                      ValProp::Finite, &tmp, depth + 1)) {
-              *leaves = std::move(tmp);
-              return true;
-            }
-          }
-          break;
-        case OP_CONSTRAIN_LU:
-          if (op.n_in >= 3) {
-            vector<LeafGuard> tmp = *leaves;
-            if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0),
-                                      ValProp::NotNan, &tmp, depth + 1) &&
-                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 1),
-                                      ValProp::Finite, &tmp, depth + 1) &&
-                expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 2),
-                                      ValProp::Finite, &tmp, depth + 1)) {
-              *leaves = std::move(tmp);
-              return true;
-            }
-          }
-          break;
-        default:
-          break;
+      std::pair<int, ValProp> reqs[3];
+      int n_reqs = 0;
+      if (kernel_prop_reqs(m.sites[op.aux].opcode, op.n_in, prop, reqs,
+                           &n_reqs)) {
+        vector<LeafGuard> tmp = *leaves;
+        bool ok = true;
+        for (int i = 0; i < n_reqs && ok; ++i)
+          ok = expand_to_leaf_guards(m, fn_idx, I, loop_oi,
+                                     m.in(op, reqs[i].first), reqs[i].second,
+                                     &tmp, depth + 1);
+        if (ok) {
+          *leaves = std::move(tmp);
+          return true;
+        }
       }
     }
   }
