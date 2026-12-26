@@ -17,8 +17,8 @@ QuickJSR, or in V8 when V8 is installed.
 * Ubuntu 24.04 (x86_64), R 4.3.3, GCC 13.3.0: serial `R CMD INSTALL`
   (`MAKEFLAGS=-j1`, R's default `-g -O2`) measured directly on the staged
   tarball (`10m 53.6s` / `653.6 s`, peak RSS `2.20 GiB`, `0` warnings from
-  `stanli`), and `R CMD check --as-cran` (`testthat.R` `3301` PASS,
-  CPU:elapsed `1.02`).
+  `stanli`), and `R CMD check --as-cran` (`testthat.R` `3298` PASS,
+  CPU:elapsed `1.03`).
 * 3-OS GitHub Actions `R CMD check --as-cran` (`ubuntu-latest` release/devel,
   `macos-latest`, `windows-latest` Rtools45), win-builder (R-release and
   R-devel), and mac-builder: run on the final `0.45.0` tarball prior to
@@ -34,11 +34,11 @@ macOS (arm64, `--as-cran --no-manual --no-vignettes`): 0 errors |
 * Installed size. On macOS arm64 the installed package is ~18 MB
   (`libs/` ~15 MB, `js/` 2.7 MB). On Linux with R's default `-g -O2`,
   `R CMD INSTALL --strip` (`strip --strip-unneeded`) reduces `libs/stanli.so`
-  to ~14 MB (including the built-in native `veclift` JIT).
+  to `13.2 MiB` (including the built-in native `veclift` JIT).
 
 ## Notes on the package
 
-* Source package size. The staged tarball is `2.72 MiB` (`960` files,
+* Source package size. The staged tarball is `2.73 MiB` (`960` files,
   longest path 75 characters), including the native `veclift` JIT library
   and bundled `inst/js/stanc.js` (2.69 MB).
 * Zero bundled Eigen and zero `stan/math/rev/` includes. The package links
