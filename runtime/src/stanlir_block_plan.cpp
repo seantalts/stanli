@@ -536,6 +536,35 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             break;
           case AdjMode::Index: {
             if (in_active_if || x.n_in != 3) return false;
+            // Only allow compensated AdjMode::Index on runtime-bound For loops
+            // so static-bound loops stay completely unchanged.
+            if (comp) {
+              bool is_runtime_for = false;
+              if (fn.body.v < m.regions.size()) {
+                std::optional<FnConsts> own_consts;
+                const FnConsts& fc =
+                    consts ? *consts : *(own_consts = collect_fn_consts(m, fn));
+                std::vector<RegionId> stack{fn.body};
+                while (!stack.empty()) {
+                  const RegionId sr = stack.back();
+                  stack.pop_back();
+                  for (OpId soi : m.region(sr).ops) {
+                    const Op so = m.op(soi);
+                    if (so.kind == OpKind::For && so.n_regions == 1 &&
+                        so.first_region == body_reg) {
+                      if (so.n_in >= 2 && !(fc.vals.count(m.in(so, 0).v) &&
+                                            fc.vals.count(m.in(so, 1).v)))
+                        is_runtime_for = true;
+                      stack.clear();
+                      break;
+                    }
+                    for (int k = 0; k < so.n_regions; ++k)
+                      stack.push_back(so.region_id(k));
+                  }
+                }
+              }
+              if (!is_runtime_for) return false;
+            }
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
             const int64_t d_off = adj_offset(d);

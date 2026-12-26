@@ -188,8 +188,6 @@ struct BlockGen {
       case BinaryOp::Or:
       case BinaryOp::Fmax:
       case BinaryOp::Fmin:
-      case BinaryOp::IAdd:
-      case BinaryOp::ISub:
         return true;
       default:
         return false;
@@ -736,21 +734,6 @@ struct BlockGen {
             y = b().vselect(cmp, x, z);
             y = b().vselect(both_z, zpick, y);
             y = b().vselect(b_nan, x, y);
-            break;
-          }
-          case BinaryOp::IAdd:
-          case BinaryOp::ISub: {
-            // Exact 32-bit wrapping arithmetic matching int_arith in
-            // stanlir_semantics.hpp (to_int truncates, then wraps mod 2^32).
-            const bool is_add = (BinaryOp)I.sub == BinaryOp::IAdd;
-            const int sl = lanes_of(it);
-            y = vsplat(0.0);
-            for (int j = 0; j < sl; ++j) {
-              const Value x32 = b().narrow(b().f64_to_i64(b().extract(x, j)));
-              const Value z32 = b().narrow(b().f64_to_i64(b().extract(z, j)));
-              const Value r32 = is_add ? b().add(x32, z32) : b().sub(x32, z32);
-              y = b().insert(y, b().i32_to_f64(r32), j);
-            }
             break;
           }
           default:
