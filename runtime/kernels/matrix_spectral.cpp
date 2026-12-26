@@ -1,5 +1,6 @@
 // The symmetric eigendecomposition and matrix_exp, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
+#include <stanli/eigen_instances.hpp>  // first: see the header
 #include "matrix_exp_impl.hpp"
 #include <stanli/math_checks.hpp>
 #include "matrix_fns_impl.hpp"
