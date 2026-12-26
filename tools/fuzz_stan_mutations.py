@@ -283,6 +283,41 @@ model {
 """,
         data={"N": 5, "trials": [4, 5, 3, 6, 4], "succ": [1, 3, 2, 2, 0]},
     ),
+    SeedModel(
+        name="seed_runtime_stripmine_density",
+        code="""\
+data {
+  int<lower=128> N;
+  vector[N] y;
+  vector[N] x;
+}
+parameters {
+  real mu;
+  real beta;
+  real<lower=0> sigma;
+}
+model {
+  int lo = 1;
+  int hi = N - 1;
+  if (mu > 0.0) {
+    lo = 2;
+    hi = N;
+  }
+  for (n in lo:hi) {
+    target += normal_lpdf(y[n] | mu + beta * x[n], sigma);
+  }
+  target += normal_lpdf(y[lo:hi] | x[lo:hi] * beta + mu, sigma + 0.2);
+  target += normal_lpdf(mu | 0, 2);
+  target += normal_lpdf(beta | 0, 2);
+  target += exponential_lpdf(sigma | 1);
+}
+""",
+        data={
+            "N": 140,
+            "y": [round(math.sin(0.31 * i), 4) for i in range(140)],
+            "x": [round(math.cos(0.19 * i), 4) for i in range(140)],
+        },
+    ),
 )
 
 
@@ -689,7 +724,7 @@ def mut_bounded_container_inject(
     idx = fresh_name("bi", tag)
     jdx = fresh_name("bj", tag)
     cap = rng.choice([3, 4, 5])
-    mode = rng.choice(["vector", "matrix_spd"])
+    mode = rng.choice(["vector", "matrix_spd", "rep_ctor"])
     if mode == "vector":
         red = rng.choice([
             f"sum({vec})",
@@ -707,6 +742,22 @@ def mut_bounded_container_inject(
             f"    {vec}[{idx}] = 0.2 * {p} + 0.1 * {idx};\n"
             f"  }}\n"
             f"  target += normal_lpdf({red} | 0.0, 3.0);\n"
+            f"}}"
+        )
+    elif mode == "rep_ctor":
+        ctor_expr = rng.choice([
+            f"sum(rep_vector(0.25 * {p}, {k}))",
+            f"mean(rep_row_vector(0.25 * {p}, {k}))",
+            f"sum(rep_matrix(0.1 * {p}, {k}, {k}))",
+            f"sum(rep_matrix(rep_vector(0.15 * {p}, {k}), 3))",
+            f"sum(ones_vector({k}) * {p} + zeros_vector({k}))",
+            f"sum(diag_matrix(rep_vector(1.2 + 0.1 * {p} * {p}, {k})))",
+        ])
+        snippet = (
+            f"{{\n"
+            f"  int {k} = {cap};\n"
+            f"  if ({p} > 0.0) {k} = {cap - 1};\n"
+            f"  target += normal_lpdf({ctor_expr} | 0.0, 3.0);\n"
             f"}}"
         )
     else:

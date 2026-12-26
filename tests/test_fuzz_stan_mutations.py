@@ -152,6 +152,24 @@ class TestFuzzStanMutations(unittest.TestCase):
             self.assertEqual(len(stans), 6)
             self.assertEqual(len(jsons), 6)
 
+    def test_runtime_stripmine_seed_and_bounded_rep_ctor(self):
+        sm = self._seed_by_name("seed_runtime_stripmine_density")
+        self.assertGreaterEqual(sm.data["N"], 128)
+        self.assertIn("for (n in lo:hi)", sm.code)
+        saw_rep = False
+        for s in range(40):
+            blk = stan_source.blocks(sm.code)
+            self.assertTrue(
+                fsm.mut_bounded_container_inject(blk, sm.data, random.Random(s), 9)
+            )
+            if any(
+                tok in blk["model"]
+                for tok in ("rep_vector(", "rep_row_vector(", "rep_matrix(", "ones_vector(")
+            ):
+                saw_rep = True
+                break
+        self.assertTrue(saw_rep)
+
     def test_load_fixture_seeds(self):
         seeds = fsm.load_fixture_seeds(REPO / "tests" / "fixtures", max_seeds=10)
         self.assertGreater(len(seeds), 0)
