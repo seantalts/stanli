@@ -93,8 +93,10 @@ inline bool mn_check_llt_diag(const LMat& L, const CMapM& sigma, int64_t n,
   for (int64_t i = 0; i < n; ++i) {
     const double lii = L(i, i);
     const double aii = sigma(i, i);
+    // Reject near-singular pivots where LLT's sqrt rounding (~1e-16) can be
+    // amplified past 1e-10, falling back to the LDLT path for exact parity.
     if (!(lii > 0.0 && std::isfinite(lii)) ||
-        !(aii > 0.0 && lii * lii > 1e-12 * aii)) {
+        !(aii > 0.0 && lii * lii > 1e-6 * aii)) {
       return false;
     }
     log_det_half += std::log(lii);

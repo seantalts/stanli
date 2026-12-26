@@ -429,6 +429,17 @@ void thresholds_dispatch_blas() {
         run_mn(Vec::Zero(2), Vec::Zero(2), Mat::Identity(2, 2), 0x80);
     expect_true("multi_normal propto mask=0 accepts PD covariance",
                 ok0.calls == 0 && ok0.error.empty() && ok0.lp == 0.0);
+    // Ill-conditioned 2x2 covariance (l11^2 / s11 ~= 2e-10) must fall back to
+    // LDLT rather than amplifying LLT's sqrt(2) rounding error to ~1e-6.
+    Mat ill(2, 2);
+    ill << 2.0, 1.0, 1.0, 0.5000000001;
+    Vec y_ill(2);
+    y_ill << 0.0, 1.0;
+    const MnRun ill_r = run_mn(y_ill, Vec::Zero(2), ill, 0x87);
+    const double lp_truth = -4999999575.1318274;
+    expect_true("multi_normal ill-conditioned 2x2 matches LDLT truth",
+                ill_r.calls == 0 && ill_r.error.empty() &&
+                    std::abs(ill_r.lp - lp_truth) / std::abs(lp_truth) < 1e-14);
   }
   {
     const int64_t gr = t.glm_min_rows, gc = t.glm_min_cols;
