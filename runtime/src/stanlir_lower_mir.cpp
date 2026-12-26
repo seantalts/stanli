@@ -1421,6 +1421,8 @@ class Lowerer {
   std::optional<Val> var_pow(const Val& a, const Val& b);
   Val compare(CmpOp op, const Val& a, const Val& b);
   Val density(const mir::Expr& e, const DensitySpec& spec);
+  Val bounded_density(const mir::Expr& e, const DensitySpec& spec,
+                      const std::vector<Val>& evaluated);
   // A call of a Stan function that runtime/stdlib defines (stdlib_mir.hpp):
   // the stdlib function `f`, inlined, through its pullback when it has
   // one. With `flat`, f is the vector form of an elementwise function, and
@@ -7832,9 +7834,25 @@ Val Lowerer::builtin_kernel(const mir::Expr& e, const BuiltinSpec& spec,
 
 Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
   if ((int)e.args.size() != spec.arity) refuse(e.name + ": wrong arity");
+  // Fast zero-effect check: if any argument may contain a bounded container,
+  // evaluate all arguments left-to-right first so a bounded Val NEVER hits
+  // static density_call_plan (which would treat padding as observations).
+  bool maybe_bounded = false;
+  for (const mir::Expr& source : e.args)
+    if (may_contain_bounded(source, /*include_1d_slices=*/true))
+      maybe_bounded = true;
   std::vector<Val> args;
   std::vector<Val> evaluated;
   evaluated.reserve(e.args.size());
+  if (maybe_bounded) {
+    bool any_bounded = false;
+    for (const mir::Expr& source : e.args) {
+      Val v = expr(source);
+      if (v.is_bounded()) any_bounded = true;
+      evaluated.push_back(std::move(v));
+    }
+    if (any_bounded) return bounded_density(e, spec, evaluated);
+  }
   std::vector<DensityCallArgument> plan_arguments;
   try {
     for (size_t k = 0; k < e.args.size(); ++k) {
@@ -7842,8 +7860,8 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
       DensityCallArgument argument;
       if (spec.evaluation == DensityEvaluationPolicy::AllInteger ||
           k < (size_t)spec.integer_args) {
-        const Val v = expr(source);
-        evaluated.push_back(v);
+        const Val v = maybe_bounded ? evaluated[k] : expr(source);
+        if (!maybe_bounded) evaluated.push_back(v);
         if (!v.known && v.is_int && opts.in_write_array &&
             spec.shape != DensityShape::Categorical)
           return runtime_int_density(e, spec, evaluated);
@@ -7867,8 +7885,8 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
         argument.active = autodiff(source);
         // An integer outcome (categorical) reaches the kernel as reals but
         // keeps its integer type for validation.
-        const Val raw = expr(source);
-        evaluated.push_back(raw);
+        const Val raw = maybe_bounded ? evaluated[k] : expr(source);
+        if (!maybe_bounded) evaluated.push_back(raw);
         args.push_back(to_real(raw));
         // The plan binds a data-only argument without an adjoint, so a
         // parameter's value marked data-only would lose its gradient.
@@ -7897,6 +7915,172 @@ Val Lowerer::density(const mir::Expr& e, const DensitySpec& spec) {
   } catch (const std::invalid_argument& error) {
     refuse(builtin_error_message(e.name, error));
   }
+}
+
+namespace {
+bool is_slice_loop_density(const DensitySpec& spec, const mir::Expr& e);
+}
+
+Val Lowerer::bounded_density(const mir::Expr& e, const DensitySpec& spec,
+                             const std::vector<Val>& evaluated) {
+  if (!is_slice_loop_density(spec, e))
+    refuse(e.name +
+           ": bounded runtime-sized argument is not supported for this "
+           "density");
+  // Validate shapes and confirm all container arguments share one active
+  // length.
+  ValueId rt_len;
+  std::vector<bool> is_container(evaluated.size(), false);
+  std::vector<bool> orig_ad(evaluated.size(), false);
+  for (size_t j = 0; j < evaluated.size(); ++j) {
+    orig_ad[j] = autodiff(e.args[j]);
+    const Val& v = evaluated[j];
+    if (v.scalar()) continue;
+    if (v.kind != ViewKind::Vector && v.kind != ViewKind::RowVector &&
+        !(v.kind == ViewKind::Array && v.array_depth() == 1 &&
+          v.leaf == ViewKind::Flat))
+      refuse(e.name + ": bounded density only supports 1D containers");
+    is_container[j] = true;
+    const ValueId len = active_len(v);
+    if (!rt_len.valid()) {
+      rt_len = len;
+    } else {
+      b_.if_else(
+          b_.cmp(CmpOp::Ne, rt_len, len),
+          [&] {
+            MessageSpec ms;
+            ms.error = MessageError::InvalidArgument;
+            ms.chunks = {e.name + ": bounded container sizes do not match"};
+            b_.message(OpKind::Reject, ms, {});
+            return std::vector<ValueId>{};
+          },
+          [] { return std::vector<ValueId>{}; });
+    }
+  }
+  if (!rt_len.valid())
+    refuse(e.name + ": bounded density missing container argument");
+
+  const auto run_with_temps =
+      [&](const std::vector<Val>& lane_vals,
+          const std::vector<bool>& as_empty) -> ValueId {
+    std::vector<std::string> added;
+    std::vector<std::pair<std::string, std::optional<bool>>> saved_formals;
+    mir::Expr call_e = e;
+    call_e.args.clear();
+    call_e.unsized.depth = 0;
+    call_e.unsized.leaf = mir::UnsizedLeaf::Real;
+    bool all_data = true;
+    for (size_t j = 0; j < lane_vals.size(); ++j) {
+      const std::string nm =
+          "\x01"
+          "bd_" +
+          std::to_string(j);
+      const bool ad = orig_ad[j];
+      scopes_.back()[nm] = Binding{lane_vals[j], ad};
+      added.push_back(nm);
+      auto fit = frame().formals.find(nm);
+      if (fit != frame().formals.end())
+        saved_formals.emplace_back(nm, fit->second);
+      else
+        saved_formals.emplace_back(nm, std::nullopt);
+      frame().formals[nm] = ad;
+      mir::Expr ev;
+      ev.kind = mir::Expr::Var;
+      ev.name = nm;
+      const bool is_int_arg =
+          spec.evaluation == DensityEvaluationPolicy::AllInteger ||
+          j < (size_t)spec.integer_args;
+      if (as_empty[j]) {
+        ev.unsized.depth = is_int_arg ? 1 : 0;
+        ev.unsized.leaf =
+            is_int_arg ? mir::UnsizedLeaf::Int : mir::UnsizedLeaf::Vector;
+      } else {
+        ev.unsized.depth = 0;
+        ev.unsized.leaf =
+            is_int_arg ? mir::UnsizedLeaf::Int : mir::UnsizedLeaf::Real;
+      }
+      ev.data_only = !ad;
+      all_data = all_data && ev.data_only;
+      call_e.args.push_back(std::move(ev));
+    }
+    call_e.data_only = all_data;
+    auto cleanup = [&] {
+      for (const std::string& nm : added) scopes_.back().erase(nm);
+      for (const auto& entry : saved_formals) {
+        if (entry.second)
+          frame().formals[entry.first] = *entry.second;
+        else
+          frame().formals.erase(entry.first);
+      }
+    };
+    try {
+      const Val r = density(call_e, spec);
+      cleanup();
+      return materialize(to_real(r));
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+
+  const ValueId zero_i = b_.constant_i32(0);
+  const ValueId is_nonempty = b_.cmp(CmpOp::Gt, rt_len, zero_i);
+  Val out;
+  out.v = b_.if_else(
+      is_nonempty,
+      [&] {
+        const ValueId nm1 =
+            b_.binary(BinaryOp::ISub, rt_len, b_.constant_i32(1));
+        const ValueId acc =
+            b_.for_loop(zero_i, nm1, {b_.constant(0.0)},
+                        [&](ValueId k, const std::vector<ValueId>& carried) {
+                          std::vector<Val> lane_vals;
+                          std::vector<bool> as_empty(evaluated.size(), false);
+                          lane_vals.reserve(evaluated.size());
+                          for (size_t j = 0; j < evaluated.size(); ++j) {
+                            if (!is_container[j]) {
+                              lane_vals.push_back(evaluated[j]);
+                              continue;
+                            }
+                            const Val& cv = evaluated[j];
+                            Val elem;
+                            elem.is_int = cv.is_int;
+                            ValueId ev = b_.extract(materialize(cv), {k});
+                            if (cv.is_int) ev = b_.cast(CastOp::ToI32, ev);
+                            elem.v = ev;
+                            lane_vals.push_back(elem);
+                          }
+                          const ValueId next =
+                              b_.binary(BinaryOp::Add, carried[0],
+                                        run_with_temps(lane_vals, as_empty));
+                          return std::vector<ValueId>{next};
+                        })[0];
+        return std::vector<ValueId>{acc};
+      },
+      [&] {
+        std::vector<Val> empty_vals;
+        std::vector<bool> as_empty(evaluated.size(), false);
+        empty_vals.reserve(evaluated.size());
+        for (size_t j = 0; j < evaluated.size(); ++j) {
+          if (!is_container[j]) {
+            empty_vals.push_back(evaluated[j]);
+            continue;
+          }
+          as_empty[j] = true;
+          const bool is_int_arg =
+              spec.evaluation == DensityEvaluationPolicy::AllInteger ||
+              j < (size_t)spec.integer_args;
+          Val ev;
+          ev.kind = is_int_arg ? ViewKind::Array : ViewKind::Vector;
+          if (is_int_arg) ev.dims = {0};
+          ev.is_int = is_int_arg;
+          ev.len = 0;
+          ev.known = true;
+          empty_vals.push_back(ev);
+        }
+        return std::vector<ValueId>{run_with_temps(empty_vals, as_empty)};
+      })[0];
+  return out;
 }
 
 Val Lowerer::runtime_int_density(const mir::Expr& e, const DensitySpec& spec,
@@ -9550,7 +9734,12 @@ Val Lowerer::transform(const mir::Expr& e, const CallableTransformSpec& tr) {
   uint16_t opcode = tr.opcode;
   uint8_t variant = 0;
   if (!tr.structured) {
-    for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
+    for (const mir::Expr& a : e.args) {
+      Val v = to_real(expr(a));
+      if (v.is_bounded())
+        refuse(e.name + ": bounded container is not supported");
+      args.push_back(std::move(v));
+    }
     size_t shape_src = 0;
     if (args[0].scalar())
       for (size_t k = 1; k < args.size(); ++k)
@@ -9585,6 +9774,8 @@ Val Lowerer::transform(const mir::Expr& e, const CallableTransformSpec& tr) {
       idata = {(int32_t)out.rows};
   } else {
     const Val raw = to_real(expr(e.args[0]));
+    if (raw.is_bounded())
+      refuse(e.name + ": bounded container is not supported");
     args.push_back(raw);
     ViewKind leaf = raw.kind;
     std::vector<int64_t> dims;
@@ -12323,6 +12514,8 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
   };
   if (e.name == "tcrossprod" && e.args.size() == 1) {
     const Val a = to_real(expr(e.args[0]));
+    if (a.is_bounded())
+      refuse("tcrossprod: bounded container is not supported");
     if (a.kind != ViewKind::Matrix) refuse("tcrossprod: needs a matrix");
     const Val t = kernel(OP_TRANSPOSE, {a}, matrix(a.cols, a.rows), 0, 0x1,
                          {(int32_t)a.rows, (int32_t)a.cols}, e.name);
@@ -12656,6 +12849,7 @@ Val Lowerer::call(const mir::Expr& e) {
       const Val v = arg_shape(e.args[0]);
       const BuiltinSpec* q =
           shaped_builtin_spec("size", 1, BuiltinShapePolicy::ShapeQuery);
+      if (std::optional<Val> bq = try_bounded_shape_query(e, *q, v)) return *bq;
       try {
         return known_scalar((double)builtin_shape_query(
                                 *q, shape_of(v, e.args[0].unsized.leaf ==
@@ -13106,6 +13300,71 @@ Val Lowerer::call(const mir::Expr& e) {
     Val out = shaped(Val{}, map.result);
     out.is_int = integer;
     if (out.scalar()) out.len = 1;
+    if (a.is_bounded()) {
+      if (map.kind == BuiltinSliceMap::Kind::Transpose) {
+        if (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector) {
+          out.v = a.v;
+          out.known = a.known;
+          out.kv = a.kv;
+          out.rt_rows = a.rt_rows;
+          out.rt_cols = ValueId{};
+          return out;
+        }
+        if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
+          const ValueId rt_r = active_rows(a);
+          const ValueId rt_c = active_cols(a);
+          Val t = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
+                                         a.cols, a.rows, a.cols * a.rows, {},
+                                         a.is_int, rt_c, rt_r);
+          if (a.len == 0) return t;
+          const ValueId av = materialize(a);
+          const ValueId zero_i = b_.constant_i32(0);
+          const ValueId src_ld = b_.constant_i32((int32_t)a.rows);
+          const ValueId dst_ld = b_.constant_i32((int32_t)a.cols);
+          const ValueId nonempty =
+              b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
+                        b_.cmp(CmpOp::Gt, rt_c, zero_i));
+          t.v = b_.if_else(
+              nonempty,
+              [&] {
+                const ValueId rm1 =
+                    b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
+                const ValueId cm1 =
+                    b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
+                return std::vector<ValueId>{b_.for_loop(
+                    zero_i, cm1, {t.v},
+                    [&](ValueId j, const std::vector<ValueId>& outer_c) {
+                      const ValueId src_col =
+                          b_.binary(BinaryOp::IMul, j, src_ld);
+                      return std::vector<ValueId>{b_.for_loop(
+                          zero_i, rm1, {outer_c[0]},
+                          [&](ValueId i, const std::vector<ValueId>& inner_c) {
+                            const ValueId sidx =
+                                b_.binary(BinaryOp::IAdd, src_col, i);
+                            const ValueId didx = b_.binary(
+                                BinaryOp::IAdd,
+                                b_.binary(BinaryOp::IMul, i, dst_ld), j);
+                            return std::vector<ValueId>{b_.insert(
+                                inner_c[0], {didx}, b_.extract(av, {sidx}))};
+                          })[0]};
+                    })[0]};
+              },
+              [&] { return std::vector<ValueId>{t.v}; })[0];
+          return t;
+        }
+      }
+      if (builtin_slice_is_reshape(slice->slice) &&
+          map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len &&
+          a.kind != ViewKind::Matrix && out.kind != ViewKind::Matrix) {
+        out.v = a.v;
+        out.known = a.known;
+        out.kv = a.kv;
+        out.rt_rows = a.rt_rows;
+        out.rt_cols = ValueId{};
+        return out;
+      }
+      refuse(e.name + ": unsupported operation on bounded container");
+    }
     if (builtin_slice_is_reshape(slice->slice) &&
         map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len) {
       out.v = a.v;
@@ -13177,6 +13436,8 @@ Val Lowerer::call(const mir::Expr& e) {
           e.name, e.args.size(), BuiltinShapePolicy::PairedReduction)) {
     const Val a = to_real(expr(e.args[0]));
     const Val b = paired->arity == 2 ? to_real(expr(e.args[1])) : a;
+    if (a.is_bounded() || b.is_bounded())
+      refuse(e.name + ": bounded container is not supported");
     return paired_reduction(e, *paired, a, b);
   }
 
@@ -13184,6 +13445,8 @@ Val Lowerer::call(const mir::Expr& e) {
           e.name, e.args.size(), BuiltinShapePolicy::GroupedReduction)) {
     const Val a = to_real(expr(e.args[0]));
     const Val b = grouped->arity == 2 ? to_real(expr(e.args[1])) : a;
+    if (a.is_bounded() || b.is_bounded())
+      refuse(e.name + ": bounded container is not supported");
     BuiltinGroupedDotMap map;
     try {
       map = builtin_grouped_dot_map(*grouped, shape_of(a, false),
@@ -13211,6 +13474,8 @@ Val Lowerer::call(const mir::Expr& e) {
     if (reduction->opcode != OP_SUM_VEC &&
         reduction->opcode != OP_LOG_SUM_EXP) {
       const Val a = to_real(expr(e.args[0]));
+      if (a.is_bounded())
+        refuse(e.name + ": bounded container is not supported");
       try {
         (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
                              any_autodiff(e));
@@ -13511,7 +13776,12 @@ Val Lowerer::call(const mir::Expr& e) {
           shaped_builtin_spec("mdivide_right", 2, BuiltinShapePolicy::Solve);
     if (solve != nullptr) {
       std::vector<Val> args;
-      for (const mir::Expr& a : e.args) args.push_back(to_real(expr(a)));
+      for (const mir::Expr& a : e.args) {
+        Val v = to_real(expr(a));
+        if (v.is_bounded())
+          refuse(e.name + ": bounded container is not supported");
+        args.push_back(std::move(v));
+      }
       BuiltinSolveMap map;
       try {
         map = builtin_solve_map(*solve, shape_of(args[0], false),
@@ -13584,6 +13854,8 @@ Val Lowerer::call(const mir::Expr& e) {
     bool have_container = !a.scalar();
     for (size_t k = 0; k < 3; ++k) {
       const Val* x = args[k];
+      if (x->is_bounded())
+        refuse(e.name + ": bounded container is not supported");
       if (x->kind == ViewKind::Array) refuse("array arithmetic in " + e.name);
       if (x->scalar()) continue;
       if (have_container &&
@@ -13630,6 +13902,8 @@ Val Lowerer::call(const mir::Expr& e) {
     if ((e.name == "Times__" || e.name == "multiply") &&
         !mir::language_scalar(e.args[0]) && !mir::language_scalar(e.args[1])) {
       const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
+      if (a.is_bounded() || b.is_bounded())
+        refuse(e.name + ": bounded container is not supported");
       BuiltinProductMap map;
       try {
         map = builtin_product_map(shape_of(a, false), shape_of(b, false));

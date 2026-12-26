@@ -781,6 +781,121 @@ void test_bounded_r1_regressions() {
   }
 }
 
+void test_bounded_r2_regressions() {
+  // 1. Vectorized density on bounded vector MUST only evaluate active lanes
+  // (never padding zeros as fictitious observations!).
+  const std::string norm_src = R"(
+    parameters { real p; real fk; }
+    model {
+      int n = 0;
+      if (fk > 0.5) n = 1;
+      if (fk > 1.5) n = 2;
+      if (fk > 2.5) n = 3;
+      vector[n] v;
+      for (i in 1:n) v[i] = p * i;
+      target += normal_lpdf(v | 0.0, p);
+    }
+  )";
+  // n=1, p=1 => normal_lpdf(1 | 0, 1) = -0.5*log(2*pi) - 0.5 = -1.4189385332...
+  // d/dp [ -log(p) - 0.5*(p/p)^2 ] = -1/p = -1.0 (NOT -3.2568, grad -3!).
+  const double want_n1 = -0.5 * std::log(2.0 * M_PI) - 0.5;
+  check_eval(
+      "bounded_normal_lpdf_n1", norm_src, "{}", {1.0, 1.0},
+      [&](const Eval& e) {
+        check_close("bounded_normal_lpdf_n1 lp", e.lp, want_n1, 1e-12);
+        check_close("bounded_normal_lpdf_n1 grad[0]", e.grad[0], -1.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // n=0, p=2 => empty density returns 0.0 (validates p > 0!).
+  check_eval(
+      "bounded_normal_lpdf_n0", norm_src, "{}", {2.0, 0.0},
+      [](const Eval& e) {
+        check_close("bounded_normal_lpdf_n0 lp", e.lp, 0.0, 1e-12);
+        check_close("bounded_normal_lpdf_n0 grad[0]", e.grad[0], 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // n=0, p=-1 => still rejects invalid scale even with 0 observations!
+  check_throws("bounded_normal_lpdf_n0_bad_sigma", norm_src, "{}", {-1.0, 0.0});
+  // n=2, p=1.5 => normal_lpdf([1.5, 3.0] | 0, 1.5)
+  const double want_n2 =
+      -2.0 * (0.5 * std::log(2.0 * M_PI) + std::log(1.5)) - 0.5 * (1.0 + 4.0);
+  check_eval(
+      "bounded_normal_lpdf_n2", norm_src, "{}", {1.5, 2.0},
+      [&](const Eval& e) {
+        check_close("bounded_normal_lpdf_n2 lp", e.lp, want_n2, 1e-12);
+        check_close("bounded_normal_lpdf_n2 grad[0]", e.grad[0], -2.0 / 1.5,
+                    1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 2. transpose() preserves active extents on vectors, row_vectors, matrices.
+  const std::string tr_src = R"(
+    parameters { matrix[3, 2] M; real fk; }
+    model {
+      int n = 1;
+      if (fk > 1.5) n = 2;
+      if (fk > 2.5) n = 3;
+      vector[n] v;
+      for (i in 1:n) v[i] = i;
+      row_vector[n] vt = v';
+      matrix[n, 2] A = M[1:n, 1:2];
+      matrix[2, n] At = A';
+      target += cols(vt) + rows(vt') + rows(At) + cols(At') + cols(At)
+              + sum(vt) + sum(At);
+    }
+  )";
+  // n=1, M col-major = [10,20,30, 40,50,60]:
+  // cols(vt)=1, rows(vt')=1, rows(At)=2, cols(At')=2, cols(At)=1, sum(vt)=1,
+  // sum(At)=10+40=50 => total=58
+  check_eval(
+      "bounded_transpose_n1", tr_src, "{}", {10, 20, 30, 40, 50, 60, 1.0},
+      [](const Eval& e) {
+        check_close("bounded_transpose_n1 lp", e.lp, 58.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // n=2: 2+2+2+2+2 + (1+2) + (10+20+40+50) = 10 + 3 + 120 = 133
+  check_eval(
+      "bounded_transpose_n2", tr_src, "{}", {10, 20, 30, 40, 50, 60, 2.0},
+      [](const Eval& e) {
+        check_close("bounded_transpose_n2 lp", e.lp, 133.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 3. Foreach loop (`for (x in a)`) uses runtime FnLength(a).
+  const std::string fe_src = R"(
+    parameters { vector[3] v; real fk; }
+    model {
+      int n = 0;
+      if (fk > 0.5) n = 1;
+      if (fk > 1.5) n = 2;
+      if (fk > 2.5) n = 3;
+      array[n] real a;
+      for (i in 1:n) a[i] = v[i] * 2.0;
+      for (x in a) target += x;
+    }
+  )";
+  check_eval(
+      "bounded_foreach_n0", fe_src, "{}", {1.5, 2.5, 3.5, 0.0},
+      [](const Eval& e) {
+        check_close("bounded_foreach_n0 lp", e.lp, 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  check_eval(
+      "bounded_foreach_n1", fe_src, "{}", {1.5, 2.5, 3.5, 1.0},
+      [](const Eval& e) {
+        check_close("bounded_foreach_n1 lp", e.lp, 3.0, 1e-12);
+        check_close("bounded_foreach_n1 grad[0]", e.grad[0], 2.0, 1e-12);
+        check_close("bounded_foreach_n1 grad[1]", e.grad[1], 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  check_eval(
+      "bounded_foreach_n3", fe_src, "{}", {1.5, 2.5, 3.5, 3.0},
+      [](const Eval& e) {
+        check_close("bounded_foreach_n3 lp", e.lp, 15.0, 1e-12);
+      },
+      /*check_fd=*/false);
+}
+
 }  // namespace
 
 int main() {
@@ -789,6 +904,7 @@ int main() {
   test_bounded_runtime_errors();
   test_bounded_linalg_and_mvn();
   test_bounded_r1_regressions();
+  test_bounded_r2_regressions();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }
