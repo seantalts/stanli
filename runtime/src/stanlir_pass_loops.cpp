@@ -3732,6 +3732,8 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       Type red_t = Type::scalar(Elem::F64);
       red_t.flags = (uint8_t)(m.type(lane_v).flags & kStaticVar);
       const ValueId tile_red = add_value(m, red_t);
+      // Reassociates acc + sum(tile), matching the associative-sum contract
+      // used by static density merging (merge_density_chains) in this file.
       tile_ops.push_back(add_op(m, OpKind::Reduce, (uint16_t)ReduceOp::Sum,
                                 {lane_v}, {tile_red}, 0,
                                 (uint8_t)SumGrouping::Pairwise, 0));
