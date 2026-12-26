@@ -160,6 +160,52 @@ class ScorecardTests(unittest.TestCase):
       self.assertEqual(summary["n_fail"], 2)
       self.assertAlmostEqual(summary["worst_delta_pct"], 0.0, places=3)
 
+  def test_parse_abba_jsonl_arms_and_malformed_format(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      # Distinct arm selection when `new` appears before `old` (never self-compare).
+      jl = pathlib.Path(tmp) / "swap.jsonl"
+      jl.write_text(
+          json.dumps({"model": "m1", "status": "ok", "samples": {"new": [110, 110], "old": [100, 100]}}) + "\n",
+          encoding="utf-8",
+      )
+      s = scorecard.parse_abba_summary(jl)
+      self.assertAlmostEqual(s["median_pct"], -9.0909, places=3)
+      s_explicit = scorecard.parse_abba_summary(jl, base_arm="old", cand_arm="new")
+      self.assertAlmostEqual(s_explicit["median_pct"], 10.0, places=3)
+      with self.assertRaises(ValueError):
+        scorecard.parse_abba_summary(jl, base_arm="new", cand_arm="new")
+
+      # Single failed model row is treated as JSONL (n_fail=1), not summary.
+      one_fail = pathlib.Path(tmp) / "one.jsonl"
+      one_fail.write_text(json.dumps({"model": "m", "status": "failed"}) + "\n", encoding="utf-8")
+      with self.assertRaises(ValueError) as ctx:
+        scorecard.parse_abba_summary(one_fail)
+      self.assertIn("n_fail=1", str(ctx.exception))
+
+      # Valid row followed by garbage line increments n_fail instead of raising.
+      mixed = pathlib.Path(tmp) / "mixed.txt"
+      mixed.write_text(
+          json.dumps({"model": "m1", "status": "ok", "samples": {"base": [100], "new": [100]}}) + "\n"
+          + "not json\n",
+          encoding="utf-8",
+      )
+      ms = scorecard.parse_abba_summary(mixed)
+      self.assertEqual(ms["n_ok"], 1)
+      self.assertEqual(ms["n_fail"], 1)
+
+  def test_max_function_loc_ignores_multiline_raw_string_braces(self) -> None:
+    src = """
+    void has_raw(int x) {
+      const char* s = R"TAG(
+        }}}}}}}}
+      )TAG";
+      int y = x + 1;
+    }
+    """
+    best = scorecard.scan_max_function_in_file(pathlib.Path("f.cpp"), "f.cpp", src)
+    self.assertEqual(best["name"], "has_raw")
+    self.assertEqual(best["loc"], 6)
+
   def test_max_function_loc_ignores_literal_braces(self) -> None:
     src = """
     void has_braces(int x) {
@@ -244,6 +290,43 @@ class CompareScorecardTests(unittest.TestCase):
       res = compare_scorecard.classify(base, cand, heldout=bad)
       self.assertEqual(res["verdict"], compare_scorecard.REJECT)
       self.assertTrue(any("heldout_veto" in r for r in res["reasons"]))
+
+  def test_reject_on_empty_perf_and_missing_base_failures(self) -> None:
+    base = _make_card(loc_total=1000)
+    cand = _make_card(loc_total=900, text_bytes=900)
+    cand["performance"]["arm64"] = {}
+    cand["performance"]["x86_64"] = None
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+    self.assertIn("missing_performance_evidence", res["reasons"])
+
+    base2 = _make_card(loc_total=1000)
+    base2["performance"]["arm64"] = None
+    cand2 = _make_card(loc_total=900, text_bytes=900, arm64_fail=2)
+    res2 = compare_scorecard.classify(base2, cand2, heldout=_good_heldout())
+    self.assertEqual(res2["verdict"], compare_scorecard.REJECT)
+    self.assertIn("arm64_new_failures:2", res2["reasons"])
+
+  def test_reject_on_invalid_heldout_counters(self) -> None:
+    base = _make_card()
+    cand = _make_card(loc_total=900, text_bytes=900)
+    for patch in (
+        {"n_failed": float("nan")},
+        {"n_value_mismatch": float("nan")},
+        {"n_gt_5pct": -1},
+        {"n_ok": True},
+    ):
+      ho = _good_heldout() | patch
+      res = compare_scorecard.classify(base, cand, heldout=ho)
+      self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+      self.assertTrue(any("heldout_veto" in r for r in res["reasons"]))
+
+  def test_allow_missing_heldout_marks_provisional(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000)
+    cand = _make_card(text_bytes=920, loc_total=950)
+    res = compare_scorecard.classify(base, cand, heldout=None, require_heldout=False)
+    self.assertTrue(res["provisional"])
+    self.assertIn("provisional:missing_heldout_evidence", res["reasons"])
 
   def test_reject_on_gt_5pct_regression(self) -> None:
     base = _make_card()
@@ -332,6 +415,14 @@ class ProbeStructureTests(unittest.TestCase):
     self.assertEqual(by_name["stan::math::foo<*>"]["bytes"], 200)
     self.assertIn("stanli::(anonymous namespace)::alpha<*>", by_name)
     self.assertIn("stanli::(anonymous namespace)::beta<*>", by_name)
+
+  def test_same_line_nested_switch_lexical_ownership(self) -> None:
+    src = "void f(int a, int b) { switch (a) { case OP_A: switch (b) { case OP_X: case OP_Y: break; } case OP_B: break; } }\n"
+    sws = probe_structure.extract_opcode_switches(src, "s.cpp", min_ops=2)
+    self.assertEqual(len(sws), 2)
+    ops_sets = [set(s["ops"]) for s in sws]
+    self.assertIn({"OP_A", "OP_B"}, ops_sets)
+    self.assertIn({"OP_X", "OP_Y"}, ops_sets)
 
   def test_nested_switches_and_preserved_line_numbers(self) -> None:
     src = (

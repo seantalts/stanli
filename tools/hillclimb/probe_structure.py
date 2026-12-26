@@ -26,8 +26,15 @@ if str(TOOLS_DIR) not in sys.path:
 import binary_size  # noqa: E402
 from hillclimb.scorecard import (  # noqa: E402
     iter_source_files,
-    mask_c_literals,
+    mask_c_literals_lines,
     strip_c_comments_preserve_lines,
+)
+
+RE_SWITCH_TOKEN = re.compile(
+    r"(?P<switch>\bswitch\s*\()|"
+    r"(?P<case>\bcase\s+(?P<op>OP_[A-Z0-9_]+)\s*:)|"
+    r"(?P<open>\{)|"
+    r"(?P<close>\})"
 )
 
 RE_CASE_OP = re.compile(r"\bcase\s+(OP_[A-Z0-9_]+)\s*:")
@@ -63,19 +70,16 @@ def extract_opcode_switches(
     min_ops: int = 5,
 ) -> list[dict[str, Any]]:
   """Extract switch blocks attributing each case OP_* to its owning switch."""
-  lines = text.splitlines()
+  lines = mask_c_literals_lines(text.splitlines())
   switches: list[dict[str, Any]] = []
-  # Stack of dicts: {line, open_depth, seen_open, ops}.
   stack: list[dict[str, Any]] = []
   pending_switch_line: int | None = None
   depth = 0
-  for idx, raw_line in enumerate(lines):
-    line = mask_c_literals(raw_line)
-    # Match switch headers; support multi-line `switch (...)` before `{`.
-    if re.search(r"\bswitch\s*\(", line):
-      pending_switch_line = idx + 1
-    for ch in line:
-      if ch == "{":
+  for idx, line in enumerate(lines):
+    for m in RE_SWITCH_TOKEN.finditer(line):
+      if m.group("switch"):
+        pending_switch_line = idx + 1
+      elif m.group("open"):
         depth += 1
         if pending_switch_line is not None:
           stack.append(
@@ -87,7 +91,7 @@ def extract_opcode_switches(
               }
           )
           pending_switch_line = None
-      elif ch == "}":
+      elif m.group("close"):
         while stack and stack[-1]["open_depth"] == depth:
           closed = stack.pop()
           if len(closed["ops"]) >= min_ops:
@@ -101,9 +105,8 @@ def extract_opcode_switches(
             )
         if depth > 0:
           depth -= 1
-    if stack:
-      for m in RE_CASE_OP.finditer(line):
-        stack[-1]["ops"].add(m.group(1))
+      elif m.group("case") and stack:
+        stack[-1]["ops"].add(m.group("op"))
   switches.sort(key=lambda s: (s["file"], s["line"]))
   return switches
 

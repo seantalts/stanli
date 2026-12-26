@@ -113,6 +113,14 @@ def _is_finite_num(v: Any) -> bool:
   return isinstance(v, (int, float)) and not isinstance(v, bool) and (v == v) and abs(v) != float("inf")
 
 
+def _is_nonneg_int(v: Any) -> bool:
+  return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def _is_pos_int(v: Any) -> bool:
+  return isinstance(v, int) and not isinstance(v, bool) and v >= 1
+
+
 def _validate_heldout(
     heldout: dict[str, Any] | None,
     *,
@@ -127,17 +135,26 @@ def _validate_heldout(
   errs: list[str] = []
   if heldout.get("pass") is not True:
     errs.append("heldout_veto:failed_or_missing_pass")
-  n_ok = heldout.get("n_ok")
-  if not isinstance(n_ok, int) or isinstance(n_ok, bool) or n_ok < 1:
+  if not _is_pos_int(heldout.get("n_ok")):
     errs.append("heldout_veto:missing_or_zero_n_ok")
-  n_fail = heldout.get("n_fail")
-  n_failed = heldout.get("n_failed")
-  if n_fail is None and n_failed is None:
+  has_nf = "n_fail" in heldout and heldout["n_fail"] is not None
+  has_nfd = "n_failed" in heldout and heldout["n_failed"] is not None
+  if not has_nf and not has_nfd:
     errs.append("heldout_veto:missing_n_fail")
-  if (n_fail or 0) > 0 or (n_failed or 0) > 0:
-    errs.append(f"heldout_veto:failures={(n_fail or 0) + (n_failed or 0)}")
-  if (heldout.get("n_value_mismatch") or 0) > 0:
-    errs.append(f"heldout_veto:value_mismatch={heldout['n_value_mismatch']}")
+  else:
+    if has_nf and not _is_nonneg_int(heldout["n_fail"]):
+      errs.append("heldout_veto:invalid_n_fail")
+    elif has_nf and heldout["n_fail"] > 0:
+      errs.append(f"heldout_veto:failures={heldout['n_fail']}")
+    if has_nfd and not _is_nonneg_int(heldout["n_failed"]):
+      errs.append("heldout_veto:invalid_n_failed")
+    elif has_nfd and heldout["n_failed"] > 0:
+      errs.append(f"heldout_veto:failures={heldout['n_failed']}")
+  if "n_value_mismatch" in heldout and heldout["n_value_mismatch"] is not None:
+    if not _is_nonneg_int(heldout["n_value_mismatch"]):
+      errs.append("heldout_veto:invalid_value_mismatch")
+    elif heldout["n_value_mismatch"] > 0:
+      errs.append(f"heldout_veto:value_mismatch={heldout['n_value_mismatch']}")
   hg = heldout.get("geomean")
   if hg is None:
     hg = heldout.get("geomean_pct")
@@ -153,8 +170,8 @@ def _validate_heldout(
   elif hw > max_regression_pct:
     errs.append(f"heldout_veto:worst_delta={hw:+.2f}%")
   ng5 = heldout.get("n_gt_5pct")
-  if ng5 is None:
-    errs.append("heldout_veto:missing_n_gt_5pct")
+  if not _is_nonneg_int(ng5):
+    errs.append("heldout_veto:missing_or_invalid_n_gt_5pct")
   elif ng5 > 0:
     errs.append(f"heldout_veto:n_gt_5pct={ng5}")
   return errs
@@ -196,14 +213,33 @@ def classify(
   for arch in ("arm64", "x86_64"):
     entry = _get(cand, "performance", arch)
     if isinstance(entry, dict):
-      n_ok = entry.get("n_ok")
-      if n_ok is None or (isinstance(n_ok, int) and n_ok > 0):
+      c_ok = entry.get("n_ok")
+      c_fail = entry.get("n_fail")
+      c_med = entry.get("median_pct")
+      c_geo = entry.get("geomean_pct")
+      c_worst = entry.get("worst_delta_pct")
+      c_ng5 = entry.get("n_gt_5pct")
+      if (
+          _is_pos_int(c_ok)
+          and _is_finite_num(c_med)
+          and _is_finite_num(c_geo)
+          and _is_finite_num(c_worst)
+          and _is_nonneg_int(c_ng5)
+      ):
         has_perf_evidence = True
-    b_fail = _get(base, "performance", arch, "n_fail")
-    c_fail = _get(cand, "performance", arch, "n_fail")
-    if c_fail is not None and b_fail is not None and c_fail > b_fail:
-      hard_fail = True
-      reasons.append(f"{arch}_new_failures:{c_fail - b_fail}")
+      if c_fail is not None:
+        if not _is_nonneg_int(c_fail):
+          hard_fail = True
+          reasons.append(f"{arch}_invalid_n_fail")
+        else:
+          b_fail = _get(base, "performance", arch, "n_fail")
+          base_floor = b_fail if _is_nonneg_int(b_fail) else 0
+          if c_fail > base_floor:
+            hard_fail = True
+            reasons.append(f"{arch}_new_failures:{c_fail - base_floor}")
+      if c_ng5 is not None and not _is_nonneg_int(c_ng5):
+        hard_fail = True
+        reasons.append(f"{arch}_invalid_n_gt_5pct")
   if not has_perf_evidence:
     if allow_partial:
       provisional = True
@@ -217,11 +253,11 @@ def classify(
     p = deltas["performance"][arch]
     if not p:
       continue
-    if p.get("n_gt_5pct", 0) > 0:
+    if _is_nonneg_int(p.get("n_gt_5pct")) and p["n_gt_5pct"] > 0:
       hard_fail = True
       reasons.append(f"{arch}_regressions_gt_{max_regression_pct:g}pct:{p['n_gt_5pct']}")
     worst = p.get("worst_delta_pct")
-    if worst is not None and worst > max_regression_pct:
+    if _is_finite_num(worst) and worst > max_regression_pct:
       hard_fail = True
       reasons.append(f"{arch}_worst_delta:{worst:+.2f}%")
 
@@ -235,7 +271,7 @@ def classify(
   if ho_errs:
     hard_fail = True
     reasons.extend(ho_errs)
-  elif heldout is None and allow_partial:
+  elif heldout is None:
     provisional = True
     reasons.append("provisional:missing_heldout_evidence")
 

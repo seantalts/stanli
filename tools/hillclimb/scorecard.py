@@ -217,43 +217,70 @@ def iter_source_files(root: pathlib.Path, subdirs: tuple[str, ...]) -> list[path
   return files
 
 
-def mask_c_literals(line: str) -> str:
-  """Blank out string and character literal contents so braces are ignored."""
+def mask_c_literals_lines(lines: list[str]) -> list[str]:
+  """Blank string, char, and C++ raw-string literal bodies across lines."""
   out: list[str] = []
-  i = 0
-  n = len(line)
   in_str: str | None = None
-  while i < n:
-    ch = line[i]
-    if in_str is not None:
-      if ch == "\\" and i + 1 < n:
-        out.append("  ")
-        i += 2
+  raw_delim: str | None = None
+  for line in lines:
+    buf: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+      ch = line[i]
+      if raw_delim is not None:
+        end_tok = ")" + raw_delim + '"'
+        if line.startswith(end_tok, i):
+          buf.append(" " * len(end_tok))
+          i += len(end_tok)
+          raw_delim = None
+          continue
+        buf.append(" ")
+        i += 1
         continue
-      if ch == in_str:
-        in_str = None
-      out.append(" ")
+      if in_str is not None:
+        if ch == "\\" and i + 1 < n:
+          buf.append("  ")
+          i += 2
+          continue
+        if ch == in_str:
+          in_str = None
+        buf.append(" ")
+        i += 1
+        continue
+      # Detect C++ raw string literal: R"delim( ... )delim"
+      if ch == "R" and i + 1 < n and line[i + 1] == '"':
+        prev = line[i - 1] if i > 0 else " "
+        if not (prev.isalnum() or prev == "_"):
+          paren = line.find("(", i + 2)
+          if paren != -1 and paren - (i + 2) <= 16:
+            cand_delim = line[i + 2 : paren]
+            if not any(c in cand_delim for c in (" ", "\t", "\\", ")")):
+              raw_delim = cand_delim
+              buf.append(" " * (paren + 1 - i))
+              i = paren + 1
+              continue
+      if ch in ('"', "'"):
+        in_str = ch
+        buf.append(" ")
+        i += 1
+        continue
+      buf.append(ch)
       i += 1
-      continue
-    if ch in ('"', "'"):
-      in_str = ch
-      out.append(" ")
-      i += 1
-      continue
-    out.append(ch)
-    i += 1
-  return "".join(out)
+    out.append("".join(buf))
+  return out
 
 
 def scan_max_function_in_file(path: pathlib.Path, rel: str, text: str) -> dict[str, Any]:
   """Estimate the longest function body (non-blank, non-comment lines)."""
   lines = strip_c_comments_preserve_lines(text)
+  masked_lines = mask_c_literals_lines(lines)
   best = {"loc": 0, "file": rel, "name": ""}
   i = 0
   total = len(lines)
   while i < total:
     line = lines[i]
-    masked = mask_c_literals(line)
+    masked = masked_lines[i]
     m = RE_FUNC_SIG.match(masked)
     if m and not RE_CONTROL_KW.search(masked.split("(")[0]):
       name = m.group(1)
@@ -262,7 +289,7 @@ def scan_max_function_in_file(path: pathlib.Path, rel: str, text: str) -> dict[s
       code_lines = 1 if line.strip() else 0
       while j < total and depth > 0:
         cur = lines[j]
-        cur_m = mask_c_literals(cur)
+        cur_m = masked_lines[j]
         depth += cur_m.count("{") - cur_m.count("}")
         if cur.strip():
           code_lines += 1
@@ -494,6 +521,53 @@ def _summarize_deltas(deltas: list[float], n_fail: int, path: pathlib.Path) -> d
   }
 
 
+def _resolve_arms(
+    samples: dict[str, Any],
+    base_arm: str | None,
+    cand_arm: str | None,
+) -> tuple[str, str]:
+  arms = list(samples.keys())
+  if base_arm is not None and cand_arm is not None:
+    if base_arm == cand_arm:
+      raise ValueError(f"base_arm and cand_arm must be distinct (got {base_arm!r})")
+    return base_arm, cand_arm
+  if len(arms) < 2:
+    raise ValueError("need at least two distinct arms")
+  if base_arm is not None:
+    a_key = base_arm
+    b_key = next((k for k in arms if k != a_key), "")
+  elif cand_arm is not None:
+    b_key = cand_arm
+    a_key = next((k for k in arms if k != b_key), "")
+  elif "base" in samples:
+    a_key = "base"
+    b_key = (
+        "cand"
+        if "cand" in samples
+        else ("new" if "new" in samples else next((k for k in arms if k != a_key), ""))
+    )
+  else:
+    a_key, b_key = arms[0], arms[1]
+  if not a_key or not b_key or a_key == b_key:
+    raise ValueError(f"cannot pick distinct arms from {arms}")
+  return a_key, b_key
+
+
+def _is_jsonl_input(path: pathlib.Path, non_empty: list[str]) -> bool:
+  if path.suffix.lower() == ".jsonl":
+    return True
+  if len(non_empty) >= 2 and non_empty[0].lstrip().startswith("{"):
+    return True
+  if len(non_empty) == 1 and non_empty[0].lstrip().startswith("{"):
+    try:
+      obj = json.loads(non_empty[0])
+      if isinstance(obj, dict) and ("samples" in obj or "model" in obj):
+        return True
+    except json.JSONDecodeError:
+      return False
+  return False
+
+
 def parse_abba_summary(
     path: pathlib.Path,
     *,
@@ -505,27 +579,11 @@ def parse_abba_summary(
   if not raw:
     raise ValueError(f"empty ABBA input: {path}")
   non_empty = [ln for ln in raw.splitlines() if ln.strip() and not ln.startswith("#")]
-
-  # Single JSON summary object (vs multi-line JSONL records).
-  if raw.startswith("{") and len(non_empty) == 1:
-    try:
-      data = json.loads(raw)
-      if "samples" not in data:
-        return {
-            "median_pct": data.get("median_pct"),
-            "geomean_pct": data.get("geomean_pct"),
-            "worst10_vs_cmdstan": data.get("worst10_vs_cmdstan"),
-            "n_ok": data.get("n_ok"),
-            "n_fail": data.get("n_fail", 0),
-            "n_gt_5pct": data.get("n_gt_5pct", 0),
-            "worst_delta_pct": data.get("worst_delta_pct"),
-            "source": str(path),
-        }
-    except json.JSONDecodeError:
-      pass
+  if base_arm is not None and cand_arm is not None and base_arm == cand_arm:
+    raise ValueError(f"base_arm and cand_arm must be distinct (got {base_arm!r})")
 
   # Per-model JSONL emitted by harnesses/ab_bench_corpus.py (results.jsonl).
-  if all(ln.lstrip().startswith("{") for ln in non_empty):
+  if _is_jsonl_input(path, non_empty):
     deltas: list[float] = []
     n_fail = 0
     for ln in non_empty:
@@ -545,13 +603,11 @@ def parse_abba_summary(
       if not isinstance(samples, dict) or len(samples) < 2:
         n_fail += 1
         continue
-      arms = list(samples.keys())
-      a_key = base_arm or ("base" if "base" in samples else arms[0])
-      b_key = cand_arm or (
-          "cand"
-          if "cand" in samples
-          else ("new" if "new" in samples else next((k for k in arms if k != a_key), arms[1]))
-      )
+      try:
+        a_key, b_key = _resolve_arms(samples, base_arm, cand_arm)
+      except ValueError:
+        n_fail += 1
+        continue
       sa = samples.get(a_key)
       sb = samples.get(b_key)
       if not isinstance(sa, list) or not isinstance(sb, list) or not sa or not sb:
@@ -572,7 +628,7 @@ def parse_abba_summary(
       deltas.append((mb / ma - 1.0) * 100.0)
     return _summarize_deltas(deltas, n_fail, path)
 
-  # Single multi-line pretty-printed JSON summary object.
+  # Single JSON summary object (compact or pretty-printed).
   if raw.startswith("{"):
     data = json.loads(raw)
     return {
@@ -647,6 +703,8 @@ def build_scorecard(
     lib: pathlib.Path | None = None,
     abba_arm64: pathlib.Path | None = None,
     abba_x64: pathlib.Path | None = None,
+    base_arm: str | None = None,
+    cand_arm: str | None = None,
     idioms_json: pathlib.Path | None = None,
     peak_tu_rss_mib: float | None = None,
     serial_build_sec: float | None = None,
@@ -663,8 +721,16 @@ def build_scorecard(
   lib_info = measure_library(lib)
   hdrs = count_headers(repo)
 
-  arm64 = parse_abba_summary(abba_arm64) if abba_arm64 else None
-  x64 = parse_abba_summary(abba_x64) if abba_x64 else None
+  arm64 = (
+      parse_abba_summary(abba_arm64, base_arm=base_arm, cand_arm=cand_arm)
+      if abba_arm64
+      else None
+  )
+  x64 = (
+      parse_abba_summary(abba_x64, base_arm=base_arm, cand_arm=cand_arm)
+      if abba_x64
+      else None
+  )
   idioms = load_json_optional(idioms_json)
 
   return {
@@ -709,6 +775,8 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--lib", type=pathlib.Path, default=None)
   ap.add_argument("--abba-arm64", type=pathlib.Path, default=None)
   ap.add_argument("--abba-x64", type=pathlib.Path, default=None)
+  ap.add_argument("--base-arm", default=None)
+  ap.add_argument("--cand-arm", default=None)
   ap.add_argument("--idioms", type=pathlib.Path, default=None)
   ap.add_argument("--peak-tu-rss-mib", type=float, default=None)
   ap.add_argument("--serial-build-sec", type=float, default=None)
@@ -733,6 +801,8 @@ def main(argv: list[str] | None = None) -> int:
       lib=args.lib.resolve() if args.lib else None,
       abba_arm64=args.abba_arm64,
       abba_x64=args.abba_x64,
+      base_arm=args.base_arm,
+      cand_arm=args.cand_arm,
       idioms_json=args.idioms,
       peak_tu_rss_mib=args.peak_tu_rss_mib,
       serial_build_sec=args.serial_build_sec,
