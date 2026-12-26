@@ -305,7 +305,8 @@ void note_strict_env_ignored() {
       "removed, and results are held to the default tier (TESTING.md)");
 }
 
-void contract_fma(Module& m) {
+namespace {
+void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops) {
   // Moving a multiply to its add is safe because every value has its own
   // storage here: AD and version coalescing, which share storage, run later.
   for (size_t v = 0; v < m.storage_of.size(); ++v)
@@ -335,7 +336,10 @@ void contract_fma(Module& m) {
     std::vector<uint8_t> fused(r.ops.size(), 0);
     bool any = false;
     for (uint32_t i = 0; i < r.ops.size(); ++i) {
-      const Op add = m.op(r.ops[i]);
+      const OpId add_oi = r.ops[i];
+      if (skip_ops && add_oi.v < skip_ops->size() && (*skip_ops)[add_oi.v])
+        continue;
+      const Op add = m.op(add_oi);
       const bool is_add = add.sub == (uint16_t)BinaryOp::Add;
       if (add.kind != OpKind::Binary || add.n_in != 2 || add.n_out != 1 ||
           (!is_add && add.sub != (uint16_t)BinaryOp::Sub) || add.law != 0 ||
@@ -388,6 +392,9 @@ void contract_fma(Module& m) {
     r.ops.resize(n);
   }
 }
+}  // namespace
+
+void contract_fma(Module& m) { contract_fma_impl(m, nullptr); }
 
 void layout_values(Module& m) {
   const size_t nv = m.types.size();
@@ -3438,9 +3445,13 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
   }
   const RegionId rr{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
+  const bool is_runtime_for = static_trips(m_, info_.def_op, op) < 0;
   if (!rl.fused) {
     clone_into(rl.tmpl, rr);
     b_.set_region(dst);
+    // Keep unfused value-position forward reductions in exact sequential
+    // trip order so reassociation cannot flip finite values into -inf/NaN
+    // (e.g. log(sum([1e16, -1e16, 1, 0, ...])) must match forward_double).
     b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0, kForBlock, 0,
             1, rr);
   } else {
@@ -3488,8 +3499,11 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     const OpenLoop folds = loops_.back();
     loops_.pop_back();
     b_.set_region(dst);
-    b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)}, {}, 0,
-            block_safe_fused_body(m_, rr) ? kForBlock : 0, 0, 1, rr);
+    const uint8_t law = block_safe_fused_body(m_, rr) ? kForBlock : 0;
+    const OpId fwd_oi = b_.emit(OpKind::For, 0, {m_.in(op, 0), m_.in(op, 1)},
+                                {}, 0, law, 0, 1, rr);
+    if (is_runtime_for && (law & kForBlock) != 0)
+      bwd_chunk_candidates_.push_back(fwd_oi);
     for (uint32_t c : folds.flush) {
       const ValueId cell_v{members_[c].front()}, comp = comp_value_[c];
       b_.emit(OpKind::AdjAccum, (uint16_t)AdjMode::Whole,
@@ -5683,6 +5697,51 @@ AdResult ReverseAd::run() {
   return res;
 }
 
+// Collects BinaryOp::Add ops that update +0.0-initialized ReduceCarry::kSum
+// carries in runtime-bound forward For loops of a LogProb function so
+// contract_fma can leave them uncontracted for ReverseAd::plan_reduce_loops
+// (preserving exact Mul + Add semantics across LogProb and FwdBwd without
+// splitting pre-existing Fma ops).
+std::vector<uint8_t> collect_runtime_reduce_adds(const Module& m,
+                                                 uint32_t fn_idx) {
+  std::vector<uint8_t> skip(m.num_ops(), 0);
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::LogProb)
+    return skip;
+  const FnInfo info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
+  auto is_pos_zero = [&](ValueId v) {
+    if (v.v >= info.def_op.size() || !info.def_op[v.v].valid()) return false;
+    const Op d = m.op(info.def_op[v.v]);
+    if (d.kind != OpKind::Const || m.type(v).size() != 1) return false;
+    const double x = m.pool[d.aux];
+    return x == 0.0 && !std::signbit(x);
+  };
+  for (OpId oi : info.ops) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::For || op.n_regions != 1 || op.n_out == 0) continue;
+    if (static_trips(m, info.def_op, op) >= 0) continue;
+    ReduceLoopShape shape;
+    if (!match_reduce_loop(m, oi, &shape, &info.def_op)) continue;
+    const Region& body = m.region(op, 0);
+    if (body.ops.empty()) continue;
+    const Op y = m.op(body.ops.back());
+    if (y.kind != OpKind::Yield || y.n_in != op.n_out) continue;
+    for (int k = 0; k < op.n_out; ++k) {
+      if (shape.carries[(size_t)k].kind != ReduceCarry::kSum) continue;
+      if (!is_pos_zero(m.in(op, 2 + k))) continue;
+      const ValueId yv = m.in(y, k);
+      if (yv.v < info.def_op.size() && info.def_op[yv.v].valid()) {
+        const OpId add_oi = info.def_op[yv.v];
+        const Op add_op = m.op(add_oi);
+        if (add_op.kind == OpKind::Binary &&
+            (BinaryOp)add_op.sub == BinaryOp::Add && add_oi.v < skip.size())
+          skip[add_oi.v] = 1;
+      }
+    }
+  }
+  return skip;
+}
+
 }  // namespace
 
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
@@ -5694,7 +5753,14 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     compute_activity(m, fn_idx);
   mark_target_folds(m, fn_idx);
   note_strict_env_ignored();
-  if (opt.contract_fma) contract_fma(m);
+  if (opt.contract_fma) {
+    if (opt.joint && !opt.multi_sweep) {
+      const std::vector<uint8_t> skip = collect_runtime_reduce_adds(m, fn_idx);
+      contract_fma_impl(m, &skip);
+    } else {
+      contract_fma_impl(m, nullptr);
+    }
+  }
   assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                         "build_reverse_ad:pre_ad");
   ReverseAd ad(m, fn_idx, opt);
