@@ -149,10 +149,9 @@ environment variable is needed once the package is installed—students can
 compile and sample completely offline.
 
 If a lab image installs the lightweight GitHub bridge (`remotes::install_github(..., subdir = "r")`)
-or wants the optional standalone runtime pre-staged, download the release
-runtime tarball (`stanli-runtime-<os>-<arch>.tar.gz` matching
-`stanli:::stanli_runtime_release`), unpack it onto the image, and set an
-absolute `STANLI_RUNTIME` path in the lab's `.Renviron`. For R running under
+or wants an optional standalone runtime pre-staged, download the matching release
+runtime tarball (`stanli-runtime-<os>-<arch>.tar.gz`), unpack it onto the image,
+and set an absolute `STANLI_RUNTIME` path in the lab's `.Renviron`. For R running under
 Rosetta on Apple Silicon, use the Intel runtime.
 
 ## Browser demo and webR

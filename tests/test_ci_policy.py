@@ -2100,24 +2100,22 @@ class RReleaseTest(unittest.TestCase):
         self.assertEqual(self.job["permissions"]["contents"], "write")
 
     def test_tests_use_the_downloaded_runtime_and_fail_on_skips(self):
-        self.assertNotIn("STANLI_RUNTIME", json.dumps(self.job))
+        install = self.step("Install the matching runtime")
+        self.assertIn("gh release download", install["run"])
+        self.assertIn("stanli-runtime-linux-x86_64.tar.gz", install["run"])
+        self.assertIn("STANLI_RUNTIME=", install["run"])
         step = self.step("Run the installed tests against that runtime")
         self.assertEqual(step["env"]["STANLI_REQUIRE_RUNTIME"], "1")
-        self.assertIn("R_USER_CACHE_DIR", step["env"])
-        self.assertEqual(self.step("Install the pinned runtime")["env"]["R_USER_CACHE_DIR"],
-                         step["env"]["R_USER_CACHE_DIR"])
         self.assertIn("stop_on_failure = TRUE", step["run"])
 
-    def check_tag(self, tag, version="0.33.0.1", pin="v0.33.0",
+    def check_tag(self, tag, version="0.33.0.1",
                   view="false false", view_status=0):
-        step = self.step("The tag matches the R package and its runtime pin")
+        step = self.step("The tag matches the R package version")
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            (tmp / "r/R").mkdir(parents=True)
+            (tmp / "r").mkdir(parents=True)
             (tmp / "r/DESCRIPTION").write_text(
                 f"Package: stanli\nVersion: {version}\nTitle: x\n")
-            (tmp / "r/R/install.R").write_text(
-                f'stanli_runtime_release <- "{pin}"\n')
             bin_dir = tmp / "bin"
             bin_dir.mkdir()
             fake_gh(bin_dir)
@@ -2142,7 +2140,6 @@ class RReleaseTest(unittest.TestCase):
                 ({"tag": "r-v0.33.0.2"}, "but r/DESCRIPTION says 0.33.0.1"),
                 ({"tag": "r-v0.33.0", "version": "0.33.0"}, "X.Y.Z.N with N >= 1"),
                 ({"tag": "r-v0.33.0.0", "version": "0.33.0.0"}, "X.Y.Z.N with N >= 1"),
-                ({"tag": "r-v0.33.0.1", "pin": "v0.32.0"}, "needs the v0.33.0 runtime"),
                 ({"tag": "r-v0.33.0.1", "view": "", "view_status": 1},
                  "no GitHub release v0.33.0"),
                 ({"tag": "r-v0.33.0.1", "view": "false true"}, "is a prerelease"),
@@ -2162,9 +2159,9 @@ class RReleaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "stanli_0.33.0.1.tar.gz").write_text("")
-            (tmp / "r/R").mkdir(parents=True)
-            (tmp / "r/R/install.R").write_text(
-                'stanli_runtime_release <- "v0.33.0"\n')
+            (tmp / "r").mkdir(parents=True)
+            (tmp / "r/DESCRIPTION").write_text(
+                "Package: stanli\nVersion: 0.33.0.1\n")
             env = {
                 "GH_PIN_VIEW_STATUS": str(pin_view_status),
                 "GH_DOWNLOAD_STATUS": str(download_status),
@@ -2242,7 +2239,7 @@ class RReleaseTest(unittest.TestCase):
 
 class CheckVersionsTest(unittest.TestCase):
     def run_check(self, python="0.33.0", runtime="0.33.0", js="0.33.0",
-                  r="0.33.0", pin="v0.33.0"):
+                  r="0.33.0"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "tools").mkdir()
@@ -2256,11 +2253,9 @@ class CheckVersionsTest(unittest.TestCase):
             (tmp / "js").mkdir(parents=True)
             (tmp / "js/package.json").write_text(
                 json.dumps({"name": "@seantalts/stanli", "version": js}) + "\n")
-            (tmp / "r/R").mkdir(parents=True)
+            (tmp / "r").mkdir(parents=True)
             (tmp / "r/DESCRIPTION").write_text(
                 f"Package: stanli\nVersion: {r}\n")
-            (tmp / "r/R/install.R").write_text(
-                f'stanli_runtime_release <- "{pin}"\n')
             result = subprocess.run(["bash", str(tmp / "tools/check_versions.sh")],
                                     capture_output=True, text=True)
             return result.returncode, result.stdout + result.stderr
@@ -2279,8 +2274,7 @@ class CheckVersionsTest(unittest.TestCase):
 
     def test_mismatches_fail(self):
         for kwargs in ({"runtime": "0.32.0"}, {"js": "0.32.0"}, {"r": "0.33.1"}, {"r": "0.32.0.1"},
-                       {"r": "0.33.0.x"}, {"r": "0.33.0.0"}, {"r": "0.33.0."},
-                       {"pin": "v0.32.0"}, {"pin": "0.33.0"}):
+                       {"r": "0.33.0.x"}, {"r": "0.33.0.0"}, {"r": "0.33.0."}):
             with self.subTest(**kwargs):
                 status, _ = self.run_check(**kwargs)
                 self.assertNotEqual(status, 0)

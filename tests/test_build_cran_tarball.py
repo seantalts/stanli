@@ -58,8 +58,8 @@ Authors@R: person("Sean", "Talts", email = "someone@example.com",
 Description: Compile and sample. Sampling starts at once on a direct IR
     walker; a just-in-time compiler turns the model into native
     machine code in the background, and chains switch to it mid-run with
-    identical finite results. The runtime library is downloaded
-    on first use rather than bundled; see stanli_install(). The bundled
+    identical finite results. Prebuilt binaries and the CRAN source package
+    compile the runtime into the package; see stanli_runtime_info(). The bundled
     'inst/js/stanc.js' is built from source; inst/js/stanc.js.src records its
     revision.
 License: BSD_3_clause + file LICENSE
@@ -249,7 +249,7 @@ class DescriptionTest(unittest.TestCase):
             self.assertTrue(line.startswith("    "), line)
 
     def test_description_sentences_are_required(self):
-        text = DESCRIPTION.replace("downloaded\n    on first use", "fetched")
+        text = DESCRIPTION.replace("Prebuilt binaries and the CRAN source package\n    compile the runtime", "The runtime is fetched")
         with self.assertRaises(cran.PackagingError):
             cran.cran_description(text)
 

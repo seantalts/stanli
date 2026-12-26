@@ -11,6 +11,15 @@ improvements — along with a rebase onto upstream `stanc3`, R `stanc.js`
 compile-time caching, hardened R `bridgesampling` integration, and
 self-contained shareable browser demo links.
 
+### Breaking Changes
+
+- **Retired `stanli_install()` from the R package:** Prebuilt R-universe
+  binaries and the CRAN source package already compile the full StanLIR runtime
+  (including the native `veclift` JIT on ARM64 and x86-64) directly into the
+  package, so the package now ships zero runtime download code. Use
+  `STANLI_RUNTIME` to override with a locally built or standalone runtime
+  library, and `stanli_runtime_info()` to inspect which runtime is active.
+
 ### Performance
 
 - **Predicated Block SIMD, unified block-loop JIT, row-panel tiling & zero-heap kernels (#938, #939, #943, #945, #946, #948):**
