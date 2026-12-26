@@ -140,23 +140,26 @@ struct Remap {
   bool empty() const { return to.empty(); }
 };
 
+void walk_region_impl(const Module& m, RegionId r,
+                      void (*fn)(void*, OpId, RegionId), void* ctx);
+void walk_regions_impl(const Module& m, RegionId r, void (*fn)(void*, RegionId),
+                       void* ctx);
+
 template <typename F>
-void walk_region(const Module& m, RegionId r, F&& f) {
-  for (OpId oi : m.region(r).ops) {
-    f(oi, r);
-    const Op op = m.op(oi);
-    const uint32_t first = op.first_region, n = op.n_regions;
-    for (uint32_t k = 0; k < n; ++k) walk_region(m, RegionId{first + k}, f);
-  }
+inline void walk_region(const Module& m, RegionId r, F&& f) {
+  using Fn = std::remove_reference_t<F>;
+  walk_region_impl(
+      m, r,
+      [](void* ctx, OpId oi, RegionId rr) { (*static_cast<Fn*>(ctx))(oi, rr); },
+      const_cast<void*>(static_cast<const void*>(&f)));
 }
 
 template <typename F>
-void walk_regions(const Module& m, RegionId r, F&& f) {
-  f(r);
-  for (OpId oi : m.region(r).ops) {
-    const Op op = m.op(oi);
-    for (int k = 0; k < op.n_regions; ++k) walk_regions(m, op.region_id(k), f);
-  }
+inline void walk_regions(const Module& m, RegionId r, F&& f) {
+  using Fn = std::remove_reference_t<F>;
+  walk_regions_impl(
+      m, r, [](void* ctx, RegionId rr) { (*static_cast<Fn*>(ctx))(rr); },
+      const_cast<void*>(static_cast<const void*>(&f)));
 }
 
 struct UserLists {
