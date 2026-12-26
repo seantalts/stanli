@@ -70,7 +70,7 @@ repository utilities where available (`tools/binary_size.py`,
 | Dimension | Concrete metrics | Why it resists gaming |
 | --- | --- | --- |
 | **Performance** | ARM64 and x86-64 corpus median, geomean, **worst-10 vs CmdStan**, and basis-idiom geomean | Captures both typical throughput and long-tail cliffs |
-| **Code simplicity** | Stripped `.text` / `__TEXT` bytes (`tools/binary_size.py`), formatted non-comment LOC, and max function LOC | Removing blank lines or compressing formatting cannot shrink machine code |
+| **Code simplicity** | Stripped `.text` / `__TEXT` bytes and symbol-bucket attribution (`tools/binary_size.py`, supporting ELF `nm --print-size` and Mach-O `nm -n -m` + `otool -l` + `c++filt`), formatted non-comment LOC, and max function LOC | Removing blank lines or compressing formatting cannot shrink machine code |
 | **Build & packaging cost** | Peak single-TU compile RSS, serial build time, and vendored header count | Directly penalizes C++ template bloat and heavy includes |
 | **Architectural unity** | Duplicate-path / mechanism count (AOT-vs-JIT mirrors, `OP_*` opcodes, `StanLIR` `OpKind`s and passes, dispatch tiers) | Measures conceptual surface area, not just file length |
 | **Generalization ratio** | Idioms/models improved per net concept added, or LOC deleted next cycle per LOC added now | Rewards reusable primitives over point fixes |
@@ -80,6 +80,15 @@ against the baseline as **Compress**, **Layer-Lower**, or **Reject**, and
 records every outcome — including failures — in a persistent
 **experiment & rejection ledger** (`ledger.jsonl`) so dead ends are never
 re-run.
+
+When a cycle combines multiple independent tracks on an integration branch,
+pass `--tracks-json` to `compare_scorecard.py` for **per-track Pareto verdict
+accounting**: `COMPRESS` tracks (such as `.text`-shrinking template collapses)
+and `LAYER_LOWER` tracks (such as bounded new lowering logic for general idiom
+speedups) are scored separately so combined branches do not blur net-LOC versus
+machine-code wins. Any track marked `is_template_collapse: true` must also
+include a passing `targeted_abba` pre-gate report (zero failures, zero
+`>+5%` regressions on its target family) before integration.
 
 ## 3. Three-bucket evaluation split
 

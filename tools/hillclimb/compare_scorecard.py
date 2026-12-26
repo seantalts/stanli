@@ -177,15 +177,393 @@ def _validate_heldout(
   return errs
 
 
+def _validate_targeted_abba(
+    abba: Any,
+    *,
+    max_regression_pct: float,
+    required: bool,
+) -> tuple[bool | None, list[str]]:
+  """Validate a targeted-family ABBA pre-gate report for a track."""
+  if abba is None:
+    if required:
+      return False, ["targeted_abba_gate:missing"]
+    return None, []
+  if not isinstance(abba, dict) or not abba:
+    return False, ["targeted_abba_gate:empty_or_invalid"]
+  errs: list[str] = []
+  family = abba.get("family")
+  if not isinstance(family, str) or not family.strip():
+    errs.append("targeted_abba_gate:missing_family")
+  if not _is_pos_int(abba.get("n_ok")):
+    errs.append("targeted_abba_gate:missing_or_zero_n_ok")
+  n_fail = abba.get("n_fail")
+  if not _is_nonneg_int(n_fail):
+    errs.append("targeted_abba_gate:invalid_n_fail")
+  elif n_fail > 0:
+    errs.append(f"targeted_abba_gate:failures={n_fail}")
+  n_gt5 = abba.get("n_gt_5pct")
+  if not _is_nonneg_int(n_gt5):
+    errs.append("targeted_abba_gate:invalid_n_gt_5pct")
+  elif n_gt5 > 0:
+    errs.append(f"targeted_abba_gate:n_gt_5pct={n_gt5}")
+  worst = abba.get("worst_delta_pct")
+  if not _is_finite_num(worst):
+    errs.append("targeted_abba_gate:missing_or_nonfinite_worst_delta")
+  elif worst > max_regression_pct:
+    errs.append(f"targeted_abba_gate:worst_delta={worst:+.2f}%")
+  geo = abba.get("geomean_pct")
+  if geo is not None and not _is_finite_num(geo):
+    errs.append("targeted_abba_gate:nonfinite_geomean")
+  elif _is_finite_num(geo) and geo > max_regression_pct:
+    errs.append(f"targeted_abba_gate:geomean={geo:+.2f}%")
+  return (len(errs) == 0), errs
+
+
+def evaluate_track(
+    track: dict[str, Any],
+    *,
+    max_regression_pct: float = 5.0,
+    compress_speed_tol_pct: float = 0.5,
+    layer_lower_win_pct: float = 1.0,
+    max_layer_lower_loc: int = 400,
+    max_compress_loc_tradeoff: int = 200,
+) -> dict[str, Any]:
+  """Evaluate one individual track separately as COMPRESS or LAYER_LOWER."""
+  if not isinstance(track, dict):
+    return {
+        "id": "<invalid>",
+        "declared_kind": None,
+        "verdict": REJECT,
+        "reasons": ["track_invalid_object"],
+        "tradeoffs": [],
+        "targeted_abba_ok": None,
+        "text_bytes_delta": None,
+        "loc_delta": None,
+        "unity_delta": {},
+    }
+  tid = track.get("id")
+  if not isinstance(tid, str) or not tid.strip():
+    tid = "<unnamed>"
+  declared = track.get("kind")
+  reasons: list[str] = []
+  tradeoffs: list[str] = []
+  hard_fail = False
+
+  if declared not in (COMPRESS, LAYER_LOWER):
+    hard_fail = True
+    reasons.append(f"invalid_declared_kind:{declared}")
+  if tid == "<unnamed>":
+    hard_fail = True
+    reasons.append("missing_track_id")
+
+  def _opt_num(key: str) -> float | int | None:
+    nonlocal hard_fail
+    val = track.get(key)
+    if val is None:
+      return None
+    if not _is_finite_num(val):
+      hard_fail = True
+      reasons.append(f"nonfinite_{key}")
+      return None
+    return val
+
+  text_d = _opt_num("text_bytes_delta")
+  loc_d = _opt_num("loc_delta")
+  max_fn_d = _opt_num("max_function_loc_delta")
+  rss_d = _opt_num("peak_tu_rss_mib_delta")
+  build_d = _opt_num("serial_build_sec_delta")
+  tar_d = _opt_num("tarball_bytes_delta")
+  idioms_d = _opt_num("idioms_geomean_delta_pct")
+  unlocked_loc = _opt_num("unlocked_deletions_loc") or 0
+
+  raw_unity = track.get("unity")
+  unity_d: dict[str, int | None] = {}
+  if raw_unity is not None:
+    if not isinstance(raw_unity, dict):
+      hard_fail = True
+      reasons.append("invalid_unity_dict")
+    else:
+      for k, v in raw_unity.items():
+        if v is None:
+          unity_d[k] = None
+        elif _is_finite_num(v) and isinstance(v, int):
+          unity_d[k] = v
+        else:
+          hard_fail = True
+          reasons.append(f"invalid_unity_{k}")
+
+  is_template_collapse = bool(
+      track.get("is_template_collapse") or track.get("hot_template")
+  )
+  abba_ok, abba_errs = _validate_targeted_abba(
+      track.get("targeted_abba"),
+      max_regression_pct=max_regression_pct,
+      required=is_template_collapse,
+  )
+  if abba_errs:
+    hard_fail = True
+    reasons.extend(abba_errs)
+
+  speed_deltas: list[float] = []
+  perf = track.get("performance")
+  if perf is not None and not isinstance(perf, dict):
+    hard_fail = True
+    reasons.append("invalid_performance_dict")
+    perf = None
+  if isinstance(perf, dict):
+    for arch in ("arm64", "x86_64"):
+      p = perf.get(arch)
+      if p is None:
+        continue
+      if not isinstance(p, dict) or not p:
+        hard_fail = True
+        reasons.append(f"{arch}_invalid_perf_entry")
+        continue
+      if not _is_pos_int(p.get("n_ok")):
+        hard_fail = True
+        reasons.append(f"{arch}_missing_or_zero_n_ok")
+      n_fail = p.get("n_fail")
+      if not _is_nonneg_int(n_fail):
+        hard_fail = True
+        reasons.append(f"{arch}_invalid_n_fail")
+      elif n_fail > 0:
+        hard_fail = True
+        reasons.append(f"{arch}_failures:{n_fail}")
+      n_gt5 = p.get("n_gt_5pct")
+      if not _is_nonneg_int(n_gt5):
+        hard_fail = True
+        reasons.append(f"{arch}_invalid_n_gt_5pct")
+      elif n_gt5 > 0:
+        hard_fail = True
+        reasons.append(f"{arch}_regressions_gt_{max_regression_pct:g}pct:{n_gt5}")
+      worst = p.get("worst_delta_pct")
+      if not _is_finite_num(worst):
+        hard_fail = True
+        reasons.append(f"{arch}_missing_or_nonfinite_worst_delta_pct")
+      elif worst > max_regression_pct:
+        hard_fail = True
+        reasons.append(f"{arch}_worst_delta:{worst:+.2f}%")
+      has_agg = False
+      for mk in ("median_pct", "geomean_pct"):
+        mv = p.get(mk)
+        if mv is not None:
+          if not _is_finite_num(mv):
+            hard_fail = True
+            reasons.append(f"{arch}_nonfinite_{mk}")
+          else:
+            has_agg = True
+            speed_deltas.append(float(mv))
+      if not has_agg:
+        hard_fail = True
+        reasons.append(f"{arch}_missing_aggregate_perf_metric")
+
+  if idioms_d is not None:
+    speed_deltas.append(float(idioms_d))
+
+  if hard_fail:
+    return {
+        "id": tid,
+        "declared_kind": declared,
+        "verdict": REJECT,
+        "reasons": reasons,
+        "tradeoffs": tradeoffs,
+        "targeted_abba_ok": abba_ok,
+        "text_bytes_delta": text_d,
+        "loc_delta": loc_d,
+        "unity_delta": unity_d,
+    }
+
+  axis_checks: list[tuple[str, float | int | None]] = [
+      ("text_bytes", text_d),
+      ("loc", loc_d),
+      ("max_function_loc", max_fn_d),
+      ("peak_tu_rss_mib", rss_d),
+      ("serial_build_sec", build_d),
+      ("tarball_bytes", tar_d),
+  ]
+  for k, v in unity_d.items():
+    axis_checks.append((f"unity.{k}", v))
+  reduced_axes = [f"{k}:{v:+}" for k, v in axis_checks if v is not None and v < 0]
+  regressed_axes = [f"{k}:{v:+}" for k, v in axis_checks if v is not None and v > 0]
+  speed_flat_or_faster = all(d <= compress_speed_tol_pct for d in speed_deltas)
+  has_speed_win = any(d <= -layer_lower_win_pct for d in speed_deltas)
+  higher_layer_reduced = any(
+      unity_d.get(k) is not None and unity_d[k] < 0 for k in HIGHER_LAYER_KEYS
+  )
+
+  if declared == COMPRESS:
+    non_loc_regressed = [r for r in regressed_axes if not r.startswith("loc:")]
+    loc_tradeoff_ok = (
+        loc_d is not None
+        and loc_d > 0
+        and loc_d <= max_compress_loc_tradeoff
+        and text_d is not None
+        and text_d < 0
+        and not non_loc_regressed
+    )
+    if speed_flat_or_faster and reduced_axes and (not regressed_axes or loc_tradeoff_ok):
+      if loc_tradeoff_ok:
+        tradeoffs.append(f"loc_vs_text:loc={loc_d:+},text_bytes={text_d:+}")
+      reasons.append("track_compress:" + ",".join(reduced_axes))
+      return {
+          "id": tid,
+          "declared_kind": declared,
+          "verdict": COMPRESS,
+          "reasons": reasons,
+          "tradeoffs": tradeoffs,
+          "targeted_abba_ok": abba_ok,
+          "text_bytes_delta": text_d,
+          "loc_delta": loc_d,
+          "unity_delta": unity_d,
+      }
+    if not speed_flat_or_faster:
+      reasons.append("speed_regression_beyond_tolerance")
+    if regressed_axes and not loc_tradeoff_ok:
+      reasons.append("compression_axis_regressed:" + ",".join(regressed_axes))
+    if not reduced_axes:
+      reasons.append("no_compression_gain")
+    return {
+        "id": tid,
+        "declared_kind": declared,
+        "verdict": REJECT,
+        "reasons": reasons,
+        "tradeoffs": tradeoffs,
+        "targeted_abba_ok": abba_ok,
+        "text_bytes_delta": text_d,
+        "loc_delta": loc_d,
+        "unity_delta": unity_d,
+    }
+
+  # declared == LAYER_LOWER
+  if loc_d is None:
+    reasons.append("missing_loc_delta")
+    return {
+        "id": tid,
+        "declared_kind": declared,
+        "verdict": REJECT,
+        "reasons": reasons,
+        "tradeoffs": tradeoffs,
+        "targeted_abba_ok": abba_ok,
+        "text_bytes_delta": text_d,
+        "loc_delta": loc_d,
+        "unity_delta": unity_d,
+    }
+  loc_added = loc_d
+  if loc_added <= max_layer_lower_loc and (
+      has_speed_win or higher_layer_reduced or unlocked_loc > 0
+  ):
+    if has_speed_win:
+      reasons.append("general_speed_win")
+    if higher_layer_reduced:
+      reasons.append("higher_layer_mechanism_reduced")
+    if unlocked_loc > 0:
+      reasons.append(f"unlocked_deletions_loc:{unlocked_loc}")
+    if text_d is not None and text_d > 0:
+      tradeoffs.append(f"text_growth_for_lower_layer:{text_d:+}")
+    return {
+        "id": tid,
+        "declared_kind": declared,
+        "verdict": LAYER_LOWER,
+        "reasons": reasons,
+        "tradeoffs": tradeoffs,
+        "targeted_abba_ok": abba_ok,
+        "text_bytes_delta": text_d,
+        "loc_delta": loc_d,
+        "unity_delta": unity_d,
+    }
+  if loc_added > max_layer_lower_loc:
+    reasons.append(f"loc_growth_exceeds_cap:{loc_added}>{max_layer_lower_loc}")
+  if not has_speed_win and not higher_layer_reduced and unlocked_loc <= 0:
+    reasons.append("no_layer_lowering_gain")
+  return {
+      "id": tid,
+      "declared_kind": declared,
+      "verdict": REJECT,
+      "reasons": reasons,
+      "tradeoffs": tradeoffs,
+      "targeted_abba_ok": abba_ok,
+      "text_bytes_delta": text_d,
+      "loc_delta": loc_d,
+      "unity_delta": unity_d,
+  }
+
+
+def evaluate_tracks(
+    tracks: list[dict[str, Any]],
+    *,
+    max_regression_pct: float = 5.0,
+    compress_speed_tol_pct: float = 0.5,
+    layer_lower_win_pct: float = 1.0,
+    max_layer_lower_loc: int = 400,
+    max_compress_loc_tradeoff: int = 200,
+) -> dict[str, Any]:
+  """Score each track individually so COMPRESS and LAYER_LOWER stay distinct."""
+  if not isinstance(tracks, list) or not tracks:
+    return {
+        "tracks": [],
+        "summary": {
+            "n_tracks": 0,
+            "n_compress": 0,
+            "n_layer_lower": 0,
+            "n_reject": 0,
+            "compress_text_bytes_delta": None,
+            "compress_loc_delta": None,
+            "layer_lower_text_bytes_delta": None,
+            "layer_lower_loc_delta": None,
+            "targeted_abba_passed": 0,
+            "targeted_abba_failed": 0,
+        },
+        "all_passed": False,
+        "error": "tracks_empty_or_invalid",
+    }
+  results = [
+      evaluate_track(
+          t,
+          max_regression_pct=max_regression_pct,
+          compress_speed_tol_pct=compress_speed_tol_pct,
+          layer_lower_win_pct=layer_lower_win_pct,
+          max_layer_lower_loc=max_layer_lower_loc,
+          max_compress_loc_tradeoff=max_compress_loc_tradeoff,
+      )
+      for t in tracks
+  ]
+
+  def _sum_delta(kind: str, field: str) -> int | float | None:
+    vals = [r[field] for r in results if r["declared_kind"] == kind and r[field] is not None]
+    return sum(vals) if vals else None
+
+  abba_passed = sum(1 for r in results if r["targeted_abba_ok"] is True)
+  abba_failed = sum(1 for r in results if r["targeted_abba_ok"] is False)
+  summary = {
+      "n_tracks": len(results),
+      "n_compress": sum(1 for r in results if r["verdict"] == COMPRESS),
+      "n_layer_lower": sum(1 for r in results if r["verdict"] == LAYER_LOWER),
+      "n_reject": sum(1 for r in results if r["verdict"] == REJECT),
+      "compress_text_bytes_delta": _sum_delta(COMPRESS, "text_bytes_delta"),
+      "compress_loc_delta": _sum_delta(COMPRESS, "loc_delta"),
+      "layer_lower_text_bytes_delta": _sum_delta(LAYER_LOWER, "text_bytes_delta"),
+      "layer_lower_loc_delta": _sum_delta(LAYER_LOWER, "loc_delta"),
+      "targeted_abba_passed": abba_passed,
+      "targeted_abba_failed": abba_failed,
+  }
+  return {
+      "tracks": results,
+      "summary": summary,
+      "all_passed": all(r["verdict"] != REJECT for r in results),
+  }
+
+
 def classify(
     base: dict[str, Any],
     cand: dict[str, Any],
     *,
     heldout: dict[str, Any] | None = None,
+    tracks: list[dict[str, Any]] | None = None,
     max_regression_pct: float = 5.0,
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
+    max_compress_loc_tradeoff: int = 200,
     heldout_max_geomean_pct: float = 0.5,
     require_heldout: bool = True,
     allow_partial: bool = False,
@@ -289,14 +667,76 @@ def classify(
       round(improved_count / max(1, abs(net_concepts)), 3) if improved_count > 0 else None
   )
 
+  # 4. Optional per-track Pareto accounting and targeted-family ABBA pre-gates.
+  track_accounting: dict[str, Any] | None = None
+  if tracks is not None:
+    if not isinstance(tracks, list) or not tracks:
+      hard_fail = True
+      reasons.append("tracks_empty_or_invalid")
+    else:
+      track_accounting = evaluate_tracks(
+          tracks,
+          max_regression_pct=max_regression_pct,
+          compress_speed_tol_pct=compress_speed_tol_pct,
+          layer_lower_win_pct=layer_lower_win_pct,
+          max_layer_lower_loc=max_layer_lower_loc,
+          max_compress_loc_tradeoff=max_compress_loc_tradeoff,
+      )
+      for tr in track_accounting["tracks"]:
+        if tr["verdict"] == REJECT:
+          hard_fail = True
+          reasons.append(f"track_rejected:{tr['id']}")
+      # Reconcile track-claimed text/LOC deltas against the measured scorecard
+      # so contradictory track claims can never mask an aggregate regression.
+      trs = track_accounting["tracks"]
+      for sc_key, tr_key, tag in (
+          ("text_bytes", "text_bytes_delta", "text_bytes"),
+          ("loc_total", "loc_delta", "loc"),
+      ):
+        measured = deltas.get(sc_key)
+        if measured is None:
+          continue
+        if any(tr[tr_key] is None for tr in trs):
+          hard_fail = True
+          reasons.append(f"track_reconciliation:missing_{tag}_delta")
+        else:
+          claimed = sum(tr[tr_key] for tr in trs)
+          if claimed != measured:
+            hard_fail = True
+            reasons.append(
+                f"track_reconciliation:{tag}_mismatch(claimed={claimed:+},measured={measured:+})"
+            )
+      for uk in UNITY_KEYS:
+        claimed_vals = [
+            tr["unity_delta"][uk]
+            for tr in trs
+            if tr["unity_delta"].get(uk) is not None
+        ]
+        if not claimed_vals:
+          continue
+        measured_u = deltas["unity"].get(uk)
+        if measured_u is None:
+          hard_fail = True
+          reasons.append(f"track_reconciliation:unity.{uk}_unmeasured")
+        else:
+          claimed_u = sum(claimed_vals)
+          if claimed_u != measured_u:
+            hard_fail = True
+            reasons.append(
+                f"track_reconciliation:unity.{uk}_mismatch(claimed={claimed_u:+},measured={measured_u:+})"
+            )
+
   if hard_fail:
-    return {
+    out = {
         "verdict": REJECT,
         "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
         "deltas": deltas,
     }
+    if track_accounting is not None:
+      out["track_accounting"] = track_accounting
+    return out
 
   # Evaluate speed signals across measured architectures & basis idioms.
   speed_deltas: list[float] = []
@@ -345,13 +785,16 @@ def classify(
 
   if speed_flat_or_faster and reduced_axes and not regressed_axes:
     reasons.append("pareto_compression:" + ",".join(reduced_axes))
-    return {
+    out = {
         "verdict": COMPRESS,
         "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
         "deltas": deltas,
     }
+    if track_accounting is not None:
+      out["track_accounting"] = track_accounting
+    return out
 
   if loc_added <= max_layer_lower_loc and (
       has_speed_win or higher_layer_reduced or unlocked_loc > 0
@@ -362,13 +805,46 @@ def classify(
       reasons.append("higher_layer_mechanism_reduced")
     if unlocked_loc > 0:
       reasons.append(f"unlocked_deletions_loc:{unlocked_loc}")
-    return {
+    out = {
         "verdict": LAYER_LOWER,
         "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
         "deltas": deltas,
     }
+    if track_accounting is not None:
+      out["track_accounting"] = track_accounting
+    return out
+
+  # When per-track accounting was supplied, every individual track passed its
+  # own COMPRESS or LAYER_LOWER Pareto rule, and track deltas reconciled with
+  # the measured scorecard, allow the combined branch without blurring net-LOC
+  # vs .text wins across track kinds.
+  if track_accounting is not None and track_accounting["all_passed"]:
+    s = track_accounting["summary"]
+    non_loc_text_regressed = [
+        r for r in regressed_axes
+        if not r.startswith("loc:") and not r.startswith("text_bytes:")
+    ]
+    if not non_loc_text_regressed and (
+        s["n_layer_lower"] > 0 or speed_flat_or_faster
+    ):
+      reasons.append(
+          f"per_track_pareto_passed:compress={s['n_compress']},layer_lower={s['n_layer_lower']}"
+      )
+      overall = (
+          LAYER_LOWER
+          if s["n_layer_lower"] > 0
+          else COMPRESS
+      )
+      return {
+          "verdict": overall,
+          "provisional": provisional,
+          "reasons": reasons,
+          "generalization_ratio": gen_ratio,
+          "deltas": deltas,
+          "track_accounting": track_accounting,
+      }
 
   if loc_added > max_layer_lower_loc:
     reasons.append(f"loc_growth_exceeds_cap:{loc_added}>{max_layer_lower_loc}")
@@ -378,13 +854,16 @@ def classify(
     reasons.append("compression_axis_regressed:" + ",".join(regressed_axes))
   if not reduced_axes and not has_speed_win and not higher_layer_reduced:
     reasons.append("no_pareto_or_layer_lowering_gain")
-  return {
+  out = {
       "verdict": REJECT,
       "provisional": provisional,
       "reasons": reasons or ["no_qualifying_improvement"],
       "generalization_ratio": gen_ratio,
       "deltas": deltas,
   }
+  if track_accounting is not None:
+    out["track_accounting"] = track_accounting
+  return out
 
 
 def append_ledger(
@@ -439,6 +918,36 @@ def format_markdown(result: dict[str, Any], hypothesis: str = "") -> str:
   for k, v in d["unity"].items():
     if v is not None:
       lines.append(f"| unity.{k} | `{v:+d}` |")
+  ta = result.get("track_accounting")
+  if isinstance(ta, dict) and ta.get("tracks"):
+    s = ta["summary"]
+    lines.extend([
+        "",
+        "#### Per-track Pareto accounting",
+        f"- `COMPRESS`: `{s['n_compress']}` track(s) "
+        f"(text `{s['compress_text_bytes_delta']}`, loc `{s['compress_loc_delta']}`)",
+        f"- `LAYER_LOWER`: `{s['n_layer_lower']}` track(s) "
+        f"(text `{s['layer_lower_text_bytes_delta']}`, loc `{s['layer_lower_loc_delta']}`)",
+        f"- Targeted ABBA pre-gates: `{s['targeted_abba_passed']}` pass, "
+        f"`{s['targeted_abba_failed']}` fail",
+        "",
+        "| Track | Declared | Verdict | Text Δ | LOC Δ | Pre-gate | Tradeoffs |",
+        "| --- | --- | --- | ---: | ---: | --- | --- |",
+    ])
+    for tr in ta["tracks"]:
+      gate = (
+          "pass"
+          if tr["targeted_abba_ok"] is True
+          else "fail"
+          if tr["targeted_abba_ok"] is False
+          else "-"
+      )
+      td = "-" if tr["text_bytes_delta"] is None else f"{tr['text_bytes_delta']:+}"
+      ld = "-" if tr["loc_delta"] is None else f"{tr['loc_delta']:+}"
+      to = ", ".join(tr["tradeoffs"]) if tr["tradeoffs"] else "-"
+      lines.append(
+          f"| {tr['id']} | {tr['declared_kind']} | **{tr['verdict']}** | `{td}` | `{ld}` | {gate} | {to} |"
+      )
   return "\n".join(lines)
 
 
@@ -447,11 +956,18 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("baseline", type=pathlib.Path)
   ap.add_argument("candidate", type=pathlib.Path)
   ap.add_argument("--heldout-json", type=pathlib.Path, default=None)
+  ap.add_argument(
+      "--tracks-json",
+      type=pathlib.Path,
+      default=None,
+      help="Optional JSON list (or {\"tracks\": [...]}) for per-track Pareto accounting.",
+  )
   ap.add_argument("--hypothesis", default="")
   ap.add_argument("--note", default="")
   ap.add_argument("--ledger", type=pathlib.Path, default=None)
   ap.add_argument("--max-regression-pct", type=float, default=5.0)
   ap.add_argument("--max-layer-lower-loc", type=int, default=400)
+  ap.add_argument("--max-compress-loc-tradeoff", type=int, default=200)
   ap.add_argument("--allow-partial", action="store_true")
   ap.add_argument("--allow-missing-heldout", action="store_true")
   ap.add_argument("--markdown", action="store_true")
@@ -464,12 +980,25 @@ def main(argv: list[str] | None = None) -> int:
       if args.heldout_json
       else None
   )
+  tracks = None
+  if args.tracks_json:
+    raw_tracks = json.loads(args.tracks_json.read_text(encoding="utf-8"))
+    if isinstance(raw_tracks, dict):
+      if "tracks" not in raw_tracks:
+        raise SystemExit(f"{args.tracks_json}: missing 'tracks' key")
+      tracks = raw_tracks["tracks"]
+    else:
+      tracks = raw_tracks
+    if not isinstance(tracks, list) or not tracks:
+      raise SystemExit(f"{args.tracks_json}: tracks must be a non-empty list")
   result = classify(
       base,
       cand,
       heldout=heldout,
+      tracks=tracks,
       max_regression_pct=args.max_regression_pct,
       max_layer_lower_loc=args.max_layer_lower_loc,
+      max_compress_loc_tradeoff=args.max_compress_loc_tradeoff,
       require_heldout=not args.allow_missing_heldout,
       allow_partial=args.allow_partial,
   )

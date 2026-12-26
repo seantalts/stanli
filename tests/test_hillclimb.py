@@ -14,7 +14,10 @@ TOOLS = REPO / "tools"
 if str(TOOLS) not in sys.path:
   sys.path.insert(0, str(TOOLS))
 
+from unittest import mock
+
 from hillclimb import compare_scorecard, probe_structure, residual_ablation, scorecard
+import binary_size
 
 
 def _make_card(
@@ -406,6 +409,302 @@ class CompareScorecardTests(unittest.TestCase):
       self.assertEqual(rows[0]["verdict"], "COMPRESS")
       self.assertEqual(rows[0]["baseline_sha"], "111")
       self.assertEqual(rows[0]["candidate_sha"], "222")
+
+  def test_per_track_pareto_separates_compress_and_layer_lower(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+    cand = _make_card(text_bytes=9100, loc_total=10450, arm64_geomean=-0.3)
+    tracks = [
+        {
+            "id": "t-compress",
+            "kind": "COMPRESS",
+            "is_template_collapse": True,
+            "text_bytes_delta": -900,
+            "loc_delta": 50,
+            "targeted_abba": {
+                "family": "glm_rows",
+                "n_ok": 8,
+                "n_fail": 0,
+                "n_gt_5pct": 0,
+                "geomean_pct": 0.4,
+                "worst_delta_pct": 4.2,
+            },
+        },
+        {
+            "id": "t-lower",
+            "kind": "LAYER_LOWER",
+            "text_bytes_delta": 0,
+            "loc_delta": 400,
+            "idioms_geomean_delta_pct": -12.0,
+        },
+    ]
+    res = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), tracks=tracks
+    )
+    self.assertEqual(res["verdict"], compare_scorecard.LAYER_LOWER)
+    ta = res["track_accounting"]
+    self.assertTrue(ta["all_passed"])
+    self.assertEqual(ta["summary"]["n_compress"], 1)
+    self.assertEqual(ta["summary"]["n_layer_lower"], 1)
+    self.assertEqual(ta["summary"]["compress_text_bytes_delta"], -900)
+    self.assertEqual(ta["summary"]["compress_loc_delta"], 50)
+    self.assertEqual(ta["summary"]["layer_lower_loc_delta"], 400)
+    self.assertEqual(ta["summary"]["targeted_abba_passed"], 1)
+    self.assertIn("loc_vs_text", ta["tracks"][0]["tradeoffs"][0])
+    md = compare_scorecard.format_markdown(res, "combined cycle")
+    self.assertIn("Per-track Pareto accounting", md)
+    self.assertIn("t-compress", md)
+    self.assertIn("t-lower", md)
+
+  def test_template_collapse_requires_passing_targeted_abba(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+    cand = _make_card(text_bytes=9500, loc_total=9950)
+    # Missing pre-gate rejects.
+    missing = [
+        {
+            "id": "t-hot",
+            "kind": "COMPRESS",
+            "is_template_collapse": True,
+            "text_bytes_delta": -500,
+            "loc_delta": -50,
+        }
+    ]
+    r1 = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), tracks=missing
+    )
+    self.assertEqual(r1["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_rejected:t-hot", r1["reasons"])
+    self.assertIn(
+        "targeted_abba_gate:missing", r1["track_accounting"]["tracks"][0]["reasons"]
+    )
+    # >+5% regression in targeted ABBA rejects.
+    regressed = [
+        {
+            "id": "t-hot",
+            "kind": "COMPRESS",
+            "is_template_collapse": True,
+            "text_bytes_delta": -500,
+            "loc_delta": -50,
+            "targeted_abba": {
+                "family": "hot_tpl",
+                "n_ok": 6,
+                "n_fail": 0,
+                "n_gt_5pct": 1,
+                "geomean_pct": 2.0,
+                "worst_delta_pct": 9.5,
+            },
+        }
+    ]
+    r2 = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), tracks=regressed
+    )
+    self.assertEqual(r2["verdict"], compare_scorecard.REJECT)
+    self.assertEqual(r2["track_accounting"]["summary"]["targeted_abba_failed"], 1)
+
+  def test_track_accounting_rejects_empty_and_nonfinite(self) -> None:
+    base = _make_card()
+    cand = _make_card(text_bytes=900, loc_total=900)
+    r_empty = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), tracks=[]
+    )
+    self.assertEqual(r_empty["verdict"], compare_scorecard.REJECT)
+    self.assertIn("tracks_empty_or_invalid", r_empty["reasons"])
+    r_nan = compare_scorecard.evaluate_track(
+        {
+            "id": "bad",
+            "kind": "COMPRESS",
+            "text_bytes_delta": float("nan"),
+        }
+    )
+    self.assertEqual(r_nan["verdict"], compare_scorecard.REJECT)
+    self.assertIn("nonfinite_text_bytes_delta", r_nan["reasons"])
+    # Direct evaluate_tracks rejects empty/invalid collections.
+    for bad_col in ([], {}, ""):
+      ev = compare_scorecard.evaluate_tracks(bad_col)  # type: ignore[arg-type]
+      self.assertFalse(ev["all_passed"])
+      self.assertEqual(ev.get("error"), "tracks_empty_or_invalid")
+
+  def test_track_reconciliation_rejects_contradictory_claims(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000)
+    cand = _make_card(text_bytes=2000, loc_total=2000)
+    bogus = [
+        {
+            "id": "fake-compress",
+            "kind": "COMPRESS",
+            "text_bytes_delta": -1,
+            "loc_delta": 0,
+        }
+    ]
+    res = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), tracks=bogus
+    )
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(
+        any("track_reconciliation:text_bytes_mismatch" in r for r in res["reasons"])
+    )
+    self.assertTrue(
+        any("track_reconciliation:loc_mismatch" in r for r in res["reasons"])
+    )
+    # Contradictory unity claim cannot qualify LAYER_LOWER when measured unity
+    # is unchanged.
+    base_u = _make_card(text_bytes=1000, loc_total=1000, tiers=3)
+    cand_u = _make_card(text_bytes=1100, loc_total=1100, tiers=3)
+    bogus_u = [
+        {
+            "id": "fake-lower",
+            "kind": "LAYER_LOWER",
+            "text_bytes_delta": 100,
+            "loc_delta": 100,
+            "unity": {"dispatch_tiers": -1},
+        }
+    ]
+    res_u = compare_scorecard.classify(
+        base_u, cand_u, heldout=_good_heldout(), tracks=bogus_u
+    )
+    self.assertEqual(res_u["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(
+        any(
+            "track_reconciliation:unity.dispatch_tiers_mismatch" in r
+            for r in res_u["reasons"]
+        )
+    )
+
+  def test_track_rejects_missing_perf_evidence_and_missing_loc(self) -> None:
+    r_empty_perf = compare_scorecard.evaluate_track(
+        {
+            "id": "c1",
+            "kind": "COMPRESS",
+            "text_bytes_delta": -100,
+            "loc_delta": -10,
+            "performance": {"arm64": {}},
+        }
+    )
+    self.assertEqual(r_empty_perf["verdict"], compare_scorecard.REJECT)
+    self.assertIn("arm64_invalid_perf_entry", r_empty_perf["reasons"])
+    r_zero_ok = compare_scorecard.evaluate_track(
+        {
+            "id": "c2",
+            "kind": "COMPRESS",
+            "text_bytes_delta": -100,
+            "loc_delta": -10,
+            "performance": {
+                "arm64": {
+                    "n_ok": 0,
+                    "n_fail": 0,
+                    "n_gt_5pct": 0,
+                    "median_pct": 0.0,
+                    "worst_delta_pct": 0.0,
+                }
+            },
+        }
+    )
+    self.assertEqual(r_zero_ok["verdict"], compare_scorecard.REJECT)
+    self.assertIn("arm64_missing_or_zero_n_ok", r_zero_ok["reasons"])
+    r_no_loc = compare_scorecard.evaluate_track(
+        {
+            "id": "ll1",
+            "kind": "LAYER_LOWER",
+            "idioms_geomean_delta_pct": -10.0,
+        }
+    )
+    self.assertEqual(r_no_loc["verdict"], compare_scorecard.REJECT)
+    self.assertIn("missing_loc_delta", r_no_loc["reasons"])
+
+  def test_cli_rejects_null_tracks_json(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      base_p = pathlib.Path(tmp) / "base.json"
+      cand_p = pathlib.Path(tmp) / "cand.json"
+      ho_p = pathlib.Path(tmp) / "ho.json"
+      base_p.write_text(json.dumps(_make_card()), encoding="utf-8")
+      cand_p.write_text(
+          json.dumps(_make_card(text_bytes=900, loc_total=900)), encoding="utf-8"
+      )
+      ho_p.write_text(json.dumps(_good_heldout()), encoding="utf-8")
+      for payload in ("null", '{"tracks": null}', "[]"):
+        tr_p = pathlib.Path(tmp) / "tracks.json"
+        tr_p.write_text(payload, encoding="utf-8")
+        with self.assertRaises(SystemExit):
+          compare_scorecard.main(
+              [str(base_p), str(cand_p), "--heldout-json", str(ho_p), "--tracks-json", str(tr_p)]
+          )
+
+
+class BinarySizeTests(unittest.TestCase):
+  def test_macho_symbol_sizes_fallback(self) -> None:
+    nm_out = (
+        "0000000000001000 (__TEXT,__text) external __ZN6stanli3fooEv\n"
+        "0000000000001000 (__TEXT,__text) non-external __ZN6stanli8foo_dupEv\n"
+        "0000000000001040 (__TEXT,__text) non-external __ZN5Eigen3barEv\n"
+        "0000000000002000 (__DATA,__data) non-external _global_x\n"
+    )
+    otool_out = (
+        "Section\n"
+        "  sectname __text\n"
+        "   segname __TEXT\n"
+        "      addr 0x0000000000001000\n"
+        "      size 0x00000000000000a0\n"
+    )
+    def fake_run(cmd, **kwargs):
+      cp = mock.Mock()
+      if cmd[0] == "nm" and "-n" in cmd:
+        cp.returncode, cp.stdout = 0, nm_out
+      elif cmd[0] == "nm":
+        cp.returncode, cp.stdout = 1, ""
+      elif cmd[0] == "otool":
+        cp.returncode, cp.stdout = 0, otool_out
+      elif cmd[0] == "c++filt":
+        cp.returncode, cp.stdout = 0, "stanli::foo()\nEigen::bar()\n"
+      else:
+        cp.returncode, cp.stdout = 1, ""
+      return cp
+
+    with mock.patch("binary_size.subprocess.run", side_effect=fake_run):
+      rows = binary_size.symbol_sizes(pathlib.Path("fake.dylib"))
+    self.assertEqual(rows, [(0x40, "stanli::foo()"), (0x60, "Eigen::bar()")])
+    buckets = binary_size.attribute(rows)
+    self.assertEqual(buckets["stanli itself"], 0x40)
+    self.assertEqual(buckets["Eigen (out-of-line)"], 0x60)
+
+  def test_macho_caml_prefix_attributed_to_stanc3(self) -> None:
+    buckets = binary_size.attribute(
+        [(100, "_camlStanc__entry"), (50, "camlFoo__bar")]
+    )
+    self.assertEqual(buckets["embedded stanc3 (all OCaml)"], 150)
+    self.assertEqual(buckets["unattributed"], 0)
+
+  def test_macho_fat_binary_selects_single_arch_slice(self) -> None:
+    seen_cmds = []
+
+    def fake_run(cmd, **kwargs):
+      seen_cmds.append(cmd)
+      cp = mock.Mock()
+      if cmd[0] == "lipo":
+        cp.returncode, cp.stdout = 0, "x86_64 arm64\n"
+      elif cmd[0] == "nm" and "-n" in cmd:
+        cp.returncode = 0
+        cp.stdout = "0000000000001000 (__TEXT,__text) external __ZN6stanli3fooEv\n"
+      elif cmd[0] == "nm":
+        cp.returncode, cp.stdout = 1, ""
+      elif cmd[0] == "otool":
+        cp.returncode = 0
+        cp.stdout = (
+            "  sectname __text\n   segname __TEXT\n"
+            "      addr 0x0000000000001000\n      size 0x0000000000000020\n"
+        )
+      elif cmd[0] == "c++filt":
+        cp.returncode, cp.stdout = 0, "stanli::foo()\n"
+      else:
+        cp.returncode, cp.stdout = 1, ""
+      return cp
+
+    with mock.patch("binary_size.platform.machine", return_value="arm64"), mock.patch(
+        "binary_size.subprocess.run", side_effect=fake_run
+    ):
+      rows = binary_size.symbol_sizes(pathlib.Path("fat.dylib"))
+    self.assertEqual(rows, [(0x20, "stanli::foo()")])
+    nm_cmd = [c for c in seen_cmds if c[0] == "nm" and "-n" in c][0]
+    ot_cmd = [c for c in seen_cmds if c[0] == "otool"][0]
+    self.assertEqual(nm_cmd[1:3], ["-arch", "arm64"])
+    self.assertEqual(ot_cmd[1:3], ["-arch", "arm64"])
 
 
 class ProbeStructureTests(unittest.TestCase):
