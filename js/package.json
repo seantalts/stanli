@@ -4,11 +4,16 @@
   "description": "Full Stan in the browser: stanc3 compiles the model in JS, a WASM runtime lowers it to an op graph and runs NUTS. No server, no C++ toolchain.",
   "type": "module",
   "main": "index.mjs",
+  "types": "index.d.ts",
   "exports": {
-    ".": "./index.mjs"
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    }
   },
   "files": [
     "index.mjs",
+    "index.d.ts",
     "worker.js",
     "stanli.js",
     "stanli.wasm",
