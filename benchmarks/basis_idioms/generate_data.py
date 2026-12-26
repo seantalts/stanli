@@ -226,6 +226,125 @@ def generate_preset(preset, params, seed=DEFAULT_SEED, key=""):
       cur += rng.gauss(0.0, 0.3)
       y.append(round(cur + rng.gauss(0.0, 0.2), 6))
     return {"T": t, "y": y}
+  if preset == "glm_categorical":
+    n, k, c = params["N"], params["K"], params["C"]
+    x_mat = _mat(rng, n, k, scale=0.5)
+    alpha = [rng.gauss(0.0, 0.3) for _ in range(c)]
+    beta = _mat(rng, k, c, scale=0.25)
+    y = []
+    for row in x_mat:
+      logits = [
+          alpha[j] + sum(row[i] * beta[i][j] for i in range(k))
+          for j in range(c)
+      ]
+      mx = max(logits)
+      exps = [math.exp(v - mx) for v in logits]
+      tot = sum(exps)
+      u = rng.random() * tot
+      acc = 0.0
+      choice = c
+      for j, ev in enumerate(exps):
+        acc += ev
+        if u <= acc:
+          choice = j + 1
+          break
+      y.append(choice)
+    return {"N": n, "K": k, "C": c, "X": x_mat, "y": y}
+  if preset == "glm_ordered":
+    n, k, c = params["N"], params["K"], params["C"]
+    x_mat = _mat(rng, n, k, scale=0.5)
+    cuts = [round(-1.0 + 2.0 * j / max(1, c - 2), 6) for j in range(c - 1)]
+    beta = [rng.gauss(0.0, 0.3) for _ in range(k)]
+    y = []
+    for row in x_mat:
+      eta = sum(r * b for r, b in zip(row, beta))
+      u = rng.random()
+      choice = c
+      for j, cut in enumerate(cuts):
+        p_le = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, cut - eta))))
+        if u <= p_le:
+          choice = j + 1
+          break
+      y.append(choice)
+    return {"N": n, "K": k, "C": c, "X": x_mat, "y": y}
+  if preset == "glm_poisson":
+    n, k = params["N"], params["K"]
+    x_mat = _mat(rng, n, k, scale=0.25)
+    beta = [rng.gauss(0.0, 0.2) for _ in range(k)]
+    y = []
+    for row in x_mat:
+      eta = 0.3 + sum(r * b for r, b in zip(row, beta))
+      y.append(_poisson_sample(rng, math.exp(max(-5.0, min(3.0, eta)))))
+    return {"N": n, "K": k, "X": x_mat, "y": y}
+  if preset == "glm_hurdle_poisson":
+    n, k = params["N"], params["K"]
+    x_mat = _mat(rng, n, k, scale=0.25)
+    beta = [rng.gauss(0.0, 0.2) for _ in range(k)]
+    y = []
+    for row in x_mat:
+      if rng.random() < 0.35:
+        y.append(0)
+      else:
+        eta = 0.5 + sum(r * b for r, b in zip(row, beta))
+        y.append(max(1, _poisson_sample(rng, math.exp(max(-2.0, min(3.0, eta))))))
+    return {"N": n, "K": k, "X": x_mat, "y": y}
+  if preset == "crossed_bernoulli":
+    n, g = params["N"], params["G"]
+    g1 = [(i % g) + 1 for i in range(n)]
+    g2 = [((i * 7) % g) + 1 for i in range(n)]
+    rng.shuffle(g1)
+    rng.shuffle(g2)
+    x = _vec(rng, n)
+    y = [
+        1 if rng.random() < 1.0 / (1.0 + math.exp(-max(-10.0, min(10.0, 0.4 * xi)))) else 0
+        for xi in x
+    ]
+    return {"N": n, "G": g, "g1": g1, "g2": g2, "x": x, "y": y}
+  if preset == "crossed_poisson":
+    n, g = params["N"], params["G"]
+    g1 = [(i % g) + 1 for i in range(n)]
+    g2 = [((i * 7) % g) + 1 for i in range(n)]
+    rng.shuffle(g1)
+    rng.shuffle(g2)
+    x = _vec(rng, n, scale=0.5)
+    y = [_poisson_sample(rng, math.exp(max(-3.0, min(2.5, 0.3 + 0.3 * xi)))) for xi in x]
+    return {"N": n, "G": g, "g1": g1, "g2": g2, "x": x, "y": y}
+  if preset == "chol_cov_y":
+    n = params["n"]
+    l_mat = [[0.0] * n for _ in range(n)]
+    for i in range(n):
+      for j in range(i):
+        l_mat[i][j] = round(rng.gauss(0.0, 0.1 / math.sqrt(n)), 6)
+      l_mat[i][i] = round(1.0 + 0.2 * rng.random(), 6)
+    return {"n": n, "L_S": l_mat, "y": _vec(rng, n)}
+  if preset == "lkj_groups":
+    g, k = params["G"], params["K"]
+    return {"G": g, "K": k, "y": _mat(rng, g, k)}
+  if preset == "csr_matvec":
+    r, c = params["R"], params["C"]
+    nnz_per_row = min(c, params.get("nnz_per_row", 3))
+    w, v, u = [], [], [1]
+    for _ in range(r):
+      cols = sorted(rng.sample(range(1, c + 1), nnz_per_row))
+      for col in cols:
+        w.append(round(rng.gauss(0.0, 0.5), 6))
+        v.append(col)
+      u.append(len(w) + 1)
+    return {"R": r, "C": c, "NNZ": len(w), "w": w, "v": v, "u": u, "y": _vec(rng, r)}
+  if preset == "simplex_counts":
+    k = params["K"]
+    return {"K": k, "counts": [rng.randint(1, 20) for _ in range(k)]}
+  if preset == "vec_k_y":
+    k = params["K"]
+    return {"K": k, "y": _vec(rng, k)}
+  if preset == "bounded_vec_y":
+    n, lo, hi = params["N"], float(params["lo"]), float(params["hi"])
+    return {
+        "N": n,
+        "lo": lo,
+        "hi": hi,
+        "y": [round(rng.uniform(lo + 0.2, hi - 0.2), 6) for _ in range(n)],
+    }
   raise ValueError(f"unknown data preset: {preset}")
 
 
