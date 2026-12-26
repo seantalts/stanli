@@ -615,6 +615,40 @@ model {
               "{}", {k}, want_lp, {want_g}, 1e-5);
 }
 
+// Repeated cached KINSOL solves must match fresh solves bitwise (no leaked
+// internal monitoring state such as kin_omega or kin_update_fnorm_sub).
+void test_kinsol_repeated_solves_bitwise_fresh() {
+  CompiledModel cm = compile_source("kinsol_repeated_fresh", R"(
+functions {
+  vector sys(vector x, real y) {
+    return [x[1] * x[1] * x[1] - y]';
+  }
+}
+parameters { real y; }
+model {
+  vector[1] x = solve_newton_tol(sys, [1.0]', 1e-10, 1e-6, 100, y);
+  target += x[1];
+})");
+  const ir::StanLirProgram& prog = *cm.program.program;
+  const std::vector<double> p{0.032614444693064362};
+
+  // Fresh runner baseline.
+  const Eval fresh = eval_interp(prog, p);
+
+  // Reuse the same runner (and AlgebraState/KinsolCache) repeatedly.
+  ir::InterpRunner reused(*prog.module, prog.ad, prog.plain_fn);
+  for (int rep = 0; rep < 3; ++rep) {
+    std::vector<double> g(p.size(), 0.0);
+    const double lp = reused.gradient(p.data(), 1.0, g.data());
+    expect_true(
+        "kinsol repeated lp bitwise == fresh (rep " + std::to_string(rep) + ")",
+        lp == fresh.lp);
+    expect_true("kinsol repeated grad bitwise == fresh (rep " +
+                    std::to_string(rep) + ")",
+                g.size() == fresh.grad.size() && g[0] == fresh.grad[0]);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -625,5 +659,6 @@ int main() {
   test_higher_order_composition();
   test_truthful_vjp_in_ode();
   test_rk45_step_budget_resets_per_observation();
+  test_kinsol_repeated_solves_bitwise_fresh();
   return finish("test_solver_runtime");
 }

@@ -65,7 +65,6 @@ struct KinsolCache {
   N_Vector scaling = nullptr;
   N_Vector nv_x = nullptr;
   int N = 0;
-  bool initialized = false;
 
   KinsolCache() = default;
   KinsolCache(const KinsolCache&) = delete;
@@ -80,7 +79,6 @@ struct KinsolCache {
     if (scaling) N_VDestroy(scaling), scaling = nullptr;
     if (nv_x) N_VDestroy(nv_x), nv_x = nullptr;
     N = 0;
-    initialized = false;
   }
 };
 
@@ -189,7 +187,7 @@ class KinsolSolve {
  public:
   KinsolSolve(KinsolCache& cache, AlgebraSystem& system, int N)
       : cache_(cache), N_(N) {
-    if (!cache_.mem || cache_.N != N) {
+    if (!cache_.nv_template || cache_.N != N) {
       cache_.reset();
       try {
         cache_.nv_template = N_VNew_Serial(N, cache_.context);
@@ -199,8 +197,6 @@ class KinsolSolve {
         cache_.LS =
             SUNLinSol_Dense(cache_.nv_template, cache_.J, cache_.context);
         if (!cache_.LS) throw std::bad_alloc();
-        cache_.mem = KINCreate(cache_.context);
-        if (!cache_.mem) throw std::bad_alloc();
         cache_.scaling = N_VNew_Serial(N, cache_.context);
         if (!cache_.scaling) throw std::bad_alloc();
         cache_.nv_x = N_VNew_Serial(N, cache_.context);
@@ -223,15 +219,20 @@ class KinsolSolve {
     using stan::math::kinsol_check;
     const int steps_eval_jacobian = 10;
     try {
+      // KINSOL has no KINReInit and mutates internal state across KINSol calls
+      // (e.g., kin_omega and kin_update_fnorm_sub, which KINSolInit does not
+      // reset). Recreate mem per solve for exact fresh-solver semantics while
+      // reusing Context, N_Vectors, SUNMatrix, SUNLinearSolver, and user_data
+      // buffers cached in AlgebraState (kinLsFree does not free LS or J).
+      if (cache_.mem) KINFree(&cache_.mem);
+      cache_.mem = KINCreate(cache_.context);
+      if (!cache_.mem) throw std::bad_alloc();
       void* mem = cache_.mem;
-      if (!cache_.initialized) {
-        CHECK_KINSOL_CALL(KINInit(mem, &f_system, cache_.nv_template));
-        CHECK_KINSOL_CALL(
-            KINSetUserData(mem, static_cast<void*>(&cache_.user_data)));
-        CHECK_KINSOL_CALL(KINSetLinearSolver(mem, cache_.LS, cache_.J));
-        CHECK_KINSOL_CALL(KINSetJacFn(mem, &jacobian));
-        cache_.initialized = true;
-      }
+      CHECK_KINSOL_CALL(KINInit(mem, &f_system, cache_.nv_template));
+      CHECK_KINSOL_CALL(
+          KINSetUserData(mem, static_cast<void*>(&cache_.user_data)));
+      CHECK_KINSOL_CALL(KINSetLinearSolver(mem, cache_.LS, cache_.J));
+      CHECK_KINSOL_CALL(KINSetJacFn(mem, &jacobian));
       N_VConst_Serial(1.0, cache_.scaling);  // no scaling
       CHECK_KINSOL_CALL(KINSetNumMaxIters(mem, max_num_steps));
       CHECK_KINSOL_CALL(KINSetFuncNormTol(mem, function_tolerance));
