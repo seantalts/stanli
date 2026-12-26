@@ -4083,6 +4083,18 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
           if (op_may_write_target(ops[i])) prior_target_write = true;
           continue;
         }
+        bool th_writes_target = false;
+        for (size_t k = 0; k + 1 < th.ops.size(); ++k) {
+          if (th.ops[k] == th_def) continue;
+          if (op_may_write_target(th.ops[k])) {
+            th_writes_target = true;
+            break;
+          }
+        }
+        if (th_writes_target) {
+          prior_target_write = true;
+          continue;
+        }
         loop_oi = th_def;
       } else {
         if (op_may_write_target(ops[i])) prior_target_write = true;

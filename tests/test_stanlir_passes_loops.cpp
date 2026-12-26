@@ -4730,6 +4730,46 @@ void test_fold_runtime_sum_to_target() {
                 !oa.threw && oa.lp == 1e308 && !ob.threw && ob.lp == 1e308);
     expect_true(tag + " lp bits", std::memcmp(&ob.lp, &oa.lp, 8) == 0);
   }
+
+  // 6. Target-writing op inside the guarded-If then branch must also prevent
+  // folding (otherwise the then-branch target=1e308 + [1e308, -1e308] loop
+  // overflows to inf).
+  const Prog then_target = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(2));
+    const ValueId t0 = bd.extract(bd.param(Type::vec(1)), {i32(bd, 0)});
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    const ValueId s = bd.if_else(
+        bd.cmp(CmpOp::Le, lo, hi),
+        [&] {
+          bd.target_add(t0);
+          return bd.for_loop(lo, hi, {bd.constant(0.0)},
+                             [&](ValueId k, const std::vector<ValueId>& c) {
+                               return std::vector<ValueId>{bd.binary(
+                                   BinaryOp::Add, c[0], bd.extract(av, {k}))};
+                             });
+        },
+        [&] { return std::vector<ValueId>{bd.constant(0.0)}; })[0];
+    bd.target_add(s);
+  });
+  Prog tt_opt = then_target;
+  pass_vectorize_for_interp(tt_opt.m, tt_opt.fn, nullptr, true);
+  assert_module_valid(tt_opt.m, IrStage::High, "fold_rt_skip_then_target");
+  const auto tt_for = find_op(tt_opt, OpKind::For);
+  expect_true("fold_rt_skip_then_target stays n_out==1",
+              tt_for && tt_for->n_out == 1);
+  for (bool use_jit : {false, true}) {
+    auto cb = compile(then_target, use_jit);
+    auto ca = compile(tt_opt, use_jit);
+    const Outcome ob = evaluate(*cb, et_pt);
+    const Outcome oa = evaluate(*ca, et_pt);
+    const std::string tag = use_jit ? "fold_rt_skip_then_target jit"
+                                    : "fold_rt_skip_then_target interp";
+    expect_true(tag + " finite 1e308",
+                !oa.threw && oa.lp == 1e308 && !ob.threw && ob.lp == 1e308);
+    expect_true(tag + " lp bits", std::memcmp(&ob.lp, &oa.lp, 8) == 0);
+  }
 }
 
 }  // namespace
