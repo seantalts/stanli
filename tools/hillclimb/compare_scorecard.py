@@ -315,34 +315,35 @@ def evaluate_track(
       p = perf.get(arch)
       if p is None:
         continue
-      if not isinstance(p, dict):
+      if not isinstance(p, dict) or not p:
         hard_fail = True
         reasons.append(f"{arch}_invalid_perf_entry")
         continue
+      if not _is_pos_int(p.get("n_ok")):
+        hard_fail = True
+        reasons.append(f"{arch}_missing_or_zero_n_ok")
       n_fail = p.get("n_fail")
-      if n_fail is not None:
-        if not _is_nonneg_int(n_fail):
-          hard_fail = True
-          reasons.append(f"{arch}_invalid_n_fail")
-        elif n_fail > 0:
-          hard_fail = True
-          reasons.append(f"{arch}_failures:{n_fail}")
+      if not _is_nonneg_int(n_fail):
+        hard_fail = True
+        reasons.append(f"{arch}_invalid_n_fail")
+      elif n_fail > 0:
+        hard_fail = True
+        reasons.append(f"{arch}_failures:{n_fail}")
       n_gt5 = p.get("n_gt_5pct")
-      if n_gt5 is not None:
-        if not _is_nonneg_int(n_gt5):
-          hard_fail = True
-          reasons.append(f"{arch}_invalid_n_gt_5pct")
-        elif n_gt5 > 0:
-          hard_fail = True
-          reasons.append(f"{arch}_regressions_gt_{max_regression_pct:g}pct:{n_gt5}")
+      if not _is_nonneg_int(n_gt5):
+        hard_fail = True
+        reasons.append(f"{arch}_invalid_n_gt_5pct")
+      elif n_gt5 > 0:
+        hard_fail = True
+        reasons.append(f"{arch}_regressions_gt_{max_regression_pct:g}pct:{n_gt5}")
       worst = p.get("worst_delta_pct")
-      if worst is not None:
-        if not _is_finite_num(worst):
-          hard_fail = True
-          reasons.append(f"{arch}_nonfinite_worst_delta_pct")
-        elif worst > max_regression_pct:
-          hard_fail = True
-          reasons.append(f"{arch}_worst_delta:{worst:+.2f}%")
+      if not _is_finite_num(worst):
+        hard_fail = True
+        reasons.append(f"{arch}_missing_or_nonfinite_worst_delta_pct")
+      elif worst > max_regression_pct:
+        hard_fail = True
+        reasons.append(f"{arch}_worst_delta:{worst:+.2f}%")
+      has_agg = False
       for mk in ("median_pct", "geomean_pct"):
         mv = p.get(mk)
         if mv is not None:
@@ -350,7 +351,11 @@ def evaluate_track(
             hard_fail = True
             reasons.append(f"{arch}_nonfinite_{mk}")
           else:
+            has_agg = True
             speed_deltas.append(float(mv))
+      if not has_agg:
+        hard_fail = True
+        reasons.append(f"{arch}_missing_aggregate_perf_metric")
 
   if idioms_d is not None:
     speed_deltas.append(float(idioms_d))
@@ -430,7 +435,20 @@ def evaluate_track(
     }
 
   # declared == LAYER_LOWER
-  loc_added = loc_d or 0
+  if loc_d is None:
+    reasons.append("missing_loc_delta")
+    return {
+        "id": tid,
+        "declared_kind": declared,
+        "verdict": REJECT,
+        "reasons": reasons,
+        "tradeoffs": tradeoffs,
+        "targeted_abba_ok": abba_ok,
+        "text_bytes_delta": text_d,
+        "loc_delta": loc_d,
+        "unity_delta": unity_d,
+    }
+  loc_added = loc_d
   if loc_added <= max_layer_lower_loc and (
       has_speed_win or higher_layer_reduced or unlocked_loc > 0
   ):
@@ -480,6 +498,24 @@ def evaluate_tracks(
     max_compress_loc_tradeoff: int = 200,
 ) -> dict[str, Any]:
   """Score each track individually so COMPRESS and LAYER_LOWER stay distinct."""
+  if not isinstance(tracks, list) or not tracks:
+    return {
+        "tracks": [],
+        "summary": {
+            "n_tracks": 0,
+            "n_compress": 0,
+            "n_layer_lower": 0,
+            "n_reject": 0,
+            "compress_text_bytes_delta": None,
+            "compress_loc_delta": None,
+            "layer_lower_text_bytes_delta": None,
+            "layer_lower_loc_delta": None,
+            "targeted_abba_passed": 0,
+            "targeted_abba_failed": 0,
+        },
+        "all_passed": False,
+        "error": "tracks_empty_or_invalid",
+    }
   results = [
       evaluate_track(
           t,
@@ -650,6 +686,26 @@ def classify(
         if tr["verdict"] == REJECT:
           hard_fail = True
           reasons.append(f"track_rejected:{tr['id']}")
+      # Reconcile track-claimed text/LOC deltas against the measured scorecard
+      # so contradictory track claims can never mask an aggregate regression.
+      trs = track_accounting["tracks"]
+      for sc_key, tr_key, tag in (
+          ("text_bytes", "text_bytes_delta", "text_bytes"),
+          ("loc_total", "loc_delta", "loc"),
+      ):
+        measured = deltas.get(sc_key)
+        if measured is None:
+          continue
+        if any(tr[tr_key] is None for tr in trs):
+          hard_fail = True
+          reasons.append(f"track_reconciliation:missing_{tag}_delta")
+        else:
+          claimed = sum(tr[tr_key] for tr in trs)
+          if claimed != measured:
+            hard_fail = True
+            reasons.append(
+                f"track_reconciliation:{tag}_mismatch(claimed={claimed:+},measured={measured:+})"
+            )
 
   if hard_fail:
     out = {
@@ -741,27 +797,35 @@ def classify(
       out["track_accounting"] = track_accounting
     return out
 
-  # When per-track accounting was supplied and every individual track passed
-  # its own COMPRESS or LAYER_LOWER Pareto rule, allow the combined branch
-  # without blurring net-LOC vs .text wins across track kinds.
+  # When per-track accounting was supplied, every individual track passed its
+  # own COMPRESS or LAYER_LOWER Pareto rule, and track deltas reconciled with
+  # the measured scorecard, allow the combined branch without blurring net-LOC
+  # vs .text wins across track kinds.
   if track_accounting is not None and track_accounting["all_passed"]:
     s = track_accounting["summary"]
-    reasons.append(
-        f"per_track_pareto_passed:compress={s['n_compress']},layer_lower={s['n_layer_lower']}"
-    )
-    overall = (
-        LAYER_LOWER
-        if s["n_layer_lower"] > 0
-        else COMPRESS
-    )
-    return {
-        "verdict": overall,
-        "provisional": provisional,
-        "reasons": reasons,
-        "generalization_ratio": gen_ratio,
-        "deltas": deltas,
-        "track_accounting": track_accounting,
-    }
+    non_loc_text_regressed = [
+        r for r in regressed_axes
+        if not r.startswith("loc:") and not r.startswith("text_bytes:")
+    ]
+    if not non_loc_text_regressed and (
+        s["n_layer_lower"] > 0 or speed_flat_or_faster
+    ):
+      reasons.append(
+          f"per_track_pareto_passed:compress={s['n_compress']},layer_lower={s['n_layer_lower']}"
+      )
+      overall = (
+          LAYER_LOWER
+          if s["n_layer_lower"] > 0
+          else COMPRESS
+      )
+      return {
+          "verdict": overall,
+          "provisional": provisional,
+          "reasons": reasons,
+          "generalization_ratio": gen_ratio,
+          "deltas": deltas,
+          "track_accounting": track_accounting,
+      }
 
   if loc_added > max_layer_lower_loc:
     reasons.append(f"loc_growth_exceeds_cap:{loc_added}>{max_layer_lower_loc}")
@@ -906,6 +970,8 @@ def main(argv: list[str] | None = None) -> int:
       tracks = raw_tracks["tracks"]
     else:
       tracks = raw_tracks
+    if not isinstance(tracks, list) or not tracks:
+      raise SystemExit(f"{args.tracks_json}: tracks must be a non-empty list")
   result = classify(
       base,
       cand,

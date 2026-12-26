@@ -517,6 +517,92 @@ class CompareScorecardTests(unittest.TestCase):
     )
     self.assertEqual(r_nan["verdict"], compare_scorecard.REJECT)
     self.assertIn("nonfinite_text_bytes_delta", r_nan["reasons"])
+    # Direct evaluate_tracks rejects empty/invalid collections.
+    for bad_col in ([], {}, ""):
+      ev = compare_scorecard.evaluate_tracks(bad_col)  # type: ignore[arg-type]
+      self.assertFalse(ev["all_passed"])
+      self.assertEqual(ev.get("error"), "tracks_empty_or_invalid")
+
+  def test_track_reconciliation_rejects_contradictory_claims(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000)
+    cand = _make_card(text_bytes=2000, loc_total=2000)
+    bogus = [
+        {
+            "id": "fake-compress",
+            "kind": "COMPRESS",
+            "text_bytes_delta": -1,
+            "loc_delta": 0,
+        }
+    ]
+    res = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), tracks=bogus
+    )
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(
+        any("track_reconciliation:text_bytes_mismatch" in r for r in res["reasons"])
+    )
+    self.assertTrue(
+        any("track_reconciliation:loc_mismatch" in r for r in res["reasons"])
+    )
+
+  def test_track_rejects_missing_perf_evidence_and_missing_loc(self) -> None:
+    r_empty_perf = compare_scorecard.evaluate_track(
+        {
+            "id": "c1",
+            "kind": "COMPRESS",
+            "text_bytes_delta": -100,
+            "loc_delta": -10,
+            "performance": {"arm64": {}},
+        }
+    )
+    self.assertEqual(r_empty_perf["verdict"], compare_scorecard.REJECT)
+    self.assertIn("arm64_invalid_perf_entry", r_empty_perf["reasons"])
+    r_zero_ok = compare_scorecard.evaluate_track(
+        {
+            "id": "c2",
+            "kind": "COMPRESS",
+            "text_bytes_delta": -100,
+            "loc_delta": -10,
+            "performance": {
+                "arm64": {
+                    "n_ok": 0,
+                    "n_fail": 0,
+                    "n_gt_5pct": 0,
+                    "median_pct": 0.0,
+                    "worst_delta_pct": 0.0,
+                }
+            },
+        }
+    )
+    self.assertEqual(r_zero_ok["verdict"], compare_scorecard.REJECT)
+    self.assertIn("arm64_missing_or_zero_n_ok", r_zero_ok["reasons"])
+    r_no_loc = compare_scorecard.evaluate_track(
+        {
+            "id": "ll1",
+            "kind": "LAYER_LOWER",
+            "idioms_geomean_delta_pct": -10.0,
+        }
+    )
+    self.assertEqual(r_no_loc["verdict"], compare_scorecard.REJECT)
+    self.assertIn("missing_loc_delta", r_no_loc["reasons"])
+
+  def test_cli_rejects_null_tracks_json(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      base_p = pathlib.Path(tmp) / "base.json"
+      cand_p = pathlib.Path(tmp) / "cand.json"
+      ho_p = pathlib.Path(tmp) / "ho.json"
+      base_p.write_text(json.dumps(_make_card()), encoding="utf-8")
+      cand_p.write_text(
+          json.dumps(_make_card(text_bytes=900, loc_total=900)), encoding="utf-8"
+      )
+      ho_p.write_text(json.dumps(_good_heldout()), encoding="utf-8")
+      for payload in ("null", '{"tracks": null}', "[]"):
+        tr_p = pathlib.Path(tmp) / "tracks.json"
+        tr_p.write_text(payload, encoding="utf-8")
+        with self.assertRaises(SystemExit):
+          compare_scorecard.main(
+              [str(base_p), str(cand_p), "--heldout-json", str(ho_p), "--tracks-json", str(tr_p)]
+          )
 
 
 class BinarySizeTests(unittest.TestCase):
@@ -554,6 +640,41 @@ class BinarySizeTests(unittest.TestCase):
     buckets = binary_size.attribute(rows)
     self.assertEqual(buckets["stanli itself"], 0x40)
     self.assertEqual(buckets["Eigen (out-of-line)"], 0x60)
+
+  def test_macho_fat_binary_selects_single_arch_slice(self) -> None:
+    seen_cmds = []
+
+    def fake_run(cmd, **kwargs):
+      seen_cmds.append(cmd)
+      cp = mock.Mock()
+      if cmd[0] == "lipo":
+        cp.returncode, cp.stdout = 0, "x86_64 arm64\n"
+      elif cmd[0] == "nm" and "-n" in cmd:
+        cp.returncode = 0
+        cp.stdout = "0000000000001000 (__TEXT,__text) external __ZN6stanli3fooEv\n"
+      elif cmd[0] == "nm":
+        cp.returncode, cp.stdout = 1, ""
+      elif cmd[0] == "otool":
+        cp.returncode = 0
+        cp.stdout = (
+            "  sectname __text\n   segname __TEXT\n"
+            "      addr 0x0000000000001000\n      size 0x0000000000000020\n"
+        )
+      elif cmd[0] == "c++filt":
+        cp.returncode, cp.stdout = 0, "stanli::foo()\n"
+      else:
+        cp.returncode, cp.stdout = 1, ""
+      return cp
+
+    with mock.patch("binary_size.platform.machine", return_value="arm64"), mock.patch(
+        "binary_size.subprocess.run", side_effect=fake_run
+    ):
+      rows = binary_size.symbol_sizes(pathlib.Path("fat.dylib"))
+    self.assertEqual(rows, [(0x20, "stanli::foo()")])
+    nm_cmd = [c for c in seen_cmds if c[0] == "nm" and "-n" in c][0]
+    ot_cmd = [c for c in seen_cmds if c[0] == "otool"][0]
+    self.assertEqual(nm_cmd[1:3], ["-arch", "arm64"])
+    self.assertEqual(ot_cmd[1:3], ["-arch", "arm64"])
 
 
 class ProbeStructureTests(unittest.TestCase):

@@ -18,6 +18,7 @@ the definition of each bucket. Symbols the rules do not claim land in
 """
 import collections
 import pathlib
+import platform
 import re
 import subprocess
 import sys
@@ -62,27 +63,48 @@ def _demangle_names(names):
     return demangled if len(demangled) == len(names) else list(names)
 
 
+def _select_macho_arch(lib):
+    """Return a single arch flag target for fat Mach-O binaries, or None."""
+    try:
+        lipo = subprocess.run(["lipo", "-archs", str(lib)],
+                              capture_output=True, text=True)
+    except OSError:
+        return None
+    if lipo.returncode != 0:
+        return None
+    archs = lipo.stdout.split()
+    if len(archs) <= 1:
+        return None
+    host = platform.machine()
+    host_alias = {"AMD64": "x86_64", "aarch64": "arm64"}.get(host, host)
+    return host_alias if host_alias in archs else archs[0]
+
+
 def _macho_symbol_sizes(lib):
     """Compute (size, demangled name) for Mach-O __TEXT,__text symbols.
 
     Apple's nm does not emit ELF-style symbol sizes, so infer contiguous
     ranges from sorted unique addresses in `nm -n -m` bounded by the
-    `__TEXT,__text` section size from `otool -l`.
+    `__TEXT,__text` section size from `otool -l`. For universal (fat)
+    binaries, select a single architecture slice for both commands so
+    symbols and bounds never mix slices.
     """
+    arch = _select_macho_arch(lib)
+    arch_args = ["-arch", arch] if arch else []
     try:
-        nm_out = subprocess.run(["nm", "-n", "-m", str(lib)],
+        nm_out = subprocess.run(["nm", *arch_args, "-n", "-m", str(lib)],
                                 capture_output=True, text=True)
-        ot_out = subprocess.run(["otool", "-l", str(lib)],
+        ot_out = subprocess.run(["otool", *arch_args, "-l", str(lib)],
                                 capture_output=True, text=True)
     except OSError:
         return []
     if nm_out.returncode != 0 or ot_out.returncode != 0:
         return []
-    sect_match = _MACHO_TEXT_SECT_RE.search(ot_out.stdout)
-    if not sect_match:
+    sect_matches = _MACHO_TEXT_SECT_RE.findall(ot_out.stdout)
+    if len(sect_matches) != 1:
         return []
-    text_addr = int(sect_match.group(1), 16)
-    text_size = int(sect_match.group(2), 16)
+    text_addr = int(sect_matches[0][0], 16)
+    text_size = int(sect_matches[0][1], 16)
     text_end = text_addr + text_size
     if text_size <= 0:
         return []
