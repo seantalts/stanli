@@ -106,9 +106,8 @@ inline bool is_bound_from(const Module& m, const std::vector<OpId>& def_op,
 inline bool is_bound_from_const(const Module& m,
                                 const std::vector<OpId>& def_op, ValueId v,
                                 double want) {
-  return is_bound_from(m, def_op, v, [&](ValueId x) {
-    return is_const_eq(m, def_op, x, want);
-  });
+  return is_bound_from(
+      m, def_op, v, [&](ValueId x) { return is_const_eq(m, def_op, x, want); });
 }
 
 inline bool is_bound_from_k(const Module& m, const std::vector<OpId>& def_op,
@@ -122,11 +121,11 @@ inline bool is_ranged_lse_call(const Module& m, const std::vector<OpId>& def_op,
                                const Op& op, ValueId vec_out, ValueId k_out,
                                bool allow_bwd) {
   if (op.kind != OpKind::CallKernel || !is_lse_site(m, op.aux)) return false;
-  const bool fwd = op.sub == static_cast<uint16_t>(KernelCall::Forward) ||
-                   op.sub ==
-                       static_cast<uint16_t>(KernelCall::ForwardSaveScratch);
-  const bool bwd = allow_bwd &&
-                   (op.sub == static_cast<uint16_t>(KernelCall::BackwardPop) ||
+  const bool fwd =
+      op.sub == static_cast<uint16_t>(KernelCall::Forward) ||
+      op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch);
+  const bool bwd =
+      allow_bwd && (op.sub == static_cast<uint16_t>(KernelCall::BackwardPop) ||
                     op.sub == static_cast<uint16_t>(KernelCall::BackwardRead));
   if (!((fwd && op.n_in == 3) || (bwd && op.n_in >= 6))) return false;
   return m.in(op, 0).v == vec_out.v &&
