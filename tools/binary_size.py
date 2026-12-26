@@ -38,6 +38,78 @@ RULES = (
 )
 
 
+_MACHO_TEXT_SECT_RE = re.compile(
+    r"sectname\s+__text\s+segname\s+__TEXT\s+addr\s+(0x[0-9a-fA-F]+)\s+size\s+(0x[0-9a-fA-F]+)"
+)
+_MACHO_TEXT_SYM_RE = re.compile(
+    r"^\s*([0-9a-fA-F]+)\s+\(__TEXT,__text\)\s+.*?\s(\S+)\s*$"
+)
+
+
+def _demangle_names(names):
+    """Demangle C++ symbols via c++filt, falling back to raw names on failure."""
+    if not names:
+        return []
+    try:
+        out = subprocess.run(["c++filt"],
+                             input="\n".join(names) + "\n",
+                             capture_output=True, text=True)
+    except OSError:
+        return list(names)
+    if out.returncode != 0:
+        return list(names)
+    demangled = out.stdout.splitlines()
+    return demangled if len(demangled) == len(names) else list(names)
+
+
+def _macho_symbol_sizes(lib):
+    """Compute (size, demangled name) for Mach-O __TEXT,__text symbols.
+
+    Apple's nm does not emit ELF-style symbol sizes, so infer contiguous
+    ranges from sorted unique addresses in `nm -n -m` bounded by the
+    `__TEXT,__text` section size from `otool -l`.
+    """
+    try:
+        nm_out = subprocess.run(["nm", "-n", "-m", str(lib)],
+                                capture_output=True, text=True)
+        ot_out = subprocess.run(["otool", "-l", str(lib)],
+                                capture_output=True, text=True)
+    except OSError:
+        return []
+    if nm_out.returncode != 0 or ot_out.returncode != 0:
+        return []
+    sect_match = _MACHO_TEXT_SECT_RE.search(ot_out.stdout)
+    if not sect_match:
+        return []
+    text_addr = int(sect_match.group(1), 16)
+    text_size = int(sect_match.group(2), 16)
+    text_end = text_addr + text_size
+    if text_size <= 0:
+        return []
+    entries = []
+    seen_addrs = set()
+    for line in nm_out.stdout.splitlines():
+        sym_match = _MACHO_TEXT_SYM_RE.match(line)
+        if not sym_match:
+            continue
+        addr = int(sym_match.group(1), 16)
+        if addr < text_addr or addr >= text_end or addr in seen_addrs:
+            continue
+        seen_addrs.add(addr)
+        entries.append((addr, sym_match.group(2)))
+    if not entries:
+        return []
+    entries.sort(key=lambda pair: pair[0])
+    sizes = []
+    raw_names = []
+    for idx, (addr, sym) in enumerate(entries):
+        nxt = entries[idx + 1][0] if idx + 1 < len(entries) else text_end
+        if nxt > addr:
+            sizes.append(nxt - addr)
+            raw_names.append(sym)
+    return list(zip(sizes, _demangle_names(raw_names)))
+
+
 def symbol_sizes(lib):
     """(size, demangled name) for every sized symbol in the object."""
     out = subprocess.run(["nm", "--print-size", "--demangle", str(lib)],
@@ -57,6 +129,8 @@ def symbol_sizes(lib):
             continue
         if size:
             rows.append((size, parts[3]))
+    if not rows:
+        rows = _macho_symbol_sizes(lib)
     return rows
 
 
