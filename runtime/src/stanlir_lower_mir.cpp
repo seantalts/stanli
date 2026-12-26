@@ -1587,6 +1587,7 @@ class Lowerer {
   // Whether a choice that follows the operand's C++ type takes the var
   // form: autodiff in log_prob, the MIR adlevel in write_array.
   bool var_operand(const mir::Expr& e) const;
+  Val eval_extent_int(const mir::Expr& e);
   long int_of(const mir::Expr& e);
   std::optional<long> eval_concrete_int(
       const mir::Expr& e, bool had_prior_effect, bool* ev_used_rng,
@@ -5918,8 +5919,8 @@ std::optional<long> Lowerer::eval_concrete_int(
   }
 }
 
-long Lowerer::int_of(const mir::Expr& e) {
-  if (e.kind == mir::Expr::LitInt) return e.lit_i;
+Val Lowerer::eval_extent_int(const mir::Expr& e) {
+  if (e.kind == mir::Expr::LitInt) return known_scalar((double)e.lit_i, true);
   const bool had_prior_effect = used_rng_ || has_observable_ir_effect(m_);
   const bool may_fallback =
       e.kind != mir::Expr::Var && (opts.fold_reals || in_prepare_data_ ||
@@ -5938,7 +5939,7 @@ long Lowerer::int_of(const mir::Expr& e) {
     }
   } snap(*this, may_fallback);
   const Val v = expr(e);
-  if (v.known && v.is_int && v.scalar()) return (long)v.kv[0];
+  if (v.known && v.is_int && v.scalar()) return v;
   if (may_fallback) {
     bool ev_used_rng = false;
     std::optional<std::pair<MessageError, std::string>> deferred_err;
@@ -5950,7 +5951,7 @@ long Lowerer::int_of(const mir::Expr& e) {
       if (ev_used_rng) used_rng_ = true;
       if (deferred_err)
         deferred_error(deferred_err->first, deferred_err->second);
-      return *out;
+      return known_scalar((double)*out, true);
     }
     if (fallback_int_ && frames_.size() == 1 &&
         b_.current_region() == m_.functions[fn_].body &&
@@ -5959,10 +5960,16 @@ long Lowerer::int_of(const mir::Expr& e) {
       long out = 0;
       if (literalize_locals(&literal) && fallback_int_(literal, &out)) {
         if (snap.at) restore_snapshot(*snap.at);
-        return out;
+        return known_scalar((double)out, true);
       }
     }
   }
+  return v;
+}
+
+long Lowerer::int_of(const mir::Expr& e) {
+  const Val v = eval_extent_int(e);
+  if (v.known && v.is_int && v.scalar()) return (long)v.kv[0];
   refuse_unknown_int(
       "an extent or index is not an integer known at compile time" + brief(e));
 }
@@ -13666,7 +13673,7 @@ Val Lowerer::call(const mir::Expr& e) {
     for (size_t k = 0; k < e.args.size(); ++k) {
       if (bounded_fill_ctor && !in_prepare_data_ &&
           !should_prefer_unroll(UnrollSite::BoundedDeclare)) {
-        const Val nv = expr(e.args[k]);
+        const Val nv = eval_extent_int(e.args[k]);
         if (!nv.scalar() || !nv.is_int)
           refuse(e.name + ": extent must be an integer");
         if (!nv.known) {
@@ -13971,7 +13978,7 @@ Val Lowerer::call(const mir::Expr& e) {
               a.is_bounded() &&
               (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector);
           for (size_t k = 1; k < e.args.size(); ++k) {
-            const Val v = expr(e.args[k]);
+            const Val v = eval_extent_int(e.args[k]);
             if (!v.scalar() || !v.is_int)
               refuse_unknown_int(
                   "an extent or index is not an integer known at compile "

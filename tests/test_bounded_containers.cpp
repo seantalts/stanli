@@ -1090,13 +1090,32 @@ void test_bounded_rep_and_fill_constructors() {
            {"bounded_rep_neg_zero_k4", 1.0}}) {
     const CompiledModel cm = compile_source(label, neg_zero_src, "{}");
     const Eval ie = eval_interp(*cm.program.program, {fk});
-    const Eval je = eval_jit(*cm.program.program, {fk}, label);
     expect_true(label + " interp == -inf",
                 std::isinf(ie.lp) && std::signbit(ie.lp));
-    expect_true(label + " jit == -inf",
-                std::isinf(je.lp) && std::signbit(je.lp));
+    if (ir::jit_available()) {
+      const Eval je = eval_jit(*cm.program.program, {fk}, label);
+      expect_true(label + " jit == -inf",
+                  std::isinf(je.lp) && std::signbit(je.lp));
+    }
     ++g_cases;
   }
+
+  // (6) Data-only non-folded extent expressions (e.g. to_int(sum(n))) still
+  //     evaluate concretely for rep_vector and ones_vector.
+  const std::string data_ext_src = R"(
+    data { vector[2] n; }
+    parameters { real x; }
+    model {
+      target += sum(rep_vector(x, to_int(sum(n))))
+              + sum(ones_vector(to_int(sum(n))));
+    }
+  )";
+  check_eval("bounded_rep_data_expr_extent", data_ext_src, R"({"n": [1, 2]})",
+             {1.5}, [](const Eval& e) {
+               check_close("bounded_rep_data_expr_extent lp", e.lp, 7.5, 1e-12);
+               check_close("bounded_rep_data_expr_extent dx", e.grad[0], 3.0,
+                           1e-12);
+             });
 }
 
 }  // namespace
