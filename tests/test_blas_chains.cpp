@@ -229,6 +229,10 @@ void check_model(const char* name, const char* code, const std::string& data,
   char err[8192]{};
   stanli_model_opts opts;
   stanli_model_opts_init(&opts);
+  // Isolate Accelerate BLAS threading from auto spare-core ParForTeam workers
+  // (which would otherwise run on hosts with more performance cores than
+  // chains and also trigger Mode::Free's thread-count assertion).
+  opts.threads_per_chain = 1;
   opts.parallel_blas = mode == Mode::Default ? 0 : 1;
   stanli_model* m = stanli_model_new_from_stan(code, nullptr, data.c_str(),
                                                &opts, err, sizeof err);
