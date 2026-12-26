@@ -193,6 +193,40 @@ class ScorecardTests(unittest.TestCase):
       self.assertEqual(ms["n_ok"], 1)
       self.assertEqual(ms["n_fail"], 1)
 
+  def test_parse_pretty_printed_json_summary(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      js = pathlib.Path(tmp) / "summary.json"
+      js.write_text(
+          json.dumps(
+              {
+                  "median_pct": -0.5,
+                  "geomean_pct": -0.4,
+                  "n_ok": 400,
+                  "n_fail": 0,
+                  "n_gt_5pct": 0,
+                  "worst_delta_pct": 2.1,
+              },
+              indent=2,
+          )
+          + "\n",
+          encoding="utf-8",
+      )
+      s = scorecard.parse_abba_summary(js)
+      self.assertEqual(s["n_ok"], 400)
+      self.assertEqual(s["median_pct"], -0.5)
+
+  def test_max_function_loc_handles_digit_separators(self) -> None:
+    src = """
+    int big_fn(int x) {
+      double limit = 500'000.0;
+      double a = x + limit;
+      return (int)a;
+    }
+    """
+    best = scorecard.scan_max_function_in_file(pathlib.Path("f.cpp"), "f.cpp", src)
+    self.assertEqual(best["name"], "big_fn")
+    self.assertEqual(best["loc"], 5)
+
   def test_max_function_loc_ignores_multiline_raw_string_braces(self) -> None:
     src = """
     void has_raw(int x) {
@@ -327,6 +361,13 @@ class CompareScorecardTests(unittest.TestCase):
     res = compare_scorecard.classify(base, cand, heldout=None, require_heldout=False)
     self.assertTrue(res["provisional"])
     self.assertIn("provisional:missing_heldout_evidence", res["reasons"])
+
+  def test_reject_on_nonfinite_arch_metric(self) -> None:
+    base = _make_card(loc_total=1000)
+    cand = _make_card(loc_total=900, text_bytes=900, x64_worst=float("inf"))
+    res = compare_scorecard.classify(base, cand, heldout=_good_heldout())
+    self.assertEqual(res["verdict"], compare_scorecard.REJECT)
+    self.assertIn("x86_64_nonfinite_worst_delta_pct", res["reasons"])
 
   def test_reject_on_gt_5pct_regression(self) -> None:
     base = _make_card()

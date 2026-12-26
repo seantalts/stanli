@@ -248,11 +248,16 @@ def classify(
       hard_fail = True
       reasons.append("missing_performance_evidence")
 
-  # 2. Zero non-alignment regression > +5% invariant.
+  # 2. Zero non-alignment regression > +5% invariant (reject non-finite metrics).
   for arch in ("arm64", "x86_64"):
     p = deltas["performance"][arch]
     if not p:
       continue
+    for metric_key in ("median_pct", "geomean_pct", "worst_delta_pct"):
+      val = p.get(metric_key)
+      if val is not None and not _is_finite_num(val):
+        hard_fail = True
+        reasons.append(f"{arch}_nonfinite_{metric_key}")
     if _is_nonneg_int(p.get("n_gt_5pct")) and p["n_gt_5pct"] > 0:
       hard_fail = True
       reasons.append(f"{arch}_regressions_gt_{max_regression_pct:g}pct:{p['n_gt_5pct']}")

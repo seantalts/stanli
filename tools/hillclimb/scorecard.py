@@ -217,6 +217,9 @@ def iter_source_files(root: pathlib.Path, subdirs: tuple[str, ...]) -> list[path
   return files
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def mask_c_literals_lines(lines: list[str]) -> list[str]:
   """Blank string, char, and C++ raw-string literal bodies across lines."""
   out: list[str] = []
@@ -260,6 +263,12 @@ def mask_c_literals_lines(lines: list[str]) -> list[str]:
               buf.append(" " * (paren + 1 - i))
               i = paren + 1
               continue
+      if ch == "'" and i > 0 and i + 1 < n:
+        if line[i - 1] in _HEX_DIGITS and line[i + 1] in _HEX_DIGITS:
+          # C++14 digit separator (e.g. 500'000.0 or 0xFF'00), not a char literal.
+          buf.append(ch)
+          i += 1
+          continue
       if ch in ('"', "'"):
         in_str = ch
         buf.append(" ")
@@ -553,19 +562,19 @@ def _resolve_arms(
   return a_key, b_key
 
 
-def _is_jsonl_input(path: pathlib.Path, non_empty: list[str]) -> bool:
+def _is_jsonl_input(path: pathlib.Path, raw: str, non_empty: list[str]) -> bool:
   if path.suffix.lower() == ".jsonl":
     return True
-  if len(non_empty) >= 2 and non_empty[0].lstrip().startswith("{"):
-    return True
-  if len(non_empty) == 1 and non_empty[0].lstrip().startswith("{"):
+  # Try parsing the whole document as a single JSON object first so
+  # pretty-printed summaries are never misclassified as JSONL.
+  if raw.startswith("{"):
     try:
-      obj = json.loads(non_empty[0])
-      if isinstance(obj, dict) and ("samples" in obj or "model" in obj):
-        return True
+      obj = json.loads(raw)
+      if isinstance(obj, dict):
+        return "samples" in obj or "model" in obj
     except json.JSONDecodeError:
-      return False
-  return False
+      pass
+  return len(non_empty) >= 2 and non_empty[0].lstrip().startswith("{")
 
 
 def parse_abba_summary(
@@ -583,7 +592,7 @@ def parse_abba_summary(
     raise ValueError(f"base_arm and cand_arm must be distinct (got {base_arm!r})")
 
   # Per-model JSONL emitted by harnesses/ab_bench_corpus.py (results.jsonl).
-  if _is_jsonl_input(path, non_empty):
+  if _is_jsonl_input(path, raw, non_empty):
     deltas: list[float] = []
     n_fail = 0
     for ln in non_empty:
