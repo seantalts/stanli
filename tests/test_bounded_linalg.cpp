@@ -416,8 +416,10 @@ void test_cholesky_and_spd_ops() {
 
 void test_solves_and_products() {
   constexpr int64_t max_n = 4, max_m = 3;
-  for (int64_t k : {0LL, 1LL, 3LL, max_n}) {
-    for (int64_t m : {0LL, 1LL, 2LL, max_m}) {
+  const int64_t ks[] = {0, 1, 3, max_n};
+  const int64_t ms[] = {0, 1, 2, max_m};
+  for (int64_t k : ks) {
+    for (int64_t m : ms) {
       const std::string tag =
           "k=" + std::to_string(k) + ",m=" + std::to_string(m);
       const auto L = make_lower(max_n, k, 0.2);
@@ -530,7 +532,8 @@ void test_solves_and_products() {
   }
 
   // 10. OP_BOUNDED_QUAD_FORM_DIAG
-  for (int64_t k : {0LL, 1LL, 3LL, max_n}) {
+  const int64_t qfd_ks[] = {0, 1, 3, max_n};
+  for (int64_t k : qfd_ks) {
     const std::string tag = "k=" + std::to_string(k);
     const auto M = make_rect(max_n, max_n, k, k, 0.5);
     const auto v = make_vec(max_n, k, 0.8);
@@ -561,9 +564,12 @@ void test_solves_and_products() {
   // 11. OP_BOUNDED_MATMUL
   {
     constexpr int64_t max_r = 3, max_k = 4, max_c = 2;
-    for (int64_t r : {0LL, 2LL, max_r}) {
-      for (int64_t k : {0LL, 2LL, max_k}) {
-        for (int64_t c : {0LL, 1LL, max_c}) {
+    const int64_t rs[] = {0, 2, max_r};
+    const int64_t bks[] = {0, 2, max_k};
+    const int64_t cs[] = {0, 1, max_c};
+    for (int64_t r : rs) {
+      for (int64_t k : bks) {
+        for (int64_t c : cs) {
           const auto A = make_rect(max_r, max_k, r, k, 0.2);
           const auto B = make_rect(max_k, max_c, k, c, 0.7);
           const auto adj_c = make_rect(max_r, max_c, r, c, 1.0);
@@ -595,7 +601,8 @@ void test_solves_and_products() {
 void test_mvn_ops() {
   constexpr int64_t max_n = 4;
   const uint8_t mode = DensityMode::all_active(3, false).byte();
-  for (int64_t k : {0LL, 1LL, 3LL, max_n}) {
+  const int64_t mvn_ks[] = {0, 1, 3, max_n};
+  for (int64_t k : mvn_ks) {
     const std::string tag = "k=" + std::to_string(k);
     const auto y = make_vec(max_n, k, 0.2);
     const auto mu = make_vec(max_n, k, 0.9);
@@ -717,6 +724,73 @@ void test_errors() {
       {true, true, false, false}, max_n * 2, {(int)max_n, 2});
   check_throws("singular L", kp_tri,
                pack({bad_l, make_rect(max_n, 2, 3, 2, 0.2), {3.0}, {2.0}}));
+  // Regression: nonsymmetric upstream adjoint on OP_BOUNDED_INVERSE_SPD at
+  // A = I_2 (E_{0,1} = 1) must symmetrize off-diagonal gradients to -0.5.
+  {
+    constexpr int64_t mn = 3;
+    std::vector<double> id((size_t)(mn * mn), kNaN);
+    at(id, mn, 0, 0) = 1.0;
+    at(id, mn, 1, 0) = 0.0;
+    at(id, mn, 0, 1) = 0.0;
+    at(id, mn, 1, 1) = 1.0;
+    std::vector<double> e01((size_t)(mn * mn), kNaN);
+    at(e01, mn, 0, 0) = 0.0;
+    at(e01, mn, 1, 0) = 0.0;
+    at(e01, mn, 0, 1) = 1.0;
+    at(e01, mn, 1, 1) = 0.0;
+    auto kp = build_kernel_prog(OP_BOUNDED_INVERSE_SPD, {mn * mn, 1},
+                                {true, false}, mn * mn, {(int)mn});
+    auto p = pack({id, {2.0}});
+    auto ri = run_prog(kp, p, e01, false, "binv_sym");
+    check_close("binv sym grad(0,1)", at_c(ri.grad, mn, 0, 1), -0.5, 1e-12);
+    check_close("binv sym grad(1,0)", at_c(ri.grad, mn, 1, 0), -0.5, 1e-12);
+    if (ir::jit_available()) {
+      auto rj = run_prog(kp, p, e01, true, "binv_sym_jit");
+      check_close("binv sym jit grad(0,1)", at_c(rj.grad, mn, 0, 1), -0.5,
+                  1e-12);
+      check_close("binv sym jit grad(1,0)", at_c(rj.grad, mn, 1, 0), -0.5,
+                  1e-12);
+    }
+  }
+
+  // Regression: propto=true with no active inputs drops the quadratic term,
+  // and y = +inf returns -inf instead of throwing.
+  {
+    constexpr int64_t mn = 2;
+    const uint8_t propto_inactive = DensityMode{0, false, true}.byte();
+    const uint8_t non_propto_all = DensityMode::all_active(3, false).byte();
+    std::vector<double> y1{1.0, kNaN}, mu0{0.0, kNaN},
+        m1{1.0, kNaN, kNaN, kNaN};
+    std::vector<double> yinf{std::numeric_limits<double>::infinity(), kNaN};
+    for (uint16_t op :
+         {OP_BOUNDED_MULTI_NORMAL_CHOLESKY, OP_BOUNDED_MULTI_NORMAL}) {
+      auto kp_prop = build_kernel_prog(op, {mn, mn, mn * mn, 1},
+                                       {false, false, false, false}, 1,
+                                       {(int)mn}, propto_inactive);
+      auto ri =
+          run_prog(kp_prop, pack({y1, mu0, m1, {1.0}}), {1.0}, false, "mn_p0");
+      check_close("mvn propto inactive", ri.out[0], 0.0, 1e-14);
+      if (ir::jit_available()) {
+        auto rj = run_prog(kp_prop, pack({y1, mu0, m1, {1.0}}), {1.0}, true,
+                           "mn_p0_jit");
+        check_close("mvn propto inactive jit", rj.out[0], 0.0, 1e-14);
+      }
+
+      auto kp_inf =
+          build_kernel_prog(op, {mn, mn, mn * mn, 1}, {true, true, true, false},
+                            1, {(int)mn}, non_propto_all);
+      auto rinf = run_prog(kp_inf, pack({yinf, mu0, m1, {1.0}}), {1.0}, false,
+                           "mn_inf");
+      expect_true("mvn y=+inf returns -inf",
+                  std::isinf(rinf.out[0]) && rinf.out[0] < 0.0);
+      if (ir::jit_available()) {
+        auto rjinf = run_prog(kp_inf, pack({yinf, mu0, m1, {1.0}}), {1.0}, true,
+                              "mn_inf_jit");
+        expect_true("mvn y=+inf jit returns -inf",
+                    std::isinf(rjinf.out[0]) && rjinf.out[0] < 0.0);
+      }
+    }
+  }
 }
 
 }  // namespace

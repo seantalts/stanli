@@ -266,8 +266,9 @@ void binv_spd_bwd(KernelCtx& ctx) {
   MatD Inv, dInv;
   pack_rect(ctx.out.data, max_n, k, k, Inv);
   pack_rect(ctx.out_adj_vec.data, max_n, k, k, dInv);
-  const MatD dA = -(Inv * dInv * Inv);
-  accum_rect(dA, ctx.in_adj[0].data, max_n);
+  const MatD adj_m = -(Inv.transpose() * dInv * Inv.transpose());
+  // Halve before adding to avoid overflow near double max.
+  accum_rect(0.5 * adj_m + 0.5 * adj_m.transpose(), ctx.in_adj[0].data, max_n);
 }
 
 // 5. OP_BOUNDED_LOG_DET_SPD: in=(A, k), idata={max_n} -> scalar
@@ -346,10 +347,14 @@ void bmn_chol_fwd(KernelCtx& ctx) {
   pack_vec(ctx.in[0].data, k, y);
   pack_vec(ctx.in[1].data, k, mu);
   pack_lower(ctx.in[2].data, max_n, k, L);
-  check_finite_vec(fn, "y", y);
+  stanli::checks::check_not_nan(fn, "y", y);
   check_finite_vec(fn, "mu", mu);
   check_lower_nonsingular(fn, "L", L, true);
   double lp = mode.propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * k;
+  if (mode.propto && (mode.active & 0x7u) == 0u) {
+    ctx.out.data[0] = lp;
+    return;
+  }
   if (!mode.propto || mode.is_active(2)) lp -= L.diagonal().array().log().sum();
   VecD z = y - mu;
   L.triangularView<Eigen::Lower>().solveInPlace(z);
@@ -402,10 +407,14 @@ void bmn_fwd(KernelCtx& ctx) {
   pack_vec(ctx.in[0].data, k, y);
   pack_vec(ctx.in[1].data, k, mu);
   pack_rect(ctx.in[2].data, max_n, k, k, Sigma);
-  check_finite_vec(fn, "y", y);
+  stanli::checks::check_not_nan(fn, "y", y);
   check_finite_vec(fn, "mu", mu);
   const Eigen::LLT<MatD> llt = factor_spd(fn, "Sigma", Sigma);
   double lp = mode.propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * k;
+  if (mode.propto && (mode.active & 0x7u) == 0u) {
+    ctx.out.data[0] = lp;
+    return;
+  }
   if (!mode.propto || mode.is_active(2))
     lp -= llt.matrixL().toDenseMatrix().diagonal().array().log().sum();
   const VecD diff = y - mu;
