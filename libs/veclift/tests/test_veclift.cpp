@@ -5577,6 +5577,44 @@ void test_vgather() {
            "vgather loop-promote post-opt == 15 and writes back 5: " + err);
   }
 
+  // Wasm/cross-target regression 1: wrapped displacement addition
+  // (base = p - 8, idx = 0, disp = +8 must wrap modulo 2^32 to p).
+  check(
+      "vgather wrapped positive disp W=2",
+      [](Builder& b) {
+        Value p = b.add(b.arg(0), b.ci64(-8));
+        Value got = b.vgather(Type::I64V, p, b.splat(b.ci64(0)), 3, 8,
+                              MemTag{1, true, false});
+        st(b, b.extract(got, 0), 0);
+        b.ret();
+      },
+      Type::Void, 2);
+
+  // Wasm regression 2: unused gather must still emit its loads and drop the
+  // vector result (0x1A) rather than returning early and suppressing traps.
+  {
+    Function fn;
+    Sig sig{Type::I64, {Type::I64}, 0b1};
+    Builder b(fn, 2, sig);
+    Value unused = b.vgather(Type::I64V, b.arg(0), b.splat(b.ci64(0)), 3, 0,
+                             MemTag{1, false, false});
+    (void)unused;
+    b.ret(b.ci64(42));
+    WasmOptions opt;
+    opt.optimize = false;
+    WasmModule m;
+    std::string err;
+    expect(compile_wasm({{&fn, "f"}}, opt, m, &err),
+           "vgather wasm unused compile: " + err);
+    bool has_load = false, has_drop = false;
+    for (uint8_t byte : m.bytes) {
+      if (byte == 0x29) has_load = true;
+      if (byte == 0x1A) has_drop = true;
+    }
+    expect(has_load && has_drop,
+           "vgather wasm unused emits i64.load and drop (0x1A)");
+  }
+
   // Negative verifier checks.
   auto bad_verify = [](const char* name, auto build) {
     Function fn;
