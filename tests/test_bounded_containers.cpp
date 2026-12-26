@@ -466,7 +466,8 @@ void test_bounded_linalg_and_mvn() {
       real ldet = log_determinant_spd(Sk);
       real detv = determinant(Sk);
       real lmn_c = multi_normal_cholesky_lpdf(yk | muk, L);
-      real lmn = multi_normal_lpdf(yk | muk, Sk);
+      real lmn = 0.0;
+      if (k > 0) lmn = multi_normal_lpdf(yk | muk, Sk);
       real qf_v = quad_form(Sk, vk);
       matrix[c, c] qf_m = quad_form(Sk, Bkc);
       matrix[k, k] qfd = quad_form_diag(Sk, vk);
@@ -661,6 +662,125 @@ void test_bounded_linalg_and_mvn() {
              });
 }
 
+void test_bounded_r1_regressions() {
+  // 1. Bounded elementwise matrix op with differing row capacities (3 vs 2).
+  const std::string stride_src = R"(
+    parameters { matrix[3, 2] X; matrix[2, 2] Y; real flag; }
+    model {
+      int r = 1;
+      if (flag > 0) r = 2;
+      int c = 1;
+      if (flag > 0) c = 2;
+      matrix[r, c] A = X[1:r, 1:c];
+      matrix[r, c] B = Y[1:r, 1:c];
+      target += sum(A + B);
+    }
+  )";
+  // X (3x2 col-major): col0=[1, 2, 999], col1=[3, 4, 888]
+  // Y (2x2 col-major): col0=[10, 20], col1=[30, 40]
+  // active 2x2 sum = (1+2+3+4) + (10+20+30+40) = 110
+  std::vector<double> ps{1, 2, 999, 3, 4, 888, 10, 20, 30, 40, 1.0};
+  check_eval(
+      "bounded_elem_mixed_stride", stride_src, "{}", ps,
+      [](const Eval& e) {
+        check_close("bounded_elem_mixed_stride lp", e.lp, 110.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 2. Reduction over computed bounded container (e.g. mean(exp(a))).
+  const std::string comp_red_src = R"(
+    parameters { vector[3] v; real flag; }
+    model {
+      int k = 1;
+      if (flag > 0) k = 2;
+      vector[k] a = v[1:k];
+      target += mean(exp(a));
+    }
+  )";
+  std::vector<double> pcr{1.0, 2.0, 10.0, 1.0};
+  const double want_mean = 0.5 * (std::exp(1.0) + std::exp(2.0));
+  check_eval(
+      "bounded_mean_exp", comp_red_src, "{}", pcr,
+      [&](const Eval& e) {
+        check_close("bounded_mean_exp lp", e.lp, want_mean, 1e-12);
+        check_close("bounded_mean_exp grad[0]", e.grad[0], 0.5 * std::exp(1.0),
+                    1e-12);
+        check_close("bounded_mean_exp grad[1]", e.grad[1], 0.5 * std::exp(2.0),
+                    1e-12);
+        check_close("bounded_mean_exp grad[2]", e.grad[2], 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 3. Mixed indexing A[i, :] / A[:, j] / A[i, c1:c2] / A[r1:r2, j] on bounded
+  // matrix (and out-of-range row 3 with 2 active rows and capacity 3).
+  const std::string mix_oob_src = R"(
+    parameters { matrix[3, 2] M; real flag; }
+    model {
+      int r = 1;
+      if (flag > 0) r = 2;
+      matrix[r, 2] A = M[1:r, 1:2];
+      target += sum(A[3, :]);
+    }
+  )";
+  check_throws("bounded_mat_row_oob", mix_oob_src, "{}",
+               {1, 2, 3, 4, 5, 6, 1.0});
+
+  const std::string mix_ok_src = R"(
+    parameters { matrix[3, 2] M; real flag; }
+    model {
+      int r = 1;
+      if (flag > 0) r = 2;
+      matrix[r, 2] A = M[1:r, 1:2];
+      target += sum(A[r, :]) + sum(A[:, 2]) + sum(A[1:r, 1]) + sum(A[1, 1:2]);
+    }
+  )";
+  // r=2, M (3x2 col-major): [[1, 4], [2, 5], [99, 99]]
+  // A[2,:]=[2,5]->7, A[:,2]=[4,5]->9, A[1:2,1]=[1,2]->3, A[1,1:2]=[1,4]->5;
+  // sum=24
+  check_eval(
+      "bounded_mat_mixed_ok", mix_ok_src, "{}", {1, 2, 99, 4, 5, 99, 1.0},
+      [](const Eval& e) {
+        check_close("bounded_mat_mixed_ok lp", e.lp, 24.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 4. OP_BOUNDED_MULTI_NORMAL rejects runtime k = 0 (matching Stan Math).
+  const std::string mn0_src = R"(
+    parameters { vector[3] y; vector[3] mu; matrix[3, 3] A; real fk; }
+    model {
+      int k = 0;
+      if (fk > 0) k = 2;
+      matrix[3, 3] S = A * A' + diag_matrix(rep_vector(1.0, 3));
+      target += multi_normal_lpdf(y[1:k] | mu[1:k], S[1:k, 1:k]);
+    }
+  )";
+  std::vector<double> pmn0(16, 0.1);
+  pmn0[15] = -1.0;  // k = 0
+  check_throws("bounded_mvn_k0_throws", mn0_src, "{}", pmn0);
+
+  // 5. Empty integer min/max reject (matching Stan Math).
+  for (const char* fn : {"min", "max"}) {
+    const std::string int_mm_src = std::string(R"(
+      parameters { real fk; }
+      model {
+        int k = 0;
+        if (fk > 0) k = 2;
+        array[k] int a;
+        for (i in 1:k) a[i] = i * 3;
+        target += )") + fn + "(a); }";
+    check_throws(std::string("bounded_empty_int_") + fn, int_mm_src, "{}",
+                 {-1.0});
+    const double want = std::string(fn) == "min" ? 3.0 : 6.0;
+    check_eval(
+        std::string("bounded_int_") + fn + "_k2", int_mm_src, "{}", {1.0},
+        [&](const Eval& e) {
+          check_close(std::string("bounded_int_") + fn + "_k2 lp", e.lp, want,
+                      1e-12);
+        },
+        /*check_fd=*/false);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -668,6 +788,7 @@ int main() {
   test_bounded_nan_padding_and_ops();
   test_bounded_runtime_errors();
   test_bounded_linalg_and_mvn();
+  test_bounded_r1_regressions();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }

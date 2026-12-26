@@ -659,16 +659,16 @@ void test_mvn_ops() {
           OP_BOUNDED_MULTI_NORMAL, {max_n, max_n, max_n * max_n, 1},
           {true, true, true, false}, 1, {(int)max_n}, mode);
       auto p = pack({y, mu, S, {(double)k}});
-      auto ri = run_prog(kp, p, {1.0}, false, "bmn_" + tag);
-      if (ir::jit_available()) {
-        auto rj = run_prog(kp, p, {1.0}, true, "bmn_jit_" + tag);
-        check_close("bmn jit out " + tag, rj.out[0], ri.out[0], 1e-12);
-        for (size_t i = 0; i < ri.grad.size(); ++i)
-          check_close("bmn jit grad " + tag, rj.grad[i], ri.grad[i], 1e-12);
-      }
       if (k == 0) {
-        check_close("bmn k=0", ri.out[0], 0.0, 1e-14);
+        check_throws("bmn k=0 rejects", kp, p);
       } else {
+        auto ri = run_prog(kp, p, {1.0}, false, "bmn_" + tag);
+        if (ir::jit_available()) {
+          auto rj = run_prog(kp, p, {1.0}, true, "bmn_jit_" + tag);
+          check_close("bmn jit out " + tag, rj.out[0], ri.out[0], 1e-12);
+          for (size_t i = 0; i < ri.grad.size(); ++i)
+            check_close("bmn jit grad " + tag, rj.grad[i], ri.grad[i], 1e-12);
+        }
         const double eps = 1e-6;
         for (int64_t i = 0; i < k; ++i) {
           auto pp = p, pm = p;

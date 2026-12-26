@@ -390,10 +390,7 @@ void bmn_fwd(KernelCtx& ctx) {
   check_idata(fn, ctx, 1);
   const int64_t max_n = ctx.idata[0];
   const int64_t k = checked_dim(fn, "k", ctx.in[3], max_n);
-  if (k == 0) {
-    ctx.out.data[0] = 0.0;
-    return;
-  }
+  stanli::checks::check_positive(fn, "Covariance matrix rows", k);
   const DensityMode mode = DensityMode::of(ctx.variant);
   VecD y, mu;
   MatD Sigma;
