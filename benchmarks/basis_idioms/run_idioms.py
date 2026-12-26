@@ -40,7 +40,13 @@ _CPPJIT_BLOCK_RE = re.compile(
 )
 _OPCODE_RE = re.compile(r"\(OP_(\w+)\)")
 _SECTION_RE = re.compile(r"\b(graph|runtime|interp|fallback|mixed)\b", re.IGNORECASE)
-_BAILOUT_RE = re.compile(r"(bail|fallback|refuse|unsupported|cannot|skip|decline|no_block)", re.IGNORECASE)
+_BAILOUT_RE = re.compile(
+    r"(bail(?:out)?|fallback(?!_ops=0\b)|refuse|unsupported|cannot|decline|no_block)",
+    re.IGNORECASE,
+)
+_FALLBACK_NONZERO_RE = re.compile(r"\bfallback_ops=([1-9]\d*)\b")
+_STATS_PREFIX_RE = re.compile(r"^cppjit(?:-(?:blockcount|native|op))?:")
+_ZERO_FALLBACK_STATS_RE = re.compile(r"\bnative_ops=\d+.*\bfallback_ops=0\b")
 _TIMING_RE = re.compile(
     r"([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)\s*(ns|us|ms|s)\b"
 )
@@ -131,8 +137,9 @@ def parse_execution_summary(program_text):
 
 
 def parse_why_output(stderr_text):
-  """Parse STANLI_CPP_JIT_WHY=1 diagnostics into structured block and bail-out records."""
+  """Parse STANLI_CPP_JIT_WHY=1 diagnostics into structured categories."""
   blocks = []
+  stats_lines = []
   reasons = []
   for raw in stderr_text.splitlines():
     line = raw.strip()
@@ -155,17 +162,31 @@ def parse_why_output(stderr_text):
           "chunk_scatter": int(m.group(12)),
       })
       continue
-    if line.startswith("cppjit") or _BAILOUT_RE.search(line):
+    if _FALLBACK_NONZERO_RE.search(line):
       reasons.append(line)
+    elif _ZERO_FALLBACK_STATS_RE.search(line) or line.startswith(
+        ("cppjit-blockcount:", "cppjit-native:", "cppjit-op:")
+    ):
+      stats_lines.append(line)
+    elif _BAILOUT_RE.search(line):
+      reasons.append(line)
+    elif _STATS_PREFIX_RE.match(line):
+      stats_lines.append(line)
   return {
       "block_count": len(blocks),
+      "fuse_commit_count": sum(b["fuse_commit"] for b in blocks),
+      "fuse_chunk_count": sum(b["fuse_chunk"] for b in blocks),
       "blocks": blocks,
+      "stats_lines": stats_lines,
       "bailout_reasons": reasons,
   }
 
 
 def compare_perturbation_pair(pair, base_rec, pert_rec, slowdown_threshold=1.3):
-  """Compare base vs perturbed results to detect bail-out cliffs."""
+  """Compare base vs perturbed results to detect bail-out cliffs and errors."""
+  base_status = base_rec.get("status", "ok")
+  pert_status = pert_rec.get("status", "ok")
+  pair_ok = base_status == "ok" and pert_status == "ok"
   base_ns = base_rec.get("timing_ns")
   pert_ns = pert_rec.get("timing_ns")
   ratio = (pert_ns / base_ns) if (base_ns and pert_ns and base_ns > 0) else None
@@ -176,16 +197,39 @@ def compare_perturbation_pair(pair, base_rec, pert_rec, slowdown_threshold=1.3):
 
   base_blocks = base_why.get("block_count", 0)
   pert_blocks = pert_why.get("block_count", 0)
+  base_commit = base_why.get(
+      "fuse_commit_count",
+      sum(b.get("fuse_commit", 0) for b in base_why.get("blocks", [])),
+  )
+  pert_commit = pert_why.get(
+      "fuse_commit_count",
+      sum(b.get("fuse_commit", 0) for b in pert_why.get("blocks", [])),
+  )
+  base_chunk = base_why.get(
+      "fuse_chunk_count",
+      sum(b.get("fuse_chunk", 0) for b in base_why.get("blocks", [])),
+  )
+  pert_chunk = pert_why.get(
+      "fuse_chunk_count",
+      sum(b.get("fuse_chunk", 0) for b in pert_why.get("blocks", [])),
+  )
   new_reasons = sorted(set(pert_why.get("bailout_reasons", [])) - set(base_why.get("bailout_reasons", [])))
-  lost_block_fusion = pert_blocks < base_blocks
+  lost_block_fusion = (
+      pert_blocks < base_blocks
+      or pert_commit < base_commit
+      or pert_chunk < base_chunk
+  )
   opcode_changed = base_exec.get("lp_opcodes") != pert_exec.get("lp_opcodes")
   bailout_triggered = bool(new_reasons or lost_block_fusion or opcode_changed)
   slowdown_cliff = ratio is not None and ratio > slowdown_threshold
   base_lp = base_rec.get("lp")
   pert_lp = pert_rec.get("lp")
   lp_diff = abs(pert_lp - base_lp) if (base_lp is not None and pert_lp is not None) else None
-  return {
+  report = {
       "id": pair["id"],
+      "status": "ok" if pair_ok else "failed",
+      "base_status": base_status,
+      "perturbed_status": pert_status,
       "perturbation_type": pair["perturbation_type"],
       "expect_equivalent_lp": pair.get("expect_equivalent_lp", False),
       "base_ns": base_ns,
@@ -196,8 +240,17 @@ def compare_perturbation_pair(pair, base_rec, pert_rec, slowdown_threshold=1.3):
       "lost_block_fusion": lost_block_fusion,
       "opcode_changed": opcode_changed,
       "new_reasons": new_reasons,
-      "proposal_candidate": bool(slowdown_cliff and bailout_triggered),
+      "proposal_candidate": bool(pair_ok and slowdown_cliff and bailout_triggered),
   }
+  if "error" in base_rec:
+    report["base_error"] = base_rec["error"]
+  if "error" in pert_rec:
+    report["perturbed_error"] = pert_rec["error"]
+  if "why_error" in base_rec:
+    report["base_why_error"] = base_rec["why_error"]
+  if "why_error" in pert_rec:
+    report["perturbed_why_error"] = pert_rec["why_error"]
+  return report
 
 
 def _run_cmd(cmd, env=None, timeout=120):
@@ -208,31 +261,55 @@ def _run_cmd(cmd, env=None, timeout=120):
   return subprocess.run(cmd, env=merged, capture_output=True, text=True, timeout=timeout)
 
 
+def _safe_run_cmd(cmd, env=None, timeout=120):
+  """Run a command, converting timeouts and OS launch errors into failed results."""
+  try:
+    return _run_cmd(cmd, env=env, timeout=timeout)
+  except subprocess.TimeoutExpired:
+    return subprocess.CompletedProcess(
+        args=cmd, returncode=-1, stdout="", stderr=f"timeout after {timeout}s"
+    )
+  except OSError as exc:
+    return subprocess.CompletedProcess(
+        args=cmd, returncode=-1, stdout="", stderr=f"launch error: {exc}"
+    )
+
+
 def _run_one(entry_id, stan_path, data_path, tmp_dir, args):
   mir_path = tmp_dir / f"{entry_id}.sexp"
-  comp = _run_cmd([str(args.stanli_compile), "--output", str(mir_path), str(stan_path)], timeout=args.timeout)
+  comp = _safe_run_cmd(
+      [str(args.stanli_compile), "--output", str(mir_path), str(stan_path)],
+      timeout=args.timeout,
+  )
   if comp.returncode != 0:
     return {"id": entry_id, "status": "compile_failed", "error": comp.stderr.strip()[-400:]}
 
   record = {"id": entry_id, "status": "ok", "stan_file": str(stan_path)}
+  if args.compile_only:
+    return record
 
   if not args.skip_manifest and args.manifest_bin:
-    mf = _run_cmd([str(args.manifest_bin), str(mir_path), str(data_path), "--program"], timeout=args.timeout)
+    mf = _safe_run_cmd(
+        [str(args.manifest_bin), str(mir_path), str(data_path), "--program"],
+        timeout=args.timeout,
+    )
     if mf.returncode == 0:
       record["execution"] = parse_execution_summary(mf.stdout)
     else:
       record["execution_error"] = mf.stderr.strip()[-300:]
 
   if not args.skip_why and args.bench_bin:
-    why = _run_cmd(
-        [str(args.bench_bin), str(mir_path), str(data_path), "--points", "1"],
+    why = _safe_run_cmd(
+        [str(args.bench_bin), str(mir_path), str(data_path), "1"],
         env={"STANLI_CPP_JIT_WHY": "1"},
         timeout=args.timeout,
     )
     record["why"] = parse_why_output(why.stderr)
+    if why.returncode != 0:
+      record["why_error"] = why.stderr.strip()[-300:] or f"exit {why.returncode}"
 
-  if args.bench_bin and not args.compile_only:
-    bench = _run_cmd(
+  if args.bench_bin:
+    bench = _safe_run_cmd(
         [
             str(args.bench_bin),
             str(mir_path),
@@ -343,11 +420,16 @@ def main(argv=None):
       pair_reports.append(compare_perturbation_pair(pair, brec, prec))
 
   n_ok = sum(1 for r in results if r["status"] == "ok")
+  n_pairs_ok = sum(1 for p in pair_reports if p["status"] == "ok")
+  n_pairs_failed = len(pair_reports) - n_pairs_ok
   report = {
       "schema_version": manifest["schema_version"],
       "n_models": len(results),
       "n_ok": n_ok,
       "n_failed": len(results) - n_ok,
+      "n_pairs": len(pair_reports),
+      "n_pairs_ok": n_pairs_ok,
+      "n_pairs_failed": n_pairs_failed,
       "models": results,
       "perturbation_pairs": pair_reports,
   }
@@ -357,7 +439,7 @@ def main(argv=None):
     args.json_out.write_text(text + "\n", encoding="utf-8")
   else:
     print(text)
-  return 0 if n_ok == len(results) else 1
+  return 0 if (n_ok == len(results) and n_pairs_failed == 0) else 1
 
 
 if __name__ == "__main__":

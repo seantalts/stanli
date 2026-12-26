@@ -115,13 +115,26 @@ class RunIdiomsTest(unittest.TestCase):
     sample = (
         "cppjit-block: op=12 fuse_commit=1 fuse_chunk=1 targets=2 shadows=0 "
         "hoisted=1 runs=2 iv=3 iv_in_memory=0 chunk_accs=2/8 chunk_scatter=0\n"
+        "cppjit-blockcount: op=12 entries=1 check_fails=0\n"
+        "cppjit-native: 12 #1\n"
+        "cppjit: fn=log_prob native_ops=10 fallback_ops=0\n"
+        "cppjit: fn=helper native_ops=4 fallback_ops=2\n"
         "cppjit: bailout on op=19 unsupported dynamic slice\n"
     )
     parsed = run_idioms.parse_why_output(sample)
     self.assertEqual(parsed["block_count"], 1)
+    self.assertEqual(parsed["fuse_commit_count"], 1)
+    self.assertEqual(parsed["fuse_chunk_count"], 1)
     self.assertEqual(parsed["blocks"][0]["fuse_chunk"], 1)
     self.assertEqual(parsed["blocks"][0]["chunk_accs"], 2)
-    self.assertEqual(parsed["bailout_reasons"], ["cppjit: bailout on op=19 unsupported dynamic slice"])
+    self.assertEqual(len(parsed["stats_lines"]), 3)
+    self.assertEqual(
+        parsed["bailout_reasons"],
+        [
+            "cppjit: fn=helper native_ops=4 fallback_ops=2",
+            "cppjit: bailout on op=19 unsupported dynamic slice",
+        ],
+    )
 
   def test_parse_execution_summary(self):
     program = (
@@ -150,10 +163,38 @@ class RunIdiomsTest(unittest.TestCase):
         "execution": {"lp_opcodes": {"NORMAL_LPDF": 1}},
     }
     rep = run_idioms.compare_perturbation_pair(pair, base, pert)
+    self.assertEqual(rep["status"], "ok")
     self.assertTrue(rep["bailout_triggered"])
     self.assertTrue(rep["lost_block_fusion"])
     self.assertTrue(rep["proposal_candidate"])
     self.assertAlmostEqual(rep["slowdown_ratio"], 1.8)
+
+  def test_compare_perturbation_pair_detects_fusion_flag_loss_and_errors(self):
+    pair = {"id": "p", "perturbation_type": "prior_before_loop", "expect_equivalent_lp": False}
+    base = {
+        "status": "ok",
+        "timing_ns": 100.0,
+        "why": {"block_count": 1, "fuse_commit_count": 1, "fuse_chunk_count": 1, "bailout_reasons": []},
+        "execution": {"lp_opcodes": {"NORMAL_LPDF": 1}},
+    }
+    pert = {
+        "status": "ok",
+        "timing_ns": 150.0,
+        "why": {"block_count": 1, "fuse_commit_count": 1, "fuse_chunk_count": 0, "bailout_reasons": []},
+        "execution": {"lp_opcodes": {"NORMAL_LPDF": 1}},
+    }
+    rep = run_idioms.compare_perturbation_pair(pair, base, pert)
+    self.assertTrue(rep["lost_block_fusion"])
+    self.assertTrue(rep["bailout_triggered"])
+    self.assertTrue(rep["proposal_candidate"])
+
+    failed_pert = {"status": "bench_failed", "error": "boom", "why_error": "exit 2"}
+    frep = run_idioms.compare_perturbation_pair(pair, base, failed_pert)
+    self.assertEqual(frep["status"], "failed")
+    self.assertEqual(frep["perturbed_status"], "bench_failed")
+    self.assertEqual(frep["perturbed_error"], "boom")
+    self.assertEqual(frep["perturbed_why_error"], "exit 2")
+    self.assertFalse(frep["proposal_candidate"])
 
   def test_dry_run_and_family_filter(self):
     buf = io.StringIO()
@@ -187,7 +228,10 @@ class RunIdiomsTest(unittest.TestCase):
     self.assertEqual(parsed["n_params"], 2)
 
   def test_mocked_subprocess_run(self):
+    seen_cmds = []
+
     def fake_run(cmd, env=None, timeout=120):
+      seen_cmds.append((cmd, env))
       class Res:
         def __init__(self, rc=0, stdout="", stderr=""):
           self.returncode = rc
@@ -202,6 +246,8 @@ class RunIdiomsTest(unittest.TestCase):
         return Res(0, stdout="program log_prob\n  %1 = CallKernel.0 (OP_NORMAL_LPDF)\n")
       if exe == "bench_grad":
         if env and env.get("STANLI_CPP_JIT_WHY") == "1":
+          # Must pass positive N=1 (never --points 1 as argv[3]).
+          self.assertEqual(cmd[3], "1")
           return Res(0, stderr="cppjit-block: op=1 fuse_commit=1 fuse_chunk=1 targets=1 shadows=0 hoisted=0 runs=1 iv=0 iv_in_memory=0 chunk_accs=1/8 chunk_scatter=0\n")
         return Res(0, stdout="grad median: 420.5 ns\n")
       return Res(1, stderr="unexpected")
@@ -222,6 +268,58 @@ class RunIdiomsTest(unittest.TestCase):
         self.assertEqual(report["n_ok"], 1)
         self.assertAlmostEqual(report["models"][0]["timing_ns"], 420.5)
         self.assertEqual(report["models"][0]["why"]["block_count"], 1)
+
+    # --compile-only must skip execution_manifest, WHY probe, and bench_grad.
+    seen_cmds.clear()
+    with mock.patch.object(run_idioms, "_run_cmd", side_effect=fake_run):
+      with tempfile.TemporaryDirectory() as td:
+        out_json = pathlib.Path(td) / "compile_only.json"
+        rc = run_idioms.main([
+            "--stanli-compile", "/fake/stanli-compile",
+            "--bench-bin", "/fake/bench_grad",
+            "--manifest-bin", "/fake/execution_manifest",
+            "--models", "rt_loop_density",
+            "--compile-only",
+            "--json", str(out_json),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual([pathlib.Path(c[0]).name for c, _ in seen_cmds], ["stanli-compile"])
+
+  def test_timeout_launch_error_and_perturbation_failure_status(self):
+    import subprocess
+
+    def fake_run(cmd, env=None, timeout=120):
+      exe = pathlib.Path(cmd[0]).name
+      if exe == "stanli-compile":
+        if "pert_prior_before_loop_alt" in cmd[-1]:
+          raise subprocess.TimeoutExpired(cmd=cmd, timeout=timeout)
+        out = cmd[cmd.index("--output") + 1]
+        pathlib.Path(out).write_text("(mir)", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+      raise FileNotFoundError("missing binary")
+
+    with mock.patch.object(run_idioms, "_run_cmd", side_effect=fake_run):
+      with tempfile.TemporaryDirectory() as td:
+        out_json = pathlib.Path(td) / "fail.json"
+        rc = run_idioms.main([
+            "--stanli-compile", "/fake/stanli-compile",
+            "--bench-bin", "/fake/bench_grad",
+            "--manifest-bin", "/fake/execution_manifest",
+            "--models", "rt_loop_density",
+            "--perturbations",
+            "--json", str(out_json),
+        ])
+        self.assertEqual(rc, 1)
+        report = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(report["n_models"], 1)
+        self.assertEqual(report["n_failed"], 1)
+        self.assertEqual(report["n_pairs"], 7)
+        self.assertGreaterEqual(report["n_pairs_failed"], 1)
+        self.assertIn("launch error", report["models"][0]["error"])
+        p0 = next(p for p in report["perturbation_pairs"] if p["id"] == "prior_before_loop")
+        self.assertEqual(p0["status"], "failed")
+        self.assertEqual(p0["perturbed_status"], "compile_failed")
+        self.assertIn("timeout", p0["perturbed_error"])
 
 
 if __name__ == "__main__":
