@@ -2222,6 +2222,27 @@ void test_rolled_loop_slice_fast_paths() {
                   }
                   check_close("var_slice_unroll lp", e.lp, lp, 1e-12);
                 });
+
+  // (3) Potential int32 wraparound in a fixed-width affine slice (i + 1 wraps
+  //     below i at INT32_MAX, yielding an empty slice -> 0.0) must NOT take
+  //     the static select() shortcut that assumes 2 elements.
+  const std::string wrap_src = R"(
+    parameters { vector[2] v; real x; }
+    model {
+      int i = x > -100 ? 2147483647 : 1;
+      target += sum(v[i : i + 1]);
+    }
+  )";
+  check_u3_eval("affine_slice_wraparound_empty", wrap_src, "{}",
+                {1.5, -2.5, 0.0}, [](const Eval& e) {
+                  check_close("affine_slice_wraparound_empty lp", e.lp, 0.0,
+                              1e-12);
+                });
+  check_u3_eval("affine_slice_wraparound_nonempty", wrap_src, "{}",
+                {1.5, -2.5, -200.0}, [](const Eval& e) {
+                  check_close("affine_slice_wraparound_nonempty lp", e.lp, -1.0,
+                              1e-12);
+                });
   ++g_cells_run;
 }
 

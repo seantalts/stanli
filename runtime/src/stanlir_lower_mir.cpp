@@ -1434,6 +1434,9 @@ class Lowerer {
   };
   bool affine_int(const mir::Expr& e, Affine* out);
   bool affine_int_pure(const mir::Expr& e, Affine* out);
+  bool int32_range_pure(const mir::Expr& e, int64_t* lo_out, int64_t* hi_out);
+  bool is_fixed_width_affine_bounds_pure(const mir::Expr& lo_e,
+                                         const mir::Expr& hi_e, int64_t len);
   bool is_fixed_width_affine_slice_pure(const mir::Expr& slice_e);
 
   // Index resolution: a flat 0-based offset per selected cell, and the view
@@ -5571,6 +5574,93 @@ bool Lowerer::affine_int_pure(const mir::Expr& e, Affine* out) {
   return false;
 }
 
+bool Lowerer::int32_range_pure(const mir::Expr& e, int64_t* lo_out,
+                               int64_t* hi_out) {
+  constexpr int64_t kI32Min = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kI32Max = std::numeric_limits<int32_t>::max();
+  auto in_i32 = [&](int64_t v) { return v >= kI32Min && v <= kI32Max; };
+  if (e.unsized.leaf != mir::UnsizedLeaf::Int || e.unsized.depth != 0)
+    return false;
+  switch (e.kind) {
+    case mir::Expr::LitInt:
+      if (!in_i32(e.lit_i)) return false;
+      *lo_out = *hi_out = e.lit_i;
+      return true;
+    case mir::Expr::Var: {
+      const Binding* b = lookup(e.name);
+      if (!b || !b->val.is_int || !b->val.scalar()) return false;
+      if (b->val.known) {
+        const double kv = b->val.kv[0];
+        if (!std::isfinite(kv) || kv < (double)kI32Min || kv > (double)kI32Max)
+          return false;
+        *lo_out = *hi_out = (int64_t)kv;
+        return true;
+      }
+      if (!b->val.has_int_range()) return false;
+      const int64_t lo = b->val.int_lo(), hi = b->val.int_hi();
+      if (!in_i32(lo) || !in_i32(hi) || lo > hi) return false;
+      *lo_out = lo;
+      *hi_out = hi;
+      return true;
+    }
+    case mir::Expr::FunApp:
+      break;
+    default:
+      return false;
+  }
+  if (e.fn_lib != mir::Expr::Lib::StanLib) return false;
+  if ((e.name == "PMinus__" || e.name == "PPlus__") && e.args.size() == 1) {
+    int64_t lo = 0, hi = 0;
+    if (!int32_range_pure(e.args[0], &lo, &hi)) return false;
+    const int64_t rlo = e.name == "PMinus__" ? -hi : lo;
+    const int64_t rhi = e.name == "PMinus__" ? -lo : hi;
+    if (!in_i32(rlo) || !in_i32(rhi)) return false;
+    *lo_out = rlo;
+    *hi_out = rhi;
+    return true;
+  }
+  if (e.args.size() != 2) return false;
+  int64_t alo = 0, ahi = 0, blo = 0, bhi = 0;
+  if (!int32_range_pure(e.args[0], &alo, &ahi) ||
+      !int32_range_pure(e.args[1], &blo, &bhi))
+    return false;
+  int64_t rlo = 0, rhi = 0;
+  if (e.name == "Plus__") {
+    rlo = alo + blo;
+    rhi = ahi + bhi;
+  } else if (e.name == "Minus__") {
+    rlo = alo - bhi;
+    rhi = ahi - blo;
+  } else if (e.name == "Times__") {
+    const int64_t p0 = alo * blo, p1 = alo * bhi, p2 = ahi * blo,
+                  p3 = ahi * bhi;
+    rlo = std::min({p0, p1, p2, p3});
+    rhi = std::max({p0, p1, p2, p3});
+  } else {
+    return false;
+  }
+  if (!in_i32(rlo) || !in_i32(rhi)) return false;
+  *lo_out = rlo;
+  *hi_out = rhi;
+  return true;
+}
+
+bool Lowerer::is_fixed_width_affine_bounds_pure(const mir::Expr& lo_e,
+                                                const mir::Expr& hi_e,
+                                                int64_t len) {
+  int64_t dummy_lo = 0, dummy_hi = 0;
+  if (!int32_range_pure(lo_e, &dummy_lo, &dummy_hi) ||
+      !int32_range_pure(hi_e, &dummy_lo, &dummy_hi))
+    return false;
+  Affine a, z;
+  if (!affine_int_pure(lo_e, &a) || !affine_int_pure(hi_e, &z) ||
+      a.terms != z.terms)
+    return false;
+  if (z.c < a.c) return true;
+  const uint64_t span = (uint64_t)z.c - (uint64_t)a.c;
+  return len > 0 && span < (uint64_t)len;
+}
+
 bool Lowerer::is_fixed_width_affine_slice_pure(const mir::Expr& slice_e) {
   if (slice_e.kind != mir::Expr::Indexed || slice_e.args.size() != 2 ||
       slice_e.args[1].kind != mir::Expr::IndexBetween ||
@@ -5584,13 +5674,8 @@ bool Lowerer::is_fixed_width_affine_slice_pure(const mir::Expr& slice_e) {
                      v.kind == ViewKind::RowVector ||
                      (v.kind == ViewKind::Array && v.array_depth() == 1);
   if (!is_1d) return false;
-  Affine a, z;
-  if (!affine_int_pure(slice_e.args[1].args[0], &a) ||
-      !affine_int_pure(slice_e.args[1].args[1], &z) || a.terms != z.terms)
-    return false;
-  if (z.c < a.c) return true;
-  const uint64_t span = (uint64_t)z.c - (uint64_t)a.c;
-  return v.len > 0 && span < (uint64_t)v.len;
+  return is_fixed_width_affine_bounds_pure(slice_e.args[1].args[0],
+                                           slice_e.args[1].args[1], v.len);
 }
 
 std::optional<long> Lowerer::eval_concrete_int(
@@ -10596,11 +10681,8 @@ std::optional<Val> Lowerer::try_bounded_indexed(
       idx[0].args.size() == 2) {
     if (!base.is_bounded()) {
       if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
-      Affine a, z;
-      if (affine_int_pure(idx[0].args[0], &a) &&
-          affine_int_pure(idx[0].args[1], &z) && a.terms == z.terms &&
-          (z.c < a.c || (base.len > 0 &&
-                         (uint64_t)z.c - (uint64_t)a.c < (uint64_t)base.len)))
+      if (is_fixed_width_affine_bounds_pure(idx[0].args[0], idx[0].args[1],
+                                            base.len))
         return std::nullopt;
     }
     long l = 0, h = 0;
