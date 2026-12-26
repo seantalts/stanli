@@ -265,10 +265,11 @@ void dae_fwd(KernelCtx& ctx) {
   const DaeSpec& spec = *static_cast<const DaeSpec*>(ctx.udata);
   const int64_t S = ctx.in[0].len;
   const int64_t P = ctx.in[2].len;
-  if (ctx.n_in == 4 &&
-      (ctx.in[3].len != 3 || (!values_only(ctx) && solver_activity(ctx).any())))
-    throw std::invalid_argument(
-        "runtime DAE controls require a value-only solve");
+  const bool runtime_times = ctx.n_in >= 5;
+  const bool has_controls = ctx.n_in == 4 || ctx.n_in == 6;
+  const double* controls = has_controls ? ctx.in[ctx.n_in - 1].data : nullptr;
+  if (controls && ctx.in[ctx.n_in - 1].len != 3)
+    throw std::invalid_argument("DAE control count mismatch");
   if (ctx.in[1].len != S)
     throw std::invalid_argument(
         "dae: initial state and derivative differ in size");
@@ -276,19 +277,23 @@ void dae_fwd(KernelCtx& ctx) {
       values_only(ctx)
           ? 0
           : static_cast<uint8_t>(solver_activity(ctx).byte() & 0x7u);
-  const double* controls = ctx.n_in == 4 ? ctx.in[3].data : nullptr;
+  const double t0 = runtime_times ? ctx.in[3].data[0] : spec.t0;
+  std::vector<double> ts_buf;
+  if (runtime_times)
+    ts_buf.assign(ctx.in[4].data, ctx.in[4].data + ctx.in[4].len);
+  const std::vector<double>& ts = runtime_times ? ts_buf : spec.ts;
   const double rtol = controls ? controls[0] : spec.rtol;
   const double atol = controls ? controls[1] : spec.atol;
   const int64_t max_steps =
       controls ? static_cast<int64_t>(controls[2]) : spec.max_steps;
-  check_dae_arguments(ctx.in[0].data, ctx.in[1].data, S, spec.t0, spec.ts, rtol,
-                      atol, max_steps, ctx.in[2].data, P, spec.x_r);
+  check_dae_arguments(ctx.in[0].data, ctx.in[1].data, S, t0, ts, rtol, atol,
+                      max_steps, ctx.in[2].data, P, spec.x_r);
   if (!spec.prog) missing_callback_program("DAE residual");
   const ir::CallbackLayout& L = spec.prog->callback;
   if (L.n_y != S || L.n_yp != S || L.n_theta > P ||
       L.n_xr != (int64_t)spec.x_r.size() || spec.prog->n_outputs() != S)
     throw std::logic_error("DAE residual program and call disagree");
-  if (ctx.out.len != (int64_t)spec.ts.size() * S)
+  if (ctx.out.len != (int64_t)ts.size() * S)
     throw std::runtime_error("OP_DAE output shape does not match solve times");
 
   CallbackRunner local_runner;
@@ -302,8 +307,8 @@ void dae_fwd(KernelCtx& ctx) {
   if (mask != 0) std::fill(ctx.scratch, ctx.scratch + ctx.out.len * W, 0.0);
   DaeSolve solve(spec, runner, ctx.in[2].data, S, yy_lanes, yp_lanes,
                  theta_lanes, P);
-  solve.run(ctx.in[0].data, ctx.in[1].data, spec.t0, spec.ts, rtol, atol,
-            max_steps, ctx.out.data, ctx.scratch, W);
+  solve.run(ctx.in[0].data, ctx.in[1].data, t0, ts, rtol, atol, max_steps,
+            ctx.out.data, ctx.scratch, W);
 }
 
 void dae_bwd(KernelCtx& ctx) {

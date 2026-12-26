@@ -10883,6 +10883,556 @@ int main() {
       expect_eq("StanLIR folded + runtime abs(INT_MIN) grad", grad, 1.0);
     }
   }
+
+  // Container and tuple-with-container returned from inside a while or
+  // runtime-bound for loop (value + AD vs FD on interp and JIT, plus
+  // mismatched-shape rejection).
+  {
+    namespace pw = stanli::portable_writer;
+    const mir::UnsizedView kReal{0, mir::UnsizedLeaf::Real};
+    const mir::UnsizedView kInt{0, mir::UnsizedLeaf::Int};
+    const mir::UnsizedView kVector{0, mir::UnsizedLeaf::Vector};
+    auto mk_decl = [](const std::string& id, const std::string& base,
+                      std::vector<int> dims = {}, bool data_only = false) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Decl;
+      s.decl_id = id;
+      s.decl_type.base = base;
+      for (int d : dims) s.decl_type.dims.push_back(pw::lit_int(d));
+      s.decl_data_only = data_only;
+      return s;
+    };
+    auto mk_param = [](const std::string& id) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Decl;
+      s.decl_id = id;
+      s.decl_type.base = "SReal";
+      s.decl_data_only = false;
+      s.has_init = true;
+      s.read_transform = mir::Transform{mir::Transform::Identity, {}};
+      return s;
+    };
+    auto mk_assign = [](const std::string& lhs, mir::Expr rhs) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Assignment;
+      s.lhs = lhs;
+      s.rhs = std::move(rhs);
+      return s;
+    };
+    auto mk_ret = [](mir::Expr val) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Return;
+      s.has_init = true;
+      s.rhs = std::move(val);
+      return s;
+    };
+    auto mk_tret = [](std::vector<mir::Expr> vals) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Return;
+      s.fn_args = std::move(vals);
+      return s;
+    };
+    auto mk_target = [](mir::Expr e) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::TargetPE;
+      s.target = std::move(e);
+      return s;
+    };
+    auto mk_block = [](std::vector<mir::Stmt> body) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Block;
+      s.body = std::move(body);
+      return s;
+    };
+    auto mk_if = [&](mir::Expr cond, std::vector<mir::Stmt> body) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::IfElse;
+      s.cond = std::move(cond);
+      s.body = {mk_block(std::move(body))};
+      return s;
+    };
+    auto mk_while = [&](mir::Expr cond, std::vector<mir::Stmt> body) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::While;
+      s.cond = std::move(cond);
+      s.body = {mk_block(std::move(body))};
+      return s;
+    };
+    auto mk_for = [&](const std::string& lv, mir::Expr lo, mir::Expr hi,
+                      std::vector<mir::Stmt> body) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::For;
+      s.loopvar = lv;
+      s.lower = std::move(lo);
+      s.upper = std::move(hi);
+      s.body = {mk_block(std::move(body))};
+      return s;
+    };
+    auto mk_user_call = [](const std::string& name, std::vector<mir::Expr> args,
+                           mir::UnsizedView view) {
+      mir::Expr e;
+      e.kind = mir::Expr::FunApp;
+      e.fn_lib = mir::Expr::Lib::UserDefined;
+      e.name = name;
+      e.args = std::move(args);
+      e.unsized = view;
+      e.data_only = false;
+      return e;
+    };
+    auto run_lp_grad = [&](const mir::Program& prog, const DataMap& data,
+                           const std::vector<double>& x, double want_lp,
+                           const std::vector<double>& want_g,
+                           const std::string& label) {
+      for (int jit = 0; jit < 2; ++jit) {
+        if (jit && !ir::jit_available()) continue;
+        if (jit) {
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_setenv("STANLI_JIT_FORCE", "1");
+          test_setenv("STANLI_JIT_SYNC", "1");
+        } else {
+          test_setenv("STANLI_DISABLE_JIT", "1");
+          test_unsetenv("STANLI_JIT_FORCE");
+          test_unsetenv("STANLI_JIT_SYNC");
+        }
+        const CompiledModel cm = compile_model(pw::write_portable(prog), data);
+        Executor ex(cm.program);
+        for (size_t i = 0; i < x.size(); ++i) ex.params_data()[i] = x[i];
+        std::vector<double> g(x.size(), 0.0);
+        const double lp = ex.gradient(g.data());
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_unsetenv("STANLI_JIT_FORCE");
+        test_unsetenv("STANLI_JIT_SYNC");
+        const std::string tag = label + (jit ? " jit" : " interp");
+        expect_eq(tag + " lp", lp, want_lp);
+        for (size_t i = 0; i < x.size(); ++i)
+          expect_eq(tag + " grad[" + std::to_string(i) + "]", g[i], want_g[i]);
+      }
+    };
+    auto check_compile_error =
+        [&](const mir::Program& prog, const DataMap& data,
+            const std::string& needle, const std::string& label) {
+          try {
+            (void)compile_model(pw::write_portable(prog), data);
+            check(false, label + " should have failed");
+          } catch (const std::exception& e) {
+            check(std::string(e.what()).find(needle) != std::string::npos,
+                  label + " error: " + e.what());
+          }
+        };
+
+    // 1. vector returned from inside a runtime while loop (both early exit
+    //    and 0-trip fallback, plus AD gradient).
+    {
+      mir::FunDef f;
+      f.name = "while_vec";
+      f.arg_names = {"x", "n"};
+      f.arg_views = {kReal, kInt};
+      f.arg_data_only = {false, true};
+      f.results = {kVector};
+      mir::Expr k_var = pw::var("k", kInt);
+      k_var.data_only = true;
+      mir::Expr x_var = pw::var("x", kReal);
+      x_var.data_only = false;
+      mir::Expr n_var = pw::var("n", kInt);
+      n_var.data_only = true;
+      mir::Expr v_hit = pw::call(
+          "rep_vector", kVector,
+          {pw::call("Times__", kReal, {x_var, x_var}), pw::lit_int(2)});
+      v_hit.data_only = false;
+      mir::Expr v_miss =
+          pw::call("rep_vector", kVector, {x_var, pw::lit_int(2)});
+      v_miss.data_only = false;
+      mir::Expr cond_hit =
+          pw::call("Greater__", kInt, {x_var, pw::lit_real(0.0)});
+      cond_hit.data_only = false;
+      f.body = {mk_decl("k", "SInt", {}, true), mk_assign("k", pw::lit_int(0)),
+                mk_while(pw::call("Less__", kInt, {k_var, n_var}),
+                         {mk_assign("k", pw::call("Plus__", kInt,
+                                                  {k_var, pw::lit_int(1)})),
+                          mk_if(cond_hit, {mk_ret(v_hit)})}),
+                mk_ret(v_miss)};
+
+      mir::Program prog;
+      prog.fun_defs = {f};
+      mir::SizedType int_st;
+      int_st.base = "SInt";
+      prog.input_vars = {{"N", int_st}};
+      mir::Expr theta_e = pw::var("theta", kReal);
+      theta_e.data_only = false;
+      mir::Expr n_in = pw::var("N", kInt);
+      n_in.data_only = true;
+      prog.log_prob = {
+          mk_param("theta"),
+          mk_target(
+              pw::call("sum", kReal,
+                       {mk_user_call("while_vec", {theta_e, n_in}, kVector)}))};
+      DataMap d;
+      d.set_int("N", 3);
+      // theta = 2.0 > 0 -> returns [4, 4]', sum = 8, grad = 4*1 = 8
+      run_lp_grad(prog, d, {2.0}, 8.0, {8.0}, "while_vec hit");
+      // theta = -2.0 <= 0 -> falls through to [x, x]', sum = -4, grad = 2
+      run_lp_grad(prog, d, {-2.0}, -4.0, {2.0}, "while_vec fallback");
+      // 0-trip while loop (N = 0) -> falls through to [x, x]'
+      DataMap d0;
+      d0.set_int("N", 0);
+      run_lp_grad(prog, d0, {2.0}, 4.0, {2.0}, "while_vec 0-trip");
+    }
+
+    // 2. vector returned from inside a runtime-bound for loop (upper bound
+    //    depends on parameter cast/floor? Use runtime int local from if).
+    {
+      mir::FunDef f;
+      f.name = "for_vec";
+      f.arg_names = {"x"};
+      f.arg_views = {kReal};
+      f.arg_data_only = {false};
+      f.results = {kVector};
+      mir::Expr x_var = pw::var("x", kReal);
+      x_var.data_only = false;
+      mir::Expr n_var = pw::var("n", kInt);
+      n_var.data_only = true;
+      mir::Expr v_hit = pw::call(
+          "rep_vector", kVector,
+          {pw::call("Times__", kReal, {x_var, x_var}), pw::lit_int(2)});
+      v_hit.data_only = false;
+      mir::Expr v_miss =
+          pw::call("rep_vector", kVector, {x_var, pw::lit_int(2)});
+      v_miss.data_only = false;
+      mir::Expr c_pos = pw::call("Greater__", kInt, {x_var, pw::lit_real(0.0)});
+      c_pos.data_only = false;
+      mir::Expr c_big = pw::call("Greater__", kInt, {x_var, pw::lit_real(1.0)});
+      c_big.data_only = false;
+      f.body = {
+          mk_decl("n", "SInt", {}, true), mk_assign("n", pw::lit_int(1)),
+          mk_if(c_big, {mk_assign("n", pw::lit_int(3))}),
+          mk_for("i", pw::lit_int(1), n_var, {mk_if(c_pos, {mk_ret(v_hit)})}),
+          mk_ret(v_miss)};
+
+      mir::Program prog;
+      prog.fun_defs = {f};
+      mir::Expr theta_e = pw::var("theta", kReal);
+      theta_e.data_only = false;
+      prog.log_prob = {
+          mk_param("theta"),
+          mk_target(pw::call("sum", kReal,
+                             {mk_user_call("for_vec", {theta_e}, kVector)}))};
+      run_lp_grad(prog, DataMap{}, {2.5}, 12.5, {10.0},
+                  "runtime-bound for_vec hit");
+      run_lp_grad(prog, DataMap{}, {-1.5}, -3.0, {2.0},
+                  "runtime-bound for_vec miss");
+    }
+
+    // 3. tuple(real, vector) returned from inside a while loop.
+    {
+      mir::FunDef f;
+      f.name = "while_tup";
+      f.arg_names = {"x"};
+      f.arg_views = {kReal};
+      f.arg_data_only = {false};
+      f.results = {kReal, kVector};
+      mir::Expr x_var = pw::var("x", kReal);
+      x_var.data_only = false;
+      mir::Expr k_var = pw::var("k", kInt);
+      k_var.data_only = true;
+      mir::Expr hit_vec =
+          pw::call("rep_vector", kVector, {x_var, pw::lit_int(2)});
+      hit_vec.data_only = false;
+      mir::Expr miss_vec =
+          pw::call("rep_vector", kVector, {pw::lit_real(1.0), pw::lit_int(2)});
+      miss_vec.data_only = false;
+      mir::Expr c_pos = pw::call("Greater__", kInt, {x_var, pw::lit_real(0.0)});
+      c_pos.data_only = false;
+      f.body = {
+          mk_decl("k", "SInt", {}, true), mk_assign("k", pw::lit_int(0)),
+          mk_while(pw::call("Less__", kInt, {k_var, pw::lit_int(2)}),
+                   {mk_assign(
+                        "k", pw::call("Plus__", kInt, {k_var, pw::lit_int(1)})),
+                    mk_if(c_pos,
+                          {mk_tret({pw::call("Times__", kReal, {x_var, x_var}),
+                                    hit_vec})})}),
+          mk_tret({x_var, miss_vec})};
+
+      mir::Program prog;
+      prog.fun_defs = {f};
+      mir::Expr theta_e = pw::var("theta", kReal);
+      theta_e.data_only = false;
+      mir::Stmt ma;
+      ma.kind = mir::Stmt::MultiAssign;
+      ma.fn_args = {pw::var("s", kReal), pw::var("v", kVector)};
+      ma.rhs = mk_user_call("while_tup", {theta_e}, {});
+      prog.log_prob = {mk_param("theta"), mk_decl("s", "SReal"),
+                       mk_decl("v", "SVector", {2}), ma,
+                       mk_target(pw::call(
+                           "Plus__", kReal,
+                           {pw::var("s", kReal),
+                            pw::call("sum", kReal, {pw::var("v", kVector)})}))};
+      // x = 3 -> (9, [3, 3]'), sum = 15, grad = 6 + 2 = 8
+      run_lp_grad(prog, DataMap{}, {3.0}, 15.0, {8.0}, "while_tup hit");
+      // x = -3 -> (-3, [1, 1]'), sum = -1, grad = 1
+      run_lp_grad(prog, DataMap{}, {-3.0}, -1.0, {1.0}, "while_tup miss");
+    }
+
+    // 4. Mismatched shapes (vector[2] in while loop, vector[3] after loop)
+    //    must still be rejected.
+    {
+      mir::FunDef f;
+      f.name = "while_mismatch";
+      f.arg_names = {"x"};
+      f.arg_views = {kReal};
+      f.arg_data_only = {false};
+      f.results = {kVector};
+      mir::Expr x_var = pw::var("x", kReal);
+      x_var.data_only = false;
+      mir::Expr k_var = pw::var("k", kInt);
+      k_var.data_only = true;
+      mir::Expr c_pos = pw::call("Greater__", kInt, {x_var, pw::lit_real(0.0)});
+      c_pos.data_only = false;
+      f.body = {
+          mk_decl("k", "SInt", {}, true), mk_assign("k", pw::lit_int(0)),
+          mk_while(pw::call("Less__", kInt, {k_var, pw::lit_int(2)}),
+                   {mk_assign(
+                        "k", pw::call("Plus__", kInt, {k_var, pw::lit_int(1)})),
+                    mk_if(c_pos, {mk_ret(pw::call("rep_vector", kVector,
+                                                  {x_var, pw::lit_int(2)}))})}),
+          mk_ret(pw::call("rep_vector", kVector, {x_var, pw::lit_int(3)}))};
+      mir::Program prog;
+      prog.fun_defs = {f};
+      mir::Expr theta_e = pw::var("theta", kReal);
+      theta_e.data_only = false;
+      prog.log_prob = {mk_param("theta"),
+                       mk_target(pw::call("sum", kReal,
+                                          {mk_user_call("while_mismatch",
+                                                        {theta_e}, kVector)}))};
+      check_compile_error(prog, DataMap{},
+                          "function returns values of different types",
+                          "while_mismatch rejected");
+    }
+
+    // 5. Partially-infinite vector bounds in lb_free, ub_free, lub_free
+    //    (both known and runtime-unknown bounds), plus domain rejection on
+    //    finite lanes and identity on infinite lanes.
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    auto mk_vec_param = [](const std::string& id, int n) {
+      mir::Stmt s;
+      s.kind = mir::Stmt::Decl;
+      s.decl_id = id;
+      s.decl_type.base = "SVector";
+      s.decl_type.dims = {pw::lit_int(n)};
+      s.decl_data_only = false;
+      s.has_init = true;
+      s.read_dims = {pw::lit_int(n)};
+      s.read_transform = mir::Transform{mir::Transform::Identity, {}};
+      return s;
+    };
+    auto mk_vec_data = [](const std::string& id, int n) {
+      mir::SizedType st;
+      st.base = "SVector";
+      st.dims = {pw::lit_int(n)};
+      return std::make_pair(id, st);
+    };
+    {
+      // Known lb = [-inf, 0.0]: lane 0 is identity, lane 1 is log(y - 0)
+      mir::Program prog;
+      prog.input_vars = {mk_vec_data("lb", 2)};
+      mir::Expr y = pw::var("y", kVector);
+      y.data_only = false;
+      mir::Expr lb = pw::var("lb", kVector);
+      lb.data_only = true;
+      prog.log_prob = {mk_vec_param("y", 2),
+                       mk_target(pw::call("sum", kReal,
+                                          {pw::call("lower_bound_unconstrain",
+                                                    kVector, {y, lb})}))};
+      DataMap d;
+      d.set_real_array("lb", {-kInf, 0.0});
+      // y = [-1000.0, 2.0]: lp = -1000 + log(2), grad = [1.0, 0.5]
+      run_lp_grad(prog, d, {-1000.0, 2.0}, -1000.0 + std::log(2.0), {1.0, 0.5},
+                  "lb_free partial inf");
+      // Finite lane below bound must reject.
+      const CompiledModel cm = compile_model(pw::write_portable(prog), d);
+      Executor ex(cm.program);
+      std::vector<double> g(2, 0.0);
+      ex.params_data()[0] = -1000.0;
+      ex.params_data()[1] = -1.0;
+      bool threw = false;
+      try {
+        (void)ex.gradient(g.data());
+      } catch (const std::exception&) {
+        threw = true;
+      }
+      check(threw, "lb_free partial inf rejects finite lane violation");
+    }
+    {
+      // Known ub = [1.0, +inf]: lane 0 is log(1 - y), lane 1 is identity
+      mir::Program prog;
+      prog.input_vars = {mk_vec_data("ub", 2)};
+      mir::Expr y = pw::var("y", kVector);
+      y.data_only = false;
+      mir::Expr ub = pw::var("ub", kVector);
+      ub.data_only = true;
+      prog.log_prob = {mk_vec_param("y", 2),
+                       mk_target(pw::call("sum", kReal,
+                                          {pw::call("upper_bound_unconstrain",
+                                                    kVector, {y, ub})}))};
+      DataMap d;
+      d.set_real_array("ub", {1.0, kInf});
+      // y = [-1.0, 1000.0]: lp = log(2) + 1000, grad = [-0.5, 1.0]
+      run_lp_grad(prog, d, {-1.0, 1000.0}, std::log(2.0) + 1000.0, {-0.5, 1.0},
+                  "ub_free partial inf");
+    }
+    {
+      // Known lub with all 4 combinations:
+      //   0: (-inf, 1.0]  -> log(1 - y),        dy = -1/(1-y)
+      //   1: [0.0, +inf)  -> log(y - 0),        dy =  1/y
+      //   2: [-1.0, 2.0]  -> logit((y+1)/3),    dy = 3/((y+1)*(2-y))
+      //   3: (-inf, +inf) -> y,                 dy = 1
+      mir::Program prog;
+      prog.input_vars = {mk_vec_data("lb", 4), mk_vec_data("ub", 4)};
+      mir::Expr y = pw::var("y", kVector);
+      y.data_only = false;
+      mir::Expr lb = pw::var("lb", kVector);
+      lb.data_only = true;
+      mir::Expr ub = pw::var("ub", kVector);
+      ub.data_only = true;
+      prog.log_prob = {
+          mk_vec_param("y", 4),
+          mk_target(pw::call("sum", kReal,
+                             {pw::call("lower_upper_bound_unconstrain", kVector,
+                                       {y, lb, ub})}))};
+      DataMap d;
+      d.set_real_array("lb", {-kInf, 0.0, -1.0, -kInf});
+      d.set_real_array("ub", {1.0, kInf, 2.0, kInf});
+      const std::vector<double> yv = {-1.0, 4.0, 0.5, -50.0};
+      const double want_lp = std::log(2.0) + std::log(4.0) + 0.0 + (-50.0);
+      const std::vector<double> want_g = {-0.5, 0.25, 3.0 / (1.5 * 1.5), 1.0};
+      run_lp_grad(prog, d, yv, want_lp, want_g, "lub_free partial inf all 4");
+
+      // Finite endpoints (y == lb and y == ub) must yield +inf gradient, not
+      // NaN from unselected one-sided log(0) terms.
+      for (const double endpoint : {-1.0, 2.0}) {
+        for (int jit = 0; jit < 2; ++jit) {
+          if (jit && !ir::jit_available()) continue;
+          if (jit) {
+            test_unsetenv("STANLI_DISABLE_JIT");
+            test_setenv("STANLI_JIT_FORCE", "1");
+            test_setenv("STANLI_JIT_SYNC", "1");
+          } else {
+            test_setenv("STANLI_DISABLE_JIT", "1");
+            test_unsetenv("STANLI_JIT_FORCE");
+            test_unsetenv("STANLI_JIT_SYNC");
+          }
+          const CompiledModel cm = compile_model(pw::write_portable(prog), d);
+          Executor ex(cm.program);
+          ex.params_data()[0] = -1.0;
+          ex.params_data()[1] = 4.0;
+          ex.params_data()[2] = endpoint;
+          ex.params_data()[3] = -50.0;
+          std::vector<double> g(4, 0.0);
+          (void)ex.gradient(g.data());
+          test_unsetenv("STANLI_DISABLE_JIT");
+          test_unsetenv("STANLI_JIT_FORCE");
+          test_unsetenv("STANLI_JIT_SYNC");
+          const std::string tag =
+              "lub_free finite endpoint=" + std::to_string(endpoint) +
+              (jit ? " jit" : " interp");
+          check(std::isinf(g[2]) && g[2] > 0.0, tag + " grad[2] == +inf");
+          expect_eq(tag + " grad[0]", g[0], -0.5);
+          expect_eq(tag + " grad[1]", g[1], 0.25);
+          expect_eq(tag + " grad[3]", g[3], 1.0);
+        }
+      }
+    }
+    {
+      // Runtime-unknown bound with -inf lane (passed as parameter, so lowerer
+      // cannot know which lane is infinite). Gradient w.r.t. lb on inf lane
+      // MUST be 0.0 (not NaN!).
+      mir::Program prog;
+      mir::Expr y = pw::var("y", kVector);
+      y.data_only = false;
+      mir::Expr lb = pw::var("lb", kVector);
+      lb.data_only = false;
+      prog.log_prob = {mk_vec_param("y", 2), mk_vec_param("lb", 2),
+                       mk_target(pw::call("sum", kReal,
+                                          {pw::call("lower_bound_unconstrain",
+                                                    kVector, {y, lb})}))};
+      // Params: y[0], y[1], lb[0], lb[1]
+      const std::vector<double> xv = {5.0, 3.0, -kInf, 1.0};
+      const double want_lp = 5.0 + std::log(2.0);
+      const std::vector<double> want_g = {1.0, 0.5, 0.0, -0.5};
+      run_lp_grad(prog, DataMap{}, xv, want_lp, want_g,
+                  "lb_free runtime partial inf");
+    }
+    {
+      // Broadcast scalar input against vector bound in *_constrain (with
+      // Jacobian) and verify round-trip + AD gradient.
+      mir::Program prog;
+      prog.input_vars = {mk_vec_data("lb", 3)};
+      mir::Expr x = pw::var("x", kReal);
+      x.data_only = false;
+      mir::Expr lb = pw::var("lb", kVector);
+      lb.data_only = true;
+      prog.log_prob = {mk_param("x"),
+                       mk_target(pw::call("sum", kReal,
+                                          {pw::call("lower_bound_constrain",
+                                                    kVector, {x, lb})}))};
+      DataMap d;
+      d.set_real_array("lb", {-1.0, 0.0, 2.0});
+      // For each i in 0..2: out[i] = exp(x) + lb[i]
+      // sum(out) = 3*exp(x) + (-1 + 0 + 2) = 3*exp(x) + 1
+      // d/dx = 3*exp(x)
+      const double x0 = 0.5;
+      const double want_lp = 3.0 * std::exp(x0) + 1.0;
+      const double want_g = 3.0 * std::exp(x0);
+      run_lp_grad(prog, d, {x0}, want_lp, {want_g},
+                  "lb_constrain(scalar, vec)");
+
+      // Round-trip: lb_free(lb_constrain(x, lb), lb) == [x, x, x]
+      mir::Program rt;
+      rt.input_vars = {mk_vec_data("lb", 3)};
+      mir::Expr c = pw::call("lower_bound_constrain", kVector, {x, lb});
+      c.data_only = false;
+      rt.log_prob = {mk_param("x"),
+                     mk_target(pw::call("sum", kReal,
+                                        {pw::call("lower_bound_unconstrain",
+                                                  kVector, {c, lb})}))};
+      run_lp_grad(rt, d, {x0}, 3.0 * x0, {3.0},
+                  "lb_free(lb_constrain(scalar, vec)) round-trip");
+
+      // Zero-length vector bound with scalar input -> length 0, lp=0, grad=0
+      mir::Program zprog;
+      zprog.input_vars = {mk_vec_data("lb", 0)};
+      zprog.log_prob = {mk_param("x"),
+                        mk_target(pw::call("sum", kReal,
+                                           {pw::call("lower_bound_constrain",
+                                                     kVector, {x, lb})}))};
+      DataMap dz;
+      dz.set_real_array("lb", {}, {0});
+      run_lp_grad(zprog, dz, {x0}, 0.0, {0.0},
+                  "lb_constrain(scalar, empty vec)");
+    }
+    {
+      // Mismatched bound lengths (lb len 2, ub len 3) with scalar input must
+      // refuse cleanly.
+      mir::Program bad;
+      bad.input_vars = {mk_vec_data("lb", 2), mk_vec_data("ub", 3)};
+      mir::Expr x = pw::var("x", kReal);
+      x.data_only = false;
+      mir::Expr lb = pw::var("lb", kVector);
+      lb.data_only = true;
+      mir::Expr ub = pw::var("ub", kVector);
+      ub.data_only = true;
+      bad.log_prob = {
+          mk_param("x"),
+          mk_target(pw::call("sum", kReal,
+                             {pw::call("lower_upper_bound_constrain", kVector,
+                                       {x, lb, ub})}))};
+      DataMap d;
+      d.set_real_array("lb", {0.0, 1.0});
+      d.set_real_array("ub", {2.0, 3.0, 4.0});
+      check_compile_error(bad, d,
+                          "bound is neither one value nor one per element",
+                          "mismatched bound vec lengths rejected");
+    }
+  }
   if (failures == 0) std::printf("test_lower OK\n");
   return failures == 0 ? 0 : 1;
 }

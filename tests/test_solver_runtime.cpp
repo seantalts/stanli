@@ -1,0 +1,602 @@
+// Runtime solver controls, runtime callback integer/data arguments, runtime
+// DAE times, map_rect runtime integer data, nested/reduce_sum solvers, and
+// truthful @vjp calls inside solver callbacks — checked on both InterpRunner
+// and JitRunner (when ir::jit_available()) under STANLI_VERIFY_IR=1 and
+// STANLI_POISON_SCRATCH=1.
+#include "expect.hpp"
+
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/reduce_sum.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using namespace stanli;
+
+namespace {
+
+struct Eval {
+  double lp = 0.0;
+  std::vector<double> grad;
+};
+
+CompiledModel compile_source(const std::string& name, const std::string& src,
+                             const std::string& data_json = "{}",
+                             const CompileOptions& opts = {}) {
+  const StancResult r = embedded_stanc_compile(
+      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+  if (!r.mir) {
+    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
+    throw std::runtime_error(name + " failed stanc3 compilation");
+  }
+  return compile_model(*r.mir, DataMap::from_json(data_json), 0, opts);
+}
+
+int max_kernel_n_in(const ir::StanLirProgram& prog, uint16_t opcode) {
+  int best = -1;
+  const ir::Module& m = *prog.module;
+  const uint32_t fn =
+      prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.plain_fn;
+  std::vector<ir::RegionId> stack{m.functions[fn].body};
+  while (!stack.empty()) {
+    const ir::Region& r = m.region(stack.back());
+    stack.pop_back();
+    for (ir::OpId oi : r.ops) {
+      const ir::Op op = m.op(oi);
+      if (op.kind == ir::OpKind::CallKernel && op.aux < m.sites.size() &&
+          m.sites[op.aux].opcode == opcode)
+        best = std::max(best, (int)m.sites[op.aux].n_in);
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+    }
+  }
+  return best;
+}
+
+Eval eval_interp(const ir::StanLirProgram& prog, const std::vector<double>& p,
+                 ReduceExecutionContext* team = nullptr) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  if (team) runner.set_reduce_context(team);
+  Eval out;
+  out.grad.assign(p.size(), 0.0);
+  out.lp = runner.gradient(p.data(), 1.0, out.grad.data());
+  return out;
+}
+
+Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& p,
+              const std::string& label,
+              ReduceExecutionContext* team = nullptr) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  if (team) runner.set_reduce_context(team);
+  ir::JitPolicy policy;
+  policy.mode = ir::JitMode::Force;
+  policy.count_runs = true;
+  ir::JitEntries e;
+  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
+  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
+  e.write_array = prog.plain_fn;
+  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
+  expect_true(label + " JIT compiled", jit && jit->compiled());
+  runner.set_jit(jit);
+  Eval out;
+  out.grad.assign(p.size(), 0.0);
+  out.lp = runner.gradient(p.data(), 1.0, out.grad.data());
+  expect_true(label + " JIT ran native entry", jit->jit_runs() > 0);
+  return out;
+}
+
+std::vector<double> central_fd(const ir::StanLirProgram& prog,
+                               const std::vector<double>& p,
+                               double eps = 1e-6) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  std::vector<double> g(p.size(), 0.0);
+  std::vector<double> x = p;
+  for (size_t i = 0; i < p.size(); ++i) {
+    x[i] = p[i] + eps;
+    const double hi = runner.forward_double(x.data());
+    x[i] = p[i] - eps;
+    const double lo = runner.forward_double(x.data());
+    x[i] = p[i];
+    g[i] = (hi - lo) / (2.0 * eps);
+  }
+  return g;
+}
+
+void check_close(const std::string& label, double got, double want,
+                 double rel_tol) {
+  const double scale = std::max(1.0, std::fabs(want));
+  const double diff = std::fabs(got - want);
+  if (!(diff <= rel_tol * scale)) {
+    std::fprintf(stderr, "FAIL %s: got=%.17g want=%.17g diff=%.3e tol=%.3e\n",
+                 label.c_str(), got, want, diff, rel_tol * scale);
+    ++failures;
+  }
+}
+
+void check_model(const std::string& label, const std::string& src,
+                 const std::string& data_json, const std::vector<double>& p,
+                 double want_lp, const std::vector<double>& want_grad,
+                 double tol = 1e-6, bool check_fd = true,
+                 const CompileOptions& opts = {},
+                 ReduceExecutionContext* team = nullptr,
+                 uint16_t check_opcode = 0, int want_n_in = -1) {
+  CompiledModel cm = compile_source(label, src, data_json, opts);
+  const ir::StanLirProgram& prog = *cm.program.program;
+  if (want_n_in >= 0) {
+    const int got = max_kernel_n_in(prog, check_opcode);
+    if (got != want_n_in) {
+      std::fprintf(stderr, "FAIL %s kernel n_in: got=%d want=%d\n",
+                   label.c_str(), got, want_n_in);
+      ++failures;
+    }
+  }
+  const Eval interp = eval_interp(prog, p, team);
+  check_close(label + " interp lp", interp.lp, want_lp, tol);
+  expect_true(label + " interp grad size",
+              interp.grad.size() == want_grad.size());
+  for (size_t i = 0; i < want_grad.size() && i < interp.grad.size(); ++i)
+    check_close(label + " interp grad[" + std::to_string(i) + "]",
+                interp.grad[i], want_grad[i], tol);
+  if (ir::jit_available()) {
+    const Eval jit = eval_jit(prog, p, label, team);
+    check_close(label + " jit==interp lp", jit.lp, interp.lp, 1e-12);
+    for (size_t i = 0; i < interp.grad.size() && i < jit.grad.size(); ++i)
+      check_close(label + " jit==interp grad[" + std::to_string(i) + "]",
+                  jit.grad[i], interp.grad[i], 1e-12);
+  }
+  if (check_fd) {
+    const std::vector<double> fd = central_fd(prog, p);
+    for (size_t i = 0; i < interp.grad.size() && i < fd.size(); ++i)
+      check_close(label + " grad vs fd[" + std::to_string(i) + "]",
+                  interp.grad[i], fd[i], 1e-4);
+  }
+}
+
+// Runtime int scalar, runtime array[] int, and runtime data-only real arguments
+// inside model callbacks (with compile_model's default log(k) Jacobian).
+void test_runtime_callback_args() {
+  const double k = 0.5;
+  const double jac_lp = std::log(k);
+  const double jac_g = 1.0;
+
+  check_model("ode_runtime_int_and_real_args",
+              R"(
+functions {
+  vector rhs(real t, vector y, real k, int m, real scale) {
+    return -(m * scale) * k * y;
+  }
+}
+parameters { real<lower=0> k; }
+model {
+  real s = 0.0;
+  for (m in 1:2) {
+    int mm = k > 100.0 ? m + 1 : m;
+    real r = k > 100.0 ? 0.5 : 1.0;
+    array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, k, mm, r);
+    s += ys[1][1];
+  }
+  target += s;
+})",
+              "{}", {std::log(k)}, std::exp(-k) + std::exp(-2.0 * k) + jac_lp,
+              {(-std::exp(-k) - 2.0 * std::exp(-2.0 * k)) * k + jac_g}, 1e-6);
+
+  // Runtime array[] int packed into theta.
+  check_model("ode_runtime_int_array_arg",
+              R"(
+functions {
+  vector rhs(real t, vector y, real k, array[] int ws) {
+    return -(ws[1] + ws[2]) * k * y;
+  }
+}
+parameters { real<lower=0> k; }
+model {
+  array[2] int ws = k > 100.0 ? {1, 1} : {1, 2};
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, k, ws);
+  target += ys[1][1];
+})",
+              "{}", {std::log(k)}, std::exp(-3.0 * k) + jac_lp,
+              {-3.0 * k * std::exp(-3.0 * k) + jac_g}, 1e-6);
+
+  // Runtime int arg in solve_newton and integrate_1d.
+  check_model("algebra_runtime_int_arg",
+              R"(
+functions {
+  vector sys(vector x, real k, int p) {
+    return [x[1] - p * k]';
+  }
+}
+parameters { real<lower=0> k; }
+model {
+  int p = k > 100.0 ? 1 : 3;
+  vector[1] x = solve_newton(sys, [1.0]', k, p);
+  target += x[1];
+})",
+              "{}", {std::log(k)}, 3.0 * k + jac_lp, {3.0 * k + jac_g}, 1e-6);
+
+  check_model("quadrature_runtime_int_arg",
+              R"(
+functions {
+  real integrand(real x, real xc, array[] real theta, array[] real x_r,
+                 array[] int x_i) {
+    return theta[1] * x_i[1] * x;
+  }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] int x_i = k > 100.0 ? {1} : {4};
+  real q = integrate_1d(integrand, 0.0, 1.0, {k}, rep_array(0.0, 0), x_i);
+  target += q;
+})",
+              "{}", {std::log(k)}, 2.0 * k + jac_lp, {2.0 * k + jac_g}, 1e-6);
+
+  // Effectful integer-returning _lp argument passed directly into ode_rk45
+  // must execute exactly once (not once in get_ints and again in get_active).
+  check_model("ode_effectful_int_lp_arg_once",
+              R"(
+functions {
+  int pick_rate_lp(real x) {
+    target += x;
+    return x > 0.0 ? 2 : 1;
+  }
+  vector rhs(real t, vector y, int m) {
+    return -m * y;
+  }
+}
+parameters { real x; }
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, pick_rate_lp(x));
+  target += ys[1][1];
+})",
+              "{}", {0.25}, 0.25 + std::exp(-2.0), {1.0}, 1e-6);
+  check_model("ode_effectful_int_array_lp_arg_once",
+              R"(
+functions {
+  array[] int pick_rates_lp(real x) {
+    target += 3.0 * x;
+    return x > 0.0 ? {1, 2} : {1, 1};
+  }
+  vector rhs(real t, vector y, array[] int ws) {
+    return -(ws[1] + ws[2]) * y;
+  }
+}
+parameters { real x; }
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, pick_rates_lp(x));
+  target += ys[1][1];
+})",
+              "{}", {0.25}, 0.75 + std::exp(-3.0), {3.0}, 1e-6);
+}
+
+// Runtime data-only solver tolerances and max_steps inside model rolled loops
+// across all 5 solver families (asserting kernel n_in carries controls!).
+void test_runtime_controls() {
+  const double k = 0.6;
+  const double jac_lp = std::log(k);
+  const double jac_g = 1.0;
+  const double y = std::exp(-k);
+  const double gy = -k * y;
+  const double y_half = std::exp(-0.5 * k);
+  const double gy_half = -0.5 * k * y_half;
+
+  // Rolled loops over data arrays produce runtime data expressions that stanc3
+  // accepts as `data` and StanlIR lowers to runtime solver control inputs.
+  check_model("ode_rk45_runtime_tol",
+              R"(
+functions {
+  vector rhs(real t, vector y, real k) { return -k * y; }
+}
+data { int<lower=1> M; array[M] real rtols; array[M] int steps; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:M) {
+    array[1] vector[1] ys = ode_rk45_tol(rhs, [1.0]', 0.0, {1.0},
+                                         rtols[i], rtols[i], steps[i], k);
+    target += ys[1][1];
+  }
+})",
+              R"({"M": 2, "rtols": [1e-8, 1e-7], "steps": [10000, 9000]})",
+              {std::log(k)}, 2.0 * y + jac_lp, {2.0 * gy + jac_g}, 1e-6, true,
+              {}, nullptr, OP_ODE, 5);
+
+  check_model("ode_adjoint_runtime_tol",
+              R"(
+functions {
+  vector rhs(real t, vector y, real k) { return -k * y; }
+}
+data { int<lower=1> M; array[M] real rtols; array[M] int steps; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:M) {
+    array[1] vector[1] ys = ode_adjoint_tol_ctl(
+        rhs, [1.0]', 0.0, {1.0}, rtols[i], rep_vector(rtols[i], 1),
+        rtols[i], rep_vector(rtols[i], 1), rtols[i], rtols[i],
+        steps[i], 100, 1, 1, 1, k);
+    target += ys[1][1];
+  }
+})",
+              R"({"M": 2, "rtols": [1e-8, 1e-7], "steps": [10000, 9000]})",
+              {std::log(k)}, 2.0 * y + jac_lp, {2.0 * gy + jac_g}, 1e-5, true,
+              {}, nullptr, OP_ODE_ADJOINT, 5);
+
+  check_model(
+      "dae_runtime_tol",
+      R"(
+functions {
+  vector res(real t, vector yy, vector yp, real k) {
+    return yp + k * yy;
+  }
+}
+data { int<lower=1> M; array[M] real rtols; array[M] int steps;
+       array[M] real t0s; array[M] real t1s; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:M) {
+    array[1] vector[1] ys = dae_tol(res, [1.0]', [-k]', t0s[i], {t1s[i]},
+                                    rtols[i], rtols[i], steps[i], k);
+    target += ys[1][1];
+  }
+})",
+      R"({"M": 2, "rtols": [1e-8, 1e-7], "steps": [10000, 9000], "t0s": [0.0, 0.5], "t1s": [1.0, 1.0]})",
+      {std::log(k)}, y + y_half + jac_lp, {gy + gy_half + jac_g}, 1e-5, true,
+      {}, nullptr, OP_DAE, 6);
+
+  check_model("solve_newton_runtime_tol",
+              R"(
+functions {
+  vector sys(vector x, real k) { return [x[1] * x[1] - k]'; }
+}
+data { int<lower=1> M; array[M] real ftols; array[M] int steps; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:M) {
+    vector[1] x = solve_newton_tol(sys, [1.0]', 1e-3, ftols[i], steps[i], k);
+    target += x[1];
+  }
+})",
+              R"({"M": 2, "ftols": [1e-8, 1e-7], "steps": [200, 180]})",
+              {std::log(k)}, 2.0 * std::sqrt(k) + jac_lp,
+              {k / std::sqrt(k) + jac_g}, 1e-6, true, {}, nullptr,
+              OP_ALGEBRA_SOLVER, 3);
+
+  check_model("integrate_1d_runtime_tol",
+              R"(
+functions {
+  real integrand(real x, real xc, array[] real theta, array[] real x_r,
+                 array[] int x_i) {
+    return exp(-theta[1] * x);
+  }
+}
+data { int<lower=1> M; array[M] real rtols; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:M) {
+    real q = integrate_1d(integrand, 0.0, 1.0, {k}, rep_array(0.0, 0),
+                          rep_array(0, 0), rtols[i]);
+    target += q;
+  }
+})",
+              R"({"M": 2, "rtols": [1e-8, 1e-7]})", {std::log(k)},
+              2.0 * (1.0 - y) / k + jac_lp,
+              {2.0 * (k * y - (1.0 - y)) / k + jac_g}, 1e-6, true, {}, nullptr,
+              OP_QUADRATURE, 4);
+}
+
+// Runtime t0 and ts in dae() (without tolerances, n_in == 5).
+void test_dae_runtime_times() {
+  const double k = 0.7;
+  const double jac_lp = std::log(k);
+  const double jac_g = 1.0;
+  const double y0 = std::exp(-k * 1.0);
+  const double y1 = std::exp(-k * 0.6);
+  const double g0 = -k * 1.0 * y0;
+  const double g1 = -k * 0.6 * y1;
+  check_model("dae_runtime_t0_ts",
+              R"(
+functions {
+  vector res(real t, vector yy, vector yp, real k) {
+    return yp + k * yy;
+  }
+}
+data { int<lower=1> M; array[M] real t0s; array[M] real t1s; }
+parameters { real<lower=0> k; }
+model {
+  for (i in 1:M) {
+    array[1] vector[1] ys = dae(res, [1.0]', [-k]', t0s[i], {t1s[i]}, k);
+    target += ys[1][1];
+  }
+})",
+              R"({"M": 2, "t0s": [0.2, 0.4], "t1s": [1.2, 1.0]})",
+              {std::log(k)}, y0 + y1 + jac_lp, {g0 + g1 + jac_g}, 1e-5, true,
+              {}, nullptr, OP_DAE, 5);
+}
+
+// map_rect with runtime 2D integer data inside a rolled loop.
+void test_map_rect_runtime_int_data() {
+  const double a = 0.5;
+  const double b0 = 1.2;
+  const double b1 = -0.3;
+  // Iter 1: {{2, 3}, {4, 1}} -> 5a + 2b0 + 5a + 4b1 = 10a + 2b0 + 4b1
+  // Iter 2: {{1, 2}, {3, 2}} -> 3a + 1b0 + 5a + 3b1 =  8a + 1b0 + 3b1
+  const double lp = 18.0 * a + 3.0 * b0 + 7.0 * b1;
+  check_model(
+      "map_rect_runtime_xi",
+      R"(
+functions {
+  vector job(vector phi, vector theta, data array[] real x_r,
+             data array[] int x_i) {
+    return [(x_i[1] + x_i[2]) * phi[1] + x_i[1] * theta[1] * x_r[1]]';
+  }
+}
+data {
+  int<lower=1> M;
+  array[2, 1] real x_r;
+  array[M, 2, 2] int x_is;
+}
+parameters { real a; array[2] real b; }
+model {
+  vector[1] phi = [a]';
+  array[2] vector[1] thetas = {[b[1]]', [b[2]]'};
+  for (m in 1:M) {
+    vector[2] r = map_rect(job, phi, thetas, x_r, x_is[m]);
+    target += sum(r);
+  }
+})",
+      R"({"M": 2, "x_r": [[1.0], [1.0]], "x_is": [[[2, 3], [4, 1]], [[1, 2], [3, 2]]]})",
+      {a, b0, b1}, lp, {18.0, 3.0, 7.0}, 1e-10);
+}
+
+// Nested solver (ODE RHS calling solve_newton) and multi-threaded reduce_sum
+// containing an ODE solver.
+void test_higher_order_composition() {
+  const double k = 0.4;
+  const double jac_lp = std::log(k);
+  const double jac_g = 1.0;
+  const double y = std::exp(-k);
+  const double gy = -k * y;
+  check_model("nested_ode_solve_newton",
+              R"(
+functions {
+  vector inner_sys(vector r, real k, real y1) {
+    return [r[1] - k * y1]';
+  }
+  vector outer_rhs(real t, vector y, real k) {
+    vector[1] r = solve_newton(inner_sys, [k * y[1]]', k, y[1]);
+    return -r;
+  }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] vector[1] ys = ode_rk45(outer_rhs, [1.0]', 0.0, {1.0}, k);
+  target += ys[1][1];
+})",
+              "{}", {std::log(k)}, y + jac_lp, {gy + jac_g}, 1e-5);
+
+  // Nested solver inside generated quantities: solve_newton still needs the
+  // inner ode_rk45 Jacobian to solve exp(-x) - 0.5 = 0 -> x = log(2).
+  {
+    CompiledModel cm = compile_source("gq_nested_solve_newton_ode", R"(
+functions {
+  vector rhs(real t, vector y, real x) { return -x * y; }
+  vector sys(vector x, real target_y) {
+    array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, x[1]);
+    return [ys[1][1] - target_y]';
+  }
+}
+parameters { real theta; }
+model { target += -0.5 * square(theta); }
+generated quantities {
+  real root = solve_newton(sys, [0.5]', 0.5)[1];
+})");
+    expect_true("gq_nested_solve_newton_ode write_array present",
+                cm.write_array && !cm.write_array->truncated);
+    if (cm.write_array && cm.write_array->program.program) {
+      const ir::StanLirProgram& wa = *cm.write_array->program.program;
+      const double p[1] = {0.0};
+      const auto run_wa = [&](bool with_jit) {
+        ir::InterpRunner runner(*wa.module, wa.ad, ir::kNone, wa.plain_fn);
+        std::shared_ptr<const ir::JitRunner> jit;
+        if (with_jit) {
+          ir::JitPolicy policy;
+          policy.mode = ir::JitMode::Force;
+          policy.count_runs = true;
+          ir::JitEntries e;
+          e.write_array = wa.plain_fn;
+          jit = ir::JitRunner::compile(*wa.module, e, policy,
+                                       "gq_nested_solve_newton_ode");
+          expect_true("gq_nested_solve_newton_ode JIT compiled",
+                      jit && jit->compiled());
+          runner.set_jit(jit);
+        }
+        std::vector<double> out((size_t)wa.n_outputs(), 0.0);
+        runner.write_array(p, out.data());
+        if (with_jit)
+          expect_true("gq_nested_solve_newton_ode JIT ran",
+                      jit && jit->jit_runs() > 0);
+        return out.back();
+      };
+      const double got_i = run_wa(false);
+      check_close("gq_nested_solve_newton_ode interp root", got_i,
+                  std::log(2.0), 1e-5);
+      if (ir::jit_available()) {
+        const double got_j = run_wa(true);
+        check_close("gq_nested_solve_newton_ode jit==interp root", got_j, got_i,
+                    1e-12);
+      }
+    }
+  }
+
+  CompileOptions opts;
+  opts.reduce_sum_threads = 4;
+  opts.reduce_sum_min_chunk_ns = 0;
+  ReduceExecutionContext team(4);
+  double want_lp = jac_lp;
+  double want_g = jac_g;
+  for (int i = 1; i <= 4; ++i) {
+    const double t = 0.25 * i;
+    want_lp += std::exp(-k * t);
+    want_g += -k * t * std::exp(-k * t);
+  }
+  check_model("reduce_sum_with_ode",
+              R"(
+functions {
+  vector rhs(real t, vector y, real k) { return -k * y; }
+  real partial(array[] real ts, int start, int end, real k) {
+    real s = 0.0;
+    for (i in 1:size(ts)) {
+      array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {ts[i]}, k);
+      s += ys[1][1];
+    }
+    return s;
+  }
+}
+data { array[4] real ts; }
+parameters { real<lower=0> k; }
+model {
+  target += reduce_sum(partial, ts, 1, k);
+})",
+              R"({"ts": [0.25, 0.5, 0.75, 1.0]})", {std::log(k)}, want_lp,
+              {want_g}, 1e-5, true, opts, &team, OP_REDUCE_SUM, 1);
+}
+
+// Truthful @vjp inside an ODE callback agrees with central FD and exact
+// formula.
+void test_truthful_vjp_in_ode() {
+  const double k = 0.5;
+  const double y = 1.0 / std::sqrt(1.0 + 2.0 * k);
+  const double gy = -k / std::pow(1.0 + 2.0 * k, 1.5);
+  check_model("ode_truthful_vjp",
+              R"(
+functions {
+  real sq_vjp(real x, real z, real dz) { return dz * 2.0 * x; }
+  @vjp(sq_vjp)
+  real sq(real x) { return x * x; }
+  vector rhs(real t, vector y, real k) { return -k * sq(y[1]) * y; }
+}
+parameters { real<lower=0> k; }
+model {
+  array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, k);
+  target += ys[1][1];
+})",
+              "{}", {std::log(k)}, y + std::log(k), {gy + 1.0}, 1e-6);
+}
+
+}  // namespace
+
+int main() {
+  test_runtime_callback_args();
+  test_runtime_controls();
+  test_dae_runtime_times();
+  test_map_rect_runtime_int_data();
+  test_higher_order_composition();
+  test_truthful_vjp_in_ode();
+  return finish("test_solver_runtime");
+}

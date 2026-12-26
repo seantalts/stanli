@@ -672,11 +672,22 @@ template <int OP>
         }
         break;
       default:
-        for (uint32_t n = 0; n < r.len; ++n) {
-          const uint32_t ia = n * r.sa, ib = n * r.sb;
-          double& ra = ca ? ca[ia] : sink_a;
-          double& rb = cb ? cb[ib] : sink_b;
-          binary_pb<OP>(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
+        // Match reverse loop order when accumulating Pow into an active scalar
+        // cell so cancelling extreme terms do not overflow prematurely.
+        if (bop == BinaryOp::Pow && ((ca && !r.sa) || (cb && !r.sb))) {
+          for (uint32_t n = r.len; n-- > 0;) {
+            const uint32_t ia = n * r.sa, ib = n * r.sb;
+            double& ra = ca ? ca[ia] : sink_a;
+            double& rb = cb ? cb[ib] : sink_b;
+            binary_pb<OP>(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
+          }
+        } else {
+          for (uint32_t n = 0; n < r.len; ++n) {
+            const uint32_t ia = n * r.sa, ib = n * r.sb;
+            double& ra = ca ? ca[ia] : sink_a;
+            double& rb = cb ? cb[ib] : sink_b;
+            binary_pb<OP>(bop, r.law, av[ia], bv[ib], yv[n], sv[n], ra, rb);
+          }
         }
         break;
     }

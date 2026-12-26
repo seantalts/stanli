@@ -1,5 +1,5 @@
 {
-  "dumped_registry_name_count": 260,
+  "dumped_registry_name_count": 261,
   "excluded": {
     "arity mismatch": [
       "log10()=>real",
@@ -2754,6 +2754,7 @@
       "size(complex_vector)=>int",
       "sqrt(complex)=>complex",
       "sub_col(complex_matrix,int,int,int)=>complex_vector",
+      "sub_row(complex_matrix,int,int,int)=>complex_row_vector",
       "subtract(complex,complex)=>complex",
       "subtract(complex,complex_matrix)=>complex_matrix",
       "subtract(complex,complex_row_vector)=>complex_row_vector",
@@ -2805,7 +2806,7 @@
       "transpose(complex_vector)=>complex_row_vector"
     ]
   },
-  "excluded_signature_count": 2789,
+  "excluded_signature_count": 2790,
   "generator": "tools/generate_builtin_signature_models.py",
   "missing_from_stanc": [
     "Divide__",
@@ -3331,6 +3332,7 @@
       "functions": [
         "student_t_qf",
         "sub_col",
+        "sub_row",
         "subtract",
         "sum",
         "tail",
@@ -3339,11 +3341,11 @@
         "tgamma",
         "to_array_1d"
       ],
-      "source_bytes": 104991,
-      "source_sha256": "aee4904eda12ad4c2cfe553a4d46b5629f4bd3c882b21357562fc51c74060df9"
+      "source_bytes": 104986,
+      "source_sha256": "56d960e21fc1193bf74a977333ebe890ec7b5640352198dce2989b6c81fbf8ef"
     },
     {
-      "case_count": 154,
+      "case_count": 155,
       "file": "tests/fixtures/builtin_signatures_36.stan",
       "functions": [
         "to_array_1d",
@@ -3368,12 +3370,12 @@
         "zeros_row_vector",
         "zeros_vector"
       ],
-      "source_bytes": 38189,
-      "source_sha256": "61f255e107c36f9c6c6016eb295cc5112a38765aa6b97de9e5b2977b20462954"
+      "source_bytes": 38435,
+      "source_sha256": "35df2b176cd66bfc848245726480ad146c007ab663c2232ec8e1a411bd0f87f8"
     }
   ],
-  "registry_name_count": 282,
+  "registry_name_count": 283,
   "signature_dump_sha256": "c6de684fedd949c96fd9524ad157e9bc83ceace7227182ac22fc301da4b95ccc",
-  "tested_case_count": 12754,
-  "tested_signature_count": 7487
+  "tested_case_count": 12755,
+  "tested_signature_count": 7488
 }

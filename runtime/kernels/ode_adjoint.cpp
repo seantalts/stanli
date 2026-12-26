@@ -786,9 +786,6 @@ void ode_adjoint_fwd(KernelCtx& ctx) {
   const OdeAdjointSpec& spec = *static_cast<const OdeAdjointSpec*>(ctx.udata);
   const int64_t S = ctx.in[0].len;
   const bool active = solver_activity(ctx).any();
-  if (ctx.n_in == 5 && active)
-    throw std::invalid_argument(
-        "runtime adjoint ODE controls require a value-only solve");
   const AdjointControls controls = adjoint_controls(ctx, spec);
   // A gradient's forward solve keeps checkpoints, as Stan Math's does with
   // var inputs; a value-only one is Stan Math's all-double solve.

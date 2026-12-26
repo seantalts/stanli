@@ -68,15 +68,24 @@ void matvec_bwd(KernelCtx& ctx) {
   }
 }
 
-// OP_SUM_VEC: scalar out = sum(x), grouped by the variant (SumGrouping).
+// OP_SUM_VEC: scalar out = sum(x), grouped by the variant (SumGrouping);
+// 0 for an empty runtime range.
 void sum_vec_fwd(KernelCtx& ctx) {
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
   ctx.out.data[0] =
-      sum_grouped(ctx.in[0].data, ctx.in[0].len, (SumGrouping)ctx.variant);
+      sum_grouped(ctx.in[0].data + r.begin, r.len, (SumGrouping)ctx.variant);
 }
 void sum_vec_bwd(KernelCtx& ctx) {
-  if (ctx.in_adj[0].data)
-    for (int64_t i = 0; i < ctx.in[0].len; ++i)
-      ctx.in_adj[0].data[i] += ctx.out_adj;
+  if (!ctx.in_adj[0].data) return;
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  for (int64_t i = r.begin; i < r.begin + r.len; ++i)
+    ctx.in_adj[0].data[i] += ctx.out_adj;
 }
 
 // OP_SEGMENT_SUM: out[r] = sum of in[idata[r] .. idata[r+1]), ascending from

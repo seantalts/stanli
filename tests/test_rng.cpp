@@ -8,6 +8,8 @@
 #include <stanli/execution_report.hpp>
 #include <stanli/mir_decode.hpp>
 #include <stanli/rng_draw.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
+#include <stanli/stanlir_runner.hpp>
 #include <stan/math.hpp>
 
 #include <cmath>
@@ -841,6 +843,632 @@ static void test_empty_rng_arguments_reject() {
   expect_rejection("hmm_latent_rng without columns", "hmm_latent_rng",
                    [&](WaRng& rng) { library_rng_draw(*hmm, args, 3, rng); });
 }
+
+static mir::Expr make_var(const std::string& name, mir::UnsizedView view) {
+  mir::Expr e;
+  e.kind = mir::Expr::Var;
+  e.name = name;
+  e.unsized = view;
+  return e;
+}
+
+static mir::Stmt make_ret(mir::Expr rhs) {
+  mir::Stmt s;
+  s.kind = mir::Stmt::Return;
+  s.has_init = true;
+  s.rhs = std::move(rhs);
+  return s;
+}
+
+static mir::Expr make_call(const std::string& name, std::vector<mir::Expr> args,
+                           mir::UnsizedView ret,
+                           mir::Expr::Lib lib = mir::Expr::Lib::StanLib) {
+  mir::Expr e;
+  e.kind = mir::Expr::FunApp;
+  e.name = name;
+  e.args = std::move(args);
+  e.unsized = ret;
+  e.fn_lib = lib;
+  if (lib == mir::Expr::Lib::StanLib) e.fn_suffix = mir::FnSuffix::Rng;
+  return e;
+}
+
+static ir::CallbackArg cb_mat(int64_t r, int64_t c) {
+  ir::CallbackArg a;
+  a.len = static_cast<int>(r * c);
+  a.rows = r;
+  a.cols = c;
+  return a;
+}
+
+static ir::CallbackArg cb_vec(int64_t n) {
+  ir::CallbackArg a;
+  a.len = static_cast<int>(n);
+  return a;
+}
+
+static ir::CallbackArg cb_real() {
+  ir::CallbackArg a;
+  a.len = 1;
+  return a;
+}
+
+static ir::CallbackArg cb_int(int v) {
+  ir::CallbackArg a;
+  a.is_int = true;
+  a.len = 1;
+  a.ints = {v};
+  return a;
+}
+
+static ir::CallbackArg cb_vec_array(int64_t k, int64_t n) {
+  ir::CallbackArg a;
+  a.len = static_cast<int>(k * n);
+  a.dims = {k, n};
+  return a;
+}
+
+static bool same_stream(WaRng& a, WaRng& b) {
+  return a.gen()() == b.gen()() && a.gen()() == b.gen()();
+}
+
+static void expect_rng_reject(const char* label, const std::string& needle,
+                              const std::function<void(WaRng&)>& fn) {
+  WaRng got(777), untouched(777);
+  const RngException err = capture_rng_exception([&] { fn(got); });
+  if (err.kind == 0 ||
+      (!needle.empty() && err.message.find(needle) == std::string::npos) ||
+      !same_stream(got, untouched)) {
+    ++failures;
+    std::printf("FAIL %s: kind=%d msg='%s'\n", label, err.kind,
+                err.message.c_str());
+  }
+}
+
+static void test_bernoulli_logit_glm_rng_scalar_alpha() {
+  using namespace stanli;
+  const LibraryRngSpec* scalar_spec = library_rng_spec(
+      static_cast<uint8_t>(LibraryRng::BernoulliLogitGlmScalar));
+  require(scalar_spec != nullptr,
+          "BernoulliLogitGlmScalar spec missing from registry");
+  const LibraryRngSpec* vec_spec = library_rng_spec("bernoulli_logit_glm_rng");
+  require(
+      vec_spec != nullptr && vec_spec->family == LibraryRng::BernoulliLogitGlm,
+      "bernoulli_logit_glm_rng name lookup must keep vector alpha first");
+
+  // Direct helper parity: matrix X + scalar alpha.
+  Eigen::MatrixXd X(4, 3);
+  X << 1.0, -0.5, 0.25, -0.2, 0.8, 1.1, 0.0, 0.3, -1.5, 0.7, -0.9, 0.4;
+  Eigen::VectorXd beta(3);
+  beta << 0.6, -0.4, 0.8;
+  const double alpha = 0.35;
+  {
+    WaRng got_rng(2026), ref_rng(2026);
+    const RngArgument args[] = {
+        {X.data(), static_cast<size_t>(X.size()), false,
+         static_cast<size_t>(X.rows()), static_cast<size_t>(X.cols())},
+        {&alpha, 1, true, 0, 0},
+        {beta.data(), static_cast<size_t>(beta.size()), false, 0, 0}};
+    const RngDraw got = library_rng_draw(*scalar_spec, args, 3, got_rng);
+    const std::vector<int> want = stan::math::bernoulli_logit_glm_rng(
+        X, Eigen::VectorXd::Constant(X.rows(), alpha), beta, ref_rng.gen());
+    const std::vector<double> want_d(want.begin(), want.end());
+    require(got.values == want_d && got.rows == 4 && got.cols == 1 &&
+                same_stream(got_rng, ref_rng),
+            "bernoulli_logit_glm_rng scalar alpha helper parity");
+  }
+  // Empty design matrix (0 x 3): scalar alpha succeeds where 1-element vector
+  // fails check_consistent_size; non-finite alpha still rejects.
+  {
+    Eigen::MatrixXd X0(0, 3);
+    WaRng got_rng(2027), ref_rng(2027);
+    const RngArgument args[] = {
+        {nullptr, 0, false, 0, 3},
+        {&alpha, 1, true, 0, 0},
+        {beta.data(), static_cast<size_t>(beta.size()), false, 0, 0}};
+    const RngDraw got = library_rng_draw(*scalar_spec, args, 3, got_rng);
+    const std::vector<int> want = stan::math::bernoulli_logit_glm_rng(
+        X0, Eigen::VectorXd(0), beta, ref_rng.gen());
+    require(got.values.empty() && want.empty() && same_stream(got_rng, ref_rng),
+            "bernoulli_logit_glm_rng scalar alpha empty X");
+    expect_rng_reject(
+        "bernoulli_logit_glm_rng non-finite scalar alpha empty X", "Intercept",
+        [&](WaRng& rng) {
+          const double inf = std::numeric_limits<double>::infinity();
+          const RngArgument bad_args[] = {
+              {nullptr, 0, false, 0, 3},
+              {&inf, 1, true, 0, 0},
+              {beta.data(), static_cast<size_t>(beta.size()), false, 0, 0}};
+          (void)library_rng_draw(*scalar_spec, bad_args, 3, rng);
+        });
+  }
+  // Non-finite scalar alpha rejects without advancing stream.
+  expect_rng_reject(
+      "bernoulli_logit_glm_rng non-finite scalar alpha", "Intercept",
+      [&](WaRng& rng) {
+        const double inf = std::numeric_limits<double>::infinity();
+        const RngArgument args[] = {
+            {X.data(), static_cast<size_t>(X.size()), false, 4, 3},
+            {&inf, 1, true, 0, 0},
+            {beta.data(), static_cast<size_t>(beta.size()), false, 0, 0}};
+        (void)library_rng_draw(*scalar_spec, args, 3, rng);
+      });
+  // Statistical mean sanity check over 2000 draws.
+  {
+    WaRng stat_rng(31415);
+    Eigen::Vector4d sum = Eigen::Vector4d::Zero();
+    const int n_draws = 2000;
+    const RngArgument args[] = {
+        {X.data(), static_cast<size_t>(X.size()), false, 4, 3},
+        {&alpha, 1, true, 0, 0},
+        {beta.data(), static_cast<size_t>(beta.size()), false, 0, 0}};
+    for (int d = 0; d < n_draws; ++d) {
+      const RngDraw draw = library_rng_draw(*scalar_spec, args, 3, stat_rng);
+      for (int i = 0; i < 4; ++i) sum[i] += draw.values[i];
+    }
+    const Eigen::Vector4d eta = (X * beta).array() + alpha;
+    for (int i = 0; i < 4; ++i) {
+      const double p = 1.0 / (1.0 + std::exp(-eta[i]));
+      const double se = std::sqrt(p * (1.0 - p) / n_draws);
+      require(std::fabs(sum[i] / n_draws - p) < 5.0 * se,
+              "bernoulli_logit_glm_rng scalar alpha mean check");
+    }
+  }
+
+  // Full MIR lowering + execution: (matrix, real, vector).
+  {
+    using L = mir::UnsizedLeaf;
+    mir::FunDef f;
+    f.name = "glm_scalar";
+    f.arg_names = {"X", "a", "b"};
+    f.arg_views = {{0, L::Matrix}, {0, L::Real}, {0, L::Vector}};
+    f.results = {{1, L::Int}};
+    f.body = {make_ret(
+        make_call("bernoulli_logit_glm_rng",
+                  {make_var("X", f.arg_views[0]), make_var("a", f.arg_views[1]),
+                   make_var("b", f.arg_views[2])},
+                  f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_mat(4, 3), cb_real(), cb_vec(3)}, false, true);
+    require(lr.ok && lr.used_rng,
+            "MIR glm scalar alpha compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in(X.data(), X.data() + X.size());
+    in.push_back(alpha);
+    in.insert(in.end(), beta.data(), beta.data() + beta.size());
+    std::vector<double> out(static_cast<size_t>(lr.program->n_outputs()));
+    WaRng got_rng(4242), ref_rng(4242);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const std::vector<int> want = stan::math::bernoulli_logit_glm_rng(
+        X, Eigen::VectorXd::Constant(X.rows(), alpha), beta, ref_rng.gen());
+    require(out == std::vector<double>(want.begin(), want.end()) &&
+                same_stream(got_rng, ref_rng),
+            "MIR bernoulli_logit_glm_rng(matrix, real, vector) parity");
+  }
+  // Full MIR lowering + execution: (matrix, int, vector) promoted scalar int.
+  {
+    using L = mir::UnsizedLeaf;
+    mir::FunDef f;
+    f.name = "glm_int_alpha";
+    f.arg_names = {"X", "a", "b"};
+    f.arg_views = {{0, L::Matrix}, {0, L::Int}, {0, L::Vector}};
+    f.results = {{1, L::Int}};
+    f.body = {make_ret(
+        make_call("bernoulli_logit_glm_rng",
+                  {make_var("X", f.arg_views[0]), make_var("a", f.arg_views[1]),
+                   make_var("b", f.arg_views[2])},
+                  f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_mat(4, 3), cb_int(1), cb_vec(3)}, false, true);
+    require(lr.ok && lr.used_rng,
+            "MIR glm int alpha compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in(X.data(), X.data() + X.size());
+    in.insert(in.end(), beta.data(), beta.data() + beta.size());
+    std::vector<double> out(static_cast<size_t>(lr.program->n_outputs()));
+    WaRng got_rng(4243), ref_rng(4243);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const std::vector<int> want = stan::math::bernoulli_logit_glm_rng(
+        X, Eigen::VectorXd::Constant(X.rows(), 1.0), beta, ref_rng.gen());
+    require(out == std::vector<double>(want.begin(), want.end()) &&
+                same_stream(got_rng, ref_rng),
+            "MIR bernoulli_logit_glm_rng(matrix, int, vector) parity");
+  }
+  // Full MIR lowering + execution: (row_vector, real, vector).
+  {
+    using L = mir::UnsizedLeaf;
+    Eigen::RowVectorXd xr = X.row(0);
+    mir::FunDef f;
+    f.name = "glm_row_scalar";
+    f.arg_names = {"x", "a", "b"};
+    f.arg_views = {{0, L::RowVector}, {0, L::Real}, {0, L::Vector}};
+    f.results = {{1, L::Int}};
+    f.body = {make_ret(
+        make_call("bernoulli_logit_glm_rng",
+                  {make_var("x", f.arg_views[0]), make_var("a", f.arg_views[1]),
+                   make_var("b", f.arg_views[2])},
+                  f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_vec(3), cb_real(), cb_vec(3)}, false, true);
+    require(lr.ok && lr.used_rng,
+            "MIR glm row_vector scalar alpha compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in(xr.data(), xr.data() + xr.size());
+    in.push_back(alpha);
+    in.insert(in.end(), beta.data(), beta.data() + beta.size());
+    std::vector<double> out(static_cast<size_t>(lr.program->n_outputs()));
+    WaRng got_rng(4244), ref_rng(4244);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const std::vector<int> want = stan::math::bernoulli_logit_glm_rng(
+        Eigen::MatrixXd(xr), Eigen::VectorXd::Constant(1, alpha), beta,
+        ref_rng.gen());
+    require(out == std::vector<double>(want.begin(), want.end()) &&
+                same_stream(got_rng, ref_rng),
+            "MIR bernoulli_logit_glm_rng(row_vector, real, vector) parity");
+  }
+  // Full MIR lowering + execution: (matrix, vector, vector) unchanged.
+  {
+    using L = mir::UnsizedLeaf;
+    Eigen::VectorXd av(4);
+    av << -0.2, 0.3, 0.0, 0.5;
+    mir::FunDef f;
+    f.name = "glm_vec_alpha";
+    f.arg_names = {"X", "a", "b"};
+    f.arg_views = {{0, L::Matrix}, {0, L::Vector}, {0, L::Vector}};
+    f.results = {{1, L::Int}};
+    f.body = {make_ret(
+        make_call("bernoulli_logit_glm_rng",
+                  {make_var("X", f.arg_views[0]), make_var("a", f.arg_views[1]),
+                   make_var("b", f.arg_views[2])},
+                  f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_mat(4, 3), cb_vec(4), cb_vec(3)}, false, true);
+    require(lr.ok && lr.used_rng,
+            "MIR glm vec alpha compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in(X.data(), X.data() + X.size());
+    in.insert(in.end(), av.data(), av.data() + av.size());
+    in.insert(in.end(), beta.data(), beta.data() + beta.size());
+    std::vector<double> out(static_cast<size_t>(lr.program->n_outputs()));
+    WaRng got_rng(4245), ref_rng(4245);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const std::vector<int> want =
+        stan::math::bernoulli_logit_glm_rng(X, av, beta, ref_rng.gen());
+    require(out == std::vector<double>(want.begin(), want.end()) &&
+                same_stream(got_rng, ref_rng),
+            "MIR bernoulli_logit_glm_rng(matrix, vector, vector) parity");
+  }
+}
+
+static void test_prec_mvn_and_matrix_normal_rng() {
+  using namespace stanli;
+  const LibraryRngSpec* mvn_spec = library_rng_spec("multi_normal_prec_rng");
+  const LibraryRngSpec* matn_spec = library_rng_spec("matrix_normal_prec_rng");
+  require(mvn_spec != nullptr && matn_spec != nullptr,
+          "multi_normal_prec_rng / matrix_normal_prec_rng specs missing");
+
+  // multi_normal_prec_rng single vector + array[] vector.
+  Eigen::Vector2d mu(0.5, -1.2);
+  Eigen::Matrix2d S;
+  S << 2.0, 0.5, 0.5, 1.5;
+  {
+    WaRng got_rng(5001), ref_rng(5001);
+    const RngArgument args[] = {{mu.data(), 2, false, 0, 0},
+                                {S.data(), 4, false, 2, 2}};
+    const RngDraw got = library_rng_draw(*mvn_spec, args, 2, got_rng);
+    const Eigen::VectorXd want =
+        stan::math::multi_normal_prec_rng(mu, S, ref_rng.gen());
+    const std::vector<double> want_v(want.data(), want.data() + want.size());
+    require(same(got.values, want_v) && got.rows == 2 && got.cols == 1 &&
+                same_stream(got_rng, ref_rng),
+            "multi_normal_prec_rng single vector parity");
+  }
+  // Sample mean and covariance sanity check (cov = S^-1).
+  {
+    WaRng stat_rng(5002);
+    const int n_draws = 4000;
+    Eigen::Vector2d sum = Eigen::Vector2d::Zero();
+    Eigen::Matrix2d sum2 = Eigen::Matrix2d::Zero();
+    const RngArgument args[] = {{mu.data(), 2, false, 0, 0},
+                                {S.data(), 4, false, 2, 2}};
+    for (int d = 0; d < n_draws; ++d) {
+      const RngDraw draw = library_rng_draw(*mvn_spec, args, 2, stat_rng);
+      Eigen::Vector2d x(draw.values[0], draw.values[1]);
+      sum += x;
+      sum2 += x * x.transpose();
+    }
+    const Eigen::Vector2d mean = sum / n_draws;
+    const Eigen::Matrix2d cov = sum2 / n_draws - mean * mean.transpose();
+    const Eigen::Matrix2d want_cov = S.inverse();
+    require((mean - mu).cwiseAbs().maxCoeff() < 0.08 &&
+                (cov - want_cov).cwiseAbs().maxCoeff() < 0.12,
+            "multi_normal_prec_rng moments check");
+  }
+  // Errors without advancing stream.
+  expect_rng_reject("multi_normal_prec_rng non-PD", "positive definite",
+                    [&](WaRng& rng) {
+                      Eigen::Matrix2d bad;
+                      bad << -1.0, 0.0, 0.0, 1.0;
+                      const RngArgument args[] = {{mu.data(), 2, false, 0, 0},
+                                                  {bad.data(), 4, false, 2, 2}};
+                      (void)library_rng_draw(*mvn_spec, args, 2, rng);
+                    });
+  expect_rng_reject("multi_normal_prec_rng non-symmetric", "symmetric",
+                    [&](WaRng& rng) {
+                      Eigen::Matrix2d bad;
+                      bad << 2.0, 0.5, 0.9, 1.5;
+                      const RngArgument args[] = {{mu.data(), 2, false, 0, 0},
+                                                  {bad.data(), 4, false, 2, 2}};
+                      (void)library_rng_draw(*mvn_spec, args, 2, rng);
+                    });
+  expect_rng_reject("multi_normal_prec_rng size mismatch", "Rows of S",
+                    [&](WaRng& rng) {
+                      const double mu3[] = {0.0, 1.0, 2.0};
+                      const RngArgument args[] = {{mu3, 3, false, 0, 0},
+                                                  {S.data(), 4, false, 2, 2}};
+                      (void)library_rng_draw(*mvn_spec, args, 2, rng);
+                    });
+  // Full MIR lowering: single vector and array[3] vector[2].
+  {
+    using L = mir::UnsizedLeaf;
+    mir::FunDef f;
+    f.name = "mvn_prec";
+    f.arg_names = {"mu", "S"};
+    f.arg_views = {{0, L::Vector}, {0, L::Matrix}};
+    f.results = {{0, L::Vector}};
+    f.body = {make_ret(make_call(
+        "multi_normal_prec_rng",
+        {make_var("mu", f.arg_views[0]), make_var("S", f.arg_views[1])},
+        f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_vec(2), cb_mat(2, 2)}, false, true);
+    require(lr.ok && lr.used_rng,
+            "MIR multi_normal_prec_rng compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in{mu[0], mu[1]};
+    in.insert(in.end(), S.data(), S.data() + S.size());
+    std::vector<double> out(2);
+    WaRng got_rng(5010), ref_rng(5010);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const Eigen::VectorXd want =
+        stan::math::multi_normal_prec_rng(mu, S, ref_rng.gen());
+    require(same(out, std::vector<double>(want.data(), want.data() + 2)) &&
+                same_stream(got_rng, ref_rng),
+            "MIR multi_normal_prec_rng(vector, matrix) parity");
+  }
+  {
+    using L = mir::UnsizedLeaf;
+    std::vector<Eigen::VectorXd> mus(3);
+    mus[0] = Eigen::Vector2d(0.1, -0.2);
+    mus[1] = Eigen::Vector2d(1.0, 0.5);
+    mus[2] = Eigen::Vector2d(-0.7, 2.0);
+    mir::FunDef f;
+    f.name = "mvn_prec_arr";
+    f.arg_names = {"mu", "S"};
+    f.arg_views = {{1, L::Vector}, {0, L::Matrix}};
+    f.results = {{1, L::Vector}};
+    f.body = {make_ret(make_call(
+        "multi_normal_prec_rng",
+        {make_var("mu", f.arg_views[0]), make_var("S", f.arg_views[1])},
+        f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_vec_array(3, 2), cb_mat(2, 2)}, false, true);
+    require(lr.ok && lr.used_rng &&
+                lr.out_views[0].dims == std::vector<int64_t>({3, 2}),
+            "MIR multi_normal_prec_rng array compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in;
+    for (const auto& m : mus) in.insert(in.end(), m.data(), m.data() + 2);
+    in.insert(in.end(), S.data(), S.data() + S.size());
+    std::vector<double> out(6);
+    WaRng got_rng(5011), ref_rng(5011);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const std::vector<Eigen::VectorXd> want =
+        stan::math::multi_normal_prec_rng(mus, S, ref_rng.gen());
+    std::vector<double> want_flat;
+    for (const auto& w : want)
+      want_flat.insert(want_flat.end(), w.data(), w.data() + 2);
+    require(same(out, want_flat) && same_stream(got_rng, ref_rng),
+            "MIR multi_normal_prec_rng(array[] vector, matrix) parity");
+  }
+  // Empty array[0] vector[2] must defer its domain error to execution,
+  // preserving control dependence under a runtime guard.
+  {
+    using L = mir::UnsizedLeaf;
+    mir::FunDef f;
+    f.name = "mvn_prec_empty_guard";
+    f.arg_names = {"take", "mu", "S"};
+    f.arg_views = {{0, L::Real}, {1, L::Vector}, {0, L::Matrix}};
+    f.results = {{1, L::Vector}};
+    mir::Stmt if_s;
+    if_s.kind = mir::Stmt::IfElse;
+    if_s.cond = make_var("take", f.arg_views[0]);
+    if_s.body.push_back(make_ret(make_call(
+        "multi_normal_prec_rng",
+        {make_var("mu", f.arg_views[1]), make_var("S", f.arg_views[2])},
+        f.results[0])));
+    if_s.body.push_back(make_ret(make_var("mu", f.arg_views[1])));
+    f.body = {std::move(if_s)};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_real(), cb_vec_array(0, 2), cb_mat(2, 2)}, false, true);
+    require(
+        lr.ok,
+        "MIR multi_normal_prec_rng empty array guard must compile: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in{0.0};
+    in.insert(in.end(), S.data(), S.data() + S.size());
+    WaRng skip_rng(5012), untouched_rng(5012);
+    run.forward_values(in.data(), nullptr, &skip_rng);
+    require(same_stream(skip_rng, untouched_rng),
+            "untaken multi_normal_prec_rng empty array must not throw or "
+            "advance RNG");
+    in[0] = 1.0;
+    expect_rng_reject(
+        "executed multi_normal_prec_rng empty array",
+        "number of location parameter vectors is 0",
+        [&](WaRng& rng) { run.forward_values(in.data(), nullptr, &rng); });
+  }
+
+  // matrix_normal_prec_rng (2 x 3).
+  Eigen::MatrixXd Mu(2, 3);
+  Mu << 1.0, -0.5, 0.25, -1.0, 0.75, 2.0;
+  Eigen::Matrix2d Sigma;
+  Sigma << 2.0, 0.4, 0.4, 1.5;
+  Eigen::Matrix3d D;
+  D << 3.0, 0.2, -0.1, 0.2, 2.0, 0.3, -0.1, 0.3, 1.5;
+  {
+    WaRng got_rng(6001), ref_rng(6001);
+    const RngArgument args[] = {{Mu.data(), 6, false, 2, 3},
+                                {Sigma.data(), 4, false, 2, 2},
+                                {D.data(), 9, false, 3, 3}};
+    const RngDraw got = library_rng_draw(*matn_spec, args, 3, got_rng);
+    const Eigen::MatrixXd want =
+        stan::math::matrix_normal_prec_rng(Mu, Sigma, D, ref_rng.gen());
+    const std::vector<double> want_v(want.data(), want.data() + want.size());
+    require(same(got.values, want_v) && got.rows == 2 && got.cols == 3 &&
+                same_stream(got_rng, ref_rng),
+            "matrix_normal_prec_rng helper parity");
+  }
+  {
+    WaRng stat_rng(6002);
+    const int n_draws = 2000;
+    Eigen::MatrixXd sum = Eigen::MatrixXd::Zero(2, 3);
+    const RngArgument args[] = {{Mu.data(), 6, false, 2, 3},
+                                {Sigma.data(), 4, false, 2, 2},
+                                {D.data(), 9, false, 3, 3}};
+    for (int d = 0; d < n_draws; ++d) {
+      const RngDraw draw = library_rng_draw(*matn_spec, args, 3, stat_rng);
+      sum += Eigen::Map<const Eigen::MatrixXd>(draw.values.data(), 2, 3);
+    }
+    require((sum / n_draws - Mu).cwiseAbs().maxCoeff() < 0.08,
+            "matrix_normal_prec_rng mean check");
+  }
+  expect_rng_reject("matrix_normal_prec_rng non-symmetric Sigma", "symmetric",
+                    [&](WaRng& rng) {
+                      Eigen::Matrix2d bad;
+                      bad << 2.0, 0.4, 0.9, 1.5;
+                      const RngArgument args[] = {{Mu.data(), 6, false, 2, 3},
+                                                  {bad.data(), 4, false, 2, 2},
+                                                  {D.data(), 9, false, 3, 3}};
+                      (void)library_rng_draw(*matn_spec, args, 3, rng);
+                    });
+  expect_rng_reject("matrix_normal_prec_rng size mismatch Mu", "Rows of Sigma",
+                    [&](WaRng& rng) {
+                      Eigen::MatrixXd bad_mu = Eigen::MatrixXd::Zero(3, 3);
+                      const RngArgument args[] = {
+                          {bad_mu.data(), 9, false, 3, 3},
+                          {Sigma.data(), 4, false, 2, 2},
+                          {D.data(), 9, false, 3, 3}};
+                      (void)library_rng_draw(*matn_spec, args, 3, rng);
+                    });
+  // Full MIR lowering for matrix_normal_prec_rng.
+  {
+    using L = mir::UnsizedLeaf;
+    mir::FunDef f;
+    f.name = "matn_prec";
+    f.arg_names = {"Mu", "Sigma", "D"};
+    f.arg_views = {{0, L::Matrix}, {0, L::Matrix}, {0, L::Matrix}};
+    f.results = {{0, L::Matrix}};
+    f.body = {make_ret(make_call(
+        "matrix_normal_prec_rng",
+        {make_var("Mu", f.arg_views[0]), make_var("Sigma", f.arg_views[1]),
+         make_var("D", f.arg_views[2])},
+        f.results[0]))};
+    const ir::FunMap defs{{f.name, &f}};
+    const ir::LowerResult lr = ir::compile_standalone_function(
+        f, defs, {cb_mat(2, 3), cb_mat(2, 2), cb_mat(3, 3)}, false, true);
+    require(lr.ok && lr.used_rng && lr.out_views[0].rows == 2 &&
+                lr.out_views[0].cols == 3,
+            "MIR matrix_normal_prec_rng compile failed: " + lr.why);
+    ir::StanLirRunner run(lr.program);
+    std::vector<double> in(Mu.data(), Mu.data() + Mu.size());
+    in.insert(in.end(), Sigma.data(), Sigma.data() + Sigma.size());
+    in.insert(in.end(), D.data(), D.data() + D.size());
+    std::vector<double> out(6);
+    WaRng got_rng(6010), ref_rng(6010);
+    run.forward_values(in.data(), out.data(), &got_rng);
+    const Eigen::MatrixXd want =
+        stan::math::matrix_normal_prec_rng(Mu, Sigma, D, ref_rng.gen());
+    require(same(out, std::vector<double>(want.data(), want.data() + 6)) &&
+                same_stream(got_rng, ref_rng),
+            "MIR matrix_normal_prec_rng parity");
+  }
+}
+
+static void test_standalone_rng_functions() {
+  using namespace stanli;
+  using L = mir::UnsizedLeaf;
+
+  mir::FunDef helper;
+  helper.name = "helper_rng";
+  helper.arg_names = {"mu", "sigma"};
+  helper.arg_views = {{0, L::Real}, {0, L::Real}};
+  helper.results = {{0, L::Real}};
+  helper.body = {make_ret(
+      make_call("normal_rng",
+                {make_var("mu", {0, L::Real}), make_var("sigma", {0, L::Real})},
+                {0, L::Real}))};
+
+  mir::FunDef caller;
+  caller.name = "call_helper_rng";
+  caller.arg_names = {"mu", "sigma"};
+  caller.arg_views = {{0, L::Real}, {0, L::Real}};
+  caller.results = {{0, L::Real}};
+  caller.body = {make_ret(
+      make_call("helper_rng",
+                {make_var("mu", {0, L::Real}), make_var("sigma", {0, L::Real})},
+                {0, L::Real}, mir::Expr::Lib::UserDefined))};
+
+  const ir::FunMap defs{{helper.name, &helper}, {caller.name, &caller}};
+  // Default allow_rng=false must still refuse RNG in standalone functions.
+  const ir::LowerResult refused = ir::compile_standalone_function(
+      helper, defs, {cb_real(), cb_real()}, false);
+  require(!refused.ok && refused.why.find("outside generated quantities") !=
+                             std::string::npos,
+          "standalone RNG refused when allow_rng=false");
+
+  // allow_rng=true compiles, advances stream across sequential calls, and
+  // refuses missing runtime RNG cleanly.
+  const ir::LowerResult lr = ir::compile_standalone_function(
+      helper, defs, {cb_real(), cb_real()}, false, true);
+  require(lr.ok && lr.used_rng,
+          "standalone allow_rng=true compile failed: " + lr.why);
+  ir::StanLirRunner run(lr.program);
+  const double in[] = {1.5, 0.7};
+  double out = 0.0;
+  WaRng got_rng(9001), ref_rng(9001);
+  for (int i = 0; i < 3; ++i) {
+    run.forward_values(in, &out, &got_rng);
+    const double want = stan::math::normal_rng(1.5, 0.7, ref_rng.gen());
+    require(same({out}, {want}), "standalone normal_rng sequential parity");
+  }
+  require(same_stream(got_rng, ref_rng), "standalone normal_rng stream match");
+  const RngException missing_rng =
+      capture_rng_exception([&] { run.forward_values(in, &out, nullptr); });
+  require(missing_rng.kind != 0 &&
+              missing_rng.message.find("OP_RNG") != std::string::npos,
+          "standalone RNG without runtime stream throws cleanly");
+
+  // Calling a user-defined *_rng helper inside a standalone function also
+  // propagates allow_rng.
+  const ir::LowerResult clr = ir::compile_standalone_function(
+      caller, defs, {cb_real(), cb_real()}, false, true);
+  require(clr.ok && clr.used_rng,
+          "standalone user _rng helper compile failed: " + clr.why);
+  ir::StanLirRunner crun(clr.program);
+  WaRng cgot_rng(9002), cref_rng(9002);
+  crun.forward_values(in, &out, &cgot_rng);
+  const double cwant = stan::math::normal_rng(1.5, 0.7, cref_rng.gen());
+  require(same({out}, {cwant}) && same_stream(cgot_rng, cref_rng),
+          "standalone user _rng helper parity");
+}
 }  // namespace
 
 int main() {
@@ -863,6 +1491,9 @@ int main() {
     test_multi_normal_rng_helper_contract();
     test_multi_normal_rng_kernel_contract();
     test_empty_rng_arguments_reject();
+    test_bernoulli_logit_glm_rng_scalar_alpha();
+    test_prec_mvn_and_matrix_normal_rng();
+    test_standalone_rng_functions();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL %s\n", e.what());
     return 1;

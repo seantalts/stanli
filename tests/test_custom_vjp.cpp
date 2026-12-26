@@ -970,8 +970,10 @@ model { target += f(theta); }
   }
 }
 
-// A solver differentiates its callback itself, so a @vjp call in an ODE
-// right-hand side or an algebraic system does not compile.
+// A @vjp function called inside an ODE right-hand side or algebraic system (or
+// attached to the callback itself) runs its pullback during the solver's
+// reverse sweeps; values-only solves (generated quantities / data-only) still
+// run the primal alone.
 void solver_callbacks() {
   const std::string fns = R"(
 functions {
@@ -983,31 +985,51 @@ functions {
 }
 parameters { real<lower=0> k; }
 )";
-  const std::string want =
-      "@vjp function 'f' is not supported inside "
-      "solver callbacks";
-  expect_refused("ODE right-hand side", error_of([&] {
-                   (void)compile_source("ode_vjp", fns + R"(
+  const auto check_solver = [&](const std::string& name, const Run& r,
+                                double lp, double grad, double tol = 1e-6) {
+    const auto near_tol = [&](const std::string& what, double got,
+                              double want) {
+      if (!(std::fabs(got - want) <= tol * std::max(1.0, std::fabs(want)))) {
+        std::fprintf(stderr, "FAIL %s: got %.17g want %.17g\n", what.c_str(),
+                     got, want);
+        ++failures;
+      }
+    };
+    near_tol(name + ": log density", r.lp, lp);
+    expect_true(name + ": gradient size", r.grad.size() == 1);
+    if (!r.grad.empty()) near_tol(name + ": gradient 0", r.grad[0], grad);
+  };
+  const double k = 1.0;
+  // y' = -k y^3, y(0) = 1 -> y(1) = 1 / sqrt(1 + 2k).
+  // With f'(y) = 3y, sensitivity obeys s' = -4k y^2 s - y^3, s(0) = 0 ->
+  // s(1) = (1 - (1 + 2k)^(3/2)) / (3k (1 + 2k)^2).
+  const double y_ode = 1.0 / std::sqrt(1.0 + 2.0 * k);
+  const double dy_ode = (1.0 - std::pow(1.0 + 2.0 * k, 1.5)) /
+                        (3.0 * k * std::pow(1.0 + 2.0 * k, 2.0));
+  // Executor::gradient defaults to include_jacobian = true, so real<lower=0> k
+  // at log(k) = 0 contributes +1.0 to the unconstrained gradient.
+  check_solver("ODE right-hand side calling @vjp",
+               run("ode_vjp", fns + R"(
 model {
   array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0, {1.0}, k);
   target += ys[1][1];
 }
 )",
-                                        "{}");
-                 }),
-                 want);
-  expect_refused("algebraic system", error_of([&] {
-                   (void)compile_source("algebra_vjp", fns + R"(
+                   "{}", {std::log(k)}),
+               y_ode, dy_ode * k + 1.0);
+
+  // f(x) = x^2 = k -> x = sqrt(k); with f'(x) = 3x, dx/dk = 1 / (3 sqrt(k)).
+  check_solver("algebraic system calling @vjp",
+               run("algebra_vjp", fns + R"(
 model {
   vector[1] x = solve_newton(sys, [1.0]', k);
   target += x[1];
 }
 )",
-                                        "{}");
-                 }),
-                 want);
-  // The right-hand side itself has the @vjp: the solver would
-  // differentiate its body and ignore the pullback.
+                   "{}", {std::log(k)}),
+               std::sqrt(k), k / (3.0 * std::sqrt(k)) + 1.0);
+
+  // The right-hand side itself has @vjp: value is exp(-k), pullback gives 0.
   const std::string direct = R"(
 functions {
   tuple(real, vector, real) rhs_vjp(real t, vector y, real k, vector z,
@@ -1023,11 +1045,10 @@ model {
   target += ys[1][1];
 }
 )";
-  expect_refused("@vjp right-hand side", error_of([&] {
-                   (void)compile_source("ode_direct_vjp", direct, "{}");
-                 }),
-                 "@vjp function 'rhs' is not supported inside solver "
-                 "callbacks");
+  check_solver("@vjp right-hand side",
+               run("ode_direct_vjp", direct, "{}", {std::log(k)}), std::exp(-k),
+               1.0);
+
   const std::string system = R"(
 functions {
   tuple(vector, real) sys_vjp(vector x, real k, vector y, vector dy) {
@@ -1042,11 +1063,8 @@ model {
   target += x[1];
 }
 )";
-  expect_refused("@vjp algebraic system", error_of([&] {
-                   (void)compile_source("algebra_direct_vjp", system, "{}");
-                 }),
-                 "@vjp function 'sys' is not supported inside solver "
-                 "callbacks");
+  check_solver("@vjp algebraic system",
+               run("algebra_direct_vjp", system, "{}", {std::log(k)}), k, 1.0);
 
   // Where no derivative leaves the solve, the callback's primal serves and
   // the model compiles: a solve in generated quantities, and one in the

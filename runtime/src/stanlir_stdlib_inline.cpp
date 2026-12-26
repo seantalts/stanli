@@ -497,17 +497,21 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
         if (dc.ints->arguments[(size_t)k].integer != (k < n_int)) return no;
       for (int k = 0; k < n_int; ++k)
         if (!take(dc.ints->arguments[(size_t)k].len)) return no;
-      // A planned call takes one scalar per integer argument. Its slots
-      // write each of them into idata any number of times: once per element
-      // of a vector argument that the outcome broadcasts over, or never
-      // when that vector is empty. The inlined form reads the integers from
-      // input 0 itself and broadcasts them as the density does, so only
-      // the slots' sources need checking.
+      // A planned call packs each integer argument (scalar or 1D array) into
+      // input 0. Its slots write each packed integer into idata any number of
+      // times: once per element of a vector argument that the outcome
+      // broadcasts over, or never when that vector is empty. The inlined form
+      // reads the integers from input 0 itself and broadcasts them as the
+      // density does, so only the packed length and slots' sources need
+      // checking.
       if (dc.ints->planned()) {
+        int64_t total_ints = 0;
+        for (int k = 0; k < n_int; ++k)
+          total_ints += dc.ints->arguments[(size_t)k].len;
         const Type& it0 = m.type(m.in(op, 0));
-        if (it0.elem != Elem::F64 || it0.size() != n_int) return no;
+        if (it0.elem != Elem::F64 || it0.size() != total_ints) return no;
         for (const auto& slot : dc.ints->slots)
-          if (slot.second < 0 || slot.second >= n_int) return no;
+          if (slot.second < 0 || slot.second >= total_ints) return no;
       }
       first_real = 1;
     } else if (n_int == 1) {

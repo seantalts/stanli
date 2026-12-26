@@ -9,11 +9,13 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/mir_decode.hpp>
 #include <stanli/parfor_loop.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <algorithm>
@@ -1091,6 +1093,954 @@ void test_instrumented_reject_discards_pending() {
   check_close_scalar("reject_discard recovery grad", grad, 210.0, 1e-12);
 }
 
+Eval eval_grad_interp(const ir::StanLirProgram& prog, double eta) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  Eval out;
+  out.grad.assign(1, 0.0);
+  out.lp = runner.gradient(&eta, 1.0, out.grad.data());
+  return out;
+}
+
+Eval eval_grad_jit(const ir::StanLirProgram& prog, double eta,
+                   const std::string& label, bool expect_domain_error = false) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  ir::JitPolicy policy;
+  policy.mode = ir::JitMode::Force;
+  policy.count_runs = true;
+  ir::JitEntries e;
+  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
+  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
+  e.write_array = prog.plain_fn;
+  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
+  const bool expect_native = ir::jit_available();
+  if (expect_native)
+    expect_true(label + " JIT compiled", jit && jit->compiled());
+  runner.set_jit(jit);
+  Eval out;
+  out.grad.assign(1, 0.0);
+  try {
+    out.lp = runner.gradient(&eta, 1.0, out.grad.data());
+  } catch (const std::domain_error&) {
+    if (!expect_domain_error) throw;
+    if (expect_native)
+      expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
+    throw;
+  }
+  if (expect_native)
+    expect_true(label + " JIT executed native entry", jit->jit_runs() > 0);
+  return out;
+}
+
+void check_interp_and_jit_vs_ref(const std::string& label,
+                                 const std::string& src,
+                                 const std::string& ref_src,
+                                 const std::string& data_json,
+                                 const std::vector<double>& etas,
+                                 double tol = 1e-11) {
+  CompiledModel cm = compile_source(label, src, data_json);
+  CompiledModel ref_cm = compile_source(label + "_ref", ref_src, data_json);
+  Executor ref_ex(std::move(ref_cm.program));
+  for (double eta : etas) {
+    const std::string tag = label + " eta=" + std::to_string(eta);
+    const Eval want = eval_grad(ref_ex, {eta});
+    const Eval got_interp = eval_grad_interp(*cm.program.program, eta);
+    const Eval got_jit = eval_grad_jit(*cm.program.program, eta, label);
+    check_close_scalar(tag + " interp lp vs ref", got_interp.lp, want.lp, tol);
+    check_close_vec(tag + " interp grad vs ref", got_interp.grad, want.grad,
+                    tol);
+    check_close_scalar(tag + " jit lp vs ref", got_jit.lp, want.lp, tol);
+    check_close_vec(tag + " jit grad vs ref", got_jit.grad, want.grad, tol);
+    check_close_scalar(tag + " jit vs interp lp", got_jit.lp, got_interp.lp,
+                       1e-12);
+    check_close_vec(tag + " jit vs interp grad", got_jit.grad, got_interp.grad,
+                    1e-12);
+  }
+}
+
+void test_runtime_int_density_in_adaptive_while() {
+  // 1. Exact adaptive while-loop repro (short loop with break).
+  const std::string repro_src = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int n = start;
+  int terms_done = 0;
+  while (terms_done < 5) {
+    if (terms_done == 0) {
+      target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+    } else {
+      target += normal_lpdf(eta | n, 1.0);
+    }
+    if (eta > 0) break;
+    n += 1;
+    terms_done += 1;
+  }
+}
+)";
+  const std::string repro_ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  target += neg_binomial_2_log_lpmf(start | eta, 2.0);
+  if (eta <= 0) {
+    target += normal_lpdf(eta | start + 1, 1.0);
+    target += normal_lpdf(eta | start + 2, 1.0);
+    target += normal_lpdf(eta | start + 3, 1.0);
+    target += normal_lpdf(eta | start + 4, 1.0);
+  }
+}
+)";
+  check_interp_and_jit_vs_ref("adaptive_while_repro", repro_src, repro_ref,
+                              R"({"start": 2})", {-0.2, 0.5});
+  {
+    CompiledModel cm = compile_source("adaptive_while_repro_exact", repro_src,
+                                      R"({"start": 2})");
+    const Eval got =
+        eval_grad_jit(*cm.program.program, -0.2, "adaptive_while_repro_exact");
+    check_close_scalar("adaptive_while_repro lp=-52.41599", got.lp, -52.41599,
+                       1e-4);
+    check_close_scalar("adaptive_while_repro grad=19.63816", got.grad[0],
+                       19.63816, 1e-4);
+  }
+
+  // 2. neg_binomial_2_log_lpmf(n | ...) on every iteration (short loop).
+  const std::string nb_every_short = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int n = start;
+  int terms_done = 0;
+  while (terms_done < 5) {
+    int shadow_n = 999;
+    target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+    if (eta > 0) break;
+    n += 1;
+    terms_done += 1;
+  }
+}
+)";
+  const std::string nb_every_short_ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  target += neg_binomial_2_log_lpmf(start | eta, 2.0);
+  if (eta <= 0) {
+    for (k in 1:4)
+      target += neg_binomial_2_log_lpmf(start + k | eta, 2.0);
+  }
+}
+)";
+  check_interp_and_jit_vs_ref("nb_every_short", nb_every_short,
+                              nb_every_short_ref, R"({"start": 2})",
+                              {-0.2, 0.5});
+
+  // 3. Long adaptive while loop (> kUnrollFlagsMax = 32) forcing rolled
+  // while_loop + runtime_outcome_density.
+  const std::string nb_long = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int n = start;
+  int terms_done = 0;
+  while (terms_done < 50) {
+    target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+    if (eta > 0) break;
+    n += 1;
+    terms_done += 1;
+  }
+}
+)";
+  const std::string nb_long_ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  target += neg_binomial_2_log_lpmf(start | eta, 2.0);
+  if (eta <= 0) {
+    for (k in 1:49)
+      target += neg_binomial_2_log_lpmf(start + k | eta, 2.0);
+  }
+}
+)";
+  check_interp_and_jit_vs_ref("nb_long_while50", nb_long, nb_long_ref,
+                              R"({"start": 2})", {-0.2, 0.5});
+
+  // 4. Runtime-if modifying integer outcome outside any loop.
+  const std::string runtime_if_src = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int n = start;
+  if (eta > 0) n += 1;
+  target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+}
+)";
+  const std::string runtime_if_ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  if (eta > 0)
+    target += neg_binomial_2_log_lpmf(start + 1 | eta, 2.0);
+  else
+    target += neg_binomial_2_log_lpmf(start | eta, 2.0);
+}
+)";
+  check_interp_and_jit_vs_ref("runtime_if_nb", runtime_if_src, runtime_if_ref,
+                              R"({"start": 2})", {-0.2, 0.5});
+
+  // 5. poisson_lpmf, binomial_lpmf, and bernoulli_lpmf with runtime int
+  // outcomes inside runtime branches and rolled while (> 32).
+  const std::string other_discrete_src = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int n = start;
+  int b = 0;
+  if (eta > 0) {
+    n += 1;
+    b = 1;
+  }
+  target += poisson_lpmf(n | exp(eta));
+  target += binomial_lpmf(n | 10, inv_logit(eta));
+  target += bernoulli_lpmf(b | inv_logit(eta));
+  int k = 0;
+  while (k < 40) {
+    if (eta > 0.25) break;
+    target += poisson_lpmf(k | exp(eta));
+    k += 1;
+  }
+}
+)";
+  const std::string other_discrete_ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  if (eta > 0) {
+    target += poisson_lpmf(start + 1 | exp(eta));
+    target += binomial_lpmf(start + 1 | 10, inv_logit(eta));
+    target += bernoulli_lpmf(1 | inv_logit(eta));
+  } else {
+    target += poisson_lpmf(start | exp(eta));
+    target += binomial_lpmf(start | 10, inv_logit(eta));
+    target += bernoulli_lpmf(0 | inv_logit(eta));
+  }
+  if (eta <= 0.25) {
+    for (k in 0:39)
+      target += poisson_lpmf(k | exp(eta));
+  }
+}
+)";
+  check_interp_and_jit_vs_ref("other_discrete_runtime_int", other_discrete_src,
+                              other_discrete_ref, R"({"start": 2})",
+                              {-0.2, 0.1, 0.5});
+
+  // 6. Adaptive while with both continue and break.
+  const std::string break_continue_src = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int n = start;
+  int terms_done = 0;
+  while (terms_done < 5) {
+    if (eta > 0) break;
+    if (terms_done == 1 && eta < -1.0) {
+      terms_done += 1;
+      continue;
+    }
+    target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+    n += 1;
+    terms_done += 1;
+  }
+}
+)";
+  const std::string break_continue_ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  if (eta <= 0) {
+    target += neg_binomial_2_log_lpmf(start | eta, 2.0);
+    if (eta < -1.0) {
+      target += neg_binomial_2_log_lpmf(start + 1 | eta, 2.0);
+      target += neg_binomial_2_log_lpmf(start + 2 | eta, 2.0);
+      target += neg_binomial_2_log_lpmf(start + 3 | eta, 2.0);
+    } else {
+      target += neg_binomial_2_log_lpmf(start + 1 | eta, 2.0);
+      target += neg_binomial_2_log_lpmf(start + 2 | eta, 2.0);
+      target += neg_binomial_2_log_lpmf(start + 3 | eta, 2.0);
+      target += neg_binomial_2_log_lpmf(start + 4 | eta, 2.0);
+    }
+  }
+}
+)";
+  check_interp_and_jit_vs_ref("break_continue_while", break_continue_src,
+                              break_continue_ref, R"({"start": 2})",
+                              {-1.5, -0.2, 0.5});
+
+  // 7. Invalid negative n inside runtime branch: must stay valid when skipped
+  // and reject cleanly when taken (under both interp and JIT).
+  const std::string neg_n_src = R"(
+parameters { real eta; }
+model {
+  int n = 2;
+  if (eta > 0) n = -1;
+  target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+}
+)";
+  {
+    CompiledModel cm = compile_source("runtime_neg_n", neg_n_src);
+    const Eval ok_i = eval_grad_interp(*cm.program.program, -0.2);
+    const Eval ok_j =
+        eval_grad_jit(*cm.program.program, -0.2, "runtime_neg_n_ok");
+    expect_true("runtime_neg_n skipped interp finite",
+                std::isfinite(ok_i.lp) && std::isfinite(ok_i.grad[0]));
+    expect_true("runtime_neg_n skipped jit finite",
+                std::isfinite(ok_j.lp) && std::isfinite(ok_j.grad[0]));
+    bool threw_interp = false;
+    try {
+      (void)eval_grad_interp(*cm.program.program, 0.5);
+    } catch (const std::domain_error&) {
+      threw_interp = true;
+    }
+    bool threw_jit = false;
+    try {
+      (void)eval_grad_jit(*cm.program.program, 0.5, "runtime_neg_n_bad",
+                          /*expect_domain_error=*/true);
+    } catch (const std::domain_error&) {
+      threw_jit = true;
+    }
+    expect_true("runtime_neg_n taken interp throws domain_error", threw_interp);
+    expect_true("runtime_neg_n taken jit throws domain_error", threw_jit);
+  }
+
+  // 8. Effectful integer arguments must not be double-evaluated when density()
+  // dispatches to runtime_outcome_density / runtime_int_density.
+  const std::string effect_arg_src = R"(
+functions {
+  int outcome_lp(real x) {
+    target += x;
+    return x > 0 ? 1 : 2;
+  }
+}
+parameters { real eta; }
+model {
+  target += poisson_lpmf(outcome_lp(eta) | exp(eta));
+}
+)";
+  const std::string effect_arg_ref = R"(
+parameters { real eta; }
+model {
+  target += eta;
+  target += poisson_lpmf((eta > 0 ? 1 : 2) | exp(eta));
+}
+)";
+  check_interp_and_jit_vs_ref("effect_arg_single", effect_arg_src,
+                              effect_arg_ref, "{}", {-0.2, 0.1, 0.5});
+
+  const std::string effect_arg_binom_src = R"(
+functions {
+  int y_lp(real x) {
+    target += 0.5 * x;
+    return 1;
+  }
+  int n_lp(real x) {
+    target += 0.25 * x;
+    return x > 0 ? 4 : 5;
+  }
+}
+parameters { real eta; }
+model {
+  target += binomial_lpmf(y_lp(eta) | n_lp(eta), inv_logit(eta));
+}
+)";
+  const std::string effect_arg_binom_ref = R"(
+parameters { real eta; }
+model {
+  target += 0.75 * eta;
+  if (eta > 0)
+    target += binomial_lpmf(1 | 4, inv_logit(eta));
+  else
+    target += binomial_lpmf(1 | 5, inv_logit(eta));
+}
+)";
+  check_interp_and_jit_vs_ref("effect_arg_binom_second", effect_arg_binom_src,
+                              effect_arg_binom_ref, "{}", {-0.2, 0.1, 0.5});
+}
+
+void test_u1_runtime_int_and_data_fixes() {
+  // Helper for multi-parameter models (InterpRunner + JitRunner guarded on
+  // ir::jit_available()).
+  auto check_multi = [](const std::string& label, const std::string& src,
+                        const std::string& ref_src,
+                        const std::string& data_json,
+                        const std::vector<std::vector<double>>& pts,
+                        double tol = 1e-10) {
+    CompiledModel cm = compile_source(label, src, data_json);
+    CompiledModel ref_cm = compile_source(label + "_ref", ref_src, data_json);
+    Executor ref_ex(std::move(ref_cm.program));
+    const auto& prog = *cm.program.program;
+    ir::JitPolicy policy;
+    policy.mode = ir::JitMode::Force;
+    policy.count_runs = true;
+    ir::JitEntries e;
+    e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
+    e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
+    e.write_array = prog.plain_fn;
+    auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
+    const bool expect_native = ir::jit_available();
+    if (expect_native)
+      expect_true(label + " JIT compiled", jit && jit->compiled());
+    for (size_t pi = 0; pi < pts.size(); ++pi) {
+      const auto& pt = pts[pi];
+      const std::string tag = label + " pt=" + std::to_string(pi);
+      const Eval want = eval_grad(ref_ex, pt);
+      ir::InterpRunner r_i(*prog.module, prog.ad, prog.plain_fn);
+      Eval gi;
+      gi.grad.assign(pt.size(), 0.0);
+      gi.lp = r_i.gradient(pt.data(), 1.0, gi.grad.data());
+      ir::InterpRunner r_j(*prog.module, prog.ad, prog.plain_fn);
+      r_j.set_jit(jit);
+      Eval gj;
+      gj.grad.assign(pt.size(), 0.0);
+      gj.lp = r_j.gradient(pt.data(), 1.0, gj.grad.data());
+      if (expect_native) expect_true(tag + " JIT ran", jit->jit_runs() > 0);
+      check_close_scalar(tag + " interp lp", gi.lp, want.lp, tol);
+      check_close_vec(tag + " interp grad", gi.grad, want.grad, tol);
+      check_close_scalar(tag + " jit lp", gj.lp, want.lp, tol);
+      check_close_vec(tag + " jit grad", gj.grad, want.grad, tol);
+      check_close_scalar(tag + " jit==interp lp", gj.lp, gi.lp, 1e-12);
+      check_close_vec(tag + " jit==interp grad", gj.grad, gi.grad, 1e-12);
+    }
+  };
+
+  // 1. A1.1: rolled for-loop with exits exceeding kUnrollMax (no refusal).
+  {
+    const std::string src = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  int y = start;
+  for (i in 1:40) {
+    if (i > 10 && eta > 100.0) continue;
+    if (i == 1) y += 1;
+    target += poisson_lpmf(y | exp(eta));
+  }
+}
+)";
+    const std::string ref = R"(
+data { int<lower=0> start; }
+parameters { real eta; }
+model {
+  target += 40 * poisson_lpmf(start + 1 | exp(eta));
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a1_1_unroll_cap_poisson", src, ref,
+                                R"({"start": 2})", {-0.3, 0.4});
+  }
+
+  // 2. A1.2: 1D array[] int runtime outcomes (poisson_lpmf + binomial_lpmf)
+  // plus negative outcome domain error.
+  {
+    const std::string src = R"(
+parameters { real eta; }
+model {
+  array[3] int ys = {0, 1, 2};
+  array[3] int ns = {3, 4, 5};
+  if (eta > 0) {
+    ys[2] = 3;
+    ns[1] = 4;
+  }
+  target += poisson_lpmf(ys | exp(eta));
+  target += binomial_lpmf(ys | ns, inv_logit(eta));
+}
+)";
+    const std::string ref = R"(
+parameters { real eta; }
+model {
+  if (eta > 0) {
+    target += poisson_lpmf({0, 3, 2} | exp(eta));
+    target += binomial_lpmf({0, 3, 2} | {4, 4, 5}, inv_logit(eta));
+  } else {
+    target += poisson_lpmf({0, 1, 2} | exp(eta));
+    target += binomial_lpmf({0, 1, 2} | {3, 4, 5}, inv_logit(eta));
+  }
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a1_2_array_int_outcomes", src, ref, "{}",
+                                {-0.4, 0.4});
+    const std::string bad_src = R"(
+parameters { real eta; }
+model {
+  array[3] int ys = {0, 1, 2};
+  if (eta > 0) ys[1] = -1;
+  target += poisson_lpmf(ys | exp(eta));
+}
+)";
+    CompiledModel bad_cm = compile_source("u1_a1_2_neg", bad_src, "{}");
+    const Eval ok = eval_grad_jit(*bad_cm.program.program, -0.3, "u1_a1_2_ok");
+    expect_true("u1_a1_2_ok finite", std::isfinite(ok.lp));
+    bool threw_i = false, threw_j = false;
+    try {
+      (void)eval_grad_interp(*bad_cm.program.program, 0.3);
+    } catch (const std::domain_error&) {
+      threw_i = true;
+    }
+    try {
+      (void)eval_grad_jit(*bad_cm.program.program, 0.3, "u1_a1_2_neg",
+                          /*expect_domain_error=*/true);
+    } catch (const std::domain_error&) {
+      threw_j = true;
+    }
+    expect_true("u1_a1_2_neg interp throws", threw_i);
+    expect_true("u1_a1_2_neg jit throws", threw_j);
+  }
+
+  // 3. A1.3: All 5 GLM densities with runtime integer outcomes (both array[]
+  // int and scalar int broadcast).
+  {
+    const std::string glm_data = R"({
+      "X": [[1.0, -0.5], [0.2, 0.8], [-0.4, 0.3], [0.7, -0.2]]
+    })";
+    const std::string bern_src = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  array[4] int y = {0, 1, 0, 1};
+  int ys = 0;
+  if (alpha > 0) {
+    y[1] = 1;
+    ys = 1;
+  }
+  target += bernoulli_logit_glm_lpmf(y | X, alpha, beta);
+  target += bernoulli_logit_glm_lpmf(ys | X, alpha, beta);
+}
+)";
+    const std::string bern_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  if (alpha > 0) {
+    target += bernoulli_logit_glm_lpmf({1, 1, 0, 1} | X, alpha, beta);
+    target += bernoulli_logit_glm_lpmf(1 | X, alpha, beta);
+  } else {
+    target += bernoulli_logit_glm_lpmf({0, 1, 0, 1} | X, alpha, beta);
+    target += bernoulli_logit_glm_lpmf(0 | X, alpha, beta);
+  }
+}
+)";
+    check_multi("u1_a1_3_bern_glm", bern_src, bern_ref, glm_data,
+                {{-0.2, 0.3, -0.1}, {0.3, -0.2, 0.4}});
+
+    const std::string pois_src = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  array[4] int y = {1, 2, 0, 3};
+  int ys = 1;
+  if (alpha > 0) {
+    y[3] = 2;
+    ys = 2;
+  }
+  target += poisson_log_glm_lpmf(y | X, alpha, beta);
+  target += poisson_log_glm_lpmf(ys | X, alpha, beta);
+}
+)";
+    const std::string pois_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; }
+model {
+  if (alpha > 0) {
+    target += poisson_log_glm_lpmf({1, 2, 2, 3} | X, alpha, beta);
+    target += poisson_log_glm_lpmf(2 | X, alpha, beta);
+  } else {
+    target += poisson_log_glm_lpmf({1, 2, 0, 3} | X, alpha, beta);
+    target += poisson_log_glm_lpmf(1 | X, alpha, beta);
+  }
+}
+)";
+    check_multi("u1_a1_3_pois_glm", pois_src, pois_ref, glm_data,
+                {{-0.2, 0.3, -0.1}, {0.3, -0.2, 0.4}});
+
+    const std::string nb_src = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; real<lower=0> phi; }
+model {
+  array[4] int y = {1, 0, 2, 3};
+  int ys = 1;
+  if (alpha > 0) {
+    y[2] = 4;
+    ys = 0;
+  }
+  target += neg_binomial_2_log_glm_lpmf(y | X, alpha, beta, phi);
+  target += neg_binomial_2_log_glm_lpmf(ys | X, alpha, beta, phi);
+}
+)";
+    const std::string nb_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real alpha; vector[2] beta; real<lower=0> phi; }
+model {
+  if (alpha > 0) {
+    target += neg_binomial_2_log_glm_lpmf({1, 4, 2, 3} | X, alpha, beta, phi);
+    target += neg_binomial_2_log_glm_lpmf(0 | X, alpha, beta, phi);
+  } else {
+    target += neg_binomial_2_log_glm_lpmf({1, 0, 2, 3} | X, alpha, beta, phi);
+    target += neg_binomial_2_log_glm_lpmf(1 | X, alpha, beta, phi);
+  }
+}
+)";
+    check_multi("u1_a1_3_nb2_glm", nb_src, nb_ref, glm_data,
+                {{-0.2, 0.3, -0.1, 0.5}, {0.3, -0.2, 0.4, 0.8}});
+
+    const std::string cat_src = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[3] alpha; matrix[2, 3] beta; }
+model {
+  array[4] int y = {1, 2, 3, 1};
+  int ys = 2;
+  if (s > 0) {
+    y[1] = 3;
+    ys = 1;
+  }
+  target += categorical_logit_glm_lpmf(y | X, alpha, beta);
+  target += categorical_logit_glm_lpmf(ys | X, alpha, beta);
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string cat_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[3] alpha; matrix[2, 3] beta; }
+model {
+  if (s > 0) {
+    target += categorical_logit_glm_lpmf({3, 2, 3, 1} | X, alpha, beta);
+    target += categorical_logit_glm_lpmf(1 | X, alpha, beta);
+  } else {
+    target += categorical_logit_glm_lpmf({1, 2, 3, 1} | X, alpha, beta);
+    target += categorical_logit_glm_lpmf(2 | X, alpha, beta);
+  }
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    check_multi("u1_a1_3_cat_glm", cat_src, cat_ref, glm_data,
+                {{-0.2, 0.1, -0.1, 0.2, 0.3, -0.2, 0.1, -0.3, 0.2, 0.05},
+                 {0.3, -0.1, 0.2, -0.2, 0.1, 0.3, -0.2, 0.1, -0.1, 0.2}});
+
+    const std::string ord_src = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[2] beta; ordered[2] c; }
+model {
+  array[4] int y = {1, 2, 3, 2};
+  int ys = 1;
+  if (s > 0) {
+    y[4] = 3;
+    ys = 3;
+  }
+  target += ordered_logistic_glm_lpmf(y | X, beta, c);
+  target += ordered_logistic_glm_lpmf(ys | X, beta, c);
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string ord_ref = R"(
+data { matrix[4, 2] X; }
+parameters { real s; vector[2] beta; ordered[2] c; }
+model {
+  if (s > 0) {
+    target += ordered_logistic_glm_lpmf({1, 2, 3, 3} | X, beta, c);
+    target += ordered_logistic_glm_lpmf(3 | X, beta, c);
+  } else {
+    target += ordered_logistic_glm_lpmf({1, 2, 3, 2} | X, beta, c);
+    target += ordered_logistic_glm_lpmf(1 | X, beta, c);
+  }
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    check_multi("u1_a1_3_ord_glm", ord_src, ord_ref, glm_data,
+                {{-0.2, 0.3, -0.1, -0.5, 0.2}, {0.3, -0.2, 0.4, -0.3, 0.5}});
+  }
+
+  // 4. A3: 7-param wiener_lpdf and wiener_{lcdf,lccdf}_unnorm reject length-1
+  // containers alongside length-N vectors, and broadcast actual scalars.
+  {
+    const std::string bad_src = R"(
+data { vector[3] y; }
+parameters {
+  real<lower=0.1> alpha;
+  real<lower=0.01, upper=0.2> tau;
+  real<lower=0.1, upper=0.9> beta;
+  real delta;
+  real<lower=0.0, upper=0.5> sv;
+  real<lower=0.0, upper=0.2> sz;
+  real<lower=0.0, upper=0.2> st0;
+}
+model {
+  vector[1] a1 = rep_vector(alpha, 1);
+  vector[1] t1 = rep_vector(tau, 1);
+  vector[1] b1 = rep_vector(beta, 1);
+  vector[1] d1 = rep_vector(delta, 1);
+  vector[1] sv1 = rep_vector(sv, 1);
+  vector[1] sz1 = rep_vector(sz, 1);
+  vector[1] st1 = rep_vector(st0, 1);
+  target += wiener_lpdf(y | a1, t1, b1, d1, sv1, sz1, st1);
+  target += wiener_lcdf_unnorm(y, a1, t1, b1, d1, sv1, sz1, st1);
+  target += wiener_lccdf_unnorm(y, a1, t1, b1, d1, sv1, sz1, st1);
+}
+)";
+    bool threw_vec1 = false;
+    try {
+      (void)compile_source("u1_a3_wiener7_vec1_reject", bad_src,
+                           R"({"y": [0.6, 0.85, 1.1]})");
+    } catch (const CompileError& err) {
+      threw_vec1 = std::string(err.what()).find("arguments differ in length") !=
+                   std::string::npos;
+    }
+    expect_true("u1_a3_wiener7 rejects vector[1] with vector[3]", threw_vec1);
+
+    // Rewrite the decoded MIR so the 7 parameter args are actual scalars
+    // (alpha..st0) beside vector[3] y, matching Stan Math's scalar broadcast.
+    const std::string ref_src = R"(
+data { vector[3] y; }
+parameters {
+  real<lower=0.1> alpha;
+  real<lower=0.01, upper=0.2> tau;
+  real<lower=0.1, upper=0.9> beta;
+  real delta;
+  real<lower=0.0, upper=0.5> sv;
+  real<lower=0.0, upper=0.2> sz;
+  real<lower=0.0, upper=0.2> st0;
+}
+model {
+  for (i in 1:3) {
+    target += wiener_lpdf(y[i] | alpha, tau, beta, delta, sv, sz, st0);
+    target += wiener_lcdf_unnorm(y[i], alpha, tau, beta, delta, sv, sz, st0);
+    target += wiener_lccdf_unnorm(y[i], alpha, tau, beta, delta, sv, sz, st0);
+  }
+}
+)";
+    const std::string data_json = R"({"y": [0.6, 0.85, 1.1]})";
+    mir::Program prog = decode_program(stanc("u1_a3_wiener7_bcast", bad_src));
+    const std::vector<std::pair<std::string, std::string>> scalar_map = {
+        {"a1", "alpha"}, {"t1", "tau"}, {"b1", "beta"}, {"d1", "delta"},
+        {"sv1", "sv"},   {"sz1", "sz"}, {"st1", "st0"},
+    };
+    auto rewrite_expr = [&](auto&& self, mir::Expr& ex) -> void {
+      if (ex.kind == mir::Expr::FunApp &&
+          (ex.name == "wiener_lpdf" || ex.name == "wiener_lcdf_unnorm" ||
+           ex.name == "wiener_lccdf_unnorm")) {
+        for (size_t k = 1; k < ex.args.size(); ++k) {
+          for (const auto& [from, to] : scalar_map) {
+            if (ex.args[k].kind == mir::Expr::Var && ex.args[k].name == from) {
+              ex.args[k].name = to;
+              ex.args[k].unsized.depth = 0;
+              ex.args[k].unsized.leaf = mir::UnsizedLeaf::Real;
+            }
+          }
+        }
+      }
+      for (mir::Expr& a : ex.args) self(self, a);
+    };
+    auto rewrite_stmt = [&](auto&& self, mir::Stmt& st) -> void {
+      if (st.kind == mir::Stmt::TargetPE) rewrite_expr(rewrite_expr, st.target);
+      if (st.kind == mir::Stmt::Assignment) rewrite_expr(rewrite_expr, st.rhs);
+      if (st.kind == mir::Stmt::Decl && st.has_init)
+        rewrite_expr(rewrite_expr, st.init);
+      for (mir::Expr& ex : st.fn_args) rewrite_expr(rewrite_expr, ex);
+      for (mir::Stmt& sub : st.body) self(self, sub);
+    };
+    for (mir::Stmt& st : prog.log_prob) rewrite_stmt(rewrite_stmt, st);
+
+    ir::ModelLowerOptions mlo;
+    mlo.params_len = 7;
+    std::map<std::string, int64_t> pidx = {
+        {"alpha", 0}, {"tau", 1}, {"beta", 2}, {"delta", 3},
+        {"sv", 4},    {"sz", 5},  {"st0", 6},
+    };
+    mlo.read_param = [&](const mir::Stmt& st, ir::ParamRead* out) -> bool {
+      if (st.decl_id.empty() || !pidx.count(st.decl_id)) return false;
+      *out = ir::ParamRead{};
+      out->offset = pidx[st.decl_id];
+      out->raw_len = 1;
+      out->con.len = 1;
+      out->con.active = true;
+      out->con.static_var = true;
+      return true;
+    };
+    mlo.bind_data = [&](const std::string& name, ir::OuterValue* ov,
+                        std::vector<double>* vals) -> bool {
+      if (name != "y") return false;
+      *ov = ir::OuterValue{};
+      ov->kind = ViewKind::Vector;
+      ov->len = 3;
+      ov->dims = {3};
+      ov->active = false;
+      ov->static_var = false;
+      *vals = {0.6, 0.85, 1.1};
+      return true;
+    };
+    ir::ModelPasses mp;
+    mp.vectorize_for_interp = true;
+    ir::LowerResult lr = ir::lower_mir_model(prog.log_prob, mlo, mp);
+    expect_true("u1_a3_wiener7_bcast scalar lowers: " + lr.why, lr.ok);
+    const std::vector<double> pt = {0.2, 0.0, 0.0, 0.3, -1.0, -1.2, -1.2};
+    const std::vector<double> c_pt = {
+        std::exp(pt[0]),
+        0.01 + 0.19 / (1.0 + std::exp(-pt[1])),
+        0.1 + 0.8 / (1.0 + std::exp(-pt[2])),
+        pt[3],
+        0.5 / (1.0 + std::exp(-pt[4])),
+        0.2 / (1.0 + std::exp(-pt[5])),
+        0.2 / (1.0 + std::exp(-pt[6])),
+    };
+    mir::Program sref = decode_program(stanc("u1_a3_wiener7_sref", ref_src));
+    ir::LowerResult sr = ir::lower_mir_model(sref.log_prob, mlo, mp);
+    expect_true("u1_a3_wiener7_sref lowers: " + sr.why, sr.ok);
+    ir::InterpRunner r_ref(*sr.program->module, sr.program->ad,
+                           sr.program->plain_fn);
+    Eval want_s;
+    want_s.grad.assign(7, 0.0);
+    want_s.lp = r_ref.gradient(c_pt.data(), 1.0, want_s.grad.data());
+    ir::InterpRunner r_i(*lr.program->module, lr.program->ad,
+                         lr.program->plain_fn);
+    Eval gi;
+    gi.grad.assign(7, 0.0);
+    gi.lp = r_i.gradient(c_pt.data(), 1.0, gi.grad.data());
+    ir::JitPolicy policy;
+    policy.mode = ir::JitMode::Force;
+    policy.count_runs = true;
+    ir::JitEntries je;
+    je.fwd = lr.program->ad.fwdbwd_fn != ir::kNone ? lr.program->ad.fwdbwd_fn
+                                                   : lr.program->ad.fwd_fn;
+    je.bwd = lr.program->ad.fwdbwd_fn != ir::kNone ? ir::kNone
+                                                   : lr.program->ad.bwd_fn;
+    je.write_array = lr.program->plain_fn;
+    auto jit = ir::JitRunner::compile(*lr.program->module, je, policy,
+                                      "u1_a3_wiener7_bcast");
+    if (ir::jit_available())
+      expect_true("u1_a3_wiener7_bcast JIT compiled", jit && jit->compiled());
+    ir::InterpRunner r_j(*lr.program->module, lr.program->ad,
+                         lr.program->plain_fn);
+    r_j.set_jit(jit);
+    Eval gj;
+    gj.grad.assign(7, 0.0);
+    gj.lp = r_j.gradient(c_pt.data(), 1.0, gj.grad.data());
+    if (ir::jit_available())
+      expect_true("u1_a3_wiener7_bcast JIT ran", jit->jit_runs() > 0);
+    check_close_scalar("u1_a3_wiener7_bcast interp lp", gi.lp, want_s.lp, 1e-8);
+    check_close_vec("u1_a3_wiener7_bcast interp grad", gi.grad, want_s.grad,
+                    1e-8);
+    check_close_scalar("u1_a3_wiener7_bcast jit lp", gj.lp, want_s.lp, 1e-8);
+    check_close_vec("u1_a3_wiener7_bcast jit grad", gj.grad, want_s.grad, 1e-8);
+  }
+
+  // 5. A4: integer data array first read in promoted real context under control
+  // flow (with extern_ints enabled via write_array / lower_model).
+  {
+    const std::string src = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real acc = 0.0;
+  if (s > 0) {
+    acc = dot_product(to_vector(y), rep_vector(s, 4));
+  }
+  target += acc + normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string ref = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real total = y[1] + y[2] + y[3] + y[4];
+  if (s > 0) target += total * s;
+  target += normal_lpdf(s | 0, 1);
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a4_int_data_under_cf", src, ref,
+                                R"({"y": [1, 2, 3, 4]})", {-0.3, 0.5});
+
+    // Speculative rolled loop that refuses and retries unrolled after a
+    // promoted int-data array read under control flow (must not corrupt
+    // root ops across LoopSnapshot / Builder::rollback()).
+    const std::string retry_src = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real acc = 0.0;
+  for (i in 1:4) {
+    if (s > 0 && i == 2) {
+      acc += dot_product(to_vector(y), rep_vector(s, 4));
+    }
+    if (i == 3) {
+      vector[i] tmp = rep_vector(s, i);
+      acc += sum(tmp);
+    }
+  }
+  target += acc + normal_lpdf(s | 0, 1);
+}
+)";
+    const std::string retry_ref = R"(
+data { array[4] int y; }
+parameters { real s; }
+model {
+  real total = y[1] + y[2] + y[3] + y[4];
+  if (s > 0) target += total * s;
+  target += 3.0 * s + normal_lpdf(s | 0, 1);
+}
+)";
+    check_interp_and_jit_vs_ref("u1_a4_int_data_speculative_retry", retry_src,
+                                retry_ref, R"({"y": [1, 2, 3, 4]})",
+                                {-0.3, 0.5});
+  }
+
+  // 6. B10: poisson_binomial_{lpmf,cdf,lcdf,lccdf} with runtime scalar int and
+  // runtime array[] int outcomes.
+  {
+    const std::string src = R"(
+parameters { real eta; }
+model {
+  vector[4] theta = inv_logit([eta - 0.5, eta, eta + 0.3, eta - 0.2]');
+  int y = 1;
+  array[2] int ys = {1, 2};
+  if (eta > 0) {
+    y = 3;
+    ys[2] = 3;
+  }
+  target += poisson_binomial_lpmf(y | theta);
+  target += poisson_binomial_cdf(y | theta);
+  target += poisson_binomial_lcdf(y | theta);
+  target += poisson_binomial_lccdf(y | theta);
+  target += poisson_binomial_lpmf(ys | theta);
+  target += poisson_binomial_cdf(ys | theta);
+  target += poisson_binomial_lcdf(ys | theta);
+  target += poisson_binomial_lccdf(ys | theta);
+}
+)";
+    const std::string ref = R"(
+parameters { real eta; }
+model {
+  vector[4] theta = inv_logit([eta - 0.5, eta, eta + 0.3, eta - 0.2]');
+  if (eta > 0) {
+    target += poisson_binomial_lpmf(3 | theta);
+    target += poisson_binomial_cdf(3 | theta);
+    target += poisson_binomial_lcdf(3 | theta);
+    target += poisson_binomial_lccdf(3 | theta);
+    target += poisson_binomial_lpmf({1, 3} | theta);
+    target += poisson_binomial_cdf({1, 3} | theta);
+    target += poisson_binomial_lcdf({1, 3} | theta);
+    target += poisson_binomial_lccdf({1, 3} | theta);
+  } else {
+    target += poisson_binomial_lpmf(1 | theta);
+    target += poisson_binomial_cdf(1 | theta);
+    target += poisson_binomial_lcdf(1 | theta);
+    target += poisson_binomial_lccdf(1 | theta);
+    target += poisson_binomial_lpmf({1, 2} | theta);
+    target += poisson_binomial_cdf({1, 2} | theta);
+    target += poisson_binomial_lcdf({1, 2} | theta);
+    target += poisson_binomial_lccdf({1, 2} | theta);
+  }
+}
+)";
+    check_interp_and_jit_vs_ref("u1_b10_poisson_binomial_rt", src, ref, "{}",
+                                {-0.4, 0.4}, 1e-10);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1129,5 +2079,7 @@ int main() {
   test_instrumented_shared_site();
   test_instrumented_multi_sweep_jacobian();
   test_instrumented_reject_discards_pending();
+  test_runtime_int_density_in_adaptive_while();
+  test_u1_runtime_int_and_data_fixes();
   return finish("test_stateful_loops");
 }

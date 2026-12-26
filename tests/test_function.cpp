@@ -727,6 +727,48 @@ int main() {
                 local_res.dims == std::vector<int64_t>{5},
             "standalone UDF local sum(x) folds into extent");
     }
+
+    // Standalone functions may invoke ODE and algebraic solvers directly.
+    {
+      Function solver_fn(
+          "functions {\n"
+          "  vector rhs(real t, vector y, real k) { return -k * y; }\n"
+          "  vector sys(vector x, real k) { return [x[1] * x[1] - k]'; }\n"
+          "  real both(real k) {\n"
+          "    array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, k);\n"
+          "    vector[1] x = solve_newton(sys, [1.0]', k);\n"
+          "    return ys[1][1] + x[1];\n"
+          "  }\n"
+          "}\n",
+          "both");
+      DataMap arg;
+      arg.set_real("k", 0.4);
+      const DataMap::Entry out = solver_fn(arg);
+      const double want = std::exp(-0.4) + std::sqrt(0.4);
+      check(
+          !out.is_int && out.r.size() == 1 && std::fabs(out.r[0] - want) < 1e-6,
+          "standalone function calls ode_rk45 and solve_newton");
+
+      Function nested_fn(
+          "functions {\n"
+          "  vector rhs(real t, vector y, real x) { return -x * y; }\n"
+          "  vector sys(vector x, real target_y) {\n"
+          "    array[1] vector[1] ys = ode_rk45(rhs, [1.0]', 0.0, {1.0}, "
+          "x[1]);\n"
+          "    return [ys[1][1] - target_y]';\n"
+          "  }\n"
+          "  real solve_rate(real target_y) {\n"
+          "    return solve_newton(sys, [0.5]', target_y)[1];\n"
+          "  }\n"
+          "}\n",
+          "solve_rate");
+      DataMap target_arg;
+      target_arg.set_real("target_y", 0.5);
+      const DataMap::Entry root = nested_fn(target_arg);
+      check(!root.is_int && root.r.size() == 1 &&
+                std::fabs(root.r[0] - std::log(2.0)) < 1e-5,
+            "standalone solve_newton callback calls ode_rk45 with Jacobian");
+    }
   } catch (const std::exception& e) {
     std::printf("FAIL unexpected exception: %s\n", e.what());
     ++failures;

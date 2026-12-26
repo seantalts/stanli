@@ -50,7 +50,7 @@ transformed parameters {
   matrix[2,2] corr = [[1, rho], [rho, 1]];
   matrix[2,2] lcorr = cholesky_decompose(corr);
   vector[2] p = softmax(x);
-  vector[77] observed;
+  vector[78] observed;
   observed[1] = probe(add_diag(s, x)); // add_diag
   observed[2] = probe(append_array({x[1], x[2]}, {v[1]})); // append_array
   observed[3] = probe(append_col(m, x)); // append_col
@@ -114,19 +114,20 @@ transformed parameters {
   observed[61] = probe(size({x[1], x[2]})); // size
   observed[62] = probe(softmax(v)); // softmax
   observed[63] = probe(sub_col(m, 1, 2, 2)); // sub_col
-  observed[64] = probe(sum(m)); // sum
-  observed[65] = probe(tail(v, 2)); // tail
-  observed[66] = probe(tcrossprod(m)); // tcrossprod
-  observed[67] = probe(to_array_1d(v)); // to_array_1d
-  observed[68] = probe(to_matrix(v, 1, 3)); // to_matrix
-  observed[69] = probe(to_row_vector(m)); // to_row_vector
-  observed[70] = probe(to_vector(m)); // to_vector
-  observed[71] = probe(transpose(m)); // transpose
-  observed[72] = probe(variance(v)); // variance
-  observed[73] = probe(v .^ (1.5 + 0.0625 * theta[8])); // operator.^
-  observed[74] = probe(m ./ (1 + m)); // operator./
-  observed[75] = probe(m .* (1 + m)); // operator.*
-  observed[76] = probe(x' / s); // operator/
-  observed[77] = probe(s \ x); // operator\
+  observed[64] = probe(sub_row(m, 1, 2, 2)); // sub_row
+  observed[65] = probe(sum(m)); // sum
+  observed[66] = probe(tail(v, 2)); // tail
+  observed[67] = probe(tcrossprod(m)); // tcrossprod
+  observed[68] = probe(to_array_1d(v)); // to_array_1d
+  observed[69] = probe(to_matrix(v, 1, 3)); // to_matrix
+  observed[70] = probe(to_row_vector(m)); // to_row_vector
+  observed[71] = probe(to_vector(m)); // to_vector
+  observed[72] = probe(transpose(m)); // transpose
+  observed[73] = probe(variance(v)); // variance
+  observed[74] = probe(v .^ (1.5 + 0.0625 * theta[8])); // operator.^
+  observed[75] = probe(m ./ (1 + m)); // operator./
+  observed[76] = probe(m .* (1 + m)); // operator.*
+  observed[77] = probe(x' / s); // operator/
+  observed[78] = probe(s \ x); // operator\
 }
 model { target += sum(observed); }

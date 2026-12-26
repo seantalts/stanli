@@ -42,7 +42,7 @@ macOS (arm64, `--as-cran --no-manual --no-examples --no-vignettes`): 0 errors |
 
 ## Notes on the package
 
-* Source package size. The staged tarball is ~2.68 MiB (~951 files,
+* Source package size. The staged tarball is ~2.73 MiB (~961 files,
   longest path 75 characters), including the native `veclift` JIT library
   and bundled `inst/js/stanc.js` (2.69 MB).
 * Zero bundled Eigen and zero `stan/math/rev/` includes. The package links
@@ -60,7 +60,7 @@ macOS (arm64, `--as-cran --no-manual --no-examples --no-vignettes`): 0 errors |
 * Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, staged C/C++ sources
   compile with 0 errors and 0 warnings on Apple clang 21.0.0 and GCC.
 * Bundled headers. The package needs a newer Stan Math than StanHeaders
-  ships, so `src/include/` holds the pinned Stan Math (435 files, trimmed from
+  ships, so `src/include/` holds the pinned Stan Math (437 files, trimmed from
   946), Stan (36 files), and RapidJSON (24 files) headers that its
   sources include.
 * Licenses of bundled code. The package's own code is BSD 3-Clause, and

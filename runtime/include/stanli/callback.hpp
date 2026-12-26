@@ -11,6 +11,7 @@
 #include <memory>
 
 #include <map>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -77,6 +78,11 @@ struct RetainedCallback {
 
 enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 
+namespace ir {
+class RegionCalls;
+struct RegionValue;
+}  // namespace ir
+
 // Compile `f` for `spec` into spec.prog, or leave it null and say why in
 // spec.prog_why. `funs` supplies the user-function table `f` may call into.
 // `args` are the callback's bound arguments after its leading formals; an
@@ -86,7 +92,9 @@ enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 bool compile_callback_program(
     RetainedCallback& spec, CallbackFamily family, const mir::FunDef& f,
     const std::map<std::string, const mir::FunDef*>& funs, int n_y,
-    const std::vector<RhsArg>& args, bool values_only);
+    const std::vector<RhsArg>& args, bool values_only,
+    const std::function<bool(const mir::Expr&, ir::RegionCalls&,
+                             ir::RegionValue*)>& higher_order = {});
 
 // spec.prog again when the solvers may use its own double Jacobian instead
 // of a nested var evaluation (exact_direct_callback); null otherwise, with
@@ -120,23 +128,15 @@ std::vector<Active> pack_callback_arguments(
     const mir::Expr& arg = exprs[i];
     RhsArg binding;
     if (arg.unsized.leaf == mir::UnsizedLeaf::Int) {
-      if (!runtime_values && !is_data(i)) {
-        fail("integer callback argument " + std::to_string(i - begin + 1) +
-             " is not data");
-        continue;
-      }
       binding.is_int = true;
       auto values = get_ints(i, binding);
       if (values) {
         binding.ints = std::move(*values);
-      } else if (runtime_values) {
+      } else {
         auto value = get_active(i, binding);
         binding.is_param = true;
         binding.len = value.second;
         active.push_back(std::move(value.first));
-      } else {
-        fail("integer callback argument must be known at compile time");
-        continue;
       }
     } else if (!runtime_values && is_data(i)) {
       std::vector<double> values = get_reals(i, binding);

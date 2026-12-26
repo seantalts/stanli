@@ -42,7 +42,9 @@
 #include <stan/math/prim/prob/logistic_rng.hpp>
 #include <stan/math/prim/prob/loglogistic_rng.hpp>
 #include <stan/math/prim/prob/lognormal_rng.hpp>
+#include <stan/math/prim/prob/matrix_normal_prec_rng.hpp>
 #include <stan/math/prim/prob/multi_normal_cholesky_rng.hpp>
+#include <stan/math/prim/prob/multi_normal_prec_rng.hpp>
 #include <stan/math/prim/prob/multi_normal_rng.hpp>
 #include <stan/math/prim/prob/multi_student_t_cholesky_rng.hpp>
 #include <stan/math/prim/prob/multi_student_t_rng.hpp>
@@ -543,6 +545,21 @@ constexpr LibraryRngSpec kLibraryRngs[] = {
      3,
      {kMatrix, kVector, kVector},
      RngResultKind::IntArray},
+    {LibraryRng::BernoulliLogitGlmScalar,
+     "bernoulli_logit_glm_rng",
+     3,
+     {kMatrix, kReal, kVector},
+     RngResultKind::IntArray},
+    {LibraryRng::MultiNormalPrec,
+     "multi_normal_prec_rng",
+     2,
+     {kVector, kMatrix},
+     RngResultKind::Vector},
+    {LibraryRng::MatrixNormalPrec,
+     "matrix_normal_prec_rng",
+     3,
+     {kMatrix, kMatrix, kMatrix},
+     RngResultKind::Matrix},
 };
 
 Eigen::VectorXd rng_vector(const RngArgument& arg) {
@@ -701,6 +718,32 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
     case LibraryRng::BernoulliLogitGlm:
       return rng_result(m::bernoulli_logit_glm_rng(
           rng_matrix(a[0]), rng_vector(a[1]), rng_vector(a[2]), g));
+    case LibraryRng::BernoulliLogitGlmScalar: {
+      const Eigen::MatrixXd x = rng_matrix(a[0]);
+      const double alpha = a[1].data[0];
+      const Eigen::VectorXd beta = rng_vector(a[2]);
+      // Stan Math's VectorBuilder<true, int, double>::type collapses to int
+      // instead of std::vector<int>, so expand the scalar intercept to a
+      // length-M vector before calling upstream (and check finiteness even
+      // when M == 0). Pinned upstream stanc3 currently exposes only the
+      // vector-intercept signature from Stan source.
+      const Eigen::VectorXd alpha_vec =
+          Eigen::VectorXd::Constant(x.rows(), alpha);
+      const std::vector<int> draw =
+          m::bernoulli_logit_glm_rng(x, alpha_vec, beta, g);
+      if (x.rows() == 0)
+        m::check_finite("bernoulli_logit_glm_rng", "Intercept", alpha);
+      return rng_result(draw);
+    }
+    case LibraryRng::MultiNormalPrec:
+      if (a[0].rows != 0)
+        return rng_result(
+            m::multi_normal_prec_rng(rng_locations(a[0]), rng_matrix(a[1]), g));
+      return rng_result(
+          m::multi_normal_prec_rng(rng_vector(a[0]), rng_matrix(a[1]), g));
+    case LibraryRng::MatrixNormalPrec:
+      return rng_result(m::matrix_normal_prec_rng(
+          rng_matrix(a[0]), rng_matrix(a[1]), rng_matrix(a[2]), g));
   }
   throw std::logic_error("unknown library RNG family");
 }

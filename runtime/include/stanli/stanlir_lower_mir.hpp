@@ -327,26 +327,33 @@ using CallbackArg = RhsArg;
 //
 // f(t, y, args...) -> vector[n_y]: inputs t, y, theta, x_r. The program is
 // multi-sweep: one forward, then a reverse sweep per output row.
+using HigherOrderFn =
+    std::function<bool(const mir::Expr&, RegionCalls&, RegionValue*)>;
+
 LowerResult compile_ode_callback(const mir::FunDef& f, const FunMap& funs,
                                  int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only = false);
+                                 bool values_only = false,
+                                 const HigherOrderFn& higher_order = {});
 // f(t, y, y', args...) -> vector[n_y]: inputs t, y, y', theta, x_r.
 LowerResult compile_dae_callback(const mir::FunDef& f, const FunMap& funs,
                                  int n_y, const std::vector<CallbackArg>& args,
-                                 bool values_only = false);
+                                 bool values_only = false,
+                                 const HigherOrderFn& higher_order = {});
 // f(x, args...) -> vector[n_x], called through the ODE convention on a
 // definition with a leading time formal (algebra.hpp's
 // with_leading_time). `f` must already have that formal.
 LowerResult compile_algebra_callback(const mir::FunDef& f_with_time,
                                      const FunMap& funs, int n_x,
                                      const std::vector<CallbackArg>& args,
-                                     bool values_only = false);
+                                     bool values_only = false,
+                                     const HigherOrderFn& higher_order = {});
 // integrand(x, xc, args...) -> real: inputs x (as t), xc (as y, length 1),
 // theta, x_r.
 LowerResult compile_quadrature_callback(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args,
-                                        bool values_only = false);
+                                        bool values_only = false,
+                                        const HigherOrderFn& higher_order = {});
 
 // Wraps function `fn` of `m` as a program: runs reverse AD on it when
 // `gradient` is set, and otherwise only lays out its values. The caller
@@ -367,7 +374,9 @@ std::shared_ptr<StanLirProgram> make_program(std::shared_ptr<Module> m,
 LowerResult compile_standalone_function(const mir::FunDef& f,
                                         const FunMap& funs,
                                         const std::vector<CallbackArg>& args,
-                                        bool fold_reals = false);
+                                        bool fold_reals = false,
+                                        bool allow_rng = false,
+                                        const HigherOrderFn& higher_order = {});
 
 // One parameter leaf as transform_inits reads and writes it.
 struct TransformInitsParam {

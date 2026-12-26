@@ -3800,6 +3800,337 @@ void test_binomial_inv_logit_post_vectorize() {
   }
 }
 
+void test_vectorize_perm_insert() {
+  auto const_ivec = [](Builder& b, const std::vector<double>& vals) {
+    Module& m = b.module();
+    const uint32_t at = (uint32_t)m.pool.size();
+    m.pool.insert(m.pool.end(), vals.begin(), vals.end());
+    Type t = Type::vec((int32_t)vals.size(), Elem::I32);
+    t.flags = kData;
+    return b.emit1(OpKind::Const, 0, {}, t, at);
+  };
+  // 1) 1D bijective permutation Insert vectorizes to Gather with inverse perm.
+  {
+    constexpr int N = 12;
+    std::vector<double> perm(N), x_data(N), w_data(N);
+    for (int i = 0; i < N; ++i) {
+      perm[(size_t)i] = (double)((i * 5 + 3) % N);
+      x_data[(size_t)i] = -0.4 + 0.15 * i;
+      w_data[(size_t)i] = 0.5 + 0.1 * ((i * 3) % 7);
+    }
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId c = b.extract(th, {i32(b, 1)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId pv = const_ivec(b, perm);
+          std::vector<double> zeros(N, 0.0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1), {b.constant_vec(zeros)},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId eta = add(b, mul(b, a, b.extract(x, {i})), c);
+                const ValueId y = b.unary(UnaryOp::InvLogit, eta);
+                const ValueId idx = b.extract(pv, {i});
+                return std::vector<ValueId>{b.insert(slot[0], {idx}, y)};
+              });
+          b.target_add(
+              b.reduce(ReduceOp::Sum, mul(b, acc[0], b.constant_vec(w_data))));
+        },
+        x_data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("perm 1D: loop vectorized", st.loops_vectorized, 1);
+    expect_count("perm 1D: no For left", count(after, OpKind::For), 0);
+    expect_count("perm 1D: emits Gather", count(after, OpKind::Gather), 1);
+    check_parity("perm 1D interp", before, after, {{0.7, -0.3}, {-1.2, 0.9}},
+                 1e-12);
+    check_parity("perm 1D native", before, after, {{0.7, -0.3}, {-1.2, 0.9}},
+                 1e-12, true);
+  }
+  // 2) 2D matrix written via flat transpose permutation (row-major ->
+  // col-major).
+  {
+    constexpr int R = 6, C = 5, N = R * C;
+    std::vector<double> perm(N), x_data(N), w_data(N);
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c)
+        perm[(size_t)(r * C + c)] = (double)(r + c * R);
+    for (int i = 0; i < N; ++i) {
+      x_data[(size_t)i] = -0.7 + 0.08 * i;
+      w_data[(size_t)i] = 0.25 + 0.05 * (i % 11);
+    }
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(2));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId c = b.extract(th, {i32(b, 1)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId pv = const_ivec(b, perm);
+          const ValueId init = b.reshape(
+              b.constant_vec(std::vector<double>(N, 0.0)), Type::mat(R, C));
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1), {init},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId eta = add(b, mul(b, a, b.extract(x, {i})), c);
+                const ValueId y = b.unary(UnaryOp::InvLogit, eta);
+                const ValueId idx = b.extract(pv, {i});
+                return std::vector<ValueId>{b.insert(slot[0], {idx}, y)};
+              });
+          const ValueId flat = b.reshape(acc[0], Type::vec(N));
+          b.target_add(
+              b.reduce(ReduceOp::Sum, mul(b, flat, b.constant_vec(w_data))));
+        },
+        x_data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("perm 2D: loop vectorized", st.loops_vectorized, 1);
+    expect_count("perm 2D: no For left", count(after, OpKind::For), 0);
+    expect_count("perm 2D: emits Gather", count(after, OpKind::Gather), 1);
+    check_parity("perm 2D interp", before, after, {{0.6, -0.2}, {-0.8, 1.1}},
+                 1e-12);
+    check_parity("perm 2D native", before, after, {{0.6, -0.2}, {-0.8, 1.1}},
+                 1e-12, true);
+  }
+  // 3) Duplicate and out-of-range index tables must NOT vectorize.
+  for (int bad_kind : {0, 1}) {
+    constexpr int N = 8;
+    std::vector<double> idx_tbl(N), x_data(N);
+    for (int i = 0; i < N; ++i) {
+      idx_tbl[(size_t)i] = (double)((i + 1) % N);
+      x_data[(size_t)i] = 0.2 * (i + 1);
+    }
+    if (bad_kind == 0)
+      idx_tbl[3] = idx_tbl[0];  // duplicate
+    else
+      idx_tbl[3] = (double)N;  // out of range
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId pv = const_ivec(b, idx_tbl);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId y = mul(b, a, b.extract(x, {i}));
+                const ValueId idx = b.extract(pv, {i});
+                return std::vector<ValueId>{b.insert(slot[0], {idx}, y)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        x_data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    const std::string tag = bad_kind == 0 ? "perm dup: " : "perm oob: ";
+    expect_count(tag + "kept loop", st.loops_vectorized, 0);
+    expect_count(tag + "For remains", count(after, OpKind::For), 1);
+  }
+  // 4) Carried read of slot with non-identity permutation must NOT vectorize.
+  {
+    constexpr int N = 8;
+    std::vector<double> perm(N), x_data(N);
+    for (int i = 0; i < N; ++i) {
+      perm[(size_t)i] = (double)((i + 1) % N);
+      x_data[(size_t)i] = 0.25 * (i + 1);
+    }
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId a = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId pv = const_ivec(b, perm);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1),
+              {b.constant_vec(std::vector<double>(N, 1.0))},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId prev = b.extract(slot[0], {i});
+                const ValueId y = add(b, prev, mul(b, a, b.extract(x, {i})));
+                const ValueId idx = b.extract(pv, {i});
+                return std::vector<ValueId>{b.insert(slot[0], {idx}, y)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        x_data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    expect_count("perm carried read: kept loop", st.loops_vectorized, 0);
+    expect_count("perm carried read: For remains", count(after, OpKind::For),
+                 1);
+  }
+}
+
+void test_vectorize_pow_unspread() {
+  constexpr int N = 32;
+  std::vector<double> x_data(N);
+  for (int i = 0; i < N; ++i) x_data[(size_t)i] = 0.25 + 0.05 * i;
+  // 1) pow(vec, scalar) with active scalar exponent stays unspread (no Gather).
+  for (uint8_t law : {uint8_t{0}, static_cast<uint8_t>(kPowZeroBaseGuarded)}) {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId e = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId y =
+                    b.binary(BinaryOp::Pow, b.extract(x, {i}), e, law);
+                return std::vector<ValueId>{b.insert(slot[0], {i}, y)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        x_data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    const std::string tag =
+        law == 0 ? "pow vec^scalar law0: " : "pow vec^scalar guarded: ";
+    expect_count(tag + "loop vectorized", st.loops_vectorized, 1);
+    expect_count(tag + "zero Gather", count(after, OpKind::Gather), 0);
+    int pow_law = -1;
+    for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+      const ir::Op op = after.m.op(oi);
+      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Pow)
+        pow_law = op.law;
+    }
+    expect_count(tag + "preserves law", pow_law, (int)law);
+    check_parity(tag + "interp", before, after, {{1.7}, {0.5}, {-0.8}}, 1e-12);
+    check_parity(tag + "native", before, after, {{1.7}, {0.5}, {-0.8}}, 1e-12,
+                 true);
+  }
+  // 2) pow(scalar, vec) with active scalar base stays unspread (no Gather).
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId base = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId y =
+                    b.binary(BinaryOp::Pow, base, b.extract(x, {i}));
+                return std::vector<ValueId>{b.insert(slot[0], {i}, y)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        x_data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("pow scalar^vec: loop vectorized", st.loops_vectorized, 1);
+    expect_count("pow scalar^vec: zero Gather", count(after, OpKind::Gather),
+                 0);
+    check_parity("pow scalar^vec interp", before, after, {{1.5}, {2.7}}, 1e-12);
+    check_parity("pow scalar^vec native", before, after, {{1.5}, {2.7}}, 1e-12,
+                 true);
+  }
+  // 3) pow(scalar, vec) with cancelling extreme exponents preserves descending
+  // accumulation order (finite 1e308, not inf) in both interp and native JIT.
+  {
+    std::vector<double> extreme(N, 0.0);
+    extreme[0] = 1e308;
+    extreme[1] = 1e308;
+    extreme[2] = -1e308;
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId base = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const auto acc = b.for_loop(
+              i32(b, 0), i32(b, N - 1),
+              {b.constant_vec(std::vector<double>(N, 0.0))},
+              [&](ValueId i, const std::vector<ValueId>& slot) {
+                const ValueId y =
+                    b.binary(BinaryOp::Pow, base, b.extract(x, {i}));
+                return std::vector<ValueId>{b.insert(slot[0], {i}, y)};
+              });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        extreme);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("pow scalar^vec extreme: loop vectorized", st.loops_vectorized,
+                 1);
+    expect_count("pow scalar^vec extreme: zero Gather",
+                 count(after, OpKind::Gather), 0);
+    for (bool native : {false, true}) {
+      auto c = compile(after, native);
+      const Outcome r = evaluate(*c, {1.0});
+      const std::string tag = native ? "pow scalar^vec extreme native"
+                                     : "pow scalar^vec extreme interp";
+      expect_true(tag + " ok", !r.threw);
+      expect_true(tag + " lp", r.lp == (double)N);
+      expect_true(tag + " grad finite 1e308",
+                  r.grad.size() == 1 && r.grad[0] == 1e308);
+    }
+    check_parity("pow scalar^vec extreme interp", before, after, {{1.0}}, 0.0);
+    check_parity("pow scalar^vec extreme native", before, after, {{1.0}}, 0.0,
+                 true);
+  }
+  // 4) Shared active scalar across multiple Pow ops keeps a shared Gather so
+  // per-lane cancellation matches the loop (grad == 0, not -inf).
+  {
+    std::vector<double> data(2 * N);
+    for (int i = 0; i < N; ++i) {
+      data[(size_t)i] = 1e308;
+      data[(size_t)(N + i)] = -1e308;
+    }
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId base = b.extract(th, {i32(b, 0)});
+          const ValueId x = b.data(Type::vec(N), 0);
+          const ValueId z = b.data(Type::vec(N), N);
+          const auto acc =
+              b.for_loop(i32(b, 0), i32(b, N - 1),
+                         {b.constant_vec(std::vector<double>(N, 0.0))},
+                         [&](ValueId i, const std::vector<ValueId>& slot) {
+                           const ValueId p1 =
+                               b.binary(BinaryOp::Pow, base, b.extract(x, {i}));
+                           const ValueId p2 =
+                               b.binary(BinaryOp::Pow, base, b.extract(z, {i}));
+                           return std::vector<ValueId>{
+                               b.insert(slot[0], {i}, add(b, p1, p2))};
+                         });
+          b.target_add(b.reduce(ReduceOp::Sum, acc[0]));
+        },
+        data);
+    Prog after = before;
+    PassStats st;
+    pass_vectorize_for_interp(after.m, after.fn, &st);
+    pass_dce_and_cleanup(after.m, after.fn);
+    expect_count("pow shared scalar: loop vectorized", st.loops_vectorized, 1);
+    expect_count("pow shared scalar: retains shared Gather",
+                 count(after, OpKind::Gather), 1);
+    for (bool native : {false, true}) {
+      auto c = compile(after, native);
+      const Outcome r = evaluate(*c, {1.0});
+      const std::string tag =
+          native ? "pow shared scalar native" : "pow shared scalar interp";
+      expect_true(tag + " ok", !r.threw);
+      expect_true(tag + " lp", r.lp == (double)(2 * N));
+      expect_true(tag + " grad == 0", r.grad.size() == 1 && r.grad[0] == 0.0);
+    }
+    check_parity("pow shared scalar interp", before, after, {{1.0}}, 0.0);
+    check_parity("pow shared scalar native", before, after, {{1.0}}, 0.0, true);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -3841,5 +4172,7 @@ int main() {
            test_m5_fuse_elementwise_into_loops},
           {"binomial_inv_logit_post_vectorize",
            test_binomial_inv_logit_post_vectorize},
+          {"vectorize_perm_insert", test_vectorize_perm_insert},
+          {"vectorize_pow_unspread", test_vectorize_pow_unspread},
       });
 }

@@ -3128,7 +3128,10 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             contrib = 0.0;
             break;
           }
-          if (s.opcode == OP_LOG_SUM_EXP && uop.n_in != 1) break;
+          if ((s.opcode == OP_LOG_SUM_EXP || s.opcode == OP_SUM_VEC ||
+               s.opcode == OP_MEAN) &&
+              uop.n_in != 1)
+            break;
           const ValueId out = m.out(uop, 0);
           const double bcast =
               (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;

@@ -1424,3 +1424,70 @@ test_that("sample_model() and sample_more() cap default parallel_chains under _R
   expect_identical(run_capture(sample_model(model, chains = 4, seed = 1L)), 4L)
   expect_identical(run_capture(sample_more(fit)), 4L)
 })
+
+test_that("discrete densities accept runtime integer outcomes in adaptive while loops", {
+  skip_without_runtime()
+  code <- "
+    data { int<lower=0> start; }
+    parameters { real eta; }
+    model {
+      int n = start;
+      int terms_done = 0;
+      while (terms_done < 5) {
+        if (terms_done == 0) {
+          target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+        } else {
+          target += normal_lpdf(eta | n, 1.0);
+        }
+        if (eta > 0) break;
+        n += 1;
+        terms_done += 1;
+      }
+    }"
+  unrolled_code <- "
+    data { int<lower=0> start; }
+    parameters { real eta; }
+    model {
+      target += neg_binomial_2_log_lpmf(start | eta, 2.0);
+      if (eta <= 0) {
+        target += normal_lpdf(eta | start + 1, 1.0);
+        target += normal_lpdf(eta | start + 2, 1.0);
+        target += normal_lpdf(eta | start + 3, 1.0);
+        target += normal_lpdf(eta | start + 4, 1.0);
+      }
+    }"
+  m <- stanli_model(code = code, data = list(start = 2L))
+  ref <- stanli_model(code = unrolled_code, data = list(start = 2L))
+
+  g_neg <- log_prob_grad(m, -0.2)
+  r_neg <- log_prob_grad(ref, -0.2)
+  expect_equal(g_neg$lp, -52.41599, tolerance = 1e-4)
+  expect_equal(g_neg$grad, 19.63816, tolerance = 1e-4)
+  expect_equal(g_neg$lp, r_neg$lp, tolerance = 1e-12)
+  expect_equal(g_neg$grad, r_neg$grad, tolerance = 1e-12)
+
+  g_pos <- log_prob_grad(m, 0.5)
+  r_pos <- log_prob_grad(ref, 0.5)
+  expect_equal(g_pos$lp, r_pos$lp, tolerance = 1e-12)
+  expect_equal(g_pos$grad, r_pos$grad, tolerance = 1e-12)
+
+  long_code <- "
+    data { int<lower=0> start; }
+    parameters { real eta; }
+    model {
+      int n = start;
+      int terms_done = 0;
+      while (terms_done < 50) {
+        target += neg_binomial_2_log_lpmf(n | eta, 2.0);
+        if (eta > 0) break;
+        n += 1;
+        terms_done += 1;
+      }
+    }"
+  m_long <- stanli_model(code = long_code, data = list(start = 2L))
+  g_long_neg <- log_prob_grad(m_long, -0.2)
+  g_long_pos <- log_prob_grad(m_long, 0.5)
+  expect_true(is.finite(g_long_neg$lp) && is.finite(g_long_neg$grad))
+  expect_equal(g_long_pos$lp, log_prob_grad(ref, 0.5)$lp, tolerance = 1e-12)
+  expect_equal(g_long_pos$grad, log_prob_grad(ref, 0.5)$grad, tolerance = 1e-12)
+})

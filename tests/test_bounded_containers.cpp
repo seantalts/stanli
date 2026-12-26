@@ -1,0 +1,976 @@
+// Track U6b Phase 1: compile-time integer upper-bound tracking, bounded
+// runtime-sized container declarations, bounded 1D/2D slices, runtime-checked
+// indexing/assignment, shape queries, masked elementwise ops, and bounded
+// reductions across both InterpRunner and JitRunner (with STANLI_VERIFY_IR=1
+// and STANLI_POISON_SCRATCH=1).
+#include "expect.hpp"
+
+#include <stanli/compile.hpp>
+#include <stanli/data.hpp>
+#include <stanli/optable.hpp>
+#include <stanli/stanc_result.hpp>
+#include <stanli/stanlir.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_model_runner.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <limits>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+using namespace stanli;
+
+namespace {
+
+int g_cases = 0;
+
+struct Eval {
+  double lp = 0.0;
+  std::vector<double> grad;
+};
+
+CompiledModel compile_source(const std::string& name, const std::string& src,
+                             const std::string& data_json = "{}") {
+  const StancResult r = embedded_stanc_compile(
+      src.c_str(), (name + ".stan").c_str(), nullptr, 0, 0);
+  if (!r.mir) {
+    std::fprintf(stderr, "%s: stanc3: %s\n", name.c_str(), r.error.c_str());
+    throw std::runtime_error(name + " failed stanc3 compilation");
+  }
+  return compile_model(*r.mir, DataMap::from_json(data_json));
+}
+
+Eval eval_interp(const ir::StanLirProgram& prog,
+                 const std::vector<double>& params) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  Eval out;
+  out.grad.assign(params.size(), 0.0);
+  out.lp = runner.gradient(params.data(), 1.0, out.grad.data());
+  return out;
+}
+
+Eval eval_jit(const ir::StanLirProgram& prog, const std::vector<double>& params,
+              const std::string& label, bool expect_throw = false) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  ir::JitPolicy policy;
+  policy.mode = ir::JitMode::Force;
+  policy.count_runs = true;
+  ir::JitEntries e;
+  e.fwd = prog.ad.fwdbwd_fn != ir::kNone ? prog.ad.fwdbwd_fn : prog.ad.fwd_fn;
+  e.bwd = prog.ad.fwdbwd_fn != ir::kNone ? ir::kNone : prog.ad.bwd_fn;
+  e.write_array = prog.plain_fn;
+  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label);
+  expect_true(label + " JIT compiled", jit && jit->compiled());
+  runner.set_jit(jit);
+  Eval out;
+  out.grad.assign(params.size(), 0.0);
+  try {
+    out.lp = runner.gradient(params.data(), 1.0, out.grad.data());
+  } catch (const std::exception&) {
+    if (!expect_throw) throw;
+    expect_true(label + " JIT ran before throwing", jit->jit_runs() > 0);
+    throw;
+  }
+  expect_true(label + " JIT ran native entry", jit->jit_runs() > 0);
+  return out;
+}
+
+std::vector<double> central_fd(const ir::StanLirProgram& prog,
+                               const std::vector<double>& params,
+                               double eps = 1e-6) {
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn);
+  std::vector<double> g(params.size(), 0.0);
+  std::vector<double> p = params;
+  for (size_t i = 0; i < params.size(); ++i) {
+    p[i] = params[i] + eps;
+    const double hi = runner.forward_double(p.data());
+    p[i] = params[i] - eps;
+    const double lo = runner.forward_double(p.data());
+    p[i] = params[i];
+    g[i] = (hi - lo) / (2.0 * eps);
+  }
+  return g;
+}
+
+void check_close(const std::string& label, double got, double want,
+                 double rel_tol = 1e-11) {
+  const double scale = std::max(1.0, std::fabs(want));
+  const double diff = std::fabs(got - want);
+  if (!(diff <= rel_tol * scale)) {
+    std::fprintf(stderr, "FAIL %s: got=%.17g want=%.17g diff=%.3e tol=%.3e\n",
+                 label.c_str(), got, want, diff, rel_tol * scale);
+    ++failures;
+  }
+}
+
+void check_eval(const std::string& label, const std::string& src,
+                const std::string& data_json, const std::vector<double>& params,
+                const std::function<void(const Eval&)>& check_fn,
+                bool check_fd = true) {
+  const CompiledModel cm = compile_source(label, src, data_json);
+  const Eval interp = eval_interp(*cm.program.program, params);
+  check_fn(interp);
+  ++g_cases;
+  if (check_fd && !params.empty()) {
+    const std::vector<double> fd = central_fd(*cm.program.program, params);
+    for (size_t i = 0; i < params.size(); ++i) {
+      check_close(label + " fd grad[" + std::to_string(i) + "]", interp.grad[i],
+                  fd[i], 1e-5);
+    }
+  }
+  if (ir::jit_available()) {
+    const Eval jit = eval_jit(*cm.program.program, params, label);
+    check_close(label + " jit==interp lp", jit.lp, interp.lp, 1e-12);
+    for (size_t i = 0; i < params.size(); ++i)
+      check_close(label + " jit==interp grad[" + std::to_string(i) + "]",
+                  jit.grad[i], interp.grad[i], 1e-12);
+    ++g_cases;
+  }
+}
+
+void check_throws(const std::string& label, const std::string& src,
+                  const std::string& data_json,
+                  const std::vector<double>& params) {
+  const CompiledModel cm = compile_source(label, src, data_json);
+  bool interp_threw = false;
+  try {
+    (void)eval_interp(*cm.program.program, params);
+  } catch (const std::exception&) {
+    interp_threw = true;
+  }
+  expect_true(label + " interp throws", interp_threw);
+  ++g_cases;
+  if (ir::jit_available()) {
+    bool jit_threw = false;
+    try {
+      (void)eval_jit(*cm.program.program, params, label, /*expect_throw=*/true);
+    } catch (const std::exception&) {
+      jit_threw = true;
+    }
+    expect_true(label + " jit throws", jit_threw);
+    ++g_cases;
+  }
+}
+
+void test_bounded_decls_and_bounds() {
+  // Bounds from min(), max(), if (k <= N), while (k < N), for (i in 1:N),
+  // and conservative union across branches.
+  const std::string src = R"(
+    data { int raw_k; }
+    parameters { vector[5] x; real flag; }
+    model {
+      int k = max(0, min(raw_k, 5));
+      vector[k] tmp;
+      row_vector[k] rtmp;
+      array[k] real atmp;
+      array[k] int itmp;
+      for (i in 1:k) {
+        tmp[i] = x[i] * 2.0;
+        rtmp[i] = x[i] + 0.5;
+        atmp[i] = x[i] - 0.25;
+        itmp[i] = i;
+      }
+      int m = (flag > 0) ? 2 : 4;
+      matrix[m, m] M;
+      for (j in 1:m)
+        for (i in 1:m)
+          M[i, j] = x[i] + 0.1 * j;
+      // Verify shape queries return runtime active dims, not max capacities.
+      real sh = rows(tmp) + cols(rtmp) + size(atmp) + num_elements(itmp)
+              + rows(M) + cols(M) + num_elements(M);
+      target += sum(tmp) + sum(rtmp) + sum(atmp) + sum(itmp) + sum(M) + sh;
+    }
+  )";
+  std::vector<double> p{0.2, 0.5, 0.9, 1.3, -0.4, 1.0};
+  auto expected = [&](int k, int m) {
+    double acc = 0.0;
+    for (int i = 0; i < k; ++i) {
+      acc += p[i] * 2.0 + (p[i] + 0.5) + (p[i] - 0.25) + (i + 1);
+    }
+    for (int j = 1; j <= m; ++j)
+      for (int i = 1; i <= m; ++i) acc += p[i - 1] + 0.1 * j;
+    acc += 4 * k + 2 * m + m * m;
+    return acc;
+  };
+  check_eval("bounded_decls_k0", src, R"({"raw_k": -3})", p,
+             [&](const Eval& e) {
+               check_close("bounded_decls_k0 lp", e.lp, expected(0, 2));
+             });
+  check_eval("bounded_decls_k1", src, R"({"raw_k": 1})", p, [&](const Eval& e) {
+    check_close("bounded_decls_k1 lp", e.lp, expected(1, 2));
+  });
+  check_eval("bounded_decls_k3", src, R"({"raw_k": 3})", p, [&](const Eval& e) {
+    check_close("bounded_decls_k3 lp", e.lp, expected(3, 2));
+  });
+  std::vector<double> p_m4 = p;
+  p_m4.back() = -1.0;
+  check_eval("bounded_decls_k5_m4", src, R"({"raw_k": 9})", p_m4,
+             [&](const Eval& e) {
+               check_close("bounded_decls_k5_m4 lp", e.lp, expected(5, 4));
+             });
+
+  // Parameter-controlled k in if (k >= 0 && k <= 4) and while (t < 4).
+  const std::string guard_src = R"(
+    parameters { vector[4] v; real flag; }
+    model {
+      int k = (flag > 0) ? 3 : 1;
+      if (k >= 0 && k <= 4) {
+        vector[k] sub;
+        for (i in 1:k) sub[i] = v[i] * v[i];
+        target += sum(sub) + rows(sub);
+      }
+      int t = 1;
+      real acc = 0.0;
+      while (t < 4) {
+        vector[t] w;
+        for (j in 1:t) w[j] = v[j];
+        acc += sum(w);
+        t += 1;
+      }
+      target += acc;
+    }
+  )";
+  check_eval("bounded_if_while_pos", guard_src, "{}", {0.3, 0.7, 1.1, 1.5, 1.0},
+             [](const Eval& e) {
+               double want = (0.09 + 0.49 + 1.21) + 3.0;
+               want += 0.3 + (0.3 + 0.7) + (0.3 + 0.7 + 1.1);
+               check_close("bounded_if_while_pos lp", e.lp, want);
+             });
+  check_eval("bounded_if_while_neg", guard_src, "{}",
+             {0.3, 0.7, 1.1, 1.5, -1.0}, [](const Eval& e) {
+               double want = 0.09 + 1.0;
+               want += 0.3 + (0.3 + 0.7) + (0.3 + 0.7 + 1.1);
+               check_close("bounded_if_while_neg lp", e.lp, want);
+             });
+}
+
+void test_bounded_nan_padding_and_ops() {
+  // Fill unused padding lanes with NaN; verify bounded slices, elementwise ops
+  // (incl. log/inv_Phi which would throw on 0!), and reductions never leak NaN
+  // or trigger domain checks on inactive padding lanes.
+  const std::string src = R"(
+    parameters { vector[5] x; matrix[4, 4] M; real flag; }
+    model {
+      int k = (flag > 0) ? 3 : 1;
+      // Poison inactive tail lanes with NaN in local copies.
+      vector[5] xp = x;
+      matrix[4, 4] Mp = M;
+      for (i in (k + 1):5) xp[i] = not_a_number();
+      for (j in 1:4)
+        for (i in 1:4)
+          if (i > k || j > k) Mp[i, j] = not_a_number();
+
+      vector[k] vk = xp[1:k];
+      vector[k] vl = log(vk);
+      vector[k] vi = inv_Phi(vk);
+      vector[k] vs = vl + vi;
+      matrix[k, k] Mk = Mp[1:k, 1:k];
+      matrix[k, k] Ml = log(Mk);
+      target += sum(vs) + mean(vk) + sd(vk) + variance(vk)
+              + min(vk) + max(vk) + prod(vk) + log_sum_exp(vk)
+              + dot_product(vk, vl) + dot_self(vk) + squared_distance(vk, vl)
+              + sum(Ml) + rows(Mk) + cols(Mk);
+    }
+  )";
+  // Values strictly in (0, 1) so log and inv_Phi succeed on active lanes.
+  std::vector<double> p{0.2, 0.4, 0.6, 0.8, 0.9};
+  for (int k = 1; k <= 16; ++k) p.push_back(0.05 * k);
+  p.push_back(1.0);  // k = 3
+  check_eval("bounded_nan_pad_k3", src, "{}", p, [](const Eval& e) {
+    expect_true("bounded_nan_pad_k3 finite lp", std::isfinite(e.lp));
+    for (size_t i = 0; i < e.grad.size(); ++i)
+      expect_true("bounded_nan_pad_k3 finite grad", std::isfinite(e.grad[i]));
+    // Poisoned tail entries x[4], x[5] must have exact 0 gradient.
+    check_close("bounded_nan_pad_k3 grad x[4]", e.grad[3], 0.0, 1e-12);
+    check_close("bounded_nan_pad_k3 grad x[5]", e.grad[4], 0.0, 1e-12);
+  });
+  p.back() = -1.0;  // k = 1 (singleton sd/variance == 0, still checks no NaN!)
+  check_eval("bounded_nan_pad_k1", src, "{}", p, [](const Eval& e) {
+    expect_true("bounded_nan_pad_k1 finite lp", std::isfinite(e.lp));
+    for (size_t i = 0; i < e.grad.size(); ++i)
+      expect_true("bounded_nan_pad_k1 finite grad", std::isfinite(e.grad[i]));
+    check_close("bounded_nan_pad_k1 grad x[2]", e.grad[1], 0.0, 1e-12);
+  });
+}
+
+void test_bounded_runtime_errors() {
+  // Indexing tmp[k + 1] where k < max_cap MUST throw out_of_range!
+  const std::string oob_idx_src = R"(
+    data { int raw_k; }
+    parameters { vector[5] x; }
+    model {
+      int k = max(0, min(raw_k, 5));
+      vector[k] tmp;
+      for (i in 1:k) tmp[i] = x[i];
+      target += tmp[k + 1];
+    }
+  )";
+  check_throws("bounded_oob_read", oob_idx_src, R"({"raw_k": 2})",
+               {1, 2, 3, 4, 5});
+
+  const std::string oob_write_src = R"(
+    data { int raw_k; }
+    parameters { vector[5] x; }
+    model {
+      int k = max(0, min(raw_k, 5));
+      vector[k] tmp;
+      tmp[k + 1] = x[1];
+      target += sum(tmp);
+    }
+  )";
+  check_throws("bounded_oob_write", oob_write_src, R"({"raw_k": 2})",
+               {1, 2, 3, 4, 5});
+
+  // Matrix indexing against runtime dims, not static capacity.
+  const std::string oob_mat_src = R"(
+    data { int raw_r; int raw_c; }
+    parameters { real x; }
+    model {
+      int r = max(0, min(raw_r, 4));
+      int c = max(0, min(raw_c, 4));
+      matrix[r, c] M;
+      M[r + 1, 1] = x;
+      target += sum(M);
+    }
+  )";
+  check_throws("bounded_mat_oob_write", oob_mat_src,
+               R"({"raw_r": 2, "raw_c": 2})", {1.0});
+
+  // Mismatched runtime lengths in elementwise binary op and dot_product.
+  const std::string mismatch_ew_src = R"(
+    data { int raw_k1; int raw_k2; }
+    parameters { vector[4] x; }
+    model {
+      int k1 = max(0, min(raw_k1, 4));
+      int k2 = max(0, min(raw_k2, 4));
+      vector[k1] a;
+      vector[k2] b;
+      target += sum(a + b) + sum(x);
+    }
+  )";
+  check_throws("bounded_ew_mismatch", mismatch_ew_src,
+               R"({"raw_k1": 2, "raw_k2": 3})", {1, 2, 3, 4});
+
+  const std::string mismatch_dp_src = R"(
+    data { int raw_k1; int raw_k2; }
+    parameters { vector[4] x; }
+    model {
+      int k1 = max(0, min(raw_k1, 4));
+      int k2 = max(0, min(raw_k2, 4));
+      vector[k1] a;
+      vector[k2] b;
+      target += dot_product(a, b) + sum(x);
+    }
+  )";
+  check_throws("bounded_dp_mismatch", mismatch_dp_src,
+               R"({"raw_k1": 2, "raw_k2": 3})", {1, 2, 3, 4});
+
+  // Empty mean / sd / variance on bounded container throw.
+  for (const char* fn : {"mean", "sd", "variance"}) {
+    const std::string es = std::string(R"(
+      data { int raw_k; }
+      parameters { vector[4] x; }
+      model {
+        int k = max(0, min(raw_k, 4));
+        vector[k] a = x[1:k];
+        target += )") + fn +
+                           "(a); }";
+    check_throws(std::string("bounded_empty_") + fn, es, R"({"raw_k": 0})",
+                 {1, 2, 3, 4});
+  }
+}
+
+bool has_opcode(const ir::StanLirProgram& prog, uint16_t opcode) {
+  for (const ir::KernelSite& s : prog.module->sites)
+    if (s.opcode == opcode) return true;
+  return false;
+}
+
+void test_bounded_linalg_and_mvn() {
+  // End-to-end Stan-source tests for ALL 11 OP_BOUNDED_* operations with
+  // genuinely runtime parameter-driven (k, r, c) (never constant-folded),
+  // NaN-poisoned unused padding lanes, k = 0, 1, 3, 4, exact opcode presence
+  // assertions, and parity against static Stan reference models + central FD.
+  const std::string src = R"(
+    parameters {
+      vector[4] y;
+      vector[4] mu;
+      vector[4] v;
+      matrix[4, 4] A;
+      matrix[4, 4] B;
+      row_vector[4] rv;
+      real fk;
+      real fr;
+      real fc;
+    }
+    model {
+      int k = 0;
+      if (fk > 0.5) k += 1;
+      if (fk > 1.5) k += 1;
+      if (fk > 2.5) k += 1;
+      if (fk > 3.5) k += 1;
+      int r = 0;
+      if (fr > 0.5) r += 1;
+      if (fr > 1.5) r += 1;
+      if (fr > 2.5) r += 1;
+      if (fr > 3.5) r += 1;
+      int c = 0;
+      if (fc > 0.5) c += 1;
+      if (fc > 1.5) c += 1;
+      if (fc > 2.5) c += 1;
+      if (fc > 3.5) c += 1;
+      // Build SPD base matrix S = A * A' + I, then poison inactive padding!
+      matrix[4, 4] S = A * A' + diag_matrix(rep_vector(1.5, 4));
+      vector[4] yp = y;
+      vector[4] mup = mu;
+      vector[4] vp = v;
+      matrix[4, 4] Sp = S;
+      matrix[4, 4] Ap = A;
+      matrix[4, 4] Bp = B;
+      row_vector[4] rvp = rv;
+      for (i in 1:4) {
+        if (i > k) {
+          yp[i] = not_a_number();
+          mup[i] = not_a_number();
+          vp[i] = not_a_number();
+          rvp[i] = not_a_number();
+        }
+      }
+      for (j in 1:4)
+        for (i in 1:4) {
+          if (i > k || j > k) Sp[i, j] = not_a_number();
+          if (i > r || j > k) Ap[i, j] = not_a_number();
+          if (i > k || j > c) Bp[i, j] = not_a_number();
+        }
+      matrix[k, k] Sk = Sp[1:k, 1:k];
+      matrix[k, k] L = cholesky_decompose(Sk);
+      vector[k] yk = yp[1:k];
+      vector[k] muk = mup[1:k];
+      vector[k] vk = vp[1:k];
+      matrix[r, k] Ark = Ap[1:r, 1:k];
+      matrix[k, c] Bkc = Bp[1:k, 1:c];
+      row_vector[k] rvk = rvp[1:k];
+
+      vector[k] sol_tri = mdivide_left_tri_low(L, vk);
+      vector[k] sol_spd = mdivide_left_spd(Sk, vk);
+      matrix[k, c] sol_tri_m = mdivide_left_tri_low(L, Bkc);
+      matrix[k, c] sol_spd_m = mdivide_left_spd(Sk, Bkc);
+      matrix[k, k] invS = inverse_spd(Sk);
+      real ldet = log_determinant_spd(Sk);
+      real detv = determinant(Sk);
+      real lmn_c = multi_normal_cholesky_lpdf(yk | muk, L);
+      real lmn = 0.0;
+      if (k > 0) lmn = multi_normal_lpdf(yk | muk, Sk);
+      real qf_v = quad_form(Sk, vk);
+      matrix[c, c] qf_m = quad_form(Sk, Bkc);
+      matrix[k, k] qfd = quad_form_diag(Sk, vk);
+      matrix[r, c] mm = Ark * Bkc;
+      vector[r] mv = Ark * vk;
+      row_vector[c] rvm = rvk * Bkc;
+      real rv_v = rvk * vk;
+      matrix[k, k] outer_vv = vk * rvk;
+      real ldet2 = log_determinant_spd(Sk + Sk);
+
+      target += sum(sol_tri) + sum(sol_spd) + sum(sol_tri_m) + sum(sol_spd_m)
+              + sum(invS) + ldet + 0.01 * detv + lmn_c + lmn
+              + qf_v + sum(qf_m) + sum(qfd)
+              + sum(mm) + sum(mv) + sum(rvm) + rv_v
+              + sum(outer_vv) + ldet2;
+    }
+  )";
+  // Verify ALL 11 OP_BOUNDED_* opcodes are genuinely emitted in IR.
+  const CompiledModel cm = compile_source("bounded_linalg_all", src, "{}");
+  for (uint16_t op :
+       {OP_BOUNDED_CHOLESKY, OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW,
+        OP_BOUNDED_MDIVIDE_LEFT_SPD, OP_BOUNDED_INVERSE_SPD,
+        OP_BOUNDED_LOG_DET_SPD, OP_BOUNDED_DETERMINANT,
+        OP_BOUNDED_MULTI_NORMAL_CHOLESKY, OP_BOUNDED_MULTI_NORMAL,
+        OP_BOUNDED_QUAD_FORM, OP_BOUNDED_QUAD_FORM_DIAG, OP_BOUNDED_MATMUL}) {
+    expect_true("bounded_linalg emitted opcode " + std::to_string(op),
+                has_opcode(*cm.program.program, op));
+  }
+  // Static exact reference for a fixed (k, r, c).
+  const std::string ref_src = R"(
+    data { int k; int r; int c; }
+    parameters {
+      vector[4] y;
+      vector[4] mu;
+      vector[4] v;
+      matrix[4, 4] A;
+      matrix[4, 4] B;
+      row_vector[4] rv;
+    }
+    model {
+      matrix[4, 4] S = A * A' + diag_matrix(rep_vector(1.5, 4));
+      matrix[k, k] Sk = S[1:k, 1:k];
+      matrix[k, k] L = cholesky_decompose(Sk);
+      vector[k] yk = y[1:k];
+      vector[k] muk = mu[1:k];
+      vector[k] vk = v[1:k];
+      matrix[r, k] Ark = A[1:r, 1:k];
+      matrix[k, c] Bkc = B[1:k, 1:c];
+      row_vector[k] rvk = rv[1:k];
+      real acc = 0.0;
+      if (k > 0) {
+        acc += sum(mdivide_left_tri_low(L, vk));
+        acc += sum(mdivide_left_spd(Sk, vk));
+        if (c > 0) {
+          acc += sum(mdivide_left_tri_low(L, Bkc));
+          acc += sum(mdivide_left_spd(Sk, Bkc));
+          acc += sum(quad_form(Sk, Bkc));
+        }
+        acc += sum(inverse_spd(Sk));
+        acc += log_determinant_spd(Sk);
+        acc += 0.01 * determinant(Sk);
+        acc += multi_normal_cholesky_lpdf(yk | muk, L);
+        acc += multi_normal_lpdf(yk | muk, Sk);
+        acc += quad_form(Sk, vk);
+        acc += sum(quad_form_diag(Sk, vk));
+        if (r > 0 && c > 0) acc += sum(Ark * Bkc);
+        if (r > 0) acc += sum(Ark * vk);
+        if (c > 0) acc += sum(rvk * Bkc);
+        acc += rvk * vk;
+        acc += sum(vk * rvk);
+        acc += log_determinant_spd(Sk + Sk);
+      } else {
+        acc += 0.01;  // det(0x0) = 1.0
+      }
+      target += acc;
+    }
+  )";
+  // 4+4+4+16+16+4 = 48 continuous params + 3 selector params (fk, fr, fc).
+  std::vector<double> p_ref(48, 0.0);
+  for (size_t i = 0; i < 48; ++i)
+    p_ref[i] =
+        0.15 * std::sin(0.7 * (double)(i + 1)) + 0.05 * ((int)(i % 5) - 2);
+  for (auto [k, r, c] : std::vector<std::tuple<int, int, int>>{
+           {0, 2, 2}, {1, 3, 2}, {3, 2, 4}, {4, 4, 4}}) {
+    std::vector<double> p = p_ref;
+    p.push_back((double)k);
+    p.push_back((double)r);
+    p.push_back((double)c);
+    const std::string rd = "{\"k\":" + std::to_string(k) +
+                           ",\"r\":" + std::to_string(r) +
+                           ",\"c\":" + std::to_string(c) + "}";
+    const std::string tag = "bounded_linalg_k" + std::to_string(k);
+    const CompiledModel rcm = compile_source(tag + "_ref", ref_src, rd);
+    const Eval want = eval_interp(*rcm.program.program, p_ref);
+    const Eval interp = eval_interp(*cm.program.program, p);
+    check_close(tag + " lp vs ref", interp.lp, want.lp, 1e-10);
+    for (size_t i = 0; i < 48; ++i)
+      check_close(tag + " grad vs ref[" + std::to_string(i) + "]",
+                  interp.grad[i], want.grad[i], 1e-9);
+    ++g_cases;
+    if (k <= 3) {
+      const std::vector<double> fd = central_fd(*cm.program.program, p);
+      for (size_t i = 0; i < 48; ++i)
+        check_close(tag + " fd grad[" + std::to_string(i) + "]", interp.grad[i],
+                    fd[i], 1e-5);
+    }
+    if (ir::jit_available()) {
+      const Eval jit = eval_jit(*cm.program.program, p, tag);
+      check_close(tag + " jit==interp lp", jit.lp, interp.lp, 1e-12);
+      for (size_t i = 0; i < 48; ++i)
+        check_close(tag + " jit==interp grad[" + std::to_string(i) + "]",
+                    jit.grad[i], interp.grad[i], 1e-12);
+      ++g_cases;
+    }
+  }
+
+  // Parameter-varying k across if branch (cannot constant-fold or
+  // version_extent-split).
+  const std::string dyn_k_src = R"(
+    parameters { vector[4] y; vector[4] mu; matrix[4, 4] A; real flag; }
+    model {
+      int k = 1;
+      if (flag > 0) k = 3;
+      matrix[4, 4] S = A * A' + diag_matrix(rep_vector(1.2, 4));
+      matrix[k, k] L = cholesky_decompose(S[1:k, 1:k]);
+      target += multi_normal_cholesky_lpdf(y[1:k] | mu[1:k], L);
+    }
+  )";
+  const CompiledModel dcm = compile_source("bounded_mvn_dyn", dyn_k_src, "{}");
+  expect_true("bounded_mvn_dyn emitted OP_BOUNDED_CHOLESKY",
+              has_opcode(*dcm.program.program, OP_BOUNDED_CHOLESKY));
+  expect_true(
+      "bounded_mvn_dyn emitted OP_BOUNDED_MULTI_NORMAL_CHOLESKY",
+      has_opcode(*dcm.program.program, OP_BOUNDED_MULTI_NORMAL_CHOLESKY));
+  std::vector<double> pd(25, 0.0);
+  for (size_t i = 0; i < 24; ++i) pd[i] = 0.2 * std::cos(0.6 * (double)(i + 1));
+  pd[24] = 1.0;
+  check_eval("bounded_mvn_dyn_k3", dyn_k_src, "{}", pd, [](const Eval& e) {
+    expect_true("bounded_mvn_dyn_k3 finite", std::isfinite(e.lp));
+  });
+  pd[24] = -1.0;
+  check_eval("bounded_mvn_dyn_k1", dyn_k_src, "{}", pd, [](const Eval& e) {
+    expect_true("bounded_mvn_dyn_k1 finite", std::isfinite(e.lp));
+  });
+
+  // Runtime error checks with genuinely runtime k1, k2, k: mismatch, non-SPD
+  // leading k x k.
+  const std::string mm_mvn_src = R"(
+    parameters { vector[4] y; vector[4] mu; matrix[4, 4] A; real f1; real f2; }
+    model {
+      int k1 = 2;
+      if (f1 > 0) k1 = 3;
+      int k2 = 2;
+      if (f2 > 0) k2 = 3;
+      matrix[4, 4] S = A * A' + diag_matrix(rep_vector(1.0, 4));
+      target += multi_normal_lpdf(y[1:k1] | mu[1:k2], S[1:k2, 1:k2]);
+    }
+  )";
+  const CompiledModel mcm =
+      compile_source("bounded_mvn_mismatch_ir", mm_mvn_src, "{}");
+  expect_true("bounded_mvn_mismatch emitted OP_BOUNDED_MULTI_NORMAL",
+              has_opcode(*mcm.program.program, OP_BOUNDED_MULTI_NORMAL));
+  std::vector<double> pmm(26, 0.1);
+  pmm[24] = -1.0;  // k1 = 2
+  pmm[25] = 1.0;   // k2 = 3
+  check_throws("bounded_mvn_mismatch", mm_mvn_src, "{}", pmm);
+
+  const std::string nonspd_src = R"(
+    parameters { matrix[4, 4] M; real fk; }
+    model {
+      int k = 1;
+      if (fk > 0) k = 2;
+      matrix[k, k] L = cholesky_decompose(M[1:k, 1:k]);
+      target += sum(L);
+    }
+  )";
+  const CompiledModel ncm =
+      compile_source("bounded_chol_nonspd_ir", nonspd_src, "{}");
+  expect_true("bounded_chol_nonspd emitted OP_BOUNDED_CHOLESKY",
+              has_opcode(*ncm.program.program, OP_BOUNDED_CHOLESKY));
+  // Diagonal -1.0 at (2, 2) -> non-SPD for k = 2, SPD for k = 1!
+  std::vector<double> m_bad(17, 0.0);
+  m_bad[0] = 2.0;
+  m_bad[5] = -1.0;
+  m_bad[16] = 1.0;  // k = 2
+  check_throws("bounded_chol_nonspd", nonspd_src, "{}", m_bad);
+  m_bad[16] = -1.0;  // k = 1
+  check_eval("bounded_chol_spd_prefix_ok", nonspd_src, "{}", m_bad,
+             [](const Eval& e) {
+               check_close("bounded_chol_spd_prefix_ok lp", e.lp,
+                           std::sqrt(2.0), 1e-12);
+             });
+}
+
+void test_bounded_r1_regressions() {
+  // 1. Bounded elementwise matrix op with differing row capacities (3 vs 2).
+  const std::string stride_src = R"(
+    parameters { matrix[3, 2] X; matrix[2, 2] Y; real flag; }
+    model {
+      int r = 1;
+      if (flag > 0) r = 2;
+      int c = 1;
+      if (flag > 0) c = 2;
+      matrix[r, c] A = X[1:r, 1:c];
+      matrix[r, c] B = Y[1:r, 1:c];
+      target += sum(A + B);
+    }
+  )";
+  // X (3x2 col-major): col0=[1, 2, 999], col1=[3, 4, 888]
+  // Y (2x2 col-major): col0=[10, 20], col1=[30, 40]
+  // active 2x2 sum = (1+2+3+4) + (10+20+30+40) = 110
+  std::vector<double> ps{1, 2, 999, 3, 4, 888, 10, 20, 30, 40, 1.0};
+  check_eval(
+      "bounded_elem_mixed_stride", stride_src, "{}", ps,
+      [](const Eval& e) {
+        check_close("bounded_elem_mixed_stride lp", e.lp, 110.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 2. Reduction over computed bounded container (e.g. mean(exp(a))).
+  const std::string comp_red_src = R"(
+    parameters { vector[3] v; real flag; }
+    model {
+      int k = 1;
+      if (flag > 0) k = 2;
+      vector[k] a = v[1:k];
+      target += mean(exp(a));
+    }
+  )";
+  std::vector<double> pcr{1.0, 2.0, 10.0, 1.0};
+  const double want_mean = 0.5 * (std::exp(1.0) + std::exp(2.0));
+  check_eval(
+      "bounded_mean_exp", comp_red_src, "{}", pcr,
+      [&](const Eval& e) {
+        check_close("bounded_mean_exp lp", e.lp, want_mean, 1e-12);
+        check_close("bounded_mean_exp grad[0]", e.grad[0], 0.5 * std::exp(1.0),
+                    1e-12);
+        check_close("bounded_mean_exp grad[1]", e.grad[1], 0.5 * std::exp(2.0),
+                    1e-12);
+        check_close("bounded_mean_exp grad[2]", e.grad[2], 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 3. Mixed indexing A[i, :] / A[:, j] / A[i, c1:c2] / A[r1:r2, j] on bounded
+  // matrix (and out-of-range row 3 with 2 active rows and capacity 3).
+  const std::string mix_oob_src = R"(
+    parameters { matrix[3, 2] M; real flag; }
+    model {
+      int r = 1;
+      if (flag > 0) r = 2;
+      matrix[r, 2] A = M[1:r, 1:2];
+      target += sum(A[3, :]);
+    }
+  )";
+  check_throws("bounded_mat_row_oob", mix_oob_src, "{}",
+               {1, 2, 3, 4, 5, 6, 1.0});
+
+  const std::string mix_ok_src = R"(
+    parameters { matrix[3, 2] M; real flag; }
+    model {
+      int r = 1;
+      if (flag > 0) r = 2;
+      matrix[r, 2] A = M[1:r, 1:2];
+      target += sum(A[r, :]) + sum(A[:, 2]) + sum(A[1:r, 1]) + sum(A[1, 1:2]);
+    }
+  )";
+  // r=2, M (3x2 col-major): [[1, 4], [2, 5], [99, 99]]
+  // A[2,:]=[2,5]->7, A[:,2]=[4,5]->9, A[1:2,1]=[1,2]->3, A[1,1:2]=[1,4]->5;
+  // sum=24
+  check_eval(
+      "bounded_mat_mixed_ok", mix_ok_src, "{}", {1, 2, 99, 4, 5, 99, 1.0},
+      [](const Eval& e) {
+        check_close("bounded_mat_mixed_ok lp", e.lp, 24.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 4. OP_BOUNDED_MULTI_NORMAL rejects runtime k = 0 (matching Stan Math).
+  const std::string mn0_src = R"(
+    parameters { vector[3] y; vector[3] mu; matrix[3, 3] A; real fk; }
+    model {
+      int k = 0;
+      if (fk > 0) k = 2;
+      matrix[3, 3] S = A * A' + diag_matrix(rep_vector(1.0, 3));
+      target += multi_normal_lpdf(y[1:k] | mu[1:k], S[1:k, 1:k]);
+    }
+  )";
+  std::vector<double> pmn0(16, 0.1);
+  pmn0[15] = -1.0;  // k = 0
+  check_throws("bounded_mvn_k0_throws", mn0_src, "{}", pmn0);
+
+  // 5. Empty integer min/max reject (matching Stan Math).
+  for (const char* fn : {"min", "max"}) {
+    const std::string int_mm_src = std::string(R"(
+      parameters { real fk; }
+      model {
+        int k = 0;
+        if (fk > 0) k = 2;
+        array[k] int a;
+        for (i in 1:k) a[i] = i * 3;
+        target += )") + fn + "(a); }";
+    check_throws(std::string("bounded_empty_int_") + fn, int_mm_src, "{}",
+                 {-1.0});
+    const double want = std::string(fn) == "min" ? 3.0 : 6.0;
+    check_eval(
+        std::string("bounded_int_") + fn + "_k2", int_mm_src, "{}", {1.0},
+        [&](const Eval& e) {
+          check_close(std::string("bounded_int_") + fn + "_k2 lp", e.lp, want,
+                      1e-12);
+        },
+        /*check_fd=*/false);
+  }
+}
+
+void test_bounded_r2_regressions() {
+  // 1. Vectorized density on bounded vector MUST only evaluate active lanes
+  // (never padding zeros as fictitious observations!).
+  const std::string norm_src = R"(
+    parameters { real p; real fk; }
+    model {
+      int n = 0;
+      if (fk > 0.5) n = 1;
+      if (fk > 1.5) n = 2;
+      if (fk > 2.5) n = 3;
+      vector[n] v;
+      for (i in 1:n) v[i] = p * i;
+      target += normal_lpdf(v | 0.0, p);
+    }
+  )";
+  // n=1, p=1 => normal_lpdf(1 | 0, 1) = -0.5*log(2*pi) - 0.5 = -1.4189385332...
+  // d/dp [ -log(p) - 0.5*(p/p)^2 ] = -1/p = -1.0 (NOT -3.2568, grad -3!).
+  const double want_n1 = -0.5 * std::log(2.0 * M_PI) - 0.5;
+  check_eval(
+      "bounded_normal_lpdf_n1", norm_src, "{}", {1.0, 1.0},
+      [&](const Eval& e) {
+        check_close("bounded_normal_lpdf_n1 lp", e.lp, want_n1, 1e-12);
+        check_close("bounded_normal_lpdf_n1 grad[0]", e.grad[0], -1.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // n=0, p=2 => empty density returns 0.0 (validates p > 0!).
+  check_eval(
+      "bounded_normal_lpdf_n0", norm_src, "{}", {2.0, 0.0},
+      [](const Eval& e) {
+        check_close("bounded_normal_lpdf_n0 lp", e.lp, 0.0, 1e-12);
+        check_close("bounded_normal_lpdf_n0 grad[0]", e.grad[0], 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // n=0, p=-1 => still rejects invalid scale even with 0 observations!
+  check_throws("bounded_normal_lpdf_n0_bad_sigma", norm_src, "{}", {-1.0, 0.0});
+  // n=2, p=1.5 => normal_lpdf([1.5, 3.0] | 0, 1.5)
+  const double want_n2 =
+      -2.0 * (0.5 * std::log(2.0 * M_PI) + std::log(1.5)) - 0.5 * (1.0 + 4.0);
+  check_eval(
+      "bounded_normal_lpdf_n2", norm_src, "{}", {1.5, 2.0},
+      [&](const Eval& e) {
+        check_close("bounded_normal_lpdf_n2 lp", e.lp, want_n2, 1e-12);
+        check_close("bounded_normal_lpdf_n2 grad[0]", e.grad[0], -2.0 / 1.5,
+                    1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 2. transpose() preserves active extents on vectors, row_vectors, matrices.
+  const std::string tr_src = R"(
+    parameters { matrix[3, 2] M; real fk; }
+    model {
+      int n = 1;
+      if (fk > 1.5) n = 2;
+      if (fk > 2.5) n = 3;
+      vector[n] v;
+      for (i in 1:n) v[i] = i;
+      row_vector[n] vt = v';
+      matrix[n, 2] A = M[1:n, 1:2];
+      matrix[2, n] At = A';
+      target += cols(vt) + rows(vt') + rows(At) + cols(At') + cols(At)
+              + sum(vt) + sum(At);
+    }
+  )";
+  // n=1, M col-major = [10,20,30, 40,50,60]:
+  // cols(vt)=1, rows(vt')=1, rows(At)=2, cols(At')=2, cols(At)=1, sum(vt)=1,
+  // sum(At)=10+40=50 => total=58
+  check_eval(
+      "bounded_transpose_n1", tr_src, "{}", {10, 20, 30, 40, 50, 60, 1.0},
+      [](const Eval& e) {
+        check_close("bounded_transpose_n1 lp", e.lp, 58.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // n=2: 2+2+2+2+2 + (1+2) + (10+20+40+50) = 10 + 3 + 120 = 133
+  check_eval(
+      "bounded_transpose_n2", tr_src, "{}", {10, 20, 30, 40, 50, 60, 2.0},
+      [](const Eval& e) {
+        check_close("bounded_transpose_n2 lp", e.lp, 133.0, 1e-12);
+      },
+      /*check_fd=*/false);
+
+  // 3. Foreach loop (`for (x in a)`) uses runtime FnLength(a).
+  const std::string fe_src = R"(
+    parameters { vector[3] v; real fk; }
+    model {
+      int n = 0;
+      if (fk > 0.5) n = 1;
+      if (fk > 1.5) n = 2;
+      if (fk > 2.5) n = 3;
+      array[n] real a;
+      for (i in 1:n) a[i] = v[i] * 2.0;
+      for (x in a) target += x;
+    }
+  )";
+  check_eval(
+      "bounded_foreach_n0", fe_src, "{}", {1.5, 2.5, 3.5, 0.0},
+      [](const Eval& e) {
+        check_close("bounded_foreach_n0 lp", e.lp, 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  check_eval(
+      "bounded_foreach_n1", fe_src, "{}", {1.5, 2.5, 3.5, 1.0},
+      [](const Eval& e) {
+        check_close("bounded_foreach_n1 lp", e.lp, 3.0, 1e-12);
+        check_close("bounded_foreach_n1 grad[0]", e.grad[0], 2.0, 1e-12);
+        check_close("bounded_foreach_n1 grad[1]", e.grad[1], 0.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  check_eval(
+      "bounded_foreach_n3", fe_src, "{}", {1.5, 2.5, 3.5, 3.0},
+      [](const Eval& e) {
+        check_close("bounded_foreach_n3 lp", e.lp, 15.0, 1e-12);
+      },
+      /*check_fd=*/false);
+}
+
+void test_bounded_r3_regressions() {
+  // 1. Unsupported bounded slice assignment refuses instead of silently
+  // validating against static capacity.
+  const std::string slice_assign_src = R"(
+    parameters { real x; }
+    model {
+      int k = 1;
+      if (x > 0) k = 3;
+      vector[k] v;
+      v[2:3] = [4, 5]';
+      target += sum(v);
+    }
+  )";
+  bool assign_refused = false;
+  try {
+    (void)compile_source("bounded_slice_assign_refuse", slice_assign_src, "{}");
+  } catch (const std::exception&) {
+    assign_refused = true;
+  }
+  expect_true("bounded slice assign refuses", assign_refused);
+  ++g_cases;
+
+  // 2. size() on bounded matrix returns active rt_rows * rt_cols (arrays keep
+  // outer length).
+  const std::string size_dims_src = R"(
+    parameters { real fk; }
+    model {
+      int r = 1;
+      int c = 2;
+      if (fk > 0.5) { r = 2; c = 3; }
+      matrix[r, c] M;
+      vector[r] v;
+      row_vector[c] rv;
+      array[r] real a;
+      array[2] int dm = dims(M);
+      array[2] int dv = dims(v);
+      array[2] int drv = dims(rv);
+      array[1] int da = dims(a);
+      target += size(M) + 10.0 * size(a)
+              + 100.0 * (dm[1] + 2 * dm[2])
+              + 1000.0 * (dv[1] + 2 * dv[2])
+              + 10000.0 * (drv[1] + 2 * drv[2])
+              + 100000.0 * da[1];
+    }
+  )";
+  // fk=0 => r=1, c=2:
+  // size(M)=2, 10*size(a)=10, 100*(1+4)=500, 1000*(1+2)=3000,
+  // 10000*(1+4)=50000, 100000*1=100000 => 153512
+  check_eval(
+      "bounded_size_dims_1x2", size_dims_src, "{}", {0.0},
+      [](const Eval& e) {
+        check_close("bounded_size_dims_1x2 lp", e.lp, 153512.0, 1e-12);
+      },
+      /*check_fd=*/false);
+  // fk=1 => r=2, c=3:
+  // size(M)=6, 10*size(a)=20, 100*(2+6)=800, 1000*(2+2)=4000,
+  // 10000*(1+6)=70000, 100000*2=200000 => 274826
+  check_eval(
+      "bounded_size_dims_2x3", size_dims_src, "{}", {1.0},
+      [](const Eval& e) {
+        check_close("bounded_size_dims_2x3 lp", e.lp, 274826.0, 1e-12);
+      },
+      /*check_fd=*/false);
+}
+
+}  // namespace
+
+int main() {
+  test_bounded_decls_and_bounds();
+  test_bounded_nan_padding_and_ops();
+  test_bounded_runtime_errors();
+  test_bounded_linalg_and_mvn();
+  test_bounded_r1_regressions();
+  test_bounded_r2_regressions();
+  test_bounded_r3_regressions();
+  std::printf("test_bounded_containers: %d cases\n", g_cases);
+  return finish("test_bounded_containers");
+}

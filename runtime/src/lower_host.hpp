@@ -349,6 +349,8 @@ struct Lowering {
   // Generated quantities lower now: the solver hooks take runtime solver
   // controls and double callbacks.
   bool in_write_array = false;
+  // Nesting depth of solver callbacks lowered through region_higher_order.
+  int callback_depth_ = 0;
 
   explicit Lowering(
       const DataMap& d, PrepTrace& p, PassDumper& dump_to,
@@ -535,6 +537,7 @@ struct Lowering {
 
   // A higher-order call in the program, as the solver kernel's StanLIR
   // call (ModelLowerOptions::higher_order).
+  ir::HigherOrderFn higher_order_hook();
   bool region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
                            ir::RegionValue* out);
   bool region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
@@ -618,6 +621,8 @@ struct Lowering {
 // write_array.
 CompiledModel lower_direct(Lowering& lo, const mir::Program& p,
                            const CompileOptions& options);
+
+ir::HigherOrderFn standalone_higher_order_hook(const ir::FunMap& funs);
 
 }  // namespace lower_detail
 }  // namespace stanli

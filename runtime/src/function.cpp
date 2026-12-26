@@ -16,6 +16,8 @@
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/message_sink.hpp>
 
+#include "lower_host.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -276,7 +278,8 @@ std::shared_ptr<const FunctionPlan> compile_function(
     // Failed compilation cannot execute user code or expose partial side
     // effects.
     ir::LowerResult lowered = ir::compile_standalone_function(
-        definition, functions, args, fold_reals);
+        definition, functions, args, fold_reals, false,
+        lower_detail::standalone_higher_order_hook(functions));
     if (!lowered.ok) throw Refusal{lowered.why};
     if (lowered.out_views.size() != definition.results.size())
       throw Refusal{

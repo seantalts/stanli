@@ -2,6 +2,7 @@
 // objects in this file are test-only deep-comparison values; the wire encoder
 // below mirrors the production OCaml layout for malformed-input coverage.
 #include <stanli/compile.hpp>
+#include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
 
@@ -11,6 +12,7 @@
 
 #include "../runtime/src/mir_reader_internal.hpp"
 #include "../runtime/src/mir_tuples.hpp"
+#include "env_helpers.hpp"
 #include "lowering_digest.hpp"
 #include "portable_mir_writer.hpp"
 #include "../tools/json_value.hpp"
@@ -1306,6 +1308,297 @@ void check_multi_results() {
                "a MultiAssign target without a declaration");
 }
 
+void check_multi_assign_indexed() {
+  using namespace build;
+  auto idx_expr = [](mir::Expr base, std::vector<mir::Expr> idxs) {
+    mir::Expr e;
+    e.kind = mir::Expr::Indexed;
+    e.args.push_back(std::move(base));
+    for (mir::Expr& ix : idxs) {
+      mir::Expr s;
+      s.kind = mir::Expr::IndexSingle;
+      s.args.push_back(std::move(ix));
+      e.args.push_back(std::move(s));
+    }
+    return e;
+  };
+  auto run_both = [](mir::Program prog, double theta, double want_lp,
+                     double want_grad, const std::string& label) {
+    mir::detail::finalize_program(prog);
+    std::map<std::string, const mir::FunDef*> funs;
+    for (const mir::FunDef& f : prog.fun_defs) funs[mir::function_key(f)] = &f;
+    ir::ModelLowerOptions opts;
+    opts.funs = &funs;
+    opts.include_jacobian = true;
+    opts.params_len = 1;
+    opts.read_param = [](const mir::Stmt&, ir::ParamRead* out) {
+      out->offset = 0;
+      out->raw_len = 1;
+      out->con.kind = ViewKind::Flat;
+      out->con.len = 1;
+      out->con.active = true;
+      out->con.static_var = true;
+      return true;
+    };
+    const ir::LowerResult lr =
+        ir::lower_mir_model(prog.log_prob, opts, ir::ModelPasses{});
+    check(lr.ok, label + ": lower failed: " + lr.why);
+    if (!lr.ok) return;
+    for (int jit = 0; jit < 2; ++jit) {
+      if (jit && !ir::jit_available()) continue;
+      if (jit) {
+        test_unsetenv("STANLI_DISABLE_JIT");
+        test_setenv("STANLI_JIT_FORCE", "1");
+        test_setenv("STANLI_JIT_SYNC", "1");
+      } else {
+        test_setenv("STANLI_DISABLE_JIT", "1");
+        test_unsetenv("STANLI_JIT_FORCE");
+        test_unsetenv("STANLI_JIT_SYNC");
+      }
+      ir::StanLirRunner runner(lr.program);
+      double g = 0.0;
+      const double lp = runner.gradient(nullptr, &theta, nullptr, &g);
+      test_unsetenv("STANLI_DISABLE_JIT");
+      test_unsetenv("STANLI_JIT_FORCE");
+      test_unsetenv("STANLI_JIT_SYNC");
+      const std::string tag = label + (jit ? " jit" : " interp");
+      check(std::abs(lp - want_lp) <= 1e-12 * std::max(1.0, std::abs(want_lp)),
+            tag + " lp");
+      check(
+          std::abs(g - want_grad) <= 1e-12 * std::max(1.0, std::abs(want_grad)),
+          tag + " grad");
+    }
+  };
+  auto pair_fn = [] {
+    mir::FunDef f;
+    f.name = "pair_f";
+    f.arg_names = {"x"};
+    f.arg_views = {kReal};
+    f.arg_data_only = {false};
+    f.results = {kReal, kReal};
+    mir::Stmt ret;
+    ret.kind = mir::Stmt::Return;
+    ret.fn_args = {call("Times__", {var("x", kReal), var("x", kReal)}, kReal),
+                   call("Plus__", {var("x", kReal), real(1.0)}, kReal)};
+    f.body = {ret};
+    return f;
+  };
+  auto call_pair = [](mir::Expr arg) {
+    mir::Expr e =
+        call("pair_f", {std::move(arg)}, {}, mir::Expr::Lib::UserDefined);
+    e.data_only = false;
+    return e;
+  };
+
+  // 1. (a[i], b[i]) = pair_f(theta + i) in a loop:
+  //    a = [(t+1)^2, (t+2)^2], b = [t+2, t+3]
+  //    sum(a) + sum(b) at t=3: (16 + 25) + (5 + 6) = 52; grad: 2(4)+2(5)+2 = 20
+  {
+    mir::Program p;
+    p.fun_defs = {pair_fn()};
+    mir::Stmt loop;
+    loop.kind = mir::Stmt::For;
+    loop.loopvar = "i";
+    loop.lower = integer(1);
+    loop.upper = integer(2);
+    loop.body = {multi_assign(
+        {idx_expr(var("a", kVector), {var("i", kInt, true)}),
+         idx_expr(var("b", kVector), {var("i", kInt, true)})},
+        call_pair(call("Plus__", {var("theta", kReal), var("i", kInt, true)},
+                       kReal)))};
+    p.log_prob = {
+        real_parameter("theta"),
+        decl("a", sized("SVector", {2})),
+        decl("b", sized("SVector", {2})),
+        assign("a", call("rep_vector", {real(0.0), integer(2)}, kVector)),
+        assign("b", call("rep_vector", {real(0.0), integer(2)}, kVector)),
+        loop,
+        target(call("Plus__",
+                    {call("sum", {var("a", kVector)}, kReal),
+                     call("sum", {var("b", kVector)}, kReal)},
+                    kReal))};
+    run_both(std::move(p), 3.0, 52.0, 20.0, "indexed MultiAssign in loop");
+  }
+
+  // 2. Repeated base with distinct indices: (a[1], a[2]) = pair_f(theta)
+  //    sum(a) = t^2 + (t + 1); at t=3: 13, grad: 7
+  {
+    mir::Program p;
+    p.fun_defs = {pair_fn()};
+    p.log_prob = {
+        real_parameter("theta"), decl("a", sized("SVector", {2})),
+        assign("a", call("rep_vector", {real(0.0), integer(2)}, kVector)),
+        multi_assign({idx_expr(var("a", kVector), {integer(1)}),
+                      idx_expr(var("a", kVector), {integer(2)})},
+                     call_pair(var("theta", kReal))),
+        target(call("sum", {var("a", kVector)}, kReal))};
+    run_both(std::move(p), 3.0, 13.0, 7.0, "repeated base distinct indices");
+  }
+
+  // 3. Evaluation order / aliasing:
+  //    h(x) = (x*x, 2)
+  //    With i = 1: (a[i], i) = h(theta) assigns a[1] = t^2, i = 2.
+  //    With i = 1: (i, a[i]) = h(theta) assigns i = 2, then a[2] = t^2.
+  {
+    auto alias_fn = [] {
+      mir::FunDef f;
+      f.name = "alias_f";
+      f.arg_names = {"x"};
+      f.arg_views = {kReal};
+      f.arg_data_only = {false};
+      f.results = {kReal, kInt};
+      mir::Stmt ret;
+      ret.kind = mir::Stmt::Return;
+      ret.fn_args = {call("Times__", {var("x", kReal), var("x", kReal)}, kReal),
+                     integer(2)};
+      f.body = {ret};
+      return f;
+    };
+    auto alias_fn_rev = [] {
+      mir::FunDef f;
+      f.name = "alias_r";
+      f.arg_names = {"x"};
+      f.arg_views = {kReal};
+      f.arg_data_only = {false};
+      f.results = {kInt, kReal};
+      mir::Stmt ret;
+      ret.kind = mir::Stmt::Return;
+      ret.fn_args = {
+          integer(2),
+          call("Times__", {var("x", kReal), var("x", kReal)}, kReal)};
+      f.body = {ret};
+      return f;
+    };
+    mir::Program p1;
+    p1.fun_defs = {alias_fn()};
+    mir::Expr call1 =
+        call("alias_f", {var("theta", kReal)}, {}, mir::Expr::Lib::UserDefined);
+    call1.data_only = false;
+    p1.log_prob = {
+        real_parameter("theta"),
+        decl("i", sized("SInt"), true),
+        assign("i", integer(1)),
+        decl("a", sized("SVector", {2})),
+        assign("a", call("rep_vector", {real(0.0), integer(2)}, kVector)),
+        multi_assign({idx_expr(var("a", kVector), {var("i", kInt, true)}),
+                      var("i", kInt, true)},
+                     call1),
+        target(
+            call("Plus__",
+                 {idx_expr(var("a", kVector), {integer(1)}),
+                  call("Times__",
+                       {real(10.0), idx_expr(var("a", kVector), {integer(2)})},
+                       kReal)},
+                 kReal))};
+    run_both(std::move(p1), 3.0, 9.0, 6.0, "aliasing (a[i], i) = f(theta)");
+
+    mir::Program p2;
+    p2.fun_defs = {alias_fn_rev()};
+    mir::Expr call2 =
+        call("alias_r", {var("theta", kReal)}, {}, mir::Expr::Lib::UserDefined);
+    call2.data_only = false;
+    p2.log_prob = {
+        real_parameter("theta"),
+        decl("i", sized("SInt"), true),
+        assign("i", integer(1)),
+        decl("a", sized("SVector", {2})),
+        assign("a", call("rep_vector", {real(0.0), integer(2)}, kVector)),
+        multi_assign({var("i", kInt, true),
+                      idx_expr(var("a", kVector), {var("i", kInt, true)})},
+                     call2),
+        target(
+            call("Plus__",
+                 {idx_expr(var("a", kVector), {integer(1)}),
+                  call("Times__",
+                       {real(10.0), idx_expr(var("a", kVector), {integer(2)})},
+                       kReal)},
+                 kReal))};
+    run_both(std::move(p2), 3.0, 90.0, 60.0, "aliasing (i, a[i]) = f(theta)");
+  }
+
+  // 4. Nested chained indexing: (a[1][2], b) = pair_f(theta) on array[2]
+  // vector[2]
+  {
+    mir::Program p;
+    p.fun_defs = {pair_fn()};
+    mir::UnsizedView av{1, mir::UnsizedLeaf::Vector};
+    mir::SizedType st = sized("SArray", {2});
+    st.elem_base = "SVector";
+    st.dims = {integer(2), integer(2)};
+    p.log_prob = {
+        real_parameter("theta"),
+        decl("a", st),
+        assign("a", call("rep_array",
+                         {call("rep_vector", {real(0.0), integer(2)}, kVector),
+                          integer(2)},
+                         av)),
+        decl("b", sized("SReal")),
+        multi_assign(
+            {idx_expr(idx_expr(var("a", av), {integer(1)}), {integer(2)}),
+             var("b", kReal)},
+            call_pair(var("theta", kReal))),
+        target(call(
+            "Plus__",
+            {idx_expr(var("a", av), {integer(1), integer(2)}), var("b", kReal)},
+            kReal))};
+    run_both(std::move(p), 3.0, 13.0, 7.0,
+             "nested chained indexing MultiAssign");
+  }
+
+  // 5. Validation rejections.
+  auto expect_finalize_error = [](mir::Program p, const std::string& needle,
+                                  const std::string& label) {
+    try {
+      mir::detail::finalize_program(p);
+      check(false, label + " should have failed");
+    } catch (const std::exception& e) {
+      check(std::string(e.what()).find(needle) != std::string::npos,
+            label + " error: " + e.what());
+    }
+  };
+  {
+    mir::Program bad;
+    bad.fun_defs = {pair_fn()};
+    bad.log_prob = {
+        real_parameter("theta"), decl("s", sized("SReal")),
+        decl("b", sized("SReal")),
+        multi_assign({idx_expr(var("s", kReal), {integer(1)}), var("b", kReal)},
+                     call_pair(var("theta", kReal)))};
+    expect_finalize_error(std::move(bad), "indexes scalar target",
+                          "indexed scalar MultiAssign target");
+  }
+  {
+    mir::Program bad;
+    bad.fun_defs = {pair_fn()};
+    bad.log_prob = {real_parameter("theta"), decl("a", sized("SReal")),
+                    multi_assign({var("a", kReal), var("a", kReal)},
+                                 call_pair(var("theta", kReal)))};
+    expect_finalize_error(std::move(bad), "assigns a twice",
+                          "duplicate whole MultiAssign target");
+  }
+  {
+    mir::Program bad;
+    bad.fun_defs = {pair_fn()};
+    bad.log_prob = {
+        real_parameter("theta"), decl("b", sized("SReal")),
+        multi_assign(
+            {idx_expr(var("missing", kVector), {integer(1)}), var("b", kReal)},
+            call_pair(var("theta", kReal)))};
+    expect_finalize_error(std::move(bad), "target missing is not declared",
+                          "undeclared indexed MultiAssign base");
+  }
+  {
+    mir::Program bad;
+    bad.fun_defs = {pair_fn()};
+    bad.log_prob = {
+        real_parameter("theta"), decl("b", sized("SReal")),
+        multi_assign({idx_expr(integer(1), {integer(1)}), var("b", kReal)},
+                     call_pair(var("theta", kReal)))};
+    expect_finalize_error(std::move(bad), "MultiAssign target",
+                          "non-Var indexed MultiAssign base");
+  }
+}
+
 // Stan Math's tuple-returning decomposition of theta * A, summed over every
 // entry of every result, and its derivative in theta: what CmdStan computes
 // for `target += sum(r1) + sum(r2) ...`.
@@ -2549,6 +2842,7 @@ int main() {
   check_full_span_assignment_lowering();
   check_overload_finalization();
   check_multi_results();
+  check_multi_assign_indexed();
   check_decompositions();
   check_svd_shapes_and_edges();
   check_tuple_interface();

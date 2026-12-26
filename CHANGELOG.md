@@ -5,7 +5,7 @@
 `0.45.0` completes the transition to a unified `StanLIR` + `veclift` JIT
 architecture, retires `stanc3`'s `Analysis_and_optimization` O1 optimizer
 (`-670 KB` embedded object, `-102 KB` raw / `-28 KB` gzipped `stanc.js`),
-cuts to **C ABI 10**, trims CRAN staged Stan Math headers from `522` to `435`,
+cuts to **C ABI 10**, trims CRAN staged Stan Math headers from `522` to `437`,
 and delivers multiple waves of SIMD, tiling, loop-pass, and linear-algebra
 improvements — along with a rebase onto upstream `stanc3`, R `stanc.js`
 compile-time caching, hardened R `bridgesampling` integration, and
@@ -51,19 +51,26 @@ self-contained shareable browser demo links.
 - **Refreshed 404-model corpus benchmarks (#940, #942, #943, #947, #948):**
   - Wave 4 lifted the M3 Ultra 404-model suite to **3.90x median** faster gradients
     than CmdStan (up from **3.69x** in #942 and **3.88x** in #947).
-  - Final `0.45.0` M3 Ultra 404-model refresh (run `17e08ea0a5ec2a4d`, after
-    retiring `stanc3` O1 and landing the Bernoulli GLM gather/AVX2 and
-    allocation-free `pure_nuts` optimizations): **3.87x median** / **4.70x
-    geomean** faster gradients than CmdStan (**41x median** / **34x geomean**
-    total sampling proxy; top gains include `examplemodels_radon_group`
-    **-28.4%**, `arma11` **-18.8%**, `ch09_m9_3` **-17.7%**, `brms_vonmises`
-    **-14.1%**, `brms_pois_re2` **-13.7%**, and `garch11` **-12.0%**).
+  - **Bijective-permutation `Insert -> Gather` & `Pow` scalar unspread recovery:**
+    Vectorized flat single-index `Insert` at known-data bijective permutations
+    into a single `Gather` (with descending scalar adjoint accumulation and
+    unique-use unspread `Pow` inside loops, preserving shared `Gather` when an
+    active scalar has multiple uses), cutting `dogs_log` by **-30.7%**
+    (`11.7 µs` → `8.10 µs`, `3.72x` → `5.30x` vs CmdStan) and `ch16_m16_4` by
+    **-7.7%** (`1.72 µs` → `1.59 µs`, `3.12x` → `3.39x`).
+  - Final `0.45.0` M3 Ultra 404-model refresh (run `7a6bb2acd5e8e3fb`, after
+    retiring `stanc3` O1, landing the Bernoulli GLM gather/AVX2, allocation-free
+    `pure_nuts`, bijective-permutation `Gather` / `Pow` recovery, and bounded
+    runtime lowering unifications): **3.88x median** / **4.69x geomean** faster
+    gradients than CmdStan (**42x median** / **34x geomean** total sampling
+    proxy; **404/404** models at par or faster than CmdStan).
   - On Bob Carpenter's Discourse #42259 hierarchical varying-intercepts
     logistic regression (8 chains, 10,000 draws, `DEBUG_SWITCHES=OFF`),
-    64-bit Stanli samples in **1.85 s** (**14,944 bulk ESS/s**, **0.03 s** cold
-    compile) on M3 Ultra (**2.32x** faster than CmdStan, **2.09x** NumPyro x64,
-    **2.03x** BlackJAX x64) and **2.65 s** (**10,394 bulk ESS/s**, **0.02 s**
-    cold compile) on Intel i9-13900K.
+    64-bit Stanli samples in **1.83 s** (**15,049 bulk ESS/s**, **0.02 s** cold
+    compile) on M3 Ultra (**2.36x** faster than CmdStan, **2.15x** NumPyro x64,
+    **1.94x** BlackJAX x64) and **2.66 s** (**10,362 bulk ESS/s**, **0.02 s**
+    cold compile) on Intel i9-13900K (**2.28x** CmdStan, **1.67x** NumPyro x64,
+    **1.45x** BlackJAX x64).
 
 ### Breaking Changes
 
@@ -91,6 +98,29 @@ self-contained shareable browser demo links.
     `stdlib_mir.inc`, refreshed `tests/stanc3_good/` (1,466 models) and signature
     manifests, and rebuilt the bundled `r/inst/js/stanc.js` with verified
     byte-identical native == JS parity.
+- **Runtime integer outcomes, solvers, callbacks, RNGs & bounded containers:**
+  - Unified runtime integer density outcomes across rolled and unrolled loops
+    (including 1D `array[] int` outcomes, GLM layout preservation, adaptive
+    `while` loop break state preservation, and `poisson_binomial` DP buffer
+    sizing to `n + 1`).
+  - Broadcast only actual scalars in packed `wiener_lpdf` /
+    `wiener_{lcdf,lccdf}_unnorm` lowering and prebound valid `extern_ints`
+    integer data arrays before speculative `LoopSnapshot`s.
+  - Added scalar-alpha GLM and precision-parameterized normal RNGs with opt-in
+    standalone RNG support.
+  - Unified runtime solver controls, callback arguments, DAE times, `map_rect`
+    int data, nested/standalone/`reduce_sum` solvers, and `@vjp` callbacks,
+    plus loop container returns, indexed `MultiAssign`, and partial-infinite /
+    broadcast bound transforms.
+  - Added runtime-slice lowering, ranged reductions, runtime constructors, and
+    integer `prod`, keeping unrollable loops, known-data slices, fixed-width
+    affine slices (with `int32` no-wrap proof), and ranged `log_sum_exp`/`prod`
+    kernels on fast static/rolled paths.
+  - Added active-dimension `OP_BOUNDED_*` linear-algebra and MVN kernels with
+    integer upper-bound tracking and bounded runtime containers, keeping
+    `prepare_data` declarations static, narrowing bounded RHS values on static
+    indexed assigns, compacting `Val` metadata out-of-line, and adjusting
+    `large_stack` per-level sizing (`24 KB` → `40 KB`).
 - **Browser JS worker timing (#950):** Added JS worker timing reporting.
 
 ### Fixes
@@ -117,9 +147,12 @@ self-contained shareable browser demo links.
 - **Architecture & runtime cleanup (#943, #945, #946, #947, #950, #951, #952):**
   - Retired `MirInterp`/`VmFunc` in favor of 100% `veclift` JIT + direct IR walker
     and OCaml MIR normalization (#943).
-  - Trimmed CRAN staged Stan Math headers from `522` to `435`, added JIT differential
+  - Trimmed CRAN staged Stan Math headers from `522` to `437`, added JIT differential
     fuzzing, split pass test suites, and enabled ASan `JIT=ON` and scratch poisoning
     (#946, #947).
+  - Added the control-flow × feature interaction matrix test suite
+    (`test_cf_matrix`, 185 cells) covering runtime slices, bounded containers,
+    `log_sum_exp`/`prod` scratch bounds, and affine wraparound guards.
   - Unified `UnaryOp` `Phi`/`InvPhi`, inlined table pullbacks, retired 88 stdlib stub
     opcodes, and migrated `toolchain.py` / `update_stanc3.py` onto pure-Python
     `tools/stanc_provenance.py` (#952).

@@ -39,6 +39,10 @@ void check(const stanli::KernelShape& op) {
       break;
     case OP_DAE:
       inputs = {{0.4}, {0.16}, theta};
+      if (op.n_in == 5) {
+        inputs.push_back({0.0});
+        inputs.push_back({0.1});
+      }
       expect_true("DAE explicitly selects double scalar types",
                   op.variant == 0);
       break;
