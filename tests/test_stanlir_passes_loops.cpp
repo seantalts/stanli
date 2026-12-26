@@ -4416,6 +4416,286 @@ void test_stripmine_runtime_skips() {
                  1e-11, true);
 }
 
+void test_fold_runtime_sum_to_target() {
+  constexpr int N = 200;
+  std::vector<double> a(N), b(N);
+  for (int i = 0; i < N; ++i) {
+    a[i] = 0.5 + std::sin(0.1 * i);
+    b[i] = 0.2 * std::cos(0.07 * i);
+  }
+  auto make_pt = [&](int lo, int hi, const std::vector<double>& av = {},
+                     const std::vector<double>& bv = {}) {
+    std::vector<double> pt;
+    pt.insert(pt.end(), av.empty() ? a.begin() : av.begin(),
+              av.empty() ? a.end() : av.end());
+    pt.insert(pt.end(), bv.empty() ? b.begin() : bv.begin(),
+              bv.empty() ? b.end() : bv.end());
+    pt.push_back((double)lo);
+    pt.push_back((double)hi);
+    return pt;
+  };
+  auto check_bits = [&](const std::string& tag, const Prog& opt,
+                        const std::vector<std::vector<double>>& pts,
+                        bool check_joint) {
+    auto ci = compile(opt, false);
+    auto cj = compile(opt, true);
+    for (size_t k = 0; k < pts.size(); ++k) {
+      const Outcome oi = evaluate(*ci, pts[k]);
+      const Outcome oj = evaluate(*cj, pts[k]);
+      const std::string at = tag + " pt " + std::to_string(k);
+      expect_true(at + " throws alike", oi.threw == oj.threw);
+      if (oi.threw || oj.threw) continue;
+      const bool lp_ok = (std::isnan(oi.lp) && std::isnan(oj.lp)) ||
+                         std::memcmp(&oi.lp, &oj.lp, 8) == 0;
+      expect_true(at + " lp bits", lp_ok);
+      for (size_t i = 0; i < oi.grad.size(); ++i) {
+        const bool g_ok = (std::isnan(oi.grad[i]) && std::isnan(oj.grad[i])) ||
+                          std::memcmp(&oi.grad[i], &oj.grad[i], 8) == 0;
+        expect_true(at + " grad bits " + std::to_string(i), g_ok);
+      }
+    }
+    if (!check_joint) return;
+    Module jm = opt.m;
+    AdOptions aopt;
+    aopt.joint = true;
+    const AdResult ad = build_reverse_ad(jm, opt.fn, aopt);
+    mark_chunk_reduce_loops(jm, ad.fwdbwd_fn);
+    lower_to_core(jm);
+    bool has_chunk = false;
+    auto scan_chunk = [&](auto&& self, RegionId r) -> void {
+      for (OpId oi : jm.region(r).ops) {
+        const Op op = jm.op(oi);
+        if (op.kind == OpKind::For && (op.law & kForBlock) &&
+            (op.law & kForChunkReduce))
+          has_chunk = true;
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+      }
+    };
+    scan_chunk(scan_chunk, jm.functions[ad.fwdbwd_fn].body);
+    expect_true(tag + " joint has kForBlock|kForChunkReduce", has_chunk);
+    InterpRunner ri(jm, ad, opt.fn);
+    InterpRunner rj(jm, ad, opt.fn);
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwdbwd_fn;
+      auto code = JitRunner::compile(jm, e, pol, tag.c_str());
+      expect_true(tag + " joint compiled", code && code->compiled());
+      if (code && code->compiled()) rj.set_jit(code);
+    }
+    for (size_t k = 0; k < pts.size(); ++k) {
+      std::vector<double> gi(pts[k].size(), 0.0), gj(pts[k].size(), 0.0);
+      bool ti = false, tj = false;
+      double lpi = 0.0, lpj = 0.0;
+      try {
+        lpi = ri.gradient(pts[k].data(), 1.0, gi.data());
+      } catch (const std::exception&) {
+        ti = true;
+      }
+      try {
+        lpj = rj.gradient(pts[k].data(), 1.0, gj.data());
+      } catch (const std::exception&) {
+        tj = true;
+      }
+      const std::string at = tag + " joint pt " + std::to_string(k);
+      expect_true(at + " throws alike", ti == tj);
+      if (ti || tj) continue;
+      const bool lp_ok = (std::isnan(lpi) && std::isnan(lpj)) ||
+                         std::memcmp(&lpi, &lpj, 8) == 0;
+      expect_true(at + " lp bits", lp_ok);
+      for (size_t i = 0; i < gi.size(); ++i) {
+        const bool g_ok = (std::isnan(gi[i]) && std::isnan(gj[i])) ||
+                          std::memcmp(&gi[i], &gj[i], 8) == 0;
+        expect_true(at + " grad bits " + std::to_string(i), g_ok);
+      }
+    }
+  };
+
+  // 1. Direct runtime-trip carried Sum over a[k] * exp(b[k]).
+  const Prog sum_exp = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(N));
+    const ValueId bv = bd.param(Type::vec(N));
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    const ValueId s = bd.for_loop(
+        lo, hi, {bd.constant(0.0)},
+        [&](ValueId k, const std::vector<ValueId>& c) {
+          const ValueId term =
+              bd.binary(BinaryOp::Mul, bd.extract(av, {k}),
+                        bd.unary(UnaryOp::Exp, bd.extract(bv, {k})));
+          return std::vector<ValueId>{bd.binary(BinaryOp::Add, c[0], term)};
+        })[0];
+    bd.target_add(s);
+  });
+  Prog se_opt = sum_exp;
+  pass_vectorize_for_interp(se_opt.m, se_opt.fn, nullptr, true);
+  assert_module_valid(se_opt.m, IrStage::High, "fold_rt_sum_exp");
+  expect_count("fold_rt_sum_exp no If", count(se_opt, OpKind::If), 0);
+  expect_count("fold_rt_sum_exp no kGatherRun", count_gather_run(se_opt), 0);
+  const auto se_for = find_op(se_opt, OpKind::For);
+  expect_true("fold_rt_sum_exp n_out==0 kForBlock",
+              se_for && se_for->n_out == 0 && (se_for->law & kForBlock) != 0 &&
+                  (se_for->law & kForChunkReduce) == 0);
+
+  std::vector<double> a_cancel = a, b_zero(N, 0.0), a_nonfin = a;
+  a_cancel[0] = 1e16;
+  a_cancel[1] = 1.0;
+  a_cancel[2] = -1e16;
+  a_nonfin[3] = std::numeric_limits<double>::infinity();
+  a_nonfin[10] = -std::numeric_limits<double>::infinity();
+  a_nonfin[70] = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<std::vector<double>> se_pts = {
+      make_pt(5, 3),                      // empty
+      make_pt(0, 0),                      // 1
+      make_pt(0, 1),                      // 2
+      make_pt(0, 2),                      // 3
+      make_pt(0, 3),                      // 4
+      make_pt(0, 6),                      // 7
+      make_pt(0, 62),                     // 63
+      make_pt(0, 63),                     // 64
+      make_pt(0, 64),                     // 65
+      make_pt(0, 127),                    // 128
+      make_pt(17, N - 1),                 // non-zero lo
+      make_pt(-1, 10),                    // negative OOB lo
+      make_pt(0, N),                      // OOB hi
+      make_pt(INT32_MAX - 2, INT32_MAX),  // INT32_MAX overflow/OOB
+      make_pt(0, 127, a_cancel, b_zero),  // cancelling finite sum
+      make_pt(0, 127, a_nonfin, b_zero),  // +Inf / -Inf / NaN
+  };
+  check_bits("fold_rt_sum_exp", se_opt, se_pts, true);
+
+  // Finite-difference gradient check on interior runtime slice.
+  {
+    auto cj = compile(se_opt, true);
+    const std::vector<double> pt = make_pt(11, 150);
+    const Outcome base = evaluate(*cj, pt);
+    expect_true("fold_rt_sum_exp fd base finite", !base.threw);
+    const double eps = 1e-6;
+    for (int i : {0, 11, 75, 150, 199}) {
+      std::vector<double> pp = pt, pm = pt;
+      pp[i] += eps;
+      pm[i] -= eps;
+      const double fd =
+          (evaluate(*cj, pp).lp - evaluate(*cj, pm).lp) / (2.0 * eps);
+      expect_match("fold_rt_sum_exp fd a[" + std::to_string(i) + "]",
+                   base.grad[i], fd, 1e-6);
+      pp = pt;
+      pm = pt;
+      pp[N + i] += eps;
+      pm[N + i] -= eps;
+      const double fdb =
+          (evaluate(*cj, pp).lp - evaluate(*cj, pm).lp) / (2.0 * eps);
+      expect_match("fold_rt_sum_exp fd b[" + std::to_string(i) + "]",
+                   base.grad[N + i], fdb, 1e-6);
+    }
+  }
+
+  // 2. Empty-guarded If(lo <= hi) { For(lo..hi, +0.0) } else { +0.0 } shape.
+  const Prog guarded = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(N));
+    const ValueId bv = bd.param(Type::vec(N));
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    const ValueId s = bd.if_else(
+        bd.cmp(CmpOp::Le, lo, hi),
+        [&] {
+          return bd.for_loop(
+              lo, hi, {bd.constant(0.0)},
+              [&](ValueId k, const std::vector<ValueId>& c) {
+                const ValueId t = bd.binary(BinaryOp::Mul, bd.extract(av, {k}),
+                                            bd.extract(bv, {k}));
+                return std::vector<ValueId>{bd.binary(BinaryOp::Add, c[0], t)};
+              });
+        },
+        [&] { return std::vector<ValueId>{bd.constant(0.0)}; })[0];
+    bd.target_add(s);
+  });
+  Prog g_opt = guarded;
+  pass_vectorize_for_interp(g_opt.m, g_opt.fn, nullptr, true);
+  assert_module_valid(g_opt.m, IrStage::High, "fold_rt_guarded");
+  const auto g_if = find_op(g_opt, OpKind::If);
+  const auto g_for = find_op(g_opt, OpKind::For);
+  expect_true("fold_rt_guarded if n_out==0", g_if && g_if->n_out == 0);
+  expect_true("fold_rt_guarded for n_out==0 kForBlock",
+              g_for && g_for->n_out == 0 && (g_for->law & kForBlock) != 0);
+  check_bits("fold_rt_guarded", g_opt,
+             {make_pt(5, 3), make_pt(0, 0), make_pt(0, 63), make_pt(0, 64),
+              make_pt(0, 199), make_pt(0, N)},
+             true);
+
+  // 3. Inline ISub(k, 1) (1-based runtime loop) stays exact in kForBlock.
+  const Prog one_based = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(N));
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    const ValueId s = bd.for_loop(
+        lo, hi, {bd.constant(0.0)},
+        [&](ValueId k, const std::vector<ValueId>& c) {
+          const ValueId km1 = bd.binary(BinaryOp::ISub, k, i32(bd, 1));
+          return std::vector<ValueId>{
+              bd.binary(BinaryOp::Add, c[0], bd.extract(av, {km1}))};
+        })[0];
+    bd.target_add(s);
+  });
+  Prog ob_opt = one_based;
+  pass_vectorize_for_interp(ob_opt.m, ob_opt.fn, nullptr, true);
+  assert_module_valid(ob_opt.m, IrStage::High, "fold_rt_one_based");
+  auto make_pt_a = [&](int lo, int hi) {
+    std::vector<double> pt = a;
+    pt.push_back((double)lo);
+    pt.push_back((double)hi);
+    return pt;
+  };
+  check_bits("fold_rt_one_based", ob_opt,
+             {make_pt_a(1, 0), make_pt_a(1, 1), make_pt_a(1, 64),
+              make_pt_a(1, 65), make_pt_a(1, N), make_pt_a(0, 10),
+              make_pt_a(1, N + 1), make_pt_a(INT32_MIN, INT32_MIN)},
+             true);
+
+  // 4. Negative init (-0.0 or nonzero) and static loops are left untouched.
+  const Prog neg_zero = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(N));
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    const ValueId s =
+        bd.for_loop(lo, hi, {bd.constant(-0.0)},
+                    [&](ValueId k, const std::vector<ValueId>& c) {
+                      return std::vector<ValueId>{
+                          bd.binary(BinaryOp::Add, c[0], bd.extract(av, {k}))};
+                    })[0];
+    bd.target_add(s);
+  });
+  Prog nz_opt = neg_zero;
+  pass_vectorize_for_interp(nz_opt.m, nz_opt.fn, nullptr, true);
+  const auto nz_for = find_op(nz_opt, OpKind::For);
+  expect_true("fold_rt_skip_neg_zero stays n_out==1",
+              nz_for && nz_for->n_out == 1);
+
+  const Prog nz_init = build([&](Builder& bd) {
+    const ValueId av = bd.param(Type::vec(N));
+    const ValueId bounds = bd.param(Type::vec(2), true, false);
+    const ValueId lo = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+    const ValueId hi = bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+    const ValueId s =
+        bd.for_loop(lo, hi, {bd.constant(1.5)},
+                    [&](ValueId k, const std::vector<ValueId>& c) {
+                      return std::vector<ValueId>{
+                          bd.binary(BinaryOp::Add, c[0], bd.extract(av, {k}))};
+                    })[0];
+    bd.target_add(s);
+  });
+  Prog nzi_opt = nz_init;
+  pass_vectorize_for_interp(nzi_opt.m, nzi_opt.fn, nullptr, true);
+  const auto nzi_for = find_op(nzi_opt, OpKind::For);
+  expect_true("fold_rt_skip_nonzero_init stays n_out==1",
+              nzi_for && nzi_for->n_out == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -4461,5 +4741,6 @@ int main() {
           {"vectorize_pow_unspread", test_vectorize_pow_unspread},
           {"stripmine_runtime_density", test_stripmine_runtime_density},
           {"stripmine_runtime_skips", test_stripmine_runtime_skips},
+          {"fold_runtime_sum_to_target", test_fold_runtime_sum_to_target},
       });
 }

@@ -535,7 +535,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
           case AdjMode::Index: {
-            if (in_active_if || x.n_in != 3 || comp) return false;
+            if (in_active_if || x.n_in != 3) return false;
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
             const int64_t d_off = adj_offset(d);
@@ -543,15 +543,19 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (len(d) <= 1 || len(d) > std::numeric_limits<int32_t>::max() ||
                 len(idx) != 1 || len(v) != 1)
               return false;
+            const int64_t c_off = comp ? comp_offset(d) : kNo;
+            if (comp &&
+                (c_off == kNo || c_off < 0 || c_off + len(d) > fn.n_adj ||
+                 (c_off < d_off + len(d) && d_off < c_off + len(d))))
+              return false;
             const int64_t a = aff[idx.v];
             if (a != kNo) {
               if (out)
                 plan.contig_checks.push_back(
                     {d.v, (int32_t)a, aff_wrapped[idx.v] != 0});
-              index_ranges.push_back({d_off, len(d)});
-            } else {
-              index_ranges.push_back({d_off, len(d)});
             }
+            index_ranges.push_back({d_off, len(d)});
+            if (comp) index_ranges.push_back({c_off, len(d)});
             break;
           }
           case AdjMode::UnaryRule: {
@@ -624,6 +628,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       if (c >= ioff && c < iend) return false;
     for (int64_t s : shadow_offs)
       if (s >= ioff && s < iend) return false;
+    for (const auto& cf : comp_first)
+      if (cf.second >= ioff && cf.second < iend) return false;
   }
   if (work == 0) return false;
 

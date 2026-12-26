@@ -188,6 +188,8 @@ struct BlockGen {
       case BinaryOp::Or:
       case BinaryOp::Fmax:
       case BinaryOp::Fmin:
+      case BinaryOp::IAdd:
+      case BinaryOp::ISub:
         return true;
       default:
         return false;
@@ -734,6 +736,21 @@ struct BlockGen {
             y = b().vselect(cmp, x, z);
             y = b().vselect(both_z, zpick, y);
             y = b().vselect(b_nan, x, y);
+            break;
+          }
+          case BinaryOp::IAdd:
+          case BinaryOp::ISub: {
+            // Exact 32-bit wrapping arithmetic matching int_arith in
+            // stanlir_semantics.hpp (to_int truncates, then wraps mod 2^32).
+            const bool is_add = (BinaryOp)I.sub == BinaryOp::IAdd;
+            const int sl = lanes_of(it);
+            y = vsplat(0.0);
+            for (int j = 0; j < sl; ++j) {
+              const Value x32 = b().narrow(b().f64_to_i64(b().extract(x, j)));
+              const Value z32 = b().narrow(b().f64_to_i64(b().extract(z, j)));
+              const Value r32 = is_add ? b().add(x32, z32) : b().sub(x32, z32);
+              y = b().insert(y, b().i32_to_f64(r32), j);
+            }
             break;
           }
           default:
@@ -2112,20 +2129,33 @@ struct BlockGen {
     const bool can_fail = !no_lane_fails();
     std::vector<size_t> acc_idxs;
     std::vector<std::pair<int64_t, int64_t>> acc_spans;
+    std::vector<std::pair<int64_t, int64_t>> comp_spans;
     for (size_t i = 0; i < n; ++i) {
       const Instr& I = p.code[i];
       if (I.k != K::AccIndex) continue;
       acc_idxs.push_back(i);
       const int64_t a = e.coff(ValueId{I.v}) * 8;
-      acc_spans.push_back({a, a + e.L(ValueId{I.v}) * 8});
+      const int64_t bytes = e.L(ValueId{I.v}) * 8;
+      acc_spans.push_back({a, a + bytes});
+      if (I.aux) {
+        const int64_t ca = e.comp_off(ValueId{I.v});
+        comp_spans.push_back({ca, ca + bytes});
+      } else {
+        comp_spans.push_back({-1, -1});
+      }
     }
+    auto span_hit = [](std::pair<int64_t, int64_t> x,
+                       std::pair<int64_t, int64_t> y) {
+      return x.first >= 0 && y.first >= 0 && x.first < y.second &&
+             y.first < x.second;
+    };
     for (size_t idx = 0; idx < acc_idxs.size(); ++idx) {
-      const int64_t a = acc_spans[idx].first, z = acc_spans[idx].second;
+      const auto asp = acc_spans[idx], csp = comp_spans[idx];
       bool conflict = can_fail || !runs[(size_t)run_of[acc_idxs[idx]]].fused ||
                       p.has_if_mask || !p.guards.empty();
       if (!conflict) {
         for (int64_t off : carried_offs)
-          if (a < off + 8 && off < z) {
+          if (span_hit(asp, {off, off + 8}) || span_hit(csp, {off, off + 8})) {
             conflict = true;
             break;
           }
@@ -2133,7 +2163,8 @@ struct BlockGen {
       if (!conflict) {
         for (size_t j = 0; j < acc_idxs.size(); ++j) {
           if (j == idx) continue;
-          if (a < acc_spans[j].second && acc_spans[j].first < z) {
+          if (span_hit(asp, acc_spans[j]) || span_hit(asp, comp_spans[j]) ||
+              span_hit(csp, acc_spans[j]) || span_hit(csp, comp_spans[j])) {
             conflict = true;
             break;
           }
@@ -2147,6 +2178,40 @@ struct BlockGen {
       }
     }
   }
+  // Vectorized TwoSum fold into (dst, comp) over W contiguous lanes, with a
+  // cold scalar fallback if any lane's sum or error term is non-finite.
+  void emit_fold_at(Value pd, Value pc, Value xv, mj::MemTag dt,
+                    mj::MemTag cdt) {
+    Value s_val = b().load(Type::F64, pd, 0, dt);
+    Value e_val = b().load(Type::F64, pc, 0, cdt);
+    e.fold_add(s_val, e_val, xv);
+    b().store(s_val, pd, 0, dt);
+    b().store(e_val, pc, 0, cdt);
+  }
+  void emit_fold_vec(Value pd, Value pc, Value xv, mj::MemTag dt,
+                     mj::MemTag cdt) {
+    const Value cv = b().load(Type::F64V, pd, 0, dt);
+    const Value ev = b().load(Type::F64V, pc, 0, cdt);
+    const Value sv = b().add(cv, xv);
+    const Value bp = b().sub(sv, cv);
+    const Value err1 = b().add(b().sub(cv, b().sub(sv, bp)), b().sub(xv, bp));
+    const Value z = b().add(b().sub(sv, sv), b().sub(err1, err1));
+    const Value ok = b().all(b().cmp(Cond::Eq, z, z));
+    const mj::Block fast = e.block(), slow = e.block({}, true),
+                    done = e.block();
+    b().br_cond(ok, fast, {}, slow, {});
+    b().set_block(fast);
+    b().store(sv, pd, 0, dt);
+    b().store(b().add(ev, err1), pc, 0, cdt);
+    b().br(done, {});
+    b().set_block(slow);
+    for (int j = 0; j < W; ++j)
+      emit_fold_at(b().add(pd, ci(j * 8)), b().add(pc, ci(j * 8)),
+                   b().extract(xv, j), dt, cdt);
+    b().br(done, {});
+    b().set_block(done);
+  }
+
   // The scatters of one fused step in [first, last): step_lanes lanes, in
   // lane order.
   void scatter_step(Iter& it, size_t first, size_t last, bool inline_only) {
@@ -2158,11 +2223,37 @@ struct BlockGen {
       const Value base = b().add(e.A_, ci(e.coff(ValueId{I.v}) * 8));
       const mj::MemTag dt = cell_tag(ValueId{I.v});
       const Value ix = get(it, I.b), v = get(it, I.a);
+      const bool comp = I.aux != 0;
+      const int64_t c_byte = comp ? e.comp_off(ValueId{I.v}) : -1;
+      const Value cbase = comp ? b().add(e.A_, ci(c_byte)) : Value{};
+      const mj::MemTag cdt = comp ? adj_word(c_byte) : mj::MemTag{};
       if (I.flag) {
         // Consecutive elements: one add each.
         const auto af = it.aff.find(I.b);
         Value pb;
         int32_t disp = 0;
+        if (comp) {
+          Value p0, pc0;
+          if (af != it.aff.end() && it.iv_int.valid()) {
+            const Value offb =
+                b().shl(b().add(it.iv_int, ci(af->second)), ci(3));
+            p0 = b().add(base, offb);
+            pc0 = b().add(cbase, offb);
+          } else {
+            const Value offb =
+                b().shl(b().f64_to_i64(b().extract(ix, 0)), ci(3));
+            p0 = b().add(base, offb);
+            pc0 = b().add(cbase, offb);
+          }
+          if (sl == W) {
+            emit_fold_vec(p0, pc0, v, dt, cdt);
+          } else {
+            for (int j = 0; j < sl; ++j)
+              emit_fold_at(b().add(p0, ci(j * 8)), b().add(pc0, ci(j * 8)),
+                           b().extract(v, j), dt, cdt);
+          }
+          continue;
+        }
         if (sl < W) {
           Value p0;
           if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
@@ -2193,9 +2284,13 @@ struct BlockGen {
       }
       for (int j = 0; j < sl; ++j) {
         const Value at = b().f64_to_i64(b().extract(ix, j));
-        const Value pd = b().add(base, b().shl(at, ci(3)));
-        b().store(b().add(b().load(Type::F64, pd, 0, dt), b().extract(v, j)),
-                  pd, 0, dt);
+        const Value offb = b().shl(at, ci(3));
+        const Value pd = b().add(base, offb);
+        if (comp)
+          emit_fold_at(pd, b().add(cbase, offb), b().extract(v, j), dt, cdt);
+        else
+          b().store(b().add(b().load(Type::F64, pd, 0, dt), b().extract(v, j)),
+                    pd, 0, dt);
       }
     }
   }
@@ -2211,14 +2306,25 @@ struct BlockGen {
   // index and start at the same cell offset (the interpreter's
   // commit_deferred makes the same choice).
   bool consecutive_commit(const std::vector<const Instr*>& acc) const {
+    auto span_hit = [](int64_t a0, int64_t a1, int64_t b0, int64_t b1) {
+      return a0 >= 0 && b0 >= 0 && a0 < b1 && b0 < a1;
+    };
     for (size_t a = 0; a < acc.size(); ++a) {
       if (!acc[a]->flag) return false;
       const ValueId va{acc[a]->v};
+      const int64_t da0 = e.coff(va), da1 = da0 + e.L(va);
+      const int64_t ca0 = acc[a]->aux ? e.comp_off(va) / 8 : -1;
+      const int64_t ca1 = ca0 >= 0 ? ca0 + e.L(va) : -1;
       for (size_t c = 0; c < a; ++c) {
         const ValueId vc{acc[c]->v};
-        const bool same = acc[c]->b == acc[a]->b && e.coff(vc) == e.coff(va);
-        if (!same && e.coff(va) < e.coff(vc) + e.L(vc) &&
-            e.coff(vc) < e.coff(va) + e.L(va))
+        const int64_t dc0 = e.coff(vc), dc1 = dc0 + e.L(vc);
+        const int64_t cc0 = acc[c]->aux ? e.comp_off(vc) / 8 : -1;
+        const int64_t cc1 = cc0 >= 0 ? cc0 + e.L(vc) : -1;
+        const bool same =
+            acc[c]->b == acc[a]->b && dc0 == da0 && acc[c]->aux == acc[a]->aux;
+        if (!same &&
+            (span_hit(da0, da1, dc0, dc1) || span_hit(da0, da1, cc0, cc1) ||
+             span_hit(ca0, ca1, dc0, dc1) || span_hit(ca0, ca1, cc0, cc1)))
           return false;
       }
     }
@@ -2237,8 +2343,17 @@ struct BlockGen {
     };
     const auto overlaps = [&](const Instr& A, const Instr& B) {
       const ValueId va{A.v}, vb{B.v};
-      return e.coff(va) < e.coff(vb) + e.L(vb) &&
-             e.coff(vb) < e.coff(va) + e.L(va);
+      const int64_t da0 = e.coff(va), da1 = da0 + e.L(va);
+      const int64_t db0 = e.coff(vb), db1 = db0 + e.L(vb);
+      const int64_t ca0 = A.aux ? e.comp_off(va) / 8 : -1;
+      const int64_t ca1 = ca0 >= 0 ? ca0 + e.L(va) : -1;
+      const int64_t cb0 = B.aux ? e.comp_off(vb) / 8 : -1;
+      const int64_t cb1 = cb0 >= 0 ? cb0 + e.L(vb) : -1;
+      auto hit = [](int64_t x0, int64_t x1, int64_t y0, int64_t y1) {
+        return x0 >= 0 && y0 >= 0 && x0 < y1 && y0 < x1;
+      };
+      return hit(da0, da1, db0, db1) || hit(da0, da1, cb0, cb1) ||
+             hit(ca0, ca1, db0, db1) || hit(ca0, ca1, cb0, cb1);
     };
     // Partition into connected components by overlapping cell spans:
     // disjoint consecutive scatters stay vectorized; only conflicting pairs
@@ -2267,9 +2382,46 @@ struct BlockGen {
       if (consecutive_commit(group)) {
         for (const Instr* I : group) {
           const Value first = scatter_index(*I, s, ci(0));
-          const Value d = b().add(cell_base(*I), b().shl(first, ci(3)));
+          const Value first_b = b().shl(first, ci(3));
+          const Value d = b().add(cell_base(*I), first_b);
           const Value v = tile_addr(I->a);
           const mj::MemTag dt = cell_tag(ValueId{I->v});
+          if (I->aux) {
+            const int64_t c_byte = e.comp_off(ValueId{I->v});
+            const Value c = b().add(b().add(e.A_, ci(c_byte)), first_b);
+            const mj::MemTag cdt = adj_word(c_byte);
+            const mj::Block head = e.block({Type::I64}), body = e.block(),
+                            done = e.block({Type::I64});
+            b().br(head, {ci(0)});
+            b().set_block(head);
+            const Value idx = b().param(head, 0);
+            const Value go = W > 4 ? b().cmp(Cond::Le, b().add(idx, ci(W)), n)
+                                   : b().cmp(Cond::Lt, idx, n);
+            b().br_cond(go, body, {}, done, {idx});
+            b().set_block(body);
+            const Value off = b().shl(idx, ci(3));
+            const Value xv = b().load(Type::F64V, b().add(v, off), 0, bank_tag);
+            emit_fold_vec(b().add(d, off), b().add(c, off), xv, dt, cdt);
+            b().br(head, {b().add(idx, ci(W))});
+            b().set_block(done);
+            if (W > 4) {
+              const Value tail0 = b().param(done, 0);
+              const mj::Block thead = e.block({Type::I64}), tbody = e.block(),
+                              tdone = e.block();
+              b().br(thead, {tail0});
+              b().set_block(thead);
+              const Value ti = b().param(thead, 0);
+              b().br_cond(b().cmp(Cond::Lt, ti, n), tbody, {}, tdone, {});
+              b().set_block(tbody);
+              const Value toff = b().shl(ti, ci(3));
+              emit_fold_at(b().add(d, toff), b().add(c, toff),
+                           b().load(Type::F64, b().add(v, toff), 0, bank_tag),
+                           dt, cdt);
+              b().br(thead, {b().add(ti, ci(1))});
+              b().set_block(tdone);
+            }
+            continue;
+          }
           const mj::Block head = e.block({Type::I64}), body = e.block(),
                           done = e.block({Type::I64});
           b().br(head, {ci(0)});
@@ -2316,11 +2468,18 @@ struct BlockGen {
       b().set_block(body);
       for (const Instr* I : group) {
         const Value at = scatter_index(*I, s, l);
-        const Value pd = b().add(cell_base(*I), b().shl(at, ci(3)));
+        const Value offb = b().shl(at, ci(3));
+        const Value pd = b().add(cell_base(*I), offb);
         const mj::MemTag dt = cell_tag(ValueId{I->v});
-        b().store(b().add(b().load(Type::F64, pd, 0, dt),
-                          lane_ld(Type::F64, I->a, l)),
-                  pd, 0, dt);
+        if (I->aux) {
+          const int64_t c_byte = e.comp_off(ValueId{I->v});
+          emit_fold_at(pd, b().add(b().add(e.A_, ci(c_byte)), offb),
+                       lane_ld(Type::F64, I->a, l), dt, adj_word(c_byte));
+        } else {
+          b().store(b().add(b().load(Type::F64, pd, 0, dt),
+                            lane_ld(Type::F64, I->a, l)),
+                    pd, 0, dt);
+        }
       }
       b().br(head, {b().add(l, ci(1))});
       b().set_block(done);
