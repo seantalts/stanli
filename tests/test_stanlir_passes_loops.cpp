@@ -4362,6 +4362,58 @@ void test_stripmine_runtime_skips() {
                count(inv_ta_opt, OpKind::If), 0);
   expect_count("invariant TargetAdd loop has no kGatherRun",
                count_gather_run(inv_ta_opt), 0);
+
+  // Runtime-trip carried Prod reduction over a density kernel must NOT be
+  // strip-mined: preserves exact gradients and avoids tile-product overflow
+  // when the accumulator starts tiny (e.g. 1e-300).
+  const Prog prod_loop = build([&](Builder& b) {
+    const ValueId y = b.param(Type::vec(N), false, false);
+    const ValueId mu = b.param(Type::vec(N));
+    const ValueId sigma = b.extract(b.param(Type::vec(1)), {i32(b, 0)});
+    const ValueId init =
+        b.extract(b.param(Type::vec(1), true, false), {i32(b, 0)});
+    const ValueId bounds = b.param(Type::vec(2), true, false);
+    const ValueId lo = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 0)}));
+    const ValueId hi = b.cast(CastOp::ToI32, b.extract(bounds, {i32(b, 1)}));
+    KernelSite site;
+    if (!bind_kernel_site(OP_NORMAL_LPDF, DensityMode{6, false, false}.byte(),
+                          {1, 1, 1}, 1, {}, nullptr, &site))
+      throw std::logic_error("no OP_NORMAL_LPDF kernel");
+    site.adjoint_mask = 0x7;
+    const uint32_t at = b.add_site(site);
+    const ValueId p = b.for_loop(
+        lo, hi, {init}, [&](ValueId k, const std::vector<ValueId>& c) {
+          const ValueId d =
+              b.call_kernel(at, {b.extract(y, {k}), b.extract(mu, {k}), sigma},
+                            {Type::scalar()})[0];
+          return std::vector<ValueId>{b.binary(BinaryOp::Mul, c[0], d)};
+        })[0];
+    b.target_add(p);
+  });
+  Prog prod_opt = prod_loop;
+  pass_vectorize_for_interp(prod_opt.m, prod_opt.fn, nullptr, true);
+  assert_module_valid(prod_opt.m, IrStage::High, "stripmine_skip_prod");
+  expect_count("runtime Prod loop has no stripmine If",
+               count(prod_opt, OpKind::If), 0);
+  expect_count("runtime Prod loop has no kGatherRun",
+               count_gather_run(prod_opt), 0);
+  std::vector<double> prod_y(N, 447.2), prod_mu(N, 0.0);
+  const std::vector<std::vector<double>> prod_pts = {
+      [&] {
+        std::vector<double> v = prod_y;
+        v.insert(v.end(), prod_mu.begin(), prod_mu.end());
+        v.push_back(1.0);
+        v.push_back(1e-300);
+        v.push_back(0.0);
+        v.push_back(63.0);
+        return v;
+      }(),
+  };
+  check_parity("stripmine skip prod interp", prod_loop, prod_opt, prod_pts,
+               1e-11, false);
+  if (jit_available())
+    check_parity("stripmine skip prod native", prod_loop, prod_opt, prod_pts,
+                 1e-11, true);
 }
 
 }  // namespace

@@ -3199,10 +3199,11 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       return !d.valid() || !I.within(I.op_region[d.v], body_r);
     };
 
-    // Classify carried slots as scalar F64 associative Sum/Prod reductions.
-    enum class RedKind : uint8_t { Sum, Prod };
+    // Classify carried slots as scalar F64 associative Sum reductions.
+    // Product reductions are declined: computing tile products independently
+    // of the incoming accumulator can overflow even when the sequential
+    // product stays finite.
     struct RedSlot {
-      RedKind kind;
       OpId op_id;
       ValueId lane;
       uint8_t law;
@@ -3231,7 +3232,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         break;
       }
       const BinaryOp bo = (BinaryOp)rop.sub;
-      if (bo != BinaryOp::Add && bo != BinaryOp::Mul) {
+      if (bo != BinaryOp::Add) {
         reds_ok = false;
         break;
       }
@@ -3253,8 +3254,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         reds_ok = false;
         break;
       }
-      reds[(size_t)k] = {bo == BinaryOp::Add ? RedKind::Sum : RedKind::Prod,
-                         rop_id, lane, rop.law};
+      reds[(size_t)k] = {rop_id, lane, rop.law};
       red_ops.insert(rop_id.v);
       acc_vals.insert(acc.v);
     }
@@ -3732,36 +3732,15 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       Type red_t = Type::scalar(Elem::F64);
       red_t.flags = (uint8_t)(m.type(lane_v).flags & kStaticVar);
       const ValueId tile_red = add_value(m, red_t);
-      if (rs.kind == RedKind::Sum) {
-        tile_ops.push_back(add_op(m, OpKind::Reduce, (uint16_t)ReduceOp::Sum,
-                                  {lane_v}, {tile_red}, 0,
-                                  (uint8_t)SumGrouping::Pairwise, 0));
-      } else {
-        if (!kernels) {
-          emit_ok = false;
-          break;
-        }
-        KernelSite ps;
-        if (!bind_kernel_site(OP_PROD_VEC, 0, {B}, 1, {}, nullptr, &ps)) {
-          emit_ok = false;
-          break;
-        }
-        ps.primal_reads = nullptr;
-        ps.primal_read_mask = 0x41;
-        ps.adjoint_mask = I.act(lane_v) ? 0x1 : 0x0;
-        ps.may_throw = false;
-        m.sites.push_back(std::move(ps));
-        tile_ops.push_back(add_op(m, OpKind::CallKernel,
-                                  (uint16_t)KernelCall::Forward, {lane_v},
-                                  {tile_red}, (uint32_t)m.sites.size() - 1));
-      }
+      tile_ops.push_back(add_op(m, OpKind::Reduce, (uint16_t)ReduceOp::Sum,
+                                {lane_v}, {tile_red}, 0,
+                                (uint8_t)SumGrouping::Pairwise, 0));
       Type acc_t = Type::scalar(Elem::F64);
       acc_t.flags = (uint8_t)(m.type(m.out(loop, k)).flags & kStaticVar);
       const ValueId next_acc = add_value(m, acc_t);
-      tile_ops.push_back(add_op(
-          m, OpKind::Binary,
-          (uint16_t)(rs.kind == RedKind::Sum ? BinaryOp::Add : BinaryOp::Mul),
-          {tile_body_args[(size_t)k + 1], tile_red}, {next_acc}, 0, rs.law));
+      tile_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                                {tile_body_args[(size_t)k + 1], tile_red},
+                                {next_acc}, 0, rs.law));
       tile_yields.push_back(next_acc);
     }
 
