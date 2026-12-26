@@ -1433,6 +1433,8 @@ class Lowerer {
     std::map<uint32_t, long> terms;
   };
   bool affine_int(const mir::Expr& e, Affine* out);
+  bool affine_int_pure(const mir::Expr& e, Affine* out);
+  bool is_fixed_width_affine_slice_pure(const mir::Expr& slice_e);
 
   // Index resolution: a flat 0-based offset per selected cell, and the view
   // of the selection.
@@ -5476,6 +5478,121 @@ bool Lowerer::affine_int(const mir::Expr& e, Affine* out) {
   return false;
 }
 
+bool Lowerer::affine_int_pure(const mir::Expr& e, Affine* out) {
+  const auto add_checked = [](Affine* into, const Affine& a, long sign) {
+    if (sign < 0 && a.c == std::numeric_limits<long>::min()) return false;
+    const long sc = sign * a.c;
+    if ((sc > 0 && into->c > std::numeric_limits<long>::max() - sc) ||
+        (sc < 0 && into->c < std::numeric_limits<long>::min() - sc))
+      return false;
+    into->c += sc;
+    for (const auto& t : a.terms) {
+      if (sign < 0 && t.second == std::numeric_limits<long>::min())
+        return false;
+      const long st = sign * t.second;
+      long& k = into->terms[t.first];
+      if ((st > 0 && k > std::numeric_limits<long>::max() - st) ||
+          (st < 0 && k < std::numeric_limits<long>::min() - st))
+        return false;
+      k += st;
+      if (k == 0) into->terms.erase(t.first);
+    }
+    return true;
+  };
+  if (e.unsized.leaf != mir::UnsizedLeaf::Int || e.unsized.depth != 0)
+    return false;
+  switch (e.kind) {
+    case mir::Expr::LitInt:
+      out->c = e.lit_i;
+      out->terms.clear();
+      return true;
+    case mir::Expr::Var: {
+      const Binding* b = lookup(e.name);
+      if (!b || !b->val.is_int || !b->val.scalar()) return false;
+      out->terms.clear();
+      if (b->val.known) {
+        out->c = (long)b->val.kv[0];
+      } else {
+        out->c = 0;
+        out->terms[b->val.v.v] = 1;
+      }
+      return true;
+    }
+    case mir::Expr::FunApp:
+      break;
+    default:
+      return false;
+  }
+  if (e.fn_lib != mir::Expr::Lib::StanLib) return false;
+  if ((e.name == "PMinus__" || e.name == "PPlus__") && e.args.size() == 1) {
+    Affine a;
+    if (!affine_int_pure(e.args[0], &a)) return false;
+    out->c = 0;
+    out->terms.clear();
+    return add_checked(out, a, e.name == "PMinus__" ? -1 : 1);
+  }
+  if (e.args.size() != 2) return false;
+  Affine a, b;
+  if (!affine_int_pure(e.args[0], &a) || !affine_int_pure(e.args[1], &b))
+    return false;
+  if (e.name == "Plus__" || e.name == "Minus__") {
+    *out = std::move(a);
+    return add_checked(out, b, e.name == "Plus__" ? 1 : -1);
+  }
+  if (e.name == "Times__" && (a.terms.empty() || b.terms.empty())) {
+    const Affine& x = a.terms.empty() ? b : a;
+    const long k = a.terms.empty() ? a.c : b.c;
+    if (k == 0) {
+      out->c = 0;
+      out->terms.clear();
+      return true;
+    }
+    const auto mul_ok = [k](long v, long* r) {
+      if (v > 0 && k > 0 && v > std::numeric_limits<long>::max() / k)
+        return false;
+      if (v > 0 && k < 0 && k < std::numeric_limits<long>::min() / v)
+        return false;
+      if (v < 0 && k > 0 && v < std::numeric_limits<long>::min() / k)
+        return false;
+      if (v < 0 && k < 0 && v < std::numeric_limits<long>::max() / k)
+        return false;
+      *r = v * k;
+      return true;
+    };
+    out->terms.clear();
+    if (!mul_ok(x.c, &out->c)) return false;
+    for (const auto& t : x.terms) {
+      long r = 0;
+      if (!mul_ok(t.second, &r)) return false;
+      if (r != 0) out->terms[t.first] = r;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool Lowerer::is_fixed_width_affine_slice_pure(const mir::Expr& slice_e) {
+  if (slice_e.kind != mir::Expr::Indexed || slice_e.args.size() != 2 ||
+      slice_e.args[1].kind != mir::Expr::IndexBetween ||
+      slice_e.args[1].args.size() != 2 ||
+      slice_e.args[0].kind != mir::Expr::Var)
+    return false;
+  const Binding* b = lookup(slice_e.args[0].name);
+  if (!b || b->val.scalar() || b->val.is_bounded()) return false;
+  const Val& v = b->val;
+  const bool is_1d = v.kind == ViewKind::Vector ||
+                     v.kind == ViewKind::RowVector ||
+                     (v.kind == ViewKind::Array && v.array_depth() == 1);
+  if (!is_1d) return false;
+  Affine a, z;
+  if (!affine_int_pure(slice_e.args[1].args[0], &a) ||
+      !affine_int_pure(slice_e.args[1].args[1], &z) || a.terms != z.terms)
+    return false;
+  if (z.c < a.c) return true;
+  const uint64_t span = (uint64_t)z.c - (uint64_t)a.c;
+  return v.len > 0 && span < (uint64_t)v.len;
+}
+
 std::optional<long> Lowerer::eval_concrete_int(
     const mir::Expr& e, bool had_prior_effect, bool* ev_used_rng,
     std::optional<std::pair<MessageError, std::string>>* deferred_err) {
@@ -6824,6 +6941,7 @@ std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
   const mir::Expr& arg = e.args[0];
   if (mir::is_unsized(e, mir::UnsizedLeaf::Int)) return std::nullopt;
 
+  if (is_fixed_width_affine_slice_pure(arg)) return std::nullopt;
   if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
 
   RuntimeRange range;
@@ -6886,29 +7004,8 @@ std::optional<Val> Lowerer::ranged_reduction(const mir::Expr& e) {
   const uint8_t ad_mask = ad ? 0x1 : 0x0;
   if (is_sum) {
     if (range.base.len == 0) return known_scalar(0.0, false);
-    if (ad) {
-      // Inline native For loop avoids CallKernel(OP_SUM_VEC) dispatch overhead
-      // inside outer loops (e.g. ch12_m12_6) while matching InOrder summation.
-      const ValueId bv = materialize(range.base);
-      const ValueId one_i = b_.constant_i32(1);
-      Val out;
-      out.v = b_.if_else(
-          b_.cmp(CmpOp::Le, range.lo, range.hi),
-          [&] {
-            const ValueId lo0 = b_.binary(BinaryOp::ISub, range.lo, one_i);
-            const ValueId hi0 = b_.binary(BinaryOp::ISub, range.hi, one_i);
-            const ValueId first = b_.extract(bv, {lo0});
-            return std::vector<ValueId>{b_.for_loop(
-                range.lo, hi0, {first},
-                [&](ValueId i, const std::vector<ValueId>& carried) {
-                  return std::vector<ValueId>{b_.binary(
-                      BinaryOp::Add, carried[0], b_.extract(bv, {i}))};
-                })[0]};
-          },
-          [&] { return std::vector<ValueId>{b_.constant(0.0)}; })[0];
-      return out;
-    }
-    const uint8_t grouping = (uint8_t)SumGrouping::Compensated;
+    const uint8_t grouping =
+        (uint8_t)(ad ? SumGrouping::InOrder : SumGrouping::Compensated);
     return ranged_kernel(OP_SUM_VEC, {range}, Val{}, grouping, ad_mask, name);
   }
   if (is_prod) {
@@ -10497,6 +10594,15 @@ std::optional<Val> Lowerer::try_bounded_indexed(
   // Bounded 1D runtime range slice v[lo:hi].
   if (is_1d && idx.size() == 1 && idx[0].kind == mir::Expr::IndexBetween &&
       idx[0].args.size() == 2) {
+    if (!base.is_bounded()) {
+      if (rolled_loop_ != nullptr && can_unroll_rolled_) return std::nullopt;
+      Affine a, z;
+      if (affine_int_pure(idx[0].args[0], &a) &&
+          affine_int_pure(idx[0].args[1], &z) && a.terms == z.terms &&
+          (z.c < a.c || (base.len > 0 &&
+                         (uint64_t)z.c - (uint64_t)a.c < (uint64_t)base.len)))
+        return std::nullopt;
+    }
     long l = 0, h = 0;
     const bool lit_bounds =
         try_int(idx[0].args[0], &l) && try_int(idx[0].args[1], &h);
@@ -12172,8 +12278,11 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
   std::function<bool(const mir::Expr&)> has_unknown_slice =
       [&](const mir::Expr& n) -> bool {
     if (is_1d_slice_expr(n)) {
-      return !is_known_int_pure(n.args[1].args[0]) ||
-             !is_known_int_pure(n.args[1].args[1]);
+      if (is_known_int_pure(n.args[1].args[0]) &&
+          is_known_int_pure(n.args[1].args[1]))
+        return false;
+      if (is_fixed_width_affine_slice_pure(n)) return false;
+      return true;
     }
     for (const mir::Expr& sub : n.args)
       if (has_unknown_slice(sub)) return true;

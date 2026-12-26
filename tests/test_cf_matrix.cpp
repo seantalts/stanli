@@ -2165,6 +2165,66 @@ void test_u3b_known_data_slice_stays_vectorized() {
   ++g_cells_run;
 }
 
+void test_rolled_loop_slice_fast_paths() {
+  // (1) Fixed-width affine slice sum(s[t - 3 : t - 1]) inside a rolled loop
+  //     must stay on the static select() + ReduceOp path (no runtime OP_SUM_VEC
+  //     ranged kernel and no bounded copy loop).
+  const std::string affine_src = R"(
+    data { int<lower=4> n; }
+    parameters { vector[n] s; real<lower=0> sigma; }
+    model {
+      for (t in 4:n) {
+        s[t] ~ normal(-sum(s[t - 3 : t - 1]), sigma);
+      }
+    }
+  )";
+  const CompiledModel affine_cm =
+      compile_source("affine_slice_rolled", affine_src, R"({"n": 10})");
+  bool has_sum_kernel = false;
+  for (const ir::KernelSite& s : affine_cm.program.program->module->sites) {
+    if (s.opcode == OP_SUM_VEC) has_sum_kernel = true;
+  }
+  expect_true("affine_slice_rolled avoids OP_SUM_VEC", !has_sum_kernel);
+  check_u3_eval("affine_slice_rolled eval", affine_src, R"({"n": 6})",
+                {0.1, -0.2, 0.3, -0.1, 0.25, -0.35, 0.0}, [](const Eval& e) {
+                  const std::vector<double> s = {0.1,  -0.2, 0.3,
+                                                 -0.1, 0.25, -0.35};
+                  double lp = 0.0;
+                  for (int t = 3; t < 6; ++t) {
+                    const double mu = -(s[t - 3] + s[t - 2] + s[t - 1]);
+                    const double r = s[t] - mu;
+                    lp += -0.5 * r * r;
+                  }
+                  check_close("affine_slice_rolled lp", e.lp, lp, 1e-12);
+                });
+
+  // (2) Variable-width sum(delta[1:E[i]]) inside an unrollable loop must not
+  //     emit a bounded 1D slice copy loop before lowering retries unrolled.
+  const std::string var_src = R"(
+    data { int<lower=1> N; array[N] int<lower=1, upper=4> E; }
+    parameters { vector[4] delta; }
+    model {
+      vector[N] phi;
+      for (i in 1:N) phi[i] = sum(delta[1:E[i]]);
+      target += normal_lpdf(phi | 0, 1);
+    }
+  )";
+  const std::string var_data = R"({"N": 5, "E": [1, 2, 3, 4, 2]})";
+  check_u3_eval("var_slice_unroll eval", var_src, var_data,
+                {0.2, -0.3, 0.5, 0.1}, [](const Eval& e) {
+                  const std::vector<double> d = {0.2, -0.3, 0.5, 0.1};
+                  const int E[5] = {1, 2, 3, 4, 2};
+                  double lp = 0.0;
+                  for (int i = 0; i < 5; ++i) {
+                    double acc = 0.0;
+                    for (int k = 0; k < E[i]; ++k) acc += d[k];
+                    lp += stan::math::normal_lpdf(acc, 0.0, 1.0);
+                  }
+                  check_close("var_slice_unroll lp", e.lp, lp, 1e-12);
+                });
+  ++g_cells_run;
+}
+
 }  // namespace
 
 int main() {
@@ -2178,6 +2238,7 @@ int main() {
   test_u3b_composed_slice_reductions();
   test_u3b_runtime_slice_densities();
   test_u3b_known_data_slice_stays_vectorized();
+  test_rolled_loop_slice_fast_paths();
   std::printf("test_cf_matrix: %d cells\n", g_cells_run);
   return finish("test_cf_matrix");
 }
