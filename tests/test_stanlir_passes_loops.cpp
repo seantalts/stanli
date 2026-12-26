@@ -5078,7 +5078,7 @@ void test_runtime_reduce_local_acc_and_fma() {
                 /*want_chunk=*/2, /*want_no_tape=*/true, true, {4, 70, 140});
   }
 
-  // 6. Explicit non-contracted Fma (aux == 0) must not match kFmaSum.
+  // 6. Explicit non-contracted Fma (aux == 0) must not match match_reduce_loop.
   {
     const Prog prog = build([&](Builder& bd) {
       const ValueId av = bd.param(Type::vec(N));
@@ -5105,7 +5105,127 @@ void test_runtime_reduce_local_acc_and_fma() {
                 for_oi.valid() && !match_reduce_loop(prog.m, for_oi, nullptr));
   }
 
-  // 7. Static-bound FMA-contracted sum stays untouched (no kFmaSum rewrite).
+  // 7. Non-unit lp_adj seed scaling on fused runtime sum-of-products.
+  //    Repro: [2, 3] * [4, 5] after a prior target += must scale gradients
+  //    by lp_adj (0 -> [0,0,0,0], 1 -> [4,5,2,3], 2 -> [8,10,4,6]).
+  {
+    const Prog prog = build([&](Builder& bd) {
+      const ValueId av = bd.param(Type::vec(2));
+      const ValueId bv = bd.param(Type::vec(2));
+      const ValueId t0 = bd.param(Type::scalar());
+      const ValueId bounds = bd.param(Type::vec(2), true, false);
+      const ValueId lo =
+          bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+      const ValueId hi =
+          bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+      bd.target_add(t0);
+      const ValueId s = bd.for_loop(
+          lo, hi, {bd.constant(0.0)},
+          [&](ValueId k, const std::vector<ValueId>& c) {
+            const ValueId t = bd.binary(BinaryOp::Mul, bd.extract(av, {k}),
+                                        bd.extract(bv, {k}));
+            return std::vector<ValueId>{bd.binary(BinaryOp::Add, c[0], t)};
+          })[0];
+      bd.target_add(s);
+    });
+    Module jm = prog.m;
+    AdOptions aopt;
+    aopt.joint = true;
+    aopt.contract_fma = true;
+    const AdResult ad = build_reverse_ad(jm, prog.fn, aopt);
+    lower_to_core(jm);
+    int n_chunk = 0, n_tape = 0;
+    scan_fn(jm, ad.fwdbwd_fn, &n_chunk, &n_tape);
+    expect_count("rt_lp_adj_seed kForChunkReduce", n_chunk, 1);
+    expect_count("rt_lp_adj_seed no TapePushF64", n_tape, 0);
+
+    InterpRunner ri(jm, ad, prog.fn);
+    InterpRunner rj(jm, ad, prog.fn);
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwdbwd_fn;
+      auto code = JitRunner::compile(jm, e, pol, "rt_lp_adj_seed");
+      expect_true("rt_lp_adj_seed compiled", code && code->compiled());
+      if (code && code->compiled()) rj.set_jit(code);
+    }
+    const std::vector<double> pt = {2.0, 3.0, 4.0, 5.0, 1.5, 0.0, 1.0};
+    for (double seed : {0.0, 1.0, 2.0}) {
+      std::vector<double> gi(pt.size(), -99.0), gj(pt.size(), -99.0);
+      const double lpi = ri.gradient(pt.data(), seed, gi.data());
+      const double lpj = rj.gradient(pt.data(), seed, gj.data());
+      const std::string tag = "rt_lp_adj_seed seed=" + std::to_string(seed);
+      expect_true(tag + " lp bits", std::memcmp(&lpi, &lpj, 8) == 0);
+      const std::vector<double> want = {4.0 * seed, 5.0 * seed, 2.0 * seed,
+                                        3.0 * seed, 1.0 * seed};
+      for (size_t i = 0; i < want.size(); ++i) {
+        expect_true(tag + " interp[" + std::to_string(i) + "]",
+                    gi[i] == want[i]);
+        expect_true(tag + " jit[" + std::to_string(i) + "]",
+                    std::memcmp(&gi[i], &gj[i], 8) == 0);
+      }
+    }
+  }
+
+  // 8. Pre-contracted Fma(a, b, acc) must not be split into Mul + Add because
+  //    splitting can overflow before cancellation ([-1e308, 1e308] * [1, 2]).
+  {
+    const Prog prog = build([&](Builder& bd) {
+      const ValueId av = bd.param(Type::vec(2));
+      const ValueId bv = bd.param(Type::vec(2));
+      const ValueId bounds = bd.param(Type::vec(2), true, false);
+      const ValueId lo =
+          bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 0)}));
+      const ValueId hi =
+          bd.cast(CastOp::ToI32, bd.extract(bounds, {i32(bd, 1)}));
+      const ValueId s = bd.for_loop(
+          lo, hi, {bd.constant(0.0)},
+          [&](ValueId k, const std::vector<ValueId>& c) {
+            const ValueId y = bd.new_value(Type::scalar());
+            bd.emit(OpKind::Ternary, (uint16_t)TernaryOp::Fma,
+                    {bd.extract(av, {k}), bd.extract(bv, {k}), c[0]}, {y},
+                    kFmaContracted);
+            return std::vector<ValueId>{y};
+          })[0];
+      bd.target_add(s);
+    });
+    OpId for_oi{};
+    for (OpId oi : prog.m.region(prog.m.functions[prog.fn].body).ops)
+      if (prog.m.op(oi).kind == OpKind::For) for_oi = oi;
+    expect_true("precontracted_fma_not_matched",
+                for_oi.valid() && !match_reduce_loop(prog.m, for_oi, nullptr));
+
+    Module jm = prog.m;
+    AdOptions aopt;
+    aopt.joint = true;
+    aopt.contract_fma = false;
+    const AdResult ad = build_reverse_ad(jm, prog.fn, aopt);
+    lower_to_core(jm);
+    int n_chunk = 0, n_tape = 0;
+    scan_fn(jm, ad.fwdbwd_fn, &n_chunk, &n_tape);
+    expect_count("precontracted_fma_preserved kForChunkReduce", n_chunk, 0);
+
+    InterpRunner ri(jm, ad, prog.fn);
+    InterpRunner rj(jm, ad, prog.fn);
+    if (jit_available()) {
+      JitPolicy pol;
+      pol.mode = JitMode::Force;
+      JitEntries e;
+      e.fwd = ad.fwdbwd_fn;
+      auto code = JitRunner::compile(jm, e, pol, "precontracted_fma");
+      expect_true("precontracted_fma compiled", code && code->compiled());
+      if (code && code->compiled()) rj.set_jit(code);
+    }
+    const std::vector<double> pt = {-1e308, 1e308, 1.0, 2.0, 0.0, 1.0};
+    std::vector<double> gi(pt.size(), 0.0), gj(pt.size(), 0.0);
+    const double lpi = ri.gradient(pt.data(), 1.0, gi.data());
+    const double lpj = rj.gradient(pt.data(), 1.0, gj.data());
+    expect_true("precontracted_fma interp finite 1e308", lpi == 1e308);
+    expect_true("precontracted_fma jit finite 1e308", lpj == 1e308);
+  }
+
+  // 9. Static-bound FMA-contracted sum stays untouched (no kForChunkReduce).
   {
     const Prog prog = build([&](Builder& bd) {
       const ValueId av = bd.param(Type::vec(N));

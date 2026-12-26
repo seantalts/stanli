@@ -828,27 +828,7 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
     const bool is_or = scalar(a, Elem::I1);
     if (!is_or && !scalar(a, Elem::F64)) return false;
     const auto op = bin(yv, is_or ? BinaryOp::Or : BinaryOp::Add);
-    if (!op) {
-      // Recognize a compiler-contracted sum += fa * fb (TernaryOp::Fma with
-      // aux == kFmaContracted and no negation or special flags).
-      if (is_or || n_uses(a) != 1 || n_uses(yv) != 1) return false;
-      const auto fma = top(yv);
-      if (!fma || fma->kind != OpKind::Ternary ||
-          (TernaryOp)fma->sub != TernaryOp::Fma || fma->n_in != 3 ||
-          fma->law != 0 || fma->aux != kFmaContracted ||
-          (fma->flags & (kCompensated | kMayThrow | kNoAdjoint |
-                         kRequiresCompensatedAdjoint)) ||
-          m.in(*fma, 2) != a)
-        return false;
-      const ValueId fa = m.in(*fma, 0), fb = m.in(*fma, 1);
-      if (fa == a || fb == a || !scalar(fa, Elem::F64) ||
-          !scalar(fb, Elem::F64))
-        return false;
-      shape.carries[(size_t)k] = {ReduceCarry::kFmaSum, fa, fb};
-      red.push_back(op_of(yv));
-      continue;
-    }
-    if (n_uses(a) != 1 || n_uses(yv) != 1) return false;
+    if (!op || n_uses(a) != 1 || n_uses(yv) != 1) return false;
     ValueId term;
     if (m.in(*op, 0) == a)
       term = m.in(*op, 1);

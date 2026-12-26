@@ -305,7 +305,8 @@ void note_strict_env_ignored() {
       "removed, and results are held to the default tier (TESTING.md)");
 }
 
-void contract_fma(Module& m) {
+namespace {
+void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops) {
   // Moving a multiply to its add is safe because every value has its own
   // storage here: AD and version coalescing, which share storage, run later.
   for (size_t v = 0; v < m.storage_of.size(); ++v)
@@ -335,7 +336,10 @@ void contract_fma(Module& m) {
     std::vector<uint8_t> fused(r.ops.size(), 0);
     bool any = false;
     for (uint32_t i = 0; i < r.ops.size(); ++i) {
-      const Op add = m.op(r.ops[i]);
+      const OpId add_oi = r.ops[i];
+      if (skip_ops && add_oi.v < skip_ops->size() && (*skip_ops)[add_oi.v])
+        continue;
+      const Op add = m.op(add_oi);
       const bool is_add = add.sub == (uint16_t)BinaryOp::Add;
       if (add.kind != OpKind::Binary || add.n_in != 2 || add.n_out != 1 ||
           (!is_add && add.sub != (uint16_t)BinaryOp::Sub) || add.law != 0 ||
@@ -388,6 +392,9 @@ void contract_fma(Module& m) {
     r.ops.resize(n);
   }
 }
+}  // namespace
+
+void contract_fma(Module& m) { contract_fma_impl(m, nullptr); }
 
 void layout_values(Module& m) {
   const size_t nv = m.types.size();
@@ -3196,13 +3203,6 @@ void ReverseAd::plan_reduce_loops() {
     if (trips >= 0 && trips < 48) continue;
     ReduceLoopShape shape;
     if (!match_reduce_loop(m_, oi, &shape, &info_.def_op)) continue;
-    // Keep static-bound FMA-contracted loops untouched.
-    if (trips >= 0) {
-      bool has_fma = false;
-      for (const ReduceCarry& c : shape.carries)
-        if (c.kind == ReduceCarry::kFmaSum) has_fma = true;
-      if (has_fma) continue;
-    }
     const RegionId body = op.region_id(0);
     const Region br = m_.region(body);  // a copy: regions grow below
     const int nc = op.n_out;
@@ -3222,8 +3222,7 @@ void ReverseAd::plan_reduce_loops() {
       ok = const_value(m_.in(op, 2 + k), &x) && x == 0.0 && !std::signbit(x);
       if (c.kind == ReduceCarry::kOr) {
         ok = ok && !active(m_, c.term);
-      } else if (c.kind != ReduceCarry::kSum &&
-                 c.kind != ReduceCarry::kFmaSum) {
+      } else if (c.kind != ReduceCarry::kSum) {
         // The pair's sum and compensation meet in one addition and nowhere
         // else, so both have that addition's adjoint.
         ok = ok && info_.users[o.v].size() == 1;
@@ -3279,11 +3278,8 @@ void ReverseAd::plan_reduce_loops() {
                 {rl.acc[(size_t)k], c.term, br.args[0]}, {}, 0, 0, kEffect);
         continue;
       }
-      ValueId t = c.term;
-      if (c.kind == ReduceCarry::kOr)
-        t = b_.cast(CastOp::ToF64, c.term);
-      else if (c.kind == ReduceCarry::kFmaSum)
-        t = b_.binary(BinaryOp::Mul, c.term, c.term_b);
+      const ValueId t =
+          c.kind == ReduceCarry::kOr ? b_.cast(CastOp::ToF64, c.term) : c.term;
       b_.emit(
           OpKind::AdjAccum, (uint16_t)AdjMode::Whole, {rl.acc[(size_t)k], t},
           {}, 0, 0,
@@ -3333,16 +3329,7 @@ void ReverseAd::plan_reduce_loops() {
         if (c.kind == ReduceCarry::kMap) fuse = false;
         if (c.kind == ReduceCarry::kOr || !active(m_, o)) continue;
         fuse = fuse && unit_[o.v];
-        if (c.kind == ReduceCarry::kFmaSum) {
-          if (active(m_, c.term)) {
-            seeded = true;
-            fuse = fuse && inside(info_.def_region[c.term.v], body);
-          }
-          if (active(m_, c.term_b)) {
-            seeded = true;
-            fuse = fuse && inside(info_.def_region[c.term_b.v], body);
-          }
-        } else if (c.kind != ReduceCarry::kTwoSumComp && active(m_, c.term)) {
+        if (c.kind != ReduceCarry::kTwoSumComp && active(m_, c.term)) {
           seeded = true;
           fuse = fuse && inside(info_.def_region[c.term.v], body);
         }
@@ -3363,15 +3350,9 @@ void ReverseAd::plan_reduce_loops() {
         rl.fused = true;
         for (ValueId v : outer) fused_outer_[v.v] = 1;
         // AdjMode::Lp adds the seed to a cell.
-        for (const ReduceCarry& c : shape.carries) {
-          if (c.kind == ReduceCarry::kFmaSum) {
-            if (active(m_, c.term)) va_[c.term.v] = 0;
-            if (active(m_, c.term_b)) va_[c.term_b.v] = 0;
-          } else if (c.kind != ReduceCarry::kOr &&
-                     c.kind != ReduceCarry::kTwoSumComp) {
+        for (const ReduceCarry& c : shape.carries)
+          if (c.kind != ReduceCarry::kOr && c.kind != ReduceCarry::kTwoSumComp)
             va_[c.term.v] = 0;
-          }
-        }
       }
     }
 
@@ -3499,20 +3480,11 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     for (ValueId v : owned_[body.v])
       if (!skip_cells.count(cell_class(v)))
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
-    for (size_t k = 0; k < cs.size(); ++k) {
-      if (cs[k].kind == ReduceCarry::kFmaSum) {
-        if (active(m_, m_.out(op, (int)k))) {
-          if (active(m_, cs[k].term))
-            accum(AdjMode::Whole, {cs[k].term, cs[k].term_b});
-          if (active(m_, cs[k].term_b))
-            accum(AdjMode::Whole, {cs[k].term_b, cs[k].term});
-        }
-      } else if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
-                  cs[k].kind == ReduceCarry::kSum) &&
-                 active(m_, m_.out(op, (int)k)) && active(m_, cs[k].term)) {
+    for (size_t k = 0; k < cs.size(); ++k)
+      if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
+           cs[k].kind == ReduceCarry::kSum) &&
+          active(m_, m_.out(op, (int)k)) && active(m_, cs[k].term))
         accum(AdjMode::Lp, {cs[k].term});
-      }
-    }
     ValueMap none;
     for (size_t k = ops.size(); k-- > 0;) {
       if (red[ops[k].v]) continue;
@@ -3559,7 +3531,6 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
         b_.emit(OpKind::Copy, 0, {m_.in(op, 2 + (int)k)}, {out});
         break;
       case ReduceCarry::kSum:
-      case ReduceCarry::kFmaSum:
       case ReduceCarry::kMap:
         b_.emit(OpKind::AdjRead, 0, {acc}, {out});
         break;
@@ -3587,22 +3558,16 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   struct Seed {
     ValueId term, adj;
     bool map;
-    ValueId term_b{};  // valid for kFmaSum
   };
   std::vector<Seed> seeds;
   for (size_t k = 0; k < cs.size(); ++k) {
     const ValueId o = m_.out(op, (int)k);
     if (!active(m_, o)) continue;
-    if (cs[k].kind == ReduceCarry::kFmaSum) {
-      if (active(m_, cs[k].term) || active(m_, cs[k].term_b))
-        seeds.push_back({cs[k].term, adj_read(o), false, cs[k].term_b});
-    } else if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
-                cs[k].kind == ReduceCarry::kSum ||
-                cs[k].kind == ReduceCarry::kMap) &&
-               active(m_, cs[k].term)) {
+    if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
+         cs[k].kind == ReduceCarry::kSum || cs[k].kind == ReduceCarry::kMap) &&
+        active(m_, cs[k].term))
       seeds.push_back(
           {cs[k].term, adj_read(o), cs[k].kind == ReduceCarry::kMap});
-    }
     release(o);
   }
   if (seeds.empty()) return;
@@ -3655,19 +3620,6 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
     if (!skip_cells.count(cell_class(v)))
       b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   for (const Seed& sd : seeds) {
-    if (sd.term_b.valid()) {
-      auto emit_side = [&](ValueId dst, ValueId other) {
-        if (!active(m_, dst)) return;
-        const ValueId g = b_.binary(BinaryOp::Mul, pv(bm, other), sd.adj);
-        if (va(dst))
-          contribute(dst, g);
-        else
-          accum(AdjMode::Whole, {dst, g});
-      };
-      emit_side(sd.term, sd.term_b);
-      emit_side(sd.term_b, sd.term);
-      continue;
-    }
     const ValueId t = sd.term;
     const ValueId g = sd.map ? b_.extract(sd.adj, {iv}) : sd.adj;
     if (va(t))
@@ -5743,6 +5695,51 @@ AdResult ReverseAd::run() {
   return res;
 }
 
+// Collects BinaryOp::Add ops that update +0.0-initialized ReduceCarry::kSum
+// carries in runtime-bound forward For loops of a LogProb function so
+// contract_fma can leave them uncontracted for ReverseAd::plan_reduce_loops
+// (preserving exact Mul + Add semantics across LogProb and FwdBwd without
+// splitting pre-existing Fma ops).
+std::vector<uint8_t> collect_runtime_reduce_adds(const Module& m,
+                                                 uint32_t fn_idx) {
+  std::vector<uint8_t> skip(m.num_ops(), 0);
+  if (fn_idx >= m.functions.size() ||
+      m.functions[fn_idx].role != FunctionRole::LogProb)
+    return skip;
+  const FnInfo info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
+  auto is_pos_zero = [&](ValueId v) {
+    if (v.v >= info.def_op.size() || !info.def_op[v.v].valid()) return false;
+    const Op d = m.op(info.def_op[v.v]);
+    if (d.kind != OpKind::Const || m.type(v).size() != 1) return false;
+    const double x = m.pool[d.aux];
+    return x == 0.0 && !std::signbit(x);
+  };
+  for (OpId oi : info.ops) {
+    const Op op = m.op(oi);
+    if (op.kind != OpKind::For || op.n_regions != 1 || op.n_out == 0) continue;
+    if (static_trips(m, info.def_op, op) >= 0) continue;
+    ReduceLoopShape shape;
+    if (!match_reduce_loop(m, oi, &shape, &info.def_op)) continue;
+    const Region& body = m.region(op, 0);
+    if (body.ops.empty()) continue;
+    const Op y = m.op(body.ops.back());
+    if (y.kind != OpKind::Yield || y.n_in != op.n_out) continue;
+    for (int k = 0; k < op.n_out; ++k) {
+      if (shape.carries[(size_t)k].kind != ReduceCarry::kSum) continue;
+      if (!is_pos_zero(m.in(op, 2 + k))) continue;
+      const ValueId yv = m.in(y, k);
+      if (yv.v < info.def_op.size() && info.def_op[yv.v].valid()) {
+        const OpId add_oi = info.def_op[yv.v];
+        const Op add_op = m.op(add_oi);
+        if (add_op.kind == OpKind::Binary &&
+            (BinaryOp)add_op.sub == BinaryOp::Add && add_oi.v < skip.size())
+          skip[add_oi.v] = 1;
+      }
+    }
+  }
+  return skip;
+}
+
 }  // namespace
 
 AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
@@ -5754,7 +5751,14 @@ AdResult build_reverse_ad(Module& m, uint32_t fn_idx, AdOptions opt) {
     compute_activity(m, fn_idx);
   mark_target_folds(m, fn_idx);
   note_strict_env_ignored();
-  if (opt.contract_fma) contract_fma(m);
+  if (opt.contract_fma) {
+    if (opt.joint && !opt.multi_sweep) {
+      const std::vector<uint8_t> skip = collect_runtime_reduce_adds(m, fn_idx);
+      contract_fma_impl(m, &skip);
+    } else {
+      contract_fma_impl(m, nullptr);
+    }
+  }
   assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                         "build_reverse_ad:pre_ad");
   ReverseAd ad(m, fn_idx, opt);
