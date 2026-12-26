@@ -1731,6 +1731,295 @@ void test_u3_true_runtime_paths() {
   }
 }
 
+void test_u3b_composed_slice_reductions() {
+  // All composed reductions over parameter-selected runtime 1D slices.
+  const std::string src = R"(
+    parameters { vector[5] a; vector[5] b; real c; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 4 : 3;
+      target += sum(exp(a[lo:hi]))
+              + sum(a[lo:hi] .* b[lo:hi] + c)
+              + prod(a[lo:hi] + 1.0)
+              + log_sum_exp(a[lo:hi] - b[lo:hi])
+              + mean(exp(a[lo:hi]))
+              + sd(a[lo:hi] + b[lo:hi])
+              + variance(a[lo:hi] .* 2.0)
+              + min(exp(a[lo:hi]) - c)
+              + max(a[lo:hi] .* b[lo:hi])
+              + dot_product(a[lo:hi] + 1.0, b[lo:hi] - 0.5)
+              + squared_distance(a[lo:hi] .* 2.0, b[lo:hi])
+              + dot_self(a[lo:hi] + b[lo:hi]);
+    }
+  )";
+  auto ref = [](const std::vector<double>& p, int lo, int hi) {
+    const int n = hi - lo + 1;
+    double c = p[10];
+    double s_exp = 0, s_ab = 0, pr = 1,
+           mn = std::numeric_limits<double>::infinity(),
+           mx = -std::numeric_limits<double>::infinity();
+    double dp = 0, sqd = 0, ds = 0;
+    std::vector<double> diff, sumab, twoa;
+    for (int i = lo - 1; i < hi; ++i) {
+      double ai = p[i], bi = p[5 + i];
+      double ea = std::exp(ai);
+      s_exp += ea;
+      s_ab += ai * bi + c;
+      pr *= (ai + 1.0);
+      diff.push_back(ai - bi);
+      sumab.push_back(ai + bi);
+      twoa.push_back(ai * 2.0);
+      mn = std::min(mn, ea - c);
+      mx = std::max(mx, ai * bi);
+      dp += (ai + 1.0) * (bi - 0.5);
+      double d2 = 2.0 * ai - bi;
+      sqd += d2 * d2;
+      double sab = ai + bi;
+      ds += sab * sab;
+    }
+    double maxd = -std::numeric_limits<double>::infinity();
+    for (double x : diff) maxd = std::max(maxd, x);
+    double se = 0;
+    for (double x : diff) se += std::exp(x - maxd);
+    double lse = maxd + std::log(se);
+    auto sample_var = [&](const std::vector<double>& xs) {
+      if (xs.size() <= 1) return 0.0;
+      double m = 0;
+      for (double x : xs) m += x;
+      m /= xs.size();
+      double ss = 0;
+      for (double x : xs) ss += (x - m) * (x - m);
+      return ss / (xs.size() - 1);
+    };
+    double sd_v = std::sqrt(sample_var(sumab));
+    double var_v = sample_var(twoa);
+    return s_exp + s_ab + pr + lse + (s_exp / n) + sd_v + var_v + mn + mx + dp +
+           sqd + ds;
+  };
+  // 5 (a) + 5 (b) + 1 (c) + 1 (flag) = 12 params
+  std::vector<double> p_mid{0.2, 0.5,  0.9, 1.3, -0.4, 1.1,
+                            0.4, -0.3, 0.8, 0.2, 0.35, 1.0};
+  check_u3_eval("u3b_composed_mid", src, "{}", p_mid, [&](const Eval& e) {
+    check_close("u3b_composed_mid lp", e.lp, ref(p_mid, 2, 4), 1e-11);
+  });
+  std::vector<double> p_one = p_mid;
+  p_one.back() = -1.0;  // lo == hi == 3 (singleton: sd == 0, var == 0)
+  check_u3_eval("u3b_composed_singleton", src, "{}", p_one, [&](const Eval& e) {
+    check_close("u3b_composed_singleton lp", e.lp, ref(p_one, 3, 3), 1e-11);
+  });
+
+  // Empty-range identities for composed slices.
+  const std::string empty_src = R"(
+    parameters { vector[4] a; vector[4] b; real c; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 3 : 1;
+      real lse = log_sum_exp(a[lo:hi] - b[lo:hi]);
+      real mn = min(exp(a[lo:hi]) - c);
+      real mx = max(a[lo:hi] .* b[lo:hi]);
+      target += sum(exp(a[lo:hi]))
+              + prod(a[lo:hi] + 1.0)
+              + dot_product(a[lo:hi] + 1.0, b[lo:hi])
+              + squared_distance(a[lo:hi] .* 2.0, b[lo:hi])
+              + dot_self(a[lo:hi] + b[lo:hi])
+              + (is_inf(lse) && lse < 0 ? 1.0 : 0.0)
+              + (is_inf(mn) && mn > 0 ? 2.0 : 0.0)
+              + (is_inf(mx) && mx < 0 ? 4.0 : 0.0);
+    }
+  )";
+  check_u3_eval("u3b_composed_empty", empty_src, "{}",
+                {0.2, 0.4, 0.6, 0.8, 0.1, 0.3, 0.5, 0.7, 0.2, -1.0},
+                [](const Eval& e) {
+                  // 0 + 1 + 0 + 0 + 0 + 1 + 2 + 4 = 8.0
+                  check_close("u3b_composed_empty lp", e.lp, 8.0, 1e-12);
+                });
+
+  // Empty mean / sd / variance on composed slices must throw.
+  for (const char* fn : {"mean", "sd", "variance"}) {
+    const std::string es = std::string(R"(
+      parameters { vector[4] a; real flag; }
+      model {
+        int lo = (flag > 0) ? 2 : 3;
+        int hi = (flag > 0) ? 3 : 1;
+        target += )") + fn +
+                           "(a[lo:hi] + 1.0); }";
+    check_u3_throws(std::string("u3b_composed_empty_") + fn, es, "{}",
+                    {1, 2, 3, 4, -1.0});
+  }
+
+  // Mismatched lengths and OOB bounds must throw.
+  const std::string mismatch_src = R"(
+    parameters { vector[4] a; vector[4] b; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 2;
+      int hi = (flag > 0) ? 2 : 4;
+      target += sum(a[lo:hi] .* b[1:2]);
+    }
+  )";
+  check_u3_throws("u3b_composed_mismatch", mismatch_src, "{}",
+                  {1, 2, 3, 4, 1, 2, 3, 4, -1.0});
+  check_u3_eval("u3b_composed_matched_whole", mismatch_src, "{}",
+                {1, 2, 3, 4, 5, 6, 7, 8, 1.0}, [](const Eval& e) {
+                  // 1*5 + 2*6 = 17
+                  check_close("u3b_composed_matched_whole lp", e.lp, 17.0,
+                              1e-12);
+                });
+
+  const std::string oob_src = R"(
+    parameters { vector[4] a; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 0;
+      int hi = (flag > 0) ? 2 : 2;
+      target += sum(exp(a[lo:hi]));
+    }
+  )";
+  check_u3_throws("u3b_composed_oob", oob_src, "{}", {1, 2, 3, 4, -1.0});
+
+  // Effectful arguments evaluated ONCE (never N times).
+  const std::string eff_src = R"(
+    functions {
+      int lo_lp(real x) { target += x; return 2; }
+      int hi_lp(real x) { target += 2.0 * x; return 4; }
+      real c_lp(real x) { target += 3.0 * x; return 0.5; }
+    }
+    parameters { vector[5] a; real x; }
+    model {
+      target += sum(exp(a[lo_lp(x) : hi_lp(x)]) + c_lp(x));
+    }
+  )";
+  std::vector<double> pe{0.1, 0.2, 0.3, 0.4, 0.5, 1.25};
+  check_u3_eval(
+      "u3b_composed_effect_once", eff_src, "{}", pe, [&](const Eval& e) {
+        // Effects: x + 2x + 3x = 6x (once each, NOT 3 * 3x!)
+        const double want = 6.0 * pe[5] + std::exp(pe[1]) + std::exp(pe[2]) +
+                            std::exp(pe[3]) + 1.5;
+        check_close("u3b_composed_effect_once lp", e.lp, want, 1e-11);
+        check_close("u3b_composed_effect_once grad[5]", e.grad[5], 6.0, 1e-11);
+      });
+}
+
+void test_u3b_runtime_slice_densities() {
+  // normal_lpdf, poisson_log_lpmf, neg_binomial_2_log_lpmf on runtime slices.
+  const std::string dens_src = R"(
+    data { array[5] int yi; }
+    parameters {
+      vector[5] y;
+      vector[5] mu;
+      vector[5] eta;
+      real<lower=0> log_sigma;
+      real<lower=0> log_phi;
+      real flag;
+    }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 4 : 3;
+      int lo2 = (flag > 0) ? 1 : 2;
+      int hi2 = (flag > 0) ? 3 : 2;
+      real sigma = exp(log_sigma);
+      real phi = exp(log_phi);
+      target += normal_lpdf(y[lo:hi] | mu[lo2:hi2] + 0.25, sigma);
+      target += poisson_log_lpmf(yi[lo:hi] | eta[lo:hi]);
+      target += neg_binomial_2_log_lpmf(yi[lo:hi] | eta[lo:hi], phi);
+    }
+  )";
+  // Unrolled exact equivalent reference for [lo..hi] / [lo2..hi2]
+  const std::string ref_src = R"(
+    data { array[5] int yi; int lo; int hi; int lo2; }
+    parameters {
+      vector[5] y;
+      vector[5] mu;
+      vector[5] eta;
+      real<lower=0> log_sigma;
+      real<lower=0> log_phi;
+      real flag;
+    }
+    model {
+      real sigma = exp(log_sigma);
+      real phi = exp(log_phi);
+      for (k in 0:(hi - lo)) {
+        target += normal_lpdf(y[lo + k] | mu[lo2 + k] + 0.25, sigma);
+        target += poisson_log_lpmf(yi[lo + k] | eta[lo + k]);
+        target += neg_binomial_2_log_lpmf(yi[lo + k] | eta[lo + k], phi);
+      }
+    }
+  )";
+  // 5(y)+5(mu)+5(eta)+1(log_sigma)+1(log_phi)+1(flag) = 18
+  std::vector<double> p{0.1, 0.4,  -0.2, 0.8, 0.5, 0.0,  0.2, 0.5, -0.3,
+                        0.1, -0.2, 0.3,  0.7, 0.1, -0.4, 0.2, 0.5, 1.0};
+  const std::string djson = R"({"yi": [1, 2, 0, 3, 1]})";
+  const CompiledModel ref_mid =
+      compile_source("u3b_dens_ref_mid", ref_src,
+                     R"({"yi": [1, 2, 0, 3, 1], "lo": 2, "hi": 4, "lo2": 1})");
+  const Eval want_mid = eval_interp(*ref_mid.program.program, p);
+  check_u3_eval("u3b_dens_mid", dens_src, djson, p, [&](const Eval& e) {
+    check_close("u3b_dens_mid lp", e.lp, want_mid.lp, 1e-11);
+    check_vec_close("u3b_dens_mid grad", e.grad, want_mid.grad, 1e-11);
+  });
+
+  // Singleton slice (flag < 0 => lo=hi=3, lo2=hi2=2).
+  std::vector<double> p_one = p;
+  p_one.back() = -1.0;
+  const CompiledModel ref_one =
+      compile_source("u3b_dens_ref_one", ref_src,
+                     R"({"yi": [1, 2, 0, 3, 1], "lo": 3, "hi": 3, "lo2": 2})");
+  const Eval want_one = eval_interp(*ref_one.program.program, p_one);
+  check_u3_eval(
+      "u3b_dens_singleton", dens_src, djson, p_one, [&](const Eval& e) {
+        check_close("u3b_dens_singleton lp", e.lp, want_one.lp, 1e-11);
+        check_vec_close("u3b_dens_singleton grad", e.grad, want_one.grad,
+                        1e-11);
+      });
+
+  // Empty slice density => 0.0 lp and 0.0 gradient.
+  const std::string empty_dens_src = R"(
+    data { array[4] int yi; }
+    parameters { vector[4] y; vector[4] mu; real sigma; real flag; }
+    model {
+      int lo = (flag > 0) ? 2 : 3;
+      int hi = (flag > 0) ? 3 : 1;
+      target += normal_lpdf(y[lo:hi] | mu[lo:hi], sigma)
+              + poisson_log_lpmf(yi[lo:hi] | mu[lo:hi])
+              + neg_binomial_2_log_lpmf(yi[lo:hi] | mu[lo:hi], sigma);
+    }
+  )";
+  check_u3_eval("u3b_dens_empty", empty_dens_src, R"({"yi": [1, 2, 3, 4]})",
+                {0.1, 0.2, 0.3, 0.4, 0.2, 0.3, 0.4, 0.5, 1.0, -1.0},
+                [](const Eval& e) {
+                  check_close("u3b_dens_empty lp", e.lp, 0.0, 1e-12);
+                });
+
+  // Mismatched lengths in density call must throw.
+  const std::string bad_dens_src = R"(
+    parameters { vector[4] y; vector[4] mu; real flag; }
+    model {
+      int lo = (flag > 0) ? 1 : 2;
+      int hi = (flag > 0) ? 2 : 4;
+      target += normal_lpdf(y[lo:hi] | mu[1:2], 1.0);
+    }
+  )";
+  check_u3_throws("u3b_dens_mismatch", bad_dens_src, "{}",
+                  {0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4, -1.0});
+
+  // Effectful density args evaluated ONCE (not N times).
+  const std::string eff_dens_src = R"(
+    functions {
+      int lo_lp(real x) { target += x; return 2; }
+      int hi_lp(real x) { target += 2.0 * x; return 4; }
+      real sig_lp(real x) { target += 3.0 * x; return 1.5; }
+    }
+    parameters { vector[5] y; vector[5] mu; real x; }
+    model {
+      target += normal_lpdf(y[lo_lp(x) : hi_lp(x)] | mu[2:4], sig_lp(x));
+    }
+  )";
+  std::vector<double> ped{0.1, 0.3, -0.2, 0.6, 0.2, 0.0,
+                          0.1, 0.2, 0.3,  0.4, 1.5};
+  check_u3_eval(
+      "u3b_dens_effect_once", eff_dens_src, "{}", ped, [&](const Eval& e) {
+        check_close("u3b_dens_effect_once grad[10]", e.grad[10], 6.0, 1e-11);
+      });
+}
+
 }  // namespace
 
 int main() {
@@ -1741,6 +2030,8 @@ int main() {
   test_u3_linspaced_and_one_hot_runtime();
   test_u3_int_prod_and_empty_slices();
   test_u3_true_runtime_paths();
+  test_u3b_composed_slice_reductions();
+  test_u3b_runtime_slice_densities();
   std::printf("test_cf_matrix: %d cells\n", g_cells_run);
   return finish("test_cf_matrix");
 }

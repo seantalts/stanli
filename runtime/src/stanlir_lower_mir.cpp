@@ -1108,6 +1108,10 @@ class Lowerer {
   Val ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
                     Val out, uint8_t variant, uint8_t adjoint_mask,
                     const std::string& name);
+  // Generic rolled For(k = 0..N-1) lowering for reductions over composed
+  // elementwise expressions containing runtime 1D slices, and for
+  // scalar-vectorizable densities called on runtime 1D slice(s).
+  std::optional<Val> runtime_slice_loop(const mir::Expr& e);
   // dot_product with an argument that is a range with runtime bounds.
   std::optional<Val> dot_product_of_runtime_ranges(const mir::Expr& e);
   // A paired reduction (dot_product, dot_self, squared_distance) of its
@@ -9646,6 +9650,95 @@ Val Lowerer::ranged_kernel(uint16_t opcode, const std::vector<RuntimeRange>& rs,
   return out;
 }
 
+namespace {
+
+bool is_1d_container_expr(const mir::Expr& e) {
+  if (e.unsized.depth == 0)
+    return e.unsized.leaf == mir::UnsizedLeaf::Vector ||
+           e.unsized.leaf == mir::UnsizedLeaf::RowVector;
+  if (e.unsized.depth == 1)
+    return e.unsized.leaf == mir::UnsizedLeaf::Real ||
+           e.unsized.leaf == mir::UnsizedLeaf::Int;
+  return false;
+}
+
+bool is_scalar_expr(const mir::Expr& e) {
+  return e.unsized.depth == 0 && (e.unsized.leaf == mir::UnsizedLeaf::Real ||
+                                  e.unsized.leaf == mir::UnsizedLeaf::Int);
+}
+
+bool is_1d_slice_expr(const mir::Expr& e) {
+  return e.kind == mir::Expr::Indexed && e.args.size() == 2 &&
+         is_1d_container_expr(e.args[0]) &&
+         e.args[1].kind == mir::Expr::IndexBetween &&
+         e.args[1].args.size() == 2;
+}
+
+bool is_runtime_1d_slice_expr(const mir::Expr& e) {
+  return is_1d_slice_expr(e) && (e.args[1].args[0].kind != mir::Expr::LitInt ||
+                                 e.args[1].args[1].kind != mir::Expr::LitInt);
+}
+
+bool is_elementwise_slice_funapp(const mir::Expr& e) {
+  if (e.kind != mir::Expr::FunApp || e.fn_lib != mir::Expr::Lib::StanLib)
+    return false;
+  if (e.args.size() == 1 && (e.name == "PMinus__" || e.name == "PPlus__"))
+    return true;
+  if (e.args.size() == 2) {
+    if (e.name == "Plus__" || e.name == "add" || e.name == "Minus__" ||
+        e.name == "subtract" || e.name == "EltTimes__" ||
+        e.name == "elt_multiply" || e.name == "EltDivide__" ||
+        e.name == "elt_divide" || e.name == "EltPow__" || e.name == "pow" ||
+        e.name == "fmin" || e.name == "fmax")
+      return true;
+    if (e.name == "Times__" || e.name == "multiply")
+      return is_scalar_expr(e.args[0]) || is_scalar_expr(e.args[1]);
+    if (e.name == "Divide__" || e.name == "divide")
+      return is_scalar_expr(e.args[1]);
+  }
+  if (e.args.size() == 3 && e.name == "fma") return true;
+  return shaped_builtin_spec(e.name, e.args.size(),
+                             BuiltinShapePolicy::Elementwise) != nullptr;
+}
+
+// Pure syntax match: returns true iff `e` is a scalar or a 1D elementwise
+// expression over scalars, 1D containers, and/or runtime 1D slices.
+// Sets `*has_runtime_slice` when at least one runtime slice is seen.
+bool match_slice_expr(const mir::Expr& e, bool* has_runtime_slice) {
+  if (is_scalar_expr(e)) return true;
+  if (is_1d_slice_expr(e)) {
+    if (is_runtime_1d_slice_expr(e)) *has_runtime_slice = true;
+    return true;
+  }
+  if (e.kind == mir::Expr::Promotion && e.args.size() == 1)
+    return match_slice_expr(e.args[0], has_runtime_slice);
+  if (is_elementwise_slice_funapp(e)) {
+    for (const mir::Expr& a : e.args)
+      if (!match_slice_expr(a, has_runtime_slice)) return false;
+    return true;
+  }
+  if (is_1d_container_expr(e) && e.kind != mir::Expr::Indexed) return true;
+  return false;
+}
+
+bool is_slice_loop_density(const DensitySpec& spec, const mir::Expr& e) {
+  if (spec.shape != DensityShape::Plain || spec.glm_layout ||
+      spec.vectorized_vector_args != 0)
+    return false;
+  if (spec.opcode == OP_ORDERED_LOGISTIC_LPMF ||
+      spec.opcode == OP_ORDERED_PROBIT_LPMF || spec.opcode == OP_CATEGORICAL ||
+      spec.opcode == OP_MULTI_NORMAL_LPDF ||
+      spec.opcode == OP_MULTI_NORMAL_CHOL_LPDF ||
+      spec.opcode == OP_WIENER_LPDF || spec.opcode == OP_WIENER_PACKED_LPDF)
+    return false;
+  if (spec.integer_args > 0 && !spec.lane_outcome &&
+      spec.evaluation != DensityEvaluationPolicy::AllInteger)
+    return false;
+  return (int)e.args.size() == spec.arity;
+}
+
+}  // namespace
+
 std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
   // dot_product(x[a:b], y[c:d]) where a bound is a runtime integer (a
   // convolution's window): one dot over the two ranges in place, so a loop
@@ -9668,8 +9761,13 @@ std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
   // to lower here.
   const bool is_range[2] = {vector_range(e.args[0]), vector_range(e.args[1])};
   if (!is_range[0] && !is_range[1]) return std::nullopt;
-  for (int k = 0; k < 2; ++k)
-    if (!is_range[k] && !vector_like(e.args[k])) return std::nullopt;
+  for (int k = 0; k < 2; ++k) {
+    if (is_range[k]) continue;
+    bool nested_rt_slice = false;
+    if (match_slice_expr(e.args[k], &nested_rt_slice) && nested_rt_slice)
+      return std::nullopt;
+    if (!vector_like(e.args[k])) return std::nullopt;
+  }
   // Each argument in order: a range with runtime bounds, or a value (a
   // whole vector, or a range whose bounds turned out known).
   std::optional<RuntimeRange> rs[2];
@@ -9737,6 +9835,460 @@ std::optional<Val> Lowerer::dot_product_of_runtime_ranges(const mir::Expr& e) {
   return ranged_kernel(OP_DOT, {*rs[0], *rs[1]}, Val{}, variant,
                        (uint8_t)((active[0] ? 1u : 0u) | (active[1] ? 2u : 0u)),
                        e.name);
+}
+
+std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
+  if (e.fn_lib != mir::Expr::Lib::StanLib || e.args.empty())
+    return std::nullopt;
+  const std::string& name = e.name;
+  const bool is_sum = name == "sum";
+  const bool is_mean = name == "mean";
+  const bool is_sd = name == "sd";
+  const bool is_var = name == "variance";
+  const bool is_prod = name == "prod";
+  const bool is_lse = name == "log_sum_exp";
+  const bool is_min = name == "min";
+  const bool is_max = name == "max";
+  const bool is_dot = name == "dot_product";
+  const bool is_sqdist = name == "squared_distance";
+  const bool is_dotself = name == "dot_self";
+  const bool is_red1 = is_sum || is_mean || is_sd || is_var || is_prod ||
+                       is_lse || is_min || is_max || is_dotself;
+  const bool is_red2 = is_dot || is_sqdist;
+
+  const FunctionSpec* registered = nullptr;
+  const DensitySpec* dspec = nullptr;
+  bool is_density = false;
+  if (is_red1) {
+    if (e.args.size() != 1 || mir::is_unsized(e, mir::UnsizedLeaf::Int))
+      return std::nullopt;
+  } else if (is_red2) {
+    if (e.args.size() != 2 || mir::is_unsized(e, mir::UnsizedLeaf::Int))
+      return std::nullopt;
+  } else {
+    registered = function_spec(e);
+    dspec = registered != nullptr ? registered->density() : nullptr;
+    if (dspec == nullptr || !is_slice_loop_density(*dspec, e))
+      return std::nullopt;
+    is_density = true;
+  }
+
+  // Pure syntax check before evaluating anything.
+  bool has_rt_slice = false;
+  for (const mir::Expr& a : e.args) {
+    if (!match_slice_expr(a, &has_rt_slice)) return std::nullopt;
+  }
+  if (!has_rt_slice) return std::nullopt;
+
+  // Each leaf in the argument trees is evaluated ONCE in source order.
+  struct SliceLeaf {
+    bool is_scalar = false;
+    bool is_int = false;
+    bool is_ad = false;
+    Val scalar;
+    Val base;
+    ValueId lo0;
+    ValueId len;
+    std::string temp_name;
+    bool has_zero_base = false;
+  };
+  std::vector<SliceLeaf> leaves;
+  std::vector<size_t> container_leaves;
+
+  const auto eval_slice_node = [&](auto&& self, const mir::Expr& node,
+                                   bool promote_to_real) -> size_t {
+    if (node.kind == mir::Expr::Promotion && node.args.size() == 1)
+      return self(self, node.args[0], true);
+    if (is_scalar_expr(node)) {
+      SliceLeaf lf;
+      lf.is_scalar = true;
+      const Val v = expr(node);
+      if (!v.scalar()) refuse(name + ": expected a scalar leaf");
+      lf.is_ad = autodiff(node);
+      lf.scalar = (promote_to_real && !v.is_int) ? v
+                  : promote_to_real              ? to_real(v)
+                                                 : v;
+      lf.is_int = lf.scalar.is_int;
+      leaves.push_back(std::move(lf));
+      return leaves.size() - 1;
+    }
+    if (is_1d_slice_expr(node)) {
+      SliceLeaf lf;
+      const bool is_arr = node.args[0].unsized.depth == 1;
+      const Val base = expr(node.args[0]);
+      const Val lo_v = expr(node.args[1].args[0]);
+      const Val hi_v = expr(node.args[1].args[1]);
+      if (!lo_v.scalar() || !lo_v.is_int || !hi_v.scalar() || !hi_v.is_int)
+        refuse(name + ": range bounds must be integers");
+      lf.is_ad = autodiff(node.args[0]);
+      lf.is_int = !promote_to_real && base.is_int;
+      lf.base = promote_to_real ? to_real(base) : base;
+      lf.has_zero_base = lf.base.len == 0;
+      const ValueId lo_raw = materialize(lo_v);
+      const ValueId hi_raw = materialize(hi_v);
+      const char* lo_lbl =
+          is_arr ? "array[..., ...] index" : "vector[min_max] min indexing";
+      const char* hi_lbl =
+          is_arr ? "array[..., ...] index" : "vector[min_max] max indexing";
+      const std::vector<ValueId> checked = b_.if_else(
+          b_.cmp(CmpOp::Le, lo_raw, hi_raw),
+          [&] {
+            const ValueId lo_c = b_.check_index(lo_raw, lf.base.len, lo_lbl);
+            const ValueId hi_c = b_.check_index(hi_raw, lf.base.len, hi_lbl);
+            return std::vector<ValueId>{lo_c, hi_c};
+          },
+          [&] { return std::vector<ValueId>{lo_raw, hi_raw}; });
+      const ValueId lo_c = checked[0];
+      const ValueId hi_c = checked[1];
+      lf.lo0 = b_.binary(BinaryOp::ISub, lo_c, b_.constant_i32(1));
+      const ValueId span =
+          b_.binary(BinaryOp::IAdd, b_.binary(BinaryOp::ISub, hi_c, lo_c),
+                    b_.constant_i32(1));
+      lf.len =
+          b_.select(b_.cmp(CmpOp::Le, lo_c, hi_c), span, b_.constant_i32(0));
+      leaves.push_back(std::move(lf));
+      const size_t id = leaves.size() - 1;
+      container_leaves.push_back(id);
+      return id;
+    }
+    if (is_elementwise_slice_funapp(node)) {
+      for (const mir::Expr& a : node.args) (void)self(self, a, false);
+      return SIZE_MAX;
+    }
+    // Whole 1D container leaf.
+    SliceLeaf lf;
+    const Val base = expr(node);
+    if (base.scalar()) refuse(name + ": expected a 1D container leaf");
+    lf.is_ad = autodiff(node);
+    lf.is_int = !promote_to_real && base.is_int;
+    lf.base = promote_to_real ? to_real(base) : base;
+    lf.has_zero_base = lf.base.len == 0;
+    lf.lo0 = b_.constant_i32(0);
+    lf.len = b_.constant_i32((int32_t)lf.base.len);
+    leaves.push_back(std::move(lf));
+    const size_t id = leaves.size() - 1;
+    container_leaves.push_back(id);
+    return id;
+  };
+
+  // Build parallel rewritten scalar MIR ASTs referencing leaf temp names.
+  size_t next_leaf = 0;
+  std::deque<mir::Expr> temp_exprs;
+  const auto rewrite_lane_expr = [&](auto&& self, const mir::Expr& node,
+                                     bool promote_to_real) -> mir::Expr {
+    if (node.kind == mir::Expr::Promotion && node.args.size() == 1)
+      return self(self, node.args[0], true);
+    if (is_elementwise_slice_funapp(node)) {
+      mir::Expr c = node;
+      c.unsized.depth = 0;
+      c.args.clear();
+      bool all_data = true;
+      for (const mir::Expr& a : node.args) {
+        mir::Expr ra = self(self, a, false);
+        all_data = all_data && ra.data_only;
+        c.args.push_back(std::move(ra));
+      }
+      c.data_only = all_data;
+      return c;
+    }
+    SliceLeaf& lf = leaves.at(next_leaf++);
+    lf.temp_name = "__sl_" + std::to_string(next_leaf - 1) + "_" +
+                   std::to_string((uintptr_t)this & 0xFFFFu);
+    mir::Expr v;
+    v.kind = mir::Expr::Var;
+    v.name = lf.temp_name;
+    v.unsized.depth = 0;
+    v.unsized.leaf = (!promote_to_real && lf.is_int) ? mir::UnsizedLeaf::Int
+                                                     : mir::UnsizedLeaf::Real;
+    v.data_only = !lf.is_ad;
+    return v;
+  };
+
+  // Pre-evaluate all leaves in source order.
+  for (const mir::Expr& a : e.args)
+    (void)eval_slice_node(eval_slice_node, a, false);
+  if (container_leaves.empty()) refuse(name + ": internal missing slice");
+
+  // Rewrite each top-level argument into a scalar lane expression.
+  std::vector<mir::Expr> lane_args;
+  lane_args.reserve(e.args.size());
+  for (const mir::Expr& a : e.args)
+    lane_args.push_back(rewrite_lane_expr(rewrite_lane_expr, a, false));
+
+  // Verify all non-scalar container/slice lengths match at runtime.
+  ValueId n_val = leaves[container_leaves[0]].len;
+  bool any_zero_base = leaves[container_leaves[0]].has_zero_base;
+  for (size_t m = 1; m < container_leaves.size(); ++m) {
+    const SliceLeaf& other = leaves[container_leaves[m]];
+    any_zero_base = any_zero_base || other.has_zero_base;
+    n_val = b_.if_else(
+        b_.cmp(CmpOp::Ne, n_val, other.len),
+        [&] {
+          MessageSpec spec;
+          spec.error = MessageError::InvalidArgument;
+          spec.chunks = {name + ": slice length ", " does not match ", ""};
+          MessageShape sh;
+          sh.integer = true;
+          spec.shapes = {sh, sh};
+          b_.message(OpKind::Reject, spec, {n_val, other.len});
+          return std::vector<ValueId>{n_val};
+        },
+        [&] { return std::vector<ValueId>{n_val}; })[0];
+  }
+
+  // Empty-length identities / errors.
+  const auto emit_empty_error = [&](const std::string& msg) -> Val {
+    deferred_error(MessageError::InvalidArgument, msg);
+    return known_scalar(0.0, false);
+  };
+  if (any_zero_base) {
+    if (is_sum || is_dot || is_sqdist || is_dotself || is_density)
+      return known_scalar(0.0, false);
+    if (is_prod) return known_scalar(1.0, false);
+    if (is_lse || is_max)
+      return known_scalar(-std::numeric_limits<double>::infinity(), false);
+    if (is_min)
+      return known_scalar(std::numeric_limits<double>::infinity(), false);
+    if (is_mean)
+      return emit_empty_error(
+          "mean: m has size 0, but must have a non-zero size");
+    if (is_sd)
+      return emit_empty_error(
+          "sd: x has size 0, but must have a non-zero size");
+    return emit_empty_error(
+        "variance: m has size 0, but must have a non-zero size");
+  }
+
+  // Helper to bind all leaves for lane `k`, evaluate `fn()`, and clean up.
+  const auto with_lane = [&](ValueId k, const auto& fn) -> Val {
+    std::vector<std::string> added;
+    std::vector<std::pair<std::string, std::optional<bool>>> saved_formals;
+    const bool saved_ro = rolled_outcomes_;
+    const mir::Stmt* saved_rl = rolled_loop_;
+    for (const SliceLeaf& lf : leaves) {
+      Val lv;
+      if (lf.is_scalar) {
+        lv = lf.scalar;
+      } else {
+        lv.is_int = lf.is_int;
+        const ValueId idx = b_.binary(BinaryOp::IAdd, lf.lo0, k);
+        ValueId elem = b_.extract(materialize(lf.base), {idx});
+        if (lf.is_int) elem = b_.cast(CastOp::ToI32, elem);
+        lv.v = elem;
+      }
+      scopes_.back()[lf.temp_name] = Binding{lv, lf.is_ad};
+      added.push_back(lf.temp_name);
+      auto fit = frame().formals.find(lf.temp_name);
+      if (fit != frame().formals.end())
+        saved_formals.emplace_back(lf.temp_name, fit->second);
+      else
+        saved_formals.emplace_back(lf.temp_name, std::nullopt);
+      frame().formals[lf.temp_name] = lf.is_ad;
+    }
+    if (is_density &&
+        (dspec->integer_args > 0 ||
+         dspec->evaluation == DensityEvaluationPolicy::AllInteger))
+      rolled_outcomes_ = true;
+    auto cleanup = [&] {
+      for (const std::string& nm : added) scopes_.back().erase(nm);
+      for (const auto& [nm, prev] : saved_formals) {
+        if (prev)
+          frame().formals[nm] = *prev;
+        else
+          frame().formals.erase(nm);
+      }
+      rolled_outcomes_ = saved_ro;
+      rolled_loop_ = saved_rl;
+    };
+    try {
+      Val r = fn();
+      cleanup();
+      return r;
+    } catch (...) {
+      cleanup();
+      throw;
+    }
+  };
+
+  const auto eval_lane_arg = [&](size_t idx, ValueId k,
+                                 bool as_real) -> ValueId {
+    const Val v = with_lane(k, [&] { return expr(lane_args[idx]); });
+    return materialize(as_real ? to_real(v) : v);
+  };
+
+  const ValueId nm1 = b_.binary(BinaryOp::ISub, n_val, b_.constant_i32(1));
+  const ValueId is_nonempty = b_.cmp(CmpOp::Gt, n_val, b_.constant_i32(0));
+  const ValueId zero_i = b_.constant_i32(0);
+
+  const auto emit_density_lane = [&](ValueId k) -> ValueId {
+    mir::Expr call_e = e;
+    call_e.args = lane_args;
+    call_e.unsized.depth = 0;
+    call_e.unsized.leaf = mir::UnsizedLeaf::Real;
+    bool all_data = true;
+    for (const mir::Expr& la : lane_args) all_data = all_data && la.data_only;
+    call_e.data_only = all_data;
+    const Val r = with_lane(k, [&] { return density(call_e, *dspec); });
+    return materialize(to_real(r));
+  };
+
+  Val out;
+  if (is_sum || is_prod || is_dot || is_sqdist || is_dotself || is_density) {
+    const double init_val = is_prod ? 1.0 : 0.0;
+    out.v = b_.if_else(
+        is_nonempty,
+        [&] {
+          const ValueId acc =
+              b_.for_loop(zero_i, nm1, {b_.constant(init_val)},
+                          [&](ValueId k, const std::vector<ValueId>& carried) {
+                            ValueId next;
+                            if (is_sum) {
+                              next = b_.binary(BinaryOp::Add, carried[0],
+                                               eval_lane_arg(0, k, true));
+                            } else if (is_prod) {
+                              next = b_.binary(BinaryOp::Mul, carried[0],
+                                               eval_lane_arg(0, k, true));
+                            } else if (is_dot) {
+                              const ValueId a = eval_lane_arg(0, k, true);
+                              const ValueId b = eval_lane_arg(1, k, true);
+                              next = b_.binary(BinaryOp::Add, carried[0],
+                                               b_.binary(BinaryOp::Mul, a, b));
+                            } else if (is_sqdist) {
+                              const ValueId d = b_.binary(
+                                  BinaryOp::Sub, eval_lane_arg(0, k, true),
+                                  eval_lane_arg(1, k, true));
+                              next = b_.binary(BinaryOp::Add, carried[0],
+                                               b_.binary(BinaryOp::Mul, d, d));
+                            } else if (is_dotself) {
+                              const ValueId x = eval_lane_arg(0, k, true);
+                              next = b_.binary(BinaryOp::Add, carried[0],
+                                               b_.binary(BinaryOp::Mul, x, x));
+                            } else {
+                              next = b_.binary(BinaryOp::Add, carried[0],
+                                               emit_density_lane(k));
+                            }
+                            return std::vector<ValueId>{next};
+                          })[0];
+          return std::vector<ValueId>{acc};
+        },
+        [&] { return std::vector<ValueId>{b_.constant(init_val)}; })[0];
+    return out;
+  }
+
+  if (is_min || is_max) {
+    const double empty_val = is_max ? -std::numeric_limits<double>::infinity()
+                                    : std::numeric_limits<double>::infinity();
+    const bool prop_nan = !autodiff(e.args[0]);
+    out.v = b_.if_else(
+        is_nonempty,
+        [&] {
+          const ValueId first = eval_lane_arg(0, zero_i, true);
+          const ValueId best = b_.for_loop(
+              b_.constant_i32(1), nm1, {first},
+              [&](ValueId k, const std::vector<ValueId>& carried) {
+                const ValueId xk = eval_lane_arg(0, k, true);
+                const ValueId better =
+                    b_.cmp(is_max ? CmpOp::Gt : CmpOp::Lt, xk, carried[0]);
+                const ValueId take =
+                    prop_nan ? b_.binary(BinaryOp::Or,
+                                         b_.cmp(CmpOp::Ne, xk, xk), better)
+                             : better;
+                return std::vector<ValueId>{b_.select(take, xk, carried[0])};
+              })[0];
+          return std::vector<ValueId>{best};
+        },
+        [&] { return std::vector<ValueId>{b_.constant(empty_val)}; })[0];
+    return out;
+  }
+
+  if (is_lse) {
+    out.v = b_.if_else(
+        is_nonempty,
+        [&] {
+          const ValueId first = eval_lane_arg(0, zero_i, true);
+          const ValueId mx = b_.for_loop(
+              b_.constant_i32(1), nm1, {first},
+              [&](ValueId k, const std::vector<ValueId>& carried) {
+                const ValueId xk = eval_lane_arg(0, k, true);
+                const ValueId better = b_.cmp(CmpOp::Gt, xk, carried[0]);
+                return std::vector<ValueId>{b_.select(better, xk, carried[0])};
+              })[0];
+          const ValueId se =
+              b_.for_loop(zero_i, nm1, {b_.constant(0.0)},
+                          [&](ValueId k, const std::vector<ValueId>& carried) {
+                            const ValueId xk = eval_lane_arg(0, k, true);
+                            const ValueId term = b_.unary(
+                                UnaryOp::Exp, b_.binary(BinaryOp::Sub, xk, mx));
+                            return std::vector<ValueId>{
+                                b_.binary(BinaryOp::Add, carried[0], term)};
+                          })[0];
+          return std::vector<ValueId>{
+              b_.binary(BinaryOp::Add, mx, b_.unary(UnaryOp::Log, se))};
+        },
+        [&] {
+          return std::vector<ValueId>{
+              b_.constant(-std::numeric_limits<double>::infinity())};
+        })[0];
+    return out;
+  }
+
+  // mean, sd, variance: reject N == 0.
+  const ValueId checked_n = b_.if_else(
+      b_.cmp(CmpOp::Le, n_val, zero_i),
+      [&] {
+        MessageSpec spec;
+        spec.error = MessageError::InvalidArgument;
+        const std::string arg_nm = is_sd ? "x" : "m";
+        spec.chunks = {name + ": " + arg_nm +
+                       " has size 0, but must have a non-zero size"};
+        b_.message(OpKind::Reject, spec, {});
+        return std::vector<ValueId>{n_val};
+      },
+      [&] { return std::vector<ValueId>{n_val}; })[0];
+  const ValueId checked_nm1 =
+      b_.binary(BinaryOp::ISub, checked_n, b_.constant_i32(1));
+  if (is_mean) {
+    const ValueId total = b_.for_loop(
+        zero_i, checked_nm1, {b_.constant(0.0)},
+        [&](ValueId k, const std::vector<ValueId>& carried) {
+          return std::vector<ValueId>{
+              b_.binary(BinaryOp::Add, carried[0], eval_lane_arg(0, k, true))};
+        })[0];
+    out.v = b_.binary(BinaryOp::Div, total, b_.cast(CastOp::ToF64, checked_n));
+    return out;
+  }
+
+  // sd / variance: singleton returns disconnected 0.0; N >= 2 uses Welford.
+  out.v = b_.if_else(
+      b_.cmp(CmpOp::Eq, checked_n, b_.constant_i32(1)),
+      [&] { return std::vector<ValueId>{b_.constant(0.0)}; },
+      [&] {
+        const std::vector<ValueId> wf = b_.for_loop(
+            zero_i, checked_nm1, {b_.constant(0.0), b_.constant(0.0)},
+            [&](ValueId k, const std::vector<ValueId>& carried) {
+              const ValueId xk = eval_lane_arg(0, k, true);
+              const ValueId cnt =
+                  b_.cast(CastOp::ToF64,
+                          b_.binary(BinaryOp::IAdd, k, b_.constant_i32(1)));
+              const ValueId delta = b_.binary(BinaryOp::Sub, xk, carried[0]);
+              const ValueId mu =
+                  b_.binary(BinaryOp::Add, carried[0],
+                            b_.binary(BinaryOp::Div, delta, cnt));
+              const ValueId delta2 = b_.binary(BinaryOp::Sub, xk, mu);
+              const ValueId m2 =
+                  b_.binary(BinaryOp::Add, carried[1],
+                            b_.binary(BinaryOp::Mul, delta, delta2));
+              return std::vector<ValueId>{mu, m2};
+            });
+        const ValueId denom = b_.cast(CastOp::ToF64, checked_nm1);
+        const ValueId var = b_.binary(BinaryOp::Div, wf[1], denom);
+        if (is_var) return std::vector<ValueId>{var};
+        const ValueId is_zero = b_.cmp(CmpOp::Le, wf[1], b_.constant(0.0));
+        const ValueId safe_var = b_.select(is_zero, b_.constant(1.0), var);
+        return std::vector<ValueId>{b_.select(
+            is_zero, b_.constant(0.0), b_.unary(UnaryOp::Sqrt, safe_var))};
+      })[0];
+  return out;
 }
 
 Val Lowerer::paired_reduction(const mir::Expr& e, const BuiltinSpec& paired,
@@ -10189,6 +10741,7 @@ Val Lowerer::call(const mir::Expr& e) {
   if (e.fn_suffix == mir::FnSuffix::Rng) return rng(e);
   if (std::optional<Val> red = ranged_reduction(e)) return *red;
   if (std::optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
+  if (std::optional<Val> sl = runtime_slice_loop(e)) return *sl;
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
     return transform(e, transform_spec);
