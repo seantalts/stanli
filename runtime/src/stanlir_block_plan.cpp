@@ -80,6 +80,10 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn) {
     if (x.kind == OpKind::Const && x.n_out == 1)
       c.top_level.insert(m.out(x, 0).v);
   }
+  struct ForBounds {
+    uint32_t body_reg, lo, hi;
+  };
+  std::vector<ForBounds> fors;
   std::vector<RegionId> stack{fn.body};
   while (!stack.empty()) {
     const RegionId r = stack.back();
@@ -88,8 +92,15 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn) {
       const Op x = m.op(oi);
       if (x.kind == OpKind::Const && x.n_out == 1 && x.aux < m.pool.size())
         c.vals[m.out(x, 0).v] = m.pool[x.aux];
+      else if (x.kind == OpKind::For && x.n_regions == 1 && x.n_in >= 2 &&
+               !(x.law & kForReverse))
+        fors.push_back({x.first_region, m.in(x, 0).v, m.in(x, 1).v});
       for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
     }
+  }
+  for (const ForBounds& fb : fors) {
+    if (!(c.vals.count(fb.lo) && c.vals.count(fb.hi)))
+      c.runtime_for_bodies.insert(fb.body_reg);
   }
   return c;
 }
@@ -308,6 +319,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   // the interpreter's commit_deferred and the JIT's deferred scatter commit;
   // inline scatters run only when no_lane_fails() holds). So checks, casts,
   // extracts, and indexed scatters may appear in any order.
+  std::optional<FnConsts> own_consts;
   const auto scan_op = [&](const auto& self, OpId oi, uint32_t mask_cond,
                            bool mask_when_true, bool in_active_if) -> bool {
     const Op x = m.op(oi);
@@ -535,7 +547,17 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (!reg_dst(m.in(x, 0), 0)) return false;
             break;
           case AdjMode::Index: {
-            if (in_active_if || x.n_in != 3 || comp) return false;
+            if (in_active_if || x.n_in != 3) return false;
+            // Only allow compensated AdjMode::Index on runtime-bound For loops
+            // so static-bound loops stay completely unchanged.
+            if (comp) {
+              const FnConsts& fc =
+                  consts
+                      ? *consts
+                      : (own_consts ? *own_consts
+                                    : *(own_consts = collect_fn_consts(m, fn)));
+              if (!fc.runtime_for_bodies.count(body_reg)) return false;
+            }
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
             const int64_t d_off = adj_offset(d);
@@ -543,15 +565,19 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             if (len(d) <= 1 || len(d) > std::numeric_limits<int32_t>::max() ||
                 len(idx) != 1 || len(v) != 1)
               return false;
+            const int64_t c_off = comp ? comp_offset(d) : kNo;
+            if (comp &&
+                (c_off == kNo || c_off < 0 || c_off + len(d) > fn.n_adj ||
+                 (c_off < d_off + len(d) && d_off < c_off + len(d))))
+              return false;
             const int64_t a = aff[idx.v];
             if (a != kNo) {
               if (out)
                 plan.contig_checks.push_back(
                     {d.v, (int32_t)a, aff_wrapped[idx.v] != 0});
-              index_ranges.push_back({d_off, len(d)});
-            } else {
-              index_ranges.push_back({d_off, len(d)});
             }
+            index_ranges.push_back({d_off, len(d)});
+            if (comp) index_ranges.push_back({c_off, len(d)});
             break;
           }
           case AdjMode::UnaryRule: {
@@ -624,6 +650,8 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       if (c >= ioff && c < iend) return false;
     for (int64_t s : shadow_offs)
       if (s >= ioff && s < iend) return false;
+    for (const auto& cf : comp_first)
+      if (cf.second >= ioff && cf.second < iend) return false;
   }
   if (work == 0) return false;
 
@@ -1364,6 +1392,7 @@ bool block_simd_eligible(const Module& m, const Function& fn,
 void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return;
   const Function& fn = m.functions[fn_idx];
+  std::optional<FnConsts> consts;
   std::vector<RegionId> stack{fn.body};
   while (!stack.empty()) {
     const RegionId r = stack.back();
@@ -1372,9 +1401,10 @@ void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::For && (op.law & kForBlock) &&
           !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          op.n_regions == 1 &&
-          plan_block_loop(m, fn, op.first_region, nullptr)) {
-        m.or_op_law(oi, kForChunkReduce);
+          op.n_regions == 1) {
+        if (!consts) consts = collect_fn_consts(m, fn);
+        if (plan_block_loop(m, fn, op.first_region, nullptr, &*consts))
+          m.or_op_law(oi, kForChunkReduce);
       }
       for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
     }

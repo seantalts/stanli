@@ -45,8 +45,46 @@
 namespace stanli {
 namespace {
 
+class AlgebraSystem;
+
+struct KinsolUserData {
+  AlgebraSystem* system = nullptr;
+  int N = 0;
+  Eigen::VectorXd f;
+  Eigen::MatrixXd Jf_x;
+  CallbackError cb_err;
+};
+
+struct KinsolCache {
+  sundials::Context context;
+  KinsolUserData user_data;
+  N_Vector nv_template = nullptr;
+  SUNMatrix J = nullptr;
+  SUNLinearSolver LS = nullptr;
+  void* mem = nullptr;
+  N_Vector scaling = nullptr;
+  N_Vector nv_x = nullptr;
+  int N = 0;
+
+  KinsolCache() = default;
+  KinsolCache(const KinsolCache&) = delete;
+  KinsolCache& operator=(const KinsolCache&) = delete;
+  ~KinsolCache() { reset(); }
+
+  void reset() {
+    if (mem) KINFree(&mem);
+    if (LS) SUNLinSolFree(LS), LS = nullptr;
+    if (J) SUNMatDestroy(J), J = nullptr;
+    if (nv_template) N_VDestroy_Serial(nv_template), nv_template = nullptr;
+    if (scaling) N_VDestroy(scaling), scaling = nullptr;
+    if (nv_x) N_VDestroy(nv_x), nv_x = nullptr;
+    N = 0;
+  }
+};
+
 struct AlgebraState : KernelState {
   CallbackRunner runner;
+  KinsolCache kinsol;
 };
 
 KernelState* make_algebra_state(const KernelShape&) {
@@ -141,81 +179,95 @@ Eigen::VectorXd solve_powell(AlgebraSystem& system, Eigen::VectorXd x,
   return x;
 }
 
-// Stan Math's kinsol_solve and kinsol_system_data: KINSOL's memory, its
-// callbacks (F on doubles, and F and J from the program's sweeps), and the
-// exception that a callback raised, which Stan Math's callbacks throw
-// through KINSOL and these keep until KINSOL returns.
+// Stan Math's kinsol_solve and kinsol_system_data: KINSOL's memory (cached in
+// AlgebraState across solves), its callbacks (F on doubles, and F and J from
+// the program's sweeps), and the exception that a callback raised, which Stan
+// Math's callbacks throw through KINSOL and these keep until KINSOL returns.
 class KinsolSolve {
  public:
-  KinsolSolve(AlgebraSystem& system, int N) : system_(system), N_(N) {
-    try {
-      nv_template_ = N_VNew_Serial(N, context_);
-      if (!nv_template_) throw std::bad_alloc();
-      J_ = SUNDenseMatrix(N, N, context_);
-      if (!J_) throw std::bad_alloc();
-      LS_ = SUNLinSol_Dense(nv_template_, J_, context_);
-      if (!LS_) throw std::bad_alloc();
-      mem_ = KINCreate(context_);
-      if (!mem_) throw std::bad_alloc();
-      scaling_ = N_VNew_Serial(N, context_);
-      if (!scaling_) throw std::bad_alloc();
-      nv_x_ = N_VNew_Serial(N, context_);
-      if (!nv_x_) throw std::bad_alloc();
-    } catch (...) {
-      release();
-      throw;
+  KinsolSolve(KinsolCache& cache, AlgebraSystem& system, int N)
+      : cache_(cache), N_(N) {
+    if (!cache_.nv_template || cache_.N != N) {
+      cache_.reset();
+      try {
+        cache_.nv_template = N_VNew_Serial(N, cache_.context);
+        if (!cache_.nv_template) throw std::bad_alloc();
+        cache_.J = SUNDenseMatrix(N, N, cache_.context);
+        if (!cache_.J) throw std::bad_alloc();
+        cache_.LS =
+            SUNLinSol_Dense(cache_.nv_template, cache_.J, cache_.context);
+        if (!cache_.LS) throw std::bad_alloc();
+        cache_.scaling = N_VNew_Serial(N, cache_.context);
+        if (!cache_.scaling) throw std::bad_alloc();
+        cache_.nv_x = N_VNew_Serial(N, cache_.context);
+        if (!cache_.nv_x) throw std::bad_alloc();
+        cache_.N = N;
+      } catch (...) {
+        cache_.reset();
+        throw;
+      }
     }
+    cache_.user_data.system = &system;
+    cache_.user_data.N = N;
+    cache_.user_data.cb_err.clear();
   }
   KinsolSolve(const KinsolSolve&) = delete;
   KinsolSolve& operator=(const KinsolSolve&) = delete;
-  ~KinsolSolve() { release(); }
 
   Eigen::VectorXd solve(const Eigen::VectorXd& x, double scaling_step_tol,
                         double function_tolerance, int64_t max_num_steps) {
     using stan::math::kinsol_check;
     const int steps_eval_jacobian = 10;
-    CHECK_KINSOL_CALL(KINInit(mem_, &f_system, nv_template_));
-    N_VConst_Serial(1.0, scaling_);  // no scaling
-    CHECK_KINSOL_CALL(KINSetNumMaxIters(mem_, max_num_steps));
-    CHECK_KINSOL_CALL(KINSetFuncNormTol(mem_, function_tolerance));
-    CHECK_KINSOL_CALL(KINSetScaledStepTol(mem_, scaling_step_tol));
-    CHECK_KINSOL_CALL(KINSetMaxSetupCalls(mem_, steps_eval_jacobian));
-    // KINSOL's default largest Newton step is 1000 ||x0||, which is zero at
-    // a zero guess; Stan Math then uses the dimension of x.
-    double max_newton_step = (x.norm() == 0) ? x.size() : 0;
-    CHECK_KINSOL_CALL(KINSetMaxNewtonStep(mem_, max_newton_step));
-    CHECK_KINSOL_CALL(KINSetUserData(mem_, static_cast<void*>(this)));
-    CHECK_KINSOL_CALL(KINSetLinearSolver(mem_, LS_, J_));
-    CHECK_KINSOL_CALL(KINSetJacFn(mem_, &jacobian));
-    for (int i = 0; i < N_; i++) NV_Ith_S(nv_x_, i) = x(i);
-    const int flag = KINSol(mem_, nv_x_, KIN_LINESEARCH, scaling_, scaling_);
-    cb_err_.rethrow();
-    kinsol_check(flag, "KINSol", max_num_steps);
-    Eigen::VectorXd solution(N_);
-    for (int i = 0; i < N_; i++) solution(i) = NV_Ith_S(nv_x_, i);
-    return solution;
+    try {
+      // KINSOL has no KINReInit and mutates internal state across KINSol calls
+      // (e.g., kin_omega and kin_update_fnorm_sub, which KINSolInit does not
+      // reset). Recreate mem per solve for exact fresh-solver semantics while
+      // reusing Context, N_Vectors, SUNMatrix, SUNLinearSolver, and user_data
+      // buffers cached in AlgebraState (kinLsFree does not free LS or J).
+      if (cache_.mem) KINFree(&cache_.mem);
+      cache_.mem = KINCreate(cache_.context);
+      if (!cache_.mem) throw std::bad_alloc();
+      void* mem = cache_.mem;
+      CHECK_KINSOL_CALL(KINInit(mem, &f_system, cache_.nv_template));
+      CHECK_KINSOL_CALL(
+          KINSetUserData(mem, static_cast<void*>(&cache_.user_data)));
+      CHECK_KINSOL_CALL(KINSetLinearSolver(mem, cache_.LS, cache_.J));
+      CHECK_KINSOL_CALL(KINSetJacFn(mem, &jacobian));
+      N_VConst_Serial(1.0, cache_.scaling);  // no scaling
+      CHECK_KINSOL_CALL(KINSetNumMaxIters(mem, max_num_steps));
+      CHECK_KINSOL_CALL(KINSetFuncNormTol(mem, function_tolerance));
+      CHECK_KINSOL_CALL(KINSetScaledStepTol(mem, scaling_step_tol));
+      CHECK_KINSOL_CALL(KINSetMaxSetupCalls(mem, steps_eval_jacobian));
+      // KINSOL's default largest Newton step is 1000 ||x0||, which is zero at
+      // a zero guess; Stan Math then uses the dimension of x.
+      double max_newton_step = (x.norm() == 0) ? x.size() : 0;
+      CHECK_KINSOL_CALL(KINSetMaxNewtonStep(mem, max_newton_step));
+      for (int i = 0; i < N_; i++) NV_Ith_S(cache_.nv_x, i) = x(i);
+      const int flag = KINSol(mem, cache_.nv_x, KIN_LINESEARCH, cache_.scaling,
+                              cache_.scaling);
+      cache_.user_data.cb_err.rethrow();
+      kinsol_check(flag, "KINSol", max_num_steps);
+      Eigen::VectorXd solution(N_);
+      for (int i = 0; i < N_; i++) solution(i) = NV_Ith_S(cache_.nv_x, i);
+      return solution;
+    } catch (...) {
+      cache_.reset();
+      throw;
+    }
   }
 
  private:
-  void release() {
-    if (mem_) KINFree(&mem_);
-    if (LS_) SUNLinSolFree(LS_), LS_ = nullptr;
-    if (J_) SUNMatDestroy(J_), J_ = nullptr;
-    if (nv_template_) N_VDestroy_Serial(nv_template_), nv_template_ = nullptr;
-    if (scaling_) N_VDestroy(scaling_), scaling_ = nullptr;
-    if (nv_x_) N_VDestroy(nv_x_), nv_x_ = nullptr;
-  }
   template <typename Fn>
   static int guarded(void* user, Fn&& fn) {
-    auto* self = static_cast<KinsolSolve*>(user);
-    return self->cb_err_.guard([&] { fn(*self); });
+    auto* self = static_cast<KinsolUserData*>(user);
+    return self->cb_err.guard([&] { fn(*self); });
   }
   static int f_system(N_Vector x, N_Vector f_eval, void* user) {
-    return guarded(user, [&](KinsolSolve& k) {
+    return guarded(user, [&](KinsolUserData& k) {
       const Eigen::VectorXd x_eigen =
-          Eigen::Map<const Eigen::VectorXd>(NV_DATA_S(x), k.N_);
-      Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N_);
-      const Eigen::VectorXd result = k.system_.values(x_eigen);
+          Eigen::Map<const Eigen::VectorXd>(NV_DATA_S(x), k.N);
+      Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N);
+      const Eigen::VectorXd result = k.system->values(x_eigen);
       stanli::checks::check_matching_sizes("", "the algebraic system's output",
                                            result, "the vector of unknowns, x,",
                                            f_eval_map);
@@ -224,33 +276,23 @@ class KinsolSolve {
   }
   static int jacobian(N_Vector x, N_Vector f_eval, SUNMatrix J, void* user,
                       N_Vector, N_Vector) {
-    return guarded(user, [&](KinsolSolve& k) {
-      Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N_);
-      k.system_.jacobian(NV_DATA_S(x), k.f_, k.Jf_x_);
-      f_eval_map = k.f_;
-      for (int j = 0; j < k.Jf_x_.cols(); j++)
-        for (int i = 0; i < k.Jf_x_.rows(); i++)
-          SM_ELEMENT_D(J, i, j) = k.Jf_x_(i, j);
+    return guarded(user, [&](KinsolUserData& k) {
+      Eigen::Map<Eigen::VectorXd> f_eval_map(N_VGetArrayPointer(f_eval), k.N);
+      k.system->jacobian(NV_DATA_S(x), k.f, k.Jf_x);
+      f_eval_map = k.f;
+      for (int j = 0; j < k.Jf_x.cols(); j++)
+        for (int i = 0; i < k.Jf_x.rows(); i++)
+          SM_ELEMENT_D(J, i, j) = k.Jf_x(i, j);
     });
   }
 
-  AlgebraSystem& system_;
+  KinsolCache& cache_;
   const int N_;
-  sundials::Context context_;
-  N_Vector nv_template_ = nullptr;
-  SUNMatrix J_ = nullptr;
-  SUNLinearSolver LS_ = nullptr;
-  void* mem_ = nullptr;
-  N_Vector scaling_ = nullptr;
-  N_Vector nv_x_ = nullptr;
-  Eigen::VectorXd f_;
-  Eigen::MatrixXd Jf_x_;
-  CallbackError cb_err_;
 };
 
 // solve_newton_tol's checks and kinsol_solve.
-Eigen::VectorXd solve_newton(AlgebraSystem& system, const Eigen::VectorXd& x,
-                             double scaling_step_size,
+Eigen::VectorXd solve_newton(KinsolCache& cache, AlgebraSystem& system,
+                             const Eigen::VectorXd& x, double scaling_step_size,
                              double function_tolerance, int64_t max_num_steps) {
   using namespace stanli::checks;
   check_nonzero_size("solve_newton", "initial guess", x);
@@ -258,7 +300,7 @@ Eigen::VectorXd solve_newton(AlgebraSystem& system, const Eigen::VectorXd& x,
   check_nonnegative("solve_newton", "scaling_step_size", scaling_step_size);
   check_nonnegative("solve_newton", "function_tolerance", function_tolerance);
   check_positive("solve_newton", "max_num_steps", max_num_steps);
-  KinsolSolve kinsol(system, static_cast<int>(x.size()));
+  KinsolSolve kinsol(cache, system, static_cast<int>(x.size()));
   return kinsol.solve(x, scaling_step_size, function_tolerance, max_num_steps);
 }
 
@@ -275,15 +317,18 @@ void algebra_fwd(KernelCtx& ctx) {
       controls ? static_cast<int64_t>(controls[2]) : spec.max_num_steps;
 
   CallbackRunner local_runner;
+  KinsolCache local_cache;
   CallbackRunner& runner =
       ctx.state ? static_cast<AlgebraState*>(ctx.state)->runner : local_runner;
+  KinsolCache& cache =
+      ctx.state ? static_cast<AlgebraState*>(ctx.state)->kinsol : local_cache;
   if (spec.prog) runner.bind(spec.prog);
   AlgebraSystem system(spec, runner, ctx.in[1].data);
   const Eigen::VectorXd guess =
       Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, ctx.in[0].len);
   const Eigen::VectorXd solved =
       spec.solver == AlgebraSpec::Newton
-          ? solve_newton(system, guess, relative, function, steps)
+          ? solve_newton(cache, system, guess, relative, function, steps)
           : solve_powell(system, guess, relative, function, steps);
   if (solved.size() != ctx.out.len)
     throw std::runtime_error("algebra_solver: result size mismatch");

@@ -975,18 +975,26 @@ bool Emitter::lower_insert(const Op& op) {
 // Compensated sums and adjoint cells
 // ---------------------------------------------------------------------------
 
+Emitter::TwoSumStep Emitter::two_sum_step(Value c, Value x, bool vector) {
+  const Value s = b().add(c, x);
+  // err = two_sum_error(c, x, s)
+  const Value bp = b().sub(s, c);
+  const Value err = b().add(b().sub(c, b().sub(s, bp)), b().sub(x, bp));
+  // z is 0 when s and err are finite and NaN otherwise.
+  const Value z = b().add(b().sub(s, s), b().sub(err, err));
+  const Value ok =
+      vector ? b().all(b().cmp(Cond::Eq, z, z)) : b().cmp(Cond::Ord, z, z);
+  return {s, err, ok};
+}
+
 // fold_add(c, x, e) (stanlir_block_prog.hpp) with the same operations in
 // the same order. When s and two_sum_error are both finite, e += err;
 // anything else goes to a cold block that follows every branch of fold_add.
 void Emitter::fold_add(Value& c, Value& e, Value x) {
-  const Value s = b().add(c, x);
-  // err = two_sum_error(c, x, s)
-  const Value bp = b().sub(s, c);
-  const Value err1 = b().add(b().sub(c, b().sub(s, bp)), b().sub(x, bp));
-  // z is 0 when s and err1 are finite and NaN otherwise.
-  const Value z = b().add(b().sub(s, s), b().sub(err1, err1));
+  const TwoSumStep ts = two_sum_step(c, x, /*vector=*/false);
+  const Value s = ts.s, err1 = ts.err;
   const mj::Block slow = block({}, true), join = block({Type::F64});
-  b().br_cond(b().cmp(Cond::Ord, z, z), join, {b().add(e, err1)}, slow, {});
+  b().br_cond(ts.finite_ok, join, {b().add(e, err1)}, slow, {});
   b().set_block(slow);
   {
     const Value fin = b().cmp(Cond::Lt, b().abs(s), cf(kInf));

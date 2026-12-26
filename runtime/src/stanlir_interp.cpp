@@ -990,6 +990,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.v = in(0).v;
             I.a = operand(in(1));
             I.b = operand(in(2));
+            I.aux = (x.flags & kCompensated) ? 1u : 0u;
             for (const auto& af : plan.affine_iv)
               if (af.val == in(2).v && !af.wrapped) I.flag = 1;
             p.has_index = true;
@@ -1414,6 +1415,7 @@ struct BlockScratch {
   std::vector<uint8_t> smask;
   struct DeferredIdx {
     double* dst;
+    double* comp;   // compensation cell array when kCompensated, else nullptr
     int64_t len;    // of the array at dst
     int64_t first;  // the first index of consecutive ones, or -1
     const double* val;
@@ -2442,8 +2444,9 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
           for (int64_t l = 0; l < n; ++l)
             if (!index_in_bounds(ix[l], dlen)) return false;
         }
-        sc.deferred.push_back(
-            {real_cell(dv), dlen, I.flag ? (int64_t)ix[0] : -1, tile(I.a), ix});
+        sc.deferred.push_back({real_cell(dv), I.aux ? comp_of(dv) : nullptr,
+                               dlen, I.flag ? (int64_t)ix[0] : -1, tile(I.a),
+                               ix});
         break;
       }
       case K::AccUnary: {
@@ -2694,21 +2697,39 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       consecutive = da.first >= 0;
       for (size_t b = 0; b < a && consecutive; ++b) {
         const auto& db = sc.deferred[b];
-        consecutive = (db.idx == da.idx && db.dst == da.dst) ||
-                      da.dst + da.len <= db.dst || db.dst + db.len <= da.dst;
+        const bool same =
+            db.idx == da.idx && db.dst == da.dst && db.comp == da.comp;
+        auto disjoint = [&](const double* p1, int64_t l1, const double* p2,
+                            int64_t l2) {
+          return !p1 || !p2 || p1 + l1 <= p2 || p2 + l2 <= p1;
+        };
+        consecutive = same || (disjoint(da.dst, da.len, db.dst, db.len) &&
+                               disjoint(da.dst, da.len, db.comp, db.len) &&
+                               disjoint(da.comp, da.len, db.dst, db.len) &&
+                               disjoint(da.comp, da.len, db.comp, db.len));
       }
     }
     if (consecutive) {
       for (const auto& di : sc.deferred) {
         double* __restrict d = di.dst + di.first;
         const double* __restrict v = di.val;
-        for (int64_t l = 0; l < n; ++l) d[l] += v[l];
+        if (di.comp) {
+          double* __restrict c = di.comp + di.first;
+          for (int64_t l = 0; l < n; ++l) fold_add(d[l], v[l], c[l]);
+        } else {
+          for (int64_t l = 0; l < n; ++l) d[l] += v[l];
+        }
       }
       return;
     }
     for (int64_t l = 0; l < n; ++l)
-      for (const auto& di : sc.deferred)
-        di.dst[(int64_t)di.idx[l]] += di.val[l];
+      for (const auto& di : sc.deferred) {
+        const int64_t at = (int64_t)di.idx[l];
+        if (di.comp)
+          fold_add(di.dst[at], di.val[l], di.comp[at]);
+        else
+          di.dst[at] += di.val[l];
+      }
   };
   const auto replay_scalar = [&](int64_t start, int64_t count) -> int32_t {
     return vm_replay_for_body(m_, fn_idx, body, f_, skips_, vm_sc_,

@@ -576,6 +576,13 @@ class Emitter {
   // The hot path continues in a new current block.
   mj::Block branch_cold(mj::Value bad);
 
+  // Compute s = c + x, TwoSum rounding error, and finiteness check (z is 0 when
+  // both s and err are finite, NaN otherwise). When `vector` is true,
+  // `finite_ok` reduces across all vector lanes with b().all(...).
+  struct TwoSumStep {
+    mj::Value s, err, finite_ok;
+  };
+  TwoSumStep two_sum_step(mj::Value c, mj::Value x, bool vector = false);
   // Compensated addition (fold_add in stanlir_block_prog.hpp): returns the
   // new (c, e) for c + x.
   void fold_add(mj::Value& c, mj::Value& e, mj::Value x);

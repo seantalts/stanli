@@ -12,6 +12,7 @@
 #include <stanli/stanlir_block_plan.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_cost_model.hpp>
+#include <stanli/stanlir_kernels.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_stage.hpp>
 #include <stanli/stdlib_mir.hpp>
@@ -3871,6 +3872,325 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
   return n_loops;
 }
 
+// Folds a runtime-bound, dependency-free carried scalar F64 Sum loop whose sole
+// consumer is a TargetAdd (either directly or through an empty-guard If with a
+// +0.0 else branch) into a forward n_out == 0 loop emitting TargetAdd(lane) per
+// trip, provided the rewritten body is accepted by plan_block_loop. Static
+// loops and loops containing CallKernel (handled by stripmine_runtime_loops)
+// are left untouched.
+//
+// Keeping kForChunkReduce unset here preserves exact sequential order when
+// pass_vectorize_for_interp runs standalone; finish_program / build_reverse_ad
+// jointly promote eligible LogProb/FwdBwd loops to kForBlock | kForChunkReduce
+// for zero-buffer in-register SIMD chunk reduction.
+int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
+  if (!block_loops || m.functions[fn_idx].role != FunctionRole::LogProb)
+    return 0;
+  const FnInfo I = analyze(m, fn_idx);
+
+  const auto is_pos_zero = [&](ValueId v) -> bool {
+    const double* p = const_data(m, I, v);
+    return p != nullptr && *p == 0.0 && !std::signbit(*p);
+  };
+  const auto body_eligible = [&](OpId li, RegionId body_r, OpId* out_add_op,
+                                 ValueId* out_lane) -> bool {
+    const Op loop = m.op(li);
+    if (loop.kind != OpKind::For || loop.n_regions != 1 || loop.n_out != 1 ||
+        loop.n_in != 3 ||
+        (loop.law & (kForReverse | kLoopPushTrip | kForBlock | kForChunkReduce |
+                     kForRowPanel)))
+      return false;
+    // Leave static-bound loops completely untouched.
+    int64_t static_lo = 0, static_hi = 0;
+    if (for_bounds(m, I, loop, &static_lo, &static_hi)) return false;
+    if (!is_pos_zero(m.in(loop, 2))) return false;
+    if (loop.region_id(0) != body_r) return false;
+    const Region& body = m.region(body_r);
+    if (body.args.size() != 2 || body.ops.size() < 2) return false;
+    const OpId yield_op = body.ops.back();
+    const Op y0 = m.op(yield_op);
+    if (y0.kind != OpKind::Yield || y0.n_in != 1) return false;
+    const ValueId acc = body.args[1];
+    if (!f64(m, acc) || len(m, acc) != 1 || !f64(m, m.out(loop, 0)) ||
+        len(m, m.out(loop, 0)) != 1)
+      return false;
+    const ValueId y_in = m.in(y0, 0);
+    const OpId rop_id = I.def(y_in);
+    if (!rop_id.valid() || I.op_region[rop_id.v] != body_r) return false;
+    const Op rop = m.op(rop_id);
+    if (rop.kind != OpKind::Binary || (BinaryOp)rop.sub != BinaryOp::Add ||
+        rop.n_in != 2 || rop.n_out != 1 || rop.law != 0 ||
+        (rop.flags &
+         (kCompensated | kMayThrow | kNoAdjoint | kRequiresCompensatedAdjoint)))
+      return false;
+    if (I.users[acc.v].size() != 1 || I.users[acc.v][0].first != rop_id)
+      return false;
+    const ValueId lhs = m.in(rop, 0), rhs = m.in(rop, 1);
+    ValueId lane;
+    if (lhs == acc && rhs != acc)
+      lane = rhs;
+    else if (rhs == acc && lhs != acc)
+      lane = lhs;
+    else
+      return false;
+    if (!f64(m, lane) || len(m, lane) != 1) return false;
+    if (I.users[y_in.v].size() != 1 || I.users[y_in.v][0].first != yield_op)
+      return false;
+
+    bool ok = true;
+    walk_region(m, body_r, [&](OpId oi, RegionId r) {
+      if (!ok || oi == yield_op || oi == rop_id) return;
+      const Op op = m.op(oi);
+      if (is_loop(op.kind) || op.kind == OpKind::TargetAdd ||
+          op.kind == OpKind::Print || op.kind == OpKind::Rng ||
+          op.kind == OpKind::FatalError || op.kind == OpKind::CallKernel ||
+          op.kind == OpKind::Insert || op.kind == OpKind::ScatterAdd ||
+          op.kind == OpKind::Gather || op.kind == OpKind::Copy ||
+          op.kind == OpKind::DotRun || op.kind == OpKind::CustomVjp) {
+        ok = false;
+        return;
+      }
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId ov = m.out(op, k);
+        if (len(m, ov) != 1) {
+          ok = false;
+          return;
+        }
+        for (const auto& u : I.users[ov.v]) {
+          if (!I.within(I.op_region[u.first.v], body_r)) {
+            ok = false;
+            return;
+          }
+        }
+      }
+      (void)r;
+    });
+    if (!ok) return false;
+    *out_add_op = rop_id;
+    *out_lane = lane;
+    return true;
+  };
+
+  const RegionId fn_body = m.functions[fn_idx].body;
+  auto region_may_write_target = [&](auto&& self, RegionId reg) -> bool {
+    for (OpId oi : m.region(reg).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::TargetAdd || op.kind == OpKind::CallKernel ||
+          op.kind == OpKind::CustomVjp)
+        return true;
+      for (int k = 0; k < op.n_regions; ++k)
+        if (self(self, op.region_id(k))) return true;
+    }
+    return false;
+  };
+  auto op_may_write_target = [&](OpId oi) -> bool {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::TargetAdd || op.kind == OpKind::CallKernel ||
+        op.kind == OpKind::CustomVjp)
+      return true;
+    for (int k = 0; k < op.n_regions; ++k)
+      if (region_may_write_target(region_may_write_target, op.region_id(k)))
+        return true;
+    return false;
+  };
+
+  int n_folded = 0;
+  // Only fold at top level of fn_body while target is provably still 0.0:
+  // folding into per-trip TargetAdd when target already holds a contribution
+  // can overflow where a local accumulator stays finite (e.g. target = 1e308
+  // plus a loop over [1e308, -1e308]).
+  {
+    const RegionId r = fn_body;
+    vector<OpId> ops = m.region(r).ops;
+    bool changed = false;
+    bool prior_target_write = false;
+    std::vector<uint8_t> drop(ops.size(), 0);
+    for (size_t i = 0; i < ops.size(); ++i) {
+      if (drop[i]) continue;
+      if (prior_target_write) break;
+      const Op prod = m.op(ops[i]);
+      if (prod.n_out != 1) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+      const ValueId prod_out = m.out(prod, 0);
+      if (I.users[prod_out.v].size() != 1) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+      const OpId ta_oi = I.users[prod_out.v][0].first;
+      const Op ta = m.op(ta_oi);
+      if (ta.kind != OpKind::TargetAdd || ta.n_in != 1 || ta.n_out != 0 ||
+          (ta.flags & ~(kEffect | kNoAdjoint))) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+      size_t ta_pos = ops.size();
+      bool pure_between = true;
+      for (size_t j = i + 1; j < ops.size(); ++j) {
+        if (ops[j] == ta_oi) {
+          ta_pos = j;
+          break;
+        }
+        if (m.op(ops[j]).kind != OpKind::Const) {
+          pure_between = false;
+          break;
+        }
+      }
+      if (ta_pos == ops.size() || !pure_between) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+
+      OpId loop_oi{};
+      bool via_if = false;
+      RegionId if_then{}, if_else{};
+      if (prod.kind == OpKind::For) {
+        loop_oi = ops[i];
+      } else if (prod.kind == OpKind::If && prod.n_regions == 2 &&
+                 prod.n_in == 1) {
+        via_if = true;
+        if_then = prod.region_id(0);
+        if_else = prod.region_id(1);
+        const Region& th = m.region(if_then);
+        const Region& el = m.region(if_else);
+        if (th.ops.empty() || el.ops.empty()) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
+        const Op th_y = m.op(th.ops.back());
+        const Op el_y = m.op(el.ops.back());
+        if (th_y.kind != OpKind::Yield || th_y.n_in != 1 ||
+            el_y.kind != OpKind::Yield || el_y.n_in != 1) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
+        if (!is_pos_zero(m.in(el_y, 0))) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
+        bool el_pure = true;
+        for (size_t k = 0; k + 1 < el.ops.size(); ++k)
+          if (m.op(el.ops[k]).kind != OpKind::Const) el_pure = false;
+        if (!el_pure) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
+        const ValueId th_v = m.in(th_y, 0);
+        const OpId th_def = I.def(th_v);
+        if (!th_def.valid() || I.op_region[th_def.v] != if_then ||
+            m.op(th_def).kind != OpKind::For || I.users[th_v.v].size() != 1) {
+          if (op_may_write_target(ops[i])) prior_target_write = true;
+          continue;
+        }
+        bool th_writes_target = false;
+        for (size_t k = 0; k + 1 < th.ops.size(); ++k) {
+          if (th.ops[k] == th_def) continue;
+          if (op_may_write_target(th.ops[k])) {
+            th_writes_target = true;
+            break;
+          }
+        }
+        if (th_writes_target) {
+          prior_target_write = true;
+          continue;
+        }
+        loop_oi = th_def;
+      } else {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+
+      const Op old_loop = m.op(loop_oi);
+      const RegionId old_body_r = old_loop.region_id(0);
+      OpId red_op{};
+      ValueId lane{};
+      if (!body_eligible(loop_oi, old_body_r, &red_op, &lane)) {
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+
+      // Snapshot sizes so we can roll back if plan_block_loop declines.
+      const size_t n_types = m.types.size(), n_ops = m.num_ops(),
+                   n_operands = m.operands.size(), n_pool = m.pool.size(),
+                   n_sites = m.sites.size(), n_regions = m.regions.size();
+      const auto rollback = [&] {
+        m.types.resize(n_types);
+        m.truncate_ops(n_ops);
+        m.operands.resize(n_operands);
+        m.pool.resize(n_pool);
+        m.sites.resize(n_sites);
+        m.regions.resize(n_regions);
+      };
+
+      const RegionId new_body_r{(uint32_t)m.regions.size()};
+      m.regions.emplace_back();
+      const Region& old_body = m.region(old_body_r);
+      m.region(new_body_r).args = {old_body.args[0]};
+      vector<OpId> new_body_ops;
+      new_body_ops.reserve(old_body.ops.size());
+      const OpId old_yield = old_body.ops.back();
+      for (OpId oi : old_body.ops) {
+        if (oi == red_op || oi == old_yield) continue;
+        new_body_ops.push_back(oi);
+      }
+      const uint8_t ta_flags = (uint8_t)(kEffect | (ta.flags & kNoAdjoint));
+      new_body_ops.push_back(
+          add_op(m, OpKind::TargetAdd, 0, {lane}, {}, 0, 0, ta_flags));
+      new_body_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+      m.region(new_body_r).ops = std::move(new_body_ops);
+
+      if (!block_simd_eligible(m, m.functions[fn_idx], new_body_r.v)) {
+        rollback();
+        if (op_may_write_target(ops[i])) prior_target_write = true;
+        continue;
+      }
+
+      const OpId new_for =
+          add_op(m, OpKind::For, 0, {m.in(old_loop, 0), m.in(old_loop, 1)}, {},
+                 0, old_loop.law, old_loop.flags);
+      m.set_op_region(new_for, new_body_r, 1);
+
+      if (!via_if) {
+        ops[i] = new_for;
+      } else {
+        const RegionId new_th{(uint32_t)m.regions.size()};
+        m.regions.emplace_back();
+        vector<OpId> new_th_ops;
+        for (OpId oi : m.region(if_then).ops) {
+          if (oi == loop_oi)
+            new_th_ops.push_back(new_for);
+          else if (oi == m.region(if_then).ops.back())
+            new_th_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+          else
+            new_th_ops.push_back(oi);
+        }
+        m.region(new_th).ops = std::move(new_th_ops);
+        const RegionId new_el{(uint32_t)m.regions.size()};
+        m.regions.emplace_back();
+        m.region(new_el).ops = {add_op(m, OpKind::Yield, 0, {}, {})};
+        const OpId new_if = add_op(m, OpKind::If, 0, {m.in(prod, 0)}, {}, 0,
+                                   prod.law, prod.flags);
+        m.set_op_region(new_if, new_th, 2);
+        ops[i] = new_if;
+      }
+      drop[ta_pos] = 1;
+      changed = true;
+      prior_target_write = true;
+      ++n_folded;
+    }
+    if (changed) {
+      vector<OpId> kept;
+      kept.reserve(ops.size());
+      for (size_t i = 0; i < ops.size(); ++i)
+        if (!drop[i]) kept.push_back(ops[i]);
+      m.region(r).ops = std::move(kept);
+    }
+  }
+  if (n_folded > 0) dead_code(m, fn_idx);
+  return n_folded;
+}
+
 }  // namespace
 namespace pass_detail {
 // Marks kForBlock on each For loop whose trips the interpreter may run in
@@ -3961,6 +4281,7 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
       pass_const_fold_and_licm(m, fn_idx, o, stats);
       pass_dce_and_cleanup(m, fn_idx, stats);
     }
+    fold_runtime_sum_to_target(m, fn_idx, block_loops);
   }
   mark_block_loops(m, fn_idx);
 }
