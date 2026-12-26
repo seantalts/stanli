@@ -43,8 +43,7 @@ ParForPartition parfor_partition(int64_t n, int64_t grain, int64_t max_chunks,
 }
 
 double parfor_sum(const double* partial, size_t count) {
-  return pairwise_sum(0, static_cast<int64_t>(count),
-                      [&](int64_t i) { return partial[i]; });
+  return pairwise_sum(partial, static_cast<int64_t>(count));
 }
 
 namespace {

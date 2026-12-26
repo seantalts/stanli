@@ -7,6 +7,7 @@
 #include <stanli/block_math.hpp>
 #include <stanli/jit_tier1.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/inv_logit.hpp>
@@ -32,6 +33,14 @@ double erfc_slope(double x) noexcept {
 double log1p_exp_slope(double x) noexcept {
   return std::fabs(x) <= 700.0 ? block_math::inv_logit_lane(x)
                                : stan::math::inv_logit(x);
+}
+
+double pairwise_sum(const double* x, int64_t n) {
+  return pairwise_sum(0, n, [x](int64_t i) { return x[i]; });
+}
+
+double pairwise_dot(const double* a, const double* b, int64_t n) {
+  return pairwise_sum(0, n, [a, b](int64_t i) { return a[i] * b[i]; });
 }
 
 namespace block_math {
