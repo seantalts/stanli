@@ -1060,6 +1060,450 @@ struct ClglmRows {
   return true;
 }
 
+// Class-major 64-row tiled fast path for categorical_logit_glm with general
+// cols >= 1 (1 <= cols <= 64), classes >= 2, and inactive X. Uses zero-heap
+// stack tiles for classes <= 16 and cols * classes <= 256 (ScratchMark arena
+// beyond that), 4-column-blocked unit-stride logits and beta-gradient dots,
+// vectorized exp_tab (NEON) / exp_span (other targets), and block log_normal.
+// Returns false to fall back to clglm_eval_rows on any non-finite value.
+[[gnu::noinline]] bool clglm_rows_tiled(KernelCtx& ctx, TailSink& s,
+                                        const int* __restrict y_data,
+                                        bool scalar_y, int64_t rows,
+                                        int64_t cols, int64_t classes,
+                                        unsigned active_mask) {
+  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const bool want_da = need_grad && (active_mask & 2u);
+  const bool want_db = need_grad && (active_mask & 4u);
+  const double* __restrict x = ctx.in[0].data;
+  const double* __restrict alpha = ctx.in[1].data;
+  const double* __restrict beta = ctx.in[2].data;
+  for (int64_t k = 0; k < classes; ++k)
+    if (__builtin_expect(!std::isfinite(alpha[k]), 0)) return false;
+  const int64_t bc = cols * classes;
+  for (int64_t i = 0; i < bc; ++i)
+    if (__builtin_expect(!std::isfinite(beta[i]), 0)) return false;
+
+  constexpr int64_t kTile = 64;
+  constexpr int64_t kStackC = 16;
+  constexpr int64_t kStackBC = 256;
+  alignas(64) double dk_stack[kStackC * kTile];
+  alignas(64) double ek_stack[kStackC * kTile];
+  alignas(64) double da_stack[kStackC];
+  alignas(64) double db_stack[kStackBC];
+  ScratchMark mark(ctx_scratch(ctx));
+  double* dk_all = (classes <= kStackC)
+                       ? dk_stack
+                       : mark.alloc<double>(static_cast<size_t>(classes) *
+                                            static_cast<size_t>(kTile));
+  double* ek_all = (classes <= kStackC)
+                       ? ek_stack
+                       : mark.alloc<double>(static_cast<size_t>(classes) *
+                                            static_cast<size_t>(kTile));
+  double* da = want_da
+                   ? ((classes <= kStackC)
+                          ? da_stack
+                          : mark.alloc<double>(static_cast<size_t>(classes)))
+                   : nullptr;
+  double* db =
+      want_db ? ((bc <= kStackBC) ? db_stack
+                                  : mark.alloc<double>(static_cast<size_t>(bc)))
+              : nullptr;
+  if (want_da) std::fill_n(da, classes, 0.0);
+  if (want_db) std::fill_n(db, bc, 0.0);
+
+  alignas(64) double mx[kTile];
+  alignas(64) double sum[kTile];
+  alignas(64) double inv_sum[kTile];
+  alignas(64) double p_buf[kTile];
+  alignas(64) double sel_d[kTile];
+  alignas(64) double row_lp[kTile];
+  int yc[kTile];
+
+  double logp_sum = 0.0;
+  double logp_err = 0.0;
+  const int c0 = scalar_y ? (y_data[0] - 1) : 0;
+
+  for (int64_t r0 = 0; r0 < rows; r0 += kTile) {
+    const int64_t m = std::min<int64_t>(rows - r0, kTile);
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float64x2_t zero_v = vdupq_n_f64(0.0);
+    const float64x2_t one_v = vdupq_n_f64(1.0);
+    uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+#endif
+    // Pass 1: class-major contiguous logits with 4-column blocking + row max.
+    for (int64_t k = 0; k < classes; ++k) {
+      double* __restrict dkk = dk_all + k * kTile;
+      const double* __restrict bk = beta + k * cols;
+      const double ak = alpha[k];
+      int64_t p = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+      if (p + 4 <= cols) {
+        const float64x2_t av = vdupq_n_f64(ak);
+        const float64x2_t b0 = vdupq_n_f64(bk[0]);
+        const float64x2_t b1 = vdupq_n_f64(bk[1]);
+        const float64x2_t b2 = vdupq_n_f64(bk[2]);
+        const float64x2_t b3 = vdupq_n_f64(bk[3]);
+        const double* __restrict x0 = x + 0 * rows + r0;
+        const double* __restrict x1 = x + 1 * rows + r0;
+        const double* __restrict x2 = x + 2 * rows + r0;
+        const double* __restrict x3 = x + 3 * rows + r0;
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2) {
+          float64x2_t l = vaddq_f64(av, vmulq_f64(vld1q_f64(x0 + j), b0));
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x1 + j), b1));
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x2 + j), b2));
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x3 + j), b3));
+          vst1q_f64(dkk + j, l);
+        }
+        for (; j < m; ++j)
+          dkk[j] = (((ak + x0[j] * bk[0]) + x1[j] * bk[1]) + x2[j] * bk[2]) +
+                   x3[j] * bk[3];
+        p = 4;
+      } else {
+        const float64x2_t av = vdupq_n_f64(ak);
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2) vst1q_f64(dkk + j, av);
+        for (; j < m; ++j) dkk[j] = ak;
+      }
+      for (; p + 4 <= cols; p += 4) {
+        const float64x2_t b0 = vdupq_n_f64(bk[p + 0]);
+        const float64x2_t b1 = vdupq_n_f64(bk[p + 1]);
+        const float64x2_t b2 = vdupq_n_f64(bk[p + 2]);
+        const float64x2_t b3 = vdupq_n_f64(bk[p + 3]);
+        const double* __restrict x0 = x + (p + 0) * rows + r0;
+        const double* __restrict x1 = x + (p + 1) * rows + r0;
+        const double* __restrict x2 = x + (p + 2) * rows + r0;
+        const double* __restrict x3 = x + (p + 3) * rows + r0;
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2) {
+          float64x2_t l = vld1q_f64(dkk + j);
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x0 + j), b0));
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x1 + j), b1));
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x2 + j), b2));
+          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x3 + j), b3));
+          vst1q_f64(dkk + j, l);
+        }
+        for (; j < m; ++j)
+          dkk[j] = (((dkk[j] + x0[j] * bk[p + 0]) + x1[j] * bk[p + 1]) +
+                    x2[j] * bk[p + 2]) +
+                   x3[j] * bk[p + 3];
+      }
+      for (; p < cols; ++p) {
+        const float64x2_t bp = vdupq_n_f64(bk[p]);
+        const double* __restrict xp = x + p * rows + r0;
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2)
+          vst1q_f64(dkk + j, vaddq_f64(vld1q_f64(dkk + j),
+                                       vmulq_f64(vld1q_f64(xp + j), bp)));
+        for (; j < m; ++j) dkk[j] += xp[j] * bk[p];
+      }
+      int64_t j = 0;
+      if (k == 0) {
+        for (; j + 2 <= m; j += 2) {
+          const float64x2_t l = vld1q_f64(dkk + j);
+          all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
+          vst1q_f64(mx + j, l);
+        }
+        for (; j < m; ++j) {
+          if (__builtin_expect(!std::isfinite(dkk[j]), 0)) return false;
+          mx[j] = dkk[j];
+        }
+      } else {
+        for (; j + 2 <= m; j += 2) {
+          const float64x2_t l = vld1q_f64(dkk + j);
+          all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
+          const float64x2_t mv = vld1q_f64(mx + j);
+          vst1q_f64(mx + j, vbslq_f64(vcgtq_f64(l, mv), l, mv));
+        }
+        for (; j < m; ++j) {
+          if (__builtin_expect(!std::isfinite(dkk[j]), 0)) return false;
+          if (dkk[j] > mx[j]) mx[j] = dkk[j];
+        }
+      }
+#else
+      if (p + 4 <= cols) {
+        const double* __restrict x0 = x + 0 * rows + r0;
+        const double* __restrict x1 = x + 1 * rows + r0;
+        const double* __restrict x2 = x + 2 * rows + r0;
+        const double* __restrict x3 = x + 3 * rows + r0;
+        const double b0 = bk[0], b1 = bk[1], b2 = bk[2], b3 = bk[3];
+        for (int64_t j = 0; j < m; ++j)
+          dkk[j] = (((ak + x0[j] * b0) + x1[j] * b1) + x2[j] * b2) + x3[j] * b3;
+        p = 4;
+      } else {
+        for (int64_t j = 0; j < m; ++j) dkk[j] = ak;
+      }
+      for (; p + 4 <= cols; p += 4) {
+        const double* __restrict x0 = x + (p + 0) * rows + r0;
+        const double* __restrict x1 = x + (p + 1) * rows + r0;
+        const double* __restrict x2 = x + (p + 2) * rows + r0;
+        const double* __restrict x3 = x + (p + 3) * rows + r0;
+        const double b0 = bk[p + 0], b1 = bk[p + 1], b2 = bk[p + 2],
+                     b3 = bk[p + 3];
+        for (int64_t j = 0; j < m; ++j)
+          dkk[j] =
+              (((dkk[j] + x0[j] * b0) + x1[j] * b1) + x2[j] * b2) + x3[j] * b3;
+      }
+      for (; p < cols; ++p) {
+        const double* __restrict xp = x + p * rows + r0;
+        const double bp = bk[p];
+        for (int64_t j = 0; j < m; ++j) dkk[j] += xp[j] * bp;
+      }
+      int bad = 0;
+      if (k == 0) {
+        for (int64_t j = 0; j < m; ++j) {
+          bad |= !std::isfinite(dkk[j]);
+          mx[j] = dkk[j];
+        }
+      } else {
+        for (int64_t j = 0; j < m; ++j) {
+          bad |= !std::isfinite(dkk[j]);
+          if (dkk[j] > mx[j]) mx[j] = dkk[j];
+        }
+      }
+      if (__builtin_expect(bad != 0, 0)) return false;
+#endif
+    }
+
+    // Pass 2: shift by row max, evaluate vectorized exp, accumulate sum.
+#if defined(__aarch64__) || defined(_M_ARM64)
+    for (int64_t k = 0; k < classes; ++k) {
+      double* __restrict dkk = dk_all + k * kTile;
+      double* __restrict ekk = ek_all + k * kTile;
+      int64_t j = 0;
+      if (k == 0) {
+        for (; j + 2 <= m; j += 2) {
+          const float64x2_t d =
+              vsubq_f64(vld1q_f64(dkk + j), vld1q_f64(mx + j));
+          const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
+          vst1q_f64(dkk + j, d);
+          vst1q_f64(ekk + j, e);
+          vst1q_f64(sum + j, e);
+        }
+        for (; j < m; ++j) {
+          const double d = dkk[j] - mx[j];
+          const double e = ir::lse_exp(d);
+          dkk[j] = d;
+          ekk[j] = e;
+          sum[j] = e;
+        }
+      } else {
+        for (; j + 2 <= m; j += 2) {
+          const float64x2_t d =
+              vsubq_f64(vld1q_f64(dkk + j), vld1q_f64(mx + j));
+          const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
+          vst1q_f64(dkk + j, d);
+          vst1q_f64(ekk + j, e);
+          vst1q_f64(sum + j, vaddq_f64(vld1q_f64(sum + j), e));
+        }
+        for (; j < m; ++j) {
+          const double d = dkk[j] - mx[j];
+          const double e = ir::lse_exp(d);
+          dkk[j] = d;
+          ekk[j] = e;
+          sum[j] += e;
+        }
+      }
+    }
+    if (__builtin_expect(
+            (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0))
+      return false;
+    {
+      int64_t j = 0;
+      for (; j + 2 <= m; j += 2)
+        vst1q_f64(inv_sum + j, vdivq_f64(one_v, vld1q_f64(sum + j)));
+      for (; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
+    }
+#else
+    for (int64_t k = 0; k < classes; ++k) {
+      double* __restrict dkk = dk_all + k * kTile;
+      double* __restrict ekk = ek_all + k * kTile;
+      for (int64_t j = 0; j < m; ++j) dkk[j] -= mx[j];
+      block_math::exp_span(dkk, ekk, m);
+      if (k == 0)
+        for (int64_t j = 0; j < m; ++j) sum[j] = ekk[j];
+      else
+        for (int64_t j = 0; j < m; ++j) sum[j] += ekk[j];
+    }
+    for (int64_t j = 0; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
+#endif
+
+    // Gather selected class indices and shifted logits once per tile.
+    if (scalar_y) {
+      const double* __restrict dkc = dk_all + static_cast<int64_t>(c0) * kTile;
+      for (int64_t j = 0; j < m; ++j) sel_d[j] = dkc[j];
+    } else {
+      for (int64_t j = 0; j < m; ++j) {
+        const int cj = y_data[r0 + j] - 1;
+        yc[j] = cj;
+        sel_d[j] = dk_all[static_cast<int64_t>(cj) * kTile + j];
+      }
+    }
+
+    // Pass 3: gradients for alpha and beta with 4-column-blocked unit-stride
+    // dot products against p_buf[0..m).
+    if (want_da || want_db) {
+      for (int64_t k = 0; k < classes; ++k) {
+        const double* __restrict ekk = ek_all + k * kTile;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        float64x2_t dakv = zero_v;
+        double dak = 0.0;
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2) {
+          const float64x2_t pv =
+              vmulq_f64(vld1q_f64(ekk + j), vld1q_f64(inv_sum + j));
+          vst1q_f64(p_buf + j, pv);
+          if (want_da) dakv = vsubq_f64(dakv, pv);
+        }
+        for (; j < m; ++j) {
+          const double pv = ekk[j] * inv_sum[j];
+          p_buf[j] = pv;
+          if (want_da) dak -= pv;
+        }
+        if (want_da) da[k] += dak + vaddvq_f64(dakv);
+        if (want_db) {
+          double* __restrict dbk = db + k * cols;
+          int64_t p = 0;
+          for (; p + 4 <= cols; p += 4) {
+            const double* __restrict x0 = x + (p + 0) * rows + r0;
+            const double* __restrict x1 = x + (p + 1) * rows + r0;
+            const double* __restrict x2 = x + (p + 2) * rows + r0;
+            const double* __restrict x3 = x + (p + 3) * rows + r0;
+            float64x2_t d0 = zero_v, d1 = zero_v, d2 = zero_v, d3 = zero_v;
+            int64_t jj = 0;
+            for (; jj + 2 <= m; jj += 2) {
+              const float64x2_t pv = vld1q_f64(p_buf + jj);
+              d0 = vaddq_f64(d0, vmulq_f64(vld1q_f64(x0 + jj), pv));
+              d1 = vaddq_f64(d1, vmulq_f64(vld1q_f64(x1 + jj), pv));
+              d2 = vaddq_f64(d2, vmulq_f64(vld1q_f64(x2 + jj), pv));
+              d3 = vaddq_f64(d3, vmulq_f64(vld1q_f64(x3 + jj), pv));
+            }
+            double s0 = vaddvq_f64(d0), s1 = vaddvq_f64(d1),
+                   s2 = vaddvq_f64(d2), s3 = vaddvq_f64(d3);
+            for (; jj < m; ++jj) {
+              const double pv = p_buf[jj];
+              s0 += x0[jj] * pv;
+              s1 += x1[jj] * pv;
+              s2 += x2[jj] * pv;
+              s3 += x3[jj] * pv;
+            }
+            dbk[p + 0] -= s0;
+            dbk[p + 1] -= s1;
+            dbk[p + 2] -= s2;
+            dbk[p + 3] -= s3;
+          }
+          for (; p < cols; ++p) {
+            const double* __restrict xp = x + p * rows + r0;
+            float64x2_t dv = zero_v;
+            int64_t jj = 0;
+            for (; jj + 2 <= m; jj += 2)
+              dv = vaddq_f64(
+                  dv, vmulq_f64(vld1q_f64(xp + jj), vld1q_f64(p_buf + jj)));
+            double sv = vaddvq_f64(dv);
+            for (; jj < m; ++jj) sv += xp[jj] * p_buf[jj];
+            dbk[p] -= sv;
+          }
+        }
+#else
+        double dak = 0.0;
+        for (int64_t j = 0; j < m; ++j) {
+          const double pv = ekk[j] * inv_sum[j];
+          p_buf[j] = pv;
+          if (want_da) dak -= pv;
+        }
+        if (want_da) da[k] += dak;
+        if (want_db) {
+          double* __restrict dbk = db + k * cols;
+          int64_t p = 0;
+          for (; p + 4 <= cols; p += 4) {
+            const double* __restrict x0 = x + (p + 0) * rows + r0;
+            const double* __restrict x1 = x + (p + 1) * rows + r0;
+            const double* __restrict x2 = x + (p + 2) * rows + r0;
+            const double* __restrict x3 = x + (p + 3) * rows + r0;
+            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+            for (int64_t jj = 0; jj < m; ++jj) {
+              const double pv = p_buf[jj];
+              s0 += x0[jj] * pv;
+              s1 += x1[jj] * pv;
+              s2 += x2[jj] * pv;
+              s3 += x3[jj] * pv;
+            }
+            dbk[p + 0] -= s0;
+            dbk[p + 1] -= s1;
+            dbk[p + 2] -= s2;
+            dbk[p + 3] -= s3;
+          }
+          for (; p < cols; ++p) {
+            const double* __restrict xp = x + p * rows + r0;
+            double sv = 0.0;
+            for (int64_t jj = 0; jj < m; ++jj) sv += xp[jj] * p_buf[jj];
+            dbk[p] -= sv;
+          }
+        }
+#endif
+      }
+    }
+
+    // Pass 4: row log probabilities and observed-class gradient increments.
+    int lp_bad = 0;
+    for (int64_t i = 0; i < m; ++i) {
+      const double lpj = block_math::log_normal(inv_sum[i]) + sel_d[i];
+      lp_bad |= !std::isfinite(lpj);
+      row_lp[i] = lpj;
+    }
+    if (__builtin_expect(lp_bad != 0, 0)) return false;
+    const double tile_lp = pairwise_sum(row_lp, m);
+    if (rows <= kTile)
+      logp_sum = tile_lp;
+    else
+      two_sum_finite_into(logp_sum, tile_lp, logp_err);
+    if (want_da) {
+      if (scalar_y)
+        da[c0] += static_cast<double>(m);
+      else
+        for (int64_t i = 0; i < m; ++i) da[yc[i]] += 1.0;
+    }
+    if (want_db) {
+      if (scalar_y) {
+        double* __restrict dbc = db + static_cast<int64_t>(c0) * cols;
+        for (int64_t p = 0; p < cols; ++p) {
+          const double* __restrict xp = x + p * rows + r0;
+          double sx = 0.0;
+          for (int64_t i = 0; i < m; ++i) sx += xp[i];
+          dbc[p] += sx;
+        }
+      } else {
+        for (int64_t p = 0; p < cols; ++p) {
+          const double* __restrict xp = x + p * rows + r0;
+          for (int64_t i = 0; i < m; ++i)
+            db[static_cast<int64_t>(yc[i]) * cols + p] += xp[i];
+        }
+      }
+    }
+  }
+
+  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
+                          ? logp_sum
+                          : (logp_sum + logp_err);
+  if (__builtin_expect(!std::isfinite(logp), 0)) return false;
+  if (want_da) {
+    for (int64_t k = 0; k < classes; ++k)
+      if (__builtin_expect(!std::isfinite(da[k]), 0)) return false;
+  }
+  if (want_db) {
+    for (int64_t i = 0; i < bc; ++i)
+      if (__builtin_expect(!std::isfinite(db[i]), 0)) return false;
+  }
+  if (want_da) std::copy_n(da, classes, s.buf[1]);
+  if (want_db) std::copy_n(db, bc, s.buf[2]);
+  if (need_grad) {
+    s.deposited = true;
+    *s.connected = 1.0;
+  }
+  s.value = logp;
+  return true;
+}
+
 [[gnu::noinline]] bool clglm_rows_small_k(KernelCtx& ctx, TailSink& s,
                                           const int* y_data, bool scalar_y,
                                           int64_t rows, int64_t classes,
@@ -1098,6 +1542,10 @@ void clglm_rows_compensated(KernelCtx& ctx, TailSink& s, const int* y_data,
   clglm_check_outcomes(y_data, scalar_y, rows, classes);
   if (cols == 1 && classes >= 2 && classes <= 8 &&
       clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, classes, active_mask))
+    return;
+  if (cols >= 1 && cols <= 64 && classes >= 2 && (active_mask & 1u) == 0 &&
+      clglm_rows_tiled(ctx, s, y_data, scalar_y, rows, cols, classes,
+                       active_mask))
     return;
   ScratchMark scratch(ctx_scratch(ctx));
   double* row_lp = scratch.alloc<double>(static_cast<size_t>(rows));

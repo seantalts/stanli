@@ -1396,6 +1396,108 @@ static void test_categorical_glm_alternating_shapes() {
   }
 }
 
+void test_categorical_glm_tiled_inactive_x() {
+  using namespace stanli;
+  using stan::math::var;
+  struct Case {
+    int rows, cols, cats;
+    bool scalar_y;
+    const char* name;
+  };
+  const Case cases[] = {
+      {67, 2, 4, false, "tiled_k2_c4_odd"},
+      {129, 4, 4, false, "tiled_k4_c4_multi"},
+      {65, 16, 4, false, "tiled_k16_c4_vec"},
+      {65, 4, 10, false, "tiled_k4_c10_vec"},
+      {65, 17, 17, false, "tiled_k17_c17_arena"},
+      {65, 1, 10, true, "tiled_k1_c10_scalar_y"},
+      {67, 5, 4, true, "tiled_k5_c4_scalar_y"},
+  };
+  const uint8_t variant = DensityMode{0x06u, false, true}.byte();
+  for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+    const Case& tc = cases[ci];
+    std::vector<double> X((size_t)(tc.rows * tc.cols));
+    std::vector<double> alpha((size_t)tc.cats);
+    std::vector<double> beta((size_t)(tc.cols * tc.cats));
+    std::vector<int> idata;
+    if (tc.scalar_y) {
+      idata.push_back(1 + (static_cast<int>(ci) % tc.cats));
+    } else {
+      for (int r = 0; r < tc.rows; ++r)
+        idata.push_back(1 + ((r * 3 + static_cast<int>(ci)) % tc.cats));
+    }
+    for (int c = 0; c < tc.cols; ++c)
+      for (int r = 0; r < tc.rows; ++r)
+        X[(size_t)(c * tc.rows + r)] =
+            (((r * 13 + c * 7 + static_cast<int>(ci) * 5) % 29) - 14) / 16.0;
+    for (int k = 0; k < tc.cats; ++k) alpha[(size_t)k] = (k - 2) * 0.15;
+    for (size_t i = 0; i < beta.size(); ++i)
+      beta[i] = (((int)i * 5 + static_cast<int>(ci)) % 17 - 8) / 14.0;
+    append_glm_layout(idata, tc.rows, tc.cols,
+                      tc.scalar_y ? kGlmScalarFirstOutcome : 0);
+
+    const auto got =
+        testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta},
+                             {false, true, true}, idata, variant);
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::MatrixXd Xd(tc.rows, tc.cols);
+    for (int c = 0; c < tc.cols; ++c)
+      for (int r = 0; r < tc.rows; ++r) Xd(r, c) = X[(size_t)(c * tc.rows + r)];
+    Eigen::Matrix<var, -1, 1> av(tc.cats);
+    for (int k = 0; k < tc.cats; ++k) av(k) = alpha[(size_t)k];
+    Eigen::Matrix<var, -1, -1> bv(tc.cols, tc.cats);
+    for (int k = 0; k < tc.cats; ++k)
+      for (int c = 0; c < tc.cols; ++c)
+        bv(c, k) = beta[(size_t)(k * tc.cols + c)];
+    var ref =
+        tc.scalar_y
+            ? stan::math::categorical_logit_glm_lpmf<true>(idata[0], Xd, av, bv)
+            : stan::math::categorical_logit_glm_lpmf<true>(
+                  std::vector<int>(idata.begin(), idata.begin() + tc.rows), Xd,
+                  av, bv);
+    stan::math::grad(ref.vi_);
+
+    const std::string tag(tc.name);
+    expect_ulp(tag + " lp", got.value, ref.val(), 64);
+    for (int k = 0; k < tc.cats; ++k)
+      expect_true(tag + " da",
+                  std::fabs(got.grad[(size_t)k] - av(k).adj()) <= 1e-11);
+    for (int k = 0; k < tc.cats; ++k)
+      for (int c = 0; c < tc.cols; ++c)
+        expect_true(
+            tag + " db",
+            std::fabs(got.grad[(size_t)tc.cats + (size_t)(k * tc.cols + c)] -
+                      bv(c, k).adj()) <= 1e-11);
+  }
+  // Non-finite X / alpha / beta must fall back and throw as Stan Math does.
+  for (int bad = 0; bad < 3; ++bad) {
+    const int rows = 40, cols = 4, cats = 4;
+    std::vector<double> X((size_t)(rows * cols), 0.1);
+    std::vector<double> alpha((size_t)cats, 0.0);
+    std::vector<double> beta((size_t)(cols * cats), 0.1);
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    if (bad == 0)
+      X[17] = qnan;
+    else if (bad == 1)
+      alpha[2] = qnan;
+    else
+      beta[5] = qnan;
+    std::vector<int> idata;
+    for (int r = 0; r < rows; ++r) idata.push_back(1 + (r % cats));
+    append_glm_layout(idata, rows, cols, 0);
+    bool threw = false;
+    try {
+      (void)testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF,
+                                 {X, alpha, beta}, {false, true, true}, idata,
+                                 variant);
+    } catch (...) {
+      threw = true;
+    }
+    expect_true("tiled_nonfinite_throws_" + std::to_string(bad), threw);
+  }
+}
+
 static void reference(const double* q, double* lp_out, double* grad_out) {
   using stan::math::var;
   using stanli::testmodels::LogisticGlm;
@@ -1870,6 +1972,7 @@ int main() {
   test_categorical_glm_common_shift();
   test_categorical_glm_weight_overflow();
   test_categorical_glm_alternating_shapes();
+  test_categorical_glm_tiled_inactive_x();
   test_ordered_logistic_glm_data_x_edges();
   test_ordered_logistic_glm_close_cutpoints();
   test_ordered_logistic_glm_many_cutpoints();

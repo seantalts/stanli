@@ -888,8 +888,8 @@ const std::vector<FunctionSpec>& function_specs() {
     density("bernoulli_logit_glm_lpmf", {OP_BERNOULLI_LOGIT_GLM_LPMF, 4, 1,
                                          true, DensityShape::Plain, -1, true});
     density("categorical_logit_glm_lpmf",
-            {OP_CATEGORICAL_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain,
-             0x7, true});
+            {OP_CATEGORICAL_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1,
+             true});
     density("ordered_logistic_glm_lpmf",
             {OP_ORDERED_LOGISTIC_GLM_LPMF, 4, 1, true, DensityShape::Plain, 0x7,
              true});
