@@ -4791,6 +4791,10 @@ int unroll_inner_loops(Module& m, uint32_t fn_idx,
 // ---------------------------------------------------------------------------
 // Dot products of runs
 
+namespace {
+int localize_dead_col_carried(Module& m, uint32_t fn_idx);
+}  // namespace
+
 int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
@@ -4983,6 +4987,411 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
   if (stats) stats->dots_fused += fused;
   return fused;
 }
+
+namespace {
+#if defined(__clang__)
+#define LC_COLD_SIZE __attribute__((minsize))
+#define LC_NOINLINE_SIZE __attribute__((noinline, minsize))
+#else
+#define LC_COLD_SIZE
+#define LC_NOINLINE_SIZE [[gnu::noinline]]
+#endif
+
+struct ColCtx {
+  const Module* m;
+  const FnInfo* I;
+  ValueId iv;
+  int64_t for_lo, for_hi, N;
+  int64_t R = 0;
+  uint8_t base_mode = 0;  // 0=unset, 1=iv (0-based), 2=iv-1 (1-based)
+};
+
+// Keep small IR queries out-of-line so pass code size stays compact.
+LC_NOINLINE_SIZE int64_t lc_len(const Module& m, ValueId v) {
+  const Type& t = m.type(v);
+  int64_t n = 1;
+  for (uint8_t i = 0; i < t.rank; ++i) n *= t.dims[i];
+  return n;
+}
+
+LC_NOINLINE_SIZE bool lc_def_op(const Module& m, const FnInfo& I, ValueId v,
+                                Op* out) {
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  *out = m.op(d);
+  return true;
+}
+
+LC_NOINLINE_SIZE bool lc_def_bin(const Module& m, const FnInfo& I, ValueId v,
+                                 BinaryOp bop, Op* out) {
+  return lc_def_op(m, I, v, out) && out->kind == OpKind::Binary &&
+         (BinaryOp)out->sub == bop && out->n_in == 2;
+}
+
+LC_NOINLINE_SIZE ValueId lc_unwrap_copy(const Module& m, const FnInfo& I,
+                                        ValueId v) {
+  Op op;
+  for (int i = 0; i < 8 && lc_def_op(m, I, v, &op); ++i) {
+    if (op.kind != OpKind::Copy || op.n_in != 1) break;
+    v = m.in(op, 0);
+  }
+  return v;
+}
+
+LC_NOINLINE_SIZE bool lc_exact_int(const Module& m, const FnInfo& I, ValueId v,
+                                   int64_t* out) {
+  const double* c = const_data(m, I, lc_unwrap_copy(m, I, v));
+  if (!c) return false;
+  const double d = c[0];
+  if (!std::isfinite(d) || std::floor(d) != d || std::fabs(d) > 1e9)
+    return false;
+  *out = (int64_t)d;
+  return true;
+}
+
+LC_NOINLINE_SIZE bool lc_is_sub_one(const Module& m, const FnInfo& I, ValueId v,
+                                    ValueId* lhs) {
+  Op op;
+  int64_t one = 0;
+  if (!lc_def_bin(m, I, v, BinaryOp::ISub, &op) ||
+      !lc_exact_int(m, I, m.in(op, 1), &one) || one != 1)
+    return false;
+  *lhs = lc_unwrap_copy(m, I, m.in(op, 0));
+  return true;
+}
+
+LC_COLD_SIZE bool lc_match_col_off(ColCtx& c, ValueId v) {
+  Op op;
+  if (!lc_def_bin(*c.m, *c.I, lc_unwrap_copy(*c.m, *c.I, v), BinaryOp::IMul,
+                  &op))
+    return false;
+  for (int side = 0; side < 2; ++side) {
+    int64_t R = 0;
+    if (!lc_exact_int(*c.m, *c.I, c.m->in(op, 1 - side), &R) || R <= 0 ||
+        R >= c.N || (c.N % R) != 0 || (c.R > 0 && R != c.R))
+      continue;
+    const int64_t max_c = c.N / R;
+    const ValueId bv = lc_unwrap_copy(*c.m, *c.I, c.m->in(op, side));
+    ValueId lhs;
+    Op lop;
+    uint8_t bm = 0;
+    if (bv == c.iv) {
+      if (c.for_lo >= 0 && c.for_hi < max_c) bm = 1;
+    } else if (lc_is_sub_one(*c.m, *c.I, bv, &lhs)) {
+      if (lhs == c.iv) {
+        if (c.for_lo >= 1 && c.for_hi <= max_c) bm = 2;
+      } else if (lc_def_op(*c.m, *c.I, lhs, &lop) &&
+                 lop.kind == OpKind::CheckIndex && lop.n_in == 1 &&
+                 lc_unwrap_copy(*c.m, *c.I, c.m->in(lop, 0)) == c.iv &&
+                 (int64_t)lop.aux >= 1 && (int64_t)lop.aux <= max_c) {
+        bm = 2;
+      }
+    }
+    if (!bm || (c.base_mode && bm != c.base_mode)) continue;
+    c.R = R;
+    c.base_mode = bm;
+    return true;
+  }
+  return false;
+}
+
+LC_COLD_SIZE bool lc_row_range(const Module& m, const FnInfo& I, ValueId v,
+                               int64_t R, int64_t* lo, int64_t* hi, int depth) {
+  v = lc_unwrap_copy(m, I, v);
+  if (depth > 8 || m.type(v).elem != Elem::I32 || lc_len(m, v) != 1)
+    return false;
+  int64_t k = 0;
+  if (lc_exact_int(m, I, v, &k)) {
+    *lo = *hi = k;
+    return true;
+  }
+  ValueId lhs;
+  Op op;
+  if (lc_is_sub_one(m, I, v, &lhs) && lc_def_op(m, I, lhs, &op) &&
+      op.kind == OpKind::CheckIndex && (int64_t)op.aux >= 1 &&
+      (int64_t)op.aux <= R) {
+    *lo = 0;
+    *hi = (int64_t)op.aux - 1;
+    return true;
+  }
+  if (!lc_def_op(m, I, v, &op) || op.kind != OpKind::Binary || op.n_in != 2)
+    return false;
+  const BinaryOp bop = (BinaryOp)op.sub;
+  if (bop != BinaryOp::IAdd && bop != BinaryOp::ISub) return false;
+  int64_t la = 0, ha = 0, lb = 0, hb = 0;
+  if (!lc_row_range(m, I, m.in(op, 0), R, &la, &ha, depth + 1) ||
+      !lc_row_range(m, I, m.in(op, 1), R, &lb, &hb, depth + 1))
+    return false;
+  *lo = bop == BinaryOp::IAdd ? la + lb : la - hb;
+  *hi = bop == BinaryOp::IAdd ? ha + hb : ha - lb;
+  return *lo > -(1LL << 29) && *lo < (1LL << 29) && *hi > -(1LL << 29) &&
+         *hi < (1LL << 29);
+}
+
+LC_COLD_SIZE bool lc_match_col_idx(ColCtx& c, ValueId idx, int64_t width,
+                                   ValueId* out_r, bool* need_zero) {
+  idx = lc_unwrap_copy(*c.m, *c.I, idx);
+  if (c.m->type(idx).elem != Elem::I32 || lc_len(*c.m, idx) != 1 || width < 1)
+    return false;
+  ColCtx trial = c;
+  if (lc_match_col_off(trial, idx) && width <= trial.R) {
+    c = trial;
+    *out_r = ValueId{};
+    *need_zero = true;
+    return true;
+  }
+  Op op;
+  if (!lc_def_bin(*c.m, *c.I, idx, BinaryOp::IAdd, &op)) return false;
+  for (int side = 0; side < 2; ++side) {
+    trial = c;
+    if (!lc_match_col_off(trial, c.m->in(op, side))) continue;
+    int64_t lo = 0, hi = 0;
+    const ValueId rv = c.m->in(op, 1 - side);
+    if (lc_row_range(*c.m, *c.I, rv, trial.R, &lo, &hi, 0) && lo >= 0 &&
+        hi + width <= trial.R) {
+      c = trial;
+      *out_r = rv;
+      *need_zero = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+LC_NOINLINE_SIZE std::pair<OpId, ValueId> lc_emit_fill(Module& m, int64_t R,
+                                                       double fill) {
+  std::vector<double> vals((size_t)R, fill);
+  return lp_new_const(m, Type::vec((int32_t)R), vals.data());
+}
+
+LC_COLD_SIZE bool lc_is_uniform_const(const Module& m, const FnInfo& I,
+                                      ValueId init_v, int64_t N, uint64_t* fb,
+                                      double* fill) {
+  const double* p = const_data(m, I, init_v);
+  if (!p) return false;
+  std::memcpy(fb, p, sizeof(double));
+  for (int64_t i = 1; i < N; ++i) {
+    uint64_t bi = 0;
+    std::memcpy(&bi, p + i, sizeof(double));
+    if (bi != *fb) return false;
+  }
+  *fill = p[0];
+  return true;
+}
+
+struct LcWork {
+  std::vector<int> fn_uses, seen;
+  std::vector<ValueId> chain;
+  std::vector<uint32_t> edits;  // triples: op.v, r.v, idx|(val+1)<<4|nz<<8
+  std::vector<OpId> pre_ops;
+};
+
+LC_NOINLINE_SIZE bool lc_check_body_op(Module& m, ColCtx& ctx, OpId uoi,
+                                       int slot, ValueId arg_v, LcWork& wb) {
+  const Op uop = m.op(uoi);
+  if (uop.kind == OpKind::Yield) {
+    for (int q = 0; q < uop.n_in; ++q) {
+      const ValueId uv = m.in(uop, q);
+      if (wb.seen[uv.v] >= 0) {
+        if (q != slot) return false;
+        wb.seen[uv.v]++;
+      }
+    }
+    return true;
+  }
+  int hits = 0, bp = -1, ip = -1;
+  for (int q = 0; q < uop.n_in; ++q) hits += (wb.seen[m.in(uop, q).v] >= 0);
+  if (!hits) return true;
+  if (hits != 1) return false;
+  int64_t w = 0;
+  if (uop.kind == OpKind::DotRun && uop.n_in == 4 && uop.n_out == 1) {
+    bp = wb.seen[m.in(uop, 0).v] >= 0 ? 0
+                                      : (wb.seen[m.in(uop, 2).v] >= 0 ? 2 : -1);
+    ip = bp + 1;
+    w = (int64_t)uop.aux;
+  } else if (wb.seen[m.in(uop, 0).v] >= 0 && uop.n_out == 1) {
+    bp = 0;
+    ip = 1;
+    if (uop.kind == OpKind::Extract && uop.n_in == 2)
+      w = 1;
+    else if (uop.kind == OpKind::Gather && uop.n_in == 2 &&
+             ((uop.law & kGatherRun) ||
+              (uop.law == 0 && lc_len(m, m.out(uop, 0)) == 1 &&
+               m.type(m.in(uop, 1)).elem == Elem::I32)))
+      w = lc_len(m, m.out(uop, 0));
+    else if (uop.kind == OpKind::Insert && uop.n_in == 3 &&
+             !(uop.law & (kInsertSaveOld | kInsertSkipBase)))
+      w = (uop.law & kInsertRun) ? lc_len(m, m.in(uop, 2)) : 1;
+  }
+  if (bp < 0 || w < 1) return false;
+  ValueId rv;
+  bool nz = false;
+  if (!lc_match_col_idx(ctx, m.in(uop, ip), w, &rv, &nz)) return false;
+  const ValueId bv = m.in(uop, bp);
+  wb.seen[bv.v]++;
+  if (uop.kind == OpKind::Insert) {
+    const ValueId out = m.out(uop, 0);
+    if (wb.seen[out.v] < 0) {
+      wb.seen[out.v] = 0;
+      wb.chain.push_back(out);
+    }
+  }
+  const uint32_t vp = bv == arg_v ? (uint32_t)(bp + 1) : 0u;
+  wb.edits.push_back(uoi.v);
+  wb.edits.push_back(rv.v);
+  wb.edits.push_back((uint32_t)ip | (vp << 4) | (nz ? 256u : 0u));
+  return true;
+}
+
+// When a For loop carries a uniform constant flat vector of length N = R * C
+// whose result is dead outside the loop, and every access inside the loop body
+// targets column col(iv) * R + r with 0 <= r and r + width <= R (where col(iv)
+// is consistently iv or iv - 1), localize it to a loop-local constant vector[R]
+// and drop the carried slot.
+LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
+  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
+  const FnInfo I = analyze(m, fn_idx);
+
+  int localized = 0;
+  LcWork wb;
+
+  for (OpId foi : I.ops) {
+    const Op fo = m.op(foi);
+    if (fo.kind != OpKind::For || (fo.law & (kForReverse | kLoopPushTrip)) ||
+        fo.n_regions != 1 || fo.n_out < 1 || fo.n_in != fo.n_out + 2)
+      continue;
+    const RegionId body_r = fo.region_id(0);
+    const int n_out = fo.n_out;
+    if ((int)m.region(body_r).args.size() != n_out + 1 ||
+        m.region(body_r).ops.empty())
+      continue;
+    const OpId yield_oi = m.region(body_r).ops.back();
+    const Op yop = m.op(yield_oi);
+    if (yop.kind != OpKind::Yield || yop.n_in != n_out) continue;
+    const ValueId iv = m.region(body_r).args[0];
+    int64_t for_lo = 0, for_hi = -1;
+    if (!for_bounds(m, I, fo, &for_lo, &for_hi) || for_hi < for_lo) continue;
+
+    if (wb.fn_uses.empty()) {
+      wb.fn_uses.assign(m.types.size(), 0);
+      for (OpId uoi : I.ops) {
+        const Op uop = m.op(uoi);
+        for (int q = 0; q < uop.n_in; ++q) {
+          const uint32_t vv = m.in(uop, q).v;
+          if (vv < wb.fn_uses.size()) wb.fn_uses[vv]++;
+        }
+      }
+      wb.seen.assign(m.types.size(), -1);
+    }
+
+    wb.pre_ops.clear();
+    ValueId zero_i32{}, last_fv{};
+    int64_t last_R = -1;
+    uint64_t last_fb = 0;
+    bool any_drop = false;
+
+    for (int k = 0; k < n_out; ++k) {
+      const Op fo_k = m.op(foi);
+      const ValueId out_v = m.out(fo_k, k);
+      if (wb.fn_uses[out_v.v] != 0) continue;
+      const ValueId init_v = m.in(fo_k, k + 2);
+      const Type& it = m.type(init_v);
+      if (it.elem != Elem::F64 || it.rank != 1) continue;
+      const int64_t N = lc_len(m, init_v);
+      uint64_t fb = 0;
+      double fill = 0.0;
+      if (N < 2 || !lc_is_uniform_const(m, I, init_v, N, &fb, &fill)) continue;
+
+      const ValueId arg_v = m.region(body_r).args[(size_t)k + 1];
+      wb.chain.assign(1, arg_v);
+      wb.seen[arg_v.v] = 0;
+      ColCtx ctx{&m, &I, iv, for_lo, for_hi, N};
+      wb.edits.clear();
+      bool ok = true;
+      for (OpId uoi : m.region(body_r).ops) {
+        if (!lc_check_body_op(m, ctx, uoi, k, arg_v, wb)) {
+          ok = false;
+          break;
+        }
+      }
+      ok = ok && ctx.R > 0 && ctx.R < N && (N % ctx.R) == 0;
+      for (ValueId cv : wb.chain) {
+        if (ok && wb.seen[cv.v] != wb.fn_uses[cv.v]) ok = false;
+        wb.seen[cv.v] = -1;
+      }
+      if (!ok) continue;
+
+      if (!last_fv.valid() || last_R != ctx.R || last_fb != fb) {
+        const auto c = lc_emit_fill(m, ctx.R, fill);
+        wb.pre_ops.push_back(c.first);
+        last_fv = c.second;
+        last_R = ctx.R;
+        last_fb = fb;
+        wb.seen.resize(m.types.size(), -1);
+        wb.fn_uses.resize(m.types.size(), 0);
+      }
+      const Type rt = Type::vec((int32_t)ctx.R);
+      for (ValueId cv : wb.chain) m.types[cv.v] = rt;
+      for (size_t i = 0; i < wb.edits.size(); i += 3) {
+        const Op uop = m.op(OpId{wb.edits[i]});
+        const uint32_t meta = wb.edits[i + 2];
+        const uint32_t vp = (meta >> 4) & 0xfu;
+        if (vp) m.operands[uop.first_in + vp - 1] = last_fv;
+        ValueId idx_v{wb.edits[i + 1]};
+        if (meta & 256u) {
+          if (!zero_i32.valid()) {
+            const double z = 0.0;
+            const auto c = lp_new_const(m, Type::scalar(Elem::I32), &z);
+            wb.pre_ops.push_back(c.first);
+            zero_i32 = c.second;
+            wb.seen.resize(m.types.size(), -1);
+            wb.fn_uses.resize(m.types.size(), 0);
+          }
+          idx_v = zero_i32;
+        }
+        m.operands[uop.first_in + (meta & 0xfu)] = idx_v;
+      }
+      wb.seen[out_v.v] = -2;
+      any_drop = true;
+      ++localized;
+    }
+    if (!any_drop) continue;
+
+    // Compact carried slots in place.
+    const Op fc = m.op(foi);
+    const Op yc = m.op(yield_oi);
+    auto& bargs = m.region(body_r).args;
+    int w = 0;
+    for (int k = 0; k < n_out; ++k) {
+      const ValueId ov = m.operands[fc.first_out + k];
+      if (wb.seen[ov.v] == -2) {
+        wb.seen[ov.v] = -1;
+        continue;
+      }
+      m.operands[fc.first_in + 2 + w] = m.operands[fc.first_in + 2 + k];
+      m.operands[fc.first_out + w] = ov;
+      bargs[(size_t)w + 1] = bargs[(size_t)k + 1];
+      m.operands[yc.first_in + w] = m.operands[yc.first_in + k];
+      ++w;
+    }
+    m.set_op_inputs(foi, fc.first_in, (uint16_t)(w + 2));
+    m.set_op_outputs(foi, fc.first_out, (uint16_t)w);
+    bargs.resize((size_t)w + 1);
+    m.set_op_inputs(yield_oi, yc.first_in, (uint16_t)w);
+
+    auto& pops = m.region(I.op_region[foi.v]).ops;
+    const size_t n_old = pops.size(), n_pre = wb.pre_ops.size();
+    for (size_t i = 0; i < n_old; ++i) {
+      if (pops[i] != foi) continue;
+      pops.resize(n_old + n_pre);
+      for (size_t j = n_old; j-- > i;) pops[j + n_pre] = pops[j];
+      for (size_t j = 0; j < n_pre; ++j) pops[i + j] = wb.pre_ops[j];
+      break;
+    }
+  }
+  return localized;
+}
+}  // namespace
 namespace {
 // ---------------------------------------------------------------------------
 // Loop unswitching
@@ -6665,6 +7074,7 @@ int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
   if (modes & kFuseProducerLoops) total += fuse_producer_loops_impl(m, fn_idx);
   if (modes & kFuseElementwise)
     total += fuse_elementwise_into_loops_impl(m, fn_idx, stats);
+  if (modes == kFuseAll) total += localize_dead_col_carried(m, fn_idx);
   if (total > 0) {
     if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn_idx, opt);
     if (opt.cse) pass_cse(m, fn_idx, opt);

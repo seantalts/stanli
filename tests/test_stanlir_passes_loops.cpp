@@ -5676,6 +5676,183 @@ void test_collapse_sym_cov_exp_loops() {
   }
 }
 
+void test_localize_dead_col_carried() {
+  auto count_for_out = [](const Prog& p) -> int {
+    const auto& ops = p.m.region(p.m.functions[p.fn].body).ops;
+    for (OpId oi : ops) {
+      const Op op = p.m.op(oi);
+      if (op.kind == OpKind::For) return (int)op.n_out;
+    }
+    return -1;
+  };
+  PassOptions po;
+  // A: Two dead uniform-zero 12-elem vectors accessed strictly in column
+  //    iv * 4 (0-based iv in [0, 2]), including Copy-wrapped 1-elem Gather on
+  //    slot 0 (exercises resizing wb.seen across consecutive localized slots),
+  //    plus a third live carried scalar.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId z0 = b.constant_vec(z);
+      const ValueId z1 = b.constant_vec(z);
+      const ValueId acc0 = b.constant(0.0);
+      auto outs = b.for_loop(
+          i32(b, 0), i32(b, C - 1), {z0, z1, acc0},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId off = b.binary(BinaryOp::IMul, iv, i32(b, R));
+            const ValueId xi = b.extract(x, {iv});
+            const ValueId a1 = b.insert(c[0], {off}, xi);
+            const ValueId off_cp = b.copy(off);
+            const ValueId g1{static_cast<uint32_t>(b.module().types.size())};
+            b.module().types.push_back(Type::vec(1));
+            b.emit(OpKind::Gather, 0, {a1, off_cp}, {g1});
+            const ValueId g1s = b.extract(g1, {i32(b, 0)});
+            const ValueId idx1 = b.binary(BinaryOp::IAdd, off, i32(b, 1));
+            const ValueId a2 = b.insert(a1, {idx1}, mul(b, g1s, g1s));
+            const ValueId b1 = b.insert(c[1], {off}, b.extract(a2, {idx1}));
+            const ValueId bv = b.extract(b1, {off});
+            return std::vector<ValueId>{a2, b1, add(b, c[2], bv)};
+          });
+      b.target_add(outs[2]);
+    });
+    Prog opt = base;
+    const int n = pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_true("localize_dead_col_0based fired 2", n >= 2);
+    expect_count("localize_dead_col_0based For n_out", count_for_out(opt), 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "localize_dead_col_0based");
+    const std::vector<double> pt{1.5, -2.0, 3.0};
+    for (bool native : {false, true}) {
+      auto c0 = compile(base, native);
+      auto c1 = compile(opt, native);
+      const Outcome o0 = evaluate(*c0, pt);
+      const Outcome o1 = evaluate(*c1, pt);
+      expect_true("localize_dead_col_0based ok", !o0.threw && !o1.threw);
+      expect_match("localize_dead_col_0based lp", o1.lp, o0.lp, 1e-12);
+      for (int i = 0; i < C; ++i)
+        expect_match("localize_dead_col_0based grad", o1.grad[i], o0.grad[i],
+                     1e-12);
+    }
+    {
+      auto ci = compile(opt, false);
+      auto cj = compile(opt, true);
+      const Outcome oi = evaluate(*ci, pt);
+      const Outcome oj = evaluate(*cj, pt);
+      expect_true("localize_dead_col_0based bits",
+                  oi.lp == oj.lp && oi.grad == oj.grad);
+    }
+  }
+  // B: 1-based column indexing (iv - 1) * 4 with iv in [1, 3].
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.5);
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      b.for_loop(
+          i32(b, 1), i32(b, C), {init},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId iv0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+            const ValueId off = b.binary(BinaryOp::IMul, iv0, i32(b, R));
+            const ValueId xi = b.extract(x, {iv0});
+            const ValueId a1 = b.insert(c[0], {off}, xi);
+            const ValueId idx2 = b.binary(BinaryOp::IAdd, off, i32(b, 2));
+            b.target_add(add(b, b.extract(a1, {off}), b.extract(a1, {idx2})));
+            return std::vector<ValueId>{a1};
+          });
+    });
+    Prog opt = base;
+    const int n = pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_true("localize_dead_col_1based fired", n >= 1);
+    expect_count("localize_dead_col_1based For n_out", count_for_out(opt), 0);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "localize_dead_col_1based");
+    const std::vector<double> pt{2.0, 4.0, -1.0};
+    for (bool native : {false, true}) {
+      auto c0 = compile(base, native);
+      auto c1 = compile(opt, native);
+      const Outcome o0 = evaluate(*c0, pt);
+      const Outcome o1 = evaluate(*c1, pt);
+      expect_true("localize_dead_col_1based ok", !o0.threw && !o1.threw);
+      expect_match("localize_dead_col_1based lp", o1.lp, o0.lp, 1e-12);
+      for (int i = 0; i < C; ++i)
+        expect_match("localize_dead_col_1based grad", o1.grad[i], o0.grad[i],
+                     1e-12);
+    }
+    {
+      auto ci = compile(opt, false);
+      auto cj = compile(opt, true);
+      const Outcome oi = evaluate(*ci, pt);
+      const Outcome oj = evaluate(*cj, pt);
+      expect_true("localize_dead_col_1based bits",
+                  oi.lp == oj.lp && oi.grad == oj.grad);
+    }
+  }
+  // C: Reject mixed 0-based (iv * 4) and 1-based ((iv - 1) * 4) on same slot.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      b.for_loop(i32(b, 1), i32(b, C - 1), {init},
+                 [&](ValueId iv, const std::vector<ValueId>& c) {
+                   const ValueId off0 = b.binary(BinaryOp::IMul, iv, i32(b, R));
+                   const ValueId ivm = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+                   const ValueId off1 =
+                       b.binary(BinaryOp::IMul, ivm, i32(b, R));
+                   const ValueId xi = b.extract(x, {iv});
+                   const ValueId a1 = b.insert(c[0], {off0}, xi);
+                   b.target_add(b.extract(a1, {off1}));
+                   return std::vector<ValueId>{a1};
+                 });
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_mixed_base", count_for_out(opt), 1);
+  }
+  // D: Reject live output used after loop.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      auto outs = b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                             [&](ValueId iv, const std::vector<ValueId>& c) {
+                               const ValueId off =
+                                   b.binary(BinaryOp::IMul, iv, i32(b, R));
+                               return std::vector<ValueId>{
+                                   b.insert(c[0], {off}, b.extract(x, {iv}))};
+                             });
+      b.target_add(b.extract(outs[0], {i32(b, 0)}));
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_live", count_for_out(opt), 1);
+  }
+  // E: Reject non-uniform initial constant vector.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    std::vector<double> nu(N, 0.0);
+    nu[5] = 1.0;
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(nu);
+      b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                 [&](ValueId iv, const std::vector<ValueId>& c) {
+                   const ValueId off = b.binary(BinaryOp::IMul, iv, i32(b, R));
+                   const ValueId a1 = b.insert(c[0], {off}, b.extract(x, {iv}));
+                   b.target_add(b.extract(
+                       a1, {b.binary(BinaryOp::IAdd, off, i32(b, 1))}));
+                   return std::vector<ValueId>{a1};
+                 });
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_nonuniform", count_for_out(opt), 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5727,5 +5904,6 @@ int main() {
           {"runtime_reduce_local_acc_and_fma",
            test_runtime_reduce_local_acc_and_fma},
           {"collapse_sym_cov_exp_loops", test_collapse_sym_cov_exp_loops},
+          {"localize_dead_col_carried", test_localize_dead_col_carried},
       });
 }
