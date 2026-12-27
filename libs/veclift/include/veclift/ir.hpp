@@ -49,8 +49,10 @@
 //     may be written back with the value that it holds. When optimize()
 //     moves the code that computes an access's base or index to an
 //     earlier block, it clears the access's movable tag.
-//   * nomem (calls): the callee reads and writes no memory that the
-//     function can see (a function of its arguments, such as log).
+//   * nomem (calls): the callee is a deterministic function of its
+//     arguments (such as log) that reads and writes no memory that the
+//     function can see, so GVN may merge dominated duplicate calls; DCE
+//     and LICM still keep calls in place in case the callee can throw.
 #ifndef VECLIFT_IR_HPP
 #define VECLIFT_IR_HPP
 
@@ -518,8 +520,9 @@ class Builder {
   // A private stack slot; align is a power of two up to 16.
   Value alloca_(uint32_t bytes, uint32_t align = 16);
 
-  // Calls fn (a C function with signature sig). nomem: fn reads and writes
-  // no memory that the function can see (kCallNoMem).
+  // Calls fn (a C function with signature sig). nomem: fn is a deterministic
+  // function of its arguments that reads and writes no memory the function
+  // can see (kCallNoMem); GVN may merge dominated duplicates.
   Value call(const void* fn, const Sig& sig, const std::vector<Value>& args,
              bool nomem = false);
 
