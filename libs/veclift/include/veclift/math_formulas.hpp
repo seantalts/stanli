@@ -758,42 +758,30 @@ VECLIFT_MATH_INLINE Dd<Ops> log_dd_pow(Ops& o, typename Ops::F x) noexcept {
   o.log_tab_lookup(idx, inv_c, log_hi, log_lo);
   const auto f = o.sub(m, ci);
   const auto r_hi = o.mul(f, inv_c);
-  const auto rc = math_formulas::two_prod_ci(o, r_hi, ci);
-  const auto r_lo = o.mul(o.sub(o.sub(f, rc.hi), rc.lo), inv_c);
+  typename Ops::F r_lo;
+  if (o.has_fma()) {
+    // With hardware FMA, f - r_hi * ci is rounded once at residual magnitude.
+    r_lo = o.mul(o.madd(o.neg(r_hi), ci, f), inv_c);
+  } else {
+    const auto rc = math_formulas::two_prod_ci(o, r_hi, ci);
+    r_lo = o.mul(o.sub(o.sub(f, rc.hi), rc.lo), inv_c);
+  }
   const auto r2 = o.mul(r_hi, r_hi);
   const auto h2 = math_formulas::two_prod(o, o.mul(o.f(-0.5), r_hi), r_hi);
-  const auto p_tail = o.mul(
-      o.mul(r2, r_hi),
-      o.add(
-          o.f(mt::kLog1pT3),
-          o.mul(
-              r_hi,
-              o.add(
-                  o.f(mt::kLog1pT4),
-                  o.mul(
-                      r_hi,
-                      o.add(
-                          o.f(mt::kLog1pT5),
-                          o.mul(
-                              r_hi,
-                              o.add(
-                                  o.f(mt::kLog1pT6),
-                                  o.mul(
-                                      r_hi,
-                                      o.add(o.f(mt::kLog1pT7),
-                                            o.mul(r_hi,
-                                                  o.f(mt::kLog1pT8))))))))))));
+  const auto c34 = o.madd(o.f(mt::kLog1pT4), r_hi, o.f(mt::kLog1pT3));
+  const auto c56 = o.madd(o.f(mt::kLog1pT6), r_hi, o.f(mt::kLog1pT5));
+  const auto c78 = o.madd(o.f(mt::kLog1pT8), r_hi, o.f(mt::kLog1pT7));
+  const auto p_tail =
+      o.mul(o.mul(r2, r_hi), o.madd(r2, o.madd(r2, c78, c56), c34));
   const auto dk = o.i64_to_f64(k);
   const auto l0 = math_formulas::two_sum(o, o.mul(dk, o.f(mt::kLn2Hi)), log_hi);
-  const auto l1 = math_formulas::two_sum(o, l0.hi, r_hi);
-  const auto l2 = math_formulas::two_sum(o, l1.hi, h2.hi);
-  const auto lo =
-      o.add(o.add(o.add(o.add(o.add(o.add(o.add(l0.lo, l1.lo), l2.lo), h2.lo),
-                              o.mul(dk, o.f(mt::kLn2Lo))),
-                        log_lo),
-                  r_lo),
-            p_tail);
-  return math_formulas::quick_two_sum(o, l2.hi, lo);
+  // |h2.hi| = 0.5 * r_hi^2 <= (1/512) * |r_hi| <= |r_hi| always holds.
+  const auto rh = math_formulas::quick_two_sum(o, r_hi, h2.hi);
+  const auto l1 = math_formulas::two_sum(o, l0.hi, rh.hi);
+  const auto lo = o.add(
+      o.add(o.add(l0.lo, l1.lo), o.add(rh.lo, h2.lo)),
+      o.add(o.add(o.mul(dk, o.f(mt::kLn2Lo)), log_lo), o.add(r_lo, p_tail)));
+  return math_formulas::quick_two_sum(o, l1.hi, lo);
 }
 
 // pow(x, y) via exp_tab_dd(y * log_dd_pow(x)); sets out_ok for lanes inside

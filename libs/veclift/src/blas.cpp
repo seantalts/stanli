@@ -80,10 +80,26 @@ inline bool safe_inv_diag(double diag, double& inv) noexcept {
   return false;
 }
 
+// True iff r = x * inv is guaranteed to match x / diag in finite/non-finite
+// and normal/subnormal classification (normal magnitude in [2^-1020, 2^1022],
+// exact zero input, or non-finite input).
+inline bool inv_result_safe(double x, double r) noexcept {
+  const double ar = std::fabs(r);
+  return (ar >= 0x1.0p-1020 && ar <= 0x1.0p1022) || x == 0.0 ||
+         !std::isfinite(x);
+}
+
+inline double mul_inv_safe(double x, double diag, double inv) noexcept {
+  const double r = x * inv;
+  if (inv_result_safe(x, r)) [[likely]]
+    return r;
+  return x / diag;
+}
+
 inline void div_col_by_diag(int64_t m, double diag, double* col) noexcept {
   double inv;
   if (safe_inv_diag(diag, inv)) {
-    for (int64_t i = 0; i < m; ++i) col[i] *= inv;
+    for (int64_t i = 0; i < m; ++i) col[i] = mul_inv_safe(col[i], diag, inv);
   } else {
     for (int64_t i = 0; i < m; ++i) col[i] /= diag;
   }
@@ -319,9 +335,11 @@ inline void trsm_axpy_1(int64_t len, const double* ak, double* bcol,
 // normal diagonals in [2^-1020, 2^1020]; when null the diagonal is treated as
 // unit (1.0). Keeps all 8x4 = 32 doubles in 16 128-bit lanes across the entire
 // forward substitution and updates only element k+1 on even k so 0.0 * inf
-// can never corrupt already-solved lane 0.
+// cannot corrupt already-solved even lanes. Returns false (leaving `b`
+// untouched) if any scaled finite nonzero entry lands outside [2^-1020, 2^1022]
+// so the caller falls back to exact per-element division.
 #if defined(VECLIFT_TRSM_NEON)
-inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
+inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
                                     int64_t ldb, const double* inv) noexcept {
   double* c0 = b;
   double* c1 = b + ldb;
@@ -335,6 +353,19 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   float64x2_t r22 = vld1q_f64(c2 + 4), r32 = vld1q_f64(c2 + 6);
   float64x2_t r03 = vld1q_f64(c3 + 0), r13 = vld1q_f64(c3 + 2);
   float64x2_t r23 = vld1q_f64(c3 + 4), r33 = vld1q_f64(c3 + 6);
+  const float64x2_t kLo = vdupq_n_f64(0x1.0p-1020);
+  const float64x2_t kHi = vdupq_n_f64(0x1.0p1022);
+  const float64x2_t kInf = vdupq_n_f64(__builtin_huge_val());
+  const float64x2_t kZero = vdupq_n_f64(0.0);
+  uint64x2_t bad_acc = vdupq_n_u64(0);
+  auto check_pair = [&](float64x2_t xv, float64x2_t rv) {
+    const float64x2_t ar = vabsq_f64(rv);
+    const uint64x2_t ar_bad = vorrq_u64(vcltq_f64(ar, kLo), vcgtq_f64(ar, kHi));
+    const uint64x2_t x_nz = vreinterpretq_u64_u32(
+        vmvnq_u32(vreinterpretq_u32_u64(vceqq_f64(xv, kZero))));
+    const uint64x2_t x_fin = vcltq_f64(vabsq_f64(xv), kInf);
+    bad_acc = vorrq_u64(bad_acc, vandq_u64(ar_bad, vandq_u64(x_nz, x_fin)));
+  };
   auto scale_k = [&](int k, float64x2_t& s0, float64x2_t& s1, float64x2_t& s2,
                      float64x2_t& s3, double& x0, double& x1, double& x2,
                      double& x3) {
@@ -343,28 +374,30 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
       x1 = vgetq_lane_f64(s1, 1);
       x2 = vgetq_lane_f64(s2, 1);
       x3 = vgetq_lane_f64(s3, 1);
-      if (inv) {
-        const double iv = inv[k];
-        x0 *= iv;
-        x1 *= iv;
-        x2 *= iv;
-        x3 *= iv;
-        s0 = vsetq_lane_f64(x0, s0, 1);
-        s1 = vsetq_lane_f64(x1, s1, 1);
-        s2 = vsetq_lane_f64(x2, s2, 1);
-        s3 = vsetq_lane_f64(x3, s3, 1);
-      }
     } else {
       x0 = vgetq_lane_f64(s0, 0);
       x1 = vgetq_lane_f64(s1, 0);
       x2 = vgetq_lane_f64(s2, 0);
       x3 = vgetq_lane_f64(s3, 0);
-      if (inv) {
-        const double iv = inv[k];
-        x0 *= iv;
-        x1 *= iv;
-        x2 *= iv;
-        x3 *= iv;
+    }
+    if (inv) {
+      const float64x2_t iv = vdupq_n_f64(inv[k]);
+      const float64x2_t x01 = vsetq_lane_f64(x1, vdupq_n_f64(x0), 1);
+      const float64x2_t x23 = vsetq_lane_f64(x3, vdupq_n_f64(x2), 1);
+      const float64x2_t r01 = vmulq_f64(x01, iv);
+      const float64x2_t r23 = vmulq_f64(x23, iv);
+      check_pair(x01, r01);
+      check_pair(x23, r23);
+      x0 = vgetq_lane_f64(r01, 0);
+      x1 = vgetq_lane_f64(r01, 1);
+      x2 = vgetq_lane_f64(r23, 0);
+      x3 = vgetq_lane_f64(r23, 1);
+      if (k & 1) {
+        s0 = vsetq_lane_f64(x0, s0, 1);
+        s1 = vsetq_lane_f64(x1, s1, 1);
+        s2 = vsetq_lane_f64(x2, s2, 1);
+        s3 = vsetq_lane_f64(x3, s3, 1);
+      } else {
         s0 = vsetq_lane_f64(x0, s0, 0);
         s1 = vsetq_lane_f64(x1, s1, 0);
         s2 = vsetq_lane_f64(x2, s2, 0);
@@ -414,6 +447,10 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   step(5, r20, r21, r22, r23);
   step(6, r30, r31, r32, r33);
   step(7, r30, r31, r32, r33);
+  if ((vgetq_lane_u64(bad_acc, 0) | vgetq_lane_u64(bad_acc, 1)) != 0)
+      [[unlikely]] {
+    return false;
+  }
   vst1q_f64(c0 + 0, r00);
   vst1q_f64(c0 + 2, r10);
   vst1q_f64(c0 + 4, r20);
@@ -430,9 +467,10 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   vst1q_f64(c3 + 2, r13);
   vst1q_f64(c3 + 4, r23);
   vst1q_f64(c3 + 6, r33);
+  return true;
 }
 #elif defined(VECLIFT_TRSM_SSE2)
-inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
+inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
                                     int64_t ldb, const double* inv) noexcept {
   double* c0 = b;
   double* c1 = b + ldb;
@@ -446,6 +484,22 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   __m128d r22 = _mm_loadu_pd(c2 + 4), r32 = _mm_loadu_pd(c2 + 6);
   __m128d r03 = _mm_loadu_pd(c3 + 0), r13 = _mm_loadu_pd(c3 + 2);
   __m128d r23 = _mm_loadu_pd(c3 + 4), r33 = _mm_loadu_pd(c3 + 6);
+  const __m128d kAbsMask =
+      _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
+  const __m128d kLo = _mm_set1_pd(0x1.0p-1020);
+  const __m128d kHi = _mm_set1_pd(0x1.0p1022);
+  const __m128d kInf = _mm_set1_pd(__builtin_huge_val());
+  const __m128d kZero = _mm_setzero_pd();
+  __m128d bad_acc = _mm_setzero_pd();
+  auto check_pair = [&](__m128d xv, __m128d rv) {
+    const __m128d ar = _mm_and_pd(rv, kAbsMask);
+    const __m128d ax = _mm_and_pd(xv, kAbsMask);
+    const __m128d ar_bad =
+        _mm_or_pd(_mm_cmplt_pd(ar, kLo), _mm_cmpgt_pd(ar, kHi));
+    const __m128d x_nz = _mm_cmpneq_pd(xv, kZero);
+    const __m128d x_fin = _mm_cmplt_pd(ax, kInf);
+    bad_acc = _mm_or_pd(bad_acc, _mm_and_pd(ar_bad, _mm_and_pd(x_nz, x_fin)));
+  };
   auto update_pair = [](__m128d av, __m128d& t0, __m128d& t1, __m128d& t2,
                         __m128d& t3, __m128d xv0, __m128d xv1, __m128d xv2,
                         __m128d xv3) {
@@ -465,11 +519,17 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
     double x0 = get_lane(s0, hi), x1 = get_lane(s1, hi);
     double x2 = get_lane(s2, hi), x3 = get_lane(s3, hi);
     if (inv) {
-      const double iv = inv[k];
-      x0 *= iv;
-      x1 *= iv;
-      x2 *= iv;
-      x3 *= iv;
+      const __m128d iv = _mm_set1_pd(inv[k]);
+      const __m128d x01 = _mm_set_pd(x1, x0);
+      const __m128d x23 = _mm_set_pd(x3, x2);
+      const __m128d r01 = _mm_mul_pd(x01, iv);
+      const __m128d r23 = _mm_mul_pd(x23, iv);
+      check_pair(x01, r01);
+      check_pair(x23, r23);
+      x0 = _mm_cvtsd_f64(r01);
+      x1 = _mm_cvtsd_f64(_mm_unpackhi_pd(r01, r01));
+      x2 = _mm_cvtsd_f64(r23);
+      x3 = _mm_cvtsd_f64(_mm_unpackhi_pd(r23, r23));
       s0 = set_lane(s0, hi, x0);
       s1 = set_lane(s1, hi, x1);
       s2 = set_lane(s2, hi, x2);
@@ -505,6 +565,8 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   step(5, r20, r21, r22, r23);
   step(6, r30, r31, r32, r33);
   step(7, r30, r31, r32, r33);
+  if (_mm_movemask_pd(bad_acc) != 0) [[unlikely]]
+    return false;
   _mm_storeu_pd(c0 + 0, r00);
   _mm_storeu_pd(c0 + 2, r10);
   _mm_storeu_pd(c0 + 4, r20);
@@ -521,8 +583,31 @@ inline void trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   _mm_storeu_pd(c3 + 2, r13);
   _mm_storeu_pd(c3 + 4, r23);
   _mm_storeu_pd(c3 + 6, r33);
+  return true;
 }
 #endif
+
+// Scale TileJ entries `bp[t][idx]` by `1.0 / diag` (with exact per-element
+// fallback outside [2^-1020, 2^1020] or [2^-1020, 2^1022]) and copy to `out`
+// when non-null.
+template <int TileJ>
+inline void trsm_scale_row(double* const (&bp)[TileJ], int64_t idx, double diag,
+                           double* out) noexcept {
+  double inv;
+  if (safe_inv_diag(diag, inv)) {
+    for (int t = 0; t < TileJ; ++t) {
+      const double v = mul_inv_safe(bp[t][idx], diag, inv);
+      bp[t][idx] = v;
+      if (out) out[t] = v;
+    }
+  } else {
+    for (int t = 0; t < TileJ; ++t) {
+      const double v = bp[t][idx] / diag;
+      bp[t][idx] = v;
+      if (out) out[t] = v;
+    }
+  }
+}
 
 template <int TileJ>
 void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
@@ -538,20 +623,11 @@ void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
         for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
       } else {
         const double diag = a[k + k * lda];
-        double inv;
         if constexpr (TileJ == 1) {
           x[0] = bp[0][k] / diag;
           bp[0][k] = x[0];
-        } else if (safe_inv_diag(diag, inv)) {
-          for (int t = 0; t < TileJ; ++t) {
-            x[t] = bp[t][k] * inv;
-            bp[t][k] = x[t];
-          }
         } else {
-          for (int t = 0; t < TileJ; ++t) {
-            x[t] = bp[t][k] / diag;
-            bp[t][k] = x[t];
-          }
+          trsm_scale_row<TileJ>(bp, k, diag, x);
         }
       }
       const int64_t len = m - (k + 1);
@@ -577,13 +653,11 @@ void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
         for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
       } else {
         const double diag = a[i + i * lda];
-        double inv;
         if constexpr (TileJ == 1) {
           bp[0][i] = s[0] / diag;
-        } else if (safe_inv_diag(diag, inv)) {
-          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t] * inv;
         } else {
-          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t] / diag;
+          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
+          trsm_scale_row<TileJ>(bp, i, diag, nullptr);
         }
       }
     }
@@ -594,20 +668,11 @@ void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
         for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
       } else {
         const double diag = a[k + k * lda];
-        double inv;
         if constexpr (TileJ == 1) {
           x[0] = bp[0][k] / diag;
           bp[0][k] = x[0];
-        } else if (safe_inv_diag(diag, inv)) {
-          for (int t = 0; t < TileJ; ++t) {
-            x[t] = bp[t][k] * inv;
-            bp[t][k] = x[t];
-          }
         } else {
-          for (int t = 0; t < TileJ; ++t) {
-            x[t] = bp[t][k] / diag;
-            bp[t][k] = x[t];
-          }
+          trsm_scale_row<TileJ>(bp, k, diag, x);
         }
       }
       if (k > 0) {
@@ -632,13 +697,11 @@ void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
         for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
       } else {
         const double diag = a[i + i * lda];
-        double inv;
         if constexpr (TileJ == 1) {
           bp[0][i] = s[0] / diag;
-        } else if (safe_inv_diag(diag, inv)) {
-          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t] * inv;
         } else {
-          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t] / diag;
+          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
+          trsm_scale_row<TileJ>(bp, i, diag, nullptr);
         }
       }
     }
@@ -664,11 +727,18 @@ void trsm_left_dispatch(bool lower, bool trans, bool unit, int64_t m, int64_t n,
       inv = inv_buf;
     }
     if (all_safe) {
-      for (; j + 3 < n; j += 4)
-        trsm_left_ll_m8_n4_fast(a, lda, b + j * ldb, ldb, inv);
-      for (; j < n; ++j)
-        trsm_left_tile<1>(lower, trans, unit, m, a, lda, b + j * ldb, ldb);
-      return;
+      bool m8_done = true;
+      for (; j + 3 < n; j += 4) {
+        if (!trsm_left_ll_m8_n4_fast(a, lda, b + j * ldb, ldb, inv)) {
+          m8_done = false;
+          break;
+        }
+      }
+      if (m8_done) {
+        for (; j < n; ++j)
+          trsm_left_tile<1>(lower, trans, unit, m, a, lda, b + j * ldb, ldb);
+        return;
+      }
     }
   }
 #endif

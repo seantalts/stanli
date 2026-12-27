@@ -569,51 +569,6 @@ STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
 #endif
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64) || \
-    (defined(__AVX2__) && defined(__FMA__))
-// Hardware-FMA specialization of log_dd_pow_lane (~85+ bits for positive normal
-// finite x with |x - 1| >= 1/128): replaces two_prod_ci with a single FMA
-// residual, evaluates T3..T8 with Estrin + madd, and runs quick_two_sum(r_hi,
-// h2.hi) in parallel with two_sum(dk * kLn2Hi, log_hi).
-STANLI_BLOCK_ALWAYS_INLINE Dd log_dd_pow_fma(double x) noexcept {
-  namespace mt = veclift::math_tables;
-  uint64_t ix = 0;
-  std::memcpy(&ix, &x, sizeof(ix));
-  const int64_t k = static_cast<int64_t>((ix >> 52) & 0x7ffu) - 1023;
-  const uint64_t mant = ix & 0x000fffffffffffffULL;
-  const uint64_t idx = mant >> 45;
-  constexpr uint64_t kOneBits = 0x3ff0000000000000ULL;
-  const uint64_t m_bits = mant | kOneBits;
-  const uint64_t ci_bits = kOneBits | (idx << 45) | (1ULL << 44);
-  double m = 0.0, ci = 0.0;
-  std::memcpy(&m, &m_bits, sizeof(m));
-  std::memcpy(&ci, &ci_bits, sizeof(ci));
-  const mt::LogTabEntry& tab = mt::kLogTab[idx];
-  const double inv_c = tab.inv_c;
-  const double log_hi = tab.log_hi;
-  const double log_lo = tab.log_lo;
-  const double f = m - ci;
-  const double r_hi = f * inv_c;
-  const double r_lo = madd(-r_hi, ci, f) * inv_c;
-  const double r2 = r_hi * r_hi;
-  const double nr = -0.5 * r_hi;
-  const double h2_hi = nr * r_hi;
-  const double h2_lo = madd(nr, r_hi, -h2_hi);
-  const double c34 = madd(mt::kLog1pT4, r_hi, mt::kLog1pT3);
-  const double c56 = madd(mt::kLog1pT6, r_hi, mt::kLog1pT5);
-  const double c78 = madd(mt::kLog1pT8, r_hi, mt::kLog1pT7);
-  const double p_tail = (r2 * r_hi) * madd(r2, madd(r2, c78, c56), c34);
-  const double dk = static_cast<double>(k);
-  const Dd l0 = two_sum(dk * mt::kLn2Hi, log_hi);
-  // |h2_hi| = 0.5 * r_hi^2 <= (1/512) * |r_hi| <= |r_hi| always holds.
-  const Dd rh = quick_two_sum(r_hi, h2_hi);
-  const Dd l1 = two_sum(l0.hi, rh.hi);
-  const double lo = (((l0.lo + l1.lo) + (rh.lo + h2_lo)) +
-                     ((dk * mt::kLn2Lo + log_lo) + (r_lo + p_tail)));
-  return quick_two_sum(l1.hi, lo);
-}
-#endif
-
 STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
                                      double* out, int nb) noexcept {
   if (try_dispatch_binary(a, b, out, nb, jit_tier1::Op::block_pow)) return;
@@ -638,7 +593,7 @@ STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
       const double e = xb[i];
       const bool x_ok =
           (x >= kMinNorm) & (x <= kMaxNorm) & (std::fabs(x - 1.0) >= 0x1.0p-7);
-      const Dd la = log_dd_pow_fma(x_ok ? x : 2.0);
+      const Dd la = log_dd_pow_lane(x_ok ? x : 2.0);
       Dd prod = two_prod(e, la.hi);
       prod.lo += e * la.lo;
       prod = quick_two_sum(prod.hi, prod.lo);

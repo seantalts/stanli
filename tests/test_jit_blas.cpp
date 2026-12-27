@@ -457,6 +457,49 @@ void test_trsm() {
     for (int64_t j = 0; j < 4; ++j)
       CHECK(std::isnan(bz_buf[static_cast<size_t>(0 + j * 8)]),
             "trsm 8x4 0/0 must yield NaN");
+    // Overflow boundary where rhs * (1/diag) rounds to inf while rhs / diag
+    // stays finite (DBL_MAX): check right-side, left tiled, and left 8x4.
+    const double ov_diag = 0x1.d67ab9333297ap-1;
+    const double ov_rhs = 0x1.d67ab93332979p+1023;
+    const double ov_want = ov_rhs / ov_diag;
+    CHECK(std::isfinite(ov_want), "expected finite ov_want");
+    for (bool left : {false, true}) {
+      for (bool lower : {false, true}) {
+        for (bool trans : {false, true}) {
+          const int64_t dim = 8;
+          MatD A_ov = MatD::Identity(dim, dim);
+          A_ov(0, 0) = ov_diag;
+          MatD B_ov = MatD::Constant(dim, dim, 0.0);
+          for (int64_t j = 0; j < dim; ++j) B_ov(0, j) = ov_rhs;
+          auto aov = pack_strided(A_ov, dim, 0.0);
+          auto bov = pack_strided(B_ov, dim, 0.0);
+          CHECK(stanli::jit_blas::trsm(left, lower, trans, false, dim, dim, 1.0,
+                                       aov.data(), dim, bov.data(), dim),
+                "trsm overflow boundary returned false");
+          if (left) {
+            for (int64_t j = 0; j < dim; ++j)
+              CHECK(std::isfinite(bov[static_cast<size_t>(0 + j * dim)]) &&
+                        bov[static_cast<size_t>(0 + j * dim)] == ov_want,
+                    "trsm left overflow boundary (lo=%d tr=%d j=%lld): %g vs "
+                    "%g",
+                    lower, trans, (long long)j,
+                    bov[static_cast<size_t>(0 + j * dim)], ov_want);
+          } else {
+            CHECK(std::isfinite(bov[0]) && bov[0] == ov_want,
+                  "trsm right overflow boundary (lo=%d tr=%d): %g vs %g", lower,
+                  trans, bov[0], ov_want);
+          }
+        }
+      }
+    }
+    {
+      double a1 = ov_diag, b1 = ov_rhs;
+      CHECK(stanli::jit_blas::trsm(false, true, false, false, 1, 1, 1.0, &a1, 1,
+                                   &b1, 1),
+            "trsm right 1x1 overflow boundary returned false");
+      CHECK(std::isfinite(b1) && b1 == ov_want,
+            "trsm right 1x1 overflow boundary: %g vs %g", b1, ov_want);
+    }
   }
 }
 
