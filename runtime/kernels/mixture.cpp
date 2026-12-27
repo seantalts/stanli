@@ -399,7 +399,7 @@ void special_binary_bwd(KernelCtx& ctx) {
       d_buf[j] = ok ? d : 0.0;
       special |= !ok;
     }
-    for (int j = 0; j < cnt; ++j) e_buf[j] = block_math::exp_scalar(d_buf[j]);
+    block_math::block_exp(d_buf, e_buf, cnt);
     block_math::block_log1p_unchecked(e_buf, l_buf, cnt);
     for (int j = 0; j < cnt; ++j) out[off + j] = hi_buf[j] + l_buf[j];
     if (special) [[unlikely]] {
@@ -457,7 +457,7 @@ void special_binary_bwd(KernelCtx& ctx) {
       gt_buf[j] = b > c ? 1 : 0;
       special |= !ok;
     }
-    for (int j = 0; j < cnt; ++j) e_buf[j] = block_math::exp_scalar(d_buf[j]);
+    block_math::block_exp(d_buf, e_buf, cnt);
     for (int j = 0; j < cnt; ++j) {
       const int64_t ii = off + j;
       const double th = a_in_scalar ? a_ptr[0] : a_ptr[ii];

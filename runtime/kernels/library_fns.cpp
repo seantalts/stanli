@@ -10,6 +10,7 @@
 
 #include "library_fns_impl.hpp"
 
+#include <stanli/block_math.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/distance.hpp>
@@ -308,12 +309,67 @@ void log_mix_vec_fwd(KernelCtx& ctx) {
         stan::math::log_mix(theta, CMapVec(ctx.in[1].data, ctx.in[1].len));
     return;
   }
-  std::vector<Vec<double>> lambda(static_cast<size_t>(arrays),
-                                  Vec<double>(width));
-  for (int64_t m = 0; m < arrays; ++m)
-    for (int64_t n = 0; n < width; ++n)
-      lambda[static_cast<size_t>(m)](n) = ctx.in[1].data[m * width + n];
-  ctx.out.data[0] = stan::math::log_mix(theta, lambda);
+  if (width <= 0 || arrays == 0) {
+    stanli::checks::check_bounded("log_mix", "theta", theta, 0, 1);
+    ctx.out.data[0] =
+        arrays == 0
+            ? 0.0
+            : stan::math::log_mix(
+                  theta, std::vector<Vec<double>>(static_cast<size_t>(arrays),
+                                                  Vec<double>(width)));
+    return;
+  }
+  stanli::checks::check_bounded("log_mix", "theta", theta, 0, 1);
+  for (int64_t m = 0; m < arrays; ++m) {
+    const CMapVec lam(ctx.in[1].data + m * width, width);
+    stanli::checks::check_not_nan("log_mix", "lambda", lam);
+    stanli::checks::check_finite("log_mix", "lambda", lam);
+    stanli::checks::check_consistent_sizes("log_mix", "theta", theta, "lambda",
+                                           lam);
+  }
+  ScratchMark scratch(ctx_scratch(ctx));
+  double* log_theta = scratch.alloc<double>(static_cast<size_t>(width));
+  double* tmp = scratch.alloc<double>(static_cast<size_t>(width));
+  double* logp = scratch.alloc<double>(static_cast<size_t>(arrays));
+  if (width >= 16)
+    for (int64_t off = 0; off < width; off += 64)
+      block_math::block_log(
+          ctx.in[0].data + off, log_theta + off,
+          static_cast<int>(std::min<int64_t>(64, width - off)));
+  else
+    for (int64_t n = 0; n < width; ++n) log_theta[n] = std::log(theta[n]);
+  alignas(64) double xbuf[64], ebuf[64];
+  for (int64_t m = 0; m < arrays; ++m) {
+    const double* lam = ctx.in[1].data + m * width;
+    double mx = lam[0] + log_theta[0];
+    int64_t m_idx = 0;
+    tmp[0] = mx;
+    for (int64_t n = 1; n < width; ++n) {
+      const double v = lam[n] + log_theta[n];
+      tmp[n] = v;
+      if (v > mx) {
+        mx = v;
+        m_idx = n;
+      }
+    }
+    if (!std::isfinite(mx)) {
+      logp[m] = stan::math::log_sum_exp(CMapVec(tmp, width));
+      continue;
+    }
+    double sum_nonmax = 0.0;
+    for (int64_t off = 0; off < width; off += 64) {
+      const int k = static_cast<int>(std::min<int64_t>(64, width - off));
+      for (int i = 0; i < k; ++i) xbuf[i] = tmp[off + i] - mx;
+      block_math::block_exp(xbuf, ebuf, k);
+      for (int i = 0; i < k; ++i)
+        if (off + i != m_idx) sum_nonmax += ebuf[i];
+    }
+    const double val = mx + std::log1p(sum_nonmax);
+    logp[m] = (sum_nonmax >= 0.0 && std::isfinite(val))
+                  ? val
+                  : stan::math::log_sum_exp(CMapVec(tmp, width));
+  }
+  ctx.out.data[0] = CMapVec(logp, arrays).sum();
 }
 void log_mix_vec_bwd(KernelCtx& ctx) {
   const bool a0 = ctx.in_adj[0].data != nullptr;
