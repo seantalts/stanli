@@ -2238,23 +2238,29 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
     const int64_t want = s.opcode == OP_EIGENVALUES_SYM ? *n : *n * *n;
     return len(m, m.in(op, 0)) == *n * *n && len(m, m.out(op, 0)) == want;
   };
-  std::map<std::pair<uint32_t, int64_t>, OpId> owners;
+  vector<std::pair<std::pair<uint32_t, int64_t>, OpId>> owners;
   int shared = 0;
   auto visit_scope = [&](auto&& self, RegionId r) -> void {
-    vector<std::pair<uint32_t, int64_t>> added;
+    const size_t saved_owners = owners.size();
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       int64_t n;
       if (!eligible(op, &n)) continue;
       const auto key = std::make_pair(m.in(op, 0).v, n);
-      const auto found = owners.find(key);
-      if (found == owners.end()) {
-        owners.emplace(key, oi);
-        added.push_back(key);
+      OpId owner{};
+      bool have_owner = false;
+      for (const auto& entry : owners) {
+        if (entry.first == key) {
+          owner = entry.second;
+          have_owner = true;
+          break;
+        }
+      }
+      if (!have_owner) {
+        owners.push_back({key, oi});
         continue;
       }
-      const OpId owner = found->second;
       const Op owner_op = m.op(owner);
       const uint16_t opcode = m.sites[op.aux].opcode;
       const uint16_t owner_opcode = m.sites[owner_op.aux].opcode;
@@ -2282,7 +2288,7 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
       m.set_op_aux(oi, site);
       ++shared;
     }
-    for (const auto& k : added) owners.erase(k);
+    owners.resize(saved_owners);
   };
   visit_scope(visit_scope, m.functions[fn_idx].body);
   if (stats) stats->eigen_shared += shared;

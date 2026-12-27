@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
@@ -559,8 +560,8 @@ struct IrRegionCloner {
   std::unordered_map<uint32_t, uint32_t> msg_map;
   std::unordered_set<uint32_t> drop_ops;
   std::unordered_map<uint32_t, ValueId> insert_to_delta;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_if_outs;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_for_slots;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> drop_if_outs;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> drop_for_slots;
   std::unordered_set<uint32_t> spec_nan_guard_ifs;
   std::unordered_map<uint32_t, ValueId> spec_guard_ew_tbl;
   std::function<std::optional<ValueId>(const Op&, int)> input_override;
@@ -692,11 +693,17 @@ struct IrRegionCloner {
       const std::vector<uint8_t>* my_drop_if = nullptr;
       const std::vector<uint8_t>* my_drop_for = nullptr;
       if (sop.kind == OpKind::If) {
-        auto it = drop_if_outs.find(oi.v);
-        if (it != drop_if_outs.end()) my_drop_if = &it->second;
+        for (const auto& kv : drop_if_outs)
+          if (kv.first == oi.v) {
+            my_drop_if = &kv.second;
+            break;
+          }
       } else if (sop.kind == OpKind::For) {
-        auto it = drop_for_slots.find(oi.v);
-        if (it != drop_for_slots.end()) my_drop_for = &it->second;
+        for (const auto& kv : drop_for_slots)
+          if (kv.first == oi.v) {
+            my_drop_for = &kv.second;
+            break;
+          }
       }
 
       // Resolve inputs before taking dst.operands.size() so input_override may
@@ -1122,7 +1129,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
 
   std::vector<int64_t> cap_at;
   std::vector<std::optional<std::pair<int64_t, int64_t>>> cap_rows;
-  std::unordered_map<uint32_t, int64_t> rows_kmin;
+  std::vector<std::pair<uint32_t, int64_t>> rows_kmin;
   const int64_t max_trips = ChunkPlan{info.hi - info.lo + 1, chunks}.longest();
 
   int64_t flat_at = 2;
@@ -1140,13 +1147,15 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     if (rows) pt.dims[0] = (int32_t)(max_trips + rows->second - rows->first);
     const ValueId pv = b.param(pt, /*static_var=*/svar, /*active=*/act);
     cloner.vmap[ov.v] = pv;
-    if (rows) rows_kmin[pv.v] = rows->first;
+    if (rows) rows_kmin.push_back({pv.v, rows->first});
     out.captured_vals.push_back(ov);
     out.captured_active.push_back(act);
     cap_at.push_back(flat_at);
     cap_rows.push_back(rows);
-    ins.push_back(LiveIn{"cap_" + std::to_string(out.captured_vals.size() - 1),
-                         pt.size(), act, svar});
+    char cap_name[32];
+    std::snprintf(cap_name, sizeof(cap_name), "cap_%zu",
+                  out.captured_vals.size() - 1);
+    ins.push_back(LiveIn{cap_name, pt.size(), act, svar});
     flat_at += pt.size();
   }
 
@@ -1158,7 +1167,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   cm->regions[child_for_body.v].args.push_back(new_iv);
 
   std::vector<OpId> index_ops;
-  std::unordered_map<int64_t, ValueId> slot_index;
+  std::vector<std::pair<int64_t, ValueId>> slot_index;
   auto int_binary = [&](BinaryOp sub, ValueId a, ValueId c) {
     const ValueId y = cloner.add_val(Type::scalar(Elem::I32));
     Op op;
@@ -1175,8 +1184,8 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     return y;
   };
   auto slot_index_of = [&](auto&& self, int64_t d) -> ValueId {
-    const auto it = slot_index.find(d);
-    if (it != slot_index.end()) return it->second;
+    for (const auto& kv : slot_index)
+      if (kv.first == d) return kv.second;
     ValueId y;
     if (d == 0) {
       y = int_binary(BinaryOp::ISub, new_iv, p_lo);
@@ -1195,7 +1204,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
       index_ops.push_back(cm->add_op(cop));
       y = int_binary(BinaryOp::IAdd, base, k);
     }
-    slot_index[d] = y;
+    slot_index.push_back({d, y});
     return y;
   };
 
@@ -1203,11 +1212,13 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     cloner.input_override = [&](const Op& sop,
                                 int k) -> std::optional<ValueId> {
       if (k == 1 && sop.kind == OpKind::Extract && sop.n_in == 2) {
-        const auto kmin = rows_kmin.find(cloner.map_val(m.in(sop, 0)).v);
-        if (kmin != rows_kmin.end()) {
-          const auto off = iv_offset(m, def, orig_iv, m.in(sop, 1));
-          if (!off) throw std::logic_error("parfor outline: row window");
-          return slot_index_of(slot_index_of, *off - kmin->second);
+        const uint32_t key = cloner.map_val(m.in(sop, 0)).v;
+        for (const auto& km : rows_kmin) {
+          if (km.first == key) {
+            const auto off = iv_offset(m, def, orig_iv, m.in(sop, 1));
+            if (!off) throw std::logic_error("parfor outline: row window");
+            return slot_index_of(slot_index_of, *off - km.second);
+          }
         }
       }
       return std::nullopt;
@@ -1390,8 +1401,8 @@ struct ScatterSumPlan {
   std::unordered_set<uint32_t> drop_extracts;
   std::unordered_set<uint32_t> drop_adds;
   std::unordered_map<uint32_t, ValueId> insert_to_delta;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_if_outs;
-  std::unordered_map<uint32_t, std::vector<uint8_t>> drop_for_slots;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> drop_if_outs;
+  std::vector<std::pair<uint32_t, std::vector<uint8_t>>> drop_for_slots;
   std::unordered_set<uint32_t> carrier_vals;
   std::unordered_set<uint32_t> insert_ops;
 };
@@ -1476,24 +1487,34 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
     OpId op{};
     int arm = -1;
   };
-  std::unordered_map<uint32_t, Owner> reg_owner;
+  std::vector<Owner> reg_owner(m.regions.size());
   std::unordered_set<uint32_t> body_ops;
   auto index_regs = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       body_ops.insert(oi.v);
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_regions; ++k) {
-        reg_owner[op.region_id(k).v] = {oi, k};
+        const uint32_t rid = op.region_id(k).v;
+        if (rid < reg_owner.size()) reg_owner[rid] = {oi, k};
         self(self, op.region_id(k));
       }
     }
   };
-  reg_owner[body_r.v] = {for_op, 0};
+  if (body_r.v < reg_owner.size()) reg_owner[body_r.v] = {for_op, 0};
   index_regs(index_regs, body_r);
 
   auto op_reg = [&](OpId oi) -> RegionId {
     return oi.v < fn_info.op_region.size() ? fn_info.op_region[oi.v]
                                            : RegionId{};
+  };
+
+  auto get_drop_mask =
+      [](std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& tbl,
+         uint32_t key) -> std::vector<uint8_t>& {
+    for (auto& kv : tbl)
+      if (kv.first == key) return kv.second;
+    tbl.push_back({key, {}});
+    return tbl.back().second;
   };
 
   // Fixed-point propagate carrier_vals through Insert, If Yield, and For.
@@ -1512,24 +1533,27 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
         } else if (u.kind == OpKind::Extract && idx == 0) {
           // Allowed only if matched as old + delta below.
         } else if (u.kind == OpKind::Yield) {
-          const auto it = reg_owner.find(op_reg(uoi).v);
-          if (it == reg_owner.end()) return false;
-          const Op owner = m.op(it->second.op);
+          const RegionId ur = op_reg(uoi);
+          if (!ur.valid() || ur.v >= reg_owner.size() ||
+              !reg_owner[ur.v].op.valid())
+            return false;
+          const Owner ow = reg_owner[ur.v];
+          const Op owner = m.op(ow.op);
           if (owner.kind == OpKind::If) {
             if (idx < 0 || idx >= owner.n_out) return false;
             if (plan->carrier_vals.insert(m.out(owner, idx).v).second)
               changed = true;
-            auto& dv = plan->drop_if_outs[it->second.op.v];
+            auto& dv = get_drop_mask(plan->drop_if_outs, ow.op.v);
             if (dv.empty()) dv.assign((size_t)owner.n_out, 0);
             dv[(size_t)idx] = 1;
           } else if (owner.kind == OpKind::For) {
-            if (it->second.op != for_op) {
+            if (ow.op != for_op) {
               if (idx < 0 || idx >= owner.n_out) return false;
               const ValueId y = m.out(owner, idx);
               const ValueId a = m.region(owner, 0).args[1 + (size_t)idx];
               if (plan->carrier_vals.insert(y.v).second) changed = true;
               if (plan->carrier_vals.insert(a.v).second) changed = true;
-              auto& dv = plan->drop_for_slots[it->second.op.v];
+              auto& dv = get_drop_mask(plan->drop_for_slots, ow.op.v);
               if (dv.empty()) dv.assign((size_t)owner.n_out, 0);
               dv[(size_t)idx] = 1;
             } else if (idx != slot) {
@@ -1545,7 +1569,7 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
           const ValueId a = m.region(u, 0).args[1 + (size_t)sidx];
           if (plan->carrier_vals.insert(y.v).second) changed = true;
           if (plan->carrier_vals.insert(a.v).second) changed = true;
-          auto& dv = plan->drop_for_slots[uoi.v];
+          auto& dv = get_drop_mask(plan->drop_for_slots, uoi.v);
           if (dv.empty()) dv.assign((size_t)u.n_out, 0);
           dv[(size_t)sidx] = 1;
         } else {
@@ -1634,11 +1658,11 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
     std::vector<std::pair<uint32_t, int>> chain;
     uint32_t cur = r.v;
     for (int depth = 0; depth < 256; ++depth) {
-      auto it = reg_owner.find(cur);
-      if (it == reg_owner.end()) break;
-      chain.push_back({it->second.op.v, it->second.arm});
+      if (cur >= reg_owner.size() || !reg_owner[cur].op.valid()) break;
+      const Owner ow = reg_owner[cur];
+      chain.push_back({ow.op.v, ow.arm});
       if (cur == body_r.v) break;
-      const RegionId parent = op_reg(it->second.op);
+      const RegionId parent = op_reg(ow.op);
       if (!parent.valid()) break;
       cur = parent.v;
     }
@@ -1726,7 +1750,7 @@ struct SegTracer {
   std::vector<std::vector<uint8_t>> killed;
   std::vector<uint8_t> nan_guard_slots;
   std::unordered_set<uint32_t> spec_nan_guard_ifs;
-  std::unordered_map<uint32_t, int> spec_nan_guard_src_slot;
+  std::vector<std::pair<uint32_t, int>> spec_nan_guard_src_slot;
   bool has_effect = false;
   bool ok = true;
   std::string reason;
@@ -1847,15 +1871,17 @@ struct SegTracer {
       for (size_t i = ov_mark; i < overlays.size(); ++i)
         old_bytes += overlay_byte_cost(overlays[i]);
       std::vector<OverlayRef> kept;
-      std::unordered_map<int, int> remap;
+      std::vector<int> remap(overlays.size() - ov_mark, -1);
       for (auto* vec : live) {
         if (!vec) continue;
         for (SymTag& st : *vec) {
           if (st.kind != SymTag::Overlay || (size_t)st.id < ov_mark) continue;
-          auto [it, inserted] =
-              remap.emplace(st.id, (int)(ov_mark + kept.size()));
-          if (inserted) kept.push_back(std::move(overlays[(size_t)st.id]));
-          st.id = it->second;
+          int& slot = remap[(size_t)st.id - ov_mark];
+          if (slot < 0) {
+            slot = (int)(ov_mark + kept.size());
+            kept.push_back(std::move(overlays[(size_t)st.id]));
+          }
+          st.id = slot;
         }
       }
       int64_t kept_bytes = 0;
@@ -1870,15 +1896,17 @@ struct SegTracer {
       for (size_t i = lm_mark; i < local_masks.size(); ++i)
         old_bytes += local_mask_byte_cost(local_masks[i]);
       std::vector<LocalMaskRef> kept;
-      std::unordered_map<int, int> remap;
+      std::vector<int> remap(local_masks.size() - lm_mark, -1);
       for (auto* vec : live) {
         if (!vec) continue;
         for (SymTag& st : *vec) {
           if (st.kind != SymTag::LocalMask || (size_t)st.id < lm_mark) continue;
-          auto [it, inserted] =
-              remap.emplace(st.id, (int)(lm_mark + kept.size()));
-          if (inserted) kept.push_back(std::move(local_masks[(size_t)st.id]));
-          st.id = it->second;
+          int& slot = remap[(size_t)st.id - lm_mark];
+          if (slot < 0) {
+            slot = (int)(lm_mark + kept.size());
+            kept.push_back(std::move(local_masks[(size_t)st.id]));
+          }
+          st.id = slot;
         }
       }
       int64_t kept_bytes = 0;
@@ -2609,7 +2637,14 @@ struct SegTracer {
         if ((size_t)src_slot < nan_guard_slots.size())
           nan_guard_slots[(size_t)src_slot] = 1;
         spec_nan_guard_ifs.insert(oi.v);
-        spec_nan_guard_src_slot[oi.v] = src_slot;
+        bool found_sn = false;
+        for (auto& kv : spec_nan_guard_src_slot)
+          if (kv.first == oi.v) {
+            kv.second = src_slot;
+            found_sn = true;
+            break;
+          }
+        if (!found_sn) spec_nan_guard_src_slot.push_back({oi.v, src_slot});
         approved_nan_bool_ = cond_v;
         set_sym(m.out(op, 0).v, SymTag{});
         return true;
@@ -2619,7 +2654,14 @@ struct SegTracer {
         if ((size_t)src_slot < nan_guard_slots.size())
           nan_guard_slots[(size_t)src_slot] = 1;
         spec_nan_guard_ifs.insert(oi.v);
-        spec_nan_guard_src_slot[oi.v] = src_slot;
+        bool found_sn = false;
+        for (auto& kv : spec_nan_guard_src_slot)
+          if (kv.first == oi.v) {
+            kv.second = src_slot;
+            found_sn = true;
+            break;
+          }
+        if (!found_sn) spec_nan_guard_src_slot.push_back({oi.v, src_slot});
         const OpId yid = trace_region(op.region_id(1));
         if (!ok || !yid.valid()) return true;
         const Op yop = m.op(yid);
@@ -3199,7 +3241,7 @@ struct SegPlan {
   std::vector<uint8_t> out_used_outside;
   std::vector<uint8_t> nan_guard_slots;
   std::unordered_set<uint32_t> spec_nan_guard_ifs;
-  std::unordered_map<uint32_t, int> spec_nan_guard_src_slot;
+  std::vector<std::pair<uint32_t, int>> spec_nan_guard_src_slot;
   std::vector<std::vector<uint8_t>> ever_written_masks;
   bool body_has_target_add = false;
   bool any_compensated = false;
@@ -3386,7 +3428,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
 
   // Evaluate outer data ops in topological order.
   {
-    std::unordered_map<uint32_t, uint8_t> outer_ok;
+    std::vector<uint8_t> outer_ok(m.num_ops(), 0);
     int64_t outer_budget = kSegMaxInnerForTrips * 64;
     for (size_t i = 0; i < outer_fold_count; ++i) {
       const OpId oid = fold_ops[i];
@@ -3398,7 +3440,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
       bool inputs_ok = true;
       auto val_ok = [&](ValueId iv) {
         return iv.valid() && iv.v < def.size() && def[iv.v].valid() &&
-               outer_ok[def[iv.v].v];
+               def[iv.v].v < outer_ok.size() && outer_ok[def[iv.v].v];
       };
       for (int j = 0; j < o.n_in; ++j) {
         if (!val_ok(m.in(o, j))) {
@@ -3435,7 +3477,8 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
       const ValueId iv = m.in(op, 2 + k);
       const int64_t sz = m.type(iv).size();
       if (sz < 0 || sz > kSegMaxDataElems) continue;
-      if (iv.v < def.size() && def[iv.v].valid() && outer_ok[def[iv.v].v]) {
+      if (iv.v < def.size() && def[iv.v].valid() &&
+          def[iv.v].v < outer_ok.size() && outer_ok[def[iv.v].v]) {
         const double* p = ev.value(iv);
         init_data[(size_t)k].emplace(p, p + sz);
       }
@@ -3451,7 +3494,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     std::vector<DataVec> final_data;
     std::vector<uint8_t> saved_nan_guards;
     std::unordered_set<uint32_t> saved_spec_nan_ifs;
-    std::unordered_map<uint32_t, int> saved_spec_nan_src;
+    std::vector<std::pair<uint32_t, int>> saved_spec_nan_src;
   };
   CachedPostA cached_from_none;
 
@@ -3476,7 +3519,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     std::vector<DataVec> final_data((size_t)K);
     std::vector<uint8_t> saved_nan_guards((size_t)K, 0);
     std::unordered_set<uint32_t> saved_spec_nan_ifs;
-    std::unordered_map<uint32_t, int> saved_spec_nan_src;
+    std::vector<std::pair<uint32_t, int>> saved_spec_nan_src;
 
     if (reuse_a && reuse_a->valid) {
       force_overlay = reuse_a->force_overlay;
@@ -3769,8 +3812,16 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     out_plan->ever_written_masks = ever_written;
     for (uint32_t if_id : tr.spec_nan_guard_ifs)
       out_plan->spec_nan_guard_ifs.insert(if_id);
-    for (const auto& [if_id, sl] : tr.spec_nan_guard_src_slot)
-      out_plan->spec_nan_guard_src_slot[if_id] = sl;
+    for (const auto& [if_id, sl] : tr.spec_nan_guard_src_slot) {
+      bool found_sn = false;
+      for (auto& kv : out_plan->spec_nan_guard_src_slot)
+        if (kv.first == if_id) {
+          kv.second = sl;
+          found_sn = true;
+          break;
+        }
+      if (!found_sn) out_plan->spec_nan_guard_src_slot.push_back({if_id, sl});
+    }
     if (!out_plan->spec_nan_guard_ifs.empty()) {
       for (int k = 0; k < K; ++k) {
         if (is_scatter_sum[(size_t)k]) continue;
@@ -3972,8 +4023,9 @@ std::shared_ptr<ParForFallback> build_parfor_fallback(
     const ValueId pv = fbb.param(pt, /*static_var=*/svar, /*active=*/act);
     fb_src_cap->push_back(cap_idx);
     fb_at->push_back(fb_flat);
-    fb_ins.push_back(
-        LiveIn{"fb_" + std::to_string(fb_ins.size()), pt.size(), act, svar});
+    char fb_name[32];
+    std::snprintf(fb_name, sizeof(fb_name), "fb_%zu", fb_ins.size());
+    fb_ins.push_back(LiveIn{fb_name, pt.size(), act, svar});
     fb_flat += pt.size();
     return pv;
   };
@@ -4182,7 +4234,7 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
 
   IrRegionCloner cc{m, *cm};
   cc.spec_nan_guard_ifs = plan.spec_nan_guard_ifs;
-  std::unordered_map<int, ValueId> slot_ew_tbl;
+  std::vector<ValueId> slot_ew_tbl((size_t)std::max(0, K));
   for (const auto& [if_id, sl] : plan.spec_nan_guard_src_slot) {
     if (sl < 0 || sl >= K) continue;
     if (plan.slot_class[(size_t)sl] != SlotClass::Hybrid) continue;
@@ -4190,18 +4242,16 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
     const auto& ew = plan.ever_written_masks[(size_t)sl];
     const Type st = m.type(m.out(orig_for, sl));
     if ((int64_t)ew.size() != st.size()) continue;
-    auto it = slot_ew_tbl.find(sl);
-    if (it == slot_ew_tbl.end()) {
+    if (!slot_ew_tbl[(size_t)sl].valid()) {
       DataVec ew_d(ew.size(), 0.0);
       for (size_t e = 0; e < ew.size(); ++e) ew_d[e] = ew[e] ? 1.0 : 0.0;
       Type et = st;
       et.elem = Elem::I32;
       et.flags &= (uint8_t)~kNeedsAdjoint;
-      const ValueId tv = emit_data_arg_typed(
+      slot_ew_tbl[(size_t)sl] = emit_data_arg_typed(
           *cm, et, ew_d, &cm->regions[cm->functions[child_fn].body.v].ops);
-      it = slot_ew_tbl.emplace(sl, tv).first;
     }
-    cc.spec_guard_ew_tbl[if_id] = it->second;
+    cc.spec_guard_ew_tbl[if_id] = slot_ew_tbl[(size_t)sl];
   }
   for (int k = 0; k < K; ++k) {
     if (plan.slot_class[(size_t)k] != SlotClass::ScatterSum) continue;
@@ -4210,14 +4260,22 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
     cc.drop_ops.insert(sp.drop_adds.begin(), sp.drop_adds.end());
     cc.insert_to_delta.insert(sp.insert_to_delta.begin(),
                               sp.insert_to_delta.end());
+    auto get_drop_mask =
+        [](std::vector<std::pair<uint32_t, std::vector<uint8_t>>>& tbl,
+           uint32_t key) -> std::vector<uint8_t>& {
+      for (auto& kv : tbl)
+        if (kv.first == key) return kv.second;
+      tbl.push_back({key, {}});
+      return tbl.back().second;
+    };
     for (const auto& [iid, dv] : sp.drop_if_outs) {
-      auto& dst_dv = cc.drop_if_outs[iid];
+      auto& dst_dv = get_drop_mask(cc.drop_if_outs, iid);
       if (dst_dv.empty()) dst_dv.assign(dv.size(), 0);
       for (size_t j = 0; j < dv.size(); ++j)
         if (dv[j]) dst_dv[j] = 1;
     }
     for (const auto& [fid, dv] : sp.drop_for_slots) {
-      auto& dst_dv = cc.drop_for_slots[fid];
+      auto& dst_dv = get_drop_mask(cc.drop_for_slots, fid);
       if (dst_dv.empty()) dst_dv.assign(dv.size(), 0);
       for (size_t j = 0; j < dv.size(); ++j)
         if (dv[j]) dst_dv[j] = 1;
@@ -4233,8 +4291,10 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
     captured_vals.push_back(ov);
     captured_active.push_back(act);
     cap_at.push_back(flat_at);
-    ins.push_back(LiveIn{"cap_" + std::to_string(captured_vals.size() - 1),
-                         pt.size(), act, svar});
+    char cap_name[32];
+    std::snprintf(cap_name, sizeof(cap_name), "cap_%zu",
+                  captured_vals.size() - 1);
+    ins.push_back(LiveIn{cap_name, pt.size(), act, svar});
     flat_at += pt.size();
     return pv;
   };

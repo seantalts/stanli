@@ -96,6 +96,49 @@ bool can_fuse_cmp(const Function& fn, const Inst& user, uint32_t cmp,
   return k != Cond::Eq && k != Cond::Ne;
 }
 
+namespace {
+
+// Stable sort of `ids` by signed `start[id]` via a single uint64_t sort,
+// avoiding separate std::stable_sort / inplace_merge instantiations.
+void sort_by_start(std::vector<uint32_t>& ids,
+                   const std::vector<int32_t>& start) {
+  const size_t n = ids.size();
+  if (n < 2) return;
+  std::vector<uint64_t> keys;
+  keys.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t s = static_cast<uint32_t>(start[ids[i]]) ^ 0x80000000u;
+    keys.push_back((s << 32) | static_cast<uint32_t>(i));
+  }
+  std::sort(keys.begin(), keys.end());
+  std::vector<uint32_t> sorted;
+  sorted.reserve(n);
+  for (uint64_t k : keys) sorted.push_back(ids[static_cast<uint32_t>(k)]);
+  ids.swap(sorted);
+}
+
+std::vector<int32_t>& slot_bucket(
+    std::vector<std::pair<int, std::vector<int32_t>>>& buckets, int bytes) {
+  for (auto& kv : buckets)
+    if (kv.first == bytes) return kv.second;
+  buckets.emplace_back(bytes, std::vector<int32_t>{});
+  return buckets.back().second;
+}
+
+bool verify_fail(std::string* err, const char* fmt, ...) {
+  if (err) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    *err = std::string("regalloc verify: ") + buf;
+  }
+  return false;
+}
+
+}  // namespace
+
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k) {
@@ -113,7 +156,7 @@ std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
     if (start[i] < end[i] && w[i] > 0) idx.push_back((uint32_t)i);
   auto by_start = [&](uint32_t a, uint32_t b) { return start[a] < start[b]; };
   if (!std::is_sorted(idx.begin(), idx.end(), by_start))
-    std::stable_sort(idx.begin(), idx.end(), by_start);
+    sort_by_start(idx, start);
 
   // Within a group, nodes are the distinct endpoints in order. A chain
   // edge of capacity k and cost 0 joins each node to the next; each
@@ -233,36 +276,6 @@ std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
   }
   return picked;
 }
-
-namespace {
-
-void sort_by_start(std::vector<uint32_t>& ids,
-                   const std::vector<int32_t>& start) {
-  std::stable_sort(ids.begin(), ids.end(),
-                   [&](uint32_t a, uint32_t b) { return start[a] < start[b]; });
-}
-
-std::vector<int32_t>& slot_bucket(
-    std::vector<std::pair<int, std::vector<int32_t>>>& buckets, int bytes) {
-  for (auto& kv : buckets)
-    if (kv.first == bytes) return kv.second;
-  buckets.emplace_back(bytes, std::vector<int32_t>{});
-  return buckets.back().second;
-}
-
-bool verify_fail(std::string* err, const char* fmt, ...) {
-  if (err) {
-    char buf[256];
-    va_list ap;
-    va_start(ap, fmt);
-    std::vsnprintf(buf, sizeof(buf), fmt, ap);
-    va_end(ap);
-    *err = std::string("regalloc verify: ") + buf;
-  }
-  return false;
-}
-
-}  // namespace
 
 bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
               Allocation& out, std::string* err, uint64_t stress) {
@@ -758,26 +771,37 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   for (int cls = 0; cls < 2; ++cls) {
     const int k = ri.norder[cls];
     std::vector<uint32_t> vs;
-    std::vector<std::pair<int32_t, int>> ev;
+    std::vector<uint64_t> ev;
+    auto pack_ev = [](int32_t pos, uint32_t tag) {
+      const uint64_t p = static_cast<uint32_t>(pos) ^ 0x80000000u;
+      return (p << 32) | tag;
+    };
+    auto ev_pos = [](uint64_t e) {
+      return static_cast<int32_t>(static_cast<uint32_t>(e >> 32) ^ 0x80000000u);
+    };
     for (uint32_t v : ivs) {
       if (reg_class(fn.insts[v].type) != cls || remat(v) || to_slot[v])
         continue;
       vs.push_back(v);
-      ev.push_back({start[v], 1});
-      ev.push_back({end[v], -1});
+      ev.push_back(pack_ev(start[v], 1u));
+      ev.push_back(pack_ev(end[v], 0u));
     }
     std::sort(ev.begin(), ev.end());  // at equal positions, ends first
     // Positions from which more than k values are live, to the next event.
     std::vector<int32_t> over;  // pairs: from, to
     int live = 0;
     for (size_t i = 0; i < ev.size(); ++i) {
-      live += ev[i].second;
-      if (live > k && i + 1 < ev.size() && ev[i + 1].first > ev[i].first) {
-        if (!over.empty() && over.back() == ev[i].first)
-          over.back() = ev[i + 1].first;
-        else {
-          over.push_back(ev[i].first);
-          over.push_back(ev[i + 1].first);
+      live += (ev[i] & 1u) ? 1 : -1;
+      const int32_t p0 = ev_pos(ev[i]);
+      if (live > k && i + 1 < ev.size()) {
+        const int32_t p1 = ev_pos(ev[i + 1]);
+        if (p1 > p0) {
+          if (!over.empty() && over.back() == p0)
+            over.back() = p1;
+          else {
+            over.push_back(p0);
+            over.push_back(p1);
+          }
         }
       }
     }
