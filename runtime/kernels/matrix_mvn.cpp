@@ -367,9 +367,7 @@ double mnc_direct_fwd(KernelCtx& ctx) {
       inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
     dense_blas::trmv_lower(false, n, inv_L.data(), n, hp);
     const double* inv_Lp = inv_L.data();
-    double sum_log_diag = 0.0;
-    for (int64_t i = 0; i < n; ++i) sum_log_diag += std::log(inv_Lp[i * n + i]);
-    logp += sum_log_diag;
+    logp += inv_L.diagonal().array().log().sum();
     if (record) {
       std::fill_n(ctx.scratch, 2 * n, 0.0);
       double* sp = mark.alloc<double>(ns);
@@ -386,9 +384,7 @@ double mnc_direct_fwd(KernelCtx& ctx) {
         for (int64_t i = j + 1; i < n; ++i) col[i] = sp[i] * hj;
       }
     }
-    double sq = 0.0;
-    for (int64_t i = 0; i < n; ++i) sq += hp[i] * hp[i];
-    logp -= 0.5 * sq;
+    logp -= 0.5 * Eigen::Map<const VecD>(hp, n).squaredNorm();
     return logp;
   }
 
