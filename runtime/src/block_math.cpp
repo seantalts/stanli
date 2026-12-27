@@ -569,13 +569,10 @@ STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
 #endif
 }
 
-STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
-                                     double* out, int nb) noexcept {
-  if (try_dispatch_binary(a, b, out, nb, jit_tier1::Op::block_pow)) return;
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_pow);
-    return;
-  }
+template <bool ScalarExp>
+STANLI_BLOCK_ALWAYS_INLINE void block_pow_lanes(const double* a,
+                                                const double* b, double b_val,
+                                                double* out, int nb) noexcept {
 #if defined(__aarch64__) || defined(_M_ARM64) || \
     (defined(__AVX2__) && defined(__FMA__))
   alignas(64) double ph[kB];
@@ -584,13 +581,13 @@ STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
     const double* xa = a + off;
-    const double* xb = b + off;
+    const double* xb = ScalarExp ? nullptr : (b + off);
     double* y = out + off;
     int special = 0;
     STANLI_LANES
     for (int i = 0; i < m; ++i) {
       const double x = xa[i];
-      const double e = xb[i];
+      const double e = ScalarExp ? b_val : xb[i];
       const bool x_ok =
           (x >= kMinNorm) & (x <= kMaxNorm) & (std::fabs(x - 1.0) >= 0x1.0p-7);
       const Dd la = log_dd_pow_lane(x_ok ? x : 2.0);
@@ -610,13 +607,48 @@ STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
     for (int i = 0; i < m; ++i) y[i] = exp_dd_pow_lane(ph[i], pl[i]);
     if (special) [[unlikely]] {
       for (int i = 0; i < m; ++i) {
-        if (bad[i]) y[i] = std::pow(xa[i], xb[i]);
+        if (bad[i]) y[i] = std::pow(xa[i], ScalarExp ? b_val : xb[i]);
       }
     }
   }
 #else
-  for (int i = 0; i < nb; ++i) out[i] = std::pow(a[i], b[i]);
+  for (int i = 0; i < nb; ++i)
+    out[i] = std::pow(a[i], ScalarExp ? b_val : b[i]);
 #endif
+}
+
+STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
+                                     double* out, int nb) noexcept {
+  if (try_dispatch_binary(a, b, out, nb, jit_tier1::Op::block_pow)) return;
+  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
+    run_binary_overlap(a, b, out, nb, block_pow);
+    return;
+  }
+  block_pow_lanes<false>(a, b, 0.0, out, nb);
+}
+
+STANLI_BLOCK_NOINLINE void block_pow_scalar_exp(const double* a, double b,
+                                                double* out, int nb) noexcept {
+  if (buffers_overlap(a, out, nb)) [[unlikely]] {
+    run_unary_overlap(a, out, nb, [b](const double* s, double* d, int m) {
+      block_pow_scalar_exp(s, b, d, m);
+    });
+    return;
+  }
+  if (nb >= jit_tier1::kMinBlockN) {
+    if (const auto fp = jit_tier1::dispatch_op<jit_tier1::BlockBinaryFn>(
+            jit_tier1::Op::block_pow)) {
+      alignas(64) double bbuf[kB];
+      const int fill = nb < kB ? nb : kB;
+      for (int i = 0; i < fill; ++i) bbuf[i] = b;
+      for (int off = 0; off < nb; off += kB) {
+        const int m = (nb - off) < kB ? (nb - off) : kB;
+        call_jit(fp, a + off, bbuf, out + off, m);
+      }
+      return;
+    }
+  }
+  block_pow_lanes<true>(a, nullptr, b, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_expm1(const double* in, double* out,

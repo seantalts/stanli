@@ -35,6 +35,8 @@ void block_exp(const double* in, double* out, int nb) noexcept;
 void block_log1p_unchecked(const double* in, double* out, int nb) noexcept;
 void block_log1m_unchecked(const double* in, double* out, int nb) noexcept;
 void block_pow(const double* a, const double* b, double* out, int nb) noexcept;
+void block_pow_scalar_exp(const double* a, double b, double* out,
+                          int nb) noexcept;
 void block_expm1(const double* in, double* out, int nb) noexcept;
 void block_sinh(const double* in, double* out, int nb) noexcept;
 void block_cosh(const double* in, double* out, int nb) noexcept;

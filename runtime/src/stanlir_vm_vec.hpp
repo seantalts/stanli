@@ -341,9 +341,11 @@ inline constexpr bool unary_uses_block_math(UnaryOp u, int64_t len,
 
 inline constexpr bool binary_uses_block_math(BinaryOp b, int64_t len,
                                              uint8_t strides) noexcept {
-  if (strides != 3 || len <= kBlockPowMinLen ||
+  if (len <= kBlockPowMinLen ||
       len > static_cast<int64_t>(std::numeric_limits<int>::max()) - 1024)
     return false;
+  if (b == BinaryOp::Pow && strides == 2) return true;
+  if (strides != 3) return false;
   switch (b) {
     case BinaryOp::Pow:
     case BinaryOp::LogSumExp:
@@ -684,7 +686,10 @@ template <BinaryOp OP>
         // run_binary_overlap guard sees the full extent on aliased slices.
         switch (bop) {
           case BinaryOp::Pow:
-            block_math::block_pow(av, bv, yv, nb);
+            if (strides == 2)
+              block_math::block_pow_scalar_exp(av, bv[0], yv, nb);
+            else
+              block_math::block_pow(av, bv, yv, nb);
             return;
           case BinaryOp::LogSumExp:
             block_math::block_log_sum_exp(av, bv, yv, nb);

@@ -2246,8 +2246,8 @@ void check_lockstep_block_math_dispatch() {
     expect_true("binary n=17 on", vmvec::binary_uses_block_math(b, 17, 3));
     expect_true("binary stride=1 off",
                 !vmvec::binary_uses_block_math(b, 32, 1));
-    expect_true("binary stride=2 off",
-                !vmvec::binary_uses_block_math(b, 32, 2));
+    expect_true("binary stride=2", vmvec::binary_uses_block_math(b, 32, 2) ==
+                                       (b == BinaryOp::Pow));
     expect_true("binary near-INT_MAX off",
                 !vmvec::binary_uses_block_math(b, kMaxInt, 3));
   }
@@ -2360,6 +2360,91 @@ void check_lockstep_block_math_dispatch() {
           block_multiply_log);
   check_b("velem_bin Atan2 bits", BinaryOp::Atan2, block_atan2);
   check_b("velem_bin Hypot bits", BinaryOp::Hypot, block_hypot);
+
+  // block_pow_scalar_exp: bitwise parity vs block_pow(splatted b), special
+  // fallback lanes, in-place a == out, shifted overlap, and bv[0] aliasing yv.
+  {
+    const double specials[] = {
+        0.0,    -0.0,  -2.0, 1.0,   std::nextafter(1.0, kInf),
+        1e-200, 1e200, kInf, -kInf, kNaN};
+    const double exps[] = {2.0, -1.5, 0.0, -0.0, 0.5, 3.7, kInf, -kInf, kNaN};
+    int sp_bad = 0;
+    for (int nb : {0, 1, 17, 40, 64, 100}) {
+      std::vector<double> sa(static_cast<size_t>(nb) + 6, 0.0);
+      for (int i = 0; i < nb; ++i) {
+        sa[static_cast<size_t>(i)] =
+            i < (int)std::size(specials) ? specials[i] : (0.15 + 0.17 * i);
+      }
+      for (double bv : exps) {
+        std::vector<double> sb(static_cast<size_t>(nb), bv);
+        std::vector<double> got(static_cast<size_t>(nb) + 6, -123.0);
+        std::vector<double> want(static_cast<size_t>(nb), -456.0);
+        block_pow_scalar_exp(sa.data(), bv, got.data(), nb);
+        block_pow(sa.data(), sb.data(), want.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(got[static_cast<size_t>(i)],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(got[static_cast<size_t>(i)],
+                              want[static_cast<size_t>(i)]);
+        }
+        // In-place a == out (critical: fallback re-reads xa[i] after writing
+        // y[i]).
+        std::vector<double> ip = sa;
+        block_pow_scalar_exp(ip.data(), bv, ip.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(ip[static_cast<size_t>(i)],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(ip[static_cast<size_t>(i)],
+                              want[static_cast<size_t>(i)]);
+        }
+        // Shifted overlap: out = buf + 3, a = buf.
+        std::vector<double> ov1 = sa;
+        block_pow_scalar_exp(ov1.data(), bv, ov1.data() + 3, nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(ov1[static_cast<size_t>(i) + 3],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(ov1[static_cast<size_t>(i) + 3],
+                              want[static_cast<size_t>(i)]);
+        }
+        // Reverse shifted overlap: a = buf + 3, out = buf.
+        std::vector<double> ov2(static_cast<size_t>(nb) + 6, 0.0);
+        std::copy(sa.begin(), sa.begin() + nb, ov2.begin() + 3);
+        block_pow_scalar_exp(ov2.data() + 3, bv, ov2.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(ov2[static_cast<size_t>(i)],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(ov2[static_cast<size_t>(i)],
+                              want[static_cast<size_t>(i)]);
+        }
+      }
+      if (nb >= 17) {
+        // velem_bin_dispatch with strides == 2 and &bv[0] aliasing inside
+        // [yv, yv + nb) (both yv[0] and yv[5]).
+        std::vector<double> ab(static_cast<size_t>(nb));
+        for (int i = 0; i < nb; ++i) {
+          ab[static_cast<size_t>(i)] =
+              i < (int)std::size(specials) ? specials[i] : (0.15 + 0.17 * i);
+        }
+        for (int alias_idx : {0, 5}) {
+          std::vector<double> dst(static_cast<size_t>(nb), 99.0);
+          dst[static_cast<size_t>(alias_idx)] = 2.5;
+          std::vector<double> sb(static_cast<size_t>(nb), 2.5);
+          std::vector<double> want(static_cast<size_t>(nb), -1.0);
+          block_pow(ab.data(), sb.data(), want.data(), nb);
+          vmvec::velem_bin_dispatch(dst.data(), ab.data(),
+                                    dst.data() + alias_idx, nb, BinaryOp::Pow,
+                                    2, false);
+          for (int i = 0; i < nb; ++i) {
+            sp_bad += !same_bits(dst[static_cast<size_t>(i)],
+                                 want[static_cast<size_t>(i)]) &&
+                      !both_nan(dst[static_cast<size_t>(i)],
+                                want[static_cast<size_t>(i)]);
+          }
+        }
+      }
+    }
+    expect_eq("block_pow_scalar_exp parity and overlap", (double)sp_bad, 0.0);
+  }
 }
 
 }  // namespace

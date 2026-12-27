@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -274,6 +275,105 @@ int main() {
                           counts);
   check_int_binary<false>("rising_factorial", OP_RISING_FACTORIAL, ps, counts);
   check_int_binary<false>("ldexp", OP_LDEXP, xs, {-2, 0, 1, 5});
+
+  // Scalar-exponent block pow (len > kBlockPowMinLen, strides == 2):
+  // verify forward values and exact pow_rule gradients (interp + native).
+  {
+    constexpr size_t kN = 40;
+    const auto check_pow_vs = [&](const std::string& tag,
+                                  const std::vector<double>& av, double b,
+                                  bool check_grad) {
+      stanli::ir::LowerResult r;
+      std::vector<double> in;
+      if (check_grad) {
+        FunDef f;
+        f.name = "pow_cb";
+        f.arg_names = {"t", "y", "b"};
+        f.arg_views = {arg_view(1), arg_view(kN), arg_view(1)};
+        f.results = {arg_view(kN)};
+        f.body = {returning(
+            call_expr("pow", {variable("y", kN), variable("b", 1)}, kN))};
+        const std::map<std::string, const FunDef*> defs{{f.name, &f}};
+        stanli::ir::CallbackArg b_arg = real_arg(1);
+        b_arg.is_param = true;
+        r = stanli::ir::compile_ode_callback(f, defs, (int)kN, {b_arg}, false);
+        in.push_back(0.0);  // t
+        in.insert(in.end(), av.begin(), av.end());
+        in.push_back(b);
+      } else {
+        FunDef f = binary_fun("pow", kN, 1);
+        const std::map<std::string, const FunDef*> defs{{f.name, &f}};
+        r = stanli::ir::compile_standalone_function(
+            f, defs, {real_arg(kN), real_arg(1)}, false);
+        in = av;
+        in.push_back(b);
+      }
+      if (!r.ok) {
+        ++failures;
+        std::printf("FAIL %-32s compile refused: %s\n", tag.c_str(),
+                    r.why.c_str());
+        return;
+      }
+      std::vector<double> ref_val(kN), ref_da(kN);
+      double ref_db = 0.0;
+      if (check_grad) {
+        for (size_t i = 0; i < kN; ++i) {
+          stan::math::var va = av[i];
+          stan::math::var vb = b;
+          stan::math::var vy = stan::math::pow(va, vb);
+          vy.grad();
+          ref_val[i] = vy.val();
+          // StanLIR's pow_rule guards the subnormal-result branch
+          // (0 < a < 1, |y| < DBL_MIN) instead of underflowing b*y/a to 0.
+          if (av[i] > 0.0 && av[i] < 1.0 &&
+              std::fabs(ref_val[i]) < std::numeric_limits<double>::min() &&
+              std::isfinite(b)) {
+            ref_da[i] = b * std::pow(av[i], b - 1.0);
+          } else {
+            ref_da[i] = va.adj();
+          }
+          ref_db += vb.adj();
+          stan::math::recover_memory();
+        }
+      } else {
+        for (size_t i = 0; i < kN; ++i) ref_val[i] = std::pow(av[i], b);
+      }
+      const std::vector<double> seeds(kN, 1.0);
+      for (bool allow_native : {false, true}) {
+        stanli::ir::StanLirRunner run(r.program, allow_native);
+        std::vector<double> out(kN);
+        std::vector<double> grad(in.size());
+        const std::string eng = allow_native ? " jit" : " interp";
+        if (check_grad) {
+          run.forward(in.data(), out.data());
+          run.reverse(seeds.data(), 0.0, grad.data());
+        } else {
+          run.forward_values(in.data(), out.data());
+        }
+        for (size_t i = 0; i < kN; ++i) {
+          expect_close(tag + eng + " val[" + std::to_string(i) + "]", out[i],
+                       ref_val[i], 2);
+          if (check_grad) {
+            expect_close(tag + eng + " da[" + std::to_string(i) + "]",
+                         grad[i + 1], ref_da[i], 2);
+          }
+        }
+        if (check_grad) {
+          expect_close(tag + eng + " db", grad[kN + 1], ref_db, 4);
+        }
+      }
+    };
+
+    std::vector<double> av_grad(kN);
+    for (size_t i = 0; i < kN; ++i) av_grad[i] = 0.25 + 0.08 * (double)i;
+    av_grad[0] = 0.0;     // guarded zero-base lane
+    av_grad[1] = 1e-200;  // subnormal/tiny positive lane
+    av_grad[2] = 1.0;     // unit base lane
+    check_pow_vs("pow vs40 grad b=2.0", av_grad, 2.0, true);
+    check_pow_vs("pow vs40 grad b=1.7", av_grad, 1.7, true);
+    check_pow_vs("pow vs40 fwd b=inf", av_grad,
+                 std::numeric_limits<double>::infinity(), false);
+  }
 
   if (failures == 0) std::printf("test_stanlir_binary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
