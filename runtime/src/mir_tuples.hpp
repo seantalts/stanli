@@ -235,6 +235,26 @@ inline std::optional<OutputName> output_name(
   return out;
 }
 
+// Flat storage element index for a tuple/complex leaf's `index` within `dims`.
+// Outer array dimensions are row-major; an innermost complex matrix's (r, c)
+// dimensions are column-major to match StanLIR's Eigen matrix arena layout.
+inline int64_t element_storage_index(const std::vector<int64_t>& dims,
+                                     const std::vector<int64_t>& index,
+                                     bool complex_matrix_index) {
+  int64_t element = 0;
+  const size_t row_major_end =
+      complex_matrix_index ? index.size() - 2 : index.size();
+  for (size_t d = 0; d < row_major_end; ++d)
+    element = element * dims[d] + index[d];
+  if (complex_matrix_index) {
+    const int64_t rows = dims[index.size() - 2];
+    const int64_t cols = dims[index.size() - 1];
+    element = element * (rows * cols) + index[index.size() - 1] * rows +
+              index[index.size() - 2];
+  }
+  return element;
+}
+
 // Give each MultiAssign target the view and adlevel of its declaration.
 void finish_multi_assigns(Program& program);
 

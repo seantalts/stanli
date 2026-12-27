@@ -187,8 +187,13 @@ struct CompiledModel {
     // the first index fastest, and within an element each component's,
     // nested tuple arrays the same way: the order stanc3 reads them.
     struct Leaf {
+      // Negative component sentinels in `path` mark a complex value's
+      // `.real` / `.imag` split (distinct from 1-based tuple slot indices).
+      static constexpr int kComplexRealComponent = -1;
+      static constexpr int kComplexImagComponent = -2;
       // Per tuple level: the array dimensions of `dims` before the level,
-      // and the component it selects, from 1.
+      // and the component it selects (1-based for tuples, or the negative
+      // complex sentinels above).
       std::vector<std::pair<size_t, int>> path;
       // The enclosing tuple arrays' dimensions, then one element's free
       // dimensions, as `dims` above.

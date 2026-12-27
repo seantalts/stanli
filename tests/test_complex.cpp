@@ -61,27 +61,25 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
   expect_true(tag + ": program non-null", prog != nullptr);
   if (prog->module) {
     ir::VerifyError ve;
-    expect_true(tag + ": IR valid: " + ve.message,
-                ir::verify_module(*prog->module, ir::IrStage::Core, &ve,
-                                  tag.c_str()));
+    expect_true(
+        tag + ": IR valid: " + ve.message,
+        ir::verify_module(*prog->module, ir::IrStage::Core, &ve, tag.c_str()));
   }
   const int64_t n_out = prog->n_outputs();
 
   ir::StanLirRunner interp(prog, /*allow_native=*/false);
   std::vector<double> out_i(static_cast<size_t>(n_out), 0.0);
   std::vector<double> grad_i(q.size(), 0.0);
-  const double lp_i = interp.gradient(
-      nullptr, q.empty() ? nullptr : q.data(),
-      out_i.empty() ? nullptr : out_i.data(),
-      grad_i.empty() ? nullptr : grad_i.data());
+  const double lp_i = interp.gradient(nullptr, q.empty() ? nullptr : q.data(),
+                                      out_i.empty() ? nullptr : out_i.data(),
+                                      grad_i.empty() ? nullptr : grad_i.data());
 
   ir::StanLirRunner jit(prog, /*allow_native=*/true);
   std::vector<double> out_j(static_cast<size_t>(n_out), 0.0);
   std::vector<double> grad_j(q.size(), 0.0);
-  const double lp_j = jit.gradient(
-      nullptr, q.empty() ? nullptr : q.data(),
-      out_j.empty() ? nullptr : out_j.data(),
-      grad_j.empty() ? nullptr : grad_j.data());
+  const double lp_j = jit.gradient(nullptr, q.empty() ? nullptr : q.data(),
+                                   out_j.empty() ? nullptr : out_j.data(),
+                                   grad_j.empty() ? nullptr : grad_j.data());
 
   expect_near(tag + ": lp interp vs jit", lp_i, lp_j, 1e-13);
   for (size_t k = 0; k < q.size(); ++k)
@@ -96,10 +94,10 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
   if (cm.write_array && !cm.write_array->truncated) {
     if (cm.write_array->program.program->module) {
       ir::VerifyError ve;
-      expect_true(tag + ": wa IR valid: " + ve.message,
-                  ir::verify_module(*cm.write_array->program.program->module,
-                                    ir::IrStage::Core, &ve,
-                                    (tag + ":wa").c_str()));
+      expect_true(
+          tag + ": wa IR valid: " + ve.message,
+          ir::verify_module(*cm.write_array->program.program->module,
+                            ir::IrStage::Core, &ve, (tag + ":wa").c_str()));
     }
     out.wa_names = CompiledModel::csv_names(cm.write_array->columns);
     int64_t n_cols = 0;
@@ -108,14 +106,17 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
     std::vector<double> wa_jit(static_cast<size_t>(n_cols), 0.0);
     ir::StanLirRunner wa_i(cm.write_array->program.program, false);
     ir::StanLirRunner wa_j(cm.write_array->program.program, true);
-    wa_i.write_array(q.empty() ? nullptr : q.data(),
-                     out.write_array.empty() ? nullptr
-                                             : out.write_array.data());
+    wa_i.write_array(
+        q.empty() ? nullptr : q.data(),
+        out.write_array.empty() ? nullptr : out.write_array.data());
     wa_j.write_array(q.empty() ? nullptr : q.data(),
                      wa_jit.empty() ? nullptr : wa_jit.data());
-    for (size_t k = 0; k < out.write_array.size(); ++k)
+    for (size_t k = 0; k < out.write_array.size(); ++k) {
+      if (std::isnan(out.write_array[k]) && std::isnan(wa_jit[k])) continue;
+      if (out.write_array[k] == wa_jit[k]) continue;
       expect_near(tag + ": wa[" + std::to_string(k) + "] interp vs jit",
                   out.write_array[k], wa_jit[k], 1e-13);
+    }
   }
   return out;
 }
@@ -205,10 +206,10 @@ void test_scalar_arithmetic_and_io() {
                                                  "w.imag"};
   expect_true("scalar_arith: unc_names", res.unc_names == expected_unc);
   const std::vector<std::string> expected_wa = {
-      "z.real",       "z.imag",       "w.real",       "w.imag",
-      "sum_zw.real",  "sum_zw.imag",  "prod_zw.real", "prod_zw.imag",
+      "z.real",       "z.imag",       "w.real",        "w.imag",
+      "sum_zw.real",  "sum_zw.imag",  "prod_zw.real",  "prod_zw.imag",
       "quot_zw.real", "quot_zw.imag", "quot_zw2.real", "quot_zw2.imag",
-      "cj.real",      "cj.imag",      "pr.real",      "pr.imag",
+      "cj.real",      "cj.imag",      "pr.real",       "pr.imag",
       "zgq.real",     "zgq.imag"};
   expect_true("scalar_arith: wa_names", res.wa_names == expected_wa);
   const C zgq = quot_zw + z1 - z2;
@@ -268,12 +269,12 @@ void test_elementary_math_all_quadrants() {
     const std::vector<double> q = {z.real(), z.imag(), w.real(), w.imag()};
     EvalResult res = eval_both_engines(tag, cm, q);
 
-    const std::vector<C> refs = {
-        std::exp(z),    std::log(z),   std::log10(z), std::sqrt(z),
-        std::pow(z, w), std::sin(z),   std::cos(z),   std::tan(z),
-        std::sinh(z),   std::cosh(z),  std::tanh(z),  std::asin(z),
-        std::acos(z),   std::atan(z),  std::asinh(z), std::acosh(z),
-        std::atanh(z)};
+    const std::vector<C> refs = {std::exp(z),   std::log(z),    std::log10(z),
+                                 std::sqrt(z),  std::pow(z, w), std::sin(z),
+                                 std::cos(z),   std::tan(z),    std::sinh(z),
+                                 std::cosh(z),  std::tanh(z),   std::asin(z),
+                                 std::acos(z),  std::atan(z),   std::asinh(z),
+                                 std::acosh(z), std::atanh(z)};
     C ref_sum(0.0, 0.0);
     for (size_t k = 0; k < refs.size(); ++k) {
       ref_sum += refs[k];
@@ -341,19 +342,17 @@ void test_containers_linalg_and_io() {
   })";
   CompiledModel cm = compile_stan_model("containers_linalg", code, data);
 
-  const std::vector<double> q = {
-      0.3, -0.2, 0.7,  0.4, -0.5, 0.8,
-      1.1, 0.2,  -0.3, 0.5, 0.4,  -0.6, 0.9, 0.1,
-      0.5, -0.4, -0.2, 0.7};
+  const std::vector<double> q = {0.3, -0.2, 0.7,  0.4,  -0.5, 0.8,
+                                 1.1, 0.2,  -0.3, 0.5,  0.4,  -0.6,
+                                 0.9, 0.1,  0.5,  -0.4, -0.2, 0.7};
   EvalResult res = eval_both_engines("containers_linalg", cm, q);
   check_finite_diff_grad("containers_linalg", cm, q, res.grad);
 
   const std::vector<std::string> expected_unc = {
-      "vp.1.real",   "vp.1.imag",   "vp.2.real",   "vp.2.imag",
-      "vp.3.real",   "vp.3.imag",   "mp.1.1.real", "mp.1.1.imag",
-      "mp.2.1.real", "mp.2.1.imag", "mp.1.2.real", "mp.1.2.imag",
-      "mp.2.2.real", "mp.2.2.imag", "ap.1.real",   "ap.1.imag",
-      "ap.2.real",   "ap.2.imag"};
+      "vp.1.real",   "vp.1.imag",   "vp.2.real",   "vp.2.imag",   "vp.3.real",
+      "vp.3.imag",   "mp.1.1.real", "mp.1.1.imag", "mp.2.1.real", "mp.2.1.imag",
+      "mp.1.2.real", "mp.1.2.imag", "mp.2.2.real", "mp.2.2.imag", "ap.1.real",
+      "ap.1.imag",   "ap.2.real",   "ap.2.imag"};
   expect_true("containers_linalg: unc_names", res.unc_names == expected_unc);
   for (size_t k = 0; k < expected_unc.size(); ++k)
     expect_true("containers_linalg: wa_names[" + std::to_string(k) + "]",
@@ -384,14 +383,13 @@ void test_containers_linalg_and_io() {
               1e-15);
 
   std::vector<double> unc(18, 0.0);
-  unconstrain_inits_json(
-      cm,
-      R"({
+  unconstrain_inits_json(cm,
+                         R"({
         "vp": [[0.3, -0.2], [0.7, 0.4], [-0.5, 0.8]],
         "mp": [[[1.1, 0.2], [0.4, -0.6]], [[-0.3, 0.5], [0.9, 0.1]]],
         "ap": [[0.5, -0.4], [-0.2, 0.7]]
       })",
-      unc.data());
+                         unc.data());
   for (size_t k = 0; k < 18; ++k)
     expect_near("containers_linalg: init[" + std::to_string(k) + "]", unc[k],
                 q[k], 1e-15);
@@ -456,9 +454,8 @@ void test_fail_closed_refusals() {
     expect_true(name + ": refused with CompileError", threw);
   };
 
-  expect_compile_refused(
-      "refuse_fft",
-      R"(
+  expect_compile_refused("refuse_fft",
+                         R"(
         data { complex_vector[4] x; }
         parameters { real a; }
         model {
@@ -466,11 +463,10 @@ void test_fail_closed_refusals() {
           target += -0.5 * a * a - sum(abs(y));
         }
       )",
-      R"({"x": [[1,0],[0,1],[-1,0],[0,-1]]})");
+                         R"({"x": [[1,0],[0,1],[-1,0],[0,-1]]})");
 
-  expect_compile_refused(
-      "refuse_eigendecompose",
-      R"(
+  expect_compile_refused("refuse_eigendecompose",
+                         R"(
         data { matrix[2, 2] A; }
         parameters { real a; }
         model {
@@ -478,19 +474,39 @@ void test_fail_closed_refusals() {
           target += -0.5 * a * a - sum(abs(ev));
         }
       )",
-      R"({"A": [[1, 2], [3, 4]]})");
+                         R"({"A": [[1, 2], [3, 4]]})");
+
+  expect_compile_refused("refuse_eigendecompose_tuple",
+                         R"(
+        data { matrix[2, 2] A; }
+        parameters { real a; }
+        model {
+          tuple(complex_matrix[2, 2], complex_vector[2]) ev = eigendecompose(A);
+          target += -0.5 * a * a - sum(abs(ev.2));
+        }
+      )",
+                         R"({"A": [[1, 2], [3, 4]]})");
+
+  expect_compile_refused("refuse_udf_overload_collision",
+                         R"(
+        functions {
+          real collide(complex z) { return get_real(z) + get_imag(z); }
+          real collide(real a, real b) { return a - b; }
+        }
+        parameters { complex z; }
+        model { target += -0.5 * collide(z) - 0.5 * collide(1.0, 2.0); }
+      )");
 
   {
     bool threw = false;
     try {
-      (void)compile_stan_model(
-          "refuse_bad_complex_json_dim",
-          R"(
+      (void)compile_stan_model("refuse_bad_complex_json_dim",
+                               R"(
             data { complex z; }
             parameters { real a; }
             model { target += -0.5 * a * a - norm(z); }
           )",
-          R"({"z": [1.0, 2.0, 3.0]})");
+                               R"({"z": [1.0, 2.0, 3.0]})");
     } catch (const std::invalid_argument& e) {
       threw = true;
       expect_true("refuse_bad_complex_json_dim: non-empty message",
@@ -499,6 +515,231 @@ void test_fail_closed_refusals() {
     expect_true("refuse_bad_complex_json_dim: refused with invalid_argument",
                 threw);
   }
+}
+
+void test_self_aliasing_and_shadowing() {
+  // P0-1 (self-aliasing assignments & shadowed complex decls) + P0-4 (real/int
+  // shadowing outer complex variable).
+  const std::string code = R"(
+    data {
+      complex_matrix[2, 2] A;
+    }
+    parameters {
+      complex z0;
+      complex w;
+      complex_vector[2] v0;
+    }
+    transformed parameters {
+      complex z_tp = z0;
+      z_tp = z_tp * w;
+      z_tp = log(z_tp);
+      z_tp = sin(z_tp);
+      z_tp = to_complex(get_imag(z_tp), get_real(z_tp));
+      complex_vector[2] v = v0;
+      v = A * v;
+    }
+    model {
+      real shadowed_sum = 0.0;
+      {
+        complex z = z0;
+        z = z * w;
+        shadowed_sum += get_real(z) + 2.0 * get_imag(z);
+      }
+      {
+        real z = 3.0;
+        z = 4.0;
+        shadowed_sum += z;
+      }
+      for (z in 1:3) {
+        shadowed_sum += z;
+      }
+      target += get_real(z_tp) - 0.5 * get_imag(z_tp) + 0.25 * shadowed_sum
+                - 0.1 * sum(abs(v));
+    }
+  )";
+  const std::string data =
+      R"({"A": [[[1.2, -0.4], [0.5, 0.3]], [[-0.6, 0.8], [0.9, -0.2]]]})";
+  CompiledModel cm = compile_stan_model("alias_shadow", code, data);
+  const std::vector<double> q = {1.3, -0.7, 0.8, 0.5, 0.4, -0.3, -0.5, 0.9};
+  EvalResult res = eval_both_engines("alias_shadow", cm, q);
+
+  const C z0(1.3, -0.7), w(0.8, 0.5);
+  C z = z0;
+  z = z * w;
+  z = std::log(z);
+  z = std::sin(z);
+  z = C(z.imag(), z.real());
+  const C z_inner = z0 * w;
+  const double shadowed_sum =
+      (z_inner.real() + 2.0 * z_inner.imag()) + 4.0 + 6.0;
+  const C a00(1.2, -0.4), a01(0.5, 0.3), a10(-0.6, 0.8), a11(0.9, -0.2);
+  const C v0(0.4, -0.3), v1(-0.5, 0.9);
+  const C mv0 = a00 * v0 + a01 * v1;
+  const C mv1 = a10 * v0 + a11 * v1;
+  const double ref_lp = z.real() - 0.5 * z.imag() + 0.25 * shadowed_sum -
+                        0.1 * (std::abs(mv0) + std::abs(mv1));
+  expect_near("alias_shadow: lp", res.lp, ref_lp, 1e-12);
+  check_finite_diff_grad("alias_shadow", cm, q, res.grad);
+}
+
+void test_tuple_complex_io_and_matrix_layout() {
+  // P0-2 (array[2] tuple(complex, real) & array[2] tuple(complex_vector[2],
+  // real))
+  // + P0-3 (non-square parameters { tuple(complex_matrix[2, 3], real) }).
+  const std::string code = R"(
+    data {
+      array[2] tuple(complex, real) td;
+      array[2] tuple(complex_vector[2], real) tdv;
+    }
+    parameters {
+      array[2] tuple(complex, real) tp;
+      tuple(complex_matrix[2, 3], real) tm;
+    }
+    model {
+      real acc = 0.0;
+      acc += 1.0 * get_real(td[1].1) + 2.0 * get_imag(td[1].1)
+             + 3.0 * get_real(td[2].1) + 4.0 * get_imag(td[2].1)
+             + 5.0 * td[1].2 + 6.0 * td[2].2;
+      acc += 0.5 * get_real(tdv[1].1[1]) + 0.7 * get_imag(tdv[1].1[2])
+             + 0.9 * get_real(tdv[2].1[1]) + 1.1 * get_imag(tdv[2].1[2]);
+      acc += -0.5 * norm(tp[1].1 - td[1].1) - 0.3 * norm(tp[2].1 - td[2].1)
+             - 0.2 * square(tp[1].2 - 1.0) - 0.4 * square(tp[2].2 + 2.0);
+      // Asymmetric weights across all 2x3 entries catch any transposition.
+      acc += -0.1 * (1.0 * get_real(tm.1[1, 1]) + 2.0 * get_imag(tm.1[1, 1])
+                     + 3.0 * get_real(tm.1[1, 2]) + 4.0 * get_imag(tm.1[1, 2])
+                     + 5.0 * get_real(tm.1[1, 3]) + 6.0 * get_imag(tm.1[1, 3])
+                     + 7.0 * get_real(tm.1[2, 1]) + 8.0 * get_imag(tm.1[2, 1])
+                     + 9.0 * get_real(tm.1[2, 2]) + 10.0 * get_imag(tm.1[2, 2])
+                     + 11.0 * get_real(tm.1[2, 3]) + 12.0 * get_imag(tm.1[2, 3]))
+             - 0.5 * square(tm.2);
+      target += acc;
+    }
+  )";
+  const std::string data = R"({
+    "td": [
+      {"1": [10.0, 20.0], "2": 1.5},
+      {"1": [30.0, 40.0], "2": -2.5}
+    ],
+    "tdv": [
+      {"1": [[1.0, 2.0], [3.0, 4.0]], "2": 0.1},
+      {"1": [[5.0, 6.0], [7.0, 8.0]], "2": 0.2}
+    ]
+  })";
+  CompiledModel cm = compile_stan_model("tuple_cx_io", code, data);
+
+  // tp (2*(2+1)=6) + tm (2*3*2 + 1 = 13) = 19 unconstrained params.
+  // In CmdStan tuple parameter order:
+  //   tp: [tp[1].1.re, tp[1].1.im, tp[2].1.re, tp[2].1.im, tp[1].2, tp[2].2]
+  //   tm: column-major complex_matrix[2,3] interleaved [re,im], then tm.2.
+  const std::string init_json = R"({
+    "tp": [
+      {"1": [1.1, -0.2], "2": 0.5},
+      {"1": [-0.3, 0.8], "2": -1.4}
+    ],
+    "tm": {
+      "1": [
+        [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+        [[0.7, 0.8], [0.9, 1.0], [1.1, 1.2]]
+      ],
+      "2": 0.75
+    }
+  })";
+  std::vector<double> q(19, 0.0);
+  unconstrain_inits_json(cm, init_json.c_str(), q.data());
+  EvalResult res = eval_both_engines("tuple_cx_io", cm, q);
+
+  const double ref_td = 1.0 * 10.0 + 2.0 * 20.0 + 3.0 * 30.0 + 4.0 * 40.0 +
+                        5.0 * 1.5 + 6.0 * (-2.5);
+  const double ref_tdv = 0.5 * 1.0 + 0.7 * 4.0 + 0.9 * 5.0 + 1.1 * 8.0;
+  const double ref_tp = -0.5 * std::norm(C(1.1, -0.2) - C(10.0, 20.0)) -
+                        0.3 * std::norm(C(-0.3, 0.8) - C(30.0, 40.0)) -
+                        0.2 * std::pow(0.5 - 1.0, 2) -
+                        0.4 * std::pow(-1.4 + 2.0, 2);
+  const double ref_tm =
+      -0.1 * (1.0 * 0.1 + 2.0 * 0.2 + 3.0 * 0.3 + 4.0 * 0.4 + 5.0 * 0.5 +
+              6.0 * 0.6 + 7.0 * 0.7 + 8.0 * 0.8 + 9.0 * 0.9 + 10.0 * 1.0 +
+              11.0 * 1.1 + 12.0 * 1.2) -
+      0.5 * 0.75 * 0.75;
+  expect_near("tuple_cx_io: lp", res.lp, ref_td + ref_tdv + ref_tp + ref_tm,
+              1e-11);
+  check_finite_diff_grad("tuple_cx_io", cm, q, res.grad);
+
+  // Verify write_array preserves exact (r, c) matrix entries without
+  // transposition.
+  auto find_col = [&](const std::string& name) -> double {
+    for (size_t k = 0; k < res.wa_names.size(); ++k)
+      if (res.wa_names[k] == name) return res.write_array[k];
+    ++failures;
+    std::printf("FAIL tuple_cx_io: missing wa column %s\n", name.c_str());
+    return 0.0;
+  };
+  expect_near("tuple_cx_io: tm:1.1.2.real", find_col("tm:1.1.2.real"), 0.3,
+              1e-14);
+  expect_near("tuple_cx_io: tm:1.2.1.real", find_col("tm:1.2.1.real"), 0.7,
+              1e-14);
+  expect_near("tuple_cx_io: tm:1.2.3.imag", find_col("tm:1.2.3.imag"), 1.2,
+              1e-14);
+  expect_near("tuple_cx_io: tp.2:1.imag", find_col("tp.2:1.imag"), 0.8, 1e-14);
+  expect_near("tuple_cx_io: tp.1:2", find_col("tp.1:2"), 0.5, 1e-14);
+}
+
+void test_p1_edge_cases() {
+  // P1-2 (print_layout preserved for real tuple), P1-4 (int array -> complex),
+  // P1-5 (rows(complex_param) data_only, dropped half _lp effect, ==/!=),
+  // P1-6 (pow(0, b) for b > 0, b == 0, b < 0).
+  const std::string code = R"(
+    functions {
+      complex bump_lp(complex z) {
+        target += -0.25 * norm(z);
+        return z + 1.0;
+      }
+    }
+    data {
+      array[3] int ai;
+      array[2] tuple(real, int) rt;
+    }
+    parameters {
+      complex z;
+      complex_vector[2] vp;
+    }
+    model {
+      array[3] complex ac = ai;
+      complex_vector[3] ac2 = to_complex(to_vector(ai), 2.0);
+      vector[rows(vp)] tmp;
+      for (i in 1:rows(vp)) tmp[i] = abs(vp[i]);
+      real gr = get_real(bump_lp(z));
+      if (0) print(rt);
+      complex p_pos = pow(to_complex(0.0, 0.0), to_complex(2.0, 0.0));
+      complex p_zero = pow(to_complex(0.0, 0.0), to_complex(0.0, 0.0));
+      target += -0.5 * sum(tmp) + 0.1 * gr + get_real(ac[2]) + get_imag(ac2[3])
+                + get_real(p_pos) + get_real(p_zero);
+    }
+    generated quantities {
+      complex p_neg = pow(to_complex(0.0, 0.0), to_complex(-1.0, 0.0));
+      complex p_cx_exp = pow(to_complex(0.0, 0.0), to_complex(1.0, 1.0));
+    }
+  )";
+  const std::string data =
+      R"({"ai": [2, 5, 7], "rt": [{"1": 1.0, "2": 2}, {"1": 3.0, "2": 4}]})";
+  CompiledModel cm = compile_stan_model("p1_edges", code, data);
+  const std::vector<double> q = {0.6, -0.8, 0.3, 0.4, -0.5, 1.2};
+  EvalResult res = eval_both_engines("p1_edges", cm, q);
+
+  const C z(0.6, -0.8), v0(0.3, 0.4), v1(-0.5, 1.2);
+  const double ref_lp = -0.25 * std::norm(z) -
+                        0.5 * (std::abs(v0) + std::abs(v1)) +
+                        0.1 * (z.real() + 1.0) + 5.0 + 2.0 + 0.0 + 1.0;
+  expect_near("p1_edges: lp", res.lp, ref_lp, 1e-12);
+  check_finite_diff_grad("p1_edges", cm, q, res.grad);
+
+  // P1-6: pow(0, -1) and pow(0, 1+i) must NOT short-circuit to (0, 0).
+  const size_t n_wa = res.write_array.size();
+  expect_true("p1_edges: pow(0,-1) non-finite",
+              !std::isfinite(res.write_array[n_wa - 4]) ||
+                  !std::isfinite(res.write_array[n_wa - 3]));
+  expect_true("p1_edges: pow(0,1+i) non-finite",
+              !std::isfinite(res.write_array[n_wa - 2]) ||
+                  !std::isfinite(res.write_array[n_wa - 1]));
 }
 
 void test_nested_arrays_and_broadcast() {
@@ -556,9 +797,8 @@ void test_nested_arrays_and_broadcast() {
   // transform_inits roundtrip for array[2] complex_vector[3] + 2 matrices
   // avp in deserializer order: avp[0][0..2], avp[1][0..2]
   std::vector<double> unc(28, 0.0);
-  unconstrain_inits_json(
-      cm,
-      R"({
+  unconstrain_inits_json(cm,
+                         R"({
         "avp": [
           [[-0.2, -0.05], [0.1, 0.25], [0.4, 0.55]],
           [[0.7, -0.2], [-0.05, 0.1], [0.25, 0.4]]
@@ -572,7 +812,7 @@ void test_nested_arrays_and_broadcast() {
           [[-0.05, 0.1], [0.55, 0.7]]
         ]
       })",
-      unc.data());
+                         unc.data());
   for (size_t k = 0; k < 28; ++k)
     expect_near("nested_arr_bc: init[" + std::to_string(k) + "]", unc[k], q[k],
                 1e-14);
@@ -587,6 +827,9 @@ int main() {
   test_containers_linalg_and_io();
   test_udfs_and_control_flow();
   test_nested_arrays_and_broadcast();
+  test_self_aliasing_and_shadowing();
+  test_tuple_complex_io_and_matrix_layout();
+  test_p1_edge_cases();
   test_fail_closed_refusals();
   return finish("test_complex");
 }

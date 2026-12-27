@@ -1,5 +1,6 @@
 #include <stanli/init_interp.hpp>
 
+#include "mir_desugar_complex.hpp"
 #include "mir_tuples.hpp"
 
 #include <stanli/compile.hpp>
@@ -221,28 +222,8 @@ std::vector<double> InitInterp::eval_impl(
         const auto it = raw_inits.find(leaf->complex_source_key);
         if (it == raw_inits.end()) continue;
         consumed_sources.insert(leaf->complex_source_key);
-        const DataMap::Entry& src = it->second;
-        DataMap::Entry part;
-        part.dims = p.dims;
-        if (p.constrained_len > 0) {
-          std::vector<int64_t> expected = p.dims;
-          expected.push_back(2);
-          check_declared_dims(VarStage::ParameterInit, leaf->complex_source_key,
-                              expected, src, false);
-          std::vector<double> vals = src.r;
-          if (vals.empty() && !src.i.empty())
-            vals.assign(src.i.begin(), src.i.end());
-          if (static_cast<int64_t>(vals.size()) != 2 * p.constrained_len)
-            refuse(leaf->complex_source_key + " needs " +
-                   std::to_string(2 * p.constrained_len) +
-                   " starting values, got " + std::to_string(vals.size()));
-          const size_t offset =
-              leaf->is_imag ? static_cast<size_t>(p.constrained_len) : 0u;
-          part.r.assign(vals.begin() + static_cast<std::ptrdiff_t>(offset),
-                        vals.begin() + static_cast<std::ptrdiff_t>(
-                                           offset + p.constrained_len));
-        }
-        split_inits[p.key] = std::move(part);
+        split_inits[p.key] = mir::split_complex_entry(*leaf, p.dims, it->second,
+                                                      VarStage::ParameterInit);
       }
       for (const std::string& src_key : consumed_sources)
         split_inits.erase(src_key);
@@ -312,7 +293,8 @@ std::vector<double> InitInterp::eval_impl(
     if (vals.empty() && !given.i.empty())
       vals.assign(given.i.begin(), given.i.end());
     if (const mir::detail::TupleLeaf* leaf =
-            mir::detail::tuple_leaf(*prog_, p.name)) {
+            mir::detail::tuple_leaf(*prog_, p.name);
+        leaf && !leaf->is_complex) {
       const std::vector<size_t> source =
           mir::detail::reader_order(*leaf, p.dims);
       if (!source.empty()) {

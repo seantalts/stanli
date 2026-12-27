@@ -237,8 +237,10 @@ void CompiledModel::UncParam::append_names(
     for (const auto& [before, component] : leaf.path) {
       for (; used < before; ++used)
         prefix += "." + std::to_string(index[used] + 1);
-      if (component < 0)
-        prefix += (component == -1 ? ".real" : ".imag");
+      if (component == Leaf::kComplexRealComponent)
+        prefix += ".real";
+      else if (component == Leaf::kComplexImagComponent)
+        prefix += ".imag";
       else
         prefix += ":" + std::to_string(component);
     }

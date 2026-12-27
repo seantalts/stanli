@@ -2,6 +2,7 @@
 // compile-time evaluation of sizes and data-only expressions, and the
 // parameter layout.
 #include "lower_host.hpp"
+#include "mir_desugar_complex.hpp"
 
 #include <stanli/execution_report.hpp>
 #include <stanli/int_arith.hpp>
@@ -218,40 +219,10 @@ LH_COLD void Lowering::bind_declared_shape(const std::string& key,
   if (leaf && leaf->is_complex) {
     const std::string& src_key = leaf->complex_source_key;
     if (!data.has(src_key)) return;
-    const DataMap::Entry& src = data.at(src_key);
-    int64_t half = 1;
-    for (int64_t d : dims) {
+    for (int64_t d : dims)
       if (d < 0) fail("negative extent for data " + src_key, type.raw);
-      half *= d;
-    }
-    DataMap::Entry part;
-    part.dims = dims;
-    if (half == 0) {
-      if (!src.r.empty() || !src.i.empty())
-        fail("data variable " + src_key +
-                 " has non-empty values for zero-size complex variable",
-             type.raw);
-      reshaped_data->set(key, std::move(part));
-      return;
-    }
-    std::vector<int64_t> expected = dims;
-    expected.push_back(2);
-    check_declared_dims(VarStage::Data, src_key, expected, src, false);
-    const std::vector<double>* vals = &src.r;
-    std::vector<double> promoted;
-    if (vals->empty() && !src.i.empty()) {
-      promoted.assign(src.i.begin(), src.i.end());
-      vals = &promoted;
-    }
-    if (static_cast<int64_t>(vals->size()) != 2 * half)
-      fail("complex data variable " + src_key + " has " +
-               std::to_string(vals->size()) + " values, expected " +
-               std::to_string(2 * half),
-           type.raw);
-    const size_t offset = leaf->is_imag ? static_cast<size_t>(half) : 0u;
-    part.r.assign(vals->begin() + static_cast<std::ptrdiff_t>(offset),
-                  vals->begin() + static_cast<std::ptrdiff_t>(offset + half));
-    reshaped_data->set(key, std::move(part));
+    reshaped_data->set(key, mir::split_complex_entry(
+                                *leaf, dims, data.at(src_key), VarStage::Data));
     return;
   }
   const bool int_declared = type.base == "SInt" ||
@@ -831,21 +802,13 @@ LH_COLD void Lowering::tuple_parameter_views(
     const CompiledModel::UncParam::Leaf& whole = constrained.leaves[k];
     const int64_t per = whole.len / whole.elements();
     const bool matrix = shape.leaf == ViewKind::Matrix;
-    int64_t element = 0;
-    std::vector<int64_t> position;
     const bool complex_matrix_index = matrix && each.is_complex &&
                                       index.size() >= 2 &&
                                       index.size() == whole.dims.size();
-    const size_t row_major_end =
-        complex_matrix_index ? index.size() - 2 : index.size();
-    for (size_t d = 0; d < row_major_end; ++d)
-      element = element * whole.dims[d] + index[d];
-    if (complex_matrix_index) {
-      const int64_t rows = whole.dims[index.size() - 2];
-      const int64_t cols = whole.dims[index.size() - 1];
-      element = element * (rows * cols) + index[index.size() - 1] * rows +
-                index[index.size() - 2];
-    }
+    const int64_t element = mir::detail::element_storage_index(
+        whole.dims, index, complex_matrix_index);
+    std::vector<int64_t> position;
+    position.reserve(index.size());
     for (size_t d = 0; d < index.size(); ++d) position.push_back(index[d] + 1);
     auto named = mir::detail::output_name(leaf.base, &each, position);
     if (!named) fail("cannot name a column of tuple parameter " + leaf.base);

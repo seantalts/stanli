@@ -890,6 +890,10 @@ UnsizedView detail::declaration_view(const SizedType& type) {
   return declared_view(type);
 }
 
+std::string detail::view_signature(const std::vector<UnsizedView>& views) {
+  return signature(views);
+}
+
 void detail::validate_portable_program(const Program& prog) {
   validate_program_shape(prog);
 }

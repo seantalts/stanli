@@ -266,6 +266,8 @@ class DirectHost {
     const std::vector<std::string>& names = lo_.tuples->leaves_of.at(leaf.base);
     CompiledModel::UncParam u;
     u.name = leaf.base;
+    std::vector<bool> leaf_is_matrix;
+    leaf_is_matrix.reserve(names.size());
     for (const std::string& name : names) {
       const mir::detail::TupleLeaf& other = lo_.tuples->leaves.at(name);
       if (!other.read_transform)
@@ -274,10 +276,17 @@ class DirectHost {
             raw);
       const Lowering::ParamShape shape = lo_.param_shape(
           other.type, *other.read_transform, other.read_dims, raw);
+      leaf_is_matrix.push_back(shape.leaf == ViewKind::Matrix);
       CompiledModel::UncParam::Leaf free;
-      for (const mir::detail::TupleSlot& slot : other.path)
-        free.path.emplace_back(
-            slot.before, slot.is_complex ? -slot.component : slot.component);
+      for (const mir::detail::TupleSlot& slot : other.path) {
+        const int comp =
+            slot.is_complex
+                ? (slot.component == 1
+                       ? CompiledModel::UncParam::Leaf::kComplexRealComponent
+                       : CompiledModel::UncParam::Leaf::kComplexImagComponent)
+                : slot.component;
+        free.path.emplace_back(slot.before, comp);
+      }
       free.dims = shape.raw_dims;
       free.len = shape.raw_len;
       free.transform = other.read_transform->kind;
@@ -304,10 +313,13 @@ class DirectHost {
     } else {
       u.for_each_element([&](size_t k, const std::vector<int64_t>& index) {
         const CompiledModel::UncParam::Leaf& free = u.leaves[k];
+        const mir::detail::TupleLeaf& other = lo_.tuples->leaves.at(names[k]);
         const int64_t per = free.len / free.elements();
-        int64_t element = 0;
-        for (size_t d = 0; d < index.size(); ++d)
-          element = element * free.dims[d] + index[d];
+        const bool complex_matrix_index =
+            leaf_is_matrix[k] && other.is_complex && index.size() >= 2 &&
+            index.size() == free.dims.size();
+        const int64_t element = mir::detail::element_storage_index(
+            free.dims, index, complex_matrix_index);
         for (int64_t j = 0; j < per; ++j)
           gathers[k][(size_t)(element * per + j)] = lo_.checked_immediate(
               layout.start + next++, "tuple parameter block");

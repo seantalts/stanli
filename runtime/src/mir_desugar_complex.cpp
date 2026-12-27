@@ -6,7 +6,6 @@
 #include <stanli/compile.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <map>
 #include <memory>
@@ -23,6 +22,8 @@ namespace desugar_complex_detail {
 
 constexpr double kHalfPi = 1.57079632679489661923132169163975144;
 constexpr double kLog10 = 2.30258509299404568401799145468436421;
+constexpr UnsizedView kReal{0, UnsizedLeaf::Real};
+constexpr UnsizedView kInt{0, UnsizedLeaf::Int};
 
 std::string re_name(const std::string& name) { return name + ".real"; }
 std::string im_name(const std::string& name) { return name + ".imag"; }
@@ -42,86 +43,131 @@ UnsizedLeaf to_real_leaf(UnsizedLeaf leaf) {
   }
 }
 
-UnsizedView to_real_view(UnsizedView view) {
-  view.leaf = to_real_leaf(view.leaf);
-  return view;
+UnsizedView to_real_view(UnsizedView v) {
+  return {v.depth, to_real_leaf(v.leaf)};
 }
 
-std::string to_real_base(const std::string& base) {
-  if (base == "SComplex") return "SReal";
-  if (base == "SComplexVector") return "SVector";
-  if (base == "SComplexRowVector") return "SRowVector";
-  if (base == "SComplexMatrix") return "SMatrix";
-  return base;
-}
-
-SizedType to_real_sized(SizedType type) {
-  if (type.base == "SArray") {
-    type.elem_base = to_real_base(type.elem_base);
-  } else if (!type.base.empty()) {
-    type.base = to_real_base(type.base);
+const char* real_base_name(UnsizedLeaf leaf) {
+  switch (to_real_leaf(leaf)) {
+    case UnsizedLeaf::Int:
+      return "SInt";
+    case UnsizedLeaf::Real:
+      return "SReal";
+    case UnsizedLeaf::Vector:
+      return "SVector";
+    case UnsizedLeaf::RowVector:
+      return "SRowVector";
+    case UnsizedLeaf::Matrix:
+      return "SMatrix";
+    default:
+      return "";
   }
-  type.unsized = to_real_view(type.unsized);
-  return type;
 }
 
-bool is_complex_sized(const SizedType& type) {
-  return is_complex(type) ||
-         (type.base.empty() && is_complex_view(type.unsized));
+std::string to_real_base(const std::string& b) {
+  if (b == "SComplex") return "SReal";
+  if (b == "SComplexVector") return "SVector";
+  if (b == "SComplexRowVector") return "SRowVector";
+  if (b == "SComplexMatrix") return "SMatrix";
+  return b;
+}
+
+SizedType to_real_sized(SizedType t) {
+  if (t.base == "SArray")
+    t.elem_base = to_real_base(t.elem_base);
+  else if (!t.base.empty())
+    t.base = to_real_base(t.base);
+  t.unsized = to_real_view(t.unsized);
+  return t;
+}
+
+SizedType sized_type_for(UnsizedView rv, std::vector<Expr> dims) {
+  SizedType t;
+  const char* leaf = real_base_name(rv.leaf);
+  t.base = rv.depth == 0 ? leaf : "SArray";
+  if (rv.depth > 0) t.elem_base = leaf;
+  t.dims = std::move(dims);
+  return t;
+}
+
+bool is_complex_sized(const SizedType& t) {
+  return is_complex(t) || (t.base.empty() && is_complex_view(t.unsized));
 }
 
 bool is_complex_expr(const Expr& e) { return is_complex_view(e.unsized); }
 
+bool is_eigen_real_view(const UnsizedView& v) {
+  return v.depth == 0 &&
+         (v.leaf == UnsizedLeaf::Vector || v.leaf == UnsizedLeaf::RowVector ||
+          v.leaf == UnsizedLeaf::Matrix);
+}
+
+bool is_scalar_real(const UnsizedView& v) {
+  return v.depth == 0 && v.leaf == UnsizedLeaf::Real;
+}
+
+bool is_scalar_num(const Expr& e) {
+  return e.unsized.depth == 0 && (e.unsized.leaf == UnsizedLeaf::Real ||
+                                  e.unsized.leaf == UnsizedLeaf::Int);
+}
+
+bool is_cheap_leaf(const Expr& e) {
+  return e.kind == Expr::Var || e.kind == Expr::LitReal ||
+         e.kind == Expr::LitInt;
+}
+
+bool expr_mentions(const Expr& e, const std::string& name) {
+  if (e.kind == Expr::Var && e.name == name) return true;
+  return std::any_of(e.args.begin(), e.args.end(),
+                     [&](const Expr& a) { return expr_mentions(a, name); });
+}
+
 bool expr_uses_complex(const Expr& e) {
   if (is_complex_expr(e)) return true;
+  if (e.kind == Expr::Var && e.fn_type &&
+      std::any_of(e.fn_type->args.begin(), e.fn_type->args.end(),
+                  is_complex_view))
+    return true;
   if (e.kind == Expr::FunApp && e.fn_lib == Expr::Lib::StanLib &&
       e.name == "to_complex")
     return true;
-  for (const Expr& a : e.args)
-    if (expr_uses_complex(a)) return true;
-  return false;
+  return std::any_of(e.args.begin(), e.args.end(), expr_uses_complex);
 }
 
 bool stmt_uses_complex(const Stmt& s) {
   if (s.kind == Stmt::Decl && is_complex_sized(s.decl_type)) return true;
   bool found = false;
-  for_each_expr(s, [&](const Expr& e) {
-    if (!found && expr_uses_complex(e)) found = true;
-  });
-  if (found) return true;
-  for (const Stmt& child : s.body)
-    if (stmt_uses_complex(child)) return true;
-  return false;
+  for_each_expr(s,
+                [&](const Expr& e) { found = found || expr_uses_complex(e); });
+  return found || std::any_of(s.body.begin(), s.body.end(), stmt_uses_complex);
 }
 
-bool program_uses_complex(const Program& p) {
-  for (const auto& [name, type] : p.input_vars)
-    if (is_complex_sized(type)) return true;
-  for (const OutputVar& out : p.output_vars)
-    if (is_complex_sized(out.type)) return true;
+bool program_uses_complex(const Program& p, bool check_outputs = true) {
+  for (const auto& [name, t] : p.input_vars)
+    if (is_complex_sized(t)) return true;
+  if (check_outputs)
+    for (const OutputVar& o : p.output_vars)
+      if (is_complex_sized(o.type)) return true;
   for (const FunDef& f : p.fun_defs) {
-    for (const UnsizedView& v : f.arg_views)
-      if (is_complex_view(v)) return true;
-    for (const UnsizedView& v : f.results)
-      if (is_complex_view(v)) return true;
-    for (const Stmt& s : f.body)
-      if (stmt_uses_complex(s)) return true;
+    if (std::any_of(f.arg_views.begin(), f.arg_views.end(), is_complex_view) ||
+        std::any_of(f.results.begin(), f.results.end(), is_complex_view) ||
+        std::any_of(f.body.begin(), f.body.end(), stmt_uses_complex))
+      return true;
   }
   for (const auto* body : {&p.prepare_data, &p.log_prob, &p.generate_quantities,
                            &p.transform_inits})
-    for (const Stmt& s : *body)
-      if (stmt_uses_complex(s)) return true;
+    if (std::any_of(body->begin(), body->end(), stmt_uses_complex)) return true;
   return false;
 }
 
-// ---- Real MIR builders ---------------------------------------------------
+// ---- Compact Real MIR builders & scalar-expression DSL -------------------
 
 Expr mk_real(double v) {
   Expr e;
   e.kind = Expr::LitReal;
   e.lit = v;
   e.data_only = true;
-  e.unsized = {0, UnsizedLeaf::Real};
+  e.unsized = kReal;
   return e;
 }
 
@@ -131,7 +177,7 @@ Expr mk_int(long v) {
   e.lit_i = v;
   e.lit = static_cast<double>(v);
   e.data_only = true;
-  e.unsized = {0, UnsizedLeaf::Int};
+  e.unsized = kInt;
   return e;
 }
 
@@ -152,30 +198,26 @@ Expr mk_var(std::string name, UnsizedView view, bool data_only) {
   return e;
 }
 
-bool all_data(const std::vector<Expr>& args) {
-  for (const Expr& a : args)
-    if (!a.data_only) return false;
-  return true;
-}
-
 Expr mk_call(std::string name, std::vector<Expr> args, UnsizedView view,
              Expr::Lib lib = Expr::Lib::StanLib) {
   Expr e;
   e.kind = Expr::FunApp;
   e.fn_lib = lib;
   e.name = std::move(name);
-  e.data_only = all_data(args);
   e.unsized = view;
+  e.data_only = (view.leaf == UnsizedLeaf::Int) ||
+                std::all_of(args.begin(), args.end(),
+                            [](const Expr& a) { return a.data_only; });
   e.args = std::move(args);
   return e;
 }
 
-Expr mk_unary(const char* name, Expr a, UnsizedView view) {
-  return mk_call(name, {std::move(a)}, view);
+Expr mk_unary(const char* fn, Expr a, UnsizedView v) {
+  return mk_call(fn, {std::move(a)}, v);
 }
 
-Expr mk_bin(const char* name, Expr a, Expr b, UnsizedView view) {
-  return mk_call(name, {std::move(a), std::move(b)}, view);
+Expr mk_bin(const char* fn, Expr a, Expr b, UnsizedView v) {
+  return mk_call(fn, {std::move(a), std::move(b)}, v);
 }
 
 Expr mk_idx_single(Expr i) {
@@ -186,50 +228,76 @@ Expr mk_idx_single(Expr i) {
   return idx;
 }
 
-Expr mk_indexed(Expr base, std::vector<Expr> indices, UnsizedView view) {
+Expr mk_indexed(Expr base, std::vector<Expr> indices, UnsizedView v) {
   Expr e;
   e.kind = Expr::Indexed;
   e.data_only = base.data_only;
-  e.unsized = view;
+  e.unsized = v;
   e.args.reserve(1 + indices.size());
   e.args.push_back(std::move(base));
   for (Expr& idx : indices) e.args.push_back(std::move(idx));
   return e;
 }
 
-Expr mk_ternary(Expr cond, Expr t, Expr f, UnsizedView view) {
+Expr mk_ternary(Expr cond, Expr t, Expr f, UnsizedView v) {
   Expr e;
   e.kind = Expr::TernaryIf;
   e.data_only = cond.data_only && t.data_only && f.data_only;
-  e.unsized = view;
+  e.unsized = v;
   e.args = {std::move(cond), std::move(t), std::move(f)};
   return e;
 }
 
-Expr mk_and(Expr a, Expr b) {
+Expr mk_logic(Expr::Kind kind, Expr a, Expr b) {
   Expr e;
-  e.kind = Expr::EAnd;
+  e.kind = kind;
   e.data_only = a.data_only && b.data_only;
-  e.unsized = {0, UnsizedLeaf::Int};
+  e.unsized = kInt;
   e.args = {std::move(a), std::move(b)};
   return e;
 }
 
-Expr mk_or(Expr a, Expr b) {
+// Local real-scalar expression DSL so every complex math formula reads as math.
+struct R {
   Expr e;
-  e.kind = Expr::EOr;
-  e.data_only = a.data_only && b.data_only;
-  e.unsized = {0, UnsizedLeaf::Int};
-  e.args = {std::move(a), std::move(b)};
-  return e;
+  R(Expr x) : e(std::move(x)) {}       // NOLINT(google-explicit-constructor)
+  R(double v) : e(mk_real(v)) {}       // NOLINT(google-explicit-constructor)
+  operator Expr() const { return e; }  // NOLINT(google-explicit-constructor)
+};
+
+R operator+(const R& a, const R& b) {
+  return mk_bin("Plus__", a.e, b.e, kReal);
+}
+R operator-(const R& a, const R& b) {
+  return mk_bin("Minus__", a.e, b.e, kReal);
+}
+R operator*(const R& a, const R& b) {
+  return mk_bin("Times__", a.e, b.e, kReal);
+}
+R operator/(const R& a, const R& b) {
+  return mk_bin("Divide__", a.e, b.e, kReal);
+}
+R operator-(const R& a) { return mk_unary("PMinus__", a.e, kReal); }
+Expr r_lt(const R& a, const R& b) { return mk_bin("Less__", a.e, b.e, kInt); }
+Expr r_gt(const R& a, const R& b) {
+  return mk_bin("Greater__", a.e, b.e, kInt);
+}
+Expr r_ge(const R& a, const R& b) { return mk_bin("Geq__", a.e, b.e, kInt); }
+Expr r_eq(const R& a, const R& b) { return mk_bin("Equals__", a.e, b.e, kInt); }
+R r_fn(const char* fn, const R& a) { return mk_unary(fn, a.e, kReal); }
+R r_fn2(const char* fn, const R& a, const R& b) {
+  return mk_bin(fn, a.e, b.e, kReal);
+}
+R r_sel(Expr c, const R& t, const R& f) {
+  return mk_ternary(std::move(c), t.e, f.e, kReal);
 }
 
-Stmt mk_decl_unsized(std::string id, UnsizedView view, bool data_only,
-                     std::optional<Expr> init = std::nullopt) {
+Stmt mk_decl(std::string id, SizedType type, bool data_only,
+             std::optional<Expr> init = std::nullopt) {
   Stmt s;
   s.kind = Stmt::Decl;
   s.decl_id = std::move(id);
-  s.decl_type = detail::unsized_declaration(view, "");
+  s.decl_type = std::move(type);
   s.decl_data_only = data_only;
   if (init) {
     s.has_init = true;
@@ -238,13 +306,10 @@ Stmt mk_decl_unsized(std::string id, UnsizedView view, bool data_only,
   return s;
 }
 
-Stmt mk_decl_sized(std::string id, SizedType type, bool data_only) {
-  Stmt s;
-  s.kind = Stmt::Decl;
-  s.decl_id = std::move(id);
-  s.decl_type = std::move(type);
-  s.decl_data_only = data_only;
-  return s;
+Stmt mk_decl_u(std::string id, UnsizedView v, bool data_only,
+               std::optional<Expr> init = std::nullopt) {
+  return mk_decl(std::move(id), detail::unsized_declaration(v, ""), data_only,
+                 std::move(init));
 }
 
 Stmt mk_assign(std::string lhs, std::vector<Expr> idx, Expr rhs) {
@@ -256,198 +321,100 @@ Stmt mk_assign(std::string lhs, std::vector<Expr> idx, Expr rhs) {
   return s;
 }
 
+Stmt mk_block(std::vector<Stmt> body) {
+  Stmt b;
+  b.kind = Stmt::Block;
+  b.body = std::move(body);
+  return b;
+}
+
 Stmt mk_for(std::string var, Expr lo, Expr hi, std::vector<Stmt> body) {
-  Stmt block;
-  block.kind = Stmt::Block;
-  block.body = std::move(body);
   Stmt f;
   f.kind = Stmt::For;
   f.loopvar = std::move(var);
   f.lower = std::move(lo);
   f.upper = std::move(hi);
-  f.body.push_back(std::move(block));
+  f.body.push_back(mk_block(std::move(body)));
   return f;
 }
 
-Stmt mk_if(Expr cond, std::vector<Stmt> then_body,
-           std::vector<Stmt> else_body = {}) {
+Stmt mk_if(Expr cond, std::vector<Stmt> then_b, std::vector<Stmt> else_b = {}) {
   Stmt s;
   s.kind = Stmt::IfElse;
   s.cond = std::move(cond);
-  Stmt tb;
-  tb.kind = Stmt::Block;
-  tb.body = std::move(then_body);
-  s.body.push_back(std::move(tb));
-  if (!else_body.empty()) {
-    Stmt eb;
-    eb.kind = Stmt::Block;
-    eb.body = std::move(else_body);
-    s.body.push_back(std::move(eb));
-  }
+  s.body.push_back(mk_block(std::move(then_b)));
+  if (!else_b.empty()) s.body.push_back(mk_block(std::move(else_b)));
   return s;
 }
 
-Stmt mk_write_param(Expr value, std::optional<Transform> write_transform = {}) {
+Stmt mk_write_param(Expr value, std::optional<Transform> tr = {}) {
   Stmt s;
   s.kind = Stmt::NRFunApp;
   s.fn_lib = Expr::Lib::Internal;
   s.fn_name = "FnWriteParam";
-  s.write_transform = std::move(write_transform);
+  s.write_transform = std::move(tr);
   s.fn_args.push_back(std::move(value));
   return s;
 }
 
-constexpr UnsizedView kRealScalar{0, UnsizedLeaf::Real};
-constexpr UnsizedView kIntScalar{0, UnsizedLeaf::Int};
-
-bool is_scalar_real_or_int(const Expr& e) {
-  return e.unsized.depth == 0 &&
-         (e.unsized.leaf == UnsizedLeaf::Real ||
-          e.unsized.leaf == UnsizedLeaf::Int);
-}
-
-bool is_eigen_real_view(const UnsizedView& v) {
-  return v.depth == 0 && (v.leaf == UnsizedLeaf::Vector ||
-                          v.leaf == UnsizedLeaf::RowVector ||
-                          v.leaf == UnsizedLeaf::Matrix);
-}
-
-bool is_cheap_leaf(const Expr& e) {
-  return e.kind == Expr::Var || e.kind == Expr::LitReal ||
-         e.kind == Expr::LitInt;
-}
-
-// Convert scalar int expression to real so temporary decls match SReal.
-Expr promote_int_to_real(Expr e) {
-  if (e.unsized.depth == 0 && e.unsized.leaf == UnsizedLeaf::Int) {
-    if (e.kind == Expr::LitInt) return mk_real(static_cast<double>(e.lit_i));
-    return mk_bin("Plus__", std::move(e), mk_real(0.0), kRealScalar);
-  }
-  return e;
-}
-
-// Shape extents (1-based `dims(x)[k]` or `rows`/`cols`) for any real expr `x`.
 std::vector<Expr> expr_extents(const Expr& x) {
-  std::vector<Expr> dims;
   if (x.unsized.depth == 0) {
-    if (x.unsized.leaf == UnsizedLeaf::Vector) {
-      dims.push_back(mk_unary("rows", x, kIntScalar));
-    } else if (x.unsized.leaf == UnsizedLeaf::RowVector) {
-      dims.push_back(mk_unary("cols", x, kIntScalar));
-    } else if (x.unsized.leaf == UnsizedLeaf::Matrix) {
-      dims.push_back(mk_unary("rows", x, kIntScalar));
-      dims.push_back(mk_unary("cols", x, kIntScalar));
-    }
-    return dims;
+    if (x.unsized.leaf == UnsizedLeaf::Vector)
+      return {mk_unary("rows", x, kInt)};
+    if (x.unsized.leaf == UnsizedLeaf::RowVector)
+      return {mk_unary("cols", x, kInt)};
+    if (x.unsized.leaf == UnsizedLeaf::Matrix)
+      return {mk_unary("rows", x, kInt), mk_unary("cols", x, kInt)};
+    return {};
   }
-  size_t leaf_rank = 0;
-  if (x.unsized.leaf == UnsizedLeaf::Vector ||
-      x.unsized.leaf == UnsizedLeaf::RowVector)
-    leaf_rank = 1;
-  else if (x.unsized.leaf == UnsizedLeaf::Matrix)
-    leaf_rank = 2;
-  const size_t total = static_cast<size_t>(x.unsized.depth) + leaf_rank;
+  const size_t leaf_rank = x.unsized.leaf == UnsizedLeaf::Matrix ? 2u
+                           : (x.unsized.leaf == UnsizedLeaf::Vector ||
+                              x.unsized.leaf == UnsizedLeaf::RowVector)
+                               ? 1u
+                               : 0u;
   Expr d = mk_unary("dims", x, UnsizedView{1, UnsizedLeaf::Int});
-  for (size_t k = 0; k < total; ++k)
+  std::vector<Expr> dims;
+  for (size_t k = 0; k < static_cast<size_t>(x.unsized.depth) + leaf_rank; ++k)
     dims.push_back(
-        mk_indexed(d, {mk_idx_single(mk_int(static_cast<long>(k + 1)))},
-                   kIntScalar));
+        mk_indexed(d, {mk_idx_single(mk_int(static_cast<long>(k + 1)))}, kInt));
   return dims;
 }
 
-SizedType sized_type_for(UnsizedView real_view, std::vector<Expr> dims) {
-  SizedType t;
-  const auto leaf_name = [](UnsizedLeaf leaf) -> std::string {
-    switch (leaf) {
-      case UnsizedLeaf::Int:
-        return "SInt";
-      case UnsizedLeaf::Real:
-        return "SReal";
-      case UnsizedLeaf::Vector:
-        return "SVector";
-      case UnsizedLeaf::RowVector:
-        return "SRowVector";
-      case UnsizedLeaf::Matrix:
-        return "SMatrix";
-      default:
-        return "";
-    }
-  };
-  if (real_view.depth == 0) {
-    t.base = leaf_name(real_view.leaf);
-  } else {
-    t.base = "SArray";
-    t.elem_base = leaf_name(real_view.leaf);
-  }
-  t.dims = std::move(dims);
-  return t;
-}
-
-Expr broadcast_scalar(const Expr& scalar, UnsizedView target_view,
-                      const Expr& shape_donor) {
-  Expr s = promote_int_to_real(scalar);
-  if (target_view.depth == 0) {
-    if (target_view.leaf == UnsizedLeaf::Real) return s;
-    if (target_view.leaf == UnsizedLeaf::Vector)
-      return mk_call("rep_vector",
-                     {std::move(s), mk_unary("rows", shape_donor, kIntScalar)},
-                     target_view);
-    if (target_view.leaf == UnsizedLeaf::RowVector)
-      return mk_call("rep_row_vector",
-                     {std::move(s), mk_unary("cols", shape_donor, kIntScalar)},
-                     target_view);
-    if (target_view.leaf == UnsizedLeaf::Matrix)
-      return mk_call("rep_matrix",
-                     {std::move(s), mk_unary("rows", shape_donor, kIntScalar),
-                      mk_unary("cols", shape_donor, kIntScalar)},
-                     target_view);
-  }
-  std::vector<Expr> dims = expr_extents(shape_donor);
-  const size_t array_dims = target_view.depth;
-  Expr leaf_val = std::move(s);
-  if (target_view.leaf == UnsizedLeaf::Vector) {
-    leaf_val = mk_call("rep_vector", {std::move(leaf_val), dims[array_dims]},
-                       UnsizedView{0, UnsizedLeaf::Vector});
-  } else if (target_view.leaf == UnsizedLeaf::RowVector) {
-    leaf_val =
-        mk_call("rep_row_vector", {std::move(leaf_val), dims[array_dims]},
-                UnsizedView{0, UnsizedLeaf::RowVector});
-  } else if (target_view.leaf == UnsizedLeaf::Matrix) {
-    leaf_val = mk_call("rep_matrix",
-                       {std::move(leaf_val), dims[array_dims],
-                        dims[array_dims + 1]},
-                       UnsizedView{0, UnsizedLeaf::Matrix});
-  }
-  std::vector<Expr> args;
-  args.push_back(std::move(leaf_val));
-  for (size_t k = 0; k < array_dims; ++k) args.push_back(dims[k]);
+Expr broadcast_scalar(const Expr& s, UnsizedView target_view,
+                      const Expr& donor) {
+  if (is_scalar_real(target_view)) return s;
+  std::vector<Expr> dims = expr_extents(donor);
+  const size_t ad = target_view.depth;
+  Expr val = s;
+  if (target_view.leaf == UnsizedLeaf::Vector)
+    val = mk_call("rep_vector", {val, dims[ad]}, {0, UnsizedLeaf::Vector});
+  else if (target_view.leaf == UnsizedLeaf::RowVector)
+    val =
+        mk_call("rep_row_vector", {val, dims[ad]}, {0, UnsizedLeaf::RowVector});
+  else if (target_view.leaf == UnsizedLeaf::Matrix)
+    val = mk_call("rep_matrix", {val, dims[ad], dims[ad + 1]},
+                  {0, UnsizedLeaf::Matrix});
+  if (ad == 0) return val;
+  std::vector<Expr> args = {std::move(val)};
+  args.insert(args.end(), dims.begin(),
+              dims.begin() + static_cast<ptrdiff_t>(ad));
   return mk_call("rep_array", std::move(args), target_view);
 }
 
-Expr zero_like(const Expr& donor) {
-  return broadcast_scalar(mk_real(0.0), to_real_view(donor.unsized), donor);
-}
-
-// Componentwise StanLib functions: apply identically to `.re` and `.im`
-// (passing any non-complex extra arguments unchanged).
 bool is_componentwise_complex_fn(std::string_view name) {
   static constexpr std::string_view kFns[] = {
-      "Transpose__", "rep_vector", "rep_row_vector", "rep_matrix",
-      "rep_array",   "diag_matrix", "diagonal",      "append_row",
-      "append_col",  "append_array", "head",         "tail",
-      "segment",     "reverse",     "row",           "col",
-      "sub_row",     "sub_col",     "block",         "to_vector",
-      "to_row_vector", "to_matrix", "to_array_1d",   "to_array_2d",
-      "sum",         "cumulative_sum", "mean",       "trace",
+      "Transpose__",  "rep_vector",     "rep_row_vector",
+      "rep_matrix",   "rep_array",      "diag_matrix",
+      "diagonal",     "append_row",     "append_col",
+      "append_array", "head",           "tail",
+      "segment",      "reverse",        "row",
+      "col",          "sub_row",        "sub_col",
+      "block",        "to_vector",      "to_row_vector",
+      "to_matrix",    "to_array_1d",    "to_array_2d",
+      "sum",          "cumulative_sum", "mean",
+      "trace",
   };
-  for (std::string_view fn : kFns)
-    if (name == fn) return true;
-  return false;
-}
-
-bool is_bilinear_complex_fn(std::string_view name) {
-  return name == "rows_dot_product" || name == "columns_dot_product" ||
-         name == "diag_pre_multiply" || name == "diag_post_multiply";
+  return std::find(std::begin(kFns), std::end(kFns), name) != std::end(kFns);
 }
 
 struct Pair {
@@ -456,14 +423,18 @@ struct Pair {
 };
 
 struct FunRewriteInfo {
-  std::string orig_key;
   std::string new_overload;
   std::vector<bool> arg_is_complex;
   std::vector<bool> res_is_complex;
-  bool any_complex = false;
 };
 
-enum class Section { PrepareData, LogProb, WriteArray, TransformInits, Function };
+enum class Section {
+  PrepareData,
+  LogProb,
+  WriteArray,
+  TransformInits,
+  Function
+};
 
 class Desugarer {
  public:
@@ -476,562 +447,351 @@ class Desugarer {
   }
 
  private:
-  std::string fresh(const char* prefix) {
-    return std::string("cx.") + prefix + std::to_string(next_id_++);
+  std::string fresh(const char* p) {
+    return std::string("cx.") + p + std::to_string(next_id_++);
+  }
+
+  Expr force_bind(const Expr& e, std::vector<Stmt>& out) {
+    if (e.unsized.depth == 0 && e.unsized.leaf == UnsizedLeaf::Unknown)
+      throw CompileError("complex desugaring met an untyped expression");
+    std::string id = fresh("t");
+    out.push_back(mk_decl_u(id, e.unsized, e.data_only, e));
+    return mk_var(std::move(id), e.unsized, e.data_only);
   }
 
   Expr bind_temp(const Expr& e, std::vector<Stmt>& out) {
-    if (is_cheap_leaf(e)) return e;
-    std::string id = fresh("t");
-    UnsizedView v = e.unsized;
-    Expr init = e;
-    if (v.depth == 0 && v.leaf == UnsizedLeaf::Unknown)
-      throw CompileError("complex desugaring met an untyped expression");
-    out.push_back(mk_decl_unsized(id, v, init.data_only, std::move(init)));
-    return mk_var(std::move(id), v, e.data_only);
+    return is_cheap_leaf(e) ? e : force_bind(e, out);
   }
 
   Pair bind_pair(const Pair& p, std::vector<Stmt>& out) {
     return {bind_temp(p.re, out), bind_temp(p.im, out)};
   }
 
-  // ---- Scalar complex math formulas (all verified to ~1e-15 vs std::complex)
-
-  Pair scalar_mul(const Pair& a, const Pair& b, std::vector<Stmt>& out) {
-    Pair ab = bind_pair(a, out);
-    Pair bb = bind_pair(b, out);
-    Expr re = mk_bin("Minus__",
-                     mk_bin("Times__", ab.re, bb.re, kRealScalar),
-                     mk_bin("Times__", ab.im, bb.im, kRealScalar), kRealScalar);
-    Expr im = mk_bin("Plus__",
-                     mk_bin("Times__", ab.re, bb.im, kRealScalar),
-                     mk_bin("Times__", ab.im, bb.re, kRealScalar), kRealScalar);
-    return {std::move(re), std::move(im)};
+  Pair alloc_pair(const char* tag, UnsizedView rv, bool data_only,
+                  std::vector<Stmt>& out,
+                  std::optional<Pair> init = std::nullopt) {
+    std::string r = fresh(tag), i = fresh(tag);
+    out.push_back(mk_decl_u(
+        r, rv, data_only,
+        init ? std::optional<Expr>(std::move(init->re)) : std::nullopt));
+    out.push_back(mk_decl_u(
+        i, rv, data_only,
+        init ? std::optional<Expr>(std::move(init->im)) : std::nullopt));
+    return {mk_var(std::move(r), rv, data_only),
+            mk_var(std::move(i), rv, data_only)};
   }
 
-  // Numerically stable Smith's formula (overflow-free, exact derivatives).
-  Pair scalar_div(const Pair& num, const Pair& den, std::vector<Stmt>& out) {
-    Pair n = bind_pair(num, out);
-    Pair d = bind_pair(den, out);
-    const bool data_only = n.re.data_only && n.im.data_only && d.re.data_only &&
-                           d.im.data_only;
-    std::string out_re = fresh("dr");
-    std::string out_im = fresh("di");
-    out.push_back(mk_decl_unsized(out_re, kRealScalar, data_only));
-    out.push_back(mk_decl_unsized(out_im, kRealScalar, data_only));
-
-    Expr cond = mk_bin("Geq__", mk_unary("abs", d.re, kRealScalar),
-                       mk_unary("abs", d.im, kRealScalar), kIntScalar);
-
-    // Branch 1: |c| >= |d|
-    std::vector<Stmt> b1;
-    Expr r1 = bind_temp(mk_bin("Divide__", d.im, d.re, kRealScalar), b1);
-    Expr den1 = bind_temp(
-        mk_bin("Plus__", d.re, mk_bin("Times__", d.im, r1, kRealScalar),
-               kRealScalar),
-        b1);
-    b1.push_back(mk_assign(
-        out_re, {},
-        mk_bin("Divide__",
-               mk_bin("Plus__", n.re, mk_bin("Times__", n.im, r1, kRealScalar),
-                      kRealScalar),
-               den1, kRealScalar)));
-    b1.push_back(mk_assign(
-        out_im, {},
-        mk_bin("Divide__",
-               mk_bin("Minus__", n.im, mk_bin("Times__", n.re, r1, kRealScalar),
-                      kRealScalar),
-               den1, kRealScalar)));
-
-    // Branch 2: |c| < |d|
-    std::vector<Stmt> b2;
-    Expr r2 = bind_temp(mk_bin("Divide__", d.re, d.im, kRealScalar), b2);
-    Expr den2 = bind_temp(
-        mk_bin("Plus__", d.im, mk_bin("Times__", d.re, r2, kRealScalar),
-               kRealScalar),
-        b2);
-    b2.push_back(mk_assign(
-        out_re, {},
-        mk_bin("Divide__",
-               mk_bin("Plus__", mk_bin("Times__", n.re, r2, kRealScalar), n.im,
-                      kRealScalar),
-               den2, kRealScalar)));
-    b2.push_back(mk_assign(
-        out_im, {},
-        mk_bin("Divide__",
-               mk_bin("Minus__", mk_bin("Times__", n.im, r2, kRealScalar), n.re,
-                      kRealScalar),
-               den2, kRealScalar)));
-
-    out.push_back(mk_if(std::move(cond), std::move(b1), std::move(b2)));
-    return {mk_var(out_re, kRealScalar, data_only),
-            mk_var(out_im, kRealScalar, data_only)};
+  void assign_pair(const Pair& dst, Pair val, std::vector<Stmt>& out,
+                   std::vector<Expr> idx = {}) {
+    out.push_back(mk_assign(dst.re.name, idx, std::move(val.re)));
+    out.push_back(mk_assign(dst.im.name, std::move(idx), std::move(val.im)));
   }
 
-  Pair scalar_exp(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr r = bind_temp(mk_unary("exp", p.re, kRealScalar), out);
-    return {mk_bin("Times__", r, mk_unary("cos", p.im, kRealScalar),
-                   kRealScalar),
-            mk_bin("Times__", r, mk_unary("sin", p.im, kRealScalar),
-                   kRealScalar)};
+  // Promote scalar int or int array to real (P1-4).
+  Expr promote_to_real(const Expr& e, std::vector<Stmt>& out) {
+    if (e.unsized.leaf != UnsizedLeaf::Int) return e;
+    if (e.unsized.depth == 0)
+      return e.kind == Expr::LitInt ? mk_real(static_cast<double>(e.lit_i))
+                                    : Expr(R(e) + 0.0);
+    Expr eb = bind_temp(e, out);
+    return emit_elementwise_real(
+        {eb.unsized.depth, UnsizedLeaf::Real}, eb, out,
+        [&](const std::vector<Expr>& idx, std::vector<Stmt>&) {
+          return Expr(R(mk_indexed(eb, idx, kInt)) + 0.0);
+        });
   }
 
-  Pair scalar_log(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr re = mk_unary("log", mk_bin("hypot", p.re, p.im, kRealScalar),
-                       kRealScalar);
-    Expr im = mk_bin("atan2", p.im, p.re, kRealScalar);
-    return {std::move(re), std::move(im)};
+  Expr zero_like(const Expr& donor) {
+    UnsizedView rv = to_real_view(donor.unsized);
+    if (rv.leaf == UnsizedLeaf::Int) rv.leaf = UnsizedLeaf::Real;
+    return broadcast_scalar(mk_real(0.0), rv, donor);
   }
 
-  // Principal sqrt with explicit branch-cut sign predicate for x < 0.
-  Pair scalar_sqrt_branch(const Pair& z, Expr neg_branch,
-                          std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    const bool data_only = p.re.data_only && p.im.data_only;
-    Expr r = bind_temp(mk_bin("hypot", p.re, p.im, kRealScalar), out);
-    std::string out_re = fresh("sr");
-    std::string out_im = fresh("si");
-    out.push_back(mk_decl_unsized(out_re, kRealScalar, data_only));
-    out.push_back(mk_decl_unsized(out_im, kRealScalar, data_only));
+  // ---- Generic elementwise loop helpers ------------------------------------
 
-    std::vector<Stmt> b_pos;
-    Expr u = bind_temp(
-        mk_unary("sqrt",
-                 mk_bin("Times__", mk_real(0.5),
-                        mk_bin("Plus__", r, p.re, kRealScalar), kRealScalar),
-                 kRealScalar),
-        b_pos);
-    b_pos.push_back(mk_assign(out_re, {}, u));
-    b_pos.push_back(mk_assign(
-        out_im, {},
-        mk_ternary(mk_bin("Equals__", u, mk_real(0.0), kIntScalar),
-                   mk_real(0.0),
-                   mk_bin("Divide__",
-                          mk_bin("Times__", mk_real(0.5), p.im, kRealScalar), u,
-                          kRealScalar),
-                   kRealScalar)));
-
-    std::vector<Stmt> b_neg;
-    Expr v_abs = bind_temp(
-        mk_unary("sqrt",
-                 mk_bin("Times__", mk_real(0.5),
-                        mk_bin("Minus__", r, p.re, kRealScalar), kRealScalar),
-                 kRealScalar),
-        b_neg);
-    Expr v = bind_temp(
-        mk_ternary(std::move(neg_branch), mk_unary("PMinus__", v_abs, kRealScalar),
-                   v_abs, kRealScalar),
-        b_neg);
-    b_neg.push_back(mk_assign(
-        out_re, {},
-        mk_ternary(mk_bin("Equals__", v_abs, mk_real(0.0), kIntScalar),
-                   mk_real(0.0),
-                   mk_bin("Divide__",
-                          mk_bin("Times__", mk_real(0.5), p.im, kRealScalar), v,
-                          kRealScalar),
-                   kRealScalar)));
-    b_neg.push_back(mk_assign(out_im, {}, v));
-
-    out.push_back(mk_if(mk_bin("Geq__", p.re, mk_real(0.0), kIntScalar),
-                        std::move(b_pos), std::move(b_neg)));
-    return {mk_var(out_re, kRealScalar, data_only),
-            mk_var(out_im, kRealScalar, data_only)};
-  }
-
-  Pair scalar_sqrt(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    return scalar_sqrt_branch(p, mk_bin("Less__", p.im, mk_real(0.0), kIntScalar),
-                              out);
-  }
-
-  Pair scalar_pow(const Pair& base, const Pair& expo, std::vector<Stmt>& out) {
-    Pair a = bind_pair(base, out);
-    Pair b = bind_pair(expo, out);
-    const bool data_only = a.re.data_only && a.im.data_only && b.re.data_only &&
-                           b.im.data_only;
-    std::string out_re = fresh("pr");
-    std::string out_im = fresh("pi");
-    out.push_back(mk_decl_unsized(out_re, kRealScalar, data_only));
-    out.push_back(mk_decl_unsized(out_im, kRealScalar, data_only));
-
-    Expr a_zero = mk_and(mk_bin("Equals__", a.re, mk_real(0.0), kIntScalar),
-                         mk_bin("Equals__", a.im, mk_real(0.0), kIntScalar));
-    Expr b_zero = mk_and(mk_bin("Equals__", b.re, mk_real(0.0), kIntScalar),
-                         mk_bin("Equals__", b.im, mk_real(0.0), kIntScalar));
-    std::vector<Stmt> b_z;
-    b_z.push_back(
-        mk_assign(out_re, {},
-                  mk_ternary(b_zero, mk_real(1.0), mk_real(0.0), kRealScalar)));
-    b_z.push_back(mk_assign(out_im, {}, mk_real(0.0)));
-
-    std::vector<Stmt> b_nz;
-    Pair lnz = scalar_log(a, b_nz);
-    Pair prod = scalar_mul(b, lnz, b_nz);
-    Pair res = scalar_exp(prod, b_nz);
-    b_nz.push_back(mk_assign(out_re, {}, res.re));
-    b_nz.push_back(mk_assign(out_im, {}, res.im));
-
-    out.push_back(mk_if(std::move(a_zero), std::move(b_z), std::move(b_nz)));
-    return {mk_var(out_re, kRealScalar, data_only),
-            mk_var(out_im, kRealScalar, data_only)};
-  }
-
-  Pair scalar_sin(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    return {mk_bin("Times__", mk_unary("sin", p.re, kRealScalar),
-                   mk_unary("cosh", p.im, kRealScalar), kRealScalar),
-            mk_bin("Times__", mk_unary("cos", p.re, kRealScalar),
-                   mk_unary("sinh", p.im, kRealScalar), kRealScalar)};
-  }
-
-  Pair scalar_cos(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    return {mk_bin("Times__", mk_unary("cos", p.re, kRealScalar),
-                   mk_unary("cosh", p.im, kRealScalar), kRealScalar),
-            mk_unary("PMinus__",
-                     mk_bin("Times__", mk_unary("sin", p.re, kRealScalar),
-                            mk_unary("sinh", p.im, kRealScalar), kRealScalar),
-                     kRealScalar)};
-  }
-
-  Pair scalar_tan(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr sx = bind_temp(mk_unary("sin", p.re, kRealScalar), out);
-    Expr cx = bind_temp(mk_unary("cos", p.re, kRealScalar), out);
-    Expr ty = bind_temp(mk_unary("tanh", p.im, kRealScalar), out);
-    return scalar_div(
-        {sx, mk_bin("Times__", cx, ty, kRealScalar)},
-        {cx, mk_unary("PMinus__", mk_bin("Times__", sx, ty, kRealScalar),
-                      kRealScalar)},
-        out);
-  }
-
-  Pair scalar_sinh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    return {mk_bin("Times__", mk_unary("sinh", p.re, kRealScalar),
-                   mk_unary("cos", p.im, kRealScalar), kRealScalar),
-            mk_bin("Times__", mk_unary("cosh", p.re, kRealScalar),
-                   mk_unary("sin", p.im, kRealScalar), kRealScalar)};
-  }
-
-  Pair scalar_cosh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    return {mk_bin("Times__", mk_unary("cosh", p.re, kRealScalar),
-                   mk_unary("cos", p.im, kRealScalar), kRealScalar),
-            mk_bin("Times__", mk_unary("sinh", p.re, kRealScalar),
-                   mk_unary("sin", p.im, kRealScalar), kRealScalar)};
-  }
-
-  Pair scalar_tanh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr tx = bind_temp(mk_unary("tanh", p.re, kRealScalar), out);
-    Expr sy = bind_temp(mk_unary("sin", p.im, kRealScalar), out);
-    Expr cy = bind_temp(mk_unary("cos", p.im, kRealScalar), out);
-    return scalar_div({mk_bin("Times__", tx, cy, kRealScalar), sy},
-                      {cy, mk_bin("Times__", tx, sy, kRealScalar)}, out);
-  }
-
-  Pair scalar_asinh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr flip = bind_temp(mk_bin("Less__", p.re, mk_real(0.0), kIntScalar), out);
-    Expr ax = bind_temp(
-        mk_ternary(flip, mk_unary("PMinus__", p.re, kRealScalar), p.re,
-                   kRealScalar),
-        out);
-    Expr ay = bind_temp(
-        mk_ternary(flip, mk_unary("PMinus__", p.im, kRealScalar), p.im,
-                   kRealScalar),
-        out);
-    Expr z2_re = mk_bin(
-        "Plus__",
-        mk_bin("Minus__", mk_bin("Times__", ax, ax, kRealScalar),
-               mk_bin("Times__", ay, ay, kRealScalar), kRealScalar),
-        mk_real(1.0), kRealScalar);
-    Expr z2_im = mk_bin("Times__", mk_real(2.0),
-                        mk_bin("Times__", ax, ay, kRealScalar), kRealScalar);
-    Pair s = scalar_sqrt_branch(
-        {std::move(z2_re), std::move(z2_im)},
-        mk_bin("Less__", ay, mk_real(0.0), kIntScalar), out);
-    Pair w = bind_pair(
-        scalar_log({mk_bin("Plus__", ax, s.re, kRealScalar),
-                    mk_bin("Plus__", ay, s.im, kRealScalar)},
-                   out),
-        out);
-    return {mk_ternary(flip, mk_unary("PMinus__", w.re, kRealScalar), w.re,
-                       kRealScalar),
-            mk_ternary(flip, mk_unary("PMinus__", w.im, kRealScalar), w.im,
-                       kRealScalar)};
-  }
-
-  // asin(z) = i * asinh(-i * z): matches C99 Annex G across all 4 quadrants
-  // and branch cuts.
-  Pair scalar_asin(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Pair w = scalar_asinh({p.im, mk_unary("PMinus__", p.re, kRealScalar)}, out);
-    return {mk_unary("PMinus__", w.im, kRealScalar), w.re};
-  }
-
-  Pair scalar_acos(const Pair& z, std::vector<Stmt>& out) {
-    Pair a = scalar_asin(z, out);
-    return {mk_bin("Minus__", mk_real(kHalfPi), a.re, kRealScalar),
-            mk_unary("PMinus__", a.im, kRealScalar)};
-  }
-
-  Pair scalar_acosh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr neg_y = mk_bin("Less__", p.im, mk_real(0.0), kIntScalar);
-    Pair s1 = scalar_sqrt_branch(
-        {mk_bin("Plus__", p.re, mk_real(1.0), kRealScalar), p.im}, neg_y, out);
-    Pair s2 = scalar_sqrt_branch(
-        {mk_bin("Minus__", p.re, mk_real(1.0), kRealScalar), p.im}, neg_y, out);
-    Pair prod = scalar_mul(s1, s2, out);
-    return scalar_log({mk_bin("Plus__", p.re, prod.re, kRealScalar),
-                       mk_bin("Plus__", p.im, prod.im, kRealScalar)},
-                      out);
-  }
-
-  Pair scalar_atanh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Pair a = scalar_log(
-        {mk_bin("Plus__", mk_real(1.0), p.re, kRealScalar), p.im}, out);
-    Pair b = scalar_log(
-        {mk_bin("Minus__", mk_real(1.0), p.re, kRealScalar),
-         mk_unary("PMinus__", p.im, kRealScalar)},
-        out);
-    return {mk_bin("Times__", mk_real(0.5),
-                   mk_bin("Minus__", a.re, b.re, kRealScalar), kRealScalar),
-            mk_bin("Times__", mk_real(0.5),
-                   mk_bin("Minus__", a.im, b.im, kRealScalar), kRealScalar)};
-  }
-
-  // atan(z) = i * atanh(-i * z)
-  Pair scalar_atan(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Pair w = scalar_atanh({p.im, mk_unary("PMinus__", p.re, kRealScalar)}, out);
-    return {mk_unary("PMinus__", w.im, kRealScalar), w.re};
-  }
-
-  Pair scalar_proj(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr inf = mk_or(mk_unary("is_inf", p.re, kIntScalar),
-                     mk_unary("is_inf", p.im, kIntScalar));
-    Expr pos_inf = mk_call("positive_infinity", {}, kRealScalar);
-    Expr im_inf = mk_ternary(mk_bin("Less__", p.im, mk_real(0.0), kIntScalar),
-                             mk_real(-0.0), mk_real(0.0), kRealScalar);
-    return {mk_ternary(inf, std::move(pos_inf), p.re, kRealScalar),
-            mk_ternary(inf, std::move(im_inf), p.im, kRealScalar)};
-  }
-
-  Pair scalar_unary_math(std::string_view fn, const Pair& z,
-                         std::vector<Stmt>& out) {
-    if (fn == "exp") return scalar_exp(z, out);
-    if (fn == "log") return scalar_log(z, out);
-    if (fn == "log10") {
-      Pair l = scalar_log(z, out);
-      return {mk_bin("Divide__", l.re, mk_real(kLog10), kRealScalar),
-              mk_bin("Divide__", l.im, mk_real(kLog10), kRealScalar)};
-    }
-    if (fn == "sqrt") return scalar_sqrt(z, out);
-    if (fn == "sin") return scalar_sin(z, out);
-    if (fn == "cos") return scalar_cos(z, out);
-    if (fn == "tan") return scalar_tan(z, out);
-    if (fn == "sinh") return scalar_sinh(z, out);
-    if (fn == "cosh") return scalar_cosh(z, out);
-    if (fn == "tanh") return scalar_tanh(z, out);
-    if (fn == "asin") return scalar_asin(z, out);
-    if (fn == "acos") return scalar_acos(z, out);
-    if (fn == "atan") return scalar_atan(z, out);
-    if (fn == "asinh") return scalar_asinh(z, out);
-    if (fn == "acosh") return scalar_acosh(z, out);
-    if (fn == "atanh") return scalar_atanh(z, out);
-    if (fn == "proj") return scalar_proj(z, out);
-    if (fn == "conj") return {z.re, mk_unary("PMinus__", z.im, kRealScalar)};
-    if (fn == "PMinus__")
-      return {mk_unary("PMinus__", z.re, kRealScalar),
-              mk_unary("PMinus__", z.im, kRealScalar)};
-    throw CompileError("complex function '" + std::string(fn) +
-                       "' is not supported yet");
-  }
-
-  // ---- Generic elementwise container lifting -------------------------------
-
-  // Emit nested loops over `dims` (from outer to inner), invoking `emit_leaf`
-  // with the vector of IndexSingle descriptors.
   template <typename LeafFn>
   void emit_index_loops(const std::vector<Expr>& dims, size_t d,
                         std::vector<Expr>& idx, std::vector<Stmt>& out,
-                        LeafFn&& emit_leaf) {
+                        LeafFn&& leaf) {
     if (d == dims.size()) {
-      emit_leaf(idx, out);
+      leaf(idx, out);
       return;
     }
     std::string iv = fresh("i");
-    idx.push_back(mk_idx_single(mk_var(iv, kIntScalar, true)));
+    idx.push_back(mk_idx_single(mk_var(iv, kInt, true)));
     std::vector<Stmt> body;
-    emit_index_loops(dims, d + 1, idx, body, emit_leaf);
+    emit_index_loops(dims, d + 1, idx, body, leaf);
     idx.pop_back();
     out.push_back(mk_for(std::move(iv), mk_int(1), dims[d], std::move(body)));
   }
 
-  // Index a real container or pass a real scalar through unchanged.
   Expr elem_at(const Expr& x, const std::vector<Expr>& idx) {
-    if (x.unsized.depth == 0 && (x.unsized.leaf == UnsizedLeaf::Real ||
-                                 x.unsized.leaf == UnsizedLeaf::Int))
-      return x;
-    return mk_indexed(x, idx, kRealScalar);
+    return is_scalar_num(x) ? x : mk_indexed(x, idx, kReal);
   }
 
-  template <typename ScalarFn>
-  Pair lift_unary_complex(UnsizedView real_view, const Pair& z,
-                          std::vector<Stmt>& out, ScalarFn&& fn) {
-    if (real_view.depth == 0 && real_view.leaf == UnsizedLeaf::Real)
-      return fn(z, out);
-    Pair p = bind_pair(z, out);
-    const bool data_only = p.re.data_only && p.im.data_only;
-    std::vector<Expr> dims = expr_extents(p.re);
-    std::string r_id = fresh("cr");
-    std::string i_id = fresh("ci");
-    out.push_back(mk_decl_sized(r_id, sized_type_for(real_view, dims), data_only));
-    out.push_back(mk_decl_sized(i_id, sized_type_for(real_view, dims), data_only));
-    std::vector<Expr> idx;
-    emit_index_loops(dims, 0, idx, out,
-                     [&](const std::vector<Expr>& cur, std::vector<Stmt>& body) {
-                       Pair res =
-                           fn(Pair{elem_at(p.re, cur), elem_at(p.im, cur)}, body);
-                       body.push_back(mk_assign(r_id, cur, std::move(res.re)));
-                       body.push_back(mk_assign(i_id, cur, std::move(res.im)));
-                     });
-    return {mk_var(std::move(r_id), real_view, data_only),
-            mk_var(std::move(i_id), real_view, data_only)};
-  }
-
-  template <typename ScalarFn>
-  Expr lift_unary_to_real(UnsizedView real_view, const Pair& z,
-                          std::vector<Stmt>& out, ScalarFn&& fn) {
-    if (real_view.depth == 0 && real_view.leaf == UnsizedLeaf::Real)
-      return fn(z, out);
-    Pair p = bind_pair(z, out);
-    const bool data_only = p.re.data_only && p.im.data_only;
-    std::vector<Expr> dims = expr_extents(p.re);
-    std::string r_id = fresh("rr");
-    out.push_back(mk_decl_sized(r_id, sized_type_for(real_view, dims), data_only));
-    std::vector<Expr> idx;
-    emit_index_loops(dims, 0, idx, out,
-                     [&](const std::vector<Expr>& cur, std::vector<Stmt>& body) {
-                       Expr res =
-                           fn(Pair{elem_at(p.re, cur), elem_at(p.im, cur)}, body);
-                       body.push_back(mk_assign(r_id, cur, std::move(res)));
-                     });
-    return mk_var(std::move(r_id), real_view, data_only);
-  }
-
-  template <typename ScalarFn>
-  Pair lift_binary_complex(UnsizedView real_view, const Pair& a, const Pair& b,
-                           std::vector<Stmt>& out, ScalarFn&& fn) {
-    if (real_view.depth == 0 && real_view.leaf == UnsizedLeaf::Real)
-      return fn(a, b, out);
-    Pair ab = bind_pair(a, out);
-    Pair bb = bind_pair(b, out);
-    const bool data_only = ab.re.data_only && ab.im.data_only &&
-                           bb.re.data_only && bb.im.data_only;
-    const Expr& donor =
-        (ab.re.unsized.depth > 0 || ab.re.unsized.leaf != UnsizedLeaf::Real)
-            ? ab.re
-            : bb.re;
+  template <typename LeafFn>
+  Expr emit_elementwise_real(UnsizedView rv, const Expr& donor,
+                             std::vector<Stmt>& out, LeafFn&& fn) {
     std::vector<Expr> dims = expr_extents(donor);
-    std::string r_id = fresh("br");
-    std::string i_id = fresh("bi");
-    out.push_back(mk_decl_sized(r_id, sized_type_for(real_view, dims), data_only));
-    out.push_back(mk_decl_sized(i_id, sized_type_for(real_view, dims), data_only));
+    std::string id = fresh("rr");
+    out.push_back(mk_decl(id, sized_type_for(rv, dims), donor.data_only));
     std::vector<Expr> idx;
     emit_index_loops(
         dims, 0, idx, out,
         [&](const std::vector<Expr>& cur, std::vector<Stmt>& body) {
-          Pair res = fn(Pair{elem_at(ab.re, cur), elem_at(ab.im, cur)},
-                        Pair{elem_at(bb.re, cur), elem_at(bb.im, cur)}, body);
-          body.push_back(mk_assign(r_id, cur, std::move(res.re)));
-          body.push_back(mk_assign(i_id, cur, std::move(res.im)));
+          body.push_back(mk_assign(id, cur, fn(cur, body)));
         });
-    return {mk_var(std::move(r_id), real_view, data_only),
-            mk_var(std::move(i_id), real_view, data_only)};
+    return mk_var(std::move(id), rv, donor.data_only);
   }
 
-  // ---- Vectorized real fast-paths for Eigen complex containers -------------
+  template <typename LeafFn>
+  Pair emit_elementwise_pair(UnsizedView rv, const Expr& donor, bool data_only,
+                             std::vector<Stmt>& out, LeafFn&& fn) {
+    std::vector<Expr> dims = expr_extents(donor);
+    SizedType st = sized_type_for(rv, dims);
+    std::string r_id = fresh("cr"), i_id = fresh("ci");
+    out.push_back(mk_decl(r_id, st, data_only));
+    out.push_back(mk_decl(i_id, std::move(st), data_only));
+    Pair dst{mk_var(std::move(r_id), rv, data_only),
+             mk_var(std::move(i_id), rv, data_only)};
+    std::vector<Expr> idx;
+    emit_index_loops(
+        dims, 0, idx, out,
+        [&](const std::vector<Expr>& cur, std::vector<Stmt>& body) {
+          assign_pair(dst, fn(cur, body), body, cur);
+        });
+    return dst;
+  }
 
-  // Fast vectorized unary trig/exp/hyperbolic on Eigen containers (Vector,
-  // RowVector, Matrix): emits pure real elementwise MIR directly!
-  std::optional<Pair> try_eigen_unary_math(std::string_view fn,
-                                           UnsizedView real_view, const Pair& z,
-                                           std::vector<Stmt>& out) {
-    if (!is_eigen_real_view(real_view)) return std::nullopt;
-    if (fn == "conj") return Pair{z.re, mk_unary("PMinus__", z.im, real_view)};
-    if (fn == "PMinus__")
-      return Pair{mk_unary("PMinus__", z.re, real_view),
-                  mk_unary("PMinus__", z.im, real_view)};
-    if (fn == "exp") {
-      Pair p = bind_pair(z, out);
-      Expr r = bind_temp(mk_unary("exp", p.re, real_view), out);
-      return Pair{
-          mk_bin("EltTimes__", r, mk_unary("cos", p.im, real_view), real_view),
-          mk_bin("EltTimes__", r, mk_unary("sin", p.im, real_view), real_view)};
+  template <typename ScalarFn>
+  Pair lift_binary_pair(const Pair& a, const Pair& b, UnsizedView rv,
+                        std::vector<Stmt>& out, ScalarFn&& fn) {
+    if (is_scalar_real(rv)) return fn(a, b, out);
+    Pair ab = bind_pair(a, out), bb = bind_pair(b, out);
+    const Expr& donor = !is_scalar_num(ab.re) ? ab.re : bb.re;
+    const bool data = ab.re.data_only && ab.im.data_only && bb.re.data_only &&
+                      bb.im.data_only;
+    return emit_elementwise_pair(
+        rv, donor, data, out,
+        [&](const std::vector<Expr>& idx, std::vector<Stmt>& body) {
+          return fn({elem_at(ab.re, idx), elem_at(ab.im, idx)},
+                    {elem_at(bb.re, idx), elem_at(bb.im, idx)}, body);
+        });
+  }
+
+  // ---- Bilinear & Hermitian product helper ---------------------------------
+
+  Pair complex_bilinear(const char* op, const Pair& a_in, const Pair& b_in,
+                        UnsizedView rv, bool conjugate_lhs,
+                        std::vector<Stmt>& out) {
+    Pair a = bind_pair(a_in, out), b = bind_pair(b_in, out);
+    return {mk_bin(conjugate_lhs ? "Plus__" : "Minus__",
+                   mk_call(op, {a.re, b.re}, rv), mk_call(op, {a.im, b.im}, rv),
+                   rv),
+            mk_bin(conjugate_lhs ? "Minus__" : "Plus__",
+                   mk_call(op, {a.re, b.im}, rv), mk_call(op, {a.im, b.re}, rv),
+                   rv)};
+  }
+
+  // ---- Scalar complex math formulas (verified to ~1e-15 vs std::complex) ---
+
+  // Numerically stable Smith's formula (overflow-free, exact derivatives).
+  Pair scalar_div(const Pair& num, const Pair& den, std::vector<Stmt>& out) {
+    Pair n = bind_pair(num, out), d = bind_pair(den, out);
+    Pair res = alloc_pair(
+        "d", kReal,
+        n.re.data_only && n.im.data_only && d.re.data_only && d.im.data_only,
+        out);
+    auto smith = [&](const R& big, const R& small, bool c_dom) {
+      std::vector<Stmt> b;
+      R r = bind_temp(small / big, b);
+      R den_v = bind_temp(big + small * r, b);
+      R nr(n.re), ni(n.im);
+      assign_pair(res,
+                  {c_dom ? (nr + ni * r) / den_v : (nr * r + ni) / den_v,
+                   c_dom ? (ni - nr * r) / den_v : (ni * r - nr) / den_v},
+                  b);
+      return b;
+    };
+    out.push_back(mk_if(r_ge(r_fn("abs", d.re), r_fn("abs", d.im)),
+                        smith(d.re, d.im, true), smith(d.im, d.re, false)));
+    return res;
+  }
+
+  Pair scalar_log(const Pair& z, std::vector<Stmt>& out) {
+    Pair p = bind_pair(z, out);
+    return {r_fn("log", r_fn2("hypot", p.re, p.im)),
+            r_fn2("atan2", p.im, p.re)};
+  }
+
+  Pair scalar_sqrt_branch(const Pair& z, Expr neg_branch,
+                          std::vector<Stmt>& out) {
+    Pair p = bind_pair(z, out);
+    R r = bind_temp(r_fn2("hypot", p.re, p.im), out);
+    Pair res = alloc_pair("s", kReal, p.re.data_only && p.im.data_only, out);
+    std::vector<Stmt> b_pos, b_neg;
+    R u = bind_temp(r_fn("sqrt", 0.5 * (r + R(p.re))), b_pos);
+    assign_pair(res, {u, r_sel(r_eq(u, 0.0), 0.0, 0.5 * R(p.im) / u)}, b_pos);
+    R va = bind_temp(r_fn("sqrt", 0.5 * (r - R(p.re))), b_neg);
+    R v = bind_temp(r_sel(std::move(neg_branch), -va, va), b_neg);
+    assign_pair(res, {r_sel(r_eq(va, 0.0), 0.0, 0.5 * R(p.im) / v), v}, b_neg);
+    out.push_back(mk_if(r_ge(p.re, 0.0), std::move(b_pos), std::move(b_neg)));
+    return res;
+  }
+
+  Pair scalar_pow(const Pair& base, const Pair& expo, std::vector<Stmt>& out) {
+    Pair a = bind_pair(base, out), b = bind_pair(expo, out);
+    Pair res = alloc_pair(
+        "p", kReal,
+        a.re.data_only && a.im.data_only && b.re.data_only && b.im.data_only,
+        out);
+    Expr a_zero = mk_logic(Expr::EAnd, r_eq(a.re, 0.0), r_eq(a.im, 0.0));
+    Expr b_zero = mk_logic(Expr::EAnd, r_eq(b.re, 0.0), r_eq(b.im, 0.0));
+    // P1-6: only 0^0 = (1,0) and 0^(positive real) = (0,0) short-circuit.
+    Expr b_pos_real = mk_logic(Expr::EAnd, r_gt(b.re, 0.0), r_eq(b.im, 0.0));
+    Expr special =
+        mk_logic(Expr::EAnd, a_zero, mk_logic(Expr::EOr, b_zero, b_pos_real));
+    std::vector<Stmt> b_z, b_nz;
+    assign_pair(res, {r_sel(b_zero, 1.0, 0.0), mk_real(0.0)}, b_z);
+    assign_pair(res,
+                *unary_math("exp", kReal,
+                            complex_bilinear("Times__", b, scalar_log(a, b_nz),
+                                             kReal, false, b_nz),
+                            b_nz),
+                b_nz);
+    out.push_back(mk_if(std::move(special), std::move(b_z), std::move(b_nz)));
+    return res;
+  }
+
+  Pair scalar_asinh(const Pair& z, std::vector<Stmt>& out) {
+    Pair p = bind_pair(z, out);
+    Expr flip = bind_temp(r_lt(p.re, 0.0), out);
+    R ax = bind_temp(r_sel(flip, -R(p.re), p.re), out);
+    R ay = bind_temp(r_sel(flip, -R(p.im), p.im), out);
+    Pair s = scalar_sqrt_branch({ax * ax - ay * ay + 1.0, 2.0 * ax * ay},
+                                r_lt(ay, 0.0), out);
+    Pair w = bind_pair(scalar_log({ax + R(s.re), ay + R(s.im)}, out), out);
+    return {r_sel(flip, -R(w.re), w.re), r_sel(flip, -R(w.im), w.im)};
+  }
+
+  // asin(z) = i * asinh(-i * z): matches C99 Annex G across all 4 quadrants.
+  Pair scalar_asin(const Pair& z, std::vector<Stmt>& out) {
+    Pair p = bind_pair(z, out);
+    Pair w = scalar_asinh({p.im, -R(p.re)}, out);
+    return {-R(w.im), w.re};
+  }
+
+  Pair scalar_atanh(const Pair& z, std::vector<Stmt>& out) {
+    Pair p = bind_pair(z, out);
+    Pair a = scalar_log({1.0 + R(p.re), p.im}, out);
+    Pair b = scalar_log({1.0 - R(p.re), -R(p.im)}, out);
+    return {0.5 * (R(a.re) - R(b.re)), 0.5 * (R(a.im) - R(b.im))};
+  }
+
+  // Parameterized unary math: handles scalar AND Eigen containers natively for
+  // conj/PMinus__/exp/sin/cos/sinh/cosh, and scalar formulas for all 19 ops.
+  std::optional<Pair> unary_math(std::string_view fn, UnsizedView rv,
+                                 const Pair& z, std::vector<Stmt>& out) {
+    const bool vec_ok = is_scalar_real(rv) || is_eigen_real_view(rv);
+    const char* mul = is_eigen_real_view(rv) ? "EltTimes__" : "Times__";
+    if (vec_ok) {
+      if (fn == "conj") return Pair{z.re, mk_unary("PMinus__", z.im, rv)};
+      if (fn == "PMinus__")
+        return Pair{mk_unary("PMinus__", z.re, rv),
+                    mk_unary("PMinus__", z.im, rv)};
+      if (fn == "exp") {
+        Pair p = bind_pair(z, out);
+        Expr r = bind_temp(mk_unary("exp", p.re, rv), out);
+        return Pair{mk_bin(mul, r, mk_unary("cos", p.im, rv), rv),
+                    mk_bin(mul, r, mk_unary("sin", p.im, rv), rv)};
+      }
+      if (fn == "sin" || fn == "cos" || fn == "sinh" || fn == "cosh") {
+        Pair p = bind_pair(z, out);
+        const bool hyp = fn == "sinh" || fn == "cosh";
+        const bool is_cos = fn == "cos" || fn == "cosh";
+        Expr re = mk_bin(mul,
+                         mk_unary(hyp ? (is_cos ? "cosh" : "sinh")
+                                      : (is_cos ? "cos" : "sin"),
+                                  p.re, rv),
+                         mk_unary(hyp ? "cos" : "cosh", p.im, rv), rv);
+        Expr im = mk_bin(mul,
+                         mk_unary(hyp ? (is_cos ? "sinh" : "cosh")
+                                      : (is_cos ? "sin" : "cos"),
+                                  p.re, rv),
+                         mk_unary(hyp ? "sin" : "sinh", p.im, rv), rv);
+        if (fn == "cos") im = mk_unary("PMinus__", std::move(im), rv);
+        return Pair{std::move(re), std::move(im)};
+      }
     }
-    if (fn == "sin") {
-      Pair p = bind_pair(z, out);
-      return Pair{mk_bin("EltTimes__", mk_unary("sin", p.re, real_view),
-                         mk_unary("cosh", p.im, real_view), real_view),
-                  mk_bin("EltTimes__", mk_unary("cos", p.re, real_view),
-                         mk_unary("sinh", p.im, real_view), real_view)};
+    if (!is_scalar_real(rv)) return std::nullopt;
+    if (fn == "log") return scalar_log(z, out);
+    if (fn == "log10") {
+      Pair l = scalar_log(z, out);
+      return Pair{R(l.re) / kLog10, R(l.im) / kLog10};
     }
-    if (fn == "cos") {
+    if (fn == "sqrt") {
       Pair p = bind_pair(z, out);
-      return Pair{
-          mk_bin("EltTimes__", mk_unary("cos", p.re, real_view),
-                 mk_unary("cosh", p.im, real_view), real_view),
-          mk_unary("PMinus__",
-                   mk_bin("EltTimes__", mk_unary("sin", p.re, real_view),
-                          mk_unary("sinh", p.im, real_view), real_view),
-                   real_view)};
+      return scalar_sqrt_branch(p, r_lt(p.im, 0.0), out);
     }
-    if (fn == "sinh") {
+    if (fn == "tan") {
       Pair p = bind_pair(z, out);
-      return Pair{mk_bin("EltTimes__", mk_unary("sinh", p.re, real_view),
-                         mk_unary("cos", p.im, real_view), real_view),
-                  mk_bin("EltTimes__", mk_unary("cosh", p.re, real_view),
-                         mk_unary("sin", p.im, real_view), real_view)};
+      R sx = bind_temp(r_fn("sin", p.re), out);
+      R cx = bind_temp(r_fn("cos", p.re), out);
+      R ty = bind_temp(r_fn("tanh", p.im), out);
+      return scalar_div({sx, cx * ty}, {cx, -(sx * ty)}, out);
     }
-    if (fn == "cosh") {
+    if (fn == "tanh") {
       Pair p = bind_pair(z, out);
-      return Pair{mk_bin("EltTimes__", mk_unary("cosh", p.re, real_view),
-                         mk_unary("cos", p.im, real_view), real_view),
-                  mk_bin("EltTimes__", mk_unary("sinh", p.re, real_view),
-                         mk_unary("sin", p.im, real_view), real_view)};
+      R tx = bind_temp(r_fn("tanh", p.re), out);
+      R sy = bind_temp(r_fn("sin", p.im), out);
+      R cy = bind_temp(r_fn("cos", p.im), out);
+      return scalar_div({tx * cy, sy}, {cy, tx * sy}, out);
+    }
+    if (fn == "asinh") return scalar_asinh(z, out);
+    if (fn == "asin") return scalar_asin(z, out);
+    if (fn == "acos") {
+      Pair a = scalar_asin(z, out);
+      return Pair{kHalfPi - R(a.re), -R(a.im)};
+    }
+    if (fn == "acosh") {
+      Pair p = bind_pair(z, out);
+      Expr neg_y = r_lt(p.im, 0.0);
+      Pair s1 = scalar_sqrt_branch({R(p.re) + 1.0, p.im}, neg_y, out);
+      Pair s2 = scalar_sqrt_branch({R(p.re) - 1.0, p.im}, neg_y, out);
+      Pair prod = complex_bilinear("Times__", s1, s2, kReal, false, out);
+      return scalar_log({R(p.re) + R(prod.re), R(p.im) + R(prod.im)}, out);
+    }
+    if (fn == "atanh") return scalar_atanh(z, out);
+    if (fn == "atan") {
+      Pair p = bind_pair(z, out);
+      Pair w = scalar_atanh({p.im, -R(p.re)}, out);
+      return Pair{-R(w.im), w.re};
+    }
+    if (fn == "proj") {
+      Pair p = bind_pair(z, out);
+      Expr inf = mk_logic(Expr::EOr, mk_unary("is_inf", p.re, kInt),
+                          mk_unary("is_inf", p.im, kInt));
+      return Pair{r_sel(inf, mk_call("positive_infinity", {}, kReal), p.re),
+                  r_sel(inf, r_sel(r_lt(p.im, 0.0), -0.0, 0.0), p.im)};
     }
     return std::nullopt;
   }
 
-  // ---- Index descriptor rewriting ------------------------------------------
+  // ---- Index & argument list helpers ---------------------------------------
 
-  Expr desugar_index(const Expr& idx, std::vector<Stmt>& out) {
-    Expr r = idx;
-    for (Expr& a : r.args) a = desugar_real_expr(a, out);
-    return r;
+  Expr desugar_index(Expr idx, std::vector<Stmt>& out, bool bind = false) {
+    for (Expr& a : idx.args) {
+      a = desugar_real_expr(a, out);
+      if (bind) a = bind_temp(a, out);
+    }
+    return idx;
   }
 
-  Expr bind_index(const Expr& idx, std::vector<Stmt>& out) {
-    Expr r = idx;
-    for (Expr& a : r.args) a = bind_temp(a, out);
-    return r;
-  }
-
-  // ---- User function call helpers ------------------------------------------
-
-  std::vector<Expr> expand_udf_args(const std::vector<Expr>& args,
-                                    std::vector<Stmt>& out) {
+  std::vector<Expr> expand_expr_list(const std::vector<Expr>& list,
+                                     std::vector<Stmt>& out) {
     std::vector<Expr> expanded;
-    expanded.reserve(args.size() * 2);
-    for (const Expr& a : args) {
+    expanded.reserve(list.size() * 2);
+    for (const Expr& a : list) {
       if (is_complex_expr(a)) {
         Pair p = desugar_complex_expr(a, out);
         expanded.push_back(std::move(p.re));
@@ -1044,307 +804,208 @@ class Desugarer {
   }
 
   std::string remapped_overload(const std::string& name,
-                                const std::string& orig_overload) const {
-    const auto it = fun_info_.find(function_key(name, orig_overload));
-    return it == fun_info_.end() ? orig_overload : it->second.new_overload;
+                                const std::string& orig) const {
+    const auto it = fun_info_.find(function_key(name, orig));
+    return it == fun_info_.end() ? orig : it->second.new_overload;
   }
 
-  // ---- Expression desugaring: complex -> Pair ------------------------------
+  // ---- Complex expression desugaring ---------------------------------------
 
   Pair desugar_complex_expr(const Expr& e, std::vector<Stmt>& out) {
     if (!is_complex_expr(e)) {
-      Expr r = promote_int_to_real(desugar_real_expr(e, out));
-      Expr rb = bind_temp(r, out);
+      Expr rb = bind_temp(promote_to_real(desugar_real_expr(e, out), out), out);
       return {rb, zero_like(rb)};
     }
-    const UnsizedView real_view = to_real_view(e.unsized);
+    const UnsizedView rv = to_real_view(e.unsized);
     switch (e.kind) {
       case Expr::Var:
-        return {mk_var(re_name(e.name), real_view, e.data_only),
-                mk_var(im_name(e.name), real_view, e.data_only)};
+        return {mk_var(re_name(e.name), rv, e.data_only),
+                mk_var(im_name(e.name), rv, e.data_only)};
 
       case Expr::Indexed: {
         Pair base = desugar_complex_expr(e.args[0], out);
         std::vector<Expr> idxs;
-        idxs.reserve(e.args.size() - 1);
         for (size_t k = 1; k < e.args.size(); ++k)
-          idxs.push_back(bind_index(desugar_index(e.args[k], out), out));
-        return {mk_indexed(std::move(base.re), idxs, real_view),
-                mk_indexed(std::move(base.im), std::move(idxs), real_view)};
+          idxs.push_back(desugar_index(e.args[k], out, /*bind=*/true));
+        return {mk_indexed(std::move(base.re), idxs, rv),
+                mk_indexed(std::move(base.im), std::move(idxs), rv)};
       }
 
       case Expr::TernaryIf: {
         Expr cond = desugar_real_expr(e.args[0], out);
-        std::vector<Stmt> t_body, f_body;
-        Pair t = desugar_complex_expr(e.args[1], t_body);
-        Pair f = desugar_complex_expr(e.args[2], f_body);
-        if (t_body.empty() && f_body.empty()) {
+        std::vector<Stmt> tb, fb;
+        Pair t = desugar_complex_expr(e.args[1], tb);
+        Pair f = desugar_complex_expr(e.args[2], fb);
+        if (tb.empty() && fb.empty()) {
           Expr cb = bind_temp(cond, out);
-          return {mk_ternary(cb, std::move(t.re), std::move(f.re), real_view),
-                  mk_ternary(cb, std::move(t.im), std::move(f.im), real_view)};
+          return {mk_ternary(cb, std::move(t.re), std::move(f.re), rv),
+                  mk_ternary(cb, std::move(t.im), std::move(f.im), rv)};
         }
-        std::string r_id = fresh("tr");
-        std::string i_id = fresh("ti");
-        out.push_back(mk_decl_unsized(r_id, real_view, e.data_only));
-        out.push_back(mk_decl_unsized(i_id, real_view, e.data_only));
-        t_body.push_back(mk_assign(r_id, {}, std::move(t.re)));
-        t_body.push_back(mk_assign(i_id, {}, std::move(t.im)));
-        f_body.push_back(mk_assign(r_id, {}, std::move(f.re)));
-        f_body.push_back(mk_assign(i_id, {}, std::move(f.im)));
-        out.push_back(
-            mk_if(std::move(cond), std::move(t_body), std::move(f_body)));
-        return {mk_var(std::move(r_id), real_view, e.data_only),
-                mk_var(std::move(i_id), real_view, e.data_only)};
+        Pair res = alloc_pair("t", rv, e.data_only, out);
+        assign_pair(res, std::move(t), tb);
+        assign_pair(res, std::move(f), fb);
+        out.push_back(mk_if(std::move(cond), std::move(tb), std::move(fb)));
+        return res;
       }
 
       case Expr::FunApp:
-        return desugar_complex_call(e, real_view, out);
+        return desugar_complex_call(e, rv, out);
 
       default:
         throw CompileError("unsupported complex expression: " + e.raw);
     }
   }
 
-  Pair desugar_complex_call(const Expr& e, UnsizedView real_view,
+  Pair desugar_complex_call(const Expr& e, UnsizedView rv,
                             std::vector<Stmt>& out) {
-    // 1. User-defined function returning complex: call via MultiAssign.
     if (e.fn_lib == Expr::Lib::UserDefined) {
-      std::vector<Expr> args = expand_udf_args(e.args, out);
-      Expr call;
-      call.kind = Expr::FunApp;
-      call.fn_lib = Expr::Lib::UserDefined;
-      call.name = e.name;
-      call.fn_suffix = e.fn_suffix;
-      call.fn_propto = e.fn_propto;
+      Expr call = e;
+      call.unsized = {};
       call.fn_overload = remapped_overload(e.name, e.fn_overload);
-      call.data_only = e.data_only;
-      call.args = std::move(args);
-
-      std::string r_id = fresh("ur");
-      std::string i_id = fresh("ui");
-      out.push_back(mk_decl_unsized(r_id, real_view, e.data_only));
-      out.push_back(mk_decl_unsized(i_id, real_view, e.data_only));
+      call.args = expand_expr_list(e.args, out);
+      Pair res = alloc_pair("u", rv, e.data_only, out);
       Stmt ma;
       ma.kind = Stmt::MultiAssign;
       ma.rhs = std::move(call);
-      ma.fn_args.push_back(mk_var(r_id, real_view, e.data_only));
-      ma.fn_args.push_back(mk_var(i_id, real_view, e.data_only));
+      ma.fn_args = {res.re, res.im};
       out.push_back(std::move(ma));
-      return {mk_var(std::move(r_id), real_view, e.data_only),
-              mk_var(std::move(i_id), real_view, e.data_only)};
+      return res;
     }
 
-    // 2. Compiler internal builders.
     if (e.fn_lib == Expr::Lib::Internal) {
       if (e.name == "FnMakeArray" || e.name == "FnMakeRowVec") {
-        std::vector<Expr> re_args, im_args;
-        re_args.reserve(e.args.size());
-        im_args.reserve(e.args.size());
+        std::vector<Expr> re_a, im_a;
         for (const Expr& a : e.args) {
           Pair p = desugar_complex_expr(a, out);
-          re_args.push_back(std::move(p.re));
-          im_args.push_back(std::move(p.im));
+          re_a.push_back(std::move(p.re));
+          im_a.push_back(std::move(p.im));
         }
-        return {mk_call(e.name, std::move(re_args), real_view,
-                        Expr::Lib::Internal),
-                mk_call(e.name, std::move(im_args), real_view,
-                        Expr::Lib::Internal)};
+        return {mk_call(e.name, std::move(re_a), rv, Expr::Lib::Internal),
+                mk_call(e.name, std::move(im_a), rv, Expr::Lib::Internal)};
       }
-      if ((e.name == "FnDeepCopy" || e.name == "FnToRef") &&
-          e.args.size() == 1) {
+      if ((e.name == "FnDeepCopy" || e.name == "FnToRef") && e.args.size() == 1)
         return desugar_complex_expr(e.args[0], out);
-      }
       throw CompileError("unsupported internal complex call: " + e.name);
     }
 
-    // 3. StanLib constructors & polar.
     const std::string& fn = e.name;
     if (fn == "to_complex") {
       if (e.args.empty()) return {mk_real(0.0), mk_real(0.0)};
-      if (e.args.size() == 1) {
-        if (is_complex_expr(e.args[0]))
-          return desugar_complex_expr(e.args[0], out);
-        Expr r = promote_int_to_real(desugar_real_expr(e.args[0], out));
-        Expr rb = bind_temp(r, out);
-        return {rb, zero_like(rb)};
-      }
+      if (e.args.size() == 1) return desugar_complex_expr(e.args[0], out);
       if (e.args.size() == 2) {
-        Expr r = promote_int_to_real(desugar_real_expr(e.args[0], out));
-        Expr i = promote_int_to_real(desugar_real_expr(e.args[1], out));
-        if (is_scalar_real_or_int(r) && !is_scalar_real_or_int(i)) {
+        Expr r = promote_to_real(desugar_real_expr(e.args[0], out), out);
+        Expr i = promote_to_real(desugar_real_expr(e.args[1], out), out);
+        if (is_scalar_num(r) && !is_scalar_num(i)) {
           Expr ib = bind_temp(i, out);
-          return {broadcast_scalar(r, real_view, ib), ib};
+          return {broadcast_scalar(r, rv, ib), ib};
         }
-        if (!is_scalar_real_or_int(r) && is_scalar_real_or_int(i)) {
+        if (!is_scalar_num(r) && is_scalar_num(i)) {
           Expr rb = bind_temp(r, out);
-          return {rb, broadcast_scalar(i, real_view, rb)};
+          return {rb, broadcast_scalar(i, rv, rb)};
         }
         return {std::move(r), std::move(i)};
       }
     }
     if (fn == "polar" && e.args.size() == 2) {
-      Expr r = bind_temp(promote_int_to_real(desugar_real_expr(e.args[0], out)),
-                         out);
-      Expr th = bind_temp(
-          promote_int_to_real(desugar_real_expr(e.args[1], out)), out);
-      return {mk_bin("Times__", r, mk_unary("cos", th, kRealScalar),
-                     kRealScalar),
-              mk_bin("Times__", r, mk_unary("sin", th, kRealScalar),
-                     kRealScalar)};
+      R r = bind_temp(promote_to_real(desugar_real_expr(e.args[0], out), out),
+                      out);
+      R th = bind_temp(promote_to_real(desugar_real_expr(e.args[1], out), out),
+                       out);
+      return {r * r_fn("cos", th), r * r_fn("sin", th)};
     }
-
-    // 4. Unary operators.
     if (fn == "PPlus__" && e.args.size() == 1)
       return desugar_complex_expr(e.args[0], out);
-
-    // 5. Binary +, -.
     if ((fn == "Plus__" || fn == "Minus__") && e.args.size() == 2) {
       Pair a = desugar_complex_expr(e.args[0], out);
       Pair b = desugar_complex_expr(e.args[1], out);
-      return {mk_bin(fn.c_str(), std::move(a.re), std::move(b.re), real_view),
-              mk_bin(fn.c_str(), std::move(a.im), std::move(b.im), real_view)};
+      return {mk_bin(fn.c_str(), std::move(a.re), std::move(b.re), rv),
+              mk_bin(fn.c_str(), std::move(a.im), std::move(b.im), rv)};
     }
 
-    // 6. Multiply (`Times__` for scalar/matmul/scalar*mat, `EltTimes__` for .*).
-    // Note: in Stan Math, `multiply(complex_row_vector, complex_vector)`
-    // delegates to `dot_product` (Eigen `.dot()`), which conjugates the LHS.
-    if ((fn == "Times__" || fn == "EltTimes__") && e.args.size() == 2) {
-      Pair a = bind_pair(desugar_complex_expr(e.args[0], out), out);
-      Pair b = bind_pair(desugar_complex_expr(e.args[1], out), out);
-      const char* mul = fn.c_str();
-      const bool hermitian_rv_v =
-          fn == "Times__" &&
-          a.re.unsized.depth == 0 && a.re.unsized.leaf == UnsizedLeaf::RowVector &&
-          b.re.unsized.depth == 0 && b.re.unsized.leaf == UnsizedLeaf::Vector;
-      Expr re = mk_bin(hermitian_rv_v ? "Plus__" : "Minus__",
-                       mk_bin(mul, a.re, b.re, real_view),
-                       mk_bin(mul, a.im, b.im, real_view), real_view);
-      Expr im = mk_bin(hermitian_rv_v ? "Minus__" : "Plus__",
-                       mk_bin(mul, a.re, b.im, real_view),
-                       mk_bin(mul, a.im, b.re, real_view), real_view);
-      return {std::move(re), std::move(im)};
+    // Unified bilinear & Hermitian ops (Stan Math dot_product and row_vec * vec
+    // delegate to Eigen `.dot()`, which conjugates the LHS).
+    if (e.args.size() == 2 &&
+        (fn == "Times__" || fn == "EltTimes__" || fn == "dot_product" ||
+         fn == "rows_dot_product" || fn == "columns_dot_product" ||
+         fn == "diag_pre_multiply" || fn == "diag_post_multiply")) {
+      Pair a = desugar_complex_expr(e.args[0], out);
+      Pair b = desugar_complex_expr(e.args[1], out);
+      const bool conj_lhs =
+          fn == "dot_product" ||
+          (fn == "Times__" && a.re.unsized.depth == 0 &&
+           a.re.unsized.leaf == UnsizedLeaf::RowVector &&
+           b.re.unsized.depth == 0 && b.re.unsized.leaf == UnsizedLeaf::Vector);
+      return complex_bilinear(fn.c_str(), a, b, rv, conj_lhs, out);
     }
 
-    // 7. Division (`Divide__`, `EltDivide__`).
     if ((fn == "Divide__" || fn == "EltDivide__") && e.args.size() == 2) {
       Pair a = desugar_complex_expr(e.args[0], out);
       Pair b = desugar_complex_expr(e.args[1], out);
-      // Container / scalar: compute 1/b once via Smith's formula, then scale.
-      if (b.re.unsized.depth == 0 && b.re.unsized.leaf == UnsizedLeaf::Real &&
-          !(real_view.depth == 0 && real_view.leaf == UnsizedLeaf::Real)) {
-        Pair inv = bind_pair(
-            scalar_div({mk_real(1.0), mk_real(0.0)}, b, out), out);
-        Pair ab = bind_pair(a, out);
-        Expr re = mk_bin("Minus__", mk_bin("Times__", ab.re, inv.re, real_view),
-                         mk_bin("Times__", ab.im, inv.im, real_view),
-                         real_view);
-        Expr im = mk_bin("Plus__", mk_bin("Times__", ab.re, inv.im, real_view),
-                         mk_bin("Times__", ab.im, inv.re, real_view),
-                         real_view);
-        return {std::move(re), std::move(im)};
+      // P1-6: only use Eigen scalar-scale fast path on Eigen containers.
+      if (is_scalar_real(b.re.unsized) && is_eigen_real_view(rv)) {
+        Pair inv = scalar_div({mk_real(1.0), mk_real(0.0)}, b, out);
+        return complex_bilinear("Times__", a, inv, rv, false, out);
       }
-      return lift_binary_complex(
-          real_view, a, b, out,
-          [this](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
+      return lift_binary_pair(
+          a, b, rv, out,
+          [&](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
             return scalar_div(x, y, body);
           });
     }
 
-    // 8. Power (`Pow__`, `pow`).
     if ((fn == "Pow__" || fn == "pow") && e.args.size() == 2) {
-      Pair a = desugar_complex_expr(e.args[0], out);
-      Pair b = desugar_complex_expr(e.args[1], out);
-      return lift_binary_complex(
-          real_view, a, b, out,
-          [this](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
+      return lift_binary_pair(
+          desugar_complex_expr(e.args[0], out),
+          desugar_complex_expr(e.args[1], out), rv, out,
+          [&](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
             return scalar_pow(x, y, body);
           });
     }
 
-    // 9. Componentwise structural/linear functions (table-driven).
     if (is_componentwise_complex_fn(fn)) {
-      std::vector<Expr> re_args, im_args;
-      re_args.reserve(e.args.size());
-      im_args.reserve(e.args.size());
+      std::vector<Expr> re_a, im_a;
       for (const Expr& a : e.args) {
         if (is_complex_expr(a)) {
           Pair p = desugar_complex_expr(a, out);
-          re_args.push_back(std::move(p.re));
-          im_args.push_back(std::move(p.im));
+          re_a.push_back(std::move(p.re));
+          im_a.push_back(std::move(p.im));
         } else {
           Expr r = bind_temp(desugar_real_expr(a, out), out);
-          re_args.push_back(r);
-          im_args.push_back(std::move(r));
+          re_a.push_back(r);
+          im_a.push_back(std::move(r));
         }
       }
-      return {mk_call(fn, std::move(re_args), real_view),
-              mk_call(fn, std::move(im_args), real_view)};
+      return {mk_call(fn, std::move(re_a), rv),
+              mk_call(fn, std::move(im_a), rv)};
     }
 
-    // 10. Complex dot_product (Eigen Hermitian: sum conj(a_i) * b_i) and
-    // bilinear linear algebra (`rows_dot_product`, `columns_dot_product`, ...).
-    if (fn == "dot_product" && e.args.size() == 2) {
-      Pair a = bind_pair(desugar_complex_expr(e.args[0], out), out);
-      Pair b = bind_pair(desugar_complex_expr(e.args[1], out), out);
-      Expr re = mk_bin("Plus__", mk_call(fn, {a.re, b.re}, real_view),
-                       mk_call(fn, {a.im, b.im}, real_view), real_view);
-      Expr im = mk_bin("Minus__", mk_call(fn, {a.re, b.im}, real_view),
-                       mk_call(fn, {a.im, b.re}, real_view), real_view);
-      return {std::move(re), std::move(im)};
-    }
-    if (is_bilinear_complex_fn(fn) && e.args.size() == 2) {
-      Pair a = bind_pair(desugar_complex_expr(e.args[0], out), out);
-      Pair b = bind_pair(desugar_complex_expr(e.args[1], out), out);
-      Expr re = mk_bin("Minus__", mk_call(fn, {a.re, b.re}, real_view),
-                       mk_call(fn, {a.im, b.im}, real_view), real_view);
-      Expr im = mk_bin("Plus__", mk_call(fn, {a.re, b.im}, real_view),
-                       mk_call(fn, {a.im, b.re}, real_view), real_view);
-      return {std::move(re), std::move(im)};
-    }
-
-    // 11. Complex `prod(x)` reduction.
     if (fn == "prod" && e.args.size() == 1) {
       Pair x = bind_pair(desugar_complex_expr(e.args[0], out), out);
-      const bool data_only = x.re.data_only && x.im.data_only;
-      std::string acc_r = fresh("pr");
-      std::string acc_i = fresh("pi");
-      out.push_back(mk_decl_unsized(acc_r, kRealScalar, data_only, mk_real(1.0)));
-      out.push_back(mk_decl_unsized(acc_i, kRealScalar, data_only, mk_real(0.0)));
-      std::vector<Expr> dims = expr_extents(x.re);
+      Pair acc = alloc_pair("p", kReal, x.re.data_only && x.im.data_only, out,
+                            Pair{mk_real(1.0), mk_real(0.0)});
       std::vector<Expr> idx;
       emit_index_loops(
-          dims, 0, idx, out,
+          expr_extents(x.re), 0, idx, out,
           [&](const std::vector<Expr>& cur, std::vector<Stmt>& body) {
-            Pair cur_acc{mk_var(acc_r, kRealScalar, data_only),
-                         mk_var(acc_i, kRealScalar, data_only)};
-            Pair next = scalar_mul(
-                cur_acc, Pair{elem_at(x.re, cur), elem_at(x.im, cur)}, body);
-            Pair nb = bind_pair(next, body);
-            body.push_back(mk_assign(acc_r, {}, std::move(nb.re)));
-            body.push_back(mk_assign(acc_i, {}, std::move(nb.im)));
+            Pair next = complex_bilinear(
+                "Times__", acc, {elem_at(x.re, cur), elem_at(x.im, cur)}, kReal,
+                false, body);
+            assign_pair(acc, bind_pair(next, body), body);
           });
-      return {mk_var(std::move(acc_r), kRealScalar, data_only),
-              mk_var(std::move(acc_i), kRealScalar, data_only)};
+      return acc;
     }
 
-    // 12. Unary elementary math + conj + proj + unary minus.
     if (e.args.size() == 1) {
-      static constexpr std::string_view kUnary[] = {
-          "exp",   "log",   "log10", "sqrt", "sin",   "cos",   "tan",
-          "sinh",  "cosh",  "tanh",  "asin", "acos",  "atan",  "asinh",
-          "acosh", "atanh", "proj",  "conj", "PMinus__",
-      };
-      bool known = false;
-      for (std::string_view k : kUnary)
-        if (fn == k) known = true;
-      if (known) {
-        Pair z = desugar_complex_expr(e.args[0], out);
-        if (auto fast = try_eigen_unary_math(fn, real_view, z, out))
-          return std::move(*fast);
-        return lift_unary_complex(
-            real_view, z, out,
-            [this, fn](const Pair& s, std::vector<Stmt>& body) {
-              return scalar_unary_math(fn, s, body);
+      Pair z = desugar_complex_expr(e.args[0], out);
+      if (auto direct = unary_math(fn, rv, z, out)) return std::move(*direct);
+      std::vector<Stmt> probe;
+      if (unary_math(fn, kReal, {mk_real(0.0), mk_real(0.0)}, probe)) {
+        Pair zb = bind_pair(z, out);
+        return emit_elementwise_pair(
+            rv, zb.re, zb.re.data_only && zb.im.data_only, out,
+            [&](const std::vector<Expr>& idx, std::vector<Stmt>& body) {
+              return *unary_math(
+                  fn, kReal, {elem_at(zb.re, idx), elem_at(zb.im, idx)}, body);
             });
       }
     }
@@ -1352,18 +1013,19 @@ class Desugarer {
     throw CompileError("complex function '" + fn + "' is not supported yet");
   }
 
-  // ---- Expression desugaring: real/int/bool -> Expr ------------------------
+  // ---- Real expression desugaring ------------------------------------------
 
   Expr desugar_real_expr(const Expr& e, std::vector<Stmt>& out) {
     if (is_complex_expr(e))
-      throw CompileError(
-          "internal: complex expression appeared in real context: " + e.raw);
+      throw CompileError("internal: complex expression in real context: " +
+                         e.raw);
     switch (e.kind) {
       case Expr::Var:
-      case Expr::LitInt:
-      case Expr::LitReal:
-      case Expr::LitStr:
-      case Expr::Unsupported:
+        // P1-3: refuse higher-order callbacks with complex signatures.
+        if (e.fn_type && std::any_of(e.fn_type->args.begin(),
+                                     e.fn_type->args.end(), is_complex_view))
+          throw CompileError("higher-order callback '" + e.name +
+                             "' with complex arguments is not supported");
         return e;
 
       case Expr::Indexed: {
@@ -1376,40 +1038,34 @@ class Desugarer {
 
       case Expr::TernaryIf: {
         Expr cond = desugar_real_expr(e.args[0], out);
-        std::vector<Stmt> t_body, f_body;
-        Expr t = desugar_real_expr(e.args[1], t_body);
-        Expr f = desugar_real_expr(e.args[2], f_body);
-        if (t_body.empty() && f_body.empty())
+        std::vector<Stmt> tb, fb;
+        Expr t = desugar_real_expr(e.args[1], tb);
+        Expr f = desugar_real_expr(e.args[2], fb);
+        if (tb.empty() && fb.empty())
           return mk_ternary(std::move(cond), std::move(t), std::move(f),
                             e.unsized);
         std::string id = fresh("tr");
-        out.push_back(mk_decl_unsized(id, e.unsized, e.data_only));
-        t_body.push_back(mk_assign(id, {}, std::move(t)));
-        f_body.push_back(mk_assign(id, {}, std::move(f)));
-        out.push_back(
-            mk_if(std::move(cond), std::move(t_body), std::move(f_body)));
+        out.push_back(mk_decl_u(id, e.unsized, e.data_only));
+        tb.push_back(mk_assign(id, {}, std::move(t)));
+        fb.push_back(mk_assign(id, {}, std::move(f)));
+        out.push_back(mk_if(std::move(cond), std::move(tb), std::move(fb)));
         return mk_var(std::move(id), e.unsized, e.data_only);
       }
 
       case Expr::EAnd:
       case Expr::EOr: {
         Expr lhs = desugar_real_expr(e.args[0], out);
-        std::vector<Stmt> rhs_body;
-        Expr rhs = desugar_real_expr(e.args[1], rhs_body);
-        if (rhs_body.empty()) {
-          return e.kind == Expr::EAnd ? mk_and(std::move(lhs), std::move(rhs))
-                                      : mk_or(std::move(lhs), std::move(rhs));
-        }
-        // Preserve short-circuit evaluation when RHS needed prelude statements.
-        std::string id = fresh("sc");
+        std::vector<Stmt> rb;
+        Expr rhs = desugar_real_expr(e.args[1], rb);
+        if (rb.empty()) return mk_logic(e.kind, std::move(lhs), std::move(rhs));
         const bool is_and = e.kind == Expr::EAnd;
-        out.push_back(mk_decl_unsized(id, kIntScalar, e.data_only,
-                                      mk_int(is_and ? 0 : 1)));
-        rhs_body.push_back(mk_assign(id, {}, std::move(rhs)));
-        Expr guard =
-            is_and ? std::move(lhs) : mk_unary("PNot__", std::move(lhs), kIntScalar);
-        out.push_back(mk_if(std::move(guard), std::move(rhs_body)));
-        return mk_var(std::move(id), kIntScalar, e.data_only);
+        std::string id = fresh("sc");
+        out.push_back(mk_decl_u(id, kInt, e.data_only, mk_int(is_and ? 0 : 1)));
+        rb.push_back(mk_assign(id, {}, std::move(rhs)));
+        out.push_back(mk_if(
+            is_and ? std::move(lhs) : mk_unary("PNot__", std::move(lhs), kInt),
+            std::move(rb)));
+        return mk_var(std::move(id), kInt, e.data_only);
       }
 
       case Expr::FunApp:
@@ -1421,77 +1077,62 @@ class Desugarer {
   }
 
   Expr desugar_real_call(const Expr& e, std::vector<Stmt>& out) {
-    bool any_complex_arg = false;
-    for (const Expr& a : e.args)
-      if (is_complex_expr(a)) any_complex_arg = true;
-
     if (e.fn_lib == Expr::Lib::UserDefined) {
       Expr r = e;
-      r.args = expand_udf_args(e.args, out);
+      r.args = expand_expr_list(e.args, out);
       r.fn_overload = remapped_overload(e.name, e.fn_overload);
       return r;
     }
-
-    if (!any_complex_arg) {
+    if (std::none_of(e.args.begin(), e.args.end(), is_complex_expr)) {
       Expr r = e;
       for (Expr& a : r.args) a = desugar_real_expr(a, out);
       return r;
     }
 
     const std::string& fn = e.name;
-    // Projections
-    if (fn == "get_real" && e.args.size() == 1)
-      return desugar_complex_expr(e.args[0], out).re;
-    if (fn == "get_imag" && e.args.size() == 1)
-      return desugar_complex_expr(e.args[0], out).im;
-
-    // Real-valued norms & argument
-    if (fn == "abs" && e.args.size() == 1) {
+    // Projections & shape queries (P1-5: bind dropped half if non-trivial).
+    if ((fn == "get_real" || fn == "get_imag") && e.args.size() == 1) {
       Pair z = desugar_complex_expr(e.args[0], out);
-      return lift_unary_to_real(
-          e.unsized, z, out, [](const Pair& s, std::vector<Stmt>&) {
-            return mk_bin("hypot", s.re, s.im, kRealScalar);
-          });
+      (void)bind_temp(fn == "get_real" ? z.im : z.re, out);
+      return fn == "get_real" ? std::move(z.re) : std::move(z.im);
     }
-    if (fn == "norm" && e.args.size() == 1) {
-      Pair z = desugar_complex_expr(e.args[0], out);
-      if (is_eigen_real_view(e.unsized)) {
-        Pair p = bind_pair(z, out);
-        return mk_bin("Plus__", mk_unary("square", p.re, e.unsized),
-                      mk_unary("square", p.im, e.unsized), e.unsized);
-      }
-      return lift_unary_to_real(
-          e.unsized, z, out, [this](const Pair& s, std::vector<Stmt>& body) {
-            Pair p = bind_pair(s, body);
-            return mk_bin("Plus__", mk_bin("Times__", p.re, p.re, kRealScalar),
-                          mk_bin("Times__", p.im, p.im, kRealScalar),
-                          kRealScalar);
-          });
-    }
-    if (fn == "arg" && e.args.size() == 1) {
-      Pair z = desugar_complex_expr(e.args[0], out);
-      return lift_unary_to_real(
-          e.unsized, z, out, [](const Pair& s, std::vector<Stmt>&) {
-            return mk_bin("atan2", s.im, s.re, kRealScalar);
-          });
-    }
-
-    // Equality / inequality
-    if ((fn == "Equals__" || fn == "NEquals__") && e.args.size() == 2) {
-      Pair a = desugar_complex_expr(e.args[0], out);
-      Pair b = desugar_complex_expr(e.args[1], out);
-      Expr c_re = mk_bin(fn.c_str(), std::move(a.re), std::move(b.re), kIntScalar);
-      Expr c_im = mk_bin(fn.c_str(), std::move(a.im), std::move(b.im), kIntScalar);
-      return fn == "Equals__" ? mk_and(std::move(c_re), std::move(c_im))
-                              : mk_or(std::move(c_re), std::move(c_im));
-    }
-
-    // Shape queries on complex containers
     if ((fn == "rows" || fn == "cols" || fn == "size" || fn == "FnLength" ||
          fn == "num_elements" || fn == "dims") &&
         e.args.size() == 1) {
       Pair z = desugar_complex_expr(e.args[0], out);
+      (void)bind_temp(z.im, out);
       return mk_call(fn, {std::move(z.re)}, e.unsized, e.fn_lib);
+    }
+
+    if ((fn == "abs" || fn == "norm" || fn == "arg") && e.args.size() == 1) {
+      Pair z = desugar_complex_expr(e.args[0], out);
+      if (fn == "norm" && is_eigen_real_view(e.unsized)) {
+        Pair p = bind_pair(z, out);
+        return mk_bin("Plus__", mk_unary("square", p.re, e.unsized),
+                      mk_unary("square", p.im, e.unsized), e.unsized);
+      }
+      auto eval = [&](const Pair& s, std::vector<Stmt>& body) -> Expr {
+        if (fn == "abs") return r_fn2("hypot", s.re, s.im);
+        if (fn == "arg") return r_fn2("atan2", s.im, s.re);
+        Pair p = bind_pair(s, body);
+        return R(p.re) * R(p.re) + R(p.im) * R(p.im);
+      };
+      if (is_scalar_real(e.unsized)) return eval(z, out);
+      Pair zb = bind_pair(z, out);
+      return emit_elementwise_real(
+          e.unsized, zb.re, out,
+          [&](const std::vector<Expr>& idx, std::vector<Stmt>& body) {
+            return eval({elem_at(zb.re, idx), elem_at(zb.im, idx)}, body);
+          });
+    }
+
+    // P1-5: bind both operands before short-circuiting EAnd/EOr.
+    if ((fn == "Equals__" || fn == "NEquals__") && e.args.size() == 2) {
+      Pair a = bind_pair(desugar_complex_expr(e.args[0], out), out);
+      Pair b = bind_pair(desugar_complex_expr(e.args[1], out), out);
+      return mk_logic(fn == "Equals__" ? Expr::EAnd : Expr::EOr,
+                      mk_bin(fn.c_str(), a.re, b.re, kInt),
+                      mk_bin(fn.c_str(), a.im, b.im, kInt));
     }
 
     throw CompileError("complex function '" + fn + "' is not supported yet");
@@ -1499,142 +1140,110 @@ class Desugarer {
 
   // ---- Statement desugaring ------------------------------------------------
 
-  // Emit interleaved FnWriteParam writes for a complex expression `p`.
-  // In WriteArray: first-index-fastest (column-major matrices) to match CmdStan
-  // CSV order. In TransformInits: outer-array row-major, inner-matrix
-  // column-major to match CmdStan's deserializer order.
-  void emit_complex_write_param(const Pair& p, UnsizedView real_view,
-                                const std::optional<Transform>& write_transform,
+  void emit_complex_write_param(const Pair& p, UnsizedView rv,
+                                const std::optional<Transform>& tr,
                                 bool transform_inits, std::vector<Stmt>& out) {
-    if (real_view.depth == 0 && real_view.leaf == UnsizedLeaf::Real) {
-      out.push_back(mk_write_param(p.re, write_transform));
-      out.push_back(mk_write_param(p.im, write_transform));
+    if (is_scalar_real(rv)) {
+      out.push_back(mk_write_param(p.re, tr));
+      out.push_back(mk_write_param(p.im, tr));
       return;
     }
     std::vector<Expr> dims = expr_extents(p.re);
-    const bool has_matrix = real_view.leaf == UnsizedLeaf::Matrix;
-    const size_t array_dims = real_view.depth;
-    // Build loop order over dimensions (outer loop first).
+    const size_t ad = rv.depth;
     std::vector<size_t> order;
-    order.reserve(dims.size());
     if (transform_inits) {
-      // Deserializer order: outer array dims 0..array_dims-1, then matrix col
-      // before row (or vector dim).
-      for (size_t d = 0; d < array_dims; ++d) order.push_back(d);
-      if (has_matrix) {
-        order.push_back(array_dims + 1);
-        order.push_back(array_dims);
-      } else if (array_dims < dims.size()) {
-        order.push_back(array_dims);
+      for (size_t d = 0; d < ad; ++d) order.push_back(d);
+      if (rv.leaf == UnsizedLeaf::Matrix) {
+        order.push_back(ad + 1);
+        order.push_back(ad);
+      } else if (ad < dims.size()) {
+        order.push_back(ad);
       }
     } else {
-      // CSV order: last dimension outermost, first dimension innermost.
       for (size_t d = dims.size(); d-- > 0;) order.push_back(d);
     }
-
     std::vector<Expr> idx(dims.size());
     auto build = [&](auto& self, size_t step, std::vector<Stmt>& body) -> void {
       if (step == order.size()) {
-        body.push_back(
-            mk_write_param(mk_indexed(p.re, idx, kRealScalar), write_transform));
-        body.push_back(
-            mk_write_param(mk_indexed(p.im, idx, kRealScalar), write_transform));
+        body.push_back(mk_write_param(mk_indexed(p.re, idx, kReal), tr));
+        body.push_back(mk_write_param(mk_indexed(p.im, idx, kReal), tr));
         return;
       }
-      const size_t dim_i = order[step];
+      const size_t di = order[step];
       std::string iv = fresh("w");
-      idx[dim_i] = mk_idx_single(mk_var(iv, kIntScalar, true));
+      idx[di] = mk_idx_single(mk_var(iv, kInt, true));
       std::vector<Stmt> inner;
       self(self, step + 1, inner);
       body.push_back(
-          mk_for(std::move(iv), mk_int(1), dims[dim_i], std::move(inner)));
+          mk_for(std::move(iv), mk_int(1), dims[di], std::move(inner)));
     };
     build(build, 0, out);
   }
 
-  void desugar_sized_type_dims(SizedType& t, std::vector<Stmt>& out) {
-    for (Expr& d : t.dims) d = desugar_real_expr(d, out);
-  }
-
-  void desugar_transform(std::optional<Transform>& tr, std::vector<Stmt>& out) {
-    if (!tr) return;
-    for (Expr& a : tr->args) a = desugar_real_expr(a, out);
-  }
-
   void desugar_stmts(const std::vector<Stmt>& stmts, Section sec,
-                     std::set<std::string>& complex_vars,
-                     std::vector<Stmt>& out) {
-    for (const Stmt& s : stmts) desugar_stmt(s, sec, complex_vars, out);
+                     std::set<std::string>& cx_vars, std::vector<Stmt>& out) {
+    for (const Stmt& s : stmts) desugar_stmt(s, sec, cx_vars, out);
   }
 
-  void desugar_stmt(const Stmt& s, Section sec,
-                    std::set<std::string>& complex_vars,
+  void desugar_stmt(const Stmt& s, Section sec, std::set<std::string>& cx_vars,
                     std::vector<Stmt>& out) {
     switch (s.kind) {
       case Stmt::Decl: {
         if (is_complex_sized(s.decl_type)) {
-          if (s.read_transform &&
-              s.read_transform->kind != Transform::Identity)
+          if (s.read_transform && s.read_transform->kind != Transform::Identity)
             throw CompileError(
                 "constrained complex parameters are not supported");
           SizedType rt = to_real_sized(s.decl_type);
-          desugar_sized_type_dims(rt, out);
+          for (Expr& d : rt.dims) d = desugar_real_expr(d, out);
           std::vector<Expr> rdims = s.read_dims;
           for (Expr& d : rdims) d = desugar_real_expr(d, out);
-          std::optional<Pair> init_pair;
+          std::optional<Pair> init;
           if (s.has_init && !s.read_transform &&
-              s.init.kind != Expr::Unsupported)
-            init_pair = desugar_complex_expr(s.init, out);
-
-          Stmt d_re;
-          d_re.kind = Stmt::Decl;
-          d_re.decl_id = re_name(s.decl_id);
-          d_re.decl_type = rt;
-          d_re.decl_data_only = s.decl_data_only;
-          d_re.read_transform = s.read_transform;
-          d_re.read_dims = rdims;
-          d_re.raw = s.raw;
-          if (init_pair) {
-            d_re.has_init = true;
-            d_re.init = std::move(init_pair->re);
+              s.init.kind != Expr::Unsupported) {
+            init = desugar_complex_expr(s.init, out);
+            // P0-1: avoid reading newly declared `id.real` while initializing
+            // `id.imag`.
+            if (expr_mentions(init->im, re_name(s.decl_id)))
+              init->im = force_bind(init->im, out);
           }
-
-          Stmt d_im;
-          d_im.kind = Stmt::Decl;
-          d_im.decl_id = im_name(s.decl_id);
-          d_im.decl_type = std::move(rt);
-          d_im.decl_data_only = s.decl_data_only;
-          d_im.read_transform = s.read_transform;
-          d_im.read_dims = std::move(rdims);
-          d_im.raw = s.raw;
-          if (init_pair) {
-            d_im.has_init = true;
-            d_im.init = std::move(init_pair->im);
+          for (bool imag : {false, true}) {
+            Stmt d =
+                mk_decl(imag ? im_name(s.decl_id) : re_name(s.decl_id), rt,
+                        s.decl_data_only,
+                        init ? std::optional<Expr>(imag ? std::move(init->im)
+                                                        : std::move(init->re))
+                             : std::nullopt);
+            d.read_transform = s.read_transform;
+            d.read_dims = rdims;
+            d.raw = s.raw;
+            out.push_back(std::move(d));
           }
-
-          complex_vars.insert(s.decl_id);
-          out.push_back(std::move(d_re));
-          out.push_back(std::move(d_im));
+          cx_vars.insert(s.decl_id);
           return;
         }
         Stmt r = s;
-        desugar_sized_type_dims(r.decl_type, out);
-        desugar_transform(r.read_transform, out);
+        for (Expr& d : r.decl_type.dims) d = desugar_real_expr(d, out);
+        if (r.read_transform)
+          for (Expr& a : r.read_transform->args) a = desugar_real_expr(a, out);
         for (Expr& d : r.read_dims) d = desugar_real_expr(d, out);
         if (r.has_init && !r.read_transform && r.init.kind != Expr::Unsupported)
           r.init = desugar_real_expr(r.init, out);
+        cx_vars.erase(s.decl_id);  // P0-4: shadows any outer complex var.
         out.push_back(std::move(r));
         return;
       }
 
       case Stmt::Assignment: {
-        if (complex_vars.count(s.lhs) || is_complex_expr(s.rhs)) {
+        if (cx_vars.count(s.lhs) || is_complex_expr(s.rhs)) {
           Pair rhs = desugar_complex_expr(s.rhs, out);
+          const std::string re_id = re_name(s.lhs);
+          // P0-1: snapshot `rhs.im` if it reads `lhs.real` before `lhs.real` is
+          // written.
+          if (expr_mentions(rhs.im, re_id)) rhs.im = force_bind(rhs.im, out);
           std::vector<Expr> idx;
-          idx.reserve(s.lhs_idx.size());
           for (const Expr& i : s.lhs_idx)
-            idx.push_back(bind_index(desugar_index(i, out), out));
-          out.push_back(mk_assign(re_name(s.lhs), idx, std::move(rhs.re)));
+            idx.push_back(desugar_index(i, out, /*bind=*/true));
+          out.push_back(mk_assign(re_id, idx, std::move(rhs.re)));
           out.push_back(
               mk_assign(im_name(s.lhs), std::move(idx), std::move(rhs.im)));
           return;
@@ -1648,33 +1257,35 @@ class Desugarer {
 
       case Stmt::MultiAssign: {
         Stmt r = s;
-        if (r.rhs.fn_lib == Expr::Lib::UserDefined) {
-          r.rhs.args = expand_udf_args(s.rhs.args, out);
-          r.rhs.fn_overload = remapped_overload(s.rhs.name, s.rhs.fn_overload);
-        } else {
-          for (const Expr& a : s.rhs.args)
-            if (is_complex_expr(a))
-              throw CompileError("complex library function '" + s.rhs.name +
-                                 "' is not supported yet");
-          for (Expr& a : r.rhs.args) a = desugar_real_expr(a, out);
-        }
-        std::vector<Expr> new_targets;
-        for (const Expr& target : s.fn_args) {
-          const Expr* base = &target;
-          while (base->kind == Expr::Indexed && !base->args.empty())
-            base = &base->args[0];
-          const bool is_cx =
-              (base->kind == Expr::Var && complex_vars.count(base->name)) ||
-              is_complex_expr(target);
-          if (!is_cx) {
-            new_targets.push_back(desugar_real_expr(target, out));
+        bool any_cx_target = false;
+        std::vector<Expr> targets;
+        for (const Expr& t : s.fn_args) {
+          const Expr* b = &t;
+          while (b->kind == Expr::Indexed && !b->args.empty()) b = &b->args[0];
+          const bool cx = (b->kind == Expr::Var && cx_vars.count(b->name)) ||
+                          is_complex_expr(t);
+          any_cx_target = any_cx_target || cx;
+          if (!cx) {
+            targets.push_back(desugar_real_expr(t, out));
           } else {
-            Pair tp = desugar_complex_expr(target, out);
-            new_targets.push_back(std::move(tp.re));
-            new_targets.push_back(std::move(tp.im));
+            Pair tp = desugar_complex_expr(t, out);
+            targets.push_back(std::move(tp.re));
+            targets.push_back(std::move(tp.im));
           }
         }
-        r.fn_args = std::move(new_targets);
+        if (r.rhs.fn_lib == Expr::Lib::UserDefined) {
+          r.rhs.args = expand_expr_list(s.rhs.args, out);
+          r.rhs.fn_overload = remapped_overload(s.rhs.name, s.rhs.fn_overload);
+        } else {
+          // P1-3: fail closed if any non-UDF MultiAssign has complex args or
+          // targets.
+          if (any_cx_target || std::any_of(s.rhs.args.begin(), s.rhs.args.end(),
+                                           is_complex_expr))
+            throw CompileError("complex library function '" + s.rhs.name +
+                               "' is not supported yet");
+          for (Expr& a : r.rhs.args) a = desugar_real_expr(a, out);
+        }
+        r.fn_args = std::move(targets);
         out.push_back(std::move(r));
         return;
       }
@@ -1691,9 +1302,9 @@ class Desugarer {
         Stmt r = s;
         r.body.clear();
         std::set<std::string> scoped =
-            s.kind == Stmt::Block ? complex_vars : std::set<std::string>{};
-        std::set<std::string>& env = s.kind == Stmt::Block ? scoped : complex_vars;
-        desugar_stmts(s.body, sec, env, r.body);
+            s.kind == Stmt::Block ? cx_vars : std::set<std::string>{};
+        desugar_stmts(s.body, sec, s.kind == Stmt::Block ? scoped : cx_vars,
+                      r.body);
         out.push_back(std::move(r));
         return;
       }
@@ -1703,7 +1314,9 @@ class Desugarer {
         r.lower = desugar_real_expr(s.lower, out);
         r.upper = desugar_real_expr(s.upper, out);
         r.body.clear();
-        std::set<std::string> scoped = complex_vars;
+        std::set<std::string> scoped = cx_vars;
+        scoped.erase(
+            s.loopvar);  // P0-4: int loopvar shadows outer complex var.
         desugar_stmts(s.body, sec, scoped, r.body);
         out.push_back(std::move(r));
         return;
@@ -1713,50 +1326,36 @@ class Desugarer {
         Stmt r = s;
         r.cond = desugar_real_expr(s.cond, out);
         r.body.clear();
-        for (const Stmt& branch : s.body) {
-          std::set<std::string> scoped = complex_vars;
+        for (const Stmt& br : s.body) {
+          std::set<std::string> scoped = cx_vars;
           std::vector<Stmt> b_out;
-          desugar_stmt(branch, sec, scoped, b_out);
-          if (b_out.size() == 1) {
-            r.body.push_back(std::move(b_out[0]));
-          } else {
-            Stmt blk;
-            blk.kind = Stmt::Block;
-            blk.body = std::move(b_out);
-            r.body.push_back(std::move(blk));
-          }
+          desugar_stmt(br, sec, scoped, b_out);
+          r.body.push_back(b_out.size() == 1 ? std::move(b_out[0])
+                                             : mk_block(std::move(b_out)));
         }
         out.push_back(std::move(r));
         return;
       }
 
       case Stmt::While: {
-        std::vector<Stmt> cond_prelude;
-        Expr cond = desugar_real_expr(s.cond, cond_prelude);
-        std::set<std::string> scoped = complex_vars;
-        std::vector<Stmt> loop_body;
-        desugar_stmts(s.body, sec, scoped, loop_body);
-        if (cond_prelude.empty()) {
-          Stmt r = s;
+        std::vector<Stmt> pre, body;
+        Expr cond = desugar_real_expr(s.cond, pre);
+        std::set<std::string> scoped = cx_vars;
+        desugar_stmts(s.body, sec, scoped, body);
+        Stmt r = s;
+        if (pre.empty()) {
           r.cond = std::move(cond);
-          r.body = std::move(loop_body);
-          out.push_back(std::move(r));
-          return;
+          r.body = std::move(body);
+        } else {
+          Stmt brk;
+          brk.kind = Stmt::Break;
+          pre.push_back(
+              mk_if(mk_unary("PNot__", std::move(cond), kInt), {brk}));
+          for (Stmt& bs : body) pre.push_back(std::move(bs));
+          r.cond = mk_int(1);
+          r.body = {mk_block(std::move(pre))};
         }
-        // Rewrite `while (cond) body` as `while (1) { prelude; if (!cond) break; body; }`.
-        Stmt brk;
-        brk.kind = Stmt::Break;
-        cond_prelude.push_back(
-            mk_if(mk_unary("PNot__", std::move(cond), kIntScalar), {brk}));
-        for (Stmt& bs : loop_body) cond_prelude.push_back(std::move(bs));
-        Stmt blk;
-        blk.kind = Stmt::Block;
-        blk.body = std::move(cond_prelude);
-        Stmt w;
-        w.kind = Stmt::While;
-        w.cond = mk_int(1);
-        w.body.push_back(std::move(blk));
-        out.push_back(std::move(w));
+        out.push_back(std::move(r));
         return;
       }
 
@@ -1764,15 +1363,14 @@ class Desugarer {
         const std::string_view internal = internal_name(s);
         if (internal == "FnReadData" && s.fn_args.size() >= 3 &&
             s.fn_args[0].kind == Expr::Var &&
-            (complex_vars.count(s.fn_args[0].name) ||
+            (cx_vars.count(s.fn_args[0].name) ||
              is_complex_expr(s.fn_args[0]))) {
           const UnsizedView rv = to_real_view(s.fn_args[0].unsized);
-          const bool data_only = s.fn_args[0].data_only;
-          const std::string& vname = s.fn_args[0].name;
           for (bool imag : {false, true}) {
             Stmt rd = s;
-            std::string leaf = imag ? im_name(vname) : re_name(vname);
-            rd.fn_args[0] = mk_var(leaf, rv, data_only);
+            std::string leaf =
+                imag ? im_name(s.fn_args[0].name) : re_name(s.fn_args[0].name);
+            rd.fn_args[0] = mk_var(leaf, rv, s.fn_args[0].data_only);
             rd.fn_args[2] = mk_str(leaf);
             out.push_back(std::move(rd));
           }
@@ -1784,39 +1382,33 @@ class Desugarer {
               s.write_transform->kind != Transform::Identity)
             throw CompileError(
                 "constrained complex parameters are not supported");
-          const UnsizedView rv = to_real_view(s.fn_args[0].unsized);
-          Pair p = desugar_complex_expr(s.fn_args[0], out);
-          emit_complex_write_param(p, rv, s.write_transform,
+          emit_complex_write_param(desugar_complex_expr(s.fn_args[0], out),
+                                   to_real_view(s.fn_args[0].unsized),
+                                   s.write_transform,
                                    sec == Section::TransformInits, out);
           return;
         }
         if (internal == "FnPrint" || internal == "FnReject" ||
             internal == "FnFatalError") {
           Stmt r = s;
-          r.fn_args.clear();
-          r.print_layout.clear();
-          for (const Expr& a : s.fn_args) {
-            if (is_complex_expr(a)) {
-              Pair p = desugar_complex_expr(a, out);
-              r.fn_args.push_back(std::move(p.re));
-              r.fn_args.push_back(std::move(p.im));
-            } else {
-              r.fn_args.push_back(desugar_real_expr(a, out));
-            }
-          }
+          const bool any_cx =
+              std::any_of(s.fn_args.begin(), s.fn_args.end(), is_complex_expr);
+          r.fn_args = expand_expr_list(s.fn_args, out);
+          if (any_cx) r.print_layout.clear();  // P1-2: preserve if real-only.
           out.push_back(std::move(r));
           return;
         }
         if (s.fn_lib == Expr::Lib::UserDefined) {
           Stmt r = s;
-          r.fn_args = expand_udf_args(s.fn_args, out);
+          r.fn_args = expand_expr_list(s.fn_args, out);
           r.fn_overload = remapped_overload(s.fn_name, s.fn_overload);
           out.push_back(std::move(r));
           return;
         }
         Stmt r = s;
-        desugar_transform(r.check_transform, out);
-        desugar_transform(r.write_transform, out);
+        for (auto* tr : {&r.check_transform, &r.write_transform})
+          if (*tr)
+            for (Expr& a : (*tr)->args) a = desugar_real_expr(a, out);
         for (Expr& a : r.fn_args) {
           if (is_complex_expr(a))
             throw CompileError("complex statement call '" + s.fn_name +
@@ -1829,43 +1421,16 @@ class Desugarer {
 
       case Stmt::Return: {
         Stmt r = s;
-        std::vector<Expr> vals;
-        if (s.has_init) {
-          if (is_complex_expr(s.rhs)) {
-            Pair p = desugar_complex_expr(s.rhs, out);
-            vals.push_back(std::move(p.re));
-            vals.push_back(std::move(p.im));
-          } else {
-            vals.push_back(desugar_real_expr(s.rhs, out));
-          }
-        } else {
-          for (const Expr& a : s.fn_args) {
-            if (is_complex_expr(a)) {
-              Pair p = desugar_complex_expr(a, out);
-              vals.push_back(std::move(p.re));
-              vals.push_back(std::move(p.im));
-            } else {
-              vals.push_back(desugar_real_expr(a, out));
-            }
-          }
-        }
-        r.has_init = false;
-        r.rhs = Expr{};
-        r.fn_args.clear();
-        if (vals.size() == 1) {
-          r.has_init = true;
-          r.rhs = std::move(vals[0]);
-        } else {
-          r.fn_args = std::move(vals);
-        }
+        std::vector<Expr> vals = s.has_init ? expand_expr_list({s.rhs}, out)
+                                            : expand_expr_list(s.fn_args, out);
+        r.has_init = vals.size() == 1;
+        r.rhs = r.has_init ? std::move(vals[0]) : Expr{};
+        r.fn_args = r.has_init ? std::vector<Expr>{} : std::move(vals);
         out.push_back(std::move(r));
         return;
       }
 
-      case Stmt::Break:
-      case Stmt::Continue:
-      case Stmt::Skip:
-      case Stmt::Unsupported:
+      default:
         out.push_back(s);
         return;
     }
@@ -1873,66 +1438,35 @@ class Desugarer {
 
   // ---- UDF signature planning & rewriting ----------------------------------
 
-  static std::string view_signature(const std::vector<UnsizedView>& views) {
-    std::string out = "(";
-    for (size_t i = 0; i < views.size(); ++i) {
-      if (i) out += ',';
-      switch (views[i].leaf) {
-        case UnsizedLeaf::Int:
-          out += "int";
-          break;
-        case UnsizedLeaf::Real:
-          out += "real";
-          break;
-        case UnsizedLeaf::Vector:
-          out += "vector";
-          break;
-        case UnsizedLeaf::RowVector:
-          out += "row_vector";
-          break;
-        case UnsizedLeaf::Matrix:
-          out += "matrix";
-          break;
-        default:
-          out += "?";
-          break;
-      }
-      for (uint8_t d = 0; d < views[i].depth; ++d) out += "[]";
-    }
-    return out + ")";
-  }
-
   void plan_functions() {
     std::map<std::string, std::vector<size_t>> by_name;
-    for (size_t idx = 0; idx < prog_.fun_defs.size(); ++idx)
-      by_name[prog_.fun_defs[idx].name].push_back(idx);
+    for (size_t i = 0; i < prog_.fun_defs.size(); ++i)
+      by_name[prog_.fun_defs[i].name].push_back(i);
 
     for (auto& [name, indices] : by_name) {
       const bool overloaded = indices.size() > 1;
+      std::set<std::string> seen_sigs;
       for (size_t idx : indices) {
         FunDef& f = prog_.fun_defs[idx];
         FunRewriteInfo info;
-        info.orig_key = function_key(f);
         std::vector<UnsizedView> new_views;
         for (const UnsizedView& v : f.arg_views) {
           const bool cx = is_complex_view(v);
           info.arg_is_complex.push_back(cx);
-          info.any_complex = info.any_complex || cx;
-          if (cx) {
-            UnsizedView rv = to_real_view(v);
-            new_views.push_back(rv);
-            new_views.push_back(rv);
-          } else {
-            new_views.push_back(v);
-          }
+          new_views.insert(new_views.end(), cx ? 2 : 1,
+                           cx ? to_real_view(v) : v);
         }
-        for (const UnsizedView& v : f.results) {
-          const bool cx = is_complex_view(v);
-          info.res_is_complex.push_back(cx);
-          info.any_complex = info.any_complex || cx;
-        }
-        info.new_overload = overloaded ? view_signature(new_views) : "";
-        fun_info_[info.orig_key] = std::move(info);
+        for (const UnsizedView& v : f.results)
+          info.res_is_complex.push_back(is_complex_view(v));
+        info.new_overload = overloaded ? detail::view_signature(new_views) : "";
+        // P1-1: fail closed on post-desugar overload collision (e.g. f(complex)
+        // vs f(real, real)).
+        if (overloaded && !seen_sigs.insert(info.new_overload).second)
+          throw CompileError(
+              "user function '" + name +
+              "' has overloads that collide once complex arguments are split "
+              "into (real, imag); rename one of them");
+        fun_info_[function_key(f)] = std::move(info);
       }
     }
   }
@@ -1940,44 +1474,35 @@ class Desugarer {
   void rewrite_functions() {
     for (FunDef& f : prog_.fun_defs) {
       const FunRewriteInfo& info = fun_info_.at(function_key(f));
-      std::set<std::string> complex_vars;
-      std::vector<std::string> new_names;
-      std::vector<UnsizedView> new_views;
-      std::vector<bool> new_data;
+      std::set<std::string> cx_vars;
+      std::vector<std::string> names;
+      std::vector<UnsizedView> views, results;
+      std::vector<bool> data_only;
       for (size_t k = 0; k < f.arg_names.size(); ++k) {
         if (info.arg_is_complex[k]) {
-          complex_vars.insert(f.arg_names[k]);
-          UnsizedView rv = to_real_view(f.arg_views[k]);
-          new_names.push_back(re_name(f.arg_names[k]));
-          new_names.push_back(im_name(f.arg_names[k]));
-          new_views.push_back(rv);
-          new_views.push_back(rv);
-          new_data.push_back(f.arg_data_only[k]);
-          new_data.push_back(f.arg_data_only[k]);
+          cx_vars.insert(f.arg_names[k]);
+          names.push_back(re_name(f.arg_names[k]));
+          names.push_back(im_name(f.arg_names[k]));
+          views.insert(views.end(), 2, to_real_view(f.arg_views[k]));
+          data_only.insert(data_only.end(), 2, f.arg_data_only[k]);
         } else {
-          new_names.push_back(f.arg_names[k]);
-          new_views.push_back(f.arg_views[k]);
-          new_data.push_back(f.arg_data_only[k]);
+          names.push_back(f.arg_names[k]);
+          views.push_back(f.arg_views[k]);
+          data_only.push_back(f.arg_data_only[k]);
         }
       }
-      std::vector<UnsizedView> new_results;
-      for (size_t k = 0; k < f.results.size(); ++k) {
-        if (info.res_is_complex[k]) {
-          UnsizedView rv = to_real_view(f.results[k]);
-          new_results.push_back(rv);
-          new_results.push_back(rv);
-        } else {
-          new_results.push_back(f.results[k]);
-        }
-      }
-      std::vector<Stmt> new_body;
-      desugar_stmts(f.body, Section::Function, complex_vars, new_body);
+      for (size_t k = 0; k < f.results.size(); ++k)
+        results.insert(
+            results.end(), info.res_is_complex[k] ? 2 : 1,
+            info.res_is_complex[k] ? to_real_view(f.results[k]) : f.results[k]);
+      std::vector<Stmt> body;
+      desugar_stmts(f.body, Section::Function, cx_vars, body);
       f.overload = info.new_overload;
-      f.arg_names = std::move(new_names);
-      f.arg_views = std::move(new_views);
-      f.arg_data_only = std::move(new_data);
-      f.results = std::move(new_results);
-      f.body = std::move(new_body);
+      f.arg_names = std::move(names);
+      f.arg_views = std::move(views);
+      f.arg_data_only = std::move(data_only);
+      f.results = std::move(results);
+      f.body = std::move(body);
     }
   }
 
@@ -1985,25 +1510,20 @@ class Desugarer {
 
   void register_complex_var(detail::TupleInterface& tuples,
                             const std::string& name, const SizedType& type,
-                            const detail::TupleLeaf* existing_leaf) {
+                            const detail::TupleLeaf* existing) {
     SizedType rt = to_real_sized(type);
-    const std::string r_var = re_name(name);
-    const std::string i_var = im_name(name);
+    const std::string r_var = re_name(name), i_var = im_name(name);
     if (tuples.leaves.count(r_var)) return;
 
-    const std::string base = existing_leaf ? existing_leaf->base : name;
-    const std::string src_key = existing_leaf ? existing_leaf->key : name;
-    std::vector<detail::TupleSlot> base_path =
-        existing_leaf ? existing_leaf->path : std::vector<detail::TupleSlot>{};
-
+    const std::string base = existing ? existing->base : name;
     detail::TupleLeaf re_leaf;
     re_leaf.variable = r_var;
     re_leaf.base = base;
-    re_leaf.path = base_path;
+    if (existing) re_leaf.path = existing->path;
     re_leaf.path.push_back({rt.dims.size(), 1, /*is_complex=*/true});
     re_leaf.type = rt;
     re_leaf.key = r_var;
-    re_leaf.complex_source_key = src_key;
+    re_leaf.complex_source_key = existing ? existing->key : name;
     re_leaf.is_complex = true;
     re_leaf.is_imag = false;
 
@@ -2013,11 +1533,10 @@ class Desugarer {
     im_leaf.key = i_var;
     im_leaf.is_imag = true;
 
-    if (existing_leaf) {
-      // Replace the single complex leaf inside an existing tuple's leaves_of.
-      std::vector<std::string>& list = tuples.leaves_of[base];
-      const auto it = std::find(list.begin(), list.end(), name);
-      if (it != list.end()) {
+    if (existing) {
+      auto& list = tuples.leaves_of[base];
+      if (auto it = std::find(list.begin(), list.end(), name);
+          it != list.end()) {
         *it = r_var;
         list.insert(it + 1, i_var);
       }
@@ -2034,13 +1553,12 @@ class Desugarer {
                       ? std::make_shared<detail::TupleInterface>(*prog_.tuples)
                       : std::make_shared<detail::TupleInterface>();
 
-    std::set<std::string> data_complex;
+    std::set<std::string> data_cx;
     std::vector<std::pair<std::string, SizedType>> new_inputs;
     for (const auto& [name, type] : prog_.input_vars) {
       if (is_complex_sized(type)) {
-        data_complex.insert(name);
-        const detail::TupleLeaf* existing = tuples->leaf(name);
-        register_complex_var(*tuples, name, type, existing);
+        data_cx.insert(name);
+        register_complex_var(*tuples, name, type, tuples->leaf(name));
         SizedType rt = to_real_sized(type);
         new_inputs.emplace_back(re_name(name), rt);
         new_inputs.emplace_back(im_name(name), std::move(rt));
@@ -2050,67 +1568,51 @@ class Desugarer {
     }
     prog_.input_vars = std::move(new_inputs);
 
-    // Register complex output variables (and complex leaves of tuple outputs).
     for (const OutputVar& out : prog_.output_vars) {
       if (is_complex_sized(out.type)) {
         register_complex_var(*tuples, out.name, out.type, nullptr);
-      } else if (detail::is_tuple(out.type)) {
-        const auto found = tuples->leaves_of.find(out.name);
-        if (found != tuples->leaves_of.end()) {
-          std::vector<std::string> snapshot = found->second;
-          for (const std::string& leaf_name : snapshot) {
-            const detail::TupleLeaf* lf = tuples->leaf(leaf_name);
-            if (lf && is_complex_sized(lf->type))
-              register_complex_var(*tuples, leaf_name, lf->type, lf);
-          }
-        }
+      } else if (detail::is_tuple(out.type) &&
+                 tuples->leaves_of.count(out.name)) {
+        const std::vector<std::string> snap = tuples->leaves_of.at(out.name);
+        for (const std::string& lf_name : snap)
+          if (const detail::TupleLeaf* lf = tuples->leaf(lf_name);
+              lf && is_complex_sized(lf->type))
+            register_complex_var(*tuples, lf_name, lf->type, lf);
       }
     }
 
-    // Rewrite prepare_data (tracks transformed data complex variables too).
-    std::set<std::string> prep_complex = data_complex;
+    std::set<std::string> prep_cx = data_cx;
     std::vector<Stmt> new_prep;
-    desugar_stmts(prog_.prepare_data, Section::PrepareData, prep_complex,
-                  new_prep);
+    desugar_stmts(prog_.prepare_data, Section::PrepareData, prep_cx, new_prep);
     prog_.prepare_data = std::move(new_prep);
 
-    // Rewrite log_prob.
-    {
-      std::set<std::string> env = prep_complex;
-      std::vector<Stmt> new_lp;
-      desugar_stmts(prog_.log_prob, Section::LogProb, env, new_lp);
-      prog_.log_prob = std::move(new_lp);
-    }
+    auto rewrite_section = [&](std::vector<Stmt>& stmts, Section sec) {
+      std::set<std::string> env = prep_cx;
+      std::vector<Stmt> next;
+      desugar_stmts(stmts, sec, env, next);
+      stmts = std::move(next);
+    };
+    rewrite_section(prog_.log_prob, Section::LogProb);
+    rewrite_section(prog_.transform_inits, Section::TransformInits);
 
-    // Rewrite generate_quantities, preserving section boundaries.
+    // Rewrite generate_quantities while preserving TP/GQ section boundaries.
     {
-      std::set<std::string> env = prep_complex;
+      std::set<std::string> env = prep_cx;
       std::vector<Stmt> new_gq;
-      const size_t tp0 = prog_.transformed_parameters_begin;
-      const size_t gq0 = prog_.generated_quantities_begin;
-      for (size_t i = 0; i < tp0 && i < prog_.generate_quantities.size(); ++i)
-        desugar_stmt(prog_.generate_quantities[i], Section::WriteArray, env,
-                     new_gq);
-      const size_t new_tp0 = new_gq.size();
-      for (size_t i = tp0; i < gq0 && i < prog_.generate_quantities.size(); ++i)
-        desugar_stmt(prog_.generate_quantities[i], Section::WriteArray, env,
-                     new_gq);
-      const size_t new_gq0 = new_gq.size();
-      for (size_t i = gq0; i < prog_.generate_quantities.size(); ++i)
-        desugar_stmt(prog_.generate_quantities[i], Section::WriteArray, env,
-                     new_gq);
+      const size_t n = prog_.generate_quantities.size();
+      const size_t tp0 = std::min(prog_.transformed_parameters_begin, n);
+      const size_t gq0 = std::min(prog_.generated_quantities_begin, n);
+      auto run_range = [&](size_t a, size_t b) {
+        for (size_t i = a; i < b; ++i)
+          desugar_stmt(prog_.generate_quantities[i], Section::WriteArray, env,
+                       new_gq);
+      };
+      run_range(0, tp0);
+      prog_.transformed_parameters_begin = new_gq.size();
+      run_range(tp0, gq0);
+      prog_.generated_quantities_begin = new_gq.size();
+      run_range(gq0, n);
       prog_.generate_quantities = std::move(new_gq);
-      prog_.transformed_parameters_begin = new_tp0;
-      prog_.generated_quantities_begin = new_gq0;
-    }
-
-    // Rewrite transform_inits.
-    {
-      std::set<std::string> env = prep_complex;
-      std::vector<Stmt> new_ti;
-      desugar_stmts(prog_.transform_inits, Section::TransformInits, env,
-                    new_ti);
-      prog_.transform_inits = std::move(new_ti);
     }
 
     if (!tuples->leaves.empty()) {
@@ -2127,9 +1629,48 @@ class Desugarer {
 
 }  // namespace desugar_complex_detail
 
+DataMap::Entry split_complex_entry(const detail::TupleLeaf& leaf,
+                                   const std::vector<int64_t>& dims,
+                                   const DataMap::Entry& src, VarStage stage) {
+  int64_t half = 1;
+  for (int64_t d : dims) half *= d;
+  DataMap::Entry part;
+  part.dims = dims;
+  if (half == 0) {
+    if (!src.r.empty() || !src.i.empty())
+      throw CompileError("complex variable " + leaf.complex_source_key +
+                         " has non-empty values for zero-size declaration");
+    return part;
+  }
+  std::vector<int64_t> expected = dims;
+  expected.push_back(2);
+  check_declared_dims(stage, leaf.complex_source_key, expected, src, false);
+  std::vector<double> vals = src.r;
+  if (vals.empty() && !src.i.empty()) vals.assign(src.i.begin(), src.i.end());
+  if (static_cast<int64_t>(vals.size()) != 2 * half)
+    throw CompileError("complex variable " + leaf.complex_source_key + " has " +
+                       std::to_string(vals.size()) + " values, expected " +
+                       std::to_string(2 * half));
+  // P0-2: reorder enclosing tuple arrays before taking the real/imag half.
+  if (const std::vector<size_t> order = detail::reader_order(leaf, expected);
+      !order.empty()) {
+    std::vector<double> reordered(order.size());
+    for (size_t k = 0; k < order.size(); ++k) reordered[k] = vals[order[k]];
+    vals = std::move(reordered);
+  }
+  const size_t offset = leaf.is_imag ? static_cast<size_t>(half) : 0u;
+  part.r.assign(vals.begin() + static_cast<ptrdiff_t>(offset),
+                vals.begin() + static_cast<ptrdiff_t>(offset + half));
+  return part;
+}
+
 void desugar_complex(Program& program) {
   if (!desugar_complex_detail::program_uses_complex(program)) return;
   desugar_complex_detail::Desugarer(program).run();
+  // P1-3: fail-closed post-pass invariant check on all procedure bodies & UDFs.
+  if (desugar_complex_detail::program_uses_complex(program,
+                                                   /*check_outputs=*/false))
+    throw CompileError("internal: complex IR remained after desugaring");
 }
 
 }  // namespace mir
