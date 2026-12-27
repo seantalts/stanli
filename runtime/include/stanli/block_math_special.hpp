@@ -503,12 +503,12 @@ inline double inv_Phi_unchecked_scalar(double p) noexcept {
   auto estrin_rat = [](const double n[8], const double d[7], double r) {
     const double r2 = r * r;
     const double r4 = r2 * r2;
-    const double num = std::fma(
-        std::fma(std::fma(n[7], r, n[6]), r2, std::fma(n[5], r, n[4])), r4,
-        std::fma(std::fma(n[3], r, n[2]), r2, std::fma(n[1], r, n[0])));
-    const double den = std::fma(
-        std::fma(std::fma(d[6], r, d[5]), r2, std::fma(d[4], r, d[3])), r4,
-        std::fma(std::fma(d[2], r, d[1]), r2, std::fma(d[0], r, 1.0)));
+    const double num =
+        madd(madd(madd(n[7], r, n[6]), r2, madd(n[5], r, n[4])), r4,
+             madd(madd(n[3], r, n[2]), r2, madd(n[1], r, n[0])));
+    const double den =
+        madd(madd(madd(d[6], r, d[5]), r2, madd(d[4], r, d[3])), r4,
+             madd(madd(d[2], r, d[1]), r2, madd(d[0], r, 1.0)));
     return num / den;
   };
   double sign = 1.0;
