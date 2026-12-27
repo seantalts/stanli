@@ -2070,6 +2070,39 @@ void test_inline_short_concat_cumsum_lse() {
     expect_true("effect barrier preserves throw before print",
                 rb.threw && ra.threw && rb.prints == ra.prints);
   }
+  // 7. Binary tie-breaking law (e.g. Fmax law=1) is preserved when
+  //    scalarized into OP_CUMSUM + Concat + Sum.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(3));
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId fm = b.binary(BinaryOp::Fmax, x, b.constant(0.0), 1);
+          const ValueId cs = b.call_kernel(sid, {fm}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          b.target_add(b.reduce(ReduceOp::Sum, p));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("fmax cumsum concat gone", count(after, OpKind::Concat), 0);
+    expect_count("fmax cumsum call gone", count(after, OpKind::CallKernel), 0);
+    expect_count("fmax cumsum sum gone", count(after, OpKind::Reduce), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const std::vector<double> p0 = {0.0, 0.0, 0.0};
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("fmax cumsum law=1 evaluates without throwing",
+                !rb.threw && !ra.threw);
+    expect_true("fmax cumsum law=1 gradient is [3, 2, 1]",
+                rb.grad.size() == 3 && ra.grad.size() == 3 &&
+                    rb.grad[0] == 3.0 && rb.grad[1] == 2.0 &&
+                    rb.grad[2] == 1.0 && ra.grad == rb.grad);
+    check_parity("inline short concat cumsum sum (fmax law=1)", before, after,
+                 {p0, {-1.0, 0.0, 2.0}}, /*rtol=*/1e-14);
+  }
 }
 
 }  // namespace

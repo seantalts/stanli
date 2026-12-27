@@ -2471,9 +2471,10 @@ STANLI_SROA_COLD ValueId emit_scalar_lane(
           emit_scalar_lane(m, I, hit_r, old, cs_pos, clear_throw, out, rhs,
                            len(m, rhs) == 1 ? 0 : k, depth + 1);
       Type st = Type::scalar(Elem::F64);
-      st.flags = (m.type(a).flags | m.type(b).flags) & kStaticVar;
+      st.flags = m.type(m.out(op, 0)).flags & kStaticVar;
       const ValueId y = add_value(m, st);
-      out.push_back(add_op(m, OpKind::Binary, op.sub, {a, b}, {y}));
+      out.push_back(add_op(m, OpKind::Binary, op.sub, {a, b}, {y}, op.aux,
+                           op.law, op.flags));
       return y;
     }
     if (op.kind == OpKind::Gather && !(op.law & kGatherRun) && op.sub == 0 &&
