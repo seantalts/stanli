@@ -815,14 +815,16 @@ void oprobit_fwd(KernelCtx& ctx) {
       const double upper = vs[m], lower = vs[m + 1];
       const double d = diff_buf[ki], em = em_buf[ki], lg = log_buf[ki];
       ++ki;
-      if (std::isfinite(d) && d <= -1e-8 && em > -1.0 && em < 0.0 &&
-          std::isfinite(lg)) {
+      // Keep log(-expm1(d)) and -em / (1 + em) strictly inside (-ln(2), -1e-8]
+      // where em in (-0.5, 0) avoids both near-zero and near-(-1) cancellation.
+      if (std::isfinite(d) && d > -0.693 && d <= -1e-8 && em > -0.5 &&
+          em < 0.0 && std::isfinite(lg)) {
         value += upper + lg;
         if (state) {
           state[0] = ds[m];
           state[1] = ds[m + 1];
           state[2] = em;
-          state[3] = (em > -0.5) ? (-em / (1.0 + em)) : std::expm1(-d);
+          state[3] = -em / (1.0 + em);
         }
       } else {
         value += stan::math::log_diff_exp(upper, lower);

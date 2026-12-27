@@ -2528,6 +2528,46 @@ int main() {
       expect_rel("oprobit dcut" + std::to_string(k), grad_p[locs_p.size() + k],
                  cpv((int)k).adj(), (k == 1 || k == 2) ? 1e-7 : 1e-9);
     stan::math::recover_memory();
+
+    // 3) ordered_probit: near-unit-probability wide interval (outcome=2,
+    // loc=0, cuts=[-7, 10]) must match Stan Math relative precision (no
+    // cancellation from log(-expm1(d))).
+    {
+      const std::vector<double> cuts_w = {-7.0, 10.0};
+      const std::vector<int> yw = {2};
+      const std::vector<double> locs_w = {0.0};
+      OpList gw;
+      const int lsw = gw.add_slot(1, true);
+      const int cpsw = gw.add_slot(2, true);
+      const int lppw = gw.add_slot(1, false);
+      std::vector<int> idata_w = yw;
+      idata_w.push_back(2);
+      idata_w.push_back(1);
+      idata_w.push_back(0);
+      gw.add_op(OP_ORDERED_PROBIT_LPMF, {lsw, cpsw}, lppw, idata_w);
+      gw.result_slot = lppw;
+      OpListRunner wr(std::move(gw));
+      wr.params_data()[0] = 0.0;
+      wr.params_data()[1] = -7.0;
+      wr.params_data()[2] = 10.0;
+      std::vector<double> grad_w(3, 0.0);
+      const double val_w = wr.gradient(grad_w.data());
+      Eigen::Matrix<var, -1, 1> lvw(1), cpvw(2);
+      lvw(0) = 0.0;
+      cpvw(0) = -7.0;
+      cpvw(1) = 10.0;
+      var ref_w = stan::math::ordered_probit_lpmf<false>(yw, lvw, cpvw);
+      ref_w.grad();
+      const double rel_lp =
+          std::abs(val_w - ref_w.val()) / std::abs(ref_w.val());
+      if (!std::isfinite(val_w) || !(rel_lp <= 1e-9))
+        report_mismatch("oprobit wide interval lp", val_w, ref_w.val(),
+                        "over relative tol");
+      expect_rel("oprobit wide dloc", grad_w[0], lvw(0).adj(), 1e-9);
+      expect_rel("oprobit wide dcut0", grad_w[1], cpvw(0).adj(), 1e-9);
+      expect_rel("oprobit wide dcut1", grad_w[2], cpvw(1).adj(), 1e-9);
+      stan::math::recover_memory();
+    }
   }
 
   return finish("test_glm");
