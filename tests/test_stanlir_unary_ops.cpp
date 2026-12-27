@@ -809,8 +809,17 @@ void test_erfc_phi_reference_values() {
     const Observation got = stanlir_double(r.name, r.x, r.seed);
     const uint64_t diff =
         got.category == Category::Value ? ulps_apart(got.value, r.want) : ~0ull;
+    // When erfc_scalar delegates to Windows UCRT std::erfc (x64 without FMA),
+    // UCRT std::erfc(0.37) is ~1.5 ULP from exact, so 0.7 * erfc(0.37) can be
+    // up to 2 ULP from the 53-bit reference.
+    uint64_t max_ulp = 1;
+#if defined(_WIN32)
+    if (!stanli::block_math::kBlockErfcLanes &&
+        std::strcmp(r.name, "erfc") == 0)
+      max_ulp = 2;
+#endif
     if (got.category != Category::Value || std::signbit(got.value) ||
-        diff > 1) {
+        diff > max_ulp) {
       ++failures;
       std::printf("FAIL %s(%.2g) ref got %.17g want %.17g (%llu ULP)\n", r.name,
                   r.x, got.value, r.want, (unsigned long long)diff);
