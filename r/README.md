@@ -269,7 +269,7 @@ When writing parity tests comparing `rstan::log_prob()` against `rstan` or
 `cmdstanr`, compare `log_prob()` up to an additive constant for models using
 `~` (while comparing `grad_log_prob()` directly), and check an
 arbitrary-precision reference if an extreme tail value disagrees — see
-[Comparing `lp__` & accuracy against CmdStan](../docs/lp-constant.md).
+[Comparing `lp__` & accuracy against CmdStan](https://github.com/seantalts/stanli/blob/main/docs/lp-constant.md).
 
 ## API reference
 
