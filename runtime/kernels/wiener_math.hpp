@@ -441,6 +441,182 @@ enum class Fn7 {
   W4CcdfGradV,  // wiener4_ccdf_grad_v
 };
 
+// Exact-bit helper matching stan::math::log_sum_exp(a, b) while skipping
+// exp+log1p when exp(-|a - b|) is strictly below half an ULP of max(a, b).
+[[gnu::always_inline]] inline double wiener_lse_exact(double a,
+                                                      double b) noexcept {
+  const double neg_inf = -std::numeric_limits<double>::infinity();
+  if (a <= neg_inf) return b;
+  if (b <= neg_inf) return a;
+  const double hi = a > b ? a : b;
+  const double d = a > b ? b - a : a - b;
+  // exp(-44) ~ 7.78e-20; when |hi| >= 1e-2, half an ULP of hi is >= 4.34e-19.
+  if (d < -44.0 && std::fabs(hi) >= 1e-2) return hi;
+  if (d < -746.0 && hi != 0.0) return hi;
+  return hi + std::log1p(std::exp(d));
+}
+
+template <bool Density>
+[[gnu::noinline]] inline std::pair<double, int> wiener5_log_sum_exp_fast(
+    double y, double a, double w, double n_terms_small_t,
+    double n_terms_large_t) noexcept {
+  const double y_asq = y / (a * a);
+  const double one_m_w = 1.0 - w;
+  const bool small_t = Density ? (2.0 * n_terms_small_t <= n_terms_large_t)
+                               : (2.0 * n_terms_small_t < n_terms_large_t);
+  const double scaling = small_t ? 1.0 / (2.0 * y_asq) : y_asq * 0.5;
+  double fplus = -std::numeric_limits<double>::infinity();
+  double fminus = -std::numeric_limits<double>::infinity();
+  if (small_t) {
+    constexpr double mult = Density ? 1.0 : 3.0;
+    for (double k = n_terms_small_t; k >= 1.0; k -= 1.0) {
+      const double wp = one_m_w + 2.0 * k;
+      const double wm = one_m_w - 2.0 * k;
+      fplus = wiener_lse_exact(fplus, mult * std::log(wp) - wp * wp * scaling);
+      fminus =
+          wiener_lse_exact(fminus, mult * std::log(-wm) - wm * wm * scaling);
+    }
+    fplus = wiener_lse_exact(
+        fplus, mult * std::log(one_m_w) - one_m_w * one_m_w * scaling);
+  } else {
+    constexpr double mult = Density ? 1.0 : 3.0;
+    constexpr double kPi = 3.1415926535897932384626433832795;
+    for (double k = n_terms_large_t; k >= 1.0; k -= 1.0) {
+      const double pi_k = k * kPi;
+      const double check = std::sin(pi_k * one_m_w);
+      if (check > 0.0) {
+        fplus =
+            wiener_lse_exact(fplus, mult * std::log(k) - pi_k * pi_k * scaling +
+                                        std::log(check));
+      } else if (check < 0.0) {
+        fminus = wiener_lse_exact(
+            fminus,
+            mult * std::log(k) - pi_k * pi_k * scaling + std::log(-check));
+      }
+    }
+  }
+  const int current_sign = (fplus < fminus) ? -1 : 1;
+  const double neg_inf = -std::numeric_limits<double>::infinity();
+  if (fplus == neg_inf) return {fminus, current_sign};
+  if (fminus == neg_inf) return {fplus, current_sign};
+  if (fplus > fminus) return {stan::math::log_diff_exp(fplus, fminus), 1};
+  if (fplus < fminus) return {stan::math::log_diff_exp(fminus, fplus), -1};
+  return {neg_inf, current_sign};
+}
+
+template <bool NaturalScale>
+inline double wiener5_density_fast(double y, double a, double v, double w,
+                                   double sv, double log_err) noexcept {
+  namespace smi = stan::math::internal;
+  const double log_error_term =
+      smi::wiener5_compute_log_error_term(y, a, v, w, sv);
+  const double log_error = log_err - log_error_term;
+  const double n_small =
+      smi::wiener5_n_terms_small_t<GradientCalc::ON, GradientCalc::OFF>(
+          y, a, w, log_error);
+  const double n_large =
+      smi::wiener5_density_large_reaction_time_terms(y, a, w, log_error);
+  const double res =
+      wiener5_log_sum_exp_fast<true>(y, a, w, n_small, n_large).first;
+  const double ld = (2.0 * n_small <= n_large)
+                        ? log_error_term - 0.5 * stan::math::LOG_TWO -
+                              stan::math::LOG_SQRT_PI -
+                              1.5 * (std::log(y) - 2.0 * std::log(a)) + res
+                        : log_error_term + res + stan::math::LOG_PI;
+  return NaturalScale ? std::exp(ld) : ld;
+}
+
+template <bool WrtLog>
+inline double wiener5_grad_t_fast(double y, double a, double v, double w,
+                                  double sv, double log_err) noexcept {
+  namespace smi = stan::math::internal;
+  const double two_log_a = 2.0 * std::log(a);
+  const double log_y_asq = std::log(y) - two_log_a;
+  const double log_error_term =
+      smi::wiener5_compute_log_error_term(y, a, v, w, sv);
+  const double one_m_w = 1.0 - w;
+  const double neg_v = -v;
+  const double sv_sqr = sv * sv;
+  const double one_plus_svsqr_y = 1.0 + sv_sqr * y;
+  const double density_part_one =
+      -0.5 *
+      (sv_sqr * sv_sqr * (y + (a * one_m_w) * (a * one_m_w)) +
+       sv_sqr * (1.0 - 2.0 * a * neg_v * one_m_w) + neg_v * neg_v) /
+      (one_plus_svsqr_y * one_plus_svsqr_y);
+  const double log_error = (log_err - log_error_term) + two_log_a;
+  const double n_small =
+      smi::wiener5_n_terms_small_t<GradientCalc::OFF, GradientCalc::OFF>(
+          y, a, w, log_error);
+  const double n_large =
+      smi::wiener5_gradient_large_reaction_time_terms<GradientCalc::OFF>(
+          y, a, w, log_error);
+  const auto wiener_res =
+      wiener5_log_sum_exp_fast<false>(y, a, w, n_small, n_large);
+  const double result = wiener_res.first;
+  const int newsign = wiener_res.second;
+  const double error_log_density = std::log(std::fmax(
+      std::fabs(density_part_one - 1.5 / y), std::fabs(density_part_one)));
+  const double log_density =
+      wiener5_density_fast<false>(y, a, v, w, sv, log_err - error_log_density);
+  const double ans =
+      (2.0 * n_small < n_large)
+          ? density_part_one - 1.5 / y +
+                newsign * std::exp(log_error_term - two_log_a -
+                                   1.5 * stan::math::LOG_TWO -
+                                   stan::math::LOG_SQRT_PI - 3.5 * log_y_asq +
+                                   result - log_density)
+          : density_part_one -
+                newsign * std::exp(log_error_term - two_log_a +
+                                   3.0 * stan::math::LOG_PI -
+                                   stan::math::LOG_TWO + result - log_density);
+  return WrtLog ? ans * std::exp(log_density) : ans;
+}
+
+template <bool WrtLog>
+inline double wiener5_grad_a_fast(double y, double a, double v, double w,
+                                  double sv, double log_err) noexcept {
+  namespace smi = stan::math::internal;
+  const double log_a = std::log(a);
+  const double two_log_a = 2.0 * log_a;
+  const double log_y = std::log(y);
+  const double log_error_term =
+      smi::wiener5_compute_log_error_term(y, a, v, w, sv);
+  const double one_m_w = 1.0 - w;
+  const double sv_sqr = sv * sv;
+  const double one_plus_svsqr_y = 1.0 + sv_sqr * y;
+  const double density_part_one =
+      (v * one_m_w + sv_sqr * (one_m_w * one_m_w) * a) / one_plus_svsqr_y;
+  const double log_error =
+      log_err - log_error_term + 3.0 * log_a - log_y - stan::math::LOG_TWO;
+  const double n_small =
+      smi::wiener5_n_terms_small_t<GradientCalc::OFF, GradientCalc::OFF>(
+          y, a, w, log_error);
+  const double n_large =
+      smi::wiener5_gradient_large_reaction_time_terms<GradientCalc::OFF>(
+          y, a, w, log_error);
+  const auto wiener_res =
+      wiener5_log_sum_exp_fast<false>(y, a, w, n_small, n_large);
+  const double result = wiener_res.first;
+  const int newsign = wiener_res.second;
+  const double log_error_log_density =
+      std::log(std::fmax(std::fabs(density_part_one + 1.0 / a),
+                         std::fabs(density_part_one - 2.0 / a)));
+  const double log_density = wiener5_density_fast<false>(
+      y, a, v, w, sv, log_err - log_error_log_density);
+  const double ans =
+      (2.0 * n_small < n_large)
+          ? density_part_one + 1.0 / a -
+                newsign * std::exp(-0.5 * stan::math::LOG_TWO -
+                                   stan::math::LOG_SQRT_PI - 2.5 * log_y +
+                                   2.0 * two_log_a + log_error_term + result -
+                                   log_density)
+          : density_part_one - 2.0 / a +
+                newsign * std::exp(log_y + log_error_term -
+                                   3.0 * (log_a - stan::math::LOG_PI) + result -
+                                   log_density);
+  return WrtLog ? ans * std::exp(log_density) : ans;
+}
+
 // fn(y, a, v, w, s, log_error), where s is sv for the wiener5 functions and
 // the four-parameter cdf for the cdf partials.
 inline double call6(Fn7 fn, double y, double a, double v, double w, double s,
@@ -449,17 +625,20 @@ inline double call6(Fn7 fn, double y, double a, double v, double w, double s,
   constexpr GradientCalc ON = GradientCalc::ON;
   switch (fn) {
     case Fn7::W5Density:
-      return smi::wiener5_density<ON>(y, a, v, w, s, log_error);
+      return wiener5_density_fast<true>(y, a, v, w, s, log_error);
     case Fn7::W5GradT:
-      return smi::wiener5_grad_t<ON>(y, a, v, w, s, log_error);
+      return wiener5_grad_t_fast<true>(y, a, v, w, s, log_error);
     case Fn7::W5GradA:
-      return smi::wiener5_grad_a<ON>(y, a, v, w, s, log_error);
+      return wiener5_grad_a_fast<true>(y, a, v, w, s, log_error);
     case Fn7::W5GradW:
-      return smi::wiener5_grad_w<ON>(y, a, v, w, s, log_error);
+      return smi::wiener5_grad_w<false>(y, a, v, w, s, log_error) *
+             wiener5_density_fast<true>(y, a, v, w, s, log_error);
     case Fn7::W5GradV:
-      return smi::wiener5_grad_v<ON>(y, a, v, w, s, log_error);
+      return smi::wiener5_grad_v<false>(y, a, v, w, s, log_error) *
+             wiener5_density_fast<true>(y, a, v, w, s, log_error);
     case Fn7::W5GradSv:
-      return smi::wiener5_grad_sv<ON>(y, a, v, w, s, log_error);
+      return smi::wiener5_grad_sv<false>(y, a, v, w, s, log_error) *
+             wiener5_density_fast<true>(y, a, v, w, s, log_error);
     case Fn7::W4CdfGradA:
       return smi::wiener4_cdf_grad_a(y, a, v, w, s, log_error);
     case Fn7::W4CdfGradW:
