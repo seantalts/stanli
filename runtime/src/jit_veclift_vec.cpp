@@ -619,29 +619,22 @@ struct VecGen {
     }
     const ValueId s = e.in(op, 1);
     const ValueId alias_src = e.adj_read_alias(s);
-    if (mode == AdjMode::Slice) {
-      if (e.L(s) < (int64_t)op.aux + ld) return false;
-      if (alias_src.valid()) {
-        add_or_copy(cb, ct(d, ld), aaddr(e.coff(alias_src) + op.aux),
-                    e.arun(e.coff(alias_src) + op.aux, ld), ld, ow, true);
-      } else {
-        in_mem(s);
-        add_or_copy(cb, ct(d, ld), vaddr(e.voff(s) + op.aux),
-                    e.vrun(e.voff(s) + op.aux, ld), ld, ow, true);
-      }
-      wrote_adj();
-      return true;
-    }
     const int64_t ls = e.L(s);
-    if (mode == AdjMode::Assign || ld == ls) {
-      if (ls < ld) return false;
+    if (mode == AdjMode::Slice || mode == AdjMode::Assign || ld == ls) {
+      const bool slice = mode == AdjMode::Slice;
+      const int64_t off = slice ? (int64_t)op.aux : 0;
+      if (slice ? ls < off + ld : ls < ld) return false;
+      const bool ow_eff = ow || mode == AdjMode::Assign;
       if (alias_src.valid()) {
-        add_or_copy(cb, ct(d, ld), aaddr(e.coff(alias_src)), ct(alias_src, ld),
-                    ld, ow || mode == AdjMode::Assign, true);
+        const int64_t aoff = e.coff(alias_src) + off;
+        add_or_copy(cb, ct(d, ld), aaddr(aoff),
+                    off ? e.arun(aoff, ld) : ct(alias_src, ld), ld, ow_eff,
+                    true);
       } else {
         in_mem(s);
-        add_or_copy(cb, ct(d, ld), vaddr(e.voff(s)), vt(s, ld), ld,
-                    ow || mode == AdjMode::Assign, true);
+        const int64_t voff = e.voff(s) + off;
+        add_or_copy(cb, ct(d, ld), vaddr(voff),
+                    off ? e.vrun(voff, ld) : vt(s, ld), ld, ow_eff, true);
       }
     } else if (ld == 1) {  // AdjWholeSum
       in_mem(s);
@@ -660,9 +653,9 @@ struct VecGen {
     return true;
   }
 
-  // The interpreter's Scatter (ColdCtx::exec_adj_accum): one add per
-  // element, in index order.
-  bool adj_scatter(const Op& op) {
+  // The interpreter's Scatter (ColdCtx::exec_adj_accum): uncompensated (one
+  // add per element) or compensated (fold_add per term).
+  bool adj_scatter(const Op& op, bool comp) {
     if (op.n_in != 3) return false;
     const ValueId d = e.in(op, 0), s = e.in(op, 1), idx = e.in(op, 2);
     if (!e.has_cell(d)) {
@@ -672,20 +665,35 @@ struct VecGen {
     const int64_t size = e.L(d), ls = e.L(s), n_idx = e.L(idx);
     if (size >= (1ll << 31)) return false;
     const bool run = (op.law & kGatherRun) != 0;
-    if (run && e.L(idx) != 1) return false;
+    if (run && n_idx != 1) return false;
     if (!run && ls != 1 && ls < n_idx) return false;
+    const int64_t eoff = comp ? e.comp_off(d) : -1;
+    const Value eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
+    const mj::MemTag etag = eoff >= 0 ? e.arun(eoff / 8, size) : mj::MemTag{};
+    const mj::MemTag dtag = ct(d, size);
     in_mem(s);
     in_mem(idx);
     const Value cb = aaddr(e.coff(d));
+    const auto acc_at = [&](Value i, Value x) {
+      if (comp) {
+        fold_at(cb, dtag, eb, etag, i, x);
+      } else {
+        const Value p = at(cb, i);
+        b().store(b().add(b().load(Type::F64, p, 0, dtag), x), p, 0, dtag);
+      }
+    };
     if (run) {
       const Value st = e.checked_run_start(idx, size, ls);
       if (ls == 1) {
-        const Value p = at(cb, st);
-        b().store(b().add(b().load(Type::F64, p, 0, ct(d, size)), e.get(s)), p,
-                  0, ct(d, size));
+        acc_at(st, e.get(s));
       } else if (ls > 1) {
-        add_or_copy(at(cb, st), ct(d, size), vaddr(e.voff(s)), vt(s), ls, false,
-                    true);
+        const Value sb = vaddr(e.voff(s));
+        if (!comp)
+          add_or_copy(at(cb, st), dtag, sb, vt(s), ls, false, true);
+        else
+          loop(ls, [&](Value k) {
+            acc_at(b().add(st, k), b().load_idx(Type::F64, sb, k, 3, vt(s)));
+          });
       }
       wrote_adj();
       return true;
@@ -693,13 +701,9 @@ struct VecGen {
     if (n_idx <= 0) return true;
     const Value sb = vaddr(e.voff(s));
     const Value s0 = ls == 1 ? e.get(s) : Value{};
-    if (n_idx == 1) {
-      const Value raw = e.get(idx);
-      const Value i = e.checked_index_val(raw, size);
-      const Value p = at(cb, i);
-      b().store(b().add(b().load(Type::F64, p, 0, ct(d, size)),
-                        ls == 1 ? s0 : e.get(s)),
-                p, 0, ct(d, size));
+    if (!comp && n_idx == 1) {
+      const Value i = e.checked_index_val(e.get(idx), size);
+      acc_at(i, ls == 1 ? s0 : e.get(s));
       wrote_adj();
       return true;
     }
@@ -711,9 +715,7 @@ struct VecGen {
               b().load_idx(Type::F64, ib, k, 3, vt(idx)), size);
           const Value x =
               ls == 1 ? s0 : b().load_idx(Type::F64, sb, k, 3, vt(s));
-          const Value p = at(cb, i);
-          b().store(b().add(b().load(Type::F64, p, 0, ct(d, size)), x), p, 0,
-                    ct(d, size));
+          acc_at(i, x);
         },
         (op.law & kDescending) != 0);
     wrote_adj();
@@ -769,12 +771,16 @@ struct VecGen {
     const auto take = [&](Value cv) {
       return b().cmp(want ? Cond::Ne : Cond::Eq, cv, e.cf(0.0));
     };
+    const auto load_c = [&](Value k) {
+      return lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
+    };
+    const auto load_s = [&](Value k) {
+      return b().load_idx(Type::F64, sb, k, 3, vt(seed, len));
+    };
     if (!e.has_cell(d)) {
       // Missing cell is an error only if some lane routes to it.
       loop(len, [&](Value k) {
-        const Value cv =
-            lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
-        const mj::Block cold = e.branch_cold(take(cv));
+        const mj::Block cold = e.branch_cold(take(load_c(k)));
         const mj::Block cont = b().current();
         b().set_block(cold);
         e.store_cold_lp();
@@ -797,10 +803,7 @@ struct VecGen {
         if (eb.valid()) init.push_back(b().load(Type::F64, eb, 0, et));
         const std::vector<Value> r =
             loop(ci(len), init, [&](Value k, std::vector<Value>& cc) {
-              const Value cv =
-                  lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
-              const Value x = b().load_idx(Type::F64, sb, k, 3, vt(seed, len));
-              const Value tk = take(cv);
+              const Value tk = take(load_c(k)), x = load_s(k);
               if (eb.valid()) {
                 Value nc = cc[0], ne = cc[1];
                 e.fold_add(nc, ne, x);
@@ -816,13 +819,10 @@ struct VecGen {
         return true;
       }
       loop(len, [&](Value k) {
-        const Value cv =
-            lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
         const mj::Block do_f = e.block(), skip_f = e.block();
-        b().br_cond(take(cv), do_f, {}, skip_f, {});
+        b().br_cond(take(load_c(k)), do_f, {}, skip_f, {});
         b().set_block(do_f);
-        fold_at(cb, dt, eb, et, k,
-                b().load_idx(Type::F64, sb, k, 3, vt(seed, len)));
+        fold_at(cb, dt, eb, et, k, load_s(k));
         b().br(skip_f);
         b().set_block(skip_f);
       });
@@ -841,24 +841,18 @@ struct VecGen {
       const Value a0 = b().load(Type::F64, cb, 0, dt);
       const std::vector<Value> r =
           loop(ci(len), {a0}, [&](Value k, std::vector<Value>& cc) {
-            const Value cv =
-                lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
-            const Value sum = b().add(
-                cc[0], b().load_idx(Type::F64, sb, k, 3, vt(seed, len)));
-            cc[0] = b().select(take(cv), sum, cc[0]);
+            cc[0] =
+                b().select(take(load_c(k)), b().add(cc[0], load_s(k)), cc[0]);
           });
       b().store(r[0], cb, 0, dt);
       wrote_adj();
       return true;
     }
     loop(len, [&](Value k) {
-      const Value cv =
-          lc == 1 ? c0 : b().load_idx(Type::F64, ccb, k, 3, vt(c, len));
       const Value p = at(cb, k);
       const Value old = b().load(Type::F64, p, 0, dt);
-      const Value sum =
-          b().add(old, b().load_idx(Type::F64, sb, k, 3, vt(seed, len)));
-      b().store(b().select(take(cv), sum, old), p, 0, dt);
+      b().store(b().select(take(load_c(k)), b().add(old, load_s(k)), old), p, 0,
+                dt);
     });
     wrote_adj();
     return true;
@@ -871,6 +865,37 @@ struct VecGen {
         {e.F_, e.ptr(r.get())});
     e.code_.adj_rules.push_back(std::move(r));
     if (checked) e.check_rc(rc);
+  }
+  void fill_fold_cell(ValueId d, int64_t& c, int64_t& ce) {
+    c = e.coff(d);
+    const int64_t eb = e.comp_off(d);  // bytes, or -1
+    ce = eb < 0 ? -1 : eb / 8;
+  }
+  void fill_log_mix_rule(AdjRuleSlot& r, const Op& op, int first_in) {
+    const auto st = [&](int k) { return (uint8_t)(e.L(e.in(op, k)) != 1); };
+    r.va = e.voff(e.in(op, first_in));
+    r.vb = e.voff(e.in(op, first_in + 1));
+    r.vc = e.voff(e.in(op, first_in + 2));
+    r.sa = st(first_in);
+    r.sb = st(first_in + 1);
+    r.sc = st(first_in + 2);
+  }
+  bool check_elem_operands(ValueId y, int64_t n,
+                           std::initializer_list<ValueId> ops,
+                           bool* partial_ov = nullptr) {
+    for (ValueId v : ops) {
+      if (e.L(v) != 1 && e.L(v) != n) return false;
+      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
+          !(e.voff(v) == e.voff(y) && e.L(v) == n)) {
+        if (!partial_ov) return false;
+        *partial_ov = true;
+      }
+    }
+    return true;
+  }
+  Value load_maybe_strided(Value base, bool strided, Value k) {
+    return strided ? b().load_idx(Type::F64, base, k, 3)
+                   : b().load(Type::F64, base, 0);
   }
   static std::unique_ptr<AdjRuleSlot> blank_rule() {
     auto r = std::make_unique<AdjRuleSlot>();
@@ -1179,15 +1204,9 @@ struct VecGen {
     }
     if (e.L(s) == 0) return true;
     auto r = blank_rule();
-    const auto cell = [&](bool act, ValueId d, int64_t& c, int64_t& ce) {
-      if (!act) return;
-      c = e.coff(d);
-      const int64_t eb = e.comp_off(d);  // bytes, or -1
-      ce = eb < 0 ? -1 : eb / 8;
-    };
-    cell(act_a, da, r->ca, r->ea);
-    cell(act_b, db, r->cb, r->eb);
-    cell(act_c, dc, r->cc, r->ec);
+    if (act_a) fill_fold_cell(da, r->ca, r->ea);
+    if (act_b) fill_fold_cell(db, r->cb, r->eb);
+    if (act_c) fill_fold_cell(dc, r->cc, r->ec);
     const int64_t len = e.L(s);
     const int sa = e.L(va) == 1 ? 0 : 1, sb = e.L(vb) == 1 ? 0 : 1,
               sc = e.L(vc) == 1 ? 0 : 1;
@@ -1224,16 +1243,8 @@ struct VecGen {
     }
     if (e.L(s) == 0) return true;
     auto r = blank_rule();
-    if (act_a) {
-      r->ca = e.coff(da);
-      const int64_t eb = e.comp_off(da);
-      r->ea = eb < 0 ? -1 : eb / 8;
-    }
-    if (act_b) {
-      r->cb = e.coff(db);
-      const int64_t eb = e.comp_off(db);
-      r->eb = eb < 0 ? -1 : eb / 8;
-    }
+    if (act_a) fill_fold_cell(da, r->ca, r->ea);
+    if (act_b) fill_fold_cell(db, r->cb, r->eb);
     r->va = e.voff(va);
     r->vb = e.voff(vb);
     r->vy = e.voff(vy);
@@ -1279,9 +1290,7 @@ struct VecGen {
     if (ls < 1 || (ld != 1 && ld != ls) || e.L(x) != ls || e.L(y) != ls)
       return false;
     auto r = blank_rule();
-    r->ca = e.coff(d);
-    const int64_t eb = e.comp_off(d);
-    r->ea = eb < 0 ? -1 : eb / 8;
+    fill_fold_cell(d, r->ca, r->ea);
     r->va = e.voff(x);
     r->vy = e.voff(y);
     r->vseed = e.voff(s);
@@ -1289,58 +1298,6 @@ struct VecGen {
     r->sa = ld == 1 ? 0 : 1;
     r->op_aux = op.aux;
     call_rule(std::move(r), (const void*)&h_adj_unary_fold, true);
-    return true;
-  }
-
-  // Compensated Scatter: ColdCtx::exec_adj_accum's fold_add per term (a plain
-  // add where the cell has no compensation cell).
-  bool adj_fold_scatter(const Op& op) {
-    if (op.n_in != 3) return false;
-    const ValueId d = e.in(op, 0), s = e.in(op, 1), idx = e.in(op, 2);
-    if (!e.has_cell(d)) {
-      e.emit_throw_logic("StanLIR: adjoint of a value without a cell");
-      return true;
-    }
-    const int64_t size = e.L(d), ls = e.L(s), n_idx = e.L(idx);
-    if (size >= (1ll << 31)) return false;
-    const bool run = (op.law & kGatherRun) != 0;
-    if (run && n_idx != 1) return false;
-    if (!run && ls != 1 && ls < n_idx) return false;
-    const int64_t eoff = e.comp_off(d);  // bytes, or -1
-    const Value eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
-    const mj::MemTag etag = eoff >= 0 ? e.arun(eoff / 8, size) : mj::MemTag{};
-    in_mem(s);
-    in_mem(idx);
-    const Value cb = aaddr(e.coff(d));
-    if (run) {
-      const Value st = e.checked_run_start(idx, size, ls);
-      if (ls == 1) {
-        fold_at(cb, ct(d, size), eb, etag, st, e.get(s));
-      } else if (ls > 1) {
-        const Value sb = vaddr(e.voff(s));
-        loop(ls, [&](Value k) {
-          const Value x = b().load_idx(Type::F64, sb, k, 3, vt(s));
-          fold_at(cb, ct(d, size), eb, etag, b().add(st, k), x);
-        });
-      }
-      wrote_adj();
-      return true;
-    }
-    if (n_idx <= 0) return true;
-    const Value sb = vaddr(e.voff(s));
-    const Value s0 = ls == 1 ? e.get(s) : Value{};
-    const Value ib = vaddr(e.voff(idx));
-    loop(
-        n_idx,
-        [&](Value k) {
-          const Value i = e.checked_index_val(
-              b().load_idx(Type::F64, ib, k, 3, vt(idx)), size);
-          const Value x =
-              ls == 1 ? s0 : b().load_idx(Type::F64, sb, k, 3, vt(s));
-          fold_at(cb, ct(d, size), eb, etag, i, x);
-        },
-        (op.law & kDescending) != 0);
-    wrote_adj();
     return true;
   }
 
@@ -1352,7 +1309,7 @@ struct VecGen {
     if (mode == AdjMode::InsertPull) return adj_insert_pull(op, true);
     if (mode == AdjMode::UnaryRule) return adj_fold_unary(op);
     if (mode == AdjMode::BinaryRule) return adj_bin_fold(op);
-    if (mode == AdjMode::Scatter) return adj_fold_scatter(op);
+    if (mode == AdjMode::Scatter) return adj_scatter(op, true);
     if (mode == AdjMode::GatherFrom) return adj_gather_from(op, true);
     if (mode == AdjMode::SelectRoute) return adj_select_route(op, true);
     const ValueId d = e.in(op, 0);
@@ -1558,19 +1515,11 @@ struct VecGen {
       if (!((op.aux >> (16 + k)) & 1u)) continue;
       const ValueId d = e.in(op, k);
       if (!e.has_cell(d)) return false;
-      *cell[k] = e.coff(d);
-      const int64_t eb = e.comp_off(d);  // bytes, or -1
-      *comp[k] = eb < 0 ? -1 : eb / 8;
+      fill_fold_cell(d, *cell[k], *comp[k]);
     }
-    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0 : 1; };
-    r->va = e.voff(e.in(op, 3));
-    r->vb = e.voff(e.in(op, 4));
-    r->vc = e.voff(e.in(op, 5));
+    fill_log_mix_rule(*r, op, 3);
     r->vseed = e.voff(e.in(op, 7));
     r->len = e.L(e.in(op, 7));
-    r->sa = (uint8_t)st(3);
-    r->sb = (uint8_t)st(4);
-    r->sc = (uint8_t)st(5);
     call_rule(std::move(r), (const void*)&h_log_mix_fold, false);
     return true;
   }
@@ -1580,15 +1529,9 @@ struct VecGen {
     if (op.n_in != 3 || op.n_out != 1) return false;
     const ValueId y = e.out(op);
     auto r = blank_rule();
-    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0 : 1; };
-    r->va = e.voff(e.in(op, 0));
-    r->vb = e.voff(e.in(op, 1));
-    r->vc = e.voff(e.in(op, 2));
+    fill_log_mix_rule(*r, op, 0);
     r->vy = e.voff(y);
     r->len = e.L(y);
-    r->sa = (uint8_t)st(0);
-    r->sb = (uint8_t)st(1);
-    r->sc = (uint8_t)st(2);
     call_rule(std::move(r), (const void*)&h_log_mix_v, true);
     wrote(y);
     return true;
@@ -1604,16 +1547,10 @@ struct VecGen {
     if (act_a) r->ca = e.coff(da);
     if (act_b) r->cb = e.coff(db);
     if (act_c) r->cc = e.coff(dc);
-    const auto st = [&](int k) { return e.L(e.in(op, k)) == 1 ? 0 : 1; };
-    r->va = e.voff(e.in(op, 3));
-    r->vb = e.voff(e.in(op, 4));
-    r->vc = e.voff(e.in(op, 5));
+    fill_log_mix_rule(*r, op, 3);
     r->vy = e.voff(e.in(op, 6));
     r->vseed = e.voff(e.in(op, 7));
     r->len = e.L(e.in(op, 7));
-    r->sa = (uint8_t)st(3);
-    r->sb = (uint8_t)st(4);
-    r->sc = (uint8_t)st(5);
     r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
     call_rule(std::move(r), (const void*)&h_log_mix_pb, true);
     return true;
@@ -1714,7 +1651,7 @@ struct VecGen {
       case AdjMode::Lp:
         return adj_whole(op);
       case AdjMode::Scatter:
-        return adj_scatter(op);
+        return adj_scatter(op, false);
       case AdjMode::GatherFrom:
         return adj_gather_from(op, false);
       case AdjMode::SelectRoute:
@@ -1786,12 +1723,7 @@ struct VecGen {
       return false;
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
-    for (ValueId v : {a, c}) {
-      if (e.L(v) != 1 && e.L(v) != n) return false;
-      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
-          !(e.voff(v) == e.voff(y) && e.L(v) == n))
-        return false;
-    }
+    if (!check_elem_operands(y, n, {a, c})) return false;
     in_mem(a);
     in_mem(c);
     // Scalar operands come from the environment, before y's entries go.
@@ -1828,12 +1760,7 @@ struct VecGen {
                                                  ((e.L(c) == n) ? 1u : 0u));
     if (vmvec::binary_uses_block_math((BinaryOp)op.sub, n, strides))
       return false;  // route through h_velem -> block_math
-    for (ValueId v : {a, c}) {
-      if (e.L(v) != 1 && e.L(v) != n) return false;
-      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
-          !(e.voff(v) == e.voff(y) && e.L(v) == n))
-        return false;
-    }
+    if (!check_elem_operands(y, n, {a, c})) return false;
     in_mem(a);
     in_mem(c);
     const Value ra = scalar_of(a), rc = scalar_of(c);
@@ -1902,12 +1829,7 @@ struct VecGen {
     const int64_t n = e.L(y);
     if (n <= 1 || n >= (1ll << 31)) return false;
     bool partial_ov = false;
-    for (ValueId v : {a, c}) {
-      if (e.L(v) != 1 && e.L(v) != n) return false;
-      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
-          !(e.voff(v) == e.voff(y) && e.L(v) == n))
-        partial_ov = true;
-    }
+    if (!check_elem_operands(y, n, {a, c}, &partial_ov)) return false;
     in_mem(a);
     in_mem(c);
     if (partial_ov) {
@@ -1917,10 +1839,8 @@ struct VecGen {
                   yb = vaddr(e.voff(y));
       const bool sa = e.L(a) != 1, sc = e.L(c) != 1;
       loop(n, [&](Value k) {
-        const Value av =
-            sa ? b().load_idx(Type::F64, ab, k, 3) : b().load(Type::F64, ab, 0);
-        const Value cv =
-            sc ? b().load_idx(Type::F64, cb, k, 3) : b().load(Type::F64, cb, 0);
+        const Value av = load_maybe_strided(ab, sa, k);
+        const Value cv = load_maybe_strided(cb, sc, k);
         b().store_idx(b().i32_to_f64(b().cmp(conds[op.sub], av, cv)), yb, k, 3);
       });
       return true;
@@ -1950,12 +1870,7 @@ struct VecGen {
     if (n == 0) return true;
     if (n < 1 || n >= (1ll << 31)) return false;
     bool partial_ov = false;
-    for (ValueId v : {c, a, bv}) {
-      if (e.L(v) != 1 && e.L(v) != n) return false;
-      if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
-          !(e.voff(v) == e.voff(y) && e.L(v) == n))
-        partial_ov = true;
-    }
+    if (!check_elem_operands(y, n, {c, a, bv}, &partial_ov)) return false;
     in_mem(c);
     in_mem(a);
     in_mem(bv);
@@ -1967,12 +1882,9 @@ struct VecGen {
       const bool sc = e.L(c) != 1, sa = e.L(a) != 1, sb = e.L(bv) != 1;
       const Value z = e.cf(0.0);
       loop(n, [&](Value k) {
-        const Value cv =
-            sc ? b().load_idx(Type::F64, cb, k, 3) : b().load(Type::F64, cb, 0);
-        const Value av =
-            sa ? b().load_idx(Type::F64, ab, k, 3) : b().load(Type::F64, ab, 0);
-        const Value bval =
-            sb ? b().load_idx(Type::F64, bb, k, 3) : b().load(Type::F64, bb, 0);
+        const Value cv = load_maybe_strided(cb, sc, k);
+        const Value av = load_maybe_strided(ab, sa, k);
+        const Value bval = load_maybe_strided(bb, sb, k);
         b().store_idx(b().select(b().cmp(Cond::Ne, cv, z), av, bval), yb, k, 3);
       });
       return true;
