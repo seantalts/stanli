@@ -2168,60 +2168,804 @@ struct SegTracer {
     return yield_id;
   }
 
-  void trace_op(OpId oi, const Op& op) {
-    switch (op.kind) {
-      case OpKind::CustomVjp: {
-        // Scan pullback region for outer captures and throwing/effectful ops.
-        // Only allow pure, exception-free pullbacks that capture no carried
-        // Overlay state (e.g. symmetric projection in quad_form_sym).
-        if (op.n_regions != 1) {
-          fail("malformed CustomVjp");
-          return;
-        }
-        bool bad = false;
-        std::vector<ValueId> pb_outer;
-        collect_outer_uses(m, op.region_id(0), &pb_outer);
-        for (ValueId ov : pb_outer) {
-          if (lookup_sym(ov).kind == SymTag::Overlay) {
+  void trace_custom_vjp(const Op& op) {
+    // Scan pullback region for outer captures and throwing/effectful ops.
+    // Only allow pure, exception-free pullbacks that capture no carried
+    // Overlay state (e.g. symmetric projection in quad_form_sym).
+    if (op.n_regions != 1) {
+      fail("malformed CustomVjp");
+      return;
+    }
+    bool bad = false;
+    std::vector<ValueId> pb_outer;
+    collect_outer_uses(m, op.region_id(0), &pb_outer);
+    for (ValueId ov : pb_outer) {
+      if (lookup_sym(ov).kind == SymTag::Overlay) {
+        bad = true;
+        break;
+      }
+    }
+    std::function<void(RegionId)> check_pb = [&](RegionId r) {
+      if (bad) return;
+      for (OpId poi : m.region(r).ops) {
+        const Op pop = m.op(poi);
+        switch (pop.kind) {
+          case OpKind::Reject:
+          case OpKind::FatalError:
+          case OpKind::Print:
+          case OpKind::Rng:
+          case OpKind::TargetAdd:
+          case OpKind::CheckIndex:
+          case OpKind::CallKernel:
+          case OpKind::CustomVjp:
             bad = true;
-            break;
-          }
-        }
-        std::function<void(RegionId)> check_pb = [&](RegionId r) {
-          if (bad) return;
-          for (OpId poi : m.region(r).ops) {
-            const Op pop = m.op(poi);
-            switch (pop.kind) {
-              case OpKind::Reject:
-              case OpKind::FatalError:
-              case OpKind::Print:
-              case OpKind::Rng:
-              case OpKind::TargetAdd:
-              case OpKind::CheckIndex:
-              case OpKind::CallKernel:
-              case OpKind::CustomVjp:
-                bad = true;
-                return;
-              default:
-                if (pop.flags & (kMayThrow | kEffect)) {
-                  bad = true;
-                  return;
-                }
-                for (int rk = 0; rk < pop.n_regions; ++rk)
-                  check_pb(pop.region_id(rk));
-                break;
+            return;
+          default:
+            if (pop.flags & (kMayThrow | kEffect)) {
+              bad = true;
+              return;
             }
+            for (int rk = 0; rk < pop.n_regions; ++rk)
+              check_pb(pop.region_id(rk));
+            break;
+        }
+      }
+    };
+    if (!bad) check_pb(op.region_id(0));
+    if (bad) {
+      fail("CustomVjp pullback captures carried state or may throw");
+      return;
+    }
+    for (int k = 0; k < op.n_in; ++k) read_whole(m.in(op, k));
+    for (int k = 0; k < op.n_out; ++k) set_sym(m.out(op, k).v, SymTag{});
+  }
+
+  void trace_select(const Op& op) {
+    const double* cond = lookup_data(m.in(op, 0));
+    if (cond) {
+      const ValueId chosen = (cond[0] != 0.0) ? m.in(op, 1) : m.in(op, 2);
+      const SymTag cv = lookup_sym(chosen);
+      const int64_t chosen_sz = m.type(chosen).size();
+      const int64_t out_sz = m.type(m.out(op, 0)).size();
+      if (chosen_sz == out_sz) {
+        if (cv.kind == SymTag::KnownData) {
+          if (out_sz >= 0 && out_sz <= kSegMaxDataElems &&
+              ev.has_value(chosen) && ev.has_value(m.out(op, 0))) {
+            ev.set(m.out(op, 0), ev.value(chosen));
+            set_sym(m.out(op, 0).v, cv);
+            return;
           }
-        };
-        if (!bad) check_pb(op.region_id(0));
-        if (bad) {
-          fail("CustomVjp pullback captures carried state or may throw");
+          set_sym(m.out(op, 0).v, SymTag{});
           return;
         }
-        for (int k = 0; k < op.n_in; ++k) read_whole(m.in(op, k));
-        for (int k = 0; k < op.n_out; ++k) set_sym(m.out(op, k).v, SymTag{});
+        set_sym(m.out(op, 0).v, cv);
         return;
       }
+      if (cv.kind == SymTag::KnownData && chosen_sz == 1 && out_sz >= 0 &&
+          out_sz <= kSegMaxDataElems && ev.has_value(chosen)) {
+        const DataVec filled((size_t)out_sz, ev.value(chosen)[0]);
+        set_data(m.out(op, 0), filled.data());
+        return;
+      }
+      // Shape mismatch (e.g. scalar broadcast to vector): consume any
+      // scalar Overlay dependency rather than mis-mapping element indices.
+      consume_overlay(cv);
+      set_sym(m.out(op, 0).v, SymTag{});
+      return;
+    }
+    for (int k = 0; k < 3; ++k) read_whole(m.in(op, k));
+    set_sym(m.out(op, 0).v, SymTag{});
+  }
+
+  void trace_extract(OpId oi, const Op& op) {
+    if (try_fold_pure(oi, op)) return;
+    const ValueId base = m.in(op, 0);
+    for (int k = 1; k < op.n_in; ++k) read_whole(m.in(op, k));
+    const SymTag bsv = lookup_sym(base);
+    if (bsv.kind == SymTag::LocalMask) {
+      const LocalMaskRef& lm = local_masks[(size_t)bsv.id];
+      int64_t flat = 0;
+      if (eval_flat_index(
+              m, op, 1, op.n_in - 1, m.type(base),
+              [&](ValueId v) { return lookup_data(v); }, &flat) &&
+          flat >= 0 && (size_t)flat < lm.is_nan.size()) {
+        if (lm.is_nan[(size_t)flat]) {
+          const double qnan = std::numeric_limits<double>::quiet_NaN();
+          set_data(m.out(op, 0), &qnan);
+          return;
+        }
+        if (lm.copied[(size_t)flat] && lm.copy_slot >= 0) {
+          const std::vector<uint8_t> zero_w(
+              tracks[(size_t)lm.copy_slot].bits_size(), 0);
+          mark_rbw_elem(lm.copy_slot, flat, zero_w);
+        }
+      } else if (lm.copy_slot >= 0) {
+        const std::vector<uint8_t> zero_w(
+            tracks[(size_t)lm.copy_slot].bits_size(), 0);
+        for (size_t e = 0; e < lm.copied.size(); ++e)
+          if (lm.copied[e]) mark_rbw_elem(lm.copy_slot, (int64_t)e, zero_w);
+      }
+      set_sym(m.out(op, 0).v, SymTag{});
+      return;
+    }
+    if (bsv.kind == SymTag::Overlay) {
+      const OverlayRef& ov = overlays[(size_t)bsv.id];
+      int64_t flat = 0;
+      if (eval_flat_index(
+              m, op, 1, op.n_in - 1, m.type(base),
+              [&](ValueId v) { return lookup_data(v); }, &flat)) {
+        mark_rbw_elem(ov.slot, flat, ov.written);
+      } else {
+        mark_rbw_all(ov.slot, ov.written);
+      }
+    }
+    set_sym(m.out(op, 0).v, SymTag{});
+  }
+
+  void trace_gather(OpId oi, const Op& op) {
+    if (try_fold_pure(oi, op)) return;
+    const ValueId base = m.in(op, 0);
+    const ValueId idx = m.in(op, 1);
+    read_whole(idx);
+    const SymTag bsv = lookup_sym(base);
+    if (bsv.kind == SymTag::Overlay) {
+      const OverlayRef& ov = overlays[(size_t)bsv.id];
+      const double* iv = lookup_data(idx);
+      const int64_t iv_len = m.type(idx).size();
+      if (op.law & kGatherRun) {
+        const int64_t out_len = m.type(m.out(op, 0)).size();
+        int64_t start = 0;
+        if (iv && iv_len == 1 && as_int(iv[0], &start) && out_len >= 0 &&
+            start >= 0 && start + out_len <= tracks[(size_t)ov.slot].len &&
+            tracks[(size_t)ov.slot].elem_tracked) {
+          for (int64_t e = start; e < start + out_len; ++e)
+            mark_rbw_elem(ov.slot, e, ov.written);
+        } else {
+          mark_rbw_all(ov.slot, ov.written);
+        }
+      } else if (iv && tracks[(size_t)ov.slot].elem_tracked) {
+        for (int64_t j = 0; j < iv_len; ++j) {
+          int64_t at = 0;
+          if (as_int(iv[j], &at)) mark_rbw_elem(ov.slot, at, ov.written);
+        }
+      } else {
+        mark_rbw_all(ov.slot, ov.written);
+      }
+    }
+    set_sym(m.out(op, 0).v, SymTag{});
+  }
+
+  void trace_insert(OpId oi, const Op& op) {
+    if (try_fold_pure(oi, op)) return;
+    const ValueId base = m.in(op, 0);
+    const ValueId val = m.in(op, op.n_in - 1);
+    const int n_idx = op.n_in - 2;
+    for (int k = 1; k <= n_idx; ++k) read_whole(m.in(op, k));
+    read_whole(val);
+    const SymTag bsv = lookup_sym(base);
+    if (bsv.kind == SymTag::KnownData && ev.has_value(base) &&
+        is_all_nan(ev.value(base), m.type(base).size()) &&
+        (op.law & kInsertRun) == 0 &&
+        !(n_idx == 1 && m.type(m.in(op, 1)).rank >= 1)) {
+      const int64_t len = m.type(base).size();
+      if (len >= 1 && len <= kSegMaxElemTrack) {
+        int64_t flat = 0;
+        std::vector<uint8_t> nan_m((size_t)len, 1);
+        std::vector<uint8_t> copy_m((size_t)len, 0);
+        if (eval_flat_index(
+                m, op, 1, n_idx, m.type(base),
+                [&](ValueId v) { return lookup_data(v); }, &flat) &&
+            flat >= 0 && flat < len) {
+          nan_m[(size_t)flat] = 0;
+        } else {
+          std::fill(nan_m.begin(), nan_m.end(), 0);
+        }
+        const int mid = new_local_mask(-1, std::move(nan_m), std::move(copy_m));
+        if (mid < 0) return;
+        set_sym(m.out(op, 0).v, {SymTag::LocalMask, mid});
+        return;
+      }
+    }
+    if (bsv.kind == SymTag::LocalMask) {
+      const LocalMaskRef prev = local_masks[(size_t)bsv.id];
+      if ((op.law & kInsertRun) == 0 &&
+          !(n_idx == 1 && m.type(m.in(op, 1)).rank >= 1)) {
+        int64_t flat = 0;
+        if (eval_flat_index(
+                m, op, 1, n_idx, m.type(base),
+                [&](ValueId v) { return lookup_data(v); }, &flat) &&
+            flat >= 0 && (size_t)flat < prev.is_nan.size()) {
+          std::vector<uint8_t> nan_m = prev.is_nan;
+          std::vector<uint8_t> copy_m = prev.copied;
+          const double* vd = lookup_data(val);
+          nan_m[(size_t)flat] =
+              (vd && m.type(val).size() == 1 && std::isnan(vd[0])) ? 1 : 0;
+          copy_m[(size_t)flat] = 0;
+          const int mid = new_local_mask(prev.copy_slot, std::move(nan_m),
+                                         std::move(copy_m));
+          if (mid < 0) return;
+          set_sym(m.out(op, 0).v, {SymTag::LocalMask, mid});
+          return;
+        }
+      }
+      consume_overlay(bsv);
+      set_sym(m.out(op, 0).v, SymTag{});
+      return;
+    }
+    if (bsv.kind == SymTag::Overlay) {
+      const OverlayRef ov = overlays[(size_t)bsv.id];
+      if (is_scatter_sum[(size_t)ov.slot]) {
+        if (track_scatter_indices_) {
+          const double* iv = lookup_data(m.in(op, 1));
+          int64_t idx_val = -1;
+          if (!iv || m.type(m.in(op, 1)).size() != 1 ||
+              !as_int(iv[0], &idx_val) || idx_val < 0 ||
+              idx_val >= tracks[(size_t)ov.slot].len) {
+            fail("ScatterSum index is not provably in-bounds");
+            return;
+          }
+          if (scatter_has_last_idx_.size() != (size_t)K) {
+            scatter_has_last_idx_.assign((size_t)K, 0);
+            scatter_last_idx_.assign((size_t)K, -1);
+          }
+          const size_t sslot = (size_t)ov.slot;
+          if (scatter_has_last_idx_[sslot] &&
+              idx_val <= scatter_last_idx_[sslot]) {
+            fail("ScatterSum indices must be strictly increasing");
+            return;
+          }
+          scatter_has_last_idx_[sslot] = 1;
+          scatter_last_idx_[sslot] = idx_val;
+        }
+        set_sym(m.out(op, 0).v, bsv);
+        return;
+      }
+      std::vector<uint8_t> nw = ov.written;
+      const SlotTrack& tr = tracks[(size_t)ov.slot];
+      if (!tr.elem_tracked) {
+        mark_write_all(ov.slot);
+      } else if (op.law & kInsertRun) {
+        const double* sv_start = lookup_data(m.in(op, 1));
+        int64_t start = 0;
+        const int64_t lv = m.type(val).size();
+        if (sv_start && m.type(m.in(op, 1)).size() == 1 &&
+            as_int(sv_start[0], &start) && start >= 0 && start + lv <= tr.len) {
+          for (int64_t e = start; e < start + lv; ++e) {
+            mark_write_elem(ov.slot, e);
+            nw[(size_t)e] = 1;
+          }
+        } else {
+          mark_write_all(ov.slot);
+        }
+      } else if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
+        const double* iv = lookup_data(m.in(op, 1));
+        const int64_t iv_len = m.type(m.in(op, 1)).size();
+        if (iv) {
+          for (int64_t j = 0; j < iv_len; ++j) {
+            int64_t at = 0;
+            if (as_int(iv[j], &at) && at >= 0 && at < tr.len) {
+              mark_write_elem(ov.slot, at);
+              nw[(size_t)at] = 1;
+            }
+          }
+        } else {
+          mark_write_all(ov.slot);
+        }
+      } else {
+        int64_t flat = 0;
+        if (eval_flat_index(
+                m, op, 1, n_idx, m.type(base),
+                [&](ValueId v) { return lookup_data(v); }, &flat)) {
+          mark_write_elem(ov.slot, flat);
+          if (flat >= 0 && flat < tr.len) nw[(size_t)flat] = 1;
+        } else {
+          mark_write_all(ov.slot);
+        }
+      }
+      const int oid = new_overlay(ov.slot, std::move(nw));
+      if (oid < 0) return;
+      set_sym(m.out(op, 0).v, {SymTag::Overlay, oid});
+      return;
+    }
+    set_sym(m.out(op, 0).v, SymTag{});
+  }
+
+  bool try_trace_nan_hole_fill(OpId oi, const Op& op) {
+    // Minimal IEEE-754 element hole-fill guard for mcalc/state updates:
+    // `if (isnan(dst[idx]) [&& !isnan(src[sidx])]) dst[idx] = src[sidx];`
+    if (!(op.n_in == 1 && op.n_out == 1)) return false;
+    const ValueId cv = m.in(op, 0);
+    if (approved_nan_bool_.valid() && cv == approved_nan_bool_) {
+      approved_nan_bool_ = ValueId{};
+      const OpId yid = trace_region(op.region_id(1));
+      if (!ok || !yid.valid()) return true;
+      const Op yop = m.op(yid);
+      const ValueId ysrc = m.in(yop, 0);
+      const SymTag yv = lookup_sym(ysrc);
+      if (yv.kind == SymTag::KnownData && ev.has_value(ysrc))
+        set_data(m.out(op, 0), ev.value(ysrc));
+      else if (yv.kind == SymTag::KnownData)
+        set_sym(m.out(op, 0).v, SymTag{});
+      else
+        set_sym(m.out(op, 0).v, yv);
+      return true;
+    }
+    ValueId raw_cv = cv;
+    for (int g = 0; g < 3 && raw_cv.valid() && raw_cv.v < def.size() &&
+                    def[raw_cv.v].valid();
+         ++g) {
+      const Op o = m.op(def[raw_cv.v]);
+      if (o.kind == OpKind::If && o.n_in == 1 && o.n_out == 1 &&
+          o.n_regions == 2) {
+        const double* cd = lookup_data(m.in(o, 0));
+        if (cd && cd[0] != 0.0) {
+          const auto& r0 = m.region(o, 0).ops;
+          if (!r0.empty() && m.op(r0.back()).kind == OpKind::Yield &&
+              m.op(r0.back()).n_in == 1) {
+            raw_cv = m.in(m.op(r0.back()), 0);
+            continue;
+          }
+        }
+      }
+      if (o.kind == OpKind::Cast && o.n_in == 1) {
+        raw_cv = m.in(o, 0);
+        continue;
+      }
+      if (o.kind == OpKind::Cmp && (CmpOp)o.sub == CmpOp::Ne && o.n_in == 2) {
+        int64_t z = 1;
+        if (const_int_value(m, def, m.in(o, 1), &z) && z == 0) {
+          raw_cv = m.in(o, 0);
+          continue;
+        }
+        if (const_int_value(m, def, m.in(o, 0), &z) && z == 0) {
+          raw_cv = m.in(o, 1);
+          continue;
+        }
+      }
+      break;
+    }
+    const OpId cd = raw_cv.v < def.size() ? def[raw_cv.v] : OpId{};
+    if (!cd.valid()) return false;
+    const Op cop = m.op(cd);
+    // Proven static hole-fill on a LocalMask element known to be NaN.
+    if (cop.kind == OpKind::Unary && (UnaryOp)cop.sub == UnaryOp::Not &&
+        cop.n_in == 1) {
+      const ValueId nc_v = m.in(cop, 0);
+      const OpId ncd = nc_v.v < def.size() ? def[nc_v.v] : OpId{};
+      if (ncd.valid() && m.op(ncd).kind == OpKind::Cmp &&
+          (CmpOp)m.op(ncd).sub == CmpOp::Ne && m.op(ncd).n_in == 2 &&
+          m.in(m.op(ncd), 0) == m.in(m.op(ncd), 1)) {
+        const OpId cext_id = find_extract_def(m.in(m.op(ncd), 0));
+        int src_slot = -1;
+        ValueId src_ext_val{};
+        if (cext_id.valid() &&
+            match_direct_hole_fill_copy(op, ValueId{}, OpId{}, &src_slot,
+                                        &src_ext_val)) {
+          const Op ey = m.op(m.region(op, 1).ops[0]);
+          const ValueId dst_arr = m.in(ey, 0);
+          const SymTag dsv = lookup_sym(dst_arr);
+          const OpId src_ext_id = find_extract_def(src_ext_val);
+          if (dsv.kind == SymTag::LocalMask && src_ext_id.valid()) {
+            const LocalMaskRef lm = local_masks[(size_t)dsv.id];
+            const Op src_ext = m.op(src_ext_id);
+            const Op cext = m.op(cext_id);
+            const Op& then_r_ins =
+                m.op(m.region(op, 0).ops[m.region(op, 0).ops.size() - 2]);
+            int64_t flat = -1, sflat = -2, gflat = -3;
+            const bool ok_idx =
+                eval_flat_index(
+                    m, then_r_ins, 1, then_r_ins.n_in - 2, m.type(dst_arr),
+                    [&](ValueId v) { return lookup_data(v); }, &flat) &&
+                eval_flat_index(
+                    m, src_ext, 1, src_ext.n_in - 1, m.type(m.in(src_ext, 0)),
+                    [&](ValueId v) { return lookup_data(v); }, &sflat) &&
+                eval_flat_index(
+                    m, cext, 1, cext.n_in - 1, m.type(m.in(cext, 0)),
+                    [&](ValueId v) { return lookup_data(v); }, &gflat) &&
+                m.in(cext, 0) == m.in(src_ext, 0) && flat == sflat &&
+                gflat == sflat && flat >= 0 &&
+                (size_t)flat < lm.is_nan.size() &&
+                lm.is_nan[(size_t)flat] == 1 &&
+                (lm.copy_slot == -1 || lm.copy_slot == src_slot);
+            if (ok_idx) {
+              const SymTag src_arr_sv = lookup_sym(m.in(src_ext, 0));
+              bool src_elem_unmodified = false;
+              if (src_arr_sv.kind == SymTag::Overlay) {
+                const OverlayRef& ov = overlays[(size_t)src_arr_sv.id];
+                mark_rbw_elem(src_slot, flat, ov.written);
+                const SlotTrack& tr = tracks[(size_t)src_slot];
+                const size_t widx = tr.elem_tracked ? (size_t)flat : 0;
+                src_elem_unmodified =
+                    widx < ov.written.size() && !ov.written[widx];
+              }
+              if ((size_t)src_slot < nan_guard_slots.size())
+                nan_guard_slots[(size_t)src_slot] = 1;
+              std::vector<uint8_t> nan_m = lm.is_nan;
+              std::vector<uint8_t> copy_m = lm.copied;
+              nan_m[(size_t)flat] = 0;
+              copy_m[(size_t)flat] = src_elem_unmodified ? 1 : 0;
+              const int next_copy_slot =
+                  src_elem_unmodified ? src_slot : lm.copy_slot;
+              const int mid = new_local_mask(next_copy_slot, std::move(nan_m),
+                                             std::move(copy_m));
+              if (mid < 0) return true;
+              set_sym(m.out(op, 0).v, {SymTag::LocalMask, mid});
+              return true;
+            }
+          }
+        }
+      }
+    }
+    if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Ne &&
+        cop.n_in == 2 && m.in(cop, 0) == m.in(cop, 1)) {
+      const OpId dst_ext_id = find_extract_def(m.in(cop, 0));
+      const ValueId dst_arr =
+          dst_ext_id.valid() ? m.in(m.op(dst_ext_id), 0) : ValueId{};
+      int src_slot = -1;
+      ValueId cond_v{};
+      if (match_short_circuit_nan_hole_fill(op, dst_arr, dst_ext_id, &src_slot,
+                                            &cond_v)) {
+        if ((size_t)src_slot < nan_guard_slots.size())
+          nan_guard_slots[(size_t)src_slot] = 1;
+        spec_nan_guard_ifs.insert(oi.v);
+        spec_nan_guard_src_slot[oi.v] = src_slot;
+        approved_nan_bool_ = cond_v;
+        set_sym(m.out(op, 0).v, SymTag{});
+        return true;
+      }
+      if (match_direct_hole_fill_copy(op, dst_arr, dst_ext_id, &src_slot,
+                                      nullptr)) {
+        if ((size_t)src_slot < nan_guard_slots.size())
+          nan_guard_slots[(size_t)src_slot] = 1;
+        spec_nan_guard_ifs.insert(oi.v);
+        spec_nan_guard_src_slot[oi.v] = src_slot;
+        const OpId yid = trace_region(op.region_id(1));
+        if (!ok || !yid.valid()) return true;
+        const Op yop = m.op(yid);
+        const ValueId ysrc = m.in(yop, 0);
+        const SymTag yv = lookup_sym(ysrc);
+        if (yv.kind == SymTag::KnownData && ev.has_value(ysrc))
+          set_data(m.out(op, 0), ev.value(ysrc));
+        else if (yv.kind == SymTag::KnownData)
+          set_sym(m.out(op, 0).v, SymTag{});
+        else
+          set_sym(m.out(op, 0).v, yv);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void trace_if(OpId oi, const Op& op) {
+    const double* cond = lookup_data(m.in(op, 0));
+    if (cond) {
+      const int arm = (cond[0] != 0.0) ? 0 : 1;
+      const OpId yid = trace_region(op.region_id(arm));
+      if (!ok || !yid.valid()) return;
+      const Op yop = m.op(yid);
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId ysrc = m.in(yop, k);
+        const SymTag yv = lookup_sym(ysrc);
+        if (yv.kind == SymTag::KnownData) {
+          if (ev.has_value(ysrc) && ev.has_value(m.out(op, k))) {
+            ev.set(m.out(op, k), ev.value(ysrc));
+            set_sym(m.out(op, k).v, yv);
+          } else {
+            set_sym(m.out(op, k).v, SymTag{});
+          }
+        } else {
+          set_sym(m.out(op, k).v, yv);
+        }
+      }
+      return;
+    }
+    if (try_trace_nan_hole_fill(oi, op)) return;
+    // Unknown condition: trace both arms conservatively with rollback.
+    read_whole(m.in(op, 0));
+    const size_t mark = cur_dirty.size();
+    const size_t ov_mark = overlays.size();
+    const size_t lm_mark = local_masks.size();
+    std::vector<uint8_t> entry_scat_has, then_scat_has;
+    std::vector<int64_t> entry_scat_last, then_scat_last;
+    if (track_scatter_indices_) {
+      entry_scat_has = scatter_has_last_idx_;
+      entry_scat_last = scatter_last_idx_;
+    }
+    std::vector<SymTag> then_y((size_t)op.n_out);
+    std::vector<DataVec> then_data((size_t)op.n_out);
+    {
+      const OpId y0 = trace_region(op.region_id(0));
+      if (!ok) return;
+      if (y0.valid()) {
+        const Op yop = m.op(y0);
+        for (int k = 0; k < op.n_out; ++k) {
+          const ValueId ysrc = m.in(yop, k);
+          then_y[(size_t)k] = lookup_sym(ysrc);
+          if (then_y[(size_t)k].kind == SymTag::KnownData) {
+            const int64_t sz = m.type(ysrc).size();
+            const double* p = ev.value(ysrc);
+            then_data[(size_t)k].assign(p, p + sz);
+          }
+        }
+      }
+    }
+    rollback_to(mark);
+    compact_symvals_to(ov_mark, lm_mark, {&then_y});
+    if (track_scatter_indices_) {
+      then_scat_has = scatter_has_last_idx_;
+      then_scat_last = scatter_last_idx_;
+      scatter_has_last_idx_ = entry_scat_has;
+      scatter_last_idx_ = entry_scat_last;
+    }
+    std::vector<SymTag> else_y((size_t)op.n_out);
+    std::vector<ValueId> else_src((size_t)op.n_out);
+    {
+      const OpId y1 = trace_region(op.region_id(1));
+      if (!ok) return;
+      if (y1.valid()) {
+        const Op yop = m.op(y1);
+        for (int k = 0; k < op.n_out; ++k) {
+          else_src[(size_t)k] = m.in(yop, k);
+          else_y[(size_t)k] = lookup_sym(else_src[(size_t)k]);
+        }
+      }
+    }
+    rollback_to(mark);
+    if (track_scatter_indices_) {
+      const size_t n =
+          std::max(then_scat_has.size(), scatter_has_last_idx_.size());
+      if (n > 0) {
+        if (scatter_has_last_idx_.size() < n) {
+          scatter_has_last_idx_.resize(n, 0);
+          scatter_last_idx_.resize(n, -1);
+        }
+        for (size_t s = 0; s < n; ++s) {
+          const bool h0 = s < then_scat_has.size() && then_scat_has[s];
+          const bool h1 = scatter_has_last_idx_[s] != 0;
+          if (h0 && h1) {
+            scatter_last_idx_[s] =
+                std::max(then_scat_last[s], scatter_last_idx_[s]);
+          } else if (h0) {
+            scatter_has_last_idx_[s] = 1;
+            scatter_last_idx_[s] = then_scat_last[s];
+          }
+        }
+      }
+    }
+    std::vector<SymTag> merged((size_t)op.n_out);
+    for (int k = 0; k < op.n_out; ++k) {
+      const SymTag a = then_y[(size_t)k];
+      const SymTag b = else_y[(size_t)k];
+      if (a.kind == SymTag::KnownData && b.kind == SymTag::KnownData &&
+          ev.has_value(else_src[(size_t)k]) && ev.has_value(m.out(op, k)) &&
+          doubles_bits_equal(then_data[(size_t)k].data(),
+                             ev.value(else_src[(size_t)k]),
+                             then_data[(size_t)k].size())) {
+        ev.set(m.out(op, k), then_data[(size_t)k].data());
+        merged[(size_t)k] = a;
+      } else if (a.kind == SymTag::Overlay && b.kind == SymTag::Overlay &&
+                 overlays[(size_t)a.id].slot == overlays[(size_t)b.id].slot) {
+        const int slot = overlays[(size_t)a.id].slot;
+        const auto& wa = overlays[(size_t)a.id].written;
+        const auto& wb = overlays[(size_t)b.id].written;
+        std::vector<uint8_t> inter(wa.size(), 0);
+        for (size_t e = 0; e < wa.size(); ++e)
+          inter[e] = (wa[e] && wb[e]) ? 1 : 0;
+        const int oid = new_overlay(slot, std::move(inter));
+        if (oid < 0) return;
+        merged[(size_t)k] = {SymTag::Overlay, oid};
+      } else if (a.kind == SymTag::LocalMask && b.kind == SymTag::LocalMask &&
+                 local_masks[(size_t)a.id].is_nan.size() ==
+                     local_masks[(size_t)b.id].is_nan.size()) {
+        const auto& la = local_masks[(size_t)a.id];
+        const auto& lb = local_masks[(size_t)b.id];
+        const int cs = (la.copy_slot == lb.copy_slot)
+                           ? la.copy_slot
+                           : (la.copy_slot == -1
+                                  ? lb.copy_slot
+                                  : (lb.copy_slot == -1 ? la.copy_slot : -1));
+        std::vector<uint8_t> nan_m(la.is_nan.size(), 0);
+        std::vector<uint8_t> copy_m(la.copied.size(), 0);
+        for (size_t e = 0; e < nan_m.size(); ++e) {
+          nan_m[e] = (la.is_nan[e] && lb.is_nan[e]) ? 1 : 0;
+          copy_m[e] = (cs >= 0 && la.copied[e] && lb.copied[e]) ? 1 : 0;
+        }
+        if (cs != la.copy_slot && la.copy_slot >= 0) consume_overlay(a);
+        if (cs != lb.copy_slot && lb.copy_slot >= 0) consume_overlay(b);
+        const int mid = new_local_mask(cs, std::move(nan_m), std::move(copy_m));
+        if (mid < 0) return;
+        merged[(size_t)k] = {SymTag::LocalMask, mid};
+      } else {
+        consume_overlay(a);
+        consume_overlay(b);
+        merged[(size_t)k] = SymTag{};
+      }
+    }
+    compact_symvals_to(ov_mark, lm_mark, {&merged});
+    for (int k = 0; k < op.n_out; ++k)
+      set_sym(m.out(op, k).v, merged[(size_t)k]);
+  }
+
+  void trace_for(const Op& op) {
+    const double* lo_d = lookup_data(m.in(op, 0));
+    const double* hi_d = lookup_data(m.in(op, 1));
+    int64_t ilo = 0, ihi = 0;
+    const bool known_bounds = lo_d && hi_d && as_int(lo_d[0], &ilo) &&
+                              as_int(hi_d[0], &ihi) && fits_int32(ilo) &&
+                              fits_int32(ihi);
+    const Region& br = m.region(op, 0);
+    const int n_carry = op.n_out;
+    if (known_bounds && ihi >= ilo && (ihi - ilo + 1) <= kSegMaxInnerForTrips) {
+      std::vector<SymTag> carry((size_t)n_carry);
+      std::vector<DataVec> carry_data((size_t)n_carry);
+      for (int k = 0; k < n_carry; ++k) {
+        const ValueId iv_src = m.in(op, 2 + k);
+        carry[(size_t)k] = lookup_sym(iv_src);
+        if (carry[(size_t)k].kind == SymTag::KnownData) {
+          const double* p = ev.value(iv_src);
+          carry_data[(size_t)k].assign(p, p + m.type(iv_src).size());
+        }
+      }
+      const int64_t step = (op.law & kForReverse) ? -1 : 1;
+      const int64_t start = (op.law & kForReverse) ? ihi : ilo;
+      const int64_t stop = (op.law & kForReverse) ? ilo - 1 : ihi + 1;
+      const size_t fmark = cur_dirty.size();
+      const size_t ov_mark = overlays.size();
+      const size_t lm_mark = local_masks.size();
+      for (int64_t iv = start; iv != stop; iv += step) {
+        rollback_to(fmark);
+        compact_symvals_to(ov_mark, lm_mark, {&carry});
+        const double iv_d = (double)iv;
+        set_data(br.args[0], &iv_d);
+        for (int k = 0; k < n_carry; ++k) {
+          if (carry[(size_t)k].kind == SymTag::KnownData)
+            set_data(br.args[1 + (size_t)k], carry_data[(size_t)k].data());
+          else
+            set_sym(br.args[1 + (size_t)k].v, carry[(size_t)k]);
+        }
+        const OpId yid = trace_region(op.region_id(0));
+        if (!ok) return;
+        if (yid.valid()) {
+          const Op yop = m.op(yid);
+          for (int k = 0; k < n_carry; ++k) {
+            const ValueId ysrc = m.in(yop, k);
+            carry[(size_t)k] = lookup_sym(ysrc);
+            if (carry[(size_t)k].kind == SymTag::KnownData) {
+              const double* p = ev.value(ysrc);
+              carry_data[(size_t)k].assign(p, p + m.type(ysrc).size());
+            }
+          }
+        }
+      }
+      rollback_to(fmark);
+      compact_symvals_to(ov_mark, lm_mark, {&carry});
+      for (int k = 0; k < n_carry; ++k) {
+        if (carry[(size_t)k].kind == SymTag::KnownData)
+          set_data(m.out(op, k), carry_data[(size_t)k].data());
+        else
+          set_sym(m.out(op, k).v, carry[(size_t)k]);
+      }
+      return;
+    }
+    // Unknown or large-trip inner For: drop KnownData, keep Overlays.
+    for (int k = 0; k < op.n_in; ++k) read_whole(m.in(op, k));
+    const size_t fmark = cur_dirty.size();
+    const size_t ov_mark = overlays.size();
+    const size_t lm_mark = local_masks.size();
+    set_sym(br.args[0].v, SymTag{});
+    for (int k = 0; k < n_carry; ++k) {
+      const SymTag st = lookup_sym(m.in(op, 2 + k));
+      if (st.kind == SymTag::Overlay) {
+        const int slot = overlays[(size_t)st.id].slot;
+        const int oid = new_overlay(
+            slot, std::vector<uint8_t>(tracks[(size_t)slot].bits_size(), 0));
+        if (oid < 0) return;
+        set_sym(br.args[1 + (size_t)k].v, {SymTag::Overlay, oid});
+      } else {
+        set_sym(br.args[1 + (size_t)k].v, SymTag{});
+      }
+    }
+    trace_region(op.region_id(0));
+    rollback_to(fmark);
+    compact_symvals_to(ov_mark, lm_mark, {});
+    if (!ok) return;
+    for (int k = 0; k < n_carry; ++k) set_sym(m.out(op, k).v, SymTag{});
+  }
+
+  void trace_while(const Op& op) {
+    const Region& cond_r = m.region(op, 0);
+    const Region& body_r = m.region(op, 1);
+    const int n_carry = op.n_out;
+    std::vector<SymTag> carry((size_t)n_carry);
+    std::vector<DataVec> carry_data((size_t)n_carry);
+    for (int k = 0; k < n_carry; ++k) {
+      const ValueId src = m.in(op, k);
+      carry[(size_t)k] = lookup_sym(src);
+      if (carry[(size_t)k].kind == SymTag::KnownData) {
+        const double* p = ev.value(src);
+        carry_data[(size_t)k].assign(p, p + m.type(src).size());
+      }
+    }
+    const size_t wmark = cur_dirty.size();
+    const size_t ov_mark = overlays.size();
+    const size_t lm_mark = local_masks.size();
+    int64_t trips = 0;
+    for (;;) {
+      rollback_to(wmark);
+      compact_symvals_to(ov_mark, lm_mark, {&carry});
+      for (int k = 0; k < n_carry; ++k) {
+        if (carry[(size_t)k].kind == SymTag::KnownData)
+          set_data(cond_r.args[(size_t)k], carry_data[(size_t)k].data());
+        else
+          set_sym(cond_r.args[(size_t)k].v, carry[(size_t)k]);
+      }
+      const OpId cy = trace_region(op.region_id(0));
+      if (!ok || !cy.valid()) {
+        fail("While condition failed to trace");
+        return;
+      }
+      const Op cy_op = m.op(cy);
+      if (cy_op.n_in != 1 + n_carry) {
+        fail("malformed While condition Yield");
+        return;
+      }
+      const double* cond = lookup_data(m.in(cy_op, 0));
+      if (!cond) {
+        fail("While condition is not data-known");
+        return;
+      }
+      const bool go = cond[0] != 0.0;
+      for (int k = 0; k < n_carry; ++k) {
+        const ValueId ysrc = m.in(cy_op, 1 + k);
+        carry[(size_t)k] = lookup_sym(ysrc);
+        if (carry[(size_t)k].kind == SymTag::KnownData) {
+          const double* p = ev.value(ysrc);
+          carry_data[(size_t)k].assign(p, p + m.type(ysrc).size());
+        }
+      }
+      if (!go) break;
+      if (++trips > kSegMaxWhileTrips) {
+        fail("While exceeded staging trip cap");
+        return;
+      }
+      rollback_to(wmark);
+      compact_symvals_to(ov_mark, lm_mark, {&carry});
+      for (int k = 0; k < n_carry; ++k) {
+        if (carry[(size_t)k].kind == SymTag::KnownData)
+          set_data(body_r.args[(size_t)k], carry_data[(size_t)k].data());
+        else
+          set_sym(body_r.args[(size_t)k].v, carry[(size_t)k]);
+      }
+      const OpId by = trace_region(op.region_id(1));
+      if (!ok || !by.valid()) {
+        fail("While body failed to trace");
+        return;
+      }
+      const Op yop = m.op(by);
+      for (int k = 0; k < n_carry; ++k) {
+        const ValueId ysrc = m.in(yop, k);
+        carry[(size_t)k] = lookup_sym(ysrc);
+        if (carry[(size_t)k].kind == SymTag::KnownData) {
+          const double* p = ev.value(ysrc);
+          carry_data[(size_t)k].assign(p, p + m.type(ysrc).size());
+        }
+      }
+    }
+    rollback_to(wmark);
+    compact_symvals_to(ov_mark, lm_mark, {&carry});
+    for (int k = 0; k < n_carry; ++k) {
+      if (carry[(size_t)k].kind == SymTag::KnownData)
+        set_data(m.out(op, k), carry_data[(size_t)k].data());
+      else
+        set_sym(m.out(op, k).v, carry[(size_t)k]);
+    }
+  }
+
+  void trace_op(OpId oi, const Op& op) {
+    switch (op.kind) {
+      case OpKind::CustomVjp:
+        trace_custom_vjp(op);
+        return;
       case OpKind::Yield:
         return;
       case OpKind::Print:
@@ -2295,757 +3039,27 @@ struct SegTracer {
         set_sym(m.out(op, 0).v, src);
         return;
       }
-      case OpKind::Select: {
-        const double* cond = lookup_data(m.in(op, 0));
-        if (cond) {
-          const ValueId chosen = (cond[0] != 0.0) ? m.in(op, 1) : m.in(op, 2);
-          const SymTag cv = lookup_sym(chosen);
-          const int64_t chosen_sz = m.type(chosen).size();
-          const int64_t out_sz = m.type(m.out(op, 0)).size();
-          if (chosen_sz == out_sz) {
-            if (cv.kind == SymTag::KnownData) {
-              if (out_sz >= 0 && out_sz <= kSegMaxDataElems &&
-                  ev.has_value(chosen) && ev.has_value(m.out(op, 0))) {
-                ev.set(m.out(op, 0), ev.value(chosen));
-                set_sym(m.out(op, 0).v, cv);
-                return;
-              }
-              set_sym(m.out(op, 0).v, SymTag{});
-              return;
-            }
-            set_sym(m.out(op, 0).v, cv);
-            return;
-          }
-          if (cv.kind == SymTag::KnownData && chosen_sz == 1 && out_sz >= 0 &&
-              out_sz <= kSegMaxDataElems && ev.has_value(chosen)) {
-            const DataVec filled((size_t)out_sz, ev.value(chosen)[0]);
-            set_data(m.out(op, 0), filled.data());
-            return;
-          }
-          // Shape mismatch (e.g. scalar broadcast to vector): consume any
-          // scalar Overlay dependency rather than mis-mapping element indices.
-          consume_overlay(cv);
-          set_sym(m.out(op, 0).v, SymTag{});
-          return;
-        }
-        for (int k = 0; k < 3; ++k) read_whole(m.in(op, k));
-        set_sym(m.out(op, 0).v, SymTag{});
+      case OpKind::Select:
+        trace_select(op);
         return;
-      }
-      case OpKind::Extract: {
-        if (try_fold_pure(oi, op)) return;
-        const ValueId base = m.in(op, 0);
-        for (int k = 1; k < op.n_in; ++k) read_whole(m.in(op, k));
-        const SymTag bsv = lookup_sym(base);
-        if (bsv.kind == SymTag::LocalMask) {
-          const LocalMaskRef& lm = local_masks[(size_t)bsv.id];
-          int64_t flat = 0;
-          if (eval_flat_index(
-                  m, op, 1, op.n_in - 1, m.type(base),
-                  [&](ValueId v) { return lookup_data(v); }, &flat) &&
-              flat >= 0 && (size_t)flat < lm.is_nan.size()) {
-            if (lm.is_nan[(size_t)flat]) {
-              const double qnan = std::numeric_limits<double>::quiet_NaN();
-              set_data(m.out(op, 0), &qnan);
-              return;
-            }
-            if (lm.copied[(size_t)flat] && lm.copy_slot >= 0) {
-              const std::vector<uint8_t> zero_w(
-                  tracks[(size_t)lm.copy_slot].bits_size(), 0);
-              mark_rbw_elem(lm.copy_slot, flat, zero_w);
-            }
-          } else if (lm.copy_slot >= 0) {
-            const std::vector<uint8_t> zero_w(
-                tracks[(size_t)lm.copy_slot].bits_size(), 0);
-            for (size_t e = 0; e < lm.copied.size(); ++e)
-              if (lm.copied[e]) mark_rbw_elem(lm.copy_slot, (int64_t)e, zero_w);
-          }
-          set_sym(m.out(op, 0).v, SymTag{});
-          return;
-        }
-        if (bsv.kind == SymTag::Overlay) {
-          const OverlayRef& ov = overlays[(size_t)bsv.id];
-          int64_t flat = 0;
-          if (eval_flat_index(
-                  m, op, 1, op.n_in - 1, m.type(base),
-                  [&](ValueId v) { return lookup_data(v); }, &flat)) {
-            mark_rbw_elem(ov.slot, flat, ov.written);
-          } else {
-            mark_rbw_all(ov.slot, ov.written);
-          }
-        }
-        set_sym(m.out(op, 0).v, SymTag{});
+      case OpKind::Extract:
+        trace_extract(oi, op);
         return;
-      }
-      case OpKind::Gather: {
-        if (try_fold_pure(oi, op)) return;
-        const ValueId base = m.in(op, 0);
-        const ValueId idx = m.in(op, 1);
-        read_whole(idx);
-        const SymTag bsv = lookup_sym(base);
-        if (bsv.kind == SymTag::Overlay) {
-          const OverlayRef& ov = overlays[(size_t)bsv.id];
-          const double* iv = lookup_data(idx);
-          const int64_t iv_len = m.type(idx).size();
-          if (op.law & kGatherRun) {
-            const int64_t out_len = m.type(m.out(op, 0)).size();
-            int64_t start = 0;
-            if (iv && iv_len == 1 && as_int(iv[0], &start) && out_len >= 0 &&
-                start >= 0 && start + out_len <= tracks[(size_t)ov.slot].len &&
-                tracks[(size_t)ov.slot].elem_tracked) {
-              for (int64_t e = start; e < start + out_len; ++e)
-                mark_rbw_elem(ov.slot, e, ov.written);
-            } else {
-              mark_rbw_all(ov.slot, ov.written);
-            }
-          } else if (iv && tracks[(size_t)ov.slot].elem_tracked) {
-            for (int64_t j = 0; j < iv_len; ++j) {
-              int64_t at = 0;
-              if (as_int(iv[j], &at)) mark_rbw_elem(ov.slot, at, ov.written);
-            }
-          } else {
-            mark_rbw_all(ov.slot, ov.written);
-          }
-        }
-        set_sym(m.out(op, 0).v, SymTag{});
+      case OpKind::Gather:
+        trace_gather(oi, op);
         return;
-      }
-      case OpKind::Insert: {
-        if (try_fold_pure(oi, op)) return;
-        const ValueId base = m.in(op, 0);
-        const ValueId val = m.in(op, op.n_in - 1);
-        const int n_idx = op.n_in - 2;
-        for (int k = 1; k <= n_idx; ++k) read_whole(m.in(op, k));
-        read_whole(val);
-        const SymTag bsv = lookup_sym(base);
-        if (bsv.kind == SymTag::KnownData && ev.has_value(base) &&
-            is_all_nan(ev.value(base), m.type(base).size()) &&
-            (op.law & kInsertRun) == 0 &&
-            !(n_idx == 1 && m.type(m.in(op, 1)).rank >= 1)) {
-          const int64_t len = m.type(base).size();
-          if (len >= 1 && len <= kSegMaxElemTrack) {
-            int64_t flat = 0;
-            std::vector<uint8_t> nan_m((size_t)len, 1);
-            std::vector<uint8_t> copy_m((size_t)len, 0);
-            if (eval_flat_index(
-                    m, op, 1, n_idx, m.type(base),
-                    [&](ValueId v) { return lookup_data(v); }, &flat) &&
-                flat >= 0 && flat < len) {
-              nan_m[(size_t)flat] = 0;
-            } else {
-              std::fill(nan_m.begin(), nan_m.end(), 0);
-            }
-            const int mid =
-                new_local_mask(-1, std::move(nan_m), std::move(copy_m));
-            if (mid < 0) return;
-            set_sym(m.out(op, 0).v, {SymTag::LocalMask, mid});
-            return;
-          }
-        }
-        if (bsv.kind == SymTag::LocalMask) {
-          const LocalMaskRef prev = local_masks[(size_t)bsv.id];
-          if ((op.law & kInsertRun) == 0 &&
-              !(n_idx == 1 && m.type(m.in(op, 1)).rank >= 1)) {
-            int64_t flat = 0;
-            if (eval_flat_index(
-                    m, op, 1, n_idx, m.type(base),
-                    [&](ValueId v) { return lookup_data(v); }, &flat) &&
-                flat >= 0 && (size_t)flat < prev.is_nan.size()) {
-              std::vector<uint8_t> nan_m = prev.is_nan;
-              std::vector<uint8_t> copy_m = prev.copied;
-              const double* vd = lookup_data(val);
-              nan_m[(size_t)flat] =
-                  (vd && m.type(val).size() == 1 && std::isnan(vd[0])) ? 1 : 0;
-              copy_m[(size_t)flat] = 0;
-              const int mid = new_local_mask(prev.copy_slot, std::move(nan_m),
-                                             std::move(copy_m));
-              if (mid < 0) return;
-              set_sym(m.out(op, 0).v, {SymTag::LocalMask, mid});
-              return;
-            }
-          }
-          consume_overlay(bsv);
-          set_sym(m.out(op, 0).v, SymTag{});
-          return;
-        }
-        if (bsv.kind == SymTag::Overlay) {
-          const OverlayRef ov = overlays[(size_t)bsv.id];
-          if (is_scatter_sum[(size_t)ov.slot]) {
-            if (track_scatter_indices_) {
-              const double* iv = lookup_data(m.in(op, 1));
-              int64_t idx_val = -1;
-              if (!iv || m.type(m.in(op, 1)).size() != 1 ||
-                  !as_int(iv[0], &idx_val) || idx_val < 0 ||
-                  idx_val >= tracks[(size_t)ov.slot].len) {
-                fail("ScatterSum index is not provably in-bounds");
-                return;
-              }
-              if (scatter_has_last_idx_.size() != (size_t)K) {
-                scatter_has_last_idx_.assign((size_t)K, 0);
-                scatter_last_idx_.assign((size_t)K, -1);
-              }
-              const size_t sslot = (size_t)ov.slot;
-              if (scatter_has_last_idx_[sslot] &&
-                  idx_val <= scatter_last_idx_[sslot]) {
-                fail("ScatterSum indices must be strictly increasing");
-                return;
-              }
-              scatter_has_last_idx_[sslot] = 1;
-              scatter_last_idx_[sslot] = idx_val;
-            }
-            set_sym(m.out(op, 0).v, bsv);
-            return;
-          }
-          std::vector<uint8_t> nw = ov.written;
-          const SlotTrack& tr = tracks[(size_t)ov.slot];
-          if (!tr.elem_tracked) {
-            mark_write_all(ov.slot);
-          } else if (op.law & kInsertRun) {
-            const double* sv_start = lookup_data(m.in(op, 1));
-            int64_t start = 0;
-            const int64_t lv = m.type(val).size();
-            if (sv_start && m.type(m.in(op, 1)).size() == 1 &&
-                as_int(sv_start[0], &start) && start >= 0 &&
-                start + lv <= tr.len) {
-              for (int64_t e = start; e < start + lv; ++e) {
-                mark_write_elem(ov.slot, e);
-                nw[(size_t)e] = 1;
-              }
-            } else {
-              mark_write_all(ov.slot);
-            }
-          } else if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
-            const double* iv = lookup_data(m.in(op, 1));
-            const int64_t iv_len = m.type(m.in(op, 1)).size();
-            if (iv) {
-              for (int64_t j = 0; j < iv_len; ++j) {
-                int64_t at = 0;
-                if (as_int(iv[j], &at) && at >= 0 && at < tr.len) {
-                  mark_write_elem(ov.slot, at);
-                  nw[(size_t)at] = 1;
-                }
-              }
-            } else {
-              mark_write_all(ov.slot);
-            }
-          } else {
-            int64_t flat = 0;
-            if (eval_flat_index(
-                    m, op, 1, n_idx, m.type(base),
-                    [&](ValueId v) { return lookup_data(v); }, &flat)) {
-              mark_write_elem(ov.slot, flat);
-              if (flat >= 0 && flat < tr.len) nw[(size_t)flat] = 1;
-            } else {
-              mark_write_all(ov.slot);
-            }
-          }
-          const int oid = new_overlay(ov.slot, std::move(nw));
-          if (oid < 0) return;
-          set_sym(m.out(op, 0).v, {SymTag::Overlay, oid});
-          return;
-        }
-        set_sym(m.out(op, 0).v, SymTag{});
+      case OpKind::Insert:
+        trace_insert(oi, op);
         return;
-      }
-      case OpKind::If: {
-        const double* cond = lookup_data(m.in(op, 0));
-        if (cond) {
-          const int arm = (cond[0] != 0.0) ? 0 : 1;
-          const OpId yid = trace_region(op.region_id(arm));
-          if (!ok || !yid.valid()) return;
-          const Op yop = m.op(yid);
-          for (int k = 0; k < op.n_out; ++k) {
-            const ValueId ysrc = m.in(yop, k);
-            const SymTag yv = lookup_sym(ysrc);
-            if (yv.kind == SymTag::KnownData) {
-              if (ev.has_value(ysrc) && ev.has_value(m.out(op, k))) {
-                ev.set(m.out(op, k), ev.value(ysrc));
-                set_sym(m.out(op, k).v, yv);
-              } else {
-                set_sym(m.out(op, k).v, SymTag{});
-              }
-            } else {
-              set_sym(m.out(op, k).v, yv);
-            }
-          }
-          return;
-        }
-        // Minimal IEEE-754 element hole-fill guard for mcalc/state updates:
-        // `if (isnan(dst[idx]) [&& !isnan(src[sidx])]) dst[idx] = src[sidx];`
-        if (op.n_in == 1 && op.n_out == 1) {
-          const ValueId cv = m.in(op, 0);
-          if (approved_nan_bool_.valid() && cv == approved_nan_bool_) {
-            approved_nan_bool_ = ValueId{};
-            const OpId yid = trace_region(op.region_id(1));
-            if (!ok || !yid.valid()) return;
-            const Op yop = m.op(yid);
-            const ValueId ysrc = m.in(yop, 0);
-            const SymTag yv = lookup_sym(ysrc);
-            if (yv.kind == SymTag::KnownData && ev.has_value(ysrc))
-              set_data(m.out(op, 0), ev.value(ysrc));
-            else if (yv.kind == SymTag::KnownData)
-              set_sym(m.out(op, 0).v, SymTag{});
-            else
-              set_sym(m.out(op, 0).v, yv);
-            return;
-          }
-          ValueId raw_cv = cv;
-          for (int g = 0; g < 3 && raw_cv.valid() && raw_cv.v < def.size() &&
-                          def[raw_cv.v].valid();
-               ++g) {
-            const Op o = m.op(def[raw_cv.v]);
-            if (o.kind == OpKind::If && o.n_in == 1 && o.n_out == 1 &&
-                o.n_regions == 2) {
-              const double* cd = lookup_data(m.in(o, 0));
-              if (cd && cd[0] != 0.0) {
-                const auto& r0 = m.region(o, 0).ops;
-                if (!r0.empty() && m.op(r0.back()).kind == OpKind::Yield &&
-                    m.op(r0.back()).n_in == 1) {
-                  raw_cv = m.in(m.op(r0.back()), 0);
-                  continue;
-                }
-              }
-            }
-            if (o.kind == OpKind::Cast && o.n_in == 1) {
-              raw_cv = m.in(o, 0);
-              continue;
-            }
-            if (o.kind == OpKind::Cmp && (CmpOp)o.sub == CmpOp::Ne &&
-                o.n_in == 2) {
-              int64_t z = 1;
-              if (const_int_value(m, def, m.in(o, 1), &z) && z == 0) {
-                raw_cv = m.in(o, 0);
-                continue;
-              }
-              if (const_int_value(m, def, m.in(o, 0), &z) && z == 0) {
-                raw_cv = m.in(o, 1);
-                continue;
-              }
-            }
-            break;
-          }
-          const OpId cd = raw_cv.v < def.size() ? def[raw_cv.v] : OpId{};
-          if (cd.valid()) {
-            const Op cop = m.op(cd);
-            // Proven static hole-fill on a LocalMask element known to be NaN.
-            if (cop.kind == OpKind::Unary && (UnaryOp)cop.sub == UnaryOp::Not &&
-                cop.n_in == 1) {
-              const ValueId nc_v = m.in(cop, 0);
-              const OpId ncd = nc_v.v < def.size() ? def[nc_v.v] : OpId{};
-              if (ncd.valid() && m.op(ncd).kind == OpKind::Cmp &&
-                  (CmpOp)m.op(ncd).sub == CmpOp::Ne && m.op(ncd).n_in == 2 &&
-                  m.in(m.op(ncd), 0) == m.in(m.op(ncd), 1)) {
-                const OpId cext_id = find_extract_def(m.in(m.op(ncd), 0));
-                int src_slot = -1;
-                ValueId src_ext_val{};
-                if (cext_id.valid() &&
-                    match_direct_hole_fill_copy(op, ValueId{}, OpId{},
-                                                &src_slot, &src_ext_val)) {
-                  const Op ey = m.op(m.region(op, 1).ops[0]);
-                  const ValueId dst_arr = m.in(ey, 0);
-                  const SymTag dsv = lookup_sym(dst_arr);
-                  const OpId src_ext_id = find_extract_def(src_ext_val);
-                  if (dsv.kind == SymTag::LocalMask && src_ext_id.valid()) {
-                    const LocalMaskRef lm = local_masks[(size_t)dsv.id];
-                    const Op src_ext = m.op(src_ext_id);
-                    const Op cext = m.op(cext_id);
-                    const Op& then_r_ins = m.op(
-                        m.region(op, 0).ops[m.region(op, 0).ops.size() - 2]);
-                    int64_t flat = -1, sflat = -2, gflat = -3;
-                    const bool ok_idx =
-                        eval_flat_index(
-                            m, then_r_ins, 1, then_r_ins.n_in - 2,
-                            m.type(dst_arr),
-                            [&](ValueId v) { return lookup_data(v); }, &flat) &&
-                        eval_flat_index(
-                            m, src_ext, 1, src_ext.n_in - 1,
-                            m.type(m.in(src_ext, 0)),
-                            [&](ValueId v) { return lookup_data(v); },
-                            &sflat) &&
-                        eval_flat_index(
-                            m, cext, 1, cext.n_in - 1, m.type(m.in(cext, 0)),
-                            [&](ValueId v) { return lookup_data(v); },
-                            &gflat) &&
-                        m.in(cext, 0) == m.in(src_ext, 0) && flat == sflat &&
-                        gflat == sflat && flat >= 0 &&
-                        (size_t)flat < lm.is_nan.size() &&
-                        lm.is_nan[(size_t)flat] == 1 &&
-                        (lm.copy_slot == -1 || lm.copy_slot == src_slot);
-                    if (ok_idx) {
-                      const SymTag src_arr_sv = lookup_sym(m.in(src_ext, 0));
-                      bool src_elem_unmodified = false;
-                      if (src_arr_sv.kind == SymTag::Overlay) {
-                        const OverlayRef& ov = overlays[(size_t)src_arr_sv.id];
-                        mark_rbw_elem(src_slot, flat, ov.written);
-                        const SlotTrack& tr = tracks[(size_t)src_slot];
-                        const size_t widx = tr.elem_tracked ? (size_t)flat : 0;
-                        src_elem_unmodified =
-                            widx < ov.written.size() && !ov.written[widx];
-                      }
-                      if ((size_t)src_slot < nan_guard_slots.size())
-                        nan_guard_slots[(size_t)src_slot] = 1;
-                      std::vector<uint8_t> nan_m = lm.is_nan;
-                      std::vector<uint8_t> copy_m = lm.copied;
-                      nan_m[(size_t)flat] = 0;
-                      copy_m[(size_t)flat] = src_elem_unmodified ? 1 : 0;
-                      const int next_copy_slot =
-                          src_elem_unmodified ? src_slot : lm.copy_slot;
-                      const int mid = new_local_mask(
-                          next_copy_slot, std::move(nan_m), std::move(copy_m));
-                      if (mid < 0) return;
-                      set_sym(m.out(op, 0).v, {SymTag::LocalMask, mid});
-                      return;
-                    }
-                  }
-                }
-              }
-            }
-            if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Ne &&
-                cop.n_in == 2 && m.in(cop, 0) == m.in(cop, 1)) {
-              const OpId dst_ext_id = find_extract_def(m.in(cop, 0));
-              const ValueId dst_arr =
-                  dst_ext_id.valid() ? m.in(m.op(dst_ext_id), 0) : ValueId{};
-              int src_slot = -1;
-              ValueId cond_v{};
-              if (match_short_circuit_nan_hole_fill(op, dst_arr, dst_ext_id,
-                                                    &src_slot, &cond_v)) {
-                if ((size_t)src_slot < nan_guard_slots.size())
-                  nan_guard_slots[(size_t)src_slot] = 1;
-                spec_nan_guard_ifs.insert(oi.v);
-                spec_nan_guard_src_slot[oi.v] = src_slot;
-                approved_nan_bool_ = cond_v;
-                set_sym(m.out(op, 0).v, SymTag{});
-                return;
-              }
-              if (match_direct_hole_fill_copy(op, dst_arr, dst_ext_id,
-                                              &src_slot, nullptr)) {
-                if ((size_t)src_slot < nan_guard_slots.size())
-                  nan_guard_slots[(size_t)src_slot] = 1;
-                spec_nan_guard_ifs.insert(oi.v);
-                spec_nan_guard_src_slot[oi.v] = src_slot;
-                const OpId yid = trace_region(op.region_id(1));
-                if (!ok || !yid.valid()) return;
-                const Op yop = m.op(yid);
-                const ValueId ysrc = m.in(yop, 0);
-                const SymTag yv = lookup_sym(ysrc);
-                if (yv.kind == SymTag::KnownData && ev.has_value(ysrc))
-                  set_data(m.out(op, 0), ev.value(ysrc));
-                else if (yv.kind == SymTag::KnownData)
-                  set_sym(m.out(op, 0).v, SymTag{});
-                else
-                  set_sym(m.out(op, 0).v, yv);
-                return;
-              }
-            }
-          }
-        }
-        // Unknown condition: trace both arms conservatively with rollback.
-        read_whole(m.in(op, 0));
-        const size_t mark = cur_dirty.size();
-        const size_t ov_mark = overlays.size();
-        const size_t lm_mark = local_masks.size();
-        std::vector<uint8_t> entry_scat_has, then_scat_has;
-        std::vector<int64_t> entry_scat_last, then_scat_last;
-        if (track_scatter_indices_) {
-          entry_scat_has = scatter_has_last_idx_;
-          entry_scat_last = scatter_last_idx_;
-        }
-        std::vector<SymTag> then_y((size_t)op.n_out);
-        std::vector<DataVec> then_data((size_t)op.n_out);
-        {
-          const OpId y0 = trace_region(op.region_id(0));
-          if (!ok) return;
-          if (y0.valid()) {
-            const Op yop = m.op(y0);
-            for (int k = 0; k < op.n_out; ++k) {
-              const ValueId ysrc = m.in(yop, k);
-              then_y[(size_t)k] = lookup_sym(ysrc);
-              if (then_y[(size_t)k].kind == SymTag::KnownData) {
-                const int64_t sz = m.type(ysrc).size();
-                const double* p = ev.value(ysrc);
-                then_data[(size_t)k].assign(p, p + sz);
-              }
-            }
-          }
-        }
-        rollback_to(mark);
-        compact_symvals_to(ov_mark, lm_mark, {&then_y});
-        if (track_scatter_indices_) {
-          then_scat_has = scatter_has_last_idx_;
-          then_scat_last = scatter_last_idx_;
-          scatter_has_last_idx_ = entry_scat_has;
-          scatter_last_idx_ = entry_scat_last;
-        }
-        std::vector<SymTag> else_y((size_t)op.n_out);
-        std::vector<ValueId> else_src((size_t)op.n_out);
-        {
-          const OpId y1 = trace_region(op.region_id(1));
-          if (!ok) return;
-          if (y1.valid()) {
-            const Op yop = m.op(y1);
-            for (int k = 0; k < op.n_out; ++k) {
-              else_src[(size_t)k] = m.in(yop, k);
-              else_y[(size_t)k] = lookup_sym(else_src[(size_t)k]);
-            }
-          }
-        }
-        rollback_to(mark);
-        if (track_scatter_indices_) {
-          const size_t n =
-              std::max(then_scat_has.size(), scatter_has_last_idx_.size());
-          if (n > 0) {
-            if (scatter_has_last_idx_.size() < n) {
-              scatter_has_last_idx_.resize(n, 0);
-              scatter_last_idx_.resize(n, -1);
-            }
-            for (size_t s = 0; s < n; ++s) {
-              const bool h0 = s < then_scat_has.size() && then_scat_has[s];
-              const bool h1 = scatter_has_last_idx_[s] != 0;
-              if (h0 && h1) {
-                scatter_last_idx_[s] =
-                    std::max(then_scat_last[s], scatter_last_idx_[s]);
-              } else if (h0) {
-                scatter_has_last_idx_[s] = 1;
-                scatter_last_idx_[s] = then_scat_last[s];
-              }
-            }
-          }
-        }
-        std::vector<SymTag> merged((size_t)op.n_out);
-        for (int k = 0; k < op.n_out; ++k) {
-          const SymTag a = then_y[(size_t)k];
-          const SymTag b = else_y[(size_t)k];
-          if (a.kind == SymTag::KnownData && b.kind == SymTag::KnownData &&
-              ev.has_value(else_src[(size_t)k]) && ev.has_value(m.out(op, k)) &&
-              doubles_bits_equal(then_data[(size_t)k].data(),
-                                 ev.value(else_src[(size_t)k]),
-                                 then_data[(size_t)k].size())) {
-            ev.set(m.out(op, k), then_data[(size_t)k].data());
-            merged[(size_t)k] = a;
-          } else if (a.kind == SymTag::Overlay && b.kind == SymTag::Overlay &&
-                     overlays[(size_t)a.id].slot ==
-                         overlays[(size_t)b.id].slot) {
-            const int slot = overlays[(size_t)a.id].slot;
-            const auto& wa = overlays[(size_t)a.id].written;
-            const auto& wb = overlays[(size_t)b.id].written;
-            std::vector<uint8_t> inter(wa.size(), 0);
-            for (size_t e = 0; e < wa.size(); ++e)
-              inter[e] = (wa[e] && wb[e]) ? 1 : 0;
-            const int oid = new_overlay(slot, std::move(inter));
-            if (oid < 0) return;
-            merged[(size_t)k] = {SymTag::Overlay, oid};
-          } else if (a.kind == SymTag::LocalMask &&
-                     b.kind == SymTag::LocalMask &&
-                     local_masks[(size_t)a.id].is_nan.size() ==
-                         local_masks[(size_t)b.id].is_nan.size()) {
-            const auto& la = local_masks[(size_t)a.id];
-            const auto& lb = local_masks[(size_t)b.id];
-            const int cs =
-                (la.copy_slot == lb.copy_slot)
-                    ? la.copy_slot
-                    : (la.copy_slot == -1
-                           ? lb.copy_slot
-                           : (lb.copy_slot == -1 ? la.copy_slot : -1));
-            std::vector<uint8_t> nan_m(la.is_nan.size(), 0);
-            std::vector<uint8_t> copy_m(la.copied.size(), 0);
-            for (size_t e = 0; e < nan_m.size(); ++e) {
-              nan_m[e] = (la.is_nan[e] && lb.is_nan[e]) ? 1 : 0;
-              copy_m[e] = (cs >= 0 && la.copied[e] && lb.copied[e]) ? 1 : 0;
-            }
-            if (cs != la.copy_slot && la.copy_slot >= 0) consume_overlay(a);
-            if (cs != lb.copy_slot && lb.copy_slot >= 0) consume_overlay(b);
-            const int mid =
-                new_local_mask(cs, std::move(nan_m), std::move(copy_m));
-            if (mid < 0) return;
-            merged[(size_t)k] = {SymTag::LocalMask, mid};
-          } else {
-            consume_overlay(a);
-            consume_overlay(b);
-            merged[(size_t)k] = SymTag{};
-          }
-        }
-        compact_symvals_to(ov_mark, lm_mark, {&merged});
-        for (int k = 0; k < op.n_out; ++k)
-          set_sym(m.out(op, k).v, merged[(size_t)k]);
+      case OpKind::If:
+        trace_if(oi, op);
         return;
-      }
-      case OpKind::For: {
-        const double* lo_d = lookup_data(m.in(op, 0));
-        const double* hi_d = lookup_data(m.in(op, 1));
-        int64_t ilo = 0, ihi = 0;
-        const bool known_bounds = lo_d && hi_d && as_int(lo_d[0], &ilo) &&
-                                  as_int(hi_d[0], &ihi) && fits_int32(ilo) &&
-                                  fits_int32(ihi);
-        const Region& br = m.region(op, 0);
-        const int n_carry = op.n_out;
-        if (known_bounds && ihi >= ilo &&
-            (ihi - ilo + 1) <= kSegMaxInnerForTrips) {
-          std::vector<SymTag> carry((size_t)n_carry);
-          std::vector<DataVec> carry_data((size_t)n_carry);
-          for (int k = 0; k < n_carry; ++k) {
-            const ValueId iv_src = m.in(op, 2 + k);
-            carry[(size_t)k] = lookup_sym(iv_src);
-            if (carry[(size_t)k].kind == SymTag::KnownData) {
-              const double* p = ev.value(iv_src);
-              carry_data[(size_t)k].assign(p, p + m.type(iv_src).size());
-            }
-          }
-          const int64_t step = (op.law & kForReverse) ? -1 : 1;
-          const int64_t start = (op.law & kForReverse) ? ihi : ilo;
-          const int64_t stop = (op.law & kForReverse) ? ilo - 1 : ihi + 1;
-          const size_t fmark = cur_dirty.size();
-          const size_t ov_mark = overlays.size();
-          const size_t lm_mark = local_masks.size();
-          for (int64_t iv = start; iv != stop; iv += step) {
-            rollback_to(fmark);
-            compact_symvals_to(ov_mark, lm_mark, {&carry});
-            const double iv_d = (double)iv;
-            set_data(br.args[0], &iv_d);
-            for (int k = 0; k < n_carry; ++k) {
-              if (carry[(size_t)k].kind == SymTag::KnownData)
-                set_data(br.args[1 + (size_t)k], carry_data[(size_t)k].data());
-              else
-                set_sym(br.args[1 + (size_t)k].v, carry[(size_t)k]);
-            }
-            const OpId yid = trace_region(op.region_id(0));
-            if (!ok) return;
-            if (yid.valid()) {
-              const Op yop = m.op(yid);
-              for (int k = 0; k < n_carry; ++k) {
-                const ValueId ysrc = m.in(yop, k);
-                carry[(size_t)k] = lookup_sym(ysrc);
-                if (carry[(size_t)k].kind == SymTag::KnownData) {
-                  const double* p = ev.value(ysrc);
-                  carry_data[(size_t)k].assign(p, p + m.type(ysrc).size());
-                }
-              }
-            }
-          }
-          rollback_to(fmark);
-          compact_symvals_to(ov_mark, lm_mark, {&carry});
-          for (int k = 0; k < n_carry; ++k) {
-            if (carry[(size_t)k].kind == SymTag::KnownData)
-              set_data(m.out(op, k), carry_data[(size_t)k].data());
-            else
-              set_sym(m.out(op, k).v, carry[(size_t)k]);
-          }
-          return;
-        }
-        // Unknown or large-trip inner For: drop KnownData, keep Overlays.
-        for (int k = 0; k < op.n_in; ++k) read_whole(m.in(op, k));
-        const size_t fmark = cur_dirty.size();
-        const size_t ov_mark = overlays.size();
-        const size_t lm_mark = local_masks.size();
-        set_sym(br.args[0].v, SymTag{});
-        for (int k = 0; k < n_carry; ++k) {
-          const SymTag st = lookup_sym(m.in(op, 2 + k));
-          if (st.kind == SymTag::Overlay) {
-            const int slot = overlays[(size_t)st.id].slot;
-            const int oid = new_overlay(
-                slot,
-                std::vector<uint8_t>(tracks[(size_t)slot].bits_size(), 0));
-            if (oid < 0) return;
-            set_sym(br.args[1 + (size_t)k].v, {SymTag::Overlay, oid});
-          } else {
-            set_sym(br.args[1 + (size_t)k].v, SymTag{});
-          }
-        }
-        trace_region(op.region_id(0));
-        rollback_to(fmark);
-        compact_symvals_to(ov_mark, lm_mark, {});
-        if (!ok) return;
-        for (int k = 0; k < n_carry; ++k) set_sym(m.out(op, k).v, SymTag{});
+      case OpKind::For:
+        trace_for(op);
         return;
-      }
-      case OpKind::While: {
-        const Region& cond_r = m.region(op, 0);
-        const Region& body_r = m.region(op, 1);
-        const int n_carry = op.n_out;
-        std::vector<SymTag> carry((size_t)n_carry);
-        std::vector<DataVec> carry_data((size_t)n_carry);
-        for (int k = 0; k < n_carry; ++k) {
-          const ValueId src = m.in(op, k);
-          carry[(size_t)k] = lookup_sym(src);
-          if (carry[(size_t)k].kind == SymTag::KnownData) {
-            const double* p = ev.value(src);
-            carry_data[(size_t)k].assign(p, p + m.type(src).size());
-          }
-        }
-        const size_t wmark = cur_dirty.size();
-        const size_t ov_mark = overlays.size();
-        const size_t lm_mark = local_masks.size();
-        int64_t trips = 0;
-        for (;;) {
-          rollback_to(wmark);
-          compact_symvals_to(ov_mark, lm_mark, {&carry});
-          for (int k = 0; k < n_carry; ++k) {
-            if (carry[(size_t)k].kind == SymTag::KnownData)
-              set_data(cond_r.args[(size_t)k], carry_data[(size_t)k].data());
-            else
-              set_sym(cond_r.args[(size_t)k].v, carry[(size_t)k]);
-          }
-          const OpId cy = trace_region(op.region_id(0));
-          if (!ok || !cy.valid()) {
-            fail("While condition failed to trace");
-            return;
-          }
-          const Op cy_op = m.op(cy);
-          if (cy_op.n_in != 1 + n_carry) {
-            fail("malformed While condition Yield");
-            return;
-          }
-          const double* cond = lookup_data(m.in(cy_op, 0));
-          if (!cond) {
-            fail("While condition is not data-known");
-            return;
-          }
-          const bool go = cond[0] != 0.0;
-          for (int k = 0; k < n_carry; ++k) {
-            const ValueId ysrc = m.in(cy_op, 1 + k);
-            carry[(size_t)k] = lookup_sym(ysrc);
-            if (carry[(size_t)k].kind == SymTag::KnownData) {
-              const double* p = ev.value(ysrc);
-              carry_data[(size_t)k].assign(p, p + m.type(ysrc).size());
-            }
-          }
-          if (!go) break;
-          if (++trips > kSegMaxWhileTrips) {
-            fail("While exceeded staging trip cap");
-            return;
-          }
-          rollback_to(wmark);
-          compact_symvals_to(ov_mark, lm_mark, {&carry});
-          for (int k = 0; k < n_carry; ++k) {
-            if (carry[(size_t)k].kind == SymTag::KnownData)
-              set_data(body_r.args[(size_t)k], carry_data[(size_t)k].data());
-            else
-              set_sym(body_r.args[(size_t)k].v, carry[(size_t)k]);
-          }
-          const OpId by = trace_region(op.region_id(1));
-          if (!ok || !by.valid()) {
-            fail("While body failed to trace");
-            return;
-          }
-          const Op yop = m.op(by);
-          for (int k = 0; k < n_carry; ++k) {
-            const ValueId ysrc = m.in(yop, k);
-            carry[(size_t)k] = lookup_sym(ysrc);
-            if (carry[(size_t)k].kind == SymTag::KnownData) {
-              const double* p = ev.value(ysrc);
-              carry_data[(size_t)k].assign(p, p + m.type(ysrc).size());
-            }
-          }
-        }
-        rollback_to(wmark);
-        compact_symvals_to(ov_mark, lm_mark, {&carry});
-        for (int k = 0; k < n_carry; ++k) {
-          if (carry[(size_t)k].kind == SymTag::KnownData)
-            set_data(m.out(op, k), carry_data[(size_t)k].data());
-          else
-            set_sym(m.out(op, k).v, carry[(size_t)k]);
-        }
+      case OpKind::While:
+        trace_while(op);
         return;
-      }
       case OpKind::Count_:
         fail("invalid op kind");
         return;

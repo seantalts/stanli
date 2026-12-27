@@ -83,6 +83,20 @@ inline void throw_max_drops(const char* fn, int n_drops) {
       "). Your model may be either severely ill-conditioned or misspecified.");
 }
 
+struct QBufs {
+  double* a;
+  double* b;
+  Eigen::Index na;
+  Eigen::Index nb;
+};
+
+struct QConstBufs {
+  const double* a;
+  const double* b;
+  Eigen::Index na;
+  Eigen::Index nb;
+};
+
 class NormalMeanfield {
  public:
   explicit NormalMeanfield(size_t dim)
@@ -227,6 +241,13 @@ class NormalMeanfield {
     omega_grad.array() += 1.0;
     elbo_grad.set_mu(mu_grad);
     elbo_grad.set_omega(omega_grad);
+  }
+
+  QBufs mutable_buffers() {
+    return {mu_.data(), omega_.data(), mu_.size(), omega_.size()};
+  }
+  QConstBufs const_buffers() const {
+    return {mu_.data(), omega_.data(), mu_.size(), omega_.size()};
   }
 
  private:
@@ -400,6 +421,13 @@ class NormalFullrank {
     elbo_grad.set_L_chol(L_grad);
   }
 
+  QBufs mutable_buffers() {
+    return {mu_.data(), L_chol_.data(), mu_.size(), L_chol_.size()};
+  }
+  QConstBufs const_buffers() const {
+    return {mu_.data(), L_chol_.data(), mu_.size(), L_chol_.size()};
+  }
+
  private:
   void validate_mean(const char* fn, const Eigen::VectorXd& mu) {
     check_not_nan(fn, "Mean vector", mu);
@@ -429,18 +457,88 @@ inline NormalFullrank operator*(double s, NormalFullrank rhs) {
   return rhs *= s;
 }
 
+// Non-templated ADVI driver operating through plain function pointers so
+// NormalMeanfield and NormalFullrank share one compiled copy of calc_ELBO,
+// adapt_eta, stochastic_gradient_ascent, and run.
+struct QOps {
+  int (*dimension)(const void* q);
+  double (*entropy)(const void* q);
+  const Eigen::VectorXd& (*mean)(const void* q);
+  void (*sample)(const void* q, stan::rng_t& rng, Eigen::VectorXd& eta);
+  void (*sample_log_g)(const void* q, stan::rng_t& rng, Eigen::VectorXd& eta,
+                       double& log_g);
+  void (*calc_grad)(const void* q, void* elbo_grad, detail::ServiceModel& m,
+                    const Eigen::VectorXd& cont_params, int n_mc,
+                    stan::rng_t& rng, stan::callbacks::logger& logger);
+  void* (*make_zero)(size_t dim);
+  void* (*make_from_cont)(const Eigen::VectorXd& cont);
+  void (*destroy)(void* q);
+  void (*reset_from_cont)(void* q, const Eigen::VectorXd& cont);
+  void (*set_to_zero)(void* q);
+  QBufs (*mutable_buffers)(void* q);
+  QConstBufs (*const_buffers)(const void* q);
+};
+
 template <class Q>
-class Advi {
+struct QOpsFor {
+  static int dimension(const void* q) {
+    return static_cast<const Q*>(q)->dimension();
+  }
+  static double entropy(const void* q) {
+    return static_cast<const Q*>(q)->entropy();
+  }
+  static const Eigen::VectorXd& mean(const void* q) {
+    return static_cast<const Q*>(q)->mean();
+  }
+  static void sample(const void* q, stan::rng_t& rng, Eigen::VectorXd& eta) {
+    static_cast<const Q*>(q)->sample(rng, eta);
+  }
+  static void sample_log_g(const void* q, stan::rng_t& rng,
+                           Eigen::VectorXd& eta, double& log_g) {
+    static_cast<const Q*>(q)->sample_log_g(rng, eta, log_g);
+  }
+  static void calc_grad(const void* q, void* elbo_grad, detail::ServiceModel& m,
+                        const Eigen::VectorXd& cont_params, int n_mc,
+                        stan::rng_t& rng, stan::callbacks::logger& logger) {
+    static_cast<const Q*>(q)->calc_grad(*static_cast<Q*>(elbo_grad), m,
+                                        cont_params, n_mc, rng, logger);
+  }
+  static void* make_zero(size_t dim) { return new Q(dim); }
+  static void* make_from_cont(const Eigen::VectorXd& cont) {
+    return new Q(cont);
+  }
+  static void destroy(void* q) { delete static_cast<Q*>(q); }
+  static void reset_from_cont(void* q, const Eigen::VectorXd& cont) {
+    *static_cast<Q*>(q) = Q(cont);
+  }
+  static void set_to_zero(void* q) { static_cast<Q*>(q)->set_to_zero(); }
+  static QBufs mutable_buffers(void* q) {
+    return static_cast<Q*>(q)->mutable_buffers();
+  }
+  static QConstBufs const_buffers(const void* q) {
+    return static_cast<const Q*>(q)->const_buffers();
+  }
+  static constexpr QOps table = {
+      &dimension,     &entropy,         &mean,        &sample,
+      &sample_log_g,  &calc_grad,       &make_zero,   &make_from_cont,
+      &destroy,       &reset_from_cont, &set_to_zero, &mutable_buffers,
+      &const_buffers,
+  };
+};
+
+class AdviRunner {
  public:
-  Advi(detail::ServiceModel& m, Eigen::VectorXd& cont_params, stan::rng_t& rng,
-       int n_mc_grad, int n_mc_elbo, int eval_elbo, int n_output)
+  AdviRunner(detail::ServiceModel& m, Eigen::VectorXd& cont_params,
+             stan::rng_t& rng, int n_mc_grad, int n_mc_elbo, int eval_elbo,
+             int n_output, const QOps& ops)
       : model_(m),
         cont_params_(cont_params),
         rng_(rng),
         n_mc_grad_(n_mc_grad),
         n_mc_elbo_(n_mc_elbo),
         eval_elbo_(eval_elbo),
-        n_output_(n_output) {
+        n_output_(n_output),
+        ops_(ops) {
     check_positive("advi", "Number of Monte Carlo samples for gradients",
                    n_mc_grad_);
     check_positive("advi", "Number of Monte Carlo samples for ELBO",
@@ -450,13 +548,13 @@ class Advi {
     check_positive("advi", "Number of posterior samples for output", n_output_);
   }
 
-  double calc_ELBO(const Q& q, stan::callbacks::logger&) const {
+  double calc_ELBO(const void* q, stan::callbacks::logger&) const {
     static const char* fn = "advi::calc_ELBO";
     double elbo = 0.0;
-    Eigen::VectorXd zeta(q.dimension());
+    Eigen::VectorXd zeta(ops_.dimension(q));
     int n_dropped = 0;
     for (int i = 0; i < n_mc_elbo_;) {
-      q.sample(rng_, zeta);
+      ops_.sample(q, rng_, zeta);
       try {
         const double lp = model_.log_prob_value(zeta);
         check_finite_scalar(fn, "log_prob", lp);
@@ -468,11 +566,11 @@ class Advi {
       }
     }
     elbo /= n_mc_elbo_;
-    elbo += q.entropy();
+    elbo += ops_.entropy(q);
     return elbo;
   }
 
-  double adapt_eta(Q& q, int adapt_iters,
+  double adapt_eta(void* q, int adapt_iters,
                    stan::callbacks::logger& logger) const {
     static const char* fn = "advi::adapt_eta";
     check_positive(fn, "Number of adaptation iterations", adapt_iters);
@@ -493,8 +591,8 @@ class Advi {
           "misspecified.");
     }
 
-    Q elbo_grad(model_.num_params_r());
-    Q history_grad_sq(model_.num_params_r());
+    ScopedQ elbo_grad(ops_, ops_.make_zero(model_.num_params_r()));
+    ScopedQ history_grad_sq(ops_, ops_.make_zero(model_.num_params_r()));
     const double tau = 1.0, pre = 0.9, post = 0.1;
     double eta_best = 0.0;
     bool keep_tuning = true;
@@ -506,17 +604,13 @@ class Advi {
                                           adapt_iters * n_seq, adapt_iters,
                                           true, "", "", logger);
         try {
-          q.calc_grad(elbo_grad, model_, cont_params_, n_mc_grad_, rng_,
-                      logger);
+          ops_.calc_grad(q, elbo_grad.p, model_, cont_params_, n_mc_grad_, rng_,
+                         logger);
         } catch (const std::domain_error&) {
-          elbo_grad.set_to_zero();
+          ops_.set_to_zero(elbo_grad.p);
         }
-        if (it == 1)
-          history_grad_sq += elbo_grad.square();
-        else
-          history_grad_sq = pre * history_grad_sq + post * elbo_grad.square();
-        const double eta_scaled = eta / std::sqrt(static_cast<double>(it));
-        q += eta_scaled * elbo_grad / (tau + history_grad_sq.sqrt());
+        adagrad_step(q, elbo_grad.p, history_grad_sq.p, it, eta, tau, pre,
+                     post);
       }
       try {
         elbo = calc_ELBO(q, logger);
@@ -546,15 +640,15 @@ class Advi {
               "advi::adapt_eta: All proposed step-sizes failed. Your model "
               "may be either severely ill-conditioned or misspecified.");
         }
-        history_grad_sq.set_to_zero();
+        ops_.set_to_zero(history_grad_sq.p);
       }
       ++idx;
-      q = Q(cont_params_);
+      ops_.reset_from_cont(q, cont_params_);
     }
     return eta_best;
   }
 
-  void stochastic_gradient_ascent(Q& q, double eta, double tol_rel_obj,
+  void stochastic_gradient_ascent(void* q, double eta, double tol_rel_obj,
                                   int max_iters,
                                   stan::callbacks::logger& logger) const {
     static const char* fn = "advi::stochastic_gradient_ascent";
@@ -562,8 +656,8 @@ class Advi {
     check_positive(fn, "Relative objective function tolerance", tol_rel_obj);
     check_positive(fn, "Maximum iterations", max_iters);
 
-    Q elbo_grad(model_.num_params_r());
-    Q history_grad_sq(model_.num_params_r());
+    ScopedQ elbo_grad(ops_, ops_.make_zero(model_.num_params_r()));
+    ScopedQ history_grad_sq(ops_, ops_.make_zero(model_.num_params_r()));
     const double tau = 1.0, pre = 0.9, post = 0.1;
 
     double elbo = 0.0;
@@ -579,13 +673,9 @@ class Advi {
 
     bool keep_going = true;
     for (int it = 1; keep_going; ++it) {
-      q.calc_grad(elbo_grad, model_, cont_params_, n_mc_grad_, rng_, logger);
-      if (it == 1)
-        history_grad_sq += elbo_grad.square();
-      else
-        history_grad_sq = pre * history_grad_sq + post * elbo_grad.square();
-      const double eta_scaled = eta / std::sqrt(static_cast<double>(it));
-      q += eta_scaled * elbo_grad / (tau + history_grad_sq.sqrt());
+      ops_.calc_grad(q, elbo_grad.p, model_, cont_params_, n_mc_grad_, rng_,
+                     logger);
+      adagrad_step(q, elbo_grad.p, history_grad_sq.p, it, eta, tau, pre, post);
 
       if (it % eval_elbo_ == 0) {
         elbo_prev = elbo;
@@ -639,15 +729,15 @@ class Advi {
   int run(double eta, bool adapt_engaged, int adapt_iters, double tol_rel_obj,
           int max_iters, stan::callbacks::logger& logger,
           detail::RowCollector& rows) const {
-    Q q(cont_params_);
-    if (adapt_engaged) eta = adapt_eta(q, adapt_iters, logger);
-    stochastic_gradient_ascent(q, eta, tol_rel_obj, max_iters, logger);
+    ScopedQ q(ops_, ops_.make_from_cont(cont_params_));
+    if (adapt_engaged) eta = adapt_eta(q.p, adapt_iters, logger);
+    stochastic_gradient_ascent(q.p, eta, tol_rel_obj, max_iters, logger);
 
     const size_t ncols = model_.n_columns();
     rows.set_columns(ncols);
     std::vector<double> values(ncols, 0.0);
 
-    cont_params_ = q.mean();
+    cont_params_ = ops_.mean(q.p);
     model_.write_row(rng_, cont_params_.data(), values.data(), true);
     const double zero_lead[3] = {0.0, 0.0, 0.0};
     rows.push(zero_lead, values.data(), ncols);
@@ -659,7 +749,7 @@ class Advi {
     logger.info(ss);
     for (int n = 0; n < n_output_; ++n) {
       double log_g = 0.0;
-      q.sample_log_g(rng_, cont_params_, log_g);
+      ops_.sample_log_g(q.p, rng_, cont_params_, log_g);
       model_.write_row(rng_, cont_params_.data(), values.data(), true);
       const double log_p = model_.log_prob_value(cont_params_);
       const double lead[3] = {0.0, log_p, log_g};
@@ -670,6 +760,47 @@ class Advi {
   }
 
  private:
+  struct ScopedQ {
+    const QOps& ops;
+    void* p;
+    ScopedQ(const QOps& o, void* ptr) : ops(o), p(ptr) {}
+    ~ScopedQ() { ops.destroy(p); }
+    ScopedQ(const ScopedQ&) = delete;
+    ScopedQ& operator=(const ScopedQ&) = delete;
+  };
+  void adagrad_step(void* q, const void* elbo_grad, void* history_grad_sq,
+                    int it, double eta, double tau, double pre,
+                    double post) const {
+    const QBufs qb = ops_.mutable_buffers(q);
+    const QConstBufs gb = ops_.const_buffers(elbo_grad);
+    const QBufs hb = ops_.mutable_buffers(history_grad_sq);
+    check_size_match("advi::adagrad_step", qb.na, gb.na);
+    check_size_match("advi::adagrad_step", qb.na, hb.na);
+    check_size_match("advi::adagrad_step", qb.nb, gb.nb);
+    check_size_match("advi::adagrad_step", qb.nb, hb.nb);
+    const double eta_scaled = eta / std::sqrt(static_cast<double>(it));
+    adagrad_update_buf(qb.a, gb.a, hb.a, qb.na, it, eta_scaled, tau, pre, post);
+    adagrad_update_buf(qb.b, gb.b, hb.b, qb.nb, it, eta_scaled, tau, pre, post);
+  }
+  static void adagrad_update_buf(double* q, const double* g, double* h,
+                                 Eigen::Index n, int it, double eta_scaled,
+                                 double tau, double pre, double post) {
+    if (it == 1) {
+      for (Eigen::Index i = 0; i < n; ++i) {
+        const double gi = g[i];
+        const double hi = h[i] + gi * gi;
+        h[i] = hi;
+        q[i] += (eta_scaled * gi) / (tau + std::sqrt(hi));
+      }
+    } else {
+      for (Eigen::Index i = 0; i < n; ++i) {
+        const double gi = g[i];
+        const double hi = pre * h[i] + post * (gi * gi);
+        h[i] = hi;
+        q[i] += (eta_scaled * gi) / (tau + std::sqrt(hi));
+      }
+    }
+  }
   static double circ_buff_median(const boost::circular_buffer<double>& cb) {
     std::vector<double> v(cb.begin(), cb.end());
     size_t n = v.size() / 2;
@@ -687,6 +818,38 @@ class Advi {
   int n_mc_elbo_;
   int eval_elbo_;
   int n_output_;
+  const QOps& ops_;
+};
+
+template <class Q>
+class Advi {
+ public:
+  Advi(detail::ServiceModel& m, Eigen::VectorXd& cont_params, stan::rng_t& rng,
+       int n_mc_grad, int n_mc_elbo, int eval_elbo, int n_output)
+      : runner_(m, cont_params, rng, n_mc_grad, n_mc_elbo, eval_elbo, n_output,
+                QOpsFor<Q>::table) {}
+
+  double calc_ELBO(const Q& q, stan::callbacks::logger& logger) const {
+    return runner_.calc_ELBO(&q, logger);
+  }
+  double adapt_eta(Q& q, int adapt_iters,
+                   stan::callbacks::logger& logger) const {
+    return runner_.adapt_eta(&q, adapt_iters, logger);
+  }
+  void stochastic_gradient_ascent(Q& q, double eta, double tol_rel_obj,
+                                  int max_iters,
+                                  stan::callbacks::logger& logger) const {
+    runner_.stochastic_gradient_ascent(&q, eta, tol_rel_obj, max_iters, logger);
+  }
+  int run(double eta, bool adapt_engaged, int adapt_iters, double tol_rel_obj,
+          int max_iters, stan::callbacks::logger& logger,
+          detail::RowCollector& rows) const {
+    return runner_.run(eta, adapt_engaged, adapt_iters, tol_rel_obj, max_iters,
+                       logger, rows);
+  }
+
+ private:
+  AdviRunner runner_;
 };
 
 }  // namespace pure_advi

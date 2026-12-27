@@ -529,9 +529,29 @@ void unary_loop(const double* __restrict x, double* __restrict y, int64_t n,
                 uint32_t aux) {
   for (int64_t l = 0; l < n; ++l) y[l] = unary_value_of<U>(aux, x[l]);
 }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+double lbeta_negative_fallback(double a, double b) {
+  return stan::math::lbeta(a, b);
+}
+
 template <BinaryOp O>
 void binary_loop(const double* __restrict a, const double* __restrict b,
                  double* __restrict y, int64_t n) {
+  if constexpr (O == BinaryOp::Lbeta) {
+    // Route non-negative lanes through the shared out-of-line block kernel
+    // instead of inlining lgamma_scalar and stan::math::lbeta into this loop;
+    // keep per-lane order so the first negative input throws.
+    for (int64_t l = 0; l < n; ++l) {
+      if (a[l] < 0.0 || b[l] < 0.0) {
+        y[l] = lbeta_negative_fallback(a[l], b[l]);
+      } else {
+        stanli::block_math::block_lbeta(a + l, b + l, y + l, 1);
+      }
+    }
+    return;
+  }
   for (int64_t l = 0; l < n; ++l) y[l] = binary_value_of<O>(a[l], b[l]);
 }
 template <UnaryOp U>
