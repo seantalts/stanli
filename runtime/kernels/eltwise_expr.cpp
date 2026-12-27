@@ -21,7 +21,6 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
-#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -619,11 +618,12 @@ __attribute__((noinline))
 #elif defined(_MSC_VER)
 __declspec(noinline)
 #endif
-void sort_indexed_doubles(std::pair<double, int>* items, size_t n,
-                          bool ascending) {
+void sort_indices_by_value(int* idx, size_t n, const double* x,
+                           bool ascending) {
   if (n <= 1) return;
-  std::sort(items, items + n);
-  if (!ascending) std::reverse(items, items + n);
+  std::sort(idx, idx + n, [x, ascending](int i, int j) {
+    return ascending ? x[i] < x[j] : x[i] > x[j];
+  });
 }
 
 void sort_fwd_impl(KernelCtx& ctx, bool ascending) {
@@ -633,18 +633,18 @@ void sort_fwd_impl(KernelCtx& ctx, bool ascending) {
       "sort_asc", "container argument",
       Eigen::Map<const Eigen::Matrix<double, -1, 1>>(x, n));
   double* order = ctx.scratch;
-  std::pair<double, int> stack[64];
-  std::vector<std::pair<double, int>> heap;
-  std::pair<double, int>* items = stack;
+  int stack[64];
+  std::vector<int> heap;
+  int* idx = stack;
   if (n > 64) {
     heap.resize(static_cast<size_t>(n));
-    items = heap.data();
+    idx = heap.data();
   }
-  for (int64_t k = 0; k < n; ++k) items[k] = {x[k], static_cast<int>(k)};
-  sort_indexed_doubles(items, static_cast<size_t>(n), ascending);
+  for (int64_t k = 0; k < n; ++k) idx[k] = static_cast<int>(k);
+  sort_indices_by_value(idx, static_cast<size_t>(n), x, ascending);
   for (int64_t k = 0; k < n; ++k) {
-    order[k] = static_cast<double>(items[k].second);
-    ctx.out.data[k] = items[k].first;
+    order[k] = static_cast<double>(idx[k]);
+    ctx.out.data[k] = x[idx[k]];
   }
 }
 void sort_asc_fwd(KernelCtx& ctx) { sort_fwd_impl(ctx, true); }
@@ -690,13 +690,11 @@ std::vector<int> evaluate_ordering(BuiltinOrdering kind,
     }
     case BuiltinOrdering::IndicesAsc:
     case BuiltinOrdering::IndicesDesc: {
-      std::vector<std::pair<double, int>> items(values.size());
-      for (size_t i = 0; i < values.size(); ++i)
-        items[i] = {values[i], static_cast<int>(i + 1)};
-      sort_indexed_doubles(items.data(), items.size(),
-                           kind == BuiltinOrdering::IndicesAsc);
       std::vector<int> idxs(values.size());
-      for (size_t i = 0; i < values.size(); ++i) idxs[i] = items[i].second;
+      for (size_t i = 0; i < values.size(); ++i) idxs[i] = static_cast<int>(i);
+      sort_indices_by_value(idxs.data(), idxs.size(), values.data(),
+                            kind == BuiltinOrdering::IndicesAsc);
+      for (int& idx : idxs) ++idx;
       return idxs;
     }
     case BuiltinOrdering::Rank: {
