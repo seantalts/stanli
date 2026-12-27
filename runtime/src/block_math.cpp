@@ -1409,8 +1409,7 @@ STANLI_BLOCK_NOINLINE void block_log_mix(const double* th, const double* l1,
       const double mn = ag ? b : a;
       const double pi = ag ? ti : 1.0 - ti;
       const double d = mn - mx;
-      const bool ok = (ti >= 1e-4) & (ti <= 1.0 - 1e-4) & (mx > -kInf) &
-                      (mx < kInf) & (mn > -kInf) & (d >= -700.0);
+      const bool ok = log_mix_interior_ok(ti, mx, mn, d);
       special |= ok ? 0 : 1;
       hi[i] = mx;
       p[i] = ok ? pi : 0.5;
@@ -1420,7 +1419,7 @@ STANLI_BLOCK_NOINLINE void block_log_mix(const double* th, const double* l1,
     for (int i = 0; i < m; ++i) {
       const double pi = p[i];
       const double arg = pi + (1.0 - pi) * e[i];
-      const bool arg_ok = (arg >= kMinNorm) & (arg <= 0.99);
+      const bool arg_ok = (arg >= kMinNorm) & (arg <= kLogMixHighArg);
       special |= arg_ok ? 0 : 1;
       out[off + i] = hi[i] + log_normal(arg_ok ? arg : 1.0);
     }
@@ -1434,18 +1433,16 @@ STANLI_BLOCK_NOINLINE void block_log_mix(const double* th, const double* l1,
         const double mn = ag ? b : a;
         const double pi = ag ? ti : 1.0 - ti;
         const double d = mn - mx;
-        const bool ok = (ti >= 1e-4) && (ti <= 1.0 - 1e-4) && (mx > -kInf) &&
-                        (mx < kInf) && (mn > -kInf) && (d >= -700.0);
-        const double arg = ok ? (pi + (1.0 - pi) * exp_normal(d)) : 0.0;
-        if (!(ok && arg >= kMinNorm && arg <= 0.99)) {
+        const bool ok = log_mix_interior_ok(ti, mx, mn, d);
+        const double e_d = ok ? exp_normal(d) : 0.0;
+        const double arg = ok ? (pi + (1.0 - pi) * e_d) : 0.0;
+        if (!(ok && arg >= kMinNorm && arg <= kLogMixHighArg)) {
           if (std::isnan(ti) || std::isnan(a) || std::isnan(b) || ti < 0.0 ||
               ti > 1.0)
             out[off + i] = std::numeric_limits<double>::quiet_NaN();
-          else if (ok && arg > 0.99 && arg <= 1.0) {
+          else if (ok && arg > kLogMixHighArg && arg <= 1.0) {
             const double qi = ag ? (1.0 - ti) : ti;
-            const double em1 =
-                d > -0.01 ? expm1_scalar(d) : (exp_normal(d) - 1.0);
-            out[off + i] = mx + log1p_scalar(qi * em1);
+            out[off + i] = log_mix_high_arg_scalar(mx, qi, d, e_d);
           } else
             out[off + i] = stan::math::log_mix(ti, a, b);
         }

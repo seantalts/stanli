@@ -71,23 +71,18 @@ inline void binary_pb_eval(BinaryOp bop, uint8_t law, double a, double b,
 }
 
 inline double log_mix_fast_scalar(double ti, double a, double b) {
-  constexpr double kInf = std::numeric_limits<double>::infinity();
-  if (ti >= 1e-4 && ti <= 1.0 - 1e-4) {
-    const bool ag = a > b;
-    const double mx = ag ? a : b;
-    const double mn = ag ? b : a;
-    if (mx > -kInf && mx < kInf && mn > -kInf) {
-      const double d = mn - mx;
-      if (d >= -700.0) {
-        const double p = ag ? ti : 1.0 - ti;
-        const double q = ag ? 1.0 - ti : ti;
-        const double e = std::exp(d);
-        const double arg = p + q * e;
-        if (arg > 0.99)
-          return mx + std::log1p(q * (d > -0.01 ? std::expm1(d) : (e - 1.0)));
-        return mx + std::log(arg);
-      }
-    }
+  const bool ag = a > b;
+  const double mx = ag ? a : b;
+  const double mn = ag ? b : a;
+  const double d = mn - mx;
+  if (stanli::block_math::log_mix_interior_ok(ti, mx, mn, d)) {
+    const double p = ag ? ti : 1.0 - ti;
+    const double q = ag ? 1.0 - ti : ti;
+    const double e = std::exp(d);
+    const double arg = p + q * e;
+    if (arg > stanli::block_math::kLogMixHighArg)
+      return stanli::block_math::log_mix_high_arg_scalar(mx, q, d, e);
+    return mx + std::log(arg);
   }
   return special_value(STANLI_JIT_SPECIAL_LOG_MIX, ti, a, b);
 }

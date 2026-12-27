@@ -9,7 +9,9 @@
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
 
+#include <cmath>
 #include <cstdint>
+#include <limits>
 
 // Select branch-free polynomials (block_math_prim.hpp) on WASM SIMD128 and
 // baseline x86-64 SSE2, or Eigen's packet functions on NEON and AVX2 builds.
@@ -63,6 +65,29 @@ void block_log_diff_exp(const double* a, const double* b, double* out,
                         int nb) noexcept;
 void block_multiply_log(const double* a, const double* b, double* out,
                         int nb) noexcept;
+// Shared interior thresholds and high-arg log1p branch for log_mix, used by
+// both block_log_mix and StanLIR's scalar log_mix_fast_scalar.
+inline constexpr double kLogMixMinTheta = 1e-4;
+inline constexpr double kLogMixMaxTheta = 1.0 - 1e-4;
+inline constexpr double kLogMixMinDiff = -700.0;
+inline constexpr double kLogMixHighArg = 0.99;
+inline constexpr double kLogMixTinyDiff = -0.01;
+
+STANLI_BLOCK_ALWAYS_INLINE bool log_mix_interior_ok(double ti, double mx,
+                                                    double mn,
+                                                    double d) noexcept {
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  return (ti >= kLogMixMinTheta) & (ti <= kLogMixMaxTheta) & (mx > -kInf) &
+         (mx < kInf) & (mn > -kInf) & (d >= kLogMixMinDiff);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE double log_mix_high_arg_scalar(double mx, double qi,
+                                                          double d,
+                                                          double e) noexcept {
+  const double em1 = d > kLogMixTinyDiff ? expm1_scalar(d) : (e - 1.0);
+  return mx + log1p_scalar(qi * em1);
+}
+
 void block_log_mix(const double* th, const double* l1, const double* l2,
                    double* out, int nb) noexcept;
 void block_logit(const double* in, double* out, int nb) noexcept;
