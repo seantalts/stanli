@@ -39,11 +39,15 @@ layers of rules: **non-negotiable invariants** (floors that never regress) and
 - **Correctness:** reference suites (`tools/verify_refs.py`,
   `tools/check_jit_bits.py`), sanitizers, ULP ledger thresholds, and structural
   mutation fuzzing pass without weakening existing checks or tolerances.
-- **No non-alignment regressions:** `0` confirmed regressions greater than `+5%`
-  on either ARM64 or x86-64 using paired ABBA timing
-  (`harnesses/ab_bench_corpus.py`). When a small model shifts past `+5%`, confirm
-  whether it is real extra work or `.text`/front-end alignment using hardware
-  counters (`perf stat` instruction/branch/cycle counts and symbol offsets).
+- **Full-corpus gate & no non-alignment regressions:** every performance or
+  compression PR must run the **entire benchmark corpus** using paired ABBA
+  timing (`harnesses/ab_bench_corpus.py`) against the default-branch baseline
+  before merge — `benchmarks/basis_idioms/` and `tools/bench_select.py` are
+  fast development-time iteration aids, never substitutes for the full corpus.
+  Require `0` confirmed regressions greater than `+5%` on either ARM64 or
+  x86-64. When a small model shifts past `+5%`, confirm whether it is real
+  extra work or `.text`/front-end alignment using hardware counters
+  (`perf stat` instruction/branch/cycle counts and symbol offsets).
 - **Formatting and hygiene:** `tools/format.sh --check` passes (preventing line
   golfing), and repository documentation stays general-purpose.
 
