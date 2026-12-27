@@ -6,13 +6,13 @@
 // rows and the sampling rows, and those are known only when the chain
 // finishes. So the sampling rows go to a temporary spool, and are copied
 // after the adaptation block once the chain is done.
+#include "../../runtime/src/data_document.hpp"
 #include "../chain_csv.hpp"
 #include "cmdstan_csv.hpp"
 #include "run.hpp"
 
 #include <fmt/format.h>
 #include <stanli/capi.h>
-#include <stanli/data.hpp>
 #include <stanli/diagnose.hpp>
 
 #include <algorithm>
@@ -102,26 +102,34 @@ ParsedNutsOpts nuts_opts(const Arguments& a) {
 }
 
 // metric_file: CmdStan's {"inv_metric": [...]}, a vector for diag_e and a
-// matrix for dense_e. Reuses DataMap::from_json_file so the CLI does not pull
-// in a second RapidJSON parser instantiation.
+// matrix for dense_e. Uses parse_data_document so metadata fields such as
+// "metric_type" are ignored without pulling in a second RapidJSON parser.
 std::vector<double> read_metric_file(const std::string& path, int metric) {
-  const stanli::DataMap doc = stanli::DataMap::from_json_file(path);
-  const stanli::DataMap::Entry& m = doc.at("inv_metric");
-  if (metric == STANLI_METRIC_DENSE) {
-    if (m.dims.size() != 2 || m.dims[0] < 0 || m.dims[1] < 0)
-      throw std::runtime_error(path + ": inv_metric must be a 2D array");
-    const size_t rows = static_cast<size_t>(m.dims[0]);
-    const size_t cols = static_cast<size_t>(m.dims[1]);
-    if (m.r.size() != rows * cols)
-      throw std::runtime_error(path + ": inv_metric matrix is ragged");
-    std::vector<double> out(rows * cols);
-    for (size_t r = 0; r < rows; ++r)
-      for (size_t c = 0; c < cols; ++c) out[r * cols + c] = m.r[r + c * rows];
-    return out;
+  const stanli_rapidjson::Document doc =
+      stanli::parse_data_document(read_text_file(path));
+  if (!doc.IsObject())
+    throw std::runtime_error(path + ": metric file must be a JSON object");
+  const auto it = doc.FindMember("inv_metric");
+  if (it == doc.MemberEnd() || !it->value.IsArray())
+    throw std::runtime_error(path + ": missing inv_metric array");
+  std::vector<double> out;
+  for (const auto& entry : it->value.GetArray()) {
+    if (metric == STANLI_METRIC_DENSE) {
+      if (!entry.IsArray())
+        throw std::runtime_error(path + ": inv_metric rows must be arrays");
+      for (const auto& v : entry.GetArray()) {
+        if (!v.IsNumber())
+          throw std::runtime_error(path +
+                                   ": inv_metric entries must be numbers");
+        out.push_back(v.GetDouble());
+      }
+    } else {
+      if (!entry.IsNumber())
+        throw std::runtime_error(path + ": inv_metric entries must be numbers");
+      out.push_back(entry.GetDouble());
+    }
   }
-  if (m.dims.size() != 1)
-    throw std::runtime_error(path + ": inv_metric must be a 1D array");
-  return m.r;
+  return out;
 }
 
 // CmdStan's adaptation block, which follows the saved warmup rows.
