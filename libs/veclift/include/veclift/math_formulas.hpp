@@ -450,6 +450,10 @@ VECLIFT_MATH_INLINE typename Ops::F erfc_far(Ops& o,
 
 template <typename Ops>
 VECLIFT_MATH_INLINE typename Ops::F erfc(Ops& o, typename Ops::F x) noexcept {
+  if constexpr (Ops::kScalarShortCircuit) {
+    return o.abs(x) < mt::kErfcNearMax ? math_formulas::erfc_near(o, x)
+                                       : math_formulas::erfc_far(o, x);
+  }
   return o.sel(o.cmp_lt(o.abs(x), o.f(mt::kErfcNearMax)),
                math_formulas::erfc_near(o, x), math_formulas::erfc_far(o, x));
 }
@@ -503,6 +507,33 @@ VECLIFT_MATH_INLINE typename Ops::F lgamma_small(Ops& o,
     y = o.sel(lo, y_lo, y_hi);
     const auto x_safe = o.sel(lo, x, o.f(1.0));
     r0 = o.sel(lo, o.neg(math_formulas::log_normal(o, x_safe)), o.f(0.0));
+  }
+  if constexpr (Ops::kScalarShortCircuit) {
+    if (i0) {
+      const auto z = o.mul(y, y);
+      const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);
+      const auto pa2 =
+          o.mul(z, math_formulas::horner_plain<mt::kLgammaA, 1, 2, 6>(o, z));
+      return o.add(r0, o.sub(o.add(o.mul(y, pa1), pa2), o.mul(o.f(0.5), y)));
+    }
+    if (i1) {
+      const auto z = o.mul(y, y);
+      const auto w = o.mul(z, y);
+      const auto pt1 = math_formulas::horner_plain<mt::kLgammaT, 0, 3, 5>(o, w);
+      const auto pt2 = math_formulas::horner_plain<mt::kLgammaT, 1, 3, 5>(o, w);
+      const auto pt3 = math_formulas::horner_plain<mt::kLgammaT, 2, 3, 5>(o, w);
+      return o.add(r0,
+                   o.add(o.f(mt::kLgammaTF),
+                         o.sub(o.mul(z, pt1),
+                               o.sub(o.f(mt::kLgammaTT),
+                                     o.mul(w, o.add(pt2, o.mul(y, pt3)))))));
+    }
+    const auto pu =
+        o.mul(y, math_formulas::horner_plain<mt::kLgammaU, 0, 1, 6>(o, y));
+    const auto pv = o.add(
+        o.f(1.0),
+        o.mul(y, math_formulas::horner_plain<mt::kLgammaV, 0, 1, 5>(o, y)));
+    return o.add(r0, o.add(o.mul(o.f(-0.5), y), o.div(pu, pv)));
   }
   const auto z = o.mul(y, y);
   const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);

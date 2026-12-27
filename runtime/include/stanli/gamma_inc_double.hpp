@@ -33,6 +33,11 @@ inline Dd dd_log_normal(double y) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
+  if (y >= veclift::math_tables::kMinNorm &&
+      y <= veclift::math_tables::kMaxNorm &&
+      std::fabs(y - 1.0) >= veclift::math_tables::kPowOneDelta) {
+    return block_math::log_dd_pow_lane(y);
+  }
   constexpr double kLn2Hi = 0x1.62e42fefa39efp-1;
   constexpr double kLn2Lo = 0x1.abc9e3b39803fp-56;
   const uint64_t ix = block_math::double_bits(y);
@@ -42,10 +47,11 @@ inline Dd dd_log_normal(double y) noexcept {
       block_math::bits_double(ix - (static_cast<uint64_t>(k) << 52));
   const double num = m - 1.0;  // exact by Sterbenz
   const Dd den = two_sum(m, 1.0);
-  const double s1 = num / den.hi;
+  const double inv_den = 1.0 / den.hi;
+  const double s1 = num * inv_den;
   const Dd sp = dd_mul({s1, 0.0}, den);
   const Dd srem = dd_add({num, 0.0}, {-sp.hi, -sp.lo});
-  const Dd s = quick_two_sum(s1, (srem.hi + srem.lo) / den.hi);
+  const Dd s = quick_two_sum(s1, (srem.hi + srem.lo) * inv_den);
   const Dd t = dd_mul(s, s);
   const double th = t.hi;
   // Series 1 + t/3 + t^2/5 + ... (|s| <= 0.172, t <= 0.0296).
@@ -77,14 +83,13 @@ inline Dd log1pm_small_dd(Dd u) noexcept {
 #pragma clang fp reassociate(off) contract(off)
 #endif
   const Dd two_p_u = dd_add({2.0, 0.0}, u);
-  // s = u / (2 + u) in double-double (2 Newton refinement steps not needed
-  // beyond 1).
-  const double s1 = u.hi / two_p_u.hi;
+  // s = u / (2 + u) in double-double using a single reciprocal.
+  const double inv_2pu = 1.0 / two_p_u.hi;
+  const double s1 = u.hi * inv_2pu;
   const Dd prod = dd_mul({s1, 0.0}, two_p_u);
   const Dd rem = dd_add(u, {-prod.hi, -prod.lo});
-  const Dd s = quick_two_sum(s1, (rem.hi + rem.lo) / two_p_u.hi);
+  const Dd s = quick_two_sum(s1, (rem.hi + rem.lo) * inv_2pu);
   const Dd u2 = dd_mul(u, u);
-  const double inv_2pu = 1.0 / two_p_u.hi;
   const Dd p_inv = two_prod(u2.hi, inv_2pu);
   const double q_lead = p_inv.hi;
   // Refine -u^2 / (2 + u)
@@ -214,8 +219,54 @@ inline bool try_lower_gamma_series(double a, double x, double& sum_out,
   double sum = term;
   double comp = 0.0;
   constexpr double kEps = 2.2204460492503131e-16;  // 2^-52
+  // Batch four terms per division when overflow-safe to cut serial fdiv
+  // latency on the common regime (e.g. a < 1e30, x < 1e30).
+  if (a < 1e30 && x < 1e30) {
+    const double x2 = x * x;
+    const double x3 = x2 * x;
+    const double x4 = x2 * x2;
+    int n = 1;
+    for (; n + 3 <= max_iter; n += 4) {
+      const double d0 = a + static_cast<double>(n);
+      const double d1 = d0 + 1.0;
+      const double d2 = d0 + 2.0;
+      const double d3 = d0 + 3.0;
+      const double d01 = d0 * d1;
+      const double d23 = d2 * d3;
+      const double inv = 1.0 / (d01 * d23);
+      // t_1 = term*x/d0, t_2 = term*x^2/d01, t_3 = term*x^3/(d01*d2),
+      // t_4 = term*x^4/(d01*d23).
+      const double num = term * (d23 * (x * d1 + x2) + x3 * d3 + x4);
+      const double add = num * inv;
+      term = (term * x4) * inv;
+      if (!std::isfinite(add) || !std::isfinite(term)) return false;
+      const double y = add - comp;
+      const double u = sum + y;
+      comp = (u - sum) - y;
+      sum = u;
+      if (term <= sum * kEps && d3 > x) {
+        sum_out = sum;
+        return std::isfinite(sum);
+      }
+    }
+    if (n <= max_iter) {
+      for (; n <= max_iter; ++n) {
+        const double an = a + static_cast<double>(n);
+        term *= x / an;
+        const double y = term - comp;
+        const double u = sum + y;
+        comp = (u - sum) - y;
+        sum = u;
+        if (term <= sum * kEps && an > x) {
+          sum_out = sum;
+          return std::isfinite(sum);
+        }
+      }
+    }
+    return false;
+  }
   // Pair two terms per division when overflow-safe to halve serial fdiv
-  // latency on the common regime (e.g. a <= 1e60, x <= 1e60).
+  // latency on moderate-large regimes (e.g. a <= 1e60, x <= 1e60).
   if (a < 1e60 && x < 1e60) {
     const double x2 = x * x;
     int n = 1;
