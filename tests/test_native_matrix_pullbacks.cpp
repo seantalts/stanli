@@ -640,6 +640,65 @@ static void chol_warmed_arena(bool unblocked_only) {
       check(adj[i], 0.0, "Cholesky n=3 large finite seed off-diag", true);
     check(adj[8], 1e308, "Cholesky n=3 large finite seed a22", true);
   }
+  // Lane-wise SIMD cancellation overflow recovery in chol_bwd_murray_col:
+  // 5x5 unit-diagonal lower-triangular L (col 0 all 1s), G[:,0] =
+  // [0, 1e308, -1e308, 1e308, -1e308]. Even/odd SIMD lanes hit +inf/-inf
+  // individually, so hsum produces NaN unless replayed in order.
+  {
+    int dims[] = {5};
+    double L[25] = {};
+    double G[25] = {};
+    double adj[25] = {};
+    for (int i = 0; i < 5; ++i) L[i + i * 5] = 1.0;
+    for (int r = 1; r < 5; ++r) L[r] = 1.0;
+    G[1] = 1e308;
+    G[2] = -1e308;
+    G[3] = 1e308;
+    G[4] = -1e308;
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 25};
+    ctx.in_adj[0] = {adj, 25};
+    ctx.out = {L, 25};
+    ctx.out_adj_vec = {G, 25};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    check(adj[0], 0.0, "Cholesky n=5 SIMD lane cancellation adj00", true);
+    check(adj[1], 1e308, "Cholesky n=5 SIMD lane cancellation adj10", true);
+    check(adj[2], -1e308, "Cholesky n=5 SIMD lane cancellation adj20", true);
+    check(adj[3], 1e308, "Cholesky n=5 SIMD lane cancellation adj30", true);
+    check(adj[4], -1e308, "Cholesky n=5 SIMD lane cancellation adj40", true);
+  }
+  // Same cancellation check on murray_col4_vec (n = 9, k = 4, mb = 4, j =
+  // 0..3): col 4 has alternating ±1e308 seeds while cols 0..3 have unit entries
+  // in rows 5..8 so all 4 column dots hit +inf/-inf across lanes.
+  {
+    int dims[] = {9};
+    double L[81] = {};
+    double G[81] = {};
+    double adj[81] = {};
+    for (int i = 0; i < 9; ++i) L[i + i * 9] = 1.0;
+    for (int j = 0; j < 4; ++j)
+      for (int r = 5; r < 9; ++r) L[r + j * 9] = 1.0;
+    G[5 + 4 * 9] = 1e308;
+    G[6 + 4 * 9] = -1e308;
+    G[7 + 4 * 9] = 1e308;
+    G[8 + 4 * 9] = -1e308;
+    ctx.n_in = 1;
+    ctx.idata = dims;
+    ctx.n_idata = 1;
+    ctx.in[0] = {L, 81};
+    ctx.in_adj[0] = {adj, 81};
+    ctx.out = {L, 81};
+    ctx.out_adj_vec = {G, 81};
+    const stanli::Kernel& k = *stanli::find_kernel(stanli::OP_CHOLESKY);
+    k.backward(ctx);
+    for (int j = 0; j < 4; ++j)
+      check(adj[4 + j * 9], 0.0, "Cholesky n=9 col4 SIMD cancellation", true);
+    check(adj[4 + 4 * 9], 0.0, "Cholesky n=9 col4 SIMD cancellation diag",
+          true);
+  }
 }
 
 // A scaling-and-squaring matrix exponential coded independently of

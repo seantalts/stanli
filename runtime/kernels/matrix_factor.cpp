@@ -257,6 +257,15 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
 #define STANLI_MURRAY_NO_VEC
 #endif
 
+[[gnu::cold,
+  gnu::noinline]] double murray_dot_in_order(const double* __restrict a,
+                                             const double* __restrict b,
+                                             int64_t mb) noexcept {
+  double acc = 0.0;
+  for (int64_t i = 0; i < mb; ++i) acc += a[i] * b[i];
+  return acc;
+}
+
 template <int kW, typename Vec, typename Load, typename Store, typename Splat,
           typename Fmadd, typename Mul, typename Zero, typename HSum>
 [[gnu::always_inline]] inline void murray_dot_scale_vec(
@@ -278,6 +287,8 @@ template <int kW, typename Vec, typename Load, typename Store, typename Splat,
     C_adj[i] = ci;
     acc += ci * C[i];
   }
+  if (!std::isfinite(acc)) [[unlikely]]
+    acc = murray_dot_in_order(C_adj, C, mb);
   dot_cc = acc;
 }
 
@@ -319,6 +330,14 @@ template <int kW, typename Vec, typename Load, typename Store, typename Splat,
     Ba3[i] -= ci * r3;
     a3 += ci * B3[i];
   }
+  if (!std::isfinite(a0)) [[unlikely]]
+    a0 = murray_dot_in_order(C_adj, B0, mb);
+  if (!std::isfinite(a1)) [[unlikely]]
+    a1 = murray_dot_in_order(C_adj, B1, mb);
+  if (!std::isfinite(a2)) [[unlikely]]
+    a2 = murray_dot_in_order(C_adj, B2, mb);
+  if (!std::isfinite(a3)) [[unlikely]]
+    a3 = murray_dot_in_order(C_adj, B3, mb);
   d0 = a0;
   d1 = a1;
   d2 = a2;
@@ -347,6 +366,8 @@ template <int kW, typename Vec, typename Load, typename Store, typename Splat,
     Baj[i] -= ci * rj;
     aj += ci * Bj[i];
   }
+  if (!std::isfinite(aj)) [[unlikely]]
+    aj = murray_dot_in_order(C_adj, Bj, mb);
   dj = aj;
 }
 #undef STANLI_MURRAY_NO_VEC
