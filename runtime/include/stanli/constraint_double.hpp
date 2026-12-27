@@ -660,13 +660,12 @@ inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
   double* z = work;
   double* acc = z + k_choose_2;
   double* l_buf = acc + (K - 1);
-  double jac = 0.0;
-  for (Eigen::Index i = 0; i < k_choose_2; ++i) {
-    const double zi = std::tanh(y[i]);
-    z[i] = zi;
-    if (lp) jac += std::log1p(-(zi * zi));
-  }
+  Eigen::Map<Eigen::ArrayXd>(z, k_choose_2) =
+      Eigen::Map<const Eigen::ArrayXd>(y, k_choose_2).tanh();
   if (lp) {
+    double jac = 0.0;
+    for (Eigen::Index i = 0; i < k_choose_2; ++i)
+      jac += std::log1p(-(z[i] * z[i]));
     *lp += jac;
     size_t pos_c = 0;
     double c_acc = 0.0;

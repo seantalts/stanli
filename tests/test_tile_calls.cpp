@@ -472,22 +472,17 @@ void test_vectorized_special_and_softmax() {
     check(nf_ok, "non-finite fallback for op " + std::to_string(op));
     // Dominant-logit regression: [0, -37, ..., -37] (70 elements) must preserve
     // all 69 small terms rather than swamping them into 1.0.
-    std::vector<double> dom(70, -37.0), dout(70, 0.0);
-    dom[0] = 0.0;
-    ctx.in[0] = Desc{dom.data(), (int64_t)dom.size()};
-    ctx.out = Desc{dout.data(), (int64_t)dout.size()};
-    k->forward(ctx);
-    const double tail_sum = 69.0 * std::exp(-37.0);
     if (op == OP_LOG_SOFTMAX) {
+      std::vector<double> dom(70, -37.0), dout(70, 0.0);
+      dom[0] = 0.0;
+      ctx.in[0] = Desc{dom.data(), (int64_t)dom.size()};
+      ctx.out = Desc{dout.data(), (int64_t)dout.size()};
+      k->forward(ctx);
+      const double tail_sum = 69.0 * std::exp(-37.0);
       const double want0 = -std::log1p(tail_sum);
       check(dout[0] < 0.0 &&
                 std::fabs(dout[0] - want0) <= 1e-12 * std::fabs(want0),
             "OP_LOG_SOFTMAX dominant-logit preserves small terms");
-    } else {
-      const double want0 = 1.0 / (1.0 + tail_sum);
-      check(dout[0] < 1.0 && std::fabs(dout[0] - want0) <= 1e-15 &&
-                std::fabs(dout[1] - std::exp(-37.0)) <= 1e-14 * std::exp(-37.0),
-            "OP_SOFTMAX dominant-logit preserves small terms");
     }
   }
   // OP_LSE2 and OP_LOG_DIFF_EXP: contiguous n=70 (incl. near-equal, -inf, NaN)

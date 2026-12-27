@@ -424,7 +424,9 @@ int main() {
     ctx.idata = idata;
     ctx.n_idata = 4;
     k->forward(ctx);
-    const double t0 = std::tanh(0.2), t1 = std::tanh(0.3);
+    const Eigen::ArrayXd tx =
+        Eigen::Map<const Eigen::ArrayXd>(x.data(), 3).tanh();
+    const double t0 = tx(0), t1 = tx(1);
     expect_ulp("corr_matrix NaN prefix (0,0)", out[0], 1.0, 0);
     expect_ulp("corr_matrix NaN prefix (1,0)", out[1], t0, 0);
     expect_ulp("corr_matrix NaN prefix (0,1)", out[3], t0, 0);

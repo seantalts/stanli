@@ -1204,7 +1204,9 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
     auto o = make_mj_logistic_ops(
         b(), [this](std::initializer_list<Type> ts) { return block(ts); },
         [this] { return block({}, true); }, [this](double c) { return cf(c); },
-        [this](Value v) { return emit_exp_scalar(v); });
+        [this](Value v) {
+          return call_nomem((const void*)&cold_std_exp, kSigUnary, {v});
+        });
     return b().add(a, b().mul(s, logistic_slope_ops(o, rx, ry)));
   }
   if (!has_unary_pullback_into(u)) return Value{};

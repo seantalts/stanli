@@ -8764,8 +8764,12 @@ void test_jit_vector_log1m() {
             expect_true(
                 w, std::isnan(yl) && std::signbit(yl) != std::signbit(p.x));
         };
+        const auto is_unwritten = [&](double v) {
+          return same_bits(v, unwritten) || (stanli::poison_scratch_enabled() &&
+                                             bits(v) == stanli::kPoisonU64);
+        };
         check_y("interpreter", y_i);
-        if (same_bits(y_j[0], unwritten)) {
+        if (is_unwritten(y_j[0])) {
           y_stored = false;
         } else {
           for (int k = 0; k < N; ++k)
@@ -8779,7 +8783,7 @@ void test_jit_vector_log1m() {
           const double* t_j = r_j->frame().vals + t_off;
           expect_true(at + " interpreter log1m seed bits",
                       bits(t_i[p.lane]) == bits(p.seed));
-          if (same_bits(t_j[0], unwritten))
+          if (is_unwritten(t_j[0]))
             t_stored = false;
           else
             expect_true(at + " JIT log1m seed bits",
@@ -8788,7 +8792,7 @@ void test_jit_vector_log1m() {
         if (u_off < 0) continue;
         const double* adj_i = r_i->frame().adj + u_off;
         const double* adj_j = r_j->frame().adj + u_off;
-        if (same_bits(adj_j[0], unwritten)) {
+        if (is_unwritten(adj_j[0])) {
           stored = false;
           continue;
         }
