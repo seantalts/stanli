@@ -1,7 +1,9 @@
 #include <stanli/function_registry.hpp>
 #include <stanli/mir.hpp>
 
+#include <iterator>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -308,21 +310,534 @@ constexpr BuiltinSpec ordering_builtin(
   return spec;
 }
 
-DensitySpec all_integer_spec(int arity, AllIntegerDensity density) {
+constexpr DensitySpec all_integer_spec(int arity, AllIntegerDensity density) {
   DensitySpec spec{OP_ALL_INTEGER_DENSITY, arity, arity};
   spec.evaluation = DensityEvaluationPolicy::AllInteger;
   spec.all_integer = density;
   return spec;
 }
 
-DensitySpec vectorized_mvt_spec(uint16_t opcode, int arity, uint8_t vector_args,
-                                int activity_mask = -1) {
+constexpr DensitySpec vectorized_mvt_spec(uint16_t opcode, int arity,
+                                          uint8_t vector_args,
+                                          int activity_mask = -1) {
   DensitySpec spec{opcode, arity, 0, false,
                    DensityShape::LastMatrixRowsAndRepetitions};
   spec.activity_mask = activity_mask;
   spec.vectorized_vector_args = vector_args;
   return spec;
 }
+
+constexpr DensitySpec categorical_logit_spec() {
+  DensitySpec spec{OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical};
+  spec.categorical_logit = true;
+  return spec;
+}
+
+struct BuiltinRow {
+  std::string_view name;
+  BuiltinSpec spec;
+};
+
+struct RngRow {
+  std::string_view name;
+  ScalarRng family;
+};
+
+struct DensityRow {
+  std::string_view name;
+  DensitySpec spec;
+};
+
+constexpr BuiltinArgumentKind kInt = BuiltinArgumentKind::Integer;
+constexpr BuiltinArgumentKind kReal = BuiltinArgumentKind::Real;
+constexpr FunctionContainerKind kVec = FunctionContainerKind::Vector;
+constexpr FunctionContainerKind kRow = FunctionContainerKind::RowVector;
+constexpr FunctionContainerKind kArr = FunctionContainerKind::Array;
+
+constexpr BuiltinRow kBuiltinRowsBeforeRng[] = {
+    {"log_sum_exp", real_binary_builtin(OP_LSE2)},
+    {"log_diff_exp", real_binary_builtin(OP_LOG_DIFF_EXP)},
+    {"Plus__", real_binary_builtin(OP_ADD)},
+    {"Minus__", real_binary_builtin(OP_SUB)},
+    {"Divide__", real_binary_builtin(OP_DIV)},
+    {"EltTimes__", real_binary_builtin(OP_MUL)},
+    {"EltDivide__", real_binary_builtin(OP_DIV)},
+    {"Pow__", real_binary_builtin(OP_POW)},
+    {"EltPow__", real_binary_builtin(OP_POW)},
+    {"pow", real_binary_builtin(OP_POW)},
+    {"add", real_binary_builtin(OP_ADD)},
+    {"subtract", real_binary_builtin(OP_SUB)},
+    {"divide", real_binary_builtin(OP_DIV)},
+    {"elt_multiply", real_binary_builtin(OP_MUL)},
+    {"elt_divide", real_binary_builtin(OP_DIV)},
+    {"Plus__", integer_binary_builtin(OP_ADD)},
+    {"Minus__", integer_binary_builtin(OP_SUB)},
+    {"Times__", integer_binary_builtin(OP_MUL)},
+    {"Divide__", integer_binary_builtin(OP_DIV)},
+    {"IntDivide__", integer_binary_builtin(OP_DIV)},
+    {"EltTimes__", integer_binary_builtin(OP_MUL)},
+    {"EltDivide__", integer_binary_builtin(OP_DIV)},
+    {"add", integer_binary_builtin(OP_ADD)},
+    {"subtract", integer_binary_builtin(OP_SUB)},
+    {"divide", integer_binary_builtin(OP_DIV)},
+    {"multiply", integer_binary_builtin(OP_MUL)},
+    {"elt_multiply", integer_binary_builtin(OP_MUL)},
+    {"elt_divide", integer_binary_builtin(OP_DIV)},
+#define STANLI_BUILTIN_REAL_BINARY(code, fn_name, fn) \
+  {#fn_name, real_binary_builtin(code)},
+    STANLI_SCALAR_BINARY_LIST(STANLI_BUILTIN_REAL_BINARY)
+#undef STANLI_BUILTIN_REAL_BINARY
+        {"multiply_log", real_binary_builtin(OP_LMULTIPLY)},
+    // Stan Math spellings of names the scalar lists hold as lchoose and abs.
+    {"binomial_coefficient_log", real_binary_builtin(OP_LCHOOSE)},
+#define STANLI_BUILTIN_INT_FIRST(code, fn_name, fn) \
+  {#fn_name, mixed_binary_builtin(code, true)},
+    STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_BUILTIN_INT_FIRST)
+#undef STANLI_BUILTIN_INT_FIRST
+#define STANLI_BUILTIN_INT_SECOND(code, fn_name, fn) \
+  {#fn_name, mixed_binary_builtin(code, false)},
+        STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_BUILTIN_INT_SECOND)
+#undef STANLI_BUILTIN_INT_SECOND
+#define STANLI_BUILTIN_INTEGER_BINARY(code, fn_name, fn) \
+  {#fn_name, integer_binary_builtin(code)},
+            STANLI_SCALAR_BINARY_INTEGER_LIST(STANLI_BUILTIN_INTEGER_BINARY)
+#undef STANLI_BUILTIN_INTEGER_BINARY
+#define STANLI_BUILTIN_UNARY(code, fn_name, value, delta, topology) \
+  {#fn_name, unary_builtin(code)},
+                STANLI_SCALAR_UNARY_LIST(STANLI_BUILTIN_UNARY)
+#undef STANLI_BUILTIN_UNARY
+                    {"PMinus__", unary_builtin(OP_NEG)},
+    {"minus", unary_builtin(OP_NEG)},
+    {"PMinus__", integer_unary_builtin(OP_NEG)},
+    {"minus", integer_unary_builtin(OP_NEG)},
+    {"abs", integer_unary_builtin(OP_ABS)},
+    {"to_int", integer_unary_builtin(OP_TO_INT)},
+    {"to_int",
+     {OP_TO_INT,
+      1,
+      {BuiltinArgumentKind::Real},
+      FunctionArgumentKind::Integer,
+      BuiltinShapePolicy::Elementwise,
+      BuiltinCompatibilityPolicy::LogicalShape,
+      0}},
+    {"fabs", unary_builtin(OP_ABS)},
+    {"std_normal_qf", unary_builtin(OP_INV_PHI)},
+    {"trigamma", unary_builtin(OP_TRIGAMMA)},
+    {"exp", unary_builtin(OP_EXPV)},
+    {"log", unary_builtin(OP_LOGV)},
+    {"inv_logit", unary_builtin(OP_INV_LOGIT)},
+    {"logit", unary_builtin(OP_LOGIT)},
+    {"sqrt", unary_builtin(OP_SQRT)},
+    {"square", unary_builtin(OP_SQUARE)},
+    {"log1m", unary_builtin(OP_LOG1M)},
+    {"student_t_qf",
+     {OP_STUDENT_T_QF,
+      4,
+      {BuiltinArgumentKind::Real, BuiltinArgumentKind::Real,
+       BuiltinArgumentKind::Real, BuiltinArgumentKind::Real},
+      FunctionArgumentKind::Real,
+      BuiltinShapePolicy::Elementwise,
+      BuiltinCompatibilityPolicy::LaneCount,
+      0xf}},
+    {"softmax", unary_builtin(OP_SOFTMAX)},
+    {"tanh", unary_builtin(OP_TANHV)},
+    {"cumulative_sum", unary_builtin(OP_CUMSUM)},
+    {"log_softmax", unary_builtin(OP_LOG_SOFTMAX)},
+    {"sort_asc", sort_builtin(OP_SORT_ASC, BuiltinOrdering::SortAsc)},
+    {"sort_asc", sort_builtin(OP_SORT_ASC, BuiltinOrdering::SortAsc,
+                              BuiltinArgumentKind::Integer)},
+    {"sort_desc", sort_builtin(OP_SORT_DESC, BuiltinOrdering::SortDesc)},
+    {"sort_desc", sort_builtin(OP_SORT_DESC, BuiltinOrdering::SortDesc,
+                               BuiltinArgumentKind::Integer)},
+    {"sort_indices_asc", ordering_builtin(BuiltinOrdering::IndicesAsc, 1)},
+    {"sort_indices_asc", ordering_builtin(BuiltinOrdering::IndicesAsc, 1,
+                                          BuiltinArgumentKind::Integer)},
+    {"sort_indices_desc", ordering_builtin(BuiltinOrdering::IndicesDesc, 1)},
+    {"sort_indices_desc", ordering_builtin(BuiltinOrdering::IndicesDesc, 1,
+                                           BuiltinArgumentKind::Integer)},
+    {"rank", ordering_builtin(BuiltinOrdering::Rank, 2)},
+    {"rank",
+     ordering_builtin(BuiltinOrdering::Rank, 2, BuiltinArgumentKind::Integer)},
+    // Whole-container-to-scalar reductions. sum's integer-container overload
+    // and prod/min/max's provenance-aware phased lowerings stay outside the
+    // registry deliberately.
+    {"sum", reduction_builtin(OP_SUM_VEC)},
+    {"mean", reduction_builtin(OP_MEAN)},
+    {"sd", reduction_builtin(OP_SD)},
+    {"variance", reduction_builtin(OP_VARIANCE)},
+    {"log_sum_exp", reduction_builtin(OP_LOG_SUM_EXP)},
+    {"dot_product", paired_reduction_builtin(2)},
+    {"dot_self", paired_reduction_builtin(1)},
+    {"squared_distance", paired_reduction_builtin(2, true)},
+    // Grouped dots: one dot per column or row through the shared grouped
+    // kernel, whose in-order accumulation matches the AoS reverse-mode
+    // overloads CmdStan's model block instantiates.
+    {"columns_dot_product", grouped_dot_builtin(BuiltinSlice::ColumnsDot, 2)},
+    {"rows_dot_product", grouped_dot_builtin(BuiltinSlice::RowsDot, 2)},
+    {"columns_dot_self", grouped_dot_builtin(BuiltinSlice::ColumnsDot, 1)},
+    {"rows_dot_self", grouped_dot_builtin(BuiltinSlice::RowsDot, 1)},
+    // Dense linear algebra with a dedicated kernel per name. The composite
+    // lowerings (tcrossprod, diag_pre/post_multiply, quad_form_diag), the
+    // solves the division operators share, and gp_exp_quad_cov's
+    // array-argument inference stay on their specialized paths.
+    // Shaped multiplication and the linear solves. Times__ also carries the
+    // integer scalar overload registered above; the operator spellings and
+    // the library names share one descriptor each, like the predicates.
+    {"Times__", product_builtin()},
+    {"multiply", product_builtin()},
+    {"mdivide_left",
+     solve_builtin(OP_MDIVIDE_LEFT, true, BuiltinSolveKind::Plain)},
+    {"mdivide_right",
+     solve_builtin(OP_MDIVIDE_RIGHT, false, BuiltinSolveKind::Plain)},
+    {"mdivide_left_spd",
+     solve_builtin(OP_MDIVIDE_LEFT_SPD, true, BuiltinSolveKind::Spd)},
+    {"mdivide_right_spd",
+     solve_builtin(OP_MDIVIDE_RIGHT_SPD, false, BuiltinSolveKind::Spd)},
+    {"mdivide_left_tri_low",
+     solve_builtin(OP_MDIVIDE_LEFT_TRI_LOW, true, BuiltinSolveKind::TriLow)},
+    {"mdivide_right_tri_low",
+     solve_builtin(OP_MDIVIDE_RIGHT_TRI_LOW, false, BuiltinSolveKind::TriLow)},
+    {"LDivide__",
+     solve_builtin(OP_MDIVIDE_LEFT, true, BuiltinSolveKind::Plain)},
+    {"cholesky_decompose",
+     matrix_builtin(BuiltinMatrixOp::CholeskyDecompose, OP_CHOLESKY, 1)},
+    {"matrix_exp",
+     matrix_builtin(BuiltinMatrixOp::MatrixExp, OP_MATRIX_EXP, 1)},
+    {"inverse", matrix_builtin(BuiltinMatrixOp::Inverse, OP_INVERSE, 1)},
+    {"inverse_spd",
+     matrix_builtin(BuiltinMatrixOp::InverseSpd, OP_INVERSE_SPD, 1)},
+    {"log_determinant",
+     matrix_builtin(BuiltinMatrixOp::LogDeterminant, OP_LOG_DETERMINANT, 1)},
+    {"eigenvalues_sym",
+     matrix_builtin(BuiltinMatrixOp::EigenvaluesSym, OP_EIGENVALUES_SYM, 1)},
+    {"eigenvectors_sym",
+     matrix_builtin(BuiltinMatrixOp::EigenvectorsSym, OP_EIGENVECTORS_SYM, 1)},
+    {"crossprod", matrix_builtin(BuiltinMatrixOp::Crossprod, OP_CROSSPROD, 1)},
+    {"multiply_lower_tri_self_transpose",
+     matrix_builtin(BuiltinMatrixOp::MultiplyLowerTriSelfTranspose,
+                    OP_MULT_LOWER_TRI_SELF_TRANSPOSE, 1)},
+    {"diag_matrix",
+     matrix_builtin(BuiltinMatrixOp::DiagMatrix, OP_DIAG_MATRIX, 1)},
+    {"add_diag", matrix_builtin(BuiltinMatrixOp::AddDiag, OP_ADD_DIAG, 2)},
+    {"quad_form", matrix_builtin(BuiltinMatrixOp::QuadForm, OP_QUAD_FORM, 2)},
+    {"quad_form_sym",
+     matrix_builtin(BuiltinMatrixOp::QuadFormSym, OP_QUAD_FORM_SYM, 2)},
+    {"determinant",
+     matrix_builtin(BuiltinMatrixOp::Determinant, OP_DETERMINANT, 1)},
+    {"log_determinant_spd", matrix_builtin(BuiltinMatrixOp::LogDeterminantSpd,
+                                           OP_LOG_DETERMINANT_SPD, 1)},
+    {"chol2inv", matrix_builtin(BuiltinMatrixOp::Chol2inv, OP_CHOL2INV, 1)},
+    {"generalized_inverse", matrix_builtin(BuiltinMatrixOp::GeneralizedInverse,
+                                           OP_GENERALIZED_INVERSE, 1)},
+    {"qr_Q", matrix_builtin(BuiltinMatrixOp::QrQ, OP_QR_Q, 1)},
+    // Tuple results, packed one after another; only a MultiAssign calls them.
+    {"qr", matrix_builtin(BuiltinMatrixOp::Qr, OP_QR, 1)},
+    {"qr_thin", matrix_builtin(BuiltinMatrixOp::QrThin, OP_QR_THIN, 1)},
+    {"eigendecompose_sym", matrix_builtin(BuiltinMatrixOp::EigendecomposeSym,
+                                          OP_EIGENDECOMPOSE_SYM, 1)},
+    {"svd", matrix_builtin(BuiltinMatrixOp::Svd, OP_SVD, 1)},
+    {"qr_R", matrix_builtin(BuiltinMatrixOp::QrR, OP_QR_R, 1)},
+    {"qr_thin_Q", matrix_builtin(BuiltinMatrixOp::QrThinQ, OP_QR_THIN_Q, 1)},
+    {"qr_thin_R", matrix_builtin(BuiltinMatrixOp::QrThinR, OP_QR_THIN_R, 1)},
+    {"matrix_power", matrix_power_builtin()},
+    {"quantile", quantile_builtin()},
+    // Stdlib-migrated matrix functions (no C++ kernel opcode; retained here for
+    // mir_reader arity validation and dump_function_specs signature coverage).
+    {"trace_quad_form", matrix_builtin(BuiltinMatrixOp::None, OP_COUNT_, 2)},
+    {"trace_gen_quad_form",
+     matrix_builtin(BuiltinMatrixOp::None, OP_COUNT_, 3)},
+    {"matrix_exp_multiply", matrix_builtin(BuiltinMatrixOp::MatrixExpMultiply,
+                                           OP_MATRIX_EXP_MULTIPLY, 2)},
+    {"scale_matrix_exp_multiply",
+     matrix_builtin(BuiltinMatrixOp::ScaleMatrixExpMultiply,
+                    OP_SCALE_MATRIX_EXP_MULTIPLY, 3)},
+    {"trace_dot", matrix_builtin(BuiltinMatrixOp::TraceDot, OP_TRACE_DOT, 2)},
+    {"trace", matrix_builtin(BuiltinMatrixOp::Trace, OP_TRACE, 1)},
+    {"norm1", matrix_builtin(BuiltinMatrixOp::Norm1, OP_NORM1, 1)},
+    {"norm2", matrix_builtin(BuiltinMatrixOp::Norm2, OP_NORM2, 1)},
+    {"distance", matrix_builtin(BuiltinMatrixOp::Distance, OP_DISTANCE, 2)},
+    {"inc_beta", matrix_builtin(BuiltinMatrixOp::IncBeta, OP_INC_BETA, 3)},
+    {"inv_inc_beta",
+     matrix_builtin(BuiltinMatrixOp::InvIncBeta, OP_INV_INC_BETA, 3)},
+    {"hypergeometric_2F1", matrix_builtin(BuiltinMatrixOp::Hypergeometric2F1,
+                                          OP_HYPERGEOMETRIC_2F1, 4)},
+    {"hypergeometric_3F2", matrix_builtin(BuiltinMatrixOp::Hypergeometric3F2,
+                                          OP_HYPERGEOMETRIC_3F2, 3)},
+    {"log_mix", matrix_builtin(BuiltinMatrixOp::LogMix, OP_LOG_MIX_VEC, 2)},
+    {"hmm_marginal",
+     matrix_builtin(BuiltinMatrixOp::HmmMarginal, OP_HMM_MARGINAL, 3)},
+    {"hmm_hidden_state_prob",
+     matrix_builtin(BuiltinMatrixOp::HmmHiddenStateProb,
+                    OP_HMM_HIDDEN_STATE_PROB, 3)},
+    {"hypergeometric_pFq", matrix_builtin(BuiltinMatrixOp::HypergeometricPFq,
+                                          OP_HYPERGEOMETRIC_PFQ, 3)},
+    // Shape queries: integer answers read from logical geometry alone.
+    {"rows", shape_query_builtin(BuiltinShapeQueryKind::Rows)},
+    {"cols", shape_query_builtin(BuiltinShapeQueryKind::Cols)},
+    {"size", shape_query_builtin(BuiltinShapeQueryKind::Size)},
+    {"size", shape_query_builtin(BuiltinShapeQueryKind::Size,
+                                 BuiltinArgumentKind::Integer)},
+    {"num_elements", shape_query_builtin(BuiltinShapeQueryKind::NumElements)},
+    {"num_elements", shape_query_builtin(BuiltinShapeQueryKind::NumElements,
+                                         BuiltinArgumentKind::Integer)},
+    {"dims", shape_query_builtin(BuiltinShapeQueryKind::Dims)},
+    {"dims", shape_query_builtin(BuiltinShapeQueryKind::Dims,
+                                 BuiltinArgumentKind::Integer)},
+    // Predicates: the operator spellings and their logical_* library names
+    // share one descriptor each, so both dispatch identically everywhere.
+    {"Equals__", predicate_builtin(BuiltinPredicate::Eq, 2)},
+    {"logical_eq", predicate_builtin(BuiltinPredicate::Eq, 2)},
+    {"NEquals__", predicate_builtin(BuiltinPredicate::Neq, 2)},
+    {"logical_neq", predicate_builtin(BuiltinPredicate::Neq, 2)},
+    {"Less__", predicate_builtin(BuiltinPredicate::Lt, 2)},
+    {"logical_lt", predicate_builtin(BuiltinPredicate::Lt, 2)},
+    {"Leq__", predicate_builtin(BuiltinPredicate::Lte, 2)},
+    {"logical_lte", predicate_builtin(BuiltinPredicate::Lte, 2)},
+    {"Greater__", predicate_builtin(BuiltinPredicate::Gt, 2)},
+    {"logical_gt", predicate_builtin(BuiltinPredicate::Gt, 2)},
+    {"Geq__", predicate_builtin(BuiltinPredicate::Gte, 2)},
+    {"logical_gte", predicate_builtin(BuiltinPredicate::Gte, 2)},
+    {"logical_and", predicate_builtin(BuiltinPredicate::And, 2)},
+    {"logical_or", predicate_builtin(BuiltinPredicate::Or, 2)},
+    {"PNot__", predicate_builtin(BuiltinPredicate::Negation, 1)},
+    {"logical_negation", predicate_builtin(BuiltinPredicate::Negation, 1)},
+    {"is_nan", predicate_builtin(BuiltinPredicate::IsNan, 1)},
+    {"is_inf", predicate_builtin(BuiltinPredicate::IsInf, 1)},
+    {"int_step", predicate_builtin(BuiltinPredicate::IntStep, 1)},
+};
+
+// The scalar RNG families. The container draws (multi_normal_rng,
+// dirichlet_rng, categorical_rng and the LibraryRng table in rng_draw.cpp)
+// stay on their own paths.
+constexpr RngRow kRngRows[] = {
+    {"poisson_log_rng", ScalarRng::PoissonLog},
+    {"uniform_rng", ScalarRng::Uniform},
+    {"bernoulli_rng", ScalarRng::Bernoulli},
+    {"normal_rng", ScalarRng::Normal},
+    {"lognormal_rng", ScalarRng::Lognormal},
+    {"binomial_rng", ScalarRng::Binomial},
+    {"gumbel_rng", ScalarRng::Gumbel},
+    {"beta_binomial_rng", ScalarRng::BetaBinomial},
+    {"exponential_rng", ScalarRng::Exponential},
+    {"poisson_rng", ScalarRng::Poisson},
+    {"student_t_rng", ScalarRng::StudentT},
+    {"bernoulli_logit_rng", ScalarRng::BernoulliLogit},
+    {"std_normal_rng", ScalarRng::StdNormal},
+    {"gamma_rng", ScalarRng::Gamma},
+    {"inv_gamma_rng", ScalarRng::InvGamma},
+    {"beta_rng", ScalarRng::Beta},
+    {"chi_square_rng", ScalarRng::ChiSquare},
+    {"cauchy_rng", ScalarRng::Cauchy},
+    {"double_exponential_rng", ScalarRng::DoubleExponential},
+    {"logistic_rng", ScalarRng::Logistic},
+    {"weibull_rng", ScalarRng::Weibull},
+    {"neg_binomial_2_rng", ScalarRng::NegBinomial2},
+    {"neg_binomial_2_log_rng", ScalarRng::NegBinomial2Log},
+    {"yule_simon_rng", ScalarRng::YuleSimon},
+    {"beta_neg_binomial_rng", ScalarRng::BetaNegBinomial},
+    {"beta_proportion_rng", ScalarRng::BetaProportion},
+    {"discrete_range_rng", ScalarRng::DiscreteRange},
+    {"exp_mod_normal_rng", ScalarRng::ExpModNormal},
+    {"frechet_rng", ScalarRng::Frechet},
+    {"inv_chi_square_rng", ScalarRng::InvChiSquare},
+    {"loglogistic_rng", ScalarRng::Loglogistic},
+    {"neg_binomial_rng", ScalarRng::NegBinomial},
+    {"pareto_rng", ScalarRng::Pareto},
+    {"pareto_type_2_rng", ScalarRng::ParetoType2},
+    {"rayleigh_rng", ScalarRng::Rayleigh},
+    {"scaled_inv_chi_square_rng", ScalarRng::ScaledInvChiSquare},
+    {"skew_double_exponential_rng", ScalarRng::SkewDoubleExponential},
+    {"skew_normal_rng", ScalarRng::SkewNormal},
+    {"von_mises_rng", ScalarRng::VonMises},
+};
+
+constexpr BuiltinRow kBuiltinRowsAfterRng[] = {
+    {"zeros_vector",
+     constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kVec)},
+    {"zeros_row_vector",
+     constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kRow)},
+    {"zeros_int_array",
+     constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kArr,
+                         FunctionArgumentKind::Integer)},
+    {"zeros_array",
+     constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kArr)},
+    {"ones_array",
+     constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kArr)},
+    {"ones_vector",
+     constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kVec)},
+    {"ones_row_vector",
+     constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kRow)},
+    {"ones_int_array",
+     constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kArr,
+                         FunctionArgumentKind::Integer)},
+    {"linspaced_vector", constructor_builtin(BuiltinConstructor::LinSpaced, 3,
+                                             {kInt, kReal, kReal}, kVec)},
+    {"linspaced_row_vector",
+     constructor_builtin(BuiltinConstructor::LinSpaced, 3, {kInt, kReal, kReal},
+                         kRow)},
+    {"linspaced_array", constructor_builtin(BuiltinConstructor::LinSpaced, 3,
+                                            {kInt, kReal, kReal}, kArr)},
+    {"linspaced_int_array",
+     constructor_builtin(BuiltinConstructor::LinSpaced, 3, {kInt, kInt, kInt},
+                         kArr, FunctionArgumentKind::Integer)},
+    {"identity_matrix",
+     constructor_builtin(BuiltinConstructor::Identity, 1, {kInt},
+                         FunctionContainerKind::Matrix)},
+    {"one_hot_vector",
+     constructor_builtin(BuiltinConstructor::OneHot, 2, {kInt, kInt}, kVec)},
+    {"one_hot_row_vector",
+     constructor_builtin(BuiltinConstructor::OneHot, 2, {kInt, kInt}, kRow)},
+    {"one_hot_array",
+     constructor_builtin(BuiltinConstructor::OneHot, 2, {kInt, kInt}, kArr)},
+    {"one_hot_int_array",
+     constructor_builtin(BuiltinConstructor::OneHot, 2, {kInt, kInt}, kArr,
+                         FunctionArgumentKind::Integer)},
+    {"uniform_simplex",
+     constructor_builtin(BuiltinConstructor::UniformSimplex, 1, {kInt}, kVec)},
+    // Slice/view selections resolved through builtin_slice_map. head, tail,
+    // segment, and reverse keep an integer container's element kind, so each
+    // registers both element variants.
+    {"head", slice_builtin(BuiltinSlice::Head, 2)},
+    {"head", slice_builtin(BuiltinSlice::Head, 2, kInt)},
+    {"tail", slice_builtin(BuiltinSlice::Tail, 2)},
+    {"tail", slice_builtin(BuiltinSlice::Tail, 2, kInt)},
+    {"segment", slice_builtin(BuiltinSlice::Segment, 3)},
+    {"segment", slice_builtin(BuiltinSlice::Segment, 3, kInt)},
+    {"reverse", slice_builtin(BuiltinSlice::Reverse, 1)},
+    {"reverse", slice_builtin(BuiltinSlice::Reverse, 1, kInt)},
+    {"col", slice_builtin(BuiltinSlice::Col, 2)},
+    {"row", slice_builtin(BuiltinSlice::Row, 2)},
+    {"sub_col", slice_builtin(BuiltinSlice::SubCol, 4)},
+    {"sub_row", slice_builtin(BuiltinSlice::SubRow, 4)},
+    {"block", slice_builtin(BuiltinSlice::Block, 5)},
+    {"diagonal", slice_builtin(BuiltinSlice::Diagonal, 1)},
+    // Reshapes on the same policy: identity or transpose cell maps. Integer
+    // containers convert to real everywhere except to_array_1d, which keeps
+    // the element kind.
+    {"transpose", slice_builtin(BuiltinSlice::Transpose, 1)},
+    {"Transpose__", slice_builtin(BuiltinSlice::Transpose, 1)},
+    {"to_vector", slice_builtin(BuiltinSlice::ToVector, 1)},
+    {"to_row_vector", slice_builtin(BuiltinSlice::ToRowVector, 1)},
+    {"to_vector_array", slice_builtin(BuiltinSlice::ToVectorArray, 1)},
+    {"to_row_vector_array", slice_builtin(BuiltinSlice::ToRowVectorArray, 1)},
+    {"to_matrix", slice_builtin(BuiltinSlice::ToMatrix, 1)},
+    {"to_matrix", slice_builtin(BuiltinSlice::ToMatrix, 3)},
+    {"to_matrix", slice_builtin(BuiltinSlice::ToMatrix, 4)},
+    {"to_array_1d", slice_builtin(BuiltinSlice::ToArray1d, 1)},
+    {"to_array_1d", slice_builtin(BuiltinSlice::ToArray1d, 1, kInt)},
+    {"to_array_2d", slice_builtin(BuiltinSlice::ToArray2d, 1)},
+    // Expansions: broadcasts and concatenations. The graph keeps its
+    // specialized lowerings (dynamic rep extents, the dedicated broadcast
+    // kernels, append_array's data-value observations); the interpreter and
+    // register machine execute the shared resolver's maps.
+    {"rep_vector", slice_builtin(BuiltinSlice::RepVector, 2)},
+    {"rep_row_vector", slice_builtin(BuiltinSlice::RepRowVector, 2)},
+    {"rep_matrix", slice_builtin(BuiltinSlice::RepMatrix, 2)},
+    {"rep_matrix", slice_builtin(BuiltinSlice::RepMatrix, 3)},
+    {"rep_array", slice_builtin(BuiltinSlice::RepArray, 2)},
+    {"rep_array", slice_builtin(BuiltinSlice::RepArray, 2, kInt)},
+    {"rep_array", slice_builtin(BuiltinSlice::RepArray, 3)},
+    {"rep_array", slice_builtin(BuiltinSlice::RepArray, 3, kInt)},
+    {"rep_array", slice_builtin(BuiltinSlice::RepArray, 4)},
+    {"rep_array", slice_builtin(BuiltinSlice::RepArray, 4, kInt)},
+    {"append_row", append_builtin(BuiltinSlice::AppendRow)},
+    {"append_col", append_builtin(BuiltinSlice::AppendCol)},
+    {"append_array", append_builtin(BuiltinSlice::AppendArray)},
+    {"append_array", append_builtin(BuiltinSlice::AppendArray, kInt)},
+};
+
+constexpr DensityRow kDensityRows[] = {
+    {"hypergeometric_lpmf",
+     all_integer_spec(4, AllIntegerDensity::HypergeometricLpmf)},
+    {"discrete_range_lpmf",
+     all_integer_spec(3, AllIntegerDensity::DiscreteRangeLpmf)},
+    {"discrete_range_cdf",
+     all_integer_spec(3, AllIntegerDensity::DiscreteRangeCdf)},
+    {"discrete_range_lcdf",
+     all_integer_spec(3, AllIntegerDensity::DiscreteRangeLcdf)},
+    {"discrete_range_lccdf",
+     all_integer_spec(3, AllIntegerDensity::DiscreteRangeLccdf)},
+#define STANLI_DENSITY_ENTRY(code, fn, n) {#fn, {code, n, 0}},
+    STANLI_STDLIB_DENSITY_LIST(STANLI_DENSITY_ENTRY)
+        STANLI_SCALAR_CDF_LIST(STANLI_DENSITY_ENTRY)
+#undef STANLI_DENSITY_ENTRY
+#define STANLI_STDLIB_LPMF_ENTRY(code, fn, n_int, n_real)            \
+  {#fn,                                                              \
+   {code, (n_int) + (n_real), n_int, false, DensityShape::Plain, -1, \
+    (n_int) == 1}},
+            STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_ENTRY)
+#undef STANLI_STDLIB_LPMF_ENTRY
+#define STANLI_INT_CDF_ENTRY(code, fn, nreal) \
+  {#fn, {code, nreal + 1, 1, false, DensityShape::Plain, -1, true}},
+                STANLI_INT_CDF_LIST(STANLI_INT_CDF_ENTRY)
+#undef STANLI_INT_CDF_ENTRY
+#define STANLI_TWO_INT_CDF_ENTRY(code, fn, nreal) {#fn, {code, nreal + 2, 2}},
+                    STANLI_TWO_INT_CDF_LIST(STANLI_TWO_INT_CDF_ENTRY)
+#undef STANLI_TWO_INT_CDF_ENTRY
+#define STANLI_TAIL_CDF_ENTRY(code, fn, n) \
+  {#fn, {code, n, 0, false, DensityShape::Plain, (1 << n) - 1}},
+                        STANLI_TAIL_CDF_LIST(STANLI_TAIL_CDF_ENTRY)
+#undef STANLI_TAIL_CDF_ENTRY
+#define STANLI_TAIL_INT_CDF_ENTRY(code, fn, nreal) \
+  {#fn,                                            \
+   {code, nreal + 1, 1, false, DensityShape::Plain, (1 << nreal) - 1, true}},
+                            STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_ENTRY)
+#undef STANLI_TAIL_INT_CDF_ENTRY
+                                {"ordered_logistic_lpmf",
+                                 {OP_ORDERED_LOGISTIC_LPMF, 3, 1, false,
+                                  DensityShape::VectorizedVectors, -1, false, 0,
+                                  DensityEvaluationPolicy::GraphKernel,
+                                  AllIntegerDensity::None, 0x2}},
+    {"categorical_lpmf",
+     {OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical}},
+    {"categorical_logit_lpmf", categorical_logit_spec()},
+    {"poisson_log_glm_lpmf",
+     {OP_POISSON_LOG_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1, true}},
+    {"neg_binomial_2_log_glm_lpmf",
+     {OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, 5, 1, true, DensityShape::Plain, -1,
+      true}},
+    {"bernoulli_logit_glm_lpmf",
+     {OP_BERNOULLI_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1, true}},
+    {"categorical_logit_glm_lpmf",
+     {OP_CATEGORICAL_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1,
+      true}},
+    {"ordered_logistic_glm_lpmf",
+     {OP_ORDERED_LOGISTIC_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1, true}},
+    {"normal_id_glm_lpdf",
+     {OP_NORMAL_ID_GLM_LPDF, 5, 0, true, DensityShape::Plain, -1, false, 1}},
+    {"multi_normal_cholesky_lpdf",
+     vectorized_mvt_spec(OP_MULTI_NORMAL_CHOL_LPDF, 3, 0x3)},
+    {"multi_normal_lpdf", vectorized_mvt_spec(OP_MULTI_NORMAL_LPDF, 3, 0x3)},
+    {"ordered_probit_lpmf",
+     {OP_ORDERED_PROBIT_LPMF, 3, 1, false, DensityShape::VectorizedVectors, -1,
+      false, 0, DensityEvaluationPolicy::GraphKernel, AllIntegerDensity::None,
+      0x2}},
+    {"wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain}},
+    // Stdlib-migrated densities (inlined from runtime/stdlib/matrix/; no C++
+    // kernel opcode; retained here for mir_reader arity validation and
+    // dump_function_specs signature coverage).
+    {"poisson_binomial_lpmf", {OP_COUNT_, 2, 1}},
+    {"poisson_binomial_cdf", {OP_COUNT_, 2, 1}},
+    {"poisson_binomial_lcdf", {OP_COUNT_, 2, 1}},
+    {"poisson_binomial_lccdf", {OP_COUNT_, 2, 1}},
+    {"binomial_logit_glm_lpmf", {OP_COUNT_, 5, 2}},
+    {"dirichlet_lpdf", {OP_COUNT_, 2, 0}},
+    {"multi_normal_prec_lpdf", {OP_COUNT_, 3, 0}},
+    {"lkj_corr_cholesky_lpdf", {OP_COUNT_, 2, 0}},
+    {"lkj_corr_lpdf", {OP_COUNT_, 2, 0}},
+    {"lkj_cov_lpdf", {OP_COUNT_, 4, 0}},
+    {"multi_gp_lpdf", {OP_COUNT_, 3, 0}},
+    {"multi_gp_cholesky_lpdf", {OP_COUNT_, 3, 0}},
+    {"multi_student_t_lpdf", {OP_COUNT_, 4, 0}},
+    {"multi_student_t_cholesky_lpdf", {OP_COUNT_, 4, 0}},
+    {"multinomial_lpmf", {OP_COUNT_, 2, 1}},
+    {"multinomial_logit_lpmf", {OP_COUNT_, 2, 1}},
+    {"dirichlet_multinomial_lpmf", {OP_COUNT_, 2, 1}},
+    {"wishart_lpdf", {OP_COUNT_, 3, 0}},
+    {"inv_wishart_lpdf", {OP_COUNT_, 3, 0}},
+    {"wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
+    {"inv_wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
+};
 
 }  // namespace
 
@@ -391,546 +906,19 @@ bool FunctionSpec::accepts(size_t call_arity,
 const std::vector<FunctionSpec>& function_specs() {
   static const std::vector<FunctionSpec> entries = [] {
     std::vector<FunctionSpec> result;
-    result.reserve(512);
-    const auto builtin = [&](std::string_view name, BuiltinSpec spec) {
-      result.emplace_back(name, std::move(spec));
-    };
-    builtin("log_sum_exp", real_binary_builtin(OP_LSE2));
-    builtin("log_diff_exp", real_binary_builtin(OP_LOG_DIFF_EXP));
-    builtin("Plus__", real_binary_builtin(OP_ADD));
-    builtin("Minus__", real_binary_builtin(OP_SUB));
-    builtin("Divide__", real_binary_builtin(OP_DIV));
-    builtin("EltTimes__", real_binary_builtin(OP_MUL));
-    builtin("EltDivide__", real_binary_builtin(OP_DIV));
-    builtin("Pow__", real_binary_builtin(OP_POW));
-    builtin("EltPow__", real_binary_builtin(OP_POW));
-    builtin("pow", real_binary_builtin(OP_POW));
-    builtin("add", real_binary_builtin(OP_ADD));
-    builtin("subtract", real_binary_builtin(OP_SUB));
-    builtin("divide", real_binary_builtin(OP_DIV));
-    builtin("elt_multiply", real_binary_builtin(OP_MUL));
-    builtin("elt_divide", real_binary_builtin(OP_DIV));
-    builtin("Plus__", integer_binary_builtin(OP_ADD));
-    builtin("Minus__", integer_binary_builtin(OP_SUB));
-    builtin("Times__", integer_binary_builtin(OP_MUL));
-    builtin("Divide__", integer_binary_builtin(OP_DIV));
-    builtin("IntDivide__", integer_binary_builtin(OP_DIV));
-    builtin("EltTimes__", integer_binary_builtin(OP_MUL));
-    builtin("EltDivide__", integer_binary_builtin(OP_DIV));
-    builtin("add", integer_binary_builtin(OP_ADD));
-    builtin("subtract", integer_binary_builtin(OP_SUB));
-    builtin("divide", integer_binary_builtin(OP_DIV));
-    builtin("multiply", integer_binary_builtin(OP_MUL));
-    builtin("elt_multiply", integer_binary_builtin(OP_MUL));
-    builtin("elt_divide", integer_binary_builtin(OP_DIV));
-#define STANLI_BUILTIN_REAL_BINARY(code, fn_name, fn) \
-  builtin(#fn_name, real_binary_builtin(code));
-    STANLI_SCALAR_BINARY_LIST(STANLI_BUILTIN_REAL_BINARY)
-#undef STANLI_BUILTIN_REAL_BINARY
-    builtin("multiply_log", real_binary_builtin(OP_LMULTIPLY));
-    // Stan Math spellings of names the scalar lists hold as lchoose and abs.
-    builtin("binomial_coefficient_log", real_binary_builtin(OP_LCHOOSE));
-#define STANLI_BUILTIN_INT_FIRST(code, fn_name, fn) \
-  builtin(#fn_name, mixed_binary_builtin(code, true));
-    STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_BUILTIN_INT_FIRST)
-#undef STANLI_BUILTIN_INT_FIRST
-#define STANLI_BUILTIN_INT_SECOND(code, fn_name, fn) \
-  builtin(#fn_name, mixed_binary_builtin(code, false));
-    STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_BUILTIN_INT_SECOND)
-#undef STANLI_BUILTIN_INT_SECOND
-#define STANLI_BUILTIN_INTEGER_BINARY(code, fn_name, fn) \
-  builtin(#fn_name, integer_binary_builtin(code));
-    STANLI_SCALAR_BINARY_INTEGER_LIST(STANLI_BUILTIN_INTEGER_BINARY)
-#undef STANLI_BUILTIN_INTEGER_BINARY
-#define STANLI_BUILTIN_UNARY(code, fn_name, value, delta, topology) \
-  builtin(#fn_name, unary_builtin(code));
-    STANLI_SCALAR_UNARY_LIST(STANLI_BUILTIN_UNARY)
-#undef STANLI_BUILTIN_UNARY
-    builtin("PMinus__", unary_builtin(OP_NEG));
-    builtin("minus", unary_builtin(OP_NEG));
-    builtin("PMinus__", integer_unary_builtin(OP_NEG));
-    builtin("minus", integer_unary_builtin(OP_NEG));
-    builtin("abs", integer_unary_builtin(OP_ABS));
-    builtin("to_int", integer_unary_builtin(OP_TO_INT));
-    builtin("to_int", {OP_TO_INT,
-                       1,
-                       {BuiltinArgumentKind::Real},
-                       FunctionArgumentKind::Integer,
-                       BuiltinShapePolicy::Elementwise,
-                       BuiltinCompatibilityPolicy::LogicalShape,
-                       0});
-    builtin("fabs", unary_builtin(OP_ABS));
-    builtin("std_normal_qf", unary_builtin(OP_INV_PHI));
-    builtin("trigamma", unary_builtin(OP_TRIGAMMA));
-    builtin("exp", unary_builtin(OP_EXPV));
-    builtin("log", unary_builtin(OP_LOGV));
-    builtin("inv_logit", unary_builtin(OP_INV_LOGIT));
-    builtin("logit", unary_builtin(OP_LOGIT));
-    builtin("sqrt", unary_builtin(OP_SQRT));
-    builtin("square", unary_builtin(OP_SQUARE));
-    builtin("log1m", unary_builtin(OP_LOG1M));
-    builtin("student_t_qf",
-            {OP_STUDENT_T_QF,
-             4,
-             {BuiltinArgumentKind::Real, BuiltinArgumentKind::Real,
-              BuiltinArgumentKind::Real, BuiltinArgumentKind::Real},
-             FunctionArgumentKind::Real,
-             BuiltinShapePolicy::Elementwise,
-             BuiltinCompatibilityPolicy::LaneCount,
-             0xf});
-    builtin("softmax", unary_builtin(OP_SOFTMAX));
-    builtin("tanh", unary_builtin(OP_TANHV));
-    builtin("cumulative_sum", unary_builtin(OP_CUMSUM));
-    builtin("log_softmax", unary_builtin(OP_LOG_SOFTMAX));
-    builtin("sort_asc", sort_builtin(OP_SORT_ASC, BuiltinOrdering::SortAsc));
-    builtin("sort_asc", sort_builtin(OP_SORT_ASC, BuiltinOrdering::SortAsc,
-                                     BuiltinArgumentKind::Integer));
-    builtin("sort_desc", sort_builtin(OP_SORT_DESC, BuiltinOrdering::SortDesc));
-    builtin("sort_desc", sort_builtin(OP_SORT_DESC, BuiltinOrdering::SortDesc,
-                                      BuiltinArgumentKind::Integer));
-    builtin("sort_indices_asc",
-            ordering_builtin(BuiltinOrdering::IndicesAsc, 1));
-    builtin("sort_indices_asc", ordering_builtin(BuiltinOrdering::IndicesAsc, 1,
-                                                 BuiltinArgumentKind::Integer));
-    builtin("sort_indices_desc",
-            ordering_builtin(BuiltinOrdering::IndicesDesc, 1));
-    builtin("sort_indices_desc",
-            ordering_builtin(BuiltinOrdering::IndicesDesc, 1,
-                             BuiltinArgumentKind::Integer));
-    builtin("rank", ordering_builtin(BuiltinOrdering::Rank, 2));
-    builtin("rank", ordering_builtin(BuiltinOrdering::Rank, 2,
-                                     BuiltinArgumentKind::Integer));
-    // Whole-container-to-scalar reductions. sum's integer-container overload
-    // and prod/min/max's provenance-aware phased lowerings stay outside the
-    // registry deliberately.
-    builtin("sum", reduction_builtin(OP_SUM_VEC));
-    builtin("mean", reduction_builtin(OP_MEAN));
-    builtin("sd", reduction_builtin(OP_SD));
-    builtin("variance", reduction_builtin(OP_VARIANCE));
-    builtin("log_sum_exp", reduction_builtin(OP_LOG_SUM_EXP));
-    builtin("dot_product", paired_reduction_builtin(2));
-    builtin("dot_self", paired_reduction_builtin(1));
-    builtin("squared_distance", paired_reduction_builtin(2, true));
-    // Grouped dots: one dot per column or row through the shared grouped
-    // kernel, whose in-order accumulation matches the AoS reverse-mode
-    // overloads CmdStan's model block instantiates.
-    builtin("columns_dot_product",
-            grouped_dot_builtin(BuiltinSlice::ColumnsDot, 2));
-    builtin("rows_dot_product", grouped_dot_builtin(BuiltinSlice::RowsDot, 2));
-    builtin("columns_dot_self",
-            grouped_dot_builtin(BuiltinSlice::ColumnsDot, 1));
-    builtin("rows_dot_self", grouped_dot_builtin(BuiltinSlice::RowsDot, 1));
-    // Dense linear algebra with a dedicated kernel per name. The composite
-    // lowerings (tcrossprod, diag_pre/post_multiply, quad_form_diag), the
-    // solves the division operators share, and gp_exp_quad_cov's
-    // array-argument inference stay on their specialized paths.
-    // Shaped multiplication and the linear solves. Times__ also carries the
-    // integer scalar overload registered above; the operator spellings and
-    // the library names share one descriptor each, like the predicates.
-    builtin("Times__", product_builtin());
-    builtin("multiply", product_builtin());
-    builtin("mdivide_left",
-            solve_builtin(OP_MDIVIDE_LEFT, true, BuiltinSolveKind::Plain));
-    builtin("mdivide_right",
-            solve_builtin(OP_MDIVIDE_RIGHT, false, BuiltinSolveKind::Plain));
-    builtin("mdivide_left_spd",
-            solve_builtin(OP_MDIVIDE_LEFT_SPD, true, BuiltinSolveKind::Spd));
-    builtin("mdivide_right_spd",
-            solve_builtin(OP_MDIVIDE_RIGHT_SPD, false, BuiltinSolveKind::Spd));
-    builtin("mdivide_left_tri_low", solve_builtin(OP_MDIVIDE_LEFT_TRI_LOW, true,
-                                                  BuiltinSolveKind::TriLow));
-    builtin("mdivide_right_tri_low",
-            solve_builtin(OP_MDIVIDE_RIGHT_TRI_LOW, false,
-                          BuiltinSolveKind::TriLow));
-    builtin("LDivide__",
-            solve_builtin(OP_MDIVIDE_LEFT, true, BuiltinSolveKind::Plain));
-    builtin("cholesky_decompose",
-            matrix_builtin(BuiltinMatrixOp::CholeskyDecompose, OP_CHOLESKY, 1));
-    builtin("matrix_exp",
-            matrix_builtin(BuiltinMatrixOp::MatrixExp, OP_MATRIX_EXP, 1));
-    builtin("inverse", matrix_builtin(BuiltinMatrixOp::Inverse, OP_INVERSE, 1));
-    builtin("inverse_spd",
-            matrix_builtin(BuiltinMatrixOp::InverseSpd, OP_INVERSE_SPD, 1));
-    builtin("log_determinant", matrix_builtin(BuiltinMatrixOp::LogDeterminant,
-                                              OP_LOG_DETERMINANT, 1));
-    builtin("eigenvalues_sym", matrix_builtin(BuiltinMatrixOp::EigenvaluesSym,
-                                              OP_EIGENVALUES_SYM, 1));
-    builtin("eigenvectors_sym", matrix_builtin(BuiltinMatrixOp::EigenvectorsSym,
-                                               OP_EIGENVECTORS_SYM, 1));
-    builtin("crossprod",
-            matrix_builtin(BuiltinMatrixOp::Crossprod, OP_CROSSPROD, 1));
-    builtin("multiply_lower_tri_self_transpose",
-            matrix_builtin(BuiltinMatrixOp::MultiplyLowerTriSelfTranspose,
-                           OP_MULT_LOWER_TRI_SELF_TRANSPOSE, 1));
-    builtin("diag_matrix",
-            matrix_builtin(BuiltinMatrixOp::DiagMatrix, OP_DIAG_MATRIX, 1));
-    builtin("add_diag",
-            matrix_builtin(BuiltinMatrixOp::AddDiag, OP_ADD_DIAG, 2));
-    builtin("quad_form",
-            matrix_builtin(BuiltinMatrixOp::QuadForm, OP_QUAD_FORM, 2));
-    builtin("quad_form_sym",
-            matrix_builtin(BuiltinMatrixOp::QuadFormSym, OP_QUAD_FORM_SYM, 2));
-    builtin("determinant",
-            matrix_builtin(BuiltinMatrixOp::Determinant, OP_DETERMINANT, 1));
-    builtin("log_determinant_spd",
-            matrix_builtin(BuiltinMatrixOp::LogDeterminantSpd,
-                           OP_LOG_DETERMINANT_SPD, 1));
-    builtin("chol2inv",
-            matrix_builtin(BuiltinMatrixOp::Chol2inv, OP_CHOL2INV, 1));
-    builtin("generalized_inverse",
-            matrix_builtin(BuiltinMatrixOp::GeneralizedInverse,
-                           OP_GENERALIZED_INVERSE, 1));
-    builtin("qr_Q", matrix_builtin(BuiltinMatrixOp::QrQ, OP_QR_Q, 1));
-    // Tuple results, packed one after another; only a MultiAssign calls them.
-    builtin("qr", matrix_builtin(BuiltinMatrixOp::Qr, OP_QR, 1));
-    builtin("qr_thin", matrix_builtin(BuiltinMatrixOp::QrThin, OP_QR_THIN, 1));
-    builtin("eigendecompose_sym",
-            matrix_builtin(BuiltinMatrixOp::EigendecomposeSym,
-                           OP_EIGENDECOMPOSE_SYM, 1));
-    builtin("svd", matrix_builtin(BuiltinMatrixOp::Svd, OP_SVD, 1));
-    builtin("qr_R", matrix_builtin(BuiltinMatrixOp::QrR, OP_QR_R, 1));
-    builtin("qr_thin_Q",
-            matrix_builtin(BuiltinMatrixOp::QrThinQ, OP_QR_THIN_Q, 1));
-    builtin("qr_thin_R",
-            matrix_builtin(BuiltinMatrixOp::QrThinR, OP_QR_THIN_R, 1));
-    builtin("matrix_power", matrix_power_builtin());
-    builtin("quantile", quantile_builtin());
-    // Stdlib-migrated matrix functions (no C++ kernel opcode; retained here for
-    // mir_reader arity validation and dump_function_specs signature coverage).
-    builtin("trace_quad_form",
-            matrix_builtin(BuiltinMatrixOp::None, OP_COUNT_, 2));
-    builtin("trace_gen_quad_form",
-            matrix_builtin(BuiltinMatrixOp::None, OP_COUNT_, 3));
-    builtin("matrix_exp_multiply",
-            matrix_builtin(BuiltinMatrixOp::MatrixExpMultiply,
-                           OP_MATRIX_EXP_MULTIPLY, 2));
-    builtin("scale_matrix_exp_multiply",
-            matrix_builtin(BuiltinMatrixOp::ScaleMatrixExpMultiply,
-                           OP_SCALE_MATRIX_EXP_MULTIPLY, 3));
-    builtin("trace_dot",
-            matrix_builtin(BuiltinMatrixOp::TraceDot, OP_TRACE_DOT, 2));
-    builtin("trace", matrix_builtin(BuiltinMatrixOp::Trace, OP_TRACE, 1));
-    builtin("norm1", matrix_builtin(BuiltinMatrixOp::Norm1, OP_NORM1, 1));
-    builtin("norm2", matrix_builtin(BuiltinMatrixOp::Norm2, OP_NORM2, 1));
-    builtin("distance",
-            matrix_builtin(BuiltinMatrixOp::Distance, OP_DISTANCE, 2));
-    builtin("inc_beta",
-            matrix_builtin(BuiltinMatrixOp::IncBeta, OP_INC_BETA, 3));
-    builtin("inv_inc_beta",
-            matrix_builtin(BuiltinMatrixOp::InvIncBeta, OP_INV_INC_BETA, 3));
-    builtin("hypergeometric_2F1",
-            matrix_builtin(BuiltinMatrixOp::Hypergeometric2F1,
-                           OP_HYPERGEOMETRIC_2F1, 4));
-    builtin("hypergeometric_3F2",
-            matrix_builtin(BuiltinMatrixOp::Hypergeometric3F2,
-                           OP_HYPERGEOMETRIC_3F2, 3));
-    builtin("log_mix",
-            matrix_builtin(BuiltinMatrixOp::LogMix, OP_LOG_MIX_VEC, 2));
-    builtin("hmm_marginal",
-            matrix_builtin(BuiltinMatrixOp::HmmMarginal, OP_HMM_MARGINAL, 3));
-    builtin("hmm_hidden_state_prob",
-            matrix_builtin(BuiltinMatrixOp::HmmHiddenStateProb,
-                           OP_HMM_HIDDEN_STATE_PROB, 3));
-    builtin("hypergeometric_pFq",
-            matrix_builtin(BuiltinMatrixOp::HypergeometricPFq,
-                           OP_HYPERGEOMETRIC_PFQ, 3));
-    // Shape queries: integer answers read from logical geometry alone.
-    builtin("rows", shape_query_builtin(BuiltinShapeQueryKind::Rows));
-    builtin("cols", shape_query_builtin(BuiltinShapeQueryKind::Cols));
-    builtin("size", shape_query_builtin(BuiltinShapeQueryKind::Size));
-    builtin("size", shape_query_builtin(BuiltinShapeQueryKind::Size,
-                                        BuiltinArgumentKind::Integer));
-    builtin("num_elements",
-            shape_query_builtin(BuiltinShapeQueryKind::NumElements));
-    builtin("num_elements",
-            shape_query_builtin(BuiltinShapeQueryKind::NumElements,
-                                BuiltinArgumentKind::Integer));
-    builtin("dims", shape_query_builtin(BuiltinShapeQueryKind::Dims));
-    builtin("dims", shape_query_builtin(BuiltinShapeQueryKind::Dims,
-                                        BuiltinArgumentKind::Integer));
-    // Predicates: the operator spellings and their logical_* library names
-    // share one descriptor each, so both dispatch identically everywhere.
-    builtin("Equals__", predicate_builtin(BuiltinPredicate::Eq, 2));
-    builtin("logical_eq", predicate_builtin(BuiltinPredicate::Eq, 2));
-    builtin("NEquals__", predicate_builtin(BuiltinPredicate::Neq, 2));
-    builtin("logical_neq", predicate_builtin(BuiltinPredicate::Neq, 2));
-    builtin("Less__", predicate_builtin(BuiltinPredicate::Lt, 2));
-    builtin("logical_lt", predicate_builtin(BuiltinPredicate::Lt, 2));
-    builtin("Leq__", predicate_builtin(BuiltinPredicate::Lte, 2));
-    builtin("logical_lte", predicate_builtin(BuiltinPredicate::Lte, 2));
-    builtin("Greater__", predicate_builtin(BuiltinPredicate::Gt, 2));
-    builtin("logical_gt", predicate_builtin(BuiltinPredicate::Gt, 2));
-    builtin("Geq__", predicate_builtin(BuiltinPredicate::Gte, 2));
-    builtin("logical_gte", predicate_builtin(BuiltinPredicate::Gte, 2));
-    builtin("logical_and", predicate_builtin(BuiltinPredicate::And, 2));
-    builtin("logical_or", predicate_builtin(BuiltinPredicate::Or, 2));
-    builtin("PNot__", predicate_builtin(BuiltinPredicate::Negation, 1));
-    builtin("logical_negation",
-            predicate_builtin(BuiltinPredicate::Negation, 1));
-    builtin("is_nan", predicate_builtin(BuiltinPredicate::IsNan, 1));
-    builtin("is_inf", predicate_builtin(BuiltinPredicate::IsInf, 1));
-    builtin("int_step", predicate_builtin(BuiltinPredicate::IntStep, 1));
-    // The scalar RNG families. The container draws (multi_normal_rng,
-    // dirichlet_rng, categorical_rng and the LibraryRng table in
-    // rng_draw.cpp) stay on their own paths.
-    builtin("poisson_log_rng", rng_builtin(ScalarRng::PoissonLog));
-    builtin("uniform_rng", rng_builtin(ScalarRng::Uniform));
-    builtin("bernoulli_rng", rng_builtin(ScalarRng::Bernoulli));
-    builtin("normal_rng", rng_builtin(ScalarRng::Normal));
-    builtin("lognormal_rng", rng_builtin(ScalarRng::Lognormal));
-    builtin("binomial_rng", rng_builtin(ScalarRng::Binomial));
-    builtin("gumbel_rng", rng_builtin(ScalarRng::Gumbel));
-    builtin("beta_binomial_rng", rng_builtin(ScalarRng::BetaBinomial));
-    builtin("exponential_rng", rng_builtin(ScalarRng::Exponential));
-    builtin("poisson_rng", rng_builtin(ScalarRng::Poisson));
-    builtin("student_t_rng", rng_builtin(ScalarRng::StudentT));
-    builtin("bernoulli_logit_rng", rng_builtin(ScalarRng::BernoulliLogit));
-    builtin("std_normal_rng", rng_builtin(ScalarRng::StdNormal));
-    builtin("gamma_rng", rng_builtin(ScalarRng::Gamma));
-    builtin("inv_gamma_rng", rng_builtin(ScalarRng::InvGamma));
-    builtin("beta_rng", rng_builtin(ScalarRng::Beta));
-    builtin("chi_square_rng", rng_builtin(ScalarRng::ChiSquare));
-    builtin("cauchy_rng", rng_builtin(ScalarRng::Cauchy));
-    builtin("double_exponential_rng",
-            rng_builtin(ScalarRng::DoubleExponential));
-    builtin("logistic_rng", rng_builtin(ScalarRng::Logistic));
-    builtin("weibull_rng", rng_builtin(ScalarRng::Weibull));
-    builtin("neg_binomial_2_rng", rng_builtin(ScalarRng::NegBinomial2));
-    builtin("neg_binomial_2_log_rng", rng_builtin(ScalarRng::NegBinomial2Log));
-    builtin("yule_simon_rng", rng_builtin(ScalarRng::YuleSimon));
-    builtin("beta_neg_binomial_rng", rng_builtin(ScalarRng::BetaNegBinomial));
-    builtin("beta_proportion_rng", rng_builtin(ScalarRng::BetaProportion));
-    builtin("discrete_range_rng", rng_builtin(ScalarRng::DiscreteRange));
-    builtin("exp_mod_normal_rng", rng_builtin(ScalarRng::ExpModNormal));
-    builtin("frechet_rng", rng_builtin(ScalarRng::Frechet));
-    builtin("inv_chi_square_rng", rng_builtin(ScalarRng::InvChiSquare));
-    builtin("loglogistic_rng", rng_builtin(ScalarRng::Loglogistic));
-    builtin("neg_binomial_rng", rng_builtin(ScalarRng::NegBinomial));
-    builtin("pareto_rng", rng_builtin(ScalarRng::Pareto));
-    builtin("pareto_type_2_rng", rng_builtin(ScalarRng::ParetoType2));
-    builtin("rayleigh_rng", rng_builtin(ScalarRng::Rayleigh));
-    builtin("scaled_inv_chi_square_rng",
-            rng_builtin(ScalarRng::ScaledInvChiSquare));
-    builtin("skew_double_exponential_rng",
-            rng_builtin(ScalarRng::SkewDoubleExponential));
-    builtin("skew_normal_rng", rng_builtin(ScalarRng::SkewNormal));
-    builtin("von_mises_rng", rng_builtin(ScalarRng::VonMises));
-
-    constexpr auto kInt = BuiltinArgumentKind::Integer;
-    constexpr auto kReal = BuiltinArgumentKind::Real;
-    constexpr auto kVec = FunctionContainerKind::Vector;
-    constexpr auto kRow = FunctionContainerKind::RowVector;
-    constexpr auto kArr = FunctionContainerKind::Array;
-    builtin("zeros_vector",
-            constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kVec));
-    builtin("zeros_row_vector",
-            constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kRow));
-    builtin("zeros_int_array",
-            constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kArr,
-                                FunctionArgumentKind::Integer));
-    builtin("zeros_array",
-            constructor_builtin(BuiltinConstructor::Zeros, 1, {kInt}, kArr));
-    builtin("ones_array",
-            constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kArr));
-    builtin("ones_vector",
-            constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kVec));
-    builtin("ones_row_vector",
-            constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kRow));
-    builtin("ones_int_array",
-            constructor_builtin(BuiltinConstructor::Ones, 1, {kInt}, kArr,
-                                FunctionArgumentKind::Integer));
-    builtin("linspaced_vector",
-            constructor_builtin(BuiltinConstructor::LinSpaced, 3,
-                                {kInt, kReal, kReal}, kVec));
-    builtin("linspaced_row_vector",
-            constructor_builtin(BuiltinConstructor::LinSpaced, 3,
-                                {kInt, kReal, kReal}, kRow));
-    builtin("linspaced_array",
-            constructor_builtin(BuiltinConstructor::LinSpaced, 3,
-                                {kInt, kReal, kReal}, kArr));
-    builtin("linspaced_int_array",
-            constructor_builtin(BuiltinConstructor::LinSpaced, 3,
-                                {kInt, kInt, kInt}, kArr,
-                                FunctionArgumentKind::Integer));
-    builtin("identity_matrix",
-            constructor_builtin(BuiltinConstructor::Identity, 1, {kInt},
-                                FunctionContainerKind::Matrix));
-    builtin("one_hot_vector", constructor_builtin(BuiltinConstructor::OneHot, 2,
-                                                  {kInt, kInt}, kVec));
-    builtin(
-        "one_hot_row_vector",
-        constructor_builtin(BuiltinConstructor::OneHot, 2, {kInt, kInt}, kRow));
-    builtin("one_hot_array", constructor_builtin(BuiltinConstructor::OneHot, 2,
-                                                 {kInt, kInt}, kArr));
-    builtin("one_hot_int_array",
-            constructor_builtin(BuiltinConstructor::OneHot, 2, {kInt, kInt},
-                                kArr, FunctionArgumentKind::Integer));
-    builtin("uniform_simplex",
-            constructor_builtin(BuiltinConstructor::UniformSimplex, 1, {kInt},
-                                kVec));
-
-    // Slice/view selections resolved through builtin_slice_map. head, tail,
-    // segment, and reverse keep an integer container's element kind, so each
-    // registers both element variants.
-    builtin("head", slice_builtin(BuiltinSlice::Head, 2));
-    builtin("head", slice_builtin(BuiltinSlice::Head, 2, kInt));
-    builtin("tail", slice_builtin(BuiltinSlice::Tail, 2));
-    builtin("tail", slice_builtin(BuiltinSlice::Tail, 2, kInt));
-    builtin("segment", slice_builtin(BuiltinSlice::Segment, 3));
-    builtin("segment", slice_builtin(BuiltinSlice::Segment, 3, kInt));
-    builtin("reverse", slice_builtin(BuiltinSlice::Reverse, 1));
-    builtin("reverse", slice_builtin(BuiltinSlice::Reverse, 1, kInt));
-    builtin("col", slice_builtin(BuiltinSlice::Col, 2));
-    builtin("row", slice_builtin(BuiltinSlice::Row, 2));
-    builtin("sub_col", slice_builtin(BuiltinSlice::SubCol, 4));
-    builtin("sub_row", slice_builtin(BuiltinSlice::SubRow, 4));
-    builtin("block", slice_builtin(BuiltinSlice::Block, 5));
-    builtin("diagonal", slice_builtin(BuiltinSlice::Diagonal, 1));
-    // Reshapes on the same policy: identity or transpose cell maps. Integer
-    // containers convert to real everywhere except to_array_1d, which keeps
-    // the element kind.
-    builtin("transpose", slice_builtin(BuiltinSlice::Transpose, 1));
-    builtin("Transpose__", slice_builtin(BuiltinSlice::Transpose, 1));
-    builtin("to_vector", slice_builtin(BuiltinSlice::ToVector, 1));
-    builtin("to_row_vector", slice_builtin(BuiltinSlice::ToRowVector, 1));
-    builtin("to_vector_array", slice_builtin(BuiltinSlice::ToVectorArray, 1));
-    builtin("to_row_vector_array",
-            slice_builtin(BuiltinSlice::ToRowVectorArray, 1));
-    builtin("to_matrix", slice_builtin(BuiltinSlice::ToMatrix, 1));
-    builtin("to_matrix", slice_builtin(BuiltinSlice::ToMatrix, 3));
-    builtin("to_matrix", slice_builtin(BuiltinSlice::ToMatrix, 4));
-    builtin("to_array_1d", slice_builtin(BuiltinSlice::ToArray1d, 1));
-    builtin("to_array_1d", slice_builtin(BuiltinSlice::ToArray1d, 1, kInt));
-    builtin("to_array_2d", slice_builtin(BuiltinSlice::ToArray2d, 1));
-    // Expansions: broadcasts and concatenations. The graph keeps its
-    // specialized lowerings (dynamic rep extents, the dedicated broadcast
-    // kernels, append_array's data-value observations); the interpreter and
-    // register machine execute the shared resolver's maps.
-    builtin("rep_vector", slice_builtin(BuiltinSlice::RepVector, 2));
-    builtin("rep_row_vector", slice_builtin(BuiltinSlice::RepRowVector, 2));
-    builtin("rep_matrix", slice_builtin(BuiltinSlice::RepMatrix, 2));
-    builtin("rep_matrix", slice_builtin(BuiltinSlice::RepMatrix, 3));
-    builtin("rep_array", slice_builtin(BuiltinSlice::RepArray, 2));
-    builtin("rep_array", slice_builtin(BuiltinSlice::RepArray, 2, kInt));
-    builtin("rep_array", slice_builtin(BuiltinSlice::RepArray, 3));
-    builtin("rep_array", slice_builtin(BuiltinSlice::RepArray, 3, kInt));
-    builtin("rep_array", slice_builtin(BuiltinSlice::RepArray, 4));
-    builtin("rep_array", slice_builtin(BuiltinSlice::RepArray, 4, kInt));
-    builtin("append_row", append_builtin(BuiltinSlice::AppendRow));
-    builtin("append_col", append_builtin(BuiltinSlice::AppendCol));
-    builtin("append_array", append_builtin(BuiltinSlice::AppendArray));
-    builtin("append_array", append_builtin(BuiltinSlice::AppendArray, kInt));
-
-    const auto density = [&](std::string_view name, DensitySpec spec) {
-      spec.size_check = density_size_check(name);
-      result.emplace_back(name, std::move(spec));
-    };
-    density("hypergeometric_lpmf",
-            all_integer_spec(4, AllIntegerDensity::HypergeometricLpmf));
-    density("discrete_range_lpmf",
-            all_integer_spec(3, AllIntegerDensity::DiscreteRangeLpmf));
-    density("discrete_range_cdf",
-            all_integer_spec(3, AllIntegerDensity::DiscreteRangeCdf));
-    density("discrete_range_lcdf",
-            all_integer_spec(3, AllIntegerDensity::DiscreteRangeLcdf));
-    density("discrete_range_lccdf",
-            all_integer_spec(3, AllIntegerDensity::DiscreteRangeLccdf));
-
-#define STANLI_DENSITY_ENTRY(code, fn, n) density(#fn, {code, n, 0});
-    STANLI_STDLIB_DENSITY_LIST(STANLI_DENSITY_ENTRY)
-    STANLI_SCALAR_CDF_LIST(STANLI_DENSITY_ENTRY)
-#undef STANLI_DENSITY_ENTRY
-
-#define STANLI_STDLIB_LPMF_ENTRY(code, fn, n_int, n_real)                    \
-  density(#fn, {code, (n_int) + (n_real), n_int, false, DensityShape::Plain, \
-                -1, (n_int) == 1});
-    STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_ENTRY)
-#undef STANLI_STDLIB_LPMF_ENTRY
-
-#define STANLI_INT_CDF_ENTRY(code, fn, nreal) \
-  density(#fn, {code, nreal + 1, 1, false, DensityShape::Plain, -1, true});
-    STANLI_INT_CDF_LIST(STANLI_INT_CDF_ENTRY)
-#undef STANLI_INT_CDF_ENTRY
-
-#define STANLI_TWO_INT_CDF_ENTRY(code, fn, nreal) \
-  density(#fn, {code, nreal + 2, 2});
-    STANLI_TWO_INT_CDF_LIST(STANLI_TWO_INT_CDF_ENTRY)
-#undef STANLI_TWO_INT_CDF_ENTRY
-
-#define STANLI_TAIL_CDF_ENTRY(code, fn, n) \
-  density(#fn, {code, n, 0, false, DensityShape::Plain, (1 << n) - 1});
-    STANLI_TAIL_CDF_LIST(STANLI_TAIL_CDF_ENTRY)
-#undef STANLI_TAIL_CDF_ENTRY
-
-#define STANLI_TAIL_INT_CDF_ENTRY(code, fn, nreal)              \
-  density(#fn, {code, nreal + 1, 1, false, DensityShape::Plain, \
-                (1 << nreal) - 1, true});
-    STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_ENTRY)
-#undef STANLI_TAIL_INT_CDF_ENTRY
-
-    density(
-        "ordered_logistic_lpmf",
-        {OP_ORDERED_LOGISTIC_LPMF, 3, 1, false, DensityShape::VectorizedVectors,
-         -1, false, 0, DensityEvaluationPolicy::GraphKernel,
-         AllIntegerDensity::None, 0x2});
-    density("categorical_lpmf",
-            {OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical});
-    density("categorical_logit_lpmf", [] {
-      DensitySpec spec{OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical};
-      spec.categorical_logit = true;
-      return spec;
-    }());
-    density("poisson_log_glm_lpmf", {OP_POISSON_LOG_GLM_LPMF, 4, 1, true,
-                                     DensityShape::Plain, -1, true});
-    density("neg_binomial_2_log_glm_lpmf",
-            {OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, 5, 1, true, DensityShape::Plain,
-             -1, true});
-    density("bernoulli_logit_glm_lpmf", {OP_BERNOULLI_LOGIT_GLM_LPMF, 4, 1,
-                                         true, DensityShape::Plain, -1, true});
-    density("categorical_logit_glm_lpmf",
-            {OP_CATEGORICAL_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1,
-             true});
-    density("ordered_logistic_glm_lpmf", {OP_ORDERED_LOGISTIC_GLM_LPMF, 4, 1,
-                                          true, DensityShape::Plain, -1, true});
-    density("normal_id_glm_lpdf", {OP_NORMAL_ID_GLM_LPDF, 5, 0, true,
-                                   DensityShape::Plain, -1, false, 1});
-    density("multi_normal_cholesky_lpdf",
-            vectorized_mvt_spec(OP_MULTI_NORMAL_CHOL_LPDF, 3, 0x3));
-    density("multi_normal_lpdf",
-            vectorized_mvt_spec(OP_MULTI_NORMAL_LPDF, 3, 0x3));
-    density("ordered_probit_lpmf", {OP_ORDERED_PROBIT_LPMF, 3, 1, false,
-                                    DensityShape::VectorizedVectors, -1, false,
-                                    0, DensityEvaluationPolicy::GraphKernel,
-                                    AllIntegerDensity::None, 0x2});
-    density("wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain});
-    // Stdlib-migrated densities (inlined from runtime/stdlib/matrix/; no C++
-    // kernel opcode; retained here for mir_reader arity validation and
-    // dump_function_specs signature coverage).
-    const auto stdlib_density_entry = [&](const char* name, int arity,
-                                          int integer_args) {
-      density(name, {OP_COUNT_, arity, integer_args});
-    };
-    stdlib_density_entry("poisson_binomial_lpmf", 2, 1);
-    stdlib_density_entry("poisson_binomial_cdf", 2, 1);
-    stdlib_density_entry("poisson_binomial_lcdf", 2, 1);
-    stdlib_density_entry("poisson_binomial_lccdf", 2, 1);
-    stdlib_density_entry("binomial_logit_glm_lpmf", 5, 2);
-    stdlib_density_entry("dirichlet_lpdf", 2, 0);
-    stdlib_density_entry("multi_normal_prec_lpdf", 3, 0);
-    stdlib_density_entry("lkj_corr_cholesky_lpdf", 2, 0);
-    stdlib_density_entry("lkj_corr_lpdf", 2, 0);
-    stdlib_density_entry("lkj_cov_lpdf", 4, 0);
-    stdlib_density_entry("multi_gp_lpdf", 3, 0);
-    stdlib_density_entry("multi_gp_cholesky_lpdf", 3, 0);
-    stdlib_density_entry("multi_student_t_lpdf", 4, 0);
-    stdlib_density_entry("multi_student_t_cholesky_lpdf", 4, 0);
-    stdlib_density_entry("multinomial_lpmf", 2, 1);
-    stdlib_density_entry("multinomial_logit_lpmf", 2, 1);
-    stdlib_density_entry("dirichlet_multinomial_lpmf", 2, 1);
-    stdlib_density_entry("wishart_lpdf", 3, 0);
-    stdlib_density_entry("inv_wishart_lpdf", 3, 0);
-    stdlib_density_entry("wishart_cholesky_lpdf", 3, 0);
-    stdlib_density_entry("inv_wishart_cholesky_lpdf", 3, 0);
+    result.reserve(std::size(kBuiltinRowsBeforeRng) + std::size(kRngRows) +
+                   std::size(kBuiltinRowsAfterRng) + std::size(kDensityRows));
+    for (const BuiltinRow& row : kBuiltinRowsBeforeRng)
+      result.emplace_back(row.name, row.spec);
+    for (const RngRow& row : kRngRows)
+      result.emplace_back(row.name, rng_builtin(row.family));
+    for (const BuiltinRow& row : kBuiltinRowsAfterRng)
+      result.emplace_back(row.name, row.spec);
+    for (const DensityRow& row : kDensityRows) {
+      DensitySpec spec = row.spec;
+      spec.size_check = density_size_check(row.name);
+      result.emplace_back(row.name, spec);
+    }
     return result;
   }();
   return entries;
