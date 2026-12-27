@@ -2204,6 +2204,80 @@ int main() {
                                   {true, true, true}, idata, 0x07u);
     expect_eq("cat_glm zero classes lp", r.value, 0.0);
   }
+  {
+    // Verify fused check_finite + max path preserves exact error type,
+    // first offending 1-based index, empty/out-of-range outcome rejection,
+    // and signed-zero / width=1 / propto behavior.
+    const Kernel* kernel = find_kernel(OP_CATEGORICAL);
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const uint8_t var_logit =
+        kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalArgAutodiff;
+    const auto expect_throws_substr = [&](const std::string& label,
+                                          double outcome,
+                                          const std::vector<double>& logits,
+                                          bool propto, const char* substr) {
+      double out = 0.0;
+      double y = outcome;
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{&y, 1};
+      ctx.in[1] = Desc{const_cast<double*>(logits.data()),
+                       static_cast<int64_t>(logits.size())};
+      ctx.out = Desc{&out, 1};
+      ctx.variant = var_logit | (propto ? 0x80u : 0u);
+      std::vector<double> scratch(1, 0.0);
+      ctx.scratch = scratch.data();
+      bool caught = false;
+      std::string msg;
+      try {
+        kernel->forward(ctx);
+      } catch (const std::domain_error& e) {
+        caught = true;
+        msg = e.what();
+      }
+      expect_true(label + " threw", caught);
+      expect_true(label + " msg (" + msg + ")",
+                  msg.find(substr) != std::string::npos);
+    };
+    expect_throws_substr("cat_logit empty logits", 1.0, {}, false,
+                         "categorical outcome out of support");
+    expect_throws_substr("cat_logit outcome zero", 0.0, {0.1, 0.2}, false,
+                         "categorical outcome out of support");
+    expect_throws_substr("cat_logit outcome high", 3.0, {0.1, 0.2}, false,
+                         "categorical outcome out of support");
+    expect_throws_substr("cat_logit first nan idx2", 1.0, {0.1, qnan, inf},
+                         false, "log odds parameter[2]");
+    expect_throws_substr("cat_logit first +inf idx1", 1.0, {inf, qnan, -inf},
+                         false, "log odds parameter[1]");
+    expect_throws_substr("cat_logit first -inf idx3", 1.0, {0.0, 1.0, -inf},
+                         true, "log odds parameter[3]");
+    // Signed zeros and width=1 with non-zero finite value.
+    for (double val : {-0.0, +0.0, -42.5, 1e300}) {
+      double y = 1.0, out = 123.0, norm = 123.0;
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{&y, 1};
+      ctx.in[1] = Desc{&val, 1};
+      ctx.out = Desc{&out, 1};
+      ctx.variant = var_logit;
+      ctx.scratch = &norm;
+      kernel->forward(ctx);
+      expect_eq("cat_logit width=1 val", out, 0.0);
+      expect_eq("cat_logit width=1 norm", norm, val);
+    }
+    double y = 2.0, out = 0.0, norm = 0.0;
+    std::vector<double> sz = {-0.0, +0.0, -0.0};
+    KernelCtx ctx{};
+    ctx.n_in = 2;
+    ctx.in[0] = Desc{&y, 1};
+    ctx.in[1] = Desc{sz.data(), 3};
+    ctx.out = Desc{&out, 1};
+    ctx.variant = var_logit;
+    ctx.scratch = &norm;
+    kernel->forward(ctx);
+    expect_eq("cat_logit signed zeros lp", out, -std::log(3.0));
+  }
 
   return finish("test_glm");
 }

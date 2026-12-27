@@ -574,38 +574,71 @@ void categorical_fwd(KernelCtx& ctx) {
       !(ctx.variant & kCategoricalScalarOutcome))
     throw std::logic_error("malformed categorical op");
   const CategoricalRows rows = categorical_rows(ctx);
+  const bool logit_ad = (ctx.variant & kCategoricalArgAutodiff) &&
+                        (ctx.variant & kCategoricalLogit);
+  const bool save_norm = !values_only(ctx);
+  const double* y_data = ctx.in[0].data;
+  const double* arg_data = ctx.in[1].data;
+  double* out_data = ctx.out.data;
   // Each row's lp, or their sum left to right, as the chained ADD_N of
   // per-row terms adds them.
   double lp = 0.0;
-  for (int64_t r = 0; r < rows.rows; ++r) {
-    const Eigen::Map<const Eigen::VectorXd> arg(ctx.in[1].data + r * rows.width,
-                                                rows.width);
-    const double row = categorical_row_value(
-        ctx, r, categorical_outcome(ctx.in[0].data[r]), arg);
-    if (rows.per_row)
-      ctx.out.data[r] = row;
-    else
-      lp = r == 0 ? row : lp + row;
+  if (logit_ad) {
+    for (int64_t r = 0; r < rows.rows; ++r) {
+      const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
+                                                  rows.width);
+      double normalizer = 0.0;
+      const double row = cat_detail::categorical_logit_row_value(
+          categorical_outcome(y_data[r]), arg,
+          save_norm ? &normalizer : nullptr);
+      if (save_norm) ctx.scratch[r] = normalizer;
+      if (rows.per_row)
+        out_data[r] = row;
+      else
+        lp = r == 0 ? row : lp + row;
+    }
+  } else {
+    for (int64_t r = 0; r < rows.rows; ++r) {
+      const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
+                                                  rows.width);
+      const double row =
+          categorical_row_value(ctx, r, categorical_outcome(y_data[r]), arg);
+      if (rows.per_row)
+        out_data[r] = row;
+      else
+        lp = r == 0 ? row : lp + row;
+    }
   }
-  if (!rows.per_row) ctx.out.data[0] = lp;
+  if (!rows.per_row) out_data[0] = lp;
 }
 
 void categorical_bwd(KernelCtx& ctx) {
   if (!(ctx.variant & kCategoricalArgAutodiff) || ctx.in_adj[1].data == nullptr)
     return;
   const CategoricalRows rows = categorical_rows(ctx);
-  for (int64_t r = 0; r < rows.rows; ++r) {
-    const Eigen::Map<const Eigen::VectorXd> arg(ctx.in[1].data + r * rows.width,
-                                                rows.width);
-    const double normalizer =
-        (ctx.variant & kCategoricalLogit) ? ctx.scratch[r] : 0.0;
-    // A per-row output seeds each row with its own adjoint.
-    double seed = ctx.out_adj;
-    if (rows.per_row)
-      seed = ctx.out_adj_vec.data ? ctx.out_adj_vec.data[r] : 0.0;
-    categorical_row_adjoint(ctx.variant, categorical_outcome(ctx.in[0].data[r]),
-                            arg, normalizer,
-                            ctx.in_adj[1].data + r * rows.width, seed);
+  const bool is_logit = (ctx.variant & kCategoricalLogit) != 0;
+  const double* y_data = ctx.in[0].data;
+  const double* arg_data = ctx.in[1].data;
+  double* adj_data = ctx.in_adj[1].data;
+  const double* out_adj_vec = ctx.out_adj_vec.data;
+  const double out_adj = ctx.out_adj;
+  if (is_logit) {
+    for (int64_t r = 0; r < rows.rows; ++r) {
+      const double seed =
+          rows.per_row ? (out_adj_vec ? out_adj_vec[r] : 0.0) : out_adj;
+      cat_detail::categorical_logit_row_adjoint(
+          categorical_outcome(y_data[r]), rows.width, arg_data + r * rows.width,
+          1, ctx.scratch[r], adj_data + r * rows.width, seed);
+    }
+  } else {
+    for (int64_t r = 0; r < rows.rows; ++r) {
+      const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
+                                                  rows.width);
+      const double seed =
+          rows.per_row ? (out_adj_vec ? out_adj_vec[r] : 0.0) : out_adj;
+      categorical_row_adjoint(ctx.variant, categorical_outcome(y_data[r]), arg,
+                              0.0, adj_data + r * rows.width, seed);
+    }
   }
 }
 
