@@ -613,8 +613,7 @@ void cumsum_bwd(KernelCtx& ctx) {
   }
 }
 
-template <bool Ascending>
-void sort_fwd(KernelCtx& ctx) {
+void sort_fwd_impl(KernelCtx& ctx, bool ascending) {
   const int64_t n = ctx.in[0].len;
   const double* x = ctx.in[0].data;
   stanli::checks::check_not_nan(
@@ -622,14 +621,16 @@ void sort_fwd(KernelCtx& ctx) {
       Eigen::Map<const Eigen::Matrix<double, -1, 1>>(x, n));
   double* order = ctx.scratch;
   for (int64_t k = 0; k < n; ++k) order[k] = static_cast<double>(k);
-  std::sort(order, order + n, [x](double i, double j) {
+  std::sort(order, order + n, [x, ascending](double i, double j) {
     const double a = x[static_cast<int64_t>(i)];
     const double b = x[static_cast<int64_t>(j)];
-    return Ascending ? a < b : a > b;
+    return ascending ? a < b : a > b;
   });
   for (int64_t k = 0; k < n; ++k)
     ctx.out.data[k] = x[static_cast<int64_t>(order[k])];
 }
+void sort_asc_fwd(KernelCtx& ctx) { sort_fwd_impl(ctx, true); }
+void sort_desc_fwd(KernelCtx& ctx) { sort_fwd_impl(ctx, false); }
 void sort_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.out.len;
@@ -664,10 +665,9 @@ std::vector<int> evaluate_ordering(BuiltinOrdering kind,
       for (size_t k = 0; k < values.size(); ++k)
         integers[k] = static_cast<int>(std::llround(values[k]));
       stanli::checks::check_not_nan("sort_asc", "container argument", integers);
-      if (kind == BuiltinOrdering::SortAsc)
-        std::sort(integers.begin(), integers.end());
-      else
-        std::sort(integers.begin(), integers.end(), std::greater<int>());
+      std::sort(integers.begin(), integers.end());
+      if (kind == BuiltinOrdering::SortDesc)
+        std::reverse(integers.begin(), integers.end());
       return integers;
     }
     case BuiltinOrdering::IndicesAsc:
@@ -1100,9 +1100,9 @@ void register_eltwise_kernels() {
                                    backward_reads_in0_only});
   register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr, nullptr,
                                     backward_reads_none});
-  register_kernel(OP_SORT_ASC, Kernel{sort_fwd<true>, sort_bwd, sort_scratch,
+  register_kernel(OP_SORT_ASC, Kernel{sort_asc_fwd, sort_bwd, sort_scratch,
                                       nullptr, backward_reads_none});
-  register_kernel(OP_SORT_DESC, Kernel{sort_fwd<false>, sort_bwd, sort_scratch,
+  register_kernel(OP_SORT_DESC, Kernel{sort_desc_fwd, sort_bwd, sort_scratch,
                                        nullptr, backward_reads_none});
   register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr,
                                       nullptr, backward_reads_none});

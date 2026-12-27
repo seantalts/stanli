@@ -8,6 +8,8 @@
 // Stan Math, and give the same non-finite adjoints.
 #include "library_double.hpp"
 
+#include <stanli/eigen_instances.hpp>
+
 #include <stan/math/prim/fun/eigendecompose_sym.hpp>
 #include <stan/math/prim/fun/svd.hpp>
 
@@ -41,7 +43,8 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
   Eigen::Map<MatD> tmp(arena->alloc<double>(p2), p, p);
   Eigen::Map<MatD> value_adj(arena->alloc<double>(p2), p, p);
   tmp.noalias() = eigenvecs * eigenvals_adj.col(0).asDiagonal();
-  value_adj.noalias() = tmp * eigenvecs.transpose();
+  eigen_dgemm_into(value_adj.data(), p, p, p, tmp.data(), p, false,
+                   eigenvecs.data(), p, true, 1.0, 0.0);
   Eigen::Map<MatD> f(arena->alloc<double>(p2), p, p);
   for (int64_t j = 0; j < p; ++j) {
     const double ej = eigenvals(j, 0);
@@ -49,11 +52,18 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
       f(i, j) = (i == j) ? 0.0 : 1.0 / (ej - eigenvals(i, 0));
   }
   Eigen::Map<MatD> eTe_adj(arena->alloc<double>(p2), p, p);
-  eTe_adj.noalias() = eigenvecs.transpose() * eigenvecs_adj;
-  tmp.noalias() = eigenvecs * f.cwiseProduct(eTe_adj);
+  eigen_dgemm_into(eTe_adj.data(), p, p, p, eigenvecs.data(), p, true,
+                   eigenvecs_adj.data(), p, false, 1.0, 0.0);
+  for (size_t i = 0; i < p2; ++i) f.data()[i] *= eTe_adj.data()[i];
+  eigen_dgemm_into(tmp.data(), p, p, p, eigenvecs.data(), p, false, f.data(), p,
+                   false, 1.0, 0.0);
   Eigen::Map<MatD> vector_adj(arena->alloc<double>(p2), p, p);
-  vector_adj.noalias() = tmp * eigenvecs.transpose();
-  libdbl::adj_mat(ctx, 0, p, p) += value_adj + vector_adj;
+  eigen_dgemm_into(vector_adj.data(), p, p, p, tmp.data(), p, false,
+                   eigenvecs.data(), p, true, 1.0, 0.0);
+  double* out_adj = ctx.in_adj[0].data;
+  const double* va = value_adj.data();
+  const double* vca = vector_adj.data();
+  for (size_t i = 0; i < p2; ++i) out_adj[i] += va[i] + vca[i];
 }
 
 // Output: U (m x k), the singular values (k), V (n x k), with k = min(m, n).
@@ -109,50 +119,65 @@ void svd_bwd(KernelCtx& ctx) {
   Fp.diagonal().setZero();
   Fm.diagonal().setZero();
   Eigen::Map<MatD> UUadjT(arena->alloc<double>(k2sz), k, k);
-  UUadjT.noalias() = U.transpose() * U_adj;
+  eigen_dgemm_into(UUadjT.data(), k, k, m, U.data(), m, true, U_adj.data(), m,
+                   false, 1.0, 0.0);
   Eigen::Map<MatD> u_skew(arena->alloc<double>(k2sz), k, k);
-  u_skew.noalias() =
-      (Fp.array() * (UUadjT - UUadjT.transpose()).array()).matrix();
+  for (int64_t j = 0; j < k; ++j)
+    for (int64_t i = 0; i < k; ++i)
+      u_skew(i, j) = Fp(i, j) * (UUadjT(i, j) - UUadjT(j, i));
   Eigen::Map<MatD> Im_UUt(arena->alloc<double>(m2sz), m, m);
-  Im_UUt.noalias() = -(U * U.transpose());
+  eigen_dgemm_into(Im_UUt.data(), m, m, k, U.data(), m, false, U.data(), m,
+                   true, -1.0, 0.0);
   Im_UUt.diagonal().array() += 1.0;
   Eigen::Map<MatD> tmp_mk(arena->alloc<double>(mksz), m, k);
-  tmp_mk.noalias() = (0.5 * U) * u_skew;
+  eigen_dgemm_into(tmp_mk.data(), m, k, k, U.data(), m, false, u_skew.data(), k,
+                   false, 0.5, 0.0);
   Eigen::Map<MatD> u_adj(arena->alloc<double>(mnsz), m, n);
-  u_adj.noalias() = tmp_mk * V.transpose();
+  eigen_dgemm_into(u_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
+                   true, 1.0, 0.0);
   Eigen::Map<Eigen::VectorXd> d_inv_vec(arena->alloc<double>(ksz), k);
   d_inv_vec = d.col(0).cwiseInverse();
   const auto d_inv = d_inv_vec.asDiagonal();
-  tmp_mk.noalias() = Im_UUt * U_adj;
+  eigen_dgemm_into(tmp_mk.data(), m, k, m, Im_UUt.data(), m, false,
+                   U_adj.data(), m, false, 1.0, 0.0);
   Eigen::Map<MatD> tmp_mk2(arena->alloc<double>(mksz), m, k);
   tmp_mk2.noalias() = tmp_mk * d_inv;
   Eigen::Map<MatD> u_adj_2(arena->alloc<double>(mnsz), m, n);
-  u_adj_2.noalias() = tmp_mk2 * V.transpose();
-  u_adj += u_adj_2;
+  eigen_dgemm_into(u_adj_2.data(), m, n, k, tmp_mk2.data(), m, false, V.data(),
+                   n, true, 1.0, 0.0);
+  for (size_t i = 0; i < mnsz; ++i) u_adj.data()[i] += u_adj_2.data()[i];
   tmp_mk.noalias() = U * d_adj.col(0).asDiagonal();
   Eigen::Map<MatD> s_adj(arena->alloc<double>(mnsz), m, n);
-  s_adj.noalias() = tmp_mk * V.transpose();
+  eigen_dgemm_into(s_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
+                   true, 1.0, 0.0);
   Eigen::Map<MatD> VTVadj(arena->alloc<double>(k2sz), k, k);
-  VTVadj.noalias() = V.transpose() * V_adj;
+  eigen_dgemm_into(VTVadj.data(), k, k, n, V.data(), n, true, V_adj.data(), n,
+                   false, 1.0, 0.0);
   Eigen::Map<MatD> v_skew(arena->alloc<double>(k2sz), k, k);
-  v_skew.noalias() =
-      (Fm.array() * (VTVadj - VTVadj.transpose()).array()).matrix();
+  for (int64_t j = 0; j < k; ++j)
+    for (int64_t i = 0; i < k; ++i)
+      v_skew(i, j) = Fm(i, j) * (VTVadj(i, j) - VTVadj(j, i));
   Eigen::Map<MatD> In_VVt(arena->alloc<double>(n2sz), n, n);
-  In_VVt.noalias() = -(V * V.transpose());
+  eigen_dgemm_into(In_VVt.data(), n, n, k, V.data(), n, false, V.data(), n,
+                   true, -1.0, 0.0);
   In_VVt.diagonal().array() += 1.0;
-  tmp_mk.noalias() = (0.5 * U) * v_skew;
+  eigen_dgemm_into(tmp_mk.data(), m, k, k, U.data(), m, false, v_skew.data(), k,
+                   false, 0.5, 0.0);
   Eigen::Map<MatD> v_adj(arena->alloc<double>(mnsz), m, n);
-  v_adj.noalias() = tmp_mk * V.transpose();
+  eigen_dgemm_into(v_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
+                   true, 1.0, 0.0);
   Eigen::Map<MatD> tmp_mn(arena->alloc<double>(mnsz), m, n);
   tmp_mk.noalias() = U * d_inv;
-  tmp_mn.noalias() = tmp_mk * V_adj.transpose();
+  eigen_dgemm_into(tmp_mn.data(), m, n, k, tmp_mk.data(), m, false,
+                   V_adj.data(), n, true, 1.0, 0.0);
   Eigen::Map<MatD> v_adj_2(arena->alloc<double>(mnsz), m, n);
-  v_adj_2.noalias() = tmp_mn * In_VVt;
-  v_adj += v_adj_2;
-  Eigen::Map<MatD> delta(arena->alloc<double>(mnsz), m, n);
-  delta.noalias() = u_adj + s_adj;
-  delta += v_adj;
-  libdbl::adj_mat(ctx, 0, m, n) += delta;
+  eigen_dgemm_into(v_adj_2.data(), m, n, n, tmp_mn.data(), m, false,
+                   In_VVt.data(), n, false, 1.0, 0.0);
+  double* out_adj = ctx.in_adj[0].data;
+  for (size_t i = 0; i < mnsz; ++i) {
+    const double va = v_adj.data()[i] + v_adj_2.data()[i];
+    out_adj[i] += (u_adj.data()[i] + s_adj.data()[i]) + va;
+  }
 }
 
 }  // namespace

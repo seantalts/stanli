@@ -33,6 +33,24 @@
 
 #include <stan/math/prim/fun/Eigen.hpp>
 
+#include <cstdint>
+
+namespace stanli {
+
+// Canonical column-major dense double GEMM:
+//   out = beta * out + alpha * op(a) * op(b)
+// where out is m x n (ldc = m), op(a) is m x k, and op(b) is k x n.
+// Dispatches through the single general_matrix_matrix_product instantiation
+// per (trans_a, trans_b) pair compiled in eigen_instances.cpp so callers
+// do not duplicate generic_product_impl/dense_assignment_loop_impl for
+// each Map/const/Transpose/UnaryOp expression type.
+void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
+                      const double* a, int64_t lda, bool trans_a,
+                      const double* b, int64_t ldb, bool trans_b, double alpha,
+                      double beta);
+
+}  // namespace stanli
+
 #if defined(__GNUC__) && !defined(_MSC_VER)
 
 // X(...) is applied to each template-id, inside namespace Eigen::internal.

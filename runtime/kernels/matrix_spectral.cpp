@@ -57,9 +57,13 @@ void eigvals_bwd(KernelCtx& ctx) {
   if (n == 0) return;
   CMapM eigenvecs(ctx.scratch, n, n);
   CMapV eigenvals_adj(ctx.out_adj_vec.data, n);
+  ScratchMark mark(ctx_scratch(ctx));
+  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
+  MapM tmp(mark.alloc<double>(nn), n, n);
   // stan/math/rev/fun/eigenvalues_sym.hpp, in the same association order.
-  MapM(ctx.in_adj[0].data, n, n) +=
-      eigenvecs * eigenvals_adj.asDiagonal() * eigenvecs.transpose();
+  tmp.noalias() = eigenvecs * eigenvals_adj.asDiagonal();
+  eigen_dgemm_into(ctx.in_adj[0].data, n, n, n, tmp.data(), n, false,
+                   eigenvecs.data(), n, true, 1.0, 1.0);
 }
 void eigvecs_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
@@ -114,9 +118,14 @@ void eigvecs_bwd(KernelCtx& ctx) {
     for (int64_t i = 0; i < n; ++i)
       fcol[i] = (i == j) ? 0.0 : (1.0 / (lj - eigenvals(i)));
   }
-  MapM(ctx.in_adj[0].data, n, n) +=
-      eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
-      eigenvecs.transpose();
+  MapM vtv(mark.alloc<double>(nn), n, n);
+  eigen_dgemm_into(vtv.data(), n, n, n, eigenvecs.data(), n, true,
+                   eigenvecs_adj.data(), n, false, 1.0, 0.0);
+  for (size_t i = 0; i < nn; ++i) f.data()[i] *= vtv.data()[i];
+  eigen_dgemm_into(vtv.data(), n, n, n, eigenvecs.data(), n, false, f.data(), n,
+                   false, 1.0, 0.0);
+  eigen_dgemm_into(ctx.in_adj[0].data, n, n, n, vtv.data(), n, false,
+                   eigenvecs.data(), n, true, 1.0, 1.0);
 }
 
 int64_t eigvals_scratch(const KernelShape& shape) {
