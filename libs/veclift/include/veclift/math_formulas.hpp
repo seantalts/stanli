@@ -651,6 +651,15 @@ VECLIFT_MATH_INLINE typename Ops::F lgamma_mid(Ops& o,
       o.add(o.f(1.0),
             o.mul(y, math_formulas::horner_plain<mt::kLgammaR, 0, 1, 6>(o, y)));
   const auto r = o.add(o.mul(o.f(0.5), y), o.div(p, q));
+  if constexpr (Ops::kScalarShortCircuit) {
+    if (k < 3.0) return r;
+    double z = k >= 7.0 ? y + 6.0 : 1.0;
+    if (k >= 6.0) z *= y + 5.0;
+    if (k >= 5.0) z *= y + 4.0;
+    if (k >= 4.0) z *= y + 3.0;
+    z *= y + 2.0;
+    return o.add(r, math_formulas::log_normal(o, z));
+  }
   auto z = o.sel(o.cmp_ge(k, o.f(7.0)), o.add(y, o.f(6.0)), o.f(1.0));
   for (int step = 6; step >= 3; --step) {
     z = o.mul(z, o.sel(o.cmp_ge(k, o.f(static_cast<double>(step))),

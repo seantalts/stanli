@@ -619,6 +619,25 @@ bool Emitter::lower_unary(const Op& op) {
         return true;
       }
       if (n == 1 && u == UnaryOp::Table) {
+        if (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT) {
+          const Value raw = el(in(op, 0), 0);
+          const Value x = op.aux == OP_LOG1M_INV_LOGIT ? b().neg(raw) : raw;
+          const Value a = b().abs(x);
+          const Value ok = b().cmp(Cond::Le, a, cf(block_math::kExpTabMaxAbs));
+          const mj::Block hot = block(), cold = block({}, true),
+                          done = block({Type::F64});
+          b().br_cond(ok, hot, {}, cold, {});
+          b().set_block(cold);
+          b().br(done, {call_pure((const void*)&ordinal_log_inv_logit,
+                                  kSigUnary, {x})});
+          b().set_block(hot);
+          const Value l = emit_log1p_scalar(emit_exp_scalar(b().neg(a)));
+          b().br(done, {b().select(b().cmp(Cond::Lt, x, cf(0.0)), b().sub(x, l),
+                                   b().neg(l))});
+          b().set_block(done);
+          put(out(op), 0, b().param(done, 0));
+          return true;
+        }
         if (const void* fn = inline_table_fn(op.aux)) {
           put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
           return true;
@@ -748,7 +767,8 @@ bool Emitter::lower_binary(const Op& op) {
       fail_now();
       b().set_block(cont);
       put(out(op), 0,
-          call_pure((const void*)&lbeta_unchecked_pure, kSigBinary, {a, z}));
+          call_pure((const void*)&block_math::lbeta_unchecked_scalar_fn,
+                    kSigBinary, {a, z}));
       return true;
     }
     default: {
@@ -1271,10 +1291,23 @@ bool Emitter::lower_adj_accum(const Op& op) {
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
-        const void* fn = uaux == OP_LOG1M_INV_LOGIT
-                             ? (const void*)&ordinal_log1m_inv_logit_slope
-                             : (const void*)&ordinal_log_inv_logit_slope;
-        return add_delta(b().mul(rs, call_pure(fn, kSigUnary, {get(y)})));
+        const Value ry = get(y);
+        const Value ok = b().cmp(Cond::Le, ry, cf(0.0));
+        const mj::Block hot = block(), cold = block({}, true),
+                        done = block({Type::F64});
+        b().br_cond(ok, hot, {}, cold, {});
+        b().set_block(cold);
+        b().br(done, {cf(std::numeric_limits<double>::quiet_NaN())});
+        b().set_block(hot);
+        const mj::Block tail = block(), norm = block();
+        b().br_cond(b().cmp(Cond::Lt, ry, cf(-37.0)), tail, {}, norm, {});
+        b().set_block(tail);
+        b().br(done, {cf(uaux == OP_LOG1M_INV_LOGIT ? -1.0 : 1.0)});
+        b().set_block(norm);
+        const Value em1 = emit_expm1_scalar(ry);
+        b().br(done, {uaux == OP_LOG1M_INV_LOGIT ? em1 : b().neg(em1)});
+        b().set_block(done);
+        return add_delta(b().mul(rs, b().param(done, 0)));
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
