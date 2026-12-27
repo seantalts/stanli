@@ -352,6 +352,40 @@ inline double log_diff_exp_value(double x, double y) {
   });
 }
 
+// Ops-abstracted value and slope for log_inv_logit / log1m_inv_logit. Shared
+// by the interpreter (ordinal_log_inv_logit*) and veclift JIT so domain
+// guards, cutoffs, and arithmetic live in one place.
+inline constexpr double kOrdinalLogInvLogitSlopeCutoff = -37.0;
+
+template <typename Ops, typename T, typename ColdFn>
+inline T log_inv_logit_value_ops(Ops& o, T x, double max_abs,
+                                 ColdFn&& cold_fn) {
+  const T a = o.abs(x);
+  return o.branch_le_max_abs(
+      a, max_abs,
+      [&] {
+        const T l = o.log1p(o.exp(o.neg(a)));
+        return o.select_lt_zero(x, o.sub(x, l), o.neg(l));
+      },
+      [&] { return cold_fn(x); });
+}
+
+template <typename Ops, typename T>
+inline T log_inv_logit_slope_ops(Ops& o, T y, bool negate) {
+  return o.branch_le_zero(
+      y,
+      [&] {
+        return o.branch_lt_cutoff(
+            y, kOrdinalLogInvLogitSlopeCutoff,
+            [&] { return o.constant(negate ? -1.0 : 1.0); },
+            [&] {
+              const T em1 = o.expm1(y);
+              return negate ? em1 : o.neg(em1);
+            });
+      },
+      [&] { return o.constant(std::numeric_limits<double>::quiet_NaN()); });
+}
+
 inline void lmultiply_rule(double t, double va, double vb, double& adj_a,
                            double& adj_b) {
   adj_a += t * std::log(vb);

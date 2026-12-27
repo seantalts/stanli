@@ -202,12 +202,37 @@ constexpr double kOrdinalLogHalf = -0.693147180559945309417232121458176568;
   return block_math::expm1_scalar(x);
 }
 
+struct DoubleOrdinalOps {
+  double abs(double x) const noexcept { return std::fabs(x); }
+  double neg(double x) const noexcept { return -x; }
+  double sub(double a, double b) const noexcept { return a - b; }
+  double constant(double c) const noexcept { return c; }
+  double exp(double x) const noexcept { return block_math::exp_tab(x); }
+  double log1p(double u) const noexcept { return ordinal_log1p_unit_signed(u); }
+  double expm1(double x) const noexcept { return ordinal_expm1(x); }
+  double select_lt_zero(double x, double t, double f) const noexcept {
+    return x < 0.0 ? t : f;
+  }
+  template <typename HotFn, typename ColdFn>
+  double branch_le_max_abs(double a, double max_abs, HotFn&& hot_fn,
+                           ColdFn&& cold_fn) const {
+    return a <= max_abs ? hot_fn() : cold_fn();
+  }
+  template <typename HotFn, typename ColdFn>
+  double branch_le_zero(double y, HotFn&& hot_fn, ColdFn&& cold_fn) const {
+    return y <= 0.0 ? hot_fn() : cold_fn();
+  }
+  template <typename TailFn, typename NormFn>
+  double branch_lt_cutoff(double y, double cutoff, TailFn&& tail_fn,
+                          NormFn&& norm_fn) const {
+    return y < cutoff ? tail_fn() : norm_fn();
+  }
+};
+
 double ordinal_log_inv_logit_impl(double x) noexcept {
-  const double a = std::fabs(x);
-  if (!(a <= block_math::kExpTabMaxAbs))
-    return UnaryRule<OP_LOG_INV_LOGIT>::value(x);
-  const double l = ordinal_log1p_unit_signed(block_math::exp_tab(-a));
-  return x < 0.0 ? x - l : -l;
+  DoubleOrdinalOps ops;
+  return log_inv_logit_value_ops(ops, x, block_math::kExpTabMaxAbs,
+                                 UnaryRule<OP_LOG_INV_LOGIT>::value);
 }
 }  // namespace
 
@@ -227,9 +252,8 @@ double ordinal_log1m_exp(double x) noexcept {
 }
 
 [[gnu::noinline]] double ordinal_log_inv_logit_slope(double y) noexcept {
-  if (!(y <= 0.0)) return std::numeric_limits<double>::quiet_NaN();
-  if (y < -37.0) return 1.0;
-  return -ordinal_expm1(y);
+  DoubleOrdinalOps ops;
+  return log_inv_logit_slope_ops(ops, y, /*negate=*/false);
 }
 
 double ordinal_log1m_inv_logit_slope(double y) noexcept {

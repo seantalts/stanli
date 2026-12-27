@@ -113,6 +113,66 @@ MjLogDiffExpOps<BlockFn, ColdBlockFn, CfFn> make_mj_lde_ops(mj::Builder& b,
                                                             CfFn mk_cf) {
   return {b, mk_block, mk_cold, mk_cf};
 }
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn,
+          typename Log1pFn, typename Expm1Fn>
+struct MjOrdinalOps {
+  mj::Builder& b;
+  BlockFn mk_block;
+  ColdBlockFn mk_cold_block;
+  CfFn mk_cf;
+  ExpFn mk_exp;
+  Log1pFn mk_log1p;
+  Expm1Fn mk_expm1;
+  Value abs(Value x) const { return b.abs(x); }
+  Value neg(Value x) const { return b.neg(x); }
+  Value sub(Value a, Value c) const { return b.sub(a, c); }
+  Value constant(double c) const { return mk_cf(c); }
+  Value exp(Value x) const { return mk_exp(x); }
+  Value log1p(Value u) const { return mk_log1p(u); }
+  Value expm1(Value x) const { return mk_expm1(x); }
+  Value select_lt_zero(Value x, Value t, Value f) const {
+    return b.select(b.cmp(Cond::Lt, x, mk_cf(0.0)), t, f);
+  }
+  template <typename HotFn, typename ColdFn>
+  Value branch_if(Value cond, mj::Block cold_b, HotFn&& hot_fn,
+                  ColdFn&& cold_fn) const {
+    const mj::Block hot_b = mk_block({}), done = mk_block({Type::F64});
+    b.br_cond(cond, hot_b, {}, cold_b, {});
+    b.set_block(cold_b);
+    b.br(done, {cold_fn()});
+    b.set_block(hot_b);
+    b.br(done, {hot_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+  template <typename HotFn, typename ColdFn>
+  Value branch_le_max_abs(Value a, double max_abs, HotFn&& hot_fn,
+                          ColdFn&& cold_fn) const {
+    return branch_if(b.cmp(Cond::Le, a, mk_cf(max_abs)), mk_cold_block(),
+                     hot_fn, cold_fn);
+  }
+  template <typename HotFn, typename ColdFn>
+  Value branch_le_zero(Value y, HotFn&& hot_fn, ColdFn&& cold_fn) const {
+    return branch_if(b.cmp(Cond::Le, y, mk_cf(0.0)), mk_cold_block(), hot_fn,
+                     cold_fn);
+  }
+  template <typename TailFn, typename NormFn>
+  Value branch_lt_cutoff(Value y, double cutoff, TailFn&& tail_fn,
+                         NormFn&& norm_fn) const {
+    return branch_if(b.cmp(Cond::Lt, y, mk_cf(cutoff)), mk_block({}), tail_fn,
+                     norm_fn);
+  }
+};
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn,
+          typename Log1pFn, typename Expm1Fn>
+MjOrdinalOps<BlockFn, ColdBlockFn, CfFn, ExpFn, Log1pFn, Expm1Fn>
+make_mj_ordinal_ops(mj::Builder& b, BlockFn mk_block, ColdBlockFn mk_cold,
+                    CfFn mk_cf, ExpFn mk_exp, Log1pFn mk_log1p,
+                    Expm1Fn mk_expm1) {
+  return {b, mk_block, mk_cold, mk_cf, mk_exp, mk_log1p, mk_expm1};
+}
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -622,20 +682,19 @@ bool Emitter::lower_unary(const Op& op) {
         if (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT) {
           const Value raw = el(in(op, 0), 0);
           const Value x = op.aux == OP_LOG1M_INV_LOGIT ? b().neg(raw) : raw;
-          const Value a = b().abs(x);
-          const Value ok = b().cmp(Cond::Le, a, cf(block_math::kExpTabMaxAbs));
-          const mj::Block hot = block(), cold = block({}, true),
-                          done = block({Type::F64});
-          b().br_cond(ok, hot, {}, cold, {});
-          b().set_block(cold);
-          b().br(done, {call_pure((const void*)&ordinal_log_inv_logit,
-                                  kSigUnary, {x})});
-          b().set_block(hot);
-          const Value l = emit_log1p_scalar(emit_exp_scalar(b().neg(a)));
-          b().br(done, {b().select(b().cmp(Cond::Lt, x, cf(0.0)), b().sub(x, l),
-                                   b().neg(l))});
-          b().set_block(done);
-          put(out(op), 0, b().param(done, 0));
+          const auto ops = make_mj_ordinal_ops(
+              b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+              [this] { return block({}, true); },
+              [this](double c) { return cf(c); },
+              [this](Value v) { return emit_exp_scalar(v); },
+              [this](Value v) { return emit_log1p_scalar(v); },
+              [this](Value v) { return emit_expm1_scalar(v); });
+          put(out(op), 0,
+              log_inv_logit_value_ops(
+                  ops, x, block_math::kExpTabMaxAbs, [&](Value v) {
+                    return call_pure((const void*)&ordinal_log_inv_logit,
+                                     kSigUnary, {v});
+                  }));
           return true;
         }
         if (const void* fn = inline_table_fn(op.aux)) {
@@ -1291,23 +1350,16 @@ bool Emitter::lower_adj_accum(const Op& op) {
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
-        const Value ry = get(y);
-        const Value ok = b().cmp(Cond::Le, ry, cf(0.0));
-        const mj::Block hot = block(), cold = block({}, true),
-                        done = block({Type::F64});
-        b().br_cond(ok, hot, {}, cold, {});
-        b().set_block(cold);
-        b().br(done, {cf(std::numeric_limits<double>::quiet_NaN())});
-        b().set_block(hot);
-        const mj::Block tail = block(), norm = block();
-        b().br_cond(b().cmp(Cond::Lt, ry, cf(-37.0)), tail, {}, norm, {});
-        b().set_block(tail);
-        b().br(done, {cf(uaux == OP_LOG1M_INV_LOGIT ? -1.0 : 1.0)});
-        b().set_block(norm);
-        const Value em1 = emit_expm1_scalar(ry);
-        b().br(done, {uaux == OP_LOG1M_INV_LOGIT ? em1 : b().neg(em1)});
-        b().set_block(done);
-        return add_delta(b().mul(rs, b().param(done, 0)));
+        const auto ops = make_mj_ordinal_ops(
+            b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+            [this] { return block({}, true); },
+            [this](double c) { return cf(c); },
+            [this](Value v) { return emit_exp_scalar(v); },
+            [this](Value v) { return emit_log1p_scalar(v); },
+            [this](Value v) { return emit_expm1_scalar(v); });
+        return add_delta(b().mul(
+            rs,
+            log_inv_logit_slope_ops(ops, get(y), uaux == OP_LOG1M_INV_LOGIT)));
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
