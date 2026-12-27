@@ -569,6 +569,17 @@ bool Emitter::lower_unary(const Op& op) {
         put(out(op), 0, call_pure(fn, kSigUnary, {x}));
         return true;
       }
+      if (n == 1 && u == UnaryOp::Table &&
+          (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT ||
+           op.aux == OP_LOG1M_EXP)) {
+        const void* fn = op.aux == OP_LOG_INV_LOGIT
+                             ? (const void*)&ordinal_log_inv_logit
+                             : (op.aux == OP_LOG1M_INV_LOGIT
+                                    ? (const void*)&ordinal_log1m_inv_logit
+                                    : (const void*)&ordinal_log1m_exp);
+        put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
+        return true;
+      }
       // A libm function that cannot throw: call it directly, as the
       // interpreter's unary_value does, unless vmvec::unary_uses_block_math
       // routes this op and shape through block_math.
@@ -1232,6 +1243,23 @@ bool Emitter::lower_adj_accum(const Op& op) {
               b().mul(rs, b().mul(cf(block_math::kSqrtTwoPi), ex));
           store_adj(c, b().add(a, delta));
         }
+        return true;
+      }
+      if (u == UnaryOp::Table &&
+          (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
+        const Value a = ow ? cf(0.0) : load_adj(c);
+        const void* fn = uaux == OP_LOG1M_INV_LOGIT
+                             ? (const void*)&ordinal_log1m_inv_logit_slope
+                             : (const void*)&ordinal_log_inv_logit_slope;
+        const Value sl = call_pure(fn, kSigUnary, {get(y)});
+        store_adj(c, b().add(a, b().mul(rs, sl)));
+        return true;
+      }
+      if (u == UnaryOp::Table && uaux == OP_LOG1M_EXP) {
+        const Value a = ow ? cf(0.0) : load_adj(c);
+        const Value delta = call_pure((const void*)&ordinal_log1m_exp_delta,
+                                      kSigBinary, {get(x), rs});
+        store_adj(c, b().add(a, delta));
         return true;
       }
       const Value r = unary_pullback_into(

@@ -45,6 +45,16 @@ inline void table_pullback_of(double x, double y, double seed, double& acc) {
 void table_pullback(uint32_t opcode, double x, double y, double seed,
                     double& acc);
 
+// Out-of-line fast paths for the ordinal log-probability table ops, shared by
+// the interpreter and called directly by veclift JIT as pure helpers so both
+// engines execute the same machine code with zero IR bloat.
+double ordinal_log_inv_logit(double x) noexcept;
+double ordinal_log1m_inv_logit(double x) noexcept;
+double ordinal_log1m_exp(double x) noexcept;
+double ordinal_log_inv_logit_slope(double y) noexcept;
+double ordinal_log1m_inv_logit_slope(double y) noexcept;
+double ordinal_log1m_exp_delta(double x, double seed) noexcept;
+
 inline int to_int(double x) { return static_cast<int>(x); }
 
 // Whether std::fma rounds once as IEEE 754 requires (matching hardware FMA

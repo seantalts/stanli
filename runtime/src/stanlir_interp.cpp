@@ -185,7 +185,68 @@ size_t kernel_call_ops(const Module& m) {
 // The rows of STANLI_SCALAR_UNARY_LIST, by graph opcode: the same value and
 // pullback expressions the graph kernels and the register programs use
 // (UnaryRule, through table_value_of and table_pullback_of).
+namespace {
+constexpr double kOrdinalLogHalf = -0.693147180559945309417232121458176568;
+
+// Share one out-of-line copy of the scalar helpers across the ordinal ops so
+// stanlir_interp.cpp stays well within the code-size budget while keeping
+// exp_tab inline in the hot value/tail paths.
+[[gnu::noinline]] double ordinal_log1p_unit_signed(double u) noexcept {
+  if (std::fabs(u) < block_math::kLog1pTinyMax)
+    return block_math::log1p_tiny(u);
+  const double u1 = 1.0 + u;
+  return block_math::log_tab_core<true>(u1, u - (u1 - 1.0));
+}
+
+[[gnu::noinline]] double ordinal_expm1(double x) noexcept {
+  return block_math::expm1_scalar(x);
+}
+
+double ordinal_log_inv_logit_impl(double x) noexcept {
+  const double a = std::fabs(x);
+  if (!(a <= block_math::kExpTabMaxAbs))
+    return table_value_of<OP_LOG_INV_LOGIT>(x);
+  const double l = ordinal_log1p_unit_signed(block_math::exp_tab(-a));
+  return x < 0.0 ? x - l : -l;
+}
+}  // namespace
+
+double ordinal_log_inv_logit(double x) noexcept {
+  return ordinal_log_inv_logit_impl(x);
+}
+
+double ordinal_log1m_inv_logit(double x) noexcept {
+  return ordinal_log_inv_logit_impl(-x);
+}
+
+double ordinal_log1m_exp(double x) noexcept {
+  if (!(x >= -block_math::kExpTabMaxAbs && x <= 0.0))
+    return table_value_of<OP_LOG1M_EXP>(x);
+  if (x > kOrdinalLogHalf) return std::log(-ordinal_expm1(x));
+  return ordinal_log1p_unit_signed(-block_math::exp_tab(x));
+}
+
+[[gnu::noinline]] double ordinal_log_inv_logit_slope(double y) noexcept {
+  if (!(y <= 0.0)) return std::numeric_limits<double>::quiet_NaN();
+  if (y < -37.0) return 1.0;
+  return -ordinal_expm1(y);
+}
+
+double ordinal_log1m_inv_logit_slope(double y) noexcept {
+  return -ordinal_log_inv_logit_slope(y);
+}
+
+double ordinal_log1m_exp_delta(double x, double seed) noexcept {
+  if (!(x >= -block_math::kExpTabMaxAbs && x < 0.0))
+    return UnaryRule<OP_LOG1M_EXP>::delta(x, 0.0, seed);
+  if (x < -37.0) return -(seed * block_math::exp_tab(x));
+  return -(seed / ordinal_expm1(-x));
+}
+
 double table_value(uint32_t opcode, double x) {
+  if (opcode == OP_LOG_INV_LOGIT) return ordinal_log_inv_logit(x);
+  if (opcode == OP_LOG1M_INV_LOGIT) return ordinal_log1m_inv_logit(x);
+  if (opcode == OP_LOG1M_EXP) return ordinal_log1m_exp(x);
   switch (opcode) {
 #define STANLI_IR_TABLE_VALUE(code, name, VAL, DELTA, TOPOLOGY) \
   case code:                                                    \
@@ -237,6 +298,18 @@ bool is_table_unary(uint32_t opcode) {
 
 void table_pullback(uint32_t opcode, double x, double y, double seed,
                     double& acc) {
+  if (opcode == OP_LOG_INV_LOGIT) {
+    acc += seed * ordinal_log_inv_logit_slope(y);
+    return;
+  }
+  if (opcode == OP_LOG1M_INV_LOGIT) {
+    acc += seed * ordinal_log1m_inv_logit_slope(y);
+    return;
+  }
+  if (opcode == OP_LOG1M_EXP) {
+    acc += ordinal_log1m_exp_delta(x, seed);
+    return;
+  }
   switch (opcode) {
 #define STANLI_IR_TABLE_PULLBACK(code, name, VAL, DELTA, TOPOLOGY) \
   case code:                                                       \
