@@ -87,6 +87,23 @@ double pairwise_sum(int64_t begin, int64_t end, const Term& term) {
 // block_math.cpp) so plain array and dot callers share one unrolled copy.
 double pairwise_sum(const double* x, int64_t n);
 double pairwise_dot(const double* a, const double* b, int64_t n);
+double pairwise_neg_sum(const double* x, int64_t n);
+double pairwise_masked_rev_dot(const double* a, const double* b,
+                               const double* mask, int64_t n);
+double pairwise_sum_fn(int64_t begin, int64_t end,
+                       double (*fn)(const void*, int64_t), const void* ctx);
+
+// Non-templated callback wrapper preserving exact pairwise_sum halving order
+// without duplicating 29 inlined copies of cold/branchy lambdas per caller.
+template <typename Term>
+inline double pairwise_sum_cb(int64_t begin, int64_t end, const Term& term) {
+  return pairwise_sum_fn(
+      begin, end,
+      [](const void* ctx, int64_t i) -> double {
+        return (*static_cast<const Term*>(ctx))(i);
+      },
+      &term);
+}
 
 // Reuse canonical Knuth TwoSum primitives from block_math_prim.hpp.
 using block_math::two_sum_error;
@@ -193,6 +210,26 @@ inline void add_dot(double& acc, int64_t n, const double* a, const double* b) {
     return;
   }
   acc += pairwise_dot(a, b, n);
+}
+
+inline void add_neg_sum(double& acc, int64_t n, const double* x) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t i = 0; i < n; ++i) acc += -x[i];
+    return;
+  }
+  acc += pairwise_neg_sum(x, n);
+}
+
+inline void add_masked_rev_dot(double& acc, int64_t n, const double* a,
+                               const double* b, const double* mask) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t j = 0; j < n; ++j) {
+      const int64_t k = n - 1 - j;
+      acc += mask[k] != 0.0 ? a[k] * b[k] : 0.0;
+    }
+    return;
+  }
+  acc += pairwise_masked_rev_dot(a, b, mask, n);
 }
 
 // acc += term(0) + ... + term(n - 1). A short sum goes into acc one term at a

@@ -43,6 +43,23 @@ double pairwise_dot(const double* a, const double* b, int64_t n) {
   return pairwise_sum(0, n, [a, b](int64_t i) { return a[i] * b[i]; });
 }
 
+double pairwise_neg_sum(const double* x, int64_t n) {
+  return pairwise_sum(0, n, [x](int64_t i) { return -x[i]; });
+}
+
+double pairwise_masked_rev_dot(const double* a, const double* b,
+                               const double* mask, int64_t n) {
+  return pairwise_sum(0, n, [a, b, mask, n](int64_t j) {
+    const int64_t k = n - 1 - j;
+    return mask[k] != 0.0 ? a[k] * b[k] : 0.0;
+  });
+}
+
+double pairwise_sum_fn(int64_t begin, int64_t end,
+                       double (*fn)(const void*, int64_t), const void* ctx) {
+  return pairwise_sum(begin, end, [fn, ctx](int64_t i) { return fn(ctx, i); });
+}
+
 namespace block_math {
 
 static_assert(::stanli::kTwoOverSqrtPi == kTwoOverSqrtPi,

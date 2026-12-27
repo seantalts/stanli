@@ -77,10 +77,7 @@ void density_bwd(KernelCtx& ctx) {
       const double* col = ctx.scratch + static_cast<int64_t>(k) * N;
       if (ctx.in_adj[k].len == 1 && N > 1) {
         double acc = 0;
-        add_sum(acc, N, [&](int64_t j) {
-          const int64_t n = N - 1 - j;
-          return connected[n] != 0.0 ? ctx.out_adj_vec.data[n] * col[n] : 0.0;
-        });
+        add_masked_rev_dot(acc, N, ctx.out_adj_vec.data, col, connected);
         ctx.in_adj[k].data[0] += acc;
       } else {
         accumulate_partials(ctx.in_adj[k].data, ctx.out_adj_vec.data, col,

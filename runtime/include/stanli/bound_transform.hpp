@@ -109,7 +109,7 @@ inline bool has_inf(const Bound& b, int64_t n, double inf) {
 template <typename Term>
 [[gnu::always_inline]] inline double sum_terms(int64_t n, const Term& term) {
   if (n == 1) return 0.0 + term(0);
-  return pairwise_sum(0, n, term);
+  return pairwise_sum_cb(0, n, term);
 }
 inline double sum_terms(const double* x, int64_t n) {
   if (n == 1) return 0.0 + x[0];
@@ -152,8 +152,8 @@ struct BoundAdj {
 // zero, rev's `select(x, 0).sum()`.
 inline double masked_sum(const double* x, const double* bound, int64_t n,
                          double inf) {
-  return pairwise_sum(0, n,
-                      [&](int64_t i) { return bound[i] == inf ? 0.0 : x[i]; });
+  return pairwise_sum_cb(
+      0, n, [&](int64_t i) { return bound[i] == inf ? 0.0 : x[i]; });
 }
 
 // rev lb_constrain / ub_constrain(matrix, scalar, lp):
@@ -325,7 +325,7 @@ inline void lower_upper_forward_inf(const Args& c, const Bound& lb,
   const double* x = c.x;
   double* q = c.scratch;
   for (int64_t i = 0; i < n; ++i) q[i] = std::exp(-std::abs(x[i]));
-  *c.jac = pairwise_sum(0, n, [&](int64_t i) {
+  *c.jac = pairwise_sum_cb(0, n, [&](int64_t i) {
     const bool li = lb[i] == kNegInf, ui = ub[i] == kPosInf;
     if (li && ui) return 0.0;
     if (li || ui) return x[i];
@@ -403,10 +403,14 @@ inline void lower_upper_forward(const Args& c) {
   if (!checked && !varies) log_diff0 = lu_log_diff(lb[0], ub[0]);
   const bool per_element = !checked && varies;
   for (int64_t i = 0; i < n; ++i) q[i] = std::exp(-std::abs(x[i]));
-  *c.jac = sum_terms(n, [&](int64_t i) {
-    return lu_jacobian(per_element ? lu_log_diff(lb[i], ub[i]) : pre[i], x[i],
-                       q[i]);
-  });
+  *c.jac =
+      n == 1
+          ? 0.0 + lu_jacobian(per_element ? lu_log_diff(lb[0], ub[0]) : pre[0],
+                              x[0], q[0])
+          : pairwise_sum(0, n, [&](int64_t i) {
+              return lu_jacobian(
+                  per_element ? lu_log_diff(lb[i], ub[i]) : pre[i], x[i], q[i]);
+            });
   for (int64_t i = 0; i < n; ++i) {
     q[i] = q[i] / (1.0 + q[i]);
     c.out[i] = lu_value(x[i], q[i], lb[i], ub[i]);
@@ -502,7 +506,7 @@ inline void offset_multiplier_forward(const Args& c) {
   for (int64_t i = 0; i < n; ++i)
     c.out[i] = std::fma(sg[sg_v ? i : 0], x[i], mu[mu_v ? i : 0]);
   if (sg_v) {
-    *c.jac = pairwise_sum(0, n, [&](int64_t i) { return std::log(sg[i]); });
+    *c.jac = pairwise_sum_cb(0, n, [&](int64_t i) { return std::log(sg[i]); });
   } else {
     // multiply_log(N, sigma) = N * log(sigma), one call rather than N
     // additions -- which is what stan-math does, and the difference is
@@ -535,7 +539,7 @@ inline void offset_multiplier_backward(const Args& c, const Adjoints& d) {
         d.b[i] += d.jac_adj / sg[i];
       }
     } else {
-      d.b[0] += sum_terms(n, [&](int64_t i) { return dout[i] * x[i]; }) +
+      d.b[0] += (n == 1 ? 0.0 + dout[0] * x[0] : pairwise_dot(dout, x, n)) +
                 d.jac_adj * (double)n / sg[0];
     }
   }
