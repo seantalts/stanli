@@ -130,6 +130,19 @@ struct Verifier {
     return fail(static_cast<const char*>(buf), fn, reg, op);
   }
 
+  STANLI_V_COLD bool enter_region(FuncId fn_id, RegionId r,
+                                  std::vector<uint8_t>& visited_reg) {
+    if (!r.valid() || r.v >= m.regions.size())
+      return failf(fn_id, r, {}, "RegionId %lld out of range",
+                   static_cast<long long>(r.v));
+    if (visited_reg[r.v])
+      return failf(fn_id, r, {},
+                   "region %lld visited more than once in function",
+                   static_cast<long long>(r.v));
+    visited_reg[r.v] = 1;
+    return true;
+  }
+
   STANLI_V_COLD bool check_type(ValueId v, FuncId fn, RegionId reg, OpId op) {
     if (!v.valid() || v.v >= m.types.size())
       return failf(fn, reg, op, "ValueId %lld out of range (types=%lld)",
@@ -148,39 +161,26 @@ struct Verifier {
     return true;
   }
 
-  // Collects all ValueIds defined by non-Bwd functions in `m` so Bwd
-  // verification can distinguish valid Fwd/plain primal references from
-  // undefined ValueIds.
-  STANLI_V_COLD void build_non_bwd_defs() {
-    if (non_bwd_defs_built) return;
-    non_bwd_defs_built = true;
-    non_bwd_defs.assign(m.types.size(), 0);
+  template <typename RegFn, typename VisitFn>
+  STANLI_V_COLD void walk_non_bwd_regions(RegFn&& reg_fn,
+                                          VisitFn&& visit_fn) const {
     std::vector<uint8_t> seen_reg(m.regions.size(), 0);
     std::vector<RegionId> stack;
     for (const Function& f : m.functions) {
       if (f.role == FunctionRole::Bwd) continue;
-      for (ValueId p : f.params)
-        if (p.valid() && p.v < non_bwd_defs.size()) non_bwd_defs[p.v] = 1;
       if (f.body.valid() && f.body.v < m.regions.size())
         stack.push_back(f.body);
       while (!stack.empty()) {
         const RegionId r = stack.back();
         stack.pop_back();
-        if (seen_reg[r.v]) continue;
+        if (!r.valid() || r.v >= m.regions.size() || seen_reg[r.v]) continue;
         seen_reg[r.v] = 1;
         const Region& reg = m.regions[r.v];
-        for (ValueId a : reg.args)
-          if (a.valid() && a.v < non_bwd_defs.size()) non_bwd_defs[a.v] = 1;
+        reg_fn(reg);
         for (OpId oi : reg.ops) {
           if (!oi.valid() || oi.v >= m.num_ops()) continue;
           const Op op = m.op(oi);
-          if (static_cast<size_t>(op.first_out) + op.n_out <=
-              m.operands.size()) {
-            for (int k = 0; k < op.n_out; ++k) {
-              const ValueId y = m.out(op, k);
-              if (y.valid() && y.v < non_bwd_defs.size()) non_bwd_defs[y.v] = 1;
-            }
-          }
+          visit_fn(op);
           if (op.n_regions > 0 &&
               static_cast<size_t>(op.first_region) + op.n_regions <=
                   m.regions.size()) {
@@ -190,6 +190,32 @@ struct Verifier {
         }
       }
     }
+  }
+
+  // Collects all ValueIds defined by non-Bwd functions in `m` so Bwd
+  // verification can distinguish valid Fwd/plain primal references from
+  // undefined ValueIds.
+  STANLI_V_COLD void build_non_bwd_defs() {
+    if (non_bwd_defs_built) return;
+    non_bwd_defs_built = true;
+    non_bwd_defs.assign(m.types.size(), 0);
+    auto mark = [&](ValueId v) {
+      if (v.valid() && v.v < non_bwd_defs.size()) non_bwd_defs[v.v] = 1;
+    };
+    for (const Function& f : m.functions) {
+      if (f.role == FunctionRole::Bwd) continue;
+      for (ValueId p : f.params) mark(p);
+    }
+    walk_non_bwd_regions(
+        [&](const Region& reg) {
+          for (ValueId a : reg.args) mark(a);
+        },
+        [&](const Op& op) {
+          if (static_cast<size_t>(op.first_out) + op.n_out <=
+              m.operands.size()) {
+            for (int k = 0; k < op.n_out; ++k) mark(m.out(op, k));
+          }
+        });
   }
 
   bool has_adj_cell(const Function& f, ValueId v) const {
@@ -236,25 +262,13 @@ struct Verifier {
         return true;
       }
       case OpKind::Binary:
-      case OpKind::Cmp: {
-        const int64_t ly = len_of(m.out(op, 0));
-        for (int k = 0; k < 2; ++k) {
-          const int64_t lk = len_of(m.in(op, k));
-          if (!broadcast_len_ok(lk, ly)) {
-            return failf(fn_id, r, oi,
-                         "%s operand %lld length (%lld) incompatible with "
-                         "output length (%lld)",
-                         op_kind_name(op.kind), static_cast<long long>(k),
-                         static_cast<long long>(lk),
-                         static_cast<long long>(ly));
-          }
-        }
-        return true;
-      }
+      case OpKind::Cmp:
       case OpKind::Ternary:
       case OpKind::Select: {
+        const int n_chk =
+            (op.kind == OpKind::Binary || op.kind == OpKind::Cmp) ? 2 : 3;
         const int64_t ly = len_of(m.out(op, 0));
-        for (int k = 0; k < 3; ++k) {
+        for (int k = 0; k < n_chk; ++k) {
           const int64_t lk = len_of(m.in(op, k));
           if (!broadcast_len_ok(lk, ly)) {
             return failf(fn_id, r, oi,
@@ -773,14 +787,7 @@ struct Verifier {
   bool collect_bwd_defs(FuncId fn_id, RegionId r,
                         std::vector<uint8_t>& visited_reg,
                         std::vector<uint8_t>& bwd_defs) {
-    if (!r.valid() || r.v >= m.regions.size())
-      return failf(fn_id, r, {}, "RegionId %lld out of range",
-                   static_cast<long long>(r.v));
-    if (visited_reg[r.v])
-      return failf(fn_id, r, {},
-                   "region %lld visited more than once in function",
-                   static_cast<long long>(r.v));
-    visited_reg[r.v] = 1;
+    if (!enter_region(fn_id, r, visited_reg)) return false;
     const Region& reg = m.regions[r.v];
     for (ValueId a : reg.args) {
       if (!check_type(a, fn_id, r, {})) return false;
@@ -838,14 +845,7 @@ struct Verifier {
                                    std::vector<uint8_t>& branch_in_scope,
                                    std::vector<ValueId>* commit_branch_defs,
                                    const std::vector<uint8_t>* bwd_defs) {
-    if (!r.valid() || r.v >= m.regions.size())
-      return failf(fn_id, r, {}, "RegionId %lld out of range",
-                   static_cast<long long>(r.v));
-    if (visited_reg[r.v])
-      return failf(fn_id, r, {},
-                   "region %lld visited more than once in function",
-                   static_cast<long long>(r.v));
-    visited_reg[r.v] = 1;
+    if (!enter_region(fn_id, r, visited_reg)) return false;
 
     const bool is_bwd = (f.role == FunctionRole::Bwd);
     const bool is_fwdbwd = (f.role == FunctionRole::FwdBwd);
@@ -2038,7 +2038,8 @@ struct Verifier {
           out += "Trip";
           break;
         case TapeEv::If:
-          out += "If(";
+        case TapeEv::While:
+          out += (s[i].kind == TapeEv::If) ? "If(" : "While(";
           out += describe_tape_stream(s[i].a);
           out += ", ";
           out += describe_tape_stream(s[i].b);
@@ -2047,13 +2048,6 @@ struct Verifier {
         case TapeEv::For:
           out += "For(";
           out += describe_tape_stream(s[i].a);
-          out += ')';
-          break;
-        case TapeEv::While:
-          out += "While(";
-          out += describe_tape_stream(s[i].a);
-          out += ", ";
-          out += describe_tape_stream(s[i].b);
           out += ')';
           break;
       }
@@ -2809,38 +2803,27 @@ struct Verifier {
     bool walk_for(FuncId fn_id, RegionId r, OpId oi, const Op& op, bool check) {
       const RegionId body_id = op.region_id(0);
       const Region& body = m.regions[body_id.v];
-      if ((op.law & kForReverse) != 0) {
-        for (int iter = 0; iter < 8; ++iter) {
-          const size_t mark = wtrail.size();
-          if (!walk_region(fn_id, body_id, false)) return false;
-          std::vector<WordSave> delta = snap_and_rollback_w(mark);
-          if (!apply_or_w(delta)) break;
+      const bool is_rev = (op.law & kForReverse) != 0;
+      if (!is_rev) {
+        const size_t n_carry = static_cast<size_t>(op.n_out);
+        if (check && n_carry > 0) {
+          // For back-edge Yield runs as a parallel assignment in both the
+          // interpreter and JIT, so only sequential init/exit copies are
+          // checked for aliasing here.
+          if (!check_copy_group(fn_id, r, oi, "For init",
+                                &m.operands[op.first_in + 2],
+                                body.args.data() + 1, n_carry) ||
+              !check_copy_group(fn_id, r, oi, "For exit", body.args.data() + 1,
+                                &m.operands[op.first_out], n_carry))
+            return false;
         }
-        if (check) {
-          const size_t mark = wtrail.size();
-          if (!walk_region(fn_id, body_id, true)) return false;
-          rollback_w(mark);
-        }
-        set_bit(m.in(op, 0).v);
-        return true;
+        for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
       }
-      const size_t n_carry = static_cast<size_t>(op.n_out);
-      if (check && n_carry > 0) {
-        // For back-edge Yield runs as a parallel assignment in both the
-        // interpreter and JIT, so only sequential init/exit copies are checked
-        // for aliasing here.
-        if (!check_copy_group(fn_id, r, oi, "For init",
-                              &m.operands[op.first_in + 2],
-                              body.args.data() + 1, n_carry) ||
-            !check_copy_group(fn_id, r, oi, "For exit", body.args.data() + 1,
-                              &m.operands[op.first_out], n_carry))
-          return false;
-      }
-      for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
       for (int iter = 0; iter < 8; ++iter) {
         const size_t mark = wtrail.size();
         if (!walk_region(fn_id, body_id, false)) return false;
-        for (ValueId a : body.args) clr_bit(a.v);
+        if (!is_rev)
+          for (ValueId a : body.args) clr_bit(a.v);
         std::vector<WordSave> delta = snap_and_rollback_w(mark);
         if (!apply_or_w(delta)) break;
       }
@@ -2849,7 +2832,8 @@ struct Verifier {
         if (!walk_region(fn_id, body_id, true)) return false;
         rollback_w(mark);
       }
-      for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
+      const int n_live = is_rev ? 1 : op.n_in;
+      for (int k = 0; k < n_live; ++k) set_bit(m.in(op, k).v);
       return true;
     }
 
@@ -3481,27 +3465,13 @@ struct Verifier {
   // updates in a Bwd function must receive compensated adjoint accumulation.
   STANLI_V_COLD bool verify_compensated_adjoint_contract() {
     std::vector<ValueId> required_vals;
-    std::vector<uint8_t> seen_reg(m.regions.size(), 0);
-    std::vector<RegionId> stack;
-    for (const Function& f : m.functions) {
-      if (f.role == FunctionRole::Bwd) continue;
-      if (f.body.valid() && f.body.v < m.regions.size())
-        stack.push_back(f.body);
-    }
-    while (!stack.empty()) {
-      const RegionId r = stack.back();
-      stack.pop_back();
-      if (seen_reg[r.v]) continue;
-      seen_reg[r.v] = 1;
-      for (OpId oi : m.regions[r.v].ops) {
-        const Op op = m.op(oi);
-        if ((op.flags & kRequiresCompensatedAdjoint) != 0) {
-          for (int k = 0; k < op.n_out; ++k)
-            required_vals.push_back(m.out(op, k));
-        }
-        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
-      }
-    }
+    walk_non_bwd_regions([](const Region&) {},
+                         [&](const Op& op) {
+                           if ((op.flags & kRequiresCompensatedAdjoint) != 0) {
+                             for (int k = 0; k < op.n_out; ++k)
+                               required_vals.push_back(m.out(op, k));
+                           }
+                         });
     if (required_vals.empty()) return true;
 
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());

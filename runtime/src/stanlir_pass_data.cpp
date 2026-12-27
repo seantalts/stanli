@@ -135,6 +135,90 @@ namespace {
 
 namespace {
 using std::vector;
+
+template <typename Fn>
+void replace_region_ops(Module& m, RegionId body, Fn&& lookup) {
+  vector<RegionId> regions;
+  walk_regions(m, body, [&](RegionId r) { regions.push_back(r); });
+  for (RegionId r : regions) {
+    vector<OpId> ops;
+    for (OpId oi : m.region(r).ops) {
+      const auto* rep = lookup(oi);
+      if (!rep || rep->empty())
+        ops.push_back(oi);
+      else
+        ops.insert(ops.end(), rep->begin(), rep->end());
+    }
+    m.region(r).ops = std::move(ops);
+  }
+}
+
+template <typename Plan, typename EmitFn>
+void rewrite_touched_parents(Module& m, const vector<uint32_t>& touched_parents,
+                             const vector<Plan>& plans, EmitFn&& emit_fn) {
+  vector<const Plan*> by_loop(m.num_ops(), nullptr);
+  for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
+  Builder b(m);
+  for (uint32_t pr_v : touched_parents) {
+    const RegionId pr{pr_v};
+    const vector<OpId> orig_ops = m.region(pr).ops;
+    m.region(pr).ops.clear();
+    b.set_region(pr);
+    for (OpId oi : orig_ops) {
+      const Plan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
+      if (!pp) {
+        m.region(pr).ops.push_back(oi);
+        continue;
+      }
+      emit_fn(b, pr, *pp);
+    }
+  }
+}
+
+vector<OpId> build_for_region_map(const Module& m, const FnInfo& I) {
+  vector<OpId> region_for(m.regions.size());
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.kind == OpKind::For && op.n_regions == 1)
+      region_for[op.region_id(0).v] = oi;
+  }
+  return region_for;
+}
+
+void apply_op_replacements(vector<OpId>& ops, const vector<uint8_t>& gone,
+                           const vector<vector<OpId>>& replace) {
+  vector<OpId> out;
+  for (size_t p = 0; p < ops.size(); ++p) {
+    if (gone[p]) continue;
+    if (replace[p].empty())
+      out.push_back(ops[p]);
+    else
+      out.insert(out.end(), replace[p].begin(), replace[p].end());
+  }
+  ops = std::move(out);
+}
+
+void mark_touched_parent(vector<uint8_t>& seen, vector<uint32_t>& parents,
+                         RegionId parent_r) {
+  if (!seen[parent_r.v]) {
+    seen[parent_r.v] = 1;
+    parents.push_back(parent_r.v);
+  }
+}
+
+void splice_before_ops(Module& m, const FnInfo& I,
+                       const vector<vector<OpId>>& before) {
+  for (RegionId r : I.regions) {
+    vector<OpId> out;
+    out.reserve(m.region(r).ops.size());
+    for (OpId oi : m.region(r).ops) {
+      if (oi.v < before.size() && !before[oi.v].empty())
+        out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
+      out.push_back(oi);
+    }
+    m.region(r).ops = std::move(out);
+  }
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -183,15 +267,7 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
       if (stats) stats->target_terms_scaled += (int)positions.size() - 1;
     }
     if (!any_replace) continue;
-    vector<OpId> out;
-    for (size_t p = 0; p < ops.size(); ++p) {
-      if (gone[p]) continue;
-      if (replace[p].empty())
-        out.push_back(ops[p]);
-      else
-        out.insert(out.end(), replace[p].begin(), replace[p].end());
-    }
-    m.region(r).ops = std::move(out);
+    apply_op_replacements(m.region(r).ops, gone, replace);
   }
 }
 
@@ -341,15 +417,7 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
     replace[run.at.back()] = std::move(emitted);
     if (stats) stats->target_terms_summed += (int)run.terms.size();
   }
-  vector<OpId> out;
-  for (size_t p = 0; p < ops.size(); ++p) {
-    if (gone[p]) continue;
-    if (replace[p].empty())
-      out.push_back(ops[p]);
-    else
-      out.insert(out.end(), replace[p].begin(), replace[p].end());
-  }
-  m.region(body).ops = std::move(out);
+  apply_op_replacements(m.region(body).ops, gone, replace);
   return (int)runs.size();
 }
 
@@ -524,42 +592,7 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
             case OpKind::Unary:
               ok = (UnaryOp)x.sub == UnaryOp::INeg;
               break;
-            case OpKind::Arg:
-            case OpKind::Ternary:
-            case OpKind::Cmp:
-            case OpKind::Select:
-            case OpKind::Cast:
-            case OpKind::Gather:
-            case OpKind::ScatterAdd:
-            case OpKind::Broadcast:
-            case OpKind::Reshape:
-            case OpKind::Concat:
-            case OpKind::Reduce:
-            case OpKind::CallKernel:
-            case OpKind::For:
-            case OpKind::While:
-            case OpKind::If:
-            case OpKind::TargetAdd:
-            case OpKind::Reject:
-            case OpKind::FatalError:
-            case OpKind::Print:
-            case OpKind::Rng:
-            case OpKind::TapePushF64:
-            case OpKind::TapePopF64:
-            case OpKind::TapePushBit:
-            case OpKind::TapePopBit:
-            case OpKind::TapePushTrip:
-            case OpKind::TapePopTrip:
-            case OpKind::TapeReadF64:
-            case OpKind::TapeReadBit:
-            case OpKind::TapeReadTrip:
-            case OpKind::AdjAccum:
-            case OpKind::AdjZero:
-            case OpKind::AdjRead:
-            case OpKind::CheckIndex:
-            case OpKind::DotRun:
-            case OpKind::CustomVjp:
-            case OpKind::Count_:
+            default:
               ok = false;
               break;
           }
@@ -621,19 +654,9 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
   }
   if (fused) {
     if (any_replace) {
-      vector<RegionId> regions;
-      walk_regions(m, m.functions[fn_idx].body,
-                   [&](RegionId r) { regions.push_back(r); });
-      for (RegionId r : regions) {
-        vector<OpId> ops;
-        for (OpId oi : m.region(r).ops) {
-          if (oi.v >= replace.size() || replace[oi.v].empty())
-            ops.push_back(oi);
-          else
-            ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
-        }
-        m.region(r).ops = std::move(ops);
-      }
+      replace_region_ops(m, m.functions[fn_idx].body, [&](OpId oi) {
+        return oi.v < replace.size() ? &replace[oi.v] : nullptr;
+      });
     }
     drop_ops(m, fn_idx, drop);
     apply_remap(m, fn_idx, rm);
@@ -824,44 +847,7 @@ bool trip_values(const Module& m, const FnInfo& I, const Op& op, ValueId iv,
       }
       break;
     }
-    case OpKind::Arg:
-    case OpKind::Unary:
-    case OpKind::Ternary:
-    case OpKind::Select:
-    case OpKind::Insert:
-    case OpKind::Gather:
-    case OpKind::ScatterAdd:
-    case OpKind::Broadcast:
-    case OpKind::Reshape:
-    case OpKind::Concat:
-    case OpKind::Reduce:
-    case OpKind::CallKernel:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TargetAdd:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::Rng:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadF64:
-    case OpKind::TapeReadBit:
-    case OpKind::TapeReadTrip:
-    case OpKind::AdjAccum:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::Copy:
-    case OpKind::CheckIndex:
-    case OpKind::DotRun:
-    case OpKind::CustomVjp:
-    case OpKind::Count_:
+    default:
       return false;
   }
   known[m.out(op, 0).v] = std::move(y);
@@ -987,19 +973,10 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
     if (stats) stats->target_terms_scaled += (int)std::max<int64_t>(k - 1, 0);
   }
   if (!n_replaced) return 0;
-  vector<RegionId> regions;
-  walk_regions(m, m.functions[fn_idx].body,
-               [&](RegionId r) { regions.push_back(r); });
-  for (RegionId r : regions) {
-    vector<OpId> ops;
-    for (OpId oi : m.region(r).ops) {
-      if (oi.v >= has_replace.size() || !has_replace[oi.v])
-        ops.push_back(oi);
-      else
-        ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
-    }
-    m.region(r).ops = std::move(ops);
-  }
+  replace_region_ops(m, m.functions[fn_idx].body, [&](OpId oi) {
+    return (oi.v < has_replace.size() && has_replace[oi.v]) ? &replace[oi.v]
+                                                            : nullptr;
+  });
   dead_code(m, fn_idx);
   return n_replaced;
 }
@@ -2142,58 +2119,42 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
     }
     plan.N = N;
     plans.push_back(plan);
-    if (!touched_parent_seen[parent_r.v]) {
-      touched_parent_seen[parent_r.v] = 1;
-      touched_parents.push_back(parent_r.v);
-    }
+    mark_touched_parent(touched_parent_seen, touched_parents, parent_r);
   }
   if (plans.empty()) return 0;
   if (slice_ev) slice_ev->reset();
 
-  vector<const CarriedPlan*> by_loop(m.num_ops(), nullptr);
-  for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
-
-  Builder b(m);
-  for (uint32_t pr_v : touched_parents) {
-    const RegionId pr{pr_v};
-    const vector<OpId> orig_ops = m.region(pr).ops;
-    m.region(pr).ops.clear();
-    b.set_region(pr);
-    for (OpId oi : orig_ops) {
-      const CarriedPlan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
-      if (!pp) {
-        m.region(pr).ops.push_back(oi);
-        continue;
-      }
-      const CarriedPlan& p = *pp;
-      const ValueId scaled =
-          b.binary(BinaryOp::Mul, b.constant((double)p.N), p.term);
-      double init_c = 0.0;
-      const bool init_sum_pos_zero = const_scalar(m, I, p.init_sum, &init_c) &&
-                                     init_c == 0.0 && !std::signbit(init_c);
-      if (p.is_twosum) {
-        double comp_c = 0.0;
-        const bool init_comp_pos_zero =
-            const_scalar(m, I, p.init_comp, &comp_c) && comp_c == 0.0 &&
-            !std::signbit(comp_c);
-        if (init_sum_pos_zero && init_comp_pos_zero) {
-          b.emit(OpKind::Copy, 0, {scaled}, {p.orig_out_sum});
-          b.emit(OpKind::Copy, 0, {b.constant(0.0)}, {p.orig_out_comp});
+  rewrite_touched_parents(
+      m, touched_parents, plans,
+      [&](Builder& b, RegionId, const CarriedPlan& p) {
+        const ValueId scaled =
+            b.binary(BinaryOp::Mul, b.constant((double)p.N), p.term);
+        double init_c = 0.0;
+        const bool init_sum_pos_zero =
+            const_scalar(m, I, p.init_sum, &init_c) && init_c == 0.0 &&
+            !std::signbit(init_c);
+        if (p.is_twosum) {
+          double comp_c = 0.0;
+          const bool init_comp_pos_zero =
+              const_scalar(m, I, p.init_comp, &comp_c) && comp_c == 0.0 &&
+              !std::signbit(comp_c);
+          if (init_sum_pos_zero && init_comp_pos_zero) {
+            b.emit(OpKind::Copy, 0, {scaled}, {p.orig_out_sum});
+            b.emit(OpKind::Copy, 0, {b.constant(0.0)}, {p.orig_out_comp});
+          } else {
+            const auto [ns, nc] =
+                emit_twosum_step(b, p.init_sum, p.init_comp, scaled);
+            b.emit(OpKind::Copy, 0, {ns}, {p.orig_out_sum});
+            b.emit(OpKind::Copy, 0, {nc}, {p.orig_out_comp});
+          }
         } else {
-          const auto [ns, nc] =
-              emit_twosum_step(b, p.init_sum, p.init_comp, scaled);
-          b.emit(OpKind::Copy, 0, {ns}, {p.orig_out_sum});
-          b.emit(OpKind::Copy, 0, {nc}, {p.orig_out_comp});
+          ValueId res = scaled;
+          if (!init_sum_pos_zero) {
+            res = b.binary(BinaryOp::Add, p.init_sum, scaled);
+          }
+          b.emit(OpKind::Copy, 0, {res}, {p.orig_out_sum});
         }
-      } else {
-        ValueId res = scaled;
-        if (!init_sum_pos_zero) {
-          res = b.binary(BinaryOp::Add, p.init_sum, scaled);
-        }
-        b.emit(OpKind::Copy, 0, {res}, {p.orig_out_sum});
-      }
-    }
-  }
+      });
   if (stats) stats->target_terms_scaled += (int)plans.size();
   (void)fn_body;
   return (int)plans.size();
@@ -2374,27 +2335,12 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
       }
       if (!ok) continue;
       plans.push_back(std::move(plan));
-      if (!touched_parent_seen[parent_r.v]) {
-        touched_parent_seen[parent_r.v] = 1;
-        touched_parents.push_back(parent_r.v);
-      }
+      mark_touched_parent(touched_parent_seen, touched_parents, parent_r);
     }
   }
 
   if (plans.empty()) return 0;
   slice_ev.reset();
-
-  vector<const OrPlan*> by_loop(m.num_ops(), nullptr);
-  for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
-
-  Builder b(m);
-  auto const_i1 = [&](bool v) -> ValueId {
-    const uint32_t at = (uint32_t)m.pool.size();
-    m.pool.push_back(v ? 1.0 : 0.0);
-    Type t = Type::scalar(Elem::I1);
-    t.flags = kData;
-    return b.emit1(OpKind::Const, 0, {}, t, at);
-  };
 
   auto is_canonical_i1 = [&](ValueId v) -> bool {
     const OpId vd = I.def(v);
@@ -2411,41 +2357,37 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
            (cv == 0.0 || cv == 1.0);
   };
 
-  for (uint32_t pr_v : touched_parents) {
-    const RegionId pr{pr_v};
-    const vector<OpId> orig_ops = m.region(pr).ops;
-    m.region(pr).ops.clear();
-    b.set_region(pr);
-    for (OpId oi : orig_ops) {
-      const OrPlan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
-      if (!pp) {
-        m.region(pr).ops.push_back(oi);
-        continue;
-      }
-      const OrPlan& p = *pp;
-      if (p.always_true) {
-        b.emit(OpKind::Copy, 0, {const_i1(true)}, {p.orig_out});
-        continue;
-      }
-      double ic = 1.0;
-      const bool init_false = const_scalar(m, I, p.init, &ic) && ic == 0.0;
-      ValueId res{};
-      if (!init_false) res = p.init;
-      for (const auto& inv_cs : p.disjuncts) {
-        ValueId conj = inv_cs[0];
-        for (size_t k = 1; k < inv_cs.size(); ++k)
-          conj = b.binary(BinaryOp::And, conj, inv_cs[k]);
-        res = res.valid() ? b.binary(BinaryOp::Or, res, conj) : conj;
-      }
-      if (!res.valid()) {
-        res = init_false ? const_i1(false) : p.init;
-      }
-      if (!is_canonical_i1(res)) {
-        res = b.binary(BinaryOp::Or, const_i1(false), res);
-      }
-      b.emit(OpKind::Copy, 0, {res}, {p.orig_out});
-    }
-  }
+  rewrite_touched_parents(
+      m, touched_parents, plans, [&](Builder& b, RegionId, const OrPlan& p) {
+        auto const_i1 = [&](bool v) -> ValueId {
+          const uint32_t at = (uint32_t)m.pool.size();
+          m.pool.push_back(v ? 1.0 : 0.0);
+          Type t = Type::scalar(Elem::I1);
+          t.flags = kData;
+          return b.emit1(OpKind::Const, 0, {}, t, at);
+        };
+        if (p.always_true) {
+          b.emit(OpKind::Copy, 0, {const_i1(true)}, {p.orig_out});
+          return;
+        }
+        double ic = 1.0;
+        const bool init_false = const_scalar(m, I, p.init, &ic) && ic == 0.0;
+        ValueId res{};
+        if (!init_false) res = p.init;
+        for (const auto& inv_cs : p.disjuncts) {
+          ValueId conj = inv_cs[0];
+          for (size_t k = 1; k < inv_cs.size(); ++k)
+            conj = b.binary(BinaryOp::And, conj, inv_cs[k]);
+          res = res.valid() ? b.binary(BinaryOp::Or, res, conj) : conj;
+        }
+        if (!res.valid()) {
+          res = init_false ? const_i1(false) : p.init;
+        }
+        if (!is_canonical_i1(res)) {
+          res = b.binary(BinaryOp::Or, const_i1(false), res);
+        }
+        b.emit(OpKind::Copy, 0, {res}, {p.orig_out});
+      });
   if (stats) stats->target_terms_scaled += (int)plans.size();
   return (int)plans.size();
 }
@@ -2613,53 +2555,36 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     plan.term = term;
     plan.inv_ops = std::move(inv_ops);
     plans.push_back(std::move(plan));
-    if (!touched_parent_seen[parent_r.v]) {
-      touched_parent_seen[parent_r.v] = 1;
-      touched_parents.push_back(parent_r.v);
-    }
+    mark_touched_parent(touched_parent_seen, touched_parents, parent_r);
   }
 
   if (plans.empty()) return 0;
 
-  vector<const GuardPlan*> by_loop(m.num_ops(), nullptr);
-  for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
-
-  Builder b(m);
-  for (uint32_t pr_v : touched_parents) {
-    const RegionId pr{pr_v};
-    const vector<OpId> orig_ops = m.region(pr).ops;
-    m.region(pr).ops.clear();
-    b.set_region(pr);
-    for (OpId oi : orig_ops) {
-      const GuardPlan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
-      if (!pp) {
-        m.region(pr).ops.push_back(oi);
-        continue;
-      }
-      const GuardPlan& p = *pp;
-      for (OpId inv_oi : p.inv_ops) m.region(pr).ops.push_back(inv_oi);
-      const double safe_bound = kMaxSafeScaledAbs / (double)p.N;
-      const ValueId abs_t = b.unary(UnaryOp::Fabs, p.term);
-      const ValueId is_safe = b.cmp(CmpOp::Le, abs_t, b.constant(safe_bound));
-      b.if_else(
-          is_safe,
-          [&]() -> std::vector<ValueId> {
-            const ValueId scaled =
-                b.binary(BinaryOp::Mul, b.constant((double)p.N), p.term);
-            b.emit(OpKind::TargetAdd, 0, {scaled}, {}, 0, 0, p.fast_ta_flags);
-            return {};
-          },
-          [&]() -> std::vector<ValueId> {
-            b.for_loop(p.lo_val, p.hi_val, {},
-                       [&](ValueId, const std::vector<ValueId>&) {
-                         b.emit(OpKind::TargetAdd, 0, {p.term}, {}, 0, 0,
-                                p.ta_flags);
-                         return std::vector<ValueId>{};
-                       });
-            return {};
-          });
-    }
-  }
+  rewrite_touched_parents(
+      m, touched_parents, plans,
+      [&](Builder& b, RegionId pr, const GuardPlan& p) {
+        for (OpId inv_oi : p.inv_ops) m.region(pr).ops.push_back(inv_oi);
+        const double safe_bound = kMaxSafeScaledAbs / (double)p.N;
+        const ValueId abs_t = b.unary(UnaryOp::Fabs, p.term);
+        const ValueId is_safe = b.cmp(CmpOp::Le, abs_t, b.constant(safe_bound));
+        b.if_else(
+            is_safe,
+            [&]() -> std::vector<ValueId> {
+              const ValueId scaled =
+                  b.binary(BinaryOp::Mul, b.constant((double)p.N), p.term);
+              b.emit(OpKind::TargetAdd, 0, {scaled}, {}, 0, 0, p.fast_ta_flags);
+              return {};
+            },
+            [&]() -> std::vector<ValueId> {
+              b.for_loop(p.lo_val, p.hi_val, {},
+                         [&](ValueId, const std::vector<ValueId>&) {
+                           b.emit(OpKind::TargetAdd, 0, {p.term}, {}, 0, 0,
+                                  p.ta_flags);
+                           return std::vector<ValueId>{};
+                         });
+              return {};
+            });
+      });
   if (stats) stats->target_terms_scaled += (int)plans.size();
   return (int)plans.size();
 }
@@ -3274,6 +3199,51 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
 }
 }  // namespace
 
+struct AffineGatherRunMatch {
+  OpId loop_oi{};
+  int64_t lo = 0;
+  int64_t hi = -1;
+  Affine a;
+  const double* data = nullptr;
+  int64_t total_ny = 0;
+  int64_t s_min = 0;
+  int64_t s_max = 0;
+  ValueId all_idx{};
+  ValueId start_v{};
+};
+
+bool match_affine_gather_run(const Module& m, const FnInfo& I,
+                             const vector<OpId>& region_for, OpId oi,
+                             ValueId idx, int64_t ny,
+                             AffineGatherRunMatch* out) {
+  const OpId idx_oi = I.def(idx);
+  const OpId rf_oi = region_for[I.op_region[oi.v].v];
+  if (!idx_oi.valid() || !rf_oi.valid()) return false;
+  const Op idx_op = m.op(idx_oi);
+  if (idx_op.kind != OpKind::Gather || !(idx_op.law & kGatherRun) ||
+      idx_op.n_in != 2 || idx_op.n_out != 1 || idx_op.n_regions != 0)
+    return false;
+  const ValueId all_idx = m.in(idx_op, 0);
+  const ValueId start_v = m.in(idx_op, 1);
+  const Op loop = m.op(rf_oi);
+  int64_t lo = 0, hi = -1;
+  Affine a;
+  if (!for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
+      m.region(loop, 0).args.empty() || !affine_of(m, I, start_v, &a) ||
+      a.iv != m.region(loop, 0).args[0].v)
+    return false;
+  const double* p = const_data(m, I, all_idx);
+  const int64_t total_ny = len(m, all_idx);
+  if (!p || total_ny < ny || !fits_i32(total_ny)) return false;
+  const int64_t s_lo = a.coef * lo + a.off;
+  const int64_t s_hi = a.coef * hi + a.off;
+  const int64_t s_min = std::min(s_lo, s_hi);
+  const int64_t s_max = std::max(s_lo, s_hi);
+  if (s_min < 0 || s_max + ny > total_ny) return false;
+  *out = {rf_oi, lo, hi, a, p, total_ny, s_min, s_max, all_idx, start_v};
+  return true;
+}
+
 int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
 
@@ -3283,12 +3253,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
 
   const FnInfo I = analyze(m, fn_idx);
   const size_t n_orig_ops = m.num_ops();
-  vector<OpId> region_for(m.regions.size());
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    if (op.kind == OpKind::For && op.n_regions == 1)
-      region_for[op.region_id(0).v] = oi;
-  }
+  vector<OpId> region_for = build_for_region_map(m, I);
   vector<vector<OpId>> before(n_orig_ops);
   bool any_before = false;
   // Deduplicate identical remap index tables (e.g., all K topics in ldaK
@@ -3341,38 +3306,21 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
         // dyn_start) inside a positive-trip For loop where x and all_idx are
         // loop-invariant and dyn_start is affine in the loop iv with every
         // executed slice proven in bounds of all_idx.
-        const OpId idx_oi = I.def(orig_idx);
-        const OpId rf_oi = region_for[I.op_region[oi.v].v];
-        if (!idx_oi.valid() || !rf_oi.valid()) continue;
-        const Op idx_op = m.op(idx_oi);
-        if (idx_op.kind != OpKind::Gather || !(idx_op.law & kGatherRun) ||
-            idx_op.n_in != 2 || idx_op.n_out != 1 || idx_op.n_regions != 0)
-          continue;
-        const ValueId all_idx = m.in(idx_op, 0);
-        const ValueId start_v = m.in(idx_op, 1);
-        const OpId loop_oi = rf_oi;
-        const Op loop = m.op(loop_oi);
-        int64_t lo = 0, hi = -1;
-        Affine a;
-        if (!for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
-            m.region(loop, 0).args.empty() || !affine_of(m, I, start_v, &a) ||
-            a.iv != m.region(loop, 0).args[0].v)
+        AffineGatherRunMatch ag;
+        if (!match_affine_gather_run(m, I, region_for, oi, orig_idx, ny, &ag))
           continue;
         const RegionId body_r = I.op_region[oi.v];
         if (!I.region_of(x).valid() || I.within(I.region_of(x), body_r) ||
-            !I.region_of(all_idx).valid() ||
-            I.within(I.region_of(all_idx), body_r))
+            !I.region_of(ag.all_idx).valid() ||
+            I.within(I.region_of(ag.all_idx), body_r))
           continue;
-        p = const_data(m, I, all_idx);
-        total_ny = len(m, all_idx);
-        if (!p || total_ny < ny || !fits_i32(total_ny)) continue;
-        const int64_t s_lo = a.coef * lo + a.off;
-        const int64_t s_hi = a.coef * hi + a.off;
-        const int64_t s_min = std::min(s_lo, s_hi);
-        const int64_t s_max = std::max(s_lo, s_hi);
-        if (s_min < 0 || s_max + ny > total_ny) continue;
-        dyn_start = start_v;
-        hoist_before = loop_oi;
+        p = ag.data;
+        total_ny = ag.total_ny;
+        const int64_t lo = ag.lo, hi = ag.hi, s_min = ag.s_min,
+                      s_max = ag.s_max;
+        const Affine a = ag.a;
+        dyn_start = ag.start_v;
+        hoist_before = ag.loop_oi;
         const int64_t trips = hi - lo + 1;
         visited_terms =
             (ny > 0 && trips > INT64_MAX / ny) ? INT64_MAX : trips * ny;
@@ -3549,16 +3497,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
   }
 
   if (any_before) {
-    for (RegionId r : I.regions) {
-      vector<OpId> out;
-      out.reserve(m.region(r).ops.size());
-      for (OpId oi : m.region(r).ops) {
-        if (oi.v < before.size() && !before[oi.v].empty())
-          out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
-        out.push_back(oi);
-      }
-      m.region(r).ops = std::move(out);
-    }
+    splice_before_ops(m, I, before);
     pass_dce_and_cleanup(m, fn_idx);
   }
   return hoisted;
@@ -3659,12 +3598,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   // outside loops; a few hundred long gathers are far below it.
   constexpr int kMaxCalls = 256;
   const FnInfo I = analyze(m, fn_idx);
-  vector<OpId> region_for(m.regions.size());
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    if (op.kind == OpKind::For && op.n_regions == 1)
-      region_for[op.region_id(0).v] = oi;
-  }
+  vector<OpId> region_for = build_for_region_map(m, I);
   vector<vector<OpId>> before(m.num_ops());
   bool any_before = false;
   vector<std::pair<uint32_t, uint32_t>> emitted_sites;
@@ -3703,34 +3637,14 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       // Tiled Gather: idx = Gather(kGatherRun, all_idx, dyn_start) inside a
       // static-bounds For loop where dyn_start is affine in the loop iv and
       // proven in [0, total_ny - ny] for every trip.
-      const OpId idx_oi = I.def(idx);
-      const OpId rf_oi = region_for[I.op_region[oi.v].v];
-      if (!idx_oi.valid() || !rf_oi.valid()) return;
-      const Op idx_op = m.op(idx_oi);
-      if (idx_op.kind != OpKind::Gather || !(idx_op.law & kGatherRun) ||
-          idx_op.n_in != 2 || idx_op.n_out != 1 || idx_op.n_regions != 0)
-        return;
-      const ValueId all_idx = m.in(idx_op, 0);
-      const ValueId start_v = m.in(idx_op, 1);
-      const Op loop = m.op(rf_oi);
-      int64_t lo = 0, hi = -1;
-      Affine a;
-      if (!for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
-          m.region(loop, 0).args.empty() || !affine_of(m, I, start_v, &a) ||
-          a.iv != m.region(loop, 0).args[0].v)
-        return;
-      p = const_data(m, I, all_idx);
-      total_ny = len(m, all_idx);
-      if (!p || total_ny < ny || !fits_i32(total_ny)) return;
-      const int64_t s_lo = a.coef * lo + a.off;
-      const int64_t s_hi = a.coef * hi + a.off;
-      const int64_t s_min = std::min(s_lo, s_hi);
-      const int64_t s_max = std::max(s_lo, s_hi);
-      if (s_min < 0 || s_max + ny > total_ny) return;
-      dyn_start = start_v;
-      tile_lo = lo;
-      tile_hi = hi;
-      tile_affine = a;
+      AffineGatherRunMatch ag;
+      if (!match_affine_gather_run(m, I, region_for, oi, idx, ny, &ag)) return;
+      p = ag.data;
+      total_ny = ag.total_ny;
+      dyn_start = ag.start_v;
+      tile_lo = ag.lo;
+      tile_hi = ag.hi;
+      tile_affine = ag.a;
     }
     vector<int32_t> at((size_t)total_ny);
     bool ok = true;
@@ -3887,18 +3801,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
         s.variant = 5;
     }
   }
-  if (any_before) {
-    for (RegionId r : I.regions) {
-      vector<OpId> out;
-      out.reserve(m.region(r).ops.size());
-      for (OpId oi : m.region(r).ops) {
-        if (oi.v < before.size() && !before[oi.v].empty())
-          out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
-        out.push_back(oi);
-      }
-      m.region(r).ops = std::move(out);
-    }
-  }
+  if (any_before) splice_before_ops(m, I, before);
   if (!id_rm.empty()) {
     apply_remap(m, fn_idx, id_rm);
     drop_ops(m, fn_idx, id_drop);
