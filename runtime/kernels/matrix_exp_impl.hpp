@@ -16,6 +16,7 @@
 #define STANLI_KERNELS_MATRIX_EXP_IMPL_HPP
 
 #include <stanli/dense_blas.hpp>
+#include <stanli/eigen_instances.hpp>
 #include <stanli/kernel_types.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -401,6 +402,12 @@ inline bool matrix_exp_2x2_complex_bwd(const double* m, const double* g_in,
   return true;
 }
 
+inline void dgemm_sq(double* out, int64_t n, const double* a, bool trans_a,
+                     const double* b, bool trans_b, double beta = 0.0) {
+  stanli::eigen_dgemm_into(out, n, n, n, a, n, trans_a, b, n, trans_b, 1.0,
+                           beta);
+}
+
 inline void matrix_exp_pade_fwd(ScratchArena* arena, const CMapM& a_in,
                                 MapM out) {
   const int64_t n = a_in.rows();
@@ -424,10 +431,9 @@ inline void matrix_exp_pade_fwd(ScratchArena* arena, const CMapM& a_in,
   double* p_ptrs[5] = {};
   for (int j = 1; j <= top; ++j) p_ptrs[j] = mark.alloc<double>(nn);
   MapM p1(p_ptrs[1], n, n);
-  p1.noalias() = a * a;
+  dgemm_sq(p1.data(), n, a_ptr, false, a_ptr, false);
   for (int j = 2; j <= top; ++j) {
-    MapM pj(p_ptrs[j], n, n);
-    pj.noalias() = MapM(p_ptrs[j - 1], n, n) * p1;
+    dgemm_sq(p_ptrs[j], n, p_ptrs[j - 1], false, p_ptrs[1], false);
   }
 
   MapM tmp(mark.alloc<double>(nn), n, n);
@@ -437,12 +443,12 @@ inline void matrix_exp_pade_fwd(ScratchArena* arena, const CMapM& a_in,
     MapM p2(p_ptrs[2], n, n), p3(p_ptrs[3], n, n);
     MapM t(mark.alloc<double>(nn), n, n);
     t.noalias() = b[13] * p3 + b[11] * p2 + b[9] * p1;
-    tmp.noalias() = p3 * t;
+    dgemm_sq(tmp.data(), n, p_ptrs[3], false, t.data(), false);
     tmp.noalias() += b[7] * p3 + b[5] * p2 + b[3] * p1;
     for (int64_t i = 0; i < n; ++i) tmp(i, i) += b[1];
-    u.noalias() = a * tmp;
+    dgemm_sq(u.data(), n, a_ptr, false, tmp.data(), false);
     t.noalias() = b[12] * p3 + b[10] * p2 + b[8] * p1;
-    v.noalias() = p3 * t;
+    dgemm_sq(v.data(), n, p_ptrs[3], false, t.data(), false);
     v.noalias() += b[6] * p3 + b[4] * p2 + b[2] * p1;
     for (int64_t i = 0; i < n; ++i) v(i, i) += b[0];
   } else {
@@ -457,7 +463,7 @@ inline void matrix_exp_pade_fwd(ScratchArena* arena, const CMapM& a_in,
       tmp(i, i) += b[1];
       v(i, i) += b[0];
     }
-    u.noalias() = a * tmp;
+    dgemm_sq(u.data(), n, a_ptr, false, tmp.data(), false);
   }
 
   double* denom_ptr = mark.alloc<double>(nn);
@@ -473,10 +479,9 @@ inline void matrix_exp_pade_fwd(ScratchArena* arena, const CMapM& a_in,
     double* next_ptr = mark.alloc<double>(nn);
     for (int k = 0; k < s; ++k) {
       if (k == s - 1) {
-        out.noalias() = CMapM(cur_ptr, n, n) * CMapM(cur_ptr, n, n);
+        dgemm_sq(out.data(), n, cur_ptr, false, cur_ptr, false);
       } else {
-        MapM(next_ptr, n, n).noalias() =
-            CMapM(cur_ptr, n, n) * CMapM(cur_ptr, n, n);
+        dgemm_sq(next_ptr, n, cur_ptr, false, cur_ptr, false);
         std::swap(cur_ptr, next_ptr);
       }
     }
@@ -510,10 +515,9 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
   double* p_ptrs[5] = {};
   for (int j = 1; j <= top; ++j) p_ptrs[j] = mark.alloc<double>(nn);
   MapM p1(p_ptrs[1], n, n);
-  p1.noalias() = a * a;
+  dgemm_sq(p1.data(), n, a_ptr, false, a_ptr, false);
   for (int j = 2; j <= top; ++j) {
-    MapM pj(p_ptrs[j], n, n);
-    pj.noalias() = MapM(p_ptrs[j - 1], n, n) * p1;
+    dgemm_sq(p_ptrs[j], n, p_ptrs[j - 1], false, p_ptrs[1], false);
   }
 
   MapM tmp(mark.alloc<double>(nn), n, n);
@@ -528,8 +532,8 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
     MapM t1(t1_ptr, n, n), t2(t2_ptr, n, n);
     t1.noalias() = b[13] * p3 + b[11] * p2 + b[9] * p1;
     t2.noalias() = b[12] * p3 + b[10] * p2 + b[8] * p1;
-    tmp.noalias() = p3 * t1;
-    v.noalias() = p3 * t2;
+    dgemm_sq(tmp.data(), n, p_ptrs[3], false, t1_ptr, false);
+    dgemm_sq(v.data(), n, p_ptrs[3], false, t2_ptr, false);
     for (int j = 1; j <= 3; ++j) {
       MapM pj(p_ptrs[j], n, n);
       tmp.noalias() += b[2 * j + 1] * pj;
@@ -552,7 +556,7 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
       v(i, i) += b[0];
     }
   }
-  u.noalias() = a * tmp;
+  dgemm_sq(u.data(), n, a_ptr, false, tmp.data(), false);
 
   double* denom_ptr = mark.alloc<double>(nn);
   int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
@@ -569,9 +573,7 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
   r0.noalias() = u + v;
   lu_solve_checked(info, /*trans=*/false, n, n, denom_ptr, piv, r0.data());
   for (int k = 1; k < s; ++k) {
-    MapM rk(r_ptrs[k], n, n);
-    MapM prev(r_ptrs[k - 1], n, n);
-    rk.noalias() = prev * prev;
+    dgemm_sq(r_ptrs[k], n, r_ptrs[k - 1], false, r_ptrs[k - 1], false);
   }
 
   // Reverse: r[k] = r[k-1]^2, so adj r[k-1] = G r[k-1]' + r[k-1]' G.
@@ -584,9 +586,8 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
   if (s > 0) {
     MapM gk_tmp(mark.alloc<double>(nn), n, n);
     for (int k = s; k >= 1; --k) {
-      CMapM prev(r_ptrs[k - 1], n, n);
-      gk_tmp.noalias() = gk * prev.transpose();
-      gk_tmp.noalias() += prev.transpose() * gk;
+      dgemm_sq(gk_tmp.data(), n, gk.data(), false, r_ptrs[k - 1], true, 0.0);
+      dgemm_sq(gk_tmp.data(), n, r_ptrs[k - 1], true, gk.data(), false, 1.0);
       gk = gk_tmp;
       normalize_pow2(gk, &shift);
     }
@@ -597,15 +598,15 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
   MapM w_rt(mark.alloc<double>(nn), n, n);
   MapM u_b(mark.alloc<double>(nn), n, n);
   MapM v_b(mark.alloc<double>(nn), n, n);
-  w_rt.noalias() = gk * r0.transpose();
+  dgemm_sq(w_rt.data(), n, gk.data(), false, r0.data(), true);
   u_b.noalias() = gk + w_rt;
   v_b.noalias() = gk - w_rt;
 
   // U = A tmp.
   MapM a_b(mark.alloc<double>(nn), n, n);
   MapM tmp_b(mark.alloc<double>(nn), n, n);
-  a_b.noalias() = u_b * tmp.transpose();
-  tmp_b.noalias() = a.transpose() * u_b;
+  dgemm_sq(a_b.data(), n, u_b.data(), false, tmp.data(), true);
+  dgemm_sq(tmp_b.data(), n, a_ptr, true, u_b.data(), false);
 
   double* pb_ptrs[5] = {};
   for (int j = 1; j <= top; ++j) {
@@ -614,31 +615,25 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
     pbj.noalias() = b[2 * j + 1] * tmp_b + b[2 * j] * v_b;
   }
   if (order == 13) {
-    CMapM t1(t1_ptr, n, n), t2(t2_ptr, n, n);
-    CMapM p3(p_ptrs[3], n, n);
     MapM pb1(pb_ptrs[1], n, n), pb2(pb_ptrs[2], n, n), pb3(pb_ptrs[3], n, n);
-    pb3.noalias() += tmp_b * t1.transpose();
-    pb3.noalias() += v_b * t2.transpose();
+    dgemm_sq(pb_ptrs[3], n, tmp_b.data(), false, t1_ptr, true, 1.0);
+    dgemm_sq(pb_ptrs[3], n, v_b.data(), false, t2_ptr, true, 1.0);
     MapM t1_b(w_rt.data(), n, n);
     MapM t2_b(u_b.data(), n, n);
-    t1_b.noalias() = p3.transpose() * tmp_b;
-    t2_b.noalias() = p3.transpose() * v_b;
+    dgemm_sq(t1_b.data(), n, p_ptrs[3], true, tmp_b.data(), false);
+    dgemm_sq(t2_b.data(), n, p_ptrs[3], true, v_b.data(), false);
     pb3.noalias() += b[13] * t1_b + b[12] * t2_b;
     pb2.noalias() += b[11] * t1_b + b[10] * t2_b;
     pb1.noalias() += b[9] * t1_b + b[8] * t2_b;
   }
   // p[j] = p[j-1] A2 for j >= 2.
   for (int j = top; j >= 2; --j) {
-    MapM pb_prev(pb_ptrs[j - 1], n, n);
-    CMapM pb_j(pb_ptrs[j], n, n);
-    CMapM p_prev(p_ptrs[j - 1], n, n);
-    pb_prev.noalias() += pb_j * p1.transpose();
-    MapM(pb_ptrs[1], n, n).noalias() += p_prev.transpose() * pb_j;
+    dgemm_sq(pb_ptrs[j - 1], n, pb_ptrs[j], false, p_ptrs[1], true, 1.0);
+    dgemm_sq(pb_ptrs[1], n, p_ptrs[j - 1], true, pb_ptrs[j], false, 1.0);
   }
   // A2 = A A.
-  MapM pb1(pb_ptrs[1], n, n);
-  a_b.noalias() += pb1 * a.transpose();
-  a_b.noalias() += a.transpose() * pb1;
+  dgemm_sq(a_b.data(), n, pb_ptrs[1], false, a_ptr, true, 1.0);
+  dgemm_sq(a_b.data(), n, a_ptr, true, pb_ptrs[1], false, 1.0);
   // Undo the power-of-2 scaling, including the 2^-s of A = 2^-s A_in.
   for (size_t i = 0; i < nn; ++i)
     adj.data()[i] += std::ldexp(a_b.data()[i], shift);
