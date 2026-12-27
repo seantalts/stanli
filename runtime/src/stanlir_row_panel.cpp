@@ -29,8 +29,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -38,6 +37,87 @@ namespace ir {
 
 namespace {
 namespace rp_detail {
+
+// Compact ID->value map without std::unordered_map or template instantiation
+// bloat: keeps <= 32 entries inline in a flat vector (zero global-ID
+// allocation) and promotes to direct-indexed storage above 32 entries.
+struct SmallIdMap {
+  static constexpr size_t kFlatLimit = 32;
+  std::vector<std::pair<uint32_t, uint64_t>> flat;
+  std::vector<uint8_t> present;
+  std::vector<uint64_t> vals;
+  bool dense = false;
+
+  void ensure_dense(uint32_t k) {
+    if (!dense) {
+      uint32_t max_id = k;
+      for (const auto& kv : flat)
+        if (kv.first > max_id) max_id = kv.first;
+      present.assign(static_cast<size_t>(max_id) + 1, 0);
+      vals.resize(static_cast<size_t>(max_id) + 1);
+      for (const auto& kv : flat) {
+        present[kv.first] = 1;
+        vals[kv.first] = kv.second;
+      }
+      dense = true;
+      return;
+    }
+    if (k >= present.size()) {
+      present.resize(static_cast<size_t>(k) + 1, 0);
+      vals.resize(static_cast<size_t>(k) + 1);
+    }
+  }
+
+  const uint64_t* find(uint32_t k) const {
+    if (dense) return (k < present.size() && present[k]) ? &vals[k] : nullptr;
+    for (const auto& kv : flat)
+      if (kv.first == k) return &kv.second;
+    return nullptr;
+  }
+
+  bool contains(uint32_t k) const { return find(k) != nullptr; }
+
+  uint64_t at(uint32_t k) const {
+    const uint64_t* p = find(k);
+    return p ? *p : 0;
+  }
+
+  int64_t at_i64(uint32_t k) const { return static_cast<int64_t>(at(k)); }
+
+  ValueId at_val(uint32_t k) const {
+    return ValueId{static_cast<uint32_t>(at(k))};
+  }
+
+  bool set(uint32_t k, uint64_t v) {
+    if (dense) {
+      ensure_dense(k);
+      const bool is_new = present[k] == 0;
+      if (is_new) {
+        present[k] = 1;
+        flat.emplace_back(k, v);
+      }
+      vals[k] = v;
+      return is_new;
+    }
+    for (auto& kv : flat) {
+      if (kv.first == k) {
+        kv.second = v;
+        return false;
+      }
+    }
+    if (flat.size() >= kFlatLimit) {
+      ensure_dense(k);
+      present[k] = 1;
+      vals[k] = v;
+      flat.emplace_back(k, v);
+      return true;
+    }
+    flat.emplace_back(k, v);
+    return true;
+  }
+
+  bool insert(uint32_t k) { return set(k, 1); }
+};
 
 // Returns the number of rows and columns of a rank-1 or rank-2 F64 value, or
 // false if not a matrix/vector.
@@ -310,13 +390,13 @@ struct PanelPlan {
   OpId sink{};  // TargetAdd op where the tiled loop is placed
   // Ordered list of top-level ops sunk into the panel (excluding `sink`).
   std::vector<OpId> sunk_ops;
-  std::unordered_set<uint32_t> sunk_op_set;
+  SmallIdMap sunk_op_set;
   // Sunk value -> (rows=N, cols).
-  std::unordered_map<uint32_t, int64_t> sunk_cols;
+  SmallIdMap sunk_cols;
   // If non-empty, this Gather op is skipped and its OP_CATEGORICAL consumer
   // reads the column-major source directly through rp_cat_logit_fwd/bwd.
-  std::unordered_map<uint32_t, ValueId> cat_transpose_src;
-  std::unordered_set<uint32_t> cat_ops;
+  SmallIdMap cat_transpose_src;
+  SmallIdMap cat_ops;
   // Literal For(lo, hi) categorical_logit consumer loops lowered directly to
   // rp_cat_logit_fwd/bwd inside the panel.
   struct ForCatConsumer {
@@ -398,13 +478,13 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   plan.anchor = anchor_oi;
   plan.sunk_ops.push_back(anchor_oi);
   plan.sunk_op_set.insert(anchor_oi.v);
-  plan.sunk_cols[a_out.v] = cb;
+  plan.sunk_cols.set(a_out.v, cb);
 
   std::vector<ValueId> work{a_out};
   int64_t total_cols = cb;
 
   // Map scalar value (from OP_CATEGORICAL / density / dot_self) to op.
-  std::unordered_set<uint32_t> scalar_sunk_vals;
+  SmallIdMap scalar_sunk_vals;
   // Record (mul_op, other_operand) for post-traversal invariance checking.
   std::vector<std::pair<OpId, ValueId>> scalar_muls;
   OpId target_add_sink{};
@@ -421,27 +501,27 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         // Allow literal For(lo, hi) categorical_logit(v[n]') consumer whose
         // Gather(v, ...) sits inside the For's body region.
         const OpId owner = I.region_owner[I.op_region[uoi.v].v];
-        if (!scalar_sunk_vals.count(v.v) && owner.valid() &&
+        if (!scalar_sunk_vals.contains(v.v) && owner.valid() &&
             I.op_region[owner.v] == fn.body &&
             m.op(owner).kind == OpKind::For && !target_add_sink.valid() &&
-            plan.sunk_cols.at(v.v) >= 2) {
+            plan.sunk_cols.at_i64(v.v) >= 2) {
           ValueId y_val{};
-          if (match_cat_logit_for_consumer(m, I, owner, v, N,
-                                           plan.sunk_cols.at(v.v), &y_val) &&
-              !plan.sunk_cols.count(y_val.v)) {
+          if (match_cat_logit_for_consumer(
+                  m, I, owner, v, N, plan.sunk_cols.at_i64(v.v), &y_val) &&
+              !plan.sunk_cols.contains(y_val.v)) {
             plan.for_cat_consumers.push_back(
-                {owner, v, y_val, plan.sunk_cols.at(v.v)});
+                {owner, v, y_val, plan.sunk_cols.at_i64(v.v)});
             target_add_sink = owner;
             continue;
           }
         }
         return false;
       }
-      if (plan.sunk_op_set.count(uoi.v)) continue;
+      if (plan.sunk_op_set.contains(uoi.v)) continue;
       const Op uop = m.op(uoi);
 
       // Direct TargetAdd sink of a scalar density/dot_self value.
-      if (uop.kind == OpKind::TargetAdd && scalar_sunk_vals.count(v.v)) {
+      if (uop.kind == OpKind::TargetAdd && scalar_sunk_vals.contains(v.v)) {
         if (target_add_sink.valid() && target_add_sink != uoi) return false;
         target_add_sink = uoi;
         continue;
@@ -451,12 +531,12 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       // only homomorphic scalar scaling (e.g. -0.5 * dot_self(...)) before
       // TargetAdd. Additive offsets (Add/Sub) must stay outside the panel loop
       // so they are applied once overall rather than once per panel.
-      if (scalar_sunk_vals.count(v.v)) {
+      if (scalar_sunk_vals.contains(v.v)) {
         if (uop.kind == OpKind::Binary && (BinaryOp)uop.sub == BinaryOp::Mul &&
             uop.n_out == 1 && m.type(m.out(uop, 0)).size() == 1) {
           const ValueId other = m.in(uop, arg_idx == 0 ? 1 : 0);
-          if (m.type(other).size() != 1 || plan.sunk_cols.count(other.v) ||
-              scalar_sunk_vals.count(other.v))
+          if (m.type(other).size() != 1 || plan.sunk_cols.contains(other.v) ||
+              scalar_sunk_vals.contains(other.v))
             return false;
           const ValueId uo = m.out(uop, 0);
           if (is_fn_result(fn, uo)) return false;
@@ -470,7 +550,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         return false;
       }
 
-      const int64_t v_cols = plan.sunk_cols.at(v.v);
+      const int64_t v_cols = plan.sunk_cols.at_i64(v.v);
 
       // 1. Elementwise op preserving row count N.
       if (is_pure_panel_elemwise(uop)) {
@@ -498,7 +578,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         }
         plan.sunk_ops.push_back(uoi);
         plan.sunk_op_set.insert(uoi.v);
-        plan.sunk_cols[uo.v] = u_cols;
+        plan.sunk_cols.set(uo.v, u_cols);
         total_cols += u_cols;
         work.push_back(uo);
         continue;
@@ -525,7 +605,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         if (ut.rank == 2 && ut.dims[0] != N) return false;
         plan.sunk_ops.push_back(uoi);
         plan.sunk_op_set.insert(uoi.v);
-        plan.sunk_cols[uo.v] = sum_c;
+        plan.sunk_cols.set(uo.v, sum_c);
         total_cols += sum_c;
         work.push_back(uo);
         continue;
@@ -542,7 +622,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
              (us.opcode == OP_MATVEC && us.idata.size() >= 2 &&
               us.idata[0] == N))) {
           const ValueId rhs = m.in(uop, 1);
-          if (plan.sunk_cols.count(rhs.v)) return false;
+          if (plan.sunk_cols.contains(rhs.v)) return false;
           const int64_t uc = us.opcode == OP_GEMM ? us.idata[2] : 1;
           const int64_t ca_u = us.idata[1];
           const ValueId uo = m.out(uop, 0);
@@ -550,7 +630,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
             return false;
           plan.sunk_ops.push_back(uoi);
           plan.sunk_op_set.insert(uoi.v);
-          plan.sunk_cols[uo.v] = uc;
+          plan.sunk_cols.set(uo.v, uc);
           total_cols += uc;
           work.push_back(uo);
           continue;
@@ -577,13 +657,13 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
             cs.stateful || cs.make_state)
           return false;
         const ValueId y_val = m.in(cop, 0);
-        if (m.type(y_val).size() != N || plan.sunk_cols.count(y_val.v))
+        if (m.type(y_val).size() != N || plan.sunk_cols.contains(y_val.v))
           return false;
         const ValueId c_out = m.out(cop, 0);
         if (m.type(c_out).size() != 1) return false;
         plan.sunk_ops.push_back(uoi);
         plan.sunk_op_set.insert(uoi.v);
-        plan.cat_transpose_src[g_out.v] = v;
+        plan.cat_transpose_src.set(g_out.v, v.v);
         plan.sunk_ops.push_back(cat_oi);
         plan.sunk_op_set.insert(cat_oi.v);
         plan.cat_ops.insert(cat_oi.v);
@@ -633,7 +713,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       if (uop.kind == OpKind::For && !target_add_sink.valid() && v_cols >= 2) {
         ValueId y_val{};
         if (match_cat_logit_for_consumer(m, I, uoi, v, N, v_cols, &y_val) &&
-            !plan.sunk_cols.count(y_val.v)) {
+            !plan.sunk_cols.contains(y_val.v)) {
           plan.for_cat_consumers.push_back({uoi, v, y_val, v_cols});
           target_add_sink = uoi;
           continue;
@@ -647,37 +727,45 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   if (!target_add_sink.valid()) return false;
   plan.sink = target_add_sink;
 
-  // Ensure every non-sink op in `sunk_ops` is ordered BEFORE `sink` in fn.body.
+  // Ensure every non-sink op in `sunk_ops` is ordered BEFORE `sink` in fn.body,
+  // and collect them in topological order in a single linear scan (avoiding
+  // std::sort / std::__introsort code bloat).
   const auto& top_ops = m.region(fn.body).ops;
-  std::unordered_map<uint32_t, size_t> pos;
-  pos.reserve(top_ops.size());
-  for (size_t i = 0; i < top_ops.size(); ++i) pos[top_ops[i].v] = i;
-  const size_t sink_pos = pos.at(plan.sink.v);
-  for (OpId oi : plan.sunk_ops) {
-    if (pos.at(oi.v) >= sink_pos) return false;
+  size_t sink_pos = top_ops.size();
+  for (size_t i = 0; i < top_ops.size(); ++i) {
+    if (top_ops[i] == plan.sink) {
+      sink_pos = i;
+      break;
+    }
   }
-  // Sort sunk_ops into original topological order inside fn.body.
-  std::sort(plan.sunk_ops.begin(), plan.sunk_ops.end(),
-            [&](OpId a, OpId b) { return pos.at(a.v) < pos.at(b.v); });
+  if (sink_pos == top_ops.size()) return false;
+  std::vector<OpId> ordered_sunk;
+  ordered_sunk.reserve(plan.sunk_ops.size());
+  for (size_t i = 0; i < sink_pos; ++i) {
+    if (plan.sunk_op_set.contains(top_ops[i].v))
+      ordered_sunk.push_back(top_ops[i]);
+  }
+  if (ordered_sunk.size() != plan.sunk_ops.size()) return false;
+  plan.sunk_ops = std::move(ordered_sunk);
 
   // Validate scalar multiplier invariance AFTER the DAG traversal completes so
   // that every sunk value and reduction is known. Reject if any multiplier
   // operand depends on a sunk value (e.g. dot_self(-v) * dot_self(exp(v))).
   for (const auto& [mul_oi, other] : scalar_muls) {
     (void)mul_oi;
-    if (plan.sunk_cols.count(other.v) || scalar_sunk_vals.count(other.v))
+    if (plan.sunk_cols.contains(other.v) || scalar_sunk_vals.contains(other.v))
       return false;
     std::vector<ValueId> bwork{other};
-    std::unordered_set<uint32_t> seen;
+    SmallIdMap seen;
     while (!bwork.empty()) {
       const ValueId cur = bwork.back();
       bwork.pop_back();
-      if (!seen.insert(cur.v).second) continue;
-      if (plan.sunk_cols.count(cur.v) || scalar_sunk_vals.count(cur.v))
+      if (!seen.insert(cur.v)) continue;
+      if (plan.sunk_cols.contains(cur.v) || scalar_sunk_vals.contains(cur.v))
         return false;
       const OpId cd = I.def(cur);
       if (!cd.valid()) continue;
-      if (plan.sunk_op_set.count(cd.v) || cd == plan.sink) return false;
+      if (plan.sunk_op_set.contains(cd.v) || cd == plan.sink) return false;
       const Op cop = m.op(cd);
       if (cop.n_regions > 0) return false;
       for (int k = 0; k < cop.n_in; ++k) bwork.push_back(m.in(cop, k));
@@ -691,14 +779,19 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   // 2. Never sink a throwing op past an intervening Print, Reject, FatalError,
   //    Rng, TargetAdd, stateful kernel, or throwing op.
   int throwing_count = plan.for_cat_consumers.empty() ? 0 : 1;
-  for (OpId oi : plan.sunk_ops) {
+  size_t first_throw_pos = sink_pos;
+  for (size_t i = 0; i < sink_pos; ++i) {
+    const OpId oi = top_ops[i];
+    if (!plan.sunk_op_set.contains(oi.v)) continue;
     if (!op_may_throw_panel(m, m.op(oi))) continue;
     ++throwing_count;
     if (throwing_count > 1) return false;
-    const size_t spos = pos.at(oi.v);
-    for (size_t j = spos + 1; j < sink_pos; ++j) {
+    first_throw_pos = i;
+  }
+  if (first_throw_pos < sink_pos) {
+    for (size_t j = first_throw_pos + 1; j < sink_pos; ++j) {
       const OpId mid = top_ops[j];
-      if (plan.sunk_op_set.count(mid.v)) continue;
+      if (plan.sunk_op_set.contains(mid.v)) continue;
       if (op_has_observable_effect_panel(m, m.op(mid))) return false;
     }
   }
@@ -717,9 +810,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   if (N < 2 * plan.B_n) return false;
 
   // Verify no external op outside sunk_ops reads any sunk value.
-  for (const auto& [vv, _] : plan.sunk_cols) {
+  for (const auto& [vv, _] : plan.sunk_cols.flat) {
     for (const auto& [uoi, _a] : I.users[vv]) {
-      if (plan.sunk_op_set.count(uoi.v) || uoi == plan.sink) continue;
+      if (plan.sunk_op_set.contains(uoi.v) || uoi == plan.sink) continue;
       if (!plan.for_cat_consumers.empty()) {
         const OpId owner = I.region_owner[I.op_region[uoi.v].v];
         if (owner == plan.sink && m.op(uoi).kind == OpKind::Gather) continue;
@@ -727,9 +820,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       return false;
     }
   }
-  for (uint32_t vv : scalar_sunk_vals) {
+  for (const auto& [vv, _] : scalar_sunk_vals.flat) {
     for (const auto& [uoi, _a] : I.users[vv]) {
-      if (!plan.sunk_op_set.count(uoi.v) && uoi != plan.sink) return false;
+      if (!plan.sunk_op_set.contains(uoi.v) && uoi != plan.sink) return false;
     }
   }
 
@@ -756,13 +849,13 @@ Type panel_type(const Type& orig, int64_t N, int64_t rows) {
 void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
                     int64_t rows, int64_t base_row, ValueId p_val,
                     std::vector<OpId>& out_ops) {
-  std::unordered_map<uint32_t, ValueId> vmap;
-  std::unordered_map<uint32_t, ValueId> sliced_ext;
+  SmallIdMap vmap;
+  SmallIdMap sliced_ext;
 
   // Slice an external N-row value (memoized per panel).
   auto slice_ext = [&](ValueId orig) -> ValueId {
-    if (auto it = sliced_ext.find(orig.v); it != sliced_ext.end())
-      return it->second;
+    if (const uint64_t* p = sliced_ext.find(orig.v))
+      return ValueId{static_cast<uint32_t>(*p)};
     int64_t r = 0, c = 0;
     const Type& ot = m.type(orig);
     if (ot.rank == 1 && ot.dims[0] == plan.N) {
@@ -800,12 +893,13 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
                                           (uint16_t)KernelCall::Forward,
                                           {orig, p_val}, {pv}, sid));
-    sliced_ext[orig.v] = pv;
+    sliced_ext.set(orig.v, pv.v);
     return pv;
   };
 
   auto resolve_in = [&](ValueId orig) -> ValueId {
-    if (auto it = vmap.find(orig.v); it != vmap.end()) return it->second;
+    if (const uint64_t* p = vmap.find(orig.v))
+      return ValueId{static_cast<uint32_t>(*p)};
     if (m.type(orig).size() == 1) return orig;
     if (m.type(orig).size() > 0 && m.type(orig).size() % plan.N == 0 &&
         (m.type(orig).rank == 1 || m.type(orig).dims[0] == plan.N))
@@ -855,24 +949,24 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
                                             (uint16_t)KernelCall::Forward,
                                             {X, B, p_val}, {o_new}, sid));
-      vmap[o_orig.v] = o_new;
+      vmap.set(o_orig.v, o_new.v);
       continue;
     }
 
     // Bypass row-major transpose Gather feeding OP_CATEGORICAL.
     if (op.kind == OpKind::Gather &&
-        plan.cat_transpose_src.count(m.out(op, 0).v)) {
+        plan.cat_transpose_src.contains(m.out(op, 0).v)) {
       continue;
     }
 
     // Direct column-major categorical_logit row-panel kernel.
-    if (plan.cat_ops.count(oi.v)) {
+    if (plan.cat_ops.contains(oi.v)) {
       const ValueId y_orig = m.in(op, 0);
       const ValueId g_orig = m.in(op, 1);
-      const ValueId v_src_orig = plan.cat_transpose_src.at(g_orig.v);
+      const ValueId v_src_orig = plan.cat_transpose_src.at_val(g_orig.v);
       const ValueId y_p = resolve_in(y_orig);
-      const ValueId v_p = vmap.at(v_src_orig.v);
-      const int64_t K = plan.sunk_cols.at(v_src_orig.v);
+      const ValueId v_p = vmap.at_val(v_src_orig.v);
+      const int64_t K = plan.sunk_cols.at_i64(v_src_orig.v);
       const bool act_v = I.act(v_src_orig);
 
       auto desc =
@@ -899,7 +993,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
                                             (uint16_t)KernelCall::Forward,
                                             {y_p, v_p}, {o_new}, sid));
-      vmap[o_orig.v] = o_new;
+      vmap.set(o_orig.v, o_new.v);
       continue;
     }
 
@@ -966,7 +1060,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
                                             (uint16_t)KernelCall::Forward, ins,
                                             {o_new}, sid, op.law, op.flags));
-      vmap[o_orig.v] = o_new;
+      vmap.set(o_orig.v, o_new.v);
       continue;
     }
 
@@ -981,7 +1075,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     const ValueId o_new = pass_detail::add_value(m, ot);
     out_ops.push_back(pass_detail::add_op(m, op.kind, op.sub, ins, {o_new},
                                           op.aux, op.law, op.flags));
-    vmap[o_orig.v] = o_new;
+    vmap.set(o_orig.v, o_new.v);
   }
 
   // Emit TargetAdd sink (or fused column-major For categorical_logit consumer)
@@ -989,7 +1083,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
   if (!plan.for_cat_consumers.empty()) {
     for (const auto& fc : plan.for_cat_consumers) {
       const ValueId y_p = resolve_in(fc.y_val);
-      const ValueId v_p = vmap.at(fc.v_src.v);
+      const ValueId v_p = vmap.at_val(fc.v_src.v);
       const bool act_v = I.act(fc.v_src);
       auto desc = std::make_shared<RowPanelCatLogitDesc>(
           RowPanelCatLogitDesc{rows, fc.K});
@@ -1067,7 +1161,7 @@ bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
   const auto& old_top = m.region(fn.body).ops;
   new_top.reserve(old_top.size() + replacement.size());
   for (OpId oi : old_top) {
-    if (plan.sunk_op_set.count(oi.v)) continue;
+    if (plan.sunk_op_set.contains(oi.v)) continue;
     if (oi == plan.sink) {
       new_top.insert(new_top.end(), replacement.begin(), replacement.end());
       continue;
