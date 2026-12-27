@@ -456,10 +456,9 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
       bar_Q -= bar_Qinv / (Q * Q);
       bar_V(j) += bar_Q;
 
-      dlm_sq_gemv_into(tmp_n.data(), n, C_j.data(), false, bar_p.data());
+      dlm_sq_gemv_into(bar_A.data(), n, C_j.data(), false, bar_p.data());
       double* bar_Fj = bar_F.data() + j * n;
-      for (int64_t k = 0; k < n; ++k) bar_Fj[k] += tmp_n[k];
-      dlm_sq_gemv_into(tmp_n.data(), n, C_j.data(), false, Fj.data());
+      for (int64_t k = 0; k < n; ++k) bar_Fj[k] += bar_A[k];
       for (int64_t k = 0; k < n; ++k)
         bar_Fj[k] += (2.0 * bar_Q) * tmp_n[k] + bar_f * m_j[k];
 
