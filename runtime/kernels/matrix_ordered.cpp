@@ -332,7 +332,7 @@ template <bool NeedGrad, bool ScalarY>
       double dc = 0.0;
       for (int64_t j = 0; j < m; ++j) {
         lp_blk += ordered_logistic_row_first<NeedGrad, true>(
-            cs[j], es[j], ls[j], rs[NeedGrad ? j : 0], [&](double d2) {
+            cs[j], es[j], ls[j], NeedGrad ? rs[j] : 0.0, [&](double d2) {
               d_loc[base + j] = -d2;
               dc += d2;
             });
@@ -342,7 +342,7 @@ template <bool NeedGrad, bool ScalarY>
       double dc = 0.0;
       for (int64_t j = 0; j < m; ++j) {
         lp_blk += ordered_logistic_row_last<NeedGrad, true>(
-            cs[j], es[j], ls[j], rs[NeedGrad ? j : 0], [&](double inv2) {
+            cs[j], es[j], ls[j], NeedGrad ? rs[j] : 0.0, [&](double inv2) {
               d_loc[base + j] = inv2;
               dc += inv2;
             });
@@ -356,7 +356,7 @@ template <bool NeedGrad, bool ScalarY>
       for (int64_t j = 0; j < m; ++j) {
         lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
             cs[j], cs[m + j], es[j], es[m + j], ls[j], ls[m + j],
-            rs[NeedGrad ? j : 0], rs[NeedGrad ? m + j : 0], ld, r,
+            NeedGrad ? rs[j] : 0.0, NeedGrad ? rs[m + j] : 0.0, ld, r,
             [&](double inv1_pos, double inv2, double er) {
               d_loc[base + j] = inv2 - inv1_pos;
               dc1 += inv1_pos + er;
@@ -376,14 +376,14 @@ template <bool NeedGrad, bool ScalarY>
     if (c == 1) {
       const int p = pos1[j];
       lp_blk += ordered_logistic_row_first<NeedGrad, true>(
-          cs[p], es[p], ls[p], rs[NeedGrad ? p : 0], [&](double d2) {
+          cs[p], es[p], ls[p], NeedGrad ? rs[p] : 0.0, [&](double d2) {
             d_loc[i] = -d2;
             dst_cuts[0] += d2;
           });
     } else if (c == n_classes) {
       const int p = pos2[j];
       lp_blk += ordered_logistic_row_last<NeedGrad, true>(
-          cs[p], es[p], ls[p], rs[NeedGrad ? p : 0], [&](double inv2) {
+          cs[p], es[p], ls[p], NeedGrad ? rs[p] : 0.0, [&](double inv2) {
             d_loc[i] = inv2;
             dst_cuts[n_cuts - 1] -= inv2;
           });
@@ -391,8 +391,8 @@ template <bool NeedGrad, bool ScalarY>
       const int p1 = pos1[j], p2 = pos2[j];
       const int64_t k = static_cast<int64_t>(c - 2);
       lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
-          cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2], rs[NeedGrad ? p1 : 0],
-          rs[NeedGrad ? p2 : 0], log1m_exp_diff[k],
+          cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
+          NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff[k],
           NeedGrad ? ediff_ratio[k] : 0.0,
           [&](double inv1_pos, double inv2, double r) {
             d_loc[i] = inv2 - inv1_pos;
