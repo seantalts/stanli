@@ -5047,12 +5047,12 @@ void test_scalarize_extracted_ops() {
       const ValueId idx = b.constant_ivec({0, 0, 0});
       const ValueId g =
           b.emit1(OpKind::Gather, 0, {x, idx}, Type::vec(3), 0, 0, kMayThrow);
-      const ValueId w = rev ? b.constant_vec({1.0, 1e16, -1e16})
-                            : b.constant_vec({1e16, -1e16, 1.0});
-      const ValueId y = mul(b, w, g);
-      b.target_add(b.extract(y, {i32(b, 0)}));
-      b.target_add(b.extract(y, {i32(b, 1)}));
-      b.target_add(b.extract(y, {i32(b, 2)}));
+      const ValueId c0 = b.constant(rev ? 1.0 : 1e16);
+      const ValueId c1 = b.constant(rev ? 1e16 : -1e16);
+      const ValueId c2 = b.constant(rev ? -1e16 : 1.0);
+      b.target_add(mul(b, c0, b.extract(g, {i32(b, 0)})));
+      b.target_add(mul(b, c1, b.extract(g, {i32(b, 1)})));
+      b.target_add(mul(b, c2, b.extract(g, {i32(b, 2)})));
     });
     Prog gdup_after = gdup_before;
     pass_forward_stores_and_inplace(gdup_after.m, gdup_after.fn, PassOptions{});
@@ -5068,6 +5068,50 @@ void test_scalarize_extracted_ops() {
                           : "gather dup cancel interp grad",
                    o1.grad.at(0), o0.grad.at(0), 0.0);
     }
+  }
+
+  // 9. [P1 regression] Non-linear Binary ops (e.g. Div) whose discarded lane
+  //    pullback can produce 0 * inf = NaN must NOT be scalarized.
+  const Prog div_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(2));
+    const ValueId d = b.constant_vec({1.0, 0.0});
+    const ValueId q = b.binary(BinaryOp::Div, a, d);
+    b.target_add(b.extract(q, {i32(b, 0)}));
+  });
+  Prog div_after = div_before;
+  pass_forward_stores_and_inplace(div_after.m, div_after.fn, PassOptions{});
+  pass_dce_and_cleanup(div_after.m, div_after.fn);
+  expect_count("elementwise div keeps vector op",
+               count_vec_bin_or_gather(div_after), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(div_before, native);
+    auto c1 = compile(div_after, native);
+    const Outcome o0 = evaluate(*c0, {2.0, 3.0});
+    const Outcome o1 = evaluate(*c1, {2.0, 3.0});
+    expect_match(native ? "div jit grad[0]" : "div interp grad[0]",
+                 o1.grad.at(0), 1.0, 0.0);
+    expect_true(native ? "div jit grad[1] nan" : "div interp grad[1] nan",
+                std::isnan(o0.grad.at(1)) && std::isnan(o1.grad.at(1)));
+  }
+
+  const Prog bdiv_before = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId d = b.constant_vec({1.0, 0.0});
+    const ValueId q = b.binary(BinaryOp::Div, x, d);
+    b.target_add(b.extract(q, {i32(b, 0)}));
+  });
+  Prog bdiv_after = bdiv_before;
+  pass_forward_stores_and_inplace(bdiv_after.m, bdiv_after.fn, PassOptions{});
+  pass_dce_and_cleanup(bdiv_after.m, bdiv_after.fn);
+  expect_count("broadcast div keeps vector op",
+               count_vec_bin_or_gather(bdiv_after), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(bdiv_before, native);
+    auto c1 = compile(bdiv_after, native);
+    const Outcome o0 = evaluate(*c0, {2.0});
+    const Outcome o1 = evaluate(*c1, {2.0});
+    expect_true(native ? "bdiv jit grad nan" : "bdiv interp grad nan",
+                std::isnan(o0.grad.at(0)) && std::isnan(o1.grad.at(0)));
   }
 }
 

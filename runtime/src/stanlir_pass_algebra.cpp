@@ -2699,9 +2699,12 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
     if (op.n_out != 1 || op.n_regions != 0 ||
         (op.flags & (kEffect | kKeepUnread | kCompensated)) != 0)
       continue;
+    // Restrict Binary scalarization to linear add/sub ops whose pullback
+    // never computes 0 * inf = NaN from discarded lanes.
+    const BinaryOp bop = (BinaryOp)op.sub;
     const bool is_binary = op.kind == OpKind::Binary && op.n_in == 2 &&
-                           (BinaryOp)op.sub != BinaryOp::TripCount &&
-                           (BinaryOp)op.sub != BinaryOp::Count_ &&
+                           (bop == BinaryOp::Add || bop == BinaryOp::Sub ||
+                            bop == BinaryOp::IAdd || bop == BinaryOp::ISub) &&
                            !(op.flags & kMayThrow);
     const bool is_gather = op.kind == OpKind::Gather && op.n_in == 2 &&
                            (op.law == 0 || op.law == kGatherRun);
