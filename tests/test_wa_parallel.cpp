@@ -228,6 +228,18 @@ void test_corpus_equivalence(
       threw = 0;
   int visited = 0;
   bool thread_leak = false;
+  if (kThreaded) {
+    // Let thread sanitizers finish spawning any lazy internal runtime thread
+    // before sampling the baseline count on the first fixture.
+    std::thread([] {}).join();
+    int prev = live_threads();
+    for (int i = 0; i < 200; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      const int cur = live_threads();
+      if (cur == prev) break;
+      prev = cur;
+    }
+  }
   for (size_t i = 0; i < fixtures.size(); i += kStride) {
     if (static_cast<int>((i / kStride) % static_cast<size_t>(shard.count)) !=
         shard.index)
