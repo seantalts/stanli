@@ -360,7 +360,7 @@ template <bool NeedGrad, bool ScalarY>
   }
 #endif
   double lp_blk = 0.0;
-  auto accum_row = [&](int64_t j, int c, int p1, int p2, auto&& emit_first,
+  auto accum_row = [&](int c, int p1, int p2, auto&& emit_first,
                        auto&& emit_last, auto&& emit_mid) {
     if (c == 1) {
       lp_blk += ordered_logistic_row_first<NeedGrad, true>(
@@ -375,7 +375,6 @@ template <bool NeedGrad, bool ScalarY>
           NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff[k],
           NeedGrad ? ediff_ratio[k] : 0.0, emit_mid);
     }
-    (void)j;
   };
   if constexpr (ScalarY) {
     const int c = y[0];
@@ -384,7 +383,7 @@ template <bool NeedGrad, bool ScalarY>
       const int p2 =
           (c == n_classes) ? static_cast<int>(j) : static_cast<int>(m + j);
       accum_row(
-          j, c, static_cast<int>(j), p2,
+          c, static_cast<int>(j), p2,
           [&](double d2) {
             d_loc[base + j] = -d2;
             dc1 += d2;
@@ -408,8 +407,10 @@ template <bool NeedGrad, bool ScalarY>
   for (int64_t j = 0; j < m; ++j) {
     const int64_t i = base + j;
     const int c = y[i];
+    const int p1 = (c == n_classes) ? 0 : pos1[j];
+    const int p2 = (c == 1) ? 0 : pos2[j];
     accum_row(
-        j, c, pos1[j], pos2[j],
+        c, p1, p2,
         [&](double d2) {
           d_loc[i] = -d2;
           dst_cuts[0] += d2;
