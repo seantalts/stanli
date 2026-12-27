@@ -438,6 +438,51 @@ template <bool NeedGrad, bool ScalarY>
   return lp_blk;
 }
 
+template <bool NeedGrad, bool ScalarY>
+double ordered_logistic_scalar_chunk(
+    const double* __restrict loc, const int* __restrict y, int64_t base,
+    int64_t end, const double* __restrict cut, int64_t n_cuts,
+    const double* __restrict log1m_exp_diff, const double* __restrict ediff_tbl,
+    const double* __restrict ediff_ratio, double* __restrict d_loc,
+    double* __restrict dst_cuts) {
+  const int n_classes = static_cast<int>(n_cuts) + 1;
+  double lp_blk = 0.0;
+  for (int64_t i = base; i < end; ++i) {
+    const int c = ScalarY ? y[0] : y[i];
+    const double li = loc[i];
+    double e1 = 0.0, e2 = 0.0, l1 = 0.0, l2 = 0.0;
+    if (c == 1) {
+      e1 = std::exp(-std::fabs(li - cut[0]));
+      l1 = std::log1p(e1);
+    } else if (c == n_classes) {
+      e2 = std::exp(-std::fabs(li - cut[n_cuts - 1]));
+      l2 = std::log1p(e2);
+    } else {
+      // Both exps from one libm call where the two arguments have the
+      // same sign: exp(cut[k] - cut[k + 1]) relates them.
+      const int64_t k = static_cast<int64_t>(c - 2);
+      const double cut1 = li - cut[c - 1];
+      const double cut2 = li - cut[c - 2];
+      if (cut1 >= 0.0) {
+        e1 = std::exp(-cut1);
+        e2 = e1 * ediff_tbl[k];
+      } else if (cut2 <= 0.0) {
+        e2 = std::exp(cut2);
+        e1 = e2 * ediff_tbl[k];
+      } else {
+        e1 = std::exp(cut1);
+        e2 = std::exp(-cut2);
+      }
+      l1 = std::log1p(e1);
+      l2 = std::log1p(e2);
+    }
+    lp_blk += ordered_logistic_accum_row<NeedGrad>(
+        c, n_classes, li, cut, n_cuts, e1, e2, l1, l2, log1m_exp_diff,
+        ediff_ratio, d_loc, i, dst_cuts);
+  }
+  return lp_blk;
+}
+
 template <bool NeedGrad, bool UseComp, bool ScalarY>
 double ordered_logistic_loop(
     const double* __restrict loc, const int* __restrict y, int64_t N,
@@ -446,56 +491,23 @@ double ordered_logistic_loop(
     const double* __restrict ediff_ratio, double* __restrict d_loc,
     double* __restrict cut_sum, double* __restrict cut_err,
     double* __restrict cut_chunk) {
-  const int n_classes = static_cast<int>(n_cuts) + 1;
   double logp_sum = 0.0;
   double logp_err = 0.0;
   constexpr int64_t kChunk = 64;
   for (int64_t base = 0; base < N; base += kChunk) {
     const int64_t end = std::min(base + kChunk, N);
-    double lp_blk = 0.0;
     if constexpr (NeedGrad && UseComp) {
       std::fill_n(cut_chunk, static_cast<std::size_t>(n_cuts), 0.0);
     }
     double* __restrict dst_cuts = (NeedGrad && UseComp) ? cut_chunk : cut_sum;
-    if (end - base >= kOrderedSpanMin) {
-      lp_blk = ordered_chunk_spans<NeedGrad, ScalarY>(
-          loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_ratio, d_loc,
-          dst_cuts);
-    } else {
-      for (int64_t i = base; i < end; ++i) {
-        const int c = ScalarY ? y[0] : y[i];
-        const double li = loc[i];
-        double e1 = 0.0, e2 = 0.0, l1 = 0.0, l2 = 0.0;
-        if (c == 1) {
-          e1 = std::exp(-std::fabs(li - cut[0]));
-          l1 = std::log1p(e1);
-        } else if (c == n_classes) {
-          e2 = std::exp(-std::fabs(li - cut[n_cuts - 1]));
-          l2 = std::log1p(e2);
-        } else {
-          // Both exps from one libm call where the two arguments have the
-          // same sign: exp(cut[k] - cut[k + 1]) relates them.
-          const int64_t k = static_cast<int64_t>(c - 2);
-          const double cut1 = li - cut[c - 1];
-          const double cut2 = li - cut[c - 2];
-          if (cut1 >= 0.0) {
-            e1 = std::exp(-cut1);
-            e2 = e1 * ediff_tbl[k];
-          } else if (cut2 <= 0.0) {
-            e2 = std::exp(cut2);
-            e1 = e2 * ediff_tbl[k];
-          } else {
-            e1 = std::exp(cut1);
-            e2 = std::exp(-cut2);
-          }
-          l1 = std::log1p(e1);
-          l2 = std::log1p(e2);
-        }
-        lp_blk += ordered_logistic_accum_row<NeedGrad>(
-            c, n_classes, li, cut, n_cuts, e1, e2, l1, l2, log1m_exp_diff,
-            ediff_ratio, d_loc, i, dst_cuts);
-      }
-    }
+    const double lp_blk =
+        (end - base >= kOrderedSpanMin)
+            ? ordered_chunk_spans<NeedGrad, ScalarY>(
+                  loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_ratio,
+                  d_loc, dst_cuts)
+            : ordered_logistic_scalar_chunk<NeedGrad, ScalarY>(
+                  loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_tbl,
+                  ediff_ratio, d_loc, dst_cuts);
     if constexpr (UseComp) {
       two_sum_finite_into(logp_sum, lp_blk, logp_err);
       if constexpr (NeedGrad) {
@@ -1018,311 +1030,250 @@ struct ClglmRows {
   return {exp_lin.data(), inv_sum.data()};
 }
 
-// Zero-heap class-major tiled stack fast path for categorical_logit_glm when
-// 2 <= classes <= 8 and cols == 1. Keeping each per-class pass contiguous over
-// the 64-row tile eliminates template bloat (one non-templated function and
-// one exp_tab call site) while keeping every hot loop branch-free and
-// vectorized. Returns false to fall back to clglm_rows_compensated on any
-// non-finite input/logit/row_lp or when beta(c, k) - beta(c, y) could overflow.
-[[gnu::noinline]] bool clglm_rows_small_k_c1(
-    const double* __restrict x, const double* __restrict alpha,
-    const double* __restrict beta, const int* __restrict y_data, int64_t rows,
-    int classes, bool scalar_y, unsigned active_mask, bool need_grad,
-    double* __restrict dx, double* __restrict dalpha, double* __restrict dbeta,
-    double& logp_out) {
-  constexpr int kMaxK = 8;
-  double a[kMaxK], b[kMaxK];
-  double b_min = beta[0], b_max = beta[0];
-  bool ab_ok = true;
-  for (int k = 0; k < classes; ++k) {
-    a[k] = alpha[k];
-    b[k] = beta[k];
-    ab_ok = ab_ok && std::isfinite(a[k]) && std::isfinite(b[k]);
-    if (b[k] < b_min) b_min = b[k];
-    if (b[k] > b_max) b_max = b[k];
+// Shared inactive-X tiled matrix-vector projection helpers used by both
+// clglm_rows_tiled and olglm_tiled_inactive_x. Uses NEON vfmaq_f64 + scalar
+// std::fma tail on AArch64 and matches Eigen's pmadd on other targets.
+inline double glm_fmadd(double a, double b, double acc) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
+  return std::fma(a, b, acc);
+#else
+  return acc + a * b;
+#endif
+}
+
+// Computes out[0..m) = X[r0..r0+m, 0..cols) * w[0..cols) using
+// 4-column-blocked unit-stride column-major FMA.
+[[gnu::noinline]] void tiled_x_dot_w(const double* __restrict x, int64_t rows,
+                                     int64_t cols, int64_t r0, int64_t m,
+                                     const double* __restrict w,
+                                     double* __restrict out) noexcept {
+  auto step4 = [&](int64_t p, auto accum_tag) noexcept {
+    constexpr bool kAccum = decltype(accum_tag)::value;
+    const double* __restrict x0 = x + (p + 0) * rows + r0;
+    const double* __restrict x1 = x + (p + 1) * rows + r0;
+    const double* __restrict x2 = x + (p + 2) * rows + r0;
+    const double* __restrict x3 = x + (p + 3) * rows + r0;
+    const double w0 = w[p + 0], w1 = w[p + 1], w2 = w[p + 2], w3 = w[p + 3];
+    int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float64x2_t b0 = vdupq_n_f64(w0), b1 = vdupq_n_f64(w1);
+    const float64x2_t b2 = vdupq_n_f64(w2), b3 = vdupq_n_f64(w3);
+    for (; j + 2 <= m; j += 2) {
+      float64x2_t l = kAccum
+                          ? vfmaq_f64(vld1q_f64(out + j), vld1q_f64(x0 + j), b0)
+                          : vmulq_f64(vld1q_f64(x0 + j), b0);
+      l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
+      l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
+      l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
+      vst1q_f64(out + j, l);
+    }
+#endif
+    for (; j < m; ++j) {
+      double l = kAccum ? glm_fmadd(x0[j], w0, out[j]) : (x0[j] * w0);
+      l = glm_fmadd(x1[j], w1, l);
+      l = glm_fmadd(x2[j], w2, l);
+      l = glm_fmadd(x3[j], w3, l);
+      out[j] = l;
+    }
+  };
+  auto step1 = [&](int64_t p, auto accum_tag) noexcept {
+    constexpr bool kAccum = decltype(accum_tag)::value;
+    const double* __restrict xp = x + p * rows + r0;
+    const double wp = w[p];
+    int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float64x2_t bp = vdupq_n_f64(wp);
+    for (; j + 2 <= m; j += 2) {
+      const float64x2_t l =
+          kAccum ? vfmaq_f64(vld1q_f64(out + j), vld1q_f64(xp + j), bp)
+                 : vmulq_f64(vld1q_f64(xp + j), bp);
+      vst1q_f64(out + j, l);
+    }
+#endif
+    for (; j < m; ++j)
+      out[j] = kAccum ? glm_fmadd(xp[j], wp, out[j]) : (xp[j] * wp);
+  };
+  int64_t p = 0;
+  if (cols >= 4) {
+    step4(0, std::false_type{});
+    p = 4;
+  } else {
+    step1(0, std::false_type{});
+    p = 1;
+  }
+  for (; p + 4 <= cols; p += 4) step4(p, std::true_type{});
+  for (; p < cols; ++p) step1(p, std::true_type{});
+}
+
+// Accumulates dst[0..cols) (+/-)= X[r0..r0+m, 0..cols)^T * vec[0..m) using
+// 4-column-blocked unit-stride column-major dots. UseFma selects fused FMA
+// (olglm_tiled_inactive_x) vs unfused mul+add (clglm_rows_tiled); Sub selects
+// -= vs +=.
+template <bool UseFma, bool Sub>
+[[gnu::noinline]] void tiled_x_transpose_accum(
+    const double* __restrict x, int64_t rows, int64_t cols, int64_t r0,
+    int64_t m, const double* __restrict vec, double* __restrict dst) noexcept {
+  auto finish = [&](double& cell, double s) noexcept {
+    if constexpr (Sub)
+      cell -= s;
+    else
+      cell += s;
+  };
+  auto mac_s = [](double acc, double a, double b) noexcept {
+    return UseFma ? glm_fmadd(a, b, acc) : (acc + a * b);
+  };
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const float64x2_t zero_v = vdupq_n_f64(0.0);
+  auto mac_v = [](float64x2_t acc, float64x2_t a, float64x2_t b) noexcept {
+    return UseFma ? vfmaq_f64(acc, a, b) : vaddq_f64(acc, vmulq_f64(a, b));
+  };
+#endif
+  int64_t p = 0;
+  for (; p + 4 <= cols; p += 4) {
+    const double* __restrict x0 = x + (p + 0) * rows + r0;
+    const double* __restrict x1 = x + (p + 1) * rows + r0;
+    const double* __restrict x2 = x + (p + 2) * rows + r0;
+    const double* __restrict x3 = x + (p + 3) * rows + r0;
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float64x2_t d0 = zero_v, d1 = zero_v, d2 = zero_v, d3 = zero_v;
+    for (; j + 2 <= m; j += 2) {
+      const float64x2_t g = vld1q_f64(vec + j);
+      d0 = mac_v(d0, vld1q_f64(x0 + j), g);
+      d1 = mac_v(d1, vld1q_f64(x1 + j), g);
+      d2 = mac_v(d2, vld1q_f64(x2 + j), g);
+      d3 = mac_v(d3, vld1q_f64(x3 + j), g);
+    }
+    s0 = vaddvq_f64(d0);
+    s1 = vaddvq_f64(d1);
+    s2 = vaddvq_f64(d2);
+    s3 = vaddvq_f64(d3);
+#endif
+    for (; j < m; ++j) {
+      const double g = vec[j];
+      s0 = mac_s(s0, x0[j], g);
+      s1 = mac_s(s1, x1[j], g);
+      s2 = mac_s(s2, x2[j], g);
+      s3 = mac_s(s3, x3[j], g);
+    }
+    finish(dst[p + 0], s0);
+    finish(dst[p + 1], s1);
+    finish(dst[p + 2], s2);
+    finish(dst[p + 3], s3);
+  }
+  for (; p < cols; ++p) {
+    const double* __restrict xp = x + p * rows + r0;
+    double sv = 0.0;
+    int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    float64x2_t dv = zero_v;
+    for (; j + 2 <= m; j += 2)
+      dv = mac_v(dv, vld1q_f64(xp + j), vld1q_f64(vec + j));
+    sv = vaddvq_f64(dv);
+#endif
+    for (; j < m; ++j) sv = mac_s(sv, xp[j], vec[j]);
+    finish(dst[p], sv);
+  }
+}
+
+// Shared Pass 2 for categorical_logit_glm tiled path: shift logits by row max,
+// evaluate exp(d), accumulate sum(exp), check finiteness, and invert sum.
+inline bool clglm_tile_pass2_exp_sum_inv(
+    double* __restrict dk_all, double* __restrict ek_all,
+    const double* __restrict mx, double* __restrict sum,
+    double* __restrict inv_sum, int64_t tile_stride, int64_t classes, int64_t m
+#if defined(__aarch64__) || defined(_M_ARM64)
+    ,
+    uint64x2_t& all_ok
+#endif
+    ) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const float64x2_t one_v = vdupq_n_f64(1.0);
+  for (int64_t k = 0; k < classes; ++k) {
+    double* __restrict dkk = dk_all + k * tile_stride;
+    double* __restrict ekk = ek_all + k * tile_stride;
+    int64_t j = 0;
+    for (; j + 2 <= m; j += 2) {
+      const float64x2_t d = vsubq_f64(vld1q_f64(dkk + j), vld1q_f64(mx + j));
+      const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
+      vst1q_f64(dkk + j, d);
+      vst1q_f64(ekk + j, e);
+      vst1q_f64(sum + j, k == 0 ? e : vaddq_f64(vld1q_f64(sum + j), e));
+    }
+    for (; j < m; ++j) {
+      const double d = dkk[j] - mx[j];
+      const double e = ir::lse_exp(d);
+      dkk[j] = d;
+      ekk[j] = e;
+      sum[j] = k == 0 ? e : (sum[j] + e);
+    }
   }
   if (__builtin_expect(
-          !ab_ok || ((active_mask & 1u) && !std::isfinite(b_max - b_min)), 0))
+          (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0))
     return false;
-  constexpr int64_t kTile = 64;
-  alignas(64) double dk[kMaxK][kTile];
-  alignas(64) double ek[kMaxK][kTile];
-  alignas(64) double mx[kTile];
-  alignas(64) double sum[kTile];
-  alignas(64) double inv_sum[kTile];
-  alignas(64) double sel_d[kTile];
-  alignas(64) double row_lp[kTile];
-  alignas(64) double by_buf[kTile];
-  alignas(64) double dx_acc[kTile];
-  double da[kMaxK]{};
-  double db[kMaxK]{};
-  double logp_sum = 0.0;
-  double logp_err = 0.0;
-  const int c0 = scalar_y ? (y_data[0] - 1) : 0;
-  const bool want_dx = need_grad && (active_mask & 1u);
-  const bool want_da = need_grad && (active_mask & 2u);
-  const bool want_db = need_grad && (active_mask & 4u);
-  for (int64_t r0 = 0; r0 < rows; r0 += kTile) {
-    const int64_t m = std::min<int64_t>(rows - r0, kTile);
-    const double* __restrict xt = x + r0;
-    double* __restrict dxt = want_dx ? (dx + r0) : nullptr;
-#if defined(__aarch64__) || defined(_M_ARM64)
-    const float64x2_t zero_v = vdupq_n_f64(0.0);
-    const float64x2_t one_v = vdupq_n_f64(1.0);
-    uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
-    // Pass 1: logits (contiguous) + row max + finiteness mask in NEON.
-    {
-      const float64x2_t av0 = vdupq_n_f64(a[0]);
-      const float64x2_t bv0 = vdupq_n_f64(b[0]);
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2) {
-        const float64x2_t l = vaddq_f64(vmulq_f64(vld1q_f64(xt + j), bv0), av0);
-        all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
-        vst1q_f64(dk[0] + j, l);
-        vst1q_f64(mx + j, l);
-      }
-      for (; j < m; ++j) {
-        const double l = xt[j] * b[0] + a[0];
-        if (__builtin_expect(!std::isfinite(l), 0)) return false;
-        dk[0][j] = l;
-        mx[j] = l;
-      }
-    }
-    for (int k = 1; k < classes; ++k) {
-      const float64x2_t avk = vdupq_n_f64(a[k]);
-      const float64x2_t bvk = vdupq_n_f64(b[k]);
-      double* __restrict dkk = dk[k];
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2) {
-        const float64x2_t l = vaddq_f64(vmulq_f64(vld1q_f64(xt + j), bvk), avk);
-        all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
-        vst1q_f64(dkk + j, l);
-        const float64x2_t mv = vld1q_f64(mx + j);
-        vst1q_f64(mx + j, vbslq_f64(vcgtq_f64(l, mv), l, mv));
-      }
-      for (; j < m; ++j) {
-        const double l = xt[j] * b[k] + a[k];
-        if (__builtin_expect(!std::isfinite(l), 0)) return false;
-        dkk[j] = l;
-        if (l > mx[j]) mx[j] = l;
-      }
-    }
-    // Pass 2: shift by row max, evaluate exp, and accumulate sum(exp) in one
-    // contiguous pass per class.
-    {
-      double* __restrict dk0 = dk[0];
-      double* __restrict ek0 = ek[0];
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2) {
-        const float64x2_t d = vsubq_f64(vld1q_f64(dk0 + j), vld1q_f64(mx + j));
-        const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
-        vst1q_f64(dk0 + j, d);
-        vst1q_f64(ek0 + j, e);
-        vst1q_f64(sum + j, e);
-      }
-      for (; j < m; ++j) {
-        const double d = dk0[j] - mx[j];
-        const double e = ir::lse_exp(d);
-        dk0[j] = d;
-        ek0[j] = e;
-        sum[j] = e;
-      }
-    }
-    for (int k = 1; k < classes; ++k) {
-      double* __restrict dkk = dk[k];
-      double* __restrict ekk = ek[k];
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2) {
-        const float64x2_t d = vsubq_f64(vld1q_f64(dkk + j), vld1q_f64(mx + j));
-        const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
-        vst1q_f64(dkk + j, d);
-        vst1q_f64(ekk + j, e);
-        vst1q_f64(sum + j, vaddq_f64(vld1q_f64(sum + j), e));
-      }
-      for (; j < m; ++j) {
-        const double d = dkk[j] - mx[j];
-        const double e = ir::lse_exp(d);
-        dkk[j] = d;
-        ekk[j] = e;
-        sum[j] += e;
-      }
-    }
-    if (__builtin_expect(
-            (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0))
-      return false;
-    {
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2)
-        vst1q_f64(inv_sum + j, vdivq_f64(one_v, vld1q_f64(sum + j)));
-      for (; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
-    }
+  int64_t j = 0;
+  for (; j + 2 <= m; j += 2)
+    vst1q_f64(inv_sum + j, vdivq_f64(one_v, vld1q_f64(sum + j)));
+  for (; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
+  return true;
 #else
-    int bad = 0;
-    for (int64_t j = 0; j < m; ++j) {
-      const double l = xt[j] * b[0] + a[0];
-      bad |= !std::isfinite(l);
-      dk[0][j] = l;
-      mx[j] = l;
-    }
-    for (int k = 1; k < classes; ++k) {
-      double* __restrict dkk = dk[k];
-      for (int64_t j = 0; j < m; ++j) {
-        const double l = xt[j] * b[k] + a[k];
-        bad |= !std::isfinite(l);
-        dkk[j] = l;
-        if (l > mx[j]) mx[j] = l;
-      }
-    }
-    if (__builtin_expect(bad != 0, 0)) return false;
-    for (int64_t j = 0; j < m; ++j) {
-      const double d = dk[0][j] - mx[j];
-      const double e = ir::lse_exp(d);
-      dk[0][j] = d;
-      ek[0][j] = e;
-      sum[j] = e;
-    }
-    for (int k = 1; k < classes; ++k) {
-      double* __restrict dkk = dk[k];
-      double* __restrict ekk = ek[k];
-      for (int64_t j = 0; j < m; ++j) {
-        const double d = dkk[j] - mx[j];
-        const double e = ir::lse_exp(d);
-        dkk[j] = d;
-        ekk[j] = e;
-        sum[j] += e;
-      }
-    }
-    for (int64_t j = 0; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
+  for (int64_t k = 0; k < classes; ++k) {
+    double* __restrict dkk = dk_all + k * tile_stride;
+    double* __restrict ekk = ek_all + k * tile_stride;
+    for (int64_t j = 0; j < m; ++j) dkk[j] -= mx[j];
+    block_math::exp_span(dkk, ekk, m);
+    for (int64_t j = 0; j < m; ++j)
+      sum[j] = k == 0 ? ekk[j] : (sum[j] + ekk[j]);
+  }
+  for (int64_t j = 0; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
+  return true;
 #endif
+}
 
-    if (scalar_y) {
-      const double* __restrict dkc = dk[c0];
-      for (int64_t j = 0; j < m; ++j) sel_d[j] = dkc[j];
-    } else {
-      for (int64_t j = 0; j < m; ++j) sel_d[j] = dk[y_data[r0 + j] - 1][j];
-    }
-
-    // Pass 3: gradients, contiguous per class across the tile.
-    if (need_grad) {
-      if (want_dx) {
-        if (scalar_y) {
-          const double by = b[c0];
-          for (int64_t j = 0; j < m; ++j) {
-            by_buf[j] = by;
-            dx_acc[j] = 0.0;
-          }
-        } else {
-          for (int64_t j = 0; j < m; ++j) {
-            by_buf[j] = b[y_data[r0 + j] - 1];
-            dx_acc[j] = 0.0;
-          }
-        }
-      }
-      for (int k = 0; k < classes; ++k) {
-        const double* __restrict ekk = ek[k];
-        const double bk = b[k];
-#if defined(__aarch64__) || defined(_M_ARM64)
-        float64x2_t dakv = zero_v;
-        float64x2_t dbkv = zero_v;
-        const float64x2_t bkv = vdupq_n_f64(bk);
-        double dak = 0.0;
-        double dbk = 0.0;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2) {
-          const float64x2_t p =
-              vmulq_f64(vld1q_f64(ekk + j), vld1q_f64(inv_sum + j));
-          if (want_da) dakv = vsubq_f64(dakv, p);
-          if (want_db) dbkv = vsubq_f64(dbkv, vmulq_f64(vld1q_f64(xt + j), p));
-          if (want_dx)
-            vst1q_f64(
-                dx_acc + j,
-                vaddq_f64(vld1q_f64(dx_acc + j),
-                          vmulq_f64(p, vsubq_f64(bkv, vld1q_f64(by_buf + j)))));
-        }
-        for (; j < m; ++j) {
-          const double p = ekk[j] * inv_sum[j];
-          if (want_da) dak -= p;
-          if (want_db) dbk -= xt[j] * p;
-          if (want_dx) dx_acc[j] += p * (bk - by_buf[j]);
-        }
-        if (want_da) da[k] += dak + vaddvq_f64(dakv);
-        if (want_db) db[k] += dbk + vaddvq_f64(dbkv);
-#else
-        double dak = 0.0;
-        double dbk = 0.0;
-        for (int64_t j = 0; j < m; ++j) {
-          const double p = ekk[j] * inv_sum[j];
-          if (want_da) dak -= p;
-          if (want_db) dbk -= xt[j] * p;
-          if (want_dx) dx_acc[j] += p * (bk - by_buf[j]);
-        }
-        if (want_da) da[k] += dak;
-        if (want_db) db[k] += dbk;
-#endif
-      }
-      if (want_dx) {
-        for (int64_t j = 0; j < m; ++j) dxt[j] = 0.0 - dx_acc[j];
-      }
-    }
-
-    int lp_bad = 0;
-    for (int64_t i = 0; i < m; ++i) {
-      const double lpj = block_math::log_normal(inv_sum[i]) + sel_d[i];
-      lp_bad |= !std::isfinite(lpj);
-      row_lp[i] = lpj;
-    }
-    if (__builtin_expect(lp_bad != 0, 0)) return false;
-    const double tile_lp = pairwise_sum(row_lp, m);
-    if (rows <= kTile)
-      logp_sum = tile_lp;
+// Shared Pass 4 log-prob accumulation and observed-class intercept increment
+// for categorical_logit_glm tiled paths.
+inline bool clglm_tile_pass4_lp_and_da(
+    const double* __restrict inv_sum, const double* __restrict sel_d,
+    double* __restrict row_lp, int64_t m, int64_t rows, int64_t tile_size,
+    double& logp_sum, double& logp_err, bool want_da, bool scalar_y, int c0,
+    const int* __restrict yc, double* __restrict da) noexcept {
+  int lp_bad = 0;
+  for (int64_t i = 0; i < m; ++i) {
+    const double lpj = block_math::log_normal(inv_sum[i]) + sel_d[i];
+    lp_bad |= !std::isfinite(lpj);
+    row_lp[i] = lpj;
+  }
+  if (__builtin_expect(lp_bad != 0, 0)) return false;
+  const double tile_lp = pairwise_sum(row_lp, m);
+  if (rows <= tile_size)
+    logp_sum = tile_lp;
+  else
+    two_sum_finite_into(logp_sum, tile_lp, logp_err);
+  if (want_da) {
+    if (scalar_y)
+      da[c0] += static_cast<double>(m);
     else
-      two_sum_finite_into(logp_sum, tile_lp, logp_err);
-    if (want_da) {
-      if (scalar_y)
-        da[c0] += static_cast<double>(m);
-      else
-        for (int64_t i = 0; i < m; ++i) da[y_data[r0 + i] - 1] += 1.0;
-    }
-    if (want_db) {
-      if (scalar_y) {
-        double sx = 0.0;
-        for (int64_t i = 0; i < m; ++i) sx += xt[i];
-        db[c0] += sx;
-      } else {
-        for (int64_t i = 0; i < m; ++i) db[y_data[r0 + i] - 1] += xt[i];
-      }
-    }
+      for (int64_t i = 0; i < m; ++i) da[yc[i]] += 1.0;
   }
-  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
-                          ? logp_sum
-                          : (logp_sum + logp_err);
-  if (__builtin_expect(!std::isfinite(logp), 0)) return false;
-  if (need_grad) {
-    if (want_da)
-      for (int k = 0; k < classes; ++k) dalpha[k] = da[k];
-    if (want_db) {
-      for (int k = 0; k < classes; ++k) {
-        dbeta[k] = db[k];
-        if (__builtin_expect(!std::isfinite(dbeta[k]), 0)) return false;
-      }
-    }
-  }
-  logp_out = logp;
   return true;
 }
 
 // Class-major 64-row tiled fast path for categorical_logit_glm with general
-// cols >= 1 (1 <= cols <= 64), classes >= 2, and inactive X. Uses zero-heap
-// stack tiles for classes <= 16 and cols * classes <= 256 (ScratchMark arena
-// beyond that), 4-column-blocked unit-stride logits and beta-gradient dots,
-// vectorized exp_tab (NEON) / exp_span (other targets), and block log_normal.
-// Returns false to fall back to clglm_eval_rows on any non-finite value.
+// 1 <= cols <= 64 and classes >= 2 (inactive X, or active X when cols == 1 and
+// classes <= 8). Uses zero-heap stack tiles for classes <= 16 and
+// cols * classes <= 256 (ScratchMark arena beyond that), shared
+// 4-column-blocked unit-stride logits and beta-gradient dots, vectorized
+// exp_tab (NEON) / exp_span (other targets), and block log_normal. Returns
+// false to fall back to clglm_eval_rows on any non-finite value or when
+// beta(k) - beta(y) could overflow for active X.
 [[gnu::noinline]] bool clglm_rows_tiled(KernelCtx& ctx, TailSink& s,
                                         const int* __restrict y_data,
                                         bool scalar_y, int64_t rows,
                                         int64_t cols, int64_t classes,
                                         unsigned active_mask) {
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const bool want_dx = need_grad && (active_mask & 1u);
   const bool want_da = need_grad && (active_mask & 2u);
   const bool want_db = need_grad && (active_mask & 4u);
   const double* __restrict x = ctx.in[0].data;
@@ -1331,8 +1282,16 @@ struct ClglmRows {
   for (int64_t k = 0; k < classes; ++k)
     if (__builtin_expect(!std::isfinite(alpha[k]), 0)) return false;
   const int64_t bc = cols * classes;
-  for (int64_t i = 0; i < bc; ++i)
+  double b_min = beta[0], b_max = beta[0];
+  for (int64_t i = 0; i < bc; ++i) {
     if (__builtin_expect(!std::isfinite(beta[i]), 0)) return false;
+    if (want_dx) {
+      if (beta[i] < b_min) b_min = beta[i];
+      if (beta[i] > b_max) b_max = beta[i];
+    }
+  }
+  if (__builtin_expect(want_dx && !std::isfinite(b_max - b_min), 0))
+    return false;
 
   constexpr int64_t kTile = 64;
   constexpr int64_t kStackC = 16;
@@ -1342,18 +1301,15 @@ struct ClglmRows {
   alignas(64) double da_stack[kStackC];
   alignas(64) double db_stack[kStackBC];
   ScratchMark mark(ctx_scratch(ctx));
+  const auto kc = static_cast<size_t>(classes);
   double* dk_all = (classes <= kStackC)
                        ? dk_stack
-                       : mark.alloc<double>(static_cast<size_t>(classes) *
-                                            static_cast<size_t>(kTile));
+                       : mark.alloc<double>(kc * static_cast<size_t>(kTile));
   double* ek_all = (classes <= kStackC)
                        ? ek_stack
-                       : mark.alloc<double>(static_cast<size_t>(classes) *
-                                            static_cast<size_t>(kTile));
+                       : mark.alloc<double>(kc * static_cast<size_t>(kTile));
   double* da = want_da
-                   ? ((classes <= kStackC)
-                          ? da_stack
-                          : mark.alloc<double>(static_cast<size_t>(classes)))
+                   ? ((classes <= kStackC) ? da_stack : mark.alloc<double>(kc))
                    : nullptr;
   double* db =
       want_db ? ((bc <= kStackBC) ? db_stack
@@ -1368,6 +1324,8 @@ struct ClglmRows {
   alignas(64) double p_buf[kTile];
   alignas(64) double sel_d[kTile];
   alignas(64) double row_lp[kTile];
+  alignas(64) double by_buf[kTile];
+  alignas(64) double dx_acc[kTile];
   int yc[kTile];
 
   double logp_sum = 0.0;
@@ -1378,250 +1336,46 @@ struct ClglmRows {
     const int64_t m = std::min<int64_t>(rows - r0, kTile);
 #if defined(__aarch64__) || defined(_M_ARM64)
     const float64x2_t zero_v = vdupq_n_f64(0.0);
-    const float64x2_t one_v = vdupq_n_f64(1.0);
     uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
 #endif
-    // Pass 1: class-major contiguous logits with 4-column blocking + row max.
-    // Accumulate the full predictor dot product (X * beta) before adding
-    // alpha[k] once so cancelling predictor terms cannot erase alpha[k].
+    // Pass 1: accumulate X * beta before adding alpha[k] once so cancelling
+    // predictor terms cannot erase alpha[k], then check finiteness and row max.
     for (int64_t k = 0; k < classes; ++k) {
       double* __restrict dkk = dk_all + k * kTile;
-      const double* __restrict bk = beta + k * cols;
       const double ak = alpha[k];
-      int64_t p = 0;
+      tiled_x_dot_w(x, rows, cols, r0, m, beta + k * cols, dkk);
+      int64_t j = 0;
 #if defined(__aarch64__) || defined(_M_ARM64)
       const float64x2_t av = vdupq_n_f64(ak);
-      if (p + 4 <= cols) {
-        const float64x2_t b0 = vdupq_n_f64(bk[0]);
-        const float64x2_t b1 = vdupq_n_f64(bk[1]);
-        const float64x2_t b2 = vdupq_n_f64(bk[2]);
-        const float64x2_t b3 = vdupq_n_f64(bk[3]);
-        const double* __restrict x0 = x + 0 * rows + r0;
-        const double* __restrict x1 = x + 1 * rows + r0;
-        const double* __restrict x2 = x + 2 * rows + r0;
-        const double* __restrict x3 = x + 3 * rows + r0;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2) {
-          float64x2_t l = vmulq_f64(vld1q_f64(x0 + j), b0);
-          l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
-          l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
-          l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
-          vst1q_f64(dkk + j, l);
-        }
-        for (; j < m; ++j) {
-          double l = x0[j] * bk[0];
-          l = std::fma(x1[j], bk[1], l);
-          l = std::fma(x2[j], bk[2], l);
-          l = std::fma(x3[j], bk[3], l);
-          dkk[j] = l;
-        }
-        p = 4;
-      } else {
-        const float64x2_t b0 = vdupq_n_f64(bk[0]);
-        const double* __restrict x0 = x + r0;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2)
-          vst1q_f64(dkk + j, vmulq_f64(vld1q_f64(x0 + j), b0));
-        for (; j < m; ++j) dkk[j] = x0[j] * bk[0];
-        p = 1;
+      for (; j + 2 <= m; j += 2) {
+        const float64x2_t l = vaddq_f64(vld1q_f64(dkk + j), av);
+        all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
+        vst1q_f64(dkk + j, l);
+        const float64x2_t mv = k == 0
+                                   ? l
+                                   : vbslq_f64(vcgtq_f64(l, vld1q_f64(mx + j)),
+                                               l, vld1q_f64(mx + j));
+        vst1q_f64(mx + j, mv);
       }
-      for (; p + 4 <= cols; p += 4) {
-        const float64x2_t b0 = vdupq_n_f64(bk[p + 0]);
-        const float64x2_t b1 = vdupq_n_f64(bk[p + 1]);
-        const float64x2_t b2 = vdupq_n_f64(bk[p + 2]);
-        const float64x2_t b3 = vdupq_n_f64(bk[p + 3]);
-        const double* __restrict x0 = x + (p + 0) * rows + r0;
-        const double* __restrict x1 = x + (p + 1) * rows + r0;
-        const double* __restrict x2 = x + (p + 2) * rows + r0;
-        const double* __restrict x3 = x + (p + 3) * rows + r0;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2) {
-          float64x2_t l = vld1q_f64(dkk + j);
-          l = vfmaq_f64(l, vld1q_f64(x0 + j), b0);
-          l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
-          l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
-          l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
-          vst1q_f64(dkk + j, l);
-        }
-        for (; j < m; ++j) {
-          double l = dkk[j];
-          l = std::fma(x0[j], bk[p + 0], l);
-          l = std::fma(x1[j], bk[p + 1], l);
-          l = std::fma(x2[j], bk[p + 2], l);
-          l = std::fma(x3[j], bk[p + 3], l);
-          dkk[j] = l;
-        }
-      }
-      for (; p < cols; ++p) {
-        const float64x2_t bp = vdupq_n_f64(bk[p]);
-        const double* __restrict xp = x + p * rows + r0;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2)
-          vst1q_f64(dkk + j,
-                    vfmaq_f64(vld1q_f64(dkk + j), vld1q_f64(xp + j), bp));
-        for (; j < m; ++j) dkk[j] = std::fma(xp[j], bk[p], dkk[j]);
-      }
-      int64_t j = 0;
-      if (k == 0) {
-        for (; j + 2 <= m; j += 2) {
-          const float64x2_t l = vaddq_f64(vld1q_f64(dkk + j), av);
-          all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
-          vst1q_f64(dkk + j, l);
-          vst1q_f64(mx + j, l);
-        }
-        for (; j < m; ++j) {
-          const double l = dkk[j] + ak;
-          if (__builtin_expect(!std::isfinite(l), 0)) return false;
-          dkk[j] = l;
-          mx[j] = l;
-        }
-      } else {
-        for (; j + 2 <= m; j += 2) {
-          const float64x2_t l = vaddq_f64(vld1q_f64(dkk + j), av);
-          all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
-          vst1q_f64(dkk + j, l);
-          const float64x2_t mv = vld1q_f64(mx + j);
-          vst1q_f64(mx + j, vbslq_f64(vcgtq_f64(l, mv), l, mv));
-        }
-        for (; j < m; ++j) {
-          const double l = dkk[j] + ak;
-          if (__builtin_expect(!std::isfinite(l), 0)) return false;
-          dkk[j] = l;
-          if (l > mx[j]) mx[j] = l;
-        }
-      }
-#else
-      // Match Eigen's pmadd behavior: fused when hardware FMA is available,
-      // unfused otherwise (avoiding slow software libm fma in the hot loop).
-      const auto fmadd = [](double a, double b, double acc) noexcept {
-#if defined(__FMA__)
-        return std::fma(a, b, acc);
-#else
-        return acc + a * b;
 #endif
-      };
-      if (p + 4 <= cols) {
-        const double* __restrict x0 = x + 0 * rows + r0;
-        const double* __restrict x1 = x + 1 * rows + r0;
-        const double* __restrict x2 = x + 2 * rows + r0;
-        const double* __restrict x3 = x + 3 * rows + r0;
-        const double b0 = bk[0], b1 = bk[1], b2 = bk[2], b3 = bk[3];
-        for (int64_t j = 0; j < m; ++j) {
-          double l = x0[j] * b0;
-          l = fmadd(x1[j], b1, l);
-          l = fmadd(x2[j], b2, l);
-          l = fmadd(x3[j], b3, l);
-          dkk[j] = l;
-        }
-        p = 4;
-      } else {
-        const double* __restrict x0 = x + r0;
-        const double b0 = bk[0];
-        for (int64_t j = 0; j < m; ++j) dkk[j] = x0[j] * b0;
-        p = 1;
-      }
-      for (; p + 4 <= cols; p += 4) {
-        const double* __restrict x0 = x + (p + 0) * rows + r0;
-        const double* __restrict x1 = x + (p + 1) * rows + r0;
-        const double* __restrict x2 = x + (p + 2) * rows + r0;
-        const double* __restrict x3 = x + (p + 3) * rows + r0;
-        const double b0 = bk[p + 0], b1 = bk[p + 1], b2 = bk[p + 2],
-                     b3 = bk[p + 3];
-        for (int64_t j = 0; j < m; ++j) {
-          double l = dkk[j];
-          l = fmadd(x0[j], b0, l);
-          l = fmadd(x1[j], b1, l);
-          l = fmadd(x2[j], b2, l);
-          l = fmadd(x3[j], b3, l);
-          dkk[j] = l;
-        }
-      }
-      for (; p < cols; ++p) {
-        const double* __restrict xp = x + p * rows + r0;
-        const double bp = bk[p];
-        for (int64_t j = 0; j < m; ++j) dkk[j] = fmadd(xp[j], bp, dkk[j]);
-      }
       int bad = 0;
-      if (k == 0) {
-        for (int64_t j = 0; j < m; ++j) {
-          const double l = dkk[j] + ak;
-          bad |= !std::isfinite(l);
-          dkk[j] = l;
-          mx[j] = l;
-        }
-      } else {
-        for (int64_t j = 0; j < m; ++j) {
-          const double l = dkk[j] + ak;
-          bad |= !std::isfinite(l);
-          dkk[j] = l;
-          if (l > mx[j]) mx[j] = l;
-        }
+      for (; j < m; ++j) {
+        const double l = dkk[j] + ak;
+        bad |= !std::isfinite(l);
+        dkk[j] = l;
+        if (k == 0 || l > mx[j]) mx[j] = l;
       }
       if (__builtin_expect(bad != 0, 0)) return false;
-#endif
     }
 
     // Pass 2: shift by row max, evaluate vectorized exp, accumulate sum.
 #if defined(__aarch64__) || defined(_M_ARM64)
-    for (int64_t k = 0; k < classes; ++k) {
-      double* __restrict dkk = dk_all + k * kTile;
-      double* __restrict ekk = ek_all + k * kTile;
-      int64_t j = 0;
-      if (k == 0) {
-        for (; j + 2 <= m; j += 2) {
-          const float64x2_t d =
-              vsubq_f64(vld1q_f64(dkk + j), vld1q_f64(mx + j));
-          const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
-          vst1q_f64(dkk + j, d);
-          vst1q_f64(ekk + j, e);
-          vst1q_f64(sum + j, e);
-        }
-        for (; j < m; ++j) {
-          const double d = dkk[j] - mx[j];
-          const double e = ir::lse_exp(d);
-          dkk[j] = d;
-          ekk[j] = e;
-          sum[j] = e;
-        }
-      } else {
-        for (; j + 2 <= m; j += 2) {
-          const float64x2_t d =
-              vsubq_f64(vld1q_f64(dkk + j), vld1q_f64(mx + j));
-          const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
-          vst1q_f64(dkk + j, d);
-          vst1q_f64(ekk + j, e);
-          vst1q_f64(sum + j, vaddq_f64(vld1q_f64(sum + j), e));
-        }
-        for (; j < m; ++j) {
-          const double d = dkk[j] - mx[j];
-          const double e = ir::lse_exp(d);
-          dkk[j] = d;
-          ekk[j] = e;
-          sum[j] += e;
-        }
-      }
-    }
-    if (__builtin_expect(
-            (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0))
+    if (!clglm_tile_pass2_exp_sum_inv(dk_all, ek_all, mx, sum, inv_sum, kTile,
+                                      classes, m, all_ok))
       return false;
-    {
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2)
-        vst1q_f64(inv_sum + j, vdivq_f64(one_v, vld1q_f64(sum + j)));
-      for (; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
-    }
 #else
-    for (int64_t k = 0; k < classes; ++k) {
-      double* __restrict dkk = dk_all + k * kTile;
-      double* __restrict ekk = ek_all + k * kTile;
-      for (int64_t j = 0; j < m; ++j) dkk[j] -= mx[j];
-      block_math::exp_span(dkk, ekk, m);
-      if (k == 0)
-        for (int64_t j = 0; j < m; ++j) sum[j] = ekk[j];
-      else
-        for (int64_t j = 0; j < m; ++j) sum[j] += ekk[j];
-    }
-    for (int64_t j = 0; j < m; ++j) inv_sum[j] = 1.0 / sum[j];
+    clglm_tile_pass2_exp_sum_inv(dk_all, ek_all, mx, sum, inv_sum, kTile,
+                                 classes, m);
 #endif
 
     // Gather selected class indices and shifted logits once per tile.
@@ -1636,129 +1390,63 @@ struct ClglmRows {
       }
     }
 
-    // Pass 3: gradients for alpha and beta with 4-column-blocked unit-stride
-    // dot products against p_buf[0..m).
-    if (want_da || want_db) {
+    // Pass 3: gradients for alpha, beta, and (when cols == 1) active X.
+    if (want_dx || want_da || want_db) {
+      if (want_dx) {
+        for (int64_t j = 0; j < m; ++j) {
+          by_buf[j] = beta[scalar_y ? c0 : yc[j]];
+          dx_acc[j] = 0.0;
+        }
+      }
       for (int64_t k = 0; k < classes; ++k) {
         const double* __restrict ekk = ek_all + k * kTile;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        float64x2_t dakv = zero_v;
         double dak = 0.0;
         int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+        float64x2_t dakv = zero_v;
         for (; j + 2 <= m; j += 2) {
           const float64x2_t pv =
               vmulq_f64(vld1q_f64(ekk + j), vld1q_f64(inv_sum + j));
           vst1q_f64(p_buf + j, pv);
           if (want_da) dakv = vsubq_f64(dakv, pv);
         }
+        dak = vaddvq_f64(dakv);
+#endif
         for (; j < m; ++j) {
           const double pv = ekk[j] * inv_sum[j];
           p_buf[j] = pv;
           if (want_da) dak -= pv;
         }
-        if (want_da) da[k] += dak + vaddvq_f64(dakv);
-        if (want_db) {
-          double* __restrict dbk = db + k * cols;
-          int64_t p = 0;
-          for (; p + 4 <= cols; p += 4) {
-            const double* __restrict x0 = x + (p + 0) * rows + r0;
-            const double* __restrict x1 = x + (p + 1) * rows + r0;
-            const double* __restrict x2 = x + (p + 2) * rows + r0;
-            const double* __restrict x3 = x + (p + 3) * rows + r0;
-            float64x2_t d0 = zero_v, d1 = zero_v, d2 = zero_v, d3 = zero_v;
-            int64_t jj = 0;
-            for (; jj + 2 <= m; jj += 2) {
-              const float64x2_t pv = vld1q_f64(p_buf + jj);
-              d0 = vaddq_f64(d0, vmulq_f64(vld1q_f64(x0 + jj), pv));
-              d1 = vaddq_f64(d1, vmulq_f64(vld1q_f64(x1 + jj), pv));
-              d2 = vaddq_f64(d2, vmulq_f64(vld1q_f64(x2 + jj), pv));
-              d3 = vaddq_f64(d3, vmulq_f64(vld1q_f64(x3 + jj), pv));
-            }
-            double s0 = vaddvq_f64(d0), s1 = vaddvq_f64(d1),
-                   s2 = vaddvq_f64(d2), s3 = vaddvq_f64(d3);
-            for (; jj < m; ++jj) {
-              const double pv = p_buf[jj];
-              s0 += x0[jj] * pv;
-              s1 += x1[jj] * pv;
-              s2 += x2[jj] * pv;
-              s3 += x3[jj] * pv;
-            }
-            dbk[p + 0] -= s0;
-            dbk[p + 1] -= s1;
-            dbk[p + 2] -= s2;
-            dbk[p + 3] -= s3;
-          }
-          for (; p < cols; ++p) {
-            const double* __restrict xp = x + p * rows + r0;
-            float64x2_t dv = zero_v;
-            int64_t jj = 0;
-            for (; jj + 2 <= m; jj += 2)
-              dv = vaddq_f64(
-                  dv, vmulq_f64(vld1q_f64(xp + jj), vld1q_f64(p_buf + jj)));
-            double sv = vaddvq_f64(dv);
-            for (; jj < m; ++jj) sv += xp[jj] * p_buf[jj];
-            dbk[p] -= sv;
-          }
-        }
-#else
-        double dak = 0.0;
-        for (int64_t j = 0; j < m; ++j) {
-          const double pv = ekk[j] * inv_sum[j];
-          p_buf[j] = pv;
-          if (want_da) dak -= pv;
-        }
         if (want_da) da[k] += dak;
-        if (want_db) {
-          double* __restrict dbk = db + k * cols;
-          int64_t p = 0;
-          for (; p + 4 <= cols; p += 4) {
-            const double* __restrict x0 = x + (p + 0) * rows + r0;
-            const double* __restrict x1 = x + (p + 1) * rows + r0;
-            const double* __restrict x2 = x + (p + 2) * rows + r0;
-            const double* __restrict x3 = x + (p + 3) * rows + r0;
-            double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-            for (int64_t jj = 0; jj < m; ++jj) {
-              const double pv = p_buf[jj];
-              s0 += x0[jj] * pv;
-              s1 += x1[jj] * pv;
-              s2 += x2[jj] * pv;
-              s3 += x3[jj] * pv;
-            }
-            dbk[p + 0] -= s0;
-            dbk[p + 1] -= s1;
-            dbk[p + 2] -= s2;
-            dbk[p + 3] -= s3;
-          }
-          for (; p < cols; ++p) {
-            const double* __restrict xp = x + p * rows + r0;
-            double sv = 0.0;
-            for (int64_t jj = 0; jj < m; ++jj) sv += xp[jj] * p_buf[jj];
-            dbk[p] -= sv;
-          }
-        }
+        if (want_dx) {
+          const double bk = beta[k];
+          int64_t jj = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+          const float64x2_t bkv = vdupq_n_f64(bk);
+          for (; jj + 2 <= m; jj += 2)
+            vst1q_f64(
+                dx_acc + jj,
+                vaddq_f64(vld1q_f64(dx_acc + jj),
+                          vmulq_f64(vld1q_f64(p_buf + jj),
+                                    vsubq_f64(bkv, vld1q_f64(by_buf + jj)))));
 #endif
+          for (; jj < m; ++jj) dx_acc[jj] += p_buf[jj] * (bk - by_buf[jj]);
+        }
+        if (want_db)
+          tiled_x_transpose_accum<false, true>(x, rows, cols, r0, m, p_buf,
+                                               db + k * cols);
+      }
+      if (want_dx) {
+        double* __restrict dxt = s.buf[0] + r0;
+        for (int64_t j = 0; j < m; ++j) dxt[j] = 0.0 - dx_acc[j];
       }
     }
 
     // Pass 4: row log probabilities and observed-class gradient increments.
-    int lp_bad = 0;
-    for (int64_t i = 0; i < m; ++i) {
-      const double lpj = block_math::log_normal(inv_sum[i]) + sel_d[i];
-      lp_bad |= !std::isfinite(lpj);
-      row_lp[i] = lpj;
-    }
-    if (__builtin_expect(lp_bad != 0, 0)) return false;
-    const double tile_lp = pairwise_sum(row_lp, m);
-    if (rows <= kTile)
-      logp_sum = tile_lp;
-    else
-      two_sum_finite_into(logp_sum, tile_lp, logp_err);
-    if (want_da) {
-      if (scalar_y)
-        da[c0] += static_cast<double>(m);
-      else
-        for (int64_t i = 0; i < m; ++i) da[yc[i]] += 1.0;
-    }
+    if (!clglm_tile_pass4_lp_and_da(inv_sum, sel_d, row_lp, m, rows, kTile,
+                                    logp_sum, logp_err, want_da, scalar_y, c0,
+                                    yc, da))
+      return false;
     if (want_db) {
       if (scalar_y) {
         double* __restrict dbc = db + static_cast<int64_t>(c0) * cols;
@@ -1800,28 +1488,6 @@ struct ClglmRows {
   return true;
 }
 
-[[gnu::noinline]] bool clglm_rows_small_k(KernelCtx& ctx, TailSink& s,
-                                          const int* y_data, bool scalar_y,
-                                          int64_t rows, int64_t classes,
-                                          unsigned active_mask) {
-  if (classes < 2 || classes > 8) return false;
-  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-  const double* __restrict x = ctx.in[0].data;
-  const double* __restrict alpha = ctx.in[1].data;
-  const double* __restrict beta = ctx.in[2].data;
-  double logp = 0.0;
-  if (!clglm_rows_small_k_c1(x, alpha, beta, y_data, rows,
-                             static_cast<int>(classes), scalar_y, active_mask,
-                             need_grad, s.buf[0], s.buf[1], s.buf[2], logp))
-    return false;
-  if (need_grad) {
-    s.deposited = true;
-    *s.connected = 1.0;
-  }
-  s.value = logp;
-  return true;
-}
-
 // Stan Math's categorical_logit_glm_lpmf with every operand active, except
 // for how the log density is summed. Stan Math adds sum(log normalizer),
 // -sum(row max) and sum(selected logit) one after another. When the logits
@@ -1836,10 +1502,8 @@ void clglm_rows_compensated(KernelCtx& ctx, TailSink& s, const int* y_data,
                             unsigned active_mask) {
   const int64_t classes = ctx.in[1].len;
   clglm_check_outcomes(y_data, scalar_y, rows, classes);
-  if (cols == 1 && classes >= 2 && classes <= 8 &&
-      clglm_rows_small_k(ctx, s, y_data, scalar_y, rows, classes, active_mask))
-    return;
-  if (cols >= 1 && cols <= 64 && classes >= 2 && (active_mask & 1u) == 0 &&
+  if (cols >= 1 && cols <= 64 && classes >= 2 &&
+      (((active_mask & 1u) == 0) || (cols == 1 && classes <= 8)) &&
       clglm_rows_tiled(ctx, s, y_data, scalar_y, rows, cols, classes,
                        active_mask))
     return;
@@ -2296,7 +1960,6 @@ constexpr double kOlglmLocationScratch = 2.0;
     bool want_dbeta, bool want_dcuts, double& logp_out) {
   const double* __restrict x = ctx.in[0].data;
   const double* __restrict beta = ctx.in[1].data;
-  const int n_classes = static_cast<int>(n_cuts) + 1;
   const bool tile_grad = want_dbeta || want_dcuts;
   const bool use_comp = rows > kPairwiseBlock;
 
@@ -2306,32 +1969,20 @@ constexpr double kOlglmLocationScratch = 2.0;
   alignas(64) double loc[kChunk];
   alignas(64) double dloc_tile[kChunk];
   alignas(64) double db_buf[kStackCols];
-  alignas(64) double log1m_stack[kStackCuts];
-  alignas(64) double ediff_stack[kStackCuts];
-  alignas(64) double ratio_stack[kStackCuts];
-  alignas(64) double csum_stack[kStackCuts];
-  alignas(64) double cerr_stack[kStackCuts];
-  alignas(64) double cchk_stack[kStackCuts];
+  alignas(64) double cut_stack[6][kStackCuts];
   ScratchMark scratch(ctx_scratch(ctx));
   const auto nc = static_cast<size_t>(n_cuts);
-  double* log1m_exp_diff =
-      (n_cuts <= kStackCuts) ? log1m_stack : scratch.alloc<double>(nc);
-  double* ediff_tbl =
-      (n_cuts <= kStackCuts) ? ediff_stack : scratch.alloc<double>(nc);
-  double* ediff_ratio =
-      (n_cuts <= kStackCuts) ? ratio_stack : scratch.alloc<double>(nc);
-  double* cut_sum =
-      tile_grad
-          ? ((n_cuts <= kStackCuts) ? csum_stack : scratch.alloc<double>(nc))
-          : nullptr;
-  double* cut_err =
-      (tile_grad && use_comp)
-          ? ((n_cuts <= kStackCuts) ? cerr_stack : scratch.alloc<double>(nc))
-          : nullptr;
-  double* cut_chunk =
-      (tile_grad && use_comp)
-          ? ((n_cuts <= kStackCuts) ? cchk_stack : scratch.alloc<double>(nc))
-          : nullptr;
+  auto cut_buf = [&](int idx, bool need = true) -> double* {
+    return need ? ((n_cuts <= kStackCuts) ? cut_stack[idx]
+                                          : scratch.alloc<double>(nc))
+                : nullptr;
+  };
+  double* log1m_exp_diff = cut_buf(0);
+  double* ediff_tbl = cut_buf(1);
+  double* ediff_ratio = cut_buf(2);
+  double* cut_sum = cut_buf(3, tile_grad);
+  double* cut_err = cut_buf(4, tile_grad && use_comp);
+  double* cut_chunk = cut_buf(5, tile_grad && use_comp);
 
   ordered_logistic_prep_cuts(cut, n_cuts, log1m_exp_diff, ediff_tbl,
                              ediff_ratio);
@@ -2347,194 +1998,33 @@ constexpr double kOlglmLocationScratch = 2.0;
 
   for (int64_t r0 = 0; r0 < rows; r0 += kChunk) {
     const int64_t m = std::min<int64_t>(rows - r0, kChunk);
-    // Step 1: loc[0..m) via 4-column-blocked unit-stride FMA (matches Eigen
-    // pmadd order p = 0, 1, 2, ...).
-    int64_t p = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-    const float64x2_t zero_v = vdupq_n_f64(0.0);
-    if (p + 4 <= cols) {
-      const float64x2_t b0 = vdupq_n_f64(beta[0]);
-      const float64x2_t b1 = vdupq_n_f64(beta[1]);
-      const float64x2_t b2 = vdupq_n_f64(beta[2]);
-      const float64x2_t b3 = vdupq_n_f64(beta[3]);
-      const double* __restrict x0 = x + 0 * rows + r0;
-      const double* __restrict x1 = x + 1 * rows + r0;
-      const double* __restrict x2 = x + 2 * rows + r0;
-      const double* __restrict x3 = x + 3 * rows + r0;
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2) {
-        float64x2_t l = vmulq_f64(vld1q_f64(x0 + j), b0);
-        l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
-        l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
-        l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
-        vst1q_f64(loc + j, l);
-      }
-      // Use std::fma to match the NEON vfmaq_f64 vector lanes (avoiding
-      // even/odd row discontinuities; more accurate than Eigen's unfused
-      // scalar tail).
-      for (; j < m; ++j) {
-        double l = x0[j] * beta[0];
-        l = std::fma(x1[j], beta[1], l);
-        l = std::fma(x2[j], beta[2], l);
-        l = std::fma(x3[j], beta[3], l);
-        loc[j] = l;
-      }
-      p = 4;
-    } else {
-      const float64x2_t b0 = vdupq_n_f64(beta[0]);
-      const double* __restrict x0 = x + r0;
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2)
-        vst1q_f64(loc + j, vmulq_f64(vld1q_f64(x0 + j), b0));
-      for (; j < m; ++j) loc[j] = x0[j] * beta[0];
-      p = 1;
-    }
-    for (; p + 4 <= cols; p += 4) {
-      const float64x2_t b0 = vdupq_n_f64(beta[p + 0]);
-      const float64x2_t b1 = vdupq_n_f64(beta[p + 1]);
-      const float64x2_t b2 = vdupq_n_f64(beta[p + 2]);
-      const float64x2_t b3 = vdupq_n_f64(beta[p + 3]);
-      const double* __restrict x0 = x + (p + 0) * rows + r0;
-      const double* __restrict x1 = x + (p + 1) * rows + r0;
-      const double* __restrict x2 = x + (p + 2) * rows + r0;
-      const double* __restrict x3 = x + (p + 3) * rows + r0;
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2) {
-        float64x2_t l = vld1q_f64(loc + j);
-        l = vfmaq_f64(l, vld1q_f64(x0 + j), b0);
-        l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
-        l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
-        l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
-        vst1q_f64(loc + j, l);
-      }
-      for (; j < m; ++j) {
-        double l = loc[j];
-        l = std::fma(x0[j], beta[p + 0], l);
-        l = std::fma(x1[j], beta[p + 1], l);
-        l = std::fma(x2[j], beta[p + 2], l);
-        l = std::fma(x3[j], beta[p + 3], l);
-        loc[j] = l;
-      }
-    }
-    for (; p < cols; ++p) {
-      const float64x2_t bp = vdupq_n_f64(beta[p]);
-      const double* __restrict xp = x + p * rows + r0;
-      int64_t j = 0;
-      for (; j + 2 <= m; j += 2)
-        vst1q_f64(loc + j,
-                  vfmaq_f64(vld1q_f64(loc + j), vld1q_f64(xp + j), bp));
-      for (; j < m; ++j) loc[j] = std::fma(xp[j], beta[p], loc[j]);
-    }
-#else
-    const auto fmadd = [](double a, double b, double acc) noexcept {
-#if defined(__FMA__)
-      return std::fma(a, b, acc);
-#else
-      return acc + a * b;
-#endif
-    };
-    if (p + 4 <= cols) {
-      const double* __restrict x0 = x + 0 * rows + r0;
-      const double* __restrict x1 = x + 1 * rows + r0;
-      const double* __restrict x2 = x + 2 * rows + r0;
-      const double* __restrict x3 = x + 3 * rows + r0;
-      const double b0 = beta[0], b1 = beta[1], b2 = beta[2], b3 = beta[3];
-      for (int64_t j = 0; j < m; ++j) {
-        double l = x0[j] * b0;
-        l = fmadd(x1[j], b1, l);
-        l = fmadd(x2[j], b2, l);
-        l = fmadd(x3[j], b3, l);
-        loc[j] = l;
-      }
-      p = 4;
-    } else {
-      const double* __restrict x0 = x + r0;
-      const double b0 = beta[0];
-      for (int64_t j = 0; j < m; ++j) loc[j] = x0[j] * b0;
-      p = 1;
-    }
-    for (; p + 4 <= cols; p += 4) {
-      const double* __restrict x0 = x + (p + 0) * rows + r0;
-      const double* __restrict x1 = x + (p + 1) * rows + r0;
-      const double* __restrict x2 = x + (p + 2) * rows + r0;
-      const double* __restrict x3 = x + (p + 3) * rows + r0;
-      const double b0 = beta[p + 0], b1 = beta[p + 1], b2 = beta[p + 2],
-                   b3 = beta[p + 3];
-      for (int64_t j = 0; j < m; ++j) {
-        double l = loc[j];
-        l = fmadd(x0[j], b0, l);
-        l = fmadd(x1[j], b1, l);
-        l = fmadd(x2[j], b2, l);
-        l = fmadd(x3[j], b3, l);
-        loc[j] = l;
-      }
-    }
-    for (; p < cols; ++p) {
-      const double* __restrict xp = x + p * rows + r0;
-      const double bp = beta[p];
-      for (int64_t j = 0; j < m; ++j) loc[j] = fmadd(xp[j], bp, loc[j]);
-    }
-#endif
+    // Step 1: loc[0..m) via shared 4-column-blocked unit-stride FMA.
+    tiled_x_dot_w(x, rows, cols, r0, m, beta, loc);
     for (int64_t j = 0; j < m; ++j) loc_sum += loc[j];
     if (__builtin_expect(!std::isfinite(loc_sum), 0)) return false;
 
     // Step 2: evaluate ordered logistic on the 64-row L1 tile.
-    double lp_blk = 0.0;
     if (tile_grad && use_comp) std::fill_n(cut_chunk, nc, 0.0);
     double* __restrict dst_cuts = (tile_grad && use_comp) ? cut_chunk : cut_sum;
     const int* __restrict yt = scalar_y ? y : (y + r0);
-    if (m >= kOrderedSpanMin) {
-      if (tile_grad)
-        lp_blk = scalar_y ? ordered_chunk_spans<true, true>(
-                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
-                                ediff_ratio, dloc_tile, dst_cuts)
-                          : ordered_chunk_spans<true, false>(
-                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
-                                ediff_ratio, dloc_tile, dst_cuts);
-      else
-        lp_blk = scalar_y ? ordered_chunk_spans<false, true>(
-                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
-                                ediff_ratio, nullptr, nullptr)
-                          : ordered_chunk_spans<false, false>(
-                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
-                                ediff_ratio, nullptr, nullptr);
-    } else {
-      for (int64_t j = 0; j < m; ++j) {
-        const int c = scalar_y ? yt[0] : yt[j];
-        const double li = loc[j];
-        double e1 = 0.0, e2 = 0.0, l1 = 0.0, l2 = 0.0;
-        if (c == 1) {
-          e1 = std::exp(-std::fabs(li - cut[0]));
-          l1 = std::log1p(e1);
-        } else if (c == n_classes) {
-          e2 = std::exp(-std::fabs(li - cut[n_cuts - 1]));
-          l2 = std::log1p(e2);
-        } else {
-          const int64_t k = static_cast<int64_t>(c - 2);
-          const double cut1 = li - cut[c - 1];
-          const double cut2 = li - cut[c - 2];
-          if (cut1 >= 0.0) {
-            e1 = std::exp(-cut1);
-            e2 = e1 * ediff_tbl[k];
-          } else if (cut2 <= 0.0) {
-            e2 = std::exp(cut2);
-            e1 = e2 * ediff_tbl[k];
-          } else {
-            e1 = std::exp(cut1);
-            e2 = std::exp(-cut2);
-          }
-          l1 = std::log1p(e1);
-          l2 = std::log1p(e2);
-        }
-        lp_blk += tile_grad
-                      ? ordered_logistic_accum_row<true>(
-                            c, n_classes, li, cut, n_cuts, e1, e2, l1, l2,
-                            log1m_exp_diff, ediff_ratio, dloc_tile, j, dst_cuts)
-                      : ordered_logistic_accum_row<false>(
-                            c, n_classes, li, cut, n_cuts, e1, e2, l1, l2,
-                            log1m_exp_diff, ediff_ratio, nullptr, j, nullptr);
-      }
-    }
+    auto eval_step2 = [&](auto ng, auto sy) {
+      constexpr bool kNg = decltype(ng)::value;
+      constexpr bool kSy = decltype(sy)::value;
+      return (m >= kOrderedSpanMin)
+                 ? ordered_chunk_spans<kNg, kSy>(
+                       loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_ratio,
+                       kNg ? dloc_tile : nullptr, kNg ? dst_cuts : nullptr)
+                 : ordered_logistic_scalar_chunk<kNg, kSy>(
+                       loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_tbl,
+                       ediff_ratio, kNg ? dloc_tile : nullptr,
+                       kNg ? dst_cuts : nullptr);
+    };
+    const double lp_blk =
+        tile_grad
+            ? (scalar_y ? eval_step2(std::true_type{}, std::true_type{})
+                        : eval_step2(std::true_type{}, std::false_type{}))
+            : (scalar_y ? eval_step2(std::false_type{}, std::true_type{})
+                        : eval_step2(std::false_type{}, std::false_type{}));
     if (use_comp) {
       two_sum_finite_into(logp_sum, lp_blk, logp_err);
       if (tile_grad)
@@ -2545,74 +2035,9 @@ constexpr double kOlglmLocationScratch = 2.0;
     }
 
     // Step 3: accumulate d_beta = X^T * dloc while tile is hot in L1.
-    if (want_dbeta) {
-      int64_t q = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-      for (; q + 4 <= cols; q += 4) {
-        const double* __restrict x0 = x + (q + 0) * rows + r0;
-        const double* __restrict x1 = x + (q + 1) * rows + r0;
-        const double* __restrict x2 = x + (q + 2) * rows + r0;
-        const double* __restrict x3 = x + (q + 3) * rows + r0;
-        float64x2_t d0 = zero_v, d1 = zero_v, d2 = zero_v, d3 = zero_v;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2) {
-          const float64x2_t g = vld1q_f64(dloc_tile + j);
-          d0 = vfmaq_f64(d0, vld1q_f64(x0 + j), g);
-          d1 = vfmaq_f64(d1, vld1q_f64(x1 + j), g);
-          d2 = vfmaq_f64(d2, vld1q_f64(x2 + j), g);
-          d3 = vfmaq_f64(d3, vld1q_f64(x3 + j), g);
-        }
-        double s0 = vaddvq_f64(d0), s1 = vaddvq_f64(d1), s2 = vaddvq_f64(d2),
-               s3 = vaddvq_f64(d3);
-        for (; j < m; ++j) {
-          const double g = dloc_tile[j];
-          s0 = std::fma(x0[j], g, s0);
-          s1 = std::fma(x1[j], g, s1);
-          s2 = std::fma(x2[j], g, s2);
-          s3 = std::fma(x3[j], g, s3);
-        }
-        db_buf[q + 0] += s0;
-        db_buf[q + 1] += s1;
-        db_buf[q + 2] += s2;
-        db_buf[q + 3] += s3;
-      }
-      for (; q < cols; ++q) {
-        const double* __restrict xp = x + q * rows + r0;
-        float64x2_t dv = zero_v;
-        int64_t j = 0;
-        for (; j + 2 <= m; j += 2)
-          dv = vfmaq_f64(dv, vld1q_f64(xp + j), vld1q_f64(dloc_tile + j));
-        double sv = vaddvq_f64(dv);
-        for (; j < m; ++j) sv = std::fma(xp[j], dloc_tile[j], sv);
-        db_buf[q] += sv;
-      }
-#else
-      for (; q + 4 <= cols; q += 4) {
-        const double* __restrict x0 = x + (q + 0) * rows + r0;
-        const double* __restrict x1 = x + (q + 1) * rows + r0;
-        const double* __restrict x2 = x + (q + 2) * rows + r0;
-        const double* __restrict x3 = x + (q + 3) * rows + r0;
-        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
-        for (int64_t j = 0; j < m; ++j) {
-          const double g = dloc_tile[j];
-          s0 = fmadd(x0[j], g, s0);
-          s1 = fmadd(x1[j], g, s1);
-          s2 = fmadd(x2[j], g, s2);
-          s3 = fmadd(x3[j], g, s3);
-        }
-        db_buf[q + 0] += s0;
-        db_buf[q + 1] += s1;
-        db_buf[q + 2] += s2;
-        db_buf[q + 3] += s3;
-      }
-      for (; q < cols; ++q) {
-        const double* __restrict xp = x + q * rows + r0;
-        double sv = 0.0;
-        for (int64_t j = 0; j < m; ++j) sv = fmadd(xp[j], dloc_tile[j], sv);
-        db_buf[q] += sv;
-      }
-#endif
-    }
+    if (want_dbeta)
+      tiled_x_transpose_accum<true, false>(x, rows, cols, r0, m, dloc_tile,
+                                           db_buf);
   }
 
   logp_out =
