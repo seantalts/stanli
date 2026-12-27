@@ -1162,6 +1162,17 @@ void check_block_libm_and_pow() {
   expect_true("block_pow(2, 10) == 1024", same_bits(pout[0], 1024.0));
   expect_true("block_pow(3, 3) == 27", same_bits(pout[1], 27.0));
   expect_true("block_pow(10, 3) == 1000", same_bits(pout[2], 1000.0));
+  expect_true("block_pow(1, 5) == 1", same_bits(pout[3], 1.0));
+  expect_true("block_pow(1, 1e300) == 1", same_bits(pout[4], 1.0));
+  expect_true("block_pow(1, NaN) == 1", same_bits(pout[5], 1.0));
+  {
+    const double one_a[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    const double one_b[6] = {0.0, -0.0, kInf, -kInf, kNaN, -1e300};
+    double one_out[6] = {};
+    block_pow(one_a, one_b, one_out, 6);
+    for (int i = 0; i < 6; ++i)
+      expect_true("block_pow(1, any) == 1.0 bits", same_bits(one_out[i], 1.0));
+  }
 
   std::vector<double> wa(kSweepN), wb(kSweepN), wp(kSweepN);
   for (int i = 0; i < kSweepN; ++i) {

@@ -362,6 +362,102 @@ void test_trsm() {
             trans, b0);
     }
   }
+  // Left-side 8x8 lower !trans fast path edge cases:
+  // (1) Inf/NaN in row 0 must not be corrupted by 0.0 * inf on even k.
+  // (2) Subnormal and zero diagonals must fall back to exact division.
+  // (3) Unit and non-unit with strided ldb > 8 and n = 8, 9.
+  {
+    const double inf = std::numeric_limits<double>::infinity();
+    for (bool unit : {false, true}) {
+      for (int64_t n : {4, 8, 9}) {
+        MatD A = rand_mat(rng, 8, 8, -0.3, 0.3);
+        for (int64_t i = 0; i < 8; ++i) {
+          A(i, i) = unit ? 1.0 : (i % 2 == 0 ? 2.5 + 0.1 * i : -2.0 - 0.1 * i);
+          for (int64_t j = i + 1; j < 8; ++j) A(i, j) = 999.0;
+        }
+        MatD B0 = rand_mat(rng, 8, n);
+        const int64_t lda = 10, ldb = 11;
+        auto a_buf = pack_strided(A, lda, -555.0);
+        auto b_buf = pack_strided(B0, ldb, -555.0);
+        CHECK(stanli::jit_blas::trsm(true, true, false, unit, 8, n, 1.0,
+                                     a_buf.data(), lda, b_buf.data(), ldb),
+              "trsm 8xn returned false");
+        MatD X(8, n);
+        for (int64_t j = 0; j < n; ++j)
+          for (int64_t i = 0; i < 8; ++i)
+            X(i, j) = b_buf[static_cast<size_t>(i + j * ldb)];
+        MatD T = MatD::Zero(8, 8);
+        T.triangularView<Eigen::Lower>() = A;
+        if (unit) T.diagonal().setOnes();
+        const double err = max_rel_err(T * X, B0);
+        CHECK(std::isfinite(err) && err < 1e-12,
+              "trsm 8x%lld unit=%d mismatch: %g", (long long)n, unit, err);
+      }
+    }
+    // Row 0,2,4,6 = +-inf -> already-solved even lanes must stay +-inf (never
+    // corrupted to NaN by a masked 0.0 * inf lane update) and match n = 1
+    // scalar trsm across all 8 rows.
+    MatD A_inf = MatD::Identity(8, 8);
+    A_inf(0, 0) = 2.0;
+    MatD B_inf = MatD::Zero(8, 4);
+    for (int64_t j = 0; j < 4; ++j) {
+      B_inf(0, j) = inf;
+      B_inf(1, j) = 3.0;
+      B_inf(2, j) = -inf;
+      B_inf(3, j) = 5.0;
+      B_inf(4, j) = inf;
+      B_inf(5, j) = 7.0;
+      B_inf(6, j) = -inf;
+      B_inf(7, j) = 9.0;
+    }
+    auto a_buf = pack_strided(A_inf, 8, 0.0);
+    auto b_buf = pack_strided(B_inf, 8, 0.0);
+    auto b_ref = pack_strided(B_inf.col(0), 8, 0.0);
+    CHECK(stanli::jit_blas::trsm(true, true, false, false, 8, 4, 1.0,
+                                 a_buf.data(), 8, b_buf.data(), 8),
+          "trsm 8x4 inf returned false");
+    CHECK(stanli::jit_blas::trsm(true, true, false, false, 8, 1, 1.0,
+                                 a_buf.data(), 8, b_ref.data(), 8),
+          "trsm 8x1 inf ref returned false");
+    for (int64_t j = 0; j < 4; ++j) {
+      CHECK(std::isinf(b_buf[static_cast<size_t>(0 + j * 8)]) &&
+                b_buf[static_cast<size_t>(0 + j * 8)] > 0,
+            "trsm 8x4 row 0 lost +inf");
+      for (int64_t i = 0; i < 8; ++i) {
+        const double got = b_buf[static_cast<size_t>(i + j * 8)];
+        const double want = b_ref[static_cast<size_t>(i)];
+        CHECK((std::isnan(got) && std::isnan(want)) || got == want,
+              "trsm 8x4 inf row %lld differs from 8x1 ref: %g vs %g",
+              (long long)i, got, want);
+      }
+    }
+    // Subnormal diagonal in 8x4 falls back to exact division.
+    MatD A_sub = MatD::Identity(8, 8);
+    A_sub(3, 3) = 1e-310;
+    MatD B_sub = MatD::Zero(8, 4);
+    for (int64_t j = 0; j < 4; ++j) B_sub(3, j) = 1e-310;
+    auto as_buf = pack_strided(A_sub, 8, 0.0);
+    auto bs_buf = pack_strided(B_sub, 8, 0.0);
+    CHECK(stanli::jit_blas::trsm(true, true, false, false, 8, 4, 1.0,
+                                 as_buf.data(), 8, bs_buf.data(), 8),
+          "trsm 8x4 subnormal returned false");
+    for (int64_t j = 0; j < 4; ++j)
+      CHECK(std::isfinite(bs_buf[static_cast<size_t>(3 + j * 8)]) &&
+                std::abs(bs_buf[static_cast<size_t>(3 + j * 8)] - 1.0) < 1e-12,
+            "trsm 8x4 subnormal diag mismatch");
+    // Zero diagonal with 0/0 -> NaN in 8x4.
+    MatD A_zero = MatD::Identity(8, 8);
+    A_zero(0, 0) = 0.0;
+    MatD B_zero = MatD::Zero(8, 4);
+    auto az_buf = pack_strided(A_zero, 8, 0.0);
+    auto bz_buf = pack_strided(B_zero, 8, 0.0);
+    CHECK(stanli::jit_blas::trsm(true, true, false, false, 8, 4, 1.0,
+                                 az_buf.data(), 8, bz_buf.data(), 8),
+          "trsm 8x4 zero diag returned false");
+    for (int64_t j = 0; j < 4; ++j)
+      CHECK(std::isnan(bz_buf[static_cast<size_t>(0 + j * 8)]),
+            "trsm 8x4 0/0 must yield NaN");
+  }
 }
 
 void test_trmm_and_symm() {
