@@ -18,7 +18,7 @@ Reads an oracle TSV emitted by `test_veclift_avx512 --emit-oracle <path>` and:
              vmovmskpd, vblendpd, vextractf128)
            * Every instruction decodes cleanly to valid x86-64 / AVX-512.
 
-Can run locally on Linux x86-64 or remotely via `--ssh linux`.
+Can run locally on Linux x86-64 or remotely via `--ssh <host>`.
 """
 
 import argparse
@@ -276,7 +276,7 @@ sys.exit(0 if failures == 0 else 1)
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("oracle_tsv", help="Path to TSV from test_veclift_avx512 --emit-oracle")
-    ap.add_argument("--ssh", default="", help="Optional SSH host with GNU binutils (e.g. linux)")
+    ap.add_argument("--ssh", default="", help="Optional SSH host with GNU binutils (e.g. my-linux-host)")
     args = ap.parse_args()
     with open(args.oracle_tsv, "r") as f:
         text = f.read()
