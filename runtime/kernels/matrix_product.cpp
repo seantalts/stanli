@@ -359,6 +359,74 @@ void gemm_fwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n) {
   MapM(O_ptr, ra, n) = tmp;
 }
 
+void accum_left_tri_dA(double* __restrict dA_ptr,
+                       const double* __restrict B_ptr,
+                       const double* __restrict dO_ptr, int64_t n, int64_t cb,
+                       bool lower) {
+  const double* dO_cols[8];
+  for (int64_t k = 0; k < cb; ++k) dO_cols[k] = dO_ptr + k * n;
+
+  const auto accum_col = [&](int64_t j, int64_t i_lo, int64_t i_hi) {
+    double* __restrict col = dA_ptr + j * n;
+    double b[8];
+    for (int64_t k = 0; k < cb; ++k) b[k] = B_ptr[j + k * n];
+    for (int64_t i = i_lo; i < i_hi; ++i) {
+      double acc = col[i];
+      for (int64_t k = 0; k < cb; ++k) acc += dO_cols[k][i] * b[k];
+      col[i] = acc;
+    }
+  };
+  const auto accum_rect4 = [&](int64_t j, int64_t i_lo, int64_t i_hi) {
+    double* __restrict c0 = dA_ptr + (j + 0) * n;
+    double* __restrict c1 = dA_ptr + (j + 1) * n;
+    double* __restrict c2 = dA_ptr + (j + 2) * n;
+    double* __restrict c3 = dA_ptr + (j + 3) * n;
+    double b0[8], b1[8], b2[8], b3[8];
+    for (int64_t k = 0; k < cb; ++k) {
+      const int64_t off = j + k * n;
+      b0[k] = B_ptr[off + 0];
+      b1[k] = B_ptr[off + 1];
+      b2[k] = B_ptr[off + 2];
+      b3[k] = B_ptr[off + 3];
+    }
+    for (int64_t i = i_lo; i < i_hi; ++i) {
+      double a0 = c0[i], a1 = c1[i], a2 = c2[i], a3 = c3[i];
+      for (int64_t k = 0; k < cb; ++k) {
+        const double ok = dO_cols[k][i];
+        a0 += ok * b0[k];
+        a1 += ok * b1[k];
+        a2 += ok * b2[k];
+        a3 += ok * b3[k];
+      }
+      c0[i] = a0;
+      c1[i] = a1;
+      c2[i] = a2;
+      c3[i] = a3;
+    }
+  };
+  int64_t j = 0;
+  for (; j + 3 < n; j += 4) {
+    if (lower) {
+      accum_col(j + 0, j + 0, j + 4);
+      accum_col(j + 1, j + 1, j + 4);
+      accum_col(j + 2, j + 2, j + 4);
+      accum_col(j + 3, j + 3, j + 4);
+      accum_rect4(j, j + 4, n);
+    } else {
+      accum_rect4(j, 0, j);
+      accum_col(j + 0, j, j + 1);
+      accum_col(j + 1, j, j + 2);
+      accum_col(j + 2, j, j + 3);
+      accum_col(j + 3, j, j + 4);
+    }
+  }
+  for (; j < n; ++j) {
+    const int64_t i_lo = lower ? j : 0;
+    const int64_t i_hi = lower ? n : j + 1;
+    accum_col(j, i_lo, i_hi);
+  }
+}
+
 template <Eigen::UpLoType Tri>
 void gemm_bwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb, bool full_adj) {
   const double* A_ptr = ctx.in[0].data;
@@ -386,100 +454,7 @@ void gemm_bwd_left_tri(KernelCtx& ctx, int64_t n, int64_t cb, bool full_adj) {
       // Single-pass column accumulation over k = 0..cb-1 with 4-column j
       // blocking on the shared rectangular body so each dO(i, k) is loaded
       // once per 4 columns and each dA(i, j) is loaded and stored once.
-      const double* dO_cols[8];
-      for (int64_t k = 0; k < cb; ++k) dO_cols[k] = dO_ptr + k * n;
-
-      auto run_cb = [&](auto cb_c) {
-        constexpr int64_t CB = decltype(cb_c)::value;
-        auto accum_col = [&](int64_t j, int64_t i_lo, int64_t i_hi) {
-          double* __restrict col = dA_ptr + j * n;
-          double b[CB];
-          for (int64_t k = 0; k < CB; ++k) b[k] = B_ptr[j + k * n];
-          for (int64_t i = i_lo; i < i_hi; ++i) {
-            double acc = col[i];
-            for (int64_t k = 0; k < CB; ++k) acc += dO_cols[k][i] * b[k];
-            col[i] = acc;
-          }
-        };
-        auto accum_rect4 = [&](int64_t j, int64_t i_lo, int64_t i_hi) {
-          double* __restrict c0 = dA_ptr + (j + 0) * n;
-          double* __restrict c1 = dA_ptr + (j + 1) * n;
-          double* __restrict c2 = dA_ptr + (j + 2) * n;
-          double* __restrict c3 = dA_ptr + (j + 3) * n;
-          double b0[CB], b1[CB], b2[CB], b3[CB];
-          for (int64_t k = 0; k < CB; ++k) {
-            const int64_t off = j + k * n;
-            b0[k] = B_ptr[off + 0];
-            b1[k] = B_ptr[off + 1];
-            b2[k] = B_ptr[off + 2];
-            b3[k] = B_ptr[off + 3];
-          }
-          for (int64_t i = i_lo; i < i_hi; ++i) {
-            double a0 = c0[i], a1 = c1[i], a2 = c2[i], a3 = c3[i];
-            for (int64_t k = 0; k < CB; ++k) {
-              const double ok = dO_cols[k][i];
-              a0 += ok * b0[k];
-              a1 += ok * b1[k];
-              a2 += ok * b2[k];
-              a3 += ok * b3[k];
-            }
-            c0[i] = a0;
-            c1[i] = a1;
-            c2[i] = a2;
-            c3[i] = a3;
-          }
-        };
-        int64_t j = 0;
-        for (; j + 3 < n; j += 4) {
-          if constexpr (Tri == Eigen::Lower) {
-            accum_col(j + 0, j + 0, j + 4);
-            accum_col(j + 1, j + 1, j + 4);
-            accum_col(j + 2, j + 2, j + 4);
-            accum_col(j + 3, j + 3, j + 4);
-            accum_rect4(j, j + 4, n);
-          } else {
-            accum_rect4(j, 0, j);
-            accum_col(j + 0, j, j + 1);
-            accum_col(j + 1, j, j + 2);
-            accum_col(j + 2, j, j + 3);
-            accum_col(j + 3, j, j + 4);
-          }
-        }
-        for (; j < n; ++j) {
-          const int64_t i_lo = (Tri == Eigen::Lower) ? j : 0;
-          const int64_t i_hi = (Tri == Eigen::Lower) ? n : j + 1;
-          accum_col(j, i_lo, i_hi);
-        }
-      };
-
-      switch (cb) {
-        case 1:
-          run_cb(std::integral_constant<int64_t, 1>{});
-          break;
-        case 2:
-          run_cb(std::integral_constant<int64_t, 2>{});
-          break;
-        case 3:
-          run_cb(std::integral_constant<int64_t, 3>{});
-          break;
-        case 4:
-          run_cb(std::integral_constant<int64_t, 4>{});
-          break;
-        case 5:
-          run_cb(std::integral_constant<int64_t, 5>{});
-          break;
-        case 6:
-          run_cb(std::integral_constant<int64_t, 6>{});
-          break;
-        case 7:
-          run_cb(std::integral_constant<int64_t, 7>{});
-          break;
-        case 8:
-          run_cb(std::integral_constant<int64_t, 8>{});
-          break;
-        default:
-          break;
-      }
+      accum_left_tri_dA(dA_ptr, B_ptr, dO_ptr, n, cb, Tri == Eigen::Lower);
     } else {
       ScratchMark mark(ctx_scratch(ctx));
       MapM tmp(
