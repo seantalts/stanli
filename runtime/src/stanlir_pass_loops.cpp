@@ -467,6 +467,177 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
   for (OpId ins : inserts) chain_ops->insert(ins.v);
   return true;
 }
+
+bool is_single_stdlib_density_loop(const Module& m,
+                                   const vector<OpId>& body_ops,
+                                   int body_target_adds, int loop_n_out) {
+  if (loop_n_out != 0 || body_target_adds != 1) return false;
+  int n_calls = 0;
+  for (OpId boi : body_ops) {
+    const Op bop = m.op(boi);
+    if (bop.kind == OpKind::CallKernel) {
+      if (++n_calls > 1 || (KernelCall)bop.sub != KernelCall::Forward ||
+          bop.n_out != 1 || bop.aux >= m.sites.size() ||
+          stdlib_density_n_int(m.sites[bop.aux].opcode) < 0)
+        return false;
+    } else if (bop.kind == OpKind::Binary || bop.kind == OpKind::Unary ||
+               bop.kind == OpKind::Ternary || bop.kind == OpKind::Cmp ||
+               bop.kind == OpKind::Select) {
+      const bool pure_elem =
+          bop.n_out == 1 &&
+          (bop.flags & (kEffect | kMayThrow | kKeepUnread)) == 0 &&
+          !op_can_ever_throw(m, bop) && !calls_checked_math(bop) &&
+          !(bop.kind == OpKind::Unary &&
+            unary_is_heavy(static_cast<UnaryOp>(bop.sub))) &&
+          !(bop.kind == OpKind::Binary &&
+            binary_is_heavy(static_cast<BinaryOp>(bop.sub)));
+      if (!pure_elem) return false;
+    } else if (bop.kind != OpKind::Extract && bop.kind != OpKind::Cast &&
+               bop.kind != OpKind::TargetAdd && bop.kind != OpKind::Yield) {
+      return false;
+    }
+  }
+  return n_calls == 1;
+}
+
+template <typename RowEmitT, typename OutsideFn, typename KnownFn,
+          typename OperandFn>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+bool emit_interleaved_chains(Module& m, const FnInfo& I, int64_t trip,
+                             const vector<Interleave>& interleaves,
+                             vector<OpId>& emitted, vector<ValueId>& slot_value,
+                             DenseUniformMap& uniform, RowEmitT& re,
+                             int& interleave_throwing, const OutsideFn& outside,
+                             const KnownFn& known_of,
+                             const OperandFn& operand) {
+  bool ok = true;
+  for (const Interleave& il : interleaves) {
+    if (!ok) break;
+    const int64_t n = il.c * trip;
+    auto ltype = [&](Elem e, uint8_t flags) {
+      Type t = Type::vec((int32_t)n, e);
+      t.flags = (uint8_t)(flags & kStaticVar);
+      return t;
+    };
+    auto index_const = [&](const vector<double>& x) {
+      const auto c = new_const(m, Type::vec((int32_t)n, Elem::I32), x.data());
+      emitted.push_back(c.first);
+      return c.second;
+    };
+    DenseValueIdMap lv, wide;
+    auto shared = [&](ValueId v, bool lane_op, ValueId* w) {
+      ValueId u;
+      if (!operand(v, &u, false)) return false;
+      if (len(m, u) == 1) {
+        const auto* ut = uniform.find(v.v);
+        const bool active = ut ? ut->second : I.act(u);
+        if (!active || !lane_op) {
+          *w = u;
+          return true;
+        }
+      } else if (len(m, u) != trip) {
+        return false;
+      }
+      ValueId& g = wide[u.v];
+      if (!g.valid()) g = re.spread(u, il.c, true);
+      *w = g;
+      return true;
+    };
+    for (const ChainGroup& g : il.groups) {
+      if (!ok) break;
+      const Op o0 = m.op(g.ops[0]);
+      const ValueId out0 = m.out(o0, 0);
+      if (o0.kind == OpKind::Extract) {
+        const ValueId x = m.in(o0, 0);
+        vector<double> idx((size_t)n);
+        ok = o0.n_in == 2 && outside(x) && m.type(x).rank <= 1;
+        for (size_t j = 0; ok && j < g.ops.size(); ++j) {
+          const vector<double>* at = known_of(m.in(m.op(g.ops[j]), 1));
+          ok = at != nullptr;
+          for (int64_t k = 0; ok && k < trip; ++k) {
+            const double e = (*at)[(size_t)k];
+            ok = e >= 0 && e < (double)len(m, x);
+            idx[(size_t)(k * il.c + (int64_t)j)] = e;
+          }
+        }
+        if (!ok) break;
+        const ValueId w = add_value(m, ltype(m.type(x).elem, m.type(x).flags));
+        emitted.push_back(
+            add_op(m, OpKind::Gather, 0, {x, index_const(idx)}, {w}));
+        lv[out0.v] = w;
+        continue;
+      }
+      const bool call = o0.kind == OpKind::CallKernel;
+      if (!call &&
+          (op_is_pinned(o0) ||
+           (o0.kind == OpKind::Binary &&
+            (BinaryOp)o0.sub == BinaryOp::TripCount) ||
+           (o0.kind == OpKind::Cast && (CastOp)o0.sub == CastOp::ToI32))) {
+        ok = false;
+        break;
+      }
+      const KernelSite* site = call ? &m.sites[o0.aux] : nullptr;
+      if (call && (!has_op_trait(site->opcode, op_trait::kMergeableDensity) ||
+                   !site->idata.empty() || site->stateful ||
+                   (site->variant & DensityMode::kElementwiseBit) ||
+                   (o0.flags & kEffect) || !f64(m, out0))) {
+        ok = false;
+        break;
+      }
+      vector<ValueId> ins;
+      vector<int64_t> lens;
+      bool any_lane = false;
+      for (int k = 0; ok && k < o0.n_in; ++k) {
+        const ValueId u = m.in(o0, k);
+        bool same = true;
+        for (OpId oi : g.ops) same = same && m.in(m.op(oi), k) == u;
+        ValueId w;
+        if (same) {
+          ok = (!call || f64(m, u)) && shared(u, !call, &w);
+        } else {
+          const ValueId lw = lv.get(u.v);
+          ok = lw.valid();
+          if (ok) w = lw;
+        }
+        if (!ok) break;
+        any_lane = any_lane || len(m, w) != 1;
+        ins.push_back(w);
+        lens.push_back(len(m, w));
+      }
+      if (!ok || !any_lane) {
+        ok = false;
+        break;
+      }
+      const ValueId w =
+          add_value(m, ltype(m.type(out0).elem, m.type(out0).flags));
+      if (call) {
+        KernelSite s;
+        if (!rebind(*site, site->opcode,
+                    (uint8_t)(site->variant | DensityMode::kElementwiseBit),
+                    lens, n, &s) ||
+            ((o0.flags & kMayThrow) && ++interleave_throwing > 1)) {
+          ok = false;
+          break;
+        }
+        s.unit_seed = false;
+        m.sites.push_back(std::move(s));
+        emitted.push_back(add_op(m, OpKind::CallKernel, o0.sub, ins, {w},
+                                 (uint32_t)m.sites.size() - 1, o0.law,
+                                 o0.flags));
+      } else {
+        emitted.push_back(
+            add_op(m, o0.kind, o0.sub, ins, {w}, o0.aux, o0.law, o0.flags));
+      }
+      lv[out0.v] = w;
+    }
+    if (ok) slot_value[(size_t)il.slot] = lv.get(il.root.v);
+  }
+  return ok;
+}
 }  // namespace
 namespace pass_detail {
 // pass_vectorize_for_interp, in `mode`. Beyond the elementwise ops whose
@@ -557,12 +728,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
   bool ok = true, target = false;
   // Each density call's value, and whether an op other than a TargetAdd
   // reads it.
-  struct DensityUse {
-    uint32_t v;
-    int uses = 0;
-    bool other = false;
-  };
-  vector<DensityUse> densities;
+  vector<uint32_t> density_ids;
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     target = target || op.kind == OpKind::TargetAdd;
@@ -570,7 +736,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       const uint16_t opcode = m.site(op.site_id()).opcode;
       if (op.n_out == 1 && (opcode == OP_RUNTIME_INT_DENSITY ||
                             stdlib_density_n_int(opcode) >= 0))
-        densities.push_back({m.out(op, 0).v, 0, false});
+        density_ids.push_back(m.out(op, 0).v);
       else
         ok = false;
     }
@@ -589,32 +755,29 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       ok = false;
   });
   if (!ok || !target) return false;
-  if (!densities.empty()) {
-    std::sort(
-        densities.begin(), densities.end(),
-        [](const DensityUse& a, const DensityUse& b) { return a.v < b.v; });
-    densities.erase(std::unique(densities.begin(), densities.end(),
-                                [](const DensityUse& a, const DensityUse& b) {
-                                  return a.v == b.v;
-                                }),
-                    densities.end());
+  if (!density_ids.empty()) {
+    std::sort(density_ids.begin(), density_ids.end());
+    density_ids.erase(std::unique(density_ids.begin(), density_ids.end()),
+                      density_ids.end());
+    vector<int> density_uses(density_ids.size(), 0);
+    vector<uint8_t> density_other(density_ids.size(), 0);
     walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) {
         const uint32_t iv = m.in(op, k).v;
-        const auto it = std::lower_bound(
-            densities.begin(), densities.end(), iv,
-            [](const DensityUse& a, uint32_t v) { return a.v < v; });
-        if (it == densities.end() || it->v != iv) continue;
-        ++it->uses;
-        if (op.kind != OpKind::TargetAdd) it->other = true;
+        const auto it =
+            std::lower_bound(density_ids.begin(), density_ids.end(), iv);
+        if (it == density_ids.end() || *it != iv) continue;
+        const size_t idx = (size_t)(it - density_ids.begin());
+        ++density_uses[idx];
+        if (op.kind != OpKind::TargetAdd) density_other[idx] = 1;
       }
     });
     // A term that only its TargetAdd reads takes the density's vector call
     // there (vectorize_loops), which the inliner writes as one checked block
     // loop that reduces in chunks. Keep only loops whose terms feed other ops.
-    for (const DensityUse& d : densities)
-      if (!d.other && d.uses == 1) return false;
+    for (size_t idx = 0; idx < density_ids.size(); ++idx)
+      if (!density_other[idx] && density_uses[idx] == 1) return false;
   }
   DenseBitSet body_vals;
   for (ValueId a : m.region(loop, 0).args) body_vals.insert(a.v);
@@ -660,7 +823,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
     }
     if (!outer.empty()) return false;
   }
-  if (!densities.empty()) {
+  if (!density_ids.empty()) {
     const std::vector<OpId>& top_ops = m.region(fn.body).ops;
     const auto pos = std::find(top_ops.begin(), top_ops.end(), li);
     if (pos == top_ops.end()) return false;
@@ -2470,138 +2633,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             break;
         }
       }
-      for (const Interleave& il : interleaves) {
-        if (!ok) break;
-        const int64_t n = il.c * trip;
-        auto ltype = [&](Elem e, uint8_t flags) {
-          Type t = Type::vec((int32_t)n, e);
-          t.flags = (uint8_t)(flags & kStaticVar);
-          return t;
-        };
-        auto index_const = [&](const vector<double>& x) {
-          const auto c =
-              new_const(m, Type::vec((int32_t)n, Elem::I32), x.data());
-          emitted.push_back(c.first);
-          return c.second;
-        };
-        DenseValueIdMap lv, wide;
-        // A value that every chain reads: a scalar, or one of trip lanes
-        // repeated C times (an active scalar that an elementwise op reads, as
-        // a Gather of it per lane in Default mode, as above).
-        auto shared = [&](ValueId v, bool lane_op, ValueId* w) {
-          ValueId u;
-          if (!operand(v, &u, false)) return false;
-          if (len(m, u) == 1) {
-            const auto* ut = uniform.find(v.v);
-            const bool active = ut ? ut->second : I.act(u);
-            if (!active || !lane_op) {
-              *w = u;
-              return true;
-            }
-          } else if (len(m, u) != trip) {
-            return false;
-          }
-          ValueId& g = wide[u.v];
-          if (!g.valid()) g = re.spread(u, il.c, true);
-          *w = g;
-          return true;
-        };
-        for (const ChainGroup& g : il.groups) {
-          if (!ok) break;
-          const Op o0 = m.op(g.ops[0]);
-          const ValueId out0 = m.out(o0, 0);
-          if (o0.kind == OpKind::Extract) {
-            // Elements of a loop-invariant container at indices known on
-            // every trip: one Gather in trip-major order.
-            const ValueId x = m.in(o0, 0);
-            vector<double> idx((size_t)n);
-            ok = o0.n_in == 2 && outside(x) && m.type(x).rank <= 1;
-            for (size_t j = 0; ok && j < g.ops.size(); ++j) {
-              const vector<double>* at = known_of(m.in(m.op(g.ops[j]), 1));
-              ok = at != nullptr;
-              for (int64_t k = 0; ok && k < trip; ++k) {
-                const double e = (*at)[(size_t)k];
-                ok = e >= 0 && e < (double)len(m, x);
-                idx[(size_t)(k * il.c + (int64_t)j)] = e;
-              }
-            }
-            if (!ok) {
-              ok = false;
-              break;
-            }
-            const ValueId w =
-                add_value(m, ltype(m.type(x).elem, m.type(x).flags));
-            emitted.push_back(
-                add_op(m, OpKind::Gather, 0, {x, index_const(idx)}, {w}));
-            lv[out0.v] = w;
-            continue;
-          }
-          const bool call = o0.kind == OpKind::CallKernel;
-          if (!call &&
-              (op_is_pinned(o0) ||
-               (o0.kind == OpKind::Binary &&
-                (BinaryOp)o0.sub == BinaryOp::TripCount) ||
-               (o0.kind == OpKind::Cast && (CastOp)o0.sub == CastOp::ToI32))) {
-            ok = false;
-            break;
-          }
-          const KernelSite* site = call ? &m.sites[o0.aux] : nullptr;
-          if (call &&
-              (!has_op_trait(site->opcode, op_trait::kMergeableDensity) ||
-               !site->idata.empty() || site->stateful ||
-               (site->variant & DensityMode::kElementwiseBit) ||
-               (o0.flags & kEffect) || !f64(m, out0))) {
-            ok = false;
-            break;
-          }
-          vector<ValueId> ins;
-          vector<int64_t> lens;
-          bool any_lane = false;
-          for (int k = 0; ok && k < o0.n_in; ++k) {
-            const ValueId u = m.in(o0, k);
-            bool same = true;
-            for (OpId oi : g.ops) same = same && m.in(m.op(oi), k) == u;
-            ValueId w;
-            if (same) {
-              ok = (!call || f64(m, u)) && shared(u, !call, &w);
-            } else {
-              const ValueId lw = lv.get(u.v);
-              ok = lw.valid();
-              if (ok) w = lw;
-            }
-            if (!ok) break;
-            any_lane = any_lane || len(m, w) != 1;
-            ins.push_back(w);
-            lens.push_back(len(m, w));
-          }
-          if (!ok || !any_lane) {
-            ok = false;
-            break;
-          }
-          const ValueId w =
-              add_value(m, ltype(m.type(out0).elem, m.type(out0).flags));
-          if (call) {
-            KernelSite s;
-            if (!rebind(*site, site->opcode,
-                        (uint8_t)(site->variant | DensityMode::kElementwiseBit),
-                        lens, n, &s) ||
-                ((o0.flags & kMayThrow) && ++interleave_throwing > 1)) {
-              ok = false;
-              break;
-            }
-            s.unit_seed = false;
-            m.sites.push_back(std::move(s));
-            emitted.push_back(add_op(m, OpKind::CallKernel, o0.sub, ins, {w},
-                                     (uint32_t)m.sites.size() - 1, o0.law,
-                                     o0.flags));
-          } else {
-            emitted.push_back(
-                add_op(m, o0.kind, o0.sub, ins, {w}, o0.aux, o0.law, o0.flags));
-          }
-          lv[out0.v] = w;
-        }
-        if (ok) slot_value[(size_t)il.slot] = lv.get(il.root.v);
-      }
+      if (ok && !interleaves.empty())
+        ok = emit_interleaved_chains(
+            m, I, trip, interleaves, emitted, slot_value, uniform, re,
+            interleave_throwing, outside, known_of, operand);
       // The vectorized body runs each op that may throw over every trip
       // before the next such op, where the loop ran them trip by trip. It
       // raises the loop's first error when every such op but the last in
@@ -2631,42 +2666,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     // immediately lower it to a single kForBlock loop with O(1) stack chunks,
     // avoiding 4096-lane Gather temporaries so fuse_elementwise_into_loops can
     // fuse upstream elementwise producers straight into the density loop.
-    bool is_single_stdlib_density = false;
-    if (loop.n_out == 0 && body_target_adds == 1) {
-      int n_calls = 0;
-      bool only_density = true;
-      for (OpId boi : body_ops) {
-        const Op bop = m.op(boi);
-        if (bop.kind == OpKind::CallKernel) {
-          if (++n_calls > 1 || (KernelCall)bop.sub != KernelCall::Forward ||
-              bop.n_out != 1 || bop.aux >= m.sites.size() ||
-              stdlib_density_n_int(m.sites[bop.aux].opcode) < 0) {
-            only_density = false;
-            break;
-          }
-        } else if (bop.kind == OpKind::Binary || bop.kind == OpKind::Unary ||
-                   bop.kind == OpKind::Ternary || bop.kind == OpKind::Cmp ||
-                   bop.kind == OpKind::Select) {
-          const bool pure_elem =
-              bop.n_out == 1 &&
-              (bop.flags & (kEffect | kMayThrow | kKeepUnread)) == 0 &&
-              !op_can_ever_throw(m, bop) && !calls_checked_math(bop) &&
-              !(bop.kind == OpKind::Unary &&
-                unary_is_heavy(static_cast<UnaryOp>(bop.sub))) &&
-              !(bop.kind == OpKind::Binary &&
-                binary_is_heavy(static_cast<BinaryOp>(bop.sub)));
-          if (!pure_elem) {
-            only_density = false;
-            break;
-          }
-        } else if (bop.kind != OpKind::Extract && bop.kind != OpKind::Cast &&
-                   bop.kind != OpKind::TargetAdd && bop.kind != OpKind::Yield) {
-          only_density = false;
-          break;
-        }
-      }
-      is_single_stdlib_density = only_density && n_calls == 1;
-    }
+    const bool is_single_stdlib_density = is_single_stdlib_density_loop(
+        m, body_ops, body_target_adds, loop.n_out);
     // Strip-mine large TargetAdd-only vectorized loops into tiles of
     // kStripMineTile lanes inside an outer For loop (plus static tails if
     // trip is not a multiple of kStripMineTile), keeping temporaries and

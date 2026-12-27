@@ -23,6 +23,19 @@ namespace ir {
 
 namespace {
 
+struct IdSpan {
+  int64_t lo;
+  int64_t hi;
+  uint32_t id;
+  bool operator<(const IdSpan& o) const {
+    return lo < o.lo || (lo == o.lo && hi < o.hi);
+  }
+};
+
+void sort_id_spans(std::vector<IdSpan>& spans) {
+  std::sort(spans.begin(), spans.end());
+}
+
 StageMask stage_mask_of(IrStage stage) {
   switch (stage) {
     case IrStage::High:
@@ -1734,12 +1747,7 @@ struct Verifier {
   // (F13).
   bool verify_adj_layout(FuncId fn_id, const Function& f) {
     if (f.n_adj_cells == 0 || f.val_to_adj_cell.empty()) return true;
-    struct CellSpan {
-      int64_t lo;
-      int64_t hi;
-      uint32_t cell;
-    };
-    std::vector<CellSpan> spans;
+    std::vector<IdSpan> spans;
     spans.reserve(f.n_adj_cells);
     for (uint32_t c = 0; c < f.n_adj_cells; ++c) {
       const int64_t len = cur_cell_len[c];
@@ -1752,14 +1760,11 @@ struct Verifier {
       }
       if (len > 0) spans.push_back({off, off + len, c});
     }
-    std::sort(spans.begin(), spans.end(),
-              [](const CellSpan& a, const CellSpan& b) {
-                return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
-              });
+    sort_id_spans(spans);
     for (size_t i = 1; i < spans.size(); ++i) {
       if (spans[i - 1].hi > spans[i].lo) {
-        return fail("adjoint cells " + std::to_string(spans[i - 1].cell) +
-                        " and " + std::to_string(spans[i].cell) + " overlap",
+        return fail("adjoint cells " + std::to_string(spans[i - 1].id) +
+                        " and " + std::to_string(spans[i].id) + " overlap",
                     fn_id, f.body);
       }
     }
@@ -2454,12 +2459,6 @@ struct Verifier {
       uint32_t w;
       uint64_t val;
     };
-    struct SlotSpan {
-      int64_t lo;
-      int64_t hi;
-      uint32_t v;
-    };
-
     Verifier& v;
     const Module& m;
     size_t nv = 0;
@@ -2506,7 +2505,7 @@ struct Verifier {
       }
 
       std::vector<int64_t> root_hi(nv, 0);
-      std::vector<SlotSpan> roots;
+      std::vector<IdSpan> roots;
       roots.reserve(nv);
       for (size_t id = 0; id < nv; ++id) {
         const int64_t off = m.val_offset[id];
@@ -2528,25 +2527,23 @@ struct Verifier {
             roots.push_back({off, hi, static_cast<uint32_t>(id)});
         }
       }
-      auto by_span = [](const SlotSpan& a, const SlotSpan& b) {
-        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
-      };
-      std::sort(roots.begin(), roots.end(), by_span);
+      sort_id_spans(roots);
       for (size_t i = 1; i < roots.size(); ++i) {
         if (roots[i - 1].hi > roots[i].lo) {
           return v.fail("distinct storage roots " +
-                        std::to_string(roots[i - 1].v) + " and " +
-                        std::to_string(roots[i].v) + " have overlapping slots");
+                        std::to_string(roots[i - 1].id) + " and " +
+                        std::to_string(roots[i].id) +
+                        " have overlapping slots");
         }
       }
-      std::vector<SlotSpan> all_root_spans;
+      std::vector<IdSpan> all_root_spans;
       all_root_spans.reserve(nv);
       for (size_t r = 0; r < nv; ++r) {
         if (root_hi[r] > m.val_offset[r])
           all_root_spans.push_back(
               {m.val_offset[r], root_hi[r], static_cast<uint32_t>(r)});
       }
-      std::sort(all_root_spans.begin(), all_root_spans.end(), by_span);
+      sort_id_spans(all_root_spans);
       all_root_spans_disjoint = true;
       for (size_t i = 1; i < all_root_spans.size(); ++i) {
         if (all_root_spans[i - 1].hi > all_root_spans[i].lo) {
@@ -3008,8 +3005,8 @@ struct Verifier {
     std::vector<uint8_t> init;
     std::vector<RangeInit> rinit;
     std::vector<OpId> def_op;
-    std::vector<uint32_t> cells_by_lo;
-    std::vector<uint32_t> cells_by_hi;
+    std::vector<IdSpan> cells_by_lo;
+    std::vector<IdSpan> cells_by_hi;
     // Undo trails avoid O(nc) copies and merges on every If/For/While region.
     std::vector<std::pair<uint32_t, uint8_t>> init_trail;
     std::vector<std::pair<uint32_t, RangeInit>> range_trail;
@@ -3032,21 +3029,14 @@ struct Verifier {
           t_pos(nc, UINT32_MAX) {
       for (uint32_t c = 0; c < nc; ++c) {
         if (f.adj_cell_offset[c] + cell_len[c] <= f.n_adj_entry) init[c] = 1;
-        cells_by_lo[c] = c;
-        cells_by_hi[c] = c;
+        cells_by_lo[c] = {f.adj_cell_offset[c], 0, c};
+        cells_by_hi[c] = {f.adj_cell_offset[c] + cell_len[c], 0, c};
       }
       index_defs(f.body);
       // Sorted cell indices for O(log nc + |hits|) prefix and range AdjZero
       // updates instead of scanning all nc cells per op.
-      std::sort(cells_by_lo.begin(), cells_by_lo.end(),
-                [&](uint32_t a, uint32_t b) {
-                  return f.adj_cell_offset[a] < f.adj_cell_offset[b];
-                });
-      std::sort(cells_by_hi.begin(), cells_by_hi.end(),
-                [&](uint32_t a, uint32_t b) {
-                  return f.adj_cell_offset[a] + cell_len[a] <
-                         f.adj_cell_offset[b] + cell_len[b];
-                });
+      sort_id_spans(cells_by_lo);
+      sort_id_spans(cells_by_hi);
     }
 
     void index_defs(RegionId r) {
@@ -3259,13 +3249,12 @@ struct Verifier {
     }
 
     void mark_range_init(int64_t lo, int64_t hi) {
-      auto it = std::lower_bound(cells_by_lo.begin(), cells_by_lo.end(), lo,
-                                 [&](uint32_t c, int64_t target) {
-                                   return f.adj_cell_offset[c] < target;
-                                 });
-      for (; it != cells_by_lo.end() && f.adj_cell_offset[*it] <= hi; ++it) {
-        const uint32_t c = *it;
-        if (f.adj_cell_offset[c] + cell_len[c] <= hi) {
+      auto it = std::lower_bound(
+          cells_by_lo.begin(), cells_by_lo.end(), lo,
+          [](const IdSpan& s, int64_t target) { return s.lo < target; });
+      for (; it != cells_by_lo.end() && it->lo <= hi; ++it) {
+        const uint32_t c = it->id;
+        if (it->lo + cell_len[c] <= hi) {
           set_init(c, 1);
           set_range(c, {});
         }
@@ -3368,10 +3357,10 @@ struct Verifier {
 
     void apply_adj_zero(const Op& op, const AdjOpEffects& eff) {
       if (eff.prefix_zero_len >= 0) {
-        for (uint32_t c : cells_by_hi) {
-          if (f.adj_cell_offset[c] + cell_len[c] > eff.prefix_zero_len) break;
-          set_init(c, 1);
-          set_range(c, {});
+        for (const IdSpan& s : cells_by_hi) {
+          if (s.lo > eff.prefix_zero_len) break;
+          set_init(s.id, 1);
+          set_range(s.id, {});
         }
       } else if ((op.law & kAdjZeroRange) != 0) {
         // Partial range zero does not establish whole-cell initialization;

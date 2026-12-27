@@ -277,6 +277,241 @@ std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
   return picked;
 }
 
+namespace {
+
+#if defined(_MSC_VER)
+#define VECLIFT_REGALLOC_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define VECLIFT_REGALLOC_NOINLINE __attribute__((noinline))
+#else
+#define VECLIFT_REGALLOC_NOINLINE
+#endif
+
+VECLIFT_REGALLOC_NOINLINE void compute_block_order(
+    const Function& fn, const std::vector<uint32_t>& rpo_order,
+    const std::vector<uint32_t>& idom,
+    const std::vector<std::vector<uint32_t>>& preds, std::vector<uint8_t>& cold,
+    std::vector<uint32_t>& order, std::vector<uint32_t>& out_order) {
+  const size_t nb = fn.blocks.size();
+  cold.assign(nb, 0);
+  {
+    std::vector<uint8_t> seen(nb, 0);
+    for (uint32_t b : rpo_order) {
+      seen[b] = 1;
+      if (b == 0) continue;
+      bool all_cold = !preds[b].empty();
+      for (uint32_t p : preds[b]) all_cold &= seen[p] && cold[p];
+      cold[b] = fn.blocks[b].cold || all_cold;
+    }
+  }
+  order.clear();
+  {
+    std::vector<std::vector<uint32_t>> owned(nb);
+    for (uint32_t b : rpo_order) {
+      if (!cold[b]) continue;
+      uint32_t h = idom[b];
+      while (h != kNone && cold[h] && idom[h] != h) h = idom[h];
+      owned[h == kNone ? 0 : h].push_back(b);
+    }
+    for (uint32_t b : rpo_order) {
+      if (cold[b]) continue;
+      order.push_back(b);
+      for (uint32_t c : owned[b]) order.push_back(c);
+    }
+    for (uint32_t b : rpo_order)  // emission: hot blocks, then cold ones
+      if (!cold[b]) out_order.push_back(b);
+    for (uint32_t b : order)
+      if (cold[b]) out_order.push_back(b);
+  }
+}
+
+VECLIFT_REGALLOC_NOINLINE void compute_loop_depths(
+    const Function& fn, const std::vector<uint32_t>& rpo_order,
+    const std::vector<uint32_t>& idom, const std::vector<uint32_t>& order,
+    const std::vector<std::vector<uint32_t>>& preds,
+    const std::vector<uint8_t>& cold, std::vector<int>& depth,
+    std::vector<uint8_t>& loop_head) {
+  const size_t nb = fn.blocks.size();
+  depth.assign(nb, 0);
+  loop_head.assign(nb, 0);
+  const DomOrder dom = dom_order(idom, rpo_order);
+  std::vector<uint32_t> stack;
+  std::vector<uint32_t> mark(nb, kNone);
+  uint32_t loop_id = 0;
+  for (uint32_t u : order) {
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[u].insts.back()], e);
+    for (int k = 0; k < ns; ++k) {
+      const uint32_t h = e[k].block;
+      if (!dom.dominates(h, u)) continue;
+      ++loop_id;
+      mark[h] = loop_id;
+      ++depth[h];
+      loop_head[h] = !cold[h];
+      stack.assign(1, u);
+      while (!stack.empty()) {
+        const uint32_t x = stack.back();
+        stack.pop_back();
+        if (mark[x] == loop_id) continue;
+        mark[x] = loop_id;
+        ++depth[x];
+        for (uint32_t p : preds[x])
+          if (idom[p] != kNone) stack.push_back(p);
+      }
+    }
+  }
+}
+
+VECLIFT_REGALLOC_NOINLINE std::vector<uint8_t> compute_kept_set(
+    const Function& fn, const RegInfo& ri, const std::vector<uint32_t>& ivs,
+    const std::vector<int32_t>& start, const std::vector<int32_t>& end,
+    const std::vector<double>& weight, const std::vector<uint8_t>& to_slot,
+    const std::vector<int8_t>& pre, const std::vector<int32_t>& call_pos,
+    const std::vector<double>& call_freq,
+    const std::vector<uint32_t>& def_block, const std::vector<double>& freq,
+    const std::vector<uint8_t>& is_remat, bool stress) {
+  const size_t nv = fn.insts.size();
+  std::vector<uint8_t> keep(nv, 1);
+  auto crosses = [&](uint32_t v) {
+    auto it = std::upper_bound(call_pos.begin(), call_pos.end(), start[v]);
+    return it != call_pos.end() && *it < end[v];
+  };
+  auto saves_cost = [&](uint32_t v) {
+    const size_t a =
+        (size_t)(std::upper_bound(call_pos.begin(), call_pos.end(), start[v]) -
+                 call_pos.begin());
+    const size_t z =
+        (size_t)(std::lower_bound(call_pos.begin(), call_pos.end(), end[v]) -
+                 call_pos.begin());
+    const double c = z > a ? call_freq[z] - call_freq[a] : 0.0;
+    return c + std::min(c, freq[def_block[v]]);
+  };
+  for (int cls = 0; cls < 2; ++cls) {
+    const int k = ri.norder[cls];
+    std::vector<uint32_t> vs;
+    std::vector<uint64_t> ev;
+    auto pack_ev = [](int32_t pos, uint32_t tag) {
+      const uint64_t p = static_cast<uint32_t>(pos) ^ 0x80000000u;
+      return (p << 32) | tag;
+    };
+    auto ev_pos = [](uint64_t e) {
+      return static_cast<int32_t>(static_cast<uint32_t>(e >> 32) ^ 0x80000000u);
+    };
+    for (uint32_t v : ivs) {
+      if (reg_class(fn.insts[v].type) != cls || is_remat[v] || to_slot[v])
+        continue;
+      vs.push_back(v);
+      ev.push_back(pack_ev(start[v], 1u));
+      ev.push_back(pack_ev(end[v], 0u));
+    }
+    std::sort(ev.begin(), ev.end());  // at equal positions, ends first
+    std::vector<int32_t> over;        // pairs: from, to
+    int live = 0;
+    for (size_t i = 0; i < ev.size(); ++i) {
+      live += (ev[i] & 1u) ? 1 : -1;
+      const int32_t p0 = ev_pos(ev[i]);
+      if (live > k && i + 1 < ev.size()) {
+        const int32_t p1 = ev_pos(ev[i + 1]);
+        if (p1 > p0) {
+          if (!over.empty() && over.back() == p0)
+            over.back() = p1;
+          else {
+            over.push_back(p0);
+            over.push_back(p1);
+          }
+        }
+      }
+    }
+    if (over.empty()) continue;
+    auto competes = [&](uint32_t v) {  // [start, end) meets a range of over
+      auto it = std::upper_bound(over.begin(), over.end(), start[v]);
+      const size_t i = (size_t)(it - over.begin());
+      if (i % 2) return true;  // start lies inside a range
+      return i < over.size() && over[i] < end[v];
+    };
+    std::vector<uint32_t> cand;
+    std::vector<int32_t> cs, ce;
+    std::vector<double> cw;
+    for (uint32_t v : vs)
+      if (competes(v)) {
+        cand.push_back(v);
+        cs.push_back(start[v]);
+        ce.push_back(end[v]);
+        cw.push_back(!stress && pre[v] < 0 && crosses(v)
+                         ? weight[v] - saves_cost(v)
+                         : weight[v]);
+      }
+    const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
+    for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
+  }
+  return keep;
+}
+
+template <typename RndFn>
+VECLIFT_REGALLOC_NOINLINE bool layout_frame_slots(
+    const Function& fn, const RegInfo& ri, int32_t base,
+    const std::vector<int32_t>& start, const std::vector<int32_t>& end,
+    const std::vector<double>& weight, const std::vector<uint8_t>& spilled,
+    const std::vector<uint8_t>& needs_save,
+    const std::vector<uint32_t>& def_block, bool stress, RndFn& rnd,
+    Allocation& out, std::string* err) {
+  const size_t nv = fn.insts.size();
+  int64_t off = base;
+  auto slot = [&](int64_t bytes, int64_t align) {
+    off = (off + align - 1) / align * align;
+    const int64_t o = off;
+    off += bytes;
+    return (int32_t)(o < kMaxFrame ? o : 0);
+  };
+  {
+    std::vector<uint32_t> want;
+    for (uint32_t v = 0; v < nv; ++v)
+      if (spilled[v] || needs_save[v]) want.push_back(v);
+    sort_by_start(want, start);
+    using Busy = std::pair<int32_t, uint32_t>;  // (end, value)
+    std::priority_queue<Busy, std::vector<Busy>, std::greater<Busy>> busy;
+    std::vector<std::pair<int, std::vector<int32_t>>> free_slots;  // by size
+    std::vector<int32_t> at(nv, 0);
+    for (uint32_t v : want) {
+      const int bytes = value_bytes(fn.insts[v].type, ri);
+      while (!busy.empty() && busy.top().first < start[v]) {
+        const uint32_t u = busy.top().second;
+        slot_bucket(free_slots, value_bytes(fn.insts[u].type, ri))
+            .push_back(at[u]);
+        busy.pop();
+      }
+      std::vector<int32_t>& fs = slot_bucket(free_slots, bytes);
+      if (!fs.empty() && (!stress || rnd(2) == 0)) {
+        at[v] = fs.back();
+        fs.pop_back();
+      } else {
+        at[v] = slot(bytes, bytes);
+      }
+      busy.push({end[v], v});
+      if (spilled[v]) {
+        out.loc[v] = Loc::sp(at[v]);
+        ++out.nspilled;
+        out.spill_cost += weight[v];
+      } else {
+        out.save_slot[v] = at[v];
+      }
+    }
+  }
+  for (uint32_t v = 0; v < nv; ++v)
+    if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
+      out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
+  if (off > kMaxFrame) {
+    if (err) *err = "stack frame larger than 1 GiB";
+    return false;
+  }
+  out.frame_bytes = (int32_t)(off - base);
+  return true;
+}
+
+#undef VECLIFT_REGALLOC_NOINLINE
+
+}  // namespace
+
 bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
               Allocation& out, std::string* err, uint64_t stress) {
   // Stress mode (tests): a shuffled and often shortened register order,
@@ -311,75 +546,14 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
     for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
   }
-  // Cold blocks (BlockData::cold, and blocks that only cold blocks reach)
-  // are emitted after the hot ones. For allocation each sits right after
-  // its nearest hot dominator: a branch to it leaves every register as it
-  // was at that block's end, so intervals that run into it stay short.
-  std::vector<uint8_t> cold(nb, 0);
-  {
-    std::vector<uint8_t> seen(nb, 0);
-    for (uint32_t b : rpo_order) {
-      seen[b] = 1;
-      if (b == 0) continue;
-      bool all_cold = !preds[b].empty();
-      for (uint32_t p : preds[b]) all_cold &= seen[p] && cold[p];
-      cold[b] = fn.blocks[b].cold || all_cold;
-    }
-  }
+  std::vector<uint8_t> cold;
   std::vector<uint32_t> order;  // allocation positions
-  {
-    std::vector<std::vector<uint32_t>> owned(nb);
-    for (uint32_t b : rpo_order) {
-      if (!cold[b]) continue;
-      uint32_t h = idom[b];
-      while (h != kNone && cold[h] && idom[h] != h) h = idom[h];
-      owned[h == kNone ? 0 : h].push_back(b);
-    }
-    for (uint32_t b : rpo_order) {
-      if (cold[b]) continue;
-      order.push_back(b);
-      for (uint32_t c : owned[b]) order.push_back(c);
-    }
-    for (uint32_t b : rpo_order)  // emission: hot blocks, then cold ones
-      if (!cold[b]) out.order.push_back(b);
-    for (uint32_t b : order)
-      if (cold[b]) out.order.push_back(b);
-  }
+  compute_block_order(fn, rpo_order, idom, preds, cold, order, out.order);
 
   // Loop depth (natural loops of back edges).
-  std::vector<int> depth(nb, 0);
-  out.loop_head.assign(nb, 0);
-  {
-    const DomOrder dom = dom_order(idom, rpo_order);
-    auto dominates = [&](uint32_t a, uint32_t b) {
-      return dom.dominates(a, b);
-    };
-    std::vector<uint32_t> stack;
-    std::vector<uint32_t> mark(nb, kNone);
-    uint32_t loop_id = 0;
-    for (uint32_t u : order) {
-      Function::Edge e[2];
-      const int ns = fn.succs(fn.insts[fn.blocks[u].insts.back()], e);
-      for (int k = 0; k < ns; ++k) {
-        const uint32_t h = e[k].block;
-        if (!dominates(h, u)) continue;
-        ++loop_id;
-        mark[h] = loop_id;
-        ++depth[h];
-        out.loop_head[h] = !cold[h];
-        stack.assign(1, u);
-        while (!stack.empty()) {
-          const uint32_t x = stack.back();
-          stack.pop_back();
-          if (mark[x] == loop_id) continue;
-          mark[x] = loop_id;
-          ++depth[x];
-          for (uint32_t p : preds[x])
-            if (idom[p] != kNone) stack.push_back(p);
-        }
-      }
-    }
-  }
+  std::vector<int> depth;
+  compute_loop_depths(fn, rpo_order, idom, order, preds, cold, depth,
+                      out.loop_head);
 
   // Compares that the next instruction lowers (can_fuse_cmp). Such a Cmp
   // gets no interval, and its operands are read at that instruction.
@@ -767,67 +941,11 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   // (slower) choice. A value that crosses a call without a reserved
   // register saves only what it saves over its stack slot once it is
   // saved around its calls; one that saves nothing is never kept.
-  std::vector<uint8_t> keep(nv, 1);
-  for (int cls = 0; cls < 2; ++cls) {
-    const int k = ri.norder[cls];
-    std::vector<uint32_t> vs;
-    std::vector<uint64_t> ev;
-    auto pack_ev = [](int32_t pos, uint32_t tag) {
-      const uint64_t p = static_cast<uint32_t>(pos) ^ 0x80000000u;
-      return (p << 32) | tag;
-    };
-    auto ev_pos = [](uint64_t e) {
-      return static_cast<int32_t>(static_cast<uint32_t>(e >> 32) ^ 0x80000000u);
-    };
-    for (uint32_t v : ivs) {
-      if (reg_class(fn.insts[v].type) != cls || remat(v) || to_slot[v])
-        continue;
-      vs.push_back(v);
-      ev.push_back(pack_ev(start[v], 1u));
-      ev.push_back(pack_ev(end[v], 0u));
-    }
-    std::sort(ev.begin(), ev.end());  // at equal positions, ends first
-    // Positions from which more than k values are live, to the next event.
-    std::vector<int32_t> over;  // pairs: from, to
-    int live = 0;
-    for (size_t i = 0; i < ev.size(); ++i) {
-      live += (ev[i] & 1u) ? 1 : -1;
-      const int32_t p0 = ev_pos(ev[i]);
-      if (live > k && i + 1 < ev.size()) {
-        const int32_t p1 = ev_pos(ev[i + 1]);
-        if (p1 > p0) {
-          if (!over.empty() && over.back() == p0)
-            over.back() = p1;
-          else {
-            over.push_back(p0);
-            over.push_back(p1);
-          }
-        }
-      }
-    }
-    if (over.empty()) continue;
-    auto competes = [&](uint32_t v) {  // [start, end) meets a range of over
-      auto it = std::upper_bound(over.begin(), over.end(), start[v]);
-      const size_t i = (size_t)(it - over.begin());
-      if (i % 2) return true;  // start lies inside a range
-      return i < over.size() && over[i] < end[v];
-    };
-    std::vector<uint32_t> cand;
-    std::vector<int32_t> cs, ce;
-    std::vector<double> cw;
-    for (uint32_t v : vs)
-      if (competes(v)) {
-        cand.push_back(v);
-        cs.push_back(start[v]);
-        ce.push_back(end[v]);
-        // pick_intervals never picks a benefit <= 0, so keep[v] becomes 0.
-        cw.push_back(!stress && pre[v] < 0 && crosses(v)
-                         ? weight[v] - saves_cost(v)
-                         : weight[v]);
-      }
-    const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
-    for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
-  }
+  std::vector<uint8_t> is_remat(nv, 0);
+  for (uint32_t v : ivs) is_remat[v] = remat(v) ? 1 : 0;
+  std::vector<uint8_t> keep =
+      compute_kept_set(fn, ri, ivs, start, end, weight, to_slot, pre, call_pos,
+                       call_freq, def_block, out.freq, is_remat, stress != 0);
   // A value that is built again where it is used costs little to spill,
   // where another value costs a store and a load at each use: when the
   // scan must spill, such a value goes with the values outside the kept
@@ -1040,61 +1158,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       out.loc[v] = Loc::imm(v);
     }
 
-  // Frame: spill slots, save slots, allocas.
-  // 64-bit arithmetic: the total is checked against kMaxFrame below.
-  int64_t off = base;
-  auto slot = [&](int64_t bytes, int64_t align) {
-    off = (off + align - 1) / align * align;
-    const int64_t o = off;
-    off += bytes;
-    return (int32_t)(o < kMaxFrame ? o : 0);
-  };
-  // A spilled or saved value needs its slot only within its interval (the
-  // same intervals that let two values share a register), so slots are
-  // reused once their value is dead: a large function keeps a small frame.
-  {
-    std::vector<uint32_t> want;
-    for (uint32_t v = 0; v < nv; ++v)
-      if (spilled[v] || needs_save[v]) want.push_back(v);
-    sort_by_start(want, start);
-    using Busy = std::pair<int32_t, uint32_t>;  // (end, value)
-    std::priority_queue<Busy, std::vector<Busy>, std::greater<Busy>> busy;
-    std::vector<std::pair<int, std::vector<int32_t>>> free_slots;  // by size
-    std::vector<int32_t> at(nv, 0);
-    for (uint32_t v : want) {
-      const int bytes = value_bytes(fn.insts[v].type, ri);
-      while (!busy.empty() && busy.top().first < start[v]) {
-        const uint32_t u = busy.top().second;
-        slot_bucket(free_slots, value_bytes(fn.insts[u].type, ri))
-            .push_back(at[u]);
-        busy.pop();
-      }
-      std::vector<int32_t>& fs = slot_bucket(free_slots, bytes);
-      if (!fs.empty() && (!stress || rnd(2) == 0)) {
-        at[v] = fs.back();
-        fs.pop_back();
-      } else {
-        at[v] = slot(bytes, bytes);
-      }
-      busy.push({end[v], v});
-      if (spilled[v]) {
-        out.loc[v] = Loc::sp(at[v]);
-        ++out.nspilled;
-        out.spill_cost += weight[v];
-      } else {
-        out.save_slot[v] = at[v];
-      }
-    }
-  }
-  // Allocas last, so that large ones leave spill offsets small.
-  for (uint32_t v = 0; v < nv; ++v)
-    if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
-      out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
-  if (off > kMaxFrame) {
-    if (err) *err = "stack frame larger than 1 GiB";
+  if (!layout_frame_slots(fn, ri, base, start, end, weight, spilled, needs_save,
+                          def_block, stress != 0, rnd, out, err))
     return false;
-  }
-  out.frame_bytes = (int32_t)(off - base);
 
   out.save_at_def.assign(nv, 0);
   for (uint32_t v = 0; v < nv; ++v) {
