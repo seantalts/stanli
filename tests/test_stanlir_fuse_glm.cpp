@@ -2645,6 +2645,84 @@ void check_bernoulli_bounded_scatter() {
   }
 }
 
+void check_negbin_subnormal_tail() {
+  const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER);
+  expect_true("negbin subnormal tail kernel present", k != nullptr);
+  const int64_t N = 4, K = 1;
+  std::vector<int32_t> idata;
+  for (int i = 0; i < N; ++i) idata.push_back(0);  // y = 0
+  idata.push_back((int32_t)N);
+  idata.push_back((int32_t)K);
+  idata.push_back(0);  // offset
+  const int32_t n_glm_idata = static_cast<int32_t>(N + 3);
+  const int32_t glm_variant = DensityMode{0x0fu, false, false}.byte();
+  idata.push_back(static_cast<int32_t>(GlmFamily::NegBinomial2Log));
+  idata.push_back(0);  // n_gathers
+  idata.push_back(kFusedGlmOutcomesValid);
+  idata.push_back(n_glm_idata);
+  idata.push_back(glm_variant);
+  for (int r = 0; r < kFusedGlmRoles; ++r) {
+    if (r == kRoleAux) {
+      idata.push_back(3);
+      idata.push_back(0);
+      idata.push_back(1);
+    } else {
+      idata.push_back(-1);
+      idata.push_back(0);
+      idata.push_back(0);
+    }
+  }
+  const int32_t y_arr[4] = {0, 0, 0, 0};
+  FusedGlmOutcomeData od =
+      fused_glm_outcome_data(GlmFamily::NegBinomial2Log, y_arr, N);
+  // Check predictor gradients (X, beta, base) for subnormal phi = 1e-310
+  // (where 1/(exp(th)+phi) and 1/phi overflow; digamma(1e-310) is -inf so
+  // phi's own partial matches Stan Math), plus finite adj_phi at 1e-305.
+  for (const auto& tc : std::vector<std::pair<double, double>>{
+           {-740.0, 1e-310}, {-713.0, 1e-310}, {-740.0, 1e-305}}) {
+    const double th = tc.first;
+    const double phi_val = tc.second;
+    std::vector<double> X = {1.0, 2.0, 1.5, 0.5};
+    std::vector<double> beta = {0.0};
+    std::vector<double> base = {th};
+    std::vector<double> phi = {phi_val};
+    const KernelShape shape{
+        OP_FUSED_GLM_GATHER,   0,  0, 4, {N, K, 1, 1}, 0, idata.data(),
+        (int64_t)idata.size(), &od};
+    std::vector<double> scratch((size_t)k->scratch_size(shape), 0.0);
+    double out_val = 0.0;
+    double adj_x[4] = {}, adj_b[1] = {}, adj_base[1] = {}, adj_phi[1] = {};
+    KernelCtx ctx{};
+    ctx.scratch = scratch.data();
+    ctx.idata = idata.data();
+    ctx.n_idata = (int64_t)idata.size();
+    ctx.udata = &od;
+    ctx.n_in = 4;
+    ctx.in[0] = {X.data(), N};
+    ctx.in[1] = {beta.data(), K};
+    ctx.in[2] = {base.data(), 1};
+    ctx.in[3] = {phi.data(), 1};
+    ctx.in_adj[0] = {adj_x, N};
+    ctx.in_adj[1] = {adj_b, K};
+    ctx.in_adj[2] = {adj_base, 1};
+    ctx.in_adj[3] = {adj_phi, 1};
+    ctx.out = {&out_val, 1};
+    ctx.out_adj = 1.0;
+    k->forward(ctx);
+    k->backward(ctx);
+    const std::string tag = "negbin subnormal th=" + std::to_string((int)th) +
+                            " phi=" + std::to_string(phi_val) + " ";
+    expect_true(tag + "finite lp", std::isfinite(out_val));
+    expect_true(tag + "finite beta/base grad",
+                std::isfinite(adj_b[0]) && std::isfinite(adj_base[0]));
+    if (std::isfinite(1.0 / phi_val))
+      expect_true(tag + "finite phi grad", std::isfinite(adj_phi[0]));
+    expect_true(tag + "finite X grad",
+                std::isfinite(adj_x[0]) && std::isfinite(adj_x[1]) &&
+                    std::isfinite(adj_x[2]) && std::isfinite(adj_x[3]));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2658,6 +2736,7 @@ int main() {
   check_chunked();
   check_bernoulli_fused_tightening();
   check_bernoulli_bounded_scatter();
+  check_negbin_subnormal_tail();
   check_team_bits();
   check_concurrent_lgamma_factorial();
   check_env();

@@ -294,13 +294,13 @@ VECLIFT_MATH_INLINE typename Ops::F log_normal(Ops& o,
   return o.add(hi, lo);
 }
 
-// log1p(u) for u in [0, 1] (fdlibm s_log1p.c, <= 1 ULP).
+// log1p(u) for u in [0, 1] given precomputed u1 = 1 + u (fdlibm s_log1p.c,
+// <= 1 ULP).
 template <typename Ops>
-VECLIFT_MATH_INLINE typename Ops::F log1p_unit(Ops& o,
-                                               typename Ops::F u) noexcept {
+VECLIFT_MATH_INLINE typename Ops::F log1p_unit_u1(Ops& o, typename Ops::F u,
+                                                  typename Ops::F u1) noexcept {
   const auto one = o.f(1.0);
   const auto zero = o.f(0.0);
-  const auto u1 = o.add(one, u);
   const auto big = o.cmp_ge(u1, o.f(mt::kLog1pUnitSqrt2));
   const auto k = o.sel(big, one, zero);
   const auto c = o.sel(
@@ -309,6 +309,13 @@ VECLIFT_MATH_INLINE typename Ops::F log1p_unit(Ops& o,
   const auto s = o.div(f, o.add(o.f(2.0), f));
   return math_formulas::log1p_fdlibm_poly_core<false>(
       o, f, s, k, o.add(o.mul(k, o.f(mt::kLn2Lo)), c));
+}
+
+// log1p(u) for u in [0, 1] (fdlibm s_log1p.c, <= 1 ULP).
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F log1p_unit(Ops& o,
+                                               typename Ops::F u) noexcept {
+  return math_formulas::log1p_unit_u1(o, u, o.add(o.f(1.0), u));
 }
 
 // Degree-13 Estrin Taylor polynomial for log1p(x), |x| < kLog1pTinyMax.

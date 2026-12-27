@@ -1746,9 +1746,9 @@ void fused_glm_fwd(KernelCtx& ctx) {
                   if (record) {
                     const double phi = s.aux_vec ? s.aux[b + j] : s.aux[0];
                     const double e = std::exp(th);
-                    const double inv_ep = 1.0 / (e + phi);
-                    pmu[j] = e * inv_ep;
-                    if (aux_partial) pph[j] = phi * inv_ep;
+                    const double ep = e + phi;
+                    pmu[j] = e / ep;
+                    if (aux_partial) pph[j] = phi / ep;
                   }
                 }
               }
@@ -1777,11 +1777,15 @@ void fused_glm_fwd(KernelCtx& ctx) {
               const double dg_yp =
                   rank ? dg_memo[(size_t)rank[b + i]] : stan::math::digamma(yp);
               const double iphi = s.aux_vec ? (1.0 / phi) : inv_phi;
+              const double yp_over_ep =
+                  (std::fabs(th - lph) <= fglm::kCutoff && std::isfinite(iphi))
+                      ? (yp * pph[i] * iphi)
+                      : (yp / (std::exp(th) + phi));
               if (s.aux_vec) {
-                sc.auxp[b + i] = 1 - yp * pph[i] * iphi + lph - lse + dg_yp -
+                sc.auxp[b + i] = 1 - yp_over_ep + lph - lse + dg_yp -
                                  stan::math::digamma(phi);
               } else {
-                nb_ap.add(-yp * pph[i] * iphi + lph - lse + dg_yp - dg_phi);
+                nb_ap.add(-yp_over_ep + lph - lse + dg_yp - dg_phi);
               }
             }
           }
