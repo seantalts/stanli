@@ -751,6 +751,26 @@ void binomial_impl(KernelCtx& ctx) {
 }
 
 // ---------------------------------------------------------------------------
+// Shared out-of-line Stan Math cold helpers for gamma/chi-square/poisson CDFs
+// ---------------------------------------------------------------------------
+STANLI_BLOCK_NOINLINE double gamma_p_cold(double a, double z) {
+  return stan::math::gamma_p(a, z);
+}
+
+STANLI_BLOCK_NOINLINE double gamma_q_cold(double a, double z) {
+  return stan::math::gamma_q(a, z);
+}
+
+STANLI_BLOCK_NOINLINE double grad_reg_inc_gamma_cold(double a, double z) {
+  return stan::math::grad_reg_inc_gamma(a, z, stan::math::tgamma(a),
+                                        stan::math::digamma(a));
+}
+
+STANLI_BLOCK_NOINLINE double grad_reg_lower_inc_gamma_cold(double a, double z) {
+  return stan::math::grad_reg_lower_inc_gamma(a, z);
+}
+
+// ---------------------------------------------------------------------------
 // chi_square_{cdf,lcdf,lccdf}
 // ---------------------------------------------------------------------------
 template <CdfMode M>
@@ -793,8 +813,8 @@ void chi_square_impl(KernelCtx& ctx) {
       if (yd == stan::math::INFTY) continue;
     }
     const double a = 0.5 * nu.at(i), z = 0.5 * yd;
-    const double Pn = (M == CdfMode::kLccdf) ? stan::math::gamma_q(a, z)
-                                             : stan::math::gamma_p(a, z);
+    const double Pn =
+        (M == CdfMode::kLccdf) ? gamma_q_cold(a, z) : gamma_p_cold(a, z);
     if constexpr (M == CdfMode::kCdf)
       acc *= Pn;
     else
@@ -805,11 +825,7 @@ void chi_square_impl(KernelCtx& ctx) {
               sign * 0.5 * std::exp(-z) * stan::math::pow(z, a - 1.0) /
                   stan::math::tgamma(a) / Pn);
     if (out.act[1])
-      out.add(1, i,
-              -sign * 0.5 *
-                  stan::math::grad_reg_inc_gamma(a, z, stan::math::tgamma(a),
-                                                 stan::math::digamma(a)) /
-                  Pn);
+      out.add(1, i, -sign * 0.5 * grad_reg_inc_gamma_cold(a, z) / Pn);
   }
   out.finish(acc, acc, M == CdfMode::kCdf);
 }
@@ -817,6 +833,92 @@ void chi_square_impl(KernelCtx& ctx) {
 // ---------------------------------------------------------------------------
 // gamma_{cdf,lcdf,lccdf}
 // ---------------------------------------------------------------------------
+
+STANLI_BLOCK_NOINLINE void gamma_log_pdf_grads(bool comp, double ad, double bd,
+                                               double yd, double z,
+                                               double log_prob, double& dy,
+                                               double& db) {
+  if (!comp) {
+    const double d = std::exp(-z + (ad - 1.0) * (std::log(bd) + std::log(yd)) -
+                              stan::math::lgamma(ad) - log_prob);
+    dy = bd * d;
+    db = yd * d;
+    return;
+  }
+  const double ly = std::log(yd);
+  const double log_pdf =
+      ad * std::log(bd) - stan::math::lgamma(ad) + std::fma(ad, ly, -ly) - z;
+  const double haz = std::exp(log_pdf - log_prob);
+  dy = -haz;
+  db = -(yd / bd) * haz;
+}
+
+STANLI_BLOCK_NOINLINE std::optional<std::pair<double, double>> eval_q_cf_double(
+    double a, double z, bool need_a) {
+  if (need_a) {
+    const auto res = stan::math::log_gamma_q_dgamma(a, z);
+    if (std::isfinite(res.first)) return res;
+    return std::nullopt;
+  }
+  const double lq = stan::math::internal::log_q_gamma_cf(a, z);
+  if (std::isfinite(lq)) return std::pair<double, double>{lq, 0.0};
+  return std::nullopt;
+}
+
+STANLI_BLOCK_NOINLINE std::optional<std::pair<double, double>>
+eval_q_log1m_double(double a, double z, bool need_a) {
+  const double lq = stan::math::log1m(gamma_p_cold(a, z));
+  if (!std::isfinite(lq)) return std::nullopt;
+  const double da =
+      need_a ? (-grad_reg_lower_inc_gamma_cold(a, z) / std::exp(lq)) : 0.0;
+  return std::pair<double, double>{lq, da};
+}
+
+STANLI_BLOCK_NOINLINE void gamma_lcdf_cold_fallback(double ad, double bd,
+                                                    double yd, double z,
+                                                    bool need_yb, bool need_a,
+                                                    double& lp, double& dy,
+                                                    double& db, double& da) {
+  const double Pn_fb = gamma_p_cold(ad, z);
+  lp = std::log(Pn_fb);
+  if (need_yb) gamma_log_pdf_grads(false, ad, bd, yd, z, lp, dy, db);
+  if (need_a) da = grad_reg_lower_inc_gamma_cold(ad, z) / Pn_fb;
+}
+
+STANLI_BLOCK_NOINLINE bool gamma_lccdf_cold_fallback(double ad, double bd,
+                                                     double yd, double z,
+                                                     bool need_yb, bool need_a,
+                                                     double& lq, double& dy,
+                                                     double& db, double& da) {
+  std::optional<std::pair<double, double>> res;
+  if (z > ad + 1.0) {
+    res = eval_q_cf_double(ad, z, need_a);
+  } else {
+    res = eval_q_log1m_double(ad, z, need_a);
+    if (!res && z > 0.0) res = eval_q_cf_double(ad, z, need_a);
+  }
+  if (!res) return false;
+  lq = res->first;
+  if (need_yb) gamma_log_pdf_grads(true, ad, bd, yd, z, lq, dy, db);
+  if (need_a) da = res->second;
+  return true;
+}
+
+STANLI_BLOCK_NOINLINE void poisson_log_cdf_cold_fallback(bool comp, int n_int,
+                                                         double l_val,
+                                                         bool need_grad,
+                                                         double& log_p,
+                                                         double& g) {
+  const double nd = static_cast<double>(n_int);
+  log_p = std::log(comp ? gamma_p_cold(nd + 1.0, l_val)
+                        : gamma_q_cold(nd + 1.0, l_val));
+  if (need_grad) {
+    const double mag = std::exp(nd * std::log(l_val) - l_val -
+                                stan::math::lgamma(nd + 1.0) - log_p);
+    g = comp ? mag : -mag;
+  }
+}
+
 inline bool shape_grad_needs_stan_fallback(double a, double z) noexcept {
   if (z > 650.0) return true;
   if ((a < 0.8 && z > 15.0) || (a < 12.0 && z > 30.0)) return true;
@@ -852,7 +954,7 @@ void gamma_cdf_impl(KernelCtx& ctx) {
     const double yd = y.at(i);
     if (yd == stan::math::INFTY) continue;
     const double ad = a.at(i), bd = b.at(i), z = bd * yd;
-    const double Pn = stan::math::gamma_p(ad, z);
+    const double Pn = gamma_p_cold(ad, z);
     P *= Pn;
     if (out.act[0] || out.act[2]) {
       const double tg = stan::math::tgamma(ad);
@@ -861,11 +963,7 @@ void gamma_cdf_impl(KernelCtx& ctx) {
       if (out.act[0]) out.add(0, i, bd * ez * pz / tg / Pn);
       if (out.act[2]) out.add(2, i, yd * ez * pz / tg / Pn);
     }
-    if (out.act[1])
-      out.add(1, i,
-              -stan::math::grad_reg_inc_gamma(ad, z, stan::math::tgamma(ad),
-                                              stan::math::digamma(ad)) /
-                  Pn);
+    if (out.act[1]) out.add(1, i, -grad_reg_inc_gamma_cold(ad, z) / Pn);
   }
   out.finish(P, P, true);
 }
@@ -915,52 +1013,26 @@ void gamma_lcdf_impl(KernelCtx& ctx) {
           out.add(0, i, dy);
           out.add(2, i, db);
         } else {
-          const double d =
-              std::exp(-z + (ad - 1.0) * (std::log(bd) + std::log(yd)) -
-                       stan::math::lgamma(ad) - log_Pn);
-          out.add(0, i, bd * d);
-          out.add(2, i, yd * d);
+          double dy_fb = 0.0, db_fb = 0.0;
+          gamma_log_pdf_grads(false, ad, bd, yd, z, log_Pn, dy_fb, db_fb);
+          out.add(0, i, dy_fb);
+          out.add(2, i, db_fb);
         }
       }
       if (need_a) out.add(1, i, dp_da / Pn);
     } else {
-      const double Pn_fb = stan::math::gamma_p(ad, z);
-      const double lp = std::log(Pn_fb);
+      const bool need_yb = out.act[0] || out.act[2];
+      double lp = 0.0, dy = 0.0, db = 0.0, da = 0.0;
+      gamma_lcdf_cold_fallback(ad, bd, yd, z, need_yb, need_a, lp, dy, db, da);
       P += lp;
-      if (out.act[0] || out.act[2]) {
-        const double d =
-            std::exp(-z + (ad - 1.0) * (std::log(bd) + std::log(yd)) -
-                     stan::math::lgamma(ad) - lp);
-        out.add(0, i, bd * d);
-        out.add(2, i, yd * d);
+      if (need_yb) {
+        out.add(0, i, dy);
+        out.add(2, i, db);
       }
-      if (need_a)
-        out.add(1, i, stan::math::grad_reg_lower_inc_gamma(ad, z) / Pn_fb);
+      if (need_a) out.add(1, i, da);
     }
   }
   out.finish(P);
-}
-
-std::optional<std::pair<double, double>> eval_q_cf_double(double a, double z,
-                                                          bool need_a) {
-  if (need_a) {
-    const auto res = stan::math::log_gamma_q_dgamma(a, z);
-    if (std::isfinite(res.first)) return res;
-    return std::nullopt;
-  }
-  const double lq = stan::math::internal::log_q_gamma_cf(a, z);
-  if (std::isfinite(lq)) return std::pair<double, double>{lq, 0.0};
-  return std::nullopt;
-}
-
-std::optional<std::pair<double, double>> eval_q_log1m_double(double a, double z,
-                                                             bool need_a) {
-  const double lq = stan::math::log1m(stan::math::gamma_p(a, z));
-  if (!std::isfinite(lq)) return std::nullopt;
-  const double da =
-      need_a ? (-stan::math::grad_reg_lower_inc_gamma(a, z) / std::exp(lq))
-             : 0.0;
-  return std::pair<double, double>{lq, da};
 }
 
 void gamma_lccdf_impl(KernelCtx& ctx) {
@@ -1008,37 +1080,27 @@ void gamma_lccdf_impl(KernelCtx& ctx) {
           out.add(0, i, -dy);
           out.add(2, i, -db);
         } else {
-          const double ly = std::log(yd);
-          const double log_pdf = ad * std::log(bd) - stan::math::lgamma(ad) +
-                                 std::fma(ad, ly, -ly) - z;
-          const double haz = std::exp(log_pdf - log_q);
-          out.add(0, i, -haz);
-          out.add(2, i, -(yd / bd) * haz);
+          double dy_fb = 0.0, db_fb = 0.0;
+          gamma_log_pdf_grads(true, ad, bd, yd, z, log_q, dy_fb, db_fb);
+          out.add(0, i, dy_fb);
+          out.add(2, i, db_fb);
         }
       }
       if (need_a) out.add(1, i, dlog_q_da);
     } else {
-      std::optional<std::pair<double, double>> res;
-      if (z > ad + 1.0) {
-        res = eval_q_cf_double(ad, z, need_a);
-      } else {
-        res = eval_q_log1m_double(ad, z, need_a);
-        if (!res && z > 0.0) res = eval_q_cf_double(ad, z, need_a);
-      }
-      if (!res) {
+      const bool need_yb = out.act[0] || out.act[2];
+      double lq = 0.0, dy = 0.0, db = 0.0, da = 0.0;
+      if (!gamma_lccdf_cold_fallback(ad, bd, yd, z, need_yb, need_a, lq, dy, db,
+                                     da)) {
         out.finish_zero_grads(stan::math::NEGATIVE_INFTY);
         return;
       }
-      P += res->first;
-      if (out.act[0] || out.act[2]) {
-        const double ly = std::log(yd);
-        const double log_pdf = ad * std::log(bd) - stan::math::lgamma(ad) +
-                               std::fma(ad, ly, -ly) - z;
-        const double haz = std::exp(log_pdf - res->first);
-        out.add(0, i, -haz);
-        out.add(2, i, -(yd / bd) * haz);
+      P += lq;
+      if (need_yb) {
+        out.add(0, i, dy);
+        out.add(2, i, db);
       }
-      if (need_a) out.add(1, i, res->second);
+      if (need_a) out.add(1, i, da);
     }
   }
   out.finish(P);
@@ -1082,8 +1144,8 @@ void inv_chi_square_impl(KernelCtx& ctx) {
       continue;
     }
     const double yi = 1.0 / yd, a = 0.5 * nu.at(i), z = 0.5 * yi;
-    const double Pn = (M == CdfMode::kLccdf) ? stan::math::gamma_p(a, z)
-                                             : stan::math::gamma_q(a, z);
+    const double Pn =
+        (M == CdfMode::kLccdf) ? gamma_p_cold(a, z) : gamma_q_cold(a, z);
     if constexpr (M == CdfMode::kCdf)
       acc *= Pn;
     else
@@ -1094,11 +1156,7 @@ void inv_chi_square_impl(KernelCtx& ctx) {
               sign * 0.5 * yi * yi * std::exp(-z) *
                   stan::math::pow(z, a - 1.0) / stan::math::tgamma(a) / Pn);
     if (out.act[1])
-      out.add(1, i,
-              sign * 0.5 *
-                  stan::math::grad_reg_inc_gamma(a, z, stan::math::tgamma(a),
-                                                 stan::math::digamma(a)) /
-                  Pn);
+      out.add(1, i, sign * 0.5 * grad_reg_inc_gamma_cold(a, z) / Pn);
   }
   out.finish(acc, acc, M == CdfMode::kCdf);
 }
@@ -1144,8 +1202,8 @@ void inv_gamma_impl(KernelCtx& ctx) {
       continue;
     }
     const double yi = 1.0 / yd, ad = a.at(i), bd = b.at(i), z = bd * yi;
-    const double Pn = (M == CdfMode::kLccdf) ? stan::math::gamma_p(ad, z)
-                                             : stan::math::gamma_q(ad, z);
+    const double Pn =
+        (M == CdfMode::kLccdf) ? gamma_p_cold(ad, z) : gamma_q_cold(ad, z);
     if constexpr (M == CdfMode::kCdf)
       acc *= Pn;
     else
@@ -1158,12 +1216,7 @@ void inv_gamma_impl(KernelCtx& ctx) {
       if (out.act[0]) out.add(0, i, sign * bd * yi * yi * ez * pz / tg / Pn);
       if (out.act[2]) out.add(2, i, -sign * yi * ez * pz / tg / Pn);
     }
-    if (out.act[1])
-      out.add(1, i,
-              sign *
-                  stan::math::grad_reg_inc_gamma(ad, z, stan::math::tgamma(ad),
-                                                 stan::math::digamma(ad)) /
-                  Pn);
+    if (out.act[1]) out.add(1, i, sign * grad_reg_inc_gamma_cold(ad, z) / Pn);
   }
   out.finish(acc, acc, M == CdfMode::kCdf);
 }
@@ -1297,7 +1350,7 @@ void poisson_cdf_impl(KernelCtx& ctx) {
   double P = 1.0;
   for (int64_t i = 0; i < N; ++i) {
     const double nd = n.at(i), ld = lam.at(i);
-    const double Pn = stan::math::gamma_q(nd + 1.0, ld);
+    const double Pn = gamma_q_cold(nd + 1.0, ld);
     P *= Pn;
     if (out.act[0]) {
       const double d = -std::exp(-ld) * stan::math::pow(ld, nd) /
@@ -1337,16 +1390,8 @@ void poisson_log_cdf_impl(KernelCtx& ctx) {
                                n_int, l_val, out.act[0], log_p, g)
                          : gamma_inc::try_poisson_lcdf_term(
                                n_int, l_val, out.act[0], log_p, g);
-    if (!ok) {
-      const double nd = static_cast<double>(n_int);
-      log_p = std::log(Comp ? stan::math::gamma_p(nd + 1.0, l_val)
-                            : stan::math::gamma_q(nd + 1.0, l_val));
-      if (out.act[0]) {
-        const double mag = std::exp(nd * std::log(l_val) - l_val -
-                                    stan::math::lgamma(nd + 1.0) - log_p);
-        g = Comp ? mag : -mag;
-      }
-    }
+    if (!ok)
+      poisson_log_cdf_cold_fallback(Comp, n_int, l_val, out.act[0], log_p, g);
     P += log_p;
     out.add(0, i, g);
   }
@@ -1397,8 +1442,8 @@ void scaled_inv_chi_square_impl(KernelCtx& ctx) {
     const double yi = 1.0 / yd, hn = 0.5 * nu.at(i), sd = s.at(i);
     const double hs2x = 0.5 * sd * sd * yi;
     const double z = 2.0 * hn * hs2x;
-    const double Pn = (M == CdfMode::kLccdf) ? stan::math::gamma_p(hn, z)
-                                             : stan::math::gamma_q(hn, z);
+    const double Pn =
+        (M == CdfMode::kLccdf) ? gamma_p_cold(hn, z) : gamma_q_cold(hn, z);
     if constexpr (M == CdfMode::kCdf)
       acc *= Pn;
     else
@@ -1409,12 +1454,7 @@ void scaled_inv_chi_square_impl(KernelCtx& ctx) {
     if (out.act[0]) out.add(0, i, sign * z * yi * gpd / Pn);
     if (out.act[1])
       out.add(1, i,
-              sign *
-                  (0.5 * stan::math::grad_reg_inc_gamma(
-                             hn, z, stan::math::tgamma(hn),
-                             stan::math::digamma(hn)) -
-                   hs2x * gpd) /
-                  Pn);
+              sign * (0.5 * grad_reg_inc_gamma_cold(hn, z) - hs2x * gpd) / Pn);
     if (out.act[2]) out.add(2, i, -sign * 2.0 * hn * sd * yi * gpd / Pn);
   }
   out.finish(acc, acc, M == CdfMode::kCdf);

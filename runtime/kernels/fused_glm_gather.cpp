@@ -1243,465 +1243,400 @@ struct FwdSums {
   }
 };
 
-void fused_glm_fwd(KernelCtx& ctx) {
-  const Site s = site_of(ctx);
-  const int64_t N = s.N, K = s.K;
-  const Scratch sc = scratch_of(ctx.scratch, s.L, N, K);
-  *sc.valid = 0.0;
-  if (N == 0 || early_checks(s)) {
-    ctx.out.data[0] = 0.0;
-    return;
-  }
-  const bool record = !values_only(ctx);
-  const bool propto = s.mode.propto;
-  const bool beta_sums = record && s.active(s.bits.beta);
-  const bool aux_partial = record && s.active(s.bits.aux);
-  ScratchMark scratch(ctx_scratch(ctx));
-  // The sums, in Stan Math's order (see Redux4).
-  // Chunk c's column sums are col_pool[c * ncols, (c + 1) * ncols); chunk 0's
-  // end up holding the whole.
-  const int64_t ncols = beta_sums && K >= 2 ? K : 0;
-  Inner8 col1;
-  double S = 0.0, dsum_v = 0.0;
-  // Family constants.
-  double inv_sigma = 0.0, log_phi = 0.0;
-  bool inc_phi = false, inc_xab = false;
-  if (s.family == GlmFamily::NormalId && !s.aux_vec) inv_sigma = 1.0 / s.aux[0];
-  // neg_binomial_2_log_glm adds three sums of its own besides sum(d):
-  // sum((y + phi) * lse) in redux order (two plain arrays), and sum(y *
-  // theta) and sum(lgamma(y + phi)) row by row (expressions without packet
-  // access), as is the scalar phi's partial. Seq keeps that order.
-  Seq nb_yt, nb_lg, nb_ap, nb_phi;
+// Shared immutable context for fused_glm_fwd helpers.
+struct FwdCtx {
+  const Site& s;
+  const Scratch& sc;
+  int64_t N = 0;
+  int64_t K = 0;
+  int64_t ncols = 0;
+  int64_t sum_cols = 0;
+  bool record = false;
+  bool propto = false;
+  bool beta_sums = false;
+  bool aux_partial = false;
+  bool inc_phi = false;
+  bool inc_xab = false;
+  bool keep_d = true;
+  bool part[2] = {false, false};
+  double inv_sigma = 0.0;
+  double log_phi = 0.0;
   double dg_phi = 0.0;
-  // lgamma(y + phi) and digamma(y + phi) per distinct outcome, with a
-  // scalar phi (FusedGlmOutcomeData).
   double* lg_memo = nullptr;
   double* dg_memo = nullptr;
   const int32_t* rank = nullptr;
-  if (s.family == GlmFamily::NegBinomial2Log) {
-    if (!s.aux_vec) log_phi = std::log(s.aux[0]);
-    inc_phi = !propto || s.active(s.bits.aux);
-    inc_xab = !propto || s.active(s.bits.x) || s.active(s.bits.alpha) ||
-              s.active(s.bits.beta);
-    if (!s.aux_vec) {
-      const double phi = s.aux[0];
-      if (aux_partial) dg_phi = stan::math::digamma(phi);
-      const std::vector<int>& D = s.outcome->distinct;
-      if (!D.empty() && (inc_phi || aux_partial)) {
-        rank = s.outcome->rank.data();
-        if (inc_phi) lg_memo = scratch.alloc<double>(D.size());
-        if (aux_partial) dg_memo = scratch.alloc<double>(D.size());
-        for (size_t j = 0; j < D.size(); ++j) {
-          const double yp = D[j] + phi;
-          if (inc_phi) lg_memo[j] = stan::math::lgamma(yp);
-          if (aux_partial) dg_memo[j] = stan::math::digamma(yp);
-        }
+  BlockSumsFn sums_fn = nullptr;
+};
+
+void init_negbin_state(FwdCtx& fc, ScratchMark& scratch, Seq& nb_phi) {
+  const Site& s = fc.s;
+  if (!s.aux_vec) fc.log_phi = std::log(s.aux[0]);
+  fc.inc_phi = !fc.propto || s.active(s.bits.aux);
+  fc.inc_xab = !fc.propto || s.active(s.bits.x) || s.active(s.bits.alpha) ||
+               s.active(s.bits.beta);
+  // lgamma(y + phi) and digamma(y + phi) per distinct outcome, with a
+  // scalar phi (FusedGlmOutcomeData).
+  if (!s.aux_vec) {
+    const double phi = s.aux[0];
+    if (fc.aux_partial) fc.dg_phi = stan::math::digamma(phi);
+    const std::vector<int>& D = s.outcome->distinct;
+    if (!D.empty() && (fc.inc_phi || fc.aux_partial)) {
+      fc.rank = s.outcome->rank.data();
+      if (fc.inc_phi) fc.lg_memo = scratch.alloc<double>(D.size());
+      if (fc.aux_partial) fc.dg_memo = scratch.alloc<double>(D.size());
+      for (size_t j = 0; j < D.size(); ++j) {
+        const double yp = D[j] + phi;
+        if (fc.inc_phi) fc.lg_memo[j] = stan::math::lgamma(yp);
+        if (fc.aux_partial) fc.dg_memo[j] = stan::math::digamma(yp);
       }
-    }
-    // A vector phi's sum(multiply_log(phi, phi) - lgamma(phi)) continues
-    // from the log factorials, row by row.
-    if (s.aux_vec && inc_phi && !propto) {
-      nb_phi.v = -s.outcome->lgamma_y_sum;
-      nb_phi.any = true;
     }
   }
-  bool theta_bad = false;
+  // A vector phi's sum(multiply_log(phi, phi) - lgamma(phi)) continues
+  // from the log factorials, row by row.
+  if (s.aux_vec && fc.inc_phi && !fc.propto) {
+    nb_phi.v = -s.outcome->lgamma_y_sum;
+    nb_phi.any = true;
+  }
+}
 
-  // The other families' sums, after their elements (block_sums): lp, d and
-  // up to four columns of X^T d in one pass, the rest of the columns after.
-  const int64_t sum_cols = beta_sums && K >= 2 ? std::min<int64_t>(K, 4) : 0;
-  const BlockSumsFn sums_fn = block_sums_for(sum_cols);
-  // Rows [r0, r1) into the sums A. Its locals shadow the caller's sums, so
-  // that they stay in registers; all scratch buffers are allocated on the
-  // calling thread's arena before row_for and never touched concurrently.
-  const double* lg_memo_p = lg_memo;
-  const double* dg_memo_p = dg_memo;
-  bool part[2] = {false, false};
-  // Whether the backward reads d row by row. When it does not, a block
-  // keeps its d in L1; the blocks with the last eight rows still store
-  // theirs, which the sums' tails read.
-  bool keep_d = true;
-  const auto rows = [&](int64_t r0, int64_t r1,
-                        FwdSums& A) __attribute__((always_inline)) {
-    // The caller's constants as locals of this call: read through the
-    // closure, a double could alias the rows' stores and be loaded again
-    // on every row.
-    const bool record_in = record, propto_in = propto, beta_sums_in = beta_sums,
-               aux_partial_in = aux_partial, inc_phi_in = inc_phi,
-               inc_xab_in = inc_xab, keep_d_in = keep_d;
-    const double inv_sigma_in = inv_sigma, log_phi_in = log_phi,
-                 dg_phi_in = dg_phi;
-    const int32_t* rank_in = rank;
-    const int64_t N_in = N, K_in = K, sum_cols_in = sum_cols;
-    const BlockSumsFn sums_fn_in = sums_fn;
-    const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
-               aux_partial = aux_partial_in, inc_phi = inc_phi_in,
-               inc_xab = inc_xab_in, keep_d = keep_d_in;
-    const double inv_sigma = inv_sigma_in, log_phi = log_phi_in,
-                 dg_phi = dg_phi_in;
-    const int32_t* rank = rank_in;
-    const int64_t N = N_in, K = K_in, sum_cols = sum_cols_in;
-    const BlockSumsFn sums_fn = sums_fn_in;
-    (void)record;
-    (void)propto;
-    (void)K;
-    (void)inc_xab;
-    Redux4 total = A.total, dsum = A.dsum;
-    Inner8 col1 = A.col1;
-    Seq nb_yt = A.nb_yt, nb_lg = A.nb_lg, nb_ap = A.nb_ap, nb_phi = A.nb_phi;
-    bool theta_bad = false;
-    Pair2* const cols = A.cols;
-    const double* lg_memo = lg_memo_p;
-    const double* dg_memo = dg_memo_p;
-    alignas(64) double eta[kBlock];
-    alignas(64) double al[kBlock];
-    alignas(64) double lp[kBlock];
-    alignas(64) double sign[kBlock];
-    alignas(64) double d_block[kBlock];
-    for (int64_t b = r0; b < r1; b += kBlock) {
-      const int64_t m = std::min(kBlock, r1 - b);
-      const bool write_out = keep_d || b + m > N - 8;
-      double* d = write_out ? sc.d + b : d_block;
-      bool summed = false;
 #ifdef STANLI_FGLM_NEON
-      if (s.family == GlmFamily::BernoulliLogit && s.n_gathers == 0 &&
-          !s.has_a && !part[0] && !part[1] &&
-          (K == 1 || (K <= 8 && !((N & 1) && b + m == N)))) {
-        const int* y = s.y_int + b;
-        const double* base_b = s.base + (s.base_vec ? b : 0);
-        const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
-        bool fused_ok = false;
-        if (K == 1) {
-          fused_ok =
-              beta_sums
-                  ? bernoulli_block_k1_fused<true>(
-                        y, s.X + b, s.beta[0], base_b, s.base_vec, write_out,
-                        lp, d, m, inner8_end, total, dsum, col1)
-                  : bernoulli_block_k1_fused<false>(
-                        y, s.X + b, s.beta[0], base_b, s.base_vec, write_out,
-                        lp, d, m, inner8_end, total, dsum, col1);
-        } else {
-          const double* x[8];
-          for (int64_t c = 0; c < K; ++c) x[c] = s.X + c * N + b;
-          auto run_k = [&](auto col_tag) {
-            constexpr int C = decltype(col_tag)::value;
-            return beta_sums ? bernoulli_block_fused<C, true>(
-                                   y, x, s.beta, base_b, s.base_vec, write_out,
-                                   lp, d, m, total, dsum, cols)
-                             : bernoulli_block_fused<C, false>(
-                                   y, x, s.beta, base_b, s.base_vec, write_out,
-                                   lp, d, m, total, dsum, cols);
-          };
-          switch (K) {
-            case 2:
-              fused_ok = run_k(std::integral_constant<int, 2>{});
-              break;
-            case 3:
-              fused_ok = run_k(std::integral_constant<int, 3>{});
-              break;
-            case 4:
-              fused_ok = run_k(std::integral_constant<int, 4>{});
-              break;
-            case 5:
-              fused_ok = run_k(std::integral_constant<int, 5>{});
-              break;
-            case 6:
-              fused_ok = run_k(std::integral_constant<int, 6>{});
-              break;
-            case 7:
-              fused_ok = run_k(std::integral_constant<int, 7>{});
-              break;
-            default:
-              fused_ok = run_k(std::integral_constant<int, 8>{});
-              break;
-          }
-        }
-        if (fused_ok) {
-          if (b + m == N)
-            for (int64_t i = 0; i < m - m / 4 * 4; ++i)
-              A.tail[i] = lp[m / 4 * 4 + i];
-          continue;
-        }
-      }
+[[gnu::always_inline]] inline bool try_bernoulli_fused_block(
+    const Site& s, int64_t N, int64_t K, bool beta_sums, int64_t b, int64_t m,
+    bool write_out, double* lp, double* d, Redux4& total, Redux4& dsum,
+    Inner8& col1, Pair2* cols, FwdSums& A) {
+  const int* y = s.y_int + b;
+  const double* base_b = s.base + (s.base_vec ? b : 0);
+  const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
+  bool fused_ok = false;
+  if (K == 1) {
+    fused_ok = beta_sums
+                   ? bernoulli_block_k1_fused<true>(
+                         y, s.X + b, s.beta[0], base_b, s.base_vec, write_out,
+                         lp, d, m, inner8_end, total, dsum, col1)
+                   : bernoulli_block_k1_fused<false>(
+                         y, s.X + b, s.beta[0], base_b, s.base_vec, write_out,
+                         lp, d, m, inner8_end, total, dsum, col1);
+  } else {
+    const double* x[8];
+    for (int64_t c = 0; c < K; ++c) x[c] = s.X + c * N + b;
+    auto run_k = [&](auto col_tag) {
+      constexpr int C = decltype(col_tag)::value;
+      return beta_sums
+                 ? bernoulli_block_fused<C, true>(y, x, s.beta, base_b,
+                                                  s.base_vec, write_out, lp, d,
+                                                  m, total, dsum, cols)
+                 : bernoulli_block_fused<C, false>(y, x, s.beta, base_b,
+                                                   s.base_vec, write_out, lp, d,
+                                                   m, total, dsum, cols);
+    };
+    switch (K) {
+      case 2:
+        fused_ok = run_k(std::integral_constant<int, 2>{});
+        break;
+      case 3:
+        fused_ok = run_k(std::integral_constant<int, 3>{});
+        break;
+      case 4:
+        fused_ok = run_k(std::integral_constant<int, 4>{});
+        break;
+      case 5:
+        fused_ok = run_k(std::integral_constant<int, 5>{});
+        break;
+      case 6:
+        fused_ok = run_k(std::integral_constant<int, 6>{});
+        break;
+      case 7:
+        fused_ok = run_k(std::integral_constant<int, 7>{});
+        break;
+      default:
+        fused_ok = run_k(std::integral_constant<int, 8>{});
+        break;
+    }
+  }
+  if (fused_ok && b + m == N)
+    for (int64_t i = 0; i < m - m / 4 * 4; ++i) A.tail[i] = lp[m / 4 * 4 + i];
+  return fused_ok;
+}
 #endif
-      block_eta(s, b, m, eta);
-      block_alpha(s, b, m, al);
-      switch (s.family) {
-        case GlmFamily::BernoulliLogit: {
-          const int* y = s.y_int + b;
-          const bool eta_a_first = (s.L.flags & kFusedGlmEtaPlusAFirst) != 0;
-          int64_t i = 0;
-#ifdef STANLI_FGLM_NEON
-          {
-            const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
-            const float64x2_t av = vdupq_n_f64(s.a);
-            for (; i + 2 <= m; i += 2) {
-              const float64x2_t sg = vsubq_f64(
-                  vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))),
-                  one);
-              vst1q_f64(sign + i, sg);
-              float64x2_t ev = vld1q_f64(eta + i);
-              if (eta_a_first) ev = vaddq_f64(ev, av);
-              vst1q_f64(eta + i,
-                        vmulq_f64(sg, vaddq_f64(ev, vld1q_f64(al + i))));
-            }
-          }
-#endif
-          for (; i < m; ++i) {
-            sign[i] = 2.0 * y[i] - 1.0;
-            const double ev = eta_a_first ? eta[i] + s.a : eta[i];
-            eta[i] = sign[i] * (ev + al[i]);
-          }
-          {
-            static_assert(sizeof(Pair2) == 2 * sizeof(double),
-                          "Pair2 must be contiguous for JIT dispatch");
-            int did_sums = 0;
-            bool jit_ok = false;
-            const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 8) : 0;
-            if (beta_sums && K == 1) {
-              jit_ok = jit_fused::bernoulli_logit_block_k1(
-                  eta, sign, lp, d, m, s.X + b, std::min(m, N / 8 * 8 - b), 1,
-                  total.a, dsum.a, &col1.p[0][0], &did_sums);
-            } else {
-              const double* x_j[8] = {nullptr, nullptr, nullptr, nullptr,
-                                      nullptr, nullptr, nullptr, nullptr};
-              for (int64_t c = 0; c < bern_cols_j; ++c)
-                x_j[c] = s.X + c * N + b;
-              jit_ok = jit_fused::bernoulli_logit_block(
-                  eta, sign, lp, d, m, x_j, bern_cols_j, 1, total.a, dsum.a,
-                  cols ? cols[0].a : nullptr, &did_sums);
-            }
-            if (jit_ok) {
-              if (did_sums) {
-                summed = true;
-                if (beta_sums && K > bern_cols_j && K >= 2)
-                  pair_columns_block(s.X, N, bern_cols_j, K - bern_cols_j, d, b,
-                                     m, cols);
-                break;
-              }
-              for (int64_t i = 0; i < m; ++i)
-                if (!(std::fabs(eta[i]) <= fglm::kCutoff))
-                  fglm::stan_element(eta[i], sign[i], lp[i], d[i]);
-              break;
-            }
-          }
 
-          {
+[[gnu::always_inline]] inline bool eval_bernoulli_block(
+    const Site& s, int64_t N, int64_t K, bool beta_sums, int64_t b, int64_t m,
+    double* eta, const double* al, double* sign, double* lp, double* d,
+    Redux4& total, Redux4& dsum, Inner8& col1, Pair2* cols) {
+  const int* y = s.y_int + b;
+  const bool eta_a_first = (s.L.flags & kFusedGlmEtaPlusAFirst) != 0;
+  int64_t i = 0;
+#ifdef STANLI_FGLM_NEON
+  {
+    const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
+    const float64x2_t av = vdupq_n_f64(s.a);
+    for (; i + 2 <= m; i += 2) {
+      const float64x2_t sg = vsubq_f64(
+          vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
+      vst1q_f64(sign + i, sg);
+      float64x2_t ev = vld1q_f64(eta + i);
+      if (eta_a_first) ev = vaddq_f64(ev, av);
+      vst1q_f64(eta + i, vmulq_f64(sg, vaddq_f64(ev, vld1q_f64(al + i))));
+    }
+  }
+#endif
+  for (; i < m; ++i) {
+    sign[i] = 2.0 * y[i] - 1.0;
+    const double ev = eta_a_first ? eta[i] + s.a : eta[i];
+    eta[i] = sign[i] * (ev + al[i]);
+  }
+  static_assert(sizeof(Pair2) == 2 * sizeof(double),
+                "Pair2 must be contiguous for JIT dispatch");
+  int did_sums = 0;
+  bool jit_ok = false;
+  const int64_t bern_cols_j = beta_sums ? std::min<int64_t>(K, 8) : 0;
+  if (beta_sums && K == 1) {
+    jit_ok = jit_fused::bernoulli_logit_block_k1(
+        eta, sign, lp, d, m, s.X + b, std::min(m, N / 8 * 8 - b), 1, total.a,
+        dsum.a, &col1.p[0][0], &did_sums);
+  } else {
+    const double* x_j[8] = {nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, nullptr, nullptr};
+    for (int64_t c = 0; c < bern_cols_j; ++c) x_j[c] = s.X + c * N + b;
+    jit_ok = jit_fused::bernoulli_logit_block(
+        eta, sign, lp, d, m, x_j, bern_cols_j, 1, total.a, dsum.a,
+        cols ? cols[0].a : nullptr, &did_sums);
+  }
+  if (jit_ok) {
+    if (did_sums) {
+      if (beta_sums && K > bern_cols_j && K >= 2)
+        pair_columns_block(s.X, N, bern_cols_j, K - bern_cols_j, d, b, m, cols);
+      return true;
+    }
+    for (int64_t j = 0; j < m; ++j)
+      if (!(std::fabs(eta[j]) <= fglm::kCutoff))
+        fglm::stan_element(eta[j], sign[j], lp[j], d[j]);
+    return false;
+  }
 #ifdef STANLI_FGLM_TABLES
-            fglm::elements<true>(eta, sign, lp, d, m);
+  fglm::elements<true>(eta, sign, lp, d, m);
 #else
-            fglm::elements<false>(eta, sign, lp, d, m);
+  fglm::elements<false>(eta, sign, lp, d, m);
 #endif
-          }
-          for (int64_t i = 0; i < m; ++i)
-            if (!(std::fabs(eta[i]) <= fglm::kCutoff))
-              fglm::stan_element(eta[i], sign[i], lp[i], d[i]);
-          break;
-        }
-        case GlmFamily::PoissonLog: {
-          const int* y = s.y_int + b;
+  for (int64_t j = 0; j < m; ++j)
+    if (!(std::fabs(eta[j]) <= fglm::kCutoff))
+      fglm::stan_element(eta[j], sign[j], lp[j], d[j]);
+  return false;
+}
+
+[[gnu::always_inline]] inline void eval_poisson_block(const Site& s, int64_t b,
+                                                      int64_t m,
+                                                      const double* eta,
+                                                      const double* al,
+                                                      double* lp, double* d) {
+  const int* y = s.y_int + b;
 #if !defined(STANLI_FGLM_NEON)
-          if (jit_fused::poisson_log_block(eta, al, y, lp, d, m)) break;
+  if (jit_fused::poisson_log_block(eta, al, y, lp, d, m)) return;
 #endif
-          int64_t i0 = 0;
+  int64_t i0 = 0;
 #if defined(STANLI_FGLM_NEON)
-          for (; i0 + 2 <= m; i0 += 2) {
-            const float64x2_t theta =
-                vaddq_f64(vld1q_f64(eta + i0), vld1q_f64(al + i0));
-            bool outside;
-            float64x2_t e = fglm::exp_tab_neon(theta, &outside);
-            if (outside) {
-              double ev[2];
-              for (int l = 0; l < 2; ++l)
-                ev[l] = fglm::exp_tab(eta[i0 + l] + al[i0 + l]);
-              e = vld1q_f64(ev);
-            }
-            const float64x2_t yd = vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i0)));
-            vst1q_f64(lp + i0, vsubq_f64(vmulq_f64(yd, theta), e));
-            vst1q_f64(d + i0, vsubq_f64(yd, e));
-          }
+  for (; i0 + 2 <= m; i0 += 2) {
+    const float64x2_t theta =
+        vaddq_f64(vld1q_f64(eta + i0), vld1q_f64(al + i0));
+    bool outside;
+    float64x2_t e = fglm::exp_tab_neon(theta, &outside);
+    if (outside) {
+      double ev[2];
+      for (int l = 0; l < 2; ++l)
+        ev[l] = fglm::exp_tab(eta[i0 + l] + al[i0 + l]);
+      e = vld1q_f64(ev);
+    }
+    const float64x2_t yd = vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i0)));
+    vst1q_f64(lp + i0, vsubq_f64(vmulq_f64(yd, theta), e));
+    vst1q_f64(d + i0, vsubq_f64(yd, e));
+  }
 #endif
-          for (int64_t i = i0; i < m; ++i) {
-            const double theta = eta[i] + al[i];
-            const double e = fast_exp(theta);
-            const double yd = static_cast<double>(y[i]);
-            lp[i] = yd * theta - e;
-            d[i] = yd - e;
-          }
-          break;
-        }
-        case GlmFamily::NormalId: {
-          const double* y = s.y_real + b;
-          if (!s.aux_vec) {
-            if (!jit_fused::normal_id_block(y, eta, al, inv_sigma, lp, d, m)) {
-              for (int64_t i = 0; i < m; ++i) {
-                const double ys = ((y[i] - eta[i]) - al[i]) * inv_sigma;
-                lp[i] = ys * ys;
-                d[i] = inv_sigma * ys;
-              }
-            }
-          } else {
-            const double* sg = s.aux + b;
-            double* auxp = sc.auxp + b;
-            for (int64_t i = 0; i < m; ++i) {
-              const double is = 1.0 / sg[i];
-              const double ys = ((y[i] - eta[i]) - al[i]) * is;
-              lp[i] = ys * ys;
-              d[i] = is * ys;
-              if (aux_partial) auxp[i] = (ys * ys - 1.0) * is;
-            }
-          }
-          break;
-        }
-        case GlmFamily::NegBinomial2Log: {
-          const int* y = s.y_int + b;
-          double* theta = eta;
-          for (int64_t i = 0; i < m; ++i) {
-            theta[i] = eta[i] + al[i];
-            theta_bad |= !std::isfinite(theta[i]);
-          }
-          // exp(theta) as Stan Math forms it: Eigen's vectorized exp of a
-          // plain array. Blocks start at even rows and the arrays are
-          // aligned, so the packets are the same.
-          alignas(64) double te[kBlock];
-          if (record)
-            Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(te, m) =
-                Eigen::Map<const Eigen::ArrayXd, Eigen::Aligned16>(theta, m)
-                    .exp();
-          // A vector phi's log, the same way (Stan Math's log of an array).
-          alignas(64) double lphv[kBlock];
-          if (s.aux_vec)
-            Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lphv, m) =
-                Eigen::Map<const Eigen::ArrayXd>(s.aux + b, m).log();
-          for (int64_t i = 0; i < m; ++i) {
-            const double phi = s.aux_vec ? s.aux[b + i] : s.aux[0];
-            const double lph = s.aux_vec ? lphv[i] : log_phi;
-            const double th = theta[i];
-            const double lse = th > lph ? th + stan::math::log1p_exp(lph - th)
-                                        : lph + stan::math::log1p_exp(th - lph);
-            const int yi = y[i];
-            const double yd = static_cast<double>(yi);
-            const double yp = yi + phi;
-            lp[i] = yp * lse;
-            if (inc_xab) nb_yt.add(yi * th);
-            if (inc_phi) {
-              if (s.aux_vec)
-                nb_phi.add(stan::math::multiply_log(phi, phi) -
-                           stan::math::lgamma(phi));
-              nb_lg.add(rank ? lg_memo[(size_t)rank[b + i]]
-                             : stan::math::lgamma(yp));
-            }
-            if (!record) continue;
-            const double e = te[i];
-            d[i] = yd - e * yp / (e + phi);
-            if (aux_partial) {
-              const double dg_yp =
-                  rank ? dg_memo[(size_t)rank[b + i]] : stan::math::digamma(yp);
-              if (s.aux_vec) {
-                sc.auxp[b + i] = 1 - yp / (e + phi) + lph - lse + dg_yp -
-                                 stan::math::digamma(phi);
-              } else {
-                nb_ap.add(-yp / (e + phi) + lph - lse + dg_yp - dg_phi);
-              }
-            }
-          }
-          break;
-        }
-      }
-      // The sums of the block's full groups; the last block also finishes
-      // them with its tail rows.
-      const int64_t mq = m / 4 * 4;
-      if (!summed) {
-        const double* x[4];
-        for (int64_t c = 0; c < sum_cols; ++c) x[c] = s.X + c * N + b;
-        sums_fn(lp, d, x, m, total, dsum, cols);
-        if (beta_sums && K == 1) col1.add(s.X + b, d, b, m, N);
-        if (beta_sums && K > sum_cols && K >= 2)
-          pair_columns_block(s.X, N, sum_cols, K - sum_cols, d, b, m, cols);
-      }
-      if (part[0] || part[1]) {
-        const double* dz = d;
-        for (int k = 0; k < 2; ++k) {
-          if (!part[k]) continue;
-          const int* J = (k ? s.L.J2 : s.L.J1) + b;
-          const double* Z = k ? s.Z2 : s.Z1;
-          const bool z_vec = k ? s.z2_vec : s.z1_vec;
-          A.add_groups(k, J, dz, Z ? Z + (z_vec ? b : 0) : nullptr,
-                       z_vec ? 1 : 0, m);
-        }
-      }
-      if (b + m == N)
-        for (int64_t i = 0; i < m - mq; ++i) A.tail[i] = lp[mq + i];
-    }
-    for (int k = 0; k < 2; ++k)
-      if (part[k]) A.close_run(k);
-    A.total = total;
-    A.dsum = dsum;
-    A.col1 = col1;
-    A.nb_yt = nb_yt;
-    A.nb_lg = nb_lg;
-    A.nb_ap = nb_ap;
-    A.nb_phi = nb_phi;
-    A.theta_bad = theta_bad;
-  };
-  const RowPlan plan = plan_of(s);
-  // Serial bits: one chunk runs the loop exactly as before the partition,
-  // with its sums on the stack.
-  const int64_t P = plan.chunks;
-  Pair2* col_pool = nullptr;
-  if (ncols > 0) {
-    const auto n_col_pairs = static_cast<size_t>(P * ncols);
-    col_pool = scratch.alloc<Pair2>(n_col_pairs);
-    std::fill_n(col_pool, n_col_pairs, Pair2());
+  for (int64_t i = i0; i < m; ++i) {
+    const double theta = eta[i] + al[i];
+    const double e = fast_exp(theta);
+    const double yd = static_cast<double>(y[i]);
+    lp[i] = yd * theta - e;
+    d[i] = yd - e;
   }
-  // `one` holds the sums of the whole call; with more than one chunk, the
-  // chunks' sums are combined into it. Its address is never taken, so
-  // with one chunk the compiler keeps it in registers.
-  FwdSums one;
-  one.cols = col_pool;
-  one.nb_phi = nb_phi;
-  FwdSums* all = nullptr;
-  if (P > 1) {
-    all = scratch.alloc<FwdSums>(static_cast<size_t>(P));
-    for (int64_t c = 0; c < P; ++c) {
-      all[c] = FwdSums();
-      all[c].cols = col_pool + c * ncols;
+}
+
+[[gnu::always_inline]] inline void eval_normal_block(
+    const Site& s, const Scratch& sc, double inv_sigma, bool aux_partial,
+    int64_t b, int64_t m, const double* eta, const double* al, double* lp,
+    double* d) {
+  const double* y = s.y_real + b;
+  if (!s.aux_vec) {
+    if (!jit_fused::normal_id_block(y, eta, al, inv_sigma, lp, d, m)) {
+      for (int64_t i = 0; i < m; ++i) {
+        const double ys = ((y[i] - eta[i]) - al[i]) * inv_sigma;
+        lp[i] = ys * ys;
+        d[i] = inv_sigma * ys;
+      }
     }
-    all[0].nb_phi = nb_phi;
+    return;
   }
-  if (P > 1 && record && s.active(s.bits.alpha)) {
-    for (int k = 0; k < s.n_gathers && k < 2; ++k) {
-      const bool sorted =
-          (s.L.flags & (k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1)) != 0;
-      // Per-group sums pay only when a group has rows enough: each group
-      // costs a binary search and a compensated addition.
-      const int64_t G = k ? s.G2 : s.G1;
-      if (!sorted || N < kGroupRowsMin * G) continue;
-      part[k] = true;
-      GroupEntry* entry_buf = scratch.alloc<GroupEntry>(static_cast<size_t>(N));
-      for (int64_t c = 0; c < P; ++c)
-        all[c].entries[k] = entry_buf + plan.begin(c);
+  const double* sg = s.aux + b;
+  double* auxp = sc.auxp + b;
+  for (int64_t i = 0; i < m; ++i) {
+    const double is = 1.0 / sg[i];
+    const double ys = ((y[i] - eta[i]) - al[i]) * is;
+    lp[i] = ys * ys;
+    d[i] = is * ys;
+    if (aux_partial) auxp[i] = (ys * ys - 1.0) * is;
+  }
+}
+
+[[gnu::always_inline]] inline void eval_negbin_block(
+    const Site& s, const Scratch& sc, bool record, bool aux_partial,
+    bool inc_phi, bool inc_xab, double log_phi, double dg_phi,
+    const double* lg_memo, const double* dg_memo, const int32_t* rank,
+    int64_t b, int64_t m, double* eta, const double* al, double* lp, double* d,
+    Seq& nb_yt, Seq& nb_lg, Seq& nb_ap, Seq& nb_phi, bool& theta_bad) {
+  const int* y = s.y_int + b;
+  double* theta = eta;
+  for (int64_t i = 0; i < m; ++i) {
+    theta[i] = eta[i] + al[i];
+    theta_bad |= !std::isfinite(theta[i]);
+  }
+  // exp(theta) as Stan Math forms it: Eigen's vectorized exp of a
+  // plain array. Blocks start at even rows and the arrays are
+  // aligned, so the packets are the same.
+  alignas(64) double te[kBlock];
+  if (record)
+    Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(te, m) =
+        Eigen::Map<const Eigen::ArrayXd, Eigen::Aligned16>(theta, m).exp();
+  // A vector phi's log, the same way (Stan Math's log of an array).
+  alignas(64) double lphv[kBlock];
+  if (s.aux_vec)
+    Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lphv, m) =
+        Eigen::Map<const Eigen::ArrayXd>(s.aux + b, m).log();
+  for (int64_t i = 0; i < m; ++i) {
+    const double phi = s.aux_vec ? s.aux[b + i] : s.aux[0];
+    const double lph = s.aux_vec ? lphv[i] : log_phi;
+    const double th = theta[i];
+    const double lse = th > lph ? th + stan::math::log1p_exp(lph - th)
+                                : lph + stan::math::log1p_exp(th - lph);
+    const int yi = y[i];
+    const double yd = static_cast<double>(yi);
+    const double yp = yi + phi;
+    lp[i] = yp * lse;
+    if (inc_xab) nb_yt.add(yi * th);
+    if (inc_phi) {
+      if (s.aux_vec)
+        nb_phi.add(stan::math::multiply_log(phi, phi) -
+                   stan::math::lgamma(phi));
+      nb_lg.add(rank ? lg_memo[(size_t)rank[b + i]] : stan::math::lgamma(yp));
+    }
+    if (!record) continue;
+    const double e = te[i];
+    d[i] = yd - e * yp / (e + phi);
+    if (aux_partial) {
+      const double dg_yp =
+          rank ? dg_memo[(size_t)rank[b + i]] : stan::math::digamma(yp);
+      if (s.aux_vec) {
+        sc.auxp[b + i] =
+            1 - yp / (e + phi) + lph - lse + dg_yp - stan::math::digamma(phi);
+      } else {
+        nb_ap.add(-yp / (e + phi) + lph - lse + dg_yp - dg_phi);
+      }
     }
   }
-  if (record) {
-    const bool alpha = s.active(s.bits.alpha);
-    const int f = s.L.flags;
-    keep_d = s.active(s.bits.x) || s.active(s.bits.y) ||
-             (alpha && s.base_vec && !(f & kFusedGlmBaseData)) ||
-             (alpha && s.n_gathers >= 1 &&
-              ((s.Z1 && !(f & kFusedGlmZ1Data)) || !part[0])) ||
-             (alpha && s.n_gathers >= 2 &&
-              ((s.Z2 && !(f & kFusedGlmZ2Data)) || !part[1]));
-  } else {
-    keep_d = false;
+}
+
+[[gnu::always_inline]] inline void fwd_rows(const FwdCtx& fc, int64_t r0,
+                                            int64_t r1, FwdSums& A) {
+  // Copy scalar constants into locals so they stay in registers and cannot
+  // alias row stores.
+  const Site& s = fc.s;
+  const Scratch& sc = fc.sc;
+  const bool record = fc.record, beta_sums = fc.beta_sums,
+             aux_partial = fc.aux_partial, inc_phi = fc.inc_phi,
+             inc_xab = fc.inc_xab, keep_d = fc.keep_d;
+  const bool part0 = fc.part[0], part1 = fc.part[1];
+  const double inv_sigma = fc.inv_sigma, log_phi = fc.log_phi,
+               dg_phi = fc.dg_phi;
+  const int32_t* rank = fc.rank;
+  const int64_t N = fc.N, K = fc.K, sum_cols = fc.sum_cols;
+  const BlockSumsFn sums_fn = fc.sums_fn;
+  const double* lg_memo = fc.lg_memo;
+  const double* dg_memo = fc.dg_memo;
+  Redux4 total = A.total, dsum = A.dsum;
+  Inner8 col1 = A.col1;
+  Seq nb_yt = A.nb_yt, nb_lg = A.nb_lg, nb_ap = A.nb_ap, nb_phi = A.nb_phi;
+  bool theta_bad = false;
+  Pair2* const cols = A.cols;
+  alignas(64) double eta[kBlock];
+  alignas(64) double al[kBlock];
+  alignas(64) double lp[kBlock];
+  alignas(64) double sign[kBlock];
+  alignas(64) double d_block[kBlock];
+  for (int64_t b = r0; b < r1; b += kBlock) {
+    const int64_t m = std::min(kBlock, r1 - b);
+    const bool write_out = keep_d || b + m > N - 8;
+    double* d = write_out ? sc.d + b : d_block;
+    bool summed = false;
+#ifdef STANLI_FGLM_NEON
+    if (s.family == GlmFamily::BernoulliLogit && s.n_gathers == 0 && !s.has_a &&
+        !part0 && !part1 && (K == 1 || (K <= 8 && !((N & 1) && b + m == N)))) {
+      if (try_bernoulli_fused_block(s, N, K, beta_sums, b, m, write_out, lp, d,
+                                    total, dsum, col1, cols, A))
+        continue;
+    }
+#endif
+    block_eta(s, b, m, eta);
+    block_alpha(s, b, m, al);
+    switch (s.family) {
+      case GlmFamily::BernoulliLogit:
+        summed = eval_bernoulli_block(s, N, K, beta_sums, b, m, eta, al, sign,
+                                      lp, d, total, dsum, col1, cols);
+        break;
+      case GlmFamily::PoissonLog:
+        eval_poisson_block(s, b, m, eta, al, lp, d);
+        break;
+      case GlmFamily::NormalId:
+        eval_normal_block(s, sc, inv_sigma, aux_partial, b, m, eta, al, lp, d);
+        break;
+      case GlmFamily::NegBinomial2Log:
+        eval_negbin_block(s, sc, record, aux_partial, inc_phi, inc_xab, log_phi,
+                          dg_phi, lg_memo, dg_memo, rank, b, m, eta, al, lp, d,
+                          nb_yt, nb_lg, nb_ap, nb_phi, theta_bad);
+        break;
+    }
+    const int64_t mq = m / 4 * 4;
+    if (!summed) {
+      const double* x[4];
+      for (int64_t c = 0; c < sum_cols; ++c) x[c] = s.X + c * N + b;
+      sums_fn(lp, d, x, m, total, dsum, cols);
+      if (beta_sums && K == 1) col1.add(s.X + b, d, b, m, N);
+      if (beta_sums && K > sum_cols && K >= 2)
+        pair_columns_block(s.X, N, sum_cols, K - sum_cols, d, b, m, cols);
+    }
+    if (part0 || part1) {
+      for (int k = 0; k < 2; ++k) {
+        if (!(k ? part1 : part0)) continue;
+        const int* J = (k ? s.L.J2 : s.L.J1) + b;
+        const double* Z = k ? s.Z2 : s.Z1;
+        const bool z_vec = k ? s.z2_vec : s.z1_vec;
+        A.add_groups(k, J, d, Z ? Z + (z_vec ? b : 0) : nullptr, z_vec ? 1 : 0,
+                     m);
+      }
+    }
+    if (b + m == N)
+      for (int64_t i = 0; i < m - mq; ++i) A.tail[i] = lp[mq + i];
   }
-  if (P == 1) {
-    rows(0, N, one);
-  } else {
-    auto chunk = [&](int64_t c) { rows(plan.begin(c), plan.end(c), all[c]); };
-    row_for(ctx, plan, chunk);
-  }
-  // Chunk sums, lane by lane in chunk order, then finished as one.
+  if (part0) A.close_run(0);
+  if (part1) A.close_run(1);
+  A.total = total;
+  A.dsum = dsum;
+  A.col1 = col1;
+  A.nb_yt = nb_yt;
+  A.nb_lg = nb_lg;
+  A.nb_ap = nb_ap;
+  A.nb_phi = nb_phi;
+  A.theta_bad = theta_bad;
+}
+
+void reduce_chunk_sums(int64_t P, int64_t ncols, FwdSums* all, FwdSums& one) {
   for (int64_t c = 1; c < P; ++c) {
     FwdSums& A = all[0];
     const FwdSums& o = all[c];
@@ -1723,22 +1658,15 @@ void fused_glm_fwd(KernelCtx& ctx) {
     one = all[0];
     std::copy(all[P - 1].tail, all[P - 1].tail + 4, one.tail);
   }
-  const FwdSums& A = one;
-  S = A.total.finish(N, A.tail);
-  dsum_v = A.dsum.finish(N, sc.d + N / 4 * 4);
-  col1 = A.col1;
-  nb_yt = A.nb_yt;
-  nb_lg = A.nb_lg;
-  nb_ap = A.nb_ap;
-  nb_phi = A.nb_phi;
-  theta_bad = A.theta_bad;
-  // Per sorted gather, sum(d * Z) per group: the chunks' groups in chunk
-  // order, each a compensated sum.
+}
+
+double finish_sorted_group_sums(const FwdCtx& fc, int64_t P, const FwdSums* all,
+                                ScratchMark& scratch) {
   double part_valid = 0.0;
   for (int k = 0; k < 2; ++k) {
-    if (!part[k]) continue;
-    const int64_t G = k ? s.G2 : s.G1;
-    double* out = k ? sc.part2 : sc.part1;
+    if (!fc.part[k]) continue;
+    const int64_t G = k ? fc.s.G2 : fc.s.G1;
+    double* out = k ? fc.sc.part2 : fc.sc.part1;
     double* err = scratch.alloc_zero<double>(static_cast<size_t>(G));
     std::fill(out, out + G, 0.0);
     for (int64_t c = 0; c < P; ++c) {
@@ -1753,6 +1681,14 @@ void fused_glm_fwd(KernelCtx& ctx) {
       if (std::isfinite(out[j])) out[j] += err[j];
     part_valid += k ? 4.0 : 2.0;
   }
+  return part_valid;
+}
+
+double finalize_fwd_logp(const FwdCtx& fc, double S, double dsum_v,
+                         bool theta_bad, const Seq& nb_yt, const Seq& nb_lg,
+                         const Seq& nb_ap, const Seq& nb_phi) {
+  const Site& s = fc.s;
+  const int64_t N = fc.N;
   double logp = 0.0;
   bool fallback = false;
   switch (s.family) {
@@ -1762,13 +1698,13 @@ void fused_glm_fwd(KernelCtx& ctx) {
       break;
     case GlmFamily::PoissonLog:
       fallback = !std::isfinite(dsum_v);
-      if (!propto) logp -= s.outcome->lgamma_y_sum;
+      if (!fc.propto) logp -= s.outcome->lgamma_y_sum;
       logp += S;
       break;
     case GlmFamily::NormalId: {
       fallback = !std::isfinite(S);
-      if (!propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * N;
-      if (!propto || s.active(s.bits.aux)) {
+      if (!fc.propto) logp += stan::math::NEG_LOG_SQRT_TWO_PI * N;
+      if (!fc.propto || s.active(s.bits.aux)) {
         if (!s.aux_vec) {
           logp -= N * std::log(s.aux[0]);
         } else {
@@ -1778,15 +1714,15 @@ void fused_glm_fwd(KernelCtx& ctx) {
         }
       }
       logp -= 0.5 * S;
-      if (aux_partial && !s.aux_vec) sc.auxp[0] = (S - N) * inv_sigma;
+      if (fc.aux_partial && !s.aux_vec) fc.sc.auxp[0] = (S - N) * fc.inv_sigma;
       break;
     }
     case GlmFamily::NegBinomial2Log:
       // Stan Math's order: the log factorials, the phi terms, then the
       // three sums.
       fallback = theta_bad;
-      if (!propto) logp -= s.outcome->lgamma_y_sum;
-      if (inc_phi) {
+      if (!fc.propto) logp -= s.outcome->lgamma_y_sum;
+      if (fc.inc_phi) {
         if (s.aux_vec)
           logp = nb_phi.v;
         else
@@ -1794,22 +1730,116 @@ void fused_glm_fwd(KernelCtx& ctx) {
                        stan::math::lgamma(s.aux[0]));
       }
       logp -= S;
-      if (inc_xab) logp += nb_yt.v;
-      if (inc_phi) logp += nb_lg.v;
-      if (aux_partial && !s.aux_vec) sc.auxp[0] = N + nb_ap.v;
+      if (fc.inc_xab) logp += nb_yt.v;
+      if (fc.inc_phi) logp += nb_lg.v;
+      if (fc.aux_partial && !s.aux_vec) fc.sc.auxp[0] = N + nb_ap.v;
       break;
   }
-  if (fallback) logp = stan_reference(s);
-  if (record) {
+  return fallback ? stan_reference(s) : logp;
+}
+
+void fused_glm_fwd(KernelCtx& ctx) {
+  const Site s = site_of(ctx);
+  const int64_t N = s.N, K = s.K;
+  const Scratch sc = scratch_of(ctx.scratch, s.L, N, K);
+  *sc.valid = 0.0;
+  if (N == 0 || early_checks(s)) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+  FwdCtx fc{s, sc};
+  fc.N = N;
+  fc.K = K;
+  fc.record = !values_only(ctx);
+  fc.propto = s.mode.propto;
+  fc.beta_sums = fc.record && s.active(s.bits.beta);
+  fc.aux_partial = fc.record && s.active(s.bits.aux);
+  ScratchMark scratch(ctx_scratch(ctx));
+  // The sums, in Stan Math's order (see Redux4).
+  // Chunk c's column sums are col_pool[c * ncols, (c + 1) * ncols); chunk 0's
+  // end up holding the whole.
+  fc.ncols = fc.beta_sums && K >= 2 ? K : 0;
+  if (s.family == GlmFamily::NormalId && !s.aux_vec)
+    fc.inv_sigma = 1.0 / s.aux[0];
+  Seq nb_phi;
+  if (s.family == GlmFamily::NegBinomial2Log)
+    init_negbin_state(fc, scratch, nb_phi);
+  // The other families' sums, after their elements (block_sums): lp, d and
+  // up to four columns of X^T d in one pass, the rest of the columns after.
+  fc.sum_cols = fc.beta_sums && K >= 2 ? std::min<int64_t>(K, 4) : 0;
+  fc.sums_fn = block_sums_for(fc.sum_cols);
+
+  const RowPlan plan = plan_of(s);
+  const int64_t P = plan.chunks;
+  Pair2* col_pool = nullptr;
+  if (fc.ncols > 0) {
+    const auto n_col_pairs = static_cast<size_t>(P * fc.ncols);
+    col_pool = scratch.alloc<Pair2>(n_col_pairs);
+    std::fill_n(col_pool, n_col_pairs, Pair2());
+  }
+  // `one` holds the sums of the whole call; with more than one chunk, the
+  // chunks' sums are combined into it. Its address is never taken, so
+  // with one chunk the compiler keeps it in registers.
+  FwdSums one;
+  one.cols = col_pool;
+  one.nb_phi = nb_phi;
+  FwdSums* all = nullptr;
+  if (P > 1) {
+    all = scratch.alloc<FwdSums>(static_cast<size_t>(P));
+    for (int64_t c = 0; c < P; ++c) {
+      all[c] = FwdSums();
+      all[c].cols = col_pool + c * fc.ncols;
+    }
+    all[0].nb_phi = nb_phi;
+  }
+  if (P > 1 && fc.record && s.active(s.bits.alpha)) {
+    for (int k = 0; k < s.n_gathers && k < 2; ++k) {
+      const bool sorted =
+          (s.L.flags & (k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1)) != 0;
+      const int64_t G = k ? s.G2 : s.G1;
+      if (!sorted || N < kGroupRowsMin * G) continue;
+      fc.part[k] = true;
+      GroupEntry* entry_buf = scratch.alloc<GroupEntry>(static_cast<size_t>(N));
+      for (int64_t c = 0; c < P; ++c)
+        all[c].entries[k] = entry_buf + plan.begin(c);
+    }
+  }
+  if (fc.record) {
+    const bool alpha = s.active(s.bits.alpha);
+    const int f = s.L.flags;
+    fc.keep_d = s.active(s.bits.x) || s.active(s.bits.y) ||
+                (alpha && s.base_vec && !(f & kFusedGlmBaseData)) ||
+                (alpha && s.n_gathers >= 1 &&
+                 ((s.Z1 && !(f & kFusedGlmZ1Data)) || !fc.part[0])) ||
+                (alpha && s.n_gathers >= 2 &&
+                 ((s.Z2 && !(f & kFusedGlmZ2Data)) || !fc.part[1]));
+  } else {
+    fc.keep_d = false;
+  }
+  if (P == 1) {
+    fwd_rows(fc, 0, N, one);
+  } else {
+    auto chunk = [&](int64_t c) {
+      fwd_rows(fc, plan.begin(c), plan.end(c), all[c]);
+    };
+    row_for(ctx, plan, chunk);
+  }
+  reduce_chunk_sums(P, fc.ncols, all, one);
+  const double S = one.total.finish(N, one.tail);
+  const double dsum_v = one.dsum.finish(N, sc.d + N / 4 * 4);
+  const double part_valid = finish_sorted_group_sums(fc, P, all, scratch);
+  const double logp = finalize_fwd_logp(fc, S, dsum_v, one.theta_bad, one.nb_yt,
+                                        one.nb_lg, one.nb_ap, one.nb_phi);
+  if (fc.record) {
     for (int64_t k = 0; k < K; ++k) {
       double v = 0.0;
-      if (beta_sums)
-        v = K == 1 ? col1.finish(N, s.X, sc.d)
+      if (fc.beta_sums)
+        v = K == 1 ? one.col1.finish(N, s.X, sc.d)
                    : col_pool[k].finish(N, s.X + k * N, sc.d);
       sc.xtd[k] = v;
     }
     *sc.dsum = dsum_v;
-    *sc.valid = 1.0 + part_valid + (keep_d ? 8.0 : 0.0);
+    *sc.valid = 1.0 + part_valid + (fc.keep_d ? 8.0 : 0.0);
   }
   ctx.out.data[0] = logp;
 }

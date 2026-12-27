@@ -29,7 +29,7 @@ using block_math::two_sum;
 
 // High/low log(y) (~90+ bits) for finite normal y > 0 via bit-exact reduction
 // y = m * 2^k with m in [sqrt(2)/2, sqrt(2)) and atanh series in s=(m-1)/(m+1).
-STANLI_BLOCK_ALWAYS_INLINE Dd dd_log_normal(double y) noexcept {
+inline Dd dd_log_normal(double y) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
@@ -72,7 +72,7 @@ STANLI_BLOCK_ALWAYS_INLINE Dd dd_log_normal(double y) noexcept {
 // High/low log(1 + u) - u for |u| <= 0.25 without cancellation near u = 0:
 // with s = u / (2 + u), log(1+u) - u = -u^2 / (2+u) + 2 s^3 sum_{k>=1}
 // s^{2k-2} / (2k+1).
-STANLI_BLOCK_ALWAYS_INLINE Dd log1pm_small_dd(Dd u) noexcept {
+inline Dd log1pm_small_dd(Dd u) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
@@ -128,8 +128,8 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_dd_normal(double e_hi,
 // Returns false when the fast path cannot guarantee full precision (e.g.
 // extreme subnormal underflow or |E| out of normal range).
 template <bool NeedLogPrefix = true>
-STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix_impl(
-    double a, double x, double& prefix, double& log_prefix) noexcept {
+inline bool try_gamma_prefix_impl(double a, double x, double& prefix,
+                                  double& log_prefix) noexcept {
   constexpr double kInvSqrtTwoPi = 0.39894228040143267793994605993438;
   constexpr double kHalfLogTwoPi = 0.91893853320467274178032973640562;
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
@@ -208,8 +208,8 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix(double a, double x,
 //   S(a, x) = (1/a) * sum_{n=0}^{inf} x^n / ((a+1)...(a+n))
 // so that P(a, x) = prefix(a, x) * S(a, x).
 // Returns false if max_iter is exceeded or non-finite.
-STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
-    double a, double x, double& sum_out, int max_iter = 500) noexcept {
+inline bool try_lower_gamma_series(double a, double x, double& sum_out,
+                                   int max_iter = 500) noexcept {
   double term = 1.0 / a;
   double sum = term;
   double comp = 0.0;
@@ -257,8 +257,8 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
 // so that Q(a, x) = prefix(a, x) * C(a, x).
 // Uses modified Lentz's algorithm. Returns false if max_iter is exceeded or
 // non-finite.
-STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf(
-    double a, double x, double& cf_out, int max_iter = 500) noexcept {
+inline bool try_upper_gamma_cf(double a, double x, double& cf_out,
+                               int max_iter = 500) noexcept {
   constexpr double kTiny = 1e-30;
   constexpr double kEps = 2.2204460492503131e-16;
   const double b0 = x + 1.0 - a;
@@ -289,7 +289,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf(
 // in one pass using forward-mode dual numbers.
 // Returns false if any denominator hits the tiny clamp, max_iter is exceeded,
 // or any result is non-finite.
-STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf_with_grad(
+STANLI_BLOCK_NOINLINE inline bool try_upper_gamma_cf_with_grad(
     double a, double x, double& cf_out, double& dlog_cf_da,
     int max_iter = 500) noexcept {
   constexpr double kTiny = 1e-24;
@@ -341,7 +341,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf_with_grad(
 // power series in a SINGLE loop (no exp/log1p per term!).
 // Returns false outside the fast accurate regime so the caller falls back to
 // Stan Math / Boost.
-STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_series_with_grad(
+STANLI_BLOCK_NOINLINE inline bool try_gamma_p_series_with_grad(
     double a, double x, double prefix, double log_x, double& p_out,
     double& dp_da_out, int max_iter = 500) noexcept {
   double t = prefix / a;
@@ -469,9 +469,10 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_q(double a, double x,
 // GammaPRule. Computes log_P via log1p(-Q) when Q <= 0.5 (including small-a
 // where x < a + 1 yet P is near 1) to avoid cancellation. Returns false if
 // the fast path cannot handle (a, x) accurately.
-STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
-    double a, double x, bool need_grad_a, double& p_out, double& dp_da_out,
-    double& prefix_out, double* log_p_out = nullptr) noexcept {
+inline bool try_gamma_p_with_grad_a(double a, double x, bool need_grad_a,
+                                    double& p_out, double& dp_da_out,
+                                    double& prefix_out,
+                                    double* log_p_out = nullptr) noexcept {
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
     return false;
   }
@@ -569,9 +570,9 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
 
 // Combined pure-double (log_Q, d/da log_Q, hazard_factor = f/Q) for
 // gamma_lccdf. Returns false when falling back to Stan Math is safer.
-STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
-    double a, double x, bool need_grad_a, double& log_q_out,
-    double& dlog_q_da_out, double& q_inv_prefix_out) noexcept {
+inline bool try_log_gamma_q_with_grad(double a, double x, bool need_grad_a,
+                                      double& log_q_out, double& dlog_q_da_out,
+                                      double& q_inv_prefix_out) noexcept {
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
     return false;
   }
@@ -792,9 +793,9 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
 
 // Combined pure-double (log_P(n+1, lam), d/dlam log_P(n+1, lam)) for
 // poisson_lccdf with integer n >= 0 and finite lam > 0.
-STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lccdf_term(
-    int n, double lam, bool need_grad, double& log_p_out,
-    double& dlam_out) noexcept {
+inline bool try_poisson_lccdf_term(int n, double lam, bool need_grad,
+                                   double& log_p_out,
+                                   double& dlam_out) noexcept {
   if (n < 0 || !(lam > 0.0 && std::isfinite(lam))) return false;
   if (n == 0) {
     // P(1, lam) = 1 - exp(-lam) = -expm1(-lam).
