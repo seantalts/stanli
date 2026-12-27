@@ -456,6 +456,8 @@ enum class Fn7 {
   return hi + std::log1p(std::exp(d));
 }
 
+// Mirrors immutable deps/math wiener5_lpdf.hpp's wiener5_log_sum_exp to skip
+// negligible exp+log1p terms via wiener_lse_exact while matching bit-for-bit.
 template <bool Density>
 [[gnu::noinline]] inline std::pair<double, int> wiener5_log_sum_exp_fast(
     double y, double a, double w, double n_terms_small_t,
@@ -910,9 +912,7 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
       if (sw_value == 0) {
         f = smi::estimate_with_err_check<5, 0, GradientCalc::OFF,
                                          GradientCalc::ON>(
-            [](auto&&... args) {
-              return smi::wiener5_density<GradientCalc::ON>(args...);
-            },
+            [](auto&&... args) { return wiener5_density_fast<true>(args...); },
             log_error_derivative + std::log(st0_value), y_value - t0_st0,
             a_value, v_value, w_value, sv_value, log_error_absolute - LOG_TWO);
       } else {
@@ -981,9 +981,7 @@ inline double wiener5_lpdf_lane(const double* arg, double precision,
   const double LOG_FOUR = std::log(4.0);
   const double l_density =
       smi::estimate_with_err_check<5, 0, GradientCalc::OFF, GradientCalc::OFF>(
-          [](auto&&... args) {
-            return smi::wiener5_density<GradientCalc::OFF>(args...);
-          },
+          [](auto&&... args) { return wiener5_density_fast<false>(args...); },
           log_error_density - LOG_TWO, y_value - t0_value, a_value, v_value,
           w_value, sv_value, log_error_absolute);
   if (!grad) return l_density;
@@ -997,16 +995,14 @@ inline double wiener5_lpdf_lane(const double* arg, double precision,
         log_error_absolute);
   };
   if (is_active(kY) || is_active(kT0)) {
-    const double deriv_y = partial([](auto&&... args) {
-      return smi::wiener5_grad_t<GradientCalc::OFF>(args...);
-    });
+    const double deriv_y = partial(
+        [](auto&&... args) { return wiener5_grad_t_fast<false>(args...); });
     if (is_active(kY)) grad[kY] = deriv_y;
     if (is_active(kT0)) grad[kT0] = -deriv_y;
   }
   if (is_active(kA))
-    grad[kA] = partial([](auto&&... args) {
-      return smi::wiener5_grad_a<GradientCalc::OFF>(args...);
-    });
+    grad[kA] = partial(
+        [](auto&&... args) { return wiener5_grad_a_fast<false>(args...); });
   if (is_active(kW))
     grad[kW] = partial([](auto&&... args) {
       return smi::wiener5_grad_w<GradientCalc::OFF>(args...);
@@ -1048,14 +1044,11 @@ double wiener4_cdf_lane(const double* arg, double precision, unsigned active,
     const double cdf = std::exp(log_cdf);
     const double new_est_err = log_cdf + log_error_derivative - LOG_FOUR;
     if (is_active(kY) || is_active(kT0)) {
-      const double deriv_y =
-          smi::estimate_with_err_check<5, 0, GradientCalc::OFF,
-                                       GradientCalc::ON>(
-              [](auto&&... args) {
-                return smi::wiener5_density<GradientCalc::ON>(args...);
-              },
-              new_est_err, y_value - t0_value, a_value, v_value, w_value, 0,
-              log_error_absolute);
+      const double deriv_y = smi::estimate_with_err_check<
+          5, 0, GradientCalc::OFF, GradientCalc::ON>(
+          [](auto&&... args) { return wiener5_density_fast<true>(args...); },
+          new_est_err, y_value - t0_value, a_value, v_value, w_value, 0,
+          log_error_absolute);
       if (is_active(kY)) grad[kY] = deriv_y / cdf;
       if (is_active(kT0)) grad[kT0] = -deriv_y / cdf;
     }
@@ -1097,9 +1090,7 @@ double wiener4_cdf_lane(const double* arg, double precision, unsigned active,
     const double new_est_err = log_ccdf + log_error_derivative - LOG_FOUR;
     if (is_active(kY) || is_active(kT0)) {
       const double deriv_y = smi::estimate_with_err_check<5, 0>(
-          [](auto&&... args) {
-            return smi::wiener5_density<GradientCalc::ON>(args...);
-          },
+          [](auto&&... args) { return wiener5_density_fast<true>(args...); },
           new_est_err, y_value - t0_value, a_value, v_value, w_value, 0.0,
           log_error_absolute);
       if (is_active(kY)) grad[kY] = -deriv_y / ccdf;
