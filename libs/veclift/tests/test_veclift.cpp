@@ -119,17 +119,20 @@ void check(const std::string& what, const std::function<void(Builder&)>& body,
 }
 
 // AArch64-only >1 MB code tests: emit_x64 has no far-branch retry, so on
-// non-AArch64 hosts cross-compile once for AArch64 with verification instead
-// of compiling 300k+ instructions 16x; on AArch64 run natively at opt=0 so
-// the >1 MB body is not folded away and exercises the automatic retry.
+// non-AArch64 hosts keep interpreter/optimizer verification plus one
+// representative native run per host-runnable ABI (x64-sse2) and one verified
+// AAPCS64 cross-compile checking >1 MiB automatic far-branch retry; on
+// AArch64 run natively at opt=0 (automatic retry) and opt=3 (explicit
+// far_branches=true + regalloc stress).
 void check_a64_far(const std::string& what,
                    const std::function<void(Builder&)>& body,
                    Type ret = Type::Void) {
 #if defined(__aarch64__)
-  check(what, body, ret, 2, {0});
+  check(what, body, ret, 2, {0, 3});
 #else
   ++g_cases;
   const Sig sig{ret, {Type::I64, Type::I64}};
+  const Buffers buf = make_buffers();
   Function fn;
   build_fn(fn, [&](Builder& b, bool) { body(b); }, sig, 2, false);
   std::string err;
@@ -137,6 +140,82 @@ void check_a64_far(const std::string& what,
     std::printf("%s: verify failed: %s\n", what.c_str(), err.c_str());
     ++g_fail;
     return;
+  }
+  std::vector<uint64_t> in = buf.in, ref_out = buf.out;
+  uint64_t args[2] = {(uint64_t)(uintptr_t)in.data(),
+                      (uint64_t)(uintptr_t)ref_out.data()};
+  uint64_t ref = 0;
+  if (!interp(fn, 2, args, &ref, &err, helper_thunks())) {
+    std::printf("%s: interp failed: %s\n", what.c_str(), err.c_str());
+    ++g_fail;
+    return;
+  }
+  {
+    Function f2 = fn;
+    optimize(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: optimized IR verify failed: %s\n", what.c_str(),
+                  err.c_str());
+      ++g_fail;
+      return;
+    }
+    close_loops(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: close_loops IR verify failed: %s\n", what.c_str(),
+                  err.c_str());
+      ++g_fail;
+      return;
+    }
+    std::vector<uint64_t> in3 = buf.in, out3 = buf.out;
+    uint64_t args3[2] = {(uint64_t)(uintptr_t)in3.data(),
+                         (uint64_t)(uintptr_t)out3.data()};
+    uint64_t r3 = 0;
+    if (!interp(f2, 2, args3, &r3, &err, helper_thunks()) ||
+        (ret != Type::Void && canon(r3) != canon(ref)) || out3 != ref_out) {
+      std::printf("%s: optimizer/close_loops changed interp result\n",
+                  what.c_str());
+      ++g_fail;
+      return;
+    }
+  }
+  // One representative native run per runnable ABI at opt=0 (preserves >1 MB).
+  {
+    ExecBatch batch;
+    bool seen_sysv = false, seen_win = false;
+    for (const Target& t : runnable_targets(2)) {
+      if (t.abi == Abi::SysV && seen_sysv) continue;
+      if (t.abi == Abi::Win64 && seen_win) continue;
+      if (t.abi == Abi::SysV) seen_sysv = true;
+      if (t.abi == Abi::Win64) seen_win = true;
+      CompileOptions co;
+      co.optimize = false;
+      co.verify_each = true;
+      Code code;
+      if (!compile(fn, t, code, &err, co)) {
+        std::printf("%s [%s]: compile failed: %s\n", what.c_str(), t.name(),
+                    err.c_str());
+        ++g_fail;
+        continue;
+      }
+      ExecBatch::Entry e;
+      e.sig = sig;
+      e.args = {0, 0};
+      e.in_orig = buf.in;
+      e.init_out = buf.out;
+      e.ref_out = ref_out;
+      e.out_is_f64 = buf.out_is_f64;
+      e.ref = ref;
+      e.salt = 0;
+      e.group_id = 0;
+      e.what = what;
+      e.target_name = t.name();
+      e.opt = 0;
+      e.runs = &g_runs;
+      e.names = &g_targets;
+      batch.add(std::move(code), std::move(e));
+    }
+    batch.flush();
+    if (batch.total_bad) ++g_fail;
   }
   const Target t = Target::a64_neon(Abi::AAPCS64);
   CompileOptions co;
@@ -2734,7 +2813,7 @@ void test_large_frames() {
     st(b, k, 1);
     st(b, w, 2);
     b.ret();
-  }, Type::Void, 2, {0, 1});
+  }, Type::Void, 2, {0, 2});
 }
 
 // Whether A64 instruction w writes general register x29 (the frame
@@ -2824,7 +2903,7 @@ void test_a64_far_slots_keep_fp() {
     b.ret();
   };
   const std::string what = "a64 far slots keep x29";
-  check_ms(what, body, Type::Void, 2, {0, 1});
+  check_ms(what, body, Type::Void, 2, {0, 2});
   for (Abi abi : {Abi::Apple64, Abi::AAPCS64}) {
     const Target t = Target::a64_neon(abi);
     Function fn;

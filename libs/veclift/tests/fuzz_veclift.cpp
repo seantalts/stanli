@@ -66,7 +66,10 @@ int main(int argc, char** argv) {
         seed);
     ++programs[lanes];
     if (bad) immediate_fails.insert(seed);
-    if (immediate_fails.size() + batch.failed_groups.size() >= 10) break;
+    size_t distinct_fails = immediate_fails.size();
+    for (uint64_t g : batch.failed_groups)
+      if (!immediate_fails.count(g)) ++distinct_fails;
+    if (distinct_fails >= 10) break;
   }
   batch.flush();
   std::set<uint64_t> all_fails = immediate_fails;
