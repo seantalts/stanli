@@ -207,6 +207,8 @@ void structured_fwd(KernelCtx& ctx) {
   if constexpr (K == CallableTransformKind::CholeskyFactorCorr)
     ctx.scratch[0] = 1.0;
   for (int64_t b = 0; b < nb; ++b) {
+    const double* y_ptr = ctx.in[0].data + b * inner_raw;
+    double* out_ptr = ctx.out.data + b * inner_con;
     if constexpr (structured::kMatrixRaw<K, IsMatrix>) {
       const int64_t raw_rows =
           ctx.idata[2] -
@@ -214,37 +216,92 @@ void structured_fwd(KernelCtx& ctx) {
       const int64_t raw_cols =
           ctx.idata[3] -
           (K == CallableTransformKind::StochasticRow || IsMatrix);
-      const Eigen::Map<const Eigen::MatrixXd> y(ctx.in[0].data + b * inner_raw,
-                                                raw_rows, raw_cols);
-      const auto x = apply_structured<K, IsMatrix>(y, lp, ctx);
-      for (int64_t i = 0; i < inner_con; ++i)
-        ctx.out.data[b * inner_con + i] = x.data()[i];
+      if constexpr (K == CallableTransformKind::StochasticColumn) {
+        ScratchMark scratch(ctx_scratch(ctx));
+        double* tmp = ((reinterpret_cast<uintptr_t>(out_ptr) & 15u) ||
+                       ((raw_rows + 1) & 1))
+                          ? scratch.arena()->alloc<double>(
+                                static_cast<size_t>(raw_rows + 1))
+                          : nullptr;
+        for (int64_t c = 0; c < raw_cols; ++c)
+          constraint_double::simplex_constrain_strided_into(
+              y_ptr + c * raw_rows, 1, raw_rows, lp,
+              out_ptr + c * (raw_rows + 1), 1, tmp);
+      } else if constexpr (K == CallableTransformKind::StochasticRow) {
+        ScratchMark scratch(ctx_scratch(ctx));
+        double* tmp =
+            scratch.arena()->alloc<double>(static_cast<size_t>(raw_cols + 1));
+        for (int64_t r = 0; r < raw_rows; ++r)
+          constraint_double::simplex_constrain_strided_into(
+              y_ptr + r, raw_rows, raw_cols, lp, out_ptr + r, raw_rows, tmp);
+      } else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
+        ScratchMark scratch(ctx_scratch(ctx));
+        double* beta =
+            (raw_rows > 0 && raw_cols > 0)
+                ? scratch.arena()->alloc<double>(static_cast<size_t>(raw_rows))
+                : nullptr;
+        constraint_double::sum_to_zero_mat_constrain_into(
+            y_ptr, raw_rows, raw_cols, ctx.idata[2], ctx.idata[3], out_ptr,
+            beta);
+      } else {
+        const Eigen::Map<const Eigen::MatrixXd> y(y_ptr, raw_rows, raw_cols);
+        const auto x = apply_structured<K, IsMatrix>(y, lp, ctx);
+        for (int64_t i = 0; i < inner_con; ++i) out_ptr[i] = x.data()[i];
+      }
     } else {
-      const Eigen::Map<const Eigen::VectorXd> y(ctx.in[0].data + b * inner_raw,
-                                                inner_raw);
       if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
+        const Eigen::Map<const Eigen::VectorXd> y(y_ptr, inner_raw);
         bool eligible = ctx.scratch[0] != 0.0;
         double* retained = ctx.scratch + 1 + b * (3 * inner_raw + ctx.idata[2]);
         cholesky_corr_rev_values(y, ctx.idata[2], lp, retained, eligible,
-                                 ctx.out.data + b * inner_con,
-                                 ctx_scratch(ctx));
+                                 out_ptr, ctx_scratch(ctx));
         ctx.scratch[0] = eligible ? 1.0 : 0.0;
-        continue;
-      }
-      if constexpr (K == CallableTransformKind::CovMatrix) {
-        cov_matrix_rev_values(y, ctx.idata[2], lp, ctx.out.data + b * inner_con,
-                              ctx_scratch(ctx));
-        continue;
-      }
-      const auto x = apply_structured<K>(y, lp, ctx);
-      for (int64_t i = 0; i < inner_con; ++i)
-        ctx.out.data[b * inner_con + i] = x.data()[i];
-      if constexpr (K == CallableTransformKind::Ordered) {
-        double* exp_x = ctx.scratch + b * inner_raw;
-        for (int64_t n = 1; n < inner_raw; ++n) exp_x[n - 1] = std::exp(y(n));
+      } else if constexpr (K == CallableTransformKind::CovMatrix) {
+        const Eigen::Map<const Eigen::VectorXd> y(y_ptr, inner_raw);
+        cov_matrix_rev_values(y, ctx.idata[2], lp, out_ptr, ctx_scratch(ctx));
+      } else if constexpr (K == CallableTransformKind::Simplex) {
+        ScratchMark scratch(ctx_scratch(ctx));
+        double* tmp = (reinterpret_cast<uintptr_t>(out_ptr) & 15u)
+                          ? scratch.arena()->alloc<double>(
+                                static_cast<size_t>(inner_raw + 1))
+                          : nullptr;
+        constraint_double::simplex_constrain_strided_into(y_ptr, 1, inner_raw,
+                                                          lp, out_ptr, 1, tmp);
+      } else if constexpr (K == CallableTransformKind::Ordered) {
+        double* exp_x =
+            values_only(ctx) ? nullptr : ctx.scratch + b * inner_raw;
+        constraint_double::ordered_constrain_into<false>(y_ptr, inner_raw, lp,
+                                                         out_ptr, exp_x);
       } else if constexpr (K == CallableTransformKind::PositiveOrdered) {
-        double* exp_x = ctx.scratch + b * inner_raw;
-        for (int64_t n = 0; n < inner_raw; ++n) exp_x[n] = std::exp(y(n));
+        double* exp_x =
+            values_only(ctx) ? nullptr : ctx.scratch + b * inner_raw;
+        constraint_double::ordered_constrain_into<true>(y_ptr, inner_raw, lp,
+                                                        out_ptr, exp_x);
+      } else if constexpr (K == CallableTransformKind::UnitVector) {
+        constraint_double::unit_vector_constrain_into(
+            y_ptr, inner_raw, lp, out_ptr,
+            values_only(ctx) || (ctx.variant & kUnitVectorChecksNorm));
+      } else if constexpr (K == CallableTransformKind::SumToZero) {
+        constraint_double::sum_to_zero_vec_constrain_into(y_ptr, inner_raw,
+                                                          out_ptr);
+      } else if constexpr (K == CallableTransformKind::CorrMatrix) {
+        const Eigen::Index k_dim = static_cast<Eigen::Index>(ctx.idata[2]);
+        const size_t work_n =
+            k_dim >= 2 ? static_cast<size_t>((k_dim * (k_dim - 1)) / 2 +
+                                             (k_dim - 1) + k_dim * k_dim)
+                       : 0;
+        ScratchMark scratch(ctx_scratch(ctx));
+        double* work =
+            work_n > 0 ? scratch.arena()->alloc<double>(work_n) : nullptr;
+        constraint_double::corr_matrix_constrain_into(y_ptr, inner_raw, k_dim,
+                                                      lp, out_ptr, work);
+      } else if constexpr (K == CallableTransformKind::CholeskyFactorCov) {
+        constraint_double::cholesky_factor_cov_constrain_into(
+            y_ptr, inner_raw, ctx.idata[2], ctx.idata[3], lp, out_ptr);
+      } else {
+        const Eigen::Map<const Eigen::VectorXd> y(y_ptr, inner_raw);
+        const auto x = apply_structured<K>(y, lp, ctx);
+        for (int64_t i = 0; i < inner_con; ++i) out_ptr[i] = x.data()[i];
       }
     }
   }
