@@ -22,7 +22,6 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -258,6 +257,69 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
       }
       case OpKind::Unary: {
         const UnaryOp u = (UnaryOp)op.sub;
+        if (op.n_in == 1 && !(op.flags & kEffect) &&
+            m.type(y).elem == Elem::F64 &&
+            (u == UnaryOp::Exp || u == UnaryOp::Log || u == UnaryOp::Log1m)) {
+          const OpId d = I.def(m.in(op, 0));
+          if (d.valid()) {
+            const Op inner = m.op(d);
+            if (!(inner.flags & kEffect) && inner.kind == OpKind::Unary &&
+                inner.n_in == 1) {
+              const UnaryOp iu = (UnaryOp)inner.sub;
+              const ValueId x = m.in(inner, 0);
+              if (m.type(x).elem == Elem::F64 &&
+                  same_shape(m.type(y), m.type(x))) {
+                if (u == UnaryOp::Exp && iu == UnaryOp::Table &&
+                    inner.aux == OP_LOG_INV_LOGIT) {
+                  // exp(log_inv_logit(x)) -> inv_logit(x)
+                  const_replace.push_back(
+                      {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
+                                  {x}, {y})});
+                  ++n;
+                  break;
+                }
+                if (u == UnaryOp::Log && iu == UnaryOp::InvLogit) {
+                  // log(inv_logit(x)) -> log_inv_logit(x)
+                  const_replace.push_back(
+                      {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                  {x}, {y}, OP_LOG_INV_LOGIT)});
+                  ++n;
+                  break;
+                }
+                if (u == UnaryOp::Log1m && iu == UnaryOp::InvLogit) {
+                  // log1m(inv_logit(x)) -> log1m_inv_logit(x)
+                  const_replace.push_back(
+                      {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                  {x}, {y}, OP_LOG1M_INV_LOGIT)});
+                  ++n;
+                  break;
+                }
+              }
+            } else if (u == UnaryOp::Log && !(inner.flags & kEffect) &&
+                       inner.kind == OpKind::Binary &&
+                       (BinaryOp)inner.sub == BinaryOp::Sub &&
+                       inner.n_in == 2 &&
+                       const_all(m, I, m.in(inner, 0), 1.0)) {
+              const OpId pd = I.def(m.in(inner, 1));
+              if (pd.valid()) {
+                const Op pop = m.op(pd);
+                if (!(pop.flags & kEffect) && pop.kind == OpKind::Unary &&
+                    (UnaryOp)pop.sub == UnaryOp::InvLogit && pop.n_in == 1) {
+                  const ValueId x = m.in(pop, 0);
+                  if (m.type(x).elem == Elem::F64 &&
+                      same_shape(m.type(y), m.type(x))) {
+                    // log(1 - inv_logit(x)) -> log1m_inv_logit(x)
+                    const_replace.push_back(
+                        {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Table,
+                                    {x}, {y}, OP_LOG1M_INV_LOGIT)});
+                    ++n;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+        }
         if (u != UnaryOp::Neg && u != UnaryOp::Not && u != UnaryOp::INeg) break;
         const OpId d = I.def(m.in(op, 0));
         if (!d.valid()) break;
@@ -583,11 +645,23 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
     }
   }
   if (!const_replace.empty() || !two_op_replace.empty()) {
-    std::unordered_map<uint32_t, OpId> by_op;
-    for (const auto& [old_op, new_op] : const_replace) by_op[old_op.v] = new_op;
-    std::unordered_map<uint32_t, std::pair<OpId, OpId>> by_two;
-    for (const auto& [old_op, op1, op2] : two_op_replace)
-      by_two[old_op.v] = {op1, op2};
+    const size_t n_ops = m.num_ops();
+    vector<OpId> by_op;
+    if (!const_replace.empty()) {
+      by_op.resize(n_ops);
+      for (const auto& [old_op, new_op] : const_replace) {
+        if (old_op.v >= by_op.size()) by_op.resize(old_op.v + 1);
+        by_op[old_op.v] = new_op;
+      }
+    }
+    vector<std::pair<OpId, OpId>> by_two;
+    if (!two_op_replace.empty()) {
+      by_two.resize(n_ops);
+      for (const auto& [old_op, op1, op2] : two_op_replace) {
+        if (old_op.v >= by_two.size()) by_two.resize(old_op.v + 1);
+        by_two[old_op.v] = {op1, op2};
+      }
+    }
     vector<RegionId> regions;
     walk_regions(m, m.functions[fn_idx].body,
                  [&](RegionId r) { regions.push_back(r); });
@@ -595,18 +669,17 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
       auto& ops = m.region(r).ops;
       if (by_two.empty()) {
         for (OpId& oi : ops) {
-          const auto it = by_op.find(oi.v);
-          if (it != by_op.end()) oi = it->second;
+          if (oi.v < by_op.size() && by_op[oi.v].valid()) oi = by_op[oi.v];
         }
       } else {
         vector<OpId> next;
-        next.reserve(ops.size() + by_two.size());
+        next.reserve(ops.size() + two_op_replace.size());
         for (OpId oi : ops) {
-          if (const auto it2 = by_two.find(oi.v); it2 != by_two.end()) {
-            next.push_back(it2->second.first);
-            next.push_back(it2->second.second);
-          } else if (const auto it = by_op.find(oi.v); it != by_op.end()) {
-            next.push_back(it->second);
+          if (oi.v < by_two.size() && by_two[oi.v].first.valid()) {
+            next.push_back(by_two[oi.v].first);
+            next.push_back(by_two[oi.v].second);
+          } else if (oi.v < by_op.size() && by_op[oi.v].valid()) {
+            next.push_back(by_op[oi.v]);
           } else {
             next.push_back(oi);
           }
@@ -625,7 +698,7 @@ namespace {
 // op that broadcasts a scalar, becomes a scalar constant there.
 int scalarize_uniform_constants(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   const FnInfo& I = C.info(false);
-  std::unordered_map<uint32_t, ValueId> scalar_of;
+  vector<ValueId> scalar_of(m.types.size());
   vector<std::pair<OpId, OpId>> inserts;  // (before op, const op)
   int n = 0;
   for (OpId oi : I.ops) {
@@ -699,25 +772,28 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx, AnalysisCache& C) {
         uniform = bj == b0;
       }
       if (!uniform) continue;
-      auto it = scalar_of.find(v.v);
       ValueId s;
-      if (it == scalar_of.end()) {
+      if (v.v >= scalar_of.size() || !scalar_of[v.v].valid()) {
         Type t = Type::scalar(m.type(v).elem);
         const double x = p[0];
         const auto made = new_const(m, t, &x);
         s = made.second;
-        scalar_of.emplace(v.v, s);
+        if (v.v >= scalar_of.size()) scalar_of.resize(v.v + 1);
+        scalar_of[v.v] = s;
         inserts.push_back({I.def(v), made.first});
       } else {
-        s = it->second;
+        s = scalar_of[v.v];
       }
       m.operands[op.first_in + (uint32_t)k] = s;
       ++n;
     }
   }
   if (!inserts.empty()) {
-    std::unordered_map<uint32_t, OpId> after;
-    for (const auto& [before_op, new_op] : inserts) after[before_op.v] = new_op;
+    vector<OpId> after(m.num_ops());
+    for (const auto& [before_op, new_op] : inserts) {
+      if (before_op.v >= after.size()) after.resize(before_op.v + 1);
+      after[before_op.v] = new_op;
+    }
     vector<RegionId> regions;
     walk_regions(m, m.functions[fn_idx].body,
                  [&](RegionId r) { regions.push_back(r); });
@@ -725,8 +801,8 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx, AnalysisCache& C) {
       vector<OpId> ops;
       for (OpId oi : m.region(r).ops) {
         ops.push_back(oi);
-        const auto it = after.find(oi.v);
-        if (it != after.end()) ops.push_back(it->second);
+        if (oi.v < after.size() && after[oi.v].valid())
+          ops.push_back(after[oi.v]);
       }
       m.region(r).ops = std::move(ops);
     }
@@ -1198,23 +1274,29 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
       // Some op throws on these values: run them one at a time, skipping
       // those that read a value that could not be computed.
       ev.run(sources);
-      std::unordered_set<uint32_t> failed;
+      vector<uint8_t> failed(m.types.size(), 0);
       for (OpId oi : candidates) {
         const Op op = m.op(oi);
         bool deps = true;
         if (!post_ad && is_control(op.kind)) {
           for (ValueId v : all_reads(m, op))
-            if (failed.count(v.v)) deps = false;
+            if (v.v < failed.size() && failed[v.v]) deps = false;
         } else {
-          for (int j = 0; j < op.n_in; ++j)
-            if (failed.count(m.in(op, j).v)) deps = false;
+          for (int j = 0; j < op.n_in; ++j) {
+            const uint32_t vid = m.in(op, j).v;
+            if (vid < failed.size() && failed[vid]) deps = false;
+          }
         }
         if (deps && ev.run({oi})) {
           ok[oi.v] = 1;
           ++n_ok;
           continue;
         }
-        for (int j = 0; j < op.n_out; ++j) failed.insert(m.out(op, j).v);
+        for (int j = 0; j < op.n_out; ++j) {
+          const uint32_t vid = m.out(op, j).v;
+          if (vid >= failed.size()) failed.resize(vid + 1, 0);
+          failed[vid] = 1;
+        }
       }
     }
     for (size_t c = 0; c < candidates.size(); ++c) {
@@ -1286,7 +1368,9 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     return (int)n_ok;
   }
 
-  std::unordered_map<uint32_t, vector<OpId>> replace;
+  const size_t n_ops_before = m.num_ops();
+  vector<uint8_t> has_replace(n_ops_before, 0);
+  vector<vector<OpId>> replace(n_ops_before);
   int folded = 0;
   for (size_t c = 0; c < candidates.size(); ++c) {
     const OpId oi = candidates[c];
@@ -1312,16 +1396,20 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     } else if (st) {
       ++st->ops_removed;
     }
+    if (oi.v >= has_replace.size()) {
+      has_replace.resize(oi.v + 1, 0);
+      replace.resize(oi.v + 1);
+    }
+    has_replace[oi.v] = 1;
     replace[oi.v] = std::move(consts);
   }
   for (RegionId r : regions) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
-      const auto it = replace.find(oi.v);
-      if (it == replace.end()) {
+      if (oi.v >= has_replace.size() || !has_replace[oi.v]) {
         ops.push_back(oi);
       } else {
-        ops.insert(ops.end(), it->second.begin(), it->second.end());
+        ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
       }
     }
     m.region(r).ops = std::move(ops);
@@ -1386,13 +1474,21 @@ class Licm {
   // Hoists what it can out of loop `li`; returns the hoisted ops in order.
   vector<OpId> hoist(OpId li) {
     const Op loop = m_.op(li);
-    std::unordered_set<uint32_t> inside;
+    for (uint32_t k : inside_keys_) inside_[k] = 0;
+    inside_keys_.clear();
+    auto mark_inside = [&](uint32_t v) {
+      if (v >= inside_.size()) inside_.resize(v + 1, 0);
+      if (!inside_[v]) {
+        inside_[v] = 1;
+        inside_keys_.push_back(v);
+      }
+    };
     for (int k = 0; k < loop.n_regions; ++k)
       walk_regions(m_, loop.region_id(k), [&](RegionId r) {
-        for (ValueId a : m_.region(r).args) inside.insert(a.v);
+        for (ValueId a : m_.region(r).args) mark_inside(a.v);
         for (OpId oi : m_.region(r).ops) {
           const Op x = m_.op(oi);
-          for (int j = 0; j < x.n_out; ++j) inside.insert(m_.out(x, j).v);
+          for (int j = 0; j < x.n_out; ++j) mark_inside(m_.out(x, j).v);
         }
       });
     // An active value leaves any For loop known to run at least once
@@ -1426,7 +1522,7 @@ class Licm {
         bool leaves = op.kind != OpKind::Yield;
         for (int j = 0; leaves && j < op.n_out; ++j)
           leaves = may_leave(m_.out(op, j));
-        if (leaves && can_hoist(li, oi, op, inside, barrier, reject_barrier)) {
+        if (leaves && can_hoist(li, oi, op, barrier, reject_barrier)) {
           if (!post_ad_) {
             for (int j = 0; j < op.n_out; ++j) {
               if (I_.act(m_.out(op, j))) {
@@ -1436,11 +1532,14 @@ class Licm {
             }
           }
           up.push_back(oi);
-          for (int j = 0; j < op.n_out; ++j) inside.erase(m_.out(op, j).v);
+          for (int j = 0; j < op.n_out; ++j) {
+            const uint32_t v = m_.out(op, j).v;
+            if (v < inside_.size()) inside_[v] = 0;
+          }
           ++hoisted_;
           continue;
         }
-        if (op.kind == OpKind::If) lift_consts(oi, inside, up);
+        if (op.kind == OpKind::If) lift_consts(oi, up);
         keep.push_back(oi);
         if (op_is_pinned(op) || is_control(op.kind) || op.kind == OpKind::Rng ||
             op.kind == OpKind::CheckIndex || stateful_kernel(m_, op))
@@ -1460,8 +1559,7 @@ class Licm {
   // time its op runs; in a branch inside a loop, that copy would repeat
   // on every trip. Loops nested in the branches have already lifted their
   // own Consts into the branch.
-  void lift_consts(OpId if_oi, std::unordered_set<uint32_t>& inside,
-                   vector<OpId>& up) {
+  void lift_consts(OpId if_oi, vector<OpId>& up) {
     const Op op = m_.op(if_oi);
     for (int k = 0; k < op.n_regions; ++k) {
       const RegionId r = op.region_id(k);
@@ -1470,11 +1568,14 @@ class Licm {
         const Op x = m_.op(oi);
         if (x.kind == OpKind::Const && !op_is_pinned(x)) {
           up.push_back(oi);
-          for (int j = 0; j < x.n_out; ++j) inside.erase(m_.out(x, j).v);
+          for (int j = 0; j < x.n_out; ++j) {
+            const uint32_t v = m_.out(x, j).v;
+            if (v < inside_.size()) inside_[v] = 0;
+          }
           ++hoisted_;
           continue;
         }
-        if (x.kind == OpKind::If) lift_consts(oi, inside, up);
+        if (x.kind == OpKind::If) lift_consts(oi, up);
         keep.push_back(oi);
       }
       m_.region(r).ops = std::move(keep);
@@ -1589,8 +1690,7 @@ class Licm {
     return false;
   }
 
-  bool can_hoist(OpId li, OpId oi, const Op& op,
-                 const std::unordered_set<uint32_t>& inside, bool barrier,
+  bool can_hoist(OpId li, OpId oi, const Op& op, bool barrier,
                  bool reject_barrier) const {
     bool throws = op_may_throw_at(li, op);
     bool is_reject_guard = false;
@@ -1635,7 +1735,7 @@ class Licm {
       if (static_read) return false;
     }
     for (ValueId v : all_reads(m_, op))
-      if (inside.count(v.v)) return false;
+      if (v.v < inside_.size() && inside_[v.v]) return false;
     return true;
   }
 
@@ -1645,6 +1745,8 @@ class Licm {
   uint32_t fn_;
   vector<uint8_t> aliased_;
   vector<uint8_t> cell_ref_;
+  vector<uint8_t> inside_;
+  vector<uint32_t> inside_keys_;
   int hoisted_ = 0;
 };
 }  // namespace
@@ -2061,9 +2163,12 @@ int elide_overwritten_stores(Module& m, uint32_t fn_idx, PassStats* st) {
 // element of its container becomes one Concat of the values that remain.
 int concat_full_extent_stores(Module& m, uint32_t fn_idx, PassStats* st) {
   const FnInfo I = analyze(m, fn_idx);
-  std::unordered_map<uint32_t, std::pair<OpId, OpId>>
+  vector<std::pair<OpId, OpId>>
       replace;  // tail op -> (concat op, reshape op or invalid)
+  bool any_replace = false;
   vector<uint8_t> in_chain(m.num_ops(), 0);
+  vector<uint8_t> seen(m.types.size(), 0);
+  vector<uint32_t> seen_keys;
   int n = 0;
   for (size_t p = I.ops.size(); p-- > 0;) {
     const OpId tail = I.ops[p];
@@ -2110,10 +2215,19 @@ int concat_full_extent_stores(Module& m, uint32_t fn_idx, PassStats* st) {
     }
     if (!ok || covered != size || chain.size() < 2) continue;
     {
-      std::unordered_set<uint32_t> seen;
+      for (uint32_t k : seen_keys) seen[k] = 0;
+      seen_keys.clear();
       bool distinct = true;
-      for (ValueId v : at)
-        if (I.act(v) && !seen.insert(v.v).second) distinct = false;
+      for (ValueId v : at) {
+        if (!I.act(v)) continue;
+        if (v.v >= seen.size()) seen.resize(v.v + 1, 0);
+        if (seen[v.v]) {
+          distinct = false;
+          break;
+        }
+        seen[v.v] = 1;
+        seen_keys.push_back(v.v);
+      }
       if (!distinct) continue;
     }
     for (OpId c : chain) in_chain[c.v] = 1;
@@ -2127,23 +2241,24 @@ int concat_full_extent_stores(Module& m, uint32_t fn_idx, PassStats* st) {
       concat = add_op(m, OpKind::Concat, 0, at, {flat});
       reshape = add_op(m, OpKind::Reshape, 0, {flat}, {out});
     }
+    if (tail.v >= replace.size()) replace.resize(tail.v + 1);
     replace[tail.v] = {concat, reshape};
+    any_replace = true;
     n += (int)chain.size() - 1;
   }
-  if (replace.empty()) return 0;
+  if (!any_replace) return 0;
   vector<RegionId> regions;
   walk_regions(m, m.functions[fn_idx].body,
                [&](RegionId r) { regions.push_back(r); });
   for (RegionId r : regions) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
-      const auto it = replace.find(oi.v);
-      if (it == replace.end()) {
+      if (oi.v >= replace.size() || !replace[oi.v].first.valid()) {
         ops.push_back(oi);
         continue;
       }
-      ops.push_back(it->second.first);
-      if (it->second.second.valid()) ops.push_back(it->second.second);
+      ops.push_back(replace[oi.v].first);
+      if (replace[oi.v].second.valid()) ops.push_back(replace[oi.v].second);
     }
     m.region(r).ops = std::move(ops);
   }

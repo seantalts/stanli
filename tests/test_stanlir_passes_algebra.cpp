@@ -4521,6 +4521,164 @@ void test_wave4b_linalg_rewrites() {
   }
 }
 
+void test_logistic_log_identities() {
+  auto count_unary = [](const Prog& p, UnaryOp u, uint32_t aux = 0,
+                        bool check_aux = false) {
+    int c = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const Op& op = p.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == u &&
+          (!check_aux || op.aux == aux))
+        ++c;
+    }
+    return c;
+  };
+  auto build_case = [&](int kind, bool vec, bool run_opt) {
+    Prog p;
+    const Type t = vec ? Type::vec(4) : Type::scalar();
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(t, 0);
+    auto make_const = [&](double v) {
+      const uint32_t at = static_cast<uint32_t>(p.m.pool.size());
+      p.m.pool.insert(p.m.pool.end(), vec ? 4u : 1u, v);
+      Type ct = t;
+      ct.flags = kData;
+      return b.emit1(OpKind::Const, 0, {}, ct, at);
+    };
+    ValueId out;
+    if (kind == 0) {
+      // exp(log_inv_logit(x)) -> inv_logit(x)
+      const ValueId li = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                                 t, OP_LOG_INV_LOGIT);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Exp, {li}, t);
+    } else if (kind == 1) {
+      // log(inv_logit(x)) -> log_inv_logit(x)
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {il}, t);
+    } else if (kind == 2) {
+      // log1m(inv_logit(x)) -> log1m_inv_logit(x)
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {il}, t);
+    } else if (kind == 3) {
+      // log(1 - inv_logit(x)) -> log1m_inv_logit(x)
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      const ValueId c1 = make_const(1.0);
+      const ValueId om =
+          b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Sub, {c1, il}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {om}, t);
+    } else {
+      // Negative test: log(2 - inv_logit(x)) must NOT fold.
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      const ValueId c2 = make_const(2.0);
+      const ValueId tm =
+          b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Sub, {c2, il}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {tm}, t);
+    }
+    const ValueId lp = vec ? b.emit1(OpKind::Reduce, (uint16_t)ReduceOp::Sum,
+                                     {out}, Type::scalar())
+                           : out;
+    b.emit(OpKind::TargetAdd, 0, {lp}, {});
+    if (run_opt) {
+      PassOptions opt;
+      run_stanlir_passes(p.m, p.fn, opt);
+    }
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High, "logistic_log");
+    return p;
+  };
+
+  for (bool vec : {false, true}) {
+    const std::vector<std::vector<double>> pts =
+        vec ? std::vector<std::vector<double>>{{-10.0, -0.7, 0.0, 2.5},
+                                               {-30.0, -1.5, 1.5, 10.0}}
+            : std::vector<std::vector<double>>{
+                  {-10.0}, {-0.7}, {0.0}, {2.5}, {10.0}};
+    // kind 0: exp(log_inv_logit(x)) -> inv_logit(x)
+    {
+      const Prog p0 = build_case(0, vec, false), p1 = build_case(0, vec, true);
+      expect_eq("exp(log_inv_logit) drops Exp",
+                (double)count_unary(p1, UnaryOp::Exp), 0.0);
+      expect_eq("exp(log_inv_logit) drops Table(log_inv_logit)",
+                (double)count_unary(p1, UnaryOp::Table, OP_LOG_INV_LOGIT, true),
+                0.0);
+      expect_eq("exp(log_inv_logit) emits InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
+      check_parity("exp(log_inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+    }
+    // kind 1: log(inv_logit(x)) -> log_inv_logit(x)
+    {
+      const Prog p0 = build_case(1, vec, false), p1 = build_case(1, vec, true);
+      expect_eq("log(inv_logit) drops Log",
+                (double)count_unary(p1, UnaryOp::Log), 0.0);
+      expect_eq("log(inv_logit) drops InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 0.0);
+      expect_eq("log(inv_logit) emits Table(log_inv_logit)",
+                (double)count_unary(p1, UnaryOp::Table, OP_LOG_INV_LOGIT, true),
+                1.0);
+      check_parity("log(inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+    }
+    // kind 2: log1m(inv_logit(x)) -> log1m_inv_logit(x)
+    {
+      const Prog p0 = build_case(2, vec, false), p1 = build_case(2, vec, true);
+      expect_eq("log1m(inv_logit) drops Log1m",
+                (double)count_unary(p1, UnaryOp::Log1m), 0.0);
+      expect_eq("log1m(inv_logit) drops InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 0.0);
+      expect_eq(
+          "log1m(inv_logit) emits Table(log1m_inv_logit)",
+          (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
+          1.0);
+      check_parity("log1m(inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+    }
+    // kind 3: log(1 - inv_logit(x)) -> log1m_inv_logit(x)
+    {
+      const Prog p0 = build_case(3, vec, false), p1 = build_case(3, vec, true);
+      expect_eq("log(1 - inv_logit) drops Log",
+                (double)count_unary(p1, UnaryOp::Log), 0.0);
+      expect_eq("log(1 - inv_logit) drops InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 0.0);
+      expect_eq(
+          "log(1 - inv_logit) emits Table(log1m_inv_logit)",
+          (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
+          1.0);
+      check_parity("log(1 - inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+    }
+    // kind 4: negative test log(2 - inv_logit(x)) stays untouched.
+    {
+      const Prog p1 = build_case(4, vec, true);
+      expect_eq("log(2 - inv_logit) keeps Log",
+                (double)count_unary(p1, UnaryOp::Log), 1.0);
+      expect_eq(
+          "log(2 - inv_logit) no log1m_inv_logit",
+          (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
+          0.0);
+    }
+  }
+
+  // Scalar edge values: +/-inf and NaN match exact semantics without throwing.
+  const double kInf = std::numeric_limits<double>::infinity();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  for (int kind = 0; kind < 4; ++kind) {
+    const Prog p0 = build_case(kind, false, false);
+    const Prog p1 = build_case(kind, false, true);
+    auto c0 = compile(p0, false), c1 = compile(p1, false);
+    for (double x : {-kInf, kInf, kNaN}) {
+      auto o0 = evaluate(*c0, {x}), o1 = evaluate(*c1, {x});
+      expect_true("logistic edge throw parity", !o0.threw && !o1.threw);
+      if (std::isnan(x)) {
+        expect_true("logistic edge nan",
+                    std::isnan(o0.lp) && std::isnan(o1.lp));
+      } else {
+        expect_true("logistic edge inf eq", o0.lp == o1.lp);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4564,5 +4722,6 @@ int main() {
           {"o1_data_scalar_reduction", test_o1_data_scalar_reduction},
           {"poisson_o1_fold", test_poisson_o1_fold},
           {"wave4b_linalg_rewrites", test_wave4b_linalg_rewrites},
+          {"logistic_log_identities", test_logistic_log_identities},
       });
 }
