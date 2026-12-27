@@ -197,15 +197,29 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     // Predict state: a_t = G * m_{t-1}, R_t = sym(G * C_{t-1} * G') + W
     a.noalias() = G * m;
-    tmp_nn.noalias() = G * C;
-    R_mat.noalias() = tmp_nn * G.transpose();
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(tmp_nn.data(), n, n, n, G.data(), n, false, C.data(), n,
+                       false, 1.0, 0.0);
+      eigen_dgemm_into(R_mat.data(), n, n, n, tmp_nn.data(), n, false, G.data(),
+                       n, true, 1.0, 0.0);
+    } else {
+      tmp_nn.noalias() = G * C;
+      R_mat.noalias() = tmp_nn * G.transpose();
+    }
     symmetrize_inplace(R_mat);
     R_mat += W;
 
     // Predict observation: f_t = F' * a_t, Q_t = sym(F' * R_t * F) + V
     f.noalias() = F.transpose() * a;
-    tmp_rn.noalias() = F.transpose() * R_mat;
-    Q.noalias() = tmp_rn * F;
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(tmp_rn.data(), r, n, n, F.data(), n, true, R_mat.data(),
+                       n, false, 1.0, 0.0);
+      eigen_dgemm_into(Q.data(), r, r, n, tmp_rn.data(), r, false, F.data(), n,
+                       false, 1.0, 0.0);
+    } else {
+      tmp_rn.noalias() = F.transpose() * R_mat;
+      Q.noalias() = tmp_rn * F;
+    }
     symmetrize_inplace(Q);
     Q += V;
 
@@ -253,8 +267,15 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     // Filtered state: e_t = y_t - f_t, A_t = R_t * F * Q_t^{-1}
     e.noalias() = y.col(t) - f;
-    P.noalias() = R_mat * F;
-    A.noalias() = P * Q_inv;
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(P.data(), n, r, n, R_mat.data(), n, false, F.data(), n,
+                       false, 1.0, 0.0);
+      eigen_dgemm_into(A.data(), n, r, r, P.data(), n, false, Q_inv.data(), r,
+                       false, 1.0, 0.0);
+    } else {
+      P.noalias() = R_mat * F;
+      A.noalias() = P * Q_inv;
+    }
     u.noalias() = Q_inv * e;
 
     if (need_stash) {
@@ -274,8 +295,15 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     if (t + 1 < T) {
       m.noalias() = a + A * e;
-      tmp_nr.noalias() = A * Q;
-      tmp_nn.noalias() = tmp_nr * A.transpose();
+      if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+        eigen_dgemm_into(tmp_nr.data(), n, r, r, A.data(), n, false, Q.data(),
+                         r, false, 1.0, 0.0);
+        eigen_dgemm_into(tmp_nn.data(), n, n, r, tmp_nr.data(), n, false,
+                         A.data(), n, true, 1.0, 0.0);
+      } else {
+        tmp_nr.noalias() = A * Q;
+        tmp_nn.noalias() = tmp_nr * A.transpose();
+      }
       symmetrize_inplace(tmp_nn);
       C.noalias() = R_mat - tmp_nn;
     }
@@ -370,11 +398,22 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
 
     S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
     bar_P.noalias() = bar_m * u_t.transpose();
-    tmp_nr.noalias() = S_C * A_t;
-    bar_P.noalias() -= 2.0 * tmp_nr;
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(tmp_nr.data(), n, r, n, S_C.data(), n, false, A_t.data(),
+                       n, false, 1.0, 0.0);
+      bar_P.noalias() -= 2.0 * tmp_nr;
 
-    tmp_rn.noalias() = A_t.transpose() * bar_C;
-    M.noalias() = tmp_rn * A_t;
+      eigen_dgemm_into(tmp_rn.data(), r, n, n, A_t.data(), n, true,
+                       bar_C.data(), n, false, 1.0, 0.0);
+      eigen_dgemm_into(M.data(), r, r, n, tmp_rn.data(), r, false, A_t.data(),
+                       n, false, 1.0, 0.0);
+    } else {
+      tmp_nr.noalias() = S_C * A_t;
+      bar_P.noalias() -= 2.0 * tmp_nr;
+
+      tmp_rn.noalias() = A_t.transpose() * bar_C;
+      M.noalias() = tmp_rn * A_t;
+    }
     bar_Q.noalias() = h * Q_inv;
     bar_Q.noalias() -= h * (u_t * u_t.transpose());
     bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
@@ -382,26 +421,57 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
     bar_V.noalias() += bar_Q;
 
     bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
-    tmp_nr.noalias() = F * bar_Q_2sym;
-    tmp_nr.noalias() += bar_P;
-    bar_F.noalias() += R_t * tmp_nr;
-    bar_F.noalias() -= a_t * bar_e.transpose();
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false,
+                       bar_Q_2sym.data(), r, false, 1.0, 0.0);
+      tmp_nr.noalias() += bar_P;
+      eigen_dgemm_into(bar_F.data(), n, r, n, R_t.data(), n, false,
+                       tmp_nr.data(), n, false, 1.0, 1.0);
+      bar_F.noalias() -= a_t * bar_e.transpose();
 
-    bar_a.noalias() = bar_m - F * bar_e;
+      bar_a.noalias() = bar_m - F * bar_e;
 
-    tmp_nr.noalias() = F * bar_Q;
-    tmp_nr.noalias() += bar_P;
-    bar_R = bar_C;
-    bar_R.noalias() += tmp_nr * F.transpose();
-    bar_W.noalias() += bar_R;
+      eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false, bar_Q.data(),
+                       r, false, 1.0, 0.0);
+      tmp_nr.noalias() += bar_P;
+      bar_R = bar_C;
+      eigen_dgemm_into(bar_R.data(), n, n, r, tmp_nr.data(), n, false, F.data(),
+                       n, true, 1.0, 1.0);
+      bar_W.noalias() += bar_R;
 
-    tmp_nn.noalias() = bar_R + bar_R.transpose();
-    tmp_nn2.noalias() = G * C_t;
-    bar_G.noalias() += tmp_nn * tmp_nn2;
-    bar_G.noalias() += bar_a * m_t.transpose();
+      tmp_nn.noalias() = bar_R + bar_R.transpose();
+      eigen_dgemm_into(tmp_nn2.data(), n, n, n, G.data(), n, false, C_t.data(),
+                       n, false, 1.0, 0.0);
+      eigen_dgemm_into(bar_G.data(), n, n, n, tmp_nn.data(), n, false,
+                       tmp_nn2.data(), n, false, 1.0, 1.0);
+      bar_G.noalias() += bar_a * m_t.transpose();
 
-    tmp_nn.noalias() = G.transpose() * bar_R;
-    bar_C.noalias() = tmp_nn * G;
+      eigen_dgemm_into(tmp_nn.data(), n, n, n, G.data(), n, true, bar_R.data(),
+                       n, false, 1.0, 0.0);
+      eigen_dgemm_into(bar_C.data(), n, n, n, tmp_nn.data(), n, false, G.data(),
+                       n, false, 1.0, 0.0);
+    } else {
+      tmp_nr.noalias() = F * bar_Q_2sym;
+      tmp_nr.noalias() += bar_P;
+      bar_F.noalias() += R_t * tmp_nr;
+      bar_F.noalias() -= a_t * bar_e.transpose();
+
+      bar_a.noalias() = bar_m - F * bar_e;
+
+      tmp_nr.noalias() = F * bar_Q;
+      tmp_nr.noalias() += bar_P;
+      bar_R = bar_C;
+      bar_R.noalias() += tmp_nr * F.transpose();
+      bar_W.noalias() += bar_R;
+
+      tmp_nn.noalias() = bar_R + bar_R.transpose();
+      tmp_nn2.noalias() = G * C_t;
+      bar_G.noalias() += tmp_nn * tmp_nn2;
+      bar_G.noalias() += bar_a * m_t.transpose();
+
+      tmp_nn.noalias() = G.transpose() * bar_R;
+      bar_C.noalias() = tmp_nn * G;
+    }
     bar_m.noalias() = G.transpose() * bar_a;
   }
 

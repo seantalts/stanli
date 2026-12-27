@@ -199,8 +199,19 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
     D.transposeInPlace();
     if (mb > 0) {
       D.template triangularView<Upper>().solveInPlace(C_adj.transpose());
-      B_adj.noalias() -= C_adj * R;
-      D_adj.noalias() -= C_adj.transpose() * C;
+      if (j > 0) {
+        ScratchMark inner(arena);
+        MapM b_tmp(inner.alloc<double>(static_cast<size_t>(mb) *
+                                       static_cast<size_t>(j)),
+                   mb, j);
+        eigen_dgemm_into(b_tmp.data(), mb, j, nb, C_adj.data(), n, false,
+                         R.data(), n, false, 1.0, 0.0);
+        B_adj.noalias() -= b_tmp;
+      }
+      MapM d_tmp(tmp_d_ptr, nb, nb);
+      eigen_dgemm_into(d_tmp.data(), nb, nb, mb, C_adj.data(), n, true,
+                       C.data(), n, false, 1.0, 0.0);
+      D_adj.noalias() -= d_tmp;
     }
     MapM tmp_d(tmp_d_ptr, nb, nb);
     tmp_d.noalias() = D * D_adj.template triangularView<Lower>();
@@ -209,7 +220,15 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
         D_adj.adjoint().template triangularView<StrictlyUpper>();
     D.template triangularView<Upper>().solveInPlace(D_adj);
     D.template triangularView<Upper>().solveInPlace(D_adj.transpose());
-    R_adj.noalias() -= C_adj.transpose() * B;
+    if (j > 0 && mb > 0) {
+      ScratchMark inner(arena);
+      MapM r_tmp(
+          inner.alloc<double>(static_cast<size_t>(nb) * static_cast<size_t>(j)),
+          nb, j);
+      eigen_dgemm_into(r_tmp.data(), nb, j, mb, C_adj.data(), n, true, B.data(),
+                       n, false, 1.0, 0.0);
+      R_adj.noalias() -= r_tmp;
+    }
     R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
     D_adj.diagonal() *= 0.5;
   }

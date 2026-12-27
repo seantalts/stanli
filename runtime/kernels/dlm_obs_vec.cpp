@@ -174,6 +174,29 @@ void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
 // ============================================================================
 // Vector V overload (sequential filter): general / fixed-size Eigen path
 // ============================================================================
+// For tiny n <= 4 (e.g. 3x3 Kalman filters run thousands of steps per grad),
+// avoid eigen_dgemm_into's packing/call overhead without pulling in extra
+// Eigen generic_product_impl instantiations.
+inline void dlm_sq_gemm_into(double* out, int64_t n, const double* a,
+                             bool trans_a, const double* b, bool trans_b,
+                             double beta) {
+  if (n <= 4) {
+    for (int64_t j = 0; j < n; ++j) {
+      for (int64_t i = 0; i < n; ++i) {
+        double s = 0.0;
+        for (int64_t k = 0; k < n; ++k) {
+          const double av = trans_a ? a[k + i * n] : a[i + k * n];
+          const double bv = trans_b ? b[j + k * n] : b[k + j * n];
+          s += av * bv;
+        }
+        out[i + j * n] = (beta == 0.0) ? s : (beta * out[i + j * n] + s);
+      }
+    }
+    return;
+  }
+  eigen_dgemm_into(out, n, n, n, a, n, trans_a, b, n, trans_b, 1.0, beta);
+}
+
 template <int N>
 double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
                    bool need_stash, const double* y_ptr, const double* F_ptr,
@@ -214,8 +237,9 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
 
     p.noalias() = G * m;
     m = p;
-    tmp_nn.noalias() = G * C;
-    R_mat.noalias() = tmp_nn * G.transpose();
+    dlm_sq_gemm_into(tmp_nn.data(), n, G.data(), false, C.data(), false, 0.0);
+    dlm_sq_gemm_into(R_mat.data(), n, tmp_nn.data(), false, G.data(), true,
+                     0.0);
     symmetrize_inplace(R_mat);
     C.noalias() = R_mat + W;
 
@@ -377,12 +401,16 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
     const Eigen::Map<const MatNN> C_prev(step_base + n, n, n);
     bar_W.noalias() += bar_C;
     tmp_nn.noalias() = bar_C + bar_C.transpose();
-    tmp_nn2.noalias() = G * C_prev;
-    bar_G.noalias() += tmp_nn * tmp_nn2;
+    dlm_sq_gemm_into(tmp_nn2.data(), n, G.data(), false, C_prev.data(), false,
+                     0.0);
+    dlm_sq_gemm_into(bar_G.data(), n, tmp_nn.data(), false, tmp_nn2.data(),
+                     false, 1.0);
     bar_G.noalias() += bar_m * m_prev.transpose();
 
-    tmp_nn.noalias() = G.transpose() * bar_C;
-    bar_C.noalias() = tmp_nn * G;
+    dlm_sq_gemm_into(tmp_nn.data(), n, G.data(), true, bar_C.data(), false,
+                     0.0);
+    dlm_sq_gemm_into(bar_C.data(), n, tmp_nn.data(), false, G.data(), false,
+                     0.0);
     tmp_n.noalias() = G.transpose() * bar_m;
     bar_m = tmp_n;
   }

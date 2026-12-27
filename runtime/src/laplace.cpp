@@ -175,7 +175,10 @@ Lanczos lanczos(const Op& op, int n, int m, const VectorXd& v0) {
   Lanczos out;
   out.values = eig.eigenvalues().reverse();
   const MatrixXd s = eig.eigenvectors().rowwise().reverse();
-  out.vectors = v.leftCols(steps) * s;
+  out.vectors.resize(v.rows(), s.cols());
+  stanli::eigen_dgemm_into(out.vectors.data(), v.rows(), s.cols(), steps,
+                           v.data(), v.rows(), false, s.data(), s.rows(), false,
+                           1.0, 0.0);
   out.residual = (beta[steps - 1] * s.row(steps - 1).transpose()).cwiseAbs();
   return out;
 }
@@ -429,8 +432,11 @@ DenseRepair repair_dense(const MatrixXd& q, double floor, Repair mode) {
       out.count += w2[i] != w[i];
     }
   }
-  const MatrixXd r =
-      eig.eigenvectors() * w2.asDiagonal() * eig.eigenvectors().transpose();
+  const Eigen::Index d = eig.eigenvectors().rows();
+  const MatrixXd tmp = eig.eigenvectors() * w2.asDiagonal();
+  MatrixXd r(d, d);
+  stanli::eigen_dgemm_into(r.data(), d, d, d, tmp.data(), d, false,
+                           eig.eigenvectors().data(), d, true, 1.0, 0.0);
   out.q = (r + r.transpose()) / 2;
   out.repaired = true;
   out.min = w.minCoeff();
@@ -532,7 +538,10 @@ void sparse_whiten(Result& r, const Sparse& q, const Options& o) {
   store_factor(r, f, r.rank == 0);
   if (o.keep_precision) {
     r.precision = MatrixXd(q);
-    if (u.size() > 0) r.precision += u * u.transpose();
+    if (u.size() > 0)
+      stanli::eigen_dgemm_into(r.precision.data(), u.rows(), u.rows(), u.cols(),
+                               u.data(), u.rows(), false, u.data(), u.rows(),
+                               true, 1.0, 1.0);
   }
 }
 
