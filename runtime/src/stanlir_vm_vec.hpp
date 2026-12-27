@@ -130,7 +130,9 @@ inline void log_mix_val_loop(double* y, const double* a, const double* b,
     return;
   }
   for (int64_t n = 0; n < len; ++n)
-    y[n] = log_mix_fast_scalar(a[n * sa], b[n * sb], c[n * sc]);
+    y[n] = (len == 1) ? special_value(STANLI_JIT_SPECIAL_LOG_MIX, a[n * sa],
+                                      b[n * sb], c[n * sc])
+                      : log_mix_fast_scalar(a[n * sa], b[n * sb], c[n * sc]);
 }
 
 inline void log_mix_pb_loop(const double* a, const double* b, const double* c,

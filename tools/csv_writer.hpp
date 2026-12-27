@@ -80,7 +80,9 @@ class CsvWriter {
     // CLI's existing spelling for failed generated-quantity rows as well.
     if (std::isnan(value)) {
       char number[32];
-      const int size = format_c_locale_g(number, sizeof(number), 17, value);
+      // Use std::snprintf (not Windows UCRT _snprintf_l) so quiet NaN
+      // matches the platform snprintf spelling checked by test_csv_writer.
+      const int size = std::snprintf(number, sizeof(number), "%.17g", value);
       if (size < 0 || static_cast<size_t>(size) >= sizeof(number))
         throw std::runtime_error("CSV number formatting failed");
       buffer_.append(number, static_cast<size_t>(size));

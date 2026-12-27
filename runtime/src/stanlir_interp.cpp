@@ -222,7 +222,7 @@ double ordinal_log1m_inv_logit(double x) noexcept {
 double ordinal_log1m_exp(double x) noexcept {
   if (!(x >= -block_math::kExpTabMaxAbs && x <= 0.0))
     return UnaryRule<OP_LOG1M_EXP>::value(x);
-  if (x > kOrdinalLogHalf) return std::log(-ordinal_expm1(x));
+  if (x > kOrdinalLogHalf) return std::log(-std::expm1(x));
   return ordinal_log1p_unit_signed(-block_math::exp_tab(x));
 }
 
