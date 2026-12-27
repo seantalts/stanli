@@ -7,12 +7,12 @@
 // finishes. So the sampling rows go to a temporary spool, and are copied
 // after the adaptation block once the chain is done.
 #include "../chain_csv.hpp"
-#include "../json_value.hpp"
 #include "cmdstan_csv.hpp"
 #include "run.hpp"
 
 #include <fmt/format.h>
 #include <stanli/capi.h>
+#include <stanli/data.hpp>
 #include <stanli/diagnose.hpp>
 
 #include <algorithm>
@@ -102,19 +102,26 @@ ParsedNutsOpts nuts_opts(const Arguments& a) {
 }
 
 // metric_file: CmdStan's {"inv_metric": [...]}, a vector for diag_e and a
-// matrix for dense_e.
+// matrix for dense_e. Reuses DataMap::from_json_file so the CLI does not pull
+// in a second RapidJSON parser instantiation.
 std::vector<double> read_metric_file(const std::string& path, int metric) {
-  const auto doc = stanli::json::Value::parse(read_text_file(path));
-  const auto& m = doc.at("inv_metric");
-  std::vector<double> out;
-  for (const auto& entry : m) {
-    if (metric == STANLI_METRIC_DENSE) {
-      for (const auto& v : entry) out.push_back(v.get<double>());
-    } else {
-      out.push_back(entry.get<double>());
-    }
+  const stanli::DataMap doc = stanli::DataMap::from_json_file(path);
+  const stanli::DataMap::Entry& m = doc.at("inv_metric");
+  if (metric == STANLI_METRIC_DENSE) {
+    if (m.dims.size() != 2 || m.dims[0] < 0 || m.dims[1] < 0)
+      throw std::runtime_error(path + ": inv_metric must be a 2D array");
+    const size_t rows = static_cast<size_t>(m.dims[0]);
+    const size_t cols = static_cast<size_t>(m.dims[1]);
+    if (m.r.size() != rows * cols)
+      throw std::runtime_error(path + ": inv_metric matrix is ragged");
+    std::vector<double> out(rows * cols);
+    for (size_t r = 0; r < rows; ++r)
+      for (size_t c = 0; c < cols; ++c) out[r * cols + c] = m.r[r + c * rows];
+    return out;
   }
-  return out;
+  if (m.dims.size() != 1)
+    throw std::runtime_error(path + ": inv_metric must be a 1D array");
+  return m.r;
 }
 
 // CmdStan's adaptation block, which follows the saved warmup rows.

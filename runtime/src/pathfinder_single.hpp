@@ -27,8 +27,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <functional>
-#include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -115,10 +115,9 @@ inline Eigen::MatrixXd approximate_samples(Eigen::MatrixXd&& u,
   return out;
 }
 
-template <bool ReturnElbo>
 inline ElboEst est_approx_draws(const PathfinderHooks& hooks, stan::rng_t& rng,
                                 const TaylorApprox& t, size_t num_samples,
-                                bool calculate_lp) {
+                                bool calculate_lp, bool return_elbo) {
   boost::variate_generator<stan::rng_t&, boost::normal_distribution<>>
       rand_unit_gaus(rng, boost::normal_distribution<>());
   const auto num_params = t.x_center.size();
@@ -153,7 +152,7 @@ inline ElboEst est_approx_draws(const PathfinderHooks& hooks, stan::rng_t& rng,
     lp_mat.col(1) = Eigen::MatrixXd::Constant(lp_mat.rows(), 1, qnan);
   }
   const double elbo =
-      ReturnElbo ? lp_ratio.mean() : -std::numeric_limits<double>::infinity();
+      return_elbo ? lp_ratio.mean() : -std::numeric_limits<double>::infinity();
   return ElboEst{elbo, lp_fun_calls, std::move(approx_samples),
                  std::move(lp_mat), std::move(lp_ratio)};
 }
@@ -315,7 +314,7 @@ inline std::pair<ElboEst, TaylorApprox> eval_approx(
   TaylorApprox approx = taylor_approximation(
       Ykt_mat, alpha, Dk, Skt_mat.transpose(), current_params, current_grads);
   try {
-    return {est_approx_draws<true>(hooks, rng, approx, num_elbo_draws, true),
+    return {est_approx_draws(hooks, rng, approx, num_elbo_draws, true, true),
             std::move(approx)};
   } catch (const std::domain_error& e) {
     logger.warn(iter_msg + "ELBO estimation failed with error: " + e.what());
@@ -395,7 +394,8 @@ inline int run_pathfinder_single(
       "alpha0      # evals       ELBO    Best ELBO        Notes \n";
 
   while (ret == 0) {
-    std::stringstream msg;
+    char msg_buf[512];
+    int msg_len = 0;
     if (hooks.check_interrupt) hooks.check_interrupt();
     ret = lbfgs.step();
     const double lp = -lbfgs.curr_f();
@@ -405,22 +405,19 @@ inline int run_pathfinder_single(
         (ret != 0 || !lbfgs.note().empty() || lbfgs.iter_num() == 0 ||
          ((lbfgs.iter_num() + 1) % static_cast<size_t>(refresh) == 0));
     if (write_log_cond) {
-      msg << std::setw(5) << log_header << std::setw(15) << lbfgs.iter_num()
-          << std::setw(16) << std::scientific << std::setprecision(3) << lp
-          << std::setw(15) << std::scientific << std::setprecision(3)
-          << lbfgs.prev_step_size() << std::setw(12) << std::scientific
-          << std::setprecision(3) << lbfgs.curr_g().norm() << std::setw(13)
-          << std::scientific << std::setprecision(3) << lbfgs.alpha()
-          << std::setw(11) << std::scientific << std::setprecision(3)
-          << lbfgs.alpha0();
+      msg_len = std::snprintf(
+          msg_buf, sizeof msg_buf, "%5s%15zu%16.3e%15.3e%12.3e%13.3e%11.3e",
+          log_header.c_str(), lbfgs.iter_num(), lp, lbfgs.prev_step_size(),
+          lbfgs.curr_g().norm(), lbfgs.alpha(), lbfgs.alpha0());
     }
     const auto print_log_remainder = [&](double elbo) {
       if (!write_log_cond) return;
-      msg << std::setw(10) << num_evals << std::setw(11) << std::scientific
-          << std::setprecision(3) << elbo << std::setw(11) << std::scientific
-          << std::setprecision(3) << elbo_best.elbo << std::setw(18)
-          << lbfgs.note();
-      logger.info(msg.str());
+      if (msg_len >= 0 && static_cast<size_t>(msg_len) < sizeof msg_buf) {
+        std::snprintf(msg_buf + msg_len, sizeof msg_buf - (size_t)msg_len,
+                      "%10zu%11.3e%11.3e%18s", num_evals, elbo, elbo_best.elbo,
+                      lbfgs.note().c_str());
+      }
+      logger.info(msg_buf);
     };
     history_size =
         std::min(history_size + 1, static_cast<size_t>(max_history_size));
@@ -525,8 +522,8 @@ inline int run_pathfinder_single(
   const int remaining = num_draws - (int)elbo_best.lp_ratio.rows();
   if (remaining > 0) {
     try {
-      auto extra = pathfinder_impl::est_approx_draws<false>(
-          hooks, rng, taylor_best, (size_t)remaining, calculate_lp);
+      auto extra = pathfinder_impl::est_approx_draws(
+          hooks, rng, taylor_best, (size_t)remaining, calculate_lp, false);
       for (Eigen::Index i = 0; i < elbo_draws.cols(); ++i)
         emit(elbo_lp_mat(i, 0), elbo_lp_mat(i, 1), elbo_draws.col(i));
       for (Eigen::Index j = 0; j < extra.repeat_draws.cols(); ++j)

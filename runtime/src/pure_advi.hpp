@@ -21,10 +21,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <iomanip>
+#include <cstdio>
 #include <limits>
 #include <numeric>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -618,10 +617,11 @@ class AdviRunner {
         elbo = -std::numeric_limits<double>::max();
       }
       if (elbo < elbo_best && elbo_best > elbo_init) {
-        std::stringstream ss;
-        ss << "Success! Found best value [eta = " << eta_best << "]";
-        ss << (idx < n_seq - 1 ? " earlier than expected." : ".");
-        logger.info(ss);
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "Success! Found best value [eta = %g]%s",
+                      eta_best,
+                      idx < n_seq - 1 ? " earlier than expected." : ".");
+        logger.info(buf);
         logger.info("");
         keep_tuning = false;
       } else {
@@ -629,9 +629,10 @@ class AdviRunner {
           elbo_best = elbo;
           eta_best = eta;
         } else if (elbo > elbo_init) {
-          std::stringstream ss;
-          ss << "Success! Found best value [eta = " << eta_best << "].";
-          logger.info(ss);
+          char buf[128];
+          std::snprintf(buf, sizeof buf,
+                        "Success! Found best value [eta = %g].", eta_best);
+          logger.info(buf);
           logger.info("");
           eta_best = eta;
           keep_tuning = false;
@@ -687,22 +688,29 @@ class AdviRunner {
             std::accumulate(elbo_diff.begin(), elbo_diff.end(), 0.0) /
             static_cast<double>(elbo_diff.size());
         const double delta_med = circ_buff_median(elbo_diff);
-        std::stringstream ss;
-        ss << "  " << std::setw(4) << it << "  " << std::setw(15) << std::fixed
-           << std::setprecision(3) << elbo << "  " << std::setw(16)
-           << std::fixed << std::setprecision(3) << delta_ave << "  "
-           << std::setw(15) << std::fixed << std::setprecision(3) << delta_med;
+        char buf[256];
+        int pos =
+            std::snprintf(buf, sizeof buf, "  %4d  %15.3f  %16.3f  %15.3f", it,
+                          elbo, delta_ave, delta_med);
+        if (pos < 0) pos = 0;
+        auto append = [&](const char* s) {
+          if (static_cast<size_t>(pos) < sizeof buf) {
+            const int n = std::snprintf(
+                buf + pos, sizeof buf - static_cast<size_t>(pos), "%s", s);
+            if (n > 0) pos += n;
+          }
+        };
         if (delta_ave < tol_rel_obj) {
-          ss << "   MEAN ELBO CONVERGED";
+          append("   MEAN ELBO CONVERGED");
           keep_going = false;
         }
         if (delta_med < tol_rel_obj) {
-          ss << "   MEDIAN ELBO CONVERGED";
+          append("   MEDIAN ELBO CONVERGED");
           keep_going = false;
         }
         if (it > 10 * eval_elbo_ && (delta_med > 0.5 || delta_ave > 0.5))
-          ss << "   MAY BE DIVERGING... INSPECT ELBO";
-        logger.info(ss);
+          append("   MAY BE DIVERGING... INSPECT ELBO");
+        logger.info(buf);
         if (!keep_going && rel_difference(elbo, elbo_best) > 0.05) {
           logger.info(
               "Informational Message: The ELBO at a previous "
@@ -743,10 +751,12 @@ class AdviRunner {
     rows.push(zero_lead, values.data(), ncols);
 
     logger.info("");
-    std::stringstream ss;
-    ss << "Drawing a sample of size " << n_output_
-       << " from the approximate posterior... ";
-    logger.info(ss);
+    char buf[128];
+    std::snprintf(buf, sizeof buf,
+                  "Drawing a sample of size %d from the approximate "
+                  "posterior... ",
+                  n_output_);
+    logger.info(buf);
     for (int n = 0; n < n_output_; ++n) {
       double log_g = 0.0;
       ops_.sample_log_g(q.p, rng_, cont_params_, log_g);

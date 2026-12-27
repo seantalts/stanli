@@ -274,9 +274,8 @@ std::string base64_decode(const std::string& text, const char* field) {
   return out;
 }
 
-template <class T>
-std::vector<T> manifest_array(const stanli_rapidjson::Value& obj,
-                              const char* field, bool required) {
+std::string manifest_array_bytes(const stanli_rapidjson::Value& obj,
+                                 const char* field, bool required) {
   const auto it = obj.FindMember(field);
   if (it == obj.MemberEnd()) {
     if (required)
@@ -287,12 +286,19 @@ std::vector<T> manifest_array(const stanli_rapidjson::Value& obj,
   if (!it->value.IsString())
     throw std::runtime_error(std::string("whiten.") + field +
                              " is not a string");
-  const std::string bytes = base64_decode(
+  std::string bytes = base64_decode(
       std::string(it->value.GetString(), it->value.GetStringLength()), field);
-  if (bytes.size() % sizeof(T) != 0)
+  if (bytes.size() % 8 != 0)
     throw std::runtime_error(std::string("whiten.") + field +
                              " is not a whole number of 8-byte values");
+  return bytes;
+}
+
+template <class T>
+std::vector<T> manifest_array(const stanli_rapidjson::Value& obj,
+                              const char* field, bool required) {
   static_assert(sizeof(T) == 8, "whitening manifest expects 8-byte elements");
+  const std::string bytes = manifest_array_bytes(obj, field, required);
   std::vector<T> out(bytes.size() / sizeof(T));
   if (!out.empty()) {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
