@@ -1571,23 +1571,12 @@ bool Emitter::lower_adj_indexed(const Op& op) {
 constexpr int64_t kTapeInline = 64;
 
 Value Emitter::tape_room(int64_t total) {
-  // top + total > cap: grow, in a cold block.
-  const Value top = getk(kKeyTapeTop);
-  const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
-  const Value need = b().add(top, ci(total));
-  const mj::Block grow = block({}, true);
-  const mj::Block cont = block();
-  b().br_cond(b().cmp(Cond::Ugt, need, cap), grow, {}, cont, {});
-  std::vector<Arm> arms;
-  arms.push_back(Arm{cont, env_});
-  b().set_block(grow);
-  {
-    const Value rc = call_helper((const void*)&h_tape_grow,
-                                 mj::sig_of(&h_tape_grow), {F_, ci32(0), need});
-    check_rc(rc);
-    arms.push_back(Arm{b().current(), env_});
+  if (tape_credit_.f64 >= total) {
+    tape_credit_.f64 -= total;
+    return getk(kKeyTapeTop);
   }
-  join(std::move(arms));
+  tape_credit_.f64 = 0;
+  reserve_tape(0, total);
   return getk(kKeyTapeTop);
 }
 
@@ -1996,20 +1985,26 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
         b().band(b().sub(ci(0), start), ci(kScratchAlignment - 1));
     s0 = b().add(start, pad);
     const Value need = b().add(s0, ci(len + 1));
-    const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
-    const mj::Block grow = block({}, true), cont = block();
-    b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
-    std::vector<Arm> arms;
-    arms.push_back(Arm{cont, env_});
-    b().set_block(grow);
-    {
-      const Value rc =
-          call_helper((const void*)&h_tape_grow, mj::sig_of(&h_tape_grow),
-                      {F_, ci32(0), need});
-      check_rc(rc);
-      arms.push_back(Arm{b().current(), env_});
+    const int64_t worst = len + kScratchAlignment;
+    if (tape_credit_.f64 >= worst) {
+      tape_credit_.f64 -= worst;
+    } else {
+      tape_credit_.f64 = 0;
+      const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
+      const mj::Block grow = block({}, true), cont = block();
+      b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
+      std::vector<Arm> arms;
+      arms.push_back(Arm{cont, env_});
+      b().set_block(grow);
+      {
+        const Value rc =
+            call_helper((const void*)&h_tape_grow, mj::sig_of(&h_tape_grow),
+                        {F_, ci32(0), need});
+        check_rc(rc);
+        arms.push_back(Arm{b().current(), env_});
+      }
+      join(std::move(arms));
     }
-    join(std::move(arms));
     store_ptr(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
               kCtxTag);
   }

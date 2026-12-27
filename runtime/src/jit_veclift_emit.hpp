@@ -516,6 +516,15 @@ class Emitter {
 
   // --- the walker -----------------------------------------------------------
   void emit_region(RegionId r, OpId* yield, int depth);
+  struct TapeNeed {
+    int64_t f64 = 0, bit = 0, trip = 0;
+    int n_f64 = 0, n_bit = 0, n_trip = 0;
+    bool complete = true;
+  };
+  void scan_tape_need(RegionId r, TapeNeed& out) const;
+  void reserve_tape(int32_t which, int64_t total);
+  void reserve_region_tape(RegionId r, int64_t mult = 1);
+  TapeNeed tape_credit_;
   void emit_op(OpId oi, const Op& op, int depth);
   bool lower(OpId oi, const Op& op, int depth);
   bool lower_vec(OpId oi, const Op& op, int depth);        // _vec.cpp

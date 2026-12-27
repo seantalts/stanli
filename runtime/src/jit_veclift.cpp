@@ -1567,6 +1567,8 @@ bool Emitter::lower_cold_if(const Op& op, int depth) {
   const mj::Block cold = block({}, true), cont = block();
   b().br_cond(c, cold, {}, cont, {});
   const Env saved = env_;
+  const TapeNeed saved_c = tape_credit_;
+  tape_credit_ = {};
   b().set_block(cold);
   OpId y;
   emit_region(then_fails ? r0 : r1, &y, depth);
@@ -1574,6 +1576,7 @@ bool Emitter::lower_cold_if(const Op& op, int depth) {
   fail_now();
   b().set_block(cont);
   env_ = saved;
+  tape_credit_ = saved_c;
   return true;
 }
 
@@ -1584,13 +1587,17 @@ bool Emitter::lower_if(const Op& op, int depth) {
   const mj::Block t = block(), f = block();
   b().br_cond(c, t, {}, f, {});
   const Env before = env_;
+  const TapeNeed before_c = tape_credit_;
+  TapeNeed arm_c[2];
   std::vector<Arm> arms;
   for (int q = 0; q < 2; ++q) {
     b().set_block(q == 0 ? t : f);
     env_ = before;
+    tape_credit_ = before_c;
     OpId y;
     emit_region(op.region_id(q), &y, depth);
     if (!err_.empty()) return true;
+    arm_c[q] = tape_credit_;
     if (op.n_out > 0) {
       if (!y.valid()) return fail("if without yield"), true;
       copy_values_parallel(&m_.operands[m_.op(y).first_in],
@@ -1599,6 +1606,9 @@ bool Emitter::lower_if(const Op& op, int depth) {
     arms.push_back(Arm{b().current(), env_});
   }
   join(std::move(arms));
+  tape_credit_ = {std::min(arm_c[0].f64, arm_c[1].f64),
+                  std::min(arm_c[0].bit, arm_c[1].bit),
+                  std::min(arm_c[0].trip, arm_c[1].trip)};
   if (op.law & kIfPushBit) push_tape_bit(in(op, 0));
   return true;
 }
@@ -1609,6 +1619,15 @@ bool Emitter::lower_if(const Op& op, int depth) {
 void Emitter::push_bit_or_trip(int32_t top_at, int32_t cap_at,
                                FunctionRef<void(Value)> fast,
                                FunctionRef<Value()> slow) {
+  int64_t& credit =
+      (top_at == fo::tape_bit_top) ? tape_credit_.bit : tape_credit_.trip;
+  if (!force_slow_ && credit >= 1) {
+    --credit;
+    const Value top = b().load(Type::I64, F_, top_at, kFrameTag);
+    fast(top);
+    b().store(b().add(top, ci(1)), F_, top_at, kFrameTag);
+    return;
+  }
   const Value top = b().load(Type::I64, F_, top_at, kFrameTag);
   const Value cap = b().load(Type::I64, F_, cap_at, kFrameTag);
   Value full = b().cmp(mj::Cond::Ge, top, cap);
@@ -1710,8 +1729,10 @@ bool Emitter::lower_while(const Op& op, int depth) {
   const mj::Block head = loop_head(keys, {Type::I64}, {ci(0)}, ints);
   const Value n = b().param(head, 0);
   const Env at_head = env_;
+  tape_credit_ = {};
   OpId y;
   emit_region(op.region_id(0), &y, depth + 1);
+  tape_credit_ = {};
   if (!err_.empty()) return true;
   if (y.v != yb.v) return fail("while without a condition"), true;
   const Value c = truth(in(yob, 0));
@@ -1719,8 +1740,10 @@ bool Emitter::lower_while(const Op& op, int depth) {
   const Env at_cond = env_;
   b().br_cond(c, body, {}, exit, {});
   b().set_block(body);
+  tape_credit_ = {};
   if (na > 0) copy_values_parallel(yb_vals, after.args.data(), na);
   emit_region(op.region_id(1), &y, depth + 1);
+  tape_credit_ = {};
   if (!err_.empty()) return true;
   if (y.v != ya.v) return fail("while without a yield"), true;
   if (nb > 0) copy_values_parallel(ya_vals, before.args.data(), nb);
@@ -1743,6 +1766,7 @@ bool Emitter::lower_while(const Op& op, int depth) {
   b().br(head, args);
   b().set_block(exit);
   env_ = at_cond;
+  tape_credit_ = {};
   if (op.n_out > 0) copy_values_parallel(yb_vals, outs, op.n_out);
   if (push) push_tape_trip(n);
   return true;
@@ -1797,8 +1821,10 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
     put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
   }
   loop_ivs_.push_back(iv);
+  tape_credit_ = {};
   OpId y;
   emit_region(op.region_id(0), &y, depth + 1);
+  tape_credit_ = {};
   loop_ivs_.pop_back();
   if (!err_.empty()) return;
   if (n_carried > 0) {
@@ -1924,7 +1950,10 @@ bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   if (n_carried > 0) copy_values_parallel(init, carried, n_carried);
   std::vector<int64_t> keep;
   for (const auto& kv : env_) keep.push_back(kv.first);
+  tape_credit_ = {};
+  if (n > 0) reserve_region_tape(op.region_id(0), n);
   unrolled_trips(op, depth, lo, n);
+  tape_credit_ = {};
   if (!err_.empty()) return true;
   const ValueId* outs = &m_.operands[op.first_out];
   if (n_carried > 0) copy_values_parallel(carried, outs, n_carried);
@@ -1966,7 +1995,9 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
     b().set_block(bb);
     const Value t1 = b().sub(t, ci(1));
     OpId y;
+    tape_credit_ = {};
     emit_region(op.region_id(0), &y, depth + 1);
+    tape_credit_ = {};
     if (!err_.empty()) return true;
     for (auto& kv : env_)
       if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
@@ -2105,8 +2136,99 @@ void Emitter::plan_adj_read_aliases() {
   scan_regions(scan_regions, fn_.body);
 }
 
+void Emitter::scan_tape_need(RegionId r, TapeNeed& out) const {
+  constexpr int64_t kMaxReserve = 1LL << 26;
+  auto add = [&](int64_t& sum, int& n, int64_t v) {
+    if (v > 0 && sum <= kMaxReserve - v)
+      sum += v, ++n;
+    else if (v > 0)
+      out.complete = false;
+  };
+  for (OpId oi : m_.region(r).ops) {
+    const Op op = m_.op(oi);
+    if (op.kind == OpKind::Yield) return;
+    if (op.kind == OpKind::TapePushF64) {
+      int64_t sum = 0;
+      for (int k = 0; k < op.n_in; ++k) sum += L(in(op, k));
+      add(out.f64, out.n_f64, sum);
+    } else if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) {
+      const int64_t n = (op.law & kInsertRun) ? L(in(op, op.n_in - 1)) : 1;
+      add(out.f64, out.n_f64, n);
+    } else if (op.kind == OpKind::CallKernel &&
+               (op.sub == (uint16_t)KernelCall::Forward ||
+                op.sub == (uint16_t)KernelCall::ForwardSaveScratch) &&
+               op.aux < m_.sites.size() && m_.sites[op.aux].scratch_len > 0) {
+      add(out.f64, out.n_f64, m_.sites[op.aux].scratch_len + kScratchAlignment);
+    } else if (op.kind == OpKind::If) {
+      if (!cold_if_shape(op)) {
+        TapeNeed a, c;
+        scan_tape_need(op.region_id(0), a);
+        scan_tape_need(op.region_id(1), c);
+        if (!a.complete || !c.complete) out.complete = false;
+        out.f64 = std::min(kMaxReserve, out.f64 + std::max(a.f64, c.f64));
+        out.bit = std::min(kMaxReserve, out.bit + std::max(a.bit, c.bit));
+        out.trip = std::min(kMaxReserve, out.trip + std::max(a.trip, c.trip));
+        out.n_f64 += a.n_f64 + c.n_f64;
+        out.n_bit += a.n_bit + c.n_bit;
+        out.n_trip += a.n_trip + c.n_trip;
+        if (op.law & kIfPushBit) add(out.bit, out.n_bit, 1);
+      }
+    } else if (op.kind == OpKind::For || op.kind == OpKind::While) {
+      out.complete = false;
+      return;
+    }
+  }
+}
+
+void Emitter::reserve_tape(int32_t which, int64_t total) {
+  static constexpr int32_t kTop[3] = {fo::tape_f64_top, fo::tape_bit_top,
+                                      fo::tape_trip_top};
+  static constexpr int32_t kCap[3] = {fo::tape_f64_cap, fo::tape_bit_cap,
+                                      fo::tape_trip_cap};
+  const Value top = which == 0
+                        ? getk(kKeyTapeTop)
+                        : b().load(Type::I64, F_, kTop[which], kFrameTag);
+  const Value cap = b().load(Type::I64, F_, kCap[which], kFrameTag);
+  const Value need = b().add(top, ci(total));
+  const mj::Block grow = block({}, true), cont = block();
+  b().br_cond(b().cmp(mj::Cond::Ugt, need, cap), grow, {}, cont, {});
+  std::vector<Arm> arms;
+  arms.push_back(Arm{cont, env_});
+  b().set_block(grow);
+  const Value rc =
+      call_helper((const void*)&h_tape_grow, mj::sig_of(&h_tape_grow),
+                  {F_, ci32(which), need});
+  check_rc(rc);
+  for (const auto& kv : arms[0].env) {
+    if (kv.first >= 0) break;
+    getk(kv.first);
+  }
+  arms.push_back(Arm{b().current(), env_});
+  join(std::move(arms));
+}
+
+void Emitter::reserve_region_tape(RegionId r, int64_t mult) {
+  if (force_slow_ || mult <= 0) return;
+  constexpr int64_t kMaxReserve = 1LL << 26;
+  TapeNeed need;
+  scan_tape_need(r, need);
+  if (mult > 1 && !need.complete) return;
+  auto apply = [&](int32_t which, int64_t amt, int sites, int64_t& credit) {
+    const int64_t tot = amt > 0 && amt <= kMaxReserve / mult ? amt * mult : 0;
+    const int min_sites = mult > 1 ? 1 : 2;
+    if (tot > 0 && tot <= kMaxReserve && sites >= min_sites && credit < tot) {
+      reserve_tape(which, tot);
+      credit = tot;
+    }
+  };
+  apply(0, need.f64, need.n_f64, tape_credit_.f64);
+  apply(1, need.bit, need.n_bit, tape_credit_.bit);
+  apply(2, need.trip, need.n_trip, tape_credit_.trip);
+}
+
 void Emitter::emit_region(RegionId r, OpId* yield, int depth) {
   *yield = OpId{};
+  reserve_region_tape(r);
   for (OpId oi : m_.region(r).ops) {
     if (!err_.empty()) return;
     const Op op = m_.op(oi);
