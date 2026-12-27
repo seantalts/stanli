@@ -1563,6 +1563,18 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
 
 namespace {
 
+uint32_t find_comp_cell(const Function& fn, ValueId v) {
+  if (fn.comp_cell.empty() || v.v >= fn.val_to_adj_cell.size()) return kNone;
+  const uint32_t cell = fn.val_to_adj_cell[v.v];
+  if (cell == kNone || cell >= fn.comp_cell.size()) return kNone;
+  return fn.comp_cell[cell];
+}
+
+inline bool try_combine_chunk(bool comp, double& s, double& e, double cs) {
+  return comp ? try_combine_chunk_comp(s, e, cs, s, e)
+              : try_combine_chunk_plain(s, cs, s);
+}
+
 std::atomic<uint64_t> g_block_runs{0};
 
 // Per-runner scratch for exec_block_plan_for (owned by VmScratch rather than
@@ -1658,11 +1670,7 @@ struct ColdCtx {
     return off == 0 ? f_.adj : f_.adj + off;
   }
   double* comp_of(ValueId v) const {
-    if (fn_.comp_cell.empty() || v.v >= fn_.val_to_adj_cell.size())
-      return nullptr;
-    const uint32_t cell = fn_.val_to_adj_cell[v.v];
-    if (cell == kNone || cell >= fn_.comp_cell.size()) return nullptr;
-    const uint32_t comp = fn_.comp_cell[cell];
+    const uint32_t comp = find_comp_cell(fn_, v);
     return comp == kNone ? nullptr : f_.adj + fn_.adj_cell_offset[comp];
   }
   int64_t flat_index(const Op& op, int first, int count, const Type& t) const {
@@ -1813,11 +1821,14 @@ struct ColdCtx {
       throw std::logic_error(
           std::string("un-inlined stdlib density call reached interpreter: ") +
           opcode_name(site.opcode));
-    if (calls_directly(site) && !site.state_stack) {
-      KernelCtx& ctx = f_.ctxs[op.aux];
+    auto bind_direct = [&](KernelCtx& ctx, bool is_bwd) {
       init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
                            nullptr);
-      bind_kernel_views(op, site, ctx, backward);
+      bind_kernel_views(op, site, ctx, is_bwd);
+    };
+    if (calls_directly(site) && !site.state_stack) {
+      KernelCtx& ctx = f_.ctxs[op.aux];
+      bind_direct(ctx, backward);
       ctx.scratch = nullptr;
       (backward ? site.backward : site.forward)(ctx);
       return 0;
@@ -2221,11 +2232,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     return f_.adj + fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
   };
   const auto comp_of = [&](ValueId v) -> double* {
-    if (fn_.comp_cell.empty() || v.v >= fn_.val_to_adj_cell.size())
-      return nullptr;
-    const uint32_t cell = fn_.val_to_adj_cell[v.v];
-    if (cell == kNone || cell >= fn_.comp_cell.size()) return nullptr;
-    const uint32_t comp = fn_.comp_cell[cell];
+    const uint32_t comp = find_comp_cell(fn_, v);
     return comp == kNone ? nullptr : f_.adj + fn_.adj_cell_offset[comp];
   };
   using blk::K;
@@ -2303,6 +2310,18 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     const uint64_t m = ensure_if_mask(mr.slot, n);
     return mr.want_true ? m : (~m & all_mask);
   };
+  const auto dispatch_op = [&](const blk::Instr& I, int64_t n, bool full,
+                               bool masked, uint64_t cur_mask,
+                               auto call_callout, auto call_lane) {
+    if (masked) {
+      for (int64_t l = 0; l < n; ++l)
+        if ((cur_mask >> l) & 1u) call_lane(l, 1);
+    } else if (full && I.callout) {
+      call_callout();
+    } else {
+      call_lane(0, n);
+    }
+  };
   // Runs one instruction over n lanes; false when a lane fails.
   const auto step = [&](const blk::Instr& I, int64_t n, bool full,
                         uint64_t cur_mask, uint64_t all_mask) -> bool {
@@ -2312,53 +2331,42 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       case K::IfEnd:
         return true;
       case K::Unary:
-        if (masked) {
-          const double* a = tile(I.a);
-          double* y = tile(I.y);
-          auto fn_lane = reinterpret_cast<blk::UnaryLoop>(I.lane);
-          for (int64_t l = 0; l < n; ++l)
-            if ((cur_mask >> l) & 1u) fn_lane(a + l, y + l, 1, I.aux);
-        } else if (full && I.callout) {
-          reinterpret_cast<stanli_jit_block_unary_fn>(
-              const_cast<void*>(I.callout))(tile(I.a), tile(I.y), (int32_t)n);
-        } else {
-          reinterpret_cast<blk::UnaryLoop>(I.lane)(tile(I.a), tile(I.y), n,
-                                                   I.aux);
-        }
+        dispatch_op(
+            I, n, full, masked, cur_mask,
+            [&] {
+              reinterpret_cast<stanli_jit_block_unary_fn>(const_cast<void*>(
+                  I.callout))(tile(I.a), tile(I.y), (int32_t)n);
+            },
+            [&](int64_t l, int64_t len) {
+              reinterpret_cast<blk::UnaryLoop>(I.lane)(
+                  tile(I.a) + l, tile(I.y) + l, len, I.aux);
+            });
         break;
       case K::Binary:
-        if (masked) {
-          const double* a = tile(I.a);
-          const double* b = tile(I.b);
-          double* y = tile(I.y);
-          auto fn_lane = reinterpret_cast<blk::BinaryLoop>(I.lane);
-          for (int64_t l = 0; l < n; ++l)
-            if ((cur_mask >> l) & 1u) fn_lane(a + l, b + l, y + l, 1);
-        } else if (full && I.callout) {
-          reinterpret_cast<stanli_jit_block_binary_fn>(const_cast<void*>(
-              I.callout))(tile(I.a), tile(I.b), tile(I.y), (int32_t)n);
-        } else {
-          reinterpret_cast<blk::BinaryLoop>(I.lane)(tile(I.a), tile(I.b),
-                                                    tile(I.y), n);
-        }
+        dispatch_op(
+            I, n, full, masked, cur_mask,
+            [&] {
+              reinterpret_cast<stanli_jit_block_binary_fn>(const_cast<void*>(
+                  I.callout))(tile(I.a), tile(I.b), tile(I.y), (int32_t)n);
+            },
+            [&](int64_t l, int64_t len) {
+              reinterpret_cast<blk::BinaryLoop>(I.lane)(
+                  tile(I.a) + l, tile(I.b) + l, tile(I.y) + l, len);
+            });
         break;
       case K::LogMix:
-        if (masked) {
-          const double* a = tile(I.a);
-          const double* b = tile(I.b);
-          const double* c = tile(I.c);
-          double* y = tile(I.y);
-          auto fn_lane = reinterpret_cast<blk::TernaryLoop>(I.lane);
-          for (int64_t l = 0; l < n; ++l)
-            if ((cur_mask >> l) & 1u) fn_lane(a + l, b + l, c + l, y + l, 1);
-        } else if (full && I.callout) {
-          reinterpret_cast<stanli_jit_block_ternary_fn>(
-              const_cast<void*>(I.callout))(tile(I.a), tile(I.b), tile(I.c),
-                                            tile(I.y), (int32_t)n);
-        } else {
-          reinterpret_cast<blk::TernaryLoop>(I.lane)(tile(I.a), tile(I.b),
-                                                     tile(I.c), tile(I.y), n);
-        }
+        dispatch_op(
+            I, n, full, masked, cur_mask,
+            [&] {
+              reinterpret_cast<stanli_jit_block_ternary_fn>(
+                  const_cast<void*>(I.callout))(tile(I.a), tile(I.b), tile(I.c),
+                                                tile(I.y), (int32_t)n);
+            },
+            [&](int64_t l, int64_t len) {
+              reinterpret_cast<blk::TernaryLoop>(I.lane)(
+                  tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.y) + l,
+                  len);
+            });
         break;
       case K::AccLogMix: {
         if (masked) {
@@ -2536,40 +2544,28 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
             if ((cur_mask >> l) & 1u) d[l] = 0.0;
         }
         break;
-      case K::AccAdd: {
-        const double* __restrict a = tile(I.a);
+      case K::AccAdd:
+      case K::AccLp: {
+        const bool is_lp = I.k == K::AccLp;
+        const double* __restrict a = is_lp ? nullptr : tile(I.a);
         double* __restrict d = tile(I.da);
         const bool mcell = masked && is_local_cell(I.da);
         if (mcell) {
-          if (I.asg) {
-            for (int64_t l = 0; l < n; ++l)
-              if ((cur_mask >> l) & 1u) d[l] = a[l];
-          } else {
-            for (int64_t l = 0; l < n; ++l)
-              if ((cur_mask >> l) & 1u) d[l] += a[l];
+          for (int64_t l = 0; l < n; ++l) {
+            if (!((cur_mask >> l) & 1u)) continue;
+            const double v = is_lp ? lp_adj : a[l];
+            if (I.asg)
+              d[l] = v;
+            else
+              d[l] += v;
           }
         } else if (I.asg) {
-          std::memcpy(d, a, (size_t)n * sizeof(double));
+          if (is_lp)
+            std::fill_n(d, n, lp_adj);
+          else
+            std::memcpy(d, a, (size_t)n * sizeof(double));
         } else {
-          for (int64_t l = 0; l < n; ++l) d[l] += a[l];
-        }
-        break;
-      }
-      case K::AccLp: {
-        double* d = tile(I.da);
-        const bool mcell = masked && is_local_cell(I.da);
-        if (mcell) {
-          if (I.asg) {
-            for (int64_t l = 0; l < n; ++l)
-              if ((cur_mask >> l) & 1u) d[l] = lp_adj;
-          } else {
-            for (int64_t l = 0; l < n; ++l)
-              if ((cur_mask >> l) & 1u) d[l] += lp_adj;
-          }
-        } else if (I.asg) {
-          std::fill_n(d, n, lp_adj);
-        } else {
-          for (int64_t l = 0; l < n; ++l) d[l] += lp_adj;
+          for (int64_t l = 0; l < n; ++l) d[l] += is_lp ? lp_adj : a[l];
         }
         break;
       }
@@ -2911,25 +2907,25 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     if (chunk_reduce) {
       double tent_lp = f_.lp, tent_lp_comp = f_.lp_comp;
       bool ok = true;
+      auto apply_if_mask = [&](const blk::Prog::MaskRef& mr,
+                               const double*& v) -> bool {
+        const uint64_t am = ref_mask(mr, 64, ~uint64_t{0});
+        if (am == 0) return false;
+        if (am != ~uint64_t{0}) {
+          for (int64_t l = 0; l < 64; ++l)
+            tmpA[l] = ((am >> l) & 1u) ? v[l] : -0.0;
+          v = tmpA;
+        }
+        return true;
+      };
       for (size_t k = 0; k < plan.target_adds.size(); ++k) {
         const double* tv = tile(p.target_tiles[k]);
-        if (p.has_if_mask && p.target_masks[k].slot >= 0) {
-          const uint64_t am = ref_mask(p.target_masks[k], 64, ~uint64_t{0});
-          if (am == 0) continue;
-          if (am != ~uint64_t{0}) {
-            for (int64_t l = 0; l < 64; ++l)
-              tmpA[l] = ((am >> l) & 1u) ? tv[l] : -0.0;
-            tv = tmpA;
-          }
-        }
+        if (p.has_if_mask && p.target_masks[k].slot >= 0 &&
+            !apply_if_mask(p.target_masks[k], tv))
+          continue;
         const double cs = chunk_reduce_64_plain(tv);
-        if (plan.target_adds[k].compensated) {
-          if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
-                                      tent_lp_comp)) {
-            ok = false;
-            break;
-          }
-        } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
+        if (!try_combine_chunk(plan.target_adds[k].compensated, tent_lp,
+                               tent_lp_comp, cs)) {
           ok = false;
           break;
         }
@@ -2941,13 +2937,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       for (size_t k = 0; ok && k < n_sh; ++k) {
         const double* sv = tile(p.shadow0 + (int32_t)k);
         if (p.has_if_mask && p.shadow_mask[k].slot >= 0) {
-          const uint64_t am = ref_mask(p.shadow_mask[k], 64, ~uint64_t{0});
-          if (am == 0) continue;
-          if (am != ~uint64_t{0}) {
-            for (int64_t l = 0; l < 64; ++l)
-              tmpA[l] = ((am >> l) & 1u) ? sv[l] : -0.0;
-            sv = tmpA;
-          }
+          if (!apply_if_mask(p.shadow_mask[k], sv)) continue;
         } else if (p.shadow_partial[k]) {
           const uint8_t* msk = sc.smask.data() + k * kTile;
           bool any = false;
@@ -2965,11 +2955,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         const double* comp = sc.shadows[k].comp;
         auto& tc = sc.tent_cells[sc.shadows[k].tent];
         const double cs = chunk_reduce_64_plain(sv);
-        if (comp) {
-          if (!try_combine_chunk_comp(tc.s, tc.e, cs, tc.s, tc.e)) ok = false;
-        } else if (!try_combine_chunk_plain(tc.s, cs, tc.s)) {
-          ok = false;
-        }
+        if (!try_combine_chunk(comp != nullptr, tc.s, tc.e, cs)) ok = false;
       }
       if (ok) {
         if (!plan.target_adds.empty()) {
@@ -3350,11 +3336,7 @@ struct DirectEval : ColdCtx {
     return (uint32_t)fn_.adj_cell_offset[fn_.val_to_adj_cell[v.v]];
   }
   uint32_t comp_off(ValueId v) const {
-    if (fn_.comp_cell.empty() || v.v >= fn_.val_to_adj_cell.size())
-      return kNone;
-    const uint32_t cell = fn_.val_to_adj_cell[v.v];
-    if (cell == kNone || cell >= fn_.comp_cell.size()) return kNone;
-    const uint32_t comp = fn_.comp_cell[cell];
+    const uint32_t comp = find_comp_cell(fn_, v);
     return comp == kNone ? kNone : (uint32_t)fn_.adj_cell_offset[comp];
   }
   bool filled_const(OpId oi) const {
@@ -3444,6 +3426,31 @@ struct DirectEval : ColdCtx {
     return 0;
   }
 
+  static void accum_vec(double* c, const double* sv, int64_t ld, bool ow) {
+    if (ld == 1) {
+      if (ow)
+        c[0] = sv[0];
+      else
+        c[0] += sv[0];
+    } else if (ow) {
+      if (ld > 0) std::memcpy(c, sv, (size_t)ld * sizeof(double));
+    } else {
+      for (int64_t n = 0; n < ld; ++n) c[n] += sv[n];
+    }
+  }
+  static void accum_fill(double* c, double v, int64_t ld, bool ow) {
+    if (ld == 1) {
+      if (ow)
+        c[0] = v;
+      else
+        c[0] += v;
+    } else if (ow) {
+      if (ld > 0) std::fill_n(c, ld, v);
+    } else {
+      for (int64_t n = 0; n < ld; ++n) c[n] += v;
+    }
+  }
+
   void exec_adj_accum_fast(const Op& op) const {
     if (op.flags & kCompensated) {
       if ((AdjMode)op.sub == AdjMode::TernaryRule &&
@@ -3495,27 +3502,14 @@ struct DirectEval : ColdCtx {
         double* const c = C(dst);
         const double* const sv = V(src);
         const int64_t ld = L(dst), ls = L(src);
-        if (ld == 1 && ls == 1) {
-          if (ow)
-            c[0] = sv[0];
-          else
-            c[0] += sv[0];
-        } else if (ld == ls) {
-          if (ow) {
-            if (ld > 0) std::memcpy(c, sv, (size_t)ld * sizeof(double));
-          } else {
-            for (int64_t n = 0; n < ld; ++n) c[n] += sv[n];
-          }
+        if (ld == ls) {
+          accum_vec(c, sv, ld, ow);
         } else if (ld == 1) {
           double acc = ow ? 0.0 : c[0];
           for (int64_t n = 0; n < ls; ++n) acc += sv[n];
           c[0] = acc;
         } else if (ls == 1) {
-          if (ow) {
-            if (ld > 0) std::fill_n(c, ld, sv[0]);
-          } else {
-            for (int64_t n = 0; n < ld; ++n) c[n] += sv[0];
-          }
+          accum_fill(c, sv[0], ld, ow);
         } else {
           throw std::logic_error("StanLIR: adjoint size mismatch");
         }
@@ -3523,45 +3517,17 @@ struct DirectEval : ColdCtx {
       }
       case AdjMode::Assign: {
         const ValueId dst = in(op, 0), src = in(op, 1);
-        double* const c = C(dst);
-        const int64_t ld = L(dst);
-        if (ld == 1)
-          c[0] = V(src)[0];
-        else if (ld > 1)
-          std::memcpy(c, V(src), (size_t)ld * sizeof(double));
+        accum_vec(C(dst), V(src), L(dst), true);
         return;
       }
       case AdjMode::Slice: {
         const ValueId dst = in(op, 0), src = in(op, 1);
-        double* const c = C(dst);
-        const double* const sv = V(src) + op.aux;
-        const int64_t ld = L(dst);
-        if (ld == 1) {
-          if (ow)
-            c[0] = sv[0];
-          else
-            c[0] += sv[0];
-        } else if (ow) {
-          if (ld > 0) std::memcpy(c, sv, (size_t)ld * sizeof(double));
-        } else {
-          for (int64_t n = 0; n < ld; ++n) c[n] += sv[n];
-        }
+        accum_vec(C(dst), V(src) + op.aux, L(dst), ow);
         return;
       }
       case AdjMode::Lp: {
         const ValueId dst = in(op, 0);
-        double* const c = C(dst);
-        const int64_t ld = L(dst);
-        if (ld == 1) {
-          if (ow)
-            c[0] = f_.lp_adj;
-          else
-            c[0] += f_.lp_adj;
-        } else if (ow) {
-          if (ld > 0) std::fill_n(c, ld, f_.lp_adj);
-        } else {
-          for (int64_t n = 0; n < ld; ++n) c[n] += f_.lp_adj;
-        }
+        accum_fill(C(dst), f_.lp_adj, L(dst), ow);
         return;
       }
       case AdjMode::Index: {
@@ -3628,34 +3594,25 @@ struct DirectEval : ColdCtx {
         const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
         if (len == 1) {
           const double t = V(seed)[0];
-          if (bop == BinaryOp::Add) {
+          auto apply_pair = [&](double ga, double gb) {
             if (ow) {
-              if (ca) ca[0] = t;
-              if (cb) cb[0] = t;
+              if (ca) ca[0] = ga;
+              if (cb) cb[0] = gb;
             } else {
-              if (ca) ca[0] += t;
-              if (cb) cb[0] += t;
+              if (ca) ca[0] += ga;
+              if (cb) cb[0] += gb;
             }
+          };
+          if (bop == BinaryOp::Add) {
+            apply_pair(t, t);
             return;
           }
           if (bop == BinaryOp::Sub) {
-            if (ow) {
-              if (ca) ca[0] = t;
-              if (cb) cb[0] = -t;
-            } else {
-              if (ca) ca[0] += t;
-              if (cb) cb[0] -= t;
-            }
+            apply_pair(t, -t);
             return;
           }
           if (bop == BinaryOp::Mul) {
-            if (ow) {
-              if (ca) ca[0] = t * V(b)[0];
-              if (cb) cb[0] = t * V(a)[0];
-            } else {
-              if (ca) ca[0] += t * V(b)[0];
-              if (cb) cb[0] += t * V(a)[0];
-            }
+            apply_pair(t * V(b)[0], t * V(a)[0]);
             return;
           }
         }
@@ -4015,26 +3972,23 @@ struct DirectEval : ColdCtx {
     throw std::logic_error("StanLIR: bad tape op");
   }
 
+  static void zero_small(double* p, int64_t n) {
+    if (n <= 16) {
+      for (int64_t k = 0; k < n; ++k) p[k] = 0.0;
+    } else {
+      std::memset(p, 0, (size_t)n * sizeof(double));
+    }
+  }
+
   int32_t exec_adj_zero(const Op& op) {
     if (op.law & kAdjZeroPrefix) {
-      if (!f_.skip_adj_zero_prefix && op.aux > 0) {
-        if (op.aux <= 16) {
-          for (uint32_t k = 0; k < op.aux; ++k) f_.adj[k] = 0.0;
-        } else {
-          std::memset(f_.adj, 0, (size_t)op.aux * sizeof(double));
-        }
-      }
+      if (!f_.skip_adj_zero_prefix && op.aux > 0) zero_small(f_.adj, op.aux);
       return 0;
     }
     const ValueId v = in(op, 0);
     double* c = C(v);
     if (op.n_in == 1) {
-      const int64_t len = L(v);
-      if (len <= 16) {
-        for (int64_t k = 0; k < len; ++k) c[k] = 0.0;
-      } else {
-        std::memset(c, 0, (size_t)len * sizeof(double));
-      }
+      zero_small(c, L(v));
     } else if (op.law & kAdjZeroRange) {
       const CheckedRange r =
           checked_range(V(in(op, 1))[0], V(in(op, 2))[0], L(v));
@@ -4412,13 +4366,16 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     for (auto& ib : idx_backups)
       std::memcpy(ib.saved.data(), f.adj + ib.off,
                   (size_t)ib.len * sizeof(double));
-    const auto restore = [&]() {
+    const auto restore_lp_sh = [&]() {
       f.lp = saved_lp;
       f.lp_comp = saved_lp_comp;
       for (auto& sh : shadows) {
         *sh.cell = sh.saved_s;
         if (sh.comp) *sh.comp = sh.saved_e;
       }
+    };
+    const auto restore = [&]() {
+      restore_lp_sh();
       for (const auto& ib : idx_backups)
         std::memcpy(f.adj + ib.off, ib.saved.data(),
                     (size_t)ib.len * sizeof(double));
@@ -4451,24 +4408,13 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       return vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache,
                                 iv_val, lo, s, failed_at + 1);
     }
-    f.lp = saved_lp;
-    f.lp_comp = saved_lp_comp;
-    for (auto& sh : shadows) {
-      *sh.cell = sh.saved_s;
-      if (sh.comp) *sh.comp = sh.saved_e;
-    }
+    restore_lp_sh();
     double tent_lp = f.lp, tent_lp_comp = f.lp_comp;
     bool ok = true;
     for (const auto& ts : cap.target_sites) {
       if (!ts.any) continue;
       const double cs = chunk_reduce_64_plain(ts.vals.data());
-      if (ts.compensated) {
-        if (!try_combine_chunk_comp(tent_lp, tent_lp_comp, cs, tent_lp,
-                                    tent_lp_comp)) {
-          ok = false;
-          break;
-        }
-      } else if (!try_combine_chunk_plain(tent_lp, cs, tent_lp)) {
+      if (!try_combine_chunk(ts.compensated, tent_lp, tent_lp_comp, cs)) {
         ok = false;
         break;
       }
@@ -4478,11 +4424,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       const auto& sh = shadows[k];
       const double cs = chunk_reduce_64_plain(sh.vals.data());
       double ns = sh.saved_s, ne = sh.saved_e;
-      if (sh.comp) {
-        if (!try_combine_chunk_comp(ns, ne, cs, ns, ne)) ok = false;
-      } else if (!try_combine_chunk_plain(ns, cs, ns)) {
-        ok = false;
-      }
+      if (!try_combine_chunk(sh.comp != nullptr, ns, ne, cs)) ok = false;
       tent_sh[k] = {ns, ne};
     }
     if (ok) {
@@ -4620,6 +4562,12 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     throw std::logic_error("StanLIR: call layout_values before running");
   vals_.assign((size_t)m.n_vals, 0.0);
   poison_doubles(vals_.data(), vals_.size());
+  const auto values = [&](const std::vector<ValueId>& vs) {
+    std::vector<CellAt> out;
+    for (ValueId v : vs)
+      out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
+    return out;
+  };
   if (ad.fwdbwd_fn != kNone || ad.bwd_fn != kNone) {
     const uint32_t adj_fn = ad.fwdbwd_fn != kNone ? ad.fwdbwd_fn : ad.bwd_fn;
     const uint32_t io_fn = ad.fwdbwd_fn != kNone ? ad.fwdbwd_fn : ad.fwd_fn;
@@ -4639,12 +4587,6 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     };
     param_cells_ = cells(m.functions[io_fn].params);
     result_cells_ = cells(m.functions[io_fn].results);
-    const auto values = [&](const std::vector<ValueId>& vs) {
-      std::vector<CellAt> out;
-      for (ValueId v : vs)
-        out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
-      return out;
-    };
     param_vals_ = values(m.functions[io_fn].params);
     result_vals_ = values(m.functions[io_fn].results);
     if (ad.fwdbwd_fn != kNone && adj_zero_ == 0) {
@@ -4718,12 +4660,6 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     }
   }
   if (lp_fn_ != kNone) {
-    const auto values = [&](const std::vector<ValueId>& vs) {
-      std::vector<CellAt> out;
-      for (ValueId v : vs)
-        out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
-      return out;
-    };
     plain_param_vals_ = values(m.functions[lp_fn_].params);
     plain_result_vals_ = values(m.functions[lp_fn_].results);
   }
@@ -4810,14 +4746,21 @@ void InterpRunner::poison_all_adj() noexcept {
 }
 #endif
 
+namespace {
+inline int64_t sum_value_sizes(const Module& m,
+                               const std::vector<ValueId>& vs) noexcept {
+  int64_t n = 0;
+  for (ValueId v : vs) n += m.type(v).size();
+  return n;
+}
+}  // namespace
+
 int64_t InterpRunner::n_params() const {
   const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
                       : ad_.fwd_fn != kNone  ? ad_.fwd_fn
                       : lp_fn_ != kNone      ? lp_fn_
                                              : wa_fn_;
-  int64_t n = 0;
-  for (ValueId p : m_.functions[fn].params) n += m_.type(p).size();
-  return n;
+  return sum_value_sizes(m_, m_.functions[fn].params);
 }
 
 int64_t InterpRunner::n_results() const {
@@ -4825,9 +4768,7 @@ int64_t InterpRunner::n_results() const {
                       : ad_.fwd_fn != kNone  ? ad_.fwd_fn
                       : lp_fn_ != kNone      ? lp_fn_
                                              : wa_fn_;
-  int64_t n = 0;
-  for (ValueId r : m_.functions[fn].results) n += m_.type(r).size();
-  return n;
+  return sum_value_sizes(m_, m_.functions[fn].results);
 }
 
 // Inline: a small model's whole evaluation costs a few times this setup,
@@ -4862,6 +4803,65 @@ inline void copy_values(double* dst, const double* src, int64_t n) {
     std::memcpy(dst, src, (size_t)n * sizeof(double));
   }
 }
+
+inline void load_cell_ranges(double* vals, const CellAt* cells, size_t n,
+                             const double* src) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    const CellAt p = cells[i];
+    copy_values(vals + p.off, src, p.len);
+    src += p.len;
+  }
+}
+
+template <bool Negate = false>
+inline void store_cell_ranges(double* dst, const double* adj,
+                              const CellAt* cells, size_t n,
+                              bool zero_missing = true) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    const CellAt p = cells[i];
+    if (p.off >= 0) {
+      if constexpr (Negate) {
+        for (int64_t k = 0; k < p.len; ++k) dst[k] = -adj[p.off + k];
+      } else {
+        copy_values(dst, adj + p.off, p.len);
+      }
+    } else if (zero_missing) {
+      for (int64_t k = 0; k < p.len; ++k) dst[k] = Negate ? -0.0 : 0.0;
+    }
+    dst += p.len;
+  }
+}
+
+inline void add_seed_cells(double* adj, const CellAt* cells, size_t n,
+                           const double* seeds) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    const CellAt r = cells[i];
+    if (r.off >= 0) {
+      double* c = adj + r.off;
+      for (int64_t k = 0; k < r.len; ++k) c[k] += seeds[k];
+    }
+    seeds += r.len;
+  }
+}
+
+inline void copy_cell_vals(double* dst, const double* vals, const CellAt* cells,
+                           size_t n) noexcept {
+  for (size_t i = 0; i < n; ++i) {
+    const CellAt r = cells[i];
+    copy_values(dst, vals + r.off, r.len);
+    dst += r.len;
+  }
+}
+
+inline void copy_fn_results(const Module& m, uint32_t fn, const double* vals,
+                            double* out) noexcept {
+  for (ValueId r : m.functions[fn].results) {
+    const int64_t len = m.type(r).size();
+    std::memcpy(out, vals + m.val_offset[r.v], (size_t)len * sizeof(double));
+    out += len;
+  }
+}
+
 }  // namespace
 
 // Runs fn through direct_'s entry `entry` when its code is current, and
@@ -4923,11 +4923,7 @@ inline void prepare_fast_frame(IrFrame* f, EvalState* ev, int32_t mode,
 }
 #endif
 
-}  // namespace
-
-struct InterpRunner::FastGradState {
-  static constexpr size_t kMaxInlineScalars = 16;
-
+struct FastStateBase {
   IrFrame* frame = nullptr;
   EvalState* eval = nullptr;
   JitDirect::EntryFn fwd = nullptr;
@@ -4945,36 +4941,87 @@ struct InterpRunner::FastGradState {
   size_t n_poison_vals = 0;
 #endif
   const CellAt* param_vals = nullptr;
-  const CellAt* param_cells = nullptr;
   size_t n_param_vals = 0;
+  const CellAt* param_cells = nullptr;
   size_t n_param_cells = 0;
+
+  void clear_base() noexcept {
+    exec = nullptr;
+    fwd = nullptr;
+    bwd = nullptr;
+    base = nullptr;
+  }
+
+  void bind_common(IrFrame* f, EvalState* e, const JitDirect& d,
+                   const std::vector<double>& vals_buf,
+                   const std::vector<double>& adj_buf, int64_t adj_zero_count,
+                   const std::vector<CellAt>& pv,
+                   const std::vector<CellAt>& pc) noexcept {
+    frame = f;
+    eval = e;
+    base = d.base;
+    expected_data = f->data;
+    vals = const_cast<double*>(vals_buf.data());
+    adj = const_cast<double*>(adj_buf.data());
+    adj_zero = static_cast<size_t>(adj_zero_count);
+    param_vals = pv.data();
+    n_param_vals = pv.size();
+    param_cells = pc.data();
+    n_param_cells = pc.size();
+  }
+
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  void bind_poison(
+      size_t n_adj_in, size_t n_params_in,
+      const std::vector<std::pair<int64_t, int64_t>>& pv) noexcept {
+    n_adj = n_adj_in;
+    n_total_params = n_params_in;
+    poison_vals = pv.data();
+    n_poison_vals = pv.size();
+  }
+#endif
+
+#ifdef STANLI_HAS_JIT
+  static inline bool current(const FastStateBase& s) noexcept {
+    return fast_exec_current(s.exec, s.frame, s.expected_data);
+  }
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  static inline void poison_vals_if_on(const FastStateBase& s) noexcept {
+    if (!poison_scratch_enabled()) return;
+    double* b = s.vals;
+    for (size_t i = 0; i < s.n_poison_vals; ++i)
+      poison_doubles_unchecked(b + s.poison_vals[i].first,
+                               static_cast<size_t>(s.poison_vals[i].second -
+                                                   s.poison_vals[i].first));
+  }
+  static inline void poison_adj_if_on(const FastStateBase& s) noexcept {
+    if (poison_scratch_enabled()) poison_doubles_unchecked(s.adj, s.n_adj);
+  }
+  static inline void poison_grad_if_on(const FastStateBase& s, const double* q,
+                                       double* lp_out, double* grad_out,
+                                       size_t n) noexcept {
+    if (lp_out) poison_double(*lp_out);
+    if (grad_out && !poison_ranges_overlap(grad_out, n, q, n))
+      poison_doubles(grad_out, n);
+  }
+#endif
+#endif
+};
+
+}  // namespace
+
+struct InterpRunner::FastGradState : FastStateBase {
+  static constexpr size_t kMaxInlineScalars = 16;
+
   size_t n_scalar = 0;
   int64_t val_offs[kMaxInlineScalars]{};
   int64_t adj_offs[kMaxInlineScalars]{};
   FastGradFn fn;
 
 #ifdef STANLI_HAS_JIT
-  static inline bool current(const FastGradState& s) noexcept {
-    return fast_exec_current(s.exec, s.frame, s.expected_data);
-  }
-
   static inline void prepare(const FastGradState& s) noexcept {
     prepare_fast_frame(s.frame, s.eval, 0, false, true, 1.0);
   }
-
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  static inline void poison_vals_if_on(const FastGradState& s) noexcept {
-    if (!poison_scratch_enabled()) return;
-    double* base = s.vals;
-    for (size_t i = 0; i < s.n_poison_vals; ++i)
-      poison_doubles_unchecked(base + s.poison_vals[i].first,
-                               static_cast<size_t>(s.poison_vals[i].second -
-                                                   s.poison_vals[i].first));
-  }
-  static inline void poison_adj_if_on(const FastGradState& s) noexcept {
-    if (poison_scratch_enabled()) poison_doubles_unchecked(s.adj, s.n_adj);
-  }
-#endif
 
   template <bool Negate>
   static int32_t joint_scalar(void* ctx, const double* q, double* lp_out,
@@ -4989,103 +5036,46 @@ struct InterpRunner::FastGradState {
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_vals_if_on(s);
     poison_adj_if_on(s);
-    if (lp_out) poison_double(*lp_out);
-    if (grad_out && !poison_ranges_overlap(grad_out, n, q, n))
-      poison_doubles(grad_out, n);
+    poison_grad_if_on(s, q, lp_out, grad_out, n);
 #endif
     for (size_t i = 0; i < n; ++i) vals[s.val_offs[i]] = q[i];
     zero_values(adj, s.adj_zero);
     if (stanli::call_jit(s.fwd, s.frame, s.base) != 0) [[unlikely]]
       return 1;
-    if constexpr (Negate) {
-      for (size_t i = 0; i < n; ++i) grad_out[i] = -adj[s.adj_offs[i]];
-      *lp_out = -s.frame->lp;
-    } else {
-      for (size_t i = 0; i < n; ++i) grad_out[i] = adj[s.adj_offs[i]];
-      *lp_out = s.frame->lp;
-    }
-    return 0;
-  }
-
-  template <bool Negate>
-  static void write_out(const FastGradState& s, double* lp_out,
-                        double* grad_out) noexcept {
-    double* adj = s.adj;
-    for (size_t i = 0; i < s.n_param_cells; ++i) {
-      const auto p = s.param_cells[i];
-      if (p.off >= 0) {
-        if constexpr (Negate) {
-          for (int64_t k = 0; k < p.len; ++k) grad_out[k] = -adj[p.off + k];
-        } else {
-          copy_values(grad_out, adj + p.off, p.len);
-        }
-      } else {
-        for (int64_t k = 0; k < p.len; ++k) grad_out[k] = Negate ? -0.0 : 0.0;
-      }
-      grad_out += p.len;
-    }
+    for (size_t i = 0; i < n; ++i)
+      grad_out[i] = Negate ? -adj[s.adj_offs[i]] : adj[s.adj_offs[i]];
     *lp_out = Negate ? -s.frame->lp : s.frame->lp;
-  }
-
-  template <bool Negate>
-  static int32_t joint(void* ctx, const double* q, double* lp_out,
-                       double* grad_out) noexcept {
-    const auto& s = *static_cast<const FastGradState*>(ctx);
-    if (!current(s)) [[unlikely]]
-      return -1;
-    prepare(s);
-    double* vals = s.vals;
-#ifdef STANLI_HAVE_POISON_SCRATCH
-    poison_vals_if_on(s);
-    poison_adj_if_on(s);
-    if (lp_out) poison_double(*lp_out);
-    if (grad_out &&
-        !poison_ranges_overlap(grad_out, s.n_total_params, q, s.n_total_params))
-      poison_doubles(grad_out, s.n_total_params);
-#endif
-    for (size_t i = 0; i < s.n_param_vals; ++i) {
-      const auto p = s.param_vals[i];
-      copy_values(vals + p.off, q, p.len);
-      q += p.len;
-    }
-    zero_values(s.adj, s.adj_zero);
-    if (stanli::call_jit(s.fwd, s.frame, s.base) != 0) [[unlikely]]
-      return 1;
-    write_out<Negate>(s, lp_out, grad_out);
     return 0;
   }
 
-  template <bool Negate>
-  static int32_t split(void* ctx, const double* q, double* lp_out,
-                       double* grad_out) noexcept {
+  template <bool Negate, bool Split>
+  static int32_t eval_full(void* ctx, const double* q, double* lp_out,
+                           double* grad_out) noexcept {
     const auto& s = *static_cast<const FastGradState*>(ctx);
     if (!current(s)) [[unlikely]]
       return -1;
     prepare(s);
-    double* vals = s.vals;
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_vals_if_on(s);
-    if (lp_out) poison_double(*lp_out);
-    if (grad_out &&
-        !poison_ranges_overlap(grad_out, s.n_total_params, q, s.n_total_params))
-      poison_doubles(grad_out, s.n_total_params);
+    if constexpr (!Split) poison_adj_if_on(s);
+    poison_grad_if_on(s, q, lp_out, grad_out, s.n_total_params);
 #endif
-    for (size_t i = 0; i < s.n_param_vals; ++i) {
-      const auto p = s.param_vals[i];
-      copy_values(vals + p.off, q, p.len);
-      q += p.len;
-    }
+    load_cell_ranges(s.vals, s.param_vals, s.n_param_vals, q);
+    if constexpr (!Split) zero_values(s.adj, s.adj_zero);
     if (stanli::call_jit(s.fwd, s.frame, s.base) != 0) [[unlikely]]
       return 1;
+    if constexpr (Split) {
 #ifdef STANLI_HAVE_POISON_SCRATCH
-    poison_adj_if_on(s);
+      poison_adj_if_on(s);
 #endif
-    zero_values(s.adj, s.adj_zero);
-    s.frame->lp_adj = 1.0;
-    s.frame->mode = 0;
-    if (stanli::call_jit(s.bwd, s.frame, s.base) != 0) [[unlikely]]
-      return 1;
-    write_out<Negate>(s, lp_out, grad_out);
+      zero_values(s.adj, s.adj_zero);
+      s.frame->lp_adj = 1.0;
+      s.frame->mode = 0;
+      if (stanli::call_jit(s.bwd, s.frame, s.base) != 0) [[unlikely]]
+        return 1;
+    }
+    store_cell_ranges<Negate>(grad_out, s.adj, s.param_cells, s.n_param_cells);
+    *lp_out = Negate ? -s.frame->lp : s.frame->lp;
     return 0;
   }
 #endif
@@ -5093,10 +5083,7 @@ struct InterpRunner::FastGradState {
 
 void InterpRunner::update_fast_grad() {
   if (fast_grad_) {
-    fast_grad_->exec = nullptr;
-    fast_grad_->fwd = nullptr;
-    fast_grad_->bwd = nullptr;
-    fast_grad_->base = nullptr;
+    fast_grad_->clear_base();
     fast_grad_->fn = FastGradFn{};
   }
 #ifdef STANLI_HAS_JIT
@@ -5108,25 +5095,14 @@ void InterpRunner::update_fast_grad() {
   if (!JitRunner::current(direct_)) return;
   if (!fast_grad_) fast_grad_ = std::make_shared<FastGradState>();
   FastGradState* s = fast_grad_.get();
-  s->frame = &frame_;
-  s->eval = &eval_;
+  s->bind_common(&frame_, &eval_, direct_, vals_, adj_, adj_zero_, param_vals_,
+                 param_cells_);
   s->fwd = direct_.fwd;
   s->bwd = ad_.fwdbwd_fn != kNone ? nullptr : direct_.bwd;
-  s->base = direct_.base;
-  s->expected_data = frame_.data;
-  s->vals = vals_.data();
-  s->adj = adj_.data();
-  s->adj_zero = static_cast<size_t>(adj_zero_);
 #ifdef STANLI_HAVE_POISON_SCRATCH
-  s->n_adj = adj_.size();
-  s->n_total_params = static_cast<size_t>(n_total_params_);
-  s->poison_vals = poison_vals_ranges_.data();
-  s->n_poison_vals = poison_vals_ranges_.size();
+  s->bind_poison(adj_.size(), static_cast<size_t>(n_total_params_),
+                 poison_vals_ranges_);
 #endif
-  s->param_vals = param_vals_.data();
-  s->param_cells = param_cells_.data();
-  s->n_param_vals = param_vals_.size();
-  s->n_param_cells = param_cells_.size();
   s->fn.ctx = s;
   if (ad_.fwdbwd_fn != kNone) {
     bool scalar_ok = param_vals_.size() == param_cells_.size() &&
@@ -5145,12 +5121,12 @@ void InterpRunner::update_fast_grad() {
       s->fn.fn = &FastGradState::joint_scalar<false>;
       s->fn.fn_neg = &FastGradState::joint_scalar<true>;
     } else {
-      s->fn.fn = &FastGradState::joint<false>;
-      s->fn.fn_neg = &FastGradState::joint<true>;
+      s->fn.fn = &FastGradState::eval_full<false, false>;
+      s->fn.fn_neg = &FastGradState::eval_full<true, false>;
     }
   } else {
-    s->fn.fn = &FastGradState::split<false>;
-    s->fn.fn_neg = &FastGradState::split<true>;
+    s->fn.fn = &FastGradState::eval_full<false, true>;
+    s->fn.fn_neg = &FastGradState::eval_full<true, true>;
   }
   s->exec = direct_.exec;
 #endif
@@ -5160,30 +5136,10 @@ FastGradFn InterpRunner::fast_grad() const noexcept {
   return fast_grad_ ? fast_grad_->fn : FastGradFn{};
 }
 
-struct InterpRunner::FastCallbackState {
+struct InterpRunner::FastCallbackState : FastStateBase {
   InterpRunner* owner = nullptr;
-  IrFrame* frame = nullptr;
-  EvalState* eval = nullptr;
-  const void* base = nullptr;
-  const void* exec = nullptr;
-  const double* expected_data = nullptr;
-  JitDirect::EntryFn fwd = nullptr;
-  JitDirect::EntryFn bwd = nullptr;
   JitDirect::EntryFn plain = nullptr;
   JitDirect::JacobianFn jac = nullptr;
-  double* vals = nullptr;
-  double* adj = nullptr;
-  size_t adj_zero = 0;
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  size_t n_adj = 0;
-  size_t n_total_params = 0;
-  const std::pair<int64_t, int64_t>* poison_vals = nullptr;
-  size_t n_poison_vals = 0;
-#endif
-  const CellAt* param_vals = nullptr;
-  size_t n_param_vals = 0;
-  const CellAt* param_cells = nullptr;
-  size_t n_param_cells = 0;
   const CellAt* result_cells = nullptr;
   size_t n_result_cells = 0;
   const CellAt* plain_param_vals = nullptr;
@@ -5193,24 +5149,6 @@ struct InterpRunner::FastCallbackState {
   FastCallbackFn fn;
 
 #ifdef STANLI_HAS_JIT
-  static inline bool current(const FastCallbackState& s) noexcept {
-    return fast_exec_current(s.exec, s.frame, s.expected_data);
-  }
-
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  static inline void poison_vals_if_on(const FastCallbackState& s) noexcept {
-    if (!poison_scratch_enabled()) return;
-    double* base = s.vals;
-    for (size_t i = 0; i < s.n_poison_vals; ++i)
-      poison_doubles_unchecked(base + s.poison_vals[i].first,
-                               static_cast<size_t>(s.poison_vals[i].second -
-                                                   s.poison_vals[i].first));
-  }
-  static inline void poison_adj_if_on(const FastCallbackState& s) noexcept {
-    if (poison_scratch_enabled()) poison_doubles_unchecked(s.adj, s.n_adj);
-  }
-#endif
-
   static bool call_values(void* ctx, const double* const* inputs,
                           size_t n_inputs, double* out) {
     const auto& s = *static_cast<const FastCallbackState*>(ctx);
@@ -5230,13 +5168,8 @@ struct InterpRunner::FastCallbackState {
     frame->tape.reset();
     if (rc != 0) [[unlikely]]
       s.owner->rethrow_failure();
-    if (out) {
-      for (size_t r = 0; r < s.n_plain_result_vals; ++r) {
-        const auto& rv = s.plain_result_vals[r];
-        copy_values(out, vals + rv.off, rv.len);
-        out += rv.len;
-      }
-    }
+    if (out)
+      copy_cell_vals(out, vals, s.plain_result_vals, s.n_plain_result_vals);
     return true;
   }
 
@@ -5244,13 +5177,12 @@ struct InterpRunner::FastCallbackState {
     const auto& s = *static_cast<const FastCallbackState*>(ctx);
     if (!current(s)) [[unlikely]]
       return false;
-    IrFrame* frame = s.frame;
-    prepare_fast_frame(frame, s.eval, 0, false, false, 0.0);
+    prepare_fast_frame(s.frame, s.eval, 0, false, false, 0.0);
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_vals_if_on(s);
     poison_adj_if_on(s);
 #endif
-    if (stanli::call_jit(s.jac, frame, s.base, &io) != 0) [[unlikely]]
+    if (stanli::call_jit(s.jac, s.frame, s.base, &io) != 0) [[unlikely]]
       s.owner->rethrow_failure();
     return true;
   }
@@ -5263,48 +5195,30 @@ struct InterpRunner::FastCallbackState {
     IrFrame* frame = s.frame;
     prepare_fast_frame(frame, s.eval, 0, false, !reuse_fwd, 0.0);
     if (!reuse_fwd) {
-      double* vals = s.vals;
 #ifdef STANLI_HAVE_POISON_SCRATCH
       poison_vals_if_on(s);
 #endif
       for (size_t p = 0; p < s.n_param_vals; ++p) {
         const auto& pv = s.param_vals[p];
-        copy_values(vals + pv.off, inputs[p], pv.len);
+        copy_values(s.vals + pv.off, inputs[p], pv.len);
       }
       if (stanli::call_jit(s.fwd, frame, s.base) != 0) [[unlikely]]
         s.owner->rethrow_failure();
     }
-    double* adj = s.adj;
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_adj_if_on(s);
 #endif
-    zero_values(adj, s.adj_zero);
+    zero_values(s.adj, s.adj_zero);
     frame->tape.rewind_cursors();
     frame->lp_adj = 0.0;
     frame->mode = 0;
-    const double* seed = seeds;
-    for (size_t r = 0; r < s.n_result_cells; ++r) {
-      const auto& rc = s.result_cells[r];
-      if (rc.off >= 0) {
-        double* c = adj + rc.off;
-        for (int64_t k = 0; k < rc.len; ++k) c[k] += seed[k];
-      }
-      seed += rc.len;
-    }
+    add_seed_cells(s.adj, s.result_cells, s.n_result_cells, seeds);
 #ifdef STANLI_HAVE_POISON_SCRATCH
     if (grad) poison_doubles(grad, s.n_total_params);
 #endif
     if (stanli::call_jit(s.bwd, frame, s.base) != 0) [[unlikely]]
       s.owner->rethrow_failure();
-    for (size_t p = 0; p < s.n_param_cells; ++p) {
-      const auto& pc = s.param_cells[p];
-      if (pc.off >= 0) {
-        copy_values(grad, adj + pc.off, pc.len);
-      } else {
-        for (int64_t k = 0; k < pc.len; ++k) grad[k] = 0.0;
-      }
-      grad += pc.len;
-    }
+    store_cell_ranges(grad, s.adj, s.param_cells, s.n_param_cells);
     return true;
   }
 #endif
@@ -5312,12 +5226,9 @@ struct InterpRunner::FastCallbackState {
 
 void InterpRunner::update_fast_callback() {
   if (fast_cb_) {
-    fast_cb_->exec = nullptr;
-    fast_cb_->fwd = nullptr;
-    fast_cb_->bwd = nullptr;
+    fast_cb_->clear_base();
     fast_cb_->plain = nullptr;
     fast_cb_->jac = nullptr;
-    fast_cb_->base = nullptr;
     fast_cb_->fn = FastCallbackFn{};
   }
 #ifdef STANLI_HAS_JIT
@@ -5331,28 +5242,17 @@ void InterpRunner::update_fast_callback() {
   if (!fast_cb_) fast_cb_ = std::make_shared<FastCallbackState>();
   FastCallbackState* s = fast_cb_.get();
   s->owner = this;
-  s->frame = &frame_;
-  s->eval = &eval_;
-  s->base = direct_.base;
-  s->expected_data = frame_.data;
-  s->vals = vals_.data();
+  s->bind_common(&frame_, &eval_, direct_, vals_, adj_, adj_zero_, param_vals_,
+                 param_cells_);
   s->fn.ctx = s;
 #ifdef STANLI_HAVE_POISON_SCRATCH
-  s->n_adj = adj_.size();
-  s->n_total_params = static_cast<size_t>(n_total_params_);
-  s->poison_vals = poison_vals_ranges_.data();
-  s->n_poison_vals = poison_vals_ranges_.size();
+  s->bind_poison(adj_.size(), static_cast<size_t>(n_total_params_),
+                 poison_vals_ranges_);
 #endif
   if (has_ad) {
     s->fwd = direct_.fwd;
     s->bwd = direct_.bwd;
     s->jac = direct_.jac;
-    s->adj = adj_.data();
-    s->adj_zero = static_cast<size_t>(adj_zero_);
-    s->param_vals = param_vals_.data();
-    s->n_param_vals = param_vals_.size();
-    s->param_cells = param_cells_.data();
-    s->n_param_cells = param_cells_.size();
     s->result_cells = result_cells_.data();
     s->n_result_cells = result_cells_.size();
     s->fn.vjp_fn = &FastCallbackState::call_vjp;
@@ -5452,11 +5352,8 @@ double InterpRunner::forward(const double* params) {
     poison_working_vals();
     poison_all_adj();
 #endif
-    const double* src = params;
-    for (const CellAt& p : param_vals_) {
-      copy_values(vals_.data() + p.off, src, p.len);
-      src += p.len;
-    }
+    load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+                     params);
     zero_values(adj_.data(), (size_t)adj_zero_);
     frame_.lp_adj = 1.0;
     STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
@@ -5469,10 +5366,8 @@ double InterpRunner::forward(const double* params) {
 #endif
   if (ad_.bwd_fn != kNone) {
     // param_vals_ holds the forward's parameters (the constructor's).
-    for (const CellAt& p : param_vals_) {
-      copy_values(vals_.data() + p.off, params, p.len);
-      params += p.len;
-    }
+    load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+                     params);
     STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
   } else {
     load_params(m_.functions[ad_.fwd_fn], params);
@@ -5498,20 +5393,13 @@ double InterpRunner::gradient(const double* params, double lp_adj,
                              static_cast<size_t>(n_total_params_)))
     poison_doubles(grad, static_cast<size_t>(n_total_params_));
 #endif
-  for (const CellAt& p : param_vals_) {
-    copy_values(vals_.data() + p.off, params, p.len);
-    params += p.len;
-  }
+  load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+                   params);
   zero_values(adj_.data(), (size_t)adj_zero_);
   frame_.lp_adj = lp_adj;
   STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
-  for (const CellAt& p : param_cells_) {
-    if (p.off >= 0)
-      copy_values(grad, adj_.data() + p.off, p.len);
-    else
-      std::fill(grad, grad + p.len, 0.0);
-    grad += p.len;
-  }
+  store_cell_ranges(grad, adj_.data(), param_cells_.data(),
+                    param_cells_.size());
   return frame_.lp;
 }
 
@@ -5535,11 +5423,8 @@ bool InterpRunner::gradient_chunk_add(const double* params, bool reload_all,
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_working_vals();
 #endif
-    const double* src = params;
-    for (const CellAt& p : param_vals_) {
-      copy_values(vals_.data() + p.off, src, p.len);
-      src += p.len;
-    }
+    load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+                     params);
   } else {
     vals_[param_vals_[0].off] = params[0];
     vals_[param_vals_[1].off] = params[1];
@@ -5595,10 +5480,10 @@ bool InterpRunner::gradient_chunk_add(const double* params, bool reload_all,
 
 void InterpRunner::run_backward(const double* seeds, double lp_adj,
                                 double* grad, bool continue_params) {
+  if (!frame_.reverse_ready)
+    throw std::logic_error(
+        "StanLIR: a reverse sweep needs a successful forward first");
   if (ad_.fwdbwd_fn != kNone) {
-    if (!frame_.reverse_ready)
-      throw std::logic_error(
-          "StanLIR: a reverse sweep needs a successful forward first");
     if (seeds || continue_params)
       throw std::logic_error(
           "StanLIR: joint FwdBwd does not support seeded or continued reverse");
@@ -5606,9 +5491,6 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
     (void)gradient(last_params_.data(), lp_adj, grad);
     return;
   }
-  if (!frame_.reverse_ready)
-    throw std::logic_error(
-        "StanLIR: a reverse sweep needs a successful forward first");
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_all_adj();
 #endif
@@ -5623,39 +5505,18 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   frame_.mode = 0;
   // adj_ is zero here, so each seed adds to its cell: a cell that several
   // parameters or results share gets their sum, in this order.
-  if (continue_params) {
-    // The parameters' adjoints so far come first: everything this sweep
-    // adds to them happens after them, as in the caller's own order.
-    const double* start = grad;
-    for (const CellAt& p : param_cells_) {
-      if (p.off >= 0) {
-        double* c = adj_.data() + p.off;
-        for (int64_t k = 0; k < p.len; ++k) c[k] += start[k];
-      }
-      start += p.len;
-    }
-  }
-  if (seeds) {
-    for (const CellAt& r : result_cells_) {
-      if (r.off >= 0) {
-        double* c = adj_.data() + r.off;
-        for (int64_t k = 0; k < r.len; ++k) c[k] += seeds[k];
-      }
-      seeds += r.len;
-    }
-  }
+  if (continue_params)
+    add_seed_cells(adj_.data(), param_cells_.data(), param_cells_.size(), grad);
+  if (seeds)
+    add_seed_cells(adj_.data(), result_cells_.data(), result_cells_.size(),
+                   seeds);
 #ifdef STANLI_HAVE_POISON_SCRATCH
   if (!continue_params && grad)
     poison_doubles(grad, static_cast<size_t>(n_total_params_));
 #endif
   STANLI_RUN_DIRECT(bwd, ad_.bwd_fn);
-  for (const CellAt& p : param_cells_) {
-    if (p.off >= 0)
-      copy_values(grad, adj_.data() + p.off, p.len);
-    else if (!continue_params)
-      std::fill(grad, grad + p.len, 0.0);
-    grad += p.len;
-  }
+  store_cell_ranges(grad, adj_.data(), param_cells_.data(), param_cells_.size(),
+                    !continue_params);
 }
 
 void InterpRunner::callback_jacobian(const JacobianIo& io) {
@@ -5699,10 +5560,7 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
   }
   frame_.reverse_ready = true;
   if (double* out = io.results)
-    for (const CellAt& r : result_vals_) {
-      copy_values(out, vals_.data() + r.off, r.len);
-      out += r.len;
-    }
+    copy_cell_vals(out, vals_.data(), result_vals_.data(), result_vals_.size());
   if (!jac_zero_ready_) {
     const Function& fwd = m_.functions[ad_.fwd_fn];
     std::vector<ValueId> ends = fwd.params;
@@ -5783,18 +5641,10 @@ void InterpRunner::read_results(uint32_t fn, double* out) const {
   if ((fn == ad_.fwdbwd_fn && ad_.fwdbwd_fn != kNone) ||
       (fn == ad_.fwd_fn && ad_.bwd_fn != kNone)) {
     // result_vals_ holds the forward's results (the constructor's).
-    for (const CellAt& r : result_vals_) {
-      copy_values(out, vals_.data() + r.off, r.len);
-      out += r.len;
-    }
+    copy_cell_vals(out, vals_.data(), result_vals_.data(), result_vals_.size());
     return;
   }
-  for (ValueId r : m_.functions[fn].results) {
-    const int64_t len = m_.type(r).size();
-    std::memcpy(out, vals_.data() + m_.val_offset[r.v],
-                (size_t)len * sizeof(double));
-    out += len;
-  }
+  copy_fn_results(m_, fn, vals_.data(), out);
 }
 
 double InterpRunner::forward_double(const double* params, WaRng* rng) {
@@ -5822,12 +5672,10 @@ void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_working_vals();
   if (out) {
-    size_t wa_n_results = 0;
-    for (ValueId r : fn.results)
-      wa_n_results += static_cast<size_t>(m_.type(r).size());
-    size_t wa_n_params = 0;
-    for (ValueId p : fn.params)
-      wa_n_params += static_cast<size_t>(m_.type(p).size());
+    const size_t wa_n_results =
+        static_cast<size_t>(sum_value_sizes(m_, fn.results));
+    const size_t wa_n_params =
+        static_cast<size_t>(sum_value_sizes(m_, fn.params));
     if (!poison_ranges_overlap(out, wa_n_results, params, wa_n_params))
       poison_doubles(out, wa_n_results);
   }
@@ -5836,21 +5684,12 @@ void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
   run_or_throw(wa_fn_);
   frame_.tape.reset();
   sites_.reset_state_stacks();
-  for (ValueId r : fn.results) {
-    const int64_t len = m_.type(r).size();
-    std::memcpy(out, vals_.data() + m_.val_offset[r.v],
-                (size_t)len * sizeof(double));
-    out += len;
-  }
+  copy_fn_results(m_, wa_fn_, vals_.data(), out);
 }
 
 void InterpRunner::callback_forward(const double* params, double* results) {
   forward(params);
-  for (ValueId r : m_.functions[ad_.fwd_fn].results) {
-    const int64_t len = m_.type(r).size();
-    copy_values(results, vals_.data() + m_.val_offset[r.v], len);
-    results += len;
-  }
+  copy_fn_results(m_, ad_.fwd_fn, vals_.data(), results);
 }
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {
