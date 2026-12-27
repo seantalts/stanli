@@ -173,6 +173,42 @@ make_mj_ordinal_ops(mj::Builder& b, BlockFn mk_block, ColdBlockFn mk_cold,
                     Expm1Fn mk_expm1) {
   return {b, mk_block, mk_cold, mk_cf, mk_exp, mk_log1p, mk_expm1};
 }
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn>
+struct MjLogisticOps {
+  mj::Builder& b;
+  BlockFn mk_block;
+  ColdBlockFn mk_cold;
+  CfFn mk_cf;
+  ExpFn mk_exp;
+  Value constant(double c) const { return mk_cf(c); }
+  Value add(Value a, Value c) const { return b.add(a, c); }
+  Value sub(Value a, Value c) const { return b.sub(a, c); }
+  Value mul(Value a, Value c) const { return b.mul(a, c); }
+  Value div(Value a, Value c) const { return b.div(a, c); }
+  Value neg(Value a) const { return b.neg(a); }
+  Value exp(Value a) const { return mk_exp(a); }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_lt(Value v, double cutoff, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    const mj::Block hot = mk_block({}), tail = mk_cold(),
+                    done = mk_block({Type::F64});
+    b.br_cond(b.cmp(Cond::Lt, v, mk_cf(cutoff)), hot, {}, tail, {});
+    b.set_block(hot);
+    b.br(done, {then_fn()});
+    b.set_block(tail);
+    b.br(done, {else_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+};
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn>
+MjLogisticOps<BlockFn, ColdBlockFn, CfFn, ExpFn> make_mj_logistic_ops(
+    mj::Builder& b, BlockFn mk_block, ColdBlockFn mk_cold, CfFn mk_cf,
+    ExpFn mk_exp) {
+  return {b, mk_block, mk_cold, mk_cf, mk_exp};
+}
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -1155,18 +1191,11 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
   }
   if (u == UnaryOp::InvLogit) {
     const Value a = acc(), rx = x(), ry = y();
-    const mj::Block hot = block(), tail = block({}, true),
-                    done = block({Type::F64});
-    b().br_cond(b().cmp(Cond::Lt, rx, cf(kLogisticSlopeFromTail)), hot, {},
-                tail, {});
-    b().set_block(hot);
-    b().br(done, {b().mul(ry, b().sub(cf(1.0), ry))});
-    b().set_block(tail);
-    const Value t = emit_exp_scalar(b().neg(rx));
-    const Value q = b().div(t, b().add(cf(1.0), t));
-    b().br(done, {b().mul(q, b().sub(cf(1.0), q))});
-    b().set_block(done);
-    return b().add(a, b().mul(s, b().param(done, 0)));
+    auto o = make_mj_logistic_ops(
+        b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+        [this] { return block({}, true); }, [this](double c) { return cf(c); },
+        [this](Value v) { return emit_exp_scalar(v); });
+    return b().add(a, b().mul(s, logistic_slope_ops(o, rx, ry)));
   }
   if (!has_unary_pullback_into(u)) return Value{};
   return emit_unary_pullback_into(

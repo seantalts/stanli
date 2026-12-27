@@ -109,6 +109,36 @@ inline bool has_inline_unary_pullback(UnaryOp u) {
          u == UnaryOp::Erfc;
 }
 
+// Type-polymorphic ops adapter feeding optable.hpp's shared *_pullback_ops
+// helpers on F64 or F64V without duplicating formulas.
+template <typename ConstFn>
+struct MjPbOps {
+  mj::Builder& b;
+  mj::Type type;
+  ConstFn& cnst;
+  mj::Value constant(double c) const { return cnst(c); }
+  mj::Value add(mj::Value a, mj::Value z) const { return b.add(a, z); }
+  mj::Value sub(mj::Value a, mj::Value z) const { return b.sub(a, z); }
+  mj::Value mul(mj::Value a, mj::Value z) const { return b.mul(a, z); }
+  mj::Value div(mj::Value a, mj::Value z) const { return b.div(a, z); }
+  mj::Value neg(mj::Value a) const { return b.neg(a); }
+  mj::Value select_pos_finite(mj::Value v, mj::Value yes, mj::Value no) const {
+    constexpr double kPbInf = std::numeric_limits<double>::infinity();
+    const mj::Value ok = b.band(b.cmp(mj::Cond::Gt, v, cnst(0.0)),
+                                b.cmp(mj::Cond::Lt, v, cnst(kPbInf)));
+    return pb_select(b, type, ok, yes, no);
+  }
+  mj::Value select_lt_zero(mj::Value v, mj::Value yes, mj::Value no) const {
+    return pb_select(b, type, b.cmp(mj::Cond::Lt, v, cnst(0.0)), yes, no);
+  }
+  mj::Value select_gt_zero(mj::Value v, mj::Value yes, mj::Value no) const {
+    return pb_select(b, type, b.cmp(mj::Cond::Gt, v, cnst(0.0)), yes, no);
+  }
+  mj::Value select_isnan(mj::Value v, mj::Value yes, mj::Value no) const {
+    return pb_select(b, type, b.cmp(mj::Cond::Ne, v, v), yes, no);
+  }
+};
+
 // Emits `acc` updated by unary_pullback_of<u>(x, y, s, acc) on F64 or F64V.
 // Returns an invalid mj::Value (without emitting IR) when the rule is not
 // handled inline or needs an exp callback that was not supplied.
@@ -119,6 +149,7 @@ inline mj::Value emit_unary_pullback_into(mj::Builder& b, mj::Type type,
                                           mj::Value s, AccFn&& acc, XFn&& x,
                                           YFn&& y, UnaryCallFn&& exp_fn) {
   constexpr double kPbInf = std::numeric_limits<double>::infinity();
+  MjPbOps<ConstFn> o{b, type, cnst};
   switch (u) {
     case UnaryOp::Neg:
       return b.sub(acc(), s);
@@ -146,36 +177,16 @@ inline mj::Value emit_unary_pullback_into(mj::Builder& b, mj::Type type,
                     b.div(b.div(s, rx), rx));
       return b.add(a, t);
     }
-    case UnaryOp::Inv: {
-      // The OP_INV row: -(isfinite(x*x) && x*x != 0 ? s/(x*x) : (s/x)/x).
-      const mj::Value a = acc(), rx = x();
-      const mj::Value xx = b.mul(rx, rx);
-      const mj::Value ok = b.band(b.cmp(mj::Cond::Gt, xx, cnst(0.0)),
-                                  b.cmp(mj::Cond::Lt, xx, cnst(kPbInf)));
-      const mj::Value term =
-          pb_select(b, type, ok, b.div(s, xx), b.div(b.div(s, rx), rx));
-      return b.add(a, b.neg(term));
-    }
-    case UnaryOp::Fabs: {
-      // fabs_rule: NaN -> qNaN, x > 0 -> acc + s, x < 0 -> acc - s, +-0 -> acc.
-      const mj::Value a = acc(), rx = x();
-      const mj::Value qnan = cnst(std::numeric_limits<double>::quiet_NaN());
-      const mj::Value neg_r = pb_select(
-          b, type, b.cmp(mj::Cond::Lt, rx, cnst(0.0)), b.sub(a, s), a);
-      const mj::Value pos_r = pb_select(
-          b, type, b.cmp(mj::Cond::Gt, rx, cnst(0.0)), b.add(a, s), neg_r);
-      return pb_select(b, type, b.cmp(mj::Cond::Ne, rx, rx), qnan, pos_r);
-    }
+    case UnaryOp::Inv:
+      return b.add(acc(), inv_pullback_ops(o, x(), s));
+    case UnaryOp::Fabs:
+      return fabs_pullback_ops(o, acc(), x(), s);
     case UnaryOp::Log1p:
-      return b.add(acc(), b.div(s, b.add(cnst(1.0), x())));
-    case UnaryOp::Tan: {
-      const mj::Value ry = y();
-      return b.add(acc(), b.mul(s, b.add(cnst(1.0), b.mul(ry, ry))));
-    }
-    case UnaryOp::Logit: {
-      const mj::Value rx = x();
-      return b.add(acc(), b.div(s, b.sub(rx, b.mul(rx, rx))));
-    }
+      return b.add(acc(), log1p_pullback_ops(o, x(), s));
+    case UnaryOp::Tan:
+      return b.add(acc(), tan_pullback_ops(o, y(), s));
+    case UnaryOp::Logit:
+      return b.add(acc(), logit_pullback_ops(o, x(), s));
     case UnaryOp::Erfc: {
       if constexpr (std::is_same_v<std::decay_t<UnaryCallFn>, std::nullptr_t>) {
         return mj::Value{};
