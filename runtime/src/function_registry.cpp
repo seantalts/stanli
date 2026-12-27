@@ -890,9 +890,8 @@ const std::vector<FunctionSpec>& function_specs() {
     density("categorical_logit_glm_lpmf",
             {OP_CATEGORICAL_LOGIT_GLM_LPMF, 4, 1, true, DensityShape::Plain, -1,
              true});
-    density("ordered_logistic_glm_lpmf",
-            {OP_ORDERED_LOGISTIC_GLM_LPMF, 4, 1, true, DensityShape::Plain, 0x7,
-             true});
+    density("ordered_logistic_glm_lpmf", {OP_ORDERED_LOGISTIC_GLM_LPMF, 4, 1,
+                                          true, DensityShape::Plain, -1, true});
     density("normal_id_glm_lpdf", {OP_NORMAL_ID_GLM_LPDF, 5, 0, true,
                                    DensityShape::Plain, -1, false, 1});
     density("multi_normal_cholesky_lpdf",
@@ -900,7 +899,7 @@ const std::vector<FunctionSpec>& function_specs() {
     density("multi_normal_lpdf",
             vectorized_mvt_spec(OP_MULTI_NORMAL_LPDF, 3, 0x3));
     density("ordered_probit_lpmf", {OP_ORDERED_PROBIT_LPMF, 3, 1, false,
-                                    DensityShape::VectorizedVectors, 0x3, false,
+                                    DensityShape::VectorizedVectors, -1, false,
                                     0, DensityEvaluationPolicy::GraphKernel,
                                     AllIntegerDensity::None, 0x2});
     density("wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain});

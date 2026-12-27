@@ -2021,6 +2021,152 @@ int main() {
   test_ordered_logistic_glm_close_cutpoints();
   test_ordered_logistic_glm_many_cutpoints();
   {
+    // Active-mask combinations, cuts-only, propto=true/false, scalar tail,
+    // and FMA cancellation parity for ordered_logistic_glm_lpmf (tiled
+    // inactive-X path vs Eigen/Stan Math).
+    const auto run_ol =
+        [](int rows, int cols, int n_cuts, bool scalar_y,
+           const std::vector<double>& X, const std::vector<double>& beta,
+           const std::vector<double>& cuts, const std::vector<int>& y,
+           uint8_t mask, bool propto) {
+          std::vector<int> idata = y;
+          append_glm_layout(idata, rows, cols,
+                            scalar_y ? kGlmScalarFirstOutcome : 0);
+          return testutil::run_one_op(
+              OP_ORDERED_LOGISTIC_GLM_LPMF, {X, beta, cuts},
+              {(mask & 1u) != 0, (mask & 2u) != 0, (mask & 4u) != 0}, idata,
+              DensityMode{mask, false, propto}.byte());
+        };
+    for (int cols : {1, 2, 4, 8, 16}) {
+      for (int rows : {1, 7, 65}) {
+        const int n_cuts = 4;
+        std::vector<double> X((size_t)(rows * cols));
+        std::vector<double> beta((size_t)cols);
+        std::vector<double> cuts = {-1.2, -0.2, 0.7, 1.8};
+        std::vector<int> y;
+        for (int r = 0; r < rows; ++r) y.push_back(1 + (r % (n_cuts + 1)));
+        for (int c = 0; c < cols; ++c) {
+          beta[(size_t)c] = ((c % 5) - 2) * 0.25 + 0.1;
+          for (int r = 0; r < rows; ++r)
+            X[(size_t)(c * rows + r)] = (((r * 11 + c * 7) % 19) - 9) * 0.1;
+        }
+        const auto ref =
+            run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, 0x7u, true);
+        const std::string tag =
+            "olglm_mask_r" + std::to_string(rows) + "_k" + std::to_string(cols);
+        for (uint8_t m : {uint8_t{6}, uint8_t{4}, uint8_t{2}}) {
+          const auto got =
+              run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, m, true);
+          expect_true(tag + "_m" + std::to_string(m) + " lp",
+                      std::fabs(got.value - ref.value) <= 1e-11);
+          size_t off = 0;
+          if (m & 2u) {
+            for (int c = 0; c < cols; ++c)
+              expect_true(
+                  tag + "_m" + std::to_string(m) + " db",
+                  std::fabs(got.grad[off + (size_t)c] -
+                            ref.grad[(size_t)(rows * cols) + (size_t)c]) <=
+                      1e-11);
+            off += (size_t)cols;
+          }
+          if (m & 4u) {
+            for (int k = 0; k < n_cuts; ++k)
+              expect_true(
+                  tag + "_m" + std::to_string(m) + " dc",
+                  std::fabs(
+                      got.grad[off + (size_t)k] -
+                      ref.grad[(size_t)(rows * cols + cols) + (size_t)k]) <=
+                      1e-11);
+          }
+        }
+        const auto z_propto =
+            run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, 0x0u, true);
+        expect_eq(tag + " propto_all_data", z_propto.value, 0.0);
+        const auto z_full =
+            run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, 0x0u, false);
+        expect_true(tag + " full_all_data",
+                    std::fabs(z_full.value - ref.value) <= 1e-11);
+        const std::vector<int> y_scalar = {1 + (rows % (n_cuts + 1))};
+        const auto s_ref = run_ol(rows, cols, n_cuts, true, X, beta, cuts,
+                                  y_scalar, 0x7u, true);
+        const auto s_got = run_ol(rows, cols, n_cuts, true, X, beta, cuts,
+                                  y_scalar, 0x6u, true);
+        expect_true(tag + " scalar_y lp",
+                    std::fabs(s_got.value - s_ref.value) <= 1e-11);
+        for (int c = 0; c < cols; ++c)
+          expect_true(
+              tag + " scalar_y db",
+              std::fabs(s_got.grad[(size_t)c] -
+                        s_ref.grad[(size_t)(rows * cols) + (size_t)c]) <=
+                  1e-11);
+      }
+    }
+    // FMA cancellation parity: 100000001 * 99999999 = 1e16 - 1.
+    for (int cols : {2, 4, 8}) {
+      const int rows = 40;
+      std::vector<double> X((size_t)(rows * cols), 0.0);
+      for (int r = 0; r < rows; ++r) {
+        X[(size_t)r] = -1e16;
+        X[(size_t)(rows + r)] = 100000001.0;
+      }
+      std::vector<double> beta((size_t)cols, 0.0);
+      beta[0] = 1.0;
+      beta[1] = 99999999.0;
+      std::vector<double> cuts = {-1.5, 0.5};
+      std::vector<int> y((size_t)rows, 1);
+      const auto got =
+          run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x6u, true);
+      const auto ref =
+          run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x7u, true);
+      const std::string tag = "olglm_fma_cancel_k" + std::to_string(cols);
+      expect_true(tag + " lp", std::fabs(got.value - ref.value) <= 1e-11);
+      expect_true(tag + " dc0",
+                  std::fabs(got.grad[(size_t)cols] -
+                            ref.grad[(size_t)(rows * cols + cols)]) <= 1e-11);
+    }
+    // ordered_probit_lpmf dynamic activity mask & propto all-data early-out.
+    {
+      const std::vector<double> loc = {-0.3, 0.2, 0.8, 1.1};
+      const std::vector<double> cuts = {-0.5, 0.6};
+      std::vector<int> idata = {1, 2, 3, 2};
+      idata.push_back(2);  // width (n_cuts)
+      idata.push_back(1);  // count[0] (non-array cutpoint vector)
+      idata.push_back(0);  // array_mask
+      const auto run_op = [&](uint8_t mask, bool propto,
+                              const std::vector<double>& c) {
+        return testutil::run_one_op(OP_ORDERED_PROBIT_LPMF, {loc, c},
+                                    {(mask & 1u) != 0, (mask & 2u) != 0}, idata,
+                                    DensityMode{mask, false, propto}.byte());
+      };
+      const auto p0 = run_op(0x0u, true, cuts);
+      expect_eq("oprobit propto_all_data", p0.value, 0.0);
+      bool threw_bad_cuts = false;
+      try {
+        (void)run_op(0x0u, true, {0.6, -0.5});
+      } catch (const std::domain_error&) {
+        threw_bad_cuts = true;
+      }
+      expect_true("oprobit propto_all_data validates cutpoints",
+                  threw_bad_cuts);
+      const auto ref = run_op(0x3u, false, cuts);
+      const auto f0 = run_op(0x0u, false, cuts);
+      expect_true("oprobit full_all_data",
+                  std::fabs(f0.value - ref.value) <= 1e-11);
+      const auto l1 = run_op(0x1u, true, cuts);
+      expect_true("oprobit loc_only lp",
+                  std::fabs(l1.value - ref.value) <= 1e-11);
+      for (size_t i = 0; i < loc.size(); ++i)
+        expect_true("oprobit loc_only dloc",
+                    std::fabs(l1.grad[i] - ref.grad[i]) <= 1e-11);
+      const auto c1 = run_op(0x2u, true, cuts);
+      expect_true("oprobit cut_only lp",
+                  std::fabs(c1.value - ref.value) <= 1e-11);
+      for (size_t i = 0; i < cuts.size(); ++i)
+        expect_true("oprobit cut_only dcut",
+                    std::fabs(c1.grad[i] - ref.grad[loc.size() + i]) <= 1e-11);
+    }
+  }
+  {
     // Empty outcomes, 0x1 x, empty alpha, 1x0 beta: classes == 0 must not
     // divide by zero when deriving beta row count.
     std::vector<int> idata;

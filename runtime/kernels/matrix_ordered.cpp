@@ -1,6 +1,7 @@
 // ordered_logistic and ordered_probit with one cutpoint vector, and
 // categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
+#include <cmath>
 #include <stanli/block_math.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/short_lse.hpp>
@@ -191,8 +192,41 @@ template <bool NeedGrad, bool ScalarY>
     xs[j] = -std::fabs(li - cut[std::min<int64_t>(c - 1, n_cuts - 1)]);
     xs[m + j] = -std::fabs(li - cut[std::max<int64_t>(c - 2, 0)]);
   }
+#if defined(__aarch64__) || defined(_M_ARM64)
+  {
+    struct OrderedNeonOps : block_math::formulas::NeonF64x2Ops {
+      using M = uint64x2_t;
+      STANLI_BLOCK_ALWAYS_INLINE static F div(F a, F b) noexcept {
+        return vdivq_f64(a, b);
+      }
+      STANLI_BLOCK_ALWAYS_INLINE static M cmp_ge(F a, F b) noexcept {
+        return vcgeq_f64(a, b);
+      }
+      STANLI_BLOCK_ALWAYS_INLINE static F sel(M mask, F t, F f) noexcept {
+        return vbslq_f64(mask, t, f);
+      }
+    };
+    OrderedNeonOps ops;
+    uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
+    const int64_t n2 = 2 * m;
+    int64_t j = 0;
+    for (; j + 2 <= n2; j += 2) {
+      const float64x2_t d = vld1q_f64(xs + j);
+      const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
+      const float64x2_t l = veclift::math_formulas::log1p_unit(ops, e);
+      vst1q_f64(es + j, e);
+      vst1q_f64(ls + j, l);
+    }
+    if (__builtin_expect(
+            (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0)) {
+      block_math::exp_span(xs, es, n2);
+      block_math::log1p_span(es, ls, n2);
+    }
+  }
+#else
   block_math::exp_span(xs, es, 2 * m);
   block_math::log1p_span(es, ls, 2 * m);
+#endif
   double lp_blk = 0.0;
   for (int64_t j = 0; j < m; ++j) {
     const int64_t i = base + j;
@@ -280,12 +314,11 @@ double ordered_logistic_loop(
   return logp_sum;
 }
 
-double ordered_logistic_core_with_bufs(
-    const double* loc, const int* y, int64_t N, bool scalar_y,
-    const double* cut, int64_t n_cuts, double* d_loc, double* d_cuts,
-    double* log1m_exp_diff, double* ediff_tbl, double* ediff_ratio,
-    double* cut_sum, double* cut_err, double* cut_chunk) {
-  const bool need_grad = d_loc != nullptr;
+// Precompute interior cutpoint terms once for ordered_logistic_core and
+// olglm_tiled_inactive_x.
+void ordered_logistic_prep_cuts(const double* cut, int64_t n_cuts,
+                                double* log1m_exp_diff, double* ediff_tbl,
+                                double* ediff_ratio) {
   constexpr double kNegLn2 = -0.693147180559945309417232121458176568;
   for (int64_t k = 0; k < n_cuts - 1; ++k) {
     const double diff = cut[k] - cut[k + 1];
@@ -301,6 +334,16 @@ double ordered_logistic_core_with_bufs(
       ediff_ratio[k] = ediff / (1.0 - ediff);
     }
   }
+}
+
+double ordered_logistic_core_with_bufs(
+    const double* loc, const int* y, int64_t N, bool scalar_y,
+    const double* cut, int64_t n_cuts, double* d_loc, double* d_cuts,
+    double* log1m_exp_diff, double* ediff_tbl, double* ediff_ratio,
+    double* cut_sum, double* cut_err, double* cut_chunk) {
+  const bool need_grad = d_loc != nullptr;
+  ordered_logistic_prep_cuts(cut, n_cuts, log1m_exp_diff, ediff_tbl,
+                             ediff_ratio);
   const bool use_comp = N > kPairwiseBlock;
   if (need_grad) {
     std::fill_n(cut_sum, static_cast<std::size_t>(n_cuts), 0.0);
@@ -320,10 +363,12 @@ double ordered_logistic_core_with_bufs(
   if (need_grad) {
     logp = use_comp ? dispatch_scalar(std::true_type{}, std::true_type{})
                     : dispatch_scalar(std::true_type{}, std::false_type{});
-    for (int64_t k = 0; k < n_cuts; ++k) {
-      d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
-                      ? (cut_sum[k] + cut_err[k])
-                      : cut_sum[k];
+    if (d_cuts != nullptr) {
+      for (int64_t k = 0; k < n_cuts; ++k) {
+        d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
+                        ? (cut_sum[k] + cut_err[k])
+                        : cut_sum[k];
+      }
     }
   } else {
     logp = use_comp ? dispatch_scalar(std::false_type{}, std::true_type{})
@@ -495,7 +540,15 @@ void oprobit_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = 0.0;
     return;
   }
-  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
+  const unsigned raw_active = density_mode(ctx).active & 0x3u;
+  const bool propto = density_mode(ctx).propto;
+  if (propto && raw_active == 0) {
+    ctx.out.data[0] = 0.0;
+    return;
+  }
+  const unsigned active_mask = (!propto && raw_active == 0) ? 0x3u : raw_active;
+  const bool need_grad =
+      !values_only(ctx) && ctx.scratch != nullptr && active_mask != 0;
   const bool scalar_y = layout.n_outcomes == 1;
   // The cumulative probabilities, a chunk of elements at a time, from
   // std_normal_lcdf.hpp (Stan Math's value and dncdf derivative).
@@ -2030,11 +2083,358 @@ void clglm_fwd(KernelCtx& ctx) {
 // (location derivative times beta, as Stan Math does) only when X has one.
 // olglm_slow's sink writes 1.0 there instead, with X's partials in full.
 constexpr double kOlglmLocationScratch = 2.0;
+
+// 64-row stack-tiled fast path for ordered_logistic_glm_lpmf when X is
+// inactive and 1 <= cols <= 16. Fuses X * beta (hardware FMA matching Eigen
+// pmadd), ordered logistic evaluation (via ordered_chunk_spans / scalar tail),
+// and X^T * dloc inside one L1-resident tile without writing loc[rows] or
+// dloc[rows] to memory/scratch. Returns false to fall back to olglm_slow on
+// any non-finite location or location sum.
+[[gnu::noinline]] bool olglm_tiled_inactive_x(
+    const KernelCtx& ctx, int64_t rows, int64_t cols, const int* __restrict y,
+    bool scalar_y, const double* __restrict cut, int64_t n_cuts,
+    bool want_dbeta, bool want_dcuts, double& logp_out) {
+  const double* __restrict x = ctx.in[0].data;
+  const double* __restrict beta = ctx.in[1].data;
+  const int n_classes = static_cast<int>(n_cuts) + 1;
+  const bool tile_grad = want_dbeta || want_dcuts;
+  const bool use_comp = rows > kPairwiseBlock;
+
+  constexpr int64_t kChunk = 64;
+  constexpr int64_t kStackCuts = 32;
+  constexpr int64_t kStackCols = 16;
+  alignas(64) double loc[kChunk];
+  alignas(64) double dloc_tile[kChunk];
+  alignas(64) double db_buf[kStackCols];
+  alignas(64) double log1m_stack[kStackCuts];
+  alignas(64) double ediff_stack[kStackCuts];
+  alignas(64) double ratio_stack[kStackCuts];
+  alignas(64) double csum_stack[kStackCuts];
+  alignas(64) double cerr_stack[kStackCuts];
+  alignas(64) double cchk_stack[kStackCuts];
+  ScratchMark scratch(ctx_scratch(ctx));
+  const auto nc = static_cast<size_t>(n_cuts);
+  double* log1m_exp_diff =
+      (n_cuts <= kStackCuts) ? log1m_stack : scratch.alloc<double>(nc);
+  double* ediff_tbl =
+      (n_cuts <= kStackCuts) ? ediff_stack : scratch.alloc<double>(nc);
+  double* ediff_ratio =
+      (n_cuts <= kStackCuts) ? ratio_stack : scratch.alloc<double>(nc);
+  double* cut_sum =
+      tile_grad
+          ? ((n_cuts <= kStackCuts) ? csum_stack : scratch.alloc<double>(nc))
+          : nullptr;
+  double* cut_err =
+      (tile_grad && use_comp)
+          ? ((n_cuts <= kStackCuts) ? cerr_stack : scratch.alloc<double>(nc))
+          : nullptr;
+  double* cut_chunk =
+      (tile_grad && use_comp)
+          ? ((n_cuts <= kStackCuts) ? cchk_stack : scratch.alloc<double>(nc))
+          : nullptr;
+
+  ordered_logistic_prep_cuts(cut, n_cuts, log1m_exp_diff, ediff_tbl,
+                             ediff_ratio);
+  if (tile_grad) {
+    std::fill_n(cut_sum, nc, 0.0);
+    if (use_comp) std::fill_n(cut_err, nc, 0.0);
+  }
+  if (want_dbeta) std::fill_n(db_buf, static_cast<size_t>(cols), 0.0);
+
+  double logp_sum = 0.0;
+  double logp_err = 0.0;
+  double loc_sum = 0.0;
+
+  for (int64_t r0 = 0; r0 < rows; r0 += kChunk) {
+    const int64_t m = std::min<int64_t>(rows - r0, kChunk);
+    // Step 1: loc[0..m) via 4-column-blocked unit-stride FMA (matches Eigen
+    // pmadd order p = 0, 1, 2, ...).
+    int64_t p = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const float64x2_t zero_v = vdupq_n_f64(0.0);
+    if (p + 4 <= cols) {
+      const float64x2_t b0 = vdupq_n_f64(beta[0]);
+      const float64x2_t b1 = vdupq_n_f64(beta[1]);
+      const float64x2_t b2 = vdupq_n_f64(beta[2]);
+      const float64x2_t b3 = vdupq_n_f64(beta[3]);
+      const double* __restrict x0 = x + 0 * rows + r0;
+      const double* __restrict x1 = x + 1 * rows + r0;
+      const double* __restrict x2 = x + 2 * rows + r0;
+      const double* __restrict x3 = x + 3 * rows + r0;
+      int64_t j = 0;
+      for (; j + 2 <= m; j += 2) {
+        float64x2_t l = vmulq_f64(vld1q_f64(x0 + j), b0);
+        l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
+        l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
+        l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
+        vst1q_f64(loc + j, l);
+      }
+      for (; j < m; ++j) {
+        double l = x0[j] * beta[0];
+        l = std::fma(x1[j], beta[1], l);
+        l = std::fma(x2[j], beta[2], l);
+        l = std::fma(x3[j], beta[3], l);
+        loc[j] = l;
+      }
+      p = 4;
+    } else {
+      const float64x2_t b0 = vdupq_n_f64(beta[0]);
+      const double* __restrict x0 = x + r0;
+      int64_t j = 0;
+      for (; j + 2 <= m; j += 2)
+        vst1q_f64(loc + j, vmulq_f64(vld1q_f64(x0 + j), b0));
+      for (; j < m; ++j) loc[j] = x0[j] * beta[0];
+      p = 1;
+    }
+    for (; p + 4 <= cols; p += 4) {
+      const float64x2_t b0 = vdupq_n_f64(beta[p + 0]);
+      const float64x2_t b1 = vdupq_n_f64(beta[p + 1]);
+      const float64x2_t b2 = vdupq_n_f64(beta[p + 2]);
+      const float64x2_t b3 = vdupq_n_f64(beta[p + 3]);
+      const double* __restrict x0 = x + (p + 0) * rows + r0;
+      const double* __restrict x1 = x + (p + 1) * rows + r0;
+      const double* __restrict x2 = x + (p + 2) * rows + r0;
+      const double* __restrict x3 = x + (p + 3) * rows + r0;
+      int64_t j = 0;
+      for (; j + 2 <= m; j += 2) {
+        float64x2_t l = vld1q_f64(loc + j);
+        l = vfmaq_f64(l, vld1q_f64(x0 + j), b0);
+        l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
+        l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
+        l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
+        vst1q_f64(loc + j, l);
+      }
+      for (; j < m; ++j) {
+        double l = loc[j];
+        l = std::fma(x0[j], beta[p + 0], l);
+        l = std::fma(x1[j], beta[p + 1], l);
+        l = std::fma(x2[j], beta[p + 2], l);
+        l = std::fma(x3[j], beta[p + 3], l);
+        loc[j] = l;
+      }
+    }
+    for (; p < cols; ++p) {
+      const float64x2_t bp = vdupq_n_f64(beta[p]);
+      const double* __restrict xp = x + p * rows + r0;
+      int64_t j = 0;
+      for (; j + 2 <= m; j += 2)
+        vst1q_f64(loc + j,
+                  vfmaq_f64(vld1q_f64(loc + j), vld1q_f64(xp + j), bp));
+      for (; j < m; ++j) loc[j] = std::fma(xp[j], beta[p], loc[j]);
+    }
+#else
+    const auto fmadd = [](double a, double b, double acc) noexcept {
+#if defined(__FMA__)
+      return std::fma(a, b, acc);
+#else
+      return acc + a * b;
+#endif
+    };
+    if (p + 4 <= cols) {
+      const double* __restrict x0 = x + 0 * rows + r0;
+      const double* __restrict x1 = x + 1 * rows + r0;
+      const double* __restrict x2 = x + 2 * rows + r0;
+      const double* __restrict x3 = x + 3 * rows + r0;
+      const double b0 = beta[0], b1 = beta[1], b2 = beta[2], b3 = beta[3];
+      for (int64_t j = 0; j < m; ++j) {
+        double l = x0[j] * b0;
+        l = fmadd(x1[j], b1, l);
+        l = fmadd(x2[j], b2, l);
+        l = fmadd(x3[j], b3, l);
+        loc[j] = l;
+      }
+      p = 4;
+    } else {
+      const double* __restrict x0 = x + r0;
+      const double b0 = beta[0];
+      for (int64_t j = 0; j < m; ++j) loc[j] = x0[j] * b0;
+      p = 1;
+    }
+    for (; p + 4 <= cols; p += 4) {
+      const double* __restrict x0 = x + (p + 0) * rows + r0;
+      const double* __restrict x1 = x + (p + 1) * rows + r0;
+      const double* __restrict x2 = x + (p + 2) * rows + r0;
+      const double* __restrict x3 = x + (p + 3) * rows + r0;
+      const double b0 = beta[p + 0], b1 = beta[p + 1], b2 = beta[p + 2],
+                   b3 = beta[p + 3];
+      for (int64_t j = 0; j < m; ++j) {
+        double l = loc[j];
+        l = fmadd(x0[j], b0, l);
+        l = fmadd(x1[j], b1, l);
+        l = fmadd(x2[j], b2, l);
+        l = fmadd(x3[j], b3, l);
+        loc[j] = l;
+      }
+    }
+    for (; p < cols; ++p) {
+      const double* __restrict xp = x + p * rows + r0;
+      const double bp = beta[p];
+      for (int64_t j = 0; j < m; ++j) loc[j] = fmadd(xp[j], bp, loc[j]);
+    }
+#endif
+    for (int64_t j = 0; j < m; ++j) loc_sum += loc[j];
+    if (__builtin_expect(!std::isfinite(loc_sum), 0)) return false;
+
+    // Step 2: evaluate ordered logistic on the 64-row L1 tile.
+    double lp_blk = 0.0;
+    if (tile_grad && use_comp) std::fill_n(cut_chunk, nc, 0.0);
+    double* __restrict dst_cuts = (tile_grad && use_comp) ? cut_chunk : cut_sum;
+    const int* __restrict yt = scalar_y ? y : (y + r0);
+    if (m >= kOrderedSpanMin) {
+      if (tile_grad)
+        lp_blk = scalar_y ? ordered_chunk_spans<true, true>(
+                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
+                                ediff_ratio, dloc_tile, dst_cuts)
+                          : ordered_chunk_spans<true, false>(
+                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
+                                ediff_ratio, dloc_tile, dst_cuts);
+      else
+        lp_blk = scalar_y ? ordered_chunk_spans<false, true>(
+                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
+                                ediff_ratio, nullptr, nullptr)
+                          : ordered_chunk_spans<false, false>(
+                                loc, yt, 0, m, cut, n_cuts, log1m_exp_diff,
+                                ediff_ratio, nullptr, nullptr);
+    } else {
+      for (int64_t j = 0; j < m; ++j) {
+        const int c = scalar_y ? yt[0] : yt[j];
+        const double li = loc[j];
+        double e1 = 0.0, e2 = 0.0, l1 = 0.0, l2 = 0.0;
+        if (c == 1) {
+          e1 = std::exp(-std::fabs(li - cut[0]));
+          l1 = std::log1p(e1);
+        } else if (c == n_classes) {
+          e2 = std::exp(-std::fabs(li - cut[n_cuts - 1]));
+          l2 = std::log1p(e2);
+        } else {
+          const int64_t k = static_cast<int64_t>(c - 2);
+          const double cut1 = li - cut[c - 1];
+          const double cut2 = li - cut[c - 2];
+          if (cut1 >= 0.0) {
+            e1 = std::exp(-cut1);
+            e2 = e1 * ediff_tbl[k];
+          } else if (cut2 <= 0.0) {
+            e2 = std::exp(cut2);
+            e1 = e2 * ediff_tbl[k];
+          } else {
+            e1 = std::exp(cut1);
+            e2 = std::exp(-cut2);
+          }
+          l1 = std::log1p(e1);
+          l2 = std::log1p(e2);
+        }
+        lp_blk += tile_grad
+                      ? ordered_logistic_accum_row<true>(
+                            c, n_classes, li, cut, n_cuts, e1, e2, l1, l2,
+                            log1m_exp_diff, ediff_ratio, dloc_tile, j, dst_cuts)
+                      : ordered_logistic_accum_row<false>(
+                            c, n_classes, li, cut, n_cuts, e1, e2, l1, l2,
+                            log1m_exp_diff, ediff_ratio, nullptr, j, nullptr);
+      }
+    }
+    if (use_comp) {
+      two_sum_finite_into(logp_sum, lp_blk, logp_err);
+      if (tile_grad)
+        for (int64_t k = 0; k < n_cuts; ++k)
+          two_sum_finite_into(cut_sum[k], cut_chunk[k], cut_err[k]);
+    } else {
+      logp_sum += lp_blk;
+    }
+
+    // Step 3: accumulate d_beta = X^T * dloc while tile is hot in L1.
+    if (want_dbeta) {
+      int64_t q = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+      for (; q + 4 <= cols; q += 4) {
+        const double* __restrict x0 = x + (q + 0) * rows + r0;
+        const double* __restrict x1 = x + (q + 1) * rows + r0;
+        const double* __restrict x2 = x + (q + 2) * rows + r0;
+        const double* __restrict x3 = x + (q + 3) * rows + r0;
+        float64x2_t d0 = zero_v, d1 = zero_v, d2 = zero_v, d3 = zero_v;
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2) {
+          const float64x2_t g = vld1q_f64(dloc_tile + j);
+          d0 = vfmaq_f64(d0, vld1q_f64(x0 + j), g);
+          d1 = vfmaq_f64(d1, vld1q_f64(x1 + j), g);
+          d2 = vfmaq_f64(d2, vld1q_f64(x2 + j), g);
+          d3 = vfmaq_f64(d3, vld1q_f64(x3 + j), g);
+        }
+        double s0 = vaddvq_f64(d0), s1 = vaddvq_f64(d1), s2 = vaddvq_f64(d2),
+               s3 = vaddvq_f64(d3);
+        for (; j < m; ++j) {
+          const double g = dloc_tile[j];
+          s0 = std::fma(x0[j], g, s0);
+          s1 = std::fma(x1[j], g, s1);
+          s2 = std::fma(x2[j], g, s2);
+          s3 = std::fma(x3[j], g, s3);
+        }
+        db_buf[q + 0] += s0;
+        db_buf[q + 1] += s1;
+        db_buf[q + 2] += s2;
+        db_buf[q + 3] += s3;
+      }
+      for (; q < cols; ++q) {
+        const double* __restrict xp = x + q * rows + r0;
+        float64x2_t dv = zero_v;
+        int64_t j = 0;
+        for (; j + 2 <= m; j += 2)
+          dv = vfmaq_f64(dv, vld1q_f64(xp + j), vld1q_f64(dloc_tile + j));
+        double sv = vaddvq_f64(dv);
+        for (; j < m; ++j) sv = std::fma(xp[j], dloc_tile[j], sv);
+        db_buf[q] += sv;
+      }
+#else
+      for (; q + 4 <= cols; q += 4) {
+        const double* __restrict x0 = x + (q + 0) * rows + r0;
+        const double* __restrict x1 = x + (q + 1) * rows + r0;
+        const double* __restrict x2 = x + (q + 2) * rows + r0;
+        const double* __restrict x3 = x + (q + 3) * rows + r0;
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        for (int64_t j = 0; j < m; ++j) {
+          const double g = dloc_tile[j];
+          s0 = fmadd(x0[j], g, s0);
+          s1 = fmadd(x1[j], g, s1);
+          s2 = fmadd(x2[j], g, s2);
+          s3 = fmadd(x3[j], g, s3);
+        }
+        db_buf[q + 0] += s0;
+        db_buf[q + 1] += s1;
+        db_buf[q + 2] += s2;
+        db_buf[q + 3] += s3;
+      }
+      for (; q < cols; ++q) {
+        const double* __restrict xp = x + q * rows + r0;
+        double sv = 0.0;
+        for (int64_t j = 0; j < m; ++j) sv = fmadd(xp[j], dloc_tile[j], sv);
+        db_buf[q] += sv;
+      }
+#endif
+    }
+  }
+
+  logp_out =
+      (use_comp && std::isfinite(logp_sum)) ? (logp_sum + logp_err) : logp_sum;
+  const int64_t conn_off = ctx.in[0].len + ctx.in[1].len + ctx.in[2].len;
+  if (want_dbeta) std::copy_n(db_buf, cols, ctx.scratch + ctx.in[0].len);
+  if (want_dcuts) {
+    double* d_cuts = ctx.scratch + ctx.in[0].len + ctx.in[1].len;
+    for (int64_t k = 0; k < n_cuts; ++k)
+      d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
+                      ? (cut_sum[k] + cut_err[k])
+                      : cut_sum[k];
+  }
+  if (!values_only(ctx) && ctx.scratch != nullptr)
+    ctx.scratch[conn_off] = tile_grad ? kOlglmLocationScratch : 0.0;
+  return true;
+}
+
 void olglm_fwd(KernelCtx& ctx) {
   const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
   const int64_t rows = layout.rows, cols = layout.cols;
   const int64_t n_cuts = ctx.in[2].len;
-  const unsigned active_mask = density_mode(ctx).active & 0x7u;
+  const unsigned raw_active = density_mode(ctx).active & 0x7u;
+  const bool propto = density_mode(ctx).propto;
+  const unsigned active_mask = (!propto && raw_active == 0) ? 0x7u : raw_active;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   // Single-pass path: avoids allocating 13 Eigen temporaries, precomputes
   // the C-1 interior cutpoint difference terms once, and evaluates
@@ -2065,6 +2465,19 @@ void olglm_fwd(KernelCtx& ctx) {
     if (need_grad) ctx.scratch[conn_off] = 0.0;
     return;
   }
+  const bool want_dloc = need_grad && ((active_mask & 3u) != 0);
+  const bool want_dbeta = need_grad && ((active_mask & 2u) != 0);
+  const bool want_dcuts = need_grad && ((active_mask & 4u) != 0);
+  if ((active_mask & 1u) == 0 && cols <= 16) {
+    double logp = 0.0;
+    if (olglm_tiled_inactive_x(ctx, rows, cols, y, scalar_y, cut, n_cuts,
+                               want_dbeta, want_dcuts, logp)) {
+      ctx.out.data[0] = logp;
+      return;
+    }
+    olglm_slow(ctx, layout);
+    return;
+  }
   ScratchMark scratch(ctx_scratch(ctx));
   double* loc = scratch.alloc<double>(static_cast<size_t>(rows));
   const CMapM X(ctx.in[0].data, rows, cols);
@@ -2076,16 +2489,21 @@ void olglm_fwd(KernelCtx& ctx) {
     olglm_slow(ctx, layout);
     return;
   }
-  // X's partials hold rows * cols >= rows cells.
-  double* dloc = need_grad ? ctx.scratch : nullptr;
-  double* d_beta = need_grad ? (ctx.scratch + ctx.in[0].len) : nullptr;
-  double* d_cuts = need_grad ? (d_beta + ctx.in[1].len) : nullptr;
+  // X's partials hold rows * cols >= rows cells. ordered_logistic_core keys
+  // gradient computation off dloc != nullptr, so pass dloc when d_cuts is
+  // requested even if X and beta are inactive.
+  double* dloc = (want_dloc || want_dcuts) ? ctx.scratch : nullptr;
+  double* d_beta = want_dbeta ? (ctx.scratch + ctx.in[0].len) : nullptr;
+  double* d_cuts =
+      want_dcuts ? (ctx.scratch + ctx.in[0].len + ctx.in[1].len) : nullptr;
   const double logp = ordered_logistic_core(loc, y, rows, scalar_y, cut, n_cuts,
                                             dloc, d_cuts, scratch.arena());
   if (need_grad) {
-    Eigen::Map<VecD>(d_beta, cols).noalias() =
-        X.transpose() * CMapV(dloc, rows);
-    ctx.scratch[conn_off] = kOlglmLocationScratch;
+    if (want_dbeta)
+      Eigen::Map<VecD>(d_beta, cols).noalias() =
+          X.transpose() * CMapV(dloc, rows);
+    ctx.scratch[conn_off] =
+        (want_dloc || want_dcuts) ? kOlglmLocationScratch : 0.0;
   }
   ctx.out.data[0] = logp;
 }
