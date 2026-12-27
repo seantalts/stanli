@@ -144,7 +144,7 @@ void replace_region_ops(Module& m, RegionId body, Fn&& lookup) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
       const auto* rep = lookup(oi);
-      if (!rep || rep->empty())
+      if (!rep)
         ops.push_back(oi);
       else
         ops.insert(ops.end(), rep->begin(), rep->end());
@@ -655,7 +655,9 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
   if (fused) {
     if (any_replace) {
       replace_region_ops(m, m.functions[fn_idx].body, [&](OpId oi) {
-        return oi.v < replace.size() ? &replace[oi.v] : nullptr;
+        return (oi.v < replace.size() && !replace[oi.v].empty())
+                   ? &replace[oi.v]
+                   : nullptr;
       });
     }
     drop_ops(m, fn_idx, drop);
