@@ -2602,6 +2602,248 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
   if (stats) stats->eigen_shared += shared;
 }
 
+namespace {
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_ALG_NOINLINE __attribute__((noinline))
+#else
+#define STANLI_ALG_NOINLINE
+#endif
+
+STANLI_ALG_NOINLINE bool const_table_in_bounds(
+    const Module& m, const FnInfo& I, ValueId tbl, int64_t src_len,
+    vector<std::pair<uint32_t, int64_t>>& ok_cache,
+    vector<std::pair<uint32_t, int64_t>>& bad_cache) {
+  const auto key = std::make_pair(tbl.v, src_len);
+  for (const auto& kv : ok_cache)
+    if (kv == key) return true;
+  for (const auto& kv : bad_cache)
+    if (kv == key) return false;
+  const int64_t n_tbl = len(m, tbl);
+  const double* p = const_data(m, I, tbl);
+  bool ok = p && n_tbl > 0 && n_tbl <= (1 << 20) && src_len > 0;
+  for (int64_t j = 0; ok && j < n_tbl; ++j) {
+    const double v = p[j];
+    ok = std::isfinite(v) && v == std::trunc(v) && v >= 0.0 &&
+         v < (double)src_len;
+  }
+  (ok ? ok_cache : bad_cache).push_back(key);
+  return ok;
+}
+
+STANLI_ALG_NOINLINE ValueId
+emit_anchored_op(Module& m, OpId anchor, vector<std::pair<OpId, OpId>>& inserts,
+                 OpKind kind, uint16_t sub, std::initializer_list<ValueId> ins,
+                 Type out_t, uint32_t aux, uint8_t law, uint8_t flags) {
+  const ValueId v = add_value(m, out_t);
+  inserts.push_back({anchor, add_op(m, kind, sub, ins, {v}, aux, law, flags)});
+  return v;
+}
+
+STANLI_ALG_NOINLINE ValueId emit_anchored_i32_const(
+    Module& m, OpId anchor, vector<std::pair<OpId, OpId>>& inserts, int64_t k) {
+  Type ct = Type::scalar(Elem::I32);
+  ct.flags = kData;
+  const double kv = (double)k;
+  const auto [cop, cv] = new_const(m, ct, &kv);
+  inserts.push_back({anchor, cop});
+  return cv;
+}
+
+STANLI_ALG_NOINLINE void splice_anchored_ops(
+    Module& m, const vector<RegionId>& regions, size_t n_orig_ops,
+    const vector<std::pair<OpId, OpId>>& inserts) {
+  vector<uint32_t> counts(n_orig_ops, 0), off(n_orig_ops + 1, 0);
+  for (const auto& kv : inserts)
+    if (kv.first.v < n_orig_ops) ++counts[kv.first.v];
+  for (size_t i = 0; i < n_orig_ops; ++i) off[i + 1] = off[i] + counts[i];
+  vector<uint32_t> cur = off;
+  vector<OpId> flat(off[n_orig_ops]);
+  for (const auto& kv : inserts)
+    if (kv.first.v < n_orig_ops) flat[cur[kv.first.v]++] = kv.second;
+  for (RegionId r : regions) {
+    const auto& old_ops = m.region(r).ops;
+    size_t extra = 0;
+    for (OpId oi : old_ops)
+      if (oi.v < n_orig_ops) extra += counts[oi.v];
+    if (!extra) continue;
+    vector<OpId> ops;
+    ops.reserve(old_ops.size() + extra);
+    for (OpId oi : old_ops) {
+      ops.push_back(oi);
+      if (oi.v < n_orig_ops)
+        ops.insert(ops.end(), flat.begin() + off[oi.v],
+                   flat.begin() + off[oi.v + 1]);
+    }
+    m.region(r).ops = std::move(ops);
+  }
+}
+
+// Pushes 1D constant-index Extracts through pure elementwise Binary ops and
+// safe Gather ops when every use of the producer is a same-region in-bounds
+// scalar Extract. Eliminates dead vector temporaries and their vector adjoint
+// buffers without changing evaluation order, bounds checks, or rounding.
+STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
+                                                PassStats* st) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+  const size_t n_orig_ops = m.num_ops();
+  vector<std::pair<uint32_t, int64_t>> ok_cache, bad_cache;
+  Remap rm;
+  vector<std::pair<OpId, OpId>> inserts;
+  vector<int64_t> uniq_k;
+  vector<std::pair<OpId, uint32_t>> use_slots;
+  vector<ValueId> scalars;
+  int n = 0;
+
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.n_out != 1 || op.n_regions != 0 ||
+        (op.flags & (kEffect | kKeepUnread | kCompensated)) != 0)
+      continue;
+    const bool is_binary = op.kind == OpKind::Binary && op.n_in == 2 &&
+                           (BinaryOp)op.sub != BinaryOp::TripCount &&
+                           (BinaryOp)op.sub != BinaryOp::Count_ &&
+                           !(op.flags & kMayThrow);
+    const bool is_gather = op.kind == OpKind::Gather && op.n_in == 2 &&
+                           (op.law == 0 || op.law == kGatherRun);
+    if (!is_binary && !is_gather) continue;
+
+    const ValueId y = m.out(op, 0);
+    const Type yt = m.type(y);
+    const int64_t len_y = yt.size();
+    if (yt.rank != 1 || len_y < 2) continue;
+
+    const auto uses = I.users[y.v];
+    if (uses.empty() || uses.size() != I.n_uses(y)) continue;
+
+    const RegionId op_reg = I.op_region[oi.v];
+    uniq_k.clear();
+    use_slots.clear();
+    bool all_ok = true;
+    for (const auto& [u_oi, u_arg] : uses) {
+      if (u_arg != 0 || u_oi.v >= I.op_region.size() ||
+          I.op_region[u_oi.v] != op_reg) {
+        all_ok = false;
+        break;
+      }
+      const Op uop = m.op(u_oi);
+      if (uop.kind != OpKind::Extract || uop.n_in != 2 || uop.n_out != 1 ||
+          uop.n_regions != 0 ||
+          (uop.flags & (kEffect | kKeepUnread | kCompensated)) != 0) {
+        all_ok = false;
+        break;
+      }
+      const ValueId uout = m.out(uop, 0);
+      const int64_t k = const_flat_index(m, I, uop, 1, 1, yt);
+      if (len(m, uout) != 1 || m.type(uout).elem != yt.elem || k < 0 ||
+          k >= len_y) {
+        all_ok = false;
+        break;
+      }
+      uint32_t slot = 0;
+      while (slot < uniq_k.size() && uniq_k[slot] != k) ++slot;
+      if (slot == uniq_k.size()) uniq_k.push_back(k);
+      use_slots.push_back({u_oi, slot});
+    }
+    if (!all_ok || (uniq_k.size() > 4 && (int64_t)uniq_k.size() * 2 > len_y))
+      continue;
+
+    Type skt = Type::scalar(yt.elem);
+    skt.flags = yt.flags;
+    scalars.clear();
+
+    if (is_binary) {
+      const ValueId a = m.in(op, 0), b = m.in(op, 1);
+      const Type at = m.type(a), bt = m.type(b);
+      const int64_t la = at.size(), lb = bt.size();
+      if (at.elem != yt.elem || bt.elem != yt.elem ||
+          !((la == len_y && at.rank == 1) || la == 1) ||
+          !((lb == len_y && bt.rank == 1) || lb == 1))
+        continue;
+      Type eat = Type::scalar(at.elem), ebt = Type::scalar(bt.elem);
+      eat.flags = at.flags;
+      ebt.flags = bt.flags;
+      for (int64_t k : uniq_k) {
+        const ValueId kv = emit_anchored_i32_const(m, oi, inserts, k);
+        const ValueId ea =
+            la == 1 ? a
+                    : emit_anchored_op(m, oi, inserts, OpKind::Extract, 0,
+                                       {a, kv}, eat, 0, 0, 0);
+        const ValueId eb =
+            lb == 1 ? b
+                    : emit_anchored_op(m, oi, inserts, OpKind::Extract, 0,
+                                       {b, kv}, ebt, 0, 0, 0);
+        scalars.push_back(emit_anchored_op(m, oi, inserts, OpKind::Binary,
+                                           op.sub, {ea, eb}, skt, op.aux,
+                                           op.law, op.flags));
+      }
+    } else {
+      const ValueId src = m.in(op, 0), idx = m.in(op, 1);
+      const Type srct = m.type(src), idxt = m.type(idx);
+      const int64_t src_len = srct.size();
+      if (srct.elem != yt.elem || srct.rank != 1 || idxt.elem != Elem::I32)
+        continue;
+      Type ikt = Type::scalar(Elem::I32);
+      ikt.flags = idxt.flags;
+      if (op.law == kGatherRun) {
+        if ((op.flags & kMayThrow) || idxt.size() != 1) continue;
+        for (int64_t k : uniq_k) {
+          ValueId ik = idx;
+          if (k != 0) {
+            const ValueId kv = emit_anchored_i32_const(m, oi, inserts, k);
+            ik = emit_anchored_op(m, oi, inserts, OpKind::Binary,
+                                  (uint16_t)BinaryOp::IAdd, {idx, kv}, ikt, 0,
+                                  0, 0);
+          }
+          scalars.push_back(emit_anchored_op(m, oi, inserts, OpKind::Extract, 0,
+                                             {src, ik}, skt, 0, 0, 0));
+        }
+      } else {
+        if (idxt.rank != 1 || idxt.size() != len_y) continue;
+        if (op.flags & kMayThrow) {
+          bool ok =
+              const_table_in_bounds(m, I, idx, src_len, ok_cache, bad_cache);
+          if (!ok) {
+            const OpId d = I.def(idx);
+            if (d.valid()) {
+              const Op dop = m.op(d);
+              if (dop.kind == OpKind::Gather && dop.law == kGatherRun &&
+                  dop.n_in == 2 && dop.n_out == 1 &&
+                  !(dop.flags & (kEffect | kMayThrow))) {
+                ok = const_table_in_bounds(m, I, m.in(dop, 0), src_len,
+                                           ok_cache, bad_cache);
+              }
+            }
+          }
+          if (!ok) continue;
+        }
+        m.clear_op_flags(oi, kMayThrow);
+        for (int64_t k : uniq_k) {
+          const ValueId kv = emit_anchored_i32_const(m, oi, inserts, k);
+          const ValueId ik = emit_anchored_op(m, oi, inserts, OpKind::Extract,
+                                              0, {idx, kv}, ikt, 0, 0, 0);
+          scalars.push_back(emit_anchored_op(m, oi, inserts, OpKind::Extract, 0,
+                                             {src, ik}, skt, 0, 0, 0));
+        }
+      }
+    }
+
+    for (const auto& [u_oi, slot] : use_slots) {
+      m.clear_op_flags(u_oi, kMayThrow);
+      rm.set(m.out(m.op(u_oi), 0), scalars[slot]);
+      ++n;
+    }
+  }
+
+  if (!inserts.empty()) splice_anchored_ops(m, I.regions, n_orig_ops, inserts);
+  if (n > 0) {
+    apply_remap(m, fn_idx, rm);
+    if (st) st->stores_forwarded += n;
+  }
+  return n;
+}
+#undef STANLI_ALG_NOINLINE
+}  // namespace
+
 void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt, PassStats* stats) {
   if (opt.store_forward) {
@@ -2609,6 +2851,7 @@ void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
       int changed = forward_stores(m, fn_idx, stats);
       changed += elide_overwritten_stores(m, fn_idx, stats);
       changed += concat_full_extent_stores(m, fn_idx, stats);
+      changed += scalarize_extracted_ops(m, fn_idx, stats);
       if (!changed) break;
       dead_code(m, fn_idx);
     }

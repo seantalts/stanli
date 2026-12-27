@@ -4865,6 +4865,150 @@ void test_scalarize_uniform_vectors() {
                0.0);
 }
 
+void test_scalarize_extracted_ops() {
+  auto count_vec_bin_or_gather = [](const Prog& p) {
+    int c = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const Op op = p.m.op(oi);
+      if ((op.kind == OpKind::Binary || op.kind == OpKind::Gather) &&
+          op.n_out == 1 && p.m.type(p.m.out(op, 0)).size() > 1)
+        ++c;
+    }
+    return c;
+  };
+  auto count_vec_bin_or_gather_all = [](const Prog& p) {
+    int c = 0;
+    for (uint32_t i = 0; i < p.m.num_ops(); ++i) {
+      const Op op = p.m.op(OpId{i});
+      if ((op.kind == OpKind::Binary || op.kind == OpKind::Gather) &&
+          op.n_out == 1 && p.m.type(p.m.out(op, 0)).size() > 1)
+        ++c;
+    }
+    return c;
+  };
+
+  // 1. Active Extract(Sub(a, Gather(m, GatherRun(tbl, s))), 0) collapses all
+  //    3 vector ops to scalar Extracts + scalar Sub with 0-ULP parity.
+  const Prog sratio_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId m = b.param(Type::vec(6));
+    const ValueId tbl = b.constant_ivec({0, 2, 4, 1, 3, 5});
+    const ValueId s = i32(b, 3);
+    const ValueId idx = b.emit1(OpKind::Gather, 0, {tbl, s},
+                                Type::vec(3, Elem::I32), 0, kGatherRun, 0);
+    const ValueId g =
+        b.emit1(OpKind::Gather, 0, {m, idx}, Type::vec(3), 0, 0, kMayThrow);
+    const ValueId d = b.binary(BinaryOp::Sub, a, g);
+    b.target_add(b.extract(d, {i32(b, 0)}));
+  });
+  Prog sratio_after = sratio_before;
+  pass_forward_stores_and_inplace(sratio_after.m, sratio_after.fn,
+                                  PassOptions{});
+  pass_dce_and_cleanup(sratio_after.m, sratio_after.fn);
+  assert_function_valid(sratio_after.m, FuncId{sratio_after.fn}, IrStage::High,
+                        "scalarize_extracted_ops_sratio");
+  expect_count("all vector binary and gather ops eliminated",
+               count_vec_bin_or_gather(sratio_after), 0);
+  check_parity("scalarize_extracted_ops sratio chain", sratio_before,
+               sratio_after,
+               {{0.5, -1.2, 0.7, 0.1, 0.2, 0.3, -0.4, 0.8, 1.1},
+                {-2.0, 0.3, 1.5, 1.2, -0.9, 0.4, 0.7, -0.6, 0.2}});
+
+  // 2. Multiple extracts with duplicate index {0, 2, 0} deduplicate scalar
+  //    ops and eliminate the vector Binary.
+  const Prog dup_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId s = b.param(Type::scalar());
+    const ValueId d = b.binary(BinaryOp::Sub, a, s);
+    const ValueId e0 = b.extract(d, {i32(b, 0)});
+    const ValueId e2 = b.extract(d, {i32(b, 2)});
+    const ValueId e0b = b.extract(d, {i32(b, 0)});
+    b.target_add(add(b, add(b, e0, e2), e0b));
+  });
+  Prog dup_after = dup_before;
+  pass_forward_stores_and_inplace(dup_after.m, dup_after.fn, PassOptions{});
+  pass_dce_and_cleanup(dup_after.m, dup_after.fn);
+  assert_function_valid(dup_after.m, FuncId{dup_after.fn}, IrStage::High,
+                        "scalarize_extracted_ops_dup");
+  expect_count("dup vector sub eliminated", count_vec_bin_or_gather(dup_after),
+               0);
+  int scalar_subs = 0;
+  for (OpId oi :
+       dup_after.m.region(dup_after.m.functions[dup_after.fn].body).ops) {
+    const Op op = dup_after.m.op(oi);
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Sub &&
+        op.n_out == 1 && dup_after.m.type(dup_after.m.out(op, 0)).size() == 1)
+      ++scalar_subs;
+  }
+  expect_count("dup extract emits 2 unique scalar subs", scalar_subs, 2);
+  check_parity("scalarize_extracted_ops dup and broadcast", dup_before,
+               dup_after, {{1.0, 2.0, 3.0, -0.5}});
+
+  // 3. Mixed use (Extract + Reduce Sum) must NOT scalarize.
+  const Prog mix_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId c = b.constant_vec({1.0, 2.0, 3.0});
+    const ValueId d = b.binary(BinaryOp::Sub, a, c);
+    b.target_add(add(b, b.extract(d, {i32(b, 0)}), b.reduce(ReduceOp::Sum, d)));
+  });
+  Prog mix_after = mix_before;
+  pass_forward_stores_and_inplace(mix_after.m, mix_after.fn, PassOptions{});
+  pass_dce_and_cleanup(mix_after.m, mix_after.fn);
+  expect_count("mixed use keeps vector sub", count_vec_bin_or_gather(mix_after),
+               1);
+
+  // 4. Cross-region Extract must NOT scalarize.
+  const Prog xreg_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId c = b.constant_vec({1.0, 2.0, 3.0});
+    const ValueId cond = b.data(Type::scalar(Elem::I1), 0);
+    const ValueId d = b.binary(BinaryOp::Sub, a, c);
+    const ValueId r = b.if_else(
+        cond, [&]() { return std::vector<ValueId>{b.extract(d, {i32(b, 0)})}; },
+        [&]() { return std::vector<ValueId>{b.constant(0.0)}; })[0];
+    b.target_add(r);
+  });
+  Prog xreg_after = xreg_before;
+  pass_forward_stores_and_inplace(xreg_after.m, xreg_after.fn, PassOptions{});
+  pass_dce_and_cleanup(xreg_after.m, xreg_after.fn);
+  expect_count("cross-region extract keeps vector sub",
+               count_vec_bin_or_gather(xreg_after), 1);
+
+  // 5. Out-of-bounds constant index table in throwing Gather must NOT
+  //    scalarize and MUST still throw even though only lane 0 is extracted.
+  const Prog oob_before = build([](Builder& b) {
+    const ValueId m = b.param(Type::vec(4));
+    const ValueId tbl = b.constant_ivec({0, 99, 1});
+    const ValueId g =
+        b.emit1(OpKind::Gather, 0, {m, tbl}, Type::vec(3), 0, 0, kMayThrow);
+    b.target_add(b.extract(g, {i32(b, 0)}));
+  });
+  Prog oob_after = oob_before;
+  pass_forward_stores_and_inplace(oob_after.m, oob_after.fn, PassOptions{});
+  pass_dce_and_cleanup(oob_after.m, oob_after.fn);
+  expect_count("oob gather not scalarized",
+               count_vec_bin_or_gather_all(oob_after), 1);
+  auto oc = compile(oob_after, false);
+  const Outcome oo = evaluate(*oc, {1.0, 2.0, 3.0, 4.0});
+  expect_true("oob gather still throws", oo.threw || oo.threw_double);
+
+  // 6. Throwing Binary (IDiv with kMayThrow) must NOT scalarize.
+  const Prog idiv_before = build([](Builder& b) {
+    const ValueId a = b.constant_ivec({10, 20});
+    const ValueId d = b.constant_ivec({2, 0});
+    const ValueId q = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::IDiv, {a, d},
+                              Type::vec(2, Elem::I32), 0, 0, kMayThrow);
+    const ValueId e0 = b.extract(q, {i32(b, 0)});
+    b.target_add(b.emit1(OpKind::Cast, (uint16_t)CastOp::ToF64, {e0},
+                         Type::scalar(), 0, 0, 0));
+  });
+  Prog idiv_after = idiv_before;
+  pass_forward_stores_and_inplace(idiv_after.m, idiv_after.fn, PassOptions{});
+  pass_dce_and_cleanup(idiv_after.m, idiv_after.fn);
+  expect_count("throwing idiv not scalarized",
+               count_vec_bin_or_gather(idiv_after), 1);
+}
+
 }  // namespace
 
 int main() {
@@ -4910,5 +5054,6 @@ int main() {
           {"wave4b_linalg_rewrites", test_wave4b_linalg_rewrites},
           {"logistic_log_identities", test_logistic_log_identities},
           {"scalarize_uniform_vectors", test_scalarize_uniform_vectors},
+          {"scalarize_extracted_ops", test_scalarize_extracted_ops},
       });
 }
