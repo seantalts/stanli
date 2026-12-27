@@ -2544,7 +2544,7 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   if(STANLI_ENABLE_JIT)
-    set(STANLI_JIT_BITS_SHARDS 4)
+    set(STANLI_JIT_BITS_SHARDS 8)
     math(EXPR _jit_bits_last "${STANLI_JIT_BITS_SHARDS} - 1")
     foreach(_shard RANGE ${_jit_bits_last})
       add_test(NAME test_jit_bits_${_shard}
@@ -2554,7 +2554,7 @@ if(Python3_Interpreter_FOUND)
                        --jobs 1 --batch
                WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(test_jit_bits_${_shard} PROPERTIES
-                           PROCESSORS 1 TIMEOUT 600 COST 100
+                           PROCESSORS 1 TIMEOUT 900 COST 100
                            ENVIRONMENT "STANLI_VERIFY_IR=1")
     endforeach()
     # The matrix-argument densities again with every program on the JIT,
@@ -2781,6 +2781,10 @@ set(STANLI_LONG_TESTS
   test_jit_bits_1 100
   test_jit_bits_2 100
   test_jit_bits_3 100
+  test_jit_bits_4 100
+  test_jit_bits_5 100
+  test_jit_bits_6 100
+  test_jit_bits_7 100
   test_novar_p2_matrix 50
   test_write_array 45
   test_stdlib_density_0 45
