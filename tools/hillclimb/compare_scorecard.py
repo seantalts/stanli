@@ -320,6 +320,12 @@ def evaluate_track(
     hard_fail = True
     reasons.append("missing_track_id")
 
+  if track_stroke == 2 and declared != COMPRESS:
+    hard_fail = True
+    reasons.append(f"track_stroke_kind_mismatch:stroke=2,kind={declared}")
+  elif track_stroke == 1 and declared != LAYER_LOWER:
+    hard_fail = True
+    reasons.append(f"track_stroke_kind_mismatch:stroke=1,kind={declared}")
   if cycle_stroke == STROKE_2:
     if declared != COMPRESS or track_stroke == 1:
       hard_fail = True
@@ -909,6 +915,9 @@ def classify(
       hard_fail = True
       reasons.append(f"stroke2_requires_nonpositive_text:{measured_text_d:+}")
   elif norm_stroke == STROKE_1 and scoped_loc_d is not None and scoped_loc_d > 0:
+    if scoped_loc_d > max_layer_lower_loc:
+      hard_fail = True
+      reasons.append(f"loc_growth_exceeds_cap:{scoped_loc_d}>{max_layer_lower_loc}")
     best_win = deltas["best_geomean_win_pct"] or 0.0
     if best_win < layer_lower_win_pct:
       hard_fail = True
@@ -980,9 +989,13 @@ def classify(
   unlocked_loc = gen.get("unlocked_deletions_loc") or 0
 
   if norm_stroke == STROKE_2:
-    if speed_flat_or_faster and scoped_loc_d is not None and scoped_loc_d < 0 and (
-        measured_text_d is not None and measured_text_d <= 0
-    ):
+    non_loc_text_regressed = [
+        r for r in regressed_axes
+        if not r.startswith("loc:") and not r.startswith("text_bytes:")
+    ]
+    if speed_flat_or_faster and not non_loc_text_regressed and (
+        scoped_loc_d is not None and scoped_loc_d < 0
+    ) and (measured_text_d is not None and measured_text_d <= 0):
       reasons.append(
           f"strict_stroke2:loc={scoped_loc_d:+},text_bytes={measured_text_d:+}"
       )
@@ -999,6 +1012,8 @@ def classify(
       return out
     if not speed_flat_or_faster:
       reasons.append("speed_regression_beyond_tolerance")
+    if non_loc_text_regressed:
+      reasons.append("compression_axis_regressed:" + ",".join(non_loc_text_regressed))
     out = {
         "verdict": REJECT,
         "cycle_stroke": norm_stroke,

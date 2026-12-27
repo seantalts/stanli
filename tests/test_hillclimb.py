@@ -231,6 +231,58 @@ class CompareScorecardStrokeTests(unittest.TestCase):
         r4["track_accounting"]["tracks"][0]["reasons"],
     )
 
+    # Scoped Stroke-1 LOC > max_layer_lower_loc rejects even when total LOC is 0 and ROI passes.
+    cand_scoped_cap = _make_card(text_bytes=10000, loc_total=10000, arm64_geomean=-5.0)
+    cand_scoped_cap["simplicity"]["loc"]["runtime_plus_veclift"] = 9000
+    r5 = compare_scorecard.classify(
+        base,
+        cand_scoped_cap,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_layer_lower_loc=400,
+        max_loc_per_geomean_pct=250.0,
+    )
+    self.assertEqual(r5["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("loc_growth_exceeds_cap:1000>400" in r for r in r5["reasons"]))
+
+    # Strict Stroke-2 rejects non-LOC/text Pareto regressions (e.g. doubled RSS).
+    cand_rss_reg = _make_card(text_bytes=10000, loc_total=9900, peak_rss=3600.0)
+    cand_rss_reg["simplicity"]["loc"]["runtime_plus_veclift"] = 7900
+    r6 = compare_scorecard.classify(
+        base,
+        cand_rss_reg,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+    )
+    self.assertEqual(r6["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("compression_axis_regressed:peak_tu_rss_mib" in r for r in r6["reasons"]))
+
+    # Incompatible (kind, stroke) pairs reject even when cycle_stroke is omitted.
+    r7 = compare_scorecard.evaluate_track(
+        {
+            "id": "bad-s2",
+            "kind": "LAYER_LOWER",
+            "stroke": 2,
+            "text_bytes_delta": 100,
+            "loc_delta": 100,
+            "idioms_geomean_delta_pct": -5.0,
+        }
+    )
+    self.assertEqual(r7["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_stroke_kind_mismatch:stroke=2,kind=LAYER_LOWER", r7["reasons"])
+
+    r8 = compare_scorecard.evaluate_track(
+        {
+            "id": "bad-s1",
+            "kind": "COMPRESS",
+            "stroke": 1,
+            "text_bytes_delta": -100,
+            "loc_delta": -10,
+        }
+    )
+    self.assertEqual(r8["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_stroke_kind_mismatch:stroke=1,kind=COMPRESS", r8["reasons"])
+
 
 class ScorecardTests(unittest.TestCase):
   def test_strip_c_comments_handles_literals_and_blocks(self) -> None:
