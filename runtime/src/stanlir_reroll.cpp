@@ -205,6 +205,7 @@ class Reroller {
     std::vector<OpId>& slot = splice.before[at];
     slot.insert(slot.end(), ops.begin() + (ptrdiff_t)p.region_ops, ops.end());
     ops.resize(p.region_ops);
+    sync_index_sizes();
   }
 
   void apply(const Splice& splice) {
@@ -235,7 +236,8 @@ class Reroller {
     finish(p, run.at.back(), splice);
     for (size_t q : run.at) {
       splice.mark_gone(q);
-      splice.mark_gone((size_t)def_pos_[m_.in(m_.op(body_ops_[q]), 0).v]);
+      const int32_t dp = def_pos_of(m_.in(m_.op(body_ops_[q]), 0));
+      if (dp >= 0) splice.mark_gone((size_t)dp);
     }
     if (trace_)
       ::stanli::emit_diagnosticf(
@@ -464,8 +466,8 @@ class Reroller {
       // A chain starts at an Insert whose container no chain Insert made.
       {
         const ValueId x = m_.in(m_.op(body_ops_[p]), 0);
-        const int32_t q = def_pos_[x.v];
-        if (q >= 0 && insert_at((size_t)q) && uses_[x.v] == 1) continue;
+        const int32_t q = def_pos_of(x);
+        if (q >= 0 && insert_at((size_t)q) && uses_of(x) == 1) continue;
       }
       Chain c;
       c.init = m_.in(m_.op(body_ops_[p]), 0);
@@ -488,8 +490,8 @@ class Reroller {
         c.indices.push_back(i);
         c.vals.push_back(v);
         const ValueId y = m_.out(op);
-        const int32_t next = consumer_[y.v];
-        if (uses_[y.v] != 1 || next < 0 || !insert_at((size_t)next)) break;
+        const int32_t next = consumer_of(y);
+        if (uses_of(y) != 1 || next < 0 || !insert_at((size_t)next)) break;
         q = (size_t)next;
       }
       if (!ok || (int64_t)c.at.size() <= kPlainSumMax ||
@@ -521,6 +523,24 @@ class Reroller {
     }
   }
 
+  // Keep value-indexed tables sized to m_.types after mid-phase emissions.
+  void sync_index_sizes() {
+    const size_t n = m_.types.size();
+    if (n > def_op_.size()) def_op_.resize(n, OpId{});
+    if (n > def_pos_.size()) def_pos_.resize(n, -1);
+    if (n > uses_.size()) uses_.resize(n, 0);
+    if (n > consumer_.size()) consumer_.resize(n, -1);
+  }
+  int32_t def_pos_of(ValueId v) const {
+    return v.v < def_pos_.size() ? def_pos_[v.v] : -1;
+  }
+  uint32_t uses_of(ValueId v) const {
+    return v.v < uses_.size() ? uses_[v.v] : 0;
+  }
+  int32_t consumer_of(ValueId v) const {
+    return v.v < consumer_.size() ? consumer_[v.v] : -1;
+  }
+
   bool scalar_f64(ValueId v) const {
     const Type& t = m_.type(v);
     return t.size() == 1 && t.elem == Elem::F64;
@@ -531,8 +551,10 @@ class Reroller {
   bool density_term(const Op& ta, uint32_t* site, bool* rows) const {
     if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) return false;
     const ValueId x = m_.in(ta, 0);
-    if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
-    const Op call = m_.op(def_op_[x.v]);
+    const std::optional<Op> call_opt = def(x);
+    if (!scalar_f64(x) || uses_of(x) != 1 || def_pos_of(x) < 0 || !call_opt)
+      return false;
+    const Op call = *call_opt;
     if (call.kind != OpKind::CallKernel ||
         call.sub != (uint16_t)KernelCall::Forward || call.n_out != 1)
       return false;
@@ -599,7 +621,7 @@ class Reroller {
       const Op op = m_.op(body_ops_[p]);
       int64_t d = 0;
       for (int k = 0; k < op.n_in; ++k) {
-        const int32_t q = def_pos_[m_.in(op, k).v];
+        const int32_t q = def_pos_of(m_.in(op, k));
         if (q >= 0) d = std::max(d, depth[(size_t)q] + 1);
       }
       depth[p] = d;
@@ -634,7 +656,7 @@ class Reroller {
         if (!density_term(op, &site, &rows) || rows) {
           if (rows) {
             const KernelSite& s = m_.sites[site];
-            std::vector<int64_t> key{depth[(size_t)def_pos_[m_.in(op, 0).v]],
+            std::vector<int64_t> key{depth[(size_t)def_pos_of(m_.in(op, 0))],
                                      s.opcode, s.variant, s.adjoint_mask};
             key.insert(key.end(), s.in_len.begin(), s.in_len.end());
             Run& r = open[key];
@@ -644,7 +666,7 @@ class Reroller {
           close();
           continue;
         }
-        const int64_t d = depth[(size_t)def_pos_[m_.in(op, 0).v]];
+        const int64_t d = depth[(size_t)def_pos_of(m_.in(op, 0))];
         if (!cur.at.empty() && (!same_call(cur.site, site) || cur_depth != d))
           close();
         if (cur.at.empty()) cur.site = site;
@@ -661,7 +683,7 @@ class Reroller {
   }
 
   std::optional<Op> def(ValueId v) const {
-    if (!def_op_[v.v].valid()) return std::nullopt;
+    if (v.v >= def_op_.size() || !def_op_[v.v].valid()) return std::nullopt;
     return m_.op(def_op_[v.v]);
   }
 
@@ -850,7 +872,7 @@ class Reroller {
   // an Extract, or a Gather of one element.
   bool element_of(ValueId x, ValueId* base, int32_t* i) const {
     const std::optional<Op> op = def(x);
-    if (!op || def_pos_[x.v] < 0) return false;
+    if (!op || def_pos_of(x) < 0) return false;
     *base = m_.in(*op, 0);
     const Type bt = m_.type(*base);
     if (!indexable(bt)) return false;
@@ -983,14 +1005,14 @@ class Reroller {
     if (extract_lanes(xs, &out)) return out;
     const std::optional<Op> first = def(xs[0]);
     if (!first) return leaf(xs);
-    if (depth >= kMaxDepth || def_pos_[xs[0].v] < 0 || first->n_out != 1 ||
+    if (depth >= kMaxDepth || def_pos_of(xs[0]) < 0 || first->n_out != 1 ||
         first->n_regions != 0 || !elementwise(*first))
       return leaf(xs);
     // Every lane must be the same op, and read only here: a lane value with
     // another reader would be computed twice.
     for (ValueId x : xs) {
       const std::optional<Op> op = def(x);
-      if (!op || def_pos_[x.v] < 0 || uses_[x.v] != 1 ||
+      if (!op || def_pos_of(x) < 0 || uses_of(x) != 1 ||
           op->kind != first->kind || op->sub != first->sub ||
           op->aux != first->aux || op->law != first->law ||
           op->flags != first->flags || op->n_in != first->n_in)
@@ -1136,10 +1158,11 @@ class Reroller {
   }
 
   bool is_node(ValueId x) const {
-    if (!scalar_f64(x) || uses_[x.v] != 1 || def_pos_[x.v] < 0) return false;
-    const Op op = m_.op(def_op_[x.v]);
+    if (!scalar_f64(x) || uses_of(x) != 1 || def_pos_of(x) < 0) return false;
+    const std::optional<Op> op = def(x);
+    if (!op) return false;
     int64_t w;
-    return elementwise_node(m_, op) || density_node(op, &w);
+    return elementwise_node(m_, *op) || density_node(*op, &w);
   }
 
   // Appends the shape of node `x` to `key`, and its body position and its
@@ -1147,8 +1170,11 @@ class Reroller {
   // than one element or reads integer groups.
   void shape(ValueId x, std::vector<int64_t>& key, std::vector<size_t>& own,
              int* densities, bool* wide) const {
-    const Op op = m_.op(def_op_[x.v]);
-    own.push_back((size_t)def_pos_[x.v]);
+    const std::optional<Op> op_opt = def(x);
+    if (!op_opt) return;
+    const Op op = *op_opt;
+    const int32_t dp = def_pos_of(x);
+    if (dp >= 0) own.push_back((size_t)dp);
     int64_t w = 1;
     if (density_node(op, &w)) {
       const KernelSite& s = m_.sites[op.aux];
@@ -1195,7 +1221,9 @@ class Reroller {
         shape(x, key, own, &densities, &wide);
         // A lone scalar density call is find_runs' term.
         if (densities == 0 || (own.size() == 1 && !wide)) continue;
-        key.push_back(depth[(size_t)def_pos_[x.v]]);
+        const int32_t dp = def_pos_of(x);
+        if (dp < 0) continue;
+        key.push_back(depth[(size_t)dp]);
         const auto it = group_of.emplace(key, groups.size());
         if (it.second || !open[it.first->second]) {
           it.first->second = groups.size();
@@ -1220,7 +1248,9 @@ class Reroller {
   // outcomes and the numbers of its leaves. False when a leaf has no
   // number.
   bool lane_name(ValueId x, std::vector<int64_t>& key) {
-    const Op op = m_.op(def_op_[x.v]);
+    const std::optional<Op> op_opt = def(x);
+    if (!op_opt) return false;
+    const Op op = *op_opt;
     int64_t w = 1;
     if (density_node(op, &w)) {
       const KernelSite& s = m_.sites[op.aux];
@@ -1438,7 +1468,7 @@ class Reroller {
     std::vector<ValueId> tails;
     tails.reserve(c.roots.size());
     for (size_t i = 0; i < c.roots.size(); ++i) {
-      if (uses_[c.roots[i].v] != 1) return false;
+      if (uses_of(c.roots[i]) != 1) return false;
       const Op ri = *def(c.roots[i]);
       if (ri.kind != OpKind::Binary || ri.sub != r0.sub || ri.law != 0 ||
           ri.flags != 0 || ri.n_in != 2)
@@ -1477,7 +1507,8 @@ class Reroller {
     finish(p, c.at.back(), splice);
     for (size_t i = 0; i < c.roots.size(); ++i) {
       splice.mark_gone(c.at[i]);
-      splice.mark_gone(static_cast<size_t>(def_pos_[c.roots[i].v]));
+      const int32_t dp = def_pos_of(c.roots[i]);
+      if (dp >= 0) splice.mark_gone(static_cast<size_t>(dp));
       int td = 0;
       bool tw = false;
       tk.clear();
@@ -1624,7 +1655,7 @@ class Reroller {
     const Op first = *f;
     for (ValueId x : xs) {
       const std::optional<Op> op = def(x);
-      if (!op || def_pos_[x.v] < 0 || uses_[x.v] != 1 ||
+      if (!op || def_pos_of(x) < 0 || uses_of(x) != 1 ||
           op->kind != first.kind || op->sub != first.sub ||
           op->law != first.law || op->flags != first.flags ||
           op->n_in != first.n_in ||
