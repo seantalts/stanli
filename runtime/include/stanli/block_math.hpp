@@ -43,6 +43,7 @@ void block_tanh_slope(const double* in, double* out, int nb) noexcept;
 void block_lgamma(const double* in, double* out, int nb) noexcept;
 void block_lbeta(const double* a, const double* b, double* out,
                  int nb) noexcept;
+double lbeta_unchecked_scalar_fn(double a, double b) noexcept;
 void block_digamma(const double* in, double* out, int nb) noexcept;
 void block_log1p_exp(const double* in, double* out, int nb) noexcept;
 void block_inv_logit(const double* in, double* out, int nb) noexcept;

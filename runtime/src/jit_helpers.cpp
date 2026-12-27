@@ -43,8 +43,9 @@ uint32_t off32(int64_t o) { return o < 0 ? kNone : (uint32_t)o; }
 // the op (the hot ops where avoiding the per-element switch matters; the
 // heavier/rarer ops share the kAnyOp copy, which switches per element).
 // clang-format off
-#define STANLI_PB_UNARY_OPS(X) \
-  X(Neg) X(Exp) X(Log) X(Sqrt) X(Square) X(Fabs) X(Inv) X(InvLogit) X(Log1pExp)
+#define STANLI_PB_UNARY_OPS(X)                                        \
+  X(Neg) X(Exp) X(Log) X(Log1p) X(Log1m) X(Sqrt) X(Square) X(Fabs)    \
+  X(Inv) X(InvLogit) X(Log1pExp) X(Lgamma) X(Digamma)
 #define STANLI_PB_BINARY_OPS(X) \
   X(Div) X(Pow) X(Fmax) X(Fmin) X(LogSumExp) X(MultiplyLog)
 // clang-format on
@@ -798,11 +799,10 @@ double inv_phi_unchecked_pure(double x) noexcept {
   return block_math::inv_Phi_unchecked_scalar(x);
 }
 double lbeta_unchecked_pure(double a, double b) noexcept {
-  // Reuse block_lbeta's single-element path (matches stanlir_interp.cpp) to
-  // avoid duplicating lbeta_unchecked_scalar's ~11.7 KB body in this TU.
-  double out;
-  block_math::block_lbeta(&a, &b, &out, 1);
-  return out;
+  // Call the single out-of-line definition in block_math.cpp to avoid both
+  // duplicating lbeta_unchecked_scalar (~11.7 KB) here and paying
+  // block_lbeta's overlap/dispatch/loop overhead for nb == 1.
+  return block_math::lbeta_unchecked_scalar_fn(a, b);
 }
 
 }  // namespace cppjit

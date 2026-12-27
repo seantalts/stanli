@@ -859,6 +859,11 @@ STANLI_BLOCK_NOINLINE void block_lbeta(const double* a, const double* b,
   }
 }
 
+STANLI_BLOCK_NOINLINE double lbeta_unchecked_scalar_fn(double a,
+                                                       double b) noexcept {
+  return lbeta_unchecked_scalar(a, b);
+}
+
 STANLI_BLOCK_NOINLINE void block_digamma(const double* in, double* out,
                                          int nb) noexcept {
   if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_digamma)) return;

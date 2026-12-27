@@ -480,9 +480,11 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
       k += L;
     }
   }
-  for (; k < n; ++k) {
-    const auto s = static_cast<int64_t>(slot(k));
-    two_sum_into(sum[s], value(k), error[s]);
+  const int64_t rem = n - k;
+  for (int64_t i = 0; i < L && i < rem; ++i) {
+    const int64_t idx = k + i;
+    const auto s = static_cast<int64_t>(slot(idx));
+    two_sum_into(sum[s], value(idx), error[s]);
   }
   uint8_t* bad = nullptr;
   for (int64_t s = 0; s < n_slots; ++s) {

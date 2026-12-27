@@ -230,6 +230,40 @@ template <bool NeedGrad, bool ScalarY>
     double* __restrict dst_cuts) {
   const int n_classes = static_cast<int>(n_cuts) + 1;
   const int64_t m = end - base;
+#if !(defined(__aarch64__) || defined(_M_ARM64))
+  // On non-AArch64 targets, compacting only pays off when end classes are
+  // common enough to offset compaction + rs[] overhead; interior-heavy chunks
+  // skip compaction and write directly into xs[] for exp_span/log1p_span.
+  if constexpr (!ScalarY) {
+    int n_ends = 0;
+    for (int64_t j = 0; j < m; ++j) {
+      const int c = y[base + j];
+      n_ends += (c == 1) | (c == n_classes);
+    }
+    if (n_ends * 2 < m) {
+      alignas(64) double xs[128], es[128], ls[128];
+      const int last_cut = static_cast<int>(n_cuts) - 1;
+      for (int64_t j = 0; j < m; ++j) {
+        const int c = y[base + j];
+        const double li = loc[base + j];
+        const int hi = c == n_classes ? last_cut : c - 1;
+        const int lo = c == 1 ? 0 : c - 2;
+        xs[j] = -std::fabs(li - cut[hi]);
+        xs[m + j] = -std::fabs(li - cut[lo]);
+      }
+      block_math::exp_span(xs, es, static_cast<int>(2 * m));
+      block_math::log1p_span(es, ls, static_cast<int>(2 * m));
+      double lp_blk = 0.0;
+      for (int64_t j = 0; j < m; ++j) {
+        const int64_t i = base + j;
+        lp_blk += ordered_logistic_accum_row<NeedGrad>(
+            y[i], n_classes, loc[i], cut, n_cuts, es[j], es[m + j], ls[j],
+            ls[m + j], log1m_exp_diff, ediff_ratio, d_loc, i, dst_cuts);
+      }
+      return lp_blk;
+    }
+  }
+#endif
   // Compact only active cutpoint differences (1 for end classes, 2 for
   // interior). End classes are 27-64% of real ordered-logistic datasets.
   alignas(64) double cs[128], es[128], ls[128];
