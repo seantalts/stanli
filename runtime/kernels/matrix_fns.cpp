@@ -143,9 +143,18 @@ void transpose_bwd(KernelCtx& ctx) {
       ctx.in_adj[0].data[j * r + i] += ctx.out_adj_vec.data[i * c + j];
 }
 
+inline double sum_nonmax_exp_chunk(const double* e, int64_t off, int k,
+                                   int64_t max_idx) {
+  double csum = 0.0;
+  for (int i = 0; i < k; ++i)
+    if (off + i != max_idx) csum += e[i];
+  return csum;
+}
+
 inline void softmax_contiguous(int64_t n, const double* x, double* out) {
   if (n == 0) return;
   double max_x = x[0];
+  int64_t max_idx = 0;
   for (int64_t k = 1; k < n; ++k) {
     const double v = x[k];
     if (std::isnan(v)) {
@@ -154,7 +163,10 @@ inline void softmax_contiguous(int64_t n, const double* x, double* out) {
       om = stan::math::softmax(xm);
       return;
     }
-    if (v > max_x) max_x = v;
+    if (v > max_x) {
+      max_x = v;
+      max_idx = k;
+    }
   }
   if (!std::isfinite(max_x)) {
     Eigen::Map<const Eigen::VectorXd> xm(x, n);
@@ -164,14 +176,14 @@ inline void softmax_contiguous(int64_t n, const double* x, double* out) {
   }
   if (n >= 16) {
     alignas(64) double xbuf[64];
-    double sum = 0.0;
+    double sum_nonmax = 0.0;
     for (int64_t off = 0; off < n; off += 64) {
       const int k = static_cast<int>(std::min<int64_t>(64, n - off));
       for (int i = 0; i < k; ++i) xbuf[i] = x[off + i] - max_x;
       block_math::block_exp(xbuf, out + off, k);
-      for (int i = 0; i < k; ++i) sum += out[off + i];
+      sum_nonmax += sum_nonmax_exp_chunk(out + off, off, k, max_idx);
     }
-    const double inv_sum = 1.0 / sum;
+    const double inv_sum = 1.0 / (1.0 + sum_nonmax);
     for (int64_t i = 0; i < n; ++i) out[i] *= inv_sum;
     return;
   }
@@ -237,6 +249,7 @@ void softmax_bwd(KernelCtx& ctx) {
 inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
   if (n == 0) return;
   double max_x = x[0];
+  int64_t max_idx = 0;
   for (int64_t k = 1; k < n; ++k) {
     const double v = x[k];
     if (std::isnan(v)) {
@@ -245,7 +258,10 @@ inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
       om = stan::math::log_softmax(xm);
       return;
     }
-    if (v > max_x) max_x = v;
+    if (v > max_x) {
+      max_x = v;
+      max_idx = k;
+    }
   }
   if (!std::isfinite(max_x)) {
     Eigen::Map<const Eigen::VectorXd> xm(x, n);
@@ -255,7 +271,7 @@ inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
   }
   if (n >= 16) {
     alignas(64) double xbuf[64], ebuf[64];
-    double sum = 0.0;
+    double sum_nonmax = 0.0;
     for (int64_t off = 0; off < n; off += 64) {
       const int k = static_cast<int>(std::min<int64_t>(64, n - off));
       for (int i = 0; i < k; ++i) {
@@ -264,9 +280,9 @@ inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
         out[off + i] = d;
       }
       block_math::block_exp(xbuf, ebuf, k);
-      for (int i = 0; i < k; ++i) sum += ebuf[i];
+      sum_nonmax += sum_nonmax_exp_chunk(ebuf, off, k, max_idx);
     }
-    const double lse_shift = std::log(sum);
+    const double lse_shift = std::log1p(sum_nonmax);
     for (int64_t i = 0; i < n; ++i) out[i] -= lse_shift;
     return;
   }
