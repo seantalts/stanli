@@ -2338,12 +2338,11 @@ class Lowerer {
     spec->name = name;
     return spec;
   }
-  ValueId bounded_mat_idx_off(const Val& base, const mir::Expr& re,
-                              const mir::Expr& ce, const char* rlbl,
-                              const char* clbl) {
-    const ValueId rv = materialize(expr(re)), cv = materialize(expr(ce));
-    const ValueId c_ri = check_idx_1_to(b_, rv, active_rows(base), rlbl);
-    const ValueId c_ci = check_idx_1_to(b_, cv, active_cols(base), clbl);
+  ValueId bounded_mat_idx_off(const Val& base, const Val& rv, const Val& cv,
+                              const char* rlbl, const char* clbl) {
+    const ValueId ri = materialize(rv), ci = materialize(cv);
+    const ValueId c_ri = check_idx_1_to(b_, ri, active_rows(base), rlbl);
+    const ValueId c_ci = check_idx_1_to(b_, ci, active_cols(base), clbl);
     return bounded_mat_offset(b_, c_ri, c_ci, base.rows);
   }
   std::shared_ptr<RuntimeIntDensity> make_rt_density_call(
@@ -11211,9 +11210,9 @@ std::optional<Val> Lowerer::try_bounded_indexed(
     const Val cv = expr(idx[1].args[0]);
     if (!rv.scalar() || !rv.is_int || !cv.scalar() || !cv.is_int)
       refuse("matrix indices must be integers");
-    const ValueId off = bounded_mat_idx_off(
-        base, idx[0].args[0], idx[1].args[0], "matrix[uni,uni] row indexing",
-        "matrix[uni,uni] column indexing");
+    const ValueId off =
+        bounded_mat_idx_off(base, rv, cv, "matrix[uni,uni] row indexing",
+                            "matrix[uni,uni] column indexing");
     Val r;
     r.v = b_.extract(materialize(base), {off});
     return r;
@@ -11359,9 +11358,9 @@ bool Lowerer::try_bounded_assign(const mir::Stmt& s, Binding* target,
     const Val cv_i = expr(s.lhs_idx[1].args[0]);
     if (!rv_i.scalar() || !rv_i.is_int || !cv_i.scalar() || !cv_i.is_int)
       refuse("matrix indices must be integers");
-    const ValueId off = bounded_mat_idx_off(
-        base, s.lhs_idx[0].args[0], s.lhs_idx[1].args[0],
-        "matrix[uni,uni] assign row", "matrix[uni,uni] assign column");
+    const ValueId off =
+        bounded_mat_idx_off(base, rv_i, cv_i, "matrix[uni,uni] assign row",
+                            "matrix[uni,uni] assign column");
     Val updated = base;
     updated.known = false;
     updated.kv.clear();
@@ -13188,16 +13187,10 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
     if (!validate_csr_pattern(e.name, rows, cols, nnz, v, u, &csr_err,
                               &csr_msg))
       return defer_zero(csr_err, csr_msg);
-    if (nnz == 0) {
-      Val z = matvec ? vector(rows) : matrix(rows, cols);
-      z.known = true;
-      z.kv.assign((size_t)z.len, 0.0);
-      return z;
-    }
-    if (!matvec && nnz > std::numeric_limits<int32_t>::max() - 1)
+    if (nnz > 0 && !matvec && nnz > std::numeric_limits<int32_t>::max() - 1)
       refuse_cat(e.name, ": too many entries");
     std::vector<int32_t> offsets,
-        gather(matvec ? 0 : (size_t)(rows * cols), (int32_t)nnz);
+        gather((matvec || nnz == 0) ? 0 : (size_t)(rows * cols), (int32_t)nnz);
     for (int64_t row = 0; row < rows; ++row) {
       const int64_t begin = (int64_t)u.kv[(size_t)row] - 1;
       const int64_t end = (int64_t)u.kv[(size_t)row + 1] - 1;
@@ -13206,11 +13199,17 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
                           e.name + ": u is not monotone or is out of range");
       if (matvec) {
         offsets.push_back((int32_t)begin);
-      } else {
+      } else if (nnz > 0) {
         for (int64_t k = begin; k < end; ++k)
           gather[(size_t)(((int64_t)v.kv[(size_t)k] - 1) * rows + row)] =
               (int32_t)k;
       }
+    }
+    if (nnz == 0) {
+      Val z = matvec ? vector(rows) : matrix(rows, cols);
+      z.known = true;
+      z.kv.assign((size_t)z.len, 0.0);
+      return z;
     }
     if (matvec) {
       offsets.push_back((int32_t)nnz);

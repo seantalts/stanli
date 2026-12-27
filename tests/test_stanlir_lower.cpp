@@ -1516,6 +1516,20 @@ void test_more_checks_and_kernels() {
                   run(is, in, {1.0, 1.0, 1.0});
                 }));
   }
+  {
+    Expr bad_csr = fun("csr_matrix_times_vector",
+                       {lit_int(2), lit_int(1), var("cw", kVec), int_array({}),
+                        int_array({1, 2, 1}), var("cb", kVec)},
+                       kVec);
+    Island bad =
+        lower(assign("c", fun("sum", {bad_csr})),
+              {{"cw", vector_in(0)}, {"cb", vector_in(1)}, {"c", scalar_in()}},
+              {{"cw", {}}, {"cb", {1.0}}, {"c", {0.0}}}, {"c"});
+    if (lowered("empty non-monotone csr", bad))
+      expect_true(
+          "empty non-monotone csr rejects u",
+          throws<std::out_of_range>([&] { run(bad, bad.inputs(), {1.0}); }));
+  }
   Island simplex =
       lower(fn_check(mir::Transform::Simplex, {var("p", kVec)}, {}, "p"),
             {{"p", vector_in(2)}}, {{"p", {0.25, 0.75}}}, {});
