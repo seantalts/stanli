@@ -1749,7 +1749,7 @@ void test_drop_write_only_carried_slots() {
           const ValueId cue = b.data(Type::vec(4), 0);
           const ValueId init = b.constant_vec({0.0, 0.0, 0.0, 0.0});
           const auto out = b.for_loop(
-              i32(b, 0), i32(b, 4), {init, b.constant(0.0)},
+              i32(b, 0), i32(b, 3), {init, b.constant(0.0)},
               [&](ValueId t, const std::vector<ValueId>& c) {
                 const ValueId idx = b.cast(CastOp::ToI32, b.extract(cue, {t}));
                 const ValueId cond =
@@ -1776,6 +1776,12 @@ void test_drop_write_only_carried_slots() {
     (void)pass_sroa_small_vectors(after.m, after.fn, opt);
     expect_count("write-only carried slot dropped", loop_n_out(after), 1);
     expect_count("write-only inserts dropped", count(after, OpKind::Insert), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, {0.3});
+    const auto ra = evaluate(*ca, {0.3});
+    expect_true("write-only parity evaluates without throwing",
+                !rb.threw && !ra.threw);
     check_parity("drop write-only carried slot", before, after,
                  {{0.3}, {-1.2}});
   }

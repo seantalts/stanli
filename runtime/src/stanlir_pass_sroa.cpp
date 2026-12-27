@@ -2162,6 +2162,10 @@ int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
                                   vector<std::pair<int64_t, ValueId>>& guards,
                                   vector<OpId>& wo_guard_ops) {
   int done = 0;
+  vector<uint8_t> member;
+  vector<uint32_t> member_touched;
+  vector<uint8_t> drop_op;
+  vector<uint32_t> drop_touched;
   for (int round = 0; round < 32; ++round) {
     const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
     bool changed = false;
@@ -2194,7 +2198,9 @@ int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
             I.n_uses(out) != 0)
           continue;
         const int64_t n = t.size();
-        vector<uint8_t> member(m.types.size(), 0);
+        for (uint32_t vid : member_touched) member[vid] = 0;
+        member_touched.clear();
+        if (member.size() < m.types.size()) member.resize(m.types.size(), 0);
         vector<ValueId> work;
         vector<OpId> dead_inserts;
         vector<OpId> dead_copies;
@@ -2206,6 +2212,7 @@ int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
               m.type(v).size() != n)
             return false;
           member[v.v] = 1;
+          member_touched.push_back(v.v);
           work.push_back(v);
           return true;
         };
@@ -2220,7 +2227,6 @@ int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
           if (op.kind == OpKind::Copy)
             return op.n_in == 1 && op.n_out == 1 &&
                    !(op.flags & (kEffect | kMayThrow));
-          if (op.kind == OpKind::If) return true;
           return false;
         };
         bool ok = add(arg);
@@ -2292,16 +2298,24 @@ int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
         }
         if (!ok || n_inserts == 0) continue;
 
-        vector<uint8_t> drop_op(m.num_ops(), 0);
-        for (OpId oi : dead_inserts) drop_op[oi.v] = 1;
-        for (OpId oi : dead_copies) drop_op[oi.v] = 1;
-        for (uint32_t vid = 0; vid < member.size(); ++vid) {
-          if (!member[vid]) continue;
+        for (uint32_t oid : drop_touched) drop_op[oid] = 0;
+        drop_touched.clear();
+        if (drop_op.size() < m.num_ops()) drop_op.resize(m.num_ops(), 0);
+        auto mark_drop = [&](OpId oi) {
+          if (oi.v >= drop_op.size()) drop_op.resize(oi.v + 1, 0);
+          if (!drop_op[oi.v]) {
+            drop_op[oi.v] = 1;
+            drop_touched.push_back(oi.v);
+          }
+        };
+        for (OpId oi : dead_inserts) mark_drop(oi);
+        for (OpId oi : dead_copies) mark_drop(oi);
+        for (uint32_t vid : member_touched) {
           const OpId d = I.def(ValueId{vid});
           if (!d.valid() || !inside(I.op_region[d.v])) continue;
           const Op dop = m.op(d);
           if (dop.kind == OpKind::Insert || dop.kind == OpKind::Copy)
-            drop_op[d.v] = 1;
+            mark_drop(d);
         }
 
         // Deduplicate and group dead (If, slot) pairs descending per If
