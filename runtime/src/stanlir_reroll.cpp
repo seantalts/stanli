@@ -1595,17 +1595,19 @@ class Reroller {
     return true;
   }
 
-  [[gnu::noinline]] ValueId rr_call_kernel1(uint32_t site,
-                                            std::initializer_list<ValueId> ins,
-                                            Type out) {
-    return b_.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                    std::vector<ValueId>(ins), out, site);
-  }
   [[gnu::noinline]] ValueId rr_call_kernel1_vec(uint32_t site,
                                                 const std::vector<ValueId>& ins,
                                                 Type out) {
+    uint8_t sv = 0;
+    for (ValueId v : ins) sv |= m_.type(v).flags & kStaticVar;
+    out.flags = sv;
     return b_.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, out,
-                    site);
+                    site, 0, m_.sites[site].may_throw ? kMayThrow : 0);
+  }
+  [[gnu::noinline]] ValueId rr_call_kernel1(uint32_t site,
+                                            std::initializer_list<ValueId> ins,
+                                            Type out) {
+    return rr_call_kernel1_vec(site, std::vector<ValueId>(ins), out);
   }
   [[gnu::noinline]] void rr_emit_target_add(ValueId lp, uint8_t flags) {
     b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0, flags);

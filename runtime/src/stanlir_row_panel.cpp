@@ -169,7 +169,8 @@ struct SmallIdMap {
   t.flags = kData;
   const ValueId y = rp_add_value(m, t);
   const uint32_t at = (uint32_t)m.pool.size();
-  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  const std::vector<double> tmp(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), tmp.begin(), tmp.end());
   return {rp_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at), y};
 }
 

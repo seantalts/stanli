@@ -96,7 +96,8 @@ namespace {
 }
 [[gnu::noinline]] OpId lp_const_op_for(Module& m, ValueId y, const double* x) {
   const uint32_t at = (uint32_t)m.pool.size();
-  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  const std::vector<double> tmp(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), tmp.begin(), tmp.end());
   return lp_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at);
 }
 [[gnu::noinline]] std::pair<OpId, ValueId> lp_new_const(Module& m, Type t,
@@ -110,13 +111,13 @@ namespace {
   m.sites.push_back(std::move(s));
   return id;
 }
-[[gnu::noinline]] ValueId lp_emit_const(Module& m, vector<OpId>& out, Type t,
-                                        const double* x) {
+[[gnu::noinline]] ValueId lp_emit_const(Module& m, std::vector<OpId>& out,
+                                        Type t, const double* x) {
   const auto c = lp_new_const(m, t, x);
   out.push_back(c.first);
   return c.second;
 }
-[[gnu::noinline]] ValueId lp_emit_val_op_vi(Module& m, vector<OpId>& out,
+[[gnu::noinline]] ValueId lp_emit_val_op_vi(Module& m, std::vector<OpId>& out,
                                             OpKind kind, uint16_t sub,
                                             const std::vector<ValueId>& ins,
                                             Type ot, uint32_t aux = 0,
@@ -127,7 +128,7 @@ namespace {
                                law, flags));
   return y;
 }
-[[gnu::noinline]] ValueId lp_emit_val_op(Module& m, vector<OpId>& out,
+[[gnu::noinline]] ValueId lp_emit_val_op(Module& m, std::vector<OpId>& out,
                                          OpKind kind, uint16_t sub,
                                          std::initializer_list<ValueId> ins,
                                          Type ot, uint32_t aux = 0,

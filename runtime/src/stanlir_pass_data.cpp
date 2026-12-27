@@ -90,7 +90,8 @@ namespace {
 }
 [[gnu::noinline]] OpId pd_const_op_for(Module& m, ValueId y, const double* x) {
   const uint32_t at = (uint32_t)m.pool.size();
-  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  const std::vector<double> tmp(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), tmp.begin(), tmp.end());
   return pd_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at);
 }
 [[gnu::noinline]] std::pair<OpId, ValueId> pd_new_const(Module& m, Type t,
@@ -99,7 +100,7 @@ namespace {
   const ValueId y = pd_add_value(m, t);
   return {pd_const_op_for(m, y, x), y};
 }
-[[gnu::noinline]] ValueId pd_emit_val_op(Module& m, vector<OpId>& out,
+[[gnu::noinline]] ValueId pd_emit_val_op(Module& m, std::vector<OpId>& out,
                                          OpKind kind, uint16_t sub,
                                          std::initializer_list<ValueId> ins,
                                          Type ot, uint32_t aux = 0,
