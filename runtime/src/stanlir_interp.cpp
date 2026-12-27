@@ -205,7 +205,7 @@ constexpr double kOrdinalLogHalf = -0.693147180559945309417232121458176568;
 double ordinal_log_inv_logit_impl(double x) noexcept {
   const double a = std::fabs(x);
   if (!(a <= block_math::kExpTabMaxAbs))
-    return table_value_of<OP_LOG_INV_LOGIT>(x);
+    return UnaryRule<OP_LOG_INV_LOGIT>::value(x);
   const double l = ordinal_log1p_unit_signed(block_math::exp_tab(-a));
   return x < 0.0 ? x - l : -l;
 }
@@ -221,7 +221,7 @@ double ordinal_log1m_inv_logit(double x) noexcept {
 
 double ordinal_log1m_exp(double x) noexcept {
   if (!(x >= -block_math::kExpTabMaxAbs && x <= 0.0))
-    return table_value_of<OP_LOG1M_EXP>(x);
+    return UnaryRule<OP_LOG1M_EXP>::value(x);
   if (x > kOrdinalLogHalf) return std::log(-ordinal_expm1(x));
   return ordinal_log1p_unit_signed(-block_math::exp_tab(x));
 }
@@ -244,9 +244,6 @@ double ordinal_log1m_exp_delta(double x, double seed) noexcept {
 }
 
 double table_value(uint32_t opcode, double x) {
-  if (opcode == OP_LOG_INV_LOGIT) return ordinal_log_inv_logit(x);
-  if (opcode == OP_LOG1M_INV_LOGIT) return ordinal_log1m_inv_logit(x);
-  if (opcode == OP_LOG1M_EXP) return ordinal_log1m_exp(x);
   switch (opcode) {
 #define STANLI_IR_TABLE_VALUE(code, name, VAL, DELTA, TOPOLOGY) \
   case code:                                                    \
@@ -298,18 +295,6 @@ bool is_table_unary(uint32_t opcode) {
 
 void table_pullback(uint32_t opcode, double x, double y, double seed,
                     double& acc) {
-  if (opcode == OP_LOG_INV_LOGIT) {
-    acc += seed * ordinal_log_inv_logit_slope(y);
-    return;
-  }
-  if (opcode == OP_LOG1M_INV_LOGIT) {
-    acc += seed * ordinal_log1m_inv_logit_slope(y);
-    return;
-  }
-  if (opcode == OP_LOG1M_EXP) {
-    acc += ordinal_log1m_exp_delta(x, seed);
-    return;
-  }
   switch (opcode) {
 #define STANLI_IR_TABLE_PULLBACK(code, name, VAL, DELTA, TOPOLOGY) \
   case code:                                                       \
