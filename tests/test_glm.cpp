@@ -2101,30 +2101,45 @@ int main() {
                   1e-11);
       }
     }
-    // FMA cancellation parity: 100000001 * 99999999 = 1e16 - 1.
+    // FMA cancellation parity: 100000001 * 99999999 = 1e16 - 1, including odd
+    // row count (41) to exercise the scalar std::fma tail matching vfmaq_f64.
     for (int cols : {2, 4, 8}) {
-      const int rows = 40;
-      std::vector<double> X((size_t)(rows * cols), 0.0);
-      for (int r = 0; r < rows; ++r) {
-        X[(size_t)r] = -1e16;
-        X[(size_t)(rows + r)] = 100000001.0;
+      for (int rows : {40, 41}) {
+        std::vector<double> X((size_t)(rows * cols), 0.0);
+        for (int r = 0; r < rows; ++r) {
+          X[(size_t)r] = -1e16;
+          X[(size_t)(rows + r)] = 100000001.0;
+        }
+        std::vector<double> beta((size_t)cols, 0.0);
+        beta[0] = 1.0;
+        beta[1] = 99999999.0;
+        std::vector<double> cuts = {-1.5, 0.5};
+        std::vector<int> y((size_t)rows, 1);
+        const auto got =
+            run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x6u, true);
+        Eigen::VectorXd exact_loc = Eigen::VectorXd::Constant(rows, -1.0);
+        Eigen::VectorXd cuts_v =
+            Eigen::Map<const Eigen::VectorXd>(cuts.data(), 2);
+        const double exact_lp =
+            stan::math::ordered_logistic_lpmf<false>(y, exact_loc, cuts_v);
+        const std::string tag = "olglm_fma_cancel_r" + std::to_string(rows) +
+                                "_k" + std::to_string(cols);
+        expect_true(tag + " exact_lp",
+                    std::fabs(got.value - exact_lp) <= 1e-11);
+        if (rows == 40) {
+          const auto ref =
+              run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x7u, true);
+          expect_true(tag + " lp", std::fabs(got.value - ref.value) <= 1e-11);
+          expect_true(
+              tag + " dc0",
+              std::fabs(got.grad[(size_t)cols] -
+                        ref.grad[(size_t)(rows * cols + cols)]) <= 1e-11);
+        }
       }
-      std::vector<double> beta((size_t)cols, 0.0);
-      beta[0] = 1.0;
-      beta[1] = 99999999.0;
-      std::vector<double> cuts = {-1.5, 0.5};
-      std::vector<int> y((size_t)rows, 1);
-      const auto got =
-          run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x6u, true);
-      const auto ref =
-          run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x7u, true);
-      const std::string tag = "olglm_fma_cancel_k" + std::to_string(cols);
-      expect_true(tag + " lp", std::fabs(got.value - ref.value) <= 1e-11);
-      expect_true(tag + " dc0",
-                  std::fabs(got.grad[(size_t)cols] -
-                            ref.grad[(size_t)(rows * cols + cols)]) <= 1e-11);
     }
-    // ordered_probit_lpmf dynamic activity mask & propto all-data early-out.
+    // ordered_probit_lpmf dynamic activity mask: Stan Math has no propto
+    // all-data shortcut, so propto=true with active_mask=0 still returns the
+    // full density while skipping gradient work.
     {
       const std::vector<double> loc = {-0.3, 0.2, 0.8, 1.1};
       const std::vector<double> cuts = {-0.5, 0.6};
@@ -2138,8 +2153,16 @@ int main() {
                                     {(mask & 1u) != 0, (mask & 2u) != 0}, idata,
                                     DensityMode{mask, false, propto}.byte());
       };
+      const Eigen::VectorXd loc_v = Eigen::Map<const Eigen::VectorXd>(
+          loc.data(), static_cast<Eigen::Index>(loc.size()));
+      const Eigen::VectorXd cuts_v = Eigen::Map<const Eigen::VectorXd>(
+          cuts.data(), static_cast<Eigen::Index>(cuts.size()));
+      const std::vector<int> y_v = {1, 2, 3, 2};
+      const double oracle_propto =
+          stan::math::ordered_probit_lpmf<true>(y_v, loc_v, cuts_v);
       const auto p0 = run_op(0x0u, true, cuts);
-      expect_eq("oprobit propto_all_data", p0.value, 0.0);
+      expect_true("oprobit propto_all_data matches Stan Math",
+                  std::fabs(p0.value - oracle_propto) <= 1e-11);
       bool threw_bad_cuts = false;
       try {
         (void)run_op(0x0u, true, {0.6, -0.5});

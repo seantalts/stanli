@@ -542,10 +542,8 @@ void oprobit_fwd(KernelCtx& ctx) {
   }
   const unsigned raw_active = density_mode(ctx).active & 0x3u;
   const bool propto = density_mode(ctx).propto;
-  if (propto && raw_active == 0) {
-    ctx.out.data[0] = 0.0;
-    return;
-  }
+  // Stan Math's ordered_probit_lpmf<true> has no all-data shortcut: always
+  // evaluate the density, but skip gradient scratch work when active_mask == 0.
   const unsigned active_mask = (!propto && raw_active == 0) ? 0x3u : raw_active;
   const bool need_grad =
       !values_only(ctx) && ctx.scratch != nullptr && active_mask != 0;
@@ -2169,6 +2167,9 @@ constexpr double kOlglmLocationScratch = 2.0;
         l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
         vst1q_f64(loc + j, l);
       }
+      // Use std::fma to match the NEON vfmaq_f64 vector lanes (avoiding
+      // even/odd row discontinuities; more accurate than Eigen's unfused
+      // scalar tail).
       for (; j < m; ++j) {
         double l = x0[j] * beta[0];
         l = std::fma(x1[j], beta[1], l);
