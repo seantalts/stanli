@@ -19,9 +19,6 @@
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #define VECLIFT_TRSM_NEON 1
-#elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
-#include <immintrin.h>
-#define VECLIFT_TRSM_SSE2 1
 #endif
 
 #if !defined(__EMSCRIPTEN__) && !defined(__wasm__) &&                     \
@@ -68,6 +65,7 @@ class AlignedScratch {
   std::vector<double> heap_;
 };
 
+#if defined(VECLIFT_TRSM_NEON)
 // For normal diagonals in [2^-1020, 2^1020], 1.0 / diag is finite and normal
 // so multiplying a column/tile by the reciprocal replaces serial divisions.
 // Outside that range (0, subnormal, extreme, inf, NaN) callers fall back to
@@ -105,6 +103,11 @@ inline void div_col_by_diag(int64_t m, double diag, double* col) noexcept {
     for (int64_t i = 0; i < m; ++i) col[i] /= diag;
   }
 }
+#else
+inline void div_col_by_diag(int64_t m, double diag, double* col) noexcept {
+  for (int64_t i = 0; i < m; ++i) col[i] /= diag;
+}
+#endif
 
 #ifdef VECLIFT_BLAS_BACKEND
 bool has_nonzero_tau(const double* tau, int64_t count,
@@ -312,21 +315,6 @@ inline void trsm_axpy_1(int64_t len, const double* ak, double* bcol,
     const float64x2_t bv = vld1q_f64(bcol + i);
     vst1q_f64(bcol + i, vsubq_f64(bv, vmulq_f64(av, xv)));
   }
-#elif defined(VECLIFT_TRSM_SSE2)
-#if defined(__AVX2__)
-  const __m256d xv256 = _mm256_set1_pd(x);
-  for (; i + 4 <= len; i += 4) {
-    const __m256d av = _mm256_loadu_pd(ak + i);
-    const __m256d bv = _mm256_loadu_pd(bcol + i);
-    _mm256_storeu_pd(bcol + i, _mm256_sub_pd(bv, _mm256_mul_pd(av, xv256)));
-  }
-#endif
-  const __m128d xv128 = _mm_set1_pd(x);
-  for (; i + 2 <= len; i += 2) {
-    const __m128d av = _mm_loadu_pd(ak + i);
-    const __m128d bv = _mm_loadu_pd(bcol + i);
-    _mm_storeu_pd(bcol + i, _mm_sub_pd(bv, _mm_mul_pd(av, xv128)));
-  }
 #endif
   for (; i < len; ++i) bcol[i] -= ak[i] * x;
 }
@@ -470,122 +458,6 @@ inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   vst1q_f64(c3 + 6, r33);
   return true;
 }
-#elif defined(VECLIFT_TRSM_SSE2)
-inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
-                                    int64_t ldb, const double* inv) noexcept {
-  double* c0 = b;
-  double* c1 = b + ldb;
-  double* c2 = b + 2 * ldb;
-  double* c3 = b + 3 * ldb;
-  __m128d r00 = _mm_loadu_pd(c0 + 0), r10 = _mm_loadu_pd(c0 + 2);
-  __m128d r20 = _mm_loadu_pd(c0 + 4), r30 = _mm_loadu_pd(c0 + 6);
-  __m128d r01 = _mm_loadu_pd(c1 + 0), r11 = _mm_loadu_pd(c1 + 2);
-  __m128d r21 = _mm_loadu_pd(c1 + 4), r31 = _mm_loadu_pd(c1 + 6);
-  __m128d r02 = _mm_loadu_pd(c2 + 0), r12 = _mm_loadu_pd(c2 + 2);
-  __m128d r22 = _mm_loadu_pd(c2 + 4), r32 = _mm_loadu_pd(c2 + 6);
-  __m128d r03 = _mm_loadu_pd(c3 + 0), r13 = _mm_loadu_pd(c3 + 2);
-  __m128d r23 = _mm_loadu_pd(c3 + 4), r33 = _mm_loadu_pd(c3 + 6);
-  const __m128d kAbsMask =
-      _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
-  const __m128d kLo = _mm_set1_pd(0x1.0p-1020);
-  const __m128d kHi = _mm_set1_pd(0x1.0p1022);
-  const __m128d kInf = _mm_set1_pd(std::numeric_limits<double>::infinity());
-  const __m128d kZero = _mm_setzero_pd();
-  __m128d bad_acc = _mm_setzero_pd();
-  auto check_pair = [&](__m128d xv, __m128d rv) {
-    const __m128d ar = _mm_and_pd(rv, kAbsMask);
-    const __m128d ax = _mm_and_pd(xv, kAbsMask);
-    const __m128d ar_bad =
-        _mm_or_pd(_mm_cmplt_pd(ar, kLo), _mm_cmpgt_pd(ar, kHi));
-    const __m128d x_nz = _mm_cmpneq_pd(xv, kZero);
-    const __m128d x_fin = _mm_cmplt_pd(ax, kInf);
-    bad_acc = _mm_or_pd(bad_acc, _mm_and_pd(ar_bad, _mm_and_pd(x_nz, x_fin)));
-  };
-  auto update_pair = [](__m128d av, __m128d& t0, __m128d& t1, __m128d& t2,
-                        __m128d& t3, __m128d xv0, __m128d xv1, __m128d xv2,
-                        __m128d xv3) {
-    t0 = _mm_sub_pd(t0, _mm_mul_pd(av, xv0));
-    t1 = _mm_sub_pd(t1, _mm_mul_pd(av, xv1));
-    t2 = _mm_sub_pd(t2, _mm_mul_pd(av, xv2));
-    t3 = _mm_sub_pd(t3, _mm_mul_pd(av, xv3));
-  };
-  auto get_lane = [](__m128d v, int hi) {
-    return hi ? _mm_cvtsd_f64(_mm_unpackhi_pd(v, v)) : _mm_cvtsd_f64(v);
-  };
-  auto set_lane = [](__m128d v, int hi, double x) {
-    return hi ? _mm_move_sd(_mm_set1_pd(x), v) : _mm_move_sd(v, _mm_set_sd(x));
-  };
-  auto step = [&](int k, __m128d& s0, __m128d& s1, __m128d& s2, __m128d& s3) {
-    const int hi = k & 1;
-    double x0 = get_lane(s0, hi), x1 = get_lane(s1, hi);
-    double x2 = get_lane(s2, hi), x3 = get_lane(s3, hi);
-    if (inv) {
-      const __m128d iv = _mm_set1_pd(inv[k]);
-      const __m128d x01 = _mm_set_pd(x1, x0);
-      const __m128d x23 = _mm_set_pd(x3, x2);
-      const __m128d r01 = _mm_mul_pd(x01, iv);
-      const __m128d r23 = _mm_mul_pd(x23, iv);
-      check_pair(x01, r01);
-      check_pair(x23, r23);
-      x0 = _mm_cvtsd_f64(r01);
-      x1 = _mm_cvtsd_f64(_mm_unpackhi_pd(r01, r01));
-      x2 = _mm_cvtsd_f64(r23);
-      x3 = _mm_cvtsd_f64(_mm_unpackhi_pd(r23, r23));
-      s0 = set_lane(s0, hi, x0);
-      s1 = set_lane(s1, hi, x1);
-      s2 = set_lane(s2, hi, x2);
-      s3 = set_lane(s3, hi, x3);
-    }
-    const double* ak = a + k * lda;
-    if (!hi) {
-      const double a1 = ak[k + 1];
-      s0 = set_lane(s0, 1, get_lane(s0, 1) - a1 * x0);
-      s1 = set_lane(s1, 1, get_lane(s1, 1) - a1 * x1);
-      s2 = set_lane(s2, 1, get_lane(s2, 1) - a1 * x2);
-      s3 = set_lane(s3, 1, get_lane(s3, 1) - a1 * x3);
-    }
-    if (k < 6) {
-      const __m128d xv0 = _mm_set1_pd(x0);
-      const __m128d xv1 = _mm_set1_pd(x1);
-      const __m128d xv2 = _mm_set1_pd(x2);
-      const __m128d xv3 = _mm_set1_pd(x3);
-      if (k < 2)
-        update_pair(_mm_loadu_pd(ak + 2), r10, r11, r12, r13, xv0, xv1, xv2,
-                    xv3);
-      if (k < 4)
-        update_pair(_mm_loadu_pd(ak + 4), r20, r21, r22, r23, xv0, xv1, xv2,
-                    xv3);
-      update_pair(_mm_loadu_pd(ak + 6), r30, r31, r32, r33, xv0, xv1, xv2, xv3);
-    }
-  };
-  step(0, r00, r01, r02, r03);
-  step(1, r00, r01, r02, r03);
-  step(2, r10, r11, r12, r13);
-  step(3, r10, r11, r12, r13);
-  step(4, r20, r21, r22, r23);
-  step(5, r20, r21, r22, r23);
-  step(6, r30, r31, r32, r33);
-  step(7, r30, r31, r32, r33);
-  if (_mm_movemask_pd(bad_acc) != 0) [[unlikely]]
-    return false;
-  _mm_storeu_pd(c0 + 0, r00);
-  _mm_storeu_pd(c0 + 2, r10);
-  _mm_storeu_pd(c0 + 4, r20);
-  _mm_storeu_pd(c0 + 6, r30);
-  _mm_storeu_pd(c1 + 0, r01);
-  _mm_storeu_pd(c1 + 2, r11);
-  _mm_storeu_pd(c1 + 4, r21);
-  _mm_storeu_pd(c1 + 6, r31);
-  _mm_storeu_pd(c2 + 0, r02);
-  _mm_storeu_pd(c2 + 2, r12);
-  _mm_storeu_pd(c2 + 4, r22);
-  _mm_storeu_pd(c2 + 6, r32);
-  _mm_storeu_pd(c3 + 0, r03);
-  _mm_storeu_pd(c3 + 2, r13);
-  _mm_storeu_pd(c3 + 4, r23);
-  _mm_storeu_pd(c3 + 6, r33);
-  return true;
-}
 #endif
 
 // Scale TileJ entries `bp[t][idx]` by `1.0 / diag` (with exact per-element
@@ -594,6 +466,7 @@ inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
 template <int TileJ>
 inline void trsm_scale_row(double* const (&bp)[TileJ], int64_t idx, double diag,
                            double* out) noexcept {
+#if defined(VECLIFT_TRSM_NEON)
   double inv;
   if (safe_inv_diag(diag, inv)) {
     for (int t = 0; t < TileJ; ++t) {
@@ -601,12 +474,13 @@ inline void trsm_scale_row(double* const (&bp)[TileJ], int64_t idx, double diag,
       bp[t][idx] = v;
       if (out) out[t] = v;
     }
-  } else {
-    for (int t = 0; t < TileJ; ++t) {
-      const double v = bp[t][idx] / diag;
-      bp[t][idx] = v;
-      if (out) out[t] = v;
-    }
+    return;
+  }
+#endif
+  for (int t = 0; t < TileJ; ++t) {
+    const double v = bp[t][idx] / diag;
+    bp[t][idx] = v;
+    if (out) out[t] = v;
   }
 }
 
@@ -713,7 +587,7 @@ void trsm_left_dispatch(bool lower, bool trans, bool unit, int64_t m, int64_t n,
                         const double* a, int64_t lda, double* b,
                         int64_t ldb) noexcept {
   int64_t j = 0;
-#if defined(VECLIFT_TRSM_NEON) || defined(VECLIFT_TRSM_SSE2)
+#if defined(VECLIFT_TRSM_NEON)
   if (!trans && lower && m == 8 && n >= 4 && ldb >= 8) {
     double inv_buf[8];
     const double* inv = nullptr;
