@@ -11,7 +11,6 @@
 #include "cmdstan_csv.hpp"
 #include "run.hpp"
 
-#include <fmt/format.h>
 #include <stanli/capi.h>
 #include <stanli/diagnose.hpp>
 
@@ -502,11 +501,16 @@ int run_nuts(const Invocation& inv) {
                    "%s: timings prep_s=%.9g sample_s=%.9g output_s=%.9g\n",
                    program, prep_s, sample_s, output_s);
     } else {
+      const auto fmt17 = [](double v) {
+        char buf[64];
+        const int n = tooling::format_c_locale_g(buf, sizeof buf, 17, v);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof buf)
+          throw std::runtime_error("timings JSON formatting failed");
+        return std::string(buf, static_cast<size_t>(n));
+      };
       OutputFile f(inv.timings_json);
-      f.write(
-          fmt::format("{{\"prep_s\": {:.17g}, \"sample_s\": {:.17g}, "
-                      "\"output_s\": {:.17g}}}\n",
-                      prep_s, sample_s, output_s));
+      f.write("{\"prep_s\": " + fmt17(prep_s) + ", \"sample_s\": " +
+              fmt17(sample_s) + ", \"output_s\": " + fmt17(output_s) + "}\n");
       f.close();
     }
   }
