@@ -2121,18 +2121,13 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               // outcome, which the TargetAdd adds times its count (as
               // pass_cse and pass_split_target_sums treat the copies of an
               // unrolled loop).
+              std::map<vector<int32_t>, size_t> group_of;
               vector<std::pair<vector<int32_t>, double>> groups;
               for (int64_t t = 0; t < tile_len; ++t) {
                 vector<int32_t> l = trip_idata(t);
-                size_t gi = groups.size();
-                for (size_t q = 0; q < groups.size(); ++q) {
-                  if (groups[q].first == l) {
-                    gi = q;
-                    break;
-                  }
-                }
-                if (gi == groups.size()) groups.push_back({std::move(l), 0.0});
-                groups[gi].second += 1.0;
+                const auto g = group_of.emplace(l, groups.size());
+                if (g.second) groups.push_back({std::move(l), 0.0});
+                groups[g.first->second].second += 1.0;
               }
               // m.sites grows below, which moves *site.
               const uint8_t adjoint_mask =
