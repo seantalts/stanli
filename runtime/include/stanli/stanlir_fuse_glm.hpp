@@ -141,6 +141,22 @@ struct FusedGlmGroupIndex {
   std::vector<int32_t> rows;     // length N, ascending row index within each g
 };
 
+// Position-independent pre-decoded layout cached once when the op is built
+// (stores offsets into idata rather than raw pointers so KernelSite copies and
+// moves remain valid).
+struct FusedGlmDecodedLayout {
+  GlmFamily family = GlmFamily::BernoulliLogit;
+  int n_gathers = 0;
+  int flags = 0;
+  uint8_t glm_variant = 0;
+  bool valid = false;
+  int64_t expected_n_idata = 0;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  int64_t outcomes_offset = 0;
+  FusedGlmRoleRef role[kFusedGlmRoles];
+};
+
 // The op's udata: metadata that depends only on constant outcomes and group
 // indices, worked out once when the op is built.
 struct FusedGlmOutcomeData {
@@ -156,7 +172,15 @@ struct FusedGlmOutcomeData {
   std::vector<int32_t> rank;
   // Pre-grouped CSR row indices for unsorted gather terms (empty when unused).
   FusedGlmGroupIndex groups[2];
+  // Pre-decoded layout metadata so fused_glm_fwd/bwd avoid re-validating
+  // immutable idata on every gradient evaluation.
+  FusedGlmDecodedLayout decoded;
 };
+
+// Populates od.decoded from idata[0, n_idata). Throws std::logic_error if
+// idata is malformed.
+void populate_fused_glm_decoded(FusedGlmOutcomeData& od, const int* idata,
+                                int64_t n_idata);
 
 // Builds FusedGlmOutcomeData for N outcomes y.
 FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,

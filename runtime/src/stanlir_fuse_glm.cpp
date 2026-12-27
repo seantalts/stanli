@@ -24,6 +24,24 @@
 
 namespace stanli {
 
+void populate_fused_glm_decoded(FusedGlmOutcomeData& od, const int* idata,
+                                int64_t n_idata) {
+  const FusedGlmLayout L = fused_glm_layout(idata, n_idata);
+  const GlmLayout glm = glm_layout(L.glm_idata, L.n_glm_idata);
+  FusedGlmDecodedLayout d;
+  d.family = L.family;
+  d.n_gathers = L.n_gathers;
+  d.flags = L.flags;
+  d.glm_variant = L.glm_variant;
+  d.valid = true;
+  d.expected_n_idata = n_idata;
+  d.rows = glm.rows;
+  d.cols = glm.cols;
+  d.outcomes_offset = glm.outcomes - idata;
+  for (int r = 0; r < kFusedGlmRoles; ++r) d.role[r] = L.role[r];
+  od.decoded = d;
+}
+
 FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
                                            int64_t N) {
   FusedGlmOutcomeData out;
@@ -1490,6 +1508,8 @@ bool IrGlmFuser::emit_fused(OpId oi, const KernelSite& site, GlmFamily family,
   if (family == GlmFamily::PoissonLog || family == GlmFamily::NegBinomial2Log)
     outcome_data = std::make_shared<FusedGlmOutcomeData>(
         fused_glm_outcome_data(family, layout.outcomes, N));
+  else
+    outcome_data = std::make_shared<FusedGlmOutcomeData>();
   for (int k = 0; k < P.n_gathers && k < 2; ++k) {
     const int sorted_bit = k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1;
     const int64_t G = len(P.r[k]);
@@ -1497,11 +1517,10 @@ bool IrGlmFuser::emit_fused(OpId oi, const KernelSite& site, GlmFamily family,
         N <= kPlainSumMax * G || G <= 0 || G > kScatterLaneSlotsMax)
       continue;
     FusedGlmGroupIndex gi = build_fused_glm_group_index(P.J[k].data(), N, G);
-    if (!gi.offsets.empty()) {
-      if (!outcome_data) outcome_data = std::make_shared<FusedGlmOutcomeData>();
-      outcome_data->groups[k] = std::move(gi);
-    }
+    if (!gi.offsets.empty()) outcome_data->groups[k] = std::move(gi);
   }
+  populate_fused_glm_decoded(*outcome_data, idata.data(),
+                             static_cast<int64_t>(idata.size()));
   std::shared_ptr<const void> udata = outcome_data;
   std::vector<int64_t> in_len;
   for (ValueId v : ins) in_len.push_back(len(v));

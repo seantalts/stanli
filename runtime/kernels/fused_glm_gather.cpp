@@ -22,12 +22,12 @@
 // The terms follow Stan Math's prim implementations step for step (their
 // cutoffs, propto rules and partials), and eta and every sum are formed in
 // the order that Stan Math's Eigen expressions use (see "sums in Stan
-// Math's order" below). normal_id_glm and neg_binomial_2_log_glm then give
-// the unfused op's values bit for bit, apart from the adjoint of a scalar
-// inside a vector alpha (fused_glm_bwd). bernoulli_logit_glm and
-// poisson_log_glm keep a table-driven exp and log1p (fused_glm_math.hpp),
-// each within about one ULP, and differ from Stan Math by a few ULP for
-// that reason. When a domain check
+// Math's order" below). normal_id_glm then gives the unfused op's values bit
+// for bit, apart from the adjoint of a scalar inside a vector alpha
+// (fused_glm_bwd). bernoulli_logit_glm, poisson_log_glm, and
+// neg_binomial_2_log_glm's log1p_exp keep a table-driven exp and log1p
+// (fused_glm_math.hpp), each within about one ULP, and differ from Stan Math
+// by a few ULP for that reason. When a domain check
 // fails or a sum is not finite, the kernel rebuilds alpha and calls Stan
 // Math's own double-typed function, so the error message and the order of
 // the checks are Stan Math's.
@@ -114,7 +114,10 @@ ArgBits arg_bits(GlmFamily f) {
 }
 
 struct Site {
-  FusedGlmLayout L;
+  int flags = 0;
+  const int* J1 = nullptr;
+  const int* J2 = nullptr;
+  const FusedGlmRoleRef* roles = nullptr;
   GlmFamily family;
   int64_t N = 0, K = 0;
   DensityMode mode;
@@ -156,26 +159,59 @@ double* role_adj(const KernelCtx& ctx, const FusedGlmRoleRef& r) {
   return ctx.in_adj[r.input].data + r.offset;
 }
 
-Site site_of(const KernelCtx& ctx) {
-  Site s;
-  s.L = fused_glm_layout(ctx.idata, ctx.n_idata);
-  s.family = s.L.family;
-  const GlmLayout glm = glm_layout(s.L.glm_idata, s.L.n_glm_idata);
+[[gnu::noinline, gnu::cold]] void site_of_fallback(const KernelCtx& ctx,
+                                                   FusedGlmLayout& fallback,
+                                                   Site& s,
+                                                   const FusedGlmRoleRef*& R) {
+  fallback = fused_glm_layout(ctx.idata, ctx.n_idata);
+  s.family = fallback.family;
+  s.n_gathers = fallback.n_gathers;
+  s.flags = fallback.flags;
+  const GlmLayout glm = glm_layout(fallback.glm_idata, fallback.n_glm_idata);
   s.N = glm.rows;
   s.K = glm.cols;
-  s.mode = DensityMode::of(s.L.glm_variant);
+  s.mode = DensityMode::of(fallback.glm_variant);
+  s.J1 = fallback.J1;
+  s.J2 = fallback.J2;
+  s.roles = fallback.role;
+  R = fallback.role;
+  if (s.family != GlmFamily::NormalId) s.y_int = glm.outcomes;
+}
+
+[[gnu::always_inline]] inline Site site_of(const KernelCtx& ctx,
+                                           FusedGlmLayout& fallback) {
+  Site s;
+  s.outcome = static_cast<const FusedGlmOutcomeData*>(ctx.udata);
+  const FusedGlmRoleRef* R = nullptr;
+  if (s.outcome != nullptr && s.outcome->decoded.valid &&
+      ctx.idata != nullptr &&
+      s.outcome->decoded.expected_n_idata == ctx.n_idata) [[likely]] {
+    const FusedGlmDecodedLayout& d = s.outcome->decoded;
+    s.family = d.family;
+    s.n_gathers = d.n_gathers;
+    s.flags = d.flags;
+    s.N = d.rows;
+    s.K = d.cols;
+    s.mode = DensityMode::of(d.glm_variant);
+    s.J1 = d.n_gathers >= 1 ? ctx.idata : nullptr;
+    s.J2 = d.n_gathers >= 2 ? ctx.idata + d.rows : nullptr;
+    s.roles = d.role;
+    R = d.role;
+    if (s.family != GlmFamily::NormalId)
+      s.y_int = ctx.idata + d.outcomes_offset;
+  } else {
+    site_of_fallback(ctx, fallback, s, R);
+  }
   s.bits = arg_bits(s.family);
   s.X = ctx.in[0].data;
   s.beta = ctx.in[1].data;
   s.base = ctx.in[2].data;
   s.base_vec = ctx.in[2].len != 1;
-  const FusedGlmRoleRef* R = s.L.role;
   if (R[kRoleA].present()) {
     s.has_a = true;
     s.a = role_data(ctx, R[kRoleA])[0];
   }
-  s.n_gathers = s.L.n_gathers;
-  s.grouped = (s.L.flags & kFusedGlmGroupedTerms) != 0;
+  s.grouped = (s.flags & kFusedGlmGroupedTerms) != 0;
   if (s.n_gathers >= 1) {
     s.r1 = role_data(ctx, R[kRoleR1]);
     s.G1 = R[kRoleR1].len;
@@ -192,11 +228,7 @@ Site site_of(const KernelCtx& ctx) {
     s.aux = role_data(ctx, R[kRoleAux]);
     s.aux_vec = R[kRoleAux].len != 1;
   }
-  if (s.family == GlmFamily::NormalId)
-    s.y_real = role_data(ctx, R[kRoleY]);
-  else
-    s.y_int = glm.outcomes;
-  s.outcome = static_cast<const FusedGlmOutcomeData*>(ctx.udata);
+  if (s.family == GlmFamily::NormalId) s.y_real = role_data(ctx, R[kRoleY]);
   return s;
 }
 
@@ -207,10 +239,10 @@ Site site_of(const KernelCtx& ctx) {
   if (s.has_a) v = v + s.a;
   if (s.n_gathers == 0) return v;
   const double z1 = s.Z1 ? s.Z1[s.z1_vec ? n : 0] : 1.0;
-  const double t1 = s.r1[s.L.J1[n]] * z1;
+  const double t1 = s.r1[s.J1[n]] * z1;
   if (s.n_gathers == 1) return v + t1;
   const double z2 = s.Z2 ? s.Z2[s.z2_vec ? n : 0] : 1.0;
-  const double t2 = s.r2[s.L.J2[n]] * z2;
+  const double t2 = s.r2[s.J2[n]] * z2;
   return s.grouped ? v + (t1 + t2) : (v + t1) + t2;
 }
 
@@ -343,7 +375,7 @@ Site site_of(const KernelCtx& ctx) {
   const double* base = s.base + (s.base_vec ? b : 0);
   const int64_t bs = s.base_vec ? 1 : 0;
   if (s.n_gathers == 0) {
-    if (s.has_a && !(s.L.flags & kFusedGlmEtaPlusAFirst)) {
+    if (s.has_a && !(s.flags & kFusedGlmEtaPlusAFirst)) {
       const double a = s.a;
       if (s.base_vec) {
         for (int64_t i = 0; i < m; ++i) al[i] = base[i] + a;
@@ -360,7 +392,7 @@ Site site_of(const KernelCtx& ctx) {
     return;
   }
   if (s.n_gathers == 1 && !s.Z1) {
-    const int* J = s.L.J1 + b;
+    const int* J = s.J1 + b;
     if (s.has_a) {
       for (int64_t i = 0; i < m; ++i) al[i] = (base[i * bs] + s.a) + s.r1[J[i]];
     } else {
@@ -369,7 +401,7 @@ Site site_of(const KernelCtx& ctx) {
     return;
   }
   if (s.n_gathers == 1) {
-    const int* J = s.L.J1 + b;
+    const int* J = s.J1 + b;
     const double* Z = s.Z1 + (s.z1_vec ? b : 0);
     const int64_t zs = s.z1_vec ? 1 : 0;
     if (s.has_a) {
@@ -384,7 +416,7 @@ Site site_of(const KernelCtx& ctx) {
   if (s.n_gathers == 2) {
     // A missing Z is a scale of 1, and r * 1.0 is r exactly.
     static const double kOne = 1.0;
-    const int *J1 = s.L.J1 + b, *J2 = s.L.J2 + b;
+    const int *J1 = s.J1 + b, *J2 = s.J2 + b;
     const double* Z1 = s.Z1 ? s.Z1 + (s.z1_vec ? b : 0) : &kOne;
     const double* Z2 = s.Z2 ? s.Z2 + (s.z2_vec ? b : 0) : &kOne;
     const int64_t z1s = s.Z1 && s.z1_vec ? 1 : 0;
@@ -1069,8 +1101,8 @@ double stan_reference(const Site& s) {
     if (!s.aux_vec) return f(s.aux[0]);
     return f(Map<const Eigen::VectorXd>(s.aux, s.N));
   };
-  if ((s.L.flags & kFusedGlmSourceSemantics) != 0) {
-    const bool eta_a_first = (s.L.flags & kFusedGlmEtaPlusAFirst) != 0;
+  if ((s.flags & kFusedGlmSourceSemantics) != 0) {
+    const bool eta_a_first = (s.flags & kFusedGlmEtaPlusAFirst) != 0;
     Eigen::VectorXd eta = X * beta;
     if (eta_a_first) {
       eta.array() += s.a;
@@ -1149,16 +1181,12 @@ int64_t group_len(const FusedGlmLayout& L, int role) {
   return L.n_gathers > (role == kRoleR1 ? 0 : 1) ? L.role[role].len : 0;
 }
 
-Scratch scratch_of(double* p, const FusedGlmLayout& L, int64_t N, int64_t K) {
-  const int64_t naux = aux_len(L);
+Scratch scratch_of(double* p, const FusedGlmRoleRef* roles, int n_gathers,
+                   int64_t N, int64_t K) {
+  const int64_t naux = roles[kRoleAux].present() ? roles[kRoleAux].len : 0;
+  const int64_t g1 = n_gathers > 0 ? roles[kRoleR1].len : 0;
   double* valid = p + N + K + 1 + naux;
-  return {p,
-          p + N,
-          p + N + K,
-          p + N + K + 1,
-          valid,
-          valid + 1,
-          valid + 1 + group_len(L, kRoleR1)};
+  return {p, p + N, p + N + K, p + N + K + 1, valid, valid + 1, valid + 1 + g1};
 }
 
 // The checks that Stan Math makes before any arithmetic, with the result
@@ -1169,7 +1197,7 @@ bool early_checks(const Site& s) {
   switch (s.family) {
     case GlmFamily::BernoulliLogit: {
       unsigned bad = 0;
-      if (!(s.L.flags & kFusedGlmOutcomesValid))
+      if (!(s.flags & kFusedGlmOutcomesValid))
         for (int64_t n = 0; n < N; ++n)
           bad |= static_cast<unsigned>(s.y_int[n]) > 1u;
       if (bad) expect_throw(s);
@@ -1178,7 +1206,7 @@ bool early_checks(const Site& s) {
     }
     case GlmFamily::PoissonLog: {
       bool bad = false;
-      if (!(s.L.flags & kFusedGlmOutcomesValid))
+      if (!(s.flags & kFusedGlmOutcomesValid))
         for (int64_t n = 0; n < N; ++n) bad |= s.y_int[n] < 0;
       if (bad) expect_throw(s);
       return propto && !s.active(s.bits.x) && !s.active(s.bits.alpha) &&
@@ -1198,7 +1226,7 @@ bool early_checks(const Site& s) {
       // beta and alpha first, then y and phi, all before the propto return.
       bool bad = false;
       for (int64_t k = 0; k < s.K; ++k) bad |= !std::isfinite(s.beta[k]);
-      if (!(s.L.flags & kFusedGlmOutcomesValid))
+      if (!(s.flags & kFusedGlmOutcomesValid))
         for (int64_t n = 0; n < N; ++n) bad |= s.y_int[n] < 0;
       const int64_t np = s.aux_vec ? N : 1;
       for (int64_t n = 0; n < np; ++n)
@@ -1273,7 +1301,7 @@ RowCost fused_glm_row_cost(const int* idata, int64_t n_idata, const int64_t*,
 
 // One chunk unless the lowering found the call large enough to cut.
 RowPlan plan_of(const Site& s) {
-  if (!(s.L.flags & kFusedGlmRowPlan)) {
+  if (!(s.flags & kFusedGlmRowPlan)) {
     RowPlan one;
     one.rows = s.N;
     return one;
@@ -1356,9 +1384,10 @@ struct FwdSums {
 };
 
 void fused_glm_fwd(KernelCtx& ctx) {
-  const Site s = site_of(ctx);
+  FusedGlmLayout fallback_L;
+  const Site s = site_of(ctx, fallback_L);
   const int64_t N = s.N, K = s.K;
-  const Scratch sc = scratch_of(ctx.scratch, s.L, N, K);
+  const Scratch sc = scratch_of(ctx.scratch, s.roles, s.n_gathers, N, K);
   *sc.valid = 0.0;
   if (N == 0 || early_checks(s)) {
     ctx.out.data[0] = 0.0;
@@ -1541,7 +1570,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
       switch (s.family) {
         case GlmFamily::BernoulliLogit: {
           const int* y = s.y_int + b;
-          const bool eta_a_first = (s.L.flags & kFusedGlmEtaPlusAFirst) != 0;
+          const bool eta_a_first = (s.flags & kFusedGlmEtaPlusAFirst) != 0;
           int64_t i = 0;
 #ifdef STANLI_FGLM_NEON
           {
@@ -1685,12 +1714,75 @@ void fused_glm_fwd(KernelCtx& ctx) {
           if (s.aux_vec)
             Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lphv, m) =
                 Eigen::Map<const Eigen::ArrayXd>(s.aux + b, m).log();
+          // Compute log_sum_exp(theta, log(phi)) = max + log1p(exp(-|diff|))
+          // in two tight vector loops (matching fglm::elements), falling back
+          // to stan::math::log1p_exp for |diff| > kCutoff or NaN.
+          alignas(64) double lsev[kBlock];
+          alignas(64) double lse_u[kBlock];
+          bool lse_outside = false;
+          {
+            int64_t i = 0;
+#ifdef STANLI_FGLM_NEON
+            const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
+            const float64x2_t lph_s = vdupq_n_f64(log_phi);
+            uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
+            for (; i + 2 <= m; i += 2) {
+              const float64x2_t th = vld1q_f64(theta + i);
+              const float64x2_t lph = s.aux_vec ? vld1q_f64(lphv + i) : lph_s;
+              const float64x2_t mx = vbslq_f64(vcgtq_f64(th, lph), th, lph);
+              const float64x2_t ad = vabsq_f64(vsubq_f64(th, lph));
+              const uint64x2_t in = vcleq_f64(ad, cut);
+              all_in = vandq_u64(all_in, in);
+              const float64x2_t ac = vbslq_f64(in, ad, cut);
+              vst1q_f64(lsev + i, mx);
+              vst1q_f64(lse_u + i, fglm::exp_neg_upto_20_neon(ac));
+            }
+            lse_outside =
+                (vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0;
+#endif
+            for (; i < m; ++i) {
+              const double th = theta[i];
+              const double lph = s.aux_vec ? lphv[i] : log_phi;
+              const double ad = std::fabs(th - lph);
+              lse_outside |= !(ad <= fglm::kCutoff);
+              const double ac = ad <= fglm::kCutoff ? ad : fglm::kCutoff;
+              lsev[i] = th > lph ? th : lph;
+#ifdef STANLI_FGLM_TABLES
+              lse_u[i] = fglm::exp_neg_upto_20_tab(ac);
+#else
+              lse_u[i] = fglm::exp_neg_upto_20(ac);
+#endif
+            }
+            i = 0;
+#ifdef STANLI_FGLM_NEON
+            for (; i + 2 <= m; i += 2) {
+              const float64x2_t mx = vld1q_f64(lsev + i);
+              const float64x2_t l = fglm::log1p_unit_neon(vld1q_f64(lse_u + i));
+              vst1q_f64(lsev + i, vaddq_f64(mx, l));
+            }
+#endif
+            for (; i < m; ++i) {
+#ifdef STANLI_FGLM_TABLES
+              lsev[i] += fglm::log1p_unit_tab(lse_u[i]);
+#else
+              lsev[i] += fglm::log1p_unit(lse_u[i]);
+#endif
+            }
+            if (lse_outside) [[unlikely]] {
+              for (int64_t j = 0; j < m; ++j) {
+                const double th = theta[j];
+                const double lph = s.aux_vec ? lphv[j] : log_phi;
+                if (!(std::fabs(th - lph) <= fglm::kCutoff))
+                  lsev[j] = th > lph ? th + stan::math::log1p_exp(lph - th)
+                                     : lph + stan::math::log1p_exp(th - lph);
+              }
+            }
+          }
           for (int64_t i = 0; i < m; ++i) {
             const double phi = s.aux_vec ? s.aux[b + i] : s.aux[0];
             const double lph = s.aux_vec ? lphv[i] : log_phi;
             const double th = theta[i];
-            const double lse = th > lph ? th + stan::math::log1p_exp(lph - th)
-                                        : lph + stan::math::log1p_exp(th - lph);
+            const double lse = lsev[i];
             const int yi = y[i];
             const double yd = static_cast<double>(yi);
             const double yp = yi + phi;
@@ -1735,7 +1827,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
         const double* dz = d;
         for (int k = 0; k < 2; ++k) {
           if (!part[k]) continue;
-          const int* J = (k ? s.L.J2 : s.L.J1) + b;
+          const int* J = (k ? s.J2 : s.J1) + b;
           const double* Z = k ? s.Z2 : s.Z1;
           const bool z_vec = k ? s.z2_vec : s.z1_vec;
           A.add_groups(k, J, dz, Z ? Z + (z_vec ? b : 0) : nullptr,
@@ -1784,7 +1876,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
   if (P > 1 && record && s.active(s.bits.alpha)) {
     for (int k = 0; k < s.n_gathers && k < 2; ++k) {
       const bool sorted =
-          (s.L.flags & (k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1)) != 0;
+          (s.flags & (k ? kFusedGlmSortedJ2 : kFusedGlmSortedJ1)) != 0;
       // Per-group sums pay only when a group has rows enough: each group
       // costs a binary search and a compensated addition.
       const int64_t G = k ? s.G2 : s.G1;
@@ -1797,7 +1889,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
   }
   if (record) {
     const bool alpha = s.active(s.bits.alpha);
-    const int f = s.L.flags;
+    const int f = s.flags;
     keep_d = s.active(s.bits.x) || s.active(s.bits.y) ||
              (alpha && s.base_vec && !(f & kFusedGlmBaseData)) ||
              (alpha && s.n_gathers >= 1 &&
@@ -1927,13 +2019,14 @@ void fused_glm_fwd(KernelCtx& ctx) {
 }
 
 void fused_glm_bwd(KernelCtx& ctx) {
-  const Site s = site_of(ctx);
+  FusedGlmLayout fallback_L;
+  const Site s = site_of(ctx, fallback_L);
   const int64_t N = s.N, K = s.K;
-  const Scratch sc = scratch_of(ctx.scratch, s.L, N, K);
+  const Scratch sc = scratch_of(ctx.scratch, s.roles, s.n_gathers, N, K);
   if (*sc.valid == 0.0) return;
   const double w = ctx.out_adj;
   const double* d = sc.d;
-  const FusedGlmRoleRef* R = s.L.role;
+  const FusedGlmRoleRef* R = s.roles;
   // beta: w * (X^T d), as density_bwd applies a recorded partial.
   if (ctx.in_adj[1].data && s.active(s.bits.beta))
     for (int64_t k = 0; k < K; ++k) ctx.in_adj[1].data[k] += w * sc.xtd[k];
@@ -1948,7 +2041,7 @@ void fused_glm_bwd(KernelCtx& ctx) {
   double* const y_adj = s.active(s.bits.y) ? role_adj(ctx, R[kRoleY]) : nullptr;
   // A role that the lowering marks as data gets no adjoint, even when it
   // shares a packed input with a parameter.
-  const int flags = s.L.flags;
+  const int flags = s.flags;
   const bool base_data = (flags & kFusedGlmBaseData) != 0;
   const bool z_data[2] = {(flags & kFusedGlmZ1Data) != 0,
                           (flags & kFusedGlmZ2Data) != 0};
@@ -1979,7 +2072,7 @@ void fused_glm_bwd(KernelCtx& ctx) {
     for (int k = 0; k < 2; ++k) {
       if (!z_adj[k]) continue;
       const double* r = k ? s.r2 : s.r1;
-      const int* J = k ? s.L.J2 : s.L.J1;
+      const int* J = k ? s.J2 : s.J1;
       for (int64_t n = lo; n < hi; ++n) z_adj[k][n] += v(n) * r[J[n]];
     }
   };
@@ -2114,10 +2207,10 @@ void fused_glm_bwd(KernelCtx& ctx) {
     }
   };
   if (s.n_gathers >= 1)
-    gather_bwd(0, R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.L.J1, s.G1,
+    gather_bwd(0, R[kRoleR1], R[kRoleZ1], s.r1, s.Z1, s.z1_vec, s.J1, s.G1,
                valid_bits & 2 ? sc.part1 : nullptr, z_data[0]);
   if (s.n_gathers >= 2)
-    gather_bwd(1, R[kRoleR2], R[kRoleZ2], s.r2, s.Z2, s.z2_vec, s.L.J2, s.G2,
+    gather_bwd(1, R[kRoleR2], R[kRoleZ2], s.r2, s.Z2, s.z2_vec, s.J2, s.G2,
                valid_bits & 4 ? sc.part2 : nullptr, z_data[1]);
 }
 
