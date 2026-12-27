@@ -45,9 +45,6 @@
 #include <stan/math/prim/prob/neg_binomial_2_lcdf.hpp>
 #include <stan/math/prim/prob/neg_binomial_lccdf.hpp>
 #include <stan/math/prim/prob/normal_cdf.hpp>
-#include <stan/math/prim/prob/von_mises_cdf.hpp>
-#include <stan/math/prim/prob/von_mises_lccdf.hpp>
-#include <stan/math/prim/prob/von_mises_lcdf.hpp>
 
 #include "inc_beta_grad.hpp"
 
@@ -61,7 +58,6 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
-#include <variant>
 
 namespace stanli {
 namespace dens {
@@ -1943,10 +1939,26 @@ void yule_simon_lccdf_fwd_gen(KernelCtx& c) {
 // ---------------------------------------------------------------------------
 namespace {
 
-using TcdfArg = std::variant<double, Eigen::Map<const Eigen::VectorXd>>;
-TcdfArg tcdf_arg(const KernelCtx& ctx, int k) {
-  if (ctx.in[k].len == 1) return ctx.in[k].data[0];
-  return Eigen::Map<const Eigen::VectorXd>(ctx.in[k].data, ctx.in[k].len);
+// Direct dispatch over scalar (len == 1) vs VectorXd Map avoids std::variant
+// and std::visit jump-table bloat while keeping Stan Math's exact scalar
+// broadcasting semantics.
+template <typename Fn>
+double tcdf_dispatch2(const KernelCtx& ctx, Fn&& fn) {
+  auto vec = [&](int k) {
+    return Eigen::Map<const Eigen::VectorXd>(ctx.in[k].data, ctx.in[k].len);
+  };
+  auto sc = [&](int k) { return ctx.in[k].data[0]; };
+  const int mask = (ctx.in[0].len == 1 ? 0 : 1) | (ctx.in[1].len == 1 ? 0 : 2);
+  switch (mask) {
+    case 0:
+      return fn(sc(0), sc(1));
+    case 1:
+      return fn(vec(0), sc(1));
+    case 2:
+      return fn(sc(0), vec(1));
+    default:
+      return fn(vec(0), vec(1));
+  }
 }
 
 template <int NReal>
@@ -1979,8 +1991,12 @@ int64_t tcdf_scratch(const KernelShape& shape) {
   return t;
 }
 
-template <int NReal, typename Reverse>
-void tcdf_stash(KernelCtx& ctx, Reverse&& reverse) {
+template <int NReal>
+using TcdfReverseFn = TcdfAdj<NReal> (*)(const KernelCtx&, double,
+                                         ScratchArena*);
+
+template <int NReal>
+void tcdf_stash(KernelCtx& ctx, TcdfReverseFn<NReal> reverse) {
   if (values_only(ctx)) return;
   ScratchMark scratch(ctx_scratch(ctx));
   const TcdfAdj<NReal> adj = reverse(ctx, 1.0, scratch.arena());
@@ -1991,31 +2007,37 @@ void tcdf_stash(KernelCtx& ctx, Reverse&& reverse) {
   }
 }
 
-template <int NReal, typename Reverse>
-void tcdf_bwd(KernelCtx& ctx, Reverse&& reverse) {
-  if (std::isfinite(ctx.out_adj)) [[likely]] {
-    const double* s = ctx.scratch;
-    const double w = ctx.out_adj;
-    const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
-    for (int k = 0; k < NReal; ++k) {
-      if (ctx.in_adj[k].data) {
-        if (ow)
-          Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) =
-              w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
-        else
-          Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) +=
-              w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
-      }
-      s += ctx.in[k].len;
-    }
-    return;
-  }
+template <int NReal>
+STANLI_BLOCK_NOINLINE void tcdf_bwd_nonfinite(KernelCtx& ctx,
+                                              TcdfReverseFn<NReal> reverse) {
   ScratchMark scratch(ctx_scratch(ctx));
   const TcdfAdj<NReal> adj = reverse(ctx, ctx.out_adj, scratch.arena());
   for (int k = 0; k < NReal; ++k)
     if (ctx.in_adj[k].data)
       for (int64_t i = 0; i < ctx.in[k].len; ++i)
         ctx.in_adj[k].data[i] += adj.data[k][i];
+}
+
+template <int NReal>
+void tcdf_bwd(KernelCtx& ctx, TcdfReverseFn<NReal> reverse) {
+  if (std::isfinite(ctx.out_adj)) [[likely]] {
+    const double* s = ctx.scratch;
+    const double w = ctx.out_adj;
+    const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
+    for (int k = 0; k < NReal; ++k) {
+      const int64_t len = ctx.in[k].len;
+      if (double* dst = ctx.in_adj[k].data) {
+        if (ow) {
+          for (int64_t i = 0; i < len; ++i) dst[i] = w * s[i];
+        } else {
+          for (int64_t i = 0; i < len; ++i) dst[i] += w * s[i];
+        }
+      }
+      s += len;
+    }
+    return;
+  }
+  tcdf_bwd_nonfinite<NReal>(ctx, reverse);
 }
 
 // Single-pass forward-mode von_mises_{cdf,lcdf,lccdf}.
@@ -2083,6 +2105,8 @@ VmDual vm_normal_dual(double x, double k) {
   const double xh = 0.5 * x;
   const double sx = std::sin(xh);
   const double scaled_diff = (b * sx) * INV_SQRT_TWO;
+  if (std::isnan(scaled_diff)) [[unlikely]]
+    stanli::checks::check_not_nan("normal_cdf", "Random variable", scaled_diff);
   double cdf;
   if (scaled_diff < -37.5 * INV_SQRT_TWO)
     cdf = 0.0;
@@ -2203,15 +2227,105 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
   return adj;
 }
 
-#define STANLI_VM_KERNEL(fn, kind)                                           \
-  void fn##_fwd(KernelCtx& ctx) {                                            \
-    const TcdfArg a0 = tcdf_arg(ctx, 0), a1 = tcdf_arg(ctx, 1),              \
-                  a2 = tcdf_arg(ctx, 2);                                     \
-    ctx.out.data[0] = std::visit(                                            \
-        [](const auto&... x) -> double { return stan::math::fn(x...); }, a0, \
-        a1, a2);                                                             \
-    tcdf_stash<3>(ctx, vm_reverse<kind>);                                    \
-  }                                                                          \
+// Single-pass forward for von_mises_{cdf,lcdf,lccdf}: shares checks and
+// vm_element_dual with vm_reverse so no Stan Math von_mises_* template
+// instantiations are emitted and forward+partials evaluate the series once.
+template <VmKind Kind>
+void vm_fwd(KernelCtx& ctx) {
+  static constexpr const char* fn =
+      Kind == VmKind::Cdf
+          ? "von_mises_cdf"
+          : (Kind == VmKind::Lcdf ? "von_mises_lcdf" : "von_mises_lccdf");
+  const double pi = stan::math::pi();
+  const RealSpan y = real_span(ctx, 0);
+  const RealSpan mu = real_span(ctx, 1);
+  const RealSpan k = real_span(ctx, 2);
+  chk_sizes(fn, "Random variable", y, "Location parameter", mu,
+            "Scale parameter", k);
+  chk_bounded(fn, "Random variable", y, -pi, pi);
+  chk_finite(fn, "Location parameter", mu);
+  chk_pos(fn, "Scale parameter", k);
+  const bool stash = !values_only(ctx) && ctx.scratch != nullptr;
+  double* adj0 = stash ? ctx.scratch : nullptr;
+  double* adj1 = stash ? ctx.scratch + y.len : nullptr;
+  double* adj2 = stash ? ctx.scratch + y.len + mu.len : nullptr;
+  if (stash) std::fill_n(ctx.scratch, y.len + mu.len + k.len, 0.0);
+  if (any_empty({y.len, mu.len, k.len})) {
+    ctx.out.data[0] = Kind == VmKind::Cdf ? 1.0 : 0.0;
+    return;
+  }
+  const int64_t N = max_len({y.len, mu.len, k.len});
+  if constexpr (Kind == VmKind::Cdf) {
+    if (!stash) {
+      double prod = 1.0;
+      for (int64_t n = 0; n < N; ++n) {
+        const double x_n = y.at(n);
+        if (x_n == -pi) {
+          prod *= 0.0;
+        } else if (x_n != pi) {
+          prod *= vm_element_dual(x_n, mu.at(n), k.at(n)).value;
+        }
+      }
+      ctx.out.data[0] = prod;
+      return;
+    }
+    ScratchMark scratch(ctx_scratch(ctx));
+    VmElementGrad* el =
+        scratch.arena()->alloc<VmElementGrad>(static_cast<size_t>(N));
+    double* prefix = scratch.arena()->alloc<double>(static_cast<size_t>(N));
+    double prod = 1.0;
+    for (int64_t n = 0; n < N; ++n) {
+      prefix[n] = prod;
+      const double x_n = y.at(n);
+      if (x_n == -pi) {
+        el[n] = {0.0, 0.0, 0.0, 0.0};
+        prod = 0.0;
+      } else if (x_n == pi) {
+        el[n] = {1.0, 0.0, 0.0, 0.0};
+      } else {
+        el[n] = vm_element_dual(x_n, mu.at(n), k.at(n));
+        prod *= el[n].value;
+      }
+    }
+    ctx.out.data[0] = prod;
+    double suffix = 1.0;
+    for (int64_t n = N - 1; n >= 0; --n) {
+      const double x_n = y.at(n);
+      if (x_n != -pi && x_n != pi) {
+        const double g = prefix[n] * suffix;
+        tcdf_at(adj0, y.len, n) += g * el[n].dx;
+        tcdf_at(adj1, mu.len, n) += g * el[n].dmu;
+        tcdf_at(adj2, k.len, n) += g * el[n].dk;
+      }
+      suffix *= el[n].value;
+    }
+  } else {
+    double res = 0.0;
+    for (int64_t n = 0; n < N; ++n) {
+      const double x_n = y.at(n);
+      if (x_n == -pi) {
+        if constexpr (Kind == VmKind::Lcdf) res += stan::math::NEGATIVE_INFTY;
+      } else if (x_n == pi) {
+        if constexpr (Kind == VmKind::Lccdf) res += stan::math::NEGATIVE_INFTY;
+      } else {
+        const VmElementGrad e = vm_element_dual(x_n, mu.at(n), k.at(n));
+        res += (Kind == VmKind::Lcdf) ? std::log(e.value)
+                                      : stan::math::log1m(e.value);
+        if (stash && (e.dx != 0.0 || e.dmu != 0.0 || e.dk != 0.0)) {
+          const double g = (Kind == VmKind::Lcdf) ? (1.0 / e.value)
+                                                  : (1.0 / (e.value - 1.0));
+          tcdf_at(adj0, y.len, n) += g * e.dx;
+          tcdf_at(adj1, mu.len, n) += g * e.dmu;
+          tcdf_at(adj2, k.len, n) += g * e.dk;
+        }
+      }
+    }
+    ctx.out.data[0] = res;
+  }
+}
+
+#define STANLI_VM_KERNEL(fn, kind)                     \
+  void fn##_fwd(KernelCtx& ctx) { vm_fwd<kind>(ctx); } \
   void fn##_bwd(KernelCtx& ctx) { tcdf_bwd<3>(ctx, vm_reverse<kind>); }
 STANLI_VM_KERNEL(von_mises_cdf, VmKind::Cdf)
 STANLI_VM_KERNEL(von_mises_lcdf, VmKind::Lcdf)
@@ -2359,17 +2473,16 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
   return true;
 }
 
-#define STANLI_NB2_KERNEL(fn, comp)                                          \
-  void fn##_fwd(KernelCtx& ctx) {                                            \
-    if (try_nb2_fast_fwd<comp>(ctx)) return;                                 \
-    Eigen::Map<const Eigen::VectorXi> y(                                     \
-        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                  \
-    const TcdfArg a0 = tcdf_arg(ctx, 0), a1 = tcdf_arg(ctx, 1);              \
-    ctx.out.data[0] = std::visit(                                            \
-        [&](const auto&... x) -> double { return stan::math::fn(y, x...); }, \
-        a0, a1);                                                             \
-    tcdf_stash<2>(ctx, nb2_log_reverse<comp>);                               \
-  }                                                                          \
+#define STANLI_NB2_KERNEL(fn, comp)                                         \
+  void fn##_fwd(KernelCtx& ctx) {                                           \
+    if (try_nb2_fast_fwd<comp>(ctx)) return;                                \
+    Eigen::Map<const Eigen::VectorXi> y(                                    \
+        ctx.idata, static_cast<Eigen::Index>(ctx.n_idata));                 \
+    ctx.out.data[0] = tcdf_dispatch2(ctx, [&](const auto&... x) -> double { \
+      return stan::math::fn(y, x...);                                       \
+    });                                                                     \
+    tcdf_stash<2>(ctx, nb2_log_reverse<comp>);                              \
+  }                                                                         \
   void fn##_bwd(KernelCtx& ctx) { tcdf_bwd<2>(ctx, nb2_log_reverse<comp>); }
 STANLI_NB2_KERNEL(neg_binomial_2_lcdf, false)
 STANLI_NB2_KERNEL(neg_binomial_2_lccdf, true)
