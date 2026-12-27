@@ -65,8 +65,6 @@
 #include <cmath>
 #include <cstdint>
 #include <optional>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1375,16 +1373,14 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           const double dt = (double)t;
           const auto [ci, k_const] = new_const(m, m.type(k_iv), &dt);
           new_ops.push_back(ci);
-          std::unordered_map<uint32_t, ValueId> vmap;
+          pass_detail::DenseValueMap vmap;
           vmap[k_iv.v] = k_const;
           for (size_t j = 0; j + 1 < ibr.ops.size(); ++j) {
             const OpId boi = ibr.ops[j];
             if (boi == ins_oi) continue;
             new_ops.push_back(pass_detail::clone_op(m, boi, vmap));
           }
-          const auto it = vmap.find(elem_val.v);
-          elems[(size_t)(t - hit.lo)] =
-              it != vmap.end() ? it->second : elem_val;
+          elems[(size_t)(t - hit.lo)] = vmap.get_or(elem_val.v, elem_val);
         }
         set_sc(inner_out.v, std::move(elems));
         continue;
@@ -1814,7 +1810,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         m.region(scan_reg).args.push_back(scan_iv);
         for (ValueId ua : used_args) m.region(scan_reg).args.push_back(ua);
 
-        std::unordered_map<uint32_t, ValueId> vmap;
+        pass_detail::DenseValueMap vmap;
         vmap[body_iv.v] = scan_iv;
         vector<OpId> scan_ops;
         for (OpId boi : bops) {
@@ -1822,8 +1818,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           const Op bop = m.op(boi);
           if (bop.kind == OpKind::CheckIndex) {
             const ValueId src = m.in(bop, 0);
-            const auto it = vmap.find(src.v);
-            vmap[m.out(bop, 0).v] = it != vmap.end() ? it->second : src;
+            vmap[m.out(bop, 0).v] = vmap.get_or(src.v, src);
             continue;
           }
           scan_ops.push_back(pass_detail::clone_op(m, boi, vmap));
@@ -1832,8 +1827,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         for (const HoistSite& s : sites) {
           const int slot = base_scan_slot[base_slot[s.base.v]];
           if (slot < 0) continue;
-          const auto it = vmap.find(s.idx.v);
-          const ValueId idx_v = it != vmap.end() ? it->second : s.idx;
+          const ValueId idx_v = vmap.get_or(s.idx.v, s.idx);
           const int64_t blen = len(m, s.base);
           const double dblen = (double)blen;
           const auto [bl_oi, i_blen] =

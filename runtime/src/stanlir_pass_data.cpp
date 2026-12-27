@@ -25,8 +25,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -4060,7 +4058,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
                 orig_lo, orig_hi, {},
                 [&](ValueId new_iv,
                     const std::vector<ValueId>&) -> std::vector<ValueId> {
-                  std::unordered_map<uint32_t, ValueId> vmap;
+                  DenseValueMap vmap;
                   vmap[orig_iv.v] = new_iv;
                   for (OpId boi : orig_body_ops) {
                     const Op bop = m.op(boi);
@@ -4076,8 +4074,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
                       }
                       if (inv_v.valid()) {
                         ValueId lx = m.in(bop, 0);
-                        if (auto vit = vmap.find(lx.v); vit != vmap.end())
-                          lx = vit->second;
+                        lx = vmap.get_or(lx.v, lx);
                         const ValueId ny = b.binary(BinaryOp::Mul, lx, inv_v);
                         vmap[m.out(bop, 0).v] = ny;
                         continue;

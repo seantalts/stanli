@@ -31,8 +31,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -3246,8 +3244,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
   walk(walk, m.functions[fn_idx].body);
   return done;
 }
-void clone_region(Module& m, RegionId src, RegionId dst,
-                  std::unordered_map<uint32_t, ValueId>& vmap);
+void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap);
 
 // Fixed-width tile size for strip-mining eligible runtime-trip For loops.
 // Must be a power of 2 >= kUnaryKernelMinLen and >= kPairwiseBlock.
@@ -3951,7 +3948,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     const ValueId rem_lo = add_value(m, Type::scalar(Elem::I32));
     epi_then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
                                   {done_last, c1_i}, {rem_lo}));
-    std::unordered_map<uint32_t, ValueId> epi_vmap;
+    DenseValueMap epi_vmap;
     const RegionId epi_for_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     clone_region(m, body_r, epi_for_r, epi_vmap);
@@ -3987,7 +3984,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     m.region(then_r).ops = std::move(then_ops);
 
     // Outer `else`: cloned original scalar For(lo..hi) untouched.
-    std::unordered_map<uint32_t, ValueId> else_vmap;
+    DenseValueMap else_vmap;
     const RegionId else_for_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     clone_region(m, body_r, else_for_r, else_vmap);
@@ -4542,18 +4539,14 @@ namespace {
 // ---------------------------------------------------------------------------
 // Unrolling small density loops (fast mode)
 
-void clone_region(Module& m, RegionId src, RegionId dst,
-                  std::unordered_map<uint32_t, ValueId>& vmap);
+void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap);
 }  // namespace
 namespace pass_detail {
 // Copies op `oi`: new values for its outputs, new regions (cloned) for its
 // regions, and a new site for a kernel call. Inputs map through `vmap`;
 // values that it does not map stay as they are. Returns the new op.
-OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap) {
-  const auto map = [&](ValueId v) {
-    const auto it = vmap.find(v.v);
-    return it == vmap.end() ? v : it->second;
-  };
+OpId clone_op(Module& m, OpId oi, DenseValueMap& vmap) {
+  const auto map = [&](ValueId v) { return vmap.get_or(v.v, v); };
   const Op op = m.op(oi);
   vector<ValueId> ins, outs;
   for (int k = 0; k < op.n_in; ++k) ins.push_back(map(m.in(op, k)));
@@ -4585,8 +4578,7 @@ namespace {
 // Copies region `src` into the empty region `dst`: new values for its
 // arguments and every op's outputs, new regions for nested ops, and a new
 // site for each kernel call. Values defined outside `src` stay as they are.
-void clone_region(Module& m, RegionId src, RegionId dst,
-                  std::unordered_map<uint32_t, ValueId>& vmap) {
+void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap) {
   for (ValueId a : m.region(src).args) {
     const ValueId na = add_value(m, m.type(a));
     vmap[a.v] = na;
@@ -4613,7 +4605,7 @@ void peel_trips(Module& m, const FnInfo& J, OpId oi, int64_t lo, int64_t hi) {
     const double x = (double)t;
     const auto c = new_const(m, tb, &x);
     before.push_back(c.first);
-    std::unordered_map<uint32_t, ValueId> vmap;
+    DenseValueMap vmap;
     const RegionId r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     clone_region(m, orig.region_id(0), r, vmap);
@@ -4961,7 +4953,8 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
     for (uint32_t arm = 0; arm < 2; ++arm) {
       const double x = arm == 0 ? 1.0 : 0.0;
       const auto [cop, c] = new_const(m, m.type(cond), &x);
-      std::unordered_map<uint32_t, ValueId> vmap{{cond.v, c}};
+      DenseValueMap vmap;
+      vmap.set(cond.v, c);
       const OpId copy = clone_op(m, li, vmap);
       vector<ValueId> ys;
       for (ValueId y : loop_outs) ys.push_back(vmap.at(y.v));
@@ -5791,7 +5784,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           break;
         }
 
-        std::unordered_map<uint32_t, ValueId> vmap;
+        DenseValueMap vmap;
         vector<OpId> cloned;
         const int64_t shift = p_lo - cl.lo;
         bool need_shifted = false;
@@ -5840,8 +5833,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           cloned.insert(cloned.begin(), sh_op);
           cloned.insert(cloned.begin(), sci);
         }
-        const auto vit = vmap.find(val_p.v);
-        const ValueId new_val = vit != vmap.end() ? vit->second : val_p;
+        const ValueId new_val = vmap.get_or(val_p.v, val_p);
 
         vector<OpId> new_cops;
         new_cops.reserve(old_cops.size() + cloned.size());

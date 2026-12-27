@@ -706,7 +706,35 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
 // Whether op may throw wherever it runs: its flags say so, or it checks a
 // domain when it runs, even one that a proof showed to hold at its position.
 bool op_can_ever_throw(const Module& m, const Op& op);
-OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
+struct DenseValueMap {
+  std::vector<ValueId> vals;
+  std::vector<uint32_t> keys;
+  ValueId get(uint32_t k) const {
+    return k < vals.size() ? vals[k] : ValueId{};
+  }
+  ValueId get_or(uint32_t k, ValueId fallback) const {
+    const ValueId v = get(k);
+    return v.valid() ? v : fallback;
+  }
+  bool contains(uint32_t k) const { return get(k).valid(); }
+  void set(uint32_t k, ValueId v) {
+    if (k >= vals.size()) vals.resize(k + 1);
+    if (!vals[k].valid()) keys.push_back(k);
+    vals[k] = v;
+  }
+  ValueId& operator[](uint32_t k) {
+    if (k >= vals.size()) vals.resize(k + 1);
+    if (!vals[k].valid()) keys.push_back(k);
+    return vals[k];
+  }
+  ValueId at(uint32_t k) const { return get(k); }
+  void clear() {
+    for (uint32_t k : keys) vals[k] = ValueId{};
+    keys.clear();
+  }
+};
+
+OpId clone_op(Module& m, OpId oi, DenseValueMap& vmap);
 ValueId inline_const_i1(Builder& b, bool v);
 
 // Cumulative preparation-time budget shared across loop-data partial
@@ -845,11 +873,23 @@ struct StagedLoopEvalResult {
   int target_fold_rewrites = 0;
 };
 
+struct SpecOpMap {
+  std::vector<size_t> by_op;
+  std::vector<size_t> sids;
+  void set(uint32_t oi, size_t sid) {
+    if (oi >= by_op.size()) by_op.resize(oi + 1, ~size_t{0});
+    if (by_op[oi] == ~size_t{0}) sids.push_back(sid);
+    by_op[oi] = sid;
+  }
+  size_t get(uint32_t oi) const {
+    return oi < by_op.size() ? by_op[oi] : ~size_t{0};
+  }
+};
+
 int run_trip_slice_and_gather_rewrites(
     Module& m, uint32_t fn_idx, const PassOptions& opt, PassStats* stats,
-    PrepEvalBudget* budget,
-    const std::unordered_map<uint32_t, size_t>* spec_by_op = nullptr,
-    std::unordered_set<size_t>* failed_spec = nullptr,
+    PrepEvalBudget* budget, const SpecOpMap* spec_by_op = nullptr,
+    std::vector<uint8_t>* failed_spec = nullptr,
     int64_t* rem_evals_io = nullptr, int64_t* rem_doubles_io = nullptr);
 
 int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,

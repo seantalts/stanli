@@ -18,7 +18,6 @@
 #include <set>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -166,11 +165,11 @@ class Recorder {
     return false;
   }
 
-  void drop_plans(const std::unordered_set<size_t>& drop_idx) {
+  void drop_plans(const vector<uint8_t>& drop_idx) {
     vector<RecPlan> kept;
     kept.reserve(plans_.size());
     for (size_t i = 0; i < plans_.size(); ++i) {
-      if (drop_idx.count(i)) {
+      if (i < drop_idx.size() && drop_idx[i]) {
         cap_ += plans_[i].reserved_doubles;
       } else {
         kept.push_back(std::move(plans_[i]));
@@ -1418,7 +1417,7 @@ class Recorder {
           for (uint32_t j = 0; j < x.n_in; ++j)
             ins.push_back(val(s.ins[x.in_at + j], into));
           if (x.opaque) {
-            std::unordered_map<uint32_t, ValueId> vmap;
+            DenseValueMap vmap;
             for (uint32_t j = 0; j < x.n_in; ++j)
               vmap[s.ins[x.in_at + j].v.v] = ins[j];
             const OpId no = clone_op(m_, x.oi, vmap);
@@ -2714,12 +2713,13 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
 
 namespace pass_detail {
 
-int run_trip_slice_and_gather_rewrites(
-    Module& m, uint32_t fn_idx, const PassOptions& opt, PassStats* stats,
-    PrepEvalBudget* budget,
-    const std::unordered_map<uint32_t, size_t>* spec_by_op,
-    std::unordered_set<size_t>* failed_spec, int64_t* rem_evals_io,
-    int64_t* rem_doubles_io) {
+int run_trip_slice_and_gather_rewrites(Module& m, uint32_t fn_idx,
+                                       const PassOptions& opt, PassStats* stats,
+                                       PrepEvalBudget* budget,
+                                       const SpecOpMap* spec_by_op,
+                                       vector<uint8_t>* failed_spec,
+                                       int64_t* rem_evals_io,
+                                       int64_t* rem_doubles_io) {
   int64_t local_evals =
       budget ? std::max<int64_t>(0, budget->max_eval_ops - budget->eval_ops)
              : PrepEvalBudget::kDefaultMaxEvalOps;
@@ -2733,7 +2733,7 @@ int run_trip_slice_and_gather_rewrites(
   int64_t& rem_evals = rem_evals_io ? *rem_evals_io : local_evals;
   int64_t& rem_doubles = rem_doubles_io ? *rem_doubles_io : local_doubles;
 
-  std::unordered_set<size_t> spec_helped;
+  vector<uint8_t> spec_helped;
   // Hoist per-trip vector ops over data tables and collapse copy loops to one
   // Gather (innermost loops first so nested loops can collapse bottom-up).
   vector<OpId> fors;
@@ -2763,14 +2763,23 @@ int run_trip_slice_and_gather_rewrites(
       slice_changes += g;
     }
     if ((h || g) && spec_by_op) {
-      const auto sit = spec_by_op->find(it->v);
-      if (sit != spec_by_op->end()) spec_helped.insert(sit->second);
+      const size_t sid = spec_by_op->get(it->v);
+      if (sid != ~size_t{0}) {
+        if (sid >= spec_helped.size()) spec_helped.resize(sid + 1, 0);
+        spec_helped[sid] = 1;
+      }
     }
   }
   if (failed_spec && spec_by_op) {
-    for (const auto& kv : *spec_by_op)
-      if (!spec_helped.count(kv.second)) failed_spec->insert(kv.second);
-    if (!failed_spec->empty()) return 0;
+    bool any_failed = false;
+    for (size_t sid : spec_by_op->sids) {
+      if (sid >= spec_helped.size() || !spec_helped[sid]) {
+        if (sid >= failed_spec->size()) failed_spec->resize(sid + 1, 0);
+        (*failed_spec)[sid] = 1;
+        any_failed = true;
+      }
+    }
+    if (any_failed) return 0;
   }
   if (slice_changes || !spec_by_op) {
     slice_changes += fuse_const_gathers(m, fn_idx, &rem_doubles);
@@ -2814,26 +2823,29 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
   int64_t final_rem_doubles = rec.remaining_doubles();
   const auto run_post = [&](int total,
                             const vector<std::pair<size_t, OpId>>& spec_loops,
-                            std::unordered_set<size_t>* failed_spec) -> int {
+                            vector<uint8_t>* failed_spec) -> int {
     if (total) {
       const int removed = dead_code(m, fn_idx);
       if (stats) stats->ops_removed += removed;
     }
     int64_t rem_doubles = rec.remaining_doubles();
-    std::unordered_map<uint32_t, size_t> spec_by_op;
-    for (const auto& kv : spec_loops) spec_by_op[kv.second.v] = kv.first;
+    SpecOpMap spec_by_op;
+    for (const auto& kv : spec_loops) spec_by_op.set(kv.second.v, kv.first);
     const int slice_changes = run_trip_slice_and_gather_rewrites(
         m, fn_idx, opt, stats, budget, has_spec ? &spec_by_op : nullptr,
         failed_spec, &rem_evals, &rem_doubles);
-    if (failed_spec && !failed_spec->empty()) return 0;
+    if (failed_spec && std::find(failed_spec->begin(), failed_spec->end(), 1) !=
+                           failed_spec->end())
+      return 0;
     final_rem_doubles = rem_doubles;
     return total + slice_changes;
   };
   vector<std::pair<size_t, OpId>> spec_loops;
   int total = rec.apply(has_spec ? &spec_loops : nullptr);
-  std::unordered_set<size_t> failed_spec;
+  vector<uint8_t> failed_spec;
   total = run_post(total, spec_loops, has_spec ? &failed_spec : nullptr);
-  if (!failed_spec.empty()) {
+  if (std::find(failed_spec.begin(), failed_spec.end(), 1) !=
+      failed_spec.end()) {
     m = std::move(snap);
     if (stats) *stats = snap_stats;
     rec.drop_plans(failed_spec);
@@ -4907,7 +4919,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
             if (idxs.size() == 1) {
               const ValueId mapped_iv = b.constant_i32(idxs[0]);
               const ValueId const_c = inline_const_i1(b, cval);
-              std::unordered_map<uint32_t, ValueId> vmap;
+              DenseValueMap vmap;
               vmap[p.iv.v] = mapped_iv;
               vmap[p.cond.v] = const_c;
               vmap[p.acc.v] = cur_sum;
@@ -4937,7 +4949,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
                       b.emit1(OpKind::Extract, 0, {idx_vec, k},
                               Type::scalar(Elem::I32), 0, 0, 0u);
                   const ValueId const_c = inline_const_i1(b, cval);
-                  std::unordered_map<uint32_t, ValueId> vmap;
+                  DenseValueMap vmap;
                   vmap[p.iv.v] = mapped_iv;
                   vmap[p.cond.v] = const_c;
                   vmap[p.acc.v] = carried[0];
@@ -4972,7 +4984,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
             if (idxs.size() == 1) {
               const ValueId mapped_iv = b.constant_i32(idxs[0]);
               const ValueId const_c = inline_const_i1(b, cval);
-              std::unordered_map<uint32_t, ValueId> vmap;
+              DenseValueMap vmap;
               vmap[p.iv.v] = mapped_iv;
               vmap[p.cond.v] = const_c;
               vmap[p.acc.v] = cur_acc;
@@ -4998,7 +5010,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
                       b.emit1(OpKind::Extract, 0, {idx_vec, k},
                               Type::scalar(Elem::I32), 0, 0, 0u);
                   const ValueId const_c = inline_const_i1(b, cval);
-                  std::unordered_map<uint32_t, ValueId> vmap;
+                  DenseValueMap vmap;
                   vmap[p.iv.v] = mapped_iv;
                   vmap[p.cond.v] = const_c;
                   vmap[p.acc.v] = carried[0];
@@ -5032,7 +5044,7 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
                       b.emit1(OpKind::Extract, 0, {idx_vec, k},
                               Type::scalar(Elem::I32), 0, 0, 0u);
                   const ValueId const_c = inline_const_i1(b, cval);
-                  std::unordered_map<uint32_t, ValueId> vmap;
+                  DenseValueMap vmap;
                   vmap[p.iv.v] = mapped_iv;
                   vmap[p.cond.v] = const_c;
                   const RegionId cur_r = b.current_region();

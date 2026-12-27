@@ -1324,16 +1324,16 @@ class Lowerer {
   // The sets are shared and never change once recorded, so that a
   // snapshot's log and a read keep a pointer rather than a copy.
   using IntSet = std::shared_ptr<const std::set<long>>;
-  std::map<uint32_t, IntSet> value_sets_;
+  std::vector<IntSet> value_sets_;
   // The recorded values of an unknown scalar integer, or null.
   const std::set<long>* recorded_values(const Val& v) const {
-    if (!v.is_int || !v.scalar() || v.known) return nullptr;
-    const auto found = value_sets_.find(v.v.v);
-    return found == value_sets_.end() ? nullptr : found->second.get();
+    if (!v.is_int || !v.scalar() || v.known || !v.v.valid()) return nullptr;
+    return v.v.v < value_sets_.size() ? value_sets_[v.v.v].get() : nullptr;
   }
   // Records `values` as value_sets_[key]; the earlier state is logged while
   // a LoopSnapshot is open.
   void set_value_set(uint32_t key, std::set<long> values) {
+    if (key >= value_sets_.size()) value_sets_.resize(key + 1);
     IntSet& at = value_sets_[key];
     if (open_snapshots_ > 0) value_set_log_.emplace_back(key, at);
     at = std::make_shared<const std::set<long>>(std::move(values));
@@ -1787,14 +1787,26 @@ class Lowerer {
   // Binds a data variable from Module::data_pool; null when it is not data.
   Binding* data_binding(const std::string& name);
   // The data variable that each data_binding value holds, by value id.
-  std::map<uint32_t, std::string> data_names_;
-  // And where its values start in Module::data_pool.
-  std::map<uint32_t, int64_t> data_at_;
+  std::vector<std::string> data_names_;
+  // And where its values start in Module::data_pool (-1 if absent).
+  std::vector<int64_t> data_at_;
   // A scalar read of data at a compile-time offset, by value id: its value.
   // Data never changes, so a comparison of such reads folds (a loop that
   // counts observations then gives its counters values at compile time).
   // The read itself stays an op, so arithmetic still reads the data.
-  std::map<uint32_t, double> data_scalars_;
+  std::vector<std::optional<double>> data_scalars_;
+  void set_data_binding(uint32_t vid, const std::string& name, int64_t at) {
+    if (vid >= data_names_.size()) data_names_.resize(vid + 1);
+    data_names_[vid] = name;
+    if (vid >= data_at_.size()) data_at_.resize(vid + 1, -1);
+    data_at_[vid] = at;
+  }
+  int64_t data_at_of(uint32_t vid) const {
+    return vid < data_at_.size() ? data_at_[vid] : -1;
+  }
+  bool has_data_name(uint32_t vid) const {
+    return vid < data_names_.size() && !data_names_[vid].empty();
+  }
   // A scalar's value at compile time: known, or a data read.
   std::optional<double> fixed_scalar(const Val& v) const;
   // The passes that the program runs, which reduce_sum's chunk programs run
@@ -2094,8 +2106,7 @@ Binding* Lowerer::data_binding(const std::string& name) {
     const int64_t at = (int64_t)m_.data_pool.size();
     m_.data_pool.insert(m_.data_pool.end(), values.begin(), values.end());
     v.v = b_.data(Type::vec((int32_t)v.len), at);
-    data_names_[v.v.v] = name;
-    data_at_[v.v.v] = at;
+    set_data_binding(v.v.v, name, at);
   }
   bind_outer(name, v, false);
   return &scopes_.front()[name];
@@ -3055,16 +3066,16 @@ void Lowerer::restore_snapshot(const LoopSnapshot& at) {
   const uint32_t first_value = (uint32_t)at.module.types;
   for (size_t k = value_set_log_.size(); k-- > at.value_set_log;) {
     auto& entry = value_set_log_[k];
+    if (entry.first >= value_sets_.size()) value_sets_.resize(entry.first + 1);
     if (entry.second)
       value_sets_[entry.first] = std::move(entry.second);
     else
-      value_sets_.erase(entry.first);
+      value_sets_[entry.first].reset();
   }
   value_set_log_.resize(at.value_set_log);
-  data_names_.erase(data_names_.lower_bound(first_value), data_names_.end());
-  data_at_.erase(data_at_.lower_bound(first_value), data_at_.end());
-  data_scalars_.erase(data_scalars_.lower_bound(first_value),
-                      data_scalars_.end());
+  if (first_value < data_names_.size()) data_names_.resize(first_value);
+  if (first_value < data_at_.size()) data_at_.resize(first_value);
+  if (first_value < data_scalars_.size()) data_scalars_.resize(first_value);
   undo_scopes(at.scopes, false);
   frames_ = at.frames;
   results_ = at.results;
@@ -3379,9 +3390,9 @@ bool Lowerer::int_values(const Val& v, std::set<long>* out) const {
     out->insert((long)v.kv[0]);
     return true;
   }
-  const auto found = value_sets_.find(v.v.v);
-  if (found == value_sets_.end()) return false;
-  out->insert(found->second->begin(), found->second->end());
+  if (!v.v.valid() || v.v.v >= value_sets_.size() || !value_sets_[v.v.v])
+    return false;
+  out->insert(value_sets_[v.v.v]->begin(), value_sets_[v.v.v]->end());
   return true;
 }
 
@@ -4633,8 +4644,7 @@ bool Lowerer::bind_read_data_value(const std::string& name,
   v->v = b_.data(Type::vec((int32_t)v->len), at);
   v->known = false;
   v->kv.clear();
-  data_names_[v->v.v] = name;
-  data_at_[v->v.v] = at;
+  set_data_binding(v->v.v, name, at);
   return true;
 }
 
@@ -5492,9 +5502,9 @@ Val Lowerer::expr(const mir::Expr& e) {
   // An integer that takes one value wherever it is read is that value; the
   // ops that compute it, and their index checks, stay.
   if (!r.known && r.is_int && r.scalar()) {
-    const auto found = value_sets_.find(r.v.v);
-    if (found != value_sets_.end() && found->second->size() == 1)
-      r = known_scalar((double)*found->second->begin(), true);
+    if (r.v.valid() && r.v.v < value_sets_.size() && value_sets_[r.v.v] &&
+        value_sets_[r.v.v]->size() == 1)
+      r = known_scalar((double)*value_sets_[r.v.v]->begin(), true);
   }
   if (r.is_int && e.unsized.leaf != mir::UnsizedLeaf::Int &&
       e.unsized.leaf != mir::UnsizedLeaf::Unknown)
@@ -5518,7 +5528,7 @@ Val Lowerer::var(const mir::Expr& e) {
     // data (data_binding) is still known: an integer read takes its values,
     // as it does when nothing has bound the name yet.
     if (frames_.size() == 1 && !b->val.known && b->val.v.valid() &&
-        data_names_.count(b->val.v.v) && e.data_only &&
+        has_data_name(b->val.v.v) && e.data_only &&
         e.unsized.leaf == mir::UnsizedLeaf::Int && e.unsized.depth > 0 &&
         opts.extern_ints) {
       std::vector<long> values;
@@ -6677,12 +6687,11 @@ Val Lowerer::gather(const Val& base, const Selection& sel) {
       return r;
     }
     if (in_prepare_data_ && static_offsets && base.v.valid()) {
-      const auto data = data_at_.find(base.v.v);
-      if (data != data_at_.end()) {
+      const int64_t data_pos = data_at_of(base.v.v);
+      if (data_pos >= 0) {
         r.known = true;
-        r.kv = {in_bounds
-                    ? m_.data_pool[(size_t)(data->second + sel.offsets[0])]
-                    : std::numeric_limits<double>::quiet_NaN()};
+        r.kv = {in_bounds ? m_.data_pool[(size_t)(data_pos + sel.offsets[0])]
+                          : std::numeric_limits<double>::quiet_NaN()};
         if (r.is_int && !in_bounds) r.kv = {0.0};
         return r;
       }
@@ -6693,10 +6702,11 @@ Val Lowerer::gather(const Val& base, const Selection& sel) {
     if (base.is_int) v = b_.cast(CastOp::ToI32, v);
     r.v = v;
     if (static_offsets && in_bounds && base.v.valid()) {
-      const auto data = data_at_.find(base.v.v);
-      if (data != data_at_.end())
-        data_scalars_[v.v] =
-            m_.data_pool[(size_t)(data->second + sel.offsets[0])];
+      const int64_t data_pos = data_at_of(base.v.v);
+      if (data_pos >= 0) {
+        if (v.v >= data_scalars_.size()) data_scalars_.resize(v.v + 1);
+        data_scalars_[v.v] = m_.data_pool[(size_t)(data_pos + sel.offsets[0])];
+      }
     }
     return r;
   }
@@ -6902,14 +6912,13 @@ void Lowerer::reduce_sum_note(const mir::Expr& e, const std::string& why) {
 
 Val Lowerer::chunk_view(const Val& v) const {
   if (v.known || v.len == 0 || !v.v.valid()) return v;
-  const auto at = data_at_.find(v.v.v);
-  if (at == data_at_.end()) return v;
+  const int64_t at = data_at_of(v.v.v);
+  if (at < 0) return v;
   Val known = v;
   known.known = true;
   known.v = ValueId{};
   const int64_t len = v.scalar() ? 1 : v.len;
-  known.kv.assign(m_.data_pool.begin() + at->second,
-                  m_.data_pool.begin() + at->second + len);
+  known.kv.assign(m_.data_pool.begin() + at, m_.data_pool.begin() + at + len);
   return known;
 }
 
@@ -8024,9 +8033,8 @@ Val Lowerer::elementwise_binary(BinaryOp op, const Val& a, const Val& b,
 std::optional<double> Lowerer::fixed_scalar(const Val& v) const {
   if (v.known) return v.kv[0];
   if (!v.v.valid()) return std::nullopt;
-  const auto data = data_scalars_.find(v.v.v);
-  if (data == data_scalars_.end()) return std::nullopt;
-  return data->second;
+  if (v.v.v >= data_scalars_.size()) return std::nullopt;
+  return data_scalars_[v.v.v];
 }
 
 Val Lowerer::compare(CmpOp op, const Val& a, const Val& b) {
@@ -8745,34 +8753,42 @@ ValueId prune_additive_terms(
   if (!result.valid()) return result;
   const RegionId root_r = b.current_region();
 
-  std::unordered_map<uint32_t, uint32_t> dep;
-  std::unordered_map<uint32_t, bool> nonfinite;
-  std::unordered_map<uint32_t, OpId> def_op;
-  std::unordered_map<uint32_t, RegionId> def_reg;
-  std::unordered_map<uint32_t, int> def_out;
-  std::unordered_map<uint32_t, uint32_t> use_count;
+  std::vector<uint32_t> dep;
+  std::vector<uint8_t> nonfinite;
+  std::vector<OpId> def_op;
+  std::vector<RegionId> def_reg;
+  std::vector<int> def_out;
+  std::vector<uint32_t> use_count;
 
   for (const auto& [v, bits] : seed_deps) {
-    if (v.valid()) dep[v.v] |= bits;
+    if (v.valid()) {
+      if (v.v >= dep.size()) dep.resize(v.v + 1, 0u);
+      dep[v.v] |= bits;
+    }
   }
 
   auto dep_of = [&](ValueId v) -> uint32_t {
-    const auto it = dep.find(v.v);
-    return it == dep.end() ? 0u : it->second;
+    return v.v < dep.size() ? dep[v.v] : 0u;
   };
   auto nf_of = [&](ValueId v) -> bool {
-    const auto it = nonfinite.find(v.v);
-    return it != nonfinite.end() && it->second;
+    return v.v < nonfinite.size() && nonfinite[v.v] != 0;
+  };
+  auto uses_of = [&](ValueId v) -> uint32_t {
+    return v.v < use_count.size() ? use_count[v.v] : 0u;
   };
   auto join_val = [&](ValueId to, uint32_t d, bool nf, bool& changed) {
+    if (to.v >= dep.size()) dep.resize(to.v + 1, 0u);
     uint32_t& td = dep[to.v];
     if ((td | d) != td) {
       td |= d;
       changed = true;
     }
-    if (nf && !nonfinite[to.v]) {
-      nonfinite[to.v] = true;
-      changed = true;
+    if (nf) {
+      if (to.v >= nonfinite.size()) nonfinite.resize(to.v + 1, 0);
+      if (!nonfinite[to.v]) {
+        nonfinite[to.v] = 1;
+        changed = true;
+      }
     }
   };
 
@@ -8782,12 +8798,21 @@ ValueId prune_additive_terms(
     for (size_t i = from; i < ops.size(); ++i) {
       const OpId oi = ops[i];
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_in; ++k) ++use_count[m.in(op, k).v];
+      for (int k = 0; k < op.n_in; ++k) {
+        const uint32_t iv = m.in(op, k).v;
+        if (iv >= use_count.size()) use_count.resize(iv + 1, 0u);
+        ++use_count[iv];
+      }
       for (int j = 0; j < op.n_out; ++j) {
-        const ValueId out = m.out(op, j);
-        def_op[out.v] = oi;
-        def_reg[out.v] = r;
-        def_out[out.v] = j;
+        const uint32_t ov = m.out(op, j).v;
+        if (ov >= def_op.size()) {
+          def_op.resize(ov + 1);
+          def_reg.resize(ov + 1);
+          def_out.resize(ov + 1, -1);
+        }
+        def_op[ov] = oi;
+        def_reg[ov] = r;
+        def_out[ov] = j;
       }
       for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), 0);
     }
@@ -8796,6 +8821,7 @@ ValueId prune_additive_terms(
   // Count the returned value itself as one use so a value that is both
   // returned and read by another op (e.g. square(z)) is never treated as
   // single-use.
+  if (result.v >= use_count.size()) use_count.resize(result.v + 1, 0u);
   ++use_count[result.v];
 
   // Second pass: propagate dep and nonfinite (with fixpoint on For/While).
@@ -8976,7 +9002,11 @@ ValueId prune_additive_terms(
   // value in its own region, preserving SSA dominance across all uses.
   // Memo key pairs (value id, can_mutate) so a read-only visit through a
   // shared ancestor never interferes with a single-use visit.
-  std::unordered_map<uint64_t, ValueId> memo;
+  struct MemoEntry {
+    ValueId v{};
+    bool set = false;
+  };
+  std::vector<MemoEntry> memo_ro, memo_rw;
 
   // Propagate `can_mutate` down the recursion: pure ops (Add/Sub/Neg/Select)
   // emit fresh SSA values and may still simplify through shared ancestors
@@ -8987,15 +9017,12 @@ ValueId prune_additive_terms(
     if (!v.valid()) return ValueId{};
     if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
       return ValueId{};
-    const auto dit = def_op.find(v.v);
-    if (dit == def_op.end()) return is_drop(v) ? ValueId{} : v;
-    const bool cur_mutate = can_mutate && use_count[v.v] <= 1;
-    const uint64_t memo_key =
-        (static_cast<uint64_t>(v.v) << 1) | (cur_mutate ? 1u : 0u);
-    const auto mit = memo.find(memo_key);
-    if (mit != memo.end()) return mit->second;
+    const OpId oi = v.v < def_op.size() ? def_op[v.v] : OpId{};
+    if (!oi.valid()) return is_drop(v) ? ValueId{} : v;
+    const bool cur_mutate = can_mutate && uses_of(v) <= 1;
+    std::vector<MemoEntry>& memo_vec = cur_mutate ? memo_rw : memo_ro;
+    if (v.v < memo_vec.size() && memo_vec[v.v].set) return memo_vec[v.v].v;
 
-    const OpId oi = dit->second;
     const RegionId vr = def_reg[v.v];
     const Op op = m.op(oi);
     ValueId res = v;
@@ -9113,9 +9140,9 @@ ValueId prune_additive_terms(
       const OpId y_oi = m.region(r_body).ops.back();
       const ValueId next = m.in(m.op(y_oi), j);
       // Check if `next` is `acc +/- delta` with `acc` used only once.
-      const auto nit = def_op.find(next.v);
-      if (use_count[acc.v] == 1 && nit != def_op.end()) {
-        const Op nop = m.op(nit->second);
+      const OpId nit = next.v < def_op.size() ? def_op[next.v] : OpId{};
+      if (uses_of(acc) == 1 && nit.valid()) {
+        const Op nop = m.op(nit);
         if (nop.kind == OpKind::Binary &&
             ((BinaryOp)nop.sub == BinaryOp::Add ||
              (BinaryOp)nop.sub == BinaryOp::Sub)) {
@@ -9133,7 +9160,7 @@ ValueId prune_additive_terms(
             // or a pinned check inside the loop body).
             const ValueId p_init = self(self, init, cur_mutate);
             const ValueId p_delta =
-                self(self, delta, cur_mutate && use_count[next.v] <= 1);
+                self(self, delta, cur_mutate && uses_of(next) <= 1);
             if (!p_init.valid() && !p_delta.valid()) {
               res = ValueId{};
             } else if (!p_delta.valid()) {
@@ -9166,11 +9193,13 @@ ValueId prune_additive_terms(
       res = ValueId{};
     }
 
-    memo[memo_key] = res;
+    std::vector<MemoEntry>& memo_out = cur_mutate ? memo_rw : memo_ro;
+    if (v.v >= memo_out.size()) memo_out.resize(v.v + 1);
+    memo_out[v.v] = {res, true};
     return res;
   };
 
-  const ValueId final_res = prune(prune, result, use_count[result.v] <= 1);
+  const ValueId final_res = prune(prune, result, uses_of(result) <= 1);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
   // Never remove any op with kEffect, kKeepUnread, kMayThrow,
@@ -9189,11 +9218,15 @@ ValueId prune_additive_terms(
     }
     return false;
   };
-  std::set<uint32_t> live;
-  if (final_res.valid()) live.insert(final_res.v);
+  std::vector<uint8_t> live;
+  auto mark_live = [&](ValueId lv) {
+    if (lv.v >= live.size()) live.resize(lv.v + 1, 0);
+    live[lv.v] = 1;
+  };
+  if (final_res.valid()) mark_live(final_res);
   auto mark_inputs = [&](auto&& self, OpId oi) -> void {
     const Op op = m.op(oi);
-    for (int k = 0; k < op.n_in; ++k) live.insert(m.in(op, k).v);
+    for (int k = 0; k < op.n_in; ++k) mark_live(m.in(op, k));
     for (int k = 0; k < op.n_regions; ++k) {
       for (OpId sub : m.region(op.region_id(k)).ops) self(self, sub);
     }
@@ -9205,7 +9238,8 @@ ValueId prune_additive_terms(
     const Op op = m.op(oi);
     bool needed = has_side_effect(has_side_effect, oi);
     for (int j = 0; !needed && j < op.n_out; ++j) {
-      if (live.count(m.out(op, j).v)) needed = true;
+      const uint32_t ov = m.out(op, j).v;
+      if (ov < live.size() && live[ov]) needed = true;
     }
     if (needed) {
       keep_op[i - 1 - start_op] = 1;
@@ -10463,9 +10497,9 @@ std::optional<int64_t> Lowerer::int_lo_of(const Val& v) const {
   if (v.known) return (int64_t)v.kv[0];
   if (v.has_int_range() && v.int_lo() != kUnboundedLo) return v.int_lo();
   if (v.v.valid()) {
-    if (const auto it = value_sets_.find(v.v.v);
-        it != value_sets_.end() && !it->second->empty())
-      return (int64_t)*it->second->begin();
+    if (v.v.v < value_sets_.size() && value_sets_[v.v.v] &&
+        !value_sets_[v.v.v]->empty())
+      return (int64_t)*value_sets_[v.v.v]->begin();
   }
   return std::nullopt;
 }
@@ -10475,9 +10509,9 @@ std::optional<int64_t> Lowerer::int_hi_of(const Val& v) const {
   if (v.known) return (int64_t)v.kv[0];
   if (v.has_int_range() && v.int_hi() != kUnboundedHi) return v.int_hi();
   if (v.v.valid()) {
-    if (const auto it = value_sets_.find(v.v.v);
-        it != value_sets_.end() && !it->second->empty())
-      return (int64_t)*it->second->rbegin();
+    if (v.v.v < value_sets_.size() && value_sets_[v.v.v] &&
+        !value_sets_[v.v.v]->empty())
+      return (int64_t)*value_sets_[v.v.v]->rbegin();
   }
   return std::nullopt;
 }
@@ -13291,12 +13325,9 @@ bool Lowerer::literalize_locals(mir::Expr* e) {
       const Val& v = b->val;
       // A local that holds a data variable (an inlined function's
       // argument): the host evaluates the data by its own name.
-      if (!v.known && v.v.valid()) {
-        const auto data = data_names_.find(v.v.v);
-        if (data != data_names_.end()) {
-          e->name = data->second;
-          return true;
-        }
+      if (!v.known && v.v.valid() && has_data_name(v.v.v)) {
+        e->name = data_names_[v.v.v];
+        return true;
       }
       if (v.known && !v.is_int && v.scalar() && !caller_value) {
         const double value = v.kv[0];
@@ -16212,8 +16243,8 @@ PrepareDataResult lower_prepare_data_once(
         out.known_values = v.kv;
       } else if (!v.scalar() && v.len == 0) {
         out.known = true;
-      } else if (v.v.valid() && L.data_at_.count(v.v.v)) {
-        const int64_t at = L.data_at_.at(v.v.v);
+      } else if (v.v.valid() && L.data_at_of(v.v.v) >= 0) {
+        const int64_t at = L.data_at_of(v.v.v);
         out.known = true;
         out.known_values.assign(m->data_pool.begin() + at,
                                 m->data_pool.begin() + at + v.len);
@@ -16369,8 +16400,8 @@ EvalExprResult eval_mir_expr(const mir::Expr& e,
             r.used_rng = L.used_rng_;
             return r;
           }
-          if (v.v.valid() && L.data_at_.count(v.v.v)) {
-            const int64_t at = L.data_at_.at(v.v.v);
+          if (v.v.valid() && L.data_at_of(v.v.v) >= 0) {
+            const int64_t at = L.data_at_of(v.v.v);
             EvalExprResult r;
             r.ok = true;
             r.view = std::move(view);
