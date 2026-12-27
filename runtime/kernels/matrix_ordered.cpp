@@ -360,80 +360,69 @@ template <bool NeedGrad, bool ScalarY>
   }
 #endif
   double lp_blk = 0.0;
-  if constexpr (ScalarY) {
-    const int c = y[0];
+  auto accum_row = [&](int64_t j, int c, int p1, int p2, auto&& emit_first,
+                       auto&& emit_last, auto&& emit_mid) {
     if (c == 1) {
-      double dc = 0.0;
-      for (int64_t j = 0; j < m; ++j) {
-        lp_blk += ordered_logistic_row_first<NeedGrad, true>(
-            cs[j], es[j], ls[j], NeedGrad ? rs[j] : 0.0, [&](double d2) {
-              d_loc[base + j] = -d2;
-              dc += d2;
-            });
-      }
-      if constexpr (NeedGrad) dst_cuts[0] += dc;
+      lp_blk += ordered_logistic_row_first<NeedGrad, true>(
+          cs[p1], es[p1], ls[p1], NeedGrad ? rs[p1] : 0.0, emit_first);
     } else if (c == n_classes) {
-      double dc = 0.0;
-      for (int64_t j = 0; j < m; ++j) {
-        lp_blk += ordered_logistic_row_last<NeedGrad, true>(
-            cs[j], es[j], ls[j], NeedGrad ? rs[j] : 0.0, [&](double inv2) {
-              d_loc[base + j] = inv2;
-              dc += inv2;
-            });
-      }
-      if constexpr (NeedGrad) dst_cuts[n_cuts - 1] -= dc;
+      lp_blk += ordered_logistic_row_last<NeedGrad, true>(
+          cs[p2], es[p2], ls[p2], NeedGrad ? rs[p2] : 0.0, emit_last);
     } else {
       const int64_t k = static_cast<int64_t>(c - 2);
-      const double ld = log1m_exp_diff[k];
-      const double r = NeedGrad ? ediff_ratio[k] : 0.0;
-      double dc1 = 0.0, dc2 = 0.0;
-      for (int64_t j = 0; j < m; ++j) {
-        lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
-            cs[j], cs[m + j], es[j], es[m + j], ls[j], ls[m + j],
-            NeedGrad ? rs[j] : 0.0, NeedGrad ? rs[m + j] : 0.0, ld, r,
-            [&](double inv1_pos, double inv2, double er) {
-              d_loc[base + j] = inv2 - inv1_pos;
-              dc1 += inv1_pos + er;
-              dc2 += inv2 + er;
-            });
-      }
-      if constexpr (NeedGrad) {
-        dst_cuts[c - 1] += dc1;
-        dst_cuts[c - 2] -= dc2;
-      }
+      lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
+          cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
+          NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff[k],
+          NeedGrad ? ediff_ratio[k] : 0.0, emit_mid);
+    }
+    (void)j;
+  };
+  if constexpr (ScalarY) {
+    const int c = y[0];
+    double dc1 = 0.0, dc2 = 0.0;
+    for (int64_t j = 0; j < m; ++j) {
+      const int p2 =
+          (c == n_classes) ? static_cast<int>(j) : static_cast<int>(m + j);
+      accum_row(
+          j, c, static_cast<int>(j), p2,
+          [&](double d2) {
+            d_loc[base + j] = -d2;
+            dc1 += d2;
+          },
+          [&](double inv2) {
+            d_loc[base + j] = inv2;
+            dc2 += inv2;
+          },
+          [&](double inv1_pos, double inv2, double er) {
+            d_loc[base + j] = inv2 - inv1_pos;
+            dc1 += inv1_pos + er;
+            dc2 += inv2 + er;
+          });
+    }
+    if constexpr (NeedGrad) {
+      if (c != n_classes) dst_cuts[c - 1] += dc1;
+      if (c != 1) dst_cuts[c - 2] -= dc2;
     }
     return lp_blk;
   }
   for (int64_t j = 0; j < m; ++j) {
     const int64_t i = base + j;
     const int c = y[i];
-    if (c == 1) {
-      const int p = pos1[j];
-      lp_blk += ordered_logistic_row_first<NeedGrad, true>(
-          cs[p], es[p], ls[p], NeedGrad ? rs[p] : 0.0, [&](double d2) {
-            d_loc[i] = -d2;
-            dst_cuts[0] += d2;
-          });
-    } else if (c == n_classes) {
-      const int p = pos2[j];
-      lp_blk += ordered_logistic_row_last<NeedGrad, true>(
-          cs[p], es[p], ls[p], NeedGrad ? rs[p] : 0.0, [&](double inv2) {
-            d_loc[i] = inv2;
-            dst_cuts[n_cuts - 1] -= inv2;
-          });
-    } else {
-      const int p1 = pos1[j], p2 = pos2[j];
-      const int64_t k = static_cast<int64_t>(c - 2);
-      lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
-          cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
-          NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff[k],
-          NeedGrad ? ediff_ratio[k] : 0.0,
-          [&](double inv1_pos, double inv2, double r) {
-            d_loc[i] = inv2 - inv1_pos;
-            dst_cuts[c - 1] += inv1_pos + r;
-            dst_cuts[c - 2] -= inv2 + r;
-          });
-    }
+    accum_row(
+        j, c, pos1[j], pos2[j],
+        [&](double d2) {
+          d_loc[i] = -d2;
+          dst_cuts[0] += d2;
+        },
+        [&](double inv2) {
+          d_loc[i] = inv2;
+          dst_cuts[n_cuts - 1] -= inv2;
+        },
+        [&](double inv1_pos, double inv2, double r) {
+          d_loc[i] = inv2 - inv1_pos;
+          dst_cuts[c - 1] += inv1_pos + r;
+          dst_cuts[c - 2] -= inv2 + r;
+        });
   }
   return lp_blk;
 }
@@ -483,10 +472,26 @@ double ordered_logistic_scalar_chunk(
   return lp_blk;
 }
 
-template <bool NeedGrad, bool UseComp, bool ScalarY>
+template <bool NeedGrad, bool ScalarY>
+inline double ordered_logistic_eval_tile(
+    const double* __restrict loc, const int* __restrict y, int64_t base,
+    int64_t end, const double* __restrict cut, int64_t n_cuts,
+    const double* __restrict log1m_exp_diff, const double* __restrict ediff_tbl,
+    const double* __restrict ediff_ratio, double* __restrict d_loc,
+    double* __restrict dst_cuts) {
+  return (end - base >= kOrderedSpanMin)
+             ? ordered_chunk_spans<NeedGrad, ScalarY>(
+                   loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_ratio,
+                   d_loc, dst_cuts)
+             : ordered_logistic_scalar_chunk<NeedGrad, ScalarY>(
+                   loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_tbl,
+                   ediff_ratio, d_loc, dst_cuts);
+}
+
+template <bool NeedGrad, bool ScalarY>
 double ordered_logistic_loop(
     const double* __restrict loc, const int* __restrict y, int64_t N,
-    const double* __restrict cut, int64_t n_cuts,
+    bool use_comp, const double* __restrict cut, int64_t n_cuts,
     const double* __restrict log1m_exp_diff, const double* __restrict ediff_tbl,
     const double* __restrict ediff_ratio, double* __restrict d_loc,
     double* __restrict cut_sum, double* __restrict cut_err,
@@ -496,33 +501,23 @@ double ordered_logistic_loop(
   constexpr int64_t kChunk = 64;
   for (int64_t base = 0; base < N; base += kChunk) {
     const int64_t end = std::min(base + kChunk, N);
-    if constexpr (NeedGrad && UseComp) {
+    if (NeedGrad && use_comp)
       std::fill_n(cut_chunk, static_cast<std::size_t>(n_cuts), 0.0);
-    }
-    double* __restrict dst_cuts = (NeedGrad && UseComp) ? cut_chunk : cut_sum;
-    const double lp_blk =
-        (end - base >= kOrderedSpanMin)
-            ? ordered_chunk_spans<NeedGrad, ScalarY>(
-                  loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_ratio,
-                  d_loc, dst_cuts)
-            : ordered_logistic_scalar_chunk<NeedGrad, ScalarY>(
-                  loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_tbl,
-                  ediff_ratio, d_loc, dst_cuts);
-    if constexpr (UseComp) {
+    double* __restrict dst_cuts = (NeedGrad && use_comp) ? cut_chunk : cut_sum;
+    const double lp_blk = ordered_logistic_eval_tile<NeedGrad, ScalarY>(
+        loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio,
+        d_loc, dst_cuts);
+    if (use_comp) {
       two_sum_finite_into(logp_sum, lp_blk, logp_err);
-      if constexpr (NeedGrad) {
-        for (int64_t k = 0; k < n_cuts; ++k) {
+      if constexpr (NeedGrad)
+        for (int64_t k = 0; k < n_cuts; ++k)
           two_sum_finite_into(cut_sum[k], cut_chunk[k], cut_err[k]);
-        }
-      }
     } else {
       logp_sum += lp_blk;
     }
   }
-  if constexpr (UseComp) {
-    return std::isfinite(logp_sum) ? (logp_sum + logp_err) : logp_sum;
-  }
-  return logp_sum;
+  return (use_comp && std::isfinite(logp_sum)) ? (logp_sum + logp_err)
+                                               : logp_sum;
 }
 
 // Precompute interior cutpoint terms once for ordered_logistic_core and
@@ -560,30 +555,25 @@ double ordered_logistic_core_with_bufs(
     std::fill_n(cut_sum, static_cast<std::size_t>(n_cuts), 0.0);
     if (use_comp) std::fill_n(cut_err, static_cast<std::size_t>(n_cuts), 0.0);
   }
-  auto dispatch_scalar = [&](auto ng, auto uc) {
-    if (scalar_y) {
-      return ordered_logistic_loop<ng, uc, true>(
-          loc, y, N, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio, d_loc,
-          cut_sum, cut_err, cut_chunk);
-    }
-    return ordered_logistic_loop<ng, uc, false>(
-        loc, y, N, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio, d_loc,
-        cut_sum, cut_err, cut_chunk);
+  auto dispatch = [&](auto ng) {
+    constexpr bool kNg = decltype(ng)::value;
+    return scalar_y
+               ? ordered_logistic_loop<kNg, true>(
+                     loc, y, N, use_comp, cut, n_cuts, log1m_exp_diff,
+                     ediff_tbl, ediff_ratio, d_loc, cut_sum, cut_err, cut_chunk)
+               : ordered_logistic_loop<kNg, false>(
+                     loc, y, N, use_comp, cut, n_cuts, log1m_exp_diff,
+                     ediff_tbl, ediff_ratio, d_loc, cut_sum, cut_err,
+                     cut_chunk);
   };
-  double logp = 0.0;
-  if (need_grad) {
-    logp = use_comp ? dispatch_scalar(std::true_type{}, std::true_type{})
-                    : dispatch_scalar(std::true_type{}, std::false_type{});
-    if (d_cuts != nullptr) {
-      for (int64_t k = 0; k < n_cuts; ++k) {
-        d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
-                        ? (cut_sum[k] + cut_err[k])
-                        : cut_sum[k];
-      }
+  const double logp =
+      need_grad ? dispatch(std::true_type{}) : dispatch(std::false_type{});
+  if (need_grad && d_cuts != nullptr) {
+    for (int64_t k = 0; k < n_cuts; ++k) {
+      d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
+                      ? (cut_sum[k] + cut_err[k])
+                      : cut_sum[k];
     }
-  } else {
-    logp = use_comp ? dispatch_scalar(std::false_type{}, std::true_type{})
-                    : dispatch_scalar(std::false_type{}, std::false_type{});
   }
   return logp;
 }
@@ -1528,26 +1518,17 @@ void clglm_rows_compensated(KernelCtx& ctx, TailSink& s, const int* y_data,
       if (active_mask & 2u) {
         Eigen::Map<Eigen::VectorXd> alpha_partials(s.buf[1], classes);
         alpha_partials = neg_softmax.colwise().sum().transpose();
-        if (scalar_y) {
-          const int c0 = y_data[0] - 1;
-          for (int64_t i = 0; i < rows; ++i) alpha_partials[c0] += 1;
-        } else {
-          for (int64_t i = 0; i < rows; ++i) alpha_partials[y_data[i] - 1] += 1;
-        }
+        for (int64_t i = 0; i < rows; ++i)
+          alpha_partials[(scalar_y ? y_data[0] : y_data[i]) - 1] += 1.0;
       }
       if (active_mask & 4u) {
         Eigen::Map<Eigen::MatrixXd> beta_derivative(s.buf[2], cols, classes);
         eigen_dgemm_into(beta_derivative.data(), cols, classes, rows,
                          x_val.data(), rows, true, neg_softmax.data(), rows,
                          false, 1.0, 0.0);
-        if (scalar_y) {
-          const int c0 = y_data[0] - 1;
-          for (int64_t i = 0; i < rows; ++i)
-            beta_derivative.col(c0) += x_val.row(i).transpose();
-        } else {
-          for (int64_t i = 0; i < rows; ++i)
-            beta_derivative.col(y_data[i] - 1) += x_val.row(i).transpose();
-        }
+        for (int64_t i = 0; i < rows; ++i)
+          beta_derivative.col((scalar_y ? y_data[0] : y_data[i]) - 1) +=
+              x_val.row(i).transpose();
       }
     }
     s.deposited = true;
@@ -1733,52 +1714,34 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
     const double scale = row_vec ? static_cast<double>(N_instances) : 1.0;
     if (cols > 0 && (active_mask & 1u)) {
       Eigen::Map<Eigen::ArrayXXd> dx(s.buf[0], x_rows, cols);
-      if (row_vec) {
-        Eigen::Array<double, 1, Eigen::Dynamic> beta_y =
-            beta_mat.col((scalar_y ? y_data[0] : y_data[0]) - 1)
-                .transpose()
-                .array();
-        for (int64_t i = 1; i < N_instances; ++i)
-          beta_y += beta_mat.col((scalar_y ? y_data[0] : y_data[i]) - 1)
-                        .transpose()
-                        .array();
-        dx = beta_y -
-             (exp_lin.matrix() * beta_mat.transpose()).array().colwise() *
-                 inv_sum_exp_lin * scale;
-      } else {
-        Eigen::ArrayXXd beta_y(N_instances, cols);
-        for (int64_t i = 0; i < N_instances; ++i)
-          beta_y.row(i) = beta_mat.col((scalar_y ? y_data[0] : y_data[i]) - 1)
-                              .transpose()
-                              .array();
-        dx = beta_y -
-             (exp_lin.matrix() * beta_mat.transpose()).array().colwise() *
-                 inv_sum_exp_lin;
+      Eigen::ArrayXXd beta_y = Eigen::ArrayXXd::Zero(x_rows, cols);
+      for (int64_t i = 0; i < N_instances; ++i) {
+        const auto col =
+            beta_mat.col((scalar_y ? y_data[0] : y_data[i]) - 1).transpose();
+        if (row_vec)
+          beta_y.row(0) += col.array();
+        else
+          beta_y.row(i) = col.array();
       }
+      dx =
+          beta_y - (exp_lin.matrix() * beta_mat.transpose()).array().colwise() *
+                       inv_sum_exp_lin * scale;
     }
     if (active_mask & 6u) {
       Eigen::ArrayXXd neg_softmax = exp_lin.colwise() * -inv_sum_exp_lin;
       if (active_mask & 2u) {
         Eigen::Map<VecD> da(s.buf[1], classes);
-        if (row_vec)
-          da = neg_softmax.colwise().sum().transpose() * scale;
-        else
-          da = neg_softmax.colwise().sum().transpose();
+        da = neg_softmax.colwise().sum().transpose() * scale;
         for (int64_t i = 0; i < N_instances; ++i)
           da[(scalar_y ? y_data[0] : y_data[i]) - 1] += 1.0;
       }
-      if (active_mask & 4u) {
+      if (active_mask & 4u && cols > 0) {
         Eigen::Map<MatD> db(s.buf[2], cols, classes);
-        if (cols > 0) {
-          MatD beta_deriv = x_mat.transpose() * neg_softmax.matrix();
-          if (row_vec) beta_deriv *= scale;
-          for (int64_t i = 0; i < N_instances; ++i) {
-            const int yi = (scalar_y ? y_data[0] : y_data[i]) - 1;
-            beta_deriv.col(yi) +=
-                row_vec ? x_mat.row(0).transpose() : x_mat.row(i).transpose();
-          }
-          db = std::move(beta_deriv);
-        }
+        MatD beta_deriv = x_mat.transpose() * neg_softmax.matrix() * scale;
+        for (int64_t i = 0; i < N_instances; ++i)
+          beta_deriv.col((scalar_y ? y_data[0] : y_data[i]) - 1) +=
+              x_mat.row(row_vec ? 0 : i).transpose();
+        db = std::move(beta_deriv);
       }
     }
     s.deposited = true;
@@ -2010,14 +1973,9 @@ constexpr double kOlglmLocationScratch = 2.0;
     auto eval_step2 = [&](auto ng, auto sy) {
       constexpr bool kNg = decltype(ng)::value;
       constexpr bool kSy = decltype(sy)::value;
-      return (m >= kOrderedSpanMin)
-                 ? ordered_chunk_spans<kNg, kSy>(
-                       loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_ratio,
-                       kNg ? dloc_tile : nullptr, kNg ? dst_cuts : nullptr)
-                 : ordered_logistic_scalar_chunk<kNg, kSy>(
-                       loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_tbl,
-                       ediff_ratio, kNg ? dloc_tile : nullptr,
-                       kNg ? dst_cuts : nullptr);
+      return ordered_logistic_eval_tile<kNg, kSy>(
+          loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio,
+          kNg ? dloc_tile : nullptr, kNg ? dst_cuts : nullptr);
     };
     const double lp_blk =
         tile_grad
