@@ -4787,12 +4787,13 @@ void test_scalarize_uniform_vectors() {
   expect_true("empty N==0 negative param does not throw",
               !eo.threw && !eo.threw_double);
 
-  // 3. Elementwise Binary consumer reads uniform vector via its scalar rep.
+  // 3. Inactive elementwise Binary consumer reads uniform vector via its scalar
+  // representative with exact 0-ULP parity.
   const Prog bin_before = build([](Builder& b) {
-    const ValueId th = b.param(Type::scalar());
+    const ValueId ds = b.data(Type::scalar(), 6);
     const ValueId x = b.data(Type::vec(6), 0);
     const ValueId z = b.constant_vec(std::vector<double>(6, 0.0));
-    const ValueId ev = b.unary(UnaryOp::Exp, add(b, z, th));
+    const ValueId ev = b.unary(UnaryOp::Exp, add(b, z, ds));
     b.target_add(b.reduce(ReduceOp::Sum, mul(b, x, ev)));
   });
   Prog bin_after = bin_before;
@@ -4801,13 +4802,67 @@ void test_scalarize_uniform_vectors() {
   expect_count("binary consumer uniform exp vectorized op gone",
                count_live_vec_unary(bin_after, /*only_exp=*/true), 0);
   Prog bb = bin_before, ba = bin_after;
-  const std::vector<double> xd6 = {0.2, -0.4, 0.6, -0.8, 1.0, 0.3};
-  bb.m.data_pool = xd6;
-  ba.m.data_pool = xd6;
-  // Factoring exp'(th) out of the reduction sum shifts rounding by at most 1
-  // ULP (sum(x_i) * exp'(th) vs sum(x_i * exp'(th))).
-  check_parity("scalarize_uniform_vectors binary", bb, ba,
-               {{0.4}, {-0.7}, {1.2}}, 1e-15);
+  const std::vector<double> xd7 = {0.2, -0.4, 0.6, -0.8, 1.0, 0.3, 0.4};
+  bb.m.data_pool = xd7;
+  ba.m.data_pool = xd7;
+  check_parity("scalarize_uniform_vectors inactive binary", bb, ba, {{}});
+
+  // 4. [P1 regression] Copy alias sharing a deferred recipe must materialize
+  // exactly one scalar op (never overwrite after[def_oi] and break SSA).
+  const Prog alias_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId bv =
+        b.emit1(OpKind::Broadcast, 0, {th}, Type::vec(4), 0, 0, 0);
+    const ValueId ev = b.unary(UnaryOp::Exp, bv);
+    const ValueId cv = b.emit1(OpKind::Copy, 0, {ev}, Type::vec(4), 0, 0, 0);
+    const ValueId acc = b.for_loop(
+        i32(b, 0), i32(b, 3), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{
+              add(b, c[0], add(b, b.extract(ev, {i}), b.extract(cv, {i})))};
+        })[0];
+    b.target_add(acc);
+  });
+  Prog alias_after = alias_before;
+  pass_const_fold_and_licm(alias_after.m, alias_after.fn, PassOptions{});
+  pass_dce_and_cleanup(alias_after.m, alias_after.fn);
+  assert_function_valid(alias_after.m, FuncId{alias_after.fn}, IrStage::High,
+                        "uniform_vec_alias");
+  expect_count("alias vector exp eliminated",
+               count_live_vec_unary(alias_after, /*only_exp=*/true), 0);
+  check_parity("scalarize_uniform_vectors copy alias", alias_before,
+               alias_after, {{0.3}, {-1.2}});
+
+  // 5. [P2 regression] Active Binary operand scalarization must NOT sum lane
+  // adjoints before multiplying by exp(-700), which would turn a finite
+  // gradient (19719.4) into inf for x = [1e308, 1e308], theta = -700.
+  const Prog ovf_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(2), 0);
+    const ValueId bv =
+        b.emit1(OpKind::Broadcast, 0, {th}, Type::vec(2), 0, 0, 0);
+    const ValueId ev = b.unary(UnaryOp::Exp, bv);
+    b.target_add(b.reduce(ReduceOp::Sum, mul(b, x, ev)));
+  });
+  Prog ovf_after = ovf_before;
+  pass_const_fold_and_licm(ovf_after.m, ovf_after.fn, PassOptions{});
+  pass_dce_and_cleanup(ovf_after.m, ovf_after.fn);
+  ovf_after.m.data_pool = {1e308, 1e308};
+  Prog ovf_b = ovf_before;
+  ovf_b.m.data_pool = {1e308, 1e308};
+  expect_count("active binary overflow guard keeps vec exp",
+               count_live_vec_unary(ovf_after, /*only_exp=*/true), 1);
+  auto oc0 = compile(ovf_b, false);
+  auto oc1 = compile(ovf_after, false);
+  const Outcome oo0 = evaluate(*oc0, {-700.0});
+  const Outcome oo1 = evaluate(*oc1, {-700.0});
+  expect_true("active binary overflow finite",
+              std::isfinite(oo0.lp) && std::isfinite(oo1.lp) &&
+                  std::isfinite(oo0.grad.at(0)) &&
+                  std::isfinite(oo1.grad.at(0)));
+  expect_match("active binary overflow lp", oo1.lp, oo0.lp, 0.0);
+  expect_match("active binary overflow grad", oo1.grad.at(0), oo0.grad.at(0),
+               0.0);
 }
 
 }  // namespace

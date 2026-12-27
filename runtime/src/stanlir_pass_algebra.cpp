@@ -872,10 +872,21 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   };
 
   vector<std::pair<OpId, OpId>> inserts;  // (after original def_oi, new op)
+  // Memoize materialized scalar ops by original defining op so Copy/Reshape
+  // aliases sharing the same deferred recipe reuse one scalar op and never
+  // overwrite `after[before_op.v]`.
+  vector<ValueId> op_scalar(n_orig_ops);
+  vector<OpId> op_scalar_op(n_orig_ops);
   auto materialize = [&](auto&& self, ValueId v) -> ValueId {
     if (v.v >= info.size() || info[v.v].kind == 0) return {};
     if (info[v.v].kind == 1) return info[v.v].scalar;
     const OpId def_oi = info[v.v].origin_op;
+    if (def_oi.v < op_scalar.size() && op_scalar[def_oi.v].valid()) {
+      const ValueId cached_v = op_scalar[def_oi.v];
+      const OpId cached_op = op_scalar_op[def_oi.v];
+      info[v.v] = {cached_v, def_oi, cached_op, 1};
+      return cached_v;
+    }
     // Copy op and operand IDs before add_value / add_op can reallocate.
     const Op op = m.op(def_oi);
     vector<ValueId> orig_ins;
@@ -896,6 +907,8 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     const OpId s_op =
         add_op(m, op.kind, op.sub, s_ins, {s_v}, op.aux, op.law, s_flags);
     inserts.push_back({def_oi, s_op});
+    op_scalar[def_oi.v] = s_v;
+    op_scalar_op[def_oi.v] = s_op;
     info[v.v] = {s_v, def_oi, s_op, 1};
     return s_v;
   };
@@ -910,6 +923,10 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
 
     // 1. Scalar Extract(uniform_vec, idx...) -> scalar representative.
     //    CheckIndex is a separate op and stays untouched.
+    //    For active deferred recipes, allow only loop-crossing Extracts
+    //    (matching Licm's For-loop active hoisting contract, stamped with
+    //    kRequiresCompensatedAdjoint); non-loop active recipe Extracts stay
+    //    un-regrouped to avoid turning finite pullbacks into inf.
     if (op.kind == OpKind::Extract && op.n_in >= 2) {
       const ValueId out_v = m.out(op, 0);
       const ValueId src_v = m.in(op, 0);
@@ -918,7 +935,9 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
         continue;
       const bool active = I.act(src_v);
       const bool xloop = crosses_loop(oi, info[src_v.v].origin_op);
+      const bool is_recipe = info[src_v.v].kind == 2;
       if (xloop && active && role == FunctionRole::Callback) continue;
+      if (active && is_recipe && !xloop) continue;
       const ValueId s_v = materialize(materialize, src_v);
       if (!s_v.valid()) continue;
       if (xloop && active && info[src_v.v].scalar_op.valid())
@@ -929,6 +948,9 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     }
 
     // 2. Elementwise Binary/Ternary/Cmp/Select operand scalarization.
+    //    Restrict to inactive operands so active lane adjoints are never summed
+    //    before multiplying by a scalar pullback (which could turn a finite
+    //    gradient like 1e308 * exp(-700) + 1e308 * exp(-700) into inf).
     int count = 0;
     switch (op.kind) {
       case OpKind::Binary:
@@ -949,13 +971,9 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     for (int k = 0; k < count; ++k) {
       const ValueId v = m.operands[first_in + (uint32_t)k];
       if (len(m, v) < 2 || v.v >= info.size() || info[v.v].kind == 0) continue;
-      const bool active = I.act(v);
-      const bool xloop = crosses_loop(oi, info[v.v].origin_op);
-      if (xloop && active && role == FunctionRole::Callback) continue;
+      if (I.act(v)) continue;
       const ValueId s_v = materialize(materialize, v);
       if (!s_v.valid()) continue;
-      if (xloop && active && info[v.v].scalar_op.valid())
-        m.or_op_flags(info[v.v].scalar_op, kRequiresCompensatedAdjoint);
       m.operands[first_in + (uint32_t)k] = s_v;
       ++n;
     }
