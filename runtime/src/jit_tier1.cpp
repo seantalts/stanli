@@ -444,25 +444,29 @@ CbRet<Ret, Args...> cb_ret(F& f) {
           }};
 }
 
-// Shared loop skeleton for unary block kernels (handles exact in-place in==out
-// because inputs are loaded into vector registers before any stores).
-STANLI_T1_NOINLINE bool build_block_unary_core(
-    const Target& target, mj::OwnedExecMem& mem, bool fma, bool with_fb,
-    CbVoid<VecKit&, Value, Value, Value, Value> vec_body,
-    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
+// Shared loop skeleton for unary (arity=1) and binary (arity=2) block kernels
+// (handles exact in-place aliasing because inputs load before stores).
+STANLI_T1_NOINLINE bool build_block_loop_core(
+    const Target& target, mj::OwnedExecMem& mem, bool fma, int arity,
+    bool with_fb, CbVoid<VecKit&, Value, Value, Value, Value, Value> vec_body,
+    CbVoid<VecKit&, Value, Value, Value, Value, Value> scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
   const Sig sig =
-      with_fb ? Sig{Type::Void,
-                    {Type::I64, Type::I64, Type::I32, Type::I64},
-                    0b0011}
-              : Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011};
+      arity == 2 ? Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I32},
+                       0b0111}
+      : with_fb  ? Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I32, Type::I64},
+                       0b0011}
+                 : Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011};
   Builder b(fn, W, sig);
   VecKit vk(b, target, fma);
-  const Value in = b.arg(0);
-  const Value out = b.arg(1);
-  const Value n = b.sext(b.arg(2));
-  const Value fb = with_fb ? b.arg(3) : Value{};
+  const Value p0 = b.arg(0);
+  const Value p1 = arity == 2 ? b.arg(1) : Value{};
+  const Value out = b.arg(arity == 2 ? 2 : 1);
+  const Value n = b.sext(b.arg(arity == 2 ? 3 : 2));
+  const Value fb = (arity == 1 && with_fb) ? b.arg(3) : Value{};
 
   const Block check_v = b.block();
   const Block loop_v = b.block({Type::I64});
@@ -478,8 +482,10 @@ STANLI_T1_NOINLINE bool build_block_unary_core(
 
   b.set_block(loop_v);
   const Value i = b.param(loop_v, 0);
-  const Value xv = b.load_idx(Type::F64V, in, i, 3, kInTag);
-  vec_body(vk, out, i, xv, fb);
+  const Value v0 = b.load_idx(Type::F64V, p0, i, 3, kInTag);
+  const Value v1 =
+      arity == 2 ? b.load_idx(Type::F64V, p1, i, 3, kInTag) : Value{};
+  vec_body(vk, out, i, v0, v1, fb);
   const Value in_next = b.add(i, b.ci64(W));
   b.br_cond(b.cmp(Cond::Le, b.add(in_next, b.ci64(W)), n), loop_v, {in_next},
             check_t, {in_next});
@@ -490,8 +496,10 @@ STANLI_T1_NOINLINE bool build_block_unary_core(
 
   b.set_block(loop_t);
   const Value it = b.param(loop_t, 0);
-  const Value xs = b.load_idx(Type::F64, in, it, 3, kInTag);
-  scalar_body(vk, out, it, xs, fb);
+  const Value s0 = b.load_idx(Type::F64, p0, it, 3, kInTag);
+  const Value s1 =
+      arity == 2 ? b.load_idx(Type::F64, p1, it, 3, kInTag) : Value{};
+  scalar_body(vk, out, it, s0, s1, fb);
   const Value itn = b.add(it, b.ci64(1));
   b.br_cond(b.cmp(Cond::Lt, itn, n), loop_t, {itn}, done, {});
 
@@ -504,166 +512,105 @@ STANLI_T1_NOINLINE bool build_block_unary_core(
 template <typename VecBody, typename ScalarBody>
 bool build_block_unary(const Target& target, mj::OwnedExecMem& mem, bool fma,
                        VecBody vec_body, ScalarBody scalar_body) {
-  auto vw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+  auto vw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value) {
     vec_body(vk, out, i, xv);
   };
-  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value) {
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value, Value) {
     scalar_body(vk, out, it, xs);
   };
-  return build_block_unary_core(
-      target, mem, fma, /*with_fb=*/false,
-      cb_void<VecKit&, Value, Value, Value, Value>(vw),
-      cb_void<VecKit&, Value, Value, Value, Value>(sw));
+  return build_block_loop_core(
+      target, mem, fma, /*arity=*/1, /*with_fb=*/false,
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(vw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
 }
 
 // Same skeleton with a caller-supplied scalar fallback pointer arg(3).
 template <typename VecBody, typename ScalarBody>
 bool build_block_unary_fb(const Target& target, mj::OwnedExecMem& mem, bool fma,
                           VecBody vec_body, ScalarBody scalar_body) {
-  return build_block_unary_core(
-      target, mem, fma, /*with_fb=*/true,
-      cb_void<VecKit&, Value, Value, Value, Value>(vec_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
+  auto vw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value fb) {
+    vec_body(vk, out, i, xv, fb);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value, Value fb) {
+    scalar_body(vk, out, it, xs, fb);
+  };
+  return build_block_loop_core(
+      target, mem, fma, /*arity=*/1, /*with_fb=*/true,
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(vw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
 }
 
 const Sig kSigLibmUnary{Type::F64, {Type::F64}};
 const Sig kSigLibmBinary{Type::F64, {Type::F64, Type::F64}};
 const Sig kSigCbUnary{Type::F64, {Type::I64, Type::F64}};
 
-// Shared loop skeleton for binary block kernels (handles exact in-place
-// a==out or b==out because inputs are loaded before stores).
-STANLI_T1_NOINLINE bool build_block_binary_impl(
-    const Target& target, mj::OwnedExecMem& mem, bool fma,
-    CbVoid<VecKit&, Value, Value, Value, Value> vec_body,
-    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
-  const int W = target.lanes;
-  mj::Function fn;
-  Builder b(
-      fn, W,
-      Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}, 0b0111});
-  VecKit vk(b, target, fma);
-  const Value pa = b.arg(0);
-  const Value pb = b.arg(1);
-  const Value out = b.arg(2);
-  const Value n = b.sext(b.arg(3));
-
-  const Block check_v = b.block();
-  const Block loop_v = b.block({Type::I64});
-  const Block check_t = b.block({Type::I64});
-  const Block loop_t = b.block({Type::I64});
-  const Block done = b.block();
-
-  b.br_cond(b.cmp(Cond::Le, n, b.ci64(0)), done, {}, check_v, {});
-
-  b.set_block(check_v);
-  b.br_cond(b.cmp(Cond::Ge, n, b.ci64(W)), loop_v, {b.ci64(0)}, check_t,
-            {b.ci64(0)});
-
-  b.set_block(loop_v);
-  const Value i = b.param(loop_v, 0);
-  const Value av = b.load_idx(Type::F64V, pa, i, 3, kInTag);
-  const Value bv = b.load_idx(Type::F64V, pb, i, 3, kInTag);
-  vec_body(vk, out, i, av, bv);
-  const Value in_next = b.add(i, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Le, b.add(in_next, b.ci64(W)), n), loop_v, {in_next},
-            check_t, {in_next});
-
-  b.set_block(check_t);
-  const Value it0 = b.param(check_t, 0);
-  b.br_cond(b.cmp(Cond::Lt, it0, n), loop_t, {it0}, done, {});
-
-  b.set_block(loop_t);
-  const Value it = b.param(loop_t, 0);
-  const Value as = b.load_idx(Type::F64, pa, it, 3, kInTag);
-  const Value bs = b.load_idx(Type::F64, pb, it, 3, kInTag);
-  scalar_body(vk, out, it, as, bs);
-  const Value itn = b.add(it, b.ci64(1));
-  b.br_cond(b.cmp(Cond::Lt, itn, n), loop_t, {itn}, done, {});
-
-  b.set_block(done);
-  b.ret();
-
-  return compile_fn(fn, target, mem, nullptr);
-}
-
 template <typename VecBody, typename ScalarBody>
 bool build_block_binary(const Target& target, mj::OwnedExecMem& mem, bool fma,
                         VecBody vec_body, ScalarBody scalar_body) {
-  return build_block_binary_impl(
-      target, mem, fma, cb_void<VecKit&, Value, Value, Value, Value>(vec_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
+  auto vw = [&](VecKit& vk, Value out, Value i, Value av, Value bv, Value) {
+    vec_body(vk, out, i, av, bv);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value as, Value bs, Value) {
+    scalar_body(vk, out, it, as, bs);
+  };
+  return build_block_loop_core(
+      target, mem, fma, /*arity=*/2, /*with_fb=*/false,
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(vw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
+}
+
+template <typename EmitLane>
+void emit_cold_lanes_core(VecKit& vk, Value ok, EmitLane&& emit_lane) {
+  auto& b = vk.b;
+  const Block cold = b.block();
+  const Block cont = b.block();
+  b.set_cold(cold);
+  b.br_cond(b.all(ok), cont, {}, cold, {});
+
+  b.set_block(cold);
+  for (int lane = 0; lane < vk.W; ++lane) {
+    const Value lane_ok = b.extract(b.bitcast(ok, Type::I64V), lane);
+    const Block fix = b.block();
+    const Block next = b.block();
+    b.br_cond(b.cmp(Cond::Eq, lane_ok, b.ci64(0)), fix, {}, next, {});
+    b.set_block(fix);
+    emit_lane(lane);
+    b.br(next);
+    b.set_block(next);
+  }
+  b.br(cont);
+  b.set_block(cont);
 }
 
 void emit_cold_lanes_libm2(VecKit& vk, Value out, Value i, Value av, Value bv,
                            Value ok, const void* fn_ptr) {
-  auto& b = vk.b;
-  const Block cold = b.block();
-  const Block cont = b.block();
-  b.set_cold(cold);
-  b.br_cond(b.all(ok), cont, {}, cold, {});
-
-  b.set_block(cold);
-  for (int lane = 0; lane < vk.W; ++lane) {
-    const Value lane_ok = b.extract(b.bitcast(ok, Type::I64V), lane);
-    const Block fix = b.block();
-    const Block next = b.block();
-    b.br_cond(b.cmp(Cond::Eq, lane_ok, b.ci64(0)), fix, {}, next, {});
-    b.set_block(fix);
-    const Value a = b.extract(av, lane);
-    const Value bv_l = b.extract(bv, lane);
-    const Value y = b.call(fn_ptr, kSigLibmBinary, {a, bv_l}, /*nomem=*/true);
+  emit_cold_lanes_core(vk, ok, [&](int lane) {
+    auto& b = vk.b;
+    const Value y =
+        b.call(fn_ptr, kSigLibmBinary,
+               {b.extract(av, lane), b.extract(bv, lane)}, /*nomem=*/true);
     b.store_idx(y, out, b.add(i, b.ci64(lane)), 3, kOutTag);
-    b.br(next);
-    b.set_block(next);
-  }
-  b.br(cont);
-  b.set_block(cont);
+  });
 }
 
 void emit_cold_lanes_libm(VecKit& vk, Value out, Value i, Value xv, Value ok,
                           const void* fn_ptr) {
-  auto& b = vk.b;
-  const Block cold = b.block();
-  const Block cont = b.block();
-  b.set_cold(cold);
-  b.br_cond(b.all(ok), cont, {}, cold, {});
-
-  b.set_block(cold);
-  for (int lane = 0; lane < vk.W; ++lane) {
-    const Value lane_ok = b.extract(b.bitcast(ok, Type::I64V), lane);
-    const Block fix = b.block();
-    const Block next = b.block();
-    b.br_cond(b.cmp(Cond::Eq, lane_ok, b.ci64(0)), fix, {}, next, {});
-    b.set_block(fix);
-    const Value x = b.extract(xv, lane);
-    const Value y = b.call(fn_ptr, kSigLibmUnary, {x}, /*nomem=*/true);
+  emit_cold_lanes_core(vk, ok, [&](int lane) {
+    auto& b = vk.b;
+    const Value y = b.call(fn_ptr, kSigLibmUnary, {b.extract(xv, lane)},
+                           /*nomem=*/true);
     b.store_idx(y, out, b.add(i, b.ci64(lane)), 3, kOutTag);
-    b.br(next);
-    b.set_block(next);
-  }
-  b.br(cont);
-  b.set_block(cont);
+  });
 }
 
 void emit_cold_lanes_cb(VecKit& vk, Value out, Value i, Value xv, Value ok,
                         Value fb, const void* default_fn) {
   auto& b = vk.b;
-  const Block cold = b.block();
-  const Block cont = b.block();
-  b.set_cold(cold);
-  b.br_cond(b.all(ok), cont, {}, cold, {});
-
-  b.set_block(cold);
-  const Value use_default = b.cmp(Cond::Eq, fb, b.ci64(0));
-  for (int lane = 0; lane < vk.W; ++lane) {
-    const Value lane_ok = b.extract(b.bitcast(ok, Type::I64V), lane);
-    const Block fix = b.block();
-    const Block def_b = b.block();
-    const Block cb_b = b.block();
-    const Block store_b = b.block({Type::F64});
-    const Block next = b.block();
-    b.br_cond(b.cmp(Cond::Eq, lane_ok, b.ci64(0)), fix, {}, next, {});
-    b.set_block(fix);
+  Value use_default{};
+  emit_cold_lanes_core(vk, ok, [&](int lane) {
+    if (!use_default.valid()) use_default = b.cmp(Cond::Eq, fb, b.ci64(0));
+    const Block def_b = b.block(), cb_b = b.block(),
+                store_b = b.block({Type::F64});
     const Value x = b.extract(xv, lane);
     b.br_cond(use_default, def_b, {}, cb_b, {});
     b.set_block(def_b);
@@ -673,30 +620,36 @@ void emit_cold_lanes_cb(VecKit& vk, Value out, Value i, Value xv, Value ok,
                           kSigCbUnary, {fb, x}, /*nomem=*/true)});
     b.set_block(store_b);
     b.store_idx(b.param(store_b, 0), out, b.add(i, b.ci64(lane)), 3, kOutTag);
-    b.br(next);
-    b.set_block(next);
-  }
-  b.br(cont);
-  b.set_block(cont);
+  });
 }
 
-STANLI_T1_NOINLINE void emit_scalar_tail_libm_impl(
-    VecKit& vk, Value out, Value it, Value xs,
-    CbRet<Value, Builder&, Value> ok_fn, CbRet<Value, VecKit&, Value> fast_fn,
-    const void* cold_fn, bool mark_cold) {
+template <typename FastFn, typename ColdFn>
+void emit_scalar_tail_core(VecKit& vk, Value out, Value it, Value ok,
+                           bool mark_cold, FastFn&& fast_fn, ColdFn&& cold_fn) {
   auto& b = vk.b;
-  const Value ok = ok_fn(b, xs);
   const Block fast = b.block();
   const Block cold = b.block();
   const Block cont = b.block({Type::F64});
   if (mark_cold) b.set_cold(cold);
   b.br_cond(ok, fast, {}, cold, {});
   b.set_block(fast);
-  b.br(cont, {fast_fn(vk, xs)});
+  b.br(cont, {fast_fn()});
   b.set_block(cold);
-  b.br(cont, {b.call(cold_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+  cold_fn(cont);
   b.set_block(cont);
   b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+}
+
+STANLI_T1_NOINLINE void emit_scalar_tail_libm_impl(
+    VecKit& vk, Value out, Value it, Value xs,
+    CbRet<Value, Builder&, Value> ok_fn, CbRet<Value, VecKit&, Value> fast_fn,
+    const void* cold_fn, bool mark_cold) {
+  emit_scalar_tail_core(
+      vk, out, it, ok_fn(vk.b, xs), mark_cold, [&] { return fast_fn(vk, xs); },
+      [&](Block cont) {
+        vk.b.br(cont,
+                {vk.b.call(cold_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+      });
 }
 
 template <typename OkFn, typename FastFn>
@@ -712,26 +665,19 @@ STANLI_T1_NOINLINE void emit_scalar_tail_cb_impl(
     VecKit& vk, Value out, Value it, Value xs, Value fb,
     CbRet<Value, Builder&, Value> ok_fn, CbRet<Value, VecKit&, Value> fast_fn,
     const void* default_fn) {
-  auto& b = vk.b;
-  const Value ok = ok_fn(b, xs);
-  const Block fast = b.block();
-  const Block cold = b.block();
-  const Block def_b = b.block();
-  const Block cb_b = b.block();
-  const Block cont = b.block({Type::F64});
-  b.set_cold(cold);
-  b.br_cond(ok, fast, {}, cold, {});
-  b.set_block(fast);
-  b.br(cont, {fast_fn(vk, xs)});
-  b.set_block(cold);
-  b.br_cond(b.cmp(Cond::Eq, fb, b.ci64(0)), def_b, {}, cb_b, {});
-  b.set_block(def_b);
-  b.br(cont, {b.call(default_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
-  b.set_block(cb_b);
-  b.br(cont, {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
-                     kSigCbUnary, {fb, xs}, /*nomem=*/true)});
-  b.set_block(cont);
-  b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+  emit_scalar_tail_core(
+      vk, out, it, ok_fn(vk.b, xs), /*mark_cold=*/true,
+      [&] { return fast_fn(vk, xs); },
+      [&](Block cont) {
+        auto& b = vk.b;
+        const Block def_b = b.block(), cb_b = b.block();
+        b.br_cond(b.cmp(Cond::Eq, fb, b.ci64(0)), def_b, {}, cb_b, {});
+        b.set_block(def_b);
+        b.br(cont, {b.call(default_fn, kSigLibmUnary, {xs}, /*nomem=*/true)});
+        b.set_block(cb_b);
+        b.br(cont, {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
+                           kSigCbUnary, {fb, xs}, /*nomem=*/true)});
+      });
 }
 
 template <typename OkFn, typename FastFn>
@@ -749,30 +695,34 @@ inline Value no_overlap_bytes(Builder& b, Value p1, Value p2, Value nb) {
                 b.cmp(Cond::Uge, b.sub(p2, p1), nb));
 }
 
-// Shared loop skeleton for unary block kernels whose vector body computes an
-// `ok` mask: when `in` and `out` do not overlap, accumulates one loop-level
-// `ok_acc` mask (zero cold branches inside the hot SIMD loop) and runs a cold
-// recovery pass once after the loop if any lane failed. Overlapping calls keep
-// the exact per-vector fallback loop.
-STANLI_T1_NOINLINE bool build_block_unary_ok_core(
-    const Target& target, mj::OwnedExecMem& mem, bool fma, bool with_fb,
-    CbRet<Value, VecKit&, Value, Value, Value> fast_ok_body,
-    CbVoid<VecKit&, Value, Value, Value, Value> cold_recover,
-    CbVoid<VecKit&, Value, Value, Value, Value> alias_body,
-    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
+// Shared loop skeleton for unary (arity=1) and binary (arity=2) block kernels
+// whose vector body computes an `ok` mask: accumulates one loop-level `ok_acc`
+// mask on non-overlapping slices and runs a cold recovery pass once after the
+// loop if any lane failed; overlapping calls keep per-vector fallback.
+STANLI_T1_NOINLINE bool build_block_ok_core(
+    const Target& target, mj::OwnedExecMem& mem, bool fma, int arity,
+    bool with_fb,
+    CbRet<Value, VecKit&, Value, Value, Value, Value> fast_ok_body,
+    CbVoid<VecKit&, Value, Value, Value, Value, Value> cold_recover,
+    CbVoid<VecKit&, Value, Value, Value, Value, Value> alias_body,
+    CbVoid<VecKit&, Value, Value, Value, Value, Value> scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
   const Sig sig =
-      with_fb ? Sig{Type::Void,
-                    {Type::I64, Type::I64, Type::I32, Type::I64},
-                    0b0011}
-              : Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011};
+      arity == 2 ? Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I64, Type::I32},
+                       0b0111}
+      : with_fb  ? Sig{Type::Void,
+                       {Type::I64, Type::I64, Type::I32, Type::I64},
+                       0b0011}
+                 : Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011};
   Builder b(fn, W, sig);
   VecKit vk(b, target, fma);
-  const Value in = b.arg(0);
-  const Value out = b.arg(1);
-  const Value n = b.sext(b.arg(2));
-  const Value fb = with_fb ? b.arg(3) : Value{};
+  const Value p0 = b.arg(0);
+  const Value p1 = arity == 2 ? b.arg(1) : Value{};
+  const Value out = b.arg(arity == 2 ? 2 : 1);
+  const Value n = b.sext(b.arg(arity == 2 ? 3 : 2));
+  const Value fb = (arity == 1 && with_fb) ? b.arg(3) : Value{};
 
   const Block check_v = b.block();
   const Block pick_fast = b.block();
@@ -791,15 +741,23 @@ STANLI_T1_NOINLINE bool build_block_unary_ok_core(
 
   b.set_block(pick_fast);
   const Value nb = b.shl(n, b.ci64(3));
-  b.br_cond(no_overlap_bytes(b, in, out, nb), loop_fast,
-            {b.ci64(0), vk.all_ones_m()}, loop_alias, {b.ci64(0)});
+  const Value no_ov = arity == 2 ? b.band(no_overlap_bytes(b, p0, out, nb),
+                                          no_overlap_bytes(b, p1, out, nb))
+                                 : no_overlap_bytes(b, p0, out, nb);
+  b.br_cond(no_ov, loop_fast, {b.ci64(0), vk.all_ones_m()}, loop_alias,
+            {b.ci64(0)});
+
+  auto load_v = [&](Value idx, Value& v0, Value& v1) {
+    v0 = b.load_idx(Type::F64V, p0, idx, 3, kInTag);
+    v1 = arity == 2 ? b.load_idx(Type::F64V, p1, idx, 3, kInTag) : Value{};
+  };
 
   b.set_block(loop_fast);
   const Value i = b.param(loop_fast, 0);
   const Value ok_acc = b.param(loop_fast, 1);
-  const Value xv = b.load_idx(Type::F64V, in, i, 3, kInTag);
-  const Value ok = fast_ok_body(vk, out, i, xv);
-  const Value ok_next = b.band(ok_acc, ok);
+  Value v0, v1;
+  load_v(i, v0, v1);
+  const Value ok_next = b.band(ok_acc, fast_ok_body(vk, out, i, v0, v1));
   const Value in_next = b.add(i, b.ci64(W));
   b.br_cond(b.cmp(Cond::Le, b.add(in_next, b.ci64(W)), n), loop_fast,
             {in_next, ok_next}, check_ok, {in_next, ok_next});
@@ -812,16 +770,18 @@ STANLI_T1_NOINLINE bool build_block_unary_ok_core(
 
   b.set_block(recover_loop);
   const Value ri = b.param(recover_loop, 0);
-  const Value rxv = b.load_idx(Type::F64V, in, ri, 3, kInTag);
-  cold_recover(vk, out, ri, rxv, fb);
+  Value rv0, rv1;
+  load_v(ri, rv0, rv1);
+  cold_recover(vk, out, ri, rv0, rv1, fb);
   const Value ri_next = b.add(ri, b.ci64(W));
   b.br_cond(b.cmp(Cond::Lt, ri_next, n_vec), recover_loop, {ri_next}, check_t,
             {n_vec});
 
   b.set_block(loop_alias);
   const Value ai = b.param(loop_alias, 0);
-  const Value axv = b.load_idx(Type::F64V, in, ai, 3, kInTag);
-  alias_body(vk, out, ai, axv, fb);
+  Value av0, av1;
+  load_v(ai, av0, av1);
+  alias_body(vk, out, ai, av0, av1, fb);
   const Value ai_next = b.add(ai, b.ci64(W));
   b.br_cond(b.cmp(Cond::Le, b.add(ai_next, b.ci64(W)), n), loop_alias,
             {ai_next}, check_t, {ai_next});
@@ -832,8 +792,10 @@ STANLI_T1_NOINLINE bool build_block_unary_ok_core(
 
   b.set_block(loop_t);
   const Value it = b.param(loop_t, 0);
-  const Value xs = b.load_idx(Type::F64, in, it, 3, kInTag);
-  scalar_body(vk, out, it, xs, fb);
+  const Value s0 = b.load_idx(Type::F64, p0, it, 3, kInTag);
+  const Value s1 =
+      arity == 2 ? b.load_idx(Type::F64, p1, it, 3, kInTag) : Value{};
+  scalar_body(vk, out, it, s0, s1, fb);
   const Value itn = b.add(it, b.ci64(1));
   b.br_cond(b.cmp(Cond::Lt, itn, n), loop_t, {itn}, done, {});
 
@@ -848,21 +810,24 @@ template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
 bool build_block_unary_ok(const Target& target, mj::OwnedExecMem& mem, bool fma,
                           FastOkBody fast_ok_body, ColdRecoverFn cold_recover,
                           AliasBody alias_body, ScalarBody scalar_body) {
-  auto cw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+  auto fw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+    return fast_ok_body(vk, out, i, xv);
+  };
+  auto cw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value) {
     cold_recover(vk, out, i, xv);
   };
-  auto aw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+  auto aw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value) {
     alias_body(vk, out, i, xv);
   };
-  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value) {
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value, Value) {
     scalar_body(vk, out, it, xs);
   };
-  return build_block_unary_ok_core(
-      target, mem, fma, /*with_fb=*/false,
-      cb_ret<Value, VecKit&, Value, Value, Value>(fast_ok_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(cw),
-      cb_void<VecKit&, Value, Value, Value, Value>(aw),
-      cb_void<VecKit&, Value, Value, Value, Value>(sw));
+  return build_block_ok_core(
+      target, mem, fma, /*arity=*/1, /*with_fb=*/false,
+      cb_ret<Value, VecKit&, Value, Value, Value, Value>(fw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(cw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(aw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
 }
 
 // Same chunk/loop-level `ok_acc` skeleton with scalar fallback pointer arg(3).
@@ -872,105 +837,24 @@ bool build_block_unary_fb_ok(const Target& target, mj::OwnedExecMem& mem,
                              bool fma, FastOkBody fast_ok_body,
                              ColdRecoverFn cold_recover, AliasBody alias_body,
                              ScalarBody scalar_body) {
-  return build_block_unary_ok_core(
-      target, mem, fma, /*with_fb=*/true,
-      cb_ret<Value, VecKit&, Value, Value, Value>(fast_ok_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(cold_recover),
-      cb_void<VecKit&, Value, Value, Value, Value>(alias_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
-}
-
-// Same chunk/loop-level `ok_acc` skeleton for binary block kernels.
-STANLI_T1_NOINLINE bool build_block_binary_ok_impl(
-    const Target& target, mj::OwnedExecMem& mem, bool fma,
-    CbRet<Value, VecKit&, Value, Value, Value, Value> fast_ok_body,
-    CbVoid<VecKit&, Value, Value, Value, Value> cold_recover,
-    CbVoid<VecKit&, Value, Value, Value, Value> alias_body,
-    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
-  const int W = target.lanes;
-  mj::Function fn;
-  Builder b(
-      fn, W,
-      Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}, 0b0111});
-  VecKit vk(b, target, fma);
-  const Value pa = b.arg(0);
-  const Value pb = b.arg(1);
-  const Value out = b.arg(2);
-  const Value n = b.sext(b.arg(3));
-
-  const Block check_v = b.block();
-  const Block pick_fast = b.block();
-  const Block loop_fast = b.block({Type::I64, Type::MV});
-  const Block check_ok = b.block({Type::I64, Type::MV});
-  const Block recover_loop = b.block({Type::I64});
-  const Block loop_alias = b.block({Type::I64});
-  const Block check_t = b.block({Type::I64});
-  const Block loop_t = b.block({Type::I64});
-  const Block done = b.block();
-
-  b.br_cond(b.cmp(Cond::Le, n, b.ci64(0)), done, {}, check_v, {});
-
-  b.set_block(check_v);
-  b.br_cond(b.cmp(Cond::Ge, n, b.ci64(W)), pick_fast, {}, check_t, {b.ci64(0)});
-
-  b.set_block(pick_fast);
-  const Value nb = b.shl(n, b.ci64(3));
-  const Value no_ov = b.band(no_overlap_bytes(b, pa, out, nb),
-                             no_overlap_bytes(b, pb, out, nb));
-  b.br_cond(no_ov, loop_fast, {b.ci64(0), vk.all_ones_m()}, loop_alias,
-            {b.ci64(0)});
-
-  b.set_block(loop_fast);
-  const Value i = b.param(loop_fast, 0);
-  const Value ok_acc = b.param(loop_fast, 1);
-  const Value av = b.load_idx(Type::F64V, pa, i, 3, kInTag);
-  const Value bv = b.load_idx(Type::F64V, pb, i, 3, kInTag);
-  const Value ok = fast_ok_body(vk, out, i, av, bv);
-  const Value ok_next = b.band(ok_acc, ok);
-  const Value in_next = b.add(i, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Le, b.add(in_next, b.ci64(W)), n), loop_fast,
-            {in_next, ok_next}, check_ok, {in_next, ok_next});
-
-  b.set_block(check_ok);
-  const Value n_vec = b.param(check_ok, 0);
-  const Value final_ok = b.param(check_ok, 1);
-  b.set_cold(recover_loop);
-  b.br_cond(b.all(final_ok), check_t, {n_vec}, recover_loop, {b.ci64(0)});
-
-  b.set_block(recover_loop);
-  const Value ri = b.param(recover_loop, 0);
-  const Value rav = b.load_idx(Type::F64V, pa, ri, 3, kInTag);
-  const Value rbv = b.load_idx(Type::F64V, pb, ri, 3, kInTag);
-  cold_recover(vk, out, ri, rav, rbv);
-  const Value ri_next = b.add(ri, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Lt, ri_next, n_vec), recover_loop, {ri_next}, check_t,
-            {n_vec});
-
-  b.set_block(loop_alias);
-  const Value ai = b.param(loop_alias, 0);
-  const Value aav = b.load_idx(Type::F64V, pa, ai, 3, kInTag);
-  const Value abv = b.load_idx(Type::F64V, pb, ai, 3, kInTag);
-  alias_body(vk, out, ai, aav, abv);
-  const Value ai_next = b.add(ai, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Le, b.add(ai_next, b.ci64(W)), n), loop_alias,
-            {ai_next}, check_t, {ai_next});
-
-  b.set_block(check_t);
-  const Value it0 = b.param(check_t, 0);
-  b.br_cond(b.cmp(Cond::Lt, it0, n), loop_t, {it0}, done, {});
-
-  b.set_block(loop_t);
-  const Value it = b.param(loop_t, 0);
-  const Value as = b.load_idx(Type::F64, pa, it, 3, kInTag);
-  const Value bs = b.load_idx(Type::F64, pb, it, 3, kInTag);
-  scalar_body(vk, out, it, as, bs);
-  const Value itn = b.add(it, b.ci64(1));
-  b.br_cond(b.cmp(Cond::Lt, itn, n), loop_t, {itn}, done, {});
-
-  b.set_block(done);
-  b.ret();
-
-  return compile_fn(fn, target, mem, nullptr);
+  auto fw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+    return fast_ok_body(vk, out, i, xv);
+  };
+  auto cw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value fb) {
+    cold_recover(vk, out, i, xv, fb);
+  };
+  auto aw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value fb) {
+    alias_body(vk, out, i, xv, fb);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value, Value fb) {
+    scalar_body(vk, out, it, xs, fb);
+  };
+  return build_block_ok_core(
+      target, mem, fma, /*arity=*/1, /*with_fb=*/true,
+      cb_ret<Value, VecKit&, Value, Value, Value, Value>(fw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(cw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(aw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
 }
 
 template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
@@ -979,83 +863,139 @@ bool build_block_binary_ok(const Target& target, mj::OwnedExecMem& mem,
                            bool fma, FastOkBody fast_ok_body,
                            ColdRecoverFn cold_recover, AliasBody alias_body,
                            ScalarBody scalar_body) {
-  return build_block_binary_ok_impl(
-      target, mem, fma,
+  auto cw = [&](VecKit& vk, Value out, Value i, Value av, Value bv, Value) {
+    cold_recover(vk, out, i, av, bv);
+  };
+  auto aw = [&](VecKit& vk, Value out, Value i, Value av, Value bv, Value) {
+    alias_body(vk, out, i, av, bv);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value as, Value bs, Value) {
+    scalar_body(vk, out, it, as, bs);
+  };
+  return build_block_ok_core(
+      target, mem, fma, /*arity=*/2, /*with_fb=*/false,
       cb_ret<Value, VecKit&, Value, Value, Value, Value>(fast_ok_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(cold_recover),
-      cb_void<VecKit&, Value, Value, Value, Value>(alias_body),
-      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(cw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(aw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
+}
+
+template <typename Fn>
+Value emit_masked_stage(Builder& b, Value mask, Value prev, bool blend,
+                        Fn&& fn) {
+  const Block run_b = b.block();
+  const Block after_b = b.block({Type::F64V});
+  b.br_cond(b.any(mask), run_b, {}, after_b, {prev});
+  b.set_block(run_b);
+  const Value v = fn();
+  b.br(after_b, {blend ? b.vselect(mask, v, prev) : v});
+  b.set_block(after_b);
+  return b.param(after_b, 0);
+}
+
+template <typename NearFn, typename FarFn>
+Value emit_two_way_vec(Builder& b, Value mask, NearFn&& near_fn,
+                       FarFn&& far_fn) {
+  const Block near_b = b.block(), not_all_near = b.block(), far_b = b.block(),
+              mix_b = b.block(), done_b = b.block({Type::F64V});
+  b.br_cond(b.all(mask), near_b, {}, not_all_near, {});
+  b.set_block(near_b);
+  b.br(done_b, {near_fn()});
+  b.set_block(not_all_near);
+  b.br_cond(b.any(mask), mix_b, {}, far_b, {});
+  b.set_block(far_b);
+  b.br(done_b, {far_fn()});
+  b.set_block(mix_b);
+  const Value yn = near_fn(), yf = far_fn();
+  b.br(done_b, {b.vselect(mask, yn, yf)});
+  b.set_block(done_b);
+  return b.param(done_b, 0);
+}
+
+// Shared builder for unary `ok_acc` kernels with optional safe value and
+// optional caller-supplied scalar fallback pointer (with_fb=true).
+STANLI_T1_NOINLINE bool build_block_unary_ok_simple(
+    const Target& target, mj::OwnedExecMem& mem, bool fma, bool with_fb,
+    double safe_val, CbRet<Value, Builder&, Value, bool> ok_fn,
+    CbRet<Value, VecKit&, Value> fast_vec_fn, const void* cold_fn) {
+  auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
+    auto& b = vk.b;
+    const Value ok = ok_fn(b, xv, /*is_vec=*/true);
+    const Value xs = b.vselect(ok, xv, vk.vf(safe_val));
+    b.store_idx(fast_vec_fn(vk, xs), out, i, 3, kOutTag);
+    return ok;
+  };
+  auto cold_emit = [=](VecKit& vk, Value out, Value i, Value xv, Value ok,
+                       Value fb) {
+    if (with_fb)
+      emit_cold_lanes_cb(vk, out, i, xv, ok, fb, cold_fn);
+    else
+      emit_cold_lanes_libm(vk, out, i, xv, ok, cold_fn);
+  };
+  auto fw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+    return fast_v(vk, out, i, xv);
+  };
+  auto cw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value fb) {
+    cold_emit(vk, out, i, xv, ok_fn(vk.b, xv, /*is_vec=*/true), fb);
+  };
+  auto aw = [&](VecKit& vk, Value out, Value i, Value xv, Value, Value fb) {
+    cold_emit(vk, out, i, xv, fast_v(vk, out, i, xv), fb);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value, Value fb) {
+    auto s_ok = [=](Builder& b, Value x) {
+      return ok_fn(b, x, /*is_vec=*/false);
+    };
+    auto s_fast = [=](VecKit& v, Value x) {
+      return v.b.extract(fast_vec_fn(v, v.b.splat(x)), 0);
+    };
+    if (with_fb)
+      emit_scalar_tail_cb(vk, out, it, xs, fb, s_ok, s_fast, cold_fn);
+    else
+      emit_scalar_tail_libm(vk, out, it, xs, s_ok, s_fast, cold_fn);
+  };
+  return build_block_ok_core(
+      target, mem, fma, /*arity=*/1, with_fb,
+      cb_ret<Value, VecKit&, Value, Value, Value, Value>(fw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(cw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(aw),
+      cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
+}
+
+template <typename OkFn, typename FastVecFn>
+bool build_block_unary_simple(const Target& target, mj::OwnedExecMem& mem,
+                              bool fma, OkFn ok_fn, FastVecFn fast_vec_fn,
+                              const void* cold_fn, double safe_val = 0.0,
+                              bool with_fb = false) {
+  return build_block_unary_ok_simple(
+      target, mem, fma, with_fb, safe_val,
+      cb_ret<Value, Builder&, Value, bool>(ok_fn),
+      cb_ret<Value, VecKit&, Value>(fast_vec_fn), cold_fn);
 }
 
 bool build_block_exp(const Target& target, mj::OwnedExecMem& mem) {
-  auto ok_v = [](VecKit& vk, Value xv) {
-    return vk.b.cmp(Cond::Le, vk.b.abs(xv), vk.vf(bm::kExpNormalMaxAbs));
-  };
-  auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
-    auto& b = vk.b;
-    const Value ok = ok_v(vk, xv);
-    const Value xs = b.vselect(ok, xv, vk.vf(0.0));
-    b.store_idx(vk.exp_normal_v(xs), out, i, 3, kOutTag);
-    return ok;
-  };
-  auto recover_v = [=](VecKit& vk, Value out, Value i, Value xv) {
-    emit_cold_lanes_libm(vk, out, i, xv, ok_v(vk, xv),
-                         reinterpret_cast<const void*>(&cold_exp));
-  };
-  return build_block_unary_ok(
-      target, mem, /*fma=*/bm::kBlockMathUseFma, fast_v, recover_v,
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, fast_v(vk, out, i, xv),
-                             reinterpret_cast<const void*>(&cold_exp));
+  return build_block_unary_simple(
+      target, mem, /*fma=*/bm::kBlockMathUseFma,
+      [](Builder& b, Value x, bool is_vec) {
+        return b.cmp(Cond::Le, b.abs(x),
+                     is_vec ? b.splat(b.cf64(bm::kExpNormalMaxAbs))
+                            : b.cf64(bm::kExpNormalMaxAbs));
       },
-      [](VecKit& vk, Value out, Value it, Value xs) {
-        emit_scalar_tail_libm(
-            vk, out, it, xs,
-            [](Builder& b, Value x) {
-              return b.cmp(Cond::Le, b.abs(x), b.cf64(bm::kExpNormalMaxAbs));
-            },
-            [](VecKit& v, Value x) {
-              return v.b.extract(v.exp_normal_v(v.b.splat(x)), 0);
-            },
-            reinterpret_cast<const void*>(&cold_exp));
-      });
+      [](VecKit& vk, Value xs) { return vk.exp_normal_v(xs); },
+      reinterpret_cast<const void*>(&cold_exp));
 }
 
 bool build_block_log(const Target& target, mj::OwnedExecMem& mem) {
-  auto ok_v = [](VecKit& vk, Value xv) {
-    auto& b = vk.b;
-    return b.band(b.cmp(Cond::Ge, xv, vk.vf(bm::kMinNorm)),
-                  b.cmp(Cond::Le, xv, vk.vf(bm::kMaxNorm)));
-  };
-  auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
-    auto& b = vk.b;
-    const Value ok = ok_v(vk, xv);
-    const Value xs = b.vselect(ok, xv, vk.vf(1.0));
-    b.store_idx(vk.log_normal_v(xs), out, i, 3, kOutTag);
-    return ok;
-  };
-  return build_block_unary_ok(
-      target, mem, /*fma=*/false, fast_v,
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, ok_v(vk, xv),
-                             reinterpret_cast<const void*>(&cold_log));
+  return build_block_unary_simple(
+      target, mem, /*fma=*/false,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value lo =
+            is_vec ? b.splat(b.cf64(bm::kMinNorm)) : b.cf64(bm::kMinNorm);
+        const Value hi =
+            is_vec ? b.splat(b.cf64(bm::kMaxNorm)) : b.cf64(bm::kMaxNorm);
+        return b.band(b.cmp(Cond::Ge, x, lo), b.cmp(Cond::Le, x, hi));
       },
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, fast_v(vk, out, i, xv),
-                             reinterpret_cast<const void*>(&cold_log));
-      },
-      [](VecKit& vk, Value out, Value it, Value xs) {
-        emit_scalar_tail_libm(
-            vk, out, it, xs,
-            [](Builder& b, Value x) {
-              return b.band(b.cmp(Cond::Ge, x, b.cf64(bm::kMinNorm)),
-                            b.cmp(Cond::Le, x, b.cf64(bm::kMaxNorm)));
-            },
-            [](VecKit& v, Value x) {
-              return v.b.extract(v.log_normal_v(v.b.splat(x)), 0);
-            },
-            reinterpret_cast<const void*>(&cold_log));
-      });
+      [](VecKit& vk, Value xs) { return vk.log_normal_v(xs); },
+      reinterpret_cast<const void*>(&cold_log), /*safe_val=*/1.0);
 }
 
 bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
@@ -1109,73 +1049,29 @@ bool build_block_log1p_unchecked(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 bool build_block_inv_logit(const Target& target, mj::OwnedExecMem& mem) {
-  auto ok_v = [](VecKit& vk, Value xv) {
-    return vk.b.cmp(Cond::Le, vk.b.abs(xv), vk.vf(bm::kExpNormalMaxAbs));
-  };
-  auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
-    const Value ok = ok_v(vk, xv);
-    vk.b.store_idx(vk.inv_logit_lane_v(xv), out, i, 3, kOutTag);
-    return ok;
-  };
-  return build_block_unary_fb_ok(
-      target, mem, /*fma=*/true, fast_v,
-      [=](VecKit& vk, Value out, Value i, Value xv, Value fb) {
-        emit_cold_lanes_cb(
-            vk, out, i, xv, ok_v(vk, xv), fb,
-            reinterpret_cast<const void*>(&cold_inv_logit_fallback));
+  return build_block_unary_simple(
+      target, mem, /*fma=*/true,
+      [](Builder& b, Value x, bool is_vec) {
+        return b.cmp(Cond::Le, b.abs(x),
+                     is_vec ? b.splat(b.cf64(bm::kExpNormalMaxAbs))
+                            : b.cf64(bm::kExpNormalMaxAbs));
       },
-      [=](VecKit& vk, Value out, Value i, Value xv, Value fb) {
-        emit_cold_lanes_cb(
-            vk, out, i, xv, fast_v(vk, out, i, xv), fb,
-            reinterpret_cast<const void*>(&cold_inv_logit_fallback));
-      },
-      [](VecKit& vk, Value out, Value it, Value xs, Value fb) {
-        emit_scalar_tail_cb(
-            vk, out, it, xs, fb,
-            [](Builder& b, Value x) {
-              return b.cmp(Cond::Le, b.abs(x), b.cf64(bm::kExpNormalMaxAbs));
-            },
-            [](VecKit& v, Value x) {
-              return v.b.extract(v.inv_logit_lane_v(v.b.splat(x)), 0);
-            },
-            reinterpret_cast<const void*>(&cold_inv_logit_fallback));
-      });
+      [](VecKit& vk, Value xs) { return vk.inv_logit_lane_v(xs); },
+      reinterpret_cast<const void*>(&cold_inv_logit_fallback),
+      /*safe_val=*/0.0, /*with_fb=*/true);
 }
 
 bool build_block_log1p_exp(const Target& target, mj::OwnedExecMem& mem) {
-  auto ok_v = [](VecKit& vk, Value xv) {
-    return vk.b.cmp(Cond::Le, vk.b.abs(xv), vk.vf(bm::kExpNormalMaxAbs));
-  };
-  auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
-    auto& b = vk.b;
-    const Value ok = ok_v(vk, xv);
-    const Value xs = b.vselect(ok, xv, vk.vf(0.0));
-    b.store_idx(vk.log1p_exp_lane_v(xs), out, i, 3, kOutTag);
-    return ok;
-  };
-  return build_block_unary_fb_ok(
-      target, mem, /*fma=*/true, fast_v,
-      [=](VecKit& vk, Value out, Value i, Value xv, Value fb) {
-        emit_cold_lanes_cb(
-            vk, out, i, xv, ok_v(vk, xv), fb,
-            reinterpret_cast<const void*>(&cold_log1p_exp_fallback));
+  return build_block_unary_simple(
+      target, mem, /*fma=*/true,
+      [](Builder& b, Value x, bool is_vec) {
+        return b.cmp(Cond::Le, b.abs(x),
+                     is_vec ? b.splat(b.cf64(bm::kExpNormalMaxAbs))
+                            : b.cf64(bm::kExpNormalMaxAbs));
       },
-      [=](VecKit& vk, Value out, Value i, Value xv, Value fb) {
-        emit_cold_lanes_cb(
-            vk, out, i, xv, fast_v(vk, out, i, xv), fb,
-            reinterpret_cast<const void*>(&cold_log1p_exp_fallback));
-      },
-      [](VecKit& vk, Value out, Value it, Value xs, Value fb) {
-        emit_scalar_tail_cb(
-            vk, out, it, xs, fb,
-            [](Builder& b, Value x) {
-              return b.cmp(Cond::Le, b.abs(x), b.cf64(bm::kExpNormalMaxAbs));
-            },
-            [](VecKit& v, Value x) {
-              return v.b.extract(v.log1p_exp_lane_v(v.b.splat(x)), 0);
-            },
-            reinterpret_cast<const void*>(&cold_log1p_exp_fallback));
-      });
+      [](VecKit& vk, Value xs) { return vk.log1p_exp_lane_v(xs); },
+      reinterpret_cast<const void*>(&cold_log1p_exp_fallback),
+      /*safe_val=*/0.0, /*with_fb=*/true);
 }
 
 bool build_block_erfc(const Target& target, mj::OwnedExecMem& mem) {
@@ -1187,32 +1083,10 @@ bool build_block_erfc(const Target& target, mj::OwnedExecMem& mem) {
         auto& b = vk.b;
         const Value is_near =
             b.cmp(Cond::Lt, b.abs(xv), vk.vf(bm::kErfcNearMax));
-        const Block near_b = b.block();
-        const Block not_all_near = b.block();
-        const Block far_b = b.block();
-        const Block mix_b = b.block();
-        const Block cont = b.block();
-
-        b.br_cond(b.all(is_near), near_b, {}, not_all_near, {});
-
-        b.set_block(near_b);
-        b.store_idx(vk.erfc_near_v(xv), out, i, 3, kOutTag);
-        b.br(cont);
-
-        b.set_block(not_all_near);
-        b.br_cond(b.any(is_near), mix_b, {}, far_b, {});
-
-        b.set_block(far_b);
-        b.store_idx(vk.erfc_far_v(xv), out, i, 3, kOutTag);
-        b.br(cont);
-
-        b.set_block(mix_b);
-        const Value yn = vk.erfc_near_v(xv);
-        const Value yf = vk.erfc_far_v(xv);
-        b.store_idx(b.vselect(is_near, yn, yf), out, i, 3, kOutTag);
-        b.br(cont);
-
-        b.set_block(cont);
+        b.store_idx(emit_two_way_vec(
+                        b, is_near, [&] { return vk.erfc_near_v(xv); },
+                        [&] { return vk.erfc_far_v(xv); }),
+                    out, i, 3, kOutTag);
       },
       [](VecKit& vk, Value out, Value it, Value xs) {
         auto& b = vk.b;
@@ -1319,26 +1193,16 @@ bool build_block_lgamma(const Target& target, mj::OwnedExecMem& mem) {
                                 b.cmp(Cond::Lt, xv, vk.vf(8.0)));
     const Value is_big = b.band(b.cmp(Cond::Ge, xv, vk.vf(8.0)),
                                 b.cmp(Cond::Lt, xv, vk.vf(bm::kLgammaLaneMax)));
-    const Block do_small = b.block(), after_small = b.block({Type::F64V});
-    const Block do_mid = b.block(), after_mid = b.block({Type::F64V});
-    const Block do_big = b.block(), after_big = b.block({Type::F64V});
-    b.br_cond(b.any(is_small), do_small, {}, after_small, {vk.vf(0.0)});
-    b.set_block(do_small);
-    b.br(after_small, {vk.lgamma_small_v(b.vselect(is_small, xv, vk.vf(1.5)))});
-    b.set_block(after_small);
-    const Value y0 = b.param(after_small, 0);
-    b.br_cond(b.any(is_mid), do_mid, {}, after_mid, {y0});
-    b.set_block(do_mid);
-    const Value ym = vk.lgamma_mid_v(b.vselect(is_mid, xv, vk.vf(4.5)));
-    b.br(after_mid, {b.vselect(is_mid, ym, y0)});
-    b.set_block(after_mid);
-    const Value y1 = b.param(after_mid, 0);
-    b.br_cond(b.any(is_big), do_big, {}, after_big, {y1});
-    b.set_block(do_big);
-    const Value yb = vk.lgamma_big_v(b.vselect(is_big, xv, vk.vf(16.0)));
-    b.br(after_big, {b.vselect(is_big, yb, y1)});
-    b.set_block(after_big);
-    b.store_idx(b.param(after_big, 0), out, i, 3, kOutTag);
+    Value y = emit_masked_stage(b, is_small, vk.vf(0.0), /*blend=*/false, [&] {
+      return vk.lgamma_small_v(b.vselect(is_small, xv, vk.vf(1.5)));
+    });
+    y = emit_masked_stage(b, is_mid, y, /*blend=*/true, [&] {
+      return vk.lgamma_mid_v(b.vselect(is_mid, xv, vk.vf(4.5)));
+    });
+    y = emit_masked_stage(b, is_big, y, /*blend=*/true, [&] {
+      return vk.lgamma_big_v(b.vselect(is_big, xv, vk.vf(16.0)));
+    });
+    b.store_idx(y, out, i, 3, kOutTag);
   };
 
   const Block check_v = b.block();
@@ -1580,19 +1444,13 @@ STANLI_T1_NOINLINE void emit_scalar_tail_libm2_impl(
     VecKit& vk, Value out, Value it, Value as, Value bs,
     CbRet<Value, Builder&, Value, Value> ok_fn,
     CbRet<Value, VecKit&, Value, Value> fast_fn, const void* cold_fn) {
-  auto& b = vk.b;
-  const Value ok = ok_fn(b, as, bs);
-  const Block fast = b.block();
-  const Block cold = b.block();
-  const Block cont = b.block({Type::F64});
-  b.set_cold(cold);
-  b.br_cond(ok, fast, {}, cold, {});
-  b.set_block(fast);
-  b.br(cont, {fast_fn(vk, as, bs)});
-  b.set_block(cold);
-  b.br(cont, {b.call(cold_fn, kSigLibmBinary, {as, bs}, /*nomem=*/true)});
-  b.set_block(cont);
-  b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
+  emit_scalar_tail_core(
+      vk, out, it, ok_fn(vk.b, as, bs), /*mark_cold=*/true,
+      [&] { return fast_fn(vk, as, bs); },
+      [&](Block cont) {
+        vk.b.br(cont,
+                {vk.b.call(cold_fn, kSigLibmBinary, {as, bs}, /*nomem=*/true)});
+      });
 }
 
 template <typename OkFn, typename FastFn>
@@ -1624,45 +1482,7 @@ bool build_block_unary_total(const Target& target, mj::OwnedExecMem& mem,
       target, mem, fma, cb_ret<Value, VecKit&, Value>(fast_vec_fn));
 }
 
-STANLI_T1_NOINLINE bool build_block_unary_simple_impl(
-    const Target& target, mj::OwnedExecMem& mem, bool fma,
-    CbRet<Value, Builder&, Value, bool> ok_fn,
-    CbRet<Value, VecKit&, Value> fast_vec_fn, const void* cold_fn) {
-  auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
-    auto& b = vk.b;
-    const Value ok = ok_fn(b, xv, /*is_vec=*/true);
-    const Value xs = b.vselect(ok, xv, vk.vf(0.0));
-    b.store_idx(fast_vec_fn(vk, xs), out, i, 3, kOutTag);
-    return ok;
-  };
-  return build_block_unary_ok(
-      target, mem, fma, fast_v,
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, ok_fn(vk.b, xv, /*is_vec=*/true),
-                             cold_fn);
-      },
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, fast_v(vk, out, i, xv), cold_fn);
-      },
-      [=](VecKit& vk, Value out, Value it, Value xs) {
-        emit_scalar_tail_libm(
-            vk, out, it, xs,
-            [=](Builder& b, Value x) { return ok_fn(b, x, /*is_vec=*/false); },
-            [=](VecKit& v, Value x) {
-              return v.b.extract(fast_vec_fn(v, v.b.splat(x)), 0);
-            },
-            cold_fn);
-      });
-}
-
-template <typename OkFn, typename FastVecFn>
-bool build_block_unary_simple(const Target& target, mj::OwnedExecMem& mem,
-                              bool fma, OkFn ok_fn, FastVecFn fast_vec_fn,
-                              const void* cold_fn) {
-  return build_block_unary_simple_impl(
-      target, mem, fma, cb_ret<Value, Builder&, Value, bool>(ok_fn),
-      cb_ret<Value, VecKit&, Value>(fast_vec_fn), cold_fn);
-}
+// Shared 3-stage masked evaluation after all-fast-path checks.
 
 STANLI_T1_NOINLINE bool build_block_unary_hyp_impl(
     const Target& target, mj::OwnedExecMem& mem,
@@ -1681,10 +1501,6 @@ STANLI_T1_NOINLINE bool build_block_unary_hyp_impl(
         const Block not_all_mid = b.block();
         const Block all_tiny = b.block();
         const Block mix = b.block();
-        const Block do_mid = b.block();
-        const Block after_mid = b.block({Type::F64V});
-        const Block do_tiny = b.block();
-        const Block after_tiny = b.block({Type::F64V});
         const Block cont = b.block();
 
         b.br_cond(b.all(is_mid), all_mid, {}, not_all_mid, {});
@@ -1699,19 +1515,13 @@ STANLI_T1_NOINLINE bool build_block_unary_hyp_impl(
         b.br(cont);
 
         b.set_block(mix);
-        b.br_cond(b.any(is_mid), do_mid, {}, after_mid, {vk.vf(0.0)});
-        b.set_block(do_mid);
-        b.br(after_mid, {tab_fn(vk, b.vselect(ok, xv, vk.vf(0.0)))});
-
-        b.set_block(after_mid);
-        const Value y0 = b.param(after_mid, 0);
-        b.br_cond(b.any(is_tiny), do_tiny, {}, after_tiny, {y0});
-        b.set_block(do_tiny);
-        const Value xt = b.vselect(is_tiny, xv, vk.vf(0.0));
-        b.br(after_tiny, {b.vselect(is_tiny, tiny_fn(vk, xt), y0)});
-
-        b.set_block(after_tiny);
-        b.store_idx(b.param(after_tiny, 0), out, i, 3, kOutTag);
+        Value y = emit_masked_stage(
+            b, is_mid, vk.vf(0.0), /*blend=*/false,
+            [&] { return tab_fn(vk, b.vselect(ok, xv, vk.vf(0.0))); });
+        y = emit_masked_stage(b, is_tiny, y, /*blend=*/true, [&] {
+          return tiny_fn(vk, b.vselect(is_tiny, xv, vk.vf(0.0)));
+        });
+        b.store_idx(y, out, i, 3, kOutTag);
         emit_cold_lanes_libm(vk, out, i, xv, ok, cold_fn);
         b.br(cont);
 
@@ -1786,10 +1596,6 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
         const Block not_all_near = b.block();
         const Block all_mid = b.block();
         const Block mix = b.block();
-        const Block do_near = b.block();
-        const Block after_near = b.block({Type::F64V});
-        const Block do_mid = b.block();
-        const Block after_mid = b.block({Type::F64V});
         const Block cont = b.block();
 
         b.br_cond(b.all(is_near), all_near, {}, not_all_near, {});
@@ -1807,22 +1613,14 @@ bool build_block_erf(const Target& target, mj::OwnedExecMem& mem) {
         b.set_block(mix);
         const Value far_v =
             b.vselect(b.cmp(Cond::Eq, a, a), vk.copysign_v(one, xv), xv);
-        b.br_cond(b.any(is_near), do_near, {}, after_near, {far_v});
-        b.set_block(do_near);
-        const Value xn = b.vselect(is_near, xv, vk.vf(0.0));
-        b.br(after_near,
-             {b.vselect(is_near, bm::formulas::erf_near(o, xn), far_v)});
-
-        b.set_block(after_near);
-        const Value y0 = b.param(after_near, 0);
-        b.br_cond(b.any(is_mid), do_mid, {}, after_mid, {y0});
-        b.set_block(do_mid);
-        const Value am = b.vselect(is_mid, a, vk.vf(2.0));
-        const Value ym = vk.copysign_v(b.sub(one, vk.erfc_far_v(am)), xv);
-        b.br(after_mid, {b.vselect(is_mid, ym, y0)});
-
-        b.set_block(after_mid);
-        b.store_idx(b.param(after_mid, 0), out, i, 3, kOutTag);
+        Value y = emit_masked_stage(b, is_near, far_v, /*blend=*/true, [&] {
+          return bm::formulas::erf_near(o, b.vselect(is_near, xv, vk.vf(0.0)));
+        });
+        y = emit_masked_stage(b, is_mid, y, /*blend=*/true, [&] {
+          return vk.copysign_v(
+              b.sub(one, vk.erfc_far_v(b.vselect(is_mid, a, vk.vf(2.0)))), xv);
+        });
+        b.store_idx(y, out, i, 3, kOutTag);
         b.br(cont);
 
         b.set_block(cont);
@@ -1873,25 +1671,13 @@ bool build_block_digamma(const Target& target, mj::OwnedExecMem& mem) {
     const Value is_small = b.band(pos_fin, b.cmp(Cond::Lt, xv, vk.vf(2.0)));
     const Value is_big = b.band(pos_fin, b.cmp(Cond::Ge, xv, vk.vf(2.0)));
 
-    const Block do_small = b.block();
-    const Block after_small = b.block({Type::F64V});
-    const Block do_big = b.block();
-    const Block after_big = b.block({Type::F64V});
-
-    b.br_cond(b.any(is_small), do_small, {}, after_small, {vk.vf(0.0)});
-    b.set_block(do_small);
-    b.br(after_small,
-         {vk.digamma_small_v(b.vselect(is_small, xv, vk.vf(1.5)))});
-
-    b.set_block(after_small);
-    const Value y0 = b.param(after_small, 0);
-    b.br_cond(b.any(is_big), do_big, {}, after_big, {y0});
-    b.set_block(do_big);
-    const Value yb = vk.digamma_big_v(b.vselect(is_big, xv, vk.vf(4.0)));
-    b.br(after_big, {b.vselect(is_big, yb, y0)});
-
-    b.set_block(after_big);
-    b.store_idx(b.param(after_big, 0), out, i, 3, kOutTag);
+    Value y = emit_masked_stage(b, is_small, vk.vf(0.0), /*blend=*/false, [&] {
+      return vk.digamma_small_v(b.vselect(is_small, xv, vk.vf(1.5)));
+    });
+    y = emit_masked_stage(b, is_big, y, /*blend=*/true, [&] {
+      return vk.digamma_big_v(b.vselect(is_big, xv, vk.vf(4.0)));
+    });
+    b.store_idx(y, out, i, 3, kOutTag);
     return pos_fin;
   };
   return build_block_unary_ok(
@@ -1958,35 +1744,21 @@ bool build_block_lbeta(const Target& target, mj::OwnedExecMem& mem) {
     const Value is_mixed =
         b.band(ok, b.band(b.cmp(Cond::Lt, x, ten), b.cmp(Cond::Ge, y, ten)));
 
-    const Block do_bb = b.block(), after_bb = b.block({Type::F64V});
-    const Block do_sy = b.block(), after_sy = b.block({Type::F64V});
-    const Block do_mx = b.block(), after_mx = b.block({Type::F64V});
-
-    b.br_cond(b.any(is_both_big), do_bb, {}, after_bb, {vk.vf(0.0)});
-    b.set_block(do_bb);
-    b.br(after_bb,
-         {bm::formulas::lbeta_both_big(o, b.vselect(is_both_big, x, ten),
-                                       b.vselect(is_both_big, y, ten))});
-
-    b.set_block(after_bb);
-    const Value y0 = b.param(after_bb, 0);
-    b.br_cond(b.any(is_small_y), do_sy, {}, after_sy, {y0});
-    b.set_block(do_sy);
-    const Value rsy =
-        bm::formulas::lbeta_small_y(o, b.vselect(is_small_y, x, vk.vf(2.0)),
-                                    b.vselect(is_small_y, y, vk.vf(3.0)));
-    b.br(after_sy, {b.vselect(is_small_y, rsy, y0)});
-
-    b.set_block(after_sy);
-    const Value y1 = b.param(after_sy, 0);
-    b.br_cond(b.any(is_mixed), do_mx, {}, after_mx, {y1});
-    b.set_block(do_mx);
-    const Value rmx = bm::formulas::lbeta_mixed(
-        o, b.vselect(is_mixed, x, vk.vf(2.0)), b.vselect(is_mixed, y, ten));
-    b.br(after_mx, {b.vselect(is_mixed, rmx, y1)});
-
-    b.set_block(after_mx);
-    b.store_idx(b.param(after_mx, 0), out, i, 3, kOutTag);
+    Value ry =
+        emit_masked_stage(b, is_both_big, vk.vf(0.0), /*blend=*/false, [&] {
+          return bm::formulas::lbeta_both_big(o, b.vselect(is_both_big, x, ten),
+                                              b.vselect(is_both_big, y, ten));
+        });
+    ry = emit_masked_stage(b, is_small_y, ry, /*blend=*/true, [&] {
+      return bm::formulas::lbeta_small_y(o,
+                                         b.vselect(is_small_y, x, vk.vf(2.0)),
+                                         b.vselect(is_small_y, y, vk.vf(3.0)));
+    });
+    ry = emit_masked_stage(b, is_mixed, ry, /*blend=*/true, [&] {
+      return bm::formulas::lbeta_mixed(o, b.vselect(is_mixed, x, vk.vf(2.0)),
+                                       b.vselect(is_mixed, y, ten));
+    });
+    b.store_idx(ry, out, i, 3, kOutTag);
     return ok;
   };
   return build_block_binary_ok(
@@ -2148,45 +1920,22 @@ bool build_block_pow(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 bool build_block_logit(const Target& target, mj::OwnedExecMem& mem) {
-  auto ok_v = [](VecKit& vk, Value xv) {
-    auto& b = vk.b;
-    const Value q = b.div(xv, b.sub(vk.vf(1.0), xv));
-    return b.band(b.cmp(Cond::Ge, q, vk.vf(bm::kMinNorm)),
-                  b.cmp(Cond::Le, q, vk.vf(bm::kMaxNorm)));
-  };
-  auto fast_v = [](VecKit& vk, Value out, Value i, Value xv) {
-    auto& b = vk.b;
-    const Value q = b.div(xv, b.sub(vk.vf(1.0), xv));
-    const Value ok = b.band(b.cmp(Cond::Ge, q, vk.vf(bm::kMinNorm)),
-                            b.cmp(Cond::Le, q, vk.vf(bm::kMaxNorm)));
-    b.store_idx(vk.log_normal_v(b.vselect(ok, q, vk.vf(1.0))), out, i, 3,
-                kOutTag);
-    return ok;
-  };
-  return build_block_unary_ok(
-      target, mem, /*fma=*/false, fast_v,
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, ok_v(vk, xv),
-                             reinterpret_cast<const void*>(&cold_logit));
+  return build_block_unary_simple(
+      target, mem, /*fma=*/false,
+      [](Builder& b, Value x, bool is_vec) {
+        const Value one = is_vec ? b.splat(b.cf64(1.0)) : b.cf64(1.0);
+        const Value lo =
+            is_vec ? b.splat(b.cf64(bm::kMinNorm)) : b.cf64(bm::kMinNorm);
+        const Value hi =
+            is_vec ? b.splat(b.cf64(bm::kMaxNorm)) : b.cf64(bm::kMaxNorm);
+        const Value q = b.div(x, b.sub(one, x));
+        return b.band(b.cmp(Cond::Ge, q, lo), b.cmp(Cond::Le, q, hi));
       },
-      [=](VecKit& vk, Value out, Value i, Value xv) {
-        emit_cold_lanes_libm(vk, out, i, xv, fast_v(vk, out, i, xv),
-                             reinterpret_cast<const void*>(&cold_logit));
+      [](VecKit& vk, Value xs) {
+        auto& b = vk.b;
+        return vk.log_normal_v(b.div(xs, b.sub(vk.vf(1.0), xs)));
       },
-      [](VecKit& vk, Value out, Value it, Value xs) {
-        emit_scalar_tail_libm(
-            vk, out, it, xs,
-            [](Builder& b, Value x) {
-              const Value q = b.div(x, b.sub(b.cf64(1.0), x));
-              return b.band(b.cmp(Cond::Ge, q, b.cf64(bm::kMinNorm)),
-                            b.cmp(Cond::Le, q, b.cf64(bm::kMaxNorm)));
-            },
-            [](VecKit& v, Value x) {
-              const Value q = v.b.div(x, v.b.sub(v.b.cf64(1.0), x));
-              return v.b.extract(v.log_normal_v(v.b.splat(q)), 0);
-            },
-            reinterpret_cast<const void*>(&cold_logit));
-      });
+      reinterpret_cast<const void*>(&cold_logit), /*safe_val=*/0.5);
 }
 
 bool build_block_phi(const Target& target, mj::OwnedExecMem& mem) {
@@ -2197,24 +1946,10 @@ bool build_block_phi(const Target& target, mj::OwnedExecMem& mem) {
         const Value arg = b.mul(vk.vf(-bm::kPhiInvSqrtTwo), xv);
         const Value is_near =
             b.cmp(Cond::Lt, b.abs(arg), vk.vf(bm::kErfcNearMax));
-        const Block near_b = b.block();
-        const Block not_all_near = b.block();
-        const Block far_b = b.block();
-        const Block mix_b = b.block();
-        const Block store_b = b.block({Type::F64V});
-
-        b.br_cond(b.all(is_near), near_b, {}, not_all_near, {});
-        b.set_block(near_b);
-        b.br(store_b, {vk.erfc_near_v(arg)});
-        b.set_block(not_all_near);
-        b.br_cond(b.any(is_near), mix_b, {}, far_b, {});
-        b.set_block(far_b);
-        b.br(store_b, {vk.erfc_far_v(arg)});
-        b.set_block(mix_b);
-        b.br(store_b,
-             {b.vselect(is_near, vk.erfc_near_v(arg), vk.erfc_far_v(arg))});
-        b.set_block(store_b);
-        const Value y0 = b.mul(vk.vf(0.5), b.param(store_b, 0));
+        const Value y0 = b.mul(
+            vk.vf(0.5), emit_two_way_vec(
+                            b, is_near, [&] { return vk.erfc_near_v(arg); },
+                            [&] { return vk.erfc_far_v(arg); }));
         const Value y = b.vselect(
             b.cmp(Cond::Lt, xv, vk.vf(bm::kPhiUnderflowX)), vk.vf(0.0),
             b.vselect(b.cmp(Cond::Gt, xv, vk.vf(bm::kPhiOverflowX)), vk.vf(1.0),
