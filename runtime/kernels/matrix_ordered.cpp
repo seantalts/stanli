@@ -1,6 +1,8 @@
 // ordered_logistic and ordered_probit with one cutpoint vector, and
 // categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <cmath>
 #include <stanli/block_math.hpp>
 #include <stanli/math_checks.hpp>
@@ -761,7 +763,8 @@ struct ClglmRows {
       for (int64_t i = 0; i < rows; ++i) l[i] = x(i, 0) * b;
     }
   } else {
-    lin.noalias() = x * beta;
+    eigen_dgemm_into(lin.data(), rows, classes, cols, x.data(), rows, false,
+                     beta.data(), cols, false, 1.0, 0.0);
   }
   lin.rowwise() += alpha.transpose();
   bool finite = true;
@@ -1673,7 +1676,9 @@ void clglm_rows_compensated(KernelCtx& ctx, TailSink& s, const int* y_data,
       }
       if (active_mask & 4u) {
         Eigen::Map<Eigen::MatrixXd> beta_derivative(s.buf[2], cols, classes);
-        beta_derivative.noalias() = x_val.transpose() * neg_softmax;
+        eigen_dgemm_into(beta_derivative.data(), cols, classes, rows,
+                         x_val.data(), rows, true, neg_softmax.data(), rows,
+                         false, 1.0, 0.0);
         if (scalar_y) {
           const int c0 = y_data[0] - 1;
           for (int64_t i = 0; i < rows; ++i)
@@ -2483,7 +2488,8 @@ void olglm_fwd(KernelCtx& ctx) {
   double* loc = scratch.alloc<double>(static_cast<size_t>(rows));
   const CMapM X(ctx.in[0].data, rows, cols);
   const CMapV beta(ctx.in[1].data, cols);
-  Eigen::Map<VecD>(loc, rows).noalias() = X * beta;
+  eigen_dgemm_into(loc, rows, 1, cols, X.data(), rows, false, beta.data(), cols,
+                   false, 1.0, 0.0);
   double loc_sum = 0.0;
   for (int64_t i = 0; i < rows; ++i) loc_sum += loc[i];
   if (!std::isfinite(loc_sum)) {
@@ -2501,8 +2507,8 @@ void olglm_fwd(KernelCtx& ctx) {
                                             dloc, d_cuts, scratch.arena());
   if (need_grad) {
     if (want_dbeta)
-      Eigen::Map<VecD>(d_beta, cols).noalias() =
-          X.transpose() * CMapV(dloc, rows);
+      eigen_dgemm_into(d_beta, cols, 1, rows, X.data(), rows, true, dloc, rows,
+                       false, 1.0, 0.0);
     ctx.scratch[conn_off] =
         (want_dloc || want_dcuts) ? kOlglmLocationScratch : 0.0;
   }
@@ -2522,10 +2528,14 @@ void olglm_bwd(KernelCtx& ctx) {
   const double w = ctx.out_adj;
   const double* s = ctx.scratch;
   if (ctx.in_adj[0].data) {
-    const CMapV dloc(s, rows);
-    const CMapV beta(ctx.in[1].data, cols);
-    MapM(ctx.in_adj[0].data, rows, cols) +=
-        w * (dloc * beta.transpose()).eval();
+    const double* dloc = s;
+    const double* beta = ctx.in[1].data;
+    double* dX = ctx.in_adj[0].data;
+    for (int64_t j = 0; j < cols; ++j) {
+      const double bj = beta[j];
+      double* col = dX + j * rows;
+      for (int64_t i = 0; i < rows; ++i) col[i] += w * (dloc[i] * bj);
+    }
   }
   s += ctx.in[0].len;
   for (int k = 1; k < 3; ++k) {

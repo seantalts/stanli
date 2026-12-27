@@ -433,7 +433,13 @@ DenseRepair repair_dense(const MatrixXd& q, double floor, Repair mode) {
     }
   }
   const Eigen::Index d = eig.eigenvectors().rows();
-  const MatrixXd tmp = eig.eigenvectors() * w2.asDiagonal();
+  MatrixXd tmp(d, d);
+  for (Eigen::Index j = 0; j < d; ++j) {
+    const double s = w2[j];
+    double* dst = tmp.data() + j * d;
+    const double* src = eig.eigenvectors().data() + j * d;
+    for (Eigen::Index i = 0; i < d; ++i) dst[i] = src[i] * s;
+  }
   MatrixXd r(d, d);
   stanli::eigen_dgemm_into(r.data(), d, d, d, tmp.data(), d, false,
                            eig.eigenvectors().data(), d, true, 1.0, 0.0);

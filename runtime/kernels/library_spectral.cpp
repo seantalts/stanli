@@ -42,7 +42,12 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
   const libdbl::CMat eigenvals_adj = libdbl::seed_mat(ctx, p * p, p, 1);
   Eigen::Map<MatD> tmp(arena->alloc<double>(p2), p, p);
   Eigen::Map<MatD> value_adj(arena->alloc<double>(p2), p, p);
-  tmp.noalias() = eigenvecs * eigenvals_adj.col(0).asDiagonal();
+  for (int64_t j = 0; j < p; ++j) {
+    const double s = eigenvals_adj(j, 0);
+    double* dst = tmp.data() + j * p;
+    const double* src = eigenvecs.data() + j * p;
+    for (int64_t i = 0; i < p; ++i) dst[i] = src[i] * s;
+  }
   eigen_dgemm_into(value_adj.data(), p, p, p, tmp.data(), p, false,
                    eigenvecs.data(), p, true, 1.0, 0.0);
   Eigen::Map<MatD> f(arena->alloc<double>(p2), p, p);
@@ -137,16 +142,25 @@ void svd_bwd(KernelCtx& ctx) {
                    true, 1.0, 0.0);
   Eigen::Map<Eigen::VectorXd> d_inv_vec(arena->alloc<double>(ksz), k);
   d_inv_vec = d.col(0).cwiseInverse();
-  const auto d_inv = d_inv_vec.asDiagonal();
   eigen_dgemm_into(tmp_mk.data(), m, k, m, Im_UUt.data(), m, false,
                    U_adj.data(), m, false, 1.0, 0.0);
   Eigen::Map<MatD> tmp_mk2(arena->alloc<double>(mksz), m, k);
-  tmp_mk2.noalias() = tmp_mk * d_inv;
+  for (int64_t j = 0; j < k; ++j) {
+    const double s = d_inv_vec(j);
+    double* dst = tmp_mk2.data() + j * m;
+    const double* src = tmp_mk.data() + j * m;
+    for (int64_t i = 0; i < m; ++i) dst[i] = src[i] * s;
+  }
   Eigen::Map<MatD> u_adj_2(arena->alloc<double>(mnsz), m, n);
   eigen_dgemm_into(u_adj_2.data(), m, n, k, tmp_mk2.data(), m, false, V.data(),
                    n, true, 1.0, 0.0);
   for (size_t i = 0; i < mnsz; ++i) u_adj.data()[i] += u_adj_2.data()[i];
-  tmp_mk.noalias() = U * d_adj.col(0).asDiagonal();
+  for (int64_t j = 0; j < k; ++j) {
+    const double s = d_adj(j, 0);
+    double* dst = tmp_mk.data() + j * m;
+    const double* src = U.data() + j * m;
+    for (int64_t i = 0; i < m; ++i) dst[i] = src[i] * s;
+  }
   Eigen::Map<MatD> s_adj(arena->alloc<double>(mnsz), m, n);
   eigen_dgemm_into(s_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
                    true, 1.0, 0.0);
@@ -167,7 +181,12 @@ void svd_bwd(KernelCtx& ctx) {
   eigen_dgemm_into(v_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
                    true, 1.0, 0.0);
   Eigen::Map<MatD> tmp_mn(arena->alloc<double>(mnsz), m, n);
-  tmp_mk.noalias() = U * d_inv;
+  for (int64_t j = 0; j < k; ++j) {
+    const double s = d_inv_vec(j);
+    double* dst = tmp_mk.data() + j * m;
+    const double* src = U.data() + j * m;
+    for (int64_t i = 0; i < m; ++i) dst[i] = src[i] * s;
+  }
   eigen_dgemm_into(tmp_mn.data(), m, n, k, tmp_mk.data(), m, false,
                    V_adj.data(), n, true, 1.0, 0.0);
   Eigen::Map<MatD> v_adj_2(arena->alloc<double>(mnsz), m, n);
