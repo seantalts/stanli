@@ -450,7 +450,7 @@ void Builder::print(const std::string& msg, const std::vector<ValueId>& args) {
 
 std::vector<ValueId> Builder::for_loop(ValueId lo, ValueId hi,
                                        const std::vector<ValueId>& init,
-                                       const ForBody& body) {
+                                       ForBody body) {
   const RegionId parent = region_;
   const RegionId rb{(uint32_t)m_.regions.size()};
   m_.regions.emplace_back();
@@ -475,8 +475,7 @@ std::vector<ValueId> Builder::for_loop(ValueId lo, ValueId hi,
 }
 
 std::vector<ValueId> Builder::while_loop(const std::vector<ValueId>& init,
-                                         const WhileBefore& before,
-                                         const WhileAfter& after) {
+                                         WhileBefore before, WhileAfter after) {
   const RegionId parent = region_;
   const RegionId rb{(uint32_t)m_.regions.size()};
   const RegionId ra{rb.v + 1};
@@ -505,8 +504,8 @@ std::vector<ValueId> Builder::while_loop(const std::vector<ValueId>& init,
   return outs;
 }
 
-std::vector<ValueId> Builder::if_else(ValueId c, const Branch& then_branch,
-                                      const Branch& else_branch) {
+std::vector<ValueId> Builder::if_else(ValueId c, Branch then_branch,
+                                      Branch else_branch) {
   const RegionId parent = region_;
   const RegionId rt{(uint32_t)m_.regions.size()};
   const RegionId re{rt.v + 1};

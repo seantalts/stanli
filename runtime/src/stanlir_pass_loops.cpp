@@ -319,96 +319,95 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
   }
   std::unordered_set<uint32_t> seen;
   vector<ChainGroup> groups;
-  std::function<bool(const vector<ValueId>&)> match =
-      [&](const vector<ValueId>& vs) {
-        vector<OpId> ops;
-        for (ValueId v : vs) {
-          const OpId d = I.def(v);
-          if (!d.valid() || I.op_region[d.v] != body_r || I.n_uses(v) != 1)
-            return false;
-          const Op dop = m.op(d);
-          if (dop.n_out != 1 || dop.n_regions || !seen.insert(d.v).second)
-            return false;
-          ops.push_back(d);
-        }
-        const Op o0 = m.op(ops[0]);
-        switch (o0.kind) {
-          case OpKind::Extract:
-          case OpKind::Binary:
-          case OpKind::Unary:
-          case OpKind::Ternary:
-          case OpKind::Cmp:
-          case OpKind::Select:
-          case OpKind::Cast:
-          case OpKind::CallKernel:
-            break;
-          case OpKind::Const:
-          case OpKind::Arg:
-          case OpKind::Insert:
-          case OpKind::Gather:
-          case OpKind::ScatterAdd:
-          case OpKind::Broadcast:
-          case OpKind::Reshape:
-          case OpKind::Concat:
-          case OpKind::Reduce:
-          case OpKind::For:
-          case OpKind::While:
-          case OpKind::If:
-          case OpKind::Yield:
-          case OpKind::TargetAdd:
-          case OpKind::Reject:
-          case OpKind::FatalError:
-          case OpKind::Print:
-          case OpKind::Rng:
-          case OpKind::TapePushF64:
-          case OpKind::TapePopF64:
-          case OpKind::TapePushBit:
-          case OpKind::TapePopBit:
-          case OpKind::TapePushTrip:
-          case OpKind::TapePopTrip:
-          case OpKind::TapeReadF64:
-          case OpKind::TapeReadBit:
-          case OpKind::TapeReadTrip:
-          case OpKind::AdjAccum:
-          case OpKind::AdjZero:
-          case OpKind::AdjRead:
-          case OpKind::Copy:
-          case OpKind::CheckIndex:
-          case OpKind::DotRun:
-          case OpKind::CustomVjp:
-          case OpKind::Count_:
-            return false;
-        }
-        for (OpId oi : ops) {
-          const Op o = m.op(oi);
-          if (o.kind != o0.kind || o.sub != o0.sub || o.law != o0.law ||
-              o.flags != o0.flags || o.n_in != o0.n_in ||
-              !same_shape(m.type(m.out(o, 0)), m.type(m.out(o0, 0))))
-            return false;
-          if (o.kind == OpKind::CallKernel) {
-            const KernelSite& a = m.sites[o.aux];
-            const KernelSite& b = m.sites[o0.aux];
-            if (a.opcode != b.opcode || a.variant != b.variant ||
-                a.idata != b.idata || a.udata != b.udata ||
-                a.may_throw != b.may_throw || a.adjoint_mask != b.adjoint_mask)
-              return false;
-          } else if (o.aux != o0.aux) {
-            return false;
-          }
-        }
-        for (int k = 0; k < o0.n_in; ++k) {
-          vector<ValueId> us;
-          for (OpId oi : ops) us.push_back(m.in(m.op(oi), k));
-          if (std::all_of(us.begin(), us.end(),
-                          [&](ValueId u) { return u == us[0]; }))
-            continue;
-          if (o0.kind == OpKind::Extract && k >= 1) continue;
-          if (!match(us)) return false;
-        }
-        groups.push_back({std::move(ops)});
-        return true;
-      };
-  if (!match(roots)) return false;
+  auto match = [&](auto&& self, const vector<ValueId>& vs) -> bool {
+    vector<OpId> ops;
+    for (ValueId v : vs) {
+      const OpId d = I.def(v);
+      if (!d.valid() || I.op_region[d.v] != body_r || I.n_uses(v) != 1)
+        return false;
+      const Op dop = m.op(d);
+      if (dop.n_out != 1 || dop.n_regions || !seen.insert(d.v).second)
+        return false;
+      ops.push_back(d);
+    }
+    const Op o0 = m.op(ops[0]);
+    switch (o0.kind) {
+      case OpKind::Extract:
+      case OpKind::Binary:
+      case OpKind::Unary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+      case OpKind::CallKernel:
+        break;
+      case OpKind::Const:
+      case OpKind::Arg:
+      case OpKind::Insert:
+      case OpKind::Gather:
+      case OpKind::ScatterAdd:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+      case OpKind::Reduce:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::Copy:
+      case OpKind::CheckIndex:
+      case OpKind::DotRun:
+      case OpKind::CustomVjp:
+      case OpKind::Count_:
+        return false;
+    }
+    for (OpId oi : ops) {
+      const Op o = m.op(oi);
+      if (o.kind != o0.kind || o.sub != o0.sub || o.law != o0.law ||
+          o.flags != o0.flags || o.n_in != o0.n_in ||
+          !same_shape(m.type(m.out(o, 0)), m.type(m.out(o0, 0))))
+        return false;
+      if (o.kind == OpKind::CallKernel) {
+        const KernelSite& a = m.sites[o.aux];
+        const KernelSite& b = m.sites[o0.aux];
+        if (a.opcode != b.opcode || a.variant != b.variant ||
+            a.idata != b.idata || a.udata != b.udata ||
+            a.may_throw != b.may_throw || a.adjoint_mask != b.adjoint_mask)
+          return false;
+      } else if (o.aux != o0.aux) {
+        return false;
+      }
+    }
+    for (int k = 0; k < o0.n_in; ++k) {
+      vector<ValueId> us;
+      for (OpId oi : ops) us.push_back(m.in(m.op(oi), k));
+      if (std::all_of(us.begin(), us.end(),
+                      [&](ValueId u) { return u == us[0]; }))
+        continue;
+      if (o0.kind == OpKind::Extract && k >= 1) continue;
+      if (!self(self, us)) return false;
+    }
+    groups.push_back({std::move(ops)});
+    return true;
+  };
+  if (!match(match, roots)) return false;
   out->c = c;
   out->root = roots[0];
   out->groups = std::move(groups);
@@ -572,19 +571,19 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
     // The regions from the top to the loop, up to the first one that a
     // loop (rather than an If) opens.
     std::vector<RegionId> path;
-    const std::function<bool(RegionId, bool)> find = [&](RegionId r,
-                                                         bool arms) {
+    auto find = [&](auto&& self, RegionId r, bool arms) -> bool {
       if (arms) path.push_back(r);
       for (OpId oi : m.region(r).ops) {
         if (oi == li) return true;
         const Op op = m.op(oi);
         for (int k = 0; k < op.n_regions; ++k)
-          if (find(op.region_id(k), arms && op.kind == OpKind::If)) return true;
+          if (self(self, op.region_id(k), arms && op.kind == OpKind::If))
+            return true;
       }
       if (arms) path.pop_back();
       return false;
     };
-    find(fn.body, true);
+    find(find, fn.body, true);
     for (RegionId r : path) {
       for (ValueId a : m.region(r).args) outer.erase(a.v);
       for (OpId oi : m.region(r).ops) {
@@ -2847,8 +2846,8 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     // Build a vector (or shared scalar) for a column of `n` scalar lane values,
     // recursively vectorizing pure elementwise ops (Cmp, Select, Unary, Binary,
     // Ternary, Cast) instead of emitting a raw Concat of scalar ops.
-    std::function<ValueId(const vector<ValueId>&, int)> vectorize_col =
-        [&](const vector<ValueId>& col, int depth) -> ValueId {
+    auto vectorize_col = [&](auto&& self, const vector<ValueId>& col,
+                             int depth) -> ValueId {
       bool equal = true, consts = true;
       vector<double> xs(n);
       for (size_t l = 0; l < n; ++l) {
@@ -2901,7 +2900,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
               vector<ValueId> sub_col(n);
               for (size_t l = 0; l < n; ++l)
                 sub_col[l] = m.in(m.op(I.def(col[l])), j);
-              const ValueId sv = vectorize_col(sub_col, depth + 1);
+              const ValueId sv = self(self, sub_col, depth + 1);
               if (!sv.valid()) {
                 ok_sub = false;
                 break;
@@ -2948,7 +2947,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     for (int k = 0; k < first.n_in; ++k) {
       vector<ValueId> col(n);
       for (size_t l = 0; l < n; ++l) col[l] = m.in(m.op(c.calls[l]), k);
-      const ValueId v = vectorize_col(col, 0);
+      const ValueId v = vectorize_col(vectorize_col, col, 0);
       ins.push_back(v);
       lens.push_back(len(m, v));
       flags |= (uint8_t)(m.type(v).flags & kStaticVar);
@@ -3038,12 +3037,12 @@ bool costly_binary(BinaryOp op) {
 int distinct_data_operands(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx);
   int done = 0;
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     vector<OpId> ops;
     ops.reserve(m.region(r).ops.size());
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       ops.push_back(oi);
       if (op.kind != OpKind::Binary || op.n_in != 2 || op.n_out != 1 ||
           !costly_binary((BinaryOp)op.sub))
@@ -3103,7 +3102,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
     }
     m.region(r).ops = std::move(ops);
   };
-  walk(m.functions[fn_idx].body);
+  walk(walk, m.functions[fn_idx].body);
   return done;
 }
 void clone_region(Module& m, RegionId src, RegionId dst,
@@ -4802,19 +4801,19 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
     ++n;
     return branch;
   };
-  std::function<void(RegionId)> region = [&](RegionId r) {
+  auto region = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> ops = m.region(r).ops;
     vector<OpId> out;
     out.reserve(ops.size());
     for (OpId oi : ops) {
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_regions; ++k) region(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       const OpId branch = try_loop(oi);
       out.push_back(branch.valid() ? branch : oi);
     }
     m.region(r).ops = std::move(out);
   };
-  region(m.functions[fn_idx].body);
+  region(region, m.functions[fn_idx].body);
   return n;
 }
 }  // namespace

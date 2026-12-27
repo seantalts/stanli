@@ -1388,13 +1388,13 @@ Value Emitter::truth01(ValueId v) {
     return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
   // A scalar compare, or And/Or of such, is already 0 or 1.
   const mj::Function& f = b().fn();
-  const std::function<bool(uint32_t, int)> flag = [&](uint32_t id, int d) {
+  auto flag = [&](auto&& self, uint32_t id, int d) -> bool {
     const mj::Inst& in = f.insts[id];
     if (in.op == mj::Op::Cmp) return true;
     return d > 0 && (in.op == mj::Op::And || in.op == mj::Op::Or) &&
-           flag(in.a, d - 1) && flag(in.b, d - 1);
+           self(self, in.a, d - 1) && self(self, in.b, d - 1);
   };
-  return flag(i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
+  return flag(flag, i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
 }
 
 void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
@@ -1546,8 +1546,8 @@ bool Emitter::lower_if(const Op& op, int depth) {
 // frame fields that helpers change (kFrameTag, not readonly); the bit and
 // trip arrays are not in a class (kAliasFrame).
 void Emitter::push_bit_or_trip(int32_t top_at, int32_t cap_at,
-                               const std::function<void(Value)>& fast,
-                               const std::function<Value()>& slow) {
+                               FunctionRef<void(Value)> fast,
+                               FunctionRef<Value()> slow) {
   const Value top = b().load(Type::I64, F_, top_at, kFrameTag);
   const Value cap = b().load(Type::I64, F_, cap_at, kFrameTag);
   Value full = b().cmp(mj::Cond::Ge, top, cap);

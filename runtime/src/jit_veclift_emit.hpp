@@ -22,6 +22,7 @@
 #include "stanlir_block_prog.hpp"
 
 #include <stanli/debug_switch.hpp>
+#include <stanli/function_ref.hpp>
 #include <stanli/stanlir_block_plan.hpp>
 
 #include <veclift/ir.hpp>
@@ -30,7 +31,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <map>
 #include <string>
 #include <unordered_map>
@@ -616,8 +616,8 @@ class Emitter {
   // when top < cap (fields top_at and cap_at of the frame), else `slow`
   // calls the helper; FORCE_SLOW always calls it.
   void push_bit_or_trip(int32_t top_at, int32_t cap_at,
-                        const std::function<void(mj::Value)>& fast,
-                        const std::function<mj::Value()>& slow);
+                        FunctionRef<void(mj::Value)> fast,
+                        FunctionRef<mj::Value()> slow);
   // fold_add of x into element i of cell (and its compensation, if any).
   void fold_cell_x(ValueId cell, mj::Value x, int64_t i = 0);
   // The value that an adjoint op last stored to a cell (byte offset off),

@@ -20,7 +20,6 @@
 
 #include <climits>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -107,7 +106,7 @@ struct VecGen {
   // values passed from trip to trip; returns them after the last trip.
   std::vector<Value> loop(
       Value n, std::vector<Value> carry,
-      const std::function<void(Value k, std::vector<Value>& c)>& body,
+      FunctionRef<void(Value k, std::vector<Value>& c)> body,
       bool reverse = false) {
     std::vector<Type> types{Type::I64};
     for (Value c : carry) types.push_back(b().type(c));
@@ -138,8 +137,7 @@ struct VecGen {
       res.push_back(b().param(done, (int)q + 1));
     return res;
   }
-  void loop(int64_t n, const std::function<void(Value k)>& body,
-            bool reverse = false) {
+  void loop(int64_t n, FunctionRef<void(Value k)> body, bool reverse = false) {
     if (n <= 0) return;
     loop(ci(n), {}, [&](Value k, std::vector<Value>&) { body(k); }, reverse);
   }
@@ -192,7 +190,7 @@ struct VecGen {
   Value scalar_of(ValueId v) { return e.L(v) == 1 ? e.get(v) : Value{}; }
   // body(k, t) over k < n: W elements a step as F64V, then the rest one
   // at a time as F64.
-  void lanes(int64_t n, const std::function<void(Value k, Type t)>& body) {
+  void lanes(int64_t n, FunctionRef<void(Value k, Type t)> body) {
     const int W = e.W_;
     const int64_t nv = n / W;
     if (nv >= 1)
@@ -204,7 +202,7 @@ struct VecGen {
   // an overwrite leaves the last x there. neg: -x for an overwrite, cell -
   // x otherwise. ctag: the tag of cell[0, st ? n : 1).
   void acc_cells(Value cell, mj::MemTag ctag, int st, int64_t n, bool ow,
-                 bool neg, const std::function<Value(Value k, Type t)>& x) {
+                 bool neg, FunctionRef<Value(Value k, Type t)> x) {
     if (st == 1) {
       lanes(n, [&](Value k, Type t) {
         const Value a = at(cell, k), v = x(k, t);

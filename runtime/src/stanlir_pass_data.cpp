@@ -190,8 +190,7 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
     };
     const auto term = [&](int64_t i) { return run.terms[(size_t)i]; };
     // pairwise_sum (pairwise_sum.hpp), op for op.
-    std::function<ValueId(int64_t, int64_t)> pairwise = [&](int64_t b,
-                                                            int64_t e) {
+    auto pairwise = [&](auto&& self, int64_t b, int64_t e) -> ValueId {
       const int64_t n = e - b;
       const auto blocks = [&](int nb) {
         vector<int64_t> start((size_t)nb + 1);
@@ -225,11 +224,11 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
       if (n <= 4 * kPairwiseBlock && n / 2 > kPairwiseBlock) return blocks(4);
       if (n <= 8 * kPairwiseBlock && n / 4 > kPairwiseBlock) return blocks(8);
       const int64_t mid = b + n / 2;
-      const ValueId lo = pairwise(b, mid);
-      const ValueId hi = pairwise(mid, e);
+      const ValueId lo = self(self, b, mid);
+      const ValueId hi = self(self, mid, e);
       return add(lo, hi);
     };
-    const ValueId total = pairwise(0, (int64_t)run.terms.size());
+    const ValueId total = pairwise(pairwise, 0, (int64_t)run.terms.size());
     const OpId last = ops[run.at.back()];
     emitted.push_back(
         add_op(m, OpKind::TargetAdd, 0, {total}, {}, 0, 0, m.op(last).flags));
@@ -2665,9 +2664,8 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
     }
     return true;
   };
-  const std::function<bool(const FnInfo&, ValueId, RegionId, int)>
-      leads_to_twosum =
-          [&](const FnInfo& I, ValueId v, RegionId r, int depth) -> bool {
+  auto leads_to_twosum = [&](auto&& self, const FnInfo& I, ValueId v,
+                             RegionId r, int depth) -> bool {
     if (depth > 12 || len(m, v) != 1 || !f64(m, v) || I.n_uses(v) != 1)
       return false;
     const OpId d = I.def(v);
@@ -2676,8 +2674,8 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
     if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
         op.n_in == 2 && op.n_out == 1) {
       if (is_twosum_add(I, d, r, nullptr, nullptr)) return true;
-      return leads_to_twosum(I, m.in(op, 0), r, depth + 1) ||
-             leads_to_twosum(I, m.in(op, 1), r, depth + 1);
+      return self(self, I, m.in(op, 0), r, depth + 1) ||
+             self(self, I, m.in(op, 1), r, depth + 1);
     }
     if (op.kind == OpKind::If && op.n_out == 1 && op.n_regions == 2) {
       for (int b = 0; b < 2; ++b) {
@@ -2690,7 +2688,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
       for (int b = 0; b < 2; ++b) {
         const RegionId br = op.region_id(b);
         const ValueId yv = m.in(m.op(m.region(br).ops.back()), 0);
-        if (leads_to_twosum(I, yv, br, depth + 1)) return true;
+        if (self(self, I, yv, br, depth + 1)) return true;
       }
     }
     return false;
@@ -2721,9 +2719,8 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
   // where the arms that are taken yield +1e308 and -1e308, would add +1e308
   // to a target of 1e308 first and give +Inf. `has_loop` says whether the
   // tree reaches a TwoSum loop.
-  const std::function<bool(const FnInfo&, ValueId, RegionId, int, bool*)>
-      safe_to_split = [&](const FnInfo& I, ValueId v, RegionId r, int depth,
-                          bool* has_loop) -> bool {
+  auto safe_to_split = [&](auto&& self, const FnInfo& I, ValueId v, RegionId r,
+                           int depth, bool* has_loop) -> bool {
     if (depth > 12) return false;
     const OpId d = I.def(v);
     if (d.valid() && I.op_region[d.v] == r && I.n_uses(v) == 1 &&
@@ -2737,17 +2734,18 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
           *has_loop = true;
           return bounded(I, sh.carries[0].term);
         }
-        return safe_to_split(I, m.in(op, 0), r, depth + 1, has_loop) &&
-               safe_to_split(I, m.in(op, 1), r, depth + 1, has_loop);
+        return self(self, I, m.in(op, 0), r, depth + 1, has_loop) &&
+               self(self, I, m.in(op, 1), r, depth + 1, has_loop);
       }
-      if (op.kind == OpKind::If && leads_to_twosum(I, v, r, depth)) {
+      if (op.kind == OpKind::If &&
+          leads_to_twosum(leads_to_twosum, I, v, r, depth)) {
         // leads_to_twosum checked that each arm ends in a one-value Yield.
         *has_loop = true;
         if (depth == 0) return true;
         for (int b = 0; b < 2; ++b) {
           const RegionId br = op.region_id(b);
           const ValueId yv = m.in(m.op(m.region(br).ops.back()), 0);
-          if (!safe_to_split(I, yv, br, depth + 1, has_loop)) return false;
+          if (!self(self, I, yv, br, depth + 1, has_loop)) return false;
         }
         return true;
       }
@@ -2771,9 +2769,10 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
         const Op ta = m.op(rops[p]);
         if (ta.kind != OpKind::TargetAdd || ta.n_in != 1) continue;
         const ValueId v = m.in(ta, 0);
-        if (!leads_to_twosum(I, v, r, 0)) continue;
+        if (!leads_to_twosum(leads_to_twosum, I, v, r, 0)) continue;
         bool has_loop = false;
-        if (!safe_to_split(I, v, r, 0, &has_loop) || !has_loop) continue;
+        if (!safe_to_split(safe_to_split, I, v, r, 0, &has_loop) || !has_loop)
+          continue;
         const OpId d = I.def(v);
         const size_t dp = pos.at(d.v);
         if (!no_barrier(r, dp, p)) continue;
@@ -2862,8 +2861,8 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
         // Rule 1: TargetAdd(a + b) -> TargetAdd(a); TargetAdd(b).
         if (dop.kind == OpKind::Binary && (BinaryOp)dop.sub == BinaryOp::Add) {
           const ValueId a = m.in(dop, 0), b = m.in(dop, 1);
-          const bool la = leads_to_twosum(I, a, r, 0);
-          const bool lb = leads_to_twosum(I, b, r, 0);
+          const bool la = leads_to_twosum(leads_to_twosum, I, a, r, 0);
+          const bool lb = leads_to_twosum(leads_to_twosum, I, b, r, 0);
           ValueId first = a, second = b;
           if (!la && lb) {
             first = b;
@@ -2968,8 +2967,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
     return false;
   };
 
-  std::function<double(ValueId, int)> bound_of = [&](ValueId v,
-                                                     int depth) -> double {
+  auto bound_of = [&](auto&& self, ValueId v, int depth) -> double {
     if (depth > kMaxDepth || is_result(v)) return kInf;
     const auto it = memo.find(v.v);
     if (it != memo.end()) return it->second < 0.0 ? kInf : it->second;
@@ -3003,21 +3001,21 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
         case OpKind::Copy:
         case OpKind::Reshape:
         case OpKind::Concat:
-          contrib = bound_of(m.out(uop, 0), depth + 1);
+          contrib = self(self, m.out(uop, 0), depth + 1);
           break;
         case OpKind::Broadcast: {
           const ValueId out = m.out(uop, 0);
-          contrib = (double)len(m, out) * bound_of(out, depth + 1);
+          contrib = (double)len(m, out) * self(self, out, depth + 1);
           break;
         }
         case OpKind::Extract:
-          contrib = (k == 0) ? bound_of(m.out(uop, 0), depth + 1) : 0.0;
+          contrib = (k == 0) ? self(self, m.out(uop, 0), depth + 1) : 0.0;
           break;
         case OpKind::Insert:
           // Insert operands are (base, idx..., val): only base (0) and the
           // inserted value (n_in - 1) receive adjoints; index operands do not.
           contrib = (k == 0 || k + 1 == uop.n_in)
-                        ? bound_of(m.out(uop, 0), depth + 1)
+                        ? self(self, m.out(uop, 0), depth + 1)
                         : 0.0;
           break;
         case OpKind::Gather: {
@@ -3025,12 +3023,12 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             contrib = 0.0;
           } else {
             const ValueId out = m.out(uop, 0);
-            contrib = (double)len(m, out) * bound_of(out, depth + 1);
+            contrib = (double)len(m, out) * self(self, out, depth + 1);
           }
           break;
         }
         case OpKind::Select:
-          contrib = (k == 0) ? 0.0 : bound_of(m.out(uop, 0), depth + 1);
+          contrib = (k == 0) ? 0.0 : self(self, m.out(uop, 0), depth + 1);
           break;
         case OpKind::Unary: {
           const ValueId out = m.out(uop, 0);
@@ -3048,7 +3046,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case UnaryOp::Cos:
             case UnaryOp::Atan:
             case UnaryOp::InvLogit:
-              contrib = bound_of(out, depth + 1);
+              contrib = self(self, out, depth + 1);
               break;
             default:
               contrib = kInf;
@@ -3068,19 +3066,19 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case BinaryOp::LogSumExp:
             case BinaryOp::Fmax:
             case BinaryOp::Fmin:
-              contrib = bcast * bound_of(out, depth + 1);
+              contrib = bcast * self(self, out, depth + 1);
               break;
             case BinaryOp::Mul: {
               const double scale = const_max_abs(m.in(uop, 1 - k));
               if (std::isfinite(scale))
-                contrib = bcast * scale * bound_of(out, depth + 1);
+                contrib = bcast * scale * self(self, out, depth + 1);
               break;
             }
             case BinaryOp::Div: {
               if (k == 0) {
                 const double scale = const_max_inv(m.in(uop, 1));
                 if (std::isfinite(scale))
-                  contrib = bcast * scale * bound_of(out, depth + 1);
+                  contrib = bcast * scale * self(self, out, depth + 1);
               }
               break;
             }
@@ -3096,11 +3094,11 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
               (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
           if ((TernaryOp)uop.sub == TernaryOp::Fma) {
             if (k == 2) {
-              contrib = bcast * bound_of(out, depth + 1);
+              contrib = bcast * self(self, out, depth + 1);
             } else if (k == 0 || k == 1) {
               const double scale = const_max_abs(m.in(uop, 1 - k));
               if (std::isfinite(scale))
-                contrib = bcast * scale * bound_of(out, depth + 1);
+                contrib = bcast * scale * self(self, out, depth + 1);
             }
           }
           break;
@@ -3112,7 +3110,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case ReduceOp::Max:
             case ReduceOp::Min:
             case ReduceOp::LogSumExp:
-              contrib = bound_of(out, depth + 1);
+              contrib = self(self, out, depth + 1);
               break;
             default:
               contrib = kInf;
@@ -3139,18 +3137,18 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case OP_SUM_VEC:
             case OP_MEAN:
             case OP_LOG_SUM_EXP:
-              contrib = bound_of(out, depth + 1);
+              contrib = self(self, out, depth + 1);
               break;
             case OP_REDUCE_ROWS:
               if (s.variant < (uint8_t)ReduceOp::Count_)
-                contrib = bound_of(out, depth + 1);
+                contrib = self(self, out, depth + 1);
               break;
             case OP_LSE2:
-              contrib = bcast * bound_of(out, depth + 1);
+              contrib = bcast * self(self, out, depth + 1);
               break;
             case OP_GATHER:
               if (k == 0)
-                contrib = (double)len(m, out) * bound_of(out, depth + 1);
+                contrib = (double)len(m, out) * self(self, out, depth + 1);
               break;
             default:
               contrib = kInf;
@@ -3163,7 +3161,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           const OpId owner = I.region_owner[yr.v];
           if (owner.valid() && m.op(owner).kind == OpKind::If &&
               k < m.op(owner).n_out) {
-            contrib = bound_of(m.out(m.op(owner), k), depth + 1);
+            contrib = self(self, m.out(m.op(owner), k), depth + 1);
           }
           break;
         }
@@ -3187,7 +3185,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
     return total;
   };
 
-  return bound_of(root, 0);
+  return bound_of(bound_of, root, 0);
 }
 }  // namespace
 
@@ -3939,7 +3937,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
     return div_uses_only_smooth_lp(body, m.out(bop, 0));
   };
 
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> orig_ops = m.region(r).ops;
     // First check whether any For loop in this region has hoistable Divs.
     bool region_changed = false;
@@ -3964,7 +3962,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
     if (!region_changed) {
       for (OpId oi : orig_ops) {
         const Op op = m.op(oi);
-        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       }
       return;
     }
@@ -3981,7 +3979,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
           m.region(op.region_id(0)).args.size() != 1 ||
           m.region(op.region_id(0)).ops.size() > 64) {
         m.region(r).ops.push_back(oi);
-        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
         continue;
       }
 
@@ -4128,7 +4126,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
     }
   };
 
-  walk(m.functions[fn_idx].body);
+  walk(walk, m.functions[fn_idx].body);
   if (hoisted > 0) {
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                           "hoist_loop_inv_div");

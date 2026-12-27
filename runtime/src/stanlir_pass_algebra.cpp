@@ -1043,17 +1043,17 @@ void FoldEvaluator::layout(const vector<OpId>& ops,
   const size_t nv = m_.types.size();
   vector<uint8_t>& used = used_;
   used.assign(nv, 0);
-  std::function<void(OpId)> mark = [&](OpId oi) {
+  auto mark = [&](auto&& self, OpId oi) -> void {
     const Op op = m_.op(oi);
     for (int k = 0; k < op.n_in; ++k) used[m_.in(op, k).v] = 1;
     for (int k = 0; k < op.n_out; ++k) used[m_.out(op, k).v] = 1;
     for (int r = 0; r < op.n_regions; ++r) {
       const Region& region = m_.region(op, r);
       for (ValueId a : region.args) used[a.v] = 1;
-      for (OpId child : region.ops) mark(child);
+      for (OpId child : region.ops) self(self, child);
     }
   };
-  for (OpId oi : ops) mark(oi);
+  for (OpId oi : ops) mark(mark, oi);
   if (extra_vals) {
     for (ValueId v : *extra_vals)
       if (v.valid() && v.v < nv) used[v.v] = 1;
@@ -1120,7 +1120,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     if (is_control(op.kind)) return pure_subtree(m, op, true);
     return pure_kind(m, op);
   };
-  std::function<void(RegionId)> visit = [&](RegionId r) {
+  auto visit = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::Const && op.n_out == 1) {
@@ -1141,7 +1141,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
         continue;
       }
       if (post_ad && op.n_regions > 0) {
-        for (int j = 0; j < op.n_regions; ++j) visit(op.region_id(j));
+        for (int j = 0; j < op.n_regions; ++j) self(self, op.region_id(j));
         continue;
       }
       uint8_t k = 0;
@@ -1177,10 +1177,10 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
         cand_kind.push_back(k);
         continue;
       }
-      for (int j = 0; j < op.n_regions; ++j) visit(op.region_id(j));
+      for (int j = 0; j < op.n_regions; ++j) self(self, op.region_id(j));
     }
   };
-  visit(fn_body);
+  visit(visit, fn_body);
   if (candidates.empty()) return 0;
 
   // ok: the candidates that folded, by op.
@@ -1243,15 +1243,15 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
 
   // A folded value needs a constant when an op that stays or a result reads it.
   vector<uint8_t> needed(m.types.size(), 0);
-  std::function<void(RegionId)> mark = [&](RegionId r) {
+  auto mark = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       if (ok[oi.v]) continue;
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) needed[m.in(op, k).v] = 1;
-      for (int j = 0; j < op.n_regions; ++j) mark(op.region_id(j));
+      for (int j = 0; j < op.n_regions; ++j) self(self, op.region_id(j));
     }
   };
-  mark(fn_body);
+  mark(mark, fn_body);
   // Re-index m.functions[fn_idx] because FoldEvaluator may reallocate it.
   for (ValueId r : m.functions[fn_idx].results) needed[r.v] = 1;
 
@@ -2240,12 +2240,11 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
   };
   std::map<std::pair<uint32_t, int64_t>, OpId> owners;
   int shared = 0;
-  std::function<void(RegionId)> scope;
-  std::function<void(RegionId, vector<std::pair<uint32_t, int64_t>>&)> ops;
-  ops = [&](RegionId r, vector<std::pair<uint32_t, int64_t>>& added) {
+  auto visit_scope = [&](auto&& self, RegionId r) -> void {
+    vector<std::pair<uint32_t, int64_t>> added;
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_regions; ++k) scope(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       int64_t n;
       if (!eligible(op, &n)) continue;
       const auto key = std::make_pair(m.in(op, 0).v, n);
@@ -2283,13 +2282,9 @@ void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
       m.set_op_aux(oi, site);
       ++shared;
     }
-  };
-  scope = [&](RegionId r) {
-    vector<std::pair<uint32_t, int64_t>> added;
-    ops(r, added);
     for (const auto& k : added) owners.erase(k);
   };
-  scope(m.functions[fn_idx].body);
+  visit_scope(visit_scope, m.functions[fn_idx].body);
   if (stats) stats->eigen_shared += shared;
 }
 

@@ -3,6 +3,7 @@
 #include <stanli/callback.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
+#include <stanli/function_ref.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/pairwise_sum.hpp>
@@ -467,7 +468,7 @@ void collect_outer_uses(const Module& m, RegionId root,
                         std::vector<ValueId>* outer_order) {
   std::unordered_set<uint32_t> local_defs;
   std::unordered_set<uint32_t> outer_seen;
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     const Region& reg = m.region(r);
     for (ValueId a : reg.args) local_defs.insert(a.v);
     for (OpId oi : reg.ops) {
@@ -477,11 +478,11 @@ void collect_outer_uses(const Module& m, RegionId root,
         if (!local_defs.count(v.v) && outer_seen.insert(v.v).second)
           outer_order->push_back(v);
       }
-      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       for (int k = 0; k < op.n_out; ++k) local_defs.insert(m.out(op, k).v);
     }
   };
-  walk(root);
+  walk(walk, root);
 }
 
 // The constant k when `idx` is the For body's induction variable `iv` plus
@@ -521,7 +522,7 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
   int64_t kmin = std::numeric_limits<int64_t>::max();
   int64_t kmax = std::numeric_limits<int64_t>::min();
   bool ok = true;
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       if (!ok) return;
       const Op op = m.op(oi);
@@ -537,10 +538,10 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
         kmin = std::min(kmin, *off);
         kmax = std::max(kmax, *off);
       }
-      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
     }
   };
-  walk(for_.region_id(0));
+  walk(walk, for_.region_id(0));
   if (!ok || kmin > kmax) return std::nullopt;
   if (!fits_int32(lo) || !fits_int32(hi)) return std::nullopt;
   if (lo + kmin < 0 || hi + kmax >= t.size()) return std::nullopt;
@@ -1023,7 +1024,7 @@ ValueId emit_parfor_call(
     Module& m, std::shared_ptr<ParForSpec> spec, std::vector<ValueId> inputs,
     std::vector<bool> active, bool emit_target_add, bool any_compensated,
     std::vector<OpId>* out_ops, bool* out_any_active,
-    const std::function<void(const ParForSpec&)>& on_pack = nullptr) {
+    FunctionRef<void(const ParForSpec&)> on_pack = nullptr) {
   if (!pack_parfor_inputs(m, &inputs, &active, &spec->bindings, out_ops))
     return ValueId{};
   if (on_pack) on_pack(*spec);
@@ -1173,14 +1174,14 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
     index_ops.push_back(cm->add_op(op));
     return y;
   };
-  std::function<ValueId(int64_t)> slot_index_of = [&](int64_t d) -> ValueId {
+  auto slot_index_of = [&](auto&& self, int64_t d) -> ValueId {
     const auto it = slot_index.find(d);
     if (it != slot_index.end()) return it->second;
     ValueId y;
     if (d == 0) {
       y = int_binary(BinaryOp::ISub, new_iv, p_lo);
     } else {
-      const ValueId base = slot_index_of(0);
+      const ValueId base = self(self, 0);
       const ValueId k = cloner.add_val(Type::scalar(Elem::I32));
       Op cop;
       cop.kind = OpKind::Const;
@@ -1206,7 +1207,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
         if (kmin != rows_kmin.end()) {
           const auto off = iv_offset(m, def, orig_iv, m.in(sop, 1));
           if (!off) throw std::logic_error("parfor outline: row window");
-          return slot_index_of(*off - kmin->second);
+          return slot_index_of(slot_index_of, *off - kmin->second);
         }
       }
       return std::nullopt;
@@ -1477,18 +1478,18 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
   };
   std::unordered_map<uint32_t, Owner> reg_owner;
   std::unordered_set<uint32_t> body_ops;
-  std::function<void(RegionId)> index_regs = [&](RegionId r) {
+  auto index_regs = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       body_ops.insert(oi.v);
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_regions; ++k) {
         reg_owner[op.region_id(k).v] = {oi, k};
-        index_regs(op.region_id(k));
+        self(self, op.region_id(k));
       }
     }
   };
   reg_owner[body_r.v] = {for_op, 0};
-  index_regs(body_r);
+  index_regs(index_regs, body_r);
 
   auto op_reg = [&](OpId oi) -> RegionId {
     return oi.v < fn_info.op_region.size() ? fn_info.op_region[oi.v]
@@ -2185,7 +2186,7 @@ struct SegTracer {
         break;
       }
     }
-    std::function<void(RegionId)> check_pb = [&](RegionId r) {
+    auto check_pb = [&](auto&& self, RegionId r) -> void {
       if (bad) return;
       for (OpId poi : m.region(r).ops) {
         const Op pop = m.op(poi);
@@ -2206,12 +2207,12 @@ struct SegTracer {
               return;
             }
             for (int rk = 0; rk < pop.n_regions; ++rk)
-              check_pb(pop.region_id(rk));
+              self(self, pop.region_id(rk));
             break;
         }
       }
     };
-    if (!bad) check_pb(op.region_id(0));
+    if (!bad) check_pb(check_pb, op.region_id(0));
     if (bad) {
       fail("CustomVjp pullback captures carried state or may throw");
       return;
@@ -3215,7 +3216,7 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
                       size_t* out_outer_count) {
   std::unordered_set<uint32_t> seen;
   std::vector<OpId> outer_post;
-  std::function<void(ValueId, int)> visit = [&](ValueId v, int depth) {
+  auto visit = [&](auto&& self, ValueId v, int depth) -> void {
     if (depth > 16 || !v.valid() || v.v >= def.size() || !def[v.v].valid())
       return;
     if (stage.of(v).kind > Stage::Data) return;
@@ -3225,11 +3226,11 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
     if (!seen.insert(oid.v).second) return;
     const Op op = m.op(oid);
     if (op.kind != OpKind::Const && op.kind != OpKind::Arg) {
-      for (int k = 0; k < op.n_in; ++k) visit(m.in(op, k), depth + 1);
+      for (int k = 0; k < op.n_in; ++k) self(self, m.in(op, k), depth + 1);
       for (int rk = 0; rk < op.n_regions; ++rk) {
         std::vector<ValueId> caps;
         collect_outer_uses(m, op.region_id(rk), &caps);
-        for (ValueId cv : caps) visit(cv, depth + 1);
+        for (ValueId cv : caps) self(self, cv, depth + 1);
       }
     }
     outer_post.push_back(oid);
@@ -3237,7 +3238,7 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
   const Op fop = m.op(for_op);
   for (int k = 0; k < fop.n_out; ++k) {
     const ValueId iv = m.in(fop, 2 + k);
-    if (m.type(iv).size() <= kSegMaxDataSlotLen) visit(iv, 0);
+    if (m.type(iv).size() <= kSegMaxDataSlotLen) visit(visit, iv, 0);
   }
   *out_outer_count = outer_post.size();
   *out_ops = std::move(outer_post);
@@ -3250,7 +3251,7 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
     const int64_t sz = m.type(v).size();
     return sz >= 0 && sz <= kSegMaxDataSlotLen;
   };
-  std::function<void(RegionId)> walk_body = [&](RegionId r) {
+  auto walk_body = [&](auto&& self, RegionId r) -> void {
     const Region& reg = m.region(r);
     for (size_t ai = 0; ai < reg.args.size(); ++ai) {
       if (slot_val(reg.args[ai])) out_extra_vals->push_back(reg.args[ai]);
@@ -3262,7 +3263,7 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
         for (int k = 0; k < op.n_out; ++k) {
           if (slot_val(m.out(op, k))) out_extra_vals->push_back(m.out(op, k));
         }
-        for (int rk = 0; rk < op.n_regions; ++rk) walk_body(op.region_id(rk));
+        for (int rk = 0; rk < op.n_regions; ++rk) self(self, op.region_id(rk));
         continue;
       }
       if (!is_fold_pure_op(op)) continue;
@@ -3274,7 +3275,7 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
       if (bounded && seen.insert(oi.v).second) out_ops->push_back(oi);
     }
   };
-  walk_body(fop.region_id(0));
+  walk_body(walk_body, fop.region_id(0));
 }
 
 bool region_is_fold_pure(const Module& m, RegionId r) {
@@ -3842,16 +3843,16 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
 }
 
 void remap_value_in_fn(Module& m, uint32_t fn_idx, ValueId from, ValueId to) {
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) {
         if (m.in(op, k) == from) m.operands[op.first_in + (uint32_t)k] = to;
       }
-      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
     }
   };
-  walk(m.functions[fn_idx].body);
+  walk(walk, m.functions[fn_idx].body);
   if (fn_idx < m.functions.size()) {
     for (ValueId& rv : m.functions[fn_idx].results) {
       if (rv == from) rv = to;
@@ -3860,16 +3861,16 @@ void remap_value_in_fn(Module& m, uint32_t fn_idx, ValueId from, ValueId to) {
 }
 
 void erase_op_in_fn(Module& m, uint32_t fn_idx, OpId target) {
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     auto& ops = m.regions[r.v].ops;
     auto it = std::find(ops.begin(), ops.end(), target);
     if (it != ops.end()) ops.erase(it);
     for (OpId oi : ops) {
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
     }
   };
-  walk(m.functions[fn_idx].body);
+  walk(walk, m.functions[fn_idx].body);
 }
 
 ValueId emit_zero_const(Module& m, Type t, std::vector<OpId>* out_ops) {
@@ -4671,7 +4672,7 @@ SegmentedParForAnalysis analyze_segmented_parfor_loop(const ir::Module& m,
   ir::RegionId parent_r{};
   bool found = false;
   if (fn_idx < mc.functions.size()) {
-    std::function<void(ir::RegionId)> find_r = [&](ir::RegionId r) {
+    auto find_r = [&](auto&& self, ir::RegionId r) -> void {
       if (found) return;
       for (ir::OpId oi : mc.region(r).ops) {
         if (oi == for_op) {
@@ -4680,10 +4681,10 @@ SegmentedParForAnalysis analyze_segmented_parfor_loop(const ir::Module& m,
           return;
         }
         const ir::Op op = mc.op(oi);
-        for (int k = 0; k < op.n_regions; ++k) find_r(op.region_id(k));
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       }
     };
-    find_r(mc.functions[fn_idx].body);
+    find_r(find_r, mc.functions[fn_idx].body);
   }
   return analyze_segmented_parfor_impl(mc, stage, fn_info, parent_r, for_op)
       .info;
@@ -4708,14 +4709,14 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
     SegPlan cand_plan;
     int64_t cand_chunks = 1;
 
-    std::function<void(RegionId)> find_one = [&](RegionId r) {
+    auto find_one = [&](auto&& self, RegionId r) -> void {
       if (found_one) return;
       for (OpId oi : m.region(r).ops) {
         if (found_one) return;
         const Op op = m.op(oi);
         if (op.kind == OpKind::If) {
-          find_one(op.region_id(0));
-          find_one(op.region_id(1));
+          self(self, op.region_id(0));
+          self(self, op.region_id(1));
           continue;
         }
         if (op.kind != OpKind::For || op.n_out == 0) continue;
@@ -4791,7 +4792,7 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
         cand_chunks = chunks;
       }
     };
-    find_one(m.functions[fn_idx].body);
+    find_one(find_one, m.functions[fn_idx].body);
     if (!found_one) break;
 
     if (stage_and_outline_segmented_loop(m, fn_idx, stage, fn_info.def_op,
@@ -4829,12 +4830,12 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
   };
   std::vector<Candidate> candidates;
 
-  std::function<void(RegionId)> find_candidates = [&](RegionId r) {
+  auto find_candidates = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::If) {
-        find_candidates(op.region_id(0));
-        find_candidates(op.region_id(1));
+        self(self, op.region_id(0));
+        self(self, op.region_id(1));
         continue;
       }
       if (op.kind != OpKind::For) continue;
@@ -4890,7 +4891,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
       candidates.push_back({r, oi, info, chunks});
     }
   };
-  find_candidates(m.functions[fn_idx].body);
+  find_candidates(find_candidates, m.functions[fn_idx].body);
   if (candidates.empty())
     return pass_outline_segmented_parfor_loops(m, fn_idx, outlined_chunks);
 

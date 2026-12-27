@@ -30,6 +30,7 @@
 #include <stanli/debug_switch.hpp>
 #include <stanli/density_registry.hpp>
 #include <tuple>
+#include <stanli/function_ref.hpp>
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/large_stack.hpp>
@@ -652,14 +653,15 @@ std::vector<double> serialized_to_graph(const std::vector<int>& values,
   std::vector<int64_t> stride(dims.size(), 1);
   for (size_t d = 1; d < dims.size(); ++d)
     stride[d] = stride[d - 1] * dims[d - 1];
-  std::function<void(size_t, int64_t)> walk = [&](size_t d, int64_t src) {
+  auto walk = [&](auto&& self, size_t d, int64_t src) -> void {
     if (d == dims.size()) {
       out.push_back((double)values.at((size_t)src));
       return;
     }
-    for (int64_t k = 0; k < dims[d]; ++k) walk(d + 1, src + k * stride[d]);
+    for (int64_t k = 0; k < dims[d]; ++k)
+      self(self, d + 1, src + k * stride[d]);
   };
-  walk(0, 0);
+  walk(walk, 0, 0);
   return out;
 }
 
@@ -735,7 +737,7 @@ bool observable_effects(const mir::FunDef& f, const FunMap* funs) {
   std::set<std::string> seen{mir::function_key(f.name, f.overload)};
   std::vector<const mir::FunDef*> todo{&f};
   bool found = false;
-  std::function<void(const mir::Expr&)> visit_expr = [&](const mir::Expr& e) {
+  auto visit_expr = [&](auto&& self, const mir::Expr& e) -> void {
     if (found) return;
     if (mir::stateful_intrinsic_kind(e) ||
         (e.kind == mir::Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)) {
@@ -750,22 +752,23 @@ bool observable_effects(const mir::FunDef& f, const FunMap* funs) {
       if (g != funs->end() && seen.insert(key).second)
         todo.push_back(g->second);
     }
-    for (const mir::Expr& a : e.args) visit_expr(a);
+    for (const mir::Expr& a : e.args) self(self, a);
   };
-  std::function<void(const mir::Stmt&)> visit_stmt = [&](const mir::Stmt& s) {
+  auto visit_stmt = [&](auto&& self, const mir::Stmt& s) -> void {
     if (found) return;
     if (s.kind == mir::Stmt::TargetPE ||
         message_action(mir::internal_name(s))) {
       found = true;
       return;
     }
-    mir::for_each_expr(s, visit_expr);
-    for (const mir::Stmt& child : s.body) visit_stmt(child);
+    mir::for_each_expr(s,
+                       [&](const mir::Expr& e) { visit_expr(visit_expr, e); });
+    for (const mir::Stmt& child : s.body) self(self, child);
   };
   while (!todo.empty() && !found) {
     const mir::FunDef* g = todo.back();
     todo.pop_back();
-    for (const mir::Stmt& st : g->body) visit_stmt(st);
+    for (const mir::Stmt& st : g->body) visit_stmt(visit_stmt, st);
   }
   return found;
 }
@@ -777,7 +780,7 @@ bool expr_has_observable_effects(const mir::Expr& root, const FunMap* funs) {
   std::set<std::string> seen;
   std::vector<const mir::FunDef*> todo;
   bool found = false;
-  std::function<void(const mir::Expr&)> visit_expr = [&](const mir::Expr& e) {
+  auto visit_expr = [&](auto&& self, const mir::Expr& e) -> void {
     if (found) return;
     if (mir::stateful_intrinsic_kind(e) ||
         (e.kind == mir::Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)) {
@@ -803,9 +806,9 @@ bool expr_has_observable_effects(const mir::Expr& root, const FunMap* funs) {
       if (g != funs->end() && seen.insert(key).second)
         todo.push_back(g->second);
     }
-    for (const mir::Expr& a : e.args) visit_expr(a);
+    for (const mir::Expr& a : e.args) self(self, a);
   };
-  std::function<void(const mir::Stmt&)> visit_stmt = [&](const mir::Stmt& s) {
+  auto visit_stmt = [&](auto&& self, const mir::Stmt& s) -> void {
     if (found) return;
     const std::string_view internal = mir::internal_name(s);
     if (s.kind == mir::Stmt::TargetPE || message_action(internal) ||
@@ -814,15 +817,16 @@ bool expr_has_observable_effects(const mir::Expr& root, const FunMap* funs) {
       return;
     }
     if (const auto call = mir::user_defined_statement_call(s))
-      visit_expr(*call);
-    mir::for_each_expr(s, visit_expr);
-    for (const mir::Stmt& child : s.body) visit_stmt(child);
+      visit_expr(visit_expr, *call);
+    mir::for_each_expr(s,
+                       [&](const mir::Expr& e) { visit_expr(visit_expr, e); });
+    for (const mir::Stmt& child : s.body) self(self, child);
   };
-  visit_expr(root);
+  visit_expr(visit_expr, root);
   while (!todo.empty() && !found) {
     const mir::FunDef* g = todo.back();
     todo.pop_back();
-    for (const mir::Stmt& st : g->body) visit_stmt(st);
+    for (const mir::Stmt& st : g->body) visit_stmt(visit_stmt, st);
   }
   return found;
 }
@@ -1277,7 +1281,7 @@ class Lowerer {
 
   // --- statements
   void stmts(const std::vector<mir::Stmt>& list, size_t from = 0,
-             const std::function<void()>* after_clear = nullptr,
+             FunctionRef<void()> after_clear = nullptr,
              bool* continued = nullptr);
   // Whether the ops that `region` gained from position `from` on include a
   // Reject, which always throws, in a function body whose results all have
@@ -1492,11 +1496,11 @@ class Lowerer {
   void clear_flags();
 
   // --- control flow
-  void runtime_if(ValueId c, const std::function<void()>& then_branch,
-                  const std::function<void()>& else_branch);
+  void runtime_if(ValueId c, FunctionRef<void()> then_branch,
+                  FunctionRef<void()> else_branch);
   Val stdlib_select(ValueId cond, const Val& r);
-  Val value_if(ValueId c, const std::function<Val()>& then_value,
-               const std::function<Val()>& else_value);
+  Val value_if(ValueId c, FunctionRef<Val()> then_value,
+               FunctionRef<Val()> else_value);
 #if defined(__EMSCRIPTEN__)
   __attribute__((noinline))
 #endif
@@ -1728,12 +1732,12 @@ class Lowerer {
   // needs `parts`, which receives each result.
   Val matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
                      std::vector<Val>* parts);
-  Val fold_or_defer(const std::function<double()>& f, bool is_int);
+  Val fold_or_defer(FunctionRef<double()> f, bool is_int);
   // An integer operation of integer operands, at least one a container,
   // element by element: `f` takes scalar operands (`b` null for a unary
   // operation). Known elements stay known.
   Val int_elementwise(const Val& a, const Val* b,
-                      const std::function<Val(const Val&, const Val*)>& f);
+                      FunctionRef<Val(const Val&, const Val*)> f);
   Val make_array(const mir::Expr& e);
   // Two container operands of a binary operator differ in shape. Where
   // the operator has one, Stan Math's check_matching_dims message is raised
@@ -2249,8 +2253,8 @@ void Lowerer::undo_scopes(const ScopeMark& at, bool keep_outer) {
 // INT_MIN) placeholder on the other: the return flag that the same branch
 // sets keeps it from being read. scope_log_ records the names that each
 // branch changes, and returns the scopes to their state before the If.
-void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
-                         const std::function<void()>& else_branch) {
+void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
+                         FunctionRef<void()> else_branch) {
   const RegionId parent = b_.current_region();
   const RegionId rt{(uint32_t)m_.regions.size()};
   const RegionId re{rt.v + 1};
@@ -2393,8 +2397,8 @@ void Lowerer::runtime_if(ValueId c, const std::function<void()>& then_branch,
 }
 
 // An expression whose two arms must not both run (?:, && and ||).
-Val Lowerer::value_if(ValueId c, const std::function<Val()>& then_value,
-                      const std::function<Val()>& else_value) {
+Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
+                      FunctionRef<Val()> else_value) {
   const RegionId parent = b_.current_region();
   const RegionId rt{(uint32_t)m_.regions.size()};
   const RegionId re{rt.v + 1};
@@ -2581,7 +2585,7 @@ bool carries_state(const mir::Stmt& s) {
            first->args.size() == 1 && first->args[0].kind == mir::Expr::Var &&
            first->args[0].name == s.loopvar;
   };
-  const std::function<bool(const mir::Expr&)> reads = [&](const mir::Expr& e) {
+  auto reads = [&](auto&& self, const mir::Expr& e) -> bool {
     if (e.kind == mir::Expr::Indexed && !e.args.empty() &&
         e.args[0].kind == mir::Expr::Var && own.count(e.args[0].name) &&
         at_trip(e.args.data() + 1, e.args.data() + e.args.size()))
@@ -2591,16 +2595,16 @@ bool carries_state(const mir::Stmt& s) {
             unwritten.end())
       return true;
     for (const mir::Expr& a : e.args)
-      if (reads(a)) return true;
+      if (self(self, a)) return true;
     return false;
   };
   bool carried = false;
-  std::function<void(const mir::Stmt&, bool)> visit = [&](const mir::Stmt& st,
-                                                          bool top) {
+  auto visit = [&](auto&& self, const mir::Stmt& st, bool top) -> void {
     if (carried) return;
-    each_expr(st, [&](const mir::Expr& e) { carried = carried || reads(e); });
+    each_expr(
+        st, [&](const mir::Expr& e) { carried = carried || reads(reads, e); });
     if (carried) return;
-    for (const mir::Stmt& child : st.body) visit(child, false);
+    for (const mir::Stmt& child : st.body) self(self, child, false);
     if (!top || st.kind != mir::Stmt::Assignment) return;
     if (st.lhs_idx.empty())
       unwritten.erase(std::remove(unwritten.begin(), unwritten.end(), st.lhs),
@@ -2611,9 +2615,9 @@ bool carries_state(const mir::Stmt& s) {
   for (const mir::Stmt& st : s.body) {
     // A block at the top level runs in full on every trip.
     if (st.kind == mir::Stmt::Block || st.kind == mir::Stmt::SList) {
-      for (const mir::Stmt& inner : st.body) visit(inner, true);
+      for (const mir::Stmt& inner : st.body) visit(visit, inner, true);
     } else {
-      visit(st, true);
+      visit(visit, st, true);
     }
   }
   return carried;
@@ -2812,7 +2816,7 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
   // A shape query of a container that the body assigns does not move the
   // bound: Stan checks that an assignment keeps a container's sizes, and
   // only a zero-size container (a function's result) may take a new shape.
-  const std::function<bool(const mir::Expr&)> moves = [&](const mir::Expr& e) {
+  auto moves = [&](auto&& self, const mir::Expr& e) -> bool {
     if (e.kind == mir::Expr::FunApp && e.args.size() == 1 &&
         e.args[0].kind == mir::Expr::Var &&
         (e.name == "FnLength" || e.name == "size" || e.name == "rows" ||
@@ -2826,10 +2830,10 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
         std::find(assigned.begin(), assigned.end(), e.name) != assigned.end())
       return true;
     for (const mir::Expr& a : e.args)
-      if (moves(a)) return true;
+      if (self(self, a)) return true;
     return false;
   };
-  const bool moving_bound = moves(s.upper) || effect_bound;
+  const bool moving_bound = moves(moves, s.upper) || effect_bound;
   const bool must_unroll =
       roll_first_ && unroll_loops_ && unroll_loops_->count(origin(&s)) != 0;
   const bool roll = roll_first_ && !must_unroll;
@@ -3329,13 +3333,15 @@ void Lowerer::fold_exiting_while(const mir::Stmt& s, int64_t trip,
     if (c.kv[0] == 0.0) return;
     push_scope();
     bool continued = false;
-    const std::function<void()> next_trip = [&] {
+    const auto next_trip = [&] {
       Scope body_scope = std::move(scopes_.back());
       scopes_.pop_back();
       fold_exiting_while(s, trip + 1, nested + 1);
       scopes_.push_back(std::move(body_scope));
     };
-    stmts(s.body, 0, has_continue ? nullptr : &next_trip, &continued);
+    stmts(s.body, 0,
+          has_continue ? FunctionRef<void()>{} : FunctionRef<void()>(next_trip),
+          &continued);
     pop_scope();
     if (continued) return;
     set_flag(kContinue, 0);
@@ -3413,7 +3419,7 @@ bool Lowerer::version_extent(const std::vector<mir::Stmt>& list, size_t k,
     const std::vector<long> ordered(values.begin(), values.end());
     const size_t saved = extent_versions_;
     extent_versions_ *= ordered.size();
-    std::function<void(size_t)> version = [&](size_t i) {
+    auto version = [&](auto&& self, size_t i) -> void {
       const auto lower = [&] {
         std::vector<mir::Stmt>& copy =
             versioned_lists_.emplace_back(list.begin() + (std::ptrdiff_t)k,
@@ -3452,9 +3458,9 @@ bool Lowerer::version_extent(const std::vector<mir::Stmt>& list, size_t k,
       if (i + 1 == ordered.size()) return lower();
       runtime_if(
           as_i1(compare(CmpOp::Eq, n, known_scalar((double)ordered[i], true))),
-          lower, [&] { version(i + 1); });
+          lower, [&] { self(self, i + 1); });
     };
-    version(0);
+    version(version, 0);
     extent_versions_ = saved;
     return true;
   }
@@ -3462,7 +3468,7 @@ bool Lowerer::version_extent(const std::vector<mir::Stmt>& list, size_t k,
 }
 
 void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from,
-                    const std::function<void()>* after_clear, bool* continued) {
+                    FunctionRef<void()> after_clear, bool* continued) {
   for (size_t k = from; k < list.size(); ++k) {
     if (version_extent(list, k)) return;
     const RegionId region = b_.current_region();
@@ -3481,13 +3487,13 @@ void Lowerer::stmts(const std::vector<mir::Stmt>& list, size_t from,
             if (k + 1 < list.size())
               stmts(list, k + 1, after_clear, nullptr);
             else
-              (*after_clear)();
+              after_clear();
           },
           [&] { set_only_flag(); });
       return;
     }
   }
-  if (after_clear && from > 0) (*after_clear)();
+  if (after_clear && from > 0) after_clear();
 }
 
 void Lowerer::stmt(const mir::Stmt& s) {
@@ -6457,7 +6463,7 @@ Lowerer::Selection Lowerer::select(const Val& base,
   // Each cell's position in each runtime multi-index.
   std::vector<std::vector<int32_t>> dyn_of_cell(dyn_values.size());
   std::vector<int64_t> at(dyn_values.size(), 0);
-  std::function<void(size_t, int64_t)> walk = [&](size_t d, int64_t off) {
+  auto walk = [&](auto&& self, size_t d, int64_t off) -> void {
     if (d == order.size()) {
       sel.offsets.push_back(off);
       for (size_t q = 0; q < at.size(); ++q)
@@ -6468,13 +6474,13 @@ Lowerer::Selection Lowerer::select(const Val& base,
     for (int64_t p : pos[a]) {
       if (dyn_slot[a] >= 0) {
         at[(size_t)dyn_slot[a]] = p;
-        walk(d + 1, off);
+        self(self, d + 1, off);
       } else {
-        walk(d + 1, off + p * stride[a]);
+        self(self, d + 1, off + p * stride[a]);
       }
     }
   };
-  walk(0, 0);
+  walk(walk, 0, 0);
   if (!sel.offsets.empty())
     for (size_t a = 0; a < n_axes; ++a) {
       if (dyn_slot[a] < 0) continue;
@@ -7739,9 +7745,8 @@ Val Lowerer::rng(const mir::Expr& e) {
   return out;
 }
 
-Val Lowerer::int_elementwise(
-    const Val& a, const Val* b,
-    const std::function<Val(const Val&, const Val*)>& f) {
+Val Lowerer::int_elementwise(const Val& a, const Val* b,
+                             FunctionRef<Val(const Val&, const Val*)> f) {
   const Val& shape = a.scalar() && b ? *b : a;
   if (b && !a.scalar() && !b->scalar() && a.len != b->len)
     refuse("elementwise operands of different sizes");
@@ -7778,7 +7783,7 @@ Val Lowerer::int_elementwise(
   return out;
 }
 
-Val Lowerer::fold_or_defer(const std::function<double()>& f, bool is_int) {
+Val Lowerer::fold_or_defer(FunctionRef<double()> f, bool is_int) {
   std::optional<std::pair<MessageError, std::string>> deferred;
   try {
     return known_scalar(f(), is_int);
@@ -8771,8 +8776,7 @@ ValueId prune_additive_terms(
   };
 
   // First pass: record def_op, def_reg, def_out, use_count.
-  std::function<void(RegionId, size_t)> index_region = [&](RegionId r,
-                                                           size_t from) {
+  auto index_region = [&](auto&& self, RegionId r, size_t from) -> void {
     const auto& ops = m.region(r).ops;
     for (size_t i = from; i < ops.size(); ++i) {
       const OpId oi = ops[i];
@@ -8784,154 +8788,153 @@ ValueId prune_additive_terms(
         def_reg[out.v] = r;
         def_out[out.v] = j;
       }
-      for (int k = 0; k < op.n_regions; ++k) index_region(op.region_id(k), 0);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), 0);
     }
   };
-  index_region(root_r, start_op);
+  index_region(index_region, root_r, start_op);
   // Count the returned value itself as one use so a value that is both
   // returned and read by another op (e.g. square(z)) is never treated as
   // single-use.
   ++use_count[result.v];
 
   // Second pass: propagate dep and nonfinite (with fixpoint on For/While).
-  std::function<void(RegionId, size_t, bool&)> analyze_region =
-      [&](RegionId r, size_t from, bool& changed) {
-        const auto& ops = m.region(r).ops;
-        for (size_t i = from; i < ops.size(); ++i) {
-          const OpId oi = ops[i];
-          const Op op = m.op(oi);
-          switch (op.kind) {
-            case OpKind::Const: {
-              const ValueId out = m.out(op, 0);
-              const bool nf =
-                  op.aux < m.pool.size() && !std::isfinite(m.pool[op.aux]);
-              join_val(out, 0u, nf, changed);
-              break;
-            }
-            case OpKind::Rng: {
-              for (int j = 0; j < op.n_out; ++j)
-                join_val(m.out(op, j), ~0u, false, changed);
-              break;
-            }
-            case OpKind::If: {
-              for (int k = 0; k < op.n_regions; ++k)
-                analyze_region(op.region_id(k), 0, changed);
-              const uint32_t cd = dep_of(m.in(op, 0));
-              const bool cnf = nf_of(m.in(op, 0));
-              for (int j = 0; j < op.n_out; ++j) {
-                uint32_t d = cd;
-                bool nf = cnf;
-                for (int k = 0; k < op.n_regions; ++k) {
-                  const Region& arm = m.region(op.region_id(k));
-                  if (!arm.ops.empty()) {
-                    const Op y = m.op(arm.ops.back());
-                    if (y.kind == OpKind::Yield && j < y.n_in) {
-                      d |= dep_of(m.in(y, j));
-                      nf = nf || nf_of(m.in(y, j));
-                    }
-                  }
-                }
-                join_val(m.out(op, j), d, nf, changed);
-              }
-              break;
-            }
-            case OpKind::For: {
-              const Region& body = m.region(op.region_id(0));
-              const uint32_t bd = dep_of(m.in(op, 0)) | dep_of(m.in(op, 1));
-              const bool bnf = nf_of(m.in(op, 0)) || nf_of(m.in(op, 1));
-              if (!body.args.empty()) join_val(body.args[0], bd, bnf, changed);
-              for (size_t k = 1; k < body.args.size(); ++k) {
-                const ValueId init = m.in(op, 2 + (int)(k - 1));
-                join_val(body.args[k], dep_of(init), nf_of(init), changed);
-              }
-              for (;;) {
-                bool loop_changed = false;
-                analyze_region(op.region_id(0), 0, loop_changed);
-                if (!body.ops.empty()) {
-                  const Op y = m.op(body.ops.back());
-                  if (y.kind == OpKind::Yield) {
-                    for (size_t k = 1; k < body.args.size(); ++k) {
-                      if ((int)(k - 1) < y.n_in) {
-                        const ValueId w = m.in(y, (int)(k - 1));
-                        join_val(body.args[k], dep_of(w), nf_of(w),
-                                 loop_changed);
-                      }
-                    }
-                  }
-                }
-                if (!loop_changed) break;
-                changed = true;
-              }
-              for (int j = 0; j < op.n_out; ++j) {
-                const ValueId init = m.in(op, 2 + j);
-                uint32_t d = bd | dep_of(init);
-                bool nf = bnf || nf_of(init);
-                if ((size_t)(j + 1) < body.args.size()) {
-                  d |= dep_of(body.args[(size_t)j + 1]);
-                  nf = nf || nf_of(body.args[(size_t)j + 1]);
-                }
-                join_val(m.out(op, j), d, nf, changed);
-              }
-              break;
-            }
-            case OpKind::While: {
-              const Region& r0 = m.region(op.region_id(0));
-              const Region& r1 = m.region(op.region_id(1));
-              for (size_t k = 0; k < r0.args.size() && (int)k < op.n_in; ++k) {
-                const ValueId init = m.in(op, (int)k);
-                join_val(r0.args[k], dep_of(init), nf_of(init), changed);
-              }
-              for (;;) {
-                bool loop_changed = false;
-                analyze_region(op.region_id(0), 0, loop_changed);
-                analyze_region(op.region_id(1), 0, loop_changed);
-                const Op yb = m.op(r0.ops.back());
-                const Op ya = m.op(r1.ops.back());
-                for (size_t k = 0; k < r1.args.size(); ++k) {
-                  if ((int)(k + 1) < yb.n_in) {
-                    const ValueId w = m.in(yb, (int)(k + 1));
-                    join_val(r1.args[k], dep_of(w), nf_of(w), loop_changed);
-                  }
-                }
-                for (size_t k = 0; k < r0.args.size(); ++k) {
-                  if ((int)k < ya.n_in) {
-                    const ValueId w = m.in(ya, (int)k);
-                    join_val(r0.args[k], dep_of(w), nf_of(w), loop_changed);
-                  }
-                }
-                if (!loop_changed) break;
-                changed = true;
-              }
-              const Op yb = m.op(r0.ops.back());
-              const uint32_t cd = yb.n_in > 0 ? dep_of(m.in(yb, 0)) : 0u;
-              const bool cnf = yb.n_in > 0 && nf_of(m.in(yb, 0));
-              for (int j = 0; j < op.n_out; ++j) {
-                uint32_t d = cd;
-                bool nf = cnf;
-                if (j + 1 < yb.n_in) {
-                  d |= dep_of(m.in(yb, j + 1));
-                  nf = nf || nf_of(m.in(yb, j + 1));
-                }
-                join_val(m.out(op, j), d, nf, changed);
-              }
-              break;
-            }
-            default: {
-              uint32_t d = 0u;
-              bool nf = false;
-              for (int k = 0; k < op.n_in; ++k) {
-                d |= dep_of(m.in(op, k));
-                nf = nf || nf_of(m.in(op, k));
-              }
-              for (int j = 0; j < op.n_out; ++j)
-                join_val(m.out(op, j), d, nf, changed);
-              break;
-            }
-          }
+  auto analyze_region = [&](auto&& self, RegionId r, size_t from,
+                            bool& changed) -> void {
+    const auto& ops = m.region(r).ops;
+    for (size_t i = from; i < ops.size(); ++i) {
+      const OpId oi = ops[i];
+      const Op op = m.op(oi);
+      switch (op.kind) {
+        case OpKind::Const: {
+          const ValueId out = m.out(op, 0);
+          const bool nf =
+              op.aux < m.pool.size() && !std::isfinite(m.pool[op.aux]);
+          join_val(out, 0u, nf, changed);
+          break;
         }
-      };
+        case OpKind::Rng: {
+          for (int j = 0; j < op.n_out; ++j)
+            join_val(m.out(op, j), ~0u, false, changed);
+          break;
+        }
+        case OpKind::If: {
+          for (int k = 0; k < op.n_regions; ++k)
+            self(self, op.region_id(k), 0, changed);
+          const uint32_t cd = dep_of(m.in(op, 0));
+          const bool cnf = nf_of(m.in(op, 0));
+          for (int j = 0; j < op.n_out; ++j) {
+            uint32_t d = cd;
+            bool nf = cnf;
+            for (int k = 0; k < op.n_regions; ++k) {
+              const Region& arm = m.region(op.region_id(k));
+              if (!arm.ops.empty()) {
+                const Op y = m.op(arm.ops.back());
+                if (y.kind == OpKind::Yield && j < y.n_in) {
+                  d |= dep_of(m.in(y, j));
+                  nf = nf || nf_of(m.in(y, j));
+                }
+              }
+            }
+            join_val(m.out(op, j), d, nf, changed);
+          }
+          break;
+        }
+        case OpKind::For: {
+          const Region& body = m.region(op.region_id(0));
+          const uint32_t bd = dep_of(m.in(op, 0)) | dep_of(m.in(op, 1));
+          const bool bnf = nf_of(m.in(op, 0)) || nf_of(m.in(op, 1));
+          if (!body.args.empty()) join_val(body.args[0], bd, bnf, changed);
+          for (size_t k = 1; k < body.args.size(); ++k) {
+            const ValueId init = m.in(op, 2 + (int)(k - 1));
+            join_val(body.args[k], dep_of(init), nf_of(init), changed);
+          }
+          for (;;) {
+            bool loop_changed = false;
+            self(self, op.region_id(0), 0, loop_changed);
+            if (!body.ops.empty()) {
+              const Op y = m.op(body.ops.back());
+              if (y.kind == OpKind::Yield) {
+                for (size_t k = 1; k < body.args.size(); ++k) {
+                  if ((int)(k - 1) < y.n_in) {
+                    const ValueId w = m.in(y, (int)(k - 1));
+                    join_val(body.args[k], dep_of(w), nf_of(w), loop_changed);
+                  }
+                }
+              }
+            }
+            if (!loop_changed) break;
+            changed = true;
+          }
+          for (int j = 0; j < op.n_out; ++j) {
+            const ValueId init = m.in(op, 2 + j);
+            uint32_t d = bd | dep_of(init);
+            bool nf = bnf || nf_of(init);
+            if ((size_t)(j + 1) < body.args.size()) {
+              d |= dep_of(body.args[(size_t)j + 1]);
+              nf = nf || nf_of(body.args[(size_t)j + 1]);
+            }
+            join_val(m.out(op, j), d, nf, changed);
+          }
+          break;
+        }
+        case OpKind::While: {
+          const Region& r0 = m.region(op.region_id(0));
+          const Region& r1 = m.region(op.region_id(1));
+          for (size_t k = 0; k < r0.args.size() && (int)k < op.n_in; ++k) {
+            const ValueId init = m.in(op, (int)k);
+            join_val(r0.args[k], dep_of(init), nf_of(init), changed);
+          }
+          for (;;) {
+            bool loop_changed = false;
+            self(self, op.region_id(0), 0, loop_changed);
+            self(self, op.region_id(1), 0, loop_changed);
+            const Op yb = m.op(r0.ops.back());
+            const Op ya = m.op(r1.ops.back());
+            for (size_t k = 0; k < r1.args.size(); ++k) {
+              if ((int)(k + 1) < yb.n_in) {
+                const ValueId w = m.in(yb, (int)(k + 1));
+                join_val(r1.args[k], dep_of(w), nf_of(w), loop_changed);
+              }
+            }
+            for (size_t k = 0; k < r0.args.size(); ++k) {
+              if ((int)k < ya.n_in) {
+                const ValueId w = m.in(ya, (int)k);
+                join_val(r0.args[k], dep_of(w), nf_of(w), loop_changed);
+              }
+            }
+            if (!loop_changed) break;
+            changed = true;
+          }
+          const Op yb = m.op(r0.ops.back());
+          const uint32_t cd = yb.n_in > 0 ? dep_of(m.in(yb, 0)) : 0u;
+          const bool cnf = yb.n_in > 0 && nf_of(m.in(yb, 0));
+          for (int j = 0; j < op.n_out; ++j) {
+            uint32_t d = cd;
+            bool nf = cnf;
+            if (j + 1 < yb.n_in) {
+              d |= dep_of(m.in(yb, j + 1));
+              nf = nf || nf_of(m.in(yb, j + 1));
+            }
+            join_val(m.out(op, j), d, nf, changed);
+          }
+          break;
+        }
+        default: {
+          uint32_t d = 0u;
+          bool nf = false;
+          for (int k = 0; k < op.n_in; ++k) {
+            d |= dep_of(m.in(op, k));
+            nf = nf || nf_of(m.in(op, k));
+          }
+          for (int j = 0; j < op.n_out; ++j)
+            join_val(m.out(op, j), d, nf, changed);
+          break;
+        }
+      }
+    }
+  };
   bool dummy_changed = false;
-  analyze_region(root_r, start_op, dummy_changed);
+  analyze_region(analyze_region, root_r, start_op, dummy_changed);
 
   // Exact complement partition between DropIfDisjoint (loop / propto) and
   // DropIfTouches (once): a leaf term belongs to `once` iff it is finite and
@@ -8979,8 +8982,7 @@ ValueId prune_additive_terms(
   // (e.g. hoisting shared subexpressions), while in-place region rewrites
   // (If/For) require `cur_mutate` (every ancestor from `result`, plus `v`
   // itself, has use_count <= 1) so no nonlinear/shared consumer is corrupted.
-  std::function<ValueId(ValueId, bool)> prune =
-      [&](ValueId v, bool can_mutate) -> ValueId {
+  auto prune = [&](auto&& self, ValueId v, bool can_mutate) -> ValueId {
     if (!v.valid()) return ValueId{};
     if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
       return ValueId{};
@@ -9005,8 +9007,8 @@ ValueId prune_additive_terms(
       handled = true;
       const ValueId lhs = m.in(op, 0);
       const ValueId rhs = m.in(op, 1);
-      const ValueId pl = prune(lhs, cur_mutate);
-      const ValueId pr = prune(rhs, cur_mutate);
+      const ValueId pl = self(self, lhs, cur_mutate);
+      const ValueId pr = self(self, rhs, cur_mutate);
       if ((BinaryOp)op.sub == BinaryOp::Add) {
         if (!pl.valid() && !pr.valid())
           res = ValueId{};
@@ -9037,7 +9039,7 @@ ValueId prune_additive_terms(
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64) {
       handled = true;
       const ValueId arg = m.in(op, 0);
-      const ValueId pa = prune(arg, cur_mutate);
+      const ValueId pa = self(self, arg, cur_mutate);
       if (!pa.valid())
         res = ValueId{};
       else if (pa == arg)
@@ -9052,8 +9054,8 @@ ValueId prune_additive_terms(
         handled = true;
         const ValueId tv = m.in(op, 1);
         const ValueId fv = m.in(op, 2);
-        const ValueId pt = prune(tv, cur_mutate);
-        const ValueId pf = prune(fv, cur_mutate);
+        const ValueId pt = self(self, tv, cur_mutate);
+        const ValueId pf = self(self, fv, cur_mutate);
         if (!pt.valid() && !pf.valid())
           res = ValueId{};
         else if (pt == tv && pf == fv)
@@ -9076,8 +9078,8 @@ ValueId prune_additive_terms(
         const OpId y1_oi = m.region(r1).ops.back();
         const ValueId yt = m.in(m.op(y0_oi), j);
         const ValueId yf = m.in(m.op(y1_oi), j);
-        const ValueId pt = prune(yt, cur_mutate);
-        const ValueId pf = prune(yf, cur_mutate);
+        const ValueId pt = self(self, yt, cur_mutate);
+        const ValueId pf = self(self, yf, cur_mutate);
         handled = true;
         if (!pt.valid() && !pf.valid()) {
           res = ValueId{};
@@ -9128,9 +9130,9 @@ ValueId prune_additive_terms(
             // `next` must also be single-use: otherwise mutating `delta` in
             // place would corrupt other consumers of `next` (e.g. square(next)
             // or a pinned check inside the loop body).
-            const ValueId p_init = prune(init, cur_mutate);
+            const ValueId p_init = self(self, init, cur_mutate);
             const ValueId p_delta =
-                prune(delta, cur_mutate && use_count[next.v] <= 1);
+                self(self, delta, cur_mutate && use_count[next.v] <= 1);
             if (!p_init.valid() && !p_delta.valid()) {
               res = ValueId{};
             } else if (!p_delta.valid()) {
@@ -9167,32 +9169,32 @@ ValueId prune_additive_terms(
     return res;
   };
 
-  const ValueId final_res = prune(result, use_count[result.v] <= 1);
+  const ValueId final_res = prune(prune, result, use_count[result.v] <= 1);
 
   // Sweep pure dead math ops in root_r[start_op..) after additive pruning.
   // Never remove any op with kEffect, kKeepUnread, kMayThrow,
   // kTraitSideEffect, or kTraitMayThrow; proven-safe normalizing-constant math
   // (e.g. OP_LCHOOSE, BinaryOp::Lbeta under dominating domain guards) is
   // cleared by prove_no_throw and removed by DCE.
-  std::function<bool(OpId)> has_side_effect = [&](OpId oi) -> bool {
+  auto has_side_effect = [&](auto&& self, OpId oi) -> bool {
     const Op op = m.op(oi);
     if ((op.flags & (kEffect | kKeepUnread | kMayThrow)) != 0 ||
         (op_traits(op.kind).traits & (kTraitSideEffect | kTraitMayThrow)) != 0)
       return true;
     for (int k = 0; k < op.n_regions; ++k) {
       for (OpId sub : m.region(op.region_id(k)).ops) {
-        if (has_side_effect(sub)) return true;
+        if (self(self, sub)) return true;
       }
     }
     return false;
   };
   std::set<uint32_t> live;
   if (final_res.valid()) live.insert(final_res.v);
-  std::function<void(OpId)> mark_inputs = [&](OpId oi) {
+  auto mark_inputs = [&](auto&& self, OpId oi) -> void {
     const Op op = m.op(oi);
     for (int k = 0; k < op.n_in; ++k) live.insert(m.in(op, k).v);
     for (int k = 0; k < op.n_regions; ++k) {
-      for (OpId sub : m.region(op.region_id(k)).ops) mark_inputs(sub);
+      for (OpId sub : m.region(op.region_id(k)).ops) self(self, sub);
     }
   };
   auto& rops = m.region(root_r).ops;
@@ -9200,13 +9202,13 @@ ValueId prune_additive_terms(
   for (size_t i = rops.size(); i > start_op; --i) {
     const OpId oi = rops[i - 1];
     const Op op = m.op(oi);
-    bool needed = has_side_effect(oi);
+    bool needed = has_side_effect(has_side_effect, oi);
     for (int j = 0; !needed && j < op.n_out; ++j) {
       if (live.count(m.out(op, j).v)) needed = true;
     }
     if (needed) {
       keep_op[i - 1 - start_op] = 1;
-      mark_inputs(oi);
+      mark_inputs(mark_inputs, oi);
     }
   }
   size_t w = start_op;
@@ -12648,8 +12650,7 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
   // (not merely a non-literal data variable like `y[1:N]`, which belongs on
   // the vectorized static kernel path). Pure syntax/scope check only — NEVER
   // call try_int()/expr() here, or effectful bounds like lo_lp(x) run twice!
-  std::function<bool(const mir::Expr&)> is_known_int_pure =
-      [&](const mir::Expr& ex) -> bool {
+  auto is_known_int_pure = [&](auto&& self, const mir::Expr& ex) -> bool {
     if (ex.kind == mir::Expr::LitInt) return true;
     if (ex.kind == mir::Expr::Var) {
       if (const Binding* b = lookup(ex.name))
@@ -12661,27 +12662,26 @@ std::optional<Val> Lowerer::runtime_slice_loop(const mir::Expr& e) {
         (ex.name == "Plus__" || ex.name == "Minus__" || ex.name == "Times__" ||
          ex.name == "PMinus__" || ex.name == "PPlus__")) {
       for (const mir::Expr& sub : ex.args)
-        if (!is_known_int_pure(sub)) return false;
+        if (!self(self, sub)) return false;
       return true;
     }
     return false;
   };
-  std::function<bool(const mir::Expr&)> has_unknown_slice =
-      [&](const mir::Expr& n) -> bool {
+  auto has_unknown_slice = [&](auto&& self, const mir::Expr& n) -> bool {
     if (is_1d_slice_expr(n)) {
-      if (is_known_int_pure(n.args[1].args[0]) &&
-          is_known_int_pure(n.args[1].args[1]))
+      if (is_known_int_pure(is_known_int_pure, n.args[1].args[0]) &&
+          is_known_int_pure(is_known_int_pure, n.args[1].args[1]))
         return false;
       if (is_fixed_width_affine_slice_pure(n)) return false;
       return true;
     }
     for (const mir::Expr& sub : n.args)
-      if (has_unknown_slice(sub)) return true;
+      if (self(self, sub)) return true;
     return false;
   };
   bool any_unknown = false;
   for (const mir::Expr& a : e.args)
-    if (has_unknown_slice(a)) any_unknown = true;
+    if (has_unknown_slice(has_unknown_slice, a)) any_unknown = true;
   if (!any_unknown) return std::nullopt;
 
   // Each leaf in the argument trees is evaluated ONCE in source order.

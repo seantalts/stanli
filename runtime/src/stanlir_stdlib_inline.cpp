@@ -16,7 +16,6 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -72,22 +71,21 @@ ValueId extract_reject_pred_from_emitted(Builder& b, size_t start_idx) {
       pred = b.binary(BinaryOp::Or, pred, c);
   };
 
-  std::function<void(const std::vector<OpId>&)> process =
-      [&](const std::vector<OpId>& ops) {
-        for (OpId oi : ops) {
-          const Op op = m.op(oi);
-          if (op.kind == OpKind::Yield) continue;
-          if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
-              stdlib_region_always_rejects(m, op.region_id(0))) {
-            or_pred(m.in(op, 0));
-            const std::vector<OpId> else_ops = m.region(op.region_id(1)).ops;
-            process(else_ops);
-            continue;
-          }
-          m.region(r).ops.push_back(oi);
-        }
-      };
-  process(emitted);
+  auto process = [&](auto&& self, const std::vector<OpId>& ops) -> void {
+    for (OpId oi : ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Yield) continue;
+      if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
+          stdlib_region_always_rejects(m, op.region_id(0))) {
+        or_pred(m.in(op, 0));
+        const std::vector<OpId> else_ops = m.region(op.region_id(1)).ops;
+        self(self, else_ops);
+        continue;
+      }
+      m.region(r).ops.push_back(oi);
+    }
+  };
+  process(process, emitted);
   return pred.valid() ? pred : inline_const_i1(b, false);
 }
 
@@ -130,70 +128,67 @@ void simplify_emitted_inline_check(Builder& b, size_t start_idx,
                             m.region(r).ops.end());
   m.region(r).ops.resize(start_idx);
 
-  std::function<void(const std::vector<OpId>&)> process =
-      [&](const std::vector<OpId>& ops) {
-        for (OpId oi : ops) {
-          const Op op = m.op(oi);
-          if (op.kind == OpKind::Yield) continue;
-          if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
-              stdlib_region_always_rejects(m, op.region_id(0))) {
-            const RegionId rt = op.region_id(0);
-            const RegionId re = op.region_id(1);
-            const OpId rej = pick_check_reject_op(m, rt, is_vec_name);
-            if (rej.valid()) {
-              // The reject, after the straight-line ops of the branch that
-              // its message reads (constants the lowering made there).
-              std::vector<OpId> defs;
-              std::function<void(RegionId)> collect = [&](RegionId rr) {
-                for (OpId o : m.region(rr).ops) {
-                  const Op& d = m.op(o);
-                  if (d.n_regions > 0) {
-                    for (uint32_t k = 0; k < d.n_regions; ++k)
-                      collect(d.region_id(k));
-                  } else if (d.kind != OpKind::Yield &&
-                             d.kind != OpKind::Reject && d.n_out > 0) {
-                    defs.push_back(o);
-                  }
-                }
-              };
-              collect(rt);
-              std::unordered_set<uint32_t> need;
-              const Op& rop = m.op(rej);
-              for (int k = 0; k < (int)rop.n_in; ++k)
-                need.insert(m.in(rop, k).v);
-              std::vector<OpId> kept;
-              for (size_t k = defs.size(); k-- > 0;) {
-                const Op& d = m.op(defs[k]);
-                bool used = false;
-                for (int j = 0; j < (int)d.n_out; ++j)
-                  used |= need.count(m.out(d, j).v) > 0;
-                if (!used) continue;
-                kept.push_back(defs[k]);
-                for (int j = 0; j < (int)d.n_in; ++j) need.insert(m.in(d, j).v);
+  auto process = [&](auto&& self, const std::vector<OpId>& ops) -> void {
+    for (OpId oi : ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Yield) continue;
+      if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
+          stdlib_region_always_rejects(m, op.region_id(0))) {
+        const RegionId rt = op.region_id(0);
+        const RegionId re = op.region_id(1);
+        const OpId rej = pick_check_reject_op(m, rt, is_vec_name);
+        if (rej.valid()) {
+          // The reject, after the straight-line ops of the branch that
+          // its message reads (constants the lowering made there).
+          std::vector<OpId> defs;
+          auto collect = [&](auto&& collect_self, RegionId rr) -> void {
+            for (OpId o : m.region(rr).ops) {
+              const Op& d = m.op(o);
+              if (d.n_regions > 0) {
+                for (uint32_t k = 0; k < d.n_regions; ++k)
+                  collect_self(collect_self, d.region_id(k));
+              } else if (d.kind != OpKind::Yield && d.kind != OpKind::Reject &&
+                         d.n_out > 0) {
+                defs.push_back(o);
               }
-              std::vector<OpId> new_then(kept.rbegin(), kept.rend());
-              new_then.push_back(rej);
-              if (!m.region(rt).ops.empty() &&
-                  m.op(m.region(rt).ops.back()).kind == OpKind::Yield)
-                new_then.push_back(m.region(rt).ops.back());
-              m.region(rt).ops = std::move(new_then);
-
-              const std::vector<OpId> else_ops = m.region(re).ops;
-              std::vector<OpId> new_else;
-              if (!else_ops.empty() &&
-                  m.op(else_ops.back()).kind == OpKind::Yield)
-                new_else.push_back(else_ops.back());
-              m.region(re).ops = std::move(new_else);
-
-              m.region(r).ops.push_back(oi);
-              process(else_ops);
-              continue;
             }
+          };
+          collect(collect, rt);
+          std::unordered_set<uint32_t> need;
+          const Op& rop = m.op(rej);
+          for (int k = 0; k < (int)rop.n_in; ++k) need.insert(m.in(rop, k).v);
+          std::vector<OpId> kept;
+          for (size_t k = defs.size(); k-- > 0;) {
+            const Op& d = m.op(defs[k]);
+            bool used = false;
+            for (int j = 0; j < (int)d.n_out; ++j)
+              used |= need.count(m.out(d, j).v) > 0;
+            if (!used) continue;
+            kept.push_back(defs[k]);
+            for (int j = 0; j < (int)d.n_in; ++j) need.insert(m.in(d, j).v);
           }
+          std::vector<OpId> new_then(kept.rbegin(), kept.rend());
+          new_then.push_back(rej);
+          if (!m.region(rt).ops.empty() &&
+              m.op(m.region(rt).ops.back()).kind == OpKind::Yield)
+            new_then.push_back(m.region(rt).ops.back());
+          m.region(rt).ops = std::move(new_then);
+
+          const std::vector<OpId> else_ops = m.region(re).ops;
+          std::vector<OpId> new_else;
+          if (!else_ops.empty() && m.op(else_ops.back()).kind == OpKind::Yield)
+            new_else.push_back(else_ops.back());
+          m.region(re).ops = std::move(new_else);
+
           m.region(r).ops.push_back(oi);
+          self(self, else_ops);
+          continue;
         }
-      };
-  process(emitted);
+      }
+      m.region(r).ops.push_back(oi);
+    }
+  };
+  process(process, emitted);
 }
 
 // ---- The densities that runtime/stdlib/scalar defines (stdlib_mir.hpp),
@@ -556,7 +551,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 
   Builder b(m);
   int n_inlined = 0;
-  std::function<void(RegionId)> rewrite = [&](RegionId r) {
+  auto rewrite = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> orig_ops = m.region(r).ops;
     // A summed vectorized call whose only use is a TargetAdd that follows it
     // with no effect between: the loop adds to the target itself. Maps the
@@ -603,7 +598,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       const OpId oi = orig_ops[i];
       const Op op = m.op(oi);
       if (op.n_regions > 0) {
-        for (int k = 0; k < op.n_regions; ++k) rewrite(op.region_id(k));
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
         m.region(r).ops.push_back(oi);
         continue;
       }
@@ -701,7 +696,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       ++n_inlined;
     }
   };
-  rewrite(m.functions[fn_idx].body);
+  rewrite(rewrite, m.functions[fn_idx].body);
   // The densities have no kernel: a call that no emitter took cannot run.
   walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
