@@ -251,6 +251,21 @@ void structured_fwd(KernelCtx& ctx) {
   ctx.out2.data[0] = lp;
 }
 
+// rev/constraint/sum_to_zero_constrain.hpp's
+// internal::sum_to_zero_vector_backprop: y_adj[i * stride] for i < n, from
+// the n + 1 adjoints of the constrained vector.
+template <typename ZAdj>
+void sum_to_zero_vector_backprop(double* y_adj, int64_t stride, int64_t n,
+                                 const ZAdj& z_adj) {
+  double sum_u_adj = 0.0;
+  for (int64_t i = 0; i < n; ++i) {
+    const double m = static_cast<double>(i + 1);
+    sum_u_adj += z_adj(i);
+    const double v_adj = -z_adj(i + 1) * m;
+    y_adj[i * stride] += (v_adj + sum_u_adj) / std::sqrt(m * (m + 1));
+  }
+}
+
 // rev/constraint/simplex_constrain.hpp: the softmax pullback with the
 // Jacobian term, then internal::sum_to_zero_vector_backprop's loop, written
 // out so that z_adj needs no vector of its own.
@@ -262,53 +277,26 @@ void simplex_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
   double dot = 0.0;
   for (int64_t i = 0; i < inner_con; ++i) dot += seed[i] * res[i];
   const double c = dot + (double)inner_con * ctx.out2_adj;
-  const auto z_adj = [&](int64_t i) {
+  sum_to_zero_vector_backprop(y_adj, 1, inner_raw, [&](int64_t i) {
     return -res[i] * c + (res[i] * seed[i] + ctx.out2_adj);
-  };
-  double sum_u_adj = 0.0;
-  for (int64_t i = 0; i < inner_raw; ++i) {
-    const double n = (double)(i + 1);
-    sum_u_adj += z_adj(i);
-    const double v_adj = -z_adj(i + 1) * n;
-    y_adj[i] += (v_adj + sum_u_adj) / std::sqrt(n * (n + 1));
-  }
-}
-
-// rev/constraint/sum_to_zero_constrain.hpp's
-// internal::sum_to_zero_vector_backprop: y_adj[i * stride] for i < n, from
-// the n + 1 adjoints of the constrained vector.
-void sum_to_zero_vector_backprop(double* y_adj, int64_t stride, int64_t n,
-                                 const double* z_adj) {
-  double sum_u_adj = 0;
-  for (int64_t i = 0; i < n; ++i) {
-    const double m = static_cast<double>(i + 1);
-    sum_u_adj += z_adj[i];
-    const double v_adj = -z_adj[i + 1] * m;
-    const double w_adj = v_adj + sum_u_adj;
-    y_adj[i * stride] += w_adj / std::sqrt(m * (m + 1));
-  }
+  });
 }
 
 template <CallableTransformKind K>
 void ordered_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
                        int64_t inner_con) {
+  const bool is_ordered = K == CallableTransformKind::Ordered;
   const double* exp_x = ctx.scratch + b * inner_raw;
   const double* seed = ctx.out_adj_vec.data + b * inner_con;
   double* x_adj = ctx.in_adj[0].data + b * inner_raw;
   double rolling = 0.0;
-  if constexpr (K == CallableTransformKind::Ordered) {
-    for (int64_t n = inner_raw - 1; n > 0; --n) {
-      rolling += seed[n];
-      if (rolling != 0.0) x_adj[n] += exp_x[n - 1] * rolling;
-      x_adj[n] += ctx.out2_adj;
-    }
+  for (int64_t n = inner_raw - 1; n >= (is_ordered ? 1 : 0); --n) {
+    rolling += seed[n];
+    if (rolling != 0.0) x_adj[n] += exp_x[is_ordered ? n - 1 : n] * rolling;
+    x_adj[n] += ctx.out2_adj;
+  }
+  if constexpr (is_ordered) {
     if (inner_raw > 0) x_adj[0] += rolling + seed[0];
-  } else {
-    for (int64_t n = inner_raw - 1; n >= 0; --n) {
-      rolling += seed[n];
-      if (rolling != 0.0) x_adj[n] += exp_x[n] * rolling;
-      x_adj[n] += ctx.out2_adj;
-    }
   }
 }
 
@@ -371,7 +359,8 @@ void stochastic_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
       pre[k] = -x[at(g, k)] * scale +
                (x[at(g, k)] * (0.0 + seed[at(g, k)]) + lp_adj);
     std::fill_n(adj, width - 1, 0.0);
-    sum_to_zero_vector_backprop(adj, 1, width - 1, pre);
+    sum_to_zero_vector_backprop(adj, 1, width - 1,
+                                [&](int64_t i) { return pre[i]; });
     for (int64_t k = 0; k + 1 < width; ++k) y_adj[raw_at(g, k)] += adj[k];
   }
 }
@@ -405,6 +394,20 @@ void sum_to_zero_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
       d_ax -= dI;
     }
   }
+}
+
+// Reverse callback of rev multiply_lower_tri_self_transpose: (G' + G) * L.
+Eigen::Map<Eigen::MatrixXd> lower_tri_self_transpose_bwd(
+    ScratchArena* arena, const Eigen::Map<Eigen::MatrixXd>& L,
+    const double* seed, int64_t K) {
+  const size_t cells = static_cast<size_t>(K * K);
+  Eigen::Map<Eigen::MatrixXd> res_adj(arena->alloc<double>(cells), K, K);
+  for (size_t i = 0; i < cells; ++i) res_adj.data()[i] = 0.0 + seed[i];
+  Eigen::Map<Eigen::MatrixXd> sym(arena->alloc<double>(cells), K, K);
+  sym.noalias() = res_adj.transpose() + res_adj;
+  Eigen::Map<Eigen::MatrixXd> L_adj(arena->alloc<double>(cells), K, K);
+  L_adj.noalias() = sym * L.triangularView<Eigen::Lower>();
+  return L_adj;
 }
 
 // The reverse pass of prim corr_matrix_constrain(x, K, lp) over scalar
@@ -465,16 +468,8 @@ void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
   }
   L(K - 1, K - 1) = std::sqrt(acc[K - 2]);
 
-  // multiply_lower_tri_self_transpose's callback, the same Eigen expression.
-  Eigen::Map<Eigen::MatrixXd> res_adj(
-      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
-  for (int64_t i = 0; i < cells; ++i) res_adj.data()[i] = 0.0 + seed[i];
-  Eigen::Map<Eigen::MatrixXd> sym(
-      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
-  sym.noalias() = res_adj.transpose() + res_adj;
-  Eigen::Map<Eigen::MatrixXd> L_adj(
-      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
-  L_adj.noalias() = sym * L.triangularView<Eigen::Lower>();
+  Eigen::Map<Eigen::MatrixXd> L_adj =
+      lower_tri_self_transpose_bwd(arena, L, seed, K);
   for (int64_t e = 0; e < K - 1; ++e) z_adj[e] += L_adj(e + 1, 0);
 
   // read_corr_L(CPCs, K), reversed. acc_adj holds the adjoint of the latest
@@ -518,6 +513,10 @@ void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
 
   // read_corr_L's Jacobian: log_prob += 0.5 * sum over all but the last CPC
   // of (K - k - 1) * log1m(square(CPC)).
+  const auto add_log1m_sq = [&](int64_t p, double log_adj) {
+    const double sq_adj = 0.0 + log_adj / (z[p] * z[p] - 1.0);
+    z_adj[p] += sq_adj * 2.0 * z[p];
+  };
   if (K > 2) {
     const double acc_lp_adj = 0.0 + (0.0 + lp_adj) * 0.5;
     int64_t pos = raw - 2;
@@ -525,9 +524,7 @@ void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
       for (int64_t i = K; i >= k + 1; --i, --pos) {
         const int64_t f = K - k - 1;
         const double term_adj = 0.0 + acc_lp_adj;
-        const double log_adj = f == 1 ? term_adj : 0.0 + term_adj * (double)f;
-        const double sq_adj = 0.0 + log_adj / (z[pos] * z[pos] - 1.0);
-        z_adj[pos] += sq_adj * 2.0 * z[pos];
+        add_log1m_sq(pos, f == 1 ? term_adj : 0.0 + term_adj * (double)f);
       }
     }
   }
@@ -535,10 +532,7 @@ void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
   // corr_constrain: lp += sum(log1m(square(tanh(y)))), then tanh.
   double* y_adj = ctx.in_adj[0].data + b * raw;
   const double log_adj = 0.0 + (0.0 + lp_adj);
-  for (int64_t i = raw - 1; i >= 0; --i) {
-    const double sq_adj = 0.0 + log_adj / (z[i] * z[i] - 1.0);
-    z_adj[i] += sq_adj * 2.0 * z[i];
-  }
+  for (int64_t i = raw - 1; i >= 0; --i) add_log1m_sq(i, log_adj);
   for (int64_t i = raw - 1; i >= 0; --i) {
     const double c = std::cosh(y[i]);
     y_adj[i] += 0.0 + z_adj[i] / (c * c);
@@ -622,16 +616,8 @@ void cov_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t inner_raw,
     for (int64_t j = 0; j < m; ++j) L(m, j) = y[idx++];
     L(m, m) = std::exp(y[idx++]);
   }
-  Eigen::Map<Eigen::MatrixXd> res_adj(
-      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
-  const double* seed = ctx.out_adj_vec.data + b * inner_con;
-  for (int64_t i = 0; i < cells; ++i) res_adj.data()[i] = 0.0 + seed[i];
-  Eigen::Map<Eigen::MatrixXd> sym(
-      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
-  sym.noalias() = res_adj.transpose() + res_adj;
-  Eigen::Map<Eigen::MatrixXd> L_adj(
-      arena->alloc<double>(static_cast<size_t>(cells)), K, K);
-  L_adj.noalias() = sym * L.triangularView<Eigen::Lower>();
+  Eigen::Map<Eigen::MatrixXd> L_adj = lower_tri_self_transpose_bwd(
+      arena, L, ctx.out_adj_vec.data + b * inner_con, K);
   const double lp_adj = 0.0 + ctx.out2_adj;
   double* y_adj = ctx.in_adj[0].data + b * inner_raw;
   idx = 0;
@@ -679,7 +665,8 @@ void structured_bwd(KernelCtx& ctx) {
       for (int64_t i = 0; i < inner_con; ++i)
         z_adj[i] = 0.0 + ctx.out_adj_vec.data[b * inner_con + i];
       sum_to_zero_vector_backprop(ctx.in_adj[0].data + b * inner_raw, 1,
-                                  inner_raw, z_adj);
+                                  inner_raw,
+                                  [&](int64_t i) { return z_adj[i]; });
     } else if constexpr (K == CallableTransformKind::SumToZero) {
       sum_to_zero_matrix_bwd_batch(ctx, b, inner_raw, inner_con);
     } else if constexpr (K == CallableTransformKind::Ordered ||
@@ -1160,19 +1147,7 @@ void free_structured_bwd(KernelCtx& ctx) {
     const double* seed = ctx.out_adj_vec.data + b * out_leaf;
     double* in_adj = ctx.in_adj[0].data + b * in_leaf;
     switch (kind) {
-      case CallableTransformKind::Ordered: {
-        ScratchMark inner(scratch.arena());
-        double* local =
-            inner.arena()->alloc_zero<double>(static_cast<size_t>(in_leaf));
-        for (int64_t i = in_leaf - 1; i >= 1; --i) {
-          const double t = (0.0 + seed[i]) / (in[i] - in[i - 1]);
-          local[i] += t;
-          local[i - 1] -= t;
-        }
-        local[0] += 0.0 + seed[0];
-        for (int64_t i = 0; i < in_leaf; ++i) in_adj[i] += local[i];
-        break;
-      }
+      case CallableTransformKind::Ordered:
       case CallableTransformKind::PositiveOrdered: {
         ScratchMark inner(scratch.arena());
         double* local =
@@ -1182,7 +1157,9 @@ void free_structured_bwd(KernelCtx& ctx) {
           local[i] += t;
           local[i - 1] -= t;
         }
-        local[0] += (0.0 + seed[0]) / in[0];
+        local[0] += kind == CallableTransformKind::Ordered
+                        ? (0.0 + seed[0])
+                        : (0.0 + seed[0]) / in[0];
         for (int64_t i = 0; i < in_leaf; ++i) in_adj[i] += local[i];
         break;
       }
@@ -1246,15 +1223,21 @@ void free_structured_bwd(KernelCtx& ctx) {
 // constrain_leaf per batch. All inputs (values and bounds) and outputs are in
 // StanLIR graph order (outer-major arrays, column-major matrix leaves), which
 // matches the arena leaf order.
-void init_unconstrain_fwd(KernelCtx& ctx) {
+template <bool Constrain>
+void init_transform_fwd(KernelCtx& ctx) {
   const auto* spec = static_cast<const InitTransformSpec*>(ctx.udata);
   if (spec == nullptr)
-    throw std::invalid_argument("OP_INIT_UNCONSTRAIN: missing spec");
+    throw std::invalid_argument(Constrain
+                                    ? "OP_INIT_CONSTRAIN: missing spec"
+                                    : "OP_INIT_UNCONSTRAIN: missing spec");
   if (spec->batches == 0 || spec->inner_con == 0) return;
-  const int64_t total_con = spec->batches * spec->inner_con;
-  const int64_t total_free = spec->batches * spec->inner_free;
-  if (ctx.n_in < 1 || ctx.in[0].len < total_con || ctx.out.len < total_free)
-    throw std::invalid_argument("OP_INIT_UNCONSTRAIN: span length mismatch");
+  const int64_t in_w = Constrain ? spec->inner_free : spec->inner_con;
+  const int64_t out_w = Constrain ? spec->inner_con : spec->inner_free;
+  if (ctx.n_in < 1 || ctx.in[0].len < spec->batches * in_w ||
+      ctx.out.len < spec->batches * out_w)
+    throw std::invalid_argument(
+        Constrain ? "OP_INIT_CONSTRAIN: span length mismatch"
+                  : "OP_INIT_UNCONSTRAIN: span length mismatch");
   std::vector<TransformArg> args;
   args.reserve(static_cast<size_t>(ctx.n_in - 1));
   for (int64_t b = 0; b < spec->batches; ++b) {
@@ -1275,9 +1258,12 @@ void init_unconstrain_fwd(KernelCtx& ctx) {
       }
     }
     try {
-      unconstrain_leaf(spec->kind, spec->leaf_dims,
-                       ctx.in[0].data + b * spec->inner_con, args,
-                       ctx.out.data + b * spec->inner_free);
+      if constexpr (Constrain)
+        constrain_leaf(spec->kind, spec->leaf_dims, ctx.in[0].data + b * in_w,
+                       args, ctx.out.data + b * out_w);
+      else
+        unconstrain_leaf(spec->kind, spec->leaf_dims, ctx.in[0].data + b * in_w,
+                         args, ctx.out.data + b * out_w);
     } catch (const CompileError&) {
       throw;
     } catch (const std::exception& e) {
@@ -1287,46 +1273,8 @@ void init_unconstrain_fwd(KernelCtx& ctx) {
   }
 }
 
-void init_constrain_fwd(KernelCtx& ctx) {
-  const auto* spec = static_cast<const InitTransformSpec*>(ctx.udata);
-  if (spec == nullptr)
-    throw std::invalid_argument("OP_INIT_CONSTRAIN: missing spec");
-  if (spec->batches == 0 || spec->inner_con == 0) return;
-  const int64_t total_free = spec->batches * spec->inner_free;
-  const int64_t total_con = spec->batches * spec->inner_con;
-  if (ctx.n_in < 1 || ctx.in[0].len < total_free || ctx.out.len < total_con)
-    throw std::invalid_argument("OP_INIT_CONSTRAIN: span length mismatch");
-  std::vector<TransformArg> args;
-  args.reserve(static_cast<size_t>(ctx.n_in - 1));
-  for (int64_t b = 0; b < spec->batches; ++b) {
-    args.clear();
-    for (int k = 1; k < ctx.n_in; ++k) {
-      const Desc& bound = ctx.in[k];
-      if (bound.len == 0)
-        throw CompileError("a bound of " + spec->name +
-                           " evaluated to nothing");
-      if (bound.len == 1) {
-        args.push_back(TransformArg{bound.data, 1});
-      } else {
-        if ((b + 1) * spec->inner_con > bound.len)
-          throw CompileError("a bound of " + spec->name +
-                             " is shorter than the value it bounds");
-        args.push_back(
-            TransformArg{bound.data + b * spec->inner_con, spec->inner_con});
-      }
-    }
-    try {
-      constrain_leaf(spec->kind, spec->leaf_dims,
-                     ctx.in[0].data + b * spec->inner_free, args,
-                     ctx.out.data + b * spec->inner_con);
-    } catch (const CompileError&) {
-      throw;
-    } catch (const std::exception& e) {
-      throw CompileError(std::string(e.what()) + " (starting value for " +
-                         spec->name + ")");
-    }
-  }
-}
+void init_unconstrain_fwd(KernelCtx& ctx) { init_transform_fwd<false>(ctx); }
+void init_constrain_fwd(KernelCtx& ctx) { init_transform_fwd<true>(ctx); }
 
 }  // namespace
 

@@ -356,29 +356,35 @@ double mnc_direct_fwd(KernelCtx& ctx) {
 
   if (propto && !mode.elementwise && mask == 0x4u &&
       dense_blas::use_tri_inverse(n)) {
-    VecD y_minus_mu = y - mu;
-    MatD inv_L = MatD::Zero(n, n);
+    ScratchMark mark(ctx_scratch(ctx));
+    const size_t ns = static_cast<size_t>(n);
+    double* hp = mark.alloc<double>(ns);
+    for (int64_t i = 0; i < n; ++i) hp[i] = y.data()[i] - mu.data()[i];
+    MapM inv_L(mark.alloc<double>(ns * ns), n, n);
     inv_L.triangularView<Eigen::Lower>() = L.triangularView<Eigen::Lower>();
     // A zero on the diagonal: keep Stan Math's infinities and NaNs.
     if (dense_blas::trtri_lower(n, inv_L.data(), n) != 0)
       inv_L = stan::math::mdivide_left_tri<Eigen::Lower>(L);
-    VecD half_v = y_minus_mu;
-    dense_blas::trmv_lower(false, n, inv_L.data(), n, half_v.data());
-    logp += stan::math::sum(stan::math::log(inv_L.diagonal()));
+    dense_blas::trmv_lower(false, n, inv_L.data(), n, hp);
+    const double* inv_Lp = inv_L.data();
+    logp += inv_L.diagonal().array().log().sum();
     if (record) {
       std::fill_n(ctx.scratch, 2 * n, 0.0);
-      VecD scaled_diff_v = half_v;
-      dense_blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff_v.data());
+      double* sp = mark.alloc<double>(ns);
+      std::copy_n(hp, n, sp);
+      dense_blas::trmv_lower(true, n, inv_Lp, n, sp);
+      // Single-pass partial = s * h' - inv_L' (inv_L is lower-triangular, so
+      // inv_L^T is non-zero only for i <= j).
       double* p = ctx.scratch + 2 * n;
       for (int64_t j = 0; j < n; ++j) {
-        const double hj = half_v[j];
+        const double hj = hp[j];
         double* col = p + j * n;
-        for (int64_t i = 0; i < n; ++i) col[i] = scaled_diff_v[i] * hj;
+        for (int64_t i = 0; i <= j; ++i)
+          col[i] = sp[i] * hj - inv_Lp[i * n + j];
+        for (int64_t i = j + 1; i < n; ++i) col[i] = sp[i] * hj;
       }
-      MapM partial(p, n, n);
-      partial -= inv_L.transpose();
     }
-    logp -= 0.5 * stan::math::sum(stan::math::dot_self(half_v));
+    logp -= 0.5 * Eigen::Map<const VecD>(hp, n).squaredNorm();
     return logp;
   }
 

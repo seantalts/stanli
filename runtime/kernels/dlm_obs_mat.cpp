@@ -171,6 +171,51 @@ void backward_mat_1x1(int64_t T, double out_adj, double F, double G,
   packed_adj[5] += bar_C;
 }
 
+// Unpivoted 3x3 LDLT + analytical inverse Q_inv = L^{-T} D^{-1} L^{-1}.
+// Returns false on non-finite, small (<= 1e-16), or badly cancelled pivots so
+// the caller falls back to Eigen::LDLT and its exact error reporting.
+bool invert_spd_3x3(const Eigen::Matrix<double, 3, 3>& Q,
+                    Eigen::Matrix<double, 3, 3>& Q_inv, double* log_det) {
+  const double q00 = Q(0, 0);
+  const double q10 = 0.5 * (Q(1, 0) + Q(0, 1));
+  const double q20 = 0.5 * (Q(2, 0) + Q(0, 2));
+  const double q11 = Q(1, 1);
+  const double q21 = 0.5 * (Q(2, 1) + Q(1, 2));
+  const double q22 = Q(2, 2);
+  if (!(q00 > 1e-16 && std::isfinite(q00))) return false;
+  const double id0 = 1.0 / q00;
+  const double l10 = q10 * id0;
+  const double l20 = q20 * id0;
+  const double d1 = q11 - l10 * q10;
+  if (!(d1 > 1e-16 && d1 > 1e-3 * q11 && std::isfinite(d1))) return false;
+  const double s21 = q21 - l20 * q10;
+  const double id1 = 1.0 / d1;
+  const double l21 = s21 * id1;
+  const double d2 = q22 - l20 * q20 - l21 * s21;
+  if (!(d2 > 1e-16 && d2 > 1e-3 * q22 && std::isfinite(d2))) return false;
+  const double id2 = 1.0 / d2;
+  const double r10 = -l10;
+  const double r21 = -l21;
+  const double r20 = l21 * l10 - l20;
+  const double i21 = r21 * id2;
+  const double i20 = r20 * id2;
+  const double i10 = r10 * id1 + r20 * i21;
+  const double i00 = id0 + r10 * (r10 * id1) + r20 * i20;
+  const double i11 = id1 + r21 * i21;
+  if (!(i00 < 1e16 && i11 < 1e16 && id2 < 1e16)) return false;
+  Q_inv(0, 0) = i00;
+  Q_inv(1, 0) = i10;
+  Q_inv(0, 1) = i10;
+  Q_inv(2, 0) = i20;
+  Q_inv(0, 2) = i20;
+  Q_inv(1, 1) = i11;
+  Q_inv(2, 1) = i21;
+  Q_inv(1, 2) = i21;
+  Q_inv(2, 2) = id2;
+  *log_det = std::log(q00) + std::log(d1) + std::log(d2);
+  return true;
+}
+
 // ============================================================================
 // Matrix V overload: general / fixed-size Eigen path
 // ============================================================================
@@ -266,25 +311,31 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
       Q_inv(0, 0) = 1.0 / q;
       log_det = std::log(q);
     } else {
-      Q_sym = Q;
-      symmetrize_inplace(Q_sym);
-      ldlt.compute(Q_sym);
-      if (ldlt.info() != Eigen::Success)
-        throw_dlm_err("invese_spd", "LDLT factor failed");
-      if (!ldlt.isPositive())
-        throw_dlm_err("invese_spd", "matrix not positive definite");
-      const auto diag = ldlt.vectorD();
-      for (Eigen::Index k = 0; k < r; ++k) {
-        const double dk = diag[k];
-        if (!(dk > 0.0)) {
-          stanli::checks::check_positive("inverse_spd",
-                                         "matrix not positive definite", diag);
-        }
-        if (dk <= 1e-16) throw_logdet_neg_def();
-        log_det += std::log(dk);
+      bool inverted = false;
+      if constexpr (R == 3) {
+        inverted = invert_spd_3x3(Q, Q_inv, &log_det);
       }
-      Q_inv.setIdentity(r, r);
-      ldlt.solveInPlace(Q_inv);
+      if (!inverted) {
+        Q_sym = Q;
+        symmetrize_inplace(Q_sym);
+        ldlt.compute(Q_sym);
+        if (ldlt.info() != Eigen::Success)
+          throw_dlm_err("invese_spd", "LDLT factor failed");
+        if (!ldlt.isPositive())
+          throw_dlm_err("invese_spd", "matrix not positive definite");
+        const auto diag = ldlt.vectorD();
+        for (Eigen::Index k = 0; k < r; ++k) {
+          const double dk = diag[k];
+          if (!(dk > 0.0)) {
+            stanli::checks::check_positive(
+                "inverse_spd", "matrix not positive definite", diag);
+          }
+          if (dk <= 1e-16) throw_logdet_neg_def();
+          log_det += std::log(dk);
+        }
+        Q_inv.setIdentity(r, r);
+        ldlt.solveInPlace(Q_inv);
+      }
     }
 
     // Filtered state: e_t = y_t - f_t, A_t = R_t * F * Q_t^{-1}

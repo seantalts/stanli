@@ -62,12 +62,50 @@ bool same(const Loc& a, int ca, const Loc& b, int cb) {
 // memory moves use the first (they all happen before any cycle is
 // broken, because their destinations are never sources there). Returns
 // the number of moves that it asks the emitter for.
-int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
-  int n = 0;
+std::vector<Mv> filter_moves(std::vector<Mv> mv) {
   size_t w = 0;
   for (const Mv& m : mv)
     if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
   mv.resize(w);
+  return mv;
+}
+
+template <typename EmitFn, typename CycleFn>
+void resolve_pmove(std::vector<Mv>& mv, EmitFn&& emit_one,
+                   CycleFn&& break_cycle) {
+  while (!mv.empty()) {
+    bool progress = false;
+    for (size_t i = 0; i < mv.size();) {
+      bool blocked = false;
+      for (size_t j = 0; j < mv.size() && !blocked; ++j)
+        blocked = j != i && same(mv[j].s, mv[j].cls, mv[i].d, mv[i].cls);
+      if (blocked) {
+        ++i;
+        continue;
+      }
+      emit_one(mv[i]);
+      mv.erase(mv.begin() + (long)i);
+      progress = true;
+    }
+    if (progress) continue;
+    // Every remaining move is on a cycle: save the first destination's
+    // current value and read it from a scratch register instead.
+    const Mv m = mv[0];
+    int cls = m.cls, bytes = m.bytes;
+    for (const Mv& o : mv)
+      if (same(o.s, o.cls, m.d, m.cls)) {
+        cls = o.cls;
+        bytes = o.bytes;
+      }
+    const Loc t = break_cycle(m, cls, bytes);
+    for (Mv& o : mv)
+      if (same(o.s, o.cls, m.d, m.cls)) o.s = t;
+  }
+}
+
+int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
+  int n = 0;
+  mv = filter_moves(std::move(mv));
   auto emit = [&](const Mv& m) {
     if (m.d.kind != Loc::Reg && m.s.kind != Loc::Reg) {
       const Loc t = Loc::r(em.scratch(m.cls, at_call ? 0 : 1));
@@ -79,37 +117,52 @@ int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
       ++n;
     }
   };
-  while (!mv.empty()) {
-    bool progress = false;
-    for (size_t i = 0; i < mv.size();) {
-      bool blocked = false;
-      for (size_t j = 0; j < mv.size() && !blocked; ++j)
-        blocked = j != i && same(mv[j].s, mv[j].cls, mv[i].d, mv[i].cls);
-      if (blocked) {
-        ++i;
-        continue;
-      }
-      emit(mv[i]);
-      mv.erase(mv.begin() + (long)i);
-      progress = true;
-    }
-    if (progress) continue;
-    // Every remaining move is on a cycle: save the first destination's
-    // current value and read it from the scratch register instead.
-    const Mv m = mv[0];
-    int cls = m.cls, bytes = m.bytes;
-    for (const Mv& o : mv)
-      if (same(o.s, o.cls, m.d, m.cls)) {
-        cls = o.cls;
-        bytes = o.bytes;
-      }
+  resolve_pmove(mv, emit, [&](const Mv& m, int cls, int bytes) {
     const Loc t = Loc::r(em.scratch(cls, 0));
     em.move(t, m.d, cls, bytes);
     ++n;
-    for (Mv& o : mv)
-      if (same(o.s, o.cls, m.d, m.cls)) o.s = t;
-  }
+    return t;
+  });
   return n;
+}
+
+void vgather_scratch_mask(const Target& t, uint8_t mask[2]) {
+  if (t.avx512) {
+    mask[0] |= 0b001;
+    mask[1] |= 0b010;
+  } else if (t.avx2) {
+    mask[1] |= 0b110;
+  } else {
+    mask[0] |= 0b011;
+    mask[1] |= 0b110;
+  }
+}
+
+std::vector<Mv> collect_edge_moves(const Function& fn, const Allocation& al,
+                                   const RegInfo& ri, const Function::Edge& e,
+                                   bool filter) {
+  std::vector<Mv> mv;
+  const BlockData& tb = fn.blocks[e.block];
+  for (uint32_t i = 0; i < e.n; ++i) {
+    const uint32_t p = tb.params[i];
+    mv.push_back({al.loc[p], al.loc[e.args[i]], reg_class(fn.insts[p].type),
+                  value_bytes(fn.insts[p].type, ri)});
+  }
+  return filter ? filter_moves(std::move(mv)) : mv;
+}
+
+std::vector<Mv> collect_call_arg_moves(const Function& fn, const Allocation& al,
+                                       const std::vector<ArgLoc>& args,
+                                       const Inst& in) {
+  const Sig& sig = fn.sigs[in.c];
+  std::vector<Mv> mv;
+  const uint32_t* ca = fn.call_args(in);
+  for (uint32_t i = 0; i < in.b; ++i) {
+    const int cls = reg_class(sig.args[i]);
+    const Loc d = args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
+    mv.push_back({d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
+  }
+  return mv;
 }
 
 // --- demand-driven x86-64 scratch masks
@@ -200,15 +253,7 @@ void x64_emit_scratch_mask(const Function& fn, const Target& t,
           if (!t.vex) mask[1] |= 0b111;
           break;
         case Op::Vgather:
-          if (t.avx512) {
-            mask[0] |= 0b001;
-            mask[1] |= 0b010;
-          } else if (t.avx2) {
-            mask[1] |= 0b110;
-          } else {
-            mask[0] |= 0b011;
-            mask[1] |= 0b110;
-          }
+          vgather_scratch_mask(t, mask);
           break;
         default:
           break;
@@ -220,37 +265,17 @@ void x64_emit_scratch_mask(const Function& fn, const Target& t,
 // Dry-runs pmove() to record which scratch bits are needed for mem-to-mem
 // copies and cycle breaking.
 void pmove_scratch_mask(std::vector<Mv> mv, bool at_call, uint8_t mask[2]) {
-  size_t w = 0;
-  for (const Mv& m : mv)
-    if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
-  mv.resize(w);
+  mv = filter_moves(std::move(mv));
   for (const Mv& m : mv) {
     if (m.d.kind != Loc::Reg && m.s.kind != Loc::Reg)
       mask[m.cls] |= at_call ? 0b001 : 0b010;
   }
-  while (!mv.empty()) {
-    bool progress = false;
-    for (size_t i = 0; i < mv.size();) {
-      bool blocked = false;
-      for (size_t j = 0; j < mv.size() && !blocked; ++j)
-        blocked = j != i && same(mv[j].s, mv[j].cls, mv[i].d, mv[i].cls);
-      if (blocked) {
-        ++i;
-        continue;
-      }
-      mv.erase(mv.begin() + (long)i);
-      progress = true;
-    }
-    if (progress) continue;
-    const Mv m = mv[0];
-    int cls = m.cls;
-    for (const Mv& o : mv)
-      if (same(o.s, o.cls, m.d, m.cls)) cls = o.cls;
-    mask[cls] |= 0b001;
-    const Loc t = Loc::r(100 + cls);
-    for (Mv& o : mv)
-      if (same(o.s, o.cls, m.d, m.cls)) o.s = t;
-  }
+  resolve_pmove(
+      mv, [](const Mv&) {},
+      [&](const Mv&, int cls, int) {
+        mask[cls] |= 0b001;
+        return Loc::r(100 + cls);
+      });
 }
 
 // Computes exact scratch bits needed for an allocated function on x86-64
@@ -310,16 +335,8 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
       if (!imm_b(fn, ci, ri)) need_op(ci.b, 0, 1);
     }
   };
-  auto bytes_of = [&](uint32_t v) { return value_bytes(fn.insts[v].type, ri); };
   auto edge_moves = [&](const Function::Edge& e) {
-    std::vector<Mv> mv;
-    const BlockData& tb = fn.blocks[e.block];
-    for (uint32_t i = 0; i < e.n; ++i) {
-      const uint32_t p = tb.params[i];
-      mv.push_back({al.loc[p], al.loc[e.args[i]], reg_class(fn.insts[p].type),
-                    bytes_of(p)});
-    }
-    return mv;
+    return collect_edge_moves(fn, al, ri, e, /*filter=*/false);
   };
 
   // Entry argument parallel move.
@@ -351,18 +368,9 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         need_dst(id, reg_class(ty));
       switch (in.op) {
         case Op::Call: {
-          const Sig& sig = fn.sigs[in.c];
-          abi_args(ri, sig.args, args);
-          std::vector<Mv> mv;
-          const uint32_t* ca = fn.call_args(in);
-          for (uint32_t i = 0; i < in.b; ++i) {
-            const int cls = reg_class(sig.args[i]);
-            const Loc d =
-                args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
-            mv.push_back(
-                {d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
-          }
-          pmove_scratch_mask(mv, true, mask);
+          abi_args(ri, fn.sigs[in.c].args, args);
+          pmove_scratch_mask(collect_call_arg_moves(fn, al, args, in), true,
+                             mask);
           break;
         }
         case Op::Br: {
@@ -492,15 +500,7 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         case Op::Vgather:
           need_op(in.a, 0, t.avx512 ? 1 : 0);
           need_op(in.b, 1, 1);
-          if (t.avx512) {
-            mask[0] |= 0b001;
-            mask[1] |= 0b010;
-          } else if (t.avx2) {
-            mask[1] |= 0b110;
-          } else {
-            mask[0] |= 0b011;
-            mask[1] |= 0b110;
-          }
+          vgather_scratch_mask(t, mask);
           break;
         case Op::Bitcast:
           need_op(in.a, reg_class(fn.insts[in.a].type), 0);
@@ -922,18 +922,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     std::vector<int> lab(fn.blocks.size(), -1);
     for (uint32_t b : al.order) lab[b] = em->label();
     auto edge_moves = [&](const Function::Edge& e) {
-      std::vector<Mv> mv;
-      const BlockData& tb = fn.blocks[e.block];
-      for (uint32_t i = 0; i < e.n; ++i) {
-        const uint32_t p = tb.params[i];
-        mv.push_back({al.loc[p], al.loc[e.args[i]], reg_class(fn.insts[p].type),
-                      bytes_of(p)});
-      }
-      size_t w = 0;
-      for (const Mv& m : mv)
-        if (m.d.kind != Loc::None && !same(m.d, m.cls, m.s, m.cls)) mv[w++] = m;
-      mv.resize(w);
-      return mv;
+      return collect_edge_moves(fn, al, ri, e, /*filter=*/true);
     };
 
     // A fused Cmp (Allocation::fused) is lowered by the instruction after
@@ -1015,16 +1004,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
               if (!al.save_at_def[v])
                 em->move(Loc::sp(al.save_slot[v]), al.loc[v],
                          reg_class(fn.insts[v].type), bytes_of(v));
-            std::vector<Mv> mv;
-            const uint32_t* ca = fn.call_args(in);
-            for (uint32_t i = 0; i < in.b; ++i) {
-              const int cls = reg_class(sig.args[i]);
-              const Loc d =
-                  args[i].in_reg ? Loc::r(args[i].reg) : Loc::sp(args[i].off);
-              mv.push_back(
-                  {d, al.loc[ca[i]], cls, args[i].in_reg ? 8 : args[i].bytes});
-            }
-            pmove(*em, mv, true);
+            pmove(*em, collect_call_arg_moves(fn, al, args, in), true);
             em->call(fn.call_target(in));
             if (in.type != Type::Void && al.loc[id].kind != Loc::None) {
               const int cls = reg_class(in.type);

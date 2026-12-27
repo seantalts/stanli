@@ -1476,30 +1476,36 @@ bool block_pullback_lane_call(const Op& op) {
          binary_block_pb_lane_call(static_cast<BinaryOp>(op.sub));
 }
 
+template <typename Fn>
+void for_each_block_loop(const Module& m, const Function& fn, Fn&& visit) {
+  if (fn.body.v >= m.regions.size()) return;
+  std::optional<FnConsts> consts;
+  std::vector<RegionId> stack{fn.body};
+  while (!stack.empty()) {
+    const RegionId r = stack.back();
+    stack.pop_back();
+    for (OpId oi : m.region(r).ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::For && (op.law & kForBlock) &&
+          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
+          op.n_regions == 1) {
+        if (!consts) consts = collect_fn_consts(m, fn);
+        visit(oi, op, *consts);
+      }
+      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+    }
+  }
+}
+
 std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m) {
   std::vector<BlockLoopPlanEntry> entries;
   for (uint32_t fi = 0; fi < (uint32_t)m.functions.size(); ++fi) {
     const Function& fn = m.functions[fi];
-    if (fn.body.v >= m.regions.size()) continue;
-    std::optional<FnConsts> consts;
-    std::vector<RegionId> stack{fn.body};
-    while (!stack.empty()) {
-      const RegionId r = stack.back();
-      stack.pop_back();
-      for (OpId oi : m.region(r).ops) {
-        const Op op = m.op(oi);
-        if (op.kind == OpKind::For && (op.law & kForBlock) &&
-            !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-            op.n_regions == 1) {
-          if (!consts) consts = collect_fn_consts(m, fn);
-          BlockLoopPlan plan;
-          if (plan_block_loop(m, fn, op.first_region, &plan, &*consts)) {
-            entries.push_back({fi, oi.v, std::move(plan)});
-          }
-        }
-        for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
-      }
-    }
+    for_each_block_loop(m, fn, [&](OpId oi, const Op& op, const FnConsts& c) {
+      BlockLoopPlan plan;
+      if (plan_block_loop(m, fn, op.first_region, &plan, &c))
+        entries.push_back({fi, oi.v, std::move(plan)});
+    });
   }
   return entries;
 }
@@ -1512,23 +1518,10 @@ bool block_simd_eligible(const Module& m, const Function& fn,
 void mark_chunk_reduce_loops(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return;
   const Function& fn = m.functions[fn_idx];
-  std::optional<FnConsts> consts;
-  std::vector<RegionId> stack{fn.body};
-  while (!stack.empty()) {
-    const RegionId r = stack.back();
-    stack.pop_back();
-    for (OpId oi : m.region(r).ops) {
-      const Op op = m.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForBlock) &&
-          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          op.n_regions == 1) {
-        if (!consts) consts = collect_fn_consts(m, fn);
-        if (plan_block_loop(m, fn, op.first_region, nullptr, &*consts))
-          m.or_op_law(oi, kForChunkReduce);
-      }
-      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
-    }
-  }
+  for_each_block_loop(m, fn, [&](OpId oi, const Op& op, const FnConsts& c) {
+    if (plan_block_loop(m, fn, op.first_region, nullptr, &c))
+      m.or_op_law(oi, kForChunkReduce);
+  });
 }
 
 }  // namespace ir

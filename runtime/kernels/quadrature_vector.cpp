@@ -102,16 +102,23 @@ inline DD dd_exp(DD x) {
   return dd_ldexp(sum, k);
 }
 
+inline void dd_sinh_cosh(DD x, DD& s, DD& c) {
+  const DD ep = dd_exp(x);
+  const DD em = dd_exp({-x.hi, -x.lo});
+  s = dd_ldexp(dd_sub(ep, em), -1);
+  c = dd_ldexp(dd_add(ep, em), -1);
+}
+
 inline DD dd_sinh(double t) {
-  const DD ep = dd_exp({t, 0.0});
-  const DD em = dd_exp({-t, 0.0});
-  return dd_ldexp(dd_sub(ep, em), -1);
+  DD s, c;
+  dd_sinh_cosh({t, 0.0}, s, c);
+  return s;
 }
 
 inline DD dd_cosh(double t) {
-  const DD ep = dd_exp({t, 0.0});
-  const DD em = dd_exp({-t, 0.0});
-  return dd_ldexp(dd_add(ep, em), -1);
+  DD s, c;
+  dd_sinh_cosh({t, 0.0}, s, c);
+  return c;
 }
 
 double ts_crossover() {
@@ -203,14 +210,60 @@ void fill_sinh_sinh(size_t row, std::vector<double>& xs,
   xs.reserve(n);
   ws.reserve(n);
   for (double arg = h; arg < kSsTMax; arg += step) {
-    const DD tmp = dd_mul(kHalfPiDD, dd_sinh(arg));
-    const DD ep = dd_exp(tmp);
-    const DD em = dd_exp({-tmp.hi, -tmp.lo});
-    const DD x = dd_ldexp(dd_sub(ep, em), -1);
-    const DD ct_inner = dd_ldexp(dd_add(ep, em), -1);
+    DD x, ct_inner;
+    dd_sinh_cosh(dd_mul(kHalfPiDD, dd_sinh(arg)), x, ct_inner);
     const DD w = dd_mul(dd_mul(dd_cosh(arg), kHalfPiDD), ct_inner);
     xs.push_back(x.hi);
     ws.push_back(w.hi);
+  }
+}
+
+void begin_refinement(Scratch& s, size_t c, bool zero_sums) {
+  s.I0[c] = s.I1[c];
+  s.L0[c] = s.L1[c];
+  s.I1[c] = 0.5 * s.I0[c];
+  s.L1[c] = 0.5 * s.L0[c];
+  if (zero_sums) {
+    s.sum[c] = 0;
+    s.absum[c] = 0;
+  }
+}
+
+void finish_refinement_de(Scratch& s, Result& res, size_t n, double h,
+                          double tolerance, const char* function,
+                          const char* singular_msg) {
+  for (size_t c = 0; c < n; ++c) {
+    if (!s.live[c]) continue;
+    s.I1[c] += s.sum[c] * h;
+    s.L1[c] += s.absum[c] * h;
+    s.err[c] = std::abs(s.I0[c] - s.I1[c]);
+    if (!std::isfinite(s.L1[c])) {
+      raise_component(
+          res, s, c, n,
+          Raise{Raise::Evaluation, function, singular_msg, s.I1[c]});
+      continue;
+    }
+    if (s.err[c] <= tolerance * s.L1[c]) s.live[c] = 0;
+  }
+}
+
+size_t prepare_de(Tables& tab, Scratch& s, Result& res, size_t n,
+                  size_t max_refinements) {
+  const size_t mr = effective_refinements(max_refinements);
+  tab.reserve(mr);
+  res.reset(n);
+  s.size(n);
+  s.a.resize(n);
+  for (size_t c = 0; c < n; ++c) s.live[c] = 1;
+  return mr;
+}
+
+void copy_live_results(const Scratch& s, Result& res, size_t n) {
+  for (size_t c = 0; c < n; ++c) {
+    if (res.raise[c]) continue;
+    res.q[c] = s.I1[c];
+    res.err[c] = s.err[c];
+    res.l1[c] = s.L1[c];
   }
 }
 
@@ -324,11 +377,7 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
       "and got %1%. Integration bounds were automatically narrowed, but the "
       "integral was found to be increasing at the new endpoint.  Please "
       "check your function, and consider providing a 2-argument functor.";
-  const size_t mr = effective_refinements(max_refinements);
-  tab.reserve(effective_refinements(max_refinements));
-  res.reset(n);
-  s.size(n);
-  s.a.resize(n);
+  const size_t mr = prepare_de(tab, s, res, n, max_refinements);
   s.b.resize(n);
   NodeCache& cache = s.cache;
   cache.reset(n);
@@ -395,34 +444,21 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
   while (lpos0 > 1 && std::fabs(x0[lpos0]) < left_min_complement) --lpos0;
   while (rpos0 > 1 && std::fabs(x0[rpos0]) < right_min_complement) --rpos0;
   const double tail_tolerance = std::max(kEps, tolerance * tolerance);
-  // All components start live; a raise below stops its component and the
-  // ones after it, which this loop then skips.
-  for (size_t c = 0; c < n; ++c) s.live[c] = 1;
+  // All components start live (prepare_de); a raise below stops its component
+  // and the ones after it, which this loop then skips.
   for (size_t c = 0; c < n; ++c) {
     if (!s.live[c]) continue;
     size_t lp = lpos0, rp = rpos0;
     double yp = node(0, lp, kLeftEnd)[c];
     double ym = node(0, rp, kRightEnd)[c];
-    while (lp) {
-      if (std::isfinite(yp)) break;
-      --lp;
-      yp = node(0, lp, kLeftEnd)[c];
-    }
-    while (lp > 1) {
-      if (std::abs(yp * w0[lp]) > std::abs(s.L0[c] * tail_tolerance)) break;
-      --lp;
-      yp = node(0, lp, kLeftEnd)[c];
-    }
-    while (rp) {
-      if (std::isfinite(ym)) break;
-      --rp;
-      ym = node(0, rp, kRightEnd)[c];
-    }
-    while (rp > 1) {
-      if (std::abs(ym * w0[rp]) > std::abs(s.L0[c] * tail_tolerance)) break;
-      --rp;
-      ym = node(0, rp, kRightEnd)[c];
-    }
+    auto trim_end = [&](size_t& pos, unsigned form, double& y) {
+      while (pos && !std::isfinite(y)) y = node(0, --pos, form)[c];
+      while (pos > 1 &&
+             std::abs(y * w0[pos]) <= std::abs(s.L0[c] * tail_tolerance))
+        y = node(0, --pos, form)[c];
+    };
+    trim_end(lp, kLeftEnd, yp);
+    trim_end(rp, kRightEnd, ym);
     if (lp == 0 || rp == 0) {
       raise_component(res, s, c, n,
                       Raise{Raise::Evaluation, function, kNonFinite, ym});
@@ -453,9 +489,7 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
     s.live[c] = 0;
   };
   while (k < 4 || (k < mr + 1 && k < mr)) {
-    bool any = false;
-    for (size_t c = 0; c < n; ++c) any = any || s.live[c];
-    if (!any) break;
+    if (!any_live(s, n)) break;
     cache.reset(n);
     h *= 0.5;
     const std::vector<double>& xr = tab.ts_row(k, false);
@@ -463,53 +497,39 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
     size_t jmax = 0;
     for (size_t c = 0; c < n; ++c) {
       if (!s.live[c]) continue;
-      s.I0[c] = s.I1[c];
-      s.L0[c] = s.L1[c];
-      s.I1[c] = 0.5 * s.I0[c];
-      s.L1[c] = 0.5 * s.L0[c];
+      begin_refinement(s, c, false);
+      auto bump_end = [&](size_t& pos, size_t& idx, double min_comp) {
+        idx = pos - 1;
+        pos *= 2;
+        if (xr.size() > idx + 1 && std::fabs(xr[idx + 1]) > min_comp) {
+          ++pos;
+          ++idx;
+        }
+      };
       size_t& lp = s.lpos[c];
       size_t& rp = s.rpos[c];
-      size_t li = lp - 1;
-      lp *= 2;
-      size_t ri = rp - 1;
-      rp *= 2;
-      if (xr.size() > li + 1 && std::fabs(xr[li + 1]) > left_min_complement) {
-        ++lp;
-        ++li;
-      }
-      if (xr.size() > ri + 1 && std::fabs(xr[ri + 1]) > right_min_complement) {
-        ++rp;
-        ++ri;
-      }
+      size_t li = 0, ri = 0;
+      bump_end(lp, li, left_min_complement);
+      bump_end(rp, ri, right_min_complement);
+      auto find_finite = [&](size_t& pos, size_t& idx, unsigned form,
+                             double& y) {
+        do {
+          y = node(k, idx, form)[c];
+          if (std::isfinite(y)) return true;
+          if (pos <= 2) return false;
+          pos -= 2;
+          --idx;
+        } while (xr[idx] < 0);
+        return true;
+      };
       double yp = 0, ym = s.ym[c];
-      bool raised = false;
-      do {
-        yp = node(k, li, kLeftEnd)[c];
-        if (std::isfinite(yp)) break;
-        if (lp <= 2) {
-          raised = true;
-          break;
-        }
-        lp -= 2;
-        --li;
-      } while (xr[li] < 0);
-      if (raised) {
+      if (!find_finite(lp, li, kLeftEnd, yp)) {
         raise_component(res, s, c, n,
                         Raise{Raise::Evaluation, function, kNonFinite, ym});
         continue;
       }
       s.flag_l[c] = std::abs(s.L1[c] * tail_tolerance) > std::abs(yp * wr[li]);
-      do {
-        ym = node(k, ri, kRightEnd)[c];
-        if (std::isfinite(ym)) break;
-        if (rp <= 2) {
-          raised = true;
-          break;
-        }
-        --ri;
-        rp -= 2;
-      } while (xr[ri] < 0);
-      if (raised) {
+      if (!find_finite(rp, ri, kRightEnd, ym)) {
         raise_component(res, s, c, n,
                         Raise{Raise::Evaluation, function, kNonFinite, ym});
         continue;
@@ -565,15 +585,9 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
         continue;
       }
       if (s.err[c] * 1.5 > last_err && k > 4) {
-        bool terminate = false;
-        if (++s.thrash[c] > 1 && last_err < 1e-3)
-          terminate = true;
-        else if (s.thrash[c] > 2)
-          terminate = true;
-        else if (last_err < std::sqrt(kEps))
-          terminate = true;
-        else if (std::abs(s.endpoint[c] / s.sum[c]) > s.err[c])
-          terminate = true;
+        const bool terminate = (++s.thrash[c] > 1 && last_err < 1e-3) ||
+                               s.thrash[c] > 2 || last_err < std::sqrt(kEps) ||
+                               std::abs(s.endpoint[c] / s.sum[c]) > s.err[c];
         if (terminate) {
           s.I1[c] = s.I0[c];
           s.L1[c] = s.L0[c];
@@ -583,28 +597,19 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
         }
       }
       if (s.err[c] <= std::abs(tolerance * s.L1[c]) && k >= 4) {
-        const size_t li = s.lidx[c], ri = s.ridx[c];
-        if (li && li < xr.size() - 1 &&
-            std::abs(xr[li + 1]) > left_min_complement) {
-          const double a = node(k - 1, li, kLeftEnd)[c] * wr[li];
-          const double b = node(k - 1, li - 1, kLeftEnd)[c] * wr[li - 1];
-          if (std::abs(a) > std::abs(b)) {
-            raise_component(
-                res, s, c, n,
-                Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]});
-            continue;
-          }
-        }
-        if (ri && ri < xr.size() - 1 &&
-            std::abs(xr[ri + 1]) > right_min_complement) {
-          const double a = node(k - 1, ri, kRightEnd)[c] * wr[ri];
-          const double b = node(k - 1, ri - 1, kRightEnd)[c] * wr[ri - 1];
-          if (std::abs(a) > std::abs(b)) {
-            raise_component(
-                res, s, c, n,
-                Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]});
-            continue;
-          }
+        auto end_increasing = [&](size_t idx, double min_comp, unsigned form) {
+          if (!idx || idx >= xr.size() - 1 || std::abs(xr[idx + 1]) <= min_comp)
+            return false;
+          const double a = node(k - 1, idx, form)[c] * wr[idx];
+          const double b = node(k - 1, idx - 1, form)[c] * wr[idx - 1];
+          return std::abs(a) > std::abs(b);
+        };
+        if (end_increasing(s.lidx[c], left_min_complement, kLeftEnd) ||
+            end_increasing(s.ridx[c], right_min_complement, kRightEnd)) {
+          raise_component(
+              res, s, c, n,
+              Raise{Raise::Evaluation, function, kIncreasing, s.I1[c]});
+          continue;
         }
         s.err[c] += s.endpoint[c];
         finish(c);
@@ -628,25 +633,18 @@ void exp_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
       "The exp_sinh quadrature evaluated your function at a singular point "
       "and returned %1%. Please ensure your function evaluates to a finite "
       "number over its entire domain.";
-  const size_t rows = effective_refinements(max_refinements) + 1;
-  tab.reserve(effective_refinements(max_refinements));
-  res.reset(n);
-  s.size(n);
+  const size_t rows = prepare_de(tab, s, res, n, max_refinements) + 1;
   std::vector<double>& minx = s.yp;
   std::vector<double>& maxx = s.ym;
   for (size_t c = 0; c < n; ++c) {
     minx[c] = 0;
     maxx[c] = kMax;
-    s.live[c] = 1;
   }
-  s.a.resize(n);
   {
     const std::vector<double>& x = tab.es_row(0, false);
     const std::vector<double>& w = tab.es_row(0, true);
     for (size_t i = 0; i < x.size(); ++i) {
-      bool any = false;
-      for (size_t c = 0; c < n; ++c) any = any || s.live[c];
-      if (!any) break;
+      if (!any_live(s, n)) break;
       g(x[i], s.a.data());
       for (size_t c = 0; c < n; ++c) {
         if (!s.live[c]) continue;
@@ -705,21 +703,14 @@ void exp_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
     s.live[c] = 1;
   }
   for (size_t i = 2; i < rows; ++i) {
-    bool any = false;
-    for (size_t c = 0; c < n; ++c) any = any || s.live[c];
-    if (!any) break;
+    if (!any_live(s, n)) break;
     const double h = std::ldexp(1.0, -static_cast<int>(i));
     const std::vector<double>& x = tab.es_row(i, false);
     const std::vector<double>& w = tab.es_row(i, true);
     size_t jlo = x.size(), jhi = 0;
     for (size_t c = 0; c < n; ++c) {
       if (!s.live[c]) continue;
-      s.I0[c] = s.I1[c];
-      s.L0[c] = s.L1[c];
-      s.I1[c] = 0.5 * s.I0[c];
-      s.L1[c] = 0.5 * s.L0[c];
-      s.sum[c] = 0;
-      s.absum[c] = 0;
+      begin_refinement(s, c, true);
       s.first[c] = s.first[c] == 0 ? 0 : 2 * s.first[c] - 1;
       size_t j = s.first[c];
       while (j < x.size() && x[j] < minx[c]) ++j;
@@ -758,25 +749,9 @@ void exp_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
         absum[c] += std::abs(y[c]) * w[j];
       }
     }
-    for (size_t c = 0; c < n; ++c) {
-      if (!s.live[c]) continue;
-      s.I1[c] += s.sum[c] * h;
-      s.L1[c] += s.absum[c] * h;
-      s.err[c] = std::abs(s.I0[c] - s.I1[c]);
-      if (!std::isfinite(s.L1[c])) {
-        raise_component(res, s, c, n,
-                        Raise{Raise::Evaluation, function, kSingular, s.I1[c]});
-        continue;
-      }
-      if (s.err[c] <= tolerance * s.L1[c]) s.live[c] = 0;
-    }
+    finish_refinement_de(s, res, n, h, tolerance, function, kSingular);
   }
-  for (size_t c = 0; c < n; ++c) {
-    if (res.raise[c]) continue;
-    res.q[c] = s.I1[c];
-    res.err[c] = s.err[c];
-    res.l1[c] = s.L1[c];
-  }
+  copy_live_results(s, res, n);
 }
 
 // boost::math::quadrature::detail::sinh_sinh_detail::integrate on the real
@@ -796,15 +771,10 @@ void sinh_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
       "leading to the value %1%.\nsinh_sinh quadrature cannot handle "
       "singularities in the domain.\nIf you are sure your function has no "
       "singularities, please submit a bug against boost.math\n";
-  const size_t mr = effective_refinements(max_refinements);
-  tab.reserve(effective_refinements(max_refinements));
-  res.reset(n);
-  s.size(n);
-  s.a.resize(n);
+  const size_t mr = prepare_de(tab, s, res, n, max_refinements);
   s.b.resize(n);
   s.c.resize(n);
   // Boost checks +infinity before it calls the integrand at -infinity.
-  for (size_t c = 0; c < n; ++c) s.live[c] = 1;
   g(kMax, s.a.data());
   for (size_t c = 0; c < n; ++c)
     if (s.live[c] && std::abs(s.a[c]) > kEps)
@@ -849,20 +819,13 @@ void sinh_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
     s.err[c] = std::abs(s.I0[c] - s.I1[c]);
   }
   for (size_t i = 2; i <= mr; ++i) {
-    bool any = false;
-    for (size_t c = 0; c < n; ++c) any = any || s.live[c];
-    if (!any) break;
+    if (!any_live(s, n)) break;
     const double h = std::ldexp(1.0, -static_cast<int>(i));
     const std::vector<double>& x = tab.ss_row(i, false);
     const std::vector<double>& w = tab.ss_row(i, true);
     for (size_t c = 0; c < n; ++c) {
       if (!s.live[c]) continue;
-      s.I0[c] = s.I1[c];
-      s.L0[c] = s.L1[c];
-      s.I1[c] = 0.5 * s.I0[c];
-      s.L1[c] = 0.5 * s.L0[c];
-      s.sum[c] = 0;
-      s.absum[c] = 0;
+      begin_refinement(s, c, true);
       s.endpoint[c] = 1;         // abterm1
       s.yp[c] = kEps * s.L1[c];  // eps
       s.flag_l[c] = 1;           // still summing this row
@@ -884,25 +847,9 @@ void sinh_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
         s.endpoint[c] = abterm0;
       }
     }
-    for (size_t c = 0; c < n; ++c) {
-      if (!s.live[c]) continue;
-      s.I1[c] += s.sum[c] * h;
-      s.L1[c] += s.absum[c] * h;
-      s.err[c] = std::abs(s.I0[c] - s.I1[c]);
-      if (!std::isfinite(s.L1[c])) {
-        raise_component(res, s, c, n,
-                        Raise{Raise::Evaluation, function, kSingular, s.I1[c]});
-        continue;
-      }
-      if (s.err[c] <= tolerance * s.L1[c]) s.live[c] = 0;
-    }
+    finish_refinement_de(s, res, n, h, tolerance, function, kSingular);
   }
-  for (size_t c = 0; c < n; ++c) {
-    if (res.raise[c]) continue;
-    res.q[c] = s.I1[c];
-    res.err[c] = s.err[c];
-    res.l1[c] = s.L1[c];
-  }
+  copy_live_results(s, res, n);
 }
 
 namespace {
@@ -960,24 +907,20 @@ void tanh_sinh_x(Tables& tab, Scratch& s, Node f, double a, double b, size_t n,
     return tanh_sinh(tab, s, u, n, sqrt_min4, sqrt_min4, tolerance,
                      max_refinements, res);
   }
-  if (std::isfinite(a) && b >= kMax) {
+  auto half_inf = [&](bool from_low, double bound) {
     auto u = [&](double t, double tc, double* out) {
       const double z = inverse(t, tc);
-      f(t < 0.5 ? 2 * z + a - 1 : a + tc / (2 - tc), out);
+      const double x =
+          from_low ? (t < 0.5 ? 2 * z + bound - 1 : bound + tc / (2 - tc))
+                   : bound - (t < 0.5 ? 2 * z - 1 : tc / (2 - tc));
+      f(x, out);
       for (size_t c = 0; c < n; ++c) out[c] = out[c] * z * z;
     };
     tanh_sinh(tab, s, u, n, sqrt_min4, kMin, tolerance, max_refinements, res);
-    return scale_result(res, n, 2.0);
-  }
-  if (std::isfinite(b) && a <= -kMax) {
-    auto v = [&](double t, double tc, double* out) {
-      const double z = inverse(t, tc);
-      f(b - (t < 0.5 ? 2 * z - 1 : tc / (2 - tc)), out);
-      for (size_t c = 0; c < n; ++c) out[c] = out[c] * z * z;
-    };
-    tanh_sinh(tab, s, v, n, sqrt_min4, kMin, tolerance, max_refinements, res);
-    return scale_result(res, n, 2.0);
-  }
+    scale_result(res, n, 2.0);
+  };
+  if (std::isfinite(a) && b >= kMax) return half_inf(true, a);
+  if (std::isfinite(b) && a <= -kMax) return half_inf(false, b);
   const double avg = (a + b) * 0.5;
   const double diff = (b - a) * 0.5;
   const double m1 = a / diff;
@@ -1054,19 +997,15 @@ void GaussKronrod::interval(Node f, double a, double b, size_t n,
     double kronrod = nodes[c] * static_cast<double>(wk[0]);
     double gauss = 0;
     double L1 = std::abs(kronrod);
-    for (size_t i = 1; i < x.size(); i += 2) {
-      const double fp = nodes[(2 * i - 1) * n + c];
-      const double fm = nodes[2 * i * n + c];
-      kronrod += (fp + fm) * static_cast<double>(wk[i]);
-      L1 += (std::abs(fp) + std::abs(fm)) * static_cast<double>(wk[i]);
-      gauss += (fp + fm) * static_cast<double>(wg[i / 2]);
-    }
-    for (size_t i = 2; i < x.size(); i += 2) {
-      const double fp = nodes[(2 * i - 1) * n + c];
-      const double fm = nodes[2 * i * n + c];
-      kronrod += (fp + fm) * static_cast<double>(wk[i]);
-      L1 += (std::abs(fp) + std::abs(fm)) * static_cast<double>(wk[i]);
-    }
+    for (size_t start : {size_t{1}, size_t{2}})
+      for (size_t i = start; i < x.size(); i += 2) {
+        const double fp = nodes[(2 * i - 1) * n + c];
+        const double fm = nodes[2 * i * n + c];
+        const double sum = fp + fm;
+        kronrod += sum * static_cast<double>(wk[i]);
+        L1 += (std::abs(fp) + std::abs(fm)) * static_cast<double>(wk[i]);
+        if (start == 1) gauss += sum * static_cast<double>(wg[i / 2]);
+      }
     r1[m] = kronrod;
     l1[m] = L1;
     e[m] = std::max(std::abs(kronrod - gauss), std::abs(kronrod * kEps * 2));
@@ -1150,32 +1089,19 @@ void GaussKronrod::integrate(Node f, double a, double b, unsigned max_depth,
     });
     return;
   }
-  if (std::isfinite(a) && b >= kMax) {
+  auto half_inf = [&](bool from_low, double bound) {
     mapped([&](double t, double* out) {
       const double z = 1 / (t + 1);
-      const double arg = 2 * z + a - 1;
-      f(arg, out);
+      f(from_low ? 2 * z + bound - 1 : bound - (2 * z - 1), out);
       for (size_t c = 0; c < n; ++c) out[c] = out[c] * z * z;
     });
     for (size_t c = 0; c < n; ++c) {
       res.q[c] *= 2;
       res.l1[c] *= 2;
     }
-    return;
-  }
-  if (std::isfinite(b) && a <= -kMax) {
-    mapped([&](double t, double* out) {
-      const double z = 1 / (t + 1);
-      const double arg = 2 * z - 1;
-      f(b - arg, out);
-      for (size_t c = 0; c < n; ++c) out[c] = out[c] * z * z;
-    });
-    for (size_t c = 0; c < n; ++c) {
-      res.q[c] *= 2;
-      res.l1[c] *= 2;
-    }
-    return;
-  }
+  };
+  if (std::isfinite(a) && b >= kMax) return half_inf(true, a);
+  if (std::isfinite(b) && a <= -kMax) return half_inf(false, b);
   recurse(f, a, b, max_depth, tol, n, 0, res);
 }
 

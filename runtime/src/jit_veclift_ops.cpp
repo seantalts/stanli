@@ -113,6 +113,66 @@ MjLogDiffExpOps<BlockFn, ColdBlockFn, CfFn> make_mj_lde_ops(mj::Builder& b,
                                                             CfFn mk_cf) {
   return {b, mk_block, mk_cold, mk_cf};
 }
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn,
+          typename Log1pFn, typename Expm1Fn>
+struct MjOrdinalOps {
+  mj::Builder& b;
+  BlockFn mk_block;
+  ColdBlockFn mk_cold_block;
+  CfFn mk_cf;
+  ExpFn mk_exp;
+  Log1pFn mk_log1p;
+  Expm1Fn mk_expm1;
+  Value abs(Value x) const { return b.abs(x); }
+  Value neg(Value x) const { return b.neg(x); }
+  Value sub(Value a, Value c) const { return b.sub(a, c); }
+  Value constant(double c) const { return mk_cf(c); }
+  Value exp(Value x) const { return mk_exp(x); }
+  Value log1p(Value u) const { return mk_log1p(u); }
+  Value expm1(Value x) const { return mk_expm1(x); }
+  Value select_lt_zero(Value x, Value t, Value f) const {
+    return b.select(b.cmp(Cond::Lt, x, mk_cf(0.0)), t, f);
+  }
+  template <typename HotFn, typename ColdFn>
+  Value branch_if(Value cond, mj::Block cold_b, HotFn&& hot_fn,
+                  ColdFn&& cold_fn) const {
+    const mj::Block hot_b = mk_block({}), done = mk_block({Type::F64});
+    b.br_cond(cond, hot_b, {}, cold_b, {});
+    b.set_block(cold_b);
+    b.br(done, {cold_fn()});
+    b.set_block(hot_b);
+    b.br(done, {hot_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+  template <typename HotFn, typename ColdFn>
+  Value branch_le_max_abs(Value a, double max_abs, HotFn&& hot_fn,
+                          ColdFn&& cold_fn) const {
+    return branch_if(b.cmp(Cond::Le, a, mk_cf(max_abs)), mk_cold_block(),
+                     hot_fn, cold_fn);
+  }
+  template <typename HotFn, typename ColdFn>
+  Value branch_le_zero(Value y, HotFn&& hot_fn, ColdFn&& cold_fn) const {
+    return branch_if(b.cmp(Cond::Le, y, mk_cf(0.0)), mk_cold_block(), hot_fn,
+                     cold_fn);
+  }
+  template <typename TailFn, typename NormFn>
+  Value branch_lt_cutoff(Value y, double cutoff, TailFn&& tail_fn,
+                         NormFn&& norm_fn) const {
+    return branch_if(b.cmp(Cond::Lt, y, mk_cf(cutoff)), mk_block({}), tail_fn,
+                     norm_fn);
+  }
+};
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn,
+          typename Log1pFn, typename Expm1Fn>
+MjOrdinalOps<BlockFn, ColdBlockFn, CfFn, ExpFn, Log1pFn, Expm1Fn>
+make_mj_ordinal_ops(mj::Builder& b, BlockFn mk_block, ColdBlockFn mk_cold,
+                    CfFn mk_cf, ExpFn mk_exp, Log1pFn mk_log1p,
+                    Expm1Fn mk_expm1) {
+  return {b, mk_block, mk_cold, mk_cf, mk_exp, mk_log1p, mk_expm1};
+}
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -619,6 +679,24 @@ bool Emitter::lower_unary(const Op& op) {
         return true;
       }
       if (n == 1 && u == UnaryOp::Table) {
+        if (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT) {
+          const Value raw = el(in(op, 0), 0);
+          const Value x = op.aux == OP_LOG1M_INV_LOGIT ? b().neg(raw) : raw;
+          const auto ops = make_mj_ordinal_ops(
+              b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+              [this] { return block({}, true); },
+              [this](double c) { return cf(c); },
+              [this](Value v) { return emit_exp_scalar(v); },
+              [this](Value v) { return emit_log1p_scalar(v); },
+              [this](Value v) { return emit_expm1_scalar(v); });
+          put(out(op), 0,
+              log_inv_logit_value_ops(
+                  ops, x, block_math::kExpTabMaxAbs, [&](Value v) {
+                    return call_pure((const void*)&ordinal_log_inv_logit,
+                                     kSigUnary, {v});
+                  }));
+          return true;
+        }
         if (const void* fn = inline_table_fn(op.aux)) {
           put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
           return true;
@@ -748,7 +826,8 @@ bool Emitter::lower_binary(const Op& op) {
       fail_now();
       b().set_block(cont);
       put(out(op), 0,
-          call_pure((const void*)&lbeta_unchecked_pure, kSigBinary, {a, z}));
+          call_pure((const void*)&block_math::lbeta_unchecked_scalar_fn,
+                    kSigBinary, {a, z}));
       return true;
     }
     default: {
@@ -1271,10 +1350,16 @@ bool Emitter::lower_adj_accum(const Op& op) {
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
-        const void* fn = uaux == OP_LOG1M_INV_LOGIT
-                             ? (const void*)&ordinal_log1m_inv_logit_slope
-                             : (const void*)&ordinal_log_inv_logit_slope;
-        return add_delta(b().mul(rs, call_pure(fn, kSigUnary, {get(y)})));
+        const auto ops = make_mj_ordinal_ops(
+            b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+            [this] { return block({}, true); },
+            [this](double c) { return cf(c); },
+            [this](Value v) { return emit_exp_scalar(v); },
+            [this](Value v) { return emit_log1p_scalar(v); },
+            [this](Value v) { return emit_expm1_scalar(v); });
+        return add_delta(b().mul(
+            rs,
+            log_inv_logit_slope_ops(ops, get(y), uaux == OP_LOG1M_INV_LOGIT)));
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
@@ -1486,23 +1571,12 @@ bool Emitter::lower_adj_indexed(const Op& op) {
 constexpr int64_t kTapeInline = 64;
 
 Value Emitter::tape_room(int64_t total) {
-  // top + total > cap: grow, in a cold block.
-  const Value top = getk(kKeyTapeTop);
-  const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
-  const Value need = b().add(top, ci(total));
-  const mj::Block grow = block({}, true);
-  const mj::Block cont = block();
-  b().br_cond(b().cmp(Cond::Ugt, need, cap), grow, {}, cont, {});
-  std::vector<Arm> arms;
-  arms.push_back(Arm{cont, env_});
-  b().set_block(grow);
-  {
-    const Value rc = call_helper((const void*)&h_tape_grow,
-                                 mj::sig_of(&h_tape_grow), {F_, ci32(0), need});
-    check_rc(rc);
-    arms.push_back(Arm{b().current(), env_});
+  if (tape_credit_.f64 >= total) {
+    tape_credit_.f64 -= total;
+    return getk(kKeyTapeTop);
   }
-  join(std::move(arms));
+  tape_credit_.f64 = 0;
+  reserve_tape(0, total);
   return getk(kKeyTapeTop);
 }
 
@@ -1750,6 +1824,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
                               {F_, ptr(ks.get())});
     code_.kernels.push_back(std::move(ks));
     after();
+    if (k.scratch_len > 0 && op.sub == (uint16_t)KernelCall::ForwardSaveScratch)
+      tape_credit_.f64 = 0;
     check_rc(rc);
     return true;
   }
@@ -1911,20 +1987,26 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
         b().band(b().sub(ci(0), start), ci(kScratchAlignment - 1));
     s0 = b().add(start, pad);
     const Value need = b().add(s0, ci(len + 1));
-    const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
-    const mj::Block grow = block({}, true), cont = block();
-    b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
-    std::vector<Arm> arms;
-    arms.push_back(Arm{cont, env_});
-    b().set_block(grow);
-    {
-      const Value rc =
-          call_helper((const void*)&h_tape_grow, mj::sig_of(&h_tape_grow),
-                      {F_, ci32(0), need});
-      check_rc(rc);
-      arms.push_back(Arm{b().current(), env_});
+    const int64_t worst = len + kScratchAlignment;
+    if (tape_credit_.f64 >= worst) {
+      tape_credit_.f64 -= worst;
+    } else {
+      tape_credit_.f64 = 0;
+      const Value cap = b().load(Type::I64, F_, fo::tape_f64_cap, kFrameTag);
+      const mj::Block grow = block({}, true), cont = block();
+      b().br_cond(b().cmp(Cond::Gt, need, cap), grow, {}, cont, {});
+      std::vector<Arm> arms;
+      arms.push_back(Arm{cont, env_});
+      b().set_block(grow);
+      {
+        const Value rc =
+            call_helper((const void*)&h_tape_grow, mj::sig_of(&h_tape_grow),
+                        {F_, ci32(0), need});
+        check_rc(rc);
+        arms.push_back(Arm{b().current(), env_});
+      }
+      join(std::move(arms));
     }
-    join(std::move(arms));
     store_ptr(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
               kCtxTag);
   }

@@ -771,7 +771,8 @@ template <typename PairHook>
     PairHook&& on_pair) {
   float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
   float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
-  auto step = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
+  auto step = [&](int64_t j, float64x2_t& lv,
+                  float64x2_t& dv) __attribute__((always_inline)) {
     fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_d_buf + j),
                     vld1q_f64(sg_buf + j), lv, dv);
     if (write_out) {
@@ -1280,8 +1281,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
   Inner8 col1;
   double S = 0.0, dsum_v = 0.0;
   // Family constants.
-  double inv_sigma = 0.0, log_phi = 0.0;
-  bool inc_phi = false, inc_xab = false;
+  double inv_sigma = 0.0, log_phi = 0.0, inv_phi = 0.0, lg_phi = 0.0;
+  bool inc_phi = false, inc_xab = false, exact_big_y = false;
   if (s.family == GlmFamily::NormalId && !s.aux_vec) inv_sigma = 1.0 / s.aux[0];
   // neg_binomial_2_log_glm adds three sums of its own besides sum(d):
   // sum((y + phi) * lse) in redux order (two plain arrays), and sum(y *
@@ -1295,22 +1296,53 @@ void fused_glm_fwd(KernelCtx& ctx) {
   double* dg_memo = nullptr;
   const int32_t* rank = nullptr;
   if (s.family == GlmFamily::NegBinomial2Log) {
-    if (!s.aux_vec) log_phi = std::log(s.aux[0]);
+    if (!s.aux_vec) {
+      log_phi = std::log(s.aux[0]);
+      inv_phi = 1.0 / s.aux[0];
+    }
     inc_phi = !propto || s.active(s.bits.aux);
     inc_xab = !propto || s.active(s.bits.x) || s.active(s.bits.alpha) ||
               s.active(s.bits.beta);
+    exact_big_y = record && s.outcome && s.outcome->max_y > 1000;
     if (!s.aux_vec) {
       const double phi = s.aux[0];
+      if (inc_phi) lg_phi = stan::math::lgamma(phi);
       if (aux_partial) dg_phi = stan::math::digamma(phi);
       const std::vector<int>& D = s.outcome->distinct;
       if (!D.empty() && (inc_phi || aux_partial)) {
         rank = s.outcome->rank.data();
         if (inc_phi) lg_memo = scratch.alloc<double>(D.size());
         if (aux_partial) dg_memo = scratch.alloc<double>(D.size());
+        int consec = 0;
         for (size_t j = 0; j < D.size(); ++j) {
+          if (j == 0 && D[0] == 0) {
+            if (inc_phi) lg_memo[0] = lg_phi;
+            if (aux_partial) dg_memo[0] = dg_phi;
+            consec = 0;
+            continue;
+          }
+          // For consecutive integer outcomes D[j] == D[j-1] + 1 with
+          // D[j-1] + phi >= 2 (avoiding sign cancellation near lgamma's zero
+          // crossing), step via lgamma(x+1) = lgamma(x) + log(x) and
+          // digamma(x+1) = digamma(x) + 1/x (re-anchored every 16 steps).
+          if (j > 0 && D[j] == D[j - 1] + 1 && consec < 16) {
+            const double prev = D[j - 1] + phi;
+            if (prev >= 2.0 && std::isfinite(prev)) {
+              const bool is_zero = D[j - 1] == 0;
+              if (inc_phi)
+                lg_memo[j] =
+                    lg_memo[j - 1] + (is_zero ? log_phi : std::log(prev));
+              if (aux_partial)
+                dg_memo[j] =
+                    dg_memo[j - 1] + (is_zero ? inv_phi : (1.0 / prev));
+              ++consec;
+              continue;
+            }
+          }
           const double yp = D[j] + phi;
           if (inc_phi) lg_memo[j] = stan::math::lgamma(yp);
           if (aux_partial) dg_memo[j] = stan::math::digamma(yp);
+          consec = 0;
         }
       }
     }
@@ -1344,17 +1376,19 @@ void fused_glm_fwd(KernelCtx& ctx) {
     // on every row.
     const bool record_in = record, propto_in = propto, beta_sums_in = beta_sums,
                aux_partial_in = aux_partial, inc_phi_in = inc_phi,
-               inc_xab_in = inc_xab, keep_d_in = keep_d;
+               inc_xab_in = inc_xab, exact_big_y_in = exact_big_y,
+               keep_d_in = keep_d;
     const double inv_sigma_in = inv_sigma, log_phi_in = log_phi,
-                 dg_phi_in = dg_phi;
+                 inv_phi_in = inv_phi, dg_phi_in = dg_phi;
     const int32_t* rank_in = rank;
     const int64_t N_in = N, K_in = K, sum_cols_in = sum_cols;
     const BlockSumsFn sums_fn_in = sums_fn;
     const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
                aux_partial = aux_partial_in, inc_phi = inc_phi_in,
-               inc_xab = inc_xab_in, keep_d = keep_d_in;
+               inc_xab = inc_xab_in, exact_big_y = exact_big_y_in,
+               keep_d = keep_d_in;
     const double inv_sigma = inv_sigma_in, log_phi = log_phi_in,
-                 dg_phi = dg_phi_in;
+                 inv_phi = inv_phi_in, dg_phi = dg_phi_in;
     const int32_t* rank = rank_in;
     const int64_t N = N_in, K = K_in, sum_cols = sum_cols_in;
     const BlockSumsFn sums_fn = sums_fn_in;
@@ -1576,24 +1610,20 @@ void fused_glm_fwd(KernelCtx& ctx) {
             theta[i] = eta[i] + al[i];
             theta_bad |= !std::isfinite(theta[i]);
           }
-          // exp(theta) as Stan Math forms it: Eigen's vectorized exp of a
-          // plain array. Blocks start at even rows and the arrays are
-          // aligned, so the packets are the same.
-          alignas(64) double te[kBlock];
-          if (record)
-            Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(te, m) =
-                Eigen::Map<const Eigen::ArrayXd, Eigen::Aligned16>(theta, m)
-                    .exp();
-          // A vector phi's log, the same way (Stan Math's log of an array).
+          // A vector phi's log (Stan Math's log of an array).
           alignas(64) double lphv[kBlock];
           if (s.aux_vec)
             Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>(lphv, m) =
                 Eigen::Map<const Eigen::ArrayXd>(s.aux + b, m).log();
-          // Compute log_sum_exp(theta, log(phi)) = max + log1p(exp(-|diff|))
-          // in two tight vector loops (matching fglm::elements), falling back
-          // to stan::math::log1p_exp for |diff| > kCutoff or NaN.
+          // Compute log_sum_exp(theta, log(phi)) = max + log1p(u) and, when
+          // recording gradients, derive p_mu = e/(e+phi) and p_phi =
+          // phi/(e+phi) directly from u = exp(-|theta - lph|) with zero extra
+          // exp(theta) pass. Lanes with |diff| > kCutoff or NaN fall back to
+          // Stan Math.
           alignas(64) double lsev[kBlock];
           alignas(64) double lse_u[kBlock];
+          alignas(64) double pmu[kBlock];
+          alignas(64) double pph[kBlock];
           bool lse_outside = false;
           {
             int64_t i = 0;
@@ -1614,6 +1644,25 @@ void fused_glm_fwd(KernelCtx& ctx) {
             }
             lse_outside =
                 (vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0;
+#elif defined(STANLI_FGLM_SSE2)
+            const __m128d cut = _mm_set1_pd(fglm::kCutoff);
+            const __m128d lph_s = _mm_set1_pd(log_phi);
+            const __m128d abs_mask =
+                _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
+            for (; i + 2 <= m; i += 2) {
+              const __m128d th = _mm_loadu_pd(theta + i);
+              const __m128d lph = s.aux_vec ? _mm_loadu_pd(lphv + i) : lph_s;
+              const __m128d gt = _mm_cmpgt_pd(th, lph);
+              const __m128d mx =
+                  _mm_or_pd(_mm_and_pd(gt, th), _mm_andnot_pd(gt, lph));
+              const __m128d ad = _mm_and_pd(_mm_sub_pd(th, lph), abs_mask);
+              const __m128d in = _mm_cmple_pd(ad, cut);
+              lse_outside |= (_mm_movemask_pd(in) != 3);
+              const __m128d ac =
+                  _mm_or_pd(_mm_and_pd(in, ad), _mm_andnot_pd(in, cut));
+              _mm_storeu_pd(lsev + i, mx);
+              _mm_storeu_pd(lse_u + i, fglm::exp_neg_upto_20_sse2(ac));
+            }
 #endif
             for (; i < m; ++i) {
               const double th = theta[i];
@@ -1630,26 +1679,81 @@ void fused_glm_fwd(KernelCtx& ctx) {
             }
             i = 0;
 #ifdef STANLI_FGLM_NEON
+            const float64x2_t one = vdupq_n_f64(1.0);
+            const float64x2_t lph_s2 = vdupq_n_f64(log_phi);
             for (; i + 2 <= m; i += 2) {
+              const float64x2_t u = vld1q_f64(lse_u + i);
+              const float64x2_t u1 = vaddq_f64(one, u);
+              if (record) {
+                const float64x2_t inv_u1 = vdivq_f64(one, u1);
+                const float64x2_t th = vld1q_f64(theta + i);
+                const float64x2_t lph =
+                    s.aux_vec ? vld1q_f64(lphv + i) : lph_s2;
+                const uint64x2_t lt = vcltq_f64(th, lph);
+                vst1q_f64(pmu + i, vmulq_f64(vbslq_f64(lt, u, one), inv_u1));
+                if (aux_partial)
+                  vst1q_f64(pph + i, vmulq_f64(vbslq_f64(lt, one, u), inv_u1));
+              }
               const float64x2_t mx = vld1q_f64(lsev + i);
-              const float64x2_t l = fglm::log1p_unit_neon(vld1q_f64(lse_u + i));
-              vst1q_f64(lsev + i, vaddq_f64(mx, l));
+              vst1q_f64(lsev + i,
+                        vaddq_f64(mx, fglm::log1p_unit_u1_neon(u, u1)));
+            }
+#elif defined(STANLI_FGLM_SSE2)
+            const __m128d one = _mm_set1_pd(1.0);
+            const __m128d lph_s2 = _mm_set1_pd(log_phi);
+            for (; i + 2 <= m; i += 2) {
+              const __m128d u = _mm_loadu_pd(lse_u + i);
+              const __m128d u1 = _mm_add_pd(one, u);
+              if (record) {
+                const __m128d inv_u1 = _mm_div_pd(one, u1);
+                const __m128d th = _mm_loadu_pd(theta + i);
+                const __m128d lph = s.aux_vec ? _mm_loadu_pd(lphv + i) : lph_s2;
+                const __m128d lt = _mm_cmplt_pd(th, lph);
+                _mm_storeu_pd(pmu + i,
+                              _mm_mul_pd(_mm_or_pd(_mm_and_pd(lt, u),
+                                                   _mm_andnot_pd(lt, one)),
+                                         inv_u1));
+                if (aux_partial)
+                  _mm_storeu_pd(pph + i,
+                                _mm_mul_pd(_mm_or_pd(_mm_and_pd(lt, one),
+                                                     _mm_andnot_pd(lt, u)),
+                                           inv_u1));
+              }
+              const __m128d mx = _mm_loadu_pd(lsev + i);
+              _mm_storeu_pd(lsev + i,
+                            _mm_add_pd(mx, fglm::log1p_unit_u1_sse2(u, u1)));
             }
 #endif
             for (; i < m; ++i) {
+              const double u = lse_u[i];
+              if (record) {
+                const double lph = s.aux_vec ? lphv[i] : log_phi;
+                const double inv_u1 = 1.0 / (1.0 + u);
+                const bool lt = theta[i] < lph;
+                pmu[i] = (lt ? u : 1.0) * inv_u1;
+                if (aux_partial) pph[i] = (lt ? 1.0 : u) * inv_u1;
+              }
 #ifdef STANLI_FGLM_TABLES
-              lsev[i] += fglm::log1p_unit_tab(lse_u[i]);
+              lsev[i] += fglm::log1p_unit_tab(u);
 #else
-              lsev[i] += fglm::log1p_unit(lse_u[i]);
+              lsev[i] += fglm::log1p_unit(u);
 #endif
             }
             if (lse_outside) [[unlikely]] {
               for (int64_t j = 0; j < m; ++j) {
                 const double th = theta[j];
                 const double lph = s.aux_vec ? lphv[j] : log_phi;
-                if (!(std::fabs(th - lph) <= fglm::kCutoff))
+                if (!(std::fabs(th - lph) <= fglm::kCutoff)) {
                   lsev[j] = th > lph ? th + stan::math::log1p_exp(lph - th)
                                      : lph + stan::math::log1p_exp(th - lph);
+                  if (record) {
+                    const double phi = s.aux_vec ? s.aux[b + j] : s.aux[0];
+                    const double e = std::exp(th);
+                    const double ep = e + phi;
+                    pmu[j] = e / ep;
+                    if (aux_partial) pph[j] = phi / ep;
+                  }
+                }
               }
             }
           }
@@ -1671,16 +1775,29 @@ void fused_glm_fwd(KernelCtx& ctx) {
                              : stan::math::lgamma(yp));
             }
             if (!record) continue;
-            const double e = te[i];
-            d[i] = yd - e * yp / (e + phi);
+            if (exact_big_y) [[unlikely]] {
+              const double e = std::exp(th);
+              const double eyp = e * yp;
+              const double ep = e + phi;
+              d[i] = (std::isfinite(eyp) && std::isfinite(ep))
+                         ? (yd - eyp / ep)
+                         : (yd - yp * pmu[i]);
+            } else {
+              d[i] = yd - yp * pmu[i];
+            }
             if (aux_partial) {
               const double dg_yp =
                   rank ? dg_memo[(size_t)rank[b + i]] : stan::math::digamma(yp);
+              const double iphi = s.aux_vec ? (1.0 / phi) : inv_phi;
+              const double yp_over_ep =
+                  (std::fabs(th - lph) <= fglm::kCutoff && std::isfinite(iphi))
+                      ? (yp * pph[i] * iphi)
+                      : (yp / (std::exp(th) + phi));
               if (s.aux_vec) {
-                sc.auxp[b + i] = 1 - yp / (e + phi) + lph - lse + dg_yp -
+                sc.auxp[b + i] = 1 - yp_over_ep + lph - lse + dg_yp -
                                  stan::math::digamma(phi);
               } else {
-                nb_ap.add(-yp / (e + phi) + lph - lse + dg_yp - dg_phi);
+                nb_ap.add(-yp_over_ep + lph - lse + dg_yp - dg_phi);
               }
             }
           }
@@ -1869,8 +1986,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
         if (s.aux_vec)
           logp = nb_phi.v;
         else
-          logp += N * (stan::math::multiply_log(s.aux[0], s.aux[0]) -
-                       stan::math::lgamma(s.aux[0]));
+          logp += N * (stan::math::multiply_log(s.aux[0], s.aux[0]) - lg_phi);
       }
       logp -= S;
       if (inc_xab) logp += nb_yt.v;

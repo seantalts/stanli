@@ -96,29 +96,165 @@ struct QConstBufs {
   Eigen::Index nb;
 };
 
-class NormalMeanfield {
- public:
-  explicit NormalMeanfield(size_t dim)
-      : mu_(Eigen::VectorXd::Zero((Eigen::Index)dim)),
-        omega_(Eigen::VectorXd::Zero((Eigen::Index)dim)),
-        dim_((int)dim) {}
+namespace advi_detail {
 
-  explicit NormalMeanfield(const Eigen::VectorXd& cont)
-      : mu_(cont),
-        omega_(Eigen::VectorXd::Zero(cont.size())),
-        dim_((int)cont.size()) {}
+template <class RNG>
+inline void fill_std_normal(RNG& rng, Eigen::VectorXd& eta) {
+  for (Eigen::Index d = 0; d < eta.size(); ++d) eta(d) = std_normal_draw(rng);
+}
 
-  NormalMeanfield(const Eigen::VectorXd& mu, const Eigen::VectorXd& omega)
-      : mu_(mu), omega_(omega), dim_((int)mu.size()) {
-    check_size_match("normal_meanfield", mu_.size(), omega_.size());
-    check_not_nan("normal_meanfield", "Mean vector", mu_);
-    check_not_nan("normal_meanfield", "Log std vector", omega_);
+inline double std_normal_log_g(const Eigen::VectorXd& eta) {
+  double log_g = 0.0;
+  for (Eigen::Index d = 0; d < eta.size(); ++d) log_g += -0.5 * eta(d) * eta(d);
+  return log_g;
+}
+
+template <typename Q, typename Accum>
+inline void run_mc_grad_loop(const char* fn, const Q& q,
+                             detail::ServiceModel& m, int n_mc,
+                             stan::rng_t& rng, Accum&& accum) {
+  const int dim = q.dimension();
+  double tmp_lp = 0.0;
+  Eigen::VectorXd tmp_mu_grad = Eigen::VectorXd::Zero(dim);
+  Eigen::VectorXd eta = Eigen::VectorXd::Zero(dim);
+  Eigen::VectorXd zeta = Eigen::VectorXd::Zero(dim);
+  static const int n_retries = 10;
+  for (int i = 0, n_drop = 0; i < n_mc;) {
+    fill_std_normal(rng, eta);
+    zeta = q.transform(eta);
+    try {
+      m.value_and_grad(zeta, tmp_lp, tmp_mu_grad);
+      check_finite(fn, "Gradient of mu", tmp_mu_grad);
+      accum(tmp_mu_grad, eta);
+      ++i;
+    } catch (const detail::Interrupted&) {
+      throw;
+    } catch (const std::exception& e) {
+      if (ends_run(e)) throw;
+      ++n_drop;
+      if (n_drop >= n_retries * n_mc) throw_max_drops(fn, n_retries * n_mc);
+    }
   }
+}
 
+template <typename Derived, typename Second>
+class NormalQBase {
+ public:
   int dimension() const { return dim_; }
   const Eigen::VectorXd& mu() const { return mu_; }
-  const Eigen::VectorXd& omega() const { return omega_; }
   const Eigen::VectorXd& mean() const { return mu_; }
+
+  Derived square() const {
+    return Derived(Eigen::VectorXd(mu_.array().square()),
+                   Second(second_.array().square()));
+  }
+  Derived sqrt() const {
+    return Derived(Eigen::VectorXd(mu_.array().sqrt()),
+                   Second(second_.array().sqrt()));
+  }
+
+  Derived& assign_from(const Derived& rhs) {
+    check_size_match(Derived::kAssignName, dim_, rhs.dim_);
+    mu_ = rhs.mu_;
+    second_ = rhs.second_;
+    return static_cast<Derived&>(*this);
+  }
+  Derived& operator+=(const Derived& rhs) {
+    check_size_match(Derived::kAddAssignName, dim_, rhs.dim_);
+    mu_ += rhs.mu_;
+    second_ += rhs.second_;
+    return static_cast<Derived&>(*this);
+  }
+  Derived& operator/=(const Derived& rhs) {
+    check_size_match(Derived::kDivAssignName, dim_, rhs.dim_);
+    mu_.array() /= rhs.mu_.array();
+    second_.array() /= rhs.second_.array();
+    return static_cast<Derived&>(*this);
+  }
+  Derived& operator+=(double s) {
+    mu_.array() += s;
+    second_.array() += s;
+    return static_cast<Derived&>(*this);
+  }
+  Derived& operator*=(double s) {
+    mu_ *= s;
+    second_ *= s;
+    return static_cast<Derived&>(*this);
+  }
+
+  double calc_log_g(const Eigen::VectorXd& eta) const {
+    return std_normal_log_g(eta);
+  }
+
+  void sample(stan::rng_t& rng, Eigen::VectorXd& eta) const {
+    fill_std_normal(rng, eta);
+    eta = static_cast<const Derived*>(this)->transform(eta);
+  }
+
+  void sample_log_g(stan::rng_t& rng, Eigen::VectorXd& eta,
+                    double& log_g) const {
+    fill_std_normal(rng, eta);
+    log_g = std_normal_log_g(eta);
+    eta = static_cast<const Derived*>(this)->transform(eta);
+  }
+
+  QBufs mutable_buffers() {
+    return {mu_.data(), second_.data(), mu_.size(), second_.size()};
+  }
+  QConstBufs const_buffers() const {
+    return {mu_.data(), second_.data(), mu_.size(), second_.size()};
+  }
+
+  friend Derived operator+(Derived lhs, const Derived& rhs) {
+    return lhs += rhs;
+  }
+  friend Derived operator/(Derived lhs, const Derived& rhs) {
+    return lhs /= rhs;
+  }
+  friend Derived operator+(double s, Derived rhs) { return rhs += s; }
+  friend Derived operator*(double s, Derived rhs) { return rhs *= s; }
+
+ protected:
+  NormalQBase(Eigen::VectorXd mu, Second second, int dim)
+      : mu_(std::move(mu)), second_(std::move(second)), dim_(dim) {}
+  NormalQBase(const NormalQBase&) = default;
+
+  Eigen::VectorXd mu_;
+  Second second_;
+  const int dim_;
+};
+
+}  // namespace advi_detail
+
+class NormalMeanfield
+    : public advi_detail::NormalQBase<NormalMeanfield, Eigen::VectorXd> {
+  using Base = advi_detail::NormalQBase<NormalMeanfield, Eigen::VectorXd>;
+
+ public:
+  static constexpr const char* kAssignName = "normal_meanfield::operator=";
+  static constexpr const char* kAddAssignName = "normal_meanfield::operator+=";
+  static constexpr const char* kDivAssignName = "normal_meanfield::operator/=";
+
+  explicit NormalMeanfield(size_t dim)
+      : Base(Eigen::VectorXd::Zero((Eigen::Index)dim),
+             Eigen::VectorXd::Zero((Eigen::Index)dim), (int)dim) {}
+
+  explicit NormalMeanfield(const Eigen::VectorXd& cont)
+      : Base(cont, Eigen::VectorXd::Zero(cont.size()), (int)cont.size()) {}
+
+  NormalMeanfield(const Eigen::VectorXd& mu, const Eigen::VectorXd& omega)
+      : Base(mu, omega, (int)mu.size()) {
+    check_size_match("normal_meanfield", mu_.size(), second_.size());
+    check_not_nan("normal_meanfield", "Mean vector", mu_);
+    check_not_nan("normal_meanfield", "Log std vector", second_);
+  }
+
+  NormalMeanfield(const NormalMeanfield&) = default;
+  NormalMeanfield& operator=(const NormalMeanfield& rhs) {
+    return assign_from(rhs);
+  }
+
+  const Eigen::VectorXd& omega() const { return second_; }
 
   void set_mu(const Eigen::VectorXd& mu) {
     check_size_match("normal_meanfield::set_mu", mu.size(), dim_);
@@ -128,78 +264,21 @@ class NormalMeanfield {
   void set_omega(const Eigen::VectorXd& omega) {
     check_size_match("normal_meanfield::set_omega", omega.size(), dim_);
     check_not_nan("normal_meanfield::set_omega", "Input vector", omega);
-    omega_ = omega;
+    second_ = omega;
   }
   void set_to_zero() {
     mu_.setZero(dim_);
-    omega_.setZero(dim_);
-  }
-
-  NormalMeanfield square() const {
-    return NormalMeanfield(Eigen::VectorXd(mu_.array().square()),
-                           Eigen::VectorXd(omega_.array().square()));
-  }
-  NormalMeanfield sqrt() const {
-    return NormalMeanfield(Eigen::VectorXd(mu_.array().sqrt()),
-                           Eigen::VectorXd(omega_.array().sqrt()));
-  }
-
-  NormalMeanfield(const NormalMeanfield&) = default;
-  NormalMeanfield& operator=(const NormalMeanfield& rhs) {
-    check_size_match("normal_meanfield::operator=", dim_, rhs.dim_);
-    mu_ = rhs.mu_;
-    omega_ = rhs.omega_;
-    return *this;
-  }
-  NormalMeanfield& operator+=(const NormalMeanfield& rhs) {
-    check_size_match("normal_meanfield::operator+=", dim_, rhs.dim_);
-    mu_ += rhs.mu_;
-    omega_ += rhs.omega_;
-    return *this;
-  }
-  NormalMeanfield& operator/=(const NormalMeanfield& rhs) {
-    check_size_match("normal_meanfield::operator/=", dim_, rhs.dim_);
-    mu_.array() /= rhs.mu_.array();
-    omega_.array() /= rhs.omega_.array();
-    return *this;
-  }
-  NormalMeanfield& operator+=(double s) {
-    mu_.array() += s;
-    omega_.array() += s;
-    return *this;
-  }
-  NormalMeanfield& operator*=(double s) {
-    mu_ *= s;
-    omega_ *= s;
-    return *this;
+    second_.setZero(dim_);
   }
 
   double entropy() const {
-    return 0.5 * static_cast<double>(dim_) * (1.0 + kLogTwoPi) + omega_.sum();
+    return 0.5 * static_cast<double>(dim_) * (1.0 + kLogTwoPi) + second_.sum();
   }
 
   Eigen::VectorXd transform(const Eigen::VectorXd& eta) const {
     check_size_match("normal_meanfield::transform", dim_, eta.size());
     check_not_nan("normal_meanfield::transform", "Input vector", eta);
-    return eta.array().cwiseProduct(omega_.array().exp()) + mu_.array();
-  }
-
-  double calc_log_g(const Eigen::VectorXd& eta) const {
-    double log_g = 0.0;
-    for (int d = 0; d < dim_; ++d) log_g += -0.5 * eta(d) * eta(d);
-    return log_g;
-  }
-
-  void sample(stan::rng_t& rng, Eigen::VectorXd& eta) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
-    eta = transform(eta);
-  }
-
-  void sample_log_g(stan::rng_t& rng, Eigen::VectorXd& eta,
-                    double& log_g) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
-    log_g = calc_log_g(eta);
-    eta = transform(eta);
+    return eta.array().cwiseProduct(second_.array().exp()) + mu_.array();
   }
 
   void calc_grad(NormalMeanfield& elbo_grad, detail::ServiceModel& m,
@@ -211,87 +290,51 @@ class NormalMeanfield {
 
     Eigen::VectorXd mu_grad = Eigen::VectorXd::Zero(dim_);
     Eigen::VectorXd omega_grad = Eigen::VectorXd::Zero(dim_);
-    double tmp_lp = 0.0;
-    Eigen::VectorXd tmp_mu_grad = Eigen::VectorXd::Zero(dim_);
-    Eigen::VectorXd eta = Eigen::VectorXd::Zero(dim_);
-    Eigen::VectorXd zeta = Eigen::VectorXd::Zero(dim_);
-
-    static const int n_retries = 10;
-    for (int i = 0, n_drop = 0; i < n_mc;) {
-      for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
-      zeta = transform(eta);
-      try {
-        m.value_and_grad(zeta, tmp_lp, tmp_mu_grad);
-        check_finite(fn, "Gradient of mu", tmp_mu_grad);
-        mu_grad += tmp_mu_grad;
-        omega_grad.array() += tmp_mu_grad.array().cwiseProduct(eta.array());
-        ++i;
-      } catch (const detail::Interrupted&) {
-        throw;
-      } catch (const std::exception& e) {
-        if (ends_run(e)) throw;
-        ++n_drop;
-        if (n_drop >= n_retries * n_mc) throw_max_drops(fn, n_retries * n_mc);
-      }
-    }
+    advi_detail::run_mc_grad_loop(
+        fn, *this, m, n_mc, rng,
+        [&](const Eigen::VectorXd& tmp_mu_grad, const Eigen::VectorXd& eta) {
+          mu_grad += tmp_mu_grad;
+          omega_grad.array() += tmp_mu_grad.array().cwiseProduct(eta.array());
+        });
     mu_grad /= static_cast<double>(n_mc);
     omega_grad /= static_cast<double>(n_mc);
-    omega_grad.array() = omega_grad.array().cwiseProduct(omega_.array().exp());
+    omega_grad.array() = omega_grad.array().cwiseProduct(second_.array().exp());
     omega_grad.array() += 1.0;
     elbo_grad.set_mu(mu_grad);
     elbo_grad.set_omega(omega_grad);
   }
-
-  QBufs mutable_buffers() {
-    return {mu_.data(), omega_.data(), mu_.size(), omega_.size()};
-  }
-  QConstBufs const_buffers() const {
-    return {mu_.data(), omega_.data(), mu_.size(), omega_.size()};
-  }
-
- private:
-  Eigen::VectorXd mu_;
-  Eigen::VectorXd omega_;
-  const int dim_;
 };
 
-inline NormalMeanfield operator+(NormalMeanfield lhs,
-                                 const NormalMeanfield& rhs) {
-  return lhs += rhs;
-}
-inline NormalMeanfield operator/(NormalMeanfield lhs,
-                                 const NormalMeanfield& rhs) {
-  return lhs /= rhs;
-}
-inline NormalMeanfield operator+(double s, NormalMeanfield rhs) {
-  return rhs += s;
-}
-inline NormalMeanfield operator*(double s, NormalMeanfield rhs) {
-  return rhs *= s;
-}
+class NormalFullrank
+    : public advi_detail::NormalQBase<NormalFullrank, Eigen::MatrixXd> {
+  using Base = advi_detail::NormalQBase<NormalFullrank, Eigen::MatrixXd>;
 
-class NormalFullrank {
  public:
+  static constexpr const char* kAssignName = "normal_fullrank::operator=";
+  static constexpr const char* kAddAssignName = "normal_fullrank::operator+=";
+  static constexpr const char* kDivAssignName = "normal_fullrank::operator/=";
+
   explicit NormalFullrank(size_t dim)
-      : mu_(Eigen::VectorXd::Zero((Eigen::Index)dim)),
-        L_chol_(Eigen::MatrixXd::Zero((Eigen::Index)dim, (Eigen::Index)dim)),
-        dim_((int)dim) {}
+      : Base(Eigen::VectorXd::Zero((Eigen::Index)dim),
+             Eigen::MatrixXd::Zero((Eigen::Index)dim, (Eigen::Index)dim),
+             (int)dim) {}
 
   explicit NormalFullrank(const Eigen::VectorXd& cont)
-      : mu_(cont),
-        L_chol_(Eigen::MatrixXd::Identity(cont.size(), cont.size())),
-        dim_((int)cont.size()) {}
+      : Base(cont, Eigen::MatrixXd::Identity(cont.size(), cont.size()),
+             (int)cont.size()) {}
 
   NormalFullrank(const Eigen::VectorXd& mu, const Eigen::MatrixXd& L)
-      : mu_(mu), L_chol_(L), dim_((int)mu.size()) {
+      : Base(mu, L, (int)mu.size()) {
     validate_mean("normal_fullrank", mu_);
-    validate_L("normal_fullrank", L_chol_);
+    validate_L("normal_fullrank", second_);
   }
 
-  int dimension() const { return dim_; }
-  const Eigen::VectorXd& mu() const { return mu_; }
-  const Eigen::MatrixXd& L_chol() const { return L_chol_; }
-  const Eigen::VectorXd& mean() const { return mu_; }
+  NormalFullrank(const NormalFullrank&) = default;
+  NormalFullrank& operator=(const NormalFullrank& rhs) {
+    return assign_from(rhs);
+  }
+
+  const Eigen::MatrixXd& L_chol() const { return second_; }
 
   void set_mu(const Eigen::VectorXd& mu) {
     validate_mean("normal_fullrank::set_mu", mu);
@@ -299,57 +342,18 @@ class NormalFullrank {
   }
   void set_L_chol(const Eigen::MatrixXd& L) {
     validate_L("normal_fullrank::set_L_chol", L);
-    L_chol_ = L;
+    second_ = L;
   }
   void set_to_zero() {
     mu_.setZero(dim_);
-    L_chol_.setZero(dim_, dim_);
-  }
-
-  NormalFullrank square() const {
-    return NormalFullrank(Eigen::VectorXd(mu_.array().square()),
-                          Eigen::MatrixXd(L_chol_.array().square()));
-  }
-  NormalFullrank sqrt() const {
-    return NormalFullrank(Eigen::VectorXd(mu_.array().sqrt()),
-                          Eigen::MatrixXd(L_chol_.array().sqrt()));
-  }
-
-  NormalFullrank(const NormalFullrank&) = default;
-  NormalFullrank& operator=(const NormalFullrank& rhs) {
-    check_size_match("normal_fullrank::operator=", dim_, rhs.dim_);
-    mu_ = rhs.mu_;
-    L_chol_ = rhs.L_chol_;
-    return *this;
-  }
-  NormalFullrank& operator+=(const NormalFullrank& rhs) {
-    check_size_match("normal_fullrank::operator+=", dim_, rhs.dim_);
-    mu_ += rhs.mu_;
-    L_chol_ += rhs.L_chol_;
-    return *this;
-  }
-  NormalFullrank& operator/=(const NormalFullrank& rhs) {
-    check_size_match("normal_fullrank::operator/=", dim_, rhs.dim_);
-    mu_.array() /= rhs.mu_.array();
-    L_chol_.array() /= rhs.L_chol_.array();
-    return *this;
-  }
-  NormalFullrank& operator+=(double s) {
-    mu_.array() += s;
-    L_chol_.array() += s;
-    return *this;
-  }
-  NormalFullrank& operator*=(double s) {
-    mu_ *= s;
-    L_chol_ *= s;
-    return *this;
+    second_.setZero(dim_, dim_);
   }
 
   double entropy() const {
     static const double mult = 0.5 * (1.0 + kLogTwoPi);
     double result = mult * dim_;
     for (int d = 0; d < dim_; ++d) {
-      double tmp = std::fabs(L_chol_(d, d));
+      double tmp = std::fabs(second_(d, d));
       if (tmp != 0.0) result += std::log(tmp);
     }
     return result;
@@ -358,25 +362,7 @@ class NormalFullrank {
   Eigen::VectorXd transform(const Eigen::VectorXd& eta) const {
     check_size_match("normal_fullrank::transform", eta.size(), dim_);
     check_not_nan("normal_fullrank::transform", "Input vector", eta);
-    return (L_chol_ * eta) + mu_;
-  }
-
-  double calc_log_g(const Eigen::VectorXd& eta) const {
-    double log_g = 0.0;
-    for (int d = 0; d < dim_; ++d) log_g += -0.5 * eta(d) * eta(d);
-    return log_g;
-  }
-
-  void sample(stan::rng_t& rng, Eigen::VectorXd& eta) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
-    eta = transform(eta);
-  }
-
-  void sample_log_g(stan::rng_t& rng, Eigen::VectorXd& eta,
-                    double& log_g) const {
-    for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
-    log_g = calc_log_g(eta);
-    eta = transform(eta);
+    return (second_ * eta) + mu_;
   }
 
   void calc_grad(NormalFullrank& elbo_grad, detail::ServiceModel& m,
@@ -388,43 +374,19 @@ class NormalFullrank {
 
     Eigen::VectorXd mu_grad = Eigen::VectorXd::Zero(dim_);
     Eigen::MatrixXd L_grad = Eigen::MatrixXd::Zero(dim_, dim_);
-    double tmp_lp = 0.0;
-    Eigen::VectorXd tmp_mu_grad = Eigen::VectorXd::Zero(dim_);
-    Eigen::VectorXd eta = Eigen::VectorXd::Zero(dim_);
-    Eigen::VectorXd zeta = Eigen::VectorXd::Zero(dim_);
-
-    static const int n_retries = 10;
-    for (int i = 0, n_drop = 0; i < n_mc;) {
-      for (int d = 0; d < dim_; ++d) eta(d) = std_normal_draw(rng);
-      zeta = transform(eta);
-      try {
-        m.value_and_grad(zeta, tmp_lp, tmp_mu_grad);
-        check_finite(fn, "Gradient of mu", tmp_mu_grad);
-        mu_grad += tmp_mu_grad;
-        for (int ii = 0; ii < dim_; ++ii)
-          for (int jj = 0; jj <= ii; ++jj)
-            L_grad(ii, jj) += tmp_mu_grad(ii) * eta(jj);
-        ++i;
-      } catch (const detail::Interrupted&) {
-        throw;
-      } catch (const std::exception& e) {
-        if (ends_run(e)) throw;
-        ++n_drop;
-        if (n_drop >= n_retries * n_mc) throw_max_drops(fn, n_retries * n_mc);
-      }
-    }
+    advi_detail::run_mc_grad_loop(
+        fn, *this, m, n_mc, rng,
+        [&](const Eigen::VectorXd& tmp_mu_grad, const Eigen::VectorXd& eta) {
+          mu_grad += tmp_mu_grad;
+          for (int ii = 0; ii < dim_; ++ii)
+            for (int jj = 0; jj <= ii; ++jj)
+              L_grad(ii, jj) += tmp_mu_grad(ii) * eta(jj);
+        });
     mu_grad /= static_cast<double>(n_mc);
     L_grad /= static_cast<double>(n_mc);
-    L_grad.diagonal().array() += L_chol_.diagonal().array().inverse();
+    L_grad.diagonal().array() += second_.diagonal().array().inverse();
     elbo_grad.set_mu(mu_grad);
     elbo_grad.set_L_chol(L_grad);
-  }
-
-  QBufs mutable_buffers() {
-    return {mu_.data(), L_chol_.data(), mu_.size(), L_chol_.size()};
-  }
-  QConstBufs const_buffers() const {
-    return {mu_.data(), L_chol_.data(), mu_.size(), L_chol_.size()};
   }
 
  private:
@@ -437,24 +399,7 @@ class NormalFullrank {
     check_size_match(fn, dim_, L.rows());
     check_not_nan(fn, "Cholesky factor", L);
   }
-
-  Eigen::VectorXd mu_;
-  Eigen::MatrixXd L_chol_;
-  const int dim_;
 };
-
-inline NormalFullrank operator+(NormalFullrank lhs, const NormalFullrank& rhs) {
-  return lhs += rhs;
-}
-inline NormalFullrank operator/(NormalFullrank lhs, const NormalFullrank& rhs) {
-  return lhs /= rhs;
-}
-inline NormalFullrank operator+(double s, NormalFullrank rhs) {
-  return rhs += s;
-}
-inline NormalFullrank operator*(double s, NormalFullrank rhs) {
-  return rhs *= s;
-}
 
 // Non-templated ADVI driver operating through plain function pointers so
 // NormalMeanfield and NormalFullrank share one compiled copy of calc_ELBO,
@@ -795,20 +740,12 @@ class AdviRunner {
   static void adagrad_update_buf(double* q, const double* g, double* h,
                                  Eigen::Index n, int it, double eta_scaled,
                                  double tau, double pre, double post) {
-    if (it == 1) {
-      for (Eigen::Index i = 0; i < n; ++i) {
-        const double gi = g[i];
-        const double hi = h[i] + gi * gi;
-        h[i] = hi;
-        q[i] += (eta_scaled * gi) / (tau + std::sqrt(hi));
-      }
-    } else {
-      for (Eigen::Index i = 0; i < n; ++i) {
-        const double gi = g[i];
-        const double hi = pre * h[i] + post * (gi * gi);
-        h[i] = hi;
-        q[i] += (eta_scaled * gi) / (tau + std::sqrt(hi));
-      }
+    for (Eigen::Index i = 0; i < n; ++i) {
+      const double gi = g[i];
+      const double hi =
+          (it == 1) ? (h[i] + gi * gi) : (pre * h[i] + post * (gi * gi));
+      h[i] = hi;
+      q[i] += (eta_scaled * gi) / (tau + std::sqrt(hi));
     }
   }
   static double circ_buff_median(const boost::circular_buffer<double>& cb) {

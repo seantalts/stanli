@@ -164,9 +164,8 @@ inline bool try_gamma_prefix_impl(double a, double x, double& prefix,
       const double inv_a = 1.0 / a;
       const double z = inv_a * inv_a;
       const double z6 = (z * z * z) * (z * z * z);
-      const double tail =
-          (0.00641025641025641026 - 0.02955065359477124183 * z) * z6 * inv_a;
-      stir += tail;
+      // B_14 is already included in lbeta_stirling_diff; add only B_16 here.
+      stir -= 0.02955065359477124183 * (z * z6) * inv_a;
     }
     const Dd a_log = dd_mul({a, 0.0}, log1pm);
     const Dd e = dd_add(a_log, {-stir, 0.0});

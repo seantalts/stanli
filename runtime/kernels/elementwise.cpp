@@ -11,6 +11,8 @@
 #include <stan/math/prim/fun/Eigen.hpp>
 
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -150,6 +152,26 @@ void sliding_sum_bwd(KernelCtx& ctx) {
   }
 }
 
+// Bounds [2^-K, 2^K] with K = min(64, 900 / n) encoded as IEEE-754 bit ranges:
+// |x| in [2^-K, 2^K] iff (abs_bits(x) - lo_bits) <= (hi_bits - lo_bits).
+// Rejects 0, subnormals, inf, and NaN in a single unsigned compare.
+inline uint64_t prod_abs_bits(double v) {
+  uint64_t u = 0;
+  std::memcpy(&u, &v, sizeof(u));
+  return u & 0x7fffffffffffffffULL;
+}
+
+inline void prod_safe_bit_range(int64_t n, uint64_t& lo_bits, uint64_t& range) {
+  const uint64_t k = n <= 14 ? uint64_t{64} : static_cast<uint64_t>(900 / n);
+  lo_bits = (uint64_t{1023} - k) << 52;
+  range = (2 * k) << 52;
+}
+
+[[gnu::cold, gnu::noinline]] double prod_vec_fwd_fallback(const double* x,
+                                                          int64_t n) {
+  return scaled_product(x, n);
+}
+
 // OP_PROD_VEC: the product of a vector, row vector or real array, in
 // ascending order and rescaled where a partial product would overflow or
 // underflow (scaled_product); 1 for an empty runtime range.
@@ -158,7 +180,34 @@ void prod_vec_fwd(KernelCtx& ctx) {
       ctx.n_in == 3
           ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
           : CheckedRange{0, ctx.in[0].len};
-  ctx.out.data[0] = scaled_product(ctx.in[0].data + r.begin, r.len);
+  const double* x = ctx.in[0].data + r.begin;
+  const int64_t n = r.len;
+  if (n <= 0) {
+    ctx.out.data[0] = 1.0;
+    return;
+  }
+  if (n == 1) {
+    ctx.out.data[0] = x[0];
+    return;
+  }
+  if (n <= 128) {
+    uint64_t lo_bits = 0;
+    uint64_t range = 0;
+    prod_safe_bit_range(n, lo_bits, range);
+    const double x0 = x[0];
+    bool ok = (prod_abs_bits(x0) - lo_bits) <= range;
+    double p = x0;
+    for (int64_t i = 1; i < n; ++i) {
+      const double xi = x[i];
+      ok &= (prod_abs_bits(xi) - lo_bits) <= range;
+      p *= xi;
+    }
+    if (ok) {
+      ctx.out.data[0] = p;
+      return;
+    }
+  }
+  ctx.out.data[0] = prod_vec_fwd_fallback(x, n);
 }
 // The pullback of the plain left-to-right product x0 * x1 * ... * x(n-1),
 // for the inputs the guarded paths below refuse: non-finite values, and
@@ -181,59 +230,86 @@ void prod_vec_bwd_fallback(const double* x, int64_t n, double dout, double* adj,
   adj[0] += s;
 }
 
-// The products of prod_vec_bwd below without its checks, when no check can
-// fail: every |x| lies in [2^-K, 2^K] with K = 900 / n and |dout| in
-// [2^-64, 2^64], so each prefix, suffix and partial is a product of at most
-// n factors and stays a finite normal far from either limit. The products
-// are formed in the same order as below, so the adjoints are the same bits.
-// NaN fails both comparisons. Returns whether it added the adjoints.
-bool prod_vec_bwd_in_range(const double* x, int64_t n, double dout,
-                           double* adj) {
+// Kept out of prod_vec_bwd so short ranges avoid the stack buffer and canary.
+[[gnu::noinline]] bool prod_vec_bwd_in_range_loop(const double* x, int64_t n,
+                                                  double dout, double* adj) {
   constexpr int64_t kMax = 128;
-  if (n > kMax) return false;
-  const double ad = std::fabs(dout);
-  if (!(ad >= 0x1p-64 && ad <= 0x1p64)) return false;
-  const double hi = std::ldexp(1.0, static_cast<int>(900 / n));
-  const double lo = 1.0 / hi;
-  bool ok = true;
-  for (int64_t i = 0; i < n; ++i) {
-    const double a = std::fabs(x[i]);
-    ok &= (a >= lo) & (a <= hi);
-  }
-  if (!ok) return false;
+  uint64_t lo_bits = 0;
+  uint64_t range = 0;
+  prod_safe_bit_range(n, lo_bits, range);
   double pre[kMax];
   double p = 1.0;
+  bool ok = true;
   for (int64_t i = 0; i < n; ++i) {
+    const double xi = x[i];
+    ok &= (prod_abs_bits(xi) - lo_bits) <= range;
     pre[i] = p;
-    p *= x[i];
+    p *= xi;
   }
+  if (!ok) return false;
   double s = dout;
   for (int64_t i = n; i-- > 0;) {
-    pre[i] *= s;
-    s *= x[i];
+    const double xi = x[i];
+    adj[i] += pre[i] * s;
+    s *= xi;
   }
-  for (int64_t i = 0; i < n; ++i) adj[i] += pre[i];
   return true;
 }
 
-void prod_vec_bwd(KernelCtx& ctx) {
-  double* adj_base = ctx.in_adj[0].data;
-  if (!adj_base) return;
-  const CheckedRange r =
-      ctx.n_in == 3
-          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
-          : CheckedRange{0, ctx.in[0].len};
-  const int64_t n = r.len;
-  if (n <= 0) return;
-  double* adj = adj_base + r.begin;
-  const double dout = ctx.out_adj;
-  if (n == 1) {
-    adj[0] += dout;
-    return;
+// The products of prod_vec_bwd below without its checks, when no check can
+// fail: every |x| lies in [2^-K, 2^K] with K = min(64, 900 / n) and |dout| in
+// [2^-64, 2^64], so each prefix, suffix and partial is a product of at most
+// n factors and stays a finite normal far from either limit. The products
+// are formed in the same order as below, so the adjoints are the same bits.
+// NaN fails the unsigned range check. Returns whether it added the adjoints.
+bool prod_vec_bwd_in_range(const double* x, int64_t n, double dout,
+                           double* adj) {
+  constexpr int64_t kMax = 128;
+  constexpr uint64_t kLo64 = (uint64_t{1023} - 64) << 52;
+  constexpr uint64_t kRange64 = uint64_t{128} << 52;
+  if (n > kMax) return false;
+  if ((prod_abs_bits(dout) - kLo64) > kRange64) return false;
+  if (n >= 2 && n <= 4) {
+    const double x0 = x[0];
+    const double x1 = x[1];
+    bool ok = ((prod_abs_bits(x0) - kLo64) <= kRange64) &
+              ((prod_abs_bits(x1) - kLo64) <= kRange64);
+    if (n == 2) {
+      if (!ok) return false;
+      adj[1] += x0 * dout;
+      adj[0] += dout * x1;
+      return true;
+    }
+    const double x2 = x[2];
+    ok &= (prod_abs_bits(x2) - kLo64) <= kRange64;
+    if (n == 3) {
+      if (!ok) return false;
+      const double p2 = x0 * x1;
+      adj[2] += p2 * dout;
+      const double s1 = dout * x2;
+      adj[1] += x0 * s1;
+      adj[0] += s1 * x1;
+      return true;
+    }
+    const double x3 = x[3];
+    ok &= (prod_abs_bits(x3) - kLo64) <= kRange64;
+    if (!ok) return false;
+    const double p2 = x0 * x1;
+    const double p3 = p2 * x2;
+    adj[3] += p3 * dout;
+    const double s2 = dout * x3;
+    adj[2] += p2 * s2;
+    const double s1 = s2 * x2;
+    adj[1] += x0 * s1;
+    adj[0] += s1 * x1;
+    return true;
   }
-  const double* x = ctx.in[0].data + r.begin;
-  ScratchArena* arena = ctx_scratch(ctx);
-  if (prod_vec_bwd_in_range(x, n, dout, adj)) return;
+  return prod_vec_bwd_in_range_loop(x, n, dout, adj);
+}
+
+[[gnu::cold, gnu::noinline]] void prod_vec_bwd_slow(const double* x, int64_t n,
+                                                    double dout, double* adj,
+                                                    ScratchArena* arena) {
   constexpr double kMinNormal = std::numeric_limits<double>::min();
   if (!std::isfinite(dout) || (dout != 0.0 && std::fabs(dout) < kMinNormal)) {
     prod_vec_bwd_fallback(x, n, dout, adj, arena);
@@ -316,6 +392,26 @@ void prod_vec_bwd(KernelCtx& ctx) {
     }
   }
   for (int64_t i = 0; i < n; ++i) adj[i] += buf[i];
+}
+
+void prod_vec_bwd(KernelCtx& ctx) {
+  double* adj_base = ctx.in_adj[0].data;
+  if (!adj_base) return;
+  const CheckedRange r =
+      ctx.n_in == 3
+          ? checked_range(ctx.in[1].data[0], ctx.in[2].data[0], ctx.in[0].len)
+          : CheckedRange{0, ctx.in[0].len};
+  const int64_t n = r.len;
+  if (n <= 0) return;
+  double* adj = adj_base + r.begin;
+  const double dout = ctx.out_adj;
+  if (n == 1) {
+    adj[0] += dout;
+    return;
+  }
+  const double* x = ctx.in[0].data + r.begin;
+  if (prod_vec_bwd_in_range(x, n, dout, adj)) return;
+  prod_vec_bwd_slow(x, n, dout, adj, ctx_scratch(ctx));
 }
 
 // OP_GATHER:

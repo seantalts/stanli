@@ -1122,22 +1122,14 @@ struct BlockGen {
         return;
       case K::Reject: {
         // Fails where the tile is not zero (flag), or where it is zero.
-        Value bad;
-        if (I.flag)
-          bad = nonzero(it, I.a);
-        else if (it.mask.count(I.a))
-          bad = b().cmp(Cond::Eq, get(it, I.a), vsplat(0.0));
-        else
-          bad = b().cmp(Cond::Eq, get(it, I.a), vsplat(0.0));
-        if (it.active_mask.valid()) {
+        const Value bad = I.flag ? nonzero(it, I.a)
+                                 : b().cmp(Cond::Eq, get(it, I.a), vsplat(0.0));
+        if (it.active_mask.valid())
           fail_any(it, b().band(it.active_mask, bad));
-        } else if (I.flag) {
-          fail_any(it, bad);
-        } else if (it.mask.count(I.a)) {
+        else if (!I.flag && it.mask.count(I.a))
           fail_unless(it, it.mask[I.a]);
-        } else {
+        else
           fail_any(it, bad);
-        }
         return;
       }
       case K::RejectNonFinite:
@@ -1371,14 +1363,17 @@ struct BlockGen {
   }
 
   // A call of the program's lane loop or BLOCK_* callout for I.
-  // Inside an active If arm, inactive lanes are never evaluated (matching
-  // scalar branch execution even for throwing unary/binary/log_mix ops).
-  void call_instr_unmasked(const Instr& I, Value n, bool full) {
-    const auto T = [&](int32_t t) { return tile_addr(t); };
-    const Value n32 = b().narrow(n);
+  // When `off` is valid, runs a single lane at byte offset `off`.
+  void emit_instr_call(const Instr& I, Value n, bool full, Value off) {
+    const auto T = [&](int32_t t) {
+      return off.valid() ? b().add(tile_addr(t), off) : tile_addr(t);
+    };
+    const bool use_callout = !off.valid() && full && I.callout;
+    const Value cnt = off.valid() ? ci(1) : n;
+    const Value n32 = use_callout ? b().narrow(n) : Value{};
     switch (I.k) {
       case K::Unary:
-        if (full && I.callout)
+        if (use_callout)
           b().call(I.callout,
                    Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
                    {T(I.a), T(I.y), n32});
@@ -1387,10 +1382,10 @@ struct BlockGen {
                    Sig{Type::Void,
                        {Type::I64, Type::I64, Type::I64, Type::I32},
                        0b11},
-                   {T(I.a), T(I.y), n, e.ci32((int32_t)I.aux)});
+                   {T(I.a), T(I.y), cnt, e.ci32((int32_t)I.aux)});
         return;
       case K::Binary:
-        if (full && I.callout)
+        if (use_callout)
           b().call(I.callout,
                    Sig{Type::Void,
                        {Type::I64, Type::I64, Type::I64, Type::I32},
@@ -1401,10 +1396,10 @@ struct BlockGen {
                    Sig{Type::Void,
                        {Type::I64, Type::I64, Type::I64, Type::I64},
                        0b111},
-                   {T(I.a), T(I.b), T(I.y), n});
+                   {T(I.a), T(I.b), T(I.y), cnt});
         return;
       case K::AccUnary:
-        if (full && I.callout) {
+        if (use_callout) {
           b().call(I.callout,
                    Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
                    {T(I.a), T(p.scratch), n32});
@@ -1428,7 +1423,7 @@ struct BlockGen {
                   {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
                    Type::I32},
                   0b1111},
-              {T(I.a), T(I.b), T(I.c), T(I.da), n, e.ci32((int32_t)I.aux)});
+              {T(I.a), T(I.b), T(I.c), T(I.da), cnt, e.ci32((int32_t)I.aux)});
         }
         return;
       case K::AccBinary:
@@ -1437,11 +1432,11 @@ struct BlockGen {
                      {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
                       Type::I64, Type::I64, Type::I32},
                      0b111111},
-                 {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), n,
+                 {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), cnt,
                   e.ci32((int32_t)I.law)});
         return;
       case K::LogMix:
-        if (full && I.callout)
+        if (use_callout)
           b().call(I.callout,
                    Sig{Type::Void,
                        {Type::I64, Type::I64, Type::I64, Type::I64, Type::I32},
@@ -1452,7 +1447,7 @@ struct BlockGen {
                    Sig{Type::Void,
                        {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64},
                        0b1111},
-                   {T(I.a), T(I.b), T(I.c), T(I.y), n});
+                   {T(I.a), T(I.b), T(I.c), T(I.y), cnt});
         return;
       case K::AccLogMix:
         b().call((const void*)I.lane,
@@ -1461,62 +1456,7 @@ struct BlockGen {
                       Type::I64, Type::I64, Type::I64, Type::I64},
                      0b11111111},
                  {T(I.a), T(I.b), T(I.c), T(I.d), T(I.y), T(I.da), T(I.db),
-                  T(I.dc), n});
-        return;
-      default:
-        e.fail("block: unexpected call instruction");
-        return;
-    }
-  }
-  void call_instr_one_lane(const Instr& I, Value off) {
-    const auto TL = [&](int32_t t) { return b().add(tile_addr(t), off); };
-    switch (I.k) {
-      case K::Unary:
-        b().call(
-            (const void*)I.lane,
-            Sig{Type::Void, {Type::I64, Type::I64, Type::I64, Type::I32}, 0b11},
-            {TL(I.a), TL(I.y), ci(1), e.ci32((int32_t)I.aux)});
-        return;
-      case K::Binary:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64},
-                     0b111},
-                 {TL(I.a), TL(I.b), TL(I.y), ci(1)});
-        return;
-      case K::AccUnary:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                      Type::I32},
-                     0b1111},
-                 {TL(I.a), TL(I.b), TL(I.c), TL(I.da), ci(1),
-                  e.ci32((int32_t)I.aux)});
-        return;
-      case K::AccBinary:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                      Type::I64, Type::I64, Type::I32},
-                     0b111111},
-                 {TL(I.a), TL(I.b), TL(I.c), TL(I.d), TL(I.da), TL(I.db), ci(1),
-                  e.ci32((int32_t)I.law)});
-        return;
-      case K::LogMix:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64},
-                     0b1111},
-                 {TL(I.a), TL(I.b), TL(I.c), TL(I.y), ci(1)});
-        return;
-      case K::AccLogMix:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                      Type::I64, Type::I64, Type::I64, Type::I64},
-                     0b11111111},
-                 {TL(I.a), TL(I.b), TL(I.c), TL(I.d), TL(I.y), TL(I.da),
-                  TL(I.db), TL(I.dc), ci(1)});
+                  T(I.dc), cnt});
         return;
       default:
         e.fail("block: unexpected call instruction");
@@ -1525,7 +1465,7 @@ struct BlockGen {
   }
   void call_instr(const Instr& I, Value n, bool full) {
     if (cur_if_slot < 0) {
-      call_instr_unmasked(I, n, full);
+      emit_instr_call(I, n, full, Value{});
       return;
     }
     const Value all_mask = all_mask_i64(n);
@@ -1535,7 +1475,7 @@ struct BlockGen {
     const mj::Block all_b = e.block(), mix_b = e.block(), done_b = e.block();
     b().br_cond(b().cmp(Cond::Eq, arm_mask, all_mask), all_b, {}, mix_b, {});
     b().set_block(all_b);
-    call_instr_unmasked(I, n, full);
+    emit_instr_call(I, n, full, Value{});
     b().br(done_b, {});
     b().set_block(mix_b);
     const mj::Block head = e.block({Type::I64}), chk = e.block(),
@@ -1549,7 +1489,7 @@ struct BlockGen {
         b().cmp(Cond::Ne, b().band(b().lshr(arm_mask, l), ci(1)), ci(0));
     b().br_cond(take, body, {}, step, {});
     b().set_block(body);
-    call_instr_one_lane(I, b().shl(l, ci(3)));
+    emit_instr_call(I, n, full, b().shl(l, ci(3)));
     b().br(step, {});
     b().set_block(step);
     b().br(head, {b().add(l, ci(1))});

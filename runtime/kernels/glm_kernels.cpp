@@ -6,6 +6,7 @@
 //
 // Zero Stan Math autodiff tape (no rvar, no var, no nested_rev_autodiff) and
 // no <stan/math/prim.hpp> aggregate: only Eigen + prim/err + digamma.
+#include <stanli/block_math.hpp>
 #include <stanli/block_math_prim.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/dense_blas.hpp>
@@ -192,6 +193,15 @@ inline void check_finite_intercept(const char* fn, const Desc& alpha) {
         Eigen::Map<const Eigen::VectorXd>(alpha.data, alpha.len));
 }
 
+void run_block_unary_chunked(const double* in, double* out, int64_t n,
+                             void (*fn)(const double*, double*, int) noexcept) {
+  constexpr int64_t kMaxChunk = 1 << 20;
+  for (int64_t off = 0; off < n; off += kMaxChunk) {
+    const int m = static_cast<int>(std::min<int64_t>(n - off, kMaxChunk));
+    fn(in + off, out + off, m);
+  }
+}
+
 // ============================================================================
 // OP_BERNOULLI_LOGIT_GLM_LPMF
 // ============================================================================
@@ -250,28 +260,65 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
   block_math::CompensatedSum lp_sum;
   block_math::CompensatedSum d_sum;
   const int* y_ptr = ctx.idata;
-  for (int64_t i = 0; i < N; ++i) {
-    const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
-    const double sign = yi ? 1.0 : -1.0;
-    const double ytheta = sign * eta_buf[i];
-    double lp_i;
-    double d_i;
-    if (ytheta > kCutoff) {
-      const double e = std::exp(-ytheta);
-      lp_i = -e;
-      d_i = sign * e;
-    } else if (ytheta < -kCutoff) {
-      lp_i = ytheta;
-      d_i = sign;
-    } else {
-      const double e = std::exp(-ytheta);
-      lp_i = -std::log1p(e);
-      d_i = sign * e / (e + 1.0);
+  const bool use_block = N >= 16 && all_finite(eta_buf, N);
+  if (use_block) {
+    double* neg_abs = scratch.alloc<double>(static_cast<size_t>(N));
+    double* e_buf = scratch.alloc<double>(static_cast<size_t>(N));
+    double* l1p_buf = scratch.alloc<double>(static_cast<size_t>(N));
+    for (int64_t i = 0; i < N; ++i) neg_abs[i] = -std::fabs(eta_buf[i]);
+    run_block_unary_chunked(neg_abs, e_buf, N, block_math::block_exp);
+    run_block_unary_chunked(e_buf, l1p_buf, N,
+                            block_math::block_log1p_unchecked);
+    for (int64_t i = 0; i < N; ++i) {
+      const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
+      const double sign = yi ? 1.0 : -1.0;
+      const double yt = sign * eta_buf[i];
+      const double e = e_buf[i];
+      double lp_i;
+      double d_i;
+      if (yt > kCutoff) {
+        lp_i = -e;
+        d_i = sign * e;
+      } else if (yt < -kCutoff) {
+        lp_i = yt;
+        d_i = sign;
+      } else if (yt >= 0.0) {
+        lp_i = -l1p_buf[i];
+        d_i = sign * (e / (1.0 + e));
+      } else {
+        lp_i = yt - l1p_buf[i];
+        d_i = sign / (1.0 + e);
+      }
+      lp_sum.add(lp_i);
+      if (need_grad) {
+        d_buf[i] = d_i;
+        d_sum.add(d_i);
+      }
     }
-    lp_sum.add(lp_i);
-    if (need_grad) {
-      d_buf[i] = d_i;
-      d_sum.add(d_i);
+  } else {
+    for (int64_t i = 0; i < N; ++i) {
+      const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
+      const double sign = yi ? 1.0 : -1.0;
+      const double ytheta = sign * eta_buf[i];
+      double lp_i;
+      double d_i;
+      if (ytheta > kCutoff) {
+        const double e = std::exp(-ytheta);
+        lp_i = -e;
+        d_i = sign * e;
+      } else if (ytheta < -kCutoff) {
+        lp_i = ytheta;
+        d_i = sign;
+      } else {
+        const double e = std::exp(-ytheta);
+        lp_i = -std::log1p(e);
+        d_i = sign * e / (e + 1.0);
+      }
+      lp_sum.add(lp_i);
+      if (need_grad) {
+        d_buf[i] = d_i;
+        d_sum.add(d_i);
+      }
     }
   }
 
@@ -356,11 +403,17 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
   block_math::CompensatedSum lgy_sum;
   block_math::CompensatedSum lp_sum;
   block_math::CompensatedSum d_sum;
+  const bool use_block_exp = N >= 16 && all_finite(theta_buf, N);
+  double* exp_buf = nullptr;
+  if (use_block_exp) {
+    exp_buf = scratch.alloc<double>(static_cast<size_t>(N));
+    run_block_unary_chunked(theta_buf, exp_buf, N, block_math::block_exp);
+  }
   for (int64_t i = 0; i < N; ++i) {
     const int yi = s.scalar_y ? y_ptr[0] : y_ptr[i];
     const double yd = static_cast<double>(yi);
     const double th = theta_buf[i];
-    const double exp_th = std::exp(th);
+    const double exp_th = use_block_exp ? exp_buf[i] : std::exp(th);
     const double d_i = yd - exp_th;
     d_sum.add(d_i);
     if (need_grad) d_buf[i] = d_i;

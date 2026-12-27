@@ -50,6 +50,7 @@ FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,
   // lgamma_reentrant so fused and unfused paths agree bit-for-bit on MinGW
   // as well as POSIX.
   for (int64_t n = 0; n < N; ++n) {
+    if (y[n] > out.max_y) out.max_y = y[n];
     const double v = block_math::lgamma_factorial(y[n]);
     out.lgamma_y_sum = n == 0 ? v : out.lgamma_y_sum + v;
   }

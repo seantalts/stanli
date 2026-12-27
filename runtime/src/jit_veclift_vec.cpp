@@ -375,6 +375,7 @@ struct VecGen {
                         {e.F_, e.ptr(slot.get())});
       e.code_.insert_vecs.push_back(std::move(slot));
       e.check_rc(rc);
+      if (op.law & kInsertSaveOld) e.tape_credit_.f64 = 0;
       wrote(y);
       return true;
     }
@@ -886,10 +887,13 @@ struct VecGen {
     if (!e.has_cell(d) || e.L(s) == 1) return false;
     const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
     const int64_t n = e.L(s);
-    if ((u == UnaryOp::Exp || u == UnaryOp::Log) && e.L(x) == n &&
-        e.L(y) == n) {
-      // unary_pullback_of: acc += t y (Exp) or t / x (Log); an overwritten
-      // cell starts from 0.0.
+    const bool inline_pb = u == UnaryOp::Neg || u == UnaryOp::Exp ||
+                           u == UnaryOp::Log || u == UnaryOp::Log1m ||
+                           u == UnaryOp::Square || u == UnaryOp::Sqrt ||
+                           u == UnaryOp::Atan;
+    if (inline_pb && e.L(x) == n && e.L(y) == n) {
+      // Inline the ops supported by emit_unary_pullback_into without a scalar
+      // exp callback; an overwritten cell starts from 0.0.
       const bool ow = (op.flags & kAdjOverwrite) != 0;
       in_mem(x);
       in_mem(y);

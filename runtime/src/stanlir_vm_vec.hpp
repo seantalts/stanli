@@ -1028,6 +1028,21 @@ template <int OP>
 [[gnu::noinline]] inline void vm_adj_bin_gen(const VmBinRule& r,
                                              const double* __restrict vals,
                                              double* __restrict adj) {
+  switch ((BinaryOp)r.bop) {
+#define STANLI_VM_BPB(name, id, reads, pb, ow, bf)         \
+  case BinaryOp::name:                                     \
+    if constexpr (pb && BinaryOp::name != BinaryOp::Add && \
+                  BinaryOp::name != BinaryOp::Sub &&       \
+                  BinaryOp::name != BinaryOp::Mul) {       \
+      adj_bin_v<(int)BinaryOp::name>(r, vals, adj);        \
+      return;                                              \
+    }                                                      \
+    break;
+    STANLI_IR_BINARY_OPS(STANLI_VM_BPB)
+#undef STANLI_VM_BPB
+    case BinaryOp::Count_:
+      break;
+  }
   adj_bin_v<kAnyOp>(r, vals, adj);
 }
 
@@ -1118,6 +1133,19 @@ template <int OP>
 [[gnu::noinline]] inline void vm_adj_unary_v(const VmUnaryVRule& r,
                                              const double* __restrict vals,
                                              double* __restrict adj) {
+  switch ((UnaryOp)(r.op_aux & 0xFFFFu)) {
+#define STANLI_VM_UPB(name, id, reads, pb, ow, bf)         \
+  case UnaryOp::name:                                      \
+    if constexpr (pb && UnaryOp::name != UnaryOp::Table) { \
+      adj_unary_v<(int)UnaryOp::name>(r, vals, adj);       \
+      return;                                              \
+    }                                                      \
+    break;
+    STANLI_IR_UNARY_OPS(STANLI_VM_UPB)
+#undef STANLI_VM_UPB
+    case UnaryOp::Count_:
+      break;
+  }
   adj_unary_v<kAnyOp>(r, vals, adj);
 }
 

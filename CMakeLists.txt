@@ -2407,9 +2407,11 @@ if(Python3_Interpreter_FOUND)
     endif()
   endforeach()
   # Batch signature_refs into multi-model shards so the 1.8 MB archive is
-  # parsed 13 times instead of 74. The three heaviest models run standalone
+  # parsed 21 times instead of 74. The three heaviest models run standalone
   # with high COST so they start at t=0; the remaining 8 smoke models form 2
-  # smoke shards and the remaining 63 full-only models form 8 balanced shards.
+  # smoke shards and the remaining 63 full-only models form 16 balanced shards
+  # (3-4 models each, keeping every shard comfortably below the 900 s CTest
+  # timeout under ASan/UBSan).
   # Every test carries signature_refs plus exactly one of signature_refs_smoke
   # or signature_refs_full_only, letting PR Windows runs exclude only
   # ^signature_refs_full_only$ in a single ctest invocation.
@@ -2461,9 +2463,9 @@ if(Python3_Interpreter_FOUND)
                                "signature_refs;signature_refs_smoke" 40
                                ${_chunk})
   endforeach()
-  set(STANLI_SIGNATURE_FULL_SHARDS 8)
+  set(STANLI_SIGNATURE_FULL_SHARDS 16)
   list(LENGTH _stanli_sig_full_rest _sig_full_len)
-  foreach(_shard RANGE 0 7)
+  foreach(_shard RANGE 0 15)
     set(_chunk)
     math(EXPR _i "${_shard}")
     while(_i LESS _sig_full_len)
