@@ -65,6 +65,14 @@ RE_TILED_LOOP_HINT = re.compile(r"\b(?:for|while)\s*\(")
 RE_NORM_IDENT = re.compile(r"\s+")
 RE_TRIVIAL_LINE = re.compile(r"^[\{\}\(\)\[\];,\s]*(?:break;|continue;|return;|else)?[\{\}\s]*$")
 
+REFLECTION_QUESTIONS = (
+    "Pattern collapse: Are 2+ recent fast paths or matchers instances of one general abstraction?",
+    "Layer unification: Are multiple wins coming from one tier (interp, block_math, JIT, or stanc3) lagging a canonical single-source table?",
+    "Goodhart / metric drift: Is any axis creeping while another improves (e.g. +LOC hiding behind -.text, RSS, or compile time)?",
+    "Dead-end synthesis: What missing lower-layer primitive do recent ledger rejections point to?",
+    "Next Stroke-2 mandate: Emit 2-4 concrete unification/compression tickets with target net-negative LOC budgets.",
+)
+
 SKIP_HELPER_NAMES = {
     "operator",
     "return",
@@ -383,13 +391,187 @@ def scan_recent_loc_growth(
         }
     )
   files.sort(key=lambda f: (f["net"], f["added"]), reverse=True)
+  by_dir: dict[str, dict[str, int]] = {}
+  for f in files:
+    parts = pathlib.PurePosixPath(f["file"]).parts
+    dkey = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else ".")
+    slot = by_dir.setdefault(dkey, {"added": 0, "deleted": 0, "net": 0})
+    slot["added"] += f["added"]
+    slot["deleted"] += f["deleted"]
+    slot["net"] += f["net"]
+  net_loc_by_dir = [
+      {"dir": d, **vals}
+      for d, vals in sorted(by_dir.items(), key=lambda kv: kv[1]["net"], reverse=True)
+  ]
   return {
       "base_ref": base_ref,
       "added": total_add,
       "deleted": total_del,
       "net": total_add - total_del,
+      "net_loc_by_dir": net_loc_by_dir,
       "top_growing_files": files[:top_n],
   }
+
+
+def _summarize_ledger_for_reflection(
+    ledger_path: pathlib.Path,
+    tail: int = 20,
+) -> dict[str, Any]:
+  """Load recent ledger entries into compact kept/rejected & trajectory lists."""
+  if not ledger_path.is_file():
+    return {
+        "entries_total": 0,
+        "recent_kept": [],
+        "recent_rejected": [],
+        "scorecard_trajectory": [],
+    }
+  rows: list[dict[str, Any]] = []
+  for raw in ledger_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    line = raw.strip()
+    if not line:
+      continue
+    try:
+      obj = json.loads(line)
+    except json.JSONDecodeError:
+      continue
+    if isinstance(obj, dict):
+      rows.append(obj)
+  recent = rows[-tail:] if tail > 0 else rows
+  kept: list[dict[str, Any]] = []
+  rejected: list[dict[str, Any]] = []
+  trajectory: list[dict[str, Any]] = []
+  for e in recent:
+    status = str(e.get("outcome") or e.get("status") or e.get("verdict") or "").lower()
+    deltas = e.get("deltas") if isinstance(e.get("deltas"), dict) else {}
+    compact = {
+        "id": e.get("id") or e.get("hypothesis") or e.get("candidate_sha") or "?",
+        "verdict": e.get("verdict") or e.get("outcome") or e.get("status"),
+        "reason": e.get("reason") or (",".join(e["reasons"]) if isinstance(e.get("reasons"), list) else ""),
+        "text_bytes": deltas.get("text_bytes", e.get("text_bytes_delta")),
+        "loc": deltas.get("runtime_plus_veclift_loc", deltas.get("loc_total", e.get("runtime_plus_veclift_loc_delta"))),
+    }
+    if status in {"keep", "kept", "compress", "layer_lower"}:
+      kept.append(compact)
+    elif status in {"reject", "rejected", "vetoed", "dead_end"}:
+      rejected.append(compact)
+    perf = deltas.get("performance") if isinstance(deltas.get("performance"), dict) else {}
+    x64 = perf.get("x86_64") if isinstance(perf.get("x86_64"), dict) else {}
+    arm = perf.get("arm64") if isinstance(perf.get("arm64"), dict) else {}
+    ho = e.get("heldout") if isinstance(e.get("heldout"), dict) else {}
+    trajectory.append(
+        {
+            "id": compact["id"],
+            "verdict": compact["verdict"],
+            "text_bytes": compact["text_bytes"],
+            "loc": compact["loc"],
+            "max_function_loc": deltas.get("max_function_loc"),
+            "arm64_geomean_pct": arm.get("geomean_pct"),
+            "x86_64_geomean_pct": x64.get("geomean_pct"),
+            "heldout_geomean": ho.get("geomean", ho.get("geomean_pct")),
+            "unity": deltas.get("unity"),
+        }
+    )
+  return {
+      "entries_total": len(rows),
+      "recent_kept": kept,
+      "recent_rejected": rejected,
+      "scorecard_trajectory": trajectory,
+  }
+
+
+def build_reflection_packet(
+    repo: pathlib.Path,
+    *,
+    base_ref: str | None = None,
+    lib: pathlib.Path | None = None,
+    ledger_path: pathlib.Path | None = None,
+    ledger_tail: int = 20,
+    min_switch_ops: int = 5,
+    min_jaccard: float = 0.5,
+    min_dup_window: int = 8,
+    top_n: int = 10,
+    loc_stroke2_threshold: int = 1000,
+) -> dict[str, Any]:
+  """Build a compact Architectural Reflection Packet for zoom-out review."""
+  probe = probe_repo(
+      repo,
+      lib=lib,
+      base_ref=base_ref,
+      min_switch_ops=min_switch_ops,
+      min_jaccard=min_jaccard,
+      min_dup_window=min_dup_window,
+      top_n=top_n,
+  )
+  bloat = probe["source_loc_bloat"]
+  recent = bloat.get("recent_loc_growth")
+  net_loc = int(recent["net"]) if isinstance(recent, dict) else 0
+  ledger_summary = (
+      _summarize_ledger_for_reflection(ledger_path, tail=ledger_tail)
+      if ledger_path is not None
+      else None
+  )
+  return {
+      "kind": "reflection_packet",
+      "base_ref": base_ref,
+      "net_loc_delta": recent["net"] if isinstance(recent, dict) else None,
+      "net_loc_by_dir": recent["net_loc_by_dir"] if isinstance(recent, dict) else [],
+      "top_growing_files": recent["top_growing_files"] if isinstance(recent, dict) else [],
+      "narrow_matchers": bloat["narrow_matchers"],
+      "duplicated_blocks": bloat["duplicated_blocks"],
+      "overlapping_switches": probe["overlapping_switches"],
+      "template_families": probe["template_families"],
+      "ledger_summary": ledger_summary,
+      "forcing_questions": list(REFLECTION_QUESTIONS),
+      "recommended_next_stroke": "stroke2" if net_loc >= loc_stroke2_threshold else "review",
+  }
+
+
+def format_reflection_markdown(packet: dict[str, Any]) -> str:
+  """Render an Architectural Reflection Packet as concise Markdown."""
+  lines = [
+      "### Architectural Reflection Packet",
+      f"- Base ref: `{packet.get('base_ref') or 'none'}`",
+      f"- Recommended next stroke: **`{packet['recommended_next_stroke']}`**",
+  ]
+  if packet.get("net_loc_delta") is not None:
+    lines.append(f"- Cumulative production net LOC delta: `{packet['net_loc_delta']:+}`")
+  if packet.get("net_loc_by_dir"):
+    lines.extend(["", "| Directory | Added | Deleted | Net |", "| --- | ---: | ---: | ---: |"])
+    for d in packet["net_loc_by_dir"][:10]:
+      lines.append(f"| `{d['dir']}` | +{d['added']} | -{d['deleted']} | `{d['net']:+}` |")
+  if packet.get("top_growing_files"):
+    lines.extend(["", "| Top growing file | Added | Deleted | Net |", "| --- | ---: | ---: | ---: |"])
+    for f in packet["top_growing_files"][:10]:
+      lines.append(f"| `{f['file']}` | +{f['added']} | -{f['deleted']} | `{f['net']:+}` |")
+  if packet.get("narrow_matchers"):
+    lines.extend(["", "| Narrow matcher | Location | Reason |", "| --- | --- | --- |"])
+    for nm in packet["narrow_matchers"][:10]:
+      lines.append(f"| `{nm['name']}` | `{nm['file']}:{nm['line']}` | `{nm['reason']}` |")
+  if packet.get("duplicated_blocks"):
+    lines.extend(["", "| Duplicate A | Duplicate B | Loop | Sample |", "| --- | --- | --- | --- |"])
+    for db in packet["duplicated_blocks"][:10]:
+      lines.append(
+          f"| `{db['a']}` | `{db['b']}` | {'yes' if db['has_loop'] else 'no'} | `{db['sample'][:48]}` |"
+      )
+  if packet.get("overlapping_switches"):
+    lines.extend(["", "| Switch A | Switch B | Shared | Jaccard |", "| --- | --- | ---: | ---: |"])
+    for sw in packet["overlapping_switches"][:10]:
+      lines.append(f"| `{sw['a']}` | `{sw['b']}` | {sw['shared_count']} | {sw['jaccard']:.2f} |")
+  ls = packet.get("ledger_summary")
+  if isinstance(ls, dict):
+    lines.extend([
+        "",
+        f"- Ledger entries scanned: `{ls['entries_total']}` "
+        f"(recent kept: `{len(ls['recent_kept'])}`, recent rejected: `{len(ls['recent_rejected'])}`)",
+    ])
+    if ls["recent_rejected"]:
+      lines.extend(["", "Recent rejections:"])
+      for r in ls["recent_rejected"][-8:]:
+        lines.append(f"- `{r['id']}` (`{r['verdict']}`): {r['reason']}")
+  lines.extend(["", "#### Five Architectural Forcing Questions"])
+  for idx, q in enumerate(packet["forcing_questions"], start=1):
+    lines.append(f"{idx}. {q}")
+  return "\n".join(lines)
 
 
 def scan_source_loc_bloat(
@@ -566,24 +748,49 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--min-jaccard", type=float, default=0.5)
   ap.add_argument("--min-dup-window", type=int, default=8)
   ap.add_argument("--top", type=int, default=20)
+  ap.add_argument(
+      "--reflect-packet",
+      action="store_true",
+      help="Emit a compact Architectural Reflection Packet for zoom-out review.",
+  )
+  ap.add_argument("--ledger", type=pathlib.Path, default=None, help="Optional ledger.jsonl for --reflect-packet.")
+  ap.add_argument("--ledger-tail", type=int, default=20)
   ap.add_argument("--markdown", action="store_true")
   ap.add_argument("-o", "--output", type=pathlib.Path, default=None)
   args = ap.parse_args(argv)
 
-  report = probe_repo(
-      args.repo.resolve(),
-      lib=args.lib.resolve() if args.lib else None,
-      base_ref=args.base_ref,
-      min_switch_ops=args.min_switch_ops,
-      min_jaccard=args.min_jaccard,
-      min_dup_window=args.min_dup_window,
-      top_n=args.top,
-  )
-  text = (
-      format_markdown(report) + "\n"
-      if args.markdown
-      else json.dumps(report, indent=2, sort_keys=True) + "\n"
-  )
+  if args.reflect_packet:
+    packet = build_reflection_packet(
+        args.repo.resolve(),
+        base_ref=args.base_ref,
+        lib=args.lib.resolve() if args.lib else None,
+        ledger_path=args.ledger.resolve() if args.ledger else None,
+        ledger_tail=args.ledger_tail,
+        min_switch_ops=args.min_switch_ops,
+        min_jaccard=args.min_jaccard,
+        min_dup_window=args.min_dup_window,
+        top_n=args.top,
+    )
+    text = (
+        format_reflection_markdown(packet) + "\n"
+        if args.markdown
+        else json.dumps(packet, indent=2, sort_keys=True) + "\n"
+    )
+  else:
+    report = probe_repo(
+        args.repo.resolve(),
+        lib=args.lib.resolve() if args.lib else None,
+        base_ref=args.base_ref,
+        min_switch_ops=args.min_switch_ops,
+        min_jaccard=args.min_jaccard,
+        min_dup_window=args.min_dup_window,
+        top_n=args.top,
+    )
+    text = (
+        format_markdown(report) + "\n"
+        if args.markdown
+        else json.dumps(report, indent=2, sort_keys=True) + "\n"
+    )
   if args.output:
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(text, encoding="utf-8")

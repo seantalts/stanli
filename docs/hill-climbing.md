@@ -226,6 +226,37 @@ proposals for Stroke 1:
    -> `veclift` / `dense_blas`). Flat timing means delete immediately; a
    regression feeds residual ablation to pinpoint what the lower layer lacks.
 
+### Architectural reflection ("zoom-out") step
+
+Local hill climbing drifts when narrow wins accumulate faster than shared
+abstractions. Every `N` cycles (default `4`) or whenever cumulative production
+source growth reaches `+1,000` net `runtime/` + `libs/veclift/` LOC, pause
+local Stroke-1 cycles and generate an **Architectural Reflection Packet**:
+
+```bash
+python3 tools/hillclimb/probe_structure.py \
+  --reflect-packet --base-ref <ref> --ledger <ledger.jsonl> --markdown
+```
+
+The packet bundles directory-level net LOC, top-growing files, narrow pattern
+matchers, duplicated loop/helper blocks, overlapping switches, template
+families, and recent ledger outcomes alongside five forcing questions:
+
+1. **Pattern collapse:** Are 2+ recent fast paths or matchers instances of one
+   general abstraction?
+2. **Layer unification:** Are multiple wins coming from one tier lagging a
+   canonical single-source table?
+3. **Goodhart / metric drift:** Is any axis creeping while another improves
+   (for example, `+LOC` hiding behind `-.text`, RSS, or compile time)?
+4. **Dead-end synthesis:** What missing lower-layer primitive do recent ledger
+   rejections point to?
+5. **Next Stroke-2 mandate:** Emit 2–4 concrete unification/compression tickets
+   with target net-negative LOC budgets.
+
+When triggered by net LOC growth (`>= +1,000`), the next cycle after
+recording the reflection must be a pure Stroke-2 compression cycle (`-LOC`,
+`<= 0` `.text`).
+
 ## 5. Layout, operational loop, and autonomous guardrails
 
 ### Planned layout (public repo + private local overlay)
@@ -244,7 +275,7 @@ Keeping the held-out set and machine-specific runner configuration outside git
 keeps the repository clean for any contributor and prevents diagnostic prompts
 from inspecting held-out models directly.
 
-### Six-step cycle
+### Seven-step cycle
 
 1. **Snapshot** `metrics.json` on the current baseline.
 2. **Generate 3–5 concrete, falsifiable hypotheses** from profiling (`objdump`,
@@ -256,8 +287,11 @@ from inspecting held-out models directly.
    Pareto classification (plus the blind held-out aggregate check at cycle end).
 5. **Revert cleanly and log failures** into `ledger.jsonl` with measured deltas
    and root cause so rejected experiments are never repeated.
-6. **Ratchet the baseline** on kept winners, regenerate `metrics.json`, and
-   start the next cycle.
+6. **Ratchet the baseline** on kept winners and regenerate `metrics.json`.
+7. **Reflect ("zoom out")** whenever `N` cycles or `+1,000` net production LOC
+   have elapsed: run `probe_structure.py --reflect-packet`, answer the five
+   forcing questions, queue 2–4 Stroke-2 unification tickets, and start the
+   next cycle.
 
 ### Guardrails for autonomous overnight runs
 

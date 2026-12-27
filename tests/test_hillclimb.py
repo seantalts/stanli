@@ -1035,6 +1035,54 @@ class ProbeStructureTests(unittest.TestCase):
       self.assertIn("Net LOC growth vs `HEAD~1`", md)
       self.assertIn("inline_short_concat_demo", md)
 
+  def test_reflection_packet_and_markdown(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      rt = root / "runtime/src"
+      rt.mkdir(parents=True)
+      (rt / "foo.cpp").write_text(
+          "void inline_short_demo(int n) { if (n <= 4) return; }\n",
+          encoding="utf-8",
+      )
+      ledger = root / "ledger.jsonl"
+      ledger.write_text(
+          json.dumps({
+              "id": "kept-1",
+              "outcome": "keep",
+              "verdict": "COMPRESS",
+              "deltas": {"text_bytes": -100, "runtime_plus_veclift_loc": -50, "performance": {"x86_64": {"geomean_pct": -1.2}}},
+          }) + "\n"
+          + json.dumps({
+              "id": "rej-1",
+              "outcome": "reject",
+              "verdict": "REJECT",
+              "reason": "missing_lower_primitive",
+              "deltas": {"text_bytes": 200, "runtime_plus_veclift_loc": 300},
+          }) + "\n",
+          encoding="utf-8",
+      )
+      fake_proc = mock.Mock(
+          returncode=0,
+          stdout="1200\t100\truntime/src/foo.cpp\n50\t20\truntime/kernels/bar.cpp\n",
+      )
+      with mock.patch("hillclimb.probe_structure.subprocess.run", return_value=fake_proc):
+        pkt = probe_structure.build_reflection_packet(
+            root, base_ref="HEAD~5", ledger_path=ledger, ledger_tail=10
+        )
+      self.assertEqual(pkt["kind"], "reflection_packet")
+      self.assertEqual(pkt["net_loc_delta"], 1130)
+      self.assertEqual(pkt["recommended_next_stroke"], "stroke2")
+      self.assertEqual(pkt["net_loc_by_dir"][0]["dir"], "runtime/src")
+      self.assertEqual(len(pkt["forcing_questions"]), 5)
+      self.assertEqual(len(pkt["ledger_summary"]["recent_kept"]), 1)
+      self.assertEqual(len(pkt["ledger_summary"]["recent_rejected"]), 1)
+      self.assertEqual(len(pkt["ledger_summary"]["scorecard_trajectory"]), 2)
+      md = probe_structure.format_reflection_markdown(pkt)
+      self.assertIn("Architectural Reflection Packet", md)
+      self.assertIn("Five Architectural Forcing Questions", md)
+      self.assertIn("rej-1", md)
+      self.assertIn("`stroke2`", md)
+
 
 class ResidualAblationTests(unittest.TestCase):
   def test_parse_perf_stat_comma_grouped_and_csv(self) -> None:
