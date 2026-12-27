@@ -917,11 +917,38 @@ class Rewrite {
     // The value. A propto call keeps every term: the logits are autodiff.
     // Element y - 1: the same tests as an index read as y - 1 makes.
     const ValueId sel = select_elem(x, IndexForm{yi, -1});
-    const ValueId lse =
-        emit(OpKind::Reduce, (uint16_t)ReduceOp::LogSumExp,
-             {concat(x, m_.type(xv))}, scalar_like(m_.out(op, 0)));
-    return emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {sel, lse},
-                scalar_like(m_.out(op, 0)));
+    // The cold guard above already threw if any x[k] is non-finite, so emit
+    // the scalar log_sum_exp inline (avoiding Concat[K], CallKernel, vector
+    // tape push/pop, and AdjAccum.3 on every trial).
+    const Type out_t = scalar_like(m_.out(op, 0));
+    ValueId lse;
+    if (n == 1) {
+      lse = x[0];
+    } else if (n == 2) {
+      lse = emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp, {x[0], x[1]},
+                 out_t);
+    } else {
+      ValueId mx = x[0];
+      for (int64_t k = 1; k < n; ++k) {
+        const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
+                                {x[(size_t)k], mx}, Type::scalar(Elem::I1));
+        mx = emit(OpKind::Select, 0, {gt, x[(size_t)k], mx}, out_t);
+      }
+      ValueId sum;
+      for (int64_t k = 0; k < n; ++k) {
+        const ValueId d = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub,
+                               {x[(size_t)k], mx}, out_t);
+        const ValueId e =
+            emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, out_t);
+        sum = k == 0 ? e
+                     : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e},
+                            out_t);
+      }
+      const ValueId l =
+          emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, out_t);
+      lse = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {mx, l}, out_t);
+    }
+    return emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {sel, lse}, out_t);
   }
 
  public:
