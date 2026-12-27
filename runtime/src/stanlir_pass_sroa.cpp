@@ -331,13 +331,14 @@ struct MarkSet {
   }
 };
 
-// Validates that `v` is an I32 Const vector whose entries are finite integers
-// in [lo, hi] (if `out` is non-null, appends them as int64_t).
+// Validates that `v` is a Const vector (I32 when `require_i32` is true) whose
+// entries are finite integers in [lo, hi] (if `out` is non-null, appends them).
 bool read_const_i32_vec(const Module& m, const FnInfo& I, ValueId v, double lo,
-                        double hi, vector<int64_t>* out = nullptr) {
+                        double hi, vector<int64_t>* out = nullptr,
+                        bool require_i32 = true) {
   const OpId id = I.def(v);
   if (!id.valid() || m.op(id).kind != OpKind::Const ||
-      m.type(v).elem != Elem::I32)
+      (require_i32 && m.type(v).elem != Elem::I32))
     return false;
   const Op cop = m.op(id);
   const int64_t n = len(m, v);
@@ -1468,7 +1469,8 @@ int hoist_simplex_log_extracts(Module& m, uint32_t fn_idx,
           if (!ex.valid() || m.op(ex).kind != OpKind::Extract ||
               !read_const_i32_vec(m, I, m.in(m.op(ex), 0),
                                   (double)std::numeric_limits<int32_t>::min(),
-                                  (double)std::numeric_limits<int32_t>::max()))
+                                  (double)std::numeric_limits<int32_t>::max(),
+                                  nullptr, /*require_i32=*/false))
             return false;
         }
         if (dop.kind != OpKind::Const && dop.kind != OpKind::Binary &&
