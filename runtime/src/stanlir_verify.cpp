@@ -9,13 +9,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdarg>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace stanli {
@@ -97,7 +97,29 @@ struct Verifier {
   std::vector<int64_t> cur_cell_len;
   std::optional<FnConsts> cur_fn_consts;
 
-  bool fail(std::string msg, FuncId fn = {}, RegionId reg = {}, OpId op = {}) {
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_V_COLD __attribute__((noinline, cold))
+#else
+#define STANLI_V_COLD
+#endif
+
+  STANLI_V_COLD bool fail(const char* msg, FuncId fn = {}, RegionId reg = {},
+                          OpId op = {}) {
+    if (err) {
+      if (context && *context) {
+        err->message = std::string(context) + ": " + msg;
+      } else {
+        err->message = msg;
+      }
+      err->func = fn;
+      err->region = reg;
+      err->op = op;
+    }
+    return false;
+  }
+
+  STANLI_V_COLD bool fail(std::string msg, FuncId fn = {}, RegionId reg = {},
+                          OpId op = {}) {
     if (err) {
       if (context && *context) {
         err->message = std::string(context) + ": " + std::move(msg);
@@ -111,21 +133,31 @@ struct Verifier {
     return false;
   }
 
+  STANLI_V_COLD bool failf(FuncId fn, RegionId reg, OpId op, const char* fmt,
+                           ...) {
+    if (!err) return false;
+    char buf[384];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    return fail(static_cast<const char*>(buf), fn, reg, op);
+  }
+
   bool check_type(ValueId v, FuncId fn, RegionId reg, OpId op) {
     if (!v.valid() || v.v >= m.types.size())
-      return fail("ValueId " + std::to_string(v.v) + " out of range (types=" +
-                      std::to_string(m.types.size()) + ")",
-                  fn, reg, op);
+      return failf(fn, reg, op, "ValueId %lld out of range (types=%lld)",
+                   static_cast<long long>(v.v),
+                   static_cast<long long>(m.types.size()));
     const Type& t = m.types[v.v];
     if (t.rank > 4)
-      return fail("ValueId " + std::to_string(v.v) + " has invalid rank " +
-                      std::to_string(t.rank),
-                  fn, reg, op);
+      return failf(fn, reg, op, "ValueId %lld has invalid rank %lld",
+                   static_cast<long long>(v.v), static_cast<long long>(t.rank));
     for (int k = 0; k < t.rank; ++k) {
       if (t.dims[static_cast<size_t>(k)] < 0)
-        return fail("ValueId " + std::to_string(v.v) + " has negative dim " +
-                        std::to_string(t.dims[static_cast<size_t>(k)]),
-                    fn, reg, op);
+        return failf(fn, reg, op, "ValueId %lld has negative dim %lld",
+                     static_cast<long long>(v.v),
+                     static_cast<long long>(t.dims[static_cast<size_t>(k)]));
     }
     return true;
   }
@@ -196,11 +228,12 @@ struct Verifier {
           const int64_t sz = len_of(m.out(op, 0));
           if (sz < 0 || static_cast<size_t>(op.aux) > m.data_pool.size() ||
               static_cast<size_t>(sz) > m.data_pool.size() - op.aux) {
-            return fail("Arg data_pool range [" + std::to_string(op.aux) +
-                            ", +" + std::to_string(sz) +
-                            ") out of bounds (data_pool=" +
-                            std::to_string(m.data_pool.size()) + ")",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "Arg data_pool range [%lld, +%lld) out of bounds "
+                         "(data_pool=%lld)",
+                         static_cast<long long>(op.aux),
+                         static_cast<long long>(sz),
+                         static_cast<long long>(m.data_pool.size()));
           }
         }
         return true;
@@ -209,9 +242,9 @@ struct Verifier {
         const int64_t lx = len_of(m.in(op, 0));
         const int64_t ly = len_of(m.out(op, 0));
         if (lx != ly) {
-          return fail("Unary input length (" + std::to_string(lx) +
-                          ") != output length (" + std::to_string(ly) + ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "Unary input length (%lld) != output length (%lld)",
+                       static_cast<long long>(lx), static_cast<long long>(ly));
         }
         return true;
       }
@@ -221,12 +254,12 @@ struct Verifier {
         for (int k = 0; k < 2; ++k) {
           const int64_t lk = len_of(m.in(op, k));
           if (!broadcast_len_ok(lk, ly)) {
-            return fail(std::string(op_kind_name(op.kind)) + " operand " +
-                            std::to_string(k) + " length (" +
-                            std::to_string(lk) +
-                            ") incompatible with output length (" +
-                            std::to_string(ly) + ")",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "%s operand %lld length (%lld) incompatible with "
+                         "output length (%lld)",
+                         op_kind_name(op.kind), static_cast<long long>(k),
+                         static_cast<long long>(lk),
+                         static_cast<long long>(ly));
           }
         }
         return true;
@@ -237,12 +270,12 @@ struct Verifier {
         for (int k = 0; k < 3; ++k) {
           const int64_t lk = len_of(m.in(op, k));
           if (!broadcast_len_ok(lk, ly)) {
-            return fail(std::string(op_kind_name(op.kind)) + " operand " +
-                            std::to_string(k) + " length (" +
-                            std::to_string(lk) +
-                            ") incompatible with output length (" +
-                            std::to_string(ly) + ")",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "%s operand %lld length (%lld) incompatible with "
+                         "output length (%lld)",
+                         op_kind_name(op.kind), static_cast<long long>(k),
+                         static_cast<long long>(lk),
+                         static_cast<long long>(ly));
           }
         }
         return true;
@@ -251,10 +284,10 @@ struct Verifier {
         const Type& xt = m.types[m.in(op, 0).v];
         const Type& yt = m.types[m.out(op, 0).v];
         if (xt.size() != yt.size()) {
-          return fail("Cast input length (" + std::to_string(xt.size()) +
-                          ") != output length (" + std::to_string(yt.size()) +
-                          ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "Cast input length (%lld) != output length (%lld)",
+                       static_cast<long long>(xt.size()),
+                       static_cast<long long>(yt.size()));
         }
         const CastOp cop = static_cast<CastOp>(op.sub);
         if ((cop == CastOp::ToF64 && yt.elem != Elem::F64) ||
@@ -279,17 +312,17 @@ struct Verifier {
         }
         for (int k = 1; k < op.n_in; ++k) {
           if (len_of(m.in(op, k)) != 1) {
-            return fail("Extract index operand " + std::to_string(k) +
-                            " must be scalar",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "Extract index operand %lld must be scalar",
+                         static_cast<long long>(k));
           }
         }
         const int n_idx = op.n_in - 1;
         if (n_idx != 1 && n_idx != xt.rank) {
-          return fail("Extract index count (" + std::to_string(n_idx) +
-                          ") does not match rank (" + std::to_string(xt.rank) +
-                          ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "Extract index count (%lld) does not match rank (%lld)",
+                       static_cast<long long>(n_idx),
+                       static_cast<long long>(xt.rank));
         }
         return true;
       }
@@ -299,15 +332,16 @@ struct Verifier {
         const int64_t lv = len_of(m.in(op, 2));
         const int64_t ly = len_of(m.out(op, 0));
         if (lb != ly) {
-          return fail("ScatterAdd base length (" + std::to_string(lb) +
-                          ") != output length (" + std::to_string(ly) + ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "ScatterAdd base length (%lld) != output length (%lld)",
+                       static_cast<long long>(lb), static_cast<long long>(ly));
         }
         if (lv != lidx && lv != 1) {
-          return fail("ScatterAdd value length (" + std::to_string(lv) +
-                          ") incompatible with index length (" +
-                          std::to_string(lidx) + ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "ScatterAdd value length (%lld) incompatible with index "
+                       "length (%lld)",
+                       static_cast<long long>(lv),
+                       static_cast<long long>(lidx));
         }
         return true;
       }
@@ -322,10 +356,10 @@ struct Verifier {
         const int64_t lx = len_of(m.in(op, 0));
         const int64_t ly = len_of(m.out(op, 0));
         if (lx != ly) {
-          return fail(std::string(op_kind_name(op.kind)) + " input length (" +
-                          std::to_string(lx) + ") != output length (" +
-                          std::to_string(ly) + ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "%s input length (%lld) != output length (%lld)",
+                       op_kind_name(op.kind), static_cast<long long>(lx),
+                       static_cast<long long>(ly));
         }
         return true;
       }
@@ -340,9 +374,9 @@ struct Verifier {
           sum += lk;
         }
         if (sum != ly) {
-          return fail("Concat input length sum (" + std::to_string(sum) +
-                          ") != output length (" + std::to_string(ly) + ")",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "Concat input length sum (%lld) != output length (%lld)",
+                       static_cast<long long>(sum), static_cast<long long>(ly));
         }
         return true;
       }
@@ -358,9 +392,9 @@ struct Verifier {
                       r, oi);
         }
         if (n < 0 || n > la || n > lb) {
-          return fail("DotRun length (" + std::to_string(n) +
-                          ") exceeds operand length",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "DotRun length (%lld) exceeds operand length",
+                       static_cast<long long>(n));
         }
         return true;
       }
@@ -403,14 +437,14 @@ struct Verifier {
                                OpId oi, const Op& op, bool compensated,
                                bool adj_overwrite) {
     if (op.aux >= m.sites.size()) {
-      return fail(
-          "CallKernel SiteId " + std::to_string(op.aux) +
-              " out of bounds (sites=" + std::to_string(m.sites.size()) + ")",
-          fn_id, r, oi);
+      return failf(fn_id, r, oi,
+                   "CallKernel SiteId %lld out of bounds (sites=%lld)",
+                   static_cast<long long>(op.aux),
+                   static_cast<long long>(m.sites.size()));
     }
     if (op.sub >= kKernelCallCount) {
-      return fail("invalid KernelCall sub " + std::to_string(op.sub), fn_id, r,
-                  oi);
+      return failf(fn_id, r, oi, "invalid KernelCall sub %lld",
+                   static_cast<long long>(op.sub));
     }
     const KernelSite& site = m.sites[op.aux];
     if (site.noexcept_call && !calls_directly(site)) {
@@ -432,18 +466,18 @@ struct Verifier {
     const bool is_bwd = is_backward_kernel_call(op.sub);
     if (!is_bwd) {
       if (site.n_in != 0 && op.n_in != site.n_in) {
-        return fail("CallKernel n_in (" + std::to_string(op.n_in) +
-                        ") != site.n_in (" + std::to_string(site.n_in) + ")",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "CallKernel n_in (%lld) != site.n_in (%lld)",
+                     static_cast<long long>(op.n_in),
+                     static_cast<long long>(site.n_in));
       }
       if (site.make_state != nullptr) {
         for (int k = 0; k < op.n_in && k < 6; ++k) {
           if (site.in_len[static_cast<size_t>(k)] > 0 &&
               m.types[m.in(op, k).v].size() !=
                   site.in_len[static_cast<size_t>(k)]) {
-            return fail("CallKernel stateful input " + std::to_string(k) +
-                            " length != site.in_len",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "CallKernel stateful input %lld length != site.in_len",
+                         static_cast<long long>(k));
           }
         }
         if (op.n_out >= 1 && site.out_len > 0 &&
@@ -455,20 +489,20 @@ struct Verifier {
     } else {
       const int n_fwd_in = static_cast<int>(op.law);
       if (n_fwd_in > 8) {
-        return fail("backward CallKernel forward input count (" +
-                        std::to_string(n_fwd_in) +
-                        ") exceeds adjoint_mask width (8)",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi,
+                     "backward CallKernel forward input count (%lld) exceeds "
+                     "adjoint_mask width (8)",
+                     static_cast<long long>(n_fwd_in));
       }
       if (2 * n_fwd_in > static_cast<int>(op.n_in) ||
           (static_cast<int>(op.n_in) - 2 * n_fwd_in) % 2 != 0) {
         return fail("backward CallKernel operand count invalid", fn_id, r, oi);
       }
       if (site.n_in != 0 && n_fwd_in != site.n_in) {
-        return fail("backward CallKernel n_fwd_in (" +
-                        std::to_string(n_fwd_in) + ") != site.n_in (" +
-                        std::to_string(site.n_in) + ")",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi,
+                     "backward CallKernel n_fwd_in (%lld) != site.n_in (%lld)",
+                     static_cast<long long>(n_fwd_in),
+                     static_cast<long long>(site.n_in));
       }
       const int n_fwd_out = (static_cast<int>(op.n_in) - 2 * n_fwd_in) / 2;
       if (site.make_state != nullptr) {
@@ -476,9 +510,10 @@ struct Verifier {
           if (site.in_len[static_cast<size_t>(k)] > 0 &&
               m.types[m.in(op, n_fwd_in + k).v].size() !=
                   site.in_len[static_cast<size_t>(k)]) {
-            return fail("backward CallKernel stateful primal input " +
-                            std::to_string(k) + " length != site.in_len",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "backward CallKernel stateful primal input %lld "
+                         "length != site.in_len",
+                         static_cast<long long>(k));
           }
         }
         if (n_fwd_out >= 1 && site.out_len > 0 &&
@@ -550,8 +585,8 @@ struct Verifier {
   bool verify_adj_mode(FuncId fn_id, const Function&, RegionId r, OpId oi,
                        const Op& op) {
     if (op.sub >= static_cast<uint16_t>(AdjMode::Count_)) {
-      return fail("invalid AdjMode sub " + std::to_string(op.sub), fn_id, r,
-                  oi);
+      return failf(fn_id, r, oi, "invalid AdjMode sub %lld",
+                   static_cast<long long>(op.sub));
     }
     const AdjMode mode = static_cast<AdjMode>(op.sub);
     if (stage == IrStage::Core && mode == AdjMode::ReduceRule) {
@@ -752,27 +787,27 @@ struct Verifier {
                         std::vector<uint8_t>& visited_reg,
                         std::vector<uint8_t>& bwd_defs) {
     if (!r.valid() || r.v >= m.regions.size())
-      return fail("RegionId " + std::to_string(r.v) + " out of range", fn_id,
-                  r);
+      return failf(fn_id, r, {}, "RegionId %lld out of range",
+                   static_cast<long long>(r.v));
     if (visited_reg[r.v])
-      return fail("region " + std::to_string(r.v) +
-                      " visited more than once in function",
-                  fn_id, r);
+      return failf(fn_id, r, {},
+                   "region %lld visited more than once in function",
+                   static_cast<long long>(r.v));
     visited_reg[r.v] = 1;
     const Region& reg = m.regions[r.v];
     for (ValueId a : reg.args) {
       if (!check_type(a, fn_id, r, {})) return false;
       if (bwd_defs[a.v])
-        return fail("SSA violation: ValueId " + std::to_string(a.v) +
-                        " defined more than once",
-                    fn_id, r);
+        return failf(fn_id, r, {},
+                     "SSA violation: ValueId %lld defined more than once",
+                     static_cast<long long>(a.v));
       bwd_defs[a.v] = 1;
     }
     for (OpId oi : reg.ops) {
       if (!oi.valid() || oi.v >= m.num_ops())
-        return fail("OpId " + std::to_string(oi.v) + " out of range (ops=" +
-                        std::to_string(m.num_ops()) + ")",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "OpId %lld out of range (ops=%lld)",
+                     static_cast<long long>(oi.v),
+                     static_cast<long long>(m.num_ops()));
       const Op op = m.op(oi);
       if (static_cast<size_t>(op.first_out) + op.n_out > m.operands.size())
         return fail("op output slice out of operands bounds", fn_id, r, oi);
@@ -780,9 +815,9 @@ struct Verifier {
         const ValueId y = m.out(op, k);
         if (!check_type(y, fn_id, r, oi)) return false;
         if (bwd_defs[y.v])
-          return fail("SSA violation: ValueId " + std::to_string(y.v) +
-                          " defined more than once",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "SSA violation: ValueId %lld defined more than once",
+                       static_cast<long long>(y.v));
         bwd_defs[y.v] = 1;
       }
       if (op.n_regions > 0) {
@@ -815,12 +850,12 @@ struct Verifier {
                      std::vector<ValueId>* commit_branch_defs,
                      const std::vector<uint8_t>* bwd_defs) {
     if (!r.valid() || r.v >= m.regions.size())
-      return fail("RegionId " + std::to_string(r.v) + " out of range", fn_id,
-                  r);
+      return failf(fn_id, r, {}, "RegionId %lld out of range",
+                   static_cast<long long>(r.v));
     if (visited_reg[r.v])
-      return fail("region " + std::to_string(r.v) +
-                      " visited more than once in function",
-                  fn_id, r);
+      return failf(fn_id, r, {},
+                   "region %lld visited more than once in function",
+                   static_cast<long long>(r.v));
     visited_reg[r.v] = 1;
 
     const bool is_bwd = (f.role == FunctionRole::Bwd);
@@ -853,9 +888,10 @@ struct Verifier {
         return false;
       }
       if (!is_bwd && defined[a.v]) {
-        return fail("SSA violation: region arg ValueId " + std::to_string(a.v) +
-                        " defined more than once",
-                    fn_id, r);
+        return failf(
+            fn_id, r, {},
+            "SSA violation: region arg ValueId %lld defined more than once",
+            static_cast<long long>(a.v));
       }
       defined[a.v] = 1;
       in_scope[a.v] = 1;
@@ -866,15 +902,14 @@ struct Verifier {
     for (size_t pos = 0; pos < reg.ops.size(); ++pos) {
       const OpId oi = reg.ops[pos];
       if (!oi.valid() || oi.v >= m.num_ops()) {
-        return fail("OpId " + std::to_string(oi.v) + " out of range (ops=" +
-                        std::to_string(m.num_ops()) + ")",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "OpId %lld out of range (ops=%lld)",
+                     static_cast<long long>(oi.v),
+                     static_cast<long long>(m.num_ops()));
       }
       const Op op = m.op(oi);
       if (static_cast<size_t>(op.kind) >= kOpKindCount) {
-        return fail(
-            "invalid OpKind " + std::to_string(static_cast<uint16_t>(op.kind)),
-            fn_id, r, oi);
+        return failf(fn_id, r, oi, "invalid OpKind %lld",
+                     static_cast<long long>(static_cast<uint16_t>(op.kind)));
       }
       if (static_cast<size_t>(op.first_in) + op.n_in > m.operands.size()) {
         return fail("op input slice out of operands bounds", fn_id, r, oi);
@@ -897,25 +932,23 @@ struct Verifier {
       const OpTraits& tr = op_traits(op.kind);
       if (static_cast<int>(op.n_in) < tr.min_in ||
           (tr.max_in >= 0 && static_cast<int>(op.n_in) > tr.max_in)) {
-        return fail(std::string("op ") + op_kind_name(op.kind) +
-                        " has n_in=" + std::to_string(op.n_in) + " outside [" +
-                        std::to_string(tr.min_in) + ", " +
-                        std::to_string(tr.max_in) + "]",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "op %s has n_in=%lld outside [%lld, %lld]",
+                     op_kind_name(op.kind), static_cast<long long>(op.n_in),
+                     static_cast<long long>(tr.min_in),
+                     static_cast<long long>(tr.max_in));
       }
       if (static_cast<int>(op.n_out) < tr.min_out ||
           (tr.max_out >= 0 && static_cast<int>(op.n_out) > tr.max_out)) {
-        return fail(std::string("op ") + op_kind_name(op.kind) +
-                        " has n_out=" + std::to_string(op.n_out) +
-                        " outside [" + std::to_string(tr.min_out) + ", " +
-                        std::to_string(tr.max_out) + "]",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "op %s has n_out=%lld outside [%lld, %lld]",
+                     op_kind_name(op.kind), static_cast<long long>(op.n_out),
+                     static_cast<long long>(tr.min_out),
+                     static_cast<long long>(tr.max_out));
       }
       if (static_cast<int>(op.n_regions) != tr.regions) {
-        return fail(std::string("op ") + op_kind_name(op.kind) +
-                        " has n_regions=" + std::to_string(op.n_regions) +
-                        ", expected " + std::to_string(tr.regions),
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "op %s has n_regions=%lld, expected %lld",
+                     op_kind_name(op.kind),
+                     static_cast<long long>(op.n_regions),
+                     static_cast<long long>(tr.regions));
       }
 
       // Check all input ValueIds and SSA lexical dominance.
@@ -927,14 +960,15 @@ struct Verifier {
         if (is_bwd) {
           if ((*bwd_defs)[v.v]) {
             if (!in_scope[v.v]) {
-              return fail("SSA dominance violation in Bwd: ValueId " +
-                              std::to_string(v.v) + " used out of scope",
-                          fn_id, r, oi);
+              return failf(fn_id, r, oi,
+                           "SSA dominance violation in Bwd: ValueId %lld used "
+                           "out of scope",
+                           static_cast<long long>(v.v));
             }
           } else if (!non_bwd_defs[v.v] && !has_adj_cell(f, v)) {
-            return fail("undefined ValueId " + std::to_string(v.v) +
-                            " referenced in Bwd",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "undefined ValueId %lld referenced in Bwd",
+                         static_cast<long long>(v.v));
           }
         } else if (is_fwdbwd && is_cell_operand(op, k)) {
           const bool needs_cell =
@@ -945,30 +979,32 @@ struct Verifier {
                  k == 1)));
           if (needs_cell) {
             if (!has_adj_cell(f, v)) {
-              return fail("FwdBwd cell operand ValueId " + std::to_string(v.v) +
-                              " has no valid adjoint cell",
-                          fn_id, r, oi);
+              return failf(
+                  fn_id, r, oi,
+                  "FwdBwd cell operand ValueId %lld has no valid adjoint cell",
+                  static_cast<long long>(v.v));
             }
           } else if (!defined[v.v] && !has_adj_cell(f, v)) {
-            return fail("FwdBwd cell placeholder ValueId " +
-                            std::to_string(v.v) + " not defined",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "FwdBwd cell placeholder ValueId %lld not defined",
+                         static_cast<long long>(v.v));
           }
         } else if (is_fwdbwd && is_unused_primal_operand(m, op, k)) {
           if (!defined[v.v]) {
-            return fail("FwdBwd unread primal placeholder ValueId " +
-                            std::to_string(v.v) + " not defined",
-                        fn_id, r, oi);
+            return failf(
+                fn_id, r, oi,
+                "FwdBwd unread primal placeholder ValueId %lld not defined",
+                static_cast<long long>(v.v));
           }
         } else if (is_fwdbwd) {
           // Live value operands in FwdBwd must be lexically in scope, or
           // defined earlier in a sibling forward If branch within the same
           // enclosing scope (read by the matching reverse If branch).
           if (!in_scope[v.v] && !branch_in_scope[v.v]) {
-            return fail("SSA dominance violation in FwdBwd: ValueId " +
-                            std::to_string(v.v) +
-                            " used before definition or out of scope",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "SSA dominance violation in FwdBwd: ValueId %lld used "
+                         "before definition or out of scope",
+                         static_cast<long long>(v.v));
           }
         } else {
           if (!in_scope[v.v]) {
@@ -1026,31 +1062,32 @@ struct Verifier {
           const int64_t sz = t.size();
           if (sz < 0 || static_cast<size_t>(op.aux) + static_cast<size_t>(sz) >
                             m.pool.size()) {
-            return fail("Const pool range [" + std::to_string(op.aux) + ", " +
-                            std::to_string(static_cast<size_t>(op.aux) +
-                                           static_cast<size_t>(sz)) +
-                            ") out of pool bounds (" +
-                            std::to_string(m.pool.size()) + ")",
-                        fn_id, r, oi);
+            return failf(
+                fn_id, r, oi,
+                "Const pool range [%lld, %lld) out of pool bounds (%lld)",
+                static_cast<long long>(op.aux),
+                static_cast<long long>(static_cast<size_t>(op.aux) +
+                                       static_cast<size_t>(sz)),
+                static_cast<long long>(m.pool.size()));
           }
           if (t.elem == Elem::I32) {
             for (int64_t k = 0; k < sz; ++k) {
               const double x = m.pool[op.aux + static_cast<size_t>(k)];
               if (!narrow<int32_t>(x).has_value()) {
-                return fail("I32 Const element " + std::to_string(k) +
-                                " is not a finite int32 value (" +
-                                std::to_string(x) + ")",
-                            fn_id, r, oi);
+                return failf(
+                    fn_id, r, oi,
+                    "I32 Const element %lld is not a finite int32 value (%lld)",
+                    static_cast<long long>(k), static_cast<long long>(x));
               }
             }
           } else if (t.elem == Elem::I1) {
             for (int64_t k = 0; k < sz; ++k) {
               const double x = m.pool[op.aux + static_cast<size_t>(k)];
               if (!(x == 0.0 || x == 1.0)) {
-                return fail("I1 Const element " + std::to_string(k) +
-                                " is not 0.0 or 1.0 (" + std::to_string(x) +
-                                ")",
-                            fn_id, r, oi);
+                return failf(fn_id, r, oi,
+                             "I1 Const element %lld is not 0.0 or 1.0 (%lld)",
+                             static_cast<long long>(k),
+                             static_cast<long long>(x));
               }
             }
           }
@@ -1058,38 +1095,38 @@ struct Verifier {
         }
         case OpKind::Unary:
           if (op.sub >= static_cast<uint16_t>(UnaryOp::Count_)) {
-            return fail("invalid UnaryOp sub " + std::to_string(op.sub), fn_id,
-                        r, oi);
+            return failf(fn_id, r, oi, "invalid UnaryOp sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::Binary:
           if (op.sub >= static_cast<uint16_t>(BinaryOp::Count_)) {
-            return fail("invalid BinaryOp sub " + std::to_string(op.sub), fn_id,
-                        r, oi);
+            return failf(fn_id, r, oi, "invalid BinaryOp sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::Ternary:
           if (op.sub >= static_cast<uint16_t>(TernaryOp::Count_)) {
-            return fail("invalid TernaryOp sub " + std::to_string(op.sub),
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi, "invalid TernaryOp sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::Cmp:
           if (op.sub >= static_cast<uint16_t>(CmpOp::Count_)) {
-            return fail("invalid CmpOp sub " + std::to_string(op.sub), fn_id, r,
-                        oi);
+            return failf(fn_id, r, oi, "invalid CmpOp sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::Reduce:
           if (op.sub >= static_cast<uint16_t>(ReduceOp::Count_)) {
-            return fail("invalid ReduceOp sub " + std::to_string(op.sub), fn_id,
-                        r, oi);
+            return failf(fn_id, r, oi, "invalid ReduceOp sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::Cast:
           if (op.sub >= static_cast<uint16_t>(CastOp::Count_)) {
-            return fail("invalid CastOp sub " + std::to_string(op.sub), fn_id,
-                        r, oi);
+            return failf(fn_id, r, oi, "invalid CastOp sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::CallKernel:
@@ -1100,35 +1137,34 @@ struct Verifier {
           break;
         case OpKind::Rng:
           if (op.aux >= m.sites.size()) {
-            return fail("Rng SiteId " + std::to_string(op.aux) +
-                            " out of bounds (sites=" +
-                            std::to_string(m.sites.size()) + ")",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "Rng SiteId %lld out of bounds (sites=%lld)",
+                         static_cast<long long>(op.aux),
+                         static_cast<long long>(m.sites.size()));
           }
           if (op.sub >= kKernelCallCount) {
-            return fail("invalid Rng KernelCall sub " + std::to_string(op.sub),
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi, "invalid Rng KernelCall sub %lld",
+                         static_cast<long long>(op.sub));
           }
           break;
         case OpKind::Reject:
         case OpKind::FatalError:
         case OpKind::Print:
           if (op.aux >= m.messages.size()) {
-            return fail(std::string(op_kind_name(op.kind)) + " message index " +
-                            std::to_string(op.aux) +
-                            " out of bounds (messages=" +
-                            std::to_string(m.messages.size()) + ")",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "%s message index %lld out of bounds (messages=%lld)",
+                         op_kind_name(op.kind), static_cast<long long>(op.aux),
+                         static_cast<long long>(m.messages.size()));
           }
           break;
         case OpKind::CheckIndex: {
           if (op.sub != 0 &&
               static_cast<size_t>(op.sub - 1) >= m.messages.size()) {
-            return fail("CheckIndex message index " +
-                            std::to_string(op.sub - 1) +
-                            " out of bounds (messages=" +
-                            std::to_string(m.messages.size()) + ")",
-                        fn_id, r, oi);
+            return failf(
+                fn_id, r, oi,
+                "CheckIndex message index %lld out of bounds (messages=%lld)",
+                static_cast<long long>(op.sub - 1),
+                static_cast<long long>(m.messages.size()));
           }
           if (m.types[m.in(op, 0).v].size() != 1) {
             return fail("CheckIndex input must be scalar", fn_id, r, oi);
@@ -1216,17 +1252,17 @@ struct Verifier {
             }
             const int n_carry = static_cast<int>(op.n_in) - 2;
             if (static_cast<int>(op.n_out) != n_carry) {
-              return fail("For n_out (" + std::to_string(op.n_out) +
-                              ") must equal n_in - 2 (" +
-                              std::to_string(n_carry) + ")",
-                          fn_id, r, oi);
+              return failf(fn_id, r, oi,
+                           "For n_out (%lld) must equal n_in - 2 (%lld)",
+                           static_cast<long long>(op.n_out),
+                           static_cast<long long>(n_carry));
             }
             if (body.args.size() != static_cast<size_t>(1 + n_carry)) {
-              return fail("For body arg count (" +
-                              std::to_string(body.args.size()) +
-                              ") must equal 1 + n_carry (" +
-                              std::to_string(1 + n_carry) + ")",
-                          fn_id, r0, oi);
+              return failf(
+                  fn_id, r0, oi,
+                  "For body arg count (%lld) must equal 1 + n_carry (%lld)",
+                  static_cast<long long>(body.args.size()),
+                  static_cast<long long>(1 + n_carry));
             }
             if (m.types[body.args[0].v].elem != Elem::I32 ||
                 m.types[body.args[0].v].size() != 1) {
@@ -1234,10 +1270,10 @@ struct Verifier {
                           r0, oi);
             }
             if (static_cast<int>(y.n_in) != n_carry) {
-              return fail("For Yield arity (" + std::to_string(y.n_in) +
-                              ") must equal n_carry (" +
-                              std::to_string(n_carry) + ")",
-                          fn_id, r0, body.ops.back());
+              return failf(fn_id, r0, body.ops.back(),
+                           "For Yield arity (%lld) must equal n_carry (%lld)",
+                           static_cast<long long>(y.n_in),
+                           static_cast<long long>(n_carry));
             }
             for (int k = 0; k < n_carry; ++k) {
               const ValueId init_v = m.in(op, 2 + k);
@@ -1398,10 +1434,11 @@ struct Verifier {
             }
             const Op y = m.op(br_reg.ops.back());
             if (y.n_in != op.n_out) {
-              return fail("If branch Yield arity (" + std::to_string(y.n_in) +
-                              ") must equal If n_out (" +
-                              std::to_string(op.n_out) + ")",
-                          fn_id, br_id, br_reg.ops.back());
+              return failf(
+                  fn_id, br_id, br_reg.ops.back(),
+                  "If branch Yield arity (%lld) must equal If n_out (%lld)",
+                  static_cast<long long>(y.n_in),
+                  static_cast<long long>(op.n_out));
             }
             for (int k = 0; k < op.n_out; ++k) {
               if (!verify_yield_types(fn_id, br_id, br_reg.ops.back(),
@@ -1463,9 +1500,10 @@ struct Verifier {
             if (!adj_writes(op, k)) continue;
             const ValueId target = m.in(op, k);
             if (!has_adj_cell(f, target)) {
-              return fail("AdjAccum written operand " + std::to_string(k) +
-                              " has no valid adjoint cell",
-                          fn_id, r, oi);
+              return failf(
+                  fn_id, r, oi,
+                  "AdjAccum written operand %lld has no valid adjoint cell",
+                  static_cast<long long>(k));
             }
             if (has_comp_cell(f, target)) any_comp = true;
           }
@@ -1617,9 +1655,9 @@ struct Verifier {
       for (int k = 0; k < op.n_out; ++k) {
         const ValueId y = m.out(op, k);
         if (!is_bwd && defined[y.v]) {
-          return fail("SSA violation: ValueId " + std::to_string(y.v) +
-                          " defined more than once",
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi,
+                       "SSA violation: ValueId %lld defined more than once",
+                       static_cast<long long>(y.v));
         }
         defined[y.v] = 1;
         in_scope[y.v] = 1;
@@ -1635,14 +1673,14 @@ struct Verifier {
         }
         if (is_bwd) {
           if ((*bwd_defs)[res.v] && !in_scope[res.v]) {
-            return fail("function result ValueId " + std::to_string(res.v) +
-                            " not in body scope",
-                        fn_id, r);
+            return failf(fn_id, r, {},
+                         "function result ValueId %lld not in body scope",
+                         static_cast<long long>(res.v));
           }
         } else if (!in_scope[res.v]) {
-          return fail("function result ValueId " + std::to_string(res.v) +
-                          " not defined in body scope",
-                      fn_id, r);
+          return failf(fn_id, r, {},
+                       "function result ValueId %lld not defined in body scope",
+                       static_cast<long long>(res.v));
         }
       }
     }
@@ -1652,50 +1690,50 @@ struct Verifier {
 
   bool verify_one_function(FuncId fn_id) {
     if (!fn_id.valid() || fn_id.v >= m.functions.size())
-      return fail("FuncId " + std::to_string(fn_id.v) + " out of range", fn_id);
+      return failf(fn_id, {}, {}, "FuncId %lld out of range",
+                   static_cast<long long>(fn_id.v));
     const Function& f = m.functions[fn_id.v];
     if (!f.body.valid() || f.body.v >= m.regions.size())
-      return fail("function body RegionId " + std::to_string(f.body.v) +
-                      " out of range",
-                  fn_id, f.body);
+      return failf(fn_id, f.body, {},
+                   "function body RegionId %lld out of range",
+                   static_cast<long long>(f.body.v));
     if (!f.param_active.empty() && f.param_active.size() != f.params.size())
       return fail("param_active size mismatch", fn_id, f.body);
 
     if (stage != IrStage::High) {
       if (!f.val_to_adj_cell.empty()) {
         if (f.adj_cell_offset.size() != f.n_adj_cells)
-          return fail("adj_cell_offset size (" +
-                          std::to_string(f.adj_cell_offset.size()) +
-                          ") != n_adj_cells (" + std::to_string(f.n_adj_cells) +
-                          ")",
-                      fn_id, f.body);
+          return failf(fn_id, f.body, {},
+                       "adj_cell_offset size (%lld) != n_adj_cells (%lld)",
+                       static_cast<long long>(f.adj_cell_offset.size()),
+                       static_cast<long long>(f.n_adj_cells));
         if (f.n_adj < 0) return fail("negative n_adj", fn_id, f.body);
         for (uint32_t c : f.val_to_adj_cell) {
           if (c != kNone && c >= f.n_adj_cells)
-            return fail("val_to_adj_cell entry " + std::to_string(c) +
-                            " >= n_adj_cells (" +
-                            std::to_string(f.n_adj_cells) + ")",
-                        fn_id, f.body);
+            return failf(fn_id, f.body, {},
+                         "val_to_adj_cell entry %lld >= n_adj_cells (%lld)",
+                         static_cast<long long>(c),
+                         static_cast<long long>(f.n_adj_cells));
         }
         for (uint32_t c = 0; c < f.n_adj_cells; ++c) {
           if (f.adj_cell_offset[c] < 0 || f.adj_cell_offset[c] > f.n_adj)
-            return fail(
-                "adj_cell_offset[" + std::to_string(c) + "] out of [0, n_adj]",
-                fn_id, f.body);
+            return failf(fn_id, f.body, {},
+                         "adj_cell_offset[%lld] out of [0, n_adj]",
+                         static_cast<long long>(c));
         }
       }
       if (!f.comp_cell.empty()) {
         if (f.comp_cell.size() > f.n_adj_cells)
-          return fail("comp_cell size (" + std::to_string(f.comp_cell.size()) +
-                          ") > n_adj_cells (" + std::to_string(f.n_adj_cells) +
-                          ")",
-                      fn_id, f.body);
+          return failf(fn_id, f.body, {},
+                       "comp_cell size (%lld) > n_adj_cells (%lld)",
+                       static_cast<long long>(f.comp_cell.size()),
+                       static_cast<long long>(f.n_adj_cells));
         for (uint32_t cc : f.comp_cell) {
           if (cc != kNone && cc >= f.n_adj_cells)
-            return fail("comp_cell entry " + std::to_string(cc) +
-                            " >= n_adj_cells (" +
-                            std::to_string(f.n_adj_cells) + ")",
-                        fn_id, f.body);
+            return failf(fn_id, f.body, {},
+                         "comp_cell entry %lld >= n_adj_cells (%lld)",
+                         static_cast<long long>(cc),
+                         static_cast<long long>(f.n_adj_cells));
         }
       }
     }
@@ -1706,9 +1744,9 @@ struct Verifier {
     for (ValueId p : f.params) {
       if (!check_type(p, fn_id, f.body, {})) return false;
       if (defined[p.v])
-        return fail(
-            "duplicate function parameter ValueId " + std::to_string(p.v),
-            fn_id, f.body);
+        return failf(fn_id, f.body, {},
+                     "duplicate function parameter ValueId %lld",
+                     static_cast<long long>(p.v));
       defined[p.v] = 1;
       in_scope[p.v] = 1;
     }
@@ -1753,35 +1791,36 @@ struct Verifier {
       const int64_t len = cur_cell_len[c];
       const int64_t off = f.adj_cell_offset[c];
       if (len < 0 || off < 0 || len > f.n_adj - off) {
-        return fail("adjoint cell " + std::to_string(c) + " range [" +
-                        std::to_string(off) + ", +" + std::to_string(len) +
-                        ") exceeds n_adj (" + std::to_string(f.n_adj) + ")",
-                    fn_id, f.body);
+        return failf(
+            fn_id, f.body, {},
+            "adjoint cell %lld range [%lld, +%lld) exceeds n_adj (%lld)",
+            static_cast<long long>(c), static_cast<long long>(off),
+            static_cast<long long>(len), static_cast<long long>(f.n_adj));
       }
       if (len > 0) spans.push_back({off, off + len, c});
     }
     sort_id_spans(spans);
     for (size_t i = 1; i < spans.size(); ++i) {
       if (spans[i - 1].hi > spans[i].lo) {
-        return fail("adjoint cells " + std::to_string(spans[i - 1].id) +
-                        " and " + std::to_string(spans[i].id) + " overlap",
-                    fn_id, f.body);
+        return failf(fn_id, f.body, {}, "adjoint cells %lld and %lld overlap",
+                     static_cast<long long>(spans[i - 1].id),
+                     static_cast<long long>(spans[i].id));
       }
     }
     for (uint32_t c = 0; c < f.comp_cell.size() && c < f.n_adj_cells; ++c) {
       const uint32_t cc = f.comp_cell[c];
       if (cc == kNone) continue;
       if (cc == c) {
-        return fail(
-            "comp_cell[" + std::to_string(c) + "] cannot reference itself",
-            fn_id, f.body);
+        return failf(fn_id, f.body, {},
+                     "comp_cell[%lld] cannot reference itself",
+                     static_cast<long long>(c));
       }
       if (cur_cell_len[cc] != cur_cell_len[c]) {
-        return fail("comp_cell[" + std::to_string(c) + "] length (" +
-                        std::to_string(cur_cell_len[cc]) +
-                        ") != partner length (" +
-                        std::to_string(cur_cell_len[c]) + ")",
-                    fn_id, f.body);
+        return failf(fn_id, f.body, {},
+                     "comp_cell[%lld] length (%lld) != partner length (%lld)",
+                     static_cast<long long>(c),
+                     static_cast<long long>(cur_cell_len[cc]),
+                     static_cast<long long>(cur_cell_len[c]));
       }
     }
     return true;
@@ -2954,12 +2993,14 @@ struct Verifier {
     if (m.val_offset.empty() && m.storage_of.empty()) return true;
     const size_t nv = m.types.size();
     if (!m.storage_of.empty() && m.storage_of.size() != nv) {
-      return fail("storage_of size (" + std::to_string(m.storage_of.size()) +
-                  ") != types size (" + std::to_string(nv) + ")");
+      return failf({}, {}, {}, "storage_of size (%lld) != types size (%lld)",
+                   static_cast<long long>(m.storage_of.size()),
+                   static_cast<long long>(nv));
     }
     if (m.val_offset.size() != nv) {
-      return fail("val_offset size (" + std::to_string(m.val_offset.size()) +
-                  ") != types size (" + std::to_string(nv) + ")");
+      return failf({}, {}, {}, "val_offset size (%lld) != types size (%lld)",
+                   static_cast<long long>(m.val_offset.size()),
+                   static_cast<long long>(nv));
     }
     if (m.n_vals < 0) return fail("negative n_vals");
 
@@ -3499,35 +3540,38 @@ struct Verifier {
       const Function& bwd = m.functions[fi];
       if (bwd.role != FunctionRole::Bwd && bwd.role != FunctionRole::FwdBwd)
         continue;
-      std::unordered_set<uint32_t> req_cells;
+      std::vector<uint8_t> req_cells(bwd.n_adj_cells, 0);
+      size_t n_req = 0;
       for (ValueId v : required_vals) {
-        if (has_adj_cell(bwd, v)) req_cells.insert(bwd.val_to_adj_cell[v.v]);
+        if (has_adj_cell(bwd, v)) {
+          const uint32_t c = bwd.val_to_adj_cell[v.v];
+          if (c < bwd.n_adj_cells && !req_cells[c]) {
+            req_cells[c] = 1;
+            ++n_req;
+          }
+        }
       }
-      if (req_cells.empty()) continue;
+      if (n_req == 0) continue;
 
       struct CellUpdate {
         bool has_compensated = false;
         OpId uncomp_op;
         RegionId uncomp_reg;
       };
-      std::unordered_map<uint32_t, CellUpdate> updates;
+      std::vector<CellUpdate> updates(bwd.n_adj_cells);
       const std::vector<int64_t> bwd_cell_len =
           compute_adj_cell_lengths(m, bwd);
 
-      std::unordered_map<uint32_t, int> cell_zero_depth;
+      std::vector<int> cell_zero_depth(bwd.n_adj_cells, 0);
       auto record_reset =
           [&](uint32_t c, int depth,
-              std::vector<std::pair<uint32_t, std::optional<int>>>&
-                  saved_zero) {
-            if (!req_cells.count(c)) return;
-            auto it = cell_zero_depth.find(c);
-            saved_zero.push_back({c, it != cell_zero_depth.end()
-                                         ? std::optional<int>(it->second)
-                                         : std::nullopt});
+              std::vector<std::pair<uint32_t, int>>& saved_zero) {
+            if (c >= bwd.n_adj_cells || !req_cells[c]) return;
+            saved_zero.push_back({c, cell_zero_depth[c]});
             cell_zero_depth[c] = depth;
           };
       auto walk_bwd = [&](auto&& self, RegionId r, int loop_depth) -> void {
-        std::vector<std::pair<uint32_t, std::optional<int>>> saved_zero;
+        std::vector<std::pair<uint32_t, int>> saved_zero;
         for (OpId oi : m.regions[r.v].ops) {
           const Op op = m.op(oi);
           if (op.kind == OpKind::AdjZero) {
@@ -3561,10 +3605,8 @@ struct Verifier {
             auto note = [&](ValueId target) {
               if (!has_adj_cell(bwd, target)) return;
               const uint32_t c = bwd.val_to_adj_cell[target.v];
-              if (!req_cells.count(c)) return;
-              auto zit = cell_zero_depth.find(c);
-              const int zdepth = zit != cell_zero_depth.end() ? zit->second : 0;
-              if (loop_depth <= zdepth) return;
+              if (c >= bwd.n_adj_cells || !req_cells[c]) return;
+              if (loop_depth <= cell_zero_depth[c]) return;
               CellUpdate& u = updates[c];
               if ((op.flags & kCompensated) != 0 &&
                   has_comp_cell(bwd, target)) {
@@ -3593,28 +3635,25 @@ struct Verifier {
           for (int k = 0; k < op.n_regions; ++k)
             self(self, op.region_id(k), next_depth);
         }
-        for (auto it = saved_zero.rbegin(); it != saved_zero.rend(); ++it) {
-          if (it->second)
-            cell_zero_depth[it->first] = *it->second;
-          else
-            cell_zero_depth.erase(it->first);
-        }
+        for (auto it = saved_zero.rbegin(); it != saved_zero.rend(); ++it)
+          cell_zero_depth[it->first] = it->second;
       };
       walk_bwd(walk_bwd, bwd.body, 0);
 
-      for (const auto& [cell, u] : updates) {
+      for (uint32_t cell = 0; cell < bwd.n_adj_cells; ++cell) {
+        const CellUpdate& u = updates[cell];
         if (u.uncomp_op.valid()) {
-          return fail("kRequiresCompensatedAdjoint violation: adjoint cell " +
-                          std::to_string(cell) +
-                          " receives loop updates without compensated "
-                          "accumulation",
-                      FuncId{fi}, u.uncomp_reg, u.uncomp_op);
+          return failf(FuncId{fi}, u.uncomp_reg, u.uncomp_op,
+                       "kRequiresCompensatedAdjoint violation: adjoint cell %u "
+                       "receives loop updates without compensated accumulation",
+                       cell);
         }
       }
     }
     return true;
   }
 };
+#undef STANLI_V_COLD
 
 [[noreturn]] void abort_verification(const Module& m, IrStage stage,
                                      const char* pass_name,
