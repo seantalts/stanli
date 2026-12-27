@@ -130,12 +130,14 @@ class Runner:
         self.events = directory / "events.jsonl"
         self.lock = threading.Lock()
         self.active = set()
+        self.cancelled = False
         recorded = ([json.loads(line)["id"] for line in self.events.read_text().splitlines()]
                     if self.events.exists() else [])
         self.next_id = max(recorded, default=-1) + 1
 
     def kill_active(self):
         with self.lock:
+            self.cancelled = True
             processes = list(self.active)
         for process in processes:
             try:
@@ -160,44 +162,49 @@ class Runner:
         record["load_average"] = list(os.getloadavg()) if hasattr(os, "getloadavg") else None
         with stdout.open("wb") as out, stderr.open("wb") as err:
             try:
-                process = subprocess.Popen(record["argv"], cwd=record["cwd"],
-                    stdout=out, stderr=err, env={**os.environ, **THREAD_ENV},
-                    start_new_session=(os.name == "posix"))
                 with self.lock:
-                    self.active.add(process)
-                # wait(timeout=...) polls with sleeps up to 50 ms on POSIX.
-                # A separate deadline lets waitpid observe short runs promptly.
-                expired = threading.Event()
-                def stop_at_deadline():
-                    if process.poll() is None:
-                        expired.set()
-                        try:
-                            if os.name == "posix":
-                                os.killpg(process.pid, signal.SIGKILL)
-                            else:
-                                process.kill()
-                        except ProcessLookupError:
-                            pass
-                timer = threading.Timer(timeout, stop_at_deadline)
-                timer.daemon = True
-                timer.start()
-                try:
-                    record["returncode"] = process.wait()
-                    record["status"] = ("timeout" if expired.is_set() else
-                        "ok" if process.returncode == 0 else "failed")
-                except BaseException:
-                    if os.name == "posix":
-                        os.killpg(process.pid, signal.SIGKILL)
-                    else:
-                        process.kill()
-                    process.wait()
-                    record["status"] = "interrupted"
-                    raise
-                finally:
-                    with self.lock:
-                        self.active.discard(process)
-                    timer.cancel()
-                    timer.join()
+                    cancelled = self.cancelled
+                    if not cancelled:
+                        process = subprocess.Popen(record["argv"], cwd=record["cwd"],
+                            stdout=out, stderr=err, env={**os.environ, **THREAD_ENV},
+                            start_new_session=(os.name == "posix"))
+                        self.active.add(process)
+                if cancelled:
+                    record.update(status="interrupted", returncode=None)
+                else:
+                    # wait(timeout=...) polls with sleeps up to 50 ms on POSIX.
+                    # A separate deadline lets waitpid observe short runs promptly.
+                    expired = threading.Event()
+                    def stop_at_deadline():
+                        if process.poll() is None:
+                            expired.set()
+                            try:
+                                if os.name == "posix":
+                                    os.killpg(process.pid, signal.SIGKILL)
+                                else:
+                                    process.kill()
+                            except ProcessLookupError:
+                                pass
+                    timer = threading.Timer(timeout, stop_at_deadline)
+                    timer.daemon = True
+                    timer.start()
+                    try:
+                        record["returncode"] = process.wait()
+                        record["status"] = ("timeout" if expired.is_set() else
+                            "ok" if process.returncode == 0 else "failed")
+                    except BaseException:
+                        if os.name == "posix":
+                            os.killpg(process.pid, signal.SIGKILL)
+                        else:
+                            process.kill()
+                        process.wait()
+                        record["status"] = "interrupted"
+                        raise
+                    finally:
+                        with self.lock:
+                            self.active.discard(process)
+                        timer.cancel()
+                        timer.join()
             except OSError as exc:
                 record.update(status="failed", returncode=None, error=str(exc))
             finally:

@@ -39,11 +39,15 @@ layers of rules: **non-negotiable invariants** (floors that never regress) and
 - **Correctness:** reference suites (`tools/verify_refs.py`,
   `tools/check_jit_bits.py`), sanitizers, ULP ledger thresholds, and structural
   mutation fuzzing pass without weakening existing checks or tolerances.
-- **No non-alignment regressions:** `0` confirmed regressions greater than `+5%`
-  on either ARM64 or x86-64 using paired ABBA timing
-  (`harnesses/ab_bench_corpus.py`). When a small model shifts past `+5%`, confirm
-  whether it is real extra work or `.text`/front-end alignment using hardware
-  counters (`perf stat` instruction/branch/cycle counts and symbol offsets).
+- **Full-corpus gate & no non-alignment regressions:** every performance or
+  compression PR must run the **entire benchmark corpus** using paired ABBA
+  timing (`harnesses/ab_bench_corpus.py`) against the default-branch baseline
+  before merge — `benchmarks/basis_idioms/` and `tools/bench_select.py` are
+  fast development-time iteration aids, never substitutes for the full corpus.
+  Require `0` confirmed regressions greater than `+5%` on either ARM64 or
+  x86-64. When a small model shifts past `+5%`, confirm whether it is real
+  extra work or `.text`/front-end alignment using hardware counters
+  (`perf stat` instruction/branch/cycle counts and symbol offsets).
 - **Formatting and hygiene:** `tools/format.sh --check` passes (preventing line
   golfing), and repository documentation stays general-purpose.
 
@@ -70,7 +74,7 @@ repository utilities where available (`tools/binary_size.py`,
 | Dimension | Concrete metrics | Why it resists gaming |
 | --- | --- | --- |
 | **Performance** | ARM64 and x86-64 corpus median, geomean, **worst-10 vs CmdStan**, and basis-idiom geomean | Captures both typical throughput and long-tail cliffs |
-| **Code simplicity** | Stripped `.text` / `__TEXT` bytes (`tools/binary_size.py`), formatted non-comment LOC, and max function LOC | Removing blank lines or compressing formatting cannot shrink machine code |
+| **Code simplicity** | Stripped `.text` / `__TEXT` bytes and symbol-bucket attribution (`tools/binary_size.py`, supporting ELF `nm --print-size` and Mach-O `nm -n -m` + `otool -l` + `c++filt`), formatted non-comment LOC, and max function LOC | Removing blank lines or compressing formatting cannot shrink machine code |
 | **Build & packaging cost** | Peak single-TU compile RSS, serial build time, and vendored header count | Directly penalizes C++ template bloat and heavy includes |
 | **Architectural unity** | Duplicate-path / mechanism count (AOT-vs-JIT mirrors, `OP_*` opcodes, `StanLIR` `OpKind`s and passes, dispatch tiers) | Measures conceptual surface area, not just file length |
 | **Generalization ratio** | Idioms/models improved per net concept added, or LOC deleted next cycle per LOC added now | Rewards reusable primitives over point fixes |
@@ -80,6 +84,15 @@ against the baseline as **Compress**, **Layer-Lower**, or **Reject**, and
 records every outcome — including failures — in a persistent
 **experiment & rejection ledger** (`ledger.jsonl`) so dead ends are never
 re-run.
+
+When a cycle combines multiple independent tracks on an integration branch,
+pass `--tracks-json` to `compare_scorecard.py` for **per-track Pareto verdict
+accounting**: `COMPRESS` tracks (such as `.text`-shrinking template collapses)
+and `LAYER_LOWER` tracks (such as bounded new lowering logic for general idiom
+speedups) are scored separately so combined branches do not blur net-LOC versus
+machine-code wins. Any track marked `is_template_collapse: true` must also
+include a passing `targeted_abba` pre-gate report (zero failures, zero
+`>+5%` regressions on its target family) before integration.
 
 ## 3. Three-bucket evaluation split
 

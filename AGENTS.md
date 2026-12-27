@@ -154,54 +154,40 @@ dependency warning cleanup.
 
 ### Compiler-pipeline performance
 
-Any change to the compiler pipeline requires a corpus benchmark before merge
-against the current remote-default-branch baseline. This includes
-source-to-MIR compilation, MIR decoding/lowering, StanLIR passes, preparation,
-kernels, producer/backend selection, compiler pins, and pass flags or budgets.
-Follow [`docs/benchmarks.md`](docs/benchmarks.md#how-we-measure):
-run both revisions with the shipped configuration, matched hardware/toolchains,
-and retained raw results. A focused benchmark or a passing numerical corpus
-replay does not substitute for this run.
+Any performance or compression change — including any change to the compiler
+pipeline, source-to-MIR compilation, MIR decoding/lowering, StanLIR passes,
+preparation, kernels, `veclift`, producer/backend selection, compiler pins, or
+pass flags and budgets — **requires running the full benchmark corpus** (paired
+ABBA against the current remote-default-branch baseline) before merge. Follow
+[`docs/benchmarks.md`](docs/benchmarks.md#how-we-measure): run both revisions
+with the shipped configuration, matched hardware/toolchains, and retained raw
+results. Neither a selected subset, a focused benchmark, a basis-idiom suite,
+nor a passing numerical corpus replay substitutes for the full-corpus run.
 
-That run is for the pull request, once. While developing, time a handful of
-models that the change targets plus two controls, for two rounds, and trust
-effects of 5% or more; compare instruction or op counts for smaller ones.
-Do not rerun the corpus for every commit.
+That full-corpus run is for the pull request before merge. While developing and
+iterating, use focused models, [`benchmarks/basis_idioms/`](benchmarks/basis_idioms/README.md),
+or [`tools/bench_select.py`](tools/bench_select.py) as fast development-time
+aids: time a handful of targeted models plus controls for two rounds, trust
+effects of 5% or more, and compare instruction or op counts for smaller ones.
+Do not rerun the full corpus on every intermediate commit, and never merge a
+performance or compression PR on a subset run alone.
 
-A change to StanLIR passes, lowering, preparation or kernels (`runtime/`), or to
-the stanc3 pin (`STANC3_SRC_SHA` in `deps/pins.env`), may time a selected set
-of models instead of the full corpus.
-[`tools/bench_select.py`](tools/bench_select.py) prepares every corpus model
-with both builds and selects:
+[`tools/bench_select.py`](tools/bench_select.py) remains useful during
+development (and for diagnosing which prepared programs changed) by preparing
+every corpus model with both builds and listing:
 
 1. every model whose prepared program (`execution_manifest --program`
    output) differs;
-2. every model that runs an opcode whose kernel the change edits. The author
-   names these opcodes with `--opcodes`, because a tool cannot infer them
-   reliably;
-3. every model whose preparation time grows beyond the threshold below. The
-   tool times preparation for every model in both builds, because a pass can
-   get slower without changing its output;
+2. every model that runs an opcode whose kernel the change edits (named via
+   `--opcodes`);
+3. every model whose preparation time grows beyond the threshold below;
 4. a fixed set of control models with unchanged programs, which catch speed
    changes that come from the binary alone.
 
-Time the selected models with `harnesses/corpus_bench.py --models`, using the
-same protocol, threshold and evidence rules as a full run
-([selected models](docs/benchmarks.md#selected-models)).
-
-The tool compiles each model with the compiler that each build's pin names,
-so a new stanc3 pin shows up as a changed program. For a pin change, build the
-embedded compiler for both pins first, and report both pins with the selection.
-
-The full corpus stays required for other changes to source-to-MIR compilation
-(`compiler/`, `tools/stanc_embed`, the other pins in `deps/pins.env`), changes
-to how the benchmark harness or timer measures, and build flag or toolchain
-changes. It is also required when the selection tool fails on any model in
-either build. The
-tool lists such a model as selected and unresolved, and it is never dropped.
-The PR reports the selection evidence: the counts, each changed model with a
-one-line reason, the named opcodes, the controls, and the preparation
-comparison over all models.
+For a `STANC3_SRC_SHA` pin change, build the embedded compiler for both pins
+first and report both pins alongside the full-corpus comparison. Before merge,
+every performance or compression PR must report the full-corpus paired results
+with all failures, timeouts, and noisy or incomplete evidence preserved.
 
 A model's slowdown needs an explanation when its total sampling time
 (setup plus the gradients of a standard run, as

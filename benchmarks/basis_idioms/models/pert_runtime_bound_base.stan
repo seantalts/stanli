@@ -1,0 +1,17 @@
+data {
+  int<lower=1> N;
+  int<lower=1, upper=N> lo;
+  int<lower=lo, upper=N> hi;
+  vector[N] y;
+}
+parameters {
+  real alpha;
+  real<lower=0> sigma;
+}
+model {
+  for (i in 1 : 64) {
+    target += normal_lpdf(y[i] | alpha, sigma);
+  }
+  alpha ~ std_normal();
+  sigma ~ exponential(1);
+}
