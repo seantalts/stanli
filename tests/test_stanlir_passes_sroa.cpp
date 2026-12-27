@@ -2138,6 +2138,94 @@ void test_inline_short_concat_cumsum_lse() {
   }
 }
 
+void test_reroll_heavy_additive_tail() {
+  constexpr int kLanes = 40;
+  auto make_prog = [](int mode) {
+    // mode 0: kept - tail, mode 1: tail + kept, mode 2: tail - kept (rejected).
+    return build([mode](Builder& b) {
+      const ValueId mu = b.param(Type::vec(kLanes));
+      const ValueId phi = b.param(Type::scalar());
+      for (int i = 0; i < kLanes; ++i) {
+        const ValueId mui = b.extract(mu, {i32(b, i)});
+        KernelSite site;
+        if (!bind_kernel_site(OP_NEG_BINOMIAL_2_LPMF,
+                              DensityMode{7, false, false}.byte(), {1, 1}, 1,
+                              {(i % 4) + 1}, nullptr, &site))
+          throw std::logic_error("missing neg_binomial_2_lpmf");
+        site.adjoint_mask = 3u;
+        const ValueId nb =
+            b.call_kernel(b.add_site(site), {mui, phi}, {Type::scalar()})[0];
+        const ValueId ratio = b.binary(BinaryOp::Div, phi, add(b, mui, phi));
+        const ValueId pw = b.binary(BinaryOp::Pow, ratio, phi);
+        const ValueId tail = b.unary(UnaryOp::Log1m, pw);
+        const ValueId term = mode == 0   ? b.binary(BinaryOp::Sub, nb, tail)
+                             : mode == 1 ? add(b, tail, nb)
+                                         : b.binary(BinaryOp::Sub, tail, nb);
+        b.target_add(term);
+      }
+    });
+  };
+  std::vector<double> mu_val(kLanes);
+  for (int i = 0; i < kLanes; ++i) mu_val[(size_t)i] = 0.5 + 0.1 * i;
+  std::vector<double> flat = mu_val;
+  flat.push_back(2.5);
+  std::vector<double> flat2 = mu_val;
+  flat2.push_back(1.2);
+  const std::vector<std::vector<double>> inputs{flat, flat2};
+
+  // mode 0: Sub(kept, tail) -> splits negated heavy tail, keeps scalar nb.
+  {
+    const Prog before = make_prog(0);
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail Sub(kept,tail) rewritten", n, 1);
+    expect_count("heavy tail Sub: scalar nb kept",
+                 count(after, OpKind::CallKernel), kLanes);
+    expect_count("heavy tail Sub: 1 vector Pow",
+                 count(after, OpKind::Binary, BinaryOp::Pow), 1);
+    expect_count("heavy tail Sub: 1 vector Log1m",
+                 count(after, OpKind::Unary, UnaryOp::Log1m), 1);
+    expect_count("heavy tail Sub: 1 pairwise Sum",
+                 count(after, OpKind::Reduce, ReduceOp::Sum), 1);
+    expect_count("heavy tail Sub: 1 Neg",
+                 count(after, OpKind::Unary, UnaryOp::Neg), 1);
+    expect_count("heavy tail Sub: TargetAdd count",
+                 count(after, OpKind::TargetAdd), kLanes + 1);
+    check_parity("heavy tail Sub(kept,tail)", before, after, inputs, 1e-13);
+    check_parity("heavy tail Sub(kept,tail) jit", before, after, inputs, 1e-13,
+                 true);
+  }
+  // mode 1: Add(tail, kept) -> splits un-negated heavy tail from lhs.
+  {
+    const Prog before = make_prog(1);
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail Add(tail,kept) rewritten", n, 1);
+    expect_count("heavy tail Add: scalar nb kept",
+                 count(after, OpKind::CallKernel), kLanes);
+    expect_count("heavy tail Add: 1 vector Pow",
+                 count(after, OpKind::Binary, BinaryOp::Pow), 1);
+    expect_count("heavy tail Add: 1 pairwise Sum",
+                 count(after, OpKind::Reduce, ReduceOp::Sum), 1);
+    expect_count("heavy tail Add: 0 Neg",
+                 count(after, OpKind::Unary, UnaryOp::Neg), 0);
+    expect_count("heavy tail Add: TargetAdd count",
+                 count(after, OpKind::TargetAdd), kLanes + 1);
+    check_parity("heavy tail Add(tail,kept)", before, after, inputs, 1e-13);
+    check_parity("heavy tail Add(tail,kept) jit", before, after, inputs, 1e-13,
+                 true);
+  }
+  // mode 2: Sub(tail, kept) -> must NOT split lhs tail of Sub.
+  {
+    const Prog before = make_prog(2);
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail Sub(tail,kept) rejected", n, 0);
+    expect_count("heavy tail Sub(tail,kept): Pow kept",
+                 count(after, OpKind::Binary, BinaryOp::Pow), kLanes);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2170,5 +2258,6 @@ int main() {
           {"drop_write_only_carried_slots", test_drop_write_only_carried_slots},
           {"inline_short_concat_cumsum_lse",
            test_inline_short_concat_cumsum_lse},
+          {"reroll_heavy_additive_tail", test_reroll_heavy_additive_tail},
       });
 }

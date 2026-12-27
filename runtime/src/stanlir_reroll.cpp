@@ -1332,6 +1332,10 @@ class Reroller {
           (vector_ops_ < kRerollCost.small_compound_min_vec_ops ||
            outcome_cse)) {
         b_.rollback(p.mark);
+        if (outcome_cse && !multi_elem &&
+            vector_ops_ >= kRerollCost.small_compound_min_vec_ops) {
+          if (rewrite_heavy_additive_tail(c, splice)) return 1;
+        }
         if (trace_)
           ::stanli::emit_diagnosticf(
               "reroll: compound term x%zu skipped (vector_ops=%d "
@@ -1370,6 +1374,109 @@ class Reroller {
           "vector_ops=%d",
           c.at.size(), leaves_, gathers_, vector_ops_);
     return 1;
+  }
+
+  // When an outcome-CSE'd compound term is skipped to keep repeated integer-
+  // outcome lgamma density calls scalar (e.g. hurdle_neg_binomial:
+  // bernoulli + neg_binomial_2 - log1m((phi / (mu + phi))^phi)), split off a
+  // density-free heavy additive tail at the root Add/Sub and reroll only that
+  // tail into one vectorized TargetAdd(PairwiseSum(...)).
+  [[gnu::noinline]] bool rewrite_heavy_additive_tail(const Compound& c,
+                                                     Splice& splice) {
+    const Op r0 = *def(c.roots[0]);
+    if (r0.kind != OpKind::Binary || r0.law != 0 || r0.flags != 0 ||
+        r0.n_in != 2)
+      return false;
+    const BinaryOp rop = static_cast<BinaryOp>(r0.sub);
+    if (rop != BinaryOp::Add && rop != BinaryOp::Sub) return false;
+    // Try each side as the density-free tail (Sub only supports rhs tail).
+    int tail_side = -1;
+    bool negate = false;
+    std::vector<int64_t> tk;
+    std::vector<size_t> to;
+    for (int side = 1; side >= 0; --side) {
+      if (rop == BinaryOp::Sub && side == 0) continue;
+      const ValueId cand = m_.in(r0, side);
+      if (!is_node(cand)) continue;
+      tk.clear();
+      to.clear();
+      int tdens = 0;
+      bool twide = false;
+      shape(cand, tk, to, &tdens, &twide);
+      if (tdens != 0 || twide) continue;
+      bool has_heavy = false;
+      for (size_t q : to) {
+        const Op op = m_.op(body_ops_[q]);
+        if (op.kind == OpKind::Unary &&
+            (unary_block_flags(static_cast<UnaryOp>(op.sub)) & kBlockHeavy))
+          has_heavy = true;
+        else if (op.kind == OpKind::Binary &&
+                 (binary_block_flags(static_cast<BinaryOp>(op.sub)) &
+                  kBlockHeavy))
+          has_heavy = true;
+      }
+      if (!has_heavy) continue;
+      const ValueId kept0 = m_.in(r0, 1 - side);
+      if (!scalar_f64(kept0)) continue;
+      tail_side = side;
+      negate = (rop == BinaryOp::Sub);
+      break;
+    }
+    if (tail_side < 0) return false;
+    const int kept_side = 1 - tail_side;
+    std::vector<ValueId> tails(c.roots.size());
+    std::vector<ValueId> kepts(c.roots.size());
+    for (size_t i = 0; i < c.roots.size(); ++i) {
+      if (uses_[c.roots[i].v] != 1) return false;
+      const Op ri = *def(c.roots[i]);
+      if (ri.kind != OpKind::Binary || ri.sub != r0.sub || ri.law != 0 ||
+          ri.flags != 0 || ri.n_in != 2)
+        return false;
+      const ValueId tv = m_.in(ri, tail_side);
+      const ValueId kv = m_.in(ri, kept_side);
+      if (!is_node(tv) || !scalar_f64(kv)) return false;
+      tails[i] = tv;
+      kepts[i] = kv;
+    }
+    const Pending p = start();
+    const Lanes l = node_lanes(tails);
+    if (!l.v.valid() || l.invariant || vector_ops_ < 2) {
+      b_.rollback(p.mark);
+      return false;
+    }
+    ValueId lp = m_.type(l.v).size() == 1
+                     ? l.v
+                     : b_.reduce(ReduceOp::Sum, l.v, SumGrouping::Pairwise);
+    if (negate) {
+      Type nt = Type::scalar();
+      nt.flags = static_cast<uint8_t>(m_.type(lp).flags & kStaticVar);
+      lp = b_.emit1(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {lp},
+                    nt, 0, 0, 0);
+    }
+    rr_emit_target_add(lp, m_.op(body_ops_[c.at.back()]).flags);
+    finish(p, c.at.back(), splice);
+    // Point each existing TargetAdd at its scalar `kept` subtree (leaving the
+    // outcome-lgamma density calls intact for CSE) and drop the root Add/Sub
+    // and tail ops.
+    std::vector<int64_t> key;
+    std::vector<size_t> own;
+    for (size_t i = 0; i < c.roots.size(); ++i) {
+      const Op ta = m_.op(body_ops_[c.at[i]]);
+      m_.operands[ta.first_in] = kepts[i];
+      splice.mark_gone(static_cast<size_t>(def_pos_[c.roots[i].v]));
+      int td = 0;
+      bool tw = false;
+      key.clear();
+      own.clear();
+      shape(tails[i], key, own, &td, &tw);
+      for (size_t q : own) splice.mark_gone(q);
+    }
+    if (trace_)
+      ::stanli::emit_diagnosticf(
+          "reroll: heavy additive tail x%zu leaves=%d gathers=%d vector_ops=%d "
+          "neg=%d",
+          c.at.size(), leaves_, gathers_, vector_ops_, (int)negate);
+    return true;
   }
 
   // One vector (or one shared scalar) for the node column `xs`.
