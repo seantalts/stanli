@@ -1076,8 +1076,8 @@ struct Verifier {
               if (!narrow<int32_t>(x).has_value()) {
                 return failf(
                     fn_id, r, oi,
-                    "I32 Const element %lld is not a finite int32 value (%lld)",
-                    static_cast<long long>(k), static_cast<long long>(x));
+                    "I32 Const element %lld is not a finite int32 value (%g)",
+                    static_cast<long long>(k), x);
               }
             }
           } else if (t.elem == Elem::I1) {
@@ -1085,9 +1085,8 @@ struct Verifier {
               const double x = m.pool[op.aux + static_cast<size_t>(k)];
               if (!(x == 0.0 || x == 1.0)) {
                 return failf(fn_id, r, oi,
-                             "I1 Const element %lld is not 0.0 or 1.0 (%lld)",
-                             static_cast<long long>(k),
-                             static_cast<long long>(x));
+                             "I1 Const element %lld is not 0.0 or 1.0 (%g)",
+                             static_cast<long long>(k), x);
               }
             }
           }
