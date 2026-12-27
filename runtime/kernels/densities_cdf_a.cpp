@@ -1512,28 +1512,17 @@ void poisson_log_cdf_impl(KernelCtx& ctx) {
         return;
       }
       if constexpr (!Comp) {
-        if (n_int >= 17 && n_int < block_math::kLgammaIntTableN - 1 &&
-            lv >= 1e-11 && std::isfinite(lv)) {
-          const double nd = static_cast<double>(n_int);
-          if (lv <= 0.9 * (nd + 1.0)) {
-            const double lp =
-                nd * std::log(lv) - lv -
-                poisson_lgamma_tbl()[static_cast<size_t>(n_int + 1)];
-            if (lp < -45.0) {
-              const bool act0 = !values_only(ctx) && ctx.scratch != nullptr &&
-                                mode.is_active(0);
-              double g = 0.0;
-              if (act0 && lp >= -750.0) g = -std::exp(lp);
-              if (!act0 || std::isfinite(g)) {
-                if (ctx.scratch) {
-                  if (act0) ctx.scratch[0] = g;
-                  ctx.scratch[1] = 1.0;
-                }
-                ctx.out.data[0] = 0.0;
-                return;
-              }
-            }
+        const bool act0 =
+            !values_only(ctx) && ctx.scratch != nullptr && mode.is_active(0);
+        double log_p = 0.0, g = 0.0;
+        if (gamma_inc::try_poisson_lcdf_far_tail(n_int, lv, act0, log_p, g,
+                                                 poisson_lgamma_tbl())) {
+          if (ctx.scratch) {
+            if (act0) ctx.scratch[0] = g;
+            ctx.scratch[1] = 1.0;
           }
+          ctx.out.data[0] = log_p;
+          return;
         }
       }
     }

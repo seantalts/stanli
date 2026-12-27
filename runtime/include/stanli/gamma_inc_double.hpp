@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -692,6 +693,31 @@ inline bool try_log_gamma_q_with_grad(double a, double x, bool need_grad_a,
          std::isfinite(q_inv_prefix_out);
 }
 
+// Shared far-tail shortcut for poisson_lcdf (common in truncated Poisson
+// models): when 17 <= n < kLgammaIntTableN - 1, 1e-11 <= lam <= 0.9 * (n + 1)
+// (finite), and lp_pmf = n * log(lam) - lam - log(n!) < -45, P(n+1, lam) <
+// 3e-20, so Q == 1.0 and log(Q) == 0.0 to double precision without invoking the
+// double-double Stirling prefix or power series.
+STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_far_tail(
+    int n, double lam, bool need_grad, double& log_p_out, double& dlam_out,
+    const double* lgamma_tbl = nullptr) noexcept {
+  if (n < 17 || n >= block_math::kLgammaIntTableN - 1 ||
+      !(lam >= 1e-11 && std::isfinite(lam)))
+    return false;
+  const double nd = static_cast<double>(n);
+  if (lam > 0.9 * (nd + 1.0)) return false;
+  const double* tbl = lgamma_tbl ? lgamma_tbl : block_math::lgamma_int_table();
+  const double lp_pmf =
+      nd * std::log(lam) - lam - tbl[static_cast<size_t>(n + 1)];
+  if (lp_pmf >= -45.0) return false;
+  log_p_out = 0.0;
+  if (need_grad) {
+    dlam_out = lp_pmf < -750.0 ? 0.0 : -std::exp(lp_pmf);
+    if (!std::isfinite(dlam_out)) return false;
+  }
+  return true;
+}
+
 // Combined pure-double (log_Q(n+1, lam), d/dlam log_Q(n+1, lam)) for
 // poisson_lcdf with integer n >= 0 and finite lam > 0.
 // Returns false on extreme/underflow corners so caller falls back to Stan Math.
@@ -761,22 +787,8 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
   const double a = static_cast<double>(n) + 1.0;
   if (a > 250.0 && lam > 0.7 * a && lam < 1.3 * a) return false;
 
-  // Fast scalar tail shortcut for lam << a (common in truncated Poisson
-  // models): when lp_pmf = n * log(lam) - lam - log(n!) < -45 with lam <=
-  // 0.9 * a, P(a, lam) < 3e-20, so Q == 1.0 and log(Q) == 0.0 exactly without
-  // invoking the double-double Stirling prefix or power series.
-  if (lam <= 0.9 * a && n < block_math::kLgammaIntTableN - 1 &&
-      lam >= std::numeric_limits<double>::min()) {
-    const double lp_pmf = static_cast<double>(n) * block_math::log_scalar(lam) -
-                          lam - block_math::lgamma_factorial(n);
-    if (lp_pmf < -45.0) {
-      log_p_out = 0.0;
-      if (need_grad) {
-        dlam_out = lp_pmf < -750.0 ? 0.0 : -block_math::exp_scalar(lp_pmf);
-      }
-      return !need_grad || std::isfinite(dlam_out);
-    }
-  }
+  if (try_poisson_lcdf_far_tail(n, lam, need_grad, log_p_out, dlam_out))
+    return true;
 
   // Fast tiny-prefix check for small lam << a: when a >= 8 and log(prefix) <
   // -45 with lam <= 0.9 * a, P(a, lam) <= prefix / (a * (1 - lam/a)) < 3e-20,
