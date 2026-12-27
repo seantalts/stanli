@@ -648,101 +648,253 @@ struct BlockGen {
     return x;
   }
 
+  void lane_binary(Iter& it, const Instr& I) {
+    // An invariant operand's tile holds its value in every lane.
+    const Value x = get(it, I.a), z = get(it, I.b);
+    {
+      int64_t c = 0;
+      const auto o = (BinaryOp)I.sub;
+      if ((o == BinaryOp::Add || o == BinaryOp::Sub) && it.aff.count(I.a) &&
+          int_const(I.b, &c))
+        it.aff[I.y] = it.aff[I.a] + (o == BinaryOp::Add ? c : -c);
+      else if (o == BinaryOp::Add && it.aff.count(I.b) && int_const(I.a, &c))
+        it.aff[I.y] = it.aff[I.b] + c;
+    }
+    Value y;
+    switch ((BinaryOp)I.sub) {
+      case BinaryOp::Add:
+        y = b().add(x, z);
+        break;
+      case BinaryOp::Sub:
+        y = b().sub(x, z);
+        break;
+      case BinaryOp::Mul:
+        y = b().mul(x, z);
+        break;
+      case BinaryOp::And:
+        set_mask(it, I.y, b().band(nonzero(it, I.a), nonzero(it, I.b)));
+        return;
+      case BinaryOp::Or:
+        set_mask(it, I.y, b().bor(nonzero(it, I.a), nonzero(it, I.b)));
+        return;
+      case BinaryOp::Fmax:
+      case BinaryOp::Fmin: {
+        const bool is_max = (BinaryOp)I.sub == BinaryOp::Fmax;
+        const Value b_nan = b().cmp(Cond::Ne, z, z);
+        const Value cmp = b().cmp(is_max ? Cond::Gt : Cond::Lt, x, z);
+        const Value both_z = b().band(b().cmp(Cond::Eq, x, vsplat(0.0)),
+                                      b().cmp(Cond::Eq, z, vsplat(0.0)));
+        const Value xb = b().bitcast(x, Type::I64V);
+        const Value zb = b().bitcast(z, Type::I64V);
+        const Value zpick = b().bitcast(
+            is_max ? b().band(xb, zb) : b().bor(xb, zb), Type::F64V);
+        y = b().vselect(cmp, x, z);
+        y = b().vselect(both_z, zpick, y);
+        y = b().vselect(b_nan, x, y);
+        break;
+      }
+      default:
+        y = b().div(x, z);
+        break;
+    }
+    set(it, I.y, y);
+  }
+
+  void lane_extract(Iter& it, const Instr& I) {
+    const ValueId base{I.v};
+    const int64_t blen = e.L(base);
+    const Value bp = b().add(e.V_, ci(e.voff(base) * 8));
+    const Value ix = get(it, I.a);
+    const int sl = lanes_of(it);
+    if (I.flag) {
+      // Consecutive elements from ix[0], the loop variable plus a constant:
+      // the contig check at entry proved every trip's index in bounds.
+      const auto af = it.aff.find(I.a);
+      int64_t off = e.voff(base) * 8;
+      Value at, pb;
+      int32_t disp = 0;
+      if (sl < W) {
+        Value p0;
+        if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
+          p0 = disp == 0 ? pb : b().add(pb, ci(disp));
+        } else {
+          if (af != it.aff.end() && it.iv_int.valid()) {
+            at = it.iv_int;
+            off += af->second * 8;
+          } else {
+            at = b().f64_to_i64(b().extract(ix, 0));
+          }
+          p0 = b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3)));
+        }
+        Value y = b().splat(b().load(Type::F64, p0, 0, vals_tag(base)));
+        for (int j = 1; j < sl; ++j)
+          y = b().insert(y, b().load(Type::F64, p0, j * 8, vals_tag(base)), j);
+        set(it, I.y, y);
+        return;
+      }
+      if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
+        set(it, I.y, b().load(Type::F64V, pb, disp, vals_tag(base)));
+        return;
+      }
+      if (af != it.aff.end() && it.iv_int.valid()) {
+        at = it.iv_int;
+        off += af->second * 8;
+      } else {
+        at = b().f64_to_i64(b().extract(ix, 0));
+      }
+      if (off >= INT32_MIN && off <= INT32_MAX) {
+        set(it, I.y,
+            b().load(Type::F64V, b().add(e.V_, b().shl(at, ci(3))),
+                     (int32_t)off, vals_tag(base)));
+      } else {
+        set(it, I.y,
+            b().load(Type::F64V,
+                     b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3))), 0,
+                     vals_tag(base)));
+      }
+      return;
+    }
+    std::vector<Value> idx;
+    for (int j = 0; j < sl; ++j) idx.push_back(lane_index(it, ix, j, blen));
+    Value y = b().splat(b().load_idx(Type::F64, bp, idx[0], 3, vals_tag(base)));
+    for (int j = 1; j < sl; ++j)
+      y = b().insert(
+          y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3, vals_tag(base)), j);
+    set(it, I.y, y);
+  }
+
+  void lane_reject_nonfinite(Iter& it, const Instr& I) {
+    const Value a = get(it, I.a);
+    if (it.active_mask.valid()) {
+      Value bad;
+      if (I.flag == 1)
+        bad = b().cmp(Cond::Ge, b().abs(a), vsplat(kInf));
+      else if (I.flag == 2)
+        bad = b().bor(b().cmp(Cond::Lt, a, vsplat(0.0)),
+                      b().cmp(Cond::Gt, a, vsplat(1.0)));
+      else
+        bad = b().cmp(Cond::Ne, a, a);
+      if (I.flag == 1 || I.flag == 2) {
+        // NaN also fails Ge/Lt/Gt negation: use !ok.
+        const Value ok = I.flag == 1
+                             ? b().cmp(Cond::Lt, b().abs(a), vsplat(kInf))
+                             : b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
+                                        b().cmp(Cond::Le, a, vsplat(1.0)));
+        const Value bad_v = b().cmp(
+            Cond::Ne, b().vselect(ok, vsplat(0.0), vsplat(1.0)), vsplat(0.0));
+        fail_any(it, b().band(it.active_mask, bad_v));
+      } else {
+        fail_any(it, b().band(it.active_mask, bad));
+      }
+      return;
+    }
+    if (I.flag == 1)
+      fail_unless(it, b().cmp(Cond::Lt, b().abs(a), vsplat(kInf)));
+    else if (I.flag == 2)
+      fail_unless(it, b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
+                               b().cmp(Cond::Le, a, vsplat(1.0))));
+    else
+      fail_any(it, b().cmp(Cond::Ne, a, a));
+  }
+
+  void lane_acc_binary(Iter& it, const Instr& I) {
+    const auto bo = (BinaryOp)I.sub;
+    if (bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) {
+      const bool is_max = bo == BinaryOp::Fmax;
+      const bool a_active = I.law == 0 || (I.law & 1u) != 0;
+      const bool b_active = I.law == 0 || (I.law & 2u) != 0;
+      const bool ge_law = (I.law == 1);
+      const Value x = get(it, I.a), y = get(it, I.b), t = get(it, I.d);
+      const Value x_nan = b().cmp(Cond::Ne, x, x);
+      const Value y_nan = b().cmp(Cond::Ne, y, y);
+      const Value both_nan = b().band(x_nan, y_nan);
+      const Value beats = b().cmp(is_max ? (ge_law ? Cond::Ge : Cond::Gt)
+                                         : (ge_law ? Cond::Le : Cond::Lt),
+                                  x, y);
+      const Value not_x_nan = b().cmp(Cond::Eq, x, x);
+      const Value a_wins = b().bor(y_nan, b().band(not_x_nan, beats));
+      const Value nan_v = vsplat(std::numeric_limits<double>::quiet_NaN());
+      if (I.da != p.sink && a_active) {
+        const Value cur = get(it, I.da);
+        const Value miss = ge_law ? b().add(cur, vsplat(0.0)) : cur;
+        const Value routed = b().vselect(a_wins, b().add(cur, t), miss);
+        set(it, I.da,
+            mask_cell_set(it, I.da, b().vselect(both_nan, nan_v, routed)));
+      }
+      if (I.db != p.sink && b_active) {
+        const Value cur = get(it, I.db);
+        const Value routed = b().vselect(a_wins, cur, b().add(cur, t));
+        set(it, I.db,
+            mask_cell_set(it, I.db, b().vselect(both_nan, nan_v, routed)));
+      }
+      return;
+    }
+    // binary_pullback_of: ca += pa, then cb += pb (or cb -= t for Sub).
+    const Value t = get(it, I.d);
+    Value pa, pb;
+    bool sub_b = false;
+    emit_binary_partials(
+        b(), Type::F64V, [&](double c) { return vsplat(c); }, (BinaryOp)I.sub,
+        I.law, t, [&] { return get(it, I.a); }, [&] { return get(it, I.b); },
+        [&] { return get(it, I.c); }, nullptr, I.da != p.sink ? &pa : nullptr,
+        I.db != p.sink ? &pb : nullptr, &sub_b);
+    if (I.da != p.sink)
+      set(it, I.da, mask_cell_set(it, I.da, b().add(get(it, I.da), pa)));
+    if (I.db != p.sink)
+      set(it, I.db,
+          mask_cell_set(
+              it, I.db,
+              sub_b ? b().sub(get(it, I.db), pb) : b().add(get(it, I.db), pb)));
+  }
+
+  void lane_unary(Iter& it, const Instr& I) {
+    const Value x = get(it, I.a);
+    Value y;
+    switch ((UnaryOp)I.sub) {
+      case UnaryOp::Neg:
+        y = b().neg(x);
+        break;
+      case UnaryOp::Sqrt:
+        y = b().sqrt(x);
+        break;
+      case UnaryOp::Square:
+        y = b().mul(x, x);
+        break;
+      case UnaryOp::Fabs:
+        y = b().abs(x);
+        break;
+      case UnaryOp::Inv:
+        y = b().div(vsplat(1.0), x);
+        break;
+      case UnaryOp::Not:
+        set_mask(it, I.y, b().cmp(Cond::Eq, x, vsplat(0.0)));
+        return;
+      case UnaryOp::Floor:
+        y = b().floor(x);
+        break;
+      case UnaryOp::Ceil:
+        y = b().ceil(x);
+        break;
+      case UnaryOp::Trunc:
+        y = b().trunc(x);
+        break;
+      default:
+        y = b().round(x);
+        break;
+    }
+    set(it, I.y, y);
+  }
+
   void lane_instr(Iter& it, const Instr& I) {
     switch (I.k) {
-      case K::Unary: {
-        const Value x = get(it, I.a);
-        Value y;
-        switch ((UnaryOp)I.sub) {
-          case UnaryOp::Neg:
-            y = b().neg(x);
-            break;
-          case UnaryOp::Sqrt:
-            y = b().sqrt(x);
-            break;
-          case UnaryOp::Square:
-            y = b().mul(x, x);
-            break;
-          case UnaryOp::Fabs:
-            y = b().abs(x);
-            break;
-          case UnaryOp::Inv:
-            y = b().div(vsplat(1.0), x);
-            break;
-          case UnaryOp::Not:
-            set_mask(it, I.y, b().cmp(Cond::Eq, x, vsplat(0.0)));
-            return;
-          case UnaryOp::Floor:
-            y = b().floor(x);
-            break;
-          case UnaryOp::Ceil:
-            y = b().ceil(x);
-            break;
-          case UnaryOp::Trunc:
-            y = b().trunc(x);
-            break;
-          default:
-            y = b().round(x);
-            break;
-        }
-        set(it, I.y, y);
+      case K::Unary:
+        lane_unary(it, I);
         return;
-      }
       case K::Binary:
       case K::BinVS:
-      case K::BinSV: {
-        // An invariant operand's tile holds its value in every lane.
-        const Value x = get(it, I.a), z = get(it, I.b);
-        {
-          int64_t c = 0;
-          const auto o = (BinaryOp)I.sub;
-          if ((o == BinaryOp::Add || o == BinaryOp::Sub) && it.aff.count(I.a) &&
-              int_const(I.b, &c))
-            it.aff[I.y] = it.aff[I.a] + (o == BinaryOp::Add ? c : -c);
-          else if (o == BinaryOp::Add && it.aff.count(I.b) &&
-                   int_const(I.a, &c))
-            it.aff[I.y] = it.aff[I.b] + c;
-        }
-        Value y;
-        switch ((BinaryOp)I.sub) {
-          case BinaryOp::Add:
-            y = b().add(x, z);
-            break;
-          case BinaryOp::Sub:
-            y = b().sub(x, z);
-            break;
-          case BinaryOp::Mul:
-            y = b().mul(x, z);
-            break;
-          case BinaryOp::And:
-            set_mask(it, I.y, b().band(nonzero(it, I.a), nonzero(it, I.b)));
-            return;
-          case BinaryOp::Or:
-            set_mask(it, I.y, b().bor(nonzero(it, I.a), nonzero(it, I.b)));
-            return;
-          case BinaryOp::Fmax:
-          case BinaryOp::Fmin: {
-            const bool is_max = (BinaryOp)I.sub == BinaryOp::Fmax;
-            const Value b_nan = b().cmp(Cond::Ne, z, z);
-            const Value cmp = b().cmp(is_max ? Cond::Gt : Cond::Lt, x, z);
-            const Value both_z = b().band(b().cmp(Cond::Eq, x, vsplat(0.0)),
-                                          b().cmp(Cond::Eq, z, vsplat(0.0)));
-            const Value xb = b().bitcast(x, Type::I64V);
-            const Value zb = b().bitcast(z, Type::I64V);
-            const Value zpick = b().bitcast(
-                is_max ? b().band(xb, zb) : b().bor(xb, zb), Type::F64V);
-            y = b().vselect(cmp, x, z);
-            y = b().vselect(both_z, zpick, y);
-            y = b().vselect(b_nan, x, y);
-            break;
-          }
-          default:
-            y = b().div(x, z);
-            break;
-        }
-        set(it, I.y, y);
+      case K::BinSV:
+        lane_binary(it, I);
         return;
-      }
       case K::Fma: {
         Value x = get(it, I.a), z = get(it, I.b), c = get(it, I.c);
         if (I.flag == 4) {
@@ -791,73 +943,9 @@ struct BlockGen {
         set(it, I.y, v);
         return;
       }
-      case K::Extract: {
-        const ValueId base{I.v};
-        const int64_t blen = e.L(base);
-        const Value bp = b().add(e.V_, ci(e.voff(base) * 8));
-        const Value ix = get(it, I.a);
-        const int sl = lanes_of(it);
-        if (I.flag) {
-          // Consecutive elements from ix[0], the loop variable plus a
-          // constant: the contig check at entry proved every trip's index
-          // in bounds.
-          const auto af = it.aff.find(I.a);
-          int64_t off = e.voff(base) * 8;
-          Value at, pb;
-          int32_t disp = 0;
-          if (sl < W) {
-            Value p0;
-            if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
-              p0 = disp == 0 ? pb : b().add(pb, ci(disp));
-            } else {
-              if (af != it.aff.end() && it.iv_int.valid()) {
-                at = it.iv_int;
-                off += af->second * 8;
-              } else {
-                at = b().f64_to_i64(b().extract(ix, 0));
-              }
-              p0 = b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3)));
-            }
-            Value y = b().splat(b().load(Type::F64, p0, 0, vals_tag(base)));
-            for (int j = 1; j < sl; ++j)
-              y = b().insert(y, b().load(Type::F64, p0, j * 8, vals_tag(base)),
-                             j);
-            set(it, I.y, y);
-            return;
-          }
-          if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
-            set(it, I.y, b().load(Type::F64V, pb, disp, vals_tag(base)));
-            return;
-          }
-          if (af != it.aff.end() && it.iv_int.valid()) {
-            at = it.iv_int;
-            off += af->second * 8;
-          } else {
-            at = b().f64_to_i64(b().extract(ix, 0));
-          }
-          if (off >= INT32_MIN && off <= INT32_MAX) {
-            set(it, I.y,
-                b().load(Type::F64V, b().add(e.V_, b().shl(at, ci(3))),
-                         (int32_t)off, vals_tag(base)));
-          } else {
-            set(it, I.y,
-                b().load(Type::F64V,
-                         b().add(b().add(e.V_, ci(off)), b().shl(at, ci(3))), 0,
-                         vals_tag(base)));
-          }
-          return;
-        }
-        std::vector<Value> idx;
-        for (int j = 0; j < sl; ++j) idx.push_back(lane_index(it, ix, j, blen));
-        Value y =
-            b().splat(b().load_idx(Type::F64, bp, idx[0], 3, vals_tag(base)));
-        for (int j = 1; j < sl; ++j)
-          y = b().insert(
-              y, b().load_idx(Type::F64, bp, idx[(size_t)j], 3, vals_tag(base)),
-              j);
-        set(it, I.y, y);
+      case K::Extract:
+        lane_extract(it, I);
         return;
-      }
       case K::Reject: {
         // Fails where the tile is not zero (flag), or where it is zero.
         Value bad;
@@ -878,41 +966,9 @@ struct BlockGen {
         }
         return;
       }
-      case K::RejectNonFinite: {
-        const Value a = get(it, I.a);
-        if (it.active_mask.valid()) {
-          Value bad;
-          if (I.flag == 1)
-            bad = b().cmp(Cond::Ge, b().abs(a), vsplat(kInf));
-          else if (I.flag == 2)
-            bad = b().bor(b().cmp(Cond::Lt, a, vsplat(0.0)),
-                          b().cmp(Cond::Gt, a, vsplat(1.0)));
-          else
-            bad = b().cmp(Cond::Ne, a, a);
-          if (I.flag == 1 || I.flag == 2) {
-            // NaN also fails Ge/Lt/Gt negation: use !ok.
-            const Value ok = I.flag == 1
-                                 ? b().cmp(Cond::Lt, b().abs(a), vsplat(kInf))
-                                 : b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
-                                            b().cmp(Cond::Le, a, vsplat(1.0)));
-            const Value bad_v =
-                b().cmp(Cond::Ne, b().vselect(ok, vsplat(0.0), vsplat(1.0)),
-                        vsplat(0.0));
-            fail_any(it, b().band(it.active_mask, bad_v));
-          } else {
-            fail_any(it, b().band(it.active_mask, bad));
-          }
-          return;
-        }
-        if (I.flag == 1)
-          fail_unless(it, b().cmp(Cond::Lt, b().abs(a), vsplat(kInf)));
-        else if (I.flag == 2)
-          fail_unless(it, b().band(b().cmp(Cond::Ge, a, vsplat(0.0)),
-                                   b().cmp(Cond::Le, a, vsplat(1.0))));
-        else
-          fail_any(it, b().cmp(Cond::Ne, a, a));
+      case K::RejectNonFinite:
+        lane_reject_nonfinite(it, I);
         return;
-      }
       case K::AdjZero:
         set(it, I.da, mask_cell_set(it, I.da, vsplat(0.0)));
         return;
@@ -948,57 +1004,9 @@ struct BlockGen {
         }
         return;
       }
-      case K::AccBinary: {
-        const auto bo = (BinaryOp)I.sub;
-        if (bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) {
-          const bool is_max = bo == BinaryOp::Fmax;
-          const bool a_active = I.law == 0 || (I.law & 1u) != 0;
-          const bool b_active = I.law == 0 || (I.law & 2u) != 0;
-          const bool ge_law = (I.law == 1);
-          const Value x = get(it, I.a), y = get(it, I.b), t = get(it, I.d);
-          const Value x_nan = b().cmp(Cond::Ne, x, x);
-          const Value y_nan = b().cmp(Cond::Ne, y, y);
-          const Value both_nan = b().band(x_nan, y_nan);
-          const Value beats = b().cmp(is_max ? (ge_law ? Cond::Ge : Cond::Gt)
-                                             : (ge_law ? Cond::Le : Cond::Lt),
-                                      x, y);
-          const Value not_x_nan = b().cmp(Cond::Eq, x, x);
-          const Value a_wins = b().bor(y_nan, b().band(not_x_nan, beats));
-          const Value nan_v = vsplat(std::numeric_limits<double>::quiet_NaN());
-          if (I.da != p.sink && a_active) {
-            const Value cur = get(it, I.da);
-            const Value miss = ge_law ? b().add(cur, vsplat(0.0)) : cur;
-            const Value routed = b().vselect(a_wins, b().add(cur, t), miss);
-            set(it, I.da,
-                mask_cell_set(it, I.da, b().vselect(both_nan, nan_v, routed)));
-          }
-          if (I.db != p.sink && b_active) {
-            const Value cur = get(it, I.db);
-            const Value routed = b().vselect(a_wins, cur, b().add(cur, t));
-            set(it, I.db,
-                mask_cell_set(it, I.db, b().vselect(both_nan, nan_v, routed)));
-          }
-          return;
-        }
-        // binary_pullback_of: ca += pa, then cb += pb (or cb -= t for Sub).
-        const Value t = get(it, I.d);
-        Value pa, pb;
-        bool sub_b = false;
-        emit_binary_partials(
-            b(), Type::F64V, [&](double c) { return vsplat(c); },
-            (BinaryOp)I.sub, I.law, t, [&] { return get(it, I.a); },
-            [&] { return get(it, I.b); }, [&] { return get(it, I.c); }, nullptr,
-            I.da != p.sink ? &pa : nullptr, I.db != p.sink ? &pb : nullptr,
-            &sub_b);
-        if (I.da != p.sink)
-          set(it, I.da, mask_cell_set(it, I.da, b().add(get(it, I.da), pa)));
-        if (I.db != p.sink)
-          set(it, I.db,
-              mask_cell_set(it, I.db,
-                            sub_b ? b().sub(get(it, I.db), pb)
-                                  : b().add(get(it, I.db), pb)));
+      case K::AccBinary:
+        lane_acc_binary(it, I);
         return;
-      }
       case K::AccUnary: {
         // unary_pullback_of: acc += (or -=) the rule's term.
         if (I.da == p.sink) return;

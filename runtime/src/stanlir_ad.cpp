@@ -1292,6 +1292,12 @@ class ReverseAd {
   void gen_region(RegionId r, const std::vector<Transfer>& transfers,
                   ValueMap& map, bool skip_owned_zero = false);
   void gen_op(OpId oi, ValueMap& map);
+  void gen_insert_op(OpId oi, const Op& op, ValueMap& map);
+  void gen_unary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
+                    ValueMap& map);
+  void gen_binary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
+                     ValueMap& map);
+  void gen_ternary_op(const Op& op, ValueId y, ValueId seed, ValueMap& map);
   void gen_for(OpId oi, ValueMap& map);
   void gen_while(OpId oi, ValueMap& map);
   void gen_if(OpId oi, ValueMap& map);
@@ -3971,6 +3977,302 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
   settle_all();
 }
 
+void ReverseAd::gen_insert_op(OpId oi, const Op& op, ValueMap& map) {
+  auto in = [&](int k) { return m_.in(op, k); };
+  auto act = [&](ValueId v) { return active(m_, v); };
+  auto P = [&](ValueId v) { return pv(map, v); };
+  const ValueId y = m_.out(op);
+  const ValueId x = in(0), v = in(op.n_in - 1);
+  const bool is_run = (op.law & kInsertRun) != 0;
+  std::vector<ValueId> idx;
+  for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
+  if (pb_[oi.v]) {
+    const bool shared = same_cell(x, y);
+    if (act(v)) {
+      std::vector<ValueId> ins{v, y};
+      ins.insert(ins.end(), idx.begin(), idx.end());
+      accum(AdjMode::InsertPull, ins, 0, is_run ? kInsertRun : 0);
+    } else if (shared || act(x)) {
+      std::vector<ValueId> ins{y};
+      ins.insert(ins.end(), idx.begin(), idx.end());
+      b_.emit(OpKind::AdjZero, 0, ins, {},
+              is_run ? (uint32_t)m_.type(v).size() : 0, is_run ? kInsertRun : 0,
+              kEffect);
+    }
+    if (act(x) && !shared) accum(AdjMode::Whole, {x, adj_read(y)});
+  }
+  if (save_old_[oi.v]) {
+    const bool multi = !is_run && idx.size() == 1 && m_.type(idx[0]).rank >= 1;
+    const Type old_t = is_run  ? Type::vec((int32_t)m_.type(v).size())
+                       : multi ? Type::vec((int32_t)m_.type(idx[0]).size())
+                               : Type::scalar();
+    const ValueId old = b_.new_value(old_t);
+    b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, {old}, 0,
+            0, kEffect);
+    std::vector<ValueId> ins{P(y)};
+    ins.insert(ins.end(), idx.begin(), idx.end());
+    ins.push_back(old);
+    map.set(x.v, b_.emit1(
+                     OpKind::Insert, 0, ins,
+                     [&] {
+                       Type t = m_.type(x);
+                       t.flags = 0;
+                       return t;
+                     }(),
+                     0, is_run ? kInsertRun : 0));
+  }
+}
+
+void ReverseAd::gen_unary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
+                             ValueMap& map) {
+  auto in = [&](int k) { return m_.in(op, k); };
+  auto P = [&](ValueId v) { return pv(map, v); };
+  auto val = [&](ValueId v, bool read) { return read ? P(v) : v; };
+  auto cst = [&](double x) { return b_.constant(x); };
+  auto mul = [&](ValueId a, ValueId b) {
+    return b_.binary(BinaryOp::Mul, a, b);
+  };
+  auto neg = [&](ValueId a) { return b_.unary(UnaryOp::Neg, a); };
+  const UnaryOp uop = (UnaryOp)op.sub;
+  if (!is_callback() && uop == UnaryOp::Inv) {
+    if (m_.type(y).size() == 0) return;
+    const ValueId py = P(y);
+    if (m_.type(in(0)).size() == 1 && m_.type(py).size() == 1) {
+      add_recip_coeff(in(0), py, neg(mul(seed, py)));
+      return;
+    }
+    const ValueId c = neg(mul(mul(seed, py), py));
+    if (va(in(0)))
+      contribute(in(0), c);
+    else
+      accum(AdjMode::Whole, {in(0), c});
+    return;
+  }
+  if (!is_callback() && uop == UnaryOp::Log) {
+    if (m_.type(y).size() == 0) return;
+    const ValueId r = get_bwd_recip(oi, map);
+    if (r.valid()) {
+      if (m_.type(in(0)).size() == 1 && m_.type(r).size() == 1) {
+        add_recip_coeff(in(0), r, seed);
+        return;
+      }
+      const ValueId c = mul(seed, r);
+      if (va(in(0)))
+        contribute(in(0), c);
+      else
+        accum(AdjMode::Whole, {in(0), c});
+      return;
+    }
+  }
+  if (va(in(0))) {
+    // The interpreter's unary_pullback, as plain ops.
+    ValueId c;
+    switch (uop) {
+      case UnaryOp::Neg:
+        c = neg(seed);
+        break;
+      case UnaryOp::Exp:
+        c = mul(seed, P(y));
+        break;
+      case UnaryOp::Log:
+        c = b_.binary(BinaryOp::Div, seed, P(in(0)));
+        break;
+      case UnaryOp::Log1p:
+        c = b_.binary(BinaryOp::Div, seed,
+                      b_.binary(BinaryOp::Add, cst(1.0), P(in(0))));
+        break;
+      case UnaryOp::Square:
+        c = mul(mul(seed, cst(2.0)), P(in(0)));
+        break;
+      default:
+        throw std::logic_error("StanLIR: no value rule for this unary op");
+    }
+    contribute(in(0), c);
+    return;
+  }
+  accum(
+      AdjMode::UnaryRule,
+      {in(0), val(in(0), reads(op, kReadsA)), val(y, reads(op, kReadsY)), seed},
+      (uint32_t)op.sub | (op.aux << 16));
+}
+
+void ReverseAd::gen_binary_op(OpId oi, const Op& op, ValueId y, ValueId seed,
+                              ValueMap& map) {
+  auto in = [&](int k) { return m_.in(op, k); };
+  auto act = [&](ValueId v) { return active(m_, v); };
+  auto P = [&](ValueId v) { return pv(map, v); };
+  auto val = [&](ValueId v, bool read) { return read ? P(v) : v; };
+  auto cst = [&](double x) { return b_.constant(x); };
+  auto mul = [&](ValueId a, ValueId b) {
+    return b_.binary(BinaryOp::Mul, a, b);
+  };
+  auto neg = [&](ValueId a) { return b_.unary(UnaryOp::Neg, a); };
+  // The factor seed / b that a division's partial for b multiplies by
+  // -(a / b), or the seed itself where the quotient is 0. With a = 0 the
+  // partial is 0 for a finite seed even where seed / b overflows (b
+  // subnormal), where (-0) * inf would be NaN; elsewhere it is seed / b.
+  auto div_zero_safe = [&](ValueId quot, ValueId s, ValueId q) {
+    return b_.select(b_.cmp(CmpOp::Eq, P(quot), cst(0.0)), s, q);
+  };
+  const BinaryOp vop = (BinaryOp)op.sub;
+  if (!is_callback() && vop == BinaryOp::Lbeta) {
+    if (m_.type(y).size() == 0) return;
+    const ValueId a_p = P(in(0));
+    const ValueId b_p = P(in(1));
+    if (act(in(0)) || act(in(1))) {
+      const ValueId ab = b_.binary(BinaryOp::Add, a_p, b_p);
+      const ValueId dab = b_.unary(UnaryOp::Digamma, ab);
+      if (act(in(0))) {
+        const ValueId da = b_.unary(UnaryOp::Digamma, a_p);
+        const ValueId diff = b_.binary(BinaryOp::Sub, da, dab);
+        const ValueId contrib = mul(seed, diff);
+        if (va(in(0)))
+          contribute(in(0), contrib);
+        else
+          accum(AdjMode::Whole, {in(0), contrib});
+      }
+      if (act(in(1))) {
+        const ValueId db = b_.unary(UnaryOp::Digamma, b_p);
+        const ValueId diff = b_.binary(BinaryOp::Sub, db, dab);
+        const ValueId contrib = mul(seed, diff);
+        if (va(in(1)))
+          contribute(in(1), contrib);
+        else
+          accum(AdjMode::Whole, {in(1), contrib});
+      }
+    }
+    return;
+  }
+  if (!is_callback() && vop == BinaryOp::Div) {
+    if (m_.type(y).size() == 0) return;
+    const ValueId r = get_bwd_recip(oi, map);
+    const ValueId q =
+        (act(in(0)) || act(in(1)))
+            ? (r.valid() ? mul(seed, r)
+                         : b_.binary(BinaryOp::Div, seed, P(in(1))))
+            : ValueId{};
+    if (act(in(0))) {
+      if (va(in(0)))
+        contribute(in(0), q);
+      else
+        accum(AdjMode::Whole, {in(0), q});
+    }
+    if (act(in(1))) {
+      const ValueId ny = neg(P(y));
+      const ValueId factor = div_zero_safe(y, seed, q);
+      const ValueId db = mul(ny, factor);
+      if (va(in(1)))
+        contribute(in(1), db);
+      else
+        accum(AdjMode::Whole, {in(1), db});
+    }
+    return;
+  }
+  if (act(in(0)) && va(in(0))) {
+    const ValueId c = vop == BinaryOp::Mul ? mul(seed, P(in(1)))
+                      : vop == BinaryOp::Div
+                          ? b_.binary(BinaryOp::Div, seed, P(in(1)))
+                          : seed;
+    contribute(in(0), c);
+  }
+  if (act(in(1)) && va(in(1))) {
+    ValueId c = seed;
+    if (vop == BinaryOp::Sub) {
+      c = neg(seed);
+    } else if (vop == BinaryOp::Mul) {
+      c = mul(seed, P(in(0)));
+    } else if (vop == BinaryOp::Div) {  // div_partials: -out * (u / b)
+      const ValueId ny = neg(P(y));
+      const ValueId q = b_.binary(BinaryOp::Div, seed, P(in(1)));
+      const ValueId factor = div_zero_safe(y, seed, q);
+      c = mul(ny, factor);
+    }
+    contribute(in(1), c);
+  }
+  const bool inplace_lhs = is_inplace_linear_op(m_, op) && same_cell(in(0), y);
+  uint32_t active = (!inplace_lhs && act(in(0)) && !va(in(0)) ? 1u : 0u) |
+                    (act(in(1)) && !va(in(1)) ? 2u : 0u);
+  if (active == 0) return;
+  const BinaryOp bop = (BinaryOp)op.sub;
+  const bool is_mul = bop == BinaryOp::Mul;
+  const bool need_a = reads(op, kReadsA) && (!is_mul || (active & 2u) != 0);
+  const bool need_b = reads(op, kReadsB) && (!is_mul || (active & 1u) != 0);
+  const std::vector<ValueId> ins{in(0),
+                                 in(1),
+                                 val(in(0), need_a),
+                                 val(in(1), need_b),
+                                 val(y, reads(op, kReadsY)),
+                                 seed};
+  // The rules that run through binary_pullback (log_sum_exp, log_diff_exp,
+  // lmultiply) and Div (whose WASM lane helper reads both cells before writing
+  // either) would drop the first partial when both operands are one value.
+  // Each side then gets its own rule, a's first, as Stan Math's chain() adds
+  // a's partial and then b's to one adjoint.
+  if (active == 3u && in(0) == in(1) &&
+      (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||
+       bop == BinaryOp::LogDiffExp || bop == BinaryOp::MultiplyLog)) {
+    accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | 1u << 16, op.law);
+    active = 2u;
+  }
+  accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | active << 16, op.law);
+}
+
+void ReverseAd::gen_ternary_op(const Op& op, ValueId y, ValueId seed,
+                               ValueMap& map) {
+  auto in = [&](int k) { return m_.in(op, k); };
+  auto act = [&](ValueId v) { return active(m_, v); };
+  auto P = [&](ValueId v) { return pv(map, v); };
+  auto val = [&](ValueId v, bool read) { return read ? P(v) : v; };
+  auto mul = [&](ValueId a, ValueId b) {
+    return b_.binary(BinaryOp::Mul, a, b);
+  };
+  auto neg = [&](ValueId a) { return b_.unary(UnaryOp::Neg, a); };
+  const bool fma = op.sub == (uint16_t)TernaryOp::Fma;
+  const uint32_t flags =
+      (fma && (op.aux & kFmaNegProduct) ? kRuleNegProduct : 0u) |
+      (fma && (op.aux & kFmaNegAddend) ? kRuleNegAddend : 0u);
+  if (fma) {
+    const bool np = (op.aux & kFmaNegProduct) != 0;
+    if (act(in(0)) && va(in(0))) {
+      const ValueId c = mul(seed, P(in(1)));
+      contribute(in(0), np ? neg(c) : c);
+    }
+    if (act(in(1)) && va(in(1))) {
+      const ValueId c = mul(seed, P(in(0)));
+      contribute(in(1), np ? neg(c) : c);
+    }
+    if (act(in(2)) && va(in(2)))
+      contribute(in(2), (op.aux & kFmaNegAddend) ? neg(seed) : seed);
+  }
+  const auto cell = [&](int k) { return act(in(k)) && !va(in(k)); };
+  const uint32_t active =
+      (cell(0) ? 1u : 0u) | (cell(1) ? 2u : 0u) | (cell(2) ? 4u : 0u);
+  if (active == 0) return;
+  const bool need_a = reads(op, kReadsA) && (!fma || (active & 2u) != 0);
+  const bool need_b = reads(op, kReadsB) && (!fma || (active & 1u) != 0);
+  const std::vector<ValueId> ins{in(0),
+                                 in(1),
+                                 in(2),
+                                 val(in(0), need_a),
+                                 val(in(1), need_b),
+                                 val(in(2), reads(op, kReadsC)),
+                                 val(y, reads(op, kReadsY)),
+                                 seed};
+  // log_mix_rule runs through special_pullback, which reads every cell before
+  // it writes any: as for a Binary above, operands that are one value each
+  // get their own rule, in operand order.
+  const bool shared = in(0) == in(1) || in(0) == in(2) || in(1) == in(2);
+  if (!fma && shared) {
+    for (uint32_t k = 0; k < 3; ++k)
+      if (active & (1u << k))
+        accum(AdjMode::TernaryRule, ins,
+              (uint32_t)op.sub | (1u << k) << 16 | flags, op.law);
+    return;
+  }
+  accum(AdjMode::TernaryRule, ins, (uint32_t)op.sub | active << 16 | flags,
+        op.law);
+}
+
 void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   const Op op = m_.op(oi);
   auto in = [&](int k) { return m_.in(op, k); };
@@ -4005,6 +4307,9 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::TargetAdd:
       accum(AdjMode::Lp, {in(0)});
       return;
+    case OpKind::Insert:
+      gen_insert_op(oi, op, map);
+      return;
     case OpKind::Const:
     case OpKind::Arg:
     case OpKind::Unary:
@@ -4015,7 +4320,6 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::Cast:
     case OpKind::Copy:
     case OpKind::Extract:
-    case OpKind::Insert:
     case OpKind::Gather:
     case OpKind::ScatterAdd:
     case OpKind::Broadcast:
@@ -4044,282 +4348,21 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::Count_:
       break;
   }
-  const ValueId y = m_.out(op);
-  if (op.kind == OpKind::Insert) {
-    const ValueId x = in(0), v = in(op.n_in - 1);
-    const bool is_run = (op.law & kInsertRun) != 0;
-    std::vector<ValueId> idx;
-    for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
-    if (pb_[oi.v]) {
-      const bool shared = same_cell(x, y);
-      if (act(v)) {
-        std::vector<ValueId> ins{v, y};
-        ins.insert(ins.end(), idx.begin(), idx.end());
-        accum(AdjMode::InsertPull, ins, 0, is_run ? kInsertRun : 0);
-      } else if (shared || act(x)) {
-        std::vector<ValueId> ins{y};
-        ins.insert(ins.end(), idx.begin(), idx.end());
-        b_.emit(OpKind::AdjZero, 0, ins, {},
-                is_run ? (uint32_t)m_.type(v).size() : 0,
-                is_run ? kInsertRun : 0, kEffect);
-      }
-      if (act(x) && !shared) accum(AdjMode::Whole, {x, adj_read(y)});
-    }
-    if (save_old_[oi.v]) {
-      const bool multi =
-          !is_run && idx.size() == 1 && m_.type(idx[0]).rank >= 1;
-      const Type old_t = is_run  ? Type::vec((int32_t)m_.type(v).size())
-                         : multi ? Type::vec((int32_t)m_.type(idx[0]).size())
-                                 : Type::scalar();
-      const ValueId old = b_.new_value(old_t);
-      b_.emit(pop_kind(OpKind::TapePopF64, OpKind::TapeReadF64), 0, {}, {old},
-              0, 0, kEffect);
-      std::vector<ValueId> ins{P(y)};
-      ins.insert(ins.end(), idx.begin(), idx.end());
-      ins.push_back(old);
-      map.set(x.v, b_.emit1(
-                       OpKind::Insert, 0, ins,
-                       [&] {
-                         Type t = m_.type(x);
-                         t.flags = 0;
-                         return t;
-                       }(),
-                       0, is_run ? kInsertRun : 0));
-    }
-    return;
-  }
   if (!pb_[oi.v]) return;
+  const ValueId y = m_.out(op);
   const ValueId seed = seed_of(y);
   auto val = [&](ValueId v, bool read) { return read ? P(v) : v; };
   auto cst = [&](double x) { return b_.constant(x); };
-  auto mul = [&](ValueId a, ValueId b) {
-    return b_.binary(BinaryOp::Mul, a, b);
-  };
-  auto neg = [&](ValueId a) { return b_.unary(UnaryOp::Neg, a); };
-  // The factor seed / b that a division's partial for b multiplies by
-  // -(a / b), or the seed itself where the quotient is 0. With a = 0 the
-  // partial is 0 for a finite seed even where seed / b overflows (b
-  // subnormal), where (-0) * inf would be NaN; elsewhere it is seed / b.
-  auto div_zero_safe = [&](ValueId quot, ValueId s, ValueId q) {
-    return b_.select(b_.cmp(CmpOp::Eq, P(quot), cst(0.0)), s, q);
-  };
   switch (op.kind) {
-    case OpKind::Unary: {
-      const UnaryOp uop = (UnaryOp)op.sub;
-      if (!is_callback() && uop == UnaryOp::Inv) {
-        if (m_.type(y).size() == 0) return;
-        const ValueId py = P(y);
-        if (m_.type(in(0)).size() == 1 && m_.type(py).size() == 1) {
-          add_recip_coeff(in(0), py, neg(mul(seed, py)));
-          return;
-        }
-        const ValueId c = neg(mul(mul(seed, py), py));
-        if (va(in(0)))
-          contribute(in(0), c);
-        else
-          accum(AdjMode::Whole, {in(0), c});
-        return;
-      }
-      if (!is_callback() && uop == UnaryOp::Log) {
-        if (m_.type(y).size() == 0) return;
-        const ValueId r = get_bwd_recip(oi, map);
-        if (r.valid()) {
-          if (m_.type(in(0)).size() == 1 && m_.type(r).size() == 1) {
-            add_recip_coeff(in(0), r, seed);
-            return;
-          }
-          const ValueId c = mul(seed, r);
-          if (va(in(0)))
-            contribute(in(0), c);
-          else
-            accum(AdjMode::Whole, {in(0), c});
-          return;
-        }
-      }
-      if (va(in(0))) {
-        // The interpreter's unary_pullback, as plain ops.
-        ValueId c;
-        switch (uop) {
-          case UnaryOp::Neg:
-            c = neg(seed);
-            break;
-          case UnaryOp::Exp:
-            c = mul(seed, P(y));
-            break;
-          case UnaryOp::Log:
-            c = b_.binary(BinaryOp::Div, seed, P(in(0)));
-            break;
-          case UnaryOp::Log1p:
-            c = b_.binary(BinaryOp::Div, seed,
-                          b_.binary(BinaryOp::Add, cst(1.0), P(in(0))));
-            break;
-          case UnaryOp::Square:
-            c = mul(mul(seed, cst(2.0)), P(in(0)));
-            break;
-          default:
-            throw std::logic_error("StanLIR: no value rule for this unary op");
-        }
-        contribute(in(0), c);
-        return;
-      }
-      accum(AdjMode::UnaryRule,
-            {in(0), val(in(0), reads(op, kReadsA)), val(y, reads(op, kReadsY)),
-             seed},
-            (uint32_t)op.sub | (op.aux << 16));
+    case OpKind::Unary:
+      gen_unary_op(oi, op, y, seed, map);
       return;
-    }
-    case OpKind::Binary: {
-      const BinaryOp vop = (BinaryOp)op.sub;
-      if (!is_callback() && vop == BinaryOp::Lbeta) {
-        if (m_.type(y).size() == 0) return;
-        const ValueId a_p = P(in(0));
-        const ValueId b_p = P(in(1));
-        if (act(in(0)) || act(in(1))) {
-          const ValueId ab = b_.binary(BinaryOp::Add, a_p, b_p);
-          const ValueId dab = b_.unary(UnaryOp::Digamma, ab);
-          if (act(in(0))) {
-            const ValueId da = b_.unary(UnaryOp::Digamma, a_p);
-            const ValueId diff = b_.binary(BinaryOp::Sub, da, dab);
-            const ValueId contrib = mul(seed, diff);
-            if (va(in(0)))
-              contribute(in(0), contrib);
-            else
-              accum(AdjMode::Whole, {in(0), contrib});
-          }
-          if (act(in(1))) {
-            const ValueId db = b_.unary(UnaryOp::Digamma, b_p);
-            const ValueId diff = b_.binary(BinaryOp::Sub, db, dab);
-            const ValueId contrib = mul(seed, diff);
-            if (va(in(1)))
-              contribute(in(1), contrib);
-            else
-              accum(AdjMode::Whole, {in(1), contrib});
-          }
-        }
-        return;
-      }
-      if (!is_callback() && vop == BinaryOp::Div) {
-        if (m_.type(y).size() == 0) return;
-        const ValueId r = get_bwd_recip(oi, map);
-        const ValueId q =
-            (act(in(0)) || act(in(1)))
-                ? (r.valid() ? mul(seed, r)
-                             : b_.binary(BinaryOp::Div, seed, P(in(1))))
-                : ValueId{};
-        if (act(in(0))) {
-          if (va(in(0)))
-            contribute(in(0), q);
-          else
-            accum(AdjMode::Whole, {in(0), q});
-        }
-        if (act(in(1))) {
-          const ValueId ny = neg(P(y));
-          const ValueId factor = div_zero_safe(y, seed, q);
-          const ValueId db = mul(ny, factor);
-          if (va(in(1)))
-            contribute(in(1), db);
-          else
-            accum(AdjMode::Whole, {in(1), db});
-        }
-        return;
-      }
-      if (act(in(0)) && va(in(0))) {
-        const ValueId c = vop == BinaryOp::Mul ? mul(seed, P(in(1)))
-                          : vop == BinaryOp::Div
-                              ? b_.binary(BinaryOp::Div, seed, P(in(1)))
-                              : seed;
-        contribute(in(0), c);
-      }
-      if (act(in(1)) && va(in(1))) {
-        ValueId c = seed;
-        if (vop == BinaryOp::Sub) {
-          c = neg(seed);
-        } else if (vop == BinaryOp::Mul) {
-          c = mul(seed, P(in(0)));
-        } else if (vop == BinaryOp::Div) {  // div_partials: -out * (u / b)
-          const ValueId ny = neg(P(y));
-          const ValueId q = b_.binary(BinaryOp::Div, seed, P(in(1)));
-          const ValueId factor = div_zero_safe(y, seed, q);
-          c = mul(ny, factor);
-        }
-        contribute(in(1), c);
-      }
-      const bool inplace_lhs =
-          is_inplace_linear_op(m_, op) && same_cell(in(0), y);
-      uint32_t active = (!inplace_lhs && act(in(0)) && !va(in(0)) ? 1u : 0u) |
-                        (act(in(1)) && !va(in(1)) ? 2u : 0u);
-      if (active == 0) return;
-      const BinaryOp bop = (BinaryOp)op.sub;
-      const bool mul = bop == BinaryOp::Mul;
-      const bool need_a = reads(op, kReadsA) && (!mul || (active & 2u) != 0);
-      const bool need_b = reads(op, kReadsB) && (!mul || (active & 1u) != 0);
-      const std::vector<ValueId> ins{in(0),
-                                     in(1),
-                                     val(in(0), need_a),
-                                     val(in(1), need_b),
-                                     val(y, reads(op, kReadsY)),
-                                     seed};
-      // The rules that run through binary_pullback (log_sum_exp,
-      // log_diff_exp, lmultiply) and Div (whose WASM lane helper reads both
-      // cells before writing either) would drop the first partial when both
-      // operands are one value. Each side then gets its own rule, a's first,
-      // as Stan Math's chain() adds a's partial and then b's to one adjoint.
-      if (active == 3u && in(0) == in(1) &&
-          (bop == BinaryOp::Div || bop == BinaryOp::LogSumExp ||
-           bop == BinaryOp::LogDiffExp || bop == BinaryOp::MultiplyLog)) {
-        accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | 1u << 16, op.law);
-        active = 2u;
-      }
-      accum(AdjMode::BinaryRule, ins, (uint32_t)op.sub | active << 16, op.law);
+    case OpKind::Binary:
+      gen_binary_op(oi, op, y, seed, map);
       return;
-    }
-    case OpKind::Ternary: {
-      const bool fma = op.sub == (uint16_t)TernaryOp::Fma;
-      const uint32_t flags =
-          (fma && (op.aux & kFmaNegProduct) ? kRuleNegProduct : 0u) |
-          (fma && (op.aux & kFmaNegAddend) ? kRuleNegAddend : 0u);
-      if (fma) {
-        const bool np = (op.aux & kFmaNegProduct) != 0;
-        if (act(in(0)) && va(in(0))) {
-          const ValueId c = mul(seed, P(in(1)));
-          contribute(in(0), np ? neg(c) : c);
-        }
-        if (act(in(1)) && va(in(1))) {
-          const ValueId c = mul(seed, P(in(0)));
-          contribute(in(1), np ? neg(c) : c);
-        }
-        if (act(in(2)) && va(in(2)))
-          contribute(in(2), (op.aux & kFmaNegAddend) ? neg(seed) : seed);
-      }
-      const auto cell = [&](int k) { return act(in(k)) && !va(in(k)); };
-      const uint32_t active =
-          (cell(0) ? 1u : 0u) | (cell(1) ? 2u : 0u) | (cell(2) ? 4u : 0u);
-      if (active == 0) return;
-      const bool need_a = reads(op, kReadsA) && (!fma || (active & 2u) != 0);
-      const bool need_b = reads(op, kReadsB) && (!fma || (active & 1u) != 0);
-      const std::vector<ValueId> ins{in(0),
-                                     in(1),
-                                     in(2),
-                                     val(in(0), need_a),
-                                     val(in(1), need_b),
-                                     val(in(2), reads(op, kReadsC)),
-                                     val(y, reads(op, kReadsY)),
-                                     seed};
-      // log_mix_rule runs through special_pullback, which reads every cell
-      // before it writes any: as for a Binary above, operands that are one
-      // value each get their own rule, in operand order.
-      const bool shared = in(0) == in(1) || in(0) == in(2) || in(1) == in(2);
-      if (!fma && shared) {
-        for (uint32_t k = 0; k < 3; ++k)
-          if (active & (1u << k))
-            accum(AdjMode::TernaryRule, ins,
-                  (uint32_t)op.sub | (1u << k) << 16 | flags, op.law);
-        return;
-      }
-      accum(AdjMode::TernaryRule, ins, (uint32_t)op.sub | active << 16 | flags,
-            op.law);
+    case OpKind::Ternary:
+      gen_ternary_op(op, y, seed, map);
       return;
-    }
     case OpKind::Select:
       for (int k = 1; k <= 2; ++k) {
         if (!act(in(k))) continue;

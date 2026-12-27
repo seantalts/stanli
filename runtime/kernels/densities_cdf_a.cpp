@@ -87,7 +87,7 @@ constexpr double one_prob_val(CdfMode m) noexcept {
 #define STANLI_CDF_ALWAYS_INLINE inline
 #endif
 
-STANLI_CDF_ALWAYS_INLINE void ensure_not_elementwise(const KernelCtx& ctx) {
+inline void ensure_not_elementwise(const KernelCtx& ctx) {
   if (density_mode(ctx).elementwise)
     throw std::runtime_error("cdf: elementwise variant not implemented");
 }
@@ -129,22 +129,33 @@ STANLI_CDF_ALWAYS_INLINE void with_real_check(const RealSpan& s,
     check(Eigen::Map<const Eigen::VectorXd>(s.data, s.len));
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_pos_finite(const char* fn, const char* name,
-                                             const RealSpan& s) {
+STANLI_BLOCK_NOINLINE void chk_pos_finite_slow(const char* fn, const char* name,
+                                               const RealSpan& s) {
   with_real_check(s, [&](const auto& v) {
     stanli::checks::check_positive_finite(fn, name, v);
   });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_nonneg(const char* fn, const char* name,
-                                         const RealSpan& s) {
+inline void chk_pos_finite(const char* fn, const char* name,
+                           const RealSpan& s) {
+  if (s.is_scalar() && s.data[0] > 0.0 && std::isfinite(s.data[0])) return;
+  chk_pos_finite_slow(fn, name, s);
+}
+
+STANLI_BLOCK_NOINLINE void chk_nonneg_slow(const char* fn, const char* name,
+                                           const RealSpan& s) {
   with_real_check(s, [&](const auto& v) {
     stanli::checks::check_nonnegative(fn, name, v);
   });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_nonneg_int(const char* fn, const char* name,
-                                             const IntSpan& s) {
+inline void chk_nonneg(const char* fn, const char* name, const RealSpan& s) {
+  if (s.is_scalar() && s.data[0] >= 0.0) return;
+  chk_nonneg_slow(fn, name, s);
+}
+
+STANLI_BLOCK_NOINLINE void chk_nonneg_int_slow(const char* fn, const char* name,
+                                               const IntSpan& s) {
   if (s.is_scalar())
     stanli::checks::check_nonnegative(fn, name, s.data[0]);
   else
@@ -152,45 +163,84 @@ STANLI_CDF_ALWAYS_INLINE void chk_nonneg_int(const char* fn, const char* name,
         fn, name, Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_pos(const char* fn, const char* name,
-                                      const RealSpan& s) {
+inline void chk_nonneg_int(const char* fn, const char* name, const IntSpan& s) {
+  if (s.is_scalar() && s.data[0] >= 0) return;
+  chk_nonneg_int_slow(fn, name, s);
+}
+
+STANLI_BLOCK_NOINLINE void chk_pos_slow(const char* fn, const char* name,
+                                        const RealSpan& s) {
   with_real_check(
       s, [&](const auto& v) { stanli::checks::check_positive(fn, name, v); });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_less(const char* fn, const char* name,
-                                       const RealSpan& s, double hi) {
+inline void chk_pos(const char* fn, const char* name, const RealSpan& s) {
+  if (s.is_scalar() && s.data[0] > 0.0) return;
+  chk_pos_slow(fn, name, s);
+}
+
+STANLI_BLOCK_NOINLINE void chk_less_slow(const char* fn, const char* name,
+                                         const RealSpan& s, double hi) {
   with_real_check(
       s, [&](const auto& v) { stanli::checks::check_less(fn, name, v, hi); });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_bounded(const char* fn, const char* name,
-                                          const RealSpan& s, double lo,
-                                          double hi) {
+inline void chk_less(const char* fn, const char* name, const RealSpan& s,
+                     double hi) {
+  if (s.is_scalar() && s.data[0] < hi) return;
+  chk_less_slow(fn, name, s, hi);
+}
+
+STANLI_BLOCK_NOINLINE void chk_bounded_slow(const char* fn, const char* name,
+                                            const RealSpan& s, double lo,
+                                            double hi) {
   with_real_check(s, [&](const auto& v) {
     stanli::checks::check_bounded(fn, name, v, lo, hi);
   });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_finite(const char* fn, const char* name,
-                                         const RealSpan& s) {
+inline void chk_bounded(const char* fn, const char* name, const RealSpan& s,
+                        double lo, double hi) {
+  if (s.is_scalar() && s.data[0] >= lo && s.data[0] <= hi) return;
+  chk_bounded_slow(fn, name, s, lo, hi);
+}
+
+STANLI_BLOCK_NOINLINE void chk_finite_slow(const char* fn, const char* name,
+                                           const RealSpan& s) {
   with_real_check(
       s, [&](const auto& v) { stanli::checks::check_finite(fn, name, v); });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_not_nan(const char* fn, const char* name,
-                                          const RealSpan& s) {
+inline void chk_finite(const char* fn, const char* name, const RealSpan& s) {
+  if (s.is_scalar() && std::isfinite(s.data[0])) return;
+  chk_finite_slow(fn, name, s);
+}
+
+STANLI_BLOCK_NOINLINE void chk_not_nan_slow(const char* fn, const char* name,
+                                            const RealSpan& s) {
   with_real_check(
       s, [&](const auto& v) { stanli::checks::check_not_nan(fn, name, v); });
 }
 
-STANLI_CDF_ALWAYS_INLINE void chk_not_nan_int(const char* fn, const char* name,
-                                              const IntSpan& s) {
+inline void chk_not_nan(const char* fn, const char* name, const RealSpan& s) {
+  if (s.is_scalar() && !std::isnan(s.data[0])) return;
+  chk_not_nan_slow(fn, name, s);
+}
+
+STANLI_BLOCK_NOINLINE void chk_not_nan_int_slow(const char* fn,
+                                                const char* name,
+                                                const IntSpan& s) {
   if (s.is_scalar())
     stanli::checks::check_not_nan(fn, name, s.data[0]);
   else
     stanli::checks::check_not_nan(
         fn, name, Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
+}
+
+inline void chk_not_nan_int(const char* fn, const char* name,
+                            const IntSpan& s) {
+  if (s.is_scalar()) return;
+  chk_not_nan_int_slow(fn, name, s);
 }
 
 template <typename F>
@@ -207,9 +257,9 @@ STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const IntSpan& s, F&& f) {
 }
 
 template <typename A1, typename A2>
-STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
-                                        const A1& a1, const char* n2,
-                                        const A2& a2) {
+STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, const char* n1,
+                                          const A1& a1, const char* n2,
+                                          const A2& a2) {
   with_size_arg(a1, [&](const auto& v1) {
     with_size_arg(a2, [&](const auto& v2) {
       stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2);
@@ -217,11 +267,18 @@ STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
   });
 }
 
+template <typename A1, typename A2>
+inline void chk_sizes(const char* fn, const char* n1, const A1& a1,
+                      const char* n2, const A2& a2) {
+  if (a1.is_scalar() && a2.is_scalar()) return;
+  chk_sizes_slow(fn, n1, a1, n2, a2);
+}
+
 template <typename A1, typename A2, typename A3>
-STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
-                                        const A1& a1, const char* n2,
-                                        const A2& a2, const char* n3,
-                                        const A3& a3) {
+STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, const char* n1,
+                                          const A1& a1, const char* n2,
+                                          const A2& a2, const char* n3,
+                                          const A3& a3) {
   with_size_arg(a1, [&](const auto& v1) {
     with_size_arg(a2, [&](const auto& v2) {
       with_size_arg(a3, [&](const auto& v3) {
@@ -231,12 +288,20 @@ STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
   });
 }
 
+template <typename A1, typename A2, typename A3>
+inline void chk_sizes(const char* fn, const char* n1, const A1& a1,
+                      const char* n2, const A2& a2, const char* n3,
+                      const A3& a3) {
+  if (a1.is_scalar() && a2.is_scalar() && a3.is_scalar()) return;
+  chk_sizes_slow(fn, n1, a1, n2, a2, n3, a3);
+}
+
 template <typename A1, typename A2, typename A3, typename A4>
-STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
-                                        const A1& a1, const char* n2,
-                                        const A2& a2, const char* n3,
-                                        const A3& a3, const char* n4,
-                                        const A4& a4) {
+STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, const char* n1,
+                                          const A1& a1, const char* n2,
+                                          const A2& a2, const char* n3,
+                                          const A3& a3, const char* n4,
+                                          const A4& a4) {
   with_size_arg(a1, [&](const auto& v1) {
     with_size_arg(a2, [&](const auto& v2) {
       with_size_arg(a3, [&](const auto& v3) {
@@ -247,6 +312,15 @@ STANLI_CDF_ALWAYS_INLINE void chk_sizes(const char* fn, const char* n1,
       });
     });
   });
+}
+
+template <typename A1, typename A2, typename A3, typename A4>
+inline void chk_sizes(const char* fn, const char* n1, const A1& a1,
+                      const char* n2, const A2& a2, const char* n3,
+                      const A3& a3, const char* n4, const A4& a4) {
+  if (a1.is_scalar() && a2.is_scalar() && a3.is_scalar() && a4.is_scalar())
+    return;
+  chk_sizes_slow(fn, n1, a1, n2, a2, n3, a3, n4, a4);
 }
 
 bool any_empty(std::initializer_list<int64_t> lens) noexcept {
@@ -275,7 +349,7 @@ struct CdfOut {
   double scalar_acc[NArgs]{};
   bool need_grad = false;
 
-  STANLI_CDF_ALWAYS_INLINE explicit CdfOut(KernelCtx& c) : ctx(c) {
+  inline explicit CdfOut(KernelCtx& c) : ctx(c) {
     const DensityMode mode = density_mode(c);
     need_grad = !values_only(c) && c.scratch != nullptr;
     int64_t off = 0;
@@ -315,8 +389,8 @@ struct CdfOut {
     if (connected) *connected = 1.0;
   }
 
-  STANLI_CDF_ALWAYS_INLINE void finish(double val, double scale_partials = 1.0,
-                                       bool apply_scale = false) noexcept {
+  inline void finish(double val, double scale_partials = 1.0,
+                     bool apply_scale = false) noexcept {
     for (int k = 0; k < NArgs; ++k) {
       if (!act[k]) continue;
       if (len[k] == 1) {
