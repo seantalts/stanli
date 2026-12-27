@@ -6,16 +6,17 @@
 #include <stdlib.h>
 #include <fmt/format.h>
 
-#include <utility>
-#include <vector>
-#include <string>
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace stanli::cli {
 
@@ -37,6 +38,25 @@ std::vector<std::string> split_fields(const std::string& line) {
     if (at == std::string::npos) return out;
     start = at + 1;
   }
+}
+
+[[noreturn]] [[gnu::noinline]] void throw_bad_csv_width(const std::string& path,
+                                                        int64_t line_no,
+                                                        size_t got,
+                                                        size_t expected) {
+  throw std::runtime_error(path + ":" + std::to_string(line_no) + ": " +
+                           std::to_string(got) + " values in a row of " +
+                           std::to_string(expected) + " columns");
+}
+
+[[noreturn]] [[gnu::noinline]] void throw_bad_csv_number(
+    const std::string& path, int64_t line_no, const std::string& field) {
+  throw std::runtime_error(path + ":" + std::to_string(line_no) + ": '" +
+                           field + "' is not a number");
+}
+
+[[noreturn]] [[gnu::noinline]] void throw_csv_error(const std::string& msg) {
+  throw std::runtime_error(msg);
 }
 
 // CmdStan writes nan, inf and -inf; printf may also write -nan.
@@ -91,20 +111,14 @@ CsvDraws read_cmdstan_csv(const std::string& path) {
       continue;
     }
     if (fields.size() != out.names.size())
-      throw std::runtime_error(path + ":" + std::to_string(line_no) + ": " +
-                               std::to_string(fields.size()) +
-                               " values in a row of " +
-                               std::to_string(out.names.size()) + " columns");
+      throw_bad_csv_width(path, line_no, fields.size(), out.names.size());
     for (const auto& f : fields) {
       double v = 0;
-      if (!parse_field(f, v))
-        throw std::runtime_error(path + ":" + std::to_string(line_no) + ": '" +
-                                 f + "' is not a number");
+      if (!parse_field(f, v)) throw_bad_csv_number(path, line_no, f);
       out.values.push_back(v);
     }
   }
-  if (out.names.empty())
-    throw std::runtime_error(path + " has no CSV header row");
+  if (out.names.empty()) throw_csv_error(path + " has no CSV header row");
   // Rows that are not draws come first. ADVI writes the mean of its
   // approximation as row 0. NUTS writes ceil(num_warmup / thin) rows of
   // saved warmup; fixed_param has no warmup phase, so it writes none even
@@ -121,7 +135,7 @@ CsvDraws read_cmdstan_csv(const std::string& path) {
     if (!parse_int(out.config_value("num_warmup", "0"), warmup) ||
         !parse_int(out.config_value("thin", "1"), thin) || warmup < 0 ||
         thin < 1)
-      throw std::runtime_error(path + ": unreadable num_warmup or thin");
+      throw_csv_error(path + ": unreadable num_warmup or thin");
     // ceil(warmup / thin), written so that it cannot overflow.
     leading = warmup == 0 ? 0 : (warmup - 1) / thin + 1;
   }
@@ -200,7 +214,9 @@ std::string json_string(const std::string& s) {
     } else if (c == '\r') {
       out += "\\r";
     } else if (c < 0x20) {
-      out += fmt::format("\\u{:04x}", (unsigned)c);
+      char buf[8];
+      std::snprintf(buf, sizeof buf, "\\u%04x", (unsigned)c);
+      out += buf;
     } else {
       out += ch;
     }
@@ -214,7 +230,8 @@ std::string json_real(const std::string& text) {
   double v = 0;
   if (!parse_real(text, v) || !std::isfinite(v)) return json_string(text);
   if (v == std::floor(v) && std::fabs(v) < 1e15)
-    return fmt::format("{}", (long long)v);
+    return std::to_string((long long)v);
+  // Keep fmt's shortest round-trip representation for config JSON reals.
   return fmt::format("{}", v);
 }
 
@@ -360,7 +377,14 @@ void write_config_json(const Invocation& inv, const std::string& csv_path,
 
 std::string format_number(double value, int digits) {
   if (std::isnan(value)) return "nan";
-  return fmt::format("{:.{}g}", value, digits);
+  char buf[64];
+  const int n = std::snprintf(buf, sizeof buf, "%.*g", digits, value);
+  if (n < 0) return "";
+  if (static_cast<size_t>(n) < sizeof buf) return buf;
+  std::string out(static_cast<size_t>(n) + 1, '\0');
+  std::snprintf(out.data(), out.size(), "%.*g", digits, value);
+  out.resize(static_cast<size_t>(n));
+  return out;
 }
 
 int output_digits(const Arguments& args) {
@@ -374,9 +398,19 @@ std::string elapsed_comments(
   double total = 0;
   bool first = true;
   const auto line = [&](double seconds, const std::string& label) {
-    out += fmt::format("# {}{:g} seconds ({})\n",
-                       first ? " Elapsed Time: " : "               ", seconds,
-                       label);
+    char buf[128];
+    const int n = std::snprintf(buf, sizeof buf, "# %s%g seconds (%s)\n",
+                                first ? " Elapsed Time: " : "               ",
+                                seconds, label.c_str());
+    if (n >= 0 && static_cast<size_t>(n) < sizeof buf) {
+      out.append(buf, static_cast<size_t>(n));
+    } else if (n > 0) {
+      std::string tmp(static_cast<size_t>(n) + 1, '\0');
+      std::snprintf(tmp.data(), tmp.size(), "# %s%g seconds (%s)\n",
+                    first ? " Elapsed Time: " : "               ", seconds,
+                    label.c_str());
+      out.append(tmp.data(), static_cast<size_t>(n));
+    }
     first = false;
   };
   for (const auto& [label, seconds] : phases) {

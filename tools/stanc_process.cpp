@@ -1,7 +1,5 @@
 #include "stanc_process.hpp"
 
-#include "json_value.hpp"
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -13,9 +11,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -326,6 +326,262 @@ std::string run_compiler(const std::string& exe,
   return result.out;
 }
 
+// Minimal strict JSON reader extracting top-level `"warnings": [string, ...]`
+// from stanli-compile's --messages-json file without pulling RapidJSON into
+// stanli_stanc_process (which links standalone in test_stanc_process).
+class WarningsJsonReader {
+ public:
+  explicit WarningsJsonReader(std::string_view input) : s_(input) {}
+
+  std::vector<std::string> parse() {
+    skip_ws();
+    expect('{');
+    skip_ws();
+    bool found = false;
+    std::vector<std::string> warnings;
+    if (peek() != '}') {
+      for (;;) {
+        const std::string key = parse_string();
+        skip_ws();
+        expect(':');
+        skip_ws();
+        if (key == "warnings") {
+          warnings = parse_string_array();
+          found = true;
+        } else {
+          skip_value(0);
+        }
+        skip_ws();
+        if (peek() == '}') break;
+        expect(',');
+        skip_ws();
+      }
+    }
+    expect('}');
+    skip_ws();
+    if (pos_ != s_.size()) fail("trailing JSON content");
+    if (!found) fail("messages JSON missing \"warnings\"");
+    return warnings;
+  }
+
+ private:
+  static constexpr int kMaxDepth = 64;
+
+  [[noreturn]] [[gnu::noinline]] static void fail(const char* msg) {
+    throw std::runtime_error(msg);
+  }
+
+  char peek() const {
+    if (pos_ >= s_.size()) fail("unexpected end of JSON");
+    return s_[pos_];
+  }
+
+  void expect(char ch) {
+    if (peek() != ch)
+      throw std::runtime_error(std::string("expected '") + ch + "' in JSON");
+    ++pos_;
+  }
+
+  void skip_ws() {
+    while (pos_ < s_.size()) {
+      const char c = s_[pos_];
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        ++pos_;
+      else
+        break;
+    }
+  }
+
+  void expect_literal(std::string_view lit) {
+    if (s_.substr(pos_, lit.size()) != lit) fail("invalid JSON literal");
+    pos_ += lit.size();
+  }
+
+  uint32_t parse_hex4() {
+    if (pos_ + 4 > s_.size()) fail("truncated \\u escape in JSON");
+    uint32_t v = 0;
+    for (int i = 0; i < 4; ++i) {
+      const char c = s_[pos_++];
+      v <<= 4;
+      if (c >= '0' && c <= '9')
+        v |= static_cast<uint32_t>(c - '0');
+      else if (c >= 'a' && c <= 'f')
+        v |= static_cast<uint32_t>(c - 'a' + 10);
+      else if (c >= 'A' && c <= 'F')
+        v |= static_cast<uint32_t>(c - 'A' + 10);
+      else
+        fail("invalid hex digit in JSON \\u escape");
+    }
+    return v;
+  }
+
+  static void append_utf8(std::string& out, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FFu) {
+      out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+      out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    } else {
+      out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+      out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+    }
+  }
+
+  std::string parse_string() {
+    expect('"');
+    std::string out;
+    for (;;) {
+      const char ch = peek();
+      ++pos_;
+      if (ch == '"') return out;
+      if (static_cast<unsigned char>(ch) < 0x20u)
+        fail("unescaped control character in JSON string");
+      if (ch != '\\') {
+        out.push_back(ch);
+        continue;
+      }
+      const char esc = peek();
+      ++pos_;
+      switch (esc) {
+        case '"':
+        case '\\':
+        case '/':
+          out.push_back(esc);
+          break;
+        case 'b':
+          out.push_back('\b');
+          break;
+        case 'f':
+          out.push_back('\f');
+          break;
+        case 'n':
+          out.push_back('\n');
+          break;
+        case 'r':
+          out.push_back('\r');
+          break;
+        case 't':
+          out.push_back('\t');
+          break;
+        case 'u': {
+          uint32_t cp = parse_hex4();
+          if (cp >= 0xD800u && cp <= 0xDBFFu) {
+            if (pos_ + 2 > s_.size() || s_[pos_] != '\\' || s_[pos_ + 1] != 'u')
+              fail("unpaired high surrogate in JSON");
+            pos_ += 2;
+            const uint32_t lo = parse_hex4();
+            if (lo < 0xDC00u || lo > 0xDFFFu)
+              fail("invalid low surrogate in JSON");
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+          } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            fail("unpaired low surrogate in JSON");
+          }
+          append_utf8(out, cp);
+          break;
+        }
+        default:
+          fail("invalid escape sequence in JSON string");
+      }
+    }
+  }
+
+  std::vector<std::string> parse_string_array() {
+    expect('[');
+    skip_ws();
+    std::vector<std::string> out;
+    if (peek() != ']') {
+      for (;;) {
+        out.push_back(parse_string());
+        skip_ws();
+        if (peek() == ']') break;
+        expect(',');
+        skip_ws();
+      }
+    }
+    expect(']');
+    return out;
+  }
+
+  void skip_number() {
+    if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
+    auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    if (pos_ >= s_.size() || !is_digit(s_[pos_])) fail("invalid JSON number");
+    if (s_[pos_] == '0') {
+      ++pos_;
+    } else {
+      while (pos_ < s_.size() && is_digit(s_[pos_])) ++pos_;
+    }
+    if (pos_ < s_.size() && s_[pos_] == '.') {
+      ++pos_;
+      if (pos_ >= s_.size() || !is_digit(s_[pos_]))
+        fail("invalid JSON number fraction");
+      while (pos_ < s_.size() && is_digit(s_[pos_])) ++pos_;
+    }
+    if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+      if (pos_ >= s_.size() || !is_digit(s_[pos_]))
+        fail("invalid JSON number exponent");
+      while (pos_ < s_.size() && is_digit(s_[pos_])) ++pos_;
+    }
+  }
+
+  void skip_value(int depth) {
+    if (depth > kMaxDepth) fail("JSON nesting depth exceeds maximum");
+    const char ch = peek();
+    if (ch == '"') {
+      (void)parse_string();
+    } else if (ch == '{') {
+      ++pos_;
+      skip_ws();
+      if (peek() != '}') {
+        for (;;) {
+          (void)parse_string();
+          skip_ws();
+          expect(':');
+          skip_ws();
+          skip_value(depth + 1);
+          skip_ws();
+          if (peek() == '}') break;
+          expect(',');
+          skip_ws();
+        }
+      }
+      expect('}');
+    } else if (ch == '[') {
+      ++pos_;
+      skip_ws();
+      if (peek() != ']') {
+        for (;;) {
+          skip_value(depth + 1);
+          skip_ws();
+          if (peek() == ']') break;
+          expect(',');
+          skip_ws();
+        }
+      }
+      expect(']');
+    } else if (ch == 't') {
+      expect_literal("true");
+    } else if (ch == 'f') {
+      expect_literal("false");
+    } else if (ch == 'n') {
+      expect_literal("null");
+    } else {
+      skip_number();
+    }
+  }
+
+  std::string_view s_;
+  size_t pos_ = 0;
+};
+
 // A path for the compiler's --messages-json file, removed when this goes out
 // of scope.
 class MessagesFile {
@@ -358,9 +614,10 @@ class MessagesFile {
                                string());
     std::stringstream text;
     text << in.rdbuf();
-    const stanli::json::Value messages = stanli::json::Value::parse(text.str());
-    for (const auto& warning : messages.at("warnings"))
-      result.warnings.push_back(warning.get<std::string>());
+    std::vector<std::string> warnings = WarningsJsonReader(text.str()).parse();
+    result.warnings.insert(result.warnings.end(),
+                           std::make_move_iterator(warnings.begin()),
+                           std::make_move_iterator(warnings.end()));
   }
 
  private:

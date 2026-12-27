@@ -41,19 +41,26 @@ STANLI_DLM_MAT_NOINLINE void rank1_mat_add(double* dst, int64_t m, int64_t n,
   }
 }
 
-[[noreturn]] void throw_inverse_spd_not_pd_1x1(double q) {
-  if (q < 0.0) {
-    stanli::checks::throw_domain_error("invese_spd",
-                                       "matrix not positive definite", "", "");
-  }
+[[noreturn]] STANLI_DLM_MAT_NOINLINE void throw_dlm_err(const char* fn,
+                                                        const char* msg) {
+  stanli::checks::throw_domain_error(fn, msg, "", "");
+  throw std::logic_error("throw_domain_error returned");
+}
+
+[[noreturn]] STANLI_DLM_MAT_NOINLINE void throw_logdet_neg_def() {
+  stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
+                                     0.0, "matrix is negative definite");
+  throw std::logic_error("throw_domain_error returned");
+}
+
+[[noreturn]] STANLI_DLM_MAT_NOINLINE void throw_inverse_spd_not_pd_1x1(
+    double q) {
+  if (q < 0.0) throw_dlm_err("invese_spd", "matrix not positive definite");
   const Eigen::Matrix<double, 1, 1> diag =
       Eigen::Matrix<double, 1, 1>::Constant(q);
   stanli::checks::check_positive("inverse_spd", "matrix not positive definite",
                                  diag);
-  stanli::checks::throw_domain_error("invese_spd",
-                                     "matrix not positive definite", "", "");
-  // Stan Math does not declare throw_domain_error [[noreturn]].
-  throw std::logic_error("throw_domain_error returned");
+  throw_dlm_err("invese_spd", "matrix not positive definite");
 }
 
 // ============================================================================
@@ -76,11 +83,7 @@ double forward_mat_1x1(int64_t T, bool include_const, bool need_stash,
     const double f = F * a;
     const double Q = (F * R) * F + V;
     if (!(Q > 0.0)) throw_inverse_spd_not_pd_1x1(Q);
-    if (Q <= 1e-16) {
-      stanli::checks::throw_domain_error("log_determinant_spd",
-                                         "matrix argument", 0.0,
-                                         "matrix is negative definite");
-    }
+    if (Q <= 1e-16) throw_logdet_neg_def();
     const double Q_inv = 1.0 / Q;
     const double e = y[t] - f;
     const double A = (R * F) * Q_inv;
@@ -259,25 +262,17 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
     if constexpr (R == 1) {
       const double q = Q(0, 0);
       if (!(q > 0.0)) throw_inverse_spd_not_pd_1x1(q);
-      if (q <= 1e-16) {
-        stanli::checks::throw_domain_error("log_determinant_spd",
-                                           "matrix argument", 0.0,
-                                           "matrix is negative definite");
-      }
+      if (q <= 1e-16) throw_logdet_neg_def();
       Q_inv(0, 0) = 1.0 / q;
       log_det = std::log(q);
     } else {
       Q_sym = Q;
       symmetrize_inplace(Q_sym);
       ldlt.compute(Q_sym);
-      if (ldlt.info() != Eigen::Success) {
-        stanli::checks::throw_domain_error("invese_spd", "LDLT factor failed",
-                                           "", "");
-      }
-      if (!ldlt.isPositive()) {
-        stanli::checks::throw_domain_error(
-            "invese_spd", "matrix not positive definite", "", "");
-      }
+      if (ldlt.info() != Eigen::Success)
+        throw_dlm_err("invese_spd", "LDLT factor failed");
+      if (!ldlt.isPositive())
+        throw_dlm_err("invese_spd", "matrix not positive definite");
       const auto diag = ldlt.vectorD();
       for (Eigen::Index k = 0; k < r; ++k) {
         const double dk = diag[k];
@@ -285,11 +280,7 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
           stanli::checks::check_positive("inverse_spd",
                                          "matrix not positive definite", diag);
         }
-        if (dk <= 1e-16) {
-          stanli::checks::throw_domain_error("log_determinant_spd",
-                                             "matrix argument", 0.0,
-                                             "matrix is negative definite");
-        }
+        if (dk <= 1e-16) throw_logdet_neg_def();
         log_det += std::log(dk);
       }
       Q_inv.setIdentity(r, r);
@@ -452,23 +443,7 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
       }
       accum_mat_inplace(bar_V.data(), bar_Q.data(), rr);
       sym_add_t_mat(bar_Q_2sym.data(), bar_Q.data(), r, 1.0);
-    } else {
-      S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
-      bar_P.noalias() = bar_m * u_t.transpose();
-      tmp_nr.noalias() = S_C * A_t;
-      bar_P.noalias() -= 2.0 * tmp_nr;
 
-      tmp_rn.noalias() = A_t.transpose() * bar_C;
-      M.noalias() = tmp_rn * A_t;
-      bar_Q.noalias() = h * Q_inv;
-      bar_Q.noalias() -= h * (u_t * u_t.transpose());
-      bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
-      bar_Q.noalias() += M.transpose();
-      bar_V.noalias() += bar_Q;
-
-      bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
-    }
-    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
       eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false,
                        bar_Q_2sym.data(), r, false, 1.0, 0.0);
       accum_mat_inplace(tmp_nr.data(), bar_P.data(), n * r);
@@ -498,7 +473,23 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
                        n, false, 1.0, 0.0);
       eigen_dgemm_into(bar_C.data(), n, n, n, tmp_nn.data(), n, false, G.data(),
                        n, false, 1.0, 0.0);
+      bar_m.noalias() = G.transpose() * bar_a;
     } else {
+      S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
+      bar_P.noalias() = bar_m * u_t.transpose();
+      tmp_nr.noalias() = S_C * A_t;
+      bar_P.noalias() -= 2.0 * tmp_nr;
+
+      tmp_rn.noalias() = A_t.transpose() * bar_C;
+      M.noalias() = tmp_rn * A_t;
+      bar_Q.noalias() = h * Q_inv;
+      bar_Q.noalias() -= h * (u_t * u_t.transpose());
+      bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
+      bar_Q.noalias() += M.transpose();
+      bar_V.noalias() += bar_Q;
+
+      bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
+
       tmp_nr.noalias() = F * bar_Q_2sym;
       tmp_nr.noalias() += bar_P;
       bar_F.noalias() += R_t * tmp_nr;
@@ -519,8 +510,8 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
 
       tmp_nn.noalias() = G.transpose() * bar_R;
       bar_C.noalias() = tmp_nn * G;
+      bar_m.noalias() = G.transpose() * bar_a;
     }
-    bar_m.noalias() = G.transpose() * bar_a;
   }
 
   double* p = packed_adj_ptr;
