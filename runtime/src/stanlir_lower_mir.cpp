@@ -1158,22 +1158,26 @@ ValueId bounded_mat_2d_loop(Builder& b, ValueId init, ValueId rt_r,
       [&] { return init; });
 }
 
-bool validate_csr_pattern(const std::string& name, int64_t rows, int64_t cols,
-                          int64_t nnz, const Val& v, const Val& u,
+bool validate_csr_pattern(const std::string& name, bool matvec, int64_t rows,
+                          int64_t cols, int64_t nnz, const Val& v, const Val& u,
                           MessageError* err_out, std::string* msg_out) {
-  if ((int64_t)v.kv.size() != nnz) {
+  const auto check_v = [&] {
+    if ((int64_t)v.kv.size() == nnz) return true;
     *err_out = MessageError::InvalidArgument;
     *msg_out = name + ": w (" + std::to_string(nnz) + ") and v (" +
                std::to_string(v.kv.size()) + ") must match in size";
     return false;
-  }
-  if ((int64_t)u.kv.size() != rows + 1) {
+  };
+  const auto check_u = [&] {
+    if ((int64_t)u.kv.size() == rows + 1) return true;
     *err_out = MessageError::InvalidArgument;
     *msg_out = name + ": m (" + std::to_string(rows) + ") and u (" +
                std::to_string((int64_t)u.kv.size() - 1) +
                ") must match in size";
     return false;
-  }
+  };
+  if (matvec ? (!check_v() || !check_u()) : (!check_u() || !check_v()))
+    return false;
   if ((int64_t)u.kv.back() - 1 != nnz) {
     *err_out = MessageError::InvalidArgument;
     *msg_out = name + ": u/z (" + std::to_string((int64_t)u.kv.back() - 1) +
@@ -13184,7 +13188,7 @@ std::optional<Val> Lowerer::matrix_function(const mir::Expr& e) {
     const int64_t nnz = w.len;
     MessageError csr_err;
     std::string csr_msg;
-    if (!validate_csr_pattern(e.name, rows, cols, nnz, v, u, &csr_err,
+    if (!validate_csr_pattern(e.name, matvec, rows, cols, nnz, v, u, &csr_err,
                               &csr_msg))
       return defer_zero(csr_err, csr_msg);
     if (nnz > 0 && !matvec && nnz > std::numeric_limits<int32_t>::max() - 1)

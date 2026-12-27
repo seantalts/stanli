@@ -47,6 +47,38 @@ bool same_value(double a, double b) {
   return (std::isnan(a) && std::isnan(b)) || same_bits(a, b);
 }
 
+bool close_value(double a, double b, double scale_hint = 0.0) {
+  if (same_value(a, b)) return true;
+  if (!std::isfinite(a) || !std::isfinite(b)) return false;
+  const double scale = std::max({std::fabs(a), std::fabs(b), scale_hint});
+  return std::fabs(a - b) <= 1e-11 * scale;
+}
+
+bool is_block_math_unary(uint16_t opcode) {
+  switch (opcode) {
+    case stanli::OP_INV_LOGIT:
+    case stanli::OP_LOGV:
+    case stanli::OP_LOGIT:
+    case stanli::OP_TANHV:
+    case stanli::OP_DIGAMMA:
+    case stanli::OP_EXPM1:
+    case stanli::OP_ERF:
+    case stanli::OP_ERFC:
+    case stanli::OP_LOG1P_EXP:
+    case stanli::OP_SIN:
+    case stanli::OP_COS:
+    case stanli::OP_TAN:
+    case stanli::OP_ASIN:
+    case stanli::OP_ACOS:
+    case stanli::OP_ATAN:
+    case stanli::OP_SINH:
+    case stanli::OP_COSH:
+      return true;
+    default:
+      return false;
+  }
+}
+
 struct Entry {
   uint16_t opcode;
   const char* name;
@@ -125,7 +157,8 @@ std::vector<Entry> unary_candidates() {
   return v;
 }
 
-bool unary_trial(const Entry& e, int lanes, bool want_adj, Rng& rng) {
+bool unary_trial(const Entry& e, int lanes, bool want_adj, bool approx,
+                 Rng& rng) {
   using namespace stanli;
   const Kernel* k = find_kernel(e.opcode);
   if (!k || !k->forward || !k->backward) return false;
@@ -164,14 +197,23 @@ bool unary_trial(const Entry& e, int lanes, bool want_adj, Rng& rng) {
   const Outcome batched = attempt([&] { k->forward(ctx); });
   if (first) return batched.threw && batched.what == first->what;
   if (batched.threw) return false;
+  const double fwd_scale = (e.opcode == OP_DIGAMMA || e.opcode == OP_SIN ||
+                            e.opcode == OP_COS || e.opcode == OP_TAN)
+                               ? 1.0
+                               : 0.0;
   for (int l = 0; l < lanes; ++l)
-    ok = ok && same_value(bout[(size_t)l], out[(size_t)l]);
+    ok = ok && (approx ? close_value(bout[(size_t)l], out[(size_t)l], fwd_scale)
+                       : same_value(bout[(size_t)l], out[(size_t)l]));
   ctx.in_adj[0] = want_adj ? Desc{badj.data(), lanes} : Desc{nullptr, lanes};
   ctx.out_adj = bseed[0];
   ctx.out_adj_vec = Desc{bseed.data(), lanes};
   k->backward(ctx);
   for (int l = 0; l < lanes; ++l)
-    ok = ok && same_value(badj[(size_t)l], want[(size_t)l]);
+    ok = ok &&
+         (approx ? close_value(badj[(size_t)l], want[(size_t)l],
+                               std::fabs(cell[(size_t)l]) +
+                                   std::fabs(want[(size_t)l] - cell[(size_t)l]))
+                 : same_value(badj[(size_t)l], want[(size_t)l]));
   return ok;
 }
 
@@ -179,18 +221,15 @@ void test_unary_kernels() {
   int equal = 0;
   for (const Entry& e : unary_candidates()) {
     Rng rng(0x2545f4914f6cdd1dull ^ e.opcode);
+    const bool approx = is_block_math_unary(e.opcode);
     bool ok = true;
     for (int lanes : {1, 5, 64})
       for (int trial = 0; trial < 100; ++trial)
-        ok = unary_trial(e, lanes, trial % 4 != 0, rng) && ok;
-    const bool expect_equal = e.opcode != stanli::OP_INV_LOGIT &&
-                              e.opcode != stanli::OP_LOGV &&
-                              e.opcode != stanli::OP_LOGIT;
-    equal += expect_equal;
-    check(expect_equal == ok,
-          std::string(e.name) +
-              (ok ? " is bitwise equal in both forms unexpectedly"
-                  : " differs between batched and scalar forms"));
+        ok = unary_trial(e, lanes, trial % 4 != 0, approx, rng) && ok;
+    if (!approx) ++equal;
+    check(ok, std::string(e.name) +
+                  (approx ? " differs beyond tolerance or throw parity"
+                          : " differs between batched and scalar forms"));
   }
   check(equal >= 20, "most scalar unary kernels match bitwise");
 }

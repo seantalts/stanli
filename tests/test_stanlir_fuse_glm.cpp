@@ -2723,6 +2723,97 @@ void check_negbin_subnormal_tail() {
   }
 }
 
+void check_negbin_large_y_exact() {
+  const Kernel* k = find_kernel(OP_FUSED_GLM_GATHER);
+  expect_true("negbin large-y kernel present", k != nullptr);
+  const int64_t N = 4, K = 1;
+  const int32_t y_rep[4] = {10000000, 10000000, 12000000, 12000000};
+  const int32_t y_uniq[4] = {10000000, 10000001, 10000002, 10000003};
+  const auto run_case = [&](const int32_t* y_arr, bool expect_distinct,
+                            double th, const std::string& tag) {
+    std::vector<int32_t> idata(y_arr, y_arr + N);
+    idata.push_back((int32_t)N);
+    idata.push_back((int32_t)K);
+    idata.push_back(0);
+    const int32_t n_glm_idata = static_cast<int32_t>(N + 3);
+    const int32_t glm_variant = DensityMode{0x07u, false, false}.byte();
+    idata.push_back(static_cast<int32_t>(GlmFamily::NegBinomial2Log));
+    idata.push_back(0);
+    idata.push_back(kFusedGlmOutcomesValid);
+    idata.push_back(n_glm_idata);
+    idata.push_back(glm_variant);
+    for (int r = 0; r < kFusedGlmRoles; ++r) {
+      if (r == kRoleAux) {
+        idata.push_back(3);
+        idata.push_back(0);
+        idata.push_back(1);
+      } else {
+        idata.push_back(-1);
+        idata.push_back(0);
+        idata.push_back(0);
+      }
+    }
+    FusedGlmOutcomeData od =
+        fused_glm_outcome_data(GlmFamily::NegBinomial2Log, y_arr, N);
+    expect_true(tag + " distinct expectation",
+                (!od.distinct.empty()) == expect_distinct);
+    expect_true(tag + " max_y > 1000", od.max_y > 1000);
+    const double phi_val = 0.5;
+    std::vector<double> X = {1.0, -0.5, 0.75, -1.25};
+    std::vector<double> beta = {0.0};
+    std::vector<double> base = {th};
+    std::vector<double> phi = {phi_val};
+    const KernelShape shape{
+        OP_FUSED_GLM_GATHER,   0,  0, 4, {N, K, 1, 1}, 0, idata.data(),
+        (int64_t)idata.size(), &od};
+    std::vector<double> scratch((size_t)k->scratch_size(shape), 0.0);
+    double out_val = 0.0, adj_x[4] = {}, adj_b[1] = {}, adj_base[1] = {};
+    KernelCtx ctx{};
+    ctx.scratch = scratch.data();
+    ctx.idata = idata.data();
+    ctx.n_idata = (int64_t)idata.size();
+    ctx.udata = &od;
+    ctx.n_in = 4;
+    ctx.in[0] = {X.data(), N};
+    ctx.in[1] = {beta.data(), K};
+    ctx.in[2] = {base.data(), 1};
+    ctx.in[3] = {phi.data(), 1};
+    ctx.in_adj[0] = {adj_x, N};
+    ctx.in_adj[1] = {adj_b, K};
+    ctx.in_adj[2] = {adj_base, 1};
+    ctx.out = {&out_val, 1};
+    ctx.out_adj = 1.0;
+    k->forward(ctx);
+    k->backward(ctx);
+    expect_true(tag + " finite grads",
+                std::isfinite(adj_b[0]) && std::isfinite(adj_base[0]));
+    const double e = std::exp(th);
+    const double ep = e + phi_val;
+    const double lph = std::log(phi_val);
+    const double u = std::exp(-std::fabs(th - lph));
+    const double pmu = (th < lph ? u : 1.0) * (1.0 / (1.0 + u));
+    double want_b = 0.0, want_base = 0.0, pmu_b = 0.0;
+    for (int i = 0; i < N; ++i) {
+      const double yd = (double)y_arr[i];
+      const double yp = yd + phi_val;
+      const double eyp = e * yp;
+      const double di = (std::isfinite(eyp) && std::isfinite(ep))
+                            ? (yd - eyp / ep)
+                            : (yd - yp * (e / ep));
+      want_b += X[i] * di;
+      want_base += di;
+      pmu_b += X[i] * (yd - yp * pmu);
+    }
+    expect_true(tag + " exact beta grad", adj_b[0] == want_b);
+    expect_true(tag + " exact base grad", adj_base[0] == want_base);
+    if (th < 100.0)
+      expect_true(tag + " exact differs from pmu", want_b != pmu_b);
+  };
+  run_case(y_rep, true, 16.1234567, "negbin large-y repeated");
+  run_case(y_rep, true, 700.0, "negbin large-y repeated th=700 overflow");
+  run_case(y_uniq, false, 16.1234567, "negbin large-y unique");
+}
+
 }  // namespace
 
 int main() {
@@ -2737,6 +2828,7 @@ int main() {
   check_bernoulli_fused_tightening();
   check_bernoulli_bounded_scatter();
   check_negbin_subnormal_tail();
+  check_negbin_large_y_exact();
   check_team_bits();
   check_concurrent_lgamma_factorial();
   check_env();

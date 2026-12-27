@@ -319,9 +319,9 @@ class CiPolicyTest(unittest.TestCase):
         for i in range(2):
             inv[f"signature_refs_smoke_{i}"] = (["signature_refs", "signature_refs_smoke"],
                                                 smoke_rest[i::2])
-        for i in range(8):
+        for i in range(16):
             inv[f"signature_refs_batch_{i}"] = (["signature_refs", "signature_refs_full_only"],
-                                                full_rest[i::8])
+                                                full_rest[i::16])
         return inv
 
     def run_windows_tests(self, event, fail="", labels=None, extra_models=None):

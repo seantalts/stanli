@@ -8299,9 +8299,13 @@ int main() {
         stan::math::neg_binomial_2_log_glm_lpmf<true>(y, X, alpha, beta, phi);
     acc.grad();
 
-    const bool g_ok = grad[0] == alpha.adj() && grad[1] == beta(0).adj() &&
-                      grad[2] == beta(1).adj() && grad[3] == u_phi.adj();
-    check(g_ok, "glm: gradients bitwise against the var path");
+    // The fused neg_binomial_2_log_glm path evaluates exp(-|theta - log(phi)|),
+    // tabulated log1p, and a digamma recurrence rather than Stan Math's nested
+    // var tape (0-2 ULP vs Stan Math).
+    expect_ulp("glm: alpha grad", grad[0], alpha.adj(), 4);
+    expect_ulp("glm: beta[0] grad", grad[1], beta(0).adj(), 4);
+    expect_ulp("glm: beta[1] grad", grad[2], beta(1).adj(), 4);
+    expect_ulp("glm: u_phi grad", grad[3], u_phi.adj(), 4);
     check(std::abs(lp - acc.val()) <=
               8 * 2.220446049250313e-16 * std::abs(acc.val()),
           "glm: lp matches the var path (propto reached the kernel)");

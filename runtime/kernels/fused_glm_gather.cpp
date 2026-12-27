@@ -1282,7 +1282,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
   double S = 0.0, dsum_v = 0.0;
   // Family constants.
   double inv_sigma = 0.0, log_phi = 0.0, inv_phi = 0.0, lg_phi = 0.0;
-  bool inc_phi = false, inc_xab = false;
+  bool inc_phi = false, inc_xab = false, exact_big_y = false;
   if (s.family == GlmFamily::NormalId && !s.aux_vec) inv_sigma = 1.0 / s.aux[0];
   // neg_binomial_2_log_glm adds three sums of its own besides sum(d):
   // sum((y + phi) * lse) in redux order (two plain arrays), and sum(y *
@@ -1303,6 +1303,7 @@ void fused_glm_fwd(KernelCtx& ctx) {
     inc_phi = !propto || s.active(s.bits.aux);
     inc_xab = !propto || s.active(s.bits.x) || s.active(s.bits.alpha) ||
               s.active(s.bits.beta);
+    exact_big_y = record && s.outcome && s.outcome->max_y > 1000;
     if (!s.aux_vec) {
       const double phi = s.aux[0];
       if (inc_phi) lg_phi = stan::math::lgamma(phi);
@@ -1375,7 +1376,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
     // on every row.
     const bool record_in = record, propto_in = propto, beta_sums_in = beta_sums,
                aux_partial_in = aux_partial, inc_phi_in = inc_phi,
-               inc_xab_in = inc_xab, keep_d_in = keep_d;
+               inc_xab_in = inc_xab, exact_big_y_in = exact_big_y,
+               keep_d_in = keep_d;
     const double inv_sigma_in = inv_sigma, log_phi_in = log_phi,
                  inv_phi_in = inv_phi, dg_phi_in = dg_phi;
     const int32_t* rank_in = rank;
@@ -1383,7 +1385,8 @@ void fused_glm_fwd(KernelCtx& ctx) {
     const BlockSumsFn sums_fn_in = sums_fn;
     const bool record = record_in, propto = propto_in, beta_sums = beta_sums_in,
                aux_partial = aux_partial_in, inc_phi = inc_phi_in,
-               inc_xab = inc_xab_in, keep_d = keep_d_in;
+               inc_xab = inc_xab_in, exact_big_y = exact_big_y_in,
+               keep_d = keep_d_in;
     const double inv_sigma = inv_sigma_in, log_phi = log_phi_in,
                  inv_phi = inv_phi_in, dg_phi = dg_phi_in;
     const int32_t* rank = rank_in;
@@ -1772,7 +1775,16 @@ void fused_glm_fwd(KernelCtx& ctx) {
                              : stan::math::lgamma(yp));
             }
             if (!record) continue;
-            d[i] = yd - yp * pmu[i];
+            if (exact_big_y) [[unlikely]] {
+              const double e = std::exp(th);
+              const double eyp = e * yp;
+              const double ep = e + phi;
+              d[i] = (std::isfinite(eyp) && std::isfinite(ep))
+                         ? (yd - eyp / ep)
+                         : (yd - yp * pmu[i]);
+            } else {
+              d[i] = yd - yp * pmu[i];
+            }
             if (aux_partial) {
               const double dg_yp =
                   rank ? dg_memo[(size_t)rank[b + i]] : stan::math::digamma(yp);
