@@ -386,7 +386,7 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
   } else if constexpr (op == BinaryOp::LogSumExp) {
     return stan::math::log_sum_exp(a, b);
   } else if constexpr (op == BinaryOp::LogDiffExp) {
-    return stan::math::log_diff_exp(a, b);
+    return stanli::log_diff_exp_value(a, b);
   } else if constexpr (op == BinaryOp::MultiplyLog) {
     // multiply_log(a, b) is a * log(b) (0 when both are 0). With a = +-0
     // and 0 < b < inf, log(b) is finite, so the product is a signed zero:

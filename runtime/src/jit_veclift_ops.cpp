@@ -11,6 +11,7 @@
 #include "jit_veclift_pullbacks.hpp"
 #include "stanlir_vm_vec.hpp"
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
 #include <stanli/dense_blas.hpp>
@@ -18,7 +19,6 @@
 #include <stanli/kernel_call.hpp>
 #include <stanli/stanlir_semantics.hpp>
 
-#include <stan/math/prim/fun/constants.hpp>
 #include <veclift/blas.hpp>
 #include <veclift/math.hpp>
 
@@ -52,7 +52,62 @@ double cold_std_log(double x) noexcept { return std::log(x); }
 double cold_std_expm1(double x) noexcept { return std::expm1(x); }
 double cold_std_pow(double x, double y) noexcept { return std::pow(x, y); }
 double cold_log_diff_exp(double a, double b) noexcept {
-  return binary_value_of<BinaryOp::LogDiffExp>(a, b);
+  return log_diff_exp_value(a, b);
+}
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn>
+struct MjLogDiffExpOps {
+  mj::Builder& b;
+  BlockFn mk_block;
+  ColdBlockFn mk_cold_block;
+  CfFn mk_cf;
+  Value add(Value a, Value c) const { return b.add(a, c); }
+  Value sub(Value a, Value c) const { return b.sub(a, c); }
+  Value neg(Value a) const { return b.neg(a); }
+  Value div(Value a, Value c) const { return b.div(a, c); }
+  Value pure_u(const void* fn, Value a) const {
+    return b.call(fn, kSigUnary, {a}, /*nomem=*/true);
+  }
+  Value exp(Value a) const { return pure_u((const void*)&cold_std_exp, a); }
+  Value expm1(Value a) const { return pure_u((const void*)&cold_std_expm1, a); }
+  Value log(Value a) const { return pure_u((const void*)&cold_std_log, a); }
+  Value log1p(Value a) const { return pure_u((const void*)&cold_std_log1p, a); }
+  template <typename HotFn, typename ColdFn>
+  Value branch_hot(Value a, Value c, HotFn&& hot_fn, ColdFn&& cold_fn) const {
+    const Value hot =
+        b.band(b.cmp(Cond::Gt, a, c), b.band(b.cmp(Cond::Lt, a, mk_cf(kInf)),
+                                             b.cmp(Cond::Gt, c, mk_cf(-kInf))));
+    const mj::Block hot_b = mk_block({}), cold_b = mk_cold_block(),
+                    done = mk_block({Type::F64});
+    b.br_cond(hot, hot_b, {}, cold_b, {});
+    b.set_block(cold_b);
+    b.br(done, {cold_fn()});
+    b.set_block(hot_b);
+    b.br(done, {hot_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+  template <typename HiFn, typename LoFn>
+  Value branch_gt_log_half(Value a, HiFn&& hi_fn, LoFn&& lo_fn) const {
+    const mj::Block hi_b = mk_block({}), lo_b = mk_block({}),
+                    done = mk_block({Type::F64});
+    b.br_cond(b.cmp(Cond::Gt, a, mk_cf(stan::math::LOG_HALF)), hi_b, {}, lo_b,
+              {});
+    b.set_block(hi_b);
+    b.br(done, {hi_fn()});
+    b.set_block(lo_b);
+    b.br(done, {lo_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+};
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn>
+MjLogDiffExpOps<BlockFn, ColdBlockFn, CfFn> make_mj_lde_ops(mj::Builder& b,
+                                                            BlockFn mk_block,
+                                                            ColdBlockFn mk_cold,
+                                                            CfFn mk_cf) {
+  return {b, mk_block, mk_cold, mk_cf};
 }
 }  // namespace
 
@@ -691,30 +746,14 @@ bool Emitter::lower_binary(const Op& op) {
     case BinaryOp::LogDiffExp: {
       if (n != 1) return false;
       const Value x = el(in(op, 0), 0), y = el(in(op, 1), 0);
-      const Value hot = b().band(b().cmp(Cond::Gt, x, y),
-                                 b().band(b().cmp(Cond::Lt, x, cf(kInf)),
-                                          b().cmp(Cond::Gt, y, cf(-kInf))));
-      const mj::Block hot_b = block(), cold_b = block({}, true),
-                      done = block({Type::F64});
-      b().br_cond(hot, hot_b, {}, cold_b, {});
-      b().set_block(cold_b);
-      b().br(done,
-             {call_pure((const void*)&cold_log_diff_exp, kSigBinary, {x, y})});
-      b().set_block(hot_b);
-      const Value a = b().sub(y, x);
-      const mj::Block hi_b = block(), lo_b = block();
-      b().br_cond(b().cmp(Cond::Gt, a, cf(stan::math::LOG_HALF)), hi_b, {},
-                  lo_b, {});
-      b().set_block(hi_b);
-      const Value e1 = call_pure((const void*)&cold_std_expm1, kSigUnary, {a});
-      b().br(done, {b().add(x, call_pure((const void*)&cold_std_log, kSigUnary,
-                                         {b().neg(e1)}))});
-      b().set_block(lo_b);
-      const Value e2 = call_pure((const void*)&cold_std_exp, kSigUnary, {a});
-      b().br(done, {b().add(x, call_pure((const void*)&cold_std_log1p,
-                                         kSigUnary, {b().neg(e2)}))});
-      b().set_block(done);
-      put(out(op), 0, b().param(done, 0));
+      const auto ops = make_mj_lde_ops(
+          b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+          [this] { return block({}, true); },
+          [this](double c) { return cf(c); });
+      put(out(op), 0, log_diff_exp_value_ops(ops, x, y, [&] {
+            return call_pure((const void*)&cold_log_diff_exp, kSigBinary,
+                             {x, y});
+          }));
       return true;
     }
     case BinaryOp::Lbeta: {
@@ -1377,6 +1416,10 @@ bool Emitter::lower_adj_accum(const Op& op) {
       }
       if (bop == BinaryOp::LogDiffExp && !(ca >= 0 && ca == cb)) {
         const Value t = get(s), ra = get(va), rb = get(vb);
+        const auto ops = make_mj_lde_ops(
+            b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+            [this] { return block({}, true); },
+            [this](double c) { return cf(c); });
         const auto into = [&](int64_t c, Value x) {
           // Match vm_adj_bin_gen's ow path (ra = 0.0; ra += -0.0 - x)
           // bit-for-bit including signed zero when t == +-0.0.
@@ -1385,16 +1428,9 @@ bool Emitter::lower_adj_accum(const Op& op) {
           else
             acc_adj(c, x, false, true);
         };
-        if (ca >= 0) {
-          const Value e = call_pure((const void*)&cold_std_expm1, kSigUnary,
-                                    {b().sub(rb, ra)});
-          into(ca, b().div(t, e));
-        }
-        if (cb >= 0) {
-          const Value e = call_pure((const void*)&cold_std_expm1, kSigUnary,
-                                    {b().sub(ra, rb)});
-          into(cb, b().div(t, e));
-        }
+        log_diff_exp_rule_ops(
+            ops, t, ra, rb, ca >= 0, cb >= 0, [&](Value x) { into(ca, x); },
+            [&](Value x) { into(cb, x); });
         return true;
       }
       if (bop == BinaryOp::Lbeta && !(ca >= 0 && ca == cb)) {
