@@ -5806,8 +5806,9 @@ void test_nomem_call_opt() {
                                  &g_targets, {}, {0, 1, 2, 3});
     if (bad) ++g_fail;
   };
-  // 1. DCE removes dead nomem call; GVN merges duplicate nomem calls and
-  // keeps calls with different function pointers distinct.
+  // 1. GVN merges dominated duplicate nomem calls and keeps calls with
+  // different function pointers distinct; DCE keeps dead nomem calls because
+  // kCallNoMem does not forbid throwing.
   const auto dce_gvn = [&](Builder& b, bool ms) {
     const void* add1 = ms ? add1_ms : (const void*)&test_pure_add1;
     const void* mul2 = ms ? mul2_ms : (const void*)&test_pure_mul2;
@@ -5819,12 +5820,26 @@ void test_nomem_call_opt() {
     st(b, b.add(b.add(a, a2), m), 0);
     b.ret();
   };
-  check_nomem("nomem opt: dce + gvn", dce_gvn);
+  check_nomem("nomem opt: gvn merges, dce preserves", dce_gvn);
   expect(count_op(optimized(dce_gvn), Op::Call, {0}) == 2,
-         "nomem opt: expected 2 calls after DCE+GVN");
+         "nomem opt: expected 2 calls after GVN (unused call shares add1)");
 
-  // 2. LICM hoists unconditional loop-invariant nomem call but keeps guarded
-  // nomem calls inside the loop.
+  // Dead distinct nomem call must NOT be eliminated by DCE.
+  const auto dead_distinct = [&](Builder& b, bool ms) {
+    const void* add1 = ms ? add1_ms : (const void*)&test_pure_add1;
+    const void* mul2 = ms ? mul2_ms : (const void*)&test_pure_mul2;
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    (void)b.call(mul2, s1, {x}, /*nomem=*/true);
+    st(b, b.call(add1, s1, {x}, /*nomem=*/true), 0);
+    b.ret();
+  };
+  check_nomem("nomem opt: dead distinct call preserved", dead_distinct);
+  expect(count_op(optimized(dead_distinct), Op::Call, {0}) == 2,
+         "nomem opt: dead nomem call must not be removed by DCE");
+
+  // 2. LICM must keep loop-invariant nomem calls inside loops (both
+  // unconditional and guarded) so a zero-trip or early-exit loop never
+  // executes a call that could throw.
   uint32_t head = 0, body_b = 0, guarded_b = 0;
   const auto licm_call = [&](Builder& b, bool ms) {
     const void* add1 = ms ? add1_ms : (const void*)&test_pure_add1;
@@ -5855,13 +5870,72 @@ void test_nomem_call_opt() {
     st(b, acc, 0);
     b.ret();
   };
-  check_nomem("nomem opt: licm unconditional vs guarded", licm_call);
+  check_nomem("nomem opt: licm preserves loop calls", licm_call);
   {
     const Function fn = optimized(licm_call);
-    expect(count_op(fn, Op::Call, {head, body_b}) == 0,
-           "nomem opt: unconditional invariant call hoisted out of loop");
+    expect(count_op(fn, Op::Call, {head, body_b}) == 1,
+           "nomem opt: invariant call stays inside loop");
     expect(count_op(fn, Op::Call, {guarded_b}) == 1,
            "nomem opt: guarded invariant call stays inside branch");
+  }
+
+  // 3. Zero-trip loop with a throwing/argument-checking nomem call must NOT
+  // throw or call the helper when trip count is 0.
+  {
+    static int g_guard_hits = 0;
+    const auto build_zero_trip = [&](Builder& b, bool ms) {
+      const void* add1 = ms ? add1_ms : (const void*)&test_pure_add1;
+      const Value n = b.load(Type::I64, b.arg(0), 0, kInTag);
+      const Value c = b.load(Type::F64, b.arg(0), 8, kInTag);
+      const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                  done = b.block();
+      b.br(h, {b.ci64(0), b.cf64(0.0)});
+      b.set_block(h);
+      const Value i = b.param(h, 0), acc = b.param(h, 1);
+      b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+      b.set_block(body);
+      const Value v = b.call(add1, s1, {c}, /*nomem=*/true);
+      b.br(h, {b.add(i, b.ci64(1)), b.add(acc, v)});
+      b.set_block(done);
+      b.store(acc, b.arg(1), 0);
+      b.ret();
+    };
+    const Function fn = optimized(build_zero_trip);
+    InterpOptions guard_io = io;
+    guard_io.thunks.clear();
+    guard_io.thunks.push_back(
+        {(const void*)&test_pure_add1, [](const uint64_t* a) -> uint64_t {
+           double x;
+           std::memcpy(&x, &a[0], 8);
+           uint64_t bits = 0;
+           if (x < 0.0) {
+             ++g_guard_hits;
+             const double z = -999.0;
+             std::memcpy(&bits, &z, 8);
+             return bits;
+           }
+           const double y = x + 1.0;
+           std::memcpy(&bits, &y, 8);
+           return bits;
+         }});
+    struct In {
+      int64_t n;
+      double c;
+    } in{0, -1.0};
+    double out = 42.0;
+    uint64_t args[2] = {(uint64_t)(uintptr_t)&in, (uint64_t)(uintptr_t)&out};
+    uint64_t ret = 0;
+    std::string err;
+    g_guard_hits = 0;
+    expect(interp(fn, 2, args, &ret, &err, guard_io),
+           "nomem zero-trip interp: " + err);
+    expect(g_guard_hits == 0 && out == 0.0,
+           "nomem zero-trip loop must not execute guarded call");
+    in.n = 2;
+    expect(interp(fn, 2, args, &ret, &err, guard_io),
+           "nomem nonzero-trip interp: " + err);
+    expect(g_guard_hits == 2,
+           "nomem nonzero-trip loop executes guarded call each trip");
   }
 }
 
