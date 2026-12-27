@@ -456,44 +456,128 @@ enum class Fn7 {
   return hi + std::log1p(std::exp(d));
 }
 
+// Exact-bit lookup table for std::log(k), k in [1, 127].
+inline const double* wiener_log_int_table() noexcept {
+  static constexpr int kN = 128;
+  static const double* table = []() {
+    static double t[kN];
+    t[0] = -std::numeric_limits<double>::infinity();
+    for (int k = 1; k < kN; ++k) t[k] = std::log(static_cast<double>(k));
+    return t;
+  }();
+  return table;
+}
+
+// True when any term <= term_ub is guaranteed to return `hi` unchanged from
+// wiener_lse_exact(hi, term).
+[[gnu::always_inline]] inline bool wiener_can_skip(double hi,
+                                                   double term_ub) noexcept {
+  const double d = term_ub - hi;
+  return std::isfinite(hi) &&
+         ((d < -44.0 && std::fabs(hi) >= 1e-2) || (d < -746.0 && hi != 0.0));
+}
+
 // Mirrors immutable deps/math wiener5_lpdf.hpp's wiener5_log_sum_exp to skip
 // negligible exp+log1p terms via wiener_lse_exact while matching bit-for-bit.
-template <bool Density>
-[[gnu::noinline]] inline std::pair<double, int> wiener5_log_sum_exp_fast(
-    double y, double a, double w, double n_terms_small_t,
+[[gnu::noinline]] inline std::pair<double, int> wiener5_log_sum_exp_fast_impl(
+    bool density, double y, double a, double w, double n_terms_small_t,
     double n_terms_large_t) noexcept {
   const double y_asq = y / (a * a);
   const double one_m_w = 1.0 - w;
-  const bool small_t = Density ? (2.0 * n_terms_small_t <= n_terms_large_t)
+  const bool small_t = density ? (2.0 * n_terms_small_t <= n_terms_large_t)
                                : (2.0 * n_terms_small_t < n_terms_large_t);
   const double scaling = small_t ? 1.0 / (2.0 * y_asq) : y_asq * 0.5;
+  const double mult = density ? 1.0 : 3.0;
   double fplus = -std::numeric_limits<double>::infinity();
   double fminus = -std::numeric_limits<double>::infinity();
   if (small_t) {
-    constexpr double mult = Density ? 1.0 : 3.0;
-    for (double k = n_terms_small_t; k >= 1.0; k -= 1.0) {
-      const double wp = one_m_w + 2.0 * k;
-      const double wm = one_m_w - 2.0 * k;
-      fplus = wiener_lse_exact(fplus, mult * std::log(wp) - wp * wp * scaling);
-      fminus =
-          wiener_lse_exact(fminus, mult * std::log(-wm) - wm * wm * scaling);
+    constexpr int kMaxBuf = 64;
+    bool used_fast = false;
+    if (one_m_w > 0.0 && one_m_w < 1.0 && scaling > 0.0 &&
+        std::isfinite(scaling) && n_terms_small_t >= 1.0 &&
+        n_terms_small_t < 1e9 &&
+        n_terms_small_t == std::floor(n_terms_small_t)) {
+      // g(x) = mult * log(x) - x^2 * scaling strictly decreases for
+      // x > sqrt(mult / (2 * scaling)). Scan upward to prune tail terms that
+      // cannot change the running max by >= 0.5 ULP, then sum survivors in the
+      // original downward order so results stay bitwise identical.
+      const double x_peak = std::sqrt(mult / (2.0 * scaling));
+      const double t0 = mult * std::log(one_m_w) - one_m_w * one_m_w * scaling;
+      double p_hi = t0;
+      double m_hi = -std::numeric_limits<double>::infinity();
+      double tp_buf[kMaxBuf];
+      double tm_buf[kMaxBuf];
+      int np = 0, nm = 0;
+      bool p_done = false, m_done = false, overflow = false;
+      for (double k = 1.0; k <= n_terms_small_t && !(p_done && m_done);
+           k += 1.0) {
+        if (!p_done) {
+          const double wp = one_m_w + 2.0 * k;
+          const double tp = mult * std::log(wp) - wp * wp * scaling;
+          if (wp > x_peak && wiener_can_skip(p_hi, tp)) {
+            p_done = true;
+          } else if (np < kMaxBuf) {
+            tp_buf[np++] = tp;
+            if (tp > p_hi) p_hi = tp;
+          } else {
+            overflow = true;
+            break;
+          }
+        }
+        if (!m_done) {
+          const double neg_wm = 2.0 * k - one_m_w;
+          const double tm = mult * std::log(neg_wm) - neg_wm * neg_wm * scaling;
+          if (neg_wm > x_peak && wiener_can_skip(m_hi, tm)) {
+            m_done = true;
+          } else if (nm < kMaxBuf) {
+            tm_buf[nm++] = tm;
+            if (tm > m_hi) m_hi = tm;
+          } else {
+            overflow = true;
+            break;
+          }
+        }
+      }
+      if (!overflow) {
+        for (int i = np - 1; i >= 0; --i)
+          fplus = wiener_lse_exact(fplus, tp_buf[i]);
+        for (int i = nm - 1; i >= 0; --i)
+          fminus = wiener_lse_exact(fminus, tm_buf[i]);
+        fplus = wiener_lse_exact(fplus, t0);
+        used_fast = true;
+      }
     }
-    fplus = wiener_lse_exact(
-        fplus, mult * std::log(one_m_w) - one_m_w * one_m_w * scaling);
+    if (!used_fast) {
+      for (double k = n_terms_small_t; k >= 1.0; k -= 1.0) {
+        const double wp = one_m_w + 2.0 * k;
+        const double wm = one_m_w - 2.0 * k;
+        fplus =
+            wiener_lse_exact(fplus, mult * std::log(wp) - wp * wp * scaling);
+        fminus =
+            wiener_lse_exact(fminus, mult * std::log(-wm) - wm * wm * scaling);
+      }
+      fplus = wiener_lse_exact(
+          fplus, mult * std::log(one_m_w) - one_m_w * one_m_w * scaling);
+    }
   } else {
-    constexpr double mult = Density ? 1.0 : 3.0;
     constexpr double kPi = 3.1415926535897932384626433832795;
+    const double* log_tab = wiener_log_int_table();
     for (double k = n_terms_large_t; k >= 1.0; k -= 1.0) {
       const double pi_k = k * kPi;
+      const int ki = static_cast<int>(k);
+      const double log_k =
+          (k >= 1.0 && k < 128.0 && static_cast<double>(ki) == k) ? log_tab[ki]
+                                                                  : std::log(k);
+      const double base_term = mult * log_k - pi_k * pi_k * scaling;
+      if (wiener_can_skip(fplus, base_term) &&
+          wiener_can_skip(fminus, base_term)) {
+        continue;
+      }
       const double check = std::sin(pi_k * one_m_w);
       if (check > 0.0) {
-        fplus =
-            wiener_lse_exact(fplus, mult * std::log(k) - pi_k * pi_k * scaling +
-                                        std::log(check));
+        fplus = wiener_lse_exact(fplus, base_term + std::log(check));
       } else if (check < 0.0) {
-        fminus = wiener_lse_exact(
-            fminus,
-            mult * std::log(k) - pi_k * pi_k * scaling + std::log(-check));
+        fminus = wiener_lse_exact(fminus, base_term + std::log(-check));
       }
     }
   }
@@ -506,12 +590,20 @@ template <bool Density>
   return {neg_inf, current_sign};
 }
 
+template <bool Density>
+inline std::pair<double, int> wiener5_log_sum_exp_fast(
+    double y, double a, double w, double n_terms_small_t,
+    double n_terms_large_t) noexcept {
+  return wiener5_log_sum_exp_fast_impl(Density, y, a, w, n_terms_small_t,
+                                       n_terms_large_t);
+}
+
 template <bool NaturalScale>
-inline double wiener5_density_fast(double y, double a, double v, double w,
-                                   double sv, double log_err) noexcept {
+inline double wiener5_density_fast_pre(double y, double a, double w,
+                                       double log_error_term,
+                                       double log_y_minus_two_log_a,
+                                       double log_err) noexcept {
   namespace smi = stan::math::internal;
-  const double log_error_term =
-      smi::wiener5_compute_log_error_term(y, a, v, w, sv);
   const double log_error = log_err - log_error_term;
   const double n_small =
       smi::wiener5_n_terms_small_t<GradientCalc::ON, GradientCalc::OFF>(
@@ -523,9 +615,19 @@ inline double wiener5_density_fast(double y, double a, double v, double w,
   const double ld = (2.0 * n_small <= n_large)
                         ? log_error_term - 0.5 * stan::math::LOG_TWO -
                               stan::math::LOG_SQRT_PI -
-                              1.5 * (std::log(y) - 2.0 * std::log(a)) + res
+                              1.5 * log_y_minus_two_log_a + res
                         : log_error_term + res + stan::math::LOG_PI;
   return NaturalScale ? std::exp(ld) : ld;
+}
+
+template <bool NaturalScale>
+inline double wiener5_density_fast(double y, double a, double v, double w,
+                                   double sv, double log_err) noexcept {
+  namespace smi = stan::math::internal;
+  const double log_error_term =
+      smi::wiener5_compute_log_error_term(y, a, v, w, sv);
+  return wiener5_density_fast_pre<NaturalScale>(
+      y, a, w, log_error_term, std::log(y) - 2.0 * std::log(a), log_err);
 }
 
 template <bool WrtLog>
@@ -558,8 +660,8 @@ inline double wiener5_grad_t_fast(double y, double a, double v, double w,
   const int newsign = wiener_res.second;
   const double error_log_density = std::log(std::fmax(
       std::fabs(density_part_one - 1.5 / y), std::fabs(density_part_one)));
-  const double log_density =
-      wiener5_density_fast<false>(y, a, v, w, sv, log_err - error_log_density);
+  const double log_density = wiener5_density_fast_pre<false>(
+      y, a, w, log_error_term, log_y_asq, log_err - error_log_density);
   const double ans =
       (2.0 * n_small < n_large)
           ? density_part_one - 1.5 / y +
@@ -603,8 +705,9 @@ inline double wiener5_grad_a_fast(double y, double a, double v, double w,
   const double log_error_log_density =
       std::log(std::fmax(std::fabs(density_part_one + 1.0 / a),
                          std::fabs(density_part_one - 2.0 / a)));
-  const double log_density = wiener5_density_fast<false>(
-      y, a, v, w, sv, log_err - log_error_log_density);
+  const double log_density = wiener5_density_fast_pre<false>(
+      y, a, w, log_error_term, log_y - two_log_a,
+      log_err - log_error_log_density);
   const double ans =
       (2.0 * n_small < n_large)
           ? density_part_one + 1.0 / a -
