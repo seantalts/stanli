@@ -61,32 +61,25 @@ inline double corr_free(double y) {
 inline Eigen::MatrixXd read_corr_L(const Eigen::VectorXd& CPCs, size_t K) {
   if (K == 0) return {};
   if (K == 1) return Eigen::MatrixXd::Identity(1, 1);
-
-  Eigen::ArrayXd temp;
-  Eigen::ArrayXd acc = Eigen::ArrayXd::Ones(static_cast<Eigen::Index>(K - 1));
-  Eigen::MatrixXd L = Eigen::MatrixXd::Zero(static_cast<Eigen::Index>(K),
-                                            static_cast<Eigen::Index>(K));
-
+  using Idx = Eigen::Index;
+  const Idx n = static_cast<Idx>(K);
+  Eigen::ArrayXd acc = Eigen::ArrayXd::Ones(n - 1);
+  Eigen::MatrixXd L = Eigen::MatrixXd::Zero(n, n);
   size_t position = 0;
-  size_t pull = K - 1;
-
+  Idx pull = n - 1;
   L(0, 0) = 1.0;
-  temp = CPCs.head(static_cast<Eigen::Index>(pull)).array();
-  L.col(0).tail(static_cast<Eigen::Index>(pull)) = temp.matrix();
-  acc.tail(static_cast<Eigen::Index>(pull)) = 1.0 - temp.square();
-  for (size_t i = 1; i < (K - 1); ++i) {
-    position += pull;
+  Eigen::ArrayXd temp = CPCs.head(pull).array();
+  L.col(0).tail(pull) = temp.matrix();
+  acc.tail(pull) = 1.0 - temp.square();
+  for (Idx i = 1; i < n - 1; ++i) {
+    position += static_cast<size_t>(pull);
     --pull;
-    const auto ip = static_cast<Eigen::Index>(pull);
-    temp = CPCs.segment(static_cast<Eigen::Index>(position), ip).array();
-    L(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(i)) =
-        std::sqrt(acc(static_cast<Eigen::Index>(i - 1)));
-    L.col(static_cast<Eigen::Index>(i)).tail(ip) =
-        (temp * acc.tail(ip).sqrt()).matrix();
-    acc.tail(ip) *= 1.0 - temp.square();
+    temp = CPCs.segment(static_cast<Idx>(position), pull).array();
+    L(i, i) = std::sqrt(acc(i - 1));
+    L.col(i).tail(pull) = (temp * acc.tail(pull).sqrt()).matrix();
+    acc.tail(pull) *= 1.0 - temp.square();
   }
-  L(static_cast<Eigen::Index>(K - 1), static_cast<Eigen::Index>(K - 1)) =
-      std::sqrt(acc(static_cast<Eigen::Index>(K - 2)));
+  L(n - 1, n - 1) = std::sqrt(acc(n - 2));
   return L;
 }
 
@@ -120,28 +113,26 @@ inline Eigen::MatrixXd read_corr_matrix(const Eigen::VectorXd& CPCs, size_t K,
 }
 
 inline void factor_U(const Eigen::MatrixXd& U, Eigen::VectorXd& CPCs) {
-  const size_t K = static_cast<size_t>(U.rows());
-  if (K == 2) {
+  using Idx = Eigen::Index;
+  const Idx n = U.rows();
+  if (n == 2) {
     CPCs(0) = std::atanh(U(0, 1));
     return;
   }
-  size_t position = 0;
-  size_t pull = K - 1;
-  Eigen::ArrayXd temp =
-      U.row(0).tail(static_cast<Eigen::Index>(pull)).transpose().array();
-  CPCs.head(static_cast<Eigen::Index>(pull)) = temp.matrix();
-
-  Eigen::ArrayXd acc(static_cast<Eigen::Index>(K));
+  Idx position = 0;
+  Idx pull = n - 1;
+  Eigen::ArrayXd temp = U.row(0).tail(pull).transpose().array();
+  CPCs.head(pull) = temp.matrix();
+  Eigen::ArrayXd acc(n);
   acc(0) = -0.0;
-  acc.tail(static_cast<Eigen::Index>(pull)) = 1.0 - temp.square();
-  for (size_t i = 1; i < (K - 1); ++i) {
+  acc.tail(pull) = 1.0 - temp.square();
+  for (Idx i = 1; i < n - 1; ++i) {
     position += pull;
     --pull;
-    const auto ip = static_cast<Eigen::Index>(pull);
-    temp = U.row(static_cast<Eigen::Index>(i)).tail(ip).transpose().array();
-    temp /= (acc.tail(ip) / acc(static_cast<Eigen::Index>(i))).sqrt();
-    CPCs.segment(static_cast<Eigen::Index>(position), ip) = temp.matrix();
-    acc.tail(ip) *= 1.0 - temp.square();
+    temp = U.row(i).tail(pull).transpose().array();
+    temp /= (acc.tail(pull) / acc(i)).sqrt();
+    CPCs.segment(position, pull) = temp.matrix();
+    acc.tail(pull) *= 1.0 - temp.square();
   }
   Eigen::ArrayXd c = CPCs.array();
   CPCs = (0.5 * ((1.0 + c) / (1.0 - c)).log()).matrix();
@@ -167,21 +158,26 @@ inline bool factor_cov_matrix(const Eigen::MatrixXd& Sigma,
   return true;
 }
 
-template <typename EigVec>
-inline Eigen::VectorXd ordered_constrain(const EigVec& x) {
+template <bool Positive, typename EigVec>
+inline Eigen::VectorXd ordered_constrain_impl(const EigVec& x) {
   const Eigen::Index k = x.size();
   Eigen::VectorXd y(k);
   if (k == 0) return y;
-  y[0] = x[0];
+  y.coeffRef(0) = Positive ? std::exp(x.coeff(0)) : x.coeff(0);
   for (Eigen::Index i = 1; i < k; ++i)
     y.coeffRef(i) = y.coeff(i - 1) + std::exp(x.coeff(i));
   return y;
 }
 
 template <typename EigVec>
+inline Eigen::VectorXd ordered_constrain(const EigVec& x) {
+  return ordered_constrain_impl<false>(x);
+}
+
+template <typename EigVec>
 inline Eigen::VectorXd ordered_constrain(const EigVec& x, double& lp) {
   if (x.size() > 1) lp += x.tail(x.size() - 1).sum();
-  return ordered_constrain(x);
+  return ordered_constrain_impl<false>(x);
 }
 
 template <typename EigVec>
@@ -199,19 +195,13 @@ inline Eigen::VectorXd ordered_free(const EigVec& y) {
 
 template <typename EigVec>
 inline Eigen::VectorXd positive_ordered_constrain(const EigVec& x) {
-  const Eigen::Index k = x.size();
-  Eigen::VectorXd y(k);
-  if (k == 0) return y;
-  y.coeffRef(0) = std::exp(x.coeff(0));
-  for (Eigen::Index i = 1; i < k; ++i)
-    y.coeffRef(i) = y.coeff(i - 1) + std::exp(x.coeff(i));
-  return y;
+  return ordered_constrain_impl<true>(x);
 }
 
 template <typename EigVec>
 inline Eigen::VectorXd positive_ordered_constrain(const EigVec& x, double& lp) {
   lp += x.sum();
-  return positive_ordered_constrain(x);
+  return ordered_constrain_impl<true>(x);
 }
 
 template <typename EigVec>
@@ -285,20 +275,18 @@ inline Eigen::VectorXd simplex_free(const EigVec& x) {
 }
 
 template <typename EigVec>
-inline Eigen::VectorXd unit_vector_constrain(const EigVec& y) {
-  stanli::checks::check_nonzero_size("unit_vector_constrain", "y", y);
-  const double SN = y.squaredNorm();
-  stanli::checks::check_positive_finite("unit_vector_constrain", "norm", SN);
-  return (y.array() / std::sqrt(SN)).matrix();
-}
-
-template <typename EigVec>
 inline Eigen::VectorXd unit_vector_constrain(const EigVec& y, double& lp) {
   stanli::checks::check_nonzero_size("unit_vector_constrain", "y", y);
   const double SN = y.squaredNorm();
   stanli::checks::check_positive_finite("unit_vector_constrain", "norm", SN);
   lp -= 0.5 * SN;
   return (y.array() / std::sqrt(SN)).matrix();
+}
+
+template <typename EigVec>
+inline Eigen::VectorXd unit_vector_constrain(const EigVec& y) {
+  double lp = 0.0;
+  return unit_vector_constrain(y, lp);
 }
 
 template <typename EigVec>
@@ -324,11 +312,16 @@ inline Eigen::VectorXd sum_to_zero_constrain_vec(const EigVec& y) {
   return z;
 }
 
-inline Eigen::MatrixXd sum_to_zero_constrain_mat(const Eigen::MatrixXd& x) {
-  const Eigen::Index N = x.rows();
-  const Eigen::Index M = x.cols();
-  Eigen::MatrixXd Z = Eigen::MatrixXd::Zero(N + 1, M + 1);
-  if (N == 0 || M == 0) return Z;
+template <bool Free>
+inline Eigen::MatrixXd sum_to_zero_mat_impl(const Eigen::MatrixXd& in) {
+  if constexpr (Free)
+    stanli::checks::check_sum_to_zero("stan::math::sum_to_zero_free",
+                                      "sum_to_zero variable", in);
+  const Eigen::Index N = Free ? in.rows() - 1 : in.rows();
+  const Eigen::Index M = Free ? in.cols() - 1 : in.cols();
+  Eigen::MatrixXd out =
+      Free ? Eigen::MatrixXd::Zero(N, M) : Eigen::MatrixXd::Zero(N + 1, M + 1);
+  if (N == 0 || M == 0) return out;
   Eigen::VectorXd beta = Eigen::VectorXd::Zero(N);
   for (int j = static_cast<int>(M) - 1; j >= 0; --j) {
     double ax_previous = 0.0;
@@ -337,16 +330,29 @@ inline Eigen::MatrixXd sum_to_zero_constrain_mat(const Eigen::MatrixXd& x) {
     for (int i = static_cast<int>(N) - 1; i >= 0; --i) {
       const double a_i = inv_sqrt_d((i + 1.0) * (i + 2.0));
       const double b_i = (i + 1.0) * a_i;
-      const double b_i_x = b_i * x.coeff(i, j) - ax_previous;
-      Z.coeffRef(i, j) = (b_j * b_i_x) - beta.coeff(i);
-      beta.coeffRef(i) += a_j * b_i_x;
-      Z.coeffRef(N, j) -= Z.coeff(i, j);
-      Z.coeffRef(i, M) -= Z.coeff(i, j);
-      ax_previous += a_i * x.coeff(i, j);
+      if constexpr (Free) {
+        const double alpha_plus_beta = in.coeff(i, j) + beta.coeff(i);
+        const double x_ij = (alpha_plus_beta + b_j * ax_previous) / (b_j * b_i);
+        out.coeffRef(i, j) = x_ij;
+        beta.coeffRef(i) += a_j * (b_i * x_ij - ax_previous);
+        ax_previous += a_i * x_ij;
+      } else {
+        const double b_i_x = b_i * in.coeff(i, j) - ax_previous;
+        const double z_ij = (b_j * b_i_x) - beta.coeff(i);
+        out.coeffRef(i, j) = z_ij;
+        beta.coeffRef(i) += a_j * b_i_x;
+        out.coeffRef(N, j) -= z_ij;
+        out.coeffRef(i, M) -= z_ij;
+        ax_previous += a_i * in.coeff(i, j);
+      }
     }
-    Z.coeffRef(N, M) -= Z.coeff(N, j);
+    if constexpr (!Free) out.coeffRef(N, M) -= out.coeff(N, j);
   }
-  return Z;
+  return out;
+}
+
+inline Eigen::MatrixXd sum_to_zero_constrain_mat(const Eigen::MatrixXd& x) {
+  return sum_to_zero_mat_impl<false>(x);
 }
 
 template <typename EigVec>
@@ -369,76 +375,57 @@ inline Eigen::VectorXd sum_to_zero_free_vec(const EigVec& z) {
 }
 
 inline Eigen::MatrixXd sum_to_zero_free_mat(const Eigen::MatrixXd& z) {
-  stanli::checks::check_sum_to_zero("stan::math::sum_to_zero_free",
-                                    "sum_to_zero variable", z);
-  const Eigen::Index N = z.rows() - 1;
-  const Eigen::Index M = z.cols() - 1;
-  Eigen::MatrixXd x = Eigen::MatrixXd::Zero(N, M);
-  if (N == 0 || M == 0) return x;
-  Eigen::VectorXd beta = Eigen::VectorXd::Zero(N);
-  for (int j = static_cast<int>(M) - 1; j >= 0; --j) {
-    double ax_previous = 0.0;
-    const double a_j = inv_sqrt_d((j + 1.0) * (j + 2.0));
-    const double b_j = (j + 1.0) * a_j;
-    for (int i = static_cast<int>(N) - 1; i >= 0; --i) {
-      const double a_i = inv_sqrt_d((i + 1.0) * (i + 2.0));
-      const double b_i = (i + 1.0) * a_i;
-      const double alpha_plus_beta = z.coeff(i, j) + beta.coeff(i);
-      x.coeffRef(i, j) = (alpha_plus_beta + b_j * ax_previous) / (b_j * b_i);
-      beta.coeffRef(i) += a_j * (b_i * x.coeff(i, j) - ax_previous);
-      ax_previous += a_i * x.coeff(i, j);
-    }
+  return sum_to_zero_mat_impl<true>(z);
+}
+
+template <bool Column, typename EigMat>
+inline Eigen::MatrixXd stochastic_constrain_impl(const EigMat& y, double* lp) {
+  const Eigen::Index n = Column ? y.cols() : y.rows();
+  Eigen::MatrixXd ret(y.rows() + (Column ? 1 : 0), y.cols() + (Column ? 0 : 1));
+  for (Eigen::Index i = 0; i < n; ++i) {
+    if constexpr (Column)
+      ret.col(i) = simplex_constrain_impl(y.col(i), lp);
+    else
+      ret.row(i) = simplex_constrain_impl(y.row(i), lp);
   }
-  return x;
+  return ret;
+}
+
+template <bool Column>
+inline Eigen::MatrixXd stochastic_free_impl(const Eigen::MatrixXd& y) {
+  const Eigen::Index n = Column ? y.cols() : y.rows();
+  Eigen::MatrixXd ret(y.rows() - (Column ? 1 : 0), y.cols() - (Column ? 0 : 1));
+  for (Eigen::Index i = 0; i < n; ++i) {
+    if constexpr (Column)
+      ret.col(i) = simplex_free(y.col(i));
+    else
+      ret.row(i) = simplex_free(y.row(i));
+  }
+  return ret;
 }
 
 template <typename EigMat>
 inline Eigen::MatrixXd stochastic_column_constrain(const EigMat& y) {
-  const Eigen::Index M = y.cols();
-  Eigen::MatrixXd ret(y.rows() + 1, M);
-  for (Eigen::Index i = 0; i < M; ++i) ret.col(i) = simplex_constrain(y.col(i));
-  return ret;
+  return stochastic_constrain_impl<true>(y, nullptr);
 }
-
 template <typename EigMat>
 inline Eigen::MatrixXd stochastic_column_constrain(const EigMat& y,
                                                    double& lp) {
-  const Eigen::Index M = y.cols();
-  Eigen::MatrixXd ret(y.rows() + 1, M);
-  for (Eigen::Index i = 0; i < M; ++i)
-    ret.col(i) = simplex_constrain(y.col(i), lp);
-  return ret;
+  return stochastic_constrain_impl<true>(y, &lp);
 }
-
 inline Eigen::MatrixXd stochastic_column_free(const Eigen::MatrixXd& y) {
-  const Eigen::Index M = y.cols();
-  Eigen::MatrixXd ret(y.rows() - 1, M);
-  for (Eigen::Index i = 0; i < M; ++i) ret.col(i) = simplex_free(y.col(i));
-  return ret;
+  return stochastic_free_impl<true>(y);
 }
-
 template <typename EigMat>
 inline Eigen::MatrixXd stochastic_row_constrain(const EigMat& y) {
-  const Eigen::Index N = y.rows();
-  Eigen::MatrixXd ret(N, y.cols() + 1);
-  for (Eigen::Index i = 0; i < N; ++i) ret.row(i) = simplex_constrain(y.row(i));
-  return ret;
+  return stochastic_constrain_impl<false>(y, nullptr);
 }
-
 template <typename EigMat>
 inline Eigen::MatrixXd stochastic_row_constrain(const EigMat& y, double& lp) {
-  const Eigen::Index N = y.rows();
-  Eigen::MatrixXd ret(N, y.cols() + 1);
-  for (Eigen::Index i = 0; i < N; ++i)
-    ret.row(i) = simplex_constrain(y.row(i), lp);
-  return ret;
+  return stochastic_constrain_impl<false>(y, &lp);
 }
-
 inline Eigen::MatrixXd stochastic_row_free(const Eigen::MatrixXd& y) {
-  const Eigen::Index N = y.rows();
-  Eigen::MatrixXd ret(N, y.cols() - 1);
-  for (Eigen::Index i = 0; i < N; ++i) ret.row(i) = simplex_free(y.row(i));
-  return ret;
+  return stochastic_free_impl<false>(y);
 }
 
 template <typename EigVec>
@@ -495,6 +482,41 @@ inline Eigen::VectorXd cholesky_corr_free(const Eigen::MatrixXd& x) {
 }
 
 template <typename EigVec>
+inline Eigen::MatrixXd cholesky_factor_fill_lower(const EigVec& x,
+                                                  Eigen::Index M,
+                                                  Eigen::Index N) {
+  Eigen::MatrixXd y(M, N);
+  int pos = 0;
+  for (Eigen::Index m = 0; m < N; ++m) {
+    y.row(m).head(m) = x.segment(pos, m);
+    pos += static_cast<int>(m);
+    y.coeffRef(m, m) = std::exp(x.coeff(pos++));
+    y.row(m).tail(N - m - 1).setZero();
+  }
+  for (Eigen::Index m = N; m < M; ++m) {
+    y.row(m) = x.segment(pos, N);
+    pos += static_cast<int>(N);
+  }
+  return y;
+}
+
+inline Eigen::VectorXd cholesky_factor_pack_lower(const Eigen::MatrixXd& y,
+                                                  int M, int N) {
+  Eigen::VectorXd x((N * (N + 1)) / 2 + (M - N) * N);
+  int pos = 0;
+  for (int m = 0; m < N; ++m) {
+    x.segment(pos, m) = y.row(m).head(m);
+    pos += m;
+    x.coeffRef(pos++) = std::log(y.coeff(m, m));
+  }
+  for (int m = N; m < M; ++m) {
+    x.segment(pos, N) = y.row(m);
+    pos += N;
+  }
+  return x;
+}
+
+template <typename EigVec>
 inline Eigen::MatrixXd cholesky_factor_constrain(const EigVec& x, int M,
                                                  int N) {
   stanli::checks::check_greater_or_equal(
@@ -503,19 +525,7 @@ inline Eigen::MatrixXd cholesky_factor_constrain(const EigVec& x, int M,
   stanli::checks::check_size_match(
       "cholesky_factor_constrain", "constrain size", x.size(),
       "((N * (N + 1)) / 2 + (M - N) * N)", ((N * (N + 1)) / 2 + (M - N) * N));
-  Eigen::MatrixXd y(M, N);
-  int pos = 0;
-  for (int m = 0; m < N; ++m) {
-    y.row(m).head(m) = x.segment(pos, m);
-    pos += m;
-    y.coeffRef(m, m) = std::exp(x.coeff(pos++));
-    y.row(m).tail(N - m - 1).setZero();
-  }
-  for (int m = N; m < M; ++m) {
-    y.row(m) = x.segment(pos, N);
-    pos += N;
-  }
-  return y;
+  return cholesky_factor_fill_lower(x, M, N);
 }
 
 template <typename EigVec>
@@ -534,37 +544,31 @@ inline Eigen::MatrixXd cholesky_factor_constrain(const EigVec& x, int M, int N,
 
 inline Eigen::VectorXd cholesky_factor_free(const Eigen::MatrixXd& y) {
   stanli::checks::check_cholesky_factor("cholesky_factor_free", "y", y);
-  const int M = static_cast<int>(y.rows());
-  const int N = static_cast<int>(y.cols());
-  Eigen::VectorXd x((N * (N + 1)) / 2 + (M - N) * N);
-  int pos = 0;
-  for (int m = 0; m < N; ++m) {
-    x.segment(pos, m) = y.row(m).head(m);
-    pos += m;
-    x.coeffRef(pos++) = std::log(y.coeff(m, m));
-  }
-  for (int m = N; m < M; ++m) {
-    x.segment(pos, N) = y.row(m);
-    pos += N;
-  }
-  return x;
+  return cholesky_factor_pack_lower(y, static_cast<int>(y.rows()),
+                                    static_cast<int>(y.cols()));
+}
+
+template <typename EigVec>
+inline Eigen::MatrixXd corr_matrix_constrain_impl(const EigVec& x,
+                                                  Eigen::Index k, double* lp) {
+  const Eigen::Index k_choose_2 = (k * (k - 1)) / 2;
+  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
+                                   "k_choose_2", k_choose_2);
+  if (lp)
+    return read_corr_matrix(corr_constrain(x, *lp), static_cast<size_t>(k),
+                            *lp);
+  return read_corr_matrix(corr_constrain(x), static_cast<size_t>(k));
 }
 
 template <typename EigVec>
 inline Eigen::MatrixXd corr_matrix_constrain(const EigVec& x, Eigen::Index k) {
-  const Eigen::Index k_choose_2 = (k * (k - 1)) / 2;
-  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
-                                   "k_choose_2", k_choose_2);
-  return read_corr_matrix(corr_constrain(x), static_cast<size_t>(k));
+  return corr_matrix_constrain_impl(x, k, nullptr);
 }
 
 template <typename EigVec>
 inline Eigen::MatrixXd corr_matrix_constrain(const EigVec& x, Eigen::Index k,
                                              double& lp) {
-  const Eigen::Index k_choose_2 = (k * (k - 1)) / 2;
-  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
-                                   "k_choose_2", k_choose_2);
-  return read_corr_matrix(corr_constrain(x, lp), static_cast<size_t>(k), lp);
+  return corr_matrix_constrain_impl(x, k, &lp);
 }
 
 inline Eigen::VectorXd corr_matrix_free(const Eigen::MatrixXd& y) {
@@ -585,55 +589,37 @@ inline Eigen::VectorXd corr_matrix_free(const Eigen::MatrixXd& y) {
 }
 
 template <typename EigVec>
-inline Eigen::MatrixXd cov_matrix_constrain(const EigVec& x, Eigen::Index K) {
+inline Eigen::MatrixXd cov_matrix_constrain_impl(const EigVec& x,
+                                                 Eigen::Index K, double* lp) {
   stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
                                    "K + (K choose 2)", (K * (K + 1)) / 2);
-  Eigen::MatrixXd L(K, K);
-  int i = 0;
-  for (Eigen::Index m = 0; m < K; ++m) {
-    L.row(m).head(m) = x.segment(i, m);
-    i += static_cast<int>(m);
-    L.coeffRef(m, m) = std::exp(x.coeff(i++));
-    L.row(m).tail(K - m - 1).setZero();
+  const Eigen::MatrixXd L = cholesky_factor_fill_lower(x, K, K);
+  if (lp) {
+    *lp += static_cast<double>(K) * 0.693147180559945309417232121458176568;
+    for (Eigen::Index k = 0; k < K; ++k)
+      *lp += static_cast<double>(K - k + 1) * std::log(L.coeff(k, k));
   }
   return multiply_lower_tri_self_transpose(L);
 }
 
 template <typename EigVec>
+inline Eigen::MatrixXd cov_matrix_constrain(const EigVec& x, Eigen::Index K) {
+  return cov_matrix_constrain_impl(x, K, nullptr);
+}
+
+template <typename EigVec>
 inline Eigen::MatrixXd cov_matrix_constrain(const EigVec& x, Eigen::Index K,
                                             double& lp) {
-  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
-                                   "K + (K choose 2)", (K * (K + 1)) / 2);
-  Eigen::MatrixXd L(K, K);
-  int i = 0;
-  for (Eigen::Index m = 0; m < K; ++m) {
-    L.row(m).head(m) = x.segment(i, m);
-    i += static_cast<int>(m);
-    L.coeffRef(m, m) = std::exp(x.coeff(i++));
-    L.row(m).tail(K - m - 1).setZero();
-  }
-  lp += static_cast<double>(K) * 0.693147180559945309417232121458176568;
-  for (Eigen::Index k = 0; k < K; ++k) {
-    lp += static_cast<double>(K - k + 1) * std::log(L.coeff(k, k));
-  }
-  return multiply_lower_tri_self_transpose(L);
+  return cov_matrix_constrain_impl(x, K, &lp);
 }
 
 inline Eigen::VectorXd cov_matrix_free(const Eigen::MatrixXd& y) {
   stanli::checks::check_cov_matrix("cov_matrix_free", "y", y);
   const int K = static_cast<int>(y.rows());
   stanli::checks::check_positive("cov_matrix_free", "y", y.diagonal());
-  Eigen::VectorXd x((K * (K + 1)) / 2);
   Eigen::LLT<Eigen::MatrixXd> llt(K);
   llt.compute(y);
-  const Eigen::MatrixXd L = llt.matrixL();
-  int i = 0;
-  for (int m = 0; m < K; ++m) {
-    x.segment(i, m) = L.row(m).head(m);
-    i += m;
-    x.coeffRef(i++) = std::log(L.coeff(m, m));
-  }
-  return x;
+  return cholesky_factor_pack_lower(Eigen::MatrixXd(llt.matrixL()), K, K);
 }
 
 }  // namespace stanli::constraint_double

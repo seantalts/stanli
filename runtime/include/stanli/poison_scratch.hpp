@@ -10,7 +10,6 @@
 #include <stanli/jit_env.hpp>
 
 #include <atomic>
-#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -39,33 +38,11 @@ inline constexpr unsigned char kPoisonByte = 0xCD;
 #ifdef STANLI_HAVE_POISON_SCRATCH
 namespace poison_detail {
 
-inline bool env_falsy_value(const char* v) noexcept {
-  if (!v) return false;
-  auto is_space = [](unsigned char c) noexcept { return std::isspace(c) != 0; };
-  while (*v && is_space(static_cast<unsigned char>(*v))) ++v;
-  if (*v == '\0') return false;
-  const char* end = v;
-  while (*end) ++end;
-  while (end > v && is_space(static_cast<unsigned char>(end[-1]))) --end;
-  auto eq_ci = [v, end](const char* lit) noexcept {
-    const char* p = v;
-    while (p < end && *lit) {
-      if (std::tolower(static_cast<unsigned char>(*p)) !=
-          static_cast<unsigned char>(*lit))
-        return false;
-      ++p;
-      ++lit;
-    }
-    return p == end && *lit == '\0';
-  };
-  return eq_ci("0") || eq_ci("false") || eq_ci("no") || eq_ci("off");
-}
-
 inline bool read_env_enabled() noexcept {
   const char* v = std::getenv("STANLI_POISON_SCRATCH");
 #ifdef STANLI_POISON_SCRATCH_ASAN
   // Enabled by default under ASan unless explicitly disabled.
-  return !env_falsy_value(v);
+  return !jit_env::env_matches_any(v, "0", "false", "no", "off");
 #else
   // Opt-in under non-ASan STANLI_DEBUG_SWITCHES=ON builds.
   return jit_env::env_truthy_value(v);
@@ -89,87 +66,49 @@ inline bool poison_scratch_enabled() noexcept {
 #endif
 }
 
+#ifdef STANLI_HAVE_POISON_SCRATCH
 inline void poison_bytes_unchecked(void* ptr, size_t n_bytes) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
   if (ptr && n_bytes > 0) std::memset(ptr, kPoisonByte, n_bytes);
-#else
-  (void)ptr;
-  (void)n_bytes;
-#endif
 }
-
 inline void poison_bytes(void* ptr, size_t n_bytes) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
   if (ptr && n_bytes > 0 && poison_scratch_enabled())
     std::memset(ptr, kPoisonByte, n_bytes);
-#else
-  (void)ptr;
-  (void)n_bytes;
-#endif
 }
-
 inline void poison_u64_unchecked(void* ptr, size_t n) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
   if (!ptr || n == 0) return;
   auto* dst = static_cast<unsigned char*>(ptr);
   for (size_t i = 0; i < n; ++i)
     std::memcpy(dst + i * sizeof(uint64_t), &kPoisonU64, sizeof(uint64_t));
-#else
-  (void)ptr;
-  (void)n;
-#endif
 }
+inline void poison_u64_if_enabled(void* ptr, size_t n) noexcept {
+  if (ptr && n > 0 && poison_scratch_enabled()) poison_u64_unchecked(ptr, n);
+}
+inline void poison_double_unchecked(double& x) noexcept {
+  std::memcpy(&x, &kPoisonU64, sizeof(double));
+}
+inline void poison_double(double& x) noexcept {
+  if (poison_scratch_enabled()) std::memcpy(&x, &kPoisonU64, sizeof(double));
+}
+#else
+inline void poison_bytes_unchecked(void*, size_t) noexcept {}
+inline void poison_bytes(void*, size_t) noexcept {}
+inline void poison_u64_unchecked(void*, size_t) noexcept {}
+inline void poison_u64_if_enabled(void*, size_t) noexcept {}
+inline void poison_double_unchecked(double&) noexcept {}
+inline void poison_double(double&) noexcept {}
+#endif
 
 inline void poison_doubles_unchecked(double* ptr, size_t n) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
   poison_u64_unchecked(ptr, n);
-#else
-  (void)ptr;
-  (void)n;
-#endif
 }
-
 inline void poison_doubles(double* ptr, size_t n) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  if (ptr && n > 0 && poison_scratch_enabled()) poison_u64_unchecked(ptr, n);
-#else
-  (void)ptr;
-  (void)n;
-#endif
+  poison_u64_if_enabled(ptr, n);
 }
-
 inline void poison_i64_unchecked(int64_t* ptr, size_t n) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
   poison_u64_unchecked(ptr, n);
-#else
-  (void)ptr;
-  (void)n;
-#endif
 }
-
 inline void poison_i64(int64_t* ptr, size_t n) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  if (ptr && n > 0 && poison_scratch_enabled()) poison_u64_unchecked(ptr, n);
-#else
-  (void)ptr;
-  (void)n;
-#endif
-}
-
-inline void poison_double_unchecked(double& x) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  std::memcpy(&x, &kPoisonU64, sizeof(double));
-#else
-  (void)x;
-#endif
-}
-
-inline void poison_double(double& x) noexcept {
-#ifdef STANLI_HAVE_POISON_SCRATCH
-  if (poison_scratch_enabled()) std::memcpy(&x, &kPoisonU64, sizeof(double));
-#else
-  (void)x;
-#endif
+  poison_u64_if_enabled(ptr, n);
 }
 
 // True when [a, a + na) and [b, b + nb) overlap. Used to avoid poisoning an

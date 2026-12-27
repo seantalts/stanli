@@ -14,11 +14,13 @@
 namespace stanli {
 namespace jit_env {
 
-// Canonical boolean env parser: 1, true, yes or on (ASCII whitespace trimmed,
-// case-insensitive); unset, empty, and anything else are false.
-inline bool env_truthy_value(const char* v) noexcept {
+// Canonical case-insensitive ASCII-trimmed env matcher against 4 literals.
+inline bool env_matches_any(const char* v, const char* a, const char* b,
+                            const char* c, const char* d) noexcept {
   if (!v) return false;
-  auto is_space = [](unsigned char c) noexcept { return std::isspace(c) != 0; };
+  auto is_space = [](unsigned char ch) noexcept {
+    return std::isspace(ch) != 0;
+  };
   while (*v && is_space(static_cast<unsigned char>(*v))) ++v;
   if (*v == '\0') return false;
   const char* end = v;
@@ -35,7 +37,13 @@ inline bool env_truthy_value(const char* v) noexcept {
     }
     return p == end && *lit == '\0';
   };
-  return eq_ci("1") || eq_ci("true") || eq_ci("yes") || eq_ci("on");
+  return eq_ci(a) || eq_ci(b) || eq_ci(c) || eq_ci(d);
+}
+
+// Canonical boolean env parser: 1, true, yes or on (ASCII whitespace trimmed,
+// case-insensitive); unset, empty, and anything else are false.
+inline bool env_truthy_value(const char* v) noexcept {
+  return env_matches_any(v, "1", "true", "yes", "on");
 }
 
 // Developer-switch read routed through debug_env() so shipped builds
