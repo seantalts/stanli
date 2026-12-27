@@ -567,14 +567,16 @@ static void redirect_stdio_fds(int out_fd, int err_fd) {
 }
 
 static volatile sig_atomic_t g_active_child = -1;
+static volatile sig_atomic_t g_child_kill_sig = SIGTERM;
 
 static void forward_term_signal(int sig) {
   const pid_t child = static_cast<pid_t>(g_active_child);
-  if (child > 0) ::kill(child, SIGKILL);
+  if (child > 0) ::kill(child, static_cast<int>(g_child_kill_sig));
   ::_exit(128 + sig);
 }
 
-static void install_child_forwarders() {
+static void install_child_forwarders(int kill_sig) {
+  g_child_kill_sig = static_cast<sig_atomic_t>(kill_sig);
   struct sigaction sa{};
   sa.sa_handler = forward_term_signal;
   sigemptyset(&sa.sa_mask);
@@ -582,6 +584,39 @@ static void install_child_forwarders() {
   ::sigaction(SIGTERM, &sa, nullptr);
   ::sigaction(SIGINT, &sa, nullptr);
 }
+
+static void restore_default_term_signals() {
+  struct sigaction sa{};
+  sa.sa_handler = SIG_DFL;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  ::sigaction(SIGTERM, &sa, nullptr);
+  ::sigaction(SIGINT, &sa, nullptr);
+}
+
+class SignalMaskGuard {
+ public:
+  SignalMaskGuard() {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTERM);
+    sigaddset(&set, SIGINT);
+    active_ = (::sigprocmask(SIG_BLOCK, &set, &old_) == 0);
+  }
+  SignalMaskGuard(const SignalMaskGuard&) = delete;
+  SignalMaskGuard& operator=(const SignalMaskGuard&) = delete;
+  ~SignalMaskGuard() { restore(); }
+  void restore() {
+    if (active_) {
+      ::sigprocmask(SIG_SETMASK, &old_, nullptr);
+      active_ = false;
+    }
+  }
+
+ private:
+  sigset_t old_{};
+  bool active_ = false;
+};
 
 static void die_with_parent(pid_t parent_pid) {
 #ifdef __linux__
@@ -635,13 +670,17 @@ static int run_eval_child_posix(stanli::CompiledModel& cm,
   st.reset();
   std::fflush(nullptr);
   const pid_t parent_pid = ::getpid();
+  SignalMaskGuard mask_guard;
   const pid_t pid = ::fork();
   if (pid < 0) {
+    mask_guard.restore();
     err.write_all("stanli_check: fork() failed\n");
     return 1;
   }
   if (pid == 0) {
     die_with_parent(parent_pid);
+    restore_default_term_signals();
+    mask_guard.restore();
     if (close_extra_fd >= 0) ::close(close_extra_fd);
     set_jit_env_posix(is_jit);
     redirect_stdio_fds(out.fd(), err.fd());
@@ -670,6 +709,8 @@ static int run_eval_child_posix(stanli::CompiledModel& cm,
     }
     ::_exit(rc);
   }
+  g_active_child = static_cast<sig_atomic_t>(pid);
+  mask_guard.restore();
   return wait_child_status(pid);
 }
 
@@ -691,8 +732,10 @@ static RunOutput run_single_forked_posix(
   fds.jit_st.reset();
   std::fflush(nullptr);
   const pid_t parent_pid = ::getpid();
+  SignalMaskGuard mask_guard;
   const pid_t pid = ::fork();
   if (pid < 0) {
+    mask_guard.restore();
     RunOutput r;
     r.returncode = 1;
     r.err = stanc_err + "stanli_check: fork() failed\n";
@@ -700,6 +743,8 @@ static RunOutput run_single_forked_posix(
   }
   if (pid == 0) {
     die_with_parent(parent_pid);
+    restore_default_term_signals();
+    mask_guard.restore();
     if (proto_out_fd >= 0) ::close(proto_out_fd);
     apply_env_posix(env_sets, env_unsets);
     redirect_stdio_fds(fds.jit_out.fd(), fds.jit_err.fd());
@@ -737,6 +782,8 @@ static RunOutput run_single_forked_posix(
     std::fflush(nullptr);
     std::exit(rc);
   }
+  g_active_child = static_cast<sig_atomic_t>(pid);
+  mask_guard.restore();
   RunOutput r;
   r.returncode = wait_child_status(pid);
   r.out = fds.jit_out.read_all();
@@ -773,8 +820,10 @@ static JitBitsOutput run_jit_bits_posix(
   }
   std::fflush(nullptr);
   const pid_t parent_pid = ::getpid();
+  SignalMaskGuard mask_guard;
   const pid_t pid = ::fork();
   if (pid < 0) {
+    mask_guard.restore();
     ::close(rc_pipe[0]);
     ::close(rc_pipe[1]);
     RunOutput fail;
@@ -786,7 +835,9 @@ static JitBitsOutput run_jit_bits_posix(
   }
   if (pid == 0) {
     die_with_parent(parent_pid);
-    install_child_forwarders();
+    g_active_child = -1;
+    install_child_forwarders(SIGKILL);
+    mask_guard.restore();
     ::close(rc_pipe[0]);
     if (proto_out_fd >= 0) ::close(proto_out_fd);
     apply_env_posix(env_sets, env_unsets);
@@ -825,6 +876,8 @@ static JitBitsOutput run_jit_bits_posix(
     std::fflush(nullptr);
     ::_exit(0);
   }
+  g_active_child = static_cast<sig_atomic_t>(pid);
+  mask_guard.restore();
   ::close(rc_pipe[1]);
   int rcs[2] = {0, 0};
   size_t got = 0;
@@ -1064,7 +1117,7 @@ static int run_batch_mode(const std::string& default_compiler,
     std::fprintf(stderr, "stanli_check: fdopen(stdout) failed\n");
     return 2;
   }
-  install_child_forwarders();
+  install_child_forwarders(SIGTERM);
   BatchFdsPosix fds;
 #else
   std::FILE* proto_out = stdout;
@@ -1411,6 +1464,7 @@ int main(int argc, char** argv) {
       return 0;
     }
 #ifndef _WIN32
+    install_child_forwarders(SIGTERM);
     stanli::CompileOptions compile_options;
     BatchFdsPosix fds;
     const JitBitsOutput res = run_jit_bits_posix(

@@ -61,17 +61,37 @@ if os.name == "nt":
         ]
 
 
+def _win_kernel32():
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.SetInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    k32.SetInformationJobObject.restype = wintypes.BOOL
+    k32.OpenProcess.argtypes = [
+        wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.AssignProcessToJobObject.argtypes = [
+        wintypes.HANDLE, wintypes.HANDLE]
+    k32.AssignProcessToJobObject.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    return k32
+
+
 class _WinJob:
     """Windows Job Object configured with KILL_ON_JOB_CLOSE."""
 
     def __init__(self, pid):
         self._handle = None
+        self._k32 = None
         if os.name != "nt":
             return
-        k32 = ctypes.windll.kernel32
+        k32 = _win_kernel32()
         job = k32.CreateJobObjectW(None, None)
         if not job:
-            return
+            raise OSError(ctypes.get_last_error(),
+                          "CreateJobObjectW failed")
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
         info.BasicLimitInformation.LimitFlags = (
             _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
@@ -79,25 +99,32 @@ class _WinJob:
             job, _JOB_OBJECT_EXTENDED_LIMIT_INFO,
             ctypes.byref(info), ctypes.sizeof(info))
         if not ok:
+            err = ctypes.get_last_error()
             k32.CloseHandle(job)
-            return
+            raise OSError(err, "SetInformationJobObject failed")
         proc_h = k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
                                  False, int(pid))
         if not proc_h:
+            err = ctypes.get_last_error()
             k32.CloseHandle(job)
-            return
+            raise OSError(err, "OpenProcess failed")
         try:
             if not k32.AssignProcessToJobObject(job, proc_h):
+                err = ctypes.get_last_error()
                 k32.CloseHandle(job)
-                return
+                raise OSError(err, "AssignProcessToJobObject failed")
         finally:
             k32.CloseHandle(proc_h)
+        self._k32 = k32
         self._handle = job
 
     def close(self):
         if self._handle is not None:
-            ctypes.windll.kernel32.CloseHandle(self._handle)
+            k32 = self._k32
+            handle = self._handle
             self._handle = None
+            self._k32 = None
+            k32.CloseHandle(handle)
 
 
 def status_from_text(raw):
@@ -188,7 +215,12 @@ class BatchWorker:
             # worker together with all forked model/eval descendants.
             popen_kwargs["start_new_session"] = True
         self._proc = subprocess.Popen(self.argv, **popen_kwargs)
-        self._job = _WinJob(self._proc.pid) if os.name == "nt" else None
+        if os.name == "nt":
+            try:
+                self._job = _WinJob(self._proc.pid)
+            except Exception:
+                self.close(force=True)
+                raise
         self._reader = threading.Thread(
             target=_reader_loop, args=(self._proc.stdout, self._queue),
             daemon=True,
