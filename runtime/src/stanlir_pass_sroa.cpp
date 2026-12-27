@@ -961,6 +961,12 @@ bool is_lse_reduce(const Module& m, const Op& op) {
   return false;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_SROA_COLD __attribute__((noinline, cold))
+#else
+#define STANLI_SROA_COLD
+#endif
+
 // Inline scalar log_sum_exp(elems[0..K-1]) matching short_lse_row order with
 // exact non-finite / all-(-Inf) safety: when m is +/-Inf with no NaN, routes
 // 0 adjoint through Select to a constant +/-Inf so neither forward nor reverse
@@ -968,9 +974,10 @@ bool is_lse_reduce(const Module& m, const Op& op) {
 // (including elem[0], which poisons mx), keeps the differentiable main path
 // active (with finite m_safe = 0 when mx is non-finite) so NaN propagates to
 // every element's gradient, matching short_lse and stan::math::log_sum_exp.
-ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
-                              const vector<ValueId>& elems, Type out_type,
-                              bool known_finite) {
+STANLI_SROA_COLD ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
+                                               const vector<ValueId>& elems,
+                                               Type out_type,
+                                               bool known_finite) {
   const int64_t K = (int64_t)elems.size();
   auto emit = [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins, Type t,
                   uint32_t aux = 0, uint8_t law = 0, uint8_t flags = 0) {
@@ -2046,7 +2053,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
 // Inline ReduceOp::Sum (law == 0) over a Concat of 1..kShortLogSumExp F64
 // scalars into a left-to-right Add chain starting from +0.0 (bitwise identical
 // to sum_grouped(..., Plain), including signed-zero semantics).
-int inline_short_concat_sums(Module& m, uint32_t fn_idx) {
+STANLI_SROA_COLD int inline_short_concat_sums(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
   int done = 0;
   for (RegionId r : I.regions) {
@@ -2119,7 +2126,8 @@ int inline_short_concat_sums(Module& m, uint32_t fn_idx) {
 // non-pullback region: the preceding Insert already bounds-checked the exact
 // same index ValueId against the exact same container length, so the unread
 // Extract cannot throw a new error.
-int drop_dead_extract_after_insert(Module& m, uint32_t fn_idx) {
+STANLI_SROA_COLD int drop_dead_extract_after_insert(Module& m,
+                                                    uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
   int done = 0;
   for (RegionId r : I.regions) {
@@ -2158,9 +2166,9 @@ int drop_dead_extract_after_insert(Module& m, uint32_t fn_idx) {
 // read inside or after the loop, only updated via single-element Insert, Copy,
 // and nested If yields). Bounds checks are preserved for any Insert whose
 // index is not statically proven inside [0, n).
-int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
-                                  vector<std::pair<int64_t, ValueId>>& guards,
-                                  vector<OpId>& wo_guard_ops) {
+STANLI_SROA_COLD int drop_write_only_carried_slots(
+    Module& m, uint32_t fn_idx, vector<std::pair<int64_t, ValueId>>& guards,
+    vector<OpId>& wo_guard_ops) {
   int done = 0;
   vector<uint8_t> member;
   vector<uint32_t> member_touched;
@@ -2429,6 +2437,337 @@ int drop_write_only_carried_slots(Module& m, uint32_t fn_idx,
   return done;
 }
 
+// Recursively extracts scalar lane k from v, expanding pure single-use
+// elementwise Binary ops and constant-offset Gathers in hit_r so short-vector
+// loops become pure scalar (unlocking kForBlock).
+STANLI_SROA_COLD ValueId emit_scalar_lane(Module& m, const FnInfo& I,
+                                          RegionId hit_r, vector<OpId>& out,
+                                          ValueId v, int64_t k, int depth) {
+  const auto emit_c_i32 = [&](int64_t val) {
+    const double d = (double)val;
+    const auto [ci, cv] = new_const(m, Type::scalar(Elem::I32), &d);
+    out.push_back(ci);
+    return cv;
+  };
+  const int64_t M = len(m, v);
+  if (M == 1 && m.type(v).rank == 0) return v;
+  const OpId d = I.def(v);
+  if (depth < 4 && d.valid() && I.op_region[d.v] == hit_r &&
+      I.users[v.v].size() == 1) {
+    const Op op = m.op(d);
+    if (op.kind == OpKind::Binary && op.n_in == 2 && op.n_out == 1 &&
+        op.n_regions == 0 && !(op.flags & (kEffect | kMayThrow)) &&
+        m.type(m.in(op, 0)).elem == Elem::F64 &&
+        m.type(m.in(op, 1)).elem == Elem::F64 &&
+        (len(m, m.in(op, 0)) == 1 || len(m, m.in(op, 0)) == M) &&
+        (len(m, m.in(op, 1)) == 1 || len(m, m.in(op, 1)) == M)) {
+      const ValueId a =
+          emit_scalar_lane(m, I, hit_r, out, m.in(op, 0), k, depth + 1);
+      const ValueId b =
+          emit_scalar_lane(m, I, hit_r, out, m.in(op, 1), k, depth + 1);
+      Type st = Type::scalar(Elem::F64);
+      st.flags = (m.type(a).flags | m.type(b).flags) & kStaticVar;
+      const ValueId y = add_value(m, st);
+      out.push_back(add_op(m, OpKind::Binary, op.sub, {a, b}, {y}));
+      return y;
+    }
+    if (op.kind == OpKind::Gather && !(op.law & kGatherRun) && op.sub == 0 &&
+        op.n_in == 2 && op.n_out == 1 && op.n_regions == 0 &&
+        !(op.flags & kEffect) && m.type(m.in(op, 0)).elem == Elem::F64 &&
+        m.type(m.in(op, 1)).elem == Elem::I32 && len(m, m.in(op, 1)) == M) {
+      const OpId id = I.def(m.in(op, 1));
+      if (id.valid() && m.op(id).kind == OpKind::Binary &&
+          (BinaryOp)m.op(id).sub == BinaryOp::IAdd &&
+          !(m.op(id).flags & (kEffect | kMayThrow)) && m.op(id).n_in == 2) {
+        const Op iop = m.op(id);
+        for (int side = 0; side < 2; ++side) {
+          const ValueId cv = m.in(iop, side);
+          const ValueId sv = m.in(iop, 1 - side);
+          const OpId cd = I.def(cv);
+          if (cd.valid() && m.op(cd).kind == OpKind::Const && len(m, cv) == M &&
+              m.type(cv).elem == Elem::I32 && len(m, sv) == 1 &&
+              m.type(sv).elem == Elem::I32) {
+            bool all_ok = true;
+            for (int64_t j = 0; j < M; ++j) {
+              const double oj = m.pool[m.op(cd).aux + (size_t)j];
+              if (!std::isfinite(oj) || oj != std::trunc(oj) ||
+                  std::fabs(oj) > 1e9) {
+                all_ok = false;
+                break;
+              }
+            }
+            if (all_ok) {
+              const double off = m.pool[m.op(cd).aux + (size_t)k];
+              const ValueId off_v = emit_c_i32((int64_t)off);
+              const ValueId idx_k = add_value(m, Type::scalar(Elem::I32));
+              out.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                                   {off_v, sv}, {idx_k}));
+              Type st = Type::scalar(Elem::F64);
+              st.flags = m.type(m.in(op, 0)).flags & kStaticVar;
+              const ValueId y = add_value(m, st);
+              out.push_back(add_op(m, OpKind::Extract, 0, {m.in(op, 0), idx_k},
+                                   {y}, 0, 0, op.flags & kMayThrow));
+              // All M lanes now carry the exact same bounds check; clear
+              // kMayThrow on the dead single-use Gather so DCE drops it.
+              if (k + 1 == M) m.clear_op_flags(d, kMayThrow);
+              return y;
+            }
+          }
+        }
+      }
+    }
+  }
+  const ValueId kv = emit_c_i32(k);
+  Type st = Type::scalar(Elem::F64);
+  st.flags = m.type(v).flags & kStaticVar;
+  const ValueId ek = add_value(m, st);
+  out.push_back(add_op(m, OpKind::Extract, 0, {v, kv}, {ek}));
+  return ek;
+}
+
+// Inline short 1D OP_CUMSUM + Concat (total length 1..kShortLogSumExp) when
+// every consumer of Concat is a scalar Extract, ReduceOp::LogSumExp (or
+// OP_LOG_SUM_EXP), or law=0 ReduceOp::Sum in the same non-pullback region.
+// Rewrites one Concat at a time to keep code size minimal and avoid
+// vector-of-vector scratch structures.
+STANLI_SROA_COLD int inline_short_concat_cumsum_lse(
+    Module& m, uint32_t fn_idx, vector<std::pair<int64_t, ValueId>>& guards,
+    vector<OpId>& guard_ops) {
+  int done = 0;
+  for (int round = 0; round < 16; ++round) {
+    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    RegionId hit_r{};
+    OpId hit_ci{};
+    int64_t hit_K = 0;
+    for (RegionId r : I.regions) {
+      if (I.in_pullback[r.v]) continue;
+      for (OpId oi : m.region(r).ops) {
+        const Op op = m.op(oi);
+        if (op.kind != OpKind::Concat || op.n_out != 1 || op.n_in < 1 ||
+            op.n_regions != 0 || (op.flags & (kEffect | kKeepUnread)))
+          continue;
+        const ValueId dst = m.out(op, 0);
+        const Type& dst_t = m.type(dst);
+        if (dst_t.elem != Elem::F64 || dst_t.rank != 1 || dst_t.size() < 1 ||
+            dst_t.size() > kShortLogSumExp)
+          continue;
+        int64_t total = 0;
+        bool parts_ok = true;
+        bool has_cs = false;
+        for (int k = 0; k < op.n_in; ++k) {
+          const ValueId pv = m.in(op, k);
+          const Type& pt = m.type(pv);
+          if (pt.elem == Elem::F64 && pt.rank == 0 && pt.size() == 1) {
+            ++total;
+            continue;
+          }
+          const OpId di = I.def(pv);
+          if (!di.valid() || di.v >= m.num_ops() || I.op_region[di.v] != r) {
+            parts_ok = false;
+            break;
+          }
+          const Op dop = m.op(di);
+          if (dop.kind != OpKind::CallKernel ||
+              (KernelCall)dop.sub != KernelCall::Forward || dop.n_in != 1 ||
+              dop.n_out != 1 || dop.n_regions != 0 ||
+              (dop.flags & (kEffect | kKeepUnread)) ||
+              m.site(dop.site_id()).opcode != OP_CUMSUM ||
+              m.site(dop.site_id()).idata.size() == 3 || pt.elem != Elem::F64 ||
+              pt.rank != 1 || pt.size() < 1 || pt.size() > kShortLogSumExp ||
+              I.users[pv.v].size() != 1 || I.users[pv.v][0].first != oi ||
+              m.type(m.in(dop, 0)).elem != Elem::F64 ||
+              m.type(m.in(dop, 0)).rank != 1 ||
+              m.type(m.in(dop, 0)).size() != pt.size()) {
+            parts_ok = false;
+            break;
+          }
+          total += pt.size();
+          has_cs = true;
+        }
+        if (!has_cs || !parts_ok || total != dst_t.size() ||
+            I.users[dst.v].empty())
+          continue;
+        bool users_ok = true;
+        for (const auto& [ui, uk] : I.users[dst.v]) {
+          if (uk != 0 || I.op_region[ui.v] != r) {
+            users_ok = false;
+            break;
+          }
+          const Op u = m.op(ui);
+          const bool ok_ext =
+              u.kind == OpKind::Extract && u.n_in == 2 && u.n_out == 1 &&
+              u.n_regions == 0 && !(u.flags & kEffect) &&
+              len(m, m.out(u, 0)) == 1 && len(m, m.in(u, 1)) == 1 &&
+              m.type(m.out(u, 0)).elem == Elem::F64 &&
+              (m.type(m.in(u, 1)).elem == Elem::I32 ||
+               m.type(m.in(u, 1)).elem == Elem::F64);
+          const bool ok_lse = is_lse_reduce(m, u) && !(u.flags & kEffect) &&
+                              m.type(m.out(u, 0)).elem == Elem::F64 &&
+                              m.type(m.out(u, 0)).rank == 0;
+          const bool ok_sum =
+              u.kind == OpKind::Reduce && (ReduceOp)u.sub == ReduceOp::Sum &&
+              u.law == 0 && u.n_in == 1 && u.n_out == 1 && u.n_regions == 0 &&
+              !(u.flags & kEffect) && m.type(m.out(u, 0)).elem == Elem::F64 &&
+              m.type(m.out(u, 0)).rank == 0;
+          if (!ok_ext && !ok_lse && !ok_sum) {
+            users_ok = false;
+            break;
+          }
+        }
+        if (!users_ok) continue;
+        hit_r = r;
+        hit_ci = oi;
+        hit_K = total;
+        break;
+      }
+      if (hit_ci.valid()) break;
+    }
+    if (!hit_ci.valid()) break;
+
+    const Op cop = m.op(hit_ci);
+    const ValueId cat_v = m.out(cop, 0);
+    const vector<ValueId> parts = ins_of(m, cop);
+    vector<OpId> part_cs(parts.size());
+    for (size_t k = 0; k < parts.size(); ++k)
+      if (m.type(parts[k]).rank == 1) part_cs[k] = I.def(parts[k]);
+    const vector<OpId> old = m.region(hit_r).ops;
+    vector<OpId> out;
+    out.reserve(old.size() + 32);
+    vector<ValueId> elems;
+    elems.reserve((size_t)hit_K);
+    vector<std::pair<OpId, vector<ValueId>>> cs_map;
+    Remap rm;
+
+    auto emit_guard = [&](ValueId idx) {
+      int64_t lo = 0, hi = 0;
+      if (index_bounds(m, I, idx, &lo, &hi) && lo >= 0 && hi < hit_K) return;
+      ValueId gv{};
+      for (const auto& kv : guards)
+        if (kv.first == hit_K) gv = kv.second;
+      if (!gv.valid()) {
+        const vector<double> zeros((size_t)hit_K, 0.0);
+        const auto [zi, g] =
+            new_const(m, Type::vec((int32_t)hit_K), zeros.data());
+        guard_ops.push_back(zi);
+        guards.push_back({hit_K, g});
+        gv = g;
+      }
+      out.push_back(add_op(m, OpKind::Extract, 0, {gv, idx},
+                           {add_value(m, Type::scalar())}, 0, 0,
+                           kMayThrow | kKeepUnread));
+    };
+
+    for (OpId oi : old) {
+      if (std::find(part_cs.begin(), part_cs.end(), oi) != part_cs.end()) {
+        const Op op = m.op(oi);
+        const ValueId src = m.in(op, 0);
+        const Type& cs_t = m.type(m.out(op, 0));
+        const int64_t M = cs_t.size();
+        const double zero_d = 0.0;
+        const auto [zi, z] = new_const(m, Type::scalar(), &zero_d);
+        out.push_back(zi);
+        ValueId acc = z;
+        bool any_var = false;
+        vector<ValueId> ce;
+        ce.reserve((size_t)M);
+        for (int64_t k = 0; k < M; ++k) {
+          const ValueId ek = emit_scalar_lane(m, I, hit_r, out, src, k, 0);
+          any_var = any_var || m.type(ek).has(kStaticVar);
+          Type yt = Type::scalar(Elem::F64);
+          yt.flags = any_var ? (cs_t.flags & kStaticVar) : 0;
+          const ValueId y = add_value(m, yt);
+          out.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                               {acc, ek}, {y}));
+          acc = y;
+          ce.push_back(y);
+        }
+        cs_map.push_back({oi, std::move(ce)});
+        continue;
+      }
+      if (oi == hit_ci) {
+        for (size_t k = 0; k < parts.size(); ++k) {
+          if (!part_cs[k].valid()) {
+            elems.push_back(parts[k]);
+            continue;
+          }
+          for (const auto& [coi, ce] : cs_map) {
+            if (coi == part_cs[k]) {
+              elems.insert(elems.end(), ce.begin(), ce.end());
+              break;
+            }
+          }
+        }
+        continue;
+      }
+      const Op u = m.op(oi);
+      if (u.n_in >= 1 && m.in(u, 0) == cat_v && u.n_out == 1) {
+        const ValueId dst = m.out(u, 0);
+        const Type dst_t = m.type(dst);
+        if (u.kind == OpKind::Extract) {
+          const ValueId idx = m.in(u, 1);
+          double c = 0.0;
+          if (const_scalar(m, I, idx, &c) && c == std::trunc(c) && c >= 0.0 &&
+              c < (double)hit_K) {
+            rm.set(dst, elems[(size_t)c]);
+            continue;
+          }
+          if (u.flags & kMayThrow) emit_guard(idx);
+          if (hit_K == 1) {
+            rm.set(dst, elems[0]);
+            continue;
+          }
+          const IndexForm f = index_form(m, I, idx);
+          const Elem ie = m.type(f.x).elem;
+          ValueId cur = elems[0];
+          bool any_var = m.type(elems[0]).has(kStaticVar);
+          for (int64_t k = 1; k < hit_K; ++k) {
+            const double ck = (double)(k - f.off);
+            const auto [ci_k, cv] = new_const(m, Type::scalar(ie), &ck);
+            out.push_back(ci_k);
+            const ValueId eq = add_value(m, Type::scalar(Elem::I1));
+            out.push_back(
+                add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Eq, {f.x, cv}, {eq}));
+            any_var = any_var || m.type(elems[(size_t)k]).has(kStaticVar);
+            Type yt = Type::scalar(Elem::F64);
+            yt.flags = any_var ? (dst_t.flags & kStaticVar) : 0;
+            const ValueId y = (k + 1 == hit_K) ? dst : add_value(m, yt);
+            out.push_back(
+                add_op(m, OpKind::Select, 0, {eq, elems[(size_t)k], cur}, {y}));
+            cur = y;
+          }
+          continue;
+        }
+        if (is_lse_reduce(m, u)) {
+          rm.set(dst, emit_inline_short_lse(m, out, elems, dst_t,
+                                            /*known_finite=*/false));
+          continue;
+        }
+        const double zero_d = 0.0;
+        const auto [zi, z] = new_const(m, Type::scalar(), &zero_d);
+        out.push_back(zi);
+        ValueId acc = z;
+        bool any_var = false;
+        for (size_t k = 0; k < elems.size(); ++k) {
+          any_var = any_var || m.type(elems[k]).has(kStaticVar);
+          Type yt = Type::scalar(Elem::F64);
+          yt.flags = any_var ? (dst_t.flags & kStaticVar) : 0;
+          const ValueId y = (k + 1 == elems.size()) ? dst : add_value(m, yt);
+          out.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                               {acc, elems[k]}, {y}));
+          acc = y;
+        }
+        continue;
+      }
+      out.push_back(oi);
+    }
+    m.region(hit_r).ops = std::move(out);
+    pass_detail::apply_remap(m, fn_idx, rm);
+    ++done;
+  }
+  return done;
+}
+#undef STANLI_SROA_COLD
+
 }  // namespace
 
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
@@ -2480,12 +2819,16 @@ int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
   int extra = drop_dead_extract_after_insert(m, fn_idx);
   vector<OpId> wo_guard_ops;
   extra += drop_write_only_carried_slots(m, fn_idx, guards, wo_guard_ops);
+  extra += inline_short_concat_sums(m, fn_idx);
+  const int cs_lse =
+      inline_short_concat_cumsum_lse(m, fn_idx, guards, wo_guard_ops);
+  extra += cs_lse;
   if (!wo_guard_ops.empty()) {
     vector<OpId>& top = m.region(m.functions[fn_idx].body).ops;
     top.insert(top.begin(), wo_guard_ops.begin(), wo_guard_ops.end());
   }
-  extra += inline_short_concat_sums(m, fn_idx);
   if (extra > 0) pass_dce_and_cleanup(m, fn_idx);
+  if (cs_lse > 0) pass_detail::mark_block_loops(m, fn_idx);
   return done;
 }
 

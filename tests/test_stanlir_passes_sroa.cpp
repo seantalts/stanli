@@ -1828,6 +1828,162 @@ void test_drop_write_only_carried_slots() {
   }
 }
 
+void test_inline_short_concat_cumsum_lse() {
+  auto make_cumsum_site = [](Builder& b, int32_t len, bool is_2d = false) {
+    KernelSite site;
+    const std::vector<int32_t> idata =
+        is_2d ? std::vector<int32_t>{1, len, 1} : std::vector<int32_t>{};
+    if (!bind_kernel_site(OP_CUMSUM, 0, {len}, len, idata, nullptr, &site))
+      throw std::runtime_error("no OP_CUMSUM kernel");
+    site.adjoint_mask = 1;
+    return b.add_site(std::move(site));
+  };
+  // 1. Short 1D OP_CUMSUM + Concat + dynamic Extract + LogSumExp inside a For
+  //    loop (acat pattern): OP_CUMSUM, Concat, and Reduce all disappear and
+  //    the loop matches exact lp/grad (within 1e-14 for short-LSE
+  //    reassociation).
+  {
+    const std::vector<double> ys = {0.0, 2.0, 1.0, 3.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId mu = b.param(Type::scalar());
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId y = b.data(Type::vec(4), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId t, const std::vector<ValueId>&) {
+                       const ValueId idx =
+                           b.cast(CastOp::ToI32, b.extract(y, {t}));
+                       const ValueId diff = b.binary(BinaryOp::Sub, mu, th);
+                       const ValueId cs =
+                           b.call_kernel(sid, {diff}, {Type::vec(3)})[0];
+                       const ValueId p = b.concat({b.constant(0.0), cs});
+                       const ValueId picked = b.extract(p, {idx});
+                       const ValueId lse = b.reduce(ReduceOp::LogSumExp, p);
+                       b.target_add(b.binary(BinaryOp::Sub, picked, lse));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        ys);
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("acat cumsum concat gone", count(after, OpKind::Concat), 0);
+    expect_count("acat cumsum call gone", count(after, OpKind::CallKernel), 0);
+    expect_count("acat cumsum lse gone", count(after, OpKind::Reduce), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const std::vector<double> p0 = {0.4, -0.5, 0.2, 1.1};
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("acat parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("inline short concat cumsum lse (acat)", before, after,
+                 {p0, {-1.2, 0.3, -0.8, 0.5}}, /*rtol=*/1e-14);
+  }
+  // 2. Constant-offset Gather feeding Binary feeding OP_CUMSUM (acat_cs
+  //    pattern): Gather, OP_CUMSUM, Concat, and Reduce all disappear and
+  //    kMayThrow moves to the scalar Extracts.
+  {
+    const std::vector<double> ys = {0.0, 3.0, 1.0, 2.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId mu = b.param(Type::scalar());
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId tbl = b.param(Type::vec(12));
+          const ValueId y = b.data(Type::vec(4), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId offs = b.constant_vec({0.0, 4.0, 8.0});
+          b.module().types[offs.v] = Type::vec(3, Elem::I32);
+          b.for_loop(
+              i32(b, 0), i32(b, 3), {},
+              [&](ValueId t, const std::vector<ValueId>&) {
+                const ValueId idx = b.cast(CastOp::ToI32, b.extract(y, {t}));
+                const ValueId gidx = b.binary(BinaryOp::IAdd, offs, t);
+                const ValueId gv = b.gather(tbl, gidx);
+                b.module().or_op_flags(
+                    OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+                    kMayThrow);
+                const ValueId diff = b.binary(BinaryOp::Sub, mu,
+                                              b.binary(BinaryOp::Sub, th, gv));
+                const ValueId cs =
+                    b.call_kernel(sid, {diff}, {Type::vec(3)})[0];
+                const ValueId p = b.concat({b.constant(0.0), cs});
+                const ValueId picked = b.extract(p, {idx});
+                const ValueId lse = b.reduce(ReduceOp::LogSumExp, p);
+                b.target_add(b.binary(BinaryOp::Sub, picked, lse));
+                return std::vector<ValueId>{};
+              });
+        },
+        ys);
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("acat_cs gather gone", count(after, OpKind::Gather), 0);
+    expect_count("acat_cs concat gone", count(after, OpKind::Concat), 0);
+    expect_count("acat_cs cumsum call gone", count(after, OpKind::CallKernel),
+                 0);
+    expect_count("acat_cs lse gone", count(after, OpKind::Reduce), 0);
+    std::vector<double> p0(16, 0.1);
+    p0[0] = 0.3;
+    p0[1] = -0.2;
+    p0[2] = 0.5;
+    p0[3] = 0.9;
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("acat_cs parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("inline short concat cumsum lse (acat_cs)", before, after,
+                 {p0}, /*rtol=*/1e-14);
+  }
+  // 3. Unproven out-of-range Extract index keeps a kMayThrow | kKeepUnread
+  //    guard and preserves throwing behavior.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId idx = b.data(Type::scalar(Elem::I32), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId cs = b.call_kernel(sid, {th}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          const ValueId picked = b.extract(p, {idx});
+          b.module().or_op_flags(
+              OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+          b.target_add(picked);
+        },
+        {9.0});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("oob cumsum concat gone", count(after, OpKind::Concat), 0);
+    expect_count("oob cumsum call gone", count(after, OpKind::CallKernel), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, {0.1, 0.2, 0.3});
+    const auto ra = evaluate(*ca, {0.1, 0.2, 0.3});
+    expect_true("oob extract throw preserved", rb.threw && ra.threw);
+  }
+  // 4. 2D OP_CUMSUM (idata.size() == 3) is left untouched.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const uint32_t sid = make_cumsum_site(b, 3, /*is_2d=*/true);
+          const ValueId cs = b.call_kernel(sid, {th}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          b.target_add(b.reduce(ReduceOp::LogSumExp, p));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("2d cumsum kept", count(after, OpKind::CallKernel), 1);
+    expect_count("2d cumsum concat kept", count(after, OpKind::Concat), 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1858,5 +2014,7 @@ int main() {
            test_local_short_lse_dead_drop_chain},
           {"dead_extract_after_insert", test_dead_extract_after_insert},
           {"drop_write_only_carried_slots", test_drop_write_only_carried_slots},
+          {"inline_short_concat_cumsum_lse",
+           test_inline_short_concat_cumsum_lse},
       });
 }
