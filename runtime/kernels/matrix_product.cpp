@@ -751,13 +751,11 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
         }
       } else {
         ScratchMark mark(ctx_scratch(ctx));
-        MapM tmp(mark.alloc<double>(static_cast<size_t>(ra) *
-                                    static_cast<size_t>(ca)),
-                 ra, ca);
-        CMapM B(B_ptr, ca, 1);
-        CMapM dO(dO_ptr, ra, 1);
-        tmp.noalias() = dO * B.transpose();
-        MapM(dA_ptr, ra, ca) += tmp;
+        double* tmp = mark.alloc<double>(static_cast<size_t>(ra) *
+                                         static_cast<size_t>(ca));
+        eigen_dgemm_into(tmp, ra, ca, 1, dO_ptr, ra, false, B_ptr, ca, true,
+                         1.0, 0.0);
+        for (int64_t i = 0; i < ra * ca; ++i) dA_ptr[i] += tmp[i];
       }
     }
     if (ctx.in_adj[1].data) {
@@ -770,11 +768,10 @@ void gemm_bwd_dynamic(KernelCtx& ctx) {
         }
       } else {
         ScratchMark mark(ctx_scratch(ctx));
-        MapM tmp(mark.alloc<double>(static_cast<size_t>(ca)), ca, 1);
-        CMapM A(A_ptr, ra, ca);
-        CMapM dO(dO_ptr, ra, 1);
-        tmp.noalias() = A.transpose() * dO;
-        MapM(dB_ptr, ca, 1) += tmp;
+        double* tmp = mark.alloc<double>(static_cast<size_t>(ca));
+        eigen_dgemm_into(tmp, ca, 1, ra, A_ptr, ra, true, dO_ptr, ra, false,
+                         1.0, 0.0);
+        for (int64_t i = 0; i < ca; ++i) dB_ptr[i] += tmp[i];
       }
     }
     return;

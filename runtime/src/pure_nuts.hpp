@@ -9,6 +9,7 @@
 #ifndef STANLI_PURE_NUTS_HPP
 #define STANLI_PURE_NUTS_HPP
 
+#include <stanli/eigen_instances.hpp>  // first: see the header
 #include <stan/callbacks/logger.hpp>
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/log_sum_exp.hpp>
@@ -236,13 +237,26 @@ class dense_e_metric
     return Eigen::VectorXd::Zero(this->model_.num_params_r());
   }
   Eigen::VectorXd dtau_dp(stan::mcmc::dense_e_point& z) override {
-    return z.inv_e_metric_ * z.p;
+    const Eigen::Index m = z.inv_e_metric_.rows();
+    Eigen::VectorXd out(m);
+    stanli::eigen_dgemm_into(out.data(), m, 1, z.inv_e_metric_.cols(),
+                             z.inv_e_metric_.data(), m, false, z.p.data(),
+                             z.p.size(), false, 1.0, 0.0);
+    return out;
   }
   void dtau_dp_into(stan::mcmc::dense_e_point& z, Eigen::VectorXd& out) const {
-    out.noalias() = z.inv_e_metric_ * z.p;
+    const Eigen::Index m = z.inv_e_metric_.rows();
+    out.resize(m);
+    stanli::eigen_dgemm_into(out.data(), m, 1, z.inv_e_metric_.cols(),
+                             z.inv_e_metric_.data(), m, false, z.p.data(),
+                             z.p.size(), false, 1.0, 0.0);
   }
   void advance_q(stan::mcmc::dense_e_point& z, double epsilon) {
-    tmp_.noalias() = z.inv_e_metric_ * z.p;
+    const Eigen::Index m = z.inv_e_metric_.rows();
+    tmp_.resize(m);
+    stanli::eigen_dgemm_into(tmp_.data(), m, 1, z.inv_e_metric_.cols(),
+                             z.inv_e_metric_.data(), m, false, z.p.data(),
+                             z.p.size(), false, 1.0, 0.0);
     z.q.noalias() += epsilon * tmp_;
   }
   Eigen::VectorXd dphi_dq(stan::mcmc::dense_e_point& z,
