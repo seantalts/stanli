@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -48,7 +49,9 @@ struct SmallIdMap {
   std::vector<uint64_t> vals;
   bool dense = false;
 
-  void ensure_dense(uint32_t k) {
+  [[gnu::noinline]] ~SmallIdMap() = default;
+
+  [[gnu::noinline]] void ensure_dense(uint32_t k) {
     if (!dense) {
       uint32_t max_id = k;
       for (const auto& kv : flat)
@@ -68,7 +71,7 @@ struct SmallIdMap {
     }
   }
 
-  const uint64_t* find(uint32_t k) const {
+  [[gnu::noinline]] const uint64_t* find(uint32_t k) const {
     if (dense) return (k < present.size() && present[k]) ? &vals[k] : nullptr;
     for (const auto& kv : flat)
       if (kv.first == k) return &kv.second;
@@ -88,7 +91,7 @@ struct SmallIdMap {
     return ValueId{static_cast<uint32_t>(at(k))};
   }
 
-  bool set(uint32_t k, uint64_t v) {
+  [[gnu::noinline]] bool set(uint32_t k, uint64_t v) {
     if (dense) {
       ensure_dense(k);
       const bool is_new = present[k] == 0;
@@ -118,6 +121,87 @@ struct SmallIdMap {
 
   bool insert(uint32_t k) { return set(k, 1); }
 };
+
+[[gnu::noinline]] ValueId rp_add_value(Module& m, Type t) {
+  return pass_detail::add_value(m, t);
+}
+
+[[gnu::noinline]] OpId rp_add_op_span(Module& m, OpKind kind, uint16_t sub,
+                                      const ValueId* ins, size_t n_in,
+                                      const ValueId* outs, size_t n_out,
+                                      uint32_t aux = 0, uint8_t law = 0,
+                                      uint8_t flags = 0) {
+  Op op;
+  op.kind = kind;
+  op.sub = sub;
+  op.law = law;
+  op.flags = flags;
+  op.aux = aux;
+  op.n_in = (uint16_t)n_in;
+  op.n_out = (uint16_t)n_out;
+  op.first_in = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), ins, ins + n_in);
+  op.first_out = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), outs, outs + n_out);
+  return m.add_op(op);
+}
+
+[[gnu::noinline]] OpId rp_add_op(Module& m, OpKind kind, uint16_t sub,
+                                 std::initializer_list<ValueId> ins,
+                                 std::initializer_list<ValueId> outs,
+                                 uint32_t aux = 0, uint8_t law = 0,
+                                 uint8_t flags = 0) {
+  return rp_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.begin(),
+                        outs.size(), aux, law, flags);
+}
+
+[[gnu::noinline]] OpId rp_add_op_vec(Module& m, OpKind kind, uint16_t sub,
+                                     const std::vector<ValueId>& ins,
+                                     const std::vector<ValueId>& outs,
+                                     uint32_t aux = 0, uint8_t law = 0,
+                                     uint8_t flags = 0) {
+  return rp_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.data(),
+                        outs.size(), aux, law, flags);
+}
+
+[[gnu::noinline]] std::pair<OpId, ValueId> rp_new_const(Module& m, Type t,
+                                                        const double* x) {
+  t.flags = kData;
+  const ValueId y = rp_add_value(m, t);
+  const uint32_t at = (uint32_t)m.pool.size();
+  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  return {rp_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at), y};
+}
+
+[[gnu::noinline]] uint32_t rp_push_site(Module& m, KernelSite s) {
+  const uint32_t id = (uint32_t)m.sites.size();
+  m.sites.push_back(std::move(s));
+  return id;
+}
+
+[[gnu::noinline]] OpId rp_emit_cat_logit(Module& m, int64_t rows, int64_t K,
+                                         bool act_v, ValueId y_p, ValueId v_p,
+                                         ValueId o_new) {
+  auto desc =
+      std::make_shared<RowPanelCatLogitDesc>(RowPanelCatLogitDesc{rows, K});
+  KernelSite s;
+  s.opcode = OP_CATEGORICAL;
+  s.n_in = 2;
+  s.forward = &rp_cat_logit_fwd;
+  s.backward = act_v ? &rp_cat_logit_bwd : nullptr;
+  s.primal_reads = &rp_cat_logit_reads;
+  s.adjoint_mask = act_v ? 0x2 : 0x0;
+  s.scratch_len = rows;
+  s.may_throw = true;
+  s.noexcept_call = false;
+  s.udata = std::move(desc);
+  s.in_len[0] = rows;
+  s.in_len[1] = rows * K;
+  s.out_len = 1;
+  const uint32_t sid = rp_push_site(m, std::move(s));
+  return rp_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                   {y_p, v_p}, {o_new}, sid);
+}
 
 // Returns the number of rows and columns of a rank-1 or rank-2 F64 value, or
 // false if not a matrix/vector.
@@ -885,14 +969,13 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     s.in_len[0] = ot.size();
     s.in_len[1] = 1;
     s.out_len = rows * c;
-    const uint32_t sid = static_cast<uint32_t>(m.sites.size());
-    m.sites.push_back(std::move(s));
+    const uint32_t sid = rp_push_site(m, std::move(s));
 
     const Type pt = panel_type(ot, plan.N, rows);
-    const ValueId pv = pass_detail::add_value(m, pt);
-    out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
-                                          (uint16_t)KernelCall::Forward,
-                                          {orig, p_val}, {pv}, sid));
+    const ValueId pv = rp_add_value(m, pt);
+    out_ops.push_back(rp_add_op(m, OpKind::CallKernel,
+                                (uint16_t)KernelCall::Forward, {orig, p_val},
+                                {pv}, sid));
     sliced_ext.set(orig.v, pv.v);
     return pv;
   };
@@ -940,15 +1023,14 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       s.in_len[1] = ca * cb;
       s.in_len[2] = 1;
       s.out_len = rows * cb;
-      const uint32_t sid = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(s));
+      const uint32_t sid = rp_push_site(m, std::move(s));
 
       const ValueId o_orig = m.out(op, 0);
       const ValueId o_new =
-          pass_detail::add_value(m, panel_type(m.type(o_orig), plan.N, rows));
-      out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
-                                            (uint16_t)KernelCall::Forward,
-                                            {X, B, p_val}, {o_new}, sid));
+          rp_add_value(m, panel_type(m.type(o_orig), plan.N, rows));
+      out_ops.push_back(rp_add_op(m, OpKind::CallKernel,
+                                  (uint16_t)KernelCall::Forward, {X, B, p_val},
+                                  {o_new}, sid));
       vmap.set(o_orig.v, o_new.v);
       continue;
     }
@@ -968,31 +1050,9 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       const ValueId v_p = vmap.at_val(v_src_orig.v);
       const int64_t K = plan.sunk_cols.at_i64(v_src_orig.v);
       const bool act_v = I.act(v_src_orig);
-
-      auto desc =
-          std::make_shared<RowPanelCatLogitDesc>(RowPanelCatLogitDesc{rows, K});
-      KernelSite s;
-      s.opcode = OP_CATEGORICAL;
-      s.n_in = 2;
-      s.forward = &rp_cat_logit_fwd;
-      s.backward = act_v ? &rp_cat_logit_bwd : nullptr;
-      s.primal_reads = &rp_cat_logit_reads;
-      s.adjoint_mask = act_v ? 0x2 : 0x0;
-      s.scratch_len = rows;
-      s.may_throw = true;
-      s.noexcept_call = false;
-      s.udata = std::move(desc);
-      s.in_len[0] = rows;
-      s.in_len[1] = rows * K;
-      s.out_len = 1;
-      const uint32_t sid = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(s));
-
       const ValueId o_orig = m.out(op, 0);
-      const ValueId o_new = pass_detail::add_value(m, m.type(o_orig));
-      out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
-                                            (uint16_t)KernelCall::Forward,
-                                            {y_p, v_p}, {o_new}, sid));
+      const ValueId o_new = rp_add_value(m, m.type(o_orig));
+      out_ops.push_back(rp_emit_cat_logit(m, rows, K, act_v, y_p, v_p, o_new));
       vmap.set(o_orig.v, o_new.v);
       continue;
     }
@@ -1020,7 +1080,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       const Type ot = (m.type(o_orig).size() == 1)
                           ? m.type(o_orig)
                           : panel_type(m.type(o_orig), plan.N, rows);
-      const ValueId o_new = pass_detail::add_value(m, ot);
+      const ValueId o_new = rp_add_value(m, ot);
 
       KernelSite ns;
       if (orig_s.opcode == OP_GEMM) {
@@ -1055,11 +1115,10 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
         ns.noexcept_call = orig_s.noexcept_call;
         ns.primal_read_mask = orig_s.primal_read_mask;
       }
-      const uint32_t sid = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(ns));
-      out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
-                                            (uint16_t)KernelCall::Forward, ins,
-                                            {o_new}, sid, op.law, op.flags));
+      const uint32_t sid = rp_push_site(m, std::move(ns));
+      out_ops.push_back(rp_add_op_vec(m, OpKind::CallKernel,
+                                      (uint16_t)KernelCall::Forward, ins,
+                                      {o_new}, sid, op.law, op.flags));
       vmap.set(o_orig.v, o_new.v);
       continue;
     }
@@ -1072,9 +1131,9 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     const Type ot = (m.type(o_orig).size() == 1)
                         ? m.type(o_orig)
                         : panel_type(m.type(o_orig), plan.N, rows);
-    const ValueId o_new = pass_detail::add_value(m, ot);
-    out_ops.push_back(pass_detail::add_op(m, op.kind, op.sub, ins, {o_new},
-                                          op.aux, op.law, op.flags));
+    const ValueId o_new = rp_add_value(m, ot);
+    out_ops.push_back(rp_add_op_vec(m, op.kind, op.sub, ins, {o_new}, op.aux,
+                                    op.law, op.flags));
     vmap.set(o_orig.v, o_new.v);
   }
 
@@ -1085,38 +1144,17 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       const ValueId y_p = resolve_in(fc.y_val);
       const ValueId v_p = vmap.at_val(fc.v_src.v);
       const bool act_v = I.act(fc.v_src);
-      auto desc = std::make_shared<RowPanelCatLogitDesc>(
-          RowPanelCatLogitDesc{rows, fc.K});
-      KernelSite s;
-      s.opcode = OP_CATEGORICAL;
-      s.n_in = 2;
-      s.forward = &rp_cat_logit_fwd;
-      s.backward = act_v ? &rp_cat_logit_bwd : nullptr;
-      s.primal_reads = &rp_cat_logit_reads;
-      s.adjoint_mask = act_v ? 0x2 : 0x0;
-      s.scratch_len = rows;
-      s.may_throw = true;
-      s.noexcept_call = false;
-      s.udata = std::move(desc);
-      s.in_len[0] = rows;
-      s.in_len[1] = rows * fc.K;
-      s.out_len = 1;
-      const uint32_t sid = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(s));
-      const ValueId lp_p = pass_detail::add_value(m, Type::scalar(Elem::F64));
-      out_ops.push_back(pass_detail::add_op(m, OpKind::CallKernel,
-                                            (uint16_t)KernelCall::Forward,
-                                            {y_p, v_p}, {lp_p}, sid));
+      const ValueId lp_p = rp_add_value(m, Type::scalar(Elem::F64));
       out_ops.push_back(
-          pass_detail::add_op(m, OpKind::TargetAdd, 0, {lp_p}, {}));
+          rp_emit_cat_logit(m, rows, fc.K, act_v, y_p, v_p, lp_p));
+      out_ops.push_back(rp_add_op(m, OpKind::TargetAdd, 0, {lp_p}, {}));
     }
     return;
   }
   const Op sop = m.op(plan.sink);
   const ValueId sink_in = resolve_in(m.in(sop, 0));
-  out_ops.push_back(pass_detail::add_op(m, OpKind::TargetAdd, sop.sub,
-                                        {sink_in}, {}, sop.aux, sop.law,
-                                        sop.flags));
+  out_ops.push_back(rp_add_op(m, OpKind::TargetAdd, sop.sub, {sink_in}, {},
+                              sop.aux, sop.law, sop.flags));
 }
 
 bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
@@ -1130,22 +1168,21 @@ bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
   const double d_zero = 0.0;
   const double d_hi = static_cast<double>(n_full - 1);
   const auto [c_lo_op, c_lo] =
-      pass_detail::new_const(m, Type::scalar(Elem::I32), &d_zero);
-  const auto [c_hi_op, c_hi] =
-      pass_detail::new_const(m, Type::scalar(Elem::I32), &d_hi);
+      rp_new_const(m, Type::scalar(Elem::I32), &d_zero);
+  const auto [c_hi_op, c_hi] = rp_new_const(m, Type::scalar(Elem::I32), &d_hi);
 
   // Build full panel loop body region.
   const RegionId body_r{static_cast<uint32_t>(m.regions.size())};
   m.regions.emplace_back();
-  const ValueId iv = pass_detail::add_value(m, Type::scalar(Elem::I32));
+  const ValueId iv = rp_add_value(m, Type::scalar(Elem::I32));
   m.region(body_r).args.push_back(iv);
   std::vector<OpId> body_ops;
   emit_panel_ops(m, I, plan, plan.B_n, /*base_row=*/0, iv, body_ops);
-  body_ops.push_back(pass_detail::add_op(m, OpKind::Yield, 0, {}, {}));
+  body_ops.push_back(rp_add_op(m, OpKind::Yield, 0, {}, {}));
   m.region(body_r).ops = std::move(body_ops);
 
-  const OpId for_op = pass_detail::add_op(m, OpKind::For, 0, {c_lo, c_hi}, {},
-                                          0, kForRowPanel, 0);
+  const OpId for_op =
+      rp_add_op(m, OpKind::For, 0, {c_lo, c_hi}, {}, 0, kForRowPanel, 0);
   m.set_op_region(for_op, body_r, 1);
 
   std::vector<OpId> replacement{c_lo_op, c_hi_op, for_op};

@@ -34,6 +34,105 @@ namespace ir {
 using namespace pass_detail;
 
 namespace {
+[[gnu::noinline]] ValueId pd_add_value(Module& m, Type t) {
+  return pass_detail::add_value(m, t);
+}
+[[gnu::noinline]] OpId pd_add_op_span(Module& m, OpKind kind, uint16_t sub,
+                                      const ValueId* ins, size_t n_in,
+                                      const ValueId* outs, size_t n_out,
+                                      uint32_t aux = 0, uint8_t law = 0,
+                                      uint8_t flags = 0) {
+  Op op;
+  op.kind = kind;
+  op.sub = sub;
+  op.law = law;
+  op.flags = flags;
+  op.aux = aux;
+  op.n_in = (uint16_t)n_in;
+  op.n_out = (uint16_t)n_out;
+  op.first_in = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), ins, ins + n_in);
+  op.first_out = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), outs, outs + n_out);
+  return m.add_op(op);
+}
+[[gnu::noinline]] OpId pd_add_op(Module& m, OpKind kind, uint16_t sub,
+                                 std::initializer_list<ValueId> ins,
+                                 std::initializer_list<ValueId> outs,
+                                 uint32_t aux = 0, uint8_t law = 0,
+                                 uint8_t flags = 0) {
+  return pd_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.begin(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId pd_add_op_vv(Module& m, OpKind kind, uint16_t sub,
+                                    const std::vector<ValueId>& ins,
+                                    const std::vector<ValueId>& outs,
+                                    uint32_t aux = 0, uint8_t law = 0,
+                                    uint8_t flags = 0) {
+  return pd_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.data(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId pd_add_op_vi(Module& m, OpKind kind, uint16_t sub,
+                                    const std::vector<ValueId>& ins,
+                                    std::initializer_list<ValueId> outs,
+                                    uint32_t aux = 0, uint8_t law = 0,
+                                    uint8_t flags = 0) {
+  return pd_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.begin(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId pd_add_op_iv(Module& m, OpKind kind, uint16_t sub,
+                                    std::initializer_list<ValueId> ins,
+                                    const std::vector<ValueId>& outs,
+                                    uint32_t aux = 0, uint8_t law = 0,
+                                    uint8_t flags = 0) {
+  return pd_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.data(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId pd_const_op_for(Module& m, ValueId y, const double* x) {
+  const uint32_t at = (uint32_t)m.pool.size();
+  m.pool.insert(m.pool.end(), x, x + m.type(y).size());
+  return pd_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at);
+}
+[[gnu::noinline]] std::pair<OpId, ValueId> pd_new_const(Module& m, Type t,
+                                                        const double* x) {
+  t.flags = kData;
+  const ValueId y = pd_add_value(m, t);
+  return {pd_const_op_for(m, y, x), y};
+}
+[[gnu::noinline]] ValueId pd_emit_val_op(Module& m, vector<OpId>& out,
+                                         OpKind kind, uint16_t sub,
+                                         std::initializer_list<ValueId> ins,
+                                         Type ot, uint32_t aux = 0,
+                                         uint8_t law = 0, uint8_t flags = 0) {
+  const ValueId y = pd_add_value(m, ot);
+  out.push_back(pd_add_op_span(m, kind, sub, ins.begin(), ins.size(), &y, 1,
+                               aux, law, flags));
+  return y;
+}
+[[gnu::noinline]] uint32_t pd_push_site(Module& m, KernelSite s) {
+  const uint32_t id = (uint32_t)m.sites.size();
+  m.sites.push_back(std::move(s));
+  return id;
+}
+[[gnu::noinline]] bool pd_split_same_sign(double& hi_c, double& lo_c,
+                                          bool check_sign) {
+  if (!check_sign || lo_c == 0.0 || hi_c == 0.0 ||
+      std::signbit(lo_c) == std::signbit(hi_c))
+    return true;
+  const double hi2 = std::nextafter(hi_c, 0.0);
+  const double lo2 = (hi_c - hi2) + lo_c;
+  if (std::isfinite(hi2) && std::isfinite(lo2) && hi2 != 0.0 &&
+      std::signbit(hi2) == std::signbit(hi_c) &&
+      (lo2 == 0.0 || std::signbit(lo2) == std::signbit(hi_c))) {
+    hi_c = hi2;
+    lo_c = lo2;
+    return true;
+  }
+  return false;
+}
+}  // namespace
+
+namespace {
 using std::vector;
 }  // namespace
 
@@ -68,15 +167,15 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
       if (positions.size() < 2) continue;
       const ValueId v{vid};
       const double k = (double)positions.size();
-      const auto kc = new_const(m, Type::scalar(), &k);
+      const auto kc = pd_new_const(m, Type::scalar(), &k);
       Type pt = m.type(v);
       pt.flags = (uint8_t)(pt.flags & kStaticVar);
-      const ValueId prod = add_value(m, pt);
-      const OpId mul = add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                              {v, kc.second}, {prod});
+      const ValueId prod = pd_add_value(m, pt);
+      const OpId mul = pd_add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                                 {v, kc.second}, {prod});
       const OpId first = ops[positions[0]];
-      const OpId ta =
-          add_op(m, OpKind::TargetAdd, 0, {prod}, {}, 0, 0, m.op(first).flags);
+      const OpId ta = pd_add_op(m, OpKind::TargetAdd, 0, {prod}, {}, 0, 0,
+                                m.op(first).flags);
       replace[positions[0]] = {kc.first, mul, ta};
       any_replace = true;
       for (size_t q = 1; q < positions.size(); ++q) gone[positions[q]] = 1;
@@ -186,12 +285,11 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
     st.flags = flags;
     vector<OpId> emitted;
     const double zero = 0.0;
-    const auto zc = new_const(m, Type::scalar(), &zero);
+    const auto zc = pd_new_const(m, Type::scalar(), &zero);
     emitted.push_back(zc.first);
     const auto add = [&](ValueId a, ValueId b) {
-      const ValueId out = add_value(m, st);
-      emitted.push_back(
-          add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add, {a, b}, {out}));
+      const ValueId out = pd_emit_val_op(m, emitted, OpKind::Binary,
+                                         (uint16_t)BinaryOp::Add, {a, b}, st);
       return out;
     };
     const auto term = [&](int64_t i) { return run.terms[(size_t)i]; };
@@ -236,8 +334,8 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
     };
     const ValueId total = pairwise(pairwise, 0, (int64_t)run.terms.size());
     const OpId last = ops[run.at.back()];
-    emitted.push_back(
-        add_op(m, OpKind::TargetAdd, 0, {total}, {}, 0, 0, m.op(last).flags));
+    emitted.push_back(pd_add_op(m, OpKind::TargetAdd, 0, {total}, {}, 0, 0,
+                                m.op(last).flags));
     for (size_t k = 0; k + 1 < run.at.size(); ++k) gone[run.at[k]] = 1;
     replace[run.at.back()] = std::move(emitted);
     if (stats) stats->target_terms_summed += (int)run.terms.size();
@@ -282,7 +380,7 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
       return j;
     const Op dop = m.op(d);
     if (dop.kind == OpKind::Const) {
-      const auto c = new_const(m, m.type(j), m.pool.data() + dop.aux);
+      const auto c = pd_new_const(m, m.type(j), m.pool.data() + dop.aux);
       pre.push_back(c.first);
       return c.second;
     }
@@ -871,15 +969,15 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
         ops.push_back(target);
       } else {
         const double kd = (double)k;
-        const auto kc = new_const(m, Type::scalar(), &kd);
+        const auto kc = pd_new_const(m, Type::scalar(), &kd);
         Type pt = m.type(v);
         pt.flags = (uint8_t)(pt.flags & kStaticVar);
-        const ValueId prod = add_value(m, pt);
+        const ValueId prod = pd_add_value(m, pt);
         ops.push_back(kc.first);
-        ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                             {v, kc.second}, {prod}));
+        ops.push_back(pd_add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                                {v, kc.second}, {prod}));
         ops.push_back(
-            add_op(m, OpKind::TargetAdd, 0, {prod}, {}, 0, 0, top.flags));
+            pd_add_op(m, OpKind::TargetAdd, 0, {prod}, {}, 0, 0, top.flags));
       }
     }
     replace[li.v] = std::move(ops);
@@ -1321,25 +1419,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                   if (ds.sum != 0.0 || ds.comp != 0.0) {
                     double hi_c = ds.sum;
                     double lo_c = std::isfinite(ds.comp) ? ds.comp : 0.0;
-                    bool ok_split = true;
-                    // If inv may be +/-Inf and hi_c/lo_c have opposite signs,
-                    // shift hi_c by 1 ULP toward 0 so both non-zero parts share
-                    // the same sign and cannot form (+Inf) + (-Inf) = NaN.
-                    if (lo_c != 0.0 && !inv_finite && hi_c != 0.0 &&
-                        std::signbit(lo_c) != std::signbit(hi_c)) {
-                      const double hi2 = std::nextafter(hi_c, 0.0);
-                      const double lo2 = (hi_c - hi2) + lo_c;
-                      if (std::isfinite(hi2) && std::isfinite(lo2) &&
-                          hi2 != 0.0 &&
-                          std::signbit(hi2) == std::signbit(hi_c) &&
-                          (lo2 == 0.0 ||
-                           std::signbit(lo2) == std::signbit(hi_c))) {
-                        hi_c = hi2;
-                        lo_c = lo2;
-                      } else {
-                        ok_split = false;
-                      }
-                    }
+                    bool ok_split = pd_split_same_sign(hi_c, lo_c, !inv_finite);
                     if (ok_split) {
                       if (hi_c != 0.0) {
                         const double coeff = neg ? -hi_c : hi_c;
@@ -1392,26 +1472,11 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                   if (ds.sum != 0.0 || ds.comp != 0.0) {
                     double hi_c = ds.sum;
                     double lo_c = std::isfinite(ds.comp) ? ds.comp : 0.0;
-                    bool ok_split = true;
                     const bool inv_pos_finite =
                         prove_prop_at(m, I, li, b, ValProp::Finite) &&
                         prove_bound_at(m, I, li, b, /*is_lower=*/true, 0.0,
                                        /*strict=*/true);
-                    if (lo_c != 0.0 && hi_c != 0.0 &&
-                        std::signbit(lo_c) != std::signbit(hi_c)) {
-                      const double hi2 = std::nextafter(hi_c, 0.0);
-                      const double lo2 = (hi_c - hi2) + lo_c;
-                      if (std::isfinite(hi2) && std::isfinite(lo2) &&
-                          hi2 != 0.0 &&
-                          std::signbit(hi2) == std::signbit(hi_c) &&
-                          (lo2 == 0.0 ||
-                           std::signbit(lo2) == std::signbit(hi_c))) {
-                        hi_c = hi2;
-                        lo_c = lo2;
-                      } else {
-                        ok_split = false;
-                      }
-                    }
+                    const bool ok_split = pd_split_same_sign(hi_c, lo_c, true);
                     if (ok_split) {
                       // If any d[i] == 0 and inv is not proven strictly
                       // positive & finite, keep one lmultiply(0.0, inv) to
@@ -1683,43 +1748,45 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     for (const HoistedTerm& ht : plan.hoisted) {
       const uint8_t hflags = ht.flags | fn_comp_flag;
       if (ht.is_const) {
-        const ValueId cv = add_value(m, scalar_f64(false));
-        pre.push_back(const_op_for(m, cv, &ht.coeff));
-        pre.push_back(add_op(m, OpKind::TargetAdd, 0, {cv}, {}, 0, 0, hflags));
+        const ValueId cv = pd_add_value(m, scalar_f64(false));
+        pre.push_back(pd_const_op_for(m, cv, &ht.coeff));
+        pre.push_back(
+            pd_add_op(m, OpKind::TargetAdd, 0, {cv}, {}, 0, 0, hflags));
         continue;
       }
       if (ht.is_lmultiply) {
-        const ValueId cv = add_value(m, scalar_f64(false));
-        pre.push_back(const_op_for(m, cv, &ht.coeff));
-        const ValueId ml = add_value(m, scalar_f64(is_var(ht.inv)));
-        pre.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::MultiplyLog,
-                             {cv, ht.inv}, {ml}));
+        const ValueId cv = pd_add_value(m, scalar_f64(false));
+        pre.push_back(pd_const_op_for(m, cv, &ht.coeff));
+        const ValueId ml = pd_emit_val_op(
+            m, pre, OpKind::Binary, (uint16_t)BinaryOp::MultiplyLog,
+            {cv, ht.inv}, scalar_f64(is_var(ht.inv)));
         ValueId term = ml;
         if (ht.neg_lmultiply) {
-          const ValueId nv = add_value(m, scalar_f64(is_var(term)));
-          pre.push_back(
-              add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {term}, {nv}));
+          const ValueId nv =
+              pd_emit_val_op(m, pre, OpKind::Unary, (uint16_t)UnaryOp::Neg,
+                             {term}, scalar_f64(is_var(term)));
           term = nv;
         }
         pre.push_back(
-            add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
+            pd_add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
         continue;
       }
       ValueId term = ht.inv;
       if (ht.coeff == -1.0) {
-        const ValueId nv = add_value(m, scalar_f64(is_var(term)));
-        pre.push_back(
-            add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {term}, {nv}));
+        const ValueId nv =
+            pd_emit_val_op(m, pre, OpKind::Unary, (uint16_t)UnaryOp::Neg,
+                           {term}, scalar_f64(is_var(term)));
         term = nv;
       } else if (ht.coeff != 1.0) {
-        const ValueId cv = add_value(m, scalar_f64(false));
-        pre.push_back(const_op_for(m, cv, &ht.coeff));
-        const ValueId pv = add_value(m, scalar_f64(is_var(term)));
-        pre.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                             {cv, term}, {pv}));
+        const ValueId cv = pd_add_value(m, scalar_f64(false));
+        pre.push_back(pd_const_op_for(m, cv, &ht.coeff));
+        const ValueId pv =
+            pd_emit_val_op(m, pre, OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                           {cv, term}, scalar_f64(is_var(term)));
         term = pv;
       }
-      pre.push_back(add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
+      pre.push_back(
+          pd_add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
     }
     pre_loop_ops[plan.loop_op.v] = std::move(pre);
 
@@ -1745,10 +1812,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           if (rebuilt[(size_t)c] == tr.tree[(size_t)c].orig) {
             rebuilt[(size_t)idx] = node.orig;
           } else {
-            const ValueId nv =
-                add_value(m, scalar_f64(is_var(rebuilt[(size_t)c])));
-            seq.push_back(add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg,
-                                 {rebuilt[(size_t)c]}, {nv}));
+            const ValueId nv = pd_emit_val_op(
+                m, seq, OpKind::Unary, (uint16_t)UnaryOp::Neg,
+                {rebuilt[(size_t)c]}, scalar_f64(is_var(rebuilt[(size_t)c])));
             rebuilt[(size_t)idx] = nv;
           }
         } else {
@@ -1768,10 +1834,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             } else {
               const ValueId lv = rebuilt[(size_t)l];
               const ValueId rv = rebuilt[(size_t)r];
-              const ValueId nv =
-                  add_value(m, scalar_f64(is_var(lv) || is_var(rv)));
-              seq.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
-                                   {lv, rv}, {nv}));
+              const ValueId nv = pd_emit_val_op(
+                  m, seq, OpKind::Binary, (uint16_t)BinaryOp::Add, {lv, rv},
+                  scalar_f64(is_var(lv) || is_var(rv)));
               rebuilt[(size_t)idx] = nv;
             }
           } else {  // TreeNodeKind::Sub
@@ -1779,9 +1844,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
               rebuilt[(size_t)idx] = rebuilt[(size_t)l];
             } else if (!hl) {
               const ValueId rv = rebuilt[(size_t)r];
-              const ValueId nv = add_value(m, scalar_f64(is_var(rv)));
-              seq.push_back(
-                  add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Neg, {rv}, {nv}));
+              const ValueId nv =
+                  pd_emit_val_op(m, seq, OpKind::Unary, (uint16_t)UnaryOp::Neg,
+                                 {rv}, scalar_f64(is_var(rv)));
               rebuilt[(size_t)idx] = nv;
             } else if (rebuilt[(size_t)l] == tr.tree[(size_t)l].orig &&
                        rebuilt[(size_t)r] == tr.tree[(size_t)r].orig) {
@@ -1789,18 +1854,17 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             } else {
               const ValueId lv = rebuilt[(size_t)l];
               const ValueId rv = rebuilt[(size_t)r];
-              const ValueId nv =
-                  add_value(m, scalar_f64(is_var(lv) || is_var(rv)));
-              seq.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Sub,
-                                   {lv, rv}, {nv}));
+              const ValueId nv = pd_emit_val_op(
+                  m, seq, OpKind::Binary, (uint16_t)BinaryOp::Sub, {lv, rv},
+                  scalar_f64(is_var(lv) || is_var(rv)));
               rebuilt[(size_t)idx] = nv;
             }
           }
         }
       }
       if (has_val[0]) {
-        seq.push_back(add_op(m, OpKind::TargetAdd, 0, {rebuilt[0]}, {}, 0, 0,
-                             tr.flags | fn_comp_flag));
+        seq.push_back(pd_add_op(m, OpKind::TargetAdd, 0, {rebuilt[0]}, {}, 0, 0,
+                                tr.flags | fn_comp_flag));
       }
       replace_target[tr.target_op.v] = std::move(seq);
       has_replace_target[tr.target_op.v] = 1;
@@ -2820,8 +2884,9 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
             m.region(new_br).ops.push_back(boi);
           }
           m.region(new_br).ops.push_back(
-              add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, ta_flags));
-          m.region(new_br).ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+              pd_add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, ta_flags));
+          m.region(new_br).ops.push_back(
+              pd_add_op(m, OpKind::Yield, 0, {}, {}));
           Op fl = lop;
           fl.n_in = 2;
           fl.first_in = (uint32_t)m.operands.size();
@@ -2856,8 +2921,8 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
             const ValueId yv = m.in(m.op(bops.back()), 0);
             bops.pop_back();
             bops.push_back(
-                add_op(m, OpKind::TargetAdd, 0, {yv}, {}, 0, 0, ta_flags));
-            bops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+                pd_add_op(m, OpKind::TargetAdd, 0, {yv}, {}, 0, 0, ta_flags));
+            bops.push_back(pd_add_op(m, OpKind::Yield, 0, {}, {}));
           }
           Op ni = dop;
           ni.n_out = 0;
@@ -2895,9 +2960,9 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
             }
           }
           const OpId ta1 =
-              add_op(m, OpKind::TargetAdd, 0, {first}, {}, 0, 0, ta_flags);
+              pd_add_op(m, OpKind::TargetAdd, 0, {first}, {}, 0, 0, ta_flags);
           const OpId ta2 =
-              add_op(m, OpKind::TargetAdd, 0, {second}, {}, 0, 0, ta_flags);
+              pd_add_op(m, OpKind::TargetAdd, 0, {second}, {}, 0, 0, ta_flags);
           vector<OpId> out;
           out.reserve(rops.size() + 1);
           for (size_t q = 0; q < rops.size(); ++q) {
@@ -3408,22 +3473,22 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
 
       Type u_type = Type::vec((int32_t)u_len, Elem::F64);
       u_type.flags = m.type(g_val).flags;
-      const ValueId u_val = add_value(m, u_type);
+      const ValueId u_val = pd_add_value(m, u_type);
       if (is_run) {
         const double start_d = (double)unique_idx[0];
-        const auto c_start = new_const(m, Type::scalar(Elem::I32), &start_d);
+        const auto c_start = pd_new_const(m, Type::scalar(Elem::I32), &start_d);
         ins_pre.push_back(c_start.first);
-        ins_pre.push_back(add_op(m, OpKind::Gather, 0, {x, c_start.second},
-                                 {u_val}, 0, kGatherRun, 0));
+        ins_pre.push_back(pd_add_op(m, OpKind::Gather, 0, {x, c_start.second},
+                                    {u_val}, 0, kGatherRun, 0));
       } else {
         vector<double> uniq_d((size_t)u_len);
         for (int64_t k = 0; k < u_len; ++k)
           uniq_d[(size_t)k] = (double)unique_idx[(size_t)k];
-        const auto c_uniq =
-            new_const(m, Type::vec((int32_t)u_len, Elem::I32), uniq_d.data());
+        const auto c_uniq = pd_new_const(
+            m, Type::vec((int32_t)u_len, Elem::I32), uniq_d.data());
         ins_pre.push_back(c_uniq.first);
-        ins_pre.push_back(
-            add_op(m, OpKind::Gather, 0, {x, c_uniq.second}, {u_val}, 0, 0, 0));
+        ins_pre.push_back(pd_add_op(m, OpKind::Gather, 0, {x, c_uniq.second},
+                                    {u_val}, 0, 0, 0));
       }
 
       unary_in = u_val;
@@ -3440,7 +3505,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
       ValueId& c_remap_val = remap_const_cache[{hoist_before.v, remap_i}];
       if (!c_remap_val.valid()) {
         vector<double> remap_d(remap_i.begin(), remap_i.end());
-        const auto c_remap = new_const(
+        const auto c_remap = pd_new_const(
             m, Type::vec((int32_t)total_ny, Elem::I32), remap_d.data());
         ins_pre.push_back(c_remap.first);
         c_remap_val = c_remap.second;
@@ -3449,10 +3514,10 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
         ValueId& tile_remap = tile_remap_cache[{
             I.op_region[oi.v].v, c_remap_val.v, dyn_start.v, ny}];
         if (!tile_remap.valid()) {
-          tile_remap = add_value(m, Type::vec((int32_t)ny, Elem::I32));
-          before[oi.v].push_back(add_op(m, OpKind::Gather, 0,
-                                        {c_remap_val, dyn_start}, {tile_remap},
-                                        0, kGatherRun, 0));
+          tile_remap = pd_add_value(m, Type::vec((int32_t)ny, Elem::I32));
+          before[oi.v].push_back(pd_add_op(m, OpKind::Gather, 0,
+                                           {c_remap_val, dyn_start},
+                                           {tile_remap}, 0, kGatherRun, 0));
         }
         gather_idx = tile_remap;
       } else {
@@ -3462,14 +3527,14 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
       vector<double> idx_d((size_t)ny);
       for (int64_t k = 0; k < ny; ++k) idx_d[(size_t)k] = (double)at[(size_t)k];
       const auto c_idx =
-          new_const(m, Type::vec((int32_t)ny, Elem::I32), idx_d.data());
+          pd_new_const(m, Type::vec((int32_t)ny, Elem::I32), idx_d.data());
       ins_pre.push_back(c_idx.first);
       gather_idx = c_idx.second;
     }
 
-    const ValueId z_val = add_value(m, z_type);
-    ins_pre.push_back(add_op(m, OpKind::Unary, op.sub, {unary_in}, {z_val},
-                             op.aux, op.law, (uint8_t)(op.flags & ~kMayThrow)));
+    const ValueId z_val =
+        pd_emit_val_op(m, ins_pre, OpKind::Unary, op.sub, {unary_in}, z_type,
+                       op.aux, op.law, (uint8_t)(op.flags & ~kMayThrow));
 
     set_ins(m, oi, {z_val, gather_idx});
     Op g = m.op(oi);
@@ -3688,7 +3753,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
           return;
         }
         const double start_val = (double)at[0];
-        const auto c = new_const(m, Type::scalar(Elem::I32), &start_val);
+        const auto c = pd_new_const(m, Type::scalar(Elem::I32), &start_val);
         before[oi.v].push_back(c.first);
         any_before = true;
         set_ins(m, oi, {x, c.second});

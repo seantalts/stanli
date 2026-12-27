@@ -76,6 +76,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <vector>
@@ -1350,8 +1351,7 @@ class Reroller {
         m_.type(terms).size() == 1
             ? terms
             : b_.reduce(ReduceOp::Sum, terms, SumGrouping::Pairwise);
-    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
-            m_.op(body_ops_[c.at.back()]).flags);
+    rr_emit_target_add(lp, m_.op(body_ops_[c.at.back()]).flags);
     finish(p, c.at.back(), splice);
     std::vector<int64_t> key;
     std::vector<size_t> own;
@@ -1591,9 +1591,24 @@ class Reroller {
     Type term = Type::scalar();
     term.flags = static_var({yv, z});
     const ValueId lp = rows_of(n).call(call0, std::move(rows), {yv, z}, term);
-    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
-            m_.op(body_ops_[run.at.back()]).flags);
+    rr_emit_target_add(lp, m_.op(body_ops_[run.at.back()]).flags);
     return true;
+  }
+
+  [[gnu::noinline]] ValueId rr_call_kernel1(uint32_t site,
+                                            std::initializer_list<ValueId> ins,
+                                            Type out) {
+    return b_.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                    std::vector<ValueId>(ins), out, site);
+  }
+  [[gnu::noinline]] ValueId rr_call_kernel1_vec(uint32_t site,
+                                                const std::vector<ValueId>& ins,
+                                                Type out) {
+    return b_.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, out,
+                    site);
+  }
+  [[gnu::noinline]] void rr_emit_target_add(ValueId lp, uint8_t flags) {
+    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0, flags);
   }
 
   // One vector of the lanes' terms (or one shared scalar term) for the
@@ -1616,7 +1631,7 @@ class Reroller {
       std::vector<ValueId> ins;
       for (int k = 0; k < calls[0].n_in; ++k) ins.push_back(m_.in(calls[0], k));
       const ValueId v =
-          b_.call_kernel(b_.add_site(site0), ins, {Type::scalar()})[0];
+          rr_call_kernel1_vec(b_.add_site(site0), ins, Type::scalar());
       return Lanes{v, true};
     }
     const int64_t total = (int64_t)n * w;
@@ -1661,8 +1676,8 @@ class Reroller {
       return Lanes{};
     s.adjoint_mask = site0.adjoint_mask;
     s.unit_seed = false;
-    ValueId e = b_.call_kernel(b_.add_site(std::move(s)), ins,
-                               {Type::vec((int32_t)total)})[0];
+    ValueId e = rr_call_kernel1_vec(b_.add_site(std::move(s)), ins,
+                                    Type::vec((int32_t)total));
     ++vector_ops_;
     if (w > 1) {
       KernelSite r;
@@ -1674,8 +1689,8 @@ class Reroller {
       // Activity analysis prunes the pullback where nothing needs it;
       // kStaticVar, the MIR's type, is not set on every active value.
       r.adjoint_mask = 1;
-      e = b_.call_kernel(b_.add_site(std::move(r)), {e},
-                         {Type::vec((int32_t)n)})[0];
+      e = rr_call_kernel1(b_.add_site(std::move(r)), {e},
+                          Type::vec((int32_t)n));
     }
     return Lanes{e, false};
   }
@@ -1722,10 +1737,10 @@ class Reroller {
       return false;
     s.adjoint_mask = adjoint_mask;
     const uint32_t at = b_.add_site(std::move(s));
-    const ValueId lp = b_.call_kernel(at, ins, {Type::scalar()})[0];
+    const ValueId lp = rr_call_kernel1_vec(at, ins, Type::scalar());
     m_.types[lp.v].flags = (uint8_t)(flags & kStaticVar);
     const uint8_t last_flags = m_.op(body_ops_[run.at.back()]).flags;
-    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0, last_flags);
+    rr_emit_target_add(lp, last_flags);
     return true;
   }
 

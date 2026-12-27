@@ -2170,6 +2170,8 @@ class Lowerer {
   std::map<std::string, const TransformInitsParam*> init_params_by_name_;
   std::map<std::string, const TransformInitsParam*> init_params_by_key_;
   std::map<std::string, DeferredInit> deferred_inits_;
+  std::map<std::string, Val> extern_int_arrays_;
+  const Val* lookup_extern_int_array(const mir::Expr& e, Binding* b);
   std::map<std::pair<RegionId, std::string>, Val> deferred_region_cache_;
   std::vector<std::pair<ValueId, int64_t>> init_outputs_;
   std::function<int64_t(mir::Transform::Kind, const std::vector<int64_t>&)>
@@ -5633,6 +5635,24 @@ Val known_int_array(const std::vector<long>& values,
 }
 }  // namespace
 
+// Cache immutable host integer data arrays (avoiding repeated full-array
+// copies in known_int_array inside unrolled loops).
+const Val* Lowerer::lookup_extern_int_array(const mir::Expr& e, Binding* b) {
+  if (frames_.size() != 1 || e.kind != mir::Expr::Var || !e.data_only ||
+      e.unsized.leaf != mir::UnsizedLeaf::Int || e.unsized.depth <= 0 ||
+      !opts.extern_ints)
+    return nullptr;
+  if (b && !(!b->val.known && b->val.v.valid() && has_data_name(b->val.v.v)))
+    return nullptr;
+  const auto it = extern_int_arrays_.find(e.name);
+  if (it != extern_int_arrays_.end()) return &it->second;
+  std::vector<long> values;
+  std::vector<int64_t> dims;
+  if (!opts.extern_ints(e, &values, &dims)) return nullptr;
+  return &extern_int_arrays_.emplace(e.name, known_int_array(values, dims))
+              .first->second;
+}
+
 Val Lowerer::expr(const mir::Expr& e) {
   if (e.unsized.leaf == mir::UnsizedLeaf::Complex)
     refuse("complex numbers are not supported yet");
@@ -5776,15 +5796,7 @@ Val Lowerer::var(const mir::Expr& e) {
     // An integer data array that a promoted (real) read has bound as pool
     // data (data_binding) is still known: an integer read takes its values,
     // as it does when nothing has bound the name yet.
-    if (frames_.size() == 1 && !b->val.known && b->val.v.valid() &&
-        has_data_name(b->val.v.v) && e.data_only &&
-        e.unsized.leaf == mir::UnsizedLeaf::Int && e.unsized.depth > 0 &&
-        opts.extern_ints) {
-      std::vector<long> values;
-      std::vector<int64_t> dims;
-      if (opts.extern_ints(e, &values, &dims))
-        return known_int_array(values, dims);
-    }
+    if (const Val* cached = lookup_extern_int_array(e, b)) return *cached;
     return b->val;
   }
   if (frames_.size() == 1) {
@@ -5793,12 +5805,8 @@ Val Lowerer::var(const mir::Expr& e) {
         long v;
         if (opts.extern_int(e, &v)) return known_scalar((double)v, true);
       }
-      if (e.unsized.depth > 0 && opts.extern_ints) {
-        std::vector<long> values;
-        std::vector<int64_t> dims;
-        if (opts.extern_ints(e, &values, &dims))
-          return known_int_array(values, dims);
-      }
+      if (const Val* cached = lookup_extern_int_array(e, nullptr))
+        return *cached;
     }
     // A data-only real scalar that the host can evaluate folds, so that a
     // branch on it compiles only the arm it takes.
@@ -6317,7 +6325,24 @@ Val Lowerer::indexed(const mir::Expr& e) {
         return known_int_array(values, dims);
     }
   }
-  const Val base = expr(base_e);
+  const Val* cached_base = nullptr;
+  if (frames_.size() == 1 && base_e.kind == mir::Expr::Var && !base_e.fn_type &&
+      base_e.data_only && base_e.unsized.leaf == mir::UnsizedLeaf::Int &&
+      base_e.unsized.depth > 0 && opts.extern_ints) {
+    require_assigned(base_e.name);
+    size_t level = 0;
+    Binding* b = find_local(base_e.name, &level);
+    bool deferred = false;
+    if (b && !deferred_inits_.empty()) {
+      const auto dit = deferred_inits_.find(base_e.name);
+      deferred = dit != deferred_inits_.end() &&
+                 dit->second.scope_level == level &&
+                 !dit->second.slices.empty();
+    }
+    if (!deferred) cached_base = lookup_extern_int_array(base_e, b);
+  }
+  Val owned_base;
+  const Val& base = cached_base ? *cached_base : (owned_base = expr(base_e));
   const std::vector<mir::Expr> idx(e.args.begin() + 1, e.args.end());
   if (std::optional<Val> bv = try_bounded_indexed(base, idx)) return *bv;
   const Selection sel = select(base, idx, false);
