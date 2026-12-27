@@ -183,8 +183,9 @@ void test_unary_kernels() {
     for (int lanes : {1, 5, 64})
       for (int trial = 0; trial < 100; ++trial)
         ok = unary_trial(e, lanes, trial % 4 != 0, rng) && ok;
-    const bool expect_equal =
-        e.opcode != stanli::OP_INV_LOGIT && e.opcode != stanli::OP_LOGV;
+    const bool expect_equal = e.opcode != stanli::OP_INV_LOGIT &&
+                              e.opcode != stanli::OP_LOGV &&
+                              e.opcode != stanli::OP_LOGIT;
     equal += expect_equal;
     check(expect_equal == ok,
           std::string(e.name) +
