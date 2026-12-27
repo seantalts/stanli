@@ -860,6 +860,7 @@ def classify(
       for sc_key, tr_key, tag in (
           ("text_bytes", "text_bytes_delta", "text_bytes"),
           ("loc_total", "loc_delta", "loc"),
+          ("runtime_plus_veclift_loc", "runtime_plus_veclift_loc_delta", "runtime_plus_veclift_loc"),
       ):
         measured = deltas.get(sc_key)
         if measured is None:
@@ -985,7 +986,7 @@ def classify(
   higher_layer_reduced = any(
       unity_d.get(k) is not None and unity_d[k] < 0 for k in HIGHER_LAYER_KEYS
   )
-  loc_added = deltas["loc_total"] or 0
+  loc_added = scoped_loc_d if scoped_loc_d is not None else 0
   unlocked_loc = gen.get("unlocked_deletions_loc") or 0
 
   if norm_stroke == STROKE_2:

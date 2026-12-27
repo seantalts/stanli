@@ -283,6 +283,54 @@ class CompareScorecardStrokeTests(unittest.TestCase):
     self.assertEqual(r8["verdict"], compare_scorecard.REJECT)
     self.assertIn("track_stroke_kind_mismatch:stroke=1,kind=COMPRESS", r8["reasons"])
 
+    # +100 scoped / +500 total LOC with -2% win passes LAYER_LOWER acceptance cap using scoped metric.
+    cand_scoped_ok = _make_card(text_bytes=10000, loc_total=10500, arm64_geomean=-2.0)
+    cand_scoped_ok["simplicity"]["loc"]["runtime_plus_veclift"] = 8100
+    r9 = compare_scorecard.classify(
+        base,
+        cand_scoped_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_layer_lower_loc=400,
+        max_loc_per_geomean_pct=250.0,
+    )
+    self.assertEqual(r9["verdict"], compare_scorecard.LAYER_LOWER)
+
+    # Contradictory/missing per-track runtime_plus_veclift_loc_delta rejects in reconciliation.
+    cand_rec = _make_card(text_bytes=10000, loc_total=9900)
+    cand_rec["simplicity"]["loc"]["runtime_plus_veclift"] = 7900
+    r10 = compare_scorecard.classify(
+        base,
+        cand_rec,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+        tracks=[
+            {
+                "id": "t-bad-rt",
+                "kind": "COMPRESS",
+                "text_bytes_delta": 0,
+                "loc_delta": -100,
+                "runtime_plus_veclift_loc_delta": -50,
+            }
+        ],
+    )
+    self.assertEqual(r10["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(
+        any(
+            "track_reconciliation:runtime_plus_veclift_loc_mismatch" in r
+            for r in r10["reasons"]
+        )
+    )
+    r11 = compare_scorecard.classify(
+        base,
+        cand_rec,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+        tracks=[{"id": "t-no-rt", "kind": "COMPRESS", "text_bytes_delta": 0, "loc_delta": -100}],
+    )
+    self.assertEqual(r11["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_reconciliation:missing_runtime_plus_veclift_loc_delta", r11["reasons"])
+
 
 class ScorecardTests(unittest.TestCase):
   def test_strip_c_comments_handles_literals_and_blocks(self) -> None:
