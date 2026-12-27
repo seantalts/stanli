@@ -2662,7 +2662,6 @@ struct SegTracer {
                                             &cond_v)) {
         if ((size_t)src_slot < nan_guard_slots.size())
           nan_guard_slots[(size_t)src_slot] = 1;
-        spec_nan_guard_ifs.push_back(oi.v);
         bool found_sn = false;
         for (auto& kv : spec_nan_guard_src_slot)
           if (kv.first == oi.v) {
@@ -2670,7 +2669,10 @@ struct SegTracer {
             found_sn = true;
             break;
           }
-        if (!found_sn) spec_nan_guard_src_slot.push_back({oi.v, src_slot});
+        if (!found_sn) {
+          spec_nan_guard_ifs.push_back(oi.v);
+          spec_nan_guard_src_slot.push_back({oi.v, src_slot});
+        }
         approved_nan_bool_ = cond_v;
         set_sym(m.out(op, 0).v, SymTag{});
         return true;
@@ -2679,7 +2681,6 @@ struct SegTracer {
                                       nullptr)) {
         if ((size_t)src_slot < nan_guard_slots.size())
           nan_guard_slots[(size_t)src_slot] = 1;
-        spec_nan_guard_ifs.push_back(oi.v);
         bool found_sn = false;
         for (auto& kv : spec_nan_guard_src_slot)
           if (kv.first == oi.v) {
@@ -2687,7 +2688,10 @@ struct SegTracer {
             found_sn = true;
             break;
           }
-        if (!found_sn) spec_nan_guard_src_slot.push_back({oi.v, src_slot});
+        if (!found_sn) {
+          spec_nan_guard_ifs.push_back(oi.v);
+          spec_nan_guard_src_slot.push_back({oi.v, src_slot});
+        }
         const OpId yid = trace_region(op.region_id(1));
         if (!ok || !yid.valid()) return true;
         const Op yop = m.op(yid);

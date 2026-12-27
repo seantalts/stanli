@@ -48,10 +48,12 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
   vector<RegionId> regions;
   walk_regions(m, m.functions[fn_idx].body,
                [&](RegionId r) { regions.push_back(r); });
+  vector<vector<size_t>> at(m.types.size());
+  vector<uint32_t> at_keys;
   for (RegionId r : regions) {
     const vector<OpId>& ops = m.region(r).ops;
-    vector<vector<size_t>> at(m.types.size());
-    vector<uint32_t> at_keys;
+    for (uint32_t vid : at_keys) at[vid].clear();
+    at_keys.clear();
     for (size_t p = 0; p < ops.size(); ++p) {
       const Op op = m.op(ops[p]);
       if (op.kind == OpKind::TargetAdd && op.n_in == 1 && f64(m, m.in(op, 0))) {
