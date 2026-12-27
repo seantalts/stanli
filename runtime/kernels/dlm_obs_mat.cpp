@@ -187,12 +187,12 @@ bool invert_spd_3x3(const Eigen::Matrix<double, 3, 3>& Q,
   const double l10 = q10 * id0;
   const double l20 = q20 * id0;
   const double d1 = q11 - l10 * q10;
-  if (!(d1 > 1e-16 && d1 > 1e-8 * q11 && std::isfinite(d1))) return false;
+  if (!(d1 > 1e-16 && d1 > 1e-3 * q11 && std::isfinite(d1))) return false;
   const double s21 = q21 - l20 * q10;
   const double id1 = 1.0 / d1;
   const double l21 = s21 * id1;
   const double d2 = q22 - l20 * q20 - l21 * s21;
-  if (!(d2 > 1e-16 && d2 > 1e-8 * q22 && std::isfinite(d2))) return false;
+  if (!(d2 > 1e-16 && d2 > 1e-3 * q22 && std::isfinite(d2))) return false;
   const double id2 = 1.0 / d2;
   const double r10 = -l10;
   const double r21 = -l21;

@@ -927,6 +927,46 @@ void test_program_call_var_replay() {
   }
 }
 
+void test_ill_conditioned_3x3_fallback() {
+  using namespace stanli;
+  DlmInputs d;
+  d.r = 3;
+  d.T = 1;
+  d.n = 3;
+  d.v_matrix = true;
+  d.y = Mat::Zero(3, 1);
+  d.y(0, 0) = 1.0;
+  d.F = Mat::Zero(3, 3);
+  d.G = Mat::Zero(3, 3);
+  d.W = Mat::Zero(3, 3);
+  d.m0 = Vec::Zero(3);
+  d.C0 = Mat::Zero(3, 3);
+  d.V_mat = Mat::Zero(3, 3);
+  d.V_mat << 3.0, 5.0, 0.0, 5.0, 8.3333334175000005, 0.0, 0.0, 0.0, 1.0;
+  const std::vector<double> packed = d.pack();
+
+  OpList g;
+  const int y_slot = g.add_slot(static_cast<int64_t>(d.y.size()), true);
+  const int p_slot = g.add_slot(static_cast<int64_t>(packed.size()), true);
+  const int out_slot = g.add_slot(1, false);
+  g.add_op(OP_GAUSSIAN_DLM_OBS_LPDF, {y_slot, p_slot}, out_slot, {3, 1, 3, 1});
+  g.result_slot = out_slot;
+
+  Executor ex(lower_oplist(g, {}));
+  std::copy(d.y.data(), d.y.data() + d.y.size(), ex.params_data());
+  std::copy(packed.begin(), packed.end(), ex.params_data() + d.y.size());
+  std::vector<double> grad(static_cast<size_t>(d.y.size() + packed.size()),
+                           0.0);
+  const double lp = ex.gradient(grad.data());
+  const OracleResult oracle = run_stan_oracle(d, /*propto=*/false, 1.0);
+  check_close("ill_cond_3x3 lp", lp, oracle.lp, 1e-11);
+  for (size_t i = 0; i < oracle.y_adj.size(); ++i)
+    check_close("ill_cond_3x3 y_grad", grad[i], oracle.y_adj[i], 1e-11);
+  for (size_t i = 0; i < oracle.packed_adj.size(); ++i)
+    check_close("ill_cond_3x3 p_grad", grad[oracle.y_adj.size() + i],
+                oracle.packed_adj[i], 1e-11);
+}
+
 }  // namespace
 
 int main() {
@@ -934,6 +974,7 @@ int main() {
   test_zero_len_and_errors();
   test_executor_reuse_and_threads();
   test_program_call_var_replay();
+  test_ill_conditioned_3x3_fallback();
   std::printf(
       "test_dlm_obs: %d adjoints take seed times gradient where "
       "Stan Math's tape gives NaN\n",
