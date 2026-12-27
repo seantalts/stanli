@@ -8807,7 +8807,9 @@ void test_jit_vector_log1m() {
       if (N != 1 || !joint) {
         expect_true(tag + " JIT stores u's adjoint", stored);
         expect_true(tag + " JIT stores y", y_stored);
-        expect_true(tag + " JIT stores log1m's seed", t_stored);
+        // Inlined scalar log1m pullback keeps seed t in a register even in
+        // split mode.
+        if (N != 1) expect_true(tag + " JIT stores log1m's seed", t_stored);
       }
       // x > 1 must raise log1m's error from the gradient entry, which runs
       // the compiled joint function in joint mode.

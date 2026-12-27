@@ -119,6 +119,8 @@ const IMPL = {
     v.setFloat64(pp, v.getFloat64(pp, true) * 0.5 + x, true);
     return pp + 8;
   },
+  test_pure_add1: (x) => x + 1.0,
+  test_pure_mul2: (x) => x * 2.0,
 };
 
 // --- a module of wrappers around the JavaScript helpers ----------------------

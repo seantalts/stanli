@@ -1479,6 +1479,11 @@ void test_inline_unary_pullback_edges() {
        {-20.0, -1.0, 0.0, 0.74, 0.75, 0.76, 20.0, 750.0},
        {1.0, 2.0, -1.5, 3.0, 1.0, -2.0, 4.0, 5.0},
        true},
+      {"log1m",
+       UnaryOp::Log1m,
+       {-2.0, -0.5, -0.0, 0.0, 0.5, 0.99, 0.25, qnan},
+       {1.0, -1.0, 2.0, 0.5, -3.0, 4.0, -0.25, 1.0},
+       false},
       {"atan",
        UnaryOp::Atan,
        {-1e200, -10.0, -1.0, 0.0, 1.0, 10.0, 1e200, inf},
@@ -1714,6 +1719,66 @@ void test_cold_messages_and_errors() {
   }
 }
 
+void test_inline_extremum_and_pow_pb() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> as = {-2.0, -0.0, +0.0, 1.5, qnan, qnan, 3.0, 1.0};
+  const std::vector<double> bs = {1.0, +0.0, -0.0, 1.5, 2.0, qnan, qnan, 1.0};
+  const std::vector<double> ts = {1.0, -2.0, 3.0, 0.5, -1.5, 2.0, 4.0, -0.5};
+  for (BinaryOp bo : {BinaryOp::Fmax, BinaryOp::Fmin}) {
+    for (uint8_t law : {uint8_t{0}, uint8_t{1}, uint8_t{3}}) {
+      for (size_t i = 0; i < as.size(); ++i) {
+        auto Ms = make([&](Builder& b) {
+          b.module().data_pool = {ts[i], bs[i]};
+          const ValueId p = b.param(Type::scalar());
+          const ValueId q =
+              law == 1 ? b.data(Type::scalar(), 1) : b.param(Type::scalar());
+          const ValueId t = b.data(Type::scalar(), 0);
+          b.target_add(b.binary(BinaryOp::Mul, t, b.binary(bo, p, q, law)));
+        });
+        same_on_jit(std::string("ext scalar ") +
+                        (bo == BinaryOp::Fmax ? "fmax" : "fmin") + " law=" +
+                        std::to_string(law) + "[" + std::to_string(i) + "]",
+                    *Ms,
+                    law == 1 ? std::vector<double>{as[i]}
+                             : std::vector<double>{as[i], bs[i]});
+      }
+    }
+    const int n = (int)as.size();
+    auto Mv = make([&](Builder& b) {
+      b.module().data_pool = ts;
+      const ValueId p = b.param(Type::vec(n));
+      const ValueId q = b.param(Type::vec(n));
+      const ValueId t = b.data(Type::vec(n), 0);
+      b.target_add(b.reduce(ReduceOp::Sum,
+                            b.binary(BinaryOp::Mul, t, b.binary(bo, p, q, 3))));
+    });
+    std::vector<double> both = as;
+    both.insert(both.end(), bs.begin(), bs.end());
+    same_on_jit(
+        std::string("ext vec ") + (bo == BinaryOp::Fmax ? "fmax" : "fmin"), *Mv,
+        both);
+  }
+  // Scalar Pow pullback edges incl. a == 0, subnormal, and ca == cb aliasing.
+  const std::pair<double, double> pcases[] = {{2.0, 3.0},  {0.5, 2.0},
+                                              {0.0, 2.0},  {1e-300, 2.0},
+                                              {1.5, -1.0}, {3.0, inf}};
+  for (size_t i = 0; i < std::size(pcases); ++i) {
+    auto Mp = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      const ValueId q = b.param(Type::scalar());
+      b.target_add(b.binary(BinaryOp::Pow, p, q));
+    });
+    same_on_jit("scalar pow pb[" + std::to_string(i) + "]", *Mp,
+                {pcases[i].first, pcases[i].second});
+  }
+  auto Malias = make([&](Builder& b) {
+    const ValueId p = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Pow, p, p));
+  });
+  same_on_jit("scalar pow pb alias", *Malias, {2.5});
+}
+
 }  // namespace
 
 int main() {
@@ -1742,6 +1807,7 @@ int main() {
       {"rng_and_non_fill_once_arg", test_rng_and_non_fill_once_arg},
       {"cold_messages_and_errors", test_cold_messages_and_errors},
       {"inline_unary_pullback_edges", test_inline_unary_pullback_edges},
+      {"inline_extremum_and_pow_pb", test_inline_extremum_and_pow_pb},
   };
   for (const auto& c : cases) {
     const int before = failures;

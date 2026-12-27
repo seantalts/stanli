@@ -40,16 +40,6 @@ extern "C" void jit_bulk_add_adj(double* __restrict dst,
                                  const double* __restrict src,
                                  int64_t n) noexcept;
 
-namespace {
-const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
-// Moves of at least this many elements between different arrays call the
-// bulk moves, whose compiled loops beat a generated one.
-constexpr int64_t kBulkMin = 16;
-constexpr double kInf = std::numeric_limits<double>::infinity();
-bool overlap(int64_t a0, int64_t alen, int64_t b0, int64_t blen) {
-  return a0 < b0 + blen && b0 < a0 + alen;
-}
-
 // One element of h_adj_bin_of<Pow>: pow_rule into ca and cb (null when
 // inactive), from 0.0 when overwriting. The C++ JIT calls it for the
 // elements whose rule leaves the inline formula (a zero base, or a
@@ -65,6 +55,16 @@ void h_pow_pb1(double* ca, double* cb, double a, double b, double y, double t,
   }
   double sink_a = 0.0, sink_b = 0.0;
   pow_rule((uint8_t)law, t, a, b, y, ca ? *ca : sink_a, cb ? *cb : sink_b);
+}
+
+namespace {
+const Sig kSigFrameSlot{Type::I32, {Type::I64, Type::I64}, 0b11};
+// Moves of at least this many elements between different arrays call the
+// bulk moves, whose compiled loops beat a generated one.
+constexpr int64_t kBulkMin = 16;
+constexpr double kInf = std::numeric_limits<double>::infinity();
+bool overlap(int64_t a0, int64_t alen, int64_t b0, int64_t blen) {
+  return a0 < b0 + blen && b0 < a0 + alen;
 }
 
 // A compensated LogMix TernaryRule, as ColdCtx::exec_adj_accum runs it: per
@@ -1014,6 +1014,9 @@ struct VecGen {
       return true;
     }
     if (bo == BinaryOp::Pow && adj_pow(op, n, sa, sb)) return true;
+    if ((bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) &&
+        adj_extremum(op, bo == BinaryOp::Fmax, n, sa, sb))
+      return true;
     auto r = blank_rule();
     if (act_a) r->ca = e.coff(da);
     if (act_b) r->cb = e.coff(db);
@@ -1061,7 +1064,6 @@ struct VecGen {
     const mj::MemTag ta = act_a ? ct(da, sa ? n : 1) : mj::MemTag{},
                      tb = act_b ? ct(db, sb ? n : 1) : mj::MemTag{};
     const PureUnary log_fn = &std_log_pure;
-    const Value dbl_min = e.cf(std::numeric_limits<double>::min());
     const Value zero = e.cf(0.0);
     const bool desc = (act_a && !sa) || (act_b && !sb);
     loop(
@@ -1071,44 +1073,74 @@ struct VecGen {
                       bx = elem(vb, rb, k, Type::F64);
           const Value yk = b().load_idx(Type::F64, ya, k, 3, vt(y));
           const Value t = b().load_idx(Type::F64, sv, k, 3, vt(s));
-          const Value m = b().mul(t, yk);
-          // pow_rule's other branches: a == 0, or (|y| or a nonzero t's |m|
-          // below DBL_MIN) with 0 < a < 1 and a finite b.
-          const Value tiny =
-              b().bor(b().cmp(Cond::Lt, b().abs(yk), dbl_min),
-                      b().band(b().cmp(Cond::Ne, t, zero),
-                               b().cmp(Cond::Lt, b().abs(m), dbl_min)));
-          const Value sub =
-              b().band(b().band(tiny, b().cmp(Cond::Gt, a, zero)),
-                       b().band(b().cmp(Cond::Lt, a, e.cf(1.0)),
-                                b().cmp(Cond::Lt, b().abs(bx), e.cf(kInf))));
-          const Value cold_c = b().bor(b().cmp(Cond::Eq, a, zero), sub);
-          const mj::Block hot = e.block(), cold = e.block({}, true),
-                          next = e.block();
-          b().br_cond(cold_c, cold, {}, hot, {});
-          b().set_block(hot);
           const auto into = [&](Value base, int st, mj::MemTag tag, Value x) {
             const Value p = st ? at(base, k) : base;
             b().store(b().add(ow ? zero : b().load(Type::F64, p, 0, tag), x), p,
                       0, tag);
           };
-          if (act_a) into(ca, sa, ta, b().div(b().mul(m, bx), a));
-          if (act_b)
-            into(cb, sb, tb,
-                 b().mul(m, e.call_nomem((const void*)log_fn,
-                                         mj::sig_of(log_fn), {a})));
-          b().br(next);
-          b().set_block(cold);
           const auto cell = [&](Value base, int st) {
             return !base.valid() ? ci(0) : st ? at(base, k) : base;
           };
-          b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
-                   {cell(ca, sa), cell(cb, sb), a, bx, yk, t,
-                    e.ci32((int32_t)op.law), e.ci32(ow ? 1 : 0)});
-          b().br(next);
-          b().set_block(next);
+          emit_pow_pullback(
+              b(), [&] { return e.block(); }, [&] { return e.block({}, true); },
+              [&](double c) { return e.cf(c); }, a, bx, yk, t, act_a, act_b,
+              [&](Value x) { into(ca, sa, ta, x); },
+              [&](Value x) { into(cb, sb, tb, x); },
+              [&](Value arg) {
+                return e.call_nomem((const void*)log_fn, mj::sig_of(log_fn),
+                                    {arg});
+              },
+              [&] {
+                b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
+                         {cell(ca, sa), cell(cb, sb), a, bx, yk, t,
+                          e.ci32((int32_t)op.law), e.ci32(ow ? 1 : 0)});
+              });
         },
         desc);
+    wrote_adj();
+    return true;
+  }
+
+  bool adj_extremum(const Op& op, bool is_max, int64_t n, int sa, int sb) {
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), va = e.in(op, 2),
+                  vb = e.in(op, 3), s = e.in(op, 5);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
+    const bool ow = (op.flags & kAdjOverwrite) != 0;
+    if ((sa && e.L(va) != n) || (sb && e.L(vb) != n) || (!act_a && !act_b))
+      return false;
+    if (act_a && act_b &&
+        overlap(e.coff(da), sa ? n : 1, e.coff(db), sb ? n : 1))
+      return false;
+    if (ow && ((act_a && !sa) || (act_b && !sb))) return false;
+    in_mem(va);
+    in_mem(vb);
+    in_mem(s);
+    const Value ra = scalar_of(va), rb = scalar_of(vb);
+    const Value sv = vaddr(e.voff(s));
+    const Value ca = act_a ? aaddr(e.coff(da)) : Value{},
+                cb = act_b ? aaddr(e.coff(db)) : Value{};
+    const mj::MemTag ta = act_a ? ct(da, sa ? n : 1) : mj::MemTag{},
+                     tb = act_b ? ct(db, sb ? n : 1) : mj::MemTag{};
+    const auto emit_step = [&](Value k, Type ty) {
+      const Value pa = act_a ? (sa ? at(ca, k) : ca) : Value{};
+      const Value pb = act_b ? (sb ? at(cb, k) : cb) : Value{};
+      const Value zero = ty == Type::F64V ? b().splat(e.cf(0.0)) : e.cf(0.0);
+      emit_extremum_pullback(
+          b(), ty,
+          [&](double c) {
+            return ty == Type::F64V ? b().splat(e.cf(c)) : e.cf(c);
+          },
+          is_max, op.law, elem(va, ra, k, ty), elem(vb, rb, k, ty),
+          b().load(ty, at(sv, k), 0, vt(s)), act_a, act_b,
+          [&] { return ow ? zero : b().load(ty, pa, 0, ta); },
+          [&] { return ow ? zero : b().load(ty, pb, 0, tb); },
+          [&](Value v) { b().store(v, pa, 0, ta); },
+          [&](Value v) { b().store(v, pb, 0, tb); });
+    };
+    if (sa && sb)
+      lanes(n, emit_step);
+    else
+      loop(n, [&](Value k) { emit_step(k, Type::F64); });
     wrote_adj();
     return true;
   }
@@ -1752,13 +1784,15 @@ struct VecGen {
   // order, as the interpreter's VBinGen loop calls binary_value. An operand
   // may be y itself (the same run) but not overlap it otherwise.
   bool inline_pure_binary(const Op& op) {
-    const PureBinary f = pure_binary(op.sub);
-    if (!f) return false;
+    const BinaryOp bo = (BinaryOp)op.sub;
+    const bool is_ext = bo == BinaryOp::Fmax || bo == BinaryOp::Fmin;
+    const PureBinary f = is_ext ? nullptr : pure_binary(op.sub);
+    if (!is_ext && !f) return false;
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
     const uint8_t strides = static_cast<uint8_t>(((e.L(a) == n) ? 2u : 0u) |
                                                  ((e.L(c) == n) ? 1u : 0u));
-    if (vmvec::binary_uses_block_math((BinaryOp)op.sub, n, strides))
+    if (!is_ext && vmvec::binary_uses_block_math(bo, n, strides))
       return false;  // route through h_velem -> block_math
     if (!check_elem_operands(y, n, {a, c})) return false;
     in_mem(a);
@@ -1766,6 +1800,19 @@ struct VecGen {
     const Value ra = scalar_of(a), rc = scalar_of(c);
     wrote(y);
     const Value yb = vaddr(e.voff(y));
+    if (is_ext) {
+      lanes(n, [&](Value k, Type t) {
+        b().store(
+            emit_extremum_value(
+                b(), t,
+                [&](double cv) {
+                  return t == Type::F64V ? b().splat(e.cf(cv)) : e.cf(cv);
+                },
+                bo == BinaryOp::Fmax, elem(a, ra, k, t), elem(c, rc, k, t)),
+            at(yb, k), 0, vt(y));
+      });
+      return true;
+    }
     loop(n, [&](Value k) {
       const Value r =
           e.call_nomem((const void*)f, mj::sig_of(f),

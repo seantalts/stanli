@@ -5775,6 +5775,96 @@ void test_vgather() {
   });
 }
 
+double test_pure_add1(double x) { return x + 1.0; }
+double test_pure_mul2(double x) { return x * 2.0; }
+#if defined(VLT_MS_ABI)
+VLT_MSABI double test_pure_add1_ms(double x) { return x + 1.0; }
+VLT_MSABI double test_pure_mul2_ms(double x) { return x * 2.0; }
+#endif
+
+void test_nomem_call_opt() {
+  const Sig s1{Type::F64, {Type::F64}, 0};
+  wasm_extras().push_back({(const void*)&test_pure_add1, "test_pure_add1", s1});
+  wasm_extras().push_back({(const void*)&test_pure_mul2, "test_pure_mul2", s1});
+  InterpOptions io = helper_thunks();
+  io.thunks.push_back(
+      {(const void*)&test_pure_add1, thunk_for<&test_pure_add1>});
+  io.thunks.push_back(
+      {(const void*)&test_pure_mul2, thunk_for<&test_pure_mul2>});
+  const void* add1_ms = (const void*)&test_pure_add1;
+  const void* mul2_ms = (const void*)&test_pure_mul2;
+#if defined(VLT_MS_ABI)
+  add1_ms = (const void*)&test_pure_add1_ms;
+  mul2_ms = (const void*)&test_pure_mul2_ms;
+  io.thunks.push_back({add1_ms, thunk_for<&test_pure_add1>});
+  io.thunks.push_back({mul2_ms, thunk_for<&test_pure_mul2>});
+#endif
+  const auto check_nomem = [&](const std::string& what, const BuildFn& body) {
+    ++g_cases;
+    const int bad = differential(body, Sig{Type::Void, {Type::I64, Type::I64}},
+                                 2, make_buffers(), io, what, &g_runs,
+                                 &g_targets, {}, {0, 1, 2, 3});
+    if (bad) ++g_fail;
+  };
+  // 1. DCE removes dead nomem call; GVN merges duplicate nomem calls and
+  // keeps calls with different function pointers distinct.
+  const auto dce_gvn = [&](Builder& b, bool ms) {
+    const void* add1 = ms ? add1_ms : (const void*)&test_pure_add1;
+    const void* mul2 = ms ? mul2_ms : (const void*)&test_pure_mul2;
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    (void)b.call(add1, s1, {x}, /*nomem=*/true);
+    const Value a = b.call(add1, s1, {x}, true);
+    const Value a2 = b.call(add1, s1, {x}, true);
+    const Value m = b.call(mul2, s1, {x}, true);
+    st(b, b.add(b.add(a, a2), m), 0);
+    b.ret();
+  };
+  check_nomem("nomem opt: dce + gvn", dce_gvn);
+  expect(count_op(optimized(dce_gvn), Op::Call, {0}) == 2,
+         "nomem opt: expected 2 calls after DCE+GVN");
+
+  // 2. LICM hoists unconditional loop-invariant nomem call but keeps guarded
+  // nomem calls inside the loop.
+  uint32_t head = 0, body_b = 0, guarded_b = 0;
+  const auto licm_call = [&](Builder& b, bool ms) {
+    const void* add1 = ms ? add1_ms : (const void*)&test_pure_add1;
+    const void* mul2 = ms ? mul2_ms : (const void*)&test_pure_mul2;
+    const Value in = b.arg(0);
+    const Value n = b.band(ld(b, Type::I64, 4), b.ci64(7));
+    const Value c = b.load(Type::F64, in, 8 * 7, kInTag);
+    const Block h = b.block({Type::I64, Type::F64}), body = b.block(),
+                then_b = b.block(), join = b.block({Type::F64}),
+                done = b.block();
+    head = h.id;
+    body_b = body.id;
+    guarded_b = then_b.id;
+    b.br(h, {b.ci64(0), b.cf64(0.0)});
+    b.set_block(h);
+    const Value i = b.param(h, 0), acc = b.param(h, 1);
+    b.br_cond(b.cmp(Cond::Lt, i, n), body, {}, done, {});
+    b.set_block(body);
+    const Value unc = b.call(add1, s1, {c}, true);
+    b.br_cond(b.cmp(Cond::Eq, b.band(i, b.ci64(1)), b.ci64(0)), then_b, {},
+              join, {b.add(acc, unc)});
+    b.set_block(then_b);
+    const Value grd = b.call(mul2, s1, {c}, true);
+    b.br(join, {b.add(acc, b.add(unc, grd))});
+    b.set_block(join);
+    b.br(h, {b.add(i, b.ci64(1)), b.param(join, 0)});
+    b.set_block(done);
+    st(b, acc, 0);
+    b.ret();
+  };
+  check_nomem("nomem opt: licm unconditional vs guarded", licm_call);
+  {
+    const Function fn = optimized(licm_call);
+    expect(count_op(fn, Op::Call, {head, body_b}) == 0,
+           "nomem opt: unconditional invariant call hoisted out of loop");
+    expect(count_op(fn, Op::Call, {guarded_b}) == 1,
+           "nomem opt: guarded invariant call stays inside branch");
+  }
+}
+
 int main() {
   wasm_enable("unit");
   test_pointer_sigs();
@@ -5821,6 +5911,7 @@ int main() {
   test_licm_lazy_preheader();
   test_licm_address_in_loop();
   test_opt_options_order();
+  test_nomem_call_opt();
   test_wide_args();
   test_large_frames();
   test_a64_far_slots_keep_fp();

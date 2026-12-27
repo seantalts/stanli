@@ -42,6 +42,28 @@ struct KeyHash {
   }
 };
 
+static bool is_nomem_call(const Inst& in) {
+  return in.op == Op::Call && (in.aux2 & kCallNoMem) != 0;
+}
+struct CallKey {
+  uint64_t fn_ptr;
+  uint32_t sig;
+  uint8_t type;
+  std::vector<uint32_t> args;
+  bool operator==(const CallKey& o) const {
+    return fn_ptr == o.fn_ptr && sig == o.sig && type == o.type &&
+           args == o.args;
+  }
+};
+struct CallKeyHash {
+  size_t operator()(const CallKey& k) const {
+    uint64_t h = k.fn_ptr * 0x9E3779B97F4A7C15ull ^
+                 ((uint64_t)k.sig | ((uint64_t)k.type << 32));
+    for (uint32_t a : k.args) h = h * 0x9E3779B97F4A7C15ull ^ a;
+    return (size_t)(h ^ (h >> 29));
+  }
+};
+
 bool commutative(Op op) {
   switch (op) {
     case Op::Add:
@@ -149,6 +171,7 @@ class Opt {
   bool licm_hoist(uint32_t li, uint32_t h,
                   const std::vector<std::pair<uint32_t, int>>& out_edges,
                   uint32_t& P, const std::vector<uint32_t>& topo,
+                  const std::vector<std::pair<uint32_t, uint32_t>>& back,
                   const std::vector<uint32_t>& stores, bool any_call);
   std::vector<LicmCand> licm_promote_cands(
       uint32_t li, const std::vector<uint32_t>& mems,
@@ -1120,18 +1143,41 @@ void Opt::licm_topo_order(uint32_t li, uint32_t h, std::vector<uint32_t>& topo,
 bool Opt::licm_hoist(uint32_t li, uint32_t h,
                      const std::vector<std::pair<uint32_t, int>>& out_edges,
                      uint32_t& P, const std::vector<uint32_t>& topo,
+                     const std::vector<std::pair<uint32_t, uint32_t>>& back,
                      const std::vector<uint32_t>& stores, bool any_call) {
   std::vector<Loop>& ls = *loops_;
   const auto invariant = [&](uint32_t v) {
     return def_blk_[v] != kNone && !in_loop(def_blk_[v], li);
   };
+  // True iff `blk` dominates every backedge source (runs unconditionally).
+  const auto dom_all_back = [&](uint32_t blk) {
+    if (blk == h) return true;
+    if (back.empty()) return false;
+    std::vector<uint8_t> seen(fn_.blocks.size(), 0);
+    std::vector<uint32_t> stack{h};
+    seen[h] = 1;
+    while (!stack.empty()) {
+      const uint32_t cur = stack.back();
+      stack.pop_back();
+      for (const auto& be : back)
+        if (be.first == cur) return false;
+      Function::Edge e[2];
+      const int ns = fn_.succs(fn_.insts[fn_.blocks[cur].insts.back()], e);
+      for (int k = 0; k < ns; ++k)
+        if (e[k].block != blk && in_loop(e[k].block, li) && !seen[e[k].block]) {
+          seen[e[k].block] = 1;
+          stack.push_back(e[k].block);
+        }
+    }
+    return true;
+  };
   MemIndex st_ix;
   index_mems(stores, st_ix);
-  // Candidates in order; marked (mark_) while they are considered.
   std::vector<uint32_t> cand;
   mark_.resize(fn_.insts.size(), 0);
   const auto inv = [&](uint32_t v) { return mark_[v] || invariant(v); };
-  for (uint32_t b : topo)
+  for (uint32_t b : topo) {
+    int call_ok = -1;
     for (uint32_t id : fn_.blocks[b].insts) {
       const Inst& in = fn_.insts[id];
       bool ok;
@@ -1145,22 +1191,27 @@ bool Opt::licm_hoist(uint32_t li, uint32_t h,
         ok = (in.aux2 & kMemMovable) && invariant(in.a) && invariant(in.b) &&
              ((in.aux2 & kMemReadonly) || (!any_call && stores.empty()));
       } else if (fn_.is_const(id)) {
-        ok = true;  // moves only with code that reads it (below)
+        ok = true;
       } else {
-        ok = is_pure(in.op) && !fn_.blocks[b].cold;
+        const bool pure_call = is_nomem_call(in);
+        if (pure_call && call_ok < 0)
+          call_ok = (!fn_.blocks[b].cold && dom_all_back(b)) ? 1 : 0;
+        ok = pure_call ? (call_ok == 1 && in.type != Type::Void)
+                       : (is_pure(in.op) && !fn_.blocks[b].cold);
         for_each_operand(fn_, in, [&](uint32_t u) { ok = ok && inv(u); });
       }
       if (!ok) continue;
       mark_[id] = 1;
       cand.push_back(id);
     }
+  }
   // From the last: an integer op stays unless code that moves reads it.
   // mark_ becomes 2 for each value that such code reads.
   std::vector<uint8_t> keep(cand.size(), 0);
   for (size_t i = cand.size(); i-- > 0;) {
     const uint32_t id = cand[i];
     const Inst& in = fn_.insts[id];
-    bool always = is_load(in.op) || in.op == Op::Vgather ||
+    bool always = is_load(in.op) || in.op == Op::Vgather || is_nomem_call(in) ||
                   (reg_class(in.type) == 1 && !fn_.is_const(id));
     switch (in.op) {
       case Op::Div:
@@ -1592,7 +1643,7 @@ bool Opt::loop_licm(uint32_t li) {
 
   bool changed = false;
   if (oo_.hoist)
-    changed |= licm_hoist(li, h, out_edges, P, topo, stores, any_call);
+    changed |= licm_hoist(li, h, out_edges, P, topo, back, stores, any_call);
   if (!oo_.promote || hot_call || inner_call) return changed;
   changed |= licm_promote(li, h, out_edges, P, topo, back, mems, gather_aliases,
                           any_call);
@@ -1655,8 +1706,11 @@ void Opt::dce() {
   };
   for (uint32_t b : order)
     for (uint32_t id : fn_.blocks[b].insts) {
-      const Op op = fn_.insts[id].op;
-      if (is_store(op) || op == Op::Call || is_terminator(op)) mark(id);
+      const Inst& in = fn_.insts[id];
+      const Op op = in.op;
+      if (is_store(op) || (op == Op::Call && !(in.aux2 & kCallNoMem)) ||
+          is_terminator(op))
+        mark(id);
       // A TrapIf whose condition is the constant 0 never exits.
       if (op == Op::TrapIf) {
         const uint32_t c = fn_.insts[id].a;
@@ -1818,15 +1872,19 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
   struct Frame {
     uint32_t b;
     size_t undo_mark;
+    size_t call_undo_mark;
     size_t next_kid;
   };
+  std::unordered_map<CallKey, uint32_t, CallKeyHash> call_table;
+  std::vector<CallKey> call_undo;
   std::vector<Frame> st;
-  st.push_back({0, 0, 0});
+  st.push_back({0, 0, 0, 0});
   bool entered = false;
   while (!st.empty()) {
     Frame& f = st.back();
     if (!entered) {
       f.undo_mark = undo_.size();
+      f.call_undo_mark = call_undo.size();
       std::vector<uint32_t>& insts = fn_.blocks[f.b].insts;
       size_t w = 0;
       for (uint32_t id : insts) {
@@ -1836,8 +1894,23 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         // A readonly load gives the same value wherever it runs: the
         // dominating one serves (it has run, so this adds no fault).
-        if (is_pure(in.op) || ((is_load(in.op) || in.op == Op::Vgather) &&
-                               (in.aux2 & kMemReadonly))) {
+        if (is_nomem_call(in) && in.type != Type::Void) {
+          const uint64_t fn_ptr =
+              (uint64_t)fn_.extra[in.a] | ((uint64_t)fn_.extra[in.a + 1] << 32);
+          CallKey ck{fn_ptr, in.c, (uint8_t)in.type, {}};
+          ck.args.reserve(in.b);
+          for (uint32_t i = 0; i < in.b; ++i)
+            ck.args.push_back(fn_.extra[in.a + 2 + i]);
+          auto it = call_table.find(ck);
+          if (it != call_table.end()) {
+            replace(id, it->second);
+            continue;
+          }
+          call_undo.push_back(ck);
+          call_table.emplace(std::move(ck), id);
+        } else if (is_pure(in.op) ||
+                   ((is_load(in.op) || in.op == Op::Vgather) &&
+                    (in.aux2 & kMemReadonly))) {
           Key k{(uint8_t)in.op,
                 (uint8_t)in.type,
                 in.aux,
@@ -1862,13 +1935,17 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
     }
     if (f.next_kid < kids[f.b].size()) {
       const uint32_t k = kids[f.b][f.next_kid++];
-      st.push_back({k, 0, 0});
+      st.push_back({k, 0, 0, 0});
       entered = false;
       continue;
     }
     while (undo_.size() > f.undo_mark) {
       table_.erase(undo_.back());
       undo_.pop_back();
+    }
+    while (call_undo.size() > f.call_undo_mark) {
+      call_table.erase(call_undo.back());
+      call_undo.pop_back();
     }
     mem_out_[f.b].clear();
     mem_out_[f.b].shrink_to_fit();

@@ -784,6 +784,16 @@ bool Emitter::lower_binary(const Op& op) {
                                    : b().div(x, z));
       }
       return true;
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+      for (int64_t k = 0; k < n; ++k) {
+        const Value x = el(in(op, 0), k), z = el(in(op, 1), k);
+        put(out(op), k,
+            emit_extremum_value(
+                b(), Type::F64, [this](double c) { return cf(c); },
+                bop == BinaryOp::Fmax, x, z));
+      }
+      return true;
     case BinaryOp::IAdd:
     case BinaryOp::ISub:
     case BinaryOp::IMul:
@@ -1173,7 +1183,7 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
   return u == UnaryOp::Lgamma || u == UnaryOp::InvLogit ||
-         (u != UnaryOp::Log1m && has_inline_unary_pullback(u));
+         has_inline_unary_pullback(u);
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
@@ -1482,6 +1492,37 @@ bool Emitter::lower_adj_accum(const Op& op) {
             ca >= 0 ? &pa : nullptr, cb >= 0 ? &pb : nullptr, nullptr);
         if (ca >= 0) into(ca, pa);
         if (cb >= 0) into(cb, pb);
+        return true;
+      }
+      if ((bop == BinaryOp::Fmax || bop == BinaryOp::Fmin) &&
+          !(ca >= 0 && ca == cb)) {
+        const Value t = get(s), ra = get(va), rb = get(vb);
+        emit_extremum_pullback(
+            b(), Type::F64, [this](double c) { return cf(c); },
+            bop == BinaryOp::Fmax, op.law, ra, rb, t, ca >= 0, cb >= 0,
+            [&] { return ow ? cf(0.0) : load_adj(ca); },
+            [&] { return ow ? cf(0.0) : load_adj(cb); },
+            [&](Value x) { store_adj(ca, x); },
+            [&](Value x) { store_adj(cb, x); });
+        return true;
+      }
+      if (bop == BinaryOp::Pow && !(ca >= 0 && ca == cb)) {
+        const Value t = get(s), ra = get(va), rb = get(vb), ry = get(vy);
+        const Value p_ca = ca >= 0 ? adj_addr(ca) : ci(0);
+        const Value p_cb = cb >= 0 ? adj_addr(cb) : ci(0);
+        emit_pow_pullback(
+            b(), [this] { return block(); }, [this] { return block({}, true); },
+            [this](double c) { return cf(c); }, ra, rb, ry, t, ca >= 0, cb >= 0,
+            [&](Value x) { into(ca, x); }, [&](Value x) { into(cb, x); },
+            [&](Value a) {
+              return call_nomem((const void*)&std_log_pure, kSigUnary, {a});
+            },
+            [&] {
+              b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
+                       {p_ca, p_cb, ra, rb, ry, t, ci32((int32_t)op.law),
+                        ci32(ow ? 1 : 0)});
+            });
+        last_adj_ = LastAdj{};
         return true;
       }
       if (bop == BinaryOp::LogDiffExp && !(ca >= 0 && ca == cb)) {
