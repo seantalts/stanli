@@ -16,6 +16,7 @@
 // a nested var tape, seeded with the dot trick.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/block_math.hpp>
 #include <stan/math/prim/fun/log_softmax.hpp>
 #include <stan/math/prim/fun/softmax.hpp>
 
@@ -161,6 +162,19 @@ inline void softmax_contiguous(int64_t n, const double* x, double* out) {
     om = stan::math::softmax(xm);
     return;
   }
+  if (n >= 16) {
+    alignas(64) double xbuf[64];
+    double sum = 0.0;
+    for (int64_t off = 0; off < n; off += 64) {
+      const int k = static_cast<int>(std::min<int64_t>(64, n - off));
+      for (int i = 0; i < k; ++i) xbuf[i] = x[off + i] - max_x;
+      block_math::block_exp(xbuf, out + off, k);
+      for (int i = 0; i < k; ++i) sum += out[off + i];
+    }
+    const double inv_sum = 1.0 / sum;
+    for (int64_t i = 0; i < n; ++i) out[i] *= inv_sum;
+    return;
+  }
   const Eigen::Map<const Eigen::ArrayXd> xa(x, n);
   Eigen::Map<Eigen::ArrayXd> oa(out, n);
   oa = (xa - max_x).exp();
@@ -237,6 +251,23 @@ inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
     Eigen::Map<const Eigen::VectorXd> xm(x, n);
     Eigen::Map<Eigen::VectorXd> om(out, n);
     om = stan::math::log_softmax(xm);
+    return;
+  }
+  if (n >= 16) {
+    alignas(64) double xbuf[64], ebuf[64];
+    double sum = 0.0;
+    for (int64_t off = 0; off < n; off += 64) {
+      const int k = static_cast<int>(std::min<int64_t>(64, n - off));
+      for (int i = 0; i < k; ++i) {
+        const double d = x[off + i] - max_x;
+        xbuf[i] = d;
+        out[off + i] = d;
+      }
+      block_math::block_exp(xbuf, ebuf, k);
+      for (int i = 0; i < k; ++i) sum += ebuf[i];
+    }
+    const double lse_shift = std::log(sum);
+    for (int64_t i = 0; i < n; ++i) out[i] -= lse_shift;
     return;
   }
   const Eigen::Map<const Eigen::ArrayXd> xa(x, n);

@@ -316,9 +316,28 @@ template <uint32_t SpecialId>
 void special_binary_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
   const bool s0 = ctx.in[0].len == 1, s1 = ctx.in[1].len == 1;
+  const double* a = ctx.in[0].data;
+  const double* b = ctx.in[1].data;
+  double* out = ctx.out.data;
+  constexpr int64_t kMaxChunk = 1 << 20;
+  if constexpr (SpecialId == STANLI_JIT_SPECIAL_LOG_SUM_EXP ||
+                SpecialId == STANLI_JIT_SPECIAL_LOG_DIFF_EXP) {
+    if (!s0 && !s1 && n >= 16 &&
+        (n <= kMaxChunk ||
+         ((a == out || !dense_blas::buffers_overlap(a, n, out, n)) &&
+          (b == out || !dense_blas::buffers_overlap(b, n, out, n))))) {
+      for (int64_t off = 0; off < n; off += kMaxChunk) {
+        const int m = static_cast<int>(std::min(kMaxChunk, n - off));
+        if constexpr (SpecialId == STANLI_JIT_SPECIAL_LOG_SUM_EXP)
+          block_math::block_log_sum_exp(a + off, b + off, out + off, m);
+        else
+          block_math::block_log_diff_exp(a + off, b + off, out + off, m);
+      }
+      return;
+    }
+  }
   for (int64_t i = 0; i < n; ++i)
-    ctx.out.data[i] = ir::special_value(SpecialId, ctx.in[0].data[s0 ? 0 : i],
-                                        ctx.in[1].data[s1 ? 0 : i], 0.0);
+    out[i] = ir::special_value(SpecialId, a[s0 ? 0 : i], b[s1 ? 0 : i], 0.0);
 }
 
 template <uint32_t SpecialId>

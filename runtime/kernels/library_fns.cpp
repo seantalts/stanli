@@ -301,6 +301,35 @@ void distance_bwd(KernelCtx& ctx) {
   }
 }
 
+inline void fill_log_theta(const double* theta, double* log_theta,
+                           int64_t width) {
+  if (width >= 16)
+    for (int64_t off = 0; off < width; off += 64)
+      block_math::block_log(
+          theta + off, log_theta + off,
+          static_cast<int>(std::min<int64_t>(64, width - off)));
+  else
+    for (int64_t n = 0; n < width; ++n) log_theta[n] = std::log(theta[n]);
+}
+
+inline double log_mix_lse_chunked(const double* tmp, int64_t width, double mx,
+                                  int64_t m_idx) {
+  if (!std::isfinite(mx)) return stan::math::log_sum_exp(CMapVec(tmp, width));
+  alignas(64) double xbuf[64], ebuf[64];
+  double sum_nonmax = 0.0;
+  for (int64_t off = 0; off < width; off += 64) {
+    const int k = static_cast<int>(std::min<int64_t>(64, width - off));
+    for (int i = 0; i < k; ++i) xbuf[i] = tmp[off + i] - mx;
+    block_math::block_exp(xbuf, ebuf, k);
+    for (int i = 0; i < k; ++i)
+      if (off + i != m_idx) sum_nonmax += ebuf[i];
+  }
+  const double val = mx + std::log1p(sum_nonmax);
+  return (sum_nonmax >= 0.0 && std::isfinite(val))
+             ? val
+             : stan::math::log_sum_exp(CMapVec(tmp, width));
+}
+
 void log_mix_vec_fwd(KernelCtx& ctx) {
   const int64_t arrays = ctx.idata[0], width = ctx.idata[1];
   const CMapVec theta(ctx.in[0].data, ctx.in[0].len);
@@ -331,14 +360,7 @@ void log_mix_vec_fwd(KernelCtx& ctx) {
   double* log_theta = scratch.alloc<double>(static_cast<size_t>(width));
   double* tmp = scratch.alloc<double>(static_cast<size_t>(width));
   double* logp = scratch.alloc<double>(static_cast<size_t>(arrays));
-  if (width >= 16)
-    for (int64_t off = 0; off < width; off += 64)
-      block_math::block_log(
-          ctx.in[0].data + off, log_theta + off,
-          static_cast<int>(std::min<int64_t>(64, width - off)));
-  else
-    for (int64_t n = 0; n < width; ++n) log_theta[n] = std::log(theta[n]);
-  alignas(64) double xbuf[64], ebuf[64];
+  fill_log_theta(ctx.in[0].data, log_theta, width);
   for (int64_t m = 0; m < arrays; ++m) {
     const double* lam = ctx.in[1].data + m * width;
     double mx = lam[0] + log_theta[0];
@@ -352,22 +374,7 @@ void log_mix_vec_fwd(KernelCtx& ctx) {
         m_idx = n;
       }
     }
-    if (!std::isfinite(mx)) {
-      logp[m] = stan::math::log_sum_exp(CMapVec(tmp, width));
-      continue;
-    }
-    double sum_nonmax = 0.0;
-    for (int64_t off = 0; off < width; off += 64) {
-      const int k = static_cast<int>(std::min<int64_t>(64, width - off));
-      for (int i = 0; i < k; ++i) xbuf[i] = tmp[off + i] - mx;
-      block_math::block_exp(xbuf, ebuf, k);
-      for (int i = 0; i < k; ++i)
-        if (off + i != m_idx) sum_nonmax += ebuf[i];
-    }
-    const double val = mx + std::log1p(sum_nonmax);
-    logp[m] = (sum_nonmax >= 0.0 && std::isfinite(val))
-                  ? val
-                  : stan::math::log_sum_exp(CMapVec(tmp, width));
+    logp[m] = log_mix_lse_chunked(tmp, width, mx, m_idx);
   }
   ctx.out.data[0] = CMapVec(logp, arrays).sum();
 }
@@ -388,22 +395,54 @@ void log_mix_vec_bwd(KernelCtx& ctx) {
   const int64_t arrays = ctx.idata[0] < 0 ? 1 : ctx.idata[0];
   const double w = ctx.out_adj;
   ScratchMark scratch(ctx_scratch(ctx));
-  const CMapVec theta(ctx.in[0].data, M);
-  Eigen::Map<Vec<double>> log_theta(
-      scratch.arena()->alloc<double>(static_cast<size_t>(M)), M);
-  log_theta = theta.array().log();
-  Eigen::Map<Vec<double>> tmp(
-      scratch.arena()->alloc<double>(static_cast<size_t>(M)), M);
+  double* log_theta = scratch.alloc<double>(static_cast<size_t>(M));
+  double* tmp = scratch.alloc<double>(static_cast<size_t>(M));
+  fill_log_theta(ctx.in[0].data, log_theta, M);
+  alignas(64) double xbuf[64], ebuf[64];
   for (int64_t a = 0; a < arrays; ++a) {
-    const CMapVec lam(ctx.in[1].data + a * M, M);
-    tmp.noalias() = log_theta + lam;
-    const double lp = stan::math::log_sum_exp(tmp);
+    const double* lam = ctx.in[1].data + a * M;
+    double mx = M > 0 ? log_theta[0] + lam[0] : 0.0;
+    int64_t m_idx = 0;
     for (int64_t m = 0; m < M; ++m) {
-      const double e = std::exp(lam(m) - lp);
-      if (a0) ctx.in_adj[0].data[m] += w * e;
-      if (a1)
-        ctx.in_adj[1].data[a * M + m] +=
-            w * std::exp(log_theta(m) + lam(m) - lp);
+      const double v = log_theta[m] + lam[m];
+      tmp[m] = v;
+      if (v > mx) {
+        mx = v;
+        m_idx = m;
+      }
+    }
+    const double lp = M >= 16 ? log_mix_lse_chunked(tmp, M, mx, m_idx)
+                              : stan::math::log_sum_exp(CMapVec(tmp, M));
+    double* adj0 = ctx.in_adj[0].data;
+    double* adj1 = a1 ? ctx.in_adj[1].data + a * M : nullptr;
+    if (M >= 16 && std::isfinite(lp)) {
+      auto accum_exp = [&](double* dst, const double* base) {
+        for (int64_t off = 0; off < M; off += 64) {
+          const int k = static_cast<int>(std::min<int64_t>(64, M - off));
+          bool all_fin = true;
+          for (int i = 0; i < k; ++i) {
+            const double d = base[off + i] - lp;
+            const bool fin = std::isfinite(d);
+            xbuf[i] = fin ? d : 0.0;
+            all_fin &= fin;
+          }
+          block_math::block_exp(xbuf, ebuf, k);
+          if (!all_fin) [[unlikely]] {
+            for (int i = 0; i < k; ++i) {
+              const double d = base[off + i] - lp;
+              if (!std::isfinite(d)) ebuf[i] = std::exp(d);
+            }
+          }
+          for (int i = 0; i < k; ++i) dst[off + i] += w * ebuf[i];
+        }
+      };
+      if (a0) accum_exp(adj0, lam);
+      if (a1) accum_exp(adj1, tmp);
+    } else {
+      for (int64_t m = 0; m < M; ++m) {
+        if (a0) adj0[m] += w * std::exp(lam[m] - lp);
+        if (a1) adj1[m] += w * std::exp(tmp[m] - lp);
+      }
     }
   }
 }
@@ -415,19 +454,29 @@ void hmm_hidden_state_prob_fwd(KernelCtx& ctx) {
   const CMapVec rho_dbl(ctx.in[2].data, ctx.in[2].len);
   const int n_states = static_cast<int>(states);
   const int n_transitions = static_cast<int>(steps) - 1;
-  Eigen::MatrixXd omegas = log_omegas.array().exp();
+  ScratchMark scratch(ctx_scratch(ctx));
+  const size_t n_mat = static_cast<size_t>(states * steps);
+  MapMat<double> omegas(scratch.alloc<double>(n_mat), n_states, steps);
+  omegas.array() = log_omegas.array().exp();
   stanli::checks::hmm_check(log_omegas, Gamma_dbl, rho_dbl,
                             "hmm_hidden_state_prob");
-  Eigen::MatrixXd alphas(n_states, n_transitions + 1);
+  MapMat<double> alphas(scratch.alloc<double>(n_mat), n_states,
+                        n_transitions + 1);
+  Eigen::Map<Vec<double>> beta(
+      scratch.alloc<double>(static_cast<size_t>(n_states)), n_states);
+  Eigen::Map<Vec<double>> tmp(
+      scratch.alloc<double>(static_cast<size_t>(n_states)), n_states);
   alphas.col(0) = omegas.col(0).cwiseProduct(rho_dbl);
   alphas.col(0) /= alphas.col(0).maxCoeff();
-  for (int n = 0; n < n_transitions; ++n)
-    alphas.col(n + 1) =
-        omegas.col(n + 1).cwiseProduct(Gamma_dbl.transpose() * alphas.col(n));
-  Eigen::VectorXd beta = Eigen::VectorXd::Ones(n_states);
+  for (int n = 0; n < n_transitions; ++n) {
+    tmp.noalias() = Gamma_dbl.transpose() * alphas.col(n);
+    alphas.col(n + 1) = omegas.col(n + 1).cwiseProduct(tmp);
+  }
+  beta.setOnes();
   alphas.col(n_transitions) /= alphas.col(n_transitions).sum();
   for (int n = n_transitions; n-- > 0;) {
-    beta = Gamma_dbl * omegas.col(n + 1).cwiseProduct(beta);
+    tmp.noalias() = Gamma_dbl * omegas.col(n + 1).cwiseProduct(beta);
+    beta = tmp;
     beta /= beta.maxCoeff();
     alphas.col(n) = alphas.col(n).cwiseProduct(beta);
     alphas.col(n) /= alphas.col(n).sum();

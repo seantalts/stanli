@@ -608,10 +608,22 @@ void tanhv_fwd(KernelCtx& ctx) {
 }
 void tanhv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
-  for (int64_t i = 0; i < ctx.out.len; ++i) {
-    const double c = std::cosh(ctx.in[0].data[i]);
-    ctx.in_adj[0].data[i] += dout[i] / (c * c);
+  const int64_t n = ctx.out.len;
+  const double* in = ctx.in[0].data;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  double* adj = ctx.in_adj[0].data;
+  if (n >= 16 && !dense_blas::buffers_overlap(in, n, adj, n)) {
+    alignas(64) double slope[64];
+    for (int64_t off = 0; off < n; off += 64) {
+      const int m = static_cast<int>(std::min<int64_t>(64, n - off));
+      stanli::block_math::block_tanh_slope(in + off, slope, m);
+      for (int i = 0; i < m; ++i) adj[off + i] += dout[off + i] * slope[i];
+    }
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    const double c = std::cosh(in[i]);
+    adj[i] += dout[i] / (c * c);
   }
 }
 
