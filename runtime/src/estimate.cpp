@@ -3,6 +3,7 @@
 #include <stanli/rng_draw.hpp>
 
 #include "initialize.hpp"
+#include "pathfinder_single.hpp"
 #include "pure_bfgs.hpp"
 #include "pure_executor_model.hpp"
 #include "service_poll.hpp"
@@ -18,12 +19,19 @@ namespace {
 int run_lbfgs(PureExecutorModel& model, std::vector<double>& cont,
               const OptimizeConfig& cfg, detail::ThrottledPoll& poll,
               double* lp_out, std::string* msg) {
-  using Adaptor = pure_opt::ExecutorAdaptor<PureExecutorModel>;
+  // Reuse Pathfinder's ExecutorAdaptor<const PathfinderHooks> instantiation so
+  // BFGSMinimizer/WolfeLineSearch/LBFGSUpdate are compiled once in the runtime.
+  detail::PathfinderHooks hooks;
+  hooks.value_and_grad = [&](const Eigen::VectorXd& q, double& lp,
+                             Eigen::VectorXd& grad) {
+    model.value_and_grad(q, lp, grad);
+  };
+  using Adaptor = pure_opt::ExecutorAdaptor<const detail::PathfinderHooks>;
   using Optimizer =
       pure_opt::BFGSMinimizer<Adaptor, stan::optimization::LBFGSUpdate<>,
                               double, Eigen::Dynamic>;
   std::stringstream ss;
-  Optimizer opt(Adaptor(model, &ss));
+  Optimizer opt(Adaptor(hooks, &ss));
   opt.get_qnupdate().set_history_size(cfg.history_size);
   opt._ls_opts.alpha0 = cfg.init_alpha;
   opt._conv_opts.tolAbsF = cfg.tol_obj;

@@ -299,161 +299,22 @@ class pure_expl_leapfrog : public stan::mcmc::base_leapfrog<Hamiltonian> {
   }
 };
 
-// Allocation-free NUTS matching stan::mcmc::base_nuts arithmetic and RNG draw
-// order verbatim while:
-//  1) reusing the accepted state's (V, g) across consecutive transitions to
-//     skip the redundant hamiltonian_.init() gradient evaluation, and
-//  2) keeping a per-sampler tree scratch arena and calling non-virtual
-//     dtau_dp_into() to eliminate per-node and per-leapfrog heap allocations.
-template <class Model, template <class, class> class Hamiltonian,
-          template <class> class Integrator, class BaseRNG>
-class pure_nuts_base
-    : public stan::mcmc::base_nuts<Model, Hamiltonian, Integrator, BaseRNG> {
-  using base_nuts_t =
-      stan::mcmc::base_nuts<Model, Hamiltonian, Integrator, BaseRNG>;
+// Non-template NUTS tree arena shared by unit_e_nuts, diag_e_nuts, and
+// dense_e_nuts so ensure_scratch_, build_tree_arena_, and transition are
+// compiled once rather than per metric type.
+struct NutsArenaOps {
+  void (*sample_stepsize)(void*);
+  void (*sample_p)(void*);
+  void (*init)(void*, stan::callbacks::logger&);
+  double (*H)(void*);
+  void (*evolve)(void*, double, stan::callbacks::logger&);
+  void (*dtau_dp_into)(void*, Eigen::VectorXd&);
+  double (*rand_uniform)(void*);
+  bool (*compute_criterion)(void*, Eigen::VectorXd&, Eigen::VectorXd&,
+                            Eigen::VectorXd&);
+};
 
- public:
-  pure_nuts_base(const Model& model, BaseRNG& rng) : base_nuts_t(model, rng) {}
-
-  void seed(const Eigen::VectorXd& q) {
-    cached_vg_valid_ = false;
-    this->z_.q = q;
-  }
-
-  void init_hamiltonian(stan::callbacks::logger& logger) {
-    this->hamiltonian_.init(this->z_, logger);
-    cached_vg_valid_ = std::isfinite(this->z_.V);
-  }
-
-  void init_stepsize(stan::callbacks::logger& logger) {
-    cached_vg_valid_ = false;
-    base_nuts_t::init_stepsize(logger);
-    cached_vg_valid_ = false;
-  }
-
-  void set_max_depth(int d) {
-    base_nuts_t::set_max_depth(d);
-    ensure_scratch_(this->z_.q.size(), this->max_depth_);
-  }
-
-  stan::mcmc::sample transition(stan::mcmc::sample& init_sample,
-                                stan::callbacks::logger& logger) {
-    const Eigen::VectorXd& init_q = init_sample.cont_params();
-    const Eigen::Index n = init_q.size();
-    ensure_scratch_(n, this->max_depth_);
-
-    this->sample_stepsize();
-
-    const bool can_reuse_vg =
-        cached_vg_valid_ && std::isfinite(this->z_.V) &&
-        this->z_.q.size() == n && this->z_.g.size() == n &&
-        (n == 0 || std::memcmp(this->z_.q.data(), init_q.data(),
-                               static_cast<size_t>(n) * sizeof(double)) == 0);
-    if (!can_reuse_vg) this->z_.q = init_q;
-
-    this->hamiltonian_.sample_p(this->z_, this->rand_int_);
-    if (!can_reuse_vg) this->hamiltonian_.init(this->z_, logger);
-
-    copy_ps_point_(z_fwd_, this->z_);
-    copy_ps_point_(z_bck_, z_fwd_);
-    copy_ps_point_(z_sample_, z_fwd_);
-    copy_ps_point_(z_propose_, z_fwd_);
-
-    p_fwd_fwd_.noalias() = this->z_.p;
-    this->hamiltonian_.dtau_dp_into(this->z_, p_sharp_fwd_fwd_);
-
-    p_fwd_bck_.noalias() = this->z_.p;
-    p_sharp_fwd_bck_.noalias() = p_sharp_fwd_fwd_;
-
-    p_bck_fwd_.noalias() = this->z_.p;
-    p_sharp_bck_fwd_.noalias() = p_sharp_fwd_fwd_;
-
-    p_bck_bck_.noalias() = this->z_.p;
-    p_sharp_bck_bck_.noalias() = p_sharp_fwd_fwd_;
-
-    rho_.noalias() = this->z_.p;
-
-    double log_sum_weight = 0;
-    double H0 = this->hamiltonian_.H(this->z_);
-    int n_leapfrog = 0;
-    double sum_metro_prob = 0;
-
-    this->depth_ = 0;
-    this->divergent_ = false;
-
-    while (this->depth_ < this->max_depth_) {
-      rho_fwd_.setZero();
-      rho_bck_.setZero();
-
-      bool valid_subtree = false;
-      double log_sum_weight_subtree = -std::numeric_limits<double>::infinity();
-
-      if (this->rand_uniform_() > 0.5) {
-        copy_ps_point_(this->z_, z_fwd_);
-        rho_bck_.noalias() = rho_;
-        p_bck_fwd_.noalias() = p_fwd_fwd_;
-        p_sharp_bck_fwd_.noalias() = p_sharp_fwd_fwd_;
-
-        valid_subtree = build_tree_arena_(
-            this->depth_, z_propose_, p_sharp_fwd_bck_, p_sharp_fwd_fwd_,
-            rho_fwd_, p_fwd_bck_, p_fwd_fwd_, H0, 1, n_leapfrog,
-            log_sum_weight_subtree, sum_metro_prob, logger);
-        copy_ps_point_(z_fwd_, this->z_);
-      } else {
-        copy_ps_point_(this->z_, z_bck_);
-        rho_fwd_.noalias() = rho_;
-        p_fwd_bck_.noalias() = p_bck_bck_;
-        p_sharp_fwd_bck_.noalias() = p_sharp_bck_bck_;
-
-        valid_subtree = build_tree_arena_(
-            this->depth_, z_propose_, p_sharp_bck_fwd_, p_sharp_bck_bck_,
-            rho_bck_, p_bck_fwd_, p_bck_bck_, H0, -1, n_leapfrog,
-            log_sum_weight_subtree, sum_metro_prob, logger);
-        copy_ps_point_(z_bck_, this->z_);
-      }
-
-      if (!valid_subtree) break;
-
-      ++(this->depth_);
-
-      if (log_sum_weight_subtree > log_sum_weight) {
-        copy_ps_point_(z_sample_, z_propose_);
-      } else {
-        double accept_prob = std::exp(log_sum_weight_subtree - log_sum_weight);
-        if (this->rand_uniform_() < accept_prob)
-          copy_ps_point_(z_sample_, z_propose_);
-      }
-
-      log_sum_weight =
-          stan::math::log_sum_exp(log_sum_weight, log_sum_weight_subtree);
-
-      rho_.noalias() = rho_bck_ + rho_fwd_;
-
-      bool persist_criterion =
-          this->compute_criterion(p_sharp_bck_bck_, p_sharp_fwd_fwd_, rho_);
-
-      rho_extended_.noalias() = rho_bck_ + p_fwd_bck_;
-      persist_criterion &= this->compute_criterion(
-          p_sharp_bck_bck_, p_sharp_fwd_bck_, rho_extended_);
-
-      rho_extended_.noalias() = rho_fwd_ + p_bck_fwd_;
-      persist_criterion &= this->compute_criterion(
-          p_sharp_bck_fwd_, p_sharp_fwd_fwd_, rho_extended_);
-
-      if (!persist_criterion) break;
-    }
-
-    this->n_leapfrog_ = n_leapfrog;
-
-    double accept_prob = sum_metro_prob / static_cast<double>(n_leapfrog);
-
-    copy_ps_point_(this->z_, z_sample_);
-    cached_vg_valid_ = std::isfinite(this->z_.V);
-    this->energy_ = this->hamiltonian_.H(this->z_);
-    return stan::mcmc::sample(this->z_.q, -this->z_.V, accept_prob);
-  }
-
- private:
+struct NutsArenaCore {
   struct LevelScratch {
     stan::mcmc::ps_point z_propose_final;
     Eigen::VectorXd p_init_end;
@@ -524,7 +385,10 @@ class pure_nuts_base
     }
   }
 
-  bool build_tree_arena_(int depth, stan::mcmc::ps_point& z_propose,
+  bool build_tree_arena_(void* self, const NutsArenaOps& ops,
+                         stan::mcmc::ps_point& z, double epsilon,
+                         double max_deltaH, bool& divergent, int depth,
+                         stan::mcmc::ps_point& z_propose,
                          Eigen::VectorXd& p_sharp_beg,
                          Eigen::VectorXd& p_sharp_end, Eigen::VectorXd& rho,
                          Eigen::VectorXd& p_beg, Eigen::VectorXd& p_end,
@@ -532,14 +396,13 @@ class pure_nuts_base
                          double& log_sum_weight, double& sum_metro_prob,
                          stan::callbacks::logger& logger) {
     if (depth == 0) {
-      this->integrator_.evolve(this->z_, this->hamiltonian_,
-                               sign * this->epsilon_, logger);
+      ops.evolve(self, sign * epsilon, logger);
       ++n_leapfrog;
 
-      double h = this->hamiltonian_.H(this->z_);
+      double h = ops.H(self);
       if (std::isnan(h)) h = std::numeric_limits<double>::infinity();
 
-      if ((h - H0) > this->max_deltaH_) this->divergent_ = true;
+      if ((h - H0) > max_deltaH) divergent = true;
 
       log_sum_weight = stan::math::log_sum_exp(log_sum_weight, H0 - h);
 
@@ -548,16 +411,16 @@ class pure_nuts_base
       else
         sum_metro_prob += std::exp(H0 - h);
 
-      copy_ps_point_(z_propose, this->z_);
+      copy_ps_point_(z_propose, z);
 
-      this->hamiltonian_.dtau_dp_into(this->z_, p_sharp_beg);
+      ops.dtau_dp_into(self, p_sharp_beg);
       p_sharp_end.noalias() = p_sharp_beg;
 
-      rho.noalias() += this->z_.p;
-      p_beg.noalias() = this->z_.p;
+      rho.noalias() += z.p;
+      p_beg.noalias() = z.p;
       p_end.noalias() = p_beg;
 
-      return !this->divergent_;
+      return !divergent;
     }
 
     LevelScratch& ls = levels_[static_cast<size_t>(depth - 1)];
@@ -566,9 +429,9 @@ class pure_nuts_base
     ls.rho_init.setZero();
 
     bool valid_init = build_tree_arena_(
-        depth - 1, z_propose, p_sharp_beg, ls.p_sharp_init_end, ls.rho_init,
-        p_beg, ls.p_init_end, H0, sign, n_leapfrog, log_sum_weight_init,
-        sum_metro_prob, logger);
+        self, ops, z, epsilon, max_deltaH, divergent, depth - 1, z_propose,
+        p_sharp_beg, ls.p_sharp_init_end, ls.rho_init, p_beg, ls.p_init_end, H0,
+        sign, n_leapfrog, log_sum_weight_init, sum_metro_prob, logger);
 
     if (!valid_init) return false;
 
@@ -576,9 +439,10 @@ class pure_nuts_base
     ls.rho_final.setZero();
 
     bool valid_final = build_tree_arena_(
-        depth - 1, ls.z_propose_final, ls.p_sharp_final_beg, p_sharp_end,
-        ls.rho_final, ls.p_final_beg, p_end, H0, sign, n_leapfrog,
-        log_sum_weight_final, sum_metro_prob, logger);
+        self, ops, z, epsilon, max_deltaH, divergent, depth - 1,
+        ls.z_propose_final, ls.p_sharp_final_beg, p_sharp_end, ls.rho_final,
+        ls.p_final_beg, p_end, H0, sign, n_leapfrog, log_sum_weight_final,
+        sum_metro_prob, logger);
 
     if (!valid_final) return false;
 
@@ -592,7 +456,7 @@ class pure_nuts_base
     } else {
       double accept_prob =
           std::exp(log_sum_weight_final - log_sum_weight_subtree);
-      if (this->rand_uniform_() < accept_prob)
+      if (ops.rand_uniform(self) < accept_prob)
         copy_ps_point_(z_propose, ls.z_propose_final);
     }
 
@@ -600,17 +464,141 @@ class pure_nuts_base
     rho.noalias() += ls.rho_subtree;
 
     bool persist_criterion =
-        this->compute_criterion(p_sharp_beg, p_sharp_end, ls.rho_subtree);
+        ops.compute_criterion(self, p_sharp_beg, p_sharp_end, ls.rho_subtree);
 
     ls.rho_subtree.noalias() = ls.rho_init + ls.p_final_beg;
-    persist_criterion &= this->compute_criterion(
-        p_sharp_beg, ls.p_sharp_final_beg, ls.rho_subtree);
+    persist_criterion &= ops.compute_criterion(
+        self, p_sharp_beg, ls.p_sharp_final_beg, ls.rho_subtree);
 
     ls.rho_subtree.noalias() = ls.rho_final + ls.p_init_end;
-    persist_criterion &= this->compute_criterion(ls.p_sharp_init_end,
-                                                 p_sharp_end, ls.rho_subtree);
+    persist_criterion &= ops.compute_criterion(self, ls.p_sharp_init_end,
+                                               p_sharp_end, ls.rho_subtree);
 
     return persist_criterion;
+  }
+
+  stan::mcmc::sample transition(void* self, const NutsArenaOps& ops,
+                                stan::mcmc::ps_point& z, double& epsilon,
+                                int& depth, int max_depth, double max_deltaH,
+                                bool& divergent, int& n_leapfrog_out,
+                                double& energy_out,
+                                stan::mcmc::sample& init_sample,
+                                stan::callbacks::logger& logger) {
+    const Eigen::VectorXd& init_q = init_sample.cont_params();
+    const Eigen::Index n = init_q.size();
+    ensure_scratch_(n, max_depth);
+
+    ops.sample_stepsize(self);
+
+    const bool can_reuse_vg =
+        cached_vg_valid_ && std::isfinite(z.V) && z.q.size() == n &&
+        z.g.size() == n &&
+        (n == 0 || std::memcmp(z.q.data(), init_q.data(),
+                               static_cast<size_t>(n) * sizeof(double)) == 0);
+    if (!can_reuse_vg) z.q = init_q;
+
+    ops.sample_p(self);
+    if (!can_reuse_vg) ops.init(self, logger);
+
+    copy_ps_point_(z_fwd_, z);
+    copy_ps_point_(z_bck_, z_fwd_);
+    copy_ps_point_(z_sample_, z_fwd_);
+    copy_ps_point_(z_propose_, z_fwd_);
+
+    p_fwd_fwd_.noalias() = z.p;
+    ops.dtau_dp_into(self, p_sharp_fwd_fwd_);
+
+    p_fwd_bck_.noalias() = z.p;
+    p_sharp_fwd_bck_.noalias() = p_sharp_fwd_fwd_;
+
+    p_bck_fwd_.noalias() = z.p;
+    p_sharp_bck_fwd_.noalias() = p_sharp_fwd_fwd_;
+
+    p_bck_bck_.noalias() = z.p;
+    p_sharp_bck_bck_.noalias() = p_sharp_fwd_fwd_;
+
+    rho_.noalias() = z.p;
+
+    double log_sum_weight = 0;
+    double H0 = ops.H(self);
+    int n_leapfrog = 0;
+    double sum_metro_prob = 0;
+
+    depth = 0;
+    divergent = false;
+
+    while (depth < max_depth) {
+      rho_fwd_.setZero();
+      rho_bck_.setZero();
+
+      bool valid_subtree = false;
+      double log_sum_weight_subtree = -std::numeric_limits<double>::infinity();
+
+      if (ops.rand_uniform(self) > 0.5) {
+        copy_ps_point_(z, z_fwd_);
+        rho_bck_.noalias() = rho_;
+        p_bck_fwd_.noalias() = p_fwd_fwd_;
+        p_sharp_bck_fwd_.noalias() = p_sharp_fwd_fwd_;
+
+        valid_subtree = build_tree_arena_(
+            self, ops, z, epsilon, max_deltaH, divergent, depth, z_propose_,
+            p_sharp_fwd_bck_, p_sharp_fwd_fwd_, rho_fwd_, p_fwd_bck_,
+            p_fwd_fwd_, H0, 1, n_leapfrog, log_sum_weight_subtree,
+            sum_metro_prob, logger);
+        copy_ps_point_(z_fwd_, z);
+      } else {
+        copy_ps_point_(z, z_bck_);
+        rho_fwd_.noalias() = rho_;
+        p_fwd_bck_.noalias() = p_bck_bck_;
+        p_sharp_fwd_bck_.noalias() = p_sharp_bck_bck_;
+
+        valid_subtree = build_tree_arena_(
+            self, ops, z, epsilon, max_deltaH, divergent, depth, z_propose_,
+            p_sharp_bck_fwd_, p_sharp_bck_bck_, rho_bck_, p_bck_fwd_,
+            p_bck_bck_, H0, -1, n_leapfrog, log_sum_weight_subtree,
+            sum_metro_prob, logger);
+        copy_ps_point_(z_bck_, z);
+      }
+
+      if (!valid_subtree) break;
+
+      ++depth;
+
+      if (log_sum_weight_subtree > log_sum_weight) {
+        copy_ps_point_(z_sample_, z_propose_);
+      } else {
+        double accept_prob = std::exp(log_sum_weight_subtree - log_sum_weight);
+        if (ops.rand_uniform(self) < accept_prob)
+          copy_ps_point_(z_sample_, z_propose_);
+      }
+
+      log_sum_weight =
+          stan::math::log_sum_exp(log_sum_weight, log_sum_weight_subtree);
+
+      rho_.noalias() = rho_bck_ + rho_fwd_;
+
+      bool persist_criterion =
+          ops.compute_criterion(self, p_sharp_bck_bck_, p_sharp_fwd_fwd_, rho_);
+
+      rho_extended_.noalias() = rho_bck_ + p_fwd_bck_;
+      persist_criterion &= ops.compute_criterion(
+          self, p_sharp_bck_bck_, p_sharp_fwd_bck_, rho_extended_);
+
+      rho_extended_.noalias() = rho_fwd_ + p_bck_fwd_;
+      persist_criterion &= ops.compute_criterion(
+          self, p_sharp_bck_fwd_, p_sharp_fwd_fwd_, rho_extended_);
+
+      if (!persist_criterion) break;
+    }
+
+    n_leapfrog_out = n_leapfrog;
+
+    double accept_prob = sum_metro_prob / static_cast<double>(n_leapfrog);
+
+    copy_ps_point_(z, z_sample_);
+    cached_vg_valid_ = std::isfinite(z.V);
+    energy_out = ops.H(self);
+    return stan::mcmc::sample(z.q, -z.V, accept_prob);
   }
 
   Eigen::Index scratch_n_ = -1;
@@ -633,6 +621,89 @@ class pure_nuts_base
   Eigen::VectorXd rho_extended_;
   std::vector<LevelScratch> levels_;
   bool cached_vg_valid_ = false;
+};
+
+// Allocation-free NUTS matching stan::mcmc::base_nuts arithmetic and RNG draw
+// order verbatim while:
+//  1) reusing the accepted state's (V, g) across consecutive transitions to
+//     skip the redundant hamiltonian_.init() gradient evaluation, and
+//  2) keeping a per-sampler tree scratch arena and calling non-virtual
+//     dtau_dp_into() to eliminate per-node and per-leapfrog heap allocations.
+template <class Model, template <class, class> class Hamiltonian,
+          template <class> class Integrator, class BaseRNG>
+class pure_nuts_base
+    : public stan::mcmc::base_nuts<Model, Hamiltonian, Integrator, BaseRNG> {
+  using base_nuts_t =
+      stan::mcmc::base_nuts<Model, Hamiltonian, Integrator, BaseRNG>;
+
+  static const NutsArenaOps& arena_ops_() {
+    static const NutsArenaOps kOps{
+        [](void* p) { static_cast<pure_nuts_base*>(p)->sample_stepsize(); },
+        [](void* p) {
+          auto* s = static_cast<pure_nuts_base*>(p);
+          s->hamiltonian_.sample_p(s->z_, s->rand_int_);
+        },
+        [](void* p, stan::callbacks::logger& l) {
+          auto* s = static_cast<pure_nuts_base*>(p);
+          s->hamiltonian_.init(s->z_, l);
+        },
+        [](void* p) {
+          auto* s = static_cast<pure_nuts_base*>(p);
+          return s->hamiltonian_.H(s->z_);
+        },
+        [](void* p, double eps, stan::callbacks::logger& l) {
+          auto* s = static_cast<pure_nuts_base*>(p);
+          s->integrator_.evolve(s->z_, s->hamiltonian_, eps, l);
+        },
+        [](void* p, Eigen::VectorXd& out) {
+          auto* s = static_cast<pure_nuts_base*>(p);
+          s->hamiltonian_.dtau_dp_into(s->z_, out);
+        },
+        [](void* p) {
+          return static_cast<pure_nuts_base*>(p)->rand_uniform_();
+        },
+        [](void* p, Eigen::VectorXd& a, Eigen::VectorXd& b,
+           Eigen::VectorXd& c) {
+          return static_cast<pure_nuts_base*>(p)->compute_criterion(a, b, c);
+        },
+    };
+    return kOps;
+  }
+
+ public:
+  pure_nuts_base(const Model& model, BaseRNG& rng) : base_nuts_t(model, rng) {}
+
+  void seed(const Eigen::VectorXd& q) {
+    arena_.cached_vg_valid_ = false;
+    this->z_.q = q;
+  }
+
+  void init_hamiltonian(stan::callbacks::logger& logger) {
+    this->hamiltonian_.init(this->z_, logger);
+    arena_.cached_vg_valid_ = std::isfinite(this->z_.V);
+  }
+
+  void init_stepsize(stan::callbacks::logger& logger) {
+    arena_.cached_vg_valid_ = false;
+    base_nuts_t::init_stepsize(logger);
+    arena_.cached_vg_valid_ = false;
+  }
+
+  void set_max_depth(int d) {
+    base_nuts_t::set_max_depth(d);
+    arena_.ensure_scratch_(this->z_.q.size(), this->max_depth_);
+  }
+
+  stan::mcmc::sample transition(stan::mcmc::sample& init_sample,
+                                stan::callbacks::logger& logger) {
+    return arena_.transition(this, arena_ops_(), this->z_, this->epsilon_,
+                             this->depth_, this->max_depth_, this->max_deltaH_,
+                             this->divergent_, this->n_leapfrog_, this->energy_,
+                             init_sample, logger);
+  }
+
+ private:
+  NutsArenaCore arena_;
 };
 
 template <class Model, class BaseRNG>
