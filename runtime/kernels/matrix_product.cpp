@@ -180,11 +180,13 @@ void qf_bwd_impl(KernelCtx& ctx, bool vec, bool sym) {
     }
     ScratchMark mark(ctx_scratch(ctx));
     if (need_a) {
+      double* bvg = mark.alloc<double>(static_cast<size_t>(n));
+      for (int64_t i = 0; i < n; ++i) bvg[i] = bv[i] * g;
       double* dA = ctx.in_adj[0].data;
       for (int64_t j = 0; j < n; ++j) {
-        const double gj = bv[j] * g;
+        const double bj = bv[j];
         double* col = dA + j * n;
-        for (int64_t i = 0; i < n; ++i) col[i] += bv[i] * gj;
+        for (int64_t i = 0; i < n; ++i) col[i] += bvg[i] * bj;
       }
     }
     if (need_b) {
