@@ -13,11 +13,14 @@ models from a source other than posteriordb, and a regression whose branch
 depends on a parameter.
 
 The programs are the files of commit
-`e5b7d9e2e9ecc375805c7e49e4a4d4c1882b5e3b` (2025-04-30), copied unchanged. At
-that commit every file compiles with the pinned stanc, so none needed the
-array-syntax update that older Stan programs need. No program was edited.
-Their source hashes are below. The replay fails with `INPUT_HASH_FAIL` if a
-file differs from the hash recorded with its references.
+`e5b7d9e2e9ecc375805c7e49e4a4d4c1882b5e3b` (2025-04-30). At that commit every
+file compiles with the pinned stanc, so none needed the array-syntax update
+that older Stan programs need. The original 23 programs were copied unchanged;
+the four later additions (`bym2_islands`, `planetary_motion`,
+`reduce_sum_redcard`, and `sir_negbin`) have only trailing whitespace stripped
+to keep diffs clean (zero code or semantic changes). Their source hashes are
+below. The replay fails with `INPUT_HASH_FAIL` if a file differs from the hash
+recorded with its references.
 
 ## License
 
@@ -96,7 +99,7 @@ byte for byte.
 | Entry | SHA-256 |
 | --- | --- |
 | `examplemodels_arch1` | `64c34747a5924a1dc8cd3d9587ce58564bb5c186043c431fd1565f466faec80c` |
-| `examplemodels_bym2_islands` | `ab783e87e099b8bc448d6542ba275c29d276b7f1d7854532a33d55ff31c2e956` |
+| `examplemodels_bym2_islands` | `50bb4cdeb87dd069277d2f6c903bb403d158c591e50c0aca1775cadf2c1e79ef` |
 | `examplemodels_cjs_cov_raneff` | `e8d3fdf865ebdc4c75a35f432f2ab0fb793796af870b818accd23f425c2ea175` |
 | `examplemodels_cjs_mnl_ran` | `57262f6466453a56f0ba7f6d1d2a4541772a4e5ced3cd41881051182405526c5` |
 | `examplemodels_covid_sens_spec` | `81459c68a45c6012402d2ef8635a6ebdd49641030362db8c50e1eb91229f48bc` |
@@ -111,12 +114,12 @@ byte for byte.
 | `examplemodels_mr_ss` | `859cfb84a208bf8835a36aa17471a9dec1ab16a840159a7d8eb74485f4d8e075` |
 | `examplemodels_ms` | `0970a780df0b6fe1888368b39b120180da3756a6d624a5b5f7a5e5f728f9368f` |
 | `examplemodels_ode_one_comp_mm` | `b820d37230de26f03e4da509c1424253a369668261530dd6c2aef2cf4e0c04c9` |
-| `examplemodels_planetary_motion` | `01fa13686e9ef4ae709d45ab0e0a69557084e883a994d16a023d382d899a9588` |
+| `examplemodels_planetary_motion` | `48eb5c7bb96b7b1c9baad5f22e772041a9cabfc5ccf3e768e8962cda01726caa` |
 | `examplemodels_probit_multi_good` | `378d53e701807e3479632d0e7e7ced077fe2bdfceb602e86b5baefa93a0c55be` |
 | `examplemodels_radon_group` | `4d4a9e50d44e5425ce54f2f74242ca6f267336d31e6b8a8ab252f17bb16b2569` |
-| `examplemodels_reduce_sum_redcard` | `b4e847fb3445defe27edb83f1102420e239357768d124eca6594ad866bc40d85` |
+| `examplemodels_reduce_sum_redcard` | `c94686ed78071ee4f4eba2d079f1537d4aa9944bb21351274d86128dcc6cbf84` |
 | `examplemodels_roaches_overdispersion` | `0e5671b817bda564e30c29a4f2524fc56ec8f87ef527c23f88a1cde958f67fce` |
-| `examplemodels_sir_negbin` | `17ca39f2219953fe2c83c436f6e4faafc5b15b84c9daa8710068a57db8b6c5cb` |
+| `examplemodels_sir_negbin` | `d2be918129f5d84e284d787ff0ad3b8fb30c688ced20059c634c511b45e7b363` |
 | `examplemodels_ssm` | `5d125129cd1b904a3384041980626e7e6638e5f17275481182e8b32b23121fe9` |
 | `examplemodels_stagnant2` | `5600076b4b3a9bd1ca78a03defd3e18f7f5f8ea98b828da98d1ed9aafe3058b6` |
 | `examplemodels_stochvol_optimized` | `3357e1655dfbadf203ce5a3f19e4f0a045993a364d7da6426513e586c2e261c4` |

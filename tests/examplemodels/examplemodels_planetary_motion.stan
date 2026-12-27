@@ -6,11 +6,11 @@ functions {
     vector[2] p = to_vector({y[3], y[4]});
     real m = x_r[1];
     real k = theta[1];
-    
+
     vector[4] dydt;
     dydt[1 : 2] = p ./ m;
     dydt[3 : 4] = -k * q ./ r_cube;
-    
+
     return to_array_1d(dydt);
   }
 }
@@ -24,19 +24,19 @@ transformed data {
   array[n_coord] real q0 = {1.0, 0.0};
   array[n_coord] real p0 = {0.0, 1.0};
   array[n_coord * 2] real y0 = append_array(q0, p0);
-  
+
   real m = 1.0;
-  
+
   array[n] real t;
   for (i in 1 : n) {
     t[i] = i * 1.0 / 10;
   }
-  
+
   array[0] int x_i;
-  
+
   real<lower=0> sigma_x = 0.01;
   real<lower=0> sigma_y = 0.01;
-  
+
   // ODE tuning parameters
   real rel_tol = 1e-6; // 1e-12;
   real abs_tol = 1e-6; // 1e-12;
@@ -52,14 +52,14 @@ transformed parameters {
 }
 model {
   k ~ normal(0, 1);
-  
+
   q_obs[ : , 1] ~ normal(y[ : , 1], sigma_x);
   q_obs[ : , 2] ~ normal(y[ : , 2], sigma_y);
 }
 generated quantities {
   array[n] real qx_pred;
   array[n] real qy_pred;
-  
+
   qx_pred = normal_rng(y[ : , 1], sigma_x);
   qy_pred = normal_rng(y[ : , 2], sigma_y);
 }

@@ -49,7 +49,7 @@ functions {
              num_nodes, " elements in phi and columns of node_idxs, and ",
              num_edges, " columns of edge_idxs.");
     }
-    
+
     real total = 0;
     for (n in 1 : num_comps) {
       if (node_cts[n] > 1) {
@@ -70,15 +70,15 @@ data {
   int<lower=0> I; // number of nodes
   int<lower=0> J; // number of edges
   array[2, J] int<lower=1, upper=I> edges; // node[1, j] adjacent to node[2, j]
-  
+
   int<lower=0, upper=I> K; // number of components in spatial graph
   array[K] int<lower=0, upper=I> K_node_cts; // per-component nodes
   array[K] int<lower=0, upper=J> K_edge_cts; // per-component edges
   array[K, I] int<lower=0, upper=I> K_node_idxs; // rows contain per-component node indexes
   array[K, J] int<lower=0, upper=J> K_edge_idxs; // rows contain per-component edge indexes
-  
+
   vector[K] tau; // scaling factor
-  
+
   array[I] int<lower=0> y; // count outcomes
   vector<lower=0>[I] E; // exposure
   vector[I] x; // predictor
@@ -96,7 +96,7 @@ transformed data {
 parameters {
   real alpha; // intercept
   real beta; // covariates
-  
+
   // spatial effects
   real<lower=0, upper=1> rho; // proportion unstructured vs. spatially structured variance
   real<lower=0> sigma; // scale of spatial effects
@@ -117,7 +117,7 @@ model {
   y ~ poisson_log(log_E + alpha + x * beta + gamma); // co-variates
   alpha ~ normal(0, 1);
   beta ~ normal(0, 1);
-  
+
   // spatial hyperpriors and priors
   sigma ~ normal(0, 1);
   rho ~ beta(0.5, 0.5);

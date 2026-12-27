@@ -19,7 +19,7 @@ parameters {
 model {
   beta[1] ~ normal(0, 10);
   beta[2] ~ normal(0, 1);
-  
+
   target += reduce_sum(partial_sum_lupmf, n_redcards, grainsize, n_games,
                        rating, beta);
 }

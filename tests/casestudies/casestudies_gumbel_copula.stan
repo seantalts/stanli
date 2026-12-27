@@ -7,19 +7,19 @@ functions {
   /** @addtogroup gumbel Gumbel Copula Functions
 *
 * @include \copula\gumbel_copula.stanfunctions
-* 
+*
  * \ingroup copula
  *  @{ */
 
-/** 
+/**
   * Gumbel Copula Log Density
   *
   * Archimedean family of Gumbel with parametric generator
   *  \f[
-         \exp(-t^{1/\theta}), t \in [0, \infty] 
+         \exp(-t^{1/\theta}), t \in [0, \infty]
      \f]
-  * with \f$\theta \in [1, \infty)\f$. The range of admissible Kendall’s tau, 
-  * as well as that of the upper taildependence coefficient, is \f$[0,1)\f$. 
+  * with \f$\theta \in [1, \infty)\f$. The range of admissible Kendall’s tau,
+  * as well as that of the upper taildependence coefficient, is \f$[0,1)\f$.
   * Note that this copula does not allow for lower tail dependence.
   *
   * https://cran.r-project.org/web/packages/copula/copula.pdf
@@ -27,7 +27,7 @@ functions {
   *
   * Copyright Ben Goodrich
   * https://groups.google.com/g/stan-users/c/hnUtkMYlLhQ/m/UZURBv2_AAAJ
-  * Accessed Feb. 5, 2021 
+  * Accessed Feb. 5, 2021
   *
   * @param u Real number on (0,1], not checked but function will return NaN
   * @param v Real number on (0,1], not checked but function will return NaN
@@ -41,17 +41,17 @@ real gumbel_copula_lpdf(real u, real v, real theta) {
   real log_neg_log_v = log(neg_log_v);
   real log_temp = log_sum_exp(theta * log_neg_log_u, theta * log_neg_log_v);
   real theta_m1 = theta - 1;
-  
-  if (theta < 1) 
+
+  if (theta < 1)
     reject("theta must be >= 1");
-  
+
   if (is_inf(theta)) {
-    if (u == v) 
+    if (u == v)
       return 0;
-    else 
+    else
       return negative_infinity();
   }
-  
+
   return theta_m1 * log_neg_log_u + theta_m1 * log_neg_log_v + neg_log_u + neg_log_v
          - exp(log_temp / theta)
          + log_sum_exp(2 * theta_m1 / -theta * log_temp,
@@ -76,7 +76,7 @@ transformed parameters {
 model {
   target += lognormal_lpdf(x | mu[1], sigma[1]);
   target += lognormal_lpdf(y | mu[2], sigma[2]);
-  
+
   for (n in 1:N)
     target += gumbel_copula_lpdf(lognormal_cdf(x[n] | mu[1], sigma[1]) |
                                  lognormal_cdf(y[n] | mu[2], sigma[2]), theta);

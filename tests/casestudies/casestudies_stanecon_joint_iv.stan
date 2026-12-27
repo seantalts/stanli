@@ -23,24 +23,24 @@ parameters {
 transformed parameters {
   matrix[N, 2] mu;
   matrix[N, 2] eta;
-  
+
   for(i in 1:N) {
     mu[i,2] = alpha_1 + X[i]*gamma + Z[i]*delta;
     mu[i,1] = alpha_2 + X[i]*beta + mu[i,2]*tau;
   }
-  
+
    {
     matrix[N, 2] Y2;
     Y2 = append_col(Y, endog_regressor);
     for(i in 1:N) {
       eta[i] = (cholesky_decompose(diag_matrix(sigma)*Omega*diag_matrix(sigma)) * (Y2[i] - mu[i])')';
-      
+
     }
   }
 }
 model {
   // Define the priors
-  beta ~ normal(0, 1); 
+  beta ~ normal(0, 1);
   gamma ~ normal(0, 1);
   tau ~ normal(0, 1);
   sigma ~ cauchy(0, 1);
@@ -48,10 +48,10 @@ model {
   alpha_1 ~ normal(0, 1);
   alpha_2 ~ normal(0, 2);
   Omega ~ lkj_corr(5);
-  
+
   // The likelihood
   to_vector(eta) ~ normal(0, 1);
-  
+
 }
 generated quantities {
   // For model comparison, we'll want to keep the likelihood

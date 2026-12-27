@@ -5,14 +5,14 @@ functions {
     real I = y[2];
     real R = y[3];
     real N = x_i[1];
-    
+
     real beta = theta[1];
     real gamma = theta[2];
-    
+
     real dS_dt = -beta * I * S / N;
     real dI_dt = beta * I * S / N - gamma * I;
     real dR_dt = gamma * I;
-    
+
     return {dS_dt, dI_dt, dR_dt};
   }
 }
@@ -40,7 +40,7 @@ transformed parameters {
     array[2] real theta;
     theta[1] = beta;
     theta[2] = gamma;
-    
+
     y = integrate_ode_rk45(sir, y0, t0, ts, theta, x_r, x_i);
   }
 }
@@ -49,9 +49,9 @@ model {
   beta ~ normal(2, 1);
   gamma ~ normal(0.4, 0.5);
   phi_inv ~ exponential(5);
-  
+
   //sampling distribution
-  //col(matrix x, int n) - The n-th column of matrix x. Here the number of infected people 
+  //col(matrix x, int n) - The n-th column of matrix x. Here the number of infected people
   cases ~ neg_binomial_2(col(to_matrix(y), 2), phi);
 }
 generated quantities {

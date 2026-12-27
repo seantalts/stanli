@@ -18,7 +18,7 @@ transformed data {
   matrix[n_grid, n_trap] dist;
   array[n_trap] int y_zero;
   real log_n_grid = log(n_grid);
-  
+
   for (i in 1:n_grid) {
     for (j in 1:n_trap) {
       dist[i, j] = distance(grid_pts[i, ], X[j, ]);
@@ -42,7 +42,7 @@ transformed parameters {
   matrix[n_grid, n_trap] logit_p = log_p - log1m_exp(log_p);
   vector[n_nonzero_histories] loglik_observed;
   real loglik_zero_history;
-  
+
   {
     vector[n_grid] tmp;
 
@@ -53,7 +53,7 @@ transformed parameters {
         }
         loglik_observed[i]= log_sum_exp(tmp) - log_n_grid;
     }
-    
+
     // all zero encounter history probability
     for (j in 1:n_grid) {
       tmp[j] = binomial_logit_lpmf(y_zero | n_occasion, logit_p[j, ]);
@@ -77,7 +77,7 @@ model {
 
 generated quantities {
   matrix[n_nonzero_histories, 2] s;
-  
+
   {
     vector[n_grid] tmp;
     vector[n_grid] theta;
