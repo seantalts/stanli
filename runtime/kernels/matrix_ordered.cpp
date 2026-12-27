@@ -4,6 +4,7 @@
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
 #include <cmath>
+#include <cstdint>
 #include <stanli/block_math.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/short_lse.hpp>
@@ -167,16 +168,27 @@ template <bool NeedGrad>
   return (m_lin - l2) + log1m_exp_diff[k] - l1;
 }
 
-// ordered_logistic_loop's chunk of observations [base, end), at most 64,
-// with its exps in one exp_span call and its log1ps in one log1p_span call
-// (block_spans.hpp). Returns the chunk's log probability. Whichever branch
-// the per-element loop takes, e1 = exp(-|cut1|) and e2 = exp(-|cut2|) (it
-// forms one of them as the other times ediff only to save a libm call), so
-// every observation's two exp arguments are gathered without a branch: an
-// end class reads the one cutpoint it has twice and uses one result. Only
-// the last loop branches on the class, as the per-element loop does once,
-// so outcomes in no predictable order cost no more mispredicted branches.
-// Every e1 and e2 lies in [0, 1], where log1p_span is fastest.
+// ordered_logistic_loop's and olglm_tiled_inactive_x's chunk of observations
+// [base, end), at most 64 (at least kOrderedSpanMin). Returns the chunk's log
+// probability. Compacts only active cutpoint differences (1 for end classes, 2
+// for interior), since end classes account for 27-64% of typical ordered
+// datasets. On AArch64, evaluates exp(-|d|), log1p(e), and (when NeedGrad)
+// 1 / (1 + e) in separate 2-lane NEON loops (avoiding register spills seen
+// when fusing exp_tab and log1p_unit), with a cold exp_span/log1p_span
+// fallback when any lane falls outside exp_tab's fast domain; other targets
+// use block_math::exp_span and log1p_span directly. Every e1 and e2 lies in
+// [0, 1].
+#if defined(__aarch64__) || defined(_M_ARM64)
+[[gnu::noinline, gnu::cold]] void ordered_chunk_exp_log1p_fallback(
+    const double* __restrict cs, double* __restrict es, double* __restrict ls,
+    int cnt) {
+  alignas(64) double xs[128];
+  for (int j = 0; j < cnt; ++j) xs[j] = -std::fabs(cs[j]);
+  block_math::exp_span(xs, es, cnt);
+  block_math::log1p_span(es, ls, cnt);
+}
+#endif
+
 template <bool NeedGrad, bool ScalarY>
 [[gnu::noinline]] double ordered_chunk_spans(
     const double* __restrict loc, const int* __restrict y, int64_t base,
@@ -186,14 +198,51 @@ template <bool NeedGrad, bool ScalarY>
     double* __restrict dst_cuts) {
   const int n_classes = static_cast<int>(n_cuts) + 1;
   const int64_t m = end - base;
-  // e1's argument at [0, m), e2's at [m, 2m).
-  alignas(64) double xs[128], es[128], ls[128];
-  for (int64_t j = 0; j < m; ++j) {
-    const int64_t c = ScalarY ? y[0] : y[base + j];
-    const double li = loc[base + j];
-    xs[j] = -std::fabs(li - cut[std::min<int64_t>(c - 1, n_cuts - 1)]);
-    xs[m + j] = -std::fabs(li - cut[std::max<int64_t>(c - 2, 0)]);
+  // Compact only active cutpoint differences (1 for end classes, 2 for
+  // interior). End classes are 27-64% of real ordered-logistic datasets.
+  alignas(64) double cs[128], es[128], ls[128];
+  alignas(64) double rs[NeedGrad ? 128 : 1];
+  int pos1[ScalarY ? 1 : 64], pos2[ScalarY ? 1 : 64];
+  int cnt = 0;
+  if constexpr (ScalarY) {
+    const int c = y[0];
+    if (c == 1) {
+      const double c0 = cut[0];
+      for (int64_t j = 0; j < m; ++j) cs[j] = loc[base + j] - c0;
+      cnt = static_cast<int>(m);
+    } else if (c == n_classes) {
+      const double cn = cut[n_cuts - 1];
+      for (int64_t j = 0; j < m; ++j) cs[j] = loc[base + j] - cn;
+      cnt = static_cast<int>(m);
+    } else {
+      const double chi = cut[c - 1], clo = cut[c - 2];
+      for (int64_t j = 0; j < m; ++j) {
+        const double li = loc[base + j];
+        cs[j] = li - chi;
+        cs[m + j] = li - clo;
+      }
+      cnt = static_cast<int>(2 * m);
+    }
+  } else {
+    for (int64_t j = 0; j < m; ++j) {
+      const int c = y[base + j];
+      const double li = loc[base + j];
+      if (c == 1) {
+        cs[cnt] = li - cut[0];
+        pos1[j] = cnt++;
+      } else if (c == n_classes) {
+        cs[cnt] = li - cut[n_cuts - 1];
+        pos2[j] = cnt++;
+      } else {
+        cs[cnt] = li - cut[c - 1];
+        pos1[j] = cnt++;
+        cs[cnt] = li - cut[c - 2];
+        pos2[j] = cnt++;
+      }
+    }
   }
+  const int cnt_even = (cnt + 1) & ~1;
+  if (cnt_even > cnt) cs[cnt] = 0.0;
 #if defined(__aarch64__) || defined(_M_ARM64)
   {
     struct OrderedNeonOps : block_math::formulas::NeonF64x2Ops {
@@ -210,33 +259,127 @@ template <bool NeedGrad, bool ScalarY>
     };
     OrderedNeonOps ops;
     uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
-    const int64_t n2 = 2 * m;
-    int64_t j = 0;
-    for (; j + 2 <= n2; j += 2) {
-      const float64x2_t d = vld1q_f64(xs + j);
-      const float64x2_t e = block_math::exp_tab_f64x2_checked(d, all_ok);
-      const float64x2_t l = veclift::math_formulas::log1p_unit(ops, e);
-      vst1q_f64(es + j, e);
-      vst1q_f64(ls + j, l);
+    // Separate exp_tab, log1p_unit, and 1/(1+e) loops to avoid NEON register
+    // spills observed when fusing exp_tab and log1p_unit in a single loop.
+    for (int j = 0; j < cnt_even; j += 2) {
+      const float64x2_t d = vnegq_f64(vabsq_f64(vld1q_f64(cs + j)));
+      vst1q_f64(es + j, block_math::exp_tab_f64x2_checked(d, all_ok));
     }
     if (__builtin_expect(
             (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0)) {
-      block_math::exp_span(xs, es, n2);
-      block_math::log1p_span(es, ls, n2);
+      ordered_chunk_exp_log1p_fallback(cs, es, ls, cnt);
+    } else {
+      for (int j = 0; j < cnt_even; j += 2) {
+        vst1q_f64(ls + j,
+                  veclift::math_formulas::log1p_unit(ops, vld1q_f64(es + j)));
+      }
+    }
+    if constexpr (NeedGrad) {
+      const float64x2_t one = vdupq_n_f64(1.0);
+      for (int j = 0; j < cnt_even; j += 2) {
+        const float64x2_t ev = vld1q_f64(es + j);
+        vst1q_f64(rs + j, vdivq_f64(one, vaddq_f64(one, ev)));
+      }
     }
   }
 #else
-  block_math::exp_span(xs, es, 2 * m);
-  block_math::log1p_span(es, ls, 2 * m);
+  {
+    alignas(64) double xs[128];
+    for (int j = 0; j < cnt; ++j) xs[j] = -std::fabs(cs[j]);
+    block_math::exp_span(xs, es, cnt);
+    block_math::log1p_span(es, ls, cnt);
+    if constexpr (NeedGrad) {
+      for (int j = 0; j < cnt; ++j) rs[j] = 1.0 / (1.0 + es[j]);
+    }
+  }
 #endif
   double lp_blk = 0.0;
+  if constexpr (ScalarY) {
+    const int c = y[0];
+    if (c == 1) {
+      double dc = 0.0;
+      for (int64_t j = 0; j < m; ++j) {
+        const double cut1 = cs[j];
+        if constexpr (NeedGrad) {
+          const double d2 = (cut1 > 0.0 ? 1.0 : es[j]) * rs[j];
+          d_loc[base + j] = -d2;
+          dc += d2;
+        }
+        lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - ls[j];
+      }
+      if constexpr (NeedGrad) dst_cuts[0] += dc;
+    } else if (c == n_classes) {
+      double dc = 0.0;
+      for (int64_t j = 0; j < m; ++j) {
+        const double cut2 = cs[j];
+        if constexpr (NeedGrad) {
+          const double inv2 = (cut2 > 0.0 ? es[j] : 1.0) * rs[j];
+          d_loc[base + j] = inv2;
+          dc += inv2;
+        }
+        lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - ls[j];
+      }
+      if constexpr (NeedGrad) dst_cuts[n_cuts - 1] -= dc;
+    } else {
+      const int64_t k = static_cast<int64_t>(c - 2);
+      const double ld = log1m_exp_diff[k];
+      const double r = NeedGrad ? ediff_ratio[k] : 0.0;
+      double dc1 = 0.0, dc2 = 0.0;
+      for (int64_t j = 0; j < m; ++j) {
+        const double cut1 = cs[j], cut2 = cs[m + j];
+        const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
+        if constexpr (NeedGrad) {
+          const double inv1_pos = (cut1 > 0.0 ? 1.0 : es[j]) * rs[j];
+          const double inv2 = (cut2 > 0.0 ? es[m + j] : 1.0) * rs[m + j];
+          d_loc[base + j] = inv2 - inv1_pos;
+          dc1 += inv1_pos + r;
+          dc2 += inv2 + r;
+        }
+        lp_blk += (m_lin - ls[m + j]) + ld - ls[j];
+      }
+      if constexpr (NeedGrad) {
+        dst_cuts[c - 1] += dc1;
+        dst_cuts[c - 2] -= dc2;
+      }
+    }
+    return lp_blk;
+  }
   for (int64_t j = 0; j < m; ++j) {
     const int64_t i = base + j;
-    const int c = ScalarY ? y[0] : y[i];
-    const double li = loc[i];
-    lp_blk += ordered_logistic_accum_row<NeedGrad>(
-        c, n_classes, li, cut, n_cuts, es[j], es[m + j], ls[j], ls[m + j],
-        log1m_exp_diff, ediff_ratio, d_loc, i, dst_cuts);
+    const int c = y[i];
+    if (c == 1) {
+      const int p = pos1[j];
+      const double cut1 = cs[p];
+      if constexpr (NeedGrad) {
+        const double d2 = (cut1 > 0.0 ? 1.0 : es[p]) * rs[p];
+        d_loc[i] = -d2;
+        dst_cuts[0] += d2;
+      }
+      lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - ls[p];
+    } else if (c == n_classes) {
+      const int p = pos2[j];
+      const double cut2 = cs[p];
+      if constexpr (NeedGrad) {
+        const double inv2 = (cut2 > 0.0 ? es[p] : 1.0) * rs[p];
+        d_loc[i] = inv2;
+        dst_cuts[n_cuts - 1] -= inv2;
+      }
+      lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - ls[p];
+    } else {
+      const int p1 = pos1[j], p2 = pos2[j];
+      const int64_t k = static_cast<int64_t>(c - 2);
+      const double cut1 = cs[p1], cut2 = cs[p2];
+      const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
+      if constexpr (NeedGrad) {
+        const double inv1_pos = (cut1 > 0.0 ? 1.0 : es[p1]) * rs[p1];
+        const double inv2 = (cut2 > 0.0 ? es[p2] : 1.0) * rs[p2];
+        const double r = ediff_ratio[k];
+        d_loc[i] = inv2 - inv1_pos;
+        dst_cuts[c - 1] += inv1_pos + r;
+        dst_cuts[c - 2] -= inv2 + r;
+      }
+      lp_blk += (m_lin - ls[p2]) + log1m_exp_diff[k] - ls[p1];
+    }
   }
   return lp_blk;
 }
