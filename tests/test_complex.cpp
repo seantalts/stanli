@@ -7,6 +7,7 @@
 
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/message_sink.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/stanlir_runner.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -497,6 +498,25 @@ void test_fail_closed_refusals() {
         model { target += -0.5 * collide(z) - 0.5 * collide(1.0, 2.0); }
       )");
 
+  expect_compile_refused("refuse_print_complex_container",
+                         R"(
+        data { complex_vector[2] v; }
+        parameters { real a; }
+        model { print(v); target += -0.5 * a * a; }
+      )",
+                         R"({"v": [[1, 2], [3, 4]]})");
+
+  expect_compile_refused("refuse_split_complex_dim_overflow",
+                         R"(
+        data {
+          int<lower=0> N;
+          array[N, N, N] complex z;
+        }
+        parameters { real a; }
+        model { target += -0.5 * a * a + get_real(z[1, 1, 1]); }
+      )",
+                         R"({"N": 10000000, "z": [1.0, 2.0]})");
+
   {
     bool threw = false;
     try {
@@ -742,6 +762,204 @@ void test_p1_edge_cases() {
                   !std::isfinite(res.write_array[n_wa - 1]));
 }
 
+void test_extreme_values_no_overflow() {
+  const std::string code = R"(
+    data {
+      complex big1;
+      complex big_real;
+      complex big_diag;
+      complex huge_p;
+      complex huge_n;
+      complex med_big;
+      complex tiny1;
+    }
+    parameters { real a; }
+    model { target += -0.5 * a * a; }
+    generated quantities {
+      complex d_big = big1 / big1;
+      complex s_big = sqrt(big_real);
+      complex s_diag = sqrt(big_diag);
+      complex l_diag = log(big_diag);
+      complex as_big = asinh(huge_p);
+      complex ac_big = acosh(huge_p);
+      complex ac_neg = acosh(huge_n);
+      complex asn_big = asin(huge_p);
+      complex acs_big = acos(huge_p);
+      complex at_big = atan(huge_p);
+      complex ath_big = atanh(huge_p);
+      complex as_med = asinh(med_big);
+      complex ac_med = acosh(med_big);
+      complex d_tiny = tiny1 / tiny1;
+      complex s_tiny = sqrt(tiny1);
+      complex as_tiny = asinh(tiny1);
+      complex ath_tiny = atanh(tiny1);
+    }
+  )";
+  const std::string data = R"({
+    "big1": [1e308, 1e308],
+    "big_real": [1e308, 0.0],
+    "big_diag": [1.7e308, 1.7e308],
+    "huge_p": [1.7e308, 0.0],
+    "huge_n": [-1.7e308, 0.0],
+    "med_big": [1e200, 1e200],
+    "tiny1": [1e-200, 1e-200]
+  })";
+  CompiledModel cm = compile_stan_model("extreme_vals", code, data);
+  EvalResult res = eval_both_engines("extreme_vals", cm, {0.25});
+
+  auto check_cx = [&](size_t slot, const std::string& label, C want,
+                      double rel_tol = 1e-12) {
+    const double gr = res.write_array[1 + 2 * slot];
+    const double gi = res.write_array[1 + 2 * slot + 1];
+    expect_near("extreme:" + label + ".re", gr, want.real(),
+                rel_tol * std::max(1.0, std::abs(want.real())));
+    expect_near("extreme:" + label + ".im", gi, want.imag(),
+                rel_tol * std::max(1.0, std::abs(want.imag())));
+  };
+  constexpr double kPi = 3.14159265358979323846;
+  const double log17 = std::log(1.7e308);
+  const double log2 = std::log(2.0);
+  const double log1e200 = std::log(1e200);
+  const C sq_11 = std::sqrt(C(1.0, 1.0));
+  check_cx(0, "d_big", C(1.0, 0.0));
+  check_cx(1, "s_big", C(1e154, 0.0));
+  check_cx(2, "s_diag", std::sqrt(1.7e308) * sq_11);
+  check_cx(3, "l_diag", C(log17 + 0.5 * log2, 0.25 * kPi));
+  check_cx(4, "as_big", C(log17 + log2, 0.0));
+  check_cx(5, "ac_big", C(log17 + log2, 0.0));
+  check_cx(6, "ac_neg", C(log17 + log2, kPi));
+  check_cx(7, "asn_big", C(0.5 * kPi, log17 + log2));
+  check_cx(8, "acs_big", C(0.0, -(log17 + log2)));
+  check_cx(9, "at_big", C(0.5 * kPi, 0.0));
+  check_cx(10, "ath_big", C(0.0, 0.5 * kPi));
+  check_cx(11, "as_med", C(log1e200 + 1.5 * log2, 0.25 * kPi));
+  check_cx(12, "ac_med", C(log1e200 + 1.5 * log2, 0.25 * kPi));
+  check_cx(13, "d_tiny", C(1.0, 0.0));
+  check_cx(14, "s_tiny", 1e-100 * sq_11);
+  check_cx(15, "as_tiny", C(1e-200, 1e-200), 1e-12);
+  check_cx(16, "ath_tiny", C(1e-200, 1e-200), 1e-12);
+}
+
+void test_signed_zero_branch_cuts() {
+  const std::string code = R"(
+    data {
+      complex m1_p;
+      complex m1_n;
+      complex m2_p;
+      complex m2_n;
+      complex i2_p;
+      complex i2_n;
+    }
+    parameters { real a; }
+    model { target += -0.5 * a * a; }
+    generated quantities {
+      complex sq_p = sqrt(m1_p);
+      complex sq_n = sqrt(m1_n);
+      complex ac_p = acosh(m2_p);
+      complex ac_n = acosh(m2_n);
+      complex as_p = asin(m2_p);
+      complex as_n = asin(m2_n);
+      complex ash_p = asinh(i2_p);
+      complex ash_n = asinh(i2_n);
+      complex ath_p = atanh(m2_p);
+      complex ath_n = atanh(m2_n);
+    }
+  )";
+  const std::string data = R"({
+    "m1_p": [-1.0, 0.0],
+    "m1_n": [-1.0, -0.0],
+    "m2_p": [-2.0, 0.0],
+    "m2_n": [-2.0, -0.0],
+    "i2_p": [0.0, 2.0],
+    "i2_n": [-0.0, 2.0]
+  })";
+  CompiledModel cm = compile_stan_model("signed_zero_cuts", code, data);
+  EvalResult res = eval_both_engines("signed_zero_cuts", cm, {0.1});
+
+  auto check_cx = [&](size_t slot, const std::string& label, C want) {
+    expect_near("sz:" + label + ".re", res.write_array[1 + 2 * slot],
+                want.real(), 1e-12);
+    expect_near("sz:" + label + ".im", res.write_array[1 + 2 * slot + 1],
+                want.imag(), 1e-12);
+  };
+  constexpr double kPi = 3.14159265358979323846;
+  const double ac2 = std::acosh(2.0);
+  check_cx(0, "sqrt(-1+0i)", C(0.0, 1.0));
+  check_cx(1, "sqrt(-1-0i)", C(0.0, -1.0));
+  check_cx(2, "acosh(-2+0i)", C(ac2, kPi));
+  check_cx(3, "acosh(-2-0i)", C(ac2, -kPi));
+  check_cx(4, "asin(-2+0i)", C(-0.5 * kPi, ac2));
+  check_cx(5, "asin(-2-0i)", C(-0.5 * kPi, -ac2));
+  check_cx(6, "asinh(+0+2i)", C(ac2, 0.5 * kPi));
+  check_cx(7, "asinh(-0+2i)", C(-ac2, 0.5 * kPi));
+  check_cx(8, "atanh(-2+0i)", C(-0.5 * std::log(3.0), 0.5 * kPi));
+  check_cx(9, "atanh(-2-0i)", C(-0.5 * std::log(3.0), -0.5 * kPi));
+}
+
+void test_zero_base_pow_gradient() {
+  const std::string code = R"(
+    parameters {
+      real a;
+      complex b;
+    }
+    model {
+      complex z = to_complex(a - 0.1, 0.0);
+      complex p1 = pow(z, to_complex(1.0, 0.0));
+      complex p2 = pow(z, to_complex(2.0, 0.0));
+      complex p0 = pow(z, to_complex(0.0, 0.0));
+      complex pb = pow(to_complex(2.0, 0.5), b);
+      target += get_real(p1) + get_real(p2) + get_real(p0) + get_real(pb);
+    }
+  )";
+  CompiledModel cm = compile_stan_model("pow_zero_grad", code);
+  const std::vector<double> q = {0.1, 1.0, 0.0};
+  EvalResult res = eval_both_engines("pow_zero_grad", cm, q);
+
+  const C w(2.0, 0.5), b(1.0, 0.0);
+  const C pb = std::pow(w, b);
+  const C dpb_db = pb * std::log(w);
+  expect_near("pow_zero_grad: lp", res.lp, 1.0 + pb.real(), 1e-12);
+  // At a = 0.1: d/da Re(z^1) = 1, d/da Re(z^2) = 0, d/da Re(z^0) = 0.
+  expect_near("pow_zero_grad: d/da", res.grad[0], 1.0, 1e-12);
+  // Active b = (1, 0) with non-zero base w must keep exact d/db = w * log(w).
+  expect_near("pow_zero_grad: d/db.re", res.grad[1], dpb_db.real(), 1e-12);
+  expect_near("pow_zero_grad: d/db.im", res.grad[2], -dpb_db.imag(), 1e-12);
+}
+
+void test_deep_nesting_and_complex_print() {
+  // Deeply nested complex expression (> kInlineNesting = 256) exercises
+  // large-stack dispatch before desugar_complex().
+  std::string expr = "z";
+  for (int i = 0; i < 320; ++i) expr = "(" + expr + " + 0.01)";
+  const std::string deep_code =
+      "parameters { complex z; }\n"
+      "model { target += -0.5 * norm(" +
+      expr + "); }\n";
+  CompiledModel cm_deep = compile_stan_model("deep_complex", deep_code);
+  EvalResult res = eval_both_engines("deep_complex", cm_deep, {0.5, -0.25});
+  const C want = C(0.5, -0.25) + C(3.2, 0.0);
+  expect_near("deep_complex: lp", res.lp, -0.5 * std::norm(want), 1e-10);
+  check_finite_diff_grad("deep_complex", cm_deep, {0.5, -0.25}, res.grad);
+
+  // Scalar complex print formats as "(re,im)" matching CmdStan.
+  const std::string print_code = R"(
+    parameters { real a; }
+    model {
+      print(to_complex(1.5, -2.5));
+      target += -0.5 * a * a;
+    }
+  )";
+  CompiledModel cm_print = compile_stan_model("print_complex", print_code);
+  std::string captured;
+  set_message_sink(
+      [&](const char* text, std::size_t len) { captured.append(text, len); });
+  ir::StanLirRunner runner(cm_print.program.program, /*allow_native=*/false);
+  double q = 0.0, grad = 0.0;
+  (void)runner.gradient(nullptr, &q, nullptr, &grad);
+  set_message_sink(nullptr);
+  expect_true("print_complex: formatted (1.5,-2.5)", captured == "(1.5,-2.5)");
+}
+
 void test_nested_arrays_and_broadcast() {
   const std::string code = R"(
     data {
@@ -830,6 +1048,10 @@ int main() {
   test_self_aliasing_and_shadowing();
   test_tuple_complex_io_and_matrix_layout();
   test_p1_edge_cases();
+  test_extreme_values_no_overflow();
+  test_signed_zero_branch_cuts();
+  test_zero_base_pow_gradient();
+  test_deep_nesting_and_complex_print();
   test_fail_closed_refusals();
   return finish("test_complex");
 }

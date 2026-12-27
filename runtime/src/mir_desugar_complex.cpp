@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -21,6 +22,7 @@ namespace mir {
 namespace desugar_complex_detail {
 
 constexpr double kHalfPi = 1.57079632679489661923132169163975144;
+constexpr double kLog2 = 0.693147180559945309417232121458176568;
 constexpr double kLog10 = 2.30258509299404568401799145468436421;
 constexpr UnsizedView kReal{0, UnsizedLeaf::Real};
 constexpr UnsizedView kInt{0, UnsizedLeaf::Int};
@@ -291,6 +293,8 @@ R r_fn2(const char* fn, const R& a, const R& b) {
 R r_sel(Expr c, const R& t, const R& f) {
   return mk_ternary(std::move(c), t.e, f.e, kReal);
 }
+// Exact IEEE-754 signbit in pure real MIR (distinguishes -0.0 from +0.0).
+Expr r_signbit(const R& x) { return r_lt(r_fn2("atan2", x, -1.0), 0.0); }
 
 Stmt mk_decl(std::string id, SizedType type, bool data_only,
              std::optional<Expr> init = std::nullopt) {
@@ -595,9 +599,22 @@ class Desugarer {
 
   // ---- Scalar complex math formulas (verified to ~1e-15 vs std::complex) ---
 
-  // Numerically stable Smith's formula (overflow-free, exact derivatives).
+  // Scaled Smith's formula: power-of-two scaling avoids overflow/underflow
+  // (e.g. (1e308+1e308i)/(1e308+1e308i)) with zero rounding error and exact AD.
   Pair scalar_div(const Pair& num, const Pair& den, std::vector<Stmt>& out) {
     Pair n = bind_pair(num, out), d = bind_pair(den, out);
+    auto scale_for = [&](const Pair& p) -> R {
+      R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
+      return bind_temp(
+          r_sel(r_gt(m, 1e300), 0.25,
+                r_sel(mk_logic(Expr::EAnd, r_gt(m, 0.0), r_lt(m, 1e-250)),
+                      0x1p+100, 1.0)),
+          out);
+    };
+    R sn = scale_for(n), sd = scale_for(d);
+    R nr = bind_temp(R(n.re) * sn, out), ni = bind_temp(R(n.im) * sn, out);
+    R dr = bind_temp(R(d.re) * sd, out), di = bind_temp(R(d.im) * sd, out);
+    R unscale = bind_temp(sd / sn, out);
     Pair res = alloc_pair(
         "d", kReal,
         n.re.data_only && n.im.data_only && d.re.data_only && d.im.data_only,
@@ -606,36 +623,65 @@ class Desugarer {
       std::vector<Stmt> b;
       R r = bind_temp(small / big, b);
       R den_v = bind_temp(big + small * r, b);
-      R nr(n.re), ni(n.im);
       assign_pair(res,
-                  {c_dom ? (nr + ni * r) / den_v : (nr * r + ni) / den_v,
-                   c_dom ? (ni - nr * r) / den_v : (ni * r - nr) / den_v},
+                  {((c_dom ? (nr + ni * r) : (nr * r + ni)) / den_v) * unscale,
+                   ((c_dom ? (ni - nr * r) : (ni * r - nr)) / den_v) * unscale},
                   b);
       return b;
     };
-    out.push_back(mk_if(r_ge(r_fn("abs", d.re), r_fn("abs", d.im)),
-                        smith(d.re, d.im, true), smith(d.im, d.re, false)));
+    out.push_back(mk_if(r_ge(r_fn("abs", dr), r_fn("abs", di)),
+                        smith(dr, di, true), smith(di, dr, false)));
     return res;
   }
 
+  // Overflow/underflow-safe complex log: log(hi) + 0.5 * log1p((lo/hi)^2).
   Pair scalar_log(const Pair& z, std::vector<Stmt>& out) {
     Pair p = bind_pair(z, out);
-    return {r_fn("log", r_fn2("hypot", p.re, p.im)),
-            r_fn2("atan2", p.im, p.re)};
+    R ax = bind_temp(r_fn("abs", p.re), out);
+    R ay = bind_temp(r_fn("abs", p.im), out);
+    const bool data = p.re.data_only && p.im.data_only;
+    std::string lr = fresh("lr");
+    out.push_back(mk_decl_u(lr, kReal, data));
+    auto log_branch = [&](const R& hi, const R& lo) {
+      std::vector<Stmt> b;
+      std::vector<Stmt> b_z = {mk_assign(lr, {}, r_fn("log", hi))};
+      std::vector<Stmt> b_nz;
+      R q = bind_temp(lo / hi, b_nz);
+      b_nz.push_back(
+          mk_assign(lr, {}, r_fn("log", hi) + 0.5 * r_fn("log1p", q * q)));
+      b.push_back(mk_if(r_eq(hi, 0.0), std::move(b_z), std::move(b_nz)));
+      return b;
+    };
+    out.push_back(mk_if(r_ge(ax, ay), log_branch(ax, ay), log_branch(ay, ax)));
+    return {mk_var(std::move(lr), kReal, data), r_fn2("atan2", p.im, p.re)};
   }
 
+  // Overflow/underflow-safe complex sqrt with signed-zero branch preservation.
   Pair scalar_sqrt_branch(const Pair& z, Expr neg_branch,
                           std::vector<Stmt>& out) {
     Pair p = bind_pair(z, out);
-    R r = bind_temp(r_fn2("hypot", p.re, p.im), out);
+    R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
+    Expr big = bind_temp(r_gt(m, 1e300), out);
+    Expr tiny =
+        bind_temp(mk_logic(Expr::EAnd, r_gt(m, 0.0), r_lt(m, 1e-250)), out);
+    R s = bind_temp(r_sel(big, 0.25, r_sel(tiny, 0x1p+100, 1.0)), out);
+    R inv_sqrt_s = bind_temp(r_sel(big, 2.0, r_sel(tiny, 0x1p-50, 1.0)), out);
+    R x = bind_temp(R(p.re) * s, out), y = bind_temp(R(p.im) * s, out);
+    R r = bind_temp(r_fn2("hypot", x, y), out);
     Pair res = alloc_pair("s", kReal, p.re.data_only && p.im.data_only, out);
     std::vector<Stmt> b_pos, b_neg;
-    R u = bind_temp(r_fn("sqrt", 0.5 * (r + R(p.re))), b_pos);
-    assign_pair(res, {u, r_sel(r_eq(u, 0.0), 0.0, 0.5 * R(p.im) / u)}, b_pos);
-    R va = bind_temp(r_fn("sqrt", 0.5 * (r - R(p.re))), b_neg);
+    R u = bind_temp(r_fn("sqrt", 0.5 * r + 0.5 * x), b_pos);
+    assign_pair(
+        res,
+        {u * inv_sqrt_s, r_sel(r_eq(u, 0.0), p.im, (0.5 * y / u) * inv_sqrt_s)},
+        b_pos);
+    R va = bind_temp(r_fn("sqrt", 0.5 * r - 0.5 * x), b_neg);
     R v = bind_temp(r_sel(std::move(neg_branch), -va, va), b_neg);
-    assign_pair(res, {r_sel(r_eq(va, 0.0), 0.0, 0.5 * R(p.im) / v), v}, b_neg);
-    out.push_back(mk_if(r_ge(p.re, 0.0), std::move(b_pos), std::move(b_neg)));
+    assign_pair(
+        res,
+        {r_sel(r_eq(va, 0.0), 0.0, (0.5 * y / v) * inv_sqrt_s), v * inv_sqrt_s},
+        b_neg);
+    out.push_back(mk_if(r_ge(x, 0.0), std::move(b_pos), std::move(b_neg)));
     return res;
   }
 
@@ -647,12 +693,17 @@ class Desugarer {
         out);
     Expr a_zero = mk_logic(Expr::EAnd, r_eq(a.re, 0.0), r_eq(a.im, 0.0));
     Expr b_zero = mk_logic(Expr::EAnd, r_eq(b.re, 0.0), r_eq(b.im, 0.0));
-    // P1-6: only 0^0 = (1,0) and 0^(positive real) = (0,0) short-circuit.
+    Expr b_one = mk_logic(Expr::EAnd, r_eq(b.re, 1.0), r_eq(b.im, 0.0));
+    // Only 0^0=(1,0), 0^1=a (preserves d/da=1), and 0^(pos real != 1)=(0,0)
+    // short-circuit; negative/complex exponents fall through to exp(b*log(a)).
     Expr b_pos_real = mk_logic(Expr::EAnd, r_gt(b.re, 0.0), r_eq(b.im, 0.0));
     Expr special =
         mk_logic(Expr::EAnd, a_zero, mk_logic(Expr::EOr, b_zero, b_pos_real));
-    std::vector<Stmt> b_z, b_nz;
-    assign_pair(res, {r_sel(b_zero, 1.0, 0.0), mk_real(0.0)}, b_z);
+    std::vector<Stmt> b_z, b_one_arm, b_other_z, b_nz;
+    assign_pair(res, a, b_one_arm);
+    assign_pair(res, {r_sel(b_zero, 1.0, 0.0), mk_real(0.0)}, b_other_z);
+    b_z.push_back(
+        mk_if(std::move(b_one), std::move(b_one_arm), std::move(b_other_z)));
     assign_pair(res,
                 *unary_math("exp", kReal,
                             complex_bilinear("Times__", b, scalar_log(a, b_nz),
@@ -665,12 +716,23 @@ class Desugarer {
 
   Pair scalar_asinh(const Pair& z, std::vector<Stmt>& out) {
     Pair p = bind_pair(z, out);
-    Expr flip = bind_temp(r_lt(p.re, 0.0), out);
+    Expr flip = bind_temp(r_signbit(p.re), out);
     R ax = bind_temp(r_sel(flip, -R(p.re), p.re), out);
     R ay = bind_temp(r_sel(flip, -R(p.im), p.im), out);
+    R m = bind_temp(r_fn2("fmax", ax, r_fn("abs", ay)), out);
+    Pair w = alloc_pair("as", kReal, p.re.data_only && p.im.data_only, out);
+    std::vector<Stmt> b_big, b_small, b_tiny, b_mid;
+    // For |z| > 1e150, sqrt(z^2 + 1) == z to full 53-bit precision:
+    // asinh(z) = log(z) + log(2) without overflowing z^2 or 2*z.
+    Pair lg = scalar_log({ax, ay}, b_big);
+    assign_pair(w, {R(lg.re) + kLog2, lg.im}, b_big);
+    assign_pair(w, {ax, ay}, b_tiny);
     Pair s = scalar_sqrt_branch({ax * ax - ay * ay + 1.0, 2.0 * ax * ay},
-                                r_lt(ay, 0.0), out);
-    Pair w = bind_pair(scalar_log({ax + R(s.re), ay + R(s.im)}, out), out);
+                                r_signbit(ay), b_mid);
+    assign_pair(w, scalar_log({ax + R(s.re), ay + R(s.im)}, b_mid), b_mid);
+    b_small.push_back(
+        mk_if(r_lt(m, 1e-10), std::move(b_tiny), std::move(b_mid)));
+    out.push_back(mk_if(r_gt(m, 1e150), std::move(b_big), std::move(b_small)));
     return {r_sel(flip, -R(w.re), w.re), r_sel(flip, -R(w.im), w.im)};
   }
 
@@ -683,9 +745,16 @@ class Desugarer {
 
   Pair scalar_atanh(const Pair& z, std::vector<Stmt>& out) {
     Pair p = bind_pair(z, out);
-    Pair a = scalar_log({1.0 + R(p.re), p.im}, out);
-    Pair b = scalar_log({1.0 - R(p.re), -R(p.im)}, out);
-    return {0.5 * (R(a.re) - R(b.re)), 0.5 * (R(a.im) - R(b.im))};
+    R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
+    Pair res = alloc_pair("at", kReal, p.re.data_only && p.im.data_only, out);
+    std::vector<Stmt> b_tiny, b_reg;
+    assign_pair(res, p, b_tiny);
+    Pair a = scalar_log({1.0 + R(p.re), p.im}, b_reg);
+    Pair b = scalar_log({1.0 - R(p.re), -R(p.im)}, b_reg);
+    assign_pair(res, {0.5 * (R(a.re) - R(b.re)), 0.5 * (R(a.im) - R(b.im))},
+                b_reg);
+    out.push_back(mk_if(r_lt(m, 1e-10), std::move(b_tiny), std::move(b_reg)));
+    return res;
   }
 
   // Parameterized unary math: handles scalar AND Eigen containers natively for
@@ -731,7 +800,7 @@ class Desugarer {
     }
     if (fn == "sqrt") {
       Pair p = bind_pair(z, out);
-      return scalar_sqrt_branch(p, r_lt(p.im, 0.0), out);
+      return scalar_sqrt_branch(p, r_signbit(p.im), out);
     }
     if (fn == "tan") {
       Pair p = bind_pair(z, out);
@@ -755,11 +824,20 @@ class Desugarer {
     }
     if (fn == "acosh") {
       Pair p = bind_pair(z, out);
-      Expr neg_y = r_lt(p.im, 0.0);
-      Pair s1 = scalar_sqrt_branch({R(p.re) + 1.0, p.im}, neg_y, out);
-      Pair s2 = scalar_sqrt_branch({R(p.re) - 1.0, p.im}, neg_y, out);
-      Pair prod = complex_bilinear("Times__", s1, s2, kReal, false, out);
-      return scalar_log({R(p.re) + R(prod.re), R(p.im) + R(prod.im)}, out);
+      R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
+      Pair res = alloc_pair("ac", kReal, p.re.data_only && p.im.data_only, out);
+      std::vector<Stmt> b_big, b_reg;
+      Pair lg = scalar_log(p, b_big);
+      assign_pair(res, {R(lg.re) + kLog2, lg.im}, b_big);
+      Expr neg_y = r_signbit(p.im);
+      Pair s1 = scalar_sqrt_branch({R(p.re) + 1.0, p.im}, neg_y, b_reg);
+      Pair s2 = scalar_sqrt_branch({R(p.re) - 1.0, p.im}, neg_y, b_reg);
+      Pair prod = complex_bilinear("Times__", s1, s2, kReal, false, b_reg);
+      assign_pair(
+          res, scalar_log({R(p.re) + R(prod.re), R(p.im) + R(prod.im)}, b_reg),
+          b_reg);
+      out.push_back(mk_if(r_gt(m, 1e150), std::move(b_big), std::move(b_reg)));
+      return res;
     }
     if (fn == "atanh") return scalar_atanh(z, out);
     if (fn == "atan") {
@@ -772,7 +850,7 @@ class Desugarer {
       Expr inf = mk_logic(Expr::EOr, mk_unary("is_inf", p.re, kInt),
                           mk_unary("is_inf", p.im, kInt));
       return Pair{r_sel(inf, mk_call("positive_infinity", {}, kReal), p.re),
-                  r_sel(inf, r_sel(r_lt(p.im, 0.0), -0.0, 0.0), p.im)};
+                  r_sel(inf, r_sel(r_signbit(p.im), -0.0, 0.0), p.im)};
     }
     return std::nullopt;
   }
@@ -1393,8 +1471,32 @@ class Desugarer {
           Stmt r = s;
           const bool any_cx =
               std::any_of(s.fn_args.begin(), s.fn_args.end(), is_complex_expr);
-          r.fn_args = expand_expr_list(s.fn_args, out);
-          if (any_cx) r.print_layout.clear();  // P1-2: preserve if real-only.
+          if (!any_cx) {
+            for (Expr& a : r.fn_args) a = desugar_real_expr(a, out);
+            out.push_back(std::move(r));
+            return;
+          }
+          if (!s.print_layout.empty())
+            throw CompileError(
+                "printing complex values inside tuple arrays is not supported "
+                "yet");
+          std::vector<Expr> formatted;
+          for (const Expr& a : s.fn_args) {
+            if (!is_complex_expr(a)) {
+              formatted.push_back(desugar_real_expr(a, out));
+              continue;
+            }
+            if (!is_scalar_real(to_real_view(a.unsized)))
+              throw CompileError(
+                  "printing complex containers is not supported yet");
+            Pair p = desugar_complex_expr(a, out);
+            formatted.push_back(mk_str("("));
+            formatted.push_back(std::move(p.re));
+            formatted.push_back(mk_str(","));
+            formatted.push_back(std::move(p.im));
+            formatted.push_back(mk_str(")"));
+          }
+          r.fn_args = std::move(formatted);
           out.push_back(std::move(r));
           return;
         }
@@ -1632,8 +1734,23 @@ class Desugarer {
 DataMap::Entry split_complex_entry(const detail::TupleLeaf& leaf,
                                    const std::vector<int64_t>& dims,
                                    const DataMap::Entry& src, VarStage stage) {
-  int64_t half = 1;
-  for (int64_t d : dims) half *= d;
+  bool any_zero = false;
+  for (int64_t d : dims) {
+    if (d < 0)
+      throw CompileError("complex variable " + leaf.complex_source_key +
+                         " has negative dimension " + std::to_string(d));
+    if (d == 0) any_zero = true;
+  }
+  int64_t half = any_zero ? 0 : 1;
+  constexpr int64_t kMaxHalf = std::numeric_limits<int64_t>::max() / 2;
+  if (!any_zero) {
+    for (int64_t d : dims) {
+      if (half > kMaxHalf / d)
+        throw CompileError("complex variable " + leaf.complex_source_key +
+                           " exceeds maximum element count");
+      half *= d;
+    }
+  }
   DataMap::Entry part;
   part.dims = dims;
   if (half == 0) {
@@ -1647,20 +1764,25 @@ DataMap::Entry split_complex_entry(const detail::TupleLeaf& leaf,
   check_declared_dims(stage, leaf.complex_source_key, expected, src, false);
   std::vector<double> vals = src.r;
   if (vals.empty() && !src.i.empty()) vals.assign(src.i.begin(), src.i.end());
-  if (static_cast<int64_t>(vals.size()) != 2 * half)
+  const size_t expected_len = static_cast<size_t>(2 * half);
+  if (vals.size() != expected_len)
     throw CompileError("complex variable " + leaf.complex_source_key + " has " +
                        std::to_string(vals.size()) + " values, expected " +
-                       std::to_string(2 * half));
+                       std::to_string(expected_len));
   // P0-2: reorder enclosing tuple arrays before taking the real/imag half.
   if (const std::vector<size_t> order = detail::reader_order(leaf, expected);
       !order.empty()) {
+    if (order.size() != expected_len)
+      throw CompileError("complex variable " + leaf.complex_source_key +
+                         " reorder length mismatch");
     std::vector<double> reordered(order.size());
     for (size_t k = 0; k < order.size(); ++k) reordered[k] = vals[order[k]];
     vals = std::move(reordered);
   }
-  const size_t offset = leaf.is_imag ? static_cast<size_t>(half) : 0u;
+  const size_t half_sz = static_cast<size_t>(half);
+  const size_t offset = leaf.is_imag ? half_sz : 0u;
   part.r.assign(vals.begin() + static_cast<ptrdiff_t>(offset),
-                vals.begin() + static_cast<ptrdiff_t>(offset + half));
+                vals.begin() + static_cast<ptrdiff_t>(offset + half_sz));
   return part;
 }
 

@@ -149,7 +149,20 @@
       "category": "ir_spine",
       "invariant": "Lowers typed stanc3 AST into Stanli's portable MIR without losing semantics.",
       "check": "Unsupported constructs raise Not_supported instead of silently emitting wrong IR.",
-      "read_focus": "lower_fun_kind, lower_transform, lower_print_value, lower_fun, and scope/shadowing handling."
+      "read_focus": "lower_leaf, lower_expr_inner, lower_fun_kind, lower_transform, lower_print_value, lower_fun, and scope/shadowing handling."
+    },
+    {
+      "path": "runtime/src/mir_desugar_complex.cpp",
+      "category": "ir_spine",
+      "invariant": "Front-door MIR pass desugars complex values to real (re, im) pairs with exact semantics and fails closed on unsupported complex constructs.",
+      "check": "No complex IR escapes desugaring, overflow/signed-zero/zero-base-pow numerics stay exact, and JSON splitting validates bounds without signed overflow.",
+      "read_focus": "scalar_div/log/sqrt/pow/asinh/acosh/atanh, desugar_complex_expr/call, desugar_stmt (assignment snapshots & print), plan_functions/rewrite_functions, register_complex_var, split_complex_entry, and desugar_complex post-pass check."
+    },
+    {
+      "path": "runtime/src/mir_tuples.hpp",
+      "category": "ir_spine",
+      "invariant": "Defines the shared tuple and complex leaf layout, storage indexing, and CmdStan output naming contract.",
+      "check": "TupleSlot, TupleLeaf, output_name(), and element_storage_index() keep CmdStan parameter/CSV ordering aligned across lower_host, lower_direct, and init_interp."
     },
     {
       "path": "runtime/include/stanli/stanlir.hpp",

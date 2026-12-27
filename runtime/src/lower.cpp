@@ -150,7 +150,6 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   // model's whole life.
   const auto parse_time = prep.start();
   auto prog = std::make_shared<mir::Program>(decode_program(mir_text));
-  mir::desugar_complex(*prog);
   if (needs_large_stack(prog->nesting) ||
       (can_move_to_large_stack() && has_recursive_functions(*prog))) {
     try {
@@ -161,6 +160,7 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
       throw CompileError(e.what());
     }
   }
+  mir::desugar_complex(*prog);
   prep.plain("compile", "parse_mir", parse_time, PrepTrace::Extra::MirBytes,
              static_cast<int64_t>(mir_text.size()));
   Lowering lo(data, prep, dumper, "log_prob", WaRng(seed));
