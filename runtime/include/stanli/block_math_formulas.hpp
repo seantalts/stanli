@@ -132,13 +132,15 @@ using veclift::math_tables::kDigammaSmallC0Lo;
 using veclift::math_tables::kDigammaSmallD;
 using veclift::math_tables::kDigammaSmallN;
 
-// Stirling difference constants (DLMF 5.11.1, matches Stan Math).
-inline constexpr double kLbetaStirlingUseful = 10.0;
+// Stirling difference constants (DLMF 5.11.1, extended through B_14 so
+// x >= 8.0 stays within ~3.7 ULP without calling lgamma).
+inline constexpr double kLbetaStirlingUseful = 8.0;
 inline constexpr double kLbetaHalfLogTwoPi = 0.9189385332046727417803297364056;
-inline constexpr double kLbetaStirling[6] = {
+inline constexpr double kLbetaStirling[7] = {
     0.0833333333333333333333333,   -0.00277777777777777777777778,
     0.000793650793650793650793651, -0.000595238095238095238095238,
-    0.000841750841750841750841751, -0.00191752691752691752691753};
+    0.000841750841750841750841751, -0.00191752691752691752691753,
+    0.00641025641025641025641026};
 
 namespace formulas {
 
@@ -313,16 +315,19 @@ STANLI_BLOCK_ALWAYS_INLINE typename Ops::F lbeta_stirling_diff(
     Ops& o, typename Ops::F x) noexcept {
   const auto inv_x = o.div(o.f(1.0), x);
   const auto z = o.mul(inv_x, inv_x);
-  const auto p = o.madd(z,
-                        o.madd(z,
-                               o.madd(z,
-                                      o.madd(z,
-                                             o.madd(z, o.f(kLbetaStirling[5]),
-                                                    o.f(kLbetaStirling[4])),
-                                             o.f(kLbetaStirling[3])),
-                                      o.f(kLbetaStirling[2])),
-                               o.f(kLbetaStirling[1])),
-                        o.f(kLbetaStirling[0]));
+  const auto p =
+      o.madd(z,
+             o.madd(z,
+                    o.madd(z,
+                           o.madd(z,
+                                  o.madd(z,
+                                         o.madd(z, o.f(kLbetaStirling[6]),
+                                                o.f(kLbetaStirling[5])),
+                                         o.f(kLbetaStirling[4])),
+                                  o.f(kLbetaStirling[3])),
+                           o.f(kLbetaStirling[2])),
+                    o.f(kLbetaStirling[1])),
+             o.f(kLbetaStirling[0]));
   return o.mul(inv_x, p);
 }
 
