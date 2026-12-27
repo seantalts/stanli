@@ -68,7 +68,7 @@ RE_TRIVIAL_LINE = re.compile(r"^[\{\}\(\)\[\];,\s]*(?:break;|continue;|return;|e
 REFLECTION_QUESTIONS = (
     "Pattern collapse: Are 2+ recent fast paths or matchers instances of one general abstraction?",
     "Layer unification: Are multiple wins coming from one tier (interp, block_math, JIT, or stanc3) lagging a canonical single-source table?",
-    "Goodhart / metric drift: Is any axis creeping while another improves (e.g. +LOC hiding behind -.text, RSS, or compile time)?",
+    "Goodhart / metric drift: Is any axis creeping while another improves (e.g. +LOC hiding behind RSS, compile time, or modest speed wins)?",
     "Dead-end synthesis: What missing lower-layer primitive do recent ledger rejections point to?",
     "Next Stroke-2 mandate: Emit 2-4 concrete unification/compression tickets with target net-negative LOC budgets.",
 )

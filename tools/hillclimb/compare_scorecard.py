@@ -3,12 +3,15 @@
 
 Verdicts follow docs/hill-climbing.md:
   - COMPRESS: passes all hard invariants, keeps speed flat-or-faster, and
-    strictly reduces code size, LOC, build cost, or architectural surface area.
+    strictly reduces source simplicity, LOC, build cost, or architectural
+    surface area.
   - LAYER_LOWER: passes all hard invariants, adds bounded code only when it
     delivers a general speed win, reduces a higher-layer mechanism count, or
     explicitly records unlocked deletions for the next cycle.
   - REJECT: fails correctness, causes a >+5% regression, fails the blind
-    held-out aggregate veto, or adds complexity without qualifying gain.
+    held-out aggregate veto, exceeds binary `.text` growth/hard-cap guardrails
+    (>+10% per overnight session or >2x anchor by default), or adds complexity
+    without qualifying gain.
 
 Optionally appends a structured entry to a JSONL ledger so kept and rejected
 hypotheses are never silently lost or repeated.
@@ -270,6 +273,80 @@ def _validate_targeted_abba(
   return (len(errs) == 0), errs
 
 
+def _check_binary_size_guardrails(
+    base_text: Any,
+    cand_text: Any,
+    *,
+    night_start_text_bytes: int | None,
+    max_nightly_text_growth_pct: float,
+    anchor_text_bytes: int | None,
+    max_text_multiplier: float,
+    max_text_bytes: int | None,
+) -> tuple[dict[str, Any], list[str]]:
+  """Enforce nightly `.text` growth cap and absolute hard cap."""
+  errs: list[str] = []
+  if not _is_finite_num(max_nightly_text_growth_pct) or max_nightly_text_growth_pct < 0.0:
+    errs.append(f"binary_size_invalid_nightly_growth_pct:{max_nightly_text_growth_pct}")
+  if not _is_finite_num(max_text_multiplier) or max_text_multiplier < 1.0:
+    errs.append(f"binary_size_invalid_multiplier:{max_text_multiplier}")
+  if night_start_text_bytes is not None and not _is_pos_int(night_start_text_bytes):
+    errs.append(f"binary_size_invalid_night_start:{night_start_text_bytes}")
+  if anchor_text_bytes is not None and not _is_pos_int(anchor_text_bytes):
+    errs.append(f"binary_size_invalid_anchor:{anchor_text_bytes}")
+  if max_text_bytes is not None and not _is_pos_int(max_text_bytes):
+    errs.append(f"binary_size_invalid_max_bytes:{max_text_bytes}")
+
+  if cand_text is not None and (not _is_finite_num(cand_text) or cand_text <= 0):
+    errs.append(f"binary_size_invalid_candidate:{cand_text}")
+  if base_text is not None and (not _is_finite_num(base_text) or base_text <= 0):
+    errs.append(f"binary_size_invalid_baseline:{base_text}")
+
+  nightly_ref = night_start_text_bytes if _is_pos_int(night_start_text_bytes) else (
+      int(base_text) if _is_finite_num(base_text) and base_text > 0 else None
+  )
+  nightly_limit: float | None = None
+  nightly_growth_pct: float | None = None
+  if (
+      nightly_ref is not None
+      and _is_finite_num(max_nightly_text_growth_pct)
+      and max_nightly_text_growth_pct >= 0.0
+  ):
+    nightly_limit = nightly_ref * (1.0 + float(max_nightly_text_growth_pct) / 100.0)
+    if _is_finite_num(cand_text) and cand_text > 0:
+      nightly_growth_pct = round((cand_text - nightly_ref) / nightly_ref * 100.0, 4)
+      if cand_text > nightly_limit:
+        errs.append(
+            f"binary_size_nightly_cap:{int(cand_text)}>{int(nightly_limit)}"
+            f"({nightly_growth_pct:+.2f}%>{max_nightly_text_growth_pct:g}%)"
+        )
+
+  hard_caps: list[int] = []
+  if _is_pos_int(max_text_bytes):
+    hard_caps.append(max_text_bytes)
+  if (
+      _is_pos_int(anchor_text_bytes)
+      and _is_finite_num(max_text_multiplier)
+      and max_text_multiplier >= 1.0
+  ):
+    hard_caps.append(int(anchor_text_bytes * float(max_text_multiplier)))
+  hard_cap = min(hard_caps) if hard_caps else None
+  if hard_cap is not None and _is_finite_num(cand_text) and cand_text > hard_cap:
+    errs.append(f"binary_size_hard_cap:{int(cand_text)}>{hard_cap}")
+
+  info = {
+      "candidate_text_bytes": cand_text,
+      "nightly_ref_text_bytes": nightly_ref,
+      "nightly_growth_pct": nightly_growth_pct,
+      "max_nightly_text_growth_pct": max_nightly_text_growth_pct,
+      "nightly_limit_text_bytes": int(nightly_limit) if nightly_limit is not None else None,
+      "anchor_text_bytes": anchor_text_bytes,
+      "max_text_multiplier": max_text_multiplier,
+      "hard_cap_text_bytes": hard_cap,
+      "ok": len(errs) == 0,
+  }
+  return info, errs
+
+
 def evaluate_track(
     track: dict[str, Any],
     *,
@@ -277,7 +354,6 @@ def evaluate_track(
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
-    max_compress_loc_tradeoff: int = 200,
     cycle_stroke: str | None = None,
     max_loc_per_geomean_pct: float = 250.0,
 ) -> dict[str, Any]:
@@ -456,7 +532,6 @@ def evaluate_track(
     }
 
   axis_checks: list[tuple[str, float | int | None]] = [
-      ("text_bytes", text_d),
       ("loc", loc_d),
       ("max_function_loc", max_fn_d),
       ("peak_tu_rss_mib", rss_d),
@@ -483,20 +558,13 @@ def evaluate_track(
         reasons.append("stroke2_missing_runtime_plus_veclift_loc_delta")
       elif scoped_loc_d >= 0:
         reasons.append(f"stroke2_requires_negative_loc:{scoped_loc_d:+}")
-      if text_d is None:
-        reasons.append("stroke2_missing_text_bytes_delta")
-      elif text_d > 0:
-        reasons.append(f"stroke2_requires_nonpositive_text:{text_d:+}")
       if not speed_flat_or_faster:
         reasons.append("speed_regression_beyond_tolerance")
-      non_loc_text_reg = [
-          r for r in regressed_axes
-          if not r.startswith("loc:") and not r.startswith("text_bytes:")
-      ]
-      if non_loc_text_reg:
-        reasons.append("compression_axis_regressed:" + ",".join(non_loc_text_reg))
+      non_loc_reg = [r for r in regressed_axes if not r.startswith("loc:")]
+      if non_loc_reg:
+        reasons.append("compression_axis_regressed:" + ",".join(non_loc_reg))
       if not reasons:
-        reasons.append(f"strict_stroke2:loc={scoped_loc_d:+},text_bytes={text_d:+}")
+        reasons.append(f"strict_stroke2:loc={scoped_loc_d:+}")
         return {
             "id": tid,
             "declared_kind": declared,
@@ -523,18 +591,7 @@ def evaluate_track(
           "runtime_plus_veclift_loc_delta": rt_loc_d,
           "unity_delta": unity_d,
       }
-    non_loc_regressed = [r for r in regressed_axes if not r.startswith("loc:")]
-    loc_tradeoff_ok = (
-        loc_d is not None
-        and loc_d > 0
-        and loc_d <= max_compress_loc_tradeoff
-        and text_d is not None
-        and text_d < 0
-        and not non_loc_regressed
-    )
-    if speed_flat_or_faster and reduced_axes and (not regressed_axes or loc_tradeoff_ok):
-      if loc_tradeoff_ok:
-        tradeoffs.append(f"loc_vs_text:loc={loc_d:+},text_bytes={text_d:+}")
+    if speed_flat_or_faster and reduced_axes and not regressed_axes:
       reasons.append("track_compress:" + ",".join(reduced_axes))
       return {
           "id": tid,
@@ -551,7 +608,7 @@ def evaluate_track(
       }
     if not speed_flat_or_faster:
       reasons.append("speed_regression_beyond_tolerance")
-    if regressed_axes and not loc_tradeoff_ok:
+    if regressed_axes:
       reasons.append("compression_axis_regressed:" + ",".join(regressed_axes))
     if not reduced_axes:
       reasons.append("no_compression_gain")
@@ -609,8 +666,6 @@ def evaluate_track(
       reasons.append(f"unlocked_deletions_loc:{unlocked_loc}")
     if strict_stroke1 and loc_added > 0 and best_geo_win > 0:
       reasons.append(f"stroke1_roi:{loc_added / best_geo_win:.1f}_loc_per_pct")
-    if text_d is not None and text_d > 0:
-      tradeoffs.append(f"text_growth_for_lower_layer:{text_d:+}")
     return {
         "id": tid,
         "declared_kind": declared,
@@ -650,7 +705,6 @@ def evaluate_tracks(
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
-    max_compress_loc_tradeoff: int = 200,
     cycle_stroke: str | None = None,
     max_loc_per_geomean_pct: float = 250.0,
 ) -> dict[str, Any]:
@@ -680,7 +734,6 @@ def evaluate_tracks(
           compress_speed_tol_pct=compress_speed_tol_pct,
           layer_lower_win_pct=layer_lower_win_pct,
           max_layer_lower_loc=max_layer_lower_loc,
-          max_compress_loc_tradeoff=max_compress_loc_tradeoff,
           cycle_stroke=cycle_stroke,
           max_loc_per_geomean_pct=max_loc_per_geomean_pct,
       )
@@ -722,12 +775,16 @@ def classify(
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
-    max_compress_loc_tradeoff: int = 200,
     heldout_max_geomean_pct: float = 0.5,
     require_heldout: bool = True,
     allow_partial: bool = False,
     cycle_stroke: str | None = None,
     max_loc_per_geomean_pct: float = 250.0,
+    night_start_text_bytes: int | None = None,
+    max_nightly_text_growth_pct: float = 10.0,
+    anchor_text_bytes: int | None = None,
+    max_text_multiplier: float = 2.0,
+    max_text_bytes: int | None = None,
 ) -> dict[str, Any]:
   """Classify candidate relative to baseline under Pareto + hard ratchets."""
   deltas = compute_deltas(base, cand)
@@ -824,6 +881,21 @@ def classify(
     provisional = True
     reasons.append("provisional:missing_heldout_evidence")
 
+  # 3.5. Binary `.text` size hard guardrails (removed from Pareto frontier):
+  #      at most +10% growth per overnight session and <= 2x anchor hard cap.
+  binary_size_info, bin_errs = _check_binary_size_guardrails(
+      _get(base, "simplicity", "library", "text_bytes"),
+      _get(cand, "simplicity", "library", "text_bytes"),
+      night_start_text_bytes=night_start_text_bytes,
+      max_nightly_text_growth_pct=max_nightly_text_growth_pct,
+      anchor_text_bytes=anchor_text_bytes,
+      max_text_multiplier=max_text_multiplier,
+      max_text_bytes=max_text_bytes,
+  )
+  if bin_errs:
+    hard_fail = True
+    reasons.extend(bin_errs)
+
   gen = cand.get("generalization") or {}
   net_concepts = gen.get("net_concepts_delta")
   if net_concepts is None:
@@ -846,7 +918,6 @@ def classify(
           compress_speed_tol_pct=compress_speed_tol_pct,
           layer_lower_win_pct=layer_lower_win_pct,
           max_layer_lower_loc=max_layer_lower_loc,
-          max_compress_loc_tradeoff=max_compress_loc_tradeoff,
           cycle_stroke=norm_stroke,
           max_loc_per_geomean_pct=max_loc_per_geomean_pct,
       )
@@ -854,16 +925,18 @@ def classify(
         if tr["verdict"] == REJECT:
           hard_fail = True
           reasons.append(f"track_rejected:{tr['id']}")
-      # Reconcile track-claimed text/LOC deltas against the measured scorecard
-      # so contradictory track claims can never mask an aggregate regression.
+      # Reconcile track-claimed LOC (and any claimed text_bytes) deltas against
+      # the measured scorecard so contradictory claims cannot hide a regression.
       trs = track_accounting["tracks"]
-      for sc_key, tr_key, tag in (
-          ("text_bytes", "text_bytes_delta", "text_bytes"),
-          ("loc_total", "loc_delta", "loc"),
-          ("runtime_plus_veclift_loc", "runtime_plus_veclift_loc_delta", "runtime_plus_veclift_loc"),
+      for sc_key, tr_key, tag, optional in (
+          ("text_bytes", "text_bytes_delta", "text_bytes", True),
+          ("loc_total", "loc_delta", "loc", False),
+          ("runtime_plus_veclift_loc", "runtime_plus_veclift_loc_delta", "runtime_plus_veclift_loc", False),
       ):
         measured = deltas.get(sc_key)
         if measured is None:
+          continue
+        if optional and all(tr[tr_key] is None for tr in trs):
           continue
         if any(tr[tr_key] is None for tr in trs):
           hard_fail = True
@@ -901,7 +974,6 @@ def classify(
       if deltas["runtime_plus_veclift_loc"] is not None
       else deltas["loc_total"]
   )
-  measured_text_d = deltas["text_bytes"]
   if norm_stroke == STROKE_2:
     if scoped_loc_d is None:
       hard_fail = True
@@ -909,12 +981,6 @@ def classify(
     elif scoped_loc_d >= 0:
       hard_fail = True
       reasons.append(f"stroke2_requires_negative_loc:{scoped_loc_d:+}")
-    if measured_text_d is None:
-      hard_fail = True
-      reasons.append("stroke2_missing_text_bytes_delta")
-    elif measured_text_d > 0:
-      hard_fail = True
-      reasons.append(f"stroke2_requires_nonpositive_text:{measured_text_d:+}")
   elif norm_stroke == STROKE_1 and scoped_loc_d is not None and scoped_loc_d > 0:
     if scoped_loc_d > max_layer_lower_loc:
       hard_fail = True
@@ -938,6 +1004,7 @@ def classify(
         "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
+        "binary_size_guardrail": binary_size_info,
         "deltas": deltas,
     }
     if track_accounting is not None:
@@ -960,10 +1027,10 @@ def classify(
       idioms_d is not None and idioms_d <= -layer_lower_win_pct
   )
 
-  # Strict Pareto non-regression across every measured compression axis.
+  # Strict Pareto non-regression across every measured compression axis
+  # (binary `.text` size is enforced via the hard guardrails above).
   unity_d = deltas["unity"]
   axis_checks: list[tuple[str, float | int | None, float]] = [
-      ("text_bytes", deltas["text_bytes"], 0.0),
       ("loc", deltas["loc_total"], 0.0),
       ("max_function_loc", deltas["max_function_loc"], 0.0),
       ("peak_tu_rss_mib", deltas["peak_tu_rss_mib"], 0.0),
@@ -990,22 +1057,18 @@ def classify(
   unlocked_loc = gen.get("unlocked_deletions_loc") or 0
 
   if norm_stroke == STROKE_2:
-    non_loc_text_regressed = [
-        r for r in regressed_axes
-        if not r.startswith("loc:") and not r.startswith("text_bytes:")
-    ]
-    if speed_flat_or_faster and not non_loc_text_regressed and (
+    non_loc_regressed = [r for r in regressed_axes if not r.startswith("loc:")]
+    if speed_flat_or_faster and not non_loc_regressed and (
         scoped_loc_d is not None and scoped_loc_d < 0
-    ) and (measured_text_d is not None and measured_text_d <= 0):
-      reasons.append(
-          f"strict_stroke2:loc={scoped_loc_d:+},text_bytes={measured_text_d:+}"
-      )
+    ):
+      reasons.append(f"strict_stroke2:loc={scoped_loc_d:+}")
       out = {
           "verdict": COMPRESS,
           "cycle_stroke": norm_stroke,
           "provisional": provisional,
           "reasons": reasons,
           "generalization_ratio": gen_ratio,
+          "binary_size_guardrail": binary_size_info,
           "deltas": deltas,
       }
       if track_accounting is not None:
@@ -1013,14 +1076,15 @@ def classify(
       return out
     if not speed_flat_or_faster:
       reasons.append("speed_regression_beyond_tolerance")
-    if non_loc_text_regressed:
-      reasons.append("compression_axis_regressed:" + ",".join(non_loc_text_regressed))
+    if non_loc_regressed:
+      reasons.append("compression_axis_regressed:" + ",".join(non_loc_regressed))
     out = {
         "verdict": REJECT,
         "cycle_stroke": norm_stroke,
         "provisional": provisional,
         "reasons": reasons or ["stroke2_failed"],
         "generalization_ratio": gen_ratio,
+        "binary_size_guardrail": binary_size_info,
         "deltas": deltas,
     }
     if track_accounting is not None:
@@ -1035,6 +1099,7 @@ def classify(
         "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
+        "binary_size_guardrail": binary_size_info,
         "deltas": deltas,
     }
     if track_accounting is not None:
@@ -1055,6 +1120,7 @@ def classify(
         "provisional": provisional,
         "reasons": reasons,
         "generalization_ratio": gen_ratio,
+        "binary_size_guardrail": binary_size_info,
         "deltas": deltas,
     }
     if track_accounting is not None:
@@ -1063,15 +1129,11 @@ def classify(
 
   # When per-track accounting was supplied, every individual track passed its
   # own COMPRESS or LAYER_LOWER Pareto rule, and track deltas reconciled with
-  # the measured scorecard, allow the combined branch without blurring net-LOC
-  # vs .text wins across track kinds.
+  # the measured scorecard, allow the combined branch.
   if track_accounting is not None and track_accounting["all_passed"]:
     s = track_accounting["summary"]
-    non_loc_text_regressed = [
-        r for r in regressed_axes
-        if not r.startswith("loc:") and not r.startswith("text_bytes:")
-    ]
-    if not non_loc_text_regressed and (
+    non_loc_regressed = [r for r in regressed_axes if not r.startswith("loc:")]
+    if not non_loc_regressed and (
         s["n_layer_lower"] > 0 or speed_flat_or_faster
     ):
       reasons.append(
@@ -1087,6 +1149,7 @@ def classify(
           "provisional": provisional,
           "reasons": reasons,
           "generalization_ratio": gen_ratio,
+          "binary_size_guardrail": binary_size_info,
           "deltas": deltas,
           "track_accounting": track_accounting,
       }
@@ -1104,6 +1167,7 @@ def classify(
       "provisional": provisional,
       "reasons": reasons or ["no_qualifying_improvement"],
       "generalization_ratio": gen_ratio,
+      "binary_size_guardrail": binary_size_info,
       "deltas": deltas,
   }
   if track_accounting is not None:
@@ -1146,8 +1210,10 @@ def format_markdown(result: dict[str, Any], hypothesis: str = "") -> str:
   if result.get("generalization_ratio") is not None:
     lines.append(f"- Generalization ratio: `{result['generalization_ratio']}`")
   lines.extend(["", "| Metric | Delta |", "| --- | ---: |"])
+  if d.get("text_bytes") is not None:
+    pct = f" ({d['text_pct']:+.2f}%)" if d.get("text_pct") is not None else ""
+    lines.append(f"| `.text` bytes (guardrail) | `{d['text_bytes']:+}{pct}` |")
   for label, val in (
-      ("`.text` bytes", d["text_bytes"]),
       ("non-comment LOC", d["loc_total"]),
       ("`runtime/`+`libs/veclift/` LOC", d.get("runtime_plus_veclift_loc")),
       ("LOC per geomean %", d.get("loc_per_geomean_pct")),
@@ -1214,7 +1280,36 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--ledger", type=pathlib.Path, default=None)
   ap.add_argument("--max-regression-pct", type=float, default=5.0)
   ap.add_argument("--max-layer-lower-loc", type=int, default=400)
-  ap.add_argument("--max-compress-loc-tradeoff", type=int, default=200)
+  ap.add_argument(
+      "--night-start-text-bytes",
+      type=int,
+      default=None,
+      help="Session-start library `.text` size in bytes for the nightly growth cap.",
+  )
+  ap.add_argument(
+      "--max-nightly-text-growth-pct",
+      type=float,
+      default=10.0,
+      help="Maximum allowed `.text` growth percentage per overnight session (default: 10.0).",
+  )
+  ap.add_argument(
+      "--anchor-text-bytes",
+      type=int,
+      default=None,
+      help="Reference anchor library `.text` size in bytes for the absolute hard cap.",
+  )
+  ap.add_argument(
+      "--max-text-multiplier",
+      type=float,
+      default=2.0,
+      help="Maximum allowed `.text` multiplier relative to --anchor-text-bytes (default: 2.0).",
+  )
+  ap.add_argument(
+      "--max-text-bytes",
+      type=int,
+      default=None,
+      help="Explicit absolute hard cap on library `.text` bytes.",
+  )
   ap.add_argument(
       "--cycle-stroke",
       default=None,
@@ -1256,11 +1351,15 @@ def main(argv: list[str] | None = None) -> int:
       tracks=tracks,
       max_regression_pct=args.max_regression_pct,
       max_layer_lower_loc=args.max_layer_lower_loc,
-      max_compress_loc_tradeoff=args.max_compress_loc_tradeoff,
       require_heldout=not args.allow_missing_heldout,
       allow_partial=args.allow_partial,
       cycle_stroke=args.cycle_stroke,
       max_loc_per_geomean_pct=args.max_loc_per_geomean_pct,
+      night_start_text_bytes=args.night_start_text_bytes,
+      max_nightly_text_growth_pct=args.max_nightly_text_growth_pct,
+      anchor_text_bytes=args.anchor_text_bytes,
+      max_text_multiplier=args.max_text_multiplier,
+      max_text_bytes=args.max_text_bytes,
   )
   if args.ledger:
     append_ledger(
