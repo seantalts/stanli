@@ -11,6 +11,7 @@
 // and boundary fallback validation.
 #include "densities_impl.hpp"
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/density_layout.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/gamma_inc_double.hpp>
@@ -52,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -1436,7 +1438,7 @@ void poisson_cdf_impl(KernelCtx& ctx) {
 }
 
 template <bool Comp>
-void poisson_log_cdf_impl(KernelCtx& ctx) {
+STANLI_BLOCK_NOINLINE void poisson_log_cdf_general_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn = Comp ? "poisson_lccdf" : "poisson_lcdf";
   const IntSpan n = int_span_single(ctx);
@@ -1470,6 +1472,73 @@ void poisson_log_cdf_impl(KernelCtx& ctx) {
     out.add(0, i, g);
   }
   out.finish(P);
+}
+
+// Cache the lgamma_int_table() pointer in a single atomic so the scalar
+// poisson_lcdf fast path avoids a cross-symbol call and C++ guard check per
+// observation while remaining thread-safe.
+STANLI_BLOCK_NOINLINE const double* init_poisson_lgamma_tbl() noexcept {
+  return block_math::lgamma_int_table();
+}
+
+inline const double* poisson_lgamma_tbl() noexcept {
+  static std::atomic<const double*> tbl{nullptr};
+  const double* p = tbl.load(std::memory_order_acquire);
+  if (!p) [[unlikely]] {
+    p = init_poisson_lgamma_tbl();
+    tbl.store(p, std::memory_order_release);
+  }
+  return p;
+}
+
+template <bool Comp>
+void poisson_log_cdf_impl(KernelCtx& ctx) {
+  const DensityMode mode = density_mode(ctx);
+  // Scalar fast path avoids saving callee-saved registers and building the
+  // full CdfOut/try_poisson_lcdf_term frame on the common N == 1 cases:
+  // negative n (e.g. lower truncation bound lb - 1 == -1) and the far-tail
+  // regime where Q == 1.0 and log(Q) == 0.0 to double precision.
+  if (ctx.n_idata == 1 && ctx.n_in == 1 && ctx.in[0].len == 1 &&
+      !mode.elementwise) {
+    const double lv = ctx.in[0].data[0];
+    if (lv >= 0.0) {
+      const int n_int = ctx.idata[0];
+      if (n_int < 0) {
+        if (ctx.scratch) {
+          if (!values_only(ctx) && mode.is_active(0)) ctx.scratch[0] = 0.0;
+          ctx.scratch[1] = 1.0;
+        }
+        ctx.out.data[0] = Comp ? 0.0 : stan::math::NEGATIVE_INFTY;
+        return;
+      }
+      if constexpr (!Comp) {
+        if (n_int >= 17 && n_int < block_math::kLgammaIntTableN - 1 &&
+            lv >= 1e-11 && std::isfinite(lv)) {
+          const double nd = static_cast<double>(n_int);
+          if (lv <= 0.9 * (nd + 1.0)) {
+            const double lp =
+                nd * std::log(lv) - lv -
+                poisson_lgamma_tbl()[static_cast<size_t>(n_int + 1)];
+            if (lp < -45.0) {
+              const bool act0 = !values_only(ctx) && ctx.scratch != nullptr &&
+                                mode.is_active(0);
+              double g = 0.0;
+              if (act0 && lp >= -750.0) g = -std::exp(lp);
+              if (!act0 || std::isfinite(g)) {
+                if (ctx.scratch) {
+                  if (act0) ctx.scratch[0] = g;
+                  ctx.scratch[1] = 1.0;
+                }
+                ctx.out.data[0] = 0.0;
+                return;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  poisson_log_cdf_general_impl<Comp>(ctx);
 }
 
 // ---------------------------------------------------------------------------

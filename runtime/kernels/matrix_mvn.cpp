@@ -15,6 +15,9 @@
 #include <stan/math/prim/fun/mdivide_right_tri.hpp>
 #include <stan/math/prim/fun/sum.hpp>
 
+#include <algorithm>
+#include <cmath>
+
 namespace stanli {
 namespace {
 
@@ -395,43 +398,59 @@ double mnc_direct_fwd(KernelCtx& ctx) {
   // Route all triangular solves through dense_blas::portable::trsm (zero
   // heap allocation, exact IEEE 0/0 -> NaN via veclift::blas::unblocked::trsm,
   // and no BLAS calls outside the tri_inverse_min_n fast path above).
+  const double* Lp = L.data();
   Eigen::Map<MatD> half(mark.alloc<double>(static_cast<size_t>(n)), n, 1);
-  half = y - mu;
-  dense_blas::portable::trsm(true, true, false, false, n, 1, 1.0, L.data(), n,
-                             half.data(), n);
-  if (!propto || (mask & 4u))
-    logp -= stan::math::sum(stan::math::log(L.diagonal()));
-  logp -= 0.5 * half.squaredNorm();
+  double* hp = half.data();
+  for (int64_t i = 0; i < n; ++i) hp[i] = y.data()[i] - mu.data()[i];
+  dense_blas::portable::trsm(true, true, false, false, n, 1, 1.0, Lp, n, hp, n);
+  if (!propto || (mask & 4u)) {
+    double sum_log_diag = 0.0;
+    for (int64_t i = 0; i < n; ++i) sum_log_diag += std::log(Lp[i * n + i]);
+    logp -= sum_log_diag;
+  }
+  double sq = 0.0;
+  for (int64_t i = 0; i < n; ++i) sq += hp[i] * hp[i];
+  logp -= 0.5 * sq;
   if ((mask & 4u) && !std::isfinite(logp))
     return mnc_inverse_fwd(ctx, n, propto, mask, record);
   if (!record) return logp;
 
-  std::fill_n(ctx.scratch, 2 * n + n * n, 0.0);
   Eigen::Map<MatD> scaled_diff(mark.alloc<double>(static_cast<size_t>(n)), n,
                                1);
-  scaled_diff = half;
-  dense_blas::portable::trsm(true, true, true, false, n, 1, 1.0, L.data(), n,
-                             scaled_diff.data(), n);
-  if (mask & 1u) Eigen::Map<VecD>(ctx.scratch, n) -= scaled_diff.col(0);
-  if (mask & 2u) Eigen::Map<VecD>(ctx.scratch + n, n) += scaled_diff.col(0);
+  double* sp = scaled_diff.data();
+  std::copy_n(hp, n, sp);
+  dense_blas::portable::trsm(true, true, true, false, n, 1, 1.0, Lp, n, sp, n);
+  if (mask & 1u) {
+    for (int64_t i = 0; i < n; ++i) ctx.scratch[i] = -sp[i];
+  } else {
+    std::fill_n(ctx.scratch, n, 0.0);
+  }
+  if (mask & 2u) {
+    for (int64_t i = 0; i < n; ++i) ctx.scratch[n + i] = sp[i];
+  } else {
+    std::fill_n(ctx.scratch + n, n, 0.0);
+  }
   if (mask & 4u) {
     Eigen::Map<MatD> inv_L(mark.alloc<double>(static_cast<size_t>(n * n)), n,
                            n);
     inv_L.setIdentity();
-    dense_blas::portable::trsm(true, true, false, false, n, n, 1.0, L.data(), n,
+    dense_blas::portable::trsm(true, true, false, false, n, n, 1.0, Lp, n,
                                inv_L.data(), n);
-    // partial starts at zero, so this is partial += s h' - inv_L', without
-    // the heap temporary that Eigen gives the product inside that sum.
+    // Single-pass partial = s * h' - inv_L' (inv_L is lower-triangular, so
+    // inv_L^T is non-zero only for i <= j). No prior zero-fill of p needed.
+    const double* inv_Lp = inv_L.data();
     double* p = ctx.scratch + 2 * n;
     for (int64_t j = 0; j < n; ++j) {
-      const double hj = half.data()[j];
+      const double hj = hp[j];
       double* col = p + j * n;
-      for (int64_t i = 0; i < n; ++i) col[i] += scaled_diff.data()[i] * hj;
+      for (int64_t i = 0; i <= j; ++i) col[i] = sp[i] * hj - inv_Lp[i * n + j];
+      for (int64_t i = j + 1; i < n; ++i) col[i] = sp[i] * hj;
     }
     MapM partial(p, n, n);
-    partial -= inv_L.transpose();
     if (!partial.allFinite() || !scaled_diff.allFinite())
       return mnc_inverse_fwd(ctx, n, propto, mask, record);
+  } else {
+    std::fill_n(ctx.scratch + 2 * n, n * n, 0.0);
   }
   return logp;
 }
