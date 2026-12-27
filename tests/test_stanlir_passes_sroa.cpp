@@ -1982,6 +1982,94 @@ void test_inline_short_concat_cumsum_lse() {
     expect_count("2d cumsum kept", count(after, OpKind::CallKernel), 1);
     expect_count("2d cumsum concat kept", count(after, OpKind::Concat), 1);
   }
+  // 5. Length-1 rank-1 broadcast operand (both param vec(1) and length-1
+  //    kMayThrow Gather) feeding Binary -> OP_CUMSUM reads lane 0 instead of
+  //    OOB lane k.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId v1 = b.param(Type::vec(1));
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId tbl = b.param(Type::vec(4));
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId off1 = b.constant_vec({0.0});
+          b.module().types[off1.v] = Type::vec(1, Elem::I32);
+          b.for_loop(
+              i32(b, 0), i32(b, 3), {},
+              [&](ValueId t, const std::vector<ValueId>&) {
+                const ValueId gidx = b.binary(BinaryOp::IAdd, off1, t);
+                const ValueId g1 = b.gather(tbl, gidx);
+                b.module().or_op_flags(
+                    OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+                    kMayThrow);
+                const ValueId s = b.binary(BinaryOp::Add,
+                                           b.binary(BinaryOp::Add, th, v1), g1);
+                const ValueId cs = b.call_kernel(sid, {s}, {Type::vec(3)})[0];
+                const ValueId p = b.concat({b.constant(0.0), cs});
+                b.target_add(b.reduce(ReduceOp::LogSumExp, p));
+                return std::vector<ValueId>{};
+              });
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("len1 broadcast gather gone", count(after, OpKind::Gather), 0);
+    expect_count("len1 broadcast concat gone", count(after, OpKind::Concat), 0);
+    expect_count("len1 broadcast cumsum gone", count(after, OpKind::CallKernel),
+                 0);
+    expect_count("len1 broadcast lse gone", count(after, OpKind::Reduce), 0);
+    const std::vector<double> p0 = {0.25, -0.4, 0.3, 0.7, 0.1, -0.2, 0.5, 0.8};
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("len1 broadcast parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("inline short concat cumsum lse (len1 broadcast)", before,
+                 after, {p0, {-0.5, 0.1, -0.2, 0.6, 0.4, 0.2, -0.1, 0.3}},
+                 /*rtol=*/1e-14);
+  }
+  // 6. Effectful op between a kMayThrow Gather and OP_CUMSUM keeps the Gather
+  //    in place so the bounds error still fires before the print.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId tbl = b.param(Type::vec(4));
+          const ValueId base = b.data(Type::scalar(Elem::I32), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId offs = b.constant_vec({0.0, 1.0, 2.0});
+          b.module().types[offs.v] = Type::vec(3, Elem::I32);
+          const ValueId gidx = b.binary(BinaryOp::IAdd, offs, base);
+          const ValueId gv = b.gather(tbl, gidx);
+          b.module().or_op_flags(
+              OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+          b.print("after gather", {base});
+          const ValueId cs = b.call_kernel(sid, {gv}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          b.target_add(b.reduce(ReduceOp::LogSumExp, p));
+        },
+        {9.0});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("effect barrier keeps gather", count(after, OpKind::Gather),
+                 1);
+    bool gather_may_throw = false;
+    for (uint32_t i = 0; i < after.m.num_ops(); ++i) {
+      const Op& op = after.m.op(OpId{i});
+      if (op.kind == OpKind::Gather)
+        gather_may_throw = (op.flags & kMayThrow) != 0;
+    }
+    expect_true("effect barrier keeps gather kMayThrow", gather_may_throw);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const std::vector<double> p0 = {0.1, 0.2, 0.3, 0.4};
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("effect barrier preserves throw before print",
+                rb.threw && ra.threw && rb.prints == ra.prints);
+  }
 }
 
 }  // namespace

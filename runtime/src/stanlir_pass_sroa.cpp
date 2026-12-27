@@ -2440,9 +2440,10 @@ STANLI_SROA_COLD int drop_write_only_carried_slots(
 // Recursively extracts scalar lane k from v, expanding pure single-use
 // elementwise Binary ops and constant-offset Gathers in hit_r so short-vector
 // loops become pure scalar (unlocking kForBlock).
-STANLI_SROA_COLD ValueId emit_scalar_lane(Module& m, const FnInfo& I,
-                                          RegionId hit_r, vector<OpId>& out,
-                                          ValueId v, int64_t k, int depth) {
+STANLI_SROA_COLD ValueId emit_scalar_lane(
+    Module& m, const FnInfo& I, RegionId hit_r, const vector<OpId>& old,
+    size_t cs_pos, vector<OpId>& clear_throw, vector<OpId>& out, ValueId v,
+    int64_t k, int depth) {
   const auto emit_c_i32 = [&](int64_t val) {
     const double d = (double)val;
     const auto [ci, cv] = new_const(m, Type::scalar(Elem::I32), &d);
@@ -2461,10 +2462,14 @@ STANLI_SROA_COLD ValueId emit_scalar_lane(Module& m, const FnInfo& I,
         m.type(m.in(op, 1)).elem == Elem::F64 &&
         (len(m, m.in(op, 0)) == 1 || len(m, m.in(op, 0)) == M) &&
         (len(m, m.in(op, 1)) == 1 || len(m, m.in(op, 1)) == M)) {
+      const ValueId lhs = m.in(op, 0);
+      const ValueId rhs = m.in(op, 1);
       const ValueId a =
-          emit_scalar_lane(m, I, hit_r, out, m.in(op, 0), k, depth + 1);
+          emit_scalar_lane(m, I, hit_r, old, cs_pos, clear_throw, out, lhs,
+                           len(m, lhs) == 1 ? 0 : k, depth + 1);
       const ValueId b =
-          emit_scalar_lane(m, I, hit_r, out, m.in(op, 1), k, depth + 1);
+          emit_scalar_lane(m, I, hit_r, old, cs_pos, clear_throw, out, rhs,
+                           len(m, rhs) == 1 ? 0 : k, depth + 1);
       Type st = Type::scalar(Elem::F64);
       st.flags = (m.type(a).flags | m.type(b).flags) & kStaticVar;
       const ValueId y = add_value(m, st);
@@ -2497,20 +2502,42 @@ STANLI_SROA_COLD ValueId emit_scalar_lane(Module& m, const FnInfo& I,
               }
             }
             if (all_ok) {
-              const double off = m.pool[m.op(cd).aux + (size_t)k];
-              const ValueId off_v = emit_c_i32((int64_t)off);
-              const ValueId idx_k = add_value(m, Type::scalar(Elem::I32));
-              out.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                                   {off_v, sv}, {idx_k}));
-              Type st = Type::scalar(Elem::F64);
-              st.flags = m.type(m.in(op, 0)).flags & kStaticVar;
-              const ValueId y = add_value(m, st);
-              out.push_back(add_op(m, OpKind::Extract, 0, {m.in(op, 0), idx_k},
-                                   {y}, 0, 0, op.flags & kMayThrow));
-              // All M lanes now carry the exact same bounds check; clear
-              // kMayThrow on the dead single-use Gather so DCE drops it.
-              if (k + 1 == M) m.clear_op_flags(d, kMayThrow);
-              return y;
+              bool can_move = !(op.flags & kMayThrow);
+              if (!can_move) {
+                const auto cs_it =
+                    old.begin() + static_cast<std::ptrdiff_t>(cs_pos);
+                auto it = std::find(old.begin(), cs_it, d);
+                if (it != cs_it) {
+                  can_move = true;
+                  for (++it; it != cs_it; ++it) {
+                    const Op mid = m.op(*it);
+                    if ((mid.flags & (kEffect | kMayThrow)) ||
+                        mid.n_regions != 0) {
+                      can_move = false;
+                      break;
+                    }
+                  }
+                }
+              }
+              if (can_move) {
+                const double off = m.pool[m.op(cd).aux + (size_t)k];
+                const ValueId off_v = emit_c_i32((int64_t)off);
+                const ValueId idx_k = add_value(m, Type::scalar(Elem::I32));
+                out.push_back(add_op(m, OpKind::Binary,
+                                     (uint16_t)BinaryOp::IAdd, {off_v, sv},
+                                     {idx_k}));
+                Type st = Type::scalar(Elem::F64);
+                st.flags = m.type(m.in(op, 0)).flags & kStaticVar;
+                const ValueId y = add_value(m, st);
+                out.push_back(add_op(m, OpKind::Extract, 0,
+                                     {m.in(op, 0), idx_k}, {y}, 0, 0,
+                                     op.flags & kMayThrow));
+                // Defer clearing kMayThrow until after all lanes are emitted
+                // so sibling Gather checks still observe original flags.
+                if ((op.flags & kMayThrow) && k + 1 == M)
+                  clear_throw.push_back(d);
+                return y;
+              }
             }
           }
         }
@@ -2657,11 +2684,12 @@ STANLI_SROA_COLD int inline_short_concat_cumsum_lse(
                            kMayThrow | kKeepUnread));
     };
 
-    for (OpId oi : old) {
+    for (size_t pos = 0; pos < old.size(); ++pos) {
+      const OpId oi = old[pos];
       if (std::find(part_cs.begin(), part_cs.end(), oi) != part_cs.end()) {
         const Op op = m.op(oi);
         const ValueId src = m.in(op, 0);
-        const Type& cs_t = m.type(m.out(op, 0));
+        const Type cs_t = m.type(m.out(op, 0));
         const int64_t M = cs_t.size();
         const double zero_d = 0.0;
         const auto [zi, z] = new_const(m, Type::scalar(), &zero_d);
@@ -2670,8 +2698,10 @@ STANLI_SROA_COLD int inline_short_concat_cumsum_lse(
         bool any_var = false;
         vector<ValueId> ce;
         ce.reserve((size_t)M);
+        vector<OpId> clear_throw;
         for (int64_t k = 0; k < M; ++k) {
-          const ValueId ek = emit_scalar_lane(m, I, hit_r, out, src, k, 0);
+          const ValueId ek = emit_scalar_lane(m, I, hit_r, old, pos,
+                                              clear_throw, out, src, k, 0);
           any_var = any_var || m.type(ek).has(kStaticVar);
           Type yt = Type::scalar(Elem::F64);
           yt.flags = any_var ? (cs_t.flags & kStaticVar) : 0;
@@ -2681,6 +2711,7 @@ STANLI_SROA_COLD int inline_short_concat_cumsum_lse(
           acc = y;
           ce.push_back(y);
         }
+        for (OpId gd : clear_throw) m.clear_op_flags(gd, kMayThrow);
         cs_map.push_back({oi, std::move(ce)});
         continue;
       }
