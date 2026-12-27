@@ -386,7 +386,8 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
       if (!walked(ur)) return std::nullopt;
       switch (u.kind) {
         case OpKind::Insert:
-          if (k != 0 || !joins_from_def(m, I, m.out(u, 0), w.n, inside) ||
+          if (k != 0 || (u.law & (kInsertSaveOld | kInsertRun)) ||
+              !joins_from_def(m, I, m.out(u, 0), w.n, inside) ||
               !web_index(m, I, m.in(u, 1)))
             return std::nullopt;
           count_index(m.in(u, 1));
@@ -992,8 +993,17 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
   Type st = Type::scalar(Elem::F64);
   st.flags = out_type.flags & kStaticVar;
   if (known_finite && K == 2) {
-    return emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp,
-                {elems[0], elems[1]}, st);
+    // Branchless exact 2-way log_sum_exp (avoids BinaryOp::LogSumExp's
+    // unpredictable branches on x86-64 while keeping full cancellation safety).
+    const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
+                            {elems[1], elems[0]}, Type::scalar(Elem::I1));
+    const ValueId mx = emit(OpKind::Select, 0, {gt, elems[1], elems[0]}, st);
+    const ValueId mn = emit(OpKind::Select, 0, {gt, elems[0], elems[1]}, st);
+    const ValueId d =
+        emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mn, mx}, st);
+    const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
+    const ValueId lp = emit(OpKind::Unary, (uint16_t)UnaryOp::Log1p, {e}, st);
+    return emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {mx, lp}, st);
   }
   ValueId mx = elems[0];
   for (int64_t k = 1; k < K; ++k) {
@@ -1972,6 +1982,78 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
   return done;
 }
 
+// Inline ReduceOp::Sum (law == 0) over a Concat of 1..kShortLogSumExp F64
+// scalars into a left-to-right Add chain starting from +0.0 (bitwise identical
+// to sum_grouped(..., Plain), including signed-zero semantics).
+int inline_short_concat_sums(Module& m, uint32_t fn_idx) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+  int done = 0;
+  for (RegionId r : I.regions) {
+    if (I.in_pullback[r.v]) continue;
+    const vector<OpId> old = m.region(r).ops;
+    bool changed = false;
+    vector<OpId> out;
+    out.reserve(old.size());
+    for (OpId oi : old) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::Reduce || (ReduceOp)op.sub != ReduceOp::Sum ||
+          op.law != 0 || op.n_in != 1 || op.n_out != 1 || op.n_regions != 0) {
+        out.push_back(oi);
+        continue;
+      }
+      const ValueId dst = m.out(op, 0);
+      const Type dst_t = m.type(dst);
+      if (dst_t.elem != Elem::F64 || dst_t.rank != 0) {
+        out.push_back(oi);
+        continue;
+      }
+      const OpId ci = I.def(m.in(op, 0));
+      if (!ci.valid() || ci.v >= m.num_ops()) {
+        out.push_back(oi);
+        continue;
+      }
+      const Op cop = m.op(ci);
+      if (cop.kind != OpKind::Concat || cop.n_out != 1 || cop.n_in < 1 ||
+          cop.n_in > kShortLogSumExp) {
+        out.push_back(oi);
+        continue;
+      }
+      const vector<ValueId> xs = ins_of(m, cop);
+      bool all_scalar_f64 = true;
+      for (ValueId xv : xs) {
+        const Type& xt = m.type(xv);
+        if (xt.elem != Elem::F64 || xt.rank != 0 || xt.size() != 1) {
+          all_scalar_f64 = false;
+          break;
+        }
+      }
+      if (!all_scalar_f64) {
+        out.push_back(oi);
+        continue;
+      }
+      const double zero_d = 0.0;
+      const auto [zi, z] = new_const(m, Type::scalar(), &zero_d);
+      out.push_back(zi);
+      ValueId acc = z;
+      bool any_var = false;
+      for (size_t k = 0; k < xs.size(); ++k) {
+        any_var = any_var || m.type(xs[k]).has(kStaticVar);
+        const bool last = k + 1 == xs.size();
+        Type yt = Type::scalar(Elem::F64);
+        yt.flags = any_var ? (dst_t.flags & kStaticVar) : 0;
+        const ValueId y = last ? dst : add_value(m, yt);
+        out.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                             {acc, xs[k]}, {y}));
+        acc = y;
+      }
+      changed = true;
+      ++done;
+    }
+    if (changed) m.region(r).ops = std::move(out);
+  }
+  return done;
+}
+
 }  // namespace
 
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
@@ -2020,6 +2102,7 @@ int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
     pass_dce_and_cleanup(m, fn_idx);
   }
   done += lower_local_short_lse_loops(m, fn_idx, opt);
+  if (inline_short_concat_sums(m, fn_idx) > 0) pass_dce_and_cleanup(m, fn_idx);
   return done;
 }
 

@@ -1559,6 +1559,80 @@ void test_sroa_const_index_concat_free() {
   }
 }
 
+void test_inline_short_concat_sums() {
+  // 1. Short law=0 Sum over Concat of mixed active/inactive scalars inlines to
+  //    left-to-right Add chain from +0.0 (bitwise identical, incl. signed 0).
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId c0 = b.constant(-0.0);
+          const ValueId c1 = b.unary(UnaryOp::Exp, th);
+          const ValueId c2 = b.constant(1.25);
+          const ValueId v = b.concat({c0, c1, c2});
+          b.target_add(b.reduce(ReduceOp::Sum, v, SumGrouping::InOrder));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("short concat sum reduces gone", count(after, OpKind::Reduce),
+                 0);
+    expect_count("short concat sum concats gone", count(after, OpKind::Concat),
+                 0);
+    check_bits("short concat sum", before, after, {{0.3}, {-1.7}, {0.0}});
+  }
+  // 2. Signed-zero parity: {-0.0, -0.0} sums to +0.0 matching sum_grouped.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId v = b.concat({b.constant(-0.0), b.constant(-0.0)});
+          b.target_add(b.reduce(ReduceOp::Sum, v, SumGrouping::InOrder));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("short concat sum sz reduces gone",
+                 count(after, OpKind::Reduce), 0);
+    check_bits("short concat sum signed zeros", before, after, {{}});
+  }
+  // 3. Pairwise grouping (law != 0) is left untouched.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId v =
+              b.concat({th, b.constant(1.0), b.unary(UnaryOp::Sin, th)});
+          b.target_add(b.reduce(ReduceOp::Sum, v, SumGrouping::Pairwise));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("pairwise concat sum kept", count(after, OpKind::Reduce), 1);
+    expect_count("pairwise concat kept", count(after, OpKind::Concat), 1);
+  }
+  // 4. Concat longer than kShortLogSumExp (9) is left untouched.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          std::vector<ValueId> parts;
+          for (int i = 0; i < 9; ++i)
+            parts.push_back(i == 0 ? th : b.constant((double)i));
+          b.target_add(
+              b.reduce(ReduceOp::Sum, b.concat(parts), SumGrouping::InOrder));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("long concat sum kept", count(after, OpKind::Reduce), 1);
+    expect_count("long concat kept", count(after, OpKind::Concat), 1);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1584,5 +1658,6 @@ int main() {
            test_merge_check_loops_keeps_proved_domains},
           {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
           {"sroa_const_index_concat_free", test_sroa_const_index_concat_free},
+          {"inline_short_concat_sums", test_inline_short_concat_sums},
       });
 }
