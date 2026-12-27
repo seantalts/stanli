@@ -153,30 +153,26 @@ struct MathEmitter {
       return out;
     }
 
-    void exp_tab_lookup(Value idx, Value& tail, Value& sbits) const {
+    void exp_tab_lookup_impl(Value idx, Value* tail, Value& sbits) const {
       const Value tptr =
           exp_tab_ptr.valid() ? exp_tab_ptr : me.ptr(mt::kExpTab);
       if (!me.is_vec) {
         const Value entry = me.b.add(tptr, me.b.shl(idx, me.b.ci64(4)));
-        tail = me.b.load(Type::F64, entry, 0, tab_tag);
+        if (tail) *tail = me.b.load(Type::F64, entry, 0, tab_tag);
         sbits = me.b.load(Type::I64, entry, 8, tab_tag);
       } else {
         const Value off = me.b.shl(idx, me.b.ci64(1));  // scale=3 -> 16*idx
-        tail = me.b.vgather(Type::F64V, tptr, off, 3, 0, tab_tag);
+        if (tail) *tail = me.b.vgather(Type::F64V, tptr, off, 3, 0, tab_tag);
         sbits = me.b.vgather(Type::I64V, tptr, off, 3, 8, tab_tag);
       }
     }
 
+    void exp_tab_lookup(Value idx, Value& tail, Value& sbits) const {
+      exp_tab_lookup_impl(idx, &tail, sbits);
+    }
+
     void exp_tab_lookup_sbits(Value idx, Value& sbits) const {
-      const Value tptr =
-          exp_tab_ptr.valid() ? exp_tab_ptr : me.ptr(mt::kExpTab);
-      if (!me.is_vec) {
-        const Value entry = me.b.add(tptr, me.b.shl(idx, me.b.ci64(4)));
-        sbits = me.b.load(Type::I64, entry, 8, tab_tag);
-      } else {
-        const Value off = me.b.shl(idx, me.b.ci64(1));  // scale=3 -> 16*idx
-        sbits = me.b.vgather(Type::I64V, tptr, off, 3, 8, tab_tag);
-      }
+      exp_tab_lookup_impl(idx, nullptr, sbits);
     }
 
     void log_tab_lookup(Value idx, Value& inv_c, Value& log_hi,
@@ -322,13 +318,11 @@ struct MathEmitter {
     return mf::log_tab_core<false>(o, u, fconst(0.0));
   }
 
-  // Division-free scalar log1p(x) using kLogTab[128] with cold fallback.
-  Value log1p_scalar(Value x, const void* cold_fn,
-                     MemTag tab_tag = kDefaultConstTag) const {
+  template <typename TinyCondFn, typename TinyFn, typename TabFn>
+  Value emit_scalar_domain_fastpath(Value x, const void* cold_fn, Value in_dom,
+                                    TinyCondFn&& tiny_cond, TinyFn&& emit_tiny,
+                                    TabFn&& emit_tab) const {
     const Sig sig{Type::F64, {Type::F64}, 0};
-    const double kInf = std::numeric_limits<double>::infinity();
-    const Value in_dom = b.band(b.cmp(Cond::Gt, x, b.cf64(-1.0)),
-                                b.cmp(Cond::Lt, x, b.cf64(kInf)));
     const Block cold = b.block();
     const Block fast = b.block();
     const Block tiny = b.block();
@@ -341,90 +335,73 @@ struct MathEmitter {
     b.br(done, {b.call(cold_fn, sig, {x}, /*nomem=*/true)});
 
     b.set_block(fast);
-    const Value is_tiny = b.cmp(Cond::Lt, b.abs(x), b.cf64(mt::kLog1pTinyMax));
-    b.br_cond(is_tiny, tiny, {}, tab, {});
+    b.br_cond(tiny_cond(), tiny, {}, tab, {});
 
     b.set_block(tiny);
-    b.br(done, {log1p_tiny(x)});
+    b.br(done, {emit_tiny()});
 
     b.set_block(tab);
-    const Value one = b.cf64(1.0);
-    const Value u = b.add(one, x);
-    const Value c_gt = b.sub(one, b.sub(u, x));
-    const Value c_le = b.sub(x, b.sub(u, one));
-    const Value c = b.select(b.cmp(Cond::Gt, x, one), c_gt, c_le);
-    b.br(done, {log_tab_eval(u, c, tab_tag)});
+    b.br(done, {emit_tab()});
 
     b.set_block(done);
     return b.param(done, 0);
+  }
+
+  // Division-free scalar log1p(x) using kLogTab[128] with cold fallback.
+  Value log1p_scalar(Value x, const void* cold_fn,
+                     MemTag tab_tag = kDefaultConstTag) const {
+    const double kInf = std::numeric_limits<double>::infinity();
+    const Value in_dom = b.band(b.cmp(Cond::Gt, x, b.cf64(-1.0)),
+                                b.cmp(Cond::Lt, x, b.cf64(kInf)));
+    return emit_scalar_domain_fastpath(
+        x, cold_fn, in_dom,
+        [&] { return b.cmp(Cond::Lt, b.abs(x), b.cf64(mt::kLog1pTinyMax)); },
+        [&] { return log1p_tiny(x); },
+        [&] {
+          const Value one = b.cf64(1.0);
+          const Value u = b.add(one, x);
+          const Value c_gt = b.sub(one, b.sub(u, x));
+          const Value c_le = b.sub(x, b.sub(u, one));
+          const Value c = b.select(b.cmp(Cond::Gt, x, one), c_gt, c_le);
+          return log_tab_eval(u, c, tab_tag);
+        });
   }
 
   // Division-free scalar log(x) using kLogTab[128] with cold fallback.
   Value log_scalar(Value x, const void* cold_fn,
                    MemTag tab_tag = kDefaultConstTag) const {
-    const Sig sig{Type::F64, {Type::F64}, 0};
     constexpr double kMin = std::numeric_limits<double>::min();
     const double kInf = std::numeric_limits<double>::infinity();
     const Value in_dom = b.band(b.cmp(Cond::Ge, x, b.cf64(kMin)),
                                 b.cmp(Cond::Lt, x, b.cf64(kInf)));
-    const Block cold = b.block();
-    const Block fast = b.block();
-    const Block tiny = b.block();
-    const Block tab = b.block();
-    const Block done = b.block({Type::F64});
-    b.set_cold(cold);
-    b.br_cond(in_dom, fast, {}, cold, {});
-
-    b.set_block(cold);
-    b.br(done, {b.call(cold_fn, sig, {x}, /*nomem=*/true)});
-
-    b.set_block(fast);
-    const Value t = b.sub(x, b.cf64(1.0));
-    const Value is_tiny = b.cmp(Cond::Lt, b.abs(t), b.cf64(mt::kLog1pTinyMax));
-    b.br_cond(is_tiny, tiny, {}, tab, {});
-
-    b.set_block(tiny);
-    b.br(done, {log1p_tiny(t)});
-
-    b.set_block(tab);
-    b.br(done, {log_tab_eval(x, Value{}, tab_tag)});
-
-    b.set_block(done);
-    return b.param(done, 0);
+    Value t;
+    return emit_scalar_domain_fastpath(
+        x, cold_fn, in_dom,
+        [&] {
+          t = b.sub(x, b.cf64(1.0));
+          return b.cmp(Cond::Lt, b.abs(t), b.cf64(mt::kLog1pTinyMax));
+        },
+        [&] { return log1p_tiny(t); },
+        [&] { return log_tab_eval(x, Value{}, tab_tag); });
   }
 
   // Scalar expm1(x) reusing kExpTab[128] with cold fallback.
   Value expm1_scalar(Value x, const void* cold_fn,
                      MemTag tab_tag = kDefaultConstTag) const {
-    const Sig sig{Type::F64, {Type::F64}, 0};
     const Value ax = b.abs(x);
     const Value ok = b.cmp(Cond::Le, ax, b.cf64(mt::kExpTabMaxAbs));
-    const Block cold = b.block();
-    const Block fast = b.block();
-    const Block tiny = b.block();
-    const Block tab = b.block();
-    const Block done = b.block({Type::F64});
-    b.set_cold(cold);
-    b.br_cond(ok, fast, {}, cold, {});
-
-    b.set_block(cold);
-    b.br(done, {b.call(cold_fn, sig, {x}, /*nomem=*/true)});
-
-    b.set_block(fast);
-    const Value is_tiny = b.cmp(Cond::Lt, ax, b.cf64(mt::kExpm1TinyMax));
-    b.br_cond(is_tiny, tiny, {}, tab, {});
-
-    b.set_block(tiny);
-    const Ops o_tiny = make_ops();
-    b.br(done, {mf::expm1_tiny(o_tiny, x)});
-
-    b.set_block(tab);
-    Value s, p;
-    exp_tab_parts(x, ptr(mt::kExpTab), tab_tag, s, p);
-    b.br(done, {madd(s, p, b.sub(s, b.cf64(1.0)))});
-
-    b.set_block(done);
-    return b.param(done, 0);
+    return emit_scalar_domain_fastpath(
+        x, cold_fn, ok,
+        [&] { return b.cmp(Cond::Lt, ax, b.cf64(mt::kExpm1TinyMax)); },
+        [&] {
+          const Ops o_tiny = make_ops();
+          return mf::expm1_tiny(o_tiny, x);
+        },
+        [&] {
+          Value s, p;
+          exp_tab_parts(x, ptr(mt::kExpTab), tab_tag, s, p);
+          return madd(s, p, b.sub(s, b.cf64(1.0)));
+        });
   }
 
   // -------------------------------------------------------------------------

@@ -209,6 +209,25 @@ void replace_ops_in_regions(Module& m, uint32_t fn_idx, EmitFn&& emit_for) {
     ops = std::move(next);
   }
 }
+
+void init_post_ad_cells(const Module& m, const FnInfo& I,
+                        vector<uint8_t>& aliased, vector<uint8_t>& cell_ref) {
+  aliased = aliased_storage_values(m);
+  cell_ref.assign(m.types.size(), 0);
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k)
+      if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
+  }
+}
+
+bool is_static_active_extract(const Module& m, const FnInfo& I, const Op& op) {
+  if (op.kind != OpKind::Extract || op.n_out != 1 || !I.act(m.out(op, 0)))
+    return false;
+  for (int k = 1; k < op.n_in; ++k)
+    if (!const_data(m, I, m.in(op, k))) return false;
+  return true;
+}
 int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
                          const PassOptions& opt, PassStats* st) {
   const double* data = opt.data_ptr;
@@ -1434,15 +1453,7 @@ class Licm {
         post_ad_(m.functions[fn_idx].role == FunctionRole::FwdBwd),
         I_(C.info(!post_ad_)),
         fn_(fn_idx) {
-    if (post_ad_) {
-      aliased_ = aliased_storage_values(m_);
-      cell_ref_.assign(m_.types.size(), 0);
-      for (OpId oi : I_.ops) {
-        const Op op = m_.op(oi);
-        for (int k = 0; k < op.n_in; ++k)
-          if (is_cell_operand(op, k)) cell_ref_[m_.in(op, k).v] = 1;
-      }
-    }
+    if (post_ad_) init_post_ad_cells(m_, I_, aliased_, cell_ref_);
   }
 
   int run() {
@@ -1728,13 +1739,7 @@ class Licm {
     // such Extracts in the loop as elements at known indices, for a lane
     // Gather or an interleaved chain. It stays next to its reader (Cse
     // merges it only within its region).
-    if (!post_ad_ && op.kind == OpKind::Extract && op.n_out == 1 &&
-        I_.act(m_.out(op, 0))) {
-      bool static_read = true;
-      for (int k = 1; static_read && k < op.n_in; ++k)
-        static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
-      if (static_read) return false;
-    }
+    if (!post_ad_ && is_static_active_extract(m_, I_, op)) return false;
     for (ValueId v : all_reads(m_, op))
       if (v.v < inside_.size() && inside_[v.v]) return false;
     return true;
@@ -1812,15 +1817,7 @@ class Cse {
         I_(analyze(m, fn_idx, !post_ad_)),
         fn_(fn_idx),
         drop_(m.num_ops(), 0) {
-    if (post_ad_) {
-      aliased_ = aliased_storage_values(m_);
-      cell_ref_.assign(m_.types.size(), 0);
-      for (OpId oi : I_.ops) {
-        const Op op = m_.op(oi);
-        for (int k = 0; k < op.n_in; ++k)
-          if (is_cell_operand(op, k)) cell_ref_[m_.in(op, k).v] = 1;
-      }
-    }
+    if (post_ad_) init_post_ad_cells(m_, I_, aliased_, cell_ref_);
   }
 
   int run() {
@@ -1895,16 +1892,12 @@ class Cse {
         if (aliased_[m_.out(op, j).v]) return false;
       for (int k = 0; k < op.n_in; ++k)
         if (aliased_[m_.in(op, k).v]) return false;
-    } else if (op.kind == OpKind::Extract && op.n_out == 1 &&
-               I_.act(m_.out(op, 0))) {
+    } else if (is_static_active_extract(m_, I_, op)) {
       // A static read of an active container (an Extract at constant
       // indices) merges only within its own region: as in Licm, it stays
       // next to its reader, where the vectorizer reads it in a loop as an
       // element at a known index.
-      bool static_read = true;
-      for (int k = 1; static_read && k < op.n_in; ++k)
-        static_read = const_data(m_, I_, m_.in(op, k)) != nullptr;
-      if (static_read) key.push_back(~(uint64_t)r.v);
+      key.push_back(~(uint64_t)r.v);
     }
     key.push_back(
         (uint64_t)op.kind | (uint64_t)op.sub << 16 | (uint64_t)op.law << 32 |
