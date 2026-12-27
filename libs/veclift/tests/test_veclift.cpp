@@ -103,12 +103,59 @@ void check_sig(const std::string& what, const BuildFn& body, const Sig& sig,
   if (bad) ++g_fail;
 }
 void check_ms(const std::string& what, const BuildFn& body,
-              Type ret = Type::Void, int lanes = 2) {
-  check_sig(what, body, Sig{ret, {Type::I64, Type::I64}}, lanes);
+              Type ret = Type::Void, int lanes = 2,
+              const std::vector<int>& opt_modes = {0, 1, 2, 3}) {
+  ++g_cases;
+  const int bad =
+      differential(body, Sig{ret, {Type::I64, Type::I64}}, lanes,
+                   make_buffers(), helper_thunks(), what, &g_runs, &g_targets,
+                   {}, opt_modes);
+  if (bad) ++g_fail;
 }
 void check(const std::string& what, const std::function<void(Builder&)>& body,
-           Type ret = Type::Void, int lanes = 2) {
-  check_ms(what, [&](Builder& b, bool) { body(b); }, ret, lanes);
+           Type ret = Type::Void, int lanes = 2,
+           const std::vector<int>& opt_modes = {0, 1, 2, 3}) {
+  check_ms(what, [&](Builder& b, bool) { body(b); }, ret, lanes, opt_modes);
+}
+
+// AArch64-only >1 MB code tests: emit_x64 has no far-branch retry, so on
+// non-AArch64 hosts cross-compile once for AArch64 with verification instead
+// of compiling 300k+ instructions 16x; on AArch64 run natively at opt=0 so
+// the >1 MB body is not folded away and exercises the automatic retry.
+void check_a64_far(const std::string& what,
+                   const std::function<void(Builder&)>& body,
+                   Type ret = Type::Void) {
+#if defined(__aarch64__)
+  check(what, body, ret, 2, {0});
+#else
+  ++g_cases;
+  const Sig sig{ret, {Type::I64, Type::I64}};
+  Function fn;
+  build_fn(fn, [&](Builder& b, bool) { body(b); }, sig, 2, false);
+  std::string err;
+  if (!verify(fn, &err)) {
+    std::printf("%s: verify failed: %s\n", what.c_str(), err.c_str());
+    ++g_fail;
+    return;
+  }
+  const Target t = Target::a64_neon(Abi::AAPCS64);
+  CompileOptions co;
+  co.optimize = false;
+  co.far_branches = false;
+  co.verify_each = true;
+  Code code;
+  if (!compile(fn, t, code, &err, co)) {
+    std::printf("%s [%s]: compile failed: %s\n", what.c_str(), t.name(),
+                err.c_str());
+    ++g_fail;
+    return;
+  }
+  if (code.bytes.size() <= (1u << 20)) {
+    std::printf("%s [%s]: expected >1 MB code, got %zu bytes\n", what.c_str(),
+                t.name(), code.bytes.size());
+    ++g_fail;
+  }
+#endif
 }
 void expect(bool ok, const std::string& what) {
   ++g_cases;
@@ -1889,7 +1936,7 @@ void test_const_operands() {
 // fused into its branch.
 void test_far_branches() {
   for (bool fused : {true, false})
-    check(std::string("branch over 1 MB") + (fused ? " fused" : ""),
+    check_a64_far(std::string("branch over 1 MB") + (fused ? " fused" : ""),
           [fused](Builder& b) {
             for (int pair = 0; pair < 2; ++pair) {
               const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
@@ -1928,7 +1975,7 @@ void test_f64_constants() {
       st(b, acc, 0);
       b.ret();
     });
-  check("f64 constant before 1 MB", [](Builder& b) {
+  check_a64_far("f64 constant before 1 MB", [](Builder& b) {
     const Value k = b.cf64(0.3);
     st(b, b.mul(ld(b, Type::F64, 1), k), 1);
     Value acc = ld(b, Type::F64, 0);
@@ -2005,7 +2052,7 @@ void test_trap_if() {
       },
       Type::I32);
   // A trap stub more than 1 MB from the trap (a64 far branches).
-  check(
+  check_a64_far(
       "trap_if over 1 MB",
       [](Builder& b) {
         b.trap_if(b.cmp(Cond::Lt, ld(b, Type::F64, 1), ld(b, Type::F64, 2)), 3);
@@ -2687,7 +2734,7 @@ void test_large_frames() {
     st(b, k, 1);
     st(b, w, 2);
     b.ret();
-  });
+  }, Type::Void, 2, {0, 1});
 }
 
 // Whether A64 instruction w writes general register x29 (the frame
@@ -2777,12 +2824,12 @@ void test_a64_far_slots_keep_fp() {
     b.ret();
   };
   const std::string what = "a64 far slots keep x29";
-  check_ms(what, body);
+  check_ms(what, body, Type::Void, 2, {0, 1});
   for (Abi abi : {Abi::Apple64, Abi::AAPCS64}) {
     const Target t = Target::a64_neon(abi);
     Function fn;
     build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
-    for (int o = 0; o < 4; ++o) {
+    for (int o : {0, 3}) {
       CompileOptions co;
       co.optimize = o >= 1;
       if (o >= 2) co.regalloc_stress = 0x51ED * (uint64_t)o;

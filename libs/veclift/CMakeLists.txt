@@ -187,8 +187,15 @@ if(VECLIFT_BUILD_TESTS)
   endif()
   add_test(NAME veclift_unit COMMAND test_veclift)
   add_test(NAME veclift_layer2 COMMAND test_veclift_layer2)
-  add_test(NAME veclift_fuzz COMMAND fuzz_veclift --count 5000)
-  set_tests_properties(veclift_unit veclift_layer2 veclift_fuzz
+  set(_veclift_fuzz_tests)
+  foreach(_shard RANGE 0 3)
+    math(EXPR _seed "1 + ${_shard} * 1250")
+    set(_name "veclift_fuzz_${_shard}")
+    add_test(NAME ${_name}
+             COMMAND fuzz_veclift --count 1250 --seed ${_seed})
+    list(APPEND _veclift_fuzz_tests ${_name})
+  endforeach()
+  set_tests_properties(veclift_unit veclift_layer2 ${_veclift_fuzz_tests}
                        PROPERTIES LABELS veclift TIMEOUT 600)
   if(_veclift_wasm)
     add_test(NAME veclift_wasm_fuzz

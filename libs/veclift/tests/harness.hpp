@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -152,15 +153,138 @@ inline bool build_fn(Function& fn, const BuildFn& body, const Sig& sig,
   return true;
 }
 
+// Batches compiled Code blobs into page-rounded executable slabs via
+// veclift::install_batch() to avoid one mmap/mprotect/munmap per variant.
+// Preserves exact per-entry checking and error attribution on flush().
+struct ExecBatch {
+  static constexpr size_t kMaxCodes = 256;
+  static constexpr size_t kMaxBytes = 4u << 20;
+
+  struct Entry {
+    Sig sig;
+    std::vector<uint64_t> args;
+    std::vector<uint64_t> in_orig;
+    std::vector<uint64_t> init_out;
+    std::vector<uint64_t> ref_out;
+    std::vector<uint8_t> out_is_f64;
+    uint64_t ref = 0;
+    uint64_t salt = 0;
+    uint64_t group_id = 0;
+    std::string what;
+    std::string target_name;
+    int opt = 0;
+    int* runs = nullptr;
+    std::vector<std::string>* names = nullptr;
+  };
+
+  std::vector<Code> codes;
+  std::vector<Entry> entries;
+  size_t total_bytes = 0;
+  std::set<uint64_t> failed_groups;
+  int total_bad = 0;
+
+  void add(Code code, Entry entry) {
+    total_bytes += code.bytes.size();
+    codes.push_back(std::move(code));
+    entries.push_back(std::move(entry));
+    if (codes.size() >= kMaxCodes || total_bytes >= kMaxBytes) flush();
+  }
+
+  void check_result(size_t k, bool ok_run, uint64_t r,
+                    const std::vector<uint64_t>& in2,
+                    const std::vector<uint64_t>& out2,
+                    const std::string& err) {
+    Entry& e = entries[k];
+    if (!ok_run) {
+      std::printf("%s [%s opt=%d]: run failed: %s\n", e.what.c_str(),
+                  e.target_name.c_str(), e.opt, err.c_str());
+      ++total_bad;
+      failed_groups.insert(e.group_id);
+      return;
+    }
+    if (e.runs) ++*e.runs;
+    if (e.names) {
+      bool seen = false;
+      for (const std::string& n : *e.names) seen |= n == e.target_name;
+      if (!seen) e.names->push_back(e.target_name);
+    }
+    const Type rt = e.sig.ret;
+    bool ok = true;
+    if (rt == Type::F64)
+      ok &= canon(r) == canon(e.ref);
+    else if (rt == Type::I32)
+      ok &= (uint32_t)r == (uint32_t)e.ref;
+    else if (rt == Type::I64)
+      ok &= r == e.ref;
+    int first_bad = -1;
+    for (size_t i = 0; i < out2.size(); ++i) {
+      const bool fl = i < e.out_is_f64.size() && e.out_is_f64[i];
+      const bool eq =
+          fl ? canon(out2[i]) == canon(e.ref_out[i]) : out2[i] == e.ref_out[i];
+      if (!eq && first_bad < 0) first_bad = (int)i;
+      ok &= eq;
+    }
+    ok &= in2 == e.in_orig;  // inputs are read-only by convention
+    if (!ok) {
+      if (total_bad < 30) {
+        std::printf("%s [%s opt=%d]: MISMATCH ret native=%016" PRIx64
+                    " interp=%016" PRIx64,
+                    e.what.c_str(), e.target_name.c_str(), e.opt, r, e.ref);
+        if (first_bad >= 0)
+          std::printf(" out[%d] native=%016" PRIx64 " interp=%016" PRIx64,
+                      first_bad, out2[(size_t)first_bad],
+                      e.ref_out[(size_t)first_bad]);
+        std::printf("\n");
+      }
+      ++total_bad;
+      failed_groups.insert(e.group_id);
+    }
+  }
+
+  void flush() {
+    if (codes.empty()) return;
+    ExecMem slab;
+    std::vector<size_t> offs;
+    std::string err;
+    const bool batch_ok =
+        install_batch(codes.data(), codes.size(), slab, offs, &err);
+    for (size_t k = 0; k < codes.size(); ++k) {
+      Entry& e = entries[k];
+      std::vector<uint64_t> in2 = e.in_orig, out2 = e.init_out;
+      // Use caller-provided args[0..1] only to preserve extra args at [2..].
+      std::vector<uint64_t> args = e.args;
+      args[0] = (uint64_t)(uintptr_t)in2.data();
+      args[1] = (uint64_t)(uintptr_t)out2.data();
+      uint64_t r = 0;
+      bool ok_run = false;
+      std::string rerr;
+      if (batch_ok) {
+        void* fn_ptr = static_cast<uint8_t*>(slab.mem) + offs[k];
+        ok_run = call_checked(codes[k].target, fn_ptr, e.sig.args, args,
+                              e.sig.ret, &r, &rerr, e.salt);
+      } else {
+        ok_run = run_code(codes[k], e.sig, args, &r, &rerr, e.salt);
+      }
+      check_result(k, ok_run, r, in2, out2, rerr);
+    }
+    if (batch_ok) release(slab);
+    codes.clear();
+    entries.clear();
+    total_bytes = 0;
+  }
+};
+
 // Interpreter vs every runnable target: optimizer off, on, and on with
-// two register-allocation stress seeds. sig starts with (i64 in, i64
-// out); extra holds the values of any further arguments. Returns the
-// number of mismatches; prints the first few.
+// two register-allocation stress seeds (or the subset given by opt_modes).
+// sig starts with (i64 in, i64 out); extra holds the values of any further
+// arguments. Returns the number of immediate mismatches/compile failures.
 inline int differential(const BuildFn& body, const Sig& sig, int lanes,
                         const Buffers& buf, const InterpOptions& iopt,
                         const std::string& what, int* runs = nullptr,
                         std::vector<std::string>* names = nullptr,
-                        const std::vector<uint64_t>& extra = {}) {
+                        const std::vector<uint64_t>& extra = {},
+                        const std::vector<int>& opt_modes = {0, 1, 2, 3},
+                        ExecBatch* batch = nullptr, uint64_t group_id = 0) {
   std::string err;
   Function fn;
   build_fn(fn, body, sig, lanes, false);
@@ -222,7 +346,8 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
       return 1;
     }
   }
-  const Type rt = fn.sig.ret;
+  ExecBatch local_batch;
+  ExecBatch& dst_batch = batch ? *batch : local_batch;
   int bad = 0;
   Function fn_ms;
   bool have_ms = false;
@@ -233,7 +358,7 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
       have_ms = true;
     }
     const Function& f = ms ? fn_ms : fn;
-    for (int o = 0; o < 4; ++o) {
+    for (int o : opt_modes) {
       CompileOptions co;
       co.optimize = o >= 1;
       if (o >= 2)
@@ -249,51 +374,27 @@ inline int differential(const BuildFn& body, const Sig& sig, int lanes,
         ++bad;
         continue;
       }
-      std::vector<uint64_t> in2 = buf.in, out2 = buf.out;
-      uint64_t r = 0;
-      if (!run_code(code, sig, argv(in2, out2), &r, &err,
-                    (uint64_t)o + 7 * (uint64_t)bad)) {
-        std::printf("%s [%s opt=%d]: run failed: %s\n", what.c_str(), t.name(),
-                    o, err.c_str());
-        ++bad;
-        continue;
-      }
-      if (runs) ++*runs;
-      if (names) {
-        bool seen = false;
-        for (const std::string& n : *names) seen |= n == t.name();
-        if (!seen) names->push_back(t.name());
-      }
-      bool ok = true;
-      if (rt == Type::F64)
-        ok &= canon(r) == canon(ref);
-      else if (rt == Type::I32)
-        ok &= (uint32_t)r == (uint32_t)ref;
-      else if (rt == Type::I64)
-        ok &= r == ref;
-      int first_bad = -1;
-      for (size_t i = 0; i < out2.size(); ++i) {
-        const bool fl = i < buf.out_is_f64.size() && buf.out_is_f64[i];
-        const bool eq =
-            fl ? canon(out2[i]) == canon(ref_out[i]) : out2[i] == ref_out[i];
-        if (!eq && first_bad < 0) first_bad = (int)i;
-        ok &= eq;
-      }
-      ok &= in2 == in;  // inputs are read-only by convention
-      if (!ok) {
-        if (bad < 3) {
-          std::printf("%s [%s opt=%d]: MISMATCH ret native=%016" PRIx64
-                      " interp=%016" PRIx64,
-                      what.c_str(), t.name(), o, r, ref);
-          if (first_bad >= 0)
-            std::printf(" out[%d] native=%016" PRIx64 " interp=%016" PRIx64,
-                        first_bad, out2[(size_t)first_bad],
-                        ref_out[(size_t)first_bad]);
-          std::printf("\n");
-        }
-        ++bad;
-      }
+      ExecBatch::Entry e;
+      e.sig = sig;
+      e.args = argv(in, ref_out);
+      e.in_orig = buf.in;
+      e.init_out = buf.out;
+      e.ref_out = ref_out;
+      e.out_is_f64 = buf.out_is_f64;
+      e.ref = ref;
+      e.salt = (uint64_t)o + 7 * (uint64_t)bad;
+      e.group_id = group_id;
+      e.what = what;
+      e.target_name = t.name();
+      e.opt = o;
+      e.runs = runs;
+      e.names = names;
+      dst_batch.add(std::move(code), std::move(e));
     }
+  }
+  if (!batch) {
+    local_batch.flush();
+    bad += local_batch.total_bad;
   }
   return bad;
 }

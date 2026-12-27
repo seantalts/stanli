@@ -32,6 +32,8 @@ int main(int argc, char** argv) {
   int fails = 0, runs = 0;
   std::map<int, int> programs;
   std::vector<std::string> names;
+  ExecBatch batch;
+  std::set<uint64_t> immediate_fails;
   for (int i = 0; i < count; ++i) {
     const uint64_t seed = seed0 + (uint64_t)i;
     Rng r(seed * 0x2545F4914F6CDD1Dull);
@@ -60,13 +62,16 @@ int main(int argc, char** argv) {
           FuzzGen g(seed, b, ms);
           g.program();
         },
-        sig, lanes, buf, io, what, &runs, &names, extra);
+        sig, lanes, buf, io, what, &runs, &names, extra, {0, 1, 2, 3}, &batch,
+        seed);
     ++programs[lanes];
-    if (bad) {
-      ++fails;
-      if (fails >= 10) break;
-    }
+    if (bad) immediate_fails.insert(seed);
+    if (immediate_fails.size() + batch.failed_groups.size() >= 10) break;
   }
+  batch.flush();
+  std::set<uint64_t> all_fails = immediate_fails;
+  all_fails.insert(batch.failed_groups.begin(), batch.failed_groups.end());
+  fails = (int)all_fails.size();
   // W = 2 programs run natively on every native host and as WebAssembly
   // (W = 4 needs AVX2, and W = 8 runs when the host supports AVX-512).
   const bool w2 = programs.count(2) != 0;
