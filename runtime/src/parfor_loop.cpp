@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -30,9 +31,8 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace stanli {
 
@@ -4793,6 +4793,10 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
   if (override_chunks < 0) return 0;
 
   std::vector<uint8_t> skipped_ops(m.num_ops(), 0);
+  auto mark_skip = [&](uint32_t id) {
+    if (id >= skipped_ops.size()) skipped_ops.resize(id + 1, 0);
+    skipped_ops[id] = 1;
+  };
   int outlined = 0;
   for (;;) {
     const FnInfo fn_info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
@@ -4819,7 +4823,7 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
           continue;
         SegPlan plan = analyze_segmented_parfor_impl(m, stage, fn_info, r, oi);
         if (!plan.info.safe) {
-          skipped_ops[oi.v] = 1;
+          mark_skip(oi.v);
           continue;
         }
         const int64_t n_segs = (int64_t)plan.info.segments.size();
@@ -4877,7 +4881,7 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
           }
         }
         if (chunks < 2) {
-          skipped_ops[oi.v] = 1;
+          mark_skip(oi.v);
           continue;
         }
         found_one = true;
@@ -4894,7 +4898,7 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
       ++outlined;
       if (outlined_chunks) outlined_chunks->push_back(cand_chunks);
     } else {
-      skipped_ops[cand_plan.for_op.v] = 1;
+      mark_skip(cand_plan.for_op.v);
     }
   }
   if (outlined > 0) {
