@@ -5190,6 +5190,7 @@ LC_NOINLINE_SIZE bool lc_check_body_op(Module& m, ColCtx& ctx, OpId uoi,
                                        int slot, ValueId arg_v, LcWork& wb) {
   const Op uop = m.op(uoi);
   if (uop.kind == OpKind::Yield) {
+    if (slot >= uop.n_in || wb.seen[m.in(uop, slot).v] < 0) return false;
     for (int q = 0; q < uop.n_in; ++q) {
       const ValueId uv = m.in(uop, q);
       if (wb.seen[uv.v] >= 0) {
