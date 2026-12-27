@@ -539,6 +539,24 @@ void negu_bwd(KernelCtx& ctx) {
     }
   }
 }
+constexpr int64_t kBlockUnaryMinLen = 16;
+
+inline bool block_unary_safe(const double* in, const double* out, int64_t n) {
+  constexpr int64_t kMaxChunk = 1 << 20;
+  return n >= kBlockUnaryMinLen &&
+         (n <= kMaxChunk || in == out ||
+          !dense_blas::buffers_overlap(in, n, out, n));
+}
+
+template <typename Fn>
+inline void run_block_unary(const double* in, double* out, int64_t n, Fn fn) {
+  constexpr int64_t kMaxChunk = 1 << 20;
+  for (int64_t off = 0; off < n; off += kMaxChunk)
+    fn(in + off, out + off, static_cast<int>(std::min(kMaxChunk, n - off)));
+}
+
+// Keep scalar libm exp: even 1-ULP vector exp changes push kronecker_gp's
+// near-degenerate eigenvectors_sym gradient past its reference gate.
 void expv_fwd(KernelCtx& ctx) {
   for (int64_t i = 0; i < ctx.out.len; ++i)
     ctx.out.data[i] = std::exp(ctx.in[0].data[i]);
@@ -562,8 +580,14 @@ void expv_bwd(KernelCtx& ctx) {
 // std::tanh forward, adjoint dout / cosh(x)^2 with cosh recomputed, exactly
 // as the scalar rev overload's callback does.
 void tanhv_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.out.data[i] = std::tanh(ctx.in[0].data[i]);
+  const int64_t n = ctx.out.len;
+  const double* in = ctx.in[0].data;
+  double* out = ctx.out.data;
+  if (block_unary_safe(in, out, n)) {
+    run_block_unary(in, out, n, stanli::block_math::block_tanh);
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i) out[i] = std::tanh(in[i]);
 }
 void tanhv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
@@ -723,8 +747,16 @@ static void packet_log(const double* in, double* out, int64_t n,
     ScratchMark mark(arena);
     double* tmp = mark.arena()->alloc<double>(static_cast<size_t>(n));
     std::copy_n(in, n, tmp);
+    if (n >= kBlockUnaryMinLen) {
+      run_block_unary(tmp, out, n, stanli::block_math::block_log);
+      return;
+    }
     Eigen::Map<Eigen::ArrayXd>(out, n) =
         Eigen::Map<const Eigen::ArrayXd>(tmp, n).log();
+    return;
+  }
+  if (n >= kBlockUnaryMinLen) {
+    run_block_unary(in, out, n, stanli::block_math::block_log);
     return;
   }
   Eigen::Map<Eigen::ArrayXd>(out, n) =
@@ -740,6 +772,13 @@ void logv_fwd(KernelCtx& ctx) {
     for (int64_t at = 0; at < ctx.out.len; at += unit)
       packet_log(ctx.in[0].data + at, ctx.out.data + at,
                  std::min(unit, ctx.out.len - at), arena);
+    return;
+  }
+  const int64_t n = ctx.out.len;
+  const double* in = ctx.in[0].data;
+  double* out = ctx.out.data;
+  if (block_unary_safe(in, out, n)) {
+    run_block_unary(in, out, n, stanli::block_math::block_log);
     return;
   }
   out_a(ctx) = in_a(ctx, 0).log();
@@ -879,6 +918,13 @@ void log1mv_fwd(KernelCtx& ctx) {
   const double* in = ctx.in[0].data;
   double* out = ctx.out.data;
   const int64_t n = ctx.out.len;
+  if (block_unary_safe(in, out, n)) {
+    for (int64_t i = 0; i < n; ++i) {
+      if (STANLI_CHECKS_UNLIKELY(in[i] > 1.0)) throw_log1m_domain_error(in[i]);
+    }
+    run_block_unary(in, out, n, stanli::block_math::block_log1m_unchecked);
+    return;
+  }
   for (int64_t i = 0; i < n; ++i) {
     const double xi = in[i];
     if (STANLI_CHECKS_UNLIKELY(xi > 1.0)) throw_log1m_domain_error(xi);
@@ -898,12 +944,8 @@ void logitv_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
   const double* in = ctx.in[0].data;
   double* out = ctx.out.data;
-  if (n >= 16) {
-    constexpr int64_t kMaxChunk = 1 << 20;
-    for (int64_t off = 0; off < n; off += kMaxChunk) {
-      const int m = static_cast<int>(std::min(kMaxChunk, n - off));
-      stanli::block_math::block_logit(in + off, out + off, m);
-    }
+  if (block_unary_safe(in, out, n)) {
+    run_block_unary(in, out, n, stanli::block_math::block_logit);
     return;
   }
   for (int64_t i = 0; i < n; ++i) {
@@ -1014,11 +1056,40 @@ int64_t dispersion_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 // Shape-preserving and elementwise, so a vectorized loop arrives here as one
 // op. Skipping disconnected pullbacks is observably different from 0*dout for
 // non-finite upstream adjoints.
+using BlockUnaryFn = void (*)(const double*, double*, int) noexcept;
+template <uint16_t Code>
+constexpr BlockUnaryFn block_unary_fn() noexcept {
+  if constexpr (Code == OP_EXPM1) return stanli::block_math::block_expm1;
+  if constexpr (Code == OP_LOG1P_EXP)
+    return stanli::block_math::block_log1p_exp;
+  if constexpr (Code == OP_SIN) return stanli::block_math::block_sin;
+  if constexpr (Code == OP_COS) return stanli::block_math::block_cos;
+  if constexpr (Code == OP_TAN) return stanli::block_math::block_tan;
+  if constexpr (Code == OP_ASIN) return stanli::block_math::block_asin;
+  if constexpr (Code == OP_ACOS) return stanli::block_math::block_acos;
+  if constexpr (Code == OP_ATAN) return stanli::block_math::block_atan;
+  if constexpr (Code == OP_SINH) return stanli::block_math::block_sinh;
+  if constexpr (Code == OP_COSH) return stanli::block_math::block_cosh;
+  if constexpr (Code == OP_ERF) return stanli::block_math::block_erf;
+  if constexpr (Code == OP_ERFC) return stanli::block_math::block_erfc;
+  if constexpr (Code == OP_DIGAMMA) return stanli::block_math::block_digamma;
+  return nullptr;
+}
+
 #define STANLI_DEFINE_UNARY(code, name, VAL, DELTA, TOPOLOGY)                \
   void name##_ufwd(KernelCtx& ctx) {                                         \
-    for (int64_t i = 0; i < ctx.out.len; ++i) {                              \
-      const double x = ctx.in[0].data[i];                                    \
-      ctx.out.data[i] = (VAL);                                               \
+    const int64_t n = ctx.out.len;                                           \
+    const double* in = ctx.in[0].data;                                       \
+    double* out = ctx.out.data;                                              \
+    if constexpr (block_unary_fn<code>() != nullptr) {                       \
+      if (block_unary_safe(in, out, n)) {                                    \
+        run_block_unary(in, out, n, block_unary_fn<code>());                 \
+        return;                                                              \
+      }                                                                      \
+    }                                                                        \
+    for (int64_t i = 0; i < n; ++i) {                                        \
+      const double x = in[i];                                                \
+      out[i] = (VAL);                                                        \
     }                                                                        \
   }                                                                          \
   void name##_ubwd(KernelCtx& ctx) {                                         \
