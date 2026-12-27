@@ -3800,6 +3800,130 @@ void test_binomial_inv_logit_post_vectorize() {
   }
 }
 
+void test_binomial_one_inv_logit_to_bernoulli_logit() {
+  constexpr int kN = 48;
+  std::vector<int32_t> y_vals(kN), N_one(kN, 1), N_two(kN, 2);
+  for (int i = 0; i < kN; ++i) y_vals[(size_t)i] = i % 2;
+
+  auto build_vec = [&](const std::vector<int32_t>& N_arg, bool scalar_N,
+                       bool propto, bool extra_p_use,
+                       const std::vector<int32_t>& y_override = {}) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    ValueId eta = b.param(Type::vec(kN), 0);
+    ValueId prob = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {eta},
+                           Type::vec(kN));
+    std::vector<int32_t> idata;
+    const auto& y_use = y_override.empty() ? y_vals : y_override;
+    append_int_group(idata, y_use.data(), (int64_t)y_use.size());
+    if (scalar_N) {
+      const int32_t one = 1;
+      append_int_group(idata, &one, 1);
+      idata.push_back(0x2);
+    } else {
+      append_int_group(idata, N_arg.data(), (int64_t)N_arg.size());
+      idata.push_back(0);
+    }
+    const uint8_t variant = DensityMode{0x1, false, propto}.byte();
+    KernelSite bin_ks;
+    expect_true("binom1 bind OP_BINOMIAL_LPMF",
+                bind_kernel_site(OP_BINOMIAL_LPMF, variant, {kN}, 1, idata,
+                                 nullptr, &bin_ks));
+    const uint32_t bin_idx = static_cast<uint32_t>(p.m.sites.size());
+    p.m.sites.push_back(std::move(bin_ks));
+    ValueId lp = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                         {prob}, Type::scalar(), bin_idx, 0, kMayThrow);
+    b.target_add(lp);
+    if (extra_p_use) {
+      ValueId p0 =
+          b.emit1(OpKind::Extract, 0, {prob, i32(b, 0)}, Type::scalar());
+      b.target_add(p0);
+    }
+    return p;
+  };
+  auto run_pipe = [](Prog p) {
+    ModelPasses mp;
+    mp.vectorize_for_interp = true;
+    run_model_pipeline(p.m, p.fn, mp, /*forward_only=*/false,
+                       /*outline_parfor=*/false);
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                          "binomial_one_inv_logit_to_bernoulli_logit");
+    return p;
+  };
+  auto has_opcode = [](const Prog& p, uint16_t opc) {
+    for (const KernelSite& s : p.m.sites)
+      if (s.opcode == opc) return true;
+    return false;
+  };
+  auto throws_domain = [](const Prog& p, const std::vector<double>& x) {
+    const auto c = compile(p);
+    const Outcome out = evaluate(*c, {x});
+    return out.threw && out.error.find("domain_error") != std::string::npos;
+  };
+
+  for (bool scalar_N : {true, false}) {
+    for (bool propto : {false, true}) {
+      const std::string tag = std::string("binom1_s") + (scalar_N ? "1" : "0") +
+                              (propto ? "_propto" : "_full");
+      const Prog p0 = build_vec(N_one, scalar_N, propto, false);
+      const Prog p1 = run_pipe(p0);
+      expect_true(tag + " rewrites to bernoulli_logit",
+                  has_opcode(p1, OP_BERNOULLI_LOGIT_LPMF));
+
+      std::vector<double> pt_in(kN), pt_bound(kN), pt_out(kN), pt_sat(kN);
+      for (int i = 0; i < kN; ++i) {
+        pt_in[(size_t)i] = -3.0 + 0.12 * i;
+        pt_bound[(size_t)i] = (i % 2 == 0) ? 12.0 : -12.0;
+        pt_out[(size_t)i] = (i == 7) ? 13.0 : (-1.0 + 0.05 * i);
+        pt_sat[(size_t)i] = (i == 0) ? 50.0 : -0.5;
+      }
+      check_parity(tag + " interior", p0, p1, {pt_in}, 1e-11, /*native=*/true);
+      check_parity(tag + " boundary_12", p0, p1, {pt_bound}, 1e-11,
+                   /*native=*/true);
+      check_parity(tag + " outside_13", p0, p1, {pt_out}, 1e-11,
+                   /*native=*/true);
+      check_parity(tag + " saturated_50", p0, p1, {pt_sat}, 1e-11,
+                   /*native=*/true);
+      std::vector<double> pt_pinf = pt_in;
+      pt_pinf[3] = std::numeric_limits<double>::infinity();
+      check_parity(tag + " plus_inf", p0, p1, {pt_pinf}, 1e-11,
+                   /*native=*/true);
+      std::vector<double> pt_nan = pt_in;
+      pt_nan[5] = std::numeric_limits<double>::quiet_NaN();
+      expect_true(tag + " NaN throws", throws_domain(p1, pt_nan));
+    }
+  }
+
+  // Out-of-range y must still throw std::domain_error.
+  for (int32_t bad_y : {-1, 2}) {
+    std::vector<int32_t> y_bad = y_vals;
+    y_bad[4] = bad_y;
+    const Prog p1 = run_pipe(build_vec(N_one, true, true, false, y_bad));
+    expect_true("binom1 bad_y=" + std::to_string(bad_y) + " throws",
+                throws_domain(p1, std::vector<double>(kN, 0.25)));
+  }
+
+  // N == 2 must NOT rewrite to OP_BERNOULLI_LOGIT_LPMF.
+  {
+    const Prog p2 = run_pipe(build_vec(N_two, false, true, false));
+    expect_true("binom2 does not rewrite to bernoulli_logit",
+                !has_opcode(p2, OP_BERNOULLI_LOGIT_LPMF));
+  }
+
+  // When p = inv_logit(eta) has another use, both the rewrite and extra use
+  // must stay exact.
+  {
+    const Prog p0 = build_vec(N_one, true, true, /*extra_p_use=*/true);
+    const Prog p1 = run_pipe(p0);
+    expect_true("binom1 extra_p_use rewrites to bernoulli_logit",
+                has_opcode(p1, OP_BERNOULLI_LOGIT_LPMF));
+    std::vector<double> pt(kN);
+    for (int i = 0; i < kN; ++i) pt[(size_t)i] = -2.0 + 0.09 * i;
+    check_parity("binom1 extra_p_use", p0, p1, {pt}, 1e-11, /*native=*/true);
+  }
+}
+
 void test_vectorize_perm_insert() {
   auto const_ivec = [](Builder& b, const std::vector<double>& vals) {
     Module& m = b.module();
@@ -5355,6 +5479,8 @@ int main() {
            test_m5_fuse_elementwise_into_loops},
           {"binomial_inv_logit_post_vectorize",
            test_binomial_inv_logit_post_vectorize},
+          {"binomial_one_inv_logit_to_bernoulli_logit",
+           test_binomial_one_inv_logit_to_bernoulli_logit},
           {"vectorize_perm_insert", test_vectorize_perm_insert},
           {"vectorize_pow_unspread", test_vectorize_pow_unspread},
           {"stripmine_runtime_density", test_stripmine_runtime_density},
