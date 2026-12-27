@@ -12,6 +12,8 @@
 #include <stanli/init_interp.hpp>
 #include <stanli/message.hpp>
 #include <stanli/mir.hpp>
+#include <functional>
+
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <optional>
