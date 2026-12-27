@@ -1583,6 +1583,17 @@ static void test_broadcast_rng_edge_cases() {
               {{&inf, 1, true}}, 1, [&](std::vector<double>&, auto& g) {
                 (void)stan::math::bernoulli_logit_rng(inf, g);
               });
+    const double tiny = 1e-6, p4 = 0.4;
+    run_check("yule_simon nested scalar error", ScalarRng::YuleSimon,
+              {{&tiny, 1, true}}, 1, [&](std::vector<double>&, auto& g) {
+                (void)stan::math::yule_simon_rng(tiny, g);
+              });
+    run_check("beta_neg_binomial nested scalar error",
+              ScalarRng::BetaNegBinomial,
+              {{&p4, 1, true}, {&tiny, 1, true}, {&p4, 1, true}}, 1,
+              [&](std::vector<double>&, auto& g) {
+                (void)stan::math::beta_neg_binomial_rng(p4, tiny, p4, g);
+              });
   }
 }
 }  // namespace

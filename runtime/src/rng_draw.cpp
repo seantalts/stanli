@@ -186,26 +186,26 @@ using RealMap = Eigen::Map<const Eigen::VectorXd>;
 
 struct RngBroadcast {
   size_t len = 1;
+  bool all_scalar = true;
   bool has_scalar = false;
   bool all_empty = false;
 };
 
 RngBroadcast compute_rng_broadcast(const RngArgument* args, size_t nargs) {
   RngBroadcast b;
-  bool all_scalar = true;
   bool have_nonempty = false;
   for (size_t k = 0; k < nargs; ++k) {
     if (args[k].scalar) {
       b.has_scalar = true;
     } else {
-      all_scalar = false;
+      b.all_scalar = false;
       if (args[k].size != 0 && !have_nonempty) {
         b.len = args[k].size;
         have_nonempty = true;
       }
     }
   }
-  if (!all_scalar && !have_nonempty) {
+  if (!b.all_scalar && !have_nonempty) {
     b.len = 0;
     b.all_empty = true;
   }
@@ -422,7 +422,7 @@ void check_rng_broadcast_sizes(ScalarRng family, const RngArgument* args,
 
 [[gnu::noinline, gnu::cold]] [[noreturn]] void rethrow_normalized_rng_error(
     const std::domain_error& e, ScalarRng family, const RngArgument* args,
-    size_t nargs) {
+    size_t nargs, bool all_scalar) {
   const RngErrorInfo info = rng_error_info(family);
   std::string msg = e.what();
   const std::string prefix = std::string(info.fn) + ": ";
@@ -440,6 +440,16 @@ void check_rng_broadcast_sizes(ScalarRng family, const RngArgument* args,
         msg.erase(needle.size() - 1, close - needle.size() + 2);
         throw std::domain_error(msg);
       }
+    }
+  }
+  // When every argument is scalar, nested Stan Math RNG calls (e.g.
+  // neg_binomial_rng inside yule_simon_rng or beta_neg_binomial_rng) also
+  // see 1-element views, so strip their "[1]" before " is ".
+  if (all_scalar) {
+    const size_t pos = msg.find("[1] is ");
+    if (pos != std::string::npos) {
+      msg.erase(pos, 3);
+      throw std::domain_error(msg);
     }
   }
   throw e;
@@ -698,7 +708,8 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
       }
     }
   } catch (const std::domain_error& e) {
-    if (bc.has_scalar) rethrow_normalized_rng_error(e, family, args, nargs);
+    if (bc.has_scalar)
+      rethrow_normalized_rng_error(e, family, args, nargs, bc.all_scalar);
     throw;
   }
   throw std::logic_error("unknown scalar RNG family");
