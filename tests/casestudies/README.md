@@ -43,12 +43,14 @@ disclaimers stored under `licenses/`:
   `ed0654c21ee955b249191f59feb4e614c1dcada2` (2020-05-17),
   `ch07/exponential-encounter-fn.stan`. Copyright 2020 Maxwell B. Joseph, MIT:
   [`licenses/MIT-scr-stan.txt`](licenses/MIT-scr-stan.txt).
-- **`casestudies_splines_b_spline`**: Stan Case Study *Splines In Stan* by Milad
-  Kharratzadeh (24 October 2017,
-  `https://mc-stan.org/learn-stan/case-studies/splines_in_stan.html`). Explicit
-  code license grant in the case study's License section ("The code and text are
-  copyrighted by Milad Kharratzadeh and licensed under BSD (3-clause)"; only
-  Stan code is used, no CC-BY-NC text):
+- **`casestudies_splines_b_spline`**: `milkha/Splines_in_Stan` at commit
+  `912ba64276360893195c442dacc1c61dd682b033` (2017-10-24), `b_spline.stan`
+  (published as Stan Case Study *Splines In Stan* at
+  `stan-dev/stan-dev.github.io` commit
+  `14cdc22300243d0c0adb9b749014be276b4d3a79`). Explicit code license grant in
+  `splines_in_stan.Rmd` ("The code and text are copyrighted by Milad
+  Kharratzadeh and licensed under BSD (3-clause)"; only Stan code is used, no
+  CC-BY-NC text):
   [`licenses/BSD-3-Clause-splines-in-stan.txt`](licenses/BSD-3-Clause-splines-in-stan.txt).
 - **`casestudies_stanecon_joint_iv`**: `khakieconomics/stanecon_short_course`
   at commit `80263f84ebe95be3247e591515ea1ead84f26e3f` (2017-06-17),
@@ -64,7 +66,7 @@ disclaimers stored under `licenses/`:
 | `casestudies_mixedsolver_twocpt` | `1b8bfce8` | BSD-3-Clause | 3.0 kB | Pure-Stan extraction of the Friberg-Karlsson 2-compartment PK/PD model: linear 2-compartment PK solved via `matrix_exp` and 5-state PD feedback ODE via `ode_bdf` with smooth Emax drug effect; `fTwoCpt.data.R` 79-event schedule rescaled from hours/ug to weeks/mg (`time/168`, `amt/1000`, `cObs/1000`) for well-conditioned solver steps at default test points. |
 | `casestudies_mvgam_beta_var` | `765e2020` | MIT | 3.1 kB | Extracted `mvgam`'s Heaps (2023) stationary VAR(1) helper functions (`sqrtm`, `partial_autocorrelation`, `rev_mapping`, `stationary_map`) verbatim from `R/stan_assembly.R` and paired them with a penalized Fourier spline smooth and `beta_proportion_lpdf` observation model on deterministic `T=40, M=3, K=6` data. |
 | `casestudies_scr_marginalized` | `ed0654c2` | MIT | 4.2 kB | Updated legacy `int y[...]` array syntax to Stan 2.33+ `array[...] int` syntax; added attribution header and stripped trailing whitespace; deterministic 25-trap, 64-grid-point spatial capture-recapture dataset following `ch07/exponential-encounter-fn.R`. |
-| `casestudies_splines_b_spline` | 2017-10-24 | BSD-3-Clause | 2.2 kB | Updated legacy `real[]` array syntax to Stan 2.33+ `array[] real`, added `<lower=0>` bounds on `sigma` and `tau`, and added attribution header; deterministic 100-point noisy sinusoid with 10 cubic knots. |
+| `casestudies_splines_b_spline` | `912ba642` | BSD-3-Clause | 2.2 kB | Updated legacy `real[]` array declarations in `b_spline.stan` to Stan 2.33+ `array[] real` syntax, removed teaching comments, normalized whitespace, and added attribution header (no semantic changes); deterministic 100-point noisy sinusoid with 10 cubic knots. |
 | `casestudies_stanecon_joint_iv` | `80263f84` | CC0-1.0 | 7.5 kB | Added attribution header, normalized CRLF to LF, and stripped trailing whitespace (no semantic or code changes); deterministic `N=120, P=3` simultaneous-equations IV dataset. |
 
 ## SHA-256 of the programs

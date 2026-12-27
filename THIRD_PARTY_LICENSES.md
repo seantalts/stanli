@@ -160,8 +160,9 @@ notes, and full license texts in `tests/casestudies/README.md` and
   `Birthdays/birthdays.R`, Copyright (c) 2020-2023 Aki Vehtari.
 - `charlesm93/MixedSolver` (`1b8bfce8`, `fTwoCpt/`), BSD-3-Clause, Copyright
   (c) 2017 Charles Margossian.
-- Stan Case Study *Splines In Stan* (2017-10-24), BSD-3-Clause code grant,
-  Copyright (c) 2017 Milad Kharratzadeh.
+- `milkha/Splines_in_Stan` (`912ba642`, `b_spline.stan`, published in
+  `stan-dev/stan-dev.github.io` `14cdc223`), BSD-3-Clause code grant in
+  `splines_in_stan.Rmd`, Copyright (c) 2017 Milad Kharratzadeh.
 - `khakieconomics/stanecon_short_course` (`80263f84`, `models/joint_iv_2.stan`),
   CC0-1.0 Universal (Public Domain).
 - `mbjoseph/scr-stan` (`ed0654c2`, `ch07/exponential-encounter-fn.stan`), MIT,

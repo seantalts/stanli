@@ -2,10 +2,11 @@ Code Copyright (c) 2017, Milad Kharratzadeh
 All rights reserved.
 
 Source license grant:
-  https://mc-stan.org/learn-stan/case-studies/splines_in_stan.html
+  https://github.com/milkha/Splines_in_Stan/blob/912ba64276360893195c442dacc1c61dd682b033/splines_in_stan.Rmd
+  (published at https://github.com/stan-dev/stan-dev.github.io/blob/14cdc22300243d0c0adb9b749014be276b4d3a79/learn-stan/case-studies/splines_in_stan.html)
   ("The code and text are copyrighted by Milad Kharratzadeh and licensed under
     BSD (3-clause) and the text is licensed under CC-BY NC 4.0.")
-Only Stan code is used; no CC-BY-NC prose text is copied.
+Only Stan code (b_spline.stan) is used; no CC-BY-NC prose text is copied.
 
 BSD 3-Clause License
 
