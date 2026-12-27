@@ -2986,19 +2986,7 @@ struct Verifier {
   // on every control-flow path before any read (including implicit compensation
   // cell reads) or accumulating write, and that every parameter cell is
   // initialized before function exit.
-  bool verify_adj_definite_init(FuncId fn_id, const Function& f) {
-    const uint32_t nc = f.n_adj_cells;
-    const std::vector<int64_t>& cell_len = cur_cell_len;
-    std::vector<uint8_t> init(nc, 0);
-    for (uint32_t c = 0; c < nc; ++c) {
-      if (f.adj_cell_offset[c] + cell_len[c] <= f.n_adj_entry) init[c] = 1;
-    }
-
-    auto cell_of = [&](ValueId v) -> uint32_t {
-      if (!has_adj_cell(f, v)) return kNone;
-      return f.val_to_adj_cell[v.v];
-    };
-
+  struct AdjDefInitCtx {
     struct RangeInit {
       ValueId lo{};
       ValueId hi{};
@@ -3006,34 +2994,110 @@ struct Verifier {
       bool valid = false;
       bool lse_popped = false;
     };
-    std::vector<RangeInit> range_init_root(nc);
-    std::vector<OpId> def_op(m.types.size());
-    {
-      auto index_defs = [&](auto&& self, RegionId r) -> void {
-        for (OpId oi : m.regions[r.v].ops) {
-          const Op op = m.op(oi);
-          for (int k = 0; k < op.n_out; ++k) {
-            const ValueId ov = m.out(op, k);
-            if (ov.v < def_op.size()) def_op[ov.v] = oi;
-          }
-          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
-        }
-      };
-      index_defs(index_defs, f.body);
+    struct SavedCell {
+      uint32_t c;
+      uint8_t init;
+      RangeInit range;
+    };
+
+    Verifier& v;
+    FuncId fn_id;
+    const Function& f;
+    uint32_t nc;
+    const std::vector<int64_t>& cell_len;
+    std::vector<uint8_t> init;
+    std::vector<RangeInit> rinit;
+    std::vector<OpId> def_op;
+    std::vector<uint32_t> cells_by_lo;
+    std::vector<uint32_t> cells_by_hi;
+    // Undo trails avoid O(nc) copies and merges on every If/For/While region.
+    std::vector<std::pair<uint32_t, uint8_t>> init_trail;
+    std::vector<std::pair<uint32_t, RangeInit>> range_trail;
+    std::vector<uint32_t> seen_gen;
+    std::vector<uint32_t> t_pos;
+    uint32_t cur_gen = 0;
+
+    AdjDefInitCtx(Verifier& ver, FuncId fid, const Function& fn)
+        : v(ver),
+          fn_id(fid),
+          f(fn),
+          nc(fn.n_adj_cells),
+          cell_len(ver.cur_cell_len),
+          init(nc, 0),
+          rinit(nc),
+          def_op(ver.m.types.size()),
+          cells_by_lo(nc),
+          cells_by_hi(nc),
+          seen_gen(nc, 0),
+          t_pos(nc, UINT32_MAX) {
+      for (uint32_t c = 0; c < nc; ++c) {
+        if (f.adj_cell_offset[c] + cell_len[c] <= f.n_adj_entry) init[c] = 1;
+        cells_by_lo[c] = c;
+        cells_by_hi[c] = c;
+      }
+      index_defs(f.body);
+      // Sorted cell indices for O(log nc + |hits|) prefix and range AdjZero
+      // updates instead of scanning all nc cells per op.
+      std::sort(cells_by_lo.begin(), cells_by_lo.end(),
+                [&](uint32_t a, uint32_t b) {
+                  return f.adj_cell_offset[a] < f.adj_cell_offset[b];
+                });
+      std::sort(cells_by_hi.begin(), cells_by_hi.end(),
+                [&](uint32_t a, uint32_t b) {
+                  return f.adj_cell_offset[a] + cell_len[a] <
+                         f.adj_cell_offset[b] + cell_len[b];
+                });
     }
-    auto is_matching_ranged_lse = [&](const Op& op, uint32_t c,
-                                      const RangeInit& ri) -> bool {
+
+    void index_defs(RegionId r) {
+      for (OpId oi : v.m.regions[r.v].ops) {
+        const Op op = v.m.op(oi);
+        for (int k = 0; k < op.n_out; ++k) {
+          const ValueId ov = v.m.out(op, k);
+          if (ov.v < def_op.size()) def_op[ov.v] = oi;
+        }
+        for (int k = 0; k < op.n_regions; ++k) index_defs(op.region_id(k));
+      }
+    }
+
+    uint32_t cell_of(ValueId val) const {
+      if (!v.has_adj_cell(f, val)) return kNone;
+      return f.val_to_adj_cell[val.v];
+    }
+
+    static bool range_eq(const RangeInit& a, const RangeInit& b) {
+      return a.valid == b.valid && a.lse_popped == b.lse_popped &&
+             a.lo.v == b.lo.v && a.hi.v == b.hi.v && a.lse_vec.v == b.lse_vec.v;
+    }
+
+    bool is_matching_ranged_lse(const Op& op, uint32_t c,
+                                const RangeInit& ri) const {
       if (!ri.valid || op.kind != OpKind::CallKernel ||
           (op.sub != static_cast<uint16_t>(KernelCall::BackwardPop) &&
            op.sub != static_cast<uint16_t>(KernelCall::BackwardRead)) ||
           (op.flags & kCompensated) != 0 || op.law != 3 || op.n_in < 6 ||
-          !seq_lse::is_lse_site(m, op.aux)) {
+          !seq_lse::is_lse_site(v.m, op.aux)) {
         return false;
       }
-      return cell_of(m.in(op, 0)) == c && cell_of(m.in(op, 1)) != c &&
-             cell_of(m.in(op, 2)) != c && m.in(op, 4).v == ri.lo.v &&
-             m.in(op, 5).v == ri.hi.v;
-    };
+      return cell_of(v.m.in(op, 0)) == c && cell_of(v.m.in(op, 1)) != c &&
+             cell_of(v.m.in(op, 2)) != c && v.m.in(op, 4).v == ri.lo.v &&
+             v.m.in(op, 5).v == ri.hi.v;
+    }
+
+    bool find_fwd_lse(RegionId cr, ValueId lse_vec, ValueId k_out) const {
+      for (OpId oi : v.m.regions[cr.v].ops) {
+        const Op q = v.m.op(oi);
+        if (seq_lse::is_ranged_lse_call(v.m, def_op, q, lse_vec, k_out,
+                                        /*allow_bwd=*/false)) {
+          return true;
+        }
+        for (int k = 0; k < q.n_regions; ++k) {
+          if (find_fwd_lse(q.region_id(k), lse_vec, k_out)) return true;
+        }
+      }
+      return false;
+    }
+
     // Dynamic InsertPull on a RangeInit cell is only allowed when it matches
     // the proven sequential-Insert + While -> OP_LOG_SUM_EXP(1, k_out) pattern:
     // - ri.lo and ri.hi are outputs of a TapePopF64/TapeReadF64 op (matching
@@ -3043,8 +3107,8 @@ struct Verifier {
     //   k_next - 1, feeding a Forward/ForwardSaveScratch OP_LOG_SUM_EXP(1,
     //   k_out);
     // - InsertPull reads src = one of those Inserts at its matching index.
-    auto is_proven_dynamic_range_pull = [&](const Op& op, uint32_t c,
-                                            const RangeInit& ri) -> bool {
+    bool is_proven_dynamic_range_pull(const Op& op, uint32_t c,
+                                      const RangeInit& ri) const {
       if (!ri.valid || !ri.lse_popped || !ri.lse_vec.valid() ||
           ri.lse_vec.v >= def_op.size() || !def_op[ri.lse_vec.v].valid())
         return false;
@@ -3052,150 +3116,102 @@ struct Verifier {
           ri.hi.v >= def_op.size() || !def_op[ri.lo.v].valid() ||
           !def_op[ri.hi.v].valid())
         return false;
-      const Op lo_op = m.op(def_op[ri.lo.v]);
-      const Op hi_op = m.op(def_op[ri.hi.v]);
+      const Op lo_op = v.m.op(def_op[ri.lo.v]);
+      const Op hi_op = v.m.op(def_op[ri.hi.v]);
       if ((lo_op.kind != OpKind::TapePopF64 &&
            lo_op.kind != OpKind::TapeReadF64) ||
           (hi_op.kind != OpKind::TapePopF64 &&
            hi_op.kind != OpKind::TapeReadF64) ||
           def_op[ri.lo.v].v != def_op[ri.hi.v].v)
         return false;
-      const Op wop = m.op(def_op[ri.lse_vec.v]);
+      const Op wop = v.m.op(def_op[ri.lse_vec.v]);
       if (wop.kind != OpKind::While || wop.n_in != 3 || wop.n_out != 3 ||
-          wop.n_regions != 2 || m.out(wop, 1).v != ri.lse_vec.v)
+          wop.n_regions != 2 || v.m.out(wop, 1).v != ri.lse_vec.v)
         return false;
       double k_init_v = 0.0;
-      if (!seq_lse::const_exact(m, def_op, m.in(wop, 0), &k_init_v) ||
+      if (!seq_lse::const_exact(v.m, def_op, v.m.in(wop, 0), &k_init_v) ||
           k_init_v < 2.0 || k_init_v > 16.0 || k_init_v != std::floor(k_init_v))
         return false;
       const int64_t k_init = static_cast<int64_t>(k_init_v);
-      const ValueId k_out = m.out(wop, 0);
+      const ValueId k_out = v.m.out(wop, 0);
       // Verify ri.lse_vec feeds a Forward/ForwardSaveScratch OP_LOG_SUM_EXP
       // with bounds (1.0, k_out).
-      bool saw_fwd_lse = false;
-      auto find_fwd_lse = [&](auto&& self, RegionId cr) -> void {
-        if (saw_fwd_lse) return;
-        for (OpId oi : m.regions[cr.v].ops) {
-          const Op q = m.op(oi);
-          if (seq_lse::is_ranged_lse_call(m, def_op, q, ri.lse_vec, k_out,
-                                          /*allow_bwd=*/false)) {
-            saw_fwd_lse = true;
-            return;
-          }
-          for (int k = 0; k < q.n_regions; ++k) self(self, q.region_id(k));
-        }
-      };
-      find_fwd_lse(find_fwd_lse, f.body);
-      if (!saw_fwd_lse) return false;
+      if (!find_fwd_lse(f.body, ri.lse_vec, k_out)) return false;
       // Walk the pre-loop Insert chain backwards from wop.in(1).
-      const ValueId src = m.in(op, 1);
-      const ValueId idx = m.in(op, 2);
-      ValueId cur = m.in(wop, 1);
+      const ValueId src = v.m.in(op, 1);
+      const ValueId idx = v.m.in(op, 2);
+      ValueId cur = v.m.in(wop, 1);
       for (int64_t t = k_init - 1; t >= 0; --t) {
         if (!cur.valid() || cur.v >= def_op.size() || !def_op[cur.v].valid())
           return false;
-        const Op ins = m.op(def_op[cur.v]);
+        const Op ins = v.m.op(def_op[cur.v]);
         if (!seq_lse::is_plain_insert(ins) || ins.n_out != 1 ||
             cell_of(cur) != c)
           return false;
         double ins_idx = 0.0;
-        if (!seq_lse::const_exact(m, def_op, m.in(ins, 1), &ins_idx) ||
+        if (!seq_lse::const_exact(v.m, def_op, v.m.in(ins, 1), &ins_idx) ||
             ins_idx != static_cast<double>(t))
           return false;
         if (cur.v == src.v) {
-          return seq_lse::is_const_eq(m, def_op, idx, ins_idx);
+          return seq_lse::is_const_eq(v.m, def_op, idx, ins_idx);
         }
-        cur = m.in(ins, 0);
+        cur = v.m.in(ins, 0);
       }
       // Otherwise src must be the While body's conditional Insert at k_next-1.
       ValueId ins_v{};
-      if (!seq_lse::match_while_body_insert(m, def_op, wop.region_id(1),
+      if (!seq_lse::match_while_body_insert(v.m, def_op, wop.region_id(1),
                                             /*strict=*/false, &ins_v) ||
           src.v != ins_v.v)
         return false;
       // Match pull index: ISub(IAdd(k_prev, 1), 1) where k_prev is a While
       // backward-loop counter arg or non-const scalar derived from the pop.
-      const ValueId sidx = seq_lse::strip_check(m, def_op, idx);
+      const ValueId sidx = seq_lse::strip_check(v.m, def_op, idx);
       if (!sidx.valid() || sidx.v >= def_op.size() || !def_op[sidx.v].valid())
         return false;
-      const Op sd = m.op(def_op[sidx.v]);
+      const Op sd = v.m.op(def_op[sidx.v]);
       if (sd.kind != OpKind::Binary ||
           static_cast<BinaryOp>(sd.sub) != BinaryOp::ISub || sd.n_in != 2 ||
-          !seq_lse::is_const_eq(m, def_op, m.in(sd, 1), 1.0))
+          !seq_lse::is_const_eq(v.m, def_op, v.m.in(sd, 1), 1.0))
         return false;
-      const ValueId inner = seq_lse::strip_check(m, def_op, m.in(sd, 0));
+      const ValueId inner = seq_lse::strip_check(v.m, def_op, v.m.in(sd, 0));
       if (!inner.valid() || inner.v >= def_op.size() ||
           !def_op[inner.v].valid())
         return false;
-      const Op id_op = m.op(def_op[inner.v]);
+      const Op id_op = v.m.op(def_op[inner.v]);
       return id_op.kind == OpKind::Binary &&
              static_cast<BinaryOp>(id_op.sub) == BinaryOp::IAdd &&
              id_op.n_in == 2 &&
-             seq_lse::is_const_eq(m, def_op, m.in(id_op, 1), 1.0);
-    };
-
-    auto range_eq = [](const RangeInit& a, const RangeInit& b) -> bool {
-      return a.valid == b.valid && a.lse_popped == b.lse_popped &&
-             a.lo.v == b.lo.v && a.hi.v == b.hi.v && a.lse_vec.v == b.lse_vec.v;
-    };
-    struct SavedCell {
-      uint32_t c;
-      uint8_t init;
-      RangeInit range;
-    };
-    // Sorted cell indices for O(log nc + |hits|) prefix and range AdjZero
-    // updates instead of scanning all nc cells per op.
-    std::vector<uint32_t> cells_by_lo(nc);
-    std::vector<uint32_t> cells_by_hi(nc);
-    for (uint32_t c = 0; c < nc; ++c) {
-      cells_by_lo[c] = c;
-      cells_by_hi[c] = c;
+             seq_lse::is_const_eq(v.m, def_op, v.m.in(id_op, 1), 1.0);
     }
-    std::sort(cells_by_lo.begin(), cells_by_lo.end(),
-              [&](uint32_t a, uint32_t b) {
-                return f.adj_cell_offset[a] < f.adj_cell_offset[b];
-              });
-    std::sort(cells_by_hi.begin(), cells_by_hi.end(),
-              [&](uint32_t a, uint32_t b) {
-                return f.adj_cell_offset[a] + cell_len[a] <
-                       f.adj_cell_offset[b] + cell_len[b];
-              });
 
-    // Undo trails avoid O(nc) copies and merges on every If/For/While region.
-    std::vector<uint8_t>& cur = init;
-    std::vector<RangeInit>& rinit = range_init_root;
-    std::vector<std::pair<uint32_t, uint8_t>> init_trail;
-    std::vector<std::pair<uint32_t, RangeInit>> range_trail;
-    std::vector<uint32_t> seen_gen(nc, 0);
-    std::vector<uint32_t> t_pos(nc, UINT32_MAX);
-    uint32_t cur_gen = 0;
-
-    auto set_init = [&](uint32_t c, uint8_t val) {
-      if (cur[c] != val) {
-        init_trail.push_back({c, cur[c]});
-        cur[c] = val;
+    void set_init(uint32_t c, uint8_t val) {
+      if (init[c] != val) {
+        init_trail.push_back({c, init[c]});
+        init[c] = val;
       }
-    };
-    auto set_range = [&](uint32_t c, const RangeInit& val) {
+    }
+
+    void set_range(uint32_t c, const RangeInit& val) {
       if (!range_eq(rinit[c], val)) {
         range_trail.push_back({c, rinit[c]});
         rinit[c] = val;
       }
-    };
-    auto rollback = [&](size_t im, size_t rm) {
+    }
+
+    void rollback(size_t im, size_t rm) {
       while (init_trail.size() > im) {
         const auto [c, old_v] = init_trail.back();
         init_trail.pop_back();
-        cur[c] = old_v;
+        init[c] = old_v;
       }
       while (range_trail.size() > rm) {
         const auto [c, old_r] = range_trail.back();
         range_trail.pop_back();
         rinit[c] = old_r;
       }
-    };
-    auto snapshot_and_rollback = [&](size_t im,
-                                     size_t rm) -> std::vector<SavedCell> {
+    }
+
+    std::vector<SavedCell> snapshot_and_rollback(size_t im, size_t rm) {
       std::vector<SavedCell> saved;
       if (init_trail.size() == im && range_trail.size() == rm) return saved;
       if (++cur_gen == 0) {
@@ -3207,21 +3223,22 @@ struct Verifier {
         const uint32_t c = init_trail[i].first;
         if (seen_gen[c] != cur_gen) {
           seen_gen[c] = cur_gen;
-          saved.push_back({c, cur[c], rinit[c]});
+          saved.push_back({c, init[c], rinit[c]});
         }
       }
       for (size_t i = rm; i < range_trail.size(); ++i) {
         const uint32_t c = range_trail[i].first;
         if (seen_gen[c] != cur_gen) {
           seen_gen[c] = cur_gen;
-          saved.push_back({c, cur[c], rinit[c]});
+          saved.push_back({c, init[c], rinit[c]});
         }
       }
       rollback(im, rm);
       return saved;
-    };
-    auto merge_cell = [&](uint32_t c, uint8_t t_i, const RangeInit& t_r,
-                          uint8_t e_i, const RangeInit& e_r) {
+    }
+
+    void merge_cell(uint32_t c, uint8_t t_i, const RangeInit& t_r, uint8_t e_i,
+                    const RangeInit& e_r) {
       const uint8_t joined = t_i & e_i;
       set_init(c, joined);
       if (joined) {
@@ -3239,8 +3256,9 @@ struct Verifier {
       } else {
         set_range(c, {});
       }
-    };
-    auto mark_range_init = [&](int64_t lo, int64_t hi) {
+    }
+
+    void mark_range_init(int64_t lo, int64_t hi) {
       auto it = std::lower_bound(cells_by_lo.begin(), cells_by_lo.end(), lo,
                                  [&](uint32_t c, int64_t target) {
                                    return f.adj_cell_offset[c] < target;
@@ -3252,56 +3270,168 @@ struct Verifier {
           set_range(c, {});
         }
       }
-    };
+    }
 
-    auto check_region = [&](auto&& self, RegionId r, bool& reachable) -> bool {
-      for (OpId oi : m.regions[r.v].ops) {
+    bool check_if_op(const Op& op, bool& reachable) {
+      const size_t im = init_trail.size();
+      const size_t rm = range_trail.size();
+      bool t_reach = true, e_reach = true;
+      if (!check_region(op.region_id(0), t_reach)) return false;
+      std::vector<SavedCell> t_saved = snapshot_and_rollback(im, rm);
+      if (!check_region(op.region_id(1), e_reach)) return false;
+      std::vector<SavedCell> e_saved = snapshot_and_rollback(im, rm);
+      if (t_reach && e_reach) {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(t_saved.size()); ++i)
+          t_pos[t_saved[i].c] = i;
+        for (const SavedCell& e : e_saved) {
+          const uint32_t ti = t_pos[e.c];
+          if (ti != UINT32_MAX) {
+            merge_cell(e.c, t_saved[ti].init, t_saved[ti].range, e.init,
+                       e.range);
+            t_pos[e.c] = UINT32_MAX;
+          } else {
+            merge_cell(e.c, init[e.c], rinit[e.c], e.init, e.range);
+          }
+        }
+        for (const SavedCell& t : t_saved) {
+          if (t_pos[t.c] != UINT32_MAX) {
+            merge_cell(t.c, t.init, t.range, init[t.c], rinit[t.c]);
+            t_pos[t.c] = UINT32_MAX;
+          }
+        }
+      } else if (t_reach) {
+        for (const SavedCell& t : t_saved) {
+          set_init(t.c, t.init);
+          set_range(t.c, t.range);
+        }
+      } else if (e_reach) {
+        for (const SavedCell& e : e_saved) {
+          set_init(e.c, e.init);
+          set_range(e.c, e.range);
+        }
+      } else {
+        reachable = false;
+      }
+      return true;
+    }
+
+    bool check_reads(RegionId r, OpId oi, const Op& op,
+                     const AdjOpEffects& eff) {
+      // Check all adjoint reads first (including implicit compensation-cell
+      // reads for kCompensated ops).
+      for (uint32_t c : eff.reads) {
+        if (init[c]) continue;
+        bool allowed = false;
+        if (op.kind == OpKind::AdjAccum &&
+            static_cast<AdjMode>(op.sub) == AdjMode::InsertPull &&
+            op.n_in == 3 && (op.flags & kCompensated) == 0 &&
+            cell_of(v.m.in(op, 1)) == c && cell_of(v.m.in(op, 0)) != c &&
+            rinit[c].valid && rinit[c].lse_popped) {
+          const ValueId dst_v = v.m.in(op, 0);
+          const ValueId idx_v_id = v.m.in(op, 2);
+          const bool is_run = (op.law & kInsertRun) != 0;
+          const int64_t len =
+              (dst_v.v < v.m.types.size()) ? v.m.types[dst_v.v].size() : 0;
+          if (idx_v_id.v < v.m.types.size() &&
+              v.m.types[idx_v_id.v].size() == 1 && len >= 1 &&
+              (is_run || len == 1)) {
+            double lo_v = 0.0, hi_v = 0.0, idx_v = 0.0;
+            if (seq_lse::const_exact(v.m, def_op, rinit[c].lo, &lo_v) &&
+                seq_lse::const_exact(v.m, def_op, rinit[c].hi, &hi_v) &&
+                seq_lse::const_exact(v.m, def_op, idx_v_id, &idx_v)) {
+              allowed = std::isfinite(lo_v) && std::isfinite(hi_v) &&
+                        std::isfinite(idx_v) && lo_v <= hi_v &&
+                        idx_v >= lo_v - 1.0 &&
+                        idx_v + static_cast<double>(len) <= hi_v;
+            } else if (!is_run) {
+              allowed = is_proven_dynamic_range_pull(op, c, rinit[c]);
+            }
+          }
+        }
+        if (allowed) continue;
+        if ((op.flags & kCompensated) != 0) {
+          for (const AdjOpEffects::Write& w : eff.writes) {
+            if (w.cell < f.comp_cell.size() && f.comp_cell[w.cell] == c) {
+              return v.fail(
+                  "kCompensated op reads uninitialized compensation cell " +
+                      std::to_string(c),
+                  fn_id, r, oi);
+            }
+          }
+        }
+        return v.fail(
+            "op reads uninitialized adjoint cell " + std::to_string(c), fn_id,
+            r, oi);
+      }
+      return true;
+    }
+
+    void apply_adj_zero(const Op& op, const AdjOpEffects& eff) {
+      if (eff.prefix_zero_len >= 0) {
+        for (uint32_t c : cells_by_hi) {
+          if (f.adj_cell_offset[c] + cell_len[c] > eff.prefix_zero_len) break;
+          set_init(c, 1);
+          set_range(c, {});
+        }
+      } else if ((op.law & kAdjZeroRange) != 0) {
+        // Partial range zero does not establish whole-cell initialization;
+        // track the exact bound pair so only matching ranged LSE backward
+        // pops (and subsequent InsertPull reads) may touch this cell.
+        for (const AdjOpEffects::Write& w : eff.writes) {
+          if (!init[w.cell])
+            set_range(w.cell,
+                      {v.m.in(op, 1), v.m.in(op, 2), ValueId{}, true, false});
+        }
+      } else if (eff.unconditional_overwrite && eff.can_overwrite) {
+        for (const AdjOpEffects::Write& w : eff.writes) {
+          const int64_t lo = f.adj_cell_offset[w.cell];
+          mark_range_init(lo, lo + cell_len[w.cell]);
+        }
+      }
+    }
+
+    bool check_writes(RegionId r, OpId oi, const Op& op,
+                      const AdjOpEffects& eff) {
+      if (eff.writes.empty()) return true;
+      const bool ow =
+          eff.unconditional_overwrite || (op.flags & kAdjOverwrite) != 0;
+      if (ow) {
+        if (!eff.can_overwrite) {
+          return v.fail("kAdjOverwrite/Assign does not cover full adjoint cell",
+                        fn_id, r, oi);
+        }
+        for (const AdjOpEffects::Write& w : eff.writes) {
+          const int64_t lo = f.adj_cell_offset[w.cell];
+          mark_range_init(lo, lo + cell_len[w.cell]);
+        }
+        return true;
+      }
+      for (const AdjOpEffects::Write& w : eff.writes) {
+        if (init[w.cell]) continue;
+        if (is_matching_ranged_lse(op, w.cell, rinit[w.cell])) {
+          RangeInit next = rinit[w.cell];
+          next.lse_popped = true;
+          next.lse_vec = v.m.in(op, 0);
+          set_range(w.cell, next);
+          continue;
+        }
+        return v.fail("op accumulates into uninitialized adjoint cell " +
+                          std::to_string(w.cell),
+                      fn_id, r, oi);
+      }
+      return true;
+    }
+
+    bool check_region(RegionId r, bool& reachable) {
+      for (OpId oi : v.m.regions[r.v].ops) {
         if (!reachable) break;
-        const Op op = m.op(oi);
+        const Op op = v.m.op(oi);
         if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) {
           reachable = false;
           break;
         }
         if (op.kind == OpKind::If) {
-          const size_t im = init_trail.size();
-          const size_t rm = range_trail.size();
-          bool t_reach = true, e_reach = true;
-          if (!self(self, op.region_id(0), t_reach)) return false;
-          std::vector<SavedCell> t_saved = snapshot_and_rollback(im, rm);
-          if (!self(self, op.region_id(1), e_reach)) return false;
-          std::vector<SavedCell> e_saved = snapshot_and_rollback(im, rm);
-          if (t_reach && e_reach) {
-            for (uint32_t i = 0; i < static_cast<uint32_t>(t_saved.size()); ++i)
-              t_pos[t_saved[i].c] = i;
-            for (const SavedCell& e : e_saved) {
-              const uint32_t ti = t_pos[e.c];
-              if (ti != UINT32_MAX) {
-                merge_cell(e.c, t_saved[ti].init, t_saved[ti].range, e.init,
-                           e.range);
-                t_pos[e.c] = UINT32_MAX;
-              } else {
-                merge_cell(e.c, cur[e.c], rinit[e.c], e.init, e.range);
-              }
-            }
-            for (const SavedCell& t : t_saved) {
-              if (t_pos[t.c] != UINT32_MAX) {
-                merge_cell(t.c, t.init, t.range, cur[t.c], rinit[t.c]);
-                t_pos[t.c] = UINT32_MAX;
-              }
-            }
-          } else if (t_reach) {
-            for (const SavedCell& t : t_saved) {
-              set_init(t.c, t.init);
-              set_range(t.c, t.range);
-            }
-          } else if (e_reach) {
-            for (const SavedCell& e : e_saved) {
-              set_init(e.c, e.init);
-              set_range(e.c, e.range);
-            }
-          } else {
-            reachable = false;
-          }
+          if (!check_if_op(op, reachable)) return false;
           continue;
         }
         if (op.kind == OpKind::For || op.kind == OpKind::While) {
@@ -3309,135 +3439,42 @@ struct Verifier {
             const size_t im = init_trail.size();
             const size_t rm = range_trail.size();
             bool loop_reach = true;
-            if (!self(self, op.region_id(k), loop_reach)) return false;
+            if (!check_region(op.region_id(k), loop_reach)) return false;
             rollback(im, rm);
           }
           continue;
         }
-
-        const AdjOpEffects eff = decode_adj_op_effects(m, f, cell_len, op);
-
-        // Check all adjoint reads first (including implicit compensation-cell
-        // reads for kCompensated ops).
-        for (uint32_t c : eff.reads) {
-          if (!cur[c]) {
-            bool allowed = false;
-            if (op.kind == OpKind::AdjAccum &&
-                static_cast<AdjMode>(op.sub) == AdjMode::InsertPull &&
-                op.n_in == 3 && (op.flags & kCompensated) == 0 &&
-                cell_of(m.in(op, 1)) == c && cell_of(m.in(op, 0)) != c &&
-                rinit[c].valid && rinit[c].lse_popped) {
-              const ValueId dst_v = m.in(op, 0);
-              const ValueId idx_v_id = m.in(op, 2);
-              const bool is_run = (op.law & kInsertRun) != 0;
-              const int64_t len =
-                  (dst_v.v < m.types.size()) ? m.types[dst_v.v].size() : 0;
-              if (idx_v_id.v < m.types.size() &&
-                  m.types[idx_v_id.v].size() == 1 && len >= 1 &&
-                  (is_run || len == 1)) {
-                double lo_v = 0.0, hi_v = 0.0, idx_v = 0.0;
-                if (seq_lse::const_exact(m, def_op, rinit[c].lo, &lo_v) &&
-                    seq_lse::const_exact(m, def_op, rinit[c].hi, &hi_v) &&
-                    seq_lse::const_exact(m, def_op, idx_v_id, &idx_v)) {
-                  allowed = std::isfinite(lo_v) && std::isfinite(hi_v) &&
-                            std::isfinite(idx_v) && lo_v <= hi_v &&
-                            idx_v >= lo_v - 1.0 &&
-                            idx_v + static_cast<double>(len) <= hi_v;
-                } else if (!is_run) {
-                  allowed = is_proven_dynamic_range_pull(op, c, rinit[c]);
-                }
-              }
-            }
-            if (allowed) continue;
-            if ((op.flags & kCompensated) != 0) {
-              for (const AdjOpEffects::Write& w : eff.writes) {
-                if (w.cell < f.comp_cell.size() && f.comp_cell[w.cell] == c) {
-                  return fail(
-                      "kCompensated op reads uninitialized compensation cell " +
-                          std::to_string(c),
-                      fn_id, r, oi);
-                }
-              }
-            }
-            return fail(
-                "op reads uninitialized adjoint cell " + std::to_string(c),
-                fn_id, r, oi);
-          }
-        }
-
+        const AdjOpEffects eff = decode_adj_op_effects(v.m, f, cell_len, op);
+        if (!check_reads(r, oi, op, eff)) return false;
         if (op.kind == OpKind::AdjZero) {
-          if (eff.prefix_zero_len >= 0) {
-            for (uint32_t c : cells_by_hi) {
-              if (f.adj_cell_offset[c] + cell_len[c] > eff.prefix_zero_len)
-                break;
-              set_init(c, 1);
-              set_range(c, {});
-            }
-          } else if ((op.law & kAdjZeroRange) != 0) {
-            // Partial range zero does not establish whole-cell initialization;
-            // track the exact bound pair so only matching ranged LSE backward
-            // pops (and subsequent InsertPull reads) may touch this cell.
-            for (const AdjOpEffects::Write& w : eff.writes) {
-              if (!cur[w.cell])
-                set_range(w.cell,
-                          {m.in(op, 1), m.in(op, 2), ValueId{}, true, false});
-            }
-          } else if (eff.unconditional_overwrite && eff.can_overwrite) {
-            for (const AdjOpEffects::Write& w : eff.writes) {
-              const int64_t lo = f.adj_cell_offset[w.cell];
-              mark_range_init(lo, lo + cell_len[w.cell]);
-            }
-          }
+          apply_adj_zero(op, eff);
           continue;
         }
+        if (!check_writes(r, oi, op, eff)) return false;
+      }
+      return true;
+    }
 
-        if (!eff.writes.empty()) {
-          const bool ow =
-              eff.unconditional_overwrite || (op.flags & kAdjOverwrite) != 0;
-          if (ow) {
-            if (!eff.can_overwrite) {
-              return fail(
-                  "kAdjOverwrite/Assign does not cover full adjoint cell",
-                  fn_id, r, oi);
-            }
-            for (const AdjOpEffects::Write& w : eff.writes) {
-              const int64_t lo = f.adj_cell_offset[w.cell];
-              mark_range_init(lo, lo + cell_len[w.cell]);
-            }
-          } else {
-            for (const AdjOpEffects::Write& w : eff.writes) {
-              if (!cur[w.cell]) {
-                if (is_matching_ranged_lse(op, w.cell, rinit[w.cell])) {
-                  RangeInit next = rinit[w.cell];
-                  next.lse_popped = true;
-                  next.lse_vec = m.in(op, 0);
-                  set_range(w.cell, next);
-                  continue;
-                }
-                return fail("op accumulates into uninitialized adjoint cell " +
-                                std::to_string(w.cell),
-                            fn_id, r, oi);
-              }
-            }
+    bool run() {
+      bool reachable = true;
+      if (!check_region(f.body, reachable)) return false;
+      if (reachable) {
+        for (ValueId p : f.params) {
+          const uint32_t c = cell_of(p);
+          if (c != kNone && !init[c]) {
+            return v.fail("parameter adjoint cell " + std::to_string(c) +
+                              " may be uninitialized at function exit",
+                          fn_id, f.body);
           }
         }
       }
       return true;
-    };
-
-    bool reachable = true;
-    if (!check_region(check_region, f.body, reachable)) return false;
-    if (reachable) {
-      for (ValueId p : f.params) {
-        const uint32_t c = cell_of(p);
-        if (c != kNone && !init[c]) {
-          return fail("parameter adjoint cell " + std::to_string(c) +
-                          " may be uninitialized at function exit",
-                      fn_id, f.body);
-        }
-      }
     }
-    return true;
+  };
+
+  bool verify_adj_definite_init(FuncId fn_id, const Function& f) {
+    AdjDefInitCtx ctx(*this, fn_id, f);
+    return ctx.run();
   }
 
   // Verifies Part 2C contract: any value defined by an op stamped with

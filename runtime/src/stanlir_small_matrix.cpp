@@ -94,19 +94,24 @@ bool static_f64(const Module& m, ValueId v) {
 
 bool small(int64_t d) { return d >= 1 && d <= kSmallMatrixMaxDim; }
 
-bool is_small_matrix_opcode(uint16_t opcode) {
+std::optional<Shape> shape_for_opcode(uint16_t opcode) {
   switch (opcode) {
     case OP_GEMM:
     case OP_MATVEC:
+      return Shape::Product;
     case OP_CHOLESKY:
+      return Shape::Cholesky;
     case OP_MDIVIDE_LEFT_TRI_LOW:
+      return Shape::TriLow;
     case OP_QUAD_FORM:
     case OP_QUAD_FORM_SYM:
+      return Shape::QuadForm;
     case OP_DIAG_MULTIPLY:
+      return Shape::Diag;
     case OP_DOT:
-      return true;
+      return Shape::Dot;
     default:
-      return false;
+      return std::nullopt;
   }
 }
 
@@ -116,9 +121,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       op.n_regions != 0 || (op.flags & (kEffect | kKeepUnread | kCompensated)))
     return std::nullopt;
   const KernelSite& s = m.site(op.site_id());
-  if (!is_small_matrix_opcode(s.opcode) || s.stateful ||
-      s.make_state != nullptr)
-    return std::nullopt;
+  if (s.stateful || s.make_state != nullptr) return std::nullopt;
   const ValueId y = m.out(op, 0);
   if (!static_f64(m, y)) return std::nullopt;
   // Only parameter-dependent calls: a call on data runs at preparation.
@@ -147,10 +150,12 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
     }
     return true;
   };
+  const std::optional<Shape> sh = shape_for_opcode(s.opcode);
+  if (!sh) return std::nullopt;
   Call c;
-  switch (s.opcode) {
-    case OP_GEMM:
-    case OP_MATVEC: {
+  c.shape = *sh;
+  switch (*sh) {
+    case Shape::Product: {
       const bool gemm = s.opcode == OP_GEMM;
       if (op.n_in != 2 || id.size() != (gemm ? 3u : 2u) || s.variant != 0)
         return std::nullopt;
@@ -163,7 +168,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.inner * c.cols;
       return c;
     }
-    case OP_CHOLESKY: {
+    case Shape::Cholesky: {
       if (op.n_in != 1 || id.size() != 1) return std::nullopt;
       c.shape = Shape::Cholesky;
       c.rows = id[0];
@@ -172,7 +177,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.rows * (c.rows + 3) / 3;
       return c;
     }
-    case OP_MDIVIDE_LEFT_TRI_LOW: {
+    case Shape::TriLow: {
       // Bit 0: a var result, which Stan Math's reverse-mode overload
       // solves as a dynamic matrix, so a vector takes the matrix kernel.
       if (op.n_in != 2 || id.size() != 2 || !(s.variant & 1u))
@@ -186,8 +191,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * (c.rows + 1) / 2 * c.cols + c.rows;
       return c;
     }
-    case OP_QUAD_FORM:
-    case OP_QUAD_FORM_SYM: {
+    case Shape::QuadForm: {
       if (op.n_in != 2 || id.size() != 2) return std::nullopt;
       c.shape = Shape::QuadForm;
       c.symmetric = s.opcode == OP_QUAD_FORM_SYM;
@@ -202,7 +206,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.rows * c.cols + c.rows * c.cols * c.cols;
       return c;
     }
-    case OP_DIAG_MULTIPLY: {
+    case Shape::Diag: {
       // Variant 2: the diag_pre_multiply(v, M) of quad_form_diag; 3: its
       // diag_post_multiply(M, v). A model's own diag_pre_multiply or
       // diag_post_multiply (0 or 1) keeps its kernel: Stan Math sums each
@@ -222,7 +226,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.cols;
       return c;
     }
-    case OP_DOT: {
+    case Shape::Dot: {
       if (!id.empty() || (s.variant != 0 && s.variant != 1) || len(m, y) != 1)
         return std::nullopt;
       if (op.n_in == 2) {
@@ -749,7 +753,7 @@ int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
   pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::CallKernel &&
-        is_small_matrix_opcode(m.site(op.site_id()).opcode))
+        shape_for_opcode(m.site(op.site_id()).opcode).has_value())
       any = true;
   });
   if (!any) return 0;
