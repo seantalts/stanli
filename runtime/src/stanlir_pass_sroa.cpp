@@ -277,7 +277,7 @@ struct Web {
   OpId loop;
   int slot = 0;
   int64_t n = 0;  // K
-  std::unordered_set<uint32_t> member;
+  std::vector<uint8_t> member;
   int dynamic = 0;  // Extracts and Inserts at an index that is no constant
   int whole = 0;    // ops in the loop that read every element
   int concats = 0;  // ops in the loop that would require materializing a Concat
@@ -367,7 +367,11 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
   };
   vector<ValueId> work;
   const auto add = [&](ValueId v) {
-    if (w.member.insert(v.v).second) work.push_back(v);
+    if (v.v >= w.member.size()) w.member.resize(v.v + 1, 0);
+    if (!w.member[v.v]) {
+      w.member[v.v] = 1;
+      work.push_back(v);
+    }
   };
   const auto count_index = [&](ValueId i) {
     double c = 0.0;
@@ -416,7 +420,7 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
           for (int b = 0; b < iff.n_regions; ++b) {
             const Region& rb = m.region(iff, b);
             const ValueId other = m.in(m.op(rb.ops.back()), k);
-            if (!w.member.count(other.v) &&
+            if ((other.v >= w.member.size() || !w.member[other.v]) &&
                 joins_from_def(m, I, other, w.n, inside))
               add(other);
           }
@@ -481,7 +485,7 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
 class Rewrite {
  public:
   Rewrite(Module& m, const FnInfo& I, const Web& w, Remap& rm,
-          std::unordered_map<int64_t, ValueId>& guards)
+          vector<std::pair<int64_t, ValueId>>& guards)
       : m_(m), I_(I), w_(w), rm_(rm), guards_(guards) {}
 
   void run() {
@@ -504,6 +508,7 @@ class Rewrite {
       arg_k.push_back(add_value(m_, scalar_like(arg)));
       out_k.push_back(add_value(m_, scalar_like(out)));
     }
+    if (arg.v >= sc_.size()) sc_.resize(arg.v + 1);
     sc_[arg.v] = arg_k;
 
     rewrite_region(body);
@@ -574,7 +579,7 @@ class Rewrite {
   // elements, or else K Extracts of constant index.
   vector<ValueId> elems(ValueId v) {
     v = rm_.get(v);
-    if (auto it = sc_.find(v.v); it != sc_.end()) return it->second;
+    if (v.v < sc_.size() && !sc_[v.v].empty()) return sc_[v.v];
     const int64_t n = len(m_, v);
     const OpId d = I_.def(v);
     if (d.valid() && d.v < I_.op_region.size()) {
@@ -607,15 +612,22 @@ class Rewrite {
   void guard_index(ValueId i) {
     int64_t lo = 0, hi = 0;
     if (index_bounds(m_, I_, i, &lo, &hi) && lo >= 0 && hi < w_.n) return;
-    auto it = guards_.find(w_.n);
-    if (it == guards_.end()) {
+    ValueId gv{};
+    for (const auto& kv : guards_) {
+      if (kv.first == w_.n) {
+        gv = kv.second;
+        break;
+      }
+    }
+    if (!gv.valid()) {
       const vector<double> zeros((size_t)w_.n, 0.0);
       const auto [ci, g] =
           new_const(m_, Type::vec((int32_t)w_.n), zeros.data());
       guard_ops_.push_back(ci);
-      it = guards_.emplace(w_.n, g).first;
+      guards_.push_back({w_.n, g});
+      gv = g;
     }
-    emit(OpKind::Extract, 0, {it->second, i}, Type::scalar(), 0, 0,
+    emit(OpKind::Extract, 0, {gv, i}, Type::scalar(), 0, 0,
          kMayThrow | kKeepUnread);
   }
 
@@ -637,7 +649,9 @@ class Rewrite {
     return r;
   }
 
-  bool member(ValueId v) const { return w_.member.count(v.v) > 0; }
+  bool member(ValueId v) const {
+    return v.v < w_.member.size() && w_.member[v.v] != 0;
+  }
 
   void rewrite_region(RegionId r) {
     const vector<OpId> old = m_.region(r).ops;
@@ -669,7 +683,9 @@ class Rewrite {
                   emit(OpKind::Select, 0, {index_is(f, k), v, x[(size_t)k]},
                        scalar_like(x[(size_t)k]));
           }
-          sc_[m_.out(op, 0).v] = x;
+          const uint32_t ov = m_.out(op, 0).v;
+          if (ov >= sc_.size()) sc_.resize(ov + 1);
+          sc_[ov] = x;
           return;
         }
         break;
@@ -691,7 +707,9 @@ class Rewrite {
         break;
       case OpKind::Copy:
         if (member(m_.out(op, 0))) {
-          sc_[m_.out(op, 0).v] = elems(m_.in(op, 0));
+          const uint32_t ov = m_.out(op, 0).v;
+          if (ov >= sc_.size()) sc_.resize(ov + 1);
+          sc_[ov] = elems(m_.in(op, 0));
           return;
         }
         break;
@@ -750,6 +768,7 @@ class Rewrite {
             e.push_back(emit(op.kind, op.sub, ins, scalar_like(y), op.aux,
                              op.law, op.flags));
           }
+          if (y.v >= sc_.size()) sc_.resize(y.v + 1);
           sc_[y.v] = e;
           return;
         }
@@ -779,9 +798,12 @@ class Rewrite {
       vector<ValueId> e;
       for (int64_t j = 0; j < w_.n; ++j)
         e.push_back(add_value(m_, scalar_like(m_.out(op, k))));
-      sc_[m_.out(op, k).v] = e;
+      const uint32_t ov = m_.out(op, k).v;
+      if (ov >= sc_.size()) sc_.resize(ov + 1);
+      sc_[ov] = e;
       added.insert(added.end(), e.begin(), e.end());
     }
+    if (oi.v >= if_pos_.size()) if_pos_.resize(oi.v + 1);
     if_pos_[oi.v] = pos;
     for (int b = 0; b < op.n_regions; ++b) rewrite_region(op.region_id(b));
     for (auto it = pos.rbegin(); it != pos.rend(); ++it)
@@ -799,8 +821,8 @@ class Rewrite {
     const OpId owner = I_.region_owner[r.v];
     if (owner == w_.loop) {
       pos.push_back(w_.slot);
-    } else if (auto it = if_pos_.find(owner.v); it != if_pos_.end()) {
-      pos = it->second;
+    } else if (owner.v < if_pos_.size() && !if_pos_[owner.v].empty()) {
+      pos = if_pos_[owner.v];
     }
     vector<ValueId> ins = ins_of(m_, op);
     vector<ValueId> added;
@@ -862,14 +884,17 @@ class Rewrite {
     // throws. Its value is not read, and its site has no pullback: an
     // unread call of a kernel with one is a sink of the activity analysis,
     // whose reverse would run on every trip (compute_activity).
-    auto cold_site = cold_sites_.find(op.aux);
-    if (cold_site == cold_sites_.end()) {
+    uint32_t cold_sid =
+        op.aux < cold_sites_.size() ? cold_sites_[op.aux] : UINT32_MAX;
+    if (cold_sid == UINT32_MAX) {
       KernelSite s = m_.site(op.site_id());
       s.backward = nullptr;
       s.adjoint_mask = 0;
       m_.sites.push_back(std::move(s));
-      cold_site =
-          cold_sites_.emplace(op.aux, (uint32_t)m_.sites.size() - 1).first;
+      cold_sid = (uint32_t)m_.sites.size() - 1;
+      if (op.aux >= cold_sites_.size())
+        cold_sites_.resize(op.aux + 1, UINT32_MAX);
+      cold_sites_[op.aux] = cold_sid;
     }
     const RegionId rt{(uint32_t)m_.regions.size()};
     m_.regions.emplace_back();
@@ -881,8 +906,8 @@ class Rewrite {
       cur_ = &cold;
       const ValueId c = concat(x, m_.type(xv));
       const ValueId lp = add_value(m_, m_.type(m_.out(op, 0)));
-      put(add_op(m_, OpKind::CallKernel, op.sub, {y, c}, {lp},
-                 cold_site->second, op.law, op.flags | kMayThrow));
+      put(add_op(m_, OpKind::CallKernel, op.sub, {y, c}, {lp}, cold_sid, op.law,
+                 op.flags | kMayThrow));
       put(add_op(m_, OpKind::Yield, 0, {}, {}));
       cur_ = saved;
       m_.region(rt).ops = std::move(cold);
@@ -911,12 +936,12 @@ class Rewrite {
   const FnInfo& I_;
   const Web& w_;
   Remap& rm_;
-  std::unordered_map<int64_t, ValueId>& guards_;
+  vector<std::pair<int64_t, ValueId>>& guards_;
   vector<OpId>* cur_ = nullptr;
-  std::unordered_map<uint32_t, vector<ValueId>> sc_;
-  std::unordered_map<uint32_t, vector<int>> if_pos_;
+  vector<vector<ValueId>> sc_;
+  vector<vector<int>> if_pos_;
   // By site: the copy without a pullback that the cold branch calls.
-  std::unordered_map<uint32_t, uint32_t> cold_sites_;
+  vector<uint32_t> cold_sites_;
 };
 
 // Returns true when `op` is a single-argument log_sum_exp reduction.
@@ -1072,6 +1097,10 @@ struct LocalShortLseMatch {
 std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
                                                        const FnInfo& I,
                                                        int64_t min_k) {
+  vector<uint8_t> seen_mark(m.types.size(), 0);
+  vector<uint32_t> seen_list;
+  vector<uint8_t> web_set(m.types.size(), 0);
+  vector<uint32_t> web_touched;
   for (OpId outer_oi : I.ops) {
     const Op outer = m.op(outer_oi);
     if (outer.kind != OpKind::For || outer.n_regions != 1 ||
@@ -1132,11 +1161,14 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
                 // (e.g. theta[k]).
                 bool uses_outer_var = false;
                 vector<ValueId> work{idx};
-                std::unordered_set<uint32_t> seen;
+                for (uint32_t sv : seen_list) seen_mark[sv] = 0;
+                seen_list.clear();
                 while (!work.empty() && !uses_outer_var) {
                   const ValueId cur = work.back();
                   work.pop_back();
-                  if (!seen.insert(cur.v).second) continue;
+                  if (seen_mark[cur.v]) continue;
+                  seen_mark[cur.v] = 1;
+                  seen_list.push_back(cur.v);
                   if (cur == outer_iv) {
                     uses_outer_var = true;
                     break;
@@ -1191,10 +1223,12 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
       // Collect elementwise descendants of inner_out inside outer_body;
       // every leaf consumer must be either a LogSumExp reduction or the
       // outer Yield of drop_slot.
-      std::unordered_set<uint32_t> web_set;
+      for (uint32_t wv : web_touched) web_set[wv] = 0;
+      web_touched.clear();
       vector<uint32_t> web_ord;
       vector<ValueId> work{inner_out};
-      web_set.insert(inner_out.v);
+      web_set[inner_out.v] = 1;
+      web_touched.push_back(inner_out.v);
       bool ok = true;
       int lse_users = 0;
       while (!work.empty() && ok) {
@@ -1216,7 +1250,9 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
           if (u.kind == OpKind::Copy && u.n_in == 1 && u.n_out == 1 &&
               len(m, m.out(u, 0)) == K) {
             const ValueId ov = m.out(u, 0);
-            if (web_set.insert(ov.v).second) {
+            if (!web_set[ov.v]) {
+              web_set[ov.v] = 1;
+              web_touched.push_back(ov.v);
               web_ord.push_back(ov.v);
               work.push_back(ov);
             }
@@ -1228,7 +1264,7 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
             for (int j = 0; j < u.n_in; ++j) {
               const int64_t l = len(m, m.in(u, j));
               if (l != 1 && l != K) all_ok = false;
-              if (l == K && !web_set.count(m.in(u, j).v)) {
+              if (l == K && !web_set[m.in(u, j).v]) {
                 // Allow invariant/outer length-K vectors (like log(theta))
                 // to be extracted at constant indices 0..K-1.
                 const RegionId dr = I.def_region[m.in(u, j).v];
@@ -1240,7 +1276,9 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
               break;
             }
             const ValueId ov = m.out(u, 0);
-            if (web_set.insert(ov.v).second) {
+            if (!web_set[ov.v]) {
+              web_set[ov.v] = 1;
+              web_touched.push_back(ov.v);
               web_ord.push_back(ov.v);
               work.push_back(ov);
             }
@@ -1256,7 +1294,7 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
       if (drop_slot >= 0) {
         const Op oy = m.op(obr.ops.back());
         const ValueId yv = m.in(oy, drop_slot);
-        if (!web_set.count(yv.v) && yv != init_v) drop_slot = -1;
+        if (!web_set[yv.v] && yv != init_v) drop_slot = -1;
       }
       LocalShortLseMatch hit;
       hit.outer = outer_oi;
@@ -1276,7 +1314,11 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
 int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                 const PassOptions& opt, int64_t min_k = 1) {
   int done = 0;
-  std::unordered_set<uint32_t> rewritten_outers;
+  vector<uint8_t> rewritten_outers(m.num_ops(), 0);
+  auto mark_rewritten = [&](uint32_t oi) {
+    if (oi >= rewritten_outers.size()) rewritten_outers.resize(oi + 1, 0);
+    rewritten_outers[oi] = 1;
+  };
   for (int round = 0; round < 32; ++round) {
     const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
     const auto match = find_local_short_lse(m, I, min_k);
@@ -1294,13 +1336,21 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
     const ValueId elem_val = m.in(ins_op, 2);
     const ValueId inner_out = m.out(inner, 0);
 
-    std::unordered_map<uint32_t, vector<ValueId>> sc;
-    std::unordered_set<uint32_t> web_set(hit.web.begin(), hit.web.end());
-    web_set.insert(inner_out.v);
+    vector<vector<ValueId>> sc(m.types.size());
+    vector<uint8_t> web_set(m.types.size(), 0);
+    for (uint32_t wv : hit.web) web_set[wv] = 1;
+    web_set[inner_out.v] = 1;
+    auto is_web = [&](ValueId v) {
+      return v.v < web_set.size() && web_set[v.v] != 0;
+    };
+    auto set_sc = [&](uint32_t v, vector<ValueId> e) {
+      if (v >= sc.size()) sc.resize(v + 1);
+      sc[v] = std::move(e);
+    };
     Remap rm;
 
     auto extract_elems = [&](vector<OpId>& out, ValueId v) -> vector<ValueId> {
-      if (auto it = sc.find(v.v); it != sc.end()) return it->second;
+      if (v.v < sc.size() && !sc[v.v].empty()) return sc[v.v];
       vector<ValueId> e;
       Type st = Type::scalar(m.type(v).elem);
       st.flags = m.type(v).flags & kStaticVar;
@@ -1336,17 +1386,15 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           elems[(size_t)(t - hit.lo)] =
               it != vmap.end() ? it->second : elem_val;
         }
-        sc[inner_out.v] = std::move(elems);
+        set_sc(inner_out.v, std::move(elems));
         continue;
       }
       const Op op = m.op(oi);
-      if (op.kind == OpKind::Copy && op.n_out == 1 &&
-          web_set.count(m.out(op, 0).v)) {
-        sc[m.out(op, 0).v] = extract_elems(new_ops, m.in(op, 0));
+      if (op.kind == OpKind::Copy && op.n_out == 1 && is_web(m.out(op, 0))) {
+        set_sc(m.out(op, 0).v, extract_elems(new_ops, m.in(op, 0)));
         continue;
       }
-      if (elementwise_kind(op.kind) && op.n_out == 1 &&
-          web_set.count(m.out(op, 0).v)) {
+      if (elementwise_kind(op.kind) && op.n_out == 1 && is_web(m.out(op, 0))) {
         const ValueId y = m.out(op, 0);
         Type st = Type::scalar(m.type(y).elem);
         st.flags = m.type(y).flags & kStaticVar;
@@ -1355,8 +1403,8 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           const ValueId v = m.in(op, j);
           // Check scalarization map before len == 1 so K == 1 webs resolve
           // to their scalarized element instead of the removed inner output.
-          if (auto sit = sc.find(v.v); sit != sc.end())
-            opnd.push_back(sit->second);
+          if (v.v < sc.size() && !sc[v.v].empty())
+            opnd.push_back(sc[v.v]);
           else if (len(m, v) == 1)
             opnd.push_back(vector<ValueId>((size_t)hit.K, v));
           else
@@ -1372,12 +1420,12 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
               add_op(m, op.kind, op.sub, ins, {yk}, op.aux, op.law, op.flags));
           e.push_back(yk);
         }
-        sc[y.v] = std::move(e);
+        set_sc(y.v, std::move(e));
         continue;
       }
-      if (is_lse_reduce(m, op) && web_set.count(m.in(op, 0).v)) {
+      if (is_lse_reduce(m, op) && is_web(m.in(op, 0))) {
         const ValueId lse_val = emit_inline_short_lse(
-            m, new_ops, sc.at(m.in(op, 0).v), m.type(m.out(op, 0)));
+            m, new_ops, sc[m.in(op, 0).v], m.type(m.out(op, 0)));
         rm.set(m.out(op, 0), lse_val);
         continue;
       }
@@ -1402,7 +1450,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       args.erase(args.begin() + 1 + hit.drop_outer_slot);
     }
     pass_detail::apply_remap(m, fn_idx, rm);
-    rewritten_outers.insert(hit.outer.v);
+    mark_rewritten(hit.outer.v);
     ++done;
   }
   if (done > 0) {
@@ -1416,7 +1464,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
     const FnInfo I_act = analyze(m, fn_idx, /*activity=*/true);
     Remap log_rm;
     for (OpId li : I.ops) {
-      if (!rewritten_outers.count(li.v)) continue;
+      if (li.v >= rewritten_outers.size() || !rewritten_outers[li.v]) continue;
       const Op loop = m.op(li);
       if (loop.kind != OpKind::For || loop.n_regions != 1 ||
           (loop.law & kForReverse) || loop.n_out != 0)
@@ -1513,8 +1561,8 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       // data depending only on `body_iv` and loop-invariant values (allowing
       // CheckIndex to be unwrapped and Cast(ToI32) of proven int32 Const vec
       // extracts in the non-throwing used-mask pre-loop).
-      const auto slice_ok = [&](ValueId root,
-                                std::unordered_set<uint32_t>& need) -> bool {
+      const auto slice_ok = [&](ValueId root, vector<uint8_t>& need,
+                                vector<uint32_t>& need_list) -> bool {
         if (root == body_iv) return true;
         if (!I.def_region[root.v].valid() ||
             !I.within(I.def_region[root.v], body))
@@ -1532,7 +1580,9 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
           if (dr != body || I_act.act(v)) return false;
           const OpId doi = I.def(v);
           if (!doi.valid()) return false;
-          if (!need.insert(doi.v).second) continue;
+          if (need[doi.v]) continue;
+          need[doi.v] = 1;
+          need_list.push_back(doi.v);
           const Op dop = m.op(doi);
           if (dop.n_out != 1 || dop.n_regions != 0) return false;
           if (dop.kind != OpKind::CheckIndex &&
@@ -1629,7 +1679,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         return false;
       };
 
-      std::unordered_map<uint32_t, std::pair<OpId, size_t>> body_ext;
+      vector<std::pair<OpId, size_t>> body_ext(m.types.size());
       for (size_t bi = 0; bi < bops.size(); ++bi) {
         const Op bop = m.op(bops[bi]);
         if (bop.kind == OpKind::Extract && bop.n_in == 2 && bop.n_out == 1)
@@ -1650,8 +1700,10 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       };
       vector<HoistSite> sites;
       vector<ValueId> base_order;
-      std::unordered_map<uint32_t, size_t> base_slot;
-      std::unordered_set<uint32_t> slice_ops;
+      vector<size_t> base_slot(m.types.size(), ~size_t{0});
+      vector<uint8_t> slice_ops(m.num_ops(), 0);
+      vector<uint8_t> local_need(m.num_ops(), 0);
+      vector<uint32_t> local_need_list;
       for (size_t bi = 0; bi < bops.size(); ++bi) {
         const Op bop = m.op(bops[bi]);
         if (bop.kind != OpKind::Unary || (UnaryOp)bop.sub != UnaryOp::Log ||
@@ -1659,9 +1711,9 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
             len(m, m.out(bop, 0)) != 1)
           continue;
         const ValueId ev = m.in(bop, 0);
-        const auto eit = body_ext.find(ev.v);
-        if (eit == body_ext.end()) continue;
-        const Op eop = m.op(eit->second.first);
+        if (ev.v >= body_ext.size() || !body_ext[ev.v].first.valid()) continue;
+        const auto [ext_oi, ext_bi] = body_ext[ev.v];
+        const Op eop = m.op(ext_oi);
         const ValueId base = m.in(eop, 0);
         const ValueId idx = m.in(eop, 1);
         const int64_t blen = len(m, base);
@@ -1674,15 +1726,16 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         if (!I.def_region[idx.v].valid() ||
             !I.within(I.def_region[idx.v], body))
           continue;
-        std::unordered_set<uint32_t> local_need;
-        if (!slice_ok(idx, local_need)) continue;
-        slice_ops.insert(local_need.begin(), local_need.end());
-        if (!base_slot.count(base.v)) {
+        for (uint32_t nid : local_need_list) local_need[nid] = 0;
+        local_need_list.clear();
+        if (!slice_ok(idx, local_need, local_need_list)) continue;
+        for (uint32_t nid : local_need_list) slice_ops[nid] = 1;
+        if (base_slot[base.v] == ~size_t{0}) {
           base_slot[base.v] = base_order.size();
           base_order.push_back(base);
         }
-        sites.push_back({bi, eit->second.second, eit->second.first, base, idx,
-                         m.out(bop, 0), ev, eop.aux, eop.law, eop.flags});
+        sites.push_back({bi, ext_bi, ext_oi, base, idx, m.out(bop, 0), ev,
+                         eop.aux, eop.law, eop.flags});
       }
       if (sites.empty()) continue;
 
@@ -1728,7 +1781,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       }
 
       vector<OpId> pre_ops;
-      std::unordered_map<uint32_t, ValueId> lbase_of;
+      vector<ValueId> lbase_of(m.types.size());
       if (!scan_bases.empty()) {
         vector<ValueId> used_inits;
         vector<ValueId> used_args;
@@ -1765,7 +1818,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         vmap[body_iv.v] = scan_iv;
         vector<OpId> scan_ops;
         for (OpId boi : bops) {
-          if (!slice_ops.count(boi.v)) continue;
+          if (!slice_ops[boi.v]) continue;
           const Op bop = m.op(boi);
           if (bop.kind == OpKind::CheckIndex) {
             const ValueId src = m.in(bop, 0);
@@ -1777,7 +1830,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         }
         vector<ValueId> used_cur = used_args;
         for (const HoistSite& s : sites) {
-          const int slot = base_scan_slot[base_slot.at(s.base.v)];
+          const int slot = base_scan_slot[base_slot[s.base.v]];
           if (slot < 0) continue;
           const auto it = vmap.find(s.idx.v);
           const ValueId idx_v = it != vmap.end() ? it->second : s.idx;
@@ -1850,17 +1903,18 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
         }
       }
 
-      std::unordered_map<size_t, size_t> site_at_log_bi;
+      vector<size_t> site_at_log_bi(bops.size(), ~size_t{0});
       for (size_t si = 0; si < sites.size(); ++si)
         site_at_log_bi[sites[si].log_bi] = si;
-      std::unordered_set<uint32_t> dead_ext;
+      vector<uint8_t> dead_ext(m.num_ops(), 0);
+      bool any_dead_ext = false;
       vector<OpId> kept2;
       kept2.reserve(bops.size());
       for (size_t bi = 0; bi < bops.size(); ++bi) {
-        const auto sit = site_at_log_bi.find(bi);
-        if (sit != site_at_log_bi.end()) {
-          const HoistSite& s = sites[sit->second];
-          const ValueId lbase = lbase_of.at(s.base.v);
+        const size_t si = site_at_log_bi[bi];
+        if (si != ~size_t{0}) {
+          const HoistSite& s = sites[si];
+          const ValueId lbase = lbase_of[s.base.v];
           const ValueId lv = add_value(m, m.type(s.log_out));
           kept2.push_back(add_op(m, OpKind::Extract, 0, {lbase, s.idx}, {lv},
                                  s.ext_aux, s.ext_law, s.ext_flags));
@@ -1876,16 +1930,20 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
               }
             }
           }
-          if (can_drop) dead_ext.insert(s.ext_oi.v);
+          if (can_drop) {
+            dead_ext[s.ext_oi.v] = 1;
+            any_dead_ext = true;
+          }
           continue;
         }
         kept2.push_back(bops[bi]);
       }
-      if (!dead_ext.empty()) {
+      if (any_dead_ext) {
         vector<OpId> filtered;
         filtered.reserve(kept2.size());
         for (OpId boi : kept2)
-          if (!dead_ext.count(boi.v)) filtered.push_back(boi);
+          if (boi.v >= dead_ext.size() || !dead_ext[boi.v])
+            filtered.push_back(boi);
         kept2 = std::move(filtered);
       }
       m.region(body).ops = std::move(kept2);
@@ -1914,7 +1972,7 @@ int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
                             const PassOptions& opt) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   int done = 0;
-  std::unordered_map<int64_t, ValueId> guards;
+  vector<std::pair<int64_t, ValueId>> guards;
   vector<OpId> guard_ops;
   // One web at a time: each rewrite changes the loops that the next one
   // reads. A loop has a few carried slots, so this ends quickly.
