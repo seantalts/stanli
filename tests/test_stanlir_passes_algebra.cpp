@@ -4918,8 +4918,8 @@ void test_scalarize_extracted_ops() {
   //    ops and eliminate the vector Binary.
   const Prog dup_before = build([](Builder& b) {
     const ValueId a = b.param(Type::vec(3));
-    const ValueId s = b.param(Type::scalar());
-    const ValueId d = b.binary(BinaryOp::Sub, a, s);
+    const ValueId c = b.param(Type::vec(3));
+    const ValueId d = b.binary(BinaryOp::Sub, a, c);
     const ValueId e0 = b.extract(d, {i32(b, 0)});
     const ValueId e2 = b.extract(d, {i32(b, 2)});
     const ValueId e0b = b.extract(d, {i32(b, 0)});
@@ -4941,8 +4941,8 @@ void test_scalarize_extracted_ops() {
       ++scalar_subs;
   }
   expect_count("dup extract emits 2 unique scalar subs", scalar_subs, 2);
-  check_parity("scalarize_extracted_ops dup and broadcast", dup_before,
-               dup_after, {{1.0, 2.0, 3.0, -0.5}});
+  check_parity("scalarize_extracted_ops dup", dup_before, dup_after,
+               {{1.0, 2.0, 3.0, -0.5, 0.25, 4.0}});
 
   // 3. Mixed use (Extract + Reduce Sum) must NOT scalarize.
   const Prog mix_before = build([](Builder& b) {
@@ -5007,6 +5007,68 @@ void test_scalarize_extracted_ops() {
   pass_dce_and_cleanup(idiv_after.m, idiv_after.fn);
   expect_count("throwing idiv not scalarized",
                count_vec_bin_or_gather(idiv_after), 1);
+
+  // 7. Active multi-lane scalar broadcast must preserve exact ascending
+  //    adjoint accumulation order (y = [1e16, -1e16, 1] * x at x = 0 -> grad
+  //    1).
+  const Prog bcast_before = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId w = b.constant_vec({1e16, -1e16, 1.0});
+    const ValueId y = mul(b, w, x);
+    b.target_add(b.extract(y, {i32(b, 0)}));
+    b.target_add(b.extract(y, {i32(b, 1)}));
+    b.target_add(b.extract(y, {i32(b, 2)}));
+  });
+  Prog bcast_after = bcast_before;
+  pass_forward_stores_and_inplace(bcast_after.m, bcast_after.fn, PassOptions{});
+  pass_dce_and_cleanup(bcast_after.m, bcast_after.fn);
+  expect_count("multi-lane broadcast mul not scalarized",
+               count_vec_bin_or_gather(bcast_after), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(bcast_before, native);
+    auto c1 = compile(bcast_after, native);
+    const Outcome o0 = evaluate(*c0, {0.0});
+    const Outcome o1 = evaluate(*c1, {0.0});
+    expect_match(
+        native ? "broadcast cancel jit grad" : "broadcast cancel interp grad",
+        o1.grad.at(0), o0.grad.at(0), 0.0);
+    expect_match(native ? "broadcast cancel jit exact 1"
+                        : "broadcast cancel interp exact 1",
+                 o1.grad.at(0), 1.0, 0.0);
+  }
+
+  // 8. Duplicate-index Gather emits in ascending lane order so reverse AD
+  //    accumulates in descending lane order (matching AdjAccum::Scatter with
+  //    kDescending). Verify both [1e16, -1e16, 1] (0.0) and [1, 1e16, -1e16]
+  //    (1.0) match the un-transformed Gather bit-for-bit in interp and JIT.
+  for (bool rev : {false, true}) {
+    const Prog gdup_before = build([rev](Builder& b) {
+      const ValueId x = b.param(Type::vec(1));
+      const ValueId idx = b.constant_ivec({0, 0, 0});
+      const ValueId g =
+          b.emit1(OpKind::Gather, 0, {x, idx}, Type::vec(3), 0, 0, kMayThrow);
+      const ValueId w = rev ? b.constant_vec({1.0, 1e16, -1e16})
+                            : b.constant_vec({1e16, -1e16, 1.0});
+      const ValueId y = mul(b, w, g);
+      b.target_add(b.extract(y, {i32(b, 0)}));
+      b.target_add(b.extract(y, {i32(b, 1)}));
+      b.target_add(b.extract(y, {i32(b, 2)}));
+    });
+    Prog gdup_after = gdup_before;
+    pass_forward_stores_and_inplace(gdup_after.m, gdup_after.fn, PassOptions{});
+    pass_dce_and_cleanup(gdup_after.m, gdup_after.fn);
+    expect_count("dup-index gather chain scalarized",
+                 count_vec_bin_or_gather(gdup_after), 0);
+    for (bool native : {false, true}) {
+      auto c0 = compile(gdup_before, native);
+      auto c1 = compile(gdup_after, native);
+      const Outcome o0 = evaluate(*c0, {0.0});
+      const Outcome o1 = evaluate(*c1, {0.0});
+      expect_match(native ? "gather dup cancel jit grad"
+                          : "gather dup cancel interp grad",
+                   o1.grad.at(0), o0.grad.at(0), 0.0);
+    }
+  }
 }
 
 }  // namespace

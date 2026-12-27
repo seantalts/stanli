@@ -2746,6 +2746,16 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
     }
     if (!all_ok || (uniq_k.size() > 4 && (int64_t)uniq_k.size() * 2 > len_y))
       continue;
+    // Emit in ascending lane order so reverse AD accumulates in descending
+    // lane order (matching AdjAccum::Scatter with kDescending for Gather).
+    if (uniq_k.size() > 1) {
+      std::sort(uniq_k.begin(), uniq_k.end());
+      for (auto& [u_oi, slot] : use_slots) {
+        const int64_t k = const_flat_index(m, I, m.op(u_oi), 1, 1, yt);
+        slot = (uint32_t)(std::lower_bound(uniq_k.begin(), uniq_k.end(), k) -
+                          uniq_k.begin());
+      }
+    }
 
     Type skt = Type::scalar(yt.elem);
     skt.flags = yt.flags;
@@ -2759,6 +2769,9 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
           !((la == len_y && at.rank == 1) || la == 1) ||
           !((lb == len_y && bt.rank == 1) || lb == 1))
         continue;
+      // Do not split multi-lane broadcasts across scalar ops (preserves exact
+      // adjoint accumulation order for active scalar broadcasts).
+      if ((la == 1 || lb == 1) && uniq_k.size() > 1) continue;
       Type eat = Type::scalar(at.elem), ebt = Type::scalar(bt.elem);
       eat.flags = at.flags;
       ebt.flags = bt.flags;
