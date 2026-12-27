@@ -1206,6 +1206,9 @@ void Emitter::scan_region(RegionId r, RegionInfo& ri,
     }
   };
   const auto write_val = [&](ValueId v) {
+    if (wrote_buf_[v.v]) return;
+    wrote_buf_[v.v] = 1;
+    wrote_touched_.push_back(v.v);
     for (int64_t k = 0; k < L(v); ++k) ri.writes.push_back(voff(v) + k);
   };
   for (ValueId a : reg.args) {
@@ -1216,7 +1219,10 @@ void Emitter::scan_region(RegionId r, RegionInfo& ri,
     const Op op = m_.op(oi);
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId v = in(op, k);
-      if (defined[v.v] || fn_consts_.vals.count(v.v)) continue;
+      if (defined[v.v] || read_buf_[v.v] || fn_consts_.vals.count(v.v))
+        continue;
+      read_buf_[v.v] = 1;
+      read_touched_.push_back(v.v);
       for (int64_t j = 0; j < L(v); ++j)
         ri.reads_outside.push_back(voff(v) + j);
     }
@@ -1273,13 +1279,22 @@ const Emitter::RegionInfo& Emitter::region_info(RegionId r) {
     has_rinfo_.assign(m_.regions.size(), 0);
   }
   if (has_rinfo_[r.v]) return rinfo_[r.v];
-  if (defined_buf_.size() < m_.types.size())
+  if (defined_buf_.size() < m_.types.size()) {
     defined_buf_.assign(m_.types.size(), 0);
+    wrote_buf_.assign(m_.types.size(), 0);
+    read_buf_.assign(m_.types.size(), 0);
+  }
   RegionInfo& ri = rinfo_[r.v];
   defined_touched_.clear();
+  wrote_touched_.clear();
+  read_touched_.clear();
   scan_region(r, ri, defined_buf_, defined_touched_);
   for (uint32_t v : defined_touched_) defined_buf_[v] = 0;
+  for (uint32_t v : wrote_touched_) wrote_buf_[v] = 0;
+  for (uint32_t v : read_touched_) read_buf_[v] = 0;
   defined_touched_.clear();
+  wrote_touched_.clear();
+  read_touched_.clear();
   if (ri.helper) {
     // A helper may change lp and the tape (a fallback op, a kernel).
     for (int64_t k = kKeyMin; k < 0; ++k) ri.writes.push_back(k);

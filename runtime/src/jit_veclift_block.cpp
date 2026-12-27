@@ -1616,8 +1616,7 @@ struct BlockGen {
       b().store(c[q++], e.A_, (int32_t)off, adj_word(off));
   }
   // One lane of commit_lanes; lane(t) is the lane's value of tile t.
-  template <class Lane>
-  void commit_lane(std::vector<Value>& c, Lane lane) {
+  void commit_lane(std::vector<Value>& c, FunctionRef<Value(int32_t)> lane) {
     const size_t c0 =
         plan.target_adds.empty() ? 0 : (any_comp_target() ? 2 : 1);
     for (size_t k = 0; k < plan.target_adds.size(); ++k) {
@@ -1839,8 +1838,8 @@ struct BlockGen {
   // red(t, mask, any) gives the chunk sum of tile t (chunk_reduce of the
   // tiles by default). When the combine is not finite, the lanes commit
   // one by one: commit_lanes, or a branch to `lanes` when it is valid.
-  template <class Red>
-  void commit_chunk(Value n, Red red, mj::Block lanes = mj::Block{}) {
+  void commit_chunk(Value n, FunctionRef<Value(int32_t, int32_t, Value*)> red,
+                    mj::Block lanes = mj::Block{}) {
     const int32_t lp_d = fo::lp, lpc_d = fo::lp_comp;
     Value ok = e.ci32(1);
     Value tlp = b().load(Type::F64, e.F_, lp_d, Emitter::kFrameTag);

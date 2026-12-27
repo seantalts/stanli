@@ -40,16 +40,13 @@ namespace {
 uint32_t off32(int64_t o) { return o < 0 ? kNone : (uint32_t)o; }
 
 // The unary and binary ops whose pullback helpers below are compiled for
-// the op (the others use the kAnyOp copy, which switches per element).
+// the op (the hot ops where avoiding the per-element switch matters; the
+// heavier/rarer ops share the kAnyOp copy, which switches per element).
 // clang-format off
-#define STANLI_PB_UNARY_OPS(X)                                             \
-  X(Neg) X(Exp) X(Log) X(Log1p) X(Expm1) X(Sin) X(Cos) X(Tan) X(Sqrt)     \
-  X(Square) X(Fabs) X(Tanh) X(Sinh) X(Cosh) X(Atan) X(Asin) X(Acos)      \
-  X(Lgamma) X(Erf) X(Erfc) X(Inv) X(Log1m) X(Table) X(InvLogit) X(Logit) \
-  X(Digamma) X(Log1pExp)
-#define STANLI_PB_BINARY_OPS(X)                                           \
-  X(Div) X(Pow) X(Fmax) X(Fmin) X(Atan2) X(Hypot) X(LogSumExp)           \
-  X(LogDiffExp) X(MultiplyLog) X(Lbeta)
+#define STANLI_PB_UNARY_OPS(X) \
+  X(Neg) X(Exp) X(Log) X(Sqrt) X(Square) X(Fabs) X(Inv) X(InvLogit) X(Log1pExp)
+#define STANLI_PB_BINARY_OPS(X) \
+  X(Div) X(Pow) X(Fmax) X(Fmin) X(LogSumExp) X(MultiplyLog)
 // clang-format on
 
 // The helper H<OP> for the op `op`, or H<kAnyOp> for an op without one.
@@ -801,7 +798,11 @@ double inv_phi_unchecked_pure(double x) noexcept {
   return block_math::inv_Phi_unchecked_scalar(x);
 }
 double lbeta_unchecked_pure(double a, double b) noexcept {
-  return block_math::lbeta_unchecked_scalar(a, b);
+  // Reuse block_lbeta's single-element path (matches stanlir_interp.cpp) to
+  // avoid duplicating lbeta_unchecked_scalar's ~11.7 KB body in this TU.
+  double out;
+  block_math::block_lbeta(&a, &b, &out, 1);
+  return out;
 }
 
 }  // namespace cppjit

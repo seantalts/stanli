@@ -476,6 +476,10 @@ class Emitter {
   std::vector<uint8_t> has_rinfo_;
   std::vector<uint8_t> defined_buf_;
   std::vector<uint32_t> defined_touched_;
+  std::vector<uint8_t> wrote_buf_;
+  std::vector<uint32_t> wrote_touched_;
+  std::vector<uint8_t> read_buf_;
+  std::vector<uint32_t> read_touched_;
   void scan_region(RegionId r, RegionInfo& ri, std::vector<uint8_t>& defined,
                    std::vector<uint32_t>& touched);
   // A loop: the keys that become header parameters.
