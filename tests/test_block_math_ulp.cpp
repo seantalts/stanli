@@ -2168,6 +2168,147 @@ void check_log_mix_high_arg_and_logit() {
   }
 }
 
+void check_lockstep_block_math_dispatch() {
+  using stanli::ir::BinaryOp;
+  using stanli::ir::UnaryOp;
+  namespace vmvec = stanli::ir::vmvec;
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+
+  expect_true("unary InvLogit n=3 off",
+              !vmvec::unary_uses_block_math(UnaryOp::InvLogit, 3, true));
+  expect_true("unary InvLogit n=4 on",
+              vmvec::unary_uses_block_math(UnaryOp::InvLogit, 4, true));
+  expect_true("unary InvLogit alias off",
+              !vmvec::unary_uses_block_math(UnaryOp::InvLogit, 32, false));
+  expect_true("unary Log1pExp n=4 on",
+              vmvec::unary_uses_block_math(UnaryOp::Log1pExp, 4, true));
+  for (UnaryOp u :
+       {UnaryOp::Logit, UnaryOp::Log1p, UnaryOp::Log1m, UnaryOp::Expm1,
+        UnaryOp::Sin, UnaryOp::Cos, UnaryOp::Tan, UnaryOp::Atan, UnaryOp::Asin,
+        UnaryOp::Acos, UnaryOp::Sinh, UnaryOp::Cosh, UnaryOp::Tanh,
+        UnaryOp::Erf, UnaryOp::Erfc, UnaryOp::Lgamma, UnaryOp::Digamma,
+        UnaryOp::Phi, UnaryOp::InvPhi}) {
+    expect_true("unary n=16 off", !vmvec::unary_uses_block_math(u, 16, true));
+    expect_true("unary n=17 on", vmvec::unary_uses_block_math(u, 17, true));
+    expect_true("unary alias off", !vmvec::unary_uses_block_math(u, 32, false));
+    expect_true("unary overflow off",
+                !vmvec::unary_uses_block_math(u, kMaxInt + 1, true));
+  }
+  expect_true("unary Sqrt off",
+              !vmvec::unary_uses_block_math(UnaryOp::Sqrt, 64, true));
+
+  for (BinaryOp b : {BinaryOp::Pow, BinaryOp::LogSumExp, BinaryOp::LogDiffExp,
+                     BinaryOp::MultiplyLog, BinaryOp::Atan2, BinaryOp::Hypot}) {
+    expect_true("binary n=16 off", !vmvec::binary_uses_block_math(b, 16, 3));
+    expect_true("binary n=17 on", vmvec::binary_uses_block_math(b, 17, 3));
+    expect_true("binary stride=1 off",
+                !vmvec::binary_uses_block_math(b, 32, 1));
+    expect_true("binary stride=2 off",
+                !vmvec::binary_uses_block_math(b, 32, 2));
+    expect_true("binary near-INT_MAX off",
+                !vmvec::binary_uses_block_math(b, kMaxInt, 3));
+  }
+  expect_true("binary Lbeta off",
+              !vmvec::binary_uses_block_math(BinaryOp::Lbeta, 64, 3));
+
+  constexpr int kN = 33;
+  std::vector<double> x(kN), y(kN), ref(kN);
+  for (int i = 0; i < kN; ++i) x[i] = 0.05 + 0.9 * (double)i / (double)(kN - 1);
+  auto check_u = [&](const char* name, UnaryOp u,
+                     void (*fn)(const double*, double*, int) noexcept) {
+    vmvec::vm_vunary_disjoint(y.data(), x.data(), kN, u, 0);
+    fn(x.data(), ref.data(), kN);
+    int bad = 0;
+    for (int i = 0; i < kN; ++i) bad += !same_bits(y[i], ref[i]);
+    expect_eq(name, (double)bad, 0.0);
+  };
+  check_u("vm_vunary Logit bits", UnaryOp::Logit, block_logit);
+  check_u("vm_vunary Log1p bits", UnaryOp::Log1p, block_log1p_unchecked);
+  check_u("vm_vunary Log1m bits", UnaryOp::Log1m, block_log1m_unchecked);
+  check_u("vm_vunary Expm1 bits", UnaryOp::Expm1, block_expm1);
+  check_u("vm_vunary Sin bits", UnaryOp::Sin, block_sin);
+  check_u("vm_vunary Cos bits", UnaryOp::Cos, block_cos);
+  check_u("vm_vunary Tan bits", UnaryOp::Tan, block_tan);
+  check_u("vm_vunary Atan bits", UnaryOp::Atan, block_atan);
+  check_u("vm_vunary Asin bits", UnaryOp::Asin, block_asin);
+  check_u("vm_vunary Acos bits", UnaryOp::Acos, block_acos);
+  check_u("vm_vunary Sinh bits", UnaryOp::Sinh, block_sinh);
+  check_u("vm_vunary Cosh bits", UnaryOp::Cosh, block_cosh);
+  check_u("vm_vunary Tanh bits", UnaryOp::Tanh, block_tanh);
+  check_u("vm_vunary Erf bits", UnaryOp::Erf, block_erf);
+  check_u("vm_vunary Erfc bits", UnaryOp::Erfc, block_erfc);
+  check_u("vm_vunary Lgamma bits", UnaryOp::Lgamma, block_lgamma);
+  check_u("vm_vunary Digamma bits", UnaryOp::Digamma, block_digamma);
+  check_u("vm_vunary Phi bits", UnaryOp::Phi, block_phi);
+  check_u("vm_vunary InvPhi bits", UnaryOp::InvPhi, block_inv_phi);
+
+  // Domain fallbacks on checked Log1p, Log1m, and InvPhi.
+  {
+    std::vector<double> bad_x(kN, 0.5);
+    bad_x[kN - 1] = -1.5;
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), kN, UnaryOp::Log1p,
+                                stanli::ir::kLog1pChecked);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("vm_vunary Log1p checked < -1 throws", threw);
+  }
+  {
+    std::vector<double> bad_x(kN, 0.5);
+    bad_x[kN - 1] = 1.5;
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), kN, UnaryOp::Log1m, 0);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("vm_vunary Log1m > 1 throws", threw);
+  }
+  for (double bad_p : {-0.1, 1.1, std::numeric_limits<double>::quiet_NaN()}) {
+    std::vector<double> bad_x(kN, 0.5);
+    bad_x[kN - 1] = bad_p;
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), kN, UnaryOp::InvPhi, 0);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("vm_vunary InvPhi out-of-domain throws", threw);
+  }
+
+  // Binary lockstep bitwise parity + partial overlap safety.
+  std::vector<double> a(kN + 2), b(kN + 2);
+  for (int i = 0; i < kN + 2; ++i) {
+    a[i] = 0.5 + 0.05 * (double)i;
+    b[i] = 0.25 + 0.03 * (double)i;
+  }
+  auto check_b = [&](const char* name, BinaryOp op,
+                     void (*fn)(const double*, const double*, double*,
+                                int) noexcept) {
+    vmvec::velem_bin_dispatch(y.data(), a.data(), b.data(), kN, op, 3, false);
+    fn(a.data(), b.data(), ref.data(), kN);
+    int bad = 0;
+    for (int i = 0; i < kN; ++i) bad += !same_bits(y[i], ref[i]);
+    expect_eq(name, (double)bad, 0.0);
+    std::vector<double> ov = a;
+    vmvec::velem_bin_dispatch(ov.data() + 1, ov.data(), b.data(), kN, op, 3,
+                              true);
+    int obad = 0;
+    for (int i = 0; i < kN; ++i) obad += !same_bits(ov[i + 1], ref[i]);
+    expect_eq(name, (double)obad, 0.0);
+  };
+  check_b("velem_bin Pow bits", BinaryOp::Pow, block_pow);
+  check_b("velem_bin LogSumExp bits", BinaryOp::LogSumExp, block_log_sum_exp);
+  check_b("velem_bin LogDiffExp bits", BinaryOp::LogDiffExp,
+          block_log_diff_exp);
+  check_b("velem_bin MultiplyLog bits", BinaryOp::MultiplyLog,
+          block_multiply_log);
+  check_b("velem_bin Atan2 bits", BinaryOp::Atan2, block_atan2);
+  check_b("velem_bin Hypot bits", BinaryOp::Hypot, block_hypot);
+}
+
 }  // namespace
 
 int main() {
@@ -2182,5 +2323,6 @@ int main() {
   check_tier1_special_and_log_callouts();
   check_tier1_all_remaining_and_part1();
   check_log_mix_high_arg_and_logit();
+  check_lockstep_block_math_dispatch();
   return finish("test_block_math_ulp");
 }

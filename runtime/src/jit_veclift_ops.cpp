@@ -9,6 +9,7 @@
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
+#include "stanlir_vm_vec.hpp"
 
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
@@ -569,15 +570,12 @@ bool Emitter::lower_unary(const Op& op) {
         return true;
       }
       // A libm function that cannot throw: call it directly, as the
-      // interpreter's unary_value does. vm_vunary_disjoint runs InvLogit
-      // and Log1pExp over four or more elements through block_math, whose
-      // bits differ from libm's.
-      bool block_math =
-          n >= 4 && (u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp);
-#if defined(__wasm_simd128__)
-      block_math =
-          block_math || (n >= 4 && (u == UnaryOp::Exp || u == UnaryOp::Log));
-#endif
+      // interpreter's unary_value does, unless vmvec::unary_uses_block_math
+      // routes this op and shape through block_math.
+      const int64_t xi = (int64_t)voff(in(op, 0));
+      const int64_t yi = (int64_t)voff(out(op));
+      const bool disjoint = xi + L(in(op, 0)) <= yi || yi + n <= xi;
+      const bool block_math = vmvec::unary_uses_block_math(u, n, disjoint);
       const PureUnary f = block_math ? nullptr : pure_unary(op.sub, op.aux);
       if (f) {
         for (int64_t k = 0; k < n; ++k)
@@ -697,12 +695,16 @@ bool Emitter::lower_binary(const Op& op) {
       return true;
     }
     default: {
-      if (const PureBinary f = pure_binary(op.sub)) {
-        for (int64_t k = 0; k < n; ++k)
-          put(out(op), k,
-              call_pure((const void*)f, kSigBinary,
-                        {el(in(op, 0), k), el(in(op, 1), k)}));
-        return true;
+      const uint8_t strides = static_cast<uint8_t>(
+          ((L(in(op, 0)) == n) ? 2u : 0u) | ((L(in(op, 1)) == n) ? 1u : 0u));
+      if (!vmvec::binary_uses_block_math(bop, n, strides)) {
+        if (const PureBinary f = pure_binary(op.sub)) {
+          for (int64_t k = 0; k < n; ++k)
+            put(out(op), k,
+                call_pure((const void*)f, kSigBinary,
+                          {el(in(op, 0), k), el(in(op, 1), k)}));
+          return true;
+        }
       }
       if (n != 1) return false;
       const Value x = get(in(op, 0)), z = get(in(op, 1));

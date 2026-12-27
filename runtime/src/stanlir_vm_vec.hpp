@@ -297,47 +297,290 @@ struct VmUnaryVRule {
   uint8_t ow;
 };
 
+// Single-source dispatch predicates shared by vm_vunary_disjoint,
+// velem_bin_dispatch, and veclift JIT (jit_veclift_vec.cpp /
+// jit_veclift_ops.cpp) so the interpreter and JIT always pick identical bits.
+inline constexpr bool unary_uses_block_math(UnaryOp u, int64_t len,
+                                            bool disjoint) noexcept {
+  if (!disjoint || len <= 0 ||
+      len > static_cast<int64_t>(std::numeric_limits<int>::max()))
+    return false;
+  if (len >= 4) {
+    if (u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp) return true;
+#if defined(__wasm_simd128__)
+    if (u == UnaryOp::Exp || u == UnaryOp::Log) return true;
+#endif
+  }
+  if (len > kBlockPowMinLen) {
+    switch (u) {
+      case UnaryOp::Logit:
+      case UnaryOp::Log1p:
+      case UnaryOp::Log1m:
+      case UnaryOp::Expm1:
+      case UnaryOp::Sin:
+      case UnaryOp::Cos:
+      case UnaryOp::Tan:
+      case UnaryOp::Atan:
+      case UnaryOp::Asin:
+      case UnaryOp::Acos:
+      case UnaryOp::Sinh:
+      case UnaryOp::Cosh:
+      case UnaryOp::Tanh:
+      case UnaryOp::Erf:
+      case UnaryOp::Erfc:
+      case UnaryOp::Lgamma:
+      case UnaryOp::Digamma:
+      case UnaryOp::Phi:
+      case UnaryOp::InvPhi:
+        return true;
+      default:
+        break;
+    }
+  }
+  return false;
+}
+
+inline constexpr bool binary_uses_block_math(BinaryOp b, int64_t len,
+                                             uint8_t strides) noexcept {
+  if (strides != 3 || len <= kBlockPowMinLen ||
+      len > static_cast<int64_t>(std::numeric_limits<int>::max()) - 1024)
+    return false;
+  switch (b) {
+    case BinaryOp::Pow:
+    case BinaryOp::LogSumExp:
+    case BinaryOp::LogDiffExp:
+    case BinaryOp::MultiplyLog:
+    case BinaryOp::Atan2:
+    case BinaryOp::Hypot:
+      return true;
+    default:
+      return false;
+  }
+}
+
+template <typename Fn>
+inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
+                                    Fn fn) {
+  constexpr uint32_t kMaxChunk = 1u << 20;
+  for (uint32_t off = 0; off < len; off += kMaxChunk) {
+    const int m = static_cast<int>(std::min(kMaxChunk, len - off));
+    fn(xv + off, yv + off, m);
+  }
+}
+
 [[gnu::noinline]] inline void vm_vunary_disjoint(double* __restrict yv,
                                                  const double* __restrict xv,
                                                  uint32_t len, UnaryOp uop,
                                                  uint32_t uaux) {
+  const bool use_block = unary_uses_block_math(uop, len, /*disjoint=*/true);
   switch (uop) {
     case UnaryOp::Neg:
       for (uint32_t n = 0; n < len; ++n) yv[n] = -xv[n];
       break;
     case UnaryOp::Exp:
-#if defined(__wasm_simd128__)
-      if (len >= 4) {
-        stanli::block_math::block_exp(xv, yv, (int)len);
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_exp);
         break;
       }
-#endif
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = unary_value_of<UnaryOp::Exp>(0, xv[n]);
       break;
     case UnaryOp::Log:
-#if defined(__wasm_simd128__)
-      if (len >= 4) {
-        stanli::block_math::block_log(xv, yv, (int)len);
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_log);
         break;
       }
-#endif
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = unary_value_of<UnaryOp::Log>(0, xv[n]);
       break;
     case UnaryOp::InvLogit:
-      if (len >= 4) {
-        stanli::block_math::block_inv_logit(xv, yv, (int)len);
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len,
+                                stanli::block_math::block_inv_logit);
         break;
       }
       for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::inv_logit(xv[n]);
       break;
     case UnaryOp::Log1pExp:
-      if (len >= 4) {
-        stanli::block_math::block_log1p_exp(xv, yv, (int)len);
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len,
+                                stanli::block_math::block_log1p_exp);
         break;
       }
       for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::log1p_exp(xv[n]);
+      break;
+    case UnaryOp::Logit:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_logit);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::logit(xv[n]);
+      break;
+    case UnaryOp::Log1p:
+      if (use_block) {
+        bool ok = true;
+        if (uaux == kLog1pChecked) {
+          for (uint32_t n = 0; n < len; ++n) {
+            if (xv[n] < -1.0) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok) {
+          run_block_unary_chunked(xv, yv, len,
+                                  stanli::block_math::block_log1p_unchecked);
+          break;
+        }
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Log1p>(uaux, xv[n]);
+      break;
+    case UnaryOp::Log1m:
+      if (use_block) {
+        bool ok = true;
+        for (uint32_t n = 0; n < len; ++n) {
+          if (xv[n] > 1.0) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          run_block_unary_chunked(xv, yv, len,
+                                  stanli::block_math::block_log1m_unchecked);
+          break;
+        }
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Log1m>(0, xv[n]);
+      break;
+    case UnaryOp::Expm1:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_expm1);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Expm1>(0, xv[n]);
+      break;
+    case UnaryOp::Sin:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_sin);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::sin(xv[n]);
+      break;
+    case UnaryOp::Cos:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_cos);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::cos(xv[n]);
+      break;
+    case UnaryOp::Tan:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_tan);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::tan(xv[n]);
+      break;
+    case UnaryOp::Atan:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_atan);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::atan(xv[n]);
+      break;
+    case UnaryOp::Asin:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_asin);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::asin(xv[n]);
+      break;
+    case UnaryOp::Acos:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_acos);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::acos(xv[n]);
+      break;
+    case UnaryOp::Sinh:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_sinh);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::sinh(xv[n]);
+      break;
+    case UnaryOp::Cosh:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_cosh);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::cosh(xv[n]);
+      break;
+    case UnaryOp::Tanh:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_tanh);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::tanh(xv[n]);
+      break;
+    case UnaryOp::Erf:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_erf);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n) yv[n] = std::erf(xv[n]);
+      break;
+    case UnaryOp::Erfc:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_erfc);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Erfc>(0, xv[n]);
+      break;
+    case UnaryOp::Lgamma:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_lgamma);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Lgamma>(0, xv[n]);
+      break;
+    case UnaryOp::Digamma:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_digamma);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Digamma>(0, xv[n]);
+      break;
+    case UnaryOp::Phi:
+      if (use_block) {
+        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_phi);
+        break;
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::Phi>(0, xv[n]);
+      break;
+    case UnaryOp::InvPhi:
+      if (use_block) {
+        bool ok = true;
+        for (uint32_t n = 0; n < len; ++n) {
+          if (!(xv[n] >= 0.0 && xv[n] <= 1.0)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          run_block_unary_chunked(xv, yv, len,
+                                  stanli::block_math::block_inv_phi);
+          break;
+        }
+      }
+      for (uint32_t n = 0; n < len; ++n)
+        yv[n] = unary_value_of<UnaryOp::InvPhi>(0, xv[n]);
       break;
     case UnaryOp::Sqrt:
       for (uint32_t n = 0; n < len; ++n) yv[n] = std::sqrt(xv[n]);
@@ -431,11 +674,32 @@ template <BinaryOp OP>
       return;
     default: {
       const uint32_t sa = (strides >> 1) & 1u, sb = strides & 1u;
-      if (bop == BinaryOp::Pow && sa == 1 && sb == 1 &&
-          len > (uint32_t)kBlockPowMinLen &&
-          len <= static_cast<uint32_t>(std::numeric_limits<int>::max())) {
-        block_math::block_pow(av, bv, yv, static_cast<int>(len));
-        return;
+      if (binary_uses_block_math(bop, len, strides)) {
+        const int nb = static_cast<int>(len);
+        // Call directly rather than chunking so block_math's own
+        // run_binary_overlap guard sees the full extent on aliased slices.
+        switch (bop) {
+          case BinaryOp::Pow:
+            block_math::block_pow(av, bv, yv, nb);
+            return;
+          case BinaryOp::LogSumExp:
+            block_math::block_log_sum_exp(av, bv, yv, nb);
+            return;
+          case BinaryOp::LogDiffExp:
+            block_math::block_log_diff_exp(av, bv, yv, nb);
+            return;
+          case BinaryOp::MultiplyLog:
+            block_math::block_multiply_log(av, bv, yv, nb);
+            return;
+          case BinaryOp::Atan2:
+            block_math::block_atan2(av, bv, yv, nb);
+            return;
+          case BinaryOp::Hypot:
+            block_math::block_hypot(av, bv, yv, nb);
+            return;
+          default:
+            break;
+        }
       }
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);

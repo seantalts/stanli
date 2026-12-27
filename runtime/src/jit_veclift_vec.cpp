@@ -1806,9 +1806,10 @@ struct VecGen {
     if (!f) return false;
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
-    if ((BinaryOp)op.sub == BinaryOp::Pow && e.L(a) == n && e.L(c) == n &&
-        n > vmvec::kBlockPowMinLen)
-      return false;  // route through h_velem -> block_math::block_pow
+    const uint8_t strides = static_cast<uint8_t>(((e.L(a) == n) ? 2u : 0u) |
+                                                 ((e.L(c) == n) ? 1u : 0u));
+    if (vmvec::binary_uses_block_math((BinaryOp)op.sub, n, strides))
+      return false;  // route through h_velem -> block_math
     for (ValueId v : {a, c}) {
       if (e.L(v) != 1 && e.L(v) != n) return false;
       if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
@@ -1832,9 +1833,8 @@ struct VecGen {
   // Neg, Fabs and Square over a vector, inline: the interpreter's loops do
   // the one lane operation. The ops that pure_unary gives call it once per
   // element, as vm_vunary_disjoint and vm_vunary_alias call libm, except
-  // where vm_vunary_disjoint runs four or more elements through
-  // block_math, whose bits differ: InvLogit and Log1pExp, and Exp and Log
-  // under wasm SIMD128.
+  // where vmvec::unary_uses_block_math routes the op and shape through
+  // block_math.
   bool inline_unary(const Op& op) {
     const UnaryOp u = (UnaryOp)op.sub;
     const bool lane_op =
@@ -1844,13 +1844,8 @@ struct VecGen {
     if (e.L(x) != n) return false;
     if (overlap(e.voff(y), n, e.voff(x), n) && e.voff(x) != e.voff(y))
       return false;
-    if (!lane_op && n >= 4 && e.voff(x) != e.voff(y)) {
-      bool block_math = u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp;
-#if defined(__wasm_simd128__)
-      block_math = block_math || u == UnaryOp::Exp || u == UnaryOp::Log;
-#endif
-      if (block_math) return false;
-    }
+    if (!lane_op && vmvec::unary_uses_block_math(u, n, e.voff(x) != e.voff(y)))
+      return false;  // route through h_velem -> block_math
     const PureUnary f = lane_op ? nullptr : pure_unary(op.sub, op.aux);
     if (!lane_op && !f) return false;
     in_mem(x);
