@@ -214,19 +214,40 @@ const Fixture* find(const std::vector<Fixture>& fixtures, const char* name) {
   return nullptr;
 }
 
-void test_corpus_equivalence(const std::vector<Fixture>& fixtures) {
+struct Shard {
+  int index = 0;
+  int count = 1;
+};
+
+bool threads_settle_to(int baseline);
+
+void test_corpus_equivalence(
+    const std::vector<Fixture>& fixtures, Shard shard,
+    std::vector<std::pair<const Fixture*, std::string>>* gq_refs) {
   int with_wa = 0, with_wa_shallow = 0, ran_parallel = 0, ran_by_default = 0,
       threw = 0;
   int visited = 0;
+  bool thread_leak = false;
   for (size_t i = 0; i < fixtures.size(); i += kStride) {
+    if (static_cast<int>((i / kStride) % static_cast<size_t>(shard.count)) !=
+        shard.index)
+      continue;
     const Fixture& f = fixtures[i];
     ++visited;
     const Run seq = construct_sequential(f);
+    const int before_threads = live_threads();
     const Run par = construct_parallel(f);
+    if (!thread_leak && before_threads >= 0 &&
+        !threads_settle_to(before_threads)) {
+      expect(false, "construction left a thread behind: " + f.name);
+      thread_leak = true;
+    }
     const Run fallback = construct(f);
     expect_same("parallel vs sequential: " + f.name, par.text, seq.text);
     expect_same("default vs sequential: " + f.name, fallback.text, seq.text);
     expect(!seq.parallel, "forced sequential stays on one thread: " + f.name);
+    if (seq.has_write_array && f.name != "wapar_deep")
+      gq_refs->emplace_back(&f, seq.text);
     with_wa += par.has_write_array;
     ran_parallel += par.parallel;
     ran_by_default += fallback.parallel;
@@ -243,11 +264,13 @@ void test_corpus_equivalence(const std::vector<Fixture>& fixtures) {
                  f.name);
   }
   std::printf(
-      "corpus: %d of %zu fixtures, %d with write_array, %d lowered in "
-      "parallel when forced, %d by default, %d refused\n",
-      visited, fixtures.size(), with_wa, ran_parallel, ran_by_default, threw);
-  expect(with_wa >= 100 / static_cast<int>(kStride),
-         "enough fixtures reach write_array");
+      "corpus: %d of %zu fixtures (shard %d/%d), %d with write_array, %d "
+      "lowered in parallel when forced, %d by default, %d refused\n",
+      visited, fixtures.size(), shard.index, shard.count, with_wa,
+      ran_parallel, ran_by_default, threw);
+  const int min_wa = std::max(
+      1, 100 / static_cast<int>(kStride * static_cast<size_t>(shard.count)));
+  expect(with_wa >= min_wa, "enough fixtures reach write_array");
   expect(ran_parallel == (kThreaded ? with_wa_shallow : 0),
          "every write_array of the corpus took the forced path");
   expect(ran_by_default < with_wa,
@@ -386,7 +409,7 @@ void test_data_payload() {
          "payload counts the real and integer arrays an entry holds");
 }
 
-void test_gates(const std::vector<Fixture>& fixtures) {
+void test_gates(const std::vector<Fixture>& fixtures, Shard shard) {
   const Fixture* model = nullptr;
   for (const Fixture& f : fixtures)
     if (f.name == "conj") model = &f;
@@ -396,7 +419,13 @@ void test_gates(const std::vector<Fixture>& fixtures) {
   expect(alone.parallel == kThreaded, "conj parallel when forced");
   {
     // Dump file numbers advance across both lowerings in order.
-    const fs::path dir = fs::temp_directory_path() / "stanli_wa_parallel_dump";
+    const fs::path dir =
+        fs::temp_directory_path() /
+        ("stanli_wa_parallel_dump_" +
+         std::to_string(
+             std::chrono::steady_clock::now().time_since_epoch().count()) +
+         "_" + std::to_string(shard.index) + "_" +
+         std::to_string(shard.count));
     fs::remove_all(dir);
     const Run dumped =
         construct(*model, 1, true, ParallelWriteArray::Force, dir.string());
@@ -415,19 +444,6 @@ bool threads_settle_to(int baseline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(5));
   }
   return false;
-}
-
-void test_threads_joined(const std::vector<Fixture>& fixtures) {
-  const int before = live_threads();
-  if (before < 0) return;
-  for (size_t i = 0; i < fixtures.size(); i += kStride) {
-    const Fixture& f = fixtures[i];
-    construct_parallel(f, 1, false);
-    if (!threads_settle_to(before)) {
-      expect(false, "construction left a thread behind: " + f.name);
-      return;
-    }
-  }
 }
 
 bool same_thrown_both_ways(const Fixture& f, const std::string& what,
@@ -719,21 +735,15 @@ void test_helper_threads_floating_point(const std::vector<Fixture>& fixtures) {
   expect_same("intbcast on the write_array worker vs inline", worker, here);
 }
 
-void test_concurrent_constructions(const std::vector<Fixture>& fixtures) {
+void test_concurrent_constructions(
+    const std::vector<std::pair<const Fixture*, std::string>>& gq_refs,
+    Shard shard) {
   if (!stanli::thread_safe_build()) return;
-  std::vector<const Fixture*> with_gq;
-  std::map<std::string, std::string> reference;
-  for (const Fixture& f : fixtures) {
-    const Run r = construct_sequential(f);
-    // Reading wapar_deep's MIR needs more stack than a std::thread has.
-    if (!r.has_write_array || f.name == "wapar_deep") continue;
-    with_gq.push_back(&f);
-    reference[f.name] = r.text;
-  }
-  expect(!with_gq.empty(), "concurrent test has models");
-  if (with_gq.empty()) return;
+  expect(!gq_refs.empty(), "concurrent test has models");
+  if (gq_refs.empty()) return;
 
   constexpr int kThreads = 6;
+  constexpr size_t kSameModelRepeats = 12;
   std::mutex out_mutex;
   std::atomic<int> mismatches{0}, constructed{0};
   // C++ starts a std::thread with its creator's floating-point environment;
@@ -741,12 +751,16 @@ void test_concurrent_constructions(const std::vector<Fixture>& fixtures) {
   const auto control_word = stanli::detail::X87ControlWord::of_this_thread();
   const auto worker = [&](int id, bool same_model) {
     control_word.apply_to_this_thread();
-    for (size_t i = 0; i < with_gq.size(); i += 2 * kStride) {
-      const Fixture& f =
-          same_model ? *with_gq[0] : *with_gq[(i + id) % with_gq.size()];
+    const size_t limit = same_model ? std::min(kSameModelRepeats, gq_refs.size())
+                                    : gq_refs.size();
+    const size_t step = same_model ? 1 : 2;
+    for (size_t i = 0; i < limit; i += step) {
+      const size_t idx =
+          same_model ? 0 : (i + static_cast<size_t>(id)) % gq_refs.size();
+      const Fixture& f = *gq_refs[idx].first;
       const Run r = construct(f, 1, true, ParallelWriteArray::Force);
       ++constructed;
-      if (r.text != reference[f.name]) {
+      if (r.text != gq_refs[idx].second) {
         ++mismatches;
         std::lock_guard<std::mutex> lock(out_mutex);
         std::printf("FAIL concurrent construction of %s differs\n",
@@ -755,14 +769,15 @@ void test_concurrent_constructions(const std::vector<Fixture>& fixtures) {
     }
   };
   for (const bool same_model : {true, false}) {
+    if (same_model && shard.index != 0) continue;
     std::vector<std::thread> threads;
     for (int t = 0; t < kThreads; ++t)
       threads.emplace_back(worker, t, same_model);
     for (auto& t : threads) t.join();
   }
   expect(mismatches == 0, "concurrent constructions match sequential ones");
-  std::printf("concurrent: %d constructions on %d threads\n",
-              constructed.load(), kThreads);
+  std::printf("concurrent: %d constructions on %d threads (shard %d/%d)\n",
+              constructed.load(), kThreads, shard.index, shard.count);
 }
 
 }  // namespace
@@ -773,15 +788,28 @@ int main(int argc, char** argv) {
   std::setvbuf(stdout, nullptr, _IOLBF, 0);
   const std::vector<Fixture> fixtures = load_fixtures();
   expect(fixtures.size() > 100, "fixtures found");
-  if (argc > 1 && std::string(argv[1]) == "--switches") {
-    test_environment_switch(fixtures);
-    test_bridgestan_facade(fixtures);
-    if (failures) {
-      std::printf("%d failure(s)\n", failures);
-      return 1;
+  Shard shard;
+  for (int i = 1; i < argc; ++i) {
+    const std::string arg(argv[i]);
+    if (arg == "--switches" && argc == 2) {
+      test_environment_switch(fixtures);
+      test_bridgestan_facade(fixtures);
+      if (failures) {
+        std::printf("%d failure(s)\n", failures);
+        return 1;
+      }
+      std::printf("OK\n");
+      return 0;
     }
-    std::printf("OK\n");
-    return 0;
+    char extra = 0;
+    if (arg != "--shard" || i + 1 == argc ||
+        std::sscanf(argv[++i], "%d/%d%c", &shard.index, &shard.count, &extra) !=
+            2 ||
+        shard.count <= 0 || shard.index < 0 || shard.index >= shard.count) {
+      std::fprintf(stderr,
+                   "usage: test_wa_parallel [--switches | --shard I/N]\n");
+      return 2;
+    }
   }
   const auto start = std::chrono::steady_clock::now();
   const auto phase = [&](const char* name) {
@@ -790,26 +818,27 @@ int main(int argc, char** argv) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
             .count());
   };
+  std::vector<std::pair<const Fixture*, std::string>> gq_refs;
   phase("corpus equivalence");
-  test_corpus_equivalence(fixtures);
-  phase("default choice");
-  test_default_choice(fixtures);
-  phase("deep nesting");
-  test_deep_nesting(fixtures);
-  phase("data payload");
-  test_data_payload();
-  phase("gates");
-  test_gates(fixtures);
-  phase("threads joined");
-  test_threads_joined(fixtures);
-  phase("errors");
-  test_errors(fixtures);
-  phase("worker");
-  test_worker();
-  phase("helper threads floating point");
-  test_helper_threads_floating_point(fixtures);
+  test_corpus_equivalence(fixtures, shard, &gq_refs);
+  if (shard.index == 0) {
+    phase("default choice");
+    test_default_choice(fixtures);
+    phase("deep nesting");
+    test_deep_nesting(fixtures);
+    phase("data payload");
+    test_data_payload();
+    phase("gates");
+    test_gates(fixtures, shard);
+    phase("errors");
+    test_errors(fixtures);
+    phase("worker");
+    test_worker();
+    phase("helper threads floating point");
+    test_helper_threads_floating_point(fixtures);
+  }
   phase("concurrent constructions");
-  test_concurrent_constructions(fixtures);
+  test_concurrent_constructions(gq_refs, shard);
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;
