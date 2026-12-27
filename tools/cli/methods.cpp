@@ -23,12 +23,45 @@ namespace stanli::cli {
 
 namespace {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CLI_M_NOINLINE __attribute__((noinline))
+#else
+#define CLI_M_NOINLINE
+#endif
+
 constexpr size_t kErrLen = 4096;
+
+CLI_M_NOINLINE std::string join_key(const char* prefix, const char* suffix) {
+  std::string k(prefix);
+  k += suffix;
+  return k;
+}
+
+CLI_M_NOINLINE int64_t key_int(const Arguments& a, const char* prefix,
+                               const char* suffix, int64_t min_v) {
+  return int_arg(a, join_key(prefix, suffix), min_v);
+}
+
+CLI_M_NOINLINE double key_real(const Arguments& a, const char* prefix,
+                               const char* suffix) {
+  return a.real(join_key(prefix, suffix));
+}
+
+CLI_M_NOINLINE bool key_flag(const Arguments& a, const char* prefix,
+                             const char* suffix) {
+  return a.flag(join_key(prefix, suffix));
+}
+
+CLI_M_NOINLINE const std::string& key_text(const Arguments& a,
+                                           const char* prefix,
+                                           const char* suffix) {
+  return a.text(join_key(prefix, suffix));
+}
 
 // A model built through the C API.
 class Model {
  public:
-  Model(const Invocation& inv, uint32_t seed) {
+  CLI_M_NOINLINE Model(const Invocation& inv, uint32_t seed) {
     const std::string mir = compile_model_source(inv);
     const std::string data = read_data_json(inv.args);
     stanli_model_opts opts;
@@ -132,8 +165,8 @@ class Model {
 // opens (and truncates) the files, so build it only after reading them.
 class MethodOutput {
  public:
-  MethodOutput(const Invocation& inv, int n_chains,
-               const std::vector<std::string>& paths)
+  CLI_M_NOINLINE MethodOutput(const Invocation& inv, int n_chains,
+                              const std::vector<std::string>& paths)
       : digits_(output_digits(inv.args)) {
     if (inv.to_file()) {
       for (int c = 0; c < n_chains; ++c) {
@@ -149,8 +182,8 @@ class MethodOutput {
     }
   }
 
-  void header(const std::vector<std::string>& prefix,
-              const std::vector<std::string>& names) {
+  CLI_M_NOINLINE void header(const std::vector<std::string>& prefix,
+                             const std::vector<std::string>& names) {
     std::string line;
     for (const auto* list : {&prefix, &names})
       for (const auto& name : *list) line += (line.empty() ? "" : ",") + name;
@@ -163,8 +196,8 @@ class MethodOutput {
   }
 
   // Writes one row: `prefix` values, then `n` values from `row`.
-  void row(int chain, const std::vector<double>& prefix, const double* row,
-           int64_t n) {
+  CLI_M_NOINLINE void row(int chain, const std::vector<double>& prefix,
+                          const double* row, int64_t n) {
     auto& w = *writers_[files_.empty() ? 0 : (size_t)chain];
     for (double v : prefix) w.value(v);
     for (int64_t i = 0; i < n; ++i) w.value(row[i]);
@@ -172,7 +205,7 @@ class MethodOutput {
   }
 
   // A `#` line in a chain's file; nothing on stdout, where only CSV goes.
-  void comment(int chain, const std::string& text) {
+  CLI_M_NOINLINE void comment(int chain, const std::string& text) {
     if (files_.empty()) return;
     writers_[(size_t)chain]->flush();
     files_[(size_t)chain]->write(text);
@@ -256,16 +289,16 @@ void report_draws(const Invocation& inv, const std::vector<double>& values,
   std::fprintf(stderr, "%s", stanli::format_diagnostics(fd).c_str());
 }
 
-int run_fixed_param(const Invocation& inv) {
+CLI_M_NOINLINE int run_fixed_param(const Invocation& inv) {
   const Arguments& a = inv.args;
-  const std::string s = "method/sample";
+  static constexpr const char* kS = "method/sample";
   stanli_fixed_param_opts o;
   stanli_fixed_param_opts_init(&o);
   o.seed = seed_of(a);
-  o.chains = int_arg(a, s + "/num_chains", 1);
+  o.chains = key_int(a, kS, "/num_chains", 1);
   o.chain_id = first_chain_id(a, o.chains);
-  o.samples = int_arg(a, s + "/num_samples", 0);
-  o.thin = int_arg(a, s + "/thin", 1);
+  o.samples = key_int(a, kS, "/num_samples", 0);
+  o.thin = key_int(a, kS, "/thin", 1);
   o.refresh = inv.to_file() ? int_arg(a, "output/refresh", 0) : 0;
   std::string init_file;
   init_radius_of(a, o.init_radius, init_file);
@@ -313,28 +346,34 @@ int run_fixed_param(const Invocation& inv) {
 }
 
 // L-BFGS's controls under `path`, which optimize and pathfinder share.
-template <typename Opts>
-void lbfgs_controls(const Arguments& a, const std::string& path, Opts& o) {
-  o.init_alpha = a.real(path + "/init_alpha");
-  o.tol_obj = a.real(path + "/tol_obj");
-  o.tol_rel_obj = a.real(path + "/tol_rel_obj");
-  o.tol_grad = a.real(path + "/tol_grad");
-  o.tol_rel_grad = a.real(path + "/tol_rel_grad");
-  o.tol_param = a.real(path + "/tol_param");
-  o.history_size = int_arg(a, path + "/history_size", 1);
+CLI_M_NOINLINE void read_lbfgs_controls(const Arguments& a, const char* path,
+                                        double* init_alpha, double* tol_obj,
+                                        double* tol_rel_obj, double* tol_grad,
+                                        double* tol_rel_grad, double* tol_param,
+                                        int32_t* history_size) {
+  *init_alpha = key_real(a, path, "/init_alpha");
+  *tol_obj = key_real(a, path, "/tol_obj");
+  *tol_rel_obj = key_real(a, path, "/tol_rel_obj");
+  *tol_grad = key_real(a, path, "/tol_grad");
+  *tol_rel_grad = key_real(a, path, "/tol_rel_grad");
+  *tol_param = key_real(a, path, "/tol_param");
+  *history_size = (int32_t)key_int(a, path, "/history_size", 1);
 }
 
 // The optimize options from the arguments, with `jacobian` as given.
-stanli_optimize_opts optimize_opts(const Arguments& a, bool jacobian) {
-  const std::string p = "method/optimize";
+CLI_M_NOINLINE stanli_optimize_opts optimize_opts(const Arguments& a,
+                                                  bool jacobian) {
+  static constexpr const char* kP = "method/optimize";
   stanli_optimize_opts o;
   stanli_optimize_opts_init(&o);
   o.seed = seed_of(a);
   o.chain_id = chain_id_of(a);
   o.jacobian = jacobian;
   if (a.method() == "optimize") {
-    o.iter = int_arg(a, p + "/iter", 1);
-    lbfgs_controls(a, p + "/algorithm/lbfgs", o);
+    o.iter = key_int(a, kP, "/iter", 1);
+    read_lbfgs_controls(a, "method/optimize/algorithm/lbfgs", &o.init_alpha,
+                        &o.tol_obj, &o.tol_rel_obj, &o.tol_grad,
+                        &o.tol_rel_grad, &o.tol_param, &o.history_size);
   }
   std::string unused;
   init_radius_of(a, o.init_radius, unused);
@@ -343,13 +382,13 @@ stanli_optimize_opts optimize_opts(const Arguments& a, bool jacobian) {
   return o;
 }
 
-int run_optimize(const Invocation& inv) {
+CLI_M_NOINLINE int run_optimize(const Invocation& inv) {
   const Arguments& a = inv.args;
-  const std::string p = "method/optimize";
-  require(!a.flag(p + "/save_iterations"),
+  static constexpr const char* kP = "method/optimize";
+  require(!key_flag(a, kP, "/save_iterations"),
           "save_iterations=1 is not supported: stanli's optimize reports "
           "only the optimum");
-  stanli_optimize_opts o = optimize_opts(a, a.flag(p + "/jacobian"));
+  stanli_optimize_opts o = optimize_opts(a, key_flag(a, kP, "/jacobian"));
   const auto paths = planned_outputs(inv, 1);
   Model model(inv, o.seed);
   const auto init = init_point(model, a, o.init_radius);
@@ -378,24 +417,25 @@ int run_optimize(const Invocation& inv) {
   return 0;
 }
 
-int run_variational(const Invocation& inv) {
+CLI_M_NOINLINE int run_variational(const Invocation& inv) {
   const Arguments& a = inv.args;
-  const std::string p = "method/variational";
+  static constexpr const char* kP = "method/variational";
   stanli_variational_opts o;
   stanli_variational_opts_init(&o);
   o.seed = seed_of(a);
   o.chain_id = chain_id_of(a);
-  o.algorithm = a.text(p + "/algorithm") == "fullrank" ? STANLI_ADVI_FULLRANK
-                                                       : STANLI_ADVI_MEANFIELD;
-  o.iter = int_arg(a, p + "/iter", 1);
-  o.grad_samples = int_arg(a, p + "/grad_samples", 1);
-  o.elbo_samples = int_arg(a, p + "/elbo_samples", 1);
-  o.eta = a.real(p + "/eta");
-  o.adapt_engaged = a.flag(p + "/adapt/engaged");
-  o.adapt_iter = int_arg(a, p + "/adapt/iter", 1);
-  o.tol_rel_obj = a.real(p + "/tol_rel_obj");
-  o.eval_elbo = int_arg(a, p + "/eval_elbo", 1);
-  o.output_samples = int_arg(a, p + "/output_samples", 1);
+  o.algorithm = key_text(a, kP, "/algorithm") == "fullrank"
+                    ? STANLI_ADVI_FULLRANK
+                    : STANLI_ADVI_MEANFIELD;
+  o.iter = key_int(a, kP, "/iter", 1);
+  o.grad_samples = key_int(a, kP, "/grad_samples", 1);
+  o.elbo_samples = key_int(a, kP, "/elbo_samples", 1);
+  o.eta = key_real(a, kP, "/eta");
+  o.adapt_engaged = key_flag(a, kP, "/adapt/engaged");
+  o.adapt_iter = key_int(a, kP, "/adapt/iter", 1);
+  o.tol_rel_obj = key_real(a, kP, "/tol_rel_obj");
+  o.eval_elbo = key_int(a, kP, "/eval_elbo", 1);
+  o.output_samples = key_int(a, kP, "/output_samples", 1);
   std::string unused;
   init_radius_of(a, o.init_radius, unused);
   char err[kErrLen] = {0};
@@ -437,15 +477,15 @@ int run_variational(const Invocation& inv) {
   return 0;
 }
 
-int run_pathfinder(const Invocation& inv) {
+CLI_M_NOINLINE int run_pathfinder(const Invocation& inv) {
   const Arguments& a = inv.args;
-  const std::string p = "method/pathfinder";
-  const int64_t paths = a.integer(p + "/num_paths");
+  static constexpr const char* kP = "method/pathfinder";
+  const int64_t paths = a.integer(join_key(kP, "/num_paths"));
   require(paths == 1,
           "num_paths=" + std::to_string(paths) +
               " is not supported: stanli runs single-path Pathfinder only "
               "(Stan 2.40's multi-path service is unsafe); use num_paths=1");
-  require(!a.flag(p + "/save_single_paths"),
+  require(!key_flag(a, kP, "/save_single_paths"),
           "save_single_paths=1 is not supported; with one path the output "
           "file holds that path's draws");
   stanli_pathfinder_opts o;
@@ -453,13 +493,15 @@ int run_pathfinder(const Invocation& inv) {
   o.seed = seed_of(a);
   o.chain_id = chain_id_of(a);
   o.num_paths = 1;
-  o.num_draws = int_arg(a, p + "/num_draws", 1);
-  o.num_psis_draws = int_arg(a, p + "/num_psis_draws", 1);
-  o.num_elbo_draws = int_arg(a, p + "/num_elbo_draws", 1);
-  o.max_lbfgs_iters = int_arg(a, p + "/max_lbfgs_iters", 1);
-  lbfgs_controls(a, p, o);
-  o.psis_resample = a.flag(p + "/psis_resample");
-  o.calculate_lp = a.flag(p + "/calculate_lp");
+  o.num_draws = key_int(a, kP, "/num_draws", 1);
+  o.num_psis_draws = key_int(a, kP, "/num_psis_draws", 1);
+  o.num_elbo_draws = key_int(a, kP, "/num_elbo_draws", 1);
+  o.max_lbfgs_iters = key_int(a, kP, "/max_lbfgs_iters", 1);
+  read_lbfgs_controls(a, kP, &o.init_alpha, &o.tol_obj, &o.tol_rel_obj,
+                      &o.tol_grad, &o.tol_rel_grad, &o.tol_param,
+                      &o.history_size);
+  o.psis_resample = key_flag(a, kP, "/psis_resample");
+  o.calculate_lp = key_flag(a, kP, "/calculate_lp");
   o.refresh = inv.to_file() ? int_arg(a, "output/refresh", 0) : 0;
   std::string unused;
   init_radius_of(a, o.init_radius, unused);
@@ -537,15 +579,15 @@ std::vector<double> laplace_mode(const Invocation& inv, const Model& model,
   return model.unconstrain(model.parameters_json(csv, csv.n_rows() - 1));
 }
 
-int run_laplace(const Invocation& inv) {
+CLI_M_NOINLINE int run_laplace(const Invocation& inv) {
   const Arguments& a = inv.args;
-  const std::string p = "method/laplace";
+  static constexpr const char* kP = "method/laplace";
   stanli_laplace_opts o;
   stanli_laplace_opts_init(&o);
   o.seed = seed_of(a);
-  o.draws = int_arg(a, p + "/draws", 1);
-  o.jacobian = a.flag(p + "/jacobian");
-  o.calculate_lp = a.flag(p + "/calculate_lp");
+  o.draws = key_int(a, kP, "/draws", 1);
+  o.jacobian = key_flag(a, kP, "/jacobian");
+  o.calculate_lp = key_flag(a, kP, "/calculate_lp");
   o.refresh = inv.to_file() ? int_arg(a, "output/refresh", 0) : 0;
   char err[kErrLen] = {0};
   if (stanli_laplace_opts_check(&o, err, sizeof err)) throw UsageError(err);
@@ -578,14 +620,14 @@ int run_laplace(const Invocation& inv) {
   return 0;
 }
 
-int run_generate_quantities(const Invocation& inv) {
+CLI_M_NOINLINE int run_generate_quantities(const Invocation& inv) {
   const Arguments& a = inv.args;
-  const std::string p = "method/generate_quantities";
-  const std::string& fitted = a.text(p + "/fitted_params");
+  static constexpr const char* kP = "method/generate_quantities";
+  const std::string& fitted = key_text(a, kP, "/fitted_params");
   require(!fitted.empty(),
           "generate_quantities needs fitted_params=FILE.csv, the draws to "
           "generate from");
-  const int n_chains = int_arg(a, p + "/num_chains", 1);
+  const int n_chains = key_int(a, kP, "/num_chains", 1);
   const uint32_t seed = seed_of(a);
   const int id = first_chain_id(a, n_chains);
   const auto paths = planned_outputs(inv, n_chains);
@@ -639,6 +681,8 @@ int run_generate_quantities(const Invocation& inv) {
   if (equal) report_draws(inv, all, n_chains, inputs[0].n_draws(), names);
   return 0;
 }
+
+#undef CLI_M_NOINLINE
 
 }  // namespace
 

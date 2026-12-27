@@ -2,6 +2,7 @@
 #include "veclift/ir.hpp"
 
 #include <cinttypes>
+#include <cstdarg>
 #include <cstdio>
 
 #include "veclift/semantics.hpp"
@@ -626,7 +627,50 @@ DomOrder dom_order(const std::vector<uint32_t>& idom,
 // --- verify -----------------------------------------------------------------
 
 namespace {
-std::string vname(uint32_t v) { return "v" + std::to_string(v); }
+#if defined(__GNUC__) || defined(__clang__)
+#define VECLIFT_IR_COLD __attribute__((noinline, cold))
+#else
+#define VECLIFT_IR_COLD
+#endif
+
+VECLIFT_IR_COLD bool failf(std::string* err, const char* fmt, ...) {
+  if (err) {
+    char buf[192];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    *err = buf;
+  }
+  return false;
+}
+
+VECLIFT_IR_COLD bool fail_at(std::string* err, const Function& fn, uint32_t v,
+                             const char* fmt, ...) {
+  if (err) {
+    char buf[224];
+    int n = std::snprintf(buf, sizeof buf, "v%u (%s): ", v,
+                          op_name(fn.insts[v].op));
+    if (n > 0 && (size_t)n < sizeof buf) {
+      va_list ap;
+      va_start(ap, fmt);
+      std::vsnprintf(buf + n, sizeof buf - (size_t)n, fmt, ap);
+      va_end(ap);
+    }
+    *err = buf;
+  }
+  return false;
+}
+
+VECLIFT_IR_COLD void appendf(std::string& s, const char* fmt, ...) {
+  char buf[128];
+  va_list ap;
+  va_start(ap, fmt);
+  const int n = std::vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  if (n > 0) s.append(buf, (size_t)n < sizeof buf ? (size_t)n : sizeof buf - 1);
+}
+#undef VECLIFT_IR_COLD
 }  // namespace
 
 namespace {
@@ -675,14 +719,10 @@ int op_arity(Op op) {
 }  // namespace
 
 bool verify(const Function& fn, std::string* err) {
-  auto fail = [err](const std::string& m) {
-    if (err) *err = m;
-    return false;
-  };
   const size_t ni = fn.insts.size(), nb = fn.blocks.size();
-  if (nb == 0) return fail("no blocks");
+  if (nb == 0) return failf(err, "no blocks");
   if (fn.lanes < 1 || fn.lanes > 8 || (fn.lanes & (fn.lanes - 1)))
-    return fail("lanes must be 1, 2, 4 or 8");
+    return failf(err, "lanes must be 1, 2, 4 or 8");
   // Where each value is defined: block and position (-1 for a param).
   std::vector<uint32_t> def_block(ni, kNone);
   std::vector<int32_t> def_pos(ni, 0);
@@ -693,23 +733,21 @@ bool verify(const Function& fn, std::string* err) {
       if (v >= ni || fn.insts[v].op != Op::Param || fn.insts[v].a != b ||
           fn.insts[v].b != i || fn.insts[v].type == Type::Void ||
           (unsigned)fn.insts[v].type >= (unsigned)kNumTypes)
-        return fail("block " + std::to_string(b) + ": bad param");
-      if (def_block[v] != kNone) return fail(vname(v) + " defined twice");
+        return failf(err, "block %u: bad param", b);
+      if (def_block[v] != kNone) return failf(err, "v%u defined twice", v);
       def_block[v] = b;
       def_pos[v] = -1;
     }
-    if (bd.insts.empty())
-      return fail("block " + std::to_string(b) + " has no terminator");
+    if (bd.insts.empty()) return failf(err, "block %u has no terminator", b);
     for (size_t i = 0; i < bd.insts.size(); ++i) {
       const uint32_t v = bd.insts[i];
-      if (v >= ni) return fail("bad instruction id");
-      if (def_block[v] != kNone) return fail(vname(v) + " placed twice");
+      if (v >= ni) return failf(err, "bad instruction id");
+      if (def_block[v] != kNone) return failf(err, "v%u placed twice", v);
       def_block[v] = b;
       def_pos[v] = (int32_t)i;
       const bool last = i + 1 == bd.insts.size();
       if (is_terminator(fn.insts[v].op) != last)
-        return fail("block " + std::to_string(b) +
-                    ": terminator must be last and only last");
+        return failf(err, "block %u: terminator must be last and only last", b);
     }
   }
   // Structure first: types, op codes, branch targets, extra-pool ranges
@@ -724,24 +762,24 @@ bool verify(const Function& fn, std::string* err) {
     }
     return s.args.size() < 32 && (s.ptr_args >> s.args.size()) != 0;
   };
-  if (bad_sig(fn.sig)) return fail("bad type in the signature");
+  if (bad_sig(fn.sig)) return failf(err, "bad type in the signature");
   for (const Sig& s : fn.sigs)
-    if (bad_sig(s)) return fail("bad type in a call signature");
+    if (bad_sig(s)) return failf(err, "bad type in a call signature");
   // Every Alloca, placed or not: the interpreter and the allocator lay out
   // frames from the whole instruction list.
   for (uint32_t v = 0; v < ni; ++v) {
     const Inst& in = fn.insts[v];
     if (in.op == Op::Alloca && (in.a == 0 || in.a > kMaxFrameBytes ||
                                 in.b == 0 || (in.b & (in.b - 1)) || in.b > 16))
-      return fail(vname(v) + " (Alloca): alloca size/alignment");
+      return fail_at(err, fn, v, "alloca size/alignment");
   }
   const uint64_t ne = fn.extra.size();
   for (uint32_t b = 0; b < nb; ++b)
     for (uint32_t v : fn.blocks[b].insts) {
       const Inst& in = fn.insts[v];
       if ((unsigned)in.op >= (unsigned)Op::NumOps)
-        return fail(vname(v) + ": bad op");
-      if (bad_type(in.type)) return fail(vname(v) + ": bad type");
+        return failf(err, "v%u: bad op", v);
+      if (bad_type(in.type)) return failf(err, "v%u: bad type", v);
       bool ok = true;
       switch (in.op) {
         case Op::Call:
@@ -775,19 +813,17 @@ bool verify(const Function& fn, std::string* err) {
           break;
         }
       }
-      if (!ok) return fail(vname(v) + " (" + op_name(in.op) + "): malformed");
+      if (!ok) return fail_at(err, fn, v, "malformed");
       for_each_operand(fn, in, [&](uint32_t u) { ok = ok && u < ni; });
-      if (!ok)
-        return fail(vname(v) + " (" + op_name(in.op) +
-                    "): operand out of range");
+      if (!ok) return fail_at(err, fn, v, "operand out of range");
     }
   if (fn.blocks[0].params.size() != fn.sig.args.size())
-    return fail("entry params do not match the signature");
+    return failf(err, "entry params do not match the signature");
   for (size_t i = 0; i < fn.sig.args.size(); ++i)
     if (fn.insts[fn.blocks[0].params[i]].type != fn.sig.args[i] ||
         is_vector(fn.sig.args[i]))
-      return fail("entry param type mismatch");
-  if (is_vector(fn.sig.ret)) return fail("vector return type");
+      return failf(err, "entry param type mismatch");
+  if (is_vector(fn.sig.ret)) return failf(err, "vector return type");
 
   const std::vector<uint32_t> order = rpo(fn);
   const std::vector<uint32_t> idom = dominators(fn, order);
@@ -801,8 +837,6 @@ bool verify(const Function& fn, std::string* err) {
     for (size_t i = 0; i < bd.insts.size(); ++i) {
       const uint32_t v = bd.insts[i];
       const Inst& in = fn.insts[v];
-      // The message prefix, built only on failure.
-      auto at = [&]() { return vname(v) + " (" + op_name(in.op) + "): "; };
       bool bad = false;
       for_each_operand(fn, in, [&](uint32_t u) {
         if (bad) return;
@@ -816,11 +850,11 @@ bool verify(const Function& fn, std::string* err) {
           bad = true;
         if (fn.insts[u].type == Type::Void) bad = true;
       });
-      if (bad) return fail(at() + "operand does not dominate its use");
+      if (bad) return fail_at(err, fn, v, "operand does not dominate its use");
       Type src = Type::Void;
       switch (in.op) {
         case Op::Param:
-          return fail(at() + "param inside a block body");
+          return fail_at(err, fn, v, "param inside a block body");
         case Op::Add:
         case Op::Sub:
         case Op::Mul:
@@ -830,15 +864,16 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Xor:
         case Op::Ashr:
           if (T(in.a) != in.type || T(in.b) != in.type)
-            return fail(at() + "operand types");
+            return fail_at(err, fn, v, "operand types");
           break;
         case Op::Shl:
         case Op::Lshr:
           if (in.type == Type::I64V) {
             if (T(in.a) != in.type || fn.insts[in.b].op != Op::ConstI64)
-              return fail(at() + "i64v shifts take a constant i64 count");
+              return fail_at(err, fn, v,
+                             "i64v shifts take a constant i64 count");
           } else if (T(in.a) != in.type || T(in.b) != in.type) {
-            return fail(at() + "operand types");
+            return fail_at(err, fn, v, "operand types");
           }
           break;
         case Op::Neg:
@@ -849,29 +884,29 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Trunc:
         case Op::Round:
         case Op::RoundEven:
-          if (T(in.a) != in.type) return fail(at() + "operand type");
+          if (T(in.a) != in.type) return fail_at(err, fn, v, "operand type");
           break;
         case Op::Fma:
           if (T(in.a) != in.type || T(in.b) != in.type || T(in.c) != in.type ||
               in.aux > 3)
-            return fail(at() + "operand types");
+            return fail_at(err, fn, v, "operand types");
           break;
         case Op::Cmp:
           src = T(in.a);
           if (T(in.b) != src || in.aux > (uint8_t)Cond::Uno)
-            return fail(at() + "operand types");
+            return fail_at(err, fn, v, "operand types");
           if (is_float(src) ? (in.aux >= (uint8_t)Cond::Ult &&
                                in.aux <= (uint8_t)Cond::Uge)
                             : in.aux >= (uint8_t)Cond::Ord)
-            return fail(at() + "condition does not apply to this type");
+            return fail_at(err, fn, v, "condition does not apply to this type");
           break;
         case Op::Select:
           if (T(in.a) != Type::I32 || T(in.b) != in.type || T(in.c) != in.type)
-            return fail(at() + "operand types");
+            return fail_at(err, fn, v, "operand types");
           break;
         case Op::Vselect:
           if (T(in.a) != Type::MV || T(in.b) != in.type || T(in.c) != in.type)
-            return fail(at() + "operand types");
+            return fail_at(err, fn, v, "operand types");
           break;
         case Op::Bitcast:
         case Op::Sext:
@@ -889,12 +924,12 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Vmovemask:
           src = T(in.a);
           if (in.op == Op::Vextract && in.aux >= fn.lanes)
-            return fail(at() + "lane out of range");
+            return fail_at(err, fn, v, "lane out of range");
           break;
         case Op::Vinsert:
           if (T(in.a) != in.type || T(in.b) != sem::lane_type(in.type) ||
               in.aux >= fn.lanes)
-            return fail(at() + "operand types or lane");
+            return fail_at(err, fn, v, "operand types or lane");
           break;
         case Op::Load:
         case Op::Load8Z:
@@ -902,75 +937,82 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Store:
         case Op::Store8:
         case Op::Store16:
-          if (T(in.a) != Type::I64) return fail(at() + "base must be i64");
+          if (T(in.a) != Type::I64)
+            return fail_at(err, fn, v, "base must be i64");
           if ((in.aux2 & kMemIndexed) && (T(in.b) != Type::I64 || in.aux > 3))
-            return fail(at() + "index must be i64, scale 1/2/4/8");
+            return fail_at(err, fn, v, "index must be i64, scale 1/2/4/8");
           if (!(in.aux2 & kMemIndexed) && in.aux != 0)
-            return fail(at() + "scale without an index");
+            return fail_at(err, fn, v, "scale without an index");
           if (is_store(in.op) && (in.aux2 & kMemReadonly))
-            return fail(at() + "readonly store");
+            return fail_at(err, fn, v, "readonly store");
           if (is_store(in.op) && T(in.c) != in.type)
-            return fail(at() + "stored type");
+            return fail_at(err, fn, v, "stored type");
           break;
         case Op::Vgather:
-          if (T(in.a) != Type::I64) return fail(at() + "base must be i64");
+          if (T(in.a) != Type::I64)
+            return fail_at(err, fn, v, "base must be i64");
           if (T(in.b) != Type::I64V)
-            return fail(at() + "gather index must be i64v");
-          if (in.aux > 3) return fail(at() + "gather scale must be 1/2/4/8");
+            return fail_at(err, fn, v, "gather index must be i64v");
+          if (in.aux > 3)
+            return fail_at(err, fn, v, "gather scale must be 1/2/4/8");
           if (in.aux2 & kMemIndexed)
-            return fail(at() + "gather must not set kMemIndexed");
+            return fail_at(err, fn, v, "gather must not set kMemIndexed");
           break;
         case Op::Call: {
-          if (in.c >= fn.sigs.size()) return fail(at() + "bad signature");
+          if (in.c >= fn.sigs.size())
+            return fail_at(err, fn, v, "bad signature");
           const Sig& s = fn.sigs[in.c];
           if (s.ret != in.type || s.args.size() != in.b)
-            return fail(at() + "call does not match its signature");
-          if (in.aux2 & ~kCallNoMem) return fail(at() + "unknown call flags");
+            return fail_at(err, fn, v, "call does not match its signature");
+          if (in.aux2 & ~kCallNoMem)
+            return fail_at(err, fn, v, "unknown call flags");
           const uint32_t* a = fn.call_args(in);
           for (uint32_t k = 0; k < in.b; ++k)
             if (T(a[k]) != s.args[k] || is_vector(s.args[k]) ||
                 s.args[k] == Type::Void)
-              return fail(at() + "argument " + std::to_string(k) + " type");
+              return fail_at(err, fn, v, "argument %u type", k);
           break;
         }
         case Op::Br:
         case Op::BrCond: {
           if (in.op == Op::BrCond && T(in.a) != Type::I32)
-            return fail(at() + "condition must be i32");
+            return fail_at(err, fn, v, "condition must be i32");
           Function::Edge e[2];
           const int ns = fn.succs(in, e);
           for (int k = 0; k < ns; ++k) {
             if (e[k].block >= nb || e[k].block == 0)
-              return fail(at() + "bad target block");
+              return fail_at(err, fn, v, "bad target block");
             const BlockData& tb = fn.blocks[e[k].block];
             if (tb.params.size() != e[k].n)
-              return fail(at() + "argument count for block " +
-                          std::to_string(e[k].block));
+              return fail_at(err, fn, v, "argument count for block %u",
+                             e[k].block);
             for (uint32_t j = 0; j < e[k].n; ++j)
               if (T(e[k].args[j]) != T(tb.params[j]))
-                return fail(at() + "argument type for block " +
-                            std::to_string(e[k].block));
+                return fail_at(err, fn, v, "argument type for block %u",
+                               e[k].block);
           }
           break;
         }
         case Op::TrapIf:
-          if (T(in.a) != Type::I32) return fail(at() + "condition must be i32");
+          if (T(in.a) != Type::I32)
+            return fail_at(err, fn, v, "condition must be i32");
           if (fn.sig.ret != Type::I32 && fn.sig.ret != Type::I64)
-            return fail(at() + "the function must return i32 or i64");
+            return fail_at(err, fn, v, "the function must return i32 or i64");
           src = Type::I32;
           break;
         case Op::Ret:
           if ((in.a == kNone) != (fn.sig.ret == Type::Void) ||
               (in.a != kNone && T(in.a) != fn.sig.ret))
-            return fail(at() + "return type");
+            return fail_at(err, fn, v, "return type");
           break;
         default:
           break;
       }
       if (!op_legal(in.op, in.type, src))
-        return fail(at() + "illegal type " + type_name(in.type) +
-                    (src != Type::Void ? std::string(" from ") + type_name(src)
-                                       : std::string()));
+        return src != Type::Void
+                   ? fail_at(err, fn, v, "illegal type %s from %s",
+                             type_name(in.type), type_name(src))
+                   : fail_at(err, fn, v, "illegal type %s", type_name(in.type));
     }
   }
   return true;
@@ -980,61 +1022,40 @@ bool verify(const Function& fn, std::string* err) {
 
 std::string dump(const Function& fn) {
   std::string s;
-  char buf[96];
-  auto val = [&](uint32_t v) {
-    s += "v";
-    s += std::to_string(v);
-  };
+  auto val = [&](uint32_t v) { appendf(s, "v%u", v); };
   auto vlist = [&](const uint32_t* a, uint32_t n) {
     s += "(";
-    for (uint32_t i = 0; i < n; ++i) {
-      if (i) s += ", ";
-      val(a[i]);
-    }
+    for (uint32_t i = 0; i < n; ++i) appendf(s, i ? ", v%u" : "v%u", a[i]);
     s += ")";
   };
-  s += "function W=" + std::to_string(fn.lanes) + " -> ";
-  s += type_name(fn.sig.ret);
-  s += "\n";
+  appendf(s, "function W=%d -> %s\n", fn.lanes, type_name(fn.sig.ret));
   for (uint32_t b = 0; b < fn.blocks.size(); ++b) {
     const BlockData& bd = fn.blocks[b];
-    s += "b" + std::to_string(b) + "(";
-    for (size_t i = 0; i < bd.params.size(); ++i) {
-      if (i) s += ", ";
-      val(bd.params[i]);
-      s += ":";
-      s += type_name(fn.insts[bd.params[i]].type);
-    }
+    appendf(s, "b%u(", b);
+    for (size_t i = 0; i < bd.params.size(); ++i)
+      appendf(s, i ? ", v%u:%s" : "v%u:%s", bd.params[i],
+              type_name(fn.insts[bd.params[i]].type));
     s += "):\n";
     for (uint32_t v : bd.insts) {
       const Inst& in = fn.insts[v];
-      s += "  ";
-      if (in.type != Type::Void && !is_store(in.op)) {
-        val(v);
-        s += ":";
-        s += type_name(in.type);
-        s += " = ";
-      }
-      s += op_name(in.op);
+      if (in.type != Type::Void && !is_store(in.op))
+        appendf(s, "  v%u:%s = %s", v, type_name(in.type), op_name(in.op));
+      else
+        appendf(s, "  %s", op_name(in.op));
       switch (in.op) {
         case Op::ConstI32:
         case Op::ConstI64:
-          s += " " + std::to_string(fn.const_i(v));
+          appendf(s, " %" PRId64, fn.const_i(v));
           break;
         case Op::ConstF64:
-          std::snprintf(buf, sizeof buf, " %.17g (0x%016" PRIx64 ")",
-                        fn.const_f(v), fn.const_bits(v));
-          s += buf;
+          appendf(s, " %.17g (0x%016" PRIx64 ")", fn.const_f(v),
+                  fn.const_bits(v));
           break;
         case Op::Vgather:
-          s += " [";
-          val(in.a);
-          s += " + ";
-          val(in.b);
-          s += " << " + std::to_string(in.aux);
-          if ((int32_t)in.c != 0) s += " + " + std::to_string((int32_t)in.c);
+          appendf(s, " [v%u + v%u << %u", in.a, in.b, (unsigned)in.aux);
+          if ((int32_t)in.c != 0) appendf(s, " + %d", (int32_t)in.c);
           s += "]";
-          if (alias_class(in)) s += " alias" + std::to_string(alias_class(in));
+          if (alias_class(in)) appendf(s, " alias%u", alias_class(in));
           if (in.aux2 & kMemReadonly) s += " readonly";
           if (in.aux2 & kMemMovable) s += " movable";
           break;
@@ -1044,63 +1065,42 @@ std::string dump(const Function& fn) {
         case Op::Store:
         case Op::Store8:
         case Op::Store16:
-          s += " ";
-          if (is_store(in.op)) {
-            s += type_name(in.type);
-            s += " ";
-            val(in.c);
-            s += ", ";
-          }
-          s += "[";
-          val(in.a);
-          if (in.aux2 & kMemIndexed) {
-            s += " + ";
-            val(in.b);
-            s += " << " + std::to_string(in.aux);
-          } else {
-            s += " + " + std::to_string((int32_t)in.b);
-          }
-          s += "]";
-          if (alias_class(in)) s += " alias" + std::to_string(alias_class(in));
+          if (is_store(in.op))
+            appendf(s, " %s v%u, [v%u", type_name(in.type), in.c, in.a);
+          else
+            appendf(s, " [v%u", in.a);
+          if (in.aux2 & kMemIndexed)
+            appendf(s, " + v%u << %u]", in.b, (unsigned)in.aux);
+          else
+            appendf(s, " + %d]", (int32_t)in.b);
+          if (alias_class(in)) appendf(s, " alias%u", alias_class(in));
           if (in.aux2 & kMemReadonly) s += " readonly";
           if (in.aux2 & kMemMovable) s += " movable";
           break;
         case Op::Alloca:
-          s += " " + std::to_string(in.a) + ", align " + std::to_string(in.b);
+          appendf(s, " %u, align %u", in.a, in.b);
           break;
         case Op::Call:
-          std::snprintf(buf, sizeof buf, " %p sig%u ", fn.call_target(in),
-                        in.c);
-          s += buf;
+          appendf(s, " %p sig%u ", fn.call_target(in), in.c);
           vlist(fn.call_args(in), in.b);
           if (in.aux2 & kCallNoMem) s += " nomem";
           break;
         case Op::Br:
         case Op::BrCond: {
-          if (in.op == Op::BrCond) {
-            s += " ";
-            val(in.a);
-            s += ",";
-          }
+          if (in.op == Op::BrCond) appendf(s, " v%u,", in.a);
           Function::Edge e[2];
           const int ns = fn.succs(in, e);
           for (int k = 0; k < ns; ++k) {
-            s += k ? ", b" : " b";
-            s += std::to_string(e[k].block);
+            appendf(s, k ? ", b%u" : " b%u", e[k].block);
             vlist(e[k].args, e[k].n);
           }
           break;
         }
         case Op::TrapIf:
-          s += " ";
-          val(in.a);
-          s += ", " + std::to_string((int32_t)in.b);
+          appendf(s, " v%u, %d", in.a, (int32_t)in.b);
           break;
         default: {
-          if (in.op == Op::Cmp) {
-            s += ".";
-            s += cond_name((Cond)in.aux);
-          }
+          if (in.op == Op::Cmp) appendf(s, ".%s", cond_name((Cond)in.aux));
           if (in.op == Op::Fma && in.aux) {
             static const char* const k[] = {"", ".ms", ".nma", ".nms"};
             s += k[in.aux & 3];
@@ -1112,7 +1112,7 @@ std::string dump(const Function& fn) {
             val(u);
           });
           if (in.op == Op::Vextract || in.op == Op::Vinsert)
-            s += ", lane " + std::to_string(in.aux);
+            appendf(s, ", lane %u", (unsigned)in.aux);
           break;
         }
       }

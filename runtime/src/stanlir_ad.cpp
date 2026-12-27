@@ -1391,8 +1391,15 @@ class ReverseAd {
     int64_t trips;                // known at preparation, or -1
     std::vector<uint32_t> flush;  // adjoint cells
   };
-  std::vector<OpenLoop> loops_;  // the loops whose reverse is being emitted
-  std::map<uint32_t, ValueId> comp_value_;  // cell -> a value of its comp cell
+  std::vector<OpenLoop> loops_;      // the loops whose reverse is being emitted
+  std::vector<ValueId> comp_value_;  // cell -> a value of its comp cell
+  ValueId comp_value_of(uint32_t c) const {
+    return c < comp_value_.size() ? comp_value_[c] : ValueId{};
+  }
+  void set_comp_value(uint32_t c, ValueId v) {
+    if (c >= comp_value_.size()) comp_value_.resize((size_t)c + 1);
+    comp_value_[c] = v;
+  }
   std::vector<std::vector<uint32_t>> members_;  // cell -> values
   OpKind pop_kind(OpKind pop, OpKind read) const {
     return opt_.multi_sweep ? read : pop;
@@ -1444,8 +1451,8 @@ ValueId ReverseAd::comp_value(ValueId v) {
       !active(m_, v) || (v.v < va_.size() && va_[v.v]))
     return ValueId{kNone};
   const uint32_t cell = fn.val_to_adj_cell[v.v];
-  auto it = comp_value_.find(cell);
-  if (it == comp_value_.end()) {
+  ValueId comp = comp_value_of(cell);
+  if (!comp.valid()) {
     // A cell beside it, of its size.
     Type t = m_.type(v);
     t.flags = 0;
@@ -1458,9 +1465,10 @@ ValueId ReverseAd::comp_value(ValueId v) {
     fn.val_to_adj_cell[c.v] = ci;
     fn.comp_cell.resize(fn.n_adj_cells, kNone);
     fn.comp_cell[cell] = ci;
-    it = comp_value_.emplace(cell, c).first;
+    set_comp_value(cell, c);
+    comp = c;
   }
-  return it->second;
+  return comp;
 }
 
 bool ReverseAd::many(AdjMode mode, const std::vector<ValueId>& ins, int k) {
@@ -1558,7 +1566,7 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
   };
   auto emit_flush_ops = [&](uint32_t c, std::vector<OpId>& out) {
     const ValueId cell_v{members_[c].front()};
-    const ValueId comp = comp_value_.at(c);
+    const ValueId comp = comp_value_of(c);
     Type rt = m_.type(comp);
     rt.flags = 0;
     const ValueId rval = b_.new_value(rt);
@@ -1683,7 +1691,7 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
       for (uint32_t c = 0; c < nc; ++c) {
         if (comp_of_cell(c) != kNone &&
             fn.adj_cell_offset[c] + cell_len[c] <= fn.n_adj_entry) {
-          out.push_back(make_adj_zero(comp_value_.at(c)));
+          out.push_back(make_adj_zero(comp_value_of(c)));
         }
       }
     };
@@ -1739,7 +1747,7 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
         if (eff.unconditional_overwrite) {
           for (const AdjOpEffects::Write& w : eff.writes) {
             if (w.cell < nc && comp_of_cell(w.cell) != kNone) {
-              out.push_back(make_adj_zero(comp_value_.at(w.cell)));
+              out.push_back(make_adj_zero(comp_value_of(w.cell)));
               d[w.cell] = 0;
             }
             for (uint32_t c = 0; c < nc; ++c) {
@@ -1749,7 +1757,7 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
         } else {
           for (const AdjOpEffects::Write& w : eff.writes) {
             if (w.cell < nc && comp_of_cell(w.cell) != kNone) {
-              out.push_back(make_partial_adj_zero(comp_value_.at(w.cell), op));
+              out.push_back(make_partial_adj_zero(comp_value_of(w.cell), op));
             }
           }
         }
@@ -1933,17 +1941,17 @@ bool ReverseAd::reads(const Op& op, uint8_t mask) const {
 
 void ReverseAd::plan_in_place() {
   const Function& fn = m_.functions[fn_idx_];
-  std::set<uint32_t> pinned;
-  for (ValueId p : fn.params) pinned.insert(p.v);
-  for (ValueId r : fn.results) pinned.insert(r.v);
+  std::vector<uint8_t> pinned(m_.types.size(), 0);
+  for (ValueId p : fn.params) pinned[p.v] = 1;
+  for (ValueId r : fn.results) pinned[r.v] = 1;
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
     if (op.kind != OpKind::Insert) continue;
     const ValueId x = m_.in(op, 0), y = m_.out(op);
     const RegionId r = info_.op_region[oi.v];
     if (info_.in_pullback[r.v]) continue;
-    if (pinned.count(x.v) || info_.def_region[x.v] != r ||
-        overwriter_[x.v].valid() || m_.type(x).size() != m_.type(y).size())
+    if (pinned[x.v] || info_.def_region[x.v] != r || overwriter_[x.v].valid() ||
+        m_.type(x).size() != m_.type(y).size())
       continue;
     if (info_.def_op[x.v].valid()) {
       const OpKind k = m_.op(info_.def_op[x.v]).kind;
@@ -2237,33 +2245,32 @@ void ReverseAd::assign_cells() {
     return a;
   };
   // Compute each cell class's LCA owning region across all its values.
+  const size_t n_def = info_.def_region.size();
   std::vector<uint32_t> roots;
-  std::map<uint32_t, RegionId> class_owner;  // root -> owning region
-  for (size_t v = 0; v < info_.def_region.size(); ++v) {
+  std::vector<RegionId> class_owner(n_def);  // root -> owning region
+  for (size_t v = 0; v < n_def; ++v) {
     if (!info_.def_region[v].valid() || !active(m_, ValueId{(uint32_t)v}) ||
         va_[v])
       continue;
     const uint32_t root = cell_class(ValueId{(uint32_t)v});
     const RegionId r = info_.def_region[v];
-    auto it = class_owner.find(root);
-    if (it == class_owner.end()) {
+    if (!class_owner[root].valid()) {
       roots.push_back(root);
       class_owner[root] = r;
     } else {
-      it->second = lca(it->second, r);
+      class_owner[root] = lca(class_owner[root], r);
     }
   }
   // A class that an If arm owns and a fused loop's forward adds to
   // (outer_cell_ok) must be zero before the arm runs, not when its reverse
   // starts: it is zeroed on entry with the top-level cells.
-  std::set<uint32_t> at_entry;
+  std::vector<uint8_t> at_entry(n_def, 0);
   for (size_t v = 0; v < fused_outer_.size(); ++v) {
     if (!fused_outer_[v]) continue;
     const uint32_t root = cell_class(ValueId{(uint32_t)v});
-    const auto it = class_owner.find(root);
-    if (it != class_owner.end() && it->second != fn.body &&
-        !fused_body_[it->second.v])
-      at_entry.insert(root);
+    if (class_owner[root].valid() && class_owner[root] != fn.body &&
+        !fused_body_[class_owner[root].v])
+      at_entry[root] = 1;
   }
   // Place top-level cells (owned by fn.body) first in [0, fn.n_adj_entry) so
   // run_backward zeroes them in one contiguous pass; region-owned cells sit
@@ -2275,7 +2282,7 @@ void ReverseAd::assign_cells() {
     offset += m_.types[root].size();
   };
   auto entry_zeroed = [&](uint32_t root) {
-    return class_owner[root] == fn.body || at_entry.count(root) != 0;
+    return class_owner[root] == fn.body || at_entry[root] != 0;
   };
   for (uint32_t root : roots)
     if (entry_zeroed(root)) assign_root(root);
@@ -2296,9 +2303,8 @@ void ReverseAd::assign_cells() {
     if (fn.val_to_adj_cell[v] != kNone)
       members_[fn.val_to_adj_cell[v]].push_back((uint32_t)v);
   owned_.assign(m_.regions.size(), {});
-  for (const auto& co : class_owner)
-    if (!at_entry.count(co.first))
-      owned_[co.second.v].push_back(ValueId{co.first});
+  for (uint32_t root : roots)
+    if (!at_entry[root]) owned_[class_owner[root].v].push_back(ValueId{root});
 }
 
 bool ReverseAd::pullback(const Op& op) const {
@@ -2416,28 +2422,37 @@ void ReverseAd::plan_reciprocals_region(RegionId r, ValueMap& ancestor_inv) {
   // at region exit before Bwd runs in reverse), is available throughout this
   // region's reverse sweep. Prefer ancestor entries to avoid extra tape saves.
   const std::vector<OpId>& ops = m_.region(r).ops;
-  std::vector<std::pair<uint32_t, ValueId>> local_recips;
+  struct LocalRecip {
+    uint64_t key;  // (x.v << 32) | original_index for stable sort
+    ValueId y;
+  };
+  std::vector<LocalRecip> local_recips;
   for (OpId oi : ops) {
     auto [x, y] = recip_of(oi);
-    if (x.valid()) local_recips.push_back({x.v, y});
+    if (x.valid())
+      local_recips.push_back(
+          {((uint64_t)x.v << 32) | (uint32_t)local_recips.size(), y});
   }
-  std::stable_sort(
+  std::sort(
       local_recips.begin(), local_recips.end(),
-      [](const auto& a, const auto& b) { return a.first < b.first; });
+      [](const LocalRecip& a, const LocalRecip& b) { return a.key < b.key; });
   local_recips.erase(std::unique(local_recips.begin(), local_recips.end(),
-                                 [](const auto& a, const auto& b) {
-                                   return a.first == b.first;
+                                 [](const LocalRecip& a, const LocalRecip& b) {
+                                   return (uint32_t)(a.key >> 32) ==
+                                          (uint32_t)(b.key >> 32);
                                  }),
                      local_recips.end());
 
   auto find_region_inv = [&](uint32_t xv) -> ValueId {
     const ValueId av = ancestor_inv.get(xv);
     if (av.valid()) return av;
-    const auto it =
-        std::lower_bound(local_recips.begin(), local_recips.end(), xv,
-                         [](const auto& p, uint32_t k) { return p.first < k; });
-    return (it != local_recips.end() && it->first == xv) ? it->second
-                                                         : ValueId{};
+    const auto it = std::lower_bound(local_recips.begin(), local_recips.end(),
+                                     xv, [](const LocalRecip& p, uint32_t k) {
+                                       return (uint32_t)(p.key >> 32) < k;
+                                     });
+    return (it != local_recips.end() && (uint32_t)(it->key >> 32) == xv)
+               ? it->y
+               : ValueId{};
   };
 
   auto compatible = [&](ValueId rv, ValueId denom) {
@@ -3050,19 +3065,25 @@ void ReverseAd::plan_saves() {
   }
   plan_remat_alu();
   saves_.assign(m_.regions.size(), {});
+  std::vector<uint8_t> seen(m_.types.size(), 0);
   for (RegionId r : info_.regions) {
     if (!tape_repeated_[r.v]) continue;
-    std::set<uint32_t> seen;
+    std::vector<uint32_t> touched;
     auto add = [&](ValueId v) {
       if (!needed_[v.v] || remat_[v.v]) return;
       const ValueId f = final_version(v);
-      if (seen.insert(f.v).second) saves_[r.v].push_back(f);
+      if (f.v < seen.size() && !seen[f.v]) {
+        seen[f.v] = 1;
+        touched.push_back(f.v);
+        saves_[r.v].push_back(f);
+      }
     };
     for (ValueId a : m_.region(r).args) add(a);
     for (OpId oi : m_.region(r).ops) {
       const Op op = m_.op(oi);
       for (int k = 0; k < op.n_out; ++k) add(m_.out(op, k));
     }
+    for (uint32_t fv : touched) seen[fv] = 0;
   }
 }
 
@@ -3480,7 +3501,7 @@ void ReverseAd::make_reduce_cells() {
         if (cs[j].kind == ReduceCarry::kTwoSumComp &&
             cs[j].term == cs[k].term) {
           fn.comp_cell[cell[k]] = cell[j];
-          comp_value_[cell[k]] = rl.acc[j];
+          set_comp_value(cell[k], rl.acc[j]);
         }
     }
   }
@@ -3521,16 +3542,15 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     b_.set_region(rr);
     std::vector<uint8_t> red(m_.num_ops(), 0);
     for (OpId r : rl.shape.reduction_ops) red[r.v] = 1;
-    std::set<uint32_t> skip_cells;
+    std::vector<uint8_t> skip_cells(m_.types.size(), 0);
     for (OpId r : rl.shape.reduction_ops) {
       const Op x = m_.op(r);
       for (int k = 0; k < x.n_out; ++k)
-        if (active(m_, m_.out(x, k)))
-          skip_cells.insert(cell_class(m_.out(x, k)));
+        if (active(m_, m_.out(x, k))) skip_cells[cell_class(m_.out(x, k))] = 1;
     }
     for (size_t k = 1; k < m_.region(body).args.size(); ++k)
       if (active(m_, m_.region(body).args[k]))
-        skip_cells.insert(cell_class(m_.region(body).args[k]));
+        skip_cells[cell_class(m_.region(body).args[k])] = 1;
     const std::vector<OpId> ops = m_.region(body).ops;
     for (OpId boi : ops) {
       const Op x = m_.op(boi);
@@ -3541,7 +3561,7 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     }
     loops_.push_back({body, static_trips(m_, info_.def_op, op), {}});
     for (ValueId v : owned_[body.v])
-      if (!skip_cells.count(cell_class(v)))
+      if (!skip_cells[cell_class(v)])
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
     for (size_t k = 0; k < cs.size(); ++k)
       if ((cs[k].kind == ReduceCarry::kTwoSumSum ||
@@ -3636,14 +3656,14 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   if (seeds.empty()) return;
   std::vector<uint8_t> red(m_.num_ops(), 0);
   for (OpId r : rl.shape.reduction_ops) red[r.v] = 1;
-  std::set<uint32_t> skip_cells;
+  std::vector<uint8_t> skip_cells(m_.types.size(), 0);
   for (size_t k = 1; k < m_.region(body).args.size(); ++k)
     if (active(m_, m_.region(body).args[k]))
-      skip_cells.insert(cell_class(m_.region(body).args[k]));
+      skip_cells[cell_class(m_.region(body).args[k])] = 1;
   for (OpId r : rl.shape.reduction_ops) {
     const Op x = m_.op(r);
     for (int k = 0; k < x.n_out; ++k)
-      if (active(m_, m_.out(x, k))) skip_cells.insert(cell_class(m_.out(x, k)));
+      if (active(m_, m_.out(x, k))) skip_cells[cell_class(m_.out(x, k))] = 1;
   }
 
   const ValueId lo = pv(map, m_.in(op, 0)), hi = pv(map, m_.in(op, 1));
@@ -3684,7 +3704,7 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   }
   loops_.push_back({body, static_trips(m_, info_.def_op, op), {}});
   for (ValueId v : owned_[body.v])
-    if (!skip_cells.count(cell_class(v)))
+    if (!skip_cells[cell_class(v)])
       b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   for (const Seed& sd : seeds) {
     const ValueId t = sd.term;
@@ -3940,7 +3960,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
     b_.emit(op.kind, op.sub, ins, {y}, op.aux, op.law, op.flags);
     map.set(m_.out(op).v, y);
   }
-  std::set<uint32_t> carried;
+  std::vector<uint8_t> carried(m_.types.size(), 0);
   std::vector<std::pair<ValueId, ValueId>> pending;
   for (const Transfer& t : transfers) {
     if (!active(m_, t.src) || !active(m_, t.dst)) continue;
@@ -3949,7 +3969,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
       continue;
     }
     if (cell_class(t.src) == cell_class(t.dst)) {
-      carried.insert(cell_class(t.src));
+      carried[cell_class(t.src)] = 1;
       continue;
     }
     pending.push_back({t.dst, adj_read(t.src)});
@@ -3962,7 +3982,7 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
       release(t.src);
   if (!skip_owned_zero && r != m_.functions[fn_idx_].body)
     for (ValueId v : owned_[r.v])
-      if (!carried.count(cell_class(v)))
+      if (!carried[cell_class(v)])
         b_.emit(OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   for (const auto& p : pending) accum(AdjMode::Whole, {p.first, p.second});
   // A copy: emitting the reverse grows m_.regions.
