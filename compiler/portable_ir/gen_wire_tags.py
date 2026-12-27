@@ -135,6 +135,9 @@ OCAML_ENUM_CTORS = {
             ("Vector", "Vector"),
             ("RowVector", "RowVector"),
             ("Matrix", "Matrix"),
+            ("ComplexVector", "ComplexVector"),
+            ("ComplexRowVector", "ComplexRowVector"),
+            ("ComplexMatrix", "ComplexMatrix"),
         ],
     ),
     "suffix": (

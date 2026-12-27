@@ -199,8 +199,57 @@ std::vector<double> InitInterp::eval_partial(
 }
 
 std::vector<double> InitInterp::eval_impl(
-    const std::map<std::string, DataMap::Entry>& inits,
+    const std::map<std::string, DataMap::Entry>& raw_inits,
     const double* fallback_q, size_t fallback_len, bool partial) const {
+  std::map<std::string, DataMap::Entry> split_inits;
+  const std::map<std::string, DataMap::Entry>* inits_ptr = &raw_inits;
+  if (prog_->tuples) {
+    bool has_complex_param = false;
+    for (const InitParam& p : params_) {
+      const mir::detail::TupleLeaf* leaf = prog_->tuples->leaf(p.name);
+      if (leaf && leaf->is_complex) {
+        has_complex_param = true;
+        break;
+      }
+    }
+    if (has_complex_param) {
+      split_inits = raw_inits;
+      std::set<std::string> consumed_sources;
+      for (const InitParam& p : params_) {
+        const mir::detail::TupleLeaf* leaf = prog_->tuples->leaf(p.name);
+        if (!leaf || !leaf->is_complex) continue;
+        const auto it = raw_inits.find(leaf->complex_source_key);
+        if (it == raw_inits.end()) continue;
+        consumed_sources.insert(leaf->complex_source_key);
+        const DataMap::Entry& src = it->second;
+        DataMap::Entry part;
+        part.dims = p.dims;
+        if (p.constrained_len > 0) {
+          std::vector<int64_t> expected = p.dims;
+          expected.push_back(2);
+          check_declared_dims(VarStage::ParameterInit, leaf->complex_source_key,
+                              expected, src, false);
+          std::vector<double> vals = src.r;
+          if (vals.empty() && !src.i.empty())
+            vals.assign(src.i.begin(), src.i.end());
+          if (static_cast<int64_t>(vals.size()) != 2 * p.constrained_len)
+            refuse(leaf->complex_source_key + " needs " +
+                   std::to_string(2 * p.constrained_len) +
+                   " starting values, got " + std::to_string(vals.size()));
+          const size_t offset =
+              leaf->is_imag ? static_cast<size_t>(p.constrained_len) : 0u;
+          part.r.assign(vals.begin() + static_cast<std::ptrdiff_t>(offset),
+                        vals.begin() + static_cast<std::ptrdiff_t>(
+                                           offset + p.constrained_len));
+        }
+        split_inits[p.key] = std::move(part);
+      }
+      for (const std::string& src_key : consumed_sources)
+        split_inits.erase(src_key);
+      inits_ptr = &split_inits;
+    }
+  }
+  const std::map<std::string, DataMap::Entry>& inits = *inits_ptr;
   // Validate before running. stanc3 synthesizes these checks in its C++
   // backend rather than in the MIR (Lower_program.ml's `validate_dims`), so
   // the section carries none: an undersized value would fail deep inside the

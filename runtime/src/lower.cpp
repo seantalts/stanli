@@ -2,6 +2,7 @@
 // prepares the data and lower_direct lowers log_prob and write_array to one
 // StanLIR program each.
 #include "lower_host.hpp"
+#include "mir_desugar_complex.hpp"
 
 #include <stanli/debug_switch.hpp>
 #include <stanli/execution_report.hpp>
@@ -149,6 +150,7 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
   // model's whole life.
   const auto parse_time = prep.start();
   auto prog = std::make_shared<mir::Program>(decode_program(mir_text));
+  mir::desugar_complex(*prog);
   if (needs_large_stack(prog->nesting) ||
       (can_move_to_large_stack() && has_recursive_functions(*prog))) {
     try {
@@ -235,7 +237,10 @@ void CompiledModel::UncParam::append_names(
     for (const auto& [before, component] : leaf.path) {
       for (; used < before; ++used)
         prefix += "." + std::to_string(index[used] + 1);
-      prefix += ":" + std::to_string(component);
+      if (component < 0)
+        prefix += (component == -1 ? ".real" : ".imag");
+      else
+        prefix += ":" + std::to_string(component);
     }
     const std::vector<int64_t> own(leaf.dims.begin() + (std::ptrdiff_t)used,
                                    leaf.dims.end());

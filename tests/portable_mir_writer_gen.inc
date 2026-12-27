@@ -10,6 +10,9 @@ inline uint8_t leaf_tag(mir::UnsizedLeaf value) {
     case mir::UnsizedLeaf::Vector: return mir::wire::kLeafVector;
     case mir::UnsizedLeaf::RowVector: return mir::wire::kLeafRowVector;
     case mir::UnsizedLeaf::Matrix: return mir::wire::kLeafMatrix;
+    case mir::UnsizedLeaf::ComplexVector: return mir::wire::kLeafComplexVector;
+    case mir::UnsizedLeaf::ComplexRowVector: return mir::wire::kLeafComplexRowVector;
+    case mir::UnsizedLeaf::ComplexMatrix: return mir::wire::kLeafComplexMatrix;
   }
   return mir::wire::kLeafUnknown;
 }

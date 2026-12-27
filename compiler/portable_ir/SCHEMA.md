@@ -114,6 +114,9 @@ u8 leaf
 | 4 | `Vector` |
 | 5 | `RowVector` |
 | 6 | `Matrix` |
+| 7 | `ComplexVector` |
+| 8 | `ComplexRowVector` |
+| 9 | `ComplexMatrix` |
 
 `depth` is the array nesting depth. Unknown leaf tags are errors.
 

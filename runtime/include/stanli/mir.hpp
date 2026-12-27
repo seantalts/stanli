@@ -40,8 +40,17 @@ enum class UnsizedLeaf : uint8_t {
   Complex,
   Vector,
   RowVector,
-  Matrix
+  Matrix,
+  ComplexVector,
+  ComplexRowVector,
+  ComplexMatrix
 };
+
+inline bool is_complex_leaf(UnsizedLeaf leaf) {
+  return leaf == UnsizedLeaf::Complex || leaf == UnsizedLeaf::ComplexVector ||
+         leaf == UnsizedLeaf::ComplexRowVector ||
+         leaf == UnsizedLeaf::ComplexMatrix;
+}
 
 struct UnsizedView {
   uint8_t depth = 0;
@@ -50,6 +59,10 @@ struct UnsizedView {
 static_assert(sizeof(UnsizedView) == 2 &&
                   std::is_trivially_copyable_v<UnsizedView>,
               "every Expr holds an UnsizedView");
+
+inline bool is_complex_view(const UnsizedView& view) {
+  return is_complex_leaf(view.leaf);
+}
 
 // A non-array value of this type: stanc's UInt, UReal, UVector, ...
 inline bool is_unsized(const UnsizedView& view, UnsizedLeaf leaf) {
@@ -75,6 +88,12 @@ inline const char* leaf_spelling(UnsizedLeaf leaf) {
       return "URowVector";
     case UnsizedLeaf::Matrix:
       return "UMatrix";
+    case UnsizedLeaf::ComplexVector:
+      return "UComplexVector";
+    case UnsizedLeaf::ComplexRowVector:
+      return "UComplexRowVector";
+    case UnsizedLeaf::ComplexMatrix:
+      return "UComplexMatrix";
     case UnsizedLeaf::Unknown:
       break;
   }

@@ -16,6 +16,9 @@ type leaf =
   | Vector
   | RowVector
   | Matrix
+  | ComplexVector
+  | ComplexRowVector
+  | ComplexMatrix
 
 type unsized_view = {depth: int; leaf: leaf}
 

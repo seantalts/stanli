@@ -54,6 +54,9 @@ size_t leaf_rank(stanli::mir::UnsizedLeaf leaf) {
     case Leaf::Matrix:
       return 2;
     case Leaf::Complex:
+    case Leaf::ComplexVector:
+    case Leaf::ComplexRowVector:
+    case Leaf::ComplexMatrix:
       throw std::runtime_error(
           "complex numbers are not supported yet in function arguments");
     case Leaf::Unknown:

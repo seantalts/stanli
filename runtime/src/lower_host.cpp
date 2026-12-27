@@ -177,9 +177,17 @@ void Lowering::validate_data_dims(const std::string& name,
 }
 void Lowering::report_missing_data(const mir::Program& p) {
   std::string names;
+  std::set<std::string> seen;
   for (const auto& input : p.input_vars) {
     const std::string& key = mir::detail::data_key(p, input.first);
-    if (!data_entry(key)) names += (names.empty() ? "" : ", ") + key;
+    if (!data_entry(key)) {
+      const mir::detail::TupleLeaf* leaf =
+          p.tuples ? p.tuples->leaf(input.first) : nullptr;
+      const std::string& report =
+          (leaf && leaf->is_complex) ? leaf->complex_source_key : key;
+      if (seen.insert(report).second)
+        names += (names.empty() ? "" : ", ") + report;
+    }
   }
   fail("missing data for " + names +
        "; the data must give every variable in the data block");
@@ -205,6 +213,45 @@ LH_COLD void Lowering::bind_declared_shape(const std::string& key,
     ExtentScope extents(data_extent_scope);
     dims = sized_dims(type);
   } catch (const CompileError&) {
+    return;
+  }
+  if (leaf && leaf->is_complex) {
+    const std::string& src_key = leaf->complex_source_key;
+    if (!data.has(src_key)) return;
+    const DataMap::Entry& src = data.at(src_key);
+    int64_t half = 1;
+    for (int64_t d : dims) {
+      if (d < 0) fail("negative extent for data " + src_key, type.raw);
+      half *= d;
+    }
+    DataMap::Entry part;
+    part.dims = dims;
+    if (half == 0) {
+      if (!src.r.empty() || !src.i.empty())
+        fail("data variable " + src_key +
+                 " has non-empty values for zero-size complex variable",
+             type.raw);
+      reshaped_data->set(key, std::move(part));
+      return;
+    }
+    std::vector<int64_t> expected = dims;
+    expected.push_back(2);
+    check_declared_dims(VarStage::Data, src_key, expected, src, false);
+    const std::vector<double>* vals = &src.r;
+    std::vector<double> promoted;
+    if (vals->empty() && !src.i.empty()) {
+      promoted.assign(src.i.begin(), src.i.end());
+      vals = &promoted;
+    }
+    if (static_cast<int64_t>(vals->size()) != 2 * half)
+      fail("complex data variable " + src_key + " has " +
+               std::to_string(vals->size()) + " values, expected " +
+               std::to_string(2 * half),
+           type.raw);
+    const size_t offset = leaf->is_imag ? static_cast<size_t>(half) : 0u;
+    part.r.assign(vals->begin() + static_cast<std::ptrdiff_t>(offset),
+                  vals->begin() + static_cast<std::ptrdiff_t>(offset + half));
+    reshaped_data->set(key, std::move(part));
     return;
   }
   const bool int_declared = type.base == "SInt" ||
@@ -783,12 +830,23 @@ LH_COLD void Lowering::tuple_parameter_views(
     const auto& [slot, shape] = block.constrained.at(names[k]);
     const CompiledModel::UncParam::Leaf& whole = constrained.leaves[k];
     const int64_t per = whole.len / whole.elements();
+    const bool matrix = shape.leaf == ViewKind::Matrix;
     int64_t element = 0;
     std::vector<int64_t> position;
-    for (size_t d = 0; d < index.size(); ++d) {
+    const bool complex_matrix_index = matrix && each.is_complex &&
+                                      index.size() >= 2 &&
+                                      index.size() == whole.dims.size();
+    const size_t row_major_end =
+        complex_matrix_index ? index.size() - 2 : index.size();
+    for (size_t d = 0; d < row_major_end; ++d)
       element = element * whole.dims[d] + index[d];
-      position.push_back(index[d] + 1);
+    if (complex_matrix_index) {
+      const int64_t rows = whole.dims[index.size() - 2];
+      const int64_t cols = whole.dims[index.size() - 1];
+      element = element * (rows * cols) + index[index.size() - 1] * rows +
+                index[index.size() - 2];
     }
+    for (size_t d = 0; d < index.size(); ++d) position.push_back(index[d] + 1);
     auto named = mir::detail::output_name(leaf.base, &each, position);
     if (!named) fail("cannot name a column of tuple parameter " + leaf.base);
     CompiledModel::ParamView view{std::move(named->name), slot, per};
@@ -797,7 +855,6 @@ LH_COLD void Lowering::tuple_parameter_views(
     view.binding = names[k];
     const std::vector<int64_t> own(
         whole.dims.begin() + (std::ptrdiff_t)index.size(), whole.dims.end());
-    const bool matrix = shape.leaf == ViewKind::Matrix;
     if (own.empty()) {
       view.naming = Naming::Scalar;
     } else {

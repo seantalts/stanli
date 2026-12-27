@@ -4575,7 +4575,7 @@ void Lowerer::declare(const mir::Stmt& s) {
   // Lowering has no complex values; refusing keeps them from being written
   // as reals.
   if (mir::is_complex(type) ||
-      (type.base.empty() && type.unsized.leaf == mir::UnsizedLeaf::Complex))
+      (type.base.empty() && mir::is_complex_leaf(type.unsized.leaf)))
     refuse_cat("complex numbers are not supported yet (in variable ", s.decl_id,
                ")");
   if (type.base.empty() && type.unsized.leaf != mir::UnsizedLeaf::Unknown) {
@@ -6044,7 +6044,7 @@ const Val* Lowerer::lookup_extern_int_array(const mir::Expr& e, Binding* b) {
 }
 
 Val Lowerer::expr(const mir::Expr& e) {
-  if (e.unsized.leaf == mir::UnsizedLeaf::Complex)
+  if (mir::is_complex_leaf(e.unsized.leaf))
     refuse("complex numbers are not supported yet");
   if (!pre_eval_.empty()) {
     if (const auto it = pre_eval_.find(&e); it != pre_eval_.end()) {

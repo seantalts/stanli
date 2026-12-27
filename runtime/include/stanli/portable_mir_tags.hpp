@@ -31,7 +31,10 @@ constexpr uint8_t kLeafComplex = 3;
 constexpr uint8_t kLeafVector = 4;
 constexpr uint8_t kLeafRowVector = 5;
 constexpr uint8_t kLeafMatrix = 6;
-constexpr size_t kLeafCount = 7;
+constexpr uint8_t kLeafComplexVector = 7;
+constexpr uint8_t kLeafComplexRowVector = 8;
+constexpr uint8_t kLeafComplexMatrix = 9;
+constexpr size_t kLeafCount = 10;
 
 constexpr uint8_t kLibStanLib = 0;
 constexpr uint8_t kLibInternal = 1;
