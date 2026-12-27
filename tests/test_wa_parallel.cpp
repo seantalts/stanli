@@ -736,9 +736,24 @@ void test_helper_threads_floating_point(const std::vector<Fixture>& fixtures) {
 }
 
 void test_concurrent_constructions(
-    const std::vector<std::pair<const Fixture*, std::string>>& gq_refs,
-    Shard shard) {
+    const std::vector<Fixture>& fixtures,
+    std::vector<std::pair<const Fixture*, std::string>> gq_refs, Shard shard) {
   if (!stanli::thread_safe_build()) return;
+  // When kStride > 1, test_corpus_equivalence skipped fixtures with
+  // i % kStride != 0; add this shard's share of those skipped fixtures so
+  // concurrent construction covers every eligible fixture in the corpus.
+  if (kStride > 1) {
+    for (size_t i = 0; i < fixtures.size(); ++i) {
+      if (i % kStride == 0) continue;
+      if (static_cast<int>(i % static_cast<size_t>(shard.count)) !=
+          shard.index)
+        continue;
+      const Fixture& f = fixtures[i];
+      if (f.name == "wapar_deep") continue;
+      const Run r = construct_sequential(f);
+      if (r.has_write_array) gq_refs.emplace_back(&f, r.text);
+    }
+  }
   expect(!gq_refs.empty(), "concurrent test has models");
   if (gq_refs.empty()) return;
 
@@ -838,7 +853,7 @@ int main(int argc, char** argv) {
     test_helper_threads_floating_point(fixtures);
   }
   phase("concurrent constructions");
-  test_concurrent_constructions(gq_refs, shard);
+  test_concurrent_constructions(fixtures, std::move(gq_refs), shard);
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;
