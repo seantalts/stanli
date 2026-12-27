@@ -7,6 +7,9 @@ Scans runtime/ and libs/veclift/ for:
   3. Explicit AOT-vs-JIT mirror guards (#ifdef / #if defined).
   4. High-instantiation C++ template families and .text size per family when
      given an unstripped library (reusing tools/binary_size.py).
+  5. Source-LOC bloat targets: top files by non-comment LOC, recent net LOC
+     growth vs --base-ref, narrow pattern matchers, and duplicated tiled loops
+     or helper bodies.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ import collections
 import json
 import pathlib
 import re
+import subprocess
 import sys
 from typing import Any
 
@@ -49,6 +53,17 @@ RE_ARCH_GUARD = re.compile(
     r"__SSE4_2__|__wasm_simd128__|STANLI_BLOCK_MATH)",
     re.MULTILINE,
 )
+RE_NARROW_MATCHER_NAME = re.compile(
+    r"\b(?:inline_short_[a-z0-9_]+|lower_local_short_[a-z0-9_]+|"
+    r"try_[a-z0-9_]+(?:_short|_fast|_special|_narrow|_dead|_k2)[a-z0-9_]*|"
+    r"[a-z0-9_]+_(?:narrow|special_case|single_model|k2_fast|drop_chain)[a-z0-9_]*)\b"
+)
+RE_SMALL_LEN_GUARD = re.compile(
+    r"\b(?:len|size|n|k|K|count|ndim)\s*(?:==|<=)\s*[1-8]\b"
+)
+RE_TILED_LOOP_HINT = re.compile(r"\b(?:for|while)\s*\(")
+RE_NORM_IDENT = re.compile(r"\s+")
+RE_TRIVIAL_LINE = re.compile(r"^[\{\}\(\)\[\];,\s]*(?:break;|continue;|return;|else)?[\{\}\s]*$")
 
 SKIP_HELPER_NAMES = {
     "operator",
@@ -212,12 +227,229 @@ def scan_template_families(
   ]
 
 
+def _normalize_code_line(line: str) -> str:
+  return RE_NORM_IDENT.sub(" ", line.strip())
+
+
+def scan_narrow_matchers(code: str, rel: str) -> list[dict[str, Any]]:
+  """Flag likely narrow/special-case pattern matchers for Stroke-2 audit."""
+  hits: list[dict[str, Any]] = []
+  seen: set[tuple[str, int]] = set()
+  for m in RE_FUNC_DEF.finditer(code):
+    name = m.group(1)
+    line_no = code.count("\n", 0, m.start()) + 1
+    if RE_NARROW_MATCHER_NAME.search(name):
+      key = (name, line_no)
+      if key not in seen:
+        seen.add(key)
+        hits.append(
+            {
+                "file": rel,
+                "line": line_no,
+                "name": name,
+                "reason": "narrow_matcher_name",
+            }
+        )
+      continue
+    # Heuristic: function name hints at matching/inlining and body has both
+    # small fixed-length checks and OP_* checks.
+    if not any(tok in name for tok in ("inline_", "match_", "try_", "lower_", "fold_")):
+      continue
+    body_start = m.end()
+    depth = 1
+    pos = body_start
+    n = len(code)
+    while pos < n and depth > 0:
+      ch = code[pos]
+      if ch == "{":
+        depth += 1
+      elif ch == "}":
+        depth -= 1
+      pos += 1
+    body = code[body_start:pos]
+    small_hits = len(RE_SMALL_LEN_GUARD.findall(body))
+    op_hits = len(re.findall(r"\bOP_[A-Z0-9_]+\b", body))
+    if small_hits >= 2 and op_hits >= 2:
+      key = (name, line_no)
+      if key not in seen:
+        seen.add(key)
+        hits.append(
+            {
+                "file": rel,
+                "line": line_no,
+                "name": name,
+                "reason": f"small_len_guards={small_hits},op_checks={op_hits}",
+            }
+        )
+  return hits
+
+
+def scan_duplicated_blocks(
+    file_lines: list[tuple[str, list[str]]],
+    *,
+    min_window: int = 8,
+    top_n: int = 20,
+) -> list[dict[str, Any]]:
+  """Find repeated normalized multi-line loop/helper windows across source files."""
+  buckets: dict[tuple[str, ...], list[tuple[str, int, bool]]] = collections.defaultdict(list)
+  for rel, raw_lines in file_lines:
+    norm_entries: list[tuple[int, str]] = []
+    for idx, line in enumerate(raw_lines, start=1):
+      norm = _normalize_code_line(line)
+      if not norm or RE_TRIVIAL_LINE.match(norm):
+        continue
+      norm_entries.append((idx, norm))
+    if len(norm_entries) < min_window:
+      continue
+    for i in range(len(norm_entries) - min_window + 1):
+      window = tuple(norm_entries[j][1] for j in range(i, i + min_window))
+      has_loop = any(RE_TILED_LOOP_HINT.search(w) for w in window)
+      buckets[window].append((rel, norm_entries[i][0], has_loop))
+
+  seen_spans: list[tuple[str, int, str, int]] = []
+  findings: list[dict[str, Any]] = []
+  for window, occs in sorted(buckets.items(), key=lambda kv: (kv[1][0][0], kv[1][0][1])):
+    if len(occs) < 2:
+      continue
+    first = occs[0]
+    for other in occs[1:]:
+      if first[0] == other[0] and abs(first[1] - other[1]) < min_window:
+        continue
+      if any(
+          sa == first[0]
+          and sb == other[0]
+          and abs(sl - first[1]) < min_window
+          and abs(ol - other[1]) < min_window
+          for sa, sl, sb, ol in seen_spans
+      ):
+        continue
+      seen_spans.append((first[0], first[1], other[0], other[1]))
+      findings.append(
+          {
+              "a": f"{first[0]}:{first[1]}",
+              "b": f"{other[0]}:{other[1]}",
+              "lines": min_window,
+              "has_loop": first[2] or other[2],
+              "sample": window[0][:90],
+          }
+      )
+  findings.sort(key=lambda f: (f["has_loop"], f["a"] != f["b"]), reverse=True)
+  return findings[:top_n]
+
+
+def scan_recent_loc_growth(
+    repo: pathlib.Path,
+    base_ref: str,
+    *,
+    subdirs: tuple[str, ...] = ("runtime", "libs/veclift"),
+    top_n: int = 20,
+) -> dict[str, Any] | None:
+  """Measure net source LOC growth vs base_ref using git diff --numstat."""
+  cmd = [
+      "git",
+      "-C",
+      str(repo),
+      "diff",
+      "--numstat",
+      base_ref,
+      "--",
+      *subdirs,
+      ":(exclude)libs/veclift/tests/*",
+      ":(exclude)runtime/tests/*",
+  ]
+  try:
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False, timeout=30.0)
+  except OSError:
+    return None
+  if proc.returncode != 0:
+    return None
+  total_add = 0
+  total_del = 0
+  files: list[dict[str, Any]] = []
+  for line in proc.stdout.splitlines():
+    parts = line.split("\t", 2)
+    if len(parts) != 3 or parts[0] == "-" or parts[1] == "-":
+      continue
+    add = int(parts[0])
+    delete = int(parts[1])
+    total_add += add
+    total_del += delete
+    files.append(
+        {
+            "file": parts[2],
+            "added": add,
+            "deleted": delete,
+            "net": add - delete,
+        }
+    )
+  files.sort(key=lambda f: (f["net"], f["added"]), reverse=True)
+  return {
+      "base_ref": base_ref,
+      "added": total_add,
+      "deleted": total_del,
+      "net": total_add - total_del,
+      "top_growing_files": files[:top_n],
+  }
+
+
+def scan_source_loc_bloat(
+    repo: pathlib.Path,
+    *,
+    base_ref: str | None = None,
+    min_dup_window: int = 8,
+    top_n: int = 20,
+) -> dict[str, Any]:
+  """Scan runtime/ and libs/veclift/ for LOC bloat targets."""
+  file_stats: list[dict[str, Any]] = []
+  file_lines: list[tuple[str, list[str]]] = []
+  narrow_matchers: list[dict[str, Any]] = []
+  for path in iter_source_files(repo, ("runtime", "libs/veclift")):
+    rel = path.relative_to(repo).as_posix()
+    rel_parts = path.relative_to(repo).parts
+    if "tests" in rel_parts:
+      continue
+    text = path.read_text(encoding="utf-8", errors="replace")
+    code_lines = strip_c_comments_preserve_lines(text)
+    code = "\n".join(code_lines)
+    non_comment = sum(1 for ln in code_lines if ln.strip())
+    raw_lines = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+    bucket = rel.split("/", 1)[0]
+    file_stats.append(
+        {
+            "file": rel,
+            "loc": non_comment,
+            "raw_lines": raw_lines,
+            "bucket": bucket,
+        }
+    )
+    masked = mask_c_literals_lines(code_lines)
+    file_lines.append((rel, masked))
+    narrow_matchers.extend(scan_narrow_matchers(code, rel))
+
+  file_stats.sort(key=lambda f: f["loc"], reverse=True)
+  total_loc = sum(f["loc"] for f in file_stats)
+  recent = scan_recent_loc_growth(repo, base_ref, top_n=top_n) if base_ref else None
+  dup_blocks = scan_duplicated_blocks(file_lines, min_window=min_dup_window, top_n=top_n)
+  return {
+      "total_non_comment_loc": total_loc,
+      "file_count": len(file_stats),
+      "top_files_by_loc": file_stats[:top_n],
+      "recent_loc_growth": recent,
+      "narrow_matchers": narrow_matchers[:top_n],
+      "narrow_matcher_count": len(narrow_matchers),
+      "duplicated_blocks": dup_blocks,
+      "duplicated_block_count": len(dup_blocks),
+  }
+
+
 def probe_repo(
     repo: pathlib.Path,
     *,
     lib: pathlib.Path | None = None,
+    base_ref: str | None = None,
     min_switch_ops: int = 5,
     min_jaccard: float = 0.5,
+    min_dup_window: int = 8,
     top_n: int = 20,
 ) -> dict[str, Any]:
   switches: list[dict[str, Any]] = []
@@ -226,6 +458,9 @@ def probe_repo(
 
   for path in iter_source_files(repo, ("runtime", "libs/veclift")):
     rel = path.relative_to(repo).as_posix()
+    rel_parts = path.relative_to(repo).parts
+    if "tests" in rel_parts:
+      continue
     text = path.read_text(encoding="utf-8", errors="replace")
     code = "\n".join(strip_c_comments_preserve_lines(text))
     switches.extend(extract_opcode_switches(code, rel, min_ops=min_switch_ops))
@@ -252,6 +487,13 @@ def probe_repo(
     template_families = scan_template_families(rows, top_n=top_n)
     symbol_buckets = dict(binary_size.attribute(rows).most_common())
 
+  bloat = scan_source_loc_bloat(
+      repo,
+      base_ref=base_ref,
+      min_dup_window=min_dup_window,
+      top_n=top_n,
+  )
+
   return {
       "switch_count": len(switches),
       "overlapping_switches": overlapping[:top_n],
@@ -260,6 +502,7 @@ def probe_repo(
       "arch_mirror_guard_count": len(guard_sites),
       "template_families": template_families,
       "symbol_buckets": symbol_buckets,
+      "source_loc_bloat": bloat,
   }
 
 
@@ -271,6 +514,38 @@ def format_markdown(report: dict[str, Any]) -> str:
       f"- Duplicate helper names across files: `{len(report['duplicate_helpers'])}`",
       f"- Arch/mirror `#if` guard sites: `{report['arch_mirror_guard_count']}`",
   ]
+  bloat = report.get("source_loc_bloat")
+  if isinstance(bloat, dict):
+    lines.append(
+        f"- Scanned `runtime/` + `libs/veclift/` non-comment LOC: "
+        f"`{bloat['total_non_comment_loc']:,}` across `{bloat['file_count']}` files"
+    )
+    lines.append(f"- Narrow pattern matchers flagged: `{bloat['narrow_matcher_count']}`")
+    lines.append(f"- Duplicated loop/helper blocks flagged: `{bloat['duplicated_block_count']}`")
+    recent = bloat.get("recent_loc_growth")
+    if isinstance(recent, dict):
+      lines.append(
+          f"- Net LOC growth vs `{recent['base_ref']}`: `{recent['net']:+}` "
+          f"(`+{recent['added']}` / `-{recent['deleted']}`)"
+      )
+      if recent["top_growing_files"]:
+        lines.extend(["", "| Growing file | Added | Deleted | Net |", "| --- | ---: | ---: | ---: |"])
+        for g in recent["top_growing_files"][:10]:
+          lines.append(f"| `{g['file']}` | +{g['added']} | -{g['deleted']} | `{g['net']:+}` |")
+    if bloat["top_files_by_loc"]:
+      lines.extend(["", "| Largest file | LOC | Raw lines |", "| --- | ---: | ---: |"])
+      for f in bloat["top_files_by_loc"][:10]:
+        lines.append(f"| `{f['file']}` | {f['loc']:,} | {f['raw_lines']:,} |")
+    if bloat["narrow_matchers"]:
+      lines.extend(["", "| Narrow matcher | Location | Reason |", "| --- | --- | --- |"])
+      for nm in bloat["narrow_matchers"][:10]:
+        lines.append(f"| `{nm['name']}` | `{nm['file']}:{nm['line']}` | `{nm['reason']}` |")
+    if bloat["duplicated_blocks"]:
+      lines.extend(["", "| Duplicate A | Duplicate B | Loop | Sample |", "| --- | --- | --- | --- |"])
+      for db in bloat["duplicated_blocks"][:10]:
+        lines.append(
+            f"| `{db['a']}` | `{db['b']}` | {'yes' if db['has_loop'] else 'no'} | `{db['sample'][:48]}` |"
+        )
   if report["overlapping_switches"]:
     lines.extend(["", "| Switch A | Switch B | Shared | Jaccard |", "| --- | --- | ---: | ---: |"])
     for p in report["overlapping_switches"][:10]:
@@ -286,8 +561,10 @@ def main(argv: list[str] | None = None) -> int:
   ap = argparse.ArgumentParser(description=__doc__)
   ap.add_argument("--repo", type=pathlib.Path, default=pathlib.Path("."))
   ap.add_argument("--lib", type=pathlib.Path, default=None)
+  ap.add_argument("--base-ref", default=None, help="Git ref for recent net LOC growth diff.")
   ap.add_argument("--min-switch-ops", type=int, default=5)
   ap.add_argument("--min-jaccard", type=float, default=0.5)
+  ap.add_argument("--min-dup-window", type=int, default=8)
   ap.add_argument("--top", type=int, default=20)
   ap.add_argument("--markdown", action="store_true")
   ap.add_argument("-o", "--output", type=pathlib.Path, default=None)
@@ -296,8 +573,10 @@ def main(argv: list[str] | None = None) -> int:
   report = probe_repo(
       args.repo.resolve(),
       lib=args.lib.resolve() if args.lib else None,
+      base_ref=args.base_ref,
       min_switch_ops=args.min_switch_ops,
       min_jaccard=args.min_jaccard,
+      min_dup_window=args.min_dup_window,
       top_n=args.top,
   )
   text = (

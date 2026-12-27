@@ -94,6 +94,25 @@ machine-code wins. Any track marked `is_template_collapse: true` must also
 include a passing `targeted_abba` pre-gate report (zero failures, zero
 `>+5%` regressions on its target family) before integration.
 
+To prevent mixed performance/debloat cycles from hiding source-LOC growth
+behind `.text` shrinkage, pass `--cycle-stroke` to `compare_scorecard.py`:
+
+- **`--cycle-stroke stroke1` (ROI-bounded capability cycle):** permits positive
+  `runtime/` + `libs/veclift/` LOC only when bounded by
+  `--max-layer-lower-loc` and `--max-loc-per-geomean-pct` (default `250` LOC
+  per `1%` geomean win across architectures or basis idioms). Rejects
+  `COMPRESS` tracks mixed into the cycle.
+- **`--cycle-stroke stroke2` (pure compression cycle):** enforces a strict
+  ratchet requiring **`net_runtime_plus_veclift_loc < 0`** AND
+  **`text_bytes_delta <= 0`** with zero `+LOC` tradeoff escape hatch. Rejects
+  `LAYER_LOWER` tracks mixed into the cycle.
+- **`mixed_perf_debloat` / `mixed` kinds are unconditionally rejected** at both
+  the cycle and track levels.
+
+When `simplicity.loc.runtime_plus_veclift` is present in scorecards (or
+`runtime_plus_veclift_loc_delta` in track records), the strict gates evaluate
+that scoped production-source metric rather than total repo LOC.
+
 ## 3. Three-bucket evaluation split
 
 A fixed benchmark corpus cannot cover every Stan model users write. Treat
@@ -189,14 +208,19 @@ proposals for Stroke 1:
    `execution_manifest`, `STANLI_CPP_JIT_WHY`, and timing before vs after. Any
    small perturbation that triggers a bail-out and a `> 1.3x` slowdown becomes
    a **Stroke-1 generalization proposal** carrying the exact rejection reason.
-3. **Structural clone and tier-collapse scanning:** periodically scan
-   `runtime/` and `libs/veclift/` for:
+3. **Structural clone, tier-collapse, and source-LOC bloat scanning:**
+   periodically run `tools/hillclimb/probe_structure.py --base-ref <ref>` on
+   `runtime/` and `libs/veclift/` to report:
    - Parallel mirrors and duplicated logic (overlapping opcode switches, math
      helpers, or matching/verifier clones)
    - High-instantiation template grids and multi-tier dispatch ladders (via
      `nm`/`objdump` symbol counts and `.text` per family)
-   Propose tier-collapse experiments replacing `N` tiers with one general path
-   plus a tiny cold fallback, then feed any regression through residual ablation.
+   - Source-LOC bloat targets: top files by non-comment LOC, recent net LOC
+     growth relative to `--base-ref`, likely narrow/special-case pattern
+     matchers, and duplicated multi-line loop or helper blocks
+   Propose tier-collapse or unification experiments replacing `N` tiers with
+   one general path plus a tiny cold fallback, then feed any regression through
+   residual ablation.
 4. **Push-down audits:** for bespoke `OP_*` kernels or host-side compiler
    workarounds, test pushing the logic one layer down (`stanc3` -> `StanLIR` IR
    -> `veclift` / `dense_blas`). Flat timing means delete immediately; a

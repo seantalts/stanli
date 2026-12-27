@@ -88,6 +88,150 @@ def _make_card(
   }
 
 
+class CompareScorecardStrokeTests(unittest.TestCase):
+  def test_mixed_perf_debloat_unconditionally_rejected(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000)
+    cand = _make_card(text_bytes=800, loc_total=900, arm64_geomean=-5.0)
+    res_cycle = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), cycle_stroke="mixed_perf_debloat"
+    )
+    self.assertEqual(res_cycle["verdict"], compare_scorecard.REJECT)
+    self.assertIn("banned_mixed_cycle:mixed_perf_debloat", res_cycle["reasons"])
+
+    res_track = compare_scorecard.evaluate_track(
+        {"id": "mix", "kind": "mixed_perf_debloat", "text_bytes_delta": -200, "loc_delta": -100}
+    )
+    self.assertEqual(res_track["verdict"], compare_scorecard.REJECT)
+    self.assertIn("banned_mixed_track_kind:mixed_perf_debloat", res_track["reasons"])
+
+  def test_strict_stroke2_requires_negative_loc_and_nonpositive_text(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+    base["simplicity"]["loc"]["runtime_plus_veclift"] = 8000
+
+    # Hiding +50 runtime LOC behind -900 text bytes must REJECT in stroke2.
+    cand_pos_loc = _make_card(text_bytes=9100, loc_total=10050)
+    cand_pos_loc["simplicity"]["loc"]["runtime_plus_veclift"] = 8050
+    r1 = compare_scorecard.classify(
+        base, cand_pos_loc, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r1["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke2_requires_negative_loc" in r for r in r1["reasons"]))
+
+    # Zero LOC delta also rejects (must be strictly < 0).
+    cand_zero_loc = _make_card(text_bytes=9500, loc_total=10000)
+    cand_zero_loc["simplicity"]["loc"]["runtime_plus_veclift"] = 8000
+    r2 = compare_scorecard.classify(
+        base, cand_zero_loc, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r2["verdict"], compare_scorecard.REJECT)
+
+    # Negative LOC with +text bytes must REJECT in stroke2.
+    cand_pos_text = _make_card(text_bytes=10010, loc_total=9900)
+    cand_pos_text["simplicity"]["loc"]["runtime_plus_veclift"] = 7900
+    r3 = compare_scorecard.classify(
+        base, cand_pos_text, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r3["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke2_requires_nonpositive_text" in r for r in r3["reasons"]))
+
+    # Negative runtime+veclift LOC and text <= 0 passes pure Stroke-2!
+    cand_ok = _make_card(text_bytes=10000, loc_total=9800)
+    cand_ok["simplicity"]["loc"]["runtime_plus_veclift"] = 7800
+    r4 = compare_scorecard.classify(
+        base, cand_ok, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r4["verdict"], compare_scorecard.COMPRESS)
+    self.assertEqual(r4["deltas"]["runtime_plus_veclift_loc"], -200)
+
+    # Mixing a LAYER_LOWER track into stroke2 rejects.
+    r5 = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+        tracks=[
+            {
+                "id": "t-mix",
+                "kind": "LAYER_LOWER",
+                "text_bytes_delta": 0,
+                "loc_delta": -200,
+                "runtime_plus_veclift_loc_delta": -200,
+                "idioms_geomean_delta_pct": -5.0,
+            }
+        ],
+    )
+    self.assertEqual(r5["verdict"], compare_scorecard.REJECT)
+    self.assertIn(
+        "mixed_track_disallowed_in_stroke2",
+        r5["track_accounting"]["tracks"][0]["reasons"],
+    )
+
+  def test_strict_stroke1_roi_cap_and_separation(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+    base["simplicity"]["loc"]["runtime_plus_veclift"] = 8000
+
+    # +300 LOC for only -0.5% geomean win -> rejected (ROI cap & win threshold).
+    cand_low_roi = _make_card(text_bytes=10000, loc_total=10300, arm64_geomean=-0.5)
+    cand_low_roi["simplicity"]["loc"]["runtime_plus_veclift"] = 8300
+    r1 = compare_scorecard.classify(
+        base,
+        cand_low_roi,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_loc_per_geomean_pct=200.0,
+    )
+    self.assertEqual(r1["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke1_no_geomean_win" in r for r in r1["reasons"]))
+
+    # +300 LOC for -1.0% geomean win (300 LOC/% > 200 cap) -> rejected.
+    cand_bad_ratio = _make_card(text_bytes=10000, loc_total=10300, arm64_geomean=-1.0)
+    cand_bad_ratio["simplicity"]["loc"]["runtime_plus_veclift"] = 8300
+    r2 = compare_scorecard.classify(
+        base,
+        cand_bad_ratio,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_loc_per_geomean_pct=200.0,
+    )
+    self.assertEqual(r2["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke1_roi_exceeds_cap" in r for r in r2["reasons"]))
+
+    # +300 LOC for -2.0% geomean win (150 LOC/% <= 200 cap) -> LAYER_LOWER.
+    cand_ok = _make_card(text_bytes=10000, loc_total=10300, arm64_geomean=-2.0)
+    cand_ok["simplicity"]["loc"]["runtime_plus_veclift"] = 8300
+    r3 = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_loc_per_geomean_pct=200.0,
+    )
+    self.assertEqual(r3["verdict"], compare_scorecard.LAYER_LOWER)
+    self.assertEqual(r3["deltas"]["loc_per_geomean_pct"], 150.0)
+
+    # Mixing a COMPRESS track into stroke1 rejects.
+    r4 = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        tracks=[
+            {
+                "id": "t-c",
+                "kind": "COMPRESS",
+                "text_bytes_delta": 0,
+                "loc_delta": 300,
+                "runtime_plus_veclift_loc_delta": 300,
+            }
+        ],
+    )
+    self.assertEqual(r4["verdict"], compare_scorecard.REJECT)
+    self.assertIn(
+        "mixed_track_disallowed_in_stroke1",
+        r4["track_accounting"]["tracks"][0]["reasons"],
+    )
+
+
 class ScorecardTests(unittest.TestCase):
   def test_strip_c_comments_handles_literals_and_blocks(self) -> None:
     src = """
@@ -787,6 +931,57 @@ class ProbeStructureTests(unittest.TestCase):
     self.assertEqual(sws[0]["ops"], ["OP_A", "OP_B"])
     self.assertEqual(sws[1]["line"], 8)
     self.assertEqual(sws[1]["ops"], ["OP_X", "OP_Y"])
+
+  def test_source_loc_bloat_scanner(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      rt = root / "runtime/src"
+      vl = root / "libs/veclift/src"
+      rt.mkdir(parents=True)
+      vl.mkdir(parents=True)
+      tiled_loop = (
+          "  for (int i = 0; i < n; i += 4) {\n"
+          "    double acc = 0.0;\n"
+          "    for (int k = 0; k < m; ++k) {\n"
+          "      acc += x[i * m + k] * b[k];\n"
+          "    }\n"
+          "    out[i] = acc;\n"
+          "  }\n"
+      )
+      (rt / "big.cpp").write_text(
+          "void inline_short_concat_demo(int n, int op) {\n"
+          "  if (n <= 4 && op == OP_A) return;\n"
+          "  if (n == 2 && op == OP_B) return;\n"
+          "}\n"
+          "void tile_a(int n, int m, double* x, double* b, double* out) {\n"
+          + tiled_loop
+          + "}\n",
+          encoding="utf-8",
+      )
+      (vl / "dup.cpp").write_text(
+          "void tile_b(int n, int m, double* x, double* b, double* out) {\n"
+          + tiled_loop
+          + "}\n",
+          encoding="utf-8",
+      )
+      fake_proc = mock.Mock(
+          returncode=0,
+          stdout="120\t20\truntime/src/big.cpp\n5\t15\tlibs/veclift/src/dup.cpp\n",
+      )
+      with mock.patch("hillclimb.probe_structure.subprocess.run", return_value=fake_proc):
+        rep = probe_structure.probe_repo(root, base_ref="HEAD~1", min_dup_window=5, top_n=10)
+      bloat = rep["source_loc_bloat"]
+      self.assertEqual(bloat["top_files_by_loc"][0]["file"], "runtime/src/big.cpp")
+      self.assertEqual(bloat["recent_loc_growth"]["net"], 90)
+      self.assertEqual(bloat["recent_loc_growth"]["top_growing_files"][0]["net"], 100)
+      self.assertTrue(
+          any(m["name"] == "inline_short_concat_demo" for m in bloat["narrow_matchers"])
+      )
+      self.assertGreaterEqual(bloat["duplicated_block_count"], 1)
+      self.assertTrue(any(d["has_loop"] for d in bloat["duplicated_blocks"]))
+      md = probe_structure.format_markdown(rep)
+      self.assertIn("Net LOC growth vs `HEAD~1`", md)
+      self.assertIn("inline_short_concat_demo", md)
 
 
 class ResidualAblationTests(unittest.TestCase):
