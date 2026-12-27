@@ -1797,14 +1797,18 @@ struct ColdCtx {
   // fold_add, compensated into the cell's compensation when it has one;
   // otherwise it adds. Only a plain TernaryRule honors kAdjOverwrite: the VM
   // runs the other overwriting rules.
-  template <bool kComp>
-  void exec_adj_accum(const Op& op) const {
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  void exec_adj_accum(const Op& op, bool kComp) const {
     const AdjMode mode = (AdjMode)op.sub;
     const bool ow = !kComp && (op.flags & kAdjOverwrite) != 0;
     struct Acc {
       double *c, *e;
       void operator()(int64_t i, double x) const {
-        if (kComp && e)
+        if (e)
           fold_add(c[i], x, e[i]);
         else
           c[i] += x;
@@ -1816,14 +1820,14 @@ struct ColdCtx {
     };
     switch (mode) {
       case AdjMode::Assign: {
-        if constexpr (kComp) {
+        if (kComp) {
           const ValueId dst = in(op, 0), src = in(op, 1);
           std::memcpy(C(dst), V(src), (size_t)L(dst) * sizeof(double));
         }
         return;
       }
       case AdjMode::Whole: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           const ValueId src = in(op, 1);
           const double* sv = V(src);
@@ -1840,7 +1844,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Index: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           c(flat_index(op, 2, op.n_in - 2, m_.type(in(op, 0))),
             V(in(op, 1))[0]);
@@ -1848,7 +1852,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Slice: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           const double* sv = V(in(op, 1));
           for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n)
@@ -1882,7 +1886,7 @@ struct ColdCtx {
           }
           const int64_t at = (int64_t)raw;
           const double x = sv[ls == 1 ? 0 : n];
-          if constexpr (kComp) {
+          if (kComp) {
             c(at, x);
           } else if (at == prev) {
             run += x;
@@ -1930,7 +1934,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Lp: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n) c(n, f_.lp_adj);
         }
@@ -1967,7 +1971,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::UnaryRule: {
-        if constexpr (kComp) {
+        if (kComp) {
           const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2),
                         seed = in(op, 3);
           vmvec::adj_unary_fold_loop((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
@@ -1977,7 +1981,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::BinaryRule: {
-        if constexpr (kComp) {
+        if (kComp) {
           const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
           const ValueId da = in(op, 0), db = in(op, 1);
           const ValueId a = in(op, 2), b = in(op, 3), y = in(op, 4),
@@ -2000,7 +2004,7 @@ struct ColdCtx {
         const bool act_c = ((op.aux >> 18) & 1u) != 0;
         const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
         if (mix) {
-          if constexpr (kComp) {
+          if (kComp) {
             const double* const ea = act_a ? comp_of(in(op, 0)) : nullptr;
             const double* const eb = act_b ? comp_of(in(op, 1)) : nullptr;
             const double* const ec = act_c ? comp_of(in(op, 2)) : nullptr;
@@ -2021,7 +2025,7 @@ struct ColdCtx {
           }
           return;
         }
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc none{nullptr, nullptr};
           const Acc ca = act_a ? acc(0) : none;
           const Acc cb = act_b ? acc(1) : none;
@@ -3393,7 +3397,7 @@ struct DirectEval : ColdCtx {
           }
         }
       }
-      exec_adj_accum<true>(op);
+      exec_adj_accum(op, true);
       return;
     }
     const bool ow = (op.flags & kAdjOverwrite) != 0;
@@ -3586,7 +3590,7 @@ struct DirectEval : ColdCtx {
       }
       case AdjMode::TernaryRule: {
         if ((TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix) {
-          exec_adj_accum<false>(op);
+          exec_adj_accum(op, false);
           return;
         }
         const ValueId da = in(op, 0), db = in(op, 1), dc = in(op, 2);
@@ -3618,7 +3622,7 @@ struct DirectEval : ColdCtx {
         return;
       }
       default:
-        exec_adj_accum<false>(op);
+        exec_adj_accum(op, false);
         return;
     }
   }

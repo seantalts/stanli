@@ -42,8 +42,9 @@
 #include <stan/math/prim/prob/logistic_rng.hpp>
 #include <stan/math/prim/prob/loglogistic_rng.hpp>
 #include <stan/math/prim/prob/lognormal_rng.hpp>
-#include <stan/math/prim/prob/matrix_normal_prec_rng.hpp>
 #include <stan/math/prim/prob/multi_normal_cholesky_rng.hpp>
+#include <boost/random/normal_distribution.hpp>
+#include <boost/random/variate_generator.hpp>
 #include <stan/math/prim/prob/multi_normal_prec_rng.hpp>
 #include <stan/math/prim/prob/multi_normal_rng.hpp>
 #include <stan/math/prim/prob/multi_student_t_cholesky_rng.hpp>
@@ -741,9 +742,52 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
             m::multi_normal_prec_rng(rng_locations(a[0]), rng_matrix(a[1]), g));
       return rng_result(
           m::multi_normal_prec_rng(rng_vector(a[0]), rng_matrix(a[1]), g));
-    case LibraryRng::MatrixNormalPrec:
-      return rng_result(m::matrix_normal_prec_rng(
-          rng_matrix(a[0]), rng_matrix(a[1]), rng_matrix(a[2]), g));
+    case LibraryRng::MatrixNormalPrec: {
+      // Avoid pulling in RowMajor * Transpose<ColMajor> generic_product_impl
+      // from stan::math::matrix_normal_prec_rng by applying LDLT solves and
+      // permutations directly with identical checks, LDLT, and RNG draw order.
+      static constexpr const char* kFn = "matrix_normal_prec_rng";
+      const Eigen::MatrixXd Mu = rng_matrix(a[0]);
+      const Eigen::MatrixXd Sigma = rng_matrix(a[1]);
+      const Eigen::MatrixXd D = rng_matrix(a[2]);
+      m::check_positive(kFn, "Sigma rows", Sigma.rows());
+      m::check_finite(kFn, "Sigma", Sigma);
+      m::check_symmetric(kFn, "Sigma", Sigma);
+      m::check_positive(kFn, "D rows", D.rows());
+      m::check_finite(kFn, "D", D);
+      m::check_symmetric(kFn, "D", D);
+      m::check_size_match(kFn, "Rows of location parameter", Mu.rows(),
+                          "Rows of Sigma", Sigma.rows());
+      m::check_size_match(kFn, "Columns of location parameter", Mu.cols(),
+                          "Rows of D", D.rows());
+      m::check_finite(kFn, "Location parameter", Mu);
+      Eigen::LDLT<Eigen::MatrixXd> Sigma_ldlt(Sigma);
+      Eigen::LDLT<Eigen::MatrixXd> D_ldlt(D);
+      m::check_pos_semidefinite(kFn, "Sigma", Sigma_ldlt);
+      m::check_pos_semidefinite(kFn, "D", D_ldlt);
+      const int rows = static_cast<int>(Sigma.rows());
+      const int cols = static_cast<int>(D.rows());
+      boost::variate_generator<decltype(g)&, boost::normal_distribution<>>
+          std_normal_rng(g, boost::normal_distribution<>(0, 1));
+      Eigen::MatrixXd X(rows, cols);
+      const Eigen::VectorXd row_stddev =
+          Sigma_ldlt.vectorD().array().inverse().sqrt().matrix();
+      const Eigen::VectorXd col_stddev =
+          D_ldlt.vectorD().array().inverse().sqrt().matrix();
+      for (int c = 0; c < cols; ++c) {
+        for (int r = 0; r < rows; ++r) {
+          X(r, c) = (row_stddev(r) * col_stddev(c)) * std_normal_rng();
+        }
+      }
+      Sigma_ldlt.matrixU().solveInPlace(X);
+      Eigen::MatrixXd Xt = X.transpose();
+      D_ldlt.matrixU().solveInPlace(Xt);
+      Eigen::MatrixXd Y = Xt.transpose();
+      Y = Sigma_ldlt.transpositionsP().transpose() * Y;
+      Y = Y * D_ldlt.transpositionsP();
+      Y += Mu;
+      return rng_result(Y);
+    }
   }
   throw std::logic_error("unknown library RNG family");
 }
