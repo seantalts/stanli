@@ -1379,10 +1379,23 @@ class Reroller {
   // When an outcome-CSE'd compound term is skipped to keep repeated integer-
   // outcome lgamma density calls scalar (e.g. hurdle_neg_binomial:
   // bernoulli + neg_binomial_2 - log1m((phi / (mu + phi))^phi)), split off a
-  // density-free heavy additive tail at the root Add/Sub and reroll only that
-  // tail into one vectorized TargetAdd(PairwiseSum(...)).
-  [[gnu::noinline]] bool rewrite_heavy_additive_tail(const Compound& c,
-                                                     Splice& splice) {
+  // density-free heavy additive tail at the root Add/Sub, evaluate only that
+  // tail as one vector op sequence, and recombine each lane's scalar `kept`
+  // with `extract(tail_vec, i)` in the original TargetAdd order to preserve
+  // lane-local cancellation.
+  [[gnu::noinline, gnu::cold]] bool rewrite_heavy_additive_tail(
+      const Compound& c, Splice& splice) {
+    // Only move the TargetAdds to c.at.back() when no other TargetAdd sits
+    // between c.at.front() and c.at.back().
+    size_t seen = 0;
+    for (size_t p = c.at.front(); p <= c.at.back(); ++p) {
+      if (seen < c.at.size() && p == c.at[seen]) {
+        ++seen;
+      } else if (m_.op(body_ops_[p]).kind == OpKind::TargetAdd) {
+        return false;
+      }
+    }
+    if (seen != c.at.size()) return false;
     const Op r0 = *def(c.roots[0]);
     if (r0.kind != OpKind::Binary || r0.law != 0 || r0.flags != 0 ||
         r0.n_in != 2)
@@ -1391,7 +1404,6 @@ class Reroller {
     if (rop != BinaryOp::Add && rop != BinaryOp::Sub) return false;
     // Try each side as the density-free tail (Sub only supports rhs tail).
     int tail_side = -1;
-    bool negate = false;
     std::vector<int64_t> tk;
     std::vector<size_t> to;
     for (int side = 1; side >= 0; --side) {
@@ -1419,13 +1431,12 @@ class Reroller {
       const ValueId kept0 = m_.in(r0, 1 - side);
       if (!scalar_f64(kept0)) continue;
       tail_side = side;
-      negate = (rop == BinaryOp::Sub);
       break;
     }
     if (tail_side < 0) return false;
     const int kept_side = 1 - tail_side;
-    std::vector<ValueId> tails(c.roots.size());
-    std::vector<ValueId> kepts(c.roots.size());
+    std::vector<ValueId> tails;
+    tails.reserve(c.roots.size());
     for (size_t i = 0; i < c.roots.size(); ++i) {
       if (uses_[c.roots[i].v] != 1) return false;
       const Op ri = *def(c.roots[i]);
@@ -1435,47 +1446,50 @@ class Reroller {
       const ValueId tv = m_.in(ri, tail_side);
       const ValueId kv = m_.in(ri, kept_side);
       if (!is_node(tv) || !scalar_f64(kv)) return false;
-      tails[i] = tv;
-      kepts[i] = kv;
+      tails.push_back(tv);
     }
     const Pending p = start();
     const Lanes l = node_lanes(tails);
-    if (!l.v.valid() || l.invariant || vector_ops_ < 2) {
+    if (!l.v.valid() || l.invariant || vector_ops_ < 2 ||
+        m_.type(l.v).size() != static_cast<int64_t>(c.roots.size())) {
       b_.rollback(p.mark);
       return false;
     }
-    ValueId lp = m_.type(l.v).size() == 1
-                     ? l.v
-                     : b_.reduce(ReduceOp::Sum, l.v, SumGrouping::Pairwise);
-    if (negate) {
-      Type nt = Type::scalar();
-      nt.flags = static_cast<uint8_t>(m_.type(lp).flags & kStaticVar);
-      lp = b_.emit1(OpKind::Unary, static_cast<uint16_t>(UnaryOp::Neg), {lp},
-                    nt, 0, 0, 0);
-    }
-    rr_emit_target_add(lp, m_.op(body_ops_[c.at.back()]).flags);
-    finish(p, c.at.back(), splice);
-    // Point each existing TargetAdd at its scalar `kept` subtree (leaving the
-    // outcome-lgamma density calls intact for CSE) and drop the root Add/Sub
-    // and tail ops.
-    std::vector<int64_t> key;
-    std::vector<size_t> own;
+    // Recombine per lane before TargetAdd so lane-local cancellation (e.g.
+    // +inf - inf) and exact TargetAdd summation order are preserved.
+    std::vector<ValueId> ins2(2);
     for (size_t i = 0; i < c.roots.size(); ++i) {
-      const Op ta = m_.op(body_ops_[c.at[i]]);
-      m_.operands[ta.first_in] = kepts[i];
+      const ValueId kv = m_.in(*def(c.roots[i]), kept_side);
+      ins2[0] = l.v;
+      ins2[1] = b_.constant_i32(static_cast<int32_t>(i));
+      Type et = Type::scalar();
+      et.flags = static_cast<uint8_t>(m_.type(l.v).flags & kStaticVar);
+      const ValueId tv = b_.emit1(OpKind::Extract, 0, ins2, et, 0, 0, 0);
+      ins2[tail_side] = tv;
+      ins2[kept_side] = kv;
+      Type bt = Type::scalar();
+      bt.flags = static_cast<uint8_t>((m_.type(kv).flags | m_.type(tv).flags) &
+                                      kStaticVar);
+      const ValueId combined =
+          b_.emit1(OpKind::Binary, r0.sub, ins2, bt, 0, 0, 0);
+      rr_emit_target_add(combined, m_.op(body_ops_[c.at[i]]).flags);
+    }
+    finish(p, c.at.back(), splice);
+    for (size_t i = 0; i < c.roots.size(); ++i) {
+      splice.mark_gone(c.at[i]);
       splice.mark_gone(static_cast<size_t>(def_pos_[c.roots[i].v]));
       int td = 0;
       bool tw = false;
-      key.clear();
-      own.clear();
-      shape(tails[i], key, own, &td, &tw);
-      for (size_t q : own) splice.mark_gone(q);
+      tk.clear();
+      to.clear();
+      shape(tails[i], tk, to, &td, &tw);
+      for (size_t q : to) splice.mark_gone(q);
     }
     if (trace_)
       ::stanli::emit_diagnosticf(
           "reroll: heavy additive tail x%zu leaves=%d gathers=%d vector_ops=%d "
-          "neg=%d",
-          c.at.size(), leaves_, gathers_, vector_ops_, (int)negate);
+          "side=%d",
+          c.at.size(), leaves_, gathers_, vector_ops_, tail_side);
     return true;
   }
 
