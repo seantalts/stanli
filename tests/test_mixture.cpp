@@ -633,6 +633,150 @@ static void check_short_log_sum_exp() {
   }
 }
 
+static void check_log_mix_and_lse_edges() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const int64_t n = 70;  // spans > 1 chunk of 64 elements
+  std::vector<double> theta(n, 0.35), b(n, -1.2), c(n, -0.4), out(n),
+      out_adj(n, 1.0), da(n, 0.0), db(n, 0.0), dc(n, 0.0);
+  for (int64_t i = 0; i < n; ++i) {
+    b[i] = -2.0 + 0.07 * (double)i;
+    c[i] = -0.5 - 0.05 * (double)i;
+    out_adj[i] = 0.25 + 0.03 * (double)(i % 7);
+  }
+  // Mixed boundary/non-finite elements inside both chunks.
+  theta[2] = 0.0;
+  theta[3] = 1.0;
+  b[10] = c[10];  // exact tie
+  b[11] = inf;
+  c[12] = -inf;
+  b[15] = 1e308;
+  c[15] = -1e308;
+  b[66] = -inf;
+  c[66] = -1.0;
+  theta[67] = 0.0;
+
+  const Kernel& ew = *find_kernel(OP_SPECIAL_ELEMENTWISE);
+  int id_lm = STANLI_JIT_SPECIAL_LOG_MIX;
+  // Invalid theta (NaN, < 0, > 1) and NaN lambda1/lambda2 must still throw
+  // std::domain_error.
+  struct BadCase {
+    double th, b, c;
+  };
+  for (const BadCase bc : {BadCase{nan, -1.0, -2.0}, BadCase{-0.1, -1.0, -2.0},
+                           BadCase{1.1, -1.0, -2.0}, BadCase{0.5, nan, -2.0},
+                           BadCase{0.5, -1.0, nan}}) {
+    double th_arr[1] = {bc.th}, b1[1] = {bc.b}, c1[1] = {bc.c}, y1[1] = {0.0};
+    KernelCtx ec;
+    ec.idata = &id_lm;
+    ec.n_idata = 1;
+    ec.n_in = 3;
+    ec.in[0] = {th_arr, 1};
+    ec.in[1] = {b1, 1};
+    ec.in[2] = {c1, 1};
+    ec.out = {y1, 1};
+    bool threw = false;
+    try {
+      ew.forward(ec);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("log_mix bad arg throws", threw);
+  }
+  KernelCtx ctx;
+  ctx.idata = &id_lm;
+  ctx.n_idata = 1;
+  ctx.n_in = 3;
+  ctx.in[0] = {theta.data(), n};
+  ctx.in[1] = {b.data(), n};
+  ctx.in[2] = {c.data(), n};
+  ctx.out = {out.data(), n};
+  ew.forward(ctx);
+  ctx.out_adj_vec = {out_adj.data(), n};
+  ctx.in_adj[0] = {da.data(), n};
+  ctx.in_adj[1] = {db.data(), n};
+  ctx.in_adj[2] = {dc.data(), n};
+  ew.backward(ctx);
+
+  for (int64_t i = 0; i < n; ++i) {
+    const double ref_y = stanli::ir::special_value(STANLI_JIT_SPECIAL_LOG_MIX,
+                                                   theta[i], b[i], c[i]);
+    const std::string tag = "log_mix edge vec i=" + std::to_string(i);
+    if (std::isnan(ref_y)) {
+      expect_true(tag + " fwd nan", std::isnan(out[i]));
+    } else if (!std::isfinite(ref_y)) {
+      expect_eq(tag + " fwd inf", out[i], ref_y);
+    } else {
+      expect_true(
+          tag + " fwd close",
+          std::fabs(out[i] - ref_y) <= 1e-13 * std::max(1.0, std::fabs(ref_y)));
+    }
+    double ref_adj[3] = {-0.0, -0.0, -0.0};
+    stanli::ir::special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, theta[i], b[i],
+                                 c[i], ref_y, out_adj[i], ref_adj);
+    auto check_a = [&](const char* nm, double got, double want) {
+      if (std::isnan(want)) {
+        expect_true(tag + nm + " nan", std::isnan(got));
+      } else if (!std::isfinite(want)) {
+        expect_eq(tag + nm + " inf", got, want);
+      } else {
+        expect_true(
+            tag + nm + " close",
+            std::fabs(got - want) <= 1e-12 * std::max(1.0, std::fabs(want)));
+      }
+    };
+    check_a(" da", da[i], ref_adj[0]);
+    check_a(" db", db[i], ref_adj[1]);
+    check_a(" dc", dc[i], ref_adj[2]);
+  }
+
+  // OP_LOG_SUM_EXP with len > 64 and special inputs.
+  const Kernel& lse = *find_kernel(OP_LOG_SUM_EXP);
+  auto check_lse = [&](const char* lbl, std::vector<double> v) {
+    const int64_t m = (int64_t)v.size();
+    std::vector<double> scr((size_t)m), adj((size_t)m, 0.0);
+    double y = 0.0;
+    KernelCtx c1;
+    c1.n_in = 1;
+    c1.in[0] = {v.data(), m};
+    c1.out = {&y, 1};
+    c1.scratch = scr.data();
+    lse.forward(c1);
+    const double ref = stanli::ir::log_sum_exp_value(v.data(), m);
+    if (std::isnan(ref)) {
+      expect_true(std::string(lbl) + " nan", std::isnan(y));
+    } else if (!std::isfinite(ref)) {
+      expect_eq(std::string(lbl) + " inf", y, ref);
+    } else {
+      expect_true(std::string(lbl) + " close",
+                  std::fabs(y - ref) <= 1e-13 * std::max(1.0, std::fabs(ref)));
+      c1.out_adj = 1.5;
+      c1.in_adj[0] = {adj.data(), m};
+      lse.backward(c1);
+      for (int64_t i = 0; i < m; ++i) {
+        const double want_g = 1.5 * std::exp(v[i] - ref);
+        expect_true(std::string(lbl) + " bwd",
+                    std::fabs(adj[i] - want_g) <=
+                        1e-13 * std::max(1.0, std::fabs(want_g)));
+      }
+    }
+  };
+  std::vector<double> big(n);
+  for (int64_t i = 0; i < n; ++i) big[i] = -10.0 + 0.2 * (double)i;
+  check_lse("lse70 finite", big);
+  auto big_nan0 = big;
+  big_nan0[0] = nan;
+  check_lse("lse70 nan0", big_nan0);
+  auto big_nan5 = big;
+  big_nan5[5] = nan;
+  check_lse("lse70 nan5", big_nan5);
+  auto big_pinf = big;
+  big_pinf[40] = inf;
+  check_lse("lse70 +inf", big_pinf);
+  std::vector<double> all_ninf(n, -inf);
+  check_lse("lse70 -inf", all_ninf);
+}
+
 int main() {
   const int64_t N = 4;
   check_short_log_sum_exp();
@@ -676,6 +820,7 @@ int main() {
   check_reduce_rows();
 
   check_log_sum_exp();
+  check_log_mix_and_lse_edges();
   check_softmax(4);
   check_softmax(37);
   return finish("test_mixture");

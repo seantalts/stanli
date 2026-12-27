@@ -8,12 +8,13 @@
 // take the in-place path.
 //
 // The partial forms are stan-math's own reverse-mode chains, written out.
-#include <stanli/stanlir_model_runner.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/jit_fused_kernels.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/row_kernel.hpp>
 #include <stanli/short_lse.hpp>
 #include <stanli/stanlir.hpp>
+#include <stanli/stanlir_model_runner.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
 #include <stan/math/prim/fun/log1m.hpp>
@@ -34,11 +35,47 @@ namespace {
 // ---- log_sum_exp over a vector --------------------------------------------
 int64_t lse_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 
-// Packet exp rounds up to a last bit away from the scalar-libm var reference.
-double lse_fwd_partials(const double* data, int64_t len, double* partials) {
+constexpr int kMixBlockChunk = 64;
+
+[[gnu::noinline]] double lse_fwd_fallback(const double* data, int64_t len,
+                                          double* partials) {
   const double value = ir::log_sum_exp_value(data, len);
   Eigen::Map<Eigen::ArrayXd>(partials, len) =
       (Eigen::Map<const Eigen::ArrayXd>(data, len) - value).exp();
+  return value;
+}
+
+// Packet exp rounds up to a last bit away from the scalar-libm var reference.
+double lse_fwd_partials(const double* data, int64_t len, double* partials) {
+  if (len <= 0) return ir::log_sum_exp_value(data, len);
+  double m = data[0];
+  for (int64_t i = 1; i < len; ++i) {
+    const double v = data[i];
+    if (v > m) m = v;
+  }
+  if (!std::isfinite(m)) [[unlikely]]
+    return lse_fwd_fallback(data, len, partials);
+  alignas(64) double x_buf[kMixBlockChunk];
+  double s0 = 0.0;
+  double s1 = 0.0;
+  for (int64_t off = 0; off < len; off += kMixBlockChunk) {
+    const int n =
+        static_cast<int>(std::min<int64_t>(kMixBlockChunk, len - off));
+    for (int j = 0; j < n; ++j) x_buf[j] = data[off + j] - m;
+    block_math::block_exp(x_buf, partials + off, n);
+    int j = 0;
+    for (; j + 1 < n; j += 2) {
+      s0 += partials[off + j];
+      s1 += partials[off + j + 1];
+    }
+    if (j < n) s0 += partials[off + j];
+  }
+  const double s = s0 + s1;
+  const double value = m + std::log(s);
+  if (!(s > 0.0) || !std::isfinite(s) || !std::isfinite(value)) [[unlikely]]
+    return lse_fwd_fallback(data, len, partials);
+  const double inv_s = 1.0 / s;
+  for (int64_t i = 0; i < len; ++i) partials[i] *= inv_s;
   return value;
 }
 
@@ -317,38 +354,151 @@ void special_binary_bwd(KernelCtx& ctx) {
 // interpreter's order, i ascending and each partial added straight to its
 // cell, so the call has the bits of the StanLIR Binary or Ternary op it
 // replaces, a broadcast operand included.
+[[gnu::noinline]] void log_mix_fwd_fast(KernelCtx& ctx) {
+  const int64_t n = ctx.out.len;
+  const double* a_ptr = ctx.in[0].data;
+  const double* b_ptr = ctx.in[1].data;
+  const double* c_ptr = ctx.in[2].data;
+  const bool a_scalar = ctx.in[0].len == 1;
+  const bool b_scalar = ctx.in[1].len == 1;
+  const bool c_scalar = ctx.in[2].len == 1;
+  double* out = ctx.out.data;
+  bool has_cached = false;
+  uint64_t prev_theta_bits = 0;
+  double log_t = 0.0;
+  double log1m_t = 0.0;
+  alignas(64) double hi_buf[kMixBlockChunk];
+  alignas(64) double d_buf[kMixBlockChunk];
+  alignas(64) double e_buf[kMixBlockChunk];
+  alignas(64) double l_buf[kMixBlockChunk];
+  for (int64_t off = 0; off < n; off += kMixBlockChunk) {
+    const int cnt =
+        static_cast<int>(std::min<int64_t>(kMixBlockChunk, n - off));
+    bool special = false;
+    for (int j = 0; j < cnt; ++j) {
+      const int64_t ii = off + j;
+      const double theta = a_scalar ? a_ptr[0] : a_ptr[ii];
+      const double b = b_scalar ? b_ptr[0] : b_ptr[ii];
+      const double c = c_scalar ? c_ptr[0] : c_ptr[ii];
+      if (!(theta > 0.0 && theta < 1.0)) {
+        hi_buf[j] = 0.0;
+        d_buf[j] = 0.0;
+        special = true;
+        continue;
+      }
+      uint64_t theta_bits = 0;
+      std::memcpy(&theta_bits, &theta, sizeof(theta_bits));
+      if (!has_cached || theta_bits != prev_theta_bits) {
+        has_cached = true;
+        prev_theta_bits = theta_bits;
+        log_t = std::log(theta);
+        log1m_t = std::log1p(-theta);
+      }
+      const double u = log_t + b;
+      const double v = log1m_t + c;
+      const double hi = u > v ? u : v;
+      const double d = -std::fabs(u - v);
+      const bool ok = std::isfinite(hi) && std::isfinite(d);
+      hi_buf[j] = hi;
+      d_buf[j] = ok ? d : 0.0;
+      special |= !ok;
+    }
+    block_math::block_exp(d_buf, e_buf, cnt);
+    block_math::block_log1p_unchecked(e_buf, l_buf, cnt);
+    for (int j = 0; j < cnt; ++j) out[off + j] = hi_buf[j] + l_buf[j];
+    if (special) [[unlikely]] {
+      for (int j = 0; j < cnt; ++j) {
+        const int64_t ii = off + j;
+        const double theta = a_scalar ? a_ptr[0] : a_ptr[ii];
+        const double b = b_scalar ? b_ptr[0] : b_ptr[ii];
+        const double c = c_scalar ? c_ptr[0] : c_ptr[ii];
+        bool ok = theta > 0.0 && theta < 1.0 && std::isfinite(hi_buf[j]) &&
+                  std::isfinite(b) && std::isfinite(c);
+        if (ok) {
+          const double d =
+              -std::fabs((std::log(theta) + b) - (std::log1p(-theta) + c));
+          ok = std::isfinite(d);
+        }
+        if (!ok) out[ii] = stan::math::log_mix(theta, b, c);
+      }
+    }
+  }
+}
+
+[[gnu::noinline]] void log_mix_bwd_fast(KernelCtx& ctx) {
+  const int64_t n = ctx.out.len;
+  const double* out_adj = ctx.out_adj_vec.data;
+  const double* a_ptr = ctx.in[0].data;
+  const double* b_ptr = ctx.in[1].data;
+  const double* c_ptr = ctx.in[2].data;
+  const bool a_in_scalar = ctx.in[0].len == 1;
+  const bool b_in_scalar = ctx.in[1].len == 1;
+  const bool c_in_scalar = ctx.in[2].len == 1;
+  double* a_adj = ctx.in_adj[0].data;
+  double* b_adj = ctx.in_adj[1].data;
+  double* c_adj = ctx.in_adj[2].data;
+  const bool a_adj_scalar = ctx.in_adj[0].len == 1;
+  const bool b_adj_scalar = ctx.in_adj[1].len == 1;
+  const bool c_adj_scalar = ctx.in_adj[2].len == 1;
+  alignas(64) double d_buf[kMixBlockChunk];
+  alignas(64) double e_buf[kMixBlockChunk];
+  alignas(64) uint8_t ok_buf[kMixBlockChunk];
+  alignas(64) uint8_t gt_buf[kMixBlockChunk];
+  for (int64_t off = 0; off < n; off += kMixBlockChunk) {
+    const int cnt =
+        static_cast<int>(std::min<int64_t>(kMixBlockChunk, n - off));
+    bool special = false;
+    for (int j = 0; j < cnt; ++j) {
+      const int64_t ii = off + j;
+      const double th = a_in_scalar ? a_ptr[0] : a_ptr[ii];
+      const double b = b_in_scalar ? b_ptr[0] : b_ptr[ii];
+      const double c = c_in_scalar ? c_ptr[0] : c_ptr[ii];
+      const double d = -std::fabs(b - c);
+      const bool ok = th > 0.0 && th < 1.0 && std::isfinite(b) &&
+                      std::isfinite(c) && std::isfinite(d);
+      ok_buf[j] = ok ? 1 : 0;
+      d_buf[j] = ok ? d : 0.0;
+      gt_buf[j] = b > c ? 1 : 0;
+      special |= !ok;
+    }
+    block_math::block_exp(d_buf, e_buf, cnt);
+    for (int j = 0; j < cnt; ++j) {
+      const int64_t ii = off + j;
+      const double th = a_in_scalar ? a_ptr[0] : a_ptr[ii];
+      if (!special || ok_buf[j]) {
+        const double t = out_adj[ii];
+        const double one_m_t = 1.0 - th;
+        const double e = e_buf[j];
+        const bool gt = gt_buf[j] != 0;
+        const double th_num = gt ? th : one_m_t;
+        const double th_oth = gt ? one_m_t : th;
+        const double one_m_e = gt ? (1.0 - e) : (e - 1.0);
+        const double prod = th_oth * e;
+        const double one_d = 1.0 / (th_num + prod);
+        if (c_adj)
+          c_adj[c_adj_scalar ? 0 : ii] += t * ((gt ? prod : one_m_t) * one_d);
+        if (b_adj)
+          b_adj[b_adj_scalar ? 0 : ii] += t * ((gt ? th : prod) * one_d);
+        if (a_adj) a_adj[a_adj_scalar ? 0 : ii] += t * (one_m_e * one_d);
+      } else {
+        const double b = b_in_scalar ? b_ptr[0] : b_ptr[ii];
+        const double c = c_in_scalar ? c_ptr[0] : c_ptr[ii];
+        double adj[3] = {-0.0, -0.0, -0.0};
+        ir::special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, th, b, c,
+                             ctx.out.data[ii], out_adj[ii], adj);
+        if (a_adj) a_adj[a_adj_scalar ? 0 : ii] += adj[0];
+        if (b_adj) b_adj[b_adj_scalar ? 0 : ii] += adj[1];
+        if (c_adj) c_adj[c_adj_scalar ? 0 : ii] += adj[2];
+      }
+    }
+  }
+}
+
 void special_ew_fwd(KernelCtx& ctx) {
   const uint32_t id = (uint32_t)ctx.idata[0];
   const int64_t n = ctx.out.len;
   if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && n > 0) {
-    const double* a_ptr = ctx.in[0].data;
-    const double* b_ptr = ctx.in[1].data;
-    const double* c_ptr = ctx.in[2].data;
-    const int64_t a_len = ctx.in[0].len;
-    const int64_t b_len = ctx.in[1].len;
-    const int64_t c_len = ctx.in[2].len;
-    bool has_cached = false;
-    uint64_t prev_theta_bits = 0;
-    double log_t = 0.0;
-    double log1m_t = 0.0;
-    for (int64_t i = 0; i < n; ++i) {
-      const double theta = a_len == 1 ? a_ptr[0] : a_ptr[i];
-      const double b = b_len == 1 ? b_ptr[0] : b_ptr[i];
-      const double c = c_len == 1 ? c_ptr[0] : c_ptr[i];
-      if (std::isnan(b) || std::isnan(c) || !(theta >= 0.0 && theta <= 1.0)) {
-        ctx.out.data[i] = stan::math::log_mix(theta, b, c);
-      } else {
-        uint64_t theta_bits = 0;
-        std::memcpy(&theta_bits, &theta, sizeof(theta_bits));
-        if (!has_cached || theta_bits != prev_theta_bits) {
-          has_cached = true;
-          prev_theta_bits = theta_bits;
-          log_t = std::log(theta);
-          log1m_t = stan::math::log1m(theta);
-        }
-        ctx.out.data[i] = stan::math::log_sum_exp(log_t + b, log1m_t + c);
-      }
-    }
+    log_mix_fwd_fast(ctx);
     return;
   }
   const auto at = [&](int k, int64_t i) {
@@ -361,59 +511,17 @@ void special_ew_fwd(KernelCtx& ctx) {
 void special_ew_bwd(KernelCtx& ctx) {
   const uint32_t id = (uint32_t)ctx.idata[0];
   const int64_t n = ctx.out.len;
-  if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && ctx.in[0].len == 1 &&
-      n > 0) {
+  if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && n > 0) {
     const double* out_adj = ctx.out_adj_vec.data;
-    double* a_adj = ctx.in_adj[0].data;
-    double* b_adj = ctx.in_adj[1].data;
-    double* c_adj = ctx.in_adj[2].data;
-    const int64_t b_adj_len = ctx.in_adj[1].len;
-    const int64_t c_adj_len = ctx.in_adj[2].len;
     auto overlaps = [](const double* p1, int64_t l1, const double* p2,
                        int64_t l2) {
       if (!p1 || !p2 || l1 <= 0 || l2 <= 0) return false;
       return p1 < p2 + l2 && p2 < p1 + l1;
     };
-    if (!overlaps(a_adj, 1, out_adj, n) &&
-        !overlaps(b_adj, b_adj_len, out_adj, n) &&
-        !overlaps(c_adj, c_adj_len, out_adj, n) &&
-        !overlaps(a_adj, 1, b_adj, b_adj_len) &&
-        !overlaps(a_adj, 1, c_adj, c_adj_len) &&
-        !overlaps(b_adj, b_adj_len, c_adj, c_adj_len)) {
-      const double theta = ctx.in[0].data[0];
-      const double* b_ptr = ctx.in[1].data;
-      const double* c_ptr = ctx.in[2].data;
-      const int64_t b_len = ctx.in[1].len;
-      const int64_t c_len = ctx.in[2].len;
-      const bool b_scalar = ctx.in_adj[1].len == 1;
-      const bool c_scalar = ctx.in_adj[2].len == 1;
-      double acc_a = a_adj ? *a_adj : 0.0;
-      double acc_b = (b_adj && b_scalar) ? *b_adj : 0.0;
-      double acc_c = (c_adj && c_scalar) ? *c_adj : 0.0;
-      for (int64_t i = 0; i < n; ++i) {
-        const double b = b_len == 1 ? b_ptr[0] : b_ptr[i];
-        const double c = c_len == 1 ? c_ptr[0] : c_ptr[i];
-        double adj[3] = {acc_a, b_adj ? (b_scalar ? acc_b : b_adj[i]) : 0.0,
-                         c_adj ? (c_scalar ? acc_c : c_adj[i]) : 0.0};
-        ir::special_pullback(STANLI_JIT_SPECIAL_LOG_MIX, theta, b, c,
-                             ctx.out.data[i], ctx.out_adj_vec.data[i], adj);
-        acc_a = adj[0];
-        if (b_adj) {
-          if (b_scalar)
-            acc_b = adj[1];
-          else
-            b_adj[i] = adj[1];
-        }
-        if (c_adj) {
-          if (c_scalar)
-            acc_c = adj[2];
-          else
-            c_adj[i] = adj[2];
-        }
-      }
-      if (a_adj) *a_adj = acc_a;
-      if (b_adj && b_scalar) *b_adj = acc_b;
-      if (c_adj && c_scalar) *c_adj = acc_c;
+    if (!overlaps(ctx.in_adj[0].data, ctx.in_adj[0].len, out_adj, n) &&
+        !overlaps(ctx.in_adj[1].data, ctx.in_adj[1].len, out_adj, n) &&
+        !overlaps(ctx.in_adj[2].data, ctx.in_adj[2].len, out_adj, n)) {
+      log_mix_bwd_fast(ctx);
       return;
     }
   }
