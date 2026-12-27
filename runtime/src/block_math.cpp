@@ -526,23 +526,36 @@ STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
   if (special) [[unlikely]] {
     for (int i = 0; i < nb; ++i) {
       const double x = in[i];
-      if (!(x >= -1.0 && x < 1.0)) out[i] = std::log1p(-x);
+      if (!(x >= -1.0 && x < 1.0)) out[i] = std::isnan(x) ? -x : std::log1p(-x);
     }
   }
 #elif STANLI_BLOCK_POLY
-  for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    out[i] = std::isnan(x) ? -x : std::log1p(-x);
+  }
 #else
   alignas(64) double neg[kB];
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
+    int has_nan = 0;
     STANLI_LANES
-    for (int i = 0; i < m; ++i) neg[i] = -in[off + i];
+    for (int i = 0; i < m; ++i) {
+      const double nx = -in[off + i];
+      neg[i] = nx;
+      has_nan |= std::isnan(nx) ? 1 : 0;
+    }
     if (m == kB) {
       Eigen::Map<Eigen::Array<double, kB, 1> > y(out + off);
       y = Eigen::Map<const Eigen::Array<double, kB, 1> >(neg).log1p();
     } else {
       Eigen::Map<Eigen::ArrayXd> y(out + off, m);
       y = Eigen::Map<const Eigen::ArrayXd>(neg, m).log1p();
+    }
+    if (has_nan) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        if (std::isnan(neg[i])) out[off + i] = neg[i];
+      }
     }
   }
 #endif

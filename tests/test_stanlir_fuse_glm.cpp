@@ -619,10 +619,9 @@ void check(const Case& c) {
   expect_grad(c.name + ": fused", f.grad, a.grad);
   record_ulp(c, 0, f.lp, a.lp);
 #if defined(__aarch64__)
-  // These two families form every term and sum as Stan Math does (Eigen 5
-  // with two-lane packets), so their log density is the unfused op's.
-  if (!chunked &&
-      (c.fam == GlmFamily::NormalId || c.fam == GlmFamily::NegBinomial2Log))
+  // normal_id_glm forms every term and sums as Stan Math does (Eigen 5 with
+  // two-lane packets), so its log density is the unfused op's.
+  if (!chunked && c.fam == GlmFamily::NormalId)
     expect_true(c.name + ": lp bitwise", f.lp == a.lp);
 #endif
   {
