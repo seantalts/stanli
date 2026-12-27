@@ -493,7 +493,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
       runtime/kernels/densities_cdf_a.cpp
       runtime/kernels/unity_kernels_misc.cpp
       runtime/kernels/fused_glm_gather.cpp
-      runtime/src/block_math.cpp)
+      runtime/kernels/unity_constrain.cpp
+      runtime/kernels/unity_ode.cpp
+      runtime/src/block_math.cpp
+      runtime/src/stanlir_interp.cpp
+      runtime/src/jit_helpers.cpp)
     list(FILTER _aligned EXCLUDE REGEX "matrix_solve")
     set_property(SOURCE ${_aligned}
                  APPEND PROPERTY COMPILE_OPTIONS ${_stanli_align_flags})
@@ -596,8 +600,8 @@ endif()
 
 add_library(stanli_shared SHARED
   ${STANLI_CAPI_SOURCES}
-  $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_runtime_objects>
+  $<TARGET_OBJECTS:stanli_ir_objects>
   $<TARGET_OBJECTS:stanli_tbb_stub>)
 include(GNUInstallDirs)
 target_include_directories(stanli_shared
@@ -718,8 +722,8 @@ else()
 endif()
 add_library(stanli ${_stanli_kind}
   runtime/src/build_id.cpp
-  $<TARGET_OBJECTS:stanli_ir_objects>
-  $<TARGET_OBJECTS:stanli_runtime_objects>)
+  $<TARGET_OBJECTS:stanli_runtime_objects>
+  $<TARGET_OBJECTS:stanli_ir_objects>)
 if(STANLI_SANITIZE)
   # Not libstanli: stanli_shared already owns that name -- it is the
   # file the wheel ships -- and two targets writing one .dylib means the

@@ -294,7 +294,7 @@ void structured_fwd(KernelCtx& ctx) {
         double* work =
             work_n > 0 ? scratch.arena()->alloc<double>(work_n) : nullptr;
         constraint_double::corr_matrix_constrain_into(y_ptr, inner_raw, k_dim,
-                                                      lp, out_ptr, work);
+                                                      &lp, out_ptr, work);
       } else if constexpr (K == CallableTransformKind::CholeskyFactorCov) {
         constraint_double::cholesky_factor_cov_constrain_into(
             y_ptr, inner_raw, ctx.idata[2], ctx.idata[3], lp, out_ptr);

@@ -557,15 +557,17 @@ struct ScalarPbOps {
 // stanlir_semantics.hpp, and the veclift JIT so formulas and edge cases live
 // in exactly one place.
 template <typename Ops, typename T>
+inline T logistic_slope_from_tail_ops(Ops& o, T u) {
+  const T t = o.exp(o.neg(u));
+  const T q = o.div(t, o.add(o.constant(1.0), t));
+  return o.mul(q, o.sub(o.constant(1.0), q));
+}
+template <typename Ops, typename T>
 inline T logistic_slope_ops(Ops& o, T u, T y) {
   return o.branch_lt(
       u, kLogisticSlopeFromTail,
       [&] { return o.mul(y, o.sub(o.constant(1.0), y)); },
-      [&] {
-        const T t = o.exp(o.neg(u));
-        const T q = o.div(t, o.add(o.constant(1.0), t));
-        return o.mul(q, o.sub(o.constant(1.0), q));
-      });
+      [&] { return logistic_slope_from_tail_ops(o, u); });
 }
 template <typename Ops, typename T>
 inline T inv_pullback_ops(Ops& o, T x, T seed) {
@@ -595,9 +597,8 @@ inline T fabs_pullback_ops(Ops& o, T adj_a, T x, T seed) {
 }
 
 inline double logistic_slope_from_tail(double u) {
-  const double t = std::exp(-u);
-  const double q = t / (1.0 + t);
-  return q * (1.0 - q);
+  ScalarPbOps o;
+  return logistic_slope_from_tail_ops(o, u);
 }
 inline double logistic_slope(double u, double y) {
   ScalarPbOps o;

@@ -645,16 +645,82 @@ inline Eigen::VectorXd cholesky_factor_free(const Eigen::MatrixXd& y) {
                                     static_cast<int>(y.cols()));
 }
 
+// work must hold raw + (K - 1) + K * K doubles when K >= 2.
+inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
+                                       Eigen::Index K, double* lp, double* out,
+                                       double* work) {
+  const Eigen::Index k_choose_2 = (K * (K - 1)) / 2;
+  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", y_len,
+                                   "k_choose_2", k_choose_2);
+  if (K == 0) return;
+  if (K == 1) {
+    out[0] = 1.0;
+    return;
+  }
+  double* z = work;
+  double* acc = z + k_choose_2;
+  double* l_buf = acc + (K - 1);
+  double jac = 0.0;
+  for (Eigen::Index i = 0; i < k_choose_2; ++i) {
+    const double zi = std::tanh(y[i]);
+    z[i] = zi;
+    if (lp) jac += std::log1p(-(zi * zi));
+  }
+  if (lp) {
+    *lp += jac;
+    size_t pos_c = 0;
+    double c_acc = 0.0;
+    for (size_t k = 1; k <= static_cast<size_t>(K - 2); ++k) {
+      for (size_t i = k + 1; i <= static_cast<size_t>(K); ++i) {
+        const double c = z[pos_c++];
+        c_acc += static_cast<double>(static_cast<size_t>(K) - k - 1) *
+                 std::log1p(-(c * c));
+      }
+    }
+    *lp += 0.5 * c_acc;
+  }
+  std::fill_n(l_buf, static_cast<size_t>(K * K), 0.0);
+  Eigen::Map<Eigen::MatrixXd> Lt(l_buf, K, K);
+  size_t pos = 0;
+  Eigen::Index pull = K - 1;
+  Lt(0, 0) = 1.0;
+  for (Eigen::Index r = 0; r < pull; ++r) {
+    const double t = z[r];
+    Lt(0, r + 1) = t;
+    acc[r] = 1.0 - t * t;
+  }
+  for (Eigen::Index i = 1; i < K - 1; ++i) {
+    pos += static_cast<size_t>(pull);
+    --pull;
+    Lt(i, i) = std::sqrt(acc[i - 1]);
+    for (Eigen::Index r = 0; r < pull; ++r) {
+      const double t = z[pos + static_cast<size_t>(r)];
+      const Eigen::Index row = i + 1 + r;
+      Lt(i, row) = t * std::sqrt(acc[i + r]);
+      acc[i + r] *= 1.0 - t * t;
+    }
+  }
+  Lt(K - 1, K - 1) = std::sqrt(acc[K - 2]);
+  Eigen::Map<Eigen::MatrixXd> out_m(out, K, K);
+  for (Eigen::Index m = 0; m < K; ++m) {
+    const Eigen::Index k = m + 1;
+    out_m(m, m) = Lt.col(m).head(k).squaredNorm();
+    for (Eigen::Index n = m + 1; n < K; ++n)
+      out_m(n, m) = out_m(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
+  }
+}
+
 template <typename EigVec>
 inline Eigen::MatrixXd corr_matrix_constrain_impl(const EigVec& x,
                                                   Eigen::Index k, double* lp) {
-  const Eigen::Index k_choose_2 = (k * (k - 1)) / 2;
-  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
-                                   "k_choose_2", k_choose_2);
-  if (lp)
-    return read_corr_matrix(corr_constrain(x, *lp), static_cast<size_t>(k),
-                            *lp);
-  return read_corr_matrix(corr_constrain(x), static_cast<size_t>(k));
+  const Eigen::VectorXd xv(x);
+  Eigen::MatrixXd out(k, k);
+  const size_t work_n =
+      k >= 2 ? static_cast<size_t>((k * (k - 1)) / 2 + (k - 1) + k * k) : 0;
+  std::vector<double> work(work_n);
+  corr_matrix_constrain_into(xv.data(), xv.size(), k, lp, out.data(),
+                             work.data());
+  return out;
 }
 
 template <typename EigVec>
@@ -717,69 +783,6 @@ inline Eigen::VectorXd cov_matrix_free(const Eigen::MatrixXd& y) {
   Eigen::LLT<Eigen::MatrixXd> llt(K);
   llt.compute(y);
   return cholesky_factor_pack_lower(Eigen::MatrixXd(llt.matrixL()), K, K);
-}
-
-// work must hold raw + (K - 1) + K * K doubles when K >= 2.
-inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
-                                       Eigen::Index K, double& lp, double* out,
-                                       double* work) {
-  const Eigen::Index k_choose_2 = (K * (K - 1)) / 2;
-  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", y_len,
-                                   "k_choose_2", k_choose_2);
-  if (K == 0) return;
-  if (K == 1) {
-    out[0] = 1.0;
-    return;
-  }
-  double* z = work;
-  double* acc = z + k_choose_2;
-  double* l_buf = acc + (K - 1);
-  double jac = 0.0;
-  for (Eigen::Index i = 0; i < k_choose_2; ++i) {
-    const double zi = std::tanh(y[i]);
-    z[i] = zi;
-    jac += std::log1p(-(zi * zi));
-  }
-  lp += jac;
-  size_t pos = 0;
-  double c_acc = 0.0;
-  for (size_t k = 1; k <= static_cast<size_t>(K - 2); ++k) {
-    for (size_t i = k + 1; i <= static_cast<size_t>(K); ++i) {
-      const double c = z[pos++];
-      c_acc += static_cast<double>(static_cast<size_t>(K) - k - 1) *
-               std::log1p(-(c * c));
-    }
-  }
-  lp += 0.5 * c_acc;
-  std::fill_n(l_buf, static_cast<size_t>(K * K), 0.0);
-  Eigen::Map<Eigen::MatrixXd> Lt(l_buf, K, K);
-  pos = 0;
-  Eigen::Index pull = K - 1;
-  Lt(0, 0) = 1.0;
-  for (Eigen::Index r = 0; r < pull; ++r) {
-    const double t = z[r];
-    Lt(0, r + 1) = t;
-    acc[r] = 1.0 - t * t;
-  }
-  for (Eigen::Index i = 1; i < K - 1; ++i) {
-    pos += static_cast<size_t>(pull);
-    --pull;
-    Lt(i, i) = std::sqrt(acc[i - 1]);
-    for (Eigen::Index r = 0; r < pull; ++r) {
-      const double t = z[pos + static_cast<size_t>(r)];
-      const Eigen::Index row = i + 1 + r;
-      Lt(i, row) = t * std::sqrt(acc[i + r]);
-      acc[i + r] *= 1.0 - t * t;
-    }
-  }
-  Lt(K - 1, K - 1) = std::sqrt(acc[K - 2]);
-  Eigen::Map<Eigen::MatrixXd> out_m(out, K, K);
-  for (Eigen::Index m = 0; m < K; ++m) {
-    const Eigen::Index k = m + 1;
-    out_m(m, m) = Lt.col(m).head(k).squaredNorm();
-    for (Eigen::Index n = m + 1; n < K; ++n)
-      out_m(n, m) = out_m(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
-  }
 }
 
 inline void cholesky_factor_cov_constrain_into(const double* x,
