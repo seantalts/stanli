@@ -1327,195 +1327,197 @@ void lpmf_check_1int(std::mt19937_64& rng, std::integral_constant<int, kR>,
                      const char* name, uint16_t op, int ylo, int yhi,
                      const std::vector<std::pair<double, double>>& rbounds,
                      StanFn stan_fn) {
-    for (int n : {0, 1, 8, 37, 64, 65}) {
-      for (int shape = 0; shape < (1 << (1 + kR)); ++shape) {
-        if (n == 0 && shape == 0) continue;
-        if (n == 1 && shape != 0 && shape != (1 << (1 + kR)) - 1) continue;
-        std::uniform_int_distribution<int32_t> uy(ylo, yhi);
-        std::vector<int32_t> y((shape & 1) ? (size_t)n : 1);
-        for (int32_t& v : y) v = uy(rng);
-        In rin((size_t)kR);
-        for (int r = 0; r < kR; ++r) {
-          std::uniform_real_distribution<double> u(rbounds[(size_t)r].first,
-                                                   rbounds[(size_t)r].second);
-          rin[(size_t)r].resize(((shape >> (1 + r)) & 1) ? (size_t)n : 1);
-          for (double& x : rin[(size_t)r]) x = u(rng);
-        }
-        for (unsigned act = 0; act < (1u << kR); ++act) {
-          for (bool propto : {false, true}) {
-            const DensityMode dm{(uint8_t)act, false, propto};
-            const Call got = run_lpmf_kernel(op, y, rin, dm);
-            const Call want = stan_lpmf_1int<kR>(y, rin, act, propto, stan_fn);
-            const std::string tag =
-                std::string(name) + " n=" + std::to_string(n) +
-                " sh=" + std::to_string(shape) + " act=" + std::to_string(act) +
-                " p=" + std::to_string(propto);
-            bool ok = got.error == want.error;
-            if (ok && got.error.empty()) {
-              if (!propto || act == 0u || n == 0) {
-                ok = close(got.lp, want.lp, 1e-13);
-              } else {
-                In rin2 = rin;
-                for (int r = 0; r < kR; ++r) {
-                  if (!((act >> r) & 1u)) continue;
-                  std::uniform_real_distribution<double> u(
-                      rbounds[(size_t)r].first, rbounds[(size_t)r].second);
-                  for (double& x : rin2[(size_t)r]) x = u(rng);
-                }
-                const Call got2 = run_lpmf_kernel(op, y, rin2, dm);
-                const Call want2 =
-                    stan_lpmf_1int<kR>(y, rin2, act, true, stan_fn);
-                ok = got2.error.empty() && want2.error.empty() &&
-                     close(got2.lp - got.lp, want2.lp - want.lp, 1e-11);
+  for (int n : {0, 1, 8, 37, 64, 65}) {
+    for (int shape = 0; shape < (1 << (1 + kR)); ++shape) {
+      if (n == 0 && shape == 0) continue;
+      if (n == 1 && shape != 0 && shape != (1 << (1 + kR)) - 1) continue;
+      std::uniform_int_distribution<int32_t> uy(ylo, yhi);
+      std::vector<int32_t> y((shape & 1) ? (size_t)n : 1);
+      for (int32_t& v : y) v = uy(rng);
+      In rin((size_t)kR);
+      for (int r = 0; r < kR; ++r) {
+        std::uniform_real_distribution<double> u(rbounds[(size_t)r].first,
+                                                 rbounds[(size_t)r].second);
+        rin[(size_t)r].resize(((shape >> (1 + r)) & 1) ? (size_t)n : 1);
+        for (double& x : rin[(size_t)r]) x = u(rng);
+      }
+      for (unsigned act = 0; act < (1u << kR); ++act) {
+        for (bool propto : {false, true}) {
+          const DensityMode dm{(uint8_t)act, false, propto};
+          const Call got = run_lpmf_kernel(op, y, rin, dm);
+          const Call want = stan_lpmf_1int<kR>(y, rin, act, propto, stan_fn);
+          const std::string tag =
+              std::string(name) + " n=" + std::to_string(n) +
+              " sh=" + std::to_string(shape) + " act=" + std::to_string(act) +
+              " p=" + std::to_string(propto);
+          bool ok = got.error == want.error;
+          if (ok && got.error.empty()) {
+            if (!propto || act == 0u || n == 0) {
+              ok = close(got.lp, want.lp, 1e-13);
+            } else {
+              In rin2 = rin;
+              for (int r = 0; r < kR; ++r) {
+                if (!((act >> r) & 1u)) continue;
+                std::uniform_real_distribution<double> u(
+                    rbounds[(size_t)r].first, rbounds[(size_t)r].second);
+                for (double& x : rin2[(size_t)r]) x = u(rng);
               }
-              for (size_t k = 0; ok && k < want.grad.size(); ++k)
-                if ((act >> k) & 1)
-                  for (size_t i = 0; ok && i < want.grad[k].size(); ++i)
-                    ok = close(got.grad[k][i], want.grad[k][i], 1e-12);
+              const Call got2 = run_lpmf_kernel(op, y, rin2, dm);
+              const Call want2 =
+                  stan_lpmf_1int<kR>(y, rin2, act, true, stan_fn);
+              ok = got2.error.empty() && want2.error.empty() &&
+                   close(got2.lp - got.lp, want2.lp - want.lp, 1e-11);
             }
-            check(ok, tag + " got=" + show(got) + " want=" + show(want));
+            for (size_t k = 0; ok && k < want.grad.size(); ++k)
+              if ((act >> k) & 1)
+                for (size_t i = 0; ok && i < want.grad[k].size(); ++i)
+                  ok = close(got.grad[k][i], want.grad[k][i], 1e-12);
           }
+          check(ok, tag + " got=" + show(got) + " want=" + show(want));
         }
       }
     }
   }
+}
 
 template <int kR, class StanFn>
 void lpmf_check_2int(std::mt19937_64& rng, std::integral_constant<int, kR>,
                      const char* name, uint16_t op,
                      const std::vector<std::pair<double, double>>& rbounds,
                      StanFn stan_fn) {
-    for (int len : {1, 8, 64, 65}) {
-      for (int shape = 0; shape < (1 << (2 + kR)); ++shape) {
-        if (len == 1 && shape != 0 && shape != (1 << (2 + kR)) - 1) continue;
-        const bool vn = (shape & 1) != 0;
-        const bool vN = (shape & 2) != 0;
-        std::vector<int32_t> n(vn ? (size_t)len : 1), N(vN ? (size_t)len : 1);
-        for (size_t i = 0; i < N.size(); ++i) N[i] = 5 + (int32_t)(rng() % 15);
-        for (size_t i = 0; i < n.size(); ++i) {
-          const int32_t max_n = vN ? (vn ? N[i] : 5) : N[0];
-          n[i] = (int32_t)(rng() % (uint64_t)(max_n + 1));
-        }
-        const std::vector<int32_t> idata = pack_two_int(n, !vn, N, !vN);
-        In rin((size_t)kR);
-        for (int r = 0; r < kR; ++r) {
-          std::uniform_real_distribution<double> u(rbounds[(size_t)r].first,
-                                                   rbounds[(size_t)r].second);
-          rin[(size_t)r].resize(((shape >> (2 + r)) & 1) ? (size_t)len : 1);
-          for (double& x : rin[(size_t)r]) x = u(rng);
-        }
-        for (unsigned act = 0; act < (1u << kR); ++act) {
-          for (bool propto : {false, true}) {
-            const DensityMode dm{(uint8_t)act, false, propto};
-            const Call got = run_lpmf_kernel(op, idata, rin, dm);
-            const Call want =
-                stan_lpmf_2int<kR>(n, N, rin, act, propto, stan_fn);
-            const std::string tag =
-                std::string(name) + " len=" + std::to_string(len) +
-                " sh=" + std::to_string(shape) + " act=" + std::to_string(act) +
-                " p=" + std::to_string(propto);
-            bool ok = got.error == want.error;
-            if (ok && got.error.empty()) {
-              if (!propto || act == 0u || len == 0) {
-                ok = close(got.lp, want.lp, 1e-13);
-              } else {
-                In rin2 = rin;
-                for (int r = 0; r < kR; ++r) {
-                  if (!((act >> r) & 1u)) continue;
-                  std::uniform_real_distribution<double> u(
-                      rbounds[(size_t)r].first, rbounds[(size_t)r].second);
-                  for (double& x : rin2[(size_t)r]) x = u(rng);
-                }
-                const Call got2 = run_lpmf_kernel(op, idata, rin2, dm);
-                const Call want2 =
-                    stan_lpmf_2int<kR>(n, N, rin2, act, true, stan_fn);
-                ok = got2.error.empty() && want2.error.empty() &&
-                     close(got2.lp - got.lp, want2.lp - want.lp, 1e-11);
+  for (int len : {1, 8, 64, 65}) {
+    for (int shape = 0; shape < (1 << (2 + kR)); ++shape) {
+      if (len == 1 && shape != 0 && shape != (1 << (2 + kR)) - 1) continue;
+      const bool vn = (shape & 1) != 0;
+      const bool vN = (shape & 2) != 0;
+      std::vector<int32_t> n(vn ? (size_t)len : 1), N(vN ? (size_t)len : 1);
+      for (size_t i = 0; i < N.size(); ++i) N[i] = 5 + (int32_t)(rng() % 15);
+      for (size_t i = 0; i < n.size(); ++i) {
+        const int32_t max_n = vN ? (vn ? N[i] : 5) : N[0];
+        n[i] = (int32_t)(rng() % (uint64_t)(max_n + 1));
+      }
+      const std::vector<int32_t> idata = pack_two_int(n, !vn, N, !vN);
+      In rin((size_t)kR);
+      for (int r = 0; r < kR; ++r) {
+        std::uniform_real_distribution<double> u(rbounds[(size_t)r].first,
+                                                 rbounds[(size_t)r].second);
+        rin[(size_t)r].resize(((shape >> (2 + r)) & 1) ? (size_t)len : 1);
+        for (double& x : rin[(size_t)r]) x = u(rng);
+      }
+      for (unsigned act = 0; act < (1u << kR); ++act) {
+        for (bool propto : {false, true}) {
+          const DensityMode dm{(uint8_t)act, false, propto};
+          const Call got = run_lpmf_kernel(op, idata, rin, dm);
+          const Call want = stan_lpmf_2int<kR>(n, N, rin, act, propto, stan_fn);
+          const std::string tag =
+              std::string(name) + " len=" + std::to_string(len) +
+              " sh=" + std::to_string(shape) + " act=" + std::to_string(act) +
+              " p=" + std::to_string(propto);
+          bool ok = got.error == want.error;
+          if (ok && got.error.empty()) {
+            if (!propto || act == 0u || len == 0) {
+              ok = close(got.lp, want.lp, 1e-13);
+            } else {
+              In rin2 = rin;
+              for (int r = 0; r < kR; ++r) {
+                if (!((act >> r) & 1u)) continue;
+                std::uniform_real_distribution<double> u(
+                    rbounds[(size_t)r].first, rbounds[(size_t)r].second);
+                for (double& x : rin2[(size_t)r]) x = u(rng);
               }
-              for (size_t k = 0; ok && k < want.grad.size(); ++k)
-                if ((act >> k) & 1)
-                  for (size_t i = 0; ok && i < want.grad[k].size(); ++i)
-                    ok = close(got.grad[k][i], want.grad[k][i], 1e-12);
+              const Call got2 = run_lpmf_kernel(op, idata, rin2, dm);
+              const Call want2 =
+                  stan_lpmf_2int<kR>(n, N, rin2, act, true, stan_fn);
+              ok = got2.error.empty() && want2.error.empty() &&
+                   close(got2.lp - got.lp, want2.lp - want.lp, 1e-11);
             }
-            check(ok, tag + " got=" + show(got) + " want=" + show(want));
+            for (size_t k = 0; ok && k < want.grad.size(); ++k)
+              if ((act >> k) & 1)
+                for (size_t i = 0; ok && i < want.grad[k].size(); ++i)
+                  ok = close(got.grad[k][i], want.grad[k][i], 1e-12);
           }
+          check(ok, tag + " got=" + show(got) + " want=" + show(want));
         }
       }
     }
   }
+}
 
 void test_lpmf_bernoulli() {
   std::mt19937_64 rng(1001);
-  lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "bernoulli", OP_BERNOULLI_LPMF,
-             0, 1, {{0.05, 0.95}}, [](const auto& y, const auto& t, bool p) {
-               return p ? stan::math::bernoulli_lpmf<true>(y, t)
-                        : stan::math::bernoulli_lpmf<false>(y, t);
-             });
+  lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "bernoulli",
+                  OP_BERNOULLI_LPMF, 0, 1, {{0.05, 0.95}},
+                  [](const auto& y, const auto& t, bool p) {
+                    return p ? stan::math::bernoulli_lpmf<true>(y, t)
+                             : stan::math::bernoulli_lpmf<false>(y, t);
+                  });
 }
 
 void test_lpmf_bernoulli_logit() {
   std::mt19937_64 rng(1002);
   lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "bernoulli_logit",
-             OP_BERNOULLI_LOGIT_LPMF, 0, 1, {{-5.0, 5.0}},
-             [](const auto& y, const auto& a, bool p) {
-               return p ? stan::math::bernoulli_logit_lpmf<true>(y, a)
-                        : stan::math::bernoulli_logit_lpmf<false>(y, a);
-             });
+                  OP_BERNOULLI_LOGIT_LPMF, 0, 1, {{-5.0, 5.0}},
+                  [](const auto& y, const auto& a, bool p) {
+                    return p ? stan::math::bernoulli_logit_lpmf<true>(y, a)
+                             : stan::math::bernoulli_logit_lpmf<false>(y, a);
+                  });
 }
 
 void test_lpmf_poisson() {
   std::mt19937_64 rng(1003);
-  lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "poisson", OP_POISSON_LPMF, 0,
-             20, {{0.1, 15.0}}, [](const auto& y, const auto& l, bool p) {
-               return p ? stan::math::poisson_lpmf<true>(y, l)
-                        : stan::math::poisson_lpmf<false>(y, l);
-             });
+  lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "poisson",
+                  OP_POISSON_LPMF, 0, 20, {{0.1, 15.0}},
+                  [](const auto& y, const auto& l, bool p) {
+                    return p ? stan::math::poisson_lpmf<true>(y, l)
+                             : stan::math::poisson_lpmf<false>(y, l);
+                  });
 }
 
 void test_lpmf_poisson_log() {
   std::mt19937_64 rng(1004);
   lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "poisson_log",
-             OP_POISSON_LOG_LPMF, 0, 20, {{-3.0, 3.0}},
-             [](const auto& y, const auto& a, bool p) {
-               return p ? stan::math::poisson_log_lpmf<true>(y, a)
-                        : stan::math::poisson_log_lpmf<false>(y, a);
-             });
+                  OP_POISSON_LOG_LPMF, 0, 20, {{-3.0, 3.0}},
+                  [](const auto& y, const auto& a, bool p) {
+                    return p ? stan::math::poisson_log_lpmf<true>(y, a)
+                             : stan::math::poisson_log_lpmf<false>(y, a);
+                  });
 }
 
 void test_lpmf_neg_binomial_2() {
   std::mt19937_64 rng(1005);
   lpmf_check_1int(rng, std::integral_constant<int, 2>{}, "neg_binomial_2",
-             OP_NEG_BINOMIAL_2_LPMF, 0, 20, {{0.2, 10.0}, {0.2, 10.0}},
-             [](const auto& y, const auto& m, const auto& ph, bool p) {
-               return p ? stan::math::neg_binomial_2_lpmf<true>(y, m, ph)
-                        : stan::math::neg_binomial_2_lpmf<false>(y, m, ph);
-             });
+                  OP_NEG_BINOMIAL_2_LPMF, 0, 20, {{0.2, 10.0}, {0.2, 10.0}},
+                  [](const auto& y, const auto& m, const auto& ph, bool p) {
+                    return p ? stan::math::neg_binomial_2_lpmf<true>(y, m, ph)
+                             : stan::math::neg_binomial_2_lpmf<false>(y, m, ph);
+                  });
 }
 
 void test_lpmf_neg_binomial_2_log() {
   std::mt19937_64 rng(1006);
-  lpmf_check_1int(rng, std::integral_constant<int, 2>{}, "neg_binomial_2_log",
-             OP_NEG_BINOMIAL_2_LOG_LPMF, 0, 20, {{-3.0, 3.0}, {0.2, 10.0}},
-             [](const auto& y, const auto& e, const auto& ph, bool p) {
-               return p ? stan::math::neg_binomial_2_log_lpmf<true>(y, e, ph)
-                        : stan::math::neg_binomial_2_log_lpmf<false>(y, e, ph);
-             });
+  lpmf_check_1int(
+      rng, std::integral_constant<int, 2>{}, "neg_binomial_2_log",
+      OP_NEG_BINOMIAL_2_LOG_LPMF, 0, 20, {{-3.0, 3.0}, {0.2, 10.0}},
+      [](const auto& y, const auto& e, const auto& ph, bool p) {
+        return p ? stan::math::neg_binomial_2_log_lpmf<true>(y, e, ph)
+                 : stan::math::neg_binomial_2_log_lpmf<false>(y, e, ph);
+      });
 }
 
 void test_lpmf_neg_binomial() {
   std::mt19937_64 rng(1007);
   lpmf_check_1int(rng, std::integral_constant<int, 2>{}, "neg_binomial",
-             OP_NEG_BINOMIAL_LPMF, 0, 20, {{0.2, 10.0}, {0.2, 10.0}},
-             [](const auto& y, const auto& a, const auto& b, bool p) {
-               return p ? stan::math::neg_binomial_lpmf<true>(y, a, b)
-                        : stan::math::neg_binomial_lpmf<false>(y, a, b);
-             });
+                  OP_NEG_BINOMIAL_LPMF, 0, 20, {{0.2, 10.0}, {0.2, 10.0}},
+                  [](const auto& y, const auto& a, const auto& b, bool p) {
+                    return p ? stan::math::neg_binomial_lpmf<true>(y, a, b)
+                             : stan::math::neg_binomial_lpmf<false>(y, a, b);
+                  });
 }
 
 void test_lpmf_beta_neg_binomial() {
   std::mt19937_64 rng(1008);
-  lpmf_check_1int(rng,
-      std::integral_constant<int, 3>{}, "beta_neg_binomial",
+  lpmf_check_1int(
+      rng, std::integral_constant<int, 3>{}, "beta_neg_binomial",
       OP_BETA_NEG_BINOMIAL_LPMF, 0, 15, {{0.5, 5.0}, {0.5, 5.0}, {0.5, 5.0}},
       [](const auto& y, const auto& r, const auto& a, const auto& b, bool p) {
         return p ? stan::math::beta_neg_binomial_lpmf<true>(y, r, a, b)
@@ -1525,38 +1527,39 @@ void test_lpmf_beta_neg_binomial() {
 
 void test_lpmf_yule_simon() {
   std::mt19937_64 rng(1009);
-  lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "yule_simon", OP_YULE_SIMON_LPMF,
-             1, 20, {{0.2, 10.0}}, [](const auto& y, const auto& a, bool p) {
-               return p ? stan::math::yule_simon_lpmf<true>(y, a)
-                        : stan::math::yule_simon_lpmf<false>(y, a);
-             });
+  lpmf_check_1int(rng, std::integral_constant<int, 1>{}, "yule_simon",
+                  OP_YULE_SIMON_LPMF, 1, 20, {{0.2, 10.0}},
+                  [](const auto& y, const auto& a, bool p) {
+                    return p ? stan::math::yule_simon_lpmf<true>(y, a)
+                             : stan::math::yule_simon_lpmf<false>(y, a);
+                  });
 }
 
 void test_lpmf_binomial() {
   std::mt19937_64 rng(1051);
-  lpmf_check_2int(rng, std::integral_constant<int, 1>{}, "binomial", OP_BINOMIAL_LPMF,
-             {{0.05, 0.95}},
-             [](const auto& n, const auto& N, const auto& t, bool p) {
-               return p ? stan::math::binomial_lpmf<true>(n, N, t)
-                        : stan::math::binomial_lpmf<false>(n, N, t);
-             });
+  lpmf_check_2int(rng, std::integral_constant<int, 1>{}, "binomial",
+                  OP_BINOMIAL_LPMF, {{0.05, 0.95}},
+                  [](const auto& n, const auto& N, const auto& t, bool p) {
+                    return p ? stan::math::binomial_lpmf<true>(n, N, t)
+                             : stan::math::binomial_lpmf<false>(n, N, t);
+                  });
 }
 
 void test_lpmf_binomial_logit() {
   std::mt19937_64 rng(1052);
   lpmf_check_2int(rng, std::integral_constant<int, 1>{}, "binomial_logit",
-             OP_BINOMIAL_LOGIT_LPMF, {{-5.0, 5.0}},
-             [](const auto& n, const auto& N, const auto& a, bool p) {
-               return p ? stan::math::binomial_logit_lpmf<true>(n, N, a)
-                        : stan::math::binomial_logit_lpmf<false>(n, N, a);
-             });
+                  OP_BINOMIAL_LOGIT_LPMF, {{-5.0, 5.0}},
+                  [](const auto& n, const auto& N, const auto& a, bool p) {
+                    return p ? stan::math::binomial_logit_lpmf<true>(n, N, a)
+                             : stan::math::binomial_logit_lpmf<false>(n, N, a);
+                  });
 }
 
 void test_lpmf_beta_binomial() {
   std::mt19937_64 rng(1053);
-  lpmf_check_2int(rng,
-      std::integral_constant<int, 2>{}, "beta_binomial", OP_BETA_BINOMIAL_LPMF,
-      {{0.5, 5.0}, {0.5, 5.0}},
+  lpmf_check_2int(
+      rng, std::integral_constant<int, 2>{}, "beta_binomial",
+      OP_BETA_BINOMIAL_LPMF, {{0.5, 5.0}, {0.5, 5.0}},
       [](const auto& n, const auto& N, const auto& a, const auto& b, bool p) {
         return p ? stan::math::beta_binomial_lpmf<true>(n, N, a, b)
                  : stan::math::beta_binomial_lpmf<false>(n, N, a, b);
@@ -1939,35 +1942,35 @@ void cdf_check(std::mt19937_64& rng, std::integral_constant<int, K>,
                const char* name, uint16_t op,
                const std::vector<std::pair<double, double>>& bounds,
                StanFn stan_fn, double lp_rtol = 1e-13) {
-    for (int n : {0, 1, 8, 65}) {
-      for (int shape = 0; shape < (1 << K); ++shape) {
-        if (n == 0 && shape == 0) continue;
-        if (n == 1 && shape != 0 && shape != (1 << K) - 1) continue;
-        In in((size_t)K);
-        for (int k = 0; k < K; ++k) {
-          std::uniform_real_distribution<double> u(bounds[(size_t)k].first,
-                                                   bounds[(size_t)k].second);
-          in[(size_t)k].resize(((shape >> k) & 1) ? (size_t)n : 1);
-          for (double& x : in[(size_t)k]) x = u(rng);
-        }
-        const unsigned all_act = (1u << K) - 1u;
-        for (unsigned act : {0u, 1u, all_act}) {
-          if (act > all_act) continue;
-          const Call got =
-              run_kernel(op, in, DensityMode{(uint8_t)act, false, false});
-          const Call want = stan_cdf_call<K>(in, act, stan_fn);
-          const std::string tag =
-              std::string(name) + " n=" + std::to_string(n) +
-              " sh=" + std::to_string(shape) + " act=" + std::to_string(act);
-          const bool ok =
-              got.error == want.error &&
-              (!got.error.empty() ||
-               (close(got.lp, want.lp, lp_rtol) && same_grads(got, want, act)));
-          check(ok, tag + " got=" + show(got) + " want=" + show(want));
-        }
+  for (int n : {0, 1, 8, 65}) {
+    for (int shape = 0; shape < (1 << K); ++shape) {
+      if (n == 0 && shape == 0) continue;
+      if (n == 1 && shape != 0 && shape != (1 << K) - 1) continue;
+      In in((size_t)K);
+      for (int k = 0; k < K; ++k) {
+        std::uniform_real_distribution<double> u(bounds[(size_t)k].first,
+                                                 bounds[(size_t)k].second);
+        in[(size_t)k].resize(((shape >> k) & 1) ? (size_t)n : 1);
+        for (double& x : in[(size_t)k]) x = u(rng);
+      }
+      const unsigned all_act = (1u << K) - 1u;
+      for (unsigned act : {0u, 1u, all_act}) {
+        if (act > all_act) continue;
+        const Call got =
+            run_kernel(op, in, DensityMode{(uint8_t)act, false, false});
+        const Call want = stan_cdf_call<K>(in, act, stan_fn);
+        const std::string tag = std::string(name) + " n=" + std::to_string(n) +
+                                " sh=" + std::to_string(shape) +
+                                " act=" + std::to_string(act);
+        const bool ok =
+            got.error == want.error &&
+            (!got.error.empty() ||
+             (close(got.lp, want.lp, lp_rtol) && same_grads(got, want, act)));
+        check(ok, tag + " got=" + show(got) + " want=" + show(want));
       }
     }
   }
+}
 
 void test_cdf_std_normal() {
   check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 49,
@@ -1977,7 +1980,10 @@ void test_cdf_std_normal() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K1, "std_normal_cdf", OP_STD_NORMAL_CDF, {{-3.0, 3.0}},
             [](const auto& y) { return stan::math::std_normal_cdf(y); });
   cdf_check(rng, K1, "std_normal_lcdf", OP_STD_NORMAL_LCDF, {{-6.0, 6.0}},
@@ -1992,7 +1998,10 @@ void test_cdf_normal() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "normal_cdf", OP_NORMAL_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
@@ -2016,7 +2025,10 @@ void test_cdf_exp_mod_normal() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K4, "exp_mod_normal_cdf", OP_EXP_MOD_NORMAL_CDF,
             {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
             [](const auto& y, const auto& m, const auto& s, const auto& l) {
@@ -2025,15 +2037,15 @@ void test_cdf_exp_mod_normal() {
   // exp_mod_normal_{lcdf,lccdf} evaluate 1 + erf(x) in the negative tail
   // (x ~ -5), amplifying the <= 2 ULP difference between block_erf and host
   // libm std::erf (which itself reaches ~2.75 ULP on macOS) into ~1e-11 lp.
-  cdf_check(rng,
-      K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
+  cdf_check(
+      rng, K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
       {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
       [](const auto& y, const auto& m, const auto& s, const auto& l) {
         return stan::math::exp_mod_normal_lcdf(y, m, s, l);
       },
       1e-10);
-  cdf_check(rng,
-      K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
+  cdf_check(
+      rng, K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
       {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
       [](const auto& y, const auto& m, const auto& s, const auto& l) {
         return stan::math::exp_mod_normal_lccdf(y, m, s, l);
@@ -2047,9 +2059,12 @@ void test_cdf_exponential() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
-  cdf_check(rng, K2, "exponential_cdf", OP_EXPONENTIAL_CDF, {{0.1, 3.0}, {0.2, 2.0}},
-            [](const auto& y, const auto& b) {
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
+  cdf_check(rng, K2, "exponential_cdf", OP_EXPONENTIAL_CDF,
+            {{0.1, 3.0}, {0.2, 2.0}}, [](const auto& y, const auto& b) {
               return stan::math::exponential_cdf(y, b);
             });
   cdf_check(rng, K2, "exponential_lcdf", OP_EXPONENTIAL_LCDF,
@@ -2068,7 +2083,10 @@ void test_cdf_weibull() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "weibull_cdf", OP_WEIBULL_CDF,
             {{0.2, 3.0}, {0.5, 3.0}, {0.5, 3.0}},
             [](const auto& y, const auto& a, const auto& s) {
@@ -2092,7 +2110,10 @@ void test_cdf_logistic() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "logistic_cdf", OP_LOGISTIC_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
@@ -2116,7 +2137,10 @@ void test_cdf_lognormal() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "lognormal_cdf", OP_LOGNORMAL_CDF,
             {{0.2, 4.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
@@ -2140,7 +2164,10 @@ void test_cdf_pareto_type_2() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K4, "pareto_type_2_cdf", OP_PARETO_TYPE_2_CDF,
             {{2.0, 5.0}, {0.1, 1.5}, {0.5, 2.0}, {0.5, 3.0}},
             [](const auto& y, const auto& m, const auto& l, const auto& a) {
@@ -2164,13 +2191,18 @@ void test_cdf_skew_double_exponential() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
-  cdf_check(rng, K4, "skew_double_exponential_cdf", OP_SKEW_DOUBLE_EXPONENTIAL_CDF,
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
+  cdf_check(rng, K4, "skew_double_exponential_cdf",
+            OP_SKEW_DOUBLE_EXPONENTIAL_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.1, 0.9}},
             [](const auto& y, const auto& m, const auto& s, const auto& t) {
               return stan::math::skew_double_exponential_cdf(y, m, s, t);
             });
-  cdf_check(rng, K4, "skew_double_exponential_lcdf", OP_SKEW_DOUBLE_EXPONENTIAL_LCDF,
+  cdf_check(rng, K4, "skew_double_exponential_lcdf",
+            OP_SKEW_DOUBLE_EXPONENTIAL_LCDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.1, 0.9}},
             [](const auto& y, const auto& m, const auto& s, const auto& t) {
               return stan::math::skew_double_exponential_lcdf(y, m, s, t);
@@ -2189,7 +2221,10 @@ void test_cdf_gumbel() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "gumbel_cdf", OP_GUMBEL_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& b) {
@@ -2213,7 +2248,10 @@ void test_cdf_frechet() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "frechet_cdf", OP_FRECHET_CDF,
             {{0.5, 4.0}, {0.5, 3.0}, {0.5, 2.0}},
             [](const auto& y, const auto& a, const auto& s) {
@@ -2237,7 +2275,10 @@ void test_cdf_cauchy() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "cauchy_cdf", OP_CAUCHY_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {
@@ -2261,7 +2302,10 @@ void test_cdf_uniform() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "uniform_cdf", OP_UNIFORM_CDF,
             {{0.5, 1.5}, {-1.0, 0.0}, {2.0, 3.0}},
             [](const auto& y, const auto& a, const auto& b) {
@@ -2285,7 +2329,10 @@ void test_cdf_pareto() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "pareto_cdf", OP_PARETO_CDF,
             {{2.0, 5.0}, {0.2, 1.5}, {0.5, 3.0}},
             [](const auto& y, const auto& ym, const auto& a) {
@@ -2309,17 +2356,20 @@ void test_cdf_rayleigh() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K2, "rayleigh_cdf", OP_RAYLEIGH_CDF, {{0.2, 3.0}, {0.5, 2.0}},
             [](const auto& y, const auto& s) {
               return stan::math::rayleigh_cdf(y, s);
             });
-  cdf_check(rng, K2, "rayleigh_lcdf", OP_RAYLEIGH_LCDF, {{0.2, 3.0}, {0.5, 2.0}},
-            [](const auto& y, const auto& s) {
+  cdf_check(rng, K2, "rayleigh_lcdf", OP_RAYLEIGH_LCDF,
+            {{0.2, 3.0}, {0.5, 2.0}}, [](const auto& y, const auto& s) {
               return stan::math::rayleigh_lcdf(y, s);
             });
-  cdf_check(rng, K2, "rayleigh_lccdf", OP_RAYLEIGH_LCCDF, {{0.2, 3.0}, {0.5, 2.0}},
-            [](const auto& y, const auto& s) {
+  cdf_check(rng, K2, "rayleigh_lccdf", OP_RAYLEIGH_LCCDF,
+            {{0.2, 3.0}, {0.5, 2.0}}, [](const auto& y, const auto& s) {
               return stan::math::rayleigh_lccdf(y, s);
             });
 }
@@ -2330,7 +2380,10 @@ void test_cdf_loglogistic() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "loglogistic_cdf", OP_LOGLOGISTIC_CDF,
             {{0.2, 3.0}, {0.5, 2.0}, {0.5, 3.0}},
             [](const auto& y, const auto& a, const auto& b) {
@@ -2344,7 +2397,10 @@ void test_cdf_double_exponential() {
   auto K2 = std::integral_constant<int, 2>{};
   auto K3 = std::integral_constant<int, 3>{};
   auto K4 = std::integral_constant<int, 4>{};
-  (void)K1; (void)K2; (void)K3; (void)K4;
+  (void)K1;
+  (void)K2;
+  (void)K3;
+  (void)K4;
   cdf_check(rng, K3, "double_exponential_cdf", OP_DOUBLE_EXPONENTIAL_CDF,
             {{-2.0, 2.0}, {-1.0, 1.0}, {0.5, 2.0}},
             [](const auto& y, const auto& m, const auto& s) {

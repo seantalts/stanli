@@ -278,8 +278,8 @@ void test_corpus_equivalence(
   std::printf(
       "corpus: %d of %zu fixtures (shard %d/%d), %d with write_array, %d "
       "lowered in parallel when forced, %d by default, %d refused\n",
-      visited, fixtures.size(), shard.index, shard.count, with_wa,
-      ran_parallel, ran_by_default, threw);
+      visited, fixtures.size(), shard.index, shard.count, with_wa, ran_parallel,
+      ran_by_default, threw);
   const int min_wa = std::max(
       1, 100 / static_cast<int>(kStride * static_cast<size_t>(shard.count)));
   expect(with_wa >= min_wa, "enough fixtures reach write_array");
@@ -436,8 +436,7 @@ void test_gates(const std::vector<Fixture>& fixtures, Shard shard) {
         ("stanli_wa_parallel_dump_" +
          std::to_string(
              std::chrono::steady_clock::now().time_since_epoch().count()) +
-         "_" + std::to_string(shard.index) + "_" +
-         std::to_string(shard.count));
+         "_" + std::to_string(shard.index) + "_" + std::to_string(shard.count));
     fs::remove_all(dir);
     const Run dumped =
         construct(*model, 1, true, ParallelWriteArray::Force, dir.string());
@@ -757,8 +756,7 @@ void test_concurrent_constructions(
   if (kStride > 1) {
     for (size_t i = 0; i < fixtures.size(); ++i) {
       if (i % kStride == 0) continue;
-      if (static_cast<int>(i % static_cast<size_t>(shard.count)) !=
-          shard.index)
+      if (static_cast<int>(i % static_cast<size_t>(shard.count)) != shard.index)
         continue;
       const Fixture& f = fixtures[i];
       if (f.name == "wapar_deep") continue;
@@ -778,8 +776,9 @@ void test_concurrent_constructions(
   const auto control_word = stanli::detail::X87ControlWord::of_this_thread();
   const auto worker = [&](int id, bool same_model) {
     control_word.apply_to_this_thread();
-    const size_t limit = same_model ? std::min(kSameModelRepeats, gq_refs.size())
-                                    : gq_refs.size();
+    const size_t limit = same_model
+                             ? std::min(kSameModelRepeats, gq_refs.size())
+                             : gq_refs.size();
     const size_t step = same_model ? 1 : 2;
     for (size_t i = 0; i < limit; i += step) {
       const size_t idx =

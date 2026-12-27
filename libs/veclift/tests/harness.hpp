@@ -192,8 +192,7 @@ struct ExecBatch {
 
   void check_result(size_t k, bool ok_run, uint64_t r,
                     const std::vector<uint64_t>& in2,
-                    const std::vector<uint64_t>& out2,
-                    const std::string& err) {
+                    const std::vector<uint64_t>& out2, const std::string& err) {
     Entry& e = entries[k];
     if (!ok_run) {
       std::printf("%s [%s opt=%d]: run failed: %s\n", e.what.c_str(),

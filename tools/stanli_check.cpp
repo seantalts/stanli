@@ -472,9 +472,9 @@ static bool read_line_unbounded(std::FILE* fp, std::string* line) {
   return !line->empty();
 }
 
-static void apply_env_json_impl(const Json& req,
-                                std::vector<std::pair<std::string, std::string>>* set_out,
-                                std::vector<std::string>* unset_out) {
+static void apply_env_json_impl(
+    const Json& req, std::vector<std::pair<std::string, std::string>>* set_out,
+    std::vector<std::string>* unset_out) {
   const auto dumped = req.dump();
   // Read optional "env" object safely by checking whether the key exists.
   stanli_rapidjson::Document doc;
@@ -487,8 +487,8 @@ static void apply_env_json_impl(const Json& req,
     if (m->value.IsNull())
       unset_out->push_back(k);
     else if (m->value.IsString())
-      set_out->emplace_back(k, std::string(m->value.GetString(),
-                                           m->value.GetStringLength()));
+      set_out->emplace_back(
+          k, std::string(m->value.GetString(), m->value.GetStringLength()));
   }
 }
 
@@ -1058,9 +1058,9 @@ RunOutput run_self_mir_win(
   SECURITY_ATTRIBUTES sa{};
   sa.nLength = sizeof(sa);
   sa.bInheritHandle = TRUE;
-  HANDLE h_in = CreateFileW(L"NUL", GENERIC_READ,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
-                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  HANDLE h_in =
+      CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   HANDLE h_out = CreateFileW(out_path.c_str(), GENERIC_WRITE,
                              FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
                              CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1075,9 +1075,9 @@ RunOutput run_self_mir_win(
   si.hStdError = h_err;
   PROCESS_INFORMATION pi{};
   std::vector<wchar_t> env_block = build_env_block_win(sets, unsets);
-  const BOOL ok = CreateProcessW(
-      exe.c_str(), cmdline.data(), nullptr, nullptr, TRUE,
-      CREATE_UNICODE_ENVIRONMENT, env_block.data(), nullptr, &si, &pi);
+  const BOOL ok = CreateProcessW(exe.c_str(), cmdline.data(), nullptr, nullptr,
+                                 TRUE, CREATE_UNICODE_ENVIRONMENT,
+                                 env_block.data(), nullptr, &si, &pi);
   if (h_in != INVALID_HANDLE_VALUE) CloseHandle(h_in);
   if (h_out != INVALID_HANDLE_VALUE) CloseHandle(h_out);
   if (h_err != INVALID_HANDLE_VALUE) CloseHandle(h_err);
@@ -1135,7 +1135,8 @@ static int run_batch_mode(const std::string& default_compiler,
     try {
       req = Json::parse(line);
     } catch (const std::exception& e) {
-      emit({{"id", nullptr}, {"error", std::string("bad request: ") + e.what()}});
+      emit({{"id", nullptr},
+            {"error", std::string("bad request: ") + e.what()}});
       continue;
     }
     Json id_val = nullptr;
@@ -1168,9 +1169,9 @@ static int run_batch_mode(const std::string& default_compiler,
                                            /*model_only=*/true, &stanc_err)
                   : read_mir(mir_path);
         if (mir.empty())
-          throw std::runtime_error(mir_path.empty()
-                                       ? "the Stan compiler exited without output"
-                                       : "the MIR file is empty");
+          throw std::runtime_error(
+              mir_path.empty() ? "the Stan compiler exited without output"
+                               : "the MIR file is empty");
       } catch (const std::exception& e) {
         const RunOutput fail = stanc_failure_output(stanc_err, e);
         if (jit_bits) {
@@ -1231,10 +1232,11 @@ static int run_batch_mode(const std::string& default_compiler,
                  _stricmp(k.c_str(), "STANLI_JIT_STATS") == 0;
         };
         auto strip_jit_keys = [&](auto* sets_p, auto* unsets_p) {
-          sets_p->erase(
-              std::remove_if(sets_p->begin(), sets_p->end(),
-                             [&](const auto& kv) { return is_jit_key(kv.first); }),
-              sets_p->end());
+          sets_p->erase(std::remove_if(sets_p->begin(), sets_p->end(),
+                                       [&](const auto& kv) {
+                                         return is_jit_key(kv.first);
+                                       }),
+                        sets_p->end());
           unsets_p->erase(
               std::remove_if(unsets_p->begin(), unsets_p->end(), is_jit_key),
               unsets_p->end());
@@ -1429,8 +1431,9 @@ int main(int argc, char** argv) {
                  "exclusive\n");
     return 2;
   }
-  if (jit_bits && (paths_only || cross || columns_only || !status_path.empty() ||
-                   !dump_stages.empty() || !dump_dir.empty())) {
+  if (jit_bits &&
+      (paths_only || cross || columns_only || !status_path.empty() ||
+       !dump_stages.empty() || !dump_dir.empty())) {
     std::fprintf(stderr,
                  "stanli_check: --jit-bits cannot be combined with --paths, "
                  "--cross, --columns, --dump-passes, --dump-dir or "
@@ -1467,9 +1470,9 @@ int main(int argc, char** argv) {
     install_child_forwarders(SIGTERM);
     stanli::CompileOptions compile_options;
     BatchFdsPosix fds;
-    const JitBitsOutput res = run_jit_bits_posix(
-        mir, argv[2], stanc_err, points, variant, wa_values, compile_options,
-        {}, {}, fds, -1);
+    const JitBitsOutput res =
+        run_jit_bits_posix(mir, argv[2], stanc_err, points, variant, wa_values,
+                           compile_options, {}, {}, fds, -1);
     std::puts(res.to_json().dump().c_str());
     return 0;
 #else

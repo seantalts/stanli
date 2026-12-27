@@ -106,10 +106,9 @@ void check_ms(const std::string& what, const BuildFn& body,
               Type ret = Type::Void, int lanes = 2,
               const std::vector<int>& opt_modes = {0, 1, 2, 3}) {
   ++g_cases;
-  const int bad =
-      differential(body, Sig{ret, {Type::I64, Type::I64}}, lanes,
-                   make_buffers(), helper_thunks(), what, &g_runs, &g_targets,
-                   {}, opt_modes);
+  const int bad = differential(body, Sig{ret, {Type::I64, Type::I64}}, lanes,
+                               make_buffers(), helper_thunks(), what, &g_runs,
+                               &g_targets, {}, opt_modes);
   if (bad) ++g_fail;
 }
 void check(const std::string& what, const std::function<void(Builder&)>& body,
@@ -2015,27 +2014,28 @@ void test_const_operands() {
 // fused into its branch.
 void test_far_branches() {
   for (bool fused : {true, false})
-    check_a64_far(std::string("branch over 1 MB") + (fused ? " fused" : ""),
-          [fused](Builder& b) {
-            for (int pair = 0; pair < 2; ++pair) {
-              const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
-                                    ld(b, Type::F64, 2));
-              const Block no = b.block(), yes = b.block();
-              const Block join = b.block({Type::F64});
-              b.br_cond(c, yes, {}, no, {});
-              b.set_block(no);
-              Value acc = ld(b, Type::F64, 0);
-              for (int i = 0; i < 300000; ++i)
-                acc = b.add(acc, ld(b, Type::F64, i));
-              b.br(join, {acc});
-              b.set_block(yes);
-              const Value one = b.cf64(1.0);
-              b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
-              b.set_block(join);
-              st(b, b.param(join, 0), pair);
-            }
-            b.ret();
-          });
+    check_a64_far(
+        std::string("branch over 1 MB") + (fused ? " fused" : ""),
+        [fused](Builder& b) {
+          for (int pair = 0; pair < 2; ++pair) {
+            const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
+                                  ld(b, Type::F64, 2));
+            const Block no = b.block(), yes = b.block();
+            const Block join = b.block({Type::F64});
+            b.br_cond(c, yes, {}, no, {});
+            b.set_block(no);
+            Value acc = ld(b, Type::F64, 0);
+            for (int i = 0; i < 300000; ++i)
+              acc = b.add(acc, ld(b, Type::F64, i));
+            b.br(join, {acc});
+            b.set_block(yes);
+            const Value one = b.cf64(1.0);
+            b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
+            b.set_block(join);
+            st(b, b.param(join, 0), pair);
+          }
+          b.ret();
+        });
 }
 
 // f64 constants that no fmov/xor builds: many distinct ones and repeats,
@@ -2797,23 +2797,25 @@ void test_large_frames() {
     });
   // About 48 KB of spill slots, live all at once: spill offsets pass the
   // 32 KB reach of an a64 load or store immediate.
-  check("spill slots beyond 32 KB", [](Builder& b) {
-    std::vector<Value> f, n, v;
-    for (int i = 0; i < 3000; ++i)
-      f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
-    for (int i = 0; i < 1500; ++i)
-      n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
-    for (int i = 0; i < 800; ++i)
-      v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
-    Value s = f.back(), k = n.back(), w = v.back();
-    for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
-    for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
-    for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
-    st(b, s, 0);
-    st(b, k, 1);
-    st(b, w, 2);
-    b.ret();
-  }, Type::Void, 2, {0, 2});
+  check("spill slots beyond 32 KB",
+        [](Builder& b) {
+          std::vector<Value> f, n, v;
+          for (int i = 0; i < 3000; ++i)
+            f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+          for (int i = 0; i < 1500; ++i)
+            n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
+          for (int i = 0; i < 800; ++i)
+            v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
+          Value s = f.back(), k = n.back(), w = v.back();
+          for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
+          for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
+          for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
+          st(b, s, 0);
+          st(b, k, 1);
+          st(b, w, 2);
+          b.ret();
+        },
+        Type::Void, 2, {0, 2});
 }
 
 // Whether A64 instruction w writes general register x29 (the frame
