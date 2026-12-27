@@ -4837,7 +4837,8 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
           if (carried.size() > 1) vmap[p.comp_acc.v] = carried[1];
           for (OpId boi : orig_body) {
             if (boi == cond_def || m.op(boi).kind == OpKind::Yield) continue;
-            m.region(dst_r).ops.push_back(clone_op(m, boi, vmap));
+            const OpId cloned = clone_op(m, boi, vmap);
+            m.region(dst_r).ops.push_back(cloned);
           }
           return vmap;
         };
