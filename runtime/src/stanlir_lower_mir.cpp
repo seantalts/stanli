@@ -1247,15 +1247,103 @@ class Lowerer {
   // The statement that each lowered copy of a statement (version_extent,
   // version_stmt) was made from, so that a retry names the same statement
   // whichever copy refused.
-  std::unordered_map<const mir::Stmt*, const mir::Stmt*> origin_;
+  struct StmtOriginMap {
+    static const mir::Stmt* tomb() {
+      return reinterpret_cast<const mir::Stmt*>(uintptr_t{1});
+    }
+    static size_t hash_ptr(const mir::Stmt* p) {
+      uintptr_t x = reinterpret_cast<uintptr_t>(p);
+      x ^= x >> 30;
+      x *= 0xbf58476d1ce4e5b9ULL;
+      x ^= x >> 27;
+      x *= 0x94d049bb133111ebULL;
+      x ^= x >> 31;
+      return static_cast<size_t>(x);
+    }
+    std::vector<std::pair<const mir::Stmt*, const mir::Stmt*>> slots;
+    size_t live = 0;
+    size_t tombs = 0;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_LM_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STANLI_LM_NOINLINE __declspec(noinline)
+#else
+#define STANLI_LM_NOINLINE
+#endif
+    STANLI_LM_NOINLINE void rehash(size_t new_cap) {
+      std::vector<std::pair<const mir::Stmt*, const mir::Stmt*>> next(
+          new_cap, {nullptr, nullptr});
+      const size_t mask = new_cap - 1;
+      const mir::Stmt* const t = tomb();
+      for (const auto& kv : slots) {
+        if (kv.first == nullptr || kv.first == t) continue;
+        size_t i = hash_ptr(kv.first) & mask;
+        while (next[i].first != nullptr) i = (i + 1) & mask;
+        next[i] = kv;
+      }
+      slots.swap(next);
+      tombs = 0;
+    }
+
+    STANLI_LM_NOINLINE const mir::Stmt* get(const mir::Stmt* k) const {
+      if (slots.empty() || k == nullptr) return nullptr;
+      const size_t mask = slots.size() - 1;
+      size_t i = hash_ptr(k) & mask;
+      while (slots[i].first != nullptr) {
+        if (slots[i].first == k) return slots[i].second;
+        i = (i + 1) & mask;
+      }
+      return nullptr;
+    }
+
+    STANLI_LM_NOINLINE bool insert(const mir::Stmt* k, const mir::Stmt* v) {
+      if (slots.empty())
+        rehash(16);
+      else if ((live + tombs + 1) * 2 > slots.size())
+        rehash((live + 1) * 4 > slots.size() ? slots.size() * 2 : slots.size());
+      const size_t mask = slots.size() - 1;
+      const mir::Stmt* const t = tomb();
+      size_t i = hash_ptr(k) & mask;
+      size_t first_tomb = slots.size();
+      while (slots[i].first != nullptr) {
+        if (slots[i].first == k) return false;
+        if (slots[i].first == t && first_tomb == slots.size()) first_tomb = i;
+        i = (i + 1) & mask;
+      }
+      if (first_tomb != slots.size()) {
+        i = first_tomb;
+        --tombs;
+      }
+      slots[i] = {k, v};
+      ++live;
+      return true;
+    }
+
+    STANLI_LM_NOINLINE void erase(const mir::Stmt* k) {
+      if (slots.empty()) return;
+      const size_t mask = slots.size() - 1;
+      size_t i = hash_ptr(k) & mask;
+      while (slots[i].first != nullptr) {
+        if (slots[i].first == k) {
+          slots[i] = {tomb(), nullptr};
+          --live;
+          ++tombs;
+          return;
+        }
+        i = (i + 1) & mask;
+      }
+    }
+#undef STANLI_LM_NOINLINE
+  };
+  StmtOriginMap origin_;
   const mir::Stmt* origin(const mir::Stmt* s) const {
-    const auto found = origin_.find(s);
-    return found == origin_.end() ? s : found->second;
+    const mir::Stmt* found = origin_.get(s);
+    return found ? found : s;
   }
   std::vector<const mir::Stmt*> origin_log_;
   void map_origin(const mir::Stmt& copy, const mir::Stmt& from) {
-    if (origin_.emplace(&copy, origin(&from)).second)
-      origin_log_.push_back(&copy);
+    if (origin_.insert(&copy, origin(&from))) origin_log_.push_back(&copy);
     for (size_t k = 0; k < copy.body.size() && k < from.body.size(); ++k)
       map_origin(copy.body[k], from.body[k]);
   }

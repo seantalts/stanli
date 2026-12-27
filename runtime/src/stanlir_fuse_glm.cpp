@@ -12,14 +12,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -408,7 +407,6 @@ class IrGlmFuser {
     RegionId region;
     ValueId iv, mu;
     int64_t lo = 0, N = 0;
-    std::unordered_set<uint32_t> used;  // ops the match accounts for
   };
 
   // An integer index whose value at every trip n is f(n); fills `at`.
@@ -616,13 +614,68 @@ class IrGlmFuser {
     if (!ok) return false;
     // Every op of the body feeds the Insert, or is an index check that
     // cannot fail; nothing else (no effect, no other result) may go.
-    std::unordered_set<uint32_t> cone;
+    struct OpIdSet {
+      enum : uint32_t { kEmpty = UINT32_MAX };
+      std::vector<uint32_t> slots;
+      size_t count = 0;
+
+      explicit OpIdSet(size_t expected) {
+        size_t cap = 16;
+        while (cap < expected * 2) cap <<= 1;
+        slots.assign(cap, kEmpty);
+      }
+
+      static size_t mix(uint32_t k) {
+        k ^= k >> 16;
+        k *= 0x7feb352du;
+        k ^= k >> 15;
+        k *= 0x846ca68bu;
+        k ^= k >> 16;
+        return k;
+      }
+
+      void rehash(size_t new_cap) {
+        std::vector<uint32_t> next(new_cap, kEmpty);
+        const size_t mask = new_cap - 1;
+        for (uint32_t k : slots) {
+          if (k == kEmpty) continue;
+          size_t i = mix(k) & mask;
+          while (next[i] != kEmpty) i = (i + 1) & mask;
+          next[i] = k;
+        }
+        slots.swap(next);
+      }
+
+      bool insert(uint32_t k) {
+        if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2);
+        const size_t mask = slots.size() - 1;
+        size_t i = mix(k) & mask;
+        while (slots[i] != kEmpty) {
+          if (slots[i] == k) return false;
+          i = (i + 1) & mask;
+        }
+        slots[i] = k;
+        ++count;
+        return true;
+      }
+
+      bool contains(uint32_t k) const {
+        const size_t mask = slots.size() - 1;
+        size_t i = mix(k) & mask;
+        while (slots[i] != kEmpty) {
+          if (slots[i] == k) return true;
+          i = (i + 1) & mask;
+        }
+        return false;
+      }
+    };
+    OpIdSet cone(R.ops.size() + 8);
     std::vector<ValueId> stack{m_.in(y, 0)};
     while (!stack.empty()) {
       const ValueId v = stack.back();
       stack.pop_back();
       const OpId d = def(v);
-      if (!d.valid() || op_region_[d.v] != B.region || !cone.insert(d.v).second)
+      if (!d.valid() || op_region_[d.v] != B.region || !cone.insert(d.v))
         continue;
       const ir::Op o = m_.op(d);
       for (int k = 0; k < o.n_in; ++k) stack.push_back(m_.in(o, k));
@@ -638,7 +691,7 @@ class IrGlmFuser {
           if (i < 1 || i > (int64_t)o.aux) return false;
         continue;
       }
-      if (!cone.count(oi.v) || o.n_regions != 0) return false;
+      if (!cone.contains(oi.v) || o.n_regions != 0) return false;
       switch (o.kind) {
         case OpKind::Const:
         case OpKind::Binary:
