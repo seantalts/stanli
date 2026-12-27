@@ -1772,6 +1772,35 @@ void check_tier1_special_and_log_callouts() {
       ++ml_bad;
   }
   expect_eq("block_multiply_log matches stan::math", (double)ml_bad, 0.0);
+  // Explicit signed-zero parity check across zero-count fast path and fallback.
+  {
+    const double bs[] = {0.0,
+                         0.5,
+                         1.0,
+                         2.0,
+                         std::numeric_limits<double>::min(),
+                         std::numeric_limits<double>::max(),
+                         kInf,
+                         kNaN};
+    constexpr int kM = static_cast<int>(sizeof(bs) / sizeof(bs[0]));
+    double az[2 * kM], bz[2 * kM], oz[2 * kM];
+    for (int i = 0; i < kM; ++i) {
+      az[i] = 0.0;
+      bz[i] = bs[i];
+      az[kM + i] = -0.0;
+      bz[kM + i] = bs[i];
+    }
+    block_multiply_log(az, bz, oz, 2 * kM);
+    int sz_bad = 0;
+    for (int i = 0; i < 2 * kM; ++i) {
+      const double w =
+          (bz[i] >= 0.0 && bz[i] < kInf)
+              ? (bz[i] == 0.0 ? 0.0 : (bz[i] < 1.0 ? -az[i] : az[i]))
+              : stan::math::multiply_log(az[i], bz[i]);
+      if (!both_nan(oz[i], w) && !same_bits(oz[i], w)) ++sz_bad;
+    }
+    expect_eq("block_multiply_log signed zero parity", (double)sz_bad, 0.0);
+  }
 
   block_log_mix(th.data(), a.data(), b.data(), out.data(), n);
   int lm_bad = 0;

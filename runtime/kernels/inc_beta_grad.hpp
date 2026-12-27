@@ -230,26 +230,88 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
   // (rho >= 1) no ratio bounds them all from the start; there rho is the
   // larger of x and the next ratio, which bounds every later one once the
   // ratios fall.
-  const bool grows = !(rho < 1.0);
-  double g = rho / (1.0 - rho), g2 = g / (1.0 - rho);
+  bool grows = !(rho < 1.0);
+  double g = 0.0, g2 = 0.0;
+  if (!grows) {
+    const double inv_1mr = 1.0 / (1.0 - rho);
+    g = rho * inv_1mr;
+    g2 = g * inv_1mr;
+  }
   bool converged = false;
-  for (double k = 0; k < kMaxTerms; k += 1.0) {
-    const double inv_a = 1.0 / (A + k);  // 1/(A + k)
-    const double inv_b = 1.0 / (P1 + k);
-    const double inc_d = (P1 * inv_b) * inv_a;  // P1/((A + k)(P1 + k))
+  double k = 0.0;
+  const auto term_r = [&](double a_j, double ib_j) {
+    const double rat = a_j * ib_j;
+    return x_lo == 0.0 ? rat * x : (rat * x + rat * x_lo);
+  };
+  // Advance past the initial growing prefix (if any) until all remaining
+  // term ratios are provably bounded by next < 1.
+  while (grows && k < kMaxTerms) {
+    const double ak = A + k, bk = P1 + k;
+    const double inv_a = 1.0 / ak;
+    const double inv_b = 1.0 / bk;
+    const double inc_d = (P1 * inv_b) * inv_a;
     s_A += inv_a;
     s_D += inc_d;
-    const double ratio = (A + k) * inv_b;  // (A + k)/(P1 + k)
-    t *= ratio * x + ratio * x_lo;
+    t *= term_r(ak, inv_b);
     F += t;
     dF_dA += t * s_A;
     dF_dD += t * s_D;
-    if (grows) {
-      const double next = std::fmax((A + (k + 1.0)) / (P1 + (k + 1.0)) * x, x);
-      if (!(next < 1.0)) continue;
-      g = next / (1.0 - next);
-      g2 = g / (1.0 - next);
+    const double next = std::fmax((A + (k + 1.0)) / (P1 + (k + 1.0)) * x, x);
+    k += 1.0;
+    if (next < 1.0) {
+      const double inv_1mn = 1.0 / (1.0 - next);
+      g = next * inv_1mn;
+      g2 = g * inv_1mn;
+      grows = false;
+      if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
+          t * (s_D * g + inc_d * g2) <= kTol * dF_dD)
+        converged = true;
     }
+  }
+  // Unroll 4 terms with 8 independent divisions once ratios are bounded so
+  // hardware pipelines overlap fdiv latencies without product overflow.
+  if (!converged && !grows && k + 3.0 < kMaxTerms) {
+    double ak = A + k, bk = P1 + k;
+    for (; k + 3.0 < kMaxTerms; k += 4.0, ak += 4.0, bk += 4.0) {
+      const double a0 = ak, a1 = ak + 1.0, a2 = ak + 2.0, a3 = ak + 3.0;
+      const double b0 = bk, b1 = bk + 1.0, b2 = bk + 2.0, b3 = bk + 3.0;
+      const double ia0 = 1.0 / a0, ib0 = 1.0 / b0;
+      const double ia1 = 1.0 / a1, ib1 = 1.0 / b1;
+      const double ia2 = 1.0 / a2, ib2 = 1.0 / b2;
+      const double ia3 = 1.0 / a3, ib3 = 1.0 / b3;
+      const double r0 = term_r(a0, ib0), r1 = term_r(a1, ib1);
+      const double r2 = term_r(a2, ib2), r3 = term_r(a3, ib3);
+      const double d0 = (P1 * ib0) * ia0, d1 = (P1 * ib1) * ia1;
+      const double d2 = (P1 * ib2) * ia2, d3 = (P1 * ib3) * ia3;
+      const double t0 = t * r0, t1 = t0 * r1, t2 = t1 * r2, t3 = t2 * r3;
+      const double sa0 = s_A + ia0, sa1 = sa0 + ia1;
+      const double sa2 = sa1 + ia2, sa3 = sa2 + ia3;
+      const double sd0 = s_D + d0, sd1 = sd0 + d1;
+      const double sd2 = sd1 + d2, sd3 = sd2 + d3;
+      F += (t0 + t1) + (t2 + t3);
+      dF_dA += (t0 * sa0 + t1 * sa1) + (t2 * sa2 + t3 * sa3);
+      dF_dD += (t0 * sd0 + t1 * sd1) + (t2 * sd2 + t3 * sd3);
+      t = t3;
+      s_A = sa3;
+      s_D = sd3;
+      if (t * g <= kTol * F && t * (s_A * g + ia3 * g2) <= kTol * dF_dA &&
+          t * (s_D * g + d3 * g2) <= kTol * dF_dD) {
+        converged = true;
+        break;
+      }
+    }
+  }
+  for (; !converged && !grows && k < kMaxTerms; k += 1.0) {
+    const double ak = A + k, bk = P1 + k;
+    const double inv_a = 1.0 / ak;  // 1/(A + k)
+    const double inv_b = 1.0 / bk;
+    const double inc_d = (P1 * inv_b) * inv_a;  // P1/((A + k)(P1 + k))
+    s_A += inv_a;
+    s_D += inc_d;
+    t *= term_r(ak, inv_b);
+    F += t;
+    dF_dA += t * s_A;
+    dF_dD += t * s_D;
     if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
         t * (s_D * g + inc_d * g2) <= kTol * dF_dD) {
       converged = true;

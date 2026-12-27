@@ -1366,9 +1366,8 @@ STANLI_BLOCK_NOINLINE void block_multiply_log(const double* a, const double* b,
     int special = 0;
     STANLI_LANES
     for (int i = 0; i < m; ++i) {
-      const double ai = a[off + i];
       const double bi = b[off + i];
-      const bool ok = (ai != 0.0) & (bi >= kMinNorm) & (bi <= kMaxNorm);
+      const bool ok = (bi >= kMinNorm) & (bi <= kMaxNorm);
       special |= ok ? 0 : 1;
       lb[i] = log_normal(ok ? bi : 1.0);
     }
@@ -1380,7 +1379,7 @@ STANLI_BLOCK_NOINLINE void block_multiply_log(const double* a, const double* b,
       for (int i = 0; i < m; ++i) {
         const double ai = a[off + i];
         const double bi = b[off + i];
-        if (!((ai != 0.0) && (bi >= kMinNorm) && (bi <= kMaxNorm))) {
+        if (!((bi >= kMinNorm) && (bi <= kMaxNorm))) {
           if (ai == 0.0 && bi >= 0.0 && bi < kInf)
             out[off + i] = bi == 0.0 ? 0.0 : (bi < 1.0 ? -ai : ai);
           else
