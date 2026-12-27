@@ -378,6 +378,18 @@ struct SolverActivity {
 // except under values_only. Zero is today's single-input op.
 inline constexpr uint8_t kEigFromPair = 1u;
 
+// The variant mode bits (bits 0..1) of OP_SVD; bit 6 is kMatrixActiveForward.
+// Full computes and differentiates all three factors (U, d, V); the
+// single-factor modes select one slice (singular_values, svd_U, svd_V) so
+// values_only skips unused factors and reverse AD matches Stan Math's
+// per-factor pullback (e.g. finite singular_values adjoints at repeated or
+// zero singular values).
+inline constexpr uint8_t kSvdModeMask = 0x03u;
+inline constexpr uint8_t kSvdModeFull = 0u;
+inline constexpr uint8_t kSvdModeValues = 1u;
+inline constexpr uint8_t kSvdModeU = 2u;
+inline constexpr uint8_t kSvdModeV = 3u;
+
 // Bit 0..5 of a mask name inputs.
 static_assert(sizeof(KernelShape::in_len) / sizeof(int64_t) == 6,
               "an input mask has one bit per input");

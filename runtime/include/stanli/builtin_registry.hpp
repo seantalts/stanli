@@ -161,6 +161,10 @@ enum class BuiltinMatrixOp : uint8_t {
   QrThin,
   EigendecomposeSym,
   Svd,
+  // Single-factor projections from OP_SVD (BuiltinMatrixMap::select_part).
+  SingularValues,
+  SvdU,
+  SvdV,
 };
 
 enum class BuiltinSlice : uint8_t {
@@ -467,6 +471,9 @@ struct BuiltinMatrixMap {
   // For a function returning a tuple, the shape of each result, in order;
   // `result` is then a vector holding them one after another.
   std::vector<BuiltinArgumentShape> parts;
+  // When >= 0, project parts[select_part] from a packed tuple kernel output
+  // rather than returning a tuple.
+  int8_t select_part = -1;
 };
 BuiltinMatrixMap builtin_matrix_map(
     const BuiltinSpec& spec, const std::vector<BuiltinArgumentShape>& shapes);

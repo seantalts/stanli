@@ -780,6 +780,103 @@ void test_spectral() {
       return out;
     });
   }
+  // Single-factor OP_SVD modes (singular_values, svd_U, svd_V) against Stan
+  // Math's dedicated prim + rev implementations, including values_only fast
+  // paths, repeated and zero singular values, and non-finite inputs.
+  {
+    using stanli::EvalState;
+    using stanli::Kernel;
+    using stanli::KernelCtx;
+    using stanli::kSvdModeU;
+    using stanli::kSvdModeV;
+    using stanli::kSvdModeValues;
+    const auto check_svd_mode = [&](const std::string& tag, uint8_t mode, int m,
+                                    int n, const std::vector<double>& a) {
+      const int k = std::min(m, n);
+      const int64_t total = (int64_t)m * k + k + (int64_t)n * k;
+      const int64_t slice_off =
+          mode == kSvdModeU
+              ? 0
+              : (mode == kSvdModeValues ? (int64_t)m * k : (int64_t)m * k + k);
+      const int64_t slice_len =
+          mode == kSvdModeU ? (int64_t)m * k
+                            : (mode == kSvdModeValues ? k : (int64_t)n * k);
+      const std::vector<double> seed_part =
+          random_vec((size_t)slice_len, 900 + mode * 31 + m * 7 + n);
+      std::vector<double> full_seed((size_t)total, 0.0);
+      std::copy(seed_part.begin(), seed_part.end(),
+                full_seed.begin() + slice_off);
+      Call c{OP_SVD, {a}, {m, n}, total, false, mode};
+      const Run got = run_kernel(c, full_seed, {true});
+      const std::vector<double> got_slice(
+          got.out.begin() + slice_off, got.out.begin() + slice_off + slice_len);
+      Call oc{OP_SVD, {a}, {m, n}, slice_len, false, mode};
+      const Run want = run_oracle(
+          oc,
+          [&](std::vector<VarVec>& xs) {
+            std::vector<var> out;
+            const VarMat A = as_mat(xs[0], m, n);
+            if (mode == kSvdModeValues)
+              append(out, stan::math::singular_values(A));
+            else if (mode == kSvdModeU)
+              append(out, stan::math::svd_U(A));
+            else
+              append(out, stan::math::svd_V(A));
+            return out;
+          },
+          seed_part);
+      expect_close_vec(tag + " value", got_slice, want.out, 1e-12);
+      expect_close_vec(tag + " adj", got.adj[0], want.adj[0], 1e-12);
+
+      // Also verify the values_only forward path matches Stan Math prim.
+      const Kernel* kern = stanli::find_kernel(OP_SVD);
+      std::vector<double> vo_out((size_t)total, kNaN);
+      std::vector<double> in_copy = a;
+      int idata[2] = {m, n};
+      EvalState ev;
+      ev.values_only = true;
+      KernelCtx ctx;
+      ctx.n_in = 1;
+      ctx.in[0] = {in_copy.data(), (int64_t)in_copy.size()};
+      ctx.out = {vo_out.data(), total};
+      ctx.idata = idata;
+      ctx.n_idata = 2;
+      ctx.variant = mode;
+      ctx.eval_state = &ev;
+      kern->forward(ctx);
+      const std::vector<double> vo_slice(
+          vo_out.begin() + slice_off, vo_out.begin() + slice_off + slice_len);
+      expect_close_vec(tag + " values_only", vo_slice, want.out, 1e-12);
+    };
+    for (size_t s = 0; s < shapes.size(); ++s) {
+      const int m = shapes[s].first, n = shapes[s].second;
+      const auto a = random_vec((size_t)(m * n), 500 + s);
+      const std::string dim = std::to_string(m) + "x" + std::to_string(n);
+      check_svd_mode("singular_values " + dim, kSvdModeValues, m, n, a);
+      check_svd_mode("svd_U " + dim, kSvdModeU, m, n, a);
+      check_svd_mode("svd_V " + dim, kSvdModeV, m, n, a);
+    }
+    // Repeated and zero singular values: singular_values pullback stays finite
+    // and matches Stan Math's singular_values (unlike full svd).
+    check_svd_mode("singular_values repeated I3", kSvdModeValues, 3, 3,
+                   flat(MatD::Identity(3, 3)));
+    {
+      MatD r = MatD::Zero(3, 3);
+      r(0, 0) = 2.5;
+      r(2, 2) = 0.75;
+      check_svd_mode("singular_values rank-deficient", kSvdModeValues, 3, 3,
+                     flat(r));
+    }
+    // Non-finite input produces deterministic NaNs without UB.
+    {
+      std::vector<double> bad = {1.0, kNaN, 0.5, 2.0};
+      Call c{OP_SVD, {bad}, {2, 2}, 4 + 2 + 4, false, kSvdModeValues};
+      const Run r = run_kernel(c, std::vector<double>(10, 1.0), {true}, false);
+      bool all_nan = true;
+      for (double v : r.out) all_nan = all_nan && std::isnan(v);
+      expect_true("singular_values non-finite -> NaN", all_nan);
+    }
+  }
 }
 
 // ---- qr family and matrix_power -------------------------------------------

@@ -1,5 +1,5 @@
 {
-  "dumped_registry_name_count": 261,
+  "dumped_registry_name_count": 264,
   "excluded": {
     "arity mismatch": [
       "log10()=>real",
@@ -2719,6 +2719,7 @@
       "segment(complex_row_vector,int,int)=>complex_row_vector",
       "segment(complex_vector,int,int)=>complex_vector",
       "sin(complex)=>complex",
+      "singular_values(complex_matrix)=>vector",
       "sinh(complex)=>complex",
       "size(array[,,,,,,]complex)=>int",
       "size(array[,,,,,,]complex_matrix)=>int",
@@ -2770,6 +2771,8 @@
       "sum(complex_row_vector)=>complex",
       "sum(complex_vector)=>complex",
       "svd(complex_matrix)=>tuple(complex_matrix,vector,complex_matrix)",
+      "svd_U(complex_matrix)=>complex_matrix",
+      "svd_V(complex_matrix)=>complex_matrix",
       "tail(array[,,]complex,int)=>array[,,]complex",
       "tail(array[,,]complex_matrix,int)=>array[,,]complex_matrix",
       "tail(array[,,]complex_row_vector,int)=>array[,,]complex_row_vector",
@@ -2806,7 +2809,7 @@
       "transpose(complex_vector)=>complex_row_vector"
     ]
   },
-  "excluded_signature_count": 2790,
+  "excluded_signature_count": 2793,
   "generator": "tools/generate_builtin_signature_models.py",
   "missing_from_stanc": [
     "Divide__",
@@ -3281,6 +3284,7 @@
       "functions": [
         "segment",
         "sin",
+        "singular_values",
         "sinh",
         "size",
         "softmax",
@@ -3296,8 +3300,8 @@
         "step",
         "student_t_qf"
       ],
-      "source_bytes": 96250,
-      "source_sha256": "3f5e71cfd4ba7b8b5c376c018e08e68c920c4570c0002ccc7497598b5b27ffbd"
+      "source_bytes": 96171,
+      "source_sha256": "0ee2f50ea79ff56c620e64d4860c931e18686e60c32434eaff2f4c2c181109da"
     },
     {
       "case_count": 360,
@@ -3305,8 +3309,8 @@
       "functions": [
         "student_t_qf"
       ],
-      "source_bytes": 120076,
-      "source_sha256": "88df5e0fe0d18613cd479e002d3bbcb86c2db539d59c0630dccbe9b9cbf9c261"
+      "source_bytes": 120089,
+      "source_sha256": "90657a9b391963f040954eca6930bae57c801f6acc289bc5c90ea99fc6e52224"
     },
     {
       "case_count": 360,
@@ -3314,8 +3318,8 @@
       "functions": [
         "student_t_qf"
       ],
-      "source_bytes": 117293,
-      "source_sha256": "0e838f5e385358a0d124b5e9c5b5db7b18e30cbbe8ca71420801114e1d45b0ed"
+      "source_bytes": 117290,
+      "source_sha256": "2b056855277590193be6c4caaf69d29a449e13973d3dbfbdca902d8a6519d87a"
     },
     {
       "case_count": 360,
@@ -3323,8 +3327,8 @@
       "functions": [
         "student_t_qf"
       ],
-      "source_bytes": 119426,
-      "source_sha256": "b52adb91d3eda5c0458441deafc5ef4e4b1b2adab3c726c8139623a15e52d942"
+      "source_bytes": 119428,
+      "source_sha256": "2be029f6a3efc793a44b9950a3ff8b483bd48ca3641d1e265e6146cdf38436de"
     },
     {
       "case_count": 360,
@@ -3335,17 +3339,19 @@
         "sub_row",
         "subtract",
         "sum",
+        "svd_U",
+        "svd_V",
         "tail",
         "tan",
         "tanh",
         "tgamma",
         "to_array_1d"
       ],
-      "source_bytes": 104986,
-      "source_sha256": "56d960e21fc1193bf74a977333ebe890ec7b5640352198dce2989b6c81fbf8ef"
+      "source_bytes": 104987,
+      "source_sha256": "55cb9db9520bf2d8d52f822d728c2bd18429dba4f269a897a3c11355845dd22a"
     },
     {
-      "case_count": 155,
+      "case_count": 158,
       "file": "tests/fixtures/builtin_signatures_36.stan",
       "functions": [
         "to_array_1d",
@@ -3370,12 +3376,12 @@
         "zeros_row_vector",
         "zeros_vector"
       ],
-      "source_bytes": 38435,
-      "source_sha256": "35df2b176cd66bfc848245726480ad146c007ab663c2232ec8e1a411bd0f87f8"
+      "source_bytes": 39151,
+      "source_sha256": "c60cbabe97f542ffe22977d766626fecd65b67ff37f5f6db22a48bb145b43d2c"
     }
   ],
-  "registry_name_count": 283,
+  "registry_name_count": 286,
   "signature_dump_sha256": "02afc46e411bda82594705e83d35a57e77ad46aa1cd2c5b290be7d77e5b22c50",
-  "tested_case_count": 12755,
-  "tested_signature_count": 7488
+  "tested_case_count": 12758,
+  "tested_signature_count": 7491
 }

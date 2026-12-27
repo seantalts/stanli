@@ -1467,6 +1467,8 @@ class Lowerer {
     scopes_.clear();
     scopes_.emplace_back(&scope_log_, 0);
     frames_.assign(1, Frame{});
+    zero_decls_.clear();
+    adopted_.clear();
   }
   // Lowers into region `r` of the function `fn` that another builder is
   // building (lower_stdlib_part).
@@ -1476,6 +1478,8 @@ class Lowerer {
     scopes_.clear();
     scopes_.emplace_back(&scope_log_, 0);
     frames_.assign(1, Frame{});
+    zero_decls_.clear();
+    adopted_.clear();
   }
   ValueId stdlib_part(const mir::FunDef& f, const StdlibPartCall& call);
   ValueId param(const Val& shape, bool static_var, bool active) {
@@ -1513,10 +1517,21 @@ class Lowerer {
     int runtime_ifs = 0;
     bool read = false;
   };
-  std::map<std::string, ZeroDecl> zero_decls_;
+  // Keyed by (scope_level, name) so an inner block or inlined UDF declaring a
+  // homonymous temporary (e.g. stanc3's tuple.tmp1.1) cannot clobber the
+  // enclosing scope's zero-size or adopted declaration state.
+  using ScopedName = std::pair<size_t, std::string>;
+  std::map<ScopedName, ZeroDecl> zero_decls_;
   // Locals whose size came from local_shapes, not their declaration.
-  std::set<std::string> adopted_;
+  std::set<ScopedName> adopted_;
   std::map<std::string, int> decl_count_;
+  void trim_scope_decls(size_t depth) {
+    if (!zero_decls_.empty())
+      zero_decls_.erase(zero_decls_.lower_bound({depth, {}}),
+                        zero_decls_.end());
+    if (!adopted_.empty())
+      adopted_.erase(adopted_.lower_bound({depth, {}}), adopted_.end());
+  }
   // The region reads target(): target_add also updates kTargetDelta.
   bool track_target_ = false;
   // Whole models: every for loop with known bounds stays rolled except
@@ -1874,7 +1889,10 @@ class Lowerer {
 
   // --- scopes and flags
   void push_scope() { scopes_.emplace_back(&scope_log_, scopes_.size()); }
-  void pop_scope() { scopes_.pop_back(); }
+  void pop_scope() {
+    scopes_.pop_back();
+    trim_scope_decls(scopes_.size());
+  }
   Binding* find_local(const std::string& name, size_t* level = nullptr,
                       bool mark_read = true);
   // Replaces each read of a known integer local with its literal. False
@@ -2548,8 +2566,8 @@ class Lowerer {
     std::vector<Frame> frames;
     std::vector<Val> results;
     std::vector<std::string> assigned_outer;
-    std::map<std::string, ZeroDecl> zero_decls;
-    std::set<std::string> adopted;
+    std::map<ScopedName, ZeroDecl> zero_decls;
+    std::set<ScopedName> adopted;
     std::map<std::string, int> decl_count;
     std::map<std::string, mir::Expr> pending_formal_exprs;
     std::optional<Val> jac_sum;
@@ -2597,9 +2615,8 @@ Binding* Lowerer::find_local(const std::string& name, size_t* level,
     if (it != scopes_[k].end()) {
       if (level) *level = k;
       if (mark_read && !zero_decls_.empty()) {
-        auto zd = zero_decls_.find(name);
-        if (zd != zero_decls_.end() && zd->second.scope_level == k &&
-            zd->second.frame_depth == frames_.size())
+        auto zd = zero_decls_.find({k, name});
+        if (zd != zero_decls_.end() && zd->second.frame_depth == frames_.size())
           zd->second.read = true;
       }
       return &it->second;
@@ -2791,8 +2808,10 @@ struct ActiveUdfGuard {
 }  // namespace
 
 void Lowerer::undo_scopes(const ScopeMark& at, bool keep_outer) {
-  if (scopes_.size() > at.depth)
+  if (scopes_.size() > at.depth) {
     scopes_.erase(scopes_.begin() + (std::ptrdiff_t)at.depth, scopes_.end());
+    trim_scope_decls(scopes_.size());
+  }
   std::vector<ScopeLog::Entry>& log = scope_log_.entries;
   std::vector<ScopeLog::Entry> kept;
   for (size_t k = log.size(); k-- > at.entries;) {
@@ -3378,12 +3397,14 @@ void Lowerer::for_stmt(const mir::Stmt& s) {
     if (e.kind == mir::Expr::FunApp && e.args.size() == 1 &&
         e.args[0].kind == mir::Expr::Var &&
         (e.name == "FnLength" || e.name == "size" || e.name == "rows" ||
-         e.name == "cols" || e.name == "num_elements"))
-      if (const Binding* b = find_local(e.args[0].name))
+         e.name == "cols" || e.name == "num_elements")) {
+      size_t level = 0;
+      if (const Binding* b = find_local(e.args[0].name, &level, false))
         if (!b->val.scalar() && b->val.len > 0 &&
-            !zero_decls_.count(e.args[0].name) &&
-            !adopted_.count(e.args[0].name))
+            !zero_decls_.count({level, e.args[0].name}) &&
+            !adopted_.count({level, e.args[0].name}))
           return false;
+    }
     if (e.kind == mir::Expr::Var &&
         std::find(assigned.begin(), assigned.end(), e.name) != assigned.end())
       return true;
@@ -4299,7 +4320,8 @@ void Lowerer::declare(const mir::Stmt& s) {
           init.leaf != v.leaf ||
           (v.kind == ViewKind::Array && init.array_depth() != view.depth))
         refuse_cat("initializer of ", s.decl_id, " does not match its type");
-      zero_decls_.erase(s.decl_id);
+      zero_decls_.erase({scopes_.size() - 1, s.decl_id});
+      adopted_.erase({scopes_.size() - 1, s.decl_id});
       bind(s.decl_id, init,
            !s.decl_data_only && frame().locals && !opts.in_write_array &&
                !v.is_int);
@@ -4350,8 +4372,9 @@ void Lowerer::declare(const mir::Stmt& s) {
     if (v.cols < 0) v.cols = 0;
     v.len = v.rows * v.cols;
   }
-  zero_decls_.erase(s.decl_id);
-  adopted_.erase(s.decl_id);
+  const ScopedName decl_key{scopes_.size() - 1, s.decl_id};
+  zero_decls_.erase(decl_key);
+  adopted_.erase(decl_key);
   if (v.len == 0 && !v.scalar()) {
     const std::string key =
         s.decl_id + "#" + std::to_string(decl_count_[s.decl_id]++);
@@ -4361,16 +4384,16 @@ void Lowerer::declare(const mir::Stmt& s) {
       const bool is_int = v.is_int;
       v = val_of(learned->second);
       v.is_int = is_int;
-      adopted_.insert(s.decl_id);
+      adopted_.insert(decl_key);
       if (v.len != 0)
         bind(kEmptyStatusPrefix + s.decl_id, known_scalar(1.0, false), false);
     } else {
-      zero_decls_[s.decl_id] = ZeroDecl{key,
-                                        b_.current_region(),
-                                        scopes_.size() - 1,
-                                        frames_.size(),
-                                        runtime_ifs_,
-                                        false};
+      zero_decls_[decl_key] = ZeroDecl{key,
+                                       b_.current_region(),
+                                       scopes_.size() - 1,
+                                       frames_.size(),
+                                       runtime_ifs_,
+                                       false};
     }
   }
   const bool var_type =
@@ -4629,7 +4652,8 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
     if (oriented(base.kind) && oriented(rhs.kind) && rhs.kind != base.kind)
       refuse_cat("assignment logical view mismatch for ", s.lhs);
     if (base.len == 0 && !base.scalar() && rhs.len != 0) {
-      const auto zd = outer ? zero_decls_.end() : zero_decls_.find(s.lhs);
+      const auto zd =
+          outer ? zero_decls_.end() : zero_decls_.find({target_level, s.lhs});
       const bool local = zd != zero_decls_.end();
       // stan::model::assign checks the extents that the destination has
       // before it takes the value's: an array[2] of empty matrices still
@@ -4667,7 +4691,7 @@ void Lowerer::assign_value(const mir::Stmt& s, Val rhs) {
       // Once an assignment of the adopted size has run on every path to
       // this one (its empty status is known 0), the container holds that
       // size here as in Stan, and Stan's check below applies.
-      const bool adopted = !outer && adopted_.count(s.lhs) != 0;
+      const bool adopted = !outer && adopted_.count({target_level, s.lhs}) != 0;
       const Binding* status = adopted ? empty_status(s.lhs) : nullptr;
       const bool sized = status && status->val.known && status->val.scalar() &&
                          status->val.kv[0] == 0.0;
@@ -5196,9 +5220,10 @@ void Lowerer::prepare_read_data(const mir::Stmt& s) {
   if (!opts.read_data) refuse("FnReadData unavailable");
   DataMap::Entry entry;
   if (!opts.read_data(key, &entry)) refuse_cat("unknown data variable ", key);
-  Binding* b = find_local(name);
+  size_t level = 0;
+  Binding* b = find_local(name, &level);
   if (!b) refuse_cat("no variable was declared for ", name);
-  zero_decls_.erase(name);
+  zero_decls_.erase({level, name});
   bind_read_data_value(name, key, entry, &b->val, true);
 }
 
@@ -5221,7 +5246,7 @@ void Lowerer::init_read_data(const mir::Stmt& s) {
   if (!b) refuse_cat("no constrained variable was declared for ", name);
   Val& v = b->val;
   v.is_int = false;
-  zero_decls_.erase(name);
+  zero_decls_.erase({level, name});
   if (param->omitted) {
     // Keep declared shape in scopes_ (for size/rows/cols queries) and defer
     // constraining until a live read.
@@ -5512,13 +5537,13 @@ Val Lowerer::materialize_deferred_init(const std::string& name) {
 
 Binding* Lowerer::empty_status(const std::string& name) {
   if (name.empty() || name[0] == '\x01') return nullptr;
-  const std::string key = kEmptyStatusPrefix + name;
-  if (Binding* b = find_local(key)) return b;
-  // A local of the region (or an inlined body) that shadows the outer name
-  // has no outer status.
-  if (frames_.size() != 1) return nullptr;
-  for (size_t k = 1; k < scopes_.size(); ++k)
-    if (scopes_[k].count(name)) return nullptr;
+  for (size_t k = scopes_.size(); k-- > frame().scope_base;) {
+    const Scope& sc = scopes_[k];
+    if (sc.find(name) != sc.end()) {
+      auto it = scopes_[k].find(kEmptyStatusPrefix + name);
+      return it == scopes_[k].end() ? nullptr : &it->second;
+    }
+  }
   return nullptr;
 }
 
@@ -8633,9 +8658,10 @@ Val Lowerer::matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
   } catch (const std::invalid_argument& error) {
     refuse_cat(e.name, ": ", error.what());
   }
-  if (map.parts.empty() != (parts == nullptr))
-    refuse(map.parts.empty() ? e.name + " does not return a tuple"
-                             : e.name + " returns a tuple");
+  const bool returns_tuple = !map.parts.empty() && map.select_part < 0;
+  if (returns_tuple != (parts != nullptr))
+    refuse(returns_tuple ? e.name + " returns a tuple"
+                         : e.name + " does not return a tuple");
   bool active = false;
   for (const mir::Expr& a : e.args)
     if (autodiff(a)) active = true;
@@ -8645,6 +8671,13 @@ Val Lowerer::matrix_builtin(const mir::Expr& e, const BuiltinSpec& spec,
   out = kernel(spec.opcode, args, out,
                (uint8_t)(map.variant | (active ? map.active_variant : 0u)),
                spec.activity_mask, std::move(idata), e.name);
+  if (map.select_part >= 0) {
+    int64_t at = 0;
+    for (int8_t i = 0; i < map.select_part; ++i)
+      at += map.parts[(size_t)i].storage_size;
+    const BuiltinArgumentShape& part = map.parts[(size_t)map.select_part];
+    return sub_range(out, at, part.storage_size, shaped(Val{}, part));
+  }
   if (!parts) return out;
   // The kernel writes each result after the one before it.
   int64_t at = 0;
@@ -10233,6 +10266,7 @@ std::optional<Val> Lowerer::function_body(const mir::FunDef& f,
     results_.push_back(r->val);
   }
   scopes_.resize(fr.scope_base);
+  trim_scope_decls(scopes_.size());
   frames_.pop_back();
   return out;
 }
