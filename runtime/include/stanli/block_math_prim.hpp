@@ -1046,34 +1046,32 @@ STANLI_BLOCK_ALWAYS_INLINE double cos_estrin_lane(double r_hi, double r2,
   return formulas::cos_estrin(ops, r_hi, r2, r4, r_lo);
 }
 
+STANLI_BLOCK_ALWAYS_INLINE formulas::TrigRed<formulas::ScalarOpsBase>
+to_trig_red(const TrigRed& t) noexcept {
+  return {t.r_hi, t.r_lo, t.p2_abs, t.q};
+}
+
 STANLI_BLOCK_ALWAYS_INLINE bool trig_fast_ok(double x,
                                              const TrigRed& t) noexcept {
   formulas::ScalarOpsBase ops;
-  return formulas::trig_fast_ok(ops, x,
-                                formulas::TrigRed<formulas::ScalarOpsBase>{
-                                    t.r_hi, t.r_lo, t.p2_abs, t.q});
+  return formulas::trig_fast_ok(ops, x, to_trig_red(t));
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double sin_fast_lane(double x,
                                                 const TrigRed& t) noexcept {
   formulas::ScalarOpsBase ops;
-  return formulas::sin_fast(ops, x,
-                            formulas::TrigRed<formulas::ScalarOpsBase>{
-                                t.r_hi, t.r_lo, t.p2_abs, t.q});
+  return formulas::sin_fast(ops, x, to_trig_red(t));
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double cos_fast_lane(const TrigRed& t) noexcept {
   formulas::ScalarOpsBase ops;
-  return formulas::cos_fast(ops, formulas::TrigRed<formulas::ScalarOpsBase>{
-                                     t.r_hi, t.r_lo, t.p2_abs, t.q});
+  return formulas::cos_fast(ops, to_trig_red(t));
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double tan_fast_lane(double x,
                                                 const TrigRed& t) noexcept {
   formulas::ScalarOpsBase ops;
-  return formulas::tan_fast(ops, x,
-                            formulas::TrigRed<formulas::ScalarOpsBase>{
-                                t.r_hi, t.r_lo, t.p2_abs, t.q});
+  return formulas::tan_fast(ops, x, to_trig_red(t));
 }
 
 STANLI_BLOCK_ALWAYS_INLINE double atan_lane(double x) noexcept {

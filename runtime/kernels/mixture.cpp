@@ -226,11 +226,7 @@ void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
   }
   for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
     const int64_t n = std::min(kTileRows, hi - r0);
-    for (int64_t k = 0; k < w.K; ++k) {
-      const double* col = in + r0 * w.rs + k * w.cs;
-      for (int64_t r = 0; r < n; ++r)
-        tile[(size_t)(r * w.K + k)] = col[r * w.rs];
-    }
+    gather_tile(w, in, r0, n, tile);
     for (int64_t r = 0; r < n; ++r)
       out[r0 + r] =
           ir::reduce_row_value(w.op, w.law, w.aux, tile + r * w.K, w.K);
@@ -289,20 +285,12 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
   }
   for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
     const int64_t n = std::min(kTileRows, hi - r0);
-    for (int64_t k = 0; k < w.K; ++k) {
-      const int64_t at = r0 * w.rs + k * w.cs;
-      for (int64_t r = 0; r < n; ++r) {
-        xt[(size_t)(r * w.K + k)] = in[at + r * w.rs];
-        ct[(size_t)(r * w.K + k)] = in_adj[at + r * w.rs];
-      }
-    }
+    gather_tile(w, in, r0, n, xt);
+    gather_tile(w, in_adj, r0, n, ct);
     for (int64_t r = 0; r < n; ++r)
       ir::reduce_row_pullback(w.op, xt + r * w.K, w.K, out[r0 + r],
                               out_adj[r0 + r], ct + r * w.K);
-    for (int64_t k = 0; k < w.K; ++k) {
-      double* col = in_adj + r0 * w.rs + k * w.cs;
-      for (int64_t r = 0; r < n; ++r) col[r * w.rs] = ct[(size_t)(r * w.K + k)];
-    }
+    scatter_tile(w, ct, r0, n, in_adj);
   }
 }
 
