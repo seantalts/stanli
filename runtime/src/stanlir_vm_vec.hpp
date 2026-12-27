@@ -558,8 +558,17 @@ inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
       break;
     case UnaryOp::Phi:
       if (use_block) {
-        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_phi);
-        break;
+        bool ok = true;
+        for (uint32_t n = 0; n < len; ++n) {
+          if (!(xv[n] == xv[n])) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          run_block_unary_chunked(xv, yv, len, stanli::block_math::block_phi);
+          break;
+        }
       }
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = unary_value_of<UnaryOp::Phi>(0, xv[n]);

@@ -2242,7 +2242,18 @@ void check_lockstep_block_math_dispatch() {
   check_u("vm_vunary Phi bits", UnaryOp::Phi, block_phi);
   check_u("vm_vunary InvPhi bits", UnaryOp::InvPhi, block_inv_phi);
 
-  // Domain fallbacks on checked Log1p, Log1m, and InvPhi.
+  // Domain fallbacks on checked Log1p, Log1m, Phi, and InvPhi.
+  for (uint32_t len : {16u, 17u, (uint32_t)kN}) {
+    std::vector<double> bad_x(len, 0.5);
+    bad_x[len - 1] = std::numeric_limits<double>::quiet_NaN();
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), len, UnaryOp::Phi, 0);
+    } catch (const std::domain_error& e) {
+      threw = std::string(e.what()).find("Phi: x is nan") != std::string::npos;
+    }
+    expect_true("vm_vunary Phi NaN throws", threw);
+  }
   {
     std::vector<double> bad_x(kN, 0.5);
     bad_x[kN - 1] = -1.5;
