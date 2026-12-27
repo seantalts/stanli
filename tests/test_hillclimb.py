@@ -849,5 +849,134 @@ class ResidualAblationTests(unittest.TestCase):
     self.assertEqual(r5["bucket"], residual_ablation.BUCKET_DOMAIN_SPEC)
 
 
+class AbBenchCorpusPinCoresTests(unittest.TestCase):
+  def _load_ab(self):
+    harnesses = REPO / "harnesses"
+    if str(harnesses) not in sys.path:
+      sys.path.insert(0, str(harnesses))
+    import ab_bench_corpus  # noqa: PLC0415
+
+    return ab_bench_corpus
+
+  def test_parse_pin_cores_valid_and_invalid(self) -> None:
+    ab = self._load_ab()
+    self.assertEqual(ab.parse_pin_cores("0,2,4,6"), [0, 2, 4, 6])
+    self.assertEqual(ab.parse_pin_cores(" 3 , 1 "), [3, 1])
+    for bad in ("", " ", "-1", "0,0", "0,,2", "abc"):
+      with self.assertRaises(ValueError):
+        ab.parse_pin_cores(bad)
+
+  def test_pin_command_and_external_load(self) -> None:
+    ab = self._load_ab()
+    self.assertEqual(
+        ab.pin_command(["bench_grad", "a"], 4, "/usr/bin/taskset"),
+        ["/usr/bin/taskset", "-c", "4", "bench_grad", "a"],
+    )
+    self.assertEqual(
+        ab.pin_command(["bench_grad", "a"], 4, None),
+        ["bench_grad", "a"],
+    )
+    self.assertEqual(
+        ab.pin_command(["bench_grad", "a"], None, "/usr/bin/taskset"),
+        ["bench_grad", "a"],
+    )
+    self.assertEqual(ab.external_load(5.2, 4), 1.2000000000000002)
+    self.assertEqual(ab.external_load(2.0, 6), 0.0)
+
+  def test_wait_for_quiet_subtracts_active_workers(self) -> None:
+    ab = self._load_ab()
+    log: list = []
+    # Raw load 5.0 with 4 active workers -> external 1.0 <= 2.5 (no pause).
+    with mock.patch("ab_bench_corpus.os.getloadavg", return_value=(5.0, 5.0, 5.0)), mock.patch(
+        "ab_bench_corpus.time.sleep"
+    ) as sleep_mock:
+      ab.wait_for_quiet(2.5, log, minutes=1, active_workers_fn=lambda: 4)
+    self.assertEqual(log, [])
+    sleep_mock.assert_not_called()
+
+    # Raw load 8.0 with 4 active workers -> external 4.0 > 2.5 (pauses once).
+    loads = iter([(8.0, 8.0, 8.0), (5.0, 5.0, 5.0)])
+    with mock.patch("ab_bench_corpus.os.getloadavg", side_effect=lambda: next(loads)), mock.patch(
+        "ab_bench_corpus.time.sleep"
+    ) as sleep_mock:
+      ab.wait_for_quiet(2.5, log, minutes=1, active_workers_fn=lambda: 4)
+    self.assertEqual(len(log), 1)
+    self.assertEqual(log[0]["active_workers"], 4)
+    sleep_mock.assert_called_once()
+
+  def test_same_core_pairing_and_resumable_append(self) -> None:
+    ab = self._load_ab()
+    import threading  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      src = root / "m.stan"
+      src.write_text("model {}\n", encoding="utf-8")
+      data_src = root / "d.json"
+      data_src.write_text("{}\n", encoding="utf-8")
+      results = root / "results.jsonl"
+      work = root / "work"
+      work.mkdir()
+      recorded_cmds: list[list[str]] = []
+
+      class FakeRunner:
+        def require(self, phase, argv, timeout):
+          recorded_cmds.append(list(map(str, argv)))
+          return phase
+
+        def text(self, event):
+          return json.dumps({
+              "points": [{"elapsed_ns": 1000.0, "iterations": 10, "values": [1.0]}]
+          })
+
+      fake_case = mock.Mock(source=src)
+      with mock.patch("ab_bench_corpus.materialize_data", return_value=data_src), mock.patch(
+          "ab_bench_corpus.parse_timing",
+          return_value={"points": [{"elapsed_ns": 1000.0, "iterations": 10, "values": [1.0]}]},
+      ), mock.patch("ab_bench_corpus.os.getloadavg", return_value=(0.5, 0.5, 0.5)):
+        rec = ab.run_model_record(
+            index=0,
+            total=1,
+            name="m1",
+            case=fake_case,
+            names=["base", "new"],
+            binaries={"base": root / "base", "new": root / "new"},
+            arm_env={"base": [], "new": []},
+            rounds=3,
+            warmup_ms=10,
+            measure_ms=10,
+            timeout=10,
+            load_limit=3.0,
+            runner=FakeRunner(),
+            work=work,
+            results=results,
+            pauses=[],
+            core=6,
+            taskset_path="/usr/bin/taskset",
+            results_lock=threading.Lock(),
+        )
+      self.assertEqual(rec["status"], "ok")
+      self.assertEqual(rec["core"], 6)
+      # 1 MIR compile + 3 rounds * 2 arms = 7 commands, all pinned to core 6.
+      self.assertEqual(len(recorded_cmds), 7)
+      for cmd in recorded_cmds:
+        self.assertEqual(cmd[:3], ["/usr/bin/taskset", "-c", "6"])
+      self.assertEqual(rec["orders"], [["base", "new"], ["new", "base"], ["base", "new"]])
+      self.assertEqual(ab.load_done_models(results), {"m1"})
+
+      # Concurrent lock-safe appends keep every JSONL row intact.
+      lock = threading.Lock()
+      def add_many(prefix: str) -> None:
+        for i in range(25):
+          ab.append_result(results, {"model": f"{prefix}_{i}", "status": "ok"}, lock=lock)
+
+      ts = [threading.Thread(target=add_many, args=(f"t{k}",)) for k in range(4)]
+      for t in ts:
+        t.start()
+      for t in ts:
+        t.join()
+      self.assertEqual(len(ab.load_done_models(results)), 101)
+
+
 if __name__ == "__main__":
   unittest.main()
