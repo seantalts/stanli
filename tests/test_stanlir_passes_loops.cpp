@@ -5614,6 +5614,66 @@ void test_collapse_sym_cov_exp_loops() {
     for (size_t g = 0; g < o0.grad.size(); ++g)
       expect_match("sym_cov_udf_da grad", o1.grad[g], o0.grad[g], 1e-12);
   }
+
+  // Mixed-sign cancellation of cached da_num must fall back to exact std::exp.
+  const Prog cancel_base = build([](Builder& b) {
+    const ValueId x = b.param(Type::vec(kN * kN), true, false);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId rho = b.param(Type::scalar());
+    const ValueId diag = b.constant(0.01);
+    const std::vector<double> zeros(kN * kN, 0.0);
+    const ValueId k0 = b.constant_vec(zeros);
+    const ValueId k_loop = b.for_loop(
+        i32(b, 1), i32(b, kN - 1), {k0},
+        [&](ValueId iv, const std::vector<ValueId>& oc) {
+          const ValueId i0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+          const ValueId i0n = b.binary(BinaryOp::IMul, i0, i32(b, kN));
+          const ValueId didx = b.binary(BinaryOp::IAdd, i0, i0n);
+          const ValueId kd = b.insert(oc[0], {didx}, diag);
+          const ValueId jlo = b.binary(BinaryOp::IAdd, iv, i32(b, 1));
+          const ValueId kin = b.for_loop(
+              jlo, i32(b, kN), {kd},
+              [&](ValueId jv, const std::vector<ValueId>& ic) {
+                const ValueId neg_rho = b.unary(UnaryOp::Neg, rho);
+                const ValueId j0 = b.binary(BinaryOp::ISub, jv, i32(b, 1));
+                const ValueId j0n = b.binary(BinaryOp::IMul, j0, i32(b, kN));
+                const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j0n);
+                const ValueId idx2 = b.binary(BinaryOp::IAdd, j0, i0n);
+                const ValueId d = b.extract(x, {idx1});
+                const ValueId v =
+                    mul(b, a, b.unary(UnaryOp::Exp, mul(b, neg_rho, d)));
+                const ValueId k1 = b.insert(ic[0], {idx1}, v);
+                return std::vector<ValueId>{b.insert(k1, {idx2}, v)};
+              })[0];
+          return std::vector<ValueId>{kin};
+        })[0];
+    const ValueId kf = b.insert(k_loop, {i32(b, kN * kN - 1)}, diag);
+    const ValueId t0 = mul(b, b.constant(1e16), b.extract(kf, {i32(b, kN)}));
+    const ValueId t1 =
+        mul(b, b.constant(-1e16), b.extract(kf, {i32(b, 2 * kN)}));
+    b.target_add(add(b, t0, t1));
+  });
+  Prog cancel_opt = cancel_base;
+  pass_detail::collapse_idempotent_loops(cancel_opt.m, cancel_opt.fn, nullptr);
+  assert_function_valid(cancel_opt.m, FuncId{cancel_opt.fn}, IrStage::High,
+                        "sym_cov_cancel_da");
+  expect_count("sym_cov_cancel_da collapses For",
+               count_for(cancel_opt.m, cancel_opt.fn), 0);
+  std::vector<double> cancel_pt(kN * kN, 1.0);
+  cancel_pt[kN] = 1.0000000000000002;
+  cancel_pt[2 * kN] = 1.0000000000000004;
+  cancel_pt.push_back(1.5);  // a
+  cancel_pt.push_back(1.0);  // rho
+  for (bool native : {false, true}) {
+    auto c0 = compile(cancel_base, native);
+    auto c1 = compile(cancel_opt, native);
+    const Outcome o0 = evaluate(*c0, cancel_pt);
+    const Outcome o1 = evaluate(*c1, cancel_pt);
+    expect_true("sym_cov_cancel_da ok", !o0.threw && !o1.threw);
+    expect_match("sym_cov_cancel_da lp", o1.lp, o0.lp, 1e-12);
+    expect_match("sym_cov_cancel_da da", o1.grad[kN * kN], o0.grad[kN * kN],
+                 1e-12);
+  }
 }
 
 }  // namespace

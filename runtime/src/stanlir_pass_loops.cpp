@@ -5337,7 +5337,7 @@ void sym_cov_exp_bwd(KernelCtx& ctx) {
       std::isfinite(a) && std::fabs(a) >= 1e-100 && std::fabs(a) <= 1e100;
   const double inv_a = fast_a ? (1.0 / a) : 0.0;
   const double dmin = std::numeric_limits<double>::min();
-  double da_num = 0.0, da_fb = 0.0, dr = 0.0, dd = 0.0;
+  double da_num = 0.0, da_abs = 0.0, da_fb = 0.0, dr = 0.0, dd = 0.0;
   for (int64_t j = 0; j < n; ++j) {
     const double* xcol = x + j * n;
     const double* kcol = k + j * n;
@@ -5354,7 +5354,10 @@ void sym_cov_exp_bwd(KernelCtx& ctx) {
           std::isfinite(g) && std::isfinite(d)) {
         const double dt = g * v;
         if (std::isfinite(dt) && (g == 0.0 || std::fabs(dt) >= dmin)) {
-          if (da_p) da_num += dt;
+          if (da_p) {
+            da_num += dt;
+            da_abs += std::fabs(dt);
+          }
           if (dr_p) dr += -(dt * d);
           if (dxcol) dxcol[i] += (dt * neg_rho) * (is_sq ? (2.0 * xi) : 1.0);
           continue;
@@ -5368,8 +5371,9 @@ void sym_cov_exp_bwd(KernelCtx& ctx) {
     }
   }
   if (da_p) {
-    if (fast_a && (!std::isfinite(da_num) ||
-                   (da_num != 0.0 && std::fabs(da_num) < dmin))) {
+    if (fast_a && (!std::isfinite(da_num) || !std::isfinite(da_abs) ||
+                   (da_num != 0.0 && std::fabs(da_num) < dmin) ||
+                   (da_abs > 0.0 && std::fabs(da_num) < 1e-6 * da_abs))) {
       double exact_da = 0.0;
       for (int64_t j = 0; j < n; ++j) {
         const double* xcol = x + j * n;
