@@ -497,8 +497,20 @@ STANLI_BLOCK_ALWAYS_INLINE double Phi_unchecked_scalar(double x) noexcept {
   return 0.5 * erfc_scalar(-kPhiInvSqrtTwo * x);
 }
 
-// Wichura AS241 inverse standard normal CDF for p in [0, 1].
-STANLI_BLOCK_ALWAYS_INLINE double inv_Phi_unchecked_scalar(double p) noexcept {
+// Wichura AS241 inverse standard normal CDF for p in [0, 1]. Uses Estrin's
+// scheme to cut serial dependency latency roughly in half vs Horner.
+inline double inv_Phi_unchecked_scalar(double p) noexcept {
+  auto estrin_rat = [](const double n[8], const double d[7], double r) {
+    const double r2 = r * r;
+    const double r4 = r2 * r2;
+    const double num = std::fma(
+        std::fma(std::fma(n[7], r, n[6]), r2, std::fma(n[5], r, n[4])), r4,
+        std::fma(std::fma(n[3], r, n[2]), r2, std::fma(n[1], r, n[0])));
+    const double den = std::fma(
+        std::fma(std::fma(d[6], r, d[5]), r2, std::fma(d[4], r, d[3])), r4,
+        std::fma(std::fma(d[2], r, d[1]), r2, std::fma(d[0], r, 1.0)));
+    return num / den;
+  };
   double sign = 1.0;
   if (p >= kInvPhiMirrorMin) {
     p = (kInvPhiBigInt - kInvPhiBigInt * p) / kInvPhiBigInt;
@@ -509,87 +521,15 @@ STANLI_BLOCK_ALWAYS_INLINE double inv_Phi_unchecked_scalar(double p) noexcept {
   if (p == 1.0) return sign * std::numeric_limits<double>::infinity();
 
   const double q = p - 0.5;
-  double val;
   if (std::fabs(q) <= 0.425) {
     const double r = 0.180625 - q * q;
-    const double num =
-        q * (((((((kInvPhiA[7] * r + kInvPhiA[6]) * r + kInvPhiA[5]) * r +
-                 kInvPhiA[4]) *
-                    r +
-                kInvPhiA[3]) *
-                   r +
-               kInvPhiA[2]) *
-                  r +
-              kInvPhiA[1]) *
-                 r +
-             kInvPhiA[0]);
-    const double den =
-        (((((((kInvPhiB[6] * r + kInvPhiB[5]) * r + kInvPhiB[4]) * r +
-             kInvPhiB[3]) *
-                r +
-            kInvPhiB[2]) *
-               r +
-           kInvPhiB[1]) *
-              r +
-          kInvPhiB[0]) *
-             r +
-         1.0);
-    return sign * (num / den);
+    return sign * q * estrin_rat(kInvPhiA, kInvPhiB, r);
   }
   double r = q < 0.0 ? p : 1.0 - p;
   if (r <= 0.0) return 0.0;
   r = std::sqrt(-log_scalar(r));
-  if (r <= 5.0) {
-    r += -1.6;
-    const double num =
-        (((((((kInvPhiC[7] * r + kInvPhiC[6]) * r + kInvPhiC[5]) * r +
-             kInvPhiC[4]) *
-                r +
-            kInvPhiC[3]) *
-               r +
-           kInvPhiC[2]) *
-              r +
-          kInvPhiC[1]) *
-             r +
-         kInvPhiC[0]);
-    const double den =
-        (((((((kInvPhiD[6] * r + kInvPhiD[5]) * r + kInvPhiD[4]) * r +
-             kInvPhiD[3]) *
-                r +
-            kInvPhiD[2]) *
-               r +
-           kInvPhiD[1]) *
-              r +
-          kInvPhiD[0]) *
-             r +
-         1.0);
-    val = num / den;
-  } else {
-    r -= 5.0;
-    const double num =
-        (((((((kInvPhiE[7] * r + kInvPhiE[6]) * r + kInvPhiE[5]) * r +
-             kInvPhiE[4]) *
-                r +
-            kInvPhiE[3]) *
-               r +
-           kInvPhiE[2]) *
-              r +
-          kInvPhiE[1]) *
-             r +
-         kInvPhiE[0]);
-    const double den =
-        (((((((kInvPhiF[6] * r + kInvPhiF[5]) * r + kInvPhiF[4]) * r +
-             kInvPhiF[3]) *
-                r +
-            kInvPhiF[2]) *
-               r +
-           kInvPhiF[1]) *
-              r +
-          kInvPhiF[0]) *
-             r +
-         1.0);
-    val = num / den;
-  }
+  const double val = r <= 5.0 ? estrin_rat(kInvPhiC, kInvPhiD, r - 1.6)
+                              : estrin_rat(kInvPhiE, kInvPhiF, r - 5.0);
   return q < 0.0 ? -sign * val : sign * val;
 }
 

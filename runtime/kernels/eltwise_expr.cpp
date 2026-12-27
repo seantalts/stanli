@@ -18,6 +18,9 @@
 
 #include <algorithm>
 #include <cmath>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#endif
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -1155,10 +1158,29 @@ STANLI_ALIGN_FUNCTION_64 double dot_value(const double* __restrict a,
       return call_jit(fp, a, b, n);
     }
   }
+#if defined(__aarch64__) || defined(_M_ARM64)
+  (void)variant;
+  if (n <= 0) return 0.0;
+  int64_t i = 0;
+  float64x2_t s0 = vdupq_n_f64(-0.0);
+  float64x2_t s1 = vdupq_n_f64(-0.0);
+  for (; i + 4 <= n; i += 4) {
+    s0 = vaddq_f64(s0, vmulq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+    s1 = vaddq_f64(s1, vmulq_f64(vld1q_f64(a + i + 2), vld1q_f64(b + i + 2)));
+  }
+  for (; i + 2 <= n; i += 2) {
+    s0 = vaddq_f64(s0, vmulq_f64(vld1q_f64(a + i), vld1q_f64(b + i)));
+  }
+  s0 = vaddq_f64(s0, s1);
+  double acc = vgetq_lane_f64(s0, 0) + vgetq_lane_f64(s0, 1);
+  if (i < n) acc += a[i] * b[i];
+  return acc;
+#else
   if (variant == kDotEigen)
     return Eigen::Map<const Eigen::VectorXd>(a, n).dot(
         Eigen::Map<const Eigen::VectorXd>(b, n));
   return (CMapA(a, n) * CMapA(b, n)).sum();
+#endif
 }
 
 }  // namespace ir
