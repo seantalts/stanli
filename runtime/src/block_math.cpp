@@ -1441,7 +1441,12 @@ STANLI_BLOCK_NOINLINE void block_log_mix(const double* th, const double* l1,
           if (std::isnan(ti) || std::isnan(a) || std::isnan(b) || ti < 0.0 ||
               ti > 1.0)
             out[off + i] = std::numeric_limits<double>::quiet_NaN();
-          else
+          else if (ok && arg > 0.99 && arg <= 1.0) {
+            const double qi = ag ? (1.0 - ti) : ti;
+            const double em1 =
+                d > -0.01 ? expm1_scalar(d) : (exp_normal(d) - 1.0);
+            out[off + i] = mx + log1p_scalar(qi * em1);
+          } else
             out[off + i] = stan::math::log_mix(ti, a, b);
         }
       }

@@ -2059,6 +2059,70 @@ void check_tier1_all_remaining_and_part1() {
   }
 }
 
+void check_log_mix_high_arg_and_logit() {
+  const double kInf = std::numeric_limits<double>::infinity();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double thetas[] = {0.0, 1e-4, 0.0067, 0.5, 0.9933, 1.0 - 1e-4, 1.0};
+  const double as[] = {-50.0, -3.5, 0.0, 2.0};
+  const double diffs[] = {-750.0, -10.0, -1.0, -0.02, -0.005, -1e-12, 0.0};
+  std::vector<double> th, l1, l2;
+  for (double t : thetas) {
+    for (double a : as) {
+      for (double d : diffs) {
+        th.push_back(t);
+        l1.push_back(a);
+        l2.push_back(a + d);
+        th.push_back(t);
+        l1.push_back(a + d);
+        l2.push_back(a);
+      }
+    }
+  }
+  std::vector<double> out(th.size());
+  block_log_mix(th.data(), l1.data(), l2.data(), out.data(), (int)th.size());
+  int bad = 0;
+  for (size_t i = 0; i < th.size(); ++i) {
+    const double want = stan::math::log_mix(th[i], l1[i], l2[i]);
+    const double scale = std::max(1.0, std::fabs(want));
+    if (!(std::fabs(out[i] - want) <= 1e-14 * scale)) ++bad;
+  }
+  expect_eq("block_log_mix high-arg and edge parity", (double)bad, 0.0);
+
+  const double bad_th[] = {-0.1, 1.1, kNaN, 0.5, 0.5, 0.5};
+  const double bad_a[] = {-1.0, -1.0, -1.0, kNaN, kInf, -kInf};
+  const double bad_b[] = {-2.0, -2.0, -2.0, -2.0, -2.0, -kInf};
+  double bad_out[6];
+  block_log_mix(bad_th, bad_a, bad_b, bad_out, 6);
+  expect_true("block_log_mix th<0 NaN", std::isnan(bad_out[0]));
+  expect_true("block_log_mix th>1 NaN", std::isnan(bad_out[1]));
+  expect_true("block_log_mix th=NaN NaN", std::isnan(bad_out[2]));
+  expect_true("block_log_mix a=NaN NaN", std::isnan(bad_out[3]));
+  expect_true("block_log_mix a=+Inf +Inf", bad_out[4] == kInf);
+  expect_true("block_log_mix a=b=-Inf -Inf", bad_out[5] == -kInf);
+
+  const double lspec[] = {0.0, 1.0, -0.1, 1.1, kNaN, 1e-6, 0.5, 1.0 - 1e-6};
+  for (int len : {1, 7, 16, 64, 130}) {
+    std::vector<double> in(static_cast<size_t>(len));
+    std::vector<double> lo(static_cast<size_t>(len));
+    for (int i = 0; i < len; ++i) {
+      in[i] =
+          i < 8 ? lspec[i] : (1e-6 + (1.0 - 2e-6) * (double)i / (double)len);
+    }
+    block_logit(in.data(), lo.data(), len);
+    int lbad = 0;
+    for (int i = 0; i < len; ++i) {
+      const double want = std::log(in[i] / (1.0 - in[i]));
+      if (both_nan(lo[i], want)) continue;
+      if (!std::isfinite(want)) {
+        lbad += !same_bits(lo[i], want);
+      } else if (!(ulps(lo[i], want) <= 2)) {
+        ++lbad;
+      }
+    }
+    expect_eq("block_logit parity", (double)lbad, 0.0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2072,5 +2136,6 @@ int main() {
   check_block_trig_and_erf();
   check_tier1_special_and_log_callouts();
   check_tier1_all_remaining_and_part1();
+  check_log_mix_high_arg_and_logit();
   return finish("test_block_math_ulp");
 }

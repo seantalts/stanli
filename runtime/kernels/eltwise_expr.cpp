@@ -3,6 +3,7 @@
 // accumulation shapes (see constrain.cpp for why: packet math vs libm).
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/dense_blas.hpp>
@@ -881,9 +882,20 @@ void log1mv_bwd(KernelCtx& ctx) {
 
 // logit(x) = log(x/(1-x)); rev scalar: adj / (x*(1-x)) per element.
 void logitv_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i) {
-    const double u = ctx.in[0].data[i];
-    ctx.out.data[i] = std::log(u / (1.0 - u));
+  const int64_t n = ctx.out.len;
+  const double* in = ctx.in[0].data;
+  double* out = ctx.out.data;
+  if (n >= 16) {
+    constexpr int64_t kMaxChunk = 1 << 20;
+    for (int64_t off = 0; off < n; off += kMaxChunk) {
+      const int m = static_cast<int>(std::min(kMaxChunk, n - off));
+      stanli::block_math::block_logit(in + off, out + off, m);
+    }
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    const double u = in[i];
+    out[i] = std::log(u / (1.0 - u));
   }
 }
 void logitv_bwd(KernelCtx& ctx) {
