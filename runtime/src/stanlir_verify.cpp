@@ -2678,9 +2678,9 @@ struct Verifier {
         if (!step_reg(ra_id, ra, ra_delta, false, &to_rb) ||
             !step_reg(rb_id, rb, rb_delta, false, &to_ra))
           return false;
-        if (!merge_or_delta(rb_delta, to_rb) &&
-            !merge_or_delta(ra_delta, to_ra))
-          break;
+        const bool ch_rb = merge_or_delta(rb_delta, to_rb);
+        const bool ch_ra = merge_or_delta(ra_delta, to_ra);
+        if (!ch_rb && !ch_ra) break;
       }
       if (check && (!step_reg(ra_id, ra, ra_delta, true, nullptr) ||
                     !step_reg(rb_id, rb, rb_delta, true, nullptr)))
