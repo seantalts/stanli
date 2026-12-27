@@ -2,10 +2,10 @@
 #ifndef STANLI_STANLIR_BUILDER_HPP
 #define STANLI_STANLIR_BUILDER_HPP
 
+#include <stanli/function_ref.hpp>
 #include <stanli/stanlir_module.hpp>
 
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <string>
 #include <unordered_map>
@@ -91,25 +91,23 @@ class Builder {
   // indexing", and the message is Stan's; sub holds its message index plus one.
   ValueId check_index(ValueId i, int64_t extent, const std::string& label = {});
 
-  using ForBody = std::function<std::vector<ValueId>(
+  using ForBody = FunctionRef<std::vector<ValueId>(
       ValueId i, const std::vector<ValueId>& carried)>;
   // for (i in lo:hi), Stan's inclusive bounds; returns the final carried.
   std::vector<ValueId> for_loop(ValueId lo, ValueId hi,
-                                const std::vector<ValueId>& init,
-                                const ForBody& body);
+                                const std::vector<ValueId>& init, ForBody body);
   // before(carried) returns {condition, forwarded}; after(forwarded)
   // returns the next carried. Returns the forwarded values of the last
   // `before`, whose condition was false.
-  using WhileBefore = std::function<std::pair<ValueId, std::vector<ValueId>>(
+  using WhileBefore = FunctionRef<std::pair<ValueId, std::vector<ValueId>>(
       const std::vector<ValueId>& carried)>;
-  using WhileAfter = std::function<std::vector<ValueId>(
-      const std::vector<ValueId>& forwarded)>;
+  using WhileAfter =
+      FunctionRef<std::vector<ValueId>(const std::vector<ValueId>& forwarded)>;
   std::vector<ValueId> while_loop(const std::vector<ValueId>& init,
-                                  const WhileBefore& before,
-                                  const WhileAfter& after);
-  using Branch = std::function<std::vector<ValueId>()>;
-  std::vector<ValueId> if_else(ValueId c, const Branch& then_branch,
-                               const Branch& else_branch);
+                                  WhileBefore before, WhileAfter after);
+  using Branch = FunctionRef<std::vector<ValueId>()>;
+  std::vector<ValueId> if_else(ValueId c, Branch then_branch,
+                               Branch else_branch);
 
   // Low level: appends an op to the current region.
   OpId emit(OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,

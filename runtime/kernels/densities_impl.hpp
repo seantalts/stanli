@@ -65,47 +65,14 @@ inline void accumulate_partials(double* adj, const double* out_adj,
 // scaled by its own adjoint; a broadcast (len-1) argument sums its column.
 // A short column is added descending, as the executor's reverse sweep over
 // the scalar ops that the fused op replaces adds it; a long one pairwise.
+// Single out-of-line implementation shared by density_bwd<NArgs> wrappers so
+// the 6 template instantiations do not duplicate the loop body while keeping
+// distinct &density_bwd<NArgs> function pointers for AD recognition.
+STANLI_NOINLINE void density_bwd_n(KernelCtx& ctx, int n_args);
+
 template <int NArgs>
 void density_bwd(KernelCtx& ctx) {
-  const DensityMode mode = density_mode(ctx);
-  const unsigned mask = mode.active;
-  if (mode.elementwise) {
-    const int64_t N = ctx.out.len;
-    const double* connected = ctx.scratch + static_cast<int64_t>(NArgs) * N;
-    for (int k = 0; k < NArgs; ++k) {
-      if (((mask >> k) & 1u) == 0 || ctx.in_adj[k].data == nullptr) continue;
-      const double* col = ctx.scratch + static_cast<int64_t>(k) * N;
-      if (ctx.in_adj[k].len == 1 && N > 1) {
-        double acc = 0;
-        add_sum(acc, N, [&](int64_t j) {
-          const int64_t n = N - 1 - j;
-          return connected[n] != 0.0 ? ctx.out_adj_vec.data[n] * col[n] : 0.0;
-        });
-        ctx.in_adj[k].data[0] += acc;
-      } else {
-        accumulate_partials(ctx.in_adj[k].data, ctx.out_adj_vec.data, col,
-                            connected, N);
-      }
-    }
-    return;
-  }
-  int64_t n_partials = 0;
-  for (int k = 0; k < NArgs; ++k) n_partials += ctx.in[k].len;
-  if (ctx.scratch[n_partials] == 0.0) return;
-  int64_t off = 0;
-  for (int k = 0; k < NArgs; ++k) {
-    if (((mask >> k) & 1u) != 0 && ctx.in_adj[k].data != nullptr) {
-      if (ctx.in[k].len == 1) {
-        accumulate_partial(ctx.in_adj[k].data, ctx.out_adj, ctx.scratch[off]);
-      } else {
-        double* dst = ctx.in_adj[k].data;
-        const double* src = ctx.scratch + off;
-        const double oa = ctx.out_adj;
-        for (int64_t i = 0; i < ctx.in[k].len; ++i) dst[i] += oa * src[i];
-      }
-    }
-    off += ctx.in[k].len;
-  }
+  density_bwd_n(ctx, NArgs);
 }
 
 // Elementwise ops need one partial per argument per element, even for

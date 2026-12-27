@@ -15,6 +15,8 @@
 #include <stanli/optable.hpp>
 #include <stanli/short_lse.hpp>
 
+#include "../runtime/src/stanlir_vm_vec.hpp"
+
 #include <stan/math/prim/fun/Phi.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/inv_Phi.hpp>
@@ -1160,6 +1162,17 @@ void check_block_libm_and_pow() {
   expect_true("block_pow(2, 10) == 1024", same_bits(pout[0], 1024.0));
   expect_true("block_pow(3, 3) == 27", same_bits(pout[1], 27.0));
   expect_true("block_pow(10, 3) == 1000", same_bits(pout[2], 1000.0));
+  expect_true("block_pow(1, 5) == 1", same_bits(pout[3], 1.0));
+  expect_true("block_pow(1, 1e300) == 1", same_bits(pout[4], 1.0));
+  expect_true("block_pow(1, NaN) == 1", same_bits(pout[5], 1.0));
+  {
+    const double one_a[6] = {1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
+    const double one_b[6] = {0.0, -0.0, kInf, -kInf, kNaN, -1e300};
+    double one_out[6] = {};
+    block_pow(one_a, one_b, one_out, 6);
+    for (int i = 0; i < 6; ++i)
+      expect_true("block_pow(1, any) == 1.0 bits", same_bits(one_out[i], 1.0));
+  }
 
   std::vector<double> wa(kSweepN), wb(kSweepN), wp(kSweepN);
   for (int i = 0; i < kSweepN; ++i) {
@@ -1770,6 +1783,35 @@ void check_tier1_special_and_log_callouts() {
       ++ml_bad;
   }
   expect_eq("block_multiply_log matches stan::math", (double)ml_bad, 0.0);
+  // Explicit signed-zero parity check across zero-count fast path and fallback.
+  {
+    const double bs[] = {0.0,
+                         0.5,
+                         1.0,
+                         2.0,
+                         std::numeric_limits<double>::min(),
+                         std::numeric_limits<double>::max(),
+                         kInf,
+                         kNaN};
+    constexpr int kM = static_cast<int>(sizeof(bs) / sizeof(bs[0]));
+    double az[2 * kM], bz[2 * kM], oz[2 * kM];
+    for (int i = 0; i < kM; ++i) {
+      az[i] = 0.0;
+      bz[i] = bs[i];
+      az[kM + i] = -0.0;
+      bz[kM + i] = bs[i];
+    }
+    block_multiply_log(az, bz, oz, 2 * kM);
+    int sz_bad = 0;
+    for (int i = 0; i < 2 * kM; ++i) {
+      const double w =
+          (bz[i] >= 0.0 && bz[i] < kInf)
+              ? (bz[i] == 0.0 ? 0.0 : (bz[i] < 1.0 ? -az[i] : az[i]))
+              : stan::math::multiply_log(az[i], bz[i]);
+      if (!both_nan(oz[i], w) && !same_bits(oz[i], w)) ++sz_bad;
+    }
+    expect_eq("block_multiply_log signed zero parity", (double)sz_bad, 0.0);
+  }
 
   block_log_mix(th.data(), a.data(), b.data(), out.data(), n);
   int lm_bad = 0;
@@ -2059,6 +2101,352 @@ void check_tier1_all_remaining_and_part1() {
   }
 }
 
+void check_log_mix_high_arg_and_logit() {
+  const double kInf = std::numeric_limits<double>::infinity();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  const double thetas[] = {0.0, 1e-4, 0.0067, 0.5, 0.9933, 1.0 - 1e-4, 1.0};
+  const double as[] = {-50.0, -3.5, 0.0, 2.0};
+  const double diffs[] = {-750.0, -10.0, -1.0, -0.02, -0.005, -1e-12, 0.0};
+  std::vector<double> th, l1, l2;
+  for (double t : thetas) {
+    for (double a : as) {
+      for (double d : diffs) {
+        th.push_back(t);
+        l1.push_back(a);
+        l2.push_back(a + d);
+        th.push_back(t);
+        l1.push_back(a + d);
+        l2.push_back(a);
+      }
+    }
+  }
+  std::vector<double> out(th.size());
+  block_log_mix(th.data(), l1.data(), l2.data(), out.data(), (int)th.size());
+  int bad = 0;
+  for (size_t i = 0; i < th.size(); ++i) {
+    const double want = stan::math::log_mix(th[i], l1[i], l2[i]);
+    const double scale = std::max(1.0, std::fabs(want));
+    if (!(std::fabs(out[i] - want) <= 1e-14 * scale)) ++bad;
+  }
+  expect_eq("block_log_mix high-arg and edge parity", (double)bad, 0.0);
+
+  // Direct log_mix_val_loop regression tests:
+  // 1) Subnormal theta with large negative b must stay in log space (oracle).
+  {
+    const double den = std::numeric_limits<double>::denorm_min();
+    for (double b : {-740.0, -746.0}) {
+      double got = 0.0;
+      const double a = 0.0;
+      stanli::ir::vmvec::log_mix_val_loop(&got, &den, &a, &b, 1, 1, 1, 1);
+      const double want = stan::math::log_mix(den, a, b);
+      expect_true("log_mix_val_loop subnormal theta parity",
+                  std::fabs(got - want) <= 1e-12 * std::fabs(want));
+    }
+  }
+  // 2) In-place aliasing (y == a) with invalid theta must preserve the
+  //    original operand when falling back to stan::math::log_mix.
+  {
+    std::vector<double> ta(16, 0.3), lb(16, -1.0), lc(16, -2.0);
+    ta[5] = -0.1;
+    bool threw_with_orig = false;
+    try {
+      stanli::ir::vmvec::log_mix_val_loop(ta.data(), ta.data(), lb.data(),
+                                          lc.data(), 16, 1, 1, 1);
+    } catch (const std::domain_error& e) {
+      threw_with_orig = std::string(e.what()).find("-0.1") != std::string::npos;
+    }
+    expect_true("log_mix_val_loop in-place y==a preserves fallback operand",
+                threw_with_orig);
+  }
+  // 3) Broadcast theta (sa==0) out of bounds throws with original value.
+  {
+    const double bad_t = 1.1;
+    std::vector<double> lb(16, -1.0), lc(16, -2.0), out_v(16, 0.0);
+    bool threw_with_orig = false;
+    try {
+      stanli::ir::vmvec::log_mix_val_loop(out_v.data(), &bad_t, lb.data(),
+                                          lc.data(), 16, 0, 1, 1);
+    } catch (const std::domain_error& e) {
+      threw_with_orig = std::string(e.what()).find("1.1") != std::string::npos;
+    }
+    expect_true("log_mix_val_loop broadcast out-of-bounds throws",
+                threw_with_orig);
+  }
+
+  const double bad_th[] = {-0.1, 1.1, kNaN, 0.5, 0.5, 0.5};
+  const double bad_a[] = {-1.0, -1.0, -1.0, kNaN, kInf, -kInf};
+  const double bad_b[] = {-2.0, -2.0, -2.0, -2.0, -2.0, -kInf};
+  double bad_out[6];
+  block_log_mix(bad_th, bad_a, bad_b, bad_out, 6);
+  expect_true("block_log_mix th<0 NaN", std::isnan(bad_out[0]));
+  expect_true("block_log_mix th>1 NaN", std::isnan(bad_out[1]));
+  expect_true("block_log_mix th=NaN NaN", std::isnan(bad_out[2]));
+  expect_true("block_log_mix a=NaN NaN", std::isnan(bad_out[3]));
+  expect_true("block_log_mix a=+Inf +Inf", bad_out[4] == kInf);
+  expect_true("block_log_mix a=b=-Inf -Inf", bad_out[5] == -kInf);
+
+  const double lspec[] = {0.0, 1.0, -0.1, 1.1, kNaN, 1e-6, 0.5, 1.0 - 1e-6};
+  for (int len : {1, 7, 16, 64, 130}) {
+    std::vector<double> in(static_cast<size_t>(len));
+    std::vector<double> lo(static_cast<size_t>(len));
+    for (int i = 0; i < len; ++i) {
+      in[i] =
+          i < 8 ? lspec[i] : (1e-6 + (1.0 - 2e-6) * (double)i / (double)len);
+    }
+    block_logit(in.data(), lo.data(), len);
+    int lbad = 0;
+    for (int i = 0; i < len; ++i) {
+      const double want = std::log(in[i] / (1.0 - in[i]));
+      if (both_nan(lo[i], want)) continue;
+      if (!std::isfinite(want)) {
+        lbad += !same_bits(lo[i], want);
+      } else if (!(ulps(lo[i], want) <= 2)) {
+        ++lbad;
+      }
+    }
+    expect_eq("block_logit parity", (double)lbad, 0.0);
+  }
+}
+
+void check_lockstep_block_math_dispatch() {
+  using stanli::ir::BinaryOp;
+  using stanli::ir::UnaryOp;
+  namespace vmvec = stanli::ir::vmvec;
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+
+  expect_true("unary InvLogit n=3 off",
+              !vmvec::unary_uses_block_math(UnaryOp::InvLogit, 3, true));
+  expect_true("unary InvLogit n=4 on",
+              vmvec::unary_uses_block_math(UnaryOp::InvLogit, 4, true));
+  expect_true("unary InvLogit alias off",
+              !vmvec::unary_uses_block_math(UnaryOp::InvLogit, 32, false));
+  expect_true("unary Log1pExp n=4 on",
+              vmvec::unary_uses_block_math(UnaryOp::Log1pExp, 4, true));
+  for (UnaryOp u : {UnaryOp::Logit, UnaryOp::Log1p, UnaryOp::Log1m,
+                    UnaryOp::Expm1, UnaryOp::Sin, UnaryOp::Cos, UnaryOp::Tan,
+                    UnaryOp::Atan, UnaryOp::Asin, UnaryOp::Acos, UnaryOp::Sinh,
+                    UnaryOp::Cosh, UnaryOp::Tanh, UnaryOp::Erf, UnaryOp::Erfc,
+                    UnaryOp::Digamma, UnaryOp::Phi, UnaryOp::InvPhi}) {
+    expect_true("unary n=16 off", !vmvec::unary_uses_block_math(u, 16, true));
+    expect_true("unary n=17 on", vmvec::unary_uses_block_math(u, 17, true));
+    expect_true("unary alias off", !vmvec::unary_uses_block_math(u, 32, false));
+    expect_true("unary overflow off",
+                !vmvec::unary_uses_block_math(u, kMaxInt + 1, true));
+  }
+  expect_true("unary Sqrt off",
+              !vmvec::unary_uses_block_math(UnaryOp::Sqrt, 64, true));
+  // Lgamma stays on lgamma_scalar so mixed integer/non-integer blocks keep
+  // exact integer-table bits.
+  expect_true("unary Lgamma off",
+              !vmvec::unary_uses_block_math(UnaryOp::Lgamma, 64, true));
+
+  for (BinaryOp b : {BinaryOp::Pow, BinaryOp::LogSumExp, BinaryOp::LogDiffExp,
+                     BinaryOp::MultiplyLog, BinaryOp::Atan2, BinaryOp::Hypot}) {
+    expect_true("binary n=16 off", !vmvec::binary_uses_block_math(b, 16, 3));
+    expect_true("binary n=17 on", vmvec::binary_uses_block_math(b, 17, 3));
+    expect_true("binary stride=1 off",
+                !vmvec::binary_uses_block_math(b, 32, 1));
+    expect_true("binary stride=2", vmvec::binary_uses_block_math(b, 32, 2) ==
+                                       (b == BinaryOp::Pow));
+    expect_true("binary near-INT_MAX off",
+                !vmvec::binary_uses_block_math(b, kMaxInt, 3));
+  }
+  expect_true("binary Lbeta off",
+              !vmvec::binary_uses_block_math(BinaryOp::Lbeta, 64, 3));
+
+  constexpr int kN = 33;
+  std::vector<double> x(kN), y(kN), ref(kN);
+  for (int i = 0; i < kN; ++i) x[i] = 0.05 + 0.9 * (double)i / (double)(kN - 1);
+  auto check_u = [&](const char* name, UnaryOp u,
+                     void (*fn)(const double*, double*, int) noexcept) {
+    vmvec::vm_vunary_disjoint(y.data(), x.data(), kN, u, 0);
+    fn(x.data(), ref.data(), kN);
+    int bad = 0;
+    for (int i = 0; i < kN; ++i) bad += !same_bits(y[i], ref[i]);
+    expect_eq(name, (double)bad, 0.0);
+  };
+  check_u("vm_vunary Logit bits", UnaryOp::Logit, block_logit);
+  check_u("vm_vunary Log1p bits", UnaryOp::Log1p, block_log1p_unchecked);
+  check_u("vm_vunary Log1m bits", UnaryOp::Log1m, block_log1m_unchecked);
+  check_u("vm_vunary Expm1 bits", UnaryOp::Expm1, block_expm1);
+  check_u("vm_vunary Sin bits", UnaryOp::Sin, block_sin);
+  check_u("vm_vunary Cos bits", UnaryOp::Cos, block_cos);
+  check_u("vm_vunary Tan bits", UnaryOp::Tan, block_tan);
+  check_u("vm_vunary Atan bits", UnaryOp::Atan, block_atan);
+  check_u("vm_vunary Asin bits", UnaryOp::Asin, block_asin);
+  check_u("vm_vunary Acos bits", UnaryOp::Acos, block_acos);
+  check_u("vm_vunary Sinh bits", UnaryOp::Sinh, block_sinh);
+  check_u("vm_vunary Cosh bits", UnaryOp::Cosh, block_cosh);
+  check_u("vm_vunary Tanh bits", UnaryOp::Tanh, block_tanh);
+  check_u("vm_vunary Erf bits", UnaryOp::Erf, block_erf);
+  check_u("vm_vunary Erfc bits", UnaryOp::Erfc, block_erfc);
+  check_u("vm_vunary Digamma bits", UnaryOp::Digamma, block_digamma);
+  check_u("vm_vunary Phi bits", UnaryOp::Phi, block_phi);
+  check_u("vm_vunary InvPhi bits", UnaryOp::InvPhi, block_inv_phi);
+
+  // Domain fallbacks on checked Log1p, Log1m, Phi, and InvPhi.
+  for (uint32_t len : {16u, 17u, (uint32_t)kN}) {
+    std::vector<double> bad_x(len, 0.5);
+    bad_x[len - 1] = std::numeric_limits<double>::quiet_NaN();
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), len, UnaryOp::Phi, 0);
+    } catch (const std::domain_error& e) {
+      threw = std::string(e.what()).find("Phi: x is nan") != std::string::npos;
+    }
+    expect_true("vm_vunary Phi NaN throws", threw);
+  }
+  {
+    std::vector<double> bad_x(kN, 0.5);
+    bad_x[kN - 1] = -1.5;
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), kN, UnaryOp::Log1p,
+                                stanli::ir::kLog1pChecked);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("vm_vunary Log1p checked < -1 throws", threw);
+  }
+  {
+    std::vector<double> bad_x(kN, 0.5);
+    bad_x[kN - 1] = 1.5;
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), kN, UnaryOp::Log1m, 0);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("vm_vunary Log1m > 1 throws", threw);
+  }
+  for (double bad_p : {-0.1, 1.1, std::numeric_limits<double>::quiet_NaN()}) {
+    std::vector<double> bad_x(kN, 0.5);
+    bad_x[kN - 1] = bad_p;
+    bool threw = false;
+    try {
+      vmvec::vm_vunary_disjoint(y.data(), bad_x.data(), kN, UnaryOp::InvPhi, 0);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("vm_vunary InvPhi out-of-domain throws", threw);
+  }
+
+  // Binary lockstep bitwise parity + partial overlap safety.
+  std::vector<double> a(kN + 2), b(kN + 2);
+  for (int i = 0; i < kN + 2; ++i) {
+    a[i] = 0.5 + 0.05 * (double)i;
+    b[i] = 0.25 + 0.03 * (double)i;
+  }
+  auto check_b = [&](const char* name, BinaryOp op,
+                     void (*fn)(const double*, const double*, double*,
+                                int) noexcept) {
+    vmvec::velem_bin_dispatch(y.data(), a.data(), b.data(), kN, op, 3, false);
+    fn(a.data(), b.data(), ref.data(), kN);
+    int bad = 0;
+    for (int i = 0; i < kN; ++i) bad += !same_bits(y[i], ref[i]);
+    expect_eq(name, (double)bad, 0.0);
+    std::vector<double> ov = a;
+    vmvec::velem_bin_dispatch(ov.data() + 1, ov.data(), b.data(), kN, op, 3,
+                              true);
+    int obad = 0;
+    for (int i = 0; i < kN; ++i) obad += !same_bits(ov[i + 1], ref[i]);
+    expect_eq(name, (double)obad, 0.0);
+  };
+  check_b("velem_bin Pow bits", BinaryOp::Pow, block_pow);
+  check_b("velem_bin LogSumExp bits", BinaryOp::LogSumExp, block_log_sum_exp);
+  check_b("velem_bin LogDiffExp bits", BinaryOp::LogDiffExp,
+          block_log_diff_exp);
+  check_b("velem_bin MultiplyLog bits", BinaryOp::MultiplyLog,
+          block_multiply_log);
+  check_b("velem_bin Atan2 bits", BinaryOp::Atan2, block_atan2);
+  check_b("velem_bin Hypot bits", BinaryOp::Hypot, block_hypot);
+
+  // block_pow_scalar_exp: bitwise parity vs block_pow(splatted b), special
+  // fallback lanes, in-place a == out, shifted overlap, and bv[0] aliasing yv.
+  {
+    const double specials[] = {
+        0.0,    -0.0,  -2.0, 1.0,   std::nextafter(1.0, kInf),
+        1e-200, 1e200, kInf, -kInf, kNaN};
+    const double exps[] = {2.0, -1.5, 0.0, -0.0, 0.5, 3.7, kInf, -kInf, kNaN};
+    int sp_bad = 0;
+    for (int nb : {0, 1, 17, 40, 64, 100}) {
+      std::vector<double> sa(static_cast<size_t>(nb) + 6, 0.0);
+      for (int i = 0; i < nb; ++i) {
+        sa[static_cast<size_t>(i)] =
+            i < (int)std::size(specials) ? specials[i] : (0.15 + 0.17 * i);
+      }
+      for (double bv : exps) {
+        std::vector<double> sb(static_cast<size_t>(nb), bv);
+        std::vector<double> got(static_cast<size_t>(nb) + 6, -123.0);
+        std::vector<double> want(static_cast<size_t>(nb), -456.0);
+        block_pow_scalar_exp(sa.data(), bv, got.data(), nb);
+        block_pow(sa.data(), sb.data(), want.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(got[static_cast<size_t>(i)],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(got[static_cast<size_t>(i)],
+                              want[static_cast<size_t>(i)]);
+        }
+        // In-place a == out (critical: fallback re-reads xa[i] after writing
+        // y[i]).
+        std::vector<double> ip = sa;
+        block_pow_scalar_exp(ip.data(), bv, ip.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(ip[static_cast<size_t>(i)],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(ip[static_cast<size_t>(i)],
+                              want[static_cast<size_t>(i)]);
+        }
+        // Shifted overlap: out = buf + 3, a = buf.
+        std::vector<double> ov1 = sa;
+        block_pow_scalar_exp(ov1.data(), bv, ov1.data() + 3, nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(ov1[static_cast<size_t>(i) + 3],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(ov1[static_cast<size_t>(i) + 3],
+                              want[static_cast<size_t>(i)]);
+        }
+        // Reverse shifted overlap: a = buf + 3, out = buf.
+        std::vector<double> ov2(static_cast<size_t>(nb) + 6, 0.0);
+        std::copy(sa.begin(), sa.begin() + nb, ov2.begin() + 3);
+        block_pow_scalar_exp(ov2.data() + 3, bv, ov2.data(), nb);
+        for (int i = 0; i < nb; ++i) {
+          sp_bad += !same_bits(ov2[static_cast<size_t>(i)],
+                               want[static_cast<size_t>(i)]) &&
+                    !both_nan(ov2[static_cast<size_t>(i)],
+                              want[static_cast<size_t>(i)]);
+        }
+      }
+      if (nb >= 17) {
+        // velem_bin_dispatch with strides == 2 and &bv[0] aliasing inside
+        // [yv, yv + nb) (both yv[0] and yv[5]).
+        std::vector<double> ab(static_cast<size_t>(nb));
+        for (int i = 0; i < nb; ++i) {
+          ab[static_cast<size_t>(i)] =
+              i < (int)std::size(specials) ? specials[i] : (0.15 + 0.17 * i);
+        }
+        for (int alias_idx : {0, 5}) {
+          std::vector<double> dst(static_cast<size_t>(nb), 99.0);
+          dst[static_cast<size_t>(alias_idx)] = 2.5;
+          std::vector<double> sb(static_cast<size_t>(nb), 2.5);
+          std::vector<double> want(static_cast<size_t>(nb), -1.0);
+          block_pow(ab.data(), sb.data(), want.data(), nb);
+          vmvec::velem_bin_dispatch(dst.data(), ab.data(),
+                                    dst.data() + alias_idx, nb, BinaryOp::Pow,
+                                    2, false);
+          for (int i = 0; i < nb; ++i) {
+            sp_bad += !same_bits(dst[static_cast<size_t>(i)],
+                                 want[static_cast<size_t>(i)]) &&
+                      !both_nan(dst[static_cast<size_t>(i)],
+                                want[static_cast<size_t>(i)]);
+          }
+        }
+      }
+    }
+    expect_eq("block_pow_scalar_exp parity and overlap", (double)sp_bad, 0.0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2072,5 +2460,7 @@ int main() {
   check_block_trig_and_erf();
   check_tier1_special_and_log_callouts();
   check_tier1_all_remaining_and_part1();
+  check_log_mix_high_arg_and_logit();
+  check_lockstep_block_math_dispatch();
   return finish("test_block_math_ulp");
 }

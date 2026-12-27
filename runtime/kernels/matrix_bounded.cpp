@@ -168,7 +168,9 @@ void btri_bwd(KernelCtx& ctx) {
   L.triangularView<Eigen::Lower>().transpose().solveInPlace(dB);
   if (ctx.in_adj[1].data) accum_rect(dB, ctx.in_adj[1].data, max_n);
   if (ctx.in_adj[0].data) {
-    const MatD dL = -dB * X.transpose();
+    MatD dL(k, k);
+    eigen_dgemm_into(dL.data(), k, k, m, dB.data(), k, false, X.data(), k, true,
+                     -1.0, 0.0);
     accum_lower(dL, ctx.in_adj[0].data, max_n);
   }
 }
@@ -211,7 +213,9 @@ void bspd_bwd(KernelCtx& ctx) {
   llt.solveInPlace(dB);
   if (ctx.in_adj[1].data) accum_rect(dB, ctx.in_adj[1].data, max_n);
   if (ctx.in_adj[0].data) {
-    const MatD dA = -dB * X.transpose();
+    MatD dA(k, k);
+    eigen_dgemm_into(dA.data(), k, k, m, dB.data(), k, false, X.data(), k, true,
+                     -1.0, 0.0);
     accum_rect(dA, ctx.in_adj[0].data, max_n);
   }
 }
@@ -251,7 +255,11 @@ void binv_spd_bwd(KernelCtx& ctx) {
   MatD Inv, dInv;
   pack_rect(ctx.out.data, max_n, k, k, Inv);
   pack_rect(ctx.out_adj_vec.data, max_n, k, k, dInv);
-  const MatD adj_m = -(Inv.transpose() * dInv * Inv.transpose());
+  MatD tmp(k, k), adj_m(k, k);
+  eigen_dgemm_into(tmp.data(), k, k, k, Inv.data(), k, true, dInv.data(), k,
+                   false, 1.0, 0.0);
+  eigen_dgemm_into(adj_m.data(), k, k, k, tmp.data(), k, false, Inv.data(), k,
+                   true, -1.0, 0.0);
   // Halve before adding to avoid overflow near double max.
   accum_rect(0.5 * adj_m + 0.5 * adj_m.transpose(), ctx.in_adj[0].data, max_n);
 }
@@ -456,7 +464,11 @@ void bqf_fwd(KernelCtx& ctx) {
   MatD A, B;
   pack_rect(ctx.in[0].data, max_n, k, k, A);
   pack_rect(ctx.in[1].data, max_n, k, m, B);
-  const MatD C = B.transpose() * A * B;
+  MatD tmp(m, k), C(m, m);
+  eigen_dgemm_into(tmp.data(), m, k, k, B.data(), k, true, A.data(), k, false,
+                   1.0, 0.0);
+  eigen_dgemm_into(C.data(), m, m, k, tmp.data(), m, false, B.data(), k, false,
+                   1.0, 0.0);
   scatter_rect_zero(C, ctx.out.data, max_m, max_m);
 }
 
@@ -470,11 +482,26 @@ void bqf_bwd(KernelCtx& ctx) {
   pack_rect(ctx.in[0].data, max_n, k, k, A);
   pack_rect(ctx.in[1].data, max_n, k, m, B);
   pack_rect(ctx.out_adj_vec.data, max_m, m, m, dC);
-  if (ctx.in_adj[0].data)
-    accum_rect(B * dC * B.transpose(), ctx.in_adj[0].data, max_n);
-  if (ctx.in_adj[1].data)
-    accum_rect(A * B * dC.transpose() + A.transpose() * B * dC,
-               ctx.in_adj[1].data, max_n);
+  if (ctx.in_adj[0].data) {
+    MatD bd(k, m), dA(k, k);
+    eigen_dgemm_into(bd.data(), k, m, m, B.data(), k, false, dC.data(), m,
+                     false, 1.0, 0.0);
+    eigen_dgemm_into(dA.data(), k, k, m, bd.data(), k, false, B.data(), k, true,
+                     1.0, 0.0);
+    accum_rect(dA, ctx.in_adj[0].data, max_n);
+  }
+  if (ctx.in_adj[1].data) {
+    MatD ab(k, m), atb(k, m), dB(k, m);
+    eigen_dgemm_into(ab.data(), k, m, k, A.data(), k, false, B.data(), k, false,
+                     1.0, 0.0);
+    eigen_dgemm_into(dB.data(), k, m, m, ab.data(), k, false, dC.data(), m,
+                     true, 1.0, 0.0);
+    eigen_dgemm_into(atb.data(), k, m, k, A.data(), k, true, B.data(), k, false,
+                     1.0, 0.0);
+    eigen_dgemm_into(dB.data(), k, m, m, atb.data(), k, false, dC.data(), m,
+                     false, 1.0, 1.0);
+    accum_rect(dB, ctx.in_adj[1].data, max_n);
+  }
 }
 
 // 10. OP_BOUNDED_QUAD_FORM_DIAG: in=(M, v, k), idata={max_n} -> C
@@ -533,7 +560,9 @@ void bmm_fwd(KernelCtx& ctx) {
   MatD A, B;
   pack_rect(ctx.in[0].data, max_r, r, k, A);
   pack_rect(ctx.in[1].data, max_k, k, c, B);
-  const MatD C = A * B;
+  MatD C(r, c);
+  eigen_dgemm_into(C.data(), r, c, k, A.data(), r, false, B.data(), k, false,
+                   1.0, 0.0);
   scatter_rect_zero(C, ctx.out.data, max_r, max_c);
 }
 
@@ -549,10 +578,18 @@ void bmm_bwd(KernelCtx& ctx) {
   pack_rect(ctx.in[0].data, max_r, r, k, A);
   pack_rect(ctx.in[1].data, max_k, k, c, B);
   pack_rect(ctx.out_adj_vec.data, max_r, r, c, dC);
-  if (ctx.in_adj[0].data)
-    accum_rect(dC * B.transpose(), ctx.in_adj[0].data, max_r);
-  if (ctx.in_adj[1].data)
-    accum_rect(A.transpose() * dC, ctx.in_adj[1].data, max_k);
+  if (ctx.in_adj[0].data) {
+    MatD dA(r, k);
+    eigen_dgemm_into(dA.data(), r, k, c, dC.data(), r, false, B.data(), k, true,
+                     1.0, 0.0);
+    accum_rect(dA, ctx.in_adj[0].data, max_r);
+  }
+  if (ctx.in_adj[1].data) {
+    MatD dB(k, c);
+    eigen_dgemm_into(dB.data(), k, c, r, A.data(), r, true, dC.data(), r, false,
+                     1.0, 0.0);
+    accum_rect(dB, ctx.in_adj[1].data, max_k);
+  }
 }
 
 }  // namespace bounded_detail

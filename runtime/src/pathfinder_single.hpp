@@ -5,6 +5,9 @@
 // stan/services/pathfinder/single.hpp without pulling in stan/math/rev or
 // stan/optimization/bfgs.hpp.
 
+#include <stanli/dense_blas.hpp>
+#include <stanli/eigen_instances.hpp>
+
 #include "initialize.hpp"
 #include "pure_bfgs.hpp"
 
@@ -24,8 +27,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <functional>
-#include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -81,23 +84,40 @@ struct ElboEst {
 
 inline Eigen::MatrixXd approximate_samples(Eigen::MatrixXd&& u,
                                            const TaylorApprox& t) {
+  const Eigen::Index cols = u.cols();
   if (t.use_full) {
-    return (t.L_approx.transpose() * std::move(u)).colwise() + t.x_center;
+    Eigen::MatrixXd out(t.L_approx.cols(), cols);
+    stanli::eigen_dgemm_into(out.data(), out.rows(), cols, t.L_approx.rows(),
+                             t.L_approx.data(), t.L_approx.rows(), true,
+                             u.data(), u.rows(), false, 1.0, 0.0);
+    out.colwise() += t.x_center;
+    return out;
   }
-  return (t.alpha.array().sqrt().matrix().asDiagonal() *
-          (t.Qk *
-               (t.L_approx - Eigen::MatrixXd::Identity(t.L_approx.rows(),
-                                                       t.L_approx.cols())) *
-               (t.Qk.transpose() * u) +
-           u))
-             .colwise() +
-         t.x_center;
+  const Eigen::Index r = t.L_approx.rows();
+  const Eigen::Index p = t.Qk.rows();
+  Eigen::MatrixXd qtu(t.Qk.cols(), cols);
+  stanli::eigen_dgemm_into(qtu.data(), qtu.rows(), cols, p, t.Qk.data(), p,
+                           true, u.data(), p, false, 1.0, 0.0);
+  Eigen::MatrixXd lm_i = t.L_approx;
+  for (Eigen::Index i = 0; i < r && i < lm_i.cols(); ++i) lm_i(i, i) -= 1.0;
+  Eigen::MatrixXd mid(r, cols);
+  stanli::eigen_dgemm_into(mid.data(), r, cols, lm_i.cols(), lm_i.data(), r,
+                           false, qtu.data(), qtu.rows(), false, 1.0, 0.0);
+  Eigen::MatrixXd out = u;
+  stanli::eigen_dgemm_into(out.data(), p, cols, r, t.Qk.data(), p, false,
+                           mid.data(), r, false, 1.0, 1.0);
+  const Eigen::VectorXd sqrt_alpha = t.alpha.array().sqrt().matrix();
+  for (Eigen::Index c = 0; c < cols; ++c) {
+    double* col = out.data() + c * p;
+    for (Eigen::Index i = 0; i < p; ++i)
+      col[i] = sqrt_alpha[i] * col[i] + t.x_center[i];
+  }
+  return out;
 }
 
-template <bool ReturnElbo>
 inline ElboEst est_approx_draws(const PathfinderHooks& hooks, stan::rng_t& rng,
                                 const TaylorApprox& t, size_t num_samples,
-                                bool calculate_lp) {
+                                bool calculate_lp, bool return_elbo) {
   boost::variate_generator<stan::rng_t&, boost::normal_distribution<>>
       rand_unit_gaus(rng, boost::normal_distribution<>());
   const auto num_params = t.x_center.size();
@@ -132,33 +152,60 @@ inline ElboEst est_approx_draws(const PathfinderHooks& hooks, stan::rng_t& rng,
     lp_mat.col(1) = Eigen::MatrixXd::Constant(lp_mat.rows(), 1, qnan);
   }
   const double elbo =
-      ReturnElbo ? lp_ratio.mean() : -std::numeric_limits<double>::infinity();
+      return_elbo ? lp_ratio.mean() : -std::numeric_limits<double>::infinity();
   return ElboEst{elbo, lp_fun_calls, std::move(approx_samples),
                  std::move(lp_mat), std::move(lp_ratio)};
+}
+
+inline Eigen::MatrixXd scale_cols_mat(const Eigen::MatrixXd& m,
+                                      const Eigen::VectorXd& d) {
+  Eigen::MatrixXd out(m.rows(), m.cols());
+  for (Eigen::Index c = 0; c < m.cols(); ++c) {
+    const double dc = d[c];
+    const double* src = m.data() + c * m.rows();
+    double* dst = out.data() + c * m.rows();
+    for (Eigen::Index r = 0; r < m.rows(); ++r) dst[r] = src[r] * dc;
+  }
+  return out;
+}
+
+inline Eigen::MatrixXd self_tcrossprod(const Eigen::MatrixXd& a) {
+  const Eigen::Index m = a.rows(), k = a.cols();
+  Eigen::MatrixXd out(m, m);
+  stanli::eigen_dgemm_into(out.data(), m, m, k, a.data(), m, false, a.data(), m,
+                           true, 1.0, 0.0);
+  return out;
 }
 
 inline TaylorApprox taylor_approximation_dense(
     const Eigen::MatrixXd& Ykt_mat, const Eigen::VectorXd& alpha,
     const Eigen::VectorXd& Dk, const Eigen::MatrixXd& ninvRST,
     const Eigen::VectorXd& point_est, const Eigen::VectorXd& grad_est) {
-  auto y_tcrossprod_alpha_expr =
-      Ykt_mat.transpose() * alpha.array().sqrt().matrix().asDiagonal();
-  Eigen::MatrixXd y_tcrossprod_alpha =
-      Eigen::MatrixXd(y_tcrossprod_alpha_expr.rows(),
-                      y_tcrossprod_alpha_expr.rows())
-          .setZero()
-          .selfadjointView<Eigen::Lower>()
-          .rankUpdate(y_tcrossprod_alpha_expr);
+  const Eigen::Index h = Ykt_mat.cols();
+  const Eigen::Index p = Ykt_mat.rows();
+  const Eigen::VectorXd sqrt_alpha = alpha.array().sqrt().matrix();
+  const Eigen::MatrixXd y_mul_sqrt_alpha =
+      scale_cols_mat(Ykt_mat.transpose(), sqrt_alpha);
+  Eigen::MatrixXd y_tcrossprod_alpha = self_tcrossprod(y_mul_sqrt_alpha);
   y_tcrossprod_alpha += Dk.asDiagonal();
 
-  Eigen::MatrixXd y_mul_alpha = Ykt_mat.transpose() * alpha.asDiagonal();
-  Eigen::MatrixXd Hk =
-      y_mul_alpha.transpose() * ninvRST +
-      ninvRST.transpose() * (y_mul_alpha + y_tcrossprod_alpha * ninvRST);
+  const Eigen::MatrixXd y_mul_alpha =
+      scale_cols_mat(Ykt_mat.transpose(), alpha);
+  Eigen::MatrixXd tmp = y_mul_alpha;
+  stanli::eigen_dgemm_into(tmp.data(), h, p, h, y_tcrossprod_alpha.data(), h,
+                           false, ninvRST.data(), h, false, 1.0, 1.0);
+  Eigen::MatrixXd Hk(p, p);
+  stanli::eigen_dgemm_into(Hk.data(), p, p, h, y_mul_alpha.data(), h, true,
+                           ninvRST.data(), h, false, 1.0, 0.0);
+  stanli::eigen_dgemm_into(Hk.data(), p, p, h, ninvRST.data(), h, true,
+                           tmp.data(), h, false, 1.0, 1.0);
   Hk += alpha.asDiagonal();
   Eigen::MatrixXd L_hk = Hk.llt().matrixL().transpose();
   double logdetcholHk = L_hk.diagonal().array().abs().log().sum();
-  Eigen::VectorXd x_center = point_est - Hk * grad_est;
+  Eigen::VectorXd hg(p);
+  stanli::eigen_dgemm_into(hg.data(), p, 1, p, Hk.data(), p, false,
+                           grad_est.data(), p, false, 1.0, 0.0);
+  Eigen::VectorXd x_center = point_est - hg;
   return {std::move(x_center),   logdetcholHk, std::move(L_hk),
           Eigen::MatrixXd(0, 0), alpha,        true};
 }
@@ -170,23 +217,21 @@ inline TaylorApprox taylor_approximation_sparse(
   const Eigen::Index history_size = Ykt_mat.cols();
   const Eigen::Index h2 = history_size * 2;
   const Eigen::Index num_params = alpha.size();
-  Eigen::MatrixXd y_mul_sqrt_alpha =
-      Ykt_mat.transpose() * alpha.array().sqrt().matrix().asDiagonal();
+  const Eigen::VectorXd sqrt_alpha = alpha.array().sqrt().matrix();
+  const Eigen::VectorXd inv_sqrt_alpha =
+      alpha.array().inverse().sqrt().matrix();
+  const Eigen::MatrixXd y_mul_sqrt_alpha =
+      scale_cols_mat(Ykt_mat.transpose(), sqrt_alpha);
   Eigen::MatrixXd Wkbart(h2, num_params);
   Wkbart.topRows(history_size) = y_mul_sqrt_alpha;
-  Wkbart.bottomRows(history_size) =
-      ninvRST * alpha.array().inverse().sqrt().matrix().asDiagonal();
+  Wkbart.bottomRows(history_size) = scale_cols_mat(ninvRST, inv_sqrt_alpha);
   Eigen::MatrixXd Mkbar(h2, h2);
   Mkbar.topLeftCorner(history_size, history_size).setZero();
   Mkbar.topRightCorner(history_size, history_size) =
       Eigen::MatrixXd::Identity(history_size, history_size);
   Mkbar.bottomLeftCorner(history_size, history_size) =
       Eigen::MatrixXd::Identity(history_size, history_size);
-  Eigen::MatrixXd y_tcrossprod_alpha =
-      Eigen::MatrixXd(y_mul_sqrt_alpha.rows(), y_mul_sqrt_alpha.rows())
-          .setZero()
-          .selfadjointView<Eigen::Lower>()
-          .rankUpdate(y_mul_sqrt_alpha);
+  Eigen::MatrixXd y_tcrossprod_alpha = self_tcrossprod(y_mul_sqrt_alpha);
   y_tcrossprod_alpha += Dk.asDiagonal();
   Mkbar.bottomRightCorner(history_size, history_size) = y_tcrossprod_alpha;
   Wkbart.transposeInPlace();
@@ -196,23 +241,39 @@ inline TaylorApprox taylor_approximation_sparse(
   Rkbar.triangularView<Eigen::StrictlyLower>().setZero();
   Eigen::MatrixXd Qk =
       qr.householderQ() * Eigen::MatrixXd::Identity(num_params, min_size);
-  Eigen::MatrixXd L_approx =
-      (Rkbar.triangularView<Eigen::Upper>() * Mkbar *
-           Rkbar.transpose().triangularView<Eigen::Lower>() +
-       Eigen::MatrixXd::Identity(min_size, min_size))
-          .llt()
-          .matrixL()
-          .transpose();
+  Eigen::MatrixXd rm(min_size, h2);
+  stanli::eigen_dgemm_into(rm.data(), min_size, h2, h2, Rkbar.data(), min_size,
+                           false, Mkbar.data(), h2, false, 1.0, 0.0);
+  Eigen::MatrixXd cov_core = Eigen::MatrixXd::Identity(min_size, min_size);
+  stanli::eigen_dgemm_into(cov_core.data(), min_size, min_size, h2, rm.data(),
+                           min_size, false, Rkbar.data(), min_size, true, 1.0,
+                           1.0);
+  Eigen::MatrixXd L_approx = cov_core.llt().matrixL().transpose();
   double logdetcholHk = L_approx.diagonal().array().abs().log().sum() +
                         0.5 * alpha.array().log().sum();
-  Eigen::VectorXd ninvRSTg = ninvRST * grad_est;
+  Eigen::VectorXd ninvRSTg(history_size);
+  stanli::eigen_dgemm_into(ninvRSTg.data(), history_size, 1, num_params,
+                           ninvRST.data(), history_size, false, grad_est.data(),
+                           num_params, false, 1.0, 0.0);
   Eigen::VectorXd alpha_mul_grad = (alpha.array() * grad_est.array()).matrix();
+  Eigen::VectorXd yg(num_params);
+  stanli::eigen_dgemm_into(yg.data(), num_params, 1, history_size,
+                           Ykt_mat.data(), num_params, false, ninvRSTg.data(),
+                           history_size, false, 1.0, 0.0);
+  Eigen::VectorXd inner(history_size);
+  stanli::eigen_dgemm_into(inner.data(), history_size, 1, num_params,
+                           Ykt_mat.data(), num_params, true,
+                           alpha_mul_grad.data(), num_params, false, 1.0, 0.0);
+  stanli::eigen_dgemm_into(inner.data(), history_size, 1, history_size,
+                           y_tcrossprod_alpha.data(), history_size, false,
+                           ninvRSTg.data(), history_size, false, 1.0, 1.0);
+  Eigen::VectorXd nt_inner(num_params);
+  stanli::eigen_dgemm_into(nt_inner.data(), num_params, 1, history_size,
+                           ninvRST.data(), history_size, true, inner.data(),
+                           history_size, false, 1.0, 0.0);
   Eigen::VectorXd x_center =
       point_est -
-      (alpha_mul_grad +
-       (alpha.array() * (Ykt_mat * ninvRSTg).array()).matrix() +
-       (ninvRST.transpose() * ((Ykt_mat.transpose() * alpha_mul_grad) +
-                               y_tcrossprod_alpha * ninvRSTg)));
+      (alpha_mul_grad + (alpha.array() * yg.array()).matrix() + nt_inner);
   return {std::move(x_center), logdetcholHk, std::move(L_approx),
           std::move(Qk),       alpha,        false};
 }
@@ -237,15 +298,23 @@ inline std::pair<ElboEst, TaylorApprox> eval_approx(
     Eigen::Ref<Eigen::MatrixXd> Skt_mat, size_t num_elbo_draws,
     const std::string& iter_msg, stan::callbacks::logger& logger) {
   const auto history_size = Ykt_mat.cols();
+  const auto num_params = Ykt_mat.rows();
+  Eigen::MatrixXd sty(history_size, history_size);
+  stanli::eigen_dgemm_into(sty.data(), history_size, history_size, num_params,
+                           Skt_mat.data(), Skt_mat.outerStride(), true,
+                           Ykt_mat.data(), num_params, false, 1.0, 0.0);
   Eigen::MatrixXd Rk = Eigen::MatrixXd::Zero(history_size, history_size);
-  Rk.triangularView<Eigen::Upper>() = Skt_mat.transpose() * Ykt_mat;
+  Rk.triangularView<Eigen::Upper>() = sty;
   Eigen::VectorXd Dk = Rk.diagonal();
-  Rk.triangularView<Eigen::Upper>().solveInPlace(Skt_mat.transpose());
+  stanli::dense_blas::portable::trsm(
+      /*left=*/false, /*lower=*/false, /*trans=*/true, /*unit=*/false,
+      Skt_mat.rows(), history_size, 1.0, Rk.data(), history_size,
+      Skt_mat.data(), Skt_mat.outerStride());
   Skt_mat = -Skt_mat;
   TaylorApprox approx = taylor_approximation(
       Ykt_mat, alpha, Dk, Skt_mat.transpose(), current_params, current_grads);
   try {
-    return {est_approx_draws<true>(hooks, rng, approx, num_elbo_draws, true),
+    return {est_approx_draws(hooks, rng, approx, num_elbo_draws, true, true),
             std::move(approx)};
   } catch (const std::domain_error& e) {
     logger.warn(iter_msg + "ELBO estimation failed with error: " + e.what());
@@ -325,7 +394,8 @@ inline int run_pathfinder_single(
       "alpha0      # evals       ELBO    Best ELBO        Notes \n";
 
   while (ret == 0) {
-    std::stringstream msg;
+    char msg_buf[512];
+    int msg_len = 0;
     if (hooks.check_interrupt) hooks.check_interrupt();
     ret = lbfgs.step();
     const double lp = -lbfgs.curr_f();
@@ -335,22 +405,19 @@ inline int run_pathfinder_single(
         (ret != 0 || !lbfgs.note().empty() || lbfgs.iter_num() == 0 ||
          ((lbfgs.iter_num() + 1) % static_cast<size_t>(refresh) == 0));
     if (write_log_cond) {
-      msg << std::setw(5) << log_header << std::setw(15) << lbfgs.iter_num()
-          << std::setw(16) << std::scientific << std::setprecision(3) << lp
-          << std::setw(15) << std::scientific << std::setprecision(3)
-          << lbfgs.prev_step_size() << std::setw(12) << std::scientific
-          << std::setprecision(3) << lbfgs.curr_g().norm() << std::setw(13)
-          << std::scientific << std::setprecision(3) << lbfgs.alpha()
-          << std::setw(11) << std::scientific << std::setprecision(3)
-          << lbfgs.alpha0();
+      msg_len = std::snprintf(
+          msg_buf, sizeof msg_buf, "%5s%15zu%16.3e%15.3e%12.3e%13.3e%11.3e",
+          log_header.c_str(), lbfgs.iter_num(), lp, lbfgs.prev_step_size(),
+          lbfgs.curr_g().norm(), lbfgs.alpha(), lbfgs.alpha0());
     }
     const auto print_log_remainder = [&](double elbo) {
       if (!write_log_cond) return;
-      msg << std::setw(10) << num_evals << std::setw(11) << std::scientific
-          << std::setprecision(3) << elbo << std::setw(11) << std::scientific
-          << std::setprecision(3) << elbo_best.elbo << std::setw(18)
-          << lbfgs.note();
-      logger.info(msg.str());
+      if (msg_len >= 0 && static_cast<size_t>(msg_len) < sizeof msg_buf) {
+        std::snprintf(msg_buf + msg_len, sizeof msg_buf - (size_t)msg_len,
+                      "%10zu%11.3e%11.3e%18s", num_evals, elbo, elbo_best.elbo,
+                      lbfgs.note().c_str());
+      }
+      logger.info(msg_buf);
     };
     history_size =
         std::min(history_size + 1, static_cast<size_t>(max_history_size));
@@ -455,8 +522,8 @@ inline int run_pathfinder_single(
   const int remaining = num_draws - (int)elbo_best.lp_ratio.rows();
   if (remaining > 0) {
     try {
-      auto extra = pathfinder_impl::est_approx_draws<false>(
-          hooks, rng, taylor_best, (size_t)remaining, calculate_lp);
+      auto extra = pathfinder_impl::est_approx_draws(
+          hooks, rng, taylor_best, (size_t)remaining, calculate_lp, false);
       for (Eigen::Index i = 0; i < elbo_draws.cols(); ++i)
         emit(elbo_lp_mat(i, 0), elbo_lp_mat(i, 1), elbo_draws.col(i));
       for (Eigen::Index j = 0; j < extra.repeat_draws.cols(); ++j)

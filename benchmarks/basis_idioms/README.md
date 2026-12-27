@@ -9,11 +9,12 @@ multi-objective hill climbing (see [`docs/hill-climbing.md`](../../docs/hill-cli
    densities, indexed gather/scatter, nested `if`/`while`, and 2D nests.
 2. **`runtime_containers` (4):** runtime `segment`/`block` slices, matrix-vector
    products, and arrays of runtime-sized vectors.
-3. **`glm_hierarchy` (16):** `bernoulli_logit_glm`, offset Poisson log-link,
+3. **`glm_hierarchy` (18):** `bernoulli_logit_glm`, offset Poisson log-link,
    weighted normal, non-centered varying intercepts/slopes, `inv_cloglog`,
    `categorical_logit_glm` (`K=1, 4, 16`, `C=4, 10`), `ordered_logistic_glm`,
-   `neg_binomial_2_log_glm`, `student_t`, hurdle Poisson, and large-`G`
-   crossed hierarchical Bernoulli/Poisson GLMs (`N=2000, G=100`).
+   `neg_binomial_2_log_glm`, `student_t`, hurdle Poisson, large-`G` crossed
+   hierarchical Bernoulli/Poisson GLMs (`N=2000, G=100`), small-`N`/`K`
+   `normal_lpdf(y | X * beta, sigma)`, and `normal_lpdf(Y | Intercept + Xc * b, se)`.
 4. **`scaling_ladder` (8):** `N = 16, 256, 4096, 65536` (at `K = 4`) and
    `K = 1, 4, 16, 64` (at `N = 128`) on `models/scale_glm.stan`.
 5. **`dense_linalg` (11):** Cholesky + triangular solve (`n = 2, 8, 32, 128`),

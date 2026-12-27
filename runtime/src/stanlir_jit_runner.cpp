@@ -622,15 +622,18 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
       while ((int64_t)I.ops > seen &&
              !t.max_ops.compare_exchange_weak(seen, (int64_t)I.ops)) {
       }
-      char ms[32];
-      std::snprintf(ms, sizeof ms, "%.3f", I.compile_ms);
-      emit_diagnostic(
-          "stanli_jit: " + label + " compiled ops=" + std::to_string(I.ops) +
-          " code_bytes=" + std::to_string(I.code_bytes) + " compile_ms=" + ms);
+      char tail[128];
+      std::snprintf(tail, sizeof tail,
+                    " compiled ops=%llu code_bytes=%llu compile_ms=%.3f",
+                    (unsigned long long)I.ops, (unsigned long long)I.code_bytes,
+                    I.compile_ms);
+      emit_diagnostic("stanli_jit: " + label + tail);
     } else {
       totals().fallback.fetch_add(1, std::memory_order_relaxed);
+      char tail[48];
+      std::snprintf(tail, sizeof tail, " ops=%llu", (unsigned long long)I.ops);
       emit_diagnostic("stanli_jit: " + label + " fallback=" + I.fallback +
-                      " ops=" + std::to_string(I.ops));
+                      tail);
     }
   };
   if (policy.mode == JitMode::Off) {
@@ -692,15 +695,20 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   I.compile_ms = std::chrono::duration<double, std::milli>(
                      std::chrono::steady_clock::now() - t0)
                      .count();
-  if (policy.stats)
-    emit_diagnostic(
-        "cppjit: " + label + " target=" + c.stats.target + " native_ops=" +
-        std::to_string(c.stats.ops_native) + " fallback_ops=0" +
-        " kernel_calls=" + std::to_string(c.stats.kernel_calls) +
-        " block_loops=" + std::to_string(c.stats.block_loops) +
-        " unrolled_loops=" + std::to_string(c.stats.unrolled_loops) +
-        " env_spills=" + std::to_string(c.stats.env_spills) +
-        " code_bytes=" + std::to_string(c.stats.code_bytes));
+  if (policy.stats) {
+    char tail[256];
+    std::snprintf(
+        tail, sizeof tail,
+        " target=%s native_ops=%llu fallback_ops=0 kernel_calls=%llu "
+        "block_loops=%llu unrolled_loops=%llu env_spills=%llu code_bytes=%llu",
+        c.stats.target.c_str(), (unsigned long long)c.stats.ops_native,
+        (unsigned long long)c.stats.kernel_calls,
+        (unsigned long long)c.stats.block_loops,
+        (unsigned long long)c.stats.unrolled_loops,
+        (unsigned long long)c.stats.env_spills,
+        (unsigned long long)c.stats.code_bytes);
+    emit_diagnostic("cppjit: " + label + tail);
+  }
   finish("");
   return r;
 #elif defined(STANLI_HAS_WASM_JIT)
@@ -744,13 +752,18 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("cppjit: " + c.error);
     return r;
   }
-  if (policy.stats)
-    emit_diagnostic("stanli_jit: " + label +
-                    " wasm simd128 target=" + c.stats.target + " native_ops=" +
-                    std::to_string(c.stats.ops_native) + " fallback_ops=0" +
-                    " block_loops=" + std::to_string(c.stats.block_loops) +
-                    " locals=" + std::to_string(c.stats.wasm_locals) +
-                    " dispatched=" + std::to_string(c.stats.wasm_dispatched));
+  if (policy.stats) {
+    char tail[256];
+    std::snprintf(tail, sizeof tail,
+                  " wasm simd128 target=%s native_ops=%llu fallback_ops=0 "
+                  "block_loops=%llu locals=%llu dispatched=%llu",
+                  c.stats.target.c_str(),
+                  (unsigned long long)c.stats.ops_native,
+                  (unsigned long long)c.stats.block_loops,
+                  (unsigned long long)c.stats.wasm_locals,
+                  (unsigned long long)c.stats.wasm_dispatched);
+    emit_diagnostic("stanli_jit: " + label + tail);
+  }
   const int32_t handle = stanli_wasm_jit_instantiate(
       c.code->wasm.data(), static_cast<int32_t>(c.code->wasm.size()));
   if (handle < 0) {

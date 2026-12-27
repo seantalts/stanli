@@ -475,7 +475,13 @@ class DirectHost {
     return mp;
   }
 
-  void lower_log_prob(CompiledModel& cm) {
+#if defined(__GNUC__) || defined(__clang__)
+#define LD_COLD __attribute__((noinline, cold))
+#else
+#define LD_COLD
+#endif
+
+  LD_COLD void lower_log_prob(CompiledModel& cm) {
     lo_.in_write_array = false;
     const ir::LowerResult r =
         ir::lower_mir_model(p_.log_prob, base_options(false), passes());
@@ -542,7 +548,7 @@ class DirectHost {
   // CompileError, which says stanli lacks a construct, is kept; Stan Math
   // rejecting the values (StanMathCompileError) and any other error fail
   // compile_model as before.
-  void lower_write_array(CompiledModel& cm) {
+  LD_COLD void lower_write_array(CompiledModel& cm) {
     try {
       lower_write_array_section(cm);
     } catch (const StanMathCompileError&) {
@@ -560,7 +566,7 @@ class DirectHost {
     }
   }
 
-  void lower_write_array_section(CompiledModel& cm) {
+  LD_COLD void lower_write_array_section(CompiledModel& cm) {
     // The solver hooks (region_higher_order) read this: generated
     // quantities take runtime solver controls and double callbacks.
     lo_.in_write_array = true;
@@ -660,8 +666,8 @@ class DirectHost {
 
 }  // namespace
 
-CompiledModel lower_direct(Lowering& lo, const mir::Program& p,
-                           const CompileOptions& options) {
+LD_COLD CompiledModel lower_direct(Lowering& lo, const mir::Program& p,
+                                   const CompileOptions& options) {
   for (const auto& f : p.fun_defs) lo.fun_defs[mir::function_key(f)] = &f;
   lo.tuples = p.tuples.get();
   lo.bind_data(p);
@@ -670,6 +676,8 @@ CompiledModel lower_direct(Lowering& lo, const mir::Program& p,
   cm.transformed_data_draws = lo.out.transformed_data_draws;
   return cm;
 }
+
+#undef LD_COLD
 
 }  // namespace lower_detail
 }  // namespace stanli

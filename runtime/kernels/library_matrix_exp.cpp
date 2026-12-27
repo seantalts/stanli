@@ -15,6 +15,8 @@
 #include "library_double.hpp"
 #include "matrix_exp_impl.hpp"
 
+#include <stanli/eigen_instances.hpp>
+
 #include <stan/math/prim/fun/matrix_exp_multiply.hpp>
 #include <stan/math/prim/fun/scale_matrix_exp_multiply.hpp>
 
@@ -53,7 +55,8 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
     MapM exp_tAt(arena->alloc<double>(n2), n, n);
     matrix_exp_eval(arena, CMapM(tAt.data(), n, n), exp_tAt);
     MapM b_tmp(arena->alloc<double>(nc), n, cols);
-    b_tmp.noalias() = exp_tAt * Y_adj;
+    eigen_dgemm_into(b_tmp.data(), n, cols, n, exp_tAt.data(), n, false,
+                     Y_adj.data(), n, false, 1.0, 0.0);
     libdbl::adj_mat(ctx, b_slot, n, cols) += b_tmp;
   }
   if ((!a_adj && !t_adj) || cols == 0) return;
@@ -70,7 +73,8 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
     // do not lose small entries to pre-scaling underflow. Only fall back to
     // separate power-of-two factor scaling when unscaled E overflows or
     // underflows near subnormal range.
-    E.noalias() = Y_adj * B.transpose();
+    eigen_dgemm_into(E.data(), n, n, cols, Y_adj.data(), n, false, B.data(), n,
+                     true, 1.0, 0.0);
     double emax = E.cwiseAbs().maxCoeff();
     if (!E.allFinite() || emax < 1e-290) {
       const int e_y = std::clamp(std::ilogb(ymax), -1022, 1022);
@@ -81,7 +85,8 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
       Eigen::Map<MatD> Bs(arena->alloc<double>(nc), cols, n);
       Ys.noalias() = Y_adj * std::ldexp(1.0, -e_y);
       Bs.noalias() = B.transpose() * std::ldexp(1.0, -e_b);
-      E.noalias() = Ys * Bs;
+      eigen_dgemm_into(E.data(), n, n, cols, Ys.data(), n, false, Bs.data(),
+                       cols, false, 1.0, 0.0);
       total_exp = e_y + e_b;
       emax = E.cwiseAbs().maxCoeff();
     }
@@ -91,7 +96,8 @@ void exp_multiply_bwd(KernelCtx& ctx, double t, int a_slot, int b_slot,
       total_exp += e_e;
     }
   } else {
-    E.noalias() = Y_adj * B.transpose();
+    eigen_dgemm_into(E.data(), n, n, cols, Y_adj.data(), n, false, B.data(), n,
+                     true, 1.0, 0.0);
   }
   MapM Ls(arena->alloc_zero<double>(n2), n, n);
   matrix_exp_pullback(arena, CMapM(tA.data(), n, n), CMapM(E.data(), n, n), Ls);
@@ -149,7 +155,8 @@ void matrix_exp_multiply_fwd(KernelCtx& ctx) {
       matrix_exp_eval(arena, A, expA);
       if (expA.allFinite()) {
         MapM out(ctx.out.data, n, cols);
-        out.noalias() = expA * B;
+        eigen_dgemm_into(ctx.out.data, n, cols, n, expA.data(), n, false,
+                         B.data(), n, false, 1.0, 0.0);
         if (out.allFinite()) return;
       }
     }
@@ -189,7 +196,8 @@ void scale_matrix_exp_multiply_fwd(KernelCtx& ctx) {
         matrix_exp_eval(arena, tA_c, exptA);
         if (exptA.allFinite()) {
           MapM out(ctx.out.data, n, cols);
-          out.noalias() = exptA * CMapM(ctx.in[2].data, n, cols);
+          eigen_dgemm_into(ctx.out.data, n, cols, n, exptA.data(), n, false,
+                           ctx.in[2].data, n, false, 1.0, 0.0);
           if (out.allFinite()) return;
         }
       }

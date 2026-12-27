@@ -8,6 +8,8 @@
 // rev overloads reuse their arena copies.
 //
 // out = constrained values, out2 = summed log-jacobian term.
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <stanli/bound_transform.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/compile.hpp>

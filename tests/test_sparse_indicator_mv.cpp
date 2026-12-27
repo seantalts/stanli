@@ -942,6 +942,32 @@ model {
 }
 #endif
 
+// Preserves the 2-lane pullback reduction order for 2-column sparse GEMM:
+// selecting 4 rows with adjoints [1e16, 1, -1e16, 1] pairs 1e16 with -1e16
+// in lane 0 and 1 with 1 in lane 1, yielding exact 2 (whereas W=1's 4-lane
+// order loses both 1s when summed against 1e16 and -1e16 in separate lanes).
+void test_gemm_w2_cancellation() {
+  constexpr int64_t R = 1024, C = 1, W = 2;
+  Matrix x{"w2_cancel", R, C, std::vector<double>(R * C, 0.0), true};
+  const int64_t rows[4] = {0, 1, 2, 3};
+  const double d[4] = {1e16, 1.0, -1e16, 1.0};
+  std::vector<double> dout(R * W, 0.0);
+  for (int i = 0; i < 4; ++i) {
+    x.x[(size_t)rows[i]] = 1.0;
+    dout[(size_t)rows[i]] = d[i];
+    dout[(size_t)(R + rows[i])] = d[i];
+  }
+  const auto s =
+      compress_sparse_data_matrix(x.x.data(), x.rows, x.cols, any_size());
+  expect_true("w2_cancel compresses", s != nullptr);
+  if (!s) return;
+  Call sparse(x, W, filled(C * W, 0.5), dout);
+  sparse.adj.assign(C * W, 0.0);
+  sparse.run(s.get());
+  expect_eq("w2_cancel col0", sparse.adj[0], 2.0);
+  expect_eq("w2_cancel col1", sparse.adj[1], 2.0);
+}
+
 }  // namespace
 
 int main() {
@@ -950,6 +976,7 @@ int main() {
   // test_compiled_model relies on, whatever the environment of the run.
   test_setenv("STANLI_VERIFY_IR", "1");
   test_kernels();
+  test_gemm_w2_cancellation();
   test_limits();
   test_program(one_hot(64, 20), 0);
   test_program(general(64, 20, 9), 0);

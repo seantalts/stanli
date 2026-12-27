@@ -10,19 +10,57 @@ namespace stanli {
 namespace dlm {
 namespace {
 
-[[noreturn]] void throw_inverse_spd_not_pd_1x1(double q) {
-  if (q < 0.0) {
-    stanli::checks::throw_domain_error("invese_spd",
-                                       "matrix not positive definite", "", "");
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_DLM_MAT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STANLI_DLM_MAT_NOINLINE __declspec(noinline)
+#else
+#define STANLI_DLM_MAT_NOINLINE
+#endif
+
+STANLI_DLM_MAT_NOINLINE void accum_mat_inplace(double* dst, const double* src,
+                                               int64_t len) {
+  for (int64_t i = 0; i < len; ++i) dst[i] += src[i];
+}
+
+STANLI_DLM_MAT_NOINLINE void sym_add_t_mat(double* dst, const double* src,
+                                           int64_t n, double scale) {
+  for (int64_t j = 0; j < n; ++j) {
+    for (int64_t i = 0; i < n; ++i) {
+      dst[i + j * n] = scale * (src[i + j * n] + src[j + i * n]);
+    }
   }
+}
+
+STANLI_DLM_MAT_NOINLINE void rank1_mat_add(double* dst, int64_t m, int64_t n,
+                                           const double* a, const double* b,
+                                           double scale) {
+  for (int64_t j = 0; j < n; ++j) {
+    const double bj = b[j];
+    for (int64_t i = 0; i < m; ++i) dst[i + j * m] += (scale * a[i]) * bj;
+  }
+}
+
+[[noreturn]] STANLI_DLM_MAT_NOINLINE void throw_dlm_err(const char* fn,
+                                                        const char* msg) {
+  stanli::checks::throw_domain_error(fn, msg, "", "");
+  throw std::logic_error("throw_domain_error returned");
+}
+
+[[noreturn]] STANLI_DLM_MAT_NOINLINE void throw_logdet_neg_def() {
+  stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
+                                     0.0, "matrix is negative definite");
+  throw std::logic_error("throw_domain_error returned");
+}
+
+[[noreturn]] STANLI_DLM_MAT_NOINLINE void throw_inverse_spd_not_pd_1x1(
+    double q) {
+  if (q < 0.0) throw_dlm_err("invese_spd", "matrix not positive definite");
   const Eigen::Matrix<double, 1, 1> diag =
       Eigen::Matrix<double, 1, 1>::Constant(q);
   stanli::checks::check_positive("inverse_spd", "matrix not positive definite",
                                  diag);
-  stanli::checks::throw_domain_error("invese_spd",
-                                     "matrix not positive definite", "", "");
-  // Stan Math does not declare throw_domain_error [[noreturn]].
-  throw std::logic_error("throw_domain_error returned");
+  throw_dlm_err("invese_spd", "matrix not positive definite");
 }
 
 // ============================================================================
@@ -45,11 +83,7 @@ double forward_mat_1x1(int64_t T, bool include_const, bool need_stash,
     const double f = F * a;
     const double Q = (F * R) * F + V;
     if (!(Q > 0.0)) throw_inverse_spd_not_pd_1x1(Q);
-    if (Q <= 1e-16) {
-      stanli::checks::throw_domain_error("log_determinant_spd",
-                                         "matrix argument", 0.0,
-                                         "matrix is negative definite");
-    }
+    if (Q <= 1e-16) throw_logdet_neg_def();
     const double Q_inv = 1.0 / Q;
     const double e = y[t] - f;
     const double A = (R * F) * Q_inv;
@@ -197,15 +231,29 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     // Predict state: a_t = G * m_{t-1}, R_t = sym(G * C_{t-1} * G') + W
     a.noalias() = G * m;
-    tmp_nn.noalias() = G * C;
-    R_mat.noalias() = tmp_nn * G.transpose();
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(tmp_nn.data(), n, n, n, G.data(), n, false, C.data(), n,
+                       false, 1.0, 0.0);
+      eigen_dgemm_into(R_mat.data(), n, n, n, tmp_nn.data(), n, false, G.data(),
+                       n, true, 1.0, 0.0);
+    } else {
+      tmp_nn.noalias() = G * C;
+      R_mat.noalias() = tmp_nn * G.transpose();
+    }
     symmetrize_inplace(R_mat);
     R_mat += W;
 
     // Predict observation: f_t = F' * a_t, Q_t = sym(F' * R_t * F) + V
     f.noalias() = F.transpose() * a;
-    tmp_rn.noalias() = F.transpose() * R_mat;
-    Q.noalias() = tmp_rn * F;
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(tmp_rn.data(), r, n, n, F.data(), n, true, R_mat.data(),
+                       n, false, 1.0, 0.0);
+      eigen_dgemm_into(Q.data(), r, r, n, tmp_rn.data(), r, false, F.data(), n,
+                       false, 1.0, 0.0);
+    } else {
+      tmp_rn.noalias() = F.transpose() * R_mat;
+      Q.noalias() = tmp_rn * F;
+    }
     symmetrize_inplace(Q);
     Q += V;
 
@@ -214,25 +262,17 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
     if constexpr (R == 1) {
       const double q = Q(0, 0);
       if (!(q > 0.0)) throw_inverse_spd_not_pd_1x1(q);
-      if (q <= 1e-16) {
-        stanli::checks::throw_domain_error("log_determinant_spd",
-                                           "matrix argument", 0.0,
-                                           "matrix is negative definite");
-      }
+      if (q <= 1e-16) throw_logdet_neg_def();
       Q_inv(0, 0) = 1.0 / q;
       log_det = std::log(q);
     } else {
       Q_sym = Q;
       symmetrize_inplace(Q_sym);
       ldlt.compute(Q_sym);
-      if (ldlt.info() != Eigen::Success) {
-        stanli::checks::throw_domain_error("invese_spd", "LDLT factor failed",
-                                           "", "");
-      }
-      if (!ldlt.isPositive()) {
-        stanli::checks::throw_domain_error(
-            "invese_spd", "matrix not positive definite", "", "");
-      }
+      if (ldlt.info() != Eigen::Success)
+        throw_dlm_err("invese_spd", "LDLT factor failed");
+      if (!ldlt.isPositive())
+        throw_dlm_err("invese_spd", "matrix not positive definite");
       const auto diag = ldlt.vectorD();
       for (Eigen::Index k = 0; k < r; ++k) {
         const double dk = diag[k];
@@ -240,11 +280,7 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
           stanli::checks::check_positive("inverse_spd",
                                          "matrix not positive definite", diag);
         }
-        if (dk <= 1e-16) {
-          stanli::checks::throw_domain_error("log_determinant_spd",
-                                             "matrix argument", 0.0,
-                                             "matrix is negative definite");
-        }
+        if (dk <= 1e-16) throw_logdet_neg_def();
         log_det += std::log(dk);
       }
       Q_inv.setIdentity(r, r);
@@ -253,8 +289,15 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     // Filtered state: e_t = y_t - f_t, A_t = R_t * F * Q_t^{-1}
     e.noalias() = y.col(t) - f;
-    P.noalias() = R_mat * F;
-    A.noalias() = P * Q_inv;
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      eigen_dgemm_into(P.data(), n, r, n, R_mat.data(), n, false, F.data(), n,
+                       false, 1.0, 0.0);
+      eigen_dgemm_into(A.data(), n, r, r, P.data(), n, false, Q_inv.data(), r,
+                       false, 1.0, 0.0);
+    } else {
+      P.noalias() = R_mat * F;
+      A.noalias() = P * Q_inv;
+    }
     u.noalias() = Q_inv * e;
 
     if (need_stash) {
@@ -274,8 +317,15 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     if (t + 1 < T) {
       m.noalias() = a + A * e;
-      tmp_nr.noalias() = A * Q;
-      tmp_nn.noalias() = tmp_nr * A.transpose();
+      if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+        eigen_dgemm_into(tmp_nr.data(), n, r, r, A.data(), n, false, Q.data(),
+                         r, false, 1.0, 0.0);
+        eigen_dgemm_into(tmp_nn.data(), n, n, r, tmp_nr.data(), n, false,
+                         A.data(), n, true, 1.0, 0.0);
+      } else {
+        tmp_nr.noalias() = A * Q;
+        tmp_nn.noalias() = tmp_nr * A.transpose();
+      }
       symmetrize_inplace(tmp_nn);
       C.noalias() = R_mat - tmp_nn;
     }
@@ -368,56 +418,117 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
     bar_e.noalias() = v - out_adj * u_t;
     if (need_y) y_adj.col(t).noalias() += bar_e;
 
-    S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
-    bar_P.noalias() = bar_m * u_t.transpose();
-    tmp_nr.noalias() = S_C * A_t;
-    bar_P.noalias() -= 2.0 * tmp_nr;
+    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      sym_add_t_mat(S_C.data(), bar_C.data(), n, 0.5);
+      for (int64_t j = 0; j < r; ++j) {
+        const double uj = u_t[j];
+        for (int64_t i = 0; i < n; ++i) bar_P(i, j) = bar_m[i] * uj;
+      }
+      eigen_dgemm_into(tmp_nr.data(), n, r, n, S_C.data(), n, false, A_t.data(),
+                       n, false, 1.0, 0.0);
+      for (int64_t k = 0; k < n * r; ++k)
+        bar_P.data()[k] -= 2.0 * tmp_nr.data()[k];
 
-    tmp_rn.noalias() = A_t.transpose() * bar_C;
-    M.noalias() = tmp_rn * A_t;
-    bar_Q.noalias() = h * Q_inv;
-    bar_Q.noalias() -= h * (u_t * u_t.transpose());
-    bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
-    bar_Q.noalias() += M.transpose();
-    bar_V.noalias() += bar_Q;
+      eigen_dgemm_into(tmp_rn.data(), r, n, n, A_t.data(), n, true,
+                       bar_C.data(), n, false, 1.0, 0.0);
+      eigen_dgemm_into(M.data(), r, r, n, tmp_rn.data(), r, false, A_t.data(),
+                       n, false, 1.0, 0.0);
+      for (int64_t j = 0; j < r; ++j) {
+        const double uj = u_t[j];
+        const double vj = v[j];
+        for (int64_t i = 0; i < r; ++i) {
+          bar_Q(i, j) = h * Q_inv(i, j) - h * (u_t[i] * uj) -
+                        0.5 * (v[i] * uj + u_t[i] * vj) + M(j, i);
+        }
+      }
+      accum_mat_inplace(bar_V.data(), bar_Q.data(), rr);
+      sym_add_t_mat(bar_Q_2sym.data(), bar_Q.data(), r, 1.0);
 
-    bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
-    tmp_nr.noalias() = F * bar_Q_2sym;
-    tmp_nr.noalias() += bar_P;
-    bar_F.noalias() += R_t * tmp_nr;
-    bar_F.noalias() -= a_t * bar_e.transpose();
+      eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false,
+                       bar_Q_2sym.data(), r, false, 1.0, 0.0);
+      accum_mat_inplace(tmp_nr.data(), bar_P.data(), n * r);
+      eigen_dgemm_into(bar_F.data(), n, r, n, R_t.data(), n, false,
+                       tmp_nr.data(), n, false, 1.0, 1.0);
+      rank1_mat_add(bar_F.data(), n, r, a_t.data(), bar_e.data(), -1.0);
 
-    bar_a.noalias() = bar_m - F * bar_e;
+      bar_a.noalias() = bar_m - F * bar_e;
 
-    tmp_nr.noalias() = F * bar_Q;
-    tmp_nr.noalias() += bar_P;
-    bar_R = bar_C;
-    bar_R.noalias() += tmp_nr * F.transpose();
-    bar_W.noalias() += bar_R;
+      eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false, bar_Q.data(),
+                       r, false, 1.0, 0.0);
+      accum_mat_inplace(tmp_nr.data(), bar_P.data(), n * r);
+      std::memcpy(bar_R.data(), bar_C.data(),
+                  static_cast<size_t>(nn) * sizeof(double));
+      eigen_dgemm_into(bar_R.data(), n, n, r, tmp_nr.data(), n, false, F.data(),
+                       n, true, 1.0, 1.0);
+      accum_mat_inplace(bar_W.data(), bar_R.data(), nn);
 
-    tmp_nn.noalias() = bar_R + bar_R.transpose();
-    tmp_nn2.noalias() = G * C_t;
-    bar_G.noalias() += tmp_nn * tmp_nn2;
-    bar_G.noalias() += bar_a * m_t.transpose();
+      sym_add_t_mat(tmp_nn.data(), bar_R.data(), n, 1.0);
+      eigen_dgemm_into(tmp_nn2.data(), n, n, n, G.data(), n, false, C_t.data(),
+                       n, false, 1.0, 0.0);
+      eigen_dgemm_into(bar_G.data(), n, n, n, tmp_nn.data(), n, false,
+                       tmp_nn2.data(), n, false, 1.0, 1.0);
+      rank1_mat_add(bar_G.data(), n, n, bar_a.data(), m_t.data(), 1.0);
 
-    tmp_nn.noalias() = G.transpose() * bar_R;
-    bar_C.noalias() = tmp_nn * G;
-    bar_m.noalias() = G.transpose() * bar_a;
+      eigen_dgemm_into(tmp_nn.data(), n, n, n, G.data(), n, true, bar_R.data(),
+                       n, false, 1.0, 0.0);
+      eigen_dgemm_into(bar_C.data(), n, n, n, tmp_nn.data(), n, false, G.data(),
+                       n, false, 1.0, 0.0);
+      bar_m.noalias() = G.transpose() * bar_a;
+    } else {
+      S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
+      bar_P.noalias() = bar_m * u_t.transpose();
+      tmp_nr.noalias() = S_C * A_t;
+      bar_P.noalias() -= 2.0 * tmp_nr;
+
+      tmp_rn.noalias() = A_t.transpose() * bar_C;
+      M.noalias() = tmp_rn * A_t;
+      bar_Q.noalias() = h * Q_inv;
+      bar_Q.noalias() -= h * (u_t * u_t.transpose());
+      bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
+      bar_Q.noalias() += M.transpose();
+      bar_V.noalias() += bar_Q;
+
+      bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
+
+      tmp_nr.noalias() = F * bar_Q_2sym;
+      tmp_nr.noalias() += bar_P;
+      bar_F.noalias() += R_t * tmp_nr;
+      bar_F.noalias() -= a_t * bar_e.transpose();
+
+      bar_a.noalias() = bar_m - F * bar_e;
+
+      tmp_nr.noalias() = F * bar_Q;
+      tmp_nr.noalias() += bar_P;
+      bar_R = bar_C;
+      bar_R.noalias() += tmp_nr * F.transpose();
+      bar_W.noalias() += bar_R;
+
+      tmp_nn.noalias() = bar_R + bar_R.transpose();
+      tmp_nn2.noalias() = G * C_t;
+      bar_G.noalias() += tmp_nn * tmp_nn2;
+      bar_G.noalias() += bar_a * m_t.transpose();
+
+      tmp_nn.noalias() = G.transpose() * bar_R;
+      bar_C.noalias() = tmp_nn * G;
+      bar_m.noalias() = G.transpose() * bar_a;
+    }
   }
 
   double* p = packed_adj_ptr;
-  Eigen::Map<MatNR>(p, n, r).noalias() += bar_F;
+  accum_mat_inplace(p, bar_F.data(), n * r);
   p += n * r;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_G;
+  accum_mat_inplace(p, bar_G.data(), nn);
   p += nn;
-  Eigen::Map<MatRR>(p, r, r).noalias() += bar_V;
+  accum_mat_inplace(p, bar_V.data(), rr);
   p += rr;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_W;
+  accum_mat_inplace(p, bar_W.data(), nn);
   p += nn;
-  Eigen::Map<VecN>(p, n).noalias() += bar_m;
+  accum_mat_inplace(p, bar_m.data(), n);
   p += n;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_C;
+  accum_mat_inplace(p, bar_C.data(), nn);
 }
+
+#undef STANLI_DLM_MAT_NOINLINE
 
 }  // namespace
 

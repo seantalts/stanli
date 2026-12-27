@@ -20,7 +20,6 @@
 
 #include <climits>
 #include <cmath>
-#include <functional>
 #include <limits>
 #include <memory>
 #include <vector>
@@ -107,7 +106,7 @@ struct VecGen {
   // values passed from trip to trip; returns them after the last trip.
   std::vector<Value> loop(
       Value n, std::vector<Value> carry,
-      const std::function<void(Value k, std::vector<Value>& c)>& body,
+      FunctionRef<void(Value k, std::vector<Value>& c)> body,
       bool reverse = false) {
     std::vector<Type> types{Type::I64};
     for (Value c : carry) types.push_back(b().type(c));
@@ -138,8 +137,7 @@ struct VecGen {
       res.push_back(b().param(done, (int)q + 1));
     return res;
   }
-  void loop(int64_t n, const std::function<void(Value k)>& body,
-            bool reverse = false) {
+  void loop(int64_t n, FunctionRef<void(Value k)> body, bool reverse = false) {
     if (n <= 0) return;
     loop(ci(n), {}, [&](Value k, std::vector<Value>&) { body(k); }, reverse);
   }
@@ -192,7 +190,7 @@ struct VecGen {
   Value scalar_of(ValueId v) { return e.L(v) == 1 ? e.get(v) : Value{}; }
   // body(k, t) over k < n: W elements a step as F64V, then the rest one
   // at a time as F64.
-  void lanes(int64_t n, const std::function<void(Value k, Type t)>& body) {
+  void lanes(int64_t n, FunctionRef<void(Value k, Type t)> body) {
     const int W = e.W_;
     const int64_t nv = n / W;
     if (nv >= 1)
@@ -204,7 +202,7 @@ struct VecGen {
   // an overwrite leaves the last x there. neg: -x for an overwrite, cell -
   // x otherwise. ctag: the tag of cell[0, st ? n : 1).
   void acc_cells(Value cell, mj::MemTag ctag, int st, int64_t n, bool ow,
-                 bool neg, const std::function<Value(Value k, Type t)>& x) {
+                 bool neg, FunctionRef<Value(Value k, Type t)> x) {
     if (st == 1) {
       lanes(n, [&](Value k, Type t) {
         const Value a = at(cell, k), v = x(k, t);
@@ -619,13 +617,12 @@ struct VecGen {
       return true;
     }
     const ValueId s = e.in(op, 1);
-    const auto alias_it = e.adj_read_src_.find(s.v);
+    const ValueId alias_src = e.adj_read_alias(s);
     if (mode == AdjMode::Slice) {
       if (e.L(s) < (int64_t)op.aux + ld) return false;
-      if (alias_it != e.adj_read_src_.end()) {
-        const ValueId src_v = alias_it->second;
-        add_or_copy(cb, ct(d, ld), aaddr(e.coff(src_v) + op.aux),
-                    e.arun(e.coff(src_v) + op.aux, ld), ld, ow, true);
+      if (alias_src.valid()) {
+        add_or_copy(cb, ct(d, ld), aaddr(e.coff(alias_src) + op.aux),
+                    e.arun(e.coff(alias_src) + op.aux, ld), ld, ow, true);
       } else {
         in_mem(s);
         add_or_copy(cb, ct(d, ld), vaddr(e.voff(s) + op.aux),
@@ -637,10 +634,9 @@ struct VecGen {
     const int64_t ls = e.L(s);
     if (mode == AdjMode::Assign || ld == ls) {
       if (ls < ld) return false;
-      if (alias_it != e.adj_read_src_.end()) {
-        const ValueId src_v = alias_it->second;
-        add_or_copy(cb, ct(d, ld), aaddr(e.coff(src_v)), ct(src_v, ld), ld,
-                    ow || mode == AdjMode::Assign, true);
+      if (alias_src.valid()) {
+        add_or_copy(cb, ct(d, ld), aaddr(e.coff(alias_src)), ct(alias_src, ld),
+                    ld, ow || mode == AdjMode::Assign, true);
       } else {
         in_mem(s);
         add_or_copy(cb, ct(d, ld), vaddr(e.voff(s)), vt(s, ld), ld,
@@ -1808,9 +1804,10 @@ struct VecGen {
     if (!f) return false;
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
-    if ((BinaryOp)op.sub == BinaryOp::Pow && e.L(a) == n && e.L(c) == n &&
-        n > vmvec::kBlockPowMinLen)
-      return false;  // route through h_velem -> block_math::block_pow
+    const uint8_t strides = static_cast<uint8_t>(((e.L(a) == n) ? 2u : 0u) |
+                                                 ((e.L(c) == n) ? 1u : 0u));
+    if (vmvec::binary_uses_block_math((BinaryOp)op.sub, n, strides))
+      return false;  // route through h_velem -> block_math
     for (ValueId v : {a, c}) {
       if (e.L(v) != 1 && e.L(v) != n) return false;
       if (overlap(e.voff(y), n, e.voff(v), e.L(v)) &&
@@ -1834,9 +1831,8 @@ struct VecGen {
   // Neg, Fabs and Square over a vector, inline: the interpreter's loops do
   // the one lane operation. The ops that pure_unary gives call it once per
   // element, as vm_vunary_disjoint and vm_vunary_alias call libm, except
-  // where vm_vunary_disjoint runs four or more elements through
-  // block_math, whose bits differ: InvLogit and Log1pExp, and Exp and Log
-  // under wasm SIMD128.
+  // where vmvec::unary_uses_block_math routes the op and shape through
+  // block_math.
   bool inline_unary(const Op& op) {
     const UnaryOp u = (UnaryOp)op.sub;
     const bool lane_op =
@@ -1846,13 +1842,8 @@ struct VecGen {
     if (e.L(x) != n) return false;
     if (overlap(e.voff(y), n, e.voff(x), n) && e.voff(x) != e.voff(y))
       return false;
-    if (!lane_op && n >= 4 && e.voff(x) != e.voff(y)) {
-      bool block_math = u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp;
-#if defined(__wasm_simd128__)
-      block_math = block_math || u == UnaryOp::Exp || u == UnaryOp::Log;
-#endif
-      if (block_math) return false;
-    }
+    if (!lane_op && vmvec::unary_uses_block_math(u, n, e.voff(x) != e.voff(y)))
+      return false;  // route through h_velem -> block_math
     const PureUnary f = lane_op ? nullptr : pure_unary(op.sub, op.aux);
     if (!lane_op && !f) return false;
     in_mem(x);

@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -30,8 +31,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,7 +40,161 @@ namespace ir {
 using namespace pass_detail;
 
 namespace {
+[[gnu::noinline]] ValueId lp_add_value(Module& m, Type t) {
+  return pass_detail::add_value(m, t);
+}
+[[gnu::noinline]] OpId lp_add_op_span(Module& m, OpKind kind, uint16_t sub,
+                                      const ValueId* ins, size_t n_in,
+                                      const ValueId* outs, size_t n_out,
+                                      uint32_t aux = 0, uint8_t law = 0,
+                                      uint8_t flags = 0) {
+  Op op;
+  op.kind = kind;
+  op.sub = sub;
+  op.law = law;
+  op.flags = flags;
+  op.aux = aux;
+  op.n_in = (uint16_t)n_in;
+  op.n_out = (uint16_t)n_out;
+  op.first_in = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), ins, ins + n_in);
+  op.first_out = (uint32_t)m.operands.size();
+  m.operands.insert(m.operands.end(), outs, outs + n_out);
+  return m.add_op(op);
+}
+[[gnu::noinline]] OpId lp_add_op(Module& m, OpKind kind, uint16_t sub,
+                                 std::initializer_list<ValueId> ins,
+                                 std::initializer_list<ValueId> outs,
+                                 uint32_t aux = 0, uint8_t law = 0,
+                                 uint8_t flags = 0) {
+  return lp_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.begin(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId lp_add_op_vv(Module& m, OpKind kind, uint16_t sub,
+                                    const std::vector<ValueId>& ins,
+                                    const std::vector<ValueId>& outs,
+                                    uint32_t aux = 0, uint8_t law = 0,
+                                    uint8_t flags = 0) {
+  return lp_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.data(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId lp_add_op_vi(Module& m, OpKind kind, uint16_t sub,
+                                    const std::vector<ValueId>& ins,
+                                    std::initializer_list<ValueId> outs,
+                                    uint32_t aux = 0, uint8_t law = 0,
+                                    uint8_t flags = 0) {
+  return lp_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.begin(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId lp_add_op_iv(Module& m, OpKind kind, uint16_t sub,
+                                    std::initializer_list<ValueId> ins,
+                                    const std::vector<ValueId>& outs,
+                                    uint32_t aux = 0, uint8_t law = 0,
+                                    uint8_t flags = 0) {
+  return lp_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.data(),
+                        outs.size(), aux, law, flags);
+}
+[[gnu::noinline]] OpId lp_const_op_for(Module& m, ValueId y, const double* x) {
+  const uint32_t at = (uint32_t)m.pool.size();
+  const std::vector<double> tmp(x, x + m.type(y).size());
+  m.pool.insert(m.pool.end(), tmp.begin(), tmp.end());
+  return lp_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at);
+}
+[[gnu::noinline]] std::pair<OpId, ValueId> lp_new_const(Module& m, Type t,
+                                                        const double* x) {
+  t.flags = kData;
+  const ValueId y = lp_add_value(m, t);
+  return {lp_const_op_for(m, y, x), y};
+}
+[[gnu::noinline]] uint32_t lp_push_site(Module& m, KernelSite s) {
+  const uint32_t id = (uint32_t)m.sites.size();
+  m.sites.push_back(std::move(s));
+  return id;
+}
+[[gnu::noinline]] ValueId lp_emit_const(Module& m, std::vector<OpId>& out,
+                                        Type t, const double* x) {
+  const auto c = lp_new_const(m, t, x);
+  out.push_back(c.first);
+  return c.second;
+}
+[[gnu::noinline]] ValueId lp_emit_val_op_vi(Module& m, std::vector<OpId>& out,
+                                            OpKind kind, uint16_t sub,
+                                            const std::vector<ValueId>& ins,
+                                            Type ot, uint32_t aux = 0,
+                                            uint8_t law = 0,
+                                            uint8_t flags = 0) {
+  const ValueId y = lp_add_value(m, ot);
+  out.push_back(lp_add_op_span(m, kind, sub, ins.data(), ins.size(), &y, 1, aux,
+                               law, flags));
+  return y;
+}
+[[gnu::noinline]] ValueId lp_emit_val_op(Module& m, std::vector<OpId>& out,
+                                         OpKind kind, uint16_t sub,
+                                         std::initializer_list<ValueId> ins,
+                                         Type ot, uint32_t aux = 0,
+                                         uint8_t law = 0, uint8_t flags = 0) {
+  const ValueId y = lp_add_value(m, ot);
+  out.push_back(lp_add_op_span(m, kind, sub, ins.begin(), ins.size(), &y, 1,
+                               aux, law, flags));
+  return y;
+}
+}  // namespace
+
+namespace {
 using std::vector;
+
+struct DenseValueIdMap {
+  vector<ValueId> vals;
+  ValueId get(uint32_t k) const {
+    return k < vals.size() ? vals[k] : ValueId{};
+  }
+  bool count(uint32_t k) const { return get(k).valid(); }
+  ValueId& operator[](uint32_t k) {
+    if (k >= vals.size()) vals.resize(k + 1);
+    return vals[k];
+  }
+};
+
+struct DenseBitSet {
+  vector<uint8_t> bits;
+  vector<uint32_t> keys;
+  size_t count_ = 0;
+  bool empty() const { return count_ == 0; }
+  bool count(uint32_t k) const { return k < bits.size() && bits[k] != 0; }
+  bool insert(uint32_t k) {
+    if (k >= bits.size()) bits.resize(k + 1, 0);
+    if (bits[k]) return false;
+    bits[k] = 1;
+    keys.push_back(k);
+    ++count_;
+    return true;
+  }
+  void erase(uint32_t k) {
+    if (k < bits.size() && bits[k]) {
+      bits[k] = 0;
+      --count_;
+    }
+  }
+  void clear() {
+    for (uint32_t k : keys) bits[k] = 0;
+    keys.clear();
+    count_ = 0;
+  }
+};
+
+struct DenseUniformMap {
+  vector<std::pair<ValueId, bool>> vals;
+  bool count(uint32_t k) const {
+    return k < vals.size() && vals[k].first.valid();
+  }
+  const std::pair<ValueId, bool>* find(uint32_t k) const {
+    return count(k) ? &vals[k] : nullptr;
+  }
+  std::pair<ValueId, bool>& operator[](uint32_t k) {
+    if (k >= vals.size()) vals.resize(k + 1, {ValueId{}, false});
+    return vals[k];
+  }
+};
 
 // Shared declarative cost model for loop/vectorization budgets.
 constexpr TargetCostModel kLoopCost = default_cost_model();
@@ -218,7 +371,7 @@ int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
     } else {
       continue;
     }
-    m.sites.push_back(std::move(s));
+    lp_push_site(m, std::move(s));
     Op w = op;
     w.kind = OpKind::CallKernel;
     w.sub = (uint16_t)KernelCall::Forward;
@@ -236,22 +389,10 @@ int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
 
 // Whether density `opcode` accepts every finite value of its argument `k`:
 // that argument's only check is Stan Math's check_not_nan or check_finite
-// (the random variable and the location of normal_lpdf, cauchy_lpdf and
-// student_t_lpdf; density_fused.cpp). Whether such a call throws then does
-// not depend on the finite values that it reads there.
+// (density_fused.cpp). Whether such a call throws then does not depend on the
+// finite values that it reads there.
 bool accepts_any_finite(uint16_t opcode, int k) {
-  switch (opcode) {
-    case OP_NORMAL_LPDF:
-    case OP_CAUCHY_LPDF:
-      return k == 0 || k == 1;
-    case OP_STUDENT_T_LPDF:
-      return k == 0 || k == 2;
-    case OP_BERNOULLI_LOGIT_LPMF:
-    case OP_POISSON_LOG_LPMF:
-      return k == 0;
-    default:
-      return false;
-  }
+  return density_accepts_any_finite(opcode, k);
 }
 
 // The elements of `v` when they are constants or the module's data.
@@ -299,7 +440,7 @@ struct Interleave {
 bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
                        RegionId body_r, OpId yield_op, int slot, ValueId iv,
                        int64_t lo, int64_t trip, Interleave* out,
-                       std::unordered_set<uint32_t>* chain_ops) {
+                       DenseBitSet* chain_ops) {
   const ValueId arg = body.args[(size_t)slot + 1];
   ValueId cur = m.in(m.op(yield_op), slot);
   vector<OpId> inserts;
@@ -329,104 +470,274 @@ bool interleave_chains(const Module& m, const FnInfo& I, const Region& body,
     if (len(m, v) != 1 || m.type(v).elem != t.elem) return false;
     roots.push_back(v);
   }
-  std::unordered_set<uint32_t> seen;
+  DenseBitSet seen;
   vector<ChainGroup> groups;
-  std::function<bool(const vector<ValueId>&)> match =
-      [&](const vector<ValueId>& vs) {
-        vector<OpId> ops;
-        for (ValueId v : vs) {
-          const OpId d = I.def(v);
-          if (!d.valid() || I.op_region[d.v] != body_r || I.n_uses(v) != 1)
-            return false;
-          const Op dop = m.op(d);
-          if (dop.n_out != 1 || dop.n_regions || !seen.insert(d.v).second)
-            return false;
-          ops.push_back(d);
-        }
-        const Op o0 = m.op(ops[0]);
-        switch (o0.kind) {
-          case OpKind::Extract:
-          case OpKind::Binary:
-          case OpKind::Unary:
-          case OpKind::Ternary:
-          case OpKind::Cmp:
-          case OpKind::Select:
-          case OpKind::Cast:
-          case OpKind::CallKernel:
-            break;
-          case OpKind::Const:
-          case OpKind::Arg:
-          case OpKind::Insert:
-          case OpKind::Gather:
-          case OpKind::ScatterAdd:
-          case OpKind::Broadcast:
-          case OpKind::Reshape:
-          case OpKind::Concat:
-          case OpKind::Reduce:
-          case OpKind::For:
-          case OpKind::While:
-          case OpKind::If:
-          case OpKind::Yield:
-          case OpKind::TargetAdd:
-          case OpKind::Reject:
-          case OpKind::FatalError:
-          case OpKind::Print:
-          case OpKind::Rng:
-          case OpKind::TapePushF64:
-          case OpKind::TapePopF64:
-          case OpKind::TapePushBit:
-          case OpKind::TapePopBit:
-          case OpKind::TapePushTrip:
-          case OpKind::TapePopTrip:
-          case OpKind::TapeReadF64:
-          case OpKind::TapeReadBit:
-          case OpKind::TapeReadTrip:
-          case OpKind::AdjAccum:
-          case OpKind::AdjZero:
-          case OpKind::AdjRead:
-          case OpKind::Copy:
-          case OpKind::CheckIndex:
-          case OpKind::DotRun:
-          case OpKind::CustomVjp:
-          case OpKind::Count_:
-            return false;
-        }
-        for (OpId oi : ops) {
-          const Op o = m.op(oi);
-          if (o.kind != o0.kind || o.sub != o0.sub || o.law != o0.law ||
-              o.flags != o0.flags || o.n_in != o0.n_in ||
-              !same_shape(m.type(m.out(o, 0)), m.type(m.out(o0, 0))))
-            return false;
-          if (o.kind == OpKind::CallKernel) {
-            const KernelSite& a = m.sites[o.aux];
-            const KernelSite& b = m.sites[o0.aux];
-            if (a.opcode != b.opcode || a.variant != b.variant ||
-                a.idata != b.idata || a.udata != b.udata ||
-                a.may_throw != b.may_throw || a.adjoint_mask != b.adjoint_mask)
-              return false;
-          } else if (o.aux != o0.aux) {
-            return false;
-          }
-        }
-        for (int k = 0; k < o0.n_in; ++k) {
-          vector<ValueId> us;
-          for (OpId oi : ops) us.push_back(m.in(m.op(oi), k));
-          if (std::all_of(us.begin(), us.end(),
-                          [&](ValueId u) { return u == us[0]; }))
-            continue;
-          if (o0.kind == OpKind::Extract && k >= 1) continue;
-          if (!match(us)) return false;
-        }
-        groups.push_back({std::move(ops)});
-        return true;
-      };
-  if (!match(roots)) return false;
+  auto match = [&](auto&& self, const vector<ValueId>& vs) -> bool {
+    vector<OpId> ops;
+    for (ValueId v : vs) {
+      const OpId d = I.def(v);
+      if (!d.valid() || I.op_region[d.v] != body_r || I.n_uses(v) != 1)
+        return false;
+      const Op dop = m.op(d);
+      if (dop.n_out != 1 || dop.n_regions || !seen.insert(d.v)) return false;
+      ops.push_back(d);
+    }
+    const Op o0 = m.op(ops[0]);
+    switch (o0.kind) {
+      case OpKind::Extract:
+      case OpKind::Binary:
+      case OpKind::Unary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+      case OpKind::CallKernel:
+        break;
+      case OpKind::Const:
+      case OpKind::Arg:
+      case OpKind::Insert:
+      case OpKind::Gather:
+      case OpKind::ScatterAdd:
+      case OpKind::Broadcast:
+      case OpKind::Reshape:
+      case OpKind::Concat:
+      case OpKind::Reduce:
+      case OpKind::For:
+      case OpKind::While:
+      case OpKind::If:
+      case OpKind::Yield:
+      case OpKind::TargetAdd:
+      case OpKind::Reject:
+      case OpKind::FatalError:
+      case OpKind::Print:
+      case OpKind::Rng:
+      case OpKind::TapePushF64:
+      case OpKind::TapePopF64:
+      case OpKind::TapePushBit:
+      case OpKind::TapePopBit:
+      case OpKind::TapePushTrip:
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadF64:
+      case OpKind::TapeReadBit:
+      case OpKind::TapeReadTrip:
+      case OpKind::AdjAccum:
+      case OpKind::AdjZero:
+      case OpKind::AdjRead:
+      case OpKind::Copy:
+      case OpKind::CheckIndex:
+      case OpKind::DotRun:
+      case OpKind::CustomVjp:
+      case OpKind::Count_:
+        return false;
+    }
+    for (OpId oi : ops) {
+      const Op o = m.op(oi);
+      if (o.kind != o0.kind || o.sub != o0.sub || o.law != o0.law ||
+          o.flags != o0.flags || o.n_in != o0.n_in ||
+          !same_shape(m.type(m.out(o, 0)), m.type(m.out(o0, 0))))
+        return false;
+      if (o.kind == OpKind::CallKernel) {
+        const KernelSite& a = m.sites[o.aux];
+        const KernelSite& b = m.sites[o0.aux];
+        if (a.opcode != b.opcode || a.variant != b.variant ||
+            a.idata != b.idata || a.udata != b.udata ||
+            a.may_throw != b.may_throw || a.adjoint_mask != b.adjoint_mask)
+          return false;
+      } else if (o.aux != o0.aux) {
+        return false;
+      }
+    }
+    for (int k = 0; k < o0.n_in; ++k) {
+      vector<ValueId> us;
+      for (OpId oi : ops) us.push_back(m.in(m.op(oi), k));
+      if (std::all_of(us.begin(), us.end(),
+                      [&](ValueId u) { return u == us[0]; }))
+        continue;
+      if (o0.kind == OpKind::Extract && k >= 1) continue;
+      if (!self(self, us)) return false;
+    }
+    groups.push_back({std::move(ops)});
+    return true;
+  };
+  if (!match(match, roots)) return false;
   out->c = c;
   out->root = roots[0];
   out->groups = std::move(groups);
-  chain_ops->insert(seen.begin(), seen.end());
+  for (uint32_t k : seen.keys)
+    if (seen.bits[k]) chain_ops->insert(k);
   for (OpId ins : inserts) chain_ops->insert(ins.v);
   return true;
+}
+
+bool is_single_stdlib_density_loop(const Module& m,
+                                   const vector<OpId>& body_ops,
+                                   int body_target_adds, int loop_n_out) {
+  if (loop_n_out != 0 || body_target_adds != 1) return false;
+  int n_calls = 0;
+  for (OpId boi : body_ops) {
+    const Op bop = m.op(boi);
+    if (bop.kind == OpKind::CallKernel) {
+      if (++n_calls > 1 || (KernelCall)bop.sub != KernelCall::Forward ||
+          bop.n_out != 1 || bop.aux >= m.sites.size() ||
+          stdlib_density_n_int(m.sites[bop.aux].opcode) < 0)
+        return false;
+    } else if (bop.kind == OpKind::Binary || bop.kind == OpKind::Unary ||
+               bop.kind == OpKind::Ternary || bop.kind == OpKind::Cmp ||
+               bop.kind == OpKind::Select) {
+      const bool pure_elem =
+          bop.n_out == 1 &&
+          (bop.flags & (kEffect | kMayThrow | kKeepUnread)) == 0 &&
+          !op_can_ever_throw(m, bop) && !calls_checked_math(bop) &&
+          !(bop.kind == OpKind::Unary &&
+            unary_is_heavy(static_cast<UnaryOp>(bop.sub))) &&
+          !(bop.kind == OpKind::Binary &&
+            binary_is_heavy(static_cast<BinaryOp>(bop.sub)));
+      if (!pure_elem) return false;
+    } else if (bop.kind != OpKind::Extract && bop.kind != OpKind::Cast &&
+               bop.kind != OpKind::TargetAdd && bop.kind != OpKind::Yield) {
+      return false;
+    }
+  }
+  return n_calls == 1;
+}
+
+template <typename RowEmitT, typename OutsideFn, typename KnownFn,
+          typename OperandFn>
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+bool emit_interleaved_chains(Module& m, const FnInfo& I, int64_t trip,
+                             const vector<Interleave>& interleaves,
+                             vector<OpId>& emitted, vector<ValueId>& slot_value,
+                             DenseUniformMap& uniform, RowEmitT& re,
+                             int& interleave_throwing, const OutsideFn& outside,
+                             const KnownFn& known_of,
+                             const OperandFn& operand) {
+  bool ok = true;
+  for (const Interleave& il : interleaves) {
+    if (!ok) break;
+    const int64_t n = il.c * trip;
+    auto ltype = [&](Elem e, uint8_t flags) {
+      Type t = Type::vec((int32_t)n, e);
+      t.flags = (uint8_t)(flags & kStaticVar);
+      return t;
+    };
+    auto index_const = [&](const vector<double>& x) {
+      const ValueId c =
+          lp_emit_const(m, emitted, Type::vec((int32_t)n, Elem::I32), x.data());
+      return c;
+    };
+    DenseValueIdMap lv, wide;
+    auto shared = [&](ValueId v, bool lane_op, ValueId* w) {
+      ValueId u;
+      if (!operand(v, &u, false)) return false;
+      if (len(m, u) == 1) {
+        const auto* ut = uniform.find(v.v);
+        const bool active = ut ? ut->second : I.act(u);
+        if (!active || !lane_op) {
+          *w = u;
+          return true;
+        }
+      } else if (len(m, u) != trip) {
+        return false;
+      }
+      ValueId& g = wide[u.v];
+      if (!g.valid()) g = re.spread(u, il.c, true);
+      *w = g;
+      return true;
+    };
+    for (const ChainGroup& g : il.groups) {
+      if (!ok) break;
+      const Op o0 = m.op(g.ops[0]);
+      const ValueId out0 = m.out(o0, 0);
+      if (o0.kind == OpKind::Extract) {
+        const ValueId x = m.in(o0, 0);
+        vector<double> idx((size_t)n);
+        ok = o0.n_in == 2 && outside(x) && m.type(x).rank <= 1;
+        for (size_t j = 0; ok && j < g.ops.size(); ++j) {
+          const vector<double>* at = known_of(m.in(m.op(g.ops[j]), 1));
+          ok = at != nullptr;
+          for (int64_t k = 0; ok && k < trip; ++k) {
+            const double e = (*at)[(size_t)k];
+            ok = e >= 0 && e < (double)len(m, x);
+            idx[(size_t)(k * il.c + (int64_t)j)] = e;
+          }
+        }
+        if (!ok) break;
+        const ValueId w =
+            lp_emit_val_op(m, emitted, OpKind::Gather, 0, {x, index_const(idx)},
+                           ltype(m.type(x).elem, m.type(x).flags));
+        lv[out0.v] = w;
+        continue;
+      }
+      const bool call = o0.kind == OpKind::CallKernel;
+      if (!call &&
+          (op_is_pinned(o0) ||
+           (o0.kind == OpKind::Binary &&
+            (BinaryOp)o0.sub == BinaryOp::TripCount) ||
+           (o0.kind == OpKind::Cast && (CastOp)o0.sub == CastOp::ToI32))) {
+        ok = false;
+        break;
+      }
+      const KernelSite* site = call ? &m.sites[o0.aux] : nullptr;
+      if (call && (!has_op_trait(site->opcode, op_trait::kMergeableDensity) ||
+                   !site->idata.empty() || site->stateful ||
+                   (site->variant & DensityMode::kElementwiseBit) ||
+                   (o0.flags & kEffect) || !f64(m, out0))) {
+        ok = false;
+        break;
+      }
+      vector<ValueId> ins;
+      vector<int64_t> lens;
+      bool any_lane = false;
+      for (int k = 0; ok && k < o0.n_in; ++k) {
+        const ValueId u = m.in(o0, k);
+        bool same = true;
+        for (OpId oi : g.ops) same = same && m.in(m.op(oi), k) == u;
+        ValueId w;
+        if (same) {
+          ok = (!call || f64(m, u)) && shared(u, !call, &w);
+        } else {
+          const ValueId lw = lv.get(u.v);
+          ok = lw.valid();
+          if (ok) w = lw;
+        }
+        if (!ok) break;
+        any_lane = any_lane || len(m, w) != 1;
+        ins.push_back(w);
+        lens.push_back(len(m, w));
+      }
+      if (!ok || !any_lane) {
+        ok = false;
+        break;
+      }
+      const ValueId w =
+          lp_add_value(m, ltype(m.type(out0).elem, m.type(out0).flags));
+      if (call) {
+        KernelSite s;
+        if (!rebind(*site, site->opcode,
+                    (uint8_t)(site->variant | DensityMode::kElementwiseBit),
+                    lens, n, &s) ||
+            ((o0.flags & kMayThrow) && ++interleave_throwing > 1)) {
+          ok = false;
+          break;
+        }
+        s.unit_seed = false;
+        lp_push_site(m, std::move(s));
+        emitted.push_back(lp_add_op_vi(m, OpKind::CallKernel, o0.sub, ins, {w},
+                                       (uint32_t)m.sites.size() - 1, o0.law,
+                                       o0.flags));
+      } else {
+        emitted.push_back(lp_add_op_vi(m, o0.kind, o0.sub, ins, {w}, o0.aux,
+                                       o0.law, o0.flags));
+      }
+      lv[out0.v] = w;
+    }
+    if (ok) slot_value[(size_t)il.slot] = lv.get(il.root.v);
+  }
+  return ok;
 }
 }  // namespace
 namespace pass_detail {
@@ -518,7 +829,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
   bool ok = true, target = false;
   // Each density call's value, and whether an op other than a TargetAdd
   // reads it.
-  std::unordered_map<uint32_t, bool> densities;
+  vector<uint32_t> density_ids;
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     target = target || op.kind == OpKind::TargetAdd;
@@ -526,7 +837,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       const uint16_t opcode = m.site(op.site_id()).opcode;
       if (op.n_out == 1 && (opcode == OP_RUNTIME_INT_DENSITY ||
                             stdlib_density_n_int(opcode) >= 0))
-        densities.emplace(m.out(op, 0).v, false);
+        density_ids.push_back(m.out(op, 0).v);
       else
         ok = false;
     }
@@ -545,24 +856,31 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       ok = false;
   });
   if (!ok || !target) return false;
-  if (!densities.empty()) {
-    std::unordered_map<uint32_t, int> uses;
+  if (!density_ids.empty()) {
+    std::sort(density_ids.begin(), density_ids.end());
+    density_ids.erase(std::unique(density_ids.begin(), density_ids.end()),
+                      density_ids.end());
+    vector<int> density_uses(density_ids.size(), 0);
+    vector<uint8_t> density_other(density_ids.size(), 0);
     walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) {
-        const auto d = densities.find(m.in(op, k).v);
-        if (d == densities.end()) continue;
-        ++uses[d->first];
-        if (op.kind != OpKind::TargetAdd) d->second = true;
+        const uint32_t iv = m.in(op, k).v;
+        const auto it =
+            std::lower_bound(density_ids.begin(), density_ids.end(), iv);
+        if (it == density_ids.end() || *it != iv) continue;
+        const size_t idx = (size_t)(it - density_ids.begin());
+        ++density_uses[idx];
+        if (op.kind != OpKind::TargetAdd) density_other[idx] = 1;
       }
     });
     // A term that only its TargetAdd reads takes the density's vector call
     // there (vectorize_loops), which the inliner writes as one checked block
     // loop that reduces in chunks. Keep only loops whose terms feed other ops.
-    for (const auto& [v, other] : densities)
-      if (!other && uses[v] == 1) return false;
+    for (size_t idx = 0; idx < density_ids.size(); ++idx)
+      if (!density_other[idx] && density_uses[idx] == 1) return false;
   }
-  std::unordered_set<uint32_t> body_vals;
+  DenseBitSet body_vals;
   for (ValueId a : m.region(loop, 0).args) body_vals.insert(a.v);
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
@@ -571,7 +889,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
       for (ValueId a : m.region(op, k).args) body_vals.insert(a.v);
   });
   // The real values that the body reads from outside.
-  std::unordered_set<uint32_t> outer;
+  DenseBitSet outer;
   walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     for (int k = 0; k < op.n_in; ++k) {
@@ -584,19 +902,19 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
     // The regions from the top to the loop, up to the first one that a
     // loop (rather than an If) opens.
     std::vector<RegionId> path;
-    const std::function<bool(RegionId, bool)> find = [&](RegionId r,
-                                                         bool arms) {
+    auto find = [&](auto&& self, RegionId r, bool arms) -> bool {
       if (arms) path.push_back(r);
       for (OpId oi : m.region(r).ops) {
         if (oi == li) return true;
         const Op op = m.op(oi);
         for (int k = 0; k < op.n_regions; ++k)
-          if (find(op.region_id(k), arms && op.kind == OpKind::If)) return true;
+          if (self(self, op.region_id(k), arms && op.kind == OpKind::If))
+            return true;
       }
       if (arms) path.pop_back();
       return false;
     };
-    find(fn.body, true);
+    find(find, fn.body, true);
     for (RegionId r : path) {
       for (ValueId a : m.region(r).args) outer.erase(a.v);
       for (OpId oi : m.region(r).ops) {
@@ -606,7 +924,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
     }
     if (!outer.empty()) return false;
   }
-  if (!densities.empty()) {
+  if (!density_ids.empty()) {
     const std::vector<OpId>& top_ops = m.region(fn.body).ops;
     const auto pos = std::find(top_ops.begin(), top_ops.end(), li);
     if (pos == top_ops.end()) return false;
@@ -614,7 +932,7 @@ bool loop_runs_better_in_blocks(const Module& m, uint32_t fn_idx, OpId li) {
     Function& tf = trial.functions[fn_idx];
     std::vector<OpId>& top = trial.region(tf.body).ops;
     const auto at = top.begin() + (pos - top_ops.begin());
-    std::unordered_set<uint32_t> need;
+    DenseBitSet need;
     const auto read_by = [&](OpId oi) {
       const Op op = trial.op(oi);
       for (int k = 0; k < op.n_in; ++k) need.insert(trial.in(op, k).v);
@@ -655,7 +973,16 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                     bool block_loops) {
   const bool kernels = m.functions[fn_idx].role != FunctionRole::Callback;
   const FnInfo I = analyze(m, fn_idx);
-  std::unordered_map<uint32_t, vector<OpId>> replace;
+  vector<vector<OpId>> replace(m.num_ops());
+  vector<uint8_t> has_replace(m.num_ops(), 0);
+  auto set_replace = [&](uint32_t oi, vector<OpId> seq) {
+    if (oi >= replace.size()) {
+      replace.resize(oi + 1);
+      has_replace.resize(oi + 1, 0);
+    }
+    replace[oi] = std::move(seq);
+    has_replace[oi] = 1;
+  };
   Remap rm;
   int n_loops = 0;
   for (OpId li : I.ops) {
@@ -836,13 +1163,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
              a.coef == 1 && a.off == -lo;
     };
     // Index values known for every trip, as the interpreter holds them.
-    std::unordered_map<uint32_t, vector<double>> known;
+    vector<vector<double>> known;
     const bool can_know = trip <= kKnownLanesMax;
     // The trips' values of v, or null when they are not known.
     auto known_of = [&](ValueId v) -> const vector<double>* {
       if (!can_know) return nullptr;
-      const auto it = known.find(v.v);
-      if (it != known.end()) return &it->second;
+      if (v.v < known.size() && !known[v.v].empty()) return &known[v.v];
       vector<double> lanes;
       double x;
       if (v == iv) {
@@ -852,6 +1178,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       } else {
         return nullptr;
       }
+      if (v.v >= known.size()) known.resize(v.v + 1);
       return &(known[v.v] = std::move(lanes));
     };
     // Each trip's value of a pure op of known operands, as the interpreter
@@ -891,11 +1218,13 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           const BinaryOp b = (BinaryOp)op.sub;
           if (b != BinaryOp::IAdd && b != BinaryOp::ISub && b != BinaryOp::IMul)
             return false;
-          const vector<double>* a = known_of(m.in(op, 0));
+          const vector<double>* ap = known_of(m.in(op, 0));
+          if (!ap) return false;
+          const vector<double> a = *ap;
           const vector<double>* c = known_of(m.in(op, 1));
-          if (!a || !c) return false;
+          if (!c) return false;
           for (int64_t k = 0; k < trip; ++k) {
-            const int64_t u = (int64_t)(*a)[(size_t)k];
+            const int64_t u = (int64_t)a[(size_t)k];
             const int64_t w = (int64_t)(*c)[(size_t)k];
             const int64_t r = b == BinaryOp::IAdd   ? u + w
                               : b == BinaryOp::ISub ? u - w
@@ -920,11 +1249,13 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           break;
         }
         case OpKind::Cmp: {
-          const vector<double>* a = known_of(m.in(op, 0));
+          const vector<double>* ap = known_of(m.in(op, 0));
+          if (!ap) return false;
+          const vector<double> a = *ap;
           const vector<double>* c = known_of(m.in(op, 1));
-          if (!a || !c) return false;
+          if (!c) return false;
           for (int64_t k = 0; k < trip; ++k) {
-            const double u = (*a)[(size_t)k], w = (*c)[(size_t)k];
+            const double u = a[(size_t)k], w = (*c)[(size_t)k];
             bool r = false;
             switch ((CmpOp)op.sub) {
               case CmpOp::Lt:
@@ -992,6 +1323,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         case OpKind::Count_:
           return false;
       }
+      if (out0.v >= known.size()) known.resize(out0.v + 1);
       known[out0.v] = std::move(lanes);
       return true;
     };
@@ -1004,8 +1336,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         [&](int64_t tile_len, int64_t static_off, int64_t dyn_total,
             ValueId dyn_base, vector<OpId>& emitted, vector<OpId>& pre_ops,
             vector<ValueId>& slot_value, vector<Interleave>& interleaves,
-            std::unordered_map<uint32_t, std::pair<ValueId, bool>>& uniform)
-        -> bool {
+            DenseUniformMap& uniform) -> bool {
       const bool tiled = dyn_base.valid();
       const bool full = !tiled && static_off == 0 && tile_len == trip;
       vector<OpId>& hoisted = tiled ? pre_ops : emitted;
@@ -1023,24 +1354,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         t.flags = flags;
         return t;
       };
-      std::unordered_map<uint32_t, ValueId> vec;  // lane scalar -> container
-      std::unordered_map<uint32_t, ValueId> materialized;
+      DenseValueIdMap vec;  // lane scalar -> container
+      DenseValueIdMap materialized;
       // Gather indices, by the index value that the trips' Extracts read.
-      std::unordered_map<uint32_t, ValueId> gather_index;
+      DenseValueIdMap gather_index;
       // Sliding-window kGatherRun slices waiting for OP_SUM_VEC / Reduce(Sum).
       struct SlidingGather {
+        uint32_t key;
         ValueId base;
         int64_t start0;
         int64_t width;
       };
-      std::unordered_map<uint32_t, SlidingGather> sliding_gathers;
+      vector<SlidingGather> sliding_gathers;
+      auto find_sg = [&](uint32_t key) -> SlidingGather* {
+        for (auto& sg : sliding_gathers)
+          if (sg.key == key) return &sg;
+        return nullptr;
+      };
       int interleave_throwing = 0;
       // The ops of the body that may throw, in body order, and whether each
       // throws on every trip or on none (its lanes are finite data that it
       // accepts whatever their values).
       vector<uint8_t> throwers;
       // Lanes whose elements are all finite constants or finite data.
-      std::unordered_set<uint32_t> finite_lanes;
+      DenseBitSet finite_lanes;
       // Number of lane-indexed reads of each carried vector slot
       // (body_args[k+1]).
       vector<uint32_t> carried_reads((size_t)loop.n_out, 0);
@@ -1050,31 +1387,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       // lanes in descending order, as the loop's backward added its trips,
       // where a broadcast operand's pullback would add them ascending: a long
       // sum that cancels can round differently in the two orders.
-      std::unordered_map<uint32_t, ValueId> spread;
+      DenseValueIdMap spread;
+      DenseBitSet spread_vals;
       ValueId zero_index;
-      auto spread_value = [&](ValueId w) {
-        return std::any_of(spread.begin(), spread.end(),
-                           [&](const auto& kv) { return kv.second.v == w.v; });
-      };
+      auto spread_value = [&](ValueId w) { return spread_vals.count(w.v); };
       // The elementwise density calls emitted for the body, by their lanes:
       // the call's place in `emitted`, the scalar call's site and result, and
       // the operands' lengths.
       struct Density {
+        uint32_t key;
         size_t at;
         uint32_t site;
         uint8_t variant;  // the summed call's variant
         ValueId out;
         vector<int64_t> lens;
       };
-      std::unordered_map<uint32_t, Density> densities;
+      vector<Density> densities;
       // The integers that a planned runtime-integer density reads as one
       // Concat of scalars (RuntimeIntDensity with more than one), by the
       // Concat.
-      std::unordered_map<uint32_t, vector<ValueId>> known_tuples;
+      vector<std::pair<uint32_t, vector<ValueId>>> known_tuples;
       // A density term whose real arguments are loop-invariant, by the
       // scalar call's result: the term of each distinct outcome and the
       // number of trips that have it.
-      std::unordered_map<uint32_t, vector<std::pair<ValueId, double>>> repeated;
+      vector<std::pair<uint32_t, vector<std::pair<ValueId, double>>>> repeated;
       // An op that only computes the integers of runtime-outcome densities:
       // a Concat of them, or a run of a table that holds them. The density
       // reads their values on every trip itself, or keeps the loop.
@@ -1097,43 +1433,43 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           if (len(m, u) != 1) return false;
           pieces.push_back(u);
         }
-        known_tuples[m.out(op, 0).v] = std::move(pieces);
+        known_tuples.push_back({m.out(op, 0).v, std::move(pieces)});
         return true;
       };
       auto operand = [&](ValueId v, ValueId* out, bool lane_op) {
-        const auto it = vec.find(v.v);
-        if (it != vec.end()) {
-          *out = it->second;
+        if (const ValueId vv = vec.get(v.v); vv.valid()) {
+          *out = vv;
           return true;
         }
         bool invariant = outside(v) && len(m, v) == 1;
         bool active = invariant && I.act(v);
-        const auto ut = uniform.find(v.v);
-        if (ut != uniform.end()) {
-          v = ut->second.first;
+        if (const auto* ut = uniform.find(v.v)) {
+          v = ut->first;
           invariant = true;
-          active = ut->second.second;
+          active = ut->second;
         }
         if (invariant && active && lane_op) {
           ValueId& g = spread[v.v];
           if (!g.valid()) {
             if (!zero_index.valid()) {
               const vector<double> zeros((size_t)tile_len, 0.0);
-              const auto c = new_const(
+              const auto c = lp_new_const(
                   m, Type::vec((int32_t)tile_len, Elem::I32), zeros.data());
               hoisted.push_back(c.first);
               zero_index = c.second;
             }
             Type gt = Type::vec((int32_t)tile_len, m.type(v).elem);
             gt.flags = (uint8_t)(m.type(v).flags & kStaticVar);
-            g = add_value(m, gt);
+            g = lp_add_value(m, gt);
             emitted.push_back(
-                add_op(m, OpKind::Gather, 0, {v, zero_index}, {g}));
+                lp_add_op(m, OpKind::Gather, 0, {v, zero_index}, {g}));
             if (!same_shape(gt, lane)) {
-              const ValueId w = add_value(m, lane_type(gt.elem, gt.flags));
-              emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+              const ValueId w =
+                  lp_emit_val_op(m, emitted, OpKind::Reshape, 0, {g},
+                                 lane_type(gt.elem, gt.flags));
               g = w;
             }
+            spread_vals.insert(g.v);
           }
           *out = g;
           return true;
@@ -1144,9 +1480,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         }
         const vector<double>* kt = known_of(v);
         if (!kt || len(m, v) != 1) return false;
-        const auto mt = materialized.find(v.v);
-        if (mt != materialized.end()) {
-          *out = mt->second;
+        if (const ValueId mv = materialized.get(v.v); mv.valid()) {
+          *out = mv;
           return true;
         }
         const vector<double>& lanes = *kt;
@@ -1157,78 +1492,71 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                         [&](double x) { return x == span_ptr[0]; });
         const Elem e = m.type(v).elem;
         if (is_uniform) {
-          const auto c = new_const(m, Type::scalar(e), span_ptr);
-          hoisted.push_back(c.first);
-          *out = materialized[v.v] = c.second;
+          const ValueId c =
+              lp_emit_const(m, hoisted, Type::scalar(e), span_ptr);
+          *out = materialized[v.v] = c;
           return true;
         }
         if (tiled) {
-          const auto all_c =
-              new_const(m, Type::vec((int32_t)dyn_total, e), span_ptr);
-          pre_ops.push_back(all_c.first);
-          const ValueId g = add_value(m, lane_type(e, 0));
-          emitted.push_back(add_op(m, OpKind::Gather, 0,
-                                   {all_c.second, dyn_base}, {g}, 0,
-                                   kGatherRun));
+          const ValueId all_c = lp_emit_const(
+              m, pre_ops, Type::vec((int32_t)dyn_total, e), span_ptr);
+          const ValueId g =
+              lp_emit_val_op(m, emitted, OpKind::Gather, 0, {all_c, dyn_base},
+                             lane_type(e, 0), 0, kGatherRun);
           if (all_finite(span_ptr, dyn_total)) finite_lanes.insert(g.v);
           *out = materialized[v.v] = g;
           return true;
         }
-        const auto c = new_const(m, lane_type(e, 0), span_ptr);
-        emitted.push_back(c.first);
-        if (all_finite(span_ptr, tile_len)) finite_lanes.insert(c.second.v);
-        *out = materialized[v.v] = c.second;
+        const ValueId c = lp_emit_const(m, emitted, lane_type(e, 0), span_ptr);
+        if (all_finite(span_ptr, tile_len)) finite_lanes.insert(c.v);
+        *out = materialized[v.v] = c;
         return true;
       };
       // Row lanes (see above), by the per-trip vector.
-      std::unordered_map<uint32_t, ValueId> rows;
-      std::map<std::pair<uint32_t, int64_t>, ValueId> spread_rows;
+      DenseValueIdMap rows;
+      vector<std::pair<std::pair<uint32_t, int64_t>, ValueId>> spread_rows;
       auto row_type = [&](const Type& like, int64_t w) {
         Type t = Type::vec((int32_t)(tile_len * w), like.elem);
         t.flags = (uint8_t)(like.flags & kStaticVar);
         return t;
       };
       auto emit_const = [&](const vector<double>& x, Elem e) {
-        const auto c = new_const(m, Type::vec((int32_t)x.size(), e), x.data());
-        hoisted.push_back(c.first);
-        return c.second;
+        const ValueId c = lp_emit_const(
+            m, hoisted, Type::vec((int32_t)x.size(), e), x.data());
+        return c;
       };
-      RowEmitter re{
-          m, tile_len,
-          [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins, Type t,
-              uint32_t aux, uint8_t law, uint8_t flags) {
-            const ValueId y = add_value(m, t);
-            emitted.push_back(add_op(m, kind, sub, ins, {y}, aux, law, flags));
-            return y;
-          },
-          [&](const vector<int32_t>& idx) {
-            return emit_const(vector<double>(idx.begin(), idx.end()),
-                              Elem::I32);
-          }};
+      RowEmitter re{m, tile_len,
+                    [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins,
+                        Type t, uint32_t aux, uint8_t law, uint8_t flags) {
+                      const ValueId y = lp_emit_val_op_vi(
+                          m, emitted, kind, sub, ins, t, aux, law, flags);
+                      return y;
+                    },
+                    [&](const vector<int32_t>& idx) {
+                      return emit_const(vector<double>(idx.begin(), idx.end()),
+                                        Elem::I32);
+                    }};
       // Rows that an unrolled inner loop filled, column-major: the lanes of
       // its elements end to end, so element k of row r is at k * tile_len + r.
       // OP_REDUCE_ROWS reads them in place; any other reader takes them
       // trip-major through one Gather (trip_major).
-      std::unordered_map<uint32_t, ValueId> column_rows;
-      auto trip_major = [&](ValueId v) {
-        const auto rt = rows.find(v.v);
-        if (rt != rows.end()) return rt;
-        const auto ct = column_rows.find(v.v);
-        if (ct == column_rows.end()) return rt;
-        const int64_t w = len(m, ct->second) / tile_len;
-        return rows
-            .emplace(v.v,
-                     re.concat_rows(ct->second, vector<int64_t>((size_t)w, 1)))
-            .first;
+      DenseValueIdMap column_rows;
+      auto trip_major = [&](ValueId v) -> ValueId {
+        if (const ValueId rv = rows.get(v.v); rv.valid()) return rv;
+        const ValueId cv = column_rows.get(v.v);
+        if (!cv.valid()) return ValueId{};
+        const int64_t w = len(m, cv) / tile_len;
+        const ValueId rv = re.concat_rows(cv, vector<int64_t>((size_t)w, 1));
+        rows[v.v] = rv;
+        return rv;
       };
       // v read as w elements per trip: a row lane, a lane repeated w times, a
       // loop-invariant vector of w elements once per trip, or a scalar, which
       // the op broadcasts unless it needs the `whole` rows.
       auto row_operand = [&](ValueId v, int64_t w, ValueId* out,
                              bool whole = false) {
-        const auto rt = trip_major(v);
-        if (rt != rows.end()) {
-          *out = rt->second;
+        if (const ValueId rv = trip_major(v); rv.valid()) {
+          *out = rv;
           return len(m, *out) == tile_len * w;
         }
         ValueId x = v;
@@ -1241,18 +1569,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         } else if (len(m, v) != w || !outside(v)) {
           return false;
         }
-        ValueId& g = spread_rows[{x.v, w}];
-        if (!g.valid()) g = re.spread(x, w, len(m, v) == 1);
-        *out = g;
+        const std::pair<uint32_t, int64_t> sk{x.v, w};
+        ValueId* gp = nullptr;
+        for (auto& kv : spread_rows) {
+          if (kv.first == sk) {
+            gp = &kv.second;
+            break;
+          }
+        }
+        if (!gp) {
+          spread_rows.push_back({sk, ValueId{}});
+          gp = &spread_rows.back().second;
+        }
+        if (!gp->valid()) *gp = re.spread(x, w, len(m, v) == 1);
+        *out = *gp;
         return true;
       };
       // A row that the trip builds element by element: Inserts at known
       // positions into a loop-invariant init, by the value of each version,
       // with the lane (or loop-invariant scalar) stored at each position.
       struct PartialRow {
+        uint32_t key;
         vector<ValueId> elem;
       };
-      std::unordered_map<uint32_t, PartialRow> partial;
+      vector<PartialRow> partial;
       // 1 when op computes a row lane or a rows call, 0 when it would but
       // cannot, -1 when it is not such an op.
       auto row_op = [&](const Op& op) -> int {
@@ -1264,10 +1604,15 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           // position holds a lane or a loop-invariant scalar, the trips' rows
           // are one Gather of the elements' lanes in trip-major order.
           const ValueId x = m.in(op, 0);
-          const auto pt = partial.find(x.v);
+          PartialRow* pt = nullptr;
+          for (auto& pr : partial) {
+            if (pr.key == x.v) {
+              pt = &pr;
+              break;
+            }
+          }
           const int64_t w = len(m, x);
-          if (pt == partial.end() &&
-              !(outside(x) && w >= 2 && f64(m, x) && ot.rank == 1))
+          if (!pt && !(outside(x) && w >= 2 && f64(m, x) && ot.rank == 1))
             return -1;
           if (!single_element_insert(m, op) || op.n_in != 3 ||
               m.type(m.in(op, 2)).elem != Elem::F64)
@@ -1279,11 +1624,11 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             return 0;
           ValueId v;
           if (!operand(m.in(op, 2), &v, true)) return 0;
-          PartialRow row = pt == partial.end()
-                               ? PartialRow{vector<ValueId>((size_t)w)}
-                               : pt->second;
+          PartialRow row =
+              pt ? *pt : PartialRow{out0.v, vector<ValueId>((size_t)w)};
+          row.key = out0.v;
           row.elem[(size_t)(*at)[0]] = v;
-          partial[out0.v] = row;
+          partial.push_back(row);
           if (!std::all_of(row.elem.begin(), row.elem.end(),
                            [](ValueId e) { return e.valid(); }))
             return 1;
@@ -1292,16 +1637,16 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             if (len(m, e) == 1) {
               Type bt = Type::vec((int32_t)tile_len, Elem::F64);
               bt.flags = (uint8_t)(m.type(e).flags & kStaticVar);
-              const ValueId b = add_value(m, bt);
-              emitted.push_back(add_op(m, OpKind::Broadcast, 0, {e}, {b}));
+              const ValueId b =
+                  lp_emit_val_op(m, emitted, OpKind::Broadcast, 0, {e}, bt);
               e = b;
             } else if (len(m, e) != tile_len) {
               return 0;
             }
             pieces.push_back(e);
           }
-          const ValueId all = add_value(m, row_type(ot, w));
-          emitted.push_back(add_op(m, OpKind::Concat, 0, pieces, {all}));
+          const ValueId all = lp_emit_val_op_vi(m, emitted, OpKind::Concat, 0,
+                                                pieces, row_type(ot, w));
           column_rows[out0.v] = all;
           return 1;
         }
@@ -1310,11 +1655,11 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           // A reduction of each trip's row: one OP_REDUCE_ROWS call, whose
           // row r is reduce_value of trip r's row, as the trip computed it.
           const int64_t w = len(m, m.in(op, 0));
-          const auto ct = column_rows.find(m.in(op, 0).v);
-          const bool cols = ct != column_rows.end();
-          const auto rt = cols ? rows.end() : rows.find(m.in(op, 0).v);
-          if (!cols && rt == rows.end()) return -1;
-          const ValueId x = cols ? ct->second : rt->second;
+          const ValueId cv = column_rows.get(m.in(op, 0).v);
+          const bool cols = cv.valid();
+          const ValueId rv = cols ? ValueId{} : rows.get(m.in(op, 0).v);
+          if (!cols && !rv.valid()) return -1;
+          const ValueId x = cols ? cv : rv;
           KernelSite rs;
           if (!bind_kernel_site(
                   OP_REDUCE_ROWS, (uint8_t)op.sub, {tile_len * w}, tile_len,
@@ -1324,12 +1669,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             return 0;
           rs.may_throw = false;
           rs.adjoint_mask = 0x1;
-          m.sites.push_back(std::move(rs));
-          const ValueId r = add_value(
+          lp_push_site(m, std::move(rs));
+          const ValueId r = lp_add_value(
               m, lane_type(Elem::F64, (uint8_t)(ot.flags & kStaticVar)));
-          emitted.push_back(add_op(m, OpKind::CallKernel,
-                                   (uint16_t)KernelCall::Forward, {x}, {r},
-                                   (uint32_t)m.sites.size() - 1, 0, 0));
+          emitted.push_back(lp_add_op(m, OpKind::CallKernel,
+                                      (uint16_t)KernelCall::Forward, {x}, {r},
+                                      (uint32_t)m.sites.size() - 1, 0, 0));
           vec[out0.v] = r;
           return 1;
         }
@@ -1370,11 +1715,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             return 1;
           }
           const double start_d = (double)start;
-          const auto sc = new_const(m, Type::scalar(Elem::I32), &start_d);
-          emitted.push_back(sc.first);
-          const ValueId g = add_value(m, rt);
-          emitted.push_back(add_op(m, OpKind::Gather, 0, {base, sc.second}, {g},
-                                   0, kGatherRun));
+          const ValueId sc =
+              lp_emit_const(m, emitted, Type::scalar(Elem::I32), &start_d);
+          const ValueId g = lp_emit_val_op(m, emitted, OpKind::Gather, 0,
+                                           {base, sc}, rt, 0, kGatherRun);
           rows[out0.v] = g;
           return 1;
         }
@@ -1407,8 +1751,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               return 0;
             const Type yt = Type::vec((int32_t)tile_len, m.type(y).elem);
             if (!same_shape(m.type(y), yt)) {
-              const ValueId w1 = add_value(m, yt);
-              emitted.push_back(add_op(
+              const ValueId w1 = lp_add_value(m, yt);
+              emitted.push_back(lp_add_op(
                   m, len(m, y) == 1 ? OpKind::Broadcast : OpKind::Reshape, 0,
                   {y}, {w1}));
               y = w1;
@@ -1506,7 +1850,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       // which is the order in which the loop ran them: the elements keep
       // their bits, a failing call raises the loop's first error, and a
       // Gather's pullback adds in the loop's descending order.
-      std::unordered_set<uint32_t> chain_ops;
+      DenseBitSet chain_ops;
       if (kernels && full)
         for (int k = 0; k < loop.n_out; ++k) {
           Interleave il;
@@ -1538,7 +1882,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             ok = at && std::all_of(at->begin(), at->end(), [&](double raw) {
                    return raw >= 1.0 && raw <= (double)op.aux;
                  });
-            if (ok && op.n_out == 1) known[m.out(op, 0).v] = *at;
+            if (ok && op.n_out == 1) {
+              vector<double> copy = *at;
+              const uint32_t ov = m.out(op, 0).v;
+              if (ov >= known.size()) known.resize(ov + 1);
+              known[ov] = std::move(copy);
+            }
             break;
           }
           case OpKind::Binary:
@@ -1598,16 +1947,16 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                   };
                   if (!unspread_pow || (unique_active_scalar(m.in(op, 0), x) &&
                                         unique_active_scalar(m.in(op, 1), y))) {
-                    const ValueId w = add_value(
+                    const ValueId w = lp_add_value(
                         m, lane_type(Elem::F64, (uint8_t)(m.type(out0).flags &
                                                           kStaticVar)));
                     const uint8_t flags =
                         unspread_pow ? op.flags
                                      : (uint8_t)(op.flags & ~kMayThrow);
                     if (flags & kMayThrow) throwers.push_back(0);
-                    emitted.push_back(add_op(m, OpKind::Binary, op.sub, {x, y},
-                                             {w}, 0, unspread_pow ? op.law : 0,
-                                             flags));
+                    emitted.push_back(
+                        lp_add_op(m, OpKind::Binary, op.sub, {x, y}, {w}, 0,
+                                  unspread_pow ? op.law : 0, flags));
                     vec[out0.v] = w;
                     break;
                   }
@@ -1631,12 +1980,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               ok = false;
               break;
             }
-            const ValueId w = add_value(
+            const ValueId w = lp_add_value(
                 m, lane_type(m.type(out0).elem,
                              (uint8_t)(m.type(out0).flags & kStaticVar)));
             if (op.flags & kMayThrow) throwers.push_back(0);
-            emitted.push_back(
-                add_op(m, op.kind, op.sub, ins, {w}, op.aux, op.law, op.flags));
+            emitted.push_back(lp_add_op_vi(m, op.kind, op.sub, ins, {w}, op.aux,
+                                           op.law, op.flags));
             vec[out0.v] = w;
             break;
           }
@@ -1652,12 +2001,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                     m.type(init_v).rank <= 1) {
                   vec[out0.v] = init_v;
                 } else {
-                  const ValueId w = add_value(
+                  const ValueId w = lp_add_value(
                       m,
                       lane_type(m.type(init_v).elem,
                                 (uint8_t)(m.type(init_v).flags & kStaticVar)));
                   emitted.push_back(
-                      add_op(m, OpKind::Reshape, 0, {init_v}, {w}));
+                      lp_add_op(m, OpKind::Reshape, 0, {init_v}, {w}));
                   vec[out0.v] = w;
                 }
                 ++carried_reads[(size_t)rslot];
@@ -1672,25 +2021,25 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 if (same_shape(m.type(x), lane) || m.type(x).rank <= 1) {
                   vec[out0.v] = x;
                 } else {
-                  const ValueId w = add_value(
+                  const ValueId w = lp_add_value(
                       m, lane_type(m.type(x).elem,
                                    (uint8_t)(m.type(x).flags & kStaticVar)));
-                  emitted.push_back(add_op(m, OpKind::Reshape, 0, {x}, {w}));
+                  emitted.push_back(lp_add_op(m, OpKind::Reshape, 0, {x}, {w}));
                   vec[out0.v] = w;
                 }
               } else {
                 ValueId run_start = dyn_base;
                 if (!tiled) {
                   const double off_d = (double)static_off;
-                  const auto sc = new_const(m, Type::scalar(Elem::I32), &off_d);
-                  emitted.push_back(sc.first);
-                  run_start = sc.second;
+                  const ValueId sc = lp_emit_const(
+                      m, emitted, Type::scalar(Elem::I32), &off_d);
+                  run_start = sc;
                 }
                 Type gt = Type::vec((int32_t)tile_len, m.type(x).elem);
                 gt.flags = (uint8_t)(m.type(x).flags & kStaticVar);
-                const ValueId g = add_value(m, gt);
-                emitted.push_back(add_op(m, OpKind::Gather, 0, {x, run_start},
-                                         {g}, 0, kGatherRun));
+                const ValueId g =
+                    lp_emit_val_op(m, emitted, OpKind::Gather, 0,
+                                   {x, run_start}, gt, 0, kGatherRun);
                 vec[out0.v] = g;
               }
               if (finite) finite_lanes.insert(vec[out0.v].v);
@@ -1712,30 +2061,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 run_start = dyn_base;
                 if (start0 != 0) {
                   const double start_d = (double)start0;
-                  const auto sc =
-                      new_const(m, Type::scalar(Elem::I32), &start_d);
-                  pre_ops.push_back(sc.first);
-                  run_start = add_value(m, Type::scalar(Elem::I32));
-                  emitted.push_back(add_op(m, OpKind::Binary,
-                                           (uint16_t)BinaryOp::IAdd,
-                                           {dyn_base, sc.second}, {run_start}));
+                  const ValueId sc = lp_emit_const(
+                      m, pre_ops, Type::scalar(Elem::I32), &start_d);
+                  run_start = lp_add_value(m, Type::scalar(Elem::I32));
+                  emitted.push_back(lp_add_op(m, OpKind::Binary,
+                                              (uint16_t)BinaryOp::IAdd,
+                                              {dyn_base, sc}, {run_start}));
                 }
               } else {
                 const double start_d = (double)(start0 + static_off);
-                const auto sc = new_const(m, Type::scalar(Elem::I32), &start_d);
-                emitted.push_back(sc.first);
-                run_start = sc.second;
+                const ValueId sc = lp_emit_const(
+                    m, emitted, Type::scalar(Elem::I32), &start_d);
+                run_start = sc;
               }
               Type gt = Type::vec((int32_t)tile_len, m.type(x).elem);
               gt.flags = (uint8_t)(m.type(x).flags & kStaticVar);
-              const ValueId g = add_value(m, gt);
-              emitted.push_back(add_op(m, OpKind::Gather, 0, {x, run_start},
-                                       {g}, 0, kGatherRun));
+              const ValueId g =
+                  lp_emit_val_op(m, emitted, OpKind::Gather, 0, {x, run_start},
+                                 gt, 0, kGatherRun);
               if (same_shape(gt, lane)) {
                 vec[out0.v] = g;
               } else {
-                const ValueId w = add_value(m, lane_type(gt.elem, gt.flags));
-                emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+                const ValueId w =
+                    lp_emit_val_op(m, emitted, OpKind::Reshape, 0, {g},
+                                   lane_type(gt.elem, gt.flags));
                 vec[out0.v] = w;
               }
               const double* p = I.act(x) ? nullptr : data_values(m, I, x);
@@ -1762,13 +2111,12 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               if (!uniform.count(out0.v)) {
                 const int32_t j = (int32_t)(*at)[0];
                 const double jd = (double)j;
-                const auto c = new_const(m, Type::scalar(Elem::I32), &jd);
-                hoisted.push_back(c.first);
+                const ValueId c =
+                    lp_emit_const(m, hoisted, Type::scalar(Elem::I32), &jd);
                 Type st = Type::scalar(m.type(x).elem);
                 st.flags = (uint8_t)(m.type(x).flags & kStaticVar);
-                const ValueId s = add_value(m, st);
-                hoisted.push_back(
-                    add_op(m, OpKind::Extract, 0, {x, c.second}, {s}));
+                const ValueId s =
+                    lp_emit_val_op(m, hoisted, OpKind::Extract, 0, {x, c}, st);
                 uniform[out0.v] = {s, I.act(x)};
               }
               break;
@@ -1802,19 +2150,19 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               src = m.in(g, 0);
             }
             if (!composed.empty()) {
-              const auto c = new_const(
+              const auto c = lp_new_const(
                   m, Type::vec((int32_t)tile_len, Elem::I32), composed.data());
               emitted.push_back(c.first);
               Type gt = Type::vec((int32_t)tile_len, m.type(x).elem);
               gt.flags = (uint8_t)(m.type(src).flags & kStaticVar);
-              const ValueId g = add_value(m, gt);
-              emitted.push_back(
-                  add_op(m, OpKind::Gather, 0, {src, c.second}, {g}));
+              const ValueId g = lp_emit_val_op(m, emitted, OpKind::Gather, 0,
+                                               {src, c.second}, gt);
               if (same_shape(gt, lane)) {
                 vec[out0.v] = g;
               } else {
-                const ValueId w = add_value(m, lane_type(gt.elem, gt.flags));
-                emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+                const ValueId w =
+                    lp_emit_val_op(m, emitted, OpKind::Reshape, 0, {g},
+                                   lane_type(gt.elem, gt.flags));
                 vec[out0.v] = w;
               }
               break;
@@ -1822,30 +2170,30 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             ValueId& idx = gather_index[m.in(op, 1).v];
             if (!idx.valid()) {
               if (tiled) {
-                const auto all_c = new_const(
+                const auto all_c = lp_new_const(
                     m, Type::vec((int32_t)dyn_total, Elem::I32), at->data());
                 pre_ops.push_back(all_c.first);
-                idx = add_value(m, Type::vec((int32_t)tile_len, Elem::I32));
-                emitted.push_back(add_op(m, OpKind::Gather, 0,
-                                         {all_c.second, dyn_base}, {idx}, 0,
-                                         kGatherRun));
+                idx = lp_add_value(m, Type::vec((int32_t)tile_len, Elem::I32));
+                emitted.push_back(lp_add_op(m, OpKind::Gather, 0,
+                                            {all_c.second, dyn_base}, {idx}, 0,
+                                            kGatherRun));
               } else {
-                const auto c =
-                    new_const(m, Type::vec((int32_t)tile_len, Elem::I32),
-                              at->data() + static_off);
-                emitted.push_back(c.first);
-                idx = c.second;
+                const ValueId c = lp_emit_const(
+                    m, emitted, Type::vec((int32_t)tile_len, Elem::I32),
+                    at->data() + static_off);
+                idx = c;
               }
             }
             Type gt = Type::vec((int32_t)tile_len, m.type(x).elem);
             gt.flags = (uint8_t)(m.type(x).flags & kStaticVar);
-            const ValueId g = add_value(m, gt);
-            emitted.push_back(add_op(m, OpKind::Gather, 0, {x, idx}, {g}));
+            const ValueId g =
+                lp_emit_val_op(m, emitted, OpKind::Gather, 0, {x, idx}, gt);
             if (same_shape(gt, lane)) {
               vec[out0.v] = g;
             } else {
-              const ValueId w = add_value(m, lane_type(gt.elem, gt.flags));
-              emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+              const ValueId w =
+                  lp_emit_val_op(m, emitted, OpKind::Reshape, 0, {g},
+                                 lane_type(gt.elem, gt.flags));
               vec[out0.v] = w;
             }
             break;
@@ -1872,7 +2220,11 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               ok = false;
               break;
             }
-            sliding_gathers[out0.v] = SlidingGather{base, start0, width};
+            if (SlidingGather* prev = find_sg(out0.v))
+              *prev = SlidingGather{out0.v, base, start0, width};
+            else
+              sliding_gathers.push_back(
+                  SlidingGather{out0.v, base, start0, width});
             break;
           }
           case OpKind::Reduce: {
@@ -1882,37 +2234,34 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               ok = false;
               break;
             }
-            const auto sg = sliding_gathers.find(m.in(op, 0).v);
-            if (sg == sliding_gathers.end()) {
+            const SlidingGather* sg = find_sg(m.in(op, 0).v);
+            if (!sg) {
               ok = false;
               break;
             }
             uint8_t variant = (uint8_t)(op.law & 0x0Fu);
-            vector<int32_t> idata = {(int32_t)sg->second.start0,
-                                     (int32_t)sg->second.width, (int32_t)trip};
+            vector<int32_t> idata = {(int32_t)sg->start0, (int32_t)sg->width,
+                                     (int32_t)trip};
             KernelSite s;
-            if (!bind_kernel_site(OP_SLIDING_SUM, variant,
-                                  {len(m, sg->second.base)}, trip,
-                                  std::move(idata), nullptr, &s)) {
+            if (!bind_kernel_site(OP_SLIDING_SUM, variant, {len(m, sg->base)},
+                                  trip, std::move(idata), nullptr, &s)) {
               ok = false;
               break;
             }
             s.may_throw = false;
             s.adjoint_mask = 0x1;
-            m.sites.push_back(std::move(s));
+            lp_push_site(m, std::move(s));
             const uint8_t sv =
-                (uint8_t)((m.type(out0).flags | m.type(sg->second.base).flags) &
+                (uint8_t)((m.type(out0).flags | m.type(sg->base).flags) &
                           kStaticVar);
-            const ValueId w = add_value(m, lane_type(Elem::F64, sv));
-            emitted.push_back(add_op(
-                m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                {sg->second.base}, {w}, (uint32_t)m.sites.size() - 1, 0, 0));
+            const ValueId w = lp_emit_val_op(
+                m, emitted, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                {sg->base}, lane_type(Elem::F64, sv),
+                (uint32_t)m.sites.size() - 1, 0, 0);
             vec[out0.v] = w;
-            const double* p = I.act(sg->second.base)
-                                  ? nullptr
-                                  : data_values(m, I, sg->second.base);
-            if (p &&
-                all_finite(p + sg->second.start0, trip + sg->second.width - 1))
+            const double* p =
+                I.act(sg->base) ? nullptr : data_values(m, I, sg->base);
+            if (p && all_finite(p + sg->start0, trip + sg->width - 1))
               finite_lanes.insert(w.v);
             break;
           }
@@ -1928,39 +2277,35 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             }
             // Sliding-window OP_SUM_VEC over a kGatherRun slice.
             if (site->opcode == OP_SUM_VEC && op.n_in == 1) {
-              const auto sg = sliding_gathers.find(m.in(op, 0).v);
-              if (sg == sliding_gathers.end()) {
+              const SlidingGather* sg = find_sg(m.in(op, 0).v);
+              if (!sg) {
                 ok = false;
                 break;
               }
               uint8_t variant = (uint8_t)(site->variant & 0x0Fu);
-              vector<int32_t> idata = {(int32_t)sg->second.start0,
-                                       (int32_t)sg->second.width,
+              vector<int32_t> idata = {(int32_t)sg->start0, (int32_t)sg->width,
                                        (int32_t)trip};
               if (!site->idata.empty()) idata.push_back(site->idata[0]);
               KernelSite s;
-              if (!bind_kernel_site(OP_SLIDING_SUM, variant,
-                                    {len(m, sg->second.base)}, trip,
-                                    std::move(idata), nullptr, &s)) {
+              if (!bind_kernel_site(OP_SLIDING_SUM, variant, {len(m, sg->base)},
+                                    trip, std::move(idata), nullptr, &s)) {
                 ok = false;
                 break;
               }
               s.may_throw = false;
               s.adjoint_mask = site->adjoint_mask;
-              m.sites.push_back(std::move(s));
-              const uint8_t sv = (uint8_t)((m.type(out0).flags |
-                                            m.type(sg->second.base).flags) &
-                                           kStaticVar);
-              const ValueId w = add_value(m, lane_type(Elem::F64, sv));
-              emitted.push_back(add_op(
-                  m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                  {sg->second.base}, {w}, (uint32_t)m.sites.size() - 1, 0, 0));
+              lp_push_site(m, std::move(s));
+              const uint8_t sv =
+                  (uint8_t)((m.type(out0).flags | m.type(sg->base).flags) &
+                            kStaticVar);
+              const ValueId w = lp_emit_val_op(
+                  m, emitted, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                  {sg->base}, lane_type(Elem::F64, sv),
+                  (uint32_t)m.sites.size() - 1, 0, 0);
               vec[out0.v] = w;
-              const double* p = I.act(sg->second.base)
-                                    ? nullptr
-                                    : data_values(m, I, sg->second.base);
-              if (p && all_finite(p + sg->second.start0,
-                                  trip + sg->second.width - 1))
+              const double* p =
+                  I.act(sg->base) ? nullptr : data_values(m, I, sg->base);
+              if (p && all_finite(p + sg->start0, trip + sg->width - 1))
                 finite_lanes.insert(w.v);
               break;
             }
@@ -1990,10 +2335,16 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             if (rcall) {
               lane_idata = rcall->idata;
               const ValueId ints = m.in(op, 0);
-              const auto kt = known_tuples.find(ints.v);
+              const vector<ValueId>* kt = nullptr;
+              for (const auto& kv : known_tuples) {
+                if (kv.first == ints.v) {
+                  kt = &kv.second;
+                  break;
+                }
+              }
               const OpId d = I.def(ints);
-              if (kt != known_tuples.end()) {
-                for (ValueId u : kt->second)
+              if (kt) {
+                for (ValueId u : *kt)
                   if (const vector<double>* k = known_of(u))
                     outcomes.push_back(*k);
               } else if (len(m, ints) == 1) {
@@ -2127,19 +2478,18 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                   break;
                 }
                 s.adjoint_mask = adjoint_mask;
-                m.sites.push_back(std::move(s));
+                lp_push_site(m, std::move(s));
                 Type tt = Type::scalar();
                 tt.flags = (uint8_t)(m.type(out0).flags & kStaticVar);
-                const ValueId t = add_value(m, tt);
-                emitted.push_back(add_op(m, OpKind::CallKernel, op.sub, ins,
-                                         {t}, (uint32_t)m.sites.size() - 1,
-                                         op.law, op.flags));
+                const ValueId t = lp_emit_val_op_vi(
+                    m, emitted, OpKind::CallKernel, op.sub, ins, tt,
+                    (uint32_t)m.sites.size() - 1, op.law, op.flags);
                 terms.push_back({t, count});
               }
               if (!ok) break;
               // Which trip's outcome fails, if one does, decides the error.
               if (op.flags & kMayThrow) throwers.push_back(0);
-              repeated[out0.v] = std::move(terms);
+              repeated.push_back({out0.v, std::move(terms)});
               break;
             }
             KernelSite s;
@@ -2171,15 +2521,16 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               throwers.push_back(uniform_throw ? 1 : 0);
             }
             s.unit_seed = false;
-            m.sites.push_back(std::move(s));
-            const ValueId w = add_value(
+            lp_push_site(m, std::move(s));
+            const ValueId w = lp_add_value(
                 m, lane_type(Elem::F64,
                              (uint8_t)(m.type(out0).flags & kStaticVar)));
-            emitted.push_back(add_op(m, OpKind::CallKernel, op.sub, ins, {w},
-                                     (uint32_t)m.sites.size() - 1, op.law,
-                                     op.flags));
+            emitted.push_back(lp_add_op_vi(m, OpKind::CallKernel, op.sub, ins,
+                                           {w}, (uint32_t)m.sites.size() - 1,
+                                           op.law, op.flags));
             vec[out0.v] = w;
-            densities[w.v] = {emitted.size() - 1, op.aux, variant, out0, lens};
+            densities.push_back(
+                {w.v, emitted.size() - 1, op.aux, variant, out0, lens});
             break;
           }
           case OpKind::Insert: {
@@ -2197,14 +2548,14 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               break;
             }
             const ValueId v = m.in(op, op.n_in - 1);
-            const auto it = vec.find(v.v);
+            const ValueId vv = vec.get(v.v);
             const Type slot_t = m.type(m.in(op, 0));
-            if (it == vec.end() || m.type(v).elem != slot_t.elem) {
+            if (!vv.valid() || m.type(v).elem != slot_t.elem) {
               ok = false;
               break;
             }
             if (lane_index(op, 1, op.n_in - 2, slot_t)) {
-              slot_value[(size_t)slot] = it->second;
+              slot_value[(size_t)slot] = vv;
               break;
             }
             // A flat single-index Insert at a known-data bijection
@@ -2248,58 +2599,63 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               break;
             }
             if (identity) {
-              slot_value[(size_t)slot] = it->second;
+              slot_value[(size_t)slot] = vv;
               break;
             }
-            ValueId src = it->second;
+            ValueId src = vv;
             const uint8_t sflags = (uint8_t)(m.type(src).flags & kStaticVar);
             const Type vt = Type::vec((int32_t)trip, slot_t.elem);
             if (m.type(src).rank != 1) {
               Type flat_t = vt;
               flat_t.flags = sflags;
-              const ValueId flat = add_value(m, flat_t);
-              emitted.push_back(add_op(m, OpKind::Reshape, 0, {src}, {flat}));
+              const ValueId flat =
+                  lp_emit_val_op(m, emitted, OpKind::Reshape, 0, {src}, flat_t);
               src = flat;
             }
-            const auto ic = new_const(m, Type::vec((int32_t)trip, Elem::I32),
-                                      inv_perm.data());
-            emitted.push_back(ic.first);
+            const ValueId ic =
+                lp_emit_const(m, emitted, Type::vec((int32_t)trip, Elem::I32),
+                              inv_perm.data());
             Type gt = vt;
             gt.flags = sflags;
-            const ValueId g = add_value(m, gt);
-            emitted.push_back(
-                add_op(m, OpKind::Gather, 0, {src, ic.second}, {g}));
+            const ValueId g =
+                lp_emit_val_op(m, emitted, OpKind::Gather, 0, {src, ic}, gt);
             if (same_shape(gt, slot_t)) {
               slot_value[(size_t)slot] = g;
             } else {
               Type out_t = slot_t;
               out_t.flags = sflags;
-              const ValueId w = add_value(m, out_t);
-              emitted.push_back(add_op(m, OpKind::Reshape, 0, {g}, {w}));
+              const ValueId w =
+                  lp_emit_val_op(m, emitted, OpKind::Reshape, 0, {g}, out_t);
               slot_value[(size_t)slot] = w;
             }
             break;
           }
           case OpKind::TargetAdd: {
-            const auto rt = repeated.find(m.in(op, 0).v);
-            if (rt != repeated.end()) {
-              for (const auto& [t, count] : rt->second) {
+            const vector<std::pair<ValueId, double>>* rt = nullptr;
+            for (const auto& kv : repeated) {
+              if (kv.first == m.in(op, 0).v) {
+                rt = &kv.second;
+                break;
+              }
+            }
+            if (rt) {
+              for (const auto& [t, count] : *rt) {
                 ValueId term = t;
                 if (count != 1.0) {
-                  const auto kc = new_const(m, Type::scalar(), &count);
-                  emitted.push_back(kc.first);
-                  term = add_value(m, m.type(t));
-                  emitted.push_back(add_op(m, OpKind::Binary,
-                                           (uint16_t)BinaryOp::Mul,
-                                           {t, kc.second}, {term}));
+                  const ValueId kc =
+                      lp_emit_const(m, emitted, Type::scalar(), &count);
+                  term = lp_add_value(m, m.type(t));
+                  emitted.push_back(lp_add_op(m, OpKind::Binary,
+                                              (uint16_t)BinaryOp::Mul, {t, kc},
+                                              {term}));
                 }
-                emitted.push_back(add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0,
-                                         0, op.flags));
+                emitted.push_back(lp_add_op(m, OpKind::TargetAdd, 0, {term}, {},
+                                            0, 0, op.flags));
               }
               break;
             }
-            const auto it = vec.find(m.in(op, 0).v);
-            if (it == vec.end()) {
+            const ValueId vv = vec.get(m.in(op, 0).v);
+            if (!vv.valid()) {
               ok = false;
               break;
             }
@@ -2307,9 +2663,15 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             // becomes the density's vector call, which adds the trips' terms
             // in its own order, as pass_reroll_densities' call does for the
             // trips of an unrolled loop.
-            const auto dt = densities.find(it->second.v);
-            if (dt != densities.end() && I.n_uses(dt->second.out) == 1) {
-              const Density& d = dt->second;
+            const Density* dt = nullptr;
+            for (const auto& dd : densities) {
+              if (dd.key == vv.v) {
+                dt = &dd;
+                break;
+              }
+            }
+            if (dt && I.n_uses(dt->out) == 1) {
+              const Density& d = *dt;
               const Op dop = m.op(emitted[d.at]);
               const KernelSite elem_site = m.sites[dop.aux];
               const KernelSite orig_site = m.sites[d.site];
@@ -2317,20 +2679,20 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               if (rebind(elem_site, elem_site.opcode, d.variant, d.lens, 1,
                          &s)) {
                 s.unit_seed = orig_site.unit_seed;
-                m.sites.push_back(std::move(s));
-                const ValueId lp = add_value(m, m.type(d.out));
+                lp_push_site(m, std::move(s));
+                const ValueId lp = lp_add_value(m, m.type(d.out));
                 vector<ValueId> ins;
                 for (int k = 0; k < dop.n_in; ++k) ins.push_back(m.in(dop, k));
-                emitted[d.at] =
-                    add_op(m, OpKind::CallKernel, dop.sub, ins, {lp},
-                           (uint32_t)m.sites.size() - 1, dop.law, dop.flags);
-                emitted.push_back(
-                    add_op(m, OpKind::TargetAdd, 0, {lp}, {}, 0, 0, op.flags));
+                emitted[d.at] = lp_add_op_vi(
+                    m, OpKind::CallKernel, dop.sub, ins, {lp},
+                    (uint32_t)m.sites.size() - 1, dop.law, dop.flags);
+                emitted.push_back(lp_add_op(m, OpKind::TargetAdd, 0, {lp}, {},
+                                            0, 0, op.flags));
                 break;
               }
             }
-            emitted.push_back(add_op(m, OpKind::TargetAdd, 0, {it->second}, {},
-                                     0, 0, op.flags));
+            emitted.push_back(
+                lp_add_op(m, OpKind::TargetAdd, 0, {vv}, {}, 0, 0, op.flags));
             break;
           }
           case OpKind::Arg:
@@ -2365,139 +2727,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             break;
         }
       }
-      for (const Interleave& il : interleaves) {
-        if (!ok) break;
-        const int64_t n = il.c * trip;
-        auto ltype = [&](Elem e, uint8_t flags) {
-          Type t = Type::vec((int32_t)n, e);
-          t.flags = (uint8_t)(flags & kStaticVar);
-          return t;
-        };
-        auto index_const = [&](const vector<double>& x) {
-          const auto c =
-              new_const(m, Type::vec((int32_t)n, Elem::I32), x.data());
-          emitted.push_back(c.first);
-          return c.second;
-        };
-        std::unordered_map<uint32_t, ValueId> lv, wide;
-        // A value that every chain reads: a scalar, or one of trip lanes
-        // repeated C times (an active scalar that an elementwise op reads, as
-        // a Gather of it per lane in Default mode, as above).
-        auto shared = [&](ValueId v, bool lane_op, ValueId* w) {
-          ValueId u;
-          if (!operand(v, &u, false)) return false;
-          if (len(m, u) == 1) {
-            const auto ut = uniform.find(v.v);
-            const bool active =
-                ut != uniform.end() ? ut->second.second : I.act(u);
-            if (!active || !lane_op) {
-              *w = u;
-              return true;
-            }
-          } else if (len(m, u) != trip) {
-            return false;
-          }
-          ValueId& g = wide[u.v];
-          if (!g.valid()) g = re.spread(u, il.c, true);
-          *w = g;
-          return true;
-        };
-        for (const ChainGroup& g : il.groups) {
-          if (!ok) break;
-          const Op o0 = m.op(g.ops[0]);
-          const ValueId out0 = m.out(o0, 0);
-          if (o0.kind == OpKind::Extract) {
-            // Elements of a loop-invariant container at indices known on
-            // every trip: one Gather in trip-major order.
-            const ValueId x = m.in(o0, 0);
-            vector<double> idx((size_t)n);
-            ok = o0.n_in == 2 && outside(x) && m.type(x).rank <= 1;
-            for (size_t j = 0; ok && j < g.ops.size(); ++j) {
-              const vector<double>* at = known_of(m.in(m.op(g.ops[j]), 1));
-              ok = at != nullptr;
-              for (int64_t k = 0; ok && k < trip; ++k) {
-                const double e = (*at)[(size_t)k];
-                ok = e >= 0 && e < (double)len(m, x);
-                idx[(size_t)(k * il.c + (int64_t)j)] = e;
-              }
-            }
-            if (!ok) {
-              ok = false;
-              break;
-            }
-            const ValueId w =
-                add_value(m, ltype(m.type(x).elem, m.type(x).flags));
-            emitted.push_back(
-                add_op(m, OpKind::Gather, 0, {x, index_const(idx)}, {w}));
-            lv[out0.v] = w;
-            continue;
-          }
-          const bool call = o0.kind == OpKind::CallKernel;
-          if (!call &&
-              (op_is_pinned(o0) ||
-               (o0.kind == OpKind::Binary &&
-                (BinaryOp)o0.sub == BinaryOp::TripCount) ||
-               (o0.kind == OpKind::Cast && (CastOp)o0.sub == CastOp::ToI32))) {
-            ok = false;
-            break;
-          }
-          const KernelSite* site = call ? &m.sites[o0.aux] : nullptr;
-          if (call &&
-              (!has_op_trait(site->opcode, op_trait::kMergeableDensity) ||
-               !site->idata.empty() || site->stateful ||
-               (site->variant & DensityMode::kElementwiseBit) ||
-               (o0.flags & kEffect) || !f64(m, out0))) {
-            ok = false;
-            break;
-          }
-          vector<ValueId> ins;
-          vector<int64_t> lens;
-          bool any_lane = false;
-          for (int k = 0; ok && k < o0.n_in; ++k) {
-            const ValueId u = m.in(o0, k);
-            bool same = true;
-            for (OpId oi : g.ops) same = same && m.in(m.op(oi), k) == u;
-            ValueId w;
-            if (same) {
-              ok = (!call || f64(m, u)) && shared(u, !call, &w);
-            } else {
-              const auto it = lv.find(u.v);
-              ok = it != lv.end();
-              if (ok) w = it->second;
-            }
-            if (!ok) break;
-            any_lane = any_lane || len(m, w) != 1;
-            ins.push_back(w);
-            lens.push_back(len(m, w));
-          }
-          if (!ok || !any_lane) {
-            ok = false;
-            break;
-          }
-          const ValueId w =
-              add_value(m, ltype(m.type(out0).elem, m.type(out0).flags));
-          if (call) {
-            KernelSite s;
-            if (!rebind(*site, site->opcode,
-                        (uint8_t)(site->variant | DensityMode::kElementwiseBit),
-                        lens, n, &s) ||
-                ((o0.flags & kMayThrow) && ++interleave_throwing > 1)) {
-              ok = false;
-              break;
-            }
-            s.unit_seed = false;
-            m.sites.push_back(std::move(s));
-            emitted.push_back(add_op(m, OpKind::CallKernel, o0.sub, ins, {w},
-                                     (uint32_t)m.sites.size() - 1, o0.law,
-                                     o0.flags));
-          } else {
-            emitted.push_back(
-                add_op(m, o0.kind, o0.sub, ins, {w}, o0.aux, o0.law, o0.flags));
-          }
-          lv[out0.v] = w;
-        }
-        if (ok) slot_value[(size_t)il.slot] = lv.at(il.root.v);
-      }
+      if (ok && !interleaves.empty())
+        ok = emit_interleaved_chains(
+            m, I, trip, interleaves, emitted, slot_value, uniform, re,
+            interleave_throwing, outside, known_of, operand);
       // The vectorized body runs each op that may throw over every trip
       // before the next such op, where the loop ran them trip by trip. It
       // raises the loop's first error when every such op but the last in
@@ -2527,42 +2760,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     // immediately lower it to a single kForBlock loop with O(1) stack chunks,
     // avoiding 4096-lane Gather temporaries so fuse_elementwise_into_loops can
     // fuse upstream elementwise producers straight into the density loop.
-    bool is_single_stdlib_density = false;
-    if (loop.n_out == 0 && body_target_adds == 1) {
-      int n_calls = 0;
-      bool only_density = true;
-      for (OpId boi : body_ops) {
-        const Op bop = m.op(boi);
-        if (bop.kind == OpKind::CallKernel) {
-          if (++n_calls > 1 || (KernelCall)bop.sub != KernelCall::Forward ||
-              bop.n_out != 1 || bop.aux >= m.sites.size() ||
-              stdlib_density_n_int(m.sites[bop.aux].opcode) < 0) {
-            only_density = false;
-            break;
-          }
-        } else if (bop.kind == OpKind::Binary || bop.kind == OpKind::Unary ||
-                   bop.kind == OpKind::Ternary || bop.kind == OpKind::Cmp ||
-                   bop.kind == OpKind::Select) {
-          const bool pure_elem =
-              bop.n_out == 1 &&
-              (bop.flags & (kEffect | kMayThrow | kKeepUnread)) == 0 &&
-              !op_can_ever_throw(m, bop) && !calls_checked_math(bop) &&
-              !(bop.kind == OpKind::Unary &&
-                unary_is_heavy(static_cast<UnaryOp>(bop.sub))) &&
-              !(bop.kind == OpKind::Binary &&
-                binary_is_heavy(static_cast<BinaryOp>(bop.sub)));
-          if (!pure_elem) {
-            only_density = false;
-            break;
-          }
-        } else if (bop.kind != OpKind::Extract && bop.kind != OpKind::Cast &&
-                   bop.kind != OpKind::TargetAdd && bop.kind != OpKind::Yield) {
-          only_density = false;
-          break;
-        }
-      }
-      is_single_stdlib_density = only_density && n_calls == 1;
-    }
+    const bool is_single_stdlib_density = is_single_stdlib_density_loop(
+        m, body_ops, body_target_adds, loop.n_out);
     // Strip-mine large TargetAdd-only vectorized loops into tiles of
     // kStripMineTile lanes inside an outer For loop (plus static tails if
     // trip is not a multiple of kStripMineTile), keeping temporaries and
@@ -2616,7 +2815,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       vector<OpId> pre_ops, loop_ops, tail_ops;
       vector<ValueId> dummy_slots;
       vector<Interleave> dummy_il;
-      std::unordered_map<uint32_t, std::pair<ValueId, bool>> shared_uniform;
+      DenseUniformMap shared_uniform;
       const auto emit_tails = [&] {
         for (const auto& [n, off] : tails)
           if (!emit_range(n, off, 0, ValueId{}, tail_ops, pre_ops, dummy_slots,
@@ -2635,40 +2834,40 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 emit_tails();
         if (sm_ok) {
           pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
-          replace[li.v] = std::move(pre_ops);
+          set_replace(li.v, std::move(pre_ops));
           ++n_loops;
           done = true;
         } else {
           keep_loop();
         }
       } else {
-        const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
+        const ValueId tile_iv = lp_add_value(m, Type::scalar(Elem::I32));
         const double step_d = (double)tile_n;
-        const auto c_step = new_const(m, Type::scalar(Elem::I32), &step_d);
-        pre_ops.push_back(c_step.first);
-        const ValueId tile_base = add_value(m, Type::scalar(Elem::I32));
-        loop_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
-                                  {tile_iv, c_step.second}, {tile_base}));
+        const ValueId c_step =
+            lp_emit_const(m, pre_ops, Type::scalar(Elem::I32), &step_d);
+        const ValueId tile_base = lp_emit_val_op(
+            m, loop_ops, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+            {tile_iv, c_step}, Type::scalar(Elem::I32));
         sm_ok = emit_range(tile_n, 0, q * tile_n, tile_base, loop_ops, pre_ops,
                            dummy_slots, dummy_il, shared_uniform) &&
                 emit_tails();
         if (sm_ok) {
-          loop_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+          loop_ops.push_back(lp_add_op(m, OpKind::Yield, 0, {}, {}));
           const RegionId body_r{(uint32_t)m.regions.size()};
           m.regions.emplace_back();
           m.region(body_r).args = {tile_iv};
           m.region(body_r).ops = std::move(loop_ops);
           const double q_lo = 0.0, q_hi = (double)(q - 1);
-          const auto c_lo = new_const(m, Type::scalar(Elem::I32), &q_lo);
-          const auto c_hi = new_const(m, Type::scalar(Elem::I32), &q_hi);
+          const auto c_lo = lp_new_const(m, Type::scalar(Elem::I32), &q_lo);
+          const auto c_hi = lp_new_const(m, Type::scalar(Elem::I32), &q_hi);
           pre_ops.push_back(c_lo.first);
           pre_ops.push_back(c_hi.first);
           const OpId fl =
-              add_op(m, OpKind::For, 0, {c_lo.second, c_hi.second}, {});
+              lp_add_op(m, OpKind::For, 0, {c_lo.second, c_hi.second}, {});
           m.set_op_region(fl, body_r, 1);
           pre_ops.push_back(fl);
           pre_ops.insert(pre_ops.end(), tail_ops.begin(), tail_ops.end());
-          replace[li.v] = std::move(pre_ops);
+          set_replace(li.v, std::move(pre_ops));
           ++n_loops;
           done = true;
         } else {
@@ -2680,7 +2879,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       vector<OpId> emitted;
       vector<ValueId> slot_value((size_t)loop.n_out);
       vector<Interleave> interleaves;
-      std::unordered_map<uint32_t, std::pair<ValueId, bool>> uniform;
+      DenseUniformMap uniform;
       if (!emit_range(trip, 0, 0, ValueId{}, emitted, emitted, slot_value,
                       interleaves, uniform)) {
         keep_loop();
@@ -2692,10 +2891,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         if (same_shape(m.type(v), m.type(out))) {
           rm.set(out, v);
         } else {
-          emitted.push_back(add_op(m, OpKind::Reshape, 0, {v}, {out}));
+          emitted.push_back(lp_add_op(m, OpKind::Reshape, 0, {v}, {out}));
         }
       }
-      replace[li.v] = std::move(emitted);
+      set_replace(li.v, std::move(emitted));
       ++n_loops;
     }
   }
@@ -2706,11 +2905,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
   for (RegionId r : regions) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
-      const auto it = replace.find(oi.v);
-      if (it == replace.end())
+      if (oi.v >= has_replace.size() || !has_replace[oi.v])
         ops.push_back(oi);
       else
-        ops.insert(ops.end(), it->second.begin(), it->second.end());
+        ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
     }
     m.region(r).ops = std::move(ops);
   }
@@ -2785,8 +2983,11 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     vector<OpId> adds, calls;
   };
   vector<Chain> chains;
+  vector<size_t> tail(m.types.size(), ~size_t{0});
+  vector<uint32_t> tail_keys;
   for (RegionId r : I.regions) {
-    std::unordered_map<uint32_t, size_t> tail;  // a_k -> its chain
+    for (uint32_t tk : tail_keys) tail[tk] = ~size_t{0};
+    tail_keys.clear();
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
       if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Add ||
@@ -2797,23 +2998,24 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
       if (!call.valid() || I.op_region[call.v] != r || len(m, y) != 1 ||
           len(m, x) != 1 || !f64(m, x) || !f64(m, y))
         continue;
-      const auto it = tail.find(x.v);
+      const size_t t_idx = x.v < tail.size() ? tail[x.v] : ~size_t{0};
       size_t ch;
-      if (it != tail.end() && I.n_uses(x) == 1 &&
-          same_call(chains[it->second].calls[0], call) &&
-          chains[it->second].calls.size() < kMaxLanes) {
-        ch = it->second;
-        tail.erase(it);
+      if (t_idx != ~size_t{0} && I.n_uses(x) == 1 &&
+          same_call(chains[t_idx].calls[0], call) &&
+          chains[t_idx].calls.size() < kMaxLanes) {
+        ch = t_idx;
+        tail[x.v] = ~size_t{0};
       } else {
         ch = chains.size();
         chains.push_back(Chain{r, x, {}, {}});
       }
       chains[ch].adds.push_back(oi);
       chains[ch].calls.push_back(call);
+      if (tail[y.v] == ~size_t{0}) tail_keys.push_back(y.v);
       tail[y.v] = ch;
     }
   }
-  std::unordered_map<uint32_t, vector<OpId>> before;  // a_n -> new ops
+  vector<vector<OpId>> before(m.num_ops());  // a_n -> new ops
   vector<uint8_t> drop(m.num_ops(), 0);
   int n_chains = 0;
   for (const Chain& c : chains) {
@@ -2821,7 +3023,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     if ((int64_t)n <= kPlainSumMax) continue;
     // Nothing between the first call and the last add may throw or have
     // an effect, except the chain's own calls.
-    std::unordered_set<uint32_t> own;
+    DenseBitSet own;
     for (OpId call : c.calls) own.insert(call.v);
     for (OpId add : c.adds) own.insert(add.v);
     const vector<OpId>& ops = m.region(c.region).ops;
@@ -2859,8 +3061,8 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     // Build a vector (or shared scalar) for a column of `n` scalar lane values,
     // recursively vectorizing pure elementwise ops (Cmp, Select, Unary, Binary,
     // Ternary, Cast) instead of emitting a raw Concat of scalar ops.
-    std::function<ValueId(const vector<ValueId>&, int)> vectorize_col =
-        [&](const vector<ValueId>& col, int depth) -> ValueId {
+    auto vectorize_col = [&](auto&& self, const vector<ValueId>& col,
+                             int depth) -> ValueId {
       bool equal = true, consts = true;
       vector<double> xs(n);
       for (size_t l = 0; l < n; ++l) {
@@ -2870,9 +3072,9 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
       if (equal) return col[0];
       const Elem elem = m.type(col[0]).elem;
       if (consts) {
-        const auto cv = new_const(m, Type::vec((int32_t)n, elem), xs.data());
-        emitted.push_back(cv.first);
-        return cv.second;
+        const ValueId cv =
+            lp_emit_const(m, emitted, Type::vec((int32_t)n, elem), xs.data());
+        return cv;
       }
       if (depth < 16) {
         const OpId d0 = I.def(col[0]);
@@ -2913,7 +3115,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
               vector<ValueId> sub_col(n);
               for (size_t l = 0; l < n; ++l)
                 sub_col[l] = m.in(m.op(I.def(col[l])), j);
-              const ValueId sv = vectorize_col(sub_col, depth + 1);
+              const ValueId sv = self(self, sub_col, depth + 1);
               if (!sv.valid()) {
                 ok_sub = false;
                 break;
@@ -2930,17 +3132,17 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
                 if (!bcast_ok && len(m, v) == 1) {
                   Type bt = Type::vec((int32_t)n, m.type(v).elem);
                   bt.flags = (uint8_t)(m.type(v).flags & kStaticVar);
-                  const ValueId bv = add_value(m, bt);
-                  emitted.push_back(add_op(m, OpKind::Broadcast, 0, {v}, {bv}));
+                  const ValueId bv =
+                      lp_emit_val_op(m, emitted, OpKind::Broadcast, 0, {v}, bt);
                   v = bv;
                 }
                 sv_flags |= (uint8_t)(m.type(v).flags & kStaticVar);
               }
               Type rt = Type::vec((int32_t)n, elem);
               rt.flags = sv_flags;
-              const ValueId rv = add_value(m, rt);
-              emitted.push_back(add_op(m, op0.kind, op0.sub, sub_ins, {rv},
-                                       op0.aux, op0.law, op0.flags));
+              const ValueId rv =
+                  lp_emit_val_op_vi(m, emitted, op0.kind, op0.sub, sub_ins, rt,
+                                    op0.aux, op0.law, op0.flags);
               return rv;
             }
             if (ok_sub && !any_vec) return col[0];
@@ -2953,14 +3155,14 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
       for (ValueId x : col) sv |= (uint8_t)(m.type(x).flags & kStaticVar);
       Type t = Type::vec((int32_t)n);
       t.flags = sv;
-      const ValueId v = add_value(m, t);
-      emitted.push_back(add_op(m, OpKind::Concat, 0, col, {v}));
+      const ValueId v =
+          lp_emit_val_op_vi(m, emitted, OpKind::Concat, 0, col, t);
       return v;
     };
     for (int k = 0; k < first.n_in; ++k) {
       vector<ValueId> col(n);
       for (size_t l = 0; l < n; ++l) col[l] = m.in(m.op(c.calls[l]), k);
-      const ValueId v = vectorize_col(col, 0);
+      const ValueId v = vectorize_col(vectorize_col, col, 0);
       ins.push_back(v);
       lens.push_back(len(m, v));
       flags |= (uint8_t)(m.type(v).flags & kStaticVar);
@@ -2977,19 +3179,19 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
       continue;
     s.adjoint_mask = site0.adjoint_mask;
     const bool throws = s.may_throw;
-    m.sites.push_back(std::move(s));
+    lp_push_site(m, std::move(s));
     Type lt = Type::scalar();
     lt.flags = flags;
-    const ValueId lp = add_value(m, lt);
-    emitted.push_back(
-        add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, {lp},
-               (uint32_t)m.sites.size() - 1, 0, throws ? kMayThrow : 0));
+    const ValueId lp = lp_emit_val_op_vi(
+        m, emitted, OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, lt,
+        (uint32_t)m.sites.size() - 1, 0, throws ? kMayThrow : 0);
     const OpId last = c.adds.back();
     const Op last_op = m.op(last);
     m.operands[last_op.first_in] = c.head;
     m.operands[last_op.first_in + 1] = lp;
     for (OpId call : c.calls) drop[call.v] = 1;
     for (size_t k = 0; k + 1 < n; ++k) drop[c.adds[k].v] = 1;
+    if (last.v >= before.size()) before.resize(last.v + 1);
     before[last.v] = std::move(emitted);
     ++n_chains;
   }
@@ -3001,9 +3203,8 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     vector<OpId> out;
     for (OpId oi : m.region(r).ops) {
       if (oi.v < drop.size() && drop[oi.v]) continue;
-      const auto it = before.find(oi.v);
-      if (it != before.end())
-        out.insert(out.end(), it->second.begin(), it->second.end());
+      if (oi.v < before.size() && !before[oi.v].empty())
+        out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
       out.push_back(oi);
     }
     m.region(r).ops = std::move(out);
@@ -3050,12 +3251,12 @@ bool costly_binary(BinaryOp op) {
 int distinct_data_operands(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx);
   int done = 0;
-  std::function<void(RegionId)> walk = [&](RegionId r) {
+  auto walk = [&](auto&& self, RegionId r) -> void {
     vector<OpId> ops;
     ops.reserve(m.region(r).ops.size());
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       ops.push_back(oi);
       if (op.kind != OpKind::Binary || op.n_in != 2 || op.n_out != 1 ||
           !costly_binary((BinaryOp)op.sub))
@@ -3076,31 +3277,50 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
       if (c_at < 0 || len(m, m.in(op, 1 - c_at)) != 1) continue;
       const ValueId c = m.in(op, c_at);
       const double* cv = &m.pool[m.op(I.def(c)).aux];
-      std::unordered_map<uint64_t, int32_t> slot;
-      vector<double> uniq;
-      vector<double> idx((size_t)n);
+      vector<std::pair<uint64_t, int64_t>> tagged((size_t)n);
       for (int64_t e = 0; e < n; ++e) {
         uint64_t bits;
         std::memcpy(&bits, &cv[e], sizeof bits);
-        const auto [it, fresh] = slot.try_emplace(bits, (int32_t)uniq.size());
-        if (fresh) uniq.push_back(cv[e]);
-        idx[(size_t)e] = it->second;
+        tagged[(size_t)e] = {bits, e};
       }
-      const int64_t d = (int64_t)uniq.size();
+      std::sort(tagged.begin(), tagged.end());
+      vector<int64_t> first_pos;
+      vector<int32_t> slot_of((size_t)n);
+      for (size_t i = 0; i < (size_t)n; ++i) {
+        if (i == 0 || tagged[i].first != tagged[i - 1].first)
+          first_pos.push_back(tagged[i].second);
+        slot_of[(size_t)tagged[i].second] = (int32_t)(first_pos.size() - 1);
+      }
+      const int64_t d = (int64_t)first_pos.size();
       if (d * kDistinctDataShare > n) continue;
+      // Remap slot IDs to first-seen order so IR matches original behavior.
+      vector<int64_t> sorted_first = first_pos;
+      std::sort(sorted_first.begin(), sorted_first.end());
+      vector<int32_t> remap_slot((size_t)d);
+      for (int64_t s = 0; s < d; ++s) {
+        const auto it = std::lower_bound(
+            sorted_first.begin(), sorted_first.end(), first_pos[(size_t)s]);
+        remap_slot[(size_t)s] = (int32_t)(it - sorted_first.begin());
+      }
+      vector<double> uniq((size_t)d);
+      for (int64_t u_idx = 0; u_idx < d; ++u_idx)
+        uniq[(size_t)u_idx] = cv[sorted_first[(size_t)u_idx]];
+      vector<double> idx((size_t)n);
+      for (int64_t e = 0; e < n; ++e)
+        idx[(size_t)e] = remap_slot[(size_t)slot_of[(size_t)e]];
       Type ut = Type::vec((int32_t)d);
       ut.flags = m.type(c).flags;
-      const ValueId u = add_value(m, ut);
-      const OpId uc = const_op_for(m, u, uniq.data());
+      const ValueId u = lp_add_value(m, ut);
+      const OpId uc = lp_const_op_for(m, u, uniq.data());
       Type st = Type::vec((int32_t)d);
       st.flags = yt.flags;
-      const ValueId s = add_value(m, st);
+      const ValueId s = lp_add_value(m, st);
       vector<ValueId> ins{m.in(op, 0), m.in(op, 1)};
       ins[(size_t)c_at] = u;
-      const OpId small =
-          add_op(m, OpKind::Binary, op.sub, ins, {s}, op.aux, op.law, op.flags);
+      const OpId small = lp_add_op_vi(m, OpKind::Binary, op.sub, ins, {s},
+                                      op.aux, op.law, op.flags);
       const auto ic =
-          new_const(m, Type::vec((int32_t)n, Elem::I32), idx.data());
+          lp_new_const(m, Type::vec((int32_t)n, Elem::I32), idx.data());
       // The op itself becomes the Gather, so that its output keeps its id.
       Op g = op;
       g.kind = OpKind::Gather;
@@ -3115,11 +3335,10 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
     }
     m.region(r).ops = std::move(ops);
   };
-  walk(m.functions[fn_idx].body);
+  walk(walk, m.functions[fn_idx].body);
   return done;
 }
-void clone_region(Module& m, RegionId src, RegionId dst,
-                  std::unordered_map<uint32_t, ValueId>& vmap);
+void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap);
 
 // Fixed-width tile size for strip-mining eligible runtime-trip For loops.
 // Must be a power of 2 >= kUnaryKernelMinLen and >= kPairwiseBlock.
@@ -3139,7 +3358,16 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       m.functions[fn_idx].role == FunctionRole::LogProb;
   const FnInfo I = analyze(m, fn_idx);
   const int64_t B = kRuntimeStripTile;
-  std::unordered_map<uint32_t, vector<OpId>> replace;
+  vector<vector<OpId>> replace(m.num_ops());
+  vector<uint8_t> has_replace(m.num_ops(), 0);
+  auto set_replace = [&](uint32_t oi, vector<OpId> seq) {
+    if (oi >= replace.size()) {
+      replace.resize(oi + 1);
+      has_replace.resize(oi + 1, 0);
+    }
+    replace[oi] = std::move(seq);
+    has_replace[oi] = 1;
+  };
   Remap rm;
   int n_loops = 0;
 
@@ -3210,8 +3438,8 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       uint8_t law;
     };
     vector<RedSlot> reds((size_t)loop.n_out);
-    std::unordered_set<uint32_t> red_ops;
-    std::unordered_set<uint32_t> acc_vals;
+    DenseBitSet red_ops;
+    DenseBitSet acc_vals;
     bool reds_ok = true;
     for (int k = 0; k < loop.n_out && reds_ok; ++k) {
       const ValueId acc = body_args[(size_t)k + 1];
@@ -3310,13 +3538,16 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     };
 
     // Pass 1: validate all Extracts and collect pure affine index ops.
-    std::unordered_set<uint32_t> index_only_ops;
+    DenseBitSet index_only_ops;
     struct ExtractInfo {
       ValueId container;
       AffineBase base;
       int64_t clen = 0;
+      bool valid = false;
     };
-    std::unordered_map<uint32_t, ExtractInfo> extracts;
+    vector<ExtractInfo> extracts;
+    vector<uint32_t> extract_ids;
+    bool any_extract = false;
     bool body_ok = true;
     for (OpId oi : body_ops) {
       if (oi == yield_op || red_ops.count(oi.v)) continue;
@@ -3350,7 +3581,10 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           break;
         }
       }
-      extracts[oi.v] = {cont, ab, ct.size()};
+      if (oi.v >= extracts.size()) extracts.resize(oi.v + 1);
+      if (!extracts[oi.v].valid) extract_ids.push_back(oi.v);
+      extracts[oi.v] = {cont, ab, ct.size(), true};
+      any_extract = true;
       if (idx != iv) {
         const OpId id = I.def(idx);
         if (id.valid() && I.op_region[id.v] == body_r) {
@@ -3366,13 +3600,14 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         }
       }
     }
-    if (!body_ok || extracts.empty()) continue;
+    if (!body_ok || !any_extract) continue;
 
     // Pass 2: validate all remaining body ops.
     int non_extract_throwers = 0;
     bool has_density_kernel = false;
     for (OpId oi : body_ops) {
-      if (oi == yield_op || red_ops.count(oi.v) || extracts.count(oi.v) ||
+      if (oi == yield_op || red_ops.count(oi.v) ||
+          (oi.v < extracts.size() && extracts[oi.v].valid) ||
           index_only_ops.count(oi.v))
         continue;
       const Op op = m.op(oi);
@@ -3463,9 +3698,8 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     vector<OpId> pre_ops;
     auto mk_i32 = [&](int64_t val) {
       const double d = (double)val;
-      const auto c = new_const(m, Type::scalar(Elem::I32), &d);
-      pre_ops.push_back(c.first);
-      return c.second;
+      const ValueId c = lp_emit_const(m, pre_ops, Type::scalar(Elem::I32), &d);
+      return c;
     };
     const ValueId c0_i = mk_i32(0);
     const ValueId c1_i = mk_i32(1);
@@ -3475,20 +3709,20 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     // Build overflow-free runtime guard `can_tile`.
     auto and_cond = [&](ValueId acc, ValueId next) {
       if (!acc.valid()) return next;
-      const ValueId out = add_value(m, Type::scalar(Elem::I32));
-      pre_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
-                               {acc, next}, {out}));
+      const ValueId out =
+          lp_emit_val_op(m, pre_ops, OpKind::Binary, (uint16_t)BinaryOp::And,
+                         {acc, next}, Type::scalar(Elem::I32));
       return out;
     };
     auto cmp_i = [&](CmpOp op, ValueId a, ValueId b) {
-      const ValueId out = add_value(m, Type::scalar(Elem::I32));
-      pre_ops.push_back(add_op(m, OpKind::Cmp, (uint16_t)op, {a, b}, {out}));
+      const ValueId out = lp_emit_val_op(m, pre_ops, OpKind::Cmp, (uint16_t)op,
+                                         {a, b}, Type::scalar(Elem::I32));
       return out;
     };
     // lo >= 0 && lo <= hi && hi >= (B - 1) && lo <= hi - (B - 1)
-    const ValueId hi_m_bm1 = add_value(m, Type::scalar(Elem::I32));
-    pre_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
-                             {hi, c_bm1}, {hi_m_bm1}));
+    const ValueId hi_m_bm1 =
+        lp_emit_val_op(m, pre_ops, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                       {hi, c_bm1}, Type::scalar(Elem::I32));
     ValueId can_tile = cmp_i(CmpOp::Ge, lo, c0_i);
     can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, lo, hi));
     can_tile = and_cond(can_tile, cmp_i(CmpOp::Ge, hi, c_bm1));
@@ -3508,10 +3742,20 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         return clen < o.clen;
       }
     };
-    std::set<GuardKey> guarded;
-    for (const auto& [_, ex] : extracts) {
+    vector<GuardKey> guarded;
+    for (uint32_t eoi : extract_ids) {
+      const auto& ex = extracts[eoi];
       const GuardKey gk{ex.base.is_const, ex.base.c, ex.base.v.v, ex.clen};
-      if (!guarded.insert(gk).second) continue;
+      bool seen_gk = false;
+      for (const auto& prev : guarded) {
+        if (prev.is_const == gk.is_const && prev.c == gk.c && prev.v == gk.v &&
+            prev.clen == gk.clen) {
+          seen_gk = true;
+          break;
+        }
+      }
+      if (seen_gk) continue;
+      guarded.push_back(gk);
       if (ex.base.is_const) {
         if (ex.base.c < 0)
           can_tile =
@@ -3522,9 +3766,9 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         const ValueId bv = ex.base.v;
         const ValueId max_b = mk_i32(ex.clen - B);
         const ValueId lm1 = mk_i32(ex.clen - 1);
-        const ValueId hi_cap = add_value(m, Type::scalar(Elem::I32));
-        pre_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
-                                 {lm1, bv}, {hi_cap}));
+        const ValueId hi_cap =
+            lp_emit_val_op(m, pre_ops, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                           {lm1, bv}, Type::scalar(Elem::I32));
         can_tile = and_cond(can_tile, cmp_i(CmpOp::Ge, bv, c0_i));
         can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, bv, max_b));
         can_tile = and_cond(can_tile, cmp_i(CmpOp::Le, hi, hi_cap));
@@ -3534,15 +3778,15 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     // Build `then` region: tiled B-lane For(t = 0..q) + overflow-free epilogue.
     vector<OpId> then_ops;
     // span_m_b = (hi - (B - 1)) - lo, guaranteed in [0, INT32_MAX - (B - 1)].
-    const ValueId span_m_b = add_value(m, Type::scalar(Elem::I32));
-    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::ISub,
-                              {hi_m_bm1, lo}, {span_m_b}));
-    const ValueId q_val = add_value(m, Type::scalar(Elem::I32));
-    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IDiv,
-                              {span_m_b, c_b}, {q_val}));
+    const ValueId span_m_b =
+        lp_emit_val_op(m, then_ops, OpKind::Binary, (uint16_t)BinaryOp::ISub,
+                       {hi_m_bm1, lo}, Type::scalar(Elem::I32));
+    const ValueId q_val =
+        lp_emit_val_op(m, then_ops, OpKind::Binary, (uint16_t)BinaryOp::IDiv,
+                       {span_m_b, c_b}, Type::scalar(Elem::I32));
 
     // Tile loop body (t = 0 .. q inclusive).
-    const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
+    const ValueId tile_iv = lp_add_value(m, Type::scalar(Elem::I32));
     vector<ValueId> tile_body_args = {tile_iv};
     vector<ValueId> tile_inits;
     vector<ValueId> tile_outs;
@@ -3550,19 +3794,19 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       const ValueId init_v = m.in(loop, k + 2);
       Type st = Type::scalar(Elem::F64);
       st.flags = (uint8_t)(m.type(init_v).flags & kStaticVar);
-      tile_body_args.push_back(add_value(m, st));
+      tile_body_args.push_back(lp_add_value(m, st));
       tile_inits.push_back(init_v);
       Type ot = Type::scalar(Elem::F64);
       ot.flags = (uint8_t)(m.type(m.out(loop, k)).flags & kStaticVar);
-      tile_outs.push_back(add_value(m, ot));
+      tile_outs.push_back(lp_add_value(m, ot));
     }
     vector<OpId> tile_ops;
-    const ValueId t_off = add_value(m, Type::scalar(Elem::I32));
-    tile_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
-                              {tile_iv, c_b}, {t_off}));
-    const ValueId k0 = add_value(m, Type::scalar(Elem::I32));
-    tile_ops.push_back(
-        add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd, {lo, t_off}, {k0}));
+    const ValueId t_off =
+        lp_emit_val_op(m, tile_ops, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                       {tile_iv, c_b}, Type::scalar(Elem::I32));
+    const ValueId k0 =
+        lp_emit_val_op(m, tile_ops, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                       {lo, t_off}, Type::scalar(Elem::I32));
 
     // Cache Gather(kGatherRun) per (container, base) and scalar broadcasts.
     struct GatherKey {
@@ -3577,9 +3821,9 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         return v < o.v;
       }
     };
-    std::map<GatherKey, ValueId> gather_cache;
-    std::unordered_map<uint32_t, ValueId> vec;
-    std::unordered_map<uint32_t, ValueId> spread;
+    vector<std::pair<GatherKey, ValueId>> gather_cache;
+    DenseValueIdMap vec;
+    DenseValueIdMap spread;
     ValueId zero_index{};
     auto lane_type = [&](Elem e, uint8_t flags) {
       Type t = Type::vec((int32_t)B, e);
@@ -3587,9 +3831,8 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       return t;
     };
     auto operand = [&](ValueId v, ValueId* out, bool lane_op) -> bool {
-      const auto it = vec.find(v.v);
-      if (it != vec.end()) {
-        *out = it->second;
+      if (const ValueId vv = vec.get(v.v); vv.valid()) {
+        *out = vv;
         return true;
       }
       if (!outside(v) || len(m, v) != 1) return false;
@@ -3598,14 +3841,13 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         if (!g.valid()) {
           if (!zero_index.valid()) {
             const vector<double> zeros((size_t)B, 0.0);
-            const auto c =
-                new_const(m, Type::vec((int32_t)B, Elem::I32), zeros.data());
-            pre_ops.push_back(c.first);
-            zero_index = c.second;
+            const ValueId c = lp_emit_const(
+                m, pre_ops, Type::vec((int32_t)B, Elem::I32), zeros.data());
+            zero_index = c;
           }
-          g = add_value(m, lane_type(m.type(v).elem, m.type(v).flags));
+          g = lp_add_value(m, lane_type(m.type(v).elem, m.type(v).flags));
           tile_ops.push_back(
-              add_op(m, OpKind::Gather, 0, {v, zero_index}, {g}));
+              lp_add_op(m, OpKind::Gather, 0, {v, zero_index}, {g}));
         }
         *out = g;
         return true;
@@ -3620,27 +3862,40 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         continue;
       const Op op = m.op(oi);
       if (op.kind == OpKind::Extract) {
-        const ExtractInfo& ex = extracts.at(oi.v);
+        const ExtractInfo& ex = extracts[oi.v];
         const GatherKey gk{ex.container.v, ex.base.is_const, ex.base.c,
                            ex.base.v.v};
-        ValueId& g = gather_cache[gk];
+        ValueId* gp = nullptr;
+        for (auto& kv : gather_cache) {
+          if (kv.first.cont == gk.cont && kv.first.is_const == gk.is_const &&
+              kv.first.c == gk.c && kv.first.v == gk.v) {
+            gp = &kv.second;
+            break;
+          }
+        }
+        if (!gp) {
+          gather_cache.push_back({gk, ValueId{}});
+          gp = &gather_cache.back().second;
+        }
+        ValueId& g = *gp;
         if (!g.valid()) {
           ValueId start = k0;
           if (ex.base.is_const && ex.base.c != 0) {
-            start = add_value(m, Type::scalar(Elem::I32));
-            tile_ops.push_back(add_op(m, OpKind::Binary,
-                                      (uint16_t)BinaryOp::IAdd,
-                                      {k0, mk_i32(ex.base.c)}, {start}));
+            start = lp_add_value(m, Type::scalar(Elem::I32));
+            tile_ops.push_back(lp_add_op(m, OpKind::Binary,
+                                         (uint16_t)BinaryOp::IAdd,
+                                         {k0, mk_i32(ex.base.c)}, {start}));
           } else if (!ex.base.is_const) {
-            start = add_value(m, Type::scalar(Elem::I32));
-            tile_ops.push_back(add_op(m, OpKind::Binary,
-                                      (uint16_t)BinaryOp::IAdd, {k0, ex.base.v},
-                                      {start}));
+            start = lp_add_value(m, Type::scalar(Elem::I32));
+            tile_ops.push_back(lp_add_op(m, OpKind::Binary,
+                                         (uint16_t)BinaryOp::IAdd,
+                                         {k0, ex.base.v}, {start}));
           }
-          g = add_value(m, lane_type(Elem::F64, m.type(ex.container).flags));
+          g = lp_add_value(m, lane_type(Elem::F64, m.type(ex.container).flags));
           // Proven in-bounds by `can_tile`; clear kMayThrow.
-          tile_ops.push_back(add_op(m, OpKind::Gather, 0, {ex.container, start},
-                                    {g}, 0, kGatherRun, 0));
+          tile_ops.push_back(lp_add_op(m, OpKind::Gather, 0,
+                                       {ex.container, start}, {g}, 0,
+                                       kGatherRun, 0));
         }
         vec[m.out(op, 0).v] = g;
         continue;
@@ -3651,7 +3906,8 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           emit_ok = false;
           break;
         }
-        tile_ops.push_back(add_op(m, OpKind::TargetAdd, 0, {v}, {}, 0, op.law));
+        tile_ops.push_back(
+            lp_add_op(m, OpKind::TargetAdd, 0, {v}, {}, 0, op.law));
         continue;
       }
       if (op.kind == OpKind::CallKernel) {
@@ -3680,12 +3936,11 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
           emit_ok = false;
           break;
         }
-        m.sites.push_back(std::move(s));
+        lp_push_site(m, std::move(s));
         const ValueId w =
-            add_value(m, lane_type(Elem::F64, m.type(m.out(op, 0)).flags));
-        tile_ops.push_back(add_op(m, OpKind::CallKernel, op.sub, ins, {w},
-                                  (uint32_t)m.sites.size() - 1, op.law,
-                                  op.flags));
+            lp_emit_val_op_vi(m, tile_ops, OpKind::CallKernel, op.sub, ins,
+                              lane_type(Elem::F64, m.type(m.out(op, 0)).flags),
+                              (uint32_t)m.sites.size() - 1, op.law, op.flags);
         vec[m.out(op, 0).v] = w;
         continue;
       }
@@ -3713,37 +3968,35 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         break;
       }
       const ValueId w =
-          add_value(m, lane_type(m.type(out0).elem, m.type(out0).flags));
+          lp_add_value(m, lane_type(m.type(out0).elem, m.type(out0).flags));
       const uint8_t flags =
           keep_unspread ? (uint8_t)(op.flags & ~kMayThrow) : op.flags;
       tile_ops.push_back(
-          add_op(m, op.kind, op.sub, ins, {w}, op.aux, op.law, flags));
+          lp_add_op_vi(m, op.kind, op.sub, ins, {w}, op.aux, op.law, flags));
       vec[out0.v] = w;
     }
 
     vector<ValueId> tile_yields;
     for (int k = 0; k < loop.n_out && emit_ok; ++k) {
       const RedSlot& rs = reds[(size_t)k];
-      const auto it = vec.find(rs.lane.v);
-      if (it == vec.end() || len(m, it->second) != B) {
+      const ValueId lane_v = vec.get(rs.lane.v);
+      if (!lane_v.valid() || len(m, lane_v) != B) {
         emit_ok = false;
         break;
       }
-      const ValueId lane_v = it->second;
       Type red_t = Type::scalar(Elem::F64);
       red_t.flags = (uint8_t)(m.type(lane_v).flags & kStaticVar);
-      const ValueId tile_red = add_value(m, red_t);
+      const ValueId tile_red = lp_add_value(m, red_t);
       // Reassociates acc + sum(tile), matching the associative-sum contract
       // used by static density merging (merge_density_chains) in this file.
-      tile_ops.push_back(add_op(m, OpKind::Reduce, (uint16_t)ReduceOp::Sum,
-                                {lane_v}, {tile_red}, 0,
-                                (uint8_t)SumGrouping::Pairwise, 0));
+      tile_ops.push_back(lp_add_op(m, OpKind::Reduce, (uint16_t)ReduceOp::Sum,
+                                   {lane_v}, {tile_red}, 0,
+                                   (uint8_t)SumGrouping::Pairwise, 0));
       Type acc_t = Type::scalar(Elem::F64);
       acc_t.flags = (uint8_t)(m.type(m.out(loop, k)).flags & kStaticVar);
-      const ValueId next_acc = add_value(m, acc_t);
-      tile_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
-                                {tile_body_args[(size_t)k + 1], tile_red},
-                                {next_acc}, 0, rs.law));
+      const ValueId next_acc = lp_emit_val_op(
+          m, tile_ops, OpKind::Binary, (uint16_t)BinaryOp::Add,
+          {tile_body_args[(size_t)k + 1], tile_red}, acc_t, 0, rs.law);
       tile_yields.push_back(next_acc);
     }
 
@@ -3752,7 +4005,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       continue;
     }
 
-    tile_ops.push_back(add_op(m, OpKind::Yield, 0, tile_yields, {}));
+    tile_ops.push_back(lp_add_op_vi(m, OpKind::Yield, 0, tile_yields, {}));
     const RegionId tile_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     m.region(tile_r).args = std::move(tile_body_args);
@@ -3762,32 +4015,32 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     tile_for_ins.insert(tile_for_ins.end(), tile_inits.begin(),
                         tile_inits.end());
     const OpId tile_for =
-        add_op(m, OpKind::For, 0, tile_for_ins, tile_outs, 0, 0, 0);
+        lp_add_op_vv(m, OpKind::For, 0, tile_for_ins, tile_outs, 0, 0, 0);
     m.set_op_region(tile_for, tile_r, 1);
     then_ops.push_back(tile_for);
 
     // Overflow-free epilogue:
     //   done_last = lo + q * B + (B - 1)   (<= hi <= INT32_MAX)
     //   if (done_last < hi) run scalar For(done_last + 1 .. hi, tile_outs)
-    const ValueId qb = add_value(m, Type::scalar(Elem::I32));
-    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IMul,
-                              {q_val, c_b}, {qb}));
-    const ValueId rem_base = add_value(m, Type::scalar(Elem::I32));
-    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                              {lo, qb}, {rem_base}));
-    const ValueId done_last = add_value(m, Type::scalar(Elem::I32));
-    then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                              {rem_base, c_bm1}, {done_last}));
-    const ValueId has_rem = add_value(m, Type::scalar(Elem::I32));
-    then_ops.push_back(add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Lt,
-                              {done_last, hi}, {has_rem}));
+    const ValueId qb =
+        lp_emit_val_op(m, then_ops, OpKind::Binary, (uint16_t)BinaryOp::IMul,
+                       {q_val, c_b}, Type::scalar(Elem::I32));
+    const ValueId rem_base =
+        lp_emit_val_op(m, then_ops, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                       {lo, qb}, Type::scalar(Elem::I32));
+    const ValueId done_last =
+        lp_emit_val_op(m, then_ops, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                       {rem_base, c_bm1}, Type::scalar(Elem::I32));
+    const ValueId has_rem =
+        lp_emit_val_op(m, then_ops, OpKind::Cmp, (uint16_t)CmpOp::Lt,
+                       {done_last, hi}, Type::scalar(Elem::I32));
 
     // Epilogue `then`: scalar For(rem_lo..hi) carrying tile_outs.
     vector<OpId> epi_then_ops;
-    const ValueId rem_lo = add_value(m, Type::scalar(Elem::I32));
-    epi_then_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                                  {done_last, c1_i}, {rem_lo}));
-    std::unordered_map<uint32_t, ValueId> epi_vmap;
+    const ValueId rem_lo = lp_emit_val_op(
+        m, epi_then_ops, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+        {done_last, c1_i}, Type::scalar(Elem::I32));
+    DenseValueMap epi_vmap;
     const RegionId epi_for_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     clone_region(m, body_r, epi_for_r, epi_vmap);
@@ -3795,14 +4048,14 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     epi_for_ins.insert(epi_for_ins.end(), tile_outs.begin(), tile_outs.end());
     vector<ValueId> epi_for_outs, epi_if_outs;
     for (int k = 0; k < loop.n_out; ++k) {
-      epi_for_outs.push_back(add_value(m, m.type(m.out(loop, k))));
-      epi_if_outs.push_back(add_value(m, m.type(m.out(loop, k))));
+      epi_for_outs.push_back(lp_add_value(m, m.type(m.out(loop, k))));
+      epi_if_outs.push_back(lp_add_value(m, m.type(m.out(loop, k))));
     }
-    const OpId epi_for =
-        add_op(m, OpKind::For, 0, epi_for_ins, epi_for_outs, 0, 0, loop.flags);
+    const OpId epi_for = lp_add_op_vv(m, OpKind::For, 0, epi_for_ins,
+                                      epi_for_outs, 0, 0, loop.flags);
     m.set_op_region(epi_for, epi_for_r, 1);
     epi_then_ops.push_back(epi_for);
-    epi_then_ops.push_back(add_op(m, OpKind::Yield, 0, epi_for_outs, {}));
+    epi_then_ops.push_back(lp_add_op_vi(m, OpKind::Yield, 0, epi_for_outs, {}));
 
     const RegionId epi_then_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
@@ -3810,11 +4063,11 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     const RegionId epi_else_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     m.region(epi_else_r)
-        .ops.push_back(add_op(m, OpKind::Yield, 0, tile_outs, {}));
-    const OpId epi_if = add_op(m, OpKind::If, 0, {has_rem}, epi_if_outs);
+        .ops.push_back(lp_add_op_vi(m, OpKind::Yield, 0, tile_outs, {}));
+    const OpId epi_if = lp_add_op_iv(m, OpKind::If, 0, {has_rem}, epi_if_outs);
     m.set_op_region(epi_if, epi_then_r, 2);
     then_ops.push_back(epi_if);
-    then_ops.push_back(add_op(m, OpKind::Yield, 0, epi_if_outs, {}));
+    then_ops.push_back(lp_add_op_vi(m, OpKind::Yield, 0, epi_if_outs, {}));
 
     const RegionId then_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
@@ -3823,7 +4076,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     m.region(then_r).ops = std::move(then_ops);
 
     // Outer `else`: cloned original scalar For(lo..hi) untouched.
-    std::unordered_map<uint32_t, ValueId> else_vmap;
+    DenseValueMap else_vmap;
     const RegionId else_for_r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     clone_region(m, body_r, else_for_r, else_vmap);
@@ -3832,22 +4085,23 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       else_for_ins.push_back(m.in(loop, k + 2));
     vector<ValueId> else_for_outs, outer_if_outs;
     for (int k = 0; k < loop.n_out; ++k) {
-      else_for_outs.push_back(add_value(m, m.type(m.out(loop, k))));
-      outer_if_outs.push_back(add_value(m, m.type(m.out(loop, k))));
+      else_for_outs.push_back(lp_add_value(m, m.type(m.out(loop, k))));
+      outer_if_outs.push_back(lp_add_value(m, m.type(m.out(loop, k))));
     }
-    const OpId else_for = add_op(m, OpKind::For, 0, else_for_ins, else_for_outs,
-                                 0, loop.law, loop.flags);
+    const OpId else_for = lp_add_op_vv(m, OpKind::For, 0, else_for_ins,
+                                       else_for_outs, 0, loop.law, loop.flags);
     m.set_op_region(else_for, else_for_r, 1);
-    m.region(else_r).ops = {else_for,
-                            add_op(m, OpKind::Yield, 0, else_for_outs, {})};
+    m.region(else_r).ops = {
+        else_for, lp_add_op_vi(m, OpKind::Yield, 0, else_for_outs, {})};
 
-    const OpId outer_if = add_op(m, OpKind::If, 0, {can_tile}, outer_if_outs);
+    const OpId outer_if =
+        lp_add_op_iv(m, OpKind::If, 0, {can_tile}, outer_if_outs);
     m.set_op_region(outer_if, then_r, 2);
     pre_ops.push_back(outer_if);
 
     for (int k = 0; k < loop.n_out; ++k)
       rm.set(m.out(loop, k), outer_if_outs[(size_t)k]);
-    replace[li.v] = std::move(pre_ops);
+    set_replace(li.v, std::move(pre_ops));
     ++n_loops;
   }
 
@@ -3858,11 +4112,10 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
   for (RegionId r : regions) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
-      const auto it = replace.find(oi.v);
-      if (it == replace.end())
+      if (oi.v >= has_replace.size() || !has_replace[oi.v])
         ops.push_back(oi);
       else
-        ops.insert(ops.end(), it->second.begin(), it->second.end());
+        ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
     }
     m.region(r).ops = std::move(ops);
   }
@@ -4136,8 +4389,8 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
       }
       const uint8_t ta_flags = (uint8_t)(kEffect | (ta.flags & kNoAdjoint));
       new_body_ops.push_back(
-          add_op(m, OpKind::TargetAdd, 0, {lane}, {}, 0, 0, ta_flags));
-      new_body_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+          lp_add_op(m, OpKind::TargetAdd, 0, {lane}, {}, 0, 0, ta_flags));
+      new_body_ops.push_back(lp_add_op(m, OpKind::Yield, 0, {}, {}));
       m.region(new_body_r).ops = std::move(new_body_ops);
 
       if (!block_simd_eligible(m, m.functions[fn_idx], new_body_r.v)) {
@@ -4147,8 +4400,8 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
       }
 
       const OpId new_for =
-          add_op(m, OpKind::For, 0, {m.in(old_loop, 0), m.in(old_loop, 1)}, {},
-                 0, old_loop.law, old_loop.flags);
+          lp_add_op(m, OpKind::For, 0, {m.in(old_loop, 0), m.in(old_loop, 1)},
+                    {}, 0, old_loop.law, old_loop.flags);
       m.set_op_region(new_for, new_body_r, 1);
 
       if (!via_if) {
@@ -4161,16 +4414,16 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
           if (oi == loop_oi)
             new_th_ops.push_back(new_for);
           else if (oi == m.region(if_then).ops.back())
-            new_th_ops.push_back(add_op(m, OpKind::Yield, 0, {}, {}));
+            new_th_ops.push_back(lp_add_op(m, OpKind::Yield, 0, {}, {}));
           else
             new_th_ops.push_back(oi);
         }
         m.region(new_th).ops = std::move(new_th_ops);
         const RegionId new_el{(uint32_t)m.regions.size()};
         m.regions.emplace_back();
-        m.region(new_el).ops = {add_op(m, OpKind::Yield, 0, {}, {})};
-        const OpId new_if = add_op(m, OpKind::If, 0, {m.in(prod, 0)}, {}, 0,
-                                   prod.law, prod.flags);
+        m.region(new_el).ops = {lp_add_op(m, OpKind::Yield, 0, {}, {})};
+        const OpId new_if = lp_add_op(m, OpKind::If, 0, {m.in(prod, 0)}, {}, 0,
+                                      prod.law, prod.flags);
         m.set_op_region(new_if, new_th, 2);
         ops[i] = new_if;
       }
@@ -4323,7 +4576,7 @@ ValueId RowEmitter::elementwise(const Op& o, const vector<ValueId>& ins,
 ValueId RowEmitter::call(const Op& o, KernelSite site,
                          const vector<ValueId>& ins, Type out) {
   const bool throws = site.may_throw;
-  m.sites.push_back(std::move(site));
+  lp_push_site(m, std::move(site));
   return op(OpKind::CallKernel, o.sub, ins, out, (uint32_t)m.sites.size() - 1,
             o.law, (uint8_t)(throws ? o.flags : o.flags & ~kMayThrow));
 }
@@ -4379,24 +4632,20 @@ namespace {
 // ---------------------------------------------------------------------------
 // Unrolling small density loops (fast mode)
 
-void clone_region(Module& m, RegionId src, RegionId dst,
-                  std::unordered_map<uint32_t, ValueId>& vmap);
+void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap);
 }  // namespace
 namespace pass_detail {
 // Copies op `oi`: new values for its outputs, new regions (cloned) for its
 // regions, and a new site for a kernel call. Inputs map through `vmap`;
 // values that it does not map stay as they are. Returns the new op.
-OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap) {
-  const auto map = [&](ValueId v) {
-    const auto it = vmap.find(v.v);
-    return it == vmap.end() ? v : it->second;
-  };
+OpId clone_op(Module& m, OpId oi, DenseValueMap& vmap) {
+  const auto map = [&](ValueId v) { return vmap.get_or(v.v, v); };
   const Op op = m.op(oi);
   vector<ValueId> ins, outs;
   for (int k = 0; k < op.n_in; ++k) ins.push_back(map(m.in(op, k)));
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m.out(op, k);
-    const ValueId ny = add_value(m, m.type(y));
+    const ValueId ny = lp_add_value(m, m.type(y));
     vmap[y.v] = ny;
     outs.push_back(ny);
   }
@@ -4413,7 +4662,8 @@ OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap) {
       clone_region(m, op.region_id(k), RegionId{first_region.v + (uint32_t)k},
                    vmap);
   }
-  const OpId no = add_op(m, op.kind, op.sub, ins, outs, aux, op.law, op.flags);
+  const OpId no =
+      lp_add_op_vv(m, op.kind, op.sub, ins, outs, aux, op.law, op.flags);
   if (op.n_regions) m.set_op_region(no, first_region, op.n_regions);
   return no;
 }
@@ -4422,10 +4672,9 @@ namespace {
 // Copies region `src` into the empty region `dst`: new values for its
 // arguments and every op's outputs, new regions for nested ops, and a new
 // site for each kernel call. Values defined outside `src` stay as they are.
-void clone_region(Module& m, RegionId src, RegionId dst,
-                  std::unordered_map<uint32_t, ValueId>& vmap) {
+void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap) {
   for (ValueId a : m.region(src).args) {
-    const ValueId na = add_value(m, m.type(a));
+    const ValueId na = lp_add_value(m, m.type(a));
     vmap[a.v] = na;
     m.region(dst).args.push_back(na);
   }
@@ -4448,26 +4697,24 @@ void peel_trips(Module& m, const FnInfo& J, OpId oi, int64_t lo, int64_t hi) {
   vector<OpId> before;
   for (int64_t t = lo; t < hi; ++t) {
     const double x = (double)t;
-    const auto c = new_const(m, tb, &x);
-    before.push_back(c.first);
-    std::unordered_map<uint32_t, ValueId> vmap;
+    const ValueId c = lp_emit_const(m, before, tb, &x);
+    DenseValueMap vmap;
     const RegionId r{(uint32_t)m.regions.size()};
     m.regions.emplace_back();
     clone_region(m, orig.region_id(0), r, vmap);
-    vector<ValueId> ins{c.second, c.second};
+    vector<ValueId> ins{c, c};
     ins.insert(ins.end(), carried.begin(), carried.end());
     vector<ValueId> outs;
     for (int k = 0; k < orig.n_out; ++k)
-      outs.push_back(add_value(m, m.type(m.out(orig, k))));
-    const OpId f = add_op(m, OpKind::For, 0, ins, outs);
+      outs.push_back(lp_add_value(m, m.type(m.out(orig, k))));
+    const OpId f = lp_add_op_vv(m, OpKind::For, 0, ins, outs);
     m.set_op_region(f, r, 1);
     before.push_back(f);
     carried = outs;
   }
   const double last = (double)hi;
-  const auto c = new_const(m, tb, &last);
-  before.push_back(c.first);
-  vector<ValueId> ins{c.second, c.second};
+  const ValueId c = lp_emit_const(m, before, tb, &last);
+  vector<ValueId> ins{c, c};
   ins.insert(ins.end(), carried.begin(), carried.end());
   set_ins(m, oi, ins);
   vector<OpId>& pops = m.region(parent).ops;
@@ -4544,6 +4791,10 @@ int unroll_inner_loops(Module& m, uint32_t fn_idx,
 // ---------------------------------------------------------------------------
 // Dot products of runs
 
+namespace {
+int localize_dead_col_carried(Module& m, uint32_t fn_idx);
+}  // namespace
+
 int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
@@ -4616,7 +4867,8 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
     *start = is;
     return true;
   };
-  std::unordered_map<uint32_t, vector<OpId>> before;  // op -> new ops
+  vector<vector<OpId>> before(m.num_ops());  // op -> new ops
+  bool any_before = false;
   vector<uint8_t> drop(m.num_ops(), 0);
   int fused = 0;
   for (OpId oi : I.ops) {
@@ -4688,17 +4940,21 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
       }
       if (sd.start.valid() && sd.offset == 0) continue;
       const double at = (double)sd.offset;
-      const auto c = new_const(m, Type::scalar(Elem::I32), &at);
+      const auto c = lp_new_const(m, Type::scalar(Elem::I32), &at);
+      if (oi.v >= before.size()) before.resize(oi.v + 1);
       before[oi.v].push_back(c.first);
+      any_before = true;
       if (!sd.start.valid()) {
         sd.start = c.second;
         continue;
       }
       // The run of a run: the inner start plus the offset, which the inner
       // Gather's check keeps in int range.
-      const ValueId sum = add_value(m, Type::scalar(Elem::I32));
-      before[oi.v].push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                                    {sd.start, c.second}, {sum}));
+      const ValueId sum = lp_add_value(m, Type::scalar(Elem::I32));
+      before[oi.v].push_back(lp_add_op(m, OpKind::Binary,
+                                       (uint16_t)BinaryOp::IAdd,
+                                       {sd.start, c.second}, {sum}));
+      any_before = true;
       sd.start = sum;
     }
     Op rw = m.op(oi);
@@ -4714,16 +4970,15 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
   if (!fused) return 0;
   drop.resize(m.num_ops(), 0);
   drop_ops(m, fn_idx, drop);
-  if (!before.empty()) {
+  if (any_before) {
     vector<RegionId> regions;
     walk_regions(m, m.functions[fn_idx].body,
                  [&](RegionId r) { regions.push_back(r); });
     for (RegionId r : regions) {
       vector<OpId> ops;
       for (OpId oi : m.region(r).ops) {
-        const auto it = before.find(oi.v);
-        if (it != before.end())
-          ops.insert(ops.end(), it->second.begin(), it->second.end());
+        if (oi.v < before.size() && !before[oi.v].empty())
+          ops.insert(ops.end(), before[oi.v].begin(), before[oi.v].end());
         ops.push_back(oi);
       }
       m.region(r).ops = std::move(ops);
@@ -4732,6 +4987,401 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
   if (stats) stats->dots_fused += fused;
   return fused;
 }
+
+namespace {
+#if defined(__clang__)
+#define LC_COLD_SIZE __attribute__((minsize))
+#define LC_NOINLINE_SIZE __attribute__((noinline, minsize))
+#else
+#define LC_COLD_SIZE
+#define LC_NOINLINE_SIZE [[gnu::noinline]]
+#endif
+
+struct ColCtx {
+  const Module* m;
+  const FnInfo* I;
+  ValueId iv;
+  int64_t for_lo, for_hi, N;
+  int64_t R = 0;
+  uint8_t base_mode = 0;  // 0=unset, 1=iv (0-based), 2=iv-1 (1-based)
+};
+
+// Keep small IR queries out-of-line so pass code size stays compact.
+LC_NOINLINE_SIZE int64_t lc_len(const Module& m, ValueId v) {
+  const Type& t = m.type(v);
+  int64_t n = 1;
+  for (uint8_t i = 0; i < t.rank; ++i) n *= t.dims[i];
+  return n;
+}
+
+LC_NOINLINE_SIZE bool lc_def_op(const Module& m, const FnInfo& I, ValueId v,
+                                Op* out) {
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  *out = m.op(d);
+  return true;
+}
+
+LC_NOINLINE_SIZE bool lc_def_bin(const Module& m, const FnInfo& I, ValueId v,
+                                 BinaryOp bop, Op* out) {
+  return lc_def_op(m, I, v, out) && out->kind == OpKind::Binary &&
+         (BinaryOp)out->sub == bop && out->n_in == 2;
+}
+
+LC_NOINLINE_SIZE ValueId lc_unwrap_copy(const Module& m, const FnInfo& I,
+                                        ValueId v) {
+  Op op;
+  for (int i = 0; i < 8 && lc_def_op(m, I, v, &op); ++i) {
+    if (op.kind != OpKind::Copy || op.n_in != 1) break;
+    v = m.in(op, 0);
+  }
+  return v;
+}
+
+LC_NOINLINE_SIZE bool lc_exact_int(const Module& m, const FnInfo& I, ValueId v,
+                                   int64_t* out) {
+  const double* c = const_data(m, I, lc_unwrap_copy(m, I, v));
+  if (!c) return false;
+  const double d = c[0];
+  if (!std::isfinite(d) || std::floor(d) != d || std::fabs(d) > 1e9)
+    return false;
+  *out = (int64_t)d;
+  return true;
+}
+
+LC_NOINLINE_SIZE bool lc_is_sub_one(const Module& m, const FnInfo& I, ValueId v,
+                                    ValueId* lhs) {
+  Op op;
+  int64_t one = 0;
+  if (!lc_def_bin(m, I, v, BinaryOp::ISub, &op) ||
+      !lc_exact_int(m, I, m.in(op, 1), &one) || one != 1)
+    return false;
+  *lhs = lc_unwrap_copy(m, I, m.in(op, 0));
+  return true;
+}
+
+LC_COLD_SIZE bool lc_match_col_off(ColCtx& c, ValueId v) {
+  Op op;
+  if (!lc_def_bin(*c.m, *c.I, lc_unwrap_copy(*c.m, *c.I, v), BinaryOp::IMul,
+                  &op))
+    return false;
+  for (int side = 0; side < 2; ++side) {
+    int64_t R = 0;
+    if (!lc_exact_int(*c.m, *c.I, c.m->in(op, 1 - side), &R) || R <= 0 ||
+        R >= c.N || (c.N % R) != 0 || (c.R > 0 && R != c.R))
+      continue;
+    const int64_t max_c = c.N / R;
+    const ValueId bv = lc_unwrap_copy(*c.m, *c.I, c.m->in(op, side));
+    ValueId lhs;
+    Op lop;
+    uint8_t bm = 0;
+    if (bv == c.iv) {
+      if (c.for_lo >= 0 && c.for_hi < max_c) bm = 1;
+    } else if (lc_is_sub_one(*c.m, *c.I, bv, &lhs)) {
+      if (lhs == c.iv) {
+        if (c.for_lo >= 1 && c.for_hi <= max_c) bm = 2;
+      } else if (lc_def_op(*c.m, *c.I, lhs, &lop) &&
+                 lop.kind == OpKind::CheckIndex && lop.n_in == 1 &&
+                 lc_unwrap_copy(*c.m, *c.I, c.m->in(lop, 0)) == c.iv &&
+                 (int64_t)lop.aux >= 1 && (int64_t)lop.aux <= max_c) {
+        bm = 2;
+      }
+    }
+    if (!bm || (c.base_mode && bm != c.base_mode)) continue;
+    c.R = R;
+    c.base_mode = bm;
+    return true;
+  }
+  return false;
+}
+
+LC_COLD_SIZE bool lc_row_range(const Module& m, const FnInfo& I, ValueId v,
+                               int64_t R, int64_t* lo, int64_t* hi, int depth) {
+  v = lc_unwrap_copy(m, I, v);
+  if (depth > 8 || m.type(v).elem != Elem::I32 || lc_len(m, v) != 1)
+    return false;
+  int64_t k = 0;
+  if (lc_exact_int(m, I, v, &k)) {
+    *lo = *hi = k;
+    return true;
+  }
+  ValueId lhs;
+  Op op;
+  if (lc_is_sub_one(m, I, v, &lhs) && lc_def_op(m, I, lhs, &op) &&
+      op.kind == OpKind::CheckIndex && (int64_t)op.aux >= 1 &&
+      (int64_t)op.aux <= R) {
+    *lo = 0;
+    *hi = (int64_t)op.aux - 1;
+    return true;
+  }
+  if (!lc_def_op(m, I, v, &op) || op.kind != OpKind::Binary || op.n_in != 2)
+    return false;
+  const BinaryOp bop = (BinaryOp)op.sub;
+  if (bop != BinaryOp::IAdd && bop != BinaryOp::ISub) return false;
+  int64_t la = 0, ha = 0, lb = 0, hb = 0;
+  if (!lc_row_range(m, I, m.in(op, 0), R, &la, &ha, depth + 1) ||
+      !lc_row_range(m, I, m.in(op, 1), R, &lb, &hb, depth + 1))
+    return false;
+  *lo = bop == BinaryOp::IAdd ? la + lb : la - hb;
+  *hi = bop == BinaryOp::IAdd ? ha + hb : ha - lb;
+  return *lo > -(1LL << 29) && *lo < (1LL << 29) && *hi > -(1LL << 29) &&
+         *hi < (1LL << 29);
+}
+
+LC_COLD_SIZE bool lc_match_col_idx(ColCtx& c, ValueId idx, int64_t width,
+                                   ValueId* out_r, bool* need_zero) {
+  idx = lc_unwrap_copy(*c.m, *c.I, idx);
+  if (c.m->type(idx).elem != Elem::I32 || lc_len(*c.m, idx) != 1 || width < 1)
+    return false;
+  ColCtx trial = c;
+  if (lc_match_col_off(trial, idx) && width <= trial.R) {
+    c = trial;
+    *out_r = ValueId{};
+    *need_zero = true;
+    return true;
+  }
+  Op op;
+  if (!lc_def_bin(*c.m, *c.I, idx, BinaryOp::IAdd, &op)) return false;
+  for (int side = 0; side < 2; ++side) {
+    trial = c;
+    if (!lc_match_col_off(trial, c.m->in(op, side))) continue;
+    int64_t lo = 0, hi = 0;
+    const ValueId rv = c.m->in(op, 1 - side);
+    if (lc_row_range(*c.m, *c.I, rv, trial.R, &lo, &hi, 0) && lo >= 0 &&
+        hi + width <= trial.R) {
+      c = trial;
+      *out_r = rv;
+      *need_zero = false;
+      return true;
+    }
+  }
+  return false;
+}
+
+LC_NOINLINE_SIZE std::pair<OpId, ValueId> lc_emit_fill(Module& m, int64_t R,
+                                                       double fill) {
+  std::vector<double> vals((size_t)R, fill);
+  return lp_new_const(m, Type::vec((int32_t)R), vals.data());
+}
+
+LC_COLD_SIZE bool lc_is_uniform_const(const Module& m, const FnInfo& I,
+                                      ValueId init_v, int64_t N, uint64_t* fb,
+                                      double* fill) {
+  const double* p = const_data(m, I, init_v);
+  if (!p) return false;
+  std::memcpy(fb, p, sizeof(double));
+  for (int64_t i = 1; i < N; ++i) {
+    uint64_t bi = 0;
+    std::memcpy(&bi, p + i, sizeof(double));
+    if (bi != *fb) return false;
+  }
+  *fill = p[0];
+  return true;
+}
+
+struct LcWork {
+  std::vector<int> seen;
+  std::vector<ValueId> chain;
+  std::vector<uint32_t> edits;  // triples: op.v, r.v, idx|(val+1)<<4|nz<<8
+  std::vector<OpId> pre_ops;
+};
+
+LC_NOINLINE_SIZE bool lc_check_body_op(Module& m, ColCtx& ctx, OpId uoi,
+                                       int slot, ValueId arg_v, LcWork& wb) {
+  const Op uop = m.op(uoi);
+  if (uop.kind == OpKind::Yield) {
+    if (slot >= uop.n_in || wb.seen[m.in(uop, slot).v] < 0) return false;
+    for (int q = 0; q < uop.n_in; ++q) {
+      const ValueId uv = m.in(uop, q);
+      if (wb.seen[uv.v] >= 0) {
+        if (q != slot) return false;
+        wb.seen[uv.v]++;
+      }
+    }
+    return true;
+  }
+  int hits = 0, bp = -1, ip = -1;
+  for (int q = 0; q < uop.n_in; ++q) hits += (wb.seen[m.in(uop, q).v] >= 0);
+  if (!hits) return true;
+  if (hits != 1) return false;
+  int64_t w = 0;
+  if (uop.kind == OpKind::DotRun && uop.n_in == 4 && uop.n_out == 1) {
+    bp = wb.seen[m.in(uop, 0).v] >= 0 ? 0
+                                      : (wb.seen[m.in(uop, 2).v] >= 0 ? 2 : -1);
+    ip = bp + 1;
+    w = (int64_t)uop.aux;
+  } else if (wb.seen[m.in(uop, 0).v] >= 0 && uop.n_out == 1) {
+    bp = 0;
+    ip = 1;
+    if (uop.kind == OpKind::Extract && uop.n_in == 2)
+      w = 1;
+    else if (uop.kind == OpKind::Gather && uop.n_in == 2 &&
+             ((uop.law & kGatherRun) ||
+              (uop.law == 0 && lc_len(m, m.out(uop, 0)) == 1 &&
+               m.type(m.in(uop, 1)).elem == Elem::I32)))
+      w = lc_len(m, m.out(uop, 0));
+    else if (uop.kind == OpKind::Insert && uop.n_in == 3 &&
+             !(uop.law & (kInsertSaveOld | kInsertSkipBase)))
+      w = (uop.law & kInsertRun) ? lc_len(m, m.in(uop, 2)) : 1;
+  }
+  if (bp < 0 || w < 1) return false;
+  ValueId rv;
+  bool nz = false;
+  if (!lc_match_col_idx(ctx, m.in(uop, ip), w, &rv, &nz)) return false;
+  const ValueId bv = m.in(uop, bp);
+  wb.seen[bv.v]++;
+  if (uop.kind == OpKind::Insert) {
+    const ValueId out = m.out(uop, 0);
+    if (wb.seen[out.v] < 0) {
+      wb.seen[out.v] = 0;
+      wb.chain.push_back(out);
+    }
+  }
+  const uint32_t vp = bv == arg_v ? (uint32_t)(bp + 1) : 0u;
+  wb.edits.push_back(uoi.v);
+  wb.edits.push_back(rv.v);
+  wb.edits.push_back((uint32_t)ip | (vp << 4) | (nz ? 256u : 0u));
+  return true;
+}
+
+// When a For loop carries a uniform constant flat vector of length N = R * C
+// whose result is dead outside the loop, and every access inside the loop body
+// targets column col(iv) * R + r with 0 <= r and r + width <= R (where col(iv)
+// is consistently iv or iv - 1), localize it to a loop-local constant vector[R]
+// and drop the carried slot.
+LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
+  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
+  const FnInfo I = analyze(m, fn_idx);
+
+  int localized = 0;
+  LcWork wb;
+
+  for (OpId foi : I.ops) {
+    const Op fo = m.op(foi);
+    if (fo.kind != OpKind::For || (fo.law & (kForReverse | kLoopPushTrip)) ||
+        fo.n_regions != 1 || fo.n_out < 1 || fo.n_in != fo.n_out + 2)
+      continue;
+    const RegionId body_r = fo.region_id(0);
+    const int n_out = fo.n_out;
+    if ((int)m.region(body_r).args.size() != n_out + 1 ||
+        m.region(body_r).ops.empty())
+      continue;
+    const OpId yield_oi = m.region(body_r).ops.back();
+    const Op yop = m.op(yield_oi);
+    if (yop.kind != OpKind::Yield || yop.n_in != n_out) continue;
+    const ValueId iv = m.region(body_r).args[0];
+    int64_t for_lo = 0, for_hi = -1;
+    if (!for_bounds(m, I, fo, &for_lo, &for_hi) || for_hi < for_lo) continue;
+
+    if (wb.seen.empty()) wb.seen.assign(m.types.size(), -1);
+
+    wb.pre_ops.clear();
+    ValueId zero_i32{}, last_fv{};
+    int64_t last_R = -1;
+    uint64_t last_fb = 0;
+    bool any_drop = false;
+
+    for (int k = 0; k < n_out; ++k) {
+      const Op fo_k = m.op(foi);
+      const ValueId out_v = m.out(fo_k, k);
+      if (out_v.v >= I.uses.size() || I.uses[out_v.v] != 0) continue;
+      const ValueId init_v = m.in(fo_k, k + 2);
+      const Type& it = m.type(init_v);
+      if (it.elem != Elem::F64 || it.rank != 1) continue;
+      const int64_t N = lc_len(m, init_v);
+      uint64_t fb = 0;
+      double fill = 0.0;
+      if (N < 2 || !lc_is_uniform_const(m, I, init_v, N, &fb, &fill)) continue;
+
+      const ValueId arg_v = m.region(body_r).args[(size_t)k + 1];
+      wb.chain.assign(1, arg_v);
+      wb.seen[arg_v.v] = 0;
+      ColCtx ctx{&m, &I, iv, for_lo, for_hi, N};
+      wb.edits.clear();
+      bool ok = true;
+      for (OpId uoi : m.region(body_r).ops) {
+        if (!lc_check_body_op(m, ctx, uoi, k, arg_v, wb)) {
+          ok = false;
+          break;
+        }
+      }
+      ok = ok && ctx.R > 0 && ctx.R < N && (N % ctx.R) == 0;
+      for (ValueId cv : wb.chain) {
+        if (ok && (cv.v >= I.uses.size() || wb.seen[cv.v] != I.uses[cv.v]))
+          ok = false;
+        wb.seen[cv.v] = -1;
+      }
+      if (!ok) continue;
+
+      if (!last_fv.valid() || last_R != ctx.R || last_fb != fb) {
+        const auto c = lc_emit_fill(m, ctx.R, fill);
+        wb.pre_ops.push_back(c.first);
+        last_fv = c.second;
+        last_R = ctx.R;
+        last_fb = fb;
+        wb.seen.resize(m.types.size(), -1);
+      }
+      const Type rt = Type::vec((int32_t)ctx.R);
+      for (ValueId cv : wb.chain) m.types[cv.v] = rt;
+      for (size_t i = 0; i < wb.edits.size(); i += 3) {
+        const Op uop = m.op(OpId{wb.edits[i]});
+        const uint32_t meta = wb.edits[i + 2];
+        const uint32_t vp = (meta >> 4) & 0xfu;
+        if (vp) m.operands[uop.first_in + vp - 1] = last_fv;
+        ValueId idx_v{wb.edits[i + 1]};
+        if (meta & 256u) {
+          if (!zero_i32.valid()) {
+            const double z = 0.0;
+            const auto c = lp_new_const(m, Type::scalar(Elem::I32), &z);
+            wb.pre_ops.push_back(c.first);
+            zero_i32 = c.second;
+            wb.seen.resize(m.types.size(), -1);
+          }
+          idx_v = zero_i32;
+        }
+        m.operands[uop.first_in + (meta & 0xfu)] = idx_v;
+      }
+      wb.seen[out_v.v] = -2;
+      any_drop = true;
+      ++localized;
+    }
+    if (!any_drop) continue;
+
+    // Compact carried slots in place.
+    const Op fc = m.op(foi);
+    const Op yc = m.op(yield_oi);
+    auto& bargs = m.region(body_r).args;
+    int w = 0;
+    for (int k = 0; k < n_out; ++k) {
+      const ValueId ov = m.operands[fc.first_out + k];
+      if (wb.seen[ov.v] == -2) {
+        wb.seen[ov.v] = -1;
+        continue;
+      }
+      m.operands[fc.first_in + 2 + w] = m.operands[fc.first_in + 2 + k];
+      m.operands[fc.first_out + w] = ov;
+      bargs[(size_t)w + 1] = bargs[(size_t)k + 1];
+      m.operands[yc.first_in + w] = m.operands[yc.first_in + k];
+      ++w;
+    }
+    m.set_op_inputs(foi, fc.first_in, (uint16_t)(w + 2));
+    m.set_op_outputs(foi, fc.first_out, (uint16_t)w);
+    bargs.resize((size_t)w + 1);
+    m.set_op_inputs(yield_oi, yc.first_in, (uint16_t)w);
+
+    auto& pops = m.region(I.op_region[foi.v]).ops;
+    const size_t n_old = pops.size(), n_pre = wb.pre_ops.size();
+    for (size_t i = 0; i < n_old; ++i) {
+      if (pops[i] != foi) continue;
+      pops.resize(n_old + n_pre);
+      for (size_t j = n_old; j-- > i;) pops[j + n_pre] = pops[j];
+      for (size_t j = 0; j < n_pre; ++j) pops[i + j] = wb.pre_ops[j];
+      break;
+    }
+  }
+  return localized;
+}
+}  // namespace
 namespace {
 // ---------------------------------------------------------------------------
 // Loop unswitching
@@ -4750,7 +5400,7 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
   int n = 0;
   // A copy's condition is a constant defined outside the loop; it is folded,
   // not unswitched again.
-  std::unordered_set<uint32_t> consts;
+  DenseBitSet consts;
   walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op x = m.op(oi);
     if (x.kind == OpKind::Const && x.n_out == 1) consts.insert(m.out(x, 0).v);
@@ -4761,7 +5411,7 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
         (loop.law & (kForReverse | kLoopPushTrip)) || loop.n_regions != 1)
       return OpId{};
     const RegionId body = loop.region_id(0);
-    std::unordered_set<uint32_t> inside;
+    DenseBitSet inside;
     walk_regions(m, body, [&](RegionId r) {
       for (ValueId a : m.region(r).args) inside.insert(a.v);
       for (OpId oi : m.region(r).ops) {
@@ -4794,17 +5444,18 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
     vector<ValueId> loop_outs = outs_of(m, loop);
     for (uint32_t arm = 0; arm < 2; ++arm) {
       const double x = arm == 0 ? 1.0 : 0.0;
-      const auto [cop, c] = new_const(m, m.type(cond), &x);
-      std::unordered_map<uint32_t, ValueId> vmap{{cond.v, c}};
+      const auto [cop, c] = lp_new_const(m, m.type(cond), &x);
+      DenseValueMap vmap;
+      vmap.set(cond.v, c);
       const OpId copy = clone_op(m, li, vmap);
       vector<ValueId> ys;
       for (ValueId y : loop_outs) ys.push_back(vmap.at(y.v));
-      const OpId yield = add_op(m, OpKind::Yield, 0, ys, {});
+      const OpId yield = lp_add_op_vi(m, OpKind::Yield, 0, ys, {});
       m.region(RegionId{arms.v + arm}).ops = {cop, copy, yield};
     }
     vector<ValueId> outs;
-    for (ValueId y : loop_outs) outs.push_back(add_value(m, m.type(y)));
-    const OpId branch = add_op(m, OpKind::If, 0, {cond}, outs);
+    for (ValueId y : loop_outs) outs.push_back(lp_add_value(m, m.type(y)));
+    const OpId branch = lp_add_op_iv(m, OpKind::If, 0, {cond}, outs);
     m.set_op_region(branch, arms, 2);
     // At once: a loop around this one may be copied later in this round,
     // and its copies must read the If's results.
@@ -4814,19 +5465,19 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
     ++n;
     return branch;
   };
-  std::function<void(RegionId)> region = [&](RegionId r) {
+  auto region = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> ops = m.region(r).ops;
     vector<OpId> out;
     out.reserve(ops.size());
     for (OpId oi : ops) {
       const Op op = m.op(oi);
-      for (int k = 0; k < op.n_regions; ++k) region(op.region_id(k));
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       const OpId branch = try_loop(oi);
       out.push_back(branch.valid() ? branch : oi);
     }
     m.region(r).ops = std::move(out);
   };
-  region(m.functions[fn_idx].body);
+  region(region, m.functions[fn_idx].body);
   return n;
 }
 }  // namespace
@@ -4995,9 +5646,9 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       bops.erase(bops.begin(), bops.end() - 1);
     }
     for (int k = 0; k < op.n_out; ++k)
-      sel.push_back(add_op(m, OpKind::Select, 0,
-                           {m.in(op, 0), m.in(ty, k), m.in(ey, k)},
-                           {m.out(op, k)}));
+      sel.push_back(lp_add_op(m, OpKind::Select, 0,
+                              {m.in(op, 0), m.in(ty, k), m.in(ey, k)},
+                              {m.out(op, k)}));
     vector<OpId>& ops = m.region(I.op_region[oi.v]).ops;
     const auto at = std::find(ops.begin(), ops.end(), oi);
     const auto pos = at - ops.begin();
@@ -5127,6 +5778,391 @@ namespace pass_detail {
 // the gradient keeps its bits except that a component the loop would
 // give as +0 may come out as -0. The two compare equal and the default
 // tier allows it.
+namespace {
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_LOOP_NOINLINE __attribute__((noinline))
+#else
+#define STANLI_LOOP_NOINLINE
+#endif
+
+// Symmetric exponential covariance fill kernel:
+//   K[i, i] = diag_val
+//   K[i, j] = K[j, i] = sq_alpha * exp(-sq_rho * f(x[i, j]))   (i < j)
+// where f(u) = u (idata[1] == 0) or u * u (idata[1] == 1).
+// in[0] = x (N*N), in[1] = sq_alpha (1), in[2] = sq_rho (1), in[3] = diag (1).
+void sym_cov_exp_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  const bool is_sq = ctx.idata[1] != 0;
+  const double* x = ctx.in[0].data;
+  const double a = ctx.in[1].data[0];
+  const double neg_rho = -ctx.in[2].data[0];
+  const double diag = ctx.in[3].data[0];
+  double* k = ctx.out.data;
+  for (int64_t j = 0; j < n; ++j) {
+    const double* xcol = x + j * n;
+    double* kcol = k + j * n;
+    for (int64_t i = 0; i < j; ++i) {
+      const double xi = xcol[i];
+      const double d = is_sq ? xi * xi : xi;
+      const double v = a * std::exp(neg_rho * d);
+      kcol[i] = v;
+      k[j + i * n] = v;
+    }
+    kcol[j] = diag;
+  }
+}
+
+void sym_cov_exp_bwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  const bool is_sq = ctx.idata[1] != 0;
+  const double* x = ctx.in[0].data;
+  const double a = ctx.in[1].data[0];
+  const double neg_rho = -ctx.in[2].data[0];
+  const double* k = ctx.out.data;
+  const double* dk = ctx.out_adj_vec.data;
+  double* dx = ctx.in_adj[0].data;
+  double* da_p = ctx.in_adj[1].data;
+  double* dr_p = ctx.in_adj[2].data;
+  double* dd_p = ctx.in_adj[3].data;
+  const bool fast_a =
+      std::isfinite(a) && std::fabs(a) >= 1e-100 && std::fabs(a) <= 1e100;
+  const double inv_a = fast_a ? (1.0 / a) : 0.0;
+  const double dmin = std::numeric_limits<double>::min();
+  double da_num = 0.0, da_abs = 0.0, da_fb = 0.0, dr = 0.0, dd = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    const double* xcol = x + j * n;
+    const double* kcol = k + j * n;
+    const double* dkcol = dk + j * n;
+    double* dxcol = dx ? (dx + j * n) : nullptr;
+    dd += dkcol[j];
+    if (!dx && !da_p && !dr_p) continue;
+    for (int64_t i = 0; i < j; ++i) {
+      const double g = dkcol[i] + dk[j + i * n];
+      const double xi = xcol[i];
+      const double d = is_sq ? xi * xi : xi;
+      const double v = kcol[i];
+      if (fast_a && std::isfinite(v) && std::fabs(v) >= dmin &&
+          std::isfinite(g) && std::isfinite(d)) {
+        const double dt = g * v;
+        if (std::isfinite(dt) && (g == 0.0 || std::fabs(dt) >= dmin)) {
+          if (da_p) {
+            da_num += dt;
+            da_abs += std::fabs(dt);
+          }
+          if (dr_p) dr += -(dt * d);
+          if (dxcol) dxcol[i] += (dt * neg_rho) * (is_sq ? (2.0 * xi) : 1.0);
+          continue;
+        }
+      }
+      const double e = std::exp(neg_rho * d);
+      if (da_p) da_fb += g * e;
+      const double dt = (g * a) * e;
+      if (dr_p) dr += -(dt * d);
+      if (dxcol) dxcol[i] += (dt * neg_rho) * (is_sq ? (2.0 * xi) : 1.0);
+    }
+  }
+  if (da_p) {
+    if (fast_a && (!std::isfinite(da_num) || !std::isfinite(da_abs) ||
+                   (da_num != 0.0 && std::fabs(da_num) < dmin) ||
+                   (da_abs > 0.0 && std::fabs(da_num) < 1e-6 * da_abs))) {
+      double exact_da = 0.0;
+      for (int64_t j = 0; j < n; ++j) {
+        const double* xcol = x + j * n;
+        const double* dkcol = dk + j * n;
+        for (int64_t i = 0; i < j; ++i) {
+          const double xi = xcol[i];
+          const double d = is_sq ? xi * xi : xi;
+          exact_da += (dkcol[i] + dk[j + i * n]) * std::exp(neg_rho * d);
+        }
+      }
+      da_p[0] += exact_da;
+    } else {
+      da_p[0] += da_num * inv_a + da_fb;
+    }
+  }
+  if (dr_p) dr_p[0] += dr;
+  if (dd_p) dd_p[0] += dd;
+}
+
+STANLI_LOOP_NOINLINE bool i32_const_is(const Module& m, const FnInfo& I,
+                                       ValueId v, int64_t want) {
+  double cv = 0.0;
+  return m.type(v).elem == Elem::I32 && const_scalar(m, I, v, &cv) &&
+         cv == (double)want;
+}
+
+STANLI_LOOP_NOINLINE int collapse_sym_cov_exp_loops(Module& m,
+                                                    uint32_t fn_idx) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
+  auto unwrap_chk = [&](ValueId v, int64_t n) -> ValueId {
+    const OpId d = I.def(v);
+    if (d.valid() && m.op(d).kind == OpKind::CheckIndex && m.op(d).n_in == 1 &&
+        (int64_t)m.op(d).aux >= n)
+      return m.in(m.op(d), 0);
+    return v;
+  };
+  auto is_isub1 = [&](ValueId v, ValueId base, int64_t n) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    return op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::ISub &&
+           op.n_in == 2 && unwrap_chk(m.in(op, 0), n) == base &&
+           i32_const_is(m, I, m.in(op, 1), 1);
+  };
+  auto is_iadd1 = [&](ValueId v, ValueId base) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::IAdd ||
+        op.n_in != 2)
+      return false;
+    return (m.in(op, 0) == base && i32_const_is(m, I, m.in(op, 1), 1)) ||
+           (m.in(op, 1) == base && i32_const_is(m, I, m.in(op, 0), 1));
+  };
+  auto is_imul_n = [&](ValueId v, ValueId base, int64_t n) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::IMul ||
+        op.n_in != 2)
+      return false;
+    return (is_isub1(m.in(op, 0), base, n) &&
+            i32_const_is(m, I, m.in(op, 1), n)) ||
+           (is_isub1(m.in(op, 1), base, n) &&
+            i32_const_is(m, I, m.in(op, 0), n));
+  };
+  auto is_col_major = [&](ValueId v, ValueId row, ValueId col, int64_t n) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::IAdd ||
+        op.n_in != 2)
+      return false;
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    return (is_isub1(a, row, n) && is_imul_n(b, col, n)) ||
+           (is_isub1(b, row, n) && is_imul_n(a, col, n));
+  };
+
+  int n_rewrites = 0;
+  for (OpId outer_oi : I.ops) {
+    const Op outer = m.op(outer_oi);
+    if (outer.kind != OpKind::For || outer.law != 0 || outer.n_regions != 1 ||
+        outer.n_in != 3 || outer.n_out != 1)
+      continue;
+    const RegionId outer_body_id = outer.region_id(0);
+    if (I.in_pullback[outer_body_id.v]) continue;
+    int64_t lo = 0, hi = 0;
+    if (!for_bounds(m, I, outer, &lo, &hi) || lo != 1 || hi < 1) continue;
+    const int64_t n = hi + 1;
+    const ValueId outer_out = m.out(outer, 0);
+    const ValueId k_init = m.in(outer, 2);
+    if (m.type(outer_out).rank != 1 || m.type(outer_out).elem != Elem::F64 ||
+        m.type(outer_out).size() != n * n || m.type(k_init).size() != n * n ||
+        I.n_uses(outer_out) != 1)
+      continue;
+    const RegionId parent_reg = I.op_region[outer_oi.v];
+    const auto& outer_users = I.users[outer_out.v];
+    if (outer_users.size() != 1 || outer_users[0].second != 0) continue;
+    const OpId tail_oi = outer_users[0].first;
+    if (I.op_region[tail_oi.v] != parent_reg) continue;
+    const Op tail = m.op(tail_oi);
+    if (tail.kind != OpKind::Insert || tail.n_in != 3 || tail.n_out != 1 ||
+        !i32_const_is(m, I, m.in(tail, 1), n * n - 1))
+      continue;
+    const ValueId diag_val = m.in(tail, 2);
+    if (m.type(diag_val).rank != 0 || m.type(diag_val).elem != Elem::F64 ||
+        I.within(I.region_of(diag_val), outer_body_id))
+      continue;
+
+    const Region& obody = m.region(outer_body_id);
+    if (obody.args.size() != 2 || obody.ops.size() < 2) continue;
+    const ValueId i_iv = obody.args[0], k_out_arg = obody.args[1];
+    const Op oy = m.op(obody.ops.back());
+    if (oy.kind != OpKind::Yield || oy.n_in != 1) continue;
+    const OpId inner_oi = I.def(m.in(oy, 0));
+    if (!inner_oi.valid() || I.op_region[inner_oi.v] != outer_body_id) continue;
+    const Op inner = m.op(inner_oi);
+    if (inner.kind != OpKind::For || inner.law != 0 || inner.n_regions != 1 ||
+        inner.n_in != 3 || inner.n_out != 1 ||
+        !is_iadd1(m.in(inner, 0), i_iv) ||
+        !i32_const_is(m, I, m.in(inner, 1), n))
+      continue;
+    const OpId diag_ins_oi = I.def(m.in(inner, 2));
+    if (!diag_ins_oi.valid() || I.op_region[diag_ins_oi.v] != outer_body_id ||
+        I.n_uses(m.in(inner, 2)) != 1)
+      continue;
+    const Op diag_ins = m.op(diag_ins_oi);
+    if (diag_ins.kind != OpKind::Insert || diag_ins.n_in != 3 ||
+        m.in(diag_ins, 0) != k_out_arg || m.in(diag_ins, 2) != diag_val ||
+        !is_col_major(m.in(diag_ins, 1), i_iv, i_iv, n))
+      continue;
+    bool obody_ok = true;
+    for (size_t k = 0; obody_ok && k + 1 < obody.ops.size(); ++k) {
+      const OpId oi = obody.ops[k];
+      if (oi == inner_oi || oi == diag_ins_oi) continue;
+      const Op op = m.op(oi);
+      obody_ok =
+          op.kind == OpKind::Const ||
+          (op.kind == OpKind::Binary && ((BinaryOp)op.sub == BinaryOp::IAdd ||
+                                         (BinaryOp)op.sub == BinaryOp::ISub ||
+                                         (BinaryOp)op.sub == BinaryOp::IMul));
+    }
+    if (!obody_ok) continue;
+
+    // Match inner loop body: K[i, j] = sq_alpha * exp(-sq_rho * f(x[i, j]));
+    // K[j, i] = K[i, j];
+    const RegionId inner_body_id = inner.region_id(0);
+    const Region& ibody = m.region(inner_body_id);
+    if (ibody.args.size() != 2 || ibody.ops.size() < 2) continue;
+    const ValueId j_iv = ibody.args[0], k_in_arg = ibody.args[1];
+    const Op iy = m.op(ibody.ops.back());
+    if (iy.kind != OpKind::Yield || iy.n_in != 1) continue;
+    const OpId k2_oi = I.def(m.in(iy, 0));
+    if (!k2_oi.valid() || I.op_region[k2_oi.v] != inner_body_id) continue;
+    const Op k2 = m.op(k2_oi);
+    if (k2.kind != OpKind::Insert || k2.n_in != 3 ||
+        !is_col_major(m.in(k2, 1), j_iv, i_iv, n))
+      continue;
+    const OpId k1_oi = I.def(m.in(k2, 0));
+    if (!k1_oi.valid() || I.op_region[k1_oi.v] != inner_body_id) continue;
+    const Op k1 = m.op(k1_oi);
+    if (k1.kind != OpKind::Insert || k1.n_in != 3 || m.in(k1, 0) != k_in_arg ||
+        !is_col_major(m.in(k1, 1), i_iv, j_iv, n))
+      continue;
+    const ValueId kv = m.in(k1, 2);
+    ValueId mir_v = m.in(k2, 2);
+    OpId mir_d{};
+    if (mir_v != kv) {
+      mir_d = I.def(mir_v);
+      if (!mir_d.valid() || m.op(mir_d).kind != OpKind::Extract ||
+          m.op(mir_d).n_in != 2 || m.in(m.op(mir_d), 0) != m.out(k1, 0) ||
+          !is_col_major(m.in(m.op(mir_d), 1), i_iv, j_iv, n))
+        continue;
+    }
+    const OpId kv_d = I.def(kv);
+    if (!kv_d.valid() || m.op(kv_d).kind != OpKind::Binary ||
+        (BinaryOp)m.op(kv_d).sub != BinaryOp::Mul || m.op(kv_d).n_in != 2)
+      continue;
+    ValueId sq_alpha{}, exp_v{};
+    for (int side = 0; side < 2; ++side) {
+      const ValueId cand_a = m.in(m.op(kv_d), side);
+      const ValueId cand_e = m.in(m.op(kv_d), 1 - side);
+      const OpId ed = I.def(cand_e);
+      if (ed.valid() && m.op(ed).kind == OpKind::Unary &&
+          (UnaryOp)m.op(ed).sub == UnaryOp::Exp && m.op(ed).n_in == 1 &&
+          m.type(cand_a).rank == 0 && m.type(cand_a).elem == Elem::F64 &&
+          !I.within(I.region_of(cand_a), outer_body_id)) {
+        sq_alpha = cand_a;
+        exp_v = cand_e;
+        break;
+      }
+    }
+    if (!sq_alpha.valid()) continue;
+    const OpId arg_d = I.def(m.in(m.op(I.def(exp_v)), 0));
+    if (!arg_d.valid() || m.op(arg_d).kind != OpKind::Binary ||
+        (BinaryOp)m.op(arg_d).sub != BinaryOp::Mul || m.op(arg_d).n_in != 2)
+      continue;
+    ValueId sq_rho{}, d_val{};
+    for (int side = 0; side < 2; ++side) {
+      const ValueId cn = m.in(m.op(arg_d), side);
+      const ValueId cd = m.in(m.op(arg_d), 1 - side);
+      const OpId nd = I.def(cn);
+      if (nd.valid() && m.op(nd).kind == OpKind::Unary &&
+          (UnaryOp)m.op(nd).sub == UnaryOp::Neg && m.op(nd).n_in == 1 &&
+          m.type(m.in(m.op(nd), 0)).rank == 0 &&
+          m.type(m.in(m.op(nd), 0)).elem == Elem::F64 &&
+          !I.within(I.region_of(m.in(m.op(nd), 0)), outer_body_id)) {
+        sq_rho = m.in(m.op(nd), 0);
+        d_val = cd;
+        break;
+      }
+    }
+    if (!sq_rho.valid()) continue;
+    bool is_sq = false;
+    ValueId xv = d_val;
+    const OpId dd = I.def(d_val);
+    if (dd.valid() && m.op(dd).kind == OpKind::Unary &&
+        (UnaryOp)m.op(dd).sub == UnaryOp::Square && m.op(dd).n_in == 1) {
+      is_sq = true;
+      xv = m.in(m.op(dd), 0);
+    }
+    const OpId xd = I.def(xv);
+    if (!xd.valid() || m.op(xd).kind != OpKind::Extract || m.op(xd).n_in != 2 ||
+        !is_col_major(m.in(m.op(xd), 1), i_iv, j_iv, n))
+      continue;
+    const ValueId x = m.in(m.op(xd), 0);
+    if (m.type(x).rank != 1 || m.type(x).elem != Elem::F64 ||
+        m.type(x).size() != n * n || I.within(I.region_of(x), outer_body_id))
+      continue;
+
+    bool ibody_ok = true;
+    for (size_t k = 0; ibody_ok && k + 1 < ibody.ops.size(); ++k) {
+      const OpId oi = ibody.ops[k];
+      if (oi == k1_oi || oi == k2_oi) continue;
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::CheckIndex)
+        ibody_ok = op.n_in == 1 && (int64_t)op.aux >= n && m.in(op, 0) == j_iv;
+      else if (op.kind == OpKind::Binary)
+        ibody_ok = (BinaryOp)op.sub == BinaryOp::IAdd ||
+                   (BinaryOp)op.sub == BinaryOp::ISub ||
+                   (BinaryOp)op.sub == BinaryOp::IMul ||
+                   (BinaryOp)op.sub == BinaryOp::Mul;
+      else if (op.kind == OpKind::Unary)
+        ibody_ok = (UnaryOp)op.sub == UnaryOp::Neg ||
+                   (UnaryOp)op.sub == UnaryOp::Exp ||
+                   (UnaryOp)op.sub == UnaryOp::Square;
+      else if (op.kind == OpKind::Extract)
+        ibody_ok = oi == xd || (mir_d.valid() && oi == mir_d);
+      else
+        ibody_ok = op.kind == OpKind::Const;
+    }
+    if (!ibody_ok) continue;
+
+    // Emit single symmetric covariance fill kernel replacing outer + tail.
+    const uint8_t act_mask =
+        (uint8_t)((I.act(x) ? 1u : 0u) | (I.act(sq_alpha) ? 2u : 0u) |
+                  (I.act(sq_rho) ? 4u : 0u) | (I.act(diag_val) ? 8u : 0u));
+    KernelSite s;
+    s.opcode = 0;
+    s.n_in = 4;
+    s.forward = &sym_cov_exp_fwd;
+    s.backward = act_mask ? &sym_cov_exp_bwd : nullptr;
+    s.primal_read_mask = 0x47u;
+    s.adjoint_mask = act_mask;
+    s.may_throw = false;
+    s.noexcept_call = true;
+    s.stateful = false;
+    s.scratch_len = 0;
+    s.in_len[0] = n * n;
+    s.in_len[1] = 1;
+    s.in_len[2] = 1;
+    s.in_len[3] = 1;
+    s.out_len = n * n;
+    s.idata = {static_cast<int32_t>(n), is_sq ? 1 : 0};
+    const uint32_t sid = static_cast<uint32_t>(m.sites.size());
+    lp_push_site(m, std::move(s));
+
+    const ValueId tail_out = m.out(tail, 0);
+    const OpId call_oi =
+        lp_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                  {x, sq_alpha, sq_rho, diag_val}, {tail_out}, sid);
+    vector<OpId> new_pops;
+    const vector<OpId>& old_pops = m.region(parent_reg).ops;
+    new_pops.reserve(old_pops.size());
+    for (OpId po : old_pops) {
+      if (po == outer_oi) continue;
+      new_pops.push_back(po == tail_oi ? call_oi : po);
+    }
+    m.region(parent_reg).ops = std::move(new_pops);
+    ++n_rewrites;
+    // Re-analyze before touching another loop in the same region.
+    break;
+  }
+  return n_rewrites;
+}
+#undef STANLI_LOOP_NOINLINE
+}  // namespace
+
 int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
   const FnInfo I = analyze(m, fn_idx);
   int n = 0;
@@ -5149,7 +6185,7 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       ok = op.n_regions == 0 && pure_kind(m, op) &&
            (!active || unit_partials(op));
     }
-    std::unordered_set<uint32_t> chain;
+    DenseBitSet chain;
     for (int c = 0; ok && c < loop.n_out; ++c) {
       const ValueId arg = body.args[(size_t)c + 1];
       std::set<int64_t> written, read;
@@ -5191,7 +6227,7 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     if (for_bounds(m, I, loop, &lo, &hi)) {
       if (hi <= lo) continue;  // no trip or one already
       const double one = (double)lo;
-      const auto c = new_const(m, m.type(m.in(loop, 0)), &one);
+      const auto c = lp_new_const(m, m.type(m.in(loop, 0)), &one);
       vector<ValueId> ins{c.second, c.second};
       for (int k = 2; k < loop.n_in; ++k) ins.push_back(m.in(loop, k));
       set_ins(m, oi, ins);
@@ -5215,15 +6251,20 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       }
       Type b1 = Type::scalar();
       b1.elem = Elem::I1;
-      const ValueId gt = add_value(m, b1);
+      const ValueId gt = lp_add_value(m, b1);
       const OpId cmp =
-          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Gt, {h, l}, {gt});
-      const ValueId h1 = add_value(m, m.type(h));
-      const OpId sel = add_op(m, OpKind::Select, 0, {gt, l, h}, {h1});
+          lp_add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Gt, {h, l}, {gt});
+      const ValueId h1 = lp_add_value(m, m.type(h));
+      const OpId sel = lp_add_op(m, OpKind::Select, 0, {gt, l, h}, {h1});
       m.operands[m.op(oi).first_in + 1] = h1;
       pops.insert(at, {cmp, sel});
     }
     ++n;
+  }
+  for (int round = 0; round < 4; ++round) {
+    const int sc = collapse_sym_cov_exp_loops(m, fn_idx);
+    if (!sc) break;
+    n += sc;
   }
   if (stats) stats->loops_collapsed += n;
   return n;
@@ -5312,8 +6353,7 @@ bool fuse_same_bound(const Module& m, const FnInfo& I, ValueId a, ValueId b) {
   return const_scalar(m, I, a, &x) && const_scalar(m, I, b, &y) && x == y;
 }
 
-bool fuse_reads_any(const Module& m, RegionId r,
-                    const std::unordered_set<uint32_t>& vs) {
+bool fuse_reads_any(const Module& m, RegionId r, const DenseBitSet& vs) {
   bool hit = false;
   walk_region(m, r, [&](OpId oi, RegionId) {
     const Op x = m.op(oi);
@@ -5353,7 +6393,7 @@ bool fuse_try_merge_check_pair(Module& m, const FnInfo& I, RegionId r, size_t i,
     if (x->n_out > 0 &&
         !match_reduce_loop(m, x == &a ? a_oi : b_oi, nullptr, &I.def_op))
       return false;
-  std::unordered_set<uint32_t> a_outs;
+  DenseBitSet a_outs;
   for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
   for (int k = 0; k < b.n_in; ++k)
     if (a_outs.count(m.in(b, k).v)) return false;
@@ -5383,12 +6423,12 @@ bool fuse_try_merge_check_pair(Module& m, const FnInfo& I, RegionId r, size_t i,
   }
   vector<OpId> body(ra.ops.begin(), ra.ops.end() - 1);
   body.insert(body.end(), rb.ops.begin(), rb.ops.end() - 1);
-  body.push_back(add_op(m, OpKind::Yield, 0, yields, {}));
+  body.push_back(lp_add_op_vi(m, OpKind::Yield, 0, yields, {}));
   const RegionId nr{(uint32_t)m.regions.size()};
   m.regions.push_back(Region{std::move(args), std::move(body)});
   const OpId merged =
-      add_op(m, OpKind::For, 0, ins, outs, 0, (uint8_t)(a.law & b.law),
-             (uint8_t)(a.flags | b.flags));
+      lp_add_op_vv(m, OpKind::For, 0, ins, outs, 0, (uint8_t)(a.law & b.law),
+                   (uint8_t)(a.flags | b.flags));
   m.set_op_region(merged, nr, 1);
   for (RegionId old : {a.region_id(0), b.region_id(0)}) {
     m.region(old).args.clear();
@@ -5406,6 +6446,7 @@ int fuse_check_loops_impl(Module& m, uint32_t fn_idx) {
     again = false;
     const FnInfo I = analyze(m, fn_idx, false);
     vector<RegionId> changed;
+    DenseBitSet a_outs;
     for (RegionId r : I.regions) {
       bool stale = false;
       for (RegionId c : changed) stale = stale || I.within(r, c);
@@ -5415,7 +6456,7 @@ int fuse_check_loops_impl(Module& m, uint32_t fn_idx) {
       for (size_t i = 0; i < ops.size() && !done; ++i) {
         const Op a = m.op(ops[i]);
         if (a.kind != OpKind::For) continue;
-        std::unordered_set<uint32_t> a_outs;
+        a_outs.clear();
         for (int k = 0; k < a.n_out; ++k) a_outs.insert(m.out(a, k).v);
         size_t j = i + 1;
         for (; j < ops.size(); ++j) {
@@ -5448,6 +6489,8 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
     const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
     const Function& fn = m.functions[fn_idx];
     bool did = false;
+    vector<size_t> consumer_idx(m.num_ops(), ~size_t{0});
+    vector<uint32_t> consumer_idx_keys;
     for (OpId p_oi : I.ops) {
       const Op p_op = m.op(p_oi);
       if (p_op.kind != OpKind::For || (p_op.law & kForReverse) ||
@@ -5520,7 +6563,8 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
         vector<OpId> ext_ops;
       };
       vector<ConsumerLoop> consumers;
-      std::unordered_map<uint32_t, size_t> consumer_idx;
+      for (uint32_t ck : consumer_idx_keys) consumer_idx[ck] = ~size_t{0};
+      consumer_idx_keys.clear();
       bool users_ok = true;
       for (const auto& [uoi, uarg] : pusers) {
         if (uarg != 0) {
@@ -5584,12 +6628,14 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           users_ok = false;
           break;
         }
-        auto cit = consumer_idx.find(owner.v);
-        if (cit == consumer_idx.end()) {
+        if (owner.v >= consumer_idx.size())
+          consumer_idx.resize(owner.v + 1, ~size_t{0});
+        if (consumer_idx[owner.v] == ~size_t{0}) {
           consumer_idx[owner.v] = consumers.size();
+          consumer_idx_keys.push_back(owner.v);
           consumers.push_back(ConsumerLoop{owner, c_lo, {uoi}});
         } else {
-          consumers[cit->second].ext_ops.push_back(uoi);
+          consumers[consumer_idx[owner.v]].ext_ops.push_back(uoi);
         }
       }
       if (!users_ok || consumers.empty()) continue;
@@ -5605,7 +6651,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
       for (const ConsumerLoop& cl : consumers) {
         const RegionId c_body = m.op(cl.loop_oi).region_id(0);
         const ValueId c_iv = m.region(c_body).args[0];
-        std::unordered_set<uint32_t> ext_set;
+        DenseBitSet ext_set;
         for (OpId eoi : cl.ext_ops) ext_set.insert(eoi.v);
         const vector<OpId> old_cops = m.region(c_body).ops;
         size_t first_ext = old_cops.size();
@@ -5620,7 +6666,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           break;
         }
 
-        std::unordered_map<uint32_t, ValueId> vmap;
+        DenseValueMap vmap;
         vector<OpId> cloned;
         const int64_t shift = p_lo - cl.lo;
         bool need_shifted = false;
@@ -5631,7 +6677,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           // Fold affine index expressions (p_iv + k) / (p_iv - k) directly
           // against `c_iv + (p_lo - c_lo)` so unit-stride Extracts keep the
           // bare consumer induction variable `c_iv` instead of `(c_iv+1)-1`.
-          shifted_v = add_value(m, Type::scalar(Elem::I32));
+          shifted_v = lp_add_value(m, Type::scalar(Elem::I32));
           vmap[p_iv.v] = shifted_v;
         }
         for (size_t j = 0; j + 1 < p_body_ops.size(); ++j) {
@@ -5663,14 +6709,14 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
         if (shift != 0 && need_shifted) {
           const double d_shift = static_cast<double>(shift);
           const auto [sci, scv] =
-              new_const(m, Type::scalar(Elem::I32), &d_shift);
-          const OpId sh_op = add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                                    {c_iv, scv}, {shifted_v});
+              lp_new_const(m, Type::scalar(Elem::I32), &d_shift);
+          const OpId sh_op =
+              lp_add_op(m, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                        {c_iv, scv}, {shifted_v});
           cloned.insert(cloned.begin(), sh_op);
           cloned.insert(cloned.begin(), sci);
         }
-        const auto vit = vmap.find(val_p.v);
-        const ValueId new_val = vit != vmap.end() ? vit->second : val_p;
+        const ValueId new_val = vmap.get_or(val_p.v, val_p);
 
         vector<OpId> new_cops;
         new_cops.reserve(old_cops.size() + cloned.size());
@@ -5758,19 +6804,21 @@ int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
   constexpr uint32_t kMaxCheapUses = 5;
 
   int total_substituted = 0;
-  std::unordered_map<uint32_t, uint32_t> extract_root;
-  std::unordered_map<uint32_t, int> root_fused_ops;
+  vector<uint32_t> extract_root(m.types.size(), UINT32_MAX);
+  vector<int> root_fused_ops(m.types.size(), 0);
 
   auto root_of = [&](uint32_t v) -> uint32_t {
-    auto it = extract_root.find(v);
-    return it != extract_root.end() ? it->second : v;
+    return (v < extract_root.size() && extract_root[v] != UINT32_MAX)
+               ? extract_root[v]
+               : v;
   };
 
   for (int round = 0; round < kMaxRounds; ++round) {
     const FnInfo I = analyze(m, fn_idx);
     const StageMap stage(m, fn_idx);
-    std::unordered_map<uint32_t, OpId> subst_ext;
-    std::unordered_set<uint32_t> affected_regions;
+    vector<OpId> subst_ext(m.num_ops());
+    vector<uint8_t> affected_seen(m.regions.size(), 0);
+    vector<uint32_t> affected_regions;
     int round_producers = 0;
 
     for (OpId prod_oi : I.ops) {
@@ -5858,7 +6906,8 @@ int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
           all_uses_ok = false;
           break;
         }
-        if (root_fused_ops[root_of(ext_out.v)] >= kMaxFusedOps) {
+        const uint32_t rv = root_of(ext_out.v);
+        if (rv < root_fused_ops.size() && root_fused_ops[rv] >= kMaxFusedOps) {
           all_uses_ok = false;
           break;
         }
@@ -5928,7 +6977,11 @@ int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
 
       for (const auto& [use_oi, _] : uses) {
         subst_ext[use_oi.v] = prod_oi;
-        affected_regions.insert(I.op_region[use_oi.v].v);
+        const uint32_t rid = I.op_region[use_oi.v].v;
+        if (!affected_seen[rid]) {
+          affected_seen[rid] = 1;
+          affected_regions.push_back(rid);
+        }
       }
       ++round_producers;
     }
@@ -5944,17 +6997,17 @@ int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
       b.set_region(r);
 
       for (OpId oi : old_ops) {
-        auto it = subst_ext.find(oi.v);
-        if (it == subst_ext.end()) {
+        if (oi.v >= subst_ext.size() || !subst_ext[oi.v].valid()) {
           m.region(r).ops.push_back(oi);
           continue;
         }
         const Op ext = m.op(oi);
-        const Op prod = m.op(it->second);
+        const Op prod = m.op(subst_ext[oi.v]);
         const ValueId idx = m.in(ext, 1);
         const ValueId ext_out = m.out(ext, 0);
         const uint8_t ext_flags = (uint8_t)(ext.flags & kMayThrow);
         const uint32_t root = root_of(ext_out.v);
+        if (root >= root_fused_ops.size()) root_fused_ops.resize(root + 1, 0);
         ++root_fused_ops[root];
 
         if (prod.kind == OpKind::Broadcast) {
@@ -5985,6 +7038,8 @@ int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
           et.flags = (uint8_t)(m.type(in_k).flags & (kStaticVar | kData));
           const ValueId e =
               b.emit1(OpKind::Extract, 0, {in_k, idx}, et, 0u, 0u, ext_flags);
+          if (e.v >= extract_root.size())
+            extract_root.resize(e.v + 1, UINT32_MAX);
           extract_root[e.v] = root;
           new_ins.push_back(e);
         }
@@ -6009,6 +7064,7 @@ int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
   if (modes & kFuseProducerLoops) total += fuse_producer_loops_impl(m, fn_idx);
   if (modes & kFuseElementwise)
     total += fuse_elementwise_into_loops_impl(m, fn_idx, stats);
+  if (modes == kFuseAll) total += localize_dead_col_carried(m, fn_idx);
   if (total > 0) {
     if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn_idx, opt);
     if (opt.cse) pass_cse(m, fn_idx, opt);

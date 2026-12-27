@@ -13,10 +13,10 @@
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stdlib_mir.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -72,22 +72,21 @@ ValueId extract_reject_pred_from_emitted(Builder& b, size_t start_idx) {
       pred = b.binary(BinaryOp::Or, pred, c);
   };
 
-  std::function<void(const std::vector<OpId>&)> process =
-      [&](const std::vector<OpId>& ops) {
-        for (OpId oi : ops) {
-          const Op op = m.op(oi);
-          if (op.kind == OpKind::Yield) continue;
-          if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
-              stdlib_region_always_rejects(m, op.region_id(0))) {
-            or_pred(m.in(op, 0));
-            const std::vector<OpId> else_ops = m.region(op.region_id(1)).ops;
-            process(else_ops);
-            continue;
-          }
-          m.region(r).ops.push_back(oi);
-        }
-      };
-  process(emitted);
+  auto process = [&](auto&& self, const std::vector<OpId>& ops) -> void {
+    for (OpId oi : ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Yield) continue;
+      if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
+          stdlib_region_always_rejects(m, op.region_id(0))) {
+        or_pred(m.in(op, 0));
+        const std::vector<OpId> else_ops = m.region(op.region_id(1)).ops;
+        self(self, else_ops);
+        continue;
+      }
+      m.region(r).ops.push_back(oi);
+    }
+  };
+  process(process, emitted);
   return pred.valid() ? pred : inline_const_i1(b, false);
 }
 
@@ -130,70 +129,67 @@ void simplify_emitted_inline_check(Builder& b, size_t start_idx,
                             m.region(r).ops.end());
   m.region(r).ops.resize(start_idx);
 
-  std::function<void(const std::vector<OpId>&)> process =
-      [&](const std::vector<OpId>& ops) {
-        for (OpId oi : ops) {
-          const Op op = m.op(oi);
-          if (op.kind == OpKind::Yield) continue;
-          if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
-              stdlib_region_always_rejects(m, op.region_id(0))) {
-            const RegionId rt = op.region_id(0);
-            const RegionId re = op.region_id(1);
-            const OpId rej = pick_check_reject_op(m, rt, is_vec_name);
-            if (rej.valid()) {
-              // The reject, after the straight-line ops of the branch that
-              // its message reads (constants the lowering made there).
-              std::vector<OpId> defs;
-              std::function<void(RegionId)> collect = [&](RegionId rr) {
-                for (OpId o : m.region(rr).ops) {
-                  const Op& d = m.op(o);
-                  if (d.n_regions > 0) {
-                    for (uint32_t k = 0; k < d.n_regions; ++k)
-                      collect(d.region_id(k));
-                  } else if (d.kind != OpKind::Yield &&
-                             d.kind != OpKind::Reject && d.n_out > 0) {
-                    defs.push_back(o);
-                  }
-                }
-              };
-              collect(rt);
-              std::unordered_set<uint32_t> need;
-              const Op& rop = m.op(rej);
-              for (int k = 0; k < (int)rop.n_in; ++k)
-                need.insert(m.in(rop, k).v);
-              std::vector<OpId> kept;
-              for (size_t k = defs.size(); k-- > 0;) {
-                const Op& d = m.op(defs[k]);
-                bool used = false;
-                for (int j = 0; j < (int)d.n_out; ++j)
-                  used |= need.count(m.out(d, j).v) > 0;
-                if (!used) continue;
-                kept.push_back(defs[k]);
-                for (int j = 0; j < (int)d.n_in; ++j) need.insert(m.in(d, j).v);
+  auto process = [&](auto&& self, const std::vector<OpId>& ops) -> void {
+    for (OpId oi : ops) {
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::Yield) continue;
+      if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
+          stdlib_region_always_rejects(m, op.region_id(0))) {
+        const RegionId rt = op.region_id(0);
+        const RegionId re = op.region_id(1);
+        const OpId rej = pick_check_reject_op(m, rt, is_vec_name);
+        if (rej.valid()) {
+          // The reject, after the straight-line ops of the branch that
+          // its message reads (constants the lowering made there).
+          std::vector<OpId> defs;
+          auto collect = [&](auto&& collect_self, RegionId rr) -> void {
+            for (OpId o : m.region(rr).ops) {
+              const Op& d = m.op(o);
+              if (d.n_regions > 0) {
+                for (uint32_t k = 0; k < d.n_regions; ++k)
+                  collect_self(collect_self, d.region_id(k));
+              } else if (d.kind != OpKind::Yield && d.kind != OpKind::Reject &&
+                         d.n_out > 0) {
+                defs.push_back(o);
               }
-              std::vector<OpId> new_then(kept.rbegin(), kept.rend());
-              new_then.push_back(rej);
-              if (!m.region(rt).ops.empty() &&
-                  m.op(m.region(rt).ops.back()).kind == OpKind::Yield)
-                new_then.push_back(m.region(rt).ops.back());
-              m.region(rt).ops = std::move(new_then);
-
-              const std::vector<OpId> else_ops = m.region(re).ops;
-              std::vector<OpId> new_else;
-              if (!else_ops.empty() &&
-                  m.op(else_ops.back()).kind == OpKind::Yield)
-                new_else.push_back(else_ops.back());
-              m.region(re).ops = std::move(new_else);
-
-              m.region(r).ops.push_back(oi);
-              process(else_ops);
-              continue;
             }
+          };
+          collect(collect, rt);
+          std::unordered_set<uint32_t> need;
+          const Op& rop = m.op(rej);
+          for (int k = 0; k < (int)rop.n_in; ++k) need.insert(m.in(rop, k).v);
+          std::vector<OpId> kept;
+          for (size_t k = defs.size(); k-- > 0;) {
+            const Op& d = m.op(defs[k]);
+            bool used = false;
+            for (int j = 0; j < (int)d.n_out; ++j)
+              used |= need.count(m.out(d, j).v) > 0;
+            if (!used) continue;
+            kept.push_back(defs[k]);
+            for (int j = 0; j < (int)d.n_in; ++j) need.insert(m.in(d, j).v);
           }
+          std::vector<OpId> new_then(kept.rbegin(), kept.rend());
+          new_then.push_back(rej);
+          if (!m.region(rt).ops.empty() &&
+              m.op(m.region(rt).ops.back()).kind == OpKind::Yield)
+            new_then.push_back(m.region(rt).ops.back());
+          m.region(rt).ops = std::move(new_then);
+
+          const std::vector<OpId> else_ops = m.region(re).ops;
+          std::vector<OpId> new_else;
+          if (!else_ops.empty() && m.op(else_ops.back()).kind == OpKind::Yield)
+            new_else.push_back(else_ops.back());
+          m.region(re).ops = std::move(new_else);
+
           m.region(r).ops.push_back(oi);
+          self(self, else_ops);
+          continue;
         }
-      };
-  process(emitted);
+      }
+      m.region(r).ops.push_back(oi);
+    }
+  };
+  process(process, emitted);
 }
 
 // ---- The densities that runtime/stdlib/scalar defines (stdlib_mir.hpp),
@@ -424,11 +420,290 @@ DensityCallOf density_call_of(const KernelSite& site) {
   return dc;
 }
 
+bool is_all_ones_group(const IntGroup& g) {
+  if (g.count <= 0) return false;
+  for (int64_t i = 0; i < g.count; ++i) {
+    if (g.values[i] != 1) return false;
+  }
+  return true;
+}
+
+bool cond_proves_vec_abs_bounded(const Module& m,
+                                 const pass_detail::FnInfo& info, ValueId cond,
+                                 ValueId eta) {
+  const OpId cid = info.def(cond);
+  if (!cid.valid()) return false;
+  const Op cop = m.op(cid);
+  auto is_finite_const = [&](ValueId v) -> bool {
+    double val = 0.0;
+    return m.type(v).elem == Elem::F64 && m.type(v).size() == 1 &&
+           pass_detail::const_scalar(m, info, v, &val) && std::isfinite(val) &&
+           val >= 0.0;
+  };
+  auto is_i32_val = [&](ValueId v, int64_t expected) -> bool {
+    double val = 0.0;
+    return m.type(v).elem == Elem::I32 && m.type(v).size() == 1 &&
+           pass_detail::const_scalar(m, info, v, &val) &&
+           static_cast<int64_t>(val) == expected;
+  };
+  auto is_i1_const_true = [&](ValueId v) -> bool {
+    double val = 0.0;
+    return m.type(v).elem == Elem::I1 && m.type(v).size() == 1 &&
+           pass_detail::const_scalar(m, info, v, &val) && val != 0.0;
+  };
+  auto is_elem_abs_cmp = [&](ValueId cmp_v, ValueId iv) -> bool {
+    const OpId cmp_id = info.def(cmp_v);
+    if (!cmp_id.valid()) return false;
+    const Op cmp_op = m.op(cmp_id);
+    if (cmp_op.kind != OpKind::Cmp ||
+        ((CmpOp)cmp_op.sub != CmpOp::Lt && (CmpOp)cmp_op.sub != CmpOp::Le) ||
+        cmp_op.n_in != 2 || !is_finite_const(m.in(cmp_op, 1)))
+      return false;
+    const OpId fabs_id = info.def(m.in(cmp_op, 0));
+    if (!fabs_id.valid()) return false;
+    const Op fabs_op = m.op(fabs_id);
+    if (fabs_op.kind != OpKind::Unary ||
+        (UnaryOp)fabs_op.sub != UnaryOp::Fabs || fabs_op.n_in != 1)
+      return false;
+    if (!iv.valid()) return m.in(fabs_op, 0) == eta;
+    const OpId ext_id = info.def(m.in(fabs_op, 0));
+    if (!ext_id.valid()) return false;
+    const Op ext_op = m.op(ext_id);
+    return ext_op.kind == OpKind::Extract && ext_op.n_in == 2 &&
+           m.in(ext_op, 0) == eta && m.in(ext_op, 1) == iv;
+  };
+
+  const int64_t n = m.type(eta).size();
+  if (n == 0) return is_i1_const_true(cond);
+  if (n == 1) return is_elem_abs_cmp(cond, ValueId{});
+
+  // Case 1: Elem::I32 violation-count loop (`bad == 0`, emitted by
+  // emit_vec_abs_bound_check for n >= 16).
+  if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Eq && cop.n_in == 2) {
+    ValueId bad_v{};
+    if (is_i32_val(m.in(cop, 1), 0))
+      bad_v = m.in(cop, 0);
+    else if (is_i32_val(m.in(cop, 0), 0))
+      bad_v = m.in(cop, 1);
+    if (!bad_v.valid()) return false;
+    const OpId fid = info.def(bad_v);
+    if (!fid.valid()) return false;
+    const Op fop = m.op(fid);
+    if (fop.kind != OpKind::For || fop.n_regions != 1 || fop.n_in != 3 ||
+        fop.n_out != 1)
+      return false;
+    if (!is_i32_val(m.in(fop, 0), 0) || !is_i32_val(m.in(fop, 1), n - 1) ||
+        !is_i32_val(m.in(fop, 2), 0))
+      return false;
+    const Region& body = m.region(fop.region_id(0));
+    if (body.args.size() != 2 || body.ops.empty()) return false;
+    const ValueId iv = body.args[0];
+    const ValueId acc = body.args[1];
+    const Op yop = m.op(body.ops.back());
+    if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
+    const OpId add_id = info.def(m.in(yop, 0));
+    if (!add_id.valid()) return false;
+    const Op add_op = m.op(add_id);
+    if (add_op.kind != OpKind::Binary ||
+        (BinaryOp)add_op.sub != BinaryOp::Add || add_op.n_in != 2)
+      return false;
+    ValueId inc_v{};
+    if (m.in(add_op, 0) == acc)
+      inc_v = m.in(add_op, 1);
+    else if (m.in(add_op, 1) == acc)
+      inc_v = m.in(add_op, 0);
+    else
+      return false;
+    const OpId sel_id = info.def(inc_v);
+    if (!sel_id.valid()) return false;
+    const Op sel_op = m.op(sel_id);
+    if (sel_op.kind != OpKind::Select || sel_op.n_in != 3 ||
+        !is_i32_val(m.in(sel_op, 1), 0) || !is_i32_val(m.in(sel_op, 2), 1))
+      return false;
+    return is_elem_abs_cmp(m.in(sel_op, 0), iv);
+  }
+
+  // Case 2: Elem::I1 And reduction loop (used for 2 <= n < 16 or n >
+  // INT32_MAX).
+  if (cop.kind != OpKind::For || cop.n_regions != 1 || cop.n_in != 3 ||
+      cop.n_out != 1)
+    return false;
+  if (!is_i32_val(m.in(cop, 0), 0) || !is_i32_val(m.in(cop, 1), n - 1) ||
+      !is_i1_const_true(m.in(cop, 2)))
+    return false;
+  const Region& body = m.region(cop.region_id(0));
+  if (body.args.size() != 2 || body.ops.empty()) return false;
+  const ValueId iv = body.args[0];
+  const ValueId acc = body.args[1];
+  const Op yop = m.op(body.ops.back());
+  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
+  const OpId and_id = info.def(m.in(yop, 0));
+  if (!and_id.valid()) return false;
+  const Op and_op = m.op(and_id);
+  if (and_op.kind != OpKind::Binary || (BinaryOp)and_op.sub != BinaryOp::And ||
+      and_op.n_in != 2)
+    return false;
+  ValueId ok_v{};
+  if (m.in(and_op, 0) == acc)
+    ok_v = m.in(and_op, 1);
+  else if (m.in(and_op, 1) == acc)
+    ok_v = m.in(and_op, 0);
+  else
+    return false;
+  return is_elem_abs_cmp(ok_v, iv);
+}
+
+// Rewrites the hot `then` branch of a finite-guarded
+// `binomial_lpmf(y | 1, inv_logit(eta))` diamond from
+// OP_BINOMIAL_LOGIT_LPMF(y | 1, eta) to OP_BERNOULLI_LOGIT_LPMF(y | eta),
+// dropping lchoose(1, y) and reusing the Bernoulli-logit specialization.
+int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
+                                                    uint32_t fn_idx) {
+  const pass_detail::FnInfo info =
+      pass_detail::analyze(m, fn_idx, /*activity=*/false);
+  int rewritten = 0;
+  auto sink_target_add = [&](RegionId r, size_t if_idx, OpId if_oi,
+                             const Op& if_op) {
+    const ValueId out = m.out(if_op, 0);
+    if (info.n_uses(out) != 1 || info.users[out.v].empty()) return false;
+    const OpId ta_oi = info.users[out.v][0].first;
+    const Op ta_op = m.op(ta_oi);
+    if (ta_op.kind != OpKind::TargetAdd || ta_op.n_in != 1 ||
+        m.in(ta_op, 0) != out)
+      return false;
+    auto& ops = m.region(r).ops;
+    size_t ta_idx = ops.size();
+    for (size_t j = if_idx + 1; j < ops.size(); ++j) {
+      if (ops[j] == ta_oi) {
+        ta_idx = j;
+        break;
+      }
+      const Op mid = m.op(ops[j]);
+      if (mid.n_regions > 0 || op_is_pinned(mid)) return false;
+    }
+    if (ta_idx == ops.size()) return false;
+    const RegionId then_r = if_op.region_id(0);
+    const RegionId else_r = if_op.region_id(1);
+    const Op ty = m.op(m.region(then_r).ops.back());
+    const Op ey = m.op(m.region(else_r).ops.back());
+    if (ty.kind != OpKind::Yield || ty.n_in != 1 || ey.kind != OpKind::Yield ||
+        ey.n_in != 1)
+      return false;
+    const ValueId tv = m.in(ty, 0);
+    const ValueId ev = m.in(ey, 0);
+    Builder b(m);
+    m.region(then_r).ops.pop_back();
+    b.set_region(then_r);
+    b.target_add(tv);
+    b.emit(OpKind::Yield, 0, {}, {});
+    m.region(else_r).ops.pop_back();
+    b.set_region(else_r);
+    b.target_add(ev);
+    b.emit(OpKind::Yield, 0, {}, {});
+    Op new_if = if_op;
+    new_if.n_out = 0;
+    m.replace_op(if_oi, new_if);
+    ops.erase(ops.begin() + (ptrdiff_t)ta_idx);
+    return true;
+  };
+  auto walk = [&](auto&& self, RegionId r) -> void {
+    const vector<OpId> snapshot = m.region(r).ops;
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+      const OpId oi = snapshot[i];
+      const Op if_op = m.op(oi);
+      if (if_op.kind != OpKind::If || if_op.n_regions != 2) {
+        for (int k = 0; k < if_op.n_regions; ++k)
+          self(self, if_op.region_id(k));
+        continue;
+      }
+      if (if_op.n_out != 1 || if_op.n_in != 1) {
+        for (int k = 0; k < if_op.n_regions; ++k)
+          self(self, if_op.region_id(k));
+        continue;
+      }
+      const auto& t_ops = m.region(if_op.region_id(0)).ops;
+      const auto& e_ops = m.region(if_op.region_id(1)).ops;
+      if (t_ops.size() != 2 || e_ops.size() < 2 ||
+          m.op(t_ops[1]).kind != OpKind::Yield ||
+          m.op(e_ops.back()).kind != OpKind::Yield) {
+        for (int k = 0; k < if_op.n_regions; ++k)
+          self(self, if_op.region_id(k));
+        continue;
+      }
+      const Op t_call = m.op(t_ops[0]);
+      const Op e_call = m.op(e_ops[e_ops.size() - 2]);
+      if (t_call.kind != OpKind::CallKernel ||
+          (KernelCall)t_call.sub != KernelCall::Forward ||
+          (t_call.flags & kEffect) != 0 || t_call.n_in != 1 ||
+          t_call.n_out != 1 || t_call.n_regions != 0 ||
+          e_call.kind != OpKind::CallKernel ||
+          (KernelCall)e_call.sub != KernelCall::Forward || e_call.n_in != 1 ||
+          e_call.n_out != 1 || e_call.n_regions != 0)
+        continue;
+      const KernelSite t_site = m.site(t_call.site_id());
+      const KernelSite e_site = m.site(e_call.site_id());
+      if (t_site.opcode != OP_BINOMIAL_LOGIT_LPMF ||
+          e_site.opcode != OP_BINOMIAL_LPMF || t_site.udata != nullptr ||
+          e_site.udata != nullptr || t_site.stateful ||
+          t_site.make_state != nullptr || t_site.variant != e_site.variant ||
+          t_site.idata != e_site.idata)
+        continue;
+      const ValueId eta = m.in(t_call, 0);
+      const OpId inv_id = info.def(m.in(e_call, 0));
+      if (!inv_id.valid()) continue;
+      const Op inv_op = m.op(inv_id);
+      if (inv_op.kind != OpKind::Unary ||
+          (UnaryOp)inv_op.sub != UnaryOp::InvLogit || inv_op.n_in != 1 ||
+          m.in(inv_op, 0) != eta)
+        continue;
+      if (!cond_proves_vec_abs_bounded(m, info, m.in(if_op, 0), eta)) continue;
+      IntGroups groups;
+      if (!try_int_groups(t_site.idata.data(), (int64_t)t_site.idata.size(), 2,
+                          &groups))
+        continue;
+      const int64_t eta_len = m.type(eta).size();
+      if (groups.group[0].count <= 0 || !is_all_ones_group(groups.group[1]))
+        continue;
+      if (!groups.group[0].scalar && !groups.group[1].scalar &&
+          groups.group[0].count != groups.group[1].count)
+        continue;
+      if (!groups.group[0].scalar && groups.group[0].count != eta_len) continue;
+      if (!groups.group[1].scalar && groups.group[1].count != eta_len) continue;
+      std::vector<int32_t> bern_idata(
+          groups.group[0].values,
+          groups.group[0].values + groups.group[0].count);
+      KernelSite bern_ks;
+      if (!bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF, t_site.variant, {eta_len},
+                            1, bern_idata, nullptr, &bern_ks))
+        continue;
+      bern_ks.adjoint_mask = t_site.adjoint_mask;
+      const uint32_t new_site = static_cast<uint32_t>(m.sites.size());
+      const bool may_throw = bern_ks.may_throw;
+      m.sites.push_back(std::move(bern_ks));
+      Op w = t_call;
+      w.aux = new_site;
+      if (may_throw)
+        w.flags |= kMayThrow;
+      else
+        w.flags &= (uint8_t)~kMayThrow;
+      m.replace_op(t_ops[0], w);
+      const auto& ops = m.region(r).ops;
+      const auto pos = std::find(ops.begin(), ops.end(), oi);
+      if (pos != ops.end())
+        sink_target_add(r, static_cast<size_t>(pos - ops.begin()), oi, if_op);
+      ++rewritten;
+    }
+  };
+  walk(walk, m.functions[fn_idx].body);
+  return rewritten;
+}
+
 }  // namespace
 
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
+  rewrite_guarded_binomial_one_to_bernoulli_logit(m, fn_idx);
   // Most programs (and every program that finish_program sees after the
   // model pipeline) have no density call: skip the analysis.
   bool any_density_call = false;
@@ -556,7 +831,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 
   Builder b(m);
   int n_inlined = 0;
-  std::function<void(RegionId)> rewrite = [&](RegionId r) {
+  auto rewrite = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> orig_ops = m.region(r).ops;
     // A summed vectorized call whose only use is a TargetAdd that follows it
     // with no effect between: the loop adds to the target itself. Maps the
@@ -603,7 +878,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       const OpId oi = orig_ops[i];
       const Op op = m.op(oi);
       if (op.n_regions > 0) {
-        for (int k = 0; k < op.n_regions; ++k) rewrite(op.region_id(k));
+        for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
         m.region(r).ops.push_back(oi);
         continue;
       }
@@ -701,7 +976,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       ++n_inlined;
     }
   };
-  rewrite(m.functions[fn_idx].body);
+  rewrite(rewrite, m.functions[fn_idx].body);
   // The densities have no kernel: a call that no emitter took cannot run.
   walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);

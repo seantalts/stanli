@@ -93,8 +93,36 @@ struct DensitySizeName {
   const char* name;
 };
 struct DensitySizeCheck {
+  // Every density's check_consistent_sizes call passes at most 5 arguments;
+  // fixed inline storage keeps the lookup table constexpr in .rodata with zero
+  // heap allocations or static constructors.
+  struct ArgList {
+    DensitySizeName items[5] = {};
+    uint8_t count = 0;
+    constexpr ArgList() = default;
+    constexpr ArgList(DensitySizeName a) : items{a}, count(1) {}
+    constexpr ArgList(DensitySizeName a, DensitySizeName b)
+        : items{a, b}, count(2) {}
+    constexpr ArgList(DensitySizeName a, DensitySizeName b, DensitySizeName c)
+        : items{a, b, c}, count(3) {}
+    constexpr ArgList(DensitySizeName a, DensitySizeName b, DensitySizeName c,
+                      DensitySizeName d)
+        : items{a, b, c, d}, count(4) {}
+    constexpr ArgList(DensitySizeName a, DensitySizeName b, DensitySizeName c,
+                      DensitySizeName d, DensitySizeName e)
+        : items{a, b, c, d, e}, count(5) {}
+    constexpr const DensitySizeName* begin() const noexcept { return items; }
+    constexpr const DensitySizeName* end() const noexcept {
+      return items + count;
+    }
+    constexpr size_t size() const noexcept { return count; }
+    constexpr bool empty() const noexcept { return count == 0; }
+    constexpr const DensitySizeName& operator[](size_t i) const noexcept {
+      return items[i];
+    }
+  };
   const char* function;
-  std::vector<DensitySizeName> arguments;
+  ArgList arguments;
 };
 const DensitySizeCheck* density_size_check(std::string_view function);
 

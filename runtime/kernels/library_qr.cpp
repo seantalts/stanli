@@ -12,6 +12,8 @@
 // accumulation of Q from the reflectors, and Stan Math's sign flips.
 //
 // matrix_power's backward is the pullback of Stan Math's reverse mode.
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include "library_double.hpp"
 
 #include <stanli/dense_blas.hpp>
@@ -248,13 +250,21 @@ MatD matrix_power_double(const libdbl::CMat& M, int n) {
   MatD MM = M;
   stanli::checks::check_finite("matrix_power", "M", MM);
   if (n == 0) return MatD::Identity(M.rows(), M.cols());
+  const int64_t dim = M.rows();
   MatD result = MM;
+  MatD tmp(dim, dim);
   for (int nn = n - 1; nn > 0; nn /= 2) {
     if (nn % 2 == 1) {
-      result = result * MM;
+      eigen_dgemm_into(tmp.data(), dim, dim, dim, result.data(), dim, false,
+                       MM.data(), dim, false, 1.0, 0.0);
+      result.swap(tmp);
       --nn;
     }
-    if (nn > 0) MM = MM * MM;
+    if (nn > 0) {
+      eigen_dgemm_into(tmp.data(), dim, dim, dim, MM.data(), dim, false,
+                       MM.data(), dim, false, 1.0, 0.0);
+      MM.swap(tmp);
+    }
   }
   return result;
 }
@@ -419,13 +429,21 @@ void matrix_power_bwd(KernelCtx& ctx) {
   std::vector<MatD> powers(n + 1);
   powers[0] = MatD::Identity(N, N);
   powers[1] = libdbl::in_mat(ctx, 0, N, N);
-  for (int i = 2; i <= n; ++i) powers[i] = powers[1] * powers[i - 1];
+  for (int i = 2; i <= n; ++i) {
+    powers[i].resize(N, N);
+    eigen_dgemm_into(powers[i].data(), N, N, N, powers[1].data(), N, false,
+                     powers[i - 1].data(), N, false, 1.0, 0.0);
+  }
   const MatD& M_val = powers[1];
   MatD adj_C = seed;
   MatD adj_M = MatD::Zero(N, N);
+  MatD tmp(N, N);
   for (int i = n; i > 1; --i) {
-    adj_M += adj_C * powers[i - 1].transpose();
-    adj_C = M_val.transpose() * adj_C;
+    eigen_dgemm_into(adj_M.data(), N, N, N, adj_C.data(), N, false,
+                     powers[i - 1].data(), N, true, 1.0, 1.0);
+    eigen_dgemm_into(tmp.data(), N, N, N, M_val.data(), N, true, adj_C.data(),
+                     N, false, 1.0, 0.0);
+    adj_C.swap(tmp);
   }
   M_adj += adj_M + adj_C;
 }

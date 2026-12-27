@@ -547,7 +547,9 @@ std::vector<DD> licm_active_truth(const Prog& p, double th, double sg) {
 Prog fold_program(bool is_while, bool nested, int trips, int size, ValueId* w) {
   return build([=](Builder& b) {
     const ValueId th = b.param(Type::scalar());
-    const ValueId cv = b.constant_vec(std::vector<double>((size_t)size, 1.5));
+    std::vector<double> cvals((size_t)size, 1.5);
+    for (int j = 0; j < size; ++j) cvals[(size_t)j] += 0.01 * j;
+    const ValueId cv = b.constant_vec(cvals);
     const auto term = [&](ValueId i, ValueId acc) {
       *w = mul(b, th, cv);
       const ValueId x =
@@ -4521,6 +4523,598 @@ void test_wave4b_linalg_rewrites() {
   }
 }
 
+void test_logistic_log_identities() {
+  auto count_unary = [](const Prog& p, UnaryOp u, uint32_t aux = 0,
+                        bool check_aux = false) {
+    int c = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const Op& op = p.m.op(oi);
+      if (op.kind == OpKind::Unary && (UnaryOp)op.sub == u &&
+          (!check_aux || op.aux == aux))
+        ++c;
+    }
+    return c;
+  };
+  auto build_case = [&](int kind, bool vec, bool run_opt) {
+    Prog p;
+    const Type t = vec ? Type::vec(4) : Type::scalar();
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(t, 0);
+    auto make_const = [&](double v) {
+      const uint32_t at = static_cast<uint32_t>(p.m.pool.size());
+      p.m.pool.insert(p.m.pool.end(), vec ? 4u : 1u, v);
+      Type ct = t;
+      ct.flags = kData;
+      return b.emit1(OpKind::Const, 0, {}, ct, at);
+    };
+    ValueId out;
+    if (kind == 0) {
+      // exp(log_inv_logit(x)) -> inv_logit(x)
+      const ValueId li = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                                 t, OP_LOG_INV_LOGIT);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Exp, {li}, t);
+    } else if (kind == 1) {
+      // log(inv_logit(x)) -> log_inv_logit(x)
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {il}, t);
+    } else if (kind == 2) {
+      // log1m(inv_logit(x)) -> log1m_inv_logit(x)
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log1m, {il}, t);
+    } else if (kind == 3) {
+      // log(1 - inv_logit(x)) -> log1m_inv_logit(x)
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      const ValueId c1 = make_const(1.0);
+      const ValueId om =
+          b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Sub, {c1, il}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {om}, t);
+    } else {
+      // Negative test: log(2 - inv_logit(x)) must NOT fold.
+      const ValueId il =
+          b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {x}, t);
+      const ValueId c2 = make_const(2.0);
+      const ValueId tm =
+          b.emit1(OpKind::Binary, (uint16_t)BinaryOp::Sub, {c2, il}, t);
+      out = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {tm}, t);
+    }
+    const ValueId lp = vec ? b.emit1(OpKind::Reduce, (uint16_t)ReduceOp::Sum,
+                                     {out}, Type::scalar())
+                           : out;
+    b.emit(OpKind::TargetAdd, 0, {lp}, {});
+    if (run_opt) {
+      PassOptions opt;
+      run_stanlir_passes(p.m, p.fn, opt);
+    }
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High, "logistic_log");
+    return p;
+  };
+
+  for (bool vec : {false, true}) {
+    const std::vector<std::vector<double>> pts =
+        vec ? std::vector<std::vector<double>>{{-10.0, -0.7, 0.0, 2.5},
+                                               {-30.0, -1.5, 1.5, 10.0}}
+            : std::vector<std::vector<double>>{
+                  {-10.0}, {-0.7}, {0.0}, {2.5}, {10.0}};
+    // kind 0: exp(log_inv_logit(x)) -> inv_logit(x)
+    {
+      const Prog p0 = build_case(0, vec, false), p1 = build_case(0, vec, true);
+      expect_eq("exp(log_inv_logit) drops Exp",
+                (double)count_unary(p1, UnaryOp::Exp), 0.0);
+      expect_eq("exp(log_inv_logit) drops Table(log_inv_logit)",
+                (double)count_unary(p1, UnaryOp::Table, OP_LOG_INV_LOGIT, true),
+                0.0);
+      expect_eq("exp(log_inv_logit) emits InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
+      check_parity("exp(log_inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+    }
+    // kind 1: log(inv_logit(x)) stays untouched (finite tail x=-1000 yields
+    // -inf).
+    {
+      const Prog p1 = build_case(1, vec, true);
+      expect_eq("log(inv_logit) keeps Log",
+                (double)count_unary(p1, UnaryOp::Log), 1.0);
+      expect_eq("log(inv_logit) keeps InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
+      expect_eq("log(inv_logit) no Table(log_inv_logit)",
+                (double)count_unary(p1, UnaryOp::Table, OP_LOG_INV_LOGIT, true),
+                0.0);
+    }
+    // kind 2: log1m(inv_logit(x)) stays untouched (finite tail x=40 yields
+    // -inf).
+    {
+      const Prog p1 = build_case(2, vec, true);
+      expect_eq("log1m(inv_logit) keeps Log1m",
+                (double)count_unary(p1, UnaryOp::Log1m), 1.0);
+      expect_eq("log1m(inv_logit) keeps InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
+      expect_eq(
+          "log1m(inv_logit) no Table(log1m_inv_logit)",
+          (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
+          0.0);
+    }
+    // kind 3: log(1 - inv_logit(x)) stays untouched (finite tail x=40 yields
+    // -inf).
+    {
+      const Prog p1 = build_case(3, vec, true);
+      expect_eq("log(1 - inv_logit) keeps Log",
+                (double)count_unary(p1, UnaryOp::Log), 1.0);
+      expect_eq("log(1 - inv_logit) keeps InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
+      expect_eq(
+          "log(1 - inv_logit) no Table(log1m_inv_logit)",
+          (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
+          0.0);
+    }
+    // kind 4: negative test log(2 - inv_logit(x)) stays untouched.
+    {
+      const Prog p1 = build_case(4, vec, true);
+      expect_eq("log(2 - inv_logit) keeps Log",
+                (double)count_unary(p1, UnaryOp::Log), 1.0);
+      expect_eq(
+          "log(2 - inv_logit) no log1m_inv_logit",
+          (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
+          0.0);
+    }
+  }
+
+  // Scalar edge values: finite tails {30, 40, -1000}, +/-inf, and NaN.
+  const double kInf = std::numeric_limits<double>::infinity();
+  const double kNaN = std::numeric_limits<double>::quiet_NaN();
+  for (int kind = 0; kind < 4; ++kind) {
+    const Prog p0 = build_case(kind, false, false);
+    const Prog p1 = build_case(kind, false, true);
+    auto c0 = compile(p0, false), c1 = compile(p1, false);
+    for (double x : {-1000.0, 30.0, 40.0, -kInf, kInf, kNaN}) {
+      auto o0 = evaluate(*c0, {x}), o1 = evaluate(*c1, {x});
+      expect_true("logistic edge throw parity", !o0.threw && !o1.threw);
+      if (std::isnan(x)) {
+        expect_true("logistic edge nan",
+                    std::isnan(o0.lp) && std::isnan(o1.lp));
+      } else if (kind == 0 && std::isfinite(x)) {
+        expect_true("logistic edge close",
+                    o0.lp == o1.lp || std::fabs(o0.lp - o1.lp) <= 1e-15);
+      } else {
+        expect_true("logistic edge eq", o0.lp == o1.lp);
+      }
+    }
+  }
+  {
+    const Prog p1 = build_case(1, false, true);
+    auto c1 = compile(p1, false);
+    expect_true("log(inv_logit(-1000)) == -inf",
+                evaluate(*c1, {-1000.0}).lp == -kInf);
+  }
+  for (int kind : {2, 3}) {
+    const Prog p1 = build_case(kind, false, true);
+    auto c1 = compile(p1, false);
+    expect_true("log1m/log(1-inv_logit(40)) == -inf",
+                evaluate(*c1, {40.0}).lp == -kInf);
+  }
+}
+
+void test_scalarize_uniform_vectors() {
+  // 1. Runtime rep_vector(0, N) + s -> log1p_exp / inv_logit / exp -> Extract
+  // inside a For loop, with an explicit CheckIndex that must be preserved.
+  const Prog before = build([](Builder& b) {
+    const ValueId s1 = b.param(Type::scalar());
+    const ValueId s2 = b.param(Type::scalar());
+    const ValueId s3 = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(8), 0);
+    const ValueId z = b.constant_vec(std::vector<double>(8, 0.0));
+    const ValueId a1 = add(b, z, s1);
+    const ValueId a2 = add(b, z, s2);
+    const ValueId a3 = add(b, z, s3);
+    const ValueId v1 = b.unary(UnaryOp::Log1pExp, a1);
+    const ValueId v2 = b.unary(UnaryOp::InvLogit, a2);
+    const ValueId v3 = b.unary(UnaryOp::Exp, a3);
+    const ValueId acc = b.for_loop(
+        i32(b, 0), i32(b, 7), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          b.check_index(i, 8);
+          const ValueId e1 = b.extract(v1, {i});
+          const ValueId e2 = b.extract(v2, {i});
+          const ValueId e3 = b.extract(v3, {i});
+          const ValueId xi = b.extract(x, {i});
+          const ValueId term = mul(b, add(b, e1, e2), add(b, e3, xi));
+          return std::vector<ValueId>{add(b, c[0], term)};
+        })[0];
+    b.target_add(acc);
+  });
+  Prog after = before;
+  pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+  pass_dce_and_cleanup(after.m, after.fn);
+
+  // All 3 uniform vectors and their Extracts vanish; CheckIndex stays intact.
+  expect_true("uniform_vec check_index preserved",
+              count(after, OpKind::CheckIndex) == 1);
+  auto count_live_vec_unary = [](const Prog& p, bool only_exp = false) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind == OpKind::Unary && op.n_out == 1 &&
+            (!only_exp || (UnaryOp)op.sub == UnaryOp::Exp) &&
+            p.m.type(p.m.out(op, 0)).size() > 1)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(p.m.functions[p.fn].body);
+    return n;
+  };
+  expect_count("uniform_vec vector unary ops eliminated",
+               count_live_vec_unary(after), 0);
+  // Only Extract(x, i) remains inside the loop.
+  expect_count("uniform_vec extracts reduced to data extract",
+               count(after, OpKind::Extract), 1);
+
+  Prog b_data = before, a_data = after;
+  const std::vector<double> xd = {0.1, -0.3, 0.7, 1.2, -0.5, 0.4, 0.9, -0.2};
+  b_data.m.data_pool = xd;
+  a_data.m.data_pool = xd;
+  check_parity("scalarize_uniform_vectors loop", b_data, a_data,
+               {{0.5, -0.2, 0.3}, {-1.5, 0.8, -0.4}, {2.0, -2.0, 0.1}});
+
+  // 2. Empty N == 0 vector guard: throwing Log(Broadcast(th)) must NOT
+  // materialize a scalar Log that would spuriously throw for th < 0.
+  const Prog empty_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId bv =
+        b.emit1(OpKind::Broadcast, 0, {th}, Type::vec(0), 0, 0, 0);
+    const ValueId lv = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {bv},
+                               Type::vec(0), 0, 0, kMayThrow);
+    b.target_add(b.reduce(ReduceOp::Sum, lv));
+  });
+  Prog empty_after = empty_before;
+  pass_const_fold_and_licm(empty_after.m, empty_after.fn, PassOptions{});
+  pass_dce_and_cleanup(empty_after.m, empty_after.fn);
+  int scalar_log = 0;
+  for (OpId oi :
+       empty_after.m.region(empty_after.m.functions[empty_after.fn].body).ops) {
+    const ir::Op op = empty_after.m.op(oi);
+    if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log &&
+        op.n_out == 1 &&
+        empty_after.m.type(empty_after.m.out(op, 0)).size() == 1)
+      ++scalar_log;
+  }
+  expect_count("empty N==0 throwing Log not scalarized", scalar_log, 0);
+  auto ec = compile(empty_after, false);
+  const Outcome eo = evaluate(*ec, {-2.0});
+  expect_true("empty N==0 negative param does not throw",
+              !eo.threw && !eo.threw_double);
+
+  // 3. Inactive elementwise Binary consumer reads uniform vector via its scalar
+  // representative with exact 0-ULP parity.
+  const Prog bin_before = build([](Builder& b) {
+    const ValueId ds = b.data(Type::scalar(), 6);
+    const ValueId x = b.data(Type::vec(6), 0);
+    const ValueId z = b.constant_vec(std::vector<double>(6, 0.0));
+    const ValueId ev = b.unary(UnaryOp::Exp, add(b, z, ds));
+    b.target_add(b.reduce(ReduceOp::Sum, mul(b, x, ev)));
+  });
+  Prog bin_after = bin_before;
+  pass_const_fold_and_licm(bin_after.m, bin_after.fn, PassOptions{});
+  pass_dce_and_cleanup(bin_after.m, bin_after.fn);
+  expect_count("binary consumer uniform exp vectorized op gone",
+               count_live_vec_unary(bin_after, /*only_exp=*/true), 0);
+  Prog bb = bin_before, ba = bin_after;
+  const std::vector<double> xd7 = {0.2, -0.4, 0.6, -0.8, 1.0, 0.3, 0.4};
+  bb.m.data_pool = xd7;
+  ba.m.data_pool = xd7;
+  check_parity("scalarize_uniform_vectors inactive binary", bb, ba, {{}});
+
+  // 4. [P1 regression] Copy alias sharing a deferred recipe must materialize
+  // exactly one scalar op (never overwrite after[def_oi] and break SSA).
+  const Prog alias_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId bv =
+        b.emit1(OpKind::Broadcast, 0, {th}, Type::vec(4), 0, 0, 0);
+    const ValueId ev = b.unary(UnaryOp::Exp, bv);
+    const ValueId cv = b.emit1(OpKind::Copy, 0, {ev}, Type::vec(4), 0, 0, 0);
+    const ValueId acc = b.for_loop(
+        i32(b, 0), i32(b, 3), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          return std::vector<ValueId>{
+              add(b, c[0], add(b, b.extract(ev, {i}), b.extract(cv, {i})))};
+        })[0];
+    b.target_add(acc);
+  });
+  Prog alias_after = alias_before;
+  pass_const_fold_and_licm(alias_after.m, alias_after.fn, PassOptions{});
+  pass_dce_and_cleanup(alias_after.m, alias_after.fn);
+  assert_function_valid(alias_after.m, FuncId{alias_after.fn}, IrStage::High,
+                        "uniform_vec_alias");
+  expect_count("alias vector exp eliminated",
+               count_live_vec_unary(alias_after, /*only_exp=*/true), 0);
+  check_parity("scalarize_uniform_vectors copy alias", alias_before,
+               alias_after, {{0.3}, {-1.2}});
+
+  // 5. [P2 regression] Active Binary operand scalarization must NOT sum lane
+  // adjoints before multiplying by exp(-700), which would turn a finite
+  // gradient (19719.4) into inf for x = [1e308, 1e308], theta = -700.
+  const Prog ovf_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(2), 0);
+    const ValueId bv =
+        b.emit1(OpKind::Broadcast, 0, {th}, Type::vec(2), 0, 0, 0);
+    const ValueId ev = b.unary(UnaryOp::Exp, bv);
+    b.target_add(b.reduce(ReduceOp::Sum, mul(b, x, ev)));
+  });
+  Prog ovf_after = ovf_before;
+  pass_const_fold_and_licm(ovf_after.m, ovf_after.fn, PassOptions{});
+  pass_dce_and_cleanup(ovf_after.m, ovf_after.fn);
+  ovf_after.m.data_pool = {1e308, 1e308};
+  Prog ovf_b = ovf_before;
+  ovf_b.m.data_pool = {1e308, 1e308};
+  expect_count("active binary overflow guard keeps vec exp",
+               count_live_vec_unary(ovf_after, /*only_exp=*/true), 1);
+  auto oc0 = compile(ovf_b, false);
+  auto oc1 = compile(ovf_after, false);
+  const Outcome oo0 = evaluate(*oc0, {-700.0});
+  const Outcome oo1 = evaluate(*oc1, {-700.0});
+  expect_true("active binary overflow finite",
+              std::isfinite(oo0.lp) && std::isfinite(oo1.lp) &&
+                  std::isfinite(oo0.grad.at(0)) &&
+                  std::isfinite(oo1.grad.at(0)));
+  expect_match("active binary overflow lp", oo1.lp, oo0.lp, 0.0);
+  expect_match("active binary overflow grad", oo1.grad.at(0), oo0.grad.at(0),
+               0.0);
+}
+
+void test_scalarize_extracted_ops() {
+  auto count_vec_bin_or_gather = [](const Prog& p) {
+    int c = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const Op op = p.m.op(oi);
+      if ((op.kind == OpKind::Binary || op.kind == OpKind::Gather) &&
+          op.n_out == 1 && p.m.type(p.m.out(op, 0)).size() > 1)
+        ++c;
+    }
+    return c;
+  };
+  auto count_vec_bin_or_gather_all = [](const Prog& p) {
+    int c = 0;
+    for (uint32_t i = 0; i < p.m.num_ops(); ++i) {
+      const Op op = p.m.op(OpId{i});
+      if ((op.kind == OpKind::Binary || op.kind == OpKind::Gather) &&
+          op.n_out == 1 && p.m.type(p.m.out(op, 0)).size() > 1)
+        ++c;
+    }
+    return c;
+  };
+
+  // 1. Active Extract(Sub(a, Gather(m, GatherRun(tbl, s))), 0) collapses all
+  //    3 vector ops to scalar Extracts + scalar Sub with 0-ULP parity.
+  const Prog sratio_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId m = b.param(Type::vec(6));
+    const ValueId tbl = b.constant_ivec({0, 2, 4, 1, 3, 5});
+    const ValueId s = i32(b, 3);
+    const ValueId idx = b.emit1(OpKind::Gather, 0, {tbl, s},
+                                Type::vec(3, Elem::I32), 0, kGatherRun, 0);
+    const ValueId g =
+        b.emit1(OpKind::Gather, 0, {m, idx}, Type::vec(3), 0, 0, kMayThrow);
+    const ValueId d = b.binary(BinaryOp::Sub, a, g);
+    b.target_add(b.extract(d, {i32(b, 0)}));
+  });
+  Prog sratio_after = sratio_before;
+  pass_forward_stores_and_inplace(sratio_after.m, sratio_after.fn,
+                                  PassOptions{});
+  pass_dce_and_cleanup(sratio_after.m, sratio_after.fn);
+  assert_function_valid(sratio_after.m, FuncId{sratio_after.fn}, IrStage::High,
+                        "scalarize_extracted_ops_sratio");
+  expect_count("all vector binary and gather ops eliminated",
+               count_vec_bin_or_gather(sratio_after), 0);
+  check_parity("scalarize_extracted_ops sratio chain", sratio_before,
+               sratio_after,
+               {{0.5, -1.2, 0.7, 0.1, 0.2, 0.3, -0.4, 0.8, 1.1},
+                {-2.0, 0.3, 1.5, 1.2, -0.9, 0.4, 0.7, -0.6, 0.2}});
+
+  // 2. Multiple extracts with duplicate index {0, 2, 0} deduplicate scalar
+  //    ops and eliminate the vector Binary.
+  const Prog dup_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId c = b.param(Type::vec(3));
+    const ValueId d = b.binary(BinaryOp::Sub, a, c);
+    const ValueId e0 = b.extract(d, {i32(b, 0)});
+    const ValueId e2 = b.extract(d, {i32(b, 2)});
+    const ValueId e0b = b.extract(d, {i32(b, 0)});
+    b.target_add(add(b, add(b, e0, e2), e0b));
+  });
+  Prog dup_after = dup_before;
+  pass_forward_stores_and_inplace(dup_after.m, dup_after.fn, PassOptions{});
+  pass_dce_and_cleanup(dup_after.m, dup_after.fn);
+  assert_function_valid(dup_after.m, FuncId{dup_after.fn}, IrStage::High,
+                        "scalarize_extracted_ops_dup");
+  expect_count("dup vector sub eliminated", count_vec_bin_or_gather(dup_after),
+               0);
+  int scalar_subs = 0;
+  for (OpId oi :
+       dup_after.m.region(dup_after.m.functions[dup_after.fn].body).ops) {
+    const Op op = dup_after.m.op(oi);
+    if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Sub &&
+        op.n_out == 1 && dup_after.m.type(dup_after.m.out(op, 0)).size() == 1)
+      ++scalar_subs;
+  }
+  expect_count("dup extract emits 2 unique scalar subs", scalar_subs, 2);
+  check_parity("scalarize_extracted_ops dup", dup_before, dup_after,
+               {{1.0, 2.0, 3.0, -0.5, 0.25, 4.0}});
+
+  // 3. Mixed use (Extract + Reduce Sum) must NOT scalarize.
+  const Prog mix_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId c = b.constant_vec({1.0, 2.0, 3.0});
+    const ValueId d = b.binary(BinaryOp::Sub, a, c);
+    b.target_add(add(b, b.extract(d, {i32(b, 0)}), b.reduce(ReduceOp::Sum, d)));
+  });
+  Prog mix_after = mix_before;
+  pass_forward_stores_and_inplace(mix_after.m, mix_after.fn, PassOptions{});
+  pass_dce_and_cleanup(mix_after.m, mix_after.fn);
+  expect_count("mixed use keeps vector sub", count_vec_bin_or_gather(mix_after),
+               1);
+
+  // 4. Cross-region Extract must NOT scalarize.
+  const Prog xreg_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(3));
+    const ValueId c = b.constant_vec({1.0, 2.0, 3.0});
+    const ValueId cond = b.data(Type::scalar(Elem::I1), 0);
+    const ValueId d = b.binary(BinaryOp::Sub, a, c);
+    const ValueId r = b.if_else(
+        cond, [&]() { return std::vector<ValueId>{b.extract(d, {i32(b, 0)})}; },
+        [&]() { return std::vector<ValueId>{b.constant(0.0)}; })[0];
+    b.target_add(r);
+  });
+  Prog xreg_after = xreg_before;
+  pass_forward_stores_and_inplace(xreg_after.m, xreg_after.fn, PassOptions{});
+  pass_dce_and_cleanup(xreg_after.m, xreg_after.fn);
+  expect_count("cross-region extract keeps vector sub",
+               count_vec_bin_or_gather(xreg_after), 1);
+
+  // 5. Out-of-bounds constant index table in throwing Gather must NOT
+  //    scalarize and MUST still throw even though only lane 0 is extracted.
+  const Prog oob_before = build([](Builder& b) {
+    const ValueId m = b.param(Type::vec(4));
+    const ValueId tbl = b.constant_ivec({0, 99, 1});
+    const ValueId g =
+        b.emit1(OpKind::Gather, 0, {m, tbl}, Type::vec(3), 0, 0, kMayThrow);
+    b.target_add(b.extract(g, {i32(b, 0)}));
+  });
+  Prog oob_after = oob_before;
+  pass_forward_stores_and_inplace(oob_after.m, oob_after.fn, PassOptions{});
+  pass_dce_and_cleanup(oob_after.m, oob_after.fn);
+  expect_count("oob gather not scalarized",
+               count_vec_bin_or_gather_all(oob_after), 1);
+  auto oc = compile(oob_after, false);
+  const Outcome oo = evaluate(*oc, {1.0, 2.0, 3.0, 4.0});
+  expect_true("oob gather still throws", oo.threw || oo.threw_double);
+
+  // 6. Throwing Binary (IDiv with kMayThrow) must NOT scalarize.
+  const Prog idiv_before = build([](Builder& b) {
+    const ValueId a = b.constant_ivec({10, 20});
+    const ValueId d = b.constant_ivec({2, 0});
+    const ValueId q = b.emit1(OpKind::Binary, (uint16_t)BinaryOp::IDiv, {a, d},
+                              Type::vec(2, Elem::I32), 0, 0, kMayThrow);
+    const ValueId e0 = b.extract(q, {i32(b, 0)});
+    b.target_add(b.emit1(OpKind::Cast, (uint16_t)CastOp::ToF64, {e0},
+                         Type::scalar(), 0, 0, 0));
+  });
+  Prog idiv_after = idiv_before;
+  pass_forward_stores_and_inplace(idiv_after.m, idiv_after.fn, PassOptions{});
+  pass_dce_and_cleanup(idiv_after.m, idiv_after.fn);
+  expect_count("throwing idiv not scalarized",
+               count_vec_bin_or_gather(idiv_after), 1);
+
+  // 7. Active multi-lane scalar broadcast must preserve exact ascending
+  //    adjoint accumulation order (y = [1e16, -1e16, 1] * x at x = 0 -> grad
+  //    1).
+  const Prog bcast_before = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId w = b.constant_vec({1e16, -1e16, 1.0});
+    const ValueId y = mul(b, w, x);
+    b.target_add(b.extract(y, {i32(b, 0)}));
+    b.target_add(b.extract(y, {i32(b, 1)}));
+    b.target_add(b.extract(y, {i32(b, 2)}));
+  });
+  Prog bcast_after = bcast_before;
+  pass_forward_stores_and_inplace(bcast_after.m, bcast_after.fn, PassOptions{});
+  pass_dce_and_cleanup(bcast_after.m, bcast_after.fn);
+  expect_count("multi-lane broadcast mul not scalarized",
+               count_vec_bin_or_gather(bcast_after), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(bcast_before, native);
+    auto c1 = compile(bcast_after, native);
+    const Outcome o0 = evaluate(*c0, {0.0});
+    const Outcome o1 = evaluate(*c1, {0.0});
+    expect_match(
+        native ? "broadcast cancel jit grad" : "broadcast cancel interp grad",
+        o1.grad.at(0), o0.grad.at(0), 0.0);
+    expect_match(native ? "broadcast cancel jit exact 1"
+                        : "broadcast cancel interp exact 1",
+                 o1.grad.at(0), 1.0, 0.0);
+  }
+
+  // 8. Duplicate-index Gather emits in ascending lane order so reverse AD
+  //    accumulates in descending lane order (matching AdjAccum::Scatter with
+  //    kDescending). Verify both [1e16, -1e16, 1] (0.0) and [1, 1e16, -1e16]
+  //    (1.0) match the un-transformed Gather bit-for-bit in interp and JIT.
+  for (bool rev : {false, true}) {
+    const Prog gdup_before = build([rev](Builder& b) {
+      const ValueId x = b.param(Type::vec(1));
+      const ValueId idx = b.constant_ivec({0, 0, 0});
+      const ValueId g =
+          b.emit1(OpKind::Gather, 0, {x, idx}, Type::vec(3), 0, 0, kMayThrow);
+      const ValueId c0 = b.constant(rev ? 1.0 : 1e16);
+      const ValueId c1 = b.constant(rev ? 1e16 : -1e16);
+      const ValueId c2 = b.constant(rev ? -1e16 : 1.0);
+      b.target_add(mul(b, c0, b.extract(g, {i32(b, 0)})));
+      b.target_add(mul(b, c1, b.extract(g, {i32(b, 1)})));
+      b.target_add(mul(b, c2, b.extract(g, {i32(b, 2)})));
+    });
+    Prog gdup_after = gdup_before;
+    pass_forward_stores_and_inplace(gdup_after.m, gdup_after.fn, PassOptions{});
+    pass_dce_and_cleanup(gdup_after.m, gdup_after.fn);
+    expect_count("dup-index gather chain scalarized",
+                 count_vec_bin_or_gather(gdup_after), 0);
+    for (bool native : {false, true}) {
+      auto c0 = compile(gdup_before, native);
+      auto c1 = compile(gdup_after, native);
+      const Outcome o0 = evaluate(*c0, {0.0});
+      const Outcome o1 = evaluate(*c1, {0.0});
+      expect_match(native ? "gather dup cancel jit grad"
+                          : "gather dup cancel interp grad",
+                   o1.grad.at(0), o0.grad.at(0), 0.0);
+    }
+  }
+
+  // 9. [P1 regression] Non-linear Binary ops (e.g. Div) whose discarded lane
+  //    pullback can produce 0 * inf = NaN must NOT be scalarized.
+  const Prog div_before = build([](Builder& b) {
+    const ValueId a = b.param(Type::vec(2));
+    const ValueId d = b.constant_vec({1.0, 0.0});
+    const ValueId q = b.binary(BinaryOp::Div, a, d);
+    b.target_add(b.extract(q, {i32(b, 0)}));
+  });
+  Prog div_after = div_before;
+  pass_forward_stores_and_inplace(div_after.m, div_after.fn, PassOptions{});
+  pass_dce_and_cleanup(div_after.m, div_after.fn);
+  expect_count("elementwise div keeps vector op",
+               count_vec_bin_or_gather(div_after), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(div_before, native);
+    auto c1 = compile(div_after, native);
+    const Outcome o0 = evaluate(*c0, {2.0, 3.0});
+    const Outcome o1 = evaluate(*c1, {2.0, 3.0});
+    expect_match(native ? "div jit grad[0]" : "div interp grad[0]",
+                 o1.grad.at(0), 1.0, 0.0);
+    expect_true(native ? "div jit grad[1] nan" : "div interp grad[1] nan",
+                std::isnan(o0.grad.at(1)) && std::isnan(o1.grad.at(1)));
+  }
+
+  const Prog bdiv_before = build([](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId d = b.constant_vec({1.0, 0.0});
+    const ValueId q = b.binary(BinaryOp::Div, x, d);
+    b.target_add(b.extract(q, {i32(b, 0)}));
+  });
+  Prog bdiv_after = bdiv_before;
+  pass_forward_stores_and_inplace(bdiv_after.m, bdiv_after.fn, PassOptions{});
+  pass_dce_and_cleanup(bdiv_after.m, bdiv_after.fn);
+  expect_count("broadcast div keeps vector op",
+               count_vec_bin_or_gather(bdiv_after), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(bdiv_before, native);
+    auto c1 = compile(bdiv_after, native);
+    const Outcome o0 = evaluate(*c0, {2.0});
+    const Outcome o1 = evaluate(*c1, {2.0});
+    expect_true(native ? "bdiv jit grad nan" : "bdiv interp grad nan",
+                std::isnan(o0.grad.at(0)) && std::isnan(o1.grad.at(0)));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -4564,5 +5158,8 @@ int main() {
           {"o1_data_scalar_reduction", test_o1_data_scalar_reduction},
           {"poisson_o1_fold", test_poisson_o1_fold},
           {"wave4b_linalg_rewrites", test_wave4b_linalg_rewrites},
+          {"logistic_log_identities", test_logistic_log_identities},
+          {"scalarize_uniform_vectors", test_scalarize_uniform_vectors},
+          {"scalarize_extracted_ops", test_scalarize_extracted_ops},
       });
 }

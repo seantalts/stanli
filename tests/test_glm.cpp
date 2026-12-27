@@ -1396,6 +1396,152 @@ static void test_categorical_glm_alternating_shapes() {
   }
 }
 
+void test_categorical_glm_tiled_inactive_x() {
+  using namespace stanli;
+  using stan::math::var;
+  struct Case {
+    int rows, cols, cats;
+    bool scalar_y;
+    const char* name;
+  };
+  const Case cases[] = {
+      {67, 2, 4, false, "tiled_k2_c4_odd"},
+      {129, 4, 4, false, "tiled_k4_c4_multi"},
+      {65, 16, 4, false, "tiled_k16_c4_vec"},
+      {65, 4, 10, false, "tiled_k4_c10_vec"},
+      {65, 17, 17, false, "tiled_k17_c17_arena"},
+      {65, 1, 10, true, "tiled_k1_c10_scalar_y"},
+      {67, 5, 4, true, "tiled_k5_c4_scalar_y"},
+  };
+  const uint8_t variant = DensityMode{0x06u, false, true}.byte();
+  for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+    const Case& tc = cases[ci];
+    std::vector<double> X((size_t)(tc.rows * tc.cols));
+    std::vector<double> alpha((size_t)tc.cats);
+    std::vector<double> beta((size_t)(tc.cols * tc.cats));
+    std::vector<int> idata;
+    if (tc.scalar_y) {
+      idata.push_back(1 + (static_cast<int>(ci) % tc.cats));
+    } else {
+      for (int r = 0; r < tc.rows; ++r)
+        idata.push_back(1 + ((r * 3 + static_cast<int>(ci)) % tc.cats));
+    }
+    for (int c = 0; c < tc.cols; ++c)
+      for (int r = 0; r < tc.rows; ++r)
+        X[(size_t)(c * tc.rows + r)] =
+            (((r * 13 + c * 7 + static_cast<int>(ci) * 5) % 29) - 14) / 16.0;
+    for (int k = 0; k < tc.cats; ++k) alpha[(size_t)k] = (k - 2) * 0.15;
+    for (size_t i = 0; i < beta.size(); ++i)
+      beta[i] = (((int)i * 5 + static_cast<int>(ci)) % 17 - 8) / 14.0;
+    append_glm_layout(idata, tc.rows, tc.cols,
+                      tc.scalar_y ? kGlmScalarFirstOutcome : 0);
+
+    const auto got =
+        testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta},
+                             {false, true, true}, idata, variant);
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::MatrixXd Xd(tc.rows, tc.cols);
+    for (int c = 0; c < tc.cols; ++c)
+      for (int r = 0; r < tc.rows; ++r) Xd(r, c) = X[(size_t)(c * tc.rows + r)];
+    Eigen::Matrix<var, -1, 1> av(tc.cats);
+    for (int k = 0; k < tc.cats; ++k) av(k) = alpha[(size_t)k];
+    Eigen::Matrix<var, -1, -1> bv(tc.cols, tc.cats);
+    for (int k = 0; k < tc.cats; ++k)
+      for (int c = 0; c < tc.cols; ++c)
+        bv(c, k) = beta[(size_t)(k * tc.cols + c)];
+    var ref =
+        tc.scalar_y
+            ? stan::math::categorical_logit_glm_lpmf<true>(idata[0], Xd, av, bv)
+            : stan::math::categorical_logit_glm_lpmf<true>(
+                  std::vector<int>(idata.begin(), idata.begin() + tc.rows), Xd,
+                  av, bv);
+    stan::math::grad(ref.vi_);
+
+    const std::string tag(tc.name);
+    expect_ulp(tag + " lp", got.value, ref.val(), 64);
+    for (int k = 0; k < tc.cats; ++k)
+      expect_true(tag + " da",
+                  std::fabs(got.grad[(size_t)k] - av(k).adj()) <= 1e-11);
+    for (int k = 0; k < tc.cats; ++k)
+      for (int c = 0; c < tc.cols; ++c)
+        expect_true(
+            tag + " db",
+            std::fabs(got.grad[(size_t)tc.cats + (size_t)(k * tc.cols + c)] -
+                      bv(c, k).adj()) <= 1e-11);
+  }
+  // Non-finite X / alpha / beta must fall back and throw as Stan Math does.
+  for (int bad = 0; bad < 3; ++bad) {
+    const int rows = 40, cols = 4, cats = 4;
+    std::vector<double> X((size_t)(rows * cols), 0.1);
+    std::vector<double> alpha((size_t)cats, 0.0);
+    std::vector<double> beta((size_t)(cols * cats), 0.1);
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    if (bad == 0)
+      X[17] = qnan;
+    else if (bad == 1)
+      alpha[2] = qnan;
+    else
+      beta[5] = qnan;
+    std::vector<int> idata;
+    for (int r = 0; r < rows; ++r) idata.push_back(1 + (r % cats));
+    append_glm_layout(idata, rows, cols, 0);
+    bool threw = false;
+    try {
+      (void)testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF,
+                                 {X, alpha, beta}, {false, true, true}, idata,
+                                 variant);
+    } catch (...) {
+      threw = true;
+    }
+    expect_true("tiled_nonfinite_throws_" + std::to_string(bad), threw);
+  }
+  // Predictor cancellation must not erase alpha[k] before adding alpha once.
+  {
+    const int rows = 40, cols = 4, cats = 2;
+    std::vector<double> X((size_t)(rows * cols), 1.0);
+    std::vector<double> alpha = {1.0, 0.0};
+    std::vector<double> beta = {1e16, -1e16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::vector<int> idata(rows, 1);
+    append_glm_layout(idata, rows, cols, 0);
+    const auto got =
+        testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta},
+                             {false, true, true}, idata, variant);
+    const double want =
+        static_cast<double>(rows) * (1.0 - std::log1p(std::exp(1.0)));
+    expect_true("tiled_predictor_cancellation_preserves_alpha",
+                std::fabs(got.value - want) <= 1e-11);
+  }
+  // FMA product cancellation parity with Eigen/Stan Math across cols={2,4,8}:
+  // 100000001 * 99999999 = 1e16 - 1, so -1e16 + 100000001 * 99999999 = -1.0
+  // under FMA (whereas unfused mul+add drops -1 and yields 0.0).
+  for (int cols : {2, 4, 8}) {
+    const int rows = 40, cats = 2;
+    std::vector<double> X((size_t)(rows * cols), 0.0);
+    for (int r = 0; r < rows; ++r) {
+      X[(size_t)r] = -1e16;
+      X[(size_t)(rows + r)] = 100000001.0;
+    }
+    std::vector<double> alpha = {0.0, 0.0};
+    std::vector<double> beta((size_t)(cols * cats), 0.0);
+    beta[0] = 1.0;
+    beta[1] = 99999999.0;
+    std::vector<int> idata(rows, 1);
+    append_glm_layout(idata, rows, cols, 0);
+    const auto got =
+        testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta},
+                             {false, true, true}, idata, variant);
+    const auto ref = testutil::run_one_op(
+        OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta}, {true, true, true},
+        idata, DensityMode{0x07u, false, true}.byte());
+    const std::string tag = "tiled_fma_cancel_k" + std::to_string(cols);
+    expect_true(tag + " lp", std::fabs(got.value - ref.value) <= 1e-11);
+    expect_true(
+        tag + " da0",
+        std::fabs(got.grad[0] - ref.grad[(size_t)(rows * cols)]) <= 1e-11);
+  }
+}
+
 static void reference(const double* q, double* lp_out, double* grad_out) {
   using stan::math::var;
   using stanli::testmodels::LogisticGlm;
@@ -1635,6 +1781,165 @@ static void test_ordered_logistic_glm_data_x_edges() {
   }
 }
 
+static void test_ordered_logistic_chunk_spans_edges() {
+  using namespace stanli;
+  using stan::math::var;
+
+  // Test ordered_logistic_lpmf across chunk boundaries (UseComp false/true),
+  // odd active counts (mixed end/interior classes), n_cuts == 1, exact zero
+  // diff (e == 1), tiny diff, and extreme |li - cut| triggering both the
+  // zero-clamp (< -746) and cold exp_span/log1p_span fallback ([-746, -700)).
+  auto run_ol = [&](const std::string& tag, const std::vector<int>& y,
+                    const std::vector<double>& lambda,
+                    const std::vector<double>& cuts, bool need_grad) {
+    const int n = static_cast<int>(y.size());
+    const int n_cuts = static_cast<int>(cuts.size());
+    std::vector<int> idata = testutil::vectorized_idata(y, n_cuts, {1}, 0);
+    OpList g;
+    const int ls = g.add_slot(n, need_grad);
+    const int cs = g.add_slot(n_cuts, need_grad);
+    const int lp = g.add_slot(1, false);
+    const int op = g.add_op(OP_ORDERED_LOGISTIC_LPMF, {ls, cs}, lp, idata);
+    g.ops[(size_t)op].variant = need_grad ? 0x03u : 0x00u;
+    g.result_slot = lp;
+
+    OpListRunner ex(std::move(g));
+    std::copy(lambda.begin(), lambda.end(),
+              need_grad ? ex.param_ptr(ls) : ex.value_ptr(ls));
+    std::copy(cuts.begin(), cuts.end(),
+              need_grad ? ex.param_ptr(cs) : ex.value_ptr(cs));
+
+    std::vector<double> grad(need_grad ? (size_t)(n + n_cuts) : 0, 0.0);
+    const double got =
+        need_grad ? ex.gradient(grad.data()) : ex.forward_value_only();
+    const double got_vo = ex.forward_value_only();
+    expect_eq_or_both_nan(tag + " vo", got_vo, got);
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> lv(n), cv(n_cuts);
+    for (int i = 0; i < n; ++i) lv(i) = lambda[(size_t)i];
+    for (int k = 0; k < n_cuts; ++k) cv(k) = cuts[(size_t)k];
+    var ref = stan::math::ordered_logistic_lpmf<false>(y, lv, cv);
+    if (need_grad) stan::math::grad(ref.vi_);
+
+    const double tol = 1e-12 * (1.0 + std::abs(ref.val()));
+    if (!(std::abs(got - ref.val()) <= tol)) {
+      ++failures;
+      std::printf("FAIL %s val got %.17g want %.17g\n", tag.c_str(), got,
+                  ref.val());
+    }
+    if (need_grad) {
+      for (int i = 0; i < n; ++i) {
+        const double e = lv(i).adj();
+        if (!(std::abs(grad[(size_t)i] - e) <= 1e-12 * (1.0 + std::abs(e)))) {
+          ++failures;
+          std::printf("FAIL %s d_loc[%d] got %.17g want %.17g\n", tag.c_str(),
+                      i, grad[(size_t)i], e);
+        }
+      }
+      for (int k = 0; k < n_cuts; ++k) {
+        const double e = cv(k).adj();
+        if (!(std::abs(grad[(size_t)(n + k)] - e) <=
+              1e-12 * (1.0 + std::abs(e)))) {
+          ++failures;
+          std::printf("FAIL %s d_cut[%d] got %.17g want %.17g\n", tag.c_str(),
+                      k, grad[(size_t)(n + k)], e);
+        }
+      }
+    }
+  };
+
+  for (int n : {17, 63, 65, 73}) {
+    const std::vector<double> cuts = {-1.2, -0.3, 0.7, 1.9};
+    std::vector<int> y((size_t)n);
+    std::vector<double> lam((size_t)n);
+    for (int i = 0; i < n; ++i) {
+      y[(size_t)i] = (i % 2 == 0) ? 1 : ((i % 3 == 0) ? 5 : 2 + (i % 3));
+      lam[(size_t)i] = -2.5 + 0.09 * i;
+    }
+    lam[0] = cuts[0];          // exact zero diff (e == 1)
+    lam[1] = cuts[1] + 1e-5;   // tiny diff
+    lam[2] = cuts[0] + 710.0;  // cold fallback [-746, -700)
+    lam[3] = cuts[3] - 720.0;  // cold fallback [-746, -700)
+    lam[4] = cuts[0] + 800.0;  // zero clamp (< -746)
+    lam[5] = cuts[3] - 800.0;  // zero clamp (< -746)
+    for (bool ng : {false, true}) {
+      run_ol("ol_span_n" + std::to_string(n) + (ng ? "_g" : "_v"), y, lam, cuts,
+             ng);
+    }
+  }
+  {
+    const std::vector<double> cuts = {0.25};
+    std::vector<int> y(17);
+    std::vector<double> lam(17);
+    for (int i = 0; i < 17; ++i) {
+      y[(size_t)i] = (i % 2 == 0) ? 1 : 2;
+      lam[(size_t)i] = -1.5 + 0.2 * i;
+    }
+    lam[0] = cuts[0] - 705.0;
+    run_ol("ol_span_c1_g", y, lam, cuts, true);
+    run_ol("ol_span_c1_v", y, lam, cuts, false);
+  }
+  // ScalarY paths inside ordered_chunk_spans via ordered_logistic_glm for
+  // c == 1, c == n_classes, and interior c == 2 across odd/chunked lengths.
+  for (int rows : {17, 65}) {
+    const int cols = 2, n_cuts = 3;
+    const std::vector<double> beta = {0.3, -0.4};
+    const std::vector<double> cuts = {-1.0, 0.1, 1.2};
+    std::vector<double> X((size_t)rows * cols);
+    for (int j = 0; j < cols; ++j)
+      for (int i = 0; i < rows; ++i)
+        X[(size_t)j * rows + i] = std::cos(0.31 * i + 0.77 * j);
+    for (int c : {1, 2, 4}) {
+      std::vector<int> idata = {c};
+      append_glm_layout(idata, rows, cols, kGlmScalarFirstOutcome);
+      OpList g;
+      const int xs = g.add_slot(rows * cols, false);
+      const int bs = g.add_slot(cols, true);
+      const int cs = g.add_slot(n_cuts, true);
+      const int lp = g.add_slot(1, false);
+      const int op =
+          g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
+      g.ops[(size_t)op].variant = 0x06u;
+      g.result_slot = lp;
+      OpListRunner ex(std::move(g));
+      std::copy(X.begin(), X.end(), ex.value_ptr(xs));
+      std::copy(beta.begin(), beta.end(), ex.param_ptr(bs));
+      std::copy(cuts.begin(), cuts.end(), ex.param_ptr(cs));
+      double grad[5] = {};
+      const double got = ex.gradient(grad);
+      const double got_vo = ex.forward_value_only();
+      const std::string tag =
+          "olglm_scalary_r" + std::to_string(rows) + "_c" + std::to_string(c);
+      expect_eq_or_both_nan(tag + " vo", got_vo, got);
+
+      stan::math::nested_rev_autodiff nested;
+      Eigen::MatrixXd Xd(rows, cols);
+      for (size_t i = 0; i < X.size(); ++i) Xd.data()[i] = X[i];
+      Eigen::Matrix<var, -1, 1> bv(cols), cv(n_cuts);
+      for (int j = 0; j < cols; ++j) bv(j) = beta[(size_t)j];
+      for (int k = 0; k < n_cuts; ++k) cv(k) = cuts[(size_t)k];
+      var ref = stan::math::ordered_logistic_glm_lpmf<false>(c, Xd, bv, cv);
+      stan::math::grad(ref.vi_);
+      const double tol = 1e-12 * (1.0 + std::abs(ref.val()));
+      if (!(std::abs(got - ref.val()) <= tol)) {
+        ++failures;
+        std::printf("FAIL %s val got %.17g want %.17g\n", tag.c_str(), got,
+                    ref.val());
+      }
+      for (int j = 0; j < cols; ++j) {
+        const double e = bv(j).adj();
+        if (!(std::abs(grad[j] - e) <= 1e-12 * (1.0 + std::abs(e)))) ++failures;
+      }
+      for (int k = 0; k < n_cuts; ++k) {
+        const double e = cv(k).adj();
+        if (!(std::abs(grad[cols + k] - e) <= 1e-12 * (1.0 + std::abs(e))))
+          ++failures;
+      }
+    }
+  }
+}
+
 static void test_ordered_logistic_glm_many_cutpoints() {
   using namespace stanli;
   using stan::math::var;
@@ -1870,9 +2175,186 @@ int main() {
   test_categorical_glm_common_shift();
   test_categorical_glm_weight_overflow();
   test_categorical_glm_alternating_shapes();
+  test_categorical_glm_tiled_inactive_x();
+  test_ordered_logistic_chunk_spans_edges();
   test_ordered_logistic_glm_data_x_edges();
   test_ordered_logistic_glm_close_cutpoints();
   test_ordered_logistic_glm_many_cutpoints();
+  {
+    // Active-mask combinations, cuts-only, propto=true/false, scalar tail,
+    // and FMA cancellation parity for ordered_logistic_glm_lpmf (tiled
+    // inactive-X path vs Eigen/Stan Math).
+    const auto run_ol =
+        [](int rows, int cols, int n_cuts, bool scalar_y,
+           const std::vector<double>& X, const std::vector<double>& beta,
+           const std::vector<double>& cuts, const std::vector<int>& y,
+           uint8_t mask, bool propto) {
+          std::vector<int> idata = y;
+          append_glm_layout(idata, rows, cols,
+                            scalar_y ? kGlmScalarFirstOutcome : 0);
+          return testutil::run_one_op(
+              OP_ORDERED_LOGISTIC_GLM_LPMF, {X, beta, cuts},
+              {(mask & 1u) != 0, (mask & 2u) != 0, (mask & 4u) != 0}, idata,
+              DensityMode{mask, false, propto}.byte());
+        };
+    for (int cols : {1, 2, 4, 8, 16}) {
+      for (int rows : {1, 7, 65}) {
+        const int n_cuts = 4;
+        std::vector<double> X((size_t)(rows * cols));
+        std::vector<double> beta((size_t)cols);
+        std::vector<double> cuts = {-1.2, -0.2, 0.7, 1.8};
+        std::vector<int> y;
+        for (int r = 0; r < rows; ++r) y.push_back(1 + (r % (n_cuts + 1)));
+        for (int c = 0; c < cols; ++c) {
+          beta[(size_t)c] = ((c % 5) - 2) * 0.25 + 0.1;
+          for (int r = 0; r < rows; ++r)
+            X[(size_t)(c * rows + r)] = (((r * 11 + c * 7) % 19) - 9) * 0.1;
+        }
+        const auto ref =
+            run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, 0x7u, true);
+        const std::string tag =
+            "olglm_mask_r" + std::to_string(rows) + "_k" + std::to_string(cols);
+        for (uint8_t m : {uint8_t{6}, uint8_t{4}, uint8_t{2}}) {
+          const auto got =
+              run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, m, true);
+          expect_true(tag + "_m" + std::to_string(m) + " lp",
+                      std::fabs(got.value - ref.value) <= 1e-11);
+          size_t off = 0;
+          if (m & 2u) {
+            for (int c = 0; c < cols; ++c)
+              expect_true(
+                  tag + "_m" + std::to_string(m) + " db",
+                  std::fabs(got.grad[off + (size_t)c] -
+                            ref.grad[(size_t)(rows * cols) + (size_t)c]) <=
+                      1e-11);
+            off += (size_t)cols;
+          }
+          if (m & 4u) {
+            for (int k = 0; k < n_cuts; ++k)
+              expect_true(
+                  tag + "_m" + std::to_string(m) + " dc",
+                  std::fabs(
+                      got.grad[off + (size_t)k] -
+                      ref.grad[(size_t)(rows * cols + cols) + (size_t)k]) <=
+                      1e-11);
+          }
+        }
+        const auto z_propto =
+            run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, 0x0u, true);
+        expect_eq(tag + " propto_all_data", z_propto.value, 0.0);
+        const auto z_full =
+            run_ol(rows, cols, n_cuts, false, X, beta, cuts, y, 0x0u, false);
+        expect_true(tag + " full_all_data",
+                    std::fabs(z_full.value - ref.value) <= 1e-11);
+        const std::vector<int> y_scalar = {1 + (rows % (n_cuts + 1))};
+        const auto s_ref = run_ol(rows, cols, n_cuts, true, X, beta, cuts,
+                                  y_scalar, 0x7u, true);
+        const auto s_got = run_ol(rows, cols, n_cuts, true, X, beta, cuts,
+                                  y_scalar, 0x6u, true);
+        expect_true(tag + " scalar_y lp",
+                    std::fabs(s_got.value - s_ref.value) <= 1e-11);
+        for (int c = 0; c < cols; ++c)
+          expect_true(
+              tag + " scalar_y db",
+              std::fabs(s_got.grad[(size_t)c] -
+                        s_ref.grad[(size_t)(rows * cols) + (size_t)c]) <=
+                  1e-11);
+      }
+    }
+    // FMA cancellation parity: 100000001 * 99999999 = 1e16 - 1, including odd
+    // row count (41) to exercise the scalar std::fma tail matching vfmaq_f64.
+    for (int cols : {2, 4, 8}) {
+      for (int rows : {40, 41}) {
+        std::vector<double> X((size_t)(rows * cols), 0.0);
+        for (int r = 0; r < rows; ++r) {
+          X[(size_t)r] = -1e16;
+          X[(size_t)(rows + r)] = 100000001.0;
+        }
+        std::vector<double> beta((size_t)cols, 0.0);
+        beta[0] = 1.0;
+        beta[1] = 99999999.0;
+        std::vector<double> cuts = {-1.5, 0.5};
+        std::vector<int> y((size_t)rows, 1);
+        const auto got =
+            run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x6u, true);
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
+        const double expected_loc = -1.0;
+#else
+        const double expected_loc = 0.0;
+#endif
+        Eigen::VectorXd exact_loc =
+            Eigen::VectorXd::Constant(rows, expected_loc);
+        Eigen::VectorXd cuts_v =
+            Eigen::Map<const Eigen::VectorXd>(cuts.data(), 2);
+        const double exact_lp =
+            stan::math::ordered_logistic_lpmf<false>(y, exact_loc, cuts_v);
+        const std::string tag = "olglm_fma_cancel_r" + std::to_string(rows) +
+                                "_k" + std::to_string(cols);
+        expect_true(tag + " exact_lp",
+                    std::fabs(got.value - exact_lp) <= 1e-11);
+        if (rows == 40) {
+          const auto ref =
+              run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x7u, true);
+          expect_true(tag + " lp", std::fabs(got.value - ref.value) <= 1e-11);
+          expect_true(
+              tag + " dc0",
+              std::fabs(got.grad[(size_t)cols] -
+                        ref.grad[(size_t)(rows * cols + cols)]) <= 1e-11);
+        }
+      }
+    }
+    // ordered_probit_lpmf dynamic activity mask: Stan Math has no propto
+    // all-data shortcut, so propto=true with active_mask=0 still returns the
+    // full density while skipping gradient work.
+    {
+      const std::vector<double> loc = {-0.3, 0.2, 0.8, 1.1};
+      const std::vector<double> cuts = {-0.5, 0.6};
+      std::vector<int> idata = {1, 2, 3, 2};
+      idata.push_back(2);  // width (n_cuts)
+      idata.push_back(1);  // count[0] (non-array cutpoint vector)
+      idata.push_back(0);  // array_mask
+      const auto run_op = [&](uint8_t mask, bool propto,
+                              const std::vector<double>& c) {
+        return testutil::run_one_op(OP_ORDERED_PROBIT_LPMF, {loc, c},
+                                    {(mask & 1u) != 0, (mask & 2u) != 0}, idata,
+                                    DensityMode{mask, false, propto}.byte());
+      };
+      const Eigen::VectorXd loc_v = Eigen::Map<const Eigen::VectorXd>(
+          loc.data(), static_cast<Eigen::Index>(loc.size()));
+      const Eigen::VectorXd cuts_v = Eigen::Map<const Eigen::VectorXd>(
+          cuts.data(), static_cast<Eigen::Index>(cuts.size()));
+      const std::vector<int> y_v = {1, 2, 3, 2};
+      const double oracle_propto =
+          stan::math::ordered_probit_lpmf<true>(y_v, loc_v, cuts_v);
+      const auto p0 = run_op(0x0u, true, cuts);
+      expect_true("oprobit propto_all_data matches Stan Math",
+                  std::fabs(p0.value - oracle_propto) <= 1e-11);
+      bool threw_bad_cuts = false;
+      try {
+        (void)run_op(0x0u, true, {0.6, -0.5});
+      } catch (const std::domain_error&) {
+        threw_bad_cuts = true;
+      }
+      expect_true("oprobit propto_all_data validates cutpoints",
+                  threw_bad_cuts);
+      const auto ref = run_op(0x3u, false, cuts);
+      const auto f0 = run_op(0x0u, false, cuts);
+      expect_true("oprobit full_all_data",
+                  std::fabs(f0.value - ref.value) <= 1e-11);
+      const auto l1 = run_op(0x1u, true, cuts);
+      expect_true("oprobit loc_only lp",
+                  std::fabs(l1.value - ref.value) <= 1e-11);
+      for (size_t i = 0; i < loc.size(); ++i)
+        expect_true("oprobit loc_only dloc",
+                    std::fabs(l1.grad[i] - ref.grad[i]) <= 1e-11);
+      const auto c1 = run_op(0x2u, true, cuts);
+      expect_true("oprobit cut_only lp",
+                  std::fabs(c1.value - ref.value) <= 1e-11);
+      for (size_t i = 0; i < cuts.size(); ++i)
+        expect_true("oprobit cut_only dcut",
+                    std::fabs(c1.grad[i] - ref.grad[loc.size() + i]) <= 1e-11);
+    }
+  }
   {
     // Empty outcomes, 0x1 x, empty alpha, 1x0 beta: classes == 0 must not
     // divide by zero when deriving beta row count.
@@ -1881,6 +2363,80 @@ int main() {
     auto r = testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {{}, {}, {}},
                                   {true, true, true}, idata, 0x07u);
     expect_eq("cat_glm zero classes lp", r.value, 0.0);
+  }
+  {
+    // Verify fused check_finite + max path preserves exact error type,
+    // first offending 1-based index, empty/out-of-range outcome rejection,
+    // and signed-zero / width=1 / propto behavior.
+    const Kernel* kernel = find_kernel(OP_CATEGORICAL);
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const uint8_t var_logit =
+        kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalArgAutodiff;
+    const auto expect_throws_substr = [&](const std::string& label,
+                                          double outcome,
+                                          const std::vector<double>& logits,
+                                          bool propto, const char* substr) {
+      double out = 0.0;
+      double y = outcome;
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{&y, 1};
+      ctx.in[1] = Desc{const_cast<double*>(logits.data()),
+                       static_cast<int64_t>(logits.size())};
+      ctx.out = Desc{&out, 1};
+      ctx.variant = var_logit | (propto ? 0x80u : 0u);
+      std::vector<double> scratch(1, 0.0);
+      ctx.scratch = scratch.data();
+      bool caught = false;
+      std::string msg;
+      try {
+        kernel->forward(ctx);
+      } catch (const std::domain_error& e) {
+        caught = true;
+        msg = e.what();
+      }
+      expect_true(label + " threw", caught);
+      expect_true(label + " msg (" + msg + ")",
+                  msg.find(substr) != std::string::npos);
+    };
+    expect_throws_substr("cat_logit empty logits", 1.0, {}, false,
+                         "categorical outcome out of support");
+    expect_throws_substr("cat_logit outcome zero", 0.0, {0.1, 0.2}, false,
+                         "categorical outcome out of support");
+    expect_throws_substr("cat_logit outcome high", 3.0, {0.1, 0.2}, false,
+                         "categorical outcome out of support");
+    expect_throws_substr("cat_logit first nan idx2", 1.0, {0.1, qnan, inf},
+                         false, "log odds parameter[2]");
+    expect_throws_substr("cat_logit first +inf idx1", 1.0, {inf, qnan, -inf},
+                         false, "log odds parameter[1]");
+    expect_throws_substr("cat_logit first -inf idx3", 1.0, {0.0, 1.0, -inf},
+                         true, "log odds parameter[3]");
+    // Signed zeros and width=1 with non-zero finite value.
+    for (double val : {-0.0, +0.0, -42.5, 1e300}) {
+      double y = 1.0, out = 123.0, norm = 123.0;
+      KernelCtx ctx{};
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{&y, 1};
+      ctx.in[1] = Desc{&val, 1};
+      ctx.out = Desc{&out, 1};
+      ctx.variant = var_logit;
+      ctx.scratch = &norm;
+      kernel->forward(ctx);
+      expect_eq("cat_logit width=1 val", out, 0.0);
+      expect_eq("cat_logit width=1 norm", norm, val);
+    }
+    double y = 2.0, out = 0.0, norm = 0.0;
+    std::vector<double> sz = {-0.0, +0.0, -0.0};
+    KernelCtx ctx{};
+    ctx.n_in = 2;
+    ctx.in[0] = Desc{&y, 1};
+    ctx.in[1] = Desc{sz.data(), 3};
+    ctx.out = Desc{&out, 1};
+    ctx.variant = var_logit;
+    ctx.scratch = &norm;
+    kernel->forward(ctx);
+    expect_eq("cat_logit signed zeros lp", out, -std::log(3.0));
   }
 
   return finish("test_glm");

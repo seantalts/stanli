@@ -16,6 +16,7 @@
 #define STANLI_KERNELS_MATRIX_EXP_IMPL_HPP
 
 #include <stanli/dense_blas.hpp>
+#include <stanli/eigen_instances.hpp>
 #include <stanli/kernel_types.hpp>
 
 #include <stan/math/prim/fun/Eigen.hpp>
@@ -401,84 +402,162 @@ inline bool matrix_exp_2x2_complex_bwd(const double* m, const double* g_in,
   return true;
 }
 
+inline void dgemm_sq(double* out, int64_t n, const double* a, bool trans_a,
+                     const double* b, bool trans_b, double beta = 0.0) {
+  stanli::eigen_dgemm_into(out, n, n, n, a, n, trans_a, b, n, trans_b, 1.0,
+                           beta);
+}
+
+inline double col_l1_norm(const double* a, int64_t n) {
+  double best = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    double s = 0.0;
+    const double* col = a + j * n;
+    for (int64_t i = 0; i < n; ++i) s += std::abs(col[i]);
+    if (!(s <= best)) best = s;
+  }
+  return best;
+}
+
+inline void pade_lincomb2(double* dst, size_t nn, double c1, const double* m1,
+                          double c2, const double* m2) {
+  for (size_t i = 0; i < nn; ++i) dst[i] = c1 * m1[i] + c2 * m2[i];
+}
+
+inline void pade_axpy_lincomb2(double* dst, size_t nn, double c1,
+                               const double* m1, double c2, const double* m2) {
+  for (size_t i = 0; i < nn; ++i) dst[i] += c1 * m1[i] + c2 * m2[i];
+}
+
+inline void pade_lincomb3(double* dst, size_t nn, double c1, const double* m1,
+                          double c2, const double* m2, double c3,
+                          const double* m3) {
+  for (size_t i = 0; i < nn; ++i)
+    dst[i] = (c1 * m1[i] + c2 * m2[i]) + c3 * m3[i];
+}
+
+inline void pade_axpy_lincomb3(double* dst, size_t nn, double c1,
+                               const double* m1, double c2, const double* m2,
+                               double c3, const double* m3) {
+  for (size_t i = 0; i < nn; ++i)
+    dst[i] += (c1 * m1[i] + c2 * m2[i]) + c3 * m3[i];
+}
+
+inline void pade_add_diag(double* m, int64_t n, double d) {
+  for (int64_t i = 0; i < n; ++i) m[i + i * n] += d;
+}
+
+struct PadeState {
+  int64_t n = 0;
+  size_t nn = 0;
+  int order = 13;
+  int s = 0;
+  int top = 3;
+  const double* b = nullptr;
+  const double* a_ptr = nullptr;
+  double* p_ptrs[5] = {};
+  double* tmp_ptr = nullptr;
+  double* v_ptr = nullptr;
+  double* u_ptr = nullptr;
+  double* t1_ptr = nullptr;
+  double* t2_ptr = nullptr;
+  double* denom_ptr = nullptr;
+  int64_t* piv = nullptr;
+  int info = 0;
+};
+
+// Shared Pade setup: computes A^(2j), U, V, LU(V - U), and stores r0 =
+// (V - U)^-1 (U + V) in `r0_out`. Uses plain loops instead of Eigen sparse/
+// matrix expression templates to avoid duplicate codegen in fwd and bwd.
+inline PadeState pade_setup(ScratchMark& mark, const CMapM& a_in,
+                            double* r0_out, bool save_t12) {
+  PadeState st;
+  st.n = a_in.rows();
+  st.nn = static_cast<size_t>(st.n) * static_cast<size_t>(st.n);
+  const double l1norm = col_l1_norm(a_in.data(), st.n);
+  if (std::isfinite(l1norm)) pade_order(l1norm, &st.order, &st.s);
+  st.b = pade_coefficients(st.order);
+  st.top = st.order == 13 ? 3 : st.order / 2;
+
+  st.a_ptr = a_in.data();
+  if (st.s > 0) {
+    double* a_scaled = mark.alloc<double>(st.nn);
+    for (size_t i = 0; i < st.nn; ++i)
+      a_scaled[i] = std::ldexp(a_in.data()[i], -st.s);
+    st.a_ptr = a_scaled;
+  }
+
+  for (int j = 1; j <= st.top; ++j) st.p_ptrs[j] = mark.alloc<double>(st.nn);
+  dgemm_sq(st.p_ptrs[1], st.n, st.a_ptr, false, st.a_ptr, false);
+  for (int j = 2; j <= st.top; ++j)
+    dgemm_sq(st.p_ptrs[j], st.n, st.p_ptrs[j - 1], false, st.p_ptrs[1], false);
+
+  st.tmp_ptr = mark.alloc<double>(st.nn);
+  st.v_ptr = mark.alloc<double>(st.nn);
+  st.u_ptr = mark.alloc<double>(st.nn);
+  const double* b = st.b;
+  if (st.order == 13) {
+    st.t1_ptr = mark.alloc<double>(st.nn);
+    st.t2_ptr = save_t12 ? mark.alloc<double>(st.nn) : st.t1_ptr;
+    pade_lincomb3(st.t1_ptr, st.nn, b[13], st.p_ptrs[3], b[11], st.p_ptrs[2],
+                  b[9], st.p_ptrs[1]);
+    dgemm_sq(st.tmp_ptr, st.n, st.p_ptrs[3], false, st.t1_ptr, false);
+    pade_axpy_lincomb3(st.tmp_ptr, st.nn, b[7], st.p_ptrs[3], b[5],
+                       st.p_ptrs[2], b[3], st.p_ptrs[1]);
+    pade_lincomb3(st.t2_ptr, st.nn, b[12], st.p_ptrs[3], b[10], st.p_ptrs[2],
+                  b[8], st.p_ptrs[1]);
+    dgemm_sq(st.v_ptr, st.n, st.p_ptrs[3], false, st.t2_ptr, false);
+    pade_axpy_lincomb3(st.v_ptr, st.nn, b[6], st.p_ptrs[3], b[4], st.p_ptrs[2],
+                       b[2], st.p_ptrs[1]);
+  } else {
+    for (size_t i = 0; i < st.nn; ++i) {
+      st.tmp_ptr[i] = b[3] * st.p_ptrs[1][i];
+      st.v_ptr[i] = b[2] * st.p_ptrs[1][i];
+    }
+    for (int j = 2; j <= st.top; ++j) {
+      const double* pj = st.p_ptrs[j];
+      const double c_odd = b[2 * j + 1], c_even = b[2 * j];
+      for (size_t i = 0; i < st.nn; ++i) {
+        st.tmp_ptr[i] += c_odd * pj[i];
+        st.v_ptr[i] += c_even * pj[i];
+      }
+    }
+  }
+  pade_add_diag(st.tmp_ptr, st.n, b[1]);
+  pade_add_diag(st.v_ptr, st.n, b[0]);
+  dgemm_sq(st.u_ptr, st.n, st.a_ptr, false, st.tmp_ptr, false);
+
+  st.denom_ptr = mark.alloc<double>(st.nn);
+  st.piv = mark.alloc<int64_t>(static_cast<size_t>(st.n));
+  pade_lincomb2(st.denom_ptr, st.nn, 1.0, st.v_ptr, -1.0, st.u_ptr);
+  st.info =
+      dense_blas::getrf_or_portable(st.n, st.n, st.denom_ptr, st.n, st.piv);
+
+  pade_lincomb2(r0_out, st.nn, 1.0, st.u_ptr, 1.0, st.v_ptr);
+  lu_solve_checked(st.info, /*trans=*/false, st.n, st.n, st.denom_ptr, st.piv,
+                   r0_out);
+  return st;
+}
+
 inline void matrix_exp_pade_fwd(ScratchArena* arena, const CMapM& a_in,
                                 MapM out) {
   const int64_t n = a_in.rows();
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
-  const double l1norm = a_in.cwiseAbs().colwise().sum().maxCoeff();
-  int order = 13, s = 0;
-  if (std::isfinite(l1norm)) pade_order(l1norm, &order, &s);
-  const double* b = pade_coefficients(order);
-  const int top = order == 13 ? 3 : order / 2;
-
   ScratchMark mark(arena);
-  const double* a_ptr = a_in.data();
-  if (s > 0) {
-    double* a_scaled = mark.alloc<double>(nn);
-    for (size_t i = 0; i < nn; ++i)
-      a_scaled[i] = std::ldexp(a_in.data()[i], -s);
-    a_ptr = a_scaled;
+  double* r0_ptr = mark.alloc<double>(nn);
+  const PadeState st = pade_setup(mark, a_in, r0_ptr, /*save_t12=*/false);
+  if (st.s == 0) {
+    std::copy_n(r0_ptr, nn, out.data());
+    return;
   }
-  const CMapM a(a_ptr, n, n);
-
-  double* p_ptrs[5] = {};
-  for (int j = 1; j <= top; ++j) p_ptrs[j] = mark.alloc<double>(nn);
-  MapM p1(p_ptrs[1], n, n);
-  p1.noalias() = a * a;
-  for (int j = 2; j <= top; ++j) {
-    MapM pj(p_ptrs[j], n, n);
-    pj.noalias() = MapM(p_ptrs[j - 1], n, n) * p1;
-  }
-
-  MapM tmp(mark.alloc<double>(nn), n, n);
-  MapM v(mark.alloc<double>(nn), n, n);
-  MapM u(mark.alloc<double>(nn), n, n);
-  if (order == 13) {
-    MapM p2(p_ptrs[2], n, n), p3(p_ptrs[3], n, n);
-    MapM t(mark.alloc<double>(nn), n, n);
-    t.noalias() = b[13] * p3 + b[11] * p2 + b[9] * p1;
-    tmp.noalias() = p3 * t;
-    tmp.noalias() += b[7] * p3 + b[5] * p2 + b[3] * p1;
-    for (int64_t i = 0; i < n; ++i) tmp(i, i) += b[1];
-    u.noalias() = a * tmp;
-    t.noalias() = b[12] * p3 + b[10] * p2 + b[8] * p1;
-    v.noalias() = p3 * t;
-    v.noalias() += b[6] * p3 + b[4] * p2 + b[2] * p1;
-    for (int64_t i = 0; i < n; ++i) v(i, i) += b[0];
-  } else {
-    tmp.noalias() = b[3] * p1;
-    v.noalias() = b[2] * p1;
-    for (int j = 2; j <= top; ++j) {
-      MapM pj(p_ptrs[j], n, n);
-      tmp.noalias() += b[2 * j + 1] * pj;
-      v.noalias() += b[2 * j] * pj;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      tmp(i, i) += b[1];
-      v(i, i) += b[0];
-    }
-    u.noalias() = a * tmp;
-  }
-
-  double* denom_ptr = mark.alloc<double>(nn);
-  int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
-  MapM denom(denom_ptr, n, n);
-  denom.noalias() = v - u;
-  const int info = dense_blas::getrf_or_portable(n, n, denom_ptr, n, piv);
-
-  double* cur_ptr = (s > 0) ? mark.alloc<double>(nn) : out.data();
-  MapM(cur_ptr, n, n).noalias() = u + v;
-  lu_solve_checked(info, /*trans=*/false, n, n, denom_ptr, piv, cur_ptr);
-  if (s > 0) {
-    double* next_ptr = mark.alloc<double>(nn);
-    for (int k = 0; k < s; ++k) {
-      if (k == s - 1) {
-        out.noalias() = CMapM(cur_ptr, n, n) * CMapM(cur_ptr, n, n);
-      } else {
-        MapM(next_ptr, n, n).noalias() =
-            CMapM(cur_ptr, n, n) * CMapM(cur_ptr, n, n);
-        std::swap(cur_ptr, next_ptr);
-      }
+  double* cur_ptr = r0_ptr;
+  double* next_ptr = mark.alloc<double>(nn);
+  for (int k = 0; k < st.s; ++k) {
+    if (k == st.s - 1) {
+      dgemm_sq(out.data(), n, cur_ptr, false, cur_ptr, false);
+    } else {
+      dgemm_sq(next_ptr, n, cur_ptr, false, cur_ptr, false);
+      std::swap(cur_ptr, next_ptr);
     }
   }
 }
@@ -489,159 +568,82 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
                                 const CMapM& g, MapM adj) {
   const int64_t n = a_in.rows();
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
-  const double l1norm = a_in.cwiseAbs().colwise().sum().maxCoeff();
-  int order = 13, s = 0;
-  if (std::isfinite(l1norm)) pade_order(l1norm, &order, &s);
-  const double* b = pade_coefficients(order);
-  const int top = order == 13 ? 3 : order / 2;
-
   ScratchMark mark(arena);
-  const double* a_ptr = a_in.data();
-  if (s > 0) {
-    double* a_scaled = mark.alloc<double>(nn);
-    for (size_t i = 0; i < nn; ++i)
-      a_scaled[i] = std::ldexp(a_in.data()[i], -s);
-    a_ptr = a_scaled;
-  }
-  const CMapM a(a_ptr, n, n);
-
-  // Even powers p[j] = A^(2j), p[1] = A2 and p[j] = p[j-1] A2 as Eigen forms
-  // them (A4 = A2 A2, A6 = A4 A2, A8 = A6 A2).
-  double* p_ptrs[5] = {};
-  for (int j = 1; j <= top; ++j) p_ptrs[j] = mark.alloc<double>(nn);
-  MapM p1(p_ptrs[1], n, n);
-  p1.noalias() = a * a;
-  for (int j = 2; j <= top; ++j) {
-    MapM pj(p_ptrs[j], n, n);
-    pj.noalias() = MapM(p_ptrs[j - 1], n, n) * p1;
-  }
-
-  MapM tmp(mark.alloc<double>(nn), n, n);
-  MapM v(mark.alloc<double>(nn), n, n);
-  MapM u(mark.alloc<double>(nn), n, n);
-  double* t1_ptr = nullptr;
-  double* t2_ptr = nullptr;
-  if (order == 13) {
-    t1_ptr = mark.alloc<double>(nn);
-    t2_ptr = mark.alloc<double>(nn);
-    MapM p2(p_ptrs[2], n, n), p3(p_ptrs[3], n, n);
-    MapM t1(t1_ptr, n, n), t2(t2_ptr, n, n);
-    t1.noalias() = b[13] * p3 + b[11] * p2 + b[9] * p1;
-    t2.noalias() = b[12] * p3 + b[10] * p2 + b[8] * p1;
-    tmp.noalias() = p3 * t1;
-    v.noalias() = p3 * t2;
-    for (int j = 1; j <= 3; ++j) {
-      MapM pj(p_ptrs[j], n, n);
-      tmp.noalias() += b[2 * j + 1] * pj;
-      v.noalias() += b[2 * j] * pj;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      tmp(i, i) += b[1];
-      v(i, i) += b[0];
-    }
-  } else {
-    tmp.noalias() = b[3] * p1;
-    v.noalias() = b[2] * p1;
-    for (int j = 2; j <= top; ++j) {
-      MapM pj(p_ptrs[j], n, n);
-      tmp.noalias() += b[2 * j + 1] * pj;
-      v.noalias() += b[2 * j] * pj;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      tmp(i, i) += b[1];
-      v(i, i) += b[0];
-    }
-  }
-  u.noalias() = a * tmp;
-
-  double* denom_ptr = mark.alloc<double>(nn);
-  int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
-  MapM denom(denom_ptr, n, n);
-  denom.noalias() = v - u;
-  const int info = dense_blas::getrf_or_portable(n, n, denom_ptr, n, piv);
+  double* r0_ptr = mark.alloc<double>(nn);
+  const PadeState st = pade_setup(mark, a_in, r0_ptr, /*save_t12=*/true);
 
   // r[k]: the approximant squared k times; r[0] is always kept for R' in the
   // quotient pullback below.
-  const int r_count = s > 0 ? s : 1;
+  const int r_count = st.s > 0 ? st.s : 1;
   double** r_ptrs = mark.alloc<double*>(static_cast<size_t>(r_count));
-  for (int k = 0; k < r_count; ++k) r_ptrs[k] = mark.alloc<double>(nn);
-  MapM r0(r_ptrs[0], n, n);
-  r0.noalias() = u + v;
-  lu_solve_checked(info, /*trans=*/false, n, n, denom_ptr, piv, r0.data());
-  for (int k = 1; k < s; ++k) {
-    MapM rk(r_ptrs[k], n, n);
-    MapM prev(r_ptrs[k - 1], n, n);
-    rk.noalias() = prev * prev;
-  }
+  r_ptrs[0] = r0_ptr;
+  for (int k = 1; k < r_count; ++k) r_ptrs[k] = mark.alloc<double>(nn);
+  for (int k = 1; k < st.s; ++k)
+    dgemm_sq(r_ptrs[k], n, r_ptrs[k - 1], false, r_ptrs[k - 1], false);
 
   // Reverse: r[k] = r[k-1]^2, so adj r[k-1] = G r[k-1]' + r[k-1]' G.
   // Renormalize at the start and after each step to preserve extreme scales
   // (e.g. diag(700, -700, 0)).
-  int shift = -s;
-  MapM gk(mark.alloc<double>(nn), n, n);
-  gk = g;
-  normalize_pow2(gk, &shift);
-  if (s > 0) {
-    MapM gk_tmp(mark.alloc<double>(nn), n, n);
-    for (int k = s; k >= 1; --k) {
-      CMapM prev(r_ptrs[k - 1], n, n);
-      gk_tmp.noalias() = gk * prev.transpose();
-      gk_tmp.noalias() += prev.transpose() * gk;
-      gk = gk_tmp;
-      normalize_pow2(gk, &shift);
+  int shift = -st.s;
+  double* gk_ptr = mark.alloc<double>(nn);
+  std::copy_n(g.data(), nn, gk_ptr);
+  auto norm_buf = [&](double* p) {
+    MapM view(p, n, n);
+    normalize_pow2(view, &shift);
+  };
+  norm_buf(gk_ptr);
+  if (st.s > 0) {
+    double* gk_tmp = mark.alloc<double>(nn);
+    for (int k = st.s; k >= 1; --k) {
+      dgemm_sq(gk_tmp, n, gk_ptr, false, r_ptrs[k - 1], true, 0.0);
+      dgemm_sq(gk_tmp, n, r_ptrs[k - 1], true, gk_ptr, false, 1.0);
+      std::swap(gk_ptr, gk_tmp);
+      norm_buf(gk_ptr);
     }
   }
   // R = D^-1 N, N = U + V, D = V - U: W = D^-T G, adj N = W, adj D = -W R'.
-  lu_solve_checked(info, /*trans=*/true, n, n, denom_ptr, piv, gk.data());
-  normalize_pow2(gk, &shift);
-  MapM w_rt(mark.alloc<double>(nn), n, n);
-  MapM u_b(mark.alloc<double>(nn), n, n);
-  MapM v_b(mark.alloc<double>(nn), n, n);
-  w_rt.noalias() = gk * r0.transpose();
-  u_b.noalias() = gk + w_rt;
-  v_b.noalias() = gk - w_rt;
+  lu_solve_checked(st.info, /*trans=*/true, n, n, st.denom_ptr, st.piv, gk_ptr);
+  norm_buf(gk_ptr);
+  double* w_rt = mark.alloc<double>(nn);
+  double* u_b = mark.alloc<double>(nn);
+  double* v_b = mark.alloc<double>(nn);
+  dgemm_sq(w_rt, n, gk_ptr, false, r0_ptr, true);
+  pade_lincomb2(u_b, nn, 1.0, gk_ptr, 1.0, w_rt);
+  pade_lincomb2(v_b, nn, 1.0, gk_ptr, -1.0, w_rt);
 
   // U = A tmp.
-  MapM a_b(mark.alloc<double>(nn), n, n);
-  MapM tmp_b(mark.alloc<double>(nn), n, n);
-  a_b.noalias() = u_b * tmp.transpose();
-  tmp_b.noalias() = a.transpose() * u_b;
+  double* a_b = mark.alloc<double>(nn);
+  double* tmp_b = mark.alloc<double>(nn);
+  dgemm_sq(a_b, n, u_b, false, st.tmp_ptr, true);
+  dgemm_sq(tmp_b, n, st.a_ptr, true, u_b, false);
 
+  const double* b = st.b;
   double* pb_ptrs[5] = {};
-  for (int j = 1; j <= top; ++j) {
+  for (int j = 1; j <= st.top; ++j) {
     pb_ptrs[j] = mark.alloc<double>(nn);
-    MapM pbj(pb_ptrs[j], n, n);
-    pbj.noalias() = b[2 * j + 1] * tmp_b + b[2 * j] * v_b;
+    pade_lincomb2(pb_ptrs[j], nn, b[2 * j + 1], tmp_b, b[2 * j], v_b);
   }
-  if (order == 13) {
-    CMapM t1(t1_ptr, n, n), t2(t2_ptr, n, n);
-    CMapM p3(p_ptrs[3], n, n);
-    MapM pb1(pb_ptrs[1], n, n), pb2(pb_ptrs[2], n, n), pb3(pb_ptrs[3], n, n);
-    pb3.noalias() += tmp_b * t1.transpose();
-    pb3.noalias() += v_b * t2.transpose();
-    MapM t1_b(w_rt.data(), n, n);
-    MapM t2_b(u_b.data(), n, n);
-    t1_b.noalias() = p3.transpose() * tmp_b;
-    t2_b.noalias() = p3.transpose() * v_b;
-    pb3.noalias() += b[13] * t1_b + b[12] * t2_b;
-    pb2.noalias() += b[11] * t1_b + b[10] * t2_b;
-    pb1.noalias() += b[9] * t1_b + b[8] * t2_b;
+  if (st.order == 13) {
+    dgemm_sq(pb_ptrs[3], n, tmp_b, false, st.t1_ptr, true, 1.0);
+    dgemm_sq(pb_ptrs[3], n, v_b, false, st.t2_ptr, true, 1.0);
+    double* t1_b = w_rt;
+    double* t2_b = u_b;
+    dgemm_sq(t1_b, n, st.p_ptrs[3], true, tmp_b, false);
+    dgemm_sq(t2_b, n, st.p_ptrs[3], true, v_b, false);
+    pade_axpy_lincomb2(pb_ptrs[3], nn, b[13], t1_b, b[12], t2_b);
+    pade_axpy_lincomb2(pb_ptrs[2], nn, b[11], t1_b, b[10], t2_b);
+    pade_axpy_lincomb2(pb_ptrs[1], nn, b[9], t1_b, b[8], t2_b);
   }
   // p[j] = p[j-1] A2 for j >= 2.
-  for (int j = top; j >= 2; --j) {
-    MapM pb_prev(pb_ptrs[j - 1], n, n);
-    CMapM pb_j(pb_ptrs[j], n, n);
-    CMapM p_prev(p_ptrs[j - 1], n, n);
-    pb_prev.noalias() += pb_j * p1.transpose();
-    MapM(pb_ptrs[1], n, n).noalias() += p_prev.transpose() * pb_j;
+  for (int j = st.top; j >= 2; --j) {
+    dgemm_sq(pb_ptrs[j - 1], n, pb_ptrs[j], false, st.p_ptrs[1], true, 1.0);
+    dgemm_sq(pb_ptrs[1], n, st.p_ptrs[j - 1], true, pb_ptrs[j], false, 1.0);
   }
   // A2 = A A.
-  MapM pb1(pb_ptrs[1], n, n);
-  a_b.noalias() += pb1 * a.transpose();
-  a_b.noalias() += a.transpose() * pb1;
+  dgemm_sq(a_b, n, pb_ptrs[1], false, st.a_ptr, true, 1.0);
+  dgemm_sq(a_b, n, st.a_ptr, true, pb_ptrs[1], false, 1.0);
   // Undo the power-of-2 scaling, including the 2^-s of A = 2^-s A_in.
-  for (size_t i = 0; i < nn; ++i)
-    adj.data()[i] += std::ldexp(a_b.data()[i], shift);
+  for (size_t i = 0; i < nn; ++i) adj.data()[i] += std::ldexp(a_b[i], shift);
 }
 
 }  // namespace matrix_exp_detail

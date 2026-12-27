@@ -1612,6 +1612,393 @@ void check_stanlir_pass() {
   }
 }
 
+void check_linear_density_lift() {
+  using namespace irglm;
+  const auto has_opcode = [](const ir::Module& m, uint32_t fn, uint16_t opc) {
+    for (ir::OpId oi : m.region(m.functions[fn].body).ops) {
+      const ir::Op op = m.op(oi);
+      if (op.kind == OpKind::CallKernel && m.sites[op.aux].opcode == opc)
+        return true;
+    }
+    return false;
+  };
+  const auto run_case = [&](const std::string& tag, bool normal, int assoc,
+                            bool has_offset, bool inf_offset, bool expect_fused,
+                            int64_t N = 129, int64_t K = 4) {
+    GlmFn I;
+    uint64_t seed = 98765 + (uint64_t)assoc * 17 + (normal ? 3 : 0);
+    const auto vals = [&](int64_t n, double lo, double hi) {
+      std::vector<double> v((size_t)n);
+      for (double& e : v) e = lo + (hi - lo) * unit(&seed);
+      return v;
+    };
+    Builder b(I.m);
+    I.fn = b.begin_function(ir::FunctionRole::LogProb);
+    const auto param = [&](const char* name, Type t, bool active,
+                           const std::vector<double>& v) {
+      I.ins.push_back({name, t.size(), active, active});
+      I.x.insert(I.x.end(), v.begin(), v.end());
+      return b.param(t, active, active);
+    };
+    const auto data_arg = [&](const char* name, Type t,
+                              const std::vector<double>& v) {
+      const uint32_t off = (uint32_t)I.m.data_pool.size();
+      I.m.data_pool.insert(I.m.data_pool.end(), v.begin(), v.end());
+      (void)name;
+      return b.emit1(OpKind::Arg, 0, {}, t, off);
+    };
+    const ValueId alpha = param("alpha", Type::scalar(), true, {0.25});
+    const ValueId beta =
+        param("beta", Type::vec((int32_t)K), true, vals(K, -0.4, 0.4));
+    const ValueId X =
+        data_arg("X", Type::mat((int32_t)N, (int32_t)K), vals(N * K, -1, 1));
+    std::vector<double> off_v =
+        has_offset ? vals(N, -0.5, 0.5) : std::vector<double>{};
+    if (inf_offset && has_offset)
+      off_v[N / 2] = -std::numeric_limits<double>::infinity();
+    const ValueId offset =
+        has_offset ? data_arg("offset_v", Type::vec((int32_t)N), off_v)
+                   : ValueId{};
+    ValueId yr, sigma;
+    if (normal) {
+      yr = data_arg("y", Type::vec((int32_t)N), vals(N, -2, 2));
+      sigma = param("sigma", Type::scalar(), true, {1.3});
+    }
+    ir::KernelSite mv_site;
+    expect_true(
+        tag + ": bind matvec",
+        ir::bind_kernel_site(OP_MATVEC, 0, {N * K, K}, N,
+                             {(int32_t)N, (int32_t)K}, nullptr, &mv_site));
+    const ValueId mv = b.call_kernel(b.add_site(std::move(mv_site)), {X, beta},
+                                     {Type::vec((int32_t)N)})[0];
+    ValueId eta;
+    if (!has_offset && assoc == 0) {
+      eta = mv;
+    } else if (!has_offset) {
+      eta = b.binary(BinaryOp::Add, alpha, mv);
+    } else if (assoc == 0) {
+      eta = b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, alpha, mv), offset);
+    } else if (assoc == 1) {
+      eta = b.binary(BinaryOp::Add, offset, b.binary(BinaryOp::Add, mv, alpha));
+    } else {
+      eta = b.binary(BinaryOp::Add, mv, b.binary(BinaryOp::Add, offset, alpha));
+    }
+    ir::KernelSite dsite;
+    std::vector<ValueId> dins;
+    std::vector<int64_t> dlen;
+    std::vector<int32_t> idata;
+    uint8_t variant = 0;
+    if (normal) {
+      dins = {yr, eta, sigma};
+      dlen = {N, N, 1};
+      variant = DensityMode{0x06u, false, false}.byte();
+      expect_true(tag + ": bind normal",
+                  ir::bind_kernel_site(OP_NORMAL_LPDF, variant, dlen, 1, {},
+                                       nullptr, &dsite));
+    } else {
+      for (int64_t n = 0; n < N; ++n) idata.push_back((int32_t)((n * 7) % 2));
+      dins = {eta};
+      dlen = {N};
+      variant = DensityMode{0x01u, false, false}.byte();
+      expect_true(tag + ": bind bernoulli_logit",
+                  ir::bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF, variant, dlen,
+                                       1, idata, nullptr, &dsite));
+    }
+    b.target_add(
+        b.call_kernel(b.add_site(std::move(dsite)), dins, {Type::scalar()})[0]);
+    const int n_fused = pass_fuse_glm_gather(I.m, I.fn, FuseGlmOptions{});
+    expect_true(tag + ": fused count", n_fused == (expect_fused ? 1 : 0));
+    expect_true(tag + ": OP_FUSED_GLM_GATHER presence",
+                has_opcode(I.m, I.fn, OP_FUSED_GLM_GATHER) == expect_fused);
+    expect_true(tag + ": OP_MATVEC presence",
+                has_opcode(I.m, I.fn, OP_MATVEC) == !expect_fused);
+    if (expect_fused) {
+      for (ir::OpId oi : I.m.region(I.m.functions[I.fn].body).ops) {
+        const ir::Op op = I.m.op(oi);
+        if (op.kind == OpKind::CallKernel &&
+            I.m.sites[op.aux].opcode == OP_FUSED_GLM_GATHER) {
+          const FusedGlmLayout lay =
+              fused_glm_layout(I.m.sites[op.aux].idata.data(),
+                               (int64_t)I.m.sites[op.aux].idata.size());
+          expect_true(tag + ": n_gathers == 0", lay.n_gathers == 0);
+          expect_true(tag + ": source_semantics",
+                      (lay.flags & kFusedGlmSourceSemantics) != 0);
+          const bool expect_base_data = has_offset || assoc == 0;
+          expect_true(tag + ": base_data", ((lay.flags & kFusedGlmBaseData) !=
+                                            0) == expect_base_data);
+          expect_true(tag + ": has_a",
+                      lay.role[kRoleA].present() == has_offset);
+        }
+      }
+      // Verify forward/backward against unfused reference module.
+      GlmFn U;
+      Builder ub(U.m);
+      U.fn = ub.begin_function(ir::FunctionRole::LogProb);
+      const auto uparam = [&](Type t, bool active,
+                              const std::vector<double>& v) {
+        U.ins.push_back({"p", t.size(), active, active});
+        U.x.insert(U.x.end(), v.begin(), v.end());
+        return ub.param(t, active, active);
+      };
+      const auto udata = [&](Type t, const std::vector<double>& v) {
+        const uint32_t off = (uint32_t)U.m.data_pool.size();
+        U.m.data_pool.insert(U.m.data_pool.end(), v.begin(), v.end());
+        return ub.emit1(OpKind::Arg, 0, {}, t, off);
+      };
+      const ValueId ua = uparam(Type::scalar(), true, {0.25});
+      const ValueId ubv =
+          uparam(Type::vec((int32_t)K), true,
+                 std::vector<double>(I.x.begin() + 1, I.x.begin() + 1 + K));
+      const ValueId uX =
+          udata(Type::mat((int32_t)N, (int32_t)K),
+                std::vector<double>(I.m.data_pool.begin(),
+                                    I.m.data_pool.begin() + N * K));
+      const ValueId uoff =
+          has_offset ? udata(Type::vec((int32_t)N), off_v) : ValueId{};
+      ValueId uy, usig;
+      if (normal) {
+        const size_t yoff = (size_t)(N * K + (has_offset ? N : 0));
+        uy = udata(
+            Type::vec((int32_t)N),
+            std::vector<double>(I.m.data_pool.begin() + (ptrdiff_t)yoff,
+                                I.m.data_pool.begin() + (ptrdiff_t)(yoff + N)));
+        usig = uparam(Type::scalar(), true, {1.3});
+      }
+      ir::KernelSite umvs;
+      ir::bind_kernel_site(OP_MATVEC, 0, {N * K, K}, N,
+                           {(int32_t)N, (int32_t)K}, nullptr, &umvs);
+      const ValueId umv = ub.call_kernel(ub.add_site(std::move(umvs)),
+                                         {uX, ubv}, {Type::vec((int32_t)N)})[0];
+      ValueId ueta = umv;
+      if (!has_offset && assoc != 0) ueta = ub.binary(BinaryOp::Add, ua, umv);
+      if (has_offset) {
+        if (assoc == 2)
+          ueta =
+              ub.binary(BinaryOp::Add, umv, ub.binary(BinaryOp::Add, uoff, ua));
+        else
+          ueta =
+              ub.binary(BinaryOp::Add, ub.binary(BinaryOp::Add, ua, umv), uoff);
+      }
+      ir::KernelSite uds;
+      if (normal) {
+        ir::bind_kernel_site(OP_NORMAL_LPDF, variant, dlen, 1, {}, nullptr,
+                             &uds);
+        ub.target_add(ub.call_kernel(ub.add_site(std::move(uds)),
+                                     {uy, ueta, usig}, {Type::scalar()})[0]);
+      } else {
+        ir::bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF, variant, dlen, 1, idata,
+                             nullptr, &uds);
+        ub.target_add(ub.call_kernel(ub.add_site(std::move(uds)), {ueta},
+                                     {Type::scalar()})[0]);
+      }
+      ir::pass_inline_stdlib_densities(U.m, U.fn, ir::PassOptions{});
+      const IrRun ref = run_ir(program_of(U), U.x, false);
+      expect_true(tag + ": oracle ok", ref.error.empty());
+      const IrRun got = run_ir(program_of(I), I.x, false);
+      expect_close(tag, got, ref, (double)N);
+    }
+  };
+  run_case("lift bernoulli (alpha+mv)+offset", false, 0, true, false, true);
+  run_case("lift bernoulli offset+(mv+alpha)", false, 1, true, false, true);
+  run_case("lift bernoulli mv+(offset+alpha)", false, 2, true, false, true);
+  run_case("lift bernoulli mv only", false, 0, false, false, true);
+  run_case("lift bernoulli alpha+mv", false, 1, false, false, true);
+  run_case("lift bernoulli -inf offset stays unfused", false, 0, true, true,
+           false);
+  run_case("lift bernoulli mv+(offset+alpha) -inf stays unfused", false, 2,
+           true, true, false);
+  // Guard regressions: small Bernoulli stays on native inline block loops +
+  // small-GEMV, and normal_lpdf is never lifted into OP_FUSED_GLM_GATHER.
+  run_case("guard bernoulli N=40 K=4 stays unfused", false, 0, true, false,
+           false, 40, 4);
+  run_case("guard bernoulli N=64 K=8 stays unfused", false, 0, true, false,
+           false, 64, 8);
+  run_case("guard normal N=40 K=1 stays unfused", true, 0, false, false, false,
+           40, 1);
+  run_case("guard normal N=129 K=4 stays unfused", true, 0, true, false, false,
+           129, 4);
+  run_case("guard normal N=256 K=8 stays unfused", true, 2, true, false, false,
+           256, 8);
+
+  // Runtime non-finite semantics must match the source density:
+  // bernoulli_logit_lpmf accepts offset = -inf (returning -inf for y=1,
+  // 0.0 for y=0).
+  for (int y_val : {1, 0}) {
+    const int64_t N = 129, K = 3;
+    GlmFn I;
+    Builder b(I.m);
+    I.fn = b.begin_function(ir::FunctionRole::LogProb);
+    const auto param = [&](const char* name, Type t,
+                           const std::vector<double>& v) {
+      I.ins.push_back({name, t.size(), true, true});
+      I.x.insert(I.x.end(), v.begin(), v.end());
+      return b.param(t, true, true);
+    };
+    const auto data_arg = [&](Type t, const std::vector<double>& v) {
+      const uint32_t off = (uint32_t)I.m.data_pool.size();
+      I.m.data_pool.insert(I.m.data_pool.end(), v.begin(), v.end());
+      return b.emit1(OpKind::Arg, 0, {}, t, off);
+    };
+    const ValueId alpha = param("alpha", Type::scalar(), {0.2});
+    const ValueId beta =
+        param("beta", Type::vec((int32_t)K), std::vector<double>(K, 0.1));
+    std::vector<double> off_v(N, 0.0);
+    off_v[20] = -std::numeric_limits<double>::infinity();
+    const ValueId offset = param("offset", Type::vec((int32_t)N), off_v);
+    const ValueId X = data_arg(Type::mat((int32_t)N, (int32_t)K),
+                               std::vector<double>(N * K, 0.25));
+    std::vector<int32_t> y_int(N, 0);
+    y_int[20] = y_val;
+    ir::KernelSite mv_site, ds;
+    ir::bind_kernel_site(OP_MATVEC, 0, {N * K, K}, N, {(int32_t)N, (int32_t)K},
+                         nullptr, &mv_site);
+    const ValueId mv = b.call_kernel(b.add_site(std::move(mv_site)), {X, beta},
+                                     {Type::vec((int32_t)N)})[0];
+    const ValueId eta =
+        b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, alpha, mv), offset);
+    ir::bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF,
+                         DensityMode{0x01u, false, false}.byte(), {N}, 1, y_int,
+                         nullptr, &ds);
+    b.target_add(
+        b.call_kernel(b.add_site(std::move(ds)), {eta}, {Type::scalar()})[0]);
+    const std::string tag =
+        std::string("lift bernoulli runtime -inf offset y=") +
+        std::to_string(y_val);
+    expect_true(tag + ": fused",
+                pass_fuse_glm_gather(I.m, I.fn, FuseGlmOptions{}) == 1);
+    const IrRun r = run_ir(program_of(I), I.x, false);
+    if (y_val == 1) {
+      expect_true(
+          tag + ": returns -inf",
+          r.error.empty() && r.lp == -std::numeric_limits<double>::infinity());
+    } else {
+      expect_true(tag + ": returns finite",
+                  r.error.empty() && std::isfinite(r.lp));
+    }
+  }
+  // Cancellation-sensitive association: (alpha + X*beta) + offset with
+  // alpha = 1e16, X*beta = -1e16, offset = 1 must stay 1.0 (not 0.0) across
+  // all rows so the lifted kernel preserves exact IEEE addition order.
+  {
+    const int64_t N = 128;
+    GlmFn I, U;
+    const auto build_cancel = [N](GlmFn& G) {
+      Builder b(G.m);
+      G.fn = b.begin_function(ir::FunctionRole::LogProb);
+      const auto param = [&](const char* name, Type t,
+                             const std::vector<double>& v) {
+        G.ins.push_back({name, t.size(), true, true});
+        G.x.insert(G.x.end(), v.begin(), v.end());
+        return b.param(t, true, true);
+      };
+      const auto data_arg = [&](Type t, const std::vector<double>& v) {
+        const uint32_t off = (uint32_t)G.m.data_pool.size();
+        G.m.data_pool.insert(G.m.data_pool.end(), v.begin(), v.end());
+        return b.emit1(OpKind::Arg, 0, {}, t, off);
+      };
+      const ValueId alpha = param("alpha", Type::scalar(), {1e16});
+      const ValueId beta = param("beta", Type::vec(1), {-1e16});
+      const ValueId offset =
+          param("offset", Type::vec((int32_t)N), std::vector<double>(N, 1.0));
+      const ValueId X =
+          data_arg(Type::mat((int32_t)N, 1), std::vector<double>(N, 1.0));
+      ir::KernelSite mv_site, ds;
+      ir::bind_kernel_site(OP_MATVEC, 0, {N, 1}, N, {(int32_t)N, 1}, nullptr,
+                           &mv_site);
+      const ValueId mv = b.call_kernel(b.add_site(std::move(mv_site)),
+                                       {X, beta}, {Type::vec((int32_t)N)})[0];
+      const ValueId eta =
+          b.binary(BinaryOp::Add, b.binary(BinaryOp::Add, alpha, mv), offset);
+      ir::bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF,
+                           DensityMode{0x01u, false, false}.byte(), {N}, 1,
+                           std::vector<int32_t>(N, 0), nullptr, &ds);
+      b.target_add(
+          b.call_kernel(b.add_site(std::move(ds)), {eta}, {Type::scalar()})[0]);
+    };
+    build_cancel(I);
+    build_cancel(U);
+    expect_true("lift bernoulli cancellation fused",
+                pass_fuse_glm_gather(I.m, I.fn, FuseGlmOptions{}) == 1);
+    ir::pass_inline_stdlib_densities(U.m, U.fn, ir::PassOptions{});
+    const IrRun ref = run_ir(program_of(U), U.x, false);
+    const IrRun got = run_ir(program_of(I), I.x, false);
+    expect_true("lift bernoulli cancellation oracle ok", ref.error.empty());
+    expect_true("lift bernoulli cancellation exact lp",
+                got.error.empty() &&
+                    std::fabs(got.lp - ((double)N *
+                                        -std::log1p(std::exp(1.0)))) <= 1e-10);
+    expect_close("lift bernoulli cancellation", got, ref, (double)N);
+  }
+  // Scope preservation: never sink an outer matvec (or outer absorbed add)
+  // into a nested loop region when lifting bernoulli_logit_lpmf.
+  for (bool outer_add : {false, true}) {
+    const int64_t N = 129, K = 4;
+    GlmFn I;
+    Builder b(I.m);
+    I.fn = b.begin_function(ir::FunctionRole::LogProb);
+    const auto param = [&](const char* name, Type t,
+                           const std::vector<double>& v) {
+      I.ins.push_back({name, t.size(), true, true});
+      I.x.insert(I.x.end(), v.begin(), v.end());
+      return b.param(t, true, true);
+    };
+    const auto data_arg = [&](Type t, const std::vector<double>& v) {
+      const uint32_t off = (uint32_t)I.m.data_pool.size();
+      I.m.data_pool.insert(I.m.data_pool.end(), v.begin(), v.end());
+      return b.emit1(OpKind::Arg, 0, {}, t, off);
+    };
+    const ValueId alpha = param("alpha", Type::scalar(), {0.2});
+    const ValueId beta =
+        param("beta", Type::vec((int32_t)K), std::vector<double>(K, 0.1));
+    const ValueId offset =
+        data_arg(Type::vec((int32_t)N), std::vector<double>(N, 0.25));
+    const ValueId X = data_arg(Type::mat((int32_t)N, (int32_t)K),
+                               std::vector<double>(N * K, 0.1));
+    ir::KernelSite mv_site;
+    ir::bind_kernel_site(OP_MATVEC, 0, {N * K, K}, N, {(int32_t)N, (int32_t)K},
+                         nullptr, &mv_site);
+    const ValueId mv = b.call_kernel(b.add_site(std::move(mv_site)), {X, beta},
+                                     {Type::vec((int32_t)N)})[0];
+    const ValueId outer_val =
+        outer_add ? b.binary(BinaryOp::Add, alpha, mv) : mv;
+    b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 const ValueId eta = b.binary(BinaryOp::Add, outer_val, offset);
+                 ir::KernelSite ds;
+                 ir::bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF,
+                                      DensityMode{0x01u, false, false}.byte(),
+                                      {N}, 1, std::vector<int32_t>(N, 0),
+                                      nullptr, &ds);
+                 b.target_add(b.call_kernel(b.add_site(std::move(ds)), {eta},
+                                            {Type::scalar()})[0]);
+                 return std::vector<ValueId>{};
+               });
+    const std::string tag = outer_add ? "guard nested loop outer add"
+                                      : "guard nested loop outer matvec";
+    expect_true(tag + ": not fused",
+                pass_fuse_glm_gather(I.m, I.fn, FuseGlmOptions{}) == 0);
+    const auto count_all = [&](uint16_t opcode) {
+      int total = 0;
+      const auto walk = [&](const auto& self, ir::RegionId r) -> void {
+        for (ir::OpId oi : I.m.region(r).ops) {
+          const ir::Op op = I.m.op(oi);
+          if (op.kind == OpKind::CallKernel &&
+              I.m.sites[op.aux].opcode == opcode)
+            ++total;
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      walk(walk, I.m.functions[I.fn].body);
+      return total;
+    };
+    expect_true(tag + ": keeps OP_MATVEC", count_all(OP_MATVEC) == 1);
+    expect_true(tag + ": no OP_FUSED_GLM_GATHER",
+                count_all(OP_FUSED_GLM_GATHER) == 0);
+    expect_true(tag + ": keeps OP_BERNOULLI_LOGIT_LPMF",
+                count_all(OP_BERNOULLI_LOGIT_LPMF) == 1);
+  }
+}
+
 // The rating scale and partial credit models of tests/fixtures, in the three
 // shapes that reach pass_fuse_categorical_glm: the rsm function in a rolled
 // loop (vectorize_loops batches its trips), the pcm function over segments
@@ -2277,6 +2664,7 @@ int main() {
   check_env();
   check_stanlir_pass();
   irglm::check_vectorize_then_fuse();
+  check_linear_density_lift();
   check_rating_scale_models();
   check_elementwise_categorical_glm_long_sums();
   check_elementwise_categorical_glm_rows();

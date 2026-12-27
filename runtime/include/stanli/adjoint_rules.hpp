@@ -285,13 +285,71 @@ inline void lse2_rule(double t, double va, double vb, double& adj_a,
   adj_b += t * stan::math::inv_logit(vb - va);
 }
 
-// Match rev/fun/log_diff_exp.hpp exactly. Besides being stable when the
-// arguments are close, expm1 has observably different rounding from
-// spelling either denominator with exp.
+// Ops-abstracted hot path for log_diff_exp(x, y) matching
+// stan::math::log_diff_exp / log1m_exp operation-for-operation when
+// x > y && x < +inf && y > -inf. Shared by C++ and JIT lowering.
+template <typename Ops, typename T, typename ColdFn>
+inline T log_diff_exp_value_ops(Ops& o, T x, T y, ColdFn&& cold_fn) {
+  return o.branch_hot(
+      x, y,
+      [&] {
+        const T a = o.sub(y, x);
+        return o.branch_gt_log_half(
+            a, [&] { return o.add(x, o.log(o.neg(o.expm1(a)))); },
+            [&] { return o.add(x, o.log1p(o.neg(o.exp(a)))); });
+      },
+      cold_fn);
+}
+
+// Ops-abstracted pullback for log_diff_exp(va, vb) matching
+// rev/fun/log_diff_exp.hpp operation-for-operation. Shared by C++ and JIT
+// lowering; expm1 has observably different rounding from exp(d) - 1.
+template <typename Ops, typename T, typename SubAFn, typename SubBFn>
+inline void log_diff_exp_rule_ops(Ops& o, T t, T va, T vb, bool want_a,
+                                  bool want_b, SubAFn&& sub_a, SubBFn&& sub_b) {
+  if (want_a) sub_a(o.div(t, o.expm1(o.sub(vb, va))));
+  if (want_b) sub_b(o.div(t, o.expm1(o.sub(va, vb))));
+}
+
+namespace detail {
+struct DoubleLogDiffExpOps {
+  double add(double a, double b) const { return a + b; }
+  double sub(double a, double b) const { return a - b; }
+  double neg(double a) const { return -a; }
+  double div(double a, double b) const { return a / b; }
+  double exp(double a) const { return std::exp(a); }
+  double expm1(double a) const { return std::expm1(a); }
+  double log(double a) const { return std::log(a); }
+  double log1p(double a) const { return std::log1p(a); }
+  template <typename HotFn, typename ColdFn>
+  double branch_hot(double a, double b, HotFn&& hot_fn,
+                    ColdFn&& cold_fn) const {
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    return (a > b && a < kInf && b > -kInf) ? hot_fn() : cold_fn();
+  }
+  template <typename HiFn, typename LoFn>
+  double branch_gt_log_half(double a, HiFn&& hi_fn, LoFn&& lo_fn) const {
+    return a > stan::math::LOG_HALF ? hi_fn() : lo_fn();
+  }
+};
+}  // namespace detail
+
 inline void log_diff_exp_rule(double t, double va, double vb, double& adj_a,
                               double& adj_b) {
-  adj_a -= t / stan::math::expm1(vb - va);
-  adj_b -= t / stan::math::expm1(va - vb);
+  detail::DoubleLogDiffExpOps ops;
+  log_diff_exp_rule_ops(
+      ops, t, va, vb, true, true, [&](double x) { adj_a -= x; },
+      [&](double x) { adj_b -= x; });
+}
+
+inline double log_diff_exp_value(double x, double y) {
+  detail::DoubleLogDiffExpOps ops;
+  return log_diff_exp_value_ops(ops, x, y, [x, y] {
+    return (x <= y) ? ((x < std::numeric_limits<double>::infinity() && x == y)
+                           ? -std::numeric_limits<double>::infinity()
+                           : std::numeric_limits<double>::quiet_NaN())
+                    : stan::math::log1m_exp(y - x) + x;
+  });
 }
 
 inline void lmultiply_rule(double t, double va, double vb, double& adj_a,
@@ -303,23 +361,22 @@ inline void lmultiply_rule(double t, double va, double vb, double& adj_a,
 // rev/fun/log_mix.hpp: partials through the helper, with the arms swapped
 // when lambda1 <= lambda2 so the exponential cannot overflow. Transcribed
 // rather than reused because log_mix's partials live in the rev overload,
-// which rvar cannot select.
-inline void log_mix_rule(double t, double va, double vb, double vc,
-                         double& adj_a, double& adj_b, double& adj_c) {
+// which rvar cannot select. `e` is precomputed exp(-|vb - vc|) and `gt` is
+// (vb > vc).
+inline void log_mix_rule_with_exp(double t, double va, bool gt, double e,
+                                  double& adj_a, double& adj_b, double& adj_c) {
   double theta_d = va;
-  const double lam1 = vb, lam2 = vc;
   double one_m_exp, one_m_t_prod, one_d;
-  auto helper = [&](double th, double la, double lb) {
-    const double e = std::exp(lb - la);
+  auto helper = [&](double th) {
     one_m_exp = 1.0 - e;
     const double one_m_t = 1.0 - th;
     one_m_t_prod = one_m_t * e;
     one_d = 1.0 / (th + one_m_t_prod);
   };
-  if (lam1 > lam2) {
-    helper(theta_d, lam1, lam2);
+  if (gt) {
+    helper(theta_d);
   } else {
-    helper(1.0 - theta_d, lam2, lam1);
+    helper(1.0 - theta_d);
     one_m_exp = -one_m_exp;
     const double swapped = one_m_t_prod;
     one_m_t_prod = 1.0 - theta_d;
@@ -330,6 +387,14 @@ inline void log_mix_rule(double t, double va, double vb, double vc,
   adj_c += t * (one_m_t_prod * one_d);
   adj_b += t * (theta_d * one_d);
   adj_a += t * (one_m_exp * one_d);
+}
+
+inline void log_mix_rule(double t, double va, double vb, double vc,
+                         double& adj_a, double& adj_b, double& adj_c) {
+  const bool gt = vb > vc;
+  const double d = gt ? (vc - vb) : (vb - vc);
+  const double e = block_math::exp_scalar(d);
+  log_mix_rule_with_exp(t, va, gt, e, adj_a, adj_b, adj_c);
 }
 
 template <int Opcode>

@@ -8,11 +8,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <optional>
-#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "stanli/stanlir_jit_runner.hpp"
 
@@ -54,20 +55,124 @@ bool cpu_has_native_round() noexcept {
 // the module, so that planning one loop body costs time in the size of the
 // body. A function with thousands of inlined block loops would otherwise
 // clear arrays the size of the module once per loop.
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_BP_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STANLI_BP_NOINLINE __declspec(noinline)
+#else
+#define STANLI_BP_NOINLINE
+#endif
+
+// Non-templated open-addressed uint32_t -> uint32_t slot index backing
+// ValMap<T>, avoiding one libc++ __hash_table instantiation per value type
+// while keeping per-loop-body memory proportional to touched values.
+class DenseIndex {
+ public:
+  static constexpr uint32_t kEmpty = UINT32_MAX;
+
+  STANLI_BP_NOINLINE int32_t find(uint32_t k) const {
+    if (keys_.empty()) return -1;
+    const size_t mask = keys_.size() - 1;
+    size_t i = mix(k) & mask;
+    while (keys_[i] != kEmpty) {
+      if (keys_[i] == k) return (int32_t)vals_[i];
+      i = (i + 1) & mask;
+    }
+    return -1;
+  }
+
+  STANLI_BP_NOINLINE uint32_t get_or_insert(uint32_t k, uint32_t next_idx,
+                                            bool* inserted) {
+    if (keys_.empty())
+      rehash(16);
+    else if ((count_ + 1) * 2 > keys_.size())
+      rehash(keys_.size() * 2);
+    const size_t mask = keys_.size() - 1;
+    size_t i = mix(k) & mask;
+    while (keys_[i] != kEmpty) {
+      if (keys_[i] == k) {
+        *inserted = false;
+        return vals_[i];
+      }
+      i = (i + 1) & mask;
+    }
+    keys_[i] = k;
+    vals_[i] = next_idx;
+    ++count_;
+    *inserted = true;
+    return next_idx;
+  }
+
+  void clear() {
+    if (count_ == 0) return;
+    std::fill(keys_.begin(), keys_.end(), kEmpty);
+    count_ = 0;
+  }
+
+ private:
+  static size_t mix(uint32_t k) {
+    k ^= k >> 16;
+    k *= 0x7feb352du;
+    k ^= k >> 15;
+    k *= 0x846ca68bu;
+    k ^= k >> 16;
+    return k;
+  }
+
+  STANLI_BP_NOINLINE void rehash(size_t new_cap) {
+    std::vector<uint32_t> nk(new_cap, kEmpty);
+    std::vector<uint32_t> nv(new_cap, 0);
+    const size_t mask = new_cap - 1;
+    for (size_t s = 0; s < keys_.size(); ++s) {
+      if (keys_[s] == kEmpty) continue;
+      size_t i = mix(keys_[s]) & mask;
+      while (nk[i] != kEmpty) i = (i + 1) & mask;
+      nk[i] = keys_[s];
+      nv[i] = vals_[s];
+    }
+    keys_.swap(nk);
+    vals_.swap(nv);
+  }
+
+  std::vector<uint32_t> keys_;
+  std::vector<uint32_t> vals_;
+  size_t count_ = 0;
+};
+
+#undef STANLI_BP_NOINLINE
+
 template <class T>
 class ValMap {
  public:
   explicit ValMap(T def = T{}) : def_(std::move(def)) {}
-  T& operator[](uint32_t v) { return map_.try_emplace(v, def_).first->second; }
-  const T& operator[](uint32_t v) const {
-    const auto it = map_.find(v);
-    return it == map_.end() ? def_ : it->second;
+  T& operator[](uint32_t v) {
+    bool inserted = false;
+    const uint32_t idx =
+        index_.get_or_insert(v, (uint32_t)vals_.size(), &inserted);
+    if (inserted) vals_.push_back(def_);
+    return vals_[idx];
   }
-  void clear() { map_.clear(); }
+  const T& operator[](uint32_t v) const {
+    const int32_t idx = index_.find(v);
+    return idx < 0 ? def_ : vals_[(size_t)idx];
+  }
+  T* find(uint32_t v) {
+    const int32_t idx = index_.find(v);
+    return idx < 0 ? nullptr : &vals_[(size_t)idx];
+  }
+  const T* find(uint32_t v) const {
+    const int32_t idx = index_.find(v);
+    return idx < 0 ? nullptr : &vals_[(size_t)idx];
+  }
+  void clear() {
+    index_.clear();
+    vals_.clear();
+  }
 
  private:
   T def_;
-  std::unordered_map<uint32_t, T> map_;
+  DenseIndex index_;
+  std::vector<T> vals_;
 };
 
 }  // namespace
@@ -680,8 +785,8 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   const Op y = m.op(body.ops.back());
   if (y.kind != OpKind::Yield || y.n_in != nc) return false;
   // The body's own definitions and uses (If arms included).
-  std::unordered_map<uint32_t, OpId> def;
-  std::unordered_map<uint32_t, std::vector<OpId>> uses;
+  ValMap<OpId> def;
+  ValMap<std::vector<OpId>> uses;
   std::vector<RegionId> stack{loop.region_id(0)};
   while (!stack.empty()) {
     const RegionId r = stack.back();
@@ -694,13 +799,13 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
     }
   }
   const auto top = [&](ValueId v) -> std::optional<Op> {
-    const auto it = def.find(v.v);
-    if (it == def.end()) return std::nullopt;
+    const OpId* it = def.find(v.v);
+    if (!it) return std::nullopt;
     for (OpId oi : body.ops)
-      if (oi == it->second) return m.op(oi);
+      if (oi == *it) return m.op(oi);
     return std::nullopt;
   };
-  const auto op_of = [&](ValueId v) { return def.at(v.v); };
+  const auto op_of = [&](ValueId v) { return *def.find(v.v); };
   // A Const's value, defined in the body or (def_op) anywhere before it.
   const auto konst = [&](ValueId v) -> std::optional<double> {
     if (const auto x = top(v))
@@ -715,8 +820,8 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
     return m.pool[x.aux];
   };
   const auto n_uses = [&](ValueId v) {
-    const auto it = uses.find(v.v);
-    return it == uses.end() ? size_t{0} : it->second.size();
+    const auto* it = uses.find(v.v);
+    return it ? it->size() : size_t{0};
   };
   const auto scalar = [&](ValueId v, Elem e) {
     return m.types[v.v].size() == 1 && m.types[v.v].elem == e;
@@ -1320,13 +1425,19 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
     }
   }
   // At most kMaxArmGuards guards (an engine keeps one bit per guard): the
-  // ones that skip the most ops.
-  std::stable_sort(
-      cands.begin(), cands.end(),
-      [](const Cand& a, const Cand& b) { return a.work > b.work; });
-  if (cands.size() > BlockLoopPlan::kMaxArmGuards)
-    cands.resize(BlockLoopPlan::kMaxArmGuards);
-  for (Cand& cd : cands) {
+  // ones that skip the most ops. Sort via plain pair<long long, unsigned int>
+  // to reuse the existing std::sort instantiation instead of generating
+  // comparator-specific sort code.
+  std::vector<std::pair<long long, unsigned int>> cand_order(cands.size());
+  for (size_t i = 0; i < cands.size(); ++i)
+    cand_order[i] = {-static_cast<long long>(cands[i].work),
+                     static_cast<unsigned int>(i)};
+  std::sort(cand_order.begin(), cand_order.end());
+  if (cand_order.size() > BlockLoopPlan::kMaxArmGuards)
+    cand_order.resize(BlockLoopPlan::kMaxArmGuards);
+  for (const auto& [neg_work, idx] : cand_order) {
+    (void)neg_work;
+    Cand& cd = cands[idx];
     const uint32_t g = (uint32_t)plan->arm_guards.size();
     plan->arm_guards.push_back(std::move(cd.guard));
     for (BlockLoopPlan::ArmSkip& s : cd.skips) {
@@ -1336,10 +1447,19 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   }
   ValMap<uint32_t> pos(0);
   for (size_t i = 0; i < body.ops.size(); ++i) pos[body.ops[i].v] = (uint32_t)i;
-  std::stable_sort(plan->arm_skips.begin(), plan->arm_skips.end(),
-                   [&](const auto& a, const auto& b) {
-                     return pos[a.op_idx] < pos[b.op_idx];
-                   });
+  std::vector<std::pair<long long, unsigned int>> skip_order(
+      plan->arm_skips.size());
+  for (size_t i = 0; i < plan->arm_skips.size(); ++i)
+    skip_order[i] = {static_cast<long long>(pos[plan->arm_skips[i].op_idx]),
+                     static_cast<unsigned int>(i)};
+  std::sort(skip_order.begin(), skip_order.end());
+  std::vector<BlockLoopPlan::ArmSkip> sorted_skips;
+  sorted_skips.reserve(skip_order.size());
+  for (const auto& [p, idx] : skip_order) {
+    (void)p;
+    sorted_skips.push_back(plan->arm_skips[idx]);
+  }
+  plan->arm_skips = std::move(sorted_skips);
 }
 
 bool block_lane_call(const Op& op) {

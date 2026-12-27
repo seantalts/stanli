@@ -191,9 +191,15 @@ struct ExtentScope {
   ~ExtentScope() { flag = false; }
 };
 }  // namespace
-void Lowering::bind_declared_shape(const std::string& key,
-                                   const mir::SizedType& type,
-                                   const mir::detail::TupleLeaf* leaf) {
+#if defined(__GNUC__) || defined(__clang__)
+#define LH_COLD __attribute__((noinline, cold))
+#else
+#define LH_COLD
+#endif
+
+LH_COLD void Lowering::bind_declared_shape(const std::string& key,
+                                           const mir::SizedType& type,
+                                           const mir::detail::TupleLeaf* leaf) {
   std::vector<int64_t> dims;
   try {
     ExtentScope extents(data_extent_scope);
@@ -210,7 +216,7 @@ void Lowering::bind_declared_shape(const std::string& key,
       });
   if (value) reshaped_data->set(key, std::move(*value));
 }
-void Lowering::bind_data(const mir::Program& p) {
+LH_COLD void Lowering::bind_data(const mir::Program& p) {
   std::set<std::string> input_names;
   bool all_inputs_bound = true;
   bool use_prebound = debug_env("STANLI_NO_DATA_PRELOAD") == nullptr;
@@ -595,7 +601,7 @@ CompiledModel::ParamView Lowering::parameter_view(const mir::Stmt& s, int slot,
   }
   return view;
 }
-Lowering::ParamShape Lowering::param_shape(
+LH_COLD Lowering::ParamShape Lowering::param_shape(
     const mir::SizedType& type, const mir::Transform& tr,
     const std::vector<mir::Expr>& read_dims, const std::string& raw) {
   ParamShape shape;
@@ -740,7 +746,8 @@ Lowering::ParamShape Lowering::param_shape(
 
   return shape;
 }
-void Lowering::tuple_parameter_views(const mir::detail::TupleLeaf& leaf) {
+LH_COLD void Lowering::tuple_parameter_views(
+    const mir::detail::TupleLeaf& leaf) {
   using Naming = CompiledModel::ParamView::Naming;
   const TupleBlock& block = tuple_blocks.at(leaf.base);
   const std::vector<std::string>& names = tuples->leaves_of.at(leaf.base);
@@ -1516,6 +1523,8 @@ unsigned Lowering::fun_effects(const std::string& name) {
 
   return visit_fun(name);
 }
+
+#undef LH_COLD
 
 }  // namespace lower_detail
 }  // namespace stanli

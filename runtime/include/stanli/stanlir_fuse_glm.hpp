@@ -78,7 +78,14 @@ enum FusedGlmFlag : int {
   // decided at preparation from its shapes. Without it the kernel runs in
   // one piece and never asks row_plan.
   kFusedGlmRowPlan = 1 << 7,
-  kFusedGlmFlagsAll = (1 << 8) - 1,
+  // The site was lifted from a non-GLM density (bernoulli_logit_lpmf), so
+  // cold-path checks and fallbacks preserve the source density's non-finite
+  // rules instead of the GLM checks.
+  kFusedGlmSourceSemantics = 1 << 8,
+  // With n_gathers == 0 and kRoleA present, add (X * beta + a) + base rather
+  // than X * beta + (base + a) to preserve the source predictor's association.
+  kFusedGlmEtaPlusAFirst = 1 << 9,
+  kFusedGlmFlagsAll = (1 << 10) - 1,
 };
 
 // kFusedGlmOutcomesValid when the integer outcomes y[0, n) of `family` are
@@ -134,6 +141,22 @@ struct FusedGlmGroupIndex {
   std::vector<int32_t> rows;     // length N, ascending row index within each g
 };
 
+// Position-independent pre-decoded layout cached once when the op is built
+// (stores offsets into idata rather than raw pointers so KernelSite copies and
+// moves remain valid).
+struct FusedGlmDecodedLayout {
+  GlmFamily family = GlmFamily::BernoulliLogit;
+  int n_gathers = 0;
+  int flags = 0;
+  uint8_t glm_variant = 0;
+  bool valid = false;
+  int64_t expected_n_idata = 0;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  int64_t outcomes_offset = 0;
+  FusedGlmRoleRef role[kFusedGlmRoles];
+};
+
 // The op's udata: metadata that depends only on constant outcomes and group
 // indices, worked out once when the op is built.
 struct FusedGlmOutcomeData {
@@ -149,7 +172,15 @@ struct FusedGlmOutcomeData {
   std::vector<int32_t> rank;
   // Pre-grouped CSR row indices for unsorted gather terms (empty when unused).
   FusedGlmGroupIndex groups[2];
+  // Pre-decoded layout metadata so fused_glm_fwd/bwd avoid re-validating
+  // immutable idata on every gradient evaluation.
+  FusedGlmDecodedLayout decoded;
 };
+
+// Populates od.decoded from idata[0, n_idata). Throws std::logic_error if
+// idata is malformed.
+void populate_fused_glm_decoded(FusedGlmOutcomeData& od, const int* idata,
+                                int64_t n_idata);
 
 // Builds FusedGlmOutcomeData for N outcomes y.
 FusedGlmOutcomeData fused_glm_outcome_data(GlmFamily f, const int* y,

@@ -32,6 +32,73 @@ constexpr double probe_noise = 1e3 * std::numeric_limits<double>::epsilon();
 constexpr int probe_groups = 48;
 constexpr int probe_rounds = 4;
 
+// Helper constructors that avoid pulling in separate
+// Eigen::internal::assign_sparse_to_sparse instantiations for every sparse
+// expression template.
+[[gnu::noinline]] Sparse sparse_from_triplets(int r, int c, const Triplets& t,
+                                              bool unit = false) {
+  Sparse out(r, c);
+  out.setFromTriplets(t.begin(), t.end());
+  out.makeCompressed();
+  if (unit)
+    for (Eigen::Index k = 0; k < out.nonZeros(); ++k) out.valuePtr()[k] = 1.0;
+  return out;
+}
+
+Sparse add_diag(const Sparse& a, double d) {
+  const int n = (int)a.rows();
+  Triplets t;
+  t.reserve((size_t)a.nonZeros() + (size_t)n);
+  for (int j = 0; j < a.outerSize(); ++j)
+    for (Sparse::InnerIterator it(a, j); it; ++it)
+      t.emplace_back(it.row(), j, it.value());
+  for (int i = 0; i < n; ++i) t.emplace_back(i, i, d);
+  return sparse_from_triplets(n, (int)a.cols(), t);
+}
+
+Sparse symmetrize_neg(const Sparse& h) {
+  Triplets t;
+  t.reserve((size_t)h.nonZeros() * 2);
+  for (int j = 0; j < h.outerSize(); ++j)
+    for (Sparse::InnerIterator it(h, j); it; ++it) {
+      const double x = -0.5 * it.value();
+      t.emplace_back(it.row(), j, x);
+      t.emplace_back(j, it.row(), x);
+    }
+  return sparse_from_triplets((int)h.rows(), (int)h.cols(), t);
+}
+
+Sparse merge_sparse(const Sparse& a, const Sparse& b) {
+  Triplets t;
+  t.reserve((size_t)a.nonZeros() + (size_t)b.nonZeros());
+  for (int j = 0; j < a.outerSize(); ++j)
+    for (Sparse::InnerIterator it(a, j); it; ++it)
+      t.emplace_back(it.row(), j, it.value());
+  for (int j = 0; j < b.outerSize(); ++j)
+    for (Sparse::InnerIterator it(b, j); it; ++it)
+      t.emplace_back(it.row(), j, it.value());
+  return sparse_from_triplets((int)a.rows(), (int)a.cols(), t);
+}
+
+Sparse negate_sparse(const Sparse& a) {
+  Sparse out = a;
+  out.makeCompressed();
+  for (Eigen::Index k = 0; k < out.nonZeros(); ++k)
+    out.valuePtr()[k] = -out.valuePtr()[k];
+  return out;
+}
+
+Sparse dense_to_sparse(const MatrixXd& h) {
+  const int r = (int)h.rows(), c = (int)h.cols();
+  Triplets t;
+  for (int j = 0; j < c; ++j)
+    for (int i = 0; i < r; ++i) {
+      const double x = h(i, j);
+      if (x != 0.0) t.emplace_back(i, j, x);
+    }
+  return sparse_from_triplets(r, c, t);
+}
+
 // The symmetric pattern with the diagonal of the (row, column) pairs.
 Sparse pattern_of(int m, const Pairs& pairs) {
   Triplets t;
@@ -41,10 +108,7 @@ Sparse pattern_of(int m, const Pairs& pairs) {
     t.emplace_back(j, i, 1.0);
   }
   for (int i = 0; i < m; ++i) t.emplace_back(i, i, 1.0);
-  Sparse p(m, m);
-  p.setFromTriplets(t.begin(), t.end(), [](double, double) { return 1.0; });
-  p.makeCompressed();
-  return p;
+  return sparse_from_triplets(m, m, t, /*unit=*/true);
 }
 
 bool all_finite(const Sparse& a) {
@@ -144,8 +208,18 @@ struct Lanczos {
   MatrixXd vectors;
   VectorXd residual;
 };
-template <typename Op>
-Lanczos lanczos(const Op& op, int n, int m, const VectorXd& v0) {
+struct LanczosOp {
+  void* ctx;
+  VectorXd (*apply)(void*, const VectorXd&);
+  VectorXd operator()(const VectorXd& v) const { return apply(ctx, v); }
+};
+template <typename F>
+LanczosOp wrap_lanczos(const F& f) {
+  return {const_cast<F*>(&f), [](void* p, const VectorXd& v) {
+            return (*static_cast<const F*>(p))(v);
+          }};
+}
+Lanczos lanczos(const LanczosOp& op, int n, int m, const VectorXd& v0) {
   MatrixXd v(n, m);
   VectorXd alpha(m), beta(m);
   VectorXd x = v0 / v0.norm();
@@ -175,7 +249,10 @@ Lanczos lanczos(const Op& op, int n, int m, const VectorXd& v0) {
   Lanczos out;
   out.values = eig.eigenvalues().reverse();
   const MatrixXd s = eig.eigenvectors().rowwise().reverse();
-  out.vectors = v.leftCols(steps) * s;
+  out.vectors.resize(v.rows(), s.cols());
+  stanli::eigen_dgemm_into(out.vectors.data(), v.rows(), s.cols(), steps,
+                           v.data(), v.rows(), false, s.data(), s.rows(), false,
+                           1.0, 0.0);
   out.residual = (beta[steps - 1] * s.row(steps - 1).transpose()).cwiseAbs();
   return out;
 }
@@ -193,7 +270,7 @@ double top_eigenvalue(const Sparse& q, Rng& rng) {
   const VectorXd v0 = normal_vector(n, rng);
   for (int m : {40, 160, n}) {
     m = std::min(m, n);
-    const Lanczos r = lanczos(op, n, m, v0);
+    const Lanczos r = lanczos(wrap_lanczos(op), n, m, v0);
     if (r.residual[0] <= 1e-4 * std::fabs(r.values[0]) || m == n)
       return r.values[0];
   }
@@ -226,11 +303,30 @@ struct Minimum {
   int64_t iterations = 0;
   std::string message;
 };
+struct LbfgsFn {
+  void* ctx;
+  int (*grad)(void*, const VectorXd&, double&, VectorXd&);
+  int (*val)(void*, const VectorXd&, double&);
+  int operator()(const VectorXd& x, double& f, VectorXd& g) {
+    return grad(ctx, x, f, g);
+  }
+  int operator()(const VectorXd& x, double& f) { return val(ctx, x, f); }
+};
 template <typename F>
-Minimum lbfgs(F f, VectorXd x0, int max_iterations, size_t history,
+LbfgsFn wrap_lbfgs(F& f) {
+  return {
+      &f,
+      [](void* p, const VectorXd& x, double& v, VectorXd& g) {
+        return (*static_cast<F*>(p))(x, v, g);
+      },
+      [](void* p, const VectorXd& x, double& v) {
+        return (*static_cast<F*>(p))(x, v);
+      },
+  };
+}
+Minimum lbfgs(LbfgsFn f, VectorXd x0, int max_iterations, size_t history,
               double abs_grad, double rel_f) {
-  pure_opt::BFGSMinimizer<F, stan::optimization::LBFGSUpdate<>> opt(
-      std::move(f));
+  pure_opt::BFGSMinimizer<LbfgsFn, stan::optimization::LBFGSUpdate<>> opt(f);
   opt.get_qnupdate().set_history_size(history);
   opt._conv_opts.maxIts = (size_t)std::max(max_iterations, 1);
   opt._conv_opts.tolAbsGrad = abs_grad;
@@ -326,8 +422,9 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
   const auto inner = [&](const VectorXd& theta, double& lp) {
     VectorXd q = VectorXd::Zero(n);
     for (size_t k = 0; k < it.size(); ++k) q[it[k]] = theta[(Eigen::Index)k];
-    const Minimum r = lbfgs(InnerObjective{&grad, q, &iu, {}, {}}, u_cache,
-                            o.inner_iter, 20, 1e-8, 1e-14);
+    InnerObjective obj{&grad, q, &iu, {}, {}};
+    const Minimum r =
+        lbfgs(wrap_lbfgs(obj), u_cache, o.inner_iter, 20, 1e-8, 1e-14);
     for (size_t k = 0; k < iu.size(); ++k) q[iu[k]] = r.x[(Eigen::Index)k];
     lp = r.ok ? -r.value : -std::numeric_limits<double>::infinity();
     out.inner_hit_max_iter = out.inner_hit_max_iter || r.hit_max_iter;
@@ -349,7 +446,7 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
     if (!all_finite(h)) return std::nullopt;
     SparseFactor f;
     try {
-      f = factor_lower(-h);
+      f = factor_lower(negate_sparse(h));
     } catch (const std::exception&) {
       return std::nullopt;
     }
@@ -381,8 +478,9 @@ MarginalMode marginal_mode(Gradient& grad, const VectorXd& q_start,
   out.theta_start = restrict_to(q_start, it);
   out.theta = out.theta_start;
   if (!it.empty()) {
-    const Minimum r = lbfgs(Outer{&neg_marginal}, out.theta_start, o.max_outer,
-                            10, 1e-5, 1e-10);
+    Outer outer{&neg_marginal};
+    const Minimum r =
+        lbfgs(wrap_lbfgs(outer), out.theta_start, o.max_outer, 10, 1e-5, 1e-10);
     out.theta = r.x;
     out.iterations = r.iterations;
     out.message = r.message;
@@ -429,8 +527,17 @@ DenseRepair repair_dense(const MatrixXd& q, double floor, Repair mode) {
       out.count += w2[i] != w[i];
     }
   }
-  const MatrixXd r =
-      eig.eigenvectors() * w2.asDiagonal() * eig.eigenvectors().transpose();
+  const Eigen::Index d = eig.eigenvectors().rows();
+  MatrixXd tmp(d, d);
+  for (Eigen::Index j = 0; j < d; ++j) {
+    const double s = w2[j];
+    double* dst = tmp.data() + j * d;
+    const double* src = eig.eigenvectors().data() + j * d;
+    for (Eigen::Index i = 0; i < d; ++i) dst[i] = src[i] * s;
+  }
+  MatrixXd r(d, d);
+  stanli::eigen_dgemm_into(r.data(), d, d, d, tmp.data(), d, false,
+                           eig.eigenvectors().data(), d, true, 1.0, 0.0);
   out.q = (r + r.transpose()) / 2;
   out.repaired = true;
   out.min = w.minCoeff();
@@ -462,9 +569,7 @@ void dense_whiten(Result& r, const Sparse& q, const Options& o) {
   Sparse shifted = q;
   for (Eigen::Index k = 0; k < shifted.nonZeros(); ++k)
     shifted.valuePtr()[k] = 1.0;
-  Sparse diag(n, n);
-  diag.setIdentity();
-  shifted += (double)n * diag;
+  shifted = add_diag(shifted, (double)n);
   r.perm = factor_lower(shifted).perm;
   MatrixXd permuted(n, n);
   for (int i = 0; i < n; ++i)
@@ -532,7 +637,10 @@ void sparse_whiten(Result& r, const Sparse& q, const Options& o) {
   store_factor(r, f, r.rank == 0);
   if (o.keep_precision) {
     r.precision = MatrixXd(q);
-    if (u.size() > 0) r.precision += u * u.transpose();
+    if (u.size() > 0)
+      stanli::eigen_dgemm_into(r.precision.data(), u.rows(), u.rows(), u.cols(),
+                               u.data(), u.rows(), false, u.data(), u.rows(),
+                               true, 1.0, 1.0);
   }
 }
 
@@ -549,28 +657,49 @@ std::string repair_warning(const Result& r, const Options& o) {
   return text;
 }
 
-std::string outer_limit_warning(int max_outer) {
+std::string limit_warning(const char* which, const char* opt, int limit) {
   char text[512];
-  std::snprintf(
-      text, sizeof text,
-      "laplace_whiten: the search for the marginal mode stopped at its "
-      "iteration limit (max_outer = %d); the mode may not be converged. Raise "
-      "max_outer or sample the whitened model with metric=\"diag_e\" and "
-      "metric adaptation enabled",
-      max_outer);
+  std::snprintf(text, sizeof text,
+                "laplace_whiten: %s stopped at its iteration limit (%s = %d); "
+                "the mode may not be converged. Raise %s or sample the "
+                "whitened model with metric=\"diag_e\" and metric adaptation "
+                "enabled",
+                which, opt, limit, opt);
   return text;
 }
 
-std::string inner_limit_warning(int inner_iter) {
-  char text[512];
-  std::snprintf(
-      text, sizeof text,
-      "laplace_whiten: an inner mode search over the latent parameters stopped "
-      "at its iteration limit (inner_iter = %d); the mode may not be "
-      "converged. Raise inner_iter or sample the whitened model with "
-      "metric=\"diag_e\" and metric adaptation enabled",
-      inner_iter);
-  return text;
+bool probe_agrees_impl(Gradient& grad, const VectorXd& q,
+                       const std::vector<int>& iu, const Sparse& h,
+                       const VectorXd& step, Rng& rng, double tol,
+                       bool gaussian) {
+  const int m = (int)iu.size();
+  const VectorXd dh = h.diagonal().cwiseAbs();
+  std::uniform_int_distribution<int> bit(0, 1);
+  for (int round = 0; round < 3; ++round) {
+    VectorXd v;
+    if (gaussian) {
+      v = step.cwiseProduct(normal_vector(m, rng));
+    } else {
+      v.resize(m);
+      for (int k = 0; k < m; ++k) v[k] = bit(rng) ? step[k] : -step[k];
+    }
+    VectorXd up = q, down = q;
+    for (int k = 0; k < m; ++k) {
+      up[iu[(size_t)k]] += v[k];
+      down[iu[(size_t)k]] -= v[k];
+    }
+    const VectorXd gp = restrict_to(grad.at(up), iu);
+    const VectorXd gm = restrict_to(grad.at(down), iu);
+    const VectorXd hv = h * v;
+    const double rms = std::sqrt(v.squaredNorm() / m);
+    for (int k = 0; k < m; ++k) {
+      const double miss = std::fabs((gp[k] - gm[k]) - 2.0 * hv[k]);
+      const double noise = probe_noise * (std::fabs(gp[k]) + std::fabs(gm[k]));
+      const double signal = 0.25 * tol * dh[k] * rms;
+      if (miss > std::max(noise, signal)) return false;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -599,21 +728,18 @@ Sparse submatrix(const Sparse& a, const std::vector<int>& index) {
     for (Sparse::InnerIterator it(a, index[k]); it; ++it)
       if (where[(size_t)it.row()] >= 0)
         t.emplace_back(where[(size_t)it.row()], (int)k, it.value());
-  Sparse out((int)index.size(), (int)index.size());
-  out.setFromTriplets(t.begin(), t.end());
-  out.makeCompressed();
-  return out;
+  return sparse_from_triplets((int)index.size(), (int)index.size(), t);
 }
 
 std::vector<int> distance2_colouring(const Sparse& pattern) {
   const int n = (int)pattern.cols();
   const int* ptr = pattern.outerIndexPtr();
   const int* idx = pattern.innerIndexPtr();
+  std::vector<std::pair<int, size_t>> keyed((size_t)n);
+  for (int i = 0; i < n; ++i) keyed[(size_t)i] = {-(ptr[i + 1] - ptr[i]), i};
+  std::sort(keyed.begin(), keyed.end());
   std::vector<int> order((size_t)n);
-  std::iota(order.begin(), order.end(), 0);
-  std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
-    return ptr[a + 1] - ptr[a] > ptr[b + 1] - ptr[b];
-  });
+  for (int i = 0; i < n; ++i) order[(size_t)i] = (int)keyed[(size_t)i].second;
   std::vector<int> colour((size_t)n, -1);
   std::vector<int> seen((size_t)n + 1, -1);
   for (int j : order) {
@@ -691,10 +817,7 @@ Sparse sparse_hessian(Gradient& grad, const VectorXd& q,
       add(i, h, in_free[(size_t)i] ? x : 0.5 * x);
     }
   }
-  Sparse out(m, m);
-  out.setFromTriplets(t.begin(), t.end());
-  out.makeCompressed();
-  return out;
+  return sparse_from_triplets(m, m, t);
 }
 
 Sparse probe_candidates(Gradient& grad, const VectorXd& q,
@@ -741,55 +864,13 @@ Sparse probe_candidates(Gradient& grad, const VectorXd& q,
 
 bool probe_agrees(Gradient& grad, const VectorXd& q, const std::vector<int>& iu,
                   const Sparse& h, const VectorXd& step, Rng& rng, double tol) {
-  const int m = (int)iu.size();
-  const VectorXd dh = h.diagonal().cwiseAbs();
-  for (int round = 0; round < 3; ++round) {
-    const VectorXd v = step.cwiseProduct(normal_vector(m, rng));
-    VectorXd up = q, down = q;
-    for (int k = 0; k < m; ++k) {
-      up[iu[(size_t)k]] += v[k];
-      down[iu[(size_t)k]] -= v[k];
-    }
-    const VectorXd gp = restrict_to(grad.at(up), iu);
-    const VectorXd gm = restrict_to(grad.at(down), iu);
-    const VectorXd hv = h * v;
-    const double rms = std::sqrt(v.squaredNorm() / m);
-    for (int k = 0; k < m; ++k) {
-      const double miss = std::fabs((gp[k] - gm[k]) - 2.0 * hv[k]);
-      const double noise = probe_noise * (std::fabs(gp[k]) + std::fabs(gm[k]));
-      const double signal = 0.25 * tol * dh[k] * rms;
-      if (miss > std::max(noise, signal)) return false;
-    }
-  }
-  return true;
+  return probe_agrees_impl(grad, q, iu, h, step, rng, tol, true);
 }
 
 bool probe_agrees_step(Gradient& grad, const VectorXd& q,
                        const std::vector<int>& iu, const Sparse& h,
                        const VectorXd& step, Rng& rng, double tol) {
-  const int m = (int)iu.size();
-  const VectorXd dh = h.diagonal().cwiseAbs();
-  std::uniform_int_distribution<int> bit(0, 1);
-  for (int round = 0; round < 3; ++round) {
-    VectorXd v(m);
-    for (int k = 0; k < m; ++k) v[k] = bit(rng) ? step[k] : -step[k];
-    VectorXd up = q, down = q;
-    for (int k = 0; k < m; ++k) {
-      up[iu[(size_t)k]] += v[k];
-      down[iu[(size_t)k]] -= v[k];
-    }
-    const VectorXd gp = restrict_to(grad.at(up), iu);
-    const VectorXd gm = restrict_to(grad.at(down), iu);
-    const VectorXd hv = h * v;
-    const double rms = std::sqrt(v.squaredNorm() / m);
-    for (int k = 0; k < m; ++k) {
-      const double miss = std::fabs((gp[k] - gm[k]) - 2.0 * hv[k]);
-      const double noise = probe_noise * (std::fabs(gp[k]) + std::fabs(gm[k]));
-      const double signal = 0.25 * tol * dh[k] * rms;
-      if (miss > std::max(noise, signal)) return false;
-    }
-  }
-  return true;
+  return probe_agrees_impl(grad, q, iu, h, step, rng, tol, false);
 }
 
 std::optional<Sparse> verified_pattern(Gradient& grad, const VectorXd& q,
@@ -820,7 +901,7 @@ std::optional<Sparse> probe_pattern(Gradient& grad, const VectorXd& q,
 
 Sparse dense_pattern(const MatrixXd& hessian, const std::vector<int>& iu,
                      double tol) {
-  return submatrix(threshold_pattern(hessian.sparseView(), tol), iu);
+  return submatrix(threshold_pattern(dense_to_sparse(hessian), tol), iu);
 }
 
 Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
@@ -847,11 +928,7 @@ Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
   Rng rng = stan::services::util::create_rng(1, 1);
   const double top = top_eigenvalue(q, rng);
   const double sigma = -floor * std::fabs(top);
-  Sparse shifted = q;
-  Sparse diag(n, n);
-  diag.setIdentity();
-  shifted -= sigma * diag;
-  shifted.makeCompressed();
+  Sparse shifted = add_diag(q, -sigma);
   Eigen::SparseLU<Sparse> lu(shifted);
   if (lu.info() != Eigen::Success)
     throw std::runtime_error(
@@ -867,12 +944,13 @@ Eigenpairs bad_eigenpairs(const Sparse& q, double floor, int64_t n_negative) {
     std::vector<int> by_size;
     int ready = 0;
     while (true) {
-      r = lanczos(op, n, m, v0);
-      by_size.resize((size_t)r.values.size());
-      std::iota(by_size.begin(), by_size.end(), 0);
-      std::stable_sort(by_size.begin(), by_size.end(), [&](int a, int b) {
-        return std::fabs(r.values[a]) > std::fabs(r.values[b]);
-      });
+      r = lanczos(wrap_lanczos(op), n, m, v0);
+      std::vector<std::pair<double, int>> keyed((size_t)r.values.size());
+      for (size_t i = 0; i < keyed.size(); ++i)
+        keyed[i] = {-std::fabs(r.values[i]), (int)i};
+      std::sort(keyed.begin(), keyed.end());
+      by_size.resize(keyed.size());
+      for (size_t i = 0; i < keyed.size(); ++i) by_size[i] = keyed[i].second;
       const double biggest =
           by_size.empty() ? 0.0 : std::fabs(r.values[by_size[0]]);
       if (!(biggest > 0.0) || !std::isfinite(biggest)) break;
@@ -979,13 +1057,16 @@ Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
   r.outer_evaluations = mode.evaluations;
   r.outer_message = std::move(mode.message);
   if (mode.outer_hit_max_iter)
-    r.warnings.push_back(outer_limit_warning(o.max_outer));
+    r.warnings.push_back(limit_warning("the search for the marginal mode",
+                                       "max_outer", o.max_outer));
   if (mode.inner_hit_max_iter)
-    r.warnings.push_back(inner_limit_warning(o.inner_iter));
+    r.warnings.push_back(
+        limit_warning("an inner mode search over the latent parameters",
+                      "inner_iter", o.inner_iter));
 
   Sparse h;
   if (o.dense_hessian) {
-    h = hessian(r.q_hat).sparseView();
+    h = dense_to_sparse(hessian(r.q_hat));
     r.final_gradients = 1 + 2 * (int64_t)n;
     r.n_colours = n;
   } else {
@@ -996,8 +1077,7 @@ Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
         for (Sparse::InnerIterator x(pat_uu, j); x; ++x)
           t.emplace_back(iu[(size_t)x.row()], iu[(size_t)j], 1.0);
       for (int i : it) t.emplace_back(i, i, 1.0);
-      Sparse full(n, n);
-      full.setFromTriplets(t.begin(), t.end());
+      Sparse full = sparse_from_triplets(n, n, t);
       const HessianPlan plan = hessian_plan(full, it);
       std::vector<int> all((size_t)n);
       std::iota(all.begin(), all.end(), 0);
@@ -1022,14 +1102,13 @@ Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
         auto re_pat =
             probe_pattern(grad, r.q_hat, iu, o.pattern_tolerance, o.seed);
         if (re_pat) {
-          Sparse merged = *pattern_uu + *re_pat;
-          merged.makeCompressed();
+          Sparse merged = merge_sparse(*pattern_uu, *re_pat);
           grad.count = 0;
           h = coloured_hessian(merged);
           r.final_gradients = grad.count;
         } else {
           r.pattern_fallback = true;
-          h = hessian(r.q_hat).sparseView();
+          h = dense_to_sparse(hessian(r.q_hat));
           r.n_colours = n;
           r.final_gradients = 1 + 2 * (int64_t)n;
         }
@@ -1038,7 +1117,7 @@ Result whiten(Gradient& grad, const HessianFn& hessian, const VectorXd& q_start,
   }
   if (!all_finite(h))
     throw std::runtime_error("the Hessian at the marginal mode is not finite");
-  Sparse q = -(Sparse(h.transpose()) + h) / 2.0;
+  Sparse q = symmetrize_neg(h);
   const VectorXd d = q.diagonal().cwiseAbs().cwiseSqrt();
   q.prune([&](int i, int j, double x) {
     return x != 0 && std::fabs(x) >= o.threshold * d[i] * d[j];

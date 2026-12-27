@@ -9,7 +9,9 @@
 #ifdef STANLI_CPPJIT_FRONTEND
 #include "jit_veclift_emit.hpp"
 #include "jit_veclift_pullbacks.hpp"
+#include "stanlir_vm_vec.hpp"
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/block_math_prim.hpp>
 #include <stanli/block_math_special.hpp>
 #include <stanli/dense_blas.hpp>
@@ -49,6 +51,70 @@ double cold_std_log1p(double x) noexcept { return std::log1p(x); }
 double cold_std_log(double x) noexcept { return std::log(x); }
 double cold_std_expm1(double x) noexcept { return std::expm1(x); }
 double cold_std_pow(double x, double y) noexcept { return std::pow(x, y); }
+double cold_log_diff_exp(double a, double b) noexcept {
+  return log_diff_exp_value(a, b);
+}
+double inv_cloglog_value_pure(double x) noexcept {
+  return table_value_of<OP_INV_CLOGLOG>(x);
+}
+double inv_cloglog_delta_pure(double x, double seed) noexcept {
+  return UnaryRule<OP_INV_CLOGLOG>::delta(x, 0.0, seed);
+}
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn>
+struct MjLogDiffExpOps {
+  mj::Builder& b;
+  BlockFn mk_block;
+  ColdBlockFn mk_cold_block;
+  CfFn mk_cf;
+  Value add(Value a, Value c) const { return b.add(a, c); }
+  Value sub(Value a, Value c) const { return b.sub(a, c); }
+  Value neg(Value a) const { return b.neg(a); }
+  Value div(Value a, Value c) const { return b.div(a, c); }
+  Value pure_u(const void* fn, Value a) const {
+    return b.call(fn, kSigUnary, {a}, /*nomem=*/true);
+  }
+  Value exp(Value a) const { return pure_u((const void*)&cold_std_exp, a); }
+  Value expm1(Value a) const { return pure_u((const void*)&cold_std_expm1, a); }
+  Value log(Value a) const { return pure_u((const void*)&cold_std_log, a); }
+  Value log1p(Value a) const { return pure_u((const void*)&cold_std_log1p, a); }
+  template <typename HotFn, typename ColdFn>
+  Value branch_hot(Value a, Value c, HotFn&& hot_fn, ColdFn&& cold_fn) const {
+    const Value hot =
+        b.band(b.cmp(Cond::Gt, a, c), b.band(b.cmp(Cond::Lt, a, mk_cf(kInf)),
+                                             b.cmp(Cond::Gt, c, mk_cf(-kInf))));
+    const mj::Block hot_b = mk_block({}), cold_b = mk_cold_block(),
+                    done = mk_block({Type::F64});
+    b.br_cond(hot, hot_b, {}, cold_b, {});
+    b.set_block(cold_b);
+    b.br(done, {cold_fn()});
+    b.set_block(hot_b);
+    b.br(done, {hot_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+  template <typename HiFn, typename LoFn>
+  Value branch_gt_log_half(Value a, HiFn&& hi_fn, LoFn&& lo_fn) const {
+    const mj::Block hi_b = mk_block({}), lo_b = mk_block({}),
+                    done = mk_block({Type::F64});
+    b.br_cond(b.cmp(Cond::Gt, a, mk_cf(stan::math::LOG_HALF)), hi_b, {}, lo_b,
+              {});
+    b.set_block(hi_b);
+    b.br(done, {hi_fn()});
+    b.set_block(lo_b);
+    b.br(done, {lo_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+};
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn>
+MjLogDiffExpOps<BlockFn, ColdBlockFn, CfFn> make_mj_lde_ops(mj::Builder& b,
+                                                            BlockFn mk_block,
+                                                            ColdBlockFn mk_cold,
+                                                            CfFn mk_cf) {
+  return {b, mk_block, mk_cold, mk_cf};
+}
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -568,16 +634,27 @@ bool Emitter::lower_unary(const Op& op) {
         put(out(op), 0, call_pure(fn, kSigUnary, {x}));
         return true;
       }
+      if (n == 1 && u == UnaryOp::Table &&
+          (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT ||
+           op.aux == OP_LOG1M_EXP || op.aux == OP_INV_CLOGLOG)) {
+        const void* fn =
+            op.aux == OP_LOG_INV_LOGIT
+                ? (const void*)&ordinal_log_inv_logit
+                : (op.aux == OP_LOG1M_INV_LOGIT
+                       ? (const void*)&ordinal_log1m_inv_logit
+                       : (op.aux == OP_LOG1M_EXP
+                              ? (const void*)&ordinal_log1m_exp
+                              : (const void*)&inv_cloglog_value_pure));
+        put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
+        return true;
+      }
       // A libm function that cannot throw: call it directly, as the
-      // interpreter's unary_value does. vm_vunary_disjoint runs InvLogit
-      // and Log1pExp over four or more elements through block_math, whose
-      // bits differ from libm's.
-      bool block_math =
-          n >= 4 && (u == UnaryOp::InvLogit || u == UnaryOp::Log1pExp);
-#if defined(__wasm_simd128__)
-      block_math =
-          block_math || (n >= 4 && (u == UnaryOp::Exp || u == UnaryOp::Log));
-#endif
+      // interpreter's unary_value does, unless vmvec::unary_uses_block_math
+      // routes this op and shape through block_math.
+      const int64_t xi = (int64_t)voff(in(op, 0));
+      const int64_t yi = (int64_t)voff(out(op));
+      const bool disjoint = xi + L(in(op, 0)) <= yi || yi + n <= xi;
+      const bool block_math = vmvec::unary_uses_block_math(u, n, disjoint);
       const PureUnary f = block_math ? nullptr : pure_unary(op.sub, op.aux);
       if (f) {
         for (int64_t k = 0; k < n; ++k)
@@ -675,6 +752,19 @@ bool Emitter::lower_binary(const Op& op) {
                       {el(in(op, 0), k), el(in(op, 1), k)}));
       return true;
     }
+    case BinaryOp::LogDiffExp: {
+      if (n != 1) return false;
+      const Value x = el(in(op, 0), 0), y = el(in(op, 1), 0);
+      const auto ops = make_mj_lde_ops(
+          b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+          [this] { return block({}, true); },
+          [this](double c) { return cf(c); });
+      put(out(op), 0, log_diff_exp_value_ops(ops, x, y, [&] {
+            return call_pure((const void*)&cold_log_diff_exp, kSigBinary,
+                             {x, y});
+          }));
+      return true;
+    }
     case BinaryOp::Lbeta: {
       if (n != 1) return false;
       const Value a = el(in(op, 0), 0), z = el(in(op, 1), 0);
@@ -697,12 +787,16 @@ bool Emitter::lower_binary(const Op& op) {
       return true;
     }
     default: {
-      if (const PureBinary f = pure_binary(op.sub)) {
-        for (int64_t k = 0; k < n; ++k)
-          put(out(op), k,
-              call_pure((const void*)f, kSigBinary,
-                        {el(in(op, 0), k), el(in(op, 1), k)}));
-        return true;
+      const uint8_t strides = static_cast<uint8_t>(
+          ((L(in(op, 0)) == n) ? 2u : 0u) | ((L(in(op, 1)) == n) ? 1u : 0u));
+      if (!vmvec::binary_uses_block_math(bop, n, strides)) {
+        if (const PureBinary f = pure_binary(op.sub)) {
+          for (int64_t k = 0; k < n; ++k)
+            put(out(op), k,
+                call_pure((const void*)f, kSigBinary,
+                          {el(in(op, 0), k), el(in(op, 1), k)}));
+          return true;
+        }
       }
       if (n != 1) return false;
       const Value x = get(in(op, 0)), z = get(in(op, 1));
@@ -1232,6 +1326,26 @@ bool Emitter::lower_adj_accum(const Op& op) {
         }
         return true;
       }
+      if (u == UnaryOp::Table &&
+          (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
+        const Value a = ow ? cf(0.0) : load_adj(c);
+        const void* fn = uaux == OP_LOG1M_INV_LOGIT
+                             ? (const void*)&ordinal_log1m_inv_logit_slope
+                             : (const void*)&ordinal_log_inv_logit_slope;
+        const Value sl = call_pure(fn, kSigUnary, {get(y)});
+        store_adj(c, b().add(a, b().mul(rs, sl)));
+        return true;
+      }
+      if (u == UnaryOp::Table &&
+          (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
+        const Value a = ow ? cf(0.0) : load_adj(c);
+        const void* fn = uaux == OP_LOG1M_EXP
+                             ? (const void*)&ordinal_log1m_exp_delta
+                             : (const void*)&inv_cloglog_delta_pure;
+        const Value delta = call_pure(fn, kSigBinary, {get(x), rs});
+        store_adj(c, b().add(a, delta));
+        return true;
+      }
       const Value r = unary_pullback_into(
           u, rs, [&] { return ow ? cf(0.0) : load_adj(c); },
           [&] { return get(x); }, [&] { return get(y); });
@@ -1310,6 +1424,25 @@ bool Emitter::lower_adj_accum(const Op& op) {
         };
         if (ca >= 0) into(ca, pa);
         if (cb >= 0) into(cb, pb);
+        return true;
+      }
+      if (bop == BinaryOp::LogDiffExp && !(ca >= 0 && ca == cb)) {
+        const Value t = get(s), ra = get(va), rb = get(vb);
+        const auto ops = make_mj_lde_ops(
+            b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+            [this] { return block({}, true); },
+            [this](double c) { return cf(c); });
+        const auto into = [&](int64_t c, Value x) {
+          // Match vm_adj_bin_gen's ow path (ra = 0.0; ra += -0.0 - x)
+          // bit-for-bit including signed zero when t == +-0.0.
+          if (ow)
+            store_adj(c, b().add(cf(0.0), b().sub(cf(-0.0), x)));
+          else
+            acc_adj(c, x, false, true);
+        };
+        log_diff_exp_rule_ops(
+            ops, t, ra, rb, ca >= 0, cb >= 0, [&](Value x) { into(ca, x); },
+            [&](Value x) { into(cb, x); });
         return true;
       }
       if (bop == BinaryOp::Lbeta && !(ca >= 0 && ca == cb)) {

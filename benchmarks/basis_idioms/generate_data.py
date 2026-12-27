@@ -162,6 +162,15 @@ def generate_preset(preset, params, seed=DEFAULT_SEED, key=""):
     data = generate_preset("glm_normal", params, seed=seed, key=key)
     data["w"] = [round(0.5 + rng.random(), 6) for _ in range(params["N"])]
     return data
+  if preset == "glm_normal_se":
+    data = generate_preset("glm_normal", params, seed=seed, key=key)
+    return {
+        "N": data["N"],
+        "K": data["K"],
+        "Xc": data["X"],
+        "Y": data["y"],
+        "se": [round(0.2 + 0.8 * rng.random(), 6) for _ in range(params["N"])],
+    }
   if preset == "glm_bernoulli":
     n, k = params["N"], params["K"]
     x_mat = _mat(rng, n, k, scale=0.6)

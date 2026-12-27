@@ -11818,8 +11818,10 @@ void test_sroa_lengths() {
     if (K > 1)
       expect_true(name + ": Select chains",
                   count_kind(after.m, body, OpKind::Select) >= 2 * (K - 1));
+    // categorical() emits inline scalar log_sum_exp after its finite guard,
+    // so only the loop's explicit log_sum_exp(ev) Reduce remains.
     expect_eq(name + ": inlined log_sum_exp",
-              count_kind(after.m, body, OpKind::Reduce), K == 1 ? 1 : 2);
+              count_kind(after.m, body, OpKind::Reduce), 1);
     // The dot product after the loop reads the elements put back together:
     // one Concat more than when nothing uses the vector after the loop.
     c.post_loop = false;

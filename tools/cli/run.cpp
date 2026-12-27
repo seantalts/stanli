@@ -17,8 +17,27 @@
 
 namespace stanli::cli {
 
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_usage(
+    const std::string& msg) {
+  throw UsageError(msg);
+}
+
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_runtime(
+    const std::string& msg) {
+  throw std::runtime_error(msg);
+}
+
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_bad_int_arg(
+    const std::string& path, int64_t min, int64_t max, int64_t v) {
+  const size_t slash = path.rfind('/');
+  const std::string name =
+      slash == std::string::npos ? path : path.substr(slash + 1);
+  throw UsageError(name + " must be an integer from " + std::to_string(min) +
+                   " to " + std::to_string(max) + ", not " + std::to_string(v));
+}
+
 void require(bool ok, const std::string& message) {
-  if (!ok) throw UsageError(message);
+  if (!ok) throw_usage(message);
 }
 
 uint32_t seed_of(const Arguments& args) {
@@ -40,14 +59,7 @@ int chain_id_of(const Arguments& args) {
 int int_arg(const Arguments& args, const std::string& path, int64_t min) {
   const int64_t v = args.integer(path);
   const int64_t max = std::numeric_limits<int>::max();
-  if (v < min || v > max) {
-    const size_t slash = path.rfind('/');
-    const std::string name =
-        slash == std::string::npos ? path : path.substr(slash + 1);
-    throw UsageError(name + " must be an integer from " + std::to_string(min) +
-                     " to " + std::to_string(max) + ", not " +
-                     std::to_string(v));
-  }
+  if (v < min || v > max) throw_bad_int_arg(path, min, max, v);
   return (int)v;
 }
 
@@ -104,7 +116,27 @@ std::vector<std::string> input_files(const Invocation& inv) {
 
 }  // namespace
 
-std::vector<std::string> planned_outputs(const Invocation& inv, int n_chains) {
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_output_collision(
+    const std::string& file, const std::string& other) {
+  throw UsageError("the output file " + file +
+                   " collides with another output of this run (" + other + ")");
+}
+
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_output_is_input(
+    const std::string& file, const std::string& input) {
+  throw UsageError("the output file " + file +
+                   " is also an input of this run (" + input +
+                   "); writing it would destroy the input before it is read");
+}
+
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_bad_output_dir(
+    const std::string& file, const fs::path& dir) {
+  throw std::runtime_error("cannot write " + file + ": " + dir.string() +
+                           " is not a directory");
+}
+
+[[gnu::cold]] std::vector<std::string> planned_outputs(const Invocation& inv,
+                                                       int n_chains) {
   std::vector<std::string> out;
   if (inv.to_file()) {
     const int id = first_chain_id(inv.args, n_chains);
@@ -121,26 +153,18 @@ std::vector<std::string> planned_outputs(const Invocation& inv, int n_chains) {
   for (size_t i = 0; i < written.size(); ++i) {
     const auto& file = written[i];
     for (size_t j = 0; j < i; ++j)
-      if (same_file(file, written[j]))
-        throw UsageError("the output file " + file +
-                         " collides with another output of this run (" +
-                         written[j] + ")");
+      if (same_file(file, written[j])) throw_output_collision(file, written[j]);
     for (const auto& input : inputs)
-      if (same_file(file, input))
-        throw UsageError("the output file " + file +
-                         " is also an input of this run (" + input +
-                         "); writing it would destroy the input before it "
-                         "is read");
+      if (same_file(file, input)) throw_output_is_input(file, input);
     std::error_code ec;
     const fs::path dir = normalized(file).parent_path();
-    if (!fs::is_directory(dir, ec))
-      throw std::runtime_error("cannot write " + file + ": " + dir.string() +
-                               " is not a directory");
+    if (!fs::is_directory(dir, ec)) throw_bad_output_dir(file, dir);
   }
   return out;
 }
 
-bool init_radius_of(const Arguments& args, double& radius, std::string& file) {
+[[gnu::cold]] bool init_radius_of(const Arguments& args, double& radius,
+                                  std::string& file) {
   const std::string& init = args.text("init");
   double r = 0;
   if (parse_real(init, r)) {
@@ -155,7 +179,7 @@ bool init_radius_of(const Arguments& args, double& radius, std::string& file) {
   return false;
 }
 
-std::string compile_model_source(const Invocation& inv) {
+[[gnu::cold]] std::string compile_model_source(const Invocation& inv) {
   // Every method compiles the model once its arguments have passed their
   // checks, so this is where a run starts. Without a header on stdout,
   // stderr is the one place a seed from the clock can show.
@@ -208,7 +232,15 @@ struct Chains {
   int max_depth = 10;
 };
 
-Chains read_chains(const std::vector<std::string>& files) {
+[[noreturn]] [[gnu::noinline, gnu::cold]] void throw_diff_draws(
+    const std::string& file, int64_t got, const std::string& first,
+    int64_t expected) {
+  throw std::runtime_error(file + " has " + std::to_string(got) +
+                           " draws, but " + first + " has " +
+                           std::to_string(expected));
+}
+
+[[gnu::cold]] Chains read_chains(const std::vector<std::string>& files) {
   Chains out;
   for (const auto& file : files) {
     const CsvDraws csv = read_cmdstan_csv(file);
@@ -219,18 +251,15 @@ Chains read_chains(const std::vector<std::string>& files) {
       if (parse_int(csv.config_value("max_depth", "10"), depth))
         out.max_depth = (int)depth;
     } else if (csv.names != out.names) {
-      throw std::runtime_error(file + " has different columns from " +
-                               files[0]);
+      throw_runtime(file + " has different columns from " + files[0]);
     } else if (csv.n_draws() != out.n_draws) {
-      throw std::runtime_error(file + " has " + std::to_string(csv.n_draws()) +
-                               " draws, but " + files[0] + " has " +
-                               std::to_string(out.n_draws));
+      throw_diff_draws(file, csv.n_draws(), files[0], out.n_draws);
     }
     out.draws.insert(out.draws.end(), csv.row(csv.n_warmup),
                      csv.row(csv.n_rows()));
     ++out.n_chains;
   }
-  if (out.n_draws < 1) throw std::runtime_error(files[0] + " has no draws");
+  if (out.n_draws < 1) throw_runtime(files[0] + " has no draws");
   return out;
 }
 
@@ -275,7 +304,7 @@ Chains parameters_only(const Chains& c) {
 
 }  // namespace
 
-int run_summary(const Invocation& inv) {
+[[gnu::cold]] int run_summary(const Invocation& inv) {
   for (const auto& file : inv.csv_files)
     if (!inv.summary_csv.empty() && same_file(inv.summary_csv, file))
       throw UsageError("--csv-file " + inv.summary_csv +
@@ -317,7 +346,7 @@ int run_summary(const Invocation& inv) {
   return 0;
 }
 
-int run_diagnose(const Invocation& inv) {
+[[gnu::cold]] int run_diagnose(const Invocation& inv) {
   const Chains all = read_chains(inv.csv_files);
   const std::vector<double> stats = sampler_columns(all);
   const Chains c = parameters_only(all);

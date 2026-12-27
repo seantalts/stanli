@@ -395,10 +395,68 @@ VECLIFT_MATH_INLINE typename Ops::F log1p_exp_lane(Ops& o,
 // Special functions: erfc and lgamma (FDLIBM rational / Stirling)
 // ---------------------------------------------------------------------------
 
+// Estrin evaluation of c[0] + c[1]*x + ... + c[count-1]*x^(count-1) for
+// count in {6, 7, 8}; cuts serial FMA latency roughly in half vs Horner.
+template <typename Ops, typename Fn>
+VECLIFT_MATH_INLINE typename Ops::F estrin_madd6(Ops& o, typename Ops::F x,
+                                                 Fn&& coeff) noexcept {
+  const auto x2 = o.mul(x, x);
+  const auto p01 = o.madd(x, coeff(1), coeff(0));
+  const auto p23 = o.madd(x, coeff(3), coeff(2));
+  const auto p45 = o.madd(x, coeff(5), coeff(4));
+  return o.madd(x2, o.madd(x2, p45, p23), p01);
+}
+
+template <typename Ops, typename Fn>
+VECLIFT_MATH_INLINE typename Ops::F estrin_madd7(Ops& o, typename Ops::F x,
+                                                 Fn&& coeff) noexcept {
+  const auto x2 = o.mul(x, x);
+  const auto x4 = o.mul(x2, x2);
+  const auto p01 = o.madd(x, coeff(1), coeff(0));
+  const auto p23 = o.madd(x, coeff(3), coeff(2));
+  const auto p45 = o.madd(x, coeff(5), coeff(4));
+  return o.madd(x4, o.madd(x2, coeff(6), p45), o.madd(x2, p23, p01));
+}
+
+template <typename Ops, typename Fn>
+VECLIFT_MATH_INLINE typename Ops::F estrin_madd8(Ops& o, typename Ops::F x,
+                                                 Fn&& coeff) noexcept {
+  const auto x2 = o.mul(x, x);
+  const auto x4 = o.mul(x2, x2);
+  const auto p01 = o.madd(x, coeff(1), coeff(0));
+  const auto p23 = o.madd(x, coeff(3), coeff(2));
+  const auto p45 = o.madd(x, coeff(5), coeff(4));
+  const auto p67 = o.madd(x, coeff(7), coeff(6));
+  return o.madd(x4, o.madd(x2, p67, p45), o.madd(x2, p23, p01));
+}
+
 template <typename Ops>
 VECLIFT_MATH_INLINE typename Ops::F erfc_near(Ops& o,
                                               typename Ops::F x) noexcept {
   const auto a = o.abs(x);
+  if constexpr (Ops::kScalarShortCircuit) {
+    if (a < mt::kErfcR0Thresh) {
+      const auto v = o.mul(x, x);
+      const auto p = math_formulas::estrin_madd7(
+          o, v, [&](int k) { return mt::kErfcNearN0[k]; });
+      const auto q =
+          o.madd(v,
+                 math_formulas::estrin_madd6(
+                     o, v, [&](int k) { return mt::kErfcNearD0[k]; }),
+                 1.0);
+      const auto xy = o.mul(x, o.div(p, q));
+      return x < 0.25 ? 1.0 - (x + xy) : 0.5 - ((x - 0.5) + xy);
+    }
+    const auto v = a - 1.0;
+    const auto p = math_formulas::estrin_madd7(
+        o, v, [&](int k) { return mt::kErfcNearN1[k]; });
+    const auto q = o.madd(v,
+                          math_formulas::estrin_madd6(
+                              o, v, [&](int k) { return mt::kErfcNearD1[k]; }),
+                          1.0);
+    const auto y = o.div(p, q);
+    return x > 0.0 ? (1.0 - mt::kErfcErx) - y : 1.0 + (mt::kErfcErx + y);
+  }
   const auto r0 = o.cmp_lt(a, o.f(mt::kErfcR0Thresh));
   const auto v = o.sel(r0, o.mul(x, x), o.sub(a, o.f(1.0)));
   auto sel_n = [&](int k) {
@@ -407,9 +465,8 @@ VECLIFT_MATH_INLINE typename Ops::F erfc_near(Ops& o,
   auto sel_d = [&](int k) {
     return o.sel(r0, o.f(mt::kErfcNearD0[k]), o.f(mt::kErfcNearD1[k]));
   };
-  const auto p = math_formulas::horner_madd(o, v, sel_n, 7);
-  const auto q =
-      o.madd(v, math_formulas::horner_madd(o, v, sel_d, 6), o.f(1.0));
+  const auto p = math_formulas::estrin_madd7(o, v, sel_n);
+  const auto q = o.madd(v, math_formulas::estrin_madd6(o, v, sel_d), o.f(1.0));
   const auto y = o.div(p, q);
   const auto xy = o.mul(x, y);
   const auto e0 = o.sel(o.cmp_lt(x, o.f(0.25)), o.sub(o.f(1.0), o.add(x, xy)),
@@ -426,30 +483,54 @@ VECLIFT_MATH_INLINE typename Ops::F erfc_far(Ops& o,
   const auto a0 = o.abs(x);
   const auto clamp = o.f(mt::kErfcClamp);
   const auto a = o.sel(o.cmp_lt(a0, clamp), a0, clamp);
-  const auto r2 = o.cmp_lt(a, o.f(mt::kErfcR2Thresh));
-  const auto s = o.div(o.f(1.0), o.mul(a, a));
-  auto sel_n = [&](int k) {
-    return o.sel(r2, o.f(mt::kErfcFarN2[k]), o.f(mt::kErfcFarN3[k]));
-  };
-  auto sel_d = [&](int k) {
-    return o.sel(r2, o.f(mt::kErfcFarD2[k]), o.f(mt::kErfcFarD3[k]));
-  };
-  const auto r = math_formulas::horner_madd(o, s, sel_n, 8);
-  const auto q =
-      o.madd(s, math_formulas::horner_madd(o, s, sel_d, 8), o.f(1.0));
+  const auto inv_a = o.div(o.f(1.0), a);
+  const auto s = o.mul(inv_a, inv_a);
+  typename Ops::F r, q;
+  if constexpr (Ops::kScalarShortCircuit) {
+    if (a < mt::kErfcR2Thresh) {
+      r = math_formulas::estrin_madd8(o, s,
+                                      [&](int k) { return mt::kErfcFarN2[k]; });
+      q = o.madd(s,
+                 math_formulas::estrin_madd8(
+                     o, s, [&](int k) { return mt::kErfcFarD2[k]; }),
+                 1.0);
+    } else {
+      r = math_formulas::estrin_madd8(o, s,
+                                      [&](int k) { return mt::kErfcFarN3[k]; });
+      q = o.madd(s,
+                 math_formulas::estrin_madd8(
+                     o, s, [&](int k) { return mt::kErfcFarD3[k]; }),
+                 1.0);
+    }
+  } else {
+    const auto r2 = o.cmp_lt(a, o.f(mt::kErfcR2Thresh));
+    auto sel_n = [&](int k) {
+      return o.sel(r2, o.f(mt::kErfcFarN2[k]), o.f(mt::kErfcFarN3[k]));
+    };
+    auto sel_d = [&](int k) {
+      return o.sel(r2, o.f(mt::kErfcFarD2[k]), o.f(mt::kErfcFarD3[k]));
+    };
+    r = math_formulas::estrin_madd8(o, s, sel_n);
+    q = o.madd(s, math_formulas::estrin_madd8(o, s, sel_d), o.f(1.0));
+  }
   const auto z = o.i_to_f(
       o.band(o.f_to_i(a), o.i(static_cast<int64_t>(0xFFFFFFFF00000000ULL))));
   const auto hi = o.sub(o.neg(o.mul(z, z)), o.f(mt::kErfcHiOff));
   const auto lo = o.add(o.mul(o.sub(z, a), o.add(z, a)), o.div(r, q));
-  const auto e = o.mul(
-      o.div(math_formulas::exp_tab_dd<true>(o, hi, lo, mt::kErfcExpBias), a),
-      o.f(mt::kErfcExpUnscale));
+  const auto e =
+      o.mul(o.mul(math_formulas::exp_tab_dd<true>(o, hi, lo, mt::kErfcExpBias),
+                  inv_a),
+            o.f(mt::kErfcExpUnscale));
   const auto y = o.sel(o.cmp_gt(x, o.f(0.0)), e, o.sub(o.f(2.0), e));
   return o.sel(o.cmp_eq(x, x), y, x);
 }
 
 template <typename Ops>
 VECLIFT_MATH_INLINE typename Ops::F erfc(Ops& o, typename Ops::F x) noexcept {
+  if constexpr (Ops::kScalarShortCircuit) {
+    return o.abs(x) < mt::kErfcNearMax ? math_formulas::erfc_near(o, x)
+                                       : math_formulas::erfc_far(o, x);
+  }
   return o.sel(o.cmp_lt(o.abs(x), o.f(mt::kErfcNearMax)),
                math_formulas::erfc_near(o, x), math_formulas::erfc_far(o, x));
 }
@@ -464,6 +545,39 @@ template <typename Ops>
 VECLIFT_MATH_INLINE typename Ops::M hi_le(Ops& o, typename Ops::F x,
                                           uint32_t hw) noexcept {
   return o.cmp_lt(x, o.f(math_formulas::bits_double(uint64_t{hw + 1} << 32)));
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F lgamma_small_a(Ops& o, typename Ops::F y,
+                                                   typename Ops::F z) noexcept {
+  const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);
+  const auto pa2 =
+      o.mul(z, math_formulas::horner_plain<mt::kLgammaA, 1, 2, 6>(o, z));
+  return o.sub(o.add(o.mul(y, pa1), pa2), o.mul(o.f(0.5), y));
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F lgamma_small_t(Ops& o, typename Ops::F y,
+                                                   typename Ops::F z) noexcept {
+  const auto w = o.mul(z, y);
+  const auto pt1 = math_formulas::horner_plain<mt::kLgammaT, 0, 3, 5>(o, w);
+  const auto pt2 = math_formulas::horner_plain<mt::kLgammaT, 1, 3, 5>(o, w);
+  const auto pt3 = math_formulas::horner_plain<mt::kLgammaT, 2, 3, 5>(o, w);
+  return o.add(
+      o.f(mt::kLgammaTF),
+      o.sub(o.mul(z, pt1),
+            o.sub(o.f(mt::kLgammaTT), o.mul(w, o.add(pt2, o.mul(y, pt3))))));
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F lgamma_small_u(Ops& o,
+                                                   typename Ops::F y) noexcept {
+  const auto pu =
+      o.mul(y, math_formulas::horner_plain<mt::kLgammaU, 0, 1, 6>(o, y));
+  const auto pv =
+      o.add(o.f(1.0),
+            o.mul(y, math_formulas::horner_plain<mt::kLgammaV, 0, 1, 5>(o, y)));
+  return o.add(o.mul(o.f(-0.5), y), o.div(pu, pv));
 }
 
 // lgamma(x) for [min_norm, 2) using plain ops (matches C++ bit-for-bit).
@@ -504,25 +618,15 @@ VECLIFT_MATH_INLINE typename Ops::F lgamma_small(Ops& o,
     const auto x_safe = o.sel(lo, x, o.f(1.0));
     r0 = o.sel(lo, o.neg(math_formulas::log_normal(o, x_safe)), o.f(0.0));
   }
+  if constexpr (Ops::kScalarShortCircuit) {
+    if (i0) return o.add(r0, math_formulas::lgamma_small_a(o, y, o.mul(y, y)));
+    if (i1) return o.add(r0, math_formulas::lgamma_small_t(o, y, o.mul(y, y)));
+    return o.add(r0, math_formulas::lgamma_small_u(o, y));
+  }
   const auto z = o.mul(y, y);
-  const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);
-  const auto pa2 =
-      o.mul(z, math_formulas::horner_plain<mt::kLgammaA, 1, 2, 6>(o, z));
-  const auto ra = o.sub(o.add(o.mul(y, pa1), pa2), o.mul(o.f(0.5), y));
-  const auto w = o.mul(z, y);
-  const auto pt1 = math_formulas::horner_plain<mt::kLgammaT, 0, 3, 5>(o, w);
-  const auto pt2 = math_formulas::horner_plain<mt::kLgammaT, 1, 3, 5>(o, w);
-  const auto pt3 = math_formulas::horner_plain<mt::kLgammaT, 2, 3, 5>(o, w);
-  const auto rt = o.add(
-      o.f(mt::kLgammaTF),
-      o.sub(o.mul(z, pt1),
-            o.sub(o.f(mt::kLgammaTT), o.mul(w, o.add(pt2, o.mul(y, pt3))))));
-  const auto pu =
-      o.mul(y, math_formulas::horner_plain<mt::kLgammaU, 0, 1, 6>(o, y));
-  const auto pv =
-      o.add(o.f(1.0),
-            o.mul(y, math_formulas::horner_plain<mt::kLgammaV, 0, 1, 5>(o, y)));
-  const auto ru = o.add(o.mul(o.f(-0.5), y), o.div(pu, pv));
+  const auto ra = math_formulas::lgamma_small_a(o, y, z);
+  const auto rt = math_formulas::lgamma_small_t(o, y, z);
+  const auto ru = math_formulas::lgamma_small_u(o, y);
   return o.add(r0, o.sel(i0, ra, o.sel(i1, rt, ru)));
 }
 
@@ -654,42 +758,30 @@ VECLIFT_MATH_INLINE Dd<Ops> log_dd_pow(Ops& o, typename Ops::F x) noexcept {
   o.log_tab_lookup(idx, inv_c, log_hi, log_lo);
   const auto f = o.sub(m, ci);
   const auto r_hi = o.mul(f, inv_c);
-  const auto rc = math_formulas::two_prod_ci(o, r_hi, ci);
-  const auto r_lo = o.mul(o.sub(o.sub(f, rc.hi), rc.lo), inv_c);
+  typename Ops::F r_lo;
+  if (o.has_fma()) {
+    // With hardware FMA, f - r_hi * ci is rounded once at residual magnitude.
+    r_lo = o.mul(o.madd(o.neg(r_hi), ci, f), inv_c);
+  } else {
+    const auto rc = math_formulas::two_prod_ci(o, r_hi, ci);
+    r_lo = o.mul(o.sub(o.sub(f, rc.hi), rc.lo), inv_c);
+  }
   const auto r2 = o.mul(r_hi, r_hi);
   const auto h2 = math_formulas::two_prod(o, o.mul(o.f(-0.5), r_hi), r_hi);
-  const auto p_tail = o.mul(
-      o.mul(r2, r_hi),
-      o.add(
-          o.f(mt::kLog1pT3),
-          o.mul(
-              r_hi,
-              o.add(
-                  o.f(mt::kLog1pT4),
-                  o.mul(
-                      r_hi,
-                      o.add(
-                          o.f(mt::kLog1pT5),
-                          o.mul(
-                              r_hi,
-                              o.add(
-                                  o.f(mt::kLog1pT6),
-                                  o.mul(
-                                      r_hi,
-                                      o.add(o.f(mt::kLog1pT7),
-                                            o.mul(r_hi,
-                                                  o.f(mt::kLog1pT8))))))))))));
+  const auto c34 = o.madd(o.f(mt::kLog1pT4), r_hi, o.f(mt::kLog1pT3));
+  const auto c56 = o.madd(o.f(mt::kLog1pT6), r_hi, o.f(mt::kLog1pT5));
+  const auto c78 = o.madd(o.f(mt::kLog1pT8), r_hi, o.f(mt::kLog1pT7));
+  const auto p_tail =
+      o.mul(o.mul(r2, r_hi), o.madd(r2, o.madd(r2, c78, c56), c34));
   const auto dk = o.i64_to_f64(k);
   const auto l0 = math_formulas::two_sum(o, o.mul(dk, o.f(mt::kLn2Hi)), log_hi);
-  const auto l1 = math_formulas::two_sum(o, l0.hi, r_hi);
-  const auto l2 = math_formulas::two_sum(o, l1.hi, h2.hi);
-  const auto lo =
-      o.add(o.add(o.add(o.add(o.add(o.add(o.add(l0.lo, l1.lo), l2.lo), h2.lo),
-                              o.mul(dk, o.f(mt::kLn2Lo))),
-                        log_lo),
-                  r_lo),
-            p_tail);
-  return math_formulas::quick_two_sum(o, l2.hi, lo);
+  // |h2.hi| = 0.5 * r_hi^2 <= (1/512) * |r_hi| <= |r_hi| always holds.
+  const auto rh = math_formulas::quick_two_sum(o, r_hi, h2.hi);
+  const auto l1 = math_formulas::two_sum(o, l0.hi, rh.hi);
+  const auto lo = o.add(
+      o.add(o.add(l0.lo, l1.lo), o.add(rh.lo, h2.lo)),
+      o.add(o.add(o.mul(dk, o.f(mt::kLn2Lo)), log_lo), o.add(r_lo, p_tail)));
+  return math_formulas::quick_two_sum(o, l1.hi, lo);
 }
 
 // pow(x, y) via exp_tab_dd(y * log_dd_pow(x)); sets out_ok for lanes inside

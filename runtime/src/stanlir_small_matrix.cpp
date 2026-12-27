@@ -21,6 +21,7 @@
 // result's adjoint to C unchanged, as Stan Math's does.
 #include <stanli/stanlir_small_matrix.hpp>
 
+#include <stanli/function_ref.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -30,7 +31,6 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -94,19 +94,24 @@ bool static_f64(const Module& m, ValueId v) {
 
 bool small(int64_t d) { return d >= 1 && d <= kSmallMatrixMaxDim; }
 
-bool is_small_matrix_opcode(uint16_t opcode) {
+std::optional<Shape> shape_for_opcode(uint16_t opcode) {
   switch (opcode) {
     case OP_GEMM:
     case OP_MATVEC:
+      return Shape::Product;
     case OP_CHOLESKY:
+      return Shape::Cholesky;
     case OP_MDIVIDE_LEFT_TRI_LOW:
+      return Shape::TriLow;
     case OP_QUAD_FORM:
     case OP_QUAD_FORM_SYM:
+      return Shape::QuadForm;
     case OP_DIAG_MULTIPLY:
+      return Shape::Diag;
     case OP_DOT:
-      return true;
+      return Shape::Dot;
     default:
-      return false;
+      return std::nullopt;
   }
 }
 
@@ -116,9 +121,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       op.n_regions != 0 || (op.flags & (kEffect | kKeepUnread | kCompensated)))
     return std::nullopt;
   const KernelSite& s = m.site(op.site_id());
-  if (!is_small_matrix_opcode(s.opcode) || s.stateful ||
-      s.make_state != nullptr)
-    return std::nullopt;
+  if (s.stateful || s.make_state != nullptr) return std::nullopt;
   const ValueId y = m.out(op, 0);
   if (!static_f64(m, y)) return std::nullopt;
   // Only parameter-dependent calls: a call on data runs at preparation.
@@ -147,10 +150,12 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
     }
     return true;
   };
+  const std::optional<Shape> sh = shape_for_opcode(s.opcode);
+  if (!sh) return std::nullopt;
   Call c;
-  switch (s.opcode) {
-    case OP_GEMM:
-    case OP_MATVEC: {
+  c.shape = *sh;
+  switch (*sh) {
+    case Shape::Product: {
       const bool gemm = s.opcode == OP_GEMM;
       if (op.n_in != 2 || id.size() != (gemm ? 3u : 2u) || s.variant != 0)
         return std::nullopt;
@@ -163,7 +168,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.inner * c.cols;
       return c;
     }
-    case OP_CHOLESKY: {
+    case Shape::Cholesky: {
       if (op.n_in != 1 || id.size() != 1) return std::nullopt;
       c.shape = Shape::Cholesky;
       c.rows = id[0];
@@ -172,7 +177,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.rows * (c.rows + 3) / 3;
       return c;
     }
-    case OP_MDIVIDE_LEFT_TRI_LOW: {
+    case Shape::TriLow: {
       // Bit 0: a var result, which Stan Math's reverse-mode overload
       // solves as a dynamic matrix, so a vector takes the matrix kernel.
       if (op.n_in != 2 || id.size() != 2 || !(s.variant & 1u))
@@ -186,8 +191,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * (c.rows + 1) / 2 * c.cols + c.rows;
       return c;
     }
-    case OP_QUAD_FORM:
-    case OP_QUAD_FORM_SYM: {
+    case Shape::QuadForm: {
       if (op.n_in != 2 || id.size() != 2) return std::nullopt;
       c.shape = Shape::QuadForm;
       c.symmetric = s.opcode == OP_QUAD_FORM_SYM;
@@ -202,7 +206,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.rows * c.cols + c.rows * c.cols * c.cols;
       return c;
     }
-    case OP_DIAG_MULTIPLY: {
+    case Shape::Diag: {
       // Variant 2: the diag_pre_multiply(v, M) of quad_form_diag; 3: its
       // diag_post_multiply(M, v). A model's own diag_pre_multiply or
       // diag_post_multiply (0 or 1) keeps its kernel: Stan Math sums each
@@ -222,7 +226,7 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       c.flops = c.rows * c.cols;
       return c;
     }
-    case OP_DOT: {
+    case Shape::Dot: {
       if (!id.empty() || (s.variant != 0 && s.variant != 1) || len(m, y) != 1)
         return std::nullopt;
       if (op.n_in == 2) {
@@ -354,7 +358,7 @@ class Inliner {
       log_.pop_back();
       if (k < 0) {
         known_.erase(v);
-        assembled_.erase(v);
+        if (v < assembled_.size()) assembled_[v] = 0;
       } else
         known_[v][(size_t)k] = ValueId{};
     }
@@ -364,7 +368,7 @@ class Inliner {
   // reads the element's scalar.
   void forward_extract(const Op& op) {
     const ValueId x = m_.in(op, 0);
-    if (!assembled_.count(x.v)) return;
+    if (x.v >= assembled_.size() || !assembled_[x.v]) return;
     const auto it = known_.find(x.v);
     const int64_t k = const_element(m_, I_, op);
     if (it == known_.end() || k < 0 || !it->second[(size_t)k].valid()) return;
@@ -413,8 +417,8 @@ class Inliner {
   ValueId sub(ValueId a, ValueId b) { return b_.binary(BinaryOp::Sub, a, b); }
 
   // sum_l a(l) * b(l), in l order.
-  template <typename A, typename B>
-  ValueId dot(int64_t n, A&& a, B&& b) {
+  ValueId dot(int64_t n, FunctionRef<ValueId(int64_t)> a,
+              FunctionRef<ValueId(int64_t)> b) {
     ValueId s = mul(a(0), b(0));
     for (int64_t l = 1; l < n; ++l) s = b_.fma(a(l), b(l), s);
     return s;
@@ -422,8 +426,9 @@ class Inliner {
 
   // The rows x cols product of A (rows x inner) and B (inner x cols), each
   // read through its accessor (i, j).
-  template <typename A, typename B>
-  Elems product(int64_t rows, int64_t inner, int64_t cols, A&& a, B&& b) {
+  Elems product(int64_t rows, int64_t inner, int64_t cols,
+                FunctionRef<ValueId(int64_t, int64_t)> a,
+                FunctionRef<ValueId(int64_t, int64_t)> b) {
     Elems out((size_t)(rows * cols));
     for (int64_t j = 0; j < cols; ++j)
       for (int64_t i = 0; i < rows; ++i)
@@ -522,7 +527,8 @@ class Inliner {
       b_.emit(OpKind::Concat, 0, out, {y});
     }
     known_[y.v] = out;
-    assembled_.insert(y.v);
+    if (y.v >= assembled_.size()) assembled_.resize((size_t)y.v + 1, 0);
+    assembled_[y.v] = 1;
     log_.push_back({y.v, -1});
   }
 
@@ -733,7 +739,7 @@ class Inliner {
   // when a region ends: (value, -1) for a whole entry, (value, k) for one
   // element.
   std::unordered_map<uint32_t, Elems> known_;
-  std::unordered_set<uint32_t> assembled_;
+  std::vector<uint8_t> assembled_;
   vector<std::pair<uint32_t, int64_t>> log_;
   Remap remap_;
   int64_t flops_ = 0;
@@ -749,7 +755,7 @@ int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
   pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::CallKernel &&
-        is_small_matrix_opcode(m.site(op.site_id()).opcode))
+        shape_for_opcode(m.site(op.site_id()).opcode).has_value())
       any = true;
   });
   if (!any) return 0;

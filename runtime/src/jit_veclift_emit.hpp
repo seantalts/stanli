@@ -22,6 +22,7 @@
 #include "stanlir_block_prog.hpp"
 
 #include <stanli/debug_switch.hpp>
+#include <stanli/function_ref.hpp>
 #include <stanli/stanlir_block_plan.hpp>
 
 #include <veclift/ir.hpp>
@@ -268,19 +269,24 @@ class Emitter {
   // a value is read, it is an exact int in that range, so an index check
   // that the whole range passes can go. Preparation stores a data index
   // (y[i], g[i]) this way.
-  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> table_reads_;
+  std::vector<std::pair<int64_t, int64_t>> table_reads_;
+  std::vector<uint8_t> has_table_read_;
   void collect_table_reads();
   // The range of scalar v from table_reads_, if v is there.
   const std::pair<int64_t, int64_t>* table_range(ValueId v) const {
-    const auto it = table_reads_.find(v.v);
-    return it == table_reads_.end() ? nullptr : &it->second;
+    return v.v < has_table_read_.size() && has_table_read_[v.v]
+               ? &table_reads_[v.v]
+               : nullptr;
   }
   BlockPlanCache block_plans_;
   // AdjRead(v) -> y elided when every use of y in fn_ is a contiguous run of
   // non-overlapping AdjAccum::{Slice,Whole,Assign} ops reading y directly
   // after the AdjRead, before any write to v's cell.
-  std::unordered_map<uint32_t, ValueId> adj_read_src_;
-  std::unordered_set<uint32_t> skip_adj_read_;
+  std::vector<ValueId> adj_read_src_;
+  std::vector<uint8_t> skip_adj_read_;
+  ValueId adj_read_alias(ValueId v) const {
+    return v.v < adj_read_src_.size() ? adj_read_src_[v.v] : ValueId{};
+  }
   void plan_adj_read_aliases();
   std::string err_;
 
@@ -461,14 +467,21 @@ class Emitter {
   // Slots and frame keys that a region writes (recursively), and the slots
   // that it reads of values defined outside it.
   struct RegionInfo {
-    std::unordered_set<int64_t> writes;
-    std::unordered_set<int64_t> reads_outside;
+    std::vector<int64_t> writes;
+    std::vector<int64_t> reads_outside;
     bool helper = false;  // it has ops that may call a helper
   };
   const RegionInfo& region_info(RegionId r);
-  std::unordered_map<uint32_t, RegionInfo> rinfo_;
-  void scan_region(RegionId r, RegionInfo& ri,
-                   std::unordered_set<uint32_t>& defined);
+  std::vector<RegionInfo> rinfo_;
+  std::vector<uint8_t> has_rinfo_;
+  std::vector<uint8_t> defined_buf_;
+  std::vector<uint32_t> defined_touched_;
+  std::vector<uint8_t> wrote_buf_;
+  std::vector<uint32_t> wrote_touched_;
+  std::vector<uint8_t> read_buf_;
+  std::vector<uint32_t> read_touched_;
+  void scan_region(RegionId r, RegionInfo& ri, std::vector<uint8_t>& defined,
+                   std::vector<uint32_t>& touched);
   // A loop: the keys that become header parameters.
   std::vector<int64_t> loop_keys(const std::vector<RegionId>& body,
                                  const std::vector<int64_t>& must);
@@ -616,8 +629,8 @@ class Emitter {
   // when top < cap (fields top_at and cap_at of the frame), else `slow`
   // calls the helper; FORCE_SLOW always calls it.
   void push_bit_or_trip(int32_t top_at, int32_t cap_at,
-                        const std::function<void(mj::Value)>& fast,
-                        const std::function<mj::Value()>& slow);
+                        FunctionRef<void(mj::Value)> fast,
+                        FunctionRef<mj::Value()> slow);
   // fold_add of x into element i of cell (and its compensation, if any).
   void fold_cell_x(ValueId cell, mj::Value x, int64_t i = 0);
   // The value that an adjoint op last stored to a cell (byte offset off),

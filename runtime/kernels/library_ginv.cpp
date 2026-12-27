@@ -14,6 +14,8 @@
 // that Stan Math's reverse pass writes it.
 #include "library_double.hpp"
 
+#include <stanli/eigen_instances.hpp>
+
 #include <stan/math/prim/fun/generalized_inverse.hpp>
 
 namespace stanli {
@@ -46,18 +48,22 @@ void ginv_bwd(KernelCtx& ctx) {
     if (!(cod.rank() < m)) {
       inv_G.noalias() = G.inverse();
       Eigen::Map<MatD> tmp(arena->alloc<double>(mm), m, m);
-      tmp.noalias() = inv_G.transpose() * inv_adj;
-      G_adj.noalias() -= tmp * inv_G.transpose();
+      eigen_dgemm_into(tmp.data(), m, m, n, inv_G.data(), n, true,
+                       inv_adj.data(), n, false, 1.0, 0.0);
+      eigen_dgemm_into(G_adj.data(), m, n, m, tmp.data(), m, false,
+                       inv_G.data(), n, true, -1.0, 1.0);
       return;
     }
     inv_G.noalias() = cod.pseudoInverse();
   } else if (m < n) {
     Eigen::Map<MatD> ggt(arena->alloc<double>(mm), m, m);
-    ggt.noalias() = G * G.transpose();
+    eigen_dgemm_into(ggt.data(), m, m, n, G.data(), m, false, G.data(), m, true,
+                     1.0, 0.0);
     inv_G.noalias() = ggt.ldlt().solve(G).transpose();
   } else {
     Eigen::Map<MatD> gtg(arena->alloc<double>(nn), n, n);
-    gtg.noalias() = G.transpose() * G;
+    eigen_dgemm_into(gtg.data(), n, n, m, G.data(), m, true, G.data(), m, false,
+                     1.0, 0.0);
     inv_G.noalias() = gtg.ldlt().solve(G.transpose());
   }
   // Materialize each product left-to-right (preserving the original grouping
@@ -65,31 +71,42 @@ void ginv_bwd(KernelCtx& ctx) {
   // into a single delta before adding to G_adj (avoiding premature
   // cancellation against a pre-existing adjoint).
   Eigen::Map<MatD> t1a(arena->alloc<double>(mm), m, m);
-  t1a.noalias() = inv_G.transpose() * inv_adj;
+  eigen_dgemm_into(t1a.data(), m, m, n, inv_G.data(), n, true, inv_adj.data(),
+                   n, false, 1.0, 0.0);
   Eigen::Map<MatD> term1(arena->alloc<double>(mn), m, n);
-  term1.noalias() = -(t1a * inv_G.transpose());
+  eigen_dgemm_into(term1.data(), m, n, m, t1a.data(), m, false, inv_G.data(), n,
+                   true, -1.0, 0.0);
   Eigen::Map<MatD> mg(arena->alloc<double>(mm), m, m);
-  mg.noalias() = -(G * inv_G);
+  eigen_dgemm_into(mg.data(), m, m, n, G.data(), m, false, inv_G.data(), n,
+                   false, -1.0, 0.0);
   mg.diagonal().array() += 1.0;
   Eigen::Map<MatD> t2a(arena->alloc<double>(mn), m, n);
-  t2a.noalias() = mg * inv_adj.transpose();
+  eigen_dgemm_into(t2a.data(), m, n, m, mg.data(), m, false, inv_adj.data(), n,
+                   true, 1.0, 0.0);
   Eigen::Map<MatD> t2b(arena->alloc<double>(mm), m, m);
-  t2b.noalias() = t2a * inv_G;
+  eigen_dgemm_into(t2b.data(), m, m, n, t2a.data(), m, false, inv_G.data(), n,
+                   false, 1.0, 0.0);
   Eigen::Map<MatD> term2(arena->alloc<double>(mn), m, n);
-  term2.noalias() = t2b * inv_G.transpose();
+  eigen_dgemm_into(term2.data(), m, n, m, t2b.data(), m, false, inv_G.data(), n,
+                   true, 1.0, 0.0);
   Eigen::Map<MatD> gm(arena->alloc<double>(nn), n, n);
-  gm.noalias() = -(inv_G * G);
+  eigen_dgemm_into(gm.data(), n, n, m, inv_G.data(), n, false, G.data(), m,
+                   false, -1.0, 0.0);
   gm.diagonal().array() += 1.0;
   Eigen::Map<MatD> t3a(arena->alloc<double>(mm), m, m);
-  t3a.noalias() = inv_G.transpose() * inv_G;
+  eigen_dgemm_into(t3a.data(), m, m, n, inv_G.data(), n, true, inv_G.data(), n,
+                   false, 1.0, 0.0);
   Eigen::Map<MatD> t3b(arena->alloc<double>(mn), m, n);
-  t3b.noalias() = t3a * inv_adj.transpose();
+  eigen_dgemm_into(t3b.data(), m, n, m, t3a.data(), m, false, inv_adj.data(), n,
+                   true, 1.0, 0.0);
   Eigen::Map<MatD> term3(arena->alloc<double>(mn), m, n);
-  term3.noalias() = t3b * gm;
-  Eigen::Map<MatD> delta(arena->alloc<double>(mn), m, n);
-  delta.noalias() = term1 + term2;
-  delta += term3;
-  G_adj += delta;
+  eigen_dgemm_into(term3.data(), m, n, n, t3b.data(), m, false, gm.data(), n,
+                   false, 1.0, 0.0);
+  double* ga = G_adj.data();
+  const double* t1 = term1.data();
+  const double* t2 = term2.data();
+  const double* t3 = term3.data();
+  for (size_t i = 0; i < mn; ++i) ga[i] += (t1[i] + t2[i]) + t3[i];
 }
 
 }  // namespace

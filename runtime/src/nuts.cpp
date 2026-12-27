@@ -143,13 +143,103 @@ struct has_metric_windows : std::true_type {};
 template <class Base>
 struct has_metric_windows<adapt_stepsize_only_nuts<Base>> : std::false_type {};
 
+struct NutsSamplerOps {
+  bool has_metric_windows;
+  bool has_inv_metric;
+  void (*seed)(void*, const Eigen::VectorXd&);
+  void (*set_inv_metric)(void*, const double*, Eigen::Index);
+  void (*set_stepsize_params)(void*, double, double, double, double, double,
+                              double, int);
+  void (*set_window_params)(void*, int, int, int, int,
+                            stan::callbacks::logger&);
+  void (*engage_adaptation)(void*);
+  void (*init_stepsize)(void*, stan::callbacks::logger&);
+  stan::mcmc::sample (*transition)(void*, stan::mcmc::sample&,
+                                   stan::callbacks::logger&);
+  void (*get_sampler_params)(void*, std::vector<double>&);
+  void (*disengage_adaptation)(void*);
+  double (*get_nominal_stepsize)(void*);
+  void (*copy_inv_metric)(void*, std::vector<double>&);
+};
+
 template <Metric M, class Sampler>
-std::vector<std::vector<double>> run_nuts_with(Executor& ex,
-                                               const NutsConfig& cfg,
-                                               SamplerStats* stats,
-                                               const DrawObserver& observe,
-                                               const ProgressObserver& progress,
-                                               SamplingReport* report);
+const NutsSamplerOps& nuts_sampler_ops() {
+  static const NutsSamplerOps kOps{
+      /*has_metric_windows=*/(M != Metric::Unit &&
+                              has_metric_windows<Sampler>::value),
+      /*has_inv_metric=*/(M != Metric::Unit),
+      [](void* p, const Eigen::VectorXd& q) {
+        static_cast<Sampler*>(p)->seed(q);
+      },
+      [](void* p, const double* m, Eigen::Index n) {
+        if constexpr (M == Metric::Diag) {
+          static_cast<Sampler*>(p)->set_metric(
+              Eigen::VectorXd(Eigen::Map<const Eigen::VectorXd>(m, n)));
+        } else if constexpr (M == Metric::Dense) {
+          static_cast<Sampler*>(p)->set_metric(
+              Eigen::MatrixXd(Eigen::Map<const Eigen::MatrixXd>(m, n, n)));
+        } else {
+          (void)p;
+          (void)m;
+          (void)n;
+        }
+      },
+      [](void* p, double init_step, double jitter, double delta, double gamma,
+         double kappa, double t0, int max_depth) {
+        auto* s = static_cast<Sampler*>(p);
+        s->set_nominal_stepsize(init_step);
+        s->set_stepsize_jitter(jitter);
+        auto& sa = s->get_stepsize_adaptation();
+        sa.set_mu(std::log(10.0 * init_step));
+        sa.set_delta(delta);
+        sa.set_gamma(gamma);
+        sa.set_kappa(kappa);
+        sa.set_t0(t0);
+        s->set_max_depth(max_depth);
+      },
+      [](void* p, int warmup, int init_buf, int term_buf, int window,
+         stan::callbacks::logger& logger) {
+        if constexpr (M != Metric::Unit && has_metric_windows<Sampler>::value) {
+          static_cast<Sampler*>(p)->set_window_params(warmup, init_buf,
+                                                      term_buf, window, logger);
+        } else {
+          (void)p;
+          (void)warmup;
+          (void)init_buf;
+          (void)term_buf;
+          (void)window;
+          (void)logger;
+        }
+      },
+      [](void* p) { static_cast<Sampler*>(p)->engage_adaptation(); },
+      [](void* p, stan::callbacks::logger& logger) {
+        static_cast<Sampler*>(p)->init_stepsize(logger);
+      },
+      [](void* p, stan::mcmc::sample& s, stan::callbacks::logger& logger) {
+        return static_cast<Sampler*>(p)->transition(s, logger);
+      },
+      [](void* p, std::vector<double>& sp) {
+        static_cast<Sampler*>(p)->get_sampler_params(sp);
+      },
+      [](void* p) { static_cast<Sampler*>(p)->disengage_adaptation(); },
+      [](void* p) { return static_cast<Sampler*>(p)->get_nominal_stepsize(); },
+      [](void* p, std::vector<double>& out) {
+        if constexpr (M != Metric::Unit) {
+          const auto& inv = static_cast<Sampler*>(p)->z().inv_e_metric_;
+          out.assign(inv.data(), inv.data() + inv.size());
+        } else {
+          (void)p;
+          (void)out;
+        }
+      },
+  };
+  return kOps;
+}
+
+std::vector<std::vector<double>> run_nuts_impl(
+    Executor& ex, const NutsConfig& cfg, WaRng& chain_rng, void* sampler,
+    const NutsSamplerOps& ops, SamplerStats* stats, const DrawObserver& observe,
+    const ProgressObserver& progress, SamplingReport* report);
 
 }  // namespace
 
@@ -236,56 +326,63 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   // teams of all the chains in this process share the cores (row_threads).
   const ActiveChainScope running;
   using rng_t = stan::rng_t;
+  PureExecutorModel model(ex);
+  WaRng chain_rng(cfg.seed, cfg.chain_id);
+  rng_t& rng = chain_rng.gen();
   switch (cfg.metric) {
-    case Metric::Unit:
-      return run_nuts_with<
-          Metric::Unit, pure_mcmc::adapt_unit_e_nuts<PureExecutorModel, rng_t>>(
-          ex, cfg, stats, observe, progress, report);
+    case Metric::Unit: {
+      pure_mcmc::adapt_unit_e_nuts<PureExecutorModel, rng_t> sampler(model,
+                                                                     rng);
+      return run_nuts_impl(ex, cfg, chain_rng, &sampler,
+                           nuts_sampler_ops<Metric::Unit, decltype(sampler)>(),
+                           stats, observe, progress, report);
+    }
     case Metric::Dense:
-      if (cfg.adapt && !cfg.adapt_metric)
-        return run_nuts_with<Metric::Dense,
-                             adapt_stepsize_only_nuts<pure_mcmc::dense_e_nuts<
-                                 PureExecutorModel, rng_t>>>(
-            ex, cfg, stats, observe, progress, report);
-      return run_nuts_with<Metric::Dense, pure_mcmc::adapt_dense_e_nuts<
-                                              PureExecutorModel, rng_t>>(
-          ex, cfg, stats, observe, progress, report);
+      if (cfg.adapt && !cfg.adapt_metric) {
+        adapt_stepsize_only_nuts<
+            pure_mcmc::dense_e_nuts<PureExecutorModel, rng_t>>
+            sampler(model, rng);
+        return run_nuts_impl(
+            ex, cfg, chain_rng, &sampler,
+            nuts_sampler_ops<Metric::Dense, decltype(sampler)>(), stats,
+            observe, progress, report);
+      } else {
+        pure_mcmc::adapt_dense_e_nuts<PureExecutorModel, rng_t> sampler(model,
+                                                                        rng);
+        return run_nuts_impl(
+            ex, cfg, chain_rng, &sampler,
+            nuts_sampler_ops<Metric::Dense, decltype(sampler)>(), stats,
+            observe, progress, report);
+      }
     case Metric::Diag:
       break;
   }
-  if (cfg.adapt && !cfg.adapt_metric)
-    return run_nuts_with<Metric::Diag,
-                         adapt_stepsize_only_nuts<
-                             pure_mcmc::diag_e_nuts<PureExecutorModel, rng_t>>>(
-        ex, cfg, stats, observe, progress, report);
-  return run_nuts_with<Metric::Diag,
-                       pure_mcmc::adapt_diag_e_nuts<PureExecutorModel, rng_t>>(
-      ex, cfg, stats, observe, progress, report);
+  if (cfg.adapt && !cfg.adapt_metric) {
+    adapt_stepsize_only_nuts<pure_mcmc::diag_e_nuts<PureExecutorModel, rng_t>>
+        sampler(model, rng);
+    return run_nuts_impl(ex, cfg, chain_rng, &sampler,
+                         nuts_sampler_ops<Metric::Diag, decltype(sampler)>(),
+                         stats, observe, progress, report);
+  }
+  pure_mcmc::adapt_diag_e_nuts<PureExecutorModel, rng_t> sampler(model, rng);
+  return run_nuts_impl(ex, cfg, chain_rng, &sampler,
+                       nuts_sampler_ops<Metric::Diag, decltype(sampler)>(),
+                       stats, observe, progress, report);
 }
 
 namespace {
 
-template <Metric M, class Sampler>
-std::vector<std::vector<double>> run_nuts_with(Executor& ex,
-                                               const NutsConfig& cfg,
-                                               SamplerStats* stats,
-                                               const DrawObserver& observe,
-                                               const ProgressObserver& progress,
-                                               SamplingReport* report) {
+std::vector<std::vector<double>> run_nuts_impl(
+    Executor& ex, const NutsConfig& cfg, WaRng& chain_rng, void* sampler,
+    const NutsSamplerOps& ops, SamplerStats* stats, const DrawObserver& observe,
+    const ProgressObserver& progress, SamplingReport* report) {
   using Clock = std::chrono::steady_clock;
   // CmdStan's generator, seeded CmdStan's way: same engine (mixmax in this
   // Stan version, ecuyer1988 in older ones -- create_rng is what tracks
   // that), same (0, 1, seed, chain) construction, chain 1 as the default
-  // `id`. Before this the seeds named unrelated streams, so "seed 1" meant
-  // a different starting point in each engine and any comparison of a
-  // sampling run was comparing two different draws as much as two
-  // samplers. With the stream matched and the same draw order below, the
+  // `id`. With the stream matched and the same draw order below, the
   // initial point is the same one CmdStan starts from.
-  using rng_t = stan::rng_t;
-  PureExecutorModel model(ex);
-  WaRng chain_rng(cfg.seed, cfg.chain_id);
-  rng_t& rng = chain_rng.gen();
-  Sampler sampler(model, rng);
+  stan::rng_t& rng = chain_rng.gen();
   ChainLogger logger(cfg.log_messages, cfg.chain_id);
 
   const int64_t n = ex.n_params();
@@ -293,11 +390,7 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
 
   // CmdStan draws uniform(-2, 2) on the unconstrained scale and REJECTS the
   // draw unless both the log density and its whole gradient are finite,
-  // retrying up to 100 times (stan::services::util::initialize). We took the
-  // first draw unconditionally, so a model whose typical set only covers
-  // part of that hypercube -- accel_gp's GP hyperparameters overflow exp()
-  // over much of it -- failed outright on seeds whose first draw landed
-  // badly, with the failure surfacing later as a stepsize-search error.
+  // retrying up to 100 times (stan::services::util::initialize).
   if (cfg.resume) {
     if (cfg.warmup != 0 || cfg.adapt)
       throw std::invalid_argument(
@@ -313,38 +406,25 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
   } else {
     initialize_point(ex, rng, cfg.init_radius, cfg.init, q.data());
   }
-  sampler.seed(q);
+  ops.seed(sampler, q);
 
-  if constexpr (M == Metric::Diag) {
-    if (cfg.inv_metric)
-      sampler.set_metric(Eigen::VectorXd(
-          Eigen::Map<const Eigen::VectorXd>(cfg.inv_metric, n)));
-  } else if constexpr (M == Metric::Dense) {
-    if (cfg.inv_metric)
-      sampler.set_metric(Eigen::MatrixXd(
-          Eigen::Map<const Eigen::MatrixXd>(cfg.inv_metric, n, n)));
-  }
+  if (ops.has_inv_metric && cfg.inv_metric)
+    ops.set_inv_metric(sampler, cfg.inv_metric, n);
 
   // Match CmdStan's service defaults, not base_hmc's 0.1 step size.
   // Initial dual averaging is centered on the requested step size BEFORE
   // init_stepsize searches; recentering on the result changes adaptation.
   const double initial_stepsize =
       cfg.resume ? cfg.resume->step_size : cfg.step_size;
-  sampler.set_nominal_stepsize(initial_stepsize);
-  sampler.set_stepsize_jitter(cfg.stepsize_jitter);
-  auto& stepsize_adaptation = sampler.get_stepsize_adaptation();
-  stepsize_adaptation.set_mu(std::log(10.0 * initial_stepsize));
-  stepsize_adaptation.set_delta(cfg.delta);
-  stepsize_adaptation.set_gamma(cfg.gamma);
-  stepsize_adaptation.set_kappa(cfg.kappa);
-  stepsize_adaptation.set_t0(cfg.t0);
-  sampler.set_max_depth(cfg.max_depth);
+  ops.set_stepsize_params(sampler, initial_stepsize, cfg.stepsize_jitter,
+                          cfg.delta, cfg.gamma, cfg.kappa, cfg.t0,
+                          cfg.max_depth);
   if (cfg.adapt) {
-    if constexpr (M != Metric::Unit && has_metric_windows<Sampler>::value)
-      sampler.set_window_params(cfg.warmup, cfg.init_buffer, cfg.term_buffer,
-                                cfg.window, logger);
-    sampler.engage_adaptation();
-    sampler.init_stepsize(logger);
+    if (ops.has_metric_windows)
+      ops.set_window_params(sampler, cfg.warmup, cfg.init_buffer,
+                            cfg.term_buffer, cfg.window, logger);
+    ops.engage_adaptation(sampler);
+    ops.init_stepsize(sampler, logger);
     logger.flush();
   }
 
@@ -370,7 +450,7 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
   // observing happens either way, because a progress consumer wants every
   // transition and a thinned run still passes through the ones it drops.
   const auto step = [&](int64_t i, bool warmup, bool keep) {
-    s = sampler.transition(s, logger);
+    s = ops.transition(sampler, s, logger);
     logger.flush();
     s.cont_params(qd);
     // The problem counts cover every post-warmup transition even when
@@ -379,7 +459,7 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
     const bool inspect = (keep && (stats || cfg.on_stored)) || !warmup;
     if (inspect) {
       sp.clear();
-      sampler.get_sampler_params(sp);
+      ops.get_sampler_params(sampler, sp);
     }
     if (keep) {
       if (cfg.retain_draws) draws.emplace_back(qd.data(), qd.data() + n);
@@ -434,13 +514,10 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
   if (report)
     report->warmup_seconds =
         std::chrono::duration<double>(warmup_finished - warmup_started).count();
-  if (cfg.adapt) sampler.disengage_adaptation();
+  if (cfg.adapt) ops.disengage_adaptation(sampler);
   if (report) {
-    report->step_size = sampler.get_nominal_stepsize();
-    if constexpr (M != Metric::Unit) {
-      const auto& inv = sampler.z().inv_e_metric_;
-      report->inv_metric.assign(inv.data(), inv.data() + inv.size());
-    }
+    report->step_size = ops.get_nominal_stepsize(sampler);
+    if (ops.has_inv_metric) ops.copy_inv_metric(sampler, report->inv_metric);
   }
   const auto sampling_started = Clock::now();
   for (int i = 0; i < cfg.samples && !interrupted; ++i) {
@@ -457,7 +534,7 @@ std::vector<std::vector<double>> run_nuts_with(Executor& ex,
     s.cont_params(qd);
     report->end.q.assign(qd.data(), qd.data() + n);
     report->end.rng = save_rng_state(chain_rng);
-    report->end.step_size = sampler.get_nominal_stepsize();
+    report->end.step_size = ops.get_nominal_stepsize(sampler);
   }
   return draws;
 }

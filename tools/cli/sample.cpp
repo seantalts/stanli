@@ -6,12 +6,11 @@
 // rows and the sampling rows, and those are known only when the chain
 // finishes. So the sampling rows go to a temporary spool, and are copied
 // after the adaptation block once the chain is done.
+#include "../../runtime/src/data_document.hpp"
 #include "../chain_csv.hpp"
-#include "../json_value.hpp"
 #include "cmdstan_csv.hpp"
 #include "run.hpp"
 
-#include <fmt/format.h>
 #include <stanli/capi.h>
 #include <stanli/diagnose.hpp>
 
@@ -102,16 +101,31 @@ ParsedNutsOpts nuts_opts(const Arguments& a) {
 }
 
 // metric_file: CmdStan's {"inv_metric": [...]}, a vector for diag_e and a
-// matrix for dense_e.
+// matrix for dense_e. Uses parse_data_document so metadata fields such as
+// "metric_type" are ignored without pulling in a second RapidJSON parser.
 std::vector<double> read_metric_file(const std::string& path, int metric) {
-  const auto doc = stanli::json::Value::parse(read_text_file(path));
-  const auto& m = doc.at("inv_metric");
+  const stanli_rapidjson::Document doc =
+      stanli::parse_data_document(read_text_file(path));
+  if (!doc.IsObject())
+    throw std::runtime_error(path + ": metric file must be a JSON object");
+  const auto it = doc.FindMember("inv_metric");
+  if (it == doc.MemberEnd() || !it->value.IsArray())
+    throw std::runtime_error(path + ": missing inv_metric array");
   std::vector<double> out;
-  for (const auto& entry : m) {
+  for (const auto& entry : it->value.GetArray()) {
     if (metric == STANLI_METRIC_DENSE) {
-      for (const auto& v : entry) out.push_back(v.get<double>());
+      if (!entry.IsArray())
+        throw std::runtime_error(path + ": inv_metric rows must be arrays");
+      for (const auto& v : entry.GetArray()) {
+        if (!v.IsNumber())
+          throw std::runtime_error(path +
+                                   ": inv_metric entries must be numbers");
+        out.push_back(v.GetDouble());
+      }
     } else {
-      out.push_back(entry.get<double>());
+      if (!entry.IsNumber())
+        throw std::runtime_error(path + ": inv_metric entries must be numbers");
+      out.push_back(entry.GetDouble());
     }
   }
   return out;
@@ -487,11 +501,16 @@ int run_nuts(const Invocation& inv) {
                    "%s: timings prep_s=%.9g sample_s=%.9g output_s=%.9g\n",
                    program, prep_s, sample_s, output_s);
     } else {
+      const auto fmt17 = [](double v) {
+        char buf[64];
+        const int n = tooling::format_c_locale_g(buf, sizeof buf, 17, v);
+        if (n < 0 || static_cast<size_t>(n) >= sizeof buf)
+          throw std::runtime_error("timings JSON formatting failed");
+        return std::string(buf, static_cast<size_t>(n));
+      };
       OutputFile f(inv.timings_json);
-      f.write(
-          fmt::format("{{\"prep_s\": {:.17g}, \"sample_s\": {:.17g}, "
-                      "\"output_s\": {:.17g}}}\n",
-                      prep_s, sample_s, output_s));
+      f.write("{\"prep_s\": " + fmt17(prep_s) + ", \"sample_s\": " +
+              fmt17(sample_s) + ", \"output_s\": " + fmt17(output_s) + "}\n");
       f.close();
     }
   }

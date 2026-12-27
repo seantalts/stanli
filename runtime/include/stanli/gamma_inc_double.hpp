@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -29,10 +30,15 @@ using block_math::two_sum;
 
 // High/low log(y) (~90+ bits) for finite normal y > 0 via bit-exact reduction
 // y = m * 2^k with m in [sqrt(2)/2, sqrt(2)) and atanh series in s=(m-1)/(m+1).
-STANLI_BLOCK_ALWAYS_INLINE Dd dd_log_normal(double y) noexcept {
+inline Dd dd_log_normal(double y) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
+  if (y >= veclift::math_tables::kMinNorm &&
+      y <= veclift::math_tables::kMaxNorm &&
+      std::fabs(y - 1.0) >= veclift::math_tables::kPowOneDelta) {
+    return block_math::log_dd_pow_lane(y);
+  }
   constexpr double kLn2Hi = 0x1.62e42fefa39efp-1;
   constexpr double kLn2Lo = 0x1.abc9e3b39803fp-56;
   const uint64_t ix = block_math::double_bits(y);
@@ -42,10 +48,11 @@ STANLI_BLOCK_ALWAYS_INLINE Dd dd_log_normal(double y) noexcept {
       block_math::bits_double(ix - (static_cast<uint64_t>(k) << 52));
   const double num = m - 1.0;  // exact by Sterbenz
   const Dd den = two_sum(m, 1.0);
-  const double s1 = num / den.hi;
+  const double inv_den = 1.0 / den.hi;
+  const double s1 = num * inv_den;
   const Dd sp = dd_mul({s1, 0.0}, den);
   const Dd srem = dd_add({num, 0.0}, {-sp.hi, -sp.lo});
-  const Dd s = quick_two_sum(s1, (srem.hi + srem.lo) / den.hi);
+  const Dd s = quick_two_sum(s1, (srem.hi + srem.lo) * inv_den);
   const Dd t = dd_mul(s, s);
   const double th = t.hi;
   // Series 1 + t/3 + t^2/5 + ... (|s| <= 0.172, t <= 0.0296).
@@ -72,19 +79,18 @@ STANLI_BLOCK_ALWAYS_INLINE Dd dd_log_normal(double y) noexcept {
 // High/low log(1 + u) - u for |u| <= 0.25 without cancellation near u = 0:
 // with s = u / (2 + u), log(1+u) - u = -u^2 / (2+u) + 2 s^3 sum_{k>=1}
 // s^{2k-2} / (2k+1).
-STANLI_BLOCK_ALWAYS_INLINE Dd log1pm_small_dd(Dd u) noexcept {
+inline Dd log1pm_small_dd(Dd u) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
   const Dd two_p_u = dd_add({2.0, 0.0}, u);
-  // s = u / (2 + u) in double-double (2 Newton refinement steps not needed
-  // beyond 1).
-  const double s1 = u.hi / two_p_u.hi;
+  // s = u / (2 + u) in double-double using a single reciprocal.
+  const double inv_2pu = 1.0 / two_p_u.hi;
+  const double s1 = u.hi * inv_2pu;
   const Dd prod = dd_mul({s1, 0.0}, two_p_u);
   const Dd rem = dd_add(u, {-prod.hi, -prod.lo});
-  const Dd s = quick_two_sum(s1, (rem.hi + rem.lo) / two_p_u.hi);
+  const Dd s = quick_two_sum(s1, (rem.hi + rem.lo) * inv_2pu);
   const Dd u2 = dd_mul(u, u);
-  const double inv_2pu = 1.0 / two_p_u.hi;
   const Dd p_inv = two_prod(u2.hi, inv_2pu);
   const double q_lead = p_inv.hi;
   // Refine -u^2 / (2 + u)
@@ -128,8 +134,8 @@ STANLI_BLOCK_ALWAYS_INLINE double exp_dd_normal(double e_hi,
 // Returns false when the fast path cannot guarantee full precision (e.g.
 // extreme subnormal underflow or |E| out of normal range).
 template <bool NeedLogPrefix = true>
-STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix_impl(
-    double a, double x, double& prefix, double& log_prefix) noexcept {
+inline bool try_gamma_prefix_impl(double a, double x, double& prefix,
+                                  double& log_prefix) noexcept {
   constexpr double kInvSqrtTwoPi = 0.39894228040143267793994605993438;
   constexpr double kHalfLogTwoPi = 0.91893853320467274178032973640562;
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
@@ -208,14 +214,60 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix(double a, double x,
 //   S(a, x) = (1/a) * sum_{n=0}^{inf} x^n / ((a+1)...(a+n))
 // so that P(a, x) = prefix(a, x) * S(a, x).
 // Returns false if max_iter is exceeded or non-finite.
-STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
-    double a, double x, double& sum_out, int max_iter = 500) noexcept {
+inline bool try_lower_gamma_series(double a, double x, double& sum_out,
+                                   int max_iter = 500) noexcept {
   double term = 1.0 / a;
   double sum = term;
   double comp = 0.0;
   constexpr double kEps = 2.2204460492503131e-16;  // 2^-52
+  // Batch four terms per division when overflow-safe to cut serial fdiv
+  // latency on the common regime (e.g. a < 1e30, x < 1e30).
+  if (a < 1e30 && x < 1e30) {
+    const double x2 = x * x;
+    const double x3 = x2 * x;
+    const double x4 = x2 * x2;
+    int n = 1;
+    for (; n + 3 <= max_iter; n += 4) {
+      const double d0 = a + static_cast<double>(n);
+      const double d1 = d0 + 1.0;
+      const double d2 = d0 + 2.0;
+      const double d3 = d0 + 3.0;
+      const double d01 = d0 * d1;
+      const double d23 = d2 * d3;
+      const double inv = 1.0 / (d01 * d23);
+      // t_1 = term*x/d0, t_2 = term*x^2/d01, t_3 = term*x^3/(d01*d2),
+      // t_4 = term*x^4/(d01*d23).
+      const double num = term * (d23 * (x * d1 + x2) + x3 * d3 + x4);
+      const double add = num * inv;
+      term = (term * x4) * inv;
+      if (!std::isfinite(add) || !std::isfinite(term)) return false;
+      const double y = add - comp;
+      const double u = sum + y;
+      comp = (u - sum) - y;
+      sum = u;
+      if (term <= sum * kEps && d3 > x) {
+        sum_out = sum;
+        return std::isfinite(sum);
+      }
+    }
+    if (n <= max_iter) {
+      for (; n <= max_iter; ++n) {
+        const double an = a + static_cast<double>(n);
+        term *= x / an;
+        const double y = term - comp;
+        const double u = sum + y;
+        comp = (u - sum) - y;
+        sum = u;
+        if (term <= sum * kEps && an > x) {
+          sum_out = sum;
+          return std::isfinite(sum);
+        }
+      }
+    }
+    return false;
+  }
   // Pair two terms per division when overflow-safe to halve serial fdiv
-  // latency on the common regime (e.g. a <= 1e60, x <= 1e60).
+  // latency on moderate-large regimes (e.g. a <= 1e60, x <= 1e60).
   if (a < 1e60 && x < 1e60) {
     const double x2 = x * x;
     int n = 1;
@@ -257,8 +309,8 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_lower_gamma_series(
 // so that Q(a, x) = prefix(a, x) * C(a, x).
 // Uses modified Lentz's algorithm. Returns false if max_iter is exceeded or
 // non-finite.
-STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf(
-    double a, double x, double& cf_out, int max_iter = 500) noexcept {
+inline bool try_upper_gamma_cf(double a, double x, double& cf_out,
+                               int max_iter = 500) noexcept {
   constexpr double kTiny = 1e-30;
   constexpr double kEps = 2.2204460492503131e-16;
   const double b0 = x + 1.0 - a;
@@ -289,7 +341,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf(
 // in one pass using forward-mode dual numbers.
 // Returns false if any denominator hits the tiny clamp, max_iter is exceeded,
 // or any result is non-finite.
-STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf_with_grad(
+STANLI_BLOCK_NOINLINE inline bool try_upper_gamma_cf_with_grad(
     double a, double x, double& cf_out, double& dlog_cf_da,
     int max_iter = 500) noexcept {
   constexpr double kTiny = 1e-24;
@@ -341,7 +393,7 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_upper_gamma_cf_with_grad(
 // power series in a SINGLE loop (no exp/log1p per term!).
 // Returns false outside the fast accurate regime so the caller falls back to
 // Stan Math / Boost.
-STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_series_with_grad(
+STANLI_BLOCK_NOINLINE inline bool try_gamma_p_series_with_grad(
     double a, double x, double prefix, double log_x, double& p_out,
     double& dp_da_out, int max_iter = 500) noexcept {
   double t = prefix / a;
@@ -469,9 +521,10 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_q(double a, double x,
 // GammaPRule. Computes log_P via log1p(-Q) when Q <= 0.5 (including small-a
 // where x < a + 1 yet P is near 1) to avoid cancellation. Returns false if
 // the fast path cannot handle (a, x) accurately.
-STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
-    double a, double x, bool need_grad_a, double& p_out, double& dp_da_out,
-    double& prefix_out, double* log_p_out = nullptr) noexcept {
+inline bool try_gamma_p_with_grad_a(double a, double x, bool need_grad_a,
+                                    double& p_out, double& dp_da_out,
+                                    double& prefix_out,
+                                    double* log_p_out = nullptr) noexcept {
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
     return false;
   }
@@ -569,9 +622,9 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p_with_grad_a(
 
 // Combined pure-double (log_Q, d/da log_Q, hazard_factor = f/Q) for
 // gamma_lccdf. Returns false when falling back to Stan Math is safer.
-STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
-    double a, double x, bool need_grad_a, double& log_q_out,
-    double& dlog_q_da_out, double& q_inv_prefix_out) noexcept {
+inline bool try_log_gamma_q_with_grad(double a, double x, bool need_grad_a,
+                                      double& log_q_out, double& dlog_q_da_out,
+                                      double& q_inv_prefix_out) noexcept {
   if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
     return false;
   }
@@ -638,6 +691,31 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_log_gamma_q_with_grad(
   q_inv_prefix_out = prefix / q;
   return std::isfinite(log_q_out) && std::isfinite(dlog_q_da_out) &&
          std::isfinite(q_inv_prefix_out);
+}
+
+// Shared far-tail shortcut for poisson_lcdf (common in truncated Poisson
+// models): when 17 <= n < kLgammaIntTableN - 1, 1e-11 <= lam <= 0.9 * (n + 1)
+// (finite), and lp_pmf = n * log(lam) - lam - log(n!) < -45, P(n+1, lam) <
+// 3e-20, so Q == 1.0 and log(Q) == 0.0 to double precision without invoking the
+// double-double Stirling prefix or power series.
+STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_far_tail(
+    int n, double lam, bool need_grad, double& log_p_out, double& dlam_out,
+    const double* lgamma_tbl = nullptr) noexcept {
+  if (n < 17 || n >= block_math::kLgammaIntTableN - 1 ||
+      !(lam >= 1e-11 && std::isfinite(lam)))
+    return false;
+  const double nd = static_cast<double>(n);
+  if (lam > 0.9 * (nd + 1.0)) return false;
+  const double* tbl = lgamma_tbl ? lgamma_tbl : block_math::lgamma_int_table();
+  const double lp_pmf =
+      nd * std::log(lam) - lam - tbl[static_cast<size_t>(n + 1)];
+  if (lp_pmf >= -45.0) return false;
+  log_p_out = 0.0;
+  if (need_grad) {
+    dlam_out = lp_pmf < -750.0 ? 0.0 : -std::exp(lp_pmf);
+    if (!std::isfinite(dlam_out)) return false;
+  }
+  return true;
 }
 
 // Combined pure-double (log_Q(n+1, lam), d/dlam log_Q(n+1, lam)) for
@@ -709,22 +787,8 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
   const double a = static_cast<double>(n) + 1.0;
   if (a > 250.0 && lam > 0.7 * a && lam < 1.3 * a) return false;
 
-  // Fast scalar tail shortcut for lam << a (common in truncated Poisson
-  // models): when lp_pmf = n * log(lam) - lam - log(n!) < -45 with lam <=
-  // 0.9 * a, P(a, lam) < 3e-20, so Q == 1.0 and log(Q) == 0.0 exactly without
-  // invoking the double-double Stirling prefix or power series.
-  if (lam <= 0.9 * a && n < block_math::kLgammaIntTableN - 1 &&
-      lam >= std::numeric_limits<double>::min()) {
-    const double lp_pmf = static_cast<double>(n) * block_math::log_scalar(lam) -
-                          lam - block_math::lgamma_factorial(n);
-    if (lp_pmf < -45.0) {
-      log_p_out = 0.0;
-      if (need_grad) {
-        dlam_out = lp_pmf < -750.0 ? 0.0 : -block_math::exp_scalar(lp_pmf);
-      }
-      return !need_grad || std::isfinite(dlam_out);
-    }
-  }
+  if (try_poisson_lcdf_far_tail(n, lam, need_grad, log_p_out, dlam_out))
+    return true;
 
   // Fast tiny-prefix check for small lam << a: when a >= 8 and log(prefix) <
   // -45 with lam <= 0.9 * a, P(a, lam) <= prefix / (a * (1 - lam/a)) < 3e-20,
@@ -792,9 +856,9 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
 
 // Combined pure-double (log_P(n+1, lam), d/dlam log_P(n+1, lam)) for
 // poisson_lccdf with integer n >= 0 and finite lam > 0.
-STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lccdf_term(
-    int n, double lam, bool need_grad, double& log_p_out,
-    double& dlam_out) noexcept {
+inline bool try_poisson_lccdf_term(int n, double lam, bool need_grad,
+                                   double& log_p_out,
+                                   double& dlam_out) noexcept {
   if (n < 0 || !(lam > 0.0 && std::isfinite(lam))) return false;
   if (n == 0) {
     // P(1, lam) = 1 - exp(-lam) = -expm1(-lam).

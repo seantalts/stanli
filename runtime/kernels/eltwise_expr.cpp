@@ -3,6 +3,7 @@
 // accumulation shapes (see constrain.cpp for why: packet math vs libm).
 // Shape dispatch is runtime: len==1 broadcasts.
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/builtin_registry.hpp>
 #include <stanli/dense_blas.hpp>
@@ -166,8 +167,7 @@ void sub_bwd_vector(KernelCtx& ctx) {
     if (scal(ctx, 1)) {
       if (ow) ctx.in_adj[1].data[0] = 0.0;
       const double* __restrict dout = ctx.out_adj_vec.data;
-      add_sum(ctx.in_adj[1].data[0], ctx.out.len,
-              [dout](int64_t i) { return -dout[i]; });
+      add_neg_sum(ctx.in_adj[1].data[0], ctx.out.len, dout);
     } else if (ow) {
       dx_a(ctx, 1) = -dout_a(ctx);
     } else {
@@ -613,23 +613,42 @@ void cumsum_bwd(KernelCtx& ctx) {
   }
 }
 
-template <bool Ascending>
-void sort_fwd(KernelCtx& ctx) {
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#elif defined(_MSC_VER)
+__declspec(noinline)
+#endif
+void sort_indices_by_value(int* idx, size_t n, const double* x,
+                           bool ascending) {
+  if (n <= 1) return;
+  std::sort(idx, idx + n, [x, ascending](int i, int j) {
+    return ascending ? x[i] < x[j] : x[i] > x[j];
+  });
+}
+
+void sort_fwd_impl(KernelCtx& ctx, bool ascending) {
   const int64_t n = ctx.in[0].len;
   const double* x = ctx.in[0].data;
   stanli::checks::check_not_nan(
       "sort_asc", "container argument",
       Eigen::Map<const Eigen::Matrix<double, -1, 1>>(x, n));
   double* order = ctx.scratch;
-  for (int64_t k = 0; k < n; ++k) order[k] = static_cast<double>(k);
-  std::sort(order, order + n, [x](double i, double j) {
-    const double a = x[static_cast<int64_t>(i)];
-    const double b = x[static_cast<int64_t>(j)];
-    return Ascending ? a < b : a > b;
-  });
-  for (int64_t k = 0; k < n; ++k)
-    ctx.out.data[k] = x[static_cast<int64_t>(order[k])];
+  int stack[64];
+  std::vector<int> heap;
+  int* idx = stack;
+  if (n > 64) {
+    heap.resize(static_cast<size_t>(n));
+    idx = heap.data();
+  }
+  for (int64_t k = 0; k < n; ++k) idx[k] = static_cast<int>(k);
+  sort_indices_by_value(idx, static_cast<size_t>(n), x, ascending);
+  for (int64_t k = 0; k < n; ++k) {
+    order[k] = static_cast<double>(idx[k]);
+    ctx.out.data[k] = x[idx[k]];
+  }
 }
+void sort_asc_fwd(KernelCtx& ctx) { sort_fwd_impl(ctx, true); }
+void sort_desc_fwd(KernelCtx& ctx) { sort_fwd_impl(ctx, false); }
 void sort_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
   const int64_t n = ctx.out.len;
@@ -664,24 +683,18 @@ std::vector<int> evaluate_ordering(BuiltinOrdering kind,
       for (size_t k = 0; k < values.size(); ++k)
         integers[k] = static_cast<int>(std::llround(values[k]));
       stanli::checks::check_not_nan("sort_asc", "container argument", integers);
-      if (kind == BuiltinOrdering::SortAsc)
-        std::sort(integers.begin(), integers.end());
-      else
-        std::sort(integers.begin(), integers.end(), std::greater<int>());
+      std::sort(integers.begin(), integers.end());
+      if (kind == BuiltinOrdering::SortDesc)
+        std::reverse(integers.begin(), integers.end());
       return integers;
     }
     case BuiltinOrdering::IndicesAsc:
     case BuiltinOrdering::IndicesDesc: {
       std::vector<int> idxs(values.size());
-      for (size_t i = 0; i < values.size(); ++i)
-        idxs[i] = static_cast<int>(i + 1);
-      const bool ascending = kind == BuiltinOrdering::IndicesAsc;
-      std::sort(idxs.begin(), idxs.end(), [&values, ascending](int i, int j) {
-        return ascending ? values[static_cast<size_t>(i - 1)] <
-                               values[static_cast<size_t>(j - 1)]
-                         : values[static_cast<size_t>(i - 1)] >
-                               values[static_cast<size_t>(j - 1)];
-      });
+      for (size_t i = 0; i < values.size(); ++i) idxs[i] = static_cast<int>(i);
+      sort_indices_by_value(idxs.data(), idxs.size(), values.data(),
+                            kind == BuiltinOrdering::IndicesAsc);
+      for (int& idx : idxs) ++idx;
       return idxs;
     }
     case BuiltinOrdering::Rank: {
@@ -882,9 +895,20 @@ void log1mv_bwd(KernelCtx& ctx) {
 
 // logit(x) = log(x/(1-x)); rev scalar: adj / (x*(1-x)) per element.
 void logitv_fwd(KernelCtx& ctx) {
-  for (int64_t i = 0; i < ctx.out.len; ++i) {
-    const double u = ctx.in[0].data[i];
-    ctx.out.data[i] = std::log(u / (1.0 - u));
+  const int64_t n = ctx.out.len;
+  const double* in = ctx.in[0].data;
+  double* out = ctx.out.data;
+  if (n >= 16) {
+    constexpr int64_t kMaxChunk = 1 << 20;
+    for (int64_t off = 0; off < n; off += kMaxChunk) {
+      const int m = static_cast<int>(std::min(kMaxChunk, n - off));
+      stanli::block_math::block_logit(in + off, out + off, m);
+    }
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i) {
+    const double u = in[i];
+    out[i] = std::log(u / (1.0 - u));
   }
 }
 void logitv_bwd(KernelCtx& ctx) {
@@ -1089,9 +1113,9 @@ void register_eltwise_kernels() {
                                    backward_reads_in0_only});
   register_kernel(OP_CUMSUM, Kernel{cumsum_fwd, cumsum_bwd, nullptr, nullptr,
                                     backward_reads_none});
-  register_kernel(OP_SORT_ASC, Kernel{sort_fwd<true>, sort_bwd, sort_scratch,
+  register_kernel(OP_SORT_ASC, Kernel{sort_asc_fwd, sort_bwd, sort_scratch,
                                       nullptr, backward_reads_none});
-  register_kernel(OP_SORT_DESC, Kernel{sort_fwd<false>, sort_bwd, sort_scratch,
+  register_kernel(OP_SORT_DESC, Kernel{sort_desc_fwd, sort_bwd, sort_scratch,
                                        nullptr, backward_reads_none});
   register_kernel(OP_ORDERING, Kernel{ordering_fwd, ordering_bwd, nullptr,
                                       nullptr, backward_reads_none});

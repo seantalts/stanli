@@ -413,7 +413,7 @@ void thresholds_dispatch_blas() {
     const Mat sigma = spd(v);
     const Vec y = seed(v, 1, 0.2), mu = seed(v, 1, 1.7) * 0.1;
     expect_true("multi_normal at threshold calls LAPACK",
-                run_mn(y, mu, sigma, 0x86).calls == 3);
+                run_mn(y, mu, sigma, 0x86).calls == 4);
     expect_true("multi_normal with data covariance makes no BLAS call",
                 run_mn(y, mu, sigma, 0x82).calls == 0);
     // Data-only propto (variant 0x80) must still validate PD before returning
@@ -844,14 +844,14 @@ void default_threads() {
   // Add its dpotrf, and in the blocks with a block above (7), below (7) or
   // both (6), a dgemm and a dsymm, a dgemm, and a dgemm: 28 more. The
   // product makes 3 dgemm, the matrix-vector product 2 dgemv,
-  // multi_normal_cholesky 1 dtrtri and 2 dtrmv, multi_normal dpotrf, dpotri
-  // and 1 dgemv, and normal_id_glm 2 dgemv.
+  // multi_normal_cholesky 1 dtrtri and 2 dtrmv, multi_normal dpotrf, dtrsm,
+  // dsyrk and 1 dgemv, and normal_id_glm 2 dgemv.
   const KernelCase kernels[] = {
       {"gemm", [&] { run_gemm(a, b); }, 0, 3},
       {"matvec", [&] { run_matvec(x, beta); }, 0, 2},
       {"cholesky", [&] { run_cholesky(factor_in, w); }, 0, 31 + 28},
       {"multi_normal_cholesky", [&] { run_mnc(y, mu, L, &lp); }, 0, 3},
-      {"multi_normal", [&] { run_mn(y, mu, sigma, 0x84); }, 0, 3},
+      {"multi_normal", [&] { run_mn(y, mu, sigma, 0x84); }, 0, 4},
       {"normal_id_glm", [&] { run_glm(gy, gx, galpha, gbeta, gsigma, 0x08); },
        0, 2},
   };

@@ -1639,18 +1639,25 @@ int stanli_resolve_latent_indices(const stanli_model* m, int64_t n_names,
       }
     }
 
-    std::set<std::string> seen;
-    for (const std::string& name : requested) {
-      if (!seen.insert(name).second)
-        throw std::invalid_argument("latent names '" + name + "' twice");
+    for (size_t i = 0; i < requested.size(); ++i) {
+      if (std::find(requested.begin(), requested.begin() + (ptrdiff_t)i,
+                    requested[i]) != requested.begin() + (ptrdiff_t)i)
+        throw std::invalid_argument("latent names '" + requested[i] +
+                                    "' twice");
     }
 
-    std::map<std::string, std::pair<int64_t, int64_t>> blocks;
+    struct ParamBlock {
+      std::string name;
+      int64_t start;
+      int64_t len;
+    };
+    std::vector<ParamBlock> blocks;
+    blocks.reserve(m->cm.unc_params.size());
     std::string param_list;
     int64_t offset = 0;
     for (size_t i = 0; i < m->cm.unc_params.size(); ++i) {
       const auto& b = m->cm.unc_params[i];
-      blocks[b.name] = {offset, b.len};
+      blocks.push_back({b.name, offset, b.len});
       offset += b.len;
       if (!param_list.empty()) param_list += ", ";
       param_list += "'" + b.name + "'";
@@ -1658,18 +1665,23 @@ int stanli_resolve_latent_indices(const stanli_model* m, int64_t n_names,
 
     const std::vector<Variable>& out_vars =
         m->wa_n > 0 ? m->wa_vars : m->con_vars;
-    std::set<std::string> output_bases;
+    std::vector<std::string> output_bases;
+    output_bases.reserve(out_vars.size());
     for (const Variable& v : out_vars) {
       const size_t cut = v.name.find_first_of("[.:");
-      output_bases.insert(cut == std::string::npos ? v.name
-                                                   : v.name.substr(0, cut));
+      output_bases.push_back(cut == std::string::npos ? v.name
+                                                      : v.name.substr(0, cut));
     }
 
     std::vector<int64_t> idx;
     for (const std::string& name : requested) {
-      auto it = blocks.find(name);
+      const auto it =
+          std::find_if(blocks.begin(), blocks.end(),
+                       [&](const ParamBlock& pb) { return pb.name == name; });
       if (it == blocks.end()) {
-        const bool is_output = output_bases.count(name) > 0;
+        const bool is_output =
+            std::find(output_bases.begin(), output_bases.end(), name) !=
+            output_bases.end();
         const char* what =
             is_output
                 ? "is a transformed parameter or generated quantity, not a "
@@ -1679,9 +1691,7 @@ int stanli_resolve_latent_indices(const stanli_model* m, int64_t n_names,
         throw std::invalid_argument("latent '" + name + "' " + what +
                                     "; the parameters are " + param_list);
       }
-      const int64_t start = it->second.first;
-      const int64_t len = it->second.second;
-      for (int64_t k = 0; k < len; ++k) idx.push_back(start + k);
+      for (int64_t k = 0; k < it->len; ++k) idx.push_back(it->start + k);
     }
     std::sort(idx.begin(), idx.end());
     if (out_len != nullptr) *out_len = (int64_t)idx.size();
@@ -4034,7 +4044,7 @@ int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
   return guarded(err, err_len, -1, [&] {
     if (mir == nullptr) throw std::invalid_argument("mir is null");
     const stanli::mir::Program p = stanli::decode_program(mir);
-    std::set<const stanli::mir::FunDef*> visited;
+    std::vector<uint8_t> visited(p.fun_defs.size(), 0);
     std::vector<const stanli::mir::Stmt*> work;
     work.reserve(p.prepare_data.size());
     for (const stanli::mir::Stmt& s : p.prepare_data) work.push_back(&s);
@@ -4042,18 +4052,24 @@ int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
     const auto enqueue_user_fn = [&](const std::string& name,
                                      const std::string& overload) {
       bool matched = false;
-      for (const stanli::mir::FunDef& f : p.fun_defs) {
+      for (size_t fi = 0; fi < p.fun_defs.size(); ++fi) {
+        const stanli::mir::FunDef& f = p.fun_defs[fi];
         if (f.name != name) continue;
         if (!overload.empty() && !f.overload.empty() && f.overload != overload)
           continue;
         matched = true;
-        if (visited.insert(&f).second)
+        if (!visited[fi]) {
+          visited[fi] = 1;
           for (const stanli::mir::Stmt& st : f.body) work.push_back(&st);
+        }
       }
       if (!matched && !overload.empty()) {
-        for (const stanli::mir::FunDef& f : p.fun_defs) {
-          if (f.name == name && visited.insert(&f).second)
+        for (size_t fi = 0; fi < p.fun_defs.size(); ++fi) {
+          const stanli::mir::FunDef& f = p.fun_defs[fi];
+          if (f.name == name && !visited[fi]) {
+            visited[fi] = 1;
             for (const stanli::mir::Stmt& st : f.body) work.push_back(&st);
+          }
         }
       }
     };

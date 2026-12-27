@@ -80,8 +80,29 @@ int main(int argc, char** argv) {
     std::cout << "PORTABLE from " << argv[6] << '\n';
     // stderr is for people; the messages file is what the caller reads.
     std::cerr << "text on stderr\n";
-    std::ofstream(fs::u8path(argv[5]))
-        << "{\"warnings\":[\"fake compiler warning\"]}\n";
+    const std::string model_arg = argv[6];
+    std::string payload = "{\"warnings\":[\"fake compiler warning\"]}\n";
+    if (model_arg.find("warn_edges") != std::string::npos) {
+      payload =
+          "{\"extra\":[1,true,false,null,{\"nested\":-2.5e+1}],"
+          "\"warnings\":[\"line1\\n\\t\\\"quoted\\\" \\/ \\\\ \\b\\f\\r\","
+          "\"ascii \\u0041 bmp \\u00e9 pair \\ud83d\\ude00\"],"
+          "\"after\":{\"k\":\"v\"}}\n";
+    } else if (model_arg.find("warn_empty") != std::string::npos) {
+      payload = " { \"meta\" : 0 , \"warnings\" : [ ] } ";
+    } else if (model_arg.find("warn_missing") != std::string::npos) {
+      payload = "{\"other\":[]}\n";
+    } else if (model_arg.find("warn_trailing") != std::string::npos) {
+      payload = "{\"warnings\":[]} extra\n";
+    } else if (model_arg.find("warn_bad_type") != std::string::npos) {
+      payload = "{\"warnings\":[123]}\n";
+    } else if (model_arg.find("warn_bad_surrogate") != std::string::npos) {
+      payload = "{\"warnings\":[\"\\ud83d\"]}\n";
+    } else if (model_arg.find("warn_deep") != std::string::npos) {
+      payload = "{\"skip\":" + std::string(70, '[') + std::string(70, ']') +
+                ",\"warnings\":[]}\n";
+    }
+    std::ofstream(fs::u8path(argv[5])) << payload;
     return 0;
   }
   if (argc != 1) return 2;
@@ -106,6 +127,35 @@ int main(int argc, char** argv) {
            "stanli-compile argument shape");
     expect(portable.warnings.size() == 1 ? portable.warnings[0] : "(not one)",
            "fake compiler warning", "warnings from the messages file");
+
+    const auto run_warn = [&](const char* stem) {
+      const fs::path p = root / (std::string(stem) + ".stan");
+      std::ofstream(p)
+          << "parameters { real y; } model { y ~ normal(0, 1); }\n";
+      return stanli::tooling::run_portable_compiler(beside.string(),
+                                                    p.string());
+    };
+    const stanli::StancResult edges = run_warn("warn_edges");
+    if (edges.warnings.size() != 2)
+      throw std::runtime_error("warn_edges: expected 2 warnings");
+    expect(edges.warnings[0], "line1\n\t\"quoted\" / \\ \b\f\r",
+           "JSON string escapes");
+    expect(edges.warnings[1], "ascii A bmp \xC3\xA9 pair \xF0\x9F\x98\x80",
+           "JSON unicode escapes and surrogate pair");
+    if (!run_warn("warn_empty").warnings.empty())
+      throw std::runtime_error("warn_empty: expected 0 warnings");
+    for (const char* bad_stem :
+         {"warn_missing", "warn_trailing", "warn_bad_type",
+          "warn_bad_surrogate", "warn_deep"}) {
+      bool threw = false;
+      try {
+        (void)run_warn(bad_stem);
+      } catch (const std::runtime_error&) {
+        threw = true;
+      }
+      if (!threw)
+        throw std::runtime_error(std::string(bad_stem) + ": expected error");
+    }
 
     const fs::path bad = root / "bad model.stan";
     std::ofstream(bad) << "model { y ~ normal(0, 1); }\n";

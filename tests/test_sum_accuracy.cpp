@@ -873,6 +873,83 @@ void test_scatter_overflow_recovery() {
     expect_true("scatter_add_comp sparse near overflow",
                 slots[5] == s_want && comp[5] == e_want);
   }
+  // is_scatter_run_structured rejects leading-repeat random arrays and accepts
+  // genuinely run-structured arrays.
+  {
+    const int64_t n = 128;
+    std::vector<int> leading_repeat(static_cast<size_t>(n));
+    for (int64_t k = 0; k < n; ++k)
+      leading_repeat[static_cast<size_t>(k)] =
+          (k < 4) ? 1 : static_cast<int>(k % 5);
+    expect_true("run detector rejects leading-repeat random indices",
+                !stanli::is_scatter_run_structured(
+                    n, [&](int64_t k) { return leading_repeat[k]; }));
+    std::vector<int> runs(static_cast<size_t>(n));
+    for (int64_t k = 0; k < n; ++k)
+      runs[static_cast<size_t>(k)] = static_cast<int>(k / 19);
+    expect_true("run detector accepts run-structured indices",
+                stanli::is_scatter_run_structured(
+                    n, [&](int64_t k) { return runs[k]; }));
+  }
+  // scatter_add_comp 8-lane path (n_slots <= 64, n >= 8 * n_slots) with
+  // leading-repeat indices, cross-lane cancellation, and same-lane overflow.
+  {
+    const int64_t n_slots = 4, n = 64;
+    std::vector<int> idx(static_cast<size_t>(n));
+    for (int64_t k = 0; k < n; ++k)
+      idx[static_cast<size_t>(k)] = (k < 4) ? 1 : static_cast<int>(k % n_slots);
+    std::vector<double> slots(static_cast<size_t>(n_slots), 0.0),
+        comp(static_cast<size_t>(n_slots), 0.0);
+    scatter_add_comp(
+        slots.data(), comp.data(), n_slots, n,
+        [&](int64_t k) { return idx[k]; },
+        [&](int64_t k) { return k == 4    ? a
+                                : k == 12 ? big
+                                          : 0.0; });
+    expect_true("scatter_add_comp 8-lane near overflow",
+                slots[0] == s_want && comp[0] == e_want);
+    slots.assign(static_cast<size_t>(n_slots), 0.0);
+    comp.assign(static_cast<size_t>(n_slots), 0.0);
+    // In lane 0 (k % 8 == 0), slot 0 receives 7 * +1e308 (+inf); in lane 4
+    // (k % 8 == 4), slot 0 receives 7 * -1e308 (-inf). Replay recovers 0.0.
+    const int64_t n_cancel = 68;
+    idx.resize(static_cast<size_t>(n_cancel));
+    for (int64_t k = 0; k < n_cancel; ++k)
+      idx[static_cast<size_t>(k)] = (k < 4) ? 1 : static_cast<int>(k % n_slots);
+    scatter_add_comp(
+        slots.data(), comp.data(), n_slots, n_cancel,
+        [&](int64_t k) { return idx[k]; },
+        [&](int64_t k) {
+          if (k < 4) return 0.0;
+          const int64_t m = k % 8;
+          return m == 0 ? 1e308 : m == 4 ? -1e308 : 0.0;
+        });
+    expect_true("scatter_add_comp 8-lane cancels across lanes",
+                slots[0] + comp[0] == 0.0 && slots[1] + comp[1] == 0.0 &&
+                    slots[2] + comp[2] == 0.0 && slots[3] + comp[3] == 0.0);
+  }
+  // scatter_add_comp run path with multiple runs of length 19 (4x4 SIMD + 3
+  // scalar tail) preserves exact cancellation against sequential TwoSum.
+  {
+    const int64_t n_slots = 4, n = 76;
+    std::vector<int> idx(static_cast<size_t>(n));
+    std::vector<double> vals(static_cast<size_t>(n));
+    for (int64_t k = 0; k < n; ++k) {
+      idx[static_cast<size_t>(k)] = static_cast<int>(k / 19);
+      const int64_t pos = k % 19;
+      vals[static_cast<size_t>(k)] = (pos == 0)    ? 1e16
+                                     : (pos == 18) ? -1e16
+                                                   : 1.0;
+    }
+    std::vector<double> slots(static_cast<size_t>(n_slots), 0.0),
+        comp(static_cast<size_t>(n_slots), 0.0);
+    scatter_add_comp(
+        slots.data(), comp.data(), n_slots, n,
+        [&](int64_t k) { return idx[k]; }, [&](int64_t k) { return vals[k]; });
+    expect_true("scatter_add_comp run-19 exact cancellation",
+                slots[0] + comp[0] == 17.0 && slots[1] + comp[1] == 17.0 &&
+                    slots[2] + comp[2] == 17.0 && slots[3] + comp[3] == 17.0);
+  }
 }
 
 void test_scatter_add_sparse_inf() {

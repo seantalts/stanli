@@ -73,12 +73,12 @@
 #include <stanli/stanlir_passes.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <set>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace stanli {
@@ -130,7 +130,7 @@ class Reroller {
     {
       Splice splice;
       for (const Chain& chain : find_chains()) done += rewrite(chain, splice);
-      if (!splice.gone.empty()) {
+      if (splice.any_gone) {
         apply(splice);
         index();
       }
@@ -138,14 +138,14 @@ class Reroller {
     {
       Splice splice;
       for (const Run& run : find_runs()) done += rewrite(run, splice);
-      if (!splice.gone.empty()) {
+      if (splice.any_gone) {
         apply(splice);
         index();
       }
     }
     Splice splice;
     for (const Compound& c : find_compounds()) done += rewrite(c, splice);
-    if (!splice.gone.empty()) apply(splice);
+    if (splice.any_gone) apply(splice);
     return done;
   }
 
@@ -178,8 +178,14 @@ class Reroller {
   // New ops by the body position that they go before, and the body
   // positions that go.
   struct Splice {
-    std::unordered_map<size_t, std::vector<OpId>> before;
-    std::unordered_set<size_t> gone;
+    std::vector<std::vector<OpId>> before;
+    std::vector<uint8_t> gone;
+    bool any_gone = false;
+    void mark_gone(size_t p) {
+      if (p >= gone.size()) gone.resize(p + 1, 0);
+      gone[p] = 1;
+      any_gone = true;
+    }
   };
 
   // Starts a rewrite whose new ops go before body position `at`.
@@ -195,6 +201,7 @@ class Reroller {
   }
   void finish(const Pending& p, size_t at, Splice& splice) {
     std::vector<OpId>& ops = m_.region(body_).ops;
+    if (at >= splice.before.size()) splice.before.resize(at + 1);
     std::vector<OpId>& slot = splice.before[at];
     slot.insert(slot.end(), ops.begin() + (ptrdiff_t)p.region_ops, ops.end());
     ops.resize(p.region_ops);
@@ -204,10 +211,10 @@ class Reroller {
     std::vector<OpId> out;
     out.reserve(body_ops_.size());
     for (size_t p = 0; p < body_ops_.size(); ++p) {
-      const auto it = splice.before.find(p);
-      if (it != splice.before.end())
-        out.insert(out.end(), it->second.begin(), it->second.end());
-      if (!splice.gone.count(p)) out.push_back(body_ops_[p]);
+      if (p < splice.before.size() && !splice.before[p].empty())
+        out.insert(out.end(), splice.before[p].begin(), splice.before[p].end());
+      if (p >= splice.gone.size() || !splice.gone[p])
+        out.push_back(body_ops_[p]);
     }
     m_.region(body_).ops = std::move(out);
   }
@@ -227,8 +234,8 @@ class Reroller {
     }
     finish(p, run.at.back(), splice);
     for (size_t q : run.at) {
-      splice.gone.insert(q);
-      splice.gone.insert((size_t)def_pos_[m_.in(m_.op(body_ops_[q]), 0).v]);
+      splice.mark_gone(q);
+      splice.mark_gone((size_t)def_pos_[m_.in(m_.op(body_ops_[q]), 0).v]);
     }
     if (trace_)
       ::stanli::emit_diagnosticf(
@@ -249,6 +256,8 @@ class Reroller {
       shape(chain.vals[k], keys[k], owns[k], &dens_count[k], &wide);
     }
     int rewritten = 0;
+    std::vector<uint8_t> slice_ops(body_ops_.size(), 0);
+    std::vector<size_t> slice_keys;
     for (size_t lo = 0; lo < m;) {
       if (dens_count[lo] == 0) {
         ++lo;
@@ -273,20 +282,28 @@ class Reroller {
         lo = hi;
         continue;
       }
-      std::unordered_set<size_t> slice_ops;
+      for (size_t sk : slice_keys) slice_ops[sk] = 0;
+      slice_keys.clear();
+      auto mark_slice = [&](size_t pos) {
+        if (pos >= slice_ops.size()) slice_ops.resize(pos + 1, 0);
+        if (!slice_ops[pos]) {
+          slice_ops[pos] = 1;
+          slice_keys.push_back(pos);
+        }
+      };
       size_t min_pos = chain.at[lo];
       const size_t max_pos = chain.at[hi - 1];
       for (size_t j = lo; j < hi; ++j) {
-        slice_ops.insert(chain.at[j]);
+        mark_slice(chain.at[j]);
         min_pos = std::min(min_pos, chain.at[j]);
         for (size_t q : owns[j]) {
-          slice_ops.insert(q);
+          mark_slice(q);
           min_pos = std::min(min_pos, q);
         }
       }
       bool quiet = true;
       for (size_t p = min_pos; quiet && p < max_pos; ++p) {
-        if (slice_ops.count(p)) continue;
+        if (p < slice_ops.size() && slice_ops[p]) continue;
         if (barrier(body_ops_[p])) quiet = false;
       }
       if (!quiet) {
@@ -321,7 +338,7 @@ class Reroller {
       }
       finish(p, max_pos, splice);
       replace_uses(slice_last, res);
-      for (size_t q : slice_ops) splice.gone.insert(q);
+      for (size_t q : slice_keys) splice.mark_gone(q);
       for (size_t j = lo; j < hi; ++j) {
         Type& dead_t = m_.types[m_.out(m_.op(body_ops_[chain.at[j]])).v];
         dead_t = Type::scalar(dead_t.elem);
@@ -362,7 +379,7 @@ class Reroller {
     finish(p, chain.at.back(), splice);
     replace_uses(last, v);
     for (size_t q : chain.at) {
-      splice.gone.insert(q);
+      splice.mark_gone(q);
       // layout_values gives every value of the module storage, read or
       // not: a removed version keeps one element, not the container.
       Type& dead_t = m_.types[m_.out(m_.op(body_ops_[q])).v];
@@ -774,15 +791,50 @@ class Reroller {
   Lanes leaf(const std::vector<ValueId>& xs) {
     ++leaves_;
     // Lanes that compute few distinct values: each once, then a gather.
-    std::unordered_map<uint32_t, int32_t> rep;
+    // Flat vector for <= 32 distinct keys, promoting to dense vector beyond.
+    static constexpr size_t kSmallRepCap = 32;
+    std::vector<std::pair<uint32_t, int32_t>> rep_small;
+    std::vector<int32_t> rep_dense;
+    bool rep_is_dense = false;
     std::vector<ValueId> reps;
     std::vector<int32_t> which;
     for (ValueId x : xs) {
       const uint32_t k = number(x);
       if (k == kNone) break;
-      const auto it = rep.emplace(k, (int32_t)reps.size());
-      if (it.second) reps.push_back(x);
-      which.push_back(it.first->second);
+      int32_t slot = -1;
+      if (!rep_is_dense) {
+        for (const auto& kv : rep_small) {
+          if (kv.first == k) {
+            slot = kv.second;
+            break;
+          }
+        }
+        if (slot < 0) {
+          slot = (int32_t)reps.size();
+          reps.push_back(x);
+          if (rep_small.size() < kSmallRepCap) {
+            rep_small.emplace_back(k, slot);
+          } else {
+            uint32_t max_k = k;
+            for (const auto& kv : rep_small)
+              if (kv.first > max_k) max_k = kv.first;
+            rep_dense.assign((size_t)max_k + 1, -1);
+            for (const auto& kv : rep_small) rep_dense[kv.first] = kv.second;
+            rep_dense[k] = slot;
+            rep_small.clear();
+            rep_is_dense = true;
+          }
+        }
+      } else {
+        if (k >= rep_dense.size()) rep_dense.resize((size_t)k + 1, -1);
+        slot = rep_dense[k];
+        if (slot < 0) {
+          slot = (int32_t)reps.size();
+          reps.push_back(x);
+          rep_dense[k] = slot;
+        }
+      }
+      which.push_back(slot);
     }
     if (which.size() == xs.size() && reps.size() * 2 <= xs.size()) {
       if (reps.size() == 1) return Lanes{reps[0], true};
@@ -1249,7 +1301,7 @@ class Reroller {
         if (density_node(op, &w)) {
           if (w > 1) multi_elem = true;
           if (!outcome_cse && has_outcome_lgamma(m_.sites[op.aux].opcode)) {
-            std::unordered_set<int32_t> uniq_y;
+            std::vector<int32_t> uniq_y;
             for (ValueId r : c.roots) {
               std::vector<int64_t> rk;
               std::vector<size_t> ro;
@@ -1261,10 +1313,13 @@ class Reroller {
                 if (rop.kind == OpKind::CallKernel &&
                     m_.sites[rop.aux].opcode == m_.sites[op.aux].opcode &&
                     !m_.sites[rop.aux].idata.empty()) {
-                  uniq_y.insert(m_.sites[rop.aux].idata[0]);
+                  uniq_y.push_back(m_.sites[rop.aux].idata[0]);
                 }
               }
             }
+            std::sort(uniq_y.begin(), uniq_y.end());
+            uniq_y.erase(std::unique(uniq_y.begin(), uniq_y.end()),
+                         uniq_y.end());
             if (uniq_y.size() * 2 <= c.roots.size()) outcome_cse = true;
           }
         }
@@ -1277,6 +1332,10 @@ class Reroller {
           (vector_ops_ < kRerollCost.small_compound_min_vec_ops ||
            outcome_cse)) {
         b_.rollback(p.mark);
+        if (outcome_cse && !multi_elem &&
+            vector_ops_ >= kRerollCost.small_compound_min_vec_ops) {
+          if (rewrite_heavy_additive_tail(c, splice)) return 1;
+        }
         if (trace_)
           ::stanli::emit_diagnosticf(
               "reroll: compound term x%zu skipped (vector_ops=%d "
@@ -1296,19 +1355,18 @@ class Reroller {
         m_.type(terms).size() == 1
             ? terms
             : b_.reduce(ReduceOp::Sum, terms, SumGrouping::Pairwise);
-    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
-            m_.op(body_ops_[c.at.back()]).flags);
+    rr_emit_target_add(lp, m_.op(body_ops_[c.at.back()]).flags);
     finish(p, c.at.back(), splice);
     std::vector<int64_t> key;
     std::vector<size_t> own;
     for (size_t k = 0; k < c.at.size(); ++k) {
-      splice.gone.insert(c.at[k]);
+      splice.mark_gone(c.at[k]);
       int densities = 0;
       bool wide = false;
       key.clear();
       own.clear();
       shape(c.roots[k], key, own, &densities, &wide);
-      for (size_t q : own) splice.gone.insert(q);
+      for (size_t q : own) splice.mark_gone(q);
     }
     if (trace_)
       ::stanli::emit_diagnosticf(
@@ -1316,6 +1374,123 @@ class Reroller {
           "vector_ops=%d",
           c.at.size(), leaves_, gathers_, vector_ops_);
     return 1;
+  }
+
+  // When an outcome-CSE'd compound term is skipped to keep repeated integer-
+  // outcome lgamma density calls scalar (e.g. hurdle_neg_binomial:
+  // bernoulli + neg_binomial_2 - log1m((phi / (mu + phi))^phi)), split off a
+  // density-free heavy additive tail at the root Add/Sub, evaluate only that
+  // tail as one vector op sequence, and recombine each lane's scalar `kept`
+  // with `extract(tail_vec, i)` in the original TargetAdd order to preserve
+  // lane-local cancellation.
+  [[gnu::noinline, gnu::cold]] bool rewrite_heavy_additive_tail(
+      const Compound& c, Splice& splice) {
+    // Only move the TargetAdds to c.at.back() when no other TargetAdd sits
+    // between c.at.front() and c.at.back().
+    size_t seen = 0;
+    for (size_t p = c.at.front(); p <= c.at.back(); ++p) {
+      if (seen < c.at.size() && p == c.at[seen]) {
+        ++seen;
+      } else if (m_.op(body_ops_[p]).kind == OpKind::TargetAdd) {
+        return false;
+      }
+    }
+    if (seen != c.at.size()) return false;
+    const Op r0 = *def(c.roots[0]);
+    if (r0.kind != OpKind::Binary || r0.law != 0 || r0.flags != 0 ||
+        r0.n_in != 2)
+      return false;
+    const BinaryOp rop = static_cast<BinaryOp>(r0.sub);
+    if (rop != BinaryOp::Add && rop != BinaryOp::Sub) return false;
+    // Try each side as the density-free tail (Sub only supports rhs tail).
+    int tail_side = -1;
+    std::vector<int64_t> tk;
+    std::vector<size_t> to;
+    for (int side = 1; side >= 0; --side) {
+      if (rop == BinaryOp::Sub && side == 0) continue;
+      const ValueId cand = m_.in(r0, side);
+      if (!is_node(cand)) continue;
+      tk.clear();
+      to.clear();
+      int tdens = 0;
+      bool twide = false;
+      shape(cand, tk, to, &tdens, &twide);
+      if (tdens != 0 || twide) continue;
+      bool has_heavy = false;
+      for (size_t q : to) {
+        const Op op = m_.op(body_ops_[q]);
+        if (op.kind == OpKind::Unary &&
+            (unary_block_flags(static_cast<UnaryOp>(op.sub)) & kBlockHeavy))
+          has_heavy = true;
+        else if (op.kind == OpKind::Binary &&
+                 (binary_block_flags(static_cast<BinaryOp>(op.sub)) &
+                  kBlockHeavy))
+          has_heavy = true;
+      }
+      if (!has_heavy) continue;
+      const ValueId kept0 = m_.in(r0, 1 - side);
+      if (!scalar_f64(kept0)) continue;
+      tail_side = side;
+      break;
+    }
+    if (tail_side < 0) return false;
+    const int kept_side = 1 - tail_side;
+    std::vector<ValueId> tails;
+    tails.reserve(c.roots.size());
+    for (size_t i = 0; i < c.roots.size(); ++i) {
+      if (uses_[c.roots[i].v] != 1) return false;
+      const Op ri = *def(c.roots[i]);
+      if (ri.kind != OpKind::Binary || ri.sub != r0.sub || ri.law != 0 ||
+          ri.flags != 0 || ri.n_in != 2)
+        return false;
+      const ValueId tv = m_.in(ri, tail_side);
+      const ValueId kv = m_.in(ri, kept_side);
+      if (!is_node(tv) || !scalar_f64(kv)) return false;
+      tails.push_back(tv);
+    }
+    const Pending p = start();
+    const Lanes l = node_lanes(tails);
+    if (!l.v.valid() || l.invariant || vector_ops_ < 2 ||
+        m_.type(l.v).size() != static_cast<int64_t>(c.roots.size())) {
+      b_.rollback(p.mark);
+      return false;
+    }
+    // Recombine per lane before TargetAdd so lane-local cancellation (e.g.
+    // +inf - inf) and exact TargetAdd summation order are preserved.
+    std::vector<ValueId> ins2(2);
+    for (size_t i = 0; i < c.roots.size(); ++i) {
+      const ValueId kv = m_.in(*def(c.roots[i]), kept_side);
+      ins2[0] = l.v;
+      ins2[1] = b_.constant_i32(static_cast<int32_t>(i));
+      Type et = Type::scalar();
+      et.flags = static_cast<uint8_t>(m_.type(l.v).flags & kStaticVar);
+      const ValueId tv = b_.emit1(OpKind::Extract, 0, ins2, et, 0, 0, 0);
+      ins2[tail_side] = tv;
+      ins2[kept_side] = kv;
+      Type bt = Type::scalar();
+      bt.flags = static_cast<uint8_t>((m_.type(kv).flags | m_.type(tv).flags) &
+                                      kStaticVar);
+      const ValueId combined =
+          b_.emit1(OpKind::Binary, r0.sub, ins2, bt, 0, 0, 0);
+      rr_emit_target_add(combined, m_.op(body_ops_[c.at[i]]).flags);
+    }
+    finish(p, c.at.back(), splice);
+    for (size_t i = 0; i < c.roots.size(); ++i) {
+      splice.mark_gone(c.at[i]);
+      splice.mark_gone(static_cast<size_t>(def_pos_[c.roots[i].v]));
+      int td = 0;
+      bool tw = false;
+      tk.clear();
+      to.clear();
+      shape(tails[i], tk, to, &td, &tw);
+      for (size_t q : to) splice.mark_gone(q);
+    }
+    if (trace_)
+      ::stanli::emit_diagnosticf(
+          "reroll: heavy additive tail x%zu leaves=%d gathers=%d vector_ops=%d "
+          "side=%d",
+          c.at.size(), leaves_, gathers_, vector_ops_, tail_side);
+    return true;
   }
 
   // One vector (or one shared scalar) for the node column `xs`.
@@ -1537,9 +1712,26 @@ class Reroller {
     Type term = Type::scalar();
     term.flags = static_var({yv, z});
     const ValueId lp = rows_of(n).call(call0, std::move(rows), {yv, z}, term);
-    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0,
-            m_.op(body_ops_[run.at.back()]).flags);
+    rr_emit_target_add(lp, m_.op(body_ops_[run.at.back()]).flags);
     return true;
+  }
+
+  [[gnu::noinline]] ValueId rr_call_kernel1_vec(uint32_t site,
+                                                const std::vector<ValueId>& ins,
+                                                Type out) {
+    uint8_t sv = 0;
+    for (ValueId v : ins) sv |= m_.type(v).flags & kStaticVar;
+    out.flags = sv;
+    return b_.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, out,
+                    site, 0, m_.sites[site].may_throw ? kMayThrow : 0);
+  }
+  [[gnu::noinline]] ValueId rr_call_kernel1(uint32_t site,
+                                            std::initializer_list<ValueId> ins,
+                                            Type out) {
+    return rr_call_kernel1_vec(site, std::vector<ValueId>(ins), out);
+  }
+  [[gnu::noinline]] void rr_emit_target_add(ValueId lp, uint8_t flags) {
+    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0, flags);
   }
 
   // One vector of the lanes' terms (or one shared scalar term) for the
@@ -1562,7 +1754,7 @@ class Reroller {
       std::vector<ValueId> ins;
       for (int k = 0; k < calls[0].n_in; ++k) ins.push_back(m_.in(calls[0], k));
       const ValueId v =
-          b_.call_kernel(b_.add_site(site0), ins, {Type::scalar()})[0];
+          rr_call_kernel1_vec(b_.add_site(site0), ins, Type::scalar());
       return Lanes{v, true};
     }
     const int64_t total = (int64_t)n * w;
@@ -1607,8 +1799,8 @@ class Reroller {
       return Lanes{};
     s.adjoint_mask = site0.adjoint_mask;
     s.unit_seed = false;
-    ValueId e = b_.call_kernel(b_.add_site(std::move(s)), ins,
-                               {Type::vec((int32_t)total)})[0];
+    ValueId e = rr_call_kernel1_vec(b_.add_site(std::move(s)), ins,
+                                    Type::vec((int32_t)total));
     ++vector_ops_;
     if (w > 1) {
       KernelSite r;
@@ -1620,8 +1812,8 @@ class Reroller {
       // Activity analysis prunes the pullback where nothing needs it;
       // kStaticVar, the MIR's type, is not set on every active value.
       r.adjoint_mask = 1;
-      e = b_.call_kernel(b_.add_site(std::move(r)), {e},
-                         {Type::vec((int32_t)n)})[0];
+      e = rr_call_kernel1(b_.add_site(std::move(r)), {e},
+                          Type::vec((int32_t)n));
     }
     return Lanes{e, false};
   }
@@ -1668,10 +1860,10 @@ class Reroller {
       return false;
     s.adjoint_mask = adjoint_mask;
     const uint32_t at = b_.add_site(std::move(s));
-    const ValueId lp = b_.call_kernel(at, ins, {Type::scalar()})[0];
+    const ValueId lp = rr_call_kernel1_vec(at, ins, Type::scalar());
     m_.types[lp.v].flags = (uint8_t)(flags & kStaticVar);
     const uint8_t last_flags = m_.op(body_ops_[run.at.back()]).flags;
-    b_.emit(OpKind::TargetAdd, 0, {lp}, {}, 0, 0, last_flags);
+    rr_emit_target_add(lp, last_flags);
     return true;
   }
 

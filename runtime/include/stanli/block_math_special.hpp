@@ -498,7 +498,28 @@ STANLI_BLOCK_ALWAYS_INLINE double Phi_unchecked_scalar(double x) noexcept {
 }
 
 // Wichura AS241 inverse standard normal CDF for p in [0, 1].
-STANLI_BLOCK_ALWAYS_INLINE double inv_Phi_unchecked_scalar(double p) noexcept {
+// Kept non-forced-inline to avoid duplicating the rational expansion at cold
+// callers, and uses Horner order to stay bitwise identical with Stan Math.
+inline double inv_Phi_unchecked_scalar(double p) noexcept {
+  auto horner_rat = [](const double n[8], const double d[7], double r,
+                       double scale) {
+    const double num =
+        scale *
+        (((((((n[7] * r + n[6]) * r + n[5]) * r + n[4]) * r + n[3]) * r +
+           n[2]) *
+              r +
+          n[1]) *
+             r +
+         n[0]);
+    const double den =
+        (((((((d[6] * r + d[5]) * r + d[4]) * r + d[3]) * r + d[2]) * r +
+           d[1]) *
+              r +
+          d[0]) *
+             r +
+         1.0);
+    return num / den;
+  };
   double sign = 1.0;
   if (p >= kInvPhiMirrorMin) {
     p = (kInvPhiBigInt - kInvPhiBigInt * p) / kInvPhiBigInt;
@@ -509,87 +530,15 @@ STANLI_BLOCK_ALWAYS_INLINE double inv_Phi_unchecked_scalar(double p) noexcept {
   if (p == 1.0) return sign * std::numeric_limits<double>::infinity();
 
   const double q = p - 0.5;
-  double val;
   if (std::fabs(q) <= 0.425) {
     const double r = 0.180625 - q * q;
-    const double num =
-        q * (((((((kInvPhiA[7] * r + kInvPhiA[6]) * r + kInvPhiA[5]) * r +
-                 kInvPhiA[4]) *
-                    r +
-                kInvPhiA[3]) *
-                   r +
-               kInvPhiA[2]) *
-                  r +
-              kInvPhiA[1]) *
-                 r +
-             kInvPhiA[0]);
-    const double den =
-        (((((((kInvPhiB[6] * r + kInvPhiB[5]) * r + kInvPhiB[4]) * r +
-             kInvPhiB[3]) *
-                r +
-            kInvPhiB[2]) *
-               r +
-           kInvPhiB[1]) *
-              r +
-          kInvPhiB[0]) *
-             r +
-         1.0);
-    return sign * (num / den);
+    return sign * horner_rat(kInvPhiA, kInvPhiB, r, q);
   }
   double r = q < 0.0 ? p : 1.0 - p;
   if (r <= 0.0) return 0.0;
   r = std::sqrt(-log_scalar(r));
-  if (r <= 5.0) {
-    r += -1.6;
-    const double num =
-        (((((((kInvPhiC[7] * r + kInvPhiC[6]) * r + kInvPhiC[5]) * r +
-             kInvPhiC[4]) *
-                r +
-            kInvPhiC[3]) *
-               r +
-           kInvPhiC[2]) *
-              r +
-          kInvPhiC[1]) *
-             r +
-         kInvPhiC[0]);
-    const double den =
-        (((((((kInvPhiD[6] * r + kInvPhiD[5]) * r + kInvPhiD[4]) * r +
-             kInvPhiD[3]) *
-                r +
-            kInvPhiD[2]) *
-               r +
-           kInvPhiD[1]) *
-              r +
-          kInvPhiD[0]) *
-             r +
-         1.0);
-    val = num / den;
-  } else {
-    r -= 5.0;
-    const double num =
-        (((((((kInvPhiE[7] * r + kInvPhiE[6]) * r + kInvPhiE[5]) * r +
-             kInvPhiE[4]) *
-                r +
-            kInvPhiE[3]) *
-               r +
-           kInvPhiE[2]) *
-              r +
-          kInvPhiE[1]) *
-             r +
-         kInvPhiE[0]);
-    const double den =
-        (((((((kInvPhiF[6] * r + kInvPhiF[5]) * r + kInvPhiF[4]) * r +
-             kInvPhiF[3]) *
-                r +
-            kInvPhiF[2]) *
-               r +
-           kInvPhiF[1]) *
-              r +
-          kInvPhiF[0]) *
-             r +
-         1.0);
-    val = num / den;
-  }
+  const double val = r <= 5.0 ? horner_rat(kInvPhiC, kInvPhiD, r - 1.6, 1.0)
+                              : horner_rat(kInvPhiE, kInvPhiF, r - 5.0, 1.0);
   return q < 0.0 ? -sign * val : sign * val;
 }
 

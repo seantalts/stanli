@@ -1559,6 +1559,742 @@ void test_sroa_const_index_concat_free() {
   }
 }
 
+void test_inline_short_concat_sums() {
+  // 1. Short law=0 Sum over Concat of mixed active/inactive scalars inlines to
+  //    left-to-right Add chain from +0.0 (bitwise identical, incl. signed 0).
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId c0 = b.constant(-0.0);
+          const ValueId c1 = b.unary(UnaryOp::Exp, th);
+          const ValueId c2 = b.constant(1.25);
+          const ValueId v = b.concat({c0, c1, c2});
+          b.target_add(b.reduce(ReduceOp::Sum, v, SumGrouping::InOrder));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("short concat sum reduces gone", count(after, OpKind::Reduce),
+                 0);
+    expect_count("short concat sum concats gone", count(after, OpKind::Concat),
+                 0);
+    check_bits("short concat sum", before, after, {{0.3}, {-1.7}, {0.0}});
+  }
+  // 2. Signed-zero parity: {-0.0, -0.0} sums to +0.0 matching sum_grouped.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId v = b.concat({b.constant(-0.0), b.constant(-0.0)});
+          b.target_add(b.reduce(ReduceOp::Sum, v, SumGrouping::InOrder));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("short concat sum sz reduces gone",
+                 count(after, OpKind::Reduce), 0);
+    check_bits("short concat sum signed zeros", before, after, {{}});
+  }
+  // 3. Pairwise grouping (law != 0) is left untouched.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId v =
+              b.concat({th, b.constant(1.0), b.unary(UnaryOp::Sin, th)});
+          b.target_add(b.reduce(ReduceOp::Sum, v, SumGrouping::Pairwise));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("pairwise concat sum kept", count(after, OpKind::Reduce), 1);
+    expect_count("pairwise concat kept", count(after, OpKind::Concat), 1);
+  }
+  // 4. Concat longer than kShortLogSumExp (9) is left untouched.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          std::vector<ValueId> parts;
+          for (int i = 0; i < 9; ++i)
+            parts.push_back(i == 0 ? th : b.constant((double)i));
+          b.target_add(
+              b.reduce(ReduceOp::Sum, b.concat(parts), SumGrouping::InOrder));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("long concat sum kept", count(after, OpKind::Reduce), 1);
+    expect_count("long concat kept", count(after, OpKind::Concat), 1);
+  }
+}
+
+void test_local_short_lse_dead_drop_chain() {
+  // 1. 3-deep HMM-style nested loops carrying a dead vector[3] accumulator
+  //    through both the middle (j) and outer (t) loops into
+  //    ReduceOp::LogSumExp.
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId acc0 = b.constant_vec({0.0, 0.0, 0.0});
+        const ValueId lp0 = b.broadcast(th, Type::vec(27));
+        const auto outer = b.for_loop(
+            i32(b, 0), i32(b, 2), {acc0, lp0},
+            [&](ValueId t, const std::vector<ValueId>& oc) {
+              const auto mid = b.for_loop(
+                  i32(b, 0), i32(b, 2), {oc[0], oc[1]},
+                  [&](ValueId j, const std::vector<ValueId>& mc) {
+                    const auto inner = b.for_loop(
+                        i32(b, 0), i32(b, 2), {mc[0]},
+                        [&](ValueId i, const std::vector<ValueId>& ic) {
+                          const ValueId idx = add(b,
+                                                  add(b, mul(b, t, i32(b, 9)),
+                                                      mul(b, j, i32(b, 3))),
+                                                  i);
+                          const ValueId prev = b.extract(mc[1], {idx});
+                          const ValueId term =
+                              add(b, prev,
+                                  mul(b, th,
+                                      add(b, b.cast(CastOp::ToF64, i),
+                                          b.constant(0.5))));
+                          return std::vector<ValueId>{
+                              b.insert(ic[0], {i}, term)};
+                        });
+                    const ValueId lse = b.reduce(ReduceOp::LogSumExp, inner[0]);
+                    const ValueId out_idx = add(b, mul(b, t, i32(b, 3)), j);
+                    return std::vector<ValueId>{
+                        inner[0], b.insert(mc[1], {out_idx}, lse)};
+                  });
+              return std::vector<ValueId>{mid[0], mid[1]};
+            });
+        b.target_add(b.reduce(ReduceOp::LogSumExp, outer[1]));
+      },
+      {});
+  Prog after = before;
+  const PassOptions opt;
+  expect_true("dead drop chain rewrote lse",
+              pass_sroa_small_vectors(after.m, after.fn, opt) > 0);
+  // Both outer and middle For loops should have dropped the dead accumulator
+  // slot (leaving only 1 carried slot: lp).
+  for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+    if (after.m.op(oi).kind == OpKind::For) {
+      expect_count("outer loop dead acc dropped", after.m.op(oi).n_out, 1);
+      const OpId mid_oi = [&] {
+        for (OpId boi : after.m.region(after.m.op(oi).region_id(0)).ops)
+          if (after.m.op(boi).kind == OpKind::For) return boi;
+        return OpId{};
+      }();
+      expect_true("mid loop found", mid_oi.valid());
+      expect_count("mid loop dead acc dropped", after.m.op(mid_oi).n_out, 1);
+    }
+  }
+  expect_count("only final lse reduce remains", count(after, OpKind::Reduce),
+               1);
+  check_parity("local short lse dead drop chain", before, after,
+               {{0.3}, {-1.1}, {0.0}}, /*rtol=*/1e-14);
+}
+
+void test_dead_extract_after_insert() {
+  // Dead kMayThrow scalar Extract(Insert(v, idx, val), idx) in the same region
+  // is removed; live Extract and mismatched-index Extract are kept.
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId idx = b.data(Type::scalar(Elem::I32), 0);
+        const ValueId idx2 = b.data(Type::scalar(Elem::I32), 1);
+        const ValueId v0 = b.broadcast(th, Type::vec(4));
+        const ValueId v1 = b.insert(v0, {idx}, add(b, th, b.constant(1.0)));
+        // Dead same-index extract (marked kMayThrow): dropped.
+        const ValueId dead_same = b.extract(v1, {idx});
+        b.module().or_op_flags(
+            OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+        (void)dead_same;
+        // Dead different-index extract (marked kMayThrow): kept.
+        const ValueId dead_diff = b.extract(v1, {idx2});
+        b.module().or_op_flags(
+            OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+        (void)dead_diff;
+        // Live same-index extract: kept (by SROA pass; DCE does not drop live).
+        const ValueId live = b.extract(v1, {idx});
+        b.target_add(mul(b, live, b.constant(2.0)));
+      },
+      {1.0, 2.0});
+  Prog after = before;
+  const PassOptions opt;
+  (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+  expect_count("dead same-index extract dropped, others kept",
+               count(after, OpKind::Extract), 2);
+  check_parity("dead extract after insert", before, after, {{0.5}, {-2.0}});
+}
+
+void test_drop_write_only_carried_slots() {
+  auto loop_n_out = [](const Prog& p) -> int {
+    const Region& r = p.m.region(p.m.functions[p.fn].body);
+    for (OpId oi : r.ops)
+      if (p.m.op(oi).kind == OpKind::For) return p.m.op(oi).n_out;
+    return -1;
+  };
+  // 1. Write-only vector[4] carried across a For loop with nested If branches
+  //    (one branch yielding an invariant constant) is completely eliminated,
+  //    leaving only the live scalar accumulator.
+  {
+    const std::vector<double> cues = {0.0, 2.0, 1.0, 3.0};
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId cue = b.data(Type::vec(4), 0);
+          const ValueId init = b.constant_vec({0.0, 0.0, 0.0, 0.0});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 3), {init, b.constant(0.0)},
+              [&](ValueId t, const std::vector<ValueId>& c) {
+                const ValueId idx = b.cast(CastOp::ToI32, b.extract(cue, {t}));
+                const ValueId cond =
+                    b.cmp(CmpOp::Gt, b.cast(CastOp::ToF64, t), b.constant(1.5));
+                const auto br = b.if_else(
+                    cond,
+                    [&] {
+                      const ValueId v1 = b.insert(c[0], {idx}, th);
+                      return std::vector<ValueId>{
+                          v1, add(b, c[1], mul(b, th, b.constant(2.0)))};
+                    },
+                    [&] {
+                      const ValueId v2 = b.insert(init, {idx}, b.constant(1.0));
+                      return std::vector<ValueId>{
+                          v2, add(b, c[1], b.constant(1.0))};
+                    });
+                return br;
+              });
+          b.target_add(out[1]);
+        },
+        cues);
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("write-only carried slot dropped", loop_n_out(after), 1);
+    expect_count("write-only inserts dropped", count(after, OpKind::Insert), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, {0.3});
+    const auto ra = evaluate(*ca, {0.3});
+    expect_true("write-only parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("drop write-only carried slot", before, after,
+                 {{0.3}, {-1.2}});
+  }
+  // 2. Unproven index on dead Insert keeps a kMayThrow | kKeepUnread Extract
+  //    bounds check so out-of-range behavior is preserved.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId idx = b.data(Type::scalar(Elem::I32), 0);
+          const ValueId init = b.constant_vec({0.0, 0.0, 0.0, 0.0});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2), {init},
+              [&](ValueId, const std::vector<ValueId>& c) {
+                const ValueId v1 = b.insert(c[0], {idx}, th);
+                b.module().or_op_flags(
+                    OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+                    kMayThrow);
+                return std::vector<ValueId>{v1};
+              });
+          (void)out;
+          b.target_add(th);
+        },
+        {9.0});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("unproven write-only slot dropped", loop_n_out(after), 0);
+    expect_count("unproven write-only inserts dropped",
+                 count(after, OpKind::Insert), 0);
+    bool saw_guard = false;
+    for (uint32_t i = 0; i < after.m.num_ops(); ++i) {
+      const Op& op = after.m.op(OpId{i});
+      if (op.kind == OpKind::Extract && (op.flags & kMayThrow) &&
+          (op.flags & kKeepUnread))
+        saw_guard = true;
+    }
+    expect_true("bounds check guard preserved", saw_guard);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, {0.5});
+    const auto ra = evaluate(*ca, {0.5});
+    expect_true("out-of-range throw preserved", rb.threw && ra.threw);
+  }
+}
+
+void test_inline_short_concat_cumsum_lse() {
+  auto make_cumsum_site = [](Builder& b, int32_t len, bool is_2d = false) {
+    KernelSite site;
+    const std::vector<int32_t> idata =
+        is_2d ? std::vector<int32_t>{1, len, 1} : std::vector<int32_t>{};
+    if (!bind_kernel_site(OP_CUMSUM, 0, {len}, len, idata, nullptr, &site))
+      throw std::runtime_error("no OP_CUMSUM kernel");
+    site.adjoint_mask = 1;
+    return b.add_site(std::move(site));
+  };
+  // 1. Short 1D OP_CUMSUM + Concat + dynamic Extract + LogSumExp inside a For
+  //    loop (acat pattern): OP_CUMSUM, Concat, and Reduce all disappear and
+  //    the loop matches exact lp/grad (within 1e-14 for short-LSE
+  //    reassociation).
+  {
+    const std::vector<double> ys = {0.0, 2.0, 1.0, 3.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId mu = b.param(Type::scalar());
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId y = b.data(Type::vec(4), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          b.for_loop(i32(b, 0), i32(b, 3), {},
+                     [&](ValueId t, const std::vector<ValueId>&) {
+                       const ValueId idx =
+                           b.cast(CastOp::ToI32, b.extract(y, {t}));
+                       const ValueId diff = b.binary(BinaryOp::Sub, mu, th);
+                       const ValueId cs =
+                           b.call_kernel(sid, {diff}, {Type::vec(3)})[0];
+                       const ValueId p = b.concat({b.constant(0.0), cs});
+                       const ValueId picked = b.extract(p, {idx});
+                       const ValueId lse = b.reduce(ReduceOp::LogSumExp, p);
+                       b.target_add(b.binary(BinaryOp::Sub, picked, lse));
+                       return std::vector<ValueId>{};
+                     });
+        },
+        ys);
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("acat cumsum concat gone", count(after, OpKind::Concat), 0);
+    expect_count("acat cumsum call gone", count(after, OpKind::CallKernel), 0);
+    expect_count("acat cumsum lse gone", count(after, OpKind::Reduce), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const std::vector<double> p0 = {0.4, -0.5, 0.2, 1.1};
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("acat parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("inline short concat cumsum lse (acat)", before, after,
+                 {p0, {-1.2, 0.3, -0.8, 0.5}}, /*rtol=*/1e-14);
+  }
+  // 2. Constant-offset Gather feeding Binary feeding OP_CUMSUM (acat_cs
+  //    pattern): Gather, OP_CUMSUM, Concat, and Reduce all disappear and
+  //    kMayThrow moves to the scalar Extracts.
+  {
+    const std::vector<double> ys = {0.0, 3.0, 1.0, 2.0};
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId mu = b.param(Type::scalar());
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId tbl = b.param(Type::vec(12));
+          const ValueId y = b.data(Type::vec(4), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId offs = b.constant_vec({0.0, 4.0, 8.0});
+          b.module().types[offs.v] = Type::vec(3, Elem::I32);
+          b.for_loop(
+              i32(b, 0), i32(b, 3), {},
+              [&](ValueId t, const std::vector<ValueId>&) {
+                const ValueId idx = b.cast(CastOp::ToI32, b.extract(y, {t}));
+                const ValueId gidx = b.binary(BinaryOp::IAdd, offs, t);
+                const ValueId gv = b.gather(tbl, gidx);
+                b.module().or_op_flags(
+                    OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+                    kMayThrow);
+                const ValueId diff = b.binary(BinaryOp::Sub, mu,
+                                              b.binary(BinaryOp::Sub, th, gv));
+                const ValueId cs =
+                    b.call_kernel(sid, {diff}, {Type::vec(3)})[0];
+                const ValueId p = b.concat({b.constant(0.0), cs});
+                const ValueId picked = b.extract(p, {idx});
+                const ValueId lse = b.reduce(ReduceOp::LogSumExp, p);
+                b.target_add(b.binary(BinaryOp::Sub, picked, lse));
+                return std::vector<ValueId>{};
+              });
+        },
+        ys);
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("acat_cs gather gone", count(after, OpKind::Gather), 0);
+    expect_count("acat_cs concat gone", count(after, OpKind::Concat), 0);
+    expect_count("acat_cs cumsum call gone", count(after, OpKind::CallKernel),
+                 0);
+    expect_count("acat_cs lse gone", count(after, OpKind::Reduce), 0);
+    std::vector<double> p0(16, 0.1);
+    p0[0] = 0.3;
+    p0[1] = -0.2;
+    p0[2] = 0.5;
+    p0[3] = 0.9;
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("acat_cs parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("inline short concat cumsum lse (acat_cs)", before, after,
+                 {p0}, /*rtol=*/1e-14);
+  }
+  // 3. Unproven out-of-range Extract index keeps a kMayThrow | kKeepUnread
+  //    guard and preserves throwing behavior.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId idx = b.data(Type::scalar(Elem::I32), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId cs = b.call_kernel(sid, {th}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          const ValueId picked = b.extract(p, {idx});
+          b.module().or_op_flags(
+              OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+          b.target_add(picked);
+        },
+        {9.0});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("oob cumsum concat gone", count(after, OpKind::Concat), 0);
+    expect_count("oob cumsum call gone", count(after, OpKind::CallKernel), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, {0.1, 0.2, 0.3});
+    const auto ra = evaluate(*ca, {0.1, 0.2, 0.3});
+    expect_true("oob extract throw preserved", rb.threw && ra.threw);
+  }
+  // 4. 2D OP_CUMSUM (idata.size() == 3) is left untouched.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(3));
+          const uint32_t sid = make_cumsum_site(b, 3, /*is_2d=*/true);
+          const ValueId cs = b.call_kernel(sid, {th}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          b.target_add(b.reduce(ReduceOp::LogSumExp, p));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("2d cumsum kept", count(after, OpKind::CallKernel), 1);
+    expect_count("2d cumsum concat kept", count(after, OpKind::Concat), 1);
+  }
+  // 5. Length-1 rank-1 broadcast operand (both param vec(1) and length-1
+  //    kMayThrow Gather) feeding Binary -> OP_CUMSUM reads lane 0 instead of
+  //    OOB lane k.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId v1 = b.param(Type::vec(1));
+          const ValueId th = b.param(Type::vec(3));
+          const ValueId tbl = b.param(Type::vec(4));
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId off1 = b.constant_vec({0.0});
+          b.module().types[off1.v] = Type::vec(1, Elem::I32);
+          b.for_loop(
+              i32(b, 0), i32(b, 3), {},
+              [&](ValueId t, const std::vector<ValueId>&) {
+                const ValueId gidx = b.binary(BinaryOp::IAdd, off1, t);
+                const ValueId g1 = b.gather(tbl, gidx);
+                b.module().or_op_flags(
+                    OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+                    kMayThrow);
+                const ValueId s = b.binary(BinaryOp::Add,
+                                           b.binary(BinaryOp::Add, th, v1), g1);
+                const ValueId cs = b.call_kernel(sid, {s}, {Type::vec(3)})[0];
+                const ValueId p = b.concat({b.constant(0.0), cs});
+                b.target_add(b.reduce(ReduceOp::LogSumExp, p));
+                return std::vector<ValueId>{};
+              });
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("len1 broadcast gather gone", count(after, OpKind::Gather), 0);
+    expect_count("len1 broadcast concat gone", count(after, OpKind::Concat), 0);
+    expect_count("len1 broadcast cumsum gone", count(after, OpKind::CallKernel),
+                 0);
+    expect_count("len1 broadcast lse gone", count(after, OpKind::Reduce), 0);
+    const std::vector<double> p0 = {0.25, -0.4, 0.3, 0.7, 0.1, -0.2, 0.5, 0.8};
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("len1 broadcast parity evaluates without throwing",
+                !rb.threw && !ra.threw);
+    check_parity("inline short concat cumsum lse (len1 broadcast)", before,
+                 after, {p0, {-0.5, 0.1, -0.2, 0.6, 0.4, 0.2, -0.1, 0.3}},
+                 /*rtol=*/1e-14);
+  }
+  // 6. Effectful op between a kMayThrow Gather and OP_CUMSUM keeps the Gather
+  //    in place so the bounds error still fires before the print.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId tbl = b.param(Type::vec(4));
+          const ValueId base = b.data(Type::scalar(Elem::I32), 0);
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId offs = b.constant_vec({0.0, 1.0, 2.0});
+          b.module().types[offs.v] = Type::vec(3, Elem::I32);
+          const ValueId gidx = b.binary(BinaryOp::IAdd, offs, base);
+          const ValueId gv = b.gather(tbl, gidx);
+          b.module().or_op_flags(
+              OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+          b.print("after gather", {base});
+          const ValueId cs = b.call_kernel(sid, {gv}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          b.target_add(b.reduce(ReduceOp::LogSumExp, p));
+        },
+        {9.0});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("effect barrier keeps gather", count(after, OpKind::Gather),
+                 1);
+    bool gather_may_throw = false;
+    for (uint32_t i = 0; i < after.m.num_ops(); ++i) {
+      const Op& op = after.m.op(OpId{i});
+      if (op.kind == OpKind::Gather)
+        gather_may_throw = (op.flags & kMayThrow) != 0;
+    }
+    expect_true("effect barrier keeps gather kMayThrow", gather_may_throw);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const std::vector<double> p0 = {0.1, 0.2, 0.3, 0.4};
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("effect barrier preserves throw before print",
+                rb.threw && ra.threw && rb.prints == ra.prints);
+  }
+  // 7. Binary tie-breaking law (e.g. Fmax law=1) is preserved when
+  //    scalarized into OP_CUMSUM + Concat + Sum.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(3));
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId fm = b.binary(BinaryOp::Fmax, x, b.constant(0.0), 1);
+          const ValueId cs = b.call_kernel(sid, {fm}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          b.target_add(b.reduce(ReduceOp::Sum, p));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("fmax cumsum concat gone", count(after, OpKind::Concat), 0);
+    expect_count("fmax cumsum call gone", count(after, OpKind::CallKernel), 0);
+    expect_count("fmax cumsum sum gone", count(after, OpKind::Reduce), 0);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const std::vector<double> p0 = {0.0, 0.0, 0.0};
+    const auto rb = evaluate(*cb, p0);
+    const auto ra = evaluate(*ca, p0);
+    expect_true("fmax cumsum law=1 evaluates without throwing",
+                !rb.threw && !ra.threw);
+    expect_true("fmax cumsum law=1 gradient is [3, 2, 1]",
+                rb.grad.size() == 3 && ra.grad.size() == 3 &&
+                    rb.grad[0] == 3.0 && rb.grad[1] == 2.0 &&
+                    rb.grad[2] == 1.0 && ra.grad == rb.grad);
+    check_parity("inline short concat cumsum sum (fmax law=1)", before, after,
+                 {p0, {-1.0, 0.0, 2.0}}, /*rtol=*/1e-14);
+  }
+  // 8. A kKeepUnread consumer (e.g. pinned unread LogSumExp) blocks rewriting
+  //    so kKeepUnread is never dropped.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(3));
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId cs = b.call_kernel(sid, {x}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          (void)b.reduce(ReduceOp::LogSumExp, p);
+          b.module().or_op_flags(
+              OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+              kKeepUnread);
+          b.target_add(b.reduce(ReduceOp::Sum, p));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("keep-unread cumsum concat kept", count(after, OpKind::Concat),
+                 1);
+    expect_count("keep-unread cumsum call kept",
+                 count(after, OpKind::CallKernel), 1);
+    expect_count("keep-unread cumsum reduces kept",
+                 count(after, OpKind::Reduce), 2);
+    bool lse_kept_unread = false;
+    for (uint32_t i = 0; i < after.m.num_ops(); ++i) {
+      const Op& op = after.m.op(OpId{i});
+      if (op.kind == OpKind::Reduce && (ReduceOp)op.sub == ReduceOp::LogSumExp)
+        lse_kept_unread = (op.flags & kKeepUnread) != 0;
+    }
+    expect_true("keep-unread flag preserved on LogSumExp", lse_kept_unread);
+  }
+}
+
+void test_reroll_heavy_additive_tail() {
+  constexpr int kLanes = 40;
+  auto make_prog = [](int mode) {
+    // mode 0: kept - tail, mode 1: tail + kept, mode 2: tail - kept (rejected).
+    return build([mode](Builder& b) {
+      const ValueId mu = b.param(Type::vec(kLanes));
+      const ValueId phi = b.param(Type::scalar());
+      for (int i = 0; i < kLanes; ++i) {
+        const ValueId mui = b.extract(mu, {i32(b, i)});
+        KernelSite site;
+        if (!bind_kernel_site(OP_NEG_BINOMIAL_2_LPMF,
+                              DensityMode{7, false, false}.byte(), {1, 1}, 1,
+                              {(i % 4) + 1}, nullptr, &site))
+          throw std::logic_error("missing neg_binomial_2_lpmf");
+        site.adjoint_mask = 3u;
+        const ValueId nb =
+            b.call_kernel(b.add_site(site), {mui, phi}, {Type::scalar()})[0];
+        const ValueId ratio = b.binary(BinaryOp::Div, phi, add(b, mui, phi));
+        const ValueId pw = b.binary(BinaryOp::Pow, ratio, phi);
+        const ValueId tail = b.unary(UnaryOp::Log1m, pw);
+        const ValueId term = mode == 0   ? b.binary(BinaryOp::Sub, nb, tail)
+                             : mode == 1 ? add(b, tail, nb)
+                                         : b.binary(BinaryOp::Sub, tail, nb);
+        b.target_add(term);
+      }
+    });
+  };
+  std::vector<double> mu_val(kLanes);
+  for (int i = 0; i < kLanes; ++i) mu_val[(size_t)i] = 0.5 + 0.1 * i;
+  std::vector<double> flat = mu_val;
+  flat.push_back(2.5);
+  std::vector<double> flat2 = mu_val;
+  flat2.push_back(1.2);
+  const std::vector<std::vector<double>> inputs{flat, flat2};
+
+  // mode 0: Sub(kept, tail) -> vectorizes tail, recombines per lane.
+  {
+    const Prog before = make_prog(0);
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail Sub(kept,tail) rewritten", n, 1);
+    expect_count("heavy tail Sub: scalar nb kept",
+                 count(after, OpKind::CallKernel), kLanes);
+    expect_count("heavy tail Sub: 1 vector Pow",
+                 count(after, OpKind::Binary, BinaryOp::Pow), 1);
+    expect_count("heavy tail Sub: 1 vector Log1m",
+                 count(after, OpKind::Unary, UnaryOp::Log1m), 1);
+    expect_count("heavy tail Sub: 0 pairwise Sum",
+                 count(after, OpKind::Reduce, ReduceOp::Sum), 0);
+    expect_count("heavy tail Sub: 0 Neg",
+                 count(after, OpKind::Unary, UnaryOp::Neg), 0);
+    expect_count("heavy tail Sub: TargetAdd count",
+                 count(after, OpKind::TargetAdd), kLanes);
+    check_parity("heavy tail Sub(kept,tail)", before, after, inputs, 1e-13);
+    check_parity("heavy tail Sub(kept,tail) jit", before, after, inputs, 1e-13,
+                 true);
+  }
+  // mode 1: Add(tail, kept) -> vectorizes lhs tail, recombines per lane.
+  {
+    const Prog before = make_prog(1);
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail Add(tail,kept) rewritten", n, 1);
+    expect_count("heavy tail Add: scalar nb kept",
+                 count(after, OpKind::CallKernel), kLanes);
+    expect_count("heavy tail Add: 1 vector Pow",
+                 count(after, OpKind::Binary, BinaryOp::Pow), 1);
+    expect_count("heavy tail Add: 0 pairwise Sum",
+                 count(after, OpKind::Reduce, ReduceOp::Sum), 0);
+    expect_count("heavy tail Add: 0 Neg",
+                 count(after, OpKind::Unary, UnaryOp::Neg), 0);
+    expect_count("heavy tail Add: TargetAdd count",
+                 count(after, OpKind::TargetAdd), kLanes);
+    check_parity("heavy tail Add(tail,kept)", before, after, inputs, 1e-13);
+    check_parity("heavy tail Add(tail,kept) jit", before, after, inputs, 1e-13,
+                 true);
+  }
+  // mode 2: Sub(tail, kept) -> must NOT split lhs tail of Sub.
+  {
+    const Prog before = make_prog(2);
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail Sub(tail,kept) rejected", n, 0);
+    expect_count("heavy tail Sub(tail,kept): Pow kept",
+                 count(after, OpKind::Binary, BinaryOp::Pow), kLanes);
+  }
+  // mode 3: large lane-local cancelling terms (+1e307 - exp(log(1e307))) must
+  // stay finite rather than overflowing separate sums into +inf - inf = NaN.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId phi = b.param(Type::scalar());
+      const ValueId xs = b.param(Type::vec(kLanes));
+      for (int i = 0; i < kLanes; ++i) {
+        KernelSite site;
+        if (!bind_kernel_site(OP_NEG_BINOMIAL_2_LPMF,
+                              DensityMode{7, false, false}.byte(), {1, 1}, 1,
+                              {(i % 4) + 1}, nullptr, &site))
+          throw std::logic_error("missing neg_binomial_2_lpmf");
+        site.adjoint_mask = 3u;
+        const ValueId nb = b.call_kernel(
+            b.add_site(site), {b.constant(1.0), phi}, {Type::scalar()})[0];
+        const ValueId xi = b.extract(xs, {i32(b, i)});
+        const ValueId kept = add(b, nb, xi);
+        const ValueId tail = b.unary(UnaryOp::Exp, b.unary(UnaryOp::Log, xi));
+        b.target_add(b.binary(BinaryOp::Sub, kept, tail));
+      }
+    });
+    std::vector<double> big(1 + kLanes);
+    big[0] = 2.0;
+    for (int i = 0; i < kLanes; ++i) big[1 + (size_t)i] = 1e307 + i * 1e305;
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail cancelling rewritten", n, 1);
+    expect_count("heavy tail cancelling: scalar nb kept",
+                 count(after, OpKind::CallKernel), kLanes);
+    expect_count("heavy tail cancelling: 1 vector Exp",
+                 count(after, OpKind::Unary, UnaryOp::Exp), 1);
+    expect_count("heavy tail cancelling: 1 vector Log",
+                 count(after, OpKind::Unary, UnaryOp::Log), 1);
+    expect_count("heavy tail cancelling: 0 pairwise Sum",
+                 count(after, OpKind::Reduce, ReduceOp::Sum), 0);
+    expect_count("heavy tail cancelling: TargetAdd count",
+                 count(after, OpKind::TargetAdd), kLanes);
+    check_parity("heavy tail cancelling", before, after, {big}, 1e-13);
+    check_parity("heavy tail cancelling jit", before, after, {big}, 1e-13,
+                 true);
+  }
+  // Interleaved unrelated TargetAdd between lanes prevents moving TargetAdds.
+  {
+    const Prog before = build([](Builder& b) {
+      const ValueId mu = b.param(Type::vec(kLanes));
+      const ValueId phi = b.param(Type::scalar());
+      for (int i = 0; i < kLanes; ++i) {
+        const ValueId mui = b.extract(mu, {i32(b, i)});
+        KernelSite site;
+        if (!bind_kernel_site(OP_NEG_BINOMIAL_2_LPMF,
+                              DensityMode{7, false, false}.byte(), {1, 1}, 1,
+                              {(i % 4) + 1}, nullptr, &site))
+          throw std::logic_error("missing neg_binomial_2_lpmf");
+        site.adjoint_mask = 3u;
+        const ValueId nb =
+            b.call_kernel(b.add_site(site), {mui, phi}, {Type::scalar()})[0];
+        const ValueId ratio = b.binary(BinaryOp::Div, phi, add(b, mui, phi));
+        const ValueId pw = b.binary(BinaryOp::Pow, ratio, phi);
+        const ValueId tail = b.unary(UnaryOp::Log1m, pw);
+        b.target_add(b.binary(BinaryOp::Sub, nb, tail));
+        if (i == kLanes / 2) b.target_add(phi);
+      }
+    });
+    Prog after = before;
+    const int n = pass_reroll_densities(after.m, after.fn);
+    expect_count("heavy tail interleaved TargetAdd rejected", n, 0);
+    expect_count("heavy tail interleaved: Pow kept",
+                 count(after, OpKind::Binary, BinaryOp::Pow), kLanes);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1584,5 +2320,13 @@ int main() {
            test_merge_check_loops_keeps_proved_domains},
           {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
           {"sroa_const_index_concat_free", test_sroa_const_index_concat_free},
+          {"inline_short_concat_sums", test_inline_short_concat_sums},
+          {"local_short_lse_dead_drop_chain",
+           test_local_short_lse_dead_drop_chain},
+          {"dead_extract_after_insert", test_dead_extract_after_insert},
+          {"drop_write_only_carried_slots", test_drop_write_only_carried_slots},
+          {"inline_short_concat_cumsum_lse",
+           test_inline_short_concat_cumsum_lse},
+          {"reroll_heavy_additive_tail", test_reroll_heavy_additive_tail},
       });
 }

@@ -21,9 +21,10 @@
 // (1); Side is OnTheLeft (1) or OnTheRight (2); Mode is Lower (1), Upper (2),
 // UnitLower (5) or UnitUpper (6).
 //
-// General matrix-vector products (general_matrix_vector_product) are left
-// out on purpose: their run() is inline, and the hot kernels call them on
-// small matrices, so they stay where GCC can specialize them per caller.
+// General matrix-vector products (general_matrix_vector_product) are included
+// for the five double storage/version combinations used across the runtime so
+// GCC emits one shared out-of-line copy instead of duplicating ~110 KB across
+// dozens of translation units, while run() stays visible in Eigen's header.
 //
 // Only GCC and Clang (including MinGW and Emscripten) use the declarations.
 // Under MSVC, which treats explicit instantiation of inline members
@@ -32,6 +33,24 @@
 #define STANLI_EIGEN_INSTANCES_HPP
 
 #include <stan/math/prim/fun/Eigen.hpp>
+
+#include <cstdint>
+
+namespace stanli {
+
+// Canonical column-major dense double GEMM:
+//   out = beta * out + alpha * op(a) * op(b)
+// where out is m x n (ldc = m), op(a) is m x k, and op(b) is k x n.
+// Dispatches through the single general_matrix_matrix_product instantiation
+// per (trans_a, trans_b) pair compiled in eigen_instances.cpp so callers
+// do not duplicate generic_product_impl/dense_assignment_loop_impl for
+// each Map/const/Transpose/UnaryOp expression type.
+void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
+                      const double* a, int64_t lda, bool trans_a,
+                      const double* b, int64_t ldb, bool trans_b, double alpha,
+                      double beta);
+
+}  // namespace stanli
 
 #if defined(__GNUC__) && !defined(_MSC_VER)
 
@@ -54,13 +73,34 @@
                                              0, false, 0, 1, 2, 0>)           \
   X(partial_lu_impl<double, 0, int, Dynamic>)                                 \
   X(partial_lu_impl<double, 1, int, Dynamic>)                                 \
+  X(general_matrix_vector_product<                                            \
+      Index, double, const_blas_data_mapper<double, Index, 0>, 0, false,      \
+      double, const_blas_data_mapper<double, Index, 0>, false, 0>)            \
+  X(general_matrix_vector_product<                                            \
+      Index, double, const_blas_data_mapper<double, Index, 0>, 0, false,      \
+      double, const_blas_data_mapper<double, Index, 1>, false, 0>)            \
+  X(general_matrix_vector_product<                                            \
+      Index, double, const_blas_data_mapper<double, Index, 0>, 0, false,      \
+      double, const_blas_data_mapper<double, Index, 1>, false, 1>)            \
+  X(general_matrix_vector_product<                                            \
+      Index, double, const_blas_data_mapper<double, Index, 1>, 1, false,      \
+      double, const_blas_data_mapper<double, Index, 0>, false, 0>)            \
+  X(general_matrix_vector_product<                                            \
+      Index, double, const_blas_data_mapper<double, Index, 1>, 1, false,      \
+      double, const_blas_data_mapper<double, Index, 1>, false, 1>)            \
   X(product_triangular_matrix_matrix<double, Index, 1, false, 0, false, 0,    \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 1, false, 0, false, 1,    \
                                      false, 0, 1, 0>)                         \
   X(product_triangular_matrix_matrix<double, Index, 1, false, 1, false, 0,    \
                                      false, 0, 1, 0>)                         \
   X(product_triangular_matrix_matrix<double, Index, 1, true, 0, false, 0,     \
                                      false, 0, 1, 0>)                         \
   X(product_triangular_matrix_matrix<double, Index, 1, true, 0, false, 1,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 1, true, 1, false, 0,     \
+                                     false, 0, 1, 0>)                         \
+  X(product_triangular_matrix_matrix<double, Index, 2, false, 0, false, 0,    \
                                      false, 0, 1, 0>)                         \
   X(product_triangular_matrix_matrix<double, Index, 2, false, 0, false, 1,    \
                                      false, 0, 1, 0>)                         \
@@ -93,14 +133,9 @@
   X(triangular_solve_matrix<double, Index, 2, 1, false, 1, 0, 1>)             \
   X(triangular_solve_matrix<double, Index, 2, 2, false, 1, 0, 1>)             \
   X(triangular_solve_matrix<double, Index, 2, 5, false, 0, 0, 1>)             \
-  X(triangular_solve_matrix<double, Index, 2, 6, false, 0, 0, 1>)             \
-  X(triangular_solve_matrix<double, Index, 2, 6, false, 1, 0, 1>)             \
   X(triangular_solve_vector<double, double, Index, 1, 1, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 1, false, 1>)           \
   X(triangular_solve_vector<double, double, Index, 1, 2, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 2, false, 1>)           \
   X(triangular_solve_vector<double, double, Index, 1, 5, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 6, false, 1>)           \
   X(householder_qr_inplace_blocked<Matrix<double, Dynamic, Dynamic>,          \
                                    Matrix<double, Dynamic, 1>, double, true>)
 

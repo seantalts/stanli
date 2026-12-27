@@ -208,9 +208,12 @@ def check_metrics(work):
             # Stan's covariance estimate is symmetric up to rounding.
             assert math.isclose(rows[0][1], rows[1][0], rel_tol=1e-12)
         assert len(f.rows) == 20
-    # A metric file starts the chain there, with adaptation off.
+    # A metric file starts the chain there, with adaptation off, ignoring
+    # CmdStan metadata fields alongside inv_metric.
     metric_file = work / "metric.json"
-    metric_file.write_text(json.dumps({"inv_metric": [0.5, 0.25]}))
+    metric_file.write_text(json.dumps(
+        {"stepsize": 0.3, "metric_type": "diag_e",
+         "inv_metric": [0.5, 0.25]}))
     out = work / "fixed_metric.csv"
     run(work / "m.stan", work / "d.json", "sample", "num_samples=10",
         "num_warmup=0", "adapt", "engaged=0", "algorithm=hmc",

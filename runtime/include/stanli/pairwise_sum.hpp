@@ -20,6 +20,13 @@
 #include <cmath>
 #include <cstdint>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__SSE2__) || defined(__x86_64__) || \
+    defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 namespace stanli {
 
 inline constexpr int64_t kPairwiseBlock = 8;
@@ -87,6 +94,23 @@ double pairwise_sum(int64_t begin, int64_t end, const Term& term) {
 // block_math.cpp) so plain array and dot callers share one unrolled copy.
 double pairwise_sum(const double* x, int64_t n);
 double pairwise_dot(const double* a, const double* b, int64_t n);
+double pairwise_neg_sum(const double* x, int64_t n);
+double pairwise_masked_rev_dot(const double* a, const double* b,
+                               const double* mask, int64_t n);
+double pairwise_sum_fn(int64_t begin, int64_t end,
+                       double (*fn)(const void*, int64_t), const void* ctx);
+
+// Non-templated callback wrapper preserving exact pairwise_sum halving order
+// without duplicating 29 inlined copies of cold/branchy lambdas per caller.
+template <typename Term>
+inline double pairwise_sum_cb(int64_t begin, int64_t end, const Term& term) {
+  return pairwise_sum_fn(
+      begin, end,
+      [](const void* ctx, int64_t i) -> double {
+        return (*static_cast<const Term*>(ctx))(i);
+      },
+      &term);
+}
 
 // Reuse canonical Knuth TwoSum primitives from block_math_prim.hpp.
 using block_math::two_sum_error;
@@ -195,6 +219,26 @@ inline void add_dot(double& acc, int64_t n, const double* a, const double* b) {
   acc += pairwise_dot(a, b, n);
 }
 
+inline void add_neg_sum(double& acc, int64_t n, const double* x) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t i = 0; i < n; ++i) acc += -x[i];
+    return;
+  }
+  acc += pairwise_neg_sum(x, n);
+}
+
+inline void add_masked_rev_dot(double& acc, int64_t n, const double* a,
+                               const double* b, const double* mask) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t j = 0; j < n; ++j) {
+      const int64_t k = n - 1 - j;
+      acc += mask[k] != 0.0 ? a[k] * b[k] : 0.0;
+    }
+    return;
+  }
+  acc += pairwise_masked_rev_dot(a, b, mask, n);
+}
+
 // acc += term(0) + ... + term(n - 1). A short sum goes into acc one term at a
 // time; a longer one is summed pairwise and added once.
 template <typename Term>
@@ -245,59 +289,202 @@ inline int64_t scatter_add_run(double* slots, double* comp, int64_t k,
   return k;
 }
 
+// Shared lane-independent Knuth TwoSum step parameterized by vector add/sub.
+template <typename Vec, typename AddFn, typename SubFn>
+[[gnu::always_inline]] inline void two_sum_into_vec(Vec& sum, Vec b, Vec& error,
+                                                    AddFn add,
+                                                    SubFn sub) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const Vec next = add(sum, b);
+  const Vec b_part = sub(next, sum);
+  error = add(error, add(sub(sum, sub(next, b_part)), sub(b, b_part)));
+  sum = next;
+}
+
+// Four-lane sum-first / error-second update over disjoint lane slices so
+// store-to-load forwarding on small n_slots only waits for one fadd instead of
+// the full TwoSum error chain.
+[[gnu::always_inline]] inline void scatter_add_4lane_step(
+    double* __restrict__ s0p, double* __restrict__ s1p,
+    double* __restrict__ s2p, double* __restrict__ s3p,
+    double* __restrict__ e0p, double* __restrict__ e1p,
+    double* __restrict__ e2p, double* __restrict__ e3p, int64_t s0, int64_t s1,
+    int64_t s2, int64_t s3, double b0, double b1, double b2,
+    double b3) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double a0 = s0p[s0], a1 = s1p[s1], a2 = s2p[s2], a3 = s3p[s3];
+  const double n0 = a0 + b0, n1 = a1 + b1, n2 = a2 + b2, n3 = a3 + b3;
+  s0p[s0] = n0;
+  s1p[s1] = n1;
+  s2p[s2] = n2;
+  s3p[s3] = n3;
+  e0p[s0] += two_sum_error(a0, b0, n0);
+  e1p[s1] += two_sum_error(a1, b1, n1);
+  e2p[s2] += two_sum_error(a2, b2, n2);
+  e3p[s3] += two_sum_error(a3, b3, n3);
+}
+
+// O(1) run-structure check for scatter_add_comp. For short arrays, checks the
+// first four elements; for longer arrays, samples 16 evenly spaced 4-element
+// windows so random survey rows that happen to start with a short repeat
+// (e.g. [1, 1, 1, 1, 3, ...]) are routed to the laned scatter instead of the
+// serial run loop.
+template <typename Slot>
+[[gnu::always_inline]] inline bool is_scatter_run_structured(int64_t n,
+                                                             const Slot& slot) {
+  if (n < 2) return false;
+  if (n < 32) {
+    return static_cast<int64_t>(slot(0)) == static_cast<int64_t>(slot(1)) ||
+           (n >= 4 &&
+            (static_cast<int64_t>(slot(1)) == static_cast<int64_t>(slot(2)) ||
+             static_cast<int64_t>(slot(2)) == static_cast<int64_t>(slot(3))));
+  }
+  const int64_t step = (n - 4) / 15;
+  int hits = 0;
+  for (int i = 0; i < 16; ++i) {
+    const int64_t pos = i * step;
+    const auto s0 = static_cast<uint64_t>(static_cast<int64_t>(slot(pos)));
+    const uint64_t diff =
+        (s0 ^ static_cast<uint64_t>(static_cast<int64_t>(slot(pos + 1)))) |
+        (s0 ^ static_cast<uint64_t>(static_cast<int64_t>(slot(pos + 2)))) |
+        (s0 ^ static_cast<uint64_t>(static_cast<int64_t>(slot(pos + 3))));
+    hits += (diff == 0);
+  }
+  return hits >= 9;
+}
+
 template <typename Slot, typename Value>
 [[gnu::always_inline]] inline int64_t accumulate_run_4lane(
     int64_t k, int64_t n, int64_t run, const Slot& slot, const Value& value,
     double (&c)[kScatterLanes], double (&e)[kScatterLanes]) {
   constexpr int L = kScatterLanes;
+  const auto r = static_cast<uint64_t>(run);
+  const auto next_all_run = [&]() {
+    return k + L <= n &&
+           ((static_cast<uint64_t>(static_cast<int64_t>(slot(k))) ^ r) |
+            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 1))) ^ r) |
+            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 2))) ^ r) |
+            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 3))) ^ r)) ==
+               0;
+  };
+#if defined(__aarch64__) || defined(_M_ARM64)
+  constexpr auto add = [](float64x2_t x, float64x2_t y) {
+    return vaddq_f64(x, y);
+  };
+  constexpr auto sub = [](float64x2_t x, float64x2_t y) {
+    return vsubq_f64(x, y);
+  };
+  float64x2_t c01 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
+  float64x2_t e01 = vdupq_n_f64(0.0), e23 = vdupq_n_f64(0.0);
+  do {
+    const float64x2_t v01 = {value(k), value(k + 1)};
+    const float64x2_t v23 = {value(k + 2), value(k + 3)};
+    two_sum_into_vec(c01, v01, e01, add, sub);
+    two_sum_into_vec(c23, v23, e23, add, sub);
+    k += L;
+  } while (next_all_run());
+  vst1q_f64(c, c01);
+  vst1q_f64(c + 2, c23);
+  vst1q_f64(e, e01);
+  vst1q_f64(e + 2, e23);
+#elif defined(__AVX2__)
+  constexpr auto add = [](__m256d x, __m256d y) { return _mm256_add_pd(x, y); };
+  constexpr auto sub = [](__m256d x, __m256d y) { return _mm256_sub_pd(x, y); };
+  __m256d cv = _mm256_setzero_pd(), ev = _mm256_setzero_pd();
+  do {
+    const __m256d vv =
+        _mm256_set_pd(value(k + 3), value(k + 2), value(k + 1), value(k));
+    two_sum_into_vec(cv, vv, ev, add, sub);
+    k += L;
+  } while (next_all_run());
+  _mm256_storeu_pd(c, cv);
+  _mm256_storeu_pd(e, ev);
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  constexpr auto add = [](__m128d x, __m128d y) { return _mm_add_pd(x, y); };
+  constexpr auto sub = [](__m128d x, __m128d y) { return _mm_sub_pd(x, y); };
+  __m128d c01 = _mm_setzero_pd(), c23 = _mm_setzero_pd();
+  __m128d e01 = _mm_setzero_pd(), e23 = _mm_setzero_pd();
+  do {
+    const __m128d v01 = _mm_set_pd(value(k + 1), value(k));
+    const __m128d v23 = _mm_set_pd(value(k + 3), value(k + 2));
+    two_sum_into_vec(c01, v01, e01, add, sub);
+    two_sum_into_vec(c23, v23, e23, add, sub);
+    k += L;
+  } while (next_all_run());
+  _mm_storeu_pd(c, c01);
+  _mm_storeu_pd(c + 2, c23);
+  _mm_storeu_pd(e, e01);
+  _mm_storeu_pd(e + 2, e23);
+#else
   do {
     for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
     k += L;
-  } while (k + L <= n && static_cast<int64_t>(slot(k)) == run &&
-           static_cast<int64_t>(slot(k + 1)) == run &&
-           static_cast<int64_t>(slot(k + 2)) == run &&
-           static_cast<int64_t>(slot(k + 3)) == run);
+  } while (next_all_run());
+#endif
   return k;
 }
 
-template <bool Persistent, typename Slot, typename Value>
+template <bool Persistent, bool CheckRuns = true, int L = kScatterLanes,
+          typename Slot, typename Value>
 void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
                        const Slot& slot, const Value& value,
                        ScratchArena* scratch) {
-  constexpr int L = kScatterLanes;
   ScratchMark mark(scratch);
   const auto size = static_cast<size_t>(2 * L * n_slots);
   double* sum = mark.alloc_zero<double>(size);
   double* error = sum + L * n_slots;
   int64_t k = 0;
-  while (k + L <= n) {
-    int64_t s[L];
-    for (int l = 0; l < L; ++l) s[l] = static_cast<int64_t>(slot(k + l));
-    if (s[0] == s[1] && s[0] == s[2] && s[0] == s[3]) {
-      const int64_t run = s[0];
-      double c[L] = {}, e[L] = {};
-      k = accumulate_run_4lane(k, n, run, slot, value, c, e);
-      for (int l = 0; l < L; ++l) {
-        if constexpr (Persistent) {
-          two_sum_finite_into(sum[l * n_slots + run], c[l],
-                              error[l * n_slots + run]);
-          if (std::isfinite(c[l]) && std::isfinite(sum[l * n_slots + run]))
-            error[l * n_slots + run] += e[l];
-        } else {
-          two_sum_into(sum[l * n_slots + run], c[l], error[l * n_slots + run]);
-          error[l * n_slots + run] += e[l];
+  if constexpr (L == 4) {
+    while (k + L <= n) {
+      const auto s0 = static_cast<int64_t>(slot(k));
+      const auto s1 = static_cast<int64_t>(slot(k + 1));
+      const auto s2 = static_cast<int64_t>(slot(k + 2));
+      const auto s3 = static_cast<int64_t>(slot(k + 3));
+      if constexpr (CheckRuns) {
+        if (s0 == s1 && s0 == s2 && s0 == s3) {
+          const int64_t run = s0;
+          double c[4] = {}, e[4] = {};
+          k = accumulate_run_4lane(k, n, run, slot, value, c, e);
+          for (int l = 0; l < 4; ++l) {
+            if constexpr (Persistent) {
+              two_sum_finite_into(sum[l * n_slots + run], c[l],
+                                  error[l * n_slots + run]);
+              if (std::isfinite(c[l]) && std::isfinite(sum[l * n_slots + run]))
+                error[l * n_slots + run] += e[l];
+            } else {
+              two_sum_into(sum[l * n_slots + run], c[l],
+                           error[l * n_slots + run]);
+              error[l * n_slots + run] += e[l];
+            }
+          }
+          continue;
         }
       }
-      continue;
+      scatter_add_4lane_step(
+          sum, sum + n_slots, sum + 2 * n_slots, sum + 3 * n_slots, error,
+          error + n_slots, error + 2 * n_slots, error + 3 * n_slots, s0, s1, s2,
+          s3, value(k), value(k + 1), value(k + 2), value(k + 3));
+      k += 4;
     }
-    for (int l = 0; l < L; ++l)
-      two_sum_into(sum[l * n_slots + s[l]], value(k + l),
-                   error[l * n_slots + s[l]]);
-    k += L;
+  } else {
+    while (k + L <= n) {
+      for (int l = 0; l < L; ++l) {
+        const auto s = static_cast<int64_t>(slot(k + l));
+        two_sum_into(sum[l * n_slots + s], value(k + l),
+                     error[l * n_slots + s]);
+      }
+      k += L;
+    }
   }
-  for (; k < n; ++k) {
-    const auto s = static_cast<int64_t>(slot(k));
-    two_sum_into(sum[s], value(k), error[s]);
+  const int64_t rem = n - k;
+  for (int64_t i = 0; i < L && i < rem; ++i) {
+    const int64_t idx = k + i;
+    const auto s = static_cast<int64_t>(slot(idx));
+    two_sum_into(sum[s], value(idx), error[s]);
   }
   uint8_t* bad = nullptr;
   for (int64_t s = 0; s < n_slots; ++s) {
@@ -394,11 +581,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
   // accumulate each contiguous run in registers (4 independent compensated
   // lanes for runs >= 4) and fold directly into (slots[run], comp[run]),
   // avoiding both store-to-load stalls and per-tile buffer zero/flush.
-  if (n >= 2 &&
-      (static_cast<int64_t>(slot(0)) == static_cast<int64_t>(slot(1)) ||
-       (n >= 4 &&
-        (static_cast<int64_t>(slot(1)) == static_cast<int64_t>(slot(2)) ||
-         static_cast<int64_t>(slot(2)) == static_cast<int64_t>(slot(3)))))) {
+  if (is_scatter_run_structured(n, slot)) {
     int64_t k = 0;
     while (k < n) {
       const auto run = static_cast<int64_t>(slot(k));
@@ -410,20 +593,20 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         k = accumulate_run_4lane(k, n, run, slot, value, c, e);
         double sv = slots[run], ce = comp[run];
         double sv_try = sv, ce_try = ce;
-        bool lane_finite = true;
-        for (int l = 0; l < L; ++l) {
-          // A lane's error is NaN when its two-sum overflowed on a finite
-          // sum; the replay below recovers it.
-          if (!std::isfinite(c[l]) || !std::isfinite(e[l])) {
-            lane_finite = false;
-            break;
-          }
-          two_sum_finite_into(sv_try, c[l], ce_try);
-          ce_try += e[l];
-          if (!std::isfinite(sv_try) || !std::isfinite(ce_try)) {
-            lane_finite = false;
-            break;
-          }
+        double c01 = c[0], e01 = e[0];
+        two_sum_into(c01, c[1], e01);
+        e01 += e[1];
+        double c23 = c[2], e23 = e[2];
+        two_sum_into(c23, c[3], e23);
+        e23 += e[3];
+        double c_tot = c01, e_tot = e01;
+        two_sum_into(c_tot, c23, e_tot);
+        e_tot += e23;
+        bool lane_finite = std::isfinite(c_tot) && std::isfinite(e_tot);
+        if (lane_finite) {
+          two_sum_finite_into(sv_try, c_tot, ce_try);
+          ce_try += e_tot;
+          lane_finite = std::isfinite(sv_try) && std::isfinite(ce_try);
         }
         if (lane_finite) {
           while (k < n && static_cast<int64_t>(slot(k)) == run) {
@@ -453,8 +636,16 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     }
     return;
   }
-  if (n >= kScatterLanes * n_slots && n_slots <= kScatterLaneSlotsMax) {
-    scatter_add_laned<true>(slots, comp, n_slots, n, slot, value, scratch);
+  // For small slot counts (<= 64), 8 lanes fit within 8 KiB in L1 and halve
+  // same-slot store-to-load forwarding collisions vs 4 lanes.
+  if (n_slots <= 64 && n >= 8 * n_slots) {
+    scatter_add_laned<true, false, 8>(slots, comp, n_slots, n, slot, value,
+                                      scratch);
+    return;
+  }
+  if (n_slots <= kScatterLaneSlotsMax && n >= kScatterLanes * n_slots) {
+    scatter_add_laned<true, false>(slots, comp, n_slots, n, slot, value,
+                                   scratch);
     return;
   }
   // Sparse / many-slot path: single load of slot(k) per element and branchless

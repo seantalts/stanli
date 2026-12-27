@@ -6,7 +6,6 @@
 
 #include <cstdint>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace stanli {
@@ -55,35 +54,18 @@ struct FwdKey {
   uint16_t sub;
   uint8_t law;
   uint32_t aux;
-  bool operator==(const FwdKey& o) const {
-    return fn == o.fn && sub == o.sub && law == o.law && aux == o.aux;
-  }
-};
-
-struct FwdKeyHash {
-  size_t operator()(const FwdKey& k) const noexcept {
-    const uint64_t h1 = (static_cast<uint64_t>(k.sub) << 40) |
-                        (static_cast<uint64_t>(k.law) << 32) |
-                        static_cast<uint64_t>(k.aux);
-    const size_t h2 =
-        std::hash<const void*>{}(reinterpret_cast<const void*>(k.fn));
-    return std::hash<uint64_t>{}(h1) ^ (h2 * 0x9e3779b97f4a7c15ULL);
+  uint32_t id;
+  bool matches(KernelFn f, uint16_t s, uint8_t l, uint32_t a) const {
+    return fn == f && sub == s && law == l && aux == a;
   }
 };
 
 struct BwdKey {
   KernelFn fn;
   uint32_t reduce_op;
-  bool operator==(const BwdKey& o) const {
-    return fn == o.fn && reduce_op == o.reduce_op;
-  }
-};
-
-struct BwdKeyHash {
-  size_t operator()(const BwdKey& k) const noexcept {
-    const size_t h1 =
-        std::hash<const void*>{}(reinterpret_cast<const void*>(k.fn));
-    return h1 ^ (std::hash<uint32_t>{}(k.reduce_op) * 0x9e3779b97f4a7c15ULL);
+  uint32_t id;
+  bool matches(KernelFn f, uint32_t r) const {
+    return fn == f && reduce_op == r;
   }
 };
 
@@ -134,8 +116,8 @@ void lower_to_core(Module& m) {
     if (f.body.valid() && f.body.v < m.regions.size())
       strip_custom_vjps(m, f.body);
 
-  std::unordered_map<FwdKey, uint32_t, FwdKeyHash> fwd_sites;
-  std::unordered_map<BwdKey, uint32_t, BwdKeyHash> bwd_sites;
+  std::vector<FwdKey> fwd_sites;
+  std::vector<BwdKey> bwd_sites;
 
   const auto get_fwd_site = [&](uint16_t sub, uint8_t law, uint32_t aux,
                                 int64_t n) -> uint32_t {
@@ -143,9 +125,8 @@ void lower_to_core(Module& m) {
       throw std::logic_error("StanLIR: bad ReduceOp in lower_to_core");
     const KernelFn fn =
         select_reduce_fwd_kernel(static_cast<ReduceOp>(sub), law, n);
-    const FwdKey key{fn, sub, law, aux};
-    const auto it = fwd_sites.find(key);
-    if (it != fwd_sites.end()) return it->second;
+    for (const FwdKey& entry : fwd_sites)
+      if (entry.matches(fn, sub, law, aux)) return entry.id;
     const uint32_t id = static_cast<uint32_t>(m.sites.size());
     KernelSite site;
     site.noexcept_call = true;
@@ -161,7 +142,7 @@ void lower_to_core(Module& m) {
                     static_cast<int32_t>(aux)};
     }
     m.sites.push_back(std::move(site));
-    fwd_sites.emplace(key, id);
+    fwd_sites.push_back({fn, sub, law, aux, id});
     return id;
   };
 
@@ -170,9 +151,8 @@ void lower_to_core(Module& m) {
       throw std::logic_error("StanLIR: bad ReduceRule op in lower_to_core");
     const KernelFn fn =
         select_reduce_bwd_kernel(static_cast<ReduceOp>(reduce_op), n);
-    const BwdKey key{fn, reduce_op};
-    const auto it = bwd_sites.find(key);
-    if (it != bwd_sites.end()) return it->second;
+    for (const BwdKey& entry : bwd_sites)
+      if (entry.matches(fn, reduce_op)) return entry.id;
     const uint32_t id = static_cast<uint32_t>(m.sites.size());
     KernelSite site;
     site.noexcept_call = true;
@@ -193,7 +173,7 @@ void lower_to_core(Module& m) {
       site.idata = {static_cast<int32_t>(reduce_op)};
     }
     m.sites.push_back(std::move(site));
-    bwd_sites.emplace(key, id);
+    bwd_sites.push_back({fn, reduce_op, id});
     return id;
   };
 

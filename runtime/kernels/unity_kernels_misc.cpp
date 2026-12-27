@@ -7,6 +7,8 @@
 // Sources in one bundle must not define the same name in an anonymous
 // namespace. A source with a namespace-scope using-directive goes last.
 
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include "scalar_binary.cpp"        // NOLINT(bugprone-suspicious-include)
 #include "eltwise_expr.cpp"         // NOLINT(bugprone-suspicious-include)
 #include "message.cpp"              // NOLINT(bugprone-suspicious-include)

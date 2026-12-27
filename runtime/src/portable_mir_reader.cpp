@@ -33,7 +33,8 @@ using wire::kMaxTotalListItems;
 using wire::kMaxTotalStringBytes;
 using wire::kMaxValues;
 
-[[noreturn]] void fail_wire(size_t offset, const std::string& message) {
+[[noreturn]] [[gnu::noinline]] void fail_wire(size_t offset,
+                                              const char* message) {
   throw std::runtime_error("portable mir at byte " + std::to_string(offset) +
                            ": " + message);
 }
@@ -160,7 +161,7 @@ class Reader {
     return value;
   }
 
-  std::string string() {
+  [[gnu::noinline]] std::string string() {
     const uint32_t size = u32();
     if (size > kMaxStringBytes) fail("string exceeds 16777216 bytes");
     if (size > kMaxTotalStringBytes - total_string_bytes_)
@@ -173,7 +174,7 @@ class Reader {
     return std::string(value);
   }
 
-  uint32_t list_size() {
+  [[gnu::noinline]] uint32_t list_size() {
     const uint32_t size = u32();
     if (size > kMaxListItems) fail("list exceeds 1000000 items");
     // Every encoded item occupies at least one byte. Reject impossible counts
@@ -186,7 +187,7 @@ class Reader {
 
   class Depth {
    public:
-    explicit Depth(Reader& reader) : reader_(reader) {
+    [[gnu::noinline]] explicit Depth(Reader& reader) : reader_(reader) {
       if (reader_.depth_ >= 2 * nesting_limit())
         throw NestingTooDeep("portable mir: nested too deeply (more than " +
                              std::to_string(nesting_limit()) + " levels)");
@@ -201,33 +202,42 @@ class Reader {
   template <typename T, typename Read>
   std::vector<T> list(Read read) {
     Depth depth(*this);
-    const uint32_t size = list_size();
+    const uint32_t size = begin_list_count();
     std::vector<T> result;
-    if (size > kMaxTotalListItems - total_list_items_)
-      fail("decoded list items exceed " + std::to_string(kMaxTotalListItems));
-    total_list_items_ += size;
     result.reserve(size);
     for (uint32_t i = 0; i < size; ++i) result.push_back(read());
     return result;
   }
 
-  [[noreturn]] void fail(const std::string& message) const {
+  [[noreturn]] [[gnu::noinline]] void fail(const char* message) const {
     throw std::runtime_error("portable mir at byte " +
                              std::to_string(position_) + ": " + message);
+  }
+
+  [[noreturn]] [[gnu::noinline]] void fail(const std::string& message) const {
+    fail(message.c_str());
   }
 
  private:
   size_t remaining() const { return bytes_.size() - position_; }
 
-  void require(size_t count) const {
+  [[gnu::noinline]] uint32_t begin_list_count() {
+    const uint32_t size = list_size();
+    if (size > kMaxTotalListItems - total_list_items_)
+      fail("decoded list items exceed " + std::to_string(kMaxTotalListItems));
+    total_list_items_ += size;
+    return size;
+  }
+
+  [[gnu::noinline]] void require(size_t count) const {
     if (count > remaining()) fail("truncated input");
   }
 
-  void count_value() {
+  [[gnu::noinline]] void count_value() {
     if (++values_ > kMaxValues) fail("document exceeds 10000000 values");
   }
 
-  void validate_utf8(std::string_view value) const {
+  [[gnu::noinline]] void validate_utf8(std::string_view value) const {
     const auto continuation = [](unsigned char byte) {
       return (byte & 0xc0) == 0x80;
     };

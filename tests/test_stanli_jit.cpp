@@ -8,6 +8,7 @@
 // test_stanlir and test_stanlir_lower cover the ops one by one.
 #include "expect.hpp"
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
@@ -345,6 +346,210 @@ void test_permuted_yields() {
 // pow's pullback at the edges of its range: underflow, subnormal bases,
 // overflowing powers and seeds. lp = sum_k t[k] * pow(a[k], b[k]), so the
 // pullback of lane k gets the seed t[k].
+void test_log_diff_exp_edges() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  struct Case {
+    double a, b, t;
+    const char* name;
+  };
+  const Case cases[] = {
+      {-0.2, -0.4, 1.0, "hi_branch"},
+      {-0.2, -2.0, 1.0, "lo_branch"},
+      {1e308, -1e308, 1.0, "huge_gap"},
+      {-1.0, -1.0, 1.0, "equal_finite"},
+      {0.0, 0.0, 1.0, "equal_zero"},
+      {inf, inf, 1.0, "equal_pinf"},
+      {-inf, -inf, 1.0, "equal_ninf"},
+      {-2.0, -1.0, 1.0, "a_lt_b"},
+      {inf, 0.0, 1.0, "pinf_finite"},
+      {0.0, -inf, 1.0, "finite_ninf"},
+      {inf, -inf, 1.0, "pinf_ninf"},
+      {qnan, 0.0, 1.0, "nan_a"},
+      {0.0, qnan, 1.0, "nan_b"},
+      {-0.2, -0.4, 0.0, "ow_pos_zero_t"},
+      {-0.2, -0.4, -0.0, "ow_neg_zero_t"},
+      {-0.2, -2.0, 0.0, "ow_lo_pos_zero_t"},
+      {-0.4, -0.2, 0.0, "ow_lt_pos_zero_t"},
+  };
+  // Scalar forward + backward with kAdjOverwrite (single use of a and b).
+  auto M_ow = make([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.param(Type::scalar());
+    const ValueId t = b.param(Type::scalar());
+    b.target_add(
+        b.binary(BinaryOp::Mul, t, b.binary(BinaryOp::LogDiffExp, x, y)));
+  });
+  // Scalar forward + backward accumulating into existing adjoints (ow ==
+  // false).
+  auto M_acc = make([&](Builder& b) {
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.param(Type::scalar());
+    const ValueId t = b.param(Type::scalar());
+    const ValueId z = b.binary(BinaryOp::LogDiffExp, x, y);
+    b.target_add(b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, t, z),
+                          b.binary(BinaryOp::Mul, b.constant(0.25),
+                                   b.binary(BinaryOp::Add, x, y))));
+  });
+  // Compare scalar JIT directly against interpreter (both lp and grad bits).
+  for (const Case& c : cases) {
+    same_on_jit(std::string("log_diff_exp ow ") + c.name, *M_ow,
+                {c.a, c.b, c.t});
+    same_on_jit(std::string("log_diff_exp acc ") + c.name, *M_acc,
+                {c.a, c.b, c.t});
+  }
+  // Explicitly check raw AdjAccum BinaryRule with kAdjOverwrite on scalar
+  // LogDiffExp (exercises the ow == true signed-zero path directly).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bv = b.param(Type::scalar());
+    const ValueId t = b.param(Type::scalar());
+    const ValueId y = b.binary(BinaryOp::LogDiffExp, a, bv);
+    b.target_add(y);
+    const uint32_t aux =
+        (uint32_t)BinaryOp::LogDiffExp | (1u << 16) | (1u << 17);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::BinaryRule,
+           {a, bv, a, bv, y, t}, {}, aux, 0, kEffect | kAdjOverwrite);
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].val_to_adj_cell[a.v] = 0;
+    m.functions[fn].val_to_adj_cell[bv.v] = 1;
+    m.functions[fn].adj_cell_offset = {0, 1};
+    m.functions[fn].n_adj_cells = 2;
+    m.functions[fn].n_adj = 2;
+    lower_to_core(m);
+    layout_values(m);
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(m, e, policy, "log_diff_exp_raw_ow");
+    expect_true("log_diff_exp_raw_ow compiles: " + code->fallback(),
+                code->compiled());
+    if (code->compiled()) {
+      expect_true("log_diff_exp_raw_ow runs natively", code->runs_native(fn));
+      for (const Case& c : {Case{-0.2, -0.4, 0.0, "raw_ow_pz"},
+                            Case{-0.2, -0.4, -0.0, "raw_ow_nz"},
+                            Case{-0.4, -0.2, 0.0, "raw_ow_lt_pz"},
+                            Case{-0.2, -0.4, 1.5, "raw_ow_pos"},
+                            Case{-0.2, -2.0, -2.5, "raw_ow_neg"},
+                            Case{inf, -inf, 1.0, "raw_ow_inf"}}) {
+        auto run_one = [&](const std::shared_ptr<const JitRunner>& jit,
+                           double* out_lp, double* da, double* db) {
+          SiteStorage storage(m);
+          EvalState eval;
+          IrFrame f;
+          std::vector<double> vals((size_t)m.n_vals, 0.0);
+          std::vector<double> adj(2, -0.0);
+          vals[(size_t)m.val_offset[a.v]] = c.a;
+          vals[(size_t)m.val_offset[bv.v]] = c.b;
+          vals[(size_t)m.val_offset[t.v]] = c.t;
+          f.vals = vals.data();
+          f.n_vals = m.n_vals;
+          f.adj = adj.data();
+          f.n_adj = 2;
+          storage.bind(m, f, eval);
+          JitRunner::bind_sites(m, f);
+          const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+          *out_lp = f.lp;
+          *da = adj[0];
+          *db = adj[1];
+          return rc;
+        };
+        double ilp = 0, jlp = 0, ida = 0, idb = 0, jda = 0, jdb = 0;
+        const int irc = run_one(nullptr, &ilp, &ida, &idb);
+        const int jrc = run_one(code, &jlp, &jda, &jdb);
+        expect_true(std::string(c.name) + " rc", irc == 0 && jrc == 0);
+        expect_true(std::string(c.name) + " lp", same_bits(ilp, jlp));
+        expect_true(std::string(c.name) + " da", same_bits(ida, jda));
+        expect_true(std::string(c.name) + " db", same_bits(idb, jdb));
+      }
+    }
+  }
+}
+
+void test_inv_cloglog_edges() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  struct Case {
+    double x, t;
+    const char* name;
+  };
+  const Case cases[] = {
+      {-100.0, 1.0, "neg_large"}, {-1.0, 1.0, "neg_one"},
+      {-0.0, 1.0, "neg_zero"},    {0.0, 1.0, "pos_zero"},
+      {0.7, 1.0, "pos_mid"},      {3.0, 1.0, "pos_three"},
+      {20.0, 1.0, "pos_twenty"},  {1000.0, 1.0, "pos_overflow"},
+      {inf, 1.0, "pinf"},         {-inf, 1.0, "ninf"},
+      {qnan, 1.0, "nan"},         {0.5, 0.0, "pos_zero_t"},
+      {0.5, -0.0, "neg_zero_t"},  {-0.5, -2.5, "neg_t"},
+  };
+  auto run_raw = [&](bool overwrite) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId t = b.param(Type::scalar());
+    const ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                              Type::scalar(), OP_INV_CLOGLOG);
+    b.target_add(y);
+    const uint32_t aux = (uint32_t)UnaryOp::Table | (OP_INV_CLOGLOG << 16);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule, {x, x, y, t}, {},
+           aux, 0, kEffect | (overwrite ? kAdjOverwrite : 0));
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].val_to_adj_cell[x.v] = 0;
+    m.functions[fn].adj_cell_offset = {0};
+    m.functions[fn].n_adj_cells = 1;
+    m.functions[fn].n_adj = 1;
+    lower_to_core(m);
+    layout_values(m);
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(
+        m, e, policy, overwrite ? "inv_cloglog_ow" : "inv_cloglog_acc");
+    expect_true("inv_cloglog compiles: " + code->fallback(), code->compiled());
+    if (!code->compiled()) return;
+    expect_true("inv_cloglog runs natively", code->runs_native(fn));
+    for (const Case& c : cases) {
+      auto run_one = [&](const std::shared_ptr<const JitRunner>& jit,
+                         double* out_lp, double* dx) {
+        SiteStorage storage(m);
+        EvalState eval;
+        IrFrame f;
+        std::vector<double> vals((size_t)m.n_vals, 0.0);
+        std::vector<double> adj(1, -0.0);
+        vals[(size_t)m.val_offset[x.v]] = c.x;
+        vals[(size_t)m.val_offset[t.v]] = c.t;
+        f.vals = vals.data();
+        f.n_vals = m.n_vals;
+        f.adj = adj.data();
+        f.n_adj = 1;
+        storage.bind(m, f, eval);
+        JitRunner::bind_sites(m, f);
+        const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+        *out_lp = f.lp;
+        *dx = adj[0];
+        return rc;
+      };
+      double ilp = 0, jlp = 0, idx = 0, jdx = 0;
+      const int irc = run_one(nullptr, &ilp, &idx);
+      const int jrc = run_one(code, &jlp, &jdx);
+      const std::string tag =
+          std::string(overwrite ? "inv_cloglog ow " : "inv_cloglog acc ") +
+          c.name;
+      expect_true(tag + " rc", irc == 0 && jrc == 0);
+      expect_true(tag + " lp", same_bits(ilp, jlp));
+      expect_true(tag + " dx", same_bits(idx, jdx));
+    }
+  };
+  run_raw(true);
+  run_raw(false);
+}
+
 void test_pow_pullback_edges() {
   const double min_sub = std::numeric_limits<double>::denorm_min();
   const std::vector<double> as = {0.5,     1e-160,  1e-301,  1e-160, 0.5,
@@ -395,6 +600,32 @@ void test_pow_pullback_edges() {
     const uint64_t want = 0x171835165f0f0ac5ULL |
                           (ts[(size_t)k] < 0.0 ? 0x8000000000000000ULL : 0);
     expect_true("pow b = 1e-200 lane " + std::to_string(k), bits == want);
+  }
+  // Normal 64-lane block and mixed block with a = 0.003 must both match
+  // pow_rule's std::log(a) bit-for-bit.
+  for (bool mixed : {false, true}) {
+    constexpr int m = 64;
+    std::vector<double> ma(m, 0.003), mb(m, 1.5), mt(m, 1.0);
+    if (mixed) ma[0] = 0.0;
+    auto M2 = make([&](Builder& b) {
+      b.module().data_pool = mt;
+      const ValueId a = b.param(Type::vec(m));
+      const ValueId e = b.param(Type::vec(m));
+      const ValueId t = b.data(Type::vec(m), 0);
+      const ValueId y = b.binary(BinaryOp::Pow, a, e);
+      b.target_add(b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, t, y)));
+    });
+    std::vector<double> mx = ma;
+    mx.insert(mx.end(), mb.begin(), mb.end());
+    const std::string tag =
+        mixed ? "pow block mixed 0.003" : "pow block normal 0.003";
+    same_on_jit(tag, *M2, mx);
+    double want_a = 0.0, want_b = 0.0;
+    stanli::pow_rule(0, mt[1], ma[1], mb[1], std::pow(ma[1], mb[1]), want_a,
+                     want_b);
+    auto ri = runner(*M2);
+    const Grad gi = gradient(*ri, mx);
+    expect_true(tag + " db bits", same_bits(gi.g[m + 1], want_b));
   }
 }
 
@@ -1338,6 +1569,8 @@ int main() {
       {"tape_growth", test_tape_growth},
       {"permuted_yields", test_permuted_yields},
       {"pow_pullback_edges", test_pow_pullback_edges},
+      {"log_diff_exp_edges", test_log_diff_exp_edges},
+      {"inv_cloglog_edges", test_inv_cloglog_edges},
       {"special_fn_parity_and_rejections",
        test_special_fn_parity_and_rejections},
       {"select_wide", test_select_wide},

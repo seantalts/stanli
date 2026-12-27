@@ -638,6 +638,120 @@ static void check_scalar_poisson_lcdf() {
           compare("scalar poisson derivative", adj, lambda.adj(), seed);
         }
       }
+
+  // Exercise the N == 1 fast path directly across values_only, inactive mode,
+  // null scratch, the -750 <= lp < -45 / lp < -750 far-tail regimes, and
+  // poisson_lccdf negative-n / error parity.
+  const Kernel* lccdf_kernel = find_kernel(OP_POISSON_LCCDF);
+  const double sentinel = -1234.5;
+  for (int n : {-1, 50, 104, 200}) {
+    for (double rate : {0.5, 1.29, 15.0}) {
+      for (bool is_comp : {false, true}) {
+        const Kernel* k = is_comp ? lccdf_kernel : kernel;
+        // values_only = true: scratch[0] untouched, scratch[1] == 1.0
+        {
+          EvalState es;
+          es.values_only = true;
+          double out = 0.0, scratch[2] = {sentinel, -9.0};
+          KernelCtx ctx;
+          ctx.variant = DensityMode::all_active(1).byte();
+          ctx.n_in = 1;
+          ctx.in[0] = Desc{&rate, 1};
+          ctx.out = Desc{&out, 1};
+          ctx.scratch = scratch;
+          ctx.eval_state = &es;
+          ctx.idata = &n;
+          ctx.n_idata = 1;
+          k->forward(ctx);
+          const double want =
+              n < 0 ? (is_comp ? 0.0 : -inf)
+                    : (is_comp ? stan::math::poisson_lccdf(n, rate)
+                               : stan::math::poisson_lcdf(n, rate));
+          compare("scalar poisson values_only val", out, want);
+          expect_true("scalar poisson values_only keeps scratch[0]",
+                      same_bits(scratch[0], sentinel));
+          expect_true("scalar poisson values_only sets connected",
+                      scratch[1] == 1.0);
+        }
+        // inactive operand (variant = 0): scratch[0] untouched, scratch[1] == 1
+        {
+          double out = 0.0, scratch[2] = {sentinel, -9.0};
+          KernelCtx ctx;
+          ctx.variant = 0;
+          ctx.n_in = 1;
+          ctx.in[0] = Desc{&rate, 1};
+          ctx.out = Desc{&out, 1};
+          ctx.scratch = scratch;
+          ctx.idata = &n;
+          ctx.n_idata = 1;
+          k->forward(ctx);
+          expect_true("scalar poisson inactive keeps scratch[0]",
+                      same_bits(scratch[0], sentinel));
+          expect_true("scalar poisson inactive sets connected",
+                      scratch[1] == 1.0);
+        }
+        // null scratch
+        {
+          double out = 0.0;
+          KernelCtx ctx;
+          ctx.variant = DensityMode::all_active(1).byte();
+          ctx.n_in = 1;
+          ctx.in[0] = Desc{&rate, 1};
+          ctx.out = Desc{&out, 1};
+          ctx.scratch = nullptr;
+          ctx.idata = &n;
+          ctx.n_idata = 1;
+          k->forward(ctx);
+          const double want =
+              n < 0 ? (is_comp ? 0.0 : -inf)
+                    : (is_comp ? stan::math::poisson_lccdf(n, rate)
+                               : stan::math::poisson_lcdf(n, rate));
+          compare("scalar poisson null-scratch val", out, want);
+        }
+        // active partial parity (including n = 104, rate = 1.29 and lp < -750)
+        if (!is_comp) {
+          double out = 0.0, scratch[2] = {sentinel, -9.0};
+          KernelCtx ctx;
+          ctx.variant = DensityMode::all_active(1).byte();
+          ctx.n_in = 1;
+          ctx.in[0] = Desc{&rate, 1};
+          ctx.out = Desc{&out, 1};
+          ctx.scratch = scratch;
+          ctx.idata = &n;
+          ctx.n_idata = 1;
+          k->forward(ctx);
+          stan::math::nested_rev_autodiff nested;
+          stan::math::var lam = rate;
+          Eigen::Map<const Eigen::VectorXi> counts(&n, 1);
+          stan::math::var ref = stan::math::poisson_lcdf(counts, lam);
+          ref.grad();
+          compare("scalar poisson fast-path val", out, ref.val());
+          compare("scalar poisson fast-path grad", scratch[0], lam.adj());
+          expect_true("scalar poisson fast-path connected", scratch[1] == 1.0);
+        }
+      }
+    }
+  }
+  // Negative rate with negative n must still throw domain_error on lccdf.
+  {
+    int n = -1;
+    double rate = -1.0, out = 0.0, scratch[2] = {0.0, 0.0};
+    KernelCtx ctx;
+    ctx.variant = DensityMode::all_active(1).byte();
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{&rate, 1};
+    ctx.out = Desc{&out, 1};
+    ctx.scratch = scratch;
+    ctx.idata = &n;
+    ctx.n_idata = 1;
+    bool threw = false;
+    try {
+      lccdf_kernel->forward(ctx);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_true("scalar poisson_lccdf negative rate throws before n<0", threw);
+  }
 }
 
 using WienerValues = std::vector<std::vector<double>>;
@@ -3148,6 +3262,42 @@ int main() {
         near(std::string(c.tag) + " sss dmu", r.grad[1], m.adj());
         near(std::string(c.tag) + " sss dk", r.grad[2], k.adj());
         stan::math::recover_memory();
+      }
+    }
+    // Independent forward-value regression checks in the k in [49, 50] blend
+    // region against stan::math::von_mises_lcdf (including tail finite/-inf
+    // boundaries sensitive to FP contraction).
+    {
+      const double kBlendCases[][3] = {
+          {-3.0178508801115451, 1.1948189248036503, 49.803996157498759},
+          {-1.5150992088093167, 0.78682225603282507, 49.520432263446295},
+      };
+      for (const auto& t : kBlendCases) {
+        auto r = stanli::testutil::run_density(
+            OP_VON_MISES_LCDF, {{t[0]}, {t[1]}, {t[2]}}, {true, true, true});
+        const double want = stan::math::von_mises_lcdf(t[0], t[1], t[2]);
+        expect_true("von_mises_lcdf blend exact bits",
+                    same_bits(r.value, want));
+      }
+      uint64_t s = 0x123456789abcdef0ULL;
+      auto next_u01 = [&]() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return static_cast<double>(s >> 11) * 0x1p-53;
+      };
+      for (int i = 0; i < 1000; ++i) {
+        const double x = -3.14 + 6.28 * next_u01();
+        const double mu = -3.14 + 6.28 * next_u01();
+        const double k = 49.0 + next_u01();
+        auto r = stanli::testutil::run_density(
+            OP_VON_MISES_LCDF, {{x}, {mu}, {k}}, {true, true, true});
+        const double want = stan::math::von_mises_lcdf(x, mu, k);
+        expect_true("von_mises_lcdf blend finite class",
+                    std::isfinite(r.value) == std::isfinite(want));
+        if (std::isfinite(want))
+          expect_true("von_mises_lcdf blend exact value",
+                      same_bits(r.value, want));
       }
     }
     // neg_binomial_2: the outcome rides in idata, so the real arguments are

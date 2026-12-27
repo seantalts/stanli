@@ -1,6 +1,7 @@
 #include <stanli/data.hpp>
 
 #include <stanli/compile.hpp>
+#include <stanli/function_ref.hpp>
 
 #include "data_document.hpp"
 
@@ -337,13 +338,120 @@ std::string parse_error_message(size_t offset,
   return error.str();
 }
 
+// Single input stream for both memory buffers and FILE* streams so
+// stanli_rapidjson::Reader::Parse is instantiated once instead of per stream
+// type.
+class ByteStream {
+ public:
+  using Ch = char;
+
+  ByteStream(const char* data, size_t size, bool strip_bom = false)
+      : cur_(data), end_(data + size) {
+    if (strip_bom && size >= 3 && static_cast<unsigned char>(data[0]) == 0xEF &&
+        static_cast<unsigned char>(data[1]) == 0xBB &&
+        static_cast<unsigned char>(data[2]) == 0xBF) {
+      cur_ += 3;
+      offset_ = 3;
+    }
+  }
+
+  ByteStream(std::FILE* file, char* buf, size_t buf_size)
+      : cur_(buf), end_(buf), buf_(buf), buf_size_(buf_size), file_(file) {}
+
+  Ch Peek() {
+    if (cur_ == end_ && !refill()) return '\0';
+    return *cur_;
+  }
+
+  Ch Take() {
+    if (cur_ == end_ && !refill()) return '\0';
+    ++offset_;
+    return *cur_++;
+  }
+
+  size_t Tell() const { return offset_; }
+
+  Ch* PutBegin() {
+    RAPIDJSON_ASSERT(false);
+    return nullptr;
+  }
+  void Put(Ch) { RAPIDJSON_ASSERT(false); }
+  void Flush() { RAPIDJSON_ASSERT(false); }
+  size_t PutEnd(Ch*) {
+    RAPIDJSON_ASSERT(false);
+    return 0;
+  }
+
+ private:
+  [[gnu::noinline]] bool refill() {
+    if (file_ == nullptr || eof_) return false;
+    const size_t n = std::fread(buf_, 1, buf_size_, file_);
+    if (n == 0) {
+      eof_ = true;
+      return false;
+    }
+    cur_ = buf_;
+    end_ = buf_ + n;
+    return true;
+  }
+
+  const char* cur_ = nullptr;
+  const char* end_ = nullptr;
+  char* buf_ = nullptr;
+  size_t buf_size_ = 0;
+  std::FILE* file_ = nullptr;
+  size_t offset_ = 0;
+  bool eof_ = false;
+};
+
+// Single handler adapter forwarding RapidJSON parse events to either
+// JsonFilter or Document, keeping one Reader::Parse instantiation in data.cpp.
+struct JsonDispatch {
+  JsonFilter* filter = nullptr;
+  stanli_rapidjson::Document* doc = nullptr;
+
+  explicit JsonDispatch(JsonFilter* f) : filter(f) {}
+  explicit JsonDispatch(stanli_rapidjson::Document* d) : doc(d) {}
+
+  bool Null() { return filter ? filter->Null() : doc->Null(); }
+  bool Bool(bool b) { return filter ? filter->Bool(b) : doc->Bool(b); }
+  bool Int(int i) { return filter ? filter->Int(i) : doc->Int(i); }
+  bool Uint(unsigned u) { return filter ? filter->Uint(u) : doc->Uint(u); }
+  bool Int64(int64_t i) { return filter ? filter->Int64(i) : doc->Int64(i); }
+  bool Uint64(uint64_t u) {
+    return filter ? filter->Uint64(u) : doc->Uint64(u);
+  }
+  bool Double(double d) { return filter ? filter->Double(d) : doc->Double(d); }
+  bool RawNumber(const char* s, stanli_rapidjson::SizeType len, bool copy) {
+    return filter ? filter->RawNumber(s, len, copy)
+                  : doc->RawNumber(s, len, copy);
+  }
+  bool String(const char* s, stanli_rapidjson::SizeType len, bool copy) {
+    return filter ? filter->String(s, len, copy) : doc->String(s, len, copy);
+  }
+  bool StartObject() {
+    return filter ? filter->StartObject() : doc->StartObject();
+  }
+  bool Key(const char* s, stanli_rapidjson::SizeType len, bool copy) {
+    return filter ? filter->Key(s, len, copy) : doc->Key(s, len, copy);
+  }
+  bool EndObject(stanli_rapidjson::SizeType n) {
+    return filter ? filter->EndObject(n) : doc->EndObject(n);
+  }
+  bool StartArray() {
+    return filter ? filter->StartArray() : doc->StartArray();
+  }
+  bool EndArray(stanli_rapidjson::SizeType n) {
+    return filter ? filter->EndArray(n) : doc->EndArray(n);
+  }
+};
+
 // Use CmdStan's handler and parser flags, but feed RapidJSON directly instead
 // of paying an istream call per character. The handler owns the column-major
 // arrays; move them into DataMap rather than copying through var_context.
 // `feed` drives the handler's events and returns an error message, empty on
 // success.
-template <typename Feed>
-DataMap read_json(Feed feed) {
+DataMap read_json(FunctionRef<std::string(JsonFilter&)> feed) {
   stan::json::vars_map_r reals;
   stan::json::vars_map_i integers;
   stan::json::json_data_handler handler(reals, integers);
@@ -370,13 +478,13 @@ DataMap read_json(Feed feed) {
   return data;
 }
 
-template <typename Stream>
-DataMap read_json_stream(Stream& input) {
+DataMap read_json_stream(ByteStream& input) {
   return read_json([&](JsonFilter& filter) {
     stanli_rapidjson::Reader reader;
+    JsonDispatch dispatch(&filter);
     try {
-      if (reader.Parse<kDataParseFlags>(input, filter)) return std::string();
-    } catch (const RapidjsonAssertion& e) {
+      if (reader.Parse<kDataParseFlags>(input, dispatch)) return std::string();
+    } catch (const RapidjsonAssertion&) {
       return parse_error_message(input.Tell(),
                                  stanli_rapidjson::kParseErrorValueInvalid, "");
     }
@@ -388,7 +496,7 @@ DataMap read_json_stream(Stream& input) {
 }  // namespace
 
 DataMap DataMap::from_json(const std::string& text) {
-  stanli_rapidjson::MemoryStream input(text.data(), text.size());
+  ByteStream input(text.data(), text.size());
   return read_json_stream(input);
 }
 
@@ -401,27 +509,30 @@ DataMap DataMap::from_json_file(const std::string& path) {
   std::unique_ptr<std::FILE, CloseFile> file(std::fopen(path.c_str(), "rb"));
   if (!file) throw std::runtime_error("data: cannot open " + path);
   char buffer[65536];
-  stanli_rapidjson::FileReadStream input(file.get(), buffer, sizeof(buffer));
+  ByteStream input(file.get(), buffer, sizeof(buffer));
   return read_json_stream(input);
 }
 
 stanli_rapidjson::Document parse_data_document(const std::string& text) {
   stanli_rapidjson::Document doc;
-  // What Document::Parse(text, length) does, with the stream kept so that an
-  // assertion can report its offset.
-  stanli_rapidjson::MemoryStream bytes(text.data(), text.size());
-  stanli_rapidjson::EncodedInputStream<stanli_rapidjson::UTF8<>,
-                                       stanli_rapidjson::MemoryStream>
-      input(bytes);
-  try {
-    doc.ParseStream<kDataParseFlags, stanli_rapidjson::UTF8<>>(input);
-  } catch (const RapidjsonAssertion&) {
-    throw stan::json::json_error(parse_error_message(
-        input.Tell(), stanli_rapidjson::kParseErrorValueInvalid, ""));
-  }
-  if (doc.HasParseError())
-    throw stan::json::json_error(parse_error_message(
-        doc.GetErrorOffset(), doc.GetParseError(), std::string()));
+  ByteStream input(text.data(), text.size(), /*strip_bom=*/true);
+  stanli_rapidjson::Reader reader;
+  std::string err;
+  auto gen = [&](stanli_rapidjson::Document& d) -> bool {
+    JsonDispatch dispatch(&d);
+    try {
+      if (reader.Parse<kDataParseFlags>(input, dispatch)) return true;
+    } catch (const RapidjsonAssertion&) {
+      err = parse_error_message(input.Tell(),
+                                stanli_rapidjson::kParseErrorValueInvalid, "");
+      return false;
+    }
+    err = parse_error_message(reader.GetErrorOffset(),
+                              reader.GetParseErrorCode(), std::string());
+    return false;
+  };
+  doc.Populate(gen);
+  if (!err.empty()) throw stan::json::json_error(err);
   return doc;
 }
 

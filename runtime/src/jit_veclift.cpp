@@ -601,7 +601,10 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
 void Emitter::collect_table_reads() {
   // The [least, greatest] element of each fill-once Const whose elements
   // are all ints that fit an I32, by the Const's value.
-  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> tables;
+  const size_t nv = m_.types.size();
+  std::vector<uint8_t> is_table;
+  std::vector<std::pair<int64_t, int64_t>> tables;
+  bool any_table = false;
   for (uint32_t oi = 0; oi < (uint32_t)skip_.size(); ++oi) {
     if (skip_[oi] != 1) continue;
     const Op op = m_.op(OpId{oi});
@@ -617,55 +620,72 @@ void Emitter::collect_table_reads() {
         hi = std::max(hi, (int64_t)x);
       }
     }
-    if (ok) tables.emplace(y.v, std::make_pair(lo, hi));
+    if (ok) {
+      if (!any_table) {
+        is_table.assign(nv, 0);
+        tables.resize(nv);
+        any_table = true;
+      }
+      is_table[y.v] = 1;
+      tables[y.v] = {lo, hi};
+    }
   }
-  if (tables.empty()) return;
+  if (!any_table) return;
   // Every writer of a value here must be such an Extract: any other op,
   // region argument, function parameter or result takes it out (bad).
-  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> found;
-  std::unordered_set<uint32_t> bad;
+  std::vector<uint8_t> is_found(nv, 0);
+  std::vector<std::pair<int64_t, int64_t>> found(nv);
+  std::vector<uint8_t> bad(nv, 0);
   for (const Region& r : m_.regions)
-    for (ValueId a : r.args) bad.insert(a.v);
+    for (ValueId a : r.args) bad[a.v] = 1;
   for (const Function& f : m_.functions) {
-    for (ValueId p : f.params) bad.insert(p.v);
-    for (ValueId r : f.results) bad.insert(r.v);
+    for (ValueId p : f.params) bad[p.v] = 1;
+    for (ValueId r : f.results) bad[r.v] = 1;
   }
   for (uint32_t oi = 0; oi < (uint32_t)m_.num_ops(); ++oi) {
     const Op op = m_.op(OpId{oi});
     if (op.kind == OpKind::Extract && op.n_in == 2 && op.n_out == 1) {
       const ValueId y = m_.out(op, 0);
-      const auto t = tables.find(m_.in(op, 0).v);
-      if (t != tables.end() && m_.types[y.v].size() == 1) {
-        auto [it, fresh] = found.emplace(y.v, t->second);
-        if (!fresh) {
-          it->second.first = std::min(it->second.first, t->second.first);
-          it->second.second = std::max(it->second.second, t->second.second);
+      const uint32_t tv = m_.in(op, 0).v;
+      if (is_table[tv] && m_.types[y.v].size() == 1) {
+        if (!is_found[y.v]) {
+          is_found[y.v] = 1;
+          found[y.v] = tables[tv];
+        } else {
+          found[y.v].first = std::min(found[y.v].first, tables[tv].first);
+          found[y.v].second = std::max(found[y.v].second, tables[tv].second);
         }
         continue;
       }
     }
-    for (int k = 0; k < op.n_out; ++k) bad.insert(m_.out(op, k).v);
+    for (int k = 0; k < op.n_out; ++k) bad[m_.out(op, k).v] = 1;
   }
   // A value whose slot another value shares (slots are reused across
   // lifetimes) is left out too, as fill_once_ops leaves such Consts out:
   // only then does its slot hold one of its tables' elements at every read.
-  std::vector<uint32_t> by_start;
-  for (uint32_t v = 0; v < (uint32_t)m_.types.size(); ++v)
-    if (m_.types[v].size() > 0) by_start.push_back(v);
-  std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
-    return m_.val_offset[a] < m_.val_offset[b];
-  });
+  std::vector<std::pair<int64_t, int64_t>> by_start;
+  for (uint32_t v = 0; v < (uint32_t)nv; ++v)
+    if (m_.types[v].size() > 0)
+      by_start.emplace_back(m_.val_offset[v], (int64_t)v);
+  std::sort(by_start.begin(), by_start.end());
   int64_t reach = INT64_MIN;
   for (size_t i = 0; i < by_start.size(); ++i) {
-    const uint32_t v = by_start[i];
-    const int64_t off = m_.val_offset[v], end = off + m_.types[v].size();
-    if (off < reach ||
-        (i + 1 < by_start.size() && m_.val_offset[by_start[i + 1]] < end))
-      bad.insert(v);
+    const uint32_t v = (uint32_t)by_start[i].second;
+    const int64_t off = by_start[i].first, end = off + m_.types[v].size();
+    if (off < reach || (i + 1 < by_start.size() && by_start[i + 1].first < end))
+      bad[v] = 1;
     reach = std::max(reach, end);
   }
-  for (const auto& [v, r] : found)
-    if (!bad.count(v)) table_reads_.emplace(v, r);
+  for (uint32_t v = 0; v < (uint32_t)nv; ++v) {
+    if (is_found[v] && !bad[v]) {
+      if (has_table_read_.empty()) {
+        has_table_read_.assign(nv, 0);
+        table_reads_.resize(nv);
+      }
+      has_table_read_[v] = 1;
+      table_reads_[v] = found[v];
+    }
+  }
 }
 
 namespace {
@@ -1168,41 +1188,62 @@ void Emitter::join(std::vector<Arm> arms) {
   env_ = std::move(merged);
 }
 
+namespace {
+void sort_unique_i64(std::vector<int64_t>& v) {
+  std::sort(v.begin(), v.end());
+  v.erase(std::unique(v.begin(), v.end()), v.end());
+}
+}  // namespace
+
 void Emitter::scan_region(RegionId r, RegionInfo& ri,
-                          std::unordered_set<uint32_t>& defined) {
+                          std::vector<uint8_t>& defined,
+                          std::vector<uint32_t>& touched) {
   const Region& reg = m_.region(r);
+  const auto mark_def = [&](uint32_t v) {
+    if (!defined[v]) {
+      defined[v] = 1;
+      touched.push_back(v);
+    }
+  };
   const auto write_val = [&](ValueId v) {
-    for (int64_t k = 0; k < L(v); ++k) ri.writes.insert(voff(v) + k);
+    if (wrote_buf_[v.v]) return;
+    wrote_buf_[v.v] = 1;
+    wrote_touched_.push_back(v.v);
+    for (int64_t k = 0; k < L(v); ++k) ri.writes.push_back(voff(v) + k);
   };
   for (ValueId a : reg.args) {
-    defined.insert(a.v);
+    mark_def(a.v);
     write_val(a);
   }
   for (OpId oi : reg.ops) {
     const Op op = m_.op(oi);
     for (int k = 0; k < op.n_in; ++k) {
       const ValueId v = in(op, k);
-      if (defined.count(v.v) || fn_consts_.vals.count(v.v)) continue;
-      for (int64_t j = 0; j < L(v); ++j) ri.reads_outside.insert(voff(v) + j);
+      if (defined[v.v] || read_buf_[v.v] || fn_consts_.vals.count(v.v))
+        continue;
+      read_buf_[v.v] = 1;
+      read_touched_.push_back(v.v);
+      for (int64_t j = 0; j < L(v); ++j)
+        ri.reads_outside.push_back(voff(v) + j);
     }
     for (int k = 0; k < op.n_out; ++k) {
-      defined.insert(out(op, k).v);
+      mark_def(out(op, k).v);
       write_val(out(op, k));
     }
     switch (op.kind) {
       case OpKind::TargetAdd:
-        ri.writes.insert(kKeyLp);
-        ri.writes.insert(kKeyLpComp);
+        ri.writes.push_back(kKeyLp);
+        ri.writes.push_back(kKeyLpComp);
         break;
       case OpKind::TapePushF64:
-        ri.writes.insert(kKeyTapeTop);
-        ri.writes.insert(kKeyTapeBase);
+        ri.writes.push_back(kKeyTapeTop);
+        ri.writes.push_back(kKeyTapeBase);
         break;
       case OpKind::TapePopF64:
-        ri.writes.insert(kKeyTapeTop);
+        ri.writes.push_back(kKeyTapeTop);
         break;
       case OpKind::TapeReadF64:
-        ri.writes.insert(kKeyTapeCur);
+        ri.writes.push_back(kKeyTapeCur);
         break;
       case OpKind::Const:
       case OpKind::Unary:
@@ -1228,21 +1269,40 @@ void Emitter::scan_region(RegionId r, RegionInfo& ri,
         break;
     }
     for (int k = 0; k < op.n_regions; ++k)
-      scan_region(op.region_id(k), ri, defined);
+      scan_region(op.region_id(k), ri, defined, touched);
   }
 }
 
 const Emitter::RegionInfo& Emitter::region_info(RegionId r) {
-  auto it = rinfo_.find(r.v);
-  if (it != rinfo_.end()) return it->second;
-  RegionInfo ri;
-  std::unordered_set<uint32_t> defined;
-  scan_region(r, ri, defined);
+  if (rinfo_.empty()) {
+    rinfo_.resize(m_.regions.size());
+    has_rinfo_.assign(m_.regions.size(), 0);
+  }
+  if (has_rinfo_[r.v]) return rinfo_[r.v];
+  if (defined_buf_.size() < m_.types.size()) {
+    defined_buf_.assign(m_.types.size(), 0);
+    wrote_buf_.assign(m_.types.size(), 0);
+    read_buf_.assign(m_.types.size(), 0);
+  }
+  RegionInfo& ri = rinfo_[r.v];
+  defined_touched_.clear();
+  wrote_touched_.clear();
+  read_touched_.clear();
+  scan_region(r, ri, defined_buf_, defined_touched_);
+  for (uint32_t v : defined_touched_) defined_buf_[v] = 0;
+  for (uint32_t v : wrote_touched_) wrote_buf_[v] = 0;
+  for (uint32_t v : read_touched_) read_buf_[v] = 0;
+  defined_touched_.clear();
+  wrote_touched_.clear();
+  read_touched_.clear();
   if (ri.helper) {
     // A helper may change lp and the tape (a fallback op, a kernel).
-    for (int64_t k = kKeyMin; k < 0; ++k) ri.writes.insert(k);
+    for (int64_t k = kKeyMin; k < 0; ++k) ri.writes.push_back(k);
   }
-  return rinfo_.emplace(r.v, std::move(ri)).first->second;
+  sort_unique_i64(ri.writes);
+  sort_unique_i64(ri.reads_outside);
+  has_rinfo_[r.v] = 1;
+  return ri;
 }
 
 // The keys that a loop over regions `body` carries in header parameters:
@@ -1252,29 +1312,30 @@ const Emitter::RegionInfo& Emitter::region_info(RegionId r) {
 // memory needs them) and forgotten here.
 std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
                                         const std::vector<int64_t>& must) {
-  std::unordered_set<int64_t> writes, reads;
+  std::vector<int64_t> writes, reads;
   bool helper = false;
   for (RegionId r : body) {
     const RegionInfo& ri = region_info(r);
-    writes.insert(ri.writes.begin(), ri.writes.end());
-    reads.insert(ri.reads_outside.begin(), ri.reads_outside.end());
+    writes.insert(writes.end(), ri.writes.begin(), ri.writes.end());
+    reads.insert(reads.end(), ri.reads_outside.begin(), ri.reads_outside.end());
     helper |= ri.helper;
   }
+  sort_unique_i64(writes);
+  sort_unique_i64(reads);
   // A body that calls helpers would store the dirty values on every trip.
   if (helper) flush();
-  std::vector<int64_t> keys;
-  std::unordered_set<int64_t> in_keys;
-  for (int64_t k : must)
-    if (in_keys.insert(k).second) keys.push_back(k);
+  std::vector<int64_t> in_keys = must;
+  sort_unique_i64(in_keys);
+  std::vector<int64_t> keys = in_keys;
   for (auto it = env_.begin(); it != env_.end();) {
     const int64_t key = it->first;
-    if (!writes.count(key) || in_keys.count(key)) {
+    if (!std::binary_search(writes.begin(), writes.end(), key) ||
+        std::binary_search(in_keys.begin(), in_keys.end(), key)) {
       ++it;
       continue;
     }
-    if (key < 0 || reads.count(key)) {
+    if (key < 0 || std::binary_search(reads.begin(), reads.end(), key)) {
       keys.push_back(key);
-      in_keys.insert(key);
       ++it;
       continue;
     }
@@ -1282,12 +1343,12 @@ std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
     it = env_.erase(it);
   }
   // lp: a body that adds to the target keeps it in a register.
-  if (writes.count(kKeyLp) && !helper && !in_keys.count(kKeyLp)) {
+  if (std::binary_search(writes.begin(), writes.end(), kKeyLp) && !helper &&
+      !std::binary_search(in_keys.begin(), in_keys.end(), kKeyLp)) {
     keys.push_back(kKeyLp);
     keys.push_back(kKeyLpComp);
   }
-  std::sort(keys.begin(), keys.end());
-  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  sort_unique_i64(keys);
   return keys;
 }
 
@@ -1388,13 +1449,13 @@ Value Emitter::truth01(ValueId v) {
     return b().cmp(mj::Cond::Ne, get(v), cf(0.0));  // NaN is true
   // A scalar compare, or And/Or of such, is already 0 or 1.
   const mj::Function& f = b().fn();
-  const std::function<bool(uint32_t, int)> flag = [&](uint32_t id, int d) {
+  auto flag = [&](auto&& self, uint32_t id, int d) -> bool {
     const mj::Inst& in = f.insts[id];
     if (in.op == mj::Op::Cmp) return true;
     return d > 0 && (in.op == mj::Op::And || in.op == mj::Op::Or) &&
-           flag(in.a, d - 1) && flag(in.b, d - 1);
+           self(self, in.a, d - 1) && self(self, in.b, d - 1);
   };
-  return flag(i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
+  return flag(flag, i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
 }
 
 void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
@@ -1546,8 +1607,8 @@ bool Emitter::lower_if(const Op& op, int depth) {
 // frame fields that helpers change (kFrameTag, not readonly); the bit and
 // trip arrays are not in a class (kAliasFrame).
 void Emitter::push_bit_or_trip(int32_t top_at, int32_t cap_at,
-                               const std::function<void(Value)>& fast,
-                               const std::function<Value()>& slow) {
+                               FunctionRef<void(Value)> fast,
+                               FunctionRef<Value()> slow) {
   const Value top = b().load(Type::I64, F_, top_at, kFrameTag);
   const Value cap = b().load(Type::I64, F_, cap_at, kFrameTag);
   Value full = b().cmp(mj::Cond::Ge, top, cap);
@@ -1668,9 +1729,9 @@ bool Emitter::lower_while(const Op& op, int depth) {
     // edge: the next trip starts from the head, which holds only what it
     // held on entry. (A push in the condition region leaves the tape top
     // here.)
-    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
     for (auto& kv : env_)
-      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+      if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
+          kv.second.dirty && needed(kv.second)) {
         const auto h = at_head.find(kv.first);
         if (h == at_head.end() || !(h->second.v == kv.second.v))
           store_key(kv.first, kv.second.v);
@@ -1746,9 +1807,9 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
     copy_values_parallel(ys, carried, n_carried);
   }
   {
-    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
     for (auto& kv : env_)
-      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+      if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
+          kv.second.dirty && needed(kv.second)) {
         const auto h = at_head.find(kv.first);
         if (h == at_head.end() || !(h->second.v == kv.second.v))
           store_key(kv.first, kv.second.v);
@@ -1907,9 +1968,9 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
     OpId y;
     emit_region(op.region_id(0), &y, depth + 1);
     if (!err_.empty()) return true;
-    std::unordered_set<int64_t> kk(keys.begin(), keys.end());
     for (auto& kv : env_)
-      if (!kk.count(kv.first) && kv.second.dirty && needed(kv.second)) {
+      if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
+          kv.second.dirty && needed(kv.second)) {
         const auto h = at_head.find(kv.first);
         if (h == at_head.end() || !(h->second.v == kv.second.v))
           store_key(kv.first, kv.second.v);
@@ -1963,8 +2024,9 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
 
 void Emitter::plan_adj_read_aliases() {
   if (force_slow_) return;
-  std::unordered_map<uint32_t, uint32_t> uses;
-  std::unordered_map<uint32_t, uint32_t> defs;
+  const size_t nv = m_.types.size();
+  std::vector<uint32_t> uses(nv, 0);
+  std::vector<uint32_t> defs(nv, 0);
   auto scan_counts = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m_.region(r).ops) {
       const Op op = m_.op(oi);
@@ -2033,8 +2095,10 @@ void Emitter::plan_adj_read_aliases() {
         ++run;
       }
       if (alias_ok && run > 0 && uses[y.v] == run) {
-        skip_adj_read_.insert(oi.v);
-        adj_read_src_.emplace(y.v, v);
+        if (oi.v >= skip_adj_read_.size()) skip_adj_read_.resize(oi.v + 1, 0);
+        skip_adj_read_[oi.v] = 1;
+        if (y.v >= adj_read_src_.size()) adj_read_src_.resize(y.v + 1);
+        adj_read_src_[y.v] = v;
       }
     }
   };
@@ -2069,7 +2133,7 @@ void Emitter::emit_op(OpId oi, const Op& op, int depth) {
     ~DepthScope() { d = old; }
   } depth_scope{depth_, depth_};
   depth_ = depth;
-  if (skip_adj_read_.count(oi.v)) return;
+  if (oi.v < skip_adj_read_.size() && skip_adj_read_[oi.v]) return;
   if ((op.kind == OpKind::Const && skip_[oi.v] == 1) ||
       (op.kind == OpKind::Arg && skip_[oi.v] == 2)) {
     if (op.kind == OpKind::Arg) code_.needs_own_data = true;

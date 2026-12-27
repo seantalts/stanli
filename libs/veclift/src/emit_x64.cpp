@@ -145,6 +145,17 @@ class X64Emitter final : public Emitter {
   }
   void inst(uint32_t id) override;
 
+ private:
+  void emit_binop(uint32_t id, const Inst& in, Type t, bool l);
+  void emit_cmp(uint32_t id, const Inst& in);
+  void emit_select(uint32_t id, const Inst& in, Type t);
+  void emit_vgather(uint32_t id, const Inst& in, Type t);
+  void emit_vselect(uint32_t id, const Inst& in, Type t, bool l);
+  void emit_mem_op(uint32_t id, const Inst& in, Type t, bool l);
+  void emit_vextract(uint32_t id, const Inst& in, Type t);
+  void emit_vinsert(uint32_t id, const Inst& in, Type t);
+  void emit_vhadd(uint32_t id, const Inst& in);
+
  protected:
   size_t code_pos() const override { return as_.pos(); }
   size_t last_bind() const override { return as_.last_bind; }
@@ -583,6 +594,439 @@ void X64Emitter::int_binop(uint32_t id, const Inst& in) {
   W(id, d);
 }
 
+void X64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool l) {
+  if (t == Type::I32 || t == Type::I64) return int_binop(id, in);
+  if (in.op == Op::Shl || in.op == Op::Lshr) {  // i64v, constant count
+    const int a = F(in.a, 0), d = D(id, 1);
+    const int s = (int)(fn_->const_bits(in.b) & 63),
+              ext = in.op == Op::Shl ? 6 : 2;
+    if (t_.vex) {
+      as_.sse(P_66, M_0F, 0x73, ext, d, a, nullptr, l, false, s);
+    } else {
+      as_.movapd(d, a);
+      as_.sse(P_66, M_0F, 0x73, ext, -1, d, nullptr, false, false, s);
+    }
+    return W(id, d);
+  }
+  const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
+  const int pp = t == Type::F64 ? P_F2 : P_66;
+  uint8_t op = 0;
+  bool comm = true;
+  switch (in.op) {
+    case Op::Add:
+      op = t == Type::I64V ? 0xD4 : 0x58;
+      break;
+    case Op::Sub:
+      op = t == Type::I64V ? 0xFB : 0x5C, comm = false;
+      break;
+    case Op::Mul:
+      op = 0x59;
+      break;
+    case Op::Div:
+      op = 0x5E, comm = false;
+      break;
+    case Op::And:
+      op = 0x54;
+      break;
+    case Op::Or:
+      op = 0x56;
+      break;
+    default:
+      op = 0x57;
+      break;
+  }
+  bin(pp, op, d, a, b, l, comm);
+  return W(id, d);
+}
+
+void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
+  const Type st = I(in.a).type;
+  const Cond c = (Cond)in.aux;
+  if (st == Type::I32 || st == Type::I64) {
+    int_cmp(in);
+    const int d = D(id, 0);
+    setcc(int_cc(c), d);
+    return W(id, d);
+  }
+  if (st == Type::F64) {
+    // ucomisd: unordered sets ZF, PF and CF. a < b is b > a (CF = ZF
+    // = 0), which is false when unordered.
+    const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 0);
+    const bool swap = c == Cond::Lt || c == Cond::Le;
+    as_.sse(P_66, M_0F, 0x2E, swap ? b : a, -1, swap ? a : b, nullptr);
+    switch (c) {
+      case Cond::Eq:
+        as_.setcc(CC_NP, RCX);
+        as_.setcc(CC_E, d);
+        as_.alu_rr(AND, false, d, RCX);
+        as_.movzx8(d, d);
+        break;
+      case Cond::Ne:
+        as_.setcc(CC_P, RCX);
+        as_.setcc(CC_NE, d);
+        as_.alu_rr(OR, false, d, RCX);
+        as_.movzx8(d, d);
+        break;
+      case Cond::Lt:
+      case Cond::Gt:
+        setcc(CC_A, d);
+        break;
+      case Cond::Le:
+      case Cond::Ge:
+        setcc(CC_AE, d);
+        break;
+      case Cond::Ord:
+        setcc(CC_NP, d);
+        break;
+      default:
+        setcc(CC_P, d);
+        break;  // Uno
+    }
+    return W(id, d);
+  }
+  // cmppd predicates: 0 eq, 1 lt, 2 le, 3 unord, 4 neq (true when
+  // unordered), 7 ord. a > b is b < a.
+  const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
+  int pred = 0;
+  bool swap = false, comm = true;
+  switch (c) {
+    case Cond::Eq:
+      pred = 0;
+      break;
+    case Cond::Ne:
+      pred = 4;
+      break;
+    case Cond::Lt:
+      pred = 1, comm = false;
+      break;
+    case Cond::Le:
+      pred = 2, comm = false;
+      break;
+    case Cond::Gt:
+      pred = 1, swap = true, comm = false;
+      break;
+    case Cond::Ge:
+      pred = 2, swap = true, comm = false;
+      break;
+    case Cond::Ord:
+      pred = 7;
+      break;
+    default:
+      pred = 3;
+      break;
+  }
+  if (t_.avx512) {
+    as_.evexop(P_66, M_0F, true, L256(st) ? 2 : 0, 0xC2, 1, swap ? b : a,
+               swap ? a : b, nullptr, 1);
+    as_.b8((uint8_t)pred);
+    as_.vpmovm2q(d, 1);
+  } else {
+    bin(P_66, 0xC2, d, swap ? b : a, swap ? a : b, L256(st), comm, M_0F, pred);
+  }
+  return W(id, d);
+}
+
+void X64Emitter::emit_select(uint32_t id, const Inst& in, Type t) {
+  if (fused_cmp(in.a)) {
+    // The compare, then a cmov or the branch that the Select makes
+    // anyway, on its flags. The compare reads its operands before the
+    // Select writes d.
+    const Inst& ci = I(in.a);
+    cmp_flags(ci);
+    if (t == Type::I32 || t == Type::I64) {
+      const CC cc = I(ci.a).type == Type::F64 ? f64_cc((Cond)ci.aux)
+                                              : int_cc((Cond)ci.aux);
+      const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
+      if (d == a) {
+        as_.cmov((CC)(cc ^ 1u), true, d, b);
+      } else {
+        if (d != b) as_.mov_rr(true, d, b);  // flags survive mov
+        as_.cmov(cc, true, d, a);
+      }
+      return W(id, d);
+    }
+    const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
+    const int skip = as_.label();
+    if (d == a) {
+      cmp_jump(ci, true, skip);
+      as_.movapd(d, b, wide_);
+    } else {
+      if (d != b) as_.movapd(d, b, wide_);
+      cmp_jump(ci, false, skip);
+      as_.movapd(d, a, wide_);
+    }
+    as_.bind(skip);
+    return W(id, d);
+  }
+  const int cnd = G(in.a, 0);
+  if (t == Type::I32 || t == Type::I64) {
+    const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
+    as_.test_rr(false, cnd, cnd);
+    if (d == a) {
+      as_.cmov(CC_E, true, d, b);
+    } else {
+      as_.mov_rr(true, d, b);  // flags survive mov
+      as_.cmov(CC_NE, true, d, a);
+    }
+    return W(id, d);
+  }
+  const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
+  const int skip = as_.label();
+  as_.test_rr(false, cnd, cnd);
+  if (d == a) {
+    as_.jcc(CC_NE, skip);
+    as_.movapd(d, b, wide_);
+  } else if (d == b) {
+    as_.jcc(CC_E, skip);
+    as_.movapd(d, a, wide_);
+  } else {
+    as_.movapd(d, b, wide_);
+    as_.jcc(CC_E, skip);
+    as_.movapd(d, a, wide_);
+  }
+  as_.bind(skip);
+  return W(id, d);
+}
+
+void X64Emitter::emit_vgather(uint32_t id, const Inst& in, Type t) {
+  const int base = G(in.a, t_.avx512 ? 1 : 0);
+  int idx = F(in.b, 1);
+  const int dst = D(id, 1);
+  const int32_t disp = (int32_t)in.c;
+  if (t_.avx512) {
+    if (dst == idx) {
+      const int tmp = scratch(1, 1);
+      as_.movapd(tmp, idx, true);
+      idx = tmp;
+    }
+    as_.mov_ri(RAX, 0xFF);
+    as_.kmovw_kr(1, RAX);
+    const Mem m = mem_idx(base, idx, in.aux, disp);
+    as_.evexop(P_66, M_0F38, true, 2, t == Type::F64V ? 0x93 : 0x91, dst, 0, 0,
+               &m, 0, 1, false, 8, /*vsib=*/true);
+    return W(id, dst);
+  }
+  if (t_.avx2) {
+    if (dst == idx) {
+      const int tmp = scratch(1, 1);
+      as_.movapd(tmp, idx, true);
+      idx = tmp;
+    }
+    const int mask = scratch(1, 2);
+    as_.vexop(P_66, M_0F, false, true, 0x76, mask, mask, mask, nullptr,
+              0);  // vpcmpeqd all-ones mask
+    const Mem m = mem_idx(base, idx, in.aux, disp);
+    as_.vexop(P_66, M_0F38, true, true, t == Type::F64V ? 0x93 : 0x91, dst,
+              mask, 0, &m, 0);
+    return W(id, dst);
+  }
+  if (dst == idx) {
+    const int tmp = scratch(1, 1);
+    as_.movapd(tmp, idx, false);
+    idx = tmp;
+  }
+  const int gtmp = scratch(0, 1);
+  const int ftmp = scratch(1, 2);
+  for (int l = 0; l < t_.lanes; ++l) {
+    as_.movapd(ftmp, idx, false);
+    if (l != 0)
+      as_.sse(P_66, M_0F, 0x15, ftmp, t_.vex ? ftmp : -1, ftmp, nullptr);
+    as_.movq_rx(gtmp, ftmp);
+    const Mem m = mem_idx(base, gtmp, in.aux, disp);
+    if (t == Type::F64V) {
+      as_.movsd_load(ftmp, m);
+    } else {
+      as_.load(true, gtmp, m);
+      as_.movq_xr(ftmp, gtmp);
+    }
+    if (l == 0)
+      as_.movapd(dst, ftmp, false);
+    else
+      as_.sse(P_66, M_0F, 0x14, dst, t_.vex ? dst : -1, ftmp, nullptr);
+  }
+  return W(id, dst);
+}
+
+void X64Emitter::emit_vselect(uint32_t id, const Inst& in, Type t, bool l) {
+  (void)t;
+  const int m = F(in.a, 0), a = F(in.b, 1), b = F(in.c, 2);
+  if (t_.avx512) {
+    const int d = D(id, 1);
+    as_.vpmovq2m(1, m);
+    as_.vblendmpd(d, 1, b, a);  // d = k1 ? a : b
+    return W(id, d);
+  }
+  if (t_.vex) {  // vblendvpd: lanes of rm where the mask's sign bit is set
+    const int d = D(id, 1);
+    as_.sse(P_66, M_0F3A, 0x4B, d, b, a, nullptr, l, false, m << 4);
+    return W(id, d);
+  }
+  // d = b ^ ((a ^ b) & m). A spilled result is built in scratch 1
+  // (free, or a's copy). When d aliases m or b, the scratch register
+  // of that operand is free (it is in a register).
+  const int d = L(id).kind == Loc::Reg ? L(id).reg : scratch(1, 1);
+  if (d != m && d != b) {
+    as_.movapd(d, a);
+    as_.sse(P_66, M_0F, 0x57, d, -1, b, nullptr);
+    as_.sse(P_66, M_0F, 0x54, d, -1, m, nullptr);
+    as_.sse(P_66, M_0F, 0x57, d, -1, b, nullptr);
+  } else {
+    const int tmp = d == b ? scratch(1, 2) : scratch(1, 0);
+    as_.movapd(tmp, a);
+    as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
+    as_.sse(P_66, M_0F, 0x54, tmp, -1, m, nullptr);
+    if (d == b) {
+      as_.sse(P_66, M_0F, 0x57, d, -1, tmp, nullptr);
+    } else {
+      as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
+      as_.movapd(d, tmp);
+    }
+  }
+  return W(id, d);
+}
+
+void X64Emitter::emit_mem_op(uint32_t id, const Inst& in, Type t, bool l) {
+  const bool load = is_load(in.op);
+  const Mem m = address(in);
+  const int cls = reg_class(t);
+  const int r = load ? D(id, cls) : cls ? F(in.c, 2) : G(in.c, 2);
+  if (in.op == Op::Load8Z) {
+    as_.load8z(r, m);
+  } else if (in.op == Op::Load16Z) {
+    as_.load16z(r, m);
+  } else if (in.op == Op::Store8) {
+    as_.store8(m, r);
+  } else if (in.op == Op::Store16) {
+    as_.store16(m, r);
+  } else {
+    switch (t) {
+      case Type::I32:
+      case Type::I64:
+        if (load)
+          as_.load(t == Type::I64, r, m);
+        else
+          as_.store(t == Type::I64, m, r);
+        break;
+      case Type::F64:
+        if (load)
+          as_.movsd_load(r, m);
+        else
+          as_.movsd_store(m, r);
+        break;
+      default:
+        if (load)
+          as_.movupd_load(r, m, l);
+        else
+          as_.movupd_store(m, r, l);
+        break;
+    }
+  }
+  if (load) W(id, r);
+}
+
+void X64Emitter::emit_vextract(uint32_t id, const Inst& in, Type t) {
+  int h = F(in.a, 0);
+  int lane = in.aux;
+  if (t_.avx512) {
+    if (lane >= 2) {  // vextractf64x2 s1, zmm, lane/2
+      as_.evexop(P_66, M_0F3A, true, 2, 0x19, h, 0, scratch(1, 1), nullptr, 1);
+      as_.b8((uint8_t)(lane >> 1));
+      h = scratch(1, 1);
+      lane &= 1;
+    }
+  } else if (lane >= 2) {  // vextractf128 s1, ymm, 1
+    as_.sse(P_66, M_0F3A, 0x19, h, -1, scratch(1, 1), nullptr, true, false, 1);
+    h = scratch(1, 1);
+    lane -= 2;
+  }
+  const int x = t == Type::F64 ? D(id, 1) : scratch(1, 2);
+  if (lane == 0) {
+    as_.movapd(x, h);
+  } else if (t_.vex) {
+    as_.sse(P_66, M_0F, 0x15, x, h, h, nullptr);  // vunpckhpd
+  } else {
+    as_.movapd(x, h);
+    as_.sse(P_66, M_0F, 0x15, x, -1, x, nullptr);
+  }
+  if (t == Type::F64) return W(id, x);
+  const int d = D(id, 0);
+  as_.movq_rx(d, x);
+  return W(id, d);
+}
+
+void X64Emitter::emit_vinsert(uint32_t id, const Inst& in, Type t) {
+  const int v = F(in.a, 0), d = D(id, 1);
+  int s;
+  if (t == Type::F64V) {
+    s = F(in.b, 1);
+  } else {
+    s = scratch(1, 2);
+    as_.movq_xr(s, G(in.b, 0));
+  }
+  if (t_.avx512) {
+    const int y = scratch(1, 2);
+    as_.evexop(P_66, M_0F38, true, 2, 0x19, y, 0, s, nullptr, 0);
+    as_.mov_ri(RAX, (uint32_t)(1u << in.aux));
+    as_.kmovw_kr(1, RAX);
+    as_.vblendmpd(d, 1, v, y);
+    return W(id, d);
+  }
+  if (t_.vex) {  // broadcast the scalar, then blend its lane in
+    const int y = scratch(1, 2);
+    as_.sse(P_66, M_0F38, 0x19, y, -1, s, nullptr, true);
+    as_.sse(P_66, M_0F3A, 0x0D, d, v, y, nullptr, true, false, 1 << in.aux);
+    return W(id, d);
+  }
+  if (s == d && d != v) {
+    as_.movapd(scratch(1, 2), s);
+    s = scratch(1, 2);
+  }
+  as_.movapd(d, v);
+  if (in.aux == 0)
+    as_.sse(P_F2, M_0F, 0x10, d, -1, s, nullptr);  // movsd
+  else
+    as_.sse(P_66, M_0F, 0x14, d, -1, s, nullptr);  // unpcklpd
+  return W(id, d);
+}
+
+void X64Emitter::emit_vhadd(uint32_t id, const Inst& in) {
+  int a = F(in.a, 0);
+  const int d = D(id, 1), hi = scratch(1, 2);
+  if (t_.avx512) {
+    // Halving reduction: (l0+l4)+(l2+l6) + (l1+l5)+(l3+l7).
+    const int s1 = scratch(1, 1);
+    as_.evexop(P_66, M_0F3A, true, 2, 0x1B, a, 0, s1, nullptr,
+               1);  // vextractf64x4 s1, a, 1
+    as_.b8(1);
+    as_.evexop(P_66, M_0F, true, 1, 0x58, s1, s1, a, nullptr,
+               0);  // vaddpd ymm s1, s1, a
+    as_.evexop(P_66, M_0F3A, true, 1, 0x19, s1, 0, hi, nullptr,
+               1);  // vextractf64x2 hi, ymm s1, 1
+    as_.b8(1);
+    as_.evexop(P_66, M_0F, true, 0, 0x58, s1, s1, hi, nullptr,
+               0);  // vaddpd xmm s1, s1, hi
+    as_.evexop(P_66, M_0F, true, 0, 0x15, hi, s1, s1, nullptr,
+               0);  // vunpckhpd xmm hi, s1, s1
+    as_.evexop(P_F2, M_0F, true, 0, 0x58, d, s1, hi, nullptr,
+               0);  // vaddsd xmm d, s1, hi
+    return W(id, d);
+  }
+  if (wide_) {  // fold 256 to 128 bits: s1 = lo + hi halves
+    const int s1 = scratch(1, 1);
+    as_.sse(P_66, M_0F3A, 0x19, a, -1, s1, nullptr, true, false, 1);
+    as_.sse(P_66, M_0F, 0x58, s1, s1, a, nullptr);
+    a = s1;
+  }
+  if (t_.vex) {
+    as_.sse(P_66, M_0F, 0x15, hi, a, a, nullptr);
+  } else {
+    as_.movapd(hi, a);
+    as_.sse(P_66, M_0F, 0x15, hi, -1, hi, nullptr);
+  }
+  bin(P_F2, 0x58, d, a, hi, false, true);
+  return W(id, d);
+}
+
 void X64Emitter::inst(uint32_t id) {
   const Inst& in = I(id);
   const Type t = in.type;
@@ -612,50 +1056,8 @@ void X64Emitter::inst(uint32_t id) {
     case Op::Xor:
     case Op::Shl:
     case Op::Lshr:
-    case Op::Ashr: {
-      if (t == Type::I32 || t == Type::I64) return int_binop(id, in);
-      if ((in.op == Op::Shl || in.op == Op::Lshr)) {  // i64v, constant count
-        const int a = F(in.a, 0), d = D(id, 1);
-        const int s = (int)(fn_->const_bits(in.b) & 63),
-                  ext = in.op == Op::Shl ? 6 : 2;
-        if (t_.vex) {
-          as_.sse(P_66, M_0F, 0x73, ext, d, a, nullptr, l, false, s);
-        } else {
-          as_.movapd(d, a);
-          as_.sse(P_66, M_0F, 0x73, ext, -1, d, nullptr, false, false, s);
-        }
-        return W(id, d);
-      }
-      const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
-      const int pp = t == Type::F64 ? P_F2 : P_66;
-      uint8_t op = 0;
-      bool comm = true;
-      switch (in.op) {
-        case Op::Add:
-          op = t == Type::I64V ? 0xD4 : 0x58;
-          break;
-        case Op::Sub:
-          op = t == Type::I64V ? 0xFB : 0x5C, comm = false;
-          break;
-        case Op::Mul:
-          op = 0x59;
-          break;
-        case Op::Div:
-          op = 0x5E, comm = false;
-          break;
-        case Op::And:
-          op = 0x54;
-          break;
-        case Op::Or:
-          op = 0x56;
-          break;
-        default:
-          op = 0x57;
-          break;
-      }
-      bin(pp, op, d, a, b, l, comm);
-      return W(id, d);
-    }
+    case Op::Ashr:
+      return emit_binop(id, in, t, l);
     case Op::Neg:
       if (t == Type::I32 || t == Type::I64) {
         const int d = D(id, 0);
@@ -720,248 +1122,14 @@ void X64Emitter::inst(uint32_t id) {
       }
       return W(id, d);
     }
-    case Op::Cmp: {
-      const Type st = I(in.a).type;
-      const Cond c = (Cond)in.aux;
-      if (st == Type::I32 || st == Type::I64) {
-        int_cmp(in);
-        const int d = D(id, 0);
-        setcc(int_cc(c), d);
-        return W(id, d);
-      }
-      if (st == Type::F64) {
-        // ucomisd: unordered sets ZF, PF and CF. a < b is b > a (CF = ZF
-        // = 0), which is false when unordered.
-        const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 0);
-        const bool swap = c == Cond::Lt || c == Cond::Le;
-        as_.sse(P_66, M_0F, 0x2E, swap ? b : a, -1, swap ? a : b, nullptr);
-        switch (c) {
-          case Cond::Eq:
-            as_.setcc(CC_NP, RCX);
-            as_.setcc(CC_E, d);
-            as_.alu_rr(AND, false, d, RCX);
-            as_.movzx8(d, d);
-            break;
-          case Cond::Ne:
-            as_.setcc(CC_P, RCX);
-            as_.setcc(CC_NE, d);
-            as_.alu_rr(OR, false, d, RCX);
-            as_.movzx8(d, d);
-            break;
-          case Cond::Lt:
-          case Cond::Gt:
-            setcc(CC_A, d);
-            break;
-          case Cond::Le:
-          case Cond::Ge:
-            setcc(CC_AE, d);
-            break;
-          case Cond::Ord:
-            setcc(CC_NP, d);
-            break;
-          default:
-            setcc(CC_P, d);
-            break;  // Uno
-        }
-        return W(id, d);
-      }
-      // cmppd predicates: 0 eq, 1 lt, 2 le, 3 unord, 4 neq (true when
-      // unordered), 7 ord. a > b is b < a.
-      const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
-      int pred = 0;
-      bool swap = false, comm = true;
-      switch (c) {
-        case Cond::Eq:
-          pred = 0;
-          break;
-        case Cond::Ne:
-          pred = 4;
-          break;
-        case Cond::Lt:
-          pred = 1, comm = false;
-          break;
-        case Cond::Le:
-          pred = 2, comm = false;
-          break;
-        case Cond::Gt:
-          pred = 1, swap = true, comm = false;
-          break;
-        case Cond::Ge:
-          pred = 2, swap = true, comm = false;
-          break;
-        case Cond::Ord:
-          pred = 7;
-          break;
-        default:
-          pred = 3;
-          break;
-      }
-      if (t_.avx512) {
-        as_.evexop(P_66, M_0F, true, L256(st) ? 2 : 0, 0xC2, 1, swap ? b : a,
-                   swap ? a : b, nullptr, 1);
-        as_.b8((uint8_t)pred);
-        as_.vpmovm2q(d, 1);
-      } else {
-        bin(P_66, 0xC2, d, swap ? b : a, swap ? a : b, L256(st), comm, M_0F,
-            pred);
-      }
-      return W(id, d);
-    }
-    case Op::Select: {
-      if (fused_cmp(in.a)) {
-        // The compare, then a cmov or the branch that the Select makes
-        // anyway, on its flags. The compare reads its operands before the
-        // Select writes d.
-        const Inst& ci = I(in.a);
-        cmp_flags(ci);
-        if (t == Type::I32 || t == Type::I64) {
-          const CC cc = I(ci.a).type == Type::F64 ? f64_cc((Cond)ci.aux)
-                                                  : int_cc((Cond)ci.aux);
-          const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
-          if (d == a) {
-            as_.cmov((CC)(cc ^ 1u), true, d, b);
-          } else {
-            if (d != b) as_.mov_rr(true, d, b);  // flags survive mov
-            as_.cmov(cc, true, d, a);
-          }
-          return W(id, d);
-        }
-        const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
-        const int skip = as_.label();
-        if (d == a) {
-          cmp_jump(ci, true, skip);
-          as_.movapd(d, b, wide_);
-        } else {
-          if (d != b) as_.movapd(d, b, wide_);
-          cmp_jump(ci, false, skip);
-          as_.movapd(d, a, wide_);
-        }
-        as_.bind(skip);
-        return W(id, d);
-      }
-      const int cnd = G(in.a, 0);
-      if (t == Type::I32 || t == Type::I64) {
-        const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
-        as_.test_rr(false, cnd, cnd);
-        if (d == a) {
-          as_.cmov(CC_E, true, d, b);
-        } else {
-          as_.mov_rr(true, d, b);  // flags survive mov
-          as_.cmov(CC_NE, true, d, a);
-        }
-        return W(id, d);
-      }
-      const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
-      const int skip = as_.label();
-      as_.test_rr(false, cnd, cnd);
-      if (d == a) {
-        as_.jcc(CC_NE, skip);
-        as_.movapd(d, b, wide_);
-      } else if (d == b) {
-        as_.jcc(CC_E, skip);
-        as_.movapd(d, a, wide_);
-      } else {
-        as_.movapd(d, b, wide_);
-        as_.jcc(CC_E, skip);
-        as_.movapd(d, a, wide_);
-      }
-      as_.bind(skip);
-      return W(id, d);
-    }
-    case Op::Vgather: {
-      const int base = G(in.a, t_.avx512 ? 1 : 0);
-      int idx = F(in.b, 1);
-      const int dst = D(id, 1);
-      const int32_t disp = (int32_t)in.c;
-      if (t_.avx512) {
-        if (dst == idx) {
-          const int tmp = scratch(1, 1);
-          as_.movapd(tmp, idx, true);
-          idx = tmp;
-        }
-        as_.mov_ri(RAX, 0xFF);
-        as_.kmovw_kr(1, RAX);
-        const Mem m = mem_idx(base, idx, in.aux, disp);
-        as_.evexop(P_66, M_0F38, true, 2, t == Type::F64V ? 0x93 : 0x91, dst, 0,
-                   0, &m, 0, 1, false, 8, /*vsib=*/true);
-        return W(id, dst);
-      }
-      if (t_.avx2) {
-        if (dst == idx) {
-          const int tmp = scratch(1, 1);
-          as_.movapd(tmp, idx, true);
-          idx = tmp;
-        }
-        const int mask = scratch(1, 2);
-        as_.vexop(P_66, M_0F, false, true, 0x76, mask, mask, mask, nullptr,
-                  0);  // vpcmpeqd all-ones mask
-        const Mem m = mem_idx(base, idx, in.aux, disp);
-        as_.vexop(P_66, M_0F38, true, true, t == Type::F64V ? 0x93 : 0x91, dst,
-                  mask, 0, &m, 0);
-        return W(id, dst);
-      }
-      if (dst == idx) {
-        const int tmp = scratch(1, 1);
-        as_.movapd(tmp, idx, false);
-        idx = tmp;
-      }
-      const int gtmp = scratch(0, 1);
-      const int ftmp = scratch(1, 2);
-      for (int l = 0; l < t_.lanes; ++l) {
-        as_.movapd(ftmp, idx, false);
-        if (l != 0)
-          as_.sse(P_66, M_0F, 0x15, ftmp, t_.vex ? ftmp : -1, ftmp, nullptr);
-        as_.movq_rx(gtmp, ftmp);
-        const Mem m = mem_idx(base, gtmp, in.aux, disp);
-        if (t == Type::F64V) {
-          as_.movsd_load(ftmp, m);
-        } else {
-          as_.load(true, gtmp, m);
-          as_.movq_xr(ftmp, gtmp);
-        }
-        if (l == 0)
-          as_.movapd(dst, ftmp, false);
-        else
-          as_.sse(P_66, M_0F, 0x14, dst, t_.vex ? dst : -1, ftmp, nullptr);
-      }
-      return W(id, dst);
-    }
-    case Op::Vselect: {
-      const int m = F(in.a, 0), a = F(in.b, 1), b = F(in.c, 2);
-      if (t_.avx512) {
-        const int d = D(id, 1);
-        as_.vpmovq2m(1, m);
-        as_.vblendmpd(d, 1, b, a);  // d = k1 ? a : b
-        return W(id, d);
-      }
-      if (t_.vex) {  // vblendvpd: lanes of rm where the mask's sign bit is set
-        const int d = D(id, 1);
-        as_.sse(P_66, M_0F3A, 0x4B, d, b, a, nullptr, l, false, m << 4);
-        return W(id, d);
-      }
-      // d = b ^ ((a ^ b) & m). A spilled result is built in scratch 1
-      // (free, or a's copy). When d aliases m or b, the scratch register
-      // of that operand is free (it is in a register).
-      const int d = L(id).kind == Loc::Reg ? L(id).reg : scratch(1, 1);
-      if (d != m && d != b) {
-        as_.movapd(d, a);
-        as_.sse(P_66, M_0F, 0x57, d, -1, b, nullptr);
-        as_.sse(P_66, M_0F, 0x54, d, -1, m, nullptr);
-        as_.sse(P_66, M_0F, 0x57, d, -1, b, nullptr);
-      } else {
-        const int tmp = d == b ? scratch(1, 2) : scratch(1, 0);
-        as_.movapd(tmp, a);
-        as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
-        as_.sse(P_66, M_0F, 0x54, tmp, -1, m, nullptr);
-        if (d == b) {
-          as_.sse(P_66, M_0F, 0x57, d, -1, tmp, nullptr);
-        } else {
-          as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
-          as_.movapd(d, tmp);
-        }
-      }
-      return W(id, d);
-    }
+    case Op::Cmp:
+      return emit_cmp(id, in);
+    case Op::Select:
+      return emit_select(id, in, t);
+    case Op::Vgather:
+      return emit_vgather(id, in, t);
+    case Op::Vselect:
+      return emit_vselect(id, in, t, l);
     case Op::Bitcast: {
       if (t == Type::I64) {
         const int a = F(in.a, 0), d = D(id, 0);
@@ -1020,45 +1188,8 @@ void X64Emitter::inst(uint32_t id) {
     case Op::Load16Z:
     case Op::Store:
     case Op::Store8:
-    case Op::Store16: {
-      const bool load = is_load(in.op);
-      const Mem m = address(in);
-      const int cls = reg_class(t);
-      const int r = load ? D(id, cls) : cls ? F(in.c, 2) : G(in.c, 2);
-      if (in.op == Op::Load8Z) {
-        as_.load8z(r, m);
-      } else if (in.op == Op::Load16Z) {
-        as_.load16z(r, m);
-      } else if (in.op == Op::Store8) {
-        as_.store8(m, r);
-      } else if (in.op == Op::Store16) {
-        as_.store16(m, r);
-      } else {
-        switch (t) {
-          case Type::I32:
-          case Type::I64:
-            if (load)
-              as_.load(t == Type::I64, r, m);
-            else
-              as_.store(t == Type::I64, m, r);
-            break;
-          case Type::F64:
-            if (load)
-              as_.movsd_load(r, m);
-            else
-              as_.movsd_store(m, r);
-            break;
-          default:
-            if (load)
-              as_.movupd_load(r, m, l);
-            else
-              as_.movupd_store(m, r, l);
-            break;
-        }
-      }
-      if (load) W(id, r);
-      return;
-    }
+    case Op::Store16:
+      return emit_mem_op(id, in, t, l);
     case Op::Alloca: {
       const int d = D(id, 0);
       as_.lea(d, mem(RSP, al_->alloca_off[id]));
@@ -1086,108 +1217,12 @@ void X64Emitter::inst(uint32_t id) {
       }
       return W(id, d);
     }
-    case Op::Vextract: {
-      int h = F(in.a, 0);
-      int lane = in.aux;
-      if (t_.avx512) {
-        if (lane >= 2) {  // vextractf64x2 s1, zmm, lane/2
-          as_.evexop(P_66, M_0F3A, true, 2, 0x19, h, 0, scratch(1, 1), nullptr,
-                     1);
-          as_.b8((uint8_t)(lane >> 1));
-          h = scratch(1, 1);
-          lane &= 1;
-        }
-      } else if (lane >= 2) {  // vextractf128 s1, ymm, 1
-        as_.sse(P_66, M_0F3A, 0x19, h, -1, scratch(1, 1), nullptr, true, false,
-                1);
-        h = scratch(1, 1);
-        lane -= 2;
-      }
-      const int x = t == Type::F64 ? D(id, 1) : scratch(1, 2);
-      if (lane == 0) {
-        as_.movapd(x, h);
-      } else if (t_.vex) {
-        as_.sse(P_66, M_0F, 0x15, x, h, h, nullptr);  // vunpckhpd
-      } else {
-        as_.movapd(x, h);
-        as_.sse(P_66, M_0F, 0x15, x, -1, x, nullptr);
-      }
-      if (t == Type::F64) return W(id, x);
-      const int d = D(id, 0);
-      as_.movq_rx(d, x);
-      return W(id, d);
-    }
-    case Op::Vinsert: {
-      const int v = F(in.a, 0), d = D(id, 1);
-      int s;
-      if (t == Type::F64V) {
-        s = F(in.b, 1);
-      } else {
-        s = scratch(1, 2);
-        as_.movq_xr(s, G(in.b, 0));
-      }
-      if (t_.avx512) {
-        const int y = scratch(1, 2);
-        as_.evexop(P_66, M_0F38, true, 2, 0x19, y, 0, s, nullptr, 0);
-        as_.mov_ri(RAX, (uint32_t)(1u << in.aux));
-        as_.kmovw_kr(1, RAX);
-        as_.vblendmpd(d, 1, v, y);
-        return W(id, d);
-      }
-      if (t_.vex) {  // broadcast the scalar, then blend its lane in
-        const int y = scratch(1, 2);
-        as_.sse(P_66, M_0F38, 0x19, y, -1, s, nullptr, true);
-        as_.sse(P_66, M_0F3A, 0x0D, d, v, y, nullptr, true, false, 1 << in.aux);
-        return W(id, d);
-      }
-      if (s == d && d != v) {
-        as_.movapd(scratch(1, 2), s);
-        s = scratch(1, 2);
-      }
-      as_.movapd(d, v);
-      if (in.aux == 0)
-        as_.sse(P_F2, M_0F, 0x10, d, -1, s, nullptr);  // movsd
-      else
-        as_.sse(P_66, M_0F, 0x14, d, -1, s, nullptr);  // unpcklpd
-      return W(id, d);
-    }
-    case Op::Vhadd: {
-      int a = F(in.a, 0);
-      const int d = D(id, 1), hi = scratch(1, 2);
-      if (t_.avx512) {
-        // Halving reduction: (l0+l4)+(l2+l6) + (l1+l5)+(l3+l7).
-        const int s1 = scratch(1, 1);
-        as_.evexop(P_66, M_0F3A, true, 2, 0x1B, a, 0, s1, nullptr,
-                   1);  // vextractf64x4 s1, a, 1
-        as_.b8(1);
-        as_.evexop(P_66, M_0F, true, 1, 0x58, s1, s1, a, nullptr,
-                   0);  // vaddpd ymm s1, s1, a
-        as_.evexop(P_66, M_0F3A, true, 1, 0x19, s1, 0, hi, nullptr,
-                   1);  // vextractf64x2 hi, ymm s1, 1
-        as_.b8(1);
-        as_.evexop(P_66, M_0F, true, 0, 0x58, s1, s1, hi, nullptr,
-                   0);  // vaddpd xmm s1, s1, hi
-        as_.evexop(P_66, M_0F, true, 0, 0x15, hi, s1, s1, nullptr,
-                   0);  // vunpckhpd xmm hi, s1, s1
-        as_.evexop(P_F2, M_0F, true, 0, 0x58, d, s1, hi, nullptr,
-                   0);  // vaddsd xmm d, s1, hi
-        return W(id, d);
-      }
-      if (wide_) {  // fold 256 to 128 bits: s1 = lo + hi halves
-        const int s1 = scratch(1, 1);
-        as_.sse(P_66, M_0F3A, 0x19, a, -1, s1, nullptr, true, false, 1);
-        as_.sse(P_66, M_0F, 0x58, s1, s1, a, nullptr);
-        a = s1;
-      }
-      if (t_.vex) {
-        as_.sse(P_66, M_0F, 0x15, hi, a, a, nullptr);
-      } else {
-        as_.movapd(hi, a);
-        as_.sse(P_66, M_0F, 0x15, hi, -1, hi, nullptr);
-      }
-      bin(P_F2, 0x58, d, a, hi, false, true);
-      return W(id, d);
-    }
+    case Op::Vextract:
+      return emit_vextract(id, in, t);
+    case Op::Vinsert:
+      return emit_vinsert(id, in, t);
+    case Op::Vhadd:
+      return emit_vhadd(id, in);
     case Op::Vmovemask:
     case Op::Vany:
     case Op::Vall: {

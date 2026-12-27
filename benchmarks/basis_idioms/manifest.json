@@ -428,6 +428,22 @@
       "description": "Large-G crossed hierarchical Poisson log GLM (N=2000, G=100)."
     },
     {
+      "id": "glm_normal_small_k",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_normal_small_k.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 64, "K": 3},
+      "description": "Small-N/K normal_lpdf(y | X * beta, sigma) catching inline block-loop regressions."
+    },
+    {
+      "id": "glm_normal_small_se",
+      "family": "glm_hierarchy",
+      "stan_file": "models/glm_normal_small_se.stan",
+      "data_preset": "glm_normal_se",
+      "data_params": {"N": 64, "K": 3},
+      "description": "Small-N/K normal_lpdf(Y | Intercept + Xc * b, se) with known data standard errors."
+    },
+    {
       "id": "solver_ode_rk45_coupled",
       "family": "solvers_callbacks",
       "stan_file": "models/solver_ode_rk45_coupled.stan",

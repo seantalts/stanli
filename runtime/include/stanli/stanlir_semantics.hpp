@@ -45,6 +45,45 @@ inline void table_pullback_of(double x, double y, double seed, double& acc) {
 void table_pullback(uint32_t opcode, double x, double y, double seed,
                     double& acc);
 
+// Out-of-line fast paths for the ordinal log-probability table ops, shared by
+// the interpreter (via table_value_of / table_pullback_of below) and called
+// directly by veclift JIT as pure helpers so both engines execute the same
+// machine code with zero IR bloat.
+double ordinal_log_inv_logit(double x) noexcept;
+double ordinal_log1m_inv_logit(double x) noexcept;
+double ordinal_log1m_exp(double x) noexcept;
+double ordinal_log_inv_logit_slope(double y) noexcept;
+double ordinal_log1m_inv_logit_slope(double y) noexcept;
+double ordinal_log1m_exp_delta(double x, double seed) noexcept;
+
+template <>
+inline double table_value_of<OP_LOG_INV_LOGIT>(double x) {
+  return ordinal_log_inv_logit(x);
+}
+template <>
+inline double table_value_of<OP_LOG1M_INV_LOGIT>(double x) {
+  return ordinal_log1m_inv_logit(x);
+}
+template <>
+inline double table_value_of<OP_LOG1M_EXP>(double x) {
+  return ordinal_log1m_exp(x);
+}
+template <>
+inline void table_pullback_of<OP_LOG_INV_LOGIT>(double /*x*/, double y,
+                                                double seed, double& acc) {
+  acc += seed * ordinal_log_inv_logit_slope(y);
+}
+template <>
+inline void table_pullback_of<OP_LOG1M_INV_LOGIT>(double /*x*/, double y,
+                                                  double seed, double& acc) {
+  acc += seed * ordinal_log1m_inv_logit_slope(y);
+}
+template <>
+inline void table_pullback_of<OP_LOG1M_EXP>(double x, double /*y*/, double seed,
+                                            double& acc) {
+  acc += ordinal_log1m_exp_delta(x, seed);
+}
+
 inline int to_int(double x) { return static_cast<int>(x); }
 
 // Whether std::fma rounds once as IEEE 754 requires (matching hardware FMA
@@ -347,7 +386,7 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
   } else if constexpr (op == BinaryOp::LogSumExp) {
     return stan::math::log_sum_exp(a, b);
   } else if constexpr (op == BinaryOp::LogDiffExp) {
-    return stan::math::log_diff_exp(a, b);
+    return stanli::log_diff_exp_value(a, b);
   } else if constexpr (op == BinaryOp::MultiplyLog) {
     // multiply_log(a, b) is a * log(b) (0 when both are 0). With a = +-0
     // and 0 < b < inf, log(b) is finite, so the product is a signed zero:

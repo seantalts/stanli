@@ -1,3 +1,5 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 // Algebra solver ops, on doubles. The model's algebraic system is its
 // compiled StanLIR program. Powell's hybrid method is Eigen's
 // HybridNonLinearSolver and Newton's is SUNDIALS' KINSOL, set up, checked

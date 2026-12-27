@@ -206,6 +206,9 @@ void getrs(bool trans, int64_t n, int64_t nrhs, const double* a, int64_t lda,
 void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
                      int64_t lds, const double* b, int64_t ldb, double beta,
                      double* c, int64_t ldc);
+// C = alpha * A^T * A + beta * C, lower triangle of C only.
+void syrk_lower_trans(int64_t n, int64_t k, double alpha, const double* a,
+                      int64_t lda, double beta, double* c, int64_t ldc);
 
 #endif
 
@@ -269,7 +272,7 @@ int ormqr(bool left, bool trans, int64_t m, int64_t n, int64_t k,
 #ifdef STANLI_ACCELERATE
 inline namespace accelerate_backend {
 
-inline constexpr bool kSpdInverseNeedsWork = false;
+inline constexpr bool kSpdInverseNeedsWork = true;
 // Accelerate's dtrmm_ falls off its 4-column fast path for 2 <= cb < 4.
 inline constexpr int64_t kTrmmPadCols = 4;
 inline bool needs_trmm_pad(int64_t n, int64_t cb) noexcept {
@@ -416,13 +419,20 @@ inline int ormqr(bool, bool, int64_t, int64_t, int64_t, const double*, int64_t,
   return -1;
 }
 // Writes the lower triangle of (L * L^T)^-1 into `inv` (may alias `l`).
+// `work` must be a caller-provided n * n buffer disjoint from `l` and `inv`.
+// Uses trsm + syrk rather than Accelerate's dpotri, which runs 1.7-4.4x slower
+// across n = 4..300 on Apple Silicon.
 inline int spd_inverse_from_chol(int64_t n, const double* l, int64_t ldl,
-                                 double* inv, int64_t ldinv, double*) {
-  if (inv != l || ldinv != ldl) {
-    for (int64_t j = 0; j < n; ++j)
-      for (int64_t i = j; i < n; ++i) inv[i + j * ldinv] = l[i + j * ldl];
-  }
-  return blas::potri_lower(n, inv, ldinv);
+                                 double* inv, int64_t ldinv, double* work) {
+  if (n <= 0) return 0;
+  for (int64_t i = 0; i < n; ++i)
+    if (l[i + i * ldl] == 0.0) return static_cast<int>(i + 1);
+  if (!work) return -1;
+  for (int64_t j = 0; j < n; ++j)
+    for (int64_t i = 0; i < n; ++i) work[i + j * n] = (i == j) ? 1.0 : 0.0;
+  blas::trsm_lower(true, false, n, n, 1.0, l, ldl, work, n);
+  blas::syrk_lower_trans(n, n, 1.0, work, n, 0.0, inv, ldinv);
+  return 0;
 }
 
 }  // namespace accelerate_backend

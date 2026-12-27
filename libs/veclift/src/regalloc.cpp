@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <climits>
-#include <functional>
-#include <map>
+#include <cstdarg>
+#include <cstdio>
 #include <queue>
 
 #include "a64_enc.hpp"
@@ -96,6 +96,49 @@ bool can_fuse_cmp(const Function& fn, const Inst& user, uint32_t cmp,
   return k != Cond::Eq && k != Cond::Ne;
 }
 
+namespace {
+
+// Stable sort of `ids` by signed `start[id]` via a single uint64_t sort,
+// avoiding separate std::stable_sort / inplace_merge instantiations.
+void sort_by_start(std::vector<uint32_t>& ids,
+                   const std::vector<int32_t>& start) {
+  const size_t n = ids.size();
+  if (n < 2) return;
+  std::vector<uint64_t> keys;
+  keys.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t s = static_cast<uint32_t>(start[ids[i]]) ^ 0x80000000u;
+    keys.push_back((s << 32) | static_cast<uint32_t>(i));
+  }
+  std::sort(keys.begin(), keys.end());
+  std::vector<uint32_t> sorted;
+  sorted.reserve(n);
+  for (uint64_t k : keys) sorted.push_back(ids[static_cast<uint32_t>(k)]);
+  ids.swap(sorted);
+}
+
+std::vector<int32_t>& slot_bucket(
+    std::vector<std::pair<int, std::vector<int32_t>>>& buckets, int bytes) {
+  for (auto& kv : buckets)
+    if (kv.first == bytes) return kv.second;
+  buckets.emplace_back(bytes, std::vector<int32_t>{});
+  return buckets.back().second;
+}
+
+bool verify_fail(std::string* err, const char* fmt, ...) {
+  if (err) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    *err = std::string("regalloc verify: ") + buf;
+  }
+  return false;
+}
+
+}  // namespace
+
 std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
                                     const std::vector<int32_t>& end,
                                     const std::vector<double>& w, int k) {
@@ -113,7 +156,7 @@ std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
     if (start[i] < end[i] && w[i] > 0) idx.push_back((uint32_t)i);
   auto by_start = [&](uint32_t a, uint32_t b) { return start[a] < start[b]; };
   if (!std::is_sorted(idx.begin(), idx.end(), by_start))
-    std::stable_sort(idx.begin(), idx.end(), by_start);
+    sort_by_start(idx, start);
 
   // Within a group, nodes are the distinct endpoints in order. A chain
   // edge of capacity k and cost 0 joins each node to the next; each
@@ -234,6 +277,241 @@ std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
   return picked;
 }
 
+namespace {
+
+#if defined(_MSC_VER)
+#define VECLIFT_REGALLOC_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define VECLIFT_REGALLOC_NOINLINE __attribute__((noinline))
+#else
+#define VECLIFT_REGALLOC_NOINLINE
+#endif
+
+VECLIFT_REGALLOC_NOINLINE void compute_block_order(
+    const Function& fn, const std::vector<uint32_t>& rpo_order,
+    const std::vector<uint32_t>& idom,
+    const std::vector<std::vector<uint32_t>>& preds, std::vector<uint8_t>& cold,
+    std::vector<uint32_t>& order, std::vector<uint32_t>& out_order) {
+  const size_t nb = fn.blocks.size();
+  cold.assign(nb, 0);
+  {
+    std::vector<uint8_t> seen(nb, 0);
+    for (uint32_t b : rpo_order) {
+      seen[b] = 1;
+      if (b == 0) continue;
+      bool all_cold = !preds[b].empty();
+      for (uint32_t p : preds[b]) all_cold &= seen[p] && cold[p];
+      cold[b] = fn.blocks[b].cold || all_cold;
+    }
+  }
+  order.clear();
+  {
+    std::vector<std::vector<uint32_t>> owned(nb);
+    for (uint32_t b : rpo_order) {
+      if (!cold[b]) continue;
+      uint32_t h = idom[b];
+      while (h != kNone && cold[h] && idom[h] != h) h = idom[h];
+      owned[h == kNone ? 0 : h].push_back(b);
+    }
+    for (uint32_t b : rpo_order) {
+      if (cold[b]) continue;
+      order.push_back(b);
+      for (uint32_t c : owned[b]) order.push_back(c);
+    }
+    for (uint32_t b : rpo_order)  // emission: hot blocks, then cold ones
+      if (!cold[b]) out_order.push_back(b);
+    for (uint32_t b : order)
+      if (cold[b]) out_order.push_back(b);
+  }
+}
+
+VECLIFT_REGALLOC_NOINLINE void compute_loop_depths(
+    const Function& fn, const std::vector<uint32_t>& rpo_order,
+    const std::vector<uint32_t>& idom, const std::vector<uint32_t>& order,
+    const std::vector<std::vector<uint32_t>>& preds,
+    const std::vector<uint8_t>& cold, std::vector<int>& depth,
+    std::vector<uint8_t>& loop_head) {
+  const size_t nb = fn.blocks.size();
+  depth.assign(nb, 0);
+  loop_head.assign(nb, 0);
+  const DomOrder dom = dom_order(idom, rpo_order);
+  std::vector<uint32_t> stack;
+  std::vector<uint32_t> mark(nb, kNone);
+  uint32_t loop_id = 0;
+  for (uint32_t u : order) {
+    Function::Edge e[2];
+    const int ns = fn.succs(fn.insts[fn.blocks[u].insts.back()], e);
+    for (int k = 0; k < ns; ++k) {
+      const uint32_t h = e[k].block;
+      if (!dom.dominates(h, u)) continue;
+      ++loop_id;
+      mark[h] = loop_id;
+      ++depth[h];
+      loop_head[h] = !cold[h];
+      stack.assign(1, u);
+      while (!stack.empty()) {
+        const uint32_t x = stack.back();
+        stack.pop_back();
+        if (mark[x] == loop_id) continue;
+        mark[x] = loop_id;
+        ++depth[x];
+        for (uint32_t p : preds[x])
+          if (idom[p] != kNone) stack.push_back(p);
+      }
+    }
+  }
+}
+
+VECLIFT_REGALLOC_NOINLINE std::vector<uint8_t> compute_kept_set(
+    const Function& fn, const RegInfo& ri, const std::vector<uint32_t>& ivs,
+    const std::vector<int32_t>& start, const std::vector<int32_t>& end,
+    const std::vector<double>& weight, const std::vector<uint8_t>& to_slot,
+    const std::vector<int8_t>& pre, const std::vector<int32_t>& call_pos,
+    const std::vector<double>& call_freq,
+    const std::vector<uint32_t>& def_block, const std::vector<double>& freq,
+    const std::vector<uint8_t>& is_remat, bool stress) {
+  const size_t nv = fn.insts.size();
+  std::vector<uint8_t> keep(nv, 1);
+  auto crosses = [&](uint32_t v) {
+    auto it = std::upper_bound(call_pos.begin(), call_pos.end(), start[v]);
+    return it != call_pos.end() && *it < end[v];
+  };
+  auto saves_cost = [&](uint32_t v) {
+    const size_t a =
+        (size_t)(std::upper_bound(call_pos.begin(), call_pos.end(), start[v]) -
+                 call_pos.begin());
+    const size_t z =
+        (size_t)(std::lower_bound(call_pos.begin(), call_pos.end(), end[v]) -
+                 call_pos.begin());
+    const double c = z > a ? call_freq[z] - call_freq[a] : 0.0;
+    return c + std::min(c, freq[def_block[v]]);
+  };
+  for (int cls = 0; cls < 2; ++cls) {
+    const int k = ri.norder[cls];
+    std::vector<uint32_t> vs;
+    std::vector<uint64_t> ev;
+    auto pack_ev = [](int32_t pos, uint32_t tag) {
+      const uint64_t p = static_cast<uint32_t>(pos) ^ 0x80000000u;
+      return (p << 32) | tag;
+    };
+    auto ev_pos = [](uint64_t e) {
+      return static_cast<int32_t>(static_cast<uint32_t>(e >> 32) ^ 0x80000000u);
+    };
+    for (uint32_t v : ivs) {
+      if (reg_class(fn.insts[v].type) != cls || is_remat[v] || to_slot[v])
+        continue;
+      vs.push_back(v);
+      ev.push_back(pack_ev(start[v], 1u));
+      ev.push_back(pack_ev(end[v], 0u));
+    }
+    std::sort(ev.begin(), ev.end());  // at equal positions, ends first
+    std::vector<int32_t> over;        // pairs: from, to
+    int live = 0;
+    for (size_t i = 0; i < ev.size(); ++i) {
+      live += (ev[i] & 1u) ? 1 : -1;
+      const int32_t p0 = ev_pos(ev[i]);
+      if (live > k && i + 1 < ev.size()) {
+        const int32_t p1 = ev_pos(ev[i + 1]);
+        if (p1 > p0) {
+          if (!over.empty() && over.back() == p0)
+            over.back() = p1;
+          else {
+            over.push_back(p0);
+            over.push_back(p1);
+          }
+        }
+      }
+    }
+    if (over.empty()) continue;
+    auto competes = [&](uint32_t v) {  // [start, end) meets a range of over
+      auto it = std::upper_bound(over.begin(), over.end(), start[v]);
+      const size_t i = (size_t)(it - over.begin());
+      if (i % 2) return true;  // start lies inside a range
+      return i < over.size() && over[i] < end[v];
+    };
+    std::vector<uint32_t> cand;
+    std::vector<int32_t> cs, ce;
+    std::vector<double> cw;
+    for (uint32_t v : vs)
+      if (competes(v)) {
+        cand.push_back(v);
+        cs.push_back(start[v]);
+        ce.push_back(end[v]);
+        cw.push_back(!stress && pre[v] < 0 && crosses(v)
+                         ? weight[v] - saves_cost(v)
+                         : weight[v]);
+      }
+    const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
+    for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
+  }
+  return keep;
+}
+
+template <typename RndFn>
+VECLIFT_REGALLOC_NOINLINE bool layout_frame_slots(
+    const Function& fn, const RegInfo& ri, int32_t base,
+    const std::vector<int32_t>& start, const std::vector<int32_t>& end,
+    const std::vector<double>& weight, const std::vector<uint8_t>& spilled,
+    const std::vector<uint8_t>& needs_save,
+    const std::vector<uint32_t>& def_block, bool stress, RndFn& rnd,
+    Allocation& out, std::string* err) {
+  const size_t nv = fn.insts.size();
+  int64_t off = base;
+  auto slot = [&](int64_t bytes, int64_t align) {
+    off = (off + align - 1) / align * align;
+    const int64_t o = off;
+    off += bytes;
+    return (int32_t)(o < kMaxFrame ? o : 0);
+  };
+  {
+    std::vector<uint32_t> want;
+    for (uint32_t v = 0; v < nv; ++v)
+      if (spilled[v] || needs_save[v]) want.push_back(v);
+    sort_by_start(want, start);
+    using Busy = std::pair<int32_t, uint32_t>;  // (end, value)
+    std::priority_queue<Busy, std::vector<Busy>, std::greater<Busy>> busy;
+    std::vector<std::pair<int, std::vector<int32_t>>> free_slots;  // by size
+    std::vector<int32_t> at(nv, 0);
+    for (uint32_t v : want) {
+      const int bytes = value_bytes(fn.insts[v].type, ri);
+      while (!busy.empty() && busy.top().first < start[v]) {
+        const uint32_t u = busy.top().second;
+        slot_bucket(free_slots, value_bytes(fn.insts[u].type, ri))
+            .push_back(at[u]);
+        busy.pop();
+      }
+      std::vector<int32_t>& fs = slot_bucket(free_slots, bytes);
+      if (!fs.empty() && (!stress || rnd(2) == 0)) {
+        at[v] = fs.back();
+        fs.pop_back();
+      } else {
+        at[v] = slot(bytes, bytes);
+      }
+      busy.push({end[v], v});
+      if (spilled[v]) {
+        out.loc[v] = Loc::sp(at[v]);
+        ++out.nspilled;
+        out.spill_cost += weight[v];
+      } else {
+        out.save_slot[v] = at[v];
+      }
+    }
+  }
+  for (uint32_t v = 0; v < nv; ++v)
+    if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
+      out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
+  if (off > kMaxFrame) {
+    if (err) *err = "stack frame larger than 1 GiB";
+    return false;
+  }
+  out.frame_bytes = (int32_t)(off - base);
+  return true;
+}
+
+#undef VECLIFT_REGALLOC_NOINLINE
+
+}  // namespace
+
 bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
               Allocation& out, std::string* err, uint64_t stress) {
   // Stress mode (tests): a shuffled and often shortened register order,
@@ -268,75 +546,14 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     const int ns = fn.succs(fn.insts[fn.blocks[b].insts.back()], e);
     for (int k = 0; k < ns; ++k) preds[e[k].block].push_back(b);
   }
-  // Cold blocks (BlockData::cold, and blocks that only cold blocks reach)
-  // are emitted after the hot ones. For allocation each sits right after
-  // its nearest hot dominator: a branch to it leaves every register as it
-  // was at that block's end, so intervals that run into it stay short.
-  std::vector<uint8_t> cold(nb, 0);
-  {
-    std::vector<uint8_t> seen(nb, 0);
-    for (uint32_t b : rpo_order) {
-      seen[b] = 1;
-      if (b == 0) continue;
-      bool all_cold = !preds[b].empty();
-      for (uint32_t p : preds[b]) all_cold &= seen[p] && cold[p];
-      cold[b] = fn.blocks[b].cold || all_cold;
-    }
-  }
+  std::vector<uint8_t> cold;
   std::vector<uint32_t> order;  // allocation positions
-  {
-    std::vector<std::vector<uint32_t>> owned(nb);
-    for (uint32_t b : rpo_order) {
-      if (!cold[b]) continue;
-      uint32_t h = idom[b];
-      while (h != kNone && cold[h] && idom[h] != h) h = idom[h];
-      owned[h == kNone ? 0 : h].push_back(b);
-    }
-    for (uint32_t b : rpo_order) {
-      if (cold[b]) continue;
-      order.push_back(b);
-      for (uint32_t c : owned[b]) order.push_back(c);
-    }
-    for (uint32_t b : rpo_order)  // emission: hot blocks, then cold ones
-      if (!cold[b]) out.order.push_back(b);
-    for (uint32_t b : order)
-      if (cold[b]) out.order.push_back(b);
-  }
+  compute_block_order(fn, rpo_order, idom, preds, cold, order, out.order);
 
   // Loop depth (natural loops of back edges).
-  std::vector<int> depth(nb, 0);
-  out.loop_head.assign(nb, 0);
-  {
-    const DomOrder dom = dom_order(idom, rpo_order);
-    auto dominates = [&](uint32_t a, uint32_t b) {
-      return dom.dominates(a, b);
-    };
-    std::vector<uint32_t> stack;
-    std::vector<uint32_t> mark(nb, kNone);
-    uint32_t loop_id = 0;
-    for (uint32_t u : order) {
-      Function::Edge e[2];
-      const int ns = fn.succs(fn.insts[fn.blocks[u].insts.back()], e);
-      for (int k = 0; k < ns; ++k) {
-        const uint32_t h = e[k].block;
-        if (!dominates(h, u)) continue;
-        ++loop_id;
-        mark[h] = loop_id;
-        ++depth[h];
-        out.loop_head[h] = !cold[h];
-        stack.assign(1, u);
-        while (!stack.empty()) {
-          const uint32_t x = stack.back();
-          stack.pop_back();
-          if (mark[x] == loop_id) continue;
-          mark[x] = loop_id;
-          ++depth[x];
-          for (uint32_t p : preds[x])
-            if (idom[p] != kNone) stack.push_back(p);
-        }
-      }
-    }
-  }
+  std::vector<int> depth;
+  compute_loop_depths(fn, rpo_order, idom, order, preds, cold, depth,
+                      out.loop_head);
 
   // Compares that the next instruction lowers (can_fuse_cmp). Such a Cmp
   // gets no interval, and its operands are read at that instruction.
@@ -575,8 +792,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (uint32_t id : fn.blocks[b].insts)
       if (start[id] >= 0 && used[id]) ivs.push_back(id);
   }
-  std::stable_sort(ivs.begin(), ivs.end(),
-                   [&](uint32_t a, uint32_t b) { return start[a] < start[b]; });
+  sort_by_start(ivs, start);
 
   uint32_t owner[2][32];
   for (auto& o : owner)
@@ -725,56 +941,11 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   // (slower) choice. A value that crosses a call without a reserved
   // register saves only what it saves over its stack slot once it is
   // saved around its calls; one that saves nothing is never kept.
-  std::vector<uint8_t> keep(nv, 1);
-  for (int cls = 0; cls < 2; ++cls) {
-    const int k = ri.norder[cls];
-    std::vector<uint32_t> vs;
-    std::vector<std::pair<int32_t, int>> ev;
-    for (uint32_t v : ivs) {
-      if (reg_class(fn.insts[v].type) != cls || remat(v) || to_slot[v])
-        continue;
-      vs.push_back(v);
-      ev.push_back({start[v], 1});
-      ev.push_back({end[v], -1});
-    }
-    std::sort(ev.begin(), ev.end());  // at equal positions, ends first
-    // Positions from which more than k values are live, to the next event.
-    std::vector<int32_t> over;  // pairs: from, to
-    int live = 0;
-    for (size_t i = 0; i < ev.size(); ++i) {
-      live += ev[i].second;
-      if (live > k && i + 1 < ev.size() && ev[i + 1].first > ev[i].first) {
-        if (!over.empty() && over.back() == ev[i].first)
-          over.back() = ev[i + 1].first;
-        else {
-          over.push_back(ev[i].first);
-          over.push_back(ev[i + 1].first);
-        }
-      }
-    }
-    if (over.empty()) continue;
-    auto competes = [&](uint32_t v) {  // [start, end) meets a range of over
-      auto it = std::upper_bound(over.begin(), over.end(), start[v]);
-      const size_t i = (size_t)(it - over.begin());
-      if (i % 2) return true;  // start lies inside a range
-      return i < over.size() && over[i] < end[v];
-    };
-    std::vector<uint32_t> cand;
-    std::vector<int32_t> cs, ce;
-    std::vector<double> cw;
-    for (uint32_t v : vs)
-      if (competes(v)) {
-        cand.push_back(v);
-        cs.push_back(start[v]);
-        ce.push_back(end[v]);
-        // pick_intervals never picks a benefit <= 0, so keep[v] becomes 0.
-        cw.push_back(!stress && pre[v] < 0 && crosses(v)
-                         ? weight[v] - saves_cost(v)
-                         : weight[v]);
-      }
-    const std::vector<uint8_t> pick = pick_intervals(cs, ce, cw, k);
-    for (size_t j = 0; j < cand.size(); ++j) keep[cand[j]] = pick[j];
-  }
+  std::vector<uint8_t> is_remat(nv, 0);
+  for (uint32_t v : ivs) is_remat[v] = remat(v) ? 1 : 0;
+  std::vector<uint8_t> keep =
+      compute_kept_set(fn, ri, ivs, start, end, weight, to_slot, pre, call_pos,
+                       call_freq, def_block, out.freq, is_remat, stress != 0);
   // A value that is built again where it is used costs little to spill,
   // where another value costs a store and a load at each use: when the
   // scan must spill, such a value goes with the values outside the kept
@@ -858,10 +1029,15 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
             }
           }
         }
-        std::stable_sort(
-            hr, hr + n,
-            [](const std::pair<double, int>& x,
-               const std::pair<double, int>& y) { return x.first < y.first; });
+        for (int i = 1; i < n; ++i) {
+          const auto key = hr[i];
+          int j = i;
+          while (j > 0 && key.first < hr[j - 1].first) {
+            hr[j] = hr[j - 1];
+            --j;
+          }
+          hr[j] = key;
+        }
         for (int i = 0; i < n; ++i) hints[nh++] = hr[i].second;
       } else {
         // The register of the parameter that v flows to, when that is
@@ -982,62 +1158,9 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
       out.loc[v] = Loc::imm(v);
     }
 
-  // Frame: spill slots, save slots, allocas.
-  // 64-bit arithmetic: the total is checked against kMaxFrame below.
-  int64_t off = base;
-  auto slot = [&](int64_t bytes, int64_t align) {
-    off = (off + align - 1) / align * align;
-    const int64_t o = off;
-    off += bytes;
-    return (int32_t)(o < kMaxFrame ? o : 0);
-  };
-  // A spilled or saved value needs its slot only within its interval (the
-  // same intervals that let two values share a register), so slots are
-  // reused once their value is dead: a large function keeps a small frame.
-  {
-    std::vector<uint32_t> want;
-    for (uint32_t v = 0; v < nv; ++v)
-      if (spilled[v] || needs_save[v]) want.push_back(v);
-    std::stable_sort(want.begin(), want.end(), [&](uint32_t a, uint32_t b) {
-      return start[a] < start[b];
-    });
-    using Busy = std::pair<int32_t, uint32_t>;  // (end, value)
-    std::priority_queue<Busy, std::vector<Busy>, std::greater<Busy>> busy;
-    std::map<int, std::vector<int32_t>> free_slots;  // by size
-    std::vector<int32_t> at(nv, 0);
-    for (uint32_t v : want) {
-      const int bytes = value_bytes(fn.insts[v].type, ri);
-      while (!busy.empty() && busy.top().first < start[v]) {
-        const uint32_t u = busy.top().second;
-        free_slots[value_bytes(fn.insts[u].type, ri)].push_back(at[u]);
-        busy.pop();
-      }
-      std::vector<int32_t>& fs = free_slots[bytes];
-      if (!fs.empty() && (!stress || rnd(2) == 0)) {
-        at[v] = fs.back();
-        fs.pop_back();
-      } else {
-        at[v] = slot(bytes, bytes);
-      }
-      busy.push({end[v], v});
-      if (spilled[v]) {
-        out.loc[v] = Loc::sp(at[v]);
-        ++out.nspilled;
-        out.spill_cost += weight[v];
-      } else {
-        out.save_slot[v] = at[v];
-      }
-    }
-  }
-  // Allocas last, so that large ones leave spill offsets small.
-  for (uint32_t v = 0; v < nv; ++v)
-    if (fn.insts[v].op == Op::Alloca && def_block[v] != kNone)
-      out.alloca_off[v] = slot((int)fn.insts[v].a, (int)fn.insts[v].b);
-  if (off > kMaxFrame) {
-    if (err) *err = "stack frame larger than 1 GiB";
+  if (!layout_frame_slots(fn, ri, base, start, end, weight, spilled, needs_save,
+                          def_block, stress != 0, rnd, out, err))
     return false;
-  }
-  out.frame_bytes = (int32_t)(off - base);
 
   out.save_at_def.assign(nv, 0);
   for (uint32_t v = 0; v < nv; ++v) {
@@ -1059,36 +1182,33 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
 
 bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
                        const Allocation& al, std::string* err) {
-  auto fail = [&](const std::string& msg) {
-    if (err) *err = "regalloc verify: " + msg;
-    return false;
-  };
   const uint32_t nv = (uint32_t)fn.insts.size();
   const uint32_t nb = (uint32_t)fn.blocks.size();
-  if (nb == 0) return fail("no blocks");
+  if (nb == 0) return verify_fail(err, "no blocks");
   if (al.loc.size() != nv || al.save_slot.size() != nv ||
       al.alloca_off.size() != nv || al.save_at_def.size() != nv ||
       al.fused.size() != nv || al.call_saves.size() != nv)
-    return fail("per-value array size mismatch");
+    return verify_fail(err, "per-value array size mismatch");
   if (al.loop_head.size() != nb || al.freq.size() != nb)
-    return fail("per-block array size mismatch");
+    return verify_fail(err, "per-block array size mismatch");
 
   const std::vector<uint32_t> reach = rpo(fn);
   std::vector<uint8_t> is_reach(nb, 0);
   for (uint32_t b : reach) is_reach[b] = 1;
   if (al.order.empty() || al.order[0] != 0)
-    return fail("layout order must start with entry block 0");
+    return verify_fail(err, "layout order must start with entry block 0");
   std::vector<uint8_t> seen_ord(nb, 0);
   for (uint32_t b : al.order) {
-    if (b >= nb) return fail("layout order contains out-of-range block");
+    if (b >= nb)
+      return verify_fail(err, "layout order contains out-of-range block");
     if (seen_ord[b])
-      return fail("layout order duplicates block " + std::to_string(b));
+      return verify_fail(err, "layout order duplicates block %u", b);
     seen_ord[b] = 1;
   }
   for (uint32_t b : reach) {
     if (!seen_ord[b])
-      return fail("reachable block " + std::to_string(b) +
-                  " missing from layout order");
+      return verify_fail(err, "reachable block %u missing from layout order",
+                         b);
   }
 
   auto allocatable = [&](int cls, int r) {
@@ -1110,13 +1230,13 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
   auto slots_overlap = [&](int32_t o1, int b1, int32_t o2, int b2) {
     return o1 < o2 + b2 && o2 < o1 + b1;
   };
-  auto resolve_imm_base = [&](uint32_t u, std::function<void(uint32_t)> fn_cb) {
+  auto resolve_imm_base = [&](uint32_t u, uint32_t* root_out) {
     uint32_t steps = 0;
     while (u < nv && al.loc[u].kind == Loc::Imm && fn.insts[u].op == Op::Add) {
       if (++steps > nv) return false;
       u = fn.insts[u].a;
     }
-    if (u < nv) fn_cb(u);
+    *root_out = u < nv ? u : kNone;
     return true;
   };
 
@@ -1130,8 +1250,8 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       def_blk[v] = b;
       if (al.fused[v]) {
         if (i + 1 >= bi.size() || !can_fuse_cmp(fn, fn.insts[bi[i + 1]], v, ri))
-          return fail("fused cmp v" + std::to_string(v) +
-                      " not followed by fusable user");
+          return verify_fail(err, "fused cmp v%u not followed by fusable user",
+                             v);
       }
     }
   }
@@ -1149,12 +1269,12 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       const int64_t align = in.b;
       if (off < base || align <= 0 || (off % align) != 0 ||
           off + bytes > frame_end)
-        return fail("v" + std::to_string(v) + " has invalid alloca_off " +
-                    std::to_string(off));
+        return verify_fail(err, "v%u has invalid alloca_off %lld", v,
+                           (long long)off);
       for (const AllocaRange& prev : allocas) {
         if (off < prev.off + prev.bytes && prev.off < off + bytes)
-          return fail("alloca overlap between v" + std::to_string(v) +
-                      " and v" + std::to_string(prev.v));
+          return verify_fail(err, "alloca overlap between v%u and v%u", v,
+                             prev.v);
       }
       allocas.push_back({off, bytes, v});
     }
@@ -1163,41 +1283,39 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
     const int cls = reg_class(in.type);
     if (loc.kind == Loc::Reg) {
       if (!allocatable(cls, loc.reg))
-        return fail("v" + std::to_string(v) + " assigned non-allocatable reg " +
-                    std::to_string(loc.reg));
+        return verify_fail(err, "v%u assigned non-allocatable reg %d", v,
+                           loc.reg);
     } else if (loc.kind == Loc::Sp) {
       if (!valid_slot(loc.off, v))
-        return fail("v" + std::to_string(v) + " has invalid spill slot " +
-                    std::to_string(loc.off));
+        return verify_fail(err, "v%u has invalid spill slot %d", v, loc.off);
     } else if (loc.kind == Loc::Imm) {
       if (remat_inst(fn, in, ri) == Remat::None)
-        return fail("v" + std::to_string(v) +
-                    " marked Loc::Imm but is not rematerializable");
+        return verify_fail(
+            err, "v%u marked Loc::Imm but is not rematerializable", v);
       if (loc.off != (int32_t)v)
-        return fail("v" + std::to_string(v) +
-                    " Loc::Imm references wrong instruction v" +
-                    std::to_string(loc.off));
+        return verify_fail(err, "v%u Loc::Imm references wrong instruction v%d",
+                           v, loc.off);
       uint32_t root = kNone;
-      if (!resolve_imm_base(v, [&](uint32_t r) { root = r; }))
-        return fail("cyclic Loc::Imm Add chain at v" + std::to_string(v));
+      if (!resolve_imm_base(v, &root))
+        return verify_fail(err, "cyclic Loc::Imm Add chain at v%u", v);
       if (in.op == Op::Add) {
         if (root == kNone)
-          return fail("invalid Loc::Imm base for v" + std::to_string(v));
+          return verify_fail(err, "invalid Loc::Imm base for v%u", v);
         const Loc::Kind rk = al.loc[root].kind;
         if (rk != Loc::Reg && rk != Loc::Imm &&
             !(rk == Loc::Sp && addr_fold(fn, in, ri)))
-          return fail("Loc::Imm Add v" + std::to_string(v) + " base v" +
-                      std::to_string(root) + " has invalid loc");
+          return verify_fail(err, "Loc::Imm Add v%u base v%u has invalid loc",
+                             v, root);
       }
     } else if (loc.kind == Loc::Fp) {
-      return fail("unexpected Loc::Fp for v" + std::to_string(v));
+      return verify_fail(err, "unexpected Loc::Fp for v%u", v);
     }
     if (al.save_slot[v] >= 0) {
       if (loc.kind != Loc::Reg)
-        return fail("non-register v" + std::to_string(v) + " has save_slot");
+        return verify_fail(err, "non-register v%u has save_slot", v);
       if (!valid_slot(al.save_slot[v], v))
-        return fail("v" + std::to_string(v) + " has invalid save_slot " +
-                    std::to_string(al.save_slot[v]));
+        return verify_fail(err, "v%u has invalid save_slot %d", v,
+                           al.save_slot[v]);
     }
   }
   if (!allocas.empty()) {
@@ -1207,8 +1325,8 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       const auto check_slot = [&](int64_t off, const char* kind) {
         for (const AllocaRange& a : allocas) {
           if (off < a.off + a.bytes && a.off < off + bv)
-            return fail(std::string(kind) + " of v" + std::to_string(v) +
-                        " overlaps alloca v" + std::to_string(a.v));
+            return verify_fail(err, "%s of v%u overlaps alloca v%u", kind, v,
+                               a.v);
         }
         return true;
       };
@@ -1220,9 +1338,7 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
   }
 
   // Independent exact backward liveness over reachable blocks.
-  auto collect_uses = [&](uint32_t b, uint32_t id,
-                          const std::function<void(uint32_t)>& cb) {
-    (void)b;
+  auto collect_uses = [&](uint32_t id, auto&& cb) {
     const Inst& in = fn.insts[id];
     if (in.op == Op::Br || in.op == Op::BrCond) {
       if (in.op == Op::BrCond && in.a != kNone) cb(in.a);
@@ -1283,16 +1399,17 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
         const uint32_t id = bi[ii];
         if (!al.fused[id]) remove_val(cur, id);
         bool cyc = false;
-        collect_uses(b, id, [&](uint32_t u) {
-          if (is_tracked_use(u)) {
-            if (!resolve_imm_base(u, [&](uint32_t r) {
-                  if (is_tracked_use(r) && al.loc[r].kind != Loc::Imm)
-                    add_unique(cur, r);
-                }))
-              cyc = true;
+        collect_uses(id, [&](uint32_t u) {
+          if (!is_tracked_use(u)) return;
+          uint32_t r = kNone;
+          if (!resolve_imm_base(u, &r)) {
+            cyc = true;
+            return;
           }
+          if (r != kNone && is_tracked_use(r) && al.loc[r].kind != Loc::Imm)
+            add_unique(cur, r);
         });
-        if (cyc) return fail("cyclic Loc::Imm chain");
+        if (cyc) return verify_fail(err, "cyclic Loc::Imm chain");
       }
       if (cur.size() != live_in[b].size()) {
         live_in[b] = std::move(cur);
@@ -1314,28 +1431,26 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       const Loc& lu = al.loc[u];
       if (lv.kind == Loc::Reg && lu.kind == Loc::Reg &&
           cv == reg_class(fn.insts[u].type) && lv.reg == lu.reg) {
-        return fail("register conflict between v" + std::to_string(v) +
-                    " and v" + std::to_string(u) + " on reg " +
-                    std::to_string(lv.reg));
+        return verify_fail(err,
+                           "register conflict between v%u and v%u on reg %d", v,
+                           u, lv.reg);
       }
       const int bu = value_bytes(fn.insts[u].type, ri);
       const int32_t su = al.save_slot[u];
       if (lv.kind == Loc::Sp && lu.kind == Loc::Sp &&
           slots_overlap(lv.off, bv, lu.off, bu)) {
-        return fail("spill slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "spill slot overlap between v%u and v%u", v, u);
       }
       if (lv.kind == Loc::Sp && su >= 0 && slots_overlap(lv.off, bv, su, bu)) {
-        return fail("spill/save slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "spill/save slot overlap between v%u and v%u",
+                           v, u);
       }
       if (sv >= 0 && lu.kind == Loc::Sp && slots_overlap(sv, bv, lu.off, bu)) {
-        return fail("save/spill slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "save/spill slot overlap between v%u and v%u",
+                           v, u);
       }
       if (sv >= 0 && su >= 0 && slots_overlap(sv, bv, su, bu)) {
-        return fail("save slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "save slot overlap between v%u and v%u", v, u);
       }
     }
     return true;
@@ -1354,8 +1469,8 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
         for (uint32_t sv : al.call_saves[id]) {
           if (sv >= nv || al.loc[sv].kind != Loc::Reg ||
               al.save_slot[sv] < base)
-            return fail("invalid call_saves entry v" + std::to_string(sv) +
-                        " at call v" + std::to_string(id));
+            return verify_fail(err, "invalid call_saves entry v%u at call v%u",
+                               sv, id);
         }
         for (uint32_t v : cur) {
           const Loc& lv = al.loc[v];
@@ -1365,32 +1480,34 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
           bool saved = false;
           for (uint32_t sv : al.call_saves[id]) saved |= (sv == v);
           if (!saved || al.save_slot[v] < base)
-            return fail("v" + std::to_string(v) + " live across call v" +
-                        std::to_string(id) +
-                        " in caller-saved reg without call_save");
+            return verify_fail(err,
+                               "v%u live across call v%u in caller-saved reg "
+                               "without call_save",
+                               v, id);
         }
       } else if (!al.fused[id]) {
         if (in.type != Type::Void && !check_no_conflict(id, cur)) return false;
         remove_val(cur, id);
       }
       bool ok = true;
-      collect_uses(b, id, [&](uint32_t u) {
+      collect_uses(id, [&](uint32_t u) {
         if (!ok || !is_tracked_use(u)) return;
         if (al.loc[u].kind == Loc::None) {
-          ok = fail("used operand v" + std::to_string(u) + " at v" +
-                    std::to_string(id) + " has Loc::None");
+          ok = verify_fail(err, "used operand v%u at v%u has Loc::None", u, id);
           return;
         }
-        if (!resolve_imm_base(u, [&](uint32_t r) {
-              if (!is_tracked_use(r) || al.loc[r].kind == Loc::Imm) return;
-              if (al.loc[r].kind == Loc::None) {
-                ok = fail("Loc::Imm base v" + std::to_string(r) +
-                          " has Loc::None");
-                return;
-              }
-              add_unique(cur, r);
-            }))
-          ok = fail("cyclic Loc::Imm chain");
+        uint32_t r = kNone;
+        if (!resolve_imm_base(u, &r)) {
+          ok = verify_fail(err, "cyclic Loc::Imm chain");
+          return;
+        }
+        if (r == kNone || !is_tracked_use(r) || al.loc[r].kind == Loc::Imm)
+          return;
+        if (al.loc[r].kind == Loc::None) {
+          ok = verify_fail(err, "Loc::Imm base v%u has Loc::None", r);
+          return;
+        }
+        add_unique(cur, r);
       });
       if (!ok) return false;
     }

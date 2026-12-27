@@ -32,13 +32,29 @@ inline double categorical_logit_row_value(
     int outcome, const Eigen::Map<const Eigen::VectorXd>& arg,
     double* out_normalizer, bool propto = false) {
   static constexpr const char* kFn = "categorical_logit_lpmf";
-  stanli::checks::check_bounded(kFn, "categorical outcome out of support",
-                                outcome, 1, arg.size());
-  stanli::checks::check_finite(kFn, "log odds parameter", arg);
+  const Eigen::Index n = arg.size();
+  if (STANLI_CHECKS_UNLIKELY(outcome < 1 ||
+                             static_cast<Eigen::Index>(outcome) > n)) {
+    stanli::checks::check_bounded(kFn, "categorical outcome out of support",
+                                  outcome, 1, n);
+  }
+  const double* data = arg.data();
+  double max_val = data[0];
+  bool all_finite = std::isfinite(max_val);
+  for (Eigen::Index i = 1; i < n; ++i) {
+    const double v = data[i];
+    all_finite = all_finite & std::isfinite(v);
+    if (v > max_val) max_val = v;
+  }
+  if (STANLI_CHECKS_UNLIKELY(!all_finite)) {
+    stanli::checks::check_finite(kFn, "log odds parameter", arg);
+  }
   if (propto) return 0.0;
-  const double normalizer = log_sum_exp_vec(arg);
+  const double normalizer =
+      n == 1 ? max_val
+             : max_val + std::log((arg.array() - max_val).exp().sum());
   if (out_normalizer != nullptr) *out_normalizer = normalizer;
-  return arg.coeff(outcome - 1) - normalizer;
+  return data[outcome - 1] - normalizer;
 }
 
 // Mirrors categorical_logit_lpmf's subtraction followed by the scalar AoS-var

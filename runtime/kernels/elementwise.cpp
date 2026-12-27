@@ -1,4 +1,6 @@
 // Native elementwise / structural ops with hand-written vjps.
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <stanli/dense_blas.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/optable.hpp>

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -75,8 +76,18 @@ inline void emit_diag_cond_trap(Builder& b, Value min_v, Value max_v,
   b.trap_if(b.cmp(Cond::Le, min_v, b.mul(b.cf64(tol), max_v)), 1);
 }
 
-template <typename Body>
-void ir_for(Builder& b, Value start, Value end, Body&& body) {
+#if defined(_MSC_VER)
+#define VECLIFT_SMALL_IR_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+#define VECLIFT_SMALL_IR_NOINLINE __attribute__((noinline))
+#else
+#define VECLIFT_SMALL_IR_NOINLINE
+#endif
+
+VECLIFT_SMALL_IR_NOINLINE inline void ir_for_impl(Builder& b, Value start,
+                                                  Value end,
+                                                  void (*body)(void*, Value),
+                                                  void* ctx) {
   const Block hdr = b.block({Type::I64});
   const Block lbody = b.block({});
   const Block after = b.block({});
@@ -85,13 +96,13 @@ void ir_for(Builder& b, Value start, Value end, Body&& body) {
   const Value i = b.param(hdr, 0);
   b.br_cond(b.cmp(Cond::Lt, i, end), lbody, {}, after, {});
   b.set_block(lbody);
-  body(i);
+  body(ctx, i);
   b.br(hdr, {b.add(i, b.ci64(1))});
   b.set_block(after);
 }
 
-template <typename Body>
-void ir_for_rev(Builder& b, Value start, Value end, Body&& body) {
+VECLIFT_SMALL_IR_NOINLINE inline void ir_for_rev_impl(
+    Builder& b, Value start, Value end, void (*body)(void*, Value), void* ctx) {
   const Block hdr = b.block({Type::I64});
   const Block lbody = b.block({});
   const Block after = b.block({});
@@ -100,13 +111,14 @@ void ir_for_rev(Builder& b, Value start, Value end, Body&& body) {
   const Value i = b.param(hdr, 0);
   b.br_cond(b.cmp(Cond::Ge, i, start), lbody, {}, after, {});
   b.set_block(lbody);
-  body(i);
+  body(ctx, i);
   b.br(hdr, {b.sub(i, b.ci64(1))});
   b.set_block(after);
 }
 
-template <typename Body>
-Value ir_fold(Builder& b, Value start, Value end, Value init, Body&& body) {
+VECLIFT_SMALL_IR_NOINLINE inline Value ir_fold_impl(
+    Builder& b, Value start, Value end, Value init,
+    Value (*body)(void*, Value, Value), void* ctx) {
   const Block hdr = b.block({Type::I64, b.type(init)});
   const Block lbody = b.block({});
   const Block after = b.block({});
@@ -116,36 +128,116 @@ Value ir_fold(Builder& b, Value start, Value end, Value init, Body&& body) {
   const Value acc = b.param(hdr, 1);
   b.br_cond(b.cmp(Cond::Lt, i, end), lbody, {}, after, {});
   b.set_block(lbody);
-  const Value next_acc = body(i, acc);
+  const Value next_acc = body(ctx, i, acc);
   b.br(hdr, {b.add(i, b.ci64(1)), next_acc});
   b.set_block(after);
   return acc;
 }
 
-template <typename Then>
-void ir_if(Builder& b, Value cond, Then&& then_body) {
+VECLIFT_SMALL_IR_NOINLINE inline void ir_if_impl(Builder& b, Value cond,
+                                                 void (*then_fn)(void*),
+                                                 void* then_ctx) {
   const Block t = b.block({});
   const Block m = b.block({});
   b.br_cond(cond, t, {}, m, {});
   b.set_block(t);
-  then_body();
+  then_fn(then_ctx);
   b.br(m, {});
   b.set_block(m);
 }
 
-template <typename Then, typename Else>
-void ir_if_else(Builder& b, Value cond, Then&& then_body, Else&& else_body) {
+VECLIFT_SMALL_IR_NOINLINE inline void ir_if_else_impl(Builder& b, Value cond,
+                                                      void (*then_fn)(void*),
+                                                      void* then_ctx,
+                                                      void (*else_fn)(void*),
+                                                      void* else_ctx) {
   const Block t = b.block({});
   const Block f = b.block({});
   const Block m = b.block({});
   b.br_cond(cond, t, {}, f, {});
   b.set_block(t);
-  then_body();
+  then_fn(then_ctx);
   b.br(m, {});
   b.set_block(f);
-  else_body();
+  else_fn(else_ctx);
   b.br(m, {});
   b.set_block(m);
+}
+
+VECLIFT_SMALL_IR_NOINLINE inline void emit_vec_and_tail_loop_impl(
+    Builder& b, Value k, int lanes, void (*vec_fn)(void*, Value, Value),
+    void* vec_ctx, void (*scalar_fn)(void*, Value), void* scalar_ctx) {
+  const Value lanes_v = b.ci64(lanes);
+  const Block vh = b.block({Type::I64});
+  const Block vb = b.block({});
+  const Block tp = b.block({Type::I64});
+  const Block th = b.block({Type::I64});
+  const Block tb = b.block({});
+  const Block done = b.block({});
+  b.br_cond(b.cmp(Cond::Ge, k, lanes_v), vh, {b.ci64(0)}, tp, {b.ci64(0)});
+  b.set_block(vh);
+  const Value rv = b.param(vh, 0);
+  b.br_cond(b.cmp(Cond::Le, b.add(rv, lanes_v), k), vb, {}, tp, {rv});
+  b.set_block(vb);
+  vec_fn(vec_ctx, rv, lanes_v);
+  b.br(vh, {b.add(rv, lanes_v)});
+  b.set_block(tp);
+  b.br(th, {b.param(tp, 0)});
+  b.set_block(th);
+  const Value rs = b.param(th, 0);
+  b.br_cond(b.cmp(Cond::Lt, rs, k), tb, {}, done, {});
+  b.set_block(tb);
+  scalar_fn(scalar_ctx, rs);
+  b.br(th, {b.add(rs, b.ci64(1))});
+  b.set_block(done);
+}
+
+template <typename Body>
+inline void ir_for(Builder& b, Value start, Value end, Body&& body) {
+  using Fn = std::remove_reference_t<Body>;
+  ir_for_impl(
+      b, start, end, [](void* ctx, Value i) { (*static_cast<Fn*>(ctx))(i); },
+      const_cast<void*>(static_cast<const void*>(&body)));
+}
+
+template <typename Body>
+inline void ir_for_rev(Builder& b, Value start, Value end, Body&& body) {
+  using Fn = std::remove_reference_t<Body>;
+  ir_for_rev_impl(
+      b, start, end, [](void* ctx, Value i) { (*static_cast<Fn*>(ctx))(i); },
+      const_cast<void*>(static_cast<const void*>(&body)));
+}
+
+template <typename Body>
+inline Value ir_fold(Builder& b, Value start, Value end, Value init,
+                     Body&& body) {
+  using Fn = std::remove_reference_t<Body>;
+  return ir_fold_impl(
+      b, start, end, init,
+      [](void* ctx, Value i, Value acc) {
+        return (*static_cast<Fn*>(ctx))(i, acc);
+      },
+      const_cast<void*>(static_cast<const void*>(&body)));
+}
+
+template <typename Then>
+inline void ir_if(Builder& b, Value cond, Then&& then_body) {
+  using Fn = std::remove_reference_t<Then>;
+  ir_if_impl(
+      b, cond, [](void* ctx) { (*static_cast<Fn*>(ctx))(); },
+      const_cast<void*>(static_cast<const void*>(&then_body)));
+}
+
+template <typename Then, typename Else>
+inline void ir_if_else(Builder& b, Value cond, Then&& then_body,
+                       Else&& else_body) {
+  using TFn = std::remove_reference_t<Then>;
+  using EFn = std::remove_reference_t<Else>;
+  ir_if_else_impl(
+      b, cond, [](void* ctx) { (*static_cast<TFn*>(ctx))(); },
+      const_cast<void*>(static_cast<const void*>(&then_body)),
+      [](void* ctx) { (*static_cast<EFn*>(ctx))(); },
+      const_cast<void*>(static_cast<const void*>(&else_body)));
 }
 
 // ---- Unified RegMat/StackMat + Static/Dyn loop policies -------------------
@@ -318,8 +410,8 @@ inline void emit_spd_right_vec_regs(Builder& b, int n, const RegMat& Lv,
   }
 }
 
-inline void emit_spd_solve_vec_gen(Builder& b, Value n, Value l_buf,
-                                   Value yv_buf, MemTag tag_s) {
+VECLIFT_SMALL_IR_NOINLINE inline void emit_spd_solve_vec_gen(
+    Builder& b, Value n, Value l_buf, Value yv_buf, MemTag tag_s) {
   const Value lanes_v = b.ci64(b.lanes());
   ir_for(b, b.ci64(0), n, [&](Value i) {
     const Value i_off = b.mul(i, lanes_v);
@@ -351,31 +443,17 @@ inline void emit_spd_solve_vec_gen(Builder& b, Value n, Value l_buf,
 }
 
 template <typename VecBody, typename ScalarBody>
-void emit_vec_and_tail_loop(Builder& b, Value k, int lanes, VecBody&& vec_body,
-                            ScalarBody&& scalar_body) {
-  const Value lanes_v = b.ci64(lanes);
-  const Block vh = b.block({Type::I64});
-  const Block vb = b.block({});
-  const Block tp = b.block({Type::I64});
-  const Block th = b.block({Type::I64});
-  const Block tb = b.block({});
-  const Block done = b.block({});
-  b.br_cond(b.cmp(Cond::Ge, k, lanes_v), vh, {b.ci64(0)}, tp, {b.ci64(0)});
-  b.set_block(vh);
-  const Value rv = b.param(vh, 0);
-  b.br_cond(b.cmp(Cond::Le, b.add(rv, lanes_v), k), vb, {}, tp, {rv});
-  b.set_block(vb);
-  vec_body(rv, lanes_v);
-  b.br(vh, {b.add(rv, lanes_v)});
-  b.set_block(tp);
-  b.br(th, {b.param(tp, 0)});
-  b.set_block(th);
-  const Value rs = b.param(th, 0);
-  b.br_cond(b.cmp(Cond::Lt, rs, k), tb, {}, done, {});
-  b.set_block(tb);
-  scalar_body(rs);
-  b.br(th, {b.add(rs, b.ci64(1))});
-  b.set_block(done);
+inline void emit_vec_and_tail_loop(Builder& b, Value k, int lanes,
+                                   VecBody&& vec_body,
+                                   ScalarBody&& scalar_body) {
+  using VFn = std::remove_reference_t<VecBody>;
+  using SFn = std::remove_reference_t<ScalarBody>;
+  emit_vec_and_tail_loop_impl(
+      b, k, lanes,
+      [](void* ctx, Value rv, Value lv) { (*static_cast<VFn*>(ctx))(rv, lv); },
+      const_cast<void*>(static_cast<const void*>(&vec_body)),
+      [](void* ctx, Value rs) { (*static_cast<SFn*>(ctx))(rs); },
+      const_cast<void*>(static_cast<const void*>(&scalar_body)));
 }
 
 // ---- Householder QR helpers -----------------------------------------------
@@ -428,8 +506,10 @@ inline void emit_qr_regs(Builder& b, int n, RegMat& A, RegVec& tau) {
   }
 }
 
-inline void emit_geqrf_inplace(Builder& b, Value m, Value n, Value a_ptr,
-                               Value lda, Value tau_ptr) {
+VECLIFT_SMALL_IR_NOINLINE inline void emit_geqrf_inplace(Builder& b, Value m,
+                                                         Value n, Value a_ptr,
+                                                         Value lda,
+                                                         Value tau_ptr) {
   ir_for(b, b.ci64(0), n, [&](Value j) {
     const Value x0_idx = ir_idx2d(b, j, j, lda);
     const Value x0 = ir_load_d(b, a_ptr, x0_idx);
@@ -510,9 +590,9 @@ inline void emit_apply_reflector_regs(Builder& b, int n, int j,
     vec.v[i] = b.param(merge, static_cast<size_t>(i - j));
 }
 
-inline void emit_apply_reflector_gen(Builder& b, Value n, Value j, Value qr_buf,
-                                     Value tau_buf, Value vec_buf,
-                                     MemTag tag_s) {
+VECLIFT_SMALL_IR_NOINLINE inline void emit_apply_reflector_gen(
+    Builder& b, Value n, Value j, Value qr_buf, Value tau_buf, Value vec_buf,
+    MemTag tag_s) {
   const Value tau_j = ir_load_d(b, tau_buf, j, tag_s);
   ir_if(b, b.cmp(Cond::Ne, tau_j, b.cf64(0.0)), [&]() {
     const Value j1 = b.add(j, b.ci64(1));
@@ -531,8 +611,9 @@ inline void emit_apply_reflector_gen(Builder& b, Value n, Value j, Value qr_buf,
   });
 }
 
-inline bool compile_fn(Function& fn, const Target& target, Code& code,
-                       std::string* err) {
+VECLIFT_SMALL_IR_NOINLINE inline bool compile_fn(Function& fn,
+                                                 const Target& target,
+                                                 Code& code, std::string* err) {
   CompileOptions opt;
   opt.optimize = true;
   opt.passes.hoist = true;
@@ -571,6 +652,8 @@ struct SmallKernelBatch {
     return true;
   }
 };
+
+#undef VECLIFT_SMALL_IR_NOINLINE
 
 }  // namespace small_ir
 }  // namespace blas

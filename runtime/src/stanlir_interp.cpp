@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -40,8 +41,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -184,6 +185,64 @@ size_t kernel_call_ops(const Module& m) {
 // The rows of STANLI_SCALAR_UNARY_LIST, by graph opcode: the same value and
 // pullback expressions the graph kernels and the register programs use
 // (UnaryRule, through table_value_of and table_pullback_of).
+namespace {
+constexpr double kOrdinalLogHalf = -0.693147180559945309417232121458176568;
+
+// Share one out-of-line copy of the scalar helpers across the ordinal ops so
+// stanlir_interp.cpp stays well within the code-size budget while keeping
+// exp_tab inline in the hot value/tail paths.
+[[gnu::noinline]] double ordinal_log1p_unit_signed(double u) noexcept {
+  if (std::fabs(u) < block_math::kLog1pTinyMax)
+    return block_math::log1p_tiny(u);
+  const double u1 = 1.0 + u;
+  return block_math::log_tab_core<true>(u1, u - (u1 - 1.0));
+}
+
+[[gnu::noinline]] double ordinal_expm1(double x) noexcept {
+  return block_math::expm1_scalar(x);
+}
+
+double ordinal_log_inv_logit_impl(double x) noexcept {
+  const double a = std::fabs(x);
+  if (!(a <= block_math::kExpTabMaxAbs))
+    return UnaryRule<OP_LOG_INV_LOGIT>::value(x);
+  const double l = ordinal_log1p_unit_signed(block_math::exp_tab(-a));
+  return x < 0.0 ? x - l : -l;
+}
+}  // namespace
+
+double ordinal_log_inv_logit(double x) noexcept {
+  return ordinal_log_inv_logit_impl(x);
+}
+
+double ordinal_log1m_inv_logit(double x) noexcept {
+  return ordinal_log_inv_logit_impl(-x);
+}
+
+double ordinal_log1m_exp(double x) noexcept {
+  if (!(x >= -block_math::kExpTabMaxAbs && x <= 0.0))
+    return UnaryRule<OP_LOG1M_EXP>::value(x);
+  if (x > kOrdinalLogHalf) return std::log(-std::expm1(x));
+  return ordinal_log1p_unit_signed(-block_math::exp_tab(x));
+}
+
+[[gnu::noinline]] double ordinal_log_inv_logit_slope(double y) noexcept {
+  if (!(y <= 0.0)) return std::numeric_limits<double>::quiet_NaN();
+  if (y < -37.0) return 1.0;
+  return -ordinal_expm1(y);
+}
+
+double ordinal_log1m_inv_logit_slope(double y) noexcept {
+  return -ordinal_log_inv_logit_slope(y);
+}
+
+double ordinal_log1m_exp_delta(double x, double seed) noexcept {
+  if (!(x >= -block_math::kExpTabMaxAbs && x < 0.0))
+    return UnaryRule<OP_LOG1M_EXP>::delta(x, 0.0, seed);
+  if (x < -37.0) return -(seed * block_math::exp_tab(x));
+  return -(seed / ordinal_expm1(-x));
+}
+
 double table_value(uint32_t opcode, double x) {
   switch (opcode) {
 #define STANLI_IR_TABLE_VALUE(code, name, VAL, DELTA, TOPOLOGY) \
@@ -529,9 +588,29 @@ void unary_loop(const double* __restrict x, double* __restrict y, int64_t n,
                 uint32_t aux) {
   for (int64_t l = 0; l < n; ++l) y[l] = unary_value_of<U>(aux, x[l]);
 }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+double lbeta_negative_fallback(double a, double b) {
+  return stan::math::lbeta(a, b);
+}
+
 template <BinaryOp O>
 void binary_loop(const double* __restrict a, const double* __restrict b,
                  double* __restrict y, int64_t n) {
+  if constexpr (O == BinaryOp::Lbeta) {
+    // Route non-negative lanes through the shared out-of-line block kernel
+    // instead of inlining lgamma_scalar and stan::math::lbeta into this loop;
+    // keep per-lane order so the first negative input throws.
+    for (int64_t l = 0; l < n; ++l) {
+      if (a[l] < 0.0 || b[l] < 0.0) {
+        y[l] = lbeta_negative_fallback(a[l], b[l]);
+      } else {
+        stanli::block_math::block_lbeta(a + l, b + l, y + l, 1);
+      }
+    }
+    return;
+  }
   for (int64_t l = 0; l < n; ++l) y[l] = binary_value_of<O>(a[l], b[l]);
 }
 template <UnaryOp U>
@@ -554,6 +633,11 @@ void binary_pb_loop(const double* a, const double* b, const double* y,
                     const double* t, double* da, double* db, int64_t n,
                     uint8_t law) {
   if constexpr (!binary_has_pullback(O)) return;
+  if constexpr (O == BinaryOp::Pow) {
+    for (int64_t l = 0; l < n; ++l)
+      binary_pullback_of<O>(law, a[l], b[l], y[l], t[l], da[l], db[l]);
+    return;
+  }
   for (int64_t l = 0; l < n; ++l) {
     if constexpr (binary_block_pb_lane_call(O)) {
       // The out-of-line call that the scalar path and the JIT make.
@@ -668,19 +752,70 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   using blk::Instr;
   using blk::K;
   p = blk::Prog{};
-  // Maps, not vectors sized to the module: one function may hold thousands
-  // of block loops.
-  std::unordered_map<uint32_t, int32_t> tile_of;
-  std::unordered_set<uint32_t> in_body;
-  const auto tile = [&](ValueId v) -> int32_t {
-    const auto it = tile_of.find(v.v);
-    return it == tile_of.end() ? -1 : it->second;
+  // Open-addressed table sized to the block loop, not the module: one function
+  // may hold thousands of block loops.
+  struct FlatTileMap {
+    enum : uint32_t { kEmpty = UINT32_MAX };
+    std::vector<std::pair<uint32_t, int32_t>> slots;
+    size_t count = 0;
+
+    explicit FlatTileMap(size_t expected) {
+      size_t cap = 16;
+      while (cap < expected * 2) cap <<= 1;
+      slots.assign(cap, {kEmpty, -1});
+    }
+
+    static size_t mix(uint32_t k) {
+      k ^= k >> 16;
+      k *= 0x7feb352du;
+      k ^= k >> 15;
+      k *= 0x846ca68bu;
+      k ^= k >> 16;
+      return k;
+    }
+
+    void rehash(size_t new_cap) {
+      std::vector<std::pair<uint32_t, int32_t>> next(new_cap, {kEmpty, -1});
+      const size_t mask = new_cap - 1;
+      for (const auto& kv : slots) {
+        if (kv.first == kEmpty) continue;
+        size_t i = mix(kv.first) & mask;
+        while (next[i].first != kEmpty) i = (i + 1) & mask;
+        next[i] = kv;
+      }
+      slots.swap(next);
+    }
+
+    int32_t get(uint32_t k) const {
+      const size_t mask = slots.size() - 1;
+      size_t i = mix(k) & mask;
+      while (slots[i].first != kEmpty) {
+        if (slots[i].first == k) return slots[i].second;
+        i = (i + 1) & mask;
+      }
+      return -1;
+    }
+
+    void set(uint32_t k, int32_t val) {
+      if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2);
+      const size_t mask = slots.size() - 1;
+      size_t i = mix(k) & mask;
+      while (slots[i].first != kEmpty) {
+        if (slots[i].first == k) {
+          slots[i].second = val;
+          return;
+        }
+        i = (i + 1) & mask;
+      }
+      slots[i] = {k, val};
+      ++count;
+    }
   };
+  const int32_t n_body = (int32_t)plan.body_vals.size();
+  FlatTileMap tile_of(plan.body_vals.size() + 8);
+  const auto tile = [&](ValueId v) -> int32_t { return tile_of.get(v.v); };
   int32_t nt = 0;
-  for (uint32_t v : plan.body_vals) {
-    tile_of[v] = nt++;
-    in_body.insert(v);
-  }
+  for (uint32_t v : plan.body_vals) tile_of.set(v, nt++);
   const Region& body = m.region(loop, 0);
   p.iv = tile(body.args[0]);
   const int32_t cell0 = nt;
@@ -700,7 +835,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   blk::Prog::MaskRef cur_mask{};
   const auto operand = [&](ValueId v) -> int32_t {
     if (const int32_t t = tile(v); t >= 0) return t;
-    tile_of[v.v] = nt;
+    tile_of.set(v.v, nt);
     p.splats.push_back({v.v, nt});
     return nt++;
   };
@@ -747,7 +882,8 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       case OpKind::Unary: {
         const ValueId xv = in(0);
         const auto u = (UnaryOp)x.sub;
-        if (!in_body.count(xv.v) && cur_mask.slot < 0) {
+        const int32_t xt = tile(xv);
+        if (!(xt >= 0 && xt < n_body) && cur_mask.slot < 0) {
           // The JIT calls once and splats too. Never hoist out of an active
           // If arm, since the op may reject when the arm is never taken.
           p.inv_unary.push_back({operand(xv), out(0), u, x.aux});
@@ -1724,14 +1860,18 @@ struct ColdCtx {
   // fold_add, compensated into the cell's compensation when it has one;
   // otherwise it adds. Only a plain TernaryRule honors kAdjOverwrite: the VM
   // runs the other overwriting rules.
-  template <bool kComp>
-  void exec_adj_accum(const Op& op) const {
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#elif defined(_MSC_VER)
+  __declspec(noinline)
+#endif
+  void exec_adj_accum(const Op& op, bool kComp) const {
     const AdjMode mode = (AdjMode)op.sub;
     const bool ow = !kComp && (op.flags & kAdjOverwrite) != 0;
     struct Acc {
       double *c, *e;
       void operator()(int64_t i, double x) const {
-        if (kComp && e)
+        if (e)
           fold_add(c[i], x, e[i]);
         else
           c[i] += x;
@@ -1743,14 +1883,14 @@ struct ColdCtx {
     };
     switch (mode) {
       case AdjMode::Assign: {
-        if constexpr (kComp) {
+        if (kComp) {
           const ValueId dst = in(op, 0), src = in(op, 1);
           std::memcpy(C(dst), V(src), (size_t)L(dst) * sizeof(double));
         }
         return;
       }
       case AdjMode::Whole: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           const ValueId src = in(op, 1);
           const double* sv = V(src);
@@ -1767,7 +1907,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Index: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           c(flat_index(op, 2, op.n_in - 2, m_.type(in(op, 0))),
             V(in(op, 1))[0]);
@@ -1775,7 +1915,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Slice: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           const double* sv = V(in(op, 1));
           for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n)
@@ -1809,7 +1949,7 @@ struct ColdCtx {
           }
           const int64_t at = (int64_t)raw;
           const double x = sv[ls == 1 ? 0 : n];
-          if constexpr (kComp) {
+          if (kComp) {
             c(at, x);
           } else if (at == prev) {
             run += x;
@@ -1857,7 +1997,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::Lp: {
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc c = acc(0);
           for (int64_t n = 0, len = L(in(op, 0)); n < len; ++n) c(n, f_.lp_adj);
         }
@@ -1894,7 +2034,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::UnaryRule: {
-        if constexpr (kComp) {
+        if (kComp) {
           const ValueId dst = in(op, 0), x = in(op, 1), y = in(op, 2),
                         seed = in(op, 3);
           vmvec::adj_unary_fold_loop((UnaryOp)(op.aux & 0xFFFFu), op.aux >> 16,
@@ -1904,7 +2044,7 @@ struct ColdCtx {
         return;
       }
       case AdjMode::BinaryRule: {
-        if constexpr (kComp) {
+        if (kComp) {
           const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
           const ValueId da = in(op, 0), db = in(op, 1);
           const ValueId a = in(op, 2), b = in(op, 3), y = in(op, 4),
@@ -1927,7 +2067,7 @@ struct ColdCtx {
         const bool act_c = ((op.aux >> 18) & 1u) != 0;
         const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
         if (mix) {
-          if constexpr (kComp) {
+          if (kComp) {
             const double* const ea = act_a ? comp_of(in(op, 0)) : nullptr;
             const double* const eb = act_b ? comp_of(in(op, 1)) : nullptr;
             const double* const ec = act_c ? comp_of(in(op, 2)) : nullptr;
@@ -1948,7 +2088,7 @@ struct ColdCtx {
           }
           return;
         }
-        if constexpr (kComp) {
+        if (kComp) {
           const Acc none{nullptr, nullptr};
           const Acc ca = act_a ? acc(0) : none;
           const Acc cb = act_b ? acc(1) : none;
@@ -3080,20 +3220,17 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
     for (ValueId r : f.results) disqualify(r);
   }
   // Values that share a slot with another live value.
-  std::vector<uint32_t> by_start;
+  std::vector<std::pair<int64_t, int64_t>> by_start;
   for (uint32_t v = 0; v < (uint32_t)nv; ++v)
     if (live_val[v] && m.types[v].size() > 0 && m.val_offset[v] >= 0)
-      by_start.push_back(v);
-  std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
-    return m.val_offset[a] < m.val_offset[b];
-  });
+      by_start.emplace_back(m.val_offset[v], (int64_t)v);
+  std::sort(by_start.begin(), by_start.end());
   std::vector<uint8_t> overlaps(nv, 0);
   int64_t reach = std::numeric_limits<int64_t>::min();
   for (size_t i = 0; i < by_start.size(); ++i) {
-    const uint32_t v = by_start[i];
-    const int64_t off = m.val_offset[v], end = off + m.types[v].size();
-    if (off < reach ||
-        (i + 1 < by_start.size() && m.val_offset[by_start[i + 1]] < end))
+    const uint32_t v = (uint32_t)by_start[i].second;
+    const int64_t off = by_start[i].first, end = off + m.types[v].size();
+    if (off < reach || (i + 1 < by_start.size() && by_start[i + 1].first < end))
       overlaps[v] = 1;
     reach = std::max(reach, end);
   }
@@ -3323,7 +3460,7 @@ struct DirectEval : ColdCtx {
           }
         }
       }
-      exec_adj_accum<true>(op);
+      exec_adj_accum(op, true);
       return;
     }
     const bool ow = (op.flags & kAdjOverwrite) != 0;
@@ -3516,7 +3653,7 @@ struct DirectEval : ColdCtx {
       }
       case AdjMode::TernaryRule: {
         if ((TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix) {
-          exec_adj_accum<false>(op);
+          exec_adj_accum(op, false);
           return;
         }
         const ValueId da = in(op, 0), db = in(op, 1), dc = in(op, 2);
@@ -3548,7 +3685,7 @@ struct DirectEval : ColdCtx {
         return;
       }
       default:
-        exec_adj_accum<false>(op);
+        exec_adj_accum(op, false);
         return;
     }
   }
@@ -3635,6 +3772,264 @@ struct DirectEval : ColdCtx {
     }
   }
 
+  int32_t exec_unary_op(const Op& op) {
+    const ValueId x = in(op, 0), y = out(op);
+    const int64_t len = L(y);
+    const UnaryOp uop = (UnaryOp)op.sub;
+    if (len == 1) {
+      const double xv = V(x)[0];
+      double r;
+      switch (uop) {
+        case UnaryOp::Neg:
+          r = -xv;
+          break;
+        case UnaryOp::Square:
+          r = xv * xv;
+          break;
+        case UnaryOp::Inv:
+          r = 1.0 / xv;
+          break;
+        case UnaryOp::Sqrt:
+          r = std::sqrt(xv);
+          break;
+        case UnaryOp::Fabs:
+          r = std::fabs(xv);
+          break;
+        case UnaryOp::Not:
+          r = xv == 0.0 ? 1.0 : 0.0;
+          break;
+        case UnaryOp::Exp:
+          r = unary_value_of<UnaryOp::Exp>(0, xv);
+          break;
+        case UnaryOp::Log:
+          r = unary_value_of<UnaryOp::Log>(0, xv);
+          break;
+        case UnaryOp::InvLogit:
+          r = stan::math::inv_logit(xv);
+          break;
+        case UnaryOp::Log1pExp:
+          r = stan::math::log1p_exp(xv);
+          break;
+        default:
+          r = vm_unary_value(uop, op.aux, xv);
+          break;
+      }
+      V(y)[0] = r;
+      return 0;
+    }
+    const uint32_t yo = voff(y), xo = voff(x);
+    if (ranges_overlap(yo, len, xo, L(x)))
+      vm_vunary_alias(f_.vals + yo, f_.vals + xo, (uint32_t)len, uop, op.aux);
+    else
+      vm_vunary_disjoint(f_.vals + yo, f_.vals + xo, (uint32_t)len, uop,
+                         op.aux);
+    return 0;
+  }
+
+  int32_t exec_binary_op(const Op& op) {
+    const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
+    const int64_t len = L(y);
+    const BinaryOp bop = (BinaryOp)op.sub;
+    if (len == 1) {
+      const double av = V(a)[0], bv = V(b)[0];
+      double r;
+      switch (bop) {
+        case BinaryOp::Add:
+          r = av + bv;
+          break;
+        case BinaryOp::Sub:
+          r = av - bv;
+          break;
+        case BinaryOp::Mul:
+          r = av * bv;
+          break;
+        case BinaryOp::Div:
+          r = av / bv;
+          break;
+        default:
+          r = vm_binary_value(bop, av, bv);
+          break;
+      }
+      V(y)[0] = r;
+      return 0;
+    }
+    const int64_t la = L(a), lb = L(b);
+    const uint32_t yo = voff(y), ao = voff(a), bo = voff(b);
+    const uint8_t sa = la == 1 ? 0 : 1, sb = lb == 1 ? 0 : 1;
+    const uint8_t strides = (uint8_t)((sa << 1) | sb);
+    const bool alias =
+        ranges_overlap(yo, len, ao, la) || ranges_overlap(yo, len, bo, lb);
+    vmvec::velem_bin_dispatch(f_.vals + yo, f_.vals + ao, f_.vals + bo,
+                              (uint32_t)len, bop, strides, alias);
+    return 0;
+  }
+
+  int32_t exec_ternary_op(const Op& op) {
+    const ValueId a = in(op, 0), b = in(op, 1), c = in(op, 2), y = out(op);
+    const int64_t len = L(y);
+    if ((TernaryOp)op.sub == TernaryOp::LogMix) {
+      vmvec::log_mix_val_loop(V(y), V(a), V(b), V(c), len, L(a) == 1 ? 0 : 1,
+                              L(b) == 1 ? 0 : 1, L(c) == 1 ? 0 : 1);
+      return 0;
+    }
+    if (len == 1) {
+      double av = V(a)[0], bv = V(b)[0], cv = V(c)[0];
+      if (op.aux & kFmaContracted) {
+        if (op.aux & kFmaNegProduct) av = -av;
+        if (op.aux & kFmaNegAddend) cv = -cv;
+        V(y)[0] = contracted_fma(av, bv, cv);
+      } else {
+        V(y)[0] = std::fma(av, bv, cv);
+      }
+      return 0;
+    }
+    const int64_t la = L(a), lb = L(b), lc = L(c);
+    const uint32_t yo = voff(y), ao = voff(a), bo = voff(b), co = voff(c);
+    const uint16_t strides =
+        (uint16_t)(((la == 1 ? 0 : 1) << 2) | ((lb == 1 ? 0 : 1) << 1) |
+                   (lc == 1 ? 0 : 1));
+    if (ranges_overlap(yo, len, ao, la) || ranges_overlap(yo, len, bo, lb) ||
+        ranges_overlap(yo, len, co, lc))
+      vm_vfma_alias(f_.vals + yo, f_.vals + ao, f_.vals + bo, f_.vals + co,
+                    (uint32_t)len, (uint8_t)op.aux, strides);
+    else
+      vm_vfma_disjoint(f_.vals + yo, f_.vals + ao, f_.vals + bo, f_.vals + co,
+                       (uint32_t)len, (uint8_t)op.aux, strides);
+    return 0;
+  }
+
+  int32_t exec_cast_op(const Op& op) {
+    const ValueId x = in(op, 0), y = out(op);
+    const double* xv = V(x);
+    double* yv = V(y);
+    const int64_t len = L(y);
+    switch ((CastOp)op.sub) {
+      case CastOp::ToF64:
+        if (yv != xv) std::memcpy(yv, xv, (size_t)len * sizeof(double));
+        break;
+      case CastOp::ToI32:
+        for (int64_t n = 0; n < len; ++n) {
+          const double v = xv[n];
+          if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
+            throw std::domain_error(
+                "StanLIR: real value out of the range of int");
+          yv[n] = std::trunc(v);
+        }
+        break;
+      case CastOp::ToI1:
+        for (int64_t n = 0; n < len; ++n) yv[n] = xv[n] != 0.0 ? 1.0 : 0.0;
+        break;
+      default:
+        throw std::logic_error("StanLIR: bad cast");
+    }
+    return 0;
+  }
+
+  int32_t exec_tape_op(const Op& op, TapeArena& tape) {
+    switch (op.kind) {
+      case OpKind::TapePushF64:
+        for (int k = 0; k < op.n_in; ++k) {
+          const ValueId x = in(op, k);
+          const int64_t len = L(x);
+          if (len == 1 && tape.f64_top < tape.f64_cap) [[likely]]
+            tape.f64[tape.f64_top++] = V(x)[0];
+          else if (len > 0)
+            tape.push_f64(V(x), len);
+        }
+        return 0;
+      case OpKind::TapePopF64:
+      case OpKind::TapeReadF64: {
+        int64_t& pos =
+            op.kind == OpKind::TapeReadF64 ? tape.f64_cursor : tape.f64_top;
+        if (op.n_out > 1) {
+          int64_t total = 0;
+          for (int k = 0; k < op.n_out; ++k) total += L(out(op, k));
+          if (pos < total) [[unlikely]]
+            throw std::logic_error("StanLIR: f64 tape underflow");
+        }
+        for (int k = op.n_out - 1; k >= 0; --k) {
+          const ValueId y = out(op, k);
+          const int64_t len = L(y);
+          if (len <= 0) continue;
+          if (pos < len) [[unlikely]]
+            throw std::logic_error("StanLIR: f64 tape underflow");
+          pos -= len;
+          if (len == 1)
+            V(y)[0] = tape.f64[pos];
+          else
+            std::memcpy(V(y), tape.f64 + pos, (size_t)len * sizeof(double));
+        }
+        return 0;
+      }
+      case OpKind::TapePushBit:
+        tape.push_bit(V(in(op, 0))[0] != 0.0);
+        return 0;
+      case OpKind::TapePopBit:
+      case OpKind::TapeReadBit: {
+        int64_t& pos =
+            op.kind == OpKind::TapeReadBit ? tape.bit_cursor : tape.bit_top;
+        if (pos < 1) [[unlikely]]
+          throw std::logic_error("StanLIR: bit tape underflow");
+        V(out(op))[0] = tape.bit_at(--pos) ? 1.0 : 0.0;
+        return 0;
+      }
+      case OpKind::TapePushTrip:
+        tape.push_trip((int64_t)V(in(op, 0))[0]);
+        return 0;
+      case OpKind::TapePopTrip:
+      case OpKind::TapeReadTrip: {
+        int64_t& pos =
+            op.kind == OpKind::TapeReadTrip ? tape.trip_cursor : tape.trip_top;
+        if (pos < 1) [[unlikely]]
+          throw std::logic_error("StanLIR: trip tape underflow");
+        V(out(op))[0] = (double)tape.trips[--pos];
+        return 0;
+      }
+      default:
+        break;
+    }
+    throw std::logic_error("StanLIR: bad tape op");
+  }
+
+  int32_t exec_adj_zero(const Op& op) {
+    if (op.law & kAdjZeroPrefix) {
+      if (!f_.skip_adj_zero_prefix && op.aux > 0) {
+        if (op.aux <= 16) {
+          for (uint32_t k = 0; k < op.aux; ++k) f_.adj[k] = 0.0;
+        } else {
+          std::memset(f_.adj, 0, (size_t)op.aux * sizeof(double));
+        }
+      }
+      return 0;
+    }
+    const ValueId v = in(op, 0);
+    double* c = C(v);
+    if (op.n_in == 1) {
+      const int64_t len = L(v);
+      if (len <= 16) {
+        for (int64_t k = 0; k < len; ++k) c[k] = 0.0;
+      } else {
+        std::memset(c, 0, (size_t)len * sizeof(double));
+      }
+    } else if (op.law & kAdjZeroRange) {
+      const CheckedRange r =
+          checked_range(V(in(op, 1))[0], V(in(op, 2))[0], L(v));
+      if (r.len > 0) std::fill(c + r.begin, c + r.begin + r.len, 0.0);
+    } else if (op.law & kInsertRun) {
+      const int64_t size = L(v), n = (int64_t)op.aux;
+      const int64_t start = checked_index(V(in(op, 1))[0], size);
+      if (n > size - start) checked_index((double)size, size);
+      std::fill(c + start, c + start + n, 0.0);
+    } else if (op.n_in == 2 && m_.type(in(op, 1)).rank >= 1) {
+      const ValueId idx = in(op, 1);
+      for (int64_t k = 0, n = L(idx); k < n; ++k)
+        c[checked_index(V(idx)[k], L(v))] = 0.0;
+    } else {
+      c[flat_index(op, 1, op.n_in - 1, m_.type(v))] = 0.0;
+    }
+    return 0;
+  }
+
   int32_t exec_op(OpId oi, const Op& op) {
     TapeArena& tape = f_.tape;
     switch (op.kind) {
@@ -3658,132 +4053,12 @@ struct DirectEval : ColdCtx {
         }
         return 0;
       }
-      case OpKind::Unary: {
-        const ValueId x = in(op, 0), y = out(op);
-        const int64_t len = L(y);
-        const UnaryOp uop = (UnaryOp)op.sub;
-        if (len == 1) {
-          const double xv = V(x)[0];
-          double r;
-          switch (uop) {
-            case UnaryOp::Neg:
-              r = -xv;
-              break;
-            case UnaryOp::Square:
-              r = xv * xv;
-              break;
-            case UnaryOp::Inv:
-              r = 1.0 / xv;
-              break;
-            case UnaryOp::Sqrt:
-              r = std::sqrt(xv);
-              break;
-            case UnaryOp::Fabs:
-              r = std::fabs(xv);
-              break;
-            case UnaryOp::Not:
-              r = xv == 0.0 ? 1.0 : 0.0;
-              break;
-            case UnaryOp::Exp:
-              r = unary_value_of<UnaryOp::Exp>(0, xv);
-              break;
-            case UnaryOp::Log:
-              r = unary_value_of<UnaryOp::Log>(0, xv);
-              break;
-            case UnaryOp::InvLogit:
-              r = stan::math::inv_logit(xv);
-              break;
-            case UnaryOp::Log1pExp:
-              r = stan::math::log1p_exp(xv);
-              break;
-            default:
-              r = vm_unary_value(uop, op.aux, xv);
-              break;
-          }
-          V(y)[0] = r;
-          return 0;
-        }
-        const uint32_t yo = voff(y), xo = voff(x);
-        if (ranges_overlap(yo, len, xo, L(x)))
-          vm_vunary_alias(f_.vals + yo, f_.vals + xo, (uint32_t)len, uop,
-                          op.aux);
-        else
-          vm_vunary_disjoint(f_.vals + yo, f_.vals + xo, (uint32_t)len, uop,
-                             op.aux);
-        return 0;
-      }
-      case OpKind::Binary: {
-        const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
-        const int64_t len = L(y);
-        const BinaryOp bop = (BinaryOp)op.sub;
-        if (len == 1) {
-          const double av = V(a)[0], bv = V(b)[0];
-          double r;
-          switch (bop) {
-            case BinaryOp::Add:
-              r = av + bv;
-              break;
-            case BinaryOp::Sub:
-              r = av - bv;
-              break;
-            case BinaryOp::Mul:
-              r = av * bv;
-              break;
-            case BinaryOp::Div:
-              r = av / bv;
-              break;
-            default:
-              r = vm_binary_value(bop, av, bv);
-              break;
-          }
-          V(y)[0] = r;
-          return 0;
-        }
-        const int64_t la = L(a), lb = L(b);
-        const uint32_t yo = voff(y), ao = voff(a), bo = voff(b);
-        const uint8_t sa = la == 1 ? 0 : 1, sb = lb == 1 ? 0 : 1;
-        const uint8_t strides = (uint8_t)((sa << 1) | sb);
-        const bool alias =
-            ranges_overlap(yo, len, ao, la) || ranges_overlap(yo, len, bo, lb);
-        vmvec::velem_bin_dispatch(f_.vals + yo, f_.vals + ao, f_.vals + bo,
-                                  (uint32_t)len, bop, strides, alias);
-        return 0;
-      }
-      case OpKind::Ternary: {
-        const ValueId a = in(op, 0), b = in(op, 1), c = in(op, 2), y = out(op);
-        const int64_t len = L(y);
-        if ((TernaryOp)op.sub == TernaryOp::LogMix) {
-          vmvec::log_mix_val_loop(V(y), V(a), V(b), V(c), len,
-                                  L(a) == 1 ? 0 : 1, L(b) == 1 ? 0 : 1,
-                                  L(c) == 1 ? 0 : 1);
-          return 0;
-        }
-        if (len == 1) {
-          double av = V(a)[0], bv = V(b)[0], cv = V(c)[0];
-          if (op.aux & kFmaContracted) {
-            if (op.aux & kFmaNegProduct) av = -av;
-            if (op.aux & kFmaNegAddend) cv = -cv;
-            V(y)[0] = contracted_fma(av, bv, cv);
-          } else {
-            V(y)[0] = std::fma(av, bv, cv);
-          }
-          return 0;
-        }
-        const int64_t la = L(a), lb = L(b), lc = L(c);
-        const uint32_t yo = voff(y), ao = voff(a), bo = voff(b), co = voff(c);
-        const uint16_t strides =
-            (uint16_t)(((la == 1 ? 0 : 1) << 2) | ((lb == 1 ? 0 : 1) << 1) |
-                       (lc == 1 ? 0 : 1));
-        if (ranges_overlap(yo, len, ao, la) ||
-            ranges_overlap(yo, len, bo, lb) || ranges_overlap(yo, len, co, lc))
-          vm_vfma_alias(f_.vals + yo, f_.vals + ao, f_.vals + bo, f_.vals + co,
-                        (uint32_t)len, (uint8_t)op.aux, strides);
-        else
-          vm_vfma_disjoint(f_.vals + yo, f_.vals + ao, f_.vals + bo,
-                           f_.vals + co, (uint32_t)len, (uint8_t)op.aux,
-                           strides);
-        return 0;
-      }
+      case OpKind::Unary:
+        return exec_unary_op(op);
+      case OpKind::Binary:
+        return exec_binary_op(op);
+      case OpKind::Ternary:
+        return exec_ternary_op(op);
       case OpKind::Cmp: {
         const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
         const int64_t len = L(y);
@@ -3814,32 +4089,8 @@ struct DirectEval : ColdCtx {
           yv[n] = cv[n * sc] != 0.0 ? av[n * sa] : bv[n * sb];
         return 0;
       }
-      case OpKind::Cast: {
-        const ValueId x = in(op, 0), y = out(op);
-        const double* xv = V(x);
-        double* yv = V(y);
-        const int64_t len = L(y);
-        switch ((CastOp)op.sub) {
-          case CastOp::ToF64:
-            if (yv != xv) std::memcpy(yv, xv, (size_t)len * sizeof(double));
-            break;
-          case CastOp::ToI32:
-            for (int64_t n = 0; n < len; ++n) {
-              const double v = xv[n];
-              if (!(v >= (double)INT_MIN && v <= (double)INT_MAX))
-                throw std::domain_error(
-                    "StanLIR: real value out of the range of int");
-              yv[n] = std::trunc(v);
-            }
-            break;
-          case CastOp::ToI1:
-            for (int64_t n = 0; n < len; ++n) yv[n] = xv[n] != 0.0 ? 1.0 : 0.0;
-            break;
-          default:
-            throw std::logic_error("StanLIR: bad cast");
-        }
-        return 0;
-      }
+      case OpKind::Cast:
+        return exec_cast_op(op);
       case OpKind::Extract: {
         const ValueId x = in(op, 0), y = out(op);
         const Type& t = m_.type(x);
@@ -3971,106 +4222,21 @@ struct DirectEval : ColdCtx {
       case OpKind::Print:
         run_message(m_, 0, op.aux, message(op), f_.print_sink);
         return 0;
-      case OpKind::TapePushF64: {
-        for (int k = 0; k < op.n_in; ++k) {
-          const ValueId x = in(op, k);
-          const int64_t len = L(x);
-          if (len == 1 && tape.f64_top < tape.f64_cap) [[likely]]
-            tape.f64[tape.f64_top++] = V(x)[0];
-          else if (len > 0)
-            tape.push_f64(V(x), len);
-        }
-        return 0;
-      }
+      case OpKind::TapePushF64:
       case OpKind::TapePopF64:
-      case OpKind::TapeReadF64: {
-        int64_t& pos =
-            op.kind == OpKind::TapeReadF64 ? tape.f64_cursor : tape.f64_top;
-        if (op.n_out > 1) {
-          int64_t total = 0;
-          for (int k = 0; k < op.n_out; ++k) total += L(out(op, k));
-          if (pos < total) [[unlikely]]
-            throw std::logic_error("StanLIR: f64 tape underflow");
-        }
-        for (int k = op.n_out - 1; k >= 0; --k) {
-          const ValueId y = out(op, k);
-          const int64_t len = L(y);
-          if (len <= 0) continue;
-          if (pos < len) [[unlikely]]
-            throw std::logic_error("StanLIR: f64 tape underflow");
-          pos -= len;
-          if (len == 1)
-            V(y)[0] = tape.f64[pos];
-          else
-            std::memcpy(V(y), tape.f64 + pos, (size_t)len * sizeof(double));
-        }
-        return 0;
-      }
+      case OpKind::TapeReadF64:
       case OpKind::TapePushBit:
-        tape.push_bit(V(in(op, 0))[0] != 0.0);
-        return 0;
       case OpKind::TapePopBit:
-      case OpKind::TapeReadBit: {
-        int64_t& pos =
-            op.kind == OpKind::TapeReadBit ? tape.bit_cursor : tape.bit_top;
-        if (pos < 1) [[unlikely]]
-          throw std::logic_error("StanLIR: bit tape underflow");
-        V(out(op))[0] = tape.bit_at(--pos) ? 1.0 : 0.0;
-        return 0;
-      }
+      case OpKind::TapeReadBit:
       case OpKind::TapePushTrip:
-        tape.push_trip((int64_t)V(in(op, 0))[0]);
-        return 0;
       case OpKind::TapePopTrip:
-      case OpKind::TapeReadTrip: {
-        int64_t& pos =
-            op.kind == OpKind::TapeReadTrip ? tape.trip_cursor : tape.trip_top;
-        if (pos < 1) [[unlikely]]
-          throw std::logic_error("StanLIR: trip tape underflow");
-        V(out(op))[0] = (double)tape.trips[--pos];
-        return 0;
-      }
+      case OpKind::TapeReadTrip:
+        return exec_tape_op(op, tape);
       case OpKind::AdjAccum:
         exec_adj_accum_fast(op);
         return 0;
-      case OpKind::AdjZero: {
-        if (op.law & kAdjZeroPrefix) {
-          if (!f_.skip_adj_zero_prefix && op.aux > 0) {
-            if (op.aux <= 16) {
-              for (uint32_t k = 0; k < op.aux; ++k) f_.adj[k] = 0.0;
-            } else {
-              std::memset(f_.adj, 0, (size_t)op.aux * sizeof(double));
-            }
-          }
-          return 0;
-        }
-        const ValueId v = in(op, 0);
-        double* c = C(v);
-        if (op.n_in == 1) {
-          const int64_t len = L(v);
-          if (len <= 16) {
-            for (int64_t k = 0; k < len; ++k) c[k] = 0.0;
-          } else {
-            std::memset(c, 0, (size_t)len * sizeof(double));
-          }
-        } else if (op.law & kAdjZeroRange) {
-          const CheckedRange r =
-              checked_range(V(in(op, 1))[0], V(in(op, 2))[0], L(v));
-          if (r.len > 0) std::fill(c + r.begin, c + r.begin + r.len, 0.0);
-        } else if (op.law & kInsertRun) {
-          const int64_t size = L(v), n = (int64_t)op.aux;
-          const int64_t start = checked_index(V(in(op, 1))[0], size);
-          if (n > size - start) checked_index((double)size, size);
-          std::fill(c + start, c + start + n, 0.0);
-        } else if (op.n_in == 2 && m_.type(in(op, 1)).rank >= 1) {
-          const ValueId idx = in(op, 1);
-          for (int64_t k = 0, n = L(idx); k < n; ++k)
-            c[checked_index(V(idx)[k], L(v))] = 0.0;
-        } else {
-          c[flat_index(op, 1, op.n_in - 1, m_.type(v))] = 0.0;
-        }
-        return 0;
-      }
+      case OpKind::AdjZero:
+        return exec_adj_zero(op);
       case OpKind::AdjRead: {
         const ValueId v = in(op, 0), y = out(op);
         const double* c = C(v);

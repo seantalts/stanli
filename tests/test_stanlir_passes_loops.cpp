@@ -3800,6 +3800,152 @@ void test_binomial_inv_logit_post_vectorize() {
   }
 }
 
+void test_binomial_one_inv_logit_to_bernoulli_logit() {
+  constexpr int kN = 48;
+  std::vector<int32_t> y_vals(kN), N_one(kN, 1), N_two(kN, 2);
+  for (int i = 0; i < kN; ++i) y_vals[(size_t)i] = i % 2;
+
+  auto build_vec = [&](const std::vector<int32_t>& N_arg, bool scalar_N,
+                       bool propto, bool extra_p_use,
+                       const std::vector<int32_t>& y_override = {}) {
+    Prog p;
+    Builder b(p.m);
+    p.fn = b.begin_function(FunctionRole::LogProb);
+    ValueId eta = b.param(Type::vec(kN), 0);
+    ValueId prob = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::InvLogit, {eta},
+                           Type::vec(kN));
+    std::vector<int32_t> idata;
+    const auto& y_use = y_override.empty() ? y_vals : y_override;
+    append_int_group(idata, y_use.data(), (int64_t)y_use.size());
+    if (scalar_N) {
+      const int32_t one = 1;
+      append_int_group(idata, &one, 1);
+      idata.push_back(0x2);
+    } else {
+      append_int_group(idata, N_arg.data(), (int64_t)N_arg.size());
+      idata.push_back(0);
+    }
+    const uint8_t variant = DensityMode{0x1, false, propto}.byte();
+    KernelSite bin_ks;
+    expect_true("binom1 bind OP_BINOMIAL_LPMF",
+                bind_kernel_site(OP_BINOMIAL_LPMF, variant, {kN}, 1, idata,
+                                 nullptr, &bin_ks));
+    const uint32_t bin_idx = static_cast<uint32_t>(p.m.sites.size());
+    p.m.sites.push_back(std::move(bin_ks));
+    ValueId lp = b.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+                         {prob}, Type::scalar(), bin_idx, 0, kMayThrow);
+    b.target_add(lp);
+    if (extra_p_use) {
+      ValueId p0 =
+          b.emit1(OpKind::Extract, 0, {prob, i32(b, 0)}, Type::scalar());
+      b.target_add(p0);
+    }
+    return p;
+  };
+  auto run_pipe = [](Prog p) {
+    ModelPasses mp;
+    mp.vectorize_for_interp = true;
+    run_model_pipeline(p.m, p.fn, mp, /*forward_only=*/false,
+                       /*outline_parfor=*/false);
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                          "binomial_one_inv_logit_to_bernoulli_logit");
+    return p;
+  };
+  auto has_opcode = [](const Prog& p, uint16_t opc) {
+    for (const KernelSite& s : p.m.sites)
+      if (s.opcode == opc) return true;
+    return false;
+  };
+  auto throws_domain = [](const Prog& p, const std::vector<double>& x) {
+    const auto c = compile(p);
+    const Outcome out = evaluate(*c, {x});
+    return out.threw && out.error.find("domain_error") != std::string::npos;
+  };
+
+  for (bool scalar_N : {true, false}) {
+    for (bool propto : {false, true}) {
+      const std::string tag = std::string("binom1_s") + (scalar_N ? "1" : "0") +
+                              (propto ? "_propto" : "_full");
+      const Prog p0 = build_vec(N_one, scalar_N, propto, false);
+      const Prog p1 = run_pipe(p0);
+      expect_true(tag + " rewrites to bernoulli_logit",
+                  has_opcode(p1, OP_BERNOULLI_LOGIT_LPMF));
+
+      std::vector<double> pt_in(kN), pt_bound(kN), pt_out(kN), pt_sat(kN);
+      for (int i = 0; i < kN; ++i) {
+        pt_in[(size_t)i] = -3.0 + 0.12 * i;
+        pt_bound[(size_t)i] = (i % 2 == 0) ? 12.0 : -12.0;
+        pt_out[(size_t)i] = (i == 7) ? 13.0 : (-1.0 + 0.05 * i);
+        pt_sat[(size_t)i] = (i == 0) ? 50.0 : -0.5;
+      }
+      check_parity(tag + " interior", p0, p1, {pt_in}, 1e-11, /*native=*/true);
+      check_parity(tag + " boundary_12", p0, p1, {pt_bound}, 1e-11,
+                   /*native=*/true);
+      check_parity(tag + " outside_13", p0, p1, {pt_out}, 1e-11,
+                   /*native=*/true);
+      check_parity(tag + " saturated_50", p0, p1, {pt_sat}, 1e-11,
+                   /*native=*/true);
+      std::vector<double> pt_pinf = pt_in;
+      pt_pinf[3] = std::numeric_limits<double>::infinity();
+      check_parity(tag + " plus_inf", p0, p1, {pt_pinf}, 1e-11,
+                   /*native=*/true);
+      std::vector<double> pt_nan = pt_in;
+      pt_nan[5] = std::numeric_limits<double>::quiet_NaN();
+      expect_true(tag + " NaN throws", throws_domain(p1, pt_nan));
+    }
+  }
+
+  // Out-of-range y must still throw std::domain_error.
+  for (int32_t bad_y : {-1, 2}) {
+    std::vector<int32_t> y_bad = y_vals;
+    y_bad[4] = bad_y;
+    const Prog p1 = run_pipe(build_vec(N_one, true, true, false, y_bad));
+    expect_true("binom1 bad_y=" + std::to_string(bad_y) + " throws",
+                throws_domain(p1, std::vector<double>(kN, 0.25)));
+  }
+
+  // N == 2 must NOT rewrite to OP_BERNOULLI_LOGIT_LPMF.
+  {
+    const Prog p2 = run_pipe(build_vec(N_two, false, true, false));
+    expect_true("binom2 does not rewrite to bernoulli_logit",
+                !has_opcode(p2, OP_BERNOULLI_LOGIT_LPMF));
+  }
+
+  // When p = inv_logit(eta) has another use, both the rewrite and extra use
+  // must stay exact.
+  {
+    const Prog p0 = build_vec(N_one, true, true, /*extra_p_use=*/true);
+    const Prog p1 = run_pipe(p0);
+    expect_true("binom1 extra_p_use rewrites to bernoulli_logit",
+                has_opcode(p1, OP_BERNOULLI_LOGIT_LPMF));
+    std::vector<double> pt(kN);
+    for (int i = 0; i < kN; ++i) pt[(size_t)i] = -2.0 + 0.09 * i;
+    check_parity("binom1 extra_p_use", p0, p1, {pt}, 1e-11, /*native=*/true);
+  }
+
+  // General N > 1 binomial(N, inv_logit(eta)) must emit the Elem::I32
+  // violation-count loop directly from rewrite_binomial_inv_logit (no Elem::I1
+  // And reduction loop).
+  {
+    Prog p = build_vec(N_two, false, true, false);
+    expect_count("binom2 rewrite_binomial_inv_logit fires",
+                 pass_detail::rewrite_binomial_inv_logit(p.m, p.fn), 1);
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                          "binom2 emit_vec_abs_bound_check i32");
+    int i32_for = 0, i1_for = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const Op op = p.m.op(oi);
+      if (op.kind == OpKind::For && op.n_out == 1) {
+        const Elem e = p.m.type(p.m.out(op, 0)).elem;
+        if (e == Elem::I32) ++i32_for;
+        if (e == Elem::I1) ++i1_for;
+      }
+    }
+    expect_count("binom2 emits I32 violation-count For", i32_for, 1);
+    expect_count("binom2 has no I1 And For", i1_for, 0);
+  }
+}
+
 void test_vectorize_perm_insert() {
   auto const_ivec = [](Builder& b, const std::vector<double>& vals) {
     Module& m = b.module();
@@ -5314,6 +5460,448 @@ void test_runtime_reduce_local_acc_and_fma() {
   }
 }
 
+void test_collapse_sym_cov_exp_loops() {
+  constexpr int kN = 4;
+  auto make_prog = [](bool is_sq, bool active_x, bool extra_check = false,
+                      bool extra_extract = false, bool diag_depends_a = true) {
+    return build([is_sq, active_x, extra_check, extra_extract,
+                  diag_depends_a](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN * kN), true, active_x);
+      const ValueId a = b.param(Type::scalar());
+      const ValueId rho = b.param(Type::scalar());
+      const ValueId diag =
+          diag_depends_a ? add(b, a, b.constant(0.01)) : b.constant(0.01);
+      const std::vector<double> zeros(kN * kN, 0.0);
+      const ValueId k0 = b.constant_vec(zeros);
+      const ValueId k_loop = b.for_loop(
+          i32(b, 1), i32(b, kN - 1), {k0},
+          [&](ValueId iv, const std::vector<ValueId>& oc) {
+            const ValueId i0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+            const ValueId i0n = b.binary(BinaryOp::IMul, i0, i32(b, kN));
+            const ValueId didx = b.binary(BinaryOp::IAdd, i0, i0n);
+            const ValueId kd = b.insert(oc[0], {didx}, diag);
+            const ValueId jlo = b.binary(BinaryOp::IAdd, iv, i32(b, 1));
+            const ValueId kin = b.for_loop(
+                jlo, i32(b, kN), {kd},
+                [&](ValueId jv, const std::vector<ValueId>& ic) {
+                  const ValueId neg_rho = b.unary(UnaryOp::Neg, rho);
+                  const ValueId jc1 = b.check_index(jv, kN, "idx");
+                  const ValueId j01 = b.binary(BinaryOp::ISub, jc1, i32(b, 1));
+                  const ValueId j01n =
+                      b.binary(BinaryOp::IMul, j01, i32(b, kN));
+                  const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j01n);
+                  if (extra_check) b.check_index(i32(b, 0), kN, "bad");
+                  if (extra_extract) b.extract(x, {i32(b, kN * kN)});
+                  ValueId d = b.extract(x, {idx1});
+                  if (is_sq) d = b.unary(UnaryOp::Square, d);
+                  const ValueId v =
+                      mul(b, a, b.unary(UnaryOp::Exp, mul(b, neg_rho, d)));
+                  const ValueId jc2 = b.check_index(jv, kN, "idx");
+                  const ValueId j02 = b.binary(BinaryOp::ISub, jc2, i32(b, 1));
+                  const ValueId j02n =
+                      b.binary(BinaryOp::IMul, j02, i32(b, kN));
+                  const ValueId idx2 = b.binary(BinaryOp::IAdd, i0, j02n);
+                  const ValueId k1 = b.insert(ic[0], {idx2}, v);
+                  const ValueId mv = b.extract(k1, {idx2});
+                  const ValueId jc3 = b.check_index(jv, kN, "idx");
+                  const ValueId j03 = b.binary(BinaryOp::ISub, jc3, i32(b, 1));
+                  const ValueId idx3 = b.binary(BinaryOp::IAdd, j03, i0n);
+                  return std::vector<ValueId>{b.insert(k1, {idx3}, mv)};
+                })[0];
+            return std::vector<ValueId>{kin};
+          })[0];
+      const ValueId kf = b.insert(k_loop, {i32(b, kN * kN - 1)}, diag);
+      // Asymmetric weights to verify both K[i,j] and K[j,i] adjoint paths.
+      ValueId acc = b.constant(0.0);
+      for (int c = 0; c < kN; ++c) {
+        for (int r = 0; r < kN; ++r) {
+          const double w = 0.25 + 0.1 * r + 0.3 * c;
+          acc = add(b, acc,
+                    mul(b, b.constant(w), b.extract(kf, {i32(b, r + c * kN)})));
+        }
+      }
+      b.target_add(acc);
+    });
+  };
+  auto count_for = [](const Module& m, uint32_t fn) {
+    int c = 0;
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) ++c;
+    return c;
+  };
+  auto check_case = [&](const char* label, bool is_sq, bool active_x) {
+    const Prog base = make_prog(is_sq, active_x);
+    Prog opt = base;
+    pass_detail::collapse_idempotent_loops(opt.m, opt.fn, nullptr);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High, label);
+    expect_count(std::string(label) + " collapses For",
+                 count_for(opt.m, opt.fn), 0);
+    std::vector<double> pt;
+    for (int i = 0; i < kN * kN; ++i)
+      pt.push_back(0.1 * ((i % kN) + 1) + 0.2 * (i / kN));
+    pt.push_back(1.3);  // a
+    pt.push_back(0.7);  // rho
+    std::vector<double> pt_zero = pt;
+    pt_zero[kN * kN] = 0.0;
+    for (const auto& xpt : {pt, pt_zero}) {
+      for (bool native : {false, true}) {
+        auto c0 = compile(base, native);
+        auto c1 = compile(opt, native);
+        const Outcome o0 = evaluate(*c0, xpt);
+        const Outcome o1 = evaluate(*c1, xpt);
+        expect_true(std::string(label) + " ok", !o0.threw && !o1.threw);
+        expect_match(std::string(label) + " lp", o1.lp, o0.lp, 1e-12);
+        for (size_t g = 0; g < o0.grad.size(); ++g)
+          expect_match(std::string(label) + " grad", o1.grad[g], o0.grad[g],
+                       1e-12);
+      }
+    }
+  };
+  check_case("sym_cov_l1_data", false, false);
+  check_case("sym_cov_l1_active_x", false, true);
+  check_case("sym_cov_l2_data", true, false);
+  check_case("sym_cov_l2_active_x", true, true);
+
+  // Extra CheckIndex(0, kN) prevents collapsing and keeps throwing.
+  const Prog bad_base = make_prog(false, false, true);
+  Prog bad_opt = bad_base;
+  pass_detail::collapse_idempotent_loops(bad_opt.m, bad_opt.fn, nullptr);
+  assert_function_valid(bad_opt.m, FuncId{bad_opt.fn}, IrStage::High,
+                        "sym_cov_bad_chk");
+  expect_count("sym_cov_bad_chk keeps For", count_for(bad_opt.m, bad_opt.fn),
+               1);
+
+  // Extra unvalidated OOB Extract prevents collapsing and keeps throwing.
+  const Prog bad_ext_base = make_prog(false, false, false, true);
+  Prog bad_ext_opt = bad_ext_base;
+  pass_detail::collapse_idempotent_loops(bad_ext_opt.m, bad_ext_opt.fn,
+                                         nullptr);
+  assert_function_valid(bad_ext_opt.m, FuncId{bad_ext_opt.fn}, IrStage::High,
+                        "sym_cov_bad_ext");
+  expect_count("sym_cov_bad_ext keeps For",
+               count_for(bad_ext_opt.m, bad_ext_opt.fn), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(bad_ext_base, native);
+    auto c1 = compile(bad_ext_opt, native);
+    std::vector<double> pt(kN * kN + 2, 1.0);
+    const Outcome o0 = evaluate(*c0, pt);
+    const Outcome o1 = evaluate(*c1, pt);
+    expect_true("sym_cov_bad_ext throws",
+                (o0.threw || o0.threw_double) && (o1.threw || o1.threw_double));
+    expect_true("sym_cov_bad_ext same error", o0.error == o1.error);
+  }
+
+  // Underflow of cached k = a * exp(-rho * d) to 0 while exp(-rho * d) is
+  // representable must fall back to std::exp so da is not erased to 0.
+  const Prog udf_base = make_prog(false, false, false, false, false);
+  Prog udf_opt = udf_base;
+  pass_detail::collapse_idempotent_loops(udf_opt.m, udf_opt.fn, nullptr);
+  assert_function_valid(udf_opt.m, FuncId{udf_opt.fn}, IrStage::High,
+                        "sym_cov_udf_da");
+  expect_count("sym_cov_udf_da collapses For", count_for(udf_opt.m, udf_opt.fn),
+               0);
+  std::vector<double> udf_pt(kN * kN, 1.0);
+  udf_pt.push_back(1e-100);  // a
+  udf_pt.push_back(600.0);   // rho
+  for (bool native : {false, true}) {
+    auto c0 = compile(udf_base, native);
+    auto c1 = compile(udf_opt, native);
+    const Outcome o0 = evaluate(*c0, udf_pt);
+    const Outcome o1 = evaluate(*c1, udf_pt);
+    expect_true("sym_cov_udf_da ok", !o0.threw && !o1.threw);
+    expect_match("sym_cov_udf_da lp", o1.lp, o0.lp, 1e-12);
+    expect_true("sym_cov_udf_da da > 0", o1.grad[kN * kN] > 0.0);
+    for (size_t g = 0; g < o0.grad.size(); ++g)
+      expect_match("sym_cov_udf_da grad", o1.grad[g], o0.grad[g], 1e-12);
+  }
+
+  // Mixed-sign cancellation of cached da_num must fall back to exact std::exp.
+  const Prog cancel_base = build([](Builder& b) {
+    const ValueId x = b.param(Type::vec(kN * kN), true, false);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId rho = b.param(Type::scalar());
+    const ValueId diag = b.constant(0.01);
+    const std::vector<double> zeros(kN * kN, 0.0);
+    const ValueId k0 = b.constant_vec(zeros);
+    const ValueId k_loop = b.for_loop(
+        i32(b, 1), i32(b, kN - 1), {k0},
+        [&](ValueId iv, const std::vector<ValueId>& oc) {
+          const ValueId i0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+          const ValueId i0n = b.binary(BinaryOp::IMul, i0, i32(b, kN));
+          const ValueId didx = b.binary(BinaryOp::IAdd, i0, i0n);
+          const ValueId kd = b.insert(oc[0], {didx}, diag);
+          const ValueId jlo = b.binary(BinaryOp::IAdd, iv, i32(b, 1));
+          const ValueId kin = b.for_loop(
+              jlo, i32(b, kN), {kd},
+              [&](ValueId jv, const std::vector<ValueId>& ic) {
+                const ValueId neg_rho = b.unary(UnaryOp::Neg, rho);
+                const ValueId j0 = b.binary(BinaryOp::ISub, jv, i32(b, 1));
+                const ValueId j0n = b.binary(BinaryOp::IMul, j0, i32(b, kN));
+                const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j0n);
+                const ValueId idx2 = b.binary(BinaryOp::IAdd, j0, i0n);
+                const ValueId d = b.extract(x, {idx1});
+                const ValueId v =
+                    mul(b, a, b.unary(UnaryOp::Exp, mul(b, neg_rho, d)));
+                const ValueId k1 = b.insert(ic[0], {idx1}, v);
+                return std::vector<ValueId>{b.insert(k1, {idx2}, v)};
+              })[0];
+          return std::vector<ValueId>{kin};
+        })[0];
+    const ValueId kf = b.insert(k_loop, {i32(b, kN * kN - 1)}, diag);
+    const ValueId t0 = mul(b, b.constant(1e16), b.extract(kf, {i32(b, kN)}));
+    const ValueId t1 =
+        mul(b, b.constant(-1e16), b.extract(kf, {i32(b, 2 * kN)}));
+    b.target_add(add(b, t0, t1));
+  });
+  Prog cancel_opt = cancel_base;
+  pass_detail::collapse_idempotent_loops(cancel_opt.m, cancel_opt.fn, nullptr);
+  assert_function_valid(cancel_opt.m, FuncId{cancel_opt.fn}, IrStage::High,
+                        "sym_cov_cancel_da");
+  expect_count("sym_cov_cancel_da collapses For",
+               count_for(cancel_opt.m, cancel_opt.fn), 0);
+  std::vector<double> cancel_pt(kN * kN, 1.0);
+  cancel_pt[kN] = 1.0000000000000002;
+  cancel_pt[2 * kN] = 1.0000000000000004;
+  cancel_pt.push_back(1.5);  // a
+  cancel_pt.push_back(1.0);  // rho
+  for (bool native : {false, true}) {
+    auto c0 = compile(cancel_base, native);
+    auto c1 = compile(cancel_opt, native);
+    const Outcome o0 = evaluate(*c0, cancel_pt);
+    const Outcome o1 = evaluate(*c1, cancel_pt);
+    expect_true("sym_cov_cancel_da ok", !o0.threw && !o1.threw);
+    expect_match("sym_cov_cancel_da lp", o1.lp, o0.lp, 1e-12);
+    expect_match("sym_cov_cancel_da da", o1.grad[kN * kN], o0.grad[kN * kN],
+                 1e-12);
+  }
+}
+
+void test_localize_dead_col_carried() {
+  auto count_for_out = [](const Prog& p) -> int {
+    const auto& ops = p.m.region(p.m.functions[p.fn].body).ops;
+    for (OpId oi : ops) {
+      const Op op = p.m.op(oi);
+      if (op.kind == OpKind::For) return (int)op.n_out;
+    }
+    return -1;
+  };
+  PassOptions po;
+  // A: Two dead uniform-zero 12-elem vectors accessed strictly in column
+  //    iv * 4 (0-based iv in [0, 2]), including Copy-wrapped 1-elem Gather on
+  //    slot 0 (exercises resizing wb.seen across consecutive localized slots),
+  //    plus a third live carried scalar.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId z0 = b.constant_vec(z);
+      const ValueId z1 = b.constant_vec(z);
+      const ValueId acc0 = b.constant(0.0);
+      auto outs = b.for_loop(
+          i32(b, 0), i32(b, C - 1), {z0, z1, acc0},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId off = b.binary(BinaryOp::IMul, iv, i32(b, R));
+            const ValueId xi = b.extract(x, {iv});
+            const ValueId a1 = b.insert(c[0], {off}, xi);
+            const ValueId off_cp = b.copy(off);
+            const ValueId g1{static_cast<uint32_t>(b.module().types.size())};
+            b.module().types.push_back(Type::vec(1));
+            b.emit(OpKind::Gather, 0, {a1, off_cp}, {g1});
+            const ValueId g1s = b.extract(g1, {i32(b, 0)});
+            const ValueId idx1 = b.binary(BinaryOp::IAdd, off, i32(b, 1));
+            const ValueId a2 = b.insert(a1, {idx1}, mul(b, g1s, g1s));
+            const ValueId b1 = b.insert(c[1], {off}, b.extract(a2, {idx1}));
+            const ValueId bv = b.extract(b1, {off});
+            return std::vector<ValueId>{a2, b1, add(b, c[2], bv)};
+          });
+      b.target_add(outs[2]);
+    });
+    Prog opt = base;
+    const int n = pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_true("localize_dead_col_0based fired 2", n >= 2);
+    expect_count("localize_dead_col_0based For n_out", count_for_out(opt), 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "localize_dead_col_0based");
+    const std::vector<double> pt{1.5, -2.0, 3.0};
+    for (bool native : {false, true}) {
+      auto c0 = compile(base, native);
+      auto c1 = compile(opt, native);
+      const Outcome o0 = evaluate(*c0, pt);
+      const Outcome o1 = evaluate(*c1, pt);
+      expect_true("localize_dead_col_0based ok", !o0.threw && !o1.threw);
+      expect_match("localize_dead_col_0based lp", o1.lp, o0.lp, 1e-12);
+      for (int i = 0; i < C; ++i)
+        expect_match("localize_dead_col_0based grad", o1.grad[i], o0.grad[i],
+                     1e-12);
+    }
+    {
+      auto ci = compile(opt, false);
+      auto cj = compile(opt, true);
+      const Outcome oi = evaluate(*ci, pt);
+      const Outcome oj = evaluate(*cj, pt);
+      expect_true("localize_dead_col_0based bits",
+                  oi.lp == oj.lp && oi.grad == oj.grad);
+    }
+  }
+  // B: 1-based column indexing (iv - 1) * 4 with iv in [1, 3].
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.5);
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      b.for_loop(
+          i32(b, 1), i32(b, C), {init},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId iv0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+            const ValueId off = b.binary(BinaryOp::IMul, iv0, i32(b, R));
+            const ValueId xi = b.extract(x, {iv0});
+            const ValueId a1 = b.insert(c[0], {off}, xi);
+            const ValueId idx2 = b.binary(BinaryOp::IAdd, off, i32(b, 2));
+            b.target_add(add(b, b.extract(a1, {off}), b.extract(a1, {idx2})));
+            return std::vector<ValueId>{a1};
+          });
+    });
+    Prog opt = base;
+    const int n = pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_true("localize_dead_col_1based fired", n >= 1);
+    expect_count("localize_dead_col_1based For n_out", count_for_out(opt), 0);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "localize_dead_col_1based");
+    const std::vector<double> pt{2.0, 4.0, -1.0};
+    for (bool native : {false, true}) {
+      auto c0 = compile(base, native);
+      auto c1 = compile(opt, native);
+      const Outcome o0 = evaluate(*c0, pt);
+      const Outcome o1 = evaluate(*c1, pt);
+      expect_true("localize_dead_col_1based ok", !o0.threw && !o1.threw);
+      expect_match("localize_dead_col_1based lp", o1.lp, o0.lp, 1e-12);
+      for (int i = 0; i < C; ++i)
+        expect_match("localize_dead_col_1based grad", o1.grad[i], o0.grad[i],
+                     1e-12);
+    }
+    {
+      auto ci = compile(opt, false);
+      auto cj = compile(opt, true);
+      const Outcome oi = evaluate(*ci, pt);
+      const Outcome oj = evaluate(*cj, pt);
+      expect_true("localize_dead_col_1based bits",
+                  oi.lp == oj.lp && oi.grad == oj.grad);
+    }
+  }
+  // C: Reject mixed 0-based (iv * 4) and 1-based ((iv - 1) * 4) on same slot.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      b.for_loop(i32(b, 1), i32(b, C - 1), {init},
+                 [&](ValueId iv, const std::vector<ValueId>& c) {
+                   const ValueId off0 = b.binary(BinaryOp::IMul, iv, i32(b, R));
+                   const ValueId ivm = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+                   const ValueId off1 =
+                       b.binary(BinaryOp::IMul, ivm, i32(b, R));
+                   const ValueId xi = b.extract(x, {iv});
+                   const ValueId a1 = b.insert(c[0], {off0}, xi);
+                   b.target_add(b.extract(a1, {off1}));
+                   return std::vector<ValueId>{a1};
+                 });
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_mixed_base", count_for_out(opt), 1);
+  }
+  // D: Reject live output used after loop.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      auto outs = b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                             [&](ValueId iv, const std::vector<ValueId>& c) {
+                               const ValueId off =
+                                   b.binary(BinaryOp::IMul, iv, i32(b, R));
+                               return std::vector<ValueId>{
+                                   b.insert(c[0], {off}, b.extract(x, {iv}))};
+                             });
+      b.target_add(b.extract(outs[0], {i32(b, 0)}));
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_live", count_for_out(opt), 1);
+  }
+  // E: Reject non-uniform initial constant vector.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    std::vector<double> nu(N, 0.0);
+    nu[5] = 1.0;
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(nu);
+      b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                 [&](ValueId iv, const std::vector<ValueId>& c) {
+                   const ValueId off = b.binary(BinaryOp::IMul, iv, i32(b, R));
+                   const ValueId a1 = b.insert(c[0], {off}, b.extract(x, {iv}));
+                   b.target_add(b.extract(
+                       a1, {b.binary(BinaryOp::IAdd, off, i32(b, 1))}));
+                   return std::vector<ValueId>{a1};
+                 });
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_nonuniform", count_for_out(opt), 1);
+  }
+  // F: Reject slot whose Yield receives an unrelated vector instead of a value
+  //    from the tracked Insert chain.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    const Prog base = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N));
+      const ValueId init = b.constant_vec(z);
+      b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                 [&](ValueId iv, const std::vector<ValueId>& c) {
+                   const ValueId off = b.binary(BinaryOp::IMul, iv, i32(b, R));
+                   b.target_add(b.extract(c[0], {off}));
+                   return std::vector<ValueId>{x};
+                 });
+    });
+    Prog opt = base;
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_unrelated_yield", count_for_out(opt),
+                 1);
+    const std::vector<double> pt(N, 1.0);
+    for (bool native : {false, true}) {
+      auto c = compile(opt, native);
+      const Outcome o = evaluate(*c, pt);
+      expect_true("localize_dead_col_reject_unrelated_yield ok", !o.threw);
+      expect_match("localize_dead_col_reject_unrelated_yield lp", o.lp, 2.0,
+                   1e-12);
+    }
+  }
+  // G: Reject loop output returned directly via Function::results.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      auto outs = b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                             [&](ValueId iv, const std::vector<ValueId>& c) {
+                               const ValueId off =
+                                   b.binary(BinaryOp::IMul, iv, i32(b, R));
+                               return std::vector<ValueId>{
+                                   b.insert(c[0], {off}, b.extract(x, {iv}))};
+                             });
+      b.set_results(outs);
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_fn_result", count_for_out(opt), 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "localize_dead_col_reject_fn_result");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5355,6 +5943,8 @@ int main() {
            test_m5_fuse_elementwise_into_loops},
           {"binomial_inv_logit_post_vectorize",
            test_binomial_inv_logit_post_vectorize},
+          {"binomial_one_inv_logit_to_bernoulli_logit",
+           test_binomial_one_inv_logit_to_bernoulli_logit},
           {"vectorize_perm_insert", test_vectorize_perm_insert},
           {"vectorize_pow_unspread", test_vectorize_pow_unspread},
           {"stripmine_runtime_density", test_stripmine_runtime_density},
@@ -5362,5 +5952,7 @@ int main() {
           {"fold_runtime_sum_to_target", test_fold_runtime_sum_to_target},
           {"runtime_reduce_local_acc_and_fma",
            test_runtime_reduce_local_acc_and_fma},
+          {"collapse_sym_cov_exp_loops", test_collapse_sym_cov_exp_loops},
+          {"localize_dead_col_carried", test_localize_dead_col_carried},
       });
 }

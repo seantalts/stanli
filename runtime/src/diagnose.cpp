@@ -127,9 +127,7 @@ void rank_transform_by_into(const Eigen::MatrixXd& chains,
   for (Eigen::Index i = 0; i < size; ++i) {
     val_idx[(size_t)i] = {key(src[i]), (int)i};
   }
-  std::sort(val_idx.begin(), val_idx.end(),
-            [](const std::pair<double, int>& a,
-               const std::pair<double, int>& b) { return a.first < b.first; });
+  std::sort(val_idx.begin(), val_idx.end());
 
   out.resize(rows, cols);
   double* dst = out.data();

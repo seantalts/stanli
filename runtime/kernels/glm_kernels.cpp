@@ -618,14 +618,6 @@ bool nid_glm_use_blas(const KernelCtx& ctx, const DensityMode& mode,
          dense_blas::use_glm_gemv(rows, cols);
 }
 
-template <typename F>
-void with_scalar_or_array(const Desc& d, int64_t n, F&& f) {
-  if (d.len == 1)
-    f(d.data[0]);
-  else
-    f(GlmCArr(d.data, n));
-}
-
 }  // namespace
 
 namespace dens {
@@ -688,42 +680,64 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
   Eigen::Map<GlmArr> y_scaled(scratch.alloc<double>(static_cast<size_t>(N)), N);
   const GlmCVec beta_v(beta.data, cols);
   const bool blas_path = nid_glm_use_blas(ctx, mode, layout.rows, cols, row_x);
-  double y_scaled_sq_sum = 0.0;
-  // y_scaled = (y - X * beta - alpha) / sigma, then the partials.
-  with_scalar_or_array(sigma, N, [&](const auto& sigma_v) {
-    using SigmaT = std::decay_t<decltype(sigma_v)>;
-    constexpr bool kSigmaVec = !std::is_same_v<SigmaT, double>;
-    const auto inv_sigma = [&] {
-      if constexpr (kSigmaVec)
-        return GlmArr(1.0 / sigma_v);
-      else
-        return 1.0 / sigma_v;
-    }();
-    with_scalar_or_array(y, N, [&](const auto& y_v) {
-      with_scalar_or_array(alpha, N, [&](const auto& alpha_v) {
-        if (row_x) {
-          const double xb =
-              (Eigen::Map<const Eigen::RowVectorXd>(x.data, cols) * beta_v)
-                  .coeff(0, 0);
-          y_scaled = (y_v - xb - alpha_v) * inv_sigma;
-        } else {
-          if (blas_path) {
-            dense_blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
-                             y_scaled.data());
-          } else {
-            y_scaled.matrix().noalias() = GlmCMat(x.data, N, cols) * beta_v;
-          }
-          y_scaled = (y_v - y_scaled - alpha_v) * inv_sigma;
-        }
-      });
-    });
-    if (!record) {
-      y_scaled_sq_sum = (y_scaled * y_scaled).sum();
-      return;
+  const bool sigma_vec = sigma.len != 1;
+  const double inv_s0 = sigma_vec ? 0.0 : 1.0 / sigma.data[0];
+  double* inv_sigma_buf =
+      sigma_vec ? scratch.alloc<double>(static_cast<size_t>(N)) : nullptr;
+  if (sigma_vec)
+    Eigen::Map<GlmArr>(inv_sigma_buf, N) = 1.0 / GlmCArr(sigma.data, N);
+
+  // y_scaled = (y - X * beta - alpha) / sigma, computed once without
+  // instantiating 8 scalar/array template combinations, keeping the common
+  // vectorized scalar-sigma paths SIMD-friendly.
+  if (row_x) {
+    const double xb =
+        (Eigen::Map<const Eigen::RowVectorXd>(x.data, cols) * beta_v)
+            .coeff(0, 0);
+    const int64_t y_stride = y.len == 1 ? 0 : 1;
+    const int64_t a_stride = alpha.len == 1 ? 0 : 1;
+    const int64_t s_stride = sigma_vec ? 1 : 0;
+    const double* const inv_s_ptr = sigma_vec ? inv_sigma_buf : &inv_s0;
+    for (int64_t i = 0; i < N; ++i) {
+      y_scaled[i] = (y.data[i * y_stride] - xb - alpha.data[i * a_stride]) *
+                    inv_s_ptr[i * s_stride];
     }
+  } else {
+    if (blas_path) {
+      dense_blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
+                       y_scaled.data());
+    } else {
+      y_scaled.matrix().noalias() = GlmCMat(x.data, N, cols) * beta_v;
+    }
+    if (!sigma_vec && y.len == N && alpha.len == 1) {
+      y_scaled = (GlmCArr(y.data, N) - y_scaled - alpha.data[0]) * inv_s0;
+    } else if (!sigma_vec && y.len == N && alpha.len == N) {
+      y_scaled =
+          (GlmCArr(y.data, N) - y_scaled - GlmCArr(alpha.data, N)) * inv_s0;
+    } else {
+      const int64_t y_stride = y.len == 1 ? 0 : 1;
+      const int64_t a_stride = alpha.len == 1 ? 0 : 1;
+      const int64_t s_stride = sigma_vec ? 1 : 0;
+      const double* const inv_s_ptr = sigma_vec ? inv_sigma_buf : &inv_s0;
+      for (int64_t i = 0; i < N; ++i) {
+        y_scaled[i] =
+            (y.data[i * y_stride] - y_scaled[i] - alpha.data[i * a_stride]) *
+            inv_s_ptr[i * s_stride];
+      }
+    }
+  }
+
+  double y_scaled_sq_sum = 0.0;
+  if (!record) {
+    y_scaled_sq_sum = (y_scaled * y_scaled).sum();
+  } else {
     Eigen::Map<GlmVec> mu_derivative(
         scratch.alloc<double>(static_cast<size_t>(N)), N);
-    mu_derivative = (inv_sigma * y_scaled).matrix();
+    if (sigma_vec)
+      mu_derivative =
+          (Eigen::Map<const GlmArr>(inv_sigma_buf, N) * y_scaled).matrix();
+    else
+      mu_derivative = (inv_s0 * y_scaled).matrix();
     if (d_y) {
       if (y.len == 1)
         d_y[0] = -mu_derivative.sum();
@@ -757,18 +771,19 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
         Eigen::Map<GlmVec>(d_alpha, N) = mu_derivative;
     }
     if (mode.is_active(4)) {
-      if constexpr (kSigmaVec) {
+      if (sigma_vec) {
         const GlmArr y_scaled_sq = y_scaled * y_scaled;
         y_scaled_sq_sum = y_scaled_sq.sum();
-        Eigen::Map<GlmArr>(d_sigma, N) = (y_scaled_sq - 1) * inv_sigma;
+        Eigen::Map<GlmArr>(d_sigma, N) =
+            (y_scaled_sq - 1) * Eigen::Map<const GlmArr>(inv_sigma_buf, N);
       } else {
         y_scaled_sq_sum = (y_scaled * y_scaled).sum();
-        d_sigma[0] = (y_scaled_sq_sum - static_cast<double>(N)) * inv_sigma;
+        d_sigma[0] = (y_scaled_sq_sum - static_cast<double>(N)) * inv_s0;
       }
     } else {
       y_scaled_sq_sum = (y_scaled * y_scaled).sum();
     }
-  });
+  }
 
   if (!std::isfinite(y_scaled_sq_sum)) {
     if (y.len == 1)

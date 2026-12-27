@@ -145,6 +145,12 @@ void walk_region_impl(const Module& m, RegionId r,
 void walk_regions_impl(const Module& m, RegionId r, void (*fn)(void*, RegionId),
                        void* ctx);
 
+// Unbounded-support additive log-densities shared by loop-guard and row-panel
+// passes.
+bool is_unbounded_panel_density(uint16_t opcode);
+// Whether density `opcode` accepts every finite value of argument `k`.
+bool density_accepts_any_finite(uint16_t opcode, int k);
+
 template <typename F>
 inline void walk_region(const Module& m, RegionId r, F&& f) {
   using Fn = std::remove_reference_t<F>;
@@ -700,7 +706,63 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
 // Whether op may throw wherever it runs: its flags say so, or it checks a
 // domain when it runs, even one that a proof showed to hold at its position.
 bool op_can_ever_throw(const Module& m, const Op& op);
-OpId clone_op(Module& m, OpId oi, std::unordered_map<uint32_t, ValueId>& vmap);
+struct DenseValueMap {
+  static constexpr size_t kSmallCap = 32;
+  std::vector<std::pair<uint32_t, ValueId>> small_;
+  std::vector<ValueId> vals_;
+  std::vector<uint32_t> keys_;
+  bool dense_ = false;
+  ValueId get(uint32_t k) const {
+    if (dense_) return k < vals_.size() ? vals_[k] : ValueId{};
+    for (const auto& kv : small_)
+      if (kv.first == k) return kv.second;
+    return ValueId{};
+  }
+  ValueId get_or(uint32_t k, ValueId fallback) const {
+    const ValueId v = get(k);
+    return v.valid() ? v : fallback;
+  }
+  bool contains(uint32_t k) const { return get(k).valid(); }
+  void promote_(uint32_t extra_k) {
+    uint32_t max_k = extra_k;
+    for (const auto& kv : small_)
+      if (kv.first > max_k) max_k = kv.first;
+    vals_.assign(static_cast<size_t>(max_k) + 1, ValueId{});
+    keys_.reserve(small_.size() + 1);
+    for (const auto& kv : small_) {
+      if (!vals_[kv.first].valid()) keys_.push_back(kv.first);
+      vals_[kv.first] = kv.second;
+    }
+    small_.clear();
+    dense_ = true;
+  }
+  ValueId& operator[](uint32_t k) {
+    if (!dense_) {
+      for (auto& kv : small_)
+        if (kv.first == k) return kv.second;
+      if (small_.size() < kSmallCap) {
+        small_.push_back({k, ValueId{}});
+        return small_.back().second;
+      }
+      promote_(k);
+    }
+    if (k >= vals_.size()) vals_.resize(static_cast<size_t>(k) + 1);
+    if (!vals_[k].valid()) keys_.push_back(k);
+    return vals_[k];
+  }
+  void set(uint32_t k, ValueId v) { (*this)[k] = v; }
+  ValueId at(uint32_t k) const { return get(k); }
+  void clear() {
+    if (dense_) {
+      for (uint32_t k : keys_) vals_[k] = ValueId{};
+      keys_.clear();
+    } else {
+      small_.clear();
+    }
+  }
+};
+
+OpId clone_op(Module& m, OpId oi, DenseValueMap& vmap);
 ValueId inline_const_i1(Builder& b, bool v);
 
 // Cumulative preparation-time budget shared across loop-data partial
@@ -839,11 +901,23 @@ struct StagedLoopEvalResult {
   int target_fold_rewrites = 0;
 };
 
+struct SpecOpMap {
+  std::vector<size_t> by_op;
+  std::vector<size_t> sids;
+  void set(uint32_t oi, size_t sid) {
+    if (oi >= by_op.size()) by_op.resize(oi + 1, ~size_t{0});
+    if (by_op[oi] == ~size_t{0}) sids.push_back(sid);
+    by_op[oi] = sid;
+  }
+  size_t get(uint32_t oi) const {
+    return oi < by_op.size() ? by_op[oi] : ~size_t{0};
+  }
+};
+
 int run_trip_slice_and_gather_rewrites(
     Module& m, uint32_t fn_idx, const PassOptions& opt, PassStats* stats,
-    PrepEvalBudget* budget,
-    const std::unordered_map<uint32_t, size_t>* spec_by_op = nullptr,
-    std::unordered_set<size_t>* failed_spec = nullptr,
+    PrepEvalBudget* budget, const SpecOpMap* spec_by_op = nullptr,
+    std::vector<uint8_t>* failed_spec = nullptr,
     int64_t* rem_evals_io = nullptr, int64_t* rem_doubles_io = nullptr);
 
 int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,

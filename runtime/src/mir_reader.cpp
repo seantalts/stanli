@@ -562,15 +562,17 @@ void validate_expression(const Expr& e, const Bindings& bindings,
 // The number of values a supported library function returning a tuple
 // returns. Lowering refuses the others.
 std::optional<size_t> library_results(const std::string& name) {
-  static const std::map<std::string, size_t> results = {
-      {"qr", 2},
-      {"qr_thin", 2},
-      {"eigendecompose_sym", 2},
-      {"svd", 3},
-      {"csr_extract", 3}};
-  const auto found = results.find(name);
-  return found == results.end() ? std::nullopt
-                                : std::optional<size_t>(found->second);
+  struct Entry {
+    const char* name;
+    size_t count;
+  };
+  static constexpr Entry kResults[] = {
+      {"qr", 2},  {"qr_thin", 2},     {"eigendecompose_sym", 2},
+      {"svd", 3}, {"csr_extract", 3},
+  };
+  for (const Entry& e : kResults)
+    if (name == e.name) return e.count;
+  return std::nullopt;
 }
 
 void validate_multi_assign(const Stmt& s, const Bindings& bindings,
@@ -596,7 +598,7 @@ void validate_multi_assign(const Stmt& s, const Bindings& bindings,
     throw mir::MirError("mir: " + call.name + " returns " +
                         std::to_string(results.size()) + " values, not " +
                         std::to_string(s.fn_args.size()));
-  std::set<std::string> whole_targets;
+  std::vector<std::string> whole_targets;
   for (size_t k = 0; k < s.fn_args.size(); ++k) {
     const Expr& target = s.fn_args[k];
     const bool indexed = target.kind == Expr::Indexed;
@@ -611,8 +613,12 @@ void validate_multi_assign(const Stmt& s, const Bindings& bindings,
     if (base->kind != Expr::Var || base->name.empty())
       throw mir::MirError("mir: malformed MultiAssign target");
     const std::string& name = base->name;
-    if (!indexed && !whole_targets.insert(name).second)
-      throw mir::MirError("mir: MultiAssign assigns " + name + " twice");
+    if (!indexed) {
+      if (std::find(whole_targets.begin(), whole_targets.end(), name) !=
+          whole_targets.end())
+        throw mir::MirError("mir: MultiAssign assigns " + name + " twice");
+      whole_targets.push_back(name);
+    }
     const auto binding = bindings.find(name);
     if (binding == bindings.end())
       throw mir::MirError("mir: MultiAssign target " + name +
