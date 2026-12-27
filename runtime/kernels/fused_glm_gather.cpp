@@ -42,11 +42,13 @@
 #include "fused_glm_math.hpp"
 
 #include <stan/math/prim/fun/Eigen.hpp>
+#include <stan/math/prim/fun/as_value_column_array_or_scalar.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/lgamma.hpp>
 #include <stan/math/prim/fun/log1p_exp.hpp>
 #include <stan/math/prim/fun/multiply_log.hpp>
 #include <stan/math/prim/prob/bernoulli_logit_glm_lpmf.hpp>
+#include <stan/math/prim/prob/bernoulli_logit_lpmf.hpp>
 #include <stan/math/prim/prob/neg_binomial_2_log_glm_lpmf.hpp>
 #include <stan/math/prim/prob/normal_id_glm_lpdf.hpp>
 #include <stan/math/prim/prob/poisson_log_glm_lpmf.hpp>
@@ -340,6 +342,23 @@ Site site_of(const KernelCtx& ctx) {
                                                int64_t m, double* al) {
   const double* base = s.base + (s.base_vec ? b : 0);
   const int64_t bs = s.base_vec ? 1 : 0;
+  if (s.n_gathers == 0) {
+    if (s.has_a && !(s.L.flags & kFusedGlmEtaPlusAFirst)) {
+      const double a = s.a;
+      if (s.base_vec) {
+        for (int64_t i = 0; i < m; ++i) al[i] = base[i] + a;
+      } else {
+        const double v = base[0] + a;
+        for (int64_t i = 0; i < m; ++i) al[i] = v;
+      }
+    } else if (s.base_vec) {
+      for (int64_t i = 0; i < m; ++i) al[i] = base[i];
+    } else {
+      const double v = base[0];
+      for (int64_t i = 0; i < m; ++i) al[i] = v;
+    }
+    return;
+  }
   if (s.n_gathers == 1 && !s.Z1) {
     const int* J = s.L.J1 + b;
     if (s.has_a) {
@@ -938,6 +957,23 @@ double stan_reference(const Site& s) {
     if (!s.aux_vec) return f(s.aux[0]);
     return f(Map<const Eigen::VectorXd>(s.aux, s.N));
   };
+  if ((s.L.flags & kFusedGlmSourceSemantics) != 0) {
+    const bool eta_a_first = (s.L.flags & kFusedGlmEtaPlusAFirst) != 0;
+    Eigen::VectorXd eta = X * beta;
+    if (eta_a_first) {
+      eta.array() += s.a;
+      if (s.base_vec)
+        eta += Map<const Eigen::VectorXd>(s.base, s.N);
+      else
+        eta.array() += s.base[0];
+    } else {
+      eta += alpha;
+    }
+    if (s.family == GlmFamily::BernoulliLogit) {
+      const Map<const Eigen::VectorXi> y(s.y_int, s.N);
+      return stan::math::bernoulli_logit_lpmf<false>(y, eta);
+    }
+  }
   switch (s.family) {
     case GlmFamily::BernoulliLogit: {
       const Map<const Eigen::VectorXi> y(s.y_int, s.N);
@@ -1441,23 +1477,28 @@ void fused_glm_fwd(KernelCtx& ctx) {
       switch (s.family) {
         case GlmFamily::BernoulliLogit: {
           const int* y = s.y_int + b;
+          const bool eta_a_first = (s.L.flags & kFusedGlmEtaPlusAFirst) != 0;
           int64_t i = 0;
 #ifdef STANLI_FGLM_NEON
           {
             const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
+            const float64x2_t av = vdupq_n_f64(s.a);
             for (; i + 2 <= m; i += 2) {
               const float64x2_t sg = vsubq_f64(
                   vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))),
                   one);
               vst1q_f64(sign + i, sg);
-              vst1q_f64(eta + i, vmulq_f64(sg, vaddq_f64(vld1q_f64(eta + i),
-                                                         vld1q_f64(al + i))));
+              float64x2_t ev = vld1q_f64(eta + i);
+              if (eta_a_first) ev = vaddq_f64(ev, av);
+              vst1q_f64(eta + i,
+                        vmulq_f64(sg, vaddq_f64(ev, vld1q_f64(al + i))));
             }
           }
 #endif
           for (; i < m; ++i) {
             sign[i] = 2.0 * y[i] - 1.0;
-            eta[i] = sign[i] * (eta[i] + al[i]);
+            const double ev = eta_a_first ? eta[i] + s.a : eta[i];
+            eta[i] = sign[i] * (ev + al[i]);
           }
           {
             static_assert(sizeof(Pair2) == 2 * sizeof(double),

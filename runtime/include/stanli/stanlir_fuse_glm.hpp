@@ -78,7 +78,14 @@ enum FusedGlmFlag : int {
   // decided at preparation from its shapes. Without it the kernel runs in
   // one piece and never asks row_plan.
   kFusedGlmRowPlan = 1 << 7,
-  kFusedGlmFlagsAll = (1 << 8) - 1,
+  // The site was lifted from a non-GLM density (bernoulli_logit_lpmf), so
+  // cold-path checks and fallbacks preserve the source density's non-finite
+  // rules instead of the GLM checks.
+  kFusedGlmSourceSemantics = 1 << 8,
+  // With n_gathers == 0 and kRoleA present, add (X * beta + a) + base rather
+  // than X * beta + (base + a) to preserve the source predictor's association.
+  kFusedGlmEtaPlusAFirst = 1 << 9,
+  kFusedGlmFlagsAll = (1 << 10) - 1,
 };
 
 // kFusedGlmOutcomesValid when the integer outcomes y[0, n) of `family` are
