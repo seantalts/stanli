@@ -707,30 +707,58 @@ bool op_may_throw_at(const Module& m, const FnInfo& I, const Op& op, OpId at,
 // domain when it runs, even one that a proof showed to hold at its position.
 bool op_can_ever_throw(const Module& m, const Op& op);
 struct DenseValueMap {
-  std::vector<ValueId> vals;
-  std::vector<uint32_t> keys;
+  static constexpr size_t kSmallCap = 32;
+  std::vector<std::pair<uint32_t, ValueId>> small_;
+  std::vector<ValueId> vals_;
+  std::vector<uint32_t> keys_;
+  bool dense_ = false;
   ValueId get(uint32_t k) const {
-    return k < vals.size() ? vals[k] : ValueId{};
+    if (dense_) return k < vals_.size() ? vals_[k] : ValueId{};
+    for (const auto& kv : small_)
+      if (kv.first == k) return kv.second;
+    return ValueId{};
   }
   ValueId get_or(uint32_t k, ValueId fallback) const {
     const ValueId v = get(k);
     return v.valid() ? v : fallback;
   }
   bool contains(uint32_t k) const { return get(k).valid(); }
-  void set(uint32_t k, ValueId v) {
-    if (k >= vals.size()) vals.resize(k + 1);
-    if (!vals[k].valid()) keys.push_back(k);
-    vals[k] = v;
+  void promote_(uint32_t extra_k) {
+    uint32_t max_k = extra_k;
+    for (const auto& kv : small_)
+      if (kv.first > max_k) max_k = kv.first;
+    vals_.assign(static_cast<size_t>(max_k) + 1, ValueId{});
+    keys_.reserve(small_.size() + 1);
+    for (const auto& kv : small_) {
+      if (!vals_[kv.first].valid()) keys_.push_back(kv.first);
+      vals_[kv.first] = kv.second;
+    }
+    small_.clear();
+    dense_ = true;
   }
   ValueId& operator[](uint32_t k) {
-    if (k >= vals.size()) vals.resize(k + 1);
-    if (!vals[k].valid()) keys.push_back(k);
-    return vals[k];
+    if (!dense_) {
+      for (auto& kv : small_)
+        if (kv.first == k) return kv.second;
+      if (small_.size() < kSmallCap) {
+        small_.push_back({k, ValueId{}});
+        return small_.back().second;
+      }
+      promote_(k);
+    }
+    if (k >= vals_.size()) vals_.resize(static_cast<size_t>(k) + 1);
+    if (!vals_[k].valid()) keys_.push_back(k);
+    return vals_[k];
   }
+  void set(uint32_t k, ValueId v) { (*this)[k] = v; }
   ValueId at(uint32_t k) const { return get(k); }
   void clear() {
-    for (uint32_t k : keys) vals[k] = ValueId{};
-    keys.clear();
+    if (dense_) {
+      for (uint32_t k : keys_) vals_[k] = ValueId{};
+      keys_.clear();
+    } else {
+      small_.clear();
+    }
   }
 };
 
