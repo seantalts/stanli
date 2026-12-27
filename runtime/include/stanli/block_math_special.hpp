@@ -497,18 +497,27 @@ STANLI_BLOCK_ALWAYS_INLINE double Phi_unchecked_scalar(double x) noexcept {
   return 0.5 * erfc_scalar(-kPhiInvSqrtTwo * x);
 }
 
-// Wichura AS241 inverse standard normal CDF for p in [0, 1]. Uses Estrin's
-// scheme to cut serial dependency latency roughly in half vs Horner.
+// Wichura AS241 inverse standard normal CDF for p in [0, 1].
+// Kept non-forced-inline to avoid duplicating the rational expansion at cold
+// callers, and uses Horner order to stay bitwise identical with Stan Math.
 inline double inv_Phi_unchecked_scalar(double p) noexcept {
-  auto estrin_rat = [](const double n[8], const double d[7], double r) {
-    const double r2 = r * r;
-    const double r4 = r2 * r2;
+  auto horner_rat = [](const double n[8], const double d[7], double r,
+                       double scale) {
     const double num =
-        madd(madd(madd(n[7], r, n[6]), r2, madd(n[5], r, n[4])), r4,
-             madd(madd(n[3], r, n[2]), r2, madd(n[1], r, n[0])));
+        scale *
+        (((((((n[7] * r + n[6]) * r + n[5]) * r + n[4]) * r + n[3]) * r +
+           n[2]) *
+              r +
+          n[1]) *
+             r +
+         n[0]);
     const double den =
-        madd(madd(madd(d[6], r, d[5]), r2, madd(d[4], r, d[3])), r4,
-             madd(madd(d[2], r, d[1]), r2, madd(d[0], r, 1.0)));
+        (((((((d[6] * r + d[5]) * r + d[4]) * r + d[3]) * r + d[2]) * r +
+           d[1]) *
+              r +
+          d[0]) *
+             r +
+         1.0);
     return num / den;
   };
   double sign = 1.0;
@@ -523,13 +532,13 @@ inline double inv_Phi_unchecked_scalar(double p) noexcept {
   const double q = p - 0.5;
   if (std::fabs(q) <= 0.425) {
     const double r = 0.180625 - q * q;
-    return sign * q * estrin_rat(kInvPhiA, kInvPhiB, r);
+    return sign * horner_rat(kInvPhiA, kInvPhiB, r, q);
   }
   double r = q < 0.0 ? p : 1.0 - p;
   if (r <= 0.0) return 0.0;
   r = std::sqrt(-log_scalar(r));
-  const double val = r <= 5.0 ? estrin_rat(kInvPhiC, kInvPhiD, r - 1.6)
-                              : estrin_rat(kInvPhiE, kInvPhiF, r - 5.0);
+  const double val = r <= 5.0 ? horner_rat(kInvPhiC, kInvPhiD, r - 1.6, 1.0)
+                              : horner_rat(kInvPhiE, kInvPhiF, r - 5.0, 1.0);
   return q < 0.0 ? -sign * val : sign * val;
 }
 
