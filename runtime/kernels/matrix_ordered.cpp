@@ -123,40 +123,40 @@ void zero_ordered(const OrderedOut& o) {
 constexpr int64_t kOrderedSpanMin = 8;
 
 // Canonical per-class log-probability and pullback helpers shared by
-// ordered_logistic_accum_row (UseRecip = false) and ordered_chunk_spans
-// (UseRecip = true, using precomputed r = 1 / (1 + e)).
-template <bool NeedGrad, bool UseRecip, typename Emit>
+// ordered_logistic_accum_row (HasP = false, evaluates num / (1 + e)) and
+// ordered_chunk_spans (HasP = true, using precomputed p = e / (1 + e)).
+template <bool NeedGrad, bool HasP, typename Emit>
 [[gnu::always_inline]] inline double ordered_logistic_row_first(
-    double cut1, double e1, double l1, double r1, Emit&& emit_cut1) {
+    double cut1, double e1, double l1, double p1, Emit&& emit_cut1) {
   if constexpr (NeedGrad) {
-    const double num = cut1 > 0.0 ? 1.0 : e1;
-    const double d2 = UseRecip ? (num * r1) : (num / (1.0 + e1));
+    const double d2 = HasP ? (cut1 > 0.0 ? 1.0 - p1 : p1)
+                           : ((cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1));
     emit_cut1(d2);
   }
   return (cut1 > 0.0 ? -cut1 : 0.0) - l1;
 }
 
-template <bool NeedGrad, bool UseRecip, typename Emit>
+template <bool NeedGrad, bool HasP, typename Emit>
 [[gnu::always_inline]] inline double ordered_logistic_row_last(
-    double cut2, double e2, double l2, double r2, Emit&& emit_cut2) {
+    double cut2, double e2, double l2, double p2, Emit&& emit_cut2) {
   if constexpr (NeedGrad) {
-    const double num = cut2 > 0.0 ? e2 : 1.0;
-    const double inv2 = UseRecip ? (num * r2) : (num / (1.0 + e2));
+    const double inv2 = HasP ? (cut2 > 0.0 ? p2 : 1.0 - p2)
+                             : ((cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2));
     emit_cut2(inv2);
   }
   return (cut2 <= 0.0 ? cut2 : 0.0) - l2;
 }
 
-template <bool NeedGrad, bool UseRecip, typename Emit>
+template <bool NeedGrad, bool HasP, typename Emit>
 [[gnu::always_inline]] inline double ordered_logistic_row_interior(
     double cut1, double cut2, double e1, double e2, double l1, double l2,
-    double r1, double r2, double ld, double r, Emit&& emit_cuts) {
+    double p1, double p2, double ld, double r, Emit&& emit_cuts) {
   const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
   if constexpr (NeedGrad) {
-    const double n1 = cut1 > 0.0 ? 1.0 : e1;
-    const double n2 = cut2 > 0.0 ? e2 : 1.0;
-    const double inv1_pos = UseRecip ? (n1 * r1) : (n1 / (1.0 + e1));
-    const double inv2 = UseRecip ? (n2 * r2) : (n2 / (1.0 + e2));
+    const double inv1_pos = HasP ? (cut1 > 0.0 ? 1.0 - p1 : p1)
+                                 : ((cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1));
+    const double inv2 = HasP ? (cut2 > 0.0 ? p2 : 1.0 - p2)
+                             : ((cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2));
     emit_cuts(inv1_pos, inv2, r);
   }
   return (m_lin - l2) + ld - l1;
@@ -205,7 +205,7 @@ template <bool NeedGrad>
 // probability. Compacts only active cutpoint differences (1 for end classes, 2
 // for interior), since end classes account for 27-64% of typical ordered
 // datasets. On AArch64, evaluates exp(-|d|), log1p(e), and (when NeedGrad)
-// 1 / (1 + e) in separate 2-lane NEON loops (avoiding register spills seen
+// e / (1 + e) in separate 2-lane NEON loops (avoiding register spills seen
 // when fusing exp_tab and log1p_unit), with a cold exp_span/log1p_span
 // fallback when any lane falls outside exp_tab's fast domain; other targets
 // use block_math::exp_span and log1p_span directly. Every e1 and e2 lies in
@@ -310,7 +310,7 @@ template <bool NeedGrad, bool ScalarY>
       const float64x2_t one = vdupq_n_f64(1.0);
       for (int j = 0; j < cnt_even; j += 2) {
         const float64x2_t ev = vld1q_f64(es + j);
-        vst1q_f64(rs + j, vdivq_f64(one, vaddq_f64(one, ev)));
+        vst1q_f64(rs + j, vdivq_f64(ev, vaddq_f64(one, ev)));
       }
     }
   }
@@ -321,7 +321,7 @@ template <bool NeedGrad, bool ScalarY>
     block_math::exp_span(xs, es, cnt);
     block_math::log1p_span(es, ls, cnt);
     if constexpr (NeedGrad) {
-      for (int j = 0; j < cnt; ++j) rs[j] = 1.0 / (1.0 + es[j]);
+      for (int j = 0; j < cnt; ++j) rs[j] = es[j] / (1.0 + es[j]);
     }
   }
 #endif
