@@ -887,10 +887,26 @@ struct VecGen {
     if (!e.has_cell(d) || e.L(s) == 1) return false;
     const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
     const int64_t n = e.L(s);
-    const bool inline_pb = u == UnaryOp::Neg || u == UnaryOp::Exp ||
-                           u == UnaryOp::Log || u == UnaryOp::Log1m ||
-                           u == UnaryOp::Square || u == UnaryOp::Sqrt ||
-                           u == UnaryOp::Atan;
+    const bool inline_pb = has_inline_unary_pullback(u) && u != UnaryOp::Erfc;
+    if (u == UnaryOp::InvLogit && e.L(x) == n && e.L(y) == n) {
+      const bool ow = (op.flags & kAdjOverwrite) != 0;
+      in_mem(x);
+      in_mem(y);
+      in_mem(s);
+      const Value cb = aaddr(e.coff(d));
+      loop(n, [&](Value k) {
+        const Value a = at(cb, k);
+        const Value base = ow ? e.cf(0.0) : b().load(Type::F64, a, 0, ct(d, n));
+        const Value sk = elem(s, Value{}, k, Type::F64);
+        const Value r = e.unary_pullback_into(
+            u, sk, [&] { return base; },
+            [&] { return elem(x, Value{}, k, Type::F64); },
+            [&] { return elem(y, Value{}, k, Type::F64); });
+        b().store(r, a, 0, ct(d, n));
+      });
+      wrote_adj();
+      return true;
+    }
     if (inline_pb && e.L(x) == n && e.L(y) == n) {
       // Inline the ops supported by emit_unary_pullback_into without a scalar
       // exp callback; an overwritten cell starts from 0.0.
@@ -1054,8 +1070,8 @@ struct VecGen {
           if (act_a) into(ca, sa, ta, b().div(b().mul(m, bx), a));
           if (act_b)
             into(cb, sb, tb,
-                 b().mul(m, e.call_pure((const void*)log_fn, mj::sig_of(log_fn),
-                                        {a})));
+                 b().mul(m, e.call_nomem((const void*)log_fn,
+                                         mj::sig_of(log_fn), {a})));
           b().br(next);
           b().set_block(cold);
           const auto cell = [&](Value base, int st) {
@@ -1825,22 +1841,23 @@ struct VecGen {
     const Value yb = vaddr(e.voff(y));
     loop(n, [&](Value k) {
       const Value r =
-          e.call_pure((const void*)f, mj::sig_of(f),
-                      {elem(a, ra, k, Type::F64), elem(c, rc, k, Type::F64)});
+          e.call_nomem((const void*)f, mj::sig_of(f),
+                       {elem(a, ra, k, Type::F64), elem(c, rc, k, Type::F64)});
       b().store(r, at(yb, k), 0, vt(y));
     });
     return true;
   }
 
-  // Neg, Fabs and Square over a vector, inline: the interpreter's loops do
-  // the one lane operation. The ops that pure_unary gives call it once per
-  // element, as vm_vunary_disjoint and vm_vunary_alias call libm, except
+  // Neg, Fabs, Square, Sqrt and Inv over a vector, inline: the interpreter's
+  // loops do the one lane operation. The ops that pure_unary gives call it once
+  // per element, as vm_vunary_disjoint and vm_vunary_alias call libm, except
   // where vmvec::unary_uses_block_math routes the op and shape through
   // block_math.
   bool inline_unary(const Op& op) {
     const UnaryOp u = (UnaryOp)op.sub;
-    const bool lane_op =
-        u == UnaryOp::Neg || u == UnaryOp::Fabs || u == UnaryOp::Square;
+    const bool lane_op = u == UnaryOp::Neg || u == UnaryOp::Fabs ||
+                         u == UnaryOp::Square || u == UnaryOp::Sqrt ||
+                         u == UnaryOp::Inv;
     const ValueId y = e.out(op), x = e.in(op, 0);
     const int64_t n = e.L(y);
     if (e.L(x) != n) return false;
@@ -1854,19 +1871,23 @@ struct VecGen {
     wrote(y);
     const Value xb = vaddr(e.voff(x)), yb = vaddr(e.voff(y));
     if (lane_op) {
-      // -x, fabs (the sign bit cleared) and x * x, as the interpreter.
+      // -x, fabs (sign bit cleared), x * x, sqrt(x), and 1.0 / x.
       lanes(n, [&](Value k, Type t) {
         const Value v = b().load(t, at(xb, k), 0, vt(x));
-        const Value r = u == UnaryOp::Neg    ? b().neg(v)
-                        : u == UnaryOp::Fabs ? b().abs(v)
-                                             : b().mul(v, v);
+        const Value r =
+            u == UnaryOp::Neg      ? b().neg(v)
+            : u == UnaryOp::Fabs   ? b().abs(v)
+            : u == UnaryOp::Square ? b().mul(v, v)
+            : u == UnaryOp::Sqrt
+                ? b().sqrt(v)
+                : b().div(t == Type::F64 ? e.cf(1.0) : b().splat(e.cf(1.0)), v);
         b().store(r, at(yb, k), 0, vt(y));
       });
       return true;
     }
     loop(n, [&](Value k) {
-      b().store(e.call_pure((const void*)f, mj::sig_of(f),
-                            {b().load(Type::F64, at(xb, k), 0, vt(x))}),
+      b().store(e.call_nomem((const void*)f, mj::sig_of(f),
+                             {b().load(Type::F64, at(xb, k), 0, vt(x))}),
                 at(yb, k), 0, vt(y));
     });
     return true;

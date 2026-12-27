@@ -104,7 +104,9 @@ inline bool emit_binary_partials(mj::Builder& b, mj::Type type, ConstFn&& cnst,
 inline bool has_inline_unary_pullback(UnaryOp u) {
   return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
          u == UnaryOp::Log1m || u == UnaryOp::Square || u == UnaryOp::Sqrt ||
-         u == UnaryOp::Atan || u == UnaryOp::Erfc;
+         u == UnaryOp::Atan || u == UnaryOp::Inv || u == UnaryOp::Fabs ||
+         u == UnaryOp::Log1p || u == UnaryOp::Tan || u == UnaryOp::Logit ||
+         u == UnaryOp::Erfc;
 }
 
 // Emits `acc` updated by unary_pullback_of<u>(x, y, s, acc) on F64 or F64V.
@@ -143,6 +145,36 @@ inline mj::Value emit_unary_pullback_into(mj::Builder& b, mj::Type type,
           pb_select(b, type, fin, b.div(s, b.add(cnst(1.0), xx)),
                     b.div(b.div(s, rx), rx));
       return b.add(a, t);
+    }
+    case UnaryOp::Inv: {
+      // The OP_INV row: -(isfinite(x*x) && x*x != 0 ? s/(x*x) : (s/x)/x).
+      const mj::Value a = acc(), rx = x();
+      const mj::Value xx = b.mul(rx, rx);
+      const mj::Value ok = b.band(b.cmp(mj::Cond::Gt, xx, cnst(0.0)),
+                                  b.cmp(mj::Cond::Lt, xx, cnst(kPbInf)));
+      const mj::Value term =
+          pb_select(b, type, ok, b.div(s, xx), b.div(b.div(s, rx), rx));
+      return b.add(a, b.neg(term));
+    }
+    case UnaryOp::Fabs: {
+      // fabs_rule: NaN -> qNaN, x > 0 -> acc + s, x < 0 -> acc - s, +-0 -> acc.
+      const mj::Value a = acc(), rx = x();
+      const mj::Value qnan = cnst(std::numeric_limits<double>::quiet_NaN());
+      const mj::Value neg_r = pb_select(
+          b, type, b.cmp(mj::Cond::Lt, rx, cnst(0.0)), b.sub(a, s), a);
+      const mj::Value pos_r = pb_select(
+          b, type, b.cmp(mj::Cond::Gt, rx, cnst(0.0)), b.add(a, s), neg_r);
+      return pb_select(b, type, b.cmp(mj::Cond::Ne, rx, rx), qnan, pos_r);
+    }
+    case UnaryOp::Log1p:
+      return b.add(acc(), b.div(s, b.add(cnst(1.0), x())));
+    case UnaryOp::Tan: {
+      const mj::Value ry = y();
+      return b.add(acc(), b.mul(s, b.add(cnst(1.0), b.mul(ry, ry))));
+    }
+    case UnaryOp::Logit: {
+      const mj::Value rx = x();
+      return b.add(acc(), b.div(s, b.sub(rx, b.mul(rx, rx))));
     }
     case UnaryOp::Erfc: {
       if constexpr (std::is_same_v<std::decay_t<UnaryCallFn>, std::nullptr_t>) {

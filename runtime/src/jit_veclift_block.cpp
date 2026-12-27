@@ -373,8 +373,7 @@ struct BlockGen {
   }
   // The unary_pullback_of laws that lane_instr computes inline.
   static bool inline_unary_pb(UnaryOp u) {
-    return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
-           u == UnaryOp::Square || u == UnaryOp::Log1m;
+    return has_inline_unary_pullback(u) && u != UnaryOp::Erfc;
   }
   // Whether I runs inside a fused run (as lane arithmetic). Every block
   // that this lowering runs is a full one (full = true in run_tiles), so an
@@ -3024,7 +3023,8 @@ struct BlockGen {
       const PureUnary f = pure_unary((uint16_t)u.u, u.aux);
       Value y;
       if (f) {
-        y = b().call((const void*)f, Sig{Type::F64, {Type::F64}}, {x});
+        y = b().call((const void*)f, Sig{Type::F64, {Type::F64}}, {x},
+                     /*nomem=*/true);
       } else {
         const Value dst = tile_addr(u.tile);
         const Value rc = b().call(
