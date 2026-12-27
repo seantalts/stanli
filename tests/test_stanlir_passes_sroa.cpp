@@ -1633,6 +1633,195 @@ void test_inline_short_concat_sums() {
   }
 }
 
+void test_local_short_lse_dead_drop_chain() {
+  // 1. 3-deep HMM-style nested loops carrying a dead vector[3] accumulator
+  //    through both the middle (j) and outer (t) loops into
+  //    ReduceOp::LogSumExp.
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId acc0 = b.constant_vec({0.0, 0.0, 0.0});
+        const ValueId lp0 = b.broadcast(th, Type::vec(27));
+        const auto outer = b.for_loop(
+            i32(b, 0), i32(b, 2), {acc0, lp0},
+            [&](ValueId t, const std::vector<ValueId>& oc) {
+              const auto mid = b.for_loop(
+                  i32(b, 0), i32(b, 2), {oc[0], oc[1]},
+                  [&](ValueId j, const std::vector<ValueId>& mc) {
+                    const auto inner = b.for_loop(
+                        i32(b, 0), i32(b, 2), {mc[0]},
+                        [&](ValueId i, const std::vector<ValueId>& ic) {
+                          const ValueId idx = add(b,
+                                                  add(b, mul(b, t, i32(b, 9)),
+                                                      mul(b, j, i32(b, 3))),
+                                                  i);
+                          const ValueId prev = b.extract(mc[1], {idx});
+                          const ValueId term =
+                              add(b, prev,
+                                  mul(b, th,
+                                      add(b, b.cast(CastOp::ToF64, i),
+                                          b.constant(0.5))));
+                          return std::vector<ValueId>{
+                              b.insert(ic[0], {i}, term)};
+                        });
+                    const ValueId lse = b.reduce(ReduceOp::LogSumExp, inner[0]);
+                    const ValueId out_idx = add(b, mul(b, t, i32(b, 3)), j);
+                    return std::vector<ValueId>{
+                        inner[0], b.insert(mc[1], {out_idx}, lse)};
+                  });
+              return std::vector<ValueId>{mid[0], mid[1]};
+            });
+        b.target_add(b.reduce(ReduceOp::LogSumExp, outer[1]));
+      },
+      {});
+  Prog after = before;
+  const PassOptions opt;
+  expect_true("dead drop chain rewrote lse",
+              pass_sroa_small_vectors(after.m, after.fn, opt) > 0);
+  // Both outer and middle For loops should have dropped the dead accumulator
+  // slot (leaving only 1 carried slot: lp).
+  for (OpId oi : after.m.region(after.m.functions[after.fn].body).ops) {
+    if (after.m.op(oi).kind == OpKind::For) {
+      expect_count("outer loop dead acc dropped", after.m.op(oi).n_out, 1);
+      const OpId mid_oi = [&] {
+        for (OpId boi : after.m.region(after.m.op(oi).region_id(0)).ops)
+          if (after.m.op(boi).kind == OpKind::For) return boi;
+        return OpId{};
+      }();
+      expect_true("mid loop found", mid_oi.valid());
+      expect_count("mid loop dead acc dropped", after.m.op(mid_oi).n_out, 1);
+    }
+  }
+  expect_count("only final lse reduce remains", count(after, OpKind::Reduce),
+               1);
+  check_parity("local short lse dead drop chain", before, after,
+               {{0.3}, {-1.1}, {0.0}}, /*rtol=*/1e-14);
+}
+
+void test_dead_extract_after_insert() {
+  // Dead kMayThrow scalar Extract(Insert(v, idx, val), idx) in the same region
+  // is removed; live Extract and mismatched-index Extract are kept.
+  const Prog before = build(
+      [](Builder& b) {
+        const ValueId th = b.param(Type::scalar());
+        const ValueId idx = b.data(Type::scalar(Elem::I32), 0);
+        const ValueId idx2 = b.data(Type::scalar(Elem::I32), 1);
+        const ValueId v0 = b.broadcast(th, Type::vec(4));
+        const ValueId v1 = b.insert(v0, {idx}, add(b, th, b.constant(1.0)));
+        // Dead same-index extract (marked kMayThrow): dropped.
+        const ValueId dead_same = b.extract(v1, {idx});
+        b.module().or_op_flags(
+            OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+        (void)dead_same;
+        // Dead different-index extract (marked kMayThrow): kept.
+        const ValueId dead_diff = b.extract(v1, {idx2});
+        b.module().or_op_flags(
+            OpId{static_cast<uint32_t>(b.module().num_ops() - 1)}, kMayThrow);
+        (void)dead_diff;
+        // Live same-index extract: kept (by SROA pass; DCE does not drop live).
+        const ValueId live = b.extract(v1, {idx});
+        b.target_add(mul(b, live, b.constant(2.0)));
+      },
+      {1.0, 2.0});
+  Prog after = before;
+  const PassOptions opt;
+  (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+  expect_count("dead same-index extract dropped, others kept",
+               count(after, OpKind::Extract), 2);
+  check_parity("dead extract after insert", before, after, {{0.5}, {-2.0}});
+}
+
+void test_drop_write_only_carried_slots() {
+  auto loop_n_out = [](const Prog& p) -> int {
+    const Region& r = p.m.region(p.m.functions[p.fn].body);
+    for (OpId oi : r.ops)
+      if (p.m.op(oi).kind == OpKind::For) return p.m.op(oi).n_out;
+    return -1;
+  };
+  // 1. Write-only vector[4] carried across a For loop with nested If branches
+  //    (one branch yielding an invariant constant) is completely eliminated,
+  //    leaving only the live scalar accumulator.
+  {
+    const std::vector<double> cues = {0.0, 2.0, 1.0, 3.0};
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId cue = b.data(Type::vec(4), 0);
+          const ValueId init = b.constant_vec({0.0, 0.0, 0.0, 0.0});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 4), {init, b.constant(0.0)},
+              [&](ValueId t, const std::vector<ValueId>& c) {
+                const ValueId idx = b.cast(CastOp::ToI32, b.extract(cue, {t}));
+                const ValueId cond =
+                    b.cmp(CmpOp::Gt, b.cast(CastOp::ToF64, t), b.constant(1.5));
+                const auto br = b.if_else(
+                    cond,
+                    [&] {
+                      const ValueId v1 = b.insert(c[0], {idx}, th);
+                      return std::vector<ValueId>{
+                          v1, add(b, c[1], mul(b, th, b.constant(2.0)))};
+                    },
+                    [&] {
+                      const ValueId v2 = b.insert(init, {idx}, b.constant(1.0));
+                      return std::vector<ValueId>{
+                          v2, add(b, c[1], b.constant(1.0))};
+                    });
+                return br;
+              });
+          b.target_add(out[1]);
+        },
+        cues);
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("write-only carried slot dropped", loop_n_out(after), 1);
+    expect_count("write-only inserts dropped", count(after, OpKind::Insert), 0);
+    check_parity("drop write-only carried slot", before, after,
+                 {{0.3}, {-1.2}});
+  }
+  // 2. Unproven index on dead Insert keeps a kMayThrow | kKeepUnread Extract
+  //    bounds check so out-of-range behavior is preserved.
+  {
+    const Prog before = build(
+        [](Builder& b) {
+          const ValueId th = b.param(Type::scalar());
+          const ValueId idx = b.data(Type::scalar(Elem::I32), 0);
+          const ValueId init = b.constant_vec({0.0, 0.0, 0.0, 0.0});
+          const auto out = b.for_loop(
+              i32(b, 0), i32(b, 2), {init},
+              [&](ValueId, const std::vector<ValueId>& c) {
+                const ValueId v1 = b.insert(c[0], {idx}, th);
+                b.module().or_op_flags(
+                    OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+                    kMayThrow);
+                return std::vector<ValueId>{v1};
+              });
+          (void)out;
+          b.target_add(th);
+        },
+        {9.0});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("unproven write-only slot dropped", loop_n_out(after), 0);
+    expect_count("unproven write-only inserts dropped",
+                 count(after, OpKind::Insert), 0);
+    bool saw_guard = false;
+    for (uint32_t i = 0; i < after.m.num_ops(); ++i) {
+      const Op& op = after.m.op(OpId{i});
+      if (op.kind == OpKind::Extract && (op.flags & kMayThrow) &&
+          (op.flags & kKeepUnread))
+        saw_guard = true;
+    }
+    expect_true("bounds check guard preserved", saw_guard);
+    auto cb = compile(before, /*native=*/false);
+    auto ca = compile(after, /*native=*/false);
+    const auto rb = evaluate(*cb, {0.5});
+    const auto ra = evaluate(*ca, {0.5});
+    expect_true("out-of-range throw preserved", rb.threw && ra.threw);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1659,5 +1848,9 @@ int main() {
           {"reduce_loops_fuse_unit_seed", test_reduce_loops_fuse_unit_seed},
           {"sroa_const_index_concat_free", test_sroa_const_index_concat_free},
           {"inline_short_concat_sums", test_inline_short_concat_sums},
+          {"local_short_lse_dead_drop_chain",
+           test_local_short_lse_dead_drop_chain},
+          {"dead_extract_after_insert", test_dead_extract_after_insert},
+          {"drop_write_only_carried_slots", test_drop_write_only_carried_slots},
       });
 }
