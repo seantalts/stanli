@@ -1782,322 +1782,617 @@ struct Verifier {
     return true;
   }
 
+  struct TapeEv {
+    enum Kind : uint8_t { F64, Bit, Trip, If, For, While } kind;
+    int64_t f64_len = 0;
+    bool has_flag = false;  // kIfPushBit on If; kLoopPushTrip on For/While.
+    std::vector<TapeEv> a;
+    std::vector<TapeEv> b;
+    bool pre_rev = false;  // True for unpacked While reverse loop body.
+  };
+
+  static void append_tape_ev(std::vector<TapeEv>& out, TapeEv ev) {
+    if (ev.kind == TapeEv::F64) {
+      if (ev.f64_len <= 0) return;
+      if (!out.empty() && out.back().kind == TapeEv::F64) {
+        out.back().f64_len += ev.f64_len;
+        return;
+      }
+    }
+    out.push_back(std::move(ev));
+  }
+
+  int64_t sum_tape_operands(const Op& op, bool is_out) const {
+    int64_t total = 0;
+    const int n = is_out ? op.n_out : op.n_in;
+    for (int k = 0; k < n; ++k) {
+      const ValueId v = is_out ? m.out(op, k) : m.in(op, k);
+      if (v.valid() && v.v < m.types.size()) total += m.types[v.v].size();
+    }
+    return total;
+  }
+
+  int64_t insert_save_len(const Op& op) const {
+    if (op.law & kInsertRun) return m.types[m.in(op, 2).v].size();
+    if (op.n_in == 3 && m.types[m.in(op, 1).v].rank >= 1)
+      return m.types[m.in(op, 1).v].size();
+    return 1;
+  }
+
+  void collect_tape_pushes(RegionId r, std::vector<TapeEv>& out) const {
+    for (OpId oi : m.regions[r.v].ops) {
+      const Op op = m.op(oi);
+      switch (op.kind) {
+        case OpKind::TapePushF64:
+          append_tape_ev(
+              out, {TapeEv::F64, sum_tape_operands(op, false), false, {}, {}});
+          break;
+        case OpKind::TapePushBit:
+          append_tape_ev(out, {TapeEv::Bit, 0, false, {}, {}});
+          break;
+        case OpKind::TapePushTrip:
+          append_tape_ev(out, {TapeEv::Trip, 0, false, {}, {}});
+          break;
+        case OpKind::Insert:
+          if (op.law & kInsertSaveOld)
+            append_tape_ev(out,
+                           {TapeEv::F64, insert_save_len(op), false, {}, {}});
+          break;
+        case OpKind::CallKernel:
+          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch) &&
+              op.aux < m.sites.size() && m.sites[op.aux].scratch_len > 0) {
+            append_tape_ev(
+                out, {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
+          }
+          break;
+        case OpKind::If: {
+          const bool push_bit = (op.law & kIfPushBit) != 0;
+          std::vector<TapeEv> t, e;
+          collect_tape_pushes(op.region_id(0), t);
+          collect_tape_pushes(op.region_id(1), e);
+          if (push_bit || !t.empty() || !e.empty())
+            append_tape_ev(
+                out, {TapeEv::If, 0, push_bit, std::move(t), std::move(e)});
+          break;
+        }
+        case OpKind::For: {
+          const bool push_trip = (op.law & kLoopPushTrip) != 0;
+          std::vector<TapeEv> body;
+          collect_tape_pushes(op.region_id(0), body);
+          if (push_trip || !body.empty())
+            append_tape_ev(out,
+                           {TapeEv::For, 0, push_trip, std::move(body), {}});
+          break;
+        }
+        case OpKind::While: {
+          const bool push_trip = (op.law & kLoopPushTrip) != 0;
+          std::vector<TapeEv> wb, wa;
+          collect_tape_pushes(op.region_id(0), wb);
+          collect_tape_pushes(op.region_id(1), wa);
+          if (push_trip || !wb.empty() || !wa.empty())
+            append_tape_ev(out, {TapeEv::While, 0, push_trip, std::move(wb),
+                                 std::move(wa)});
+          break;
+        }
+        case OpKind::Const:
+        case OpKind::Arg:
+        case OpKind::Unary:
+        case OpKind::Binary:
+        case OpKind::Ternary:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast:
+        case OpKind::Extract:
+        case OpKind::Gather:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Reduce:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::TapePopF64:
+        case OpKind::TapePopBit:
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadF64:
+        case OpKind::TapeReadBit:
+        case OpKind::TapeReadTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::CustomVjp:
+        case OpKind::Count_:
+          break;
+      }
+    }
+  }
+
+  void collect_tape_pops(RegionId r, std::vector<TapeEv>& out) const {
+    for (OpId oi : m.regions[r.v].ops) {
+      const Op op = m.op(oi);
+      switch (op.kind) {
+        case OpKind::TapePopF64:
+        case OpKind::TapeReadF64:
+          append_tape_ev(
+              out, {TapeEv::F64, sum_tape_operands(op, true), false, {}, {}});
+          break;
+        case OpKind::TapePopBit:
+        case OpKind::TapeReadBit:
+          append_tape_ev(out, {TapeEv::Bit, 0, false, {}, {}});
+          break;
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadTrip:
+          append_tape_ev(out, {TapeEv::Trip, 0, false, {}, {}});
+          break;
+        case OpKind::CallKernel:
+          if (is_backward_kernel_call(op.sub) && op.aux < m.sites.size() &&
+              m.sites[op.aux].scratch_len > 0) {
+            append_tape_ev(
+                out, {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
+          }
+          break;
+        case OpKind::If: {
+          std::vector<TapeEv> t, e;
+          collect_tape_pops(op.region_id(0), t);
+          collect_tape_pops(op.region_id(1), e);
+          if (!t.empty() || !e.empty())
+            append_tape_ev(out,
+                           {TapeEv::If, 0, false, std::move(t), std::move(e)});
+          break;
+        }
+        case OpKind::For: {
+          std::vector<TapeEv> body;
+          collect_tape_pops(op.region_id(0), body);
+          if (!body.empty())
+            append_tape_ev(out, {TapeEv::For, 0, false, std::move(body), {}});
+          break;
+        }
+        case OpKind::While: {
+          std::vector<TapeEv> wb, wa;
+          collect_tape_pops(op.region_id(0), wb);
+          collect_tape_pops(op.region_id(1), wa);
+          if (!wb.empty() || !wa.empty())
+            append_tape_ev(
+                out, {TapeEv::While, 0, false, std::move(wb), std::move(wa)});
+          break;
+        }
+        case OpKind::Const:
+        case OpKind::Arg:
+        case OpKind::Unary:
+        case OpKind::Binary:
+        case OpKind::Ternary:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast:
+        case OpKind::Extract:
+        case OpKind::Insert:
+        case OpKind::Gather:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Reduce:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::TapePushF64:
+        case OpKind::TapePushBit:
+        case OpKind::TapePushTrip:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::CustomVjp:
+        case OpKind::Count_:
+          break;
+      }
+    }
+  }
+
+  static std::vector<TapeEv> reverse_tape_stream(
+      const std::vector<TapeEv>& fwd) {
+    std::vector<TapeEv> rev;
+    for (auto it = fwd.rbegin(); it != fwd.rend(); ++it) {
+      if (it->kind == TapeEv::If) {
+        // gen_if pops kIfPushBit before branching into the reversed arms.
+        if (it->has_flag) append_tape_ev(rev, {TapeEv::Bit, 0, false, {}, {}});
+        std::vector<TapeEv> rt = reverse_tape_stream(it->a);
+        std::vector<TapeEv> re = reverse_tape_stream(it->b);
+        if (!rt.empty() || !re.empty())
+          append_tape_ev(rev,
+                         {TapeEv::If, 0, false, std::move(rt), std::move(re)});
+      } else if (it->kind == TapeEv::For) {
+        // gen_for pops kLoopPushTrip before running the reversed loop.
+        if (it->has_flag) append_tape_ev(rev, {TapeEv::Trip, 0, false, {}, {}});
+        std::vector<TapeEv> rb = reverse_tape_stream(it->a);
+        if (!rb.empty())
+          append_tape_ev(rev, {TapeEv::For, 0, false, std::move(rb), {}});
+      } else if (it->kind == TapeEv::While) {
+        // gen_while pops kLoopPushTrip, then runs Bwd(before_n), then
+        // For(n) { Bwd(after_i); Bwd(before_i); }.
+        if (it->has_flag) append_tape_ev(rev, {TapeEv::Trip, 0, false, {}, {}});
+        std::vector<TapeEv> rb = reverse_tape_stream(it->a);
+        std::vector<TapeEv> ra = reverse_tape_stream(it->b);
+        for (auto& e : rb) append_tape_ev(rev, e);
+        std::vector<TapeEv> loop_body;
+        for (auto& e : ra) append_tape_ev(loop_body, e);
+        for (auto& e : reverse_tape_stream(it->a)) append_tape_ev(loop_body, e);
+        if (!loop_body.empty())
+          append_tape_ev(rev,
+                         {TapeEv::For, 0, false, std::move(loop_body), {}});
+      } else {
+        append_tape_ev(rev, *it);
+      }
+    }
+    return rev;
+  }
+
+  static std::string describe_tape_stream(const std::vector<TapeEv>& s) {
+    std::string out = "[";
+    for (size_t i = 0; i < s.size(); ++i) {
+      if (i) out += ", ";
+      switch (s[i].kind) {
+        case TapeEv::F64:
+          out += "F64(" + std::to_string(s[i].f64_len) + ")";
+          break;
+        case TapeEv::Bit:
+          out += "Bit";
+          break;
+        case TapeEv::Trip:
+          out += "Trip";
+          break;
+        case TapeEv::If:
+          out += "If(" + describe_tape_stream(s[i].a) + ", " +
+                 describe_tape_stream(s[i].b) + ")";
+          break;
+        case TapeEv::For:
+          out += "For(" + describe_tape_stream(s[i].a) + ")";
+          break;
+        case TapeEv::While:
+          out += "While(" + describe_tape_stream(s[i].a) + ", " +
+                 describe_tape_stream(s[i].b) + ")";
+          break;
+      }
+    }
+    out += "]";
+    return out;
+  }
+
+  static bool tape_streams_equal(const std::vector<TapeEv>& a,
+                                 const std::vector<TapeEv>& b,
+                                 std::string* why) {
+    if (a.size() != b.size()) {
+      *why = "tape event count mismatch (expected " + std::to_string(a.size()) +
+             " " + describe_tape_stream(a) + ", got " +
+             std::to_string(b.size()) + " " + describe_tape_stream(b) + ")";
+      return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].kind != b[i].kind) {
+        *why = "tape event kind mismatch at position " + std::to_string(i);
+        return false;
+      }
+      if (a[i].kind == TapeEv::F64 && a[i].f64_len != b[i].f64_len) {
+        *why = "tape f64 length mismatch at position " + std::to_string(i) +
+               " (pushed " + std::to_string(a[i].f64_len) + ", popped " +
+               std::to_string(b[i].f64_len) + ")";
+        return false;
+      }
+      if (!tape_streams_equal(a[i].a, b[i].a, why) ||
+          !tape_streams_equal(a[i].b, b[i].b, why)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  // Filter a tape event tree down to one independent tape stack (F64, Bit,
+  // or Trip) while keeping control-flow structure intact.
+  static std::vector<TapeEv> filter_tape_channel(const std::vector<TapeEv>& src,
+                                                 TapeEv::Kind chan) {
+    std::vector<TapeEv> out;
+    for (const TapeEv& ev : src) {
+      if (ev.kind == chan) {
+        append_tape_ev(out, ev);
+      } else if (ev.kind == TapeEv::If) {
+        const bool keep_flag = (chan == TapeEv::Bit) && ev.has_flag;
+        std::vector<TapeEv> a = filter_tape_channel(ev.a, chan);
+        std::vector<TapeEv> b = filter_tape_channel(ev.b, chan);
+        if (keep_flag || !a.empty() || !b.empty())
+          append_tape_ev(
+              out, {TapeEv::If, 0, keep_flag, std::move(a), std::move(b)});
+      } else if (ev.kind == TapeEv::For || ev.kind == TapeEv::While) {
+        const bool keep_flag = (chan == TapeEv::Trip) && ev.has_flag;
+        std::vector<TapeEv> a = filter_tape_channel(ev.a, chan);
+        std::vector<TapeEv> b = filter_tape_channel(ev.b, chan);
+        if (keep_flag || !a.empty() || !b.empty()) {
+          TapeEv f{ev.kind, 0, keep_flag, std::move(a), std::move(b)};
+          f.pre_rev = ev.pre_rev;
+          append_tape_ev(out, std::move(f));
+        }
+      }
+    }
+    return out;
+  }
+
+  static const char* tape_channel_name(TapeEv::Kind c) {
+    return c == TapeEv::F64 ? "f64" : (c == TapeEv::Bit ? "bit" : "trip");
+  }
+
+  static void unpack_while_top(std::vector<TapeEv>& stack) {
+    // Mirror gen_while: Bwd(before_n) runs outside, then
+    // For(n) { Bwd(after_i); Bwd(before_i); }.
+    TapeEv top = std::move(stack.back());
+    stack.pop_back();
+    std::vector<TapeEv> rb = reverse_tape_stream(top.a);
+    std::vector<TapeEv> ra = reverse_tape_stream(top.b);
+    std::vector<TapeEv> loop_body;
+    for (auto& e : ra) append_tape_ev(loop_body, e);
+    for (auto& e : reverse_tape_stream(top.a)) append_tape_ev(loop_body, e);
+    if (!loop_body.empty())
+      append_tape_ev(stack,
+                     {TapeEv::For, 0, false, std::move(loop_body), {}, true});
+    for (auto it = rb.rbegin(); it != rb.rend(); ++it)
+      append_tape_ev(stack, std::move(*it));
+  }
+
+  static bool pop_tape_f64(std::vector<TapeEv>& stack, int64_t n,
+                           std::string* why) {
+    while (n > 0) {
+      if (!stack.empty() && stack.back().kind == TapeEv::While) {
+        unpack_while_top(stack);
+        continue;
+      }
+      if (stack.empty() || stack.back().kind != TapeEv::F64) {
+        *why = "tape f64 underflow/mismatch (need " + std::to_string(n) +
+               ", stack=" + describe_tape_stream(stack) + ")";
+        return false;
+      }
+      if (stack.back().f64_len > n) {
+        stack.back().f64_len -= n;
+        return true;
+      }
+      n -= stack.back().f64_len;
+      stack.pop_back();
+    }
+    return true;
+  }
+
+  static bool pop_tape_kind(std::vector<TapeEv>& stack, TapeEv::Kind k,
+                            const char* name, std::string* why) {
+    if (stack.empty()) {
+      *why = std::string("tape ") + name + " underflow (stack=[])";
+      return false;
+    }
+    if (stack.back().kind == k) {
+      stack.pop_back();
+      return true;
+    }
+    // kIfPushBit lives on If; kLoopPushTrip lives on For/While.
+    if (k == TapeEv::Bit && stack.back().kind == TapeEv::If &&
+        stack.back().has_flag) {
+      stack.back().has_flag = false;
+      if (stack.back().a.empty() && stack.back().b.empty()) stack.pop_back();
+      return true;
+    }
+    if (k == TapeEv::Trip &&
+        (stack.back().kind == TapeEv::For ||
+         stack.back().kind == TapeEv::While) &&
+        stack.back().has_flag) {
+      if (stack.back().kind == TapeEv::While) {
+        unpack_while_top(stack);
+      } else {
+        TapeEv top = std::move(stack.back());
+        stack.pop_back();
+        top.has_flag = false;
+        if (!top.a.empty()) append_tape_ev(stack, std::move(top));
+      }
+      return true;
+    }
+    *why = std::string("tape ") + name +
+           " mismatch (stack=" + describe_tape_stream(stack) + ")";
+    return false;
+  }
+
+  bool tape_region_net(RegionId sub_r, TapeEv::Kind chan,
+                       std::vector<TapeEv>& pushes, std::vector<TapeEv>& pops,
+                       std::string* why) const {
+    std::vector<TapeEv> inner;
+    if (simulate_fwdbwd_tape(sub_r, chan, inner, why) && inner.empty())
+      return true;
+    // Not self-balanced: fall back to push/pop streams for outer pairing.
+    why->clear();
+    std::vector<TapeEv> raw_p, raw_q;
+    collect_tape_pushes(sub_r, raw_p);
+    collect_tape_pops(sub_r, raw_q);
+    pushes = filter_tape_channel(raw_p, chan);
+    pops = filter_tape_channel(raw_q, chan);
+    return false;
+  }
+
+  // Sequential symbolic-stack check for FwdBwd functions, run independently
+  // per tape channel (F64, Bit, Trip): handles both forward-then-reverse
+  // pairing and self-balanced loops/branches (e.g. reverse loops that push
+  // and immediately pop their own kernel scratch).
+  bool simulate_fwdbwd_tape(RegionId r, TapeEv::Kind chan,
+                            std::vector<TapeEv>& stack,
+                            std::string* why) const {
+    for (OpId oi : m.regions[r.v].ops) {
+      const Op op = m.op(oi);
+      switch (op.kind) {
+        case OpKind::TapePushF64:
+          if (chan == TapeEv::F64)
+            append_tape_ev(
+                stack,
+                {TapeEv::F64, sum_tape_operands(op, false), false, {}, {}});
+          break;
+        case OpKind::TapePushBit:
+          if (chan == TapeEv::Bit)
+            append_tape_ev(stack, {TapeEv::Bit, 0, false, {}, {}});
+          break;
+        case OpKind::TapePushTrip:
+          if (chan == TapeEv::Trip)
+            append_tape_ev(stack, {TapeEv::Trip, 0, false, {}, {}});
+          break;
+        case OpKind::Insert:
+          if (chan == TapeEv::F64 && (op.law & kInsertSaveOld))
+            append_tape_ev(stack,
+                           {TapeEv::F64, insert_save_len(op), false, {}, {}});
+          break;
+        case OpKind::TapePopF64:
+        case OpKind::TapeReadF64:
+          if (chan == TapeEv::F64 &&
+              !pop_tape_f64(stack, sum_tape_operands(op, true), why))
+            return false;
+          break;
+        case OpKind::TapePopBit:
+        case OpKind::TapeReadBit:
+          if (chan == TapeEv::Bit &&
+              !pop_tape_kind(stack, TapeEv::Bit, "bit", why))
+            return false;
+          break;
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadTrip:
+          if (chan == TapeEv::Trip &&
+              !pop_tape_kind(stack, TapeEv::Trip, "trip", why))
+            return false;
+          break;
+        case OpKind::CallKernel:
+          if (chan != TapeEv::F64) break;
+          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch) &&
+              op.aux < m.sites.size() && m.sites[op.aux].scratch_len > 0) {
+            append_tape_ev(
+                stack,
+                {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
+          } else if (is_backward_kernel_call(op.sub) &&
+                     op.aux < m.sites.size() &&
+                     m.sites[op.aux].scratch_len > 0) {
+            if (!pop_tape_f64(stack, m.sites[op.aux].scratch_len, why))
+              return false;
+          }
+          break;
+        case OpKind::If: {
+          const bool push_bit =
+              (chan == TapeEv::Bit) && ((op.law & kIfPushBit) != 0);
+          std::vector<TapeEv> tp, tq, ep, eq;
+          const bool tb = tape_region_net(op.region_id(0), chan, tp, tq, why);
+          const bool eb = tape_region_net(op.region_id(1), chan, ep, eq, why);
+          if (!push_bit && tb && eb) break;
+          if (push_bit || !tp.empty() || !ep.empty())
+            append_tape_ev(
+                stack, {TapeEv::If, 0, push_bit, std::move(tp), std::move(ep)});
+          if (!tq.empty() || !eq.empty()) {
+            const std::vector<TapeEv> want{
+                {TapeEv::If, 0, false, std::move(tq), std::move(eq)}};
+            if (stack.empty() || stack.back().kind != TapeEv::If) {
+              *why = "tape If mismatch (stack=" + describe_tape_stream(stack) +
+                     ")";
+              return false;
+            }
+            const std::vector<TapeEv> exp =
+                stack.back().pre_rev ? std::vector<TapeEv>{stack.back()}
+                                     : reverse_tape_stream({stack.back()});
+            stack.pop_back();
+            if (!tape_streams_equal(exp, want, why)) return false;
+          }
+          break;
+        }
+        case OpKind::For: {
+          const bool push_trip =
+              (chan == TapeEv::Trip) && ((op.law & kLoopPushTrip) != 0);
+          std::vector<TapeEv> bp, bq;
+          const bool bal = tape_region_net(op.region_id(0), chan, bp, bq, why);
+          if (!push_trip && bal) break;
+          if (push_trip || !bp.empty())
+            append_tape_ev(stack,
+                           {TapeEv::For, 0, push_trip, std::move(bp), {}});
+          if (!bq.empty()) {
+            if (stack.empty() || (stack.back().kind != TapeEv::For &&
+                                  stack.back().kind != TapeEv::While)) {
+              *why = "tape For mismatch (stack=" + describe_tape_stream(stack) +
+                     ")";
+              return false;
+            }
+            const TapeEv top = std::move(stack.back());
+            stack.pop_back();
+            const std::vector<TapeEv> exp = top.pre_rev
+                                                ? std::vector<TapeEv>{top}
+                                                : reverse_tape_stream({top});
+            // For a reversed While, Bwd(before_n) sits outside the For.
+            const std::vector<TapeEv> want{
+                {TapeEv::For, 0, false, std::move(bq), {}}};
+            if (!tape_streams_equal(exp, want, why)) return false;
+          }
+          break;
+        }
+        case OpKind::While: {
+          const bool push_trip =
+              (chan == TapeEv::Trip) && ((op.law & kLoopPushTrip) != 0);
+          std::vector<TapeEv> wbp, wbq, wap, waq;
+          const bool bbal =
+              tape_region_net(op.region_id(0), chan, wbp, wbq, why);
+          const bool abal =
+              tape_region_net(op.region_id(1), chan, wap, waq, why);
+          if (!push_trip && bbal && abal) break;
+          if (push_trip || !wbp.empty() || !wap.empty())
+            append_tape_ev(stack, {TapeEv::While, 0, push_trip, std::move(wbp),
+                                   std::move(wap)});
+          if (!wbq.empty() || !waq.empty()) {
+            *why = "unexpected tape pops inside While";
+            return false;
+          }
+          break;
+        }
+        case OpKind::Const:
+        case OpKind::Arg:
+        case OpKind::Unary:
+        case OpKind::Binary:
+        case OpKind::Ternary:
+        case OpKind::Cmp:
+        case OpKind::Select:
+        case OpKind::Cast:
+        case OpKind::Extract:
+        case OpKind::Gather:
+        case OpKind::ScatterAdd:
+        case OpKind::Broadcast:
+        case OpKind::Reshape:
+        case OpKind::Concat:
+        case OpKind::Reduce:
+        case OpKind::Yield:
+        case OpKind::TargetAdd:
+        case OpKind::Reject:
+        case OpKind::FatalError:
+        case OpKind::Print:
+        case OpKind::Rng:
+        case OpKind::AdjAccum:
+        case OpKind::AdjZero:
+        case OpKind::AdjRead:
+        case OpKind::Copy:
+        case OpKind::CheckIndex:
+        case OpKind::DotRun:
+        case OpKind::CustomVjp:
+        case OpKind::Count_:
+          break;
+      }
+    }
+    return true;
+  }
+
   // Validates tape push/pop pairing across Fwd/Bwd pairs and within FwdBwd
   // functions (F05).
   bool verify_tape_pairing() {
-    struct TapeEv {
-      enum Kind : uint8_t { F64, Bit, Trip, If, For, While } kind;
-      int64_t f64_len = 0;
-      bool has_flag = false;  // kIfPushBit on If; kLoopPushTrip on For/While.
-      std::vector<TapeEv> a;
-      std::vector<TapeEv> b;
-      bool pre_rev = false;  // True for unpacked While reverse loop body.
-    };
-    auto append_ev = [](std::vector<TapeEv>& out, TapeEv ev) {
-      if (ev.kind == TapeEv::F64) {
-        if (ev.f64_len <= 0) return;
-        if (!out.empty() && out.back().kind == TapeEv::F64) {
-          out.back().f64_len += ev.f64_len;
-          return;
-        }
-      }
-      out.push_back(std::move(ev));
-    };
-    auto sum_operands = [&](const Op& op, bool is_out) -> int64_t {
-      int64_t total = 0;
-      const int n = is_out ? op.n_out : op.n_in;
-      for (int k = 0; k < n; ++k) {
-        const ValueId v = is_out ? m.out(op, k) : m.in(op, k);
-        if (v.valid() && v.v < m.types.size()) total += m.types[v.v].size();
-      }
-      return total;
-    };
-    auto insert_save_len = [&](const Op& op) -> int64_t {
-      if (op.law & kInsertRun) return m.types[m.in(op, 2).v].size();
-      if (op.n_in == 3 && m.types[m.in(op, 1).v].rank >= 1)
-        return m.types[m.in(op, 1).v].size();
-      return 1;
-    };
-    auto collect_pushes = [&](auto&& self, RegionId r,
-                              std::vector<TapeEv>& out) -> void {
-      for (OpId oi : m.regions[r.v].ops) {
-        const Op op = m.op(oi);
-        switch (op.kind) {
-          case OpKind::TapePushF64:
-            append_ev(out,
-                      {TapeEv::F64, sum_operands(op, false), false, {}, {}});
-            break;
-          case OpKind::TapePushBit:
-            append_ev(out, {TapeEv::Bit, 0, false, {}, {}});
-            break;
-          case OpKind::TapePushTrip:
-            append_ev(out, {TapeEv::Trip, 0, false, {}, {}});
-            break;
-          case OpKind::Insert:
-            if (op.law & kInsertSaveOld)
-              append_ev(out, {TapeEv::F64, insert_save_len(op), false, {}, {}});
-            break;
-          case OpKind::CallKernel:
-            if (op.sub ==
-                    static_cast<uint16_t>(KernelCall::ForwardSaveScratch) &&
-                op.aux < m.sites.size() && m.sites[op.aux].scratch_len > 0) {
-              append_ev(
-                  out,
-                  {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
-            }
-            break;
-          case OpKind::If: {
-            const bool push_bit = (op.law & kIfPushBit) != 0;
-            std::vector<TapeEv> t, e;
-            self(self, op.region_id(0), t);
-            self(self, op.region_id(1), e);
-            if (push_bit || !t.empty() || !e.empty())
-              append_ev(out,
-                        {TapeEv::If, 0, push_bit, std::move(t), std::move(e)});
-            break;
-          }
-          case OpKind::For: {
-            const bool push_trip = (op.law & kLoopPushTrip) != 0;
-            std::vector<TapeEv> body;
-            self(self, op.region_id(0), body);
-            if (push_trip || !body.empty())
-              append_ev(out, {TapeEv::For, 0, push_trip, std::move(body), {}});
-            break;
-          }
-          case OpKind::While: {
-            const bool push_trip = (op.law & kLoopPushTrip) != 0;
-            std::vector<TapeEv> wb, wa;
-            self(self, op.region_id(0), wb);
-            self(self, op.region_id(1), wa);
-            if (push_trip || !wb.empty() || !wa.empty())
-              append_ev(out, {TapeEv::While, 0, push_trip, std::move(wb),
-                              std::move(wa)});
-            break;
-          }
-          case OpKind::Const:
-          case OpKind::Arg:
-          case OpKind::Unary:
-          case OpKind::Binary:
-          case OpKind::Ternary:
-          case OpKind::Cmp:
-          case OpKind::Select:
-          case OpKind::Cast:
-          case OpKind::Extract:
-          case OpKind::Gather:
-          case OpKind::ScatterAdd:
-          case OpKind::Broadcast:
-          case OpKind::Reshape:
-          case OpKind::Concat:
-          case OpKind::Reduce:
-          case OpKind::Yield:
-          case OpKind::TargetAdd:
-          case OpKind::Reject:
-          case OpKind::FatalError:
-          case OpKind::Print:
-          case OpKind::Rng:
-          case OpKind::TapePopF64:
-          case OpKind::TapePopBit:
-          case OpKind::TapePopTrip:
-          case OpKind::TapeReadF64:
-          case OpKind::TapeReadBit:
-          case OpKind::TapeReadTrip:
-          case OpKind::AdjAccum:
-          case OpKind::AdjZero:
-          case OpKind::AdjRead:
-          case OpKind::Copy:
-          case OpKind::CheckIndex:
-          case OpKind::DotRun:
-          case OpKind::CustomVjp:
-          case OpKind::Count_:
-            break;
-        }
-      }
-    };
-    auto collect_pops = [&](auto&& self, RegionId r,
-                            std::vector<TapeEv>& out) -> void {
-      for (OpId oi : m.regions[r.v].ops) {
-        const Op op = m.op(oi);
-        switch (op.kind) {
-          case OpKind::TapePopF64:
-          case OpKind::TapeReadF64:
-            append_ev(out,
-                      {TapeEv::F64, sum_operands(op, true), false, {}, {}});
-            break;
-          case OpKind::TapePopBit:
-          case OpKind::TapeReadBit:
-            append_ev(out, {TapeEv::Bit, 0, false, {}, {}});
-            break;
-          case OpKind::TapePopTrip:
-          case OpKind::TapeReadTrip:
-            append_ev(out, {TapeEv::Trip, 0, false, {}, {}});
-            break;
-          case OpKind::CallKernel:
-            if (is_backward_kernel_call(op.sub) && op.aux < m.sites.size() &&
-                m.sites[op.aux].scratch_len > 0) {
-              append_ev(
-                  out,
-                  {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
-            }
-            break;
-          case OpKind::If: {
-            std::vector<TapeEv> t, e;
-            self(self, op.region_id(0), t);
-            self(self, op.region_id(1), e);
-            if (!t.empty() || !e.empty())
-              append_ev(out,
-                        {TapeEv::If, 0, false, std::move(t), std::move(e)});
-            break;
-          }
-          case OpKind::For: {
-            std::vector<TapeEv> body;
-            self(self, op.region_id(0), body);
-            if (!body.empty())
-              append_ev(out, {TapeEv::For, 0, false, std::move(body), {}});
-            break;
-          }
-          case OpKind::While: {
-            std::vector<TapeEv> wb, wa;
-            self(self, op.region_id(0), wb);
-            self(self, op.region_id(1), wa);
-            if (!wb.empty() || !wa.empty())
-              append_ev(
-                  out, {TapeEv::While, 0, false, std::move(wb), std::move(wa)});
-            break;
-          }
-          case OpKind::Const:
-          case OpKind::Arg:
-          case OpKind::Unary:
-          case OpKind::Binary:
-          case OpKind::Ternary:
-          case OpKind::Cmp:
-          case OpKind::Select:
-          case OpKind::Cast:
-          case OpKind::Extract:
-          case OpKind::Insert:
-          case OpKind::Gather:
-          case OpKind::ScatterAdd:
-          case OpKind::Broadcast:
-          case OpKind::Reshape:
-          case OpKind::Concat:
-          case OpKind::Reduce:
-          case OpKind::Yield:
-          case OpKind::TargetAdd:
-          case OpKind::Reject:
-          case OpKind::FatalError:
-          case OpKind::Print:
-          case OpKind::Rng:
-          case OpKind::TapePushF64:
-          case OpKind::TapePushBit:
-          case OpKind::TapePushTrip:
-          case OpKind::AdjAccum:
-          case OpKind::AdjZero:
-          case OpKind::AdjRead:
-          case OpKind::Copy:
-          case OpKind::CheckIndex:
-          case OpKind::DotRun:
-          case OpKind::CustomVjp:
-          case OpKind::Count_:
-            break;
-        }
-      }
-    };
-    auto reverse_stream =
-        [&](auto&& self,
-            const std::vector<TapeEv>& fwd) -> std::vector<TapeEv> {
-      std::vector<TapeEv> rev;
-      for (auto it = fwd.rbegin(); it != fwd.rend(); ++it) {
-        if (it->kind == TapeEv::If) {
-          // gen_if pops kIfPushBit before branching into the reversed arms.
-          if (it->has_flag) append_ev(rev, {TapeEv::Bit, 0, false, {}, {}});
-          std::vector<TapeEv> rt = self(self, it->a);
-          std::vector<TapeEv> re = self(self, it->b);
-          if (!rt.empty() || !re.empty())
-            append_ev(rev,
-                      {TapeEv::If, 0, false, std::move(rt), std::move(re)});
-        } else if (it->kind == TapeEv::For) {
-          // gen_for pops kLoopPushTrip before running the reversed loop.
-          if (it->has_flag) append_ev(rev, {TapeEv::Trip, 0, false, {}, {}});
-          std::vector<TapeEv> rb = self(self, it->a);
-          if (!rb.empty())
-            append_ev(rev, {TapeEv::For, 0, false, std::move(rb), {}});
-        } else if (it->kind == TapeEv::While) {
-          // gen_while pops kLoopPushTrip, then runs Bwd(before_n), then
-          // For(n) { Bwd(after_i); Bwd(before_i); }.
-          if (it->has_flag) append_ev(rev, {TapeEv::Trip, 0, false, {}, {}});
-          std::vector<TapeEv> rb = self(self, it->a);
-          std::vector<TapeEv> ra = self(self, it->b);
-          for (auto& e : rb) append_ev(rev, e);
-          std::vector<TapeEv> loop_body;
-          for (auto& e : ra) append_ev(loop_body, e);
-          for (auto& e : self(self, it->a)) append_ev(loop_body, e);
-          if (!loop_body.empty())
-            append_ev(rev, {TapeEv::For, 0, false, std::move(loop_body), {}});
-        } else {
-          append_ev(rev, *it);
-        }
-      }
-      return rev;
-    };
-    auto describe_stream = [&](auto&& self,
-                               const std::vector<TapeEv>& s) -> std::string {
-      std::string out = "[";
-      for (size_t i = 0; i < s.size(); ++i) {
-        if (i) out += ", ";
-        switch (s[i].kind) {
-          case TapeEv::F64:
-            out += "F64(" + std::to_string(s[i].f64_len) + ")";
-            break;
-          case TapeEv::Bit:
-            out += "Bit";
-            break;
-          case TapeEv::Trip:
-            out += "Trip";
-            break;
-          case TapeEv::If:
-            out += "If(" + self(self, s[i].a) + ", " + self(self, s[i].b) + ")";
-            break;
-          case TapeEv::For:
-            out += "For(" + self(self, s[i].a) + ")";
-            break;
-          case TapeEv::While:
-            out +=
-                "While(" + self(self, s[i].a) + ", " + self(self, s[i].b) + ")";
-            break;
-        }
-      }
-      out += "]";
-      return out;
-    };
-    auto streams_equal = [&](auto&& self, const std::vector<TapeEv>& a,
-                             const std::vector<TapeEv>& b,
-                             std::string* why) -> bool {
-      if (a.size() != b.size()) {
-        *why = "tape event count mismatch (expected " +
-               std::to_string(a.size()) + " " +
-               describe_stream(describe_stream, a) + ", got " +
-               std::to_string(b.size()) + " " +
-               describe_stream(describe_stream, b) + ")";
-        return false;
-      }
-      for (size_t i = 0; i < a.size(); ++i) {
-        if (a[i].kind != b[i].kind) {
-          *why = "tape event kind mismatch at position " + std::to_string(i);
-          return false;
-        }
-        if (a[i].kind == TapeEv::F64 && a[i].f64_len != b[i].f64_len) {
-          *why = "tape f64 length mismatch at position " + std::to_string(i) +
-                 " (pushed " + std::to_string(a[i].f64_len) + ", popped " +
-                 std::to_string(b[i].f64_len) + ")";
-          return false;
-        }
-        if (!self(self, a[i].a, b[i].a, why) ||
-            !self(self, a[i].b, b[i].b, why)) {
-          return false;
-        }
-      }
-      return true;
-    };
-
     std::vector<uint32_t> fwds, bwds, fwdbwds;
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());
          ++fi) {
@@ -2110,315 +2405,41 @@ struct Verifier {
         fwdbwds.push_back(fi);
     }
 
-    // Filter a tape event tree down to one independent tape stack (F64, Bit,
-    // or Trip) while keeping control-flow structure intact.
-    auto filter_channel = [&](auto&& self, const std::vector<TapeEv>& src,
-                              TapeEv::Kind chan) -> std::vector<TapeEv> {
-      std::vector<TapeEv> out;
-      for (const TapeEv& ev : src) {
-        if (ev.kind == chan) {
-          append_ev(out, ev);
-        } else if (ev.kind == TapeEv::If) {
-          const bool keep_flag = (chan == TapeEv::Bit) && ev.has_flag;
-          std::vector<TapeEv> a = self(self, ev.a, chan);
-          std::vector<TapeEv> b = self(self, ev.b, chan);
-          if (keep_flag || !a.empty() || !b.empty())
-            append_ev(out,
-                      {TapeEv::If, 0, keep_flag, std::move(a), std::move(b)});
-        } else if (ev.kind == TapeEv::For || ev.kind == TapeEv::While) {
-          const bool keep_flag = (chan == TapeEv::Trip) && ev.has_flag;
-          std::vector<TapeEv> a = self(self, ev.a, chan);
-          std::vector<TapeEv> b = self(self, ev.b, chan);
-          if (keep_flag || !a.empty() || !b.empty()) {
-            TapeEv f{ev.kind, 0, keep_flag, std::move(a), std::move(b)};
-            f.pre_rev = ev.pre_rev;
-            append_ev(out, std::move(f));
-          }
-        }
-      }
-      return out;
-    };
     const TapeEv::Kind kChannels[3] = {TapeEv::F64, TapeEv::Bit, TapeEv::Trip};
-    auto channel_name = [](TapeEv::Kind c) -> const char* {
-      return c == TapeEv::F64 ? "f64" : (c == TapeEv::Bit ? "bit" : "trip");
-    };
-
     if (fwds.size() == 1 && bwds.size() == 1) {
       const Function& fwd = m.functions[fwds[0]];
       const Function& bwd = m.functions[bwds[0]];
       std::vector<TapeEv> all_pushes, all_pops;
-      collect_pushes(collect_pushes, fwd.body, all_pushes);
-      collect_pops(collect_pops, bwd.body, all_pops);
+      collect_tape_pushes(fwd.body, all_pushes);
+      collect_tape_pops(bwd.body, all_pops);
       for (TapeEv::Kind chan : kChannels) {
         const std::vector<TapeEv> pushes =
-            filter_channel(filter_channel, all_pushes, chan);
-        const std::vector<TapeEv> pops =
-            filter_channel(filter_channel, all_pops, chan);
-        const std::vector<TapeEv> expected =
-            reverse_stream(reverse_stream, pushes);
+            filter_tape_channel(all_pushes, chan);
+        const std::vector<TapeEv> pops = filter_tape_channel(all_pops, chan);
+        const std::vector<TapeEv> expected = reverse_tape_stream(pushes);
         std::string why;
-        if (!streams_equal(streams_equal, expected, pops, &why)) {
-          return fail(std::string("Fwd/Bwd ") + channel_name(chan) + " " + why,
-                      FuncId{bwds[0]}, bwd.body);
+        if (!tape_streams_equal(expected, pops, &why)) {
+          return fail(
+              std::string("Fwd/Bwd ") + tape_channel_name(chan) + " " + why,
+              FuncId{bwds[0]}, bwd.body);
         }
       }
     }
-
-    // Sequential symbolic-stack check for FwdBwd functions, run independently
-    // per tape channel (F64, Bit, Trip): handles both forward-then-reverse
-    // pairing and self-balanced loops/branches (e.g. reverse loops that push
-    // and immediately pop their own kernel scratch).
-    auto simulate_fwdbwd = [&](auto&& self, RegionId r, TapeEv::Kind chan,
-                               std::vector<TapeEv>& stack,
-                               std::string* why) -> bool {
-      auto push_ev = [&](TapeEv ev) { append_ev(stack, std::move(ev)); };
-      auto unpack_while_top = [&]() {
-        // Mirror gen_while: Bwd(before_n) runs outside, then
-        // For(n) { Bwd(after_i); Bwd(before_i); }.
-        TapeEv top = std::move(stack.back());
-        stack.pop_back();
-        std::vector<TapeEv> rb = reverse_stream(reverse_stream, top.a);
-        std::vector<TapeEv> ra = reverse_stream(reverse_stream, top.b);
-        std::vector<TapeEv> loop_body;
-        for (auto& e : ra) append_ev(loop_body, e);
-        for (auto& e : reverse_stream(reverse_stream, top.a))
-          append_ev(loop_body, e);
-        if (!loop_body.empty())
-          push_ev({TapeEv::For, 0, false, std::move(loop_body), {}, true});
-        for (auto it = rb.rbegin(); it != rb.rend(); ++it)
-          push_ev(std::move(*it));
-      };
-      auto pop_f64 = [&](int64_t n) -> bool {
-        while (n > 0) {
-          if (!stack.empty() && stack.back().kind == TapeEv::While) {
-            unpack_while_top();
-            continue;
-          }
-          if (stack.empty() || stack.back().kind != TapeEv::F64) {
-            *why = "tape f64 underflow/mismatch (need " + std::to_string(n) +
-                   ", stack=" + describe_stream(describe_stream, stack) + ")";
-            return false;
-          }
-          if (stack.back().f64_len > n) {
-            stack.back().f64_len -= n;
-            return true;
-          }
-          n -= stack.back().f64_len;
-          stack.pop_back();
-        }
-        return true;
-      };
-      auto pop_kind = [&](TapeEv::Kind k, const char* name) -> bool {
-        if (stack.empty()) {
-          *why = std::string("tape ") + name + " underflow (stack=[])";
-          return false;
-        }
-        if (stack.back().kind == k) {
-          stack.pop_back();
-          return true;
-        }
-        // kIfPushBit lives on If; kLoopPushTrip lives on For/While.
-        if (k == TapeEv::Bit && stack.back().kind == TapeEv::If &&
-            stack.back().has_flag) {
-          stack.back().has_flag = false;
-          if (stack.back().a.empty() && stack.back().b.empty())
-            stack.pop_back();
-          return true;
-        }
-        if (k == TapeEv::Trip &&
-            (stack.back().kind == TapeEv::For ||
-             stack.back().kind == TapeEv::While) &&
-            stack.back().has_flag) {
-          if (stack.back().kind == TapeEv::While) {
-            unpack_while_top();
-          } else {
-            TapeEv top = std::move(stack.back());
-            stack.pop_back();
-            top.has_flag = false;
-            if (!top.a.empty()) push_ev(std::move(top));
-          }
-          return true;
-        }
-        *why = std::string("tape ") + name +
-               " mismatch (stack=" + describe_stream(describe_stream, stack) +
-               ")";
-        return false;
-      };
-      auto region_net = [&](RegionId sub_r, std::vector<TapeEv>& pushes,
-                            std::vector<TapeEv>& pops) -> bool {
-        std::vector<TapeEv> inner;
-        if (self(self, sub_r, chan, inner, why) && inner.empty()) return true;
-        // Not self-balanced: fall back to push/pop streams for outer pairing.
-        why->clear();
-        std::vector<TapeEv> raw_p, raw_q;
-        collect_pushes(collect_pushes, sub_r, raw_p);
-        collect_pops(collect_pops, sub_r, raw_q);
-        pushes = filter_channel(filter_channel, raw_p, chan);
-        pops = filter_channel(filter_channel, raw_q, chan);
-        return false;
-      };
-      for (OpId oi : m.regions[r.v].ops) {
-        const Op op = m.op(oi);
-        switch (op.kind) {
-          case OpKind::TapePushF64:
-            if (chan == TapeEv::F64)
-              push_ev({TapeEv::F64, sum_operands(op, false), false, {}, {}});
-            break;
-          case OpKind::TapePushBit:
-            if (chan == TapeEv::Bit) push_ev({TapeEv::Bit, 0, false, {}, {}});
-            break;
-          case OpKind::TapePushTrip:
-            if (chan == TapeEv::Trip) push_ev({TapeEv::Trip, 0, false, {}, {}});
-            break;
-          case OpKind::Insert:
-            if (chan == TapeEv::F64 && (op.law & kInsertSaveOld))
-              push_ev({TapeEv::F64, insert_save_len(op), false, {}, {}});
-            break;
-          case OpKind::TapePopF64:
-          case OpKind::TapeReadF64:
-            if (chan == TapeEv::F64 && !pop_f64(sum_operands(op, true)))
-              return false;
-            break;
-          case OpKind::TapePopBit:
-          case OpKind::TapeReadBit:
-            if (chan == TapeEv::Bit && !pop_kind(TapeEv::Bit, "bit"))
-              return false;
-            break;
-          case OpKind::TapePopTrip:
-          case OpKind::TapeReadTrip:
-            if (chan == TapeEv::Trip && !pop_kind(TapeEv::Trip, "trip"))
-              return false;
-            break;
-          case OpKind::CallKernel:
-            if (chan != TapeEv::F64) break;
-            if (op.sub ==
-                    static_cast<uint16_t>(KernelCall::ForwardSaveScratch) &&
-                op.aux < m.sites.size() && m.sites[op.aux].scratch_len > 0) {
-              push_ev(
-                  {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
-            } else if (is_backward_kernel_call(op.sub) &&
-                       op.aux < m.sites.size() &&
-                       m.sites[op.aux].scratch_len > 0) {
-              if (!pop_f64(m.sites[op.aux].scratch_len)) return false;
-            }
-            break;
-          case OpKind::If: {
-            const bool push_bit =
-                (chan == TapeEv::Bit) && ((op.law & kIfPushBit) != 0);
-            std::vector<TapeEv> tp, tq, ep, eq;
-            const bool tb = region_net(op.region_id(0), tp, tq);
-            const bool eb = region_net(op.region_id(1), ep, eq);
-            if (!push_bit && tb && eb) break;
-            if (push_bit || !tp.empty() || !ep.empty())
-              push_ev({TapeEv::If, 0, push_bit, std::move(tp), std::move(ep)});
-            if (!tq.empty() || !eq.empty()) {
-              const std::vector<TapeEv> want{
-                  {TapeEv::If, 0, false, std::move(tq), std::move(eq)}};
-              if (stack.empty() || stack.back().kind != TapeEv::If) {
-                *why = "tape If mismatch (stack=" +
-                       describe_stream(describe_stream, stack) + ")";
-                return false;
-              }
-              const std::vector<TapeEv> exp =
-                  stack.back().pre_rev
-                      ? std::vector<TapeEv>{stack.back()}
-                      : reverse_stream(reverse_stream, {stack.back()});
-              stack.pop_back();
-              if (!streams_equal(streams_equal, exp, want, why)) return false;
-            }
-            break;
-          }
-          case OpKind::For: {
-            const bool push_trip =
-                (chan == TapeEv::Trip) && ((op.law & kLoopPushTrip) != 0);
-            std::vector<TapeEv> bp, bq;
-            const bool bal = region_net(op.region_id(0), bp, bq);
-            if (!push_trip && bal) break;
-            if (push_trip || !bp.empty())
-              push_ev({TapeEv::For, 0, push_trip, std::move(bp), {}});
-            if (!bq.empty()) {
-              if (stack.empty() || (stack.back().kind != TapeEv::For &&
-                                    stack.back().kind != TapeEv::While)) {
-                *why = "tape For mismatch (stack=" +
-                       describe_stream(describe_stream, stack) + ")";
-                return false;
-              }
-              const TapeEv top = std::move(stack.back());
-              stack.pop_back();
-              const std::vector<TapeEv> exp =
-                  top.pre_rev ? std::vector<TapeEv>{top}
-                              : reverse_stream(reverse_stream, {top});
-              // For a reversed While, Bwd(before_n) sits outside the For.
-              const std::vector<TapeEv> want{
-                  {TapeEv::For, 0, false, std::move(bq), {}}};
-              if (!streams_equal(streams_equal, exp, want, why)) return false;
-            }
-            break;
-          }
-          case OpKind::While: {
-            const bool push_trip =
-                (chan == TapeEv::Trip) && ((op.law & kLoopPushTrip) != 0);
-            std::vector<TapeEv> wbp, wbq, wap, waq;
-            const bool bbal = region_net(op.region_id(0), wbp, wbq);
-            const bool abal = region_net(op.region_id(1), wap, waq);
-            if (!push_trip && bbal && abal) break;
-            if (push_trip || !wbp.empty() || !wap.empty())
-              push_ev({TapeEv::While, 0, push_trip, std::move(wbp),
-                       std::move(wap)});
-            if (!wbq.empty() || !waq.empty()) {
-              *why = "unexpected tape pops inside While";
-              return false;
-            }
-            break;
-          }
-          case OpKind::Const:
-          case OpKind::Arg:
-          case OpKind::Unary:
-          case OpKind::Binary:
-          case OpKind::Ternary:
-          case OpKind::Cmp:
-          case OpKind::Select:
-          case OpKind::Cast:
-          case OpKind::Extract:
-          case OpKind::Gather:
-          case OpKind::ScatterAdd:
-          case OpKind::Broadcast:
-          case OpKind::Reshape:
-          case OpKind::Concat:
-          case OpKind::Reduce:
-          case OpKind::Yield:
-          case OpKind::TargetAdd:
-          case OpKind::Reject:
-          case OpKind::FatalError:
-          case OpKind::Print:
-          case OpKind::Rng:
-          case OpKind::AdjAccum:
-          case OpKind::AdjZero:
-          case OpKind::AdjRead:
-          case OpKind::Copy:
-          case OpKind::CheckIndex:
-          case OpKind::DotRun:
-          case OpKind::CustomVjp:
-          case OpKind::Count_:
-            break;
-        }
-      }
-      return true;
-    };
 
     for (uint32_t fi : fwdbwds) {
       const Function& fb = m.functions[fi];
       for (TapeEv::Kind chan : kChannels) {
         std::vector<TapeEv> stack;
         std::string why;
-        if (!simulate_fwdbwd(simulate_fwdbwd, fb.body, chan, stack, &why)) {
-          return fail(std::string("FwdBwd ") + channel_name(chan) + " " + why,
-                      FuncId{fi}, fb.body);
+        if (!simulate_fwdbwd_tape(fb.body, chan, stack, &why)) {
+          return fail(
+              std::string("FwdBwd ") + tape_channel_name(chan) + " " + why,
+              FuncId{fi}, fb.body);
         }
         if (!stack.empty()) {
-          return fail(std::string("FwdBwd ") + channel_name(chan) +
+          return fail(std::string("FwdBwd ") + tape_channel_name(chan) +
                           " unpaired tape pushes remaining: " +
-                          describe_stream(describe_stream, stack),
+                          describe_tape_stream(stack),
                       FuncId{fi}, fb.body);
         }
       }
