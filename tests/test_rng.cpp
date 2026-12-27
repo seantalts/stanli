@@ -1469,6 +1469,108 @@ static void test_standalone_rng_functions() {
   require(same({out}, {cwant}) && same_stream(cgot_rng, cref_rng),
           "standalone user _rng helper parity");
 }
+static void test_broadcast_rng_edge_cases() {
+  using namespace stanli;
+  const auto run_check = [](const char* label, ScalarRng fam,
+                            const std::vector<RngArgument>& args,
+                            size_t out_len, auto&& upstream) {
+    std::vector<double> got(out_len), want(out_len);
+    WaRng gr(777), dr(777);
+    const auto ge = failure([&] {
+      container_rng_draw(fam, args.data(), args.size(),
+                         out_len ? got.data() : nullptr, out_len, gr);
+    });
+    const auto de = failure([&] { upstream(want, dr.gen()); });
+    require(ge == de, std::string(label) + ": rejection differs\ngot: " +
+                          ge.str() + "\nwant: " + de.str());
+    if (de.kind.empty()) {
+      require(same(got, want), std::string(label) + ": draw bytes differ");
+    }
+    require(gr.gen() == dr.gen(), std::string(label) + ": stream differs");
+  };
+
+  // BetaBinomial: scalar alpha,beta must share a single beta draw.
+  {
+    const double n_arr[3] = {5.0, 10.0, 15.0};
+    const double a = 2.0, b = 3.0;
+    run_check("beta_binomial scalar shapes", ScalarRng::BetaBinomial,
+              {{n_arr, 3, false}, {&a, 1, true}, {&b, 1, true}}, 3,
+              [&](std::vector<double>& w, auto& g) {
+                const auto d = stan::math::beta_binomial_rng(
+                    std::vector<int>{5, 10, 15}, a, b, g);
+                for (size_t i = 0; i < 3; ++i) w[i] = static_cast<double>(d[i]);
+              });
+  }
+  // BetaNegBinomial: scalar alpha,beta shared draw + empty r stream/validation.
+  {
+    const double r_arr[2] = {2.0, 4.0};
+    const double a = 2.5, b = 1.5, bad = -1.0;
+    run_check("beta_neg_binomial scalar shapes", ScalarRng::BetaNegBinomial,
+              {{r_arr, 2, false}, {&a, 1, true}, {&b, 1, true}}, 2,
+              [&](std::vector<double>& w, auto& g) {
+                Eigen::VectorXd rv(2);
+                rv << 2.0, 4.0;
+                const auto d = stan::math::beta_neg_binomial_rng(rv, a, b, g);
+                for (size_t i = 0; i < 2; ++i) w[i] = static_cast<double>(d[i]);
+              });
+    run_check("beta_neg_binomial empty r valid scalars",
+              ScalarRng::BetaNegBinomial,
+              {{nullptr, 0, false}, {&a, 1, true}, {&b, 1, true}}, 0,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::VectorXd rv(0);
+                (void)stan::math::beta_neg_binomial_rng(rv, a, b, g);
+              });
+    run_check("beta_neg_binomial empty r invalid scalar",
+              ScalarRng::BetaNegBinomial,
+              {{nullptr, 0, false}, {&bad, 1, true}, {&b, 1, true}}, 0,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::VectorXd rv(0);
+                (void)stan::math::beta_neg_binomial_rng(rv, bad, b, g);
+              });
+  }
+  // ExpModNormal: empty mu still validates scalar sigma/lambda.
+  {
+    const double bad = -1.0, ok = 1.0;
+    run_check("exp_mod_normal empty mu invalid scalar", ScalarRng::ExpModNormal,
+              {{nullptr, 0, false}, {&bad, 1, true}, {&ok, 1, true}}, 0,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::VectorXd mu(0);
+                (void)stan::math::exp_mod_normal_rng(mu, bad, ok, g);
+              });
+  }
+  // Mixed vector + scalar domain_error message parity.
+  {
+    const double v2[2] = {1.0, 2.0};
+    const double vbad[2] = {std::numeric_limits<double>::quiet_NaN(), 0.0};
+    const double bad = -1.0, hi = 0.5;
+    run_check("normal vector + invalid scalar", ScalarRng::Normal,
+              {{v2, 2, false}, {&bad, 1, true}}, 2,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::Map<const Eigen::VectorXd> m(v2, 2);
+                (void)stan::math::normal_rng(m, bad, g);
+              });
+    run_check("normal invalid vector[0] + invalid scalar", ScalarRng::Normal,
+              {{vbad, 2, false}, {&bad, 1, true}}, 2,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::Map<const Eigen::VectorXd> m(vbad, 2);
+                (void)stan::math::normal_rng(m, bad, g);
+              });
+    run_check("uniform vector + invalid scalar upper", ScalarRng::Uniform,
+              {{v2, 2, false}, {&hi, 1, true}}, 2,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::Map<const Eigen::VectorXd> m(v2, 2);
+                (void)stan::math::uniform_rng(m, hi, g);
+              });
+    const double iv2[2] = {2.0, 3.0};
+    const double ihi = 1.0;
+    run_check("discrete_range vector + invalid scalar upper",
+              ScalarRng::DiscreteRange, {{iv2, 2, false}, {&ihi, 1, true}}, 2,
+              [&](std::vector<double>&, auto& g) {
+                (void)stan::math::discrete_range_rng(std::vector<int>{2, 3}, 1,
+                                                     g);
+              });
+  }
+}
 }  // namespace
 
 int main() {
@@ -1494,6 +1596,7 @@ int main() {
     test_bernoulli_logit_glm_rng_scalar_alpha();
     test_prec_mvn_and_matrix_normal_rng();
     test_standalone_rng_functions();
+    test_broadcast_rng_edge_cases();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL %s\n", e.what());
     return 1;
