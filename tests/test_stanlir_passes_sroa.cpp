@@ -2103,6 +2103,39 @@ void test_inline_short_concat_cumsum_lse() {
     check_parity("inline short concat cumsum sum (fmax law=1)", before, after,
                  {p0, {-1.0, 0.0, 2.0}}, /*rtol=*/1e-14);
   }
+  // 8. A kKeepUnread consumer (e.g. pinned unread LogSumExp) blocks rewriting
+  //    so kKeepUnread is never dropped.
+  {
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(3));
+          const uint32_t sid = make_cumsum_site(b, 3);
+          const ValueId cs = b.call_kernel(sid, {x}, {Type::vec(3)})[0];
+          const ValueId p = b.concat({b.constant(0.0), cs});
+          (void)b.reduce(ReduceOp::LogSumExp, p);
+          b.module().or_op_flags(
+              OpId{static_cast<uint32_t>(b.module().num_ops() - 1)},
+              kKeepUnread);
+          b.target_add(b.reduce(ReduceOp::Sum, p));
+        },
+        {});
+    Prog after = before;
+    const PassOptions opt;
+    (void)pass_sroa_small_vectors(after.m, after.fn, opt);
+    expect_count("keep-unread cumsum concat kept", count(after, OpKind::Concat),
+                 1);
+    expect_count("keep-unread cumsum call kept",
+                 count(after, OpKind::CallKernel), 1);
+    expect_count("keep-unread cumsum reduces kept",
+                 count(after, OpKind::Reduce), 2);
+    bool lse_kept_unread = false;
+    for (uint32_t i = 0; i < after.m.num_ops(); ++i) {
+      const Op& op = after.m.op(OpId{i});
+      if (op.kind == OpKind::Reduce && (ReduceOp)op.sub == ReduceOp::LogSumExp)
+        lse_kept_unread = (op.flags & kKeepUnread) != 0;
+    }
+    expect_true("keep-unread flag preserved on LogSumExp", lse_kept_unread);
+  }
 }
 
 }  // namespace

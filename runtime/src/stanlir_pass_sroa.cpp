@@ -2622,21 +2622,25 @@ STANLI_SROA_COLD int inline_short_concat_cumsum_lse(
             break;
           }
           const Op u = m.op(ui);
-          const bool ok_ext =
-              u.kind == OpKind::Extract && u.n_in == 2 && u.n_out == 1 &&
-              u.n_regions == 0 && !(u.flags & kEffect) &&
-              len(m, m.out(u, 0)) == 1 && len(m, m.in(u, 1)) == 1 &&
-              m.type(m.out(u, 0)).elem == Elem::F64 &&
-              (m.type(m.in(u, 1)).elem == Elem::I32 ||
-               m.type(m.in(u, 1)).elem == Elem::F64);
-          const bool ok_lse = is_lse_reduce(m, u) && !(u.flags & kEffect) &&
+          if (u.flags & (kEffect | kKeepUnread)) {
+            users_ok = false;
+            break;
+          }
+          const bool ok_ext = u.kind == OpKind::Extract && u.n_in == 2 &&
+                              u.n_out == 1 && u.n_regions == 0 &&
+                              len(m, m.out(u, 0)) == 1 &&
+                              len(m, m.in(u, 1)) == 1 &&
+                              m.type(m.out(u, 0)).elem == Elem::F64 &&
+                              (m.type(m.in(u, 1)).elem == Elem::I32 ||
+                               m.type(m.in(u, 1)).elem == Elem::F64);
+          const bool ok_lse = is_lse_reduce(m, u) &&
                               m.type(m.out(u, 0)).elem == Elem::F64 &&
                               m.type(m.out(u, 0)).rank == 0;
-          const bool ok_sum =
-              u.kind == OpKind::Reduce && (ReduceOp)u.sub == ReduceOp::Sum &&
-              u.law == 0 && u.n_in == 1 && u.n_out == 1 && u.n_regions == 0 &&
-              !(u.flags & kEffect) && m.type(m.out(u, 0)).elem == Elem::F64 &&
-              m.type(m.out(u, 0)).rank == 0;
+          const bool ok_sum = u.kind == OpKind::Reduce &&
+                              (ReduceOp)u.sub == ReduceOp::Sum && u.law == 0 &&
+                              u.n_in == 1 && u.n_out == 1 && u.n_regions == 0 &&
+                              m.type(m.out(u, 0)).elem == Elem::F64 &&
+                              m.type(m.out(u, 0)).rank == 0;
           if (!ok_ext && !ok_lse && !ok_sum) {
             users_ok = false;
             break;
