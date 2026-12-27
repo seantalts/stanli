@@ -582,19 +582,21 @@ bool pure_subtree(const Module& m, const Op& op, bool allow_throw) {
 namespace {
 // The values that the regions of a control op read from outside it.
 void outer_operands(const Module& m, const Op& op, vector<ValueId>* out) {
-  vector<uint8_t> inside(m.types.size(), 0);
+  vector<uint32_t> inside;
   vector<ValueId> reads;
   for (int k = 0; k < op.n_regions; ++k)
     walk_regions(m, op.region_id(k), [&](RegionId r) {
-      for (ValueId a : m.region(r).args) inside[a.v] = 1;
+      for (ValueId a : m.region(r).args) inside.push_back(a.v);
       for (OpId oi : m.region(r).ops) {
         const Op x = m.op(oi);
-        for (int j = 0; j < x.n_out; ++j) inside[m.out(x, j).v] = 1;
+        for (int j = 0; j < x.n_out; ++j) inside.push_back(m.out(x, j).v);
         for (int j = 0; j < x.n_in; ++j) reads.push_back(m.in(x, j));
       }
     });
+  std::sort(inside.begin(), inside.end());
   for (ValueId v : reads)
-    if (v.v >= inside.size() || !inside[v.v]) out->push_back(v);
+    if (!std::binary_search(inside.begin(), inside.end(), v.v))
+      out->push_back(v);
 }
 }  // namespace
 namespace pass_detail {
