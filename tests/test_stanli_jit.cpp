@@ -469,6 +469,86 @@ void test_log_diff_exp_edges() {
   }
 }
 
+void test_inv_cloglog_edges() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  struct Case {
+    double x, t;
+    const char* name;
+  };
+  const Case cases[] = {
+      {-100.0, 1.0, "neg_large"}, {-1.0, 1.0, "neg_one"},
+      {-0.0, 1.0, "neg_zero"},    {0.0, 1.0, "pos_zero"},
+      {0.7, 1.0, "pos_mid"},      {3.0, 1.0, "pos_three"},
+      {20.0, 1.0, "pos_twenty"},  {1000.0, 1.0, "pos_overflow"},
+      {inf, 1.0, "pinf"},         {-inf, 1.0, "ninf"},
+      {qnan, 1.0, "nan"},         {0.5, 0.0, "pos_zero_t"},
+      {0.5, -0.0, "neg_zero_t"},  {-0.5, -2.5, "neg_t"},
+  };
+  auto run_raw = [&](bool overwrite) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId t = b.param(Type::scalar());
+    const ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                              Type::scalar(), OP_INV_CLOGLOG);
+    b.target_add(y);
+    const uint32_t aux = (uint32_t)UnaryOp::Table | (OP_INV_CLOGLOG << 16);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule, {x, x, y, t}, {},
+           aux, 0, kEffect | (overwrite ? kAdjOverwrite : 0));
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].val_to_adj_cell[x.v] = 0;
+    m.functions[fn].adj_cell_offset = {0};
+    m.functions[fn].n_adj_cells = 1;
+    m.functions[fn].n_adj = 1;
+    lower_to_core(m);
+    layout_values(m);
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(
+        m, e, policy, overwrite ? "inv_cloglog_ow" : "inv_cloglog_acc");
+    expect_true("inv_cloglog compiles: " + code->fallback(), code->compiled());
+    if (!code->compiled()) return;
+    expect_true("inv_cloglog runs natively", code->runs_native(fn));
+    for (const Case& c : cases) {
+      auto run_one = [&](const std::shared_ptr<const JitRunner>& jit,
+                         double* out_lp, double* dx) {
+        SiteStorage storage(m);
+        EvalState eval;
+        IrFrame f;
+        std::vector<double> vals((size_t)m.n_vals, 0.0);
+        std::vector<double> adj(1, -0.0);
+        vals[(size_t)m.val_offset[x.v]] = c.x;
+        vals[(size_t)m.val_offset[t.v]] = c.t;
+        f.vals = vals.data();
+        f.n_vals = m.n_vals;
+        f.adj = adj.data();
+        f.n_adj = 1;
+        storage.bind(m, f, eval);
+        JitRunner::bind_sites(m, f);
+        const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+        *out_lp = f.lp;
+        *dx = adj[0];
+        return rc;
+      };
+      double ilp = 0, jlp = 0, idx = 0, jdx = 0;
+      const int irc = run_one(nullptr, &ilp, &idx);
+      const int jrc = run_one(code, &jlp, &jdx);
+      const std::string tag =
+          std::string(overwrite ? "inv_cloglog ow " : "inv_cloglog acc ") +
+          c.name;
+      expect_true(tag + " rc", irc == 0 && jrc == 0);
+      expect_true(tag + " lp", same_bits(ilp, jlp));
+      expect_true(tag + " dx", same_bits(idx, jdx));
+    }
+  };
+  run_raw(true);
+  run_raw(false);
+}
+
 void test_pow_pullback_edges() {
   const double min_sub = std::numeric_limits<double>::denorm_min();
   const std::vector<double> as = {0.5,     1e-160,  1e-301,  1e-160, 0.5,
@@ -1463,6 +1543,7 @@ int main() {
       {"permuted_yields", test_permuted_yields},
       {"pow_pullback_edges", test_pow_pullback_edges},
       {"log_diff_exp_edges", test_log_diff_exp_edges},
+      {"inv_cloglog_edges", test_inv_cloglog_edges},
       {"special_fn_parity_and_rejections",
        test_special_fn_parity_and_rejections},
       {"select_wide", test_select_wide},

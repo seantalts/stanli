@@ -54,6 +54,12 @@ double cold_std_pow(double x, double y) noexcept { return std::pow(x, y); }
 double cold_log_diff_exp(double a, double b) noexcept {
   return log_diff_exp_value(a, b);
 }
+double inv_cloglog_value_pure(double x) noexcept {
+  return table_value_of<OP_INV_CLOGLOG>(x);
+}
+double inv_cloglog_delta_pure(double x, double seed) noexcept {
+  return UnaryRule<OP_INV_CLOGLOG>::delta(x, 0.0, seed);
+}
 
 template <typename BlockFn, typename ColdBlockFn, typename CfFn>
 struct MjLogDiffExpOps {
@@ -630,12 +636,15 @@ bool Emitter::lower_unary(const Op& op) {
       }
       if (n == 1 && u == UnaryOp::Table &&
           (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT ||
-           op.aux == OP_LOG1M_EXP)) {
-        const void* fn = op.aux == OP_LOG_INV_LOGIT
-                             ? (const void*)&ordinal_log_inv_logit
-                             : (op.aux == OP_LOG1M_INV_LOGIT
-                                    ? (const void*)&ordinal_log1m_inv_logit
-                                    : (const void*)&ordinal_log1m_exp);
+           op.aux == OP_LOG1M_EXP || op.aux == OP_INV_CLOGLOG)) {
+        const void* fn =
+            op.aux == OP_LOG_INV_LOGIT
+                ? (const void*)&ordinal_log_inv_logit
+                : (op.aux == OP_LOG1M_INV_LOGIT
+                       ? (const void*)&ordinal_log1m_inv_logit
+                       : (op.aux == OP_LOG1M_EXP
+                              ? (const void*)&ordinal_log1m_exp
+                              : (const void*)&inv_cloglog_value_pure));
         put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
         return true;
       }
@@ -1327,10 +1336,13 @@ bool Emitter::lower_adj_accum(const Op& op) {
         store_adj(c, b().add(a, b().mul(rs, sl)));
         return true;
       }
-      if (u == UnaryOp::Table && uaux == OP_LOG1M_EXP) {
+      if (u == UnaryOp::Table &&
+          (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
         const Value a = ow ? cf(0.0) : load_adj(c);
-        const Value delta = call_pure((const void*)&ordinal_log1m_exp_delta,
-                                      kSigBinary, {get(x), rs});
+        const void* fn = uaux == OP_LOG1M_EXP
+                             ? (const void*)&ordinal_log1m_exp_delta
+                             : (const void*)&inv_cloglog_delta_pure;
+        const Value delta = call_pure(fn, kSigBinary, {get(x), rs});
         store_adj(c, b().add(a, delta));
         return true;
       }
