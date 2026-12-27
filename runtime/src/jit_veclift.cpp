@@ -2152,6 +2152,11 @@ void Emitter::scan_tape_need(RegionId r, TapeNeed& out) const {
       for (int k = 0; k < op.n_in; ++k) sum += L(in(op, k));
       add(out.f64, out.n_f64, sum);
     } else if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) {
+      if (!(op.law & kInsertRun) && op.n_in == 3 &&
+          m_.type(in(op, 1)).rank >= 1) {
+        out.complete = false;
+        return;
+      }
       const int64_t n = (op.law & kInsertRun) ? L(in(op, op.n_in - 1)) : 1;
       add(out.f64, out.n_f64, n);
     } else if (op.kind == OpKind::CallKernel &&

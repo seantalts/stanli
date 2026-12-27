@@ -375,6 +375,7 @@ struct VecGen {
                         {e.F_, e.ptr(slot.get())});
       e.code_.insert_vecs.push_back(std::move(slot));
       e.check_rc(rc);
+      if (op.law & kInsertSaveOld) e.tape_credit_.f64 = 0;
       wrote(y);
       return true;
     }

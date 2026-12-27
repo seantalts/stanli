@@ -970,6 +970,43 @@ void test_insert_vec_and_save_old() {
   for (int i = 0; i < 4; ++i) xr.push_back(0.25 * (i + 1));
   same_on_jit("insert run with save_old", *M_run, xr);
 
+  // Vector-index insert (kInsertSaveOld, pushing 40 old values via
+  // h_insert_vec) between two 20-element run inserts in the same region:
+  // exceeds initial 64-element tape cap (20 + 40 + 20 = 80 > 64) and must not
+  // reuse stale tape credit after h_insert_vec.
+  std::vector<int32_t> idx40_v;
+  for (int32_t i = 0; i < 40; ++i) idx40_v.push_back(i);
+  std::vector<double> xb;
+  for (int i = 0; i < 48; ++i) xb.push_back(0.05 * (i + 1));
+  for (int i = 0; i < 20; ++i) xb.push_back(-0.07 * (i + 1));
+  for (int i = 0; i < 40; ++i) xb.push_back(0.03 * (i + 1));
+  for (bool dynamic_hi : {false, true}) {
+    auto M_bnd = make([&](Builder& b) {
+      if (dynamic_hi) b.module().data_pool = {2.0};
+      const ValueId base = b.param(Type::vec(48));
+      const ValueId run20 = b.param(Type::vec(20));
+      const ValueId vec40 = b.param(Type::vec(40));
+      const ValueId idx40 = b.constant_ivec(idx40_v);
+      const ValueId hi = dynamic_hi
+                             ? b.cast(CastOp::ToI32, b.data(Type::scalar(), 0))
+                             : b.constant_i32(2);
+      const auto out = b.for_loop(
+          b.constant_i32(1), hi, {base},
+          [&](ValueId iv, const std::vector<ValueId>& c) {
+            const ValueId s = b.cast(CastOp::ToF64, iv);
+            const ValueId r1 = b.binary(BinaryOp::Mul, run20, s);
+            const ValueId t1 = b.insert_run(c[0], b.constant_i32(0), r1);
+            const ValueId t2 = b.insert(t1, {idx40}, vec40);
+            const ValueId t3 = b.insert_run(t2, b.constant_i32(20), r1);
+            return std::vector<ValueId>{t3};
+          });
+      b.target_add(b.reduce(ReduceOp::Sum, b.unary(UnaryOp::Square, out[0])));
+    });
+    same_on_jit(dynamic_hi ? "insert vec-idx tape boundary (plain loop)"
+                           : "insert vec-idx tape boundary (unrolled)",
+                *M_bnd, xb);
+  }
+
   // OOB vector index insert.
   auto M_oob = make([&](Builder& b) {
     const ValueId base = b.param(Type::vec(6));

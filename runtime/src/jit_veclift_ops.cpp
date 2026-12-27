@@ -1824,6 +1824,8 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
                               {F_, ptr(ks.get())});
     code_.kernels.push_back(std::move(ks));
     after();
+    if (k.scratch_len > 0 && op.sub == (uint16_t)KernelCall::ForwardSaveScratch)
+      tape_credit_.f64 = 0;
     check_rc(rc);
     return true;
   }
