@@ -3,6 +3,12 @@
 #include "matrix_fns_impl.hpp"
 
 #include <cstddef>
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__SSE2__) || defined(__x86_64__) || \
+    defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/abs.hpp>
@@ -240,6 +246,111 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
   }
   MapM(dst_adj, n, n).triangularView<Lower>() += L_adj;
 }
+// Vectorized Murray inner-loop kernel (4 columns + 1-column tail) using
+// explicit SIMD FMA where hardware supports it (ARM64 NEON, x86-64 FMA) and
+// non-FMA add/sub/mul otherwise.
+#if defined(__clang__)
+#define STANLI_MURRAY_NO_VEC _Pragma("clang loop vectorize(disable)")
+#elif defined(__GNUC__)
+#define STANLI_MURRAY_NO_VEC _Pragma("GCC novector")
+#else
+#define STANLI_MURRAY_NO_VEC
+#endif
+
+template <int kW, typename Vec, typename Load, typename Store, typename Splat,
+          typename Fmadd, typename Mul, typename Zero, typename HSum>
+[[gnu::always_inline]] inline void murray_dot_scale_vec(
+    const double* __restrict C, double* __restrict C_adj, int64_t mb,
+    double inv, double& dot_cc, Load load, Store store, Splat splat,
+    Fmadd fmadd, Mul mul, Zero zero, HSum hsum) noexcept {
+  const Vec vinv = splat(inv);
+  Vec vdot = zero();
+  int64_t i = 0;
+  for (; i + kW <= mb; i += kW) {
+    const Vec ci = mul(load(C_adj + i), vinv);
+    store(C_adj + i, ci);
+    vdot = fmadd(ci, load(C + i), vdot);
+  }
+  double acc = hsum(vdot);
+  STANLI_MURRAY_NO_VEC
+  for (; i < mb; ++i) {
+    const double ci = C_adj[i] * inv;
+    C_adj[i] = ci;
+    acc += ci * C[i];
+  }
+  dot_cc = acc;
+}
+
+template <int kW, typename Vec, typename Load, typename Store, typename Splat,
+          typename Fmadd, typename Fnma, typename Zero, typename HSum>
+[[gnu::always_inline]] inline void murray_col4_vec(
+    const double* __restrict C_adj, const double* __restrict B0,
+    const double* __restrict B1, const double* __restrict B2,
+    const double* __restrict B3, double* __restrict Ba0, double* __restrict Ba1,
+    double* __restrict Ba2, double* __restrict Ba3, int64_t mb, double r0,
+    double r1, double r2, double r3, double& d0, double& d1, double& d2,
+    double& d3, Load load, Store store, Splat splat, Fmadd fmadd, Fnma fnma,
+    Zero zero, HSum hsum) noexcept {
+  const Vec vr0 = splat(r0), vr1 = splat(r1);
+  const Vec vr2 = splat(r2), vr3 = splat(r3);
+  Vec vd0 = zero(), vd1 = zero(), vd2 = zero(), vd3 = zero();
+  int64_t i = 0;
+  for (; i + kW <= mb; i += kW) {
+    const Vec ci = load(C_adj + i);
+    store(Ba0 + i, fnma(ci, vr0, load(Ba0 + i)));
+    vd0 = fmadd(ci, load(B0 + i), vd0);
+    store(Ba1 + i, fnma(ci, vr1, load(Ba1 + i)));
+    vd1 = fmadd(ci, load(B1 + i), vd1);
+    store(Ba2 + i, fnma(ci, vr2, load(Ba2 + i)));
+    vd2 = fmadd(ci, load(B2 + i), vd2);
+    store(Ba3 + i, fnma(ci, vr3, load(Ba3 + i)));
+    vd3 = fmadd(ci, load(B3 + i), vd3);
+  }
+  double a0 = hsum(vd0), a1 = hsum(vd1), a2 = hsum(vd2), a3 = hsum(vd3);
+  STANLI_MURRAY_NO_VEC
+  for (; i < mb; ++i) {
+    const double ci = C_adj[i];
+    Ba0[i] -= ci * r0;
+    a0 += ci * B0[i];
+    Ba1[i] -= ci * r1;
+    a1 += ci * B1[i];
+    Ba2[i] -= ci * r2;
+    a2 += ci * B2[i];
+    Ba3[i] -= ci * r3;
+    a3 += ci * B3[i];
+  }
+  d0 = a0;
+  d1 = a1;
+  d2 = a2;
+  d3 = a3;
+}
+
+template <int kW, typename Vec, typename Load, typename Store, typename Splat,
+          typename Fmadd, typename Fnma, typename Zero, typename HSum>
+[[gnu::always_inline]] inline void murray_col1_vec(
+    const double* __restrict C_adj, const double* __restrict Bj,
+    double* __restrict Baj, int64_t mb, double rj, double& dj, Load load,
+    Store store, Splat splat, Fmadd fmadd, Fnma fnma, Zero zero,
+    HSum hsum) noexcept {
+  const Vec vrj = splat(rj);
+  Vec vdj = zero();
+  int64_t i = 0;
+  for (; i + kW <= mb; i += kW) {
+    const Vec ci = load(C_adj + i);
+    store(Baj + i, fnma(ci, vrj, load(Baj + i)));
+    vdj = fmadd(ci, load(Bj + i), vdj);
+  }
+  double aj = hsum(vdj);
+  STANLI_MURRAY_NO_VEC
+  for (; i < mb; ++i) {
+    const double ci = C_adj[i];
+    Baj[i] -= ci * rj;
+    aj += ci * Bj[i];
+  }
+  dj = aj;
+}
+#undef STANLI_MURRAY_NO_VEC
+
 // Pure C++ column-major rank-1 Murray (2016) reverse pass for Cholesky
 // (L = chol(A)). All inner loops over rows i > k are unit-stride with 4-column
 // j blocking so C_adj is loaded once per 4 columns. Zero Eigen, zero heap,
@@ -266,9 +377,12 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     const double* __restrict gc = G + c * n;
     const double* __restrict lc = L + c * n;
     double* __restrict wc = W + c * n;
-    for (int64_t r = c; r < n; ++r) {
+    const double gc_diag = gc[c];
+    nonfinite |= !std::isfinite(gc_diag);
+    wc[c] = gc_diag;
+    for (int64_t r = c + 1; r < n; ++r) {
       const double gr = gc[r];
-      nonfinite |= !std::isfinite(gr) | (r != c && !std::isfinite(lc[r]));
+      nonfinite |= !std::isfinite(gr) | !std::isfinite(lc[r]);
       wc[r] = gr;
     }
   }
@@ -276,6 +390,76 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     chol_bwd_blocked_core(L, G, n, adj, arena);
     return;
   }
+#if defined(__aarch64__) || defined(_M_ARM64)
+  constexpr int kW = 2;
+  using Vec = float64x2_t;
+  const auto load = [](const double* p) { return vld1q_f64(p); };
+  const auto store = [](double* p, Vec v) { vst1q_f64(p, v); };
+  const auto splat = [](double x) { return vdupq_n_f64(x); };
+  const auto fmadd = [](Vec a, Vec b, Vec c) { return vfmaq_f64(c, a, b); };
+  const auto fnma = [](Vec a, Vec b, Vec c) { return vfmsq_f64(c, a, b); };
+  const auto mul = [](Vec a, Vec b) { return vmulq_f64(a, b); };
+  const auto zero = []() { return vdupq_n_f64(0.0); };
+  const auto hsum = [](Vec v) {
+    return vgetq_lane_f64(v, 0) + vgetq_lane_f64(v, 1);
+  };
+#elif defined(__AVX2__)
+  constexpr int kW = 4;
+  using Vec = __m256d;
+  const auto load = [](const double* p) { return _mm256_loadu_pd(p); };
+  const auto store = [](double* p, Vec v) { _mm256_storeu_pd(p, v); };
+  const auto splat = [](double x) { return _mm256_set1_pd(x); };
+#if defined(__FMA__)
+  const auto fmadd = [](Vec a, Vec b, Vec c) {
+    return _mm256_fmadd_pd(a, b, c);
+  };
+  const auto fnma = [](Vec a, Vec b, Vec c) {
+    return _mm256_fnmadd_pd(a, b, c);
+  };
+#else
+  const auto fmadd = [](Vec a, Vec b, Vec c) {
+    return _mm256_add_pd(c, _mm256_mul_pd(a, b));
+  };
+  const auto fnma = [](Vec a, Vec b, Vec c) {
+    return _mm256_sub_pd(c, _mm256_mul_pd(a, b));
+  };
+#endif
+  const auto mul = [](Vec a, Vec b) { return _mm256_mul_pd(a, b); };
+  const auto zero = []() { return _mm256_setzero_pd(); };
+  const auto hsum = [](Vec v) {
+    alignas(32) double tmp[4];
+    _mm256_store_pd(tmp, v);
+    return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+  };
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  constexpr int kW = 2;
+  using Vec = __m128d;
+  const auto load = [](const double* p) { return _mm_loadu_pd(p); };
+  const auto store = [](double* p, Vec v) { _mm_storeu_pd(p, v); };
+  const auto splat = [](double x) { return _mm_set1_pd(x); };
+  const auto fmadd = [](Vec a, Vec b, Vec c) {
+    return _mm_add_pd(c, _mm_mul_pd(a, b));
+  };
+  const auto fnma = [](Vec a, Vec b, Vec c) {
+    return _mm_sub_pd(c, _mm_mul_pd(a, b));
+  };
+  const auto mul = [](Vec a, Vec b) { return _mm_mul_pd(a, b); };
+  const auto zero = []() { return _mm_setzero_pd(); };
+  const auto hsum = [](Vec v) {
+    return _mm_cvtsd_f64(v) + _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
+  };
+#else
+  constexpr int kW = 1;
+  using Vec = double;
+  const auto load = [](const double* p) { return *p; };
+  const auto store = [](double* p, Vec v) { *p = v; };
+  const auto splat = [](double x) { return x; };
+  const auto fmadd = [](Vec a, Vec b, Vec c) { return c + a * b; };
+  const auto fnma = [](Vec a, Vec b, Vec c) { return c - a * b; };
+  const auto mul = [](Vec a, Vec b) { return a * b; };
+  const auto zero = []() { return 0.0; };
+  const auto hsum = [](Vec v) { return v; };
+#endif
   for (int64_t k = n - 1; k >= 0; --k) {
     const double inv = inv_d[k];
     const int64_t k1 = k + 1;
@@ -284,11 +468,8 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     const int64_t mb = n - k1;
     double d_adj = W[k + k * n];
     double dot_cc = 0.0;
-    for (int64_t i = 0; i < mb; ++i) {
-      const double ci = C_adj[i] * inv;
-      C_adj[i] = ci;
-      dot_cc += ci * C[i];
-    }
+    murray_dot_scale_vec<kW, Vec>(C, C_adj, mb, inv, dot_cc, load, store, splat,
+                                  fmadd, mul, zero, hsum);
     const double d_raw = d_adj - dot_cc;
     d_adj = d_raw * inv;
     const bool d_ok = std::isfinite(d_adj);
@@ -305,26 +486,13 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     for (; j + 3 < k; j += 4) {
       const double r0 = L[k + (j + 0) * n], r1 = L[k + (j + 1) * n];
       const double r2 = L[k + (j + 2) * n], r3 = L[k + (j + 3) * n];
-      const double* __restrict B0 = L + (j + 0) * n + k1;
-      const double* __restrict B1 = L + (j + 1) * n + k1;
-      const double* __restrict B2 = L + (j + 2) * n + k1;
-      const double* __restrict B3 = L + (j + 3) * n + k1;
-      double* __restrict Ba0 = W + (j + 0) * n + k1;
-      double* __restrict Ba1 = W + (j + 1) * n + k1;
-      double* __restrict Ba2 = W + (j + 2) * n + k1;
-      double* __restrict Ba3 = W + (j + 3) * n + k1;
       double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-      for (int64_t i = 0; i < mb; ++i) {
-        const double ci = C_adj[i];
-        Ba0[i] -= ci * r0;
-        d0 += ci * B0[i];
-        Ba1[i] -= ci * r1;
-        d1 += ci * B1[i];
-        Ba2[i] -= ci * r2;
-        d2 += ci * B2[i];
-        Ba3[i] -= ci * r3;
-        d3 += ci * B3[i];
-      }
+      murray_col4_vec<kW, Vec>(
+          C_adj, L + (j + 0) * n + k1, L + (j + 1) * n + k1,
+          L + (j + 2) * n + k1, L + (j + 3) * n + k1, W + (j + 0) * n + k1,
+          W + (j + 1) * n + k1, W + (j + 2) * n + k1, W + (j + 3) * n + k1, mb,
+          r0, r1, r2, r3, d0, d1, d2, d3, load, store, splat, fmadd, fnma, zero,
+          hsum);
       sub_diag(W[k + (j + 0) * n], d0, r0);
       sub_diag(W[k + (j + 1) * n], d1, r1);
       sub_diag(W[k + (j + 2) * n], d2, r2);
@@ -332,14 +500,9 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     }
     for (; j < k; ++j) {
       const double rj = L[k + j * n];
-      const double* __restrict Bj = L + j * n + k1;
-      double* __restrict Baj = W + j * n + k1;
       double dj = 0.0;
-      for (int64_t i = 0; i < mb; ++i) {
-        const double ci = C_adj[i];
-        Baj[i] -= ci * rj;
-        dj += ci * Bj[i];
-      }
+      murray_col1_vec<kW, Vec>(C_adj, L + j * n + k1, W + j * n + k1, mb, rj,
+                               dj, load, store, splat, fmadd, fnma, zero, hsum);
       sub_diag(W[k + j * n], dj, rj);
     }
     W[k + k * n] = half_d_adj;

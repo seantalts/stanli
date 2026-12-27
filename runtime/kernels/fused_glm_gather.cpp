@@ -31,6 +31,8 @@
 // fails or a sum is not finite, the kernel rebuilds alpha and calls Stan
 // Math's own double-typed function, so the error message and the order of
 // the checks are Stan Math's.
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 #include <stanli/density_layout.hpp>
 #include <stanli/jit_fused_kernels.hpp>
 #include <stanli/kernel_types.hpp>
