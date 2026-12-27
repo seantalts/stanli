@@ -1045,6 +1045,18 @@ class AbBenchCorpusPinCoresTests(unittest.TestCase):
       self.assertTrue(killed.is_set())
       self.assertEqual(ab.load_done_models(results), set())
 
+  def test_runner_kill_active_blocks_subsequent_launch(self) -> None:
+    ab = self._load_ab()
+    with tempfile.TemporaryDirectory() as tmp:
+      runner = ab.Runner(pathlib.Path(tmp))
+      runner.kill_active()
+      self.assertTrue(runner.cancelled)
+      with mock.patch("corpus_bench.subprocess.Popen") as popen_mock:
+        rec = runner.run("m/mir", [sys.executable, "-c", "pass"], timeout=5.0)
+      self.assertEqual(rec["status"], "interrupted")
+      popen_mock.assert_not_called()
+      self.assertEqual(runner.active, set())
+
 
 if __name__ == "__main__":
   unittest.main()
