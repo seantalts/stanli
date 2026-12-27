@@ -484,103 +484,85 @@ inline void trsm_scale_row(double* const (&bp)[TileJ], int64_t idx, double diag,
   }
 }
 
+template <bool Lower, int TileJ>
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::always_inline]]
+#endif
+inline void trsm_left_notrans(bool unit, int64_t m, const double* a,
+                              int64_t lda,
+                              double* const (&bp)[TileJ]) noexcept {
+  for (int64_t step = 0; step < m; ++step) {
+    const int64_t k = Lower ? step : (m - 1 - step);
+    double x[TileJ];
+    if (unit) {
+      for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
+    } else {
+      const double diag = a[k + k * lda];
+      if constexpr (TileJ == 1) {
+        x[0] = bp[0][k] / diag;
+        bp[0][k] = x[0];
+      } else {
+        trsm_scale_row<TileJ>(bp, k, diag, x);
+      }
+    }
+    const int64_t len = Lower ? (m - (k + 1)) : k;
+    if (len > 0) {
+      const int64_t row0 = Lower ? (k + 1) : 0;
+      const double* ak = a + k * lda + row0;
+      if constexpr (TileJ == 1) {
+        trsm_axpy_1(len, ak, bp[0] + row0, x[0]);
+      } else {
+        trsm_axpy_tile_scalar<TileJ>(len, ak, bp, row0, x);
+      }
+    }
+  }
+}
+
+template <bool Lower, int TileJ>
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::always_inline]]
+#endif
+inline void trsm_left_trans(bool unit, int64_t m, const double* a, int64_t lda,
+                            double* const (&bp)[TileJ]) noexcept {
+  for (int64_t step = 0; step < m; ++step) {
+    const int64_t i = Lower ? (m - 1 - step) : step;
+    double s[TileJ];
+    for (int t = 0; t < TileJ; ++t) s[t] = bp[t][i];
+    const double* ai = a + i * lda;
+    const int64_t k_lo = Lower ? (i + 1) : 0;
+    const int64_t k_hi = Lower ? m : i;
+    for (int64_t k = k_lo; k < k_hi; ++k) {
+      const double aki = ai[k];
+      for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
+    }
+    if (unit) {
+      for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
+    } else {
+      const double diag = a[i + i * lda];
+      if constexpr (TileJ == 1) {
+        bp[0][i] = s[0] / diag;
+      } else {
+        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
+        trsm_scale_row<TileJ>(bp, i, diag, nullptr);
+      }
+    }
+  }
+}
+
 template <int TileJ>
 void trsm_left_tile(bool lower, bool trans, bool unit, int64_t m,
                     const double* a, int64_t lda, double* b,
                     int64_t ldb) noexcept {
   double* bp[TileJ];
   for (int t = 0; t < TileJ; ++t) bp[t] = b + t * ldb;
-
-  if (!trans && lower) {
-    for (int64_t k = 0; k < m; ++k) {
-      double x[TileJ];
-      if (unit) {
-        for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
-      } else {
-        const double diag = a[k + k * lda];
-        if constexpr (TileJ == 1) {
-          x[0] = bp[0][k] / diag;
-          bp[0][k] = x[0];
-        } else {
-          trsm_scale_row<TileJ>(bp, k, diag, x);
-        }
-      }
-      const int64_t len = m - (k + 1);
-      if (len > 0) {
-        const double* ak = a + k * lda + (k + 1);
-        if constexpr (TileJ == 1) {
-          trsm_axpy_1(len, ak, bp[0] + (k + 1), x[0]);
-        } else {
-          trsm_axpy_tile_scalar<TileJ>(len, ak, bp, k + 1, x);
-        }
-      }
-    }
-  } else if (trans && lower) {
-    for (int64_t i = m - 1; i >= 0; --i) {
-      double s[TileJ];
-      for (int t = 0; t < TileJ; ++t) s[t] = bp[t][i];
-      const double* ai = a + i * lda;
-      for (int64_t k = i + 1; k < m; ++k) {
-        const double aki = ai[k];
-        for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
-      }
-      if (unit) {
-        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
-      } else {
-        const double diag = a[i + i * lda];
-        if constexpr (TileJ == 1) {
-          bp[0][i] = s[0] / diag;
-        } else {
-          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
-          trsm_scale_row<TileJ>(bp, i, diag, nullptr);
-        }
-      }
-    }
-  } else if (!trans && !lower) {
-    for (int64_t k = m - 1; k >= 0; --k) {
-      double x[TileJ];
-      if (unit) {
-        for (int t = 0; t < TileJ; ++t) x[t] = bp[t][k];
-      } else {
-        const double diag = a[k + k * lda];
-        if constexpr (TileJ == 1) {
-          x[0] = bp[0][k] / diag;
-          bp[0][k] = x[0];
-        } else {
-          trsm_scale_row<TileJ>(bp, k, diag, x);
-        }
-      }
-      if (k > 0) {
-        const double* ak = a + k * lda;
-        if constexpr (TileJ == 1) {
-          trsm_axpy_1(k, ak, bp[0], x[0]);
-        } else {
-          trsm_axpy_tile_scalar<TileJ>(k, ak, bp, 0, x);
-        }
-      }
-    }
-  } else {
-    for (int64_t i = 0; i < m; ++i) {
-      double s[TileJ];
-      for (int t = 0; t < TileJ; ++t) s[t] = bp[t][i];
-      const double* ai = a + i * lda;
-      for (int64_t k = 0; k < i; ++k) {
-        const double aki = ai[k];
-        for (int t = 0; t < TileJ; ++t) s[t] -= aki * bp[t][k];
-      }
-      if (unit) {
-        for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
-      } else {
-        const double diag = a[i + i * lda];
-        if constexpr (TileJ == 1) {
-          bp[0][i] = s[0] / diag;
-        } else {
-          for (int t = 0; t < TileJ; ++t) bp[t][i] = s[t];
-          trsm_scale_row<TileJ>(bp, i, diag, nullptr);
-        }
-      }
-    }
-  }
+  if (!trans && lower)
+    trsm_left_notrans<true, TileJ>(unit, m, a, lda, bp);
+  else if (trans && lower)
+    trsm_left_trans<true, TileJ>(unit, m, a, lda, bp);
+  else if (!trans)
+    trsm_left_notrans<false, TileJ>(unit, m, a, lda, bp);
+  else
+    trsm_left_trans<false, TileJ>(unit, m, a, lda, bp);
 }
 
 void trsm_left_dispatch(bool lower, bool trans, bool unit, int64_t m, int64_t n,
@@ -728,6 +710,20 @@ void gemm_noalias(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
   }
 }
 
+inline const double* scale_gemv_x(const double* x, int64_t x_len, double alpha,
+                                  double* xs, double& post_alpha) noexcept {
+  for (int64_t j = 0; j < x_len; ++j) {
+    const double xj = x[j];
+    const double sx = alpha * xj;
+    xs[j] = sx;
+    if (xj != 0.0 && !std::isnormal(sx)) {
+      post_alpha = alpha;
+      return x;
+    }
+  }
+  return xs;
+}
+
 void gemv_noalias(bool trans, int64_t m, int64_t n, double alpha,
                   const double* a, int64_t lda, const double* x, double beta,
                   double* y) {
@@ -742,21 +738,7 @@ void gemv_noalias(bool trans, int64_t m, int64_t n, double alpha,
       x_heap.resize(static_cast<size_t>(x_len));
       xs = x_heap.data();
     }
-    bool all_normal = true;
-    for (int64_t j = 0; j < x_len; ++j) {
-      const double xj = x[j];
-      const double sx = alpha * xj;
-      xs[j] = sx;
-      if (xj != 0.0 && !std::isnormal(sx)) {
-        all_normal = false;
-        break;
-      }
-    }
-    if (all_normal) {
-      x_eff = xs;
-    } else {
-      post_alpha = alpha;
-    }
+    x_eff = scale_gemv_x(x, x_len, alpha, xs, post_alpha);
   }
   if (!trans) {
     if (post_alpha == 1.0) {
@@ -1115,17 +1097,26 @@ void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
   }
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::always_inline]]
+#endif
+inline bool potrf_pivot(int64_t j, double* a, int64_t lda, double& d) noexcept {
+  double s = a[j + j * lda];
+  for (int64_t k = 0; k < j; ++k) {
+    const double ljk = a[j + k * lda];
+    s -= ljk * ljk;
+  }
+  if (!(s > 0.0)) return false;
+  d = std::sqrt(s);
+  a[j + j * lda] = d;
+  return true;
+}
+
 int potrf_lower(int64_t n, double* a, int64_t lda) noexcept {
   if (n < 16) {
     for (int64_t j = 0; j < n; ++j) {
-      double s = a[j + j * lda];
-      for (int64_t k = 0; k < j; ++k) {
-        const double ljk = a[j + k * lda];
-        s -= ljk * ljk;
-      }
-      if (!(s > 0.0)) return static_cast<int>(j + 1);
-      const double d = std::sqrt(s);
-      a[j + j * lda] = d;
+      double d = 0.0;
+      if (!potrf_pivot(j, a, lda, d)) return static_cast<int>(j + 1);
       for (int64_t i = j + 1; i < n; ++i) {
         double t = a[i + j * lda];
         for (int64_t k = 0; k < j; ++k) t -= a[i + k * lda] * a[j + k * lda];
@@ -1138,14 +1129,8 @@ int potrf_lower(int64_t n, double* a, int64_t lda) noexcept {
   // Left-looking unit-stride k-outer/i-inner update with 4-way k unrolling so
   // column-major panels stream sequentially instead of doing strided dots.
   for (int64_t j = 0; j < n; ++j) {
-    double s = a[j + j * lda];
-    for (int64_t k = 0; k < j; ++k) {
-      const double ljk = a[j + k * lda];
-      s -= ljk * ljk;
-    }
-    if (!(s > 0.0)) return static_cast<int>(j + 1);
-    const double d = std::sqrt(s);
-    a[j + j * lda] = d;
+    double d = 0.0;
+    if (!potrf_pivot(j, a, lda, d)) return static_cast<int>(j + 1);
     if (j + 1 >= n) continue;
     double* col_j = a + j * lda;
     int64_t k = 0;
@@ -1890,8 +1875,9 @@ inline void outer_col(mj::Builder& b, mj::Value u, mj::MemTag tu, mj::Value vj,
 
 }  // namespace small_gemv_emit
 
-bool build_small_gemv_fwd_kernel(const mj::Target& target, mj::Code& code,
-                                 std::string* err) {
+template <typename EmitBody>
+bool compile_small_gemv_kernel(const mj::Target& target, mj::Code& code,
+                               std::string* err, EmitBody&& emit_body) {
   const int w = target.f64_lanes();
   mj::Function fn;
   const mj::Sig sig{mj::Type::Void,
@@ -1900,44 +1886,13 @@ bool build_small_gemv_fwd_kernel(const mj::Target& target, mj::Code& code,
                     0b11100};
   mj::Builder b(fn, w, sig);
   const mj::Value rows = b.arg(0), cols = b.arg(1);
-  const mj::Value X = b.arg(2), x = b.arg(3), out = b.arg(4);
-  const mj::MemTag tx{1, true, false}, txv{2, true, false}, to{3, false, false};
   const mj::Block non_empty = b.block(), ret_blk = b.block();
   const mj::Value pos_r = b.cmp(mj::Cond::Gt, rows, b.ci64(0));
   const mj::Value pos_c = b.cmp(mj::Cond::Gt, cols, b.ci64(0));
   b.br_cond(b.band(pos_r, pos_c), non_empty, {}, ret_blk, {});
   b.set_block(non_empty);
-  const mj::Value row_stride_b = b.shl(rows, b.ci64(3));
-  const mj::Value end_xp = b.add(x, b.shl(cols, b.ci64(3)));
-  const int64_t step8 = small_gemv_emit::kRowVecs * w;
-  const mj::Value nvec = b.band(rows, b.ci64(-w));
-  const mj::Value lim8 = b.band(rows, b.ci64(-step8));
-  const mj::Block h8 = b.block({mj::Type::I64}), b8 = b.block(),
-                  h1 = b.block({mj::Type::I64}), b1 = b.block(),
-                  hs = b.block({mj::Type::I64}), bs = b.block();
-  b.br(h8, {b.ci64(0)});
-  b.set_block(h8);
-  const mj::Value i8 = b.param(h8, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, i8, lim8), b8, {}, h1, {i8});
-  b.set_block(b8);
-  small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
-                            row_stride_b, end_xp, i8, small_gemv_emit::kRowVecs,
-                            0);
-  b.br(h8, {b.add(i8, b.ci64(step8))});
-  b.set_block(h1);
-  const mj::Value i1 = b.param(h1, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, i1, nvec), b1, {}, hs, {i1});
-  b.set_block(b1);
-  small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
-                            row_stride_b, end_xp, i1, 1, 0);
-  b.br(h1, {b.add(i1, b.ci64(w))});
-  b.set_block(hs);
-  const mj::Value is = b.param(hs, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, is, rows), bs, {}, ret_blk, {});
-  b.set_block(bs);
-  small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
-                            row_stride_b, end_xp, is, 0, 1);
-  b.br(hs, {b.add(is, b.ci64(1))});
+  emit_body(b, w, rows, cols, b.arg(2), b.arg(3), b.arg(4),
+            b.shl(rows, b.ci64(3)), ret_blk);
   b.set_block(ret_blk);
   b.ret();
 
@@ -1948,97 +1903,103 @@ bool build_small_gemv_fwd_kernel(const mj::Target& target, mj::Code& code,
   opt.passes.exits = true;
   opt.loop_align = 32;
   return mj::compile(fn, target, code, err, opt);
+}
+
+bool build_small_gemv_fwd_kernel(const mj::Target& target, mj::Code& code,
+                                 std::string* err) {
+  return compile_small_gemv_kernel(
+      target, code, err,
+      [&](mj::Builder& b, int w, mj::Value rows, mj::Value cols, mj::Value X,
+          mj::Value x, mj::Value out, mj::Value row_stride_b,
+          mj::Block ret_blk) {
+        const mj::MemTag tx{1, true, false}, txv{2, true, false},
+            to{3, false, false};
+        const mj::Value end_xp = b.add(x, b.shl(cols, b.ci64(3)));
+        const int64_t step8 = small_gemv_emit::kRowVecs * w;
+        const mj::Value nvec = b.band(rows, b.ci64(-w));
+        const mj::Value lim8 = b.band(rows, b.ci64(-step8));
+        const mj::Block h8 = b.block({mj::Type::I64}), b8 = b.block(),
+                        h1 = b.block({mj::Type::I64}), b1 = b.block(),
+                        hs = b.block({mj::Type::I64}), bs = b.block();
+        b.br(h8, {b.ci64(0)});
+        b.set_block(h8);
+        const mj::Value i8 = b.param(h8, 0);
+        b.br_cond(b.cmp(mj::Cond::Lt, i8, lim8), b8, {}, h1, {i8});
+        b.set_block(b8);
+        small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
+                                  row_stride_b, end_xp, i8,
+                                  small_gemv_emit::kRowVecs, 0);
+        b.br(h8, {b.add(i8, b.ci64(step8))});
+        b.set_block(h1);
+        const mj::Value i1 = b.param(h1, 0);
+        b.br_cond(b.cmp(mj::Cond::Lt, i1, nvec), b1, {}, hs, {i1});
+        b.set_block(b1);
+        small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
+                                  row_stride_b, end_xp, i1, 1, 0);
+        b.br(h1, {b.add(i1, b.ci64(w))});
+        b.set_block(hs);
+        const mj::Value is = b.param(hs, 0);
+        b.br_cond(b.cmp(mj::Cond::Lt, is, rows), bs, {}, ret_blk, {});
+        b.set_block(bs);
+        small_gemv_emit::fwd_rows(b, target.has_fma, X, tx, x, txv, out, to,
+                                  row_stride_b, end_xp, is, 0, 1);
+        b.br(hs, {b.add(is, b.ci64(1))});
+      });
 }
 
 bool build_small_gemv_bwd_kernel(const mj::Target& target, mj::Code& code,
                                  std::string* err) {
-  const int w = target.f64_lanes();
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::Void,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64},
-                    0b11100};
-  mj::Builder b(fn, w, sig);
-  const mj::Value rows = b.arg(0), cols = b.arg(1);
-  const mj::Value X = b.arg(2), d = b.arg(3), adj = b.arg(4);
-  const mj::MemTag tx{1, true, false}, td{2, true, false}, ta{3, false, false};
-  const mj::Block non_empty = b.block(), ret_blk = b.block();
-  const mj::Value pos_r = b.cmp(mj::Cond::Gt, rows, b.ci64(0));
-  const mj::Value pos_c = b.cmp(mj::Cond::Gt, cols, b.ci64(0));
-  b.br_cond(b.band(pos_r, pos_c), non_empty, {}, ret_blk, {});
-  b.set_block(non_empty);
-  const mj::Value full = b.band(rows, b.ci64(-w));
-  const mj::Value row_stride_b = b.shl(rows, b.ci64(3));
-  const mj::Value lim4 = b.band(cols, b.ci64(-small_gemv_emit::kBwdCols));
-  const mj::Block h4 = b.block({mj::Type::I64}), b4 = b.block(),
-                  h1 = b.block({mj::Type::I64}), b1 = b.block();
-  b.br(h4, {b.ci64(0)});
-  b.set_block(h4);
-  const mj::Value k4 = b.param(h4, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, k4, lim4), b4, {}, h1, {k4});
-  b.set_block(b4);
-  small_gemv_emit::bwd_cols(b, target.has_fma, X, tx, d, td, adj, ta, rows,
-                            full, row_stride_b, k4, small_gemv_emit::kBwdCols,
-                            -1);
-  b.br(h4, {b.add(k4, b.ci64(small_gemv_emit::kBwdCols))});
-  b.set_block(h1);
-  const mj::Value k1 = b.param(h1, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, k1, cols), b1, {}, ret_blk, {});
-  b.set_block(b1);
-  small_gemv_emit::bwd_cols(b, target.has_fma, X, tx, d, td, adj, ta, rows,
-                            full, row_stride_b, k1, 1, -1);
-  b.br(h1, {b.add(k1, b.ci64(1))});
-  b.set_block(ret_blk);
-  b.ret();
-
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.passes.hoist = true;
-  opt.passes.promote = true;
-  opt.passes.exits = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
+  return compile_small_gemv_kernel(
+      target, code, err,
+      [&](mj::Builder& b, int w, mj::Value rows, mj::Value cols, mj::Value X,
+          mj::Value d, mj::Value adj, mj::Value row_stride_b,
+          mj::Block ret_blk) {
+        const mj::MemTag tx{1, true, false}, td{2, true, false},
+            ta{3, false, false};
+        const mj::Value full = b.band(rows, b.ci64(-w));
+        const mj::Value lim4 = b.band(cols, b.ci64(-small_gemv_emit::kBwdCols));
+        const mj::Block h4 = b.block({mj::Type::I64}), b4 = b.block(),
+                        h1 = b.block({mj::Type::I64}), b1 = b.block();
+        b.br(h4, {b.ci64(0)});
+        b.set_block(h4);
+        const mj::Value k4 = b.param(h4, 0);
+        b.br_cond(b.cmp(mj::Cond::Lt, k4, lim4), b4, {}, h1, {k4});
+        b.set_block(b4);
+        small_gemv_emit::bwd_cols(b, target.has_fma, X, tx, d, td, adj, ta,
+                                  rows, full, row_stride_b, k4,
+                                  small_gemv_emit::kBwdCols, -1);
+        b.br(h4, {b.add(k4, b.ci64(small_gemv_emit::kBwdCols))});
+        b.set_block(h1);
+        const mj::Value k1 = b.param(h1, 0);
+        b.br_cond(b.cmp(mj::Cond::Lt, k1, cols), b1, {}, ret_blk, {});
+        b.set_block(b1);
+        small_gemv_emit::bwd_cols(b, target.has_fma, X, tx, d, td, adj, ta,
+                                  rows, full, row_stride_b, k1, 1, -1);
+        b.br(h1, {b.add(k1, b.ci64(1))});
+      });
 }
 
 bool build_small_gemv_outer_kernel(const mj::Target& target, mj::Code& code,
                                    std::string* err) {
-  const int w = target.f64_lanes();
-  mj::Function fn;
-  const mj::Sig sig{mj::Type::Void,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64},
-                    0b11100};
-  mj::Builder b(fn, w, sig);
-  const mj::Value rows = b.arg(0), cols = b.arg(1);
-  const mj::Value u = b.arg(2), v = b.arg(3), adj = b.arg(4);
-  const mj::MemTag tu{1, true, false}, tv{2, true, false}, ta{3, false, false};
-  const mj::Block non_empty = b.block(), ret_blk = b.block();
-  const mj::Value pos_r = b.cmp(mj::Cond::Gt, rows, b.ci64(0));
-  const mj::Value pos_c = b.cmp(mj::Cond::Gt, cols, b.ci64(0));
-  b.br_cond(b.band(pos_r, pos_c), non_empty, {}, ret_blk, {});
-  b.set_block(non_empty);
-  const mj::Value full_b = b.shl(b.band(rows, b.ci64(-w)), b.ci64(3));
-  const mj::Value row_stride_b = b.shl(rows, b.ci64(3));
-  const mj::Value end_v = b.add(v, b.shl(cols, b.ci64(3)));
-  const mj::Block head = b.block({mj::Type::I64, mj::Type::I64});
-  b.br(head, {adj, v});
-  b.set_block(head);
-  const mj::Value p = b.param(head, 0), vp = b.param(head, 1);
-  const mj::Value vj = b.load(mj::Type::F64, vp, 0, tv);
-  small_gemv_emit::outer_col(b, u, tu, vj, p, ta, rows, full_b, -1);
-  const mj::Value vn = b.add(vp, b.ci64(8));
-  b.br_cond(b.cmp(mj::Cond::Ne, vn, end_v), head, {b.add(p, row_stride_b), vn},
-            ret_blk, {});
-  b.set_block(ret_blk);
-  b.ret();
-
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.passes.hoist = true;
-  opt.passes.promote = true;
-  opt.passes.exits = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
+  return compile_small_gemv_kernel(
+      target, code, err,
+      [&](mj::Builder& b, int w, mj::Value rows, mj::Value cols, mj::Value u,
+          mj::Value v, mj::Value adj, mj::Value row_stride_b,
+          mj::Block ret_blk) {
+        const mj::MemTag tu{1, true, false}, tv{2, true, false},
+            ta{3, false, false};
+        const mj::Value full_b = b.shl(b.band(rows, b.ci64(-w)), b.ci64(3));
+        const mj::Value end_v = b.add(v, b.shl(cols, b.ci64(3)));
+        const mj::Block head = b.block({mj::Type::I64, mj::Type::I64});
+        b.br(head, {adj, v});
+        b.set_block(head);
+        const mj::Value p = b.param(head, 0), vp = b.param(head, 1);
+        const mj::Value vj = b.load(mj::Type::F64, vp, 0, tv);
+        small_gemv_emit::outer_col(b, u, tu, vj, p, ta, rows, full_b, -1);
+        const mj::Value vn = b.add(vp, b.ci64(8));
+        b.br_cond(b.cmp(mj::Cond::Ne, vn, end_v), head,
+                  {b.add(p, row_stride_b), vn}, ret_blk, {});
+      });
 }
 
 struct GebpKernels {
@@ -2348,24 +2309,8 @@ void gemv_impl(const GemvKernels* mk, bool trans, int64_t m, int64_t n,
   AlignedScratch<256> x_scaled(static_cast<size_t>(alpha != 1.0 ? x_len : 1));
   const double* x_eff = x;
   double post_alpha = 1.0;
-  if (alpha != 1.0) {
-    double* xs = x_scaled.get();
-    bool all_normal = true;
-    for (int64_t j = 0; j < x_len; ++j) {
-      const double xj = x[j];
-      const double sx = alpha * xj;
-      xs[j] = sx;
-      if (xj != 0.0 && !std::isnormal(sx)) {
-        all_normal = false;
-        break;
-      }
-    }
-    if (all_normal) {
-      x_eff = xs;
-    } else {
-      post_alpha = alpha;
-    }
-  }
+  if (alpha != 1.0)
+    x_eff = scale_gemv_x(x, x_len, alpha, x_scaled.get(), post_alpha);
   if (!trans) {
     constexpr int64_t kRowStrip = 1024;
     const double ab_zero[2] = {1.0, 0.0};

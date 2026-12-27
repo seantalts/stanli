@@ -1127,31 +1127,7 @@ int64_t static_trips(const Module& m, const std::vector<OpId>& def_op,
       case OpKind::Concat:
       case OpKind::Reduce:
       case OpKind::DotRun:
-      case OpKind::CallKernel:
-      case OpKind::Rng:
-      case OpKind::TargetAdd:
-      case OpKind::Reject:
-      case OpKind::FatalError:
-      case OpKind::Print:
-      case OpKind::For:
-      case OpKind::While:
-      case OpKind::If:
-      case OpKind::Yield:
-      case OpKind::TapePushF64:
-      case OpKind::TapePopF64:
-      case OpKind::TapeReadF64:
-      case OpKind::TapePushTrip:
-      case OpKind::TapePopTrip:
-      case OpKind::TapeReadTrip:
-      case OpKind::TapePushBit:
-      case OpKind::TapePopBit:
-      case OpKind::TapeReadBit:
-      case OpKind::AdjZero:
-      case OpKind::AdjRead:
-      case OpKind::AdjAccum:
-      case OpKind::CheckIndex:
-      case OpKind::CustomVjp:
-      case OpKind::Count_:
+      default:
         return false;
     }
     return false;
@@ -1912,28 +1888,7 @@ bool ReverseAd::reads(const Op& op, uint8_t mask) const {
     case OpKind::CallKernel:
     case OpKind::Rng:
     case OpKind::TargetAdd:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
-    case OpKind::CustomVjp:
-    case OpKind::Count_:
+    default:
       return false;
   }
   return false;
@@ -2197,53 +2152,55 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
     case OpKind::Reduce:
     case OpKind::DotRun:
     case OpKind::CallKernel:
-    case OpKind::Rng:
-    case OpKind::TargetAdd:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
-    case OpKind::CustomVjp:
-    case OpKind::Count_:
+    default:
       return false;
   }
   return false;
 }
+
+namespace {
+RegionId region_lca(const FnInfo& info, RegionId a, RegionId b) {
+  while (a != b) {
+    if (info.region_depth[a.v] > info.region_depth[b.v])
+      a = info.region_parent[a.v];
+    else if (info.region_depth[b.v] > info.region_depth[a.v])
+      b = info.region_parent[b.v];
+    else {
+      a = info.region_parent[a.v];
+      b = info.region_parent[b.v];
+    }
+  }
+  return a;
+}
+
+template <typename CellClassFn>
+std::pair<std::vector<uint8_t>, std::vector<uint32_t>> build_reduce_skip_cells(
+    const Module& m, const std::vector<OpId>& reduction_ops, RegionId body,
+    CellClassFn&& cell_class_of) {
+  std::vector<uint8_t> red(m.num_ops(), 0);
+  std::vector<uint32_t> skip_cells;
+  auto add_skip = [&](uint32_t c) {
+    if (std::find(skip_cells.begin(), skip_cells.end(), c) == skip_cells.end())
+      skip_cells.push_back(c);
+  };
+  for (OpId r : reduction_ops) {
+    red[r.v] = 1;
+    const Op x = m.op(r);
+    for (int k = 0; k < x.n_out; ++k)
+      if (active(m, m.out(x, k))) add_skip(cell_class_of(m.out(x, k)));
+  }
+  for (size_t k = 1; k < m.region(body).args.size(); ++k)
+    if (active(m, m.region(body).args[k]))
+      add_skip(cell_class_of(m.region(body).args[k]));
+  return {std::move(red), std::move(skip_cells)};
+}
+}  // namespace
 
 void ReverseAd::assign_cells() {
   Function& fn = m_.functions[fn_idx_];
   class_id_.assign(m_.types.size(), kNone);
   fn.val_to_adj_cell.assign(m_.types.size(), kNone);
   fn.adj_cell_offset.clear();
-  auto lca = [&](RegionId a, RegionId b) {
-    while (a != b) {
-      if (info_.region_depth[a.v] > info_.region_depth[b.v])
-        a = info_.region_parent[a.v];
-      else if (info_.region_depth[b.v] > info_.region_depth[a.v])
-        b = info_.region_parent[b.v];
-      else {
-        a = info_.region_parent[a.v];
-        b = info_.region_parent[b.v];
-      }
-    }
-    return a;
-  };
   // Compute each cell class's LCA owning region across all its values.
   const size_t n_def = info_.def_region.size();
   std::vector<uint32_t> roots;
@@ -2258,7 +2215,7 @@ void ReverseAd::assign_cells() {
       roots.push_back(root);
       class_owner[root] = r;
     } else {
-      class_owner[root] = lca(class_owner[root], r);
+      class_owner[root] = region_lca(info_, class_owner[root], r);
     }
   }
   // A class that an If arm owns and a fused loop's forward adds to
@@ -2351,31 +2308,7 @@ bool ReverseAd::pullback(const Op& op) const {
       for (int k = 0; k < (int)op.aux; ++k) any_in |= act_in(k);
       return any_out && any_in;
     }
-    case OpKind::Const:
-    case OpKind::Arg:
-    case OpKind::Cmp:
-    case OpKind::Rng:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
-    case OpKind::Count_:
+    default:
       return false;
   }
   return false;
@@ -2567,34 +2500,7 @@ void ReverseAd::mark_reads(OpId oi) {
     case OpKind::Const:
     case OpKind::Arg:
     case OpKind::Cmp:
-    case OpKind::Cast:
-    case OpKind::Copy:
-    case OpKind::Broadcast:
-    case OpKind::Reshape:
-    case OpKind::Concat:
-    case OpKind::Rng:
-    case OpKind::TargetAdd:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
-    case OpKind::Count_:
+    default:
       break;
   }
 }
@@ -2662,39 +2568,7 @@ bool ReverseAd::remat_op(OpId oi) const {
              m_.sites[op.aux].backward == nullptr;
     case OpKind::Unary:
     case OpKind::Ternary:
-    case OpKind::Select:
-    case OpKind::Cast:
-    case OpKind::Copy:
-    case OpKind::Insert:
-    case OpKind::ScatterAdd:
-    case OpKind::Broadcast:
-    case OpKind::Reshape:
-    case OpKind::Concat:
-    case OpKind::Reduce:
-    case OpKind::DotRun:
-    case OpKind::Rng:
-    case OpKind::TargetAdd:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CustomVjp:
-    case OpKind::Count_:
+    default:
       return false;
   }
   return false;
@@ -2897,19 +2771,6 @@ void ReverseAd::plan_fused_loops() {
   };
   number(number, fn.body);
 
-  auto lca = [&](RegionId a, RegionId b) {
-    while (a != b) {
-      if (info_.region_depth[a.v] > info_.region_depth[b.v])
-        a = info_.region_parent[a.v];
-      else if (info_.region_depth[b.v] > info_.region_depth[a.v])
-        b = info_.region_parent[b.v];
-      else {
-        a = info_.region_parent[a.v];
-        b = info_.region_parent[b.v];
-      }
-    }
-    return a;
-  };
   std::vector<RegionId>& class_owner = class_owner_;
   std::vector<uint32_t>& class_max_ord = class_max_ord_;
   class_owner.assign(nv, RegionId{});
@@ -2922,7 +2783,8 @@ void ReverseAd::plan_fused_loops() {
     if (!class_owner[root].valid())
       class_owner[root] = info_.def_region[v];
     else
-      class_owner[root] = lca(class_owner[root], info_.def_region[v]);
+      class_owner[root] =
+          region_lca(info_, class_owner[root], info_.def_region[v]);
     class_max_ord[root] = std::max(class_max_ord[root], val_ord[v]);
   }
 
@@ -3540,24 +3402,15 @@ void ReverseAd::emit_reduce_forward(const ReduceLoop& rl, RegionId dst) {
     const RegionId body = op.region_id(0);
     clone_into(rl.tmpl, rr, /*emit_yield=*/false);
     b_.set_region(rr);
-    std::vector<uint8_t> red(m_.num_ops(), 0);
-    for (OpId r : rl.shape.reduction_ops) red[r.v] = 1;
-    std::vector<uint32_t> skip_cells;
+    const auto red_skip =
+        build_reduce_skip_cells(m_, rl.shape.reduction_ops, body,
+                                [&](ValueId v) { return cell_class(v); });
+    const auto& red = red_skip.first;
+    const auto& skip_cells = red_skip.second;
     auto has_skip = [&](uint32_t c) {
       return std::find(skip_cells.begin(), skip_cells.end(), c) !=
              skip_cells.end();
     };
-    auto add_skip = [&](uint32_t c) {
-      if (!has_skip(c)) skip_cells.push_back(c);
-    };
-    for (OpId r : rl.shape.reduction_ops) {
-      const Op x = m_.op(r);
-      for (int k = 0; k < x.n_out; ++k)
-        if (active(m_, m_.out(x, k))) add_skip(cell_class(m_.out(x, k)));
-    }
-    for (size_t k = 1; k < m_.region(body).args.size(); ++k)
-      if (active(m_, m_.region(body).args[k]))
-        add_skip(cell_class(m_.region(body).args[k]));
     const std::vector<OpId> ops = m_.region(body).ops;
     for (OpId boi : ops) {
       const Op x = m_.op(boi);
@@ -3661,24 +3514,15 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
     release(o);
   }
   if (seeds.empty()) return;
-  std::vector<uint8_t> red(m_.num_ops(), 0);
-  for (OpId r : rl.shape.reduction_ops) red[r.v] = 1;
-  std::vector<uint32_t> skip_cells;
+  const auto red_skip =
+      build_reduce_skip_cells(m_, rl.shape.reduction_ops, body,
+                              [&](ValueId v) { return cell_class(v); });
+  const auto& red = red_skip.first;
+  const auto& skip_cells = red_skip.second;
   auto has_skip = [&](uint32_t c) {
     return std::find(skip_cells.begin(), skip_cells.end(), c) !=
            skip_cells.end();
   };
-  auto add_skip = [&](uint32_t c) {
-    if (!has_skip(c)) skip_cells.push_back(c);
-  };
-  for (size_t k = 1; k < m_.region(body).args.size(); ++k)
-    if (active(m_, m_.region(body).args[k]))
-      add_skip(cell_class(m_.region(body).args[k]));
-  for (OpId r : rl.shape.reduction_ops) {
-    const Op x = m_.op(r);
-    for (int k = 0; k < x.n_out; ++k)
-      if (active(m_, m_.out(x, k))) add_skip(cell_class(m_.out(x, k)));
-  }
 
   const ValueId lo = pv(map, m_.in(op, 0)), hi = pv(map, m_.in(op, 1));
   const RegionId parent = b_.current_region();
@@ -4352,36 +4196,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     case OpKind::Binary:
     case OpKind::Ternary:
     case OpKind::Cmp:
-    case OpKind::Select:
-    case OpKind::Cast:
-    case OpKind::Copy:
-    case OpKind::Extract:
-    case OpKind::Gather:
-    case OpKind::ScatterAdd:
-    case OpKind::Broadcast:
-    case OpKind::Reshape:
-    case OpKind::Concat:
-    case OpKind::Reduce:
-    case OpKind::DotRun:
-    case OpKind::Rng:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
-    case OpKind::Count_:
+    default:
       break;
   }
   if (!pb_[oi.v]) return;
