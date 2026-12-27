@@ -2113,7 +2113,7 @@ struct SegTracer {
     if (src_slot < 0 || is_scatter_sum[(size_t)src_slot]) return false;
     if (dst_arr.valid() && overlay_slot_of(dst_arr) == src_slot) return false;
     const Op cmp_op = m.op(then_r.ops[idx++]);
-    if (!is_self_ne(cmp_op)) return false;
+    if (!is_self_ne(cmp_op) || m.in(cmp_op, 0) != sv) return false;
     const Op not_op = m.op(then_r.ops[idx++]);
     if (not_op.kind != OpKind::Unary || (UnaryOp)not_op.sub != UnaryOp::Not ||
         not_op.n_in != 1 || m.in(not_op, 0) != m.out(cmp_op, 0))
