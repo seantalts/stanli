@@ -5350,10 +5350,10 @@ void sym_cov_exp_bwd(KernelCtx& ctx) {
       const double xi = xcol[i];
       const double d = is_sq ? xi * xi : xi;
       const double v = kcol[i];
-      if (fast_a && std::isfinite(v) && (v == 0.0 || std::fabs(v) >= dmin) &&
+      if (fast_a && std::isfinite(v) && std::fabs(v) >= dmin &&
           std::isfinite(g) && std::isfinite(d)) {
         const double dt = g * v;
-        if (std::isfinite(dt)) {
+        if (std::isfinite(dt) && (g == 0.0 || std::fabs(dt) >= dmin)) {
           if (da_p) da_num += dt;
           if (dr_p) dr += -(dt * d);
           if (dxcol) dxcol[i] += (dt * neg_rho) * (is_sq ? (2.0 * xi) : 1.0);
@@ -5368,7 +5368,8 @@ void sym_cov_exp_bwd(KernelCtx& ctx) {
     }
   }
   if (da_p) {
-    if (fast_a && !std::isfinite(da_num)) {
+    if (fast_a && (!std::isfinite(da_num) ||
+                   (da_num != 0.0 && std::fabs(da_num) < dmin))) {
       double exact_da = 0.0;
       for (int64_t j = 0; j < n; ++j) {
         const double* xcol = x + j * n;
@@ -5535,11 +5536,12 @@ STANLI_LOOP_NOINLINE int collapse_sym_cov_exp_loops(Module& m,
       continue;
     const ValueId kv = m.in(k1, 2);
     ValueId mir_v = m.in(k2, 2);
+    OpId mir_d{};
     if (mir_v != kv) {
-      const OpId md = I.def(mir_v);
-      if (!md.valid() || m.op(md).kind != OpKind::Extract ||
-          m.op(md).n_in != 2 || m.in(m.op(md), 0) != m.out(k1, 0) ||
-          !is_col_major(m.in(m.op(md), 1), i_iv, j_iv, n))
+      mir_d = I.def(mir_v);
+      if (!mir_d.valid() || m.op(mir_d).kind != OpKind::Extract ||
+          m.op(mir_d).n_in != 2 || m.in(m.op(mir_d), 0) != m.out(k1, 0) ||
+          !is_col_major(m.in(m.op(mir_d), 1), i_iv, j_iv, n))
         continue;
     }
     const OpId kv_d = I.def(kv);
@@ -5614,8 +5616,10 @@ STANLI_LOOP_NOINLINE int collapse_sym_cov_exp_loops(Module& m,
         ibody_ok = (UnaryOp)op.sub == UnaryOp::Neg ||
                    (UnaryOp)op.sub == UnaryOp::Exp ||
                    (UnaryOp)op.sub == UnaryOp::Square;
+      else if (op.kind == OpKind::Extract)
+        ibody_ok = oi == xd || (mir_d.valid() && oi == mir_d);
       else
-        ibody_ok = op.kind == OpKind::Extract || op.kind == OpKind::Const;
+        ibody_ok = op.kind == OpKind::Const;
     }
     if (!ibody_ok) continue;
 

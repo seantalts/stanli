@@ -5462,12 +5462,15 @@ void test_runtime_reduce_local_acc_and_fma() {
 
 void test_collapse_sym_cov_exp_loops() {
   constexpr int kN = 4;
-  auto make_prog = [](bool is_sq, bool active_x, bool extra_check = false) {
-    return build([is_sq, active_x, extra_check](Builder& b) {
-      const ValueId x = b.param(Type::vec(kN * kN), /*data=*/!active_x);
+  auto make_prog = [](bool is_sq, bool active_x, bool extra_check = false,
+                      bool extra_extract = false, bool diag_depends_a = true) {
+    return build([is_sq, active_x, extra_check, extra_extract,
+                  diag_depends_a](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN * kN), true, active_x);
       const ValueId a = b.param(Type::scalar());
       const ValueId rho = b.param(Type::scalar());
-      const ValueId diag = add(b, a, b.constant(0.01));
+      const ValueId diag =
+          diag_depends_a ? add(b, a, b.constant(0.01)) : b.constant(0.01);
       const std::vector<double> zeros(kN * kN, 0.0);
       const ValueId k0 = b.constant_vec(zeros);
       const ValueId k_loop = b.for_loop(
@@ -5488,6 +5491,7 @@ void test_collapse_sym_cov_exp_loops() {
                       b.binary(BinaryOp::IMul, j01, i32(b, kN));
                   const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j01n);
                   if (extra_check) b.check_index(i32(b, 0), kN, "bad");
+                  if (extra_extract) b.extract(x, {i32(b, kN * kN)});
                   ValueId d = b.extract(x, {idx1});
                   if (is_sq) d = b.unary(UnaryOp::Square, d);
                   const ValueId v =
@@ -5566,6 +5570,50 @@ void test_collapse_sym_cov_exp_loops() {
                         "sym_cov_bad_chk");
   expect_count("sym_cov_bad_chk keeps For", count_for(bad_opt.m, bad_opt.fn),
                1);
+
+  // Extra unvalidated OOB Extract prevents collapsing and keeps throwing.
+  const Prog bad_ext_base = make_prog(false, false, false, true);
+  Prog bad_ext_opt = bad_ext_base;
+  pass_detail::collapse_idempotent_loops(bad_ext_opt.m, bad_ext_opt.fn,
+                                         nullptr);
+  assert_function_valid(bad_ext_opt.m, FuncId{bad_ext_opt.fn}, IrStage::High,
+                        "sym_cov_bad_ext");
+  expect_count("sym_cov_bad_ext keeps For",
+               count_for(bad_ext_opt.m, bad_ext_opt.fn), 1);
+  for (bool native : {false, true}) {
+    auto c0 = compile(bad_ext_base, native);
+    auto c1 = compile(bad_ext_opt, native);
+    std::vector<double> pt(kN * kN + 2, 1.0);
+    const Outcome o0 = evaluate(*c0, pt);
+    const Outcome o1 = evaluate(*c1, pt);
+    expect_true("sym_cov_bad_ext throws",
+                (o0.threw || o0.threw_double) && (o1.threw || o1.threw_double));
+    expect_true("sym_cov_bad_ext same error", o0.error == o1.error);
+  }
+
+  // Underflow of cached k = a * exp(-rho * d) to 0 while exp(-rho * d) is
+  // representable must fall back to std::exp so da is not erased to 0.
+  const Prog udf_base = make_prog(false, false, false, false, false);
+  Prog udf_opt = udf_base;
+  pass_detail::collapse_idempotent_loops(udf_opt.m, udf_opt.fn, nullptr);
+  assert_function_valid(udf_opt.m, FuncId{udf_opt.fn}, IrStage::High,
+                        "sym_cov_udf_da");
+  expect_count("sym_cov_udf_da collapses For", count_for(udf_opt.m, udf_opt.fn),
+               0);
+  std::vector<double> udf_pt(kN * kN, 1.0);
+  udf_pt.push_back(1e-100);  // a
+  udf_pt.push_back(600.0);   // rho
+  for (bool native : {false, true}) {
+    auto c0 = compile(udf_base, native);
+    auto c1 = compile(udf_opt, native);
+    const Outcome o0 = evaluate(*c0, udf_pt);
+    const Outcome o1 = evaluate(*c1, udf_pt);
+    expect_true("sym_cov_udf_da ok", !o0.threw && !o1.threw);
+    expect_match("sym_cov_udf_da lp", o1.lp, o0.lp, 1e-12);
+    expect_true("sym_cov_udf_da da > 0", o1.grad[kN * kN] > 0.0);
+    for (size_t g = 0; g < o0.grad.size(); ++g)
+      expect_match("sym_cov_udf_da grad", o1.grad[g], o0.grad[g], 1e-12);
+  }
 }
 
 }  // namespace
