@@ -282,9 +282,11 @@ def _check_binary_size_guardrails(
     anchor_text_bytes: int | None,
     max_text_multiplier: float,
     max_text_bytes: int | None,
-) -> tuple[dict[str, Any], list[str]]:
+    allow_partial: bool = False,
+) -> tuple[dict[str, Any], list[str], bool]:
   """Enforce nightly `.text` growth cap and absolute hard cap."""
   errs: list[str] = []
+  provisional_missing: list[str] = []
   if not _is_finite_num(max_nightly_text_growth_pct) or max_nightly_text_growth_pct < 0.0:
     errs.append(f"binary_size_invalid_nightly_growth_pct:{max_nightly_text_growth_pct}")
   if not _is_finite_num(max_text_multiplier) or max_text_multiplier < 1.0:
@@ -296,7 +298,12 @@ def _check_binary_size_guardrails(
   if max_text_bytes is not None and not _is_pos_int(max_text_bytes):
     errs.append(f"binary_size_invalid_max_bytes:{max_text_bytes}")
 
-  if cand_text is not None and (not _is_finite_num(cand_text) or cand_text <= 0):
+  if cand_text is None:
+    if allow_partial:
+      provisional_missing.append("provisional:binary_size_missing_candidate")
+    else:
+      errs.append("binary_size_missing_candidate")
+  elif not _is_finite_num(cand_text) or cand_text <= 0:
     errs.append(f"binary_size_invalid_candidate:{cand_text}")
   if base_text is not None and (not _is_finite_num(base_text) or base_text <= 0):
     errs.append(f"binary_size_invalid_baseline:{base_text}")
@@ -304,6 +311,11 @@ def _check_binary_size_guardrails(
   nightly_ref = night_start_text_bytes if _is_pos_int(night_start_text_bytes) else (
       int(base_text) if _is_finite_num(base_text) and base_text > 0 else None
   )
+  if nightly_ref is None:
+    if allow_partial:
+      provisional_missing.append("provisional:binary_size_missing_nightly_ref")
+    else:
+      errs.append("binary_size_missing_nightly_ref")
   nightly_limit: float | None = None
   nightly_growth_pct: float | None = None
   if (
@@ -342,9 +354,11 @@ def _check_binary_size_guardrails(
       "anchor_text_bytes": anchor_text_bytes,
       "max_text_multiplier": max_text_multiplier,
       "hard_cap_text_bytes": hard_cap,
-      "ok": len(errs) == 0,
+      "ok": len(errs) == 0 and len(provisional_missing) == 0,
   }
-  return info, errs
+  if provisional_missing:
+    return info, provisional_missing, True
+  return info, errs, False
 
 
 def evaluate_track(
@@ -883,7 +897,7 @@ def classify(
 
   # 3.5. Binary `.text` size hard guardrails (removed from Pareto frontier):
   #      at most +10% growth per overnight session and <= 2x anchor hard cap.
-  binary_size_info, bin_errs = _check_binary_size_guardrails(
+  binary_size_info, bin_msgs, bin_provisional = _check_binary_size_guardrails(
       _get(base, "simplicity", "library", "text_bytes"),
       _get(cand, "simplicity", "library", "text_bytes"),
       night_start_text_bytes=night_start_text_bytes,
@@ -891,10 +905,14 @@ def classify(
       anchor_text_bytes=anchor_text_bytes,
       max_text_multiplier=max_text_multiplier,
       max_text_bytes=max_text_bytes,
+      allow_partial=allow_partial,
   )
-  if bin_errs:
-    hard_fail = True
-    reasons.extend(bin_errs)
+  if bin_msgs:
+    if bin_provisional:
+      provisional = True
+    else:
+      hard_fail = True
+    reasons.extend(bin_msgs)
 
   gen = cand.get("generalization") or {}
   net_concepts = gen.get("net_concepts_delta")

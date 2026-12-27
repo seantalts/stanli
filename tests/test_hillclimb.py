@@ -725,6 +725,29 @@ class CompareScorecardTests(unittest.TestCase):
     self.assertEqual(r_max["verdict"], compare_scorecard.REJECT)
     self.assertTrue(any("binary_size_hard_cap:10900>10500" in r for r in r_max["reasons"]))
 
+    # Missing candidate or nightly reference fails closed unless allow_partial=True.
+    cand_no_text = _make_card(loc_total=9500)
+    cand_no_text["simplicity"]["library"]["text_bytes"] = None
+    r_miss_cand = compare_scorecard.classify(base, cand_no_text, heldout=_good_heldout())
+    self.assertEqual(r_miss_cand["verdict"], compare_scorecard.REJECT)
+    self.assertIn("binary_size_missing_candidate", r_miss_cand["reasons"])
+    self.assertFalse(r_miss_cand["binary_size_guardrail"]["ok"])
+
+    base_no_text = _make_card(loc_total=10000)
+    base_no_text["simplicity"]["library"]["text_bytes"] = None
+    r_miss_ref = compare_scorecard.classify(base_no_text, cand_ok, heldout=_good_heldout())
+    self.assertEqual(r_miss_ref["verdict"], compare_scorecard.REJECT)
+    self.assertIn("binary_size_missing_nightly_ref", r_miss_ref["reasons"])
+    self.assertFalse(r_miss_ref["binary_size_guardrail"]["ok"])
+
+    r_prov = compare_scorecard.classify(
+        base_no_text, cand_no_text, heldout=_good_heldout(), allow_partial=True
+    )
+    self.assertTrue(r_prov["provisional"])
+    self.assertFalse(r_prov["binary_size_guardrail"]["ok"])
+    self.assertIn("provisional:binary_size_missing_candidate", r_prov["reasons"])
+    self.assertIn("provisional:binary_size_missing_nightly_ref", r_prov["reasons"])
+
     # CLI flags enforce caps cleanly.
     with tempfile.TemporaryDirectory() as tmp:
       bp = pathlib.Path(tmp) / "base.json"
