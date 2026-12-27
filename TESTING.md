@@ -5,9 +5,9 @@ versions pinned in [`deps/pins.env`](deps/pins.env).
 
 ## TL;DR
 
-- **Whole-model parity:** <!--gen:testing_models-->418<!--/gen--> reference models
-  checked against CmdStan at 3 points each (<!--gen:testing_points-->1254<!--/gen-->
-  points, <!--gen:testing_values-->1,542,045<!--/gen--> values), plus 80-digit
+- **Whole-model parity:** <!--gen:testing_models-->429<!--/gen--> reference models
+  checked against CmdStan at 3 points each (<!--gen:testing_points-->1287<!--/gen-->
+  points, <!--gen:testing_values-->1,576,503<!--/gen--> values), plus 80-digit
   true-value checks on <!--gen:testing_truth_entries-->534<!--/gen--> entries
   across <!--gen:testing_truth_models-->96<!--/gen--> models.
 - **posteriordb match:** <!--gen:corpus_verified-->118/120<!--/gen-->
@@ -484,9 +484,9 @@ that lists its exceptions.
 
 ## Every model
 
-The main corpus has <!--gen:testing_models-->418<!--/gen--> models. We recorded CmdStan's
-answers at 3 points for each model. That makes <!--gen:testing_points-->1254<!--/gen--> points
-and <!--gen:testing_values-->1,542,045<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
+The main corpus has <!--gen:testing_models-->429<!--/gen--> models. We recorded CmdStan's
+answers at 3 points for each model. That makes <!--gen:testing_points-->1287<!--/gen--> points
+and <!--gen:testing_values-->1,576,503<!--/gen--> values. CmdStan rejects <!--gen:testing_rejected_points-->9<!--/gen-->
 of the points.
 
 The ledger stores [true values](#true-values) for <!--gen:testing_truth_entries-->534<!--/gen-->
@@ -502,8 +502,9 @@ against them.
 | rethinking | 62 | 20 |
 | cogmod | 22 | 11 |
 | ctsem | 3 | 0 |
-| examplemodels | 23 | 7 |
+| examplemodels | 27 | 7 |
 | stanguide | 6 | 0 |
+| casestudies | 7 | 0 |
 | oncobayes2 | 3 | 1 |
 | rstanarm | 4 | 1 |
 | multinma | 2 | 0 |
@@ -519,7 +520,7 @@ against them.
 | bayesdfa | 2 | 1 |
 | rmsb | 2 | 0 |
 | regressions | 14 | 0 |
-| all | 418 | 96 |
+| all | 429 | 96 |
 <!--/gen-->
 
 The models come from posteriordb, brms formulas, the code of Statistical
@@ -931,6 +932,7 @@ table and those files disagree.
 | `ctsem_ctsm_400` | ctsem | 1621 | 4968 | 6.18 | 0.69 |  |  | 0.96 | 0.96 | 1e-9 |  |
 | `ctsem_ctsm_post4_100` | ctsem | 580 | 4929 | 3.52 | 0.52 |  |  | 2.0e304 | 2.0e304 | 1e-9 |  |
 | `examplemodels_arch1` | examplemodels | 3 | 3 | 0.72 | 0.72 | 0.34 | 0.34 | 0.13 | 0.13 | 1e-9 |  |
+| `examplemodels_bym2_islands` | examplemodels | 116 | 284 |  |  |  |  |  |  | 1e-9 |  |
 | `examplemodels_cjs_cov_raneff` | examplemodels | 23 | 16574 | 3.20 | 0.42 | 2.27 | 1.79 | 1.1e302 | 1.1e302 | gradient 10 from the true value |  |
 | `examplemodels_cjs_mnl_ran` | examplemodels | 21 | 0 | 0.29 | 0.94 | 0.47 | 0.26 |  |  | 1e-9 |  |
 | `examplemodels_covid_sens_spec` | examplemodels | 23 | 41 | 1.31 | 0.64 | 0.05 | 0.07 | 0.38 | 0.23 | outputs 10 from the true value |  |
@@ -945,9 +947,12 @@ table and those files disagree.
 | `examplemodels_mr_ss` | examplemodels | 2 | 19602 | 14.7 | 14.4 | 277 | 110 | 0.14 | 0.14 | gradient 233 from the true value |  |
 | `examplemodels_ms` | examplemodels | 6 | 72036 | 7.19 | 1.01 | 36.4 | 13.2 | 0.18 | 0.19 | gradient 37 from the true value |  |
 | `examplemodels_ode_one_comp_mm` | examplemodels | 4 | 44 |  |  |  |  |  |  | 1e-9 |  |
+| `examplemodels_planetary_motion` | examplemodels | 1 | 241 |  |  |  |  |  |  | 1e-9 |  |
 | `examplemodels_probit_multi_good` | examplemodels | 2038 | 2064 | 87.8 | 0.57 |  |  | 0.23 | 0.22 | lp 10 from the true value |  |
 | `examplemodels_radon_group` | examplemodels | 92 | 92 | 4.99 | 4.33 | 0.09 | 0.07 | 0.92 | 0.97 | 1e-9 |  |
+| `examplemodels_reduce_sum_redcard` | examplemodels | 2 | 2 |  |  |  |  |  |  | 1e-9 |  |
 | `examplemodels_roaches_overdispersion` | examplemodels | 267 | 267 | 3.05 | 3.05 | 0.01 | 0.01 | 0.41 | 0.41 | 1e-9 |  |
+| `examplemodels_sir_negbin` | examplemodels | 3 | 62 |  |  |  |  |  |  | 1e-9 |  |
 | `examplemodels_ssm` | examplemodels | 28 | 55 | 1.92 | 2.17 | 1.13 | 1.13 | 0.33 | 0.33 | 1e-9 |  |
 | `examplemodels_stagnant2` | examplemodels | 5 | 5 | 0.26 | 0.93 | 0.52 | 0.36 | 46.1 | 25.5 | outputs 356 from the true value |  |
 | `examplemodels_stochvol_optimized` | examplemodels | 503 | 1003 | 1.05 | 0.71 |  |  | 9.3e302 | 6.0e268 | outputs 10 from the true value |  |
@@ -959,6 +964,13 @@ table and those files disagree.
 | `stanguide_integrate_1d_normal` | stanguide | 3 | 3 |  |  |  |  |  |  | 1e-9 |  |
 | `stanguide_map_rect_logistic` | stanguide | 2 | 2 |  |  |  |  |  |  | 1e-9 |  |
 | `stanguide_ode_adjoint` | stanguide | 5 | 5 |  |  |  |  |  |  | 1e-9 | known mismatch in grad[1], grad[2], grad[5], which have their own relative limit |
+| `casestudies_birthdays_hsgp` | casestudies | 41 | 5892 |  |  |  |  |  |  | 1e-9 |  |
+| `casestudies_gumbel_copula` | casestudies | 5 | 6 |  |  |  |  |  |  | 1e-9 |  |
+| `casestudies_mixedsolver_twocpt` | casestudies | 11 | 305 |  |  |  |  |  |  | 1e-9 |  |
+| `casestudies_mvgam_beta_var` | casestudies | 148 | 257 |  |  |  |  |  |  | 1e-9 |  |
+| `casestudies_scr_marginalized` | casestudies | 3 | 3325 |  |  |  |  |  |  | 1e-9 |  |
+| `casestudies_splines_b_spline` | casestudies | 15 | 127 |  |  |  |  |  |  | 1e-9 |  |
+| `casestudies_stanecon_joint_iv` | casestudies | 13 | 616 |  |  |  |  |  |  | 1e-9 |  |
 | `oncobayes2_blrm_exnex_combo2` | oncobayes2 | 52 | 143 | 0.71 | 0.37 | 0.09 | 0.09 | 0.15 | 0.15 | 1e-9 |  |
 | `oncobayes2_blrm_exnex_combo3` | oncobayes2 | 99 | 271 | 1.37 | 1.07 | 0.53 | 0.49 | 0.41 | 0.35 | outputs 14 from the true value |  |
 | `oncobayes2_blrm_exnex_sa` | oncobayes2 | 9 | 23 |  |  |  |  |  |  | 1e-9 |  |
@@ -1071,7 +1083,7 @@ To run the post-merge jobs on a branch, use
 
 | check | compares | against | when | cannot see |
 | --- | --- | --- | --- | --- |
-| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->418<!--/gen--> models at 3 points | recorded CmdStan values and stored true values, as [the replay](#the-rule) checks them | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and values without a true value beyond 1e-9 |
+| [corpus replay](#every-model) | log density, gradient and `write_array` rows of <!--gen:testing_models-->429<!--/gen--> models at 3 points | recorded CmdStan values and stored true values, as [the replay](#the-rule) checks them | PR on Linux x86-64, and on macOS arm64 when the PR can change its values. Post-merge on macOS arm64 and x86-64, Linux aarch64 and Linux GCC | parameter values away from the 3 points, anything on Windows, and values without a true value beyond 1e-9 |
 | [local corpus replays](#the-local-corpora) | log density, gradient and outputs of the function, signature, fixture and other local models | recorded CmdStan values | PR (CTest). On Windows x64, PRs run 10 of the 74 signature models and post-merge runs all of them | signatures and sizes the generators exclude |
 | [stanc3 good models](#stan-language-coverage) | the 1,382 models in stanc3's `good` integration tests at up to 5 points | recorded CmdStan values and messages, within 1e-9, with a ledger of known differences | PR (CTest) | models whose generated data CmdStan rejects |
 | [stanc3 bad models](#stan-language-coverage) | compile errors of the 1,200 models in stanc3's `bad` integration tests | stanc3's expected output, with a ledger of known differences | PR (CTest) | |

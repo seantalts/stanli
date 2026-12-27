@@ -126,7 +126,7 @@ jobs:
               tests/ulp_ledger.json|docs/internal/artifacts/corpus-refs*.json.gz) echo true ;;
               .github/macos/*|.github/actions/*|.github/workflows/wheels.yml) echo true ;;
               tests/brms/*|tests/rethinking/*|tests/cogmod/*|tests/ctsem/*) echo true ;;
-              tests/examplemodels/*|tests/stanguide/*|tests/educational/*) echo true ;;
+              tests/examplemodels/*|tests/stanguide/*|tests/educational/*|tests/casestudies/*) echo true ;;
               tests/regressions/*|tests/oncobayes2/*|tests/rstanarm/*) echo true ;;
               tests/multinma/*|tests/epinow2/*|tests/mlumr/*|tests/rbioacc/*) echo true ;;
               tests/beeguts/*|tests/hdbayes/*|tests/ecoensemble/*|tests/hbayesdm/*) echo true ;;

@@ -140,13 +140,25 @@ as test inputs. Each directory's `licenses/` holds the license text.
   James A. Martindale, Michael J. Thomson, Thomas I. J. Bartos and Luke E. K.
   Broadbent. The model has no `#include` and is copied as published.
 
-Also in the repository, not in the binary: `tests/examplemodels/` holds 23
-programs from stan-dev/example-models at commit `e5b7d9e2`, unchanged, with
-their data. The repository's README places the examples under the new BSD
-license unless a directory says otherwise; the `BPA/` directory carries
-BSD-3-Clause, Copyright (c) 2016 Hiroki Itô, and `jupyter/sum-to-zero/` carries
-BSD-3-Clause for its code, Copyright (c) 2018-2022 Stan Development Team and
-their assignees. The license texts are in `tests/examplemodels/licenses/`.
+Also in the repository, not in the binary: `tests/examplemodels/` holds 27
+programs from stan-dev/example-models (23 from commit `e5b7d9e2` plus four
+case-study examples: `bym2_islands`, `planetary_motion`, `reduce_sum_redcard`,
+and `sir_negbin`), unchanged, with their data. The repository's README places
+the examples under the new BSD license unless a directory says otherwise; the
+`BPA/` directory carries BSD-3-Clause, Copyright (c) 2016 Hiroki Itô, and
+`jupyter/sum-to-zero/` carries BSD-3-Clause for its code, Copyright (c)
+2018-2022 Stan Development Team and their assignees. The license texts are in
+`tests/examplemodels/licenses/`.
+
+Also in the repository, not in the binary: `tests/casestudies/` holds seven
+permissively licensed (`BSD-3-Clause`, `MIT`, `CC0-1.0`) Stan case-study and
+package models (`avehtari/casestudies` Birthdays HSGP, `charlesm93/MixedSolver`
+2-compartment PK/PD, Milad Kharratzadeh's *Splines In Stan*,
+`khakieconomics/stanecon_short_course` joint IV, `mbjoseph/scr-stan` spatial
+capture-recapture, `nicholasjclark/mvgam` stationary VAR + `beta_proportion`
+dynamic GAM, and `spinkney/helpful_stan_functions` Gumbel copula), used as test
+inputs. Upstream attribution and license texts are in `tests/casestudies/README.md`
+and `tests/casestudies/licenses/`.
 
 Also in the repository, not in the binary: `tests/stanguide/` holds six code
 blocks from the Stan User's Guide (stan-dev/docs at commit `b07b2a99`, whose

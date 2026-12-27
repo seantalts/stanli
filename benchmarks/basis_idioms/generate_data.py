@@ -354,6 +354,48 @@ def generate_preset(preset, params, seed=DEFAULT_SEED, key=""):
         "hi": hi,
         "y": [round(rng.uniform(lo + 0.2, hi - 0.2), 6) for _ in range(n)],
     }
+  if preset == "vec2_y":
+    return {"y": [float(v) for v in params["y"]]}
+  if preset == "mat_a_y":
+    n = params["n"]
+    a_mat = _mat(rng, n, n, scale=0.25)
+    for i in range(n):
+      a_mat[i][i] = round(a_mat[i][i] + 0.5 + 0.05 * i, 6)
+    return {"n": n, "A": a_mat, "y": _vec(rng, n)}
+  if preset == "hmm_series_y":
+    t, k = params["T"], params["K"]
+    means = [-1.5 + 3.0 * j / max(1, k - 1) for j in range(k)]
+    state = 0
+    y = []
+    for _ in range(t):
+      if rng.random() < 0.2:
+        state = (state + 1) % k
+      y.append(round(means[state] + rng.gauss(0.0, 0.5), 6))
+    return {"T": t, "K": k, "y": y}
+  if preset == "dirichlet_multinomial_reg":
+    n, k = params["N"], params["K"]
+    x = _vec(rng, n)
+    alpha = [rng.gauss(0.0, 0.3) for _ in range(k)]
+    beta = [rng.gauss(0.0, 0.3) for _ in range(k)]
+    y = []
+    for xi in x:
+      logits = [alpha[j] + beta[j] * xi for j in range(k)]
+      mx = max(logits)
+      ws = [math.exp(v - mx) for v in logits]
+      tot = sum(ws)
+      counts = [0] * k
+      for _ in range(20):
+        u = rng.random() * tot
+        acc = 0.0
+        idx = k - 1
+        for j, w in enumerate(ws):
+          acc += w
+          if u <= acc:
+            idx = j
+            break
+        counts[idx] += 1
+      y.append(counts)
+    return {"N": n, "K": k, "y": y, "x": x}
   raise ValueError(f"unknown data preset: {preset}")
 
 

@@ -1070,6 +1070,55 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "casestudies_birthdays_hsgp": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 42,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "casestudies_gumbel_copula": {
+  "max_rel": 1.5843545528476573e-15,
+  "max_ulp": 13,
+  "n_values": 6,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "casestudies_mixedsolver_twocpt": {
+  "max_rel": 0.0,
+  "max_ulp": 0,
+  "n_values": 12,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "casestudies_mvgam_beta_var": {
+  "max_rel": 2.4424906541753444e-15,
+  "max_ulp": 416,
+  "n_values": 149,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "casestudies_scr_marginalized": {
+  "max_rel": 9.580548015444951e-15,
+  "max_ulp": 50,
+  "n_values": 4,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "casestudies_splines_b_spline": {
+  "max_rel": 3.440153800917581e-16,
+  "max_ulp": 12,
+  "n_values": 16,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "casestudies_stanecon_joint_iv": {
+  "max_rel": 1.3367633972697747e-15,
+  "max_ulp": 7,
+  "n_values": 14,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "ch09_m5_8s": {
   "max_rel": 7.231788047468669e-16,
   "max_ulp": 4,
@@ -1798,6 +1847,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "examplemodels_bym2_islands": {
+  "max_rel": 1.3689220626508716e-15,
+  "max_ulp": 10,
+  "n_values": 117,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "examplemodels_cjs_cov_raneff": {
   "max_rel": 1.7718825273580923e-15,
   "max_ulp": 14,
@@ -1896,6 +1952,13 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "examplemodels_planetary_motion": {
+  "max_rel": 1.540876966509898e-14,
+  "max_ulp": 102,
+  "n_values": 2,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "examplemodels_probit_multi_good": {
   "max_rel": 1.7210946806609115e-15,
   "max_ulp": 4096,
@@ -1910,10 +1973,24 @@
   "point": 0,
   "status": "VERIFIED"
  },
+ "examplemodels_reduce_sum_redcard": {
+  "max_rel": 1.1322207023408625e-14,
+  "max_ulp": 76,
+  "n_values": 3,
+  "point": 0,
+  "status": "VERIFIED"
+ },
  "examplemodels_roaches_overdispersion": {
   "max_rel": 0.0,
   "max_ulp": 0,
   "n_values": 268,
+  "point": 0,
+  "status": "VERIFIED"
+ },
+ "examplemodels_sir_negbin": {
+  "max_rel": 1.1665689730773436e-16,
+  "max_ulp": 1,
+  "n_values": 4,
   "point": 0,
   "status": "VERIFIED"
  },

@@ -3,9 +3,11 @@
 [stan-dev/example-models](https://github.com/stan-dev/example-models) is the
 Stan project's collection of worked examples: the programs of Gelman and
 Hill's regression book, Kéry and Schaub's population analysis book, the BUGS
-examples, and case-study notebooks. This directory has 23 of them. They fill
+examples, and case-study notebooks. This directory has 27 of them. They fill
 gaps that the other collections leave: `gaussian_dlm_obs`, `hmm_marginal`,
-`sum_to_zero_vector`, `offset` and `multiplier`, capture-recapture models
+`sum_to_zero_vector`, `offset` and `multiplier`, `reduce_sum`, disconnected-graph
+BYM2 spatial ICAR, coupled Hamiltonian (`integrate_ode_bdf`) and SIR (`integrate_ode_rk45`)
+ODEs, capture-recapture models
 other than posteriordb's, state-space and volatility models, item response
 models from a source other than posteriordb, and a regression whose branch
 depends on a parameter.
@@ -44,6 +46,7 @@ upstream `misc/dlm/README.md` says. `dlm_nile` is the annual Nile flow series
 | Entry | Upstream program | Data | Data size | What it reaches |
 | --- | --- | --- | ---: | --- |
 | `examplemodels_arch1` | `misc/garch/arch1.stan` | `misc/garch/arch1.data.json` | 2.0 kB | ARCH(1) as a loop over time |
+| `examplemodels_bym2_islands` | `knitr/car-iar-poisson/update_2021_02/bym2_islands.stan` | `scotland_islands.data.json` + `scotland_lip.data.json` | 4.2 kB | disconnected-graph spatial BYM2/ICAR with `standard_icar_disconnected_lpdf` and isolated islands |
 | `examplemodels_cjs_cov_raneff` | `BPA/Ch.07/cjs_cov_raneff.stan` | `BPA/Ch.07/cjs_cov_raneff.data.json` | 19.2 kB | Cormack-Jolly-Seber capture-recapture with a covariate and random effects, a user-defined function, loops with branches |
 | `examplemodels_cjs_mnl_ran` | `BPA/Ch.07/cjs_mnl_ran.stan` | `BPA/Ch.07/cjs_mnl_ran.data.json` | 1.2 kB | capture-recapture with multinomial-logit parameters; `multinomial_rng` in generated quantities |
 | `examplemodels_covid_sens_spec` | `jupyter/covid-inf-rate/stan/hier_sens_spec_offset_mult.stan` | `jupyter/covid-inf-rate/data/santa_clara_all.data.json` | 0.3 kB | `offset` and `multiplier` on two vectors, `binomial_logit` |
@@ -58,9 +61,12 @@ upstream `misc/dlm/README.md` says. `dlm_nile` is the annual Nile flow series
 | `examplemodels_mr_ss` | `BPA/Ch.08/mr_ss.stan` | `BPA/Ch.08/mr_ss.data.json` | 35.8 kB | capture-recapture in state-space form, a user-defined function, loops with branches |
 | `examplemodels_ms` | `BPA/Ch.09/ms.stan` | `BPA/Ch.09/ms.data.json` | 19.3 kB | multi-state capture-recapture, a user-defined function, loops with branches |
 | `examplemodels_ode_one_comp_mm` | `knitr/convert-odes/one_comp_mm_elim_abs.stan` | `knitr/convert-odes/one_comp_mm_elim_abs.data.json` | 0.5 kB | one-compartment pharmacokinetics with Michaelis-Menten elimination, `ode_bdf` (stiff solver) |
+| `examplemodels_planetary_motion` | `knitr/planetary_motion/model/planetary_motion.stan` | simulated orbit (40 steps) | 0.9 kB | coupled Hamiltonian orbital ODE solved via `integrate_ode_bdf` |
 | `examplemodels_probit_multi_good` | `misc/multivariate-probit/probit-multi-good.stan` | `misc/multivariate-probit/probit-multi-good.data.json` | 88.7 kB | multivariate probit, `cholesky_factor_corr`, uniform latent parameters mapped through `Phi` and `inv_Phi` |
 | `examplemodels_radon_group` | `ARM/Ch.12/radon_group.stan` | `ARM/Ch.12/radon_group.data.json` | 34.3 kB | `offset` and `multiplier` on vectors, `normal_id_glm` |
+| `examplemodels_reduce_sum_redcard` | `knitr/reduce-sum/logistic1.stan` | 2,000-row subset of `knitr/reduce-sum/redcard_input.R` | 22.5 kB | real-scale `reduce_sum` partial-sum callback over `binomial_logit_lupmf` |
 | `examplemodels_roaches_overdispersion` | `ARM/Ch.8/roaches_overdispersion.stan` | `ARM/Ch.8/roaches_overdispersion.data.json` | 5.1 kB | `multiplier` on a vector of observation-level effects, `poisson_log_glm` |
+| `examplemodels_sir_negbin` | `knitr/disease_transmission/sir_negbin.stan` | 1978 English boarding-school influenza counts | 0.2 kB | compartmental SIR ODE (`integrate_ode_rk45`) with negative binomial observations |
 | `examplemodels_ssm` | `BPA/Ch.05/ssm.stan` | `BPA/Ch.05/ssm.data.json` | 0.5 kB | state-space population model, latent growth rates as parameters |
 | `examplemodels_stagnant2` | `bugs_examples/vol2/stagnant/stagnant2.stan` | `bugs_examples/vol2/stagnant/stagnant2.data.json` | 0.4 kB | regression with a change point as a continuous parameter; the branch `x[n] < x_change` depends on a parameter |
 | `examplemodels_stochvol_optimized` | `misc/moving-avg/stochastic-volatility-optimized.stan` | `misc/moving-avg/stochastic-volatility-optimized.data.json` | 9.7 kB | stochastic volatility with a non-centered latent log volatility |
@@ -90,6 +96,7 @@ byte for byte.
 | Entry | SHA-256 |
 | --- | --- |
 | `examplemodels_arch1` | `64c34747a5924a1dc8cd3d9587ce58564bb5c186043c431fd1565f466faec80c` |
+| `examplemodels_bym2_islands` | `ab783e87e099b8bc448d6542ba275c29d276b7f1d7854532a33d55ff31c2e956` |
 | `examplemodels_cjs_cov_raneff` | `e8d3fdf865ebdc4c75a35f432f2ab0fb793796af870b818accd23f425c2ea175` |
 | `examplemodels_cjs_mnl_ran` | `57262f6466453a56f0ba7f6d1d2a4541772a4e5ced3cd41881051182405526c5` |
 | `examplemodels_covid_sens_spec` | `81459c68a45c6012402d2ef8635a6ebdd49641030362db8c50e1eb91229f48bc` |
@@ -104,9 +111,12 @@ byte for byte.
 | `examplemodels_mr_ss` | `859cfb84a208bf8835a36aa17471a9dec1ab16a840159a7d8eb74485f4d8e075` |
 | `examplemodels_ms` | `0970a780df0b6fe1888368b39b120180da3756a6d624a5b5f7a5e5f728f9368f` |
 | `examplemodels_ode_one_comp_mm` | `b820d37230de26f03e4da509c1424253a369668261530dd6c2aef2cf4e0c04c9` |
+| `examplemodels_planetary_motion` | `01fa13686e9ef4ae709d45ab0e0a69557084e883a994d16a023d382d899a9588` |
 | `examplemodels_probit_multi_good` | `378d53e701807e3479632d0e7e7ced077fe2bdfceb602e86b5baefa93a0c55be` |
 | `examplemodels_radon_group` | `4d4a9e50d44e5425ce54f2f74242ca6f267336d31e6b8a8ab252f17bb16b2569` |
+| `examplemodels_reduce_sum_redcard` | `b4e847fb3445defe27edb83f1102420e239357768d124eca6594ad866bc40d85` |
 | `examplemodels_roaches_overdispersion` | `0e5671b817bda564e30c29a4f2524fc56ec8f87ef527c23f88a1cde958f67fce` |
+| `examplemodels_sir_negbin` | `17ca39f2219953fe2c83c436f6e4faafc5b15b84c9daa8710068a57db8b6c5cb` |
 | `examplemodels_ssm` | `5d125129cd1b904a3384041980626e7e6638e5f17275481182e8b32b23121fe9` |
 | `examplemodels_stagnant2` | `5600076b4b3a9bd1ca78a03defd3e18f7f5f8ea98b828da98d1ed9aafe3058b6` |
 | `examplemodels_stochvol_optimized` | `3357e1655dfbadf203ce5a3f19e4f0a045993a364d7da6426513e586c2e261c4` |

@@ -18,7 +18,7 @@ CRAN_PACKAGES = ("oncobayes2", "rstanarm", "multinma", "epinow2", "mlumr",
                  "rbioacc", "beeguts", "hdbayes", "ecoensemble", "hbayesdm", "bmgarch",
                  "walker", "bayesdfa", "rmsb")
 LOCAL_COLLECTIONS = ("brms", "rethinking", "cogmod", "ctsem",
-                     "examplemodels", "stanguide") + CRAN_PACKAGES
+                     "examplemodels", "stanguide", "casestudies") + CRAN_PACKAGES
 GROUPS = {"teaching": {"educational", "rethinking", "brms"},
           "cran": set(CRAN_PACKAGES)}
 COLLECTIONS = ("all", "posteriordb", "educational", *LOCAL_COLLECTIONS,
