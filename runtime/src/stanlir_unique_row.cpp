@@ -12,7 +12,6 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 namespace stanli {
@@ -275,7 +274,7 @@ class UniqueRows {
     if (op.kind != OpKind::CallKernel ||
         (KernelCall)op.sub != KernelCall::Forward || op.n_out != 1 ||
         op.n_regions != 0 || (op.flags & kEffect) ||
-        in_loop_[region_of_[oi.v].v] || fallback_.count(region_of_[oi.v].v) ||
+        in_loop_[region_of_[oi.v].v] || is_fallback(region_of_[oi.v].v) ||
         len(m_.out(op, 0)) != 1)
       return false;
     const KernelSite& s = m_.site(op.site_id());
@@ -772,7 +771,7 @@ class UniqueRows {
     std::vector<OpId> with = std::move(m_.region(tmp).ops);
     m_.region(tmp).ops.clear();
     splice(home, t.op, t.moved, with);
-    fallback_.insert(re.v);
+    fallback_.push_back(re.v);
     if (debug_env("STANLI_UNIQUE_ROW_DIAG"))
       emit_diagnosticf("[unique_rows] collapse %s%s N=%lld P=%lld U=%lld",
                        opcode_name(m_.site(op.site_id()).opcode),
@@ -786,7 +785,7 @@ class UniqueRows {
   bool dedupe(OpId oi) {
     int64_t N, P;
     if (!matvec(oi, &N, &P) || N < kMinRows || in_loop_[region_of_[oi.v].v] ||
-        fallback_.count(region_of_[oi.v].v))
+        is_fallback(region_of_[oi.v].v))
       return false;
     const Op op = m_.op(oi);
     const double* X = values(m_.in(op, 0));
@@ -866,7 +865,7 @@ class UniqueRows {
     std::vector<OpId> with = std::move(m_.region(tmp).ops);
     m_.region(tmp).ops.clear();
     splice(region_of_[oi.v], oi, {}, with);
-    fallback_.insert(re.v);
+    fallback_.push_back(re.v);
     if (debug_env("STANLI_UNIQUE_ROW_DIAG"))
       emit_diagnosticf("[unique_rows] product N=%lld P=%lld U=%lld",
                        (long long)N, (long long)P, (long long)U);
@@ -880,8 +879,11 @@ class UniqueRows {
   std::vector<RegionId> region_of_;
   std::vector<uint8_t> in_loop_;
   std::vector<OpId> order_;
+  bool is_fallback(uint32_t r) const {
+    return std::find(fallback_.begin(), fallback_.end(), r) != fallback_.end();
+  }
   // The else regions of the rewritten terms: their original ops stay.
-  std::unordered_set<uint32_t> fallback_;
+  std::vector<uint32_t> fallback_;
 };
 
 }  // namespace

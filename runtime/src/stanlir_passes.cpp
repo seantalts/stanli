@@ -3132,6 +3132,41 @@ const double* static_buffer_of(const Module& m, const FnInfo& I, ValueId v,
   return nullptr;
 }
 
+[[gnu::noinline]] ValueId ps_add_value(Module& m, Type t) {
+  return add_value(m, t);
+}
+
+[[gnu::noinline]] OpId ps_add_op(Module& m, OpKind kind, uint16_t sub,
+                                 std::initializer_list<ValueId> ins,
+                                 std::initializer_list<ValueId> outs,
+                                 uint32_t aux = 0, uint8_t law = 0,
+                                 uint8_t flags = 0) {
+  return add_op(m, kind, sub, ins, outs, aux, law, flags);
+}
+
+[[gnu::noinline]] ValueId ps_emit_const(Module& m, std::vector<OpId>& out,
+                                        Type t, const double* vals) {
+  const auto [op, v] = new_const(m, t, vals);
+  out.push_back(op);
+  return v;
+}
+
+[[gnu::noinline]] ValueId ps_emit_val_op(Module& m, std::vector<OpId>& out,
+                                         Type t, OpKind kind, uint16_t sub,
+                                         std::initializer_list<ValueId> ins,
+                                         uint32_t aux = 0, uint8_t law = 0,
+                                         uint8_t flags = 0) {
+  const ValueId v = add_value(m, t);
+  out.push_back(add_op(m, kind, sub, ins, {v}, aux, law, flags));
+  return v;
+}
+
+[[gnu::noinline]] uint32_t ps_push_site(Module& m, KernelSite&& ks) {
+  const uint32_t idx = static_cast<uint32_t>(m.sites.size());
+  m.sites.push_back(std::move(ks));
+  return idx;
+}
+
 // Emits a pure scalar I1 value testing that every element of `v` satisfies
 // `|v[i]| <= bound` (when `strict` is false) or `|v[i]| < bound` (when
 // `strict` is true, e.g. bound = +Inf for all_finite). NaN always fails.
@@ -3139,31 +3174,23 @@ ValueId emit_vec_abs_bound_check(Module& m, ValueId v, double bound,
                                  bool strict, vector<OpId>& out_ops) {
   const int64_t n = len(m, v);
   const CmpOp cmp = strict ? CmpOp::Lt : CmpOp::Le;
-  const auto [c_bound_op, c_bound] = new_const(m, Type::scalar(), &bound);
-  out_ops.push_back(c_bound_op);
+  const ValueId c_bound = ps_emit_const(m, out_ops, Type::scalar(), &bound);
   Type i1_t = Type::scalar(Elem::I1);
   if (n == 0) {
     const double d_true = 1.0;
-    const auto [c_true_op, c_true] = new_const(m, i1_t, &d_true);
-    out_ops.push_back(c_true_op);
-    return c_true;
+    return ps_emit_const(m, out_ops, i1_t, &d_true);
   }
   if (n == 1) {
-    const ValueId av = add_value(m, Type::scalar());
-    out_ops.push_back(
-        add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Fabs, {v}, {av}));
-    const ValueId ok = add_value(m, i1_t);
-    out_ops.push_back(
-        add_op(m, OpKind::Cmp, (uint16_t)cmp, {av, c_bound}, {ok}));
-    return ok;
+    const ValueId av = ps_emit_val_op(m, out_ops, Type::scalar(), OpKind::Unary,
+                                      (uint16_t)UnaryOp::Fabs, {v});
+    return ps_emit_val_op(m, out_ops, i1_t, OpKind::Cmp, (uint16_t)cmp,
+                          {av, c_bound});
   }
   const double d_lo = 0.0;
   const double d_hi = static_cast<double>(n - 1);
   Type i32_t = Type::scalar(Elem::I32);
-  const auto [c_lo_op, c_lo] = new_const(m, i32_t, &d_lo);
-  const auto [c_hi_op, c_hi] = new_const(m, i32_t, &d_hi);
-  out_ops.push_back(c_lo_op);
-  out_ops.push_back(c_hi_op);
+  const ValueId c_lo = ps_emit_const(m, out_ops, i32_t, &d_lo);
+  const ValueId c_hi = ps_emit_const(m, out_ops, i32_t, &d_hi);
 
   if (n >= 16 && n <= std::numeric_limits<int32_t>::max()) {
     // Use an Elem::I32 violation count (`bad += select(in_range, 0, 1);
@@ -3171,70 +3198,59 @@ ValueId emit_vec_abs_bound_check(Module& m, ValueId v, double bound,
     // and codegen keep the fast vector/scalar path. NaN fails `cmp` and counts
     // as a violation.
     const double d_one = 1.0;
-    const auto [c_one_op, c_one] = new_const(m, i32_t, &d_one);
-    out_ops.push_back(c_one_op);
+    const ValueId c_one = ps_emit_const(m, out_ops, i32_t, &d_one);
 
     const RegionId body_id{static_cast<uint32_t>(m.regions.size())};
     m.regions.emplace_back();
-    const ValueId iv = add_value(m, i32_t);
-    const ValueId acc = add_value(m, i32_t);
+    const ValueId iv = ps_add_value(m, i32_t);
+    const ValueId acc = ps_add_value(m, i32_t);
     m.regions[body_id.v].args = {iv, acc};
 
     vector<OpId> bops;
-    const ValueId elem = add_value(m, Type::scalar());
-    bops.push_back(add_op(m, OpKind::Extract, 0, {v, iv}, {elem}));
-    const ValueId av = add_value(m, Type::scalar());
-    bops.push_back(
-        add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Fabs, {elem}, {av}));
-    const ValueId in_range = add_value(m, i1_t);
-    bops.push_back(
-        add_op(m, OpKind::Cmp, (uint16_t)cmp, {av, c_bound}, {in_range}));
-    const ValueId inc = add_value(m, i32_t);
-    bops.push_back(
-        add_op(m, OpKind::Select, 0, {in_range, c_lo, c_one}, {inc}));
-    const ValueId nxt = add_value(m, i32_t);
-    bops.push_back(
-        add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add, {acc, inc}, {nxt}));
-    bops.push_back(add_op(m, OpKind::Yield, 0, {nxt}, {}));
+    const ValueId elem =
+        ps_emit_val_op(m, bops, Type::scalar(), OpKind::Extract, 0, {v, iv});
+    const ValueId av = ps_emit_val_op(m, bops, Type::scalar(), OpKind::Unary,
+                                      (uint16_t)UnaryOp::Fabs, {elem});
+    const ValueId in_range = ps_emit_val_op(m, bops, i1_t, OpKind::Cmp,
+                                            (uint16_t)cmp, {av, c_bound});
+    const ValueId inc = ps_emit_val_op(m, bops, i32_t, OpKind::Select, 0,
+                                       {in_range, c_lo, c_one});
+    const ValueId nxt = ps_emit_val_op(m, bops, i32_t, OpKind::Binary,
+                                       (uint16_t)BinaryOp::Add, {acc, inc});
+    bops.push_back(ps_add_op(m, OpKind::Yield, 0, {nxt}, {}));
     m.regions[body_id.v].ops = std::move(bops);
 
-    const ValueId bad = add_value(m, i32_t);
-    const OpId for_op = add_op(m, OpKind::For, 0, {c_lo, c_hi, c_lo}, {bad});
+    const ValueId bad = ps_add_value(m, i32_t);
+    const OpId for_op = ps_add_op(m, OpKind::For, 0, {c_lo, c_hi, c_lo}, {bad});
     m.set_op_region(for_op, body_id, 1);
     out_ops.push_back(for_op);
-    const ValueId ok = add_value(m, i1_t);
-    out_ops.push_back(
-        add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Eq, {bad, c_lo}, {ok}));
-    return ok;
+    return ps_emit_val_op(m, out_ops, i1_t, OpKind::Cmp, (uint16_t)CmpOp::Eq,
+                          {bad, c_lo});
   }
 
   const double d_true = 1.0;
-  const auto [c_true_op, c_true] = new_const(m, i1_t, &d_true);
-  out_ops.push_back(c_true_op);
+  const ValueId c_true = ps_emit_const(m, out_ops, i1_t, &d_true);
 
   const RegionId body_id{static_cast<uint32_t>(m.regions.size())};
   m.regions.emplace_back();
-  const ValueId iv = add_value(m, Type::scalar(Elem::I32));
-  const ValueId acc = add_value(m, i1_t);
+  const ValueId iv = ps_add_value(m, i32_t);
+  const ValueId acc = ps_add_value(m, i1_t);
   m.regions[body_id.v].args = {iv, acc};
 
   vector<OpId> bops;
-  const ValueId elem = add_value(m, Type::scalar());
-  bops.push_back(add_op(m, OpKind::Extract, 0, {v, iv}, {elem}));
-  const ValueId av = add_value(m, Type::scalar());
-  bops.push_back(
-      add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Fabs, {elem}, {av}));
-  const ValueId one_ok = add_value(m, i1_t);
-  bops.push_back(
-      add_op(m, OpKind::Cmp, (uint16_t)cmp, {av, c_bound}, {one_ok}));
-  const ValueId next_ok = add_value(m, i1_t);
-  bops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
-                        {acc, one_ok}, {next_ok}));
-  bops.push_back(add_op(m, OpKind::Yield, 0, {next_ok}, {}));
+  const ValueId elem =
+      ps_emit_val_op(m, bops, Type::scalar(), OpKind::Extract, 0, {v, iv});
+  const ValueId av = ps_emit_val_op(m, bops, Type::scalar(), OpKind::Unary,
+                                    (uint16_t)UnaryOp::Fabs, {elem});
+  const ValueId one_ok =
+      ps_emit_val_op(m, bops, i1_t, OpKind::Cmp, (uint16_t)cmp, {av, c_bound});
+  const ValueId next_ok = ps_emit_val_op(
+      m, bops, i1_t, OpKind::Binary, (uint16_t)BinaryOp::And, {acc, one_ok});
+  bops.push_back(ps_add_op(m, OpKind::Yield, 0, {next_ok}, {}));
   m.regions[body_id.v].ops = std::move(bops);
 
-  const ValueId ok = add_value(m, i1_t);
-  const OpId for_op = add_op(m, OpKind::For, 0, {c_lo, c_hi, c_true}, {ok});
+  const ValueId ok = ps_add_value(m, i1_t);
+  const OpId for_op = ps_add_op(m, OpKind::For, 0, {c_lo, c_hi, c_true}, {ok});
   m.set_op_region(for_op, body_id, 1);
   out_ops.push_back(for_op);
   return ok;
@@ -3436,35 +3452,26 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       // inv_s, scaled, d_scaled * diff, s^2) stays finite and well-scaled.
       // NaN/Inf/0/negative/extreme inputs take the exact original fallback.
       const double lo_s = 1e-30, hi_s = 1e30;
-      const auto [c_lo_op, c_lo] = new_const(m, Type::scalar(), &lo_s);
-      const auto [c_hi_op, c_hi] = new_const(m, Type::scalar(), &hi_s);
-      new_ops.push_back(c_lo_op);
-      new_ops.push_back(c_hi_op);
+      const ValueId c_lo = ps_emit_const(m, new_ops, Type::scalar(), &lo_s);
+      const ValueId c_hi = ps_emit_const(m, new_ops, Type::scalar(), &hi_s);
       Type i1_t = Type::scalar(Elem::I1);
-      const ValueId ge_lo = add_value(m, i1_t);
-      const ValueId le_hi = add_value(m, i1_t);
-      ValueId cond = add_value(m, i1_t);
-      new_ops.push_back(
-          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Ge, {s, c_lo}, {ge_lo}));
-      new_ops.push_back(
-          add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Le, {s, c_hi}, {le_hi}));
-      new_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
-                               {ge_lo, le_hi}, {cond}));
+      const ValueId ge_lo = ps_emit_val_op(m, new_ops, i1_t, OpKind::Cmp,
+                                           (uint16_t)CmpOp::Ge, {s, c_lo});
+      const ValueId le_hi = ps_emit_val_op(m, new_ops, i1_t, OpKind::Cmp,
+                                           (uint16_t)CmpOp::Le, {s, c_hi});
+      ValueId cond = ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
+                                    (uint16_t)BinaryOp::And, {ge_lo, le_hi});
       if (!y_static) {
         const ValueId y_ok =
             emit_vec_abs_bound_check(m, y, 1e30, /*strict=*/false, new_ops);
-        const ValueId next = add_value(m, i1_t);
-        new_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
-                                 {cond, y_ok}, {next}));
-        cond = next;
+        cond = ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
+                              (uint16_t)BinaryOp::And, {cond, y_ok});
       }
       if (!mu_static) {
         const ValueId mu_ok =
             emit_vec_abs_bound_check(m, mu, 1e30, /*strict=*/false, new_ops);
-        const ValueId next = add_value(m, i1_t);
-        new_ops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::And,
-                                 {cond, mu_ok}, {next}));
-        cond = next;
+        cond = ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
+                              (uint16_t)BinaryOp::And, {cond, mu_ok});
       }
 
       // Build contiguous Then and Else regions for OpKind::If.
@@ -3479,48 +3486,38 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       // mu are large and nearly equal.
       vector<OpId> tops;
       const double one = 1.0, dn = static_cast<double>(n);
-      const auto [c_one_op, c_one] = new_const(m, Type::scalar(), &one);
-      const auto [c_n_op, c_n] = new_const(m, Type::scalar(), &dn);
+      const ValueId c_one = ps_emit_const(m, tops, Type::scalar(), &one);
+      const ValueId c_n = ps_emit_const(m, tops, Type::scalar(), &dn);
       Type vec_t = m.type(y);
       vec_t.flags = 0;
       const vector<double> zeros(static_cast<size_t>(n), 0.0);
-      const auto [c_zero_op, c_zero] = new_const(m, vec_t, zeros.data());
-      tops.push_back(c_one_op);
-      tops.push_back(c_n_op);
-      tops.push_back(c_zero_op);
-      const ValueId inv_s = add_value(m, Type::scalar());
-      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Div,
-                            {c_one, s}, {inv_s}));
-      const ValueId diff = add_value(m, vec_t);
-      const ValueId scaled = add_value(m, vec_t);
-      tops.push_back(
-          add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Sub, {y, mu}, {diff}));
-      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                            {diff, inv_s}, {scaled}));
-      const uint32_t mnc_fast_site = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(mnc_fast_ks));
-      const ValueId lp_base = add_value(m, Type::scalar());
-      tops.push_back(add_op(
-          m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-          {scaled, c_zero, L_data}, {lp_base}, mnc_fast_site, 0, kMayThrow));
-      const ValueId log_s = add_value(m, Type::scalar());
-      tops.push_back(
-          add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Log, {s}, {log_s}));
-      ValueId pen = add_value(m, Type::scalar());
-      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                            {c_n, log_s}, {pen}));
+      const ValueId c_zero = ps_emit_const(m, tops, vec_t, zeros.data());
+      const ValueId inv_s =
+          ps_emit_val_op(m, tops, Type::scalar(), OpKind::Binary,
+                         (uint16_t)BinaryOp::Div, {c_one, s});
+      const ValueId diff = ps_emit_val_op(m, tops, vec_t, OpKind::Binary,
+                                          (uint16_t)BinaryOp::Sub, {y, mu});
+      const ValueId scaled =
+          ps_emit_val_op(m, tops, vec_t, OpKind::Binary,
+                         (uint16_t)BinaryOp::Mul, {diff, inv_s});
+      const uint32_t mnc_fast_site = ps_push_site(m, std::move(mnc_fast_ks));
+      const ValueId lp_base =
+          ps_emit_val_op(m, tops, Type::scalar(), OpKind::CallKernel,
+                         (uint16_t)KernelCall::Forward,
+                         {scaled, c_zero, L_data}, mnc_fast_site, 0, kMayThrow);
+      const ValueId log_s = ps_emit_val_op(
+          m, tops, Type::scalar(), OpKind::Unary, (uint16_t)UnaryOp::Log, {s});
+      ValueId pen = ps_emit_val_op(m, tops, Type::scalar(), OpKind::Binary,
+                                   (uint16_t)BinaryOp::Mul, {c_n, log_s});
       if (dm.propto) {
-        const auto [c_ld_op, c_ld] = new_const(m, Type::scalar(), &log_det_L);
-        tops.push_back(c_ld_op);
-        const ValueId pen2 = add_value(m, Type::scalar());
-        tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
-                              {pen, c_ld}, {pen2}));
-        pen = pen2;
+        const ValueId c_ld = ps_emit_const(m, tops, Type::scalar(), &log_det_L);
+        pen = ps_emit_val_op(m, tops, Type::scalar(), OpKind::Binary,
+                             (uint16_t)BinaryOp::Add, {pen, c_ld});
       }
-      const ValueId lp_then = add_value(m, Type::scalar());
-      tops.push_back(add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Sub,
-                            {lp_base, pen}, {lp_then}));
-      tops.push_back(add_op(m, OpKind::Yield, 0, {lp_then}, {}));
+      const ValueId lp_then =
+          ps_emit_val_op(m, tops, Type::scalar(), OpKind::Binary,
+                         (uint16_t)BinaryOp::Sub, {lp_base, pen});
+      tops.push_back(ps_add_op(m, OpKind::Yield, 0, {lp_then}, {}));
       m.regions[then_id.v].ops = std::move(tops);
 
       // Else branch: move single-use local `s * L_data` in when possible, then
@@ -3537,16 +3534,15 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
         new_ops.erase(std::remove(new_ops.begin(), new_ops.end(), mul_id),
                       new_ops.end());
       }
-      const uint32_t mnc_else_site = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(mnc_else_ks));
-      const ValueId lp_else = add_value(m, Type::scalar());
-      eops.push_back(add_op(m, OpKind::CallKernel,
-                            (uint16_t)KernelCall::Forward, {y, mu, L_mul},
-                            {lp_else}, mnc_else_site, 0, kMayThrow));
-      eops.push_back(add_op(m, OpKind::Yield, 0, {lp_else}, {}));
+      const uint32_t mnc_else_site = ps_push_site(m, std::move(mnc_else_ks));
+      const ValueId lp_else =
+          ps_emit_val_op(m, eops, Type::scalar(), OpKind::CallKernel,
+                         (uint16_t)KernelCall::Forward, {y, mu, L_mul},
+                         mnc_else_site, 0, kMayThrow);
+      eops.push_back(ps_add_op(m, OpKind::Yield, 0, {lp_else}, {}));
       m.regions[else_id.v].ops = std::move(eops);
 
-      const OpId if_op = add_op(m, OpKind::If, 0, {cond}, {out});
+      const OpId if_op = ps_add_op(m, OpKind::If, 0, {cond}, {out});
       m.set_op_region(if_op, then_id, 2);
       new_ops.push_back(if_op);
       ++changed;
@@ -3682,13 +3678,12 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
       m.regions.emplace_back();
 
       // Then branch: binomial_logit_lpmf(n, N, eta).
-      const uint32_t logit_site = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(logit_ks));
-      const ValueId lp_then = add_value(m, Type::scalar());
+      const uint32_t logit_site = ps_push_site(m, std::move(logit_ks));
+      const ValueId lp_then = ps_add_value(m, Type::scalar());
       m.regions[then_id.v].ops = {
-          add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, {eta},
-                 {lp_then}, logit_site, 0, kMayThrow),
-          add_op(m, OpKind::Yield, 0, {lp_then}, {})};
+          ps_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, {eta},
+                    {lp_then}, logit_site, 0, kMayThrow),
+          ps_add_op(m, OpKind::Yield, 0, {lp_then}, {})};
 
       // Else branch: move single-use local inv_logit into the cold branch.
       vector<OpId> eops;
@@ -3703,16 +3698,14 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
         new_ops.erase(std::remove(new_ops.begin(), new_ops.end(), inv_id),
                       new_ops.end());
       }
-      const uint32_t orig_site = static_cast<uint32_t>(m.sites.size());
-      m.sites.push_back(std::move(orig_ks));
-      const ValueId lp_else = add_value(m, Type::scalar());
-      eops.push_back(add_op(m, OpKind::CallKernel,
-                            (uint16_t)KernelCall::Forward, {p}, {lp_else},
-                            orig_site, 0, kMayThrow));
-      eops.push_back(add_op(m, OpKind::Yield, 0, {lp_else}, {}));
+      const uint32_t orig_site = ps_push_site(m, std::move(orig_ks));
+      const ValueId lp_else = ps_emit_val_op(
+          m, eops, Type::scalar(), OpKind::CallKernel,
+          (uint16_t)KernelCall::Forward, {p}, orig_site, 0, kMayThrow);
+      eops.push_back(ps_add_op(m, OpKind::Yield, 0, {lp_else}, {}));
       m.regions[else_id.v].ops = std::move(eops);
 
-      const OpId if_op = add_op(m, OpKind::If, 0, {cond}, {out});
+      const OpId if_op = ps_add_op(m, OpKind::If, 0, {cond}, {out});
       m.set_op_region(if_op, then_id, 2);
       new_ops.push_back(if_op);
       ++changed;

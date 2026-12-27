@@ -21,6 +21,7 @@
 // result's adjoint to C unchanged, as Stan Math's does.
 #include <stanli/stanlir_small_matrix.hpp>
 
+#include <stanli/function_ref.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -30,7 +31,6 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -358,7 +358,7 @@ class Inliner {
       log_.pop_back();
       if (k < 0) {
         known_.erase(v);
-        assembled_.erase(v);
+        if (v < assembled_.size()) assembled_[v] = 0;
       } else
         known_[v][(size_t)k] = ValueId{};
     }
@@ -368,7 +368,7 @@ class Inliner {
   // reads the element's scalar.
   void forward_extract(const Op& op) {
     const ValueId x = m_.in(op, 0);
-    if (!assembled_.count(x.v)) return;
+    if (x.v >= assembled_.size() || !assembled_[x.v]) return;
     const auto it = known_.find(x.v);
     const int64_t k = const_element(m_, I_, op);
     if (it == known_.end() || k < 0 || !it->second[(size_t)k].valid()) return;
@@ -417,8 +417,8 @@ class Inliner {
   ValueId sub(ValueId a, ValueId b) { return b_.binary(BinaryOp::Sub, a, b); }
 
   // sum_l a(l) * b(l), in l order.
-  template <typename A, typename B>
-  ValueId dot(int64_t n, A&& a, B&& b) {
+  ValueId dot(int64_t n, FunctionRef<ValueId(int64_t)> a,
+              FunctionRef<ValueId(int64_t)> b) {
     ValueId s = mul(a(0), b(0));
     for (int64_t l = 1; l < n; ++l) s = b_.fma(a(l), b(l), s);
     return s;
@@ -426,8 +426,9 @@ class Inliner {
 
   // The rows x cols product of A (rows x inner) and B (inner x cols), each
   // read through its accessor (i, j).
-  template <typename A, typename B>
-  Elems product(int64_t rows, int64_t inner, int64_t cols, A&& a, B&& b) {
+  Elems product(int64_t rows, int64_t inner, int64_t cols,
+                FunctionRef<ValueId(int64_t, int64_t)> a,
+                FunctionRef<ValueId(int64_t, int64_t)> b) {
     Elems out((size_t)(rows * cols));
     for (int64_t j = 0; j < cols; ++j)
       for (int64_t i = 0; i < rows; ++i)
@@ -526,7 +527,8 @@ class Inliner {
       b_.emit(OpKind::Concat, 0, out, {y});
     }
     known_[y.v] = out;
-    assembled_.insert(y.v);
+    if (y.v >= assembled_.size()) assembled_.resize((size_t)y.v + 1, 0);
+    assembled_[y.v] = 1;
     log_.push_back({y.v, -1});
   }
 
@@ -737,7 +739,7 @@ class Inliner {
   // when a region ends: (value, -1) for a whole entry, (value, k) for one
   // element.
   std::unordered_map<uint32_t, Elems> known_;
-  std::unordered_set<uint32_t> assembled_;
+  std::vector<uint8_t> assembled_;
   vector<std::pair<uint32_t, int64_t>> log_;
   Remap remap_;
   int64_t flops_ = 0;

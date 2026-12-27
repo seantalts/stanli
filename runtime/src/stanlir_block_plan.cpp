@@ -1425,13 +1425,19 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
     }
   }
   // At most kMaxArmGuards guards (an engine keeps one bit per guard): the
-  // ones that skip the most ops.
-  std::stable_sort(
-      cands.begin(), cands.end(),
-      [](const Cand& a, const Cand& b) { return a.work > b.work; });
-  if (cands.size() > BlockLoopPlan::kMaxArmGuards)
-    cands.resize(BlockLoopPlan::kMaxArmGuards);
-  for (Cand& cd : cands) {
+  // ones that skip the most ops. Sort via plain pair<long long, unsigned int>
+  // to reuse the existing std::sort instantiation instead of generating
+  // comparator-specific sort code.
+  std::vector<std::pair<long long, unsigned int>> cand_order(cands.size());
+  for (size_t i = 0; i < cands.size(); ++i)
+    cand_order[i] = {-static_cast<long long>(cands[i].work),
+                     static_cast<unsigned int>(i)};
+  std::sort(cand_order.begin(), cand_order.end());
+  if (cand_order.size() > BlockLoopPlan::kMaxArmGuards)
+    cand_order.resize(BlockLoopPlan::kMaxArmGuards);
+  for (const auto& [neg_work, idx] : cand_order) {
+    (void)neg_work;
+    Cand& cd = cands[idx];
     const uint32_t g = (uint32_t)plan->arm_guards.size();
     plan->arm_guards.push_back(std::move(cd.guard));
     for (BlockLoopPlan::ArmSkip& s : cd.skips) {
@@ -1441,10 +1447,19 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   }
   ValMap<uint32_t> pos(0);
   for (size_t i = 0; i < body.ops.size(); ++i) pos[body.ops[i].v] = (uint32_t)i;
-  std::stable_sort(plan->arm_skips.begin(), plan->arm_skips.end(),
-                   [&](const auto& a, const auto& b) {
-                     return pos[a.op_idx] < pos[b.op_idx];
-                   });
+  std::vector<std::pair<long long, unsigned int>> skip_order(
+      plan->arm_skips.size());
+  for (size_t i = 0; i < plan->arm_skips.size(); ++i)
+    skip_order[i] = {static_cast<long long>(pos[plan->arm_skips[i].op_idx]),
+                     static_cast<unsigned int>(i)};
+  std::sort(skip_order.begin(), skip_order.end());
+  std::vector<BlockLoopPlan::ArmSkip> sorted_skips;
+  sorted_skips.reserve(skip_order.size());
+  for (const auto& [p, idx] : skip_order) {
+    (void)p;
+    sorted_skips.push_back(plan->arm_skips[idx]);
+  }
+  plan->arm_skips = std::move(sorted_skips);
 }
 
 bool block_lane_call(const Op& op) {
