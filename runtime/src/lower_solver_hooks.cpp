@@ -57,6 +57,12 @@ struct BoolGuard {
   ~BoolGuard() { flag = prev; }
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define LSH_COLD __attribute__((noinline, cold))
+#else
+#define LSH_COLD
+#endif
+
 constexpr int kMaxCallbackDepth = 8;
 
 }  // namespace
@@ -85,11 +91,9 @@ ir::HigherOrderFn standalone_higher_order_hook(const ir::FunMap& funs) {
   };
 }
 
-ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
-                                                const mir::Expr& e,
-                                                size_t begin, size_t end,
-                                                RetainedCallback& spec,
-                                                int* parameter_count) {
+LSH_COLD ir::RegionValue Lowering::region_callback_theta(
+    ir::RegionCalls& c, const mir::Expr& e, size_t begin, size_t end,
+    RetainedCallback& spec, int* parameter_count) {
   // A real argument that is data at the call and that the host can
   // evaluate becomes a constant of the callback. One that is data only
   // through an inlined function's formal and that the host cannot evaluate
@@ -207,8 +211,9 @@ ir::RegionValue Lowering::region_callback_theta(ir::RegionCalls& c,
                        total);
 }
 
-bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
-                                       ir::RegionValue* out) {
+LSH_COLD bool Lowering::region_variadic_algebra(const mir::Expr& e,
+                                                ir::RegionCalls& c,
+                                                ir::RegionValue* out) {
   const auto call = mir::algebra_call(e.name);
   if (!call || call->legacy) return false;
   if (e.args.size() < call->callback_args_begin ||
@@ -262,8 +267,9 @@ bool Lowering::region_variadic_algebra(const mir::Expr& e, ir::RegionCalls& c,
   return true;
 }
 
-bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
-                                 ir::RegionValue* out) {
+LSH_COLD bool Lowering::region_quadrature(const mir::Expr& e,
+                                          ir::RegionCalls& c,
+                                          ir::RegionValue* out) {
   const auto call = mir::quadrature_call(e.name);
   if (!call) return false;
   if (e.unsized.depth != 0 || e.unsized.leaf != mir::UnsizedLeaf::Real)
@@ -344,8 +350,8 @@ bool Lowering::region_quadrature(const mir::Expr& e, ir::RegionCalls& c,
   return true;
 }
 
-bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
-                          ir::RegionValue* out) {
+LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
+                                   ir::RegionValue* out) {
   const auto call = mir::ode_call(e.name);
   if (!call || call->method == mir::OdeMethod::Adjoint) return false;
   if (e.args.size() < call->callback_args_begin ||
@@ -499,8 +505,9 @@ bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
   return true;
 }
 
-bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
-                                  ir::RegionValue* out) {
+LSH_COLD bool Lowering::region_ode_adjoint(const mir::Expr& e,
+                                           ir::RegionCalls& c,
+                                           ir::RegionValue* out) {
   const auto call = mir::ode_call(e.name);
   if (!call || call->method != mir::OdeMethod::Adjoint) return false;
   if (e.args.size() < call->callback_args_begin ||
@@ -607,8 +614,8 @@ bool Lowering::region_ode_adjoint(const mir::Expr& e, ir::RegionCalls& c,
   return true;
 }
 
-bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
-                          ir::RegionValue* out) {
+LSH_COLD bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
+                                   ir::RegionValue* out) {
   const auto call = mir::dae_call(e.name);
   if (!call) return false;
   if (e.args.size() < call->callback_args_begin ||
@@ -680,8 +687,9 @@ bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   return true;
 }
 
-bool Lowering::region_higher_order(const mir::Expr& e, ir::RegionCalls& c,
-                                   ir::RegionValue* out) {
+LSH_COLD bool Lowering::region_higher_order(const mir::Expr& e,
+                                            ir::RegionCalls& c,
+                                            ir::RegionValue* out) {
   const auto higher_order = mir::higher_order_call(e);
   if (!higher_order) return false;
   if (callback_depth_ >= kMaxCallbackDepth)
@@ -810,6 +818,8 @@ std::vector<double> Lowering::region_vector_real(ir::RegionCalls& c,
     return std::vector<double>(value->i.begin(), value->i.end());
   return std::move(value->r);
 }
+
+#undef LSH_COLD
 
 }  // namespace lower_detail
 }  // namespace stanli
