@@ -634,40 +634,8 @@ void binary_pb_loop(const double* a, const double* b, const double* y,
                     uint8_t law) {
   if constexpr (!binary_has_pullback(O)) return;
   if constexpr (O == BinaryOp::Pow) {
-    constexpr double kMinNorm = std::numeric_limits<double>::min();
-    constexpr double kMaxNorm = std::numeric_limits<double>::max();
-    double loga[64];
-    for (int64_t base = 0; base < n; base += 64) {
-      const int64_t m = std::min<int64_t>(64, n - base);
-      bool all_hot = true;
-      for (int64_t i = 0; i < m; ++i) {
-        const double av = a[base + i];
-        const double yv = y[base + i];
-        const double tv = t[base + i];
-        const double prod = tv * yv;
-        const bool ok = (av >= kMinNorm) & (av <= kMaxNorm) &
-                        (std::fabs(yv) >= kMinNorm) &
-                        ((tv == 0.0) | (std::fabs(prod) >= kMinNorm));
-        all_hot &= ok;
-      }
-      if (all_hot) [[likely]] {
-        stanli::block_math::block_log(a + base, loga, (int)m);
-        for (int64_t i = 0; i < m; ++i) {
-          const int64_t l = base + i;
-          const double prod = t[l] * y[l];
-          da[l] += prod * b[l] / a[l];
-          db[l] += prod * loga[i];
-        }
-        continue;
-      }
-      for (int64_t i = 0; i < m; ++i) {
-        const int64_t l = base + i;
-        double adj[2] = {da[l], db[l]};
-        jit_binary_pullback((uint32_t)O, law, a[l], b[l], y[l], t[l], adj);
-        da[l] = adj[0];
-        db[l] = adj[1];
-      }
-    }
+    for (int64_t l = 0; l < n; ++l)
+      binary_pullback_of<O>(law, a[l], b[l], y[l], t[l], da[l], db[l]);
     return;
   }
   for (int64_t l = 0; l < n; ++l) {

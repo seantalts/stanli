@@ -8,6 +8,7 @@
 // test_stanlir and test_stanlir_lower cover the ops one by one.
 #include "expect.hpp"
 
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/optable.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_block_plan.hpp>
@@ -599,6 +600,32 @@ void test_pow_pullback_edges() {
     const uint64_t want = 0x171835165f0f0ac5ULL |
                           (ts[(size_t)k] < 0.0 ? 0x8000000000000000ULL : 0);
     expect_true("pow b = 1e-200 lane " + std::to_string(k), bits == want);
+  }
+  // Normal 64-lane block and mixed block with a = 0.003 must both match
+  // pow_rule's std::log(a) bit-for-bit.
+  for (bool mixed : {false, true}) {
+    constexpr int m = 64;
+    std::vector<double> ma(m, 0.003), mb(m, 1.5), mt(m, 1.0);
+    if (mixed) ma[0] = 0.0;
+    auto M2 = make([&](Builder& b) {
+      b.module().data_pool = mt;
+      const ValueId a = b.param(Type::vec(m));
+      const ValueId e = b.param(Type::vec(m));
+      const ValueId t = b.data(Type::vec(m), 0);
+      const ValueId y = b.binary(BinaryOp::Pow, a, e);
+      b.target_add(b.reduce(ReduceOp::Sum, b.binary(BinaryOp::Mul, t, y)));
+    });
+    std::vector<double> mx = ma;
+    mx.insert(mx.end(), mb.begin(), mb.end());
+    const std::string tag =
+        mixed ? "pow block mixed 0.003" : "pow block normal 0.003";
+    same_on_jit(tag, *M2, mx);
+    double want_a = 0.0, want_b = 0.0;
+    stanli::pow_rule(0, mt[1], ma[1], mb[1], std::pow(ma[1], mb[1]), want_a,
+                     want_b);
+    auto ri = runner(*M2);
+    const Grad gi = gradient(*ri, mx);
+    expect_true(tag + " db bits", same_bits(gi.g[m + 1], want_b));
   }
 }
 
