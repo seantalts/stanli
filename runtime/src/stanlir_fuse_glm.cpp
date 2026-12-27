@@ -1026,10 +1026,10 @@ class IrGlmFuser {
   //   - (mv + a) + base  (or commuted; a scalar, base vector or const scalar),
   //     setting *eta_a_first = true.
   // Reassociating (mv + a) + base into mv + (base + a) is never allowed.
-  bool match_matvec_in_sum(ValueId root, int64_t N, ValueId* X, ValueId* beta,
-                           int64_t* K, ValueId* mv_out, OpId* mv_op,
-                           bool* mv_may_throw, std::vector<ValueId>* rest,
-                           bool* eta_a_first,
+  bool match_matvec_in_sum(RegionId site_region, ValueId root, int64_t N,
+                           ValueId* X, ValueId* beta, int64_t* K,
+                           ValueId* mv_out, OpId* mv_op, bool* mv_may_throw,
+                           std::vector<ValueId>* rest, bool* eta_a_first,
                            std::vector<OpId>* dead_adds) const {
     *eta_a_first = false;
     rest->clear();
@@ -1037,7 +1037,8 @@ class IrGlmFuser {
       return false;
     const auto try_mv = [&](ValueId lv) {
       const OpId d = def(lv);
-      if (!d.valid() || uses_[lv.v] != 1) return false;
+      if (!d.valid() || uses_[lv.v] != 1 || op_region_[d.v].v != site_region.v)
+        return false;
       const ir::Op op = m_.op(d);
       if (op.kind != OpKind::CallKernel ||
           (KernelCall)op.sub != KernelCall::Forward || op.n_in != 2 ||
@@ -1062,7 +1063,9 @@ class IrGlmFuser {
     };
     if (try_mv(root)) return true;
     const OpId rd = def(root);
-    if (!rd.valid() || !is_plain_add(m_.op(rd))) return false;
+    if (!rd.valid() || op_region_[rd.v].v != site_region.v ||
+        !is_plain_add(m_.op(rd)))
+      return false;
     const ir::Op rop = m_.op(rd);
     for (int s = 0; s < 2; ++s) {
       const ValueId a = m_.in(rop, s), b = m_.in(rop, 1 - s);
@@ -1075,9 +1078,9 @@ class IrGlmFuser {
     for (int s = 0; s < 2; ++s) {
       const ValueId inner_v = m_.in(rop, s), outer = m_.in(rop, 1 - s);
       const OpId id = def(inner_v);
-      if (!id.valid() || len(inner_v) != N ||
-          m_.type(inner_v).elem != Elem::F64 || uses_[inner_v.v] != 1 ||
-          !is_plain_add(m_.op(id)))
+      if (!id.valid() || op_region_[id.v].v != site_region.v ||
+          len(inner_v) != N || m_.type(inner_v).elem != Elem::F64 ||
+          uses_[inner_v.v] != 1 || !is_plain_add(m_.op(id)))
         continue;
       const ir::Op iop = m_.op(id);
       for (int u = 0; u < 2; ++u) {
@@ -1169,8 +1172,9 @@ bool IrGlmFuser::fuse_one(OpId oi) {
     bool eta_a_first = false;
     std::vector<ValueId> rest;
     std::vector<OpId> dead_ops;
-    if (!match_matvec_in_sum(eta, N, &X, &beta, &K, &mv_out, &mv_op,
-                             &mv_may_throw, &rest, &eta_a_first, &dead_ops))
+    if (!match_matvec_in_sum(op_region_[oi.v], eta, N, &X, &beta, &K, &mv_out,
+                             &mv_op, &mv_may_throw, &rest, &eta_a_first,
+                             &dead_ops))
       return false;
     if (!finite_if_data(X) || !finite_if_data(beta)) return false;
 

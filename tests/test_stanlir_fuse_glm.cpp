@@ -1929,6 +1929,74 @@ void check_linear_density_lift() {
                                         -std::log1p(std::exp(1.0)))) <= 1e-10);
     expect_close("lift bernoulli cancellation", got, ref, (double)N);
   }
+  // Scope preservation: never sink an outer matvec (or outer absorbed add)
+  // into a nested loop region when lifting bernoulli_logit_lpmf.
+  for (bool outer_add : {false, true}) {
+    const int64_t N = 129, K = 4;
+    GlmFn I;
+    Builder b(I.m);
+    I.fn = b.begin_function(ir::FunctionRole::LogProb);
+    const auto param = [&](const char* name, Type t,
+                           const std::vector<double>& v) {
+      I.ins.push_back({name, t.size(), true, true});
+      I.x.insert(I.x.end(), v.begin(), v.end());
+      return b.param(t, true, true);
+    };
+    const auto data_arg = [&](Type t, const std::vector<double>& v) {
+      const uint32_t off = (uint32_t)I.m.data_pool.size();
+      I.m.data_pool.insert(I.m.data_pool.end(), v.begin(), v.end());
+      return b.emit1(OpKind::Arg, 0, {}, t, off);
+    };
+    const ValueId alpha = param("alpha", Type::scalar(), {0.2});
+    const ValueId beta =
+        param("beta", Type::vec((int32_t)K), std::vector<double>(K, 0.1));
+    const ValueId offset =
+        data_arg(Type::vec((int32_t)N), std::vector<double>(N, 0.25));
+    const ValueId X = data_arg(Type::mat((int32_t)N, (int32_t)K),
+                               std::vector<double>(N * K, 0.1));
+    ir::KernelSite mv_site;
+    ir::bind_kernel_site(OP_MATVEC, 0, {N * K, K}, N, {(int32_t)N, (int32_t)K},
+                         nullptr, &mv_site);
+    const ValueId mv = b.call_kernel(b.add_site(std::move(mv_site)), {X, beta},
+                                     {Type::vec((int32_t)N)})[0];
+    const ValueId outer_val =
+        outer_add ? b.binary(BinaryOp::Add, alpha, mv) : mv;
+    b.for_loop(b.constant_i32(0), b.constant_i32(3), {},
+               [&](ValueId, const std::vector<ValueId>&) {
+                 const ValueId eta = b.binary(BinaryOp::Add, outer_val, offset);
+                 ir::KernelSite ds;
+                 ir::bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF,
+                                      DensityMode{0x01u, false, false}.byte(),
+                                      {N}, 1, std::vector<int32_t>(N, 0),
+                                      nullptr, &ds);
+                 b.target_add(b.call_kernel(b.add_site(std::move(ds)), {eta},
+                                            {Type::scalar()})[0]);
+                 return std::vector<ValueId>{};
+               });
+    const std::string tag = outer_add ? "guard nested loop outer add"
+                                      : "guard nested loop outer matvec";
+    expect_true(tag + ": not fused",
+                pass_fuse_glm_gather(I.m, I.fn, FuseGlmOptions{}) == 0);
+    const auto count_all = [&](uint16_t opcode) {
+      int total = 0;
+      const auto walk = [&](const auto& self, ir::RegionId r) -> void {
+        for (ir::OpId oi : I.m.region(r).ops) {
+          const ir::Op op = I.m.op(oi);
+          if (op.kind == OpKind::CallKernel &&
+              I.m.sites[op.aux].opcode == opcode)
+            ++total;
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
+        }
+      };
+      walk(walk, I.m.functions[I.fn].body);
+      return total;
+    };
+    expect_true(tag + ": keeps OP_MATVEC", count_all(OP_MATVEC) == 1);
+    expect_true(tag + ": no OP_FUSED_GLM_GATHER",
+                count_all(OP_FUSED_GLM_GATHER) == 0);
+    expect_true(tag + ": keeps OP_BERNOULLI_LOGIT_LPMF",
+                count_all(OP_BERNOULLI_LOGIT_LPMF) == 1);
+  }
 }
 
 // The rating scale and partial credit models of tests/fixtures, in the three
