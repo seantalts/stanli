@@ -2447,280 +2447,190 @@ struct Verifier {
     return true;
   }
 
-  // Independently checks Core-stage storage_of / val_offset bounds, disjoint
-  // roots, backward liveness non-interference (F02), and sequential-vs-parallel
-  // copy-group aliasing (F32).
-  bool verify_storage_layout() {
-    if (m.val_offset.empty() && m.storage_of.empty()) return true;
-    const size_t nv = m.types.size();
-    if (!m.storage_of.empty() && m.storage_of.size() != nv) {
-      return fail("storage_of size (" + std::to_string(m.storage_of.size()) +
-                  ") != types size (" + std::to_string(nv) + ")");
-    }
-    if (m.val_offset.size() != nv) {
-      return fail("val_offset size (" + std::to_string(m.val_offset.size()) +
-                  ") != types size (" + std::to_string(nv) + ")");
-    }
-    if (m.n_vals < 0) return fail("negative n_vals");
-
-    std::vector<uint32_t> root(nv);
-    for (size_t v = 0; v < nv; ++v) {
-      if (m.storage_of.empty()) {
-        root[v] = static_cast<uint32_t>(v);
-        continue;
-      }
-      uint32_t cur = static_cast<uint32_t>(v);
-      size_t steps = 0;
-      while (cur < nv && m.storage_of[cur] != cur) {
-        if (++steps > nv) {
-          return fail("storage_of cycle involving ValueId " +
-                      std::to_string(v));
-        }
-        cur = m.storage_of[cur];
-      }
-      if (cur >= nv) {
-        return fail("storage_of[" + std::to_string(v) + "] out of range");
-      }
-      root[v] = cur;
-    }
-
+  // Helper state for verify_storage_layout's backward liveness & aliasing pass.
+  struct StorageLiveness {
+    using Bits = std::vector<uint64_t>;
+    struct WordSave {
+      uint32_t w;
+      uint64_t val;
+    };
     struct SlotSpan {
       int64_t lo;
       int64_t hi;
       uint32_t v;
     };
-    std::vector<int64_t> root_hi(nv, 0);
-    std::vector<SlotSpan> roots;
-    std::vector<SlotSpan> all_root_spans;
-    roots.reserve(nv);
-    for (size_t v = 0; v < nv; ++v) {
-      const int64_t off = m.val_offset[v];
-      const int64_t sz = m.types[v].size();
-      if (off < 0 || sz < 0 || off > m.n_vals || sz > m.n_vals - off) {
-        return fail("val_offset[" + std::to_string(v) + "] range [" +
-                    std::to_string(off) + ", +" + std::to_string(sz) +
-                    ") exceeds n_vals (" + std::to_string(m.n_vals) + ")");
-      }
-      if (m.val_offset[v] != m.val_offset[root[v]]) {
-        return fail("val_offset[" + std::to_string(v) +
-                    "] != val_offset[storage_root=" + std::to_string(root[v]) +
-                    "]");
-      }
-      if (sz > 0) {
-        const int64_t hi = off + sz;
-        if (hi > root_hi[root[v]]) root_hi[root[v]] = hi;
-        if (root[v] == v) roots.push_back({off, hi, static_cast<uint32_t>(v)});
-      }
-    }
-    std::sort(roots.begin(), roots.end(),
-              [](const SlotSpan& a, const SlotSpan& b) {
-                return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
-              });
-    for (size_t i = 1; i < roots.size(); ++i) {
-      if (roots[i - 1].hi > roots[i].lo) {
-        return fail("distinct storage roots " + std::to_string(roots[i - 1].v) +
-                    " and " + std::to_string(roots[i].v) +
-                    " have overlapping slots");
-      }
-    }
-    all_root_spans.reserve(nv);
-    for (size_t r = 0; r < nv; ++r) {
-      if (root_hi[r] > m.val_offset[r])
-        all_root_spans.push_back(
-            {m.val_offset[r], root_hi[r], static_cast<uint32_t>(r)});
-    }
-    std::sort(all_root_spans.begin(), all_root_spans.end(),
-              [](const SlotSpan& a, const SlotSpan& b) {
-                return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
-              });
+
+    Verifier& v;
+    const Module& m;
+    size_t nv = 0;
+    size_t nw = 0;
+    std::vector<uint32_t> root;
     bool all_root_spans_disjoint = true;
-    for (size_t i = 1; i < all_root_spans.size(); ++i) {
-      if (all_root_spans[i - 1].hi > all_root_spans[i].lo) {
-        all_root_spans_disjoint = false;
-        break;
-      }
-    }
-    // CSR index of positive-size values sharing each storage root, sorted by
-    // ValueId so conflict checks only inspect same-root candidates when all
-    // root spans are disjoint (O(alias group size) instead of O(nv)).
-    std::vector<uint32_t> root_head(nv + 1, 0);
+    std::vector<uint32_t> root_head;
     std::vector<uint32_t> root_members;
-    if (all_root_spans_disjoint) {
-      for (size_t v = 0; v < nv; ++v) {
-        if (m.types[v].size() > 0) ++root_head[root[v] + 1];
+    Bits live;
+    std::vector<WordSave> wtrail;
+    std::vector<uint32_t> seen_wgen;
+    std::vector<uint32_t> wpos;
+    uint32_t cur_wgen = 0;
+
+    StorageLiveness(Verifier& ver, size_t nvals)
+        : v(ver),
+          m(ver.m),
+          nv(nvals),
+          nw((nvals + 63) / 64),
+          root(nvals),
+          live(nw, 0),
+          seen_wgen(nw, 0),
+          wpos(nw, UINT32_MAX) {}
+
+    bool build_roots_and_spans() {
+      for (size_t id = 0; id < nv; ++id) {
+        if (m.storage_of.empty()) {
+          root[id] = static_cast<uint32_t>(id);
+          continue;
+        }
+        uint32_t cur = static_cast<uint32_t>(id);
+        size_t steps = 0;
+        while (cur < nv && m.storage_of[cur] != cur) {
+          if (++steps > nv) {
+            return v.fail("storage_of cycle involving ValueId " +
+                          std::to_string(id));
+          }
+          cur = m.storage_of[cur];
+        }
+        if (cur >= nv) {
+          return v.fail("storage_of[" + std::to_string(id) + "] out of range");
+        }
+        root[id] = cur;
       }
-      for (size_t r = 0; r < nv; ++r) root_head[r + 1] += root_head[r];
-      root_members.resize(root_head[nv]);
-      std::vector<uint32_t> cur = root_head;
-      for (size_t v = 0; v < nv; ++v) {
-        if (m.types[v].size() > 0)
-          root_members[cur[root[v]]++] = static_cast<uint32_t>(v);
+
+      std::vector<int64_t> root_hi(nv, 0);
+      std::vector<SlotSpan> roots;
+      roots.reserve(nv);
+      for (size_t id = 0; id < nv; ++id) {
+        const int64_t off = m.val_offset[id];
+        const int64_t sz = m.types[id].size();
+        if (off < 0 || sz < 0 || off > m.n_vals || sz > m.n_vals - off) {
+          return v.fail("val_offset[" + std::to_string(id) + "] range [" +
+                        std::to_string(off) + ", +" + std::to_string(sz) +
+                        ") exceeds n_vals (" + std::to_string(m.n_vals) + ")");
+        }
+        if (m.val_offset[id] != m.val_offset[root[id]]) {
+          return v.fail(
+              "val_offset[" + std::to_string(id) +
+              "] != val_offset[storage_root=" + std::to_string(root[id]) + "]");
+        }
+        if (sz > 0) {
+          const int64_t hi = off + sz;
+          if (hi > root_hi[root[id]]) root_hi[root[id]] = hi;
+          if (root[id] == id)
+            roots.push_back({off, hi, static_cast<uint32_t>(id)});
+        }
       }
+      auto by_span = [](const SlotSpan& a, const SlotSpan& b) {
+        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+      };
+      std::sort(roots.begin(), roots.end(), by_span);
+      for (size_t i = 1; i < roots.size(); ++i) {
+        if (roots[i - 1].hi > roots[i].lo) {
+          return v.fail("distinct storage roots " +
+                        std::to_string(roots[i - 1].v) + " and " +
+                        std::to_string(roots[i].v) + " have overlapping slots");
+        }
+      }
+      std::vector<SlotSpan> all_root_spans;
+      all_root_spans.reserve(nv);
+      for (size_t r = 0; r < nv; ++r) {
+        if (root_hi[r] > m.val_offset[r])
+          all_root_spans.push_back(
+              {m.val_offset[r], root_hi[r], static_cast<uint32_t>(r)});
+      }
+      std::sort(all_root_spans.begin(), all_root_spans.end(), by_span);
+      all_root_spans_disjoint = true;
+      for (size_t i = 1; i < all_root_spans.size(); ++i) {
+        if (all_root_spans[i - 1].hi > all_root_spans[i].lo) {
+          all_root_spans_disjoint = false;
+          break;
+        }
+      }
+      // CSR index of positive-size values sharing each storage root, sorted by
+      // ValueId so conflict checks only inspect same-root candidates when all
+      // root spans are disjoint (O(alias group size) instead of O(nv)).
+      root_head.assign(nv + 1, 0);
+      if (all_root_spans_disjoint) {
+        for (size_t id = 0; id < nv; ++id) {
+          if (m.types[id].size() > 0) ++root_head[root[id] + 1];
+        }
+        for (size_t r = 0; r < nv; ++r) root_head[r + 1] += root_head[r];
+        root_members.resize(root_head[nv]);
+        std::vector<uint32_t> cur = root_head;
+        for (size_t id = 0; id < nv; ++id) {
+          if (m.types[id].size() > 0)
+            root_members[cur[root[id]]++] = static_cast<uint32_t>(id);
+        }
+      }
+      return true;
     }
 
-    auto overlaps = [&](ValueId a, ValueId b) -> bool {
+    bool overlaps(ValueId a, ValueId b) const {
       const int64_t la = m.types[a.v].size();
       const int64_t lb = m.types[b.v].size();
       if (la <= 0 || lb <= 0) return false;
       return adj_offsets_overlap(m.val_offset[a.v], la, m.val_offset[b.v], lb);
-    };
-    auto check_copy_group = [&](FuncId fn_id, RegionId r, OpId oi,
-                                const char* label, const ValueId* src,
-                                const ValueId* dst, size_t n) -> bool {
+    }
+
+    bool check_copy_group(FuncId fn_id, RegionId r, OpId oi, const char* label,
+                          const ValueId* src, const ValueId* dst, size_t n) {
       for (size_t j = 0; j < n; ++j) {
         if (m.val_offset[dst[j].v] == m.val_offset[src[j].v]) continue;
         for (size_t k = j + 1; k < n; ++k) {
           if (overlaps(dst[j], src[k])) {
-            return fail(std::string(label) + " copy aliasing: dst[" +
-                            std::to_string(j) + "] (ValueId " +
-                            std::to_string(dst[j].v) + ") overlaps later src[" +
-                            std::to_string(k) + "] (ValueId " +
-                            std::to_string(src[k].v) + ")",
-                        fn_id, r, oi);
+            return v.fail(std::string(label) + " copy aliasing: dst[" +
+                              std::to_string(j) + "] (ValueId " +
+                              std::to_string(dst[j].v) +
+                              ") overlaps later src[" + std::to_string(k) +
+                              "] (ValueId " + std::to_string(src[k].v) + ")",
+                          fn_id, r, oi);
           }
         }
       }
       return true;
-    };
-
-    const size_t nw = (nv + 63) / 64;
-    using Bits = std::vector<uint64_t>;
-    auto bit_set = [](Bits& b, uint32_t v) {
-      b[v >> 6] |= (uint64_t{1} << (v & 63));
-    };
-    auto bit_clr = [](Bits& b, uint32_t v) {
-      b[v >> 6] &= ~(uint64_t{1} << (v & 63));
-    };
-    auto bit_test = [](const Bits& b, uint32_t v) -> bool {
-      return (b[v >> 6] & (uint64_t{1} << (v & 63))) != 0;
-    };
-    auto bit_or = [&](Bits& dst, const Bits& src) {
-      bool changed = false;
-      for (size_t i = 0; i < nw; ++i) {
-        const uint64_t old = dst[i];
-        dst[i] |= src[i];
-        changed = changed || (dst[i] != old);
-      }
-      return changed;
-    };
-    auto for_each_bit = [&](const Bits& b, auto&& fn) -> bool {
-      for (size_t w = 0; w < nw; ++w) {
-        uint64_t x = b[w];
-        while (x != 0) {
-          const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(x));
-          if (!fn(static_cast<uint32_t>((w << 6) + bit))) return false;
-          x &= x - 1;
-        }
-      }
-      return true;
-    };
-
-    // Values defined in non-Bwd functions and read at runtime by Bwd must stay
-    // live across the whole defining function. Exclude values defined inside
-    // Bwd itself so backward-local slots may be reused in forward functions.
-    build_non_bwd_defs();
-    Bits cross_fn_live(nw, 0);
-    for (const Function& f : m.functions) {
-      if (f.role != FunctionRole::Bwd) continue;
-      std::vector<RegionId> stack{f.body};
-      while (!stack.empty()) {
-        const RegionId r = stack.back();
-        stack.pop_back();
-        for (OpId oi : m.regions[r.v].ops) {
-          const Op op = m.op(oi);
-          for (int k = 0; k < op.n_in; ++k) {
-            const ValueId v = m.in(op, k);
-            if (!is_cell_operand(op, k) &&
-                !is_unused_primal_operand(m, op, k) && v.valid() &&
-                v.v < non_bwd_defs.size() && non_bwd_defs[v.v])
-              bit_set(cross_fn_live, v.v);
-          }
-          for (int k = 0; k < op.n_regions; ++k)
-            stack.push_back(op.region_id(k));
-        }
-      }
     }
 
-    auto check_def_vs_live = [&](FuncId fn_id, RegionId r, OpId oi,
-                                 const Op* op, ValueId def,
-                                 const Bits& live) -> bool {
-      if (m.types[def.v].size() <= 0) return true;
-      const int64_t def_off = m.val_offset[def.v];
-      // CheckIndex intentionally shares storage with its input (identity
-      // check, no mutation). Same-offset CheckIndex alias pairs are valid.
-      const bool is_check_alias =
-          op && op->kind == OpKind::CheckIndex && op->n_in == 1 &&
-          op->n_out == 1 && m.val_offset[m.in(*op, 0).v] == def_off &&
-          m.types[m.in(*op, 0).v].size() == m.types[def.v].size();
-      auto check_live_candidate = [&](uint32_t lv) -> bool {
-        if (lv == def.v) return true;
-        if (is_check_alias && m.val_offset[lv] == def_off &&
-            m.types[lv].size() == m.types[def.v].size()) {
-          return true;
-        }
-        if (overlaps(def, ValueId{lv})) {
-          return fail("storage liveness conflict: ValueId " +
-                          std::to_string(def.v) + " overlaps live ValueId " +
-                          std::to_string(lv),
-                      fn_id, r, oi);
-        }
-        return true;
-      };
-      if (all_root_spans_disjoint) {
-        const uint32_t rt = root[def.v];
-        for (uint32_t idx = root_head[rt]; idx < root_head[rt + 1]; ++idx) {
-          const uint32_t lv = root_members[idx];
-          if (bit_test(live, lv) && !check_live_candidate(lv)) return false;
-        }
-        return true;
-      }
-      return for_each_bit(live, check_live_candidate);
-    };
-
-    // Single live bitset updated in place with a word-level undo trail so
-    // If/For/While regions do O(dirty words) work without per-branch nw-word
-    // heap allocations or memmoves (which hit ASan's large mmap allocator on
-    // large models).
-    struct WordSave {
-      uint32_t w;
-      uint64_t val;
-    };
-    Bits live(nw, 0);
-    std::vector<WordSave> wtrail;
-    std::vector<uint32_t> seen_wgen(nw, 0);
-    std::vector<uint32_t> wpos(nw, UINT32_MAX);
-    uint32_t cur_wgen = 0;
-
-    auto set_bit = [&](uint32_t v) {
-      const uint32_t w = v >> 6;
-      const uint64_t mask = uint64_t{1} << (v & 63);
+    static bool bit_test(const Bits& b, uint32_t id) {
+      return (b[id >> 6] & (uint64_t{1} << (id & 63))) != 0;
+    }
+    void set_bit(uint32_t id) {
+      const uint32_t w = id >> 6;
+      const uint64_t mask = uint64_t{1} << (id & 63);
       if ((live[w] & mask) == 0) {
         wtrail.push_back({w, live[w]});
         live[w] |= mask;
       }
-    };
-    auto clr_bit = [&](uint32_t v) {
-      const uint32_t w = v >> 6;
-      const uint64_t mask = uint64_t{1} << (v & 63);
+    }
+    void clr_bit(uint32_t id) {
+      const uint32_t w = id >> 6;
+      const uint64_t mask = uint64_t{1} << (id & 63);
       if ((live[w] & mask) != 0) {
         wtrail.push_back({w, live[w]});
         live[w] &= ~mask;
       }
-    };
-    auto set_word = [&](uint32_t w, uint64_t val) {
+    }
+    void set_word(uint32_t w, uint64_t val) {
       if (live[w] != val) {
         wtrail.push_back({w, live[w]});
         live[w] = val;
       }
-    };
-    auto rollback_w = [&](size_t mark) {
+    }
+    void rollback_w(size_t mark) {
       while (wtrail.size() > mark) {
         const auto [w, old_v] = wtrail.back();
         wtrail.pop_back();
         live[w] = old_v;
       }
-    };
-    auto snap_and_rollback_w = [&](size_t mark) -> std::vector<WordSave> {
+    }
+    std::vector<WordSave> snap_and_rollback_w(size_t mark) {
       std::vector<WordSave> out;
       if (wtrail.size() == mark) return out;
       if (++cur_wgen == 0) {
@@ -2737,8 +2647,8 @@ struct Verifier {
       }
       rollback_w(mark);
       return out;
-    };
-    auto apply_or_w = [&](const std::vector<WordSave>& delta) -> bool {
+    }
+    bool apply_or_w(const std::vector<WordSave>& delta) {
       bool changed = false;
       for (const auto [w, val] : delta) {
         const uint64_t next = live[w] | val;
@@ -2749,9 +2659,9 @@ struct Verifier {
         }
       }
       return changed;
-    };
-    auto merge_or_delta = [&](std::vector<WordSave>& dst,
-                              const std::vector<WordSave>& src) -> bool {
+    }
+    bool merge_or_delta(std::vector<WordSave>& dst,
+                        const std::vector<WordSave>& src) {
       if (src.empty()) return false;
       for (uint32_t i = 0; i < static_cast<uint32_t>(dst.size()); ++i)
         wpos[dst[i].w] = i;
@@ -2774,172 +2684,254 @@ struct Verifier {
       }
       for (const auto [w, val] : dst) wpos[w] = UINT32_MAX;
       return changed;
-    };
+    }
 
-    // Backward liveness pass checking interference & copy-group aliasing.
-    auto walk_region = [&](auto&& self, FuncId fn_id, RegionId r,
-                           bool check) -> bool {
+    Bits collect_cross_fn_live() {
+      // Values defined in non-Bwd functions and read at runtime by Bwd must
+      // stay live across the whole defining function. Exclude values defined
+      // inside Bwd itself so backward-local slots may be reused in forward
+      // functions.
+      v.build_non_bwd_defs();
+      Bits out(nw, 0);
+      for (const Function& f : m.functions) {
+        if (f.role != FunctionRole::Bwd) continue;
+        std::vector<RegionId> stack{f.body};
+        while (!stack.empty()) {
+          const RegionId r = stack.back();
+          stack.pop_back();
+          for (OpId oi : m.regions[r.v].ops) {
+            const Op op = m.op(oi);
+            for (int k = 0; k < op.n_in; ++k) {
+              const ValueId id = m.in(op, k);
+              if (!is_cell_operand(op, k) &&
+                  !is_unused_primal_operand(m, op, k) && id.valid() &&
+                  id.v < v.non_bwd_defs.size() && v.non_bwd_defs[id.v]) {
+                out[id.v >> 6] |= (uint64_t{1} << (id.v & 63));
+              }
+            }
+            for (int k = 0; k < op.n_regions; ++k)
+              stack.push_back(op.region_id(k));
+          }
+        }
+      }
+      return out;
+    }
+
+    bool check_def_vs_live(FuncId fn_id, RegionId r, OpId oi, const Op* op,
+                           ValueId def) {
+      if (m.types[def.v].size() <= 0) return true;
+      const int64_t def_off = m.val_offset[def.v];
+      // CheckIndex intentionally shares storage with its input (identity
+      // check, no mutation). Same-offset CheckIndex alias pairs are valid.
+      const bool is_check_alias =
+          op && op->kind == OpKind::CheckIndex && op->n_in == 1 &&
+          op->n_out == 1 && m.val_offset[m.in(*op, 0).v] == def_off &&
+          m.types[m.in(*op, 0).v].size() == m.types[def.v].size();
+      auto check_candidate = [&](uint32_t lv) -> bool {
+        if (lv == def.v) return true;
+        if (is_check_alias && m.val_offset[lv] == def_off &&
+            m.types[lv].size() == m.types[def.v].size()) {
+          return true;
+        }
+        if (overlaps(def, ValueId{lv})) {
+          return v.fail("storage liveness conflict: ValueId " +
+                            std::to_string(def.v) + " overlaps live ValueId " +
+                            std::to_string(lv),
+                        fn_id, r, oi);
+        }
+        return true;
+      };
+      if (all_root_spans_disjoint) {
+        const uint32_t rt = root[def.v];
+        for (uint32_t idx = root_head[rt]; idx < root_head[rt + 1]; ++idx) {
+          const uint32_t lv = root_members[idx];
+          if (bit_test(live, lv) && !check_candidate(lv)) return false;
+        }
+        return true;
+      }
+      for (size_t w = 0; w < nw; ++w) {
+        uint64_t x = live[w];
+        while (x != 0) {
+          const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(x));
+          if (!check_candidate(static_cast<uint32_t>((w << 6) + bit)))
+            return false;
+          x &= x - 1;
+        }
+      }
+      return true;
+    }
+
+    bool walk_if(FuncId fn_id, const Op& op, bool check) {
+      for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
+      const size_t mark = wtrail.size();
+      std::vector<WordSave> br_delta[2];
+      for (int br = 0; br < 2; ++br) {
+        const RegionId br_id = op.region_id(br);
+        const Region& br_reg = m.regions[br_id.v];
+        if (check && op.n_out > 0 && !br_reg.ops.empty()) {
+          const Op y = m.op(br_reg.ops.back());
+          if (y.kind == OpKind::Yield && y.n_in == op.n_out) {
+            if (!check_copy_group(fn_id, br_id, br_reg.ops.back(), "If",
+                                  &m.operands[y.first_in],
+                                  &m.operands[op.first_out],
+                                  static_cast<size_t>(op.n_out)))
+              return false;
+          }
+        }
+        if (!walk_region(fn_id, br_id, check)) return false;
+        br_delta[br] = snap_and_rollback_w(mark);
+      }
+      // Merge br_delta[0] | br_delta[1] against live (branch_out).
+      for (uint32_t i = 0; i < static_cast<uint32_t>(br_delta[0].size()); ++i)
+        wpos[br_delta[0][i].w] = i;
+      for (const auto [w, e_val] : br_delta[1]) {
+        const uint32_t ti = wpos[w];
+        const uint64_t joined =
+            (ti != UINT32_MAX ? br_delta[0][ti].val : live[w]) | e_val;
+        if (ti != UINT32_MAX) wpos[w] = UINT32_MAX;
+        set_word(w, joined);
+      }
+      for (const auto [w, t_val] : br_delta[0]) {
+        if (wpos[w] != UINT32_MAX) {
+          set_word(w, t_val | live[w]);
+          wpos[w] = UINT32_MAX;
+        }
+      }
+      set_bit(m.in(op, 0).v);
+      return true;
+    }
+
+    bool walk_for(FuncId fn_id, RegionId r, OpId oi, const Op& op, bool check) {
+      const RegionId body_id = op.region_id(0);
+      const Region& body = m.regions[body_id.v];
+      if ((op.law & kForReverse) != 0) {
+        for (int iter = 0; iter < 8; ++iter) {
+          const size_t mark = wtrail.size();
+          if (!walk_region(fn_id, body_id, false)) return false;
+          std::vector<WordSave> delta = snap_and_rollback_w(mark);
+          if (!apply_or_w(delta)) break;
+        }
+        if (check) {
+          const size_t mark = wtrail.size();
+          if (!walk_region(fn_id, body_id, true)) return false;
+          rollback_w(mark);
+        }
+        set_bit(m.in(op, 0).v);
+        return true;
+      }
+      const size_t n_carry = static_cast<size_t>(op.n_out);
+      if (check && n_carry > 0) {
+        // For back-edge Yield runs as a parallel assignment in both the
+        // interpreter and JIT, so only sequential init/exit copies are checked
+        // for aliasing here.
+        if (!check_copy_group(fn_id, r, oi, "For init",
+                              &m.operands[op.first_in + 2],
+                              body.args.data() + 1, n_carry) ||
+            !check_copy_group(fn_id, r, oi, "For exit", body.args.data() + 1,
+                              &m.operands[op.first_out], n_carry))
+          return false;
+      }
+      for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
+      for (int iter = 0; iter < 8; ++iter) {
+        const size_t mark = wtrail.size();
+        if (!walk_region(fn_id, body_id, false)) return false;
+        for (ValueId a : body.args) clr_bit(a.v);
+        std::vector<WordSave> delta = snap_and_rollback_w(mark);
+        if (!apply_or_w(delta)) break;
+      }
+      if (check) {
+        const size_t mark = wtrail.size();
+        if (!walk_region(fn_id, body_id, true)) return false;
+        rollback_w(mark);
+      }
+      for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
+      return true;
+    }
+
+    bool walk_while(FuncId fn_id, RegionId r, OpId oi, const Op& op,
+                    bool check) {
+      const RegionId rb_id = op.region_id(0);
+      const RegionId ra_id = op.region_id(1);
+      const Region& rb = m.regions[rb_id.v];
+      const Region& ra = m.regions[ra_id.v];
+      if (check) {
+        if (op.n_in > 0 &&
+            !check_copy_group(fn_id, r, oi, "While init",
+                              &m.operands[op.first_in], rb.args.data(),
+                              static_cast<size_t>(op.n_in)))
+          return false;
+        if (!rb.ops.empty()) {
+          const Op yb = m.op(rb.ops.back());
+          if (yb.kind == OpKind::Yield && yb.n_in == 1 + op.n_out &&
+              op.n_out > 0) {
+            if (!check_copy_group(fn_id, rb_id, rb.ops.back(), "While exit",
+                                  &m.operands[yb.first_in + 1],
+                                  &m.operands[op.first_out],
+                                  static_cast<size_t>(op.n_out)) ||
+                !check_copy_group(fn_id, rb_id, rb.ops.back(),
+                                  "While after-arg",
+                                  &m.operands[yb.first_in + 1], ra.args.data(),
+                                  static_cast<size_t>(op.n_out)))
+              return false;
+          }
+        }
+      }
+      for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
+      std::vector<WordSave> rb_delta, ra_delta;
+      for (int iter = 0; iter < 8; ++iter) {
+        const size_t ra_mark = wtrail.size();
+        apply_or_w(ra_delta);
+        if (!walk_region(fn_id, ra_id, false)) return false;
+        for (ValueId a : ra.args) clr_bit(a.v);
+        std::vector<WordSave> to_rb = snap_and_rollback_w(ra_mark);
+
+        const size_t rb_mark = wtrail.size();
+        apply_or_w(rb_delta);
+        if (!walk_region(fn_id, rb_id, false)) return false;
+        for (ValueId a : rb.args) clr_bit(a.v);
+        std::vector<WordSave> to_ra = snap_and_rollback_w(rb_mark);
+
+        const bool c1 = merge_or_delta(rb_delta, to_rb);
+        const bool c2 = merge_or_delta(ra_delta, to_ra);
+        if (!c1 && !c2) break;
+      }
+      if (check) {
+        const size_t ra_mark = wtrail.size();
+        apply_or_w(ra_delta);
+        if (!walk_region(fn_id, ra_id, true)) return false;
+        rollback_w(ra_mark);
+
+        const size_t rb_mark = wtrail.size();
+        apply_or_w(rb_delta);
+        if (!walk_region(fn_id, rb_id, true)) return false;
+        rollback_w(rb_mark);
+      }
+      apply_or_w(rb_delta);
+      for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
+      return true;
+    }
+
+    bool walk_region(FuncId fn_id, RegionId r, bool check) {
       const Region& reg = m.regions[r.v];
       for (size_t pos = reg.ops.size(); pos-- > 0;) {
         const OpId oi = reg.ops[pos];
         const Op op = m.op(oi);
         if (check) {
           for (int k = 0; k < op.n_out; ++k) {
-            if (!check_def_vs_live(fn_id, r, oi, &op, m.out(op, k), live))
+            if (!check_def_vs_live(fn_id, r, oi, &op, m.out(op, k)))
               return false;
           }
         }
         if (op.kind == OpKind::If) {
-          for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
-          const size_t mark = wtrail.size();
-          std::vector<WordSave> br_delta[2];
-          for (int br = 0; br < 2; ++br) {
-            const RegionId br_id = op.region_id(br);
-            const Region& br_reg = m.regions[br_id.v];
-            if (check && op.n_out > 0 && !br_reg.ops.empty()) {
-              const Op y = m.op(br_reg.ops.back());
-              if (y.kind == OpKind::Yield && y.n_in == op.n_out) {
-                if (!check_copy_group(fn_id, br_id, br_reg.ops.back(), "If",
-                                      &m.operands[y.first_in],
-                                      &m.operands[op.first_out],
-                                      static_cast<size_t>(op.n_out)))
-                  return false;
-              }
-            }
-            if (!self(self, fn_id, br_id, check)) return false;
-            br_delta[br] = snap_and_rollback_w(mark);
-          }
-          // Merge br_delta[0] | br_delta[1] against live (branch_out).
-          for (uint32_t i = 0; i < static_cast<uint32_t>(br_delta[0].size());
-               ++i)
-            wpos[br_delta[0][i].w] = i;
-          for (const auto [w, e_val] : br_delta[1]) {
-            const uint32_t ti = wpos[w];
-            const uint64_t joined =
-                (ti != UINT32_MAX ? br_delta[0][ti].val : live[w]) | e_val;
-            if (ti != UINT32_MAX) wpos[w] = UINT32_MAX;
-            set_word(w, joined);
-          }
-          for (const auto [w, t_val] : br_delta[0]) {
-            if (wpos[w] != UINT32_MAX) {
-              set_word(w, t_val | live[w]);
-              wpos[w] = UINT32_MAX;
-            }
-          }
-          set_bit(m.in(op, 0).v);
+          if (!walk_if(fn_id, op, check)) return false;
           continue;
         }
         if (op.kind == OpKind::For) {
-          const RegionId body_id = op.region_id(0);
-          const Region& body = m.regions[body_id.v];
-          if ((op.law & kForReverse) != 0) {
-            for (int iter = 0; iter < 8; ++iter) {
-              const size_t mark = wtrail.size();
-              if (!self(self, fn_id, body_id, false)) return false;
-              std::vector<WordSave> delta = snap_and_rollback_w(mark);
-              if (!apply_or_w(delta)) break;
-            }
-            if (check) {
-              const size_t mark = wtrail.size();
-              if (!self(self, fn_id, body_id, true)) return false;
-              rollback_w(mark);
-            }
-            set_bit(m.in(op, 0).v);
-            continue;
-          }
-          const size_t n_carry = static_cast<size_t>(op.n_out);
-          if (check && n_carry > 0) {
-            // For back-edge Yield runs as a parallel assignment in both the
-            // interpreter (exec_yield(..., true)) and JIT
-            // (copy_values_parallel), so only sequential init/exit copies are
-            // checked for aliasing here.
-            if (!check_copy_group(fn_id, r, oi, "For init",
-                                  &m.operands[op.first_in + 2],
-                                  body.args.data() + 1, n_carry) ||
-                !check_copy_group(fn_id, r, oi, "For exit",
-                                  body.args.data() + 1,
-                                  &m.operands[op.first_out], n_carry))
-              return false;
-          }
-          for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
-          for (int iter = 0; iter < 8; ++iter) {
-            const size_t mark = wtrail.size();
-            if (!self(self, fn_id, body_id, false)) return false;
-            for (ValueId a : body.args) clr_bit(a.v);
-            std::vector<WordSave> delta = snap_and_rollback_w(mark);
-            if (!apply_or_w(delta)) break;
-          }
-          if (check) {
-            const size_t mark = wtrail.size();
-            if (!self(self, fn_id, body_id, true)) return false;
-            rollback_w(mark);
-          }
-          for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
+          if (!walk_for(fn_id, r, oi, op, check)) return false;
           continue;
         }
         if (op.kind == OpKind::While) {
-          const RegionId rb_id = op.region_id(0);
-          const RegionId ra_id = op.region_id(1);
-          const Region& rb = m.regions[rb_id.v];
-          const Region& ra = m.regions[ra_id.v];
-          if (check) {
-            if (op.n_in > 0 &&
-                !check_copy_group(fn_id, r, oi, "While init",
-                                  &m.operands[op.first_in], rb.args.data(),
-                                  static_cast<size_t>(op.n_in)))
-              return false;
-            if (!rb.ops.empty()) {
-              const Op yb = m.op(rb.ops.back());
-              if (yb.kind == OpKind::Yield && yb.n_in == 1 + op.n_out &&
-                  op.n_out > 0) {
-                if (!check_copy_group(fn_id, rb_id, rb.ops.back(), "While exit",
-                                      &m.operands[yb.first_in + 1],
-                                      &m.operands[op.first_out],
-                                      static_cast<size_t>(op.n_out)) ||
-                    !check_copy_group(
-                        fn_id, rb_id, rb.ops.back(), "While after-arg",
-                        &m.operands[yb.first_in + 1], ra.args.data(),
-                        static_cast<size_t>(op.n_out)))
-                  return false;
-              }
-            }
-            // While back-edge Yield runs as a parallel assignment in both the
-            // interpreter (exec_yield(..., true)) and JIT
-            // (copy_values_parallel), so only sequential init/exit/after-arg
-            // copies are checked for aliasing here.
-          }
-          for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
-          std::vector<WordSave> rb_delta, ra_delta;
-          for (int iter = 0; iter < 8; ++iter) {
-            const size_t ra_mark = wtrail.size();
-            apply_or_w(ra_delta);
-            if (!self(self, fn_id, ra_id, false)) return false;
-            for (ValueId a : ra.args) clr_bit(a.v);
-            std::vector<WordSave> to_rb = snap_and_rollback_w(ra_mark);
-
-            const size_t rb_mark = wtrail.size();
-            apply_or_w(rb_delta);
-            if (!self(self, fn_id, rb_id, false)) return false;
-            for (ValueId a : rb.args) clr_bit(a.v);
-            std::vector<WordSave> to_ra = snap_and_rollback_w(rb_mark);
-
-            const bool c1 = merge_or_delta(rb_delta, to_rb);
-            const bool c2 = merge_or_delta(ra_delta, to_ra);
-            if (!c1 && !c2) break;
-          }
-          if (check) {
-            const size_t ra_mark = wtrail.size();
-            apply_or_w(ra_delta);
-            if (!self(self, fn_id, ra_id, true)) return false;
-            rollback_w(ra_mark);
-
-            const size_t rb_mark = wtrail.size();
-            apply_or_w(rb_delta);
-            if (!self(self, fn_id, rb_id, true)) return false;
-            rollback_w(rb_mark);
-          }
-          apply_or_w(rb_delta);
-          for (int k = 0; k < op.n_in; ++k) set_bit(m.in(op, k).v);
+          if (!walk_while(fn_id, r, oi, op, check)) return false;
           continue;
         }
         for (int k = 0; k < op.n_out; ++k) clr_bit(m.out(op, k).v);
@@ -2950,21 +2942,43 @@ struct Verifier {
       }
       if (check) {
         for (ValueId a : reg.args) {
-          if (!check_def_vs_live(fn_id, r, {}, nullptr, a, live)) return false;
+          if (!check_def_vs_live(fn_id, r, {}, nullptr, a)) return false;
         }
       }
       for (ValueId a : reg.args) clr_bit(a.v);
       return true;
-    };
+    }
+  };
 
+  // Independently checks Core-stage storage_of / val_offset bounds, disjoint
+  // roots, backward liveness non-interference (F02), and sequential-vs-parallel
+  // copy-group aliasing (F32).
+  bool verify_storage_layout() {
+    if (m.val_offset.empty() && m.storage_of.empty()) return true;
+    const size_t nv = m.types.size();
+    if (!m.storage_of.empty() && m.storage_of.size() != nv) {
+      return fail("storage_of size (" + std::to_string(m.storage_of.size()) +
+                  ") != types size (" + std::to_string(nv) + ")");
+    }
+    if (m.val_offset.size() != nv) {
+      return fail("val_offset size (" + std::to_string(m.val_offset.size()) +
+                  ") != types size (" + std::to_string(nv) + ")");
+    }
+    if (m.n_vals < 0) return fail("negative n_vals");
+
+    StorageLiveness sl(*this, nv);
+    if (!sl.build_roots_and_spans()) return false;
+    const StorageLiveness::Bits cross_fn_live = sl.collect_cross_fn_live();
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());
          ++fi) {
       const Function& f = m.functions[fi];
-      std::fill(live.begin(), live.end(), 0);
-      wtrail.clear();
-      for (ValueId res : f.results) bit_set(live, res.v);
-      if (f.role != FunctionRole::Bwd) bit_or(live, cross_fn_live);
-      if (!walk_region(walk_region, FuncId{fi}, f.body, true)) return false;
+      std::fill(sl.live.begin(), sl.live.end(), 0);
+      sl.wtrail.clear();
+      for (ValueId res : f.results) sl.set_bit(res.v);
+      if (f.role != FunctionRole::Bwd) {
+        for (size_t i = 0; i < sl.nw; ++i) sl.live[i] |= cross_fn_live[i];
+      }
+      if (!sl.walk_region(FuncId{fi}, f.body, true)) return false;
     }
     return true;
   }

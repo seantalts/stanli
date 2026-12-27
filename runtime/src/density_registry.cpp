@@ -670,6 +670,19 @@ static constexpr DensitySizeCheck kDensitySizeChecks[] = {
     {"yule_simon_lpmf", {{0, "Failures variable"}, {1, "Shape parameter"}}},
 };
 
+constexpr bool density_size_checks_sorted() {
+  constexpr size_t n =
+      sizeof(kDensitySizeChecks) / sizeof(kDensitySizeChecks[0]);
+  for (size_t i = 1; i < n; ++i) {
+    if (!(std::string_view(kDensitySizeChecks[i - 1].function) <
+          std::string_view(kDensitySizeChecks[i].function)))
+      return false;
+  }
+  return true;
+}
+static_assert(density_size_checks_sorted(),
+              "kDensitySizeChecks must be strictly sorted by function name");
+
 const DensitySizeCheck* density_size_check(std::string_view function) {
   size_t lo = 0;
   size_t hi = sizeof(kDensitySizeChecks) / sizeof(kDensitySizeChecks[0]);
