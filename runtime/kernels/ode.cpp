@@ -689,8 +689,8 @@ template <size_t FixedN, class Rhs, class ObserveRaw>
 void integrate_dopri5_impl(size_t n_arg, const double* y0,
                            const std::vector<double>& times, double atol,
                            double rtol, int64_t max_steps,
-                           std::vector<double>& heap_buf, Rhs& rhs,
-                           ObserveRaw& observe_raw) {
+                           std::vector<double>& heap_buf, const Rhs& rhs,
+                           const ObserveRaw& observe_raw) {
   const size_t n = FixedN ? FixedN : n_arg;
   using boost::numeric::odeint::no_progress_error;
   using boost::numeric::odeint::step_adjustment_error;
@@ -897,14 +897,102 @@ void integrate_dopri5_impl(size_t n_arg, const double* y0,
   }
 }
 
-template <bool YAutodiff, bool ThetaAutodiff>
-void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
-                     const double* ts_values, size_t n_ts, size_t width,
-                     const double* controls, bool jacobian) {
+struct DirectRkAdapter {
+  void* rhs_ctx;
+  void (*eval)(void*, const double*, double*, double);
+  size_t state_size;
+  void* obs_ctx;
+  void (*observe)(void*, const double*);
+
+  void eval_raw(const double* z, double* dz, double t) const {
+    eval(rhs_ctx, z, dz, t);
+  }
+  void operator()(const std::vector<double>& z, std::vector<double>& dz,
+                  double t) const {
+    if (z.size() != state_size)
+      throw std::runtime_error("coupled RK state has unexpected size");
+    if (dz.size() != state_size) dz.resize(state_size);
+    eval(rhs_ctx, z.data(), dz.data(), t);
+  }
+  void operator()(const double* state) const { observe(obs_ctx, state); }
+  void operator()(const std::vector<double>& state, double) const {
+    observe(obs_ctx, state.data());
+  }
+};
+
+void run_direct_rk_integrator(const OdeSpec& spec,
+                              const DirectSolveSetup& setup,
+                              DirectRkWorkspace& workspace,
+                              const DirectRkAdapter& adapter, bool coupled,
+                              size_t n_ts, size_t& time_index) {
   using boost::numeric::odeint::integrate_times;
   using boost::numeric::odeint::max_step_checker;
   using boost::numeric::odeint::no_progress_error;
 
+  const size_t coupled_size = workspace.state.size();
+  try {
+    if (spec.solver == OdeSpec::RK45) {
+      if (coupled) {
+        switch (coupled_size) {
+          case 2:
+            integrate_dopri5_impl<2>(coupled_size, workspace.state.data(),
+                                     workspace.times, setup.atol, setup.rtol,
+                                     setup.max_steps, workspace.dopri5_buf,
+                                     adapter, adapter);
+            break;
+          case 3:
+            integrate_dopri5_impl<3>(coupled_size, workspace.state.data(),
+                                     workspace.times, setup.atol, setup.rtol,
+                                     setup.max_steps, workspace.dopri5_buf,
+                                     adapter, adapter);
+            break;
+          case 4:
+            integrate_dopri5_impl<4>(coupled_size, workspace.state.data(),
+                                     workspace.times, setup.atol, setup.rtol,
+                                     setup.max_steps, workspace.dopri5_buf,
+                                     adapter, adapter);
+            break;
+          default:
+            integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
+                                     workspace.times, setup.atol, setup.rtol,
+                                     setup.max_steps, workspace.dopri5_buf,
+                                     adapter, adapter);
+            break;
+        }
+      } else {
+        integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
+                                 workspace.times, setup.atol, setup.rtol,
+                                 setup.max_steps, workspace.dopri5_buf, adapter,
+                                 adapter);
+      }
+    } else {
+      if (!workspace.ckrk || workspace.ckrk_size != coupled_size) {
+        workspace.ckrk.emplace(DirectRkErrorChecker{&workspace.tol});
+        workspace.ckrk_size = coupled_size;
+      }
+      integrate_times(std::ref(*workspace.ckrk), std::ref(adapter),
+                      workspace.state, workspace.times.begin(),
+                      workspace.times.end(), 0.1, std::ref(adapter),
+                      max_step_checker(setup.max_steps));
+    }
+  } catch (const no_progress_error&) {
+    workspace.reset_steppers();
+    stanli::checks::throw_domain_error(
+        setup.function_name, "", workspace.times[time_index + 1],
+        "Failed to integrate to next output time (",
+        ") in less than max_num_steps steps");
+  } catch (...) {
+    workspace.reset_steppers();
+    throw;
+  }
+  if (time_index != n_ts)
+    throw std::runtime_error("direct RK observer produced too few states");
+}
+
+template <bool YAutodiff, bool ThetaAutodiff>
+void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
+                     const double* ts_values, size_t n_ts, size_t width,
+                     const double* controls, bool jacobian) {
   DirectRkWorkspace local_workspace;
   DirectRkWorkspace& workspace =
       ctx.state ? static_cast<OdeState*>(ctx.state)->direct_rk
@@ -914,10 +1002,6 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
   const size_t states = setup.states;
   const size_t theta_source = setup.theta_source;
   const size_t y_lanes = setup.y_lanes;
-  const char* function_name = setup.function_name;
-  const double rtol = setup.rtol;
-  const double atol = setup.atol;
-  const int64_t max_steps = setup.max_steps;
 
   if (!workspace.callback) workspace.callback.reset(spec.prog);
   const ir::FastCallbackFn fast_cb = workspace.callback.fast();
@@ -925,11 +1009,11 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
   workspace.times.resize(n_ts + 1);
   workspace.times[0] = t0;
   std::copy(ts_values, ts_values + n_ts, workspace.times.begin() + 1);
-  workspace.tol.atol = atol;
-  workspace.tol.rtol = rtol;
+  workspace.tol.atol = setup.atol;
+  workspace.tol.rtol = setup.rtol;
 
-  DirectRkSystem<YAutodiff, ThetaAutodiff> system(
-      spec, states, theta_source, ctx.in[1].data, workspace, fast_cb);
+  using System = DirectRkSystem<YAutodiff, ThetaAutodiff>;
+  System system(spec, states, theta_source, ctx.in[1].data, workspace, fast_cb);
   bool initial_observed = false;
   size_t time_index = 0;
   auto observe_raw = [&](const double* state) {
@@ -953,63 +1037,19 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
     }
     ++time_index;
   };
-  auto observer = [&](const std::vector<double>& state, double) {
-    observe_raw(state.data());
+  const DirectRkAdapter adapter{
+      &system,
+      [](void* p, const double* z, double* dz, double t) {
+        static_cast<System*>(p)->eval_raw(z, dz, t);
+      },
+      workspace.state.size(),
+      &observe_raw,
+      [](void* p, const double* s) {
+        (*static_cast<decltype(observe_raw)*>(p))(s);
+      },
   };
-
-  const size_t coupled_size = workspace.state.size();
-  try {
-    if (spec.solver == OdeSpec::RK45) {
-      if constexpr (YAutodiff || ThetaAutodiff) {
-        switch (coupled_size) {
-          case 2:
-            integrate_dopri5_impl<2>(coupled_size, workspace.state.data(),
-                                     workspace.times, atol, rtol, max_steps,
-                                     workspace.dopri5_buf, system, observe_raw);
-            break;
-          case 3:
-            integrate_dopri5_impl<3>(coupled_size, workspace.state.data(),
-                                     workspace.times, atol, rtol, max_steps,
-                                     workspace.dopri5_buf, system, observe_raw);
-            break;
-          case 4:
-            integrate_dopri5_impl<4>(coupled_size, workspace.state.data(),
-                                     workspace.times, atol, rtol, max_steps,
-                                     workspace.dopri5_buf, system, observe_raw);
-            break;
-          default:
-            integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
-                                     workspace.times, atol, rtol, max_steps,
-                                     workspace.dopri5_buf, system, observe_raw);
-            break;
-        }
-      } else {
-        integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
-                                 workspace.times, atol, rtol, max_steps,
-                                 workspace.dopri5_buf, system, observe_raw);
-      }
-    } else {
-      if (!workspace.ckrk || workspace.ckrk_size != coupled_size) {
-        workspace.ckrk.emplace(DirectRkErrorChecker{&workspace.tol});
-        workspace.ckrk_size = coupled_size;
-      }
-      integrate_times(std::ref(*workspace.ckrk), std::ref(system),
-                      workspace.state, workspace.times.begin(),
-                      workspace.times.end(), 0.1, observer,
-                      max_step_checker(max_steps));
-    }
-  } catch (const no_progress_error&) {
-    workspace.reset_steppers();
-    stanli::checks::throw_domain_error(
-        function_name, "", workspace.times[time_index + 1],
-        "Failed to integrate to next output time (",
-        ") in less than max_num_steps steps");
-  } catch (...) {
-    workspace.reset_steppers();
-    throw;
-  }
-  if (time_index != n_ts)
-    throw std::runtime_error("direct RK observer produced too few states");
+  run_direct_rk_integrator(spec, setup, workspace, adapter,
+                           YAutodiff || ThetaAutodiff, n_ts, time_index);
 }
 
 template <bool YAutodiff, bool ThetaAutodiff>

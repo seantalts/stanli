@@ -83,9 +83,10 @@ double pairwise_sum(int64_t begin, int64_t end, const Term& term) {
   return pairwise_sum(begin, mid, term) + pairwise_sum(mid, end, term);
 }
 
-inline double pairwise_sum(const double* x, int64_t n) {
-  return pairwise_sum(0, n, [x](int64_t i) { return x[i]; });
-}
+// Out-of-line contiguous-array and dot-product specializations (defined in
+// block_math.cpp) so plain array and dot callers share one unrolled copy.
+double pairwise_sum(const double* x, int64_t n);
+double pairwise_dot(const double* a, const double* b, int64_t n);
 
 // Reuse canonical Knuth TwoSum primitives from block_math_prim.hpp.
 using block_math::two_sum_error;
@@ -176,6 +177,22 @@ inline double sum_grouped(const double* x, int64_t n, SumGrouping grouping) {
   double sum = 0.0;
   for (int64_t i = 0; i < n; ++i) sum += x[i];
   return sum;
+}
+
+inline void add_sum(double& acc, int64_t n, const double* x) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t i = 0; i < n; ++i) acc += x[i];
+    return;
+  }
+  acc += pairwise_sum(x, n);
+}
+
+inline void add_dot(double& acc, int64_t n, const double* a, const double* b) {
+  if (n <= kPairwiseBlock) {
+    for (int64_t i = 0; i < n; ++i) acc += a[i] * b[i];
+    return;
+  }
+  acc += pairwise_dot(a, b, n);
 }
 
 // acc += term(0) + ... + term(n - 1). A short sum goes into acc one term at a

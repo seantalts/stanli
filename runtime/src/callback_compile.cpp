@@ -77,41 +77,51 @@ std::shared_ptr<const ir::StanLirProgram> direct_callback_program(
   return spec.prog;
 }
 
-const RetainedCallback* solver_callback(uint16_t opcode, const void* udata) {
-  if (udata == nullptr) return nullptr;
+namespace {
+
+struct CallbackView {
+  const RetainedCallback* cb = nullptr;
+  const std::string* name = nullptr;
+};
+
+CallbackView describe_solver_callback(uint16_t opcode, const void* udata) {
+  if (udata == nullptr) return {};
   switch (opcode) {
-    case OP_ODE:
-      return static_cast<const OdeSpec*>(udata);
-    case OP_ODE_ADJOINT:
-      return static_cast<const OdeAdjointSpec*>(udata);
-    case OP_DAE:
-      return static_cast<const DaeSpec*>(udata);
-    case OP_ALGEBRA_SOLVER:
-      return static_cast<const AlgebraSpec*>(udata);
-    case OP_QUADRATURE:
-      return static_cast<const QuadratureSpec*>(udata);
+    case OP_ODE: {
+      const auto* s = static_cast<const OdeSpec*>(udata);
+      return {s, &s->rhs_name};
+    }
+    case OP_ODE_ADJOINT: {
+      const auto* s = static_cast<const OdeAdjointSpec*>(udata);
+      return {s, &s->rhs_name};
+    }
+    case OP_DAE: {
+      const auto* s = static_cast<const DaeSpec*>(udata);
+      return {s, &s->residual_name};
+    }
+    case OP_ALGEBRA_SOLVER: {
+      const auto* s = static_cast<const AlgebraSpec*>(udata);
+      return {s, &s->system_name};
+    }
+    case OP_QUADRATURE: {
+      const auto* s = static_cast<const QuadratureSpec*>(udata);
+      return {s, &s->callback_name};
+    }
     default:
-      return nullptr;
+      return {};
   }
+}
+
+}  // namespace
+
+const RetainedCallback* solver_callback(uint16_t opcode, const void* udata) {
+  return describe_solver_callback(opcode, udata).cb;
 }
 
 const std::string& solver_callback_name(uint16_t opcode, const void* udata) {
   static const std::string kEmpty;
-  if (udata == nullptr) return kEmpty;
-  switch (opcode) {
-    case OP_ODE:
-      return static_cast<const OdeSpec*>(udata)->rhs_name;
-    case OP_ODE_ADJOINT:
-      return static_cast<const OdeAdjointSpec*>(udata)->rhs_name;
-    case OP_DAE:
-      return static_cast<const DaeSpec*>(udata)->residual_name;
-    case OP_ALGEBRA_SOLVER:
-      return static_cast<const AlgebraSpec*>(udata)->system_name;
-    case OP_QUADRATURE:
-      return static_cast<const QuadratureSpec*>(udata)->callback_name;
-    default:
-      return kEmpty;
-  }
+  const std::string* name = describe_solver_callback(opcode, udata).name;
+  return name ? *name : kEmpty;
 }
 
 }  // namespace stanli

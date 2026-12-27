@@ -94,13 +94,31 @@ bool static_f64(const Module& m, ValueId v) {
 
 bool small(int64_t d) { return d >= 1 && d <= kSmallMatrixMaxDim; }
 
+bool is_small_matrix_opcode(uint16_t opcode) {
+  switch (opcode) {
+    case OP_GEMM:
+    case OP_MATVEC:
+    case OP_CHOLESKY:
+    case OP_MDIVIDE_LEFT_TRI_LOW:
+    case OP_QUAD_FORM:
+    case OP_QUAD_FORM_SYM:
+    case OP_DIAG_MULTIPLY:
+    case OP_DOT:
+      return true;
+    default:
+      return false;
+  }
+}
+
 std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
   if (op.kind != OpKind::CallKernel ||
       (KernelCall)op.sub != KernelCall::Forward || op.n_out != 1 ||
       op.n_regions != 0 || (op.flags & (kEffect | kKeepUnread | kCompensated)))
     return std::nullopt;
   const KernelSite& s = m.site(op.site_id());
-  if (s.stateful || s.make_state != nullptr) return std::nullopt;
+  if (!is_small_matrix_opcode(s.opcode) || s.stateful ||
+      s.make_state != nullptr)
+    return std::nullopt;
   const ValueId y = m.out(op, 0);
   if (!static_f64(m, y)) return std::nullopt;
   // Only parameter-dependent calls: a call on data runs at preparation.
@@ -730,21 +748,9 @@ int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
   bool any = false;
   pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
-    if (op.kind != OpKind::CallKernel) return;
-    switch (m.site(op.site_id()).opcode) {
-      case OP_GEMM:
-      case OP_MATVEC:
-      case OP_CHOLESKY:
-      case OP_MDIVIDE_LEFT_TRI_LOW:
-      case OP_QUAD_FORM:
-      case OP_QUAD_FORM_SYM:
-      case OP_DIAG_MULTIPLY:
-      case OP_DOT:
-        any = true;
-        break;
-      default:
-        break;
-    }
+    if (op.kind == OpKind::CallKernel &&
+        is_small_matrix_opcode(m.site(op.site_id()).opcode))
+      any = true;
   });
   if (!any) return 0;
   const FnInfo I = analyze(m, fn_idx);
