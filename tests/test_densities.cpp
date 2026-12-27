@@ -3264,6 +3264,42 @@ int main() {
         stan::math::recover_memory();
       }
     }
+    // Independent forward-value regression checks in the k in [49, 50] blend
+    // region against stan::math::von_mises_lcdf (including tail finite/-inf
+    // boundaries sensitive to FP contraction).
+    {
+      const double kBlendCases[][3] = {
+          {-3.0178508801115451, 1.1948189248036503, 49.803996157498759},
+          {-1.5150992088093167, 0.78682225603282507, 49.520432263446295},
+      };
+      for (const auto& t : kBlendCases) {
+        auto r = stanli::testutil::run_density(
+            OP_VON_MISES_LCDF, {{t[0]}, {t[1]}, {t[2]}}, {true, true, true});
+        const double want = stan::math::von_mises_lcdf(t[0], t[1], t[2]);
+        expect_true("von_mises_lcdf blend exact bits",
+                    same_bits(r.value, want));
+      }
+      uint64_t s = 0x123456789abcdef0ULL;
+      auto next_u01 = [&]() {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        return static_cast<double>(s >> 11) * 0x1p-53;
+      };
+      for (int i = 0; i < 1000; ++i) {
+        const double x = -3.14 + 6.28 * next_u01();
+        const double mu = -3.14 + 6.28 * next_u01();
+        const double k = 49.0 + next_u01();
+        auto r = stanli::testutil::run_density(
+            OP_VON_MISES_LCDF, {{x}, {mu}, {k}}, {true, true, true});
+        const double want = stan::math::von_mises_lcdf(x, mu, k);
+        expect_true("von_mises_lcdf blend finite class",
+                    std::isfinite(r.value) == std::isfinite(want));
+        if (std::isfinite(want))
+          expect_true("von_mises_lcdf blend exact value",
+                      same_bits(r.value, want));
+      }
+    }
     // neg_binomial_2: the outcome rides in idata, so the real arguments are
     // the only propagator edges. Both a per-lane outcome and the scalar
     // form the lowering replicates to the lane count. Values stay bitwise

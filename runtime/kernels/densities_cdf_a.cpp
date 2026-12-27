@@ -2047,9 +2047,6 @@ struct VmDual {
   double dk = 0.0;
 };
 
-#if defined(__clang__)
-#pragma clang fp contract(off)
-#endif
 VmDual vm_series_dual(double x, double k) {
   const double pi = stan::math::pi();
   const int p = static_cast<int>(28 + 0.5 * k - 100 / (k + 5) + 1);
@@ -2089,9 +2086,6 @@ VmDual vm_series_dual(double x, double k) {
   return {0.5 + x / stan::math::TWO_PI + V / pi,
           1.0 / stan::math::TWO_PI + dV_x / pi, dV_k / pi};
 }
-#if defined(__clang__)
-#pragma clang fp contract(on)
-#endif
 
 VmDual vm_normal_dual(double x, double k) {
   using stan::math::INV_SQRT_TWO;
@@ -2104,7 +2098,7 @@ VmDual vm_normal_dual(double x, double k) {
   const double db_dk = b - b * (I1 / I0);
   const double xh = 0.5 * x;
   const double sx = std::sin(xh);
-  const double scaled_diff = (b * sx) * INV_SQRT_TWO;
+  const double scaled_diff = (b * sx) / stan::math::SQRT_TWO;
   if (std::isnan(scaled_diff)) [[unlikely]]
     stanli::checks::check_not_nan("normal_cdf", "Random variable", scaled_diff);
   double cdf;
