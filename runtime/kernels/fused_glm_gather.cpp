@@ -735,11 +735,11 @@ struct Inner8 {
 // computes sign, eta = x0 * beta0, yt = sign * (eta + base), exp(-|yt|), lp,
 // d, Redux4 and Inner8 in one streaming loop. Skips storing lp/d when
 // write_out is false. Restores sums and returns false if any |yt| > 20 or NaN.
-template <bool BetaSums, bool WriteOut, bool VecBase>
-bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
-                              const double* base, double* lp, double* d,
-                              int64_t m, int64_t inner8_end, Redux4& lps,
-                              Redux4& ds, Inner8& col1) {
+template <bool BetaSums>
+[[gnu::noinline]] bool bernoulli_block_k1_fused(
+    const int* y, const double* x0, double beta0, const double* base,
+    bool vec_base, bool write_out, double* lp, double* d, int64_t m,
+    int64_t inner8_end, Redux4& lps, Redux4& ds, Inner8& col1) {
   const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
   const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
   const float64x2_t b0 = vdupq_n_f64(beta0);
@@ -757,7 +757,7 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
   }
   // Two compact loops keep register pressure below 32 NEON regs (0 spills):
   // phase 1 computes yt = sign * (x0 * beta0 + alpha) and u = exp(-|yt|) in
-  // registers -> L1 u_buf/yt_buf (zero stores to lp/d/sc.d when !WriteOut);
+  // registers -> L1 u_buf/yt_buf (zero stores to lp/d/sc.d when !write_out);
   // phase 2 computes lp, d, Redux4, and Inner8.
   alignas(64) double yt_buf[kBlock];
   alignas(64) double u_buf[kBlock];
@@ -767,7 +767,7 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
     const float64x2_t sg = vsubq_f64(
         vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
     const float64x2_t xv = vld1q_f64(x0 + i);
-    const float64x2_t alv = VecBase ? vld1q_f64(base + i) : al_s;
+    const float64x2_t alv = vec_base ? vld1q_f64(base + i) : al_s;
     const float64x2_t yt = vmulq_f64(sg, vaddq_f64(vmulq_f64(xv, b0), alv));
     const float64x2_t av = vabsq_f64(yt);
     const uint64x2_t in = vcleq_f64(av, cut);
@@ -779,7 +779,7 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
   }
   for (; i < m; ++i) {
     const double sg = 2.0 * y[i] - 1.0;
-    const double alv = VecBase ? base[i] : base[0];
+    const double alv = vec_base ? base[i] : base[0];
     const double yt = sg * (x0[i] * beta0 + alv);
     if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
     sg_buf[i] = sg;
@@ -791,7 +791,7 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
   auto lp_d_pair = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
     fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
                     vld1q_f64(sg_buf + j), lv, dv);
-    if constexpr (WriteOut) {
+    if (write_out) {
       vst1q_f64(lp + j, lv);
       vst1q_f64(d + j, dv);
     }
@@ -830,7 +830,7 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
     da23 = vaddq_f64(da23, d1);
   }
   for (; i < m; ++i) {
-    if constexpr (WriteOut)
+    if (write_out)
       fglm::lp_d_scalar<true>(yt_buf[i], u_buf[i], sg_buf[i], lp[i], d[i]);
   }
   vst1q_f64(lps.a, la01);
@@ -848,11 +848,11 @@ bool bernoulli_block_k1_fused(const int* y, const double* x0, double beta0,
 
 // Single-pass fused NEON Bernoulli-logit block for K in [2, 8] (no gathers or
 // scalar offset a). Restores/leaves sums untouched if any |yt| > 20 or NaN.
-template <int Cols, bool BetaSums, bool WriteOut, bool VecBase>
-bool bernoulli_block_fused(const int* y, const double* const* x,
-                           const double* beta, const double* base, double* lp,
-                           double* d, int64_t m, Redux4& lps, Redux4& ds,
-                           Pair2* cols) {
+template <int Cols, bool BetaSums>
+[[gnu::noinline]] bool bernoulli_block_fused(
+    const int* y, const double* const* x, const double* beta,
+    const double* base, bool vec_base, bool write_out, double* lp, double* d,
+    int64_t m, Redux4& lps, Redux4& ds, Pair2* cols) {
   const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
   const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
   const float64x2_t al_s = vdupq_n_f64(base[0]);
@@ -868,7 +868,7 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
     float64x2_t eta = vmulq_f64(vld1q_f64(x[0] + i), bv[0]);
     for (int c = 1; c < Cols; ++c)
       eta = vfmaq_f64(eta, vld1q_f64(x[c] + i), bv[c]);
-    const float64x2_t alv = VecBase ? vld1q_f64(base + i) : al_s;
+    const float64x2_t alv = vec_base ? vld1q_f64(base + i) : al_s;
     const float64x2_t sg = vsubq_f64(
         vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
     const float64x2_t yt = vmulq_f64(sg, vaddq_f64(eta, alv));
@@ -883,7 +883,7 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
   for (; i < m; ++i) {
     double eta = x[0][i] * beta[0];
     for (int c = 1; c < Cols; ++c) eta = fglm::madd(x[c][i], beta[c], eta);
-    const double alv = VecBase ? base[i] : base[0];
+    const double alv = vec_base ? base[i] : base[0];
     const double sg = 2.0 * y[i] - 1.0;
     const double yt = sg * (eta + alv);
     if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
@@ -903,7 +903,7 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
   auto step = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
     fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
                     vld1q_f64(sg_buf + j), lv, dv);
-    if constexpr (WriteOut) {
+    if (write_out) {
       vst1q_f64(lp + j, lv);
       vst1q_f64(d + j, dv);
     }
@@ -927,7 +927,7 @@ bool bernoulli_block_fused(const int* y, const double* const* x,
     i += 2;
   }
   for (; i < m; ++i) {
-    if constexpr (WriteOut)
+    if (write_out)
       fglm::lp_d_scalar<true>(yt_buf[i], u_buf[i], sg_buf[i], lp[i], d[i]);
   }
   vst1q_f64(lps.a, la01);
@@ -1372,73 +1372,25 @@ void fused_glm_fwd(KernelCtx& ctx) {
         const int64_t inner8_end = N < 8 ? 0 : std::min(m, N / 8 * 8 - b);
         bool fused_ok = false;
         if (K == 1) {
-          if (beta_sums) {
-            if (write_out)
-              fused_ok = s.base_vec
-                             ? bernoulli_block_k1_fused<true, true, true>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1)
-                             : bernoulli_block_k1_fused<true, true, false>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1);
-            else
-              fused_ok = s.base_vec
-                             ? bernoulli_block_k1_fused<true, false, true>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1)
-                             : bernoulli_block_k1_fused<true, false, false>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1);
-          } else {
-            if (write_out)
-              fused_ok = s.base_vec
-                             ? bernoulli_block_k1_fused<false, true, true>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1)
-                             : bernoulli_block_k1_fused<false, true, false>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1);
-            else
-              fused_ok = s.base_vec
-                             ? bernoulli_block_k1_fused<false, false, true>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1)
-                             : bernoulli_block_k1_fused<false, false, false>(
-                                   y, s.X + b, s.beta[0], base_b, lp, d, m,
-                                   inner8_end, total, dsum, col1);
-          }
+          fused_ok =
+              beta_sums
+                  ? bernoulli_block_k1_fused<true>(
+                        y, s.X + b, s.beta[0], base_b, s.base_vec, write_out,
+                        lp, d, m, inner8_end, total, dsum, col1)
+                  : bernoulli_block_k1_fused<false>(
+                        y, s.X + b, s.beta[0], base_b, s.base_vec, write_out,
+                        lp, d, m, inner8_end, total, dsum, col1);
         } else {
           const double* x[8];
           for (int64_t c = 0; c < K; ++c) x[c] = s.X + c * N + b;
           auto run_k = [&](auto col_tag) {
             constexpr int C = decltype(col_tag)::value;
-            if (beta_sums) {
-              if (write_out)
-                return s.base_vec ? bernoulli_block_fused<C, true, true, true>(
-                                        y, x, s.beta, base_b, lp, d, m, total,
-                                        dsum, cols)
-                                  : bernoulli_block_fused<C, true, true, false>(
-                                        y, x, s.beta, base_b, lp, d, m, total,
-                                        dsum, cols);
-              return s.base_vec ? bernoulli_block_fused<C, true, false, true>(
-                                      y, x, s.beta, base_b, lp, d, m, total,
-                                      dsum, cols)
-                                : bernoulli_block_fused<C, true, false, false>(
-                                      y, x, s.beta, base_b, lp, d, m, total,
-                                      dsum, cols);
-            }
-            if (write_out)
-              return s.base_vec ? bernoulli_block_fused<C, false, true, true>(
-                                      y, x, s.beta, base_b, lp, d, m, total,
-                                      dsum, cols)
-                                : bernoulli_block_fused<C, false, true, false>(
-                                      y, x, s.beta, base_b, lp, d, m, total,
-                                      dsum, cols);
-            return s.base_vec
-                       ? bernoulli_block_fused<C, false, false, true>(
-                             y, x, s.beta, base_b, lp, d, m, total, dsum, cols)
-                       : bernoulli_block_fused<C, false, false, false>(
-                             y, x, s.beta, base_b, lp, d, m, total, dsum, cols);
+            return beta_sums ? bernoulli_block_fused<C, true>(
+                                   y, x, s.beta, base_b, s.base_vec, write_out,
+                                   lp, d, m, total, dsum, cols)
+                             : bernoulli_block_fused<C, false>(
+                                   y, x, s.beta, base_b, s.base_vec, write_out,
+                                   lp, d, m, total, dsum, cols);
           };
           switch (K) {
             case 2:
