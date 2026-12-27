@@ -1152,14 +1152,18 @@ struct ClglmRows {
         int64_t j = 0;
         for (; j + 2 <= m; j += 2) {
           float64x2_t l = vmulq_f64(vld1q_f64(x0 + j), b0);
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x1 + j), b1));
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x2 + j), b2));
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x3 + j), b3));
+          l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
+          l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
+          l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
           vst1q_f64(dkk + j, l);
         }
-        for (; j < m; ++j)
-          dkk[j] =
-              ((x0[j] * bk[0] + x1[j] * bk[1]) + x2[j] * bk[2]) + x3[j] * bk[3];
+        for (; j < m; ++j) {
+          double l = x0[j] * bk[0];
+          l = std::fma(x1[j], bk[1], l);
+          l = std::fma(x2[j], bk[2], l);
+          l = std::fma(x3[j], bk[3], l);
+          dkk[j] = l;
+        }
         p = 4;
       } else {
         const float64x2_t b0 = vdupq_n_f64(bk[0]);
@@ -1182,25 +1186,29 @@ struct ClglmRows {
         int64_t j = 0;
         for (; j + 2 <= m; j += 2) {
           float64x2_t l = vld1q_f64(dkk + j);
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x0 + j), b0));
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x1 + j), b1));
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x2 + j), b2));
-          l = vaddq_f64(l, vmulq_f64(vld1q_f64(x3 + j), b3));
+          l = vfmaq_f64(l, vld1q_f64(x0 + j), b0);
+          l = vfmaq_f64(l, vld1q_f64(x1 + j), b1);
+          l = vfmaq_f64(l, vld1q_f64(x2 + j), b2);
+          l = vfmaq_f64(l, vld1q_f64(x3 + j), b3);
           vst1q_f64(dkk + j, l);
         }
-        for (; j < m; ++j)
-          dkk[j] = (((dkk[j] + x0[j] * bk[p + 0]) + x1[j] * bk[p + 1]) +
-                    x2[j] * bk[p + 2]) +
-                   x3[j] * bk[p + 3];
+        for (; j < m; ++j) {
+          double l = dkk[j];
+          l = std::fma(x0[j], bk[p + 0], l);
+          l = std::fma(x1[j], bk[p + 1], l);
+          l = std::fma(x2[j], bk[p + 2], l);
+          l = std::fma(x3[j], bk[p + 3], l);
+          dkk[j] = l;
+        }
       }
       for (; p < cols; ++p) {
         const float64x2_t bp = vdupq_n_f64(bk[p]);
         const double* __restrict xp = x + p * rows + r0;
         int64_t j = 0;
         for (; j + 2 <= m; j += 2)
-          vst1q_f64(dkk + j, vaddq_f64(vld1q_f64(dkk + j),
-                                       vmulq_f64(vld1q_f64(xp + j), bp)));
-        for (; j < m; ++j) dkk[j] += xp[j] * bk[p];
+          vst1q_f64(dkk + j,
+                    vfmaq_f64(vld1q_f64(dkk + j), vld1q_f64(xp + j), bp));
+        for (; j < m; ++j) dkk[j] = std::fma(xp[j], bk[p], dkk[j]);
       }
       int64_t j = 0;
       if (k == 0) {
@@ -1232,14 +1240,28 @@ struct ClglmRows {
         }
       }
 #else
+      // Match Eigen's pmadd behavior: fused when hardware FMA is available,
+      // unfused otherwise (avoiding slow software libm fma in the hot loop).
+      const auto fmadd = [](double a, double b, double acc) noexcept {
+#if defined(__FMA__)
+        return std::fma(a, b, acc);
+#else
+        return acc + a * b;
+#endif
+      };
       if (p + 4 <= cols) {
         const double* __restrict x0 = x + 0 * rows + r0;
         const double* __restrict x1 = x + 1 * rows + r0;
         const double* __restrict x2 = x + 2 * rows + r0;
         const double* __restrict x3 = x + 3 * rows + r0;
         const double b0 = bk[0], b1 = bk[1], b2 = bk[2], b3 = bk[3];
-        for (int64_t j = 0; j < m; ++j)
-          dkk[j] = ((x0[j] * b0 + x1[j] * b1) + x2[j] * b2) + x3[j] * b3;
+        for (int64_t j = 0; j < m; ++j) {
+          double l = x0[j] * b0;
+          l = fmadd(x1[j], b1, l);
+          l = fmadd(x2[j], b2, l);
+          l = fmadd(x3[j], b3, l);
+          dkk[j] = l;
+        }
         p = 4;
       } else {
         const double* __restrict x0 = x + r0;
@@ -1254,14 +1276,19 @@ struct ClglmRows {
         const double* __restrict x3 = x + (p + 3) * rows + r0;
         const double b0 = bk[p + 0], b1 = bk[p + 1], b2 = bk[p + 2],
                      b3 = bk[p + 3];
-        for (int64_t j = 0; j < m; ++j)
-          dkk[j] =
-              (((dkk[j] + x0[j] * b0) + x1[j] * b1) + x2[j] * b2) + x3[j] * b3;
+        for (int64_t j = 0; j < m; ++j) {
+          double l = dkk[j];
+          l = fmadd(x0[j], b0, l);
+          l = fmadd(x1[j], b1, l);
+          l = fmadd(x2[j], b2, l);
+          l = fmadd(x3[j], b3, l);
+          dkk[j] = l;
+        }
       }
       for (; p < cols; ++p) {
         const double* __restrict xp = x + p * rows + r0;
         const double bp = bk[p];
-        for (int64_t j = 0; j < m; ++j) dkk[j] += xp[j] * bp;
+        for (int64_t j = 0; j < m; ++j) dkk[j] = fmadd(xp[j], bp, dkk[j]);
       }
       int bad = 0;
       if (k == 0) {

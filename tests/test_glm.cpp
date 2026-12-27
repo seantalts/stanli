@@ -1512,6 +1512,34 @@ void test_categorical_glm_tiled_inactive_x() {
     expect_true("tiled_predictor_cancellation_preserves_alpha",
                 std::fabs(got.value - want) <= 1e-11);
   }
+  // FMA product cancellation parity with Eigen/Stan Math across cols={2,4,8}:
+  // 100000001 * 99999999 = 1e16 - 1, so -1e16 + 100000001 * 99999999 = -1.0
+  // under FMA (whereas unfused mul+add drops -1 and yields 0.0).
+  for (int cols : {2, 4, 8}) {
+    const int rows = 40, cats = 2;
+    std::vector<double> X((size_t)(rows * cols), 0.0);
+    for (int r = 0; r < rows; ++r) {
+      X[(size_t)r] = -1e16;
+      X[(size_t)(rows + r)] = 100000001.0;
+    }
+    std::vector<double> alpha = {0.0, 0.0};
+    std::vector<double> beta((size_t)(cols * cats), 0.0);
+    beta[0] = 1.0;
+    beta[1] = 99999999.0;
+    std::vector<int> idata(rows, 1);
+    append_glm_layout(idata, rows, cols, 0);
+    const auto got =
+        testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta},
+                             {false, true, true}, idata, variant);
+    const auto ref = testutil::run_one_op(
+        OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta}, {true, true, true},
+        idata, DensityMode{0x07u, false, true}.byte());
+    const std::string tag = "tiled_fma_cancel_k" + std::to_string(cols);
+    expect_true(tag + " lp", std::fabs(got.value - ref.value) <= 1e-11);
+    expect_true(
+        tag + " da0",
+        std::fabs(got.grad[0] - ref.grad[(size_t)(rows * cols)]) <= 1e-11);
+  }
 }
 
 static void reference(const double* q, double* lp_out, double* grad_out) {
