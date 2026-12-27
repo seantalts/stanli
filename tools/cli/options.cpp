@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -19,112 +20,138 @@ namespace {
 
 using Kind = Arg::Kind;
 
-Arg group(std::string name, std::vector<Arg> children) {
-  return {std::move(name), Kind::Group, "", std::move(children), {}};
-}
-Arg choice(std::string name, std::string fallback, std::vector<Arg> options) {
-  return {std::move(name),
-          Kind::Choice,
-          std::move(fallback),
-          std::move(options),
-          {}};
-}
-Arg enumeration(std::string name, std::string fallback,
-                std::vector<std::string> values) {
-  return {
-      std::move(name), Kind::Enum, std::move(fallback), {}, std::move(values)};
-}
-Arg integer(std::string name, std::string fallback) {
-  return {std::move(name), Kind::Int, std::move(fallback), {}, {}};
-}
-Arg real(std::string name, std::string fallback) {
-  return {std::move(name), Kind::Real, std::move(fallback), {}, {}};
-}
-Arg boolean(std::string name, bool fallback) {
-  return {std::move(name), Kind::Bool, fallback ? "1" : "0", {}, {}};
-}
-Arg text(std::string name, std::string fallback = "") {
-  return {std::move(name), Kind::Text, std::move(fallback), {}, {}};
-}
-Arg unvalued(std::string name) {
-  Arg out = group(std::move(name), {});
-  out.unvalued = true;
-  return out;
-}
+struct ArgDef {
+  uint8_t depth;
+  Kind kind;
+  const char* name;
+  const char* fallback;
+  uint8_t flags;  // 1 = unvalued, 2 = append L-BFGS controls
+  const char* values[3];
+};
 
-// L-BFGS's controls, shared by optimize and pathfinder.
-std::vector<Arg> lbfgs_controls(bool with_history) {
-  std::vector<Arg> out = {
-      real("init_alpha", "0.001"),   real("tol_obj", "1e-12"),
-      real("tol_rel_obj", "10000"),  real("tol_grad", "1e-08"),
-      real("tol_rel_grad", "1e+07"), real("tol_param", "1e-08")};
-  if (with_history) out.push_back(integer("history_size", "5"));
+constexpr uint8_t kUnvalued = 1;
+constexpr uint8_t kWithLbfgs = 2;
+
+constexpr ArgDef kLbfgsDefs[] = {
+    {0, Kind::Real, "init_alpha", "0.001", 0, {}},
+    {0, Kind::Real, "tol_obj", "1e-12", 0, {}},
+    {0, Kind::Real, "tol_rel_obj", "10000", 0, {}},
+    {0, Kind::Real, "tol_grad", "1e-08", 0, {}},
+    {0, Kind::Real, "tol_rel_grad", "1e+07", 0, {}},
+    {0, Kind::Real, "tol_param", "1e-08", 0, {}},
+    {0, Kind::Int, "history_size", "5", 0, {}},
+};
+
+constexpr ArgDef kArgDefs[] = {
+    {1, Kind::Choice, "method", "sample", 0, {}},
+    {2, Kind::Group, "sample", "", 0, {}},
+    {3, Kind::Int, "num_samples", "1000", 0, {}},
+    {3, Kind::Int, "num_warmup", "1000", 0, {}},
+    {3, Kind::Bool, "save_warmup", "0", 0, {}},
+    {3, Kind::Int, "thin", "1", 0, {}},
+    {3, Kind::Group, "adapt", "", 0, {}},
+    {4, Kind::Bool, "engaged", "1", 0, {}},
+    {4, Kind::Real, "gamma", "0.05", 0, {}},
+    {4, Kind::Real, "delta", "0.8", 0, {}},
+    {4, Kind::Real, "kappa", "0.75", 0, {}},
+    {4, Kind::Real, "t0", "10", 0, {}},
+    {4, Kind::Int, "init_buffer", "75", 0, {}},
+    {4, Kind::Int, "term_buffer", "50", 0, {}},
+    {4, Kind::Int, "window", "25", 0, {}},
+    {3, Kind::Choice, "algorithm", "hmc", 0, {}},
+    {4, Kind::Group, "hmc", "", 0, {}},
+    {5, Kind::Choice, "engine", "nuts", 0, {}},
+    {6, Kind::Group, "nuts", "", 0, {}},
+    {7, Kind::Int, "max_depth", "10", 0, {}},
+    {5, Kind::Enum, "metric", "diag_e", 0, {"unit_e", "diag_e", "dense_e"}},
+    {5, Kind::Text, "metric_file", "", 0, {}},
+    {5, Kind::Real, "stepsize", "1", 0, {}},
+    {5, Kind::Real, "stepsize_jitter", "0", 0, {}},
+    {4, Kind::Group, "fixed_param", "", kUnvalued, {}},
+    {3, Kind::Int, "num_chains", "1", 0, {}},
+    {2, Kind::Group, "optimize", "", 0, {}},
+    {3, Kind::Choice, "algorithm", "lbfgs", 0, {}},
+    {4, Kind::Group, "lbfgs", "", kWithLbfgs, {}},
+    {3, Kind::Bool, "jacobian", "0", 0, {}},
+    {3, Kind::Int, "iter", "2000", 0, {}},
+    {3, Kind::Bool, "save_iterations", "0", 0, {}},
+    {2, Kind::Group, "variational", "", 0, {}},
+    {3, Kind::Choice, "algorithm", "meanfield", 0, {}},
+    {4, Kind::Group, "meanfield", "", 0, {}},
+    {4, Kind::Group, "fullrank", "", 0, {}},
+    {3, Kind::Int, "iter", "10000", 0, {}},
+    {3, Kind::Int, "grad_samples", "1", 0, {}},
+    {3, Kind::Int, "elbo_samples", "100", 0, {}},
+    {3, Kind::Real, "eta", "1", 0, {}},
+    {3, Kind::Group, "adapt", "", 0, {}},
+    {4, Kind::Bool, "engaged", "1", 0, {}},
+    {4, Kind::Int, "iter", "50", 0, {}},
+    {3, Kind::Real, "tol_rel_obj", "0.01", 0, {}},
+    {3, Kind::Int, "eval_elbo", "100", 0, {}},
+    {3, Kind::Int, "output_samples", "1000", 0, {}},
+    // CmdStan runs four paths by default; stanli runs the single path that
+    // Stan 2.40 can run safely (see algorithms.hpp).
+    {2, Kind::Group, "pathfinder", "", kWithLbfgs, {}},
+    {3, Kind::Int, "num_psis_draws", "1000", 0, {}},
+    {3, Kind::Int, "num_paths", "1", 0, {}},
+    {3, Kind::Bool, "save_single_paths", "0", 0, {}},
+    {3, Kind::Bool, "psis_resample", "1", 0, {}},
+    {3, Kind::Bool, "calculate_lp", "1", 0, {}},
+    {3, Kind::Int, "max_lbfgs_iters", "1000", 0, {}},
+    {3, Kind::Int, "num_draws", "1000", 0, {}},
+    {3, Kind::Int, "num_elbo_draws", "25", 0, {}},
+    {2, Kind::Group, "laplace", "", 0, {}},
+    {3, Kind::Text, "mode", "", 0, {}},
+    {3, Kind::Bool, "jacobian", "1", 0, {}},
+    {3, Kind::Int, "draws", "1000", 0, {}},
+    {3, Kind::Bool, "calculate_lp", "1", 0, {}},
+    {2, Kind::Group, "generate_quantities", "", 0, {}},
+    {3, Kind::Text, "fitted_params", "", 0, {}},
+    {3, Kind::Int, "num_chains", "1", 0, {}},
+    {1, Kind::Int, "id", "1", 0, {}},
+    {1, Kind::Group, "data", "", 0, {}},
+    {2, Kind::Text, "file", "", 0, {}},
+    {1, Kind::Text, "init", "2", 0, {}},
+    // -1: a seed from the clock (clock_seed), as CmdStan does.
+    {1, Kind::Group, "random", "", 0, {}},
+    {2, Kind::Int, "seed", "-1", 0, {}},
+    // save_cmdstan_config: the _config.json file beside the CSV files.
+    // CmdStan writes it only when asked; stanli writes it by default, since
+    // CmdStanPy 2.0 reads the CSV files through it.
+    {1, Kind::Group, "output", "", 0, {}},
+    {2, Kind::Text, "file", "", 0, {}},
+    {2, Kind::Int, "refresh", "100", 0, {}},
+    {2, Kind::Int, "sig_figs", "-1", 0, {}},
+    {2, Kind::Bool, "save_cmdstan_config", "1", 0, {}},
+    // 0: one thread per chain. stanli's own addition, as is
+    // threads_per_chain (0: auto; see stanli_run.cpp).
+    {1, Kind::Int, "num_threads", "0", 0, {}},
+    {1, Kind::Int, "threads_per_chain", "0", 0, {}},
+};
+
+Arg make_arg(const ArgDef& d) {
+  Arg out{d.name, d.kind, d.fallback, {}, {}};
+  out.unvalued = (d.flags & kUnvalued) != 0;
+  for (const char* v : d.values)
+    if (v != nullptr) out.values.emplace_back(v);
+  if (d.flags & kWithLbfgs) {
+    out.children.reserve(sizeof(kLbfgsDefs) / sizeof(kLbfgsDefs[0]));
+    for (const ArgDef& l : kLbfgsDefs) out.children.push_back(make_arg(l));
+  }
   return out;
 }
 
 Arg build_arguments() {
-  Arg sample = group(
-      "sample",
-      {integer("num_samples", "1000"), integer("num_warmup", "1000"),
-       boolean("save_warmup", false), integer("thin", "1"),
-       group("adapt", {boolean("engaged", true), real("gamma", "0.05"),
-                       real("delta", "0.8"), real("kappa", "0.75"),
-                       real("t0", "10"), integer("init_buffer", "75"),
-                       integer("term_buffer", "50"), integer("window", "25")}),
-       choice(
-           "algorithm", "hmc",
-           {group("hmc", {choice("engine", "nuts",
-                                 {group("nuts", {integer("max_depth", "10")})}),
-                          enumeration("metric", "diag_e",
-                                      {"unit_e", "diag_e", "dense_e"}),
-                          text("metric_file"), real("stepsize", "1"),
-                          real("stepsize_jitter", "0")}),
-            unvalued("fixed_param")}),
-       integer("num_chains", "1")});
-  std::vector<Arg> lbfgs = lbfgs_controls(true);
-  Arg optimize =
-      group("optimize", {choice("algorithm", "lbfgs", {group("lbfgs", lbfgs)}),
-                         boolean("jacobian", false), integer("iter", "2000"),
-                         boolean("save_iterations", false)});
-  Arg variational =
-      group("variational",
-            {choice("algorithm", "meanfield",
-                    {group("meanfield", {}), group("fullrank", {})}),
-             integer("iter", "10000"), integer("grad_samples", "1"),
-             integer("elbo_samples", "100"), real("eta", "1"),
-             group("adapt", {boolean("engaged", true), integer("iter", "50")}),
-             real("tol_rel_obj", "0.01"), integer("eval_elbo", "100"),
-             integer("output_samples", "1000")});
-  std::vector<Arg> pathfinder_args = lbfgs;
-  // CmdStan runs four paths by default; stanli runs the single path that
-  // Stan 2.40 can run safely (see algorithms.hpp).
-  for (Arg a :
-       {integer("num_psis_draws", "1000"), integer("num_paths", "1"),
-        boolean("save_single_paths", false), boolean("psis_resample", true),
-        boolean("calculate_lp", true), integer("max_lbfgs_iters", "1000"),
-        integer("num_draws", "1000"), integer("num_elbo_draws", "25")})
-    pathfinder_args.push_back(std::move(a));
-  Arg pathfinder = group("pathfinder", pathfinder_args);
-  Arg laplace = group(
-      "laplace", {text("mode"), boolean("jacobian", true),
-                  integer("draws", "1000"), boolean("calculate_lp", true)});
-  Arg gq = group("generate_quantities",
-                 {text("fitted_params"), integer("num_chains", "1")});
-  return group(
-      "", {choice("method", "sample",
-                  {sample, optimize, variational, pathfinder, laplace, gq}),
-           integer("id", "1"), group("data", {text("file")}), text("init", "2"),
-           // -1: a seed from the clock (clock_seed), as CmdStan does.
-           group("random", {integer("seed", "-1")}),
-           // save_cmdstan_config: the _config.json file beside the CSV
-           // files. CmdStan writes it only when asked; stanli writes it by
-           // default, since CmdStanPy 2.0 reads the CSV files through it.
-           group("output", {text("file"), integer("refresh", "100"),
-                            integer("sig_figs", "-1"),
-                            boolean("save_cmdstan_config", true)}),
-           // 0: one thread per chain. stanli's own addition, as is
-           // threads_per_chain (0: auto; see stanli_run.cpp).
-           integer("num_threads", "0"), integer("threads_per_chain", "0")});
+  Arg root{"", Kind::Group, "", {}, {}};
+  std::vector<size_t> path;
+  for (const ArgDef& d : kArgDefs) {
+    path.resize((size_t)(d.depth - 1));
+    Arg* parent = &root;
+    for (size_t idx : path) parent = &parent->children[idx];
+    parent->children.push_back(make_arg(d));
+    path.push_back(parent->children.size() - 1);
+  }
+  return root;
 }
 
 std::vector<std::string> split(const std::string& path, char sep) {
