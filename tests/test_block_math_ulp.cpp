@@ -15,6 +15,8 @@
 #include <stanli/optable.hpp>
 #include <stanli/short_lse.hpp>
 
+#include "../runtime/src/stanlir_vm_vec.hpp"
+
 #include <stan/math/prim/fun/Phi.hpp>
 #include <stan/math/prim/fun/digamma.hpp>
 #include <stan/math/prim/fun/inv_Phi.hpp>
@@ -2087,6 +2089,49 @@ void check_log_mix_high_arg_and_logit() {
     if (!(std::fabs(out[i] - want) <= 1e-14 * scale)) ++bad;
   }
   expect_eq("block_log_mix high-arg and edge parity", (double)bad, 0.0);
+
+  // Direct log_mix_val_loop regression tests:
+  // 1) Subnormal theta with large negative b must stay in log space (oracle).
+  {
+    const double den = std::numeric_limits<double>::denorm_min();
+    for (double b : {-740.0, -746.0}) {
+      double got = 0.0;
+      const double a = 0.0;
+      stanli::ir::vmvec::log_mix_val_loop(&got, &den, &a, &b, 1, 1, 1, 1);
+      const double want = stan::math::log_mix(den, a, b);
+      expect_true("log_mix_val_loop subnormal theta parity",
+                  std::fabs(got - want) <= 1e-12 * std::fabs(want));
+    }
+  }
+  // 2) In-place aliasing (y == a) with invalid theta must preserve the
+  //    original operand when falling back to stan::math::log_mix.
+  {
+    std::vector<double> ta(16, 0.3), lb(16, -1.0), lc(16, -2.0);
+    ta[5] = -0.1;
+    bool threw_with_orig = false;
+    try {
+      stanli::ir::vmvec::log_mix_val_loop(ta.data(), ta.data(), lb.data(),
+                                          lc.data(), 16, 1, 1, 1);
+    } catch (const std::domain_error& e) {
+      threw_with_orig = std::string(e.what()).find("-0.1") != std::string::npos;
+    }
+    expect_true("log_mix_val_loop in-place y==a preserves fallback operand",
+                threw_with_orig);
+  }
+  // 3) Broadcast theta (sa==0) out of bounds throws with original value.
+  {
+    const double bad_t = 1.1;
+    std::vector<double> lb(16, -1.0), lc(16, -2.0), out_v(16, 0.0);
+    bool threw_with_orig = false;
+    try {
+      stanli::ir::vmvec::log_mix_val_loop(out_v.data(), &bad_t, lb.data(),
+                                          lc.data(), 16, 0, 1, 1);
+    } catch (const std::domain_error& e) {
+      threw_with_orig = std::string(e.what()).find("1.1") != std::string::npos;
+    }
+    expect_true("log_mix_val_loop broadcast out-of-bounds throws",
+                threw_with_orig);
+  }
 
   const double bad_th[] = {-0.1, 1.1, kNaN, 0.5, 0.5, 0.5};
   const double bad_a[] = {-1.0, -1.0, -1.0, kNaN, kInf, -kInf};

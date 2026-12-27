@@ -72,20 +72,21 @@ inline void binary_pb_eval(BinaryOp bop, uint8_t law, double a, double b,
 
 inline double log_mix_fast_scalar(double ti, double a, double b) {
   constexpr double kInf = std::numeric_limits<double>::infinity();
-  if (ti > 0.0 && ti < 1.0) {
+  if (ti >= 1e-4 && ti <= 1.0 - 1e-4) {
     const bool ag = a > b;
     const double mx = ag ? a : b;
     const double mn = ag ? b : a;
     if (mx > -kInf && mx < kInf && mn > -kInf) {
       const double d = mn - mx;
-      const double p = ag ? ti : 1.0 - ti;
-      if (d < -745.0) return mx + std::log(p);
-      const double q = ag ? 1.0 - ti : ti;
-      const double e = std::exp(d);
-      const double arg = p + q * e;
-      if (arg > 0.99)
-        return mx + std::log1p(q * (d > -0.01 ? std::expm1(d) : (e - 1.0)));
-      return mx + std::log(arg);
+      if (d >= -700.0) {
+        const double p = ag ? ti : 1.0 - ti;
+        const double q = ag ? 1.0 - ti : ti;
+        const double e = std::exp(d);
+        const double arg = p + q * e;
+        if (arg > 0.99)
+          return mx + std::log1p(q * (d > -0.01 ? std::expm1(d) : (e - 1.0)));
+        return mx + std::log(arg);
+      }
     }
   }
   return special_value(STANLI_JIT_SPECIAL_LOG_MIX, ti, a, b);
@@ -94,22 +95,14 @@ inline double log_mix_fast_scalar(double ti, double a, double b) {
 inline void log_mix_val_loop(double* y, const double* a, const double* b,
                              const double* c, int64_t len, int64_t sa,
                              int64_t sb, int64_t sc) {
+  const auto bad_overlap = [&](const double* p, int64_t s) {
+    if (s == 0) return y <= p && p < y + len;
+    return p < y + len && y < p + len && p != y;
+  };
   if (len >= 8 && (sa == 0 || sa == 1) && (sb == 0 || sb == 1) &&
-      (sc == 0 || sc == 1) && (sa | sb | sc) != 0) {
+      (sc == 0 || sc == 1) && (sa | sb | sc) != 0 && !bad_overlap(a, sa) &&
+      !bad_overlap(b, sb) && !bad_overlap(c, sc)) {
     constexpr int64_t kChunk = 64;
-    if (sa == 1 && sb == 1 && sc == 1) {
-      for (int64_t off = 0; off < len; off += kChunk) {
-        const int m = static_cast<int>(std::min(kChunk, len - off));
-        stanli::block_math::block_log_mix(a + off, b + off, c + off, y + off,
-                                          m);
-        for (int i = 0; i < m; ++i) {
-          if (!(y[off + i] == y[off + i]))
-            y[off + i] = special_value(STANLI_JIT_SPECIAL_LOG_MIX, a[off + i],
-                                       b[off + i], c[off + i]);
-        }
-      }
-      return;
-    }
     alignas(64) double ba[kChunk], bb[kChunk], bc[kChunk];
     alignas(64) double out[kChunk];
     for (int64_t off = 0; off < len; off += kChunk) {
@@ -131,14 +124,13 @@ inline void log_mix_val_loop(double* y, const double* a, const double* b,
       }
       stanli::block_math::block_log_mix(pa, pb, pc, out, m);
       for (int i = 0; i < m; ++i) {
-        double r = out[i];
-        if (!(r == r)) {
+        if (!(out[i] == out[i])) {
           const int64_t n = off + i;
-          r = special_value(STANLI_JIT_SPECIAL_LOG_MIX, a[n * sa], b[n * sb],
-                            c[n * sc]);
+          out[i] = special_value(STANLI_JIT_SPECIAL_LOG_MIX, a[n * sa],
+                                 b[n * sb], c[n * sc]);
         }
-        y[off + i] = r;
       }
+      std::memcpy(y + off, out, static_cast<size_t>(m) * sizeof(double));
     }
     return;
   }
