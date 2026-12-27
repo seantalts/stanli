@@ -480,6 +480,10 @@ std::optional<Web> find_web(const Module& m, const FnInfo& I, OpId li,
   return std::nullopt;
 }
 
+ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
+                              const vector<ValueId>& elems, Type out_type,
+                              bool known_finite = false);
+
 class Rewrite {
  public:
   Rewrite(Module& m, const FnInfo& I, const Web& w, Remap& rm,
@@ -918,36 +922,10 @@ class Rewrite {
     // Element y - 1: the same tests as an index read as y - 1 makes.
     const ValueId sel = select_elem(x, IndexForm{yi, -1});
     // The cold guard above already threw if any x[k] is non-finite, so emit
-    // the scalar log_sum_exp inline (avoiding Concat[K], CallKernel, vector
-    // tape push/pop, and AdjAccum.3 on every trial).
+    // the scalar log_sum_exp inline without redundant non-finite checks.
     const Type out_t = scalar_like(m_.out(op, 0));
-    ValueId lse;
-    if (n == 1) {
-      lse = x[0];
-    } else if (n == 2) {
-      lse = emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp, {x[0], x[1]},
-                 out_t);
-    } else {
-      ValueId mx = x[0];
-      for (int64_t k = 1; k < n; ++k) {
-        const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
-                                {x[(size_t)k], mx}, Type::scalar(Elem::I1));
-        mx = emit(OpKind::Select, 0, {gt, x[(size_t)k], mx}, out_t);
-      }
-      ValueId sum;
-      for (int64_t k = 0; k < n; ++k) {
-        const ValueId d = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub,
-                               {x[(size_t)k], mx}, out_t);
-        const ValueId e =
-            emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, out_t);
-        sum = k == 0 ? e
-                     : emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {sum, e},
-                            out_t);
-      }
-      const ValueId l =
-          emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, out_t);
-      lse = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {mx, l}, out_t);
-    }
+    const ValueId lse =
+        emit_inline_short_lse(m_, *cur_, x, out_t, /*known_finite=*/true);
     return emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {sel, lse}, out_t);
   }
 
@@ -990,7 +968,8 @@ bool is_lse_reduce(const Module& m, const Op& op) {
 // active (with finite m_safe = 0 when mx is non-finite) so NaN propagates to
 // every element's gradient, matching short_lse and stan::math::log_sum_exp.
 ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
-                              const vector<ValueId>& elems, Type out_type) {
+                              const vector<ValueId>& elems, Type out_type,
+                              bool known_finite) {
   const int64_t K = (int64_t)elems.size();
   auto emit = [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins, Type t,
                   uint32_t aux = 0, uint8_t law = 0, uint8_t flags = 0) {
@@ -1012,28 +991,37 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
   if (K == 1) return elems[0];
   Type st = Type::scalar(Elem::F64);
   st.flags = out_type.flags & kStaticVar;
+  if (known_finite && K == 2) {
+    return emit(OpKind::Binary, (uint16_t)BinaryOp::LogSumExp,
+                {elems[0], elems[1]}, st);
+  }
   ValueId mx = elems[0];
   for (int64_t k = 1; k < K; ++k) {
     const ValueId gt = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt,
                             {elems[(size_t)k], mx}, Type::scalar(Elem::I1));
     mx = emit(OpKind::Select, 0, {gt, elems[(size_t)k], mx}, st);
   }
-  const ValueId zero = cf64(0.0);
-  const ValueId m_diff =
-      emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mx, mx}, Type::scalar());
-  const ValueId m_fin = emit(OpKind::Cmp, (uint16_t)CmpOp::Eq, {m_diff, zero},
-                             Type::scalar(Elem::I1));
-  ValueId any_nan = cbool(false);
-  for (int64_t k = 0; k < K; ++k) {
-    const ValueId is_n =
-        emit(OpKind::Cmp, (uint16_t)CmpOp::Ne,
-             {elems[(size_t)k], elems[(size_t)k]}, Type::scalar(Elem::I1));
-    any_nan = emit(OpKind::Binary, (uint16_t)BinaryOp::Or, {any_nan, is_n},
-                   Type::scalar(Elem::I1));
+  ValueId zero{};
+  ValueId use_main{};
+  ValueId m_safe = mx;
+  if (!known_finite) {
+    zero = cf64(0.0);
+    const ValueId m_diff =
+        emit(OpKind::Binary, (uint16_t)BinaryOp::Sub, {mx, mx}, Type::scalar());
+    const ValueId m_fin = emit(OpKind::Cmp, (uint16_t)CmpOp::Eq, {m_diff, zero},
+                               Type::scalar(Elem::I1));
+    ValueId any_nan = cbool(false);
+    for (int64_t k = 0; k < K; ++k) {
+      const ValueId is_n =
+          emit(OpKind::Cmp, (uint16_t)CmpOp::Ne,
+               {elems[(size_t)k], elems[(size_t)k]}, Type::scalar(Elem::I1));
+      any_nan = emit(OpKind::Binary, (uint16_t)BinaryOp::Or, {any_nan, is_n},
+                     Type::scalar(Elem::I1));
+    }
+    use_main = emit(OpKind::Binary, (uint16_t)BinaryOp::Or, {m_fin, any_nan},
+                    Type::scalar(Elem::I1));
+    m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
   }
-  const ValueId use_main = emit(OpKind::Binary, (uint16_t)BinaryOp::Or,
-                                {m_fin, any_nan}, Type::scalar(Elem::I1));
-  const ValueId m_safe = emit(OpKind::Select, 0, {m_fin, mx, zero}, st);
   ValueId val_fin;
   if (K == 2) {
     // Route through BinaryOp::LogSumExp (stan::math::log_sum_exp + lse2_rule)
@@ -1051,7 +1039,9 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
     for (int64_t k = 0; k < K; ++k) {
       const ValueId d_raw = emit(OpKind::Binary, (uint16_t)BinaryOp::Sub,
                                  {elems[(size_t)k], m_safe}, st);
-      const ValueId d = emit(OpKind::Select, 0, {use_main, d_raw, zero}, st);
+      const ValueId d =
+          known_finite ? d_raw
+                       : emit(OpKind::Select, 0, {use_main, d_raw, zero}, st);
       const ValueId e = emit(OpKind::Unary, (uint16_t)UnaryOp::Exp, {d}, st);
       sum = k == 0
                 ? e
@@ -1060,6 +1050,7 @@ ValueId emit_inline_short_lse(Module& m, vector<OpId>& out,
     const ValueId l = emit(OpKind::Unary, (uint16_t)UnaryOp::Log, {sum}, st);
     val_fin = emit(OpKind::Binary, (uint16_t)BinaryOp::Add, {m_safe, l}, st);
   }
+  if (known_finite) return val_fin;
   const ValueId pos_inf = cf64(std::numeric_limits<double>::infinity());
   const ValueId neg_inf = cf64(-std::numeric_limits<double>::infinity());
   const ValueId m_pos = emit(OpKind::Cmp, (uint16_t)CmpOp::Gt, {mx, zero},
