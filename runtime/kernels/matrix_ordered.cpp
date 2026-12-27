@@ -122,6 +122,46 @@ void zero_ordered(const OrderedOut& o) {
 // against 94 at 4, 62 against 58 at 8 and 34 against 25 at 64.
 constexpr int64_t kOrderedSpanMin = 8;
 
+// Canonical per-class log-probability and pullback helpers shared by
+// ordered_logistic_accum_row (UseRecip = false) and ordered_chunk_spans
+// (UseRecip = true, using precomputed r = 1 / (1 + e)).
+template <bool NeedGrad, bool UseRecip, typename Emit>
+[[gnu::always_inline]] inline double ordered_logistic_row_first(
+    double cut1, double e1, double l1, double r1, Emit&& emit_cut1) {
+  if constexpr (NeedGrad) {
+    const double num = cut1 > 0.0 ? 1.0 : e1;
+    const double d2 = UseRecip ? (num * r1) : (num / (1.0 + e1));
+    emit_cut1(d2);
+  }
+  return (cut1 > 0.0 ? -cut1 : 0.0) - l1;
+}
+
+template <bool NeedGrad, bool UseRecip, typename Emit>
+[[gnu::always_inline]] inline double ordered_logistic_row_last(
+    double cut2, double e2, double l2, double r2, Emit&& emit_cut2) {
+  if constexpr (NeedGrad) {
+    const double num = cut2 > 0.0 ? e2 : 1.0;
+    const double inv2 = UseRecip ? (num * r2) : (num / (1.0 + e2));
+    emit_cut2(inv2);
+  }
+  return (cut2 <= 0.0 ? cut2 : 0.0) - l2;
+}
+
+template <bool NeedGrad, bool UseRecip, typename Emit>
+[[gnu::always_inline]] inline double ordered_logistic_row_interior(
+    double cut1, double cut2, double e1, double e2, double l1, double l2,
+    double r1, double r2, double ld, double r, Emit&& emit_cuts) {
+  const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
+  if constexpr (NeedGrad) {
+    const double n1 = cut1 > 0.0 ? 1.0 : e1;
+    const double n2 = cut2 > 0.0 ? e2 : 1.0;
+    const double inv1_pos = UseRecip ? (n1 * r1) : (n1 / (1.0 + e1));
+    const double inv2 = UseRecip ? (n2 * r2) : (n2 / (1.0 + e2));
+    emit_cuts(inv1_pos, inv2, r);
+  }
+  return (m_lin - l2) + ld - l1;
+}
+
 // One observation's log probability for ordered_logistic_loop, and with
 // NeedGrad its derivatives: the location's goes to d_loc[i], and those of
 // the cutpoints are added into dst_cuts. e1 = exp(-|li - cut[c - 1]|) and
@@ -136,36 +176,28 @@ template <bool NeedGrad>
     const double* __restrict ediff_ratio, double* __restrict d_loc, int64_t i,
     double* __restrict dst_cuts) {
   if (c == 1) {
-    const double cut1 = li - cut[0];
-    if constexpr (NeedGrad) {
-      const double d2 = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
-      d_loc[i] = -d2;
-      dst_cuts[0] += d2;
-    }
-    return (cut1 > 0.0 ? -cut1 : 0.0) - l1;
+    return ordered_logistic_row_first<NeedGrad, false>(li - cut[0], e1, l1, 0.0,
+                                                       [&](double d2) {
+                                                         d_loc[i] = -d2;
+                                                         dst_cuts[0] += d2;
+                                                       });
   }
   if (c == n_classes) {
-    const double cut2 = li - cut[n_cuts - 1];
-    if constexpr (NeedGrad) {
-      const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-      d_loc[i] = inv2;
-      dst_cuts[n_cuts - 1] -= inv2;
-    }
-    return (cut2 <= 0.0 ? cut2 : 0.0) - l2;
+    return ordered_logistic_row_last<NeedGrad, false>(
+        li - cut[n_cuts - 1], e2, l2, 0.0, [&](double inv2) {
+          d_loc[i] = inv2;
+          dst_cuts[n_cuts - 1] -= inv2;
+        });
   }
   const int64_t k = static_cast<int64_t>(c - 2);
-  const double cut1 = li - cut[c - 1];
-  const double cut2 = li - cut[c - 2];
-  const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
-  if constexpr (NeedGrad) {
-    const double inv1_pos = (cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1);
-    const double inv2 = (cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2);
-    const double r = ediff_ratio[k];
-    d_loc[i] = inv2 - inv1_pos;
-    dst_cuts[c - 1] += inv1_pos + r;
-    dst_cuts[c - 2] -= inv2 + r;
-  }
-  return (m_lin - l2) + log1m_exp_diff[k] - l1;
+  return ordered_logistic_row_interior<NeedGrad, false>(
+      li - cut[c - 1], li - cut[c - 2], e1, e2, l1, l2, 0.0, 0.0,
+      log1m_exp_diff[k], NeedGrad ? ediff_ratio[k] : 0.0,
+      [&](double inv1_pos, double inv2, double r) {
+        d_loc[i] = inv2 - inv1_pos;
+        dst_cuts[c - 1] += inv1_pos + r;
+        dst_cuts[c - 2] -= inv2 + r;
+      });
 }
 
 // ordered_logistic_loop's and olglm_tiled_inactive_x's chunk of observations
@@ -299,25 +331,21 @@ template <bool NeedGrad, bool ScalarY>
     if (c == 1) {
       double dc = 0.0;
       for (int64_t j = 0; j < m; ++j) {
-        const double cut1 = cs[j];
-        if constexpr (NeedGrad) {
-          const double d2 = (cut1 > 0.0 ? 1.0 : es[j]) * rs[j];
-          d_loc[base + j] = -d2;
-          dc += d2;
-        }
-        lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - ls[j];
+        lp_blk += ordered_logistic_row_first<NeedGrad, true>(
+            cs[j], es[j], ls[j], rs[NeedGrad ? j : 0], [&](double d2) {
+              d_loc[base + j] = -d2;
+              dc += d2;
+            });
       }
       if constexpr (NeedGrad) dst_cuts[0] += dc;
     } else if (c == n_classes) {
       double dc = 0.0;
       for (int64_t j = 0; j < m; ++j) {
-        const double cut2 = cs[j];
-        if constexpr (NeedGrad) {
-          const double inv2 = (cut2 > 0.0 ? es[j] : 1.0) * rs[j];
-          d_loc[base + j] = inv2;
-          dc += inv2;
-        }
-        lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - ls[j];
+        lp_blk += ordered_logistic_row_last<NeedGrad, true>(
+            cs[j], es[j], ls[j], rs[NeedGrad ? j : 0], [&](double inv2) {
+              d_loc[base + j] = inv2;
+              dc += inv2;
+            });
       }
       if constexpr (NeedGrad) dst_cuts[n_cuts - 1] -= dc;
     } else {
@@ -326,16 +354,14 @@ template <bool NeedGrad, bool ScalarY>
       const double r = NeedGrad ? ediff_ratio[k] : 0.0;
       double dc1 = 0.0, dc2 = 0.0;
       for (int64_t j = 0; j < m; ++j) {
-        const double cut1 = cs[j], cut2 = cs[m + j];
-        const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
-        if constexpr (NeedGrad) {
-          const double inv1_pos = (cut1 > 0.0 ? 1.0 : es[j]) * rs[j];
-          const double inv2 = (cut2 > 0.0 ? es[m + j] : 1.0) * rs[m + j];
-          d_loc[base + j] = inv2 - inv1_pos;
-          dc1 += inv1_pos + r;
-          dc2 += inv2 + r;
-        }
-        lp_blk += (m_lin - ls[m + j]) + ld - ls[j];
+        lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
+            cs[j], cs[m + j], es[j], es[m + j], ls[j], ls[m + j],
+            rs[NeedGrad ? j : 0], rs[NeedGrad ? m + j : 0], ld, r,
+            [&](double inv1_pos, double inv2, double er) {
+              d_loc[base + j] = inv2 - inv1_pos;
+              dc1 += inv1_pos + er;
+              dc2 += inv2 + er;
+            });
       }
       if constexpr (NeedGrad) {
         dst_cuts[c - 1] += dc1;
@@ -349,36 +375,30 @@ template <bool NeedGrad, bool ScalarY>
     const int c = y[i];
     if (c == 1) {
       const int p = pos1[j];
-      const double cut1 = cs[p];
-      if constexpr (NeedGrad) {
-        const double d2 = (cut1 > 0.0 ? 1.0 : es[p]) * rs[p];
-        d_loc[i] = -d2;
-        dst_cuts[0] += d2;
-      }
-      lp_blk += (cut1 > 0.0 ? -cut1 : 0.0) - ls[p];
+      lp_blk += ordered_logistic_row_first<NeedGrad, true>(
+          cs[p], es[p], ls[p], rs[NeedGrad ? p : 0], [&](double d2) {
+            d_loc[i] = -d2;
+            dst_cuts[0] += d2;
+          });
     } else if (c == n_classes) {
       const int p = pos2[j];
-      const double cut2 = cs[p];
-      if constexpr (NeedGrad) {
-        const double inv2 = (cut2 > 0.0 ? es[p] : 1.0) * rs[p];
-        d_loc[i] = inv2;
-        dst_cuts[n_cuts - 1] -= inv2;
-      }
-      lp_blk += (cut2 <= 0.0 ? cut2 : 0.0) - ls[p];
+      lp_blk += ordered_logistic_row_last<NeedGrad, true>(
+          cs[p], es[p], ls[p], rs[NeedGrad ? p : 0], [&](double inv2) {
+            d_loc[i] = inv2;
+            dst_cuts[n_cuts - 1] -= inv2;
+          });
     } else {
       const int p1 = pos1[j], p2 = pos2[j];
       const int64_t k = static_cast<int64_t>(c - 2);
-      const double cut1 = cs[p1], cut2 = cs[p2];
-      const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
-      if constexpr (NeedGrad) {
-        const double inv1_pos = (cut1 > 0.0 ? 1.0 : es[p1]) * rs[p1];
-        const double inv2 = (cut2 > 0.0 ? es[p2] : 1.0) * rs[p2];
-        const double r = ediff_ratio[k];
-        d_loc[i] = inv2 - inv1_pos;
-        dst_cuts[c - 1] += inv1_pos + r;
-        dst_cuts[c - 2] -= inv2 + r;
-      }
-      lp_blk += (m_lin - ls[p2]) + log1m_exp_diff[k] - ls[p1];
+      lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
+          cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2], rs[NeedGrad ? p1 : 0],
+          rs[NeedGrad ? p2 : 0], log1m_exp_diff[k],
+          NeedGrad ? ediff_ratio[k] : 0.0,
+          [&](double inv1_pos, double inv2, double r) {
+            d_loc[i] = inv2 - inv1_pos;
+            dst_cuts[c - 1] += inv1_pos + r;
+            dst_cuts[c - 2] -= inv2 + r;
+          });
     }
   }
   return lp_blk;
