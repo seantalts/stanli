@@ -357,7 +357,7 @@ def _check_binary_size_guardrails(
       "ok": len(errs) == 0 and len(provisional_missing) == 0,
   }
   if provisional_missing:
-    return info, provisional_missing, True
+    return info, errs + provisional_missing, (len(errs) == 0)
   return info, errs, False
 
 

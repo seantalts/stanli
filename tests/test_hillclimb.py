@@ -748,6 +748,13 @@ class CompareScorecardTests(unittest.TestCase):
     self.assertIn("provisional:binary_size_missing_candidate", r_prov["reasons"])
     self.assertIn("provisional:binary_size_missing_nightly_ref", r_prov["reasons"])
 
+    # Hard cap violation must still REJECT even when allow_partial=True and nightly_ref is missing.
+    r_prov_hard = compare_scorecard.classify(
+        base_no_text, cand_ok, heldout=_good_heldout(), max_text_bytes=500, allow_partial=True
+    )
+    self.assertEqual(r_prov_hard["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("binary_size_hard_cap:10900>500" in r for r in r_prov_hard["reasons"]))
+
     # CLI flags enforce caps cleanly.
     with tempfile.TemporaryDirectory() as tmp:
       bp = pathlib.Path(tmp) / "base.json"
