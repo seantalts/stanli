@@ -251,22 +251,26 @@ struct DepthGuard {
   }
 };
 
-template <typename Scope>
+template <typename LowererT>
 struct TempBindingGuard {
-  Scope& scope;
-  std::map<std::string, bool>& formals;
+  LowererT& L;
+  size_t scope_idx;
+  size_t frame_idx;
   std::vector<std::string> added;
   std::vector<std::pair<std::string, std::optional<bool>>> saved_formals;
 
-  TempBindingGuard(Scope& s, std::map<std::string, bool>& f)
-      : scope(s), formals(f) {}
+  explicit TempBindingGuard(LowererT& lowerer)
+      : L(lowerer),
+        scope_idx(lowerer.scopes_.size() - 1),
+        frame_idx(lowerer.frames_.size() - 1) {}
   TempBindingGuard(const TempBindingGuard&) = delete;
   TempBindingGuard& operator=(const TempBindingGuard&) = delete;
 
   template <typename BindingT>
   void bind(const std::string& nm, BindingT&& binding, bool ad) {
-    scope[nm] = std::forward<BindingT>(binding);
+    L.scopes_[scope_idx][nm] = std::forward<BindingT>(binding);
     added.push_back(nm);
+    auto& formals = L.frames_[frame_idx].formals;
     auto fit = formals.find(nm);
     saved_formals.emplace_back(nm, fit != formals.end()
                                        ? std::optional<bool>(fit->second)
@@ -275,12 +279,18 @@ struct TempBindingGuard {
   }
 
   ~TempBindingGuard() {
-    for (const std::string& nm : added) scope.erase(nm);
-    for (const auto& [nm, prev] : saved_formals) {
-      if (prev)
-        formals[nm] = *prev;
-      else
-        formals.erase(nm);
+    if (scope_idx < L.scopes_.size()) {
+      auto& scope = L.scopes_[scope_idx];
+      for (const std::string& nm : added) scope.erase(nm);
+    }
+    if (frame_idx < L.frames_.size()) {
+      auto& formals = L.frames_[frame_idx].formals;
+      for (const auto& [nm, prev] : saved_formals) {
+        if (prev)
+          formals[nm] = *prev;
+        else
+          formals.erase(nm);
+      }
     }
   }
 };
@@ -8887,7 +8897,7 @@ Val Lowerer::bounded_density(const mir::Expr& e, const DensitySpec& spec,
   const auto run_with_temps =
       [&](const std::vector<Val>& lane_vals,
           const std::vector<bool>& as_empty) -> ValueId {
-    TempBindingGuard guard(scopes_.back(), frame().formals);
+    TempBindingGuard guard(*this);
     mir::Expr call_e = e;
     call_e.args.clear();
     call_e.unsized.depth = 0;
@@ -12210,7 +12220,7 @@ std::optional<Val> Lowerer::try_bounded_elementwise(const mir::Expr& e) {
       e.unsized.leaf == mir::UnsizedLeaf::Int, rt_r, is_mat ? rt_c : ValueId{});
   const ValueId zero_i = b_.constant_i32(0);
   const auto emit_scalar_op = [&](const std::vector<Val>& s_args) -> ValueId {
-    TempBindingGuard guard(scopes_.back(), frame().formals);
+    TempBindingGuard guard(*this);
     mir::Expr call_e = e;
     call_e.args.clear();
     call_e.unsized.depth = 0;
@@ -12818,7 +12828,7 @@ struct Lowerer::RuntimeSliceCtx {
   }
 
   ValueId emit_empty_density() {
-    TempBindingGuard guard(L.scopes_.back(), L.frame().formals);
+    TempBindingGuard guard(L);
     mir::Expr call_e = e;
     call_e.args.clear();
     call_e.unsized.depth = 0;
@@ -12892,7 +12902,7 @@ struct Lowerer::RuntimeSliceCtx {
         L.unroll_ = saved_unroll;
       }
     } state_guard{L, L.rolled_outcomes_, L.unroll_};
-    TempBindingGuard guard(L.scopes_.back(), L.frame().formals);
+    TempBindingGuard guard(L);
     for (const SliceLeaf& lf : leaves) {
       Val lv;
       if (lf.is_scalar) {
