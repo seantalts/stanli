@@ -61,6 +61,9 @@ void dsymm_(const char* side, const char* uplo, const int* m, const int* n,
             const double* alpha, const double* a, const int* lda,
             const double* b, const int* ldb, const double* beta, double* c,
             const int* ldc);
+void dsyrk_(const char* uplo, const char* trans, const int* n, const int* k,
+            const double* alpha, const double* a, const int* lda,
+            const double* beta, double* c, const int* ldc);
 }
 #endif
 
@@ -298,6 +301,16 @@ void symm_lower_left(int64_t m, int64_t n, double alpha, const double* s,
   count();
   const BlasCallThreads call_threads;
   dsymm_(&side, &lo, &im, &in, &alpha, s, &is, b, &ib, &beta, c, &ic);
+}
+
+void syrk_lower_trans(int64_t n, int64_t k, double alpha, const double* a,
+                      int64_t lda, double beta, double* c, int64_t ldc) {
+  if (n == 0 || k == 0) return;
+  const char lo = 'L', t = 'T';
+  const int in = dim(n), ik = dim(k), ia = ld(lda), ic = ld(ldc);
+  count();
+  const BlasCallThreads call_threads;
+  dsyrk_(&lo, &t, &in, &ik, &alpha, a, &ia, &beta, c, &ic);
 }
 
 #endif

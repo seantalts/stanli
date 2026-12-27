@@ -5460,6 +5460,114 @@ void test_runtime_reduce_local_acc_and_fma() {
   }
 }
 
+void test_collapse_sym_cov_exp_loops() {
+  constexpr int kN = 4;
+  auto make_prog = [](bool is_sq, bool active_x, bool extra_check = false) {
+    return build([is_sq, active_x, extra_check](Builder& b) {
+      const ValueId x = b.param(Type::vec(kN * kN), /*data=*/!active_x);
+      const ValueId a = b.param(Type::scalar());
+      const ValueId rho = b.param(Type::scalar());
+      const ValueId diag = add(b, a, b.constant(0.01));
+      const std::vector<double> zeros(kN * kN, 0.0);
+      const ValueId k0 = b.constant_vec(zeros);
+      const ValueId k_loop = b.for_loop(
+          i32(b, 1), i32(b, kN - 1), {k0},
+          [&](ValueId iv, const std::vector<ValueId>& oc) {
+            const ValueId i0 = b.binary(BinaryOp::ISub, iv, i32(b, 1));
+            const ValueId i0n = b.binary(BinaryOp::IMul, i0, i32(b, kN));
+            const ValueId didx = b.binary(BinaryOp::IAdd, i0, i0n);
+            const ValueId kd = b.insert(oc[0], {didx}, diag);
+            const ValueId jlo = b.binary(BinaryOp::IAdd, iv, i32(b, 1));
+            const ValueId kin = b.for_loop(
+                jlo, i32(b, kN), {kd},
+                [&](ValueId jv, const std::vector<ValueId>& ic) {
+                  const ValueId neg_rho = b.unary(UnaryOp::Neg, rho);
+                  const ValueId jc1 = b.check_index(jv, kN, "idx");
+                  const ValueId j01 = b.binary(BinaryOp::ISub, jc1, i32(b, 1));
+                  const ValueId j01n =
+                      b.binary(BinaryOp::IMul, j01, i32(b, kN));
+                  const ValueId idx1 = b.binary(BinaryOp::IAdd, i0, j01n);
+                  if (extra_check) b.check_index(i32(b, 0), kN, "bad");
+                  ValueId d = b.extract(x, {idx1});
+                  if (is_sq) d = b.unary(UnaryOp::Square, d);
+                  const ValueId v =
+                      mul(b, a, b.unary(UnaryOp::Exp, mul(b, neg_rho, d)));
+                  const ValueId jc2 = b.check_index(jv, kN, "idx");
+                  const ValueId j02 = b.binary(BinaryOp::ISub, jc2, i32(b, 1));
+                  const ValueId j02n =
+                      b.binary(BinaryOp::IMul, j02, i32(b, kN));
+                  const ValueId idx2 = b.binary(BinaryOp::IAdd, i0, j02n);
+                  const ValueId k1 = b.insert(ic[0], {idx2}, v);
+                  const ValueId mv = b.extract(k1, {idx2});
+                  const ValueId jc3 = b.check_index(jv, kN, "idx");
+                  const ValueId j03 = b.binary(BinaryOp::ISub, jc3, i32(b, 1));
+                  const ValueId idx3 = b.binary(BinaryOp::IAdd, j03, i0n);
+                  return std::vector<ValueId>{b.insert(k1, {idx3}, mv)};
+                })[0];
+            return std::vector<ValueId>{kin};
+          })[0];
+      const ValueId kf = b.insert(k_loop, {i32(b, kN * kN - 1)}, diag);
+      // Asymmetric weights to verify both K[i,j] and K[j,i] adjoint paths.
+      ValueId acc = b.constant(0.0);
+      for (int c = 0; c < kN; ++c) {
+        for (int r = 0; r < kN; ++r) {
+          const double w = 0.25 + 0.1 * r + 0.3 * c;
+          acc = add(b, acc,
+                    mul(b, b.constant(w), b.extract(kf, {i32(b, r + c * kN)})));
+        }
+      }
+      b.target_add(acc);
+    });
+  };
+  auto count_for = [](const Module& m, uint32_t fn) {
+    int c = 0;
+    for (OpId oi : m.region(m.functions[fn].body).ops)
+      if (m.op(oi).kind == OpKind::For) ++c;
+    return c;
+  };
+  auto check_case = [&](const char* label, bool is_sq, bool active_x) {
+    const Prog base = make_prog(is_sq, active_x);
+    Prog opt = base;
+    pass_detail::collapse_idempotent_loops(opt.m, opt.fn, nullptr);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High, label);
+    expect_count(std::string(label) + " collapses For",
+                 count_for(opt.m, opt.fn), 0);
+    std::vector<double> pt;
+    for (int i = 0; i < kN * kN; ++i)
+      pt.push_back(0.1 * ((i % kN) + 1) + 0.2 * (i / kN));
+    pt.push_back(1.3);  // a
+    pt.push_back(0.7);  // rho
+    std::vector<double> pt_zero = pt;
+    pt_zero[kN * kN] = 0.0;
+    for (const auto& xpt : {pt, pt_zero}) {
+      for (bool native : {false, true}) {
+        auto c0 = compile(base, native);
+        auto c1 = compile(opt, native);
+        const Outcome o0 = evaluate(*c0, xpt);
+        const Outcome o1 = evaluate(*c1, xpt);
+        expect_true(std::string(label) + " ok", !o0.threw && !o1.threw);
+        expect_match(std::string(label) + " lp", o1.lp, o0.lp, 1e-12);
+        for (size_t g = 0; g < o0.grad.size(); ++g)
+          expect_match(std::string(label) + " grad", o1.grad[g], o0.grad[g],
+                       1e-12);
+      }
+    }
+  };
+  check_case("sym_cov_l1_data", false, false);
+  check_case("sym_cov_l1_active_x", false, true);
+  check_case("sym_cov_l2_data", true, false);
+  check_case("sym_cov_l2_active_x", true, true);
+
+  // Extra CheckIndex(0, kN) prevents collapsing and keeps throwing.
+  const Prog bad_base = make_prog(false, false, true);
+  Prog bad_opt = bad_base;
+  pass_detail::collapse_idempotent_loops(bad_opt.m, bad_opt.fn, nullptr);
+  assert_function_valid(bad_opt.m, FuncId{bad_opt.fn}, IrStage::High,
+                        "sym_cov_bad_chk");
+  expect_count("sym_cov_bad_chk keeps For", count_for(bad_opt.m, bad_opt.fn),
+               1);
+}
+
 }  // namespace
 
 int main() {
@@ -5510,5 +5618,6 @@ int main() {
           {"fold_runtime_sum_to_target", test_fold_runtime_sum_to_target},
           {"runtime_reduce_local_acc_and_fma",
            test_runtime_reduce_local_acc_and_fma},
+          {"collapse_sym_cov_exp_loops", test_collapse_sym_cov_exp_loops},
       });
 }

@@ -5287,6 +5287,383 @@ namespace pass_detail {
 // the gradient keeps its bits except that a component the loop would
 // give as +0 may come out as -0. The two compare equal and the default
 // tier allows it.
+namespace {
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_LOOP_NOINLINE __attribute__((noinline))
+#else
+#define STANLI_LOOP_NOINLINE
+#endif
+
+// Symmetric exponential covariance fill kernel:
+//   K[i, i] = diag_val
+//   K[i, j] = K[j, i] = sq_alpha * exp(-sq_rho * f(x[i, j]))   (i < j)
+// where f(u) = u (idata[1] == 0) or u * u (idata[1] == 1).
+// in[0] = x (N*N), in[1] = sq_alpha (1), in[2] = sq_rho (1), in[3] = diag (1).
+void sym_cov_exp_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  const bool is_sq = ctx.idata[1] != 0;
+  const double* x = ctx.in[0].data;
+  const double a = ctx.in[1].data[0];
+  const double neg_rho = -ctx.in[2].data[0];
+  const double diag = ctx.in[3].data[0];
+  double* k = ctx.out.data;
+  for (int64_t j = 0; j < n; ++j) {
+    const double* xcol = x + j * n;
+    double* kcol = k + j * n;
+    for (int64_t i = 0; i < j; ++i) {
+      const double xi = xcol[i];
+      const double d = is_sq ? xi * xi : xi;
+      const double v = a * std::exp(neg_rho * d);
+      kcol[i] = v;
+      k[j + i * n] = v;
+    }
+    kcol[j] = diag;
+  }
+}
+
+void sym_cov_exp_bwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  const bool is_sq = ctx.idata[1] != 0;
+  const double* x = ctx.in[0].data;
+  const double a = ctx.in[1].data[0];
+  const double neg_rho = -ctx.in[2].data[0];
+  const double* k = ctx.out.data;
+  const double* dk = ctx.out_adj_vec.data;
+  double* dx = ctx.in_adj[0].data;
+  double* da_p = ctx.in_adj[1].data;
+  double* dr_p = ctx.in_adj[2].data;
+  double* dd_p = ctx.in_adj[3].data;
+  const bool fast_a =
+      std::isfinite(a) && std::fabs(a) >= 1e-100 && std::fabs(a) <= 1e100;
+  const double inv_a = fast_a ? (1.0 / a) : 0.0;
+  const double dmin = std::numeric_limits<double>::min();
+  double da_num = 0.0, da_fb = 0.0, dr = 0.0, dd = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    const double* xcol = x + j * n;
+    const double* kcol = k + j * n;
+    const double* dkcol = dk + j * n;
+    double* dxcol = dx ? (dx + j * n) : nullptr;
+    dd += dkcol[j];
+    if (!dx && !da_p && !dr_p) continue;
+    for (int64_t i = 0; i < j; ++i) {
+      const double g = dkcol[i] + dk[j + i * n];
+      const double xi = xcol[i];
+      const double d = is_sq ? xi * xi : xi;
+      const double v = kcol[i];
+      if (fast_a && std::isfinite(v) && (v == 0.0 || std::fabs(v) >= dmin) &&
+          std::isfinite(g) && std::isfinite(d)) {
+        const double dt = g * v;
+        if (std::isfinite(dt)) {
+          if (da_p) da_num += dt;
+          if (dr_p) dr += -(dt * d);
+          if (dxcol) dxcol[i] += (dt * neg_rho) * (is_sq ? (2.0 * xi) : 1.0);
+          continue;
+        }
+      }
+      const double e = std::exp(neg_rho * d);
+      if (da_p) da_fb += g * e;
+      const double dt = (g * a) * e;
+      if (dr_p) dr += -(dt * d);
+      if (dxcol) dxcol[i] += (dt * neg_rho) * (is_sq ? (2.0 * xi) : 1.0);
+    }
+  }
+  if (da_p) {
+    if (fast_a && !std::isfinite(da_num)) {
+      double exact_da = 0.0;
+      for (int64_t j = 0; j < n; ++j) {
+        const double* xcol = x + j * n;
+        const double* dkcol = dk + j * n;
+        for (int64_t i = 0; i < j; ++i) {
+          const double xi = xcol[i];
+          const double d = is_sq ? xi * xi : xi;
+          exact_da += (dkcol[i] + dk[j + i * n]) * std::exp(neg_rho * d);
+        }
+      }
+      da_p[0] += exact_da;
+    } else {
+      da_p[0] += da_num * inv_a + da_fb;
+    }
+  }
+  if (dr_p) dr_p[0] += dr;
+  if (dd_p) dd_p[0] += dd;
+}
+
+STANLI_LOOP_NOINLINE bool i32_const_is(const Module& m, const FnInfo& I,
+                                       ValueId v, int64_t want) {
+  double cv = 0.0;
+  return m.type(v).elem == Elem::I32 && const_scalar(m, I, v, &cv) &&
+         cv == (double)want;
+}
+
+STANLI_LOOP_NOINLINE int collapse_sym_cov_exp_loops(Module& m,
+                                                    uint32_t fn_idx) {
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
+  auto unwrap_chk = [&](ValueId v, int64_t n) -> ValueId {
+    const OpId d = I.def(v);
+    if (d.valid() && m.op(d).kind == OpKind::CheckIndex && m.op(d).n_in == 1 &&
+        (int64_t)m.op(d).aux >= n)
+      return m.in(m.op(d), 0);
+    return v;
+  };
+  auto is_isub1 = [&](ValueId v, ValueId base, int64_t n) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    return op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::ISub &&
+           op.n_in == 2 && unwrap_chk(m.in(op, 0), n) == base &&
+           i32_const_is(m, I, m.in(op, 1), 1);
+  };
+  auto is_iadd1 = [&](ValueId v, ValueId base) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::IAdd ||
+        op.n_in != 2)
+      return false;
+    return (m.in(op, 0) == base && i32_const_is(m, I, m.in(op, 1), 1)) ||
+           (m.in(op, 1) == base && i32_const_is(m, I, m.in(op, 0), 1));
+  };
+  auto is_imul_n = [&](ValueId v, ValueId base, int64_t n) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::IMul ||
+        op.n_in != 2)
+      return false;
+    return (is_isub1(m.in(op, 0), base, n) &&
+            i32_const_is(m, I, m.in(op, 1), n)) ||
+           (is_isub1(m.in(op, 1), base, n) &&
+            i32_const_is(m, I, m.in(op, 0), n));
+  };
+  auto is_col_major = [&](ValueId v, ValueId row, ValueId col, int64_t n) {
+    const OpId d = I.def(v);
+    if (!d.valid()) return false;
+    const Op op = m.op(d);
+    if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::IAdd ||
+        op.n_in != 2)
+      return false;
+    const ValueId a = m.in(op, 0), b = m.in(op, 1);
+    return (is_isub1(a, row, n) && is_imul_n(b, col, n)) ||
+           (is_isub1(b, row, n) && is_imul_n(a, col, n));
+  };
+
+  int n_rewrites = 0;
+  for (OpId outer_oi : I.ops) {
+    const Op outer = m.op(outer_oi);
+    if (outer.kind != OpKind::For || outer.law != 0 || outer.n_regions != 1 ||
+        outer.n_in != 3 || outer.n_out != 1)
+      continue;
+    const RegionId outer_body_id = outer.region_id(0);
+    if (I.in_pullback[outer_body_id.v]) continue;
+    int64_t lo = 0, hi = 0;
+    if (!for_bounds(m, I, outer, &lo, &hi) || lo != 1 || hi < 1) continue;
+    const int64_t n = hi + 1;
+    const ValueId outer_out = m.out(outer, 0);
+    const ValueId k_init = m.in(outer, 2);
+    if (m.type(outer_out).rank != 1 || m.type(outer_out).elem != Elem::F64 ||
+        m.type(outer_out).size() != n * n || m.type(k_init).size() != n * n ||
+        I.n_uses(outer_out) != 1)
+      continue;
+    const RegionId parent_reg = I.op_region[outer_oi.v];
+    const auto& outer_users = I.users[outer_out.v];
+    if (outer_users.size() != 1 || outer_users[0].second != 0) continue;
+    const OpId tail_oi = outer_users[0].first;
+    if (I.op_region[tail_oi.v] != parent_reg) continue;
+    const Op tail = m.op(tail_oi);
+    if (tail.kind != OpKind::Insert || tail.n_in != 3 || tail.n_out != 1 ||
+        !i32_const_is(m, I, m.in(tail, 1), n * n - 1))
+      continue;
+    const ValueId diag_val = m.in(tail, 2);
+    if (m.type(diag_val).rank != 0 || m.type(diag_val).elem != Elem::F64 ||
+        I.within(I.region_of(diag_val), outer_body_id))
+      continue;
+
+    const Region& obody = m.region(outer_body_id);
+    if (obody.args.size() != 2 || obody.ops.size() < 2) continue;
+    const ValueId i_iv = obody.args[0], k_out_arg = obody.args[1];
+    const Op oy = m.op(obody.ops.back());
+    if (oy.kind != OpKind::Yield || oy.n_in != 1) continue;
+    const OpId inner_oi = I.def(m.in(oy, 0));
+    if (!inner_oi.valid() || I.op_region[inner_oi.v] != outer_body_id) continue;
+    const Op inner = m.op(inner_oi);
+    if (inner.kind != OpKind::For || inner.law != 0 || inner.n_regions != 1 ||
+        inner.n_in != 3 || inner.n_out != 1 ||
+        !is_iadd1(m.in(inner, 0), i_iv) ||
+        !i32_const_is(m, I, m.in(inner, 1), n))
+      continue;
+    const OpId diag_ins_oi = I.def(m.in(inner, 2));
+    if (!diag_ins_oi.valid() || I.op_region[diag_ins_oi.v] != outer_body_id ||
+        I.n_uses(m.in(inner, 2)) != 1)
+      continue;
+    const Op diag_ins = m.op(diag_ins_oi);
+    if (diag_ins.kind != OpKind::Insert || diag_ins.n_in != 3 ||
+        m.in(diag_ins, 0) != k_out_arg || m.in(diag_ins, 2) != diag_val ||
+        !is_col_major(m.in(diag_ins, 1), i_iv, i_iv, n))
+      continue;
+    bool obody_ok = true;
+    for (size_t k = 0; obody_ok && k + 1 < obody.ops.size(); ++k) {
+      const OpId oi = obody.ops[k];
+      if (oi == inner_oi || oi == diag_ins_oi) continue;
+      const Op op = m.op(oi);
+      obody_ok =
+          op.kind == OpKind::Const ||
+          (op.kind == OpKind::Binary && ((BinaryOp)op.sub == BinaryOp::IAdd ||
+                                         (BinaryOp)op.sub == BinaryOp::ISub ||
+                                         (BinaryOp)op.sub == BinaryOp::IMul));
+    }
+    if (!obody_ok) continue;
+
+    // Match inner loop body: K[i, j] = sq_alpha * exp(-sq_rho * f(x[i, j]));
+    // K[j, i] = K[i, j];
+    const RegionId inner_body_id = inner.region_id(0);
+    const Region& ibody = m.region(inner_body_id);
+    if (ibody.args.size() != 2 || ibody.ops.size() < 2) continue;
+    const ValueId j_iv = ibody.args[0], k_in_arg = ibody.args[1];
+    const Op iy = m.op(ibody.ops.back());
+    if (iy.kind != OpKind::Yield || iy.n_in != 1) continue;
+    const OpId k2_oi = I.def(m.in(iy, 0));
+    if (!k2_oi.valid() || I.op_region[k2_oi.v] != inner_body_id) continue;
+    const Op k2 = m.op(k2_oi);
+    if (k2.kind != OpKind::Insert || k2.n_in != 3 ||
+        !is_col_major(m.in(k2, 1), j_iv, i_iv, n))
+      continue;
+    const OpId k1_oi = I.def(m.in(k2, 0));
+    if (!k1_oi.valid() || I.op_region[k1_oi.v] != inner_body_id) continue;
+    const Op k1 = m.op(k1_oi);
+    if (k1.kind != OpKind::Insert || k1.n_in != 3 || m.in(k1, 0) != k_in_arg ||
+        !is_col_major(m.in(k1, 1), i_iv, j_iv, n))
+      continue;
+    const ValueId kv = m.in(k1, 2);
+    ValueId mir_v = m.in(k2, 2);
+    if (mir_v != kv) {
+      const OpId md = I.def(mir_v);
+      if (!md.valid() || m.op(md).kind != OpKind::Extract ||
+          m.op(md).n_in != 2 || m.in(m.op(md), 0) != m.out(k1, 0) ||
+          !is_col_major(m.in(m.op(md), 1), i_iv, j_iv, n))
+        continue;
+    }
+    const OpId kv_d = I.def(kv);
+    if (!kv_d.valid() || m.op(kv_d).kind != OpKind::Binary ||
+        (BinaryOp)m.op(kv_d).sub != BinaryOp::Mul || m.op(kv_d).n_in != 2)
+      continue;
+    ValueId sq_alpha{}, exp_v{};
+    for (int side = 0; side < 2; ++side) {
+      const ValueId cand_a = m.in(m.op(kv_d), side);
+      const ValueId cand_e = m.in(m.op(kv_d), 1 - side);
+      const OpId ed = I.def(cand_e);
+      if (ed.valid() && m.op(ed).kind == OpKind::Unary &&
+          (UnaryOp)m.op(ed).sub == UnaryOp::Exp && m.op(ed).n_in == 1 &&
+          m.type(cand_a).rank == 0 && m.type(cand_a).elem == Elem::F64 &&
+          !I.within(I.region_of(cand_a), outer_body_id)) {
+        sq_alpha = cand_a;
+        exp_v = cand_e;
+        break;
+      }
+    }
+    if (!sq_alpha.valid()) continue;
+    const OpId arg_d = I.def(m.in(m.op(I.def(exp_v)), 0));
+    if (!arg_d.valid() || m.op(arg_d).kind != OpKind::Binary ||
+        (BinaryOp)m.op(arg_d).sub != BinaryOp::Mul || m.op(arg_d).n_in != 2)
+      continue;
+    ValueId sq_rho{}, d_val{};
+    for (int side = 0; side < 2; ++side) {
+      const ValueId cn = m.in(m.op(arg_d), side);
+      const ValueId cd = m.in(m.op(arg_d), 1 - side);
+      const OpId nd = I.def(cn);
+      if (nd.valid() && m.op(nd).kind == OpKind::Unary &&
+          (UnaryOp)m.op(nd).sub == UnaryOp::Neg && m.op(nd).n_in == 1 &&
+          m.type(m.in(m.op(nd), 0)).rank == 0 &&
+          m.type(m.in(m.op(nd), 0)).elem == Elem::F64 &&
+          !I.within(I.region_of(m.in(m.op(nd), 0)), outer_body_id)) {
+        sq_rho = m.in(m.op(nd), 0);
+        d_val = cd;
+        break;
+      }
+    }
+    if (!sq_rho.valid()) continue;
+    bool is_sq = false;
+    ValueId xv = d_val;
+    const OpId dd = I.def(d_val);
+    if (dd.valid() && m.op(dd).kind == OpKind::Unary &&
+        (UnaryOp)m.op(dd).sub == UnaryOp::Square && m.op(dd).n_in == 1) {
+      is_sq = true;
+      xv = m.in(m.op(dd), 0);
+    }
+    const OpId xd = I.def(xv);
+    if (!xd.valid() || m.op(xd).kind != OpKind::Extract || m.op(xd).n_in != 2 ||
+        !is_col_major(m.in(m.op(xd), 1), i_iv, j_iv, n))
+      continue;
+    const ValueId x = m.in(m.op(xd), 0);
+    if (m.type(x).rank != 1 || m.type(x).elem != Elem::F64 ||
+        m.type(x).size() != n * n || I.within(I.region_of(x), outer_body_id))
+      continue;
+
+    bool ibody_ok = true;
+    for (size_t k = 0; ibody_ok && k + 1 < ibody.ops.size(); ++k) {
+      const OpId oi = ibody.ops[k];
+      if (oi == k1_oi || oi == k2_oi) continue;
+      const Op op = m.op(oi);
+      if (op.kind == OpKind::CheckIndex)
+        ibody_ok = op.n_in == 1 && (int64_t)op.aux >= n && m.in(op, 0) == j_iv;
+      else if (op.kind == OpKind::Binary)
+        ibody_ok = (BinaryOp)op.sub == BinaryOp::IAdd ||
+                   (BinaryOp)op.sub == BinaryOp::ISub ||
+                   (BinaryOp)op.sub == BinaryOp::IMul ||
+                   (BinaryOp)op.sub == BinaryOp::Mul;
+      else if (op.kind == OpKind::Unary)
+        ibody_ok = (UnaryOp)op.sub == UnaryOp::Neg ||
+                   (UnaryOp)op.sub == UnaryOp::Exp ||
+                   (UnaryOp)op.sub == UnaryOp::Square;
+      else
+        ibody_ok = op.kind == OpKind::Extract || op.kind == OpKind::Const;
+    }
+    if (!ibody_ok) continue;
+
+    // Emit single symmetric covariance fill kernel replacing outer + tail.
+    const uint8_t act_mask =
+        (uint8_t)((I.act(x) ? 1u : 0u) | (I.act(sq_alpha) ? 2u : 0u) |
+                  (I.act(sq_rho) ? 4u : 0u) | (I.act(diag_val) ? 8u : 0u));
+    KernelSite s;
+    s.opcode = 0;
+    s.n_in = 4;
+    s.forward = &sym_cov_exp_fwd;
+    s.backward = act_mask ? &sym_cov_exp_bwd : nullptr;
+    s.primal_read_mask = 0x47u;
+    s.adjoint_mask = act_mask;
+    s.may_throw = false;
+    s.noexcept_call = true;
+    s.stateful = false;
+    s.scratch_len = 0;
+    s.in_len[0] = n * n;
+    s.in_len[1] = 1;
+    s.in_len[2] = 1;
+    s.in_len[3] = 1;
+    s.out_len = n * n;
+    s.idata = {static_cast<int32_t>(n), is_sq ? 1 : 0};
+    const uint32_t sid = static_cast<uint32_t>(m.sites.size());
+    m.sites.push_back(std::move(s));
+
+    const ValueId tail_out = m.out(tail, 0);
+    const OpId call_oi =
+        add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
+               {x, sq_alpha, sq_rho, diag_val}, {tail_out}, sid);
+    vector<OpId> new_pops;
+    const vector<OpId>& old_pops = m.region(parent_reg).ops;
+    new_pops.reserve(old_pops.size());
+    for (OpId po : old_pops) {
+      if (po == outer_oi) continue;
+      new_pops.push_back(po == tail_oi ? call_oi : po);
+    }
+    m.region(parent_reg).ops = std::move(new_pops);
+    ++n_rewrites;
+    // Re-analyze before touching another loop in the same region.
+    break;
+  }
+  return n_rewrites;
+}
+#undef STANLI_LOOP_NOINLINE
+}  // namespace
+
 int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
   const FnInfo I = analyze(m, fn_idx);
   int n = 0;
@@ -5384,6 +5761,11 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       pops.insert(at, {cmp, sel});
     }
     ++n;
+  }
+  for (int round = 0; round < 4; ++round) {
+    const int sc = collapse_sym_cov_exp_loops(m, fn_idx);
+    if (!sc) break;
+    n += sc;
   }
   if (stats) stats->loops_collapsed += n;
   return n;
