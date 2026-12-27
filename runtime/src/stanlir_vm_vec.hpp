@@ -315,8 +315,6 @@ inline constexpr bool unary_uses_block_math(UnaryOp u, int64_t len,
   }
   if (len > kBlockPowMinLen) {
     switch (u) {
-      case UnaryOp::Exp:
-      case UnaryOp::Log:
       case UnaryOp::Logit:
       case UnaryOp::Log1p:
       case UnaryOp::Log1m:
