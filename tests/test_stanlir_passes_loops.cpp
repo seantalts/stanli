@@ -3922,6 +3922,28 @@ void test_binomial_one_inv_logit_to_bernoulli_logit() {
     for (int i = 0; i < kN; ++i) pt[(size_t)i] = -2.0 + 0.09 * i;
     check_parity("binom1 extra_p_use", p0, p1, {pt}, 1e-11, /*native=*/true);
   }
+
+  // General N > 1 binomial(N, inv_logit(eta)) must emit the Elem::I32
+  // violation-count loop directly from rewrite_binomial_inv_logit (no Elem::I1
+  // And reduction loop).
+  {
+    Prog p = build_vec(N_two, false, true, false);
+    expect_count("binom2 rewrite_binomial_inv_logit fires",
+                 pass_detail::rewrite_binomial_inv_logit(p.m, p.fn), 1);
+    assert_function_valid(p.m, FuncId{p.fn}, IrStage::High,
+                          "binom2 emit_vec_abs_bound_check i32");
+    int i32_for = 0, i1_for = 0;
+    for (OpId oi : p.m.region(p.m.functions[p.fn].body).ops) {
+      const Op op = p.m.op(oi);
+      if (op.kind == OpKind::For && op.n_out == 1) {
+        const Elem e = p.m.type(p.m.out(op, 0)).elem;
+        if (e == Elem::I32) ++i32_for;
+        if (e == Elem::I1) ++i1_for;
+      }
+    }
+    expect_count("binom2 emits I32 violation-count For", i32_for, 1);
+    expect_count("binom2 has no I1 And For", i1_for, 0);
+  }
 }
 
 void test_vectorize_perm_insert() {

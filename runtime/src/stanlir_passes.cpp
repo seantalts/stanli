@@ -46,6 +46,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -55,8 +56,6 @@
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -583,19 +582,19 @@ bool pure_subtree(const Module& m, const Op& op, bool allow_throw) {
 namespace {
 // The values that the regions of a control op read from outside it.
 void outer_operands(const Module& m, const Op& op, vector<ValueId>* out) {
-  std::unordered_set<uint32_t> inside;
+  vector<uint8_t> inside(m.types.size(), 0);
   vector<ValueId> reads;
   for (int k = 0; k < op.n_regions; ++k)
     walk_regions(m, op.region_id(k), [&](RegionId r) {
-      for (ValueId a : m.region(r).args) inside.insert(a.v);
+      for (ValueId a : m.region(r).args) inside[a.v] = 1;
       for (OpId oi : m.region(r).ops) {
         const Op x = m.op(oi);
-        for (int j = 0; j < x.n_out; ++j) inside.insert(m.out(x, j).v);
+        for (int j = 0; j < x.n_out; ++j) inside[m.out(x, j).v] = 1;
         for (int j = 0; j < x.n_in; ++j) reads.push_back(m.in(x, j));
       }
     });
   for (ValueId v : reads)
-    if (!inside.count(v.v)) out->push_back(v);
+    if (v.v >= inside.size() || !inside[v.v]) out->push_back(v);
 }
 }  // namespace
 namespace pass_detail {
@@ -2602,15 +2601,17 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
     }
   }
   if (!const_replace.empty()) {
-    std::unordered_map<uint32_t, OpId> rep;
-    for (const auto& [old_op, new_op] : const_replace) rep[old_op.v] = new_op;
+    vector<OpId> rep(m.num_ops(), OpId{});
+    for (const auto& [old_op, new_op] : const_replace) {
+      if (old_op.v >= rep.size()) rep.resize(old_op.v + 1, OpId{});
+      rep[old_op.v] = new_op;
+    }
     vector<RegionId> regions;
     walk_regions(m, m.functions[fn_idx].body,
                  [&](RegionId r) { regions.push_back(r); });
     for (RegionId r : regions) {
       for (OpId& oi : m.region(r).ops) {
-        const auto it = rep.find(oi.v);
-        if (it != rep.end()) oi = it->second;
+        if (oi.v < rep.size() && rep[oi.v].valid()) oi = rep[oi.v];
       }
     }
   }
@@ -2911,8 +2912,11 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
 
   const FnInfo I = analyze(m, fn_idx, false);
-  std::unordered_set<uint32_t> drop_loops;
-  std::unordered_map<uint32_t, vector<LeafGuard>> wrap_loops;
+  const size_t n_ops_init = m.num_ops();
+  vector<uint8_t> drop_loops(n_ops_init, 0);
+  vector<int32_t> wrap_idx(n_ops_init, -1);
+  vector<vector<LeafGuard>> wrap_lists;
+  bool any_drop = false;
 
   for (OpId foi : I.ops) {
     const Op fop = m.op(foi);
@@ -2994,13 +2998,15 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
     int64_t K = 0;
     for (const LeafGuard& lg : leaves) K += len(m, lg.val);
     if (K == 0) {
-      drop_loops.insert(foi.v);
+      drop_loops[foi.v] = 1;
+      any_drop = true;
     } else if (K <= 64 && K * 4 <= N) {
-      wrap_loops.emplace(foi.v, std::move(leaves));
+      wrap_idx[foi.v] = static_cast<int32_t>(wrap_lists.size());
+      wrap_lists.push_back(std::move(leaves));
     }
   }
 
-  if (drop_loops.empty() && wrap_loops.empty()) return 0;
+  if (!any_drop && wrap_lists.empty()) return 0;
 
   int changed = 0;
   Builder b(m);
@@ -3026,7 +3032,7 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
   for (RegionId r : regions) {
     bool touches = false;
     for (OpId oi : m.region(r).ops) {
-      if (drop_loops.count(oi.v) || wrap_loops.count(oi.v)) {
+      if (oi.v < n_ops_init && (drop_loops[oi.v] || wrap_idx[oi.v] >= 0)) {
         touches = true;
         break;
       }
@@ -3036,13 +3042,12 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
     m.region(r).ops.clear();
     b.set_region(r);
     for (OpId oi : orig_ops) {
-      if (drop_loops.count(oi.v)) {
+      if (oi.v < n_ops_init && drop_loops[oi.v]) {
         ++changed;
         if (st) ++st->ops_removed;
         continue;
       }
-      auto wit = wrap_loops.find(oi.v);
-      if (wit == wrap_loops.end()) {
+      if (oi.v >= n_ops_init || wrap_idx[oi.v] < 0) {
         m.region(r).ops.push_back(oi);
         continue;
       }
@@ -3050,7 +3055,7 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
       auto or_bad = [&](ValueId c) {
         any_bad = any_bad.valid() ? b.binary(BinaryOp::Or, any_bad, c) : c;
       };
-      for (const LeafGuard& lg : wit->second) {
+      for (const LeafGuard& lg : wrap_lists[(size_t)wrap_idx[oi.v]]) {
         const int64_t L = len(m, lg.val);
         if (L == 1) {
           or_bad(emit_scalar_bad(b, lg.val, lg.prop));
@@ -3135,6 +3140,12 @@ ValueId emit_vec_abs_bound_check(Module& m, ValueId v, double bound,
   const auto [c_bound_op, c_bound] = new_const(m, Type::scalar(), &bound);
   out_ops.push_back(c_bound_op);
   Type i1_t = Type::scalar(Elem::I1);
+  if (n == 0) {
+    const double d_true = 1.0;
+    const auto [c_true_op, c_true] = new_const(m, i1_t, &d_true);
+    out_ops.push_back(c_true_op);
+    return c_true;
+  }
   if (n == 1) {
     const ValueId av = add_value(m, Type::scalar());
     out_ops.push_back(
@@ -3146,12 +3157,57 @@ ValueId emit_vec_abs_bound_check(Module& m, ValueId v, double bound,
   }
   const double d_lo = 0.0;
   const double d_hi = static_cast<double>(n - 1);
-  const double d_true = 1.0;
-  const auto [c_lo_op, c_lo] = new_const(m, Type::scalar(Elem::I32), &d_lo);
-  const auto [c_hi_op, c_hi] = new_const(m, Type::scalar(Elem::I32), &d_hi);
-  const auto [c_true_op, c_true] = new_const(m, i1_t, &d_true);
+  Type i32_t = Type::scalar(Elem::I32);
+  const auto [c_lo_op, c_lo] = new_const(m, i32_t, &d_lo);
+  const auto [c_hi_op, c_hi] = new_const(m, i32_t, &d_hi);
   out_ops.push_back(c_lo_op);
   out_ops.push_back(c_hi_op);
+
+  if (n >= 16 && n <= std::numeric_limits<int32_t>::max()) {
+    // Use an Elem::I32 violation count (`bad += select(in_range, 0, 1);
+    // ok = (bad == 0)`) instead of an Elem::I1 And reduction so loop lowering
+    // and codegen keep the fast vector/scalar path. NaN fails `cmp` and counts
+    // as a violation.
+    const double d_one = 1.0;
+    const auto [c_one_op, c_one] = new_const(m, i32_t, &d_one);
+    out_ops.push_back(c_one_op);
+
+    const RegionId body_id{static_cast<uint32_t>(m.regions.size())};
+    m.regions.emplace_back();
+    const ValueId iv = add_value(m, i32_t);
+    const ValueId acc = add_value(m, i32_t);
+    m.regions[body_id.v].args = {iv, acc};
+
+    vector<OpId> bops;
+    const ValueId elem = add_value(m, Type::scalar());
+    bops.push_back(add_op(m, OpKind::Extract, 0, {v, iv}, {elem}));
+    const ValueId av = add_value(m, Type::scalar());
+    bops.push_back(
+        add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Fabs, {elem}, {av}));
+    const ValueId in_range = add_value(m, i1_t);
+    bops.push_back(
+        add_op(m, OpKind::Cmp, (uint16_t)cmp, {av, c_bound}, {in_range}));
+    const ValueId inc = add_value(m, i32_t);
+    bops.push_back(
+        add_op(m, OpKind::Select, 0, {in_range, c_lo, c_one}, {inc}));
+    const ValueId nxt = add_value(m, i32_t);
+    bops.push_back(
+        add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add, {acc, inc}, {nxt}));
+    bops.push_back(add_op(m, OpKind::Yield, 0, {nxt}, {}));
+    m.regions[body_id.v].ops = std::move(bops);
+
+    const ValueId bad = add_value(m, i32_t);
+    const OpId for_op = add_op(m, OpKind::For, 0, {c_lo, c_hi, c_lo}, {bad});
+    m.set_op_region(for_op, body_id, 1);
+    out_ops.push_back(for_op);
+    const ValueId ok = add_value(m, i1_t);
+    out_ops.push_back(
+        add_op(m, OpKind::Cmp, (uint16_t)CmpOp::Eq, {bad, c_lo}, {ok}));
+    return ok;
+  }
+
+  const double d_true = 1.0;
+  const auto [c_true_op, c_true] = new_const(m, i1_t, &d_true);
   out_ops.push_back(c_true_op);
 
   const RegionId body_id{static_cast<uint32_t>(m.regions.size())};
@@ -3202,12 +3258,15 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
   }
 
   int changed = 0;
+  vector<uint8_t> moved_ops;
+  vector<uint32_t> moved_keys;
+  vector<OpId> local_mul_def;
+  vector<uint32_t> local_mul_keys;
   std::function<void(RegionId)> walk = [&](RegionId r) {
     // Copy op list before mutating m.region(r).ops.
     const vector<OpId> orig_ops = m.region(r).ops;
     vector<OpId> new_ops;
     new_ops.reserve(orig_ops.size());
-    std::unordered_set<uint32_t> moved_ops;
 
     // First recurse into nested control regions.
     for (OpId oi : orig_ops) {
@@ -3217,17 +3276,20 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
 
     // Track single-use Binary::Mul ops in this region so we can move
     // them into the cold fallback branch when rewritten.
-    std::unordered_map<uint32_t, OpId> local_mul_def;
     for (OpId oi : orig_ops) {
       const Op op = m.op(oi);
       if (op.n_out != 1 || (op.flags & kEffect)) continue;
       if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Mul &&
-          op.n_in == 2)
-        local_mul_def[m.out(op, 0).v] = oi;
+          op.n_in == 2) {
+        const uint32_t vid = m.out(op, 0).v;
+        if (vid >= local_mul_def.size()) local_mul_def.resize(vid + 1, OpId{});
+        if (!local_mul_def[vid].valid()) local_mul_keys.push_back(vid);
+        local_mul_def[vid] = oi;
+      }
     }
 
     for (OpId oi : orig_ops) {
-      if (moved_ops.count(oi.v)) continue;
+      if (oi.v < moved_ops.size() && moved_ops[oi.v]) continue;
       const Op op = m.op(oi);
       if (op.kind != OpKind::CallKernel ||
           (KernelCall)op.sub != KernelCall::Forward || op.n_in != 3 ||
@@ -3462,11 +3524,14 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       // Else branch: move single-use local `s * L_data` in when possible, then
       // evaluate the exact original multi_normal_cholesky_lpdf.
       vector<OpId> eops;
-      auto it_mul = local_mul_def.find(L_mul.v);
-      if (it_mul != local_mul_def.end() && it_mul->second == mul_id &&
+      if (L_mul.v < local_mul_def.size() && local_mul_def[L_mul.v] == mul_id &&
           I.n_uses(L_mul) == 1) {
         eops.push_back(mul_id);
-        moved_ops.insert(mul_id.v);
+        if (mul_id.v >= moved_ops.size()) moved_ops.resize(mul_id.v + 1, 0);
+        if (!moved_ops[mul_id.v]) {
+          moved_ops[mul_id.v] = 1;
+          moved_keys.push_back(mul_id.v);
+        }
         new_ops.erase(std::remove(new_ops.begin(), new_ops.end(), mul_id),
                       new_ops.end());
       }
@@ -3484,6 +3549,10 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       new_ops.push_back(if_op);
       ++changed;
     }
+    for (uint32_t k : moved_keys) moved_ops[k] = 0;
+    moved_keys.clear();
+    for (uint32_t k : local_mul_keys) local_mul_def[k] = OpId{};
+    local_mul_keys.clear();
     m.region(r).ops = std::move(new_ops);
   };
   walk(m.functions[fn_idx].body);
@@ -3499,11 +3568,14 @@ namespace pass_detail {
 int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
   int changed = 0;
+  vector<uint8_t> moved_ops;
+  vector<uint32_t> moved_keys;
+  vector<uint8_t> local_ops;
+  vector<uint32_t> local_ops_keys;
   std::function<void(RegionId)> walk = [&](RegionId r) {
     const vector<OpId> orig_ops = m.region(r).ops;
     vector<OpId> new_ops;
     new_ops.reserve(orig_ops.size());
-    std::unordered_set<uint32_t> moved_ops;
 
     auto is_binomial_logit_guard = [&](const Op& if_op) -> bool {
       if (if_op.kind != OpKind::If || if_op.n_regions != 2 || if_op.n_out != 1)
@@ -3540,11 +3612,16 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
       for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
     }
 
-    std::unordered_set<uint32_t> local_ops;
-    for (OpId oi : orig_ops) local_ops.insert(oi.v);
+    for (OpId oi : orig_ops) {
+      if (oi.v >= local_ops.size()) local_ops.resize(oi.v + 1, 0);
+      if (!local_ops[oi.v]) {
+        local_ops[oi.v] = 1;
+        local_ops_keys.push_back(oi.v);
+      }
+    }
 
     for (OpId oi : orig_ops) {
-      if (moved_ops.count(oi.v)) continue;
+      if (oi.v < moved_ops.size() && moved_ops[oi.v]) continue;
       const Op op = m.op(oi);
       if (op.kind != OpKind::CallKernel ||
           (KernelCall)op.sub != KernelCall::Forward || op.n_in != 1 ||
@@ -3613,9 +3690,14 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
 
       // Else branch: move single-use local inv_logit into the cold branch.
       vector<OpId> eops;
-      if (local_ops.count(inv_id.v) && I.n_uses(p) == 1) {
+      if (inv_id.v < local_ops.size() && local_ops[inv_id.v] &&
+          I.n_uses(p) == 1) {
         eops.push_back(inv_id);
-        moved_ops.insert(inv_id.v);
+        if (inv_id.v >= moved_ops.size()) moved_ops.resize(inv_id.v + 1, 0);
+        if (!moved_ops[inv_id.v]) {
+          moved_ops[inv_id.v] = 1;
+          moved_keys.push_back(inv_id.v);
+        }
         new_ops.erase(std::remove(new_ops.begin(), new_ops.end(), inv_id),
                       new_ops.end());
       }
@@ -3633,6 +3715,10 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
       new_ops.push_back(if_op);
       ++changed;
     }
+    for (uint32_t k : moved_keys) moved_ops[k] = 0;
+    moved_keys.clear();
+    for (uint32_t k : local_ops_keys) local_ops[k] = 0;
+    local_ops_keys.clear();
     m.region(r).ops = std::move(new_ops);
   };
   walk(m.functions[fn_idx].body);

@@ -430,52 +430,106 @@ bool is_all_ones_group(const IntGroup& g) {
 
 bool cond_proves_vec_abs_bounded(const Module& m,
                                  const pass_detail::FnInfo& info, ValueId cond,
-                                 ValueId eta, double* out_bound = nullptr,
-                                 bool* out_strict = nullptr) {
+                                 ValueId eta) {
   const OpId cid = info.def(cond);
   if (!cid.valid()) return false;
   const Op cop = m.op(cid);
   auto is_finite_const = [&](ValueId v) -> bool {
     double val = 0.0;
-    if (m.type(v).elem != Elem::F64 || m.type(v).size() != 1 ||
-        !pass_detail::const_scalar(m, info, v, &val) || !std::isfinite(val) ||
-        val < 0.0)
-      return false;
-    if (out_bound) *out_bound = val;
-    return true;
+    return m.type(v).elem == Elem::F64 && m.type(v).size() == 1 &&
+           pass_detail::const_scalar(m, info, v, &val) && std::isfinite(val) &&
+           val >= 0.0;
   };
-  auto is_i32_const = [&](ValueId v, int64_t* out) -> bool {
+  auto is_i32_val = [&](ValueId v, int64_t expected) -> bool {
     double val = 0.0;
-    if (m.type(v).elem != Elem::I32 || m.type(v).size() != 1 ||
-        !pass_detail::const_scalar(m, info, v, &val))
-      return false;
-    *out = static_cast<int64_t>(val);
-    return true;
+    return m.type(v).elem == Elem::I32 && m.type(v).size() == 1 &&
+           pass_detail::const_scalar(m, info, v, &val) &&
+           static_cast<int64_t>(val) == expected;
   };
   auto is_i1_const_true = [&](ValueId v) -> bool {
     double val = 0.0;
     return m.type(v).elem == Elem::I1 && m.type(v).size() == 1 &&
            pass_detail::const_scalar(m, info, v, &val) && val != 0.0;
   };
-  const int64_t n = m.type(eta).size();
-  if (n == 1) {
-    if (cop.kind != OpKind::Cmp ||
-        ((CmpOp)cop.sub != CmpOp::Lt && (CmpOp)cop.sub != CmpOp::Le) ||
-        cop.n_in != 2 || !is_finite_const(m.in(cop, 1)))
+  auto is_elem_abs_cmp = [&](ValueId cmp_v, ValueId iv) -> bool {
+    const OpId cmp_id = info.def(cmp_v);
+    if (!cmp_id.valid()) return false;
+    const Op cmp_op = m.op(cmp_id);
+    if (cmp_op.kind != OpKind::Cmp ||
+        ((CmpOp)cmp_op.sub != CmpOp::Lt && (CmpOp)cmp_op.sub != CmpOp::Le) ||
+        cmp_op.n_in != 2 || !is_finite_const(m.in(cmp_op, 1)))
       return false;
-    if (out_strict) *out_strict = ((CmpOp)cop.sub == CmpOp::Lt);
-    const OpId aid = info.def(m.in(cop, 0));
-    if (!aid.valid()) return false;
-    const Op aop = m.op(aid);
-    return aop.kind == OpKind::Unary && (UnaryOp)aop.sub == UnaryOp::Fabs &&
-           aop.n_in == 1 && m.in(aop, 0) == eta;
+    const OpId fabs_id = info.def(m.in(cmp_op, 0));
+    if (!fabs_id.valid()) return false;
+    const Op fabs_op = m.op(fabs_id);
+    if (fabs_op.kind != OpKind::Unary ||
+        (UnaryOp)fabs_op.sub != UnaryOp::Fabs || fabs_op.n_in != 1)
+      return false;
+    if (!iv.valid()) return m.in(fabs_op, 0) == eta;
+    const OpId ext_id = info.def(m.in(fabs_op, 0));
+    if (!ext_id.valid()) return false;
+    const Op ext_op = m.op(ext_id);
+    return ext_op.kind == OpKind::Extract && ext_op.n_in == 2 &&
+           m.in(ext_op, 0) == eta && m.in(ext_op, 1) == iv;
+  };
+
+  const int64_t n = m.type(eta).size();
+  if (n == 0) return is_i1_const_true(cond);
+  if (n == 1) return is_elem_abs_cmp(cond, ValueId{});
+
+  // Case 1: Elem::I32 violation-count loop (`bad == 0`, emitted by
+  // emit_vec_abs_bound_check for n >= 16).
+  if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Eq && cop.n_in == 2) {
+    ValueId bad_v{};
+    if (is_i32_val(m.in(cop, 1), 0))
+      bad_v = m.in(cop, 0);
+    else if (is_i32_val(m.in(cop, 0), 0))
+      bad_v = m.in(cop, 1);
+    if (!bad_v.valid()) return false;
+    const OpId fid = info.def(bad_v);
+    if (!fid.valid()) return false;
+    const Op fop = m.op(fid);
+    if (fop.kind != OpKind::For || fop.n_regions != 1 || fop.n_in != 3 ||
+        fop.n_out != 1)
+      return false;
+    if (!is_i32_val(m.in(fop, 0), 0) || !is_i32_val(m.in(fop, 1), n - 1) ||
+        !is_i32_val(m.in(fop, 2), 0))
+      return false;
+    const Region& body = m.region(fop.region_id(0));
+    if (body.args.size() != 2 || body.ops.empty()) return false;
+    const ValueId iv = body.args[0];
+    const ValueId acc = body.args[1];
+    const Op yop = m.op(body.ops.back());
+    if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
+    const OpId add_id = info.def(m.in(yop, 0));
+    if (!add_id.valid()) return false;
+    const Op add_op = m.op(add_id);
+    if (add_op.kind != OpKind::Binary ||
+        (BinaryOp)add_op.sub != BinaryOp::Add || add_op.n_in != 2)
+      return false;
+    ValueId inc_v{};
+    if (m.in(add_op, 0) == acc)
+      inc_v = m.in(add_op, 1);
+    else if (m.in(add_op, 1) == acc)
+      inc_v = m.in(add_op, 0);
+    else
+      return false;
+    const OpId sel_id = info.def(inc_v);
+    if (!sel_id.valid()) return false;
+    const Op sel_op = m.op(sel_id);
+    if (sel_op.kind != OpKind::Select || sel_op.n_in != 3 ||
+        !is_i32_val(m.in(sel_op, 1), 0) || !is_i32_val(m.in(sel_op, 2), 1))
+      return false;
+    return is_elem_abs_cmp(m.in(sel_op, 0), iv);
   }
+
+  // Case 2: Elem::I1 And reduction loop (used for 2 <= n < 16 or n >
+  // INT32_MAX).
   if (cop.kind != OpKind::For || cop.n_regions != 1 || cop.n_in != 3 ||
       cop.n_out != 1)
     return false;
-  int64_t lo = 0, hi = -1;
-  if (!is_i32_const(m.in(cop, 0), &lo) || !is_i32_const(m.in(cop, 1), &hi) ||
-      lo != 0 || hi != n - 1 || !is_i1_const_true(m.in(cop, 2)))
+  if (!is_i32_val(m.in(cop, 0), 0) || !is_i32_val(m.in(cop, 1), n - 1) ||
+      !is_i1_const_true(m.in(cop, 2)))
     return false;
   const Region& body = m.region(cop.region_id(0));
   if (body.args.size() != 2 || body.ops.empty()) return false;
@@ -496,25 +550,7 @@ bool cond_proves_vec_abs_bounded(const Module& m,
     ok_v = m.in(and_op, 0);
   else
     return false;
-  const OpId cmp_id = info.def(ok_v);
-  if (!cmp_id.valid()) return false;
-  const Op cmp_op = m.op(cmp_id);
-  if (cmp_op.kind != OpKind::Cmp ||
-      ((CmpOp)cmp_op.sub != CmpOp::Lt && (CmpOp)cmp_op.sub != CmpOp::Le) ||
-      cmp_op.n_in != 2 || !is_finite_const(m.in(cmp_op, 1)))
-    return false;
-  if (out_strict) *out_strict = ((CmpOp)cmp_op.sub == CmpOp::Lt);
-  const OpId fabs_id = info.def(m.in(cmp_op, 0));
-  if (!fabs_id.valid()) return false;
-  const Op fabs_op = m.op(fabs_id);
-  if (fabs_op.kind != OpKind::Unary || (UnaryOp)fabs_op.sub != UnaryOp::Fabs ||
-      fabs_op.n_in != 1)
-    return false;
-  const OpId ext_id = info.def(m.in(fabs_op, 0));
-  if (!ext_id.valid()) return false;
-  const Op ext_op = m.op(ext_id);
-  return ext_op.kind == OpKind::Extract && ext_op.n_in == 2 &&
-         m.in(ext_op, 0) == eta && m.in(ext_op, 1) == iv;
+  return is_elem_abs_cmp(ok_v, iv);
 }
 
 // Rewrites the hot `then` branch of a finite-guarded
@@ -620,11 +656,7 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
           (UnaryOp)inv_op.sub != UnaryOp::InvLogit || inv_op.n_in != 1 ||
           m.in(inv_op, 0) != eta)
         continue;
-      double bound = 0.0;
-      bool strict = false;
-      const ValueId old_cond = m.in(if_op, 0);
-      if (!cond_proves_vec_abs_bounded(m, info, old_cond, eta, &bound, &strict))
-        continue;
+      if (!cond_proves_vec_abs_bounded(m, info, m.in(if_op, 0), eta)) continue;
       IntGroups groups;
       if (!try_int_groups(t_site.idata.data(), (int64_t)t_site.idata.size(), 2,
                           &groups))
@@ -655,55 +687,10 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
       else
         w.flags &= (uint8_t)~kMayThrow;
       m.replace_op(t_ops[0], w);
-      const auto find_if_pos = [&]() {
-        const auto& ops = m.region(r).ops;
-        return std::find(ops.begin(), ops.end(), oi);
-      };
-      if (const auto pos = find_if_pos(); pos != m.region(r).ops.end()) {
-        Op cur_if = if_op;
-        if (eta_len >= 16 && eta_len <= std::numeric_limits<int32_t>::max() &&
-            info.n_uses(old_cond) == 1) {
-          // Replace the Elem::I1 `And` reduction (which blocks fast loop
-          // lowering) with an Elem::I32 violation count (`bad += !(fabs <=
-          // B)`).
-          const size_t insert_at =
-              static_cast<size_t>(pos - m.region(r).ops.begin());
-          const size_t before_ops = m.region(r).ops.size();
-          Builder cb(m);
-          cb.set_region(r);
-          const ValueId c_zero = cb.constant_i32(0);
-          const ValueId c_one = cb.constant_i32(1);
-          const ValueId c_hi = cb.constant_i32((int32_t)(eta_len - 1));
-          const ValueId c_bound = cb.constant(bound);
-          const ValueId bad = cb.for_loop(
-              c_zero, c_hi, {c_zero},
-              [&](ValueId iv, const std::vector<ValueId>& acc) {
-                const ValueId elem =
-                    cb.emit1(OpKind::Extract, 0, {eta, iv}, Type::scalar());
-                const ValueId av = cb.unary(UnaryOp::Fabs, elem);
-                const ValueId in_range =
-                    cb.cmp(strict ? CmpOp::Lt : CmpOp::Le, av, c_bound);
-                const ValueId inc = cb.select(in_range, c_zero, c_one);
-                const ValueId nxt = cb.binary(BinaryOp::Add, acc[0], inc);
-                return std::vector<ValueId>{nxt};
-              })[0];
-          const ValueId new_cond = cb.cmp(CmpOp::Eq, bad, c_zero);
-          // Re-fetch after cb.for_loop(), which may reallocate m.regions.
-          auto& ops = m.region(r).ops;
-          const size_t added = ops.size() - before_ops;
-          std::vector<OpId> emitted(ops.end() - (ptrdiff_t)added, ops.end());
-          ops.resize(before_ops);
-          ops.insert(ops.begin() + (ptrdiff_t)insert_at, emitted.begin(),
-                     emitted.end());
-          m.operands[m.op(oi).first_in] = new_cond;
-          cur_if = m.op(oi);
-        }
-        const auto pos2 = find_if_pos();
-        if (pos2 != m.region(r).ops.end())
-          sink_target_add(r,
-                          static_cast<size_t>(pos2 - m.region(r).ops.begin()),
-                          oi, cur_if);
-      }
+      const auto& ops = m.region(r).ops;
+      const auto pos = std::find(ops.begin(), ops.end(), oi);
+      if (pos != ops.end())
+        sink_target_add(r, static_cast<size_t>(pos - ops.begin()), oi, if_op);
       ++rewritten;
     }
   };
