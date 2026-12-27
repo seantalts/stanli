@@ -2439,5 +2439,96 @@ int main() {
     expect_eq("cat_logit signed zeros lp", out, -std::log(3.0));
   }
 
+  // Regression: olglm inactive-X tiled path with cols > 16
+  // (ScratchMark db_buf spill) and oprobit interior cutpoint batching
+  // across close, moderate (em > -0.5), and wide (em <= -0.5) separations.
+  {
+    using namespace stanli;
+    using stan::math::var;
+    // 1) ordered_logistic_glm: cols=20, rows=70 (two 64-row tiles).
+    const int rows = 70, cols = 20, n_cuts = 4;
+    std::vector<double> X((size_t)rows * cols), beta((size_t)cols),
+        cuts((size_t)n_cuts);
+    for (int j = 0; j < cols; ++j) {
+      beta[(size_t)j] = 0.07 * std::cos(0.41 * j);
+      for (int i = 0; i < rows; ++i)
+        X[(size_t)j * rows + i] = std::sin(0.17 * i + 0.53 * j);
+    }
+    cuts = {-1.5, -0.2, 0.7, 2.1};
+    std::vector<int> y((size_t)rows);
+    for (int i = 0; i < rows; ++i) y[(size_t)i] = 1 + (i % (n_cuts + 1));
+    std::vector<int> idata = y;
+    append_glm_layout(idata, rows, cols, 0);
+    OpList g;
+    const int xs = g.add_slot(rows * cols, false);
+    const int bs = g.add_slot(cols, true);
+    const int cs = g.add_slot(n_cuts, true);
+    const int lp = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_LOGISTIC_GLM_LPMF, {xs, bs, cs}, lp, idata);
+    g.result_slot = lp;
+    OpListRunner ex(std::move(g));
+    std::copy(X.begin(), X.end(), ex.value_ptr(xs));
+    std::copy(beta.begin(), beta.end(), ex.params_data());
+    std::copy(cuts.begin(), cuts.end(), ex.params_data() + cols);
+    std::vector<double> grad((size_t)cols + n_cuts, 0.0);
+    const double val = ex.gradient(grad.data());
+    Eigen::Map<const Eigen::MatrixXd> Xm(X.data(), rows, cols);
+    Eigen::Matrix<var, -1, 1> bv(cols), cv(n_cuts);
+    for (int j = 0; j < cols; ++j) bv(j) = beta[(size_t)j];
+    for (int k = 0; k < n_cuts; ++k) cv(k) = cuts[(size_t)k];
+    var ref = stan::math::ordered_logistic_glm_lpmf<false>(y, Xm, bv, cv);
+    ref.grad();
+    auto expect_rel = [](const std::string& what, double got, double want,
+                         double tol) {
+      const double scale = std::max(1.0, std::abs(want));
+      if (!std::isfinite(got) || !std::isfinite(want) ||
+          std::abs(got - want) > tol * scale)
+        report_mismatch(what, got, want, "over rel tol");
+    };
+    expect_rel("olglm cols20 lp", val, ref.val(), 1e-10);
+    for (int j = 0; j < cols; ++j)
+      expect_rel("olglm cols20 dbeta" + std::to_string(j), grad[(size_t)j],
+                 bv(j).adj(), 1e-10);
+    for (int k = 0; k < n_cuts; ++k)
+      expect_rel("olglm cols20 dcut" + std::to_string(k),
+                 grad[(size_t)cols + k], cv(k).adj(), 1e-10);
+    stan::math::recover_memory();
+
+    // 2) ordered_probit: edge (1, K), close (<1e-8), moderate, and wide gaps.
+    const std::vector<double> cuts_p = {-8.0, -0.5, -0.499999995, 0.3, 4.5};
+    const std::vector<int> yp = {1, 2, 3, 4, 5, 6, 2, 3, 4, 5};
+    const std::vector<double> locs_p = {-1.2, -0.2, -0.5, 0.0, 0.5,
+                                        1.1,  3.5,  -0.4, 0.1, -2.5};
+    OpList gp;
+    const int ls = gp.add_slot((int)locs_p.size(), true);
+    const int cps = gp.add_slot((int)cuts_p.size(), true);
+    const int lpp = gp.add_slot(1, false);
+    std::vector<int> idata_p = yp;
+    idata_p.push_back(static_cast<int>(cuts_p.size()));  // width (n_cuts)
+    idata_p.push_back(1);  // count[0] (non-array cutpoint vector)
+    idata_p.push_back(0);  // array_mask
+    gp.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cps}, lpp, idata_p);
+    gp.result_slot = lpp;
+    OpListRunner exp_r(std::move(gp));
+    std::copy(locs_p.begin(), locs_p.end(), exp_r.params_data());
+    std::copy(cuts_p.begin(), cuts_p.end(),
+              exp_r.params_data() + locs_p.size());
+    std::vector<double> grad_p(locs_p.size() + cuts_p.size(), 0.0);
+    const double val_p = exp_r.gradient(grad_p.data());
+    Eigen::Matrix<var, -1, 1> lv((int)locs_p.size()), cpv((int)cuts_p.size());
+    for (size_t i = 0; i < locs_p.size(); ++i) lv((int)i) = locs_p[i];
+    for (size_t k = 0; k < cuts_p.size(); ++k) cpv((int)k) = cuts_p[k];
+    var ref_p = stan::math::ordered_probit_lpmf<false>(yp, lv, cpv);
+    ref_p.grad();
+    expect_rel("oprobit mixed gaps lp", val_p, ref_p.val(), 1e-9);
+    for (size_t i = 0; i < locs_p.size(); ++i)
+      expect_rel("oprobit dloc" + std::to_string(i), grad_p[i],
+                 lv((int)i).adj(), yp[i] == 3 ? 1e-7 : 1e-9);
+    for (size_t k = 0; k < cuts_p.size(); ++k)
+      expect_rel("oprobit dcut" + std::to_string(k), grad_p[locs_p.size() + k],
+                 cpv((int)k).adj(), (k == 1 || k == 2) ? 1e-7 : 1e-9);
+    stan::math::recover_memory();
+  }
+
   return finish("test_glm");
 }
