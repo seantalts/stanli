@@ -57,6 +57,7 @@
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace stanli {
 namespace ir {
@@ -444,14 +445,14 @@ void layout_values(Module& m) {
 std::vector<AdjRange> touched_adjoint_ranges(const Module& m, uint32_t fn,
                                              const std::vector<ValueId>& also) {
   const Function& f = m.functions[fn];
-  std::vector<AdjRange> cells;
+  std::vector<std::pair<int64_t, int64_t>> cells;
   const auto add = [&](ValueId v) {
     if (v.v >= f.val_to_adj_cell.size()) return;
     const uint32_t c = f.val_to_adj_cell[v.v];
     if (c == kNone) return;
     const int64_t begin = f.adj_cell_offset[c];
     const int64_t len = m.type(v).size();
-    if (len > 0) cells.push_back({begin, begin + len});
+    if (len > 0) cells.emplace_back(begin, begin + len);
   };
   for (ValueId v : f.params) add(v);
   for (ValueId v : f.results) add(v);
@@ -469,16 +470,13 @@ std::vector<AdjRange> touched_adjoint_ranges(const Module& m, uint32_t fn,
       for (int k = 0; k < op.n_regions; ++k) todo.push_back(op.region_id(k));
     }
   }
-  std::sort(cells.begin(), cells.end(),
-            [](const AdjRange& a, const AdjRange& b) {
-              return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
-            });
+  std::sort(cells.begin(), cells.end());
   std::vector<AdjRange> merged;
-  for (const AdjRange& c : cells) {
-    if (!merged.empty() && c.begin <= merged.back().end)
-      merged.back().end = std::max(merged.back().end, c.end);
+  for (const auto& c : cells) {
+    if (!merged.empty() && c.first <= merged.back().end)
+      merged.back().end = std::max(merged.back().end, c.second);
     else
-      merged.push_back(c);
+      merged.push_back({c.first, c.second});
   }
   return merged;
 }

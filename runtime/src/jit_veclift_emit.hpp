@@ -269,19 +269,24 @@ class Emitter {
   // a value is read, it is an exact int in that range, so an index check
   // that the whole range passes can go. Preparation stores a data index
   // (y[i], g[i]) this way.
-  std::unordered_map<uint32_t, std::pair<int64_t, int64_t>> table_reads_;
+  std::vector<std::pair<int64_t, int64_t>> table_reads_;
+  std::vector<uint8_t> has_table_read_;
   void collect_table_reads();
   // The range of scalar v from table_reads_, if v is there.
   const std::pair<int64_t, int64_t>* table_range(ValueId v) const {
-    const auto it = table_reads_.find(v.v);
-    return it == table_reads_.end() ? nullptr : &it->second;
+    return v.v < has_table_read_.size() && has_table_read_[v.v]
+               ? &table_reads_[v.v]
+               : nullptr;
   }
   BlockPlanCache block_plans_;
   // AdjRead(v) -> y elided when every use of y in fn_ is a contiguous run of
   // non-overlapping AdjAccum::{Slice,Whole,Assign} ops reading y directly
   // after the AdjRead, before any write to v's cell.
-  std::unordered_map<uint32_t, ValueId> adj_read_src_;
-  std::unordered_set<uint32_t> skip_adj_read_;
+  std::vector<ValueId> adj_read_src_;
+  std::vector<uint8_t> skip_adj_read_;
+  ValueId adj_read_alias(ValueId v) const {
+    return v.v < adj_read_src_.size() ? adj_read_src_[v.v] : ValueId{};
+  }
   void plan_adj_read_aliases();
   std::string err_;
 
@@ -462,14 +467,17 @@ class Emitter {
   // Slots and frame keys that a region writes (recursively), and the slots
   // that it reads of values defined outside it.
   struct RegionInfo {
-    std::unordered_set<int64_t> writes;
-    std::unordered_set<int64_t> reads_outside;
+    std::vector<int64_t> writes;
+    std::vector<int64_t> reads_outside;
     bool helper = false;  // it has ops that may call a helper
   };
   const RegionInfo& region_info(RegionId r);
-  std::unordered_map<uint32_t, RegionInfo> rinfo_;
-  void scan_region(RegionId r, RegionInfo& ri,
-                   std::unordered_set<uint32_t>& defined);
+  std::vector<RegionInfo> rinfo_;
+  std::vector<uint8_t> has_rinfo_;
+  std::vector<uint8_t> defined_buf_;
+  std::vector<uint32_t> defined_touched_;
+  void scan_region(RegionId r, RegionInfo& ri, std::vector<uint8_t>& defined,
+                   std::vector<uint32_t>& touched);
   // A loop: the keys that become header parameters.
   std::vector<int64_t> loop_keys(const std::vector<RegionId>& body,
                                  const std::vector<int64_t>& must);

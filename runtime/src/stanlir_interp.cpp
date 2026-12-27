@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstddef>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -40,8 +41,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <type_traits>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 #ifdef _WIN32
 #include <malloc.h>
 #endif
@@ -688,19 +689,70 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   using blk::Instr;
   using blk::K;
   p = blk::Prog{};
-  // Maps, not vectors sized to the module: one function may hold thousands
-  // of block loops.
-  std::unordered_map<uint32_t, int32_t> tile_of;
-  std::unordered_set<uint32_t> in_body;
-  const auto tile = [&](ValueId v) -> int32_t {
-    const auto it = tile_of.find(v.v);
-    return it == tile_of.end() ? -1 : it->second;
+  // Open-addressed table sized to the block loop, not the module: one function
+  // may hold thousands of block loops.
+  struct FlatTileMap {
+    enum : uint32_t { kEmpty = UINT32_MAX };
+    std::vector<std::pair<uint32_t, int32_t>> slots;
+    size_t count = 0;
+
+    explicit FlatTileMap(size_t expected) {
+      size_t cap = 16;
+      while (cap < expected * 2) cap <<= 1;
+      slots.assign(cap, {kEmpty, -1});
+    }
+
+    static size_t mix(uint32_t k) {
+      k ^= k >> 16;
+      k *= 0x7feb352du;
+      k ^= k >> 15;
+      k *= 0x846ca68bu;
+      k ^= k >> 16;
+      return k;
+    }
+
+    void rehash(size_t new_cap) {
+      std::vector<std::pair<uint32_t, int32_t>> next(new_cap, {kEmpty, -1});
+      const size_t mask = new_cap - 1;
+      for (const auto& kv : slots) {
+        if (kv.first == kEmpty) continue;
+        size_t i = mix(kv.first) & mask;
+        while (next[i].first != kEmpty) i = (i + 1) & mask;
+        next[i] = kv;
+      }
+      slots.swap(next);
+    }
+
+    int32_t get(uint32_t k) const {
+      const size_t mask = slots.size() - 1;
+      size_t i = mix(k) & mask;
+      while (slots[i].first != kEmpty) {
+        if (slots[i].first == k) return slots[i].second;
+        i = (i + 1) & mask;
+      }
+      return -1;
+    }
+
+    void set(uint32_t k, int32_t val) {
+      if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2);
+      const size_t mask = slots.size() - 1;
+      size_t i = mix(k) & mask;
+      while (slots[i].first != kEmpty) {
+        if (slots[i].first == k) {
+          slots[i].second = val;
+          return;
+        }
+        i = (i + 1) & mask;
+      }
+      slots[i] = {k, val};
+      ++count;
+    }
   };
+  const int32_t n_body = (int32_t)plan.body_vals.size();
+  FlatTileMap tile_of(plan.body_vals.size() + 8);
+  const auto tile = [&](ValueId v) -> int32_t { return tile_of.get(v.v); };
   int32_t nt = 0;
-  for (uint32_t v : plan.body_vals) {
-    tile_of[v] = nt++;
-    in_body.insert(v);
-  }
+  for (uint32_t v : plan.body_vals) tile_of.set(v, nt++);
   const Region& body = m.region(loop, 0);
   p.iv = tile(body.args[0]);
   const int32_t cell0 = nt;
@@ -720,7 +772,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   blk::Prog::MaskRef cur_mask{};
   const auto operand = [&](ValueId v) -> int32_t {
     if (const int32_t t = tile(v); t >= 0) return t;
-    tile_of[v.v] = nt;
+    tile_of.set(v.v, nt);
     p.splats.push_back({v.v, nt});
     return nt++;
   };
@@ -767,7 +819,8 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       case OpKind::Unary: {
         const ValueId xv = in(0);
         const auto u = (UnaryOp)x.sub;
-        if (!in_body.count(xv.v) && cur_mask.slot < 0) {
+        const int32_t xt = tile(xv);
+        if (!(xt >= 0 && xt < n_body) && cur_mask.slot < 0) {
           // The JIT calls once and splats too. Never hoist out of an active
           // If arm, since the op may reject when the arm is never taken.
           p.inv_unary.push_back({operand(xv), out(0), u, x.aux});
@@ -3100,20 +3153,17 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
     for (ValueId r : f.results) disqualify(r);
   }
   // Values that share a slot with another live value.
-  std::vector<uint32_t> by_start;
+  std::vector<std::pair<int64_t, int64_t>> by_start;
   for (uint32_t v = 0; v < (uint32_t)nv; ++v)
     if (live_val[v] && m.types[v].size() > 0 && m.val_offset[v] >= 0)
-      by_start.push_back(v);
-  std::sort(by_start.begin(), by_start.end(), [&](uint32_t a, uint32_t b) {
-    return m.val_offset[a] < m.val_offset[b];
-  });
+      by_start.emplace_back(m.val_offset[v], (int64_t)v);
+  std::sort(by_start.begin(), by_start.end());
   std::vector<uint8_t> overlaps(nv, 0);
   int64_t reach = std::numeric_limits<int64_t>::min();
   for (size_t i = 0; i < by_start.size(); ++i) {
-    const uint32_t v = by_start[i];
-    const int64_t off = m.val_offset[v], end = off + m.types[v].size();
-    if (off < reach ||
-        (i + 1 < by_start.size() && m.val_offset[by_start[i + 1]] < end))
+    const uint32_t v = (uint32_t)by_start[i].second;
+    const int64_t off = by_start[i].first, end = off + m.types[v].size();
+    if (off < reach || (i + 1 < by_start.size() && by_start[i + 1].first < end))
       overlaps[v] = 1;
     reach = std::max(reach, end);
   }

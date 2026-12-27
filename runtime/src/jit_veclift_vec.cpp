@@ -617,13 +617,12 @@ struct VecGen {
       return true;
     }
     const ValueId s = e.in(op, 1);
-    const auto alias_it = e.adj_read_src_.find(s.v);
+    const ValueId alias_src = e.adj_read_alias(s);
     if (mode == AdjMode::Slice) {
       if (e.L(s) < (int64_t)op.aux + ld) return false;
-      if (alias_it != e.adj_read_src_.end()) {
-        const ValueId src_v = alias_it->second;
-        add_or_copy(cb, ct(d, ld), aaddr(e.coff(src_v) + op.aux),
-                    e.arun(e.coff(src_v) + op.aux, ld), ld, ow, true);
+      if (alias_src.valid()) {
+        add_or_copy(cb, ct(d, ld), aaddr(e.coff(alias_src) + op.aux),
+                    e.arun(e.coff(alias_src) + op.aux, ld), ld, ow, true);
       } else {
         in_mem(s);
         add_or_copy(cb, ct(d, ld), vaddr(e.voff(s) + op.aux),
@@ -635,10 +634,9 @@ struct VecGen {
     const int64_t ls = e.L(s);
     if (mode == AdjMode::Assign || ld == ls) {
       if (ls < ld) return false;
-      if (alias_it != e.adj_read_src_.end()) {
-        const ValueId src_v = alias_it->second;
-        add_or_copy(cb, ct(d, ld), aaddr(e.coff(src_v)), ct(src_v, ld), ld,
-                    ow || mode == AdjMode::Assign, true);
+      if (alias_src.valid()) {
+        add_or_copy(cb, ct(d, ld), aaddr(e.coff(alias_src)), ct(alias_src, ld),
+                    ld, ow || mode == AdjMode::Assign, true);
       } else {
         in_mem(s);
         add_or_copy(cb, ct(d, ld), vaddr(e.voff(s)), vt(s, ld), ld,
