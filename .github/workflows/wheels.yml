@@ -3189,15 +3189,25 @@ jobs:
 
       - name: opam ${{ env.OPAM_VERSION }}
         if: steps.stancjs-cache.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPAMYES: '1'
         run: |
           url=https://github.com/ocaml/opam/releases/download
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
-            -o /tmp/opam \
-            "$url/$OPAM_VERSION/opam-$OPAM_VERSION-x86_64-linux"
+          auth=()
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+          fi
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL "${auth[@]}" -o /tmp/opam \
+              "$url/$OPAM_VERSION/opam-$OPAM_VERSION-x86_64-linux"; then
+              break
+            fi
+            [ "$attempt" -lt 6 ] || exit 1
+            sleep $(( (1 << attempt) + RANDOM % 5 ))
+          done
           sudo install -m 755 /tmp/opam /usr/local/bin/opam
           opam init --bare --disable-sandboxing --no-setup -y
-        env:
-          OPAMYES: '1'
 
       - name: Build browser compilers
         if: steps.stancjs-cache.outputs.cache-hit != 'true'
