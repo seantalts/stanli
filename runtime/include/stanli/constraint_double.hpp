@@ -752,29 +752,34 @@ inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
   }
   lp += 0.5 * c_acc;
   std::fill_n(l_buf, static_cast<size_t>(K * K), 0.0);
-  Eigen::Map<Eigen::MatrixXd> L(l_buf, K, K);
+  Eigen::Map<Eigen::MatrixXd> Lt(l_buf, K, K);
   pos = 0;
   Eigen::Index pull = K - 1;
-  L(0, 0) = 1.0;
+  Lt(0, 0) = 1.0;
   for (Eigen::Index r = 0; r < pull; ++r) {
     const double t = z[r];
-    L(r + 1, 0) = t;
+    Lt(0, r + 1) = t;
     acc[r] = 1.0 - t * t;
   }
   for (Eigen::Index i = 1; i < K - 1; ++i) {
     pos += static_cast<size_t>(pull);
     --pull;
-    L(i, i) = std::sqrt(acc[i - 1]);
+    Lt(i, i) = std::sqrt(acc[i - 1]);
     for (Eigen::Index r = 0; r < pull; ++r) {
       const double t = z[pos + static_cast<size_t>(r)];
       const Eigen::Index row = i + 1 + r;
-      L(row, i) = t * std::sqrt(acc[i + r]);
+      Lt(i, row) = t * std::sqrt(acc[i + r]);
       acc[i + r] *= 1.0 - t * t;
     }
   }
-  L(K - 1, K - 1) = std::sqrt(acc[K - 2]);
-  Eigen::Map<Eigen::MatrixXd>(out, K, K).noalias() =
-      L.triangularView<Eigen::Lower>() * L.transpose();
+  Lt(K - 1, K - 1) = std::sqrt(acc[K - 2]);
+  Eigen::Map<Eigen::MatrixXd> out_m(out, K, K);
+  for (Eigen::Index m = 0; m < K; ++m) {
+    const Eigen::Index k = m + 1;
+    out_m(m, m) = Lt.col(m).head(k).squaredNorm();
+    for (Eigen::Index n = m + 1; n < K; ++n)
+      out_m(n, m) = out_m(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
+  }
 }
 
 inline void cholesky_factor_cov_constrain_into(const double* x,
