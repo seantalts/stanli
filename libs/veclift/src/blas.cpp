@@ -12,10 +12,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
-#if defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #define VECLIFT_TRSM_NEON 1
 #elif defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
@@ -355,7 +356,7 @@ inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
   float64x2_t r23 = vld1q_f64(c3 + 4), r33 = vld1q_f64(c3 + 6);
   const float64x2_t kLo = vdupq_n_f64(0x1.0p-1020);
   const float64x2_t kHi = vdupq_n_f64(0x1.0p1022);
-  const float64x2_t kInf = vdupq_n_f64(__builtin_huge_val());
+  const float64x2_t kInf = vdupq_n_f64(std::numeric_limits<double>::infinity());
   const float64x2_t kZero = vdupq_n_f64(0.0);
   uint64x2_t bad_acc = vdupq_n_u64(0);
   auto check_pair = [&](float64x2_t xv, float64x2_t rv) {
@@ -488,7 +489,7 @@ inline bool trsm_left_ll_m8_n4_fast(const double* a, int64_t lda, double* b,
       _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
   const __m128d kLo = _mm_set1_pd(0x1.0p-1020);
   const __m128d kHi = _mm_set1_pd(0x1.0p1022);
-  const __m128d kInf = _mm_set1_pd(__builtin_huge_val());
+  const __m128d kInf = _mm_set1_pd(std::numeric_limits<double>::infinity());
   const __m128d kZero = _mm_setzero_pd();
   __m128d bad_acc = _mm_setzero_pd();
   auto check_pair = [&](__m128d xv, __m128d rv) {
