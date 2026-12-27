@@ -1496,6 +1496,22 @@ void test_categorical_glm_tiled_inactive_x() {
     }
     expect_true("tiled_nonfinite_throws_" + std::to_string(bad), threw);
   }
+  // Predictor cancellation must not erase alpha[k] before adding alpha once.
+  {
+    const int rows = 40, cols = 4, cats = 2;
+    std::vector<double> X((size_t)(rows * cols), 1.0);
+    std::vector<double> alpha = {1.0, 0.0};
+    std::vector<double> beta = {1e16, -1e16, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::vector<int> idata(rows, 1);
+    append_glm_layout(idata, rows, cols, 0);
+    const auto got =
+        testutil::run_one_op(OP_CATEGORICAL_LOGIT_GLM_LPMF, {X, alpha, beta},
+                             {false, true, true}, idata, variant);
+    const double want =
+        static_cast<double>(rows) * (1.0 - std::log1p(std::exp(1.0)));
+    expect_true("tiled_predictor_cancellation_preserves_alpha",
+                std::fabs(got.value - want) <= 1e-11);
+  }
 }
 
 static void reference(const double* q, double* lp_out, double* grad_out) {

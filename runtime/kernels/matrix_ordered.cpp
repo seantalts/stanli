@@ -1131,14 +1131,16 @@ struct ClglmRows {
     uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
 #endif
     // Pass 1: class-major contiguous logits with 4-column blocking + row max.
+    // Accumulate the full predictor dot product (X * beta) before adding
+    // alpha[k] once so cancelling predictor terms cannot erase alpha[k].
     for (int64_t k = 0; k < classes; ++k) {
       double* __restrict dkk = dk_all + k * kTile;
       const double* __restrict bk = beta + k * cols;
       const double ak = alpha[k];
       int64_t p = 0;
 #if defined(__aarch64__) || defined(_M_ARM64)
+      const float64x2_t av = vdupq_n_f64(ak);
       if (p + 4 <= cols) {
-        const float64x2_t av = vdupq_n_f64(ak);
         const float64x2_t b0 = vdupq_n_f64(bk[0]);
         const float64x2_t b1 = vdupq_n_f64(bk[1]);
         const float64x2_t b2 = vdupq_n_f64(bk[2]);
@@ -1149,21 +1151,24 @@ struct ClglmRows {
         const double* __restrict x3 = x + 3 * rows + r0;
         int64_t j = 0;
         for (; j + 2 <= m; j += 2) {
-          float64x2_t l = vaddq_f64(av, vmulq_f64(vld1q_f64(x0 + j), b0));
+          float64x2_t l = vmulq_f64(vld1q_f64(x0 + j), b0);
           l = vaddq_f64(l, vmulq_f64(vld1q_f64(x1 + j), b1));
           l = vaddq_f64(l, vmulq_f64(vld1q_f64(x2 + j), b2));
           l = vaddq_f64(l, vmulq_f64(vld1q_f64(x3 + j), b3));
           vst1q_f64(dkk + j, l);
         }
         for (; j < m; ++j)
-          dkk[j] = (((ak + x0[j] * bk[0]) + x1[j] * bk[1]) + x2[j] * bk[2]) +
-                   x3[j] * bk[3];
+          dkk[j] =
+              ((x0[j] * bk[0] + x1[j] * bk[1]) + x2[j] * bk[2]) + x3[j] * bk[3];
         p = 4;
       } else {
-        const float64x2_t av = vdupq_n_f64(ak);
+        const float64x2_t b0 = vdupq_n_f64(bk[0]);
+        const double* __restrict x0 = x + r0;
         int64_t j = 0;
-        for (; j + 2 <= m; j += 2) vst1q_f64(dkk + j, av);
-        for (; j < m; ++j) dkk[j] = ak;
+        for (; j + 2 <= m; j += 2)
+          vst1q_f64(dkk + j, vmulq_f64(vld1q_f64(x0 + j), b0));
+        for (; j < m; ++j) dkk[j] = x0[j] * bk[0];
+        p = 1;
       }
       for (; p + 4 <= cols; p += 4) {
         const float64x2_t b0 = vdupq_n_f64(bk[p + 0]);
@@ -1200,24 +1205,30 @@ struct ClglmRows {
       int64_t j = 0;
       if (k == 0) {
         for (; j + 2 <= m; j += 2) {
-          const float64x2_t l = vld1q_f64(dkk + j);
+          const float64x2_t l = vaddq_f64(vld1q_f64(dkk + j), av);
           all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
+          vst1q_f64(dkk + j, l);
           vst1q_f64(mx + j, l);
         }
         for (; j < m; ++j) {
-          if (__builtin_expect(!std::isfinite(dkk[j]), 0)) return false;
-          mx[j] = dkk[j];
+          const double l = dkk[j] + ak;
+          if (__builtin_expect(!std::isfinite(l), 0)) return false;
+          dkk[j] = l;
+          mx[j] = l;
         }
       } else {
         for (; j + 2 <= m; j += 2) {
-          const float64x2_t l = vld1q_f64(dkk + j);
+          const float64x2_t l = vaddq_f64(vld1q_f64(dkk + j), av);
           all_ok = vandq_u64(all_ok, vceqq_f64(vsubq_f64(l, l), zero_v));
+          vst1q_f64(dkk + j, l);
           const float64x2_t mv = vld1q_f64(mx + j);
           vst1q_f64(mx + j, vbslq_f64(vcgtq_f64(l, mv), l, mv));
         }
         for (; j < m; ++j) {
-          if (__builtin_expect(!std::isfinite(dkk[j]), 0)) return false;
-          if (dkk[j] > mx[j]) mx[j] = dkk[j];
+          const double l = dkk[j] + ak;
+          if (__builtin_expect(!std::isfinite(l), 0)) return false;
+          dkk[j] = l;
+          if (l > mx[j]) mx[j] = l;
         }
       }
 #else
@@ -1228,10 +1239,13 @@ struct ClglmRows {
         const double* __restrict x3 = x + 3 * rows + r0;
         const double b0 = bk[0], b1 = bk[1], b2 = bk[2], b3 = bk[3];
         for (int64_t j = 0; j < m; ++j)
-          dkk[j] = (((ak + x0[j] * b0) + x1[j] * b1) + x2[j] * b2) + x3[j] * b3;
+          dkk[j] = ((x0[j] * b0 + x1[j] * b1) + x2[j] * b2) + x3[j] * b3;
         p = 4;
       } else {
-        for (int64_t j = 0; j < m; ++j) dkk[j] = ak;
+        const double* __restrict x0 = x + r0;
+        const double b0 = bk[0];
+        for (int64_t j = 0; j < m; ++j) dkk[j] = x0[j] * b0;
+        p = 1;
       }
       for (; p + 4 <= cols; p += 4) {
         const double* __restrict x0 = x + (p + 0) * rows + r0;
@@ -1252,13 +1266,17 @@ struct ClglmRows {
       int bad = 0;
       if (k == 0) {
         for (int64_t j = 0; j < m; ++j) {
-          bad |= !std::isfinite(dkk[j]);
-          mx[j] = dkk[j];
+          const double l = dkk[j] + ak;
+          bad |= !std::isfinite(l);
+          dkk[j] = l;
+          mx[j] = l;
         }
       } else {
         for (int64_t j = 0; j < m; ++j) {
-          bad |= !std::isfinite(dkk[j]);
-          if (dkk[j] > mx[j]) mx[j] = dkk[j];
+          const double l = dkk[j] + ak;
+          bad |= !std::isfinite(l);
+          dkk[j] = l;
+          if (l > mx[j]) mx[j] = l;
         }
       }
       if (__builtin_expect(bad != 0, 0)) return false;
