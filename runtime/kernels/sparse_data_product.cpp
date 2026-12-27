@@ -205,8 +205,9 @@ void transpose_times_block(const SparseDataMatrix& s, const double* d,
 }
 
 // The W-column blocks of an n-column product, widest first. Keeps W=10 for
-// single-pass 10-column matrices, W=4 for SIMD-width tiles, and W=1 for
-// matvec/tails (eliminating redundant W=8 and W=2 template instantiations).
+// single-pass 10-column matrices, W=4 for SIMD-width tiles, W=2 to preserve
+// the 2-lane pullback reduction order for 2-column blocks, and W=1 for
+// matvec/tails (eliminating only the redundant W=8 template instantiation).
 template <template <int, bool> class Block>
 void by_blocks(const SparseDataMatrix& s, int64_t n, const double* in,
                int64_t in_ld, double* out, int64_t out_ld, double* work,
@@ -225,6 +226,7 @@ void by_blocks(const SparseDataMatrix& s, int64_t n, const double* in,
   };
   run(std::integral_constant<int, 10>{});
   run(std::integral_constant<int, 4>{});
+  run(std::integral_constant<int, 2>{});
   run(std::integral_constant<int, 1>{});
 }
 
