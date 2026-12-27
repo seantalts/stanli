@@ -1,19 +1,103 @@
 """Persistent client for `stanli_check --batch` JSONL worker processes.
 
 Requests and responses are one compact UTF-8 JSON object per line over pipes.
-On timeout, EOF, protocol desync, or worker exit, the worker is terminated and
-reaped so the next request starts cleanly on a fresh process, and the caller
-attributes the failure to the exact model that was in flight.
+On timeout, EOF, protocol desync, or worker exit, the worker and any child
+processes it spawned are terminated and reaped so the next request starts
+cleanly on a fresh process, and the caller attributes the failure to the exact
+model that was in flight.
 """
 from __future__ import annotations
 
 import collections
 import json
+import os
 import queue
+import signal
 import subprocess
 import threading
 
 import check_status
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _JOB_OBJECT_EXTENDED_LIMIT_INFO = 9
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+
+class _WinJob:
+    """Windows Job Object configured with KILL_ON_JOB_CLOSE."""
+
+    def __init__(self, pid):
+        self._handle = None
+        if os.name != "nt":
+            return
+        k32 = ctypes.windll.kernel32
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = (
+            _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)
+        ok = k32.SetInformationJobObject(
+            job, _JOB_OBJECT_EXTENDED_LIMIT_INFO,
+            ctypes.byref(info), ctypes.sizeof(info))
+        if not ok:
+            k32.CloseHandle(job)
+            return
+        proc_h = k32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE,
+                                 False, int(pid))
+        if not proc_h:
+            k32.CloseHandle(job)
+            return
+        try:
+            if not k32.AssignProcessToJobObject(job, proc_h):
+                k32.CloseHandle(job)
+                return
+        finally:
+            k32.CloseHandle(proc_h)
+        self._handle = job
+
+    def close(self):
+        if self._handle is not None:
+            ctypes.windll.kernel32.CloseHandle(self._handle)
+            self._handle = None
 
 
 def status_from_text(raw):
@@ -78,6 +162,7 @@ class BatchWorker:
         self.env = env
         self.cwd = str(cwd) if cwd is not None else None
         self._proc = None
+        self._job = None
         self._queue = None
         self._stderr_tail = None
         self._reader = None
@@ -90,15 +175,20 @@ class BatchWorker:
         self.close()
         self._queue = queue.Queue()
         self._stderr_tail = collections.deque(maxlen=4)
-        self._proc = subprocess.Popen(
-            self.argv,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            bufsize=-1,
-            env=self.env,
-            cwd=self.cwd,
-        )
+        popen_kwargs = {
+            "stdin": subprocess.PIPE,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "bufsize": -1,
+            "env": self.env,
+            "cwd": self.cwd,
+        }
+        if os.name == "posix":
+            # Own session/process group so timeouts and aborts can SIGKILL the
+            # worker together with all forked model/eval descendants.
+            popen_kwargs["start_new_session"] = True
+        self._proc = subprocess.Popen(self.argv, **popen_kwargs)
+        self._job = _WinJob(self._proc.pid) if os.name == "nt" else None
         self._reader = threading.Thread(
             target=_reader_loop, args=(self._proc.stdout, self._queue),
             daemon=True,
@@ -116,27 +206,53 @@ class BatchWorker:
         raw = b"".join(self._stderr_tail)
         return raw.decode("utf-8", errors="replace").strip()
 
-    def close(self):
+    def _kill_tree(self, proc):
+        if os.name == "posix":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        job = self._job
+        self._job = None
+        if job is not None:
+            job.close()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    def close(self, force=False):
         proc = self._proc
         self._proc = None
         if proc is None:
+            if self._job is not None:
+                self._job.close()
+                self._job = None
             return
         try:
             if proc.stdin is not None:
                 proc.stdin.close()
         except OSError:
             pass
+        if force:
+            self._kill_tree(proc)
         try:
-            proc.wait(timeout=0.5)
+            proc.wait(timeout=5.0 if force else 0.5)
         except subprocess.TimeoutExpired:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+            self._kill_tree(proc)
             try:
                 proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
                 pass
+        if os.name == "posix":
+            # Ensure no forked child outlived a leader that exited early.
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        if self._job is not None:
+            self._job.close()
+            self._job = None
         for stream in (proc.stdout, proc.stderr):
             if stream is not None:
                 try:
@@ -160,9 +276,10 @@ class BatchWorker:
         """Send one JSON object and return (response_dict, error_kind, detail).
 
         On success: (resp, None, "").
-        On timeout: (None, "timeout", "..."). Worker is closed for restart.
-        On crash / EOF / protocol error: (None, "crash", "..."). Worker is
-        closed for restart.
+        On timeout: (None, "timeout", "..."). Worker tree is killed and reaped
+        for restart.
+        On crash / EOF / protocol error: (None, "crash", "..."). Worker tree is
+        killed and reaped for restart.
         """
         self._next_id += 1
         req_id = f"{self._next_id}:{payload.get('id', '')}"
@@ -178,7 +295,7 @@ class BatchWorker:
             self._proc.stdin.flush()
         except OSError as exc:
             err = self._stderr_summary()
-            self.close()
+            self.close(force=True)
             detail = f"batch worker write failed: {exc}"
             if err:
                 detail = f"{detail}; stderr: {err[-240:]}"
@@ -186,7 +303,7 @@ class BatchWorker:
         try:
             line, read_err = self._queue.get(timeout=timeout)
         except queue.Empty:
-            self.close()
+            self.close(force=True)
             return None, "timeout", "batch worker timed out"
         if line is None:
             rc = None
@@ -195,7 +312,7 @@ class BatchWorker:
             except subprocess.TimeoutExpired:
                 rc = None
             err = self._stderr_summary()
-            self.close()
+            self.close(force=True)
             detail = f"batch worker exited unexpectedly ({read_err}, rc={rc})"
             if err:
                 detail = f"{detail}; stderr: {err[-240:]}"
@@ -204,13 +321,13 @@ class BatchWorker:
             resp = json.loads(line.decode("utf-8", errors="replace"))
         except ValueError as exc:
             err = self._stderr_summary()
-            self.close()
+            self.close(force=True)
             detail = f"batch worker emitted invalid JSON: {exc}"
             if err:
                 detail = f"{detail}; stderr: {err[-240:]}"
             return None, "crash", detail
         if not isinstance(resp, dict) or resp.get("id") != req_id:
-            self.close()
+            self.close(force=True)
             return None, "crash", "batch worker response id mismatch"
         if "error" in resp:
             return None, "crash", str(resp["error"])

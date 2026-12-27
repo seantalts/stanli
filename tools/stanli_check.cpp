@@ -97,10 +97,14 @@
 #include <windows.h>
 #else
 #include <cerrno>
+#include <csignal>
 #include <fcntl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #endif
 
 using stanli::check_protocol::build_once;
@@ -562,12 +566,41 @@ static void redirect_stdio_fds(int out_fd, int err_fd) {
   ::dup2(err_fd, STDERR_FILENO);
 }
 
+static volatile sig_atomic_t g_active_child = -1;
+
+static void forward_term_signal(int sig) {
+  const pid_t child = static_cast<pid_t>(g_active_child);
+  if (child > 0) ::kill(child, SIGKILL);
+  ::_exit(128 + sig);
+}
+
+static void install_child_forwarders() {
+  struct sigaction sa{};
+  sa.sa_handler = forward_term_signal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  ::sigaction(SIGTERM, &sa, nullptr);
+  ::sigaction(SIGINT, &sa, nullptr);
+}
+
+static void die_with_parent(pid_t parent_pid) {
+#ifdef __linux__
+  if (::prctl(PR_SET_PDEATHSIG, SIGKILL) == 0 && ::getppid() != parent_pid)
+    ::_exit(128 + SIGKILL);
+#else
+  (void)parent_pid;
+#endif
+}
+
 static int wait_child_status(pid_t pid) {
+  g_active_child = static_cast<sig_atomic_t>(pid);
   int st = 0;
   while (::waitpid(pid, &st, 0) < 0) {
     if (errno == EINTR) continue;
+    g_active_child = -1;
     return 1;
   }
+  g_active_child = -1;
   if (WIFEXITED(st)) return WEXITSTATUS(st);
   if (WIFSIGNALED(st)) return -WTERMSIG(st);
   return 1;
@@ -601,12 +634,14 @@ static int run_eval_child_posix(stanli::CompiledModel& cm,
   err.reset();
   st.reset();
   std::fflush(nullptr);
+  const pid_t parent_pid = ::getpid();
   const pid_t pid = ::fork();
   if (pid < 0) {
     err.write_all("stanli_check: fork() failed\n");
     return 1;
   }
   if (pid == 0) {
+    die_with_parent(parent_pid);
     if (close_extra_fd >= 0) ::close(close_extra_fd);
     set_jit_env_posix(is_jit);
     redirect_stdio_fds(out.fd(), err.fd());
@@ -655,6 +690,7 @@ static RunOutput run_single_forked_posix(
   fds.jit_err.reset();
   fds.jit_st.reset();
   std::fflush(nullptr);
+  const pid_t parent_pid = ::getpid();
   const pid_t pid = ::fork();
   if (pid < 0) {
     RunOutput r;
@@ -663,6 +699,7 @@ static RunOutput run_single_forked_posix(
     return r;
   }
   if (pid == 0) {
+    die_with_parent(parent_pid);
     if (proto_out_fd >= 0) ::close(proto_out_fd);
     apply_env_posix(env_sets, env_unsets);
     redirect_stdio_fds(fds.jit_out.fd(), fds.jit_err.fd());
@@ -714,39 +751,8 @@ static JitBitsOutput run_jit_bits_posix(
     bool wa_values, const stanli::CompileOptions& compile_options,
     const std::vector<std::pair<std::string, std::string>>& env_sets,
     const std::vector<std::string>& env_unsets, BatchFdsPosix& fds,
-    bool fork_model_child, int proto_out_fd) {
+    int proto_out_fd) {
   JitBitsOutput out;
-  if (!fork_model_child) {
-    stanli::CompiledModel cm;
-    const char* stage = "data";
-    try {
-      stanli::DataMap data = stanli::DataMap::from_json_file(data_path);
-      stage = "model";
-      cm = stanli::compile_model(mir, data, 1, compile_options);
-    } catch (const std::exception& e) {
-      RunOutput fail;
-      fail.returncode = 1;
-      fail.err = stanc_err + e.what() + "\n";
-      fail.status_jsonl = failure(stage, e).dump() + "\n";
-      out.jit = fail;
-      out.interp = fail;
-      return out;
-    }
-    out.jit.returncode = run_eval_child_posix(
-        cm, points, variant, wa_values, /*is_jit=*/true, fds.jit_out,
-        fds.jit_err, fds.jit_st, proto_out_fd);
-    out.jit.out = fds.jit_out.read_all();
-    out.jit.err = stanc_err + fds.jit_err.read_all();
-    out.jit.status_jsonl = fds.jit_st.read_all();
-
-    out.interp.returncode = run_eval_child_posix(
-        cm, points, variant, wa_values, /*is_jit=*/false, fds.interp_out,
-        fds.interp_err, fds.interp_st, proto_out_fd);
-    out.interp.out = fds.interp_out.read_all();
-    out.interp.err = stanc_err + fds.interp_err.read_all();
-    out.interp.status_jsonl = fds.interp_st.read_all();
-    return out;
-  }
 
   fds.compile_out.reset();
   fds.compile_err.reset();
@@ -766,6 +772,7 @@ static JitBitsOutput run_jit_bits_posix(
     return out;
   }
   std::fflush(nullptr);
+  const pid_t parent_pid = ::getpid();
   const pid_t pid = ::fork();
   if (pid < 0) {
     ::close(rc_pipe[0]);
@@ -778,6 +785,8 @@ static JitBitsOutput run_jit_bits_posix(
     return out;
   }
   if (pid == 0) {
+    die_with_parent(parent_pid);
+    install_child_forwarders();
     ::close(rc_pipe[0]);
     if (proto_out_fd >= 0) ::close(proto_out_fd);
     apply_env_posix(env_sets, env_unsets);
@@ -1055,6 +1064,7 @@ static int run_batch_mode(const std::string& default_compiler,
     std::fprintf(stderr, "stanli_check: fdopen(stdout) failed\n");
     return 2;
   }
+  install_child_forwarders();
   BatchFdsPosix fds;
 #else
   std::FILE* proto_out = stdout;
@@ -1128,8 +1138,7 @@ static int run_batch_mode(const std::string& default_compiler,
       if (jit_bits) {
         const JitBitsOutput res = run_jit_bits_posix(
             mir, data_path, stanc_err, points, variant, wa_values,
-            compile_options, env_sets, env_unsets, fds,
-            /*fork_model_child=*/true, proto_fd);
+            compile_options, env_sets, env_unsets, fds, proto_fd);
         emit({{"id", id_val},
               {"jit_bits", true},
               {"jit", res.jit.to_json()},
@@ -1163,13 +1172,29 @@ static int run_batch_mode(const std::string& default_compiler,
         }
       } mir_cleanup{mir_file, remove_mir};
       if (jit_bits) {
+        auto is_jit_key = [](const std::string& k) {
+          return _stricmp(k.c_str(), "STANLI_DISABLE_JIT") == 0 ||
+                 _stricmp(k.c_str(), "STANLI_JIT_FORCE") == 0 ||
+                 _stricmp(k.c_str(), "STANLI_JIT_STATS") == 0;
+        };
+        auto strip_jit_keys = [&](auto* sets_p, auto* unsets_p) {
+          sets_p->erase(
+              std::remove_if(sets_p->begin(), sets_p->end(),
+                             [&](const auto& kv) { return is_jit_key(kv.first); }),
+              sets_p->end());
+          unsets_p->erase(
+              std::remove_if(unsets_p->begin(), unsets_p->end(), is_jit_key),
+              unsets_p->end());
+        };
         auto jit_sets = env_sets;
         auto jit_unsets = env_unsets;
+        strip_jit_keys(&jit_sets, &jit_unsets);
         jit_sets.emplace_back("STANLI_JIT_FORCE", "1");
         jit_sets.emplace_back("STANLI_JIT_STATS", "1");
         jit_unsets.emplace_back("STANLI_DISABLE_JIT");
         auto interp_sets = env_sets;
         auto interp_unsets = env_unsets;
+        strip_jit_keys(&interp_sets, &interp_unsets);
         interp_sets.emplace_back("STANLI_DISABLE_JIT", "1");
         interp_unsets.emplace_back("STANLI_JIT_FORCE");
         interp_unsets.emplace_back("STANLI_JIT_STATS");
@@ -1390,7 +1415,7 @@ int main(int argc, char** argv) {
     BatchFdsPosix fds;
     const JitBitsOutput res = run_jit_bits_posix(
         mir, argv[2], stanc_err, points, variant, wa_values, compile_options,
-        {}, {}, fds, /*fork_model_child=*/false, -1);
+        {}, {}, fds, -1);
     std::puts(res.to_json().dump().c_str());
     return 0;
 #else
