@@ -303,23 +303,22 @@ inline void lmultiply_rule(double t, double va, double vb, double& adj_a,
 // rev/fun/log_mix.hpp: partials through the helper, with the arms swapped
 // when lambda1 <= lambda2 so the exponential cannot overflow. Transcribed
 // rather than reused because log_mix's partials live in the rev overload,
-// which rvar cannot select.
-inline void log_mix_rule(double t, double va, double vb, double vc,
-                         double& adj_a, double& adj_b, double& adj_c) {
+// which rvar cannot select. `e` is precomputed exp(-|vb - vc|) and `gt` is
+// (vb > vc).
+inline void log_mix_rule_with_exp(double t, double va, bool gt, double e,
+                                  double& adj_a, double& adj_b, double& adj_c) {
   double theta_d = va;
-  const double lam1 = vb, lam2 = vc;
   double one_m_exp, one_m_t_prod, one_d;
-  auto helper = [&](double th, double la, double lb) {
-    const double e = std::exp(lb - la);
+  auto helper = [&](double th) {
     one_m_exp = 1.0 - e;
     const double one_m_t = 1.0 - th;
     one_m_t_prod = one_m_t * e;
     one_d = 1.0 / (th + one_m_t_prod);
   };
-  if (lam1 > lam2) {
-    helper(theta_d, lam1, lam2);
+  if (gt) {
+    helper(theta_d);
   } else {
-    helper(1.0 - theta_d, lam2, lam1);
+    helper(1.0 - theta_d);
     one_m_exp = -one_m_exp;
     const double swapped = one_m_t_prod;
     one_m_t_prod = 1.0 - theta_d;
@@ -330,6 +329,13 @@ inline void log_mix_rule(double t, double va, double vb, double vc,
   adj_c += t * (one_m_t_prod * one_d);
   adj_b += t * (theta_d * one_d);
   adj_a += t * (one_m_exp * one_d);
+}
+
+inline void log_mix_rule(double t, double va, double vb, double vc,
+                         double& adj_a, double& adj_b, double& adj_c) {
+  const bool gt = vb > vc;
+  const double e = std::exp(gt ? (vc - vb) : (vb - vc));
+  log_mix_rule_with_exp(t, va, gt, e, adj_a, adj_b, adj_c);
 }
 
 template <int Opcode>

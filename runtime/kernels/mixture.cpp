@@ -8,6 +8,7 @@
 // take the in-place path.
 //
 // The partial forms are stan-math's own reverse-mode chains, written out.
+#include <stanli/adjoint_rules.hpp>
 #include <stanli/block_math.hpp>
 #include <stanli/jit_fused_kernels.hpp>
 #include <stanli/optable.hpp>
@@ -49,9 +50,13 @@ constexpr int kMixBlockChunk = 64;
 double lse_fwd_partials(const double* data, int64_t len, double* partials) {
   if (len <= 0) return ir::log_sum_exp_value(data, len);
   double m = data[0];
+  int64_t m_idx = 0;
   for (int64_t i = 1; i < len; ++i) {
     const double v = data[i];
-    if (v > m) m = v;
+    if (v > m) {
+      m = v;
+      m_idx = i;
+    }
   }
   if (!std::isfinite(m)) [[unlikely]]
     return lse_fwd_fallback(data, len, partials);
@@ -63,16 +68,22 @@ double lse_fwd_partials(const double* data, int64_t len, double* partials) {
         static_cast<int>(std::min<int64_t>(kMixBlockChunk, len - off));
     for (int j = 0; j < n; ++j) x_buf[j] = data[off + j] - m;
     block_math::block_exp(x_buf, partials + off, n);
+    // Exclude the maximum element from the running sum so exp(0.0) == 1.0
+    // cannot swallow small non-max terms before log1p(sum_nonmax).
     int j = 0;
     for (; j + 1 < n; j += 2) {
-      s0 += partials[off + j];
-      s1 += partials[off + j + 1];
+      const int64_t i0 = off + j;
+      const int64_t i1 = i0 + 1;
+      if (i0 != m_idx) s0 += partials[i0];
+      if (i1 != m_idx) s1 += partials[i1];
     }
-    if (j < n) s0 += partials[off + j];
+    if (j < n && (off + j) != m_idx) s0 += partials[off + j];
   }
-  const double s = s0 + s1;
-  const double value = m + std::log(s);
-  if (!(s > 0.0) || !std::isfinite(s) || !std::isfinite(value)) [[unlikely]]
+  const double sum_nonmax = s0 + s1;
+  const double s = 1.0 + sum_nonmax;
+  const double value = m + std::log1p(sum_nonmax);
+  if (!(sum_nonmax >= 0.0) || !std::isfinite(sum_nonmax) ||
+      !std::isfinite(value)) [[unlikely]]
     return lse_fwd_fallback(data, len, partials);
   const double inv_s = 1.0 / s;
   for (int64_t i = 0; i < len; ++i) partials[i] *= inv_s;
@@ -466,20 +477,12 @@ void special_binary_bwd(KernelCtx& ctx) {
       const int64_t ii = off + j;
       const double th = a_in_scalar ? a_ptr[0] : a_ptr[ii];
       if (!special || ok_buf[j]) {
-        const double t = out_adj[ii];
-        const double one_m_t = 1.0 - th;
-        const double e = e_buf[j];
-        const bool gt = gt_buf[j] != 0;
-        const double th_num = gt ? th : one_m_t;
-        const double th_oth = gt ? one_m_t : th;
-        const double one_m_e = gt ? (1.0 - e) : (e - 1.0);
-        const double prod = th_oth * e;
-        const double one_d = 1.0 / (th_num + prod);
-        if (c_adj)
-          c_adj[c_adj_scalar ? 0 : ii] += t * ((gt ? prod : one_m_t) * one_d);
-        if (b_adj)
-          b_adj[b_adj_scalar ? 0 : ii] += t * ((gt ? th : prod) * one_d);
-        if (a_adj) a_adj[a_adj_scalar ? 0 : ii] += t * (one_m_e * one_d);
+        double sink_a = 0.0, sink_b = 0.0, sink_c = 0.0;
+        double& adj_a = a_adj ? a_adj[a_adj_scalar ? 0 : ii] : sink_a;
+        double& adj_b = b_adj ? b_adj[b_adj_scalar ? 0 : ii] : sink_b;
+        double& adj_c = c_adj ? c_adj[c_adj_scalar ? 0 : ii] : sink_c;
+        log_mix_rule_with_exp(out_adj[ii], th, gt_buf[j] != 0, e_buf[j], adj_a,
+                              adj_b, adj_c);
       } else {
         const double b = b_in_scalar ? b_ptr[0] : b_ptr[ii];
         const double c = c_in_scalar ? c_ptr[0] : c_ptr[ii];

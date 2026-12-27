@@ -775,6 +775,33 @@ static void check_log_mix_and_lse_edges() {
   check_lse("lse70 +inf", big_pinf);
   std::vector<double> all_ninf(n, -inf);
   check_lse("lse70 -inf", all_ninf);
+
+  // Strongly unequal exponentials: max term must not swallow small non-max
+  // contributions sharing an accumulator lane.
+  for (int64_t m : {int64_t{70}, int64_t{1000}, int64_t{100000}}) {
+    std::vector<double> v((size_t)m);
+    v[0] = 0.0;
+    int64_t n_m37 = 0;
+    for (int64_t i = 1; i < m; ++i) {
+      if ((i & 1) == 0) {
+        v[(size_t)i] = -37.0;
+        ++n_m37;
+      } else {
+        v[(size_t)i] = -1000.0;
+      }
+    }
+    const double truth = std::log1p((double)n_m37 * std::exp(-37.0));
+    std::vector<double> scr((size_t)m);
+    double y = 0.0;
+    KernelCtx c1;
+    c1.n_in = 1;
+    c1.in[0] = {v.data(), m};
+    c1.out = {&y, 1};
+    c1.scratch = scr.data();
+    lse.forward(c1);
+    const double rel = std::fabs(y - truth) / truth;
+    expect_true("lse unequal exp n=" + std::to_string(m), rel <= 1e-12);
+  }
 }
 
 int main() {
