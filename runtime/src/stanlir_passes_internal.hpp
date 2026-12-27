@@ -145,6 +145,12 @@ void walk_region_impl(const Module& m, RegionId r,
 void walk_regions_impl(const Module& m, RegionId r, void (*fn)(void*, RegionId),
                        void* ctx);
 
+// Unbounded-support additive log-densities shared by loop-guard and row-panel
+// passes.
+bool is_unbounded_panel_density(uint16_t opcode);
+// Whether density `opcode` accepts every finite value of argument `k`.
+bool density_accepts_any_finite(uint16_t opcode, int k);
+
 template <typename F>
 inline void walk_region(const Module& m, RegionId r, F&& f) {
   using Fn = std::remove_reference_t<F>;

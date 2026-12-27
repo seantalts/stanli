@@ -84,35 +84,56 @@ struct CallbackView {
   const std::string* name = nullptr;
 };
 
-CallbackView describe_solver_callback(uint16_t opcode, const void* udata) {
-  if (udata == nullptr) return {};
+CallbackView describe_solver_callback(uint16_t opcode, const void* udata,
+                                      bool* is_solver = nullptr) {
+  bool matched = true;
+  CallbackView out;
   switch (opcode) {
-    case OP_ODE: {
-      const auto* s = static_cast<const OdeSpec*>(udata);
-      return {s, &s->rhs_name};
-    }
-    case OP_ODE_ADJOINT: {
-      const auto* s = static_cast<const OdeAdjointSpec*>(udata);
-      return {s, &s->rhs_name};
-    }
-    case OP_DAE: {
-      const auto* s = static_cast<const DaeSpec*>(udata);
-      return {s, &s->residual_name};
-    }
-    case OP_ALGEBRA_SOLVER: {
-      const auto* s = static_cast<const AlgebraSpec*>(udata);
-      return {s, &s->system_name};
-    }
-    case OP_QUADRATURE: {
-      const auto* s = static_cast<const QuadratureSpec*>(udata);
-      return {s, &s->callback_name};
-    }
+    case OP_ODE:
+      if (udata != nullptr) {
+        const auto* s = static_cast<const OdeSpec*>(udata);
+        out = {s, &s->rhs_name};
+      }
+      break;
+    case OP_ODE_ADJOINT:
+      if (udata != nullptr) {
+        const auto* s = static_cast<const OdeAdjointSpec*>(udata);
+        out = {s, &s->rhs_name};
+      }
+      break;
+    case OP_DAE:
+      if (udata != nullptr) {
+        const auto* s = static_cast<const DaeSpec*>(udata);
+        out = {s, &s->residual_name};
+      }
+      break;
+    case OP_ALGEBRA_SOLVER:
+      if (udata != nullptr) {
+        const auto* s = static_cast<const AlgebraSpec*>(udata);
+        out = {s, &s->system_name};
+      }
+      break;
+    case OP_QUADRATURE:
+      if (udata != nullptr) {
+        const auto* s = static_cast<const QuadratureSpec*>(udata);
+        out = {s, &s->callback_name};
+      }
+      break;
     default:
-      return {};
+      matched = false;
+      break;
   }
+  if (is_solver != nullptr) *is_solver = matched;
+  return out;
 }
 
 }  // namespace
+
+bool is_solver_opcode(uint16_t opcode) {
+  bool matched = false;
+  (void)describe_solver_callback(opcode, nullptr, &matched);
+  return matched;
+}
 
 const RetainedCallback* solver_callback(uint16_t opcode, const void* udata) {
   return describe_solver_callback(opcode, udata).cb;

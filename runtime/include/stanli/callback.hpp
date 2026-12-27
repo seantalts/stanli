@@ -102,6 +102,10 @@ bool compile_callback_program(
 std::shared_ptr<const ir::StanLirProgram> direct_callback_program(
     const RetainedCallback& spec, std::string* why);
 
+// Whether `opcode` is a solver kernel carrying a RetainedCallback payload
+// (OP_ODE, OP_ODE_ADJOINT, OP_DAE, OP_ALGEBRA_SOLVER, OP_QUADRATURE).
+bool is_solver_opcode(uint16_t opcode);
+
 // The callback that a solver kernel's payload carries (OP_ODE,
 // OP_ODE_ADJOINT, OP_DAE, OP_ALGEBRA_SOLVER, OP_QUADRATURE), or null for
 // other kernels.

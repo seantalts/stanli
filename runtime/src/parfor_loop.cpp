@@ -1,5 +1,6 @@
 #include <stanli/parfor_loop.hpp>
 
+#include <stanli/callback.hpp>
 #include <stanli/debug_switch.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/int_arith.hpp>
@@ -134,20 +135,9 @@ bool fits_int32(int64_t v) {
 }
 
 bool is_disallowed_kernel(uint16_t opcode) {
-  switch (opcode) {
-    case OP_REDUCE_SUM:
-    case OP_PAR_FOR:
-    case OP_PAR_FOR_BAIL:
-    case OP_RNG:
-    case OP_ODE:
-    case OP_ODE_ADJOINT:
-    case OP_DAE:
-    case OP_ALGEBRA_SOLVER:
-    case OP_QUADRATURE:
-      return true;
-    default:
-      return false;
-  }
+  return opcode == OP_REDUCE_SUM || opcode == OP_PAR_FOR ||
+         opcode == OP_PAR_FOR_BAIL || opcode == OP_RNG ||
+         is_solver_opcode(opcode);
 }
 
 bool is_heavy_unary(UnaryOp u) {

@@ -93,6 +93,94 @@ void walk_regions_impl(const Module& m, RegionId r, void (*fn)(void*, RegionId),
   }
 }
 
+namespace {
+
+struct UnboundedDensityTrait {
+  uint16_t opcode;
+  uint8_t any_finite_mask;
+};
+
+constexpr UnboundedDensityTrait kUnboundedDensities[] = {
+    {OP_NORMAL_LPDF, 0x3u},
+    {OP_STD_NORMAL_LPDF, 0x0u},
+    {OP_STUDENT_T_LPDF, 0x5u},
+    {OP_CAUCHY_LPDF, 0x3u},
+    {OP_DOUBLE_EXP_LPDF, 0x0u},
+    {OP_LOGISTIC_LPDF, 0x0u},
+    {OP_BERNOULLI_LOGIT_LPMF, 0x1u},
+    {OP_POISSON_LOG_LPMF, 0x1u},
+    {OP_NEG_BINOMIAL_2_LOG_LPMF, 0x0u},
+};
+
+const UnboundedDensityTrait* find_unbounded_density(uint16_t opcode) {
+  for (const auto& t : kUnboundedDensities)
+    if (t.opcode == opcode) return &t;
+  return nullptr;
+}
+
+}  // namespace
+
+namespace {
+
+enum class BoundRule : uint8_t {
+  None,
+  Forward,
+  UnitInterval,
+  NonNeg,
+  CorrInterval,
+  LowerArg1,
+  UpperArg1,
+  LuArgs12,
+};
+
+enum class PropRule : uint8_t {
+  None,
+  Forward,
+  Arg0NotNan,
+  Arg0NotNanIfPropNotNan,
+  Constrain1Arg,
+  Constrain2Args,
+};
+
+struct KernelFactRule {
+  uint16_t opcode;
+  BoundRule bound;
+  PropRule prop;
+};
+
+constexpr KernelFactRule kKernelFactRules[] = {
+    {OP_GATHER, BoundRule::Forward, PropRule::Forward},
+    {OP_PHI, BoundRule::UnitInterval, PropRule::Arg0NotNan},
+    {OP_PHI_APPROX, BoundRule::UnitInterval, PropRule::Arg0NotNan},
+    {OP_CONSTRAIN_SIMPLEX, BoundRule::UnitInterval, PropRule::None},
+    {OP_CONSTRAIN_STOCHASTIC_COLUMN, BoundRule::UnitInterval, PropRule::None},
+    {OP_CONSTRAIN_STOCHASTIC_ROW, BoundRule::UnitInterval, PropRule::None},
+    {OP_CONSTRAIN_POS_ORDERED, BoundRule::NonNeg,
+     PropRule::Arg0NotNanIfPropNotNan},
+    {OP_CONSTRAIN_CHOL_CORR, BoundRule::CorrInterval, PropRule::None},
+    {OP_CONSTRAIN_LOWER, BoundRule::LowerArg1, PropRule::Constrain1Arg},
+    {OP_CONSTRAIN_UPPER, BoundRule::UpperArg1, PropRule::Constrain1Arg},
+    {OP_CONSTRAIN_LU, BoundRule::LuArgs12, PropRule::Constrain2Args},
+};
+
+const KernelFactRule* find_kernel_fact_rule(uint16_t opcode) {
+  for (const auto& rule : kKernelFactRules)
+    if (rule.opcode == opcode) return &rule;
+  return nullptr;
+}
+
+}  // namespace
+
+bool is_unbounded_panel_density(uint16_t opcode) {
+  return find_unbounded_density(opcode) != nullptr;
+}
+
+bool density_accepts_any_finite(uint16_t opcode, int k) {
+  if (k < 0 || k >= 8) return false;
+  const UnboundedDensityTrait* t = find_unbounded_density(opcode);
+  return t != nullptr && ((t->any_finite_mask >> k) & 1u) != 0;
+}
+
 void apply_remap(Module& m, uint32_t fn_idx, const Remap& rm) {
   if (rm.empty()) return;
   walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
@@ -1048,22 +1136,20 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
   if (op.kind == OpKind::CallKernel &&
       (KernelCall)op.sub == KernelCall::Forward && op.aux < m.sites.size() &&
       op.n_out >= 1 && m.out(op, 0) == v) {
-    switch (m.sites[op.aux].opcode) {
-      case OP_GATHER:
+    const KernelFactRule* rule = find_kernel_fact_rule(m.sites[op.aux].opcode);
+    if (rule == nullptr) return false;
+    switch (rule->bound) {
+      case BoundRule::Forward:
         return op.n_in >= 1 && rec(m.in(op, 0), is_lower, bound, strict);
-      case OP_PHI:
-      case OP_PHI_APPROX:
-      case OP_CONSTRAIN_SIMPLEX:
-      case OP_CONSTRAIN_STOCHASTIC_COLUMN:
-      case OP_CONSTRAIN_STOCHASTIC_ROW:
+      case BoundRule::UnitInterval:
         return (is_lower && (strict ? bound < 0.0 : bound <= 0.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
-      case OP_CONSTRAIN_POS_ORDERED:
+      case BoundRule::NonNeg:
         return is_lower && (strict ? bound < 0.0 : bound <= 0.0);
-      case OP_CONSTRAIN_CHOL_CORR:
+      case BoundRule::CorrInterval:
         return (is_lower && (strict ? bound < -1.0 : bound <= -1.0)) ||
                (!is_lower && (strict ? bound > 1.0 : bound >= 1.0));
-      case OP_CONSTRAIN_LOWER:
+      case BoundRule::LowerArg1:
         // exp(x) + lb: exp(-1000) == 0.0, so non-strict >= lb only.
         if (is_lower && op.n_in >= 2) {
           double lo = 0.0, hi = 0.0;
@@ -1073,7 +1159,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
             return strict ? bound < lo : bound <= lo;
         }
         return false;
-      case OP_CONSTRAIN_UPPER:
+      case BoundRule::UpperArg1:
         if (!is_lower && op.n_in >= 2) {
           double lo = 0.0, hi = 0.0;
           bool all_fin = false, no_nan = false;
@@ -1082,7 +1168,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
             return strict ? bound > hi : bound >= hi;
         }
         return false;
-      case OP_CONSTRAIN_LU:
+      case BoundRule::LuArgs12:
         if (op.n_in >= 3) {
           double lo = 0.0, hi = 0.0;
           bool all_fin = false, no_nan = false;
@@ -1096,7 +1182,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
             return strict ? bound > hi : bound >= hi;
         }
         return false;
-      default:
+      case BoundRule::None:
         return false;
     }
   }
@@ -1861,40 +1947,41 @@ bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
 
 bool kernel_prop_reqs(uint16_t opcode, int n_in, ValProp prop,
                       std::pair<int, ValProp> reqs[3], int* n_reqs) {
-  switch (opcode) {
-    case OP_GATHER:
+  const KernelFactRule* rule = find_kernel_fact_rule(opcode);
+  if (rule == nullptr) return false;
+  switch (rule->prop) {
+    case PropRule::Forward:
       if (n_in < 1) return false;
       reqs[0] = {0, prop};
       *n_reqs = 1;
       return true;
-    case OP_PHI:
-    case OP_PHI_APPROX:
+    case PropRule::Arg0NotNan:
       if (n_in < 1) return false;
       reqs[0] = {0, ValProp::NotNan};
       *n_reqs = 1;
       return true;
-    case OP_CONSTRAIN_POS_ORDERED:
+    case PropRule::Arg0NotNanIfPropNotNan:
       if (prop != ValProp::NotNan || n_in < 1) return false;
       reqs[0] = {0, ValProp::NotNan};
       *n_reqs = 1;
       return true;
-    case OP_CONSTRAIN_LOWER:
-    case OP_CONSTRAIN_UPPER:
+    case PropRule::Constrain1Arg:
       if (prop != ValProp::NotNan || n_in < 2) return false;
       reqs[0] = {0, ValProp::NotNan};
       reqs[1] = {1, ValProp::Finite};
       *n_reqs = 2;
       return true;
-    case OP_CONSTRAIN_LU:
+    case PropRule::Constrain2Args:
       if (n_in < 3) return false;
       reqs[0] = {0, ValProp::NotNan};
       reqs[1] = {1, ValProp::Finite};
       reqs[2] = {2, ValProp::Finite};
       *n_reqs = 3;
       return true;
-    default:
+    case PropRule::None:
       return false;
   }
+  return false;
 }
 
 bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,

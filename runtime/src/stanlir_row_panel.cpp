@@ -233,20 +233,7 @@ bool is_scalar_target_density(const Module& m, const Op& op) {
   // reduction (`sd->multiplicative`) is present. Densities with support guards
   // (e.g. uniform_lpdf) short-circuit every element's pullback when any single
   // element is outside support, which panel splitting would break.
-  switch (s.opcode) {
-    case OP_NORMAL_LPDF:
-    case OP_STD_NORMAL_LPDF:
-    case OP_STUDENT_T_LPDF:
-    case OP_CAUCHY_LPDF:
-    case OP_DOUBLE_EXP_LPDF:
-    case OP_LOGISTIC_LPDF:
-    case OP_BERNOULLI_LOGIT_LPMF:
-    case OP_POISSON_LOG_LPMF:
-    case OP_NEG_BINOMIAL_2_LOG_LPMF:
-      break;
-    default:
-      return false;
-  }
+  if (!pass_detail::is_unbounded_panel_density(s.opcode)) return false;
   const StdlibDensity* sd = stdlib_density(s.opcode);
   return sd != nullptr && !sd->multiplicative && !sd->support.has_value();
 }

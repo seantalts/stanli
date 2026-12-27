@@ -1558,6 +1558,15 @@ class Lowerer {
   Val var(const mir::Expr& e);
   Val indexed(const mir::Expr& e);
   Val call(const mir::Expr& e);
+  Val call_constructor(const mir::Expr& e, const BuiltinSpec& ctor);
+  Val call_linspaced_runtime(const mir::Expr& e, const BuiltinSpec& ctor,
+                             int64_t n, const std::vector<Val>& arg_vals,
+                             bool integer_result);
+  Val call_slice_view(const mir::Expr& e, const BuiltinSpec& slice);
+  Val call_builtin(const mir::Expr& e, const BuiltinSpec& builtin);
+  Val call_solve(const mir::Expr& e, const BuiltinSpec& solve);
+  Val call_binary_op(const mir::Expr& e);
+  Val call_unary_op(const mir::Expr& e);
   Val user_call(const mir::Expr& e, const mir::FunDef& f, bool void_call);
   // A call of a function with `@vjp(g)`: the primal's values, and a
   // CustomVjp whose pullback is g's body. Null when f has no pullback here
@@ -13678,713 +13687,12 @@ Val Lowerer::call(const mir::Expr& e) {
       registered != nullptr ? registered->builtin() : nullptr;
 
   if (const BuiltinSpec* ctor = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::Constructor)) {
-    const auto make_ctor_shape = [&](int64_t len, bool is_int) -> Val {
-      Val out;
-      out.len = len;
-      out.is_int = is_int;
-      switch (ctor->constructor_container) {
-        case FunctionContainerKind::Vector:
-          out.kind = ViewKind::Vector;
-          break;
-        case FunctionContainerKind::RowVector:
-          out.kind = ViewKind::RowVector;
-          break;
-        case FunctionContainerKind::Matrix:
-          out.kind = ViewKind::Matrix;
-          out.rows = len;
-          out.cols = len;
-          break;
-        default:
-          out.kind = ViewKind::Array;
-          out.dims = {len};
-          break;
-      }
-      return out;
-    };
-    const auto defer_ctor_error = [&](const std::exception& error) -> Val {
-      std::string msg = error.what();
-      if (msg.rfind(e.name + ":", 0) != 0) msg = e.name + ": " + msg;
-      deferred_error(message_error_of(error), msg);
-      Val empty;
-      empty.len = 0;
-      empty.is_int = e.unsized.leaf == mir::UnsizedLeaf::Int;
-      empty.known = true;
-      const ViewKind leaf = leaf_of_unsized(e.unsized.leaf);
-      if (e.unsized.depth > 0) {
-        empty.kind = ViewKind::Array;
-        empty.leaf = leaf;
-        empty.dims.assign(e.unsized.depth + leaf_rank(leaf), 0);
-      } else if (leaf != ViewKind::Flat) {
-        empty.kind = leaf;
-      } else {
-        switch (ctor->constructor_container) {
-          case FunctionContainerKind::Vector:
-            empty.kind = ViewKind::Vector;
-            break;
-          case FunctionContainerKind::RowVector:
-            empty.kind = ViewKind::RowVector;
-            break;
-          case FunctionContainerKind::Matrix:
-            empty.kind = ViewKind::Matrix;
-            break;
-          default:
-            empty.kind = ViewKind::Array;
-            empty.dims = {0};
-            break;
-        }
-      }
-      return empty;
-    };
-    const bool integer_result = e.unsized.leaf == mir::UnsizedLeaf::Int;
-    const bool runtime_value_ctor =
-        ctor->constructor == BuiltinConstructor::LinSpaced ||
-        ctor->constructor == BuiltinConstructor::OneHot;
-    const bool bounded_fill_ctor =
-        (ctor->constructor == BuiltinConstructor::Zeros ||
-         ctor->constructor == BuiltinConstructor::Ones) &&
-        e.args.size() == 1 &&
-        (ctor->constructor_container == FunctionContainerKind::Vector ||
-         ctor->constructor_container == FunctionContainerKind::RowVector ||
-         ctor->constructor_container == FunctionContainerKind::Array);
-    std::vector<double> values;
-    std::vector<Val> arg_vals;
-    bool all_known = true;
-    for (size_t k = 0; k < e.args.size(); ++k) {
-      if (bounded_fill_ctor && !in_prepare_data_ &&
-          !should_prefer_unroll(UnrollSite::BoundedDeclare)) {
-        const Val nv = eval_extent_int(e.args[k]);
-        if (!nv.scalar() || !nv.is_int)
-          refuse(e.name + ": extent must be an integer");
-        if (!nv.known) {
-          const std::optional<int64_t> hi = int_hi_of(nv);
-          if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
-            refuse_unknown_int(
-                "an extent or index is not an integer known at compile time" +
-                brief(e.args[k]));
-          const ValueId n_checked =
-              check_bounded_dim(materialize(nv), *hi, (e.name + ": n").c_str());
-          const ViewKind kind =
-              ctor->constructor_container == FunctionContainerKind::Vector
-                  ? ViewKind::Vector
-              : ctor->constructor_container == FunctionContainerKind::RowVector
-                  ? ViewKind::RowVector
-                  : ViewKind::Array;
-          const double fv =
-              ctor->constructor == BuiltinConstructor::Ones ? 1.0 : 0.0;
-          return bounded_fill_scalar(kind, *hi, 0, n_checked, ValueId{},
-                                     integer_result,
-                                     known_scalar(fv, integer_result));
-        }
-        values.push_back(nv.kv[0]);
-        arg_vals.push_back(nv);
-        continue;
-      }
-      if (k == 0 || !runtime_value_ctor) {
-        if (e.args[k].unsized.leaf == mir::UnsizedLeaf::Int &&
-            e.args[k].unsized.depth == 0) {
-          const int64_t iv = int_of(e.args[k]);
-          values.push_back((double)iv);
-          arg_vals.push_back(known_scalar((double)iv, true));
-          continue;
-        }
-        const Val v = expr(e.args[k]);
-        if (!v.known || !v.scalar())
-          refuse(e.name + ": arguments must be known");
-        values.push_back(v.kv[0]);
-        arg_vals.push_back(v);
-        continue;
-      }
-      const Val v = expr(e.args[k]);
-      if (!v.scalar()) refuse(e.name + ": arguments must be scalar");
-      arg_vals.push_back(v);
-      if (v.known) {
-        values.push_back(v.kv[0]);
-      } else {
-        all_known = false;
-        values.push_back(0.0);
-      }
-    }
-    if (!all_known && ctor->constructor == BuiltinConstructor::OneHot) {
-      const int64_t n = (int64_t)values[0];
-      if (n <= 0) {
-        try {
-          (void)evaluate_constructor_builtin(*ctor, {values[0], 1.0});
-        } catch (const std::domain_error& error) {
-          return defer_ctor_error(error);
-        }
-      }
-      if (!arg_vals[1].is_int) refuse(e.name + ": k must be an integer");
-      const ValueId kv = materialize(arg_vals[1]);
-      const ValueId checked_k = b_.if_else(
-          b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, kv, b_.constant_i32(1)),
-                    b_.cmp(CmpOp::Gt, kv, b_.constant_i32((int32_t)n))),
-          [&] {
-            MessageSpec spec;
-            spec.error = MessageError::Domain;
-            spec.chunks = {
-                e.name + ": k is ",
-                ", but must be in the interval [1, " + std::to_string(n) + "]"};
-            MessageShape sh;
-            sh.integer = true;
-            spec.shapes = {sh};
-            b_.message(OpKind::Reject, spec, {kv});
-            return std::vector<ValueId>{kv};
-          },
-          [&] { return std::vector<ValueId>{kv}; })[0];
-      Val out = make_ctor_shape(n, integer_result);
-      const ValueId zeros =
-          b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
-      const ValueId idx0 =
-          b_.binary(BinaryOp::ISub, checked_k, b_.constant_i32(1));
-      out.v = b_.insert(zeros, {idx0}, b_.constant(1.0));
-      return out;
-    }
-    if (!all_known && ctor->constructor == BuiltinConstructor::LinSpaced) {
-      const int64_t n = (int64_t)values[0];
-      if (n < 0) {
-        try {
-          (void)evaluate_constructor_builtin(*ctor, {values[0], 0.0, 0.0});
-        } catch (const std::domain_error& error) {
-          return defer_ctor_error(error);
-        }
-      }
-      const bool int_ctor = ctor->result == FunctionArgumentKind::Integer;
-      if (int_ctor) {
-        if (!arg_vals[1].is_int || !arg_vals[2].is_int)
-          refuse(e.name + ": bounds must be integers");
-        const ValueId low_v = materialize(arg_vals[1]);
-        const ValueId high_v = materialize(arg_vals[2]);
-        const ValueId checked_hi = b_.if_else(
-            b_.cmp(CmpOp::Lt, high_v, low_v),
-            [&] {
-              MessageSpec spec;
-              spec.error = MessageError::Domain;
-              spec.chunks = {e.name + ": high is ",
-                             ", but must be greater than or equal to ", ""};
-              MessageShape sh;
-              sh.integer = true;
-              spec.shapes = {sh, sh};
-              b_.message(OpKind::Reject, spec, {high_v, low_v});
-              return std::vector<ValueId>{high_v};
-            },
-            [&] { return std::vector<ValueId>{high_v}; })[0];
-        if (n == 0) {
-          Val out = make_ctor_shape(0, integer_result);
-          out.known = true;
-          return out;
-        }
-        Val out = make_ctor_shape(n, integer_result);
-        if (n == 1) {
-          out.v =
-              b_.broadcast(b_.cast(CastOp::ToF64, checked_hi), Type::vec(1));
-          return out;
-        }
-        // Exact match with Eigen::VectorXi::LinSpaced(n, low, high).
-        const ValueId nv = b_.constant_i32((int32_t)n);
-        const ValueId nm1 = b_.constant_i32((int32_t)(n - 1));
-        const ValueId diff = b_.binary(BinaryOp::ISub, checked_hi, low_v);
-        const ValueId abs_diff = b_.unary(UnaryOp::IAbs, diff);
-        const ValueId multiplier = b_.binary(BinaryOp::IDiv, diff, nm1);
-        const ValueId abs_p1 =
-            b_.binary(BinaryOp::IAdd, abs_diff, b_.constant_i32(1));
-        const ValueId denom =
-            b_.select(b_.cmp(CmpOp::Eq, abs_p1, b_.constant_i32(0)),
-                      b_.constant_i32(1), abs_p1);
-        const ValueId signed_n = b_.select(b_.cmp(CmpOp::Ge, checked_hi, low_v),
-                                           nv, b_.unary(UnaryOp::INeg, nv));
-        const ValueId raw_divisor = b_.binary(
-            BinaryOp::IDiv, b_.binary(BinaryOp::IAdd, signed_n, diff), denom);
-        const ValueId use_divisor = b_.cmp(CmpOp::Lt, abs_p1, nv);
-        const ValueId safe_divisor =
-            b_.select(b_.cmp(CmpOp::Eq, raw_divisor, b_.constant_i32(0)),
-                      b_.constant_i32(1), raw_divisor);
-        const ValueId zeros =
-            b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
-        out.v = b_.for_loop(
-            b_.constant_i32(0), nm1, {zeros},
-            [&](ValueId k, const std::vector<ValueId>& carried) {
-              const ValueId v_div =
-                  b_.binary(BinaryOp::IAdd, low_v,
-                            b_.binary(BinaryOp::IDiv, k, safe_divisor));
-              const ValueId v_mul =
-                  b_.binary(BinaryOp::IAdd, low_v,
-                            b_.binary(BinaryOp::IMul, k, multiplier));
-              const ValueId vi = b_.select(use_divisor, v_div, v_mul);
-              return std::vector<ValueId>{
-                  b_.insert(carried[0], {k}, b_.cast(CastOp::ToF64, vi))};
-            })[0];
-        return out;
-      }
-      // Real linspaced_{vector,row_vector,array}.
-      const double inf = std::numeric_limits<double>::infinity();
-      const auto check_fin = [&](ValueId v, const char* label) {
-        const ValueId nonfin = b_.binary(
-            BinaryOp::Or, b_.cmp(CmpOp::Ne, v, v),
-            b_.cmp(CmpOp::Eq, b_.unary(UnaryOp::Fabs, v), b_.constant(inf)));
-        return b_.if_else(
-            nonfin,
-            [&] {
-              MessageSpec spec;
-              spec.error = MessageError::Domain;
-              spec.chunks = {e.name + ": " + std::string(label) + " is ",
-                             ", but must be finite"};
-              spec.shapes = {MessageShape{}};
-              b_.message(OpKind::Reject, spec, {v});
-              return std::vector<ValueId>{v};
-            },
-            [&] { return std::vector<ValueId>{v}; })[0];
-      };
-      const ValueId low_v = check_fin(materialize(to_real(arg_vals[1])), "low");
-      const ValueId high_raw =
-          check_fin(materialize(to_real(arg_vals[2])), "high");
-      const ValueId high_v = b_.if_else(
-          b_.cmp(CmpOp::Lt, high_raw, low_v),
-          [&] {
-            MessageSpec spec;
-            spec.error = MessageError::Domain;
-            spec.chunks = {e.name + ": high is ",
-                           ", but must be greater than or equal to ", ""};
-            spec.shapes = {MessageShape{}, MessageShape{}};
-            b_.message(OpKind::Reject, spec, {high_raw, low_v});
-            return std::vector<ValueId>{high_raw};
-          },
-          [&] { return std::vector<ValueId>{high_raw}; })[0];
-      if (n == 0) {
-        Val out = make_ctor_shape(0, false);
-        out.known = true;
-        return out;
-      }
-      Val out = make_ctor_shape(n, false);
-      if (n == 1) {
-        out.v = b_.broadcast(high_v, Type::vec(1));
-        return out;
-      }
-      // Exact match with Eigen::VectorXd::LinSpaced(n, low, high) + full AD.
-      const ValueId nm1_i = b_.constant_i32((int32_t)(n - 1));
-      const ValueId step =
-          b_.binary(BinaryOp::Div, b_.binary(BinaryOp::Sub, high_v, low_v),
-                    b_.constant((double)(n - 1)));
-      const ValueId flip = b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, high_v),
-                                  b_.unary(UnaryOp::Fabs, low_v));
-      const ValueId zeros =
-          b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
-      out.v = b_.for_loop(
-          b_.constant_i32(0), nm1_i, {zeros},
-          [&](ValueId k, const std::vector<ValueId>& carried) {
-            const ValueId kf = b_.cast(CastOp::ToF64, k);
-            const ValueId rem =
-                b_.cast(CastOp::ToF64, b_.binary(BinaryOp::ISub, nm1_i, k));
-            const ValueId v_flip =
-                b_.select(b_.cmp(CmpOp::Eq, k, b_.constant_i32(0)), low_v,
-                          b_.binary(BinaryOp::Sub, high_v,
-                                    b_.binary(BinaryOp::Mul, rem, step)));
-            const ValueId v_norm =
-                b_.select(b_.cmp(CmpOp::Eq, k, nm1_i), high_v,
-                          b_.binary(BinaryOp::Add, low_v,
-                                    b_.binary(BinaryOp::Mul, kf, step)));
-            return std::vector<ValueId>{
-                b_.insert(carried[0], {k}, b_.select(flip, v_flip, v_norm))};
-          })[0];
-      return out;
-    }
-    ConstructorValue built;
-    try {
-      built = evaluate_constructor_builtin(*ctor, values);
-    } catch (const std::domain_error& error) {
-      return defer_ctor_error(error);
-    } catch (const std::invalid_argument& error) {
-      return defer_ctor_error(error);
-    }
-    Val out;
-    out.known = true;
-    out.kv = built.values;
-    out.len = (int64_t)built.values.size();
-    out.is_int = integer_result;
-    if (out.is_int && out.kv.empty())
-      for (int x : built.integers) out.kv.push_back(x);
-    out.len = (int64_t)out.kv.size();
-    switch (ctor->constructor_container) {
-      case FunctionContainerKind::Vector:
-        out.kind = ViewKind::Vector;
-        break;
-      case FunctionContainerKind::RowVector:
-        out.kind = ViewKind::RowVector;
-        break;
-      case FunctionContainerKind::Matrix:
-        out.kind = ViewKind::Matrix;
-        out.rows = built.dimensions[0];
-        out.cols = built.dimensions[1];
-        break;
-      default:
-        out.kind = ViewKind::Array;
-        out.dims = built.dimensions;
-        break;
-    }
-    return out;
-  }
+          e.name, e.args.size(), BuiltinShapePolicy::Constructor))
+    return call_constructor(e, *ctor);
 
   if (const BuiltinSpec* slice = shaped_builtin_spec(
-          e.name, e.args.size(), BuiltinShapePolicy::SliceView)) {
-    const bool integer = e.unsized.leaf == mir::UnsizedLeaf::Int;
-    const Val a = expr(e.args[0]);
-    Val b;
-    BuiltinSliceMap map;
-    const bool append = builtin_slice_is_append(slice->slice);
-    // A matrix slice whose row or column position is known only at run
-    // time and whose extents are known: the static map at position 1,
-    // shifted at run time, after Stan Math's checks of the positions.
-    ValueId shift;
-    try {
-      if (append) {
-        b = expr(e.args[1]);
-        map = builtin_append_map(*slice, shape_of(a, integer),
-                                 shape_of(b, integer));
-      } else {
-        const bool is_rep_ctor = slice->slice == BuiltinSlice::RepVector ||
-                                 slice->slice == BuiltinSlice::RepRowVector ||
-                                 slice->slice == BuiltinSlice::RepMatrix ||
-                                 slice->slice == BuiltinSlice::RepArray;
-        const bool try_bounded_rep =
-            is_rep_ctor && !in_prepare_data_ &&
-            !should_prefer_unroll(UnrollSite::BoundedDeclare);
-        std::vector<int64_t> indexes;
-        std::vector<Val> runtime(e.args.size() - 1);
-        bool all_known = true;
-        if (try_bounded_rep) {
-          std::vector<Val> ext_vals;
-          bool any_dyn =
-              slice->slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
-              a.is_bounded() &&
-              (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector);
-          for (size_t k = 1; k < e.args.size(); ++k) {
-            const Val v = eval_extent_int(e.args[k]);
-            if (!v.scalar() || !v.is_int)
-              refuse_unknown_int(
-                  "an extent or index is not an integer known at compile "
-                  "time" +
-                  brief(e.args[k]));
-            ext_vals.push_back(v);
-            if (!v.known) any_dyn = true;
-          }
-          if (!any_dyn) {
-            for (const Val& v : ext_vals) indexes.push_back((long)v.kv[0]);
-          } else {
-            const auto checked_ext = [&](const Val& v, const mir::Expr& ex,
-                                         const char* lbl,
-                                         int64_t* cap_out) -> ValueId {
-              if (v.known) {
-                const int64_t kv = (int64_t)v.kv[0];
-                if (kv < 0 || kv > kMaxBoundedCap)
-                  refuse_unknown_int(
-                      "an extent or index is not an integer known at compile "
-                      "time" +
-                      brief(ex));
-                *cap_out = kv;
-                return b_.constant_i32((int32_t)kv);
-              }
-              const std::optional<int64_t> hi = int_hi_of(v);
-              if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
-                refuse_unknown_int(
-                    "an extent or index is not an integer known at compile "
-                    "time" +
-                    brief(ex));
-              *cap_out = *hi;
-              return check_bounded_dim(materialize(v), *hi, lbl);
-            };
-            if ((slice->slice == BuiltinSlice::RepVector ||
-                 slice->slice == BuiltinSlice::RepRowVector) &&
-                e.args.size() == 2 && a.scalar()) {
-              int64_t cap = 0;
-              const ValueId n_c =
-                  checked_ext(ext_vals[0], e.args[1], "rep_vector: n", &cap);
-              const ViewKind kind = slice->slice == BuiltinSlice::RepVector
-                                        ? ViewKind::Vector
-                                        : ViewKind::RowVector;
-              return bounded_fill_scalar(kind, cap, 0, n_c, ValueId{}, false,
-                                         a);
-            }
-            if (slice->slice == BuiltinSlice::RepMatrix && e.args.size() == 3 &&
-                a.scalar()) {
-              int64_t cap_r = 0, cap_c = 0;
-              const ValueId r_c = checked_ext(ext_vals[0], e.args[1],
-                                              "rep_matrix: rows", &cap_r);
-              const ValueId c_c = checked_ext(ext_vals[1], e.args[2],
-                                              "rep_matrix: cols", &cap_c);
-              if (cap_r > 0 && cap_c > kMaxBoundedCap / cap_r)
-                refuse_unknown_int("bounded matrix capacity exceeds limit");
-              return bounded_fill_scalar(ViewKind::Matrix, cap_r, cap_c, r_c,
-                                         c_c, false, a);
-            }
-            if (slice->slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
-                (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector)) {
-              const bool by_rows = a.kind == ViewKind::RowVector;
-              int64_t cap_cnt = 0;
-              const ValueId cnt_c = checked_ext(
-                  ext_vals[0], e.args[1],
-                  by_rows ? "rep_matrix: rows" : "rep_matrix: cols", &cap_cnt);
-              const int64_t max_r = by_rows ? cap_cnt : a.len;
-              const int64_t max_c = by_rows ? a.len : cap_cnt;
-              if (max_r > 0 && max_c > kMaxBoundedCap / max_r)
-                refuse_unknown_int("bounded matrix capacity exceeds limit");
-              const ValueId rt_r = by_rows ? cnt_c : active_len(a);
-              const ValueId rt_c = by_rows ? active_len(a) : cnt_c;
-              Val out = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
-                                               max_r, max_c, max_r * max_c, {},
-                                               false, rt_r, rt_c);
-              if (max_r * max_c == 0) return out;
-              const ValueId av = materialize(to_real(a));
-              const ValueId zero_i = b_.constant_i32(0);
-              const ValueId ld = b_.constant_i32((int32_t)max_r);
-              const ValueId nonempty =
-                  b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
-                            b_.cmp(CmpOp::Gt, rt_c, zero_i));
-              out.v = b_.if_else(
-                  nonempty,
-                  [&] {
-                    const ValueId rm1 =
-                        b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
-                    const ValueId cm1 =
-                        b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
-                    return std::vector<ValueId>{b_.for_loop(
-                        zero_i, cm1, {out.v},
-                        [&](ValueId j, const std::vector<ValueId>& outer_c) {
-                          const ValueId col_off =
-                              b_.binary(BinaryOp::IMul, j, ld);
-                          return std::vector<ValueId>{b_.for_loop(
-                              zero_i, rm1, {outer_c[0]},
-                              [&](ValueId i,
-                                  const std::vector<ValueId>& inner_c) {
-                                const ValueId didx =
-                                    b_.binary(BinaryOp::IAdd, col_off, i);
-                                const ValueId elem =
-                                    b_.extract(av, {by_rows ? j : i});
-                                return std::vector<ValueId>{
-                                    b_.insert(inner_c[0], {didx}, elem)};
-                              })[0]};
-                        })[0]};
-                  },
-                  [&] { return std::vector<ValueId>{out.v}; })[0];
-              return out;
-            }
-            if (slice->slice == BuiltinSlice::RepArray && e.args.size() == 2 &&
-                a.scalar()) {
-              int64_t cap = 0;
-              const ValueId n_c =
-                  checked_ext(ext_vals[0], e.args[1], "rep_array: n", &cap);
-              return bounded_fill_scalar(ViewKind::Array, cap, 0, n_c,
-                                         ValueId{}, integer, a);
-            }
-            refuse_unknown_int(
-                "an extent or index is not an integer known at compile time" +
-                brief(e));
-          }
-        } else {
-          for (size_t k = 1; k < e.args.size(); ++k) {
-            if (!slice_position_axis(slice->slice, k - 1)) {
-              indexes.push_back(int_of(e.args[k]));
-              continue;
-            }
-            const Val v = expr(e.args[k]);
-            if (v.known && v.is_int && v.scalar()) {
-              indexes.push_back((long)v.kv[0]);
-              continue;
-            }
-            if (!v.scalar() || !v.is_int)
-              refuse_unknown_int(
-                  "an extent or index is not an integer known at compile "
-                  "time" +
-                  brief(e.args[k]));
-            runtime[k - 1] = v;
-            indexes.push_back(1);
-            all_known = false;
-          }
-        }
-        if (all_known) {
-          map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
-        } else {
-          // The known positions join the runtime ones, so that Stan Math's
-          // checks of all of them run in its order and the static map at
-          // position 1 checks only the extents.
-          for (size_t k = 0; k < runtime.size(); ++k) {
-            if (runtime[k].v.valid() || !slice_position_axis(slice->slice, k))
-              continue;
-            runtime[k].v = b_.constant_i32((int32_t)indexes[k]);
-            indexes[k] = 1;
-          }
-          try {
-            map = builtin_slice_map(*slice, shape_of(a, integer), indexes);
-          } catch (const std::exception&) {
-            // An extent fails a check that a position check might
-            // precede.
-            refuse_unknown_int(e.name + ": extents with a runtime position");
-          }
-          shift =
-              slice_position_shift(e.name, slice->slice, a, indexes, runtime);
-        }
-      }
-    } catch (const Refuse&) {
-      throw;
-    } catch (const std::logic_error& error) {
-      if (!dynamic_cast<const std::domain_error*>(&error) &&
-          !dynamic_cast<const std::out_of_range*>(&error) &&
-          !dynamic_cast<const std::invalid_argument*>(&error))
-        refuse(e.name + ": " + error.what());
-      // Stan Math throws when the call runs, which in a region may be never;
-      // until then the value is an empty container of the declared type.
-      deferred_error(message_error_of(error), error.what());
-      Val empty;
-      empty.len = 0;
-      empty.is_int = integer;
-      empty.known = true;
-      const ViewKind leaf = leaf_of_unsized(e.unsized.leaf);
-      if (e.unsized.depth > 0) {
-        empty.kind = ViewKind::Array;
-        empty.leaf = leaf;
-        empty.dims.assign(e.unsized.depth + leaf_rank(leaf), 0);
-      } else if (leaf != ViewKind::Flat) {
-        empty.kind = leaf;
-      } else {
-        return known_scalar(0, integer);
-      }
-      return empty;
-    } catch (const std::exception& error) {
-      refuse(e.name + ": " + error.what());
-    }
-    Val out = shaped(Val{}, map.result);
-    out.is_int = integer;
-    if (out.scalar()) out.len = 1;
-    if (a.is_bounded()) {
-      if (map.kind == BuiltinSliceMap::Kind::Transpose) {
-        if (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector) {
-          out.v = a.v;
-          out.known = a.known;
-          out.kv = a.kv;
-          out.set_rt_rows(a.rt_rows());
-          out.set_rt_cols(ValueId{});
-          return out;
-        }
-        if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
-          const ValueId rt_r = active_rows(a);
-          const ValueId rt_c = active_cols(a);
-          Val t = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
-                                         a.cols, a.rows, a.cols * a.rows, {},
-                                         a.is_int, rt_c, rt_r);
-          if (a.len == 0) return t;
-          const ValueId av = materialize(a);
-          const ValueId zero_i = b_.constant_i32(0);
-          const ValueId src_ld = b_.constant_i32((int32_t)a.rows);
-          const ValueId dst_ld = b_.constant_i32((int32_t)a.cols);
-          const ValueId nonempty =
-              b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
-                        b_.cmp(CmpOp::Gt, rt_c, zero_i));
-          t.v = b_.if_else(
-              nonempty,
-              [&] {
-                const ValueId rm1 =
-                    b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
-                const ValueId cm1 =
-                    b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
-                return std::vector<ValueId>{b_.for_loop(
-                    zero_i, cm1, {t.v},
-                    [&](ValueId j, const std::vector<ValueId>& outer_c) {
-                      const ValueId src_col =
-                          b_.binary(BinaryOp::IMul, j, src_ld);
-                      return std::vector<ValueId>{b_.for_loop(
-                          zero_i, rm1, {outer_c[0]},
-                          [&](ValueId i, const std::vector<ValueId>& inner_c) {
-                            const ValueId sidx =
-                                b_.binary(BinaryOp::IAdd, src_col, i);
-                            const ValueId didx = b_.binary(
-                                BinaryOp::IAdd,
-                                b_.binary(BinaryOp::IMul, i, dst_ld), j);
-                            return std::vector<ValueId>{b_.insert(
-                                inner_c[0], {didx}, b_.extract(av, {sidx}))};
-                          })[0]};
-                    })[0]};
-              },
-              [&] { return std::vector<ValueId>{t.v}; })[0];
-          return t;
-        }
-      }
-      if (builtin_slice_is_reshape(slice->slice) &&
-          map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len &&
-          a.kind != ViewKind::Matrix && out.kind != ViewKind::Matrix) {
-        out.v = a.v;
-        out.known = a.known;
-        out.kv = a.kv;
-        out.set_rt_rows(a.rt_rows());
-        out.set_rt_cols(ValueId{});
-        return out;
-      }
-      refuse(e.name + ": unsupported operation on bounded container");
-    }
-    if (builtin_slice_is_reshape(slice->slice) &&
-        map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len) {
-      out.v = a.v;
-      out.known = a.known;
-      out.kv = a.kv;
-      return out;
-    }
-    const auto source_cell = [&](int64_t k) -> int64_t {
-      switch (map.kind) {
-        case BuiltinSliceMap::Kind::Contiguous:
-          return map.offset + k;
-        case BuiltinSliceMap::Kind::Strided:
-          return map.offset + k * map.stride;
-        case BuiltinSliceMap::Kind::Transpose: {
-          const int64_t rows = map.result.dimensions[0];
-          const int64_t cols = map.result.dimensions[1];
-          return k / rows + cols * (k % rows);
-        }
-        case BuiltinSliceMap::Kind::Gather:
-          break;
-      }
-      return map.gather[(size_t)k];
-    };
-    Val src = a;
-    if (append) {
-      src.kind = ViewKind::Vector;
-      src.len = a.len + b.len;
-      if (a.known && b.known) {
-        src.kv.insert(src.kv.end(), b.kv.begin(), b.kv.end());
-      } else {
-        std::vector<ValueId> runs;
-        for (const Val* q : {&a, static_cast<const Val*>(&b)}) {
-          if (!q->scalar() && q->len == 0) continue;
-          ValueId v = materialize(*q);
-          if (q->scalar() && q->is_int) v = b_.cast(CastOp::ToF64, v);
-          runs.push_back(v);
-        }
-        src.known = false;
-        src.kv.clear();
-        src.v = runs.size() == 1 ? runs[0] : b_.concat(runs);
-      }
-    }
-    Selection sel;
-    for (int64_t k = 0; k < map.count; ++k)
-      sel.offsets.push_back(source_cell(k));
-    sel.shift = shift;
-    sel.shape = out;
-    sel.collapsed = out.scalar();
-    if (src.scalar()) {
-      // A one-cell source (a scalar argument): every cell repeats it.
-      if (src.known) {
-        out.known = true;
-        out.kv.assign((size_t)map.count, src.kv[0]);
-        if (out.scalar()) out.kv.resize(1);
-        return out;
-      }
-      if (out.scalar()) {
-        out.v = src.v;
-        return out;
-      }
-      ValueId x = materialize(to_real(src));
-      out.v = b_.broadcast(x, Type::vec((int32_t)map.count));
-      return out;
-    }
-    return gather(src, sel);
-  }
+          e.name, e.args.size(), BuiltinShapePolicy::SliceView))
+    return call_slice_view(e, *slice);
 
   if (const BuiltinSpec* paired = shaped_builtin_spec(
           e.name, e.args.size(), BuiltinShapePolicy::PairedReduction)) {
@@ -14459,218 +13767,8 @@ Val Lowerer::call(const mir::Expr& e) {
 
   if (builtin != nullptr && builtin->shape != BuiltinShapePolicy::Predicate &&
       builtin->shape != BuiltinShapePolicy::Product &&
-      builtin->shape != BuiltinShapePolicy::Solve && !matrix_division(e)) {
-    if (builtin->shape == BuiltinShapePolicy::Ordering)
-      return builtin_kernel(e, *builtin);
-    const bool integer = builtin->result == FunctionArgumentKind::Integer;
-    const uint16_t op = builtin->opcode;
-    // sort_asc and sort_desc of integers: the ordering kernel.
-    if (integer && op == OP_ORDERING) return builtin_kernel(e, *builtin);
-    // The arguments that the branches below lower, for builtin_kernel.
-    std::vector<Val> lowered;
-    if (e.args.size() == 1) {
-      const Val a = expr(e.args[0]);
-      lowered = {a};
-      if (op == OP_TO_INT) {
-        if (a.is_int) return a;
-        if (a.known && a.scalar())
-          return fold_or_defer(
-              [&] {
-                return (double)evaluate_real_to_integer_builtin(*builtin,
-                                                                a.kv[0]);
-              },
-              true);
-        // The graph's kernel: stan::math::to_int, with its message.
-        Val out = a;
-        out.is_int = true;
-        out.known = false;
-        out.kv.clear();
-        return kernel(OP_TO_INT, {a}, out, 0, 0x0, {}, "to_int");
-      }
-      if (integer) {
-        if (op == OP_NEG) return elementwise_unary(UnaryOp::INeg, 0, a, true);
-        if (op == OP_ABS) return elementwise_unary(UnaryOp::IAbs, 0, a, true);
-        refuse("integer function " + e.name);
-      }
-      // A double container's log is Eigen's packet log in Stan Math
-      // (packet_unary.hpp); a var's is libm's, element by element.
-      if (op == OP_LOGV && !a.scalar() && a.len > 1 && !autodiff(e.args[0])) {
-        int64_t unit = a.len;
-        if (a.kind == ViewKind::Array && !a.dims.empty()) {
-          const size_t rank = leaf_rank(a.leaf);
-          const size_t from =
-              rank == 0 ? a.dims.size() - 1
-                        : (a.dims.size() >= rank ? a.dims.size() - rank : 0);
-          unit = 1;
-          for (size_t d = from; d < a.dims.size(); ++d) unit *= a.dims[d];
-          if (unit <= 0 || a.len % unit != 0) unit = a.len;
-        }
-        Val out = to_real(a);
-        out.known = false;
-        out.kv.clear();
-        return kernel(op, {to_real(a)}, out, kPacketUnaryVariant, 0x0,
-                      {(int32_t)unit}, e.name);
-      }
-      switch (op) {
-        case OP_NEG:
-          return elementwise_unary(UnaryOp::Neg, 0, a, false);
-        case OP_EXPV:
-          return elementwise_unary(UnaryOp::Exp, 0, a, false);
-        case OP_LOGV:
-          return elementwise_unary(UnaryOp::Log, 0, a, false);
-        case OP_SQRT:
-          return elementwise_unary(UnaryOp::Sqrt, 0, a, false);
-        case OP_SQUARE:
-          return elementwise_unary(UnaryOp::Square, 0, a, false);
-        case OP_INV:
-          return elementwise_unary(UnaryOp::Inv, 0, a, false);
-        case OP_ABS:
-          return elementwise_unary(UnaryOp::Fabs, 0, a, false);
-        case OP_INV_LOGIT:
-          return elementwise_unary(UnaryOp::InvLogit, 0, a, false);
-        case OP_LOG1M:
-          return elementwise_unary(UnaryOp::Log1m, 0, a, false);
-        case OP_TANHV:
-          return elementwise_unary(UnaryOp::Tanh, 0, a, false);
-        default:
-          break;
-      }
-      // Table rows whose value and pullback are a native op's, bit for
-      // bit (unary_value, unary_pullback), lower to that op: generated code
-      // then computes them inline or with one libm call. log1p keeps Stan
-      // Math's domain check (aux kLog1pChecked).
-      switch (op) {
-        case OP_LOG1P:
-          return elementwise_unary(UnaryOp::Log1p, kLog1pChecked, a, false);
-        case OP_EXPM1:
-          return elementwise_unary(UnaryOp::Expm1, 0, a, false);
-        case OP_SIN:
-          return elementwise_unary(UnaryOp::Sin, 0, a, false);
-        case OP_COS:
-          return elementwise_unary(UnaryOp::Cos, 0, a, false);
-        case OP_TAN:
-          return elementwise_unary(UnaryOp::Tan, 0, a, false);
-        case OP_ASIN:
-          return elementwise_unary(UnaryOp::Asin, 0, a, false);
-        case OP_ACOS:
-          return elementwise_unary(UnaryOp::Acos, 0, a, false);
-        case OP_ATAN:
-          return elementwise_unary(UnaryOp::Atan, 0, a, false);
-        case OP_SINH:
-          return elementwise_unary(UnaryOp::Sinh, 0, a, false);
-        case OP_COSH:
-          return elementwise_unary(UnaryOp::Cosh, 0, a, false);
-        case OP_ERF:
-          return elementwise_unary(UnaryOp::Erf, 0, a, false);
-        case OP_ERFC:
-          return elementwise_unary(UnaryOp::Erfc, 0, a, false);
-        case OP_LGAMMA:
-          return elementwise_unary(UnaryOp::Lgamma, 0, a, false);
-        case OP_DIGAMMA:
-          return elementwise_unary(UnaryOp::Digamma, 0, a, false);
-        case OP_LOG1P_EXP:
-          return elementwise_unary(UnaryOp::Log1pExp, 0, a, false);
-        case OP_PHI:
-          return elementwise_unary(UnaryOp::Phi, 0, a, false);
-        case OP_INV_PHI:
-          return elementwise_unary(UnaryOp::InvPhi, 0, a, false);
-        default:
-          break;
-      }
-      if (is_table_unary(op))
-        return elementwise_unary(UnaryOp::Table, op, a, false);
-    } else if (e.args.size() == 2) {
-      const Val a = expr(e.args[0]), b = expr(e.args[1]);
-      lowered = {a, b};
-      std::optional<BinaryOp> bop;
-      uint8_t law = 0;
-      switch (op) {
-        case OP_ADD:
-          bop = integer ? BinaryOp::IAdd : BinaryOp::Add;
-          break;
-        case OP_SUB:
-          bop = integer ? BinaryOp::ISub : BinaryOp::Sub;
-          break;
-        case OP_MUL:
-          bop = integer ? BinaryOp::IMul : BinaryOp::Mul;
-          break;
-        case OP_DIV:
-          bop = integer ? BinaryOp::IDiv : BinaryOp::Div;
-          break;
-        case OP_POW:
-          if (autodiff(e.args[0]) && !autodiff(e.args[1]))
-            if (std::optional<Val> r = var_pow(a, b)) return *r;
-          bop = BinaryOp::Pow;
-          law = mir::pow_zero_base_law(e.args[0], e.args[1],
-                                       var_operand(e.args[1]));
-          break;
-        case OP_FMAX:
-        case OP_FMIN:
-          bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
-          law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
-                          (var_operand(e.args[1]) ? 2 : 0));
-          break;
-        case OP_LSE2:
-          bop = BinaryOp::LogSumExp;
-          break;
-        case OP_LOG_DIFF_EXP:
-          bop = BinaryOp::LogDiffExp;
-          break;
-        case OP_LMULTIPLY:
-          bop = BinaryOp::MultiplyLog;
-          break;
-        case OP_ATAN2:
-          bop = BinaryOp::Atan2;
-          break;
-        case OP_HYPOT:
-          bop = BinaryOp::Hypot;
-          break;
-        default:
-          break;
-      }
-      // Scalar lbeta is one op. Stan Math's lbeta checks that both
-      // arguments are nonnegative, so it may throw until prove_no_throw
-      // shows that they are.
-      if (op == OP_LBETA && a.scalar() && b.scalar() && !(a.known && b.known)) {
-        const ValueId x = materialize(to_real(a)), y = materialize(to_real(b));
-        Type out = Type::scalar(Elem::F64);
-        out.flags =
-            (uint8_t)((m_.type(x).flags | m_.type(y).flags) & kStaticVar);
-        Val r = to_real(a);
-        r.known = false;
-        r.kv.clear();
-        r.v = b_.emit1(OpKind::Binary, (uint16_t)BinaryOp::Lbeta, {x, y}, out,
-                       0, 0, kMayThrow);
-        return r;
-      }
-      if (bop) {
-        // A vectorized binary builtin of arrays (pow, fmin, log_sum_exp,
-        // ...) is elementwise over the flat values, as for a vector: both
-        // operands have one shape, or one is a scalar.
-        if (!a.scalar() && !b.scalar() && !same_shape(a, b))
-          return view_mismatch(e, a, b);
-        if (integer && a.known && b.known && a.scalar() && b.scalar() &&
-            (op == OP_DIV || op == OP_ADD || op == OP_SUB || op == OP_MUL))
-          return fold_or_defer(
-              [&] {
-                return (double)evaluate_integer_binary_builtin(op, (int)a.kv[0],
-                                                               (int)b.kv[0]);
-              },
-              true);
-        return elementwise_binary(*bop, a, b, law, integer);
-      }
-      if (integer && a.known && b.known)
-        return int_elementwise(a, &b, [&](const Val& x, const Val* y) {
-          return fold_or_defer(
-              [&] {
-                return (double)evaluate_integer_binary_builtin(
-                    *builtin, (int)x.kv[0], (int)y->kv[0]);
-              },
-              true);
-        });
-    }
-    return builtin_kernel(e, *builtin, lowered.empty() ? nullptr : &lowered);
-  }
+      builtin->shape != BuiltinShapePolicy::Solve && !matrix_division(e))
+    return call_builtin(e, *builtin);
 
   if (const auto wiener = wiener_form(e.name, e.args.size())) {
     // As lower_funapp.cpp packs it: the real arguments, each either an actual
@@ -14728,48 +13826,7 @@ Val Lowerer::call(const mir::Expr& e) {
     if (solve == nullptr && matrix_division(e))
       solve =
           shaped_builtin_spec("mdivide_right", 2, BuiltinShapePolicy::Solve);
-    if (solve != nullptr) {
-      std::vector<Val> args;
-      for (const mir::Expr& a : e.args) {
-        Val v = to_real(expr(a));
-        if (v.is_bounded())
-          refuse(e.name + ": bounded container is not supported");
-        args.push_back(std::move(v));
-      }
-      BuiltinSolveMap map;
-      try {
-        map = builtin_solve_map(*solve, shape_of(args[0], false),
-                                shape_of(args[1], false));
-      } catch (const std::invalid_argument& error) {
-        // Every overload of Stan Math's mdivide_left_tri_low runs
-        // check_square(A) first, so the error comes when the call runs,
-        // which may be never; the dividend stands in for the result. The
-        // other solves name their arguments differently across overloads
-        // and still refuse.
-        const Val& a = args[0];
-        if (e.name == "mdivide_left_tri_low" && a.kind == ViewKind::Matrix &&
-            a.rows != a.cols) {
-          deferred_error(MessageError::InvalidArgument,
-                         "mdivide_left_tri_low: Expecting a square matrix; "
-                         "rows of A (" +
-                             std::to_string(a.rows) + ") and columns of A (" +
-                             std::to_string(a.cols) + ") must match in size");
-          return args[1];
-        }
-        refuse(e.name + ": " + error.what());
-      }
-      const size_t dividend = solve->solve_left ? 1 : 0;
-      const bool divisor_active = var_operand(e.args[1 - dividend]);
-      const bool dividend_active = var_operand(e.args[dividend]);
-      const bool dm = args[dividend].kind == ViewKind::Matrix;
-      Val out = shaped(Val{}, map.result);
-      const uint8_t variant =
-          (uint8_t)(((divisor_active || dividend_active) ? 1u : 0u) |
-                    (dm ? 0u : 2u) | (divisor_active ? 4u : 0u) |
-                    (dividend_active ? 8u : 0u));
-      return kernel(solve->opcode, args, out, variant, solve->activity_mask,
-                    {(int32_t)map.order, (int32_t)map.columns}, e.name);
-    }
+    if (solve != nullptr) return call_solve(e, *solve);
   }
 
   const mir::ExtremaCall extremum = mir::extrema_call(e);
@@ -14851,175 +13908,7 @@ Val Lowerer::call(const mir::Expr& e) {
     return r;
   }
 
-  if (e.args.size() == 2) {
-    const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
-    if ((e.name == "Times__" || e.name == "multiply") &&
-        !mir::language_scalar(e.args[0]) && !mir::language_scalar(e.args[1])) {
-      const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
-      if (a.is_bounded() || b.is_bounded())
-        refuse(e.name + ": bounded container is not supported");
-      BuiltinProductMap map;
-      try {
-        map = builtin_product_map(shape_of(a, false), shape_of(b, false));
-      } catch (const std::invalid_argument& error) {
-        // After an error that this region always throws first (an earlier
-        // size mismatch, whose stand-in result can give this product the
-        // wrong shape), the product never runs, as in Stan: it takes a
-        // stand-in of the shape that its operands' kinds give. Outside a
-        // whole-model log_prob/write_array (standalone functions and
-        // prepare_data), defer StanMathError to runtime so preceding prints
-        // flush first.
-        if (!unreachable()) {
-          if (!whole_model_ && dynamic_cast<const StanMathError*>(&error))
-            deferred_error(MessageError::InvalidArgument, error.what());
-          else
-            refuse(builtin_error_message(e.name, error));
-        }
-        const int64_t rows = a.kind == ViewKind::Matrix ? a.rows : a.len;
-        const int64_t cols = b.kind == ViewKind::Matrix ? b.cols : b.len;
-        Val out;
-        if (a.kind == ViewKind::RowVector && b.kind == ViewKind::Vector) {
-          out.kind = ViewKind::Flat;
-          out.len = 1;
-        } else if (b.kind == ViewKind::Vector) {
-          out.kind = ViewKind::Vector;
-          out.len = rows;
-        } else if (a.kind == ViewKind::RowVector) {
-          out.kind = ViewKind::RowVector;
-          out.len = cols;
-        } else {
-          out.kind = ViewKind::Matrix;
-          out.rows = rows;
-          out.cols = cols;
-          out.len = rows * cols;
-        }
-        return filler(out);
-      }
-      Val out = shaped(Val{}, map.result);
-      if (out.scalar()) out.len = 1;
-      if (map.kind == BuiltinProductMap::Kind::Inner)
-        return kernel(OP_DOT, {a, b}, out, !any_autodiff(e) ? kDotEigen : 0,
-                      0x3, {}, e.name);
-      if (map.kind == BuiltinProductMap::Kind::MatVec &&
-          !var_operand(e.args[0]) && b.kind == ViewKind::Vector)
-        return kernel(OP_MATVEC, {a, b}, out, 0, 0x2,
-                      {(int32_t)map.m, (int32_t)map.k}, e.name);
-      return kernel(OP_GEMM, {a, b}, out, 0, 0x3,
-                    {(int32_t)map.m, (int32_t)map.k, (int32_t)map.n}, e.name);
-    }
-    if (e.name == "diag_pre_multiply" || e.name == "diag_post_multiply") {
-      // Stan Math's own expressions (OP_DIAG_MULTIPLY), which keep its
-      // grouping of the reverse-mode row or column sums.
-      const bool pre = e.name == "diag_pre_multiply";
-      const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
-      const Val& v = pre ? a : b;
-      const Val& m = pre ? b : a;
-      if (v.scalar() || v.kind == ViewKind::Array ||
-          v.kind == ViewKind::Matrix || m.kind != ViewKind::Matrix)
-        refuse(e.name + " of these types");
-      if ((pre ? m.rows : m.cols) != v.len)
-        refuse(e.name + ": the vector and the matrix do not conform");
-      Val out;
-      out.kind = ViewKind::Matrix;
-      out.rows = m.rows;
-      out.cols = m.cols;
-      out.len = m.len;
-      const uint8_t mask = (uint8_t)((autodiff(e.args[0]) ? 1 : 0) |
-                                     (autodiff(e.args[1]) ? 2 : 0));
-      return kernel(OP_DIAG_MULTIPLY, {a, b}, out, pre ? 0 : 1, mask,
-                    {(int32_t)m.rows, (int32_t)m.cols}, e.name);
-    }
-    const Val a = expr(e.args[0]), b = expr(e.args[1]);
-    if (const BuiltinSpec* pred =
-            shaped_builtin_spec(e.name, 2, BuiltinShapePolicy::Predicate)) {
-      switch (pred->predicate) {
-        case BuiltinPredicate::Gt:
-          return compare(CmpOp::Gt, a, b);
-        case BuiltinPredicate::Gte:
-          return compare(CmpOp::Ge, a, b);
-        case BuiltinPredicate::Lt:
-          return compare(CmpOp::Lt, a, b);
-        case BuiltinPredicate::Lte:
-          return compare(CmpOp::Le, a, b);
-        case BuiltinPredicate::Eq:
-          return compare(CmpOp::Eq, a, b);
-        case BuiltinPredicate::Neq:
-          return compare(CmpOp::Ne, a, b);
-        case BuiltinPredicate::And:
-        case BuiltinPredicate::Or: {
-          const Val x = compare(CmpOp::Ne, a, known_scalar(0, true));
-          const Val y = compare(CmpOp::Ne, b, known_scalar(0, true));
-          if (x.known && y.known) {
-            const bool both = x.kv[0] != 0 && y.kv[0] != 0;
-            const bool any = x.kv[0] != 0 || y.kv[0] != 0;
-            return known_scalar(
-                (pred->predicate == BuiltinPredicate::And ? both : any) ? 1 : 0,
-                true);
-          }
-          const ValueId xi = as_i1(x), yi = as_i1(y);
-          Val r;
-          r.is_int = true;
-          r.v = b_.cast(
-              CastOp::ToI32,
-              b_.binary(pred->predicate == BuiltinPredicate::And ? BinaryOp::And
-                                                                 : BinaryOp::Or,
-                        xi, yi));
-          return r;
-        }
-        default:
-          break;
-      }
-    }
-    if (a.kind == ViewKind::Array || b.kind == ViewKind::Array)
-      refuse("array arithmetic in " + e.name);
-    if (!a.scalar() && !b.scalar() && !same_shape(a, b))
-      return view_mismatch(e, a, b);
-    std::optional<BinaryOp> op;
-    uint8_t law = 0;
-    if (e.name == "Plus__" || e.name == "add")
-      op = integer ? BinaryOp::IAdd : BinaryOp::Add;
-    else if (e.name == "Minus__" || e.name == "subtract")
-      op = integer ? BinaryOp::ISub : BinaryOp::Sub;
-    else if (e.name == "Times__" || e.name == "EltTimes__" ||
-             e.name == "multiply" || e.name == "elt_multiply")
-      op = integer ? BinaryOp::IMul : BinaryOp::Mul;
-    else if (e.name == "IntDivide__" || e.name == "Modulo__" ||
-             (e.name == "Divide__" && a.is_int && b.is_int && a.scalar() &&
-              b.scalar())) {
-      // Integer operators: stanc types a promoted result as real, but the
-      // operation is on the integers, and the promotion comes after.
-      if (!a.is_int || !b.is_int) refuse(e.name + " of a real operand");
-      const Val r = elementwise_binary(
-          e.name == "Modulo__" ? BinaryOp::IMod : BinaryOp::IDiv, a, b, 0,
-          true);
-      return integer ? r : to_real(r);
-    } else if (e.name == "Divide__" || e.name == "EltDivide__" ||
-               e.name == "divide" || e.name == "elt_divide")
-      op = integer ? BinaryOp::IDiv : BinaryOp::Div;
-    else if (e.name == "Pow__" || e.name == "pow") {
-      op = BinaryOp::Pow;
-      law =
-          mir::pow_zero_base_law(e.args[0], e.args[1], var_operand(e.args[1]));
-    } else if (e.name == "fmax" || e.name == "fmin") {
-      op = e.name == "fmax" ? BinaryOp::Fmax : BinaryOp::Fmin;
-      law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
-                      (var_operand(e.args[1]) ? 2 : 0));
-    } else if (e.name == "log_sum_exp") {
-      op = BinaryOp::LogSumExp;
-    } else if (e.name == "log_diff_exp") {
-      op = BinaryOp::LogDiffExp;
-    }
-    if (op) {
-      const bool int_op = *op == BinaryOp::IAdd || *op == BinaryOp::ISub ||
-                          *op == BinaryOp::IMul || *op == BinaryOp::IDiv ||
-                          *op == BinaryOp::IMod;
-      if (int_op && !integer) refuse("integer operator on reals");
-      if (*op == BinaryOp::Pow && autodiff(e.args[0]) && !autodiff(e.args[1]))
-        if (std::optional<Val> r = var_pow(a, b)) return *r;
-      return elementwise_binary(*op, a, b, law, int_op);
-    }
-    refuse("function " + e.name);
-  }
+  if (e.args.size() == 2) return call_binary_op(e);
 
   if ((e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
        e.name == "csr_extract_u") &&
@@ -15044,105 +13933,1255 @@ Val Lowerer::call(const mir::Expr& e) {
     refuse(csr_values_message(e.name));
   }
 
-  if (e.args.size() == 1) {
-    const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
-    const Val a = expr(e.args[0]);
-    if (e.name == "sum")
-      return sum(integer ? a : to_real(a), integer,
-                 autodiff(e.args[0]) ? SumGrouping::InOrder
-                                     : SumGrouping::Compensated);
-    if (e.name == "prod" && integer) {
-      if (a.scalar()) return a;
-      if (a.len == 0) return known_scalar(1, true);
-      if (a.known && (int64_t)a.kv.size() == a.len) {
-        int acc = 1;
-        for (double x : a.kv) acc = int_arith(IntOp::Mul, acc, (int)x);
-        return known_scalar(acc, true);
-      }
-      Val r;
-      r.is_int = true;
-      const ValueId av = materialize(a);
-      if (a.len == 1) {
-        r.v = b_.cast(CastOp::ToI32, b_.extract(av, {b_.constant_i32(0)}));
-        return r;
-      }
-      r.v = b_.for_loop(
-          b_.constant_i32(0), b_.constant_i32((int32_t)(a.len - 1)),
-          {b_.constant_i32(1)},
-          [&](ValueId i, const std::vector<ValueId>& carried) {
-            const ValueId xi = b_.cast(CastOp::ToI32, b_.extract(av, {i}));
-            return std::vector<ValueId>{
-                b_.binary(BinaryOp::IMul, carried[0], xi)};
-          })[0];
-      return r;
+  if (e.args.size() == 1) return call_unary_op(e);
+  refuse("function " + e.name);
+}
+
+Val Lowerer::call_linspaced_runtime(const mir::Expr& e, const BuiltinSpec& ctor,
+                                    int64_t n, const std::vector<Val>& arg_vals,
+                                    bool integer_result) {
+  const auto make_ctor_shape = [&](int64_t len, bool is_int) -> Val {
+    Val out;
+    out.len = len;
+    out.is_int = is_int;
+    switch (ctor.constructor_container) {
+      case FunctionContainerKind::Vector:
+        out.kind = ViewKind::Vector;
+        break;
+      case FunctionContainerKind::RowVector:
+        out.kind = ViewKind::RowVector;
+        break;
+      case FunctionContainerKind::Matrix:
+        out.kind = ViewKind::Matrix;
+        out.rows = len;
+        out.cols = len;
+        break;
+      default:
+        out.kind = ViewKind::Array;
+        out.dims = {len};
+        break;
     }
-    // OP_PROD_VEC multiplies a vector, row vector or real array in
-    // ascending order.
-    if (e.name == "prod" && !integer && !a.scalar() &&
-        (e.args[0].unsized.depth == 0 ||
-         (e.args[0].unsized.depth == 1 &&
-          e.args[0].unsized.leaf == mir::UnsizedLeaf::Real))) {
-      const Val x = to_real(a);
-      if (x.len == 0) return known_scalar(1.0, false);
-      return kernel(OP_PROD_VEC, {x}, Val{}, 0, 0x1, {}, "prod");
+    return out;
+  };
+  const bool int_ctor = ctor.result == FunctionArgumentKind::Integer;
+  if (int_ctor) {
+    if (!arg_vals[1].is_int || !arg_vals[2].is_int)
+      refuse(e.name + ": bounds must be integers");
+    const ValueId low_v = materialize(arg_vals[1]);
+    const ValueId high_v = materialize(arg_vals[2]);
+    const ValueId checked_hi = b_.if_else(
+        b_.cmp(CmpOp::Lt, high_v, low_v),
+        [&] {
+          MessageSpec spec;
+          spec.error = MessageError::Domain;
+          spec.chunks = {e.name + ": high is ",
+                         ", but must be greater than or equal to ", ""};
+          MessageShape sh;
+          sh.integer = true;
+          spec.shapes = {sh, sh};
+          b_.message(OpKind::Reject, spec, {high_v, low_v});
+          return std::vector<ValueId>{high_v};
+        },
+        [&] { return std::vector<ValueId>{high_v}; })[0];
+    if (n == 0) {
+      Val out = make_ctor_shape(0, integer_result);
+      out.known = true;
+      return out;
     }
-    if (e.name == "log_sum_exp") {
-      if (a.scalar()) return to_real(a);
-      if (a.len == 0)
-        return known_scalar(-std::numeric_limits<double>::infinity(), false);
-      Val r;
-      r.v = b_.reduce(ReduceOp::LogSumExp, as_real(a));
-      return r;
+    Val out = make_ctor_shape(n, integer_result);
+    if (n == 1) {
+      out.v = b_.broadcast(b_.cast(CastOp::ToF64, checked_hi), Type::vec(1));
+      return out;
     }
-    if (const BuiltinSpec* pred =
-            shaped_builtin_spec(e.name, 1, BuiltinShapePolicy::Predicate)) {
-      if (!a.scalar()) refuse(e.name + " of a container");
-      switch (pred->predicate) {
-        case BuiltinPredicate::Negation:
-          return compare(CmpOp::Eq, a, known_scalar(0, true));
-        case BuiltinPredicate::IntStep:
-          return compare(CmpOp::Gt, a, known_scalar(0, true));
-        case BuiltinPredicate::IsNan: {
-          if (a.known) return known_scalar(std::isnan(a.kv[0]) ? 1 : 0, true);
-          const ValueId x = as_real(a);
-          Val r;
-          r.is_int = true;
-          r.v = b_.cast(CastOp::ToI32, b_.cmp(CmpOp::Ne, x, x));
-          return r;
-        }
-        case BuiltinPredicate::IsInf: {
-          if (a.known) return known_scalar(std::isinf(a.kv[0]) ? 1 : 0, true);
-          const ValueId x = b_.unary(UnaryOp::Fabs, as_real(a));
-          Val r;
-          r.is_int = true;
-          r.v = b_.cast(
-              CastOp::ToI32,
-              b_.cmp(CmpOp::Eq, x,
-                     b_.constant(std::numeric_limits<double>::infinity())));
-          return r;
-        }
+    // Exact match with Eigen::VectorXi::LinSpaced(n, low, high).
+    const ValueId nv = b_.constant_i32((int32_t)n);
+    const ValueId nm1 = b_.constant_i32((int32_t)(n - 1));
+    const ValueId diff = b_.binary(BinaryOp::ISub, checked_hi, low_v);
+    const ValueId abs_diff = b_.unary(UnaryOp::IAbs, diff);
+    const ValueId multiplier = b_.binary(BinaryOp::IDiv, diff, nm1);
+    const ValueId abs_p1 =
+        b_.binary(BinaryOp::IAdd, abs_diff, b_.constant_i32(1));
+    const ValueId denom =
+        b_.select(b_.cmp(CmpOp::Eq, abs_p1, b_.constant_i32(0)),
+                  b_.constant_i32(1), abs_p1);
+    const ValueId signed_n = b_.select(b_.cmp(CmpOp::Ge, checked_hi, low_v), nv,
+                                       b_.unary(UnaryOp::INeg, nv));
+    const ValueId raw_divisor = b_.binary(
+        BinaryOp::IDiv, b_.binary(BinaryOp::IAdd, signed_n, diff), denom);
+    const ValueId use_divisor = b_.cmp(CmpOp::Lt, abs_p1, nv);
+    const ValueId safe_divisor =
+        b_.select(b_.cmp(CmpOp::Eq, raw_divisor, b_.constant_i32(0)),
+                  b_.constant_i32(1), raw_divisor);
+    const ValueId zeros = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+    out.v = b_.for_loop(
+        b_.constant_i32(0), nm1, {zeros},
+        [&](ValueId k, const std::vector<ValueId>& carried) {
+          const ValueId v_div =
+              b_.binary(BinaryOp::IAdd, low_v,
+                        b_.binary(BinaryOp::IDiv, k, safe_divisor));
+          const ValueId v_mul = b_.binary(
+              BinaryOp::IAdd, low_v, b_.binary(BinaryOp::IMul, k, multiplier));
+          const ValueId vi = b_.select(use_divisor, v_div, v_mul);
+          return std::vector<ValueId>{
+              b_.insert(carried[0], {k}, b_.cast(CastOp::ToF64, vi))};
+        })[0];
+    return out;
+  }
+  // Real linspaced_{vector,row_vector,array}.
+  const double inf = std::numeric_limits<double>::infinity();
+  const auto check_fin = [&](ValueId v, const char* label) {
+    const ValueId nonfin = b_.binary(
+        BinaryOp::Or, b_.cmp(CmpOp::Ne, v, v),
+        b_.cmp(CmpOp::Eq, b_.unary(UnaryOp::Fabs, v), b_.constant(inf)));
+    return b_.if_else(
+        nonfin,
+        [&] {
+          MessageSpec spec;
+          spec.error = MessageError::Domain;
+          spec.chunks = {e.name + ": " + std::string(label) + " is ",
+                         ", but must be finite"};
+          spec.shapes = {MessageShape{}};
+          b_.message(OpKind::Reject, spec, {v});
+          return std::vector<ValueId>{v};
+        },
+        [&] { return std::vector<ValueId>{v}; })[0];
+  };
+  const ValueId low_v = check_fin(materialize(to_real(arg_vals[1])), "low");
+  const ValueId high_raw = check_fin(materialize(to_real(arg_vals[2])), "high");
+  const ValueId high_v = b_.if_else(
+      b_.cmp(CmpOp::Lt, high_raw, low_v),
+      [&] {
+        MessageSpec spec;
+        spec.error = MessageError::Domain;
+        spec.chunks = {e.name + ": high is ",
+                       ", but must be greater than or equal to ", ""};
+        spec.shapes = {MessageShape{}, MessageShape{}};
+        b_.message(OpKind::Reject, spec, {high_raw, low_v});
+        return std::vector<ValueId>{high_raw};
+      },
+      [&] { return std::vector<ValueId>{high_raw}; })[0];
+  if (n == 0) {
+    Val out = make_ctor_shape(0, false);
+    out.known = true;
+    return out;
+  }
+  Val out = make_ctor_shape(n, false);
+  if (n == 1) {
+    out.v = b_.broadcast(high_v, Type::vec(1));
+    return out;
+  }
+  // Exact match with Eigen::VectorXd::LinSpaced(n, low, high) + full AD.
+  const ValueId nm1_i = b_.constant_i32((int32_t)(n - 1));
+  const ValueId step =
+      b_.binary(BinaryOp::Div, b_.binary(BinaryOp::Sub, high_v, low_v),
+                b_.constant((double)(n - 1)));
+  const ValueId flip = b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, high_v),
+                              b_.unary(UnaryOp::Fabs, low_v));
+  const ValueId zeros = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+  out.v = b_.for_loop(
+      b_.constant_i32(0), nm1_i, {zeros},
+      [&](ValueId k, const std::vector<ValueId>& carried) {
+        const ValueId kf = b_.cast(CastOp::ToF64, k);
+        const ValueId rem =
+            b_.cast(CastOp::ToF64, b_.binary(BinaryOp::ISub, nm1_i, k));
+        const ValueId v_flip =
+            b_.select(b_.cmp(CmpOp::Eq, k, b_.constant_i32(0)), low_v,
+                      b_.binary(BinaryOp::Sub, high_v,
+                                b_.binary(BinaryOp::Mul, rem, step)));
+        const ValueId v_norm =
+            b_.select(b_.cmp(CmpOp::Eq, k, nm1_i), high_v,
+                      b_.binary(BinaryOp::Add, low_v,
+                                b_.binary(BinaryOp::Mul, kf, step)));
+        return std::vector<ValueId>{
+            b_.insert(carried[0], {k}, b_.select(flip, v_flip, v_norm))};
+      })[0];
+  return out;
+}
+
+Val Lowerer::call_constructor(const mir::Expr& e, const BuiltinSpec& ctor) {
+  const auto make_ctor_shape = [&](int64_t len, bool is_int) -> Val {
+    Val out;
+    out.len = len;
+    out.is_int = is_int;
+    switch (ctor.constructor_container) {
+      case FunctionContainerKind::Vector:
+        out.kind = ViewKind::Vector;
+        break;
+      case FunctionContainerKind::RowVector:
+        out.kind = ViewKind::RowVector;
+        break;
+      case FunctionContainerKind::Matrix:
+        out.kind = ViewKind::Matrix;
+        out.rows = len;
+        out.cols = len;
+        break;
+      default:
+        out.kind = ViewKind::Array;
+        out.dims = {len};
+        break;
+    }
+    return out;
+  };
+  const auto defer_ctor_error = [&](const std::exception& error) -> Val {
+    std::string msg = error.what();
+    if (msg.rfind(e.name + ":", 0) != 0) msg = e.name + ": " + msg;
+    deferred_error(message_error_of(error), msg);
+    Val empty;
+    empty.len = 0;
+    empty.is_int = e.unsized.leaf == mir::UnsizedLeaf::Int;
+    empty.known = true;
+    const ViewKind leaf = leaf_of_unsized(e.unsized.leaf);
+    if (e.unsized.depth > 0) {
+      empty.kind = ViewKind::Array;
+      empty.leaf = leaf;
+      empty.dims.assign(e.unsized.depth + leaf_rank(leaf), 0);
+    } else if (leaf != ViewKind::Flat) {
+      empty.kind = leaf;
+    } else {
+      switch (ctor.constructor_container) {
+        case FunctionContainerKind::Vector:
+          empty.kind = ViewKind::Vector;
+          break;
+        case FunctionContainerKind::RowVector:
+          empty.kind = ViewKind::RowVector;
+          break;
+        case FunctionContainerKind::Matrix:
+          empty.kind = ViewKind::Matrix;
+          break;
         default:
+          empty.kind = ViewKind::Array;
+          empty.dims = {0};
           break;
       }
     }
-    if (e.name == "PMinus__")
-      return elementwise_unary(integer ? UnaryOp::INeg : UnaryOp::Neg, 0, a,
-                               integer);
-    // plus, and its operator spelling, are the identity on every shape.
-    if (e.name == "PPlus__" || e.name == "plus") return a;
-    static const std::pair<const char*, UnaryOp> kUnary[] = {
-        {"exp", UnaryOp::Exp},    {"log", UnaryOp::Log},
-        {"sqrt", UnaryOp::Sqrt},  {"square", UnaryOp::Square},
-        {"inv", UnaryOp::Inv},    {"fabs", UnaryOp::Fabs},
-        {"abs", UnaryOp::Fabs},   {"inv_logit", UnaryOp::InvLogit},
-        {"log1m", UnaryOp::Log1m}};
-    for (const auto& entry : kUnary)
-      if (e.name == entry.first) {
-        if (integer && entry.second == UnaryOp::Fabs)
-          return elementwise_unary(UnaryOp::IAbs, 0, a, true);
-        return elementwise_unary(entry.second, 0, a, false);
+    return empty;
+  };
+  const bool integer_result = e.unsized.leaf == mir::UnsizedLeaf::Int;
+  const bool runtime_value_ctor =
+      ctor.constructor == BuiltinConstructor::LinSpaced ||
+      ctor.constructor == BuiltinConstructor::OneHot;
+  const bool bounded_fill_ctor =
+      (ctor.constructor == BuiltinConstructor::Zeros ||
+       ctor.constructor == BuiltinConstructor::Ones) &&
+      e.args.size() == 1 &&
+      (ctor.constructor_container == FunctionContainerKind::Vector ||
+       ctor.constructor_container == FunctionContainerKind::RowVector ||
+       ctor.constructor_container == FunctionContainerKind::Array);
+  std::vector<double> values;
+  std::vector<Val> arg_vals;
+  bool all_known = true;
+  for (size_t k = 0; k < e.args.size(); ++k) {
+    if (bounded_fill_ctor && !in_prepare_data_ &&
+        !should_prefer_unroll(UnrollSite::BoundedDeclare)) {
+      const Val nv = eval_extent_int(e.args[k]);
+      if (!nv.scalar() || !nv.is_int)
+        refuse(e.name + ": extent must be an integer");
+      if (!nv.known) {
+        const std::optional<int64_t> hi = int_hi_of(nv);
+        if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
+          refuse_unknown_int(
+              "an extent or index is not an integer known at compile time" +
+              brief(e.args[k]));
+        const ValueId n_checked =
+            check_bounded_dim(materialize(nv), *hi, (e.name + ": n").c_str());
+        const ViewKind kind =
+            ctor.constructor_container == FunctionContainerKind::Vector
+                ? ViewKind::Vector
+            : ctor.constructor_container == FunctionContainerKind::RowVector
+                ? ViewKind::RowVector
+                : ViewKind::Array;
+        const double fv =
+            ctor.constructor == BuiltinConstructor::Ones ? 1.0 : 0.0;
+        return bounded_fill_scalar(kind, *hi, 0, n_checked, ValueId{},
+                                   integer_result,
+                                   known_scalar(fv, integer_result));
       }
+      values.push_back(nv.kv[0]);
+      arg_vals.push_back(nv);
+      continue;
+    }
+    if (k == 0 || !runtime_value_ctor) {
+      if (e.args[k].unsized.leaf == mir::UnsizedLeaf::Int &&
+          e.args[k].unsized.depth == 0) {
+        const int64_t iv = int_of(e.args[k]);
+        values.push_back((double)iv);
+        arg_vals.push_back(known_scalar((double)iv, true));
+        continue;
+      }
+      const Val v = expr(e.args[k]);
+      if (!v.known || !v.scalar()) refuse(e.name + ": arguments must be known");
+      values.push_back(v.kv[0]);
+      arg_vals.push_back(v);
+      continue;
+    }
+    const Val v = expr(e.args[k]);
+    if (!v.scalar()) refuse(e.name + ": arguments must be scalar");
+    arg_vals.push_back(v);
+    if (v.known) {
+      values.push_back(v.kv[0]);
+    } else {
+      all_known = false;
+      values.push_back(0.0);
+    }
   }
+  if (!all_known && ctor.constructor == BuiltinConstructor::OneHot) {
+    const int64_t n = (int64_t)values[0];
+    if (n <= 0) {
+      try {
+        (void)evaluate_constructor_builtin(ctor, {values[0], 1.0});
+      } catch (const std::domain_error& error) {
+        return defer_ctor_error(error);
+      }
+    }
+    if (!arg_vals[1].is_int) refuse(e.name + ": k must be an integer");
+    const ValueId kv = materialize(arg_vals[1]);
+    const ValueId checked_k = b_.if_else(
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, kv, b_.constant_i32(1)),
+                  b_.cmp(CmpOp::Gt, kv, b_.constant_i32((int32_t)n))),
+        [&] {
+          MessageSpec spec;
+          spec.error = MessageError::Domain;
+          spec.chunks = {
+              e.name + ": k is ",
+              ", but must be in the interval [1, " + std::to_string(n) + "]"};
+          MessageShape sh;
+          sh.integer = true;
+          spec.shapes = {sh};
+          b_.message(OpKind::Reject, spec, {kv});
+          return std::vector<ValueId>{kv};
+        },
+        [&] { return std::vector<ValueId>{kv}; })[0];
+    Val out = make_ctor_shape(n, integer_result);
+    const ValueId zeros = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)n));
+    const ValueId idx0 =
+        b_.binary(BinaryOp::ISub, checked_k, b_.constant_i32(1));
+    out.v = b_.insert(zeros, {idx0}, b_.constant(1.0));
+    return out;
+  }
+  if (!all_known && ctor.constructor == BuiltinConstructor::LinSpaced) {
+    const int64_t n = (int64_t)values[0];
+    if (n < 0) {
+      try {
+        (void)evaluate_constructor_builtin(ctor, {values[0], 0.0, 0.0});
+      } catch (const std::domain_error& error) {
+        return defer_ctor_error(error);
+      }
+    }
+    return call_linspaced_runtime(e, ctor, n, arg_vals, integer_result);
+  }
+  ConstructorValue built;
+  try {
+    built = evaluate_constructor_builtin(ctor, values);
+  } catch (const std::domain_error& error) {
+    return defer_ctor_error(error);
+  } catch (const std::invalid_argument& error) {
+    return defer_ctor_error(error);
+  }
+  Val out;
+  out.known = true;
+  out.kv = built.values;
+  out.len = (int64_t)built.values.size();
+  out.is_int = integer_result;
+  if (out.is_int && out.kv.empty())
+    for (int x : built.integers) out.kv.push_back(x);
+  out.len = (int64_t)out.kv.size();
+  switch (ctor.constructor_container) {
+    case FunctionContainerKind::Vector:
+      out.kind = ViewKind::Vector;
+      break;
+    case FunctionContainerKind::RowVector:
+      out.kind = ViewKind::RowVector;
+      break;
+    case FunctionContainerKind::Matrix:
+      out.kind = ViewKind::Matrix;
+      out.rows = built.dimensions[0];
+      out.cols = built.dimensions[1];
+      break;
+    default:
+      out.kind = ViewKind::Array;
+      out.dims = built.dimensions;
+      break;
+  }
+  return out;
+}
+
+Val Lowerer::call_slice_view(const mir::Expr& e, const BuiltinSpec& slice) {
+  const bool integer = e.unsized.leaf == mir::UnsizedLeaf::Int;
+  const Val a = expr(e.args[0]);
+  Val b;
+  BuiltinSliceMap map;
+  const bool append = builtin_slice_is_append(slice.slice);
+  // A matrix slice whose row or column position is known only at run
+  // time and whose extents are known: the static map at position 1,
+  // shifted at run time, after Stan Math's checks of the positions.
+  ValueId shift;
+  try {
+    if (append) {
+      b = expr(e.args[1]);
+      map =
+          builtin_append_map(slice, shape_of(a, integer), shape_of(b, integer));
+    } else {
+      const bool is_rep_ctor = slice.slice == BuiltinSlice::RepVector ||
+                               slice.slice == BuiltinSlice::RepRowVector ||
+                               slice.slice == BuiltinSlice::RepMatrix ||
+                               slice.slice == BuiltinSlice::RepArray;
+      const bool try_bounded_rep =
+          is_rep_ctor && !in_prepare_data_ &&
+          !should_prefer_unroll(UnrollSite::BoundedDeclare);
+      std::vector<int64_t> indexes;
+      std::vector<Val> runtime(e.args.size() - 1);
+      bool all_known = true;
+      if (try_bounded_rep) {
+        std::vector<Val> ext_vals;
+        bool any_dyn =
+            slice.slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
+            a.is_bounded() &&
+            (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector);
+        for (size_t k = 1; k < e.args.size(); ++k) {
+          const Val v = eval_extent_int(e.args[k]);
+          if (!v.scalar() || !v.is_int)
+            refuse_unknown_int(
+                "an extent or index is not an integer known at compile "
+                "time" +
+                brief(e.args[k]));
+          ext_vals.push_back(v);
+          if (!v.known) any_dyn = true;
+        }
+        if (!any_dyn) {
+          for (const Val& v : ext_vals) indexes.push_back((long)v.kv[0]);
+        } else {
+          const auto checked_ext = [&](const Val& v, const mir::Expr& ex,
+                                       const char* lbl,
+                                       int64_t* cap_out) -> ValueId {
+            if (v.known) {
+              const int64_t kv = (int64_t)v.kv[0];
+              if (kv < 0 || kv > kMaxBoundedCap)
+                refuse_unknown_int(
+                    "an extent or index is not an integer known at compile "
+                    "time" +
+                    brief(ex));
+              *cap_out = kv;
+              return b_.constant_i32((int32_t)kv);
+            }
+            const std::optional<int64_t> hi = int_hi_of(v);
+            if (!hi || *hi < 0 || *hi > kMaxBoundedCap)
+              refuse_unknown_int(
+                  "an extent or index is not an integer known at compile "
+                  "time" +
+                  brief(ex));
+            *cap_out = *hi;
+            return check_bounded_dim(materialize(v), *hi, lbl);
+          };
+          if ((slice.slice == BuiltinSlice::RepVector ||
+               slice.slice == BuiltinSlice::RepRowVector) &&
+              e.args.size() == 2 && a.scalar()) {
+            int64_t cap = 0;
+            const ValueId n_c =
+                checked_ext(ext_vals[0], e.args[1], "rep_vector: n", &cap);
+            const ViewKind kind = slice.slice == BuiltinSlice::RepVector
+                                      ? ViewKind::Vector
+                                      : ViewKind::RowVector;
+            return bounded_fill_scalar(kind, cap, 0, n_c, ValueId{}, false, a);
+          }
+          if (slice.slice == BuiltinSlice::RepMatrix && e.args.size() == 3 &&
+              a.scalar()) {
+            int64_t cap_r = 0, cap_c = 0;
+            const ValueId r_c =
+                checked_ext(ext_vals[0], e.args[1], "rep_matrix: rows", &cap_r);
+            const ValueId c_c =
+                checked_ext(ext_vals[1], e.args[2], "rep_matrix: cols", &cap_c);
+            if (cap_r > 0 && cap_c > kMaxBoundedCap / cap_r)
+              refuse_unknown_int("bounded matrix capacity exceeds limit");
+            return bounded_fill_scalar(ViewKind::Matrix, cap_r, cap_c, r_c, c_c,
+                                       false, a);
+          }
+          if (slice.slice == BuiltinSlice::RepMatrix && e.args.size() == 2 &&
+              (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector)) {
+            const bool by_rows = a.kind == ViewKind::RowVector;
+            int64_t cap_cnt = 0;
+            const ValueId cnt_c = checked_ext(
+                ext_vals[0], e.args[1],
+                by_rows ? "rep_matrix: rows" : "rep_matrix: cols", &cap_cnt);
+            const int64_t max_r = by_rows ? cap_cnt : a.len;
+            const int64_t max_c = by_rows ? a.len : cap_cnt;
+            if (max_r > 0 && max_c > kMaxBoundedCap / max_r)
+              refuse_unknown_int("bounded matrix capacity exceeds limit");
+            const ValueId rt_r = by_rows ? cnt_c : active_len(a);
+            const ValueId rt_c = by_rows ? active_len(a) : cnt_c;
+            Val out = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
+                                             max_r, max_c, max_r * max_c, {},
+                                             false, rt_r, rt_c);
+            if (max_r * max_c == 0) return out;
+            const ValueId av = materialize(to_real(a));
+            const ValueId zero_i = b_.constant_i32(0);
+            const ValueId ld = b_.constant_i32((int32_t)max_r);
+            const ValueId nonempty =
+                b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
+                          b_.cmp(CmpOp::Gt, rt_c, zero_i));
+            out.v = b_.if_else(
+                nonempty,
+                [&] {
+                  const ValueId rm1 =
+                      b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
+                  const ValueId cm1 =
+                      b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
+                  return std::vector<ValueId>{b_.for_loop(
+                      zero_i, cm1, {out.v},
+                      [&](ValueId j, const std::vector<ValueId>& outer_c) {
+                        const ValueId col_off =
+                            b_.binary(BinaryOp::IMul, j, ld);
+                        return std::vector<ValueId>{b_.for_loop(
+                            zero_i, rm1, {outer_c[0]},
+                            [&](ValueId i,
+                                const std::vector<ValueId>& inner_c) {
+                              const ValueId didx =
+                                  b_.binary(BinaryOp::IAdd, col_off, i);
+                              const ValueId elem =
+                                  b_.extract(av, {by_rows ? j : i});
+                              return std::vector<ValueId>{
+                                  b_.insert(inner_c[0], {didx}, elem)};
+                            })[0]};
+                      })[0]};
+                },
+                [&] { return std::vector<ValueId>{out.v}; })[0];
+            return out;
+          }
+          if (slice.slice == BuiltinSlice::RepArray && e.args.size() == 2 &&
+              a.scalar()) {
+            int64_t cap = 0;
+            const ValueId n_c =
+                checked_ext(ext_vals[0], e.args[1], "rep_array: n", &cap);
+            return bounded_fill_scalar(ViewKind::Array, cap, 0, n_c, ValueId{},
+                                       integer, a);
+          }
+          refuse_unknown_int(
+              "an extent or index is not an integer known at compile time" +
+              brief(e));
+        }
+      } else {
+        for (size_t k = 1; k < e.args.size(); ++k) {
+          if (!slice_position_axis(slice.slice, k - 1)) {
+            indexes.push_back(int_of(e.args[k]));
+            continue;
+          }
+          const Val v = expr(e.args[k]);
+          if (v.known && v.is_int && v.scalar()) {
+            indexes.push_back((long)v.kv[0]);
+            continue;
+          }
+          if (!v.scalar() || !v.is_int)
+            refuse_unknown_int(
+                "an extent or index is not an integer known at compile "
+                "time" +
+                brief(e.args[k]));
+          runtime[k - 1] = v;
+          indexes.push_back(1);
+          all_known = false;
+        }
+      }
+      if (all_known) {
+        map = builtin_slice_map(slice, shape_of(a, integer), indexes);
+      } else {
+        // The known positions join the runtime ones, so that Stan Math's
+        // checks of all of them run in its order and the static map at
+        // position 1 checks only the extents.
+        for (size_t k = 0; k < runtime.size(); ++k) {
+          if (runtime[k].v.valid() || !slice_position_axis(slice.slice, k))
+            continue;
+          runtime[k].v = b_.constant_i32((int32_t)indexes[k]);
+          indexes[k] = 1;
+        }
+        try {
+          map = builtin_slice_map(slice, shape_of(a, integer), indexes);
+        } catch (const std::exception&) {
+          // An extent fails a check that a position check might
+          // precede.
+          refuse_unknown_int(e.name + ": extents with a runtime position");
+        }
+        shift = slice_position_shift(e.name, slice.slice, a, indexes, runtime);
+      }
+    }
+  } catch (const Refuse&) {
+    throw;
+  } catch (const std::logic_error& error) {
+    if (!dynamic_cast<const std::domain_error*>(&error) &&
+        !dynamic_cast<const std::out_of_range*>(&error) &&
+        !dynamic_cast<const std::invalid_argument*>(&error))
+      refuse(e.name + ": " + error.what());
+    // Stan Math throws when the call runs, which in a region may be never;
+    // until then the value is an empty container of the declared type.
+    deferred_error(message_error_of(error), error.what());
+    Val empty;
+    empty.len = 0;
+    empty.is_int = integer;
+    empty.known = true;
+    const ViewKind leaf = leaf_of_unsized(e.unsized.leaf);
+    if (e.unsized.depth > 0) {
+      empty.kind = ViewKind::Array;
+      empty.leaf = leaf;
+      empty.dims.assign(e.unsized.depth + leaf_rank(leaf), 0);
+    } else if (leaf != ViewKind::Flat) {
+      empty.kind = leaf;
+    } else {
+      return known_scalar(0, integer);
+    }
+    return empty;
+  } catch (const std::exception& error) {
+    refuse(e.name + ": " + error.what());
+  }
+  Val out = shaped(Val{}, map.result);
+  out.is_int = integer;
+  if (out.scalar()) out.len = 1;
+  if (a.is_bounded()) {
+    if (map.kind == BuiltinSliceMap::Kind::Transpose) {
+      if (a.kind == ViewKind::Vector || a.kind == ViewKind::RowVector) {
+        out.v = a.v;
+        out.known = a.known;
+        out.kv = a.kv;
+        out.set_rt_rows(a.rt_rows());
+        out.set_rt_cols(ValueId{});
+        return out;
+      }
+      if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
+        const ValueId rt_r = active_rows(a);
+        const ValueId rt_c = active_cols(a);
+        Val t = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, a.cols,
+                                       a.rows, a.cols * a.rows, {}, a.is_int,
+                                       rt_c, rt_r);
+        if (a.len == 0) return t;
+        const ValueId av = materialize(a);
+        const ValueId zero_i = b_.constant_i32(0);
+        const ValueId src_ld = b_.constant_i32((int32_t)a.rows);
+        const ValueId dst_ld = b_.constant_i32((int32_t)a.cols);
+        const ValueId nonempty =
+            b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, rt_r, zero_i),
+                      b_.cmp(CmpOp::Gt, rt_c, zero_i));
+        t.v = b_.if_else(
+            nonempty,
+            [&] {
+              const ValueId rm1 =
+                  b_.binary(BinaryOp::ISub, rt_r, b_.constant_i32(1));
+              const ValueId cm1 =
+                  b_.binary(BinaryOp::ISub, rt_c, b_.constant_i32(1));
+              return std::vector<ValueId>{b_.for_loop(
+                  zero_i, cm1, {t.v},
+                  [&](ValueId j, const std::vector<ValueId>& outer_c) {
+                    const ValueId src_col =
+                        b_.binary(BinaryOp::IMul, j, src_ld);
+                    return std::vector<ValueId>{b_.for_loop(
+                        zero_i, rm1, {outer_c[0]},
+                        [&](ValueId i, const std::vector<ValueId>& inner_c) {
+                          const ValueId sidx =
+                              b_.binary(BinaryOp::IAdd, src_col, i);
+                          const ValueId didx = b_.binary(
+                              BinaryOp::IAdd,
+                              b_.binary(BinaryOp::IMul, i, dst_ld), j);
+                          return std::vector<ValueId>{b_.insert(
+                              inner_c[0], {didx}, b_.extract(av, {sidx}))};
+                        })[0]};
+                  })[0]};
+            },
+            [&] { return std::vector<ValueId>{t.v}; })[0];
+        return t;
+      }
+    }
+    if (builtin_slice_is_reshape(slice.slice) &&
+        map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len &&
+        a.kind != ViewKind::Matrix && out.kind != ViewKind::Matrix) {
+      out.v = a.v;
+      out.known = a.known;
+      out.kv = a.kv;
+      out.set_rt_rows(a.rt_rows());
+      out.set_rt_cols(ValueId{});
+      return out;
+    }
+    refuse(e.name + ": unsupported operation on bounded container");
+  }
+  if (builtin_slice_is_reshape(slice.slice) &&
+      map.kind == BuiltinSliceMap::Kind::Contiguous && map.count == a.len) {
+    out.v = a.v;
+    out.known = a.known;
+    out.kv = a.kv;
+    return out;
+  }
+  const auto source_cell = [&](int64_t k) -> int64_t {
+    switch (map.kind) {
+      case BuiltinSliceMap::Kind::Contiguous:
+        return map.offset + k;
+      case BuiltinSliceMap::Kind::Strided:
+        return map.offset + k * map.stride;
+      case BuiltinSliceMap::Kind::Transpose: {
+        const int64_t rows = map.result.dimensions[0];
+        const int64_t cols = map.result.dimensions[1];
+        return k / rows + cols * (k % rows);
+      }
+      case BuiltinSliceMap::Kind::Gather:
+        break;
+    }
+    return map.gather[(size_t)k];
+  };
+  Val src = a;
+  if (append) {
+    src.kind = ViewKind::Vector;
+    src.len = a.len + b.len;
+    if (a.known && b.known) {
+      src.kv.insert(src.kv.end(), b.kv.begin(), b.kv.end());
+    } else {
+      std::vector<ValueId> runs;
+      for (const Val* q : {&a, static_cast<const Val*>(&b)}) {
+        if (!q->scalar() && q->len == 0) continue;
+        ValueId v = materialize(*q);
+        if (q->scalar() && q->is_int) v = b_.cast(CastOp::ToF64, v);
+        runs.push_back(v);
+      }
+      src.known = false;
+      src.kv.clear();
+      src.v = runs.size() == 1 ? runs[0] : b_.concat(runs);
+    }
+  }
+  Selection sel;
+  for (int64_t k = 0; k < map.count; ++k) sel.offsets.push_back(source_cell(k));
+  sel.shift = shift;
+  sel.shape = out;
+  sel.collapsed = out.scalar();
+  if (src.scalar()) {
+    // A one-cell source (a scalar argument): every cell repeats it.
+    if (src.known) {
+      out.known = true;
+      out.kv.assign((size_t)map.count, src.kv[0]);
+      if (out.scalar()) out.kv.resize(1);
+      return out;
+    }
+    if (out.scalar()) {
+      out.v = src.v;
+      return out;
+    }
+    ValueId x = materialize(to_real(src));
+    out.v = b_.broadcast(x, Type::vec((int32_t)map.count));
+    return out;
+  }
+  return gather(src, sel);
+}
+
+Val Lowerer::call_builtin(const mir::Expr& e, const BuiltinSpec& builtin) {
+  if (builtin.shape == BuiltinShapePolicy::Ordering)
+    return builtin_kernel(e, builtin);
+  const bool integer = builtin.result == FunctionArgumentKind::Integer;
+  const uint16_t op = builtin.opcode;
+  // sort_asc and sort_desc of integers: the ordering kernel.
+  if (integer && op == OP_ORDERING) return builtin_kernel(e, builtin);
+  // The arguments that the branches below lower, for builtin_kernel.
+  std::vector<Val> lowered;
+  if (e.args.size() == 1) {
+    const Val a = expr(e.args[0]);
+    lowered = {a};
+    if (op == OP_TO_INT) {
+      if (a.is_int) return a;
+      if (a.known && a.scalar())
+        return fold_or_defer(
+            [&] {
+              return (double)evaluate_real_to_integer_builtin(builtin, a.kv[0]);
+            },
+            true);
+      // The graph's kernel: stan::math::to_int, with its message.
+      Val out = a;
+      out.is_int = true;
+      out.known = false;
+      out.kv.clear();
+      return kernel(OP_TO_INT, {a}, out, 0, 0x0, {}, "to_int");
+    }
+    if (integer) {
+      if (op == OP_NEG) return elementwise_unary(UnaryOp::INeg, 0, a, true);
+      if (op == OP_ABS) return elementwise_unary(UnaryOp::IAbs, 0, a, true);
+      refuse("integer function " + e.name);
+    }
+    // A double container's log is Eigen's packet log in Stan Math
+    // (packet_unary.hpp); a var's is libm's, element by element.
+    if (op == OP_LOGV && !a.scalar() && a.len > 1 && !autodiff(e.args[0])) {
+      int64_t unit = a.len;
+      if (a.kind == ViewKind::Array && !a.dims.empty()) {
+        const size_t rank = leaf_rank(a.leaf);
+        const size_t from =
+            rank == 0 ? a.dims.size() - 1
+                      : (a.dims.size() >= rank ? a.dims.size() - rank : 0);
+        unit = 1;
+        for (size_t d = from; d < a.dims.size(); ++d) unit *= a.dims[d];
+        if (unit <= 0 || a.len % unit != 0) unit = a.len;
+      }
+      Val out = to_real(a);
+      out.known = false;
+      out.kv.clear();
+      return kernel(op, {to_real(a)}, out, kPacketUnaryVariant, 0x0,
+                    {(int32_t)unit}, e.name);
+    }
+    switch (op) {
+      case OP_NEG:
+        return elementwise_unary(UnaryOp::Neg, 0, a, false);
+      case OP_EXPV:
+        return elementwise_unary(UnaryOp::Exp, 0, a, false);
+      case OP_LOGV:
+        return elementwise_unary(UnaryOp::Log, 0, a, false);
+      case OP_SQRT:
+        return elementwise_unary(UnaryOp::Sqrt, 0, a, false);
+      case OP_SQUARE:
+        return elementwise_unary(UnaryOp::Square, 0, a, false);
+      case OP_INV:
+        return elementwise_unary(UnaryOp::Inv, 0, a, false);
+      case OP_ABS:
+        return elementwise_unary(UnaryOp::Fabs, 0, a, false);
+      case OP_INV_LOGIT:
+        return elementwise_unary(UnaryOp::InvLogit, 0, a, false);
+      case OP_LOG1M:
+        return elementwise_unary(UnaryOp::Log1m, 0, a, false);
+      case OP_TANHV:
+        return elementwise_unary(UnaryOp::Tanh, 0, a, false);
+      default:
+        break;
+    }
+    // Table rows whose value and pullback are a native op's, bit for
+    // bit (unary_value, unary_pullback), lower to that op: generated code
+    // then computes them inline or with one libm call. log1p keeps Stan
+    // Math's domain check (aux kLog1pChecked).
+    switch (op) {
+      case OP_LOG1P:
+        return elementwise_unary(UnaryOp::Log1p, kLog1pChecked, a, false);
+      case OP_EXPM1:
+        return elementwise_unary(UnaryOp::Expm1, 0, a, false);
+      case OP_SIN:
+        return elementwise_unary(UnaryOp::Sin, 0, a, false);
+      case OP_COS:
+        return elementwise_unary(UnaryOp::Cos, 0, a, false);
+      case OP_TAN:
+        return elementwise_unary(UnaryOp::Tan, 0, a, false);
+      case OP_ASIN:
+        return elementwise_unary(UnaryOp::Asin, 0, a, false);
+      case OP_ACOS:
+        return elementwise_unary(UnaryOp::Acos, 0, a, false);
+      case OP_ATAN:
+        return elementwise_unary(UnaryOp::Atan, 0, a, false);
+      case OP_SINH:
+        return elementwise_unary(UnaryOp::Sinh, 0, a, false);
+      case OP_COSH:
+        return elementwise_unary(UnaryOp::Cosh, 0, a, false);
+      case OP_ERF:
+        return elementwise_unary(UnaryOp::Erf, 0, a, false);
+      case OP_ERFC:
+        return elementwise_unary(UnaryOp::Erfc, 0, a, false);
+      case OP_LGAMMA:
+        return elementwise_unary(UnaryOp::Lgamma, 0, a, false);
+      case OP_DIGAMMA:
+        return elementwise_unary(UnaryOp::Digamma, 0, a, false);
+      case OP_LOG1P_EXP:
+        return elementwise_unary(UnaryOp::Log1pExp, 0, a, false);
+      case OP_PHI:
+        return elementwise_unary(UnaryOp::Phi, 0, a, false);
+      case OP_INV_PHI:
+        return elementwise_unary(UnaryOp::InvPhi, 0, a, false);
+      default:
+        break;
+    }
+    if (is_table_unary(op))
+      return elementwise_unary(UnaryOp::Table, op, a, false);
+  } else if (e.args.size() == 2) {
+    const Val a = expr(e.args[0]), b = expr(e.args[1]);
+    lowered = {a, b};
+    std::optional<BinaryOp> bop;
+    uint8_t law = 0;
+    switch (op) {
+      case OP_ADD:
+        bop = integer ? BinaryOp::IAdd : BinaryOp::Add;
+        break;
+      case OP_SUB:
+        bop = integer ? BinaryOp::ISub : BinaryOp::Sub;
+        break;
+      case OP_MUL:
+        bop = integer ? BinaryOp::IMul : BinaryOp::Mul;
+        break;
+      case OP_DIV:
+        bop = integer ? BinaryOp::IDiv : BinaryOp::Div;
+        break;
+      case OP_POW:
+        if (autodiff(e.args[0]) && !autodiff(e.args[1]))
+          if (std::optional<Val> r = var_pow(a, b)) return *r;
+        bop = BinaryOp::Pow;
+        law = mir::pow_zero_base_law(e.args[0], e.args[1],
+                                     var_operand(e.args[1]));
+        break;
+      case OP_FMAX:
+      case OP_FMIN:
+        bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
+        law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                        (var_operand(e.args[1]) ? 2 : 0));
+        break;
+      case OP_LSE2:
+        bop = BinaryOp::LogSumExp;
+        break;
+      case OP_LOG_DIFF_EXP:
+        bop = BinaryOp::LogDiffExp;
+        break;
+      case OP_LMULTIPLY:
+        bop = BinaryOp::MultiplyLog;
+        break;
+      case OP_ATAN2:
+        bop = BinaryOp::Atan2;
+        break;
+      case OP_HYPOT:
+        bop = BinaryOp::Hypot;
+        break;
+      default:
+        break;
+    }
+    // Scalar lbeta is one op. Stan Math's lbeta checks that both
+    // arguments are nonnegative, so it may throw until prove_no_throw
+    // shows that they are.
+    if (op == OP_LBETA && a.scalar() && b.scalar() && !(a.known && b.known)) {
+      const ValueId x = materialize(to_real(a)), y = materialize(to_real(b));
+      Type out = Type::scalar(Elem::F64);
+      out.flags = (uint8_t)((m_.type(x).flags | m_.type(y).flags) & kStaticVar);
+      Val r = to_real(a);
+      r.known = false;
+      r.kv.clear();
+      r.v = b_.emit1(OpKind::Binary, (uint16_t)BinaryOp::Lbeta, {x, y}, out, 0,
+                     0, kMayThrow);
+      return r;
+    }
+    if (bop) {
+      // A vectorized binary builtin of arrays (pow, fmin, log_sum_exp,
+      // ...) is elementwise over the flat values, as for a vector: both
+      // operands have one shape, or one is a scalar.
+      if (!a.scalar() && !b.scalar() && !same_shape(a, b))
+        return view_mismatch(e, a, b);
+      if (integer && a.known && b.known && a.scalar() && b.scalar() &&
+          (op == OP_DIV || op == OP_ADD || op == OP_SUB || op == OP_MUL))
+        return fold_or_defer(
+            [&] {
+              return (double)evaluate_integer_binary_builtin(op, (int)a.kv[0],
+                                                             (int)b.kv[0]);
+            },
+            true);
+      return elementwise_binary(*bop, a, b, law, integer);
+    }
+    if (integer && a.known && b.known)
+      return int_elementwise(a, &b, [&](const Val& x, const Val* y) {
+        return fold_or_defer(
+            [&] {
+              return (double)evaluate_integer_binary_builtin(
+                  builtin, (int)x.kv[0], (int)y->kv[0]);
+            },
+            true);
+      });
+  }
+  return builtin_kernel(e, builtin, lowered.empty() ? nullptr : &lowered);
+}
+
+Val Lowerer::call_solve(const mir::Expr& e, const BuiltinSpec& solve) {
+  std::vector<Val> args;
+  for (const mir::Expr& a : e.args) {
+    Val v = to_real(expr(a));
+    if (v.is_bounded()) refuse(e.name + ": bounded container is not supported");
+    args.push_back(std::move(v));
+  }
+  BuiltinSolveMap map;
+  try {
+    map = builtin_solve_map(solve, shape_of(args[0], false),
+                            shape_of(args[1], false));
+  } catch (const std::invalid_argument& error) {
+    // Every overload of Stan Math's mdivide_left_tri_low runs
+    // check_square(A) first, so the error comes when the call runs,
+    // which may be never; the dividend stands in for the result. The
+    // other solves name their arguments differently across overloads
+    // and still refuse.
+    const Val& a = args[0];
+    if (e.name == "mdivide_left_tri_low" && a.kind == ViewKind::Matrix &&
+        a.rows != a.cols) {
+      deferred_error(MessageError::InvalidArgument,
+                     "mdivide_left_tri_low: Expecting a square matrix; "
+                     "rows of A (" +
+                         std::to_string(a.rows) + ") and columns of A (" +
+                         std::to_string(a.cols) + ") must match in size");
+      return args[1];
+    }
+    refuse(e.name + ": " + error.what());
+  }
+  const size_t dividend = solve.solve_left ? 1 : 0;
+  const bool divisor_active = var_operand(e.args[1 - dividend]);
+  const bool dividend_active = var_operand(e.args[dividend]);
+  const bool dm = args[dividend].kind == ViewKind::Matrix;
+  Val out = shaped(Val{}, map.result);
+  const uint8_t variant =
+      (uint8_t)(((divisor_active || dividend_active) ? 1u : 0u) |
+                (dm ? 0u : 2u) | (divisor_active ? 4u : 0u) |
+                (dividend_active ? 8u : 0u));
+  return kernel(solve.opcode, args, out, variant, solve.activity_mask,
+                {(int32_t)map.order, (int32_t)map.columns}, e.name);
+}
+
+Val Lowerer::call_binary_op(const mir::Expr& e) {
+  const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
+  if ((e.name == "Times__" || e.name == "multiply") &&
+      !mir::language_scalar(e.args[0]) && !mir::language_scalar(e.args[1])) {
+    const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
+    if (a.is_bounded() || b.is_bounded())
+      refuse(e.name + ": bounded container is not supported");
+    BuiltinProductMap map;
+    try {
+      map = builtin_product_map(shape_of(a, false), shape_of(b, false));
+    } catch (const std::invalid_argument& error) {
+      // After an error that this region always throws first (an earlier
+      // size mismatch, whose stand-in result can give this product the
+      // wrong shape), the product never runs, as in Stan: it takes a
+      // stand-in of the shape that its operands' kinds give. Outside a
+      // whole-model log_prob/write_array (standalone functions and
+      // prepare_data), defer StanMathError to runtime so preceding prints
+      // flush first.
+      if (!unreachable()) {
+        if (!whole_model_ && dynamic_cast<const StanMathError*>(&error))
+          deferred_error(MessageError::InvalidArgument, error.what());
+        else
+          refuse(builtin_error_message(e.name, error));
+      }
+      const int64_t rows = a.kind == ViewKind::Matrix ? a.rows : a.len;
+      const int64_t cols = b.kind == ViewKind::Matrix ? b.cols : b.len;
+      Val out;
+      if (a.kind == ViewKind::RowVector && b.kind == ViewKind::Vector) {
+        out.kind = ViewKind::Flat;
+        out.len = 1;
+      } else if (b.kind == ViewKind::Vector) {
+        out.kind = ViewKind::Vector;
+        out.len = rows;
+      } else if (a.kind == ViewKind::RowVector) {
+        out.kind = ViewKind::RowVector;
+        out.len = cols;
+      } else {
+        out.kind = ViewKind::Matrix;
+        out.rows = rows;
+        out.cols = cols;
+        out.len = rows * cols;
+      }
+      return filler(out);
+    }
+    Val out = shaped(Val{}, map.result);
+    if (out.scalar()) out.len = 1;
+    if (map.kind == BuiltinProductMap::Kind::Inner)
+      return kernel(OP_DOT, {a, b}, out, !any_autodiff(e) ? kDotEigen : 0, 0x3,
+                    {}, e.name);
+    if (map.kind == BuiltinProductMap::Kind::MatVec &&
+        !var_operand(e.args[0]) && b.kind == ViewKind::Vector)
+      return kernel(OP_MATVEC, {a, b}, out, 0, 0x2,
+                    {(int32_t)map.m, (int32_t)map.k}, e.name);
+    return kernel(OP_GEMM, {a, b}, out, 0, 0x3,
+                  {(int32_t)map.m, (int32_t)map.k, (int32_t)map.n}, e.name);
+  }
+  if (e.name == "diag_pre_multiply" || e.name == "diag_post_multiply") {
+    // Stan Math's own expressions (OP_DIAG_MULTIPLY), which keep its
+    // grouping of the reverse-mode row or column sums.
+    const bool pre = e.name == "diag_pre_multiply";
+    const Val a = to_real(expr(e.args[0])), b = to_real(expr(e.args[1]));
+    const Val& v = pre ? a : b;
+    const Val& m = pre ? b : a;
+    if (v.scalar() || v.kind == ViewKind::Array || v.kind == ViewKind::Matrix ||
+        m.kind != ViewKind::Matrix)
+      refuse(e.name + " of these types");
+    if ((pre ? m.rows : m.cols) != v.len)
+      refuse(e.name + ": the vector and the matrix do not conform");
+    Val out;
+    out.kind = ViewKind::Matrix;
+    out.rows = m.rows;
+    out.cols = m.cols;
+    out.len = m.len;
+    const uint8_t mask = (uint8_t)((autodiff(e.args[0]) ? 1 : 0) |
+                                   (autodiff(e.args[1]) ? 2 : 0));
+    return kernel(OP_DIAG_MULTIPLY, {a, b}, out, pre ? 0 : 1, mask,
+                  {(int32_t)m.rows, (int32_t)m.cols}, e.name);
+  }
+  const Val a = expr(e.args[0]), b = expr(e.args[1]);
+  if (const BuiltinSpec* pred =
+          shaped_builtin_spec(e.name, 2, BuiltinShapePolicy::Predicate)) {
+    switch (pred->predicate) {
+      case BuiltinPredicate::Gt:
+        return compare(CmpOp::Gt, a, b);
+      case BuiltinPredicate::Gte:
+        return compare(CmpOp::Ge, a, b);
+      case BuiltinPredicate::Lt:
+        return compare(CmpOp::Lt, a, b);
+      case BuiltinPredicate::Lte:
+        return compare(CmpOp::Le, a, b);
+      case BuiltinPredicate::Eq:
+        return compare(CmpOp::Eq, a, b);
+      case BuiltinPredicate::Neq:
+        return compare(CmpOp::Ne, a, b);
+      case BuiltinPredicate::And:
+      case BuiltinPredicate::Or: {
+        const Val x = compare(CmpOp::Ne, a, known_scalar(0, true));
+        const Val y = compare(CmpOp::Ne, b, known_scalar(0, true));
+        if (x.known && y.known) {
+          const bool both = x.kv[0] != 0 && y.kv[0] != 0;
+          const bool any = x.kv[0] != 0 || y.kv[0] != 0;
+          return known_scalar(
+              (pred->predicate == BuiltinPredicate::And ? both : any) ? 1 : 0,
+              true);
+        }
+        const ValueId xi = as_i1(x), yi = as_i1(y);
+        Val r;
+        r.is_int = true;
+        r.v = b_.cast(
+            CastOp::ToI32,
+            b_.binary(pred->predicate == BuiltinPredicate::And ? BinaryOp::And
+                                                               : BinaryOp::Or,
+                      xi, yi));
+        return r;
+      }
+      default:
+        break;
+    }
+  }
+  if (a.kind == ViewKind::Array || b.kind == ViewKind::Array)
+    refuse("array arithmetic in " + e.name);
+  if (!a.scalar() && !b.scalar() && !same_shape(a, b))
+    return view_mismatch(e, a, b);
+  std::optional<BinaryOp> op;
+  uint8_t law = 0;
+  if (e.name == "Plus__" || e.name == "add")
+    op = integer ? BinaryOp::IAdd : BinaryOp::Add;
+  else if (e.name == "Minus__" || e.name == "subtract")
+    op = integer ? BinaryOp::ISub : BinaryOp::Sub;
+  else if (e.name == "Times__" || e.name == "EltTimes__" ||
+           e.name == "multiply" || e.name == "elt_multiply")
+    op = integer ? BinaryOp::IMul : BinaryOp::Mul;
+  else if (e.name == "IntDivide__" || e.name == "Modulo__" ||
+           (e.name == "Divide__" && a.is_int && b.is_int && a.scalar() &&
+            b.scalar())) {
+    // Integer operators: stanc types a promoted result as real, but the
+    // operation is on the integers, and the promotion comes after.
+    if (!a.is_int || !b.is_int) refuse(e.name + " of a real operand");
+    const Val r = elementwise_binary(
+        e.name == "Modulo__" ? BinaryOp::IMod : BinaryOp::IDiv, a, b, 0, true);
+    return integer ? r : to_real(r);
+  } else if (e.name == "Divide__" || e.name == "EltDivide__" ||
+             e.name == "divide" || e.name == "elt_divide")
+    op = integer ? BinaryOp::IDiv : BinaryOp::Div;
+  else if (e.name == "Pow__" || e.name == "pow") {
+    op = BinaryOp::Pow;
+    law = mir::pow_zero_base_law(e.args[0], e.args[1], var_operand(e.args[1]));
+  } else if (e.name == "fmax" || e.name == "fmin") {
+    op = e.name == "fmax" ? BinaryOp::Fmax : BinaryOp::Fmin;
+    law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                    (var_operand(e.args[1]) ? 2 : 0));
+  } else if (e.name == "log_sum_exp") {
+    op = BinaryOp::LogSumExp;
+  } else if (e.name == "log_diff_exp") {
+    op = BinaryOp::LogDiffExp;
+  }
+  if (op) {
+    const bool int_op = *op == BinaryOp::IAdd || *op == BinaryOp::ISub ||
+                        *op == BinaryOp::IMul || *op == BinaryOp::IDiv ||
+                        *op == BinaryOp::IMod;
+    if (int_op && !integer) refuse("integer operator on reals");
+    if (*op == BinaryOp::Pow && autodiff(e.args[0]) && !autodiff(e.args[1]))
+      if (std::optional<Val> r = var_pow(a, b)) return *r;
+    return elementwise_binary(*op, a, b, law, int_op);
+  }
+  refuse("function " + e.name);
+}
+
+Val Lowerer::call_unary_op(const mir::Expr& e) {
+  const bool integer = mir::is_unsized(e, mir::UnsizedLeaf::Int);
+  const Val a = expr(e.args[0]);
+  if (e.name == "sum")
+    return sum(
+        integer ? a : to_real(a), integer,
+        autodiff(e.args[0]) ? SumGrouping::InOrder : SumGrouping::Compensated);
+  if (e.name == "prod" && integer) {
+    if (a.scalar()) return a;
+    if (a.len == 0) return known_scalar(1, true);
+    if (a.known && (int64_t)a.kv.size() == a.len) {
+      int acc = 1;
+      for (double x : a.kv) acc = int_arith(IntOp::Mul, acc, (int)x);
+      return known_scalar(acc, true);
+    }
+    Val r;
+    r.is_int = true;
+    const ValueId av = materialize(a);
+    if (a.len == 1) {
+      r.v = b_.cast(CastOp::ToI32, b_.extract(av, {b_.constant_i32(0)}));
+      return r;
+    }
+    r.v = b_.for_loop(b_.constant_i32(0), b_.constant_i32((int32_t)(a.len - 1)),
+                      {b_.constant_i32(1)},
+                      [&](ValueId i, const std::vector<ValueId>& carried) {
+                        const ValueId xi =
+                            b_.cast(CastOp::ToI32, b_.extract(av, {i}));
+                        return std::vector<ValueId>{
+                            b_.binary(BinaryOp::IMul, carried[0], xi)};
+                      })[0];
+    return r;
+  }
+  // OP_PROD_VEC multiplies a vector, row vector or real array in
+  // ascending order.
+  if (e.name == "prod" && !integer && !a.scalar() &&
+      (e.args[0].unsized.depth == 0 ||
+       (e.args[0].unsized.depth == 1 &&
+        e.args[0].unsized.leaf == mir::UnsizedLeaf::Real))) {
+    const Val x = to_real(a);
+    if (x.len == 0) return known_scalar(1.0, false);
+    return kernel(OP_PROD_VEC, {x}, Val{}, 0, 0x1, {}, "prod");
+  }
+  if (e.name == "log_sum_exp") {
+    if (a.scalar()) return to_real(a);
+    if (a.len == 0)
+      return known_scalar(-std::numeric_limits<double>::infinity(), false);
+    Val r;
+    r.v = b_.reduce(ReduceOp::LogSumExp, as_real(a));
+    return r;
+  }
+  if (const BuiltinSpec* pred =
+          shaped_builtin_spec(e.name, 1, BuiltinShapePolicy::Predicate)) {
+    if (!a.scalar()) refuse(e.name + " of a container");
+    switch (pred->predicate) {
+      case BuiltinPredicate::Negation:
+        return compare(CmpOp::Eq, a, known_scalar(0, true));
+      case BuiltinPredicate::IntStep:
+        return compare(CmpOp::Gt, a, known_scalar(0, true));
+      case BuiltinPredicate::IsNan: {
+        if (a.known) return known_scalar(std::isnan(a.kv[0]) ? 1 : 0, true);
+        const ValueId x = as_real(a);
+        Val r;
+        r.is_int = true;
+        r.v = b_.cast(CastOp::ToI32, b_.cmp(CmpOp::Ne, x, x));
+        return r;
+      }
+      case BuiltinPredicate::IsInf: {
+        if (a.known) return known_scalar(std::isinf(a.kv[0]) ? 1 : 0, true);
+        const ValueId x = b_.unary(UnaryOp::Fabs, as_real(a));
+        Val r;
+        r.is_int = true;
+        r.v = b_.cast(
+            CastOp::ToI32,
+            b_.cmp(CmpOp::Eq, x,
+                   b_.constant(std::numeric_limits<double>::infinity())));
+        return r;
+      }
+      default:
+        break;
+    }
+  }
+  if (e.name == "PMinus__")
+    return elementwise_unary(integer ? UnaryOp::INeg : UnaryOp::Neg, 0, a,
+                             integer);
+  // plus, and its operator spelling, are the identity on every shape.
+  if (e.name == "PPlus__" || e.name == "plus") return a;
+  static const std::pair<const char*, UnaryOp> kUnary[] = {
+      {"exp", UnaryOp::Exp},    {"log", UnaryOp::Log},
+      {"sqrt", UnaryOp::Sqrt},  {"square", UnaryOp::Square},
+      {"inv", UnaryOp::Inv},    {"fabs", UnaryOp::Fabs},
+      {"abs", UnaryOp::Fabs},   {"inv_logit", UnaryOp::InvLogit},
+      {"log1m", UnaryOp::Log1m}};
+  for (const auto& entry : kUnary)
+    if (e.name == entry.first) {
+      if (integer && entry.second == UnaryOp::Fabs)
+        return elementwise_unary(UnaryOp::IAbs, 0, a, true);
+      return elementwise_unary(entry.second, 0, a, false);
+    }
   refuse("function " + e.name);
 }
 

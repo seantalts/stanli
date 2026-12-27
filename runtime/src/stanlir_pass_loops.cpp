@@ -236,22 +236,10 @@ int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
 
 // Whether density `opcode` accepts every finite value of its argument `k`:
 // that argument's only check is Stan Math's check_not_nan or check_finite
-// (the random variable and the location of normal_lpdf, cauchy_lpdf and
-// student_t_lpdf; density_fused.cpp). Whether such a call throws then does
-// not depend on the finite values that it reads there.
+// (density_fused.cpp). Whether such a call throws then does not depend on the
+// finite values that it reads there.
 bool accepts_any_finite(uint16_t opcode, int k) {
-  switch (opcode) {
-    case OP_NORMAL_LPDF:
-    case OP_CAUCHY_LPDF:
-      return k == 0 || k == 1;
-    case OP_STUDENT_T_LPDF:
-      return k == 0 || k == 2;
-    case OP_BERNOULLI_LOGIT_LPMF:
-    case OP_POISSON_LOG_LPMF:
-      return k == 0;
-    default:
-      return false;
-  }
+  return density_accepts_any_finite(opcode, k);
 }
 
 // The elements of `v` when they are constants or the module's data.
