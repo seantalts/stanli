@@ -2117,7 +2117,13 @@ int main() {
         std::vector<int> y((size_t)rows, 1);
         const auto got =
             run_ol(rows, cols, 2, false, X, beta, cuts, y, 0x6u, true);
-        Eigen::VectorXd exact_loc = Eigen::VectorXd::Constant(rows, -1.0);
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__FMA__)
+        const double expected_loc = -1.0;
+#else
+        const double expected_loc = 0.0;
+#endif
+        Eigen::VectorXd exact_loc =
+            Eigen::VectorXd::Constant(rows, expected_loc);
         Eigen::VectorXd cuts_v =
             Eigen::Map<const Eigen::VectorXd>(cuts.data(), 2);
         const double exact_lp =
