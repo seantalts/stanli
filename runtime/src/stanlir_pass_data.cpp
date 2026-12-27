@@ -64,30 +64,6 @@ namespace {
   return pd_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.begin(),
                         outs.size(), aux, law, flags);
 }
-[[gnu::noinline]] OpId pd_add_op_vv(Module& m, OpKind kind, uint16_t sub,
-                                    const std::vector<ValueId>& ins,
-                                    const std::vector<ValueId>& outs,
-                                    uint32_t aux = 0, uint8_t law = 0,
-                                    uint8_t flags = 0) {
-  return pd_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.data(),
-                        outs.size(), aux, law, flags);
-}
-[[gnu::noinline]] OpId pd_add_op_vi(Module& m, OpKind kind, uint16_t sub,
-                                    const std::vector<ValueId>& ins,
-                                    std::initializer_list<ValueId> outs,
-                                    uint32_t aux = 0, uint8_t law = 0,
-                                    uint8_t flags = 0) {
-  return pd_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.begin(),
-                        outs.size(), aux, law, flags);
-}
-[[gnu::noinline]] OpId pd_add_op_iv(Module& m, OpKind kind, uint16_t sub,
-                                    std::initializer_list<ValueId> ins,
-                                    const std::vector<ValueId>& outs,
-                                    uint32_t aux = 0, uint8_t law = 0,
-                                    uint8_t flags = 0) {
-  return pd_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.data(),
-                        outs.size(), aux, law, flags);
-}
 [[gnu::noinline]] OpId pd_const_op_for(Module& m, ValueId y, const double* x) {
   const uint32_t at = (uint32_t)m.pool.size();
   const std::vector<double> tmp(x, x + m.type(y).size());
@@ -218,6 +194,84 @@ void splice_before_ops(Module& m, const FnInfo& I,
     }
     m.region(r).ops = std::move(out);
   }
+}
+
+inline bool is_scalar_f64(const Module& m, ValueId v) {
+  return len(m, v) == 1 && f64(m, v);
+}
+
+inline bool is_scalar_f64_binop(const Module& m, const Op& def, BinaryOp bop) {
+  return def.kind == OpKind::Binary && (BinaryOp)def.sub == bop &&
+         def.law == 0 && def.n_in == 2 && is_scalar_f64(m, m.in(def, 0)) &&
+         is_scalar_f64(m, m.in(def, 1));
+}
+
+inline bool is_loop_inv_val(const FnInfo& I, RegionId body_r, ValueId v) {
+  const RegionId r = I.region_of(v);
+  return r.valid() && !I.within(r, body_r);
+}
+
+inline bool has_target_add_op(const Module& m, const Region& body) {
+  for (OpId oi : body.ops)
+    if (m.op(oi).kind == OpKind::TargetAdd) return true;
+  return false;
+}
+
+bool match_countable_for(const Module& m, const FnInfo& I, const Op& loop,
+                         int64_t* lo, int64_t* hi, int64_t* trips) {
+  if (loop.kind != OpKind::For ||
+      (loop.law & (kForReverse | kLoopPushTrip)) != 0 || loop.n_regions != 1 ||
+      !for_bounds(m, I, loop, lo, hi) || *hi < *lo)
+    return false;
+  *trips = *hi - *lo + 1;
+  return true;
+}
+
+bool decode_gather_indices(const double* p, int64_t total_ny, int64_t nx,
+                           const vector<uint8_t>& visited_mask,
+                           vector<int32_t>& at) {
+  at.assign((size_t)total_ny, 0);
+  for (int64_t k = 0; k < total_ny; ++k) {
+    if (!visited_mask.empty() && !visited_mask[(size_t)k]) continue;
+    const auto j = narrow<int32_t>(p[k]);
+    if (!j || *j < 0 || *j >= nx) return false;
+    at[(size_t)k] = *j;
+  }
+  return true;
+}
+
+ValueId emit_i32_const_vec(Module& m, vector<OpId>& out,
+                           const vector<int32_t>& vals) {
+  vector<double> d(vals.begin(), vals.end());
+  const auto c =
+      pd_new_const(m, Type::vec((int32_t)vals.size(), Elem::I32), d.data());
+  out.push_back(c.first);
+  return c.second;
+}
+
+inline bool is_block_for_loop(const Module& m, const Op& op) {
+  return op.kind == OpKind::For && op.n_out == 0 && op.n_regions == 1 &&
+         (op.law & kForBlock) != 0 && (op.law & kForReverse) == 0 &&
+         (op.law & kLoopPushTrip) == 0 &&
+         m.region(op.region_id(0)).args.size() == 1 &&
+         m.region(op.region_id(0)).ops.size() <= 64;
+}
+
+void replace_region_ops_at(vector<OpId>& rops, size_t emit_pos,
+                           std::initializer_list<OpId> emitted, size_t drop_a,
+                           size_t drop_b = ~size_t{0}) {
+  vector<OpId> out;
+  out.reserve(rops.size() + emitted.size());
+  for (size_t q = 0; q < rops.size(); ++q) {
+    if (q == emit_pos) {
+      out.insert(out.end(), emitted.begin(), emitted.end());
+    } else if (q == drop_a || q == drop_b) {
+      continue;
+    } else {
+      out.push_back(rops[q]);
+    }
+  }
+  rops = std::move(out);
 }
 }  // namespace
 
@@ -1052,11 +1106,14 @@ static double bounded_max_abs_rec(const Module& m, const FnInfo& I, ValueId v,
     if (e == Elem::I1) return 1.0;
     if (e == Elem::I32) return 2147483648.0;
   }
-  if (op.kind == OpKind::Select && op.n_in == 3) {
-    const double a = bounded_max_abs_rec(m, I, m.in(op, 1), depth + 1);
-    const double c = bounded_max_abs_rec(m, I, m.in(op, 2), depth + 1);
-    return (std::isfinite(a) && std::isfinite(c)) ? std::max(a, c) : INFINITY;
-  }
+  auto pair_max = [&](ValueId a, ValueId c) {
+    const double ba = bounded_max_abs_rec(m, I, a, depth + 1);
+    const double bc = bounded_max_abs_rec(m, I, c, depth + 1);
+    return (std::isfinite(ba) && std::isfinite(bc)) ? std::max(ba, bc)
+                                                    : INFINITY;
+  };
+  if (op.kind == OpKind::Select && op.n_in == 3)
+    return pair_max(m.in(op, 1), m.in(op, 2));
   if (op.kind == OpKind::If && op.n_regions == 2) {
     int slot = -1;
     for (int j = 0; j < op.n_out; ++j)
@@ -1064,12 +1121,8 @@ static double bounded_max_abs_rec(const Module& m, const FnInfo& I, ValueId v,
     if (slot >= 0) {
       const auto y0 = yield_of(m, m.region(op.region_id(0)));
       const auto y1 = yield_of(m, m.region(op.region_id(1)));
-      if (y0 && y1 && slot < y0->n_in && slot < y1->n_in) {
-        const double a = bounded_max_abs_rec(m, I, m.in(*y0, slot), depth + 1);
-        const double c = bounded_max_abs_rec(m, I, m.in(*y1, slot), depth + 1);
-        return (std::isfinite(a) && std::isfinite(c)) ? std::max(a, c)
-                                                      : INFINITY;
-      }
+      if (y0 && y1 && slot < y0->n_in && slot < y1->n_in)
+        return pair_max(m.in(*y0, slot), m.in(*y1, slot));
     }
   }
   if (op.kind == OpKind::Unary && op.n_in == 1 &&
@@ -1172,13 +1225,10 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
-      int64_t lo = 0, hi = -1;
-      if (loop.kind != OpKind::For || loop.n_out != 0 ||
-          (loop.law & (kForReverse | kLoopPushTrip)) != 0 ||
-          loop.n_regions != 1 || !for_bounds(m, I, loop, &lo, &hi) || hi < lo)
+      int64_t lo = 0, hi = -1, N = 0;
+      if (loop.n_out != 0 || !match_countable_for(m, I, loop, &lo, &hi, &N) ||
+          N > kMaxFoldTrips)
         continue;
-      const int64_t N = hi - lo + 1;
-      if (N < 1 || N > kMaxFoldTrips) continue;
       const RegionId body_r = loop.region_id(0);
       const Region& body = m.region(body_r);
       if (body.args.size() != 1 || body.ops.empty()) continue;
@@ -1186,17 +1236,11 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           m.op(body.ops.back()).n_in != 0)
         continue;
       if (!loop_body_safe_for_target_fold(m, body_r)) continue;
-
-      int n_target_adds = 0;
-      for (OpId oi : body.ops) {
-        if (m.op(oi).kind == OpKind::TargetAdd) ++n_target_adds;
-      }
-      if (n_target_adds == 0) continue;
+      if (!has_target_add_op(m, body)) continue;
 
       const ValueId iv = body.args[0];
       const auto is_loop_inv = [&](ValueId v) -> bool {
-        const RegionId r = I.region_of(v);
-        return r.valid() && !I.within(r, body_r);
+        return is_loop_inv_val(I, body_r, v);
       };
 
       LoopPlan plan;
@@ -1276,12 +1320,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             const OpId def_id = I.def(v);
             if (def_id.valid()) {
               const Op def = m.op(def_id);
-              if (def.law == 0 && len(m, v) == 1 && f64(m, v)) {
-                if (def.kind == OpKind::Binary && def.n_in == 2 &&
-                    len(m, m.in(def, 0)) == 1 && len(m, m.in(def, 1)) == 1 &&
-                    f64(m, m.in(def, 0)) && f64(m, m.in(def, 1)) &&
-                    ((BinaryOp)def.sub == BinaryOp::Add ||
-                     (BinaryOp)def.sub == BinaryOp::Sub)) {
+              if (def.law == 0 && is_scalar_f64(m, v)) {
+                if (is_scalar_f64_binop(m, def, BinaryOp::Add) ||
+                    is_scalar_f64_binop(m, def, BinaryOp::Sub)) {
                   if (leaf_count >= kMaxFlattenLeaves) {
                     expand_aborted = true;
                     break;
@@ -1367,11 +1408,15 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             //   - mixed_sign (Fast only): inv provably finite and bounded for
             //     scaling by sum(|d[i]|) so no per-trip product or partial sum
             //     can overflow to +/-Inf.
-            if (def.kind == OpKind::Binary &&
-                (BinaryOp)def.sub == BinaryOp::Mul && def.law == 0 &&
-                def.n_in == 2 && len(m, m.in(def, 0)) == 1 &&
-                len(m, m.in(def, 1)) == 1 && f64(m, m.in(def, 0)) &&
-                f64(m, m.in(def, 1))) {
+            auto push_split_terms = [&](ValueId inv, double hi_c, double lo_c,
+                                        bool active0, bool is_lm, bool neg_lm) {
+              for (double c : {hi_c, lo_c}) {
+                if (c == 0.0) continue;
+                local_hoisted.push_back({false, inv, (!is_lm && neg) ? -c : c,
+                                         op.flags, active0, is_lm, neg_lm});
+              }
+            };
+            if (is_scalar_f64_binop(m, def, BinaryOp::Mul)) {
               const ValueId a = m.in(def, 0), b = m.in(def, 1);
               const bool a_inv = is_loop_inv(a), b_inv = is_loop_inv(b);
               if (a_inv != b_inv) {
@@ -1399,18 +1444,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                   if (ds.sum != 0.0 || ds.comp != 0.0) {
                     double hi_c = ds.sum;
                     double lo_c = std::isfinite(ds.comp) ? ds.comp : 0.0;
-                    bool ok_split = pd_split_same_sign(hi_c, lo_c, !inv_finite);
-                    if (ok_split) {
-                      if (hi_c != 0.0) {
-                        const double coeff = neg ? -hi_c : hi_c;
-                        local_hoisted.push_back(
-                            {false, inv, coeff, op.flags, true});
-                      }
-                      if (lo_c != 0.0) {
-                        const double coeff = neg ? -lo_c : lo_c;
-                        local_hoisted.push_back(
-                            {false, inv, coeff, op.flags, true});
-                      }
+                    if (pd_split_same_sign(hi_c, lo_c, !inv_finite)) {
+                      push_split_terms(inv, hi_c, lo_c, true, false, false);
                       leaf.folded = true;
                       ++local_folded;
                       continue;
@@ -1427,11 +1462,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             // kMaxSafeScaledAbs. Preserves exact scalar std::log(inv) (0 ULP),
             // reverse-mode gradients (sum_d / inv), and all edge cases
             // (inv == 0, +inf, < 0, NaN, all-zero d, mixed zero/nonzero d).
-            if (def.kind == OpKind::Binary &&
-                (BinaryOp)def.sub == BinaryOp::MultiplyLog && def.law == 0 &&
-                def.n_in == 2 && len(m, m.in(def, 0)) == 1 &&
-                len(m, m.in(def, 1)) == 1 && f64(m, m.in(def, 0)) &&
-                f64(m, m.in(def, 1))) {
+            if (is_scalar_f64_binop(m, def, BinaryOp::MultiplyLog)) {
               const ValueId a = m.in(def, 0), b = m.in(def, 1);
               if (!is_loop_inv(a) && is_loop_inv(b)) {
                 const DataEvalSummary ds =
@@ -1456,8 +1487,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                         prove_prop_at(m, I, li, b, ValProp::Finite) &&
                         prove_bound_at(m, I, li, b, /*is_lower=*/true, 0.0,
                                        /*strict=*/true);
-                    const bool ok_split = pd_split_same_sign(hi_c, lo_c, true);
-                    if (ok_split) {
+                    if (pd_split_same_sign(hi_c, lo_c, true)) {
                       // If any d[i] == 0 and inv is not proven strictly
                       // positive & finite, keep one lmultiply(0.0, inv) to
                       // preserve 0 * log(+inf) = NaN and 0 / 0 = NaN gradient.
@@ -1468,14 +1498,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
                         local_hoisted.push_back({false, b, 0.0, op.flags,
                                                  !ds.first_true, true, neg});
                       }
-                      if (hi_c != 0.0) {
-                        local_hoisted.push_back({false, b, hi_c, op.flags,
-                                                 ds.first_true, true, neg});
-                      }
-                      if (lo_c != 0.0) {
-                        local_hoisted.push_back({false, b, lo_c, op.flags,
-                                                 ds.first_true, true, neg});
-                      }
+                      push_split_terms(b, hi_c, lo_c, ds.first_true, true, neg);
                       leaf.folded = true;
                       ++local_folded;
                       continue;
@@ -1725,56 +1748,39 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     // kCompensated so lp + lp_comp accumulates every target increment
     // symmetrically via compensated summation.
     vector<OpId> pre;
+    auto emit_const = [&](double c) {
+      const ValueId cv = pd_add_value(m, scalar_f64(false));
+      pre.push_back(pd_const_op_for(m, cv, &c));
+      return cv;
+    };
+    auto emit_neg = [&](vector<OpId>& seq, ValueId v) {
+      return pd_emit_val_op(m, seq, OpKind::Unary, (uint16_t)UnaryOp::Neg, {v},
+                            scalar_f64(is_var(v)));
+    };
     for (const HoistedTerm& ht : plan.hoisted) {
-      const uint8_t hflags = ht.flags | fn_comp_flag;
-      if (ht.is_const) {
-        const ValueId cv = pd_add_value(m, scalar_f64(false));
-        pre.push_back(pd_const_op_for(m, cv, &ht.coeff));
-        pre.push_back(
-            pd_add_op(m, OpKind::TargetAdd, 0, {cv}, {}, 0, 0, hflags));
-        continue;
-      }
-      if (ht.is_lmultiply) {
-        const ValueId cv = pd_add_value(m, scalar_f64(false));
-        pre.push_back(pd_const_op_for(m, cv, &ht.coeff));
-        const ValueId ml = pd_emit_val_op(
-            m, pre, OpKind::Binary, (uint16_t)BinaryOp::MultiplyLog,
-            {cv, ht.inv}, scalar_f64(is_var(ht.inv)));
-        ValueId term = ml;
-        if (ht.neg_lmultiply) {
-          const ValueId nv =
-              pd_emit_val_op(m, pre, OpKind::Unary, (uint16_t)UnaryOp::Neg,
-                             {term}, scalar_f64(is_var(term)));
-          term = nv;
-        }
-        pre.push_back(
-            pd_add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
-        continue;
-      }
       ValueId term = ht.inv;
-      if (ht.coeff == -1.0) {
-        const ValueId nv =
-            pd_emit_val_op(m, pre, OpKind::Unary, (uint16_t)UnaryOp::Neg,
-                           {term}, scalar_f64(is_var(term)));
-        term = nv;
+      if (ht.is_const) {
+        term = emit_const(ht.coeff);
+      } else if (ht.is_lmultiply) {
+        const ValueId cv = emit_const(ht.coeff);
+        term = pd_emit_val_op(m, pre, OpKind::Binary,
+                              (uint16_t)BinaryOp::MultiplyLog, {cv, ht.inv},
+                              scalar_f64(is_var(ht.inv)));
+        if (ht.neg_lmultiply) term = emit_neg(pre, term);
+      } else if (ht.coeff == -1.0) {
+        term = emit_neg(pre, term);
       } else if (ht.coeff != 1.0) {
-        const ValueId cv = pd_add_value(m, scalar_f64(false));
-        pre.push_back(pd_const_op_for(m, cv, &ht.coeff));
-        const ValueId pv =
-            pd_emit_val_op(m, pre, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                           {cv, term}, scalar_f64(is_var(term)));
-        term = pv;
+        const ValueId cv = emit_const(ht.coeff);
+        term = pd_emit_val_op(m, pre, OpKind::Binary, (uint16_t)BinaryOp::Mul,
+                              {cv, term}, scalar_f64(is_var(term)));
       }
-      pre.push_back(
-          pd_add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
+      pre.push_back(pd_add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0,
+                              ht.flags | fn_comp_flag));
     }
     pre_loop_ops[plan.loop_op.v] = std::move(pre);
 
     for (const TargetRewrite& tr : plan.target_rewrites) {
       vector<OpId> seq;
-      // Reconstruct the residual bottom-up (children always have higher
-      // indices than their parent), preserving the exact original AST grouping
-      // and reusing original SSA values for every untouched subtree.
       const size_t n_nodes = tr.tree.size();
       vector<ValueId> rebuilt(n_nodes);
       vector<uint8_t> has_val(n_nodes, 0);
@@ -1789,56 +1795,30 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
           const int c = node.left;
           if (!has_val[(size_t)c]) continue;
           has_val[(size_t)idx] = 1;
-          if (rebuilt[(size_t)c] == tr.tree[(size_t)c].orig) {
-            rebuilt[(size_t)idx] = node.orig;
-          } else {
-            const ValueId nv = pd_emit_val_op(
-                m, seq, OpKind::Unary, (uint16_t)UnaryOp::Neg,
-                {rebuilt[(size_t)c]}, scalar_f64(is_var(rebuilt[(size_t)c])));
-            rebuilt[(size_t)idx] = nv;
-          }
+          rebuilt[(size_t)idx] = (rebuilt[(size_t)c] == tr.tree[(size_t)c].orig)
+                                     ? node.orig
+                                     : emit_neg(seq, rebuilt[(size_t)c]);
         } else {
           const int l = node.left, r = node.right;
           const bool hl = has_val[(size_t)l] != 0;
           const bool hr = has_val[(size_t)r] != 0;
           if (!hl && !hr) continue;
           has_val[(size_t)idx] = 1;
-          if (node.kind == TreeNodeKind::Add) {
-            if (!hl) {
-              rebuilt[(size_t)idx] = rebuilt[(size_t)r];
-            } else if (!hr) {
-              rebuilt[(size_t)idx] = rebuilt[(size_t)l];
-            } else if (rebuilt[(size_t)l] == tr.tree[(size_t)l].orig &&
-                       rebuilt[(size_t)r] == tr.tree[(size_t)r].orig) {
-              rebuilt[(size_t)idx] = node.orig;
-            } else {
-              const ValueId lv = rebuilt[(size_t)l];
-              const ValueId rv = rebuilt[(size_t)r];
-              const ValueId nv = pd_emit_val_op(
-                  m, seq, OpKind::Binary, (uint16_t)BinaryOp::Add, {lv, rv},
-                  scalar_f64(is_var(lv) || is_var(rv)));
-              rebuilt[(size_t)idx] = nv;
-            }
-          } else {  // TreeNodeKind::Sub
-            if (!hr) {
-              rebuilt[(size_t)idx] = rebuilt[(size_t)l];
-            } else if (!hl) {
-              const ValueId rv = rebuilt[(size_t)r];
-              const ValueId nv =
-                  pd_emit_val_op(m, seq, OpKind::Unary, (uint16_t)UnaryOp::Neg,
-                                 {rv}, scalar_f64(is_var(rv)));
-              rebuilt[(size_t)idx] = nv;
-            } else if (rebuilt[(size_t)l] == tr.tree[(size_t)l].orig &&
-                       rebuilt[(size_t)r] == tr.tree[(size_t)r].orig) {
-              rebuilt[(size_t)idx] = node.orig;
-            } else {
-              const ValueId lv = rebuilt[(size_t)l];
-              const ValueId rv = rebuilt[(size_t)r];
-              const ValueId nv = pd_emit_val_op(
-                  m, seq, OpKind::Binary, (uint16_t)BinaryOp::Sub, {lv, rv},
-                  scalar_f64(is_var(lv) || is_var(rv)));
-              rebuilt[(size_t)idx] = nv;
-            }
+          const bool is_sub = (node.kind == TreeNodeKind::Sub);
+          if (!hr) {
+            rebuilt[(size_t)idx] = rebuilt[(size_t)l];
+          } else if (!hl) {
+            rebuilt[(size_t)idx] =
+                is_sub ? emit_neg(seq, rebuilt[(size_t)r]) : rebuilt[(size_t)r];
+          } else if (rebuilt[(size_t)l] == tr.tree[(size_t)l].orig &&
+                     rebuilt[(size_t)r] == tr.tree[(size_t)r].orig) {
+            rebuilt[(size_t)idx] = node.orig;
+          } else {
+            const ValueId lv = rebuilt[(size_t)l], rv = rebuilt[(size_t)r];
+            rebuilt[(size_t)idx] = pd_emit_val_op(
+                m, seq, OpKind::Binary,
+                (uint16_t)(is_sub ? BinaryOp::Sub : BinaryOp::Add), {lv, rv},
+                scalar_f64(is_var(lv) || is_var(rv)));
           }
         }
       }
@@ -2050,15 +2030,10 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
 
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
-    int64_t lo = 0, hi = -1;
-    if (loop.kind != OpKind::For || (loop.n_out != 1 && loop.n_out != 2) ||
-        (loop.law & (kForReverse | kLoopPushTrip)) != 0 ||
-        loop.n_regions != 1 || !for_bounds(m, I, loop, &lo, &hi) || hi < lo)
+    int64_t lo = 0, hi = -1, N = 0;
+    if ((loop.n_out != 1 && loop.n_out != 2) ||
+        !match_countable_for(m, I, loop, &lo, &hi, &N) || N < 2)
       continue;
-    const int64_t N = hi - lo + 1;
-    // Strictly require N > 0 (and >= 2 to fold a real loop) so `0 * inf`
-    // can never be introduced.
-    if (N < 2) continue;
     const RegionId body_r = loop.region_id(0);
     const Region& body = m.region(body_r);
     if (body.ops.empty()) continue;
@@ -2092,18 +2067,10 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
       is_twosum = true;
     }
 
-    if (len(m, term) != 1 || !f64(m, term)) continue;
-    const RegionId tr = I.region_of(term);
-    if (!tr.valid() || I.within(tr, body_r)) continue;
-    if (!loop_body_safe_for_target_fold(m, body_r)) continue;
-    bool has_ta = false;
-    for (OpId oi : body.ops) {
-      if (m.op(oi).kind == OpKind::TargetAdd) {
-        has_ta = true;
-        break;
-      }
-    }
-    if (has_ta) continue;
+    if (!is_scalar_f64(m, term) || !is_loop_inv_val(I, body_r, term)) continue;
+    if (!loop_body_safe_for_target_fold(m, body_r) ||
+        has_target_add_op(m, body))
+      continue;
     if (!provably_bounded_for_scale(m, I, term, (double)N)) continue;
     const RegionId parent_r =
         li.v < I.op_region.size() ? I.op_region[li.v] : RegionId{};
@@ -2195,14 +2162,10 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
     for (OpId li : I.ops) {
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
-      int64_t lo = 0, hi = -1;
-      if (loop.kind != OpKind::For || loop.n_out != 1 || loop.n_in != 3 ||
-          loop.n_regions != 1 ||
-          (loop.law & (kForReverse | kLoopPushTrip)) != 0 ||
-          !for_bounds(m, I, loop, &lo, &hi) || hi < lo)
+      int64_t lo = 0, hi = -1, N = 0;
+      if (loop.n_out != 1 || loop.n_in != 3 ||
+          !match_countable_for(m, I, loop, &lo, &hi, &N) || N > kMaxFoldTrips)
         continue;
-      const int64_t N = hi - lo + 1;
-      if (N < 1 || N > kMaxFoldTrips) continue;
       const ValueId out = m.out(loop, 0);
       const ValueId init = m.in(loop, 2);
       if (len(m, out) != 1 || m.type(out).elem != Elem::I1 ||
@@ -2249,33 +2212,39 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
         continue;
 
       const auto is_loop_inv = [&](ValueId v) -> bool {
-        const RegionId r = I.region_of(v);
-        return r.valid() && !I.within(r, body_r);
+        return is_loop_inv_val(I, body_r, v);
+      };
+
+      const auto flatten_bool = [&](BinaryOp bop, ValueId root,
+                                    auto&& emit) -> bool {
+        vector<ValueId> stack = {root};
+        size_t emitted = 0;
+        while (!stack.empty()) {
+          const ValueId v = stack.back();
+          stack.pop_back();
+          if (emitted + stack.size() > kMaxTerms) return false;
+          const OpId d = I.def(v);
+          if (d.valid() && I.region_of(v) == body_r) {
+            const Op dop = m.op(d);
+            if (dop.kind == OpKind::Binary && (BinaryOp)dop.sub == bop &&
+                dop.n_in == 2) {
+              stack.push_back(m.in(dop, 1));
+              stack.push_back(m.in(dop, 0));
+              continue;
+            }
+          }
+          if (!emit(v)) return false;
+          ++emitted;
+        }
+        return true;
       };
 
       // Flatten `term` over BinaryOp::Or inside body_r.
       vector<ValueId> disjuncts;
-      vector<ValueId> stack = {term};
-      bool ok = true;
-      while (!stack.empty()) {
-        const ValueId v = stack.back();
-        stack.pop_back();
-        if (disjuncts.size() + stack.size() > kMaxTerms) {
-          ok = false;
-          break;
-        }
-        const OpId d = I.def(v);
-        if (d.valid() && I.region_of(v) == body_r) {
-          const Op dop = m.op(d);
-          if (dop.kind == OpKind::Binary && (BinaryOp)dop.sub == BinaryOp::Or &&
-              dop.n_in == 2) {
-            stack.push_back(m.in(dop, 1));
-            stack.push_back(m.in(dop, 0));
-            continue;
-          }
-        }
+      bool ok = flatten_bool(BinaryOp::Or, term, [&](ValueId v) {
         disjuncts.push_back(v);
-      }
+        return true;
+      });
       if (!ok || disjuncts.empty()) continue;
 
       OrPlan plan;
@@ -2288,37 +2257,17 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
         // Flatten each disjunct over BinaryOp::And inside body_r.
         vector<ValueId> inv_cs;
         vector<ValueId> data_cs;
-        vector<ValueId> cstack = {disj};
-        while (!cstack.empty()) {
-          const ValueId v = cstack.back();
-          cstack.pop_back();
-          if (inv_cs.size() + data_cs.size() + cstack.size() > kMaxTerms) {
-            ok = false;
-            break;
-          }
-          const OpId d = I.def(v);
-          if (d.valid() && I.region_of(v) == body_r) {
-            const Op dop = m.op(d);
-            if (dop.kind == OpKind::Binary &&
-                (BinaryOp)dop.sub == BinaryOp::And && dop.n_in == 2) {
-              cstack.push_back(m.in(dop, 1));
-              cstack.push_back(m.in(dop, 0));
-              continue;
-            }
-          }
-          if (len(m, v) != 1 || m.type(v).elem != Elem::I1) {
-            ok = false;
-            break;
-          }
+        ok = flatten_bool(BinaryOp::And, disj, [&](ValueId v) {
+          if (len(m, v) != 1 || m.type(v).elem != Elem::I1) return false;
           if (is_loop_inv(v)) {
             inv_cs.push_back(v);
           } else if (stage.of(v).kind != Stage::Gradient) {
             data_cs.push_back(v);
           } else {
-            ok = false;
-            break;
+            return false;
           }
-        }
+          return true;
+        });
         if (!ok) break;
         if (!data_cs.empty()) {
           bool any_true = false;
@@ -2458,14 +2407,11 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
 
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
-    int64_t lo = 0, hi = -1;
-    if (loop.kind != OpKind::For || loop.n_out != 0 || loop.n_in != 2 ||
-        loop.n_regions != 1 ||
-        (loop.law & (kForReverse | kLoopPushTrip)) != 0 ||
-        !for_bounds(m, I, loop, &lo, &hi))
+    int64_t lo = 0, hi = -1, N = 0;
+    if (loop.n_out != 0 || loop.n_in != 2 ||
+        !match_countable_for(m, I, loop, &lo, &hi, &N) || N < 2 ||
+        N > kMaxFoldTrips)
       continue;
-    const int64_t N = hi - lo + 1;
-    if (N < 2 || N > kMaxFoldTrips) continue;
     const RegionId parent_r = I.op_region[li.v];
     if (!parent_r.valid()) continue;
     const RegionId body_r = loop.region_id(0);
@@ -2826,17 +2772,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
           fl.n_regions = 1;
           fl.first_region = new_br.v;
           const OpId new_loop = m.add_op(fl);
-          vector<OpId> out;
-          out.reserve(rops.size());
-          for (size_t q = 0; q < rops.size(); ++q) {
-            if (q == lp)
-              out.push_back(new_loop);
-            else if (q == dp || q == p)
-              continue;
-            else
-              out.push_back(rops[q]);
-          }
-          m.region(r).ops = std::move(out);
+          replace_region_ops_at(m.region(r).ops, lp, {new_loop}, dp, p);
           changed = true;
           ++sunk;
           break;
@@ -2855,18 +2791,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
           Op ni = dop;
           ni.n_out = 0;
           ni.first_out = (uint32_t)m.operands.size();
-          const OpId new_if = m.add_op(ni);
-          vector<OpId> out;
-          out.reserve(rops.size());
-          for (size_t q = 0; q < rops.size(); ++q) {
-            if (q == dp)
-              out.push_back(new_if);
-            else if (q == p)
-              continue;
-            else
-              out.push_back(rops[q]);
-          }
-          m.region(r).ops = std::move(out);
+          replace_region_ops_at(m.region(r).ops, dp, {m.add_op(ni)}, p);
           changed = true;
           ++sunk;
           break;
@@ -2891,18 +2816,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
               pd_add_op(m, OpKind::TargetAdd, 0, {first}, {}, 0, 0, ta_flags);
           const OpId ta2 =
               pd_add_op(m, OpKind::TargetAdd, 0, {second}, {}, 0, 0, ta_flags);
-          vector<OpId> out;
-          out.reserve(rops.size() + 1);
-          for (size_t q = 0; q < rops.size(); ++q) {
-            if (q == dp) continue;
-            if (q == p) {
-              out.push_back(ta1);
-              out.push_back(ta2);
-            } else {
-              out.push_back(rops[q]);
-            }
-          }
-          m.region(r).ops = std::move(out);
+          replace_region_ops_at(m.region(r).ops, p, {ta1, ta2}, dp);
           changed = true;
           ++sunk;
           break;
@@ -2998,6 +2912,12 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
         break;
       }
 
+      const auto out_bound = [&]() {
+        return self(self, m.out(uop, 0), depth + 1);
+      };
+      const auto bcast_of = [&](ValueId out) {
+        return (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
+      };
       double contrib = kInf;
       switch (uop.kind) {
         case OpKind::TargetAdd:
@@ -3013,7 +2933,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
         case OpKind::Copy:
         case OpKind::Reshape:
         case OpKind::Concat:
-          contrib = self(self, m.out(uop, 0), depth + 1);
+          contrib = out_bound();
           break;
         case OpKind::Broadcast: {
           const ValueId out = m.out(uop, 0);
@@ -3021,29 +2941,24 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           break;
         }
         case OpKind::Extract:
-          contrib = (k == 0) ? self(self, m.out(uop, 0), depth + 1) : 0.0;
+          contrib = (k == 0) ? out_bound() : 0.0;
           break;
         case OpKind::Insert:
           // Insert operands are (base, idx..., val): only base (0) and the
           // inserted value (n_in - 1) receive adjoints; index operands do not.
-          contrib = (k == 0 || k + 1 == uop.n_in)
-                        ? self(self, m.out(uop, 0), depth + 1)
-                        : 0.0;
+          contrib = (k == 0 || k + 1 == uop.n_in) ? out_bound() : 0.0;
           break;
         case OpKind::Gather: {
-          if (k != 0) {
+          if (k != 0)
             contrib = 0.0;
-          } else {
-            const ValueId out = m.out(uop, 0);
-            contrib = (double)len(m, out) * self(self, out, depth + 1);
-          }
+          else
+            contrib = (double)len(m, m.out(uop, 0)) * out_bound();
           break;
         }
         case OpKind::Select:
-          contrib = (k == 0) ? 0.0 : self(self, m.out(uop, 0), depth + 1);
+          contrib = (k == 0) ? 0.0 : out_bound();
           break;
         case OpKind::Unary: {
-          const ValueId out = m.out(uop, 0);
           // An invalid opcode (Count_ or past it) falls through to +Inf.
           if (uop.sub < static_cast<uint32_t>(UnaryOp::Count_) &&
               !unary_has_pullback((UnaryOp)uop.sub)) {
@@ -3058,7 +2973,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
             case UnaryOp::Cos:
             case UnaryOp::Atan:
             case UnaryOp::InvLogit:
-              contrib = self(self, out, depth + 1);
+              contrib = out_bound();
               break;
             default:
               contrib = kInf;
@@ -3067,30 +2982,24 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           break;
         }
         case OpKind::Binary: {
-          const ValueId out = m.out(uop, 0);
-          double bcast = 1.0;
-          if (lv == 1 && len(m, out) > 1) {
-            bcast = (double)len(m, out);
-          }
+          const double bcast = bcast_of(m.out(uop, 0));
           switch ((BinaryOp)uop.sub) {
             case BinaryOp::Add:
             case BinaryOp::Sub:
             case BinaryOp::LogSumExp:
             case BinaryOp::Fmax:
             case BinaryOp::Fmin:
-              contrib = bcast * self(self, out, depth + 1);
+              contrib = bcast * out_bound();
               break;
             case BinaryOp::Mul: {
               const double scale = const_max_abs(m.in(uop, 1 - k));
-              if (std::isfinite(scale))
-                contrib = bcast * scale * self(self, out, depth + 1);
+              if (std::isfinite(scale)) contrib = bcast * scale * out_bound();
               break;
             }
             case BinaryOp::Div: {
               if (k == 0) {
                 const double scale = const_max_inv(m.in(uop, 1));
-                if (std::isfinite(scale))
-                  contrib = bcast * scale * self(self, out, depth + 1);
+                if (std::isfinite(scale)) contrib = bcast * scale * out_bound();
               }
               break;
             }
@@ -3101,28 +3010,24 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
           break;
         }
         case OpKind::Ternary: {
-          const ValueId out = m.out(uop, 0);
-          const double bcast =
-              (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
+          const double bcast = bcast_of(m.out(uop, 0));
           if ((TernaryOp)uop.sub == TernaryOp::Fma) {
             if (k == 2) {
-              contrib = bcast * self(self, out, depth + 1);
+              contrib = bcast * out_bound();
             } else if (k == 0 || k == 1) {
               const double scale = const_max_abs(m.in(uop, 1 - k));
-              if (std::isfinite(scale))
-                contrib = bcast * scale * self(self, out, depth + 1);
+              if (std::isfinite(scale)) contrib = bcast * scale * out_bound();
             }
           }
           break;
         }
         case OpKind::Reduce: {
-          const ValueId out = m.out(uop, 0);
           switch ((ReduceOp)uop.sub) {
             case ReduceOp::Sum:
             case ReduceOp::Max:
             case ReduceOp::Min:
             case ReduceOp::LogSumExp:
-              contrib = self(self, out, depth + 1);
+              contrib = out_bound();
               break;
             default:
               contrib = kInf;
@@ -3142,25 +3047,21 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
                s.opcode == OP_MEAN) &&
               uop.n_in != 1)
             break;
-          const ValueId out = m.out(uop, 0);
-          const double bcast =
-              (lv == 1 && len(m, out) > 1) ? (double)len(m, out) : 1.0;
+          const double bcast = bcast_of(m.out(uop, 0));
           switch (s.opcode) {
             case OP_SUM_VEC:
             case OP_MEAN:
             case OP_LOG_SUM_EXP:
-              contrib = self(self, out, depth + 1);
+              contrib = out_bound();
               break;
             case OP_REDUCE_ROWS:
-              if (s.variant < (uint8_t)ReduceOp::Count_)
-                contrib = self(self, out, depth + 1);
+              if (s.variant < (uint8_t)ReduceOp::Count_) contrib = out_bound();
               break;
             case OP_LSE2:
-              contrib = bcast * self(self, out, depth + 1);
+              contrib = bcast * out_bound();
               break;
             case OP_GATHER:
-              if (k == 0)
-                contrib = (double)len(m, out) * self(self, out, depth + 1);
+              if (k == 0) contrib = (double)len(m, m.out(uop, 0)) * out_bound();
               break;
             default:
               contrib = kInf;
@@ -3342,15 +3243,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
           }
         }
       }
-      at.assign((size_t)total_ny, 0);
-      bool ok = true;
-      for (int64_t k = 0; ok && k < total_ny; ++k) {
-        if (!visited_mask.empty() && !visited_mask[(size_t)k]) continue;
-        const auto j = narrow<int32_t>(p[k]);
-        ok = j && *j >= 0 && *j < nx;
-        if (ok) at[(size_t)k] = *j;
-      }
-      if (!ok) continue;
+      if (!decode_gather_indices(p, total_ny, nx, visited_mask, at)) continue;
     } else if (g_op.kind == OpKind::CallKernel &&
                (KernelCall)g_op.sub == KernelCall::Forward && g_op.n_in == 1 &&
                g_op.n_out == 1 && g_op.n_regions == 0) {
@@ -3432,14 +3325,9 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
         ins_pre.push_back(pd_add_op(m, OpKind::Gather, 0, {x, c_start.second},
                                     {u_val}, 0, kGatherRun, 0));
       } else {
-        vector<double> uniq_d((size_t)u_len);
-        for (int64_t k = 0; k < u_len; ++k)
-          uniq_d[(size_t)k] = (double)unique_idx[(size_t)k];
-        const auto c_uniq = pd_new_const(
-            m, Type::vec((int32_t)u_len, Elem::I32), uniq_d.data());
-        ins_pre.push_back(c_uniq.first);
-        ins_pre.push_back(pd_add_op(m, OpKind::Gather, 0, {x, c_uniq.second},
-                                    {u_val}, 0, 0, 0));
+        const ValueId c_uniq = emit_i32_const_vec(m, ins_pre, unique_idx);
+        ins_pre.push_back(
+            pd_add_op(m, OpKind::Gather, 0, {x, c_uniq}, {u_val}, 0, 0, 0));
       }
 
       unary_in = u_val;
@@ -3475,12 +3363,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
         gather_idx = c_remap_val;
       }
     } else if (!gather_idx.valid()) {
-      vector<double> idx_d((size_t)ny);
-      for (int64_t k = 0; k < ny; ++k) idx_d[(size_t)k] = (double)at[(size_t)k];
-      const auto c_idx =
-          pd_new_const(m, Type::vec((int32_t)ny, Elem::I32), idx_d.data());
-      ins_pre.push_back(c_idx.first);
-      gather_idx = c_idx.second;
+      gather_idx = emit_i32_const_vec(m, ins_pre, at);
     }
 
     const ValueId z_val =
@@ -3648,14 +3531,8 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       tile_hi = ag.hi;
       tile_affine = ag.a;
     }
-    vector<int32_t> at((size_t)total_ny);
-    bool ok = true;
-    for (int64_t k = 0; ok && k < total_ny; ++k) {
-      const auto j = narrow<int32_t>(p[k]);
-      ok = j && *j >= 0 && *j < size;
-      if (ok) at[(size_t)k] = *j;
-    }
-    if (!ok) return;
+    vector<int32_t> at;
+    if (!decode_gather_indices(p, total_ny, size, {}, at)) return;
     // A contiguous ascending run stays a Gather with kGatherRun (memcpy in
     // Fwd, contiguous add in Bwd) instead of paying indirect OP_GATHER. A
     // full-length identity run forwards directly to its source.
@@ -3717,7 +3594,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
           int64_t run_len = 0;
           for (size_t k = 0; k < sorted.size(); ++k) {
             run_len = (k > 0 && sorted[k] == sorted[k - 1]) ? run_len + 1 : 1;
-            if (run_len > max_mult) max_mult = run_len;
+            max_mult = std::max(max_mult, run_len);
           }
         }
       };
@@ -3726,24 +3603,14 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
            visited_total == total_ny)) {
         scan_max_mult(at);
       } else if (visited_total <= 1000000) {
-        if (size <= visited_total) {
-          vector<int32_t> counts((size_t)size, 0);
-          for (int64_t t = tile_lo; t <= tile_hi; ++t) {
-            const int64_t base = tile_affine.coef * t + tile_affine.off;
-            for (int64_t k = 0; k < ny; ++k)
-              max_mult = std::max<int64_t>(
-                  max_mult, ++counts[(size_t)at[(size_t)(base + k)]]);
-          }
-        } else {
-          vector<int32_t> visited;
-          visited.reserve((size_t)visited_total);
-          for (int64_t t = tile_lo; t <= tile_hi; ++t) {
-            const int64_t base = tile_affine.coef * t + tile_affine.off;
-            for (int64_t k = 0; k < ny; ++k)
-              visited.push_back(at[(size_t)(base + k)]);
-          }
-          scan_max_mult(visited);
+        vector<int32_t> visited;
+        visited.reserve((size_t)visited_total);
+        for (int64_t t = tile_lo; t <= tile_hi; ++t) {
+          const int64_t base = tile_affine.coef * t + tile_affine.off;
+          for (int64_t k = 0; k < ny; ++k)
+            visited.push_back(at[(size_t)(base + k)]);
         }
+        scan_max_mult(visited);
       } else {
         needs_scatter = true;
       }
@@ -3946,11 +3813,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
     bool region_changed = false;
     for (OpId oi : orig_ops) {
       const Op op = m.op(oi);
-      if (op.kind == OpKind::For && op.n_out == 0 && op.n_regions == 1 &&
-          (op.law & kForBlock) != 0 && (op.law & kForReverse) == 0 &&
-          (op.law & kLoopPushTrip) == 0 &&
-          m.region(op.region_id(0)).args.size() == 1 &&
-          m.region(op.region_id(0)).ops.size() <= 64) {
+      if (is_block_for_loop(m, op)) {
         const RegionId body = op.region_id(0);
         for (OpId boi : m.region(body).ops) {
           if (is_hoistable_div(body, boi)) {
@@ -3976,11 +3839,7 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
 
     for (OpId oi : orig_ops) {
       const Op op = m.op(oi);
-      if (op.kind != OpKind::For || op.n_out != 0 || op.n_regions != 1 ||
-          (op.law & kForBlock) == 0 || (op.law & kForReverse) != 0 ||
-          (op.law & kLoopPushTrip) != 0 ||
-          m.region(op.region_id(0)).args.size() != 1 ||
-          m.region(op.region_id(0)).ops.size() > 64) {
+      if (!is_block_for_loop(m, op)) {
         m.region(r).ops.push_back(oi);
         for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
         continue;
@@ -4060,12 +3919,15 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
             m.or_op_law(new_loop, orig_law);
           };
 
-      if (runtime_denoms.empty()) {
+      auto seed_const_invs = [&]() {
         vector<std::pair<uint32_t, ValueId>> inv_map;
-        inv_map.reserve(const_inv.size());
+        inv_map.reserve(const_inv.size() + runtime_denoms.size());
         for (const auto& kv : const_inv)
           inv_map.push_back({kv.first, b.constant(kv.second)});
-        emit_mul_loop(inv_map);
+        return inv_map;
+      };
+      if (runtime_denoms.empty()) {
+        emit_mul_loop(seed_const_invs());
       } else {
         // The guard and the reciprocals are pure and cannot throw, so they
         // go in the outermost region where every denominator is defined,
@@ -4095,17 +3957,13 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
         ValueId all_ok{};
         for (ValueId d : runtime_denoms) {
           const ValueId ad = b.unary(UnaryOp::Fabs, d);
-          const ValueId gt = b.cmp(CmpOp::Gt, ad, c_lo);
-          const ValueId lt = b.cmp(CmpOp::Lt, ad, c_hi);
-          const ValueId ok = b.binary(BinaryOp::And, gt, lt);
+          const ValueId ok = b.binary(BinaryOp::And, b.cmp(CmpOp::Gt, ad, c_lo),
+                                      b.cmp(CmpOp::Lt, ad, c_hi));
           all_ok = all_ok.valid() ? b.binary(BinaryOp::And, all_ok, ok) : ok;
         }
         // Compute inv_d outside the then-arm via Select(all_ok, d, 1.0), which
         // never divides by 0, a subnormal or inf when all_ok is false.
-        vector<std::pair<uint32_t, ValueId>> inv_map;
-        inv_map.reserve(const_inv.size() + runtime_denoms.size());
-        for (const auto& kv : const_inv)
-          inv_map.push_back({kv.first, b.constant(kv.second)});
+        auto inv_map = seed_const_invs();
         const ValueId c_one = b.constant(1.0);
         for (ValueId d : runtime_denoms) {
           const ValueId d_safe = b.select(all_ok, d, c_one);
