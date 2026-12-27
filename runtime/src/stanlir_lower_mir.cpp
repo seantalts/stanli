@@ -8753,42 +8753,77 @@ ValueId prune_additive_terms(
   if (!result.valid()) return result;
   const RegionId root_r = b.current_region();
 
-  std::vector<uint32_t> dep;
-  std::vector<uint8_t> nonfinite;
-  std::vector<OpId> def_op;
-  std::vector<RegionId> def_reg;
-  std::vector<int> def_out;
-  std::vector<uint32_t> use_count;
+  // Map only the local ValueIds touched by this prune call into dense indices
+  // 0..K-1 so per-call memory and runtime stay O(local_ops log local_ops)
+  // regardless of m.types.size().
+  std::vector<uint32_t> local_ids;
+  for (const auto& [v, bits] : seed_deps) {
+    (void)bits;
+    if (v.valid()) local_ids.push_back(v.v);
+  }
+  local_ids.push_back(result.v);
+  auto collect_ids = [&](auto&& self, RegionId r, size_t from) -> void {
+    const auto& reg = m.region(r);
+    if (from == 0) {
+      for (ValueId a : reg.args) local_ids.push_back(a.v);
+    }
+    const auto& ops = reg.ops;
+    for (size_t i = from; i < ops.size(); ++i) {
+      const Op op = m.op(ops[i]);
+      for (int k = 0; k < op.n_in; ++k) local_ids.push_back(m.in(op, k).v);
+      for (int j = 0; j < op.n_out; ++j) local_ids.push_back(m.out(op, j).v);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), 0);
+    }
+  };
+  collect_ids(collect_ids, root_r, start_op);
+  std::sort(local_ids.begin(), local_ids.end());
+  local_ids.erase(std::unique(local_ids.begin(), local_ids.end()),
+                  local_ids.end());
+  const size_t n_local = local_ids.size();
+  auto idx_of = [&](ValueId v) -> size_t {
+    const auto it = std::lower_bound(local_ids.begin(), local_ids.end(), v.v);
+    return (it != local_ids.end() && *it == v.v)
+               ? static_cast<size_t>(it - local_ids.begin())
+               : n_local;
+  };
+
+  std::vector<uint32_t> dep(n_local, 0u);
+  std::vector<uint8_t> nonfinite(n_local, 0);
+  std::vector<OpId> def_op(n_local);
+  std::vector<RegionId> def_reg(n_local);
+  std::vector<int> def_out(n_local, -1);
+  std::vector<uint32_t> use_count(n_local, 0u);
 
   for (const auto& [v, bits] : seed_deps) {
     if (v.valid()) {
-      if (v.v >= dep.size()) dep.resize(v.v + 1, 0u);
-      dep[v.v] |= bits;
+      const size_t idx = idx_of(v);
+      if (idx < n_local) dep[idx] |= bits;
     }
   }
 
   auto dep_of = [&](ValueId v) -> uint32_t {
-    return v.v < dep.size() ? dep[v.v] : 0u;
+    const size_t idx = idx_of(v);
+    return idx < n_local ? dep[idx] : 0u;
   };
   auto nf_of = [&](ValueId v) -> bool {
-    return v.v < nonfinite.size() && nonfinite[v.v] != 0;
+    const size_t idx = idx_of(v);
+    return idx < n_local && nonfinite[idx] != 0;
   };
   auto uses_of = [&](ValueId v) -> uint32_t {
-    return v.v < use_count.size() ? use_count[v.v] : 0u;
+    const size_t idx = idx_of(v);
+    return idx < n_local ? use_count[idx] : 0u;
   };
   auto join_val = [&](ValueId to, uint32_t d, bool nf, bool& changed) {
-    if (to.v >= dep.size()) dep.resize(to.v + 1, 0u);
-    uint32_t& td = dep[to.v];
+    const size_t idx = idx_of(to);
+    if (idx >= n_local) return;
+    uint32_t& td = dep[idx];
     if ((td | d) != td) {
       td |= d;
       changed = true;
     }
-    if (nf) {
-      if (to.v >= nonfinite.size()) nonfinite.resize(to.v + 1, 0);
-      if (!nonfinite[to.v]) {
-        nonfinite[to.v] = 1;
-        changed = true;
-      }
+    if (nf && !nonfinite[idx]) {
+      nonfinite[idx] = 1;
+      changed = true;
     }
   };
 
@@ -8799,20 +8834,16 @@ ValueId prune_additive_terms(
       const OpId oi = ops[i];
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) {
-        const uint32_t iv = m.in(op, k).v;
-        if (iv >= use_count.size()) use_count.resize(iv + 1, 0u);
-        ++use_count[iv];
+        const size_t idx = idx_of(m.in(op, k));
+        if (idx < n_local) ++use_count[idx];
       }
       for (int j = 0; j < op.n_out; ++j) {
-        const uint32_t ov = m.out(op, j).v;
-        if (ov >= def_op.size()) {
-          def_op.resize(ov + 1);
-          def_reg.resize(ov + 1);
-          def_out.resize(ov + 1, -1);
+        const size_t idx = idx_of(m.out(op, j));
+        if (idx < n_local) {
+          def_op[idx] = oi;
+          def_reg[idx] = r;
+          def_out[idx] = j;
         }
-        def_op[ov] = oi;
-        def_reg[ov] = r;
-        def_out[ov] = j;
       }
       for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), 0);
     }
@@ -8821,8 +8852,7 @@ ValueId prune_additive_terms(
   // Count the returned value itself as one use so a value that is both
   // returned and read by another op (e.g. square(z)) is never treated as
   // single-use.
-  if (result.v >= use_count.size()) use_count.resize(result.v + 1, 0u);
-  ++use_count[result.v];
+  if (const size_t ridx = idx_of(result); ridx < n_local) ++use_count[ridx];
 
   // Second pass: propagate dep and nonfinite (with fixpoint on For/While).
   auto analyze_region = [&](auto&& self, RegionId r, size_t from,
@@ -9006,7 +9036,8 @@ ValueId prune_additive_terms(
     ValueId v{};
     bool set = false;
   };
-  std::vector<MemoEntry> memo_ro, memo_rw;
+  std::vector<MemoEntry> memo_ro(n_local), memo_rw(n_local);
+  const uint32_t new_vid_base = static_cast<uint32_t>(m.types.size());
 
   // Propagate `can_mutate` down the recursion: pure ops (Add/Sub/Neg/Select)
   // emit fresh SSA values and may still simplify through shared ancestors
@@ -9017,13 +9048,14 @@ ValueId prune_additive_terms(
     if (!v.valid()) return ValueId{};
     if (mode == AdditivePruneMode::DropIfDisjoint && is_drop(v))
       return ValueId{};
-    const OpId oi = v.v < def_op.size() ? def_op[v.v] : OpId{};
+    const size_t vidx = idx_of(v);
+    const OpId oi = vidx < n_local ? def_op[vidx] : OpId{};
     if (!oi.valid()) return is_drop(v) ? ValueId{} : v;
-    const bool cur_mutate = can_mutate && uses_of(v) <= 1;
+    const bool cur_mutate = can_mutate && use_count[vidx] <= 1;
     std::vector<MemoEntry>& memo_vec = cur_mutate ? memo_rw : memo_ro;
-    if (v.v < memo_vec.size() && memo_vec[v.v].set) return memo_vec[v.v].v;
+    if (memo_vec[vidx].set) return memo_vec[vidx].v;
 
-    const RegionId vr = def_reg[v.v];
+    const RegionId vr = def_reg[vidx];
     const Op op = m.op(oi);
     ValueId res = v;
     bool handled = false;
@@ -9099,7 +9131,7 @@ ValueId prune_additive_terms(
                cur_mutate) {
       const ValueId cond = m.in(op, 0);
       if (cond_allows(cond)) {
-        const int j = def_out[v.v];
+        const int j = def_out[vidx];
         const RegionId r0 = op.region_id(0);
         const RegionId r1 = op.region_id(1);
         const OpId y0_oi = m.region(r0).ops.back();
@@ -9133,14 +9165,15 @@ ValueId prune_additive_terms(
                m.type(v).size() == 1 && m.type(v).elem == Elem::F64 &&
                cur_mutate && cond_allows(m.in(op, 0)) &&
                cond_allows(m.in(op, 1))) {
-      const int j = def_out[v.v];
+      const int j = def_out[vidx];
       const RegionId r_body = op.region_id(0);
       const ValueId init = m.in(op, 2 + j);
       const ValueId acc = m.region(r_body).args[(size_t)j + 1];
       const OpId y_oi = m.region(r_body).ops.back();
       const ValueId next = m.in(m.op(y_oi), j);
       // Check if `next` is `acc +/- delta` with `acc` used only once.
-      const OpId nit = next.v < def_op.size() ? def_op[next.v] : OpId{};
+      const size_t nidx = idx_of(next);
+      const OpId nit = nidx < n_local ? def_op[nidx] : OpId{};
       if (uses_of(acc) == 1 && nit.valid()) {
         const Op nop = m.op(nit);
         if (nop.kind == OpKind::Binary &&
@@ -9193,9 +9226,7 @@ ValueId prune_additive_terms(
       res = ValueId{};
     }
 
-    std::vector<MemoEntry>& memo_out = cur_mutate ? memo_rw : memo_ro;
-    if (v.v >= memo_out.size()) memo_out.resize(v.v + 1);
-    memo_out[v.v] = {res, true};
+    memo_vec[vidx] = {res, true};
     return res;
   };
 
@@ -9218,10 +9249,25 @@ ValueId prune_additive_terms(
     }
     return false;
   };
-  std::vector<uint8_t> live;
+  std::vector<uint8_t> live(n_local, 0);
+  std::vector<uint8_t> live_new;
   auto mark_live = [&](ValueId lv) {
-    if (lv.v >= live.size()) live.resize(lv.v + 1, 0);
-    live[lv.v] = 1;
+    if (lv.v >= new_vid_base) {
+      const size_t ni = static_cast<size_t>(lv.v - new_vid_base);
+      if (ni >= live_new.size()) live_new.resize(ni + 1, 0);
+      live_new[ni] = 1;
+      return;
+    }
+    const size_t idx = idx_of(lv);
+    if (idx < n_local) live[idx] = 1;
+  };
+  auto is_live = [&](ValueId lv) -> bool {
+    if (lv.v >= new_vid_base) {
+      const size_t ni = static_cast<size_t>(lv.v - new_vid_base);
+      return ni < live_new.size() && live_new[ni] != 0;
+    }
+    const size_t idx = idx_of(lv);
+    return idx < n_local && live[idx] != 0;
   };
   if (final_res.valid()) mark_live(final_res);
   auto mark_inputs = [&](auto&& self, OpId oi) -> void {
@@ -9238,8 +9284,7 @@ ValueId prune_additive_terms(
     const Op op = m.op(oi);
     bool needed = has_side_effect(has_side_effect, oi);
     for (int j = 0; !needed && j < op.n_out; ++j) {
-      const uint32_t ov = m.out(op, j).v;
-      if (ov < live.size() && live[ov]) needed = true;
+      if (is_live(m.out(op, j))) needed = true;
     }
     if (needed) {
       keep_op[i - 1 - start_op] = 1;
