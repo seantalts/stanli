@@ -289,37 +289,44 @@ inline int64_t scatter_add_run(double* slots, double* comp, int64_t k,
   return k;
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64)
-[[gnu::always_inline]] inline void two_sum_into_f64x2(
-    float64x2_t& sum, float64x2_t b, float64x2_t& error) noexcept {
-  const float64x2_t next = vaddq_f64(sum, b);
-  const float64x2_t b_part = vsubq_f64(next, sum);
-  const float64x2_t a_err = vsubq_f64(sum, vsubq_f64(next, b_part));
-  const float64x2_t b_err = vsubq_f64(b, b_part);
-  error = vaddq_f64(error, vaddq_f64(a_err, b_err));
-  sum = next;
-}
-#elif defined(__AVX2__)
-[[gnu::always_inline]] inline void two_sum_into_f64x4(__m256d& sum, __m256d b,
-                                                      __m256d& error) noexcept {
-  const __m256d next = _mm256_add_pd(sum, b);
-  const __m256d b_part = _mm256_sub_pd(next, sum);
-  const __m256d a_err = _mm256_sub_pd(sum, _mm256_sub_pd(next, b_part));
-  const __m256d b_err = _mm256_sub_pd(b, b_part);
-  error = _mm256_add_pd(error, _mm256_add_pd(a_err, b_err));
-  sum = next;
-}
-#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-[[gnu::always_inline]] inline void two_sum_into_f64x2(__m128d& sum, __m128d b,
-                                                      __m128d& error) noexcept {
-  const __m128d next = _mm_add_pd(sum, b);
-  const __m128d b_part = _mm_sub_pd(next, sum);
-  const __m128d a_err = _mm_sub_pd(sum, _mm_sub_pd(next, b_part));
-  const __m128d b_err = _mm_sub_pd(b, b_part);
-  error = _mm_add_pd(error, _mm_add_pd(a_err, b_err));
-  sum = next;
-}
+// Shared lane-independent Knuth TwoSum step parameterized by vector add/sub.
+template <typename Vec, typename AddFn, typename SubFn>
+[[gnu::always_inline]] inline void two_sum_into_vec(Vec& sum, Vec b, Vec& error,
+                                                    AddFn add,
+                                                    SubFn sub) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
 #endif
+  const Vec next = add(sum, b);
+  const Vec b_part = sub(next, sum);
+  error = add(error, add(sub(sum, sub(next, b_part)), sub(b, b_part)));
+  sum = next;
+}
+
+// Four-lane sum-first / error-second update over disjoint lane slices so
+// store-to-load forwarding on small n_slots only waits for one fadd instead of
+// the full TwoSum error chain.
+[[gnu::always_inline]] inline void scatter_add_4lane_step(
+    double* __restrict__ s0p, double* __restrict__ s1p,
+    double* __restrict__ s2p, double* __restrict__ s3p,
+    double* __restrict__ e0p, double* __restrict__ e1p,
+    double* __restrict__ e2p, double* __restrict__ e3p, int64_t s0, int64_t s1,
+    int64_t s2, int64_t s3, double b0, double b1, double b2,
+    double b3) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  const double a0 = s0p[s0], a1 = s1p[s1], a2 = s2p[s2], a3 = s3p[s3];
+  const double n0 = a0 + b0, n1 = a1 + b1, n2 = a2 + b2, n3 = a3 + b3;
+  s0p[s0] = n0;
+  s1p[s1] = n1;
+  s2p[s2] = n2;
+  s3p[s3] = n3;
+  e0p[s0] += two_sum_error(a0, b0, n0);
+  e1p[s1] += two_sum_error(a1, b1, n1);
+  e2p[s2] += two_sum_error(a2, b2, n2);
+  e3p[s3] += two_sum_error(a3, b3, n3);
+}
 
 // O(1) run-structure check for scatter_add_comp. For short arrays, checks the
 // first four elements; for longer arrays, samples 16 evenly spaced 4-element
@@ -365,13 +372,19 @@ template <typename Slot, typename Value>
                0;
   };
 #if defined(__aarch64__) || defined(_M_ARM64)
+  constexpr auto add = [](float64x2_t x, float64x2_t y) {
+    return vaddq_f64(x, y);
+  };
+  constexpr auto sub = [](float64x2_t x, float64x2_t y) {
+    return vsubq_f64(x, y);
+  };
   float64x2_t c01 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
   float64x2_t e01 = vdupq_n_f64(0.0), e23 = vdupq_n_f64(0.0);
   do {
     const float64x2_t v01 = {value(k), value(k + 1)};
     const float64x2_t v23 = {value(k + 2), value(k + 3)};
-    two_sum_into_f64x2(c01, v01, e01);
-    two_sum_into_f64x2(c23, v23, e23);
+    two_sum_into_vec(c01, v01, e01, add, sub);
+    two_sum_into_vec(c23, v23, e23, add, sub);
     k += L;
   } while (next_all_run());
   vst1q_f64(c, c01);
@@ -379,23 +392,27 @@ template <typename Slot, typename Value>
   vst1q_f64(e, e01);
   vst1q_f64(e + 2, e23);
 #elif defined(__AVX2__)
+  constexpr auto add = [](__m256d x, __m256d y) { return _mm256_add_pd(x, y); };
+  constexpr auto sub = [](__m256d x, __m256d y) { return _mm256_sub_pd(x, y); };
   __m256d cv = _mm256_setzero_pd(), ev = _mm256_setzero_pd();
   do {
     const __m256d vv =
         _mm256_set_pd(value(k + 3), value(k + 2), value(k + 1), value(k));
-    two_sum_into_f64x4(cv, vv, ev);
+    two_sum_into_vec(cv, vv, ev, add, sub);
     k += L;
   } while (next_all_run());
   _mm256_storeu_pd(c, cv);
   _mm256_storeu_pd(e, ev);
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  constexpr auto add = [](__m128d x, __m128d y) { return _mm_add_pd(x, y); };
+  constexpr auto sub = [](__m128d x, __m128d y) { return _mm_sub_pd(x, y); };
   __m128d c01 = _mm_setzero_pd(), c23 = _mm_setzero_pd();
   __m128d e01 = _mm_setzero_pd(), e23 = _mm_setzero_pd();
   do {
     const __m128d v01 = _mm_set_pd(value(k + 1), value(k));
     const __m128d v23 = _mm_set_pd(value(k + 3), value(k + 2));
-    two_sum_into_f64x2(c01, v01, e01);
-    two_sum_into_f64x2(c23, v23, e23);
+    two_sum_into_vec(c01, v01, e01, add, sub);
+    two_sum_into_vec(c23, v23, e23, add, sub);
     k += L;
   } while (next_all_run());
   _mm_storeu_pd(c, c01);
@@ -422,14 +439,6 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
   double* error = sum + L * n_slots;
   int64_t k = 0;
   if constexpr (L == 4) {
-    double* __restrict__ s0p = sum;
-    double* __restrict__ s1p = sum + n_slots;
-    double* __restrict__ s2p = sum + 2 * n_slots;
-    double* __restrict__ s3p = sum + 3 * n_slots;
-    double* __restrict__ e0p = error;
-    double* __restrict__ e1p = error + n_slots;
-    double* __restrict__ e2p = error + 2 * n_slots;
-    double* __restrict__ e3p = error + 3 * n_slots;
     while (k + L <= n) {
       const auto s0 = static_cast<int64_t>(slot(k));
       const auto s1 = static_cast<int64_t>(slot(k + 1));
@@ -455,29 +464,10 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
           continue;
         }
       }
-      // Separate sum and error arrays with all four sum updates issued before
-      // the error terms so store-to-load forwarding on small n_slots only waits
-      // for one fadd instead of the full TwoSum error chain.
-      {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-        const double b0 = value(k);
-        const double b1 = value(k + 1);
-        const double b2 = value(k + 2);
-        const double b3 = value(k + 3);
-        const double a0 = s0p[s0], a1 = s1p[s1], a2 = s2p[s2], a3 = s3p[s3];
-        const double n0 = a0 + b0, n1 = a1 + b1, n2 = a2 + b2, n3 = a3 + b3;
-        s0p[s0] = n0;
-        s1p[s1] = n1;
-        s2p[s2] = n2;
-        s3p[s3] = n3;
-        const double bp0 = n0 - a0, bp1 = n1 - a1, bp2 = n2 - a2, bp3 = n3 - a3;
-        e0p[s0] += (a0 - (n0 - bp0)) + (b0 - bp0);
-        e1p[s1] += (a1 - (n1 - bp1)) + (b1 - bp1);
-        e2p[s2] += (a2 - (n2 - bp2)) + (b2 - bp2);
-        e3p[s3] += (a3 - (n3 - bp3)) + (b3 - bp3);
-      }
+      scatter_add_4lane_step(
+          sum, sum + n_slots, sum + 2 * n_slots, sum + 3 * n_slots, error,
+          error + n_slots, error + 2 * n_slots, error + 3 * n_slots, s0, s1, s2,
+          s3, value(k), value(k + 1), value(k + 2), value(k + 3));
       k += 4;
     }
   } else {
