@@ -257,65 +257,24 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
       }
       case OpKind::Unary: {
         const UnaryOp u = (UnaryOp)op.sub;
-        if (op.n_in == 1 && !(op.flags & kEffect) &&
-            m.type(y).elem == Elem::F64 &&
-            (u == UnaryOp::Exp || u == UnaryOp::Log || u == UnaryOp::Log1m)) {
+        if (u == UnaryOp::Exp && op.n_in == 1 && !(op.flags & kEffect) &&
+            m.type(y).elem == Elem::F64) {
           const OpId d = I.def(m.in(op, 0));
           if (d.valid()) {
             const Op inner = m.op(d);
             if (!(inner.flags & kEffect) && inner.kind == OpKind::Unary &&
-                inner.n_in == 1) {
-              const UnaryOp iu = (UnaryOp)inner.sub;
+                inner.n_in == 1 && (UnaryOp)inner.sub == UnaryOp::Table &&
+                inner.aux == OP_LOG_INV_LOGIT) {
               const ValueId x = m.in(inner, 0);
               if (m.type(x).elem == Elem::F64 &&
                   same_shape(m.type(y), m.type(x))) {
-                if (u == UnaryOp::Exp && iu == UnaryOp::Table &&
-                    inner.aux == OP_LOG_INV_LOGIT) {
-                  // exp(log_inv_logit(x)) -> inv_logit(x)
-                  const_replace.push_back(
-                      {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
-                                  {x}, {y})});
-                  ++n;
-                  break;
-                }
-                if (u == UnaryOp::Log && iu == UnaryOp::InvLogit) {
-                  // log(inv_logit(x)) -> log_inv_logit(x)
-                  const_replace.push_back(
-                      {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                  {x}, {y}, OP_LOG_INV_LOGIT)});
-                  ++n;
-                  break;
-                }
-                if (u == UnaryOp::Log1m && iu == UnaryOp::InvLogit) {
-                  // log1m(inv_logit(x)) -> log1m_inv_logit(x)
-                  const_replace.push_back(
-                      {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                  {x}, {y}, OP_LOG1M_INV_LOGIT)});
-                  ++n;
-                  break;
-                }
-              }
-            } else if (u == UnaryOp::Log && !(inner.flags & kEffect) &&
-                       inner.kind == OpKind::Binary &&
-                       (BinaryOp)inner.sub == BinaryOp::Sub &&
-                       inner.n_in == 2 &&
-                       const_all(m, I, m.in(inner, 0), 1.0)) {
-              const OpId pd = I.def(m.in(inner, 1));
-              if (pd.valid()) {
-                const Op pop = m.op(pd);
-                if (!(pop.flags & kEffect) && pop.kind == OpKind::Unary &&
-                    (UnaryOp)pop.sub == UnaryOp::InvLogit && pop.n_in == 1) {
-                  const ValueId x = m.in(pop, 0);
-                  if (m.type(x).elem == Elem::F64 &&
-                      same_shape(m.type(y), m.type(x))) {
-                    // log(1 - inv_logit(x)) -> log1m_inv_logit(x)
-                    const_replace.push_back(
-                        {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Table,
-                                    {x}, {y}, OP_LOG1M_INV_LOGIT)});
-                    ++n;
-                    break;
-                  }
-                }
+                // exp(log_inv_logit(x)) -> inv_logit(x): matches across all
+                // finite tails (including underflow/saturation), +/-inf, NaN.
+                const_replace.push_back(
+                    {oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::InvLogit,
+                                {x}, {y})});
+                ++n;
+                break;
               }
             }
           }

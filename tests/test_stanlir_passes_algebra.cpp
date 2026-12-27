@@ -4609,43 +4609,43 @@ void test_logistic_log_identities() {
                 (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
       check_parity("exp(log_inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
     }
-    // kind 1: log(inv_logit(x)) -> log_inv_logit(x)
+    // kind 1: log(inv_logit(x)) stays untouched (finite tail x=-1000 yields
+    // -inf).
     {
-      const Prog p0 = build_case(1, vec, false), p1 = build_case(1, vec, true);
-      expect_eq("log(inv_logit) drops Log",
-                (double)count_unary(p1, UnaryOp::Log), 0.0);
-      expect_eq("log(inv_logit) drops InvLogit",
-                (double)count_unary(p1, UnaryOp::InvLogit), 0.0);
-      expect_eq("log(inv_logit) emits Table(log_inv_logit)",
+      const Prog p1 = build_case(1, vec, true);
+      expect_eq("log(inv_logit) keeps Log",
+                (double)count_unary(p1, UnaryOp::Log), 1.0);
+      expect_eq("log(inv_logit) keeps InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
+      expect_eq("log(inv_logit) no Table(log_inv_logit)",
                 (double)count_unary(p1, UnaryOp::Table, OP_LOG_INV_LOGIT, true),
-                1.0);
-      check_parity("log(inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+                0.0);
     }
-    // kind 2: log1m(inv_logit(x)) -> log1m_inv_logit(x)
+    // kind 2: log1m(inv_logit(x)) stays untouched (finite tail x=40 yields
+    // -inf).
     {
-      const Prog p0 = build_case(2, vec, false), p1 = build_case(2, vec, true);
-      expect_eq("log1m(inv_logit) drops Log1m",
-                (double)count_unary(p1, UnaryOp::Log1m), 0.0);
-      expect_eq("log1m(inv_logit) drops InvLogit",
-                (double)count_unary(p1, UnaryOp::InvLogit), 0.0);
+      const Prog p1 = build_case(2, vec, true);
+      expect_eq("log1m(inv_logit) keeps Log1m",
+                (double)count_unary(p1, UnaryOp::Log1m), 1.0);
+      expect_eq("log1m(inv_logit) keeps InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
       expect_eq(
-          "log1m(inv_logit) emits Table(log1m_inv_logit)",
+          "log1m(inv_logit) no Table(log1m_inv_logit)",
           (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
-          1.0);
-      check_parity("log1m(inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+          0.0);
     }
-    // kind 3: log(1 - inv_logit(x)) -> log1m_inv_logit(x)
+    // kind 3: log(1 - inv_logit(x)) stays untouched (finite tail x=40 yields
+    // -inf).
     {
-      const Prog p0 = build_case(3, vec, false), p1 = build_case(3, vec, true);
-      expect_eq("log(1 - inv_logit) drops Log",
-                (double)count_unary(p1, UnaryOp::Log), 0.0);
-      expect_eq("log(1 - inv_logit) drops InvLogit",
-                (double)count_unary(p1, UnaryOp::InvLogit), 0.0);
+      const Prog p1 = build_case(3, vec, true);
+      expect_eq("log(1 - inv_logit) keeps Log",
+                (double)count_unary(p1, UnaryOp::Log), 1.0);
+      expect_eq("log(1 - inv_logit) keeps InvLogit",
+                (double)count_unary(p1, UnaryOp::InvLogit), 1.0);
       expect_eq(
-          "log(1 - inv_logit) emits Table(log1m_inv_logit)",
+          "log(1 - inv_logit) no Table(log1m_inv_logit)",
           (double)count_unary(p1, UnaryOp::Table, OP_LOG1M_INV_LOGIT, true),
-          1.0);
-      check_parity("log(1 - inv_logit)", p0, p1, pts, 1e-12, /*native=*/true);
+          0.0);
     }
     // kind 4: negative test log(2 - inv_logit(x)) stays untouched.
     {
@@ -4659,23 +4659,38 @@ void test_logistic_log_identities() {
     }
   }
 
-  // Scalar edge values: +/-inf and NaN match exact semantics without throwing.
+  // Scalar edge values: finite tails {30, 40, -1000}, +/-inf, and NaN.
   const double kInf = std::numeric_limits<double>::infinity();
   const double kNaN = std::numeric_limits<double>::quiet_NaN();
   for (int kind = 0; kind < 4; ++kind) {
     const Prog p0 = build_case(kind, false, false);
     const Prog p1 = build_case(kind, false, true);
     auto c0 = compile(p0, false), c1 = compile(p1, false);
-    for (double x : {-kInf, kInf, kNaN}) {
+    for (double x : {-1000.0, 30.0, 40.0, -kInf, kInf, kNaN}) {
       auto o0 = evaluate(*c0, {x}), o1 = evaluate(*c1, {x});
       expect_true("logistic edge throw parity", !o0.threw && !o1.threw);
       if (std::isnan(x)) {
         expect_true("logistic edge nan",
                     std::isnan(o0.lp) && std::isnan(o1.lp));
+      } else if (kind == 0 && std::isfinite(x)) {
+        expect_true("logistic edge close",
+                    o0.lp == o1.lp || std::fabs(o0.lp - o1.lp) <= 1e-15);
       } else {
-        expect_true("logistic edge inf eq", o0.lp == o1.lp);
+        expect_true("logistic edge eq", o0.lp == o1.lp);
       }
     }
+  }
+  {
+    const Prog p1 = build_case(1, false, true);
+    auto c1 = compile(p1, false);
+    expect_true("log(inv_logit(-1000)) == -inf",
+                evaluate(*c1, {-1000.0}).lp == -kInf);
+  }
+  for (int kind : {2, 3}) {
+    const Prog p1 = build_case(kind, false, true);
+    auto c1 = compile(p1, false);
+    expect_true("log1m/log(1-inv_logit(40)) == -inf",
+                evaluate(*c1, {40.0}).lp == -kInf);
   }
 }
 
