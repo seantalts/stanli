@@ -328,7 +328,6 @@ inline constexpr bool unary_uses_block_math(UnaryOp u, int64_t len,
       case UnaryOp::Tanh:
       case UnaryOp::Erf:
       case UnaryOp::Erfc:
-      case UnaryOp::Lgamma:
       case UnaryOp::Digamma:
       case UnaryOp::Phi:
       case UnaryOp::InvPhi:
@@ -541,10 +540,6 @@ inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
         yv[n] = unary_value_of<UnaryOp::Erfc>(0, xv[n]);
       break;
     case UnaryOp::Lgamma:
-      if (use_block) {
-        run_block_unary_chunked(xv, yv, len, stanli::block_math::block_lgamma);
-        break;
-      }
       for (uint32_t n = 0; n < len; ++n)
         yv[n] = unary_value_of<UnaryOp::Lgamma>(0, xv[n]);
       break;

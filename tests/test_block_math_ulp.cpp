@@ -2182,12 +2182,11 @@ void check_lockstep_block_math_dispatch() {
               !vmvec::unary_uses_block_math(UnaryOp::InvLogit, 32, false));
   expect_true("unary Log1pExp n=4 on",
               vmvec::unary_uses_block_math(UnaryOp::Log1pExp, 4, true));
-  for (UnaryOp u :
-       {UnaryOp::Logit, UnaryOp::Log1p, UnaryOp::Log1m, UnaryOp::Expm1,
-        UnaryOp::Sin, UnaryOp::Cos, UnaryOp::Tan, UnaryOp::Atan, UnaryOp::Asin,
-        UnaryOp::Acos, UnaryOp::Sinh, UnaryOp::Cosh, UnaryOp::Tanh,
-        UnaryOp::Erf, UnaryOp::Erfc, UnaryOp::Lgamma, UnaryOp::Digamma,
-        UnaryOp::Phi, UnaryOp::InvPhi}) {
+  for (UnaryOp u : {UnaryOp::Logit, UnaryOp::Log1p, UnaryOp::Log1m,
+                    UnaryOp::Expm1, UnaryOp::Sin, UnaryOp::Cos, UnaryOp::Tan,
+                    UnaryOp::Atan, UnaryOp::Asin, UnaryOp::Acos, UnaryOp::Sinh,
+                    UnaryOp::Cosh, UnaryOp::Tanh, UnaryOp::Erf, UnaryOp::Erfc,
+                    UnaryOp::Digamma, UnaryOp::Phi, UnaryOp::InvPhi}) {
     expect_true("unary n=16 off", !vmvec::unary_uses_block_math(u, 16, true));
     expect_true("unary n=17 on", vmvec::unary_uses_block_math(u, 17, true));
     expect_true("unary alias off", !vmvec::unary_uses_block_math(u, 32, false));
@@ -2196,6 +2195,10 @@ void check_lockstep_block_math_dispatch() {
   }
   expect_true("unary Sqrt off",
               !vmvec::unary_uses_block_math(UnaryOp::Sqrt, 64, true));
+  // Lgamma stays on lgamma_scalar so mixed integer/non-integer blocks keep
+  // exact integer-table bits.
+  expect_true("unary Lgamma off",
+              !vmvec::unary_uses_block_math(UnaryOp::Lgamma, 64, true));
 
   for (BinaryOp b : {BinaryOp::Pow, BinaryOp::LogSumExp, BinaryOp::LogDiffExp,
                      BinaryOp::MultiplyLog, BinaryOp::Atan2, BinaryOp::Hypot}) {
@@ -2237,7 +2240,6 @@ void check_lockstep_block_math_dispatch() {
   check_u("vm_vunary Tanh bits", UnaryOp::Tanh, block_tanh);
   check_u("vm_vunary Erf bits", UnaryOp::Erf, block_erf);
   check_u("vm_vunary Erfc bits", UnaryOp::Erfc, block_erfc);
-  check_u("vm_vunary Lgamma bits", UnaryOp::Lgamma, block_lgamma);
   check_u("vm_vunary Digamma bits", UnaryOp::Digamma, block_digamma);
   check_u("vm_vunary Phi bits", UnaryOp::Phi, block_phi);
   check_u("vm_vunary InvPhi bits", UnaryOp::InvPhi, block_inv_phi);
