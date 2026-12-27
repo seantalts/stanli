@@ -731,6 +731,79 @@ STANLI_BLOCK_NOINLINE void block_tanh_slope(const double* in, double* out,
   }
 }
 
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+// Partition small-domain lanes by (lo, i0/i1/u) so each sub-polynomial and
+// log_normal runs once in a branchless SIMD loop (bitwise identical to
+// lgamma_lane_small).
+STANLI_BLOCK_NOINLINE void block_lgamma_small_chunk(const double* x, double* y,
+                                                    int m,
+                                                    bool all_small) noexcept {
+  alignas(64) double lo_buf[kB], a_buf[kB], t_buf[kB], u_buf[kB];
+  uint8_t tag[kB];
+  int nlo = 0, na = 0, nt = 0, nu = 0;
+  for (int i = 0; i < m; ++i) {
+    const double xi = x[i];
+    if (!all_small && !(xi >= kLgammaLaneMin && xi < 2.0)) {
+      tag[i] = 0xff;
+      continue;
+    }
+    const uint32_t ix = static_cast<uint32_t>(double_bits(xi) >> 32);
+    const bool lo = ix <= veclift::math_tables::kLgammaLoMaxHi;
+    const bool i0 = lo ? ix >= veclift::math_tables::kLgammaLoI0Hi
+                       : ix >= veclift::math_tables::kLgammaHiI0Hi;
+    const bool i1 = !i0 && (lo ? ix >= veclift::math_tables::kLgammaLoI1Hi
+                               : ix >= veclift::math_tables::kLgammaHiI1Hi);
+    if (lo) lo_buf[nlo++] = xi;
+    const uint8_t kind = i0 ? 0 : i1 ? 1 : 2;
+    tag[i] = static_cast<uint8_t>((lo ? 4u : 0u) | kind);
+    if (i0)
+      a_buf[na++] = lo ? 1.0 - xi : 2.0 - xi;
+    else if (i1)
+      t_buf[nt++] = lo ? xi - (veclift::math_tables::kLgammaTC - 1.0)
+                       : xi - veclift::math_tables::kLgammaTC;
+    else
+      u_buf[nu++] = lo ? xi : xi - 1.0;
+  }
+  formulas::CoreScalarOps ops;
+  if (nlo) {
+    STANLI_LANES
+    for (int i = 0; i < nlo; ++i) lo_buf[i] = -log_normal(lo_buf[i]);
+  }
+  if (na) {
+    STANLI_LANES
+    for (int i = 0; i < na; ++i)
+      a_buf[i] = veclift::math_formulas::lgamma_small_a(ops, a_buf[i],
+                                                        a_buf[i] * a_buf[i]);
+  }
+  if (nt) {
+    STANLI_LANES
+    for (int i = 0; i < nt; ++i)
+      t_buf[i] = veclift::math_formulas::lgamma_small_t(ops, t_buf[i],
+                                                        t_buf[i] * t_buf[i]);
+  }
+  if (nu) {
+    STANLI_LANES
+    for (int i = 0; i < nu; ++i)
+      u_buf[i] = veclift::math_formulas::lgamma_small_u(ops, u_buf[i]);
+  }
+  int klo = 0, ka = 0, kt = 0, ku = 0;
+  for (int i = 0; i < m; ++i) {
+    const uint8_t tg = tag[i];
+    if (tg == 0xff) {
+      y[i] = 0.0;
+      continue;
+    }
+    const double r0 = (tg & 4u) ? lo_buf[klo++] : 0.0;
+    const uint8_t kind = tg & 3u;
+    const double ri = kind == 0   ? a_buf[ka++]
+                      : kind == 1 ? t_buf[kt++]
+                                  : u_buf[ku++];
+    y[i] = r0 + ri;
+  }
+}
+#endif
+
 STANLI_BLOCK_NOINLINE void block_lgamma(const double* in, double* out,
                                         int nb) noexcept {
   const double* tbl = stan_lgamma_int_table();
@@ -762,8 +835,13 @@ STANLI_BLOCK_NOINLINE void block_lgamma(const double* in, double* out,
     }
     bool first = true;
     if (small) {
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+      block_lgamma_small_chunk(x, y, m, !mid && !big && !other);
+#else
       STANLI_LANES
       for (int i = 0; i < m; ++i) y[i] = lgamma_lane_small(x[i]);
+#endif
       first = false;
     }
     if (mid) {

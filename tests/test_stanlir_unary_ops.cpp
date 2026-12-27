@@ -9,6 +9,7 @@
 #include <stanli/rhs_arg.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/optable.hpp>
 
 #include <stan/math.hpp>
@@ -714,6 +715,78 @@ void test_own_formula_true_values() {
             derivative_bound(name));
 }
 
+void test_block_lgamma_partition() {
+  // All-small chunk covering both lo/hi and all three rational intervals
+  // (i0, i1, u), plus a mixed chunk combining small/mid/big/whole/other/NaN.
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  std::vector<double> small_in{
+      0.01, 0.15, 0.45, 0.65, 0.80, 0.88, 0.92, 1.05, 1.25, 1.45,
+      1.65, 1.85, 1.99, 0.25, 0.55, 0.72, 0.85, 0.95, 1.15, 1.35,
+      1.55, 1.75, 1.92, 0.08, 0.33, 0.61, 0.79, 0.89, 0.98, 1.18,
+      1.41, 1.59, 1.82, 1.97, 0.12, 0.48, 0.69, 0.83, 0.91, 1.29,
+  };
+  std::vector<double> small_out(small_in.size());
+  stanli::block_math::block_lgamma(small_in.data(), small_out.data(),
+                                   static_cast<int>(small_in.size()));
+  for (size_t i = 0; i < small_in.size(); ++i) {
+    const double want = stanli::block_math::lgamma_lane_small(small_in[i]);
+    if (bits(small_out[i]) != bits(want)) {
+      ++failures;
+      std::printf("FAIL block_lgamma small[%zu] x=%.17g got %.17g want %.17g\n",
+                  i, small_in[i], small_out[i], want);
+    }
+  }
+  std::vector<double> mix_in{
+      0.15, 0.65, 0.85, 1.15, 1.55, 1.85, 2.0,  2.5,  4.0,  6.5,
+      8.0,  12.5, 50.0, 1.0,  3.0,  0.0,  -0.5, -2.0, inf,  -inf,
+      nan,  0.42, 0.95, 1.35, 1.75, 2.25, 5.25, 9.75, 17.0, 0.05,
+      0.7,  1.9,  3.33, 7.9,  15.5, 1e20, 0.51, 0.88, 1.49, 1.99,
+  };
+  std::vector<double> mix_out(mix_in.size());
+  stanli::block_math::block_lgamma(mix_in.data(), mix_out.data(),
+                                   static_cast<int>(mix_in.size()));
+  const double* tbl = stanli::block_math::stan_lgamma_int_table();
+  for (size_t i = 0; i < mix_in.size(); ++i) {
+    const double x = mix_in[i];
+    double want = 0.0;
+    if (x >= 1.0 && x < 512.0 && x == std::floor(x))
+      want = tbl[static_cast<size_t>(x)];
+    else if (x >= stanli::block_math::kLgammaLaneMin && x < 2.0)
+      want = stanli::block_math::lgamma_lane_small(x);
+    else if (x >= 2.0 && x < 8.0)
+      want = stanli::block_math::lgamma_lane_mid(x);
+    else if (x >= 8.0 && x < stanli::block_math::kLgammaLaneMax)
+      want = stanli::block_math::lgamma_lane_big(x);
+    else
+      want = stanli::block_math::lgamma_fallback_scalar(x);
+    const bool same = (std::isnan(mix_out[i]) && std::isnan(want)) ||
+                      bits(mix_out[i]) == bits(want);
+    if (!same) {
+      ++failures;
+      std::printf("FAIL block_lgamma mix[%zu] x=%.17g got %.17g want %.17g\n",
+                  i, x, mix_out[i], want);
+    }
+  }
+  // Short mixed chunk with small/mid/other lanes (verifies skipped lanes are
+  // initialized before mid/big loops read them).
+  double short_in[3] = {0.5, 2.5, -0.5};
+  double short_out[3];
+  stanli::block_math::block_lgamma(short_in, short_out, 3);
+  const double short_want[3] = {
+      stanli::block_math::lgamma_lane_small(0.5),
+      stanli::block_math::lgamma_lane_mid(2.5),
+      stanli::block_math::lgamma_fallback_scalar(-0.5),
+  };
+  for (int i = 0; i < 3; ++i) {
+    if (bits(short_out[i]) != bits(short_want[i])) {
+      ++failures;
+      std::printf("FAIL block_lgamma short[%d] got %.17g want %.17g\n", i,
+                  short_out[i], short_want[i]);
+    }
+  }
+}
+
 int main() {
   test_manifest_and_rows();
   test_manual_unaries();
@@ -722,6 +795,7 @@ int main() {
   test_vector_sin_values();
   test_ode_program();
   test_own_formula_true_values();
+  test_block_lgamma_partition();
   if (failures == 0) std::printf("test_stanlir_unary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }
