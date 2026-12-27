@@ -70,6 +70,74 @@ int64_t site_scratch_len(const Kernel& k, const KernelSite& s) {
   return k.scratch_size ? k.scratch_size(kernel_shape(s, false)) : 0;
 }
 
+int adj_seed_index(AdjMode mode) {
+  switch (mode) {
+    case AdjMode::Whole:
+    case AdjMode::Scatter:
+      return 1;
+    case AdjMode::GatherFrom:
+    case AdjMode::SelectRoute:
+      return 2;
+    case AdjMode::UnaryRule:
+      return 3;
+    case AdjMode::BinaryRule:
+      return 5;
+    case AdjMode::TernaryRule:
+      return 7;
+    default:
+      return -1;
+  }
+}
+
+bool is_tape_op(OpKind k) {
+  return k == OpKind::TapePushF64 || k == OpKind::TapePopF64 ||
+         k == OpKind::TapeReadF64 || k == OpKind::TapePushBit ||
+         k == OpKind::TapePopBit || k == OpKind::TapeReadBit ||
+         k == OpKind::TapePushTrip || k == OpKind::TapePopTrip ||
+         k == OpKind::TapeReadTrip;
+}
+
+bool op_touches_adj(const Module& m, const Op& op) {
+  if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
+      op.kind == OpKind::AdjAccum)
+    return true;
+  if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub))
+    return true;
+  for (int k = 0; k < op.n_regions; ++k)
+    for (OpId sub : m.region(op.region_id(k)).ops)
+      if (op_touches_adj(m, m.op(sub))) return true;
+  return false;
+}
+
+void copy_adj_meta(Function& dst, const Function& src, size_t n_types = 0) {
+  dst.n_adj_cells = src.n_adj_cells;
+  dst.val_to_adj_cell = src.val_to_adj_cell;
+  dst.adj_cell_offset = src.adj_cell_offset;
+  dst.n_adj = src.n_adj;
+  dst.comp_cell = src.comp_cell;
+  if (n_types) dst.val_to_adj_cell.resize(n_types, kNone);
+}
+
+void pair_twosum_cells(Function& fn, const std::vector<ReduceCarry>& cs,
+                       const std::function<uint32_t(size_t)>& cell_of,
+                       const std::function<void(uint32_t, size_t)>& on_pair) {
+  for (size_t k = 0; k < cs.size(); ++k) {
+    if (cs[k].kind != ReduceCarry::kTwoSumSum) continue;
+    for (size_t j = 0; j < cs.size(); ++j)
+      if (cs[j].kind == ReduceCarry::kTwoSumComp && cs[j].term == cs[k].term) {
+        fn.comp_cell[cell_of(k)] = cell_of(j);
+        if (on_pair) on_pair(cell_of(k), j);
+      }
+  }
+}
+
+void erase_marked_ops(std::vector<OpId>& ops,
+                      const std::vector<uint8_t>& dead) {
+  ops.erase(std::remove_if(ops.begin(), ops.end(),
+                           [&](OpId oi) { return dead[oi.v] != 0; }),
+            ops.end());
+}
+
 }  // namespace
 
 bool bind_kernel_site(uint16_t opcode, uint8_t variant,
@@ -732,76 +800,20 @@ class VersionCoalescer {
       const Op op = m_.op(oi);
       for (int j = 0; j < op.n_out; ++j) define(m_.out(op, j), live);
       for (int j = 0; j < op.n_out; ++j) kill(live, m_.out(op, j));
-      switch (op.kind) {
-        case OpKind::If: {
-          const Bits base = live;
-          for (int b = 0; b < 2; ++b)
-            unite(live, live_region(op.region_id(b), base));
-          break;
-        }
-        case OpKind::For: {
-          const RegionId body = op.region_id(0);
-          Bits out = live;
-          unite(out, loop_free(oi));
-          Bits in = live_region(body, out);
-          for (ValueId a : m_.region(body).args) define(a, in);
-          for (ValueId a : m_.region(body).args) kill(in, a);
+      if (op.kind == OpKind::If) {
+        const Bits base = live;
+        for (int b = 0; b < 2; ++b)
+          unite(live, live_region(op.region_id(b), base));
+      } else if (op.kind == OpKind::For || op.kind == OpKind::While) {
+        Bits out = live;
+        unite(out, loop_free(oi));
+        for (int b = 0; b < op.n_regions; ++b) {
+          const RegionId reg = op.region_id(b);
+          Bits in = live_region(reg, out);
+          for (ValueId a : m_.region(reg).args) define(a, in);
+          for (ValueId a : m_.region(reg).args) kill(in, a);
           unite(live, in);
-          break;
         }
-        case OpKind::While: {
-          Bits out = live;
-          unite(out, loop_free(oi));
-          for (int b = 0; b < 2; ++b) {
-            const RegionId reg = op.region_id(b);
-            Bits in = live_region(reg, out);
-            for (ValueId a : m_.region(reg).args) define(a, in);
-            for (ValueId a : m_.region(reg).args) kill(in, a);
-            unite(live, in);
-          }
-          break;
-        }
-        case OpKind::Const:
-        case OpKind::Arg:
-        case OpKind::Unary:
-        case OpKind::Binary:
-        case OpKind::Ternary:
-        case OpKind::Cmp:
-        case OpKind::Select:
-        case OpKind::Cast:
-        case OpKind::Extract:
-        case OpKind::Insert:
-        case OpKind::Gather:
-        case OpKind::ScatterAdd:
-        case OpKind::Broadcast:
-        case OpKind::Reshape:
-        case OpKind::Concat:
-        case OpKind::Reduce:
-        case OpKind::CallKernel:
-        case OpKind::Yield:
-        case OpKind::TargetAdd:
-        case OpKind::Reject:
-        case OpKind::FatalError:
-        case OpKind::Print:
-        case OpKind::Rng:
-        case OpKind::TapePushF64:
-        case OpKind::TapePopF64:
-        case OpKind::TapePushBit:
-        case OpKind::TapePopBit:
-        case OpKind::TapePushTrip:
-        case OpKind::TapePopTrip:
-        case OpKind::TapeReadF64:
-        case OpKind::TapeReadBit:
-        case OpKind::TapeReadTrip:
-        case OpKind::AdjAccum:
-        case OpKind::AdjZero:
-        case OpKind::AdjRead:
-        case OpKind::Copy:
-        case OpKind::CheckIndex:
-        case OpKind::DotRun:
-        case OpKind::CustomVjp:
-        case OpKind::Count_:
-          break;
       }
       for (int j = 0; j < op.n_in; ++j) use(live, m_.in(op, j));
     }
@@ -967,32 +979,27 @@ class VersionCoalescer {
              const std::vector<uint8_t>* cell_ok) {
     const int a = k(x), b = k(y);
     if (a < 0 || b < 0 || m_.type(x).size() != m_.type(y).size()) return;
-    const int ra = find(sroot_, a), rb = find(sroot_, b);
-    if (ra != rb) {
+    auto merge_in = [&](std::vector<int>& root,
+                        std::map<int, std::vector<int>>& classes,
+                        bool check_storage) {
+      const int ra = find(root, a), rb = find(root, b);
+      if (ra == rb) return true;
       std::vector<int> one_a, one_b;
-      const std::vector<int>& ca = members(sclasses_, ra, &one_a);
-      const std::vector<int>& cb = members(sclasses_, rb, &one_b);
+      const auto& ca = members(classes, ra, &one_a);
+      const auto& cb = members(classes, rb, &one_b);
       const bool a_small = ca.size() <= cb.size();
-      const std::vector<int>& small = a_small ? ca : cb;
-      const int small_root = a_small ? ra : rb;
-      const int large_root = a_small ? rb : ra;
-      if (interferes(small, large_root)) return;
-      if (!flows_ok_join(sroot_, small, small_root, large_root) ||
-          !copies_ok_join(small, small_root, large_root))
-        return;
-      join(sroot_, sclasses_, ra, rb);
-    }
+      const auto& small = a_small ? ca : cb;
+      const int sr = a_small ? ra : rb, lr = a_small ? rb : ra;
+      if (check_storage && interferes(small, lr)) return false;
+      if (!flows_ok_join(root, small, sr, lr) ||
+          (check_storage && !copies_ok_join(small, sr, lr)))
+        return false;
+      join(root, classes, ra, rb);
+      return true;
+    };
+    if (!merge_in(sroot_, sclasses_, true)) return;
     if (!cell || !cell_ok || !(*cell_ok)[x.v] || !(*cell_ok)[y.v]) return;
-    const int ca_r = find(croot_, a), cb_r = find(croot_, b);
-    if (ca_r == cb_r) return;
-    std::vector<int> one_a, one_b;
-    const std::vector<int>& ca = members(cclasses_, ca_r, &one_a);
-    const std::vector<int>& cb = members(cclasses_, cb_r, &one_b);
-    const bool a_small = ca.size() <= cb.size();
-    if (!flows_ok_join(croot_, a_small ? ca : cb, a_small ? ca_r : cb_r,
-                       a_small ? cb_r : ca_r))
-      return;
-    join(croot_, cclasses_, ca_r, cb_r);
+    merge_in(croot_, cclasses_, false);
   }
 
   const Module& m_;
@@ -1465,30 +1472,8 @@ ValueId ReverseAd::comp_value(ValueId v) {
 bool ReverseAd::many(AdjMode mode, const std::vector<ValueId>& ins, int k) {
   if (!loops_.empty() || m_.functions[fn_idx_].role == FunctionRole::Callback)
     return false;
-  int seed = -1;
-  switch (mode) {
-    case AdjMode::Whole:
-      seed = 1;
-      break;
-    case AdjMode::Scatter:
-      seed = 1;
-      break;
-    case AdjMode::GatherFrom:
-    case AdjMode::SelectRoute:
-      seed = 2;
-      break;
-    case AdjMode::UnaryRule:
-      seed = 3;
-      break;
-    case AdjMode::BinaryRule:
-      seed = 5;
-      break;
-    case AdjMode::TernaryRule:
-      seed = 7;
-      break;
-    default:
-      return false;
-  }
+  const int seed = adj_seed_index(mode);
+  if (seed < 0) return false;
   const ValueId dst = ins[(size_t)k];
   const int64_t terms = m_.type(ins[(size_t)seed]).size();
   if (terms < kFoldMinTerms) return false;
@@ -1531,29 +1516,13 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
     return (c < fn.comp_cell.size()) ? fn.comp_cell[c] : kNone;
   };
   auto make_adj_zero = [&](ValueId v) -> OpId {
-    const uint32_t first_in = (uint32_t)m_.operands.size();
-    m_.operands.push_back(v);
-    Op op;
-    op.kind = OpKind::AdjZero;
-    op.first_in = first_in;
-    op.n_in = 1;
-    op.flags = kEffect;
-    return m_.add_op(op);
+    return pass_detail::add_op(m_, OpKind::AdjZero, 0, {v}, {}, 0, 0, kEffect);
   };
   auto make_partial_adj_zero = [&](ValueId comp_v, const Op& src_op) -> OpId {
-    m_.operands.reserve(m_.operands.size() + (size_t)src_op.n_in);
-    const uint32_t first_in = (uint32_t)m_.operands.size();
-    m_.operands.push_back(comp_v);
-    for (int k = 1; k < src_op.n_in; ++k)
-      m_.operands.push_back(m_.in(src_op, k));
-    Op zop;
-    zop.kind = OpKind::AdjZero;
-    zop.first_in = first_in;
-    zop.n_in = src_op.n_in;
-    zop.aux = src_op.aux;
-    zop.law = src_op.law;
-    zop.flags = kEffect;
-    return m_.add_op(zop);
+    std::vector<ValueId> ins{comp_v};
+    for (int k = 1; k < src_op.n_in; ++k) ins.push_back(m_.in(src_op, k));
+    return pass_detail::add_op(m_, OpKind::AdjZero, 0, ins, {}, src_op.aux,
+                               src_op.law, kEffect);
   };
   auto emit_flush_ops = [&](uint32_t c, std::vector<OpId>& out) {
     const ValueId cell_v{members_[c].front()};
@@ -1561,49 +1530,11 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
     Type rt = m_.type(comp);
     rt.flags = 0;
     const ValueId rval = b_.new_value(rt);
-    {
-      const uint32_t fi = (uint32_t)m_.operands.size();
-      m_.operands.push_back(comp);
-      const uint32_t fo = (uint32_t)m_.operands.size();
-      m_.operands.push_back(rval);
-      Op rop;
-      rop.kind = OpKind::AdjRead;
-      rop.first_in = fi;
-      rop.n_in = 1;
-      rop.first_out = fo;
-      rop.n_out = 1;
-      out.push_back(m_.add_op(rop));
-    }
-    {
-      const uint32_t fi = (uint32_t)m_.operands.size();
-      m_.operands.push_back(cell_v);
-      m_.operands.push_back(rval);
-      Op aop;
-      aop.kind = OpKind::AdjAccum;
-      aop.sub = (uint16_t)AdjMode::Whole;
-      aop.first_in = fi;
-      aop.n_in = 2;
-      aop.flags = kEffect;
-      out.push_back(m_.add_op(aop));
-    }
+    out.push_back(pass_detail::add_op(m_, OpKind::AdjRead, 0, {comp}, {rval}));
+    out.push_back(pass_detail::add_op(m_, OpKind::AdjAccum,
+                                      (uint16_t)AdjMode::Whole, {cell_v, rval},
+                                      {}, 0, 0, kEffect));
     out.push_back(make_adj_zero(comp));
-  };
-
-  auto touches_adj = [&](auto&& self, OpId oi) -> bool {
-    const Op op = m_.op(oi);
-    if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
-        op.kind == OpKind::AdjAccum)
-      return true;
-    if (op.kind == OpKind::CallKernel &&
-        ((KernelCall)op.sub == KernelCall::BackwardPop ||
-         (KernelCall)op.sub == KernelCall::BackwardRead ||
-         (KernelCall)op.sub == KernelCall::DensityBackwardPop ||
-         (KernelCall)op.sub == KernelCall::DensityBackwardRead))
-      return true;
-    for (int k = 0; k < op.n_regions; ++k)
-      for (OpId sub : m_.region(op.region_id(k)).ops)
-        if (self(self, sub)) return true;
-    return false;
   };
 
   // Dirty-bit simulation for loop-header fixed points (emit=false) and rewrite
@@ -1628,7 +1559,7 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
       }
     };
     for (OpId oi : ops) {
-      if (!top_zeroed && touches_adj(touches_adj, oi)) emit_top_zeros();
+      if (!top_zeroed && op_touches_adj(m_, m_.op(oi))) emit_top_zeros();
       const Op op = m_.op(oi);
       if (op.kind == OpKind::If) {
         std::vector<uint8_t> dt = d, de = d;
@@ -1677,29 +1608,24 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
         }
       }
       if (emit) out.push_back(oi);
-      if (op.kind == OpKind::AdjZero && eff.prefix_zero_len < 0) {
+      const bool is_zero =
+          op.kind == OpKind::AdjZero && eff.prefix_zero_len < 0;
+      const bool is_assign = op.kind == OpKind::AdjAccum &&
+                             static_cast<AdjMode>(op.sub) == AdjMode::Assign;
+      if (is_zero || is_assign) {
         for (const AdjOpEffects::Write& w : eff.writes) {
+          const bool full = is_assign || eff.unconditional_overwrite;
           if (w.cell < nc && comp_of_cell(w.cell) != kNone) {
-            if (eff.unconditional_overwrite) {
+            if (full) {
               if (emit) out.push_back(make_adj_zero(comp_value_of(w.cell)));
               d[w.cell] = 0;
             } else if (emit) {
               out.push_back(make_partial_adj_zero(comp_value_of(w.cell), op));
             }
           }
-          if (eff.unconditional_overwrite)
+          if (is_zero && eff.unconditional_overwrite)
             for (uint32_t c = 0; c < nc; ++c)
               if (comp_of_cell(c) == w.cell) d[c] = 0;
-        }
-        continue;
-      }
-      if (op.kind == OpKind::AdjAccum &&
-          static_cast<AdjMode>(op.sub) == AdjMode::Assign) {
-        for (const AdjOpEffects::Write& w : eff.writes) {
-          if (w.cell < nc && comp_of_cell(w.cell) != kNone) {
-            if (emit) out.push_back(make_adj_zero(comp_value_of(w.cell)));
-            d[w.cell] = 0;
-          }
         }
         continue;
       }
@@ -1731,28 +1657,8 @@ void ReverseAd::sync_comp_cells(uint32_t target_fn) {
 
 int64_t ReverseAd::per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins,
                                   int k, uint8_t law) const {
-  int seed = -1;
-  switch (mode) {
-    case AdjMode::Whole:
-    case AdjMode::Scatter:
-      seed = 1;
-      break;
-    case AdjMode::GatherFrom:
-    case AdjMode::SelectRoute:
-      seed = 2;
-      break;
-    case AdjMode::UnaryRule:
-      seed = 3;
-      break;
-    case AdjMode::BinaryRule:
-      seed = 5;
-      break;
-    case AdjMode::TernaryRule:
-      seed = 7;
-      break;
-    default:
-      return 1;
-  }
+  const int seed = adj_seed_index(mode);
+  if (seed < 0) return 1;
   if ((size_t)seed >= ins.size()) return 1;
   const ValueId dst = ins[(size_t)k];
   if (mode == AdjMode::Scatter) {
@@ -2060,54 +1966,20 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
   // A scalar operand of an elementwise op over a container gets the sum of
   // the elements' contributions; the rules here are scalar.
   if (op.n_out != 1 || m_.type(m_.out(op)).rank != 0) return false;
-  switch (op.kind) {
-    case OpKind::Unary:
-      switch ((UnaryOp)op.sub) {
-        case UnaryOp::Neg:
-        case UnaryOp::Exp:
-        case UnaryOp::Log:
-        case UnaryOp::Log1p:
-        case UnaryOp::Square:
-          return true;
-        case UnaryOp::Inv:
-          return !is_callback();
-        default:
-          return false;
-      }
-    case OpKind::Binary:
-      switch ((BinaryOp)op.sub) {
-        case BinaryOp::Add:
-        case BinaryOp::Sub:
-        case BinaryOp::Mul:
-          return true;
-        case BinaryOp::Div:
-          return !is_callback() || k == 0 || op.law == kDivSafeGrouping;
-        default:
-          return false;
-      }
-    case OpKind::Ternary:
-      return op.sub == (uint16_t)TernaryOp::Fma;
-    case OpKind::Select:
-      return k == 1 || k == 2;
-    case OpKind::Const:
-    case OpKind::Arg:
-    case OpKind::Cmp:
-    case OpKind::Cast:
-    case OpKind::Copy:
-    case OpKind::Extract:
-    case OpKind::Insert:
-    case OpKind::Gather:
-    case OpKind::ScatterAdd:
-    case OpKind::Broadcast:
-    case OpKind::Reshape:
-    case OpKind::Concat:
-    case OpKind::Reduce:
-    case OpKind::DotRun:
-    case OpKind::CallKernel:
-    default:
-      return false;
+  if (op.kind == OpKind::Unary) {
+    const auto u = (UnaryOp)op.sub;
+    return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
+           u == UnaryOp::Log1p || u == UnaryOp::Square ||
+           (u == UnaryOp::Inv && !is_callback());
   }
-  return false;
+  if (op.kind == OpKind::Binary) {
+    const auto b = (BinaryOp)op.sub;
+    return b == BinaryOp::Add || b == BinaryOp::Sub || b == BinaryOp::Mul ||
+           (b == BinaryOp::Div &&
+            (!is_callback() || k == 0 || op.law == kDivSafeGrouping));
+  }
+  if (op.kind == OpKind::Ternary) return op.sub == (uint16_t)TernaryOp::Fma;
+  return op.kind == OpKind::Select && (k == 1 || k == 2);
 }
 
 namespace {
@@ -2948,13 +2820,8 @@ bool block_safe_fused_body(const Module& m, RegionId r) {
     for (OpId oi : m.region(cur).ops) {
       const Op op = m.op(oi);
       if (is_loop(op.kind) || op.kind == OpKind::Print ||
-          op.kind == OpKind::Rng || op.kind == OpKind::FatalError)
-        return false;
-      if (op.kind == OpKind::TapePushF64 || op.kind == OpKind::TapePopF64 ||
-          op.kind == OpKind::TapeReadF64 || op.kind == OpKind::TapePushBit ||
-          op.kind == OpKind::TapePopBit || op.kind == OpKind::TapeReadBit ||
-          op.kind == OpKind::TapePushTrip || op.kind == OpKind::TapePopTrip ||
-          op.kind == OpKind::TapeReadTrip)
+          op.kind == OpKind::Rng || op.kind == OpKind::FatalError ||
+          is_tape_op(op.kind))
         return false;
       if (op.kind == OpKind::If && (op.law & kIfPushBit)) return false;
       if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) return false;
@@ -3187,12 +3054,8 @@ void ReverseAd::plan_reduce_loops() {
     }
     probe.n_adj_cells = (uint32_t)nc;
     probe.comp_cell.assign((size_t)nc, kNone);
-    for (int k = 0; k < nc; ++k)
-      if (shape.carries[(size_t)k].kind == ReduceCarry::kTwoSumSum)
-        for (int j = 0; j < nc; ++j)
-          if (shape.carries[(size_t)j].kind == ReduceCarry::kTwoSumComp &&
-              shape.carries[(size_t)j].term == shape.carries[(size_t)k].term)
-            probe.comp_cell[(size_t)k] = (uint32_t)j;
+    pair_twosum_cells(
+        probe, shape.carries, [](size_t k) { return (uint32_t)k; }, nullptr);
     if (!plan_block_loop(m_, probe, rl.tmpl.v)) {
       m_.region(rl.tmpl).ops.clear();
       continue;
@@ -3303,16 +3166,9 @@ void ReverseAd::make_reduce_cells() {
     }
     fn.n_adj_cells = (uint32_t)fn.adj_cell_offset.size();
     fn.comp_cell.resize(fn.n_adj_cells, kNone);
-    const auto& cs = rl.shape.carries;
-    for (size_t k = 0; k < cs.size(); ++k) {
-      if (cs[k].kind != ReduceCarry::kTwoSumSum) continue;
-      for (size_t j = 0; j < cs.size(); ++j)
-        if (cs[j].kind == ReduceCarry::kTwoSumComp &&
-            cs[j].term == cs[k].term) {
-          fn.comp_cell[cell[k]] = cell[j];
-          set_comp_value(cell[k], rl.acc[j]);
-        }
-    }
+    pair_twosum_cells(
+        fn, rl.shape.carries, [&](size_t k) { return cell[k]; },
+        [&](uint32_t c, size_t j) { set_comp_value(c, rl.acc[j]); });
   }
 }
 
@@ -4061,145 +3917,86 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   auto in = [&](int k) { return m_.in(op, k); };
   auto act = [&](ValueId v) { return active(m_, v); };
   auto P = [&](ValueId v) { return pv(map, v); };
-  switch (op.kind) {
-    case OpKind::For:
-      if (fused_for_[oi.v]) return;
-      flush_all_recips();
-      if (const ReduceLoop* rl = reduce_of(oi)) {
-        gen_reduce_for(*rl, map);
-        return;
-      }
-      gen_for(oi, map);
-      return;
-    case OpKind::While:
-      flush_all_recips();
-      gen_while(oi, map);
-      return;
-    case OpKind::If:
-      flush_all_recips();
-      gen_if(oi, map);
-      return;
-    case OpKind::CallKernel:
-      flush_all_recips();
-      gen_kernel(op, map);
-      return;
-    case OpKind::CustomVjp:
-      flush_all_recips();
-      gen_custom_vjp(op, map);
-      return;
-    case OpKind::TargetAdd:
-      accum(AdjMode::Lp, {in(0)});
-      return;
-    case OpKind::Insert:
-      gen_insert_op(oi, op, map);
-      return;
-    case OpKind::Const:
-    case OpKind::Arg:
-    case OpKind::Unary:
-    case OpKind::Binary:
-    case OpKind::Ternary:
-    case OpKind::Cmp:
-    default:
-      break;
+  if (op.kind == OpKind::For) {
+    if (fused_for_[oi.v]) return;
+    flush_all_recips();
+    if (const ReduceLoop* rl = reduce_of(oi)) return gen_reduce_for(*rl, map);
+    return gen_for(oi, map);
   }
+  if (op.kind == OpKind::While) {
+    flush_all_recips();
+    return gen_while(oi, map);
+  }
+  if (op.kind == OpKind::If) {
+    flush_all_recips();
+    return gen_if(oi, map);
+  }
+  if (op.kind == OpKind::CallKernel) {
+    flush_all_recips();
+    return gen_kernel(op, map);
+  }
+  if (op.kind == OpKind::CustomVjp) {
+    flush_all_recips();
+    return gen_custom_vjp(op, map);
+  }
+  if (op.kind == OpKind::TargetAdd) return accum(AdjMode::Lp, {in(0)});
+  if (op.kind == OpKind::Insert) return gen_insert_op(oi, op, map);
   if (!pb_[oi.v]) return;
   const ValueId y = m_.out(op);
   const ValueId seed = seed_of(y);
   auto val = [&](ValueId v, bool read) { return read ? P(v) : v; };
   auto cst = [&](double x) { return b_.constant(x); };
-  switch (op.kind) {
-    case OpKind::Unary:
-      gen_unary_op(oi, op, y, seed, map);
-      return;
-    case OpKind::Binary:
-      gen_binary_op(oi, op, y, seed, map);
-      return;
-    case OpKind::Ternary:
-      gen_ternary_op(op, y, seed, map);
-      return;
-    case OpKind::Select:
-      for (int k = 1; k <= 2; ++k) {
-        if (!act(in(k))) continue;
-        if (va(in(k)))
-          contribute(in(k), k == 1 ? b_.select(P(in(0)), seed, cst(0.0))
-                                   : b_.select(P(in(0)), cst(0.0), seed));
-        else
-          accum(AdjMode::SelectRoute, {in(k), P(in(0)), seed}, k == 1 ? 1 : 0);
-      }
-      return;
-    case OpKind::Cast:
-    case OpKind::Copy:
-    case OpKind::Broadcast:
-    case OpKind::Reshape:
-      accum(AdjMode::Whole, {in(0), seed});
-      return;
-    case OpKind::Extract: {
-      std::vector<ValueId> ins{in(0), seed};
-      for (int k = 1; k < op.n_in; ++k) ins.push_back(P(in(k)));
-      accum(AdjMode::Index, ins);
-      return;
+  if (op.kind == OpKind::Unary) return gen_unary_op(oi, op, y, seed, map);
+  if (op.kind == OpKind::Binary) return gen_binary_op(oi, op, y, seed, map);
+  if (op.kind == OpKind::Ternary) return gen_ternary_op(op, y, seed, map);
+  if (op.kind == OpKind::Select) {
+    for (int k = 1; k <= 2; ++k) {
+      if (!act(in(k))) continue;
+      if (va(in(k)))
+        contribute(in(k), k == 1 ? b_.select(P(in(0)), seed, cst(0.0))
+                                 : b_.select(P(in(0)), cst(0.0), seed));
+      else
+        accum(AdjMode::SelectRoute, {in(k), P(in(0)), seed}, k == 1 ? 1 : 0);
     }
-    case OpKind::Gather:
-      accum(AdjMode::Scatter, {in(0), seed, P(in(1))}, 0,
-            (uint8_t)(kDescending | (op.law & kGatherRun)));
-      return;
-    case OpKind::ScatterAdd:
-      if (act(in(0))) accum(AdjMode::Whole, {in(0), seed});
-      if (act(in(2))) accum(AdjMode::GatherFrom, {in(2), seed, P(in(1))});
-      return;
-    case OpKind::Concat: {
-      uint32_t offset = 0;
-      for (int k = 0; k < op.n_in; ++k) {
-        if (act(in(k))) accum(AdjMode::Slice, {in(k), seed}, offset);
-        offset += (uint32_t)m_.type(in(k)).size();
-      }
-      return;
-    }
-    case OpKind::Reduce:
-      accum(AdjMode::ReduceRule,
-            {in(0), val(in(0), reads(op, kReadsA)), val(y, reads(op, kReadsY)),
-             seed},
-            op.sub);
-      return;
-    case OpKind::DotRun: {
-      const bool aa = act(in(0)), ab = act(in(2));
-      accum(AdjMode::DotRule,
-            {in(0), in(2), val(in(0), ab), P(in(1)), val(in(2), aa), P(in(3)),
-             seed},
-            op.aux, (uint8_t)((aa ? 1u : 0u) | (ab ? 2u : 0u)));
-      return;
-    }
-    case OpKind::Const:
-    case OpKind::Arg:
-    case OpKind::Cmp:
-    case OpKind::Insert:
-    case OpKind::CallKernel:
-    case OpKind::Rng:
-    case OpKind::TargetAdd:
-    case OpKind::Reject:
-    case OpKind::FatalError:
-    case OpKind::Print:
-    case OpKind::For:
-    case OpKind::While:
-    case OpKind::If:
-    case OpKind::Yield:
-    case OpKind::TapePushF64:
-    case OpKind::TapePopF64:
-    case OpKind::TapeReadF64:
-    case OpKind::TapePushTrip:
-    case OpKind::TapePopTrip:
-    case OpKind::TapeReadTrip:
-    case OpKind::TapePushBit:
-    case OpKind::TapePopBit:
-    case OpKind::TapeReadBit:
-    case OpKind::AdjZero:
-    case OpKind::AdjRead:
-    case OpKind::AdjAccum:
-    case OpKind::CheckIndex:
-    case OpKind::CustomVjp:
-    case OpKind::Count_:
-      throw std::logic_error("StanLIR: no pullback for this op");
+    return;
   }
+  if (op.kind == OpKind::Cast || op.kind == OpKind::Copy ||
+      op.kind == OpKind::Broadcast || op.kind == OpKind::Reshape)
+    return accum(AdjMode::Whole, {in(0), seed});
+  if (op.kind == OpKind::Extract) {
+    std::vector<ValueId> ins{in(0), seed};
+    for (int k = 1; k < op.n_in; ++k) ins.push_back(P(in(k)));
+    return accum(AdjMode::Index, ins);
+  }
+  if (op.kind == OpKind::Gather)
+    return accum(AdjMode::Scatter, {in(0), seed, P(in(1))}, 0,
+                 (uint8_t)(kDescending | (op.law & kGatherRun)));
+  if (op.kind == OpKind::ScatterAdd) {
+    if (act(in(0))) accum(AdjMode::Whole, {in(0), seed});
+    if (act(in(2))) accum(AdjMode::GatherFrom, {in(2), seed, P(in(1))});
+    return;
+  }
+  if (op.kind == OpKind::Concat) {
+    uint32_t offset = 0;
+    for (int k = 0; k < op.n_in; ++k) {
+      if (act(in(k))) accum(AdjMode::Slice, {in(k), seed}, offset);
+      offset += (uint32_t)m_.type(in(k)).size();
+    }
+    return;
+  }
+  if (op.kind == OpKind::Reduce)
+    return accum(AdjMode::ReduceRule,
+                 {in(0), val(in(0), reads(op, kReadsA)),
+                  val(y, reads(op, kReadsY)), seed},
+                 op.sub);
+  if (op.kind == OpKind::DotRun) {
+    const bool aa = act(in(0)), ab = act(in(2));
+    return accum(AdjMode::DotRule,
+                 {in(0), in(2), val(in(0), ab), P(in(1)), val(in(2), aa),
+                  P(in(3)), seed},
+                 op.aux, (uint8_t)((aa ? 1u : 0u) | (ab ? 2u : 0u)));
+  }
+  throw std::logic_error("StanLIR: no pullback for this op");
 }
 
 bool is_density_pullback(const Module& m, const Op& op) {
@@ -4871,6 +4668,15 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
       chain_set.push_back(vec_out.v);
       chain_set.push_back(ins_b.v);
       std::sort(chain_set.begin(), chain_set.end());
+      auto op_hits_cell = [&](const Op& q) {
+        if (q.kind != OpKind::AdjZero && q.kind != OpKind::AdjRead &&
+            q.kind != OpKind::AdjAccum &&
+            !(q.kind == OpKind::CallKernel && is_backward_kernel_call(q.sub)))
+          return false;
+        for (int k = 0; k < q.n_in; ++k)
+          if (cell_of(m.in(q, k)) == c) return true;
+        return false;
+      };
       bool cell_ok = true;
       auto check_cell = [&](auto&& self, RegionId cr) -> void {
         for (OpId qo : m.region(cr).ops) {
@@ -4883,20 +4689,9 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
               std::binary_search(chain_set.begin(), chain_set.end(),
                                  m.in(q, 1).v))
             continue;
-          if (q.kind == OpKind::AdjZero || q.kind == OpKind::AdjRead ||
-              q.kind == OpKind::AdjAccum) {
-            for (int k = 0; k < q.n_in; ++k)
-              if (cell_of(m.in(q, k)) == c) {
-                cell_ok = false;
-                return;
-              }
-          } else if (q.kind == OpKind::CallKernel &&
-                     is_backward_kernel_call(q.sub)) {
-            for (int k = 0; k < q.n_in; ++k)
-              if (cell_of(m.in(q, k)) == c) {
-                cell_ok = false;
-                return;
-              }
+          if (op_hits_cell(q)) {
+            cell_ok = false;
+            return;
           }
           for (int k = 0; k < q.n_regions; ++k) self(self, q.region_id(k));
         }
@@ -4906,18 +4701,7 @@ void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
         const bool here = in_sub || cr == br;
         for (OpId qo : m.region(cr).ops) {
           const Op q = m.op(qo);
-          bool touches = false;
-          if (q.kind == OpKind::AdjZero || q.kind == OpKind::AdjRead ||
-              q.kind == OpKind::AdjAccum ||
-              (q.kind == OpKind::CallKernel &&
-               is_backward_kernel_call(q.sub))) {
-            for (int k = 0; k < q.n_in; ++k)
-              if (cell_of(m.in(q, k)) == c) {
-                touches = true;
-                break;
-              }
-          }
-          if (touches) {
+          if (op_hits_cell(q)) {
             ++touches_total;
             if (here) ++touches_in_r;
           }
@@ -5073,18 +4857,8 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
       }
     }
 
-    if (eff.unconditional_overwrite) {
-      if (eff.can_overwrite && all_untouched) {
-        for (const AdjOpEffects::Write& w : eff.writes)
-          state[w.cell] = kOverwritten;
-      } else {
-        for (const AdjOpEffects::Write& w : eff.writes) mark_needs_zero(w.cell);
-      }
-      continue;
-    }
-
     if (eff.can_overwrite && all_untouched) {
-      m.or_op_flags(oi, kAdjOverwrite);
+      if (!eff.unconditional_overwrite) m.or_op_flags(oi, kAdjOverwrite);
       for (const AdjOpEffects::Write& w : eff.writes)
         state[w.cell] = kOverwritten;
     } else {
@@ -5096,25 +4870,14 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
   // [new_entry, ...) = Overwritten / Untouched, then RegionOwned.
   int64_t off = 0;
   std::vector<int64_t> new_offset(nc, 0);
-  for (uint32_t c = 0; c < nc; ++c) {
-    if (state[c] == kNeedsZero) {
-      new_offset[c] = off;
-      off += cell_len[c];
-    }
-  }
+  auto pack = [&](auto&& pred) {
+    for (uint32_t c = 0; c < nc; ++c)
+      if (pred(state[c])) new_offset[c] = off, off += cell_len[c];
+  };
+  pack([](CellState s) { return s == kNeedsZero; });
   const int64_t new_entry = off;
-  for (uint32_t c = 0; c < nc; ++c) {
-    if (state[c] == kOverwritten || state[c] == kUntouched) {
-      new_offset[c] = off;
-      off += cell_len[c];
-    }
-  }
-  for (uint32_t c = 0; c < nc; ++c) {
-    if (state[c] == kRegionOwned) {
-      new_offset[c] = off;
-      off += cell_len[c];
-    }
-  }
+  pack([](CellState s) { return s == kOverwritten || s == kUntouched; });
+  pack([](CellState s) { return s == kRegionOwned; });
   if (off == fn.n_adj) {
     fn.adj_cell_offset = std::move(new_offset);
     fn.n_adj_entry = new_entry;
@@ -5207,23 +4970,12 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
             all_local_untouched = false;
           }
         }
-        if (eff.unconditional_overwrite) {
-          if (eff.can_overwrite && all_local_untouched) {
-            for (const AdjOpEffects::Write& w : eff.writes) lstate[w.cell] = 1;
-          } else {
-            for (const AdjOpEffects::Write& w : eff.writes) {
-              if (w.cell < nc && lstate[w.cell] == 0) lstate[w.cell] = 2;
-            }
-          }
-          continue;
-        }
         if (eff.can_overwrite && all_local_untouched) {
-          mark_overwrite.push_back(oi);
+          if (!eff.unconditional_overwrite) mark_overwrite.push_back(oi);
           for (const AdjOpEffects::Write& w : eff.writes) lstate[w.cell] = 1;
         } else {
-          for (const AdjOpEffects::Write& w : eff.writes) {
+          for (const AdjOpEffects::Write& w : eff.writes)
             if (w.cell < nc && lstate[w.cell] == 0) lstate[w.cell] = 2;
-          }
         }
       }
 
@@ -5241,13 +4993,7 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
           any_dead = true;
         }
       }
-      if (any_dead) {
-        auto& ops_mut = m.regions[r.v].ops;
-        ops_mut.erase(
-            std::remove_if(ops_mut.begin(), ops_mut.end(),
-                           [&](OpId oi) { return dead_zeros[oi.v] != 0; }),
-            ops_mut.end());
-      }
+      if (any_dead) erase_marked_ops(m.regions[r.v].ops, dead_zeros);
     }
   }
 
@@ -5370,10 +5116,7 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
         }
       }
       if (any_dead) {
-        auto& ops_mut = m.regions[rid].ops;
-        ops_mut.erase(std::remove_if(ops_mut.begin(), ops_mut.end(),
-                                     [&](OpId oi) { return dead[oi.v] != 0; }),
-                      ops_mut.end());
+        erase_marked_ops(m.regions[rid].ops, dead);
         for (uint32_t c : cells)
           for (OpId z : trailing[c]) dead[z.v] = 0;
       }
@@ -5386,22 +5129,10 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
   // skip adj zeroing completely).
   if (fn.role == FunctionRole::FwdBwd && fn.n_adj_entry > 0 &&
       fn.n_adj_entry <= static_cast<int64_t>(UINT32_MAX)) {
-    auto op_touches_adj = [&](auto&& self, const Op& op) -> bool {
-      if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
-          op.kind == OpKind::AdjAccum)
-        return true;
-      if (op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub))
-        return true;
-      for (int k = 0; k < op.n_regions; ++k) {
-        for (OpId q : m.regions[op.region_id(k).v].ops)
-          if (self(self, m.op(q))) return true;
-      }
-      return false;
-    };
     const auto& body_ops = m.regions[fn.body.v].ops;
     size_t first_adj = body_ops.size();
     for (size_t i = 0; i < body_ops.size(); ++i) {
-      if (op_touches_adj(op_touches_adj, m.op(body_ops[i]))) {
+      if (op_touches_adj(m, m.op(body_ops[i]))) {
         first_adj = i;
         break;
       }
@@ -5505,13 +5236,8 @@ AdResult ReverseAd::run() {
       fb.results = src.results;
       fb.param_active = src.param_active;
       fb.multi_sweep = false;
-      fb.n_adj_cells = s.n_adj_cells;
-      fb.val_to_adj_cell = s.val_to_adj_cell;
-      fb.adj_cell_offset = s.adj_cell_offset;
-      fb.n_adj = s.n_adj;
       fb.n_adj_entry = s.n_adj_entry;
-      fb.comp_cell = s.comp_cell;
-      fb.val_to_adj_cell.resize(m_.types.size(), kNone);
+      copy_adj_meta(fb, s, m_.types.size());
     }
     sync_comp_cells(res.fwdbwd_fn);
     run_post_ad_passes(m_, res.fwdbwd_fn);
@@ -5543,13 +5269,8 @@ AdResult ReverseAd::run() {
     Function& bwd = m_.functions[res.bwd_fn];
     const Function& s = m_.functions[fn_idx_];
     bwd.multi_sweep = opt_.multi_sweep;
-    bwd.n_adj_cells = s.n_adj_cells;
-    bwd.val_to_adj_cell = s.val_to_adj_cell;
-    bwd.adj_cell_offset = s.adj_cell_offset;
-    bwd.n_adj = s.n_adj;
     bwd.n_adj_entry = s.n_adj_entry;
-    bwd.comp_cell = s.comp_cell;
-    bwd.val_to_adj_cell.resize(m_.types.size(), kNone);
+    copy_adj_meta(bwd, s, m_.types.size());
   }
   sync_comp_cells(res.bwd_fn);
   if (!opt_.multi_sweep)
@@ -5558,13 +5279,7 @@ AdResult ReverseAd::run() {
   optimize_seq_insert_lse(m_, res.fwd_fn);
   optimize_seq_insert_lse(m_, res.bwd_fn);
   {
-    const Function& bwd = m_.functions[res.bwd_fn];
-    Function& fwd_fn = m_.functions[res.fwd_fn];
-    fwd_fn.n_adj_cells = bwd.n_adj_cells;
-    fwd_fn.val_to_adj_cell = bwd.val_to_adj_cell;
-    fwd_fn.adj_cell_offset = bwd.adj_cell_offset;
-    fwd_fn.n_adj = bwd.n_adj;
-    fwd_fn.comp_cell = bwd.comp_cell;
+    copy_adj_meta(m_.functions[res.fwd_fn], m_.functions[res.bwd_fn]);
   }
   layout_values(m_);
   mark_chunk_reduce(res.fwd_fn, res.bwd_fn);
