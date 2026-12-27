@@ -31,11 +31,11 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <limits>
-#include <map>
-#include <set>
+#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -53,6 +53,184 @@ constexpr int64_t kTileBytes = blk::kTile * 8;
 // per-frame heap buffer (h_block_bank).
 constexpr int64_t kStackBankBytes = 32 * 1024;
 constexpr double kInf = std::numeric_limits<double>::infinity();
+
+// Compact flat map for tiny key sets (e.g. vconst with 4 keys, per-run PtrKey).
+template <typename K, typename V>
+struct SmallMap {
+  std::vector<std::pair<K, V>> entries;
+  bool empty() const { return entries.empty(); }
+  size_t size() const { return entries.size(); }
+  void clear() { entries.clear(); }
+  bool count(const K& k) const {
+    for (const auto& kv : entries)
+      if (kv.first == k) return true;
+    return false;
+  }
+  const V* get(const K& k) const {
+    for (const auto& kv : entries)
+      if (kv.first == k) return &kv.second;
+    return nullptr;
+  }
+  V* get(const K& k) {
+    for (auto& kv : entries)
+      if (kv.first == k) return &kv.second;
+    return nullptr;
+  }
+  V& operator[](const K& k) {
+    for (auto& kv : entries)
+      if (kv.first == k) return kv.second;
+    entries.push_back({k, V{}});
+    return entries.back().second;
+  }
+  std::pair<K, V>* find(const K& k) {
+    for (auto& kv : entries)
+      if (kv.first == k) return &kv;
+    return nullptr;
+  }
+  const std::pair<K, V>* find(const K& k) const {
+    for (const auto& kv : entries)
+      if (kv.first == k) return &kv;
+    return nullptr;
+  }
+  std::pair<K, V>* end() { return nullptr; }
+  const std::pair<K, V>* end() const { return nullptr; }
+};
+
+// Small flat map for <= 32 non-negative int32_t tile IDs; promotes to O(1)
+// direct-indexed storage beyond 32 entries.
+template <typename V>
+struct DenseTileMap {
+  static constexpr size_t kSmallCap = 32;
+  std::vector<std::pair<int32_t, V>> small_;
+  std::vector<V> vals_;
+  std::vector<uint8_t> has_;
+  std::vector<int32_t> keys_;
+  bool dense_ = false;
+  void promote_(int32_t extra_k) {
+    int32_t max_k = extra_k;
+    for (const auto& kv : small_)
+      if (kv.first > max_k) max_k = kv.first;
+    const size_t sz = (size_t)std::max<int32_t>(0, max_k) + 1;
+    vals_.assign(sz, V{});
+    has_.assign(sz, 0);
+    keys_.reserve(small_.size() + 1);
+    for (auto& kv : small_) {
+      if (kv.first >= 0) {
+        if (!has_[(size_t)kv.first]) {
+          has_[(size_t)kv.first] = 1;
+          keys_.push_back(kv.first);
+        }
+        vals_[(size_t)kv.first] = std::move(kv.second);
+      }
+    }
+    small_.clear();
+    dense_ = true;
+  }
+  const V* get(int32_t k) const {
+    if (dense_)
+      return (k >= 0 && (size_t)k < has_.size() && has_[(size_t)k])
+                 ? &vals_[(size_t)k]
+                 : nullptr;
+    for (const auto& kv : small_)
+      if (kv.first == k) return &kv.second;
+    return nullptr;
+  }
+  V* get(int32_t k) {
+    if (dense_)
+      return (k >= 0 && (size_t)k < has_.size() && has_[(size_t)k])
+                 ? &vals_[(size_t)k]
+                 : nullptr;
+    for (auto& kv : small_)
+      if (kv.first == k) return &kv.second;
+    return nullptr;
+  }
+  bool count(int32_t k) const { return get(k) != nullptr; }
+  V& operator[](int32_t k) {
+    if (!dense_) {
+      for (auto& kv : small_)
+        if (kv.first == k) return kv.second;
+      if (k >= 0 && small_.size() < kSmallCap) {
+        small_.push_back({k, V{}});
+        return small_.back().second;
+      }
+      promote_(k);
+    }
+    if ((size_t)k >= has_.size()) {
+      vals_.resize((size_t)k + 1);
+      has_.resize((size_t)k + 1, 0);
+    }
+    if (!has_[(size_t)k]) {
+      has_[(size_t)k] = 1;
+      keys_.push_back(k);
+    }
+    return vals_[(size_t)k];
+  }
+  void erase(int32_t k) {
+    if (dense_) {
+      if (k >= 0 && (size_t)k < has_.size() && has_[(size_t)k])
+        has_[(size_t)k] = 0;
+      return;
+    }
+    for (size_t i = 0; i < small_.size(); ++i) {
+      if (small_[i].first == k) {
+        small_[i] = small_.back();
+        small_.pop_back();
+        return;
+      }
+    }
+  }
+  void clear() {
+    if (dense_) {
+      for (int32_t k : keys_) has_[(size_t)k] = 0;
+      keys_.clear();
+    } else {
+      small_.clear();
+    }
+  }
+};
+
+// Small flat set for <= 32 non-negative int32_t IDs; promotes to O(1)
+// direct-indexed membership beyond 32 entries while preserving keys_.
+struct DenseTileSet {
+  static constexpr size_t kSmallCap = 32;
+  std::vector<int32_t> keys_;
+  std::vector<uint8_t> has_;
+  bool dense_ = false;
+  void promote_(int32_t extra_k) {
+    int32_t max_k = extra_k;
+    for (int32_t k : keys_)
+      if (k > max_k) max_k = k;
+    has_.assign((size_t)std::max<int32_t>(0, max_k) + 1, 0);
+    for (int32_t k : keys_)
+      if (k >= 0) has_[(size_t)k] = 1;
+    dense_ = true;
+  }
+  bool count(int32_t k) const {
+    if (dense_) return k >= 0 && (size_t)k < has_.size() && has_[(size_t)k];
+    for (int32_t x : keys_)
+      if (x == k) return true;
+    return false;
+  }
+  bool insert(int32_t k) {
+    if (!dense_) {
+      for (int32_t x : keys_)
+        if (x == k) return false;
+      if (k >= 0 && keys_.size() < kSmallCap) {
+        keys_.push_back(k);
+        return true;
+      }
+      promote_(k);
+    }
+    if ((size_t)k >= has_.size()) has_.resize((size_t)k + 1, 0);
+    if (has_[(size_t)k]) return false;
+    has_[(size_t)k] = 1;
+    keys_.push_back(k);
+    return true;
+  }
+  size_t size() const { return keys_.size(); }
+  auto begin() const { return keys_.begin(); }
+  auto end() const { return keys_.end(); }
+};
 }  // namespace
 
 struct BlockGen {
@@ -100,7 +278,7 @@ struct BlockGen {
   }
 
   // Loop invariants: the scalar that fills each invariant tile.
-  std::map<int32_t, Value> inv;
+  DenseTileMap<Value> inv;
   Value lp_adj;
 
   // Lane offsets 0, 1, ..., W - 1 as a vector.
@@ -118,7 +296,7 @@ struct BlockGen {
   std::vector<Run> runs;
   std::vector<int> run_of;  // per instruction
   // Per tile: whether code outside a run (or the commit) reads it.
-  std::vector<std::set<int>> reader_runs;
+  std::vector<DenseTileSet> reader_runs;
   std::vector<uint8_t> always_store;
   bool iv_in_memory = false;
   // Per shadow: the fused run index that writes it from -0.0 in a register
@@ -407,7 +585,7 @@ struct BlockGen {
   // Splats of the constants that lane code uses most, made once before a
   // fused loop so that its steps do not build them again (vsplat reads
   // them while the loop is emitted).
-  std::map<uint64_t, Value> vconst;
+  SmallMap<uint64_t, Value> vconst;
   void prime_vconst() {
     for (double x : {kInf, -0.0, 0.0, 1.0}) {
       uint64_t k;
@@ -440,25 +618,25 @@ struct BlockGen {
   };
   // One fused iteration: the vector of each tile that the run has, by tile.
   struct Iter {
-    std::map<int32_t, Value> cur;
-    std::set<int32_t> wrote;
+    DenseTileMap<Value> cur;
+    DenseTileSet wrote;
     Value i;  // lane offset (i64)
     Value s;  // the block's first trip (i64, from 0)
     Value n;  // lanes in the block (i64)
     mj::Block fail;
     std::vector<Value> fail_args;
-    std::map<int32_t, Value> splats;  // invariants, splatted before the loop
+    DenseTileMap<Value> splats;  // invariants, splatted before the loop
     // Tiles that hold the loop variable plus a constant, and the loop
     // variable of lane 0 (i64): such an index needs no conversion.
-    std::map<int32_t, int64_t> aff;
+    DenseTileMap<int64_t> aff;
     Value iv_int;
     // Consecutive reads and scatters at the loop variable: per array (see
     // PtrKey), its element of trip lo + s (made before the loop, by
     // run_ptrs), and its element of lane i0 of this trip of the loop, which
     // `ptrs` shares across the trip's steps; this step's lanes start
     // lane_off after i0. Loads and stores take the rest as an offset.
-    const std::map<PtrKey, Value>* pre = nullptr;
-    std::map<PtrKey, Value>* ptrs = nullptr;
+    const SmallMap<PtrKey, Value>* pre = nullptr;
+    SmallMap<PtrKey, Value>* ptrs = nullptr;
     Value i0;
     int64_t lane_off = 0;
     // The bank's lane i0 (lane_ptr), when the step's tile accesses use it.
@@ -466,7 +644,7 @@ struct BlockGen {
     // Tiles that hold 1.0 where a vector mask is set and 0.0 elsewhere (a
     // Cmp, Bool, And, Or or Not), and the mask: a test of the tile against
     // zero reads the mask instead.
-    std::map<int32_t, Value> mask;
+    DenseTileMap<Value> mask;
     // The step's checks, when they wait (see Pend); null: each branches.
     Pend* pend = nullptr;
     // Active-If arm mask for the step's W lanes (invalid outside active If).
@@ -488,8 +666,8 @@ struct BlockGen {
   }
   // Iter::pre for the consecutive Extracts and AccIndex scatters of
   // instructions [first, last).
-  std::map<PtrKey, Value> run_ptrs(size_t first, size_t last, Value s) {
-    std::map<PtrKey, Value> m;
+  SmallMap<PtrKey, Value> run_ptrs(size_t first, size_t last, Value s) {
+    SmallMap<PtrKey, Value> m;
     Value at;
     for (size_t k = first; k < last; ++k) {
       const Instr& I = p.code[k];
@@ -536,15 +714,12 @@ struct BlockGen {
     it.aff[p.iv] = 0;
   }
   Value get(Iter& it, int32_t t) {
-    auto c = it.cur.find(t);
-    if (c != it.cur.end()) return c->second;
-    auto sp = it.splats.find(t);
-    if (sp != it.splats.end()) return sp->second;
+    if (const Value* c = it.cur.get(t)) return *c;
+    if (const Value* sp = it.splats.get(t)) return *sp;
     // An invariant that no instruction of the run reads (a target that adds
     // it as it is): setup fills its bank tile only when something reads the
     // tile there.
-    const auto iv = inv.find(t);
-    if (iv != inv.end()) return it.splats[t] = b().splat(iv->second);
+    if (const Value* iv = inv.get(t)) return it.splats[t] = b().splat(*iv);
     const Value v = it.bank_i0.valid() ? b().load(Type::F64V, it.bank_i0,
                                                   step_disp(it, t), bank_tag)
                                        : lane_ld(Type::F64V, t, it.i);
@@ -562,8 +737,7 @@ struct BlockGen {
   }
   // The lanes of tile t that are not zero.
   Value nonzero(Iter& it, int32_t t) {
-    const auto m = it.mask.find(t);
-    if (m != it.mask.end()) return m->second;
+    if (const Value* m = it.mask.get(t)) return *m;
     return b().cmp(Cond::Ne, get(it, t), vsplat(0.0));
   }
   // Tile t's lanes of the step, from Iter::bank_i0.
@@ -709,18 +883,18 @@ struct BlockGen {
     if (I.flag) {
       // Consecutive elements from ix[0], the loop variable plus a constant:
       // the contig check at entry proved every trip's index in bounds.
-      const auto af = it.aff.find(I.a);
+      const int64_t* af = it.aff.get(I.a);
       int64_t off = e.voff(base) * 8;
       Value at, pb;
       int32_t disp = 0;
       if (sl < W) {
         Value p0;
-        if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
+        if (af && at_iv(it, I, *af, &pb, &disp)) {
           p0 = disp == 0 ? pb : b().add(pb, ci(disp));
         } else {
-          if (af != it.aff.end() && it.iv_int.valid()) {
+          if (af && it.iv_int.valid()) {
             at = it.iv_int;
-            off += af->second * 8;
+            off += *af * 8;
           } else {
             at = b().f64_to_i64(b().extract(ix, 0));
           }
@@ -732,13 +906,13 @@ struct BlockGen {
         set(it, I.y, y);
         return;
       }
-      if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
+      if (af && at_iv(it, I, *af, &pb, &disp)) {
         set(it, I.y, b().load(Type::F64V, pb, disp, vals_tag(base)));
         return;
       }
-      if (af != it.aff.end() && it.iv_int.valid()) {
+      if (af && it.iv_int.valid()) {
         at = it.iv_int;
-        off += af->second * 8;
+        off += *af * 8;
       } else {
         at = b().f64_to_i64(b().extract(ix, 0));
       }
@@ -1062,14 +1236,13 @@ struct BlockGen {
   // remainder step when W == 8 and n is 4 mod 8).
   void fused_run(size_t first, size_t last, int run, Value s, Value n,
                  mj::Block fail, bool hoisted) {
-    std::map<int32_t, Value> splats;
+    DenseTileMap<Value> splats;
     std::vector<int32_t> r;
     for (size_t k = first; k < last; ++k) {
       reads_of(p.code[k], r);
       for (int32_t t : r) {
-        const auto iv = inv.find(t);
-        if (iv != inv.end() && !splats.count(t))
-          splats[t] = b().splat(iv->second);
+        if (const Value* iv = inv.get(t); iv && !splats.count(t))
+          splats[t] = b().splat(*iv);
       }
     }
     const bool commit = single_run_commit && !hoisted;
@@ -1082,7 +1255,7 @@ struct BlockGen {
     std::vector<Value> args{ci(0)};
     args.insert(args.end(), init.begin(), init.end());
     prime_vconst();
-    std::map<PtrKey, Value> pre;
+    SmallMap<PtrKey, Value> pre;
     if (!hoisted) pre = run_ptrs(first, last, s);
     mj::Block lane_fail;
     if (commit) lane_fail = e.block(types, true);
@@ -1099,7 +1272,7 @@ struct BlockGen {
       it.i = step_i;
       it.i0 = step_i;
       it.pre = &pre;
-      std::map<PtrKey, Value> ptrs;
+      SmallMap<PtrKey, Value> ptrs;
       it.ptrs = &ptrs;
       it.step_lanes = step_lanes;
       if (commit) {
@@ -1126,13 +1299,12 @@ struct BlockGen {
       for (int32_t t : it.wrote)
         if (hoisted || live_out(t, run)) step_st(it, it.cur[t], t);
       if (commit && has_deferred_scatter) {
-        std::set<int32_t> stored;
+        DenseTileSet stored;
         for (size_t k = first; k < last; ++k) {
           const Instr& I = p.code[k];
           if (I.k != K::AccIndex || scatter_inline[k]) continue;
-          if (stored.insert(I.a).second) step_st(it, get(it, I.a), I.a);
-          if (I.b != p.iv && stored.insert(I.b).second)
-            step_st(it, get(it, I.b), I.b);
+          if (stored.insert(I.a)) step_st(it, get(it, I.a), I.a);
+          if (I.b != p.iv && stored.insert(I.b)) step_st(it, get(it, I.b), I.b);
         }
       }
       if (commit) {
@@ -1470,9 +1642,8 @@ struct BlockGen {
 
   // Returns the 64-bit active mask for `cond_tile` over `n` lanes (1 I64 reg).
   Value eval_cond_mask64(int32_t cond_tile, Value n) {
-    const auto it_inv = inv.find(cond_tile);
-    if (it_inv != inv.end()) {
-      const Value nz = b().cmp(Cond::Ne, it_inv->second, cf(0.0));
+    if (const Value* it_inv = inv.get(cond_tile)) {
+      const Value nz = b().cmp(Cond::Ne, *it_inv, cf(0.0));
       const Value all = b().select(b().cmp(Cond::Eq, n, ci(64)), ci(-1),
                                    b().sub(b().shl(ci(1), n), ci(1)));
       return b().select(nz, all, ci(0));
@@ -1811,7 +1982,7 @@ struct BlockGen {
       if (!is_reg && p.shadow_partial[(size_t)k])
         bcast_tile(mask0 + k, 0.0, ci(blk::kTile));
     }
-    std::map<int32_t, std::pair<Value, Value>> sum_of;
+    DenseTileMap<std::pair<Value, Value>> sum_of;
     for (size_t ri = 0; ri < runs.size(); ++ri) {
       const Run& R = runs[ri];
       if (!R.fused) {
@@ -1829,14 +2000,13 @@ struct BlockGen {
         else
           run_overflow.push_back(&cs);
       }
-      std::map<int32_t, Value> splats;
+      DenseTileMap<Value> splats;
       std::vector<int32_t> r;
       for (size_t k = R.first; k < R.last; ++k) {
         reads_of(p.code[k], r);
         for (int32_t t : r) {
-          const auto iv = inv.find(t);
-          if (iv != inv.end() && !splats.count(t))
-            splats[t] = b().splat(iv->second);
+          if (const Value* iv = inv.get(t); iv && !splats.count(t))
+            splats[t] = b().splat(*iv);
         }
       }
       // Per in_reg sum: its tile, its mask (or -1), and where its accumulators
@@ -1863,7 +2033,7 @@ struct BlockGen {
       }
       const mj::Block head = e.block(types), body = e.block(),
                       done = e.block(types);
-      const std::map<PtrKey, Value> pre = run_ptrs(R.first, R.last, s);
+      const SmallMap<PtrKey, Value> pre = run_ptrs(R.first, R.last, s);
       prime_vconst();
       b().br(head, args);
       b().set_block(head);
@@ -1874,7 +2044,7 @@ struct BlockGen {
       b().br_cond(b().cmp(Cond::Lt, i8, ci(blk::kTile)), body, {}, done, c);
       b().set_block(body);
       std::vector<Value> back = c;
-      std::map<PtrKey, Value> ptrs;
+      SmallMap<PtrKey, Value> ptrs;
       Pend pd;
       const Value bank_i0 = lane_ptr(i8);
       for (int q = 0; q < nacc; ++q) {
@@ -1903,7 +2073,7 @@ struct BlockGen {
         }
         set_iv(it);
         for (size_t k = R.first; k < R.last; ++k) lane_instr(it, p.code[k]);
-        std::set<int32_t> stored;
+        DenseTileSet stored;
         for (int32_t t : it.wrote)
           if (live_out(t, (int)ri)) {
             step_st(it, it.cur[t], t);
@@ -1911,8 +2081,8 @@ struct BlockGen {
           }
         // Overflow sums store their lanes to the bank for chunk_reduce.
         for (const ChunkSum* cs : run_overflow) {
-          if (stored.insert(cs->t).second) step_st(it, get(it, cs->t), cs->t);
-          if (cs->mask >= 0 && stored.insert(cs->mask).second)
+          if (stored.insert(cs->t)) step_st(it, get(it, cs->t), cs->t);
+          if (cs->mask >= 0 && stored.insert(cs->mask))
             step_st(it, get(it, cs->mask), cs->mask);
         }
         // Inline non-conflicting scatters run now; deferred scatters store
@@ -1921,9 +2091,8 @@ struct BlockGen {
         for (size_t k = R.first; k < R.last; ++k) {
           const Instr& I = p.code[k];
           if (I.k != K::AccIndex || scatter_inline[k]) continue;
-          if (stored.insert(I.a).second) step_st(it, get(it, I.a), I.a);
-          if (I.b != p.iv && stored.insert(I.b).second)
-            step_st(it, get(it, I.b), I.b);
+          if (stored.insert(I.a)) step_st(it, get(it, I.a), I.a);
+          if (I.b != p.iv && stored.insert(I.b)) step_st(it, get(it, I.b), I.b);
         }
         for (const Sum& su : sums) {
           Value v = get(it, su.t);
@@ -1957,17 +2126,15 @@ struct BlockGen {
     commit_chunk(
         ci(blk::kTile),
         [&](int32_t t, int32_t mask, Value* any) {
-          const auto sv = sum_of.find(t);
-          if (sv != sum_of.end()) {
-            if (any) *any = sv->second.second;
-            return sv->second.first;
+          if (const auto* sv = sum_of.get(t)) {
+            if (any) *any = sv->second;
+            return sv->first;
           }
           // Invariant target/shadow tile that no lane instruction wrote:
           // reduce directly from its scalar value (setup may skip filling its
           // bank tile when single_run_commit cleared always_store).
-          const auto iv = inv.find(t);
-          if (iv != inv.end() && mask < 0) {
-            const Value xv = b().splat(iv->second);
+          if (const Value* iv = inv.get(t); iv && mask < 0) {
+            const Value xv = b().splat(*iv);
             Value s8 = b().splat(cf(-0.0));
             for (int k = 0; k < 64; k += 8) s8 = b().add(s8, xv);
             return chunk_tree(std::vector<Value>((size_t)nacc, s8));
@@ -1987,13 +2154,13 @@ struct BlockGen {
   }
   static constexpr int64_t kLaneTemps = 6;
   int64_t run_chunk_acc_room(const Run& R) const {
-    std::set<int32_t> invs;
+    DenseTileSet invs;
     for (const auto& s : p.splats) invs.insert(s.tile);
     for (const auto& c : p.consts) invs.insert(c.tile);
     for (const auto& u : p.inv_unary) invs.insert(u.tile);
     for (int32_t t : p.lp_tiles) invs.insert(t);
     for (const Instr& I : p.hoisted) invs.insert(I.y);
-    std::set<int32_t> read;
+    DenseTileSet read;
     std::vector<int32_t> r;
     for (size_t k = R.first; k < R.last; ++k) {
       reads_of(p.code[k], r);
@@ -2018,20 +2185,21 @@ struct BlockGen {
     chunk_sums.clear();
     const int nacc = 8 / W;
     // Map each tile to the run that writes it (or -1 if invariant).
-    std::map<int32_t, int32_t> writer_run;
-    std::map<int32_t, int32_t> writer_count;
+    const size_t nt = (size_t)(p.ntiles + n_sh);
+    std::vector<int32_t> writer_run(nt, -1);
+    std::vector<int32_t> writer_count(nt, 0);
     for (size_t i = 0; i < p.code.size(); ++i) {
       const Instr& I = p.code[i];
       const int32_t ri = (int32_t)run_of[i];
       if (I.k != K::AccLogMix && I.k != K::IfBegin && I.k != K::IfEnd &&
-          I.y >= 0) {
-        writer_run[I.y] = ri;
-        ++writer_count[I.y];
+          I.y >= 0 && (size_t)I.y < writer_run.size()) {
+        writer_run[(size_t)I.y] = ri;
+        ++writer_count[(size_t)I.y];
       }
       for (int32_t d : {I.da, I.db, I.dc}) {
-        if (d >= 0) {
-          writer_run[d] = ri;
-          ++writer_count[d];
+        if (d >= 0 && (size_t)d < writer_run.size()) {
+          writer_run[(size_t)d] = ri;
+          ++writer_count[(size_t)d];
         }
       }
     }
@@ -2046,11 +2214,10 @@ struct BlockGen {
       cs.mask = mask;
       cs.is_target = is_target;
       cs.partial = partial;
-      const auto wc = writer_count.find(t);
-      const auto wr = writer_run.find(t);
-      if (wc != writer_count.end() && wc->second == 1 &&
-          wr != writer_run.end() && runs[(size_t)wr->second].fused) {
-        cs.prod_run = wr->second;
+      if (t >= 0 && (size_t)t < writer_count.size() &&
+          writer_count[(size_t)t] == 1 && writer_run[(size_t)t] >= 0 &&
+          runs[(size_t)writer_run[(size_t)t]].fused) {
+        cs.prod_run = writer_run[(size_t)t];
       }
       chunk_sums.push_back(cs);
     };
@@ -2216,14 +2383,13 @@ struct BlockGen {
       const mj::MemTag cdt = comp ? adj_word(c_byte) : mj::MemTag{};
       if (I.flag) {
         // Consecutive elements: one add each.
-        const auto af = it.aff.find(I.b);
+        const int64_t* af = it.aff.get(I.b);
         Value pb;
         int32_t disp = 0;
         if (comp) {
           Value p0, pc0;
-          if (af != it.aff.end() && it.iv_int.valid()) {
-            const Value offb =
-                b().shl(b().add(it.iv_int, ci(af->second)), ci(3));
+          if (af && it.iv_int.valid()) {
+            const Value offb = b().shl(b().add(it.iv_int, ci(*af)), ci(3));
             p0 = b().add(base, offb);
             pc0 = b().add(cbase, offb);
           } else {
@@ -2243,11 +2409,11 @@ struct BlockGen {
         }
         if (sl < W) {
           Value p0;
-          if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
+          if (af && at_iv(it, I, *af, &pb, &disp)) {
             p0 = disp == 0 ? pb : b().add(pb, ci(disp));
           } else {
-            const Value first_i = af != it.aff.end() && it.iv_int.valid()
-                                      ? b().add(it.iv_int, ci(af->second))
+            const Value first_i = af && it.iv_int.valid()
+                                      ? b().add(it.iv_int, ci(*af))
                                       : b().f64_to_i64(b().extract(ix, 0));
             p0 = b().add(base, b().shl(first_i, ci(3)));
           }
@@ -2257,13 +2423,13 @@ struct BlockGen {
                 p0, j * 8, dt);
           continue;
         }
-        if (af != it.aff.end() && at_iv(it, I, af->second, &pb, &disp)) {
+        if (af && at_iv(it, I, *af, &pb, &disp)) {
           b().store(b().add(b().load(Type::F64V, pb, disp, dt), v), pb, disp,
                     dt);
           continue;
         }
-        const Value first_i = af != it.aff.end() && it.iv_int.valid()
-                                  ? b().add(it.iv_int, ci(af->second))
+        const Value first_i = af && it.iv_int.valid()
+                                  ? b().add(it.iv_int, ci(*af))
                                   : b().f64_to_i64(b().extract(ix, 0));
         const Value pd = b().add(base, b().shl(first_i, ci(3)));
         b().store(b().add(b().load(Type::F64V, pd, 0, dt), v), pd, 0, dt);
@@ -2979,9 +3145,8 @@ struct BlockGen {
 
   // Returns i32: 0 = mixed, 1 = all false (== 0.0), 2 = all true (!= 0.0).
   Value eval_guard_cond(int32_t cond_tile, Value n) {
-    const auto it_inv = inv.find(cond_tile);
-    if (it_inv != inv.end()) {
-      const Value nz = b().cmp(Cond::Ne, it_inv->second, cf(0.0));
+    if (const Value* it_inv = inv.get(cond_tile)) {
+      const Value nz = b().cmp(Cond::Ne, *it_inv, cf(0.0));
       return b().select(nz, e.ci32(2), e.ci32(1));
     }
     const int32_t all_bits = (1 << W) - 1;
