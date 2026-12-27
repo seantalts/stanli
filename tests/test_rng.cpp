@@ -1569,6 +1569,20 @@ static void test_broadcast_rng_edge_cases() {
                 (void)stan::math::discrete_range_rng(std::vector<int>{2, 3}, 1,
                                                      g);
               });
+    const double v3[3] = {1.0, 2.0, 3.0};
+    const double df = 3.0;
+    run_check("student_t scalar + mismatched vectors", ScalarRng::StudentT,
+              {{&df, 1, true}, {v2, 2, false}, {v3, 3, false}}, 2,
+              [&](std::vector<double>&, auto& g) {
+                Eigen::Map<const Eigen::VectorXd> m2(v2, 2);
+                Eigen::Map<const Eigen::VectorXd> m3(v3, 3);
+                (void)stan::math::student_t_rng(df, m2, m3, g);
+              });
+    const double inf = std::numeric_limits<double>::infinity();
+    run_check("bernoulli_logit scalar inf", ScalarRng::BernoulliLogit,
+              {{&inf, 1, true}}, 1, [&](std::vector<double>&, auto& g) {
+                (void)stan::math::bernoulli_logit_rng(inf, g);
+              });
   }
 }
 }  // namespace

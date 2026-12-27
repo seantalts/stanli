@@ -263,7 +263,8 @@ RngErrorInfo rng_error_info(ScalarRng family) {
     case ScalarRng::Poisson:
       return {"poisson_rng", {"Rate parameter", nullptr, nullptr}};
     case ScalarRng::BernoulliLogit:
-      return {"bernoulli_logit_rng", {nullptr, nullptr, nullptr}};
+      return {"bernoulli_logit_rng",
+              {"Logit transformed probability parameter", nullptr, nullptr}};
     case ScalarRng::YuleSimon:
       return {"yule_simon_rng", {"Shape parameter", nullptr, nullptr}};
     case ScalarRng::InvChiSquare:
@@ -359,6 +360,66 @@ RngErrorInfo rng_error_info(ScalarRng family) {
   return {"", {nullptr, nullptr, nullptr}};
 }
 
+void check_rng_three_arg_sizes(const RngArgument* args, const char* fn,
+                               const char* const* cs_names) {
+  size_t ns[3];
+  size_t count = 0;
+  for (size_t k = 0; k < 3; ++k) {
+    if (!args[k].scalar) ns[count++] = k;
+  }
+  if (count != 2) return;
+  const size_t i = ns[0], j = ns[1];
+  if (args[i].size != args[j].size) {
+    stan::math::check_consistent_sizes(
+        fn, cs_names[i],
+        RealMap(args[i].data, static_cast<Eigen::Index>(args[i].size)),
+        cs_names[j],
+        RealMap(args[j].data, static_cast<Eigen::Index>(args[j].size)));
+  }
+}
+
+void check_rng_broadcast_sizes(ScalarRng family, const RngArgument* args,
+                               size_t nargs, bool has_scalar) {
+  if (nargs != 3 || !has_scalar) return;
+  switch (family) {
+    case ScalarRng::StudentT: {
+      static constexpr const char* kNames[3] = {"Degrees of freedom parameter",
+                                                "Location parameter",
+                                                "Scale Parameter"};
+      return check_rng_three_arg_sizes(args, "student_t_rng", kNames);
+    }
+    case ScalarRng::BetaNegBinomial: {
+      static constexpr const char* kNames[3] = {"Number of successes parameter",
+                                                "Prior success parameter",
+                                                "Prior failure parameter"};
+      return check_rng_three_arg_sizes(args, "beta_neg_binomial_rng", kNames);
+    }
+    case ScalarRng::ExpModNormal: {
+      static constexpr const char* kNames[3] = {
+          "Location parameter", "Scale Parameter", "Inv_scale Parameter"};
+      return check_rng_three_arg_sizes(args, "exp_mod_normal_rng", kNames);
+    }
+    case ScalarRng::ParetoType2: {
+      static constexpr const char* kNames[3] = {
+          "Location parameter", "Scale Parameter", "Shape Parameter"};
+      return check_rng_three_arg_sizes(args, "pareto_type_2_rng", kNames);
+    }
+    case ScalarRng::SkewDoubleExponential: {
+      static constexpr const char* kNames[3] = {
+          "Location parameter", "Scale Parameter", "Skewness Parameter"};
+      return check_rng_three_arg_sizes(args, "skew_double_exponential_rng",
+                                       kNames);
+    }
+    case ScalarRng::SkewNormal: {
+      static constexpr const char* kNames[3] = {
+          "Location parameter", "Scale Parameter", "Shape Parameter"};
+      return check_rng_three_arg_sizes(args, "skew_normal_rng", kNames);
+    }
+    default:
+      return;
+  }
+}
+
 [[gnu::noinline, gnu::cold]] [[noreturn]] void rethrow_normalized_rng_error(
     const std::domain_error& e, ScalarRng family, const RngArgument* args,
     size_t nargs) {
@@ -411,6 +472,7 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
     copy_rng_result(result, output, output_size);
   };
   const RngBroadcast bc = compute_rng_broadcast(args, nargs);
+  check_rng_broadcast_sizes(family, args, nargs, bc.has_scalar);
   const auto rv = [&](size_t k, size_t slen) {
     return RngRealVec(args[k], slen);
   };
