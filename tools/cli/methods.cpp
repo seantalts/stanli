@@ -25,8 +25,10 @@ namespace {
 
 #if defined(__GNUC__) || defined(__clang__)
 #define CLI_M_NOINLINE __attribute__((noinline))
+#define CLI_M_COLD __attribute__((noinline, cold))
 #else
 #define CLI_M_NOINLINE
+#define CLI_M_COLD
 #endif
 
 constexpr size_t kErrLen = 4096;
@@ -61,7 +63,7 @@ CLI_M_NOINLINE const std::string& key_text(const Arguments& a,
 // A model built through the C API.
 class Model {
  public:
-  CLI_M_NOINLINE Model(const Invocation& inv, uint32_t seed) {
+  CLI_M_COLD Model(const Invocation& inv, uint32_t seed) {
     const std::string mir = compile_model_source(inv);
     const std::string data = read_data_json(inv.args);
     stanli_model_opts opts;
@@ -165,8 +167,8 @@ class Model {
 // opens (and truncates) the files, so build it only after reading them.
 class MethodOutput {
  public:
-  CLI_M_NOINLINE MethodOutput(const Invocation& inv, int n_chains,
-                              const std::vector<std::string>& paths)
+  CLI_M_COLD MethodOutput(const Invocation& inv, int n_chains,
+                          const std::vector<std::string>& paths)
       : digits_(output_digits(inv.args)) {
     if (inv.to_file()) {
       for (int c = 0; c < n_chains; ++c) {
@@ -182,8 +184,8 @@ class MethodOutput {
     }
   }
 
-  CLI_M_NOINLINE void header(const std::vector<std::string>& prefix,
-                             const std::vector<std::string>& names) {
+  CLI_M_COLD void header(const std::vector<std::string>& prefix,
+                         const std::vector<std::string>& names) {
     std::string line;
     for (const auto* list : {&prefix, &names})
       for (const auto& name : *list) line += (line.empty() ? "" : ",") + name;
@@ -205,7 +207,7 @@ class MethodOutput {
   }
 
   // A `#` line in a chain's file; nothing on stdout, where only CSV goes.
-  CLI_M_NOINLINE void comment(int chain, const std::string& text) {
+  CLI_M_COLD void comment(int chain, const std::string& text) {
     if (files_.empty()) return;
     writers_[(size_t)chain]->flush();
     files_[(size_t)chain]->write(text);
@@ -289,7 +291,7 @@ void report_draws(const Invocation& inv, const std::vector<double>& values,
   std::fprintf(stderr, "%s", stanli::format_diagnostics(fd).c_str());
 }
 
-CLI_M_NOINLINE int run_fixed_param(const Invocation& inv) {
+CLI_M_COLD int run_fixed_param(const Invocation& inv) {
   const Arguments& a = inv.args;
   static constexpr const char* kS = "method/sample";
   stanli_fixed_param_opts o;
@@ -346,11 +348,11 @@ CLI_M_NOINLINE int run_fixed_param(const Invocation& inv) {
 }
 
 // L-BFGS's controls under `path`, which optimize and pathfinder share.
-CLI_M_NOINLINE void read_lbfgs_controls(const Arguments& a, const char* path,
-                                        double* init_alpha, double* tol_obj,
-                                        double* tol_rel_obj, double* tol_grad,
-                                        double* tol_rel_grad, double* tol_param,
-                                        int32_t* history_size) {
+CLI_M_COLD void read_lbfgs_controls(const Arguments& a, const char* path,
+                                    double* init_alpha, double* tol_obj,
+                                    double* tol_rel_obj, double* tol_grad,
+                                    double* tol_rel_grad, double* tol_param,
+                                    int32_t* history_size) {
   *init_alpha = key_real(a, path, "/init_alpha");
   *tol_obj = key_real(a, path, "/tol_obj");
   *tol_rel_obj = key_real(a, path, "/tol_rel_obj");
@@ -361,8 +363,8 @@ CLI_M_NOINLINE void read_lbfgs_controls(const Arguments& a, const char* path,
 }
 
 // The optimize options from the arguments, with `jacobian` as given.
-CLI_M_NOINLINE stanli_optimize_opts optimize_opts(const Arguments& a,
-                                                  bool jacobian) {
+CLI_M_COLD stanli_optimize_opts optimize_opts(const Arguments& a,
+                                              bool jacobian) {
   static constexpr const char* kP = "method/optimize";
   stanli_optimize_opts o;
   stanli_optimize_opts_init(&o);
@@ -382,7 +384,7 @@ CLI_M_NOINLINE stanli_optimize_opts optimize_opts(const Arguments& a,
   return o;
 }
 
-CLI_M_NOINLINE int run_optimize(const Invocation& inv) {
+CLI_M_COLD int run_optimize(const Invocation& inv) {
   const Arguments& a = inv.args;
   static constexpr const char* kP = "method/optimize";
   require(!key_flag(a, kP, "/save_iterations"),
@@ -417,7 +419,7 @@ CLI_M_NOINLINE int run_optimize(const Invocation& inv) {
   return 0;
 }
 
-CLI_M_NOINLINE int run_variational(const Invocation& inv) {
+CLI_M_COLD int run_variational(const Invocation& inv) {
   const Arguments& a = inv.args;
   static constexpr const char* kP = "method/variational";
   stanli_variational_opts o;
@@ -477,7 +479,7 @@ CLI_M_NOINLINE int run_variational(const Invocation& inv) {
   return 0;
 }
 
-CLI_M_NOINLINE int run_pathfinder(const Invocation& inv) {
+CLI_M_COLD int run_pathfinder(const Invocation& inv) {
   const Arguments& a = inv.args;
   static constexpr const char* kP = "method/pathfinder";
   const int64_t paths = a.integer(join_key(kP, "/num_paths"));
@@ -579,7 +581,7 @@ std::vector<double> laplace_mode(const Invocation& inv, const Model& model,
   return model.unconstrain(model.parameters_json(csv, csv.n_rows() - 1));
 }
 
-CLI_M_NOINLINE int run_laplace(const Invocation& inv) {
+CLI_M_COLD int run_laplace(const Invocation& inv) {
   const Arguments& a = inv.args;
   static constexpr const char* kP = "method/laplace";
   stanli_laplace_opts o;
@@ -620,7 +622,7 @@ CLI_M_NOINLINE int run_laplace(const Invocation& inv) {
   return 0;
 }
 
-CLI_M_NOINLINE int run_generate_quantities(const Invocation& inv) {
+CLI_M_COLD int run_generate_quantities(const Invocation& inv) {
   const Arguments& a = inv.args;
   static constexpr const char* kP = "method/generate_quantities";
   const std::string& fitted = key_text(a, kP, "/fitted_params");
@@ -683,6 +685,7 @@ CLI_M_NOINLINE int run_generate_quantities(const Invocation& inv) {
 }
 
 #undef CLI_M_NOINLINE
+#undef CLI_M_COLD
 
 }  // namespace
 

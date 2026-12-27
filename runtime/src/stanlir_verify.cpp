@@ -48,24 +48,25 @@ StageMask stage_mask_of(IrStage stage) {
   return kStageHigh;
 }
 
+bool eq_ci(const char* a, const char* b) {
+  for (; *a && *b; ++a, ++b) {
+    if (std::tolower(static_cast<unsigned char>(*a)) !=
+        std::tolower(static_cast<unsigned char>(*b)))
+      return false;
+  }
+  return *a == '\0' && *b == '\0';
+}
+
 bool env_truthy(const char* v) {
   if (!v || !*v) return false;
-  if (std::strcmp(v, "1") == 0) return true;
-  std::string s;
-  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p;
-       ++p)
-    s.push_back(static_cast<char>(std::tolower(*p)));
-  return s == "true" || s == "yes" || s == "on";
+  return std::strcmp(v, "1") == 0 || eq_ci(v, "true") || eq_ci(v, "yes") ||
+         eq_ci(v, "on");
 }
 
 bool env_falsy(const char* v) {
   if (!v || !*v) return false;
-  if (std::strcmp(v, "0") == 0) return true;
-  std::string s;
-  for (const unsigned char* p = reinterpret_cast<const unsigned char*>(v); *p;
-       ++p)
-    s.push_back(static_cast<char>(std::tolower(*p)));
-  return s == "false" || s == "no" || s == "off";
+  return std::strcmp(v, "0") == 0 || eq_ci(v, "false") || eq_ci(v, "no") ||
+         eq_ci(v, "off");
 }
 
 bool types_compatible(const Type& a, const Type& b) {
@@ -118,21 +119,6 @@ struct Verifier {
     return false;
   }
 
-  STANLI_V_COLD bool fail(std::string msg, FuncId fn = {}, RegionId reg = {},
-                          OpId op = {}) {
-    if (err) {
-      if (context && *context) {
-        err->message = std::string(context) + ": " + std::move(msg);
-      } else {
-        err->message = std::move(msg);
-      }
-      err->func = fn;
-      err->region = reg;
-      err->op = op;
-    }
-    return false;
-  }
-
   STANLI_V_COLD bool failf(FuncId fn, RegionId reg, OpId op, const char* fmt,
                            ...) {
     if (!err) return false;
@@ -144,7 +130,7 @@ struct Verifier {
     return fail(static_cast<const char*>(buf), fn, reg, op);
   }
 
-  bool check_type(ValueId v, FuncId fn, RegionId reg, OpId op) {
+  STANLI_V_COLD bool check_type(ValueId v, FuncId fn, RegionId reg, OpId op) {
     if (!v.valid() || v.v >= m.types.size())
       return failf(fn, reg, op, "ValueId %lld out of range (types=%lld)",
                    static_cast<long long>(v.v),
@@ -165,7 +151,7 @@ struct Verifier {
   // Collects all ValueIds defined by non-Bwd functions in `m` so Bwd
   // verification can distinguish valid Fwd/plain primal references from
   // undefined ValueIds.
-  void build_non_bwd_defs() {
+  STANLI_V_COLD void build_non_bwd_defs() {
     if (non_bwd_defs_built) return;
     non_bwd_defs_built = true;
     non_bwd_defs.assign(m.types.size(), 0);
@@ -220,7 +206,8 @@ struct Verifier {
   }
 
   // Validates operand/result element types and lengths for each op kind (F01).
-  bool verify_op_types(FuncId fn_id, RegionId r, OpId oi, const Op& op) {
+  STANLI_V_COLD bool verify_op_types(FuncId fn_id, RegionId r, OpId oi,
+                                     const Op& op) {
     auto len_of = [&](ValueId v) -> int64_t { return m.types[v.v].size(); };
     switch (op.kind) {
       case OpKind::Arg: {
@@ -293,9 +280,8 @@ struct Verifier {
         if ((cop == CastOp::ToF64 && yt.elem != Elem::F64) ||
             (cop == CastOp::ToI32 && yt.elem != Elem::I32) ||
             (cop == CastOp::ToI1 && yt.elem != Elem::I1)) {
-          return fail(std::string("Cast output elem does not match ") +
-                          cast_op_name(cop),
-                      fn_id, r, oi);
+          return failf(fn_id, r, oi, "Cast output elem does not match %s",
+                       cast_op_name(cop));
         }
         return true;
       }
@@ -433,9 +419,10 @@ struct Verifier {
 
   // Validates CallKernel against its KernelSite and guards adjoint_mask shifts
   // against shift UB for input indices >= 8 (F14).
-  bool verify_call_kernel_site(FuncId fn_id, const Function& f, RegionId r,
-                               OpId oi, const Op& op, bool compensated,
-                               bool adj_overwrite) {
+  STANLI_V_COLD bool verify_call_kernel_site(FuncId fn_id, const Function& f,
+                                             RegionId r, OpId oi, const Op& op,
+                                             bool compensated,
+                                             bool adj_overwrite) {
     if (op.aux >= m.sites.size()) {
       return failf(fn_id, r, oi,
                    "CallKernel SiteId %lld out of bounds (sites=%lld)",
@@ -448,10 +435,10 @@ struct Verifier {
     }
     const KernelSite& site = m.sites[op.aux];
     if (site.noexcept_call && !calls_directly(site)) {
-      return fail("CallKernel site " + std::to_string(op.aux) +
-                      " is noexcept_call but may throw or needs a "
-                      "context field that a direct call leaves unset",
-                  fn_id, r, oi);
+      return failf(fn_id, r, oi,
+                   "CallKernel site %u is noexcept_call but may throw or needs "
+                   "a context field that a direct call leaves unset",
+                   static_cast<unsigned>(op.aux));
     }
     const KernelCall call = static_cast<KernelCall>(op.sub);
     if (stage == IrStage::High && call != KernelCall::Forward) {
@@ -582,8 +569,8 @@ struct Verifier {
   }
 
   // Validates AdjAccum mode-specific operand counts and bounds (F15).
-  bool verify_adj_mode(FuncId fn_id, const Function&, RegionId r, OpId oi,
-                       const Op& op) {
+  STANLI_V_COLD bool verify_adj_mode(FuncId fn_id, const Function&, RegionId r,
+                                     OpId oi, const Op& op) {
     if (op.sub >= static_cast<uint16_t>(AdjMode::Count_)) {
       return failf(fn_id, r, oi, "invalid AdjMode sub %lld",
                    static_cast<long long>(op.sub));
@@ -596,9 +583,9 @@ struct Verifier {
       return m.types[m.in(op, k).v].size();
     };
     auto bad_arity = [&](const char* expected) {
-      return fail(std::string("AdjAccum::") + adj_mode_name(mode) + " n_in=" +
-                      std::to_string(op.n_in) + ", expected " + expected,
-                  fn_id, r, oi);
+      return failf(fn_id, r, oi, "AdjAccum::%s n_in=%u, expected %s",
+                   adj_mode_name(mode), static_cast<unsigned>(op.n_in),
+                   expected);
     };
     switch (mode) {
       case AdjMode::Whole:
@@ -833,22 +820,24 @@ struct Verifier {
     return true;
   }
 
-  bool verify_yield_types(FuncId fn_id, RegionId reg, OpId op_id,
-                          const char* what, ValueId a, ValueId b) {
+  STANLI_V_COLD bool verify_yield_types(FuncId fn_id, RegionId reg, OpId op_id,
+                                        const char* what, ValueId a,
+                                        ValueId b) {
     if (!types_compatible(m.types[a.v], m.types[b.v]))
-      return fail(std::string(what) + " type mismatch (ValueId " +
-                      std::to_string(a.v) + " vs " + std::to_string(b.v) + ")",
-                  fn_id, reg, op_id);
+      return failf(fn_id, reg, op_id, "%s type mismatch (ValueId %u vs %u)",
+                   what, static_cast<unsigned>(a.v),
+                   static_cast<unsigned>(b.v));
     return true;
   }
 
-  bool verify_region(FuncId fn_id, const Function& f, RegionId r, bool is_body,
-                     int loop_depth, std::vector<uint8_t>& visited_reg,
-                     std::vector<uint8_t>& defined,
-                     std::vector<uint8_t>& in_scope,
-                     std::vector<uint8_t>& branch_in_scope,
-                     std::vector<ValueId>* commit_branch_defs,
-                     const std::vector<uint8_t>* bwd_defs) {
+  STANLI_V_COLD bool verify_region(FuncId fn_id, const Function& f, RegionId r,
+                                   bool is_body, int loop_depth,
+                                   std::vector<uint8_t>& visited_reg,
+                                   std::vector<uint8_t>& defined,
+                                   std::vector<uint8_t>& in_scope,
+                                   std::vector<uint8_t>& branch_in_scope,
+                                   std::vector<ValueId>* commit_branch_defs,
+                                   const std::vector<uint8_t>* bwd_defs) {
     if (!r.valid() || r.v >= m.regions.size())
       return failf(fn_id, r, {}, "RegionId %lld out of range",
                    static_cast<long long>(r.v));
@@ -925,9 +914,8 @@ struct Verifier {
 
       // Op table stage & arity conformance.
       if (!op_legal_in(op.kind, sm)) {
-        return fail(std::string("op ") + op_kind_name(op.kind) +
-                        " is illegal in stage " + ir_stage_name(stage),
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi, "op %s is illegal in stage %s",
+                     op_kind_name(op.kind), ir_stage_name(stage));
       }
       const OpTraits& tr = op_traits(op.kind);
       if (static_cast<int>(op.n_in) < tr.min_in ||
@@ -1008,11 +996,10 @@ struct Verifier {
           }
         } else {
           if (!in_scope[v.v]) {
-            return fail("SSA dominance violation: ValueId " +
-                            std::to_string(v.v) +
-                            " used before definition or "
-                            "out of lexical scope",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "SSA dominance violation: ValueId %u used before "
+                         "definition or out of lexical scope",
+                         static_cast<unsigned>(v.v));
           }
         }
       }
@@ -1030,9 +1017,8 @@ struct Verifier {
       const bool adj_overwrite = (op.flags & kAdjOverwrite) != 0;
       const bool keep_unread = (op.flags & kKeepUnread) != 0;
       if (compensated && !op_allows_compensated(op.kind)) {
-        return fail(
-            std::string(op_kind_name(op.kind)) + " cannot carry kCompensated",
-            fn_id, r, oi);
+        return failf(fn_id, r, oi, "%s cannot carry kCompensated",
+                     op_kind_name(op.kind));
       }
       if (adj_overwrite && compensated) {
         return fail("op cannot carry both kAdjOverwrite and kCompensated",
@@ -1040,19 +1026,18 @@ struct Verifier {
       }
       if (adj_overwrite && op.kind != OpKind::AdjAccum &&
           !(op.kind == OpKind::CallKernel && is_backward_kernel_call(op.sub))) {
-        return fail(
-            std::string(op_kind_name(op.kind)) + " cannot carry kAdjOverwrite",
-            fn_id, r, oi);
+        return failf(fn_id, r, oi, "%s cannot carry kAdjOverwrite",
+                     op_kind_name(op.kind));
       }
       if (keep_unread && (op.n_out == 0 || op.kind == OpKind::Yield ||
                           op.kind == OpKind::For || op.kind == OpKind::While ||
                           op.kind == OpKind::If || op.kind == OpKind::Const ||
                           op.kind == OpKind::Arg || op.kind == OpKind::Rng ||
                           op.kind == OpKind::AdjRead)) {
-        return fail(std::string(op_kind_name(op.kind)) +
-                        " cannot carry kKeepUnread (requires non-control "
-                        "value-producing op)",
-                    fn_id, r, oi);
+        return failf(fn_id, r, oi,
+                     "%s cannot carry kKeepUnread (requires non-control "
+                     "value-producing op)",
+                     op_kind_name(op.kind));
       }
       if (!verify_op_types(fn_id, r, oi, op)) return false;
       switch (op.kind) {
@@ -1454,9 +1439,10 @@ struct Verifier {
         case OpKind::TapePopBit:
         case OpKind::TapePopTrip:
           if (f.multi_sweep) {
-            return fail(std::string("multi_sweep function cannot use ") +
-                            op_kind_name(op.kind) + " (must use TapeRead*)",
-                        fn_id, r, oi);
+            return failf(fn_id, r, oi,
+                         "multi_sweep function cannot use %s (must use "
+                         "TapeRead*)",
+                         op_kind_name(op.kind));
           }
           break;
         case OpKind::AdjZero:
@@ -1635,9 +1621,9 @@ struct Verifier {
               if (x.kind == OpKind::CustomVjp ||
                   (t & (kTraitSideEffect | kTraitWritesAdj | kTraitReadsTape |
                         kTraitNonDet)) != 0) {
-                return fail(std::string("CustomVjp pullback cannot hold ") +
-                                op_kind_name(x.kind),
-                            fn_id, cur, inner);
+                return failf(fn_id, cur, inner,
+                             "CustomVjp pullback cannot hold %s",
+                             op_kind_name(x.kind));
               }
               for (int k = 0; k < x.n_regions; ++k)
                 stack.push_back(x.region_id(k));
@@ -1687,7 +1673,7 @@ struct Verifier {
     return true;
   }
 
-  bool verify_one_function(FuncId fn_id) {
+  STANLI_V_COLD bool verify_one_function(FuncId fn_id) {
     if (!fn_id.valid() || fn_id.v >= m.functions.size())
       return failf(fn_id, {}, {}, "FuncId %lld out of range",
                    static_cast<long long>(fn_id.v));
@@ -1782,7 +1768,7 @@ struct Verifier {
 
   // Validates adjoint cell end bounds, non-overlap, and comp_cell invariants
   // (F13).
-  bool verify_adj_layout(FuncId fn_id, const Function& f) {
+  STANLI_V_COLD bool verify_adj_layout(FuncId fn_id, const Function& f) {
     if (f.n_adj_cells == 0 || f.val_to_adj_cell.empty()) return true;
     std::vector<IdSpan> spans;
     spans.reserve(f.n_adj_cells);
@@ -1832,6 +1818,19 @@ struct Verifier {
     std::vector<TapeEv> a;
     std::vector<TapeEv> b;
     bool pre_rev = false;  // True for unpacked While reverse loop body.
+    TapeEv(Kind k, int64_t len, bool flag, std::vector<TapeEv> aa,
+           std::vector<TapeEv> bb, bool pr = false)
+        : kind(k),
+          f64_len(len),
+          has_flag(flag),
+          a(std::move(aa)),
+          b(std::move(bb)),
+          pre_rev(pr) {}
+    STANLI_V_COLD ~TapeEv() noexcept {}
+    STANLI_V_COLD TapeEv(const TapeEv&) = default;
+    TapeEv(TapeEv&&) noexcept = default;
+    STANLI_V_COLD TapeEv& operator=(const TapeEv&) = default;
+    TapeEv& operator=(TapeEv&&) noexcept = default;
   };
 
   static void append_tape_ev(std::vector<TapeEv>& out, TapeEv ev) {
@@ -1862,56 +1861,78 @@ struct Verifier {
     return 1;
   }
 
-  void collect_tape_pushes(RegionId r, std::vector<TapeEv>& out) const {
+  STANLI_V_COLD void collect_tape_stream(RegionId r, bool is_push,
+                                         std::vector<TapeEv>& out) const {
     for (OpId oi : m.regions[r.v].ops) {
       const Op op = m.op(oi);
       switch (op.kind) {
         case OpKind::TapePushF64:
-          append_tape_ev(
-              out, {TapeEv::F64, sum_tape_operands(op, false), false, {}, {}});
+          if (is_push)
+            append_tape_ev(
+                out,
+                {TapeEv::F64, sum_tape_operands(op, false), false, {}, {}});
           break;
         case OpKind::TapePushBit:
-          append_tape_ev(out, {TapeEv::Bit, 0, false, {}, {}});
+          if (is_push) append_tape_ev(out, {TapeEv::Bit, 0, false, {}, {}});
           break;
         case OpKind::TapePushTrip:
-          append_tape_ev(out, {TapeEv::Trip, 0, false, {}, {}});
+          if (is_push) append_tape_ev(out, {TapeEv::Trip, 0, false, {}, {}});
+          break;
+        case OpKind::TapePopF64:
+        case OpKind::TapeReadF64:
+          if (!is_push)
+            append_tape_ev(
+                out, {TapeEv::F64, sum_tape_operands(op, true), false, {}, {}});
+          break;
+        case OpKind::TapePopBit:
+        case OpKind::TapeReadBit:
+          if (!is_push) append_tape_ev(out, {TapeEv::Bit, 0, false, {}, {}});
+          break;
+        case OpKind::TapePopTrip:
+        case OpKind::TapeReadTrip:
+          if (!is_push) append_tape_ev(out, {TapeEv::Trip, 0, false, {}, {}});
           break;
         case OpKind::Insert:
-          if (op.law & kInsertSaveOld)
+          if (is_push && (op.law & kInsertSaveOld))
             append_tape_ev(out,
                            {TapeEv::F64, insert_save_len(op), false, {}, {}});
           break;
-        case OpKind::CallKernel:
-          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch) &&
-              op.aux < m.sites.size() && m.sites[op.aux].scratch_len > 0) {
+        case OpKind::CallKernel: {
+          const bool match = is_push
+                                 ? op.sub == static_cast<uint16_t>(
+                                                 KernelCall::ForwardSaveScratch)
+                                 : is_backward_kernel_call(op.sub);
+          if (match && op.aux < m.sites.size() &&
+              m.sites[op.aux].scratch_len > 0) {
             append_tape_ev(
                 out, {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
           }
           break;
+        }
         case OpKind::If: {
-          const bool push_bit = (op.law & kIfPushBit) != 0;
+          const bool push_bit = is_push && (op.law & kIfPushBit) != 0;
           std::vector<TapeEv> t, e;
-          collect_tape_pushes(op.region_id(0), t);
-          collect_tape_pushes(op.region_id(1), e);
+          collect_tape_stream(op.region_id(0), is_push, t);
+          collect_tape_stream(op.region_id(1), is_push, e);
           if (push_bit || !t.empty() || !e.empty())
             append_tape_ev(
                 out, {TapeEv::If, 0, push_bit, std::move(t), std::move(e)});
           break;
         }
         case OpKind::For: {
-          const bool push_trip = (op.law & kLoopPushTrip) != 0;
+          const bool push_trip = is_push && (op.law & kLoopPushTrip) != 0;
           std::vector<TapeEv> body;
-          collect_tape_pushes(op.region_id(0), body);
+          collect_tape_stream(op.region_id(0), is_push, body);
           if (push_trip || !body.empty())
             append_tape_ev(out,
                            {TapeEv::For, 0, push_trip, std::move(body), {}});
           break;
         }
         case OpKind::While: {
-          const bool push_trip = (op.law & kLoopPushTrip) != 0;
+          const bool push_trip = is_push && (op.law & kLoopPushTrip) != 0;
           std::vector<TapeEv> wb, wa;
-          collect_tape_pushes(op.region_id(0), wb);
-          collect_tape_pushes(op.region_id(1), wa);
+          collect_tape_stream(op.region_id(0), is_push, wb);
+          collect_tape_stream(op.region_id(1), is_push, wa);
           if (push_trip || !wb.empty() || !wa.empty())
             append_tape_ev(out, {TapeEv::While, 0, push_trip, std::move(wb),
                                  std::move(wa)});
@@ -1938,12 +1959,6 @@ struct Verifier {
         case OpKind::FatalError:
         case OpKind::Print:
         case OpKind::Rng:
-        case OpKind::TapePopF64:
-        case OpKind::TapePopBit:
-        case OpKind::TapePopTrip:
-        case OpKind::TapeReadF64:
-        case OpKind::TapeReadBit:
-        case OpKind::TapeReadTrip:
         case OpKind::AdjAccum:
         case OpKind::AdjZero:
         case OpKind::AdjRead:
@@ -1955,96 +1970,17 @@ struct Verifier {
           break;
       }
     }
+  }
+
+  void collect_tape_pushes(RegionId r, std::vector<TapeEv>& out) const {
+    collect_tape_stream(r, true, out);
   }
 
   void collect_tape_pops(RegionId r, std::vector<TapeEv>& out) const {
-    for (OpId oi : m.regions[r.v].ops) {
-      const Op op = m.op(oi);
-      switch (op.kind) {
-        case OpKind::TapePopF64:
-        case OpKind::TapeReadF64:
-          append_tape_ev(
-              out, {TapeEv::F64, sum_tape_operands(op, true), false, {}, {}});
-          break;
-        case OpKind::TapePopBit:
-        case OpKind::TapeReadBit:
-          append_tape_ev(out, {TapeEv::Bit, 0, false, {}, {}});
-          break;
-        case OpKind::TapePopTrip:
-        case OpKind::TapeReadTrip:
-          append_tape_ev(out, {TapeEv::Trip, 0, false, {}, {}});
-          break;
-        case OpKind::CallKernel:
-          if (is_backward_kernel_call(op.sub) && op.aux < m.sites.size() &&
-              m.sites[op.aux].scratch_len > 0) {
-            append_tape_ev(
-                out, {TapeEv::F64, m.sites[op.aux].scratch_len, false, {}, {}});
-          }
-          break;
-        case OpKind::If: {
-          std::vector<TapeEv> t, e;
-          collect_tape_pops(op.region_id(0), t);
-          collect_tape_pops(op.region_id(1), e);
-          if (!t.empty() || !e.empty())
-            append_tape_ev(out,
-                           {TapeEv::If, 0, false, std::move(t), std::move(e)});
-          break;
-        }
-        case OpKind::For: {
-          std::vector<TapeEv> body;
-          collect_tape_pops(op.region_id(0), body);
-          if (!body.empty())
-            append_tape_ev(out, {TapeEv::For, 0, false, std::move(body), {}});
-          break;
-        }
-        case OpKind::While: {
-          std::vector<TapeEv> wb, wa;
-          collect_tape_pops(op.region_id(0), wb);
-          collect_tape_pops(op.region_id(1), wa);
-          if (!wb.empty() || !wa.empty())
-            append_tape_ev(
-                out, {TapeEv::While, 0, false, std::move(wb), std::move(wa)});
-          break;
-        }
-        case OpKind::Const:
-        case OpKind::Arg:
-        case OpKind::Unary:
-        case OpKind::Binary:
-        case OpKind::Ternary:
-        case OpKind::Cmp:
-        case OpKind::Select:
-        case OpKind::Cast:
-        case OpKind::Extract:
-        case OpKind::Insert:
-        case OpKind::Gather:
-        case OpKind::ScatterAdd:
-        case OpKind::Broadcast:
-        case OpKind::Reshape:
-        case OpKind::Concat:
-        case OpKind::Reduce:
-        case OpKind::Yield:
-        case OpKind::TargetAdd:
-        case OpKind::Reject:
-        case OpKind::FatalError:
-        case OpKind::Print:
-        case OpKind::Rng:
-        case OpKind::TapePushF64:
-        case OpKind::TapePushBit:
-        case OpKind::TapePushTrip:
-        case OpKind::AdjAccum:
-        case OpKind::AdjZero:
-        case OpKind::AdjRead:
-        case OpKind::Copy:
-        case OpKind::CheckIndex:
-        case OpKind::DotRun:
-        case OpKind::CustomVjp:
-        case OpKind::Count_:
-          break;
-      }
-    }
+    collect_tape_stream(r, false, out);
   }
 
-  static std::vector<TapeEv> reverse_tape_stream(
+  STANLI_V_COLD static std::vector<TapeEv> reverse_tape_stream(
       const std::vector<TapeEv>& fwd) {
     std::vector<TapeEv> rev;
     for (auto it = fwd.rbegin(); it != fwd.rend(); ++it) {
@@ -2068,10 +2004,10 @@ struct Verifier {
         if (it->has_flag) append_tape_ev(rev, {TapeEv::Trip, 0, false, {}, {}});
         std::vector<TapeEv> rb = reverse_tape_stream(it->a);
         std::vector<TapeEv> ra = reverse_tape_stream(it->b);
-        for (auto& e : rb) append_tape_ev(rev, e);
+        for (const auto& e : rb) append_tape_ev(rev, e);
         std::vector<TapeEv> loop_body;
-        for (auto& e : ra) append_tape_ev(loop_body, e);
-        for (auto& e : reverse_tape_stream(it->a)) append_tape_ev(loop_body, e);
+        for (auto& e : ra) append_tape_ev(loop_body, std::move(e));
+        for (auto& e : rb) append_tape_ev(loop_body, std::move(e));
         if (!loop_body.empty())
           append_tape_ev(rev,
                          {TapeEv::For, 0, false, std::move(loop_body), {}});
@@ -2082,14 +2018,19 @@ struct Verifier {
     return rev;
   }
 
-  static std::string describe_tape_stream(const std::vector<TapeEv>& s) {
+  STANLI_V_COLD static std::string describe_tape_stream(
+      const std::vector<TapeEv>& s) {
     std::string out = "[";
     for (size_t i = 0; i < s.size(); ++i) {
       if (i) out += ", ";
       switch (s[i].kind) {
-        case TapeEv::F64:
-          out += "F64(" + std::to_string(s[i].f64_len) + ")";
+        case TapeEv::F64: {
+          char buf[32];
+          std::snprintf(buf, sizeof buf, "F64(%lld)",
+                        static_cast<long long>(s[i].f64_len));
+          out += buf;
           break;
+        }
         case TapeEv::Bit:
           out += "Bit";
           break;
@@ -2097,41 +2038,65 @@ struct Verifier {
           out += "Trip";
           break;
         case TapeEv::If:
-          out += "If(" + describe_tape_stream(s[i].a) + ", " +
-                 describe_tape_stream(s[i].b) + ")";
+          out += "If(";
+          out += describe_tape_stream(s[i].a);
+          out += ", ";
+          out += describe_tape_stream(s[i].b);
+          out += ')';
           break;
         case TapeEv::For:
-          out += "For(" + describe_tape_stream(s[i].a) + ")";
+          out += "For(";
+          out += describe_tape_stream(s[i].a);
+          out += ')';
           break;
         case TapeEv::While:
-          out += "While(" + describe_tape_stream(s[i].a) + ", " +
-                 describe_tape_stream(s[i].b) + ")";
+          out += "While(";
+          out += describe_tape_stream(s[i].a);
+          out += ", ";
+          out += describe_tape_stream(s[i].b);
+          out += ')';
           break;
       }
     }
-    out += "]";
+    out += ']';
     return out;
   }
 
-  static bool tape_streams_equal(const std::vector<TapeEv>& a,
-                                 const std::vector<TapeEv>& b,
-                                 std::string* why) {
+  STANLI_V_COLD static bool set_whyf(std::string* why, const char* fmt, ...) {
+    if (!why) return false;
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    *why = buf;
+    return false;
+  }
+
+  STANLI_V_COLD static bool tape_streams_equal(const std::vector<TapeEv>& a,
+                                               const std::vector<TapeEv>& b,
+                                               std::string* why) {
     if (a.size() != b.size()) {
-      *why = "tape event count mismatch (expected " + std::to_string(a.size()) +
-             " " + describe_tape_stream(a) + ", got " +
-             std::to_string(b.size()) + " " + describe_tape_stream(b) + ")";
+      set_whyf(why, "tape event count mismatch (expected %zu ", a.size());
+      *why += describe_tape_stream(a);
+      *why += ", got ";
+      char nbuf[32];
+      std::snprintf(nbuf, sizeof nbuf, "%zu ", b.size());
+      *why += nbuf;
+      *why += describe_tape_stream(b);
+      *why += ')';
       return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
       if (a[i].kind != b[i].kind) {
-        *why = "tape event kind mismatch at position " + std::to_string(i);
-        return false;
+        return set_whyf(why, "tape event kind mismatch at position %zu", i);
       }
       if (a[i].kind == TapeEv::F64 && a[i].f64_len != b[i].f64_len) {
-        *why = "tape f64 length mismatch at position " + std::to_string(i) +
-               " (pushed " + std::to_string(a[i].f64_len) + ", popped " +
-               std::to_string(b[i].f64_len) + ")";
-        return false;
+        return set_whyf(why,
+                        "tape f64 length mismatch at position %zu (pushed "
+                        "%lld, popped %lld)",
+                        i, static_cast<long long>(a[i].f64_len),
+                        static_cast<long long>(b[i].f64_len));
       }
       if (!tape_streams_equal(a[i].a, b[i].a, why) ||
           !tape_streams_equal(a[i].b, b[i].b, why)) {
@@ -2143,8 +2108,8 @@ struct Verifier {
 
   // Filter a tape event tree down to one independent tape stack (F64, Bit,
   // or Trip) while keeping control-flow structure intact.
-  static std::vector<TapeEv> filter_tape_channel(const std::vector<TapeEv>& src,
-                                                 TapeEv::Kind chan) {
+  STANLI_V_COLD static std::vector<TapeEv> filter_tape_channel(
+      const std::vector<TapeEv>& src, TapeEv::Kind chan) {
     std::vector<TapeEv> out;
     for (const TapeEv& ev : src) {
       if (ev.kind == chan) {
@@ -2174,7 +2139,7 @@ struct Verifier {
     return c == TapeEv::F64 ? "f64" : (c == TapeEv::Bit ? "bit" : "trip");
   }
 
-  static void unpack_while_top(std::vector<TapeEv>& stack) {
+  STANLI_V_COLD static void unpack_while_top(std::vector<TapeEv>& stack) {
     // Mirror gen_while: Bwd(before_n) runs outside, then
     // For(n) { Bwd(after_i); Bwd(before_i); }.
     TapeEv top = std::move(stack.back());
@@ -2182,8 +2147,8 @@ struct Verifier {
     std::vector<TapeEv> rb = reverse_tape_stream(top.a);
     std::vector<TapeEv> ra = reverse_tape_stream(top.b);
     std::vector<TapeEv> loop_body;
-    for (auto& e : ra) append_tape_ev(loop_body, e);
-    for (auto& e : reverse_tape_stream(top.a)) append_tape_ev(loop_body, e);
+    for (auto& e : ra) append_tape_ev(loop_body, std::move(e));
+    for (const auto& e : rb) append_tape_ev(loop_body, e);
     if (!loop_body.empty())
       append_tape_ev(stack,
                      {TapeEv::For, 0, false, std::move(loop_body), {}, true});
@@ -2191,16 +2156,18 @@ struct Verifier {
       append_tape_ev(stack, std::move(*it));
   }
 
-  static bool pop_tape_f64(std::vector<TapeEv>& stack, int64_t n,
-                           std::string* why) {
+  STANLI_V_COLD static bool pop_tape_f64(std::vector<TapeEv>& stack, int64_t n,
+                                         std::string* why) {
     while (n > 0) {
       if (!stack.empty() && stack.back().kind == TapeEv::While) {
         unpack_while_top(stack);
         continue;
       }
       if (stack.empty() || stack.back().kind != TapeEv::F64) {
-        *why = "tape f64 underflow/mismatch (need " + std::to_string(n) +
-               ", stack=" + describe_tape_stream(stack) + ")";
+        set_whyf(why, "tape f64 underflow/mismatch (need %lld, stack=",
+                 static_cast<long long>(n));
+        *why += describe_tape_stream(stack);
+        *why += ')';
         return false;
       }
       if (stack.back().f64_len > n) {
@@ -2213,12 +2180,11 @@ struct Verifier {
     return true;
   }
 
-  static bool pop_tape_kind(std::vector<TapeEv>& stack, TapeEv::Kind k,
-                            const char* name, std::string* why) {
-    if (stack.empty()) {
-      *why = std::string("tape ") + name + " underflow (stack=[])";
-      return false;
-    }
+  STANLI_V_COLD static bool pop_tape_kind(std::vector<TapeEv>& stack,
+                                          TapeEv::Kind k, const char* name,
+                                          std::string* why) {
+    if (stack.empty())
+      return set_whyf(why, "tape %s underflow (stack=[])", name);
     if (stack.back().kind == k) {
       stack.pop_back();
       return true;
@@ -2244,8 +2210,9 @@ struct Verifier {
       }
       return true;
     }
-    *why = std::string("tape ") + name +
-           " mismatch (stack=" + describe_tape_stream(stack) + ")";
+    set_whyf(why, "tape %s mismatch (stack=", name);
+    *why += describe_tape_stream(stack);
+    *why += ')';
     return false;
   }
 
@@ -2269,9 +2236,9 @@ struct Verifier {
   // per tape channel (F64, Bit, Trip): handles both forward-then-reverse
   // pairing and self-balanced loops/branches (e.g. reverse loops that push
   // and immediately pop their own kernel scratch).
-  bool simulate_fwdbwd_tape(RegionId r, TapeEv::Kind chan,
-                            std::vector<TapeEv>& stack,
-                            std::string* why) const {
+  STANLI_V_COLD bool simulate_fwdbwd_tape(RegionId r, TapeEv::Kind chan,
+                                          std::vector<TapeEv>& stack,
+                                          std::string* why) const {
     for (OpId oi : m.regions[r.v].ops) {
       const Op op = m.op(oi);
       switch (op.kind) {
@@ -2435,7 +2402,7 @@ struct Verifier {
 
   // Validates tape push/pop pairing across Fwd/Bwd pairs and within FwdBwd
   // functions (F05).
-  bool verify_tape_pairing() {
+  STANLI_V_COLD bool verify_tape_pairing() {
     std::vector<uint32_t> fwds, bwds, fwdbwds;
     for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size());
          ++fi) {
@@ -2462,9 +2429,8 @@ struct Verifier {
         const std::vector<TapeEv> expected = reverse_tape_stream(pushes);
         std::string why;
         if (!tape_streams_equal(expected, pops, &why)) {
-          return fail(
-              std::string("Fwd/Bwd ") + tape_channel_name(chan) + " " + why,
-              FuncId{bwds[0]}, bwd.body);
+          return failf(FuncId{bwds[0]}, bwd.body, {}, "Fwd/Bwd %s %s",
+                       tape_channel_name(chan), why.c_str());
         }
       }
     }
@@ -2475,15 +2441,14 @@ struct Verifier {
         std::vector<TapeEv> stack;
         std::string why;
         if (!simulate_fwdbwd_tape(fb.body, chan, stack, &why)) {
-          return fail(
-              std::string("FwdBwd ") + tape_channel_name(chan) + " " + why,
-              FuncId{fi}, fb.body);
+          return failf(FuncId{fi}, fb.body, {}, "FwdBwd %s %s",
+                       tape_channel_name(chan), why.c_str());
         }
         if (!stack.empty()) {
-          return fail(std::string("FwdBwd ") + tape_channel_name(chan) +
-                          " unpaired tape pushes remaining: " +
-                          describe_tape_stream(stack),
-                      FuncId{fi}, fb.body);
+          return failf(FuncId{fi}, fb.body, {},
+                       "FwdBwd %s unpaired tape pushes remaining: %s",
+                       tape_channel_name(chan),
+                       describe_tape_stream(stack).c_str());
         }
       }
     }
@@ -2521,7 +2486,7 @@ struct Verifier {
           seen_wgen(nw, 0),
           wpos(nw, UINT32_MAX) {}
 
-    bool build_roots_and_spans() {
+    STANLI_V_COLD bool build_roots_and_spans() {
       for (size_t id = 0; id < nv; ++id) {
         if (m.storage_of.empty()) {
           root[id] = static_cast<uint32_t>(id);
@@ -2531,13 +2496,13 @@ struct Verifier {
         size_t steps = 0;
         while (cur < nv && m.storage_of[cur] != cur) {
           if (++steps > nv) {
-            return v.fail("storage_of cycle involving ValueId " +
-                          std::to_string(id));
+            return v.failf({}, {}, {}, "storage_of cycle involving ValueId %zu",
+                           id);
           }
           cur = m.storage_of[cur];
         }
         if (cur >= nv) {
-          return v.fail("storage_of[" + std::to_string(id) + "] out of range");
+          return v.failf({}, {}, {}, "storage_of[%zu] out of range", id);
         }
         root[id] = cur;
       }
@@ -2549,14 +2514,17 @@ struct Verifier {
         const int64_t off = m.val_offset[id];
         const int64_t sz = m.types[id].size();
         if (off < 0 || sz < 0 || off > m.n_vals || sz > m.n_vals - off) {
-          return v.fail("val_offset[" + std::to_string(id) + "] range [" +
-                        std::to_string(off) + ", +" + std::to_string(sz) +
-                        ") exceeds n_vals (" + std::to_string(m.n_vals) + ")");
+          return v.failf({}, {}, {},
+                         "val_offset[%zu] range [%lld, +%lld) exceeds n_vals "
+                         "(%lld)",
+                         id, static_cast<long long>(off),
+                         static_cast<long long>(sz),
+                         static_cast<long long>(m.n_vals));
         }
         if (m.val_offset[id] != m.val_offset[root[id]]) {
-          return v.fail(
-              "val_offset[" + std::to_string(id) +
-              "] != val_offset[storage_root=" + std::to_string(root[id]) + "]");
+          return v.failf({}, {}, {},
+                         "val_offset[%zu] != val_offset[storage_root=%u]", id,
+                         static_cast<unsigned>(root[id]));
         }
         if (sz > 0) {
           const int64_t hi = off + sz;
@@ -2568,10 +2536,11 @@ struct Verifier {
       sort_id_spans(roots);
       for (size_t i = 1; i < roots.size(); ++i) {
         if (roots[i - 1].hi > roots[i].lo) {
-          return v.fail("distinct storage roots " +
-                        std::to_string(roots[i - 1].id) + " and " +
-                        std::to_string(roots[i].id) +
-                        " have overlapping slots");
+          return v.failf({}, {}, {},
+                         "distinct storage roots %u and %u have overlapping "
+                         "slots",
+                         static_cast<unsigned>(roots[i - 1].id),
+                         static_cast<unsigned>(roots[i].id));
         }
       }
       std::vector<IdSpan> all_root_spans;
@@ -2615,18 +2584,18 @@ struct Verifier {
       return adj_offsets_overlap(m.val_offset[a.v], la, m.val_offset[b.v], lb);
     }
 
-    bool check_copy_group(FuncId fn_id, RegionId r, OpId oi, const char* label,
-                          const ValueId* src, const ValueId* dst, size_t n) {
+    STANLI_V_COLD bool check_copy_group(FuncId fn_id, RegionId r, OpId oi,
+                                        const char* label, const ValueId* src,
+                                        const ValueId* dst, size_t n) {
       for (size_t j = 0; j < n; ++j) {
         if (m.val_offset[dst[j].v] == m.val_offset[src[j].v]) continue;
         for (size_t k = j + 1; k < n; ++k) {
           if (overlaps(dst[j], src[k])) {
-            return v.fail(std::string(label) + " copy aliasing: dst[" +
-                              std::to_string(j) + "] (ValueId " +
-                              std::to_string(dst[j].v) +
-                              ") overlaps later src[" + std::to_string(k) +
-                              "] (ValueId " + std::to_string(src[k].v) + ")",
-                          fn_id, r, oi);
+            return v.failf(fn_id, r, oi,
+                           "%s copy aliasing: dst[%zu] (ValueId %u) overlaps "
+                           "later src[%zu] (ValueId %u)",
+                           label, j, static_cast<unsigned>(dst[j].v), k,
+                           static_cast<unsigned>(src[k].v));
           }
         }
       }
@@ -2752,8 +2721,8 @@ struct Verifier {
       return out;
     }
 
-    bool check_def_vs_live(FuncId fn_id, RegionId r, OpId oi, const Op* op,
-                           ValueId def) {
+    STANLI_V_COLD bool check_def_vs_live(FuncId fn_id, RegionId r, OpId oi,
+                                         const Op* op, ValueId def) {
       if (m.types[def.v].size() <= 0) return true;
       const int64_t def_off = m.val_offset[def.v];
       // CheckIndex intentionally shares storage with its input (identity
@@ -2769,10 +2738,11 @@ struct Verifier {
           return true;
         }
         if (overlaps(def, ValueId{lv})) {
-          return v.fail("storage liveness conflict: ValueId " +
-                            std::to_string(def.v) + " overlaps live ValueId " +
-                            std::to_string(lv),
-                        fn_id, r, oi);
+          return v.failf(fn_id, r, oi,
+                         "storage liveness conflict: ValueId %u overlaps live "
+                         "ValueId %u",
+                         static_cast<unsigned>(def.v),
+                         static_cast<unsigned>(lv));
         }
         return true;
       };
@@ -2946,7 +2916,7 @@ struct Verifier {
       return true;
     }
 
-    bool walk_region(FuncId fn_id, RegionId r, bool check) {
+    STANLI_V_COLD bool walk_region(FuncId fn_id, RegionId r, bool check) {
       const Region& reg = m.regions[r.v];
       for (size_t pos = reg.ops.size(); pos-- > 0;) {
         const OpId oi = reg.ops[pos];
@@ -2988,7 +2958,7 @@ struct Verifier {
   // Independently checks Core-stage storage_of / val_offset bounds, disjoint
   // roots, backward liveness non-interference (F02), and sequential-vs-parallel
   // copy-group aliasing (F32).
-  bool verify_storage_layout() {
+  STANLI_V_COLD bool verify_storage_layout() {
     if (m.val_offset.empty() && m.storage_of.empty()) return true;
     const size_t nv = m.types.size();
     if (!m.storage_of.empty() && m.storage_of.size() != nv) {
@@ -3381,16 +3351,15 @@ struct Verifier {
         if ((op.flags & kCompensated) != 0) {
           for (const AdjOpEffects::Write& w : eff.writes) {
             if (w.cell < f.comp_cell.size() && f.comp_cell[w.cell] == c) {
-              return v.fail(
-                  "kCompensated op reads uninitialized compensation cell " +
-                      std::to_string(c),
-                  fn_id, r, oi);
+              return v.failf(fn_id, r, oi,
+                             "kCompensated op reads uninitialized compensation "
+                             "cell %u",
+                             static_cast<unsigned>(c));
             }
           }
         }
-        return v.fail(
-            "op reads uninitialized adjoint cell " + std::to_string(c), fn_id,
-            r, oi);
+        return v.failf(fn_id, r, oi, "op reads uninitialized adjoint cell %u",
+                       static_cast<unsigned>(c));
       }
       return true;
     }
@@ -3444,14 +3413,14 @@ struct Verifier {
           set_range(w.cell, next);
           continue;
         }
-        return v.fail("op accumulates into uninitialized adjoint cell " +
-                          std::to_string(w.cell),
-                      fn_id, r, oi);
+        return v.failf(fn_id, r, oi,
+                       "op accumulates into uninitialized adjoint cell %u",
+                       static_cast<unsigned>(w.cell));
       }
       return true;
     }
 
-    bool check_region(RegionId r, bool& reachable) {
+    STANLI_V_COLD bool check_region(RegionId r, bool& reachable) {
       for (OpId oi : v.m.regions[r.v].ops) {
         if (!reachable) break;
         const Op op = v.m.op(oi);
@@ -3491,9 +3460,10 @@ struct Verifier {
         for (ValueId p : f.params) {
           const uint32_t c = cell_of(p);
           if (c != kNone && !init[c]) {
-            return v.fail("parameter adjoint cell " + std::to_string(c) +
-                              " may be uninitialized at function exit",
-                          fn_id, f.body);
+            return v.failf(fn_id, f.body, {},
+                           "parameter adjoint cell %u may be uninitialized at "
+                           "function exit",
+                           static_cast<unsigned>(c));
           }
         }
       }
@@ -3501,7 +3471,7 @@ struct Verifier {
     }
   };
 
-  bool verify_adj_definite_init(FuncId fn_id, const Function& f) {
+  STANLI_V_COLD bool verify_adj_definite_init(FuncId fn_id, const Function& f) {
     AdjDefInitCtx ctx(*this, fn_id, f);
     return ctx.run();
   }
@@ -3509,7 +3479,7 @@ struct Verifier {
   // Verifies Part 2C contract: any value defined by an op stamped with
   // OpFlags::kRequiresCompensatedAdjoint whose adjoint cell receives loop
   // updates in a Bwd function must receive compensated adjoint accumulation.
-  bool verify_compensated_adjoint_contract() {
+  STANLI_V_COLD bool verify_compensated_adjoint_contract() {
     std::vector<ValueId> required_vals;
     std::vector<uint8_t> seen_reg(m.regions.size(), 0);
     std::vector<RegionId> stack;
