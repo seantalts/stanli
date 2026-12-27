@@ -407,70 +407,59 @@ bool build_bulk_add_adj(const Target& target, mj::OwnedExecMem& mem) {
   return compile_fn(fn, target, mem, nullptr);
 }
 
-// Shared loop skeleton for unary block kernels (handles exact in-place in==out
-// because inputs are loaded into vector registers before any stores).
-template <typename VecBody, typename ScalarBody>
-bool build_block_unary(const Target& target, mj::OwnedExecMem& mem, bool fma,
-                       VecBody vec_body, ScalarBody scalar_body) {
-  const int W = target.lanes;
-  mj::Function fn;
-  Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011});
-  VecKit vk(b, target, fma);
-  const Value in = b.arg(0);
-  const Value out = b.arg(1);
-  const Value n = b.sext(b.arg(2));
+// Lightweight non-owning type-erased callbacks so the JIT loop skeletons
+// compile once instead of being instantiated per kernel lambda.
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_T1_NOINLINE __attribute__((noinline))
+#else
+#define STANLI_T1_NOINLINE
+#endif
 
-  const Block check_v = b.block();
-  const Block loop_v = b.block({Type::I64});
-  const Block check_t = b.block({Type::I64});
-  const Block loop_t = b.block({Type::I64});
-  const Block done = b.block();
+template <typename... Args>
+struct CbVoid {
+  void* ctx = nullptr;
+  void (*fn)(void*, Args...) = nullptr;
+  void operator()(Args... args) const { fn(ctx, args...); }
+};
 
-  b.br_cond(b.cmp(Cond::Le, n, b.ci64(0)), done, {}, check_v, {});
+template <typename Ret, typename... Args>
+struct CbRet {
+  void* ctx = nullptr;
+  Ret (*fn)(void*, Args...) = nullptr;
+  Ret operator()(Args... args) const { return fn(ctx, args...); }
+};
 
-  b.set_block(check_v);
-  b.br_cond(b.cmp(Cond::Ge, n, b.ci64(W)), loop_v, {b.ci64(0)}, check_t,
-            {b.ci64(0)});
-
-  b.set_block(loop_v);
-  const Value i = b.param(loop_v, 0);
-  const Value xv = b.load_idx(Type::F64V, in, i, 3, kInTag);
-  vec_body(vk, out, i, xv);
-  const Value in_next = b.add(i, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Le, b.add(in_next, b.ci64(W)), n), loop_v, {in_next},
-            check_t, {in_next});
-
-  b.set_block(check_t);
-  const Value it0 = b.param(check_t, 0);
-  b.br_cond(b.cmp(Cond::Lt, it0, n), loop_t, {it0}, done, {});
-
-  b.set_block(loop_t);
-  const Value it = b.param(loop_t, 0);
-  const Value xs = b.load_idx(Type::F64, in, it, 3, kInTag);
-  scalar_body(vk, out, it, xs);
-  const Value itn = b.add(it, b.ci64(1));
-  b.br_cond(b.cmp(Cond::Lt, itn, n), loop_t, {itn}, done, {});
-
-  b.set_block(done);
-  b.ret();
-
-  return compile_fn(fn, target, mem, nullptr);
+template <typename... Args, typename F>
+CbVoid<Args...> cb_void(F& f) {
+  return {&f, [](void* p, Args... args) { (*static_cast<F*>(p))(args...); }};
 }
 
-// Same skeleton with a caller-supplied scalar fallback pointer arg(3).
-template <typename VecBody, typename ScalarBody>
-bool build_block_unary_fb(const Target& target, mj::OwnedExecMem& mem, bool fma,
-                          VecBody vec_body, ScalarBody scalar_body) {
+template <typename Ret, typename... Args, typename F>
+CbRet<Ret, Args...> cb_ret(F& f) {
+  return {&f, [](void* p, Args... args) -> Ret {
+            return (*static_cast<F*>(p))(args...);
+          }};
+}
+
+// Shared loop skeleton for unary block kernels (handles exact in-place in==out
+// because inputs are loaded into vector registers before any stores).
+STANLI_T1_NOINLINE bool build_block_unary_core(
+    const Target& target, mj::OwnedExecMem& mem, bool fma, bool with_fb,
+    CbVoid<VecKit&, Value, Value, Value, Value> vec_body,
+    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
-  Builder b(
-      fn, W,
-      Sig{Type::Void, {Type::I64, Type::I64, Type::I32, Type::I64}, 0b0011});
+  const Sig sig =
+      with_fb ? Sig{Type::Void,
+                    {Type::I64, Type::I64, Type::I32, Type::I64},
+                    0b0011}
+              : Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011};
+  Builder b(fn, W, sig);
   VecKit vk(b, target, fma);
   const Value in = b.arg(0);
   const Value out = b.arg(1);
   const Value n = b.sext(b.arg(2));
-  const Value fb = b.arg(3);
+  const Value fb = with_fb ? b.arg(3) : Value{};
 
   const Block check_v = b.block();
   const Block loop_v = b.block({Type::I64});
@@ -509,15 +498,41 @@ bool build_block_unary_fb(const Target& target, mj::OwnedExecMem& mem, bool fma,
   return compile_fn(fn, target, mem, nullptr);
 }
 
+template <typename VecBody, typename ScalarBody>
+bool build_block_unary(const Target& target, mj::OwnedExecMem& mem, bool fma,
+                       VecBody vec_body, ScalarBody scalar_body) {
+  auto vw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+    vec_body(vk, out, i, xv);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value) {
+    scalar_body(vk, out, it, xs);
+  };
+  return build_block_unary_core(
+      target, mem, fma, /*with_fb=*/false,
+      cb_void<VecKit&, Value, Value, Value, Value>(vw),
+      cb_void<VecKit&, Value, Value, Value, Value>(sw));
+}
+
+// Same skeleton with a caller-supplied scalar fallback pointer arg(3).
+template <typename VecBody, typename ScalarBody>
+bool build_block_unary_fb(const Target& target, mj::OwnedExecMem& mem, bool fma,
+                          VecBody vec_body, ScalarBody scalar_body) {
+  return build_block_unary_core(
+      target, mem, fma, /*with_fb=*/true,
+      cb_void<VecKit&, Value, Value, Value, Value>(vec_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
+}
+
 const Sig kSigLibmUnary{Type::F64, {Type::F64}};
 const Sig kSigLibmBinary{Type::F64, {Type::F64, Type::F64}};
 const Sig kSigCbUnary{Type::F64, {Type::I64, Type::F64}};
 
 // Shared loop skeleton for binary block kernels (handles exact in-place
 // a==out or b==out because inputs are loaded before stores).
-template <typename VecBody, typename ScalarBody>
-bool build_block_binary(const Target& target, mj::OwnedExecMem& mem, bool fma,
-                        VecBody vec_body, ScalarBody scalar_body) {
+STANLI_T1_NOINLINE bool build_block_binary_impl(
+    const Target& target, mj::OwnedExecMem& mem, bool fma,
+    CbVoid<VecKit&, Value, Value, Value, Value> vec_body,
+    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
   Builder b(
@@ -566,6 +581,14 @@ bool build_block_binary(const Target& target, mj::OwnedExecMem& mem, bool fma,
   b.ret();
 
   return compile_fn(fn, target, mem, nullptr);
+}
+
+template <typename VecBody, typename ScalarBody>
+bool build_block_binary(const Target& target, mj::OwnedExecMem& mem, bool fma,
+                        VecBody vec_body, ScalarBody scalar_body) {
+  return build_block_binary_impl(
+      target, mem, fma, cb_void<VecKit&, Value, Value, Value, Value>(vec_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
 }
 
 void emit_cold_lanes_libm2(VecKit& vk, Value out, Value i, Value av, Value bv,
@@ -654,10 +677,10 @@ void emit_cold_lanes_cb(VecKit& vk, Value out, Value i, Value xv, Value ok,
   b.set_block(cont);
 }
 
-template <typename OkFn, typename FastFn>
-void emit_scalar_tail_libm(VecKit& vk, Value out, Value it, Value xs,
-                           OkFn ok_fn, FastFn fast_fn, const void* cold_fn,
-                           bool mark_cold = true) {
+STANLI_T1_NOINLINE void emit_scalar_tail_libm_impl(
+    VecKit& vk, Value out, Value it, Value xs,
+    CbRet<Value, Builder&, Value> ok_fn, CbRet<Value, VecKit&, Value> fast_fn,
+    const void* cold_fn, bool mark_cold) {
   auto& b = vk.b;
   const Value ok = ok_fn(b, xs);
   const Block fast = b.block();
@@ -674,8 +697,18 @@ void emit_scalar_tail_libm(VecKit& vk, Value out, Value it, Value xs,
 }
 
 template <typename OkFn, typename FastFn>
-void emit_scalar_tail_cb(VecKit& vk, Value out, Value it, Value xs, Value fb,
-                         OkFn ok_fn, FastFn fast_fn, const void* default_fn) {
+void emit_scalar_tail_libm(VecKit& vk, Value out, Value it, Value xs,
+                           OkFn ok_fn, FastFn fast_fn, const void* cold_fn,
+                           bool mark_cold = true) {
+  emit_scalar_tail_libm_impl(
+      vk, out, it, xs, cb_ret<Value, Builder&, Value>(ok_fn),
+      cb_ret<Value, VecKit&, Value>(fast_fn), cold_fn, mark_cold);
+}
+
+STANLI_T1_NOINLINE void emit_scalar_tail_cb_impl(
+    VecKit& vk, Value out, Value it, Value xs, Value fb,
+    CbRet<Value, Builder&, Value> ok_fn, CbRet<Value, VecKit&, Value> fast_fn,
+    const void* default_fn) {
   auto& b = vk.b;
   const Value ok = ok_fn(b, xs);
   const Block fast = b.block();
@@ -698,6 +731,14 @@ void emit_scalar_tail_cb(VecKit& vk, Value out, Value it, Value xs, Value fb,
   b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
 }
 
+template <typename OkFn, typename FastFn>
+void emit_scalar_tail_cb(VecKit& vk, Value out, Value it, Value xs, Value fb,
+                         OkFn ok_fn, FastFn fast_fn, const void* default_fn) {
+  emit_scalar_tail_cb_impl(vk, out, it, xs, fb,
+                           cb_ret<Value, Builder&, Value>(ok_fn),
+                           cb_ret<Value, VecKit&, Value>(fast_fn), default_fn);
+}
+
 // Overflow-safe check that two byte-length-`nb` slices [p1, p1+nb) and
 // [p2, p2+nb) do not overlap (handles exact aliasing and partial overlap).
 inline Value no_overlap_bytes(Builder& b, Value p1, Value p2, Value nb) {
@@ -710,105 +751,25 @@ inline Value no_overlap_bytes(Builder& b, Value p1, Value p2, Value nb) {
 // `ok_acc` mask (zero cold branches inside the hot SIMD loop) and runs a cold
 // recovery pass once after the loop if any lane failed. Overlapping calls keep
 // the exact per-vector fallback loop.
-template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
-          typename ScalarBody>
-bool build_block_unary_ok(const Target& target, mj::OwnedExecMem& mem, bool fma,
-                          FastOkBody fast_ok_body, ColdRecoverFn cold_recover,
-                          AliasBody alias_body, ScalarBody scalar_body) {
+STANLI_T1_NOINLINE bool build_block_unary_ok_core(
+    const Target& target, mj::OwnedExecMem& mem, bool fma, bool with_fb,
+    CbRet<Value, VecKit&, Value, Value, Value> fast_ok_body,
+    CbVoid<VecKit&, Value, Value, Value, Value> cold_recover,
+    CbVoid<VecKit&, Value, Value, Value, Value> alias_body,
+    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
-  Builder b(fn, W, Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011});
+  const Sig sig =
+      with_fb ? Sig{Type::Void,
+                    {Type::I64, Type::I64, Type::I32, Type::I64},
+                    0b0011}
+              : Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b011};
+  Builder b(fn, W, sig);
   VecKit vk(b, target, fma);
   const Value in = b.arg(0);
   const Value out = b.arg(1);
   const Value n = b.sext(b.arg(2));
-
-  const Block check_v = b.block();
-  const Block loop_fast = b.block({Type::I64, Type::MV});
-  const Block check_ok = b.block({Type::I64, Type::MV});
-  const Block recover_loop = b.block({Type::I64});
-  const Block loop_alias = b.block({Type::I64});
-  const Block check_t = b.block({Type::I64});
-  const Block loop_t = b.block({Type::I64});
-  const Block done = b.block();
-
-  b.br_cond(b.cmp(Cond::Le, n, b.ci64(0)), done, {}, check_v, {});
-
-  b.set_block(check_v);
-  const Block pick_fast = b.block();
-  b.br_cond(b.cmp(Cond::Ge, n, b.ci64(W)), pick_fast, {}, check_t, {b.ci64(0)});
-
-  b.set_block(pick_fast);
-  const Value nb = b.shl(n, b.ci64(3));
-  b.br_cond(no_overlap_bytes(b, in, out, nb), loop_fast,
-            {b.ci64(0), vk.all_ones_m()}, loop_alias, {b.ci64(0)});
-
-  b.set_block(loop_fast);
-  const Value i = b.param(loop_fast, 0);
-  const Value ok_acc = b.param(loop_fast, 1);
-  const Value xv = b.load_idx(Type::F64V, in, i, 3, kInTag);
-  const Value ok = fast_ok_body(vk, out, i, xv);
-  const Value ok_next = b.band(ok_acc, ok);
-  const Value in_next = b.add(i, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Le, b.add(in_next, b.ci64(W)), n), loop_fast,
-            {in_next, ok_next}, check_ok, {in_next, ok_next});
-
-  b.set_block(check_ok);
-  const Value n_vec = b.param(check_ok, 0);
-  const Value final_ok = b.param(check_ok, 1);
-  b.set_cold(recover_loop);
-  b.br_cond(b.all(final_ok), check_t, {n_vec}, recover_loop, {b.ci64(0)});
-
-  b.set_block(recover_loop);
-  const Value ri = b.param(recover_loop, 0);
-  const Value rxv = b.load_idx(Type::F64V, in, ri, 3, kInTag);
-  cold_recover(vk, out, ri, rxv);
-  const Value ri_next = b.add(ri, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Lt, ri_next, n_vec), recover_loop, {ri_next}, check_t,
-            {n_vec});
-
-  b.set_block(loop_alias);
-  const Value ai = b.param(loop_alias, 0);
-  const Value axv = b.load_idx(Type::F64V, in, ai, 3, kInTag);
-  alias_body(vk, out, ai, axv);
-  const Value ai_next = b.add(ai, b.ci64(W));
-  b.br_cond(b.cmp(Cond::Le, b.add(ai_next, b.ci64(W)), n), loop_alias,
-            {ai_next}, check_t, {ai_next});
-
-  b.set_block(check_t);
-  const Value it0 = b.param(check_t, 0);
-  b.br_cond(b.cmp(Cond::Lt, it0, n), loop_t, {it0}, done, {});
-
-  b.set_block(loop_t);
-  const Value it = b.param(loop_t, 0);
-  const Value xs = b.load_idx(Type::F64, in, it, 3, kInTag);
-  scalar_body(vk, out, it, xs);
-  const Value itn = b.add(it, b.ci64(1));
-  b.br_cond(b.cmp(Cond::Lt, itn, n), loop_t, {itn}, done, {});
-
-  b.set_block(done);
-  b.ret();
-
-  return compile_fn(fn, target, mem, nullptr);
-}
-
-// Same chunk/loop-level `ok_acc` skeleton with scalar fallback pointer arg(3).
-template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
-          typename ScalarBody>
-bool build_block_unary_fb_ok(const Target& target, mj::OwnedExecMem& mem,
-                             bool fma, FastOkBody fast_ok_body,
-                             ColdRecoverFn cold_recover, AliasBody alias_body,
-                             ScalarBody scalar_body) {
-  const int W = target.lanes;
-  mj::Function fn;
-  Builder b(
-      fn, W,
-      Sig{Type::Void, {Type::I64, Type::I64, Type::I32, Type::I64}, 0b0011});
-  VecKit vk(b, target, fma);
-  const Value in = b.arg(0);
-  const Value out = b.arg(1);
-  const Value n = b.sext(b.arg(2));
-  const Value fb = b.arg(3);
+  const Value fb = with_fb ? b.arg(3) : Value{};
 
   const Block check_v = b.block();
   const Block pick_fast = b.block();
@@ -879,13 +840,50 @@ bool build_block_unary_fb_ok(const Target& target, mj::OwnedExecMem& mem,
   return compile_fn(fn, target, mem, nullptr);
 }
 
-// Same chunk/loop-level `ok_acc` skeleton for binary block kernels.
 template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
           typename ScalarBody>
-bool build_block_binary_ok(const Target& target, mj::OwnedExecMem& mem,
-                           bool fma, FastOkBody fast_ok_body,
-                           ColdRecoverFn cold_recover, AliasBody alias_body,
-                           ScalarBody scalar_body) {
+bool build_block_unary_ok(const Target& target, mj::OwnedExecMem& mem, bool fma,
+                          FastOkBody fast_ok_body, ColdRecoverFn cold_recover,
+                          AliasBody alias_body, ScalarBody scalar_body) {
+  auto cw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+    cold_recover(vk, out, i, xv);
+  };
+  auto aw = [&](VecKit& vk, Value out, Value i, Value xv, Value) {
+    alias_body(vk, out, i, xv);
+  };
+  auto sw = [&](VecKit& vk, Value out, Value it, Value xs, Value) {
+    scalar_body(vk, out, it, xs);
+  };
+  return build_block_unary_ok_core(
+      target, mem, fma, /*with_fb=*/false,
+      cb_ret<Value, VecKit&, Value, Value, Value>(fast_ok_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(cw),
+      cb_void<VecKit&, Value, Value, Value, Value>(aw),
+      cb_void<VecKit&, Value, Value, Value, Value>(sw));
+}
+
+// Same chunk/loop-level `ok_acc` skeleton with scalar fallback pointer arg(3).
+template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
+          typename ScalarBody>
+bool build_block_unary_fb_ok(const Target& target, mj::OwnedExecMem& mem,
+                             bool fma, FastOkBody fast_ok_body,
+                             ColdRecoverFn cold_recover, AliasBody alias_body,
+                             ScalarBody scalar_body) {
+  return build_block_unary_ok_core(
+      target, mem, fma, /*with_fb=*/true,
+      cb_ret<Value, VecKit&, Value, Value, Value>(fast_ok_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(cold_recover),
+      cb_void<VecKit&, Value, Value, Value, Value>(alias_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
+}
+
+// Same chunk/loop-level `ok_acc` skeleton for binary block kernels.
+STANLI_T1_NOINLINE bool build_block_binary_ok_impl(
+    const Target& target, mj::OwnedExecMem& mem, bool fma,
+    CbRet<Value, VecKit&, Value, Value, Value, Value> fast_ok_body,
+    CbVoid<VecKit&, Value, Value, Value, Value> cold_recover,
+    CbVoid<VecKit&, Value, Value, Value, Value> alias_body,
+    CbVoid<VecKit&, Value, Value, Value, Value> scalar_body) {
   const int W = target.lanes;
   mj::Function fn;
   Builder b(
@@ -970,6 +968,20 @@ bool build_block_binary_ok(const Target& target, mj::OwnedExecMem& mem,
   b.ret();
 
   return compile_fn(fn, target, mem, nullptr);
+}
+
+template <typename FastOkBody, typename ColdRecoverFn, typename AliasBody,
+          typename ScalarBody>
+bool build_block_binary_ok(const Target& target, mj::OwnedExecMem& mem,
+                           bool fma, FastOkBody fast_ok_body,
+                           ColdRecoverFn cold_recover, AliasBody alias_body,
+                           ScalarBody scalar_body) {
+  return build_block_binary_ok_impl(
+      target, mem, fma,
+      cb_ret<Value, VecKit&, Value, Value, Value, Value>(fast_ok_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(cold_recover),
+      cb_void<VecKit&, Value, Value, Value, Value>(alias_body),
+      cb_void<VecKit&, Value, Value, Value, Value>(scalar_body));
 }
 
 bool build_block_exp(const Target& target, mj::OwnedExecMem& mem) {
@@ -1561,9 +1573,10 @@ struct VecliftOps {
 
 // Shared Tier-1 kernel builders parameterized by formulas::*
 
-template <typename OkFn, typename FastFn>
-void emit_scalar_tail_libm2(VecKit& vk, Value out, Value it, Value as, Value bs,
-                            OkFn ok_fn, FastFn fast_fn, const void* cold_fn) {
+STANLI_T1_NOINLINE void emit_scalar_tail_libm2_impl(
+    VecKit& vk, Value out, Value it, Value as, Value bs,
+    CbRet<Value, Builder&, Value, Value> ok_fn,
+    CbRet<Value, VecKit&, Value, Value> fast_fn, const void* cold_fn) {
   auto& b = vk.b;
   const Value ok = ok_fn(b, as, bs);
   const Block fast = b.block();
@@ -1579,9 +1592,17 @@ void emit_scalar_tail_libm2(VecKit& vk, Value out, Value it, Value as, Value bs,
   b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
 }
 
-template <typename FastVecFn>
-bool build_block_unary_total(const Target& target, mj::OwnedExecMem& mem,
-                             bool fma, FastVecFn fast_vec_fn) {
+template <typename OkFn, typename FastFn>
+void emit_scalar_tail_libm2(VecKit& vk, Value out, Value it, Value as, Value bs,
+                            OkFn ok_fn, FastFn fast_fn, const void* cold_fn) {
+  emit_scalar_tail_libm2_impl(
+      vk, out, it, as, bs, cb_ret<Value, Builder&, Value, Value>(ok_fn),
+      cb_ret<Value, VecKit&, Value, Value>(fast_fn), cold_fn);
+}
+
+STANLI_T1_NOINLINE bool build_block_unary_total_impl(
+    const Target& target, mj::OwnedExecMem& mem, bool fma,
+    CbRet<Value, VecKit&, Value> fast_vec_fn) {
   return build_block_unary(
       target, mem, fma,
       [=](VecKit& vk, Value out, Value i, Value xv) {
@@ -1593,10 +1614,17 @@ bool build_block_unary_total(const Target& target, mj::OwnedExecMem& mem,
       });
 }
 
-template <typename OkFn, typename FastVecFn>
-bool build_block_unary_simple(const Target& target, mj::OwnedExecMem& mem,
-                              bool fma, OkFn ok_fn, FastVecFn fast_vec_fn,
-                              const void* cold_fn) {
+template <typename FastVecFn>
+bool build_block_unary_total(const Target& target, mj::OwnedExecMem& mem,
+                             bool fma, FastVecFn fast_vec_fn) {
+  return build_block_unary_total_impl(
+      target, mem, fma, cb_ret<Value, VecKit&, Value>(fast_vec_fn));
+}
+
+STANLI_T1_NOINLINE bool build_block_unary_simple_impl(
+    const Target& target, mj::OwnedExecMem& mem, bool fma,
+    CbRet<Value, Builder&, Value, bool> ok_fn,
+    CbRet<Value, VecKit&, Value> fast_vec_fn, const void* cold_fn) {
   auto fast_v = [=](VecKit& vk, Value out, Value i, Value xv) {
     auto& b = vk.b;
     const Value ok = ok_fn(b, xv, /*is_vec=*/true);
@@ -1624,9 +1652,19 @@ bool build_block_unary_simple(const Target& target, mj::OwnedExecMem& mem,
       });
 }
 
-template <typename TinyFn, typename TabFn>
-bool build_block_unary_hyp(const Target& target, mj::OwnedExecMem& mem,
-                           TinyFn tiny_fn, TabFn tab_fn, const void* cold_fn) {
+template <typename OkFn, typename FastVecFn>
+bool build_block_unary_simple(const Target& target, mj::OwnedExecMem& mem,
+                              bool fma, OkFn ok_fn, FastVecFn fast_vec_fn,
+                              const void* cold_fn) {
+  return build_block_unary_simple_impl(
+      target, mem, fma, cb_ret<Value, Builder&, Value, bool>(ok_fn),
+      cb_ret<Value, VecKit&, Value>(fast_vec_fn), cold_fn);
+}
+
+STANLI_T1_NOINLINE bool build_block_unary_hyp_impl(
+    const Target& target, mj::OwnedExecMem& mem,
+    CbRet<Value, VecKit&, Value> tiny_fn, CbRet<Value, VecKit&, Value> tab_fn,
+    const void* cold_fn) {
   return build_block_unary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [=](VecKit& vk, Value out, Value i, Value xv) {
@@ -1699,6 +1737,14 @@ bool build_block_unary_hyp(const Target& target, mj::OwnedExecMem& mem,
         b.set_block(cont);
         b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
       });
+}
+
+template <typename TinyFn, typename TabFn>
+bool build_block_unary_hyp(const Target& target, mj::OwnedExecMem& mem,
+                           TinyFn tiny_fn, TabFn tab_fn, const void* cold_fn) {
+  return build_block_unary_hyp_impl(
+      target, mem, cb_ret<Value, VecKit&, Value>(tiny_fn),
+      cb_ret<Value, VecKit&, Value>(tab_fn), cold_fn);
 }
 
 // ===========================================================================
@@ -2206,10 +2252,12 @@ bool build_block_phi(const Target& target, mj::OwnedExecMem& mem) {
 
 using TrigRedV = bm::formulas::TrigRed<VecliftOps>;
 
-template <typename SmallFn, typename FastFn, typename OkExtraFn>
-bool build_block_trig(const Target& target, mj::OwnedExecMem& mem,
-                      SmallFn small_fn, FastFn fast_fn, OkExtraFn ok_extra_fn,
-                      const void* cold_fn) {
+STANLI_T1_NOINLINE bool build_block_trig_impl(
+    const Target& target, mj::OwnedExecMem& mem,
+    CbRet<Value, VecliftOps&, Value> small_fn,
+    CbRet<Value, VecliftOps&, Value, const TrigRedV&, Value> fast_fn,
+    CbRet<Value, VecliftOps&, const TrigRedV&> ok_extra_fn,
+    const void* cold_fn) {
   return build_block_unary(
       target, mem, /*fma=*/bm::kBlockMathUseFma,
       [=](VecKit& vk, Value out, Value i, Value xv) {
@@ -2264,6 +2312,18 @@ bool build_block_trig(const Target& target, mj::OwnedExecMem& mem,
         b.store_idx(b.param(cont, 0), out, it, 3, kOutTag);
       });
 }
+
+template <typename SmallFn, typename FastFn, typename OkExtraFn>
+bool build_block_trig(const Target& target, mj::OwnedExecMem& mem,
+                      SmallFn small_fn, FastFn fast_fn, OkExtraFn ok_extra_fn,
+                      const void* cold_fn) {
+  return build_block_trig_impl(
+      target, mem, cb_ret<Value, VecliftOps&, Value>(small_fn),
+      cb_ret<Value, VecliftOps&, Value, const TrigRedV&, Value>(fast_fn),
+      cb_ret<Value, VecliftOps&, const TrigRedV&>(ok_extra_fn), cold_fn);
+}
+
+#undef STANLI_T1_NOINLINE
 
 bool build_block_sin(const Target& target, mj::OwnedExecMem& mem) {
   return build_block_trig(
