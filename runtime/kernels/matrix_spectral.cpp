@@ -66,6 +66,19 @@ void eigvals_bwd(KernelCtx& ctx) {
     double* dst = tmp.data() + j * n;
     for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * dj;
   }
+  if (n <= 8) {
+    double* adj = ctx.in_adj[0].data;
+    const double* v = eigenvecs.data();
+    const double* t = tmp.data();
+    for (int64_t j = 0; j < n; ++j) {
+      for (int64_t i = 0; i < n; ++i) {
+        double s = 0.0;
+        for (int64_t k = 0; k < n; ++k) s += t[i + k * n] * v[j + k * n];
+        adj[i + j * n] += s;
+      }
+    }
+    return;
+  }
   eigen_dgemm_into(ctx.in_adj[0].data, n, n, n, tmp.data(), n, false,
                    eigenvecs.data(), n, true, 1.0, 1.0);
 }
