@@ -24,6 +24,7 @@ import math
 import os
 import platform
 import pathlib
+import queue
 import re
 import subprocess
 import sys
@@ -32,6 +33,7 @@ import time
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
+import check_batch  # noqa: E402
 import check_status  # noqa: E402
 from corpus_inventory import source_digest, stanc3_good_models  # noqa: E402
 import toolchain  # noqa: E402
@@ -414,7 +416,7 @@ def ledger_verdict(status, points, entry):
 # Replay.
 
 
-def replay_one(path, ctx):
+def replay_one(path, ctx, worker=None, data_file=None):
     source, data = model_input(path, ctx["overrides"], ctx["data"])
     ref = ctx["refs"]["models"].get(path)
     entry = ctx["ledger"].get(path)
@@ -430,15 +432,36 @@ def replay_one(path, ctx):
     if ref["outcome"] in ("ok", "data_fail", "stanc_fail"):
         timeout = (LEDGERED_TIMEOUT if entry and entry.get("status") in
                    ("timeout",) else ctx["timeout"])
-        with tempfile.TemporaryDirectory(prefix="stanc3_good_") as work:
-            data_file = pathlib.Path(work) / "data.json"
+        if worker is not None:
             data_file.write_bytes(blob)
-            status_file = pathlib.Path(work) / "status.jsonl"
-            run = run_process([ctx["check"], source, data_file, "--points",
-                               ",".join(map(str, POINTS)), "--wa-values",
-                               "--status-json", status_file],
-                              timeout)
-            records = check_status.read(status_file)
+            resp, err_kind, detail = worker.request({
+                "id": path,
+                "model": str(source),
+                "data": str(data_file),
+                "points": list(POINTS),
+                "wa_values": True,
+                "jit_bits": False,
+            }, timeout=timeout)
+            if err_kind == "timeout":
+                run = None
+                records = check_status.CheckStatus()
+            elif err_kind is not None:
+                run = (1, "", detail)
+                records = check_status.CheckStatus()
+            else:
+                run = (resp["returncode"], resp["stdout"], resp["stderr"])
+                records = check_batch.status_from_text(
+                    resp.get("status_jsonl", ""))
+        else:
+            with tempfile.TemporaryDirectory(prefix="stanc3_good_") as work:
+                data_path = pathlib.Path(work) / "data.json"
+                data_path.write_bytes(blob)
+                status_file = pathlib.Path(work) / "status.jsonl"
+                run = run_process([ctx["check"], source, data_path, "--points",
+                                   ",".join(map(str, POINTS)), "--wa-values",
+                                   "--status-json", status_file],
+                                  timeout)
+                records = check_status.read(status_file)
     else:
         records = check_status.CheckStatus()
     override = ctx["overrides"].get(path, {})
@@ -450,21 +473,53 @@ def replay_one(path, ctx):
     return path, status, points, details, problem
 
 
-def replay(models, ctx, jobs, verbose=False):
+def replay(models, ctx, jobs, verbose=False, batch=False):
     failures, counts, groups = [], {}, dict.fromkeys(
         ("values", "errors", "not checkable", "ledgered"), 0)
-    with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-        for path, status, points, details, problem in pool.map(
-                lambda p: replay_one(p, ctx), models):
-            counts[status] = counts.get(status, 0) + 1
-            ctx["results"][path] = (status, points, details)
-            if problem:
-                failures.append((path, problem, details))
-            else:
-                groups["values" if status in AGREE_VALUES
-                       else "errors" if status in AGREE_ERRORS
-                       else "not checkable" if status in NOT_CHECKABLE
-                       else "ledgered"] += 1
+
+    def handle(item):
+        path, status, points, details, problem = item
+        counts[status] = counts.get(status, 0) + 1
+        ctx["results"][path] = (status, points, details)
+        if problem:
+            failures.append((path, problem, details))
+        else:
+            groups["values" if status in AGREE_VALUES
+                   else "errors" if status in AGREE_ERRORS
+                   else "not checkable" if status in NOT_CHECKABLE
+                   else "ledgered"] += 1
+
+    if batch:
+        n_workers = max(1, min(jobs, len(models) or 1))
+        with tempfile.TemporaryDirectory(prefix="stanc3_good_batch_") as work:
+            slots = []
+            slot_q = queue.Queue()
+            for w in range(n_workers):
+                slot = (check_batch.BatchWorker([ctx["check"], "--batch"],
+                                                cwd=REPO),
+                        pathlib.Path(work) / f"data_{w}.json")
+                slots.append(slot)
+                slot_q.put(slot)
+
+            def run_batch(p):
+                worker, data_file = slot_q.get()
+                try:
+                    return replay_one(p, ctx, worker=worker,
+                                      data_file=data_file)
+                finally:
+                    slot_q.put((worker, data_file))
+
+            try:
+                with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+                    for item in pool.map(run_batch, models):
+                        handle(item)
+            finally:
+                for worker, _ in slots:
+                    worker.close()
+    else:
+        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+            for item in pool.map(lambda p: replay_one(p, ctx), models):
+                handle(item)
     for path, problem, details in failures:
         print(f"FAIL {path}: {problem}")
         for line in details[:12]:
@@ -777,6 +832,8 @@ def main(argv=None):
     ap.add_argument("--filter", default="",
                     help="substring of the model path")
     ap.add_argument("--jobs", type=int, default=max(1, (os.cpu_count() or 8) - 4))
+    ap.add_argument("--batch", action="store_true",
+                    help="reuse persistent stanli_check --batch worker(s)")
     ap.add_argument("--timeout", type=float, default=TIMEOUT)
     ap.add_argument("--update-ledger", action="store_true",
                     help="rewrite the ledger from this run (whole corpus only)")
@@ -837,7 +894,7 @@ def main(argv=None):
     if not ctx["check"].exists():
         print(f"FAIL no stanli_check at {ctx['check']}")
         return 1
-    failures = replay(selected, ctx, args.jobs, args.times)
+    failures = replay(selected, ctx, args.jobs, args.times, batch=args.batch)
     if args.times:
         for path, sec in sorted(ctx["seconds"].items(),
                                 key=lambda kv: -kv[1])[:15]:
