@@ -559,8 +559,9 @@ bool build_block_binary(const Target& target, mj::OwnedExecMem& mem, bool fma,
       cb_void<VecKit&, Value, Value, Value, Value, Value>(sw));
 }
 
-template <typename EmitLane>
-void emit_cold_lanes_core(VecKit& vk, Value ok, EmitLane&& emit_lane) {
+template <typename EmitLane, typename InitCold = std::nullptr_t>
+void emit_cold_lanes_core(VecKit& vk, Value ok, EmitLane&& emit_lane,
+                          InitCold&& init_cold = nullptr) {
   auto& b = vk.b;
   const Block cold = b.block();
   const Block cont = b.block();
@@ -568,6 +569,8 @@ void emit_cold_lanes_core(VecKit& vk, Value ok, EmitLane&& emit_lane) {
   b.br_cond(b.all(ok), cont, {}, cold, {});
 
   b.set_block(cold);
+  if constexpr (!std::is_same_v<std::decay_t<InitCold>, std::nullptr_t>)
+    init_cold();
   for (int lane = 0; lane < vk.W; ++lane) {
     const Value lane_ok = b.extract(b.bitcast(ok, Type::I64V), lane);
     const Block fix = b.block();
@@ -607,20 +610,24 @@ void emit_cold_lanes_cb(VecKit& vk, Value out, Value i, Value xv, Value ok,
                         Value fb, const void* default_fn) {
   auto& b = vk.b;
   Value use_default{};
-  emit_cold_lanes_core(vk, ok, [&](int lane) {
-    if (!use_default.valid()) use_default = b.cmp(Cond::Eq, fb, b.ci64(0));
-    const Block def_b = b.block(), cb_b = b.block(),
-                store_b = b.block({Type::F64});
-    const Value x = b.extract(xv, lane);
-    b.br_cond(use_default, def_b, {}, cb_b, {});
-    b.set_block(def_b);
-    b.br(store_b, {b.call(default_fn, kSigLibmUnary, {x}, /*nomem=*/true)});
-    b.set_block(cb_b);
-    b.br(store_b, {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
-                          kSigCbUnary, {fb, x}, /*nomem=*/true)});
-    b.set_block(store_b);
-    b.store_idx(b.param(store_b, 0), out, b.add(i, b.ci64(lane)), 3, kOutTag);
-  });
+  emit_cold_lanes_core(
+      vk, ok,
+      [&](int lane) {
+        const Block def_b = b.block(), cb_b = b.block(),
+                    store_b = b.block({Type::F64});
+        const Value x = b.extract(xv, lane);
+        b.br_cond(use_default, def_b, {}, cb_b, {});
+        b.set_block(def_b);
+        b.br(store_b, {b.call(default_fn, kSigLibmUnary, {x}, /*nomem=*/true)});
+        b.set_block(cb_b);
+        b.br(store_b,
+             {b.call(reinterpret_cast<const void*>(&call_fallback_unary),
+                     kSigCbUnary, {fb, x}, /*nomem=*/true)});
+        b.set_block(store_b);
+        b.store_idx(b.param(store_b, 0), out, b.add(i, b.ci64(lane)), 3,
+                    kOutTag);
+      },
+      [&] { use_default = b.cmp(Cond::Eq, fb, b.ci64(0)); });
 }
 
 template <typename FastFn, typename ColdFn>
