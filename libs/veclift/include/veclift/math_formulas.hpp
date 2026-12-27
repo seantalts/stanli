@@ -470,6 +470,39 @@ VECLIFT_MATH_INLINE typename Ops::M hi_le(Ops& o, typename Ops::F x,
   return o.cmp_lt(x, o.f(math_formulas::bits_double(uint64_t{hw + 1} << 32)));
 }
 
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F lgamma_small_a(Ops& o, typename Ops::F y,
+                                                   typename Ops::F z) noexcept {
+  const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);
+  const auto pa2 =
+      o.mul(z, math_formulas::horner_plain<mt::kLgammaA, 1, 2, 6>(o, z));
+  return o.sub(o.add(o.mul(y, pa1), pa2), o.mul(o.f(0.5), y));
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F lgamma_small_t(Ops& o, typename Ops::F y,
+                                                   typename Ops::F z) noexcept {
+  const auto w = o.mul(z, y);
+  const auto pt1 = math_formulas::horner_plain<mt::kLgammaT, 0, 3, 5>(o, w);
+  const auto pt2 = math_formulas::horner_plain<mt::kLgammaT, 1, 3, 5>(o, w);
+  const auto pt3 = math_formulas::horner_plain<mt::kLgammaT, 2, 3, 5>(o, w);
+  return o.add(
+      o.f(mt::kLgammaTF),
+      o.sub(o.mul(z, pt1),
+            o.sub(o.f(mt::kLgammaTT), o.mul(w, o.add(pt2, o.mul(y, pt3))))));
+}
+
+template <typename Ops>
+VECLIFT_MATH_INLINE typename Ops::F lgamma_small_u(Ops& o,
+                                                   typename Ops::F y) noexcept {
+  const auto pu =
+      o.mul(y, math_formulas::horner_plain<mt::kLgammaU, 0, 1, 6>(o, y));
+  const auto pv =
+      o.add(o.f(1.0),
+            o.mul(y, math_formulas::horner_plain<mt::kLgammaV, 0, 1, 5>(o, y)));
+  return o.add(o.mul(o.f(-0.5), y), o.div(pu, pv));
+}
+
 // lgamma(x) for [min_norm, 2) using plain ops (matches C++ bit-for-bit).
 // When Ops::kScalarShortCircuit is true (scalar C++), uses integer high-word
 // comparisons and short-circuits log_normal for x >= 0.9 to match branchy
@@ -509,51 +542,14 @@ VECLIFT_MATH_INLINE typename Ops::F lgamma_small(Ops& o,
     r0 = o.sel(lo, o.neg(math_formulas::log_normal(o, x_safe)), o.f(0.0));
   }
   if constexpr (Ops::kScalarShortCircuit) {
-    if (i0) {
-      const auto z = o.mul(y, y);
-      const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);
-      const auto pa2 =
-          o.mul(z, math_formulas::horner_plain<mt::kLgammaA, 1, 2, 6>(o, z));
-      return o.add(r0, o.sub(o.add(o.mul(y, pa1), pa2), o.mul(o.f(0.5), y)));
-    }
-    if (i1) {
-      const auto z = o.mul(y, y);
-      const auto w = o.mul(z, y);
-      const auto pt1 = math_formulas::horner_plain<mt::kLgammaT, 0, 3, 5>(o, w);
-      const auto pt2 = math_formulas::horner_plain<mt::kLgammaT, 1, 3, 5>(o, w);
-      const auto pt3 = math_formulas::horner_plain<mt::kLgammaT, 2, 3, 5>(o, w);
-      return o.add(r0,
-                   o.add(o.f(mt::kLgammaTF),
-                         o.sub(o.mul(z, pt1),
-                               o.sub(o.f(mt::kLgammaTT),
-                                     o.mul(w, o.add(pt2, o.mul(y, pt3)))))));
-    }
-    const auto pu =
-        o.mul(y, math_formulas::horner_plain<mt::kLgammaU, 0, 1, 6>(o, y));
-    const auto pv = o.add(
-        o.f(1.0),
-        o.mul(y, math_formulas::horner_plain<mt::kLgammaV, 0, 1, 5>(o, y)));
-    return o.add(r0, o.add(o.mul(o.f(-0.5), y), o.div(pu, pv)));
+    if (i0) return o.add(r0, math_formulas::lgamma_small_a(o, y, o.mul(y, y)));
+    if (i1) return o.add(r0, math_formulas::lgamma_small_t(o, y, o.mul(y, y)));
+    return o.add(r0, math_formulas::lgamma_small_u(o, y));
   }
   const auto z = o.mul(y, y);
-  const auto pa1 = math_formulas::horner_plain<mt::kLgammaA, 0, 2, 6>(o, z);
-  const auto pa2 =
-      o.mul(z, math_formulas::horner_plain<mt::kLgammaA, 1, 2, 6>(o, z));
-  const auto ra = o.sub(o.add(o.mul(y, pa1), pa2), o.mul(o.f(0.5), y));
-  const auto w = o.mul(z, y);
-  const auto pt1 = math_formulas::horner_plain<mt::kLgammaT, 0, 3, 5>(o, w);
-  const auto pt2 = math_formulas::horner_plain<mt::kLgammaT, 1, 3, 5>(o, w);
-  const auto pt3 = math_formulas::horner_plain<mt::kLgammaT, 2, 3, 5>(o, w);
-  const auto rt = o.add(
-      o.f(mt::kLgammaTF),
-      o.sub(o.mul(z, pt1),
-            o.sub(o.f(mt::kLgammaTT), o.mul(w, o.add(pt2, o.mul(y, pt3))))));
-  const auto pu =
-      o.mul(y, math_formulas::horner_plain<mt::kLgammaU, 0, 1, 6>(o, y));
-  const auto pv =
-      o.add(o.f(1.0),
-            o.mul(y, math_formulas::horner_plain<mt::kLgammaV, 0, 1, 5>(o, y)));
-  const auto ru = o.add(o.mul(o.f(-0.5), y), o.div(pu, pv));
+  const auto ra = math_formulas::lgamma_small_a(o, y, z);
+  const auto rt = math_formulas::lgamma_small_t(o, y, z);
+  const auto ru = math_formulas::lgamma_small_u(o, y);
   return o.add(r0, o.sel(i0, ra, o.sel(i1, rt, ru)));
 }
 
