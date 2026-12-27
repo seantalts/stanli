@@ -303,14 +303,31 @@ void div_bwd(KernelCtx& ctx) {
   }
 }
 
-// Scalar libm per element, like the transcendental unaries: stan-math's
-// vectorized pow applies its scalar op elementwise, so packet math would
-// break bitwise parity. Partials route through adjoint_rules.hpp::pow_rule.
+// Route large vector-base pow calls through block_math; scalar-base and short
+// calls remain scalar libm.
 void pow_fwd(KernelCtx& ctx) {
   const bool s0 = scal(ctx, 0), s1 = scal(ctx, 1);
-  for (int64_t i = 0; i < ctx.out.len; ++i)
-    ctx.out.data[i] =
-        std::pow(ctx.in[0].data[s0 ? 0 : i], ctx.in[1].data[s1 ? 0 : i]);
+  const int64_t n = ctx.out.len;
+  const double* a = ctx.in[0].data;
+  const double* b = ctx.in[1].data;
+  double* out = ctx.out.data;
+  constexpr int64_t kMaxChunk = 1 << 20;
+  if (!s0 && n >= 16 &&
+      (n <= kMaxChunk ||
+       ((a == out || !dense_blas::buffers_overlap(a, n, out, n)) &&
+        (s1 || b == out || !dense_blas::buffers_overlap(b, n, out, n))))) {
+    const double b0 = s1 ? b[0] : 0.0;
+    for (int64_t off = 0; off < n; off += kMaxChunk) {
+      const int m = static_cast<int>(std::min(kMaxChunk, n - off));
+      if (s1)
+        stanli::block_math::block_pow_scalar_exp(a + off, b0, out + off, m);
+      else
+        stanli::block_math::block_pow(a + off, b + off, out + off, m);
+    }
+    return;
+  }
+  for (int64_t i = 0; i < n; ++i)
+    out[i] = std::pow(a[s0 ? 0 : i], b[s1 ? 0 : i]);
 }
 void pow_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data && !ctx.in_adj[1].data) return;
