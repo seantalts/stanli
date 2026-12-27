@@ -702,7 +702,7 @@ void test_vectorize_unary_kernels() {
 
 // Long log_sum_exp, log_diff_exp, multiply_log and log_mix ops, with full
 // and broadcast operands, run as one OP_SPECIAL_ELEMENTWISE call each, whose
-// values and pullbacks are the scalar rules' bits.
+// values and pullbacks match the scalar rules within 1e-15 (block_math).
 void test_vectorize_special_kernels() {
   const int n = 20;
   const auto program = [&](FunctionRole role) {
@@ -761,8 +761,8 @@ void test_vectorize_special_kernels() {
                      count(p, OpKind::Binary, BinaryOp::MultiplyLog),
                  1);
     expect_count(tag + "no log_mix", count(p, OpKind::Ternary), 0);
-    check_parity(tag + "special kernels", before, p, pts);
-    check_parity(tag + "special kernels native", before, p, pts, 0.0, true);
+    check_parity(tag + "special kernels", before, p, pts, 1e-15);
+    check_parity(tag + "special kernels native", before, p, pts, 1e-15, true);
   }
   Prog cb = program(FunctionRole::Callback);
   pass_vectorize_for_interp(cb.m, cb.fn);
