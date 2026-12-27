@@ -49,41 +49,47 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
   walk_regions(m, m.functions[fn_idx].body,
                [&](RegionId r) { regions.push_back(r); });
   for (RegionId r : regions) {
-    std::unordered_map<uint32_t, vector<size_t>> at;
     const vector<OpId>& ops = m.region(r).ops;
+    vector<vector<size_t>> at(m.types.size());
+    vector<uint32_t> at_keys;
     for (size_t p = 0; p < ops.size(); ++p) {
       const Op op = m.op(ops[p]);
-      if (op.kind == OpKind::TargetAdd && op.n_in == 1 && f64(m, m.in(op, 0)))
-        at[m.in(op, 0).v].push_back(p);
+      if (op.kind == OpKind::TargetAdd && op.n_in == 1 && f64(m, m.in(op, 0))) {
+        const uint32_t vid = m.in(op, 0).v;
+        if (at[vid].empty()) at_keys.push_back(vid);
+        at[vid].push_back(p);
+      }
     }
-    std::unordered_map<size_t, vector<OpId>> replace;
-    std::unordered_set<size_t> gone;
-    for (const auto& e : at) {
-      if (e.second.size() < 2) continue;
-      const ValueId v{e.first};
-      const double k = (double)e.second.size();
+    vector<vector<OpId>> replace(ops.size());
+    vector<uint8_t> gone(ops.size(), 0);
+    bool any_replace = false;
+    for (uint32_t vid : at_keys) {
+      const vector<size_t>& positions = at[vid];
+      if (positions.size() < 2) continue;
+      const ValueId v{vid};
+      const double k = (double)positions.size();
       const auto kc = new_const(m, Type::scalar(), &k);
       Type pt = m.type(v);
       pt.flags = (uint8_t)(pt.flags & kStaticVar);
       const ValueId prod = add_value(m, pt);
       const OpId mul = add_op(m, OpKind::Binary, (uint16_t)BinaryOp::Mul,
                               {v, kc.second}, {prod});
-      const OpId first = ops[e.second[0]];
+      const OpId first = ops[positions[0]];
       const OpId ta =
           add_op(m, OpKind::TargetAdd, 0, {prod}, {}, 0, 0, m.op(first).flags);
-      replace[e.second[0]] = {kc.first, mul, ta};
-      for (size_t q = 1; q < e.second.size(); ++q) gone.insert(e.second[q]);
-      if (stats) stats->target_terms_scaled += (int)e.second.size() - 1;
+      replace[positions[0]] = {kc.first, mul, ta};
+      any_replace = true;
+      for (size_t q = 1; q < positions.size(); ++q) gone[positions[q]] = 1;
+      if (stats) stats->target_terms_scaled += (int)positions.size() - 1;
     }
-    if (replace.empty()) continue;
+    if (!any_replace) continue;
     vector<OpId> out;
     for (size_t p = 0; p < ops.size(); ++p) {
-      if (gone.count(p)) continue;
-      const auto it = replace.find(p);
-      if (it == replace.end())
+      if (gone[p]) continue;
+      if (replace[p].empty())
         out.push_back(ops[p]);
       else
-        out.insert(out.end(), it->second.begin(), it->second.end());
+        out.insert(out.end(), replace[p].begin(), replace[p].end());
     }
     m.region(r).ops = std::move(out);
   }
@@ -125,13 +131,13 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
   // that a vector call could stand for compute their terms the same way, so
   // the terms are equally deep; a term that a value carried from trip to
   // trip reaches is deeper on every trip.
-  std::unordered_map<uint32_t, int64_t> depth;
+  vector<int64_t> depth(m.num_ops(), -1);
   for (OpId oi : ops) {
     int64_t d = 0;
     const Op op = m.op(oi);
     for (int k = 0; k < op.n_in; ++k) {
-      const auto it = depth.find(I.def(m.in(op, k)).v);
-      if (it != depth.end()) d = std::max(d, it->second + 1);
+      const OpId dv = I.def(m.in(op, k));
+      if (dv.valid() && depth[dv.v] >= 0) d = std::max(d, depth[dv.v] + 1);
     }
     depth[oi.v] = d;
   }
@@ -170,8 +176,8 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
   }
   close();
   if (runs.empty()) return 0;
-  std::unordered_map<size_t, vector<OpId>> replace;
-  std::unordered_set<size_t> gone;
+  vector<vector<OpId>> replace(ops.size());
+  vector<uint8_t> gone(ops.size(), 0);
   for (const Run& run : runs) {
     uint8_t flags = 0;
     for (ValueId t : run.terms)
@@ -232,18 +238,17 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
     const OpId last = ops[run.at.back()];
     emitted.push_back(
         add_op(m, OpKind::TargetAdd, 0, {total}, {}, 0, 0, m.op(last).flags));
-    for (size_t k = 0; k + 1 < run.at.size(); ++k) gone.insert(run.at[k]);
+    for (size_t k = 0; k + 1 < run.at.size(); ++k) gone[run.at[k]] = 1;
     replace[run.at.back()] = std::move(emitted);
     if (stats) stats->target_terms_summed += (int)run.terms.size();
   }
   vector<OpId> out;
   for (size_t p = 0; p < ops.size(); ++p) {
-    if (gone.count(p)) continue;
-    const auto it = replace.find(p);
-    if (it == replace.end())
+    if (gone[p]) continue;
+    if (replace[p].empty())
       out.push_back(ops[p]);
     else
-      out.insert(out.end(), it->second.begin(), it->second.end());
+      out.insert(out.end(), replace[p].begin(), replace[p].end());
   }
   m.region(body).ops = std::move(out);
   return (int)runs.size();
@@ -254,7 +259,8 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
   const FnInfo I = analyze(m, fn_idx);
   vector<uint8_t> drop(m.num_ops(), 0);
   // op -> ops to emit in its place (the fused kernel, maybe a constant).
-  std::unordered_map<uint32_t, vector<OpId>> replace;
+  vector<vector<OpId>> replace(m.num_ops());
+  bool any_replace = false;
   Remap rm;
   int fused = 0;
   // `j` is the jitter if it is a scalar F64 that the kernel at `ki` can
@@ -510,22 +516,22 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
     if (!pre.empty()) {
       pre.push_back(ki);
       replace[ki.v] = std::move(pre);
+      any_replace = true;
     }
     ++fused;
   }
   if (fused) {
-    if (!replace.empty()) {
+    if (any_replace) {
       vector<RegionId> regions;
       walk_regions(m, m.functions[fn_idx].body,
                    [&](RegionId r) { regions.push_back(r); });
       for (RegionId r : regions) {
         vector<OpId> ops;
         for (OpId oi : m.region(r).ops) {
-          const auto it = replace.find(oi.v);
-          if (it == replace.end())
+          if (oi.v >= replace.size() || replace[oi.v].empty())
             ops.push_back(oi);
           else
-            ops.insert(ops.end(), it->second.begin(), it->second.end());
+            ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
         }
         m.region(r).ops = std::move(ops);
       }
@@ -587,11 +593,9 @@ namespace {
 // False when the op is not one of these or some trip's value is not
 // defined (an index out of range, a cast that would throw).
 bool trip_values(const Module& m, const FnInfo& I, const Op& op, ValueId iv,
-                 int64_t lo, int64_t trip,
-                 std::unordered_map<uint32_t, vector<double>>& known) {
+                 int64_t lo, int64_t trip, vector<vector<double>>& known) {
   auto of = [&](ValueId v) -> const vector<double>* {
-    const auto it = known.find(v.v);
-    if (it != known.end()) return &it->second;
+    if (!known[v.v].empty()) return &known[v.v];
     vector<double> x((size_t)trip);
     double c;
     if (v == iv) {
@@ -784,7 +788,11 @@ namespace pass_detail {
 // scales them. Returns the number of loops rewritten.
 int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
   const FnInfo I = analyze(m, fn_idx);
-  std::unordered_map<uint32_t, vector<OpId>> replace;
+  const size_t n_orig_ops = m.num_ops();
+  const size_t n_orig_vals = m.types.size();
+  vector<vector<OpId>> replace(n_orig_ops);
+  vector<uint8_t> has_replace(n_orig_ops, 0);
+  int n_replaced = 0;
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
     int64_t lo, hi;
@@ -796,7 +804,7 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
     const Region& body = m.region(loop, 0);
     if (body.args.size() != 1 || body.ops.empty()) continue;
     const ValueId iv = body.args[0];
-    std::unordered_map<uint32_t, vector<double>> known;
+    vector<vector<double>> known(n_orig_vals);
     // Data-only ops first, then the term, alone or as the then branch of
     // an If on them whose else branch is empty.
     const vector<OpId>& bops = body.ops;
@@ -809,9 +817,9 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
     const Op at = m.op(bops[pos]);
     if (pos + 2 == bops.size() && at.kind == OpKind::If && at.n_out == 0 &&
         at.n_regions == 2 && m.region(at, 1).ops.size() == 1) {
-      const auto it = known.find(m.in(at, 0).v);
-      if (it == known.end()) continue;
-      taken = it->second;
+      const uint32_t cv = m.in(at, 0).v;
+      if (cv >= known.size() || known[cv].empty()) continue;
+      taken = known[cv];
       const vector<OpId>& then = m.region(at, 0).ops;
       if (then.empty() || m.op(then.back()).kind != OpKind::Yield ||
           m.op(then.back()).n_in != 0)
@@ -824,7 +832,7 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
     // other, and end in its one TargetAdd.
     vector<OpId> moved;
     OpId target{};
-    std::unordered_set<uint32_t> inside;
+    vector<uint8_t> inside(n_orig_vals, 0);
     bool ok = !tops.empty();
     for (OpId oi : tops) {
       const Op op = m.op(oi);
@@ -835,8 +843,8 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
       for (int k = 0; ok && k < op.n_in; ++k) {
         const ValueId v = m.in(op, k);
         const RegionId r = I.region_of(v);
-        ok =
-            inside.count(v.v) || (r.valid() && !I.within(r, loop.region_id(0)));
+        ok = (v.v < inside.size() && inside[v.v]) ||
+             (r.valid() && !I.within(r, loop.region_id(0)));
       }
       if (!ok) break;
       if (op.kind == OpKind::TargetAdd) {
@@ -848,7 +856,7 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
         ok = false;
         break;
       }
-      for (int j = 0; j < op.n_out; ++j) inside.insert(m.out(op, j).v);
+      for (int j = 0; j < op.n_out; ++j) inside[m.out(op, j).v] = 1;
       moved.push_back(oi);
     }
     if (!ok || !target.valid()) continue;
@@ -875,25 +883,26 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
       }
     }
     replace[li.v] = std::move(ops);
+    has_replace[li.v] = 1;
+    ++n_replaced;
     if (stats) stats->target_terms_scaled += (int)std::max<int64_t>(k - 1, 0);
   }
-  if (replace.empty()) return 0;
+  if (!n_replaced) return 0;
   vector<RegionId> regions;
   walk_regions(m, m.functions[fn_idx].body,
                [&](RegionId r) { regions.push_back(r); });
   for (RegionId r : regions) {
     vector<OpId> ops;
     for (OpId oi : m.region(r).ops) {
-      const auto it = replace.find(oi.v);
-      if (it == replace.end())
+      if (oi.v >= has_replace.size() || !has_replace[oi.v])
         ops.push_back(oi);
       else
-        ops.insert(ops.end(), it->second.begin(), it->second.end());
+        ops.insert(ops.end(), replace[oi.v].begin(), replace[oi.v].end());
     }
     m.region(r).ops = std::move(ops);
   }
   dead_code(m, fn_idx);
-  return (int)replace.size();
+  return n_replaced;
 }
 }  // namespace pass_detail
 namespace {
@@ -1591,7 +1600,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         // Prevent opposite-sign B2 MultiplyLog pullbacks on the same active
         // invariant `inv` from overflowing to (+Inf) + (-Inf) = NaN when `inv`
         // is near DBL_MIN (where trip-by-trip cancellation stayed finite).
-        std::unordered_map<uint32_t, uint8_t> active_lmult_signs;
+        vector<uint8_t> active_lmult_signs(m.types.size(), 0);
         for (const TargetEntry& te : entries) {
           if (!te.accepted) continue;
           for (const HoistedTerm& ht : te.local_hoisted) {
@@ -1649,8 +1658,9 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
   };
   auto is_var = [&](ValueId v) { return (m.type(v).flags & kStaticVar) != 0; };
 
-  std::unordered_map<uint32_t, vector<OpId>> pre_loop_ops;
-  std::unordered_map<uint32_t, vector<OpId>> replace_target;
+  vector<vector<OpId>> pre_loop_ops(m.num_ops());
+  vector<vector<OpId>> replace_target(m.num_ops());
+  vector<uint8_t> has_replace_target(m.num_ops(), 0);
   int total_folded = 0;
 
   bool needs_fn_comp = false;
@@ -1711,7 +1721,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       }
       pre.push_back(add_op(m, OpKind::TargetAdd, 0, {term}, {}, 0, 0, hflags));
     }
-    pre_loop_ops.emplace(plan.loop_op.v, std::move(pre));
+    pre_loop_ops[plan.loop_op.v] = std::move(pre);
 
     for (const TargetRewrite& tr : plan.target_rewrites) {
       vector<OpId> seq;
@@ -1792,7 +1802,8 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
         seq.push_back(add_op(m, OpKind::TargetAdd, 0, {rebuilt[0]}, {}, 0, 0,
                              tr.flags | fn_comp_flag));
       }
-      replace_target.emplace(tr.target_op.v, std::move(seq));
+      replace_target[tr.target_op.v] = std::move(seq);
+      has_replace_target[tr.target_op.v] = 1;
     }
   }
 
@@ -1802,13 +1813,13 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
     vector<OpId> ops;
     ops.reserve(m.region(r).ops.size());
     for (OpId oi : m.region(r).ops) {
-      auto pit = pre_loop_ops.find(oi.v);
-      if (pit != pre_loop_ops.end()) {
-        ops.insert(ops.end(), pit->second.begin(), pit->second.end());
+      if (oi.v < pre_loop_ops.size() && !pre_loop_ops[oi.v].empty()) {
+        ops.insert(ops.end(), pre_loop_ops[oi.v].begin(),
+                   pre_loop_ops[oi.v].end());
       }
-      auto rit = replace_target.find(oi.v);
-      if (rit != replace_target.end()) {
-        ops.insert(ops.end(), rit->second.begin(), rit->second.end());
+      if (oi.v < has_replace_target.size() && has_replace_target[oi.v]) {
+        ops.insert(ops.end(), replace_target[oi.v].begin(),
+                   replace_target[oi.v].end());
       } else {
         if (fn_comp_flag && m.op(oi).kind == OpKind::TargetAdd) {
           m.or_op_flags(oi, fn_comp_flag);
@@ -1990,7 +2001,8 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
     int64_t N = 0;
   };
   vector<CarriedPlan> plans;
-  std::unordered_set<uint32_t> touched_parents;
+  vector<uint8_t> touched_parent_seen(m.regions.size(), 0);
+  vector<uint32_t> touched_parents;
 
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
@@ -2065,12 +2077,15 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
     }
     plan.N = N;
     plans.push_back(plan);
-    touched_parents.insert(parent_r.v);
+    if (!touched_parent_seen[parent_r.v]) {
+      touched_parent_seen[parent_r.v] = 1;
+      touched_parents.push_back(parent_r.v);
+    }
   }
   if (plans.empty()) return 0;
   if (slice_ev) slice_ev->reset();
 
-  std::unordered_map<uint32_t, const CarriedPlan*> by_loop;
+  vector<const CarriedPlan*> by_loop(m.num_ops(), nullptr);
   for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
 
   Builder b(m);
@@ -2080,12 +2095,12 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
     m.region(pr).ops.clear();
     b.set_region(pr);
     for (OpId oi : orig_ops) {
-      auto it = by_loop.find(oi.v);
-      if (it == by_loop.end()) {
+      const CarriedPlan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
+      if (!pp) {
         m.region(pr).ops.push_back(oi);
         continue;
       }
-      const CarriedPlan& p = *it->second;
+      const CarriedPlan& p = *pp;
       const ValueId scaled =
           b.binary(BinaryOp::Mul, b.constant((double)p.N), p.term);
       double init_c = 0.0;
@@ -2145,7 +2160,8 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
     vector<vector<ValueId>> disjuncts;
   };
   vector<OrPlan> plans;
-  std::unordered_set<uint32_t> touched_parents;
+  vector<uint8_t> touched_parent_seen(m.regions.size(), 0);
+  vector<uint32_t> touched_parents;
 
   {
     for (OpId li : I.ops) {
@@ -2293,14 +2309,17 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
       }
       if (!ok) continue;
       plans.push_back(std::move(plan));
-      touched_parents.insert(parent_r.v);
+      if (!touched_parent_seen[parent_r.v]) {
+        touched_parent_seen[parent_r.v] = 1;
+        touched_parents.push_back(parent_r.v);
+      }
     }
   }
 
   if (plans.empty()) return 0;
   slice_ev.reset();
 
-  std::unordered_map<uint32_t, const OrPlan*> by_loop;
+  vector<const OrPlan*> by_loop(m.num_ops(), nullptr);
   for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
 
   Builder b(m);
@@ -2333,12 +2352,12 @@ int fold_bool_or_reduction_loops(Module& m, const PassOptions& /*opt*/,
     m.region(pr).ops.clear();
     b.set_region(pr);
     for (OpId oi : orig_ops) {
-      auto it = by_loop.find(oi.v);
-      if (it == by_loop.end()) {
+      const OrPlan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
+      if (!pp) {
         m.region(pr).ops.push_back(oi);
         continue;
       }
-      const OrPlan& p = *it->second;
+      const OrPlan& p = *pp;
       if (p.always_true) {
         b.emit(OpKind::Copy, 0, {const_i1(true)}, {p.orig_out});
         continue;
@@ -2392,7 +2411,7 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
 
   // Map region -> owning If condition (to avoid re-guarding an already-guarded
   // loop).
-  std::unordered_map<uint32_t, ValueId> else_arm_cond;
+  vector<ValueId> else_arm_cond(m.regions.size());
   walk_regions(m, fn_body, [&](RegionId r) {
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
@@ -2425,7 +2444,8 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     vector<OpId> inv_ops;
   };
   vector<GuardPlan> plans;
-  std::unordered_set<uint32_t> touched_parents;
+  vector<uint8_t> touched_parent_seen(m.regions.size(), 0);
+  vector<uint32_t> touched_parents;
 
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
@@ -2447,8 +2467,6 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       continue;
 
     const ValueId iv = body.args[0];
-    std::unordered_set<uint32_t> uses_iv;
-    uses_iv.insert(iv.v);
 
     int n_ta = 0;
     OpId ta_oi{};
@@ -2459,7 +2477,7 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::TargetAdd) {
         if (++n_ta > 1 || op.n_in != 1 || len(m, m.in(op, 0)) != 1 ||
-            !f64(m, m.in(op, 0)) || uses_iv.count(m.in(op, 0).v)) {
+            !f64(m, m.in(op, 0)) || m.in(op, 0) == iv) {
           ok = false;
           break;
         }
@@ -2472,7 +2490,7 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
         break;
       }
       for (int j = 0; j < op.n_in; ++j) {
-        if (uses_iv.count(m.in(op, j).v)) {
+        if (m.in(op, j) == iv) {
           ok = false;
           break;
         }
@@ -2485,8 +2503,8 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     const Op ta_op = m.op(ta_oi);
     const ValueId term = m.in(ta_op, 0);
     // Skip if already the cold else-arm fallback of `If (|term| <= bound)`.
-    if (auto it = else_arm_cond.find(parent_r.v); it != else_arm_cond.end()) {
-      const OpId cd = I.def(it->second);
+    if (else_arm_cond[parent_r.v].valid()) {
+      const OpId cd = I.def(else_arm_cond[parent_r.v]);
       if (cd.valid()) {
         const Op cop = m.op(cd);
         if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Le &&
@@ -2530,12 +2548,15 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     plan.term = term;
     plan.inv_ops = std::move(inv_ops);
     plans.push_back(std::move(plan));
-    touched_parents.insert(parent_r.v);
+    if (!touched_parent_seen[parent_r.v]) {
+      touched_parent_seen[parent_r.v] = 1;
+      touched_parents.push_back(parent_r.v);
+    }
   }
 
   if (plans.empty()) return 0;
 
-  std::unordered_map<uint32_t, const GuardPlan*> by_loop;
+  vector<const GuardPlan*> by_loop(m.num_ops(), nullptr);
   for (const auto& p : plans) by_loop[p.loop_oi.v] = &p;
 
   Builder b(m);
@@ -2545,12 +2566,12 @@ int pass_guard_inv_target_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     m.region(pr).ops.clear();
     b.set_region(pr);
     for (OpId oi : orig_ops) {
-      auto it = by_loop.find(oi.v);
-      if (it == by_loop.end()) {
+      const GuardPlan* pp = oi.v < by_loop.size() ? by_loop[oi.v] : nullptr;
+      if (!pp) {
         m.region(pr).ops.push_back(oi);
         continue;
       }
-      const GuardPlan& p = *it->second;
+      const GuardPlan& p = *pp;
       for (OpId inv_oi : p.inv_ops) m.region(pr).ops.push_back(inv_oi);
       const double safe_bound = kMaxSafeScaledAbs / (double)p.N;
       const ValueId abs_t = b.unary(UnaryOp::Fabs, p.term);
@@ -2763,7 +2784,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
     for (RegionId r : regs) {
       if (changed) break;
       const auto rops = m.region(r).ops;
-      std::unordered_map<uint32_t, size_t> pos;
+      vector<size_t> pos(m.num_ops(), ~size_t{0});
       for (size_t p = 0; p < rops.size(); ++p) pos[rops[p].v] = p;
       for (size_t p = 0; p < rops.size() && !changed; ++p) {
         const Op ta = m.op(rops[p]);
@@ -2774,7 +2795,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
         if (!safe_to_split(safe_to_split, I, v, r, 0, &has_loop) || !has_loop)
           continue;
         const OpId d = I.def(v);
-        const size_t dp = pos.at(d.v);
+        const size_t dp = pos[d.v];
         if (!no_barrier(r, dp, p)) continue;
         const uint8_t ta_flags = (uint8_t)(ta.flags | kCompensated | kEffect);
         const Op dop = m.op(d);
@@ -2782,21 +2803,20 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
         OpId loop_oi;
         ReduceLoopShape sh;
         if (is_twosum_add(I, d, r, &loop_oi, &sh)) {
-          const size_t lp = pos.at(loop_oi.v);
+          const size_t lp = pos[loop_oi.v];
           if (!no_barrier(r, lp, p)) continue;
           const Op lop = m.op(loop_oi);
           const RegionId old_br = lop.region_id(0);
           const ValueId lo = m.in(lop, 0), hi = m.in(lop, 1);
           const ValueId iv = m.region(old_br).args[0];
           const ValueId term = sh.carries[0].term;
-          std::unordered_set<uint32_t> red_set;
-          for (OpId roi : sh.reduction_ops) red_set.insert(roi.v);
+          vector<uint8_t> red_set(m.num_ops(), 0);
+          for (OpId roi : sh.reduction_ops) red_set[roi.v] = 1;
           const RegionId new_br{(uint32_t)m.regions.size()};
           m.regions.emplace_back();
           m.region(new_br).args = {iv};
           for (OpId boi : m.region(old_br).ops) {
-            if (red_set.count(boi.v) || m.op(boi).kind == OpKind::Yield)
-              continue;
+            if (red_set[boi.v] || m.op(boi).kind == OpKind::Yield) continue;
             m.region(new_br).ops.push_back(boi);
           }
           m.region(new_br).ops.push_back(
@@ -2868,7 +2888,7 @@ int pass_sink_target_add_twosum(Module& m, uint32_t fn_idx) {
             first = b;
             second = a;
           } else if (la && lb) {
-            const size_t pa = pos.at(I.def(a).v), pb = pos.at(I.def(b).v);
+            const size_t pa = pos[I.def(a).v], pb = pos[I.def(b).v];
             if (pb < pa) {
               first = b;
               second = a;
@@ -2920,7 +2940,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
   constexpr double kInf = std::numeric_limits<double>::infinity();
   constexpr int kMaxDepth = 32;
   const Function& fn = m.functions.at(fn_idx);
-  std::unordered_map<uint32_t, double> memo;
+  vector<double> memo(m.types.size(), -2.0);
 
   auto is_result = [&](ValueId v) -> bool {
     for (ValueId r : fn.results)
@@ -2969,8 +2989,7 @@ double max_seed_bound(const Module& m, uint32_t fn_idx, const FnInfo& I,
 
   auto bound_of = [&](auto&& self, ValueId v, int depth) -> double {
     if (depth > kMaxDepth || is_result(v)) return kInf;
-    const auto it = memo.find(v.v);
-    if (it != memo.end()) return it->second < 0.0 ? kInf : it->second;
+    if (memo[v.v] != -2.0) return memo[v.v] < 0.0 ? kInf : memo[v.v];
     memo[v.v] = -1.0;
 
     const RegionId def_r = I.region_of(v);
@@ -3197,13 +3216,15 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
   constexpr double kMaxSafeSeedSum = 1e100;
 
   const FnInfo I = analyze(m, fn_idx);
-  std::unordered_map<uint32_t, OpId> region_for;
+  const size_t n_orig_ops = m.num_ops();
+  vector<OpId> region_for(m.regions.size());
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::For && op.n_regions == 1)
       region_for[op.region_id(0).v] = oi;
   }
-  std::unordered_map<uint32_t, vector<OpId>> before;
+  vector<vector<OpId>> before(n_orig_ops);
+  bool any_before = false;
   // Deduplicate identical remap index tables (e.g., all K topics in ldaK
   // share the same doc[] / w[] remap indices) and their tiled slices.
   std::map<std::pair<uint32_t, vector<int32_t>>, ValueId> remap_const_cache;
@@ -3255,15 +3276,15 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
         // loop-invariant and dyn_start is affine in the loop iv with every
         // executed slice proven in bounds of all_idx.
         const OpId idx_oi = I.def(orig_idx);
-        const auto rf = region_for.find(I.op_region[oi.v].v);
-        if (!idx_oi.valid() || rf == region_for.end()) continue;
+        const OpId rf_oi = region_for[I.op_region[oi.v].v];
+        if (!idx_oi.valid() || !rf_oi.valid()) continue;
         const Op idx_op = m.op(idx_oi);
         if (idx_op.kind != OpKind::Gather || !(idx_op.law & kGatherRun) ||
             idx_op.n_in != 2 || idx_op.n_out != 1 || idx_op.n_regions != 0)
           continue;
         const ValueId all_idx = m.in(idx_op, 0);
         const ValueId start_v = m.in(idx_op, 1);
-        const OpId loop_oi = rf->second;
+        const OpId loop_oi = rf_oi;
         const Op loop = m.op(loop_oi);
         int64_t lo = 0, hi = -1;
         Affine a;
@@ -3372,6 +3393,7 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     if (u_len < nx && u_len * 2 > visited_terms) continue;
 
     auto& ins_pre = before[hoist_before.v];
+    any_before = true;
     ValueId unary_in = x;
     Type z_type = m.type(x);
     z_type.flags = m.type(y).flags;
@@ -3460,14 +3482,13 @@ int pass_hoist_unary_past_gather(Module& m, uint32_t fn_idx) {
     ++hoisted;
   }
 
-  if (!before.empty()) {
+  if (any_before) {
     for (RegionId r : I.regions) {
       vector<OpId> out;
       out.reserve(m.region(r).ops.size());
       for (OpId oi : m.region(r).ops) {
-        const auto it = before.find(oi.v);
-        if (it != before.end())
-          out.insert(out.end(), it->second.begin(), it->second.end());
+        if (oi.v < before.size() && !before[oi.v].empty())
+          out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
         out.push_back(oi);
       }
       m.region(r).ops = std::move(out);
@@ -3572,16 +3593,18 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   // outside loops; a few hundred long gathers are far below it.
   constexpr int kMaxCalls = 256;
   const FnInfo I = analyze(m, fn_idx);
-  std::unordered_map<uint32_t, OpId> region_for;
+  vector<OpId> region_for(m.regions.size());
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::For && op.n_regions == 1)
       region_for[op.region_id(0).v] = oi;
   }
-  std::unordered_map<uint32_t, vector<OpId>> before;
+  vector<vector<OpId>> before(m.num_ops());
+  bool any_before = false;
   vector<std::pair<uint32_t, uint32_t>> emitted_sites;
   vector<OpId> deferred_tails;
-  std::unordered_set<uint32_t> comp_sources;
+  vector<uint8_t> comp_sources(m.types.size(), 0);
+  bool any_comp_source = false;
   int n = 0;
   bool any_tiled = false;
   Remap id_rm;
@@ -3601,7 +3624,9 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       if (ny >= 2) deferred_tails.push_back(oi);
       return;
     }
-    if (force_comp_tail && (ny < 2 || !comp_sources.count(x.v))) return;
+    if (force_comp_tail &&
+        (ny < 2 || x.v >= comp_sources.size() || !comp_sources[x.v]))
+      return;
     ValueId dyn_start;
     int64_t total_ny = ny;
     int64_t tile_lo = 0, tile_hi = 0;
@@ -3613,15 +3638,15 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
       // static-bounds For loop where dyn_start is affine in the loop iv and
       // proven in [0, total_ny - ny] for every trip.
       const OpId idx_oi = I.def(idx);
-      const auto rf = region_for.find(I.op_region[oi.v].v);
-      if (!idx_oi.valid() || rf == region_for.end()) return;
+      const OpId rf_oi = region_for[I.op_region[oi.v].v];
+      if (!idx_oi.valid() || !rf_oi.valid()) return;
       const Op idx_op = m.op(idx_oi);
       if (idx_op.kind != OpKind::Gather || !(idx_op.law & kGatherRun) ||
           idx_op.n_in != 2 || idx_op.n_out != 1 || idx_op.n_regions != 0)
         return;
       const ValueId all_idx = m.in(idx_op, 0);
       const ValueId start_v = m.in(idx_op, 1);
-      const Op loop = m.op(rf->second);
+      const Op loop = m.op(rf_oi);
       int64_t lo = 0, hi = -1;
       Affine a;
       if (!for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
@@ -3665,6 +3690,7 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
         const double start_val = (double)at[0];
         const auto c = new_const(m, Type::scalar(Elem::I32), &start_val);
         before[oi.v].push_back(c.first);
+        any_before = true;
         set_ins(m, oi, {x, c.second});
         Op g = m.op(oi);
         g.law |= kGatherRun;
@@ -3767,7 +3793,10 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
     g.flags = (uint8_t)(g.flags & ~kMayThrow);
     m.replace_op(oi, g);
     emitted_sites.push_back({x.v, g.aux});
-    if (variant == 5 || variant == 6) comp_sources.insert(x.v);
+    if (variant == 5 || variant == 6) {
+      comp_sources[x.v] = 1;
+      any_comp_source = true;
+    }
     ++n;
   };
   for (OpId oi : I.ops) {
@@ -3778,13 +3807,13 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
   // or 6), lower deferred short/all-same static tails targeting `x` and promote
   // every other OP_GATHER targeting `x` to compensated scatter so they share
   // compensation cleanly across tile/tail boundaries.
-  if (!comp_sources.empty()) {
+  if (any_comp_source) {
     for (OpId oi : deferred_tails) {
       if (n >= kMaxCalls) break;
       try_lower_gather(oi, true);
     }
     for (const auto& [xv, site_idx] : emitted_sites) {
-      if (!comp_sources.count(xv)) continue;
+      if (xv >= comp_sources.size() || !comp_sources[xv]) continue;
       KernelSite& s = m.sites[site_idx];
       if (s.variant == 0 || s.variant == 1)
         s.variant = 6;
@@ -3792,14 +3821,13 @@ int pass_gather_kernels(Module& m, uint32_t fn_idx) {
         s.variant = 5;
     }
   }
-  if (!before.empty()) {
+  if (any_before) {
     for (RegionId r : I.regions) {
       vector<OpId> out;
       out.reserve(m.region(r).ops.size());
       for (OpId oi : m.region(r).ops) {
-        const auto it = before.find(oi.v);
-        if (it != before.end())
-          out.insert(out.end(), it->second.begin(), it->second.end());
+        if (oi.v < before.size() && !before[oi.v].empty())
+          out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
         out.push_back(oi);
       }
       m.region(r).ops = std::move(out);
@@ -3836,7 +3864,8 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
   // boundary poles like log1m / unchecked log1p), and terminates in TargetAdd.
   auto div_uses_only_smooth_lp = [&](RegionId body, ValueId q) -> bool {
     vector<ValueId> worklist{q};
-    std::unordered_set<uint32_t> seen{q.v};
+    vector<uint8_t> seen(m.types.size(), 0);
+    seen[q.v] = 1;
     bool reached_target = false;
     while (!worklist.empty()) {
       const ValueId cur = worklist.back();
@@ -3917,7 +3946,10 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
         }
         if (!ok) return false;
         const ValueId out = m.out(uop, 0);
-        if (seen.insert(out.v).second) worklist.push_back(out);
+        if (!seen[out.v]) {
+          seen[out.v] = 1;
+          worklist.push_back(out);
+        }
       }
     }
     return reached_target;
@@ -3985,10 +4017,10 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
 
       const RegionId body = op.region_id(0);
       vector<ValueId> denoms;
-      std::unordered_set<uint32_t> safe_divs;
+      vector<uint8_t> safe_divs(m.num_ops(), 0);
       for (OpId boi : m.region(body).ops) {
         if (is_hoistable_div(body, boi)) {
-          safe_divs.insert(boi.v);
+          safe_divs[boi.v] = 1;
           const ValueId d = m.in(m.op(boi), 1);
           if (std::find(denoms.begin(), denoms.end(), d) == denoms.end())
             denoms.push_back(d);
@@ -4006,21 +4038,21 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
       const ValueId orig_iv = m.region(body).args[0];
       const vector<OpId> orig_body_ops = m.region(body).ops;
 
-      // Classify constant vs runtime denominators.
-      std::unordered_map<uint32_t, double> const_inv;
+      // Classify constant vs runtime denominators (denoms.size() <= 4).
+      vector<std::pair<uint32_t, double>> const_inv;
       vector<ValueId> runtime_denoms;
       for (ValueId d : denoms) {
         const double* cp = const_data(m, I, d);
         if (cp && std::isfinite(cp[0]) && std::fabs(cp[0]) > 1e-150 &&
             std::fabs(cp[0]) < 1e150) {
-          const_inv[d.v] = 1.0 / cp[0];
+          const_inv.push_back({d.v, 1.0 / cp[0]});
         } else {
           runtime_denoms.push_back(d);
         }
       }
 
       auto emit_mul_loop =
-          [&](const std::unordered_map<uint32_t, ValueId>& inv_map) {
+          [&](const vector<std::pair<uint32_t, ValueId>>& inv_map) {
             const size_t before_n = m.region(b.current_region()).ops.size();
             b.for_loop(
                 orig_lo, orig_hi, {},
@@ -4031,14 +4063,20 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
                   for (OpId boi : orig_body_ops) {
                     const Op bop = m.op(boi);
                     if (bop.kind == OpKind::Yield) continue;
-                    if (safe_divs.count(boi.v) != 0) {
-                      auto it = inv_map.find(m.in(bop, 1).v);
-                      if (it != inv_map.end()) {
+                    if (boi.v < safe_divs.size() && safe_divs[boi.v]) {
+                      const uint32_t dv = m.in(bop, 1).v;
+                      ValueId inv_v{};
+                      for (const auto& kv : inv_map) {
+                        if (kv.first == dv) {
+                          inv_v = kv.second;
+                          break;
+                        }
+                      }
+                      if (inv_v.valid()) {
                         ValueId lx = m.in(bop, 0);
                         if (auto vit = vmap.find(lx.v); vit != vmap.end())
                           lx = vit->second;
-                        const ValueId ny =
-                            b.binary(BinaryOp::Mul, lx, it->second);
+                        const ValueId ny = b.binary(BinaryOp::Mul, lx, inv_v);
                         vmap[m.out(bop, 0).v] = ny;
                         continue;
                       }
@@ -4053,9 +4091,10 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
           };
 
       if (runtime_denoms.empty()) {
-        std::unordered_map<uint32_t, ValueId> inv_map;
+        vector<std::pair<uint32_t, ValueId>> inv_map;
+        inv_map.reserve(const_inv.size());
         for (const auto& kv : const_inv)
-          inv_map[kv.first] = b.constant(kv.second);
+          inv_map.push_back({kv.first, b.constant(kv.second)});
         emit_mul_loop(inv_map);
       } else {
         // The guard and the reciprocals are pure and cannot throw, so they
@@ -4093,13 +4132,14 @@ int pass_hoist_loop_inv_div(Module& m, uint32_t fn_idx) {
         }
         // Compute inv_d outside the then-arm via Select(all_ok, d, 1.0), which
         // never divides by 0, a subnormal or inf when all_ok is false.
-        std::unordered_map<uint32_t, ValueId> inv_map;
+        vector<std::pair<uint32_t, ValueId>> inv_map;
+        inv_map.reserve(const_inv.size() + runtime_denoms.size());
         for (const auto& kv : const_inv)
-          inv_map[kv.first] = b.constant(kv.second);
+          inv_map.push_back({kv.first, b.constant(kv.second)});
         const ValueId c_one = b.constant(1.0);
         for (ValueId d : runtime_denoms) {
           const ValueId d_safe = b.select(all_ok, d, c_one);
-          inv_map[d.v] = b.binary(BinaryOp::Div, c_one, d_safe);
+          inv_map.push_back({d.v, b.binary(BinaryOp::Div, c_one, d_safe)});
         }
         if (home != r) {
           // Move the new ops in front of the If that holds the loop.
