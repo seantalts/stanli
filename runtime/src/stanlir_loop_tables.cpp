@@ -29,6 +29,16 @@ using std::vector;
 
 namespace {
 
+void resolve_data_ptr(const Module& m, const PassOptions& opt,
+                      const double** data, int64_t* data_size) {
+  *data = opt.data_ptr;
+  *data_size = opt.data_size;
+  if (!*data && !m.data_pool.empty()) {
+    *data = m.data_pool.data();
+    *data_size = (int64_t)m.data_pool.size();
+  }
+}
+
 // ---------------------------------------------------------------------------
 // The recorder (pass_loop_data_tables)
 //
@@ -134,12 +144,7 @@ class Recorder {
   Recorder(Module& m, uint32_t fn, const PassOptions& opt,
            const LoopTableOptions& topt, PassStats* st)
       : m_(m), fn_(fn), st_(st) {
-    data_ = opt.data_ptr;
-    data_size_ = opt.data_size;
-    if (!data_ && !m.data_pool.empty()) {
-      data_ = m.data_pool.data();
-      data_size_ = (int64_t)m.data_pool.size();
-    }
+    resolve_data_ptr(m, opt, &data_, &data_size_);
     budget_ = topt.max_evals;
     cap_ = topt.cap_bytes / (int64_t)sizeof(double);
   }
@@ -2870,12 +2875,7 @@ LoopDataSliceEvaluator::LoopDataSliceEvaluator(Module& m, uint32_t fn_idx,
                                                const PassOptions& opt,
                                                PrepEvalBudget* budget)
     : m_(m), fn_(fn_idx), I_(I), stage_(stage), budget_(budget) {
-  data_ = opt.data_ptr;
-  data_size_ = opt.data_size;
-  if (!data_ && !m.data_pool.empty()) {
-    data_ = m.data_pool.data();
-    data_size_ = (int64_t)m.data_pool.size();
-  }
+  resolve_data_ptr(m, opt, &data_, &data_size_);
 }
 
 LoopDataSliceEvaluator::~LoopDataSliceEvaluator() = default;
@@ -3135,17 +3135,19 @@ int pass_hoist_trip_slices_and_gathers(Module& m, uint32_t fn_idx,
 
 namespace {
 
-bool data_pure_subtree(const Module& m, const Op& op) {
+bool data_subtree_impl(const Module& m, const Op& op, bool allow_reject) {
   for (int k = 0; k < op.n_regions; ++k)
     for (OpId oi : m.region(op, k).ops) {
       const Op x = m.op(oi);
-      if (x.kind == OpKind::Yield || x.kind == OpKind::CheckIndex) continue;
+      if (x.kind == OpKind::Yield || x.kind == OpKind::CheckIndex ||
+          (allow_reject && x.kind == OpKind::Reject))
+        continue;
       if (is_control(x.kind)) {
         if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
           return false;
         if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
         if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
-        if (!data_pure_subtree(m, x)) return false;
+        if (!data_subtree_impl(m, x, allow_reject)) return false;
         continue;
       }
       if (!pure_kind(m, x)) return false;
@@ -3153,27 +3155,14 @@ bool data_pure_subtree(const Module& m, const Op& op) {
   return true;
 }
 
+bool data_pure_subtree(const Module& m, const Op& op) {
+  return data_subtree_impl(m, op, /*allow_reject=*/false);
+}
+
 // Like data_pure_subtree, but also permits OpKind::Reject (throwing domain
-// checks). Used for zero-table check-loop elimination and O(1) data reductions
-// that are only rewritten when every trip succeeds without throwing.
+// checks) for zero-table check-loop elimination and O(1) data reductions.
 bool data_check_only_subtree(const Module& m, const Op& op) {
-  for (int k = 0; k < op.n_regions; ++k)
-    for (OpId oi : m.region(op, k).ops) {
-      const Op x = m.op(oi);
-      if (x.kind == OpKind::Yield || x.kind == OpKind::CheckIndex ||
-          x.kind == OpKind::Reject)
-        continue;
-      if (is_control(x.kind)) {
-        if (x.kind == OpKind::For && (x.law & (kForReverse | kLoopPushTrip)))
-          return false;
-        if (x.kind == OpKind::While && (x.law & kLoopPushTrip)) return false;
-        if (x.kind == OpKind::If && (x.law & kIfPushBit)) return false;
-        if (!data_check_only_subtree(m, x)) return false;
-        continue;
-      }
-      if (!pure_kind(m, x)) return false;
-    }
-  return true;
+  return data_subtree_impl(m, op, /*allow_reject=*/true);
 }
 
 bool all_slices_identical(const vector<double>& data, int64_t T,
@@ -3200,12 +3189,7 @@ class LoopDataHoistAndSpec {
         budget_(budget),
         total_table_bytes_(&budget->table_bytes),
         eval_count_(&budget->eval_ops) {
-    data_ = opt.data_ptr;
-    data_size_ = opt.data_size;
-    if (!data_ && !m.data_pool.empty()) {
-      data_ = m.data_pool.data();
-      data_size_ = (int64_t)m.data_pool.size();
-    }
+    resolve_data_ptr(m, opt, &data_, &data_size_);
   }
 
   int run() {
@@ -3217,33 +3201,29 @@ class LoopDataHoistAndSpec {
       Scope root;
       root.T = 1;
       root.tuples.push_back({});
+      auto record_uniform = [&](ValueId y) {
+        ValEntry ve;
+        ve.uniform = true;
+        ve.elem_len = len(m_, y);
+        ve.iv_deps = 0;
+        ve.data = ev_->copy(y);
+        root.local_vals.emplace(y.v, std::move(ve));
+      };
       // Populate all 0-input Const and valid Data Arg ops across the function.
       walk_region(m_, body, [&](OpId oi, RegionId) {
         if (*eval_count_ >= budget_->max_eval_ops) return;
         const Op op = m_.op(oi);
-        if (op.kind == OpKind::Const && op.n_out == 1) {
-          const ValueId y = m_.out(op, 0);
-          if (ev_->has_prefilled(y) || ev_->run_one(oi)) {
-            ValEntry ve;
-            ve.uniform = true;
-            ve.elem_len = len(m_, y);
-            ve.iv_deps = 0;
-            ve.data = ev_->copy(y);
-            root.local_vals.emplace(y.v, std::move(ve));
-            if (y.v >= is_const_val_.size()) is_const_val_.resize(y.v + 1, 0);
-            is_const_val_[y.v] = 1;
-          }
-        } else if (op.kind == OpKind::Arg && op.n_out == 1) {
-          const ValueId y = m_.out(op, 0);
-          if (data_ && (int64_t)op.aux + len(m_, y) <= data_size_ &&
-              (ev_->has_prefilled(y) || ev_->run_one(oi))) {
-            ValEntry ve;
-            ve.uniform = true;
-            ve.elem_len = len(m_, y);
-            ve.iv_deps = 0;
-            ve.data = ev_->copy(y);
-            root.local_vals.emplace(y.v, std::move(ve));
-          }
+        if (op.n_out != 1) return;
+        const ValueId y = m_.out(op, 0);
+        if (op.kind == OpKind::Const &&
+            (ev_->has_prefilled(y) || ev_->run_one(oi))) {
+          record_uniform(y);
+          if (y.v >= is_const_val_.size()) is_const_val_.resize(y.v + 1, 0);
+          is_const_val_[y.v] = 1;
+        } else if (op.kind == OpKind::Arg && data_ &&
+                   (int64_t)op.aux + len(m_, y) <= data_size_ &&
+                   (ev_->has_prefilled(y) || ev_->run_one(oi))) {
+          record_uniform(y);
         }
       });
       walk(body, root);
@@ -3687,27 +3667,34 @@ class LoopDataHoistAndSpec {
       }
     }
 
-    bool all_outs_uniform = true;
-    bool all_outs_valid_const = true;
-    vector<vector<double>> uniform_vals((size_t)op.n_out);
     const int cone = std::min(100, std::max(max_in_cone, sum_in_cone) + 1);
+    bool outs_uniform = false;
+    if (!record_eval_outputs(oi, op, r, out_bufs, sc.T, heavy, deps, cone, sc,
+                             &outs_uniform) &&
+        !outs_uniform)
+      maybe_replace_uniform_operands(oi, op, sc);
+  }
+
+  bool record_eval_outputs(OpId oi, const Op& op, RegionId r,
+                           vector<vector<double>>& out_bufs, int64_t n_eval,
+                           int heavy, uint64_t deps, int cone, Scope& sc,
+                           bool* all_uniform_out = nullptr) {
+    bool all_uniform = true, all_valid = true;
+    vector<vector<double>> uvals((size_t)op.n_out);
     for (int j = 0; j < op.n_out; ++j) {
       const ValueId y = m_.out(op, j);
       const int64_t L = len(m_, y);
       ValEntry ve;
       ve.elem_len = L;
-      if (all_slices_identical(out_bufs[(size_t)j], sc.T, L)) {
+      if (all_slices_identical(out_bufs[(size_t)j], n_eval, L)) {
         ve.uniform = true;
-        ve.iv_deps = 0;
-        ve.cone_cost = 0;
         ve.data.assign(out_bufs[(size_t)j].begin(),
                        out_bufs[(size_t)j].begin() + L);
         if (!valid_const_elements(m_.type(y).elem, ve.data.data(), L))
-          all_outs_valid_const = false;
-        uniform_vals[(size_t)j] = ve.data;
+          all_valid = false;
+        uvals[(size_t)j] = ve.data;
       } else {
-        all_outs_uniform = false;
-        ve.uniform = false;
+        all_uniform = false;
         ve.heavy_count = heavy;
         ve.iv_deps = deps;
         ve.cone_cost = cone;
@@ -3717,11 +3704,32 @@ class LoopDataHoistAndSpec {
       if (!it->second.uniform && op.n_out == 1)
         try_record_table_cand(oi, op, r, it->second, sc);
     }
-    if (all_outs_uniform && all_outs_valid_const) {
-      add_uniform_fold(oi.v, std::move(uniform_vals));
-    } else if (!all_outs_uniform) {
-      maybe_replace_uniform_operands(oi, op, sc);
+    if (all_uniform_out) *all_uniform_out = all_uniform;
+    if (all_uniform && all_valid) {
+      add_uniform_fold(oi.v, std::move(uvals));
+      return true;
     }
+    return false;
+  }
+
+  Scope make_child_scope(Scope& sc, const vector<int32_t>* subset = nullptr) {
+    Scope child;
+    child.parent = &sc;
+    child.inherit_nonuniform = true;
+    child.loops = sc.loops;
+    if (subset) {
+      child.T = (int64_t)subset->size();
+      child.parent_map = *subset;
+      child.tuples.reserve(subset->size());
+      for (int32_t pt : *subset) child.tuples.push_back(sc.tuples[(size_t)pt]);
+    } else {
+      child.T = sc.T;
+      child.parent_map.resize((size_t)sc.T);
+      for (int64_t t = 0; t < sc.T; ++t)
+        child.parent_map[(size_t)t] = (int32_t)t;
+      child.tuples = sc.tuples;
+    }
+    return child;
   }
 
   void walk_if(OpId oi, const Op& op, Scope& sc) {
@@ -3731,15 +3739,7 @@ class LoopDataHoistAndSpec {
       // Stage::Gradient condition: walk both arms conservatively with same
       // active tuples, leaving outputs unknown.
       for (int arm = 0; arm < 2; ++arm) {
-        Scope child;
-        child.parent = &sc;
-        child.inherit_nonuniform = true;
-        child.T = sc.T;
-        child.parent_map.resize((size_t)sc.T);
-        for (int64_t t = 0; t < sc.T; ++t)
-          child.parent_map[(size_t)t] = (int32_t)t;
-        child.loops = sc.loops;
-        child.tuples = sc.tuples;
+        Scope child = make_child_scope(sc);
         walk(op.region_id(arm), child);
       }
       return;
@@ -3761,15 +3761,7 @@ class LoopDataHoistAndSpec {
         use_const_repls_.push_back({oi, 0, m_.type(cond), {cval}});
       }
       const RegionId live_r = op.region_id(take_then ? 0 : 1);
-      Scope child;
-      child.parent = &sc;
-      child.inherit_nonuniform = true;
-      child.T = sc.T;
-      child.parent_map.resize((size_t)sc.T);
-      for (int64_t t = 0; t < sc.T; ++t)
-        child.parent_map[(size_t)t] = (int32_t)t;
-      child.loops = sc.loops;
-      child.tuples = sc.tuples;
+      Scope child = make_child_scope(sc);
       walk(live_r, child);
       const std::optional<Op> yop = yield_of(m_, m_.region(live_r));
       if (yop) {
@@ -3782,19 +3774,8 @@ class LoopDataHoistAndSpec {
     }
 
     // Both arms are reachable on different subsets of active tuples.
-    auto make_sub = [&](const vector<int32_t>& idx) {
-      Scope child;
-      child.parent = &sc;
-      child.inherit_nonuniform = true;
-      child.T = (int64_t)idx.size();
-      child.parent_map = idx;
-      child.loops = sc.loops;
-      child.tuples.reserve(idx.size());
-      for (int32_t pt : idx) child.tuples.push_back(sc.tuples[(size_t)pt]);
-      return child;
-    };
-    Scope s_then = make_sub(then_idx);
-    Scope s_else = make_sub(else_idx);
+    Scope s_then = make_child_scope(sc, &then_idx);
+    Scope s_else = make_child_scope(sc, &else_idx);
     walk(op.region_id(0), s_then);
     walk(op.region_id(1), s_else);
 
@@ -3820,16 +3801,16 @@ class LoopDataHoistAndSpec {
       merged.cone_cost =
           std::min(100, std::max(vt->cone_cost, ve->cone_cost) + 1);
       merged.data.resize((size_t)(sc.T * L));
-      for (size_t i = 0; i < then_idx.size(); ++i) {
-        const double* src =
-            vt->uniform ? vt->data.data() : vt->data.data() + (int64_t)i * L;
-        std::copy_n(src, L, merged.data.data() + (int64_t)then_idx[i] * L);
-      }
-      for (size_t i = 0; i < else_idx.size(); ++i) {
-        const double* src =
-            ve->uniform ? ve->data.data() : ve->data.data() + (int64_t)i * L;
-        std::copy_n(src, L, merged.data.data() + (int64_t)else_idx[i] * L);
-      }
+      auto scatter = [&](const vector<int32_t>& idxs, const ValEntry* src_ve) {
+        for (size_t i = 0; i < idxs.size(); ++i) {
+          const double* src = src_ve->uniform
+                                  ? src_ve->data.data()
+                                  : src_ve->data.data() + (int64_t)i * L;
+          std::copy_n(src, L, merged.data.data() + (int64_t)idxs[i] * L);
+        }
+      };
+      scatter(then_idx, vt);
+      scatter(else_idx, ve);
       if (all_slices_identical(merged.data, sc.T, L)) {
         merged.uniform = true;
         merged.iv_deps = 0;
@@ -3848,6 +3829,34 @@ class LoopDataHoistAndSpec {
     }
   }
 
+  bool lookup_reads(const vector<ValueId>& reads, const Scope& sc,
+                    vector<const ValEntry*>* rvals, bool* all_uniform,
+                    uint64_t* deps = nullptr) {
+    rvals->clear();
+    rvals->reserve(reads.size());
+    *all_uniform = true;
+    if (deps) *deps = 0;
+    for (ValueId rv : reads) {
+      const ValEntry* ve = lookup(rv, sc);
+      if (!ve) return false;
+      rvals->push_back(ve);
+      if (!ve->uniform) {
+        *all_uniform = false;
+        if (deps) *deps |= ve->iv_deps;
+      }
+    }
+    return true;
+  }
+
+  Scope make_unexpanded_scope(Scope& sc) {
+    Scope child;
+    child.parent = &sc;
+    child.inherit_nonuniform = false;
+    child.T = 1;
+    child.tuples.push_back({});
+    return child;
+  }
+
   void walk_for(OpId oi, const Op& op, RegionId r, Scope& sc) {
     if ((op.law & kForReverse) || op.n_regions != 1) return;
 
@@ -3855,23 +3864,10 @@ class LoopDataHoistAndSpec {
     // subtree!
     if (data_check_only_subtree(m_, op)) {
       const vector<ValueId> reads = all_reads(m_, op);
-      bool all_known = true;
       bool all_uniform = true;
       uint64_t deps = 0;
       vector<const ValEntry*> rvals;
-      rvals.reserve(reads.size());
-      for (ValueId rv : reads) {
-        const ValEntry* ve = lookup(rv, sc);
-        if (!ve) {
-          all_known = false;
-          break;
-        }
-        rvals.push_back(ve);
-        if (!ve->uniform) {
-          all_uniform = false;
-          deps |= ve->iv_deps;
-        }
-      }
+      bool all_known = lookup_reads(reads, sc, &rvals, &all_uniform, &deps);
       int64_t sum_out = 0;
       bool all_scalar_outs = (op.n_out > 0);
       for (int j = 0; j < op.n_out; ++j) {
@@ -3932,39 +3928,8 @@ class LoopDataHoistAndSpec {
             dead_checks_.push_back(oi);
             return;
           }
-          bool all_u = true;
-          bool all_valid = true;
-          vector<vector<double>> uvals((size_t)op.n_out);
-          for (int j = 0; j < op.n_out; ++j) {
-            const ValueId y = m_.out(op, j);
-            const int64_t L = len(m_, y);
-            ValEntry ve;
-            ve.elem_len = L;
-            if (all_slices_identical(out_bufs[(size_t)j], n_eval, L)) {
-              ve.uniform = true;
-              ve.iv_deps = 0;
-              ve.cone_cost = 0;
-              ve.data.assign(out_bufs[(size_t)j].begin(),
-                             out_bufs[(size_t)j].begin() + L);
-              if (!valid_const_elements(m_.type(y).elem, ve.data.data(), L))
-                all_valid = false;
-              uvals[(size_t)j] = ve.data;
-            } else {
-              all_u = false;
-              ve.uniform = false;
-              ve.heavy_count = 2;
-              ve.iv_deps = deps;
-              ve.cone_cost = 10;
-              ve.data = std::move(out_bufs[(size_t)j]);
-            }
-            auto [it, _] = sc.local_vals.emplace(y.v, std::move(ve));
-            if (!it->second.uniform && op.n_out == 1)
-              try_record_table_cand(oi, op, r, it->second, sc);
-          }
-          if (all_u && all_valid) {
-            add_uniform_fold(oi.v, std::move(uvals));
+          if (record_eval_outputs(oi, op, r, out_bufs, n_eval, 2, deps, 10, sc))
             return;
-          }
           // Non-uniform pure Data loop: outputs are now known in `sc`;
           // still fall through to optimize inside if it stays.
         }
@@ -4080,29 +4045,16 @@ class LoopDataHoistAndSpec {
     }
 
     // Unexpanded loop: only uniform outer values remain valid inside.
-    Scope child;
-    child.parent = &sc;
-    child.inherit_nonuniform = false;
-    child.T = 1;
-    child.tuples.push_back({});
+    Scope child = make_unexpanded_scope(sc);
     walk(body_r, child);
   }
 
   void walk_while(OpId oi, const Op& op, Scope& sc) {
     if (data_pure_subtree(m_, op)) {
       const vector<ValueId> reads = all_reads(m_, op);
-      bool all_known = true;
       bool all_uniform = true;
       vector<const ValEntry*> rvals;
-      for (ValueId rv : reads) {
-        const ValEntry* ve = lookup(rv, sc);
-        if (!ve) {
-          all_known = false;
-          break;
-        }
-        rvals.push_back(ve);
-        if (!ve->uniform) all_uniform = false;
-      }
+      bool all_known = lookup_reads(reads, sc, &rvals, &all_uniform);
       for (int j = 0; j < op.n_out; ++j)
         if (stage_.of(m_.out(op, j)).kind == Stage::Gradient) all_known = false;
       if (all_known && all_uniform) {
@@ -4135,11 +4087,7 @@ class LoopDataHoistAndSpec {
     }
     maybe_replace_uniform_operands(oi, op, sc);
     for (int k = 0; k < op.n_regions; ++k) {
-      Scope child;
-      child.parent = &sc;
-      child.inherit_nonuniform = false;
-      child.T = 1;
-      child.tuples.push_back({});
+      Scope child = make_unexpanded_scope(sc);
       walk(op.region_id(k), child);
     }
   }
@@ -4491,27 +4439,20 @@ int count_reachable_heavy_ops(const Module& m, const FnInfo& I, RegionId body_r,
       mark_val(m.in(op, force_val ? 1 : 2));
       continue;
     }
-    if (op.kind == OpKind::If && op.n_in == 1 && op.n_regions == 2 &&
-        force_val >= 0 && m.in(op, 0) == cond) {
-      const RegionId arm = op.region_id(force_val ? 0 : 1);
+    auto mark_arm_yields = [&](RegionId arm) {
       for (OpId aoi : m.region(arm).ops) {
         const Op aop = m.op(aoi);
-        if (aop.kind == OpKind::Yield) {
+        if (aop.kind == OpKind::Yield)
           for (int k = 0; k < aop.n_in; ++k) mark_val(m.in(aop, k));
-        }
       }
+    };
+    if (op.kind == OpKind::If && op.n_in == 1 && op.n_regions == 2 &&
+        force_val >= 0 && m.in(op, 0) == cond) {
+      mark_arm_yields(op.region_id(force_val ? 0 : 1));
       continue;
     }
     for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k));
-    for (int r = 0; r < op.n_regions; ++r) {
-      const RegionId arm = op.region_id(r);
-      for (OpId aoi : m.region(arm).ops) {
-        const Op aop = m.op(aoi);
-        if (aop.kind == OpKind::Yield) {
-          for (int k = 0; k < aop.n_in; ++k) mark_val(m.in(aop, k));
-        }
-      }
-    }
+    for (int r = 0; r < op.n_regions; ++r) mark_arm_yields(op.region_id(r));
   }
   return heavy;
 }
@@ -4533,23 +4474,21 @@ bool const_under_forced_cond(const Module& m, const FnInfo& I, ValueId v,
   return false;
 }
 
-// Counts kMayThrow ops that actually execute in `body_r` when `cond` is forced
-// to `force_val` (0 or 1). Walks all ops in `body_r` (skipping only untaken
-// `If(cond)` arms) because eager `kMayThrow` ops feeding an unselected `Select`
-// operand remain DCE roots and still execute unless their inputs fold to a
-// provably non-throwing constant under `cond = force_val`.
-int count_reachable_throwing_ops(const Module& m, const FnInfo& I,
-                                 RegionId body_r, ValueId cond, int force_val) {
+int count_reachable_throwing_ops_impl(const Module& m, const FnInfo& I,
+                                      RegionId body_r, ValueId cond,
+                                      int force_val, bool unflagged_only) {
   int throwing = 0;
   auto walk = [&](auto&& self, RegionId r) -> void {
     for (OpId oi : m.region(r).ops) {
+      if (unflagged_only && throwing) return;
       const Op op = m.op(oi);
       if (op.kind == OpKind::If && op.n_in == 1 && m.in(op, 0) == cond &&
           op.n_regions == 2) {
         self(self, op.region_id(force_val ? 0 : 1));
         continue;
       }
-      if (op_may_throw_at(m, I, op, oi)) {
+      if ((!unflagged_only || (op.flags & kMayThrow) == 0) &&
+          op_may_throw_at(m, I, op, oi)) {
         bool folds_safe = false;
         if (op.kind == OpKind::Unary && op.n_in == 1) {
           double c = 0.0;
@@ -4569,44 +4508,22 @@ int count_reachable_throwing_ops(const Module& m, const FnInfo& I,
   return throwing;
 }
 
+// Counts kMayThrow ops that actually execute in `body_r` when `cond` is forced
+// to `force_val` (0 or 1), skipping only untaken `If(cond)` arms.
+int count_reachable_throwing_ops(const Module& m, const FnInfo& I,
+                                 RegionId body_r, ValueId cond, int force_val) {
+  return count_reachable_throwing_ops_impl(m, I, body_r, cond, force_val,
+                                           /*unflagged_only=*/false);
+}
+
 // Returns true if `body_r` has an eager op (outside an `If(cond)` arm) that
 // lacks `kMayThrow` yet still checks its domain (`op_may_throw_at`) and does
-// not fold safe under `cond == force_val`. Specializing an eager `Select` on
-// a uniform `cond` would let DCE delete such an op and suppress its exception.
+// not fold safe under `cond == force_val`.
 bool has_unflagged_eager_throwing_op(const Module& m, const FnInfo& I,
                                      RegionId body_r, ValueId cond,
                                      int force_val) {
-  bool found = false;
-  auto walk = [&](auto&& self, RegionId r) -> void {
-    for (OpId oi : m.region(r).ops) {
-      if (found) return;
-      const Op op = m.op(oi);
-      if (op.kind == OpKind::If && op.n_in == 1 && m.in(op, 0) == cond &&
-          op.n_regions == 2) {
-        self(self, op.region_id(force_val ? 0 : 1));
-        continue;
-      }
-      if ((op.flags & kMayThrow) == 0 && op_may_throw_at(m, I, op, oi)) {
-        bool folds_safe = false;
-        if (op.kind == OpKind::Unary && op.n_in == 1) {
-          double c = 0.0;
-          const auto u = (UnaryOp)op.sub;
-          if ((u == UnaryOp::Log1p || u == UnaryOp::Log1m) &&
-              const_under_forced_cond(m, I, m.in(op, 0), cond, force_val, &c) &&
-              !std::isnan(c) && (u == UnaryOp::Log1p ? c >= -1.0 : c <= 1.0)) {
-            folds_safe = true;
-          }
-        }
-        if (!folds_safe) {
-          found = true;
-          return;
-        }
-      }
-      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
-    }
-  };
-  walk(walk, body_r);
-  return found;
+  return count_reachable_throwing_ops_impl(m, I, body_r, cond, force_val,
+                                           /*unflagged_only=*/true) > 0;
 }
 
 }  // namespace
@@ -4911,157 +4828,79 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
         const vector<OpId> orig_body = m.region(p.body_r).ops;
         const OpId cond_def = I.def(p.cond);
 
-        if (p.is_twosum_carried) {
-          ValueId cur_sum = p.orig_init;
-          ValueId cur_comp = p.orig_init_comp;
-          auto emit_twosum_part = [&](const std::vector<int32_t>& idxs,
-                                      bool cval) {
-            if (idxs.size() == 1) {
-              const ValueId mapped_iv = b.constant_i32(idxs[0]);
-              const ValueId const_c = inline_const_i1(b, cval);
-              DenseValueMap vmap;
-              vmap[p.iv.v] = mapped_iv;
-              vmap[p.cond.v] = const_c;
-              vmap[p.acc.v] = cur_sum;
-              vmap[p.comp_acc.v] = cur_comp;
-              for (OpId boi : orig_body) {
-                if (boi == cond_def) continue;
-                if (m.op(boi).kind == OpKind::Yield) continue;
-                const OpId cloned = clone_op(m, boi, vmap);
-                m.region(pr).ops.push_back(cloned);
-              }
-              cur_sum = vmap.at(p.yield_val.v);
-              cur_comp = vmap.at(p.yield_comp.v);
-              return;
-            }
-            const ValueId idx_vec = b.constant_ivec(idxs);
-            ValueId new_sum_c{};
-            ValueId new_comp_c{};
-            ValueId new_yield_s{};
-            std::vector<ValueId> outs = b.for_loop(
-                b.constant_i32(0), b.constant_i32((int32_t)(idxs.size() - 1)),
-                {cur_sum, cur_comp},
-                [&](ValueId k, const std::vector<ValueId>& carried)
-                    -> std::vector<ValueId> {
-                  new_sum_c = carried[0];
-                  new_comp_c = carried[1];
-                  const ValueId mapped_iv =
-                      b.emit1(OpKind::Extract, 0, {idx_vec, k},
-                              Type::scalar(Elem::I32), 0, 0, 0u);
-                  const ValueId const_c = inline_const_i1(b, cval);
-                  DenseValueMap vmap;
-                  vmap[p.iv.v] = mapped_iv;
-                  vmap[p.cond.v] = const_c;
-                  vmap[p.acc.v] = carried[0];
-                  vmap[p.comp_acc.v] = carried[1];
-                  const RegionId cur_r = b.current_region();
-                  for (OpId boi : orig_body) {
-                    if (boi == cond_def) continue;
-                    if (m.op(boi).kind == OpKind::Yield) continue;
-                    const OpId cloned = clone_op(m, boi, vmap);
-                    m.region(cur_r).ops.push_back(cloned);
-                  }
-                  new_yield_s = vmap.at(p.yield_val.v);
-                  return {new_yield_s, vmap.at(p.yield_comp.v)};
-                });
+        auto clone_body = [&](RegionId dst_r, ValueId mapped_iv, bool cval,
+                              const std::vector<ValueId>& carried) {
+          DenseValueMap vmap;
+          vmap[p.iv.v] = mapped_iv;
+          vmap[p.cond.v] = inline_const_i1(b, cval);
+          if (!carried.empty()) vmap[p.acc.v] = carried[0];
+          if (carried.size() > 1) vmap[p.comp_acc.v] = carried[1];
+          for (OpId boi : orig_body) {
+            if (boi == cond_def || m.op(boi).kind == OpKind::Yield) continue;
+            m.region(dst_r).ops.push_back(clone_op(m, boi, vmap));
+          }
+          return vmap;
+        };
+        auto emit_part = [&](const std::vector<int32_t>& idxs, bool cval,
+                             std::vector<ValueId>* cur,
+                             const std::vector<ValueId>& yield_orig,
+                             bool inline_single, uint16_t extra_law) {
+          if (inline_single && idxs.size() == 1) {
+            DenseValueMap vmap =
+                clone_body(pr, b.constant_i32(idxs[0]), cval, *cur);
+            for (size_t i = 0; i < cur->size(); ++i)
+              (*cur)[i] = vmap.at(yield_orig[i].v);
+            return;
+          }
+          const ValueId idx_vec = b.constant_ivec(idxs);
+          std::vector<ValueId> new_carried;
+          ValueId new_yield_s{};
+          std::vector<ValueId> outs = b.for_loop(
+              b.constant_i32(0), b.constant_i32((int32_t)(idxs.size() - 1)),
+              *cur,
+              [&](ValueId k,
+                  const std::vector<ValueId>& carried) -> std::vector<ValueId> {
+                new_carried = carried;
+                const ValueId mapped_iv =
+                    b.emit1(OpKind::Extract, 0, {idx_vec, k},
+                            Type::scalar(Elem::I32), 0, 0, 0u);
+                DenseValueMap vmap =
+                    clone_body(b.current_region(), mapped_iv, cval, carried);
+                std::vector<ValueId> ys;
+                ys.reserve(yield_orig.size());
+                for (ValueId yv : yield_orig) ys.push_back(vmap.at(yv.v));
+                if (!ys.empty()) new_yield_s = ys[0];
+                return ys;
+              });
+          if (!outs.empty()) {
             const uint8_t vf =
                 (uint8_t)(m.type(new_yield_s).flags & kStaticVar);
-            m.types[new_sum_c.v].flags = vf;
-            m.types[new_comp_c.v].flags = vf;
-            m.types[outs[0].v].flags = vf;
-            m.types[outs[1].v].flags = vf;
-            cur_sum = outs[0];
-            cur_comp = outs[1];
-          };
-          emit_twosum_part(p.idx_true, true);
-          emit_twosum_part(p.idx_false, false);
-          b.emit(OpKind::Copy, 0, {cur_sum}, {p.orig_out});
-          b.emit(OpKind::Copy, 0, {cur_comp}, {p.orig_out_comp});
-        } else if (p.is_carried_add) {
-          ValueId cur_acc = p.orig_init;
-          auto emit_carried_part = [&](const std::vector<int32_t>& idxs,
-                                       bool cval) {
-            if (idxs.size() == 1) {
-              const ValueId mapped_iv = b.constant_i32(idxs[0]);
-              const ValueId const_c = inline_const_i1(b, cval);
-              DenseValueMap vmap;
-              vmap[p.iv.v] = mapped_iv;
-              vmap[p.cond.v] = const_c;
-              vmap[p.acc.v] = cur_acc;
-              for (OpId boi : orig_body) {
-                if (boi == cond_def) continue;
-                if (m.op(boi).kind == OpKind::Yield) continue;
-                const OpId cloned = clone_op(m, boi, vmap);
-                m.region(pr).ops.push_back(cloned);
-              }
-              cur_acc = vmap.at(p.yield_val.v);
-              return;
-            }
-            const ValueId idx_vec = b.constant_ivec(idxs);
-            ValueId new_carried{};
-            ValueId new_yield{};
-            std::vector<ValueId> outs = b.for_loop(
-                b.constant_i32(0), b.constant_i32((int32_t)(idxs.size() - 1)),
-                {cur_acc},
-                [&](ValueId k, const std::vector<ValueId>& carried)
-                    -> std::vector<ValueId> {
-                  new_carried = carried[0];
-                  const ValueId mapped_iv =
-                      b.emit1(OpKind::Extract, 0, {idx_vec, k},
-                              Type::scalar(Elem::I32), 0, 0, 0u);
-                  const ValueId const_c = inline_const_i1(b, cval);
-                  DenseValueMap vmap;
-                  vmap[p.iv.v] = mapped_iv;
-                  vmap[p.cond.v] = const_c;
-                  vmap[p.acc.v] = carried[0];
-                  const RegionId cur_r = b.current_region();
-                  for (OpId boi : orig_body) {
-                    if (boi == cond_def) continue;
-                    if (m.op(boi).kind == OpKind::Yield) continue;
-                    const OpId cloned = clone_op(m, boi, vmap);
-                    m.region(cur_r).ops.push_back(cloned);
-                  }
-                  new_yield = vmap.at(p.yield_val.v);
-                  return {new_yield};
-                });
-            const uint8_t vf = (uint8_t)(m.type(new_yield).flags & kStaticVar);
-            m.types[new_carried.v].flags = vf;
-            m.types[outs[0].v].flags = vf;
-            cur_acc = outs[0];
-          };
-          emit_carried_part(p.idx_true, true);
-          emit_carried_part(p.idx_false, false);
-          b.emit(OpKind::Copy, 0, {cur_acc}, {p.orig_out});
-        } else {
-          auto emit_part = [&](const std::vector<int32_t>& idxs, bool cval) {
-            const ValueId idx_vec = b.constant_ivec(idxs);
-            b.for_loop(
-                b.constant_i32(0), b.constant_i32((int32_t)(idxs.size() - 1)),
-                {},
-                [&](ValueId k,
-                    const std::vector<ValueId>&) -> std::vector<ValueId> {
-                  const ValueId mapped_iv =
-                      b.emit1(OpKind::Extract, 0, {idx_vec, k},
-                              Type::scalar(Elem::I32), 0, 0, 0u);
-                  const ValueId const_c = inline_const_i1(b, cval);
-                  DenseValueMap vmap;
-                  vmap[p.iv.v] = mapped_iv;
-                  vmap[p.cond.v] = const_c;
-                  const RegionId cur_r = b.current_region();
-                  for (OpId boi : orig_body) {
-                    if (boi == cond_def) continue;
-                    if (m.op(boi).kind == OpKind::Yield) continue;
-                    const OpId cloned = clone_op(m, boi, vmap);
-                    m.region(cur_r).ops.push_back(cloned);
-                  }
-                  return {};
-                });
-            const OpId new_loop = m.region(pr).ops.back();
-            if (p.loop_law & kForBlock) m.or_op_law(new_loop, kForBlock);
-          };
+            for (ValueId cv : new_carried) m.types[cv.v].flags = vf;
+            for (ValueId ov : outs) m.types[ov.v].flags = vf;
+            *cur = std::move(outs);
+          } else if (extra_law) {
+            m.or_op_law(m.region(pr).ops.back(), extra_law);
+          }
+        };
 
-          emit_part(p.idx_true, true);
-          emit_part(p.idx_false, false);
+        if (p.is_twosum_carried) {
+          std::vector<ValueId> cur = {p.orig_init, p.orig_init_comp};
+          const std::vector<ValueId> yorig = {p.yield_val, p.yield_comp};
+          emit_part(p.idx_true, true, &cur, yorig, true, 0);
+          emit_part(p.idx_false, false, &cur, yorig, true, 0);
+          b.emit(OpKind::Copy, 0, {cur[0]}, {p.orig_out});
+          b.emit(OpKind::Copy, 0, {cur[1]}, {p.orig_out_comp});
+        } else if (p.is_carried_add) {
+          std::vector<ValueId> cur = {p.orig_init};
+          const std::vector<ValueId> yorig = {p.yield_val};
+          emit_part(p.idx_true, true, &cur, yorig, true, 0);
+          emit_part(p.idx_false, false, &cur, yorig, true, 0);
+          b.emit(OpKind::Copy, 0, {cur[0]}, {p.orig_out});
+        } else {
+          std::vector<ValueId> cur;
+          const uint16_t law = (p.loop_law & kForBlock) ? kForBlock : 0;
+          emit_part(p.idx_true, true, &cur, {}, false, law);
+          emit_part(p.idx_false, false, &cur, {}, false, law);
         }
         ++total_rewrites;
       }
