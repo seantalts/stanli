@@ -5879,6 +5879,27 @@ void test_localize_dead_col_carried() {
                    1e-12);
     }
   }
+  // G: Reject loop output returned directly via Function::results.
+  {
+    constexpr int R = 4, C = 3, N = R * C;
+    const std::vector<double> z(N, 0.0);
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(C));
+      const ValueId init = b.constant_vec(z);
+      auto outs = b.for_loop(i32(b, 0), i32(b, C - 1), {init},
+                             [&](ValueId iv, const std::vector<ValueId>& c) {
+                               const ValueId off =
+                                   b.binary(BinaryOp::IMul, iv, i32(b, R));
+                               return std::vector<ValueId>{
+                                   b.insert(c[0], {off}, b.extract(x, {iv}))};
+                             });
+      b.set_results(outs);
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("localize_dead_col_reject_fn_result", count_for_out(opt), 1);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "localize_dead_col_reject_fn_result");
+  }
 }
 
 }  // namespace

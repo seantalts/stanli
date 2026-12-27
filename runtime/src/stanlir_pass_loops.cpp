@@ -5180,7 +5180,7 @@ LC_COLD_SIZE bool lc_is_uniform_const(const Module& m, const FnInfo& I,
 }
 
 struct LcWork {
-  std::vector<int> fn_uses, seen;
+  std::vector<int> seen;
   std::vector<ValueId> chain;
   std::vector<uint32_t> edits;  // triples: op.v, r.v, idx|(val+1)<<4|nz<<8
   std::vector<OpId> pre_ops;
@@ -5273,17 +5273,7 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
     int64_t for_lo = 0, for_hi = -1;
     if (!for_bounds(m, I, fo, &for_lo, &for_hi) || for_hi < for_lo) continue;
 
-    if (wb.fn_uses.empty()) {
-      wb.fn_uses.assign(m.types.size(), 0);
-      for (OpId uoi : I.ops) {
-        const Op uop = m.op(uoi);
-        for (int q = 0; q < uop.n_in; ++q) {
-          const uint32_t vv = m.in(uop, q).v;
-          if (vv < wb.fn_uses.size()) wb.fn_uses[vv]++;
-        }
-      }
-      wb.seen.assign(m.types.size(), -1);
-    }
+    if (wb.seen.empty()) wb.seen.assign(m.types.size(), -1);
 
     wb.pre_ops.clear();
     ValueId zero_i32{}, last_fv{};
@@ -5294,7 +5284,7 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
     for (int k = 0; k < n_out; ++k) {
       const Op fo_k = m.op(foi);
       const ValueId out_v = m.out(fo_k, k);
-      if (wb.fn_uses[out_v.v] != 0) continue;
+      if (out_v.v >= I.uses.size() || I.uses[out_v.v] != 0) continue;
       const ValueId init_v = m.in(fo_k, k + 2);
       const Type& it = m.type(init_v);
       if (it.elem != Elem::F64 || it.rank != 1) continue;
@@ -5317,7 +5307,8 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
       }
       ok = ok && ctx.R > 0 && ctx.R < N && (N % ctx.R) == 0;
       for (ValueId cv : wb.chain) {
-        if (ok && wb.seen[cv.v] != wb.fn_uses[cv.v]) ok = false;
+        if (ok && (cv.v >= I.uses.size() || wb.seen[cv.v] != I.uses[cv.v]))
+          ok = false;
         wb.seen[cv.v] = -1;
       }
       if (!ok) continue;
@@ -5329,7 +5320,6 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
         last_R = ctx.R;
         last_fb = fb;
         wb.seen.resize(m.types.size(), -1);
-        wb.fn_uses.resize(m.types.size(), 0);
       }
       const Type rt = Type::vec((int32_t)ctx.R);
       for (ValueId cv : wb.chain) m.types[cv.v] = rt;
@@ -5346,7 +5336,6 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
             wb.pre_ops.push_back(c.first);
             zero_i32 = c.second;
             wb.seen.resize(m.types.size(), -1);
-            wb.fn_uses.resize(m.types.size(), 0);
           }
           idx_v = zero_i32;
         }
