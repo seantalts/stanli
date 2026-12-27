@@ -484,13 +484,18 @@ inline void trsm_scale_row(double* const (&bp)[TileJ], int64_t idx, double diag,
   }
 }
 
-template <bool Lower, int TileJ>
-#if defined(__GNUC__) || defined(__clang__)
-[[gnu::always_inline]]
+#if defined(_MSC_VER)
+#define VECLIFT_BLAS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define VECLIFT_BLAS_INLINE __attribute__((always_inline)) inline
+#else
+#define VECLIFT_BLAS_INLINE inline
 #endif
-inline void trsm_left_notrans(bool unit, int64_t m, const double* a,
-                              int64_t lda,
-                              double* const (&bp)[TileJ]) noexcept {
+
+template <bool Lower, int TileJ>
+VECLIFT_BLAS_INLINE void trsm_left_notrans(
+    bool unit, int64_t m, const double* a, int64_t lda,
+    double* const (&bp)[TileJ]) noexcept {
   for (int64_t step = 0; step < m; ++step) {
     const int64_t k = Lower ? step : (m - 1 - step);
     double x[TileJ];
@@ -519,11 +524,9 @@ inline void trsm_left_notrans(bool unit, int64_t m, const double* a,
 }
 
 template <bool Lower, int TileJ>
-#if defined(__GNUC__) || defined(__clang__)
-[[gnu::always_inline]]
-#endif
-inline void trsm_left_trans(bool unit, int64_t m, const double* a, int64_t lda,
-                            double* const (&bp)[TileJ]) noexcept {
+VECLIFT_BLAS_INLINE void trsm_left_trans(bool unit, int64_t m, const double* a,
+                                         int64_t lda,
+                                         double* const (&bp)[TileJ]) noexcept {
   for (int64_t step = 0; step < m; ++step) {
     const int64_t i = Lower ? (m - 1 - step) : step;
     double s[TileJ];
@@ -1097,10 +1100,8 @@ void trmm(bool left, bool lower, bool trans, bool unit, int64_t m, int64_t n,
   }
 }
 
-#if defined(__GNUC__) || defined(__clang__)
-[[gnu::always_inline]]
-#endif
-inline bool potrf_pivot(int64_t j, double* a, int64_t lda, double& d) noexcept {
+VECLIFT_BLAS_INLINE bool potrf_pivot(int64_t j, double* a, int64_t lda,
+                                     double& d) noexcept {
   double s = a[j + j * lda];
   for (int64_t k = 0; k < j; ++k) {
     const double ljk = a[j + k * lda];

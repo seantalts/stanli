@@ -335,7 +335,6 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
       if (!imm_b(fn, ci, ri)) need_op(ci.b, 0, 1);
     }
   };
-  auto bytes_of = [&](uint32_t v) { return value_bytes(fn.insts[v].type, ri); };
   auto edge_moves = [&](const Function::Edge& e) {
     return collect_edge_moves(fn, al, ri, e, /*filter=*/false);
   };
