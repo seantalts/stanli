@@ -109,16 +109,10 @@ void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
   X(triangular_solve_matrix<double, Index, 1, 6, false, 1, 0, 1>)             \
   X(triangular_solve_matrix<double, Index, 2, 1, false, 0, 0, 1>)             \
   X(triangular_solve_matrix<double, Index, 2, 1, false, 1, 0, 1>)             \
-  X(triangular_solve_matrix<double, Index, 2, 2, false, 1, 0, 1>)             \
   X(triangular_solve_matrix<double, Index, 2, 5, false, 0, 0, 1>)             \
-  X(triangular_solve_matrix<double, Index, 2, 6, false, 0, 0, 1>)             \
-  X(triangular_solve_matrix<double, Index, 2, 6, false, 1, 0, 1>)             \
   X(triangular_solve_vector<double, double, Index, 1, 1, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 1, false, 1>)           \
   X(triangular_solve_vector<double, double, Index, 1, 2, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 2, false, 1>)           \
   X(triangular_solve_vector<double, double, Index, 1, 5, false, 0>)           \
-  X(triangular_solve_vector<double, double, Index, 1, 6, false, 1>)           \
   X(householder_qr_inplace_blocked<Matrix<double, Dynamic, Dynamic>,          \
                                    Matrix<double, Dynamic, 1>, double, true>)
 

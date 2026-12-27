@@ -60,8 +60,12 @@ void eigvals_bwd(KernelCtx& ctx) {
   ScratchMark mark(ctx_scratch(ctx));
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   MapM tmp(mark.alloc<double>(nn), n, n);
-  // stan/math/rev/fun/eigenvalues_sym.hpp, in the same association order.
-  tmp.noalias() = eigenvecs * eigenvals_adj.asDiagonal();
+  for (int64_t j = 0; j < n; ++j) {
+    const double dj = eigenvals_adj[j];
+    const double* src = eigenvecs.data() + j * n;
+    double* dst = tmp.data() + j * n;
+    for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * dj;
+  }
   eigen_dgemm_into(ctx.in_adj[0].data, n, n, n, tmp.data(), n, false,
                    eigenvecs.data(), n, true, 1.0, 1.0);
 }

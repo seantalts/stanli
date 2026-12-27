@@ -1,3 +1,5 @@
+#include <stanli/eigen_instances.hpp>  // first: see the header
+
 // multi_normal_lpdf and multi_normal_cholesky_lpdf, split from
 // matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
@@ -67,8 +69,13 @@ inline void mn_zero_inactive(double* scratch, int64_t n, unsigned mask) {
 template <typename HalfVec, typename InvMat>
 inline void mn_deposit_cov_partial(double* scratch, int64_t n,
                                    const HalfVec& half, const InvMat& inverse) {
-  MapM partial(scratch + 2 * n, n, n);
-  partial.noalias() = half * half.transpose();
+  double* p = scratch + 2 * n;
+  for (int64_t j = 0; j < n; ++j) {
+    const double hj = half[j];
+    double* col = p + j * n;
+    for (int64_t i = 0; i < n; ++i) col[i] = half[i] * hj;
+  }
+  MapM partial(p, n, n);
   partial -= inverse;
   partial *= 0.5;
 }
@@ -140,7 +147,8 @@ inline bool mn_check_llt_diag(const LMat& L, const CMapM& sigma, int64_t n,
     inverse.setIdentity();
     ldlt.solveInPlace(inverse);
     if (!inverse.allFinite() || !half.allFinite()) [[unlikely]]
-      half.noalias() = inverse * diff;
+      eigen_dgemm_into(half.data(), n, 1, n, inverse.data(), n, false,
+                       diff.data(), n, false, 1.0, 0.0);
     mn_zero_inactive(ctx.scratch, n, mask | 4u);
     mn_deposit_cov_partial(ctx.scratch, n, half, inverse);
   } else if (record) {
@@ -201,7 +209,8 @@ double mn_single_fwd(KernelCtx& ctx) {
           Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(n)), n);
           if (!dense_blas::gemv(false, n, n, 1.0, L.data(), n, diff.data(), 0.0,
                                 half.data())) {
-            half.noalias() = L * diff;
+            eigen_dgemm_into(half.data(), n, 1, n, L.data(), n, false,
+                             diff.data(), n, false, 1.0, 0.0);
           }
           logp += -0.5 * log_det - 0.5 * diff.dot(half);
           if (record) {
@@ -357,8 +366,13 @@ double mnc_direct_fwd(KernelCtx& ctx) {
       std::fill_n(ctx.scratch, 2 * n, 0.0);
       VecD scaled_diff_v = half_v;
       dense_blas::trmv_lower(true, n, inv_L.data(), n, scaled_diff_v.data());
-      MapM partial(ctx.scratch + 2 * n, n, n);
-      partial.noalias() = scaled_diff_v * half_v.transpose();
+      double* p = ctx.scratch + 2 * n;
+      for (int64_t j = 0; j < n; ++j) {
+        const double hj = half_v[j];
+        double* col = p + j * n;
+        for (int64_t i = 0; i < n; ++i) col[i] = scaled_diff_v[i] * hj;
+      }
+      MapM partial(p, n, n);
       partial -= inv_L.transpose();
     }
     logp -= 0.5 * stan::math::sum(stan::math::dot_self(half_v));
@@ -408,8 +422,13 @@ double mnc_direct_fwd(KernelCtx& ctx) {
                                inv_L.data(), n);
     // partial starts at zero, so this is partial += s h' - inv_L', without
     // the heap temporary that Eigen gives the product inside that sum.
-    MapM partial(ctx.scratch + 2 * n, n, n);
-    partial.noalias() += scaled_diff * half.transpose();
+    double* p = ctx.scratch + 2 * n;
+    for (int64_t j = 0; j < n; ++j) {
+      const double hj = half.data()[j];
+      double* col = p + j * n;
+      for (int64_t i = 0; i < n; ++i) col[i] += scaled_diff.data()[i] * hj;
+    }
+    MapM partial(p, n, n);
     partial -= inv_L.transpose();
     if (!partial.allFinite() || !scaled_diff.allFinite())
       return mnc_inverse_fwd(ctx, n, propto, mask, record);

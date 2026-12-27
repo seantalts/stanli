@@ -2,6 +2,7 @@
 // from matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <cstddef>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/abs.hpp>
@@ -179,7 +180,6 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   const size_t bb =
       static_cast<size_t>(block_size_) * static_cast<size_t>(block_size_);
-  double* d_ptr = mark.alloc<double>(bb);
   double* tmp_d_ptr = mark.alloc<double>(bb);
   MapM L_adj(mark.alloc_zero<double>(nn), n, n);
   L_adj.triangularView<Lower>() = CMapM(G_data, n, n);
@@ -188,17 +188,16 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
     const int nb = k - j;
     const int mb = M_ - k;
     auto R = L_A.block(j, 0, nb, j);
-    MapM D(d_ptr, nb, nb);
-    D = L_A.block(j, j, nb, nb);
+    const double* L_jj = L_A.data() + j + static_cast<ptrdiff_t>(j) * n;
     auto B = L_A.block(k, 0, mb, j);
     auto C = L_A.block(k, j, mb, nb);
     auto R_adj = L_adj.block(j, 0, nb, j);
     auto D_adj = L_adj.block(j, j, nb, nb);
     auto B_adj = L_adj.block(k, 0, mb, j);
     auto C_adj = L_adj.block(k, j, mb, nb);
-    D.transposeInPlace();
     if (mb > 0) {
-      D.template triangularView<Upper>().solveInPlace(C_adj.transpose());
+      dense_blas::portable::trsm(false, true, false, false, mb, nb, 1.0, L_jj,
+                                 n, C_adj.data(), n);
       if (j > 0) {
         ScratchMark inner(arena);
         MapM b_tmp(inner.alloc<double>(static_cast<size_t>(mb) *
@@ -213,13 +212,20 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
                        C.data(), n, false, 1.0, 0.0);
       D_adj.noalias() -= d_tmp;
     }
+    for (int col = 1; col < nb; ++col) {
+      double* p = D_adj.data() + static_cast<ptrdiff_t>(col) * n;
+      for (int row = 0; row < col; ++row) p[row] = 0.0;
+    }
     MapM tmp_d(tmp_d_ptr, nb, nb);
-    tmp_d.noalias() = D * D_adj.template triangularView<Lower>();
+    eigen_dgemm_into(tmp_d.data(), nb, nb, nb, L_jj, n, true, D_adj.data(), n,
+                     false, 1.0, 0.0);
     D_adj = tmp_d;
     D_adj.template triangularView<StrictlyUpper>() =
         D_adj.adjoint().template triangularView<StrictlyUpper>();
-    D.template triangularView<Upper>().solveInPlace(D_adj);
-    D.template triangularView<Upper>().solveInPlace(D_adj.transpose());
+    dense_blas::portable::trsm(true, true, true, false, nb, nb, 1.0, L_jj, n,
+                               D_adj.data(), n);
+    dense_blas::portable::trsm(false, true, false, false, nb, nb, 1.0, L_jj, n,
+                               D_adj.data(), n);
     if (j > 0 && mb > 0) {
       ScratchMark inner(arena);
       MapM r_tmp(
@@ -375,8 +381,10 @@ void inverse_bwd(KernelCtx& ctx) {
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   MapM t1(mark.alloc<double>(nn), n, n);
   MapM t2(mark.alloc<double>(nn), n, n);
-  t1.noalias() = y.transpose() * g;
-  t2.noalias() = t1 * y.transpose();
+  eigen_dgemm_into(t1.data(), n, n, n, y.data(), n, true, g.data(), n, false,
+                   1.0, 0.0);
+  eigen_dgemm_into(t2.data(), n, n, n, t1.data(), n, false, y.data(), n, true,
+                   1.0, 0.0);
   MapM(ctx.in_adj[0].data, n, n) -= t2;
 }
 
@@ -398,8 +406,10 @@ void inverse_spd_bwd(KernelCtx& ctx) {
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   MapM t1(mark.alloc<double>(nn), n, n);
   MapM adj_m(mark.alloc<double>(nn), n, n);
-  t1.noalias() = y.transpose() * g;
-  adj_m.noalias() = -(t1 * y.transpose());
+  eigen_dgemm_into(t1.data(), n, n, n, y.data(), n, true, g.data(), n, false,
+                   1.0, 0.0);
+  eigen_dgemm_into(adj_m.data(), n, n, n, t1.data(), n, false, y.data(), n,
+                   true, -1.0, 0.0);
   // Halve before adding: (x + x) / 2 overflows for a finite x near the
   // double maximum, while x / 2 + x / 2 is x exactly.
   MapM(ctx.in_adj[0].data, n, n) += 0.5 * adj_m + 0.5 * adj_m.transpose();
