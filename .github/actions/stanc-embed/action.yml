@@ -93,15 +93,20 @@ runs:
       shell: bash
       env:
         OPAM_ARCH: ${{ inputs.opam-arch }}
+        GITHUB_TOKEN: ${{ github.token }}
       run: |
         url=https://github.com/ocaml/opam/releases/download
-        for attempt in 1 2 3 4 5; do
-          if curl -fsSL -o /tmp/opam \
+        auth=()
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+          auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+        fi
+        for attempt in 1 2 3 4 5 6; do
+          if curl -fsSL "${auth[@]}" -o /tmp/opam \
             "$url/$OPAM_VERSION/opam-$OPAM_VERSION-$OPAM_ARCH"; then
             break
           fi
-          [ "$attempt" -lt 5 ] || exit 1
-          sleep $((attempt * 2))
+          [ "$attempt" -lt 6 ] || exit 1
+          sleep $(( (1 << attempt) + RANDOM % 5 ))
         done
         chmod +x /tmp/opam
         sudo install -m 755 /tmp/opam /usr/local/bin/opam 2>/dev/null ||

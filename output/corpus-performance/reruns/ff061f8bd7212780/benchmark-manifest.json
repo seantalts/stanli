@@ -1,24 +1,24 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-d/int/build/bench_grad",
-      "build_timeout": 900,
-      "cmdstan": "/Users/xitrium/claud/stanli-d/int/deps/cmdstan",
+      "bench": "/Users/xitrium/claud/stanli-s2/s2-int/build-rel/bench_grad",
+      "build_timeout": 900.0,
+      "cmdstan": "/Users/xitrium/claud/stanli-s2/s2-int/deps/cmdstan",
       "corpus": "all",
       "filter": "",
-      "gradient_timeout": 60,
+      "gradient_timeout": 60.0,
       "measure_ms": 40,
-      "models": "arma11,ch09_m9_2,nn_rbm1bJ100,prophet,radon_county",
-      "pdb": "/Users/xitrium/claud/stanli-d/int/deps/posteriordb",
+      "models": "arma11",
+      "pdb": "/Users/xitrium/claud/stanli-s2/s2-int/deps/posteriordb",
       "points": 10,
       "rounds": 6,
-      "stanc": "/Users/xitrium/claud/stanli-d/int/deps/stanc3/stanc-pinned",
+      "stanc": "/Users/xitrium/claud/stanli-s2/s2-int/deps/stanc3/stanc-pinned",
       "stancflags": "",
-      "stanli_compile": "/Users/xitrium/claud/stanli-d/int/deps/stanc3/embed/4989229d084258d0/stanli-compile",
+      "stanli_compile": "/Users/xitrium/claud/stanli-s2/s2-int/deps/stanc3/embed/4989229d084258d0/stanli-compile",
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "3eedc1e0089dcc52702964068f5e8af3b8b0fe2fa1831067e71a3acc54ee1e6b",
+      "bench": "474eb61bcd4ff490ef1043674ff724b94cfc0ad878576f115f81c09816872877",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
       "stanli_compile": "2c90ca8dac8baa6e1fcf5f074398791702155c112c52185f6925cd95f22613b9"
     },
@@ -31,45 +31,10 @@
         "points_sha256": "e6803b5488b5cc912ffe04d8dd74bfb393be2a5b74e2ca9a833f6fd52c9e51ab",
         "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
         "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
-      },
-      "ch09_m9_2": {
-        "collection": "rethinking",
-        "data": "37bbcebbd4b6fce32ec82aacc707bab838ce294a276f148ea51318e8661355e6",
-        "gradient_count": 46703,
-        "point_source": "reference_run",
-        "points_sha256": "181e5ea03f7bb35261b1ccb9b6cc68ec48479d8afee8841906d45869e51ff78d",
-        "reference_sha256": "aa46fd6f38f96866f6bf0b9e3a3fd6edbcf5e905cbb0c524021061d4c093a499",
-        "stan": "8807c3028c508aeb12decd2dc7b58a8a60a831534abf4d0f63bfdc924eca4bd8"
-      },
-      "nn_rbm1bJ100": {
-        "collection": "posteriordb",
-        "data": "0f362faf991baf1367dd9079a90de15bcbdbbec913375558c9f40351d8080273",
-        "gradient_count": 5000,
-        "point_source": "fixed",
-        "reference_sha256": "153bf107196ac6bfb3f4557cbd9e33a99bbf91e859a55726534d2b75be774166",
-        "stan": "810f47fa99f782219c6b16fdb23e719e126dfb678997c0ae0f4b3498a0cdc801"
-      },
-      "prophet": {
-        "collection": "posteriordb",
-        "data": "b324915b127de06696f11af45cd6a763d277fc23cbc822a1b3d1b04e387ec73c",
-        "gradient_count": 1657571,
-        "point_source": "reference_run",
-        "points_sha256": "1cb916c9424188ae4b4892bef3659aafed0feaad52c503e7c3fbc4a771f93bd0",
-        "reference_sha256": "cd13a04f4900b217d61b10027876250b6819ea1ff74da9e66eac3a4c3ff1eea0",
-        "stan": "e3fcbc4b053e2e8f270ad611eba9fe593146aa24bb01940e91cd4e17450239b5"
-      },
-      "radon_county": {
-        "collection": "posteriordb",
-        "data": "9da56b96a78b48d42635173f313a2dd812b613a4231aa4a31f452d0875dcda28",
-        "gradient_count": 48841,
-        "point_source": "reference_run",
-        "points_sha256": "b88f3b32b684f6b1b1c106b23d72090f0eeb3d7c388aca624b0a3f77afbce775",
-        "reference_sha256": "e4b4959890710ceaeac73153c096c17859363af97447aad24ac43f8f1caeaab0",
-        "stan": "a198eede373add8ab481a34eee83fc23410299b5c5982dd0bcbb738eb21ffd55"
       }
     },
     "machine": {
-      "host": "SeansMacStudio",
+      "host": "Seans-Mac-Studio.local",
       "logical_cpus": 32,
       "platform": "macOS-26.6.2-arm64-arm-64bit",
       "processor": "arm"
@@ -87,7 +52,7 @@
       "warmup": 1000
     },
     "sources": {
-      "harnesses/corpus_bench.py": "1984a4341034bbfd96d1411a8b7353b8e52b612b369ff83c45e98269d1bc49d0",
+      "harnesses/corpus_bench.py": "c9e9f6af9ff31567c044e4c9eda7553bb50ad2c374dac5f180af3de813357175",
       "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
       "tools/bench_grad.cpp": "df640511dfb1c58985ba6736362e86eff63658f994c6e3706c1e3f0f19b4b286",
       "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
@@ -97,7 +62,7 @@
       "tools/verify_refs.py": "5613b3e379955c68a5346b8439fd5fe684607a8843f7f4f07551b03f7cf655af"
     },
     "stanli_source": {
-      "head": "e6ad372d4b2a31613f26be38dc869e5bb1a09b40",
+      "head": "b86fff85bc7b00d13e91b6f5712519668b082249",
       "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
@@ -153,6 +118,6 @@
       }
     }
   },
-  "run_id": "1bab966f62dc96dd",
-  "started_utc": "2026-12-26T21:59:09Z"
+  "run_id": "ff061f8bd7212780",
+  "started_utc": "2026-12-27T14:59:47Z"
 }

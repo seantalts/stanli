@@ -48,14 +48,21 @@ layers of rules: **non-negotiable invariants** (floors that never regress) and
   x86-64. When a small model shifts past `+5%`, confirm whether it is real
   extra work or `.text`/front-end alignment using hardware counters
   (`perf stat` instruction/branch/cycle counts and symbol offsets).
+- **Binary size guardrails:** stripped `.text` / `__TEXT` size is **not** a
+  Pareto compression objective; instead it is protected by two hard caps —
+  at most **`+10%` growth per overnight session** (relative to session start,
+  or the comparison baseline when run standalone) and an **absolute hard cap of
+  `2×` the anchor binary size** (measured via `tools/binary_size.py` /
+  `scorecard.py`).
 - **Formatting and hygiene:** `tools/format.sh --check` passes (preventing line
   golfing), and repository documentation stays general-purpose.
 
 ### Allowed move classes
 
-1. **Compression moves (Pareto-dominant):** faster *and* simpler or smaller —
-   for example, replacing a multi-tier template family with a single zero-heap
-   portable routine that shrinks object `.text` and speeds up hot paths.
+1. **Compression moves (Pareto-dominant):** faster *and* simpler — for
+   example, replacing a multi-tier template family with a single zero-heap
+   portable routine that cuts source LOC, build cost, or conceptual surface
+   area while keeping speed flat-or-faster and binary size within its hard caps.
 2. **Layer-lowering moves (unification enablers):** modest new code *only* when
    it introduces a general primitive at a lower layer (`veclift` < `StanLIR` IR
    < MIR lowering < C++ kernel) that speeds up a whole computational idiom or
@@ -74,7 +81,7 @@ repository utilities where available (`tools/binary_size.py`,
 | Dimension | Concrete metrics | Why it resists gaming |
 | --- | --- | --- |
 | **Performance** | ARM64 and x86-64 corpus median, geomean, **worst-10 vs CmdStan**, and basis-idiom geomean | Captures both typical throughput and long-tail cliffs |
-| **Code simplicity** | Stripped `.text` / `__TEXT` bytes and symbol-bucket attribution (`tools/binary_size.py`, supporting ELF `nm --print-size` and Mach-O `nm -n -m` + `otool -l` + `c++filt`), formatted non-comment LOC, and max function LOC | Removing blank lines or compressing formatting cannot shrink machine code |
+| **Source simplicity** | Formatted non-comment LOC, `runtime/` + `libs/veclift/` LOC, and max function LOC (`.text` / `__TEXT` bytes from `tools/binary_size.py` are still measured for visibility and hard-cap guardrails, not as a Pareto objective) | Removing blank lines or compressing formatting cannot shrink formatted source complexity or max function length |
 | **Build & packaging cost** | Peak single-TU compile RSS, serial build time, and vendored header count | Directly penalizes C++ template bloat and heavy includes |
 | **Architectural unity** | Duplicate-path / mechanism count (AOT-vs-JIT mirrors, `OP_*` opcodes, `StanLIR` `OpKind`s and passes, dispatch tiers) | Measures conceptual surface area, not just file length |
 | **Generalization ratio** | Idioms/models improved per net concept added, or LOC deleted next cycle per LOC added now | Rewards reusable primitives over point fixes |
@@ -87,12 +94,33 @@ re-run.
 
 When a cycle combines multiple independent tracks on an integration branch,
 pass `--tracks-json` to `compare_scorecard.py` for **per-track Pareto verdict
-accounting**: `COMPRESS` tracks (such as `.text`-shrinking template collapses)
-and `LAYER_LOWER` tracks (such as bounded new lowering logic for general idiom
-speedups) are scored separately so combined branches do not blur net-LOC versus
-machine-code wins. Any track marked `is_template_collapse: true` must also
-include a passing `targeted_abba` pre-gate report (zero failures, zero
-`>+5%` regressions on its target family) before integration.
+accounting**: `COMPRESS` tracks (such as unifying duplicated passes or
+collapsing redundant helpers) and `LAYER_LOWER` tracks (such as bounded new
+lowering logic for general idiom speedups) are scored separately so combined
+branches do not blur net-LOC reductions with capability additions. Any track
+marked `is_template_collapse: true` must also include a passing `targeted_abba`
+pre-gate report (zero failures, zero `>+5%` regressions on its target family)
+before integration.
+
+To prevent mixed performance/debloat cycles from hiding source-LOC growth, pass
+`--cycle-stroke` to `compare_scorecard.py`:
+
+- **`--cycle-stroke stroke1` (ROI-bounded capability cycle):** permits positive
+  `runtime/` + `libs/veclift/` LOC only when bounded by
+  `--max-layer-lower-loc` and `--max-loc-per-geomean-pct` (default `250` LOC
+  per `1%` geomean win across architectures or basis idioms). Rejects
+  `COMPRESS` tracks mixed into the cycle.
+- **`--cycle-stroke stroke2` (pure compression cycle):** enforces a strict
+  ratchet requiring **`net_runtime_plus_veclift_loc < 0`** with zero `+LOC`
+  tradeoff escape hatch (binary `.text` size is governed solely by the `+10%`
+  nightly and `2×` anchor hard caps, not required to shrink on Stroke 2).
+  Rejects `LAYER_LOWER` tracks mixed into the cycle.
+- **`mixed_perf_debloat` / `mixed` kinds are unconditionally rejected** at both
+  the cycle and track levels.
+
+When `simplicity.loc.runtime_plus_veclift` is present in scorecards (or
+`runtime_plus_veclift_loc_delta` in track records), the strict gates evaluate
+that scoped production-source metric rather than total repo LOC.
 
 ## 3. Three-bucket evaluation split
 
@@ -189,18 +217,53 @@ proposals for Stroke 1:
    `execution_manifest`, `STANLI_CPP_JIT_WHY`, and timing before vs after. Any
    small perturbation that triggers a bail-out and a `> 1.3x` slowdown becomes
    a **Stroke-1 generalization proposal** carrying the exact rejection reason.
-3. **Structural clone and tier-collapse scanning:** periodically scan
-   `runtime/` and `libs/veclift/` for:
+3. **Structural clone, tier-collapse, and source-LOC bloat scanning:**
+   periodically run `tools/hillclimb/probe_structure.py --base-ref <ref>` on
+   `runtime/` and `libs/veclift/` to report:
    - Parallel mirrors and duplicated logic (overlapping opcode switches, math
      helpers, or matching/verifier clones)
    - High-instantiation template grids and multi-tier dispatch ladders (via
      `nm`/`objdump` symbol counts and `.text` per family)
-   Propose tier-collapse experiments replacing `N` tiers with one general path
-   plus a tiny cold fallback, then feed any regression through residual ablation.
+   - Source-LOC bloat targets: top files by non-comment LOC, recent net LOC
+     growth relative to `--base-ref`, likely narrow/special-case pattern
+     matchers, and duplicated multi-line loop or helper blocks
+   Propose tier-collapse or unification experiments replacing `N` tiers with
+   one general path plus a tiny cold fallback, then feed any regression through
+   residual ablation.
 4. **Push-down audits:** for bespoke `OP_*` kernels or host-side compiler
    workarounds, test pushing the logic one layer down (`stanc3` -> `StanLIR` IR
    -> `veclift` / `dense_blas`). Flat timing means delete immediately; a
    regression feeds residual ablation to pinpoint what the lower layer lacks.
+
+### Architectural reflection ("zoom-out") step
+
+Local hill climbing drifts when narrow wins accumulate faster than shared
+abstractions. Every `N` cycles (default `4`) or whenever cumulative production
+source growth reaches `+1,000` net `runtime/` + `libs/veclift/` LOC, pause
+local Stroke-1 cycles and generate an **Architectural Reflection Packet**:
+
+```bash
+python3 tools/hillclimb/probe_structure.py \
+  --reflect-packet --base-ref <ref> --ledger <ledger.jsonl> --markdown
+```
+
+The packet bundles directory-level net LOC, top-growing files, narrow pattern
+matchers, duplicated loop/helper blocks, overlapping switches, template
+families, and recent ledger outcomes alongside five forcing questions:
+
+1. **Pattern collapse:** Are 2+ recent fast paths or matchers instances of one
+   general abstraction?
+2. **Layer unification:** Are multiple wins coming from one tier lagging a
+   canonical single-source table?
+3. **Goodhart / metric drift:** Is any axis creeping while another improves
+   (for example, `+LOC` hiding behind RSS, compile time, or modest speed wins)?
+4. **Dead-end synthesis:** What missing lower-layer primitive do recent ledger
+   rejections point to?
+5. **Next Stroke-2 mandate:** Emit 2–4 concrete unification/compression tickets
+   with target net-negative LOC budgets.
+
+When triggered by net LOC growth (`>= +1,000`), the next cycle after
+recording the reflection must be a pure Stroke-2 compression cycle (`-LOC`).
 
 ## 5. Layout, operational loop, and autonomous guardrails
 
@@ -220,7 +283,7 @@ Keeping the held-out set and machine-specific runner configuration outside git
 keeps the repository clean for any contributor and prevents diagnostic prompts
 from inspecting held-out models directly.
 
-### Six-step cycle
+### Seven-step cycle
 
 1. **Snapshot** `metrics.json` on the current baseline.
 2. **Generate 3–5 concrete, falsifiable hypotheses** from profiling (`objdump`,
@@ -232,8 +295,11 @@ from inspecting held-out models directly.
    Pareto classification (plus the blind held-out aggregate check at cycle end).
 5. **Revert cleanly and log failures** into `ledger.jsonl` with measured deltas
    and root cause so rejected experiments are never repeated.
-6. **Ratchet the baseline** on kept winners, regenerate `metrics.json`, and
-   start the next cycle.
+6. **Ratchet the baseline** on kept winners and regenerate `metrics.json`.
+7. **Reflect ("zoom out")** whenever `N` cycles or `+1,000` net production LOC
+   have elapsed: run `probe_structure.py --reflect-packet`, answer the five
+   forcing questions, queue 2–4 Stroke-2 unification tickets, and start the
+   next cycle.
 
 ### Guardrails for autonomous overnight runs
 

@@ -1747,18 +1747,28 @@ def replay_corpus(name, selected, check_bin, passes, jobs, timeout):
                                1e-9, opts=opts, truth=truth.get(model))
 
         leg = " with the fixture passes" if passes else ""
-        with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
-            for model, status, rel, ulp, n, detail, notes in pool.map(
-                    one, selected or sorted(models)):
-                for note in notes:
-                    print(note)
-                values += n
-                if status != "OK":
-                    failures.append(model)
-                    print(f"{status} {model}{leg} {detail}")
-                else:
-                    print(f"PASS {model}{leg}: {n} values, worst {rel:.2e} "
-                          f"({ulp} ulp)")
+        ordered = selected or sorted(models)
+
+        def report(result):
+            nonlocal values
+            model, status, rel, ulp, n, detail, notes = result
+            for note in notes:
+                print(note)
+            values += n
+            if status != "OK":
+                failures.append(model)
+                print(f"{status} {model}{leg} {detail}")
+            else:
+                print(f"PASS {model}{leg}: {n} values, worst {rel:.2e} "
+                      f"({ulp} ulp)")
+
+        if jobs == 1:
+            for result in map(one, ordered):
+                report(result)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+                for result in pool.map(one, ordered):
+                    report(result)
     count = len(selected or models)
     print(f"\n{count - len(failures)}/{count} {name} models match their "
           f"CmdStan references{leg} ({values} values compared)")
@@ -1900,6 +1910,8 @@ def main():
                          "TRUTH_MEASURED lines of replay logs, such as the "
                          "logs of a CI run, and replay nothing")
     args = ap.parse_intermixed_args()
+    if args.jobs < 1:
+        ap.error("--jobs must be >= 1")
     if args.truth_bounds_from:
         return write_truth_bounds(args.truth_bounds_from)
     if args.corpus:

@@ -2295,6 +2295,76 @@ void test_reroll_heavy_additive_tail() {
   }
 }
 
+void test_simplex_log_hoist_f64_data_idx() {
+  // Regression: LDA-style index arrays loaded as F64 Const vectors and cast via
+  // Cast(ToI32, Extract(cvec, n)) must still allow hoist_simplex_log_extracts
+  // to hoist UnaryOp::Log out of the outer For loop.
+  constexpr int64_t K = 5;
+  constexpr int64_t N = 20;
+  std::vector<double> idx(N);
+  for (int64_t n = 0; n < N; ++n) idx[(size_t)n] = (double)(n % K);
+  const Prog before = build(
+      [&](Builder& b) {
+        const ValueId raw = b.param(Type::vec(K - 1));
+        KernelSite site;
+        expect_true("simplex bind",
+                    bind_kernel_site(OP_CONSTRAIN_SIMPLEX, 0, {K - 1}, K,
+                                     {1, 2, 3, 4, 5}, nullptr, &site));
+        const uint32_t sid = b.add_site(std::move(site));
+        const auto sc =
+            b.call_kernel(sid, {raw}, {Type::vec(K), Type::scalar()});
+        const ValueId theta = sc[0];
+        b.target_add(sc[1]);
+        const ValueId is = b.constant_vec(idx);
+        const ValueId zvec = b.constant_vec(std::vector<double>(K, 0.0));
+        b.for_loop(
+            i32(b, 0), i32(b, N - 1), {},
+            [&](ValueId n, const std::vector<ValueId>&) {
+              const ValueId ev = b.extract(is, {n});
+              b.module().clear_op_flags(
+                  OpId{(uint32_t)(b.module().num_ops() - 1)}, kMayThrow);
+              const ValueId j = b.cast(CastOp::ToI32, ev);
+              const auto gamma = b.for_loop(
+                  i32(b, 0), i32(b, K - 1), {zvec},
+                  [&](ValueId k, const std::vector<ValueId>& cur) {
+                    const ValueId lt =
+                        b.unary(UnaryOp::Log, b.extract(theta, {j}));
+                    const ValueId kd = b.cast(CastOp::ToF64, k);
+                    const ValueId t = add(b, lt, mul(b, kd, b.constant(0.1)));
+                    return std::vector<ValueId>{b.insert(cur[0], {k}, t)};
+                  });
+              b.target_add(b.reduce(ReduceOp::LogSumExp, gamma[0]));
+              return std::vector<ValueId>{};
+            });
+      },
+      {});
+  Prog after = before;
+  const PassOptions opt;
+  expect_eq("simplex f64 idx rewritten",
+            pass_sroa_small_vectors(after.m, after.fn, opt), 1);
+  int top_logs = 0, inner_logs = 0;
+  const Region& top = after.m.region(after.m.functions[after.fn].body);
+  for (OpId oi : top.ops) {
+    const Op op = after.m.op(oi);
+    if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log &&
+        after.m.type(after.m.out(op, 0)).size() == K)
+      ++top_logs;
+    if (op.kind == OpKind::For) {
+      for (OpId boi : after.m.region(op.region_id(0)).ops) {
+        const Op bop = after.m.op(boi);
+        if (bop.kind == OpKind::Unary && (UnaryOp)bop.sub == UnaryOp::Log)
+          ++inner_logs;
+      }
+    }
+  }
+  expect_eq("simplex f64 idx hoisted vector log", top_logs, 1);
+  // Only the inline short log_sum_exp's own log(sum(exp(...))) remains inside
+  // the outer loop.
+  expect_eq("simplex f64 idx only lse log inside loop", inner_logs, 1);
+  check_parity("simplex log hoist f64 data idx", before, after,
+               {{0.1, -0.2, 0.3, -0.1}, {0.5, 0.5, -0.5, 0.2}}, /*rtol=*/1e-13);
+}
+
 }  // namespace
 
 int main() {
@@ -2328,5 +2398,7 @@ int main() {
           {"inline_short_concat_cumsum_lse",
            test_inline_short_concat_cumsum_lse},
           {"reroll_heavy_additive_tail", test_reroll_heavy_additive_tail},
+          {"simplex_log_hoist_f64_data_idx",
+           test_simplex_log_hoist_f64_data_idx},
       });
 }

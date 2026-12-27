@@ -393,54 +393,42 @@ double* role_adj(const KernelCtx& ctx, const FusedGlmRoleRef& r) {
     }
     return;
   }
-  if (s.n_gathers == 1 && !s.Z1) {
-    const int* J = s.J1 + b;
-    if (s.has_a) {
-      for (int64_t i = 0; i < m; ++i) al[i] = (base[i * bs] + s.a) + s.r1[J[i]];
-    } else {
-      for (int64_t i = 0; i < m; ++i) al[i] = base[i * bs] + s.r1[J[i]];
-    }
-    return;
-  }
-  if (s.n_gathers == 1) {
-    const int* J = s.J1 + b;
-    const double* Z = s.Z1 + (s.z1_vec ? b : 0);
-    const int64_t zs = s.z1_vec ? 1 : 0;
-    if (s.has_a) {
-      for (int64_t i = 0; i < m; ++i)
-        al[i] = (base[i * bs] + s.a) + s.r1[J[i]] * Z[i * zs];
-    } else {
-      for (int64_t i = 0; i < m; ++i)
-        al[i] = base[i * bs] + s.r1[J[i]] * Z[i * zs];
-    }
-    return;
-  }
-  if (s.n_gathers == 2) {
+  if (s.n_gathers == 1 || s.n_gathers == 2) {
     // A missing Z is a scale of 1, and r * 1.0 is r exactly.
     static const double kOne = 1.0;
-    const int *J1 = s.J1 + b, *J2 = s.J2 + b;
+    const int *J1 = s.J1 + b, *J2 = s.n_gathers == 2 ? (s.J2 + b) : nullptr;
     const double* Z1 = s.Z1 ? s.Z1 + (s.z1_vec ? b : 0) : &kOne;
-    const double* Z2 = s.Z2 ? s.Z2 + (s.z2_vec ? b : 0) : &kOne;
+    const double* Z2 =
+        (s.n_gathers == 2 && s.Z2) ? s.Z2 + (s.z2_vec ? b : 0) : &kOne;
     const int64_t z1s = s.Z1 && s.z1_vec ? 1 : 0;
-    const int64_t z2s = s.Z2 && s.z2_vec ? 1 : 0;
-    const auto loop = [&](auto with_a, auto grouped) {
+    const int64_t z2s = s.n_gathers == 2 && s.Z2 && s.z2_vec ? 1 : 0;
+    const auto loop = [&](auto has_g2, auto with_a, auto with_z1,
+                          auto grouped) {
       for (int64_t i = 0; i < m; ++i) {
         double v = base[i * bs];
         if constexpr (decltype(with_a)::value) v = v + s.a;
-        const double t1 = s.r1[J1[i]] * Z1[i * z1s];
-        const double t2 = s.r2[J2[i]] * Z2[i * z2s];
-        if constexpr (decltype(grouped)::value)
-          al[i] = v + (t1 + t2);
-        else
-          al[i] = (v + t1) + t2;
+        const double t1 =
+            decltype(with_z1)::value ? s.r1[J1[i]] * Z1[i * z1s] : s.r1[J1[i]];
+        if constexpr (!decltype(has_g2)::value) {
+          al[i] = v + t1;
+        } else {
+          const double t2 = s.r2[J2[i]] * Z2[i * z2s];
+          al[i] = decltype(grouped)::value ? (v + (t1 + t2)) : ((v + t1) + t2);
+        }
       }
     };
     using T = std::true_type;
     using F = std::false_type;
-    if (s.has_a)
-      s.grouped ? loop(T{}, T{}) : loop(T{}, F{});
-    else
-      s.grouped ? loop(F{}, T{}) : loop(F{}, F{});
+    if (s.n_gathers == 1) {
+      if (s.has_a)
+        s.Z1 ? loop(F{}, T{}, T{}, F{}) : loop(F{}, T{}, F{}, F{});
+      else
+        s.Z1 ? loop(F{}, F{}, T{}, F{}) : loop(F{}, F{}, F{}, F{});
+    } else if (s.has_a) {
+      s.grouped ? loop(T{}, T{}, T{}, T{}) : loop(T{}, T{}, T{}, F{});
+    } else {
+      s.grouped ? loop(T{}, F{}, T{}, T{}) : loop(T{}, F{}, T{}, F{});
+    }
     return;
   }
   for (int64_t i = 0; i < m; ++i) al[i] = alpha_at(s, b + i);
@@ -672,37 +660,16 @@ BlockSumsFn block_sums_for(int64_t cols) {
 // pair_columns for columns [k0, k0 + cols) of X, eight at a time.
 void pair_columns_block(const double* X, int64_t N, int64_t k0, int64_t cols,
                         const double* d, int64_t b, int64_t m, Pair2* acc) {
+  using PairColsFn =
+      void (*)(const double* const*, const double*, int64_t, int64_t, Pair2*);
+  static constexpr PairColsFn kPairFns[8] = {
+      pair_columns<1>, pair_columns<2>, pair_columns<3>, pair_columns<4>,
+      pair_columns<5>, pair_columns<6>, pair_columns<7>, pair_columns<8>};
   for (int64_t k = k0; k < k0 + cols; k += 8) {
     const double* x[8];
     const int64_t n = std::min<int64_t>(k0 + cols - k, 8);
     for (int64_t c = 0; c < n; ++c) x[c] = X + (k + c) * N + b;
-    Pair2* a = acc + k;
-    switch (n) {
-      case 1:
-        pair_columns<1>(x, d, b, m, a);
-        break;
-      case 2:
-        pair_columns<2>(x, d, b, m, a);
-        break;
-      case 3:
-        pair_columns<3>(x, d, b, m, a);
-        break;
-      case 4:
-        pair_columns<4>(x, d, b, m, a);
-        break;
-      case 5:
-        pair_columns<5>(x, d, b, m, a);
-        break;
-      case 6:
-        pair_columns<6>(x, d, b, m, a);
-        break;
-      case 7:
-        pair_columns<7>(x, d, b, m, a);
-        break;
-      default:
-        pair_columns<8>(x, d, b, m, a);
-        break;
-    }
+    kPairFns[n - 1](x, d, b, m, acc + k);
   }
 }
 
@@ -765,167 +732,43 @@ struct Inner8 {
 };
 
 #ifdef STANLI_FGLM_NEON
-// Single-pass fused NEON Bernoulli-logit block for K == 1 (no gathers or a):
-// computes sign, eta = x0 * beta0, yt = sign * (eta + base), exp(-|yt|), lp,
-// d, Redux4 and Inner8 in one streaming loop. Skips storing lp/d when
-// write_out is false. Restores sums and returns false if any |yt| > 20 or NaN.
-template <bool BetaSums>
-[[gnu::noinline]] bool bernoulli_block_k1_fused(
-    const int* y, const double* x0, double beta0, const double* base,
-    bool vec_base, bool write_out, double* lp, double* d, int64_t m,
-    int64_t inner8_end, Redux4& lps, Redux4& ds, Inner8& col1) {
-  const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
-  const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
-  const float64x2_t b0 = vdupq_n_f64(beta0);
-  const float64x2_t al_s = vdupq_n_f64(base[0]);
-  uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
+// Shared per-row Bernoulli-logit exp phase helpers (zero overhead when inlined
+// into fused K == 1 and K <= 6 loops or out-of-line phase helpers).
+[[gnu::always_inline]] inline void bernoulli_exp_pair(
+    const int* y, float64x2_t eta, const double* base, bool vec_base,
+    float64x2_t al_s, float64x2_t two, float64x2_t one, float64x2_t cut,
+    uint64x2_t& all_in, double* sg_out, double* yt_out, double* u_out) {
+  const float64x2_t alv = vec_base ? vld1q_f64(base) : al_s;
+  const float64x2_t sg =
+      vsubq_f64(vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y)))), one);
+  const float64x2_t yt = vmulq_f64(sg, vaddq_f64(eta, alv));
+  const float64x2_t av = vabsq_f64(yt);
+  const uint64x2_t in = vcleq_f64(av, cut);
+  all_in = vandq_u64(all_in, in);
+  vst1q_f64(sg_out, sg);
+  vst1q_f64(yt_out, yt);
+  vst1q_f64(u_out, fglm::exp_neg_upto_20_neon(vbslq_f64(in, av, cut)));
+}
 
-  float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
-  float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
-  float64x2_t p0, p1, p2, p3;
-  if constexpr (BetaSums) {
-    p0 = vld1q_f64(col1.p[0]);
-    p1 = vld1q_f64(col1.p[1]);
-    p2 = vld1q_f64(col1.p[2]);
-    p3 = vld1q_f64(col1.p[3]);
-  }
-  // Two compact loops keep register pressure below 32 NEON regs (0 spills):
-  // phase 1 computes yt = sign * (x0 * beta0 + alpha) and u = exp(-|yt|) in
-  // registers -> L1 u_buf/yt_buf (zero stores to lp/d/sc.d when !write_out);
-  // phase 2 computes lp, d, Redux4, and Inner8.
-  alignas(64) double yt_buf[kBlock];
-  alignas(64) double u_buf[kBlock];
-  alignas(64) double sg_buf[kBlock];
-  int64_t i = 0;
-  for (; i + 2 <= m; i += 2) {
-    const float64x2_t sg = vsubq_f64(
-        vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
-    const float64x2_t xv = vld1q_f64(x0 + i);
-    const float64x2_t alv = vec_base ? vld1q_f64(base + i) : al_s;
-    const float64x2_t yt = vmulq_f64(sg, vaddq_f64(vmulq_f64(xv, b0), alv));
-    const float64x2_t av = vabsq_f64(yt);
-    const uint64x2_t in = vcleq_f64(av, cut);
-    all_in = vandq_u64(all_in, in);
-    const float64x2_t ac = vbslq_f64(in, av, cut);
-    vst1q_f64(sg_buf + i, sg);
-    vst1q_f64(yt_buf + i, yt);
-    vst1q_f64(u_buf + i, fglm::exp_neg_upto_20_neon(ac));
-  }
-  for (; i < m; ++i) {
-    const double sg = 2.0 * y[i] - 1.0;
-    const double alv = vec_base ? base[i] : base[0];
-    const double yt = sg * (x0[i] * beta0 + alv);
-    if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
-    sg_buf[i] = sg;
-    yt_buf[i] = yt;
-    u_buf[i] = fglm::exp_neg_upto_20_tab(std::fabs(yt));
-  }
-  if ((vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0)
-    return false;
-  auto lp_d_pair = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
-    fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
-                    vld1q_f64(sg_buf + j), lv, dv);
-    if (write_out) {
-      vst1q_f64(lp + j, lv);
-      vst1q_f64(d + j, dv);
-    }
-  };
-  i = 0;
-  for (; i + 8 <= inner8_end; i += 8) {
-    float64x2_t l0, d0, l1, d1;
-    lp_d_pair(i, l0, d0);
-    lp_d_pair(i + 2, l1, d1);
-    if constexpr (BetaSums) {
-      p0 = vfmaq_f64(p0, vld1q_f64(x0 + i), d0);
-      p1 = vfmaq_f64(p1, vld1q_f64(x0 + i + 2), d1);
-    }
-    la01 = vaddq_f64(la01, l0);
-    la23 = vaddq_f64(la23, l1);
-    da01 = vaddq_f64(da01, d0);
-    da23 = vaddq_f64(da23, d1);
-    lp_d_pair(i + 4, l0, d0);
-    lp_d_pair(i + 6, l1, d1);
-    if constexpr (BetaSums) {
-      p2 = vfmaq_f64(p2, vld1q_f64(x0 + i + 4), d0);
-      p3 = vfmaq_f64(p3, vld1q_f64(x0 + i + 6), d1);
-    }
-    la01 = vaddq_f64(la01, l0);
-    la23 = vaddq_f64(la23, l1);
-    da01 = vaddq_f64(da01, d0);
-    da23 = vaddq_f64(da23, d1);
-  }
-  for (; i + 4 <= m; i += 4) {
-    float64x2_t l0, d0, l1, d1;
-    lp_d_pair(i, l0, d0);
-    lp_d_pair(i + 2, l1, d1);
-    la01 = vaddq_f64(la01, l0);
-    la23 = vaddq_f64(la23, l1);
-    da01 = vaddq_f64(da01, d0);
-    da23 = vaddq_f64(da23, d1);
-  }
-  for (; i < m; ++i) {
-    if (write_out)
-      fglm::lp_d_scalar<true>(yt_buf[i], u_buf[i], sg_buf[i], lp[i], d[i]);
-  }
-  vst1q_f64(lps.a, la01);
-  vst1q_f64(lps.a + 2, la23);
-  vst1q_f64(ds.a, da01);
-  vst1q_f64(ds.a + 2, da23);
-  if constexpr (BetaSums) {
-    vst1q_f64(col1.p[0], p0);
-    vst1q_f64(col1.p[1], p1);
-    vst1q_f64(col1.p[2], p2);
-    vst1q_f64(col1.p[3], p3);
-  }
+[[gnu::always_inline]] inline bool bernoulli_exp_scalar(int yi, double eta,
+                                                        double alv,
+                                                        double& sg_out,
+                                                        double& yt_out,
+                                                        double& u_out) {
+  const double sg = 2.0 * yi - 1.0;
+  const double yt = sg * (eta + alv);
+  if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
+  sg_out = sg;
+  yt_out = yt;
+  u_out = fglm::exp_neg_upto_20_tab(std::fabs(yt));
   return true;
 }
 
-// Shared out-of-line transcendental phases for fused NEON Bernoulli-logit
-// blocks (K in [2, 8]). Keeping each column loop template-unrolled while
-// sharing exp_neg_upto_20 and lp_d avoids 13 duplicate copies of the ~3 KB
-// math bodies without introducing dynamic column loops or register spills.
-// yt_buf holds eta on entry and yt on exit; u_buf holds exp(-|yt|) after
-// phase 1 and d in place after phase 2 (zero extra stack buffers).
-[[gnu::noinline]] bool bernoulli_exp_phase_inplace(
-    const int* y, const double* base, bool vec_base, int64_t m, double* yt_buf,
-    double* sg_buf, double* u_buf) {
-  const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
-  const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
-  const float64x2_t al_s = vdupq_n_f64(base[0]);
-  uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
-  int64_t i = 0;
-  for (; i + 2 <= m; i += 2) {
-    const float64x2_t eta = vld1q_f64(yt_buf + i);
-    const float64x2_t alv = vec_base ? vld1q_f64(base + i) : al_s;
-    const float64x2_t sg = vsubq_f64(
-        vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
-    const float64x2_t yt = vmulq_f64(sg, vaddq_f64(eta, alv));
-    const float64x2_t av = vabsq_f64(yt);
-    const uint64x2_t in = vcleq_f64(av, cut);
-    all_in = vandq_u64(all_in, in);
-    const float64x2_t ac = vbslq_f64(in, av, cut);
-    vst1q_f64(sg_buf + i, sg);
-    vst1q_f64(yt_buf + i, yt);
-    vst1q_f64(u_buf + i, fglm::exp_neg_upto_20_neon(ac));
-  }
-  for (; i < m; ++i) {
-    const double alv = vec_base ? base[i] : base[0];
-    const double sg = 2.0 * y[i] - 1.0;
-    const double yt = sg * (yt_buf[i] + alv);
-    if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
-    sg_buf[i] = sg;
-    yt_buf[i] = yt;
-    u_buf[i] = fglm::exp_neg_upto_20_tab(std::fabs(yt));
-  }
-  return (vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) != 0;
-}
-
-[[gnu::noinline]] void bernoulli_lpd_phase_inplace(const double* yt_buf,
-                                                   const double* sg_buf,
-                                                   bool write_out, bool store_d,
-                                                   double* lp, double* d,
-                                                   int64_t m, double* u_d_buf,
-                                                   Redux4& lps, Redux4& ds) {
+template <typename PairHook>
+[[gnu::always_inline]] inline void bernoulli_lpd_reduce(
+    const double* yt_buf, const double* sg_buf, double* u_d_buf, bool write_out,
+    bool store_d, double* lp, double* d, int64_t m, Redux4& lps, Redux4& ds,
+    PairHook&& on_pair) {
   float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
   float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
   auto step = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
@@ -936,6 +779,7 @@ template <bool BetaSums>
       vst1q_f64(d + j, dv);
     }
     if (store_d) vst1q_f64(u_d_buf + j, dv);
+    on_pair(j, dv);
   };
   int64_t i = 0;
   for (; i + 4 <= m; i += 4) {
@@ -952,21 +796,100 @@ template <bool BetaSums>
     step(i, l0, d0);
     i += 2;
   }
-  for (; i < m; ++i) {
+  for (; i < m; ++i)
     if (write_out)
       fglm::lp_d_scalar<true>(yt_buf[i], u_d_buf[i], sg_buf[i], lp[i], d[i]);
-  }
   vst1q_f64(lps.a, la01);
   vst1q_f64(lps.a + 2, la23);
   vst1q_f64(ds.a, da01);
   vst1q_f64(ds.a + 2, da23);
 }
 
+// Single-pass fused NEON Bernoulli-logit block for K == 1 (no gathers or a):
+// computes sign, eta = x0 * beta0, yt = sign * (eta + base), exp(-|yt|), lp,
+// d, Redux4 and Inner8 in one streaming loop. Skips storing lp/d when
+// write_out is false. Restores sums and returns false if any |yt| > 20 or NaN.
+template <bool BetaSums>
+[[gnu::noinline]] bool bernoulli_block_k1_fused(
+    const int* y, const double* x0, double beta0, const double* base,
+    bool vec_base, bool write_out, double* lp, double* d, int64_t m,
+    int64_t inner8_end, Redux4& lps, Redux4& ds, Inner8& col1) {
+  const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
+  const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
+  const float64x2_t b0 = vdupq_n_f64(beta0);
+  const float64x2_t al_s = vdupq_n_f64(base[0]);
+  uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
+  alignas(64) double yt_buf[kBlock], u_buf[kBlock], sg_buf[kBlock];
+  int64_t i = 0;
+  for (; i + 2 <= m; i += 2)
+    bernoulli_exp_pair(y + i, vmulq_f64(vld1q_f64(x0 + i), b0),
+                       base + (vec_base ? i : 0), vec_base, al_s, two, one, cut,
+                       all_in, sg_buf + i, yt_buf + i, u_buf + i);
+  for (; i < m; ++i)
+    if (!bernoulli_exp_scalar(y[i], x0[i] * beta0, base[vec_base ? i : 0],
+                              sg_buf[i], yt_buf[i], u_buf[i]))
+      return false;
+  if ((vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0)
+    return false;
+  float64x2_t p[4];
+  if constexpr (BetaSums)
+    for (int q = 0; q < 4; ++q) p[q] = vld1q_f64(col1.p[q]);
+  bernoulli_lpd_reduce(yt_buf, sg_buf, u_buf, write_out, false, lp, d, m, lps,
+                       ds, [&](int64_t j, float64x2_t dv) {
+                         if constexpr (BetaSums) {
+                           if (j < inner8_end) {
+                             float64x2_t xv = vld1q_f64(x0 + j);
+                             const int64_t q = (j >> 1) & 3;
+                             if (q == 0)
+                               p[0] = vfmaq_f64(p[0], xv, dv);
+                             else if (q == 1)
+                               p[1] = vfmaq_f64(p[1], xv, dv);
+                             else if (q == 2)
+                               p[2] = vfmaq_f64(p[2], xv, dv);
+                             else
+                               p[3] = vfmaq_f64(p[3], xv, dv);
+                           }
+                         }
+                       });
+  if constexpr (BetaSums)
+    for (int q = 0; q < 4; ++q) vst1q_f64(col1.p[q], p[q]);
+  return true;
+}
+
+// Shared out-of-line transcendental phases for fused NEON Bernoulli-logit
+// blocks (K in [7, 8] or !BetaSums).
+[[gnu::noinline]] bool bernoulli_exp_phase_inplace(
+    const int* y, const double* base, bool vec_base, int64_t m, double* yt_buf,
+    double* sg_buf, double* u_buf) {
+  const float64x2_t two = vdupq_n_f64(2.0), one = vdupq_n_f64(1.0);
+  const float64x2_t cut = vdupq_n_f64(fglm::kCutoff);
+  const float64x2_t al_s = vdupq_n_f64(base[0]);
+  uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
+  int64_t i = 0;
+  for (; i + 2 <= m; i += 2)
+    bernoulli_exp_pair(y + i, vld1q_f64(yt_buf + i), base + (vec_base ? i : 0),
+                       vec_base, al_s, two, one, cut, all_in, sg_buf + i,
+                       yt_buf + i, u_buf + i);
+  for (; i < m; ++i)
+    if (!bernoulli_exp_scalar(y[i], yt_buf[i], base[vec_base ? i : 0],
+                              sg_buf[i], yt_buf[i], u_buf[i]))
+      return false;
+  return (vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) != 0;
+}
+
+[[gnu::noinline]] void bernoulli_lpd_phase_inplace(const double* yt_buf,
+                                                   const double* sg_buf,
+                                                   bool write_out, bool store_d,
+                                                   double* lp, double* d,
+                                                   int64_t m, double* u_d_buf,
+                                                   Redux4& lps, Redux4& ds) {
+  bernoulli_lpd_reduce(yt_buf, sg_buf, u_d_buf, write_out, store_d, lp, d, m,
+                       lps, ds, [](int64_t, float64x2_t) {});
+}
+
 // Single-pass fused NEON Bernoulli-logit block for K in [2, 8] (no gathers or
-// scalar offset a). Restores/leaves sums untouched if any |yt| > 20 or NaN.
-// Keeps hot K <= 6 BetaSums=true fully fused single-pass; routes K >= 7 and
-// !BetaSums through the shared out-of-line transcendental phases (zero extra
-// stack buffers, no register spills or dynamic column loops).
+// scalar offset a). Keeps hot K <= 6 BetaSums=true fully fused single-pass;
+// routes K >= 7 and !BetaSums through the shared out-of-line phases.
 template <int Cols, bool BetaSums>
 [[gnu::noinline]] bool bernoulli_block_fused(
     const int* y, const double* const* x, const double* beta,
@@ -974,22 +897,22 @@ template <int Cols, bool BetaSums>
     int64_t m, Redux4& lps, Redux4& ds, Pair2* cols) {
   float64x2_t bv[Cols];
   for (int c = 0; c < Cols; ++c) bv[c] = vdupq_n_f64(beta[c]);
-  alignas(64) double yt_buf[kBlock];
-  alignas(64) double u_buf[kBlock];
-  alignas(64) double sg_buf[kBlock];
+  alignas(64) double yt_buf[kBlock], u_buf[kBlock], sg_buf[kBlock];
+  auto eta_pair = [&](int64_t i) {
+    float64x2_t eta = vmulq_f64(vld1q_f64(x[0] + i), bv[0]);
+    for (int c = 1; c < Cols; ++c)
+      eta = vfmaq_f64(eta, vld1q_f64(x[c] + i), bv[c]);
+    return eta;
+  };
+  auto eta_scalar = [&](int64_t i) {
+    double eta = x[0][i] * beta[0];
+    for (int c = 1; c < Cols; ++c) eta = fglm::madd(x[c][i], beta[c], eta);
+    return eta;
+  };
   if constexpr (Cols >= 7 || !BetaSums) {
     int64_t i = 0;
-    for (; i + 2 <= m; i += 2) {
-      float64x2_t eta = vmulq_f64(vld1q_f64(x[0] + i), bv[0]);
-      for (int c = 1; c < Cols; ++c)
-        eta = vfmaq_f64(eta, vld1q_f64(x[c] + i), bv[c]);
-      vst1q_f64(yt_buf + i, eta);
-    }
-    for (; i < m; ++i) {
-      double eta = x[0][i] * beta[0];
-      for (int c = 1; c < Cols; ++c) eta = fglm::madd(x[c][i], beta[c], eta);
-      yt_buf[i] = eta;
-    }
+    for (; i + 2 <= m; i += 2) vst1q_f64(yt_buf + i, eta_pair(i));
+    for (; i < m; ++i) yt_buf[i] = eta_scalar(i);
     if (!bernoulli_exp_phase_inplace(y, base, vec_base, m, yt_buf, sg_buf,
                                      u_buf))
       return false;
@@ -1012,74 +935,24 @@ template <int Cols, bool BetaSums>
     const float64x2_t al_s = vdupq_n_f64(base[0]);
     uint64x2_t all_in = vdupq_n_u64(~uint64_t{0});
     int64_t i = 0;
-    for (; i + 2 <= m; i += 2) {
-      float64x2_t eta = vmulq_f64(vld1q_f64(x[0] + i), bv[0]);
-      for (int c = 1; c < Cols; ++c)
-        eta = vfmaq_f64(eta, vld1q_f64(x[c] + i), bv[c]);
-      const float64x2_t alv = vec_base ? vld1q_f64(base + i) : al_s;
-      const float64x2_t sg = vsubq_f64(
-          vmulq_f64(two, vcvtq_f64_s64(vmovl_s32(vld1_s32(y + i)))), one);
-      const float64x2_t yt = vmulq_f64(sg, vaddq_f64(eta, alv));
-      const float64x2_t av = vabsq_f64(yt);
-      const uint64x2_t in = vcleq_f64(av, cut);
-      all_in = vandq_u64(all_in, in);
-      const float64x2_t ac = vbslq_f64(in, av, cut);
-      vst1q_f64(sg_buf + i, sg);
-      vst1q_f64(yt_buf + i, yt);
-      vst1q_f64(u_buf + i, fglm::exp_neg_upto_20_neon(ac));
-    }
-    for (; i < m; ++i) {
-      double eta = x[0][i] * beta[0];
-      for (int c = 1; c < Cols; ++c) eta = fglm::madd(x[c][i], beta[c], eta);
-      const double alv = vec_base ? base[i] : base[0];
-      const double sg = 2.0 * y[i] - 1.0;
-      const double yt = sg * (eta + alv);
-      if (!(std::fabs(yt) <= fglm::kCutoff)) return false;
-      sg_buf[i] = sg;
-      yt_buf[i] = yt;
-      u_buf[i] = fglm::exp_neg_upto_20_tab(std::fabs(yt));
-    }
+    for (; i + 2 <= m; i += 2)
+      bernoulli_exp_pair(y + i, eta_pair(i), base + (vec_base ? i : 0),
+                         vec_base, al_s, two, one, cut, all_in, sg_buf + i,
+                         yt_buf + i, u_buf + i);
+    for (; i < m; ++i)
+      if (!bernoulli_exp_scalar(y[i], eta_scalar(i), base[vec_base ? i : 0],
+                                sg_buf[i], yt_buf[i], u_buf[i]))
+        return false;
     if ((vgetq_lane_u64(all_in, 0) & vgetq_lane_u64(all_in, 1)) == 0)
       return false;
-    // Load accumulators only after Phase 1 succeeds to avoid register spills
-    // and skip redundant loads on the cold fallback path.
-    float64x2_t la01 = vld1q_f64(lps.a), la23 = vld1q_f64(lps.a + 2);
-    float64x2_t da01 = vld1q_f64(ds.a), da23 = vld1q_f64(ds.a + 2);
+    // Load accumulators only after Phase 1 succeeds to avoid register spills.
     float64x2_t cv[Cols];
     for (int c = 0; c < Cols; ++c) cv[c] = vld1q_f64(cols[c].a);
-    auto step = [&](int64_t j, float64x2_t& lv, float64x2_t& dv) {
-      fglm::lp_d_neon(vld1q_f64(yt_buf + j), vld1q_f64(u_buf + j),
-                      vld1q_f64(sg_buf + j), lv, dv);
-      if (write_out) {
-        vst1q_f64(lp + j, lv);
-        vst1q_f64(d + j, dv);
-      }
-      for (int c = 0; c < Cols; ++c)
-        cv[c] = vfmaq_f64(cv[c], vld1q_f64(x[c] + j), dv);
-    };
-    i = 0;
-    for (; i + 4 <= m; i += 4) {
-      float64x2_t l0, d0, l1, d1;
-      step(i, l0, d0);
-      step(i + 2, l1, d1);
-      la01 = vaddq_f64(la01, l0);
-      la23 = vaddq_f64(la23, l1);
-      da01 = vaddq_f64(da01, d0);
-      da23 = vaddq_f64(da23, d1);
-    }
-    if (i + 2 <= m) {
-      float64x2_t l0, d0;
-      step(i, l0, d0);
-      i += 2;
-    }
-    for (; i < m; ++i) {
-      if (write_out)
-        fglm::lp_d_scalar<true>(yt_buf[i], u_buf[i], sg_buf[i], lp[i], d[i]);
-    }
-    vst1q_f64(lps.a, la01);
-    vst1q_f64(lps.a + 2, la23);
-    vst1q_f64(ds.a, da01);
-    vst1q_f64(ds.a + 2, da23);
+    bernoulli_lpd_reduce(yt_buf, sg_buf, u_buf, write_out, false, lp, d, m, lps,
+                         ds, [&](int64_t j, float64x2_t dv) {
+                           for (int c = 0; c < Cols; ++c)
+                             cv[c] = vfmaq_f64(cv[c], vld1q_f64(x[c] + j), dv);
+                         });
     for (int c = 0; c < Cols; ++c) vst1q_f64(cols[c].a, cv[c]);
     return true;
   }

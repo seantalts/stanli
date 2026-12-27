@@ -818,27 +818,12 @@ VECLIFT_MATH_INLINE typename Ops::F digamma_small(Ops& o,
   const auto shift = o.sel(lt1, o.div(o.f(-1.0), x), o.f(0.0));
   const auto t =
       o.sub(o.sub(y, o.f(mt::kDigammaRootHi)), o.f(mt::kDigammaRootLo));
-  const auto p =
-      o.madd(t,
-             o.madd(t,
-                    o.madd(t,
-                           o.madd(t,
-                                  o.madd(t, o.f(mt::kDigammaSmallN[5]),
-                                         o.f(mt::kDigammaSmallN[4])),
-                                  o.f(mt::kDigammaSmallN[3])),
-                           o.f(mt::kDigammaSmallN[2])),
-                    o.f(mt::kDigammaSmallN[1])),
-             o.f(mt::kDigammaSmallN[0]));
+  const auto p = math_formulas::horner_madd(
+      o, t, [&](int k) { return o.f(mt::kDigammaSmallN[k]); }, 6);
   const auto q =
       o.madd(t,
-             o.madd(t,
-                    o.madd(t,
-                           o.madd(t,
-                                  o.madd(t, o.f(mt::kDigammaSmallD[4]),
-                                         o.f(mt::kDigammaSmallD[3])),
-                                  o.f(mt::kDigammaSmallD[2])),
-                           o.f(mt::kDigammaSmallD[1])),
-                    o.f(mt::kDigammaSmallD[0])),
+             math_formulas::horner_madd(
+                 o, t, [&](int k) { return o.f(mt::kDigammaSmallD[k]); }, 5),
              one);
   const auto val =
       o.add(o.f(mt::kDigammaSmallC0Hi),
@@ -854,31 +839,12 @@ VECLIFT_MATH_INLINE typename Ops::F digamma_big(Ops& o,
   math_formulas::log_normal_dd(o, x, hi, lo);
   const auto inv_x = o.div(o.f(1.0), x);
   const auto z = o.mul(inv_x, inv_x);
-  const auto p =
-      o.madd(z,
-             o.madd(z,
-                    o.madd(z,
-                           o.madd(z,
-                                  o.madd(z,
-                                         o.madd(z, o.f(mt::kDigammaBigN[6]),
-                                                o.f(mt::kDigammaBigN[5])),
-                                         o.f(mt::kDigammaBigN[4])),
-                                  o.f(mt::kDigammaBigN[3])),
-                           o.f(mt::kDigammaBigN[2])),
-                    o.f(mt::kDigammaBigN[1])),
-             o.f(mt::kDigammaBigN[0]));
+  const auto p = math_formulas::horner_madd(
+      o, z, [&](int k) { return o.f(mt::kDigammaBigN[k]); }, 7);
   const auto q =
       o.madd(z,
-             o.madd(z,
-                    o.madd(z,
-                           o.madd(z,
-                                  o.madd(z,
-                                         o.madd(z, o.f(mt::kDigammaBigD[5]),
-                                                o.f(mt::kDigammaBigD[4])),
-                                         o.f(mt::kDigammaBigD[3])),
-                                  o.f(mt::kDigammaBigD[2])),
-                           o.f(mt::kDigammaBigD[1])),
-                    o.f(mt::kDigammaBigD[0])),
+             math_formulas::horner_madd(
+                 o, z, [&](int k) { return o.f(mt::kDigammaBigD[k]); }, 6),
              o.f(1.0));
   const auto corr = o.sub(o.neg(o.mul(o.f(0.5), inv_x)), o.mul(z, o.div(p, q)));
   return o.add(hi, o.add(lo, corr));

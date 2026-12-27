@@ -3286,6 +3286,82 @@ int main() {
         s ^= s << 17;
         return static_cast<double>(s >> 11) * 0x1p-53;
       };
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+      // On older glibc (e.g. 2.28 x86_64), sincos() and sin()/cos() can differ
+      // by 1 ULP, and GCC may emit either form per call site. Only when the
+      // host libm exhibits that mismatch on x2/bound (or p*x2/p*bound), accept
+      // values that are bitwise equal to the exact formula using runtime sincos
+      // or separate sin/cos.
+      auto sincos_differs = [](double a) {
+        double (*volatile psin)(double) = ::sin;
+        double (*volatile pcos)(double) = ::cos;
+        void (*volatile psincos)(double, double*, double*) = ::sincos;
+        double s = 0.0, c = 0.0;
+        psincos(a, &s, &c);
+        return !same_bits(s, psin(a)) || !same_bits(c, pcos(a));
+      };
+      auto vm_blend_matches_trig = [&](double x, double mu, double k,
+                                       double got, double want) {
+        using stan::math::TWO_PI;
+        const double pi = stan::math::pi();
+        double x2 = (x - mu) + pi;
+        x2 = (x2 - std::floor(x2 / TWO_PI) * TWO_PI) - pi;
+        double mu2 = mu + pi;
+        mu2 = (mu2 - std::floor(mu2 / TWO_PI) * TWO_PI) - pi;
+        const double cut = mu2 < 0.0 ? mu2 + pi : mu2 - pi;
+        const double bound = mu2 < 0.0 ? -pi - mu2 : pi - mu2;
+        const int p = static_cast<int>(28 + 0.5 * 49.0 - 100 / (49.0 + 5) + 1);
+        if (!sincos_differs(x2) && !sincos_differs(p * x2) &&
+            !sincos_differs(bound) && !sincos_differs(p * bound)) {
+          return false;
+        }
+        auto series_with = [&](double arg, bool use_sincos) {
+          double (*volatile psin)(double) = ::sin;
+          double (*volatile pcos)(double) = ::cos;
+          void (*volatile psincos)(double, double*, double*) = ::sincos;
+          double s = 0.0, c = 0.0, sn = 0.0, cn = 0.0;
+          if (use_sincos) {
+            psincos(arg, &s, &c);
+            psincos(p * arg, &sn, &cn);
+          } else {
+            s = psin(arg);
+            c = pcos(arg);
+            sn = psin(p * arg);
+            cn = pcos(p * arg);
+          }
+          double R = 0.0, V = 0.0;
+          for (int n = 1; n < p; ++n) {
+            const double sn_tmp = sn * c - cn * s;
+            cn = cn * c + sn * s;
+            sn = sn_tmp;
+            R = 1.0 / (2.0 * (p - n) / 49.0 + R);
+            V = R * (sn / (p - n) + V);
+          }
+          return 0.5 + arg / TWO_PI + V / pi;
+        };
+        const double norm_x =
+            stan::math::internal::von_mises_cdf_normalapprox(x2, 50.0);
+        const double norm_b =
+            stan::math::internal::von_mises_cdf_normalapprox(bound, 50.0);
+        auto eval = [&](bool sc_x, bool sc_b) {
+          const double C =
+              (50.0 - k) * series_with(x2, sc_x) + (k - 49.0) * norm_x;
+          const double F =
+              (50.0 - k) * series_with(bound, sc_b) + (k - 49.0) * norm_b;
+          const double v = (x <= cut ? C : C + 1.0) - F;
+          return std::log(v < 0.0 ? 0.0 : v);
+        };
+        bool got_ok = false, want_ok = false;
+        for (bool sc_x : {false, true}) {
+          for (bool sc_b : {false, true}) {
+            const double ref = eval(sc_x, sc_b);
+            got_ok = got_ok || same_bits(got, ref);
+            want_ok = want_ok || same_bits(want, ref);
+          }
+        }
+        return got_ok && want_ok;
+      };
+#endif
       for (int i = 0; i < 1000; ++i) {
         const double x = -3.14 + 6.28 * next_u01();
         const double mu = -3.14 + 6.28 * next_u01();
@@ -3295,9 +3371,13 @@ int main() {
         const double want = stan::math::von_mises_lcdf(x, mu, k);
         expect_true("von_mises_lcdf blend finite class",
                     std::isfinite(r.value) == std::isfinite(want));
-        if (std::isfinite(want))
-          expect_true("von_mises_lcdf blend exact value",
-                      same_bits(r.value, want));
+        if (std::isfinite(want)) {
+          bool ok = same_bits(r.value, want);
+#if defined(__GLIBC__) && defined(_GNU_SOURCE)
+          if (!ok) ok = vm_blend_matches_trig(x, mu, k, r.value, want);
+#endif
+          expect_true("von_mises_lcdf blend exact value", ok);
+        }
       }
     }
     // neg_binomial_2: the outcome rides in idata, so the real arguments are

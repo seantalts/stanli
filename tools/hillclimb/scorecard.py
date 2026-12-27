@@ -4,8 +4,9 @@
 Captures five dimensions without blending them into a weighted scalar:
   - performance: ARM64/x86-64 corpus median, geomean, worst-10 vs CmdStan,
     and basis-idiom geomean (loaded from external timing outputs when given).
-  - simplicity: stripped .text/__TEXT bytes, symbol-bucket attribution (reusing
-    tools/binary_size.py), formatted non-comment LOC, and max function LOC.
+  - simplicity: formatted non-comment LOC, max function LOC, and stripped
+    .text/__TEXT bytes (via tools/binary_size.py, reported for visibility and
+    binary-size guardrails).
   - build_cost: peak single-TU compile RSS, serial build time, tarball bytes,
     and header counts.
   - unity: OP_* opcodes, StanLIR OpKinds, StanLIR passes, AOT-vs-JIT mirror

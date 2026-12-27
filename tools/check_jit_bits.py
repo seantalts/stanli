@@ -29,7 +29,7 @@ deadlock on a lock that another thread held at the fork.
 
     tools/check_jit_bits.py --check STANLI_CHECK [--pdb deps/posteriordb]
                             [--models a,b] [--shard I/N] [--jobs N]
-                            [--no-fixtures]
+                            [--batch] [--no-fixtures]
 
 The corpus is corpus_inventory's: posteriordb when --pdb holds a checkout,
 and the local collections under tests/ always. The MIR fixtures under
@@ -44,14 +44,17 @@ import concurrent.futures
 import json
 import os
 import pathlib
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "tools"))
+import check_batch  # noqa: E402
 import check_status  # noqa: E402
 from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
 from stan_source import blocks, strip_comments  # noqa: E402
@@ -163,16 +166,40 @@ def _normalize_status(status):
     return {"compile": status.compile, "points": points, "torn": status.torn}
 
 
-def check_case(check, case, data, expected, cpu):
-    """The problems of one case (empty: none)."""
+def _worker_env():
+    base = {k: v for k, v in os.environ.items() if k not in SWITCHES}
+    base["STAN_NUM_THREADS"] = "1"
+    return base
+
+
+def _batch_payload(case, data):
+    return {
+        "id": case.name,
+        "model": str(case.source),
+        "data": str(data),
+        "mir": str(case.mir) if isinstance(case, FixtureCase) else "",
+        "points": [int(x) for x in POINTS.split(",")],
+        "wa_values": True,
+        "jit_bits": True,
+    }
+
+
+def parse_shard(spec):
+    """Parse a 0-based shard spec "I/N" (empty means all cases)."""
+    if not spec:
+        return 0, 1
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"bad --shard {spec!r}; expected I/N (0-based)")
+    index, count = (int(x) for x in parts)
+    if count < 1 or not (0 <= index < count):
+        raise ValueError(f"bad --shard {spec!r}; expected 0 <= I < N")
+    return index, count
+
+
+def compare_pair(case, expected, jit, jit_status, interp, interp_status):
+    """Compare forced-JIT and interpreter results for one case."""
     at = case.name
-    jit_res = run(check, case, data,
-                  {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, cpu)
-    interp_res = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, cpu)
-    if jit_res is None or interp_res is None:
-        return [f"{at}: timeout"]
-    jit, jit_status = jit_res
-    interp, interp_status = interp_res
     jit_norm = _normalize_status(jit_status)
     interp_norm = _normalize_status(interp_status)
     if (jit.returncode != interp.returncode or jit.stdout != interp.stdout
@@ -219,10 +246,61 @@ def check_case(check, case, data, expected, cpu):
     return problems
 
 
+def check_case(check, case, data, expected, cpu):
+    """The problems of one case (empty: none)."""
+    jit_res = run(check, case, data,
+                  {"STANLI_JIT_FORCE": "1", "STANLI_JIT_STATS": "1"}, cpu)
+    interp_res = run(check, case, data, {"STANLI_DISABLE_JIT": "1"}, cpu)
+    if jit_res is None or interp_res is None:
+        return [f"{case.name}: timeout"]
+    jit, jit_status = jit_res
+    interp, interp_status = interp_res
+    return compare_pair(case, expected, jit, jit_status, interp, interp_status)
+
+
+def check_case_batch(worker, case, data, expected):
+    """Run one case through a persistent `stanli_check --batch` worker."""
+    resp, err_kind, detail = worker.request(_batch_payload(case, data),
+                                            timeout=TIMEOUT)
+    if err_kind == "timeout":
+        return [f"{case.name}: timeout"]
+    if err_kind is not None:
+        return [f"{case.name}: {detail}"]
+    jit_raw = resp.get("jit")
+    interp_raw = resp.get("interp")
+    if not isinstance(jit_raw, dict) or not isinstance(interp_raw, dict):
+        worker.close()
+        return [f"{case.name}: malformed batch response"]
+    jit = types.SimpleNamespace(
+        returncode=jit_raw["returncode"],
+        stdout=jit_raw["stdout"],
+        stderr=jit_raw["stderr"],
+    )
+    interp = types.SimpleNamespace(
+        returncode=interp_raw["returncode"],
+        stdout=interp_raw["stdout"],
+        stderr=interp_raw["stderr"],
+    )
+    jit_status = check_batch.status_from_text(jit_raw.get("status_jsonl", ""))
+    interp_status = check_batch.status_from_text(
+        interp_raw.get("status_jsonl", ""))
+    return compare_pair(case, expected, jit, jit_status, interp, interp_status)
+
+
 def check_model(check, case, expected, tmp, cpu):
     data = case.data if isinstance(case, FixtureCase) else \
         materialize_data(case, tmp)
     return check_case(check, case, data, expected, cpu)
+
+
+def check_model_batch(workers, case, expected, tmp):
+    data = case.data if isinstance(case, FixtureCase) else \
+        materialize_data(case, tmp)
+    worker = workers.get()
+    try:
+        return check_case_batch(worker, case, data, expected)
+    finally:
+        workers.put(worker)
 
 
 def main():
@@ -230,11 +308,18 @@ def main():
     ap.add_argument("--check", required=True)
     ap.add_argument("--pdb", default=str(REPO / "deps" / "posteriordb"))
     ap.add_argument("--models", default="")
-    ap.add_argument("--shard", default="1/1")
+    ap.add_argument("--shard", default="",
+                    help="0-based I/N: check cases whose sorted index is I mod N")
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--batch", action="store_true",
+                    help="reuse persistent stanli_check --batch worker(s)")
     ap.add_argument("--no-fixtures", action="store_true",
                     help="leave out the MIR fixtures of tests/fixtures")
     a = ap.parse_args()
+    try:
+        i, n = parse_shard(a.shard)
+    except ValueError as exc:
+        sys.exit(str(exc))
     cases = corpus_cases(a.pdb, "all")
     fixtures, skipped_inline = fixture_cases()
     if not a.no_fixtures:
@@ -250,16 +335,37 @@ def main():
                      if k.startswith("fixtures/") and k not in fixtures)
     if unknown:
         sys.exit(f"check_jit_bits_expected.json names no fixture {unknown}")
-    i, n = (int(x) for x in a.shard.split("/"))
-    names = sorted(cases)[i - 1::n]
+    names = sorted(cases)[i::n]
     cpus = (sorted(os.sched_getaffinity(0))
             if hasattr(os, "sched_setaffinity") else [None])
-    with tempfile.TemporaryDirectory() as tmp, \
-            concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
-        results = list(pool.map(
-            lambda k: check_model(a.check, cases[names[k]], expected,
-                                  tmp, cpus[k % len(cpus)]),
-            range(len(names))))
+    with tempfile.TemporaryDirectory() as tmp:
+        if a.batch:
+            n_workers = max(1, min(a.jobs, len(names) or 1))
+            env = _worker_env()
+            pool_workers = [
+                check_batch.BatchWorker(
+                    pinned([a.check, "--batch"], cpus[w % len(cpus)]),
+                    env=env)
+                for w in range(n_workers)
+            ]
+            worker_q = queue.Queue()
+            for w in pool_workers:
+                worker_q.put(w)
+            try:
+                with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+                    results = list(pool.map(
+                        lambda name: check_model_batch(
+                            worker_q, cases[name], expected, tmp),
+                        names))
+            finally:
+                for w in pool_workers:
+                    w.close()
+        else:
+            with concurrent.futures.ThreadPoolExecutor(a.jobs) as pool:
+                results = list(pool.map(
+                    lambda k: check_model(a.check, cases[names[k]], expected,
+                                          tmp, cpus[k % len(cpus)]),
+                    range(len(names))))
     problems = [p for r in results for p in r]
     rejected = sum(name in expected["rejected"] for name in names)
     for p in problems:

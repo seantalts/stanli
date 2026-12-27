@@ -78,33 +78,31 @@ struct MjLogDiffExpOps {
   Value expm1(Value a) const { return pure_u((const void*)&cold_std_expm1, a); }
   Value log(Value a) const { return pure_u((const void*)&cold_std_log, a); }
   Value log1p(Value a) const { return pure_u((const void*)&cold_std_log1p, a); }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_if(Value cond, mj::Block else_b, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    const mj::Block then_b = mk_block({}), done = mk_block({Type::F64});
+    b.br_cond(cond, then_b, {}, else_b, {});
+    b.set_block(else_b);
+    b.br(done, {else_fn()});
+    b.set_block(then_b);
+    b.br(done, {then_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
   template <typename HotFn, typename ColdFn>
   Value branch_hot(Value a, Value c, HotFn&& hot_fn, ColdFn&& cold_fn) const {
     const Value hot =
         b.band(b.cmp(Cond::Gt, a, c), b.band(b.cmp(Cond::Lt, a, mk_cf(kInf)),
                                              b.cmp(Cond::Gt, c, mk_cf(-kInf))));
-    const mj::Block hot_b = mk_block({}), cold_b = mk_cold_block(),
-                    done = mk_block({Type::F64});
-    b.br_cond(hot, hot_b, {}, cold_b, {});
-    b.set_block(cold_b);
-    b.br(done, {cold_fn()});
-    b.set_block(hot_b);
-    b.br(done, {hot_fn()});
-    b.set_block(done);
-    return b.param(done, 0);
+    return branch_if(hot, mk_cold_block(), std::forward<HotFn>(hot_fn),
+                     std::forward<ColdFn>(cold_fn));
   }
   template <typename HiFn, typename LoFn>
   Value branch_gt_log_half(Value a, HiFn&& hi_fn, LoFn&& lo_fn) const {
-    const mj::Block hi_b = mk_block({}), lo_b = mk_block({}),
-                    done = mk_block({Type::F64});
-    b.br_cond(b.cmp(Cond::Gt, a, mk_cf(stan::math::LOG_HALF)), hi_b, {}, lo_b,
-              {});
-    b.set_block(hi_b);
-    b.br(done, {hi_fn()});
-    b.set_block(lo_b);
-    b.br(done, {lo_fn()});
-    b.set_block(done);
-    return b.param(done, 0);
+    return branch_if(b.cmp(Cond::Gt, a, mk_cf(stan::math::LOG_HALF)),
+                     mk_block({}), std::forward<HiFn>(hi_fn),
+                     std::forward<LoFn>(lo_fn));
   }
 };
 
@@ -444,29 +442,47 @@ bool Emitter::lower_target_add(OpId oi, const Op& op) {
 // Unary and binary
 // ---------------------------------------------------------------------------
 
+namespace {
+mj::math::MathEmitter scalar_math(mj::Builder& b) {
+  return mj::math::MathEmitter::scalar(b, block_math::kBlockMathUseFma);
+}
+
+const void* inline_table_fn(uint32_t aux) {
+  switch (aux) {
+    case OP_LOG_INV_LOGIT:
+      return (const void*)&ordinal_log_inv_logit;
+    case OP_LOG1M_INV_LOGIT:
+      return (const void*)&ordinal_log1m_inv_logit;
+    case OP_LOG1M_EXP:
+      return (const void*)&ordinal_log1m_exp;
+    case OP_INV_CLOGLOG:
+      return (const void*)&inv_cloglog_value_pure;
+    default:
+      return nullptr;
+  }
+}
+}  // namespace
+
 Value Emitter::emit_exp_scalar(Value x) {
-  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
-      .exp_scalar(x, (const void*)&cold_std_exp, kConstTag);
+  return scalar_math(b()).exp_scalar(x, (const void*)&cold_std_exp, kConstTag);
 }
 
 Value Emitter::emit_log1p_tiny(Value x) {
-  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
-      .log1p_tiny(x);
+  return scalar_math(b()).log1p_tiny(x);
 }
 
 Value Emitter::emit_log1p_scalar(Value x) {
-  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
-      .log1p_scalar(x, (const void*)&cold_std_log1p, kConstTag);
+  return scalar_math(b()).log1p_scalar(x, (const void*)&cold_std_log1p,
+                                       kConstTag);
 }
 
 Value Emitter::emit_log_scalar(Value x) {
-  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
-      .log_scalar(x, (const void*)&cold_std_log, kConstTag);
+  return scalar_math(b()).log_scalar(x, (const void*)&cold_std_log, kConstTag);
 }
 
 Value Emitter::emit_expm1_scalar(Value x) {
-  return mj::math::MathEmitter::scalar(b(), block_math::kBlockMathUseFma)
-      .expm1_scalar(x, (const void*)&cold_std_expm1, kConstTag);
+  return scalar_math(b()).expm1_scalar(x, (const void*)&cold_std_expm1,
+                                       kConstTag);
 }
 
 Value Emitter::emit_pow_const(Value x, double y) {
@@ -480,28 +496,27 @@ Value Emitter::emit_pow_const(Value x, double y) {
     const Value x2 = b().mul(x, x);
     return b().mul(x2, x2);
   }
-  constexpr double kMin = std::numeric_limits<double>::min();
-  const mj::Block cold = block({}, true);
-  const mj::Block hot = block();
-  const mj::Block done = block({Type::F64});
-  if (y == 0.5 || y == -0.5) {
-    b().br_cond(b().cmp(Cond::Ge, x, cf(0.0)), hot, {}, cold, {});
-    b().set_block(cold);
-    b().br(done, {b().call((const void*)&cold_std_pow, kSigBinary, {x, cf(y)},
-                           /*nomem=*/true)});
-    b().set_block(hot);
+  const bool half = y == 0.5 || y == -0.5;
+  Value ok, t;
+  if (half) {
+    ok = b().cmp(Cond::Ge, x, cf(0.0));
+  } else {
+    t = y == -2.0 ? b().mul(x, x) : b().mul(b().mul(x, x), x);
+    const Value at = y == -2.0 ? t : b().abs(t);
+    ok = b().band(b().cmp(Cond::Ge, at, cf(std::numeric_limits<double>::min())),
+                  b().cmp(Cond::Lt, at, cf(kInf)));
+  }
+  const mj::Block cold = block({}, true), hot = block(),
+                  done = block({Type::F64});
+  b().br_cond(ok, hot, {}, cold, {});
+  b().set_block(cold);
+  b().br(done, {b().call((const void*)&cold_std_pow, kSigBinary, {x, cf(y)},
+                         /*nomem=*/true)});
+  b().set_block(hot);
+  if (half) {
     const Value s = b().sqrt(b().add(x, cf(0.0)));
     b().br(done, {y == 0.5 ? s : b().div(cf(1.0), s)});
   } else {
-    const Value t = y == -2.0 ? b().mul(x, x) : b().mul(b().mul(x, x), x);
-    const Value at = y == -2.0 ? t : b().abs(t);
-    const Value ok = b().band(b().cmp(Cond::Ge, at, cf(kMin)),
-                              b().cmp(Cond::Lt, at, cf(kInf)));
-    b().br_cond(ok, hot, {}, cold, {});
-    b().set_block(cold);
-    b().br(done, {b().call((const void*)&cold_std_pow, kSigBinary, {x, cf(y)},
-                           /*nomem=*/true)});
-    b().set_block(hot);
     b().br(done, {b().div(cf(1.0), t)});
   }
   b().set_block(done);
@@ -525,41 +540,20 @@ bool Emitter::lower_unary(const Op& op) {
     case UnaryOp::Round: {
       for (int64_t k = 0; k < n; ++k) {
         const Value x = el(in(op, 0), k);
-        Value y;
-        switch (u) {
-          case UnaryOp::Neg:
-            y = b().neg(x);
-            break;
-          case UnaryOp::Sqrt:
-            y = b().sqrt(x);
-            break;
-          case UnaryOp::Square:
-            y = b().mul(x, x);
-            break;
-          case UnaryOp::Fabs:
-            y = b().abs(x);
-            break;
-          case UnaryOp::Inv:
-            y = b().div(cf(1.0), x);
-            break;
-          case UnaryOp::Not: {
-            const Value c = b().cmp(Cond::Eq, x, cf(0.0));
-            put(out(op), k, b().i32_to_f64(c), c, true);
-            continue;
-          }
-          case UnaryOp::Floor:
-            y = b().floor(x);
-            break;
-          case UnaryOp::Ceil:
-            y = b().ceil(x);
-            break;
-          case UnaryOp::Trunc:
-            y = b().trunc(x);
-            break;
-          default:
-            y = b().round(x);
-            break;
+        if (u == UnaryOp::Not) {
+          const Value c = b().cmp(Cond::Eq, x, cf(0.0));
+          put(out(op), k, b().i32_to_f64(c), c, true);
+          continue;
         }
+        const Value y = u == UnaryOp::Neg      ? b().neg(x)
+                        : u == UnaryOp::Sqrt   ? b().sqrt(x)
+                        : u == UnaryOp::Square ? b().mul(x, x)
+                        : u == UnaryOp::Fabs   ? b().abs(x)
+                        : u == UnaryOp::Inv    ? b().div(cf(1.0), x)
+                        : u == UnaryOp::Floor  ? b().floor(x)
+                        : u == UnaryOp::Ceil   ? b().ceil(x)
+                        : u == UnaryOp::Trunc  ? b().trunc(x)
+                                               : b().round(x);
         put(out(op), k, y);
       }
       return true;
@@ -569,6 +563,20 @@ bool Emitter::lower_unary(const Op& op) {
       // x (log1m: -x), x < -1 (log1m: x > 1) throws, and any other x is
       // std::log1p(x) (log1m: of -x). Only the throwing case calls the
       // interpreter's unary_value, for its message.
+      // A plain call: unary_value reads only x, and the fast path's env
+      // must not see the stores that call_helper's flush would make on the
+      // cold path alone.
+      const auto cold_throw_unary = [&](Value bad, Value x, int64_t k) {
+        const mj::Block cold = branch_cold(bad);
+        const mj::Block cont = b().current();
+        b().set_block(cold);
+        store_cold_lp();
+        b().call((const void*)&h_unary, mj::sig_of(&h_unary),
+                 {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
+                  b().add(V_, ci((voff(out(op)) + k) * 8))});
+        fail_now();
+        b().set_block(cont);
+      };
       const bool checked_log1p = u == UnaryOp::Log1p && op.aux == kLog1pChecked;
       if (checked_log1p || u == UnaryOp::Log1m) {
         const PureUnary log1p_fn = pure_unary((uint16_t)UnaryOp::Log1p, 0);
@@ -576,18 +584,7 @@ bool Emitter::lower_unary(const Op& op) {
           const Value x = el(in(op, 0), k);
           const Value bad = checked_log1p ? b().cmp(Cond::Lt, x, cf(-1.0))
                                           : b().cmp(Cond::Gt, x, cf(1.0));
-          const mj::Block cold = branch_cold(bad);
-          const mj::Block cont = b().current();
-          b().set_block(cold);
-          store_cold_lp();
-          // A plain call: unary_value reads only x, and the fast path's env
-          // must not see the stores that call_helper's flush would make
-          // here, on the cold path alone.
-          b().call((const void*)&h_unary, mj::sig_of(&h_unary),
-                   {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
-                    b().add(V_, ci((voff(out(op)) + k) * 8))});
-          fail_now();
-          b().set_block(cont);
+          cold_throw_unary(bad, x, k);
           const Value arg = checked_log1p ? x : b().neg(x);
           const Value r =
               n == 1 ? emit_log1p_scalar(arg)
@@ -599,15 +596,10 @@ bool Emitter::lower_unary(const Op& op) {
       if (n == 1 && (u == UnaryOp::Exp || u == UnaryOp::Log1p ||
                      u == UnaryOp::Log || u == UnaryOp::Expm1)) {
         const Value x = el(in(op, 0), 0);
-        Value y;
-        if (u == UnaryOp::Exp)
-          y = emit_exp_scalar(x);
-        else if (u == UnaryOp::Log1p)
-          y = emit_log1p_scalar(x);
-        else if (u == UnaryOp::Log)
-          y = emit_log_scalar(x);
-        else
-          y = emit_expm1_scalar(x);
+        const Value y = u == UnaryOp::Exp     ? emit_exp_scalar(x)
+                        : u == UnaryOp::Log1p ? emit_log1p_scalar(x)
+                        : u == UnaryOp::Log   ? emit_log_scalar(x)
+                                              : emit_expm1_scalar(x);
         put(out(op), 0, y);
         return true;
       }
@@ -620,33 +612,17 @@ bool Emitter::lower_unary(const Op& op) {
                                         b().band(b().cmp(Cond::Ge, x, cf(0.0)),
                                                  b().cmp(Cond::Le, x, cf(1.0))),
                                         ci32(1));
-        const mj::Block cold = branch_cold(bad);
-        const mj::Block cont = b().current();
-        b().set_block(cold);
-        store_cold_lp();
-        b().call((const void*)&h_unary, mj::sig_of(&h_unary),
-                 {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
-                  b().add(V_, ci(voff(out(op)) * 8))});
-        fail_now();
-        b().set_block(cont);
+        cold_throw_unary(bad, x, 0);
         const void* fn = is_phi ? (const void*)&phi_unchecked_pure
                                 : (const void*)&inv_phi_unchecked_pure;
         put(out(op), 0, call_pure(fn, kSigUnary, {x}));
         return true;
       }
-      if (n == 1 && u == UnaryOp::Table &&
-          (op.aux == OP_LOG_INV_LOGIT || op.aux == OP_LOG1M_INV_LOGIT ||
-           op.aux == OP_LOG1M_EXP || op.aux == OP_INV_CLOGLOG)) {
-        const void* fn =
-            op.aux == OP_LOG_INV_LOGIT
-                ? (const void*)&ordinal_log_inv_logit
-                : (op.aux == OP_LOG1M_INV_LOGIT
-                       ? (const void*)&ordinal_log1m_inv_logit
-                       : (op.aux == OP_LOG1M_EXP
-                              ? (const void*)&ordinal_log1m_exp
-                              : (const void*)&inv_cloglog_value_pure));
-        put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
-        return true;
+      if (n == 1 && u == UnaryOp::Table) {
+        if (const void* fn = inline_table_fn(op.aux)) {
+          put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
+          return true;
+        }
       }
       // A libm function that cannot throw: call it directly, as the
       // interpreter's unary_value does, unless vmvec::unary_uses_block_math
@@ -684,40 +660,29 @@ bool Emitter::lower_binary(const Op& op) {
     case BinaryOp::Add:
     case BinaryOp::Sub:
     case BinaryOp::Mul:
-    case BinaryOp::Div: {
+    case BinaryOp::Div:
       for (int64_t k = 0; k < n; ++k) {
         const Value x = el(in(op, 0), k), z = el(in(op, 1), k);
-        Value y;
-        if (bop == BinaryOp::Add)
-          y = b().add(x, z);
-        else if (bop == BinaryOp::Sub)
-          y = b().sub(x, z);
-        else if (bop == BinaryOp::Mul)
-          y = b().mul(x, z);
-        else
-          y = b().div(x, z);
-        put(out(op), k, y);
+        put(out(op), k,
+            bop == BinaryOp::Add   ? b().add(x, z)
+            : bop == BinaryOp::Sub ? b().sub(x, z)
+            : bop == BinaryOp::Mul ? b().mul(x, z)
+                                   : b().div(x, z));
       }
       return true;
-    }
     case BinaryOp::IAdd:
     case BinaryOp::ISub:
-    case BinaryOp::IMul: {
+    case BinaryOp::IMul:
       // int_arith: to_int (truncating), then 32-bit wrapping arithmetic.
       for (int64_t k = 0; k < n; ++k) {
         const Value x = geti(in(op, 0), L(in(op, 0)) == 1 ? 0 : k);
         const Value z = geti(in(op, 1), L(in(op, 1)) == 1 ? 0 : k);
-        Value w;
-        if (bop == BinaryOp::IAdd)
-          w = b().add(x, z);
-        else if (bop == BinaryOp::ISub)
-          w = b().sub(x, z);
-        else
-          w = b().mul(x, z);
+        const Value w = bop == BinaryOp::IAdd   ? b().add(x, z)
+                        : bop == BinaryOp::ISub ? b().sub(x, z)
+                                                : b().mul(x, z);
         put(out(op), k, b().i32_to_f64(w), w, true);
       }
       return true;
-    }
     case BinaryOp::And:
     case BinaryOp::Or: {
       if (n != 1) return false;
@@ -869,27 +834,8 @@ Value Emitter::checked_index_val(Value raw, int64_t size) {
 Value Emitter::checked_index_of(ValueId v, int64_t size) {
   if (const int64_t k = const_index(v, size); k >= 0) return ci(k);
   if (const Value ctr = iv_in_range(v, size); ctr.valid()) return ctr;
-  for (const LoopIv& iv : loop_ivs_)
-    if (iv.v == v.v) {
-      const Value bad = b().cmp(Cond::Uge, iv.ctr, ci(size));
-      const mj::Block cold = branch_cold(bad);
-      const mj::Block cont = b().current();
-      b().set_block(cold);
-      store_cold_lp();
-      b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
-               {F_, b().i64_to_f64(iv.ctr), ci(size)});
-      fail_now();
-      b().set_block(cont);
-      return iv.ctr;
-    }
-  Value i;
-  const bool exact = get_exact_int(v, 0, &i);
-  if (const auto* r = table_range(v); r && r->first >= 0 && r->second < size)
-    return exact ? b().sext(i) : b().f64_to_i64(get(v));
-  if (exact) {
-    const Value x = b().sext(i);
-    const Value bad = b().cmp(Cond::Uge, x, ci(size));
-    const mj::Block cold = branch_cold(bad);
+  auto check_u64 = [&](Value x) {
+    const mj::Block cold = branch_cold(b().cmp(Cond::Uge, x, ci(size)));
     const mj::Block cont = b().current();
     b().set_block(cold);
     store_cold_lp();
@@ -898,7 +844,14 @@ Value Emitter::checked_index_of(ValueId v, int64_t size) {
     fail_now();
     b().set_block(cont);
     return x;
-  }
+  };
+  for (const LoopIv& iv : loop_ivs_)
+    if (iv.v == v.v) return check_u64(iv.ctr);
+  Value i;
+  const bool exact = get_exact_int(v, 0, &i);
+  if (const auto* r = table_range(v); r && r->first >= 0 && r->second < size)
+    return exact ? b().sext(i) : b().f64_to_i64(get(v));
+  if (exact) return check_u64(b().sext(i));
   return checked_index_val(get(v), size);
 }
 
@@ -955,19 +908,15 @@ bool Emitter::lower_extract(const Op& op) {
   const auto& t = m_.type(x);
   const int64_t size = t.size();
   if (size >= (1ll << 31)) return false;
+  Value idx;
   if (op.n_in == 2 && (t.rank == 1 || L(in(op, 1)) == 1)) {
     if (const int64_t k = const_index(in(op, 1), size); k >= 0) {
       put(out(op), 0, get(x, k));
       return true;
     }
-    if (const Value ctr = iv_in_range(in(op, 1), size); ctr.valid()) {
-      flush_range(voff(x), voff(x) + size);
-      const ElemAddr a = elem_addr(V_, voff(x), ctr);
-      put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
-      return true;
-    }
+    idx = iv_in_range(in(op, 1), size);
   }
-  const Value idx = emit_flat_index(op, 1, op.n_in - 1, t);
+  if (!idx.valid()) idx = emit_flat_index(op, 1, op.n_in - 1, t);
   flush_range(voff(x), voff(x) + size);
   const ElemAddr a = elem_addr(V_, voff(x), idx);
   put(out(op), 0, b().load_idx(Type::F64, a.base, a.idx, 3, vtag_idx(x)));
@@ -1274,12 +1223,8 @@ bool Emitter::lower_adj_accum(const Op& op) {
       const int64_t ld = L(d), ls = L(s);
       const bool assign = (AdjMode)op.sub == AdjMode::Assign;
       const int64_t c0 = coff(d) * 8;
-      if (ld == 1 && ls == 1) {
-        acc_adj(c0, get(s), ow || assign, false);
-        return true;
-      }
       if (ld > kMaxUnroll || ls > kMaxUnroll || ld < 1 || ls < 1) return false;
-      if (assign || ld == ls) {  // AdjWholeV
+      if (assign || ld == ls) {  // AdjWholeV (incl. scalar ld == ls == 1)
         if (assign && ls < ld) return false;
         for (int64_t k = 0; k < ld; ++k)
           acc_adj(c0 + 8 * k, get(s, k), ow || assign, false);
@@ -1309,42 +1254,34 @@ bool Emitter::lower_adj_accum(const Op& op) {
       const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
       const uint32_t uaux = op.aux >> 16;
       const Value rs = get(s);
-      if (u == UnaryOp::Phi || u == UnaryOp::InvPhi) {
-        const Value a = ow ? cf(0.0) : load_adj(c);
-        if (u == UnaryOp::Phi) {
-          const Value rx = get(x);
-          const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
-          const Value delta =
-              b().mul(b().mul(rs, cf(block_math::kPhiInvSqrtTwoPi)), ex);
-          store_adj(c, b().add(a, delta));
-        } else {
-          const Value ry = get(y);
-          const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
-          const Value delta =
-              b().mul(rs, b().mul(cf(block_math::kSqrtTwoPi), ex));
-          store_adj(c, b().add(a, delta));
-        }
+      const auto add_delta = [&](Value delta) {
+        store_adj(c, b().add(ow ? cf(0.0) : load_adj(c), delta));
         return true;
+      };
+      if (u == UnaryOp::Phi) {
+        const Value rx = get(x);
+        const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
+        return add_delta(
+            b().mul(b().mul(rs, cf(block_math::kPhiInvSqrtTwoPi)), ex));
+      }
+      if (u == UnaryOp::InvPhi) {
+        const Value ry = get(y);
+        const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
+        return add_delta(b().mul(rs, b().mul(cf(block_math::kSqrtTwoPi), ex)));
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
-        const Value a = ow ? cf(0.0) : load_adj(c);
         const void* fn = uaux == OP_LOG1M_INV_LOGIT
                              ? (const void*)&ordinal_log1m_inv_logit_slope
                              : (const void*)&ordinal_log_inv_logit_slope;
-        const Value sl = call_pure(fn, kSigUnary, {get(y)});
-        store_adj(c, b().add(a, b().mul(rs, sl)));
-        return true;
+        return add_delta(b().mul(rs, call_pure(fn, kSigUnary, {get(y)})));
       }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
-        const Value a = ow ? cf(0.0) : load_adj(c);
         const void* fn = uaux == OP_LOG1M_EXP
                              ? (const void*)&ordinal_log1m_exp_delta
                              : (const void*)&inv_cloglog_delta_pure;
-        const Value delta = call_pure(fn, kSigBinary, {get(x), rs});
-        store_adj(c, b().add(a, delta));
-        return true;
+        return add_delta(call_pure(fn, kSigBinary, {get(x), rs}));
       }
       const Value r = unary_pullback_into(
           u, rs, [&] { return ow ? cf(0.0) : load_adj(c); },
@@ -1376,8 +1313,9 @@ bool Emitter::lower_adj_accum(const Op& op) {
       const int64_t n = L(s);
       const bool simple =
           bop == BinaryOp::Add || bop == BinaryOp::Sub || bop == BinaryOp::Mul;
-      if (n > 1 && n <= kMaxUnroll && simple && (L(va) == 1 || L(va) == n) &&
-          (L(vb) == 1 || L(vb) == n)) {
+      if (n >= 1 && n <= kMaxUnroll && simple && (L(va) == 1 || L(va) == n) &&
+          (L(vb) == 1 || L(vb) == n) &&
+          (n > 1 || ((!act_a || L(da) == 1) && (!act_b || L(db) == 1)))) {
         // vm_adj_bin_gen, one element at a time.
         const int64_t sa = L(va) == 1 ? 0 : 1, sb = L(vb) == 1 ? 0 : 1;
         for (int64_t k = 0; k < n; ++k) {
@@ -1394,17 +1332,13 @@ bool Emitter::lower_adj_accum(const Op& op) {
       }
       if (L(s) != 1 || L(va) != 1 || L(vb) != 1) return false;
       if ((act_a && L(da) != 1) || (act_b && L(db) != 1)) return false;
-      if (simple) {
-        const Value t = get(s);
-        Value pa = t, pb = t;
-        if (bop == BinaryOp::Mul) {
-          if (ca >= 0) pa = b().mul(t, get(vb));
-          if (cb >= 0) pb = b().mul(t, get(va));
-        }
-        if (ca >= 0) acc_adj(ca, pa, ow, false);
-        if (cb >= 0) acc_adj(cb, pb, ow, bop == BinaryOp::Sub);
-        return true;
-      }
+      // Match vm_adj_bin_gen's ow path (incl. signed zero when t == +-0.0).
+      const auto into = [&](int64_t c, Value x, bool neg = false) {
+        if (ow)
+          store_adj(c, b().add(cf(0.0), neg ? b().sub(cf(-0.0), x) : x));
+        else
+          acc_adj(c, x, false, neg);
+      };
       if (bop == BinaryOp::MultiplyLog || bop == BinaryOp::Div) {
         const Value t = get(s);
         Value pa, pb;
@@ -1416,12 +1350,6 @@ bool Emitter::lower_adj_accum(const Op& op) {
               return call_pure((const void*)&std_log_pure, kSigUnary, {rb});
             },
             ca >= 0 ? &pa : nullptr, cb >= 0 ? &pb : nullptr, nullptr);
-        const auto into = [&](int64_t c, Value x) {
-          if (ow)
-            store_adj(c, b().add(cf(0.0), x));
-          else
-            acc_adj(c, x, false, false);
-        };
         if (ca >= 0) into(ca, pa);
         if (cb >= 0) into(cb, pb);
         return true;
@@ -1432,39 +1360,24 @@ bool Emitter::lower_adj_accum(const Op& op) {
             b(), [this](std::initializer_list<Type> ts) { return block(ts); },
             [this] { return block({}, true); },
             [this](double c) { return cf(c); });
-        const auto into = [&](int64_t c, Value x) {
-          // Match vm_adj_bin_gen's ow path (ra = 0.0; ra += -0.0 - x)
-          // bit-for-bit including signed zero when t == +-0.0.
-          if (ow)
-            store_adj(c, b().add(cf(0.0), b().sub(cf(-0.0), x)));
-          else
-            acc_adj(c, x, false, true);
-        };
         log_diff_exp_rule_ops(
-            ops, t, ra, rb, ca >= 0, cb >= 0, [&](Value x) { into(ca, x); },
-            [&](Value x) { into(cb, x); });
+            ops, t, ra, rb, ca >= 0, cb >= 0,
+            [&](Value x) { into(ca, x, true); },
+            [&](Value x) { into(cb, x, true); });
         return true;
       }
       if (bop == BinaryOp::Lbeta && !(ca >= 0 && ca == cb)) {
         const Value t = get(s), ra = get(va), rb = get(vb);
         const Value dab =
             call_pure((const void*)&digamma_pure, kSigUnary, {b().add(ra, rb)});
-        const auto into = [&](int64_t c, Value x) {
-          if (ow)
-            store_adj(c, b().add(cf(0.0), x));
-          else
-            acc_adj(c, x, false, false);
-        };
-        if (ca >= 0) {
-          const Value da =
-              call_pure((const void*)&digamma_pure, kSigUnary, {ra});
-          into(ca, b().mul(t, b().sub(da, dab)));
-        }
-        if (cb >= 0) {
-          const Value db =
-              call_pure((const void*)&digamma_pure, kSigUnary, {rb});
-          into(cb, b().mul(t, b().sub(db, dab)));
-        }
+        if (ca >= 0)
+          into(ca, b().mul(t, b().sub(call_pure((const void*)&digamma_pure,
+                                                kSigUnary, {ra}),
+                                      dab)));
+        if (cb >= 0)
+          into(cb, b().mul(t, b().sub(call_pure((const void*)&digamma_pure,
+                                                kSigUnary, {rb}),
+                                      dab)));
         return true;
       }
       auto rule = std::make_unique<BinRule>();
@@ -1518,22 +1431,15 @@ bool Emitter::lower_adj_indexed(const Op& op) {
     // adj[d + flat_index] += vals[src]
     if (op.n_in < 3 || L(in(op, 1)) != 1) return false;
     const int64_t size = L(d);
+    Value idx;
     if (op.n_in == 3 && (m_.type(d).rank == 1 || L(in(op, 2)) == 1)) {
       if (const int64_t k = const_index(in(op, 2), size); k >= 0) {
         acc_adj((coff(d) + k) * 8, get(in(op, 1)), false, false);
         return true;
       }
-      if (const Value ctr = iv_in_range(in(op, 2), size); ctr.valid()) {
-        const Value x = get(in(op, 1));
-        const ElemAddr a = elem_addr(A_, coff(d), ctr);
-        const mj::MemTag t = atag_idx(d);
-        const Value old = b().load_idx(Type::F64, a.base, a.idx, 3, t);
-        b().store_idx(b().add(old, x), a.base, a.idx, 3, t);
-        last_adj_ = LastAdj{};
-        return true;
-      }
+      idx = iv_in_range(in(op, 2), size);
     }
-    const Value idx = emit_flat_index(op, 2, op.n_in - 2, m_.type(d));
+    if (!idx.valid()) idx = emit_flat_index(op, 2, op.n_in - 2, m_.type(d));
     const Value x = get(in(op, 1));
     const ElemAddr a = elem_addr(A_, coff(d), idx);
     const mj::MemTag t = atag_idx(d);
@@ -1957,6 +1863,16 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
   const bool nothrow = fn != nullptr && calls_directly(site);
   const KernelSlot* slot = ks.get();
   code_.kernels.push_back(std::move(ks));
+  const auto emit_site_call = [&] {
+    Value rc;
+    if (nothrow)
+      b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
+    else
+      rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
+                    {ctx, ptr((const void*)fn), F_});
+    after();
+    if (!nothrow) check_rc(rc);
+  };
   const int32_t scratch_at = (int32_t)offsetof(KernelCtx, scratch);
   const int64_t len = k.scratch_len;
   if (len > 0 && backward) {
@@ -1981,14 +1897,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8, kTapeTag));
     store_ptr(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at, kCtxTag);
     putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
-    Value rc;
-    if (nothrow)
-      b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
-    else
-      rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
-                    {ctx, ptr((const void*)fn), F_});
-    after();
-    if (!nothrow) check_rc(rc);
+    emit_site_call();
     arms.push_back(Arm{b().current(), env_});
     join(std::move(arms));
     return true;
@@ -2019,14 +1928,7 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     store_ptr(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
               kCtxTag);
   }
-  Value rc;
-  if (nothrow)
-    b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
-  else
-    rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
-                  {ctx, ptr((const void*)fn), F_});
-  after();
-  if (!nothrow) check_rc(rc);
+  emit_site_call();
   if (len > 0 && op.sub == (uint16_t)KernelCall::ForwardSaveScratch) {
     // The pad goes on top of the scratch, and the top moves past both.
     forget_frame();

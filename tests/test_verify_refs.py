@@ -66,52 +66,10 @@ def stub(tmp, body, wa=True, head=""):
     writes a torn/custom record and kills itself or exits early).
     """
     path = pathlib.Path(tmp) / "stanli_check_stub.sh"
-    helper = pathlib.Path(tmp) / "stub_emit.py"
-    helper.write_text(
-        "import json, pathlib, sys\n"
-        "status_path, point, ok_flag, text_path = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]\n"
-        "raw = pathlib.Path(text_path).read_bytes()\n"
-        "text = raw.decode('utf-8', errors='replace')\n"
-        "lines = [l.removesuffix('\\r') for l in text.split('\\n')]\n"
-        "compile_fail = None\n"
-        "eval_fail = None\n"
-        "ok_vals = None\n"
-        "wanames = None\n"
-        "wavals = None\n"
-        "for line in lines:\n"
-        "    if line.startswith('COMPILE_FAIL '):\n"
-        "        compile_fail = line[len('COMPILE_FAIL '):]\n"
-        "    elif line.startswith('EVAL_FAIL'):\n"
-        "        eval_fail = line[len('EVAL_FAIL'):].strip()\n"
-        "    elif line.startswith('OK '):\n"
-        "        ok_vals = line[3:].split()\n"
-        "    elif line == 'OK':\n"
-        "        ok_vals = []\n"
-        "    elif line.startswith('WANAMES ') and not line.startswith('WANAMES FAIL'):\n"
-        "        wanames = line[8:].split(',') if line[8:] else []\n"
-        "    elif line.startswith('WAVALS ') and not line.startswith('WAVALS FAIL'):\n"
-        "        wavals = line[7:].split()\n"
-        "    elif line == 'WAVALS':\n"
-        "        wavals = []\n"
-        "out = pathlib.Path(status_path)\n"
-        "if ok_flag == 'false' or (eval_fail is not None and ok_vals is None):\n"
-        "    rec = {'record': 'point', 'point': point, 'ok': False, 'error': 'domain_error', 'message': eval_fail or ''}\n"
-        "    with out.open('a') as f: f.write(json.dumps(rec) + '\\n')\n"
-        "elif compile_fail is not None:\n"
-        "    rec = {'record': 'compile', 'ok': False, 'stage': 'model', 'error': 'compile_error', 'message': compile_fail}\n"
-        "    out.write_text(json.dumps(rec) + '\\n')\n"
-        "else:\n"
-        "    rec = {'record': 'point', 'point': point, 'ok': True, 'lp_grad': ok_vals if ok_vals is not None else []}\n"
-        "    if wanames is not None and wavals is not None:\n"
-        "        rec['wa'] = {'names': wanames, 'values': wavals}\n"
-        "    with out.open('a') as f: f.write(json.dumps(rec) + '\\n')\n",
-        encoding="utf-8",
-    )
     row = ('if [ -n "$wa" ]; then echo "WANAMES a"; echo "WAVALS 1"; fi\n'
            if wa else "")
-    record = ('{\\"record\\": \\"point\\", \\"point\\": $point, '
-              '\\"ok\\": $ok}\\n')
-    path.write_text("#!/bin/sh\npoint=0\npoints=\nwa=\nstatus=/dev/null\n"
+    emitter = '_cr=$(printf \'\\r\')\n_tab=$(printf \'\\t\')\n_bs=$(printf \'\\b\')\n_ff=$(printf \'\\f\')\n_jrep() {\n  _t=$1\n  case $_t in\n    *"$2"*)\n      _r=$_t; _t=\n      while case $_r in *"$2"*) true;; *) false;; esac; do\n        _t="${_t}${_r%%"$2"*}$3"\n        _r=${_r#*"$2"}\n      done\n      _t="${_t}${_r}";;\n  esac\n}\n_jesc() {\n  _t=$1\n  _jrep "$_t" \'\\\' \'\\\\\'\n  _jrep "$_t" \'"\' \'\\"\'\n  _jrep "$_t" "$_tab" \'\\t\'\n  _jrep "$_t" "$_cr" \'\\r\'\n  _jrep "$_t" "$_bs" \'\\b\'\n  _jrep "$_t" "$_ff" \'\\f\'\n  case $_t in\n    *[![:print:]]*)\n      # Escape any remaining ASCII control byte (0x01..0x1f) while leaving\n      # valid multi-byte UTF-8 untouched.\n      _esc=$(_T="$_t" LC_ALL=C awk \'BEGIN {\n        s = ENVIRON["_T"]\n        n = length(s)\n        for (i = 1; i <= n; i++) {\n          c = substr(s, i, 1)\n          b = index("\\001\\002\\003\\004\\005\\006\\007\\010\\011\\012\\013\\014\\015\\016\\017\\020\\021\\022\\023\\024\\025\\026\\027\\030\\031\\032\\033\\034\\035\\036\\037", c)\n          if (b > 0) printf "\\\\u%04x", b\n          else printf "%s", c\n        }\n      }\');;\n    *) _esc=$_t;;\n  esac\n}\n_jarr() {\n  _arr=\n  _oifs=$IFS\n  set -f\n  IFS=$1\n  for _it in $2; do\n    _jesc "$_it"\n    [ -n "$_arr" ] && _arr="$_arr, "\n    _arr="$_arr\\"$_esc\\""\n  done\n  IFS=$_oifs\n  set +f\n}\n_jcsv() {\n  _arr=\n  _rem=$1\n  while :; do\n    case $_rem in\n      *,*) _it=${_rem%%,*}; _rem=${_rem#*,}; _more=1;;\n      *)   _it=$_rem; _more=0;;\n    esac\n    _jesc "$_it"\n    [ -n "$_arr" ] && _arr="$_arr, "\n    _arr="$_arr\\"$_esc\\""\n    [ $_more -eq 0 ] && break\n  done\n}\n_emit_record() {\n  _st=$1; _pt=$2; _okf=$3; _fp=$4\n  _has_cf=0; _cf=; _has_ef=0; _ef=\n  _has_ok=0; _okv=; _has_wn=0; _wn=; _has_wv=0; _wv=\n  while IFS= read -r _ln || [ -n "$_ln" ]; do\n    _ln=${_ln%"$_cr"}\n    case $_ln in\n      "COMPILE_FAIL "*) _has_cf=1; _cf=${_ln#COMPILE_FAIL };;\n      EVAL_FAIL*) _has_ef=1; _ef=${_ln#EVAL_FAIL}; _ef=${_ef#"${_ef%%[! ]*}"}; _ef=${_ef%"${_ef##*[! ]}"};;\n      "OK "*) _has_ok=1; _okv=${_ln#OK };;\n      OK) _has_ok=1; _okv=;;\n      "WANAMES FAIL"*) ;;\n      "WANAMES "*) _has_wn=1; _wn=${_ln#WANAMES };;\n      "WAVALS FAIL"*) ;;\n      "WAVALS "*) _has_wv=1; _wv=${_ln#WAVALS };;\n      WAVALS) _has_wv=1; _wv=;;\n    esac\n  done < "$_fp"\n  if [ "$_okf" = false ] || { [ $_has_ef -eq 1 ] && [ $_has_ok -eq 0 ]; }; then\n    _jesc "$_ef"\n    printf \'{"record": "point", "point": %s, "ok": false, "error": "domain_error", "message": "%s"}\\n\' "$_pt" "$_esc" >> "$_st"\n  elif [ $_has_cf -eq 1 ]; then\n    _jesc "$_cf"\n    printf \'{"record": "compile", "ok": false, "stage": "model", "error": "compile_error", "message": "%s"}\\n\' "$_esc" > "$_st"\n  else\n    if [ $_has_ok -eq 1 ]; then _jarr " $_tab" "$_okv"; _lpg=$_arr; else _lpg=; fi\n    if [ $_has_wn -eq 1 ] && [ $_has_wv -eq 1 ]; then\n      if [ -n "$_wn" ]; then _jcsv "$_wn"; _wna=$_arr; else _wna=; fi\n      _jarr " $_tab" "$_wv"; _wva=$_arr\n      printf \'{"record": "point", "point": %s, "ok": true, "lp_grad": [%s], "wa": {"names": [%s], "values": [%s]}}\\n\' "$_pt" "$_lpg" "$_wna" "$_wva" >> "$_st"\n    else\n      printf \'{"record": "point", "point": %s, "ok": true, "lp_grad": [%s]}\\n\' "$_pt" "$_lpg" >> "$_st"\n    fi\n  fi\n}\n'
+    path.write_text("#!/bin/sh\nulimit -c 0 2>/dev/null || true\npoint=0\npoints=\nwa=\nstatus=/dev/null\n"
                     f'echo "$*" >> "{pathlib.Path(tmp) / "calls"}"\n'
                     'while [ $# -gt 0 ]; do\n'
                     '  [ "$1" = --point ] && point=$2\n'
@@ -119,8 +77,8 @@ def stub(tmp, body, wa=True, head=""):
                     '  [ "$1" = --wa-values ] && wa=1\n'
                     '  [ "$1" = --status-json ] && status=$2\n'
                     '  shift\n'
-                    "done\n" + compiled() + head + "\n"
-                    f'point_record() {{ "{sys.executable}" "{helper}" "$status" "$point" "$ok" "$_out"; }}\n'
+                    "done\n" + compiled() + head + "\n" + emitter +
+                    'point_record() { _emit_record "$status" "$point" "$ok" "$_out"; }\n'
                     'run_one() {\n'
                     '  _out="${TMPDIR:-/tmp}/stanli_stub_$$_$point"\n'
                     '  ok=true\n'
@@ -133,19 +91,20 @@ def stub(tmp, body, wa=True, head=""):
                     '  if [ ! -f "$_out.ok" ]; then rm -f "$_out"; exit 0; fi\n'
                     '  _ok=true\n'
                     '  . "$_out.ok" && _ok=$__STUB_OK__\n'
-                    f'  "{sys.executable}" "{helper}" "$status" "$point" "$_ok" "$_out"\n'
+                    '  _emit_record "$status" "$point" "$_ok" "$_out"\n'
                     '  rm -f "$_out" "$_out.ok"\n'
                     '}\n'
                     'if [ -z "$points" ]; then\n'
                     '  run_one\n'
                     'else\n'
-                    '  for point in $(echo "$points" | tr , " "); do\n'
-                    '    run_one\n'
+                    '  _oifs=$IFS; IFS=,\n'
+                    '  for point in $points; do\n'
+                    '    IFS=$_oifs; run_one; IFS=,\n'
                     '  done\n'
+                    '  IFS=$_oifs\n'
                     'fi\n')
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
     return path
-
 
 def calls(tmp):
     """The argument lists the stub in `tmp` ran with, in order."""
@@ -1930,8 +1889,12 @@ class StrictRecorderTest(unittest.TestCase):
 class SchemaTest(unittest.TestCase):
     """The committed reference file, and what happens to an older one."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls._models, cls._recorded = load_refs()
+
     def test_the_committed_file_loads_and_covers_every_point(self):
-        models, recorded = load_refs()
+        models, recorded = self._models, self._recorded
         self.assertTrue(models)
         for name in ("cmdstan", "stan", "math", "stanc3", "posteriordb"):
             self.assertIn(name, recorded)
@@ -1942,7 +1905,7 @@ class SchemaTest(unittest.TestCase):
     def test_every_local_model_carries_a_reference(self):
         # The replay iterates the reference file, so a model that failed to
         # record is not a failure anywhere: it is simply never run.
-        models = load_refs()[0]
+        models = self._models
         self.assertFalse(set(local_cases()) - set(models))
 
     def test_the_main_replay_runs_every_corpus_case(self):
@@ -1956,10 +1919,10 @@ class SchemaTest(unittest.TestCase):
                          "needs the posteriordb checkout")
     def test_every_posteriordb_case_carries_a_reference(self):
         cases = corpus_cases(REPO / "deps" / "posteriordb", include_language=True)
-        self.assertFalse(set(cases) - set(load_refs()[0]))
+        self.assertFalse(set(cases) - set(self._models))
 
     def test_imported_references_retain_identity_outputs_and_original_rig(self):
-        models, _ = load_refs()
+        models = self._models
         imported = [case for case in local_cases().values()
                     if case.metadata.get("sampling_smoke")]
         self.assertTrue(imported)

@@ -79,7 +79,10 @@ constexpr bool kAotHasFma = false;
 double cold_exp(double x) noexcept { return std::exp(x); }
 double cold_log(double x) noexcept { return std::log(x); }
 double cold_log1p(double x) noexcept { return std::log1p(x); }
-double cold_log1m(double x) noexcept { return std::log1p(-x); }
+double cold_log1m(double x) noexcept {
+  if (std::isnan(x)) return -x;
+  return std::log1p(-x);
+}
 double cold_expm1(double x) noexcept { return std::expm1(x); }
 double cold_tanh_slope(double x) noexcept {
   const double ch = std::cosh(x);

@@ -1759,7 +1759,7 @@ set(STANLI_TESTS
   test_sum_accuracy
   test_lower
   test_lower_views
-  test_native_matrix_pullbacks test_novar_p2_matrix test_bounded_linalg
+  test_native_matrix_pullbacks test_bounded_linalg
   test_novar_p1
   test_dlm_obs
   test_data test_e2e test_sampling
@@ -1770,7 +1770,7 @@ set(STANLI_TESTS
   test_pass_dump
   test_function_registry test_function_shape
   test_solve test_solve_forwards test_solve_reuse
-  test_write_array test_wa_parallel test_pool test_bridgestan test_mixture
+  test_write_array test_pool test_bridgestan test_mixture
   test_jit_fused_kernels
   test_block_math_ulp
   test_gamma_inc_ulp
@@ -1797,6 +1797,16 @@ set(STANLI_TESTS
   test_stdlib_programs)
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
+endforeach()
+stanli_add_test(test_novar_p2_matrix OPTIMIZED)
+stanli_add_test(test_wa_parallel NO_REGISTER)
+set(STANLI_WA_PARALLEL_SHARDS 4)
+math(EXPR _wa_parallel_last "${STANLI_WA_PARALLEL_SHARDS} - 1")
+foreach(_shard RANGE ${_wa_parallel_last})
+  add_test(NAME test_wa_parallel_${_shard}
+           COMMAND $<TARGET_FILE:test_wa_parallel>
+                   --shard ${_shard}/${STANLI_WA_PARALLEL_SHARDS}
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 # Matrix-argument stdlib densities (~8,500 cases across all masks/overloads,
 # each of which lowers its fixture): shard across 8 parallel CTest entries so
@@ -2396,20 +2406,74 @@ if(Python3_Interpreter_FOUND)
         "STANLI_SIGNATURE_SMOKE_MODELS")
     endif()
   endforeach()
-  foreach(STANLI_SIGNATURE_STEM IN LISTS _stanli_signature_stems)
-    set(STANLI_SIGNATURE_TEST "signature_refs_${STANLI_SIGNATURE_STEM}")
-    add_test(NAME ${STANLI_SIGNATURE_TEST}
+  # Batch signature_refs into multi-model shards so the 1.8 MB archive is
+  # parsed 13 times instead of 74. The three heaviest models run standalone
+  # with high COST so they start at t=0; the remaining 8 smoke models form 2
+  # smoke shards and the remaining 63 full-only models form 8 balanced shards.
+  # Every test carries signature_refs plus exactly one of signature_refs_smoke
+  # or signature_refs_full_only, letting PR Windows runs exclude only
+  # ^signature_refs_full_only$ in a single ctest invocation.
+  set(STANLI_SIGNATURE_HEAVY_MODELS
+      density_signatures_09 density_signatures_14 density_signatures_16)
+  function(stanli_add_signature_batch TEST_NAME LABELS COST)
+    set(_model_args)
+    foreach(_stem IN LISTS ARGN)
+      list(APPEND _model_args --model ${_stem})
+    endforeach()
+    add_test(NAME ${TEST_NAME}
              COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py
                      --corpus signatures --check $<TARGET_FILE:stanli_check>
-                     --model ${STANLI_SIGNATURE_STEM}
+                     --jobs 1 ${_model_args}
                      ${STANLI_SIGNATURE_TIMEOUT_ARGS}
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set(STANLI_SIGNATURE_LABELS signature_refs)
-    if(STANLI_SIGNATURE_STEM IN_LIST STANLI_SIGNATURE_SMOKE_MODELS)
-      list(APPEND STANLI_SIGNATURE_LABELS signature_refs_smoke)
+    set_tests_properties(${TEST_NAME} PROPERTIES
+      LABELS "${LABELS}" COST ${COST})
+  endfunction()
+  set(_stanli_sig_smoke_rest)
+  set(_stanli_sig_full_rest)
+  foreach(STANLI_SIGNATURE_STEM IN LISTS _stanli_signature_stems)
+    if(STANLI_SIGNATURE_STEM IN_LIST STANLI_SIGNATURE_HEAVY_MODELS)
+      set(STANLI_SIGNATURE_LABELS "signature_refs;signature_refs_full_only")
+      if(STANLI_SIGNATURE_STEM IN_LIST STANLI_SIGNATURE_SMOKE_MODELS)
+        set(STANLI_SIGNATURE_LABELS "signature_refs;signature_refs_smoke")
+      endif()
+      set(STANLI_SIGNATURE_TEST "signature_refs_${STANLI_SIGNATURE_STEM}")
+      stanli_add_signature_batch(${STANLI_SIGNATURE_TEST}
+                                 "${STANLI_SIGNATURE_LABELS}" 100
+                                 ${STANLI_SIGNATURE_STEM})
+    elseif(STANLI_SIGNATURE_STEM IN_LIST STANLI_SIGNATURE_SMOKE_MODELS)
+      list(APPEND _stanli_sig_smoke_rest ${STANLI_SIGNATURE_STEM})
+    else()
+      list(APPEND _stanli_sig_full_rest ${STANLI_SIGNATURE_STEM})
     endif()
-    set_tests_properties(${STANLI_SIGNATURE_TEST} PROPERTIES
-      LABELS "${STANLI_SIGNATURE_LABELS}")
+  endforeach()
+  set(STANLI_SIGNATURE_SMOKE_SHARDS 2)
+  list(LENGTH _stanli_sig_smoke_rest _sig_smoke_len)
+  foreach(_shard RANGE 0 1)
+    set(_chunk)
+    math(EXPR _i "${_shard}")
+    while(_i LESS _sig_smoke_len)
+      list(GET _stanli_sig_smoke_rest ${_i} _stem)
+      list(APPEND _chunk ${_stem})
+      math(EXPR _i "${_i} + ${STANLI_SIGNATURE_SMOKE_SHARDS}")
+    endwhile()
+    stanli_add_signature_batch("signature_refs_smoke_${_shard}"
+                               "signature_refs;signature_refs_smoke" 40
+                               ${_chunk})
+  endforeach()
+  set(STANLI_SIGNATURE_FULL_SHARDS 8)
+  list(LENGTH _stanli_sig_full_rest _sig_full_len)
+  foreach(_shard RANGE 0 7)
+    set(_chunk)
+    math(EXPR _i "${_shard}")
+    while(_i LESS _sig_full_len)
+      list(GET _stanli_sig_full_rest ${_i} _stem)
+      list(APPEND _chunk ${_stem})
+      math(EXPR _i "${_i} + ${STANLI_SIGNATURE_FULL_SHARDS}")
+    endwhile()
+    stanli_add_signature_batch("signature_refs_batch_${_shard}"
+                               "signature_refs;signature_refs_full_only" 45
+                               ${_chunk})
   endforeach()
   add_test(NAME test_cmdstan_replay
            COMMAND ${Python3_EXECUTABLE} tools/verify_refs.py --corpus cmdstan_replay
@@ -2456,33 +2520,37 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME test_stanc3_good_${_shard_name}
              COMMAND ${Python3_EXECUTABLE} tools/check_stanc3_good.py
                      --build ${CMAKE_CURRENT_BINARY_DIR}
-                     --shard ${_shard}/${STANLI_STANC3_GOOD_SHARDS} --jobs 2
+                     --shard ${_shard}/${STANLI_STANC3_GOOD_SHARDS}
+                     --jobs 1 --batch
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    # Each slow model makes one shard take over a minute in CI, and which
-    # shard that is changes as the corpus changes, so every shard gets the
-    # same cost (see STANLI_LONG_TESTS).
-    #
-    # PROCESSORS matches --jobs 2. Without it, ctest -j4 on a 4-core runner
-    # starts four shards at once and runs eight model processes on four
-    # cores, which doubles how long each model takes. The models
-    # beta_neg_binomial_cdf, _lcdf and _lccdf run grad_F32 to its limit of
-    # 1e8 iterations at one point, as CmdStan does. Each takes about 45 s
-    # alone on x86_64 Linux, and when the macOS Intel runner was slow and
-    # overloaded they went past the 300 s per-model timeout
-    # (check_stanc3_good.py TIMEOUT).
+    # Shards 07/08/09 carry the slow beta_neg_binomial_{cdf,lcdf,lccdf} models
+    # (grad_F32 to 1e8 iterations), so they get higher COST to start at t=0.
+    # PROCESSORS 1 matches --jobs 1 --batch (one persistent stanc3 worker per
+    # shard) so ctest packs shards cleanly without oversubscribing cores.
+    set(_stanc3_good_cost 50)
+    if(_shard EQUAL 7 OR _shard EQUAL 8 OR _shard EQUAL 9)
+      set(_stanc3_good_cost 110)
+    endif()
     set_tests_properties(test_stanc3_good_${_shard_name} PROPERTIES
-                         TIMEOUT 600 COST 40 PROCESSORS 2)
+                         TIMEOUT 600 COST ${_stanc3_good_cost} PROCESSORS 1)
   endforeach()
   add_test(NAME test_stanc3_good_harness
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   if(STANLI_ENABLE_JIT)
-    add_test(NAME test_jit_bits
-             COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
-                     --check $<TARGET_FILE:stanli_check> --jobs 4
-             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_jit_bits PROPERTIES PROCESSORS 4 TIMEOUT 600
-                         ENVIRONMENT "STANLI_VERIFY_IR=1")
+    set(STANLI_JIT_BITS_SHARDS 4)
+    math(EXPR _jit_bits_last "${STANLI_JIT_BITS_SHARDS} - 1")
+    foreach(_shard RANGE ${_jit_bits_last})
+      add_test(NAME test_jit_bits_${_shard}
+               COMMAND ${Python3_EXECUTABLE} tools/check_jit_bits.py
+                       --check $<TARGET_FILE:stanli_check>
+                       --shard ${_shard}/${STANLI_JIT_BITS_SHARDS}
+                       --jobs 1 --batch
+               WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+      set_tests_properties(test_jit_bits_${_shard} PROPERTIES
+                           PROCESSORS 1 TIMEOUT 600 COST 100
+                           ENVIRONMENT "STANLI_VERIFY_IR=1")
+    endforeach()
     # The matrix-argument densities again with every program on the JIT,
     # whose small programs the default policy may leave to the interpreter.
     foreach(_shard RANGE ${_stdlib_matrix_last})
@@ -2591,7 +2659,8 @@ endforeach()
 # -R regex allowlists in CI so new threaded tests stay covered automatically.
 set(STANLI_TSAN_THREADED_TESTS
   test_capi test_pool test_multichain
-  test_wa_parallel test_wa_parallel_switches test_wa_parallel_abi
+  test_wa_parallel_0 test_wa_parallel_1 test_wa_parallel_2 test_wa_parallel_3
+  test_wa_parallel_switches test_wa_parallel_abi
   test_bridgestan test_stanlir_background_jit test_stanli_jit
   test_row_kernel test_parfor_loops test_reduce_sum test_stanlir_fuse_glm
   test_jit_unload
@@ -2635,7 +2704,8 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
-  test_wa_parallel test_callback_runner_lifetime
+  test_wa_parallel_0 test_wa_parallel_1 test_wa_parallel_2 test_wa_parallel_3
+  test_callback_runner_lifetime
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the
   # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
   # build with the embedded stanc3 runs them.
@@ -2678,6 +2748,9 @@ foreach(_stanli_target IN LISTS STANLI_SAN_PR_TESTS)
     list(APPEND _stanli_san_pr_targets ${_stanli_target})
   endif()
 endforeach()
+if(TARGET test_wa_parallel)
+  list(APPEND _stanli_san_pr_targets test_wa_parallel)
+endif()
 add_custom_target(stanli_san_pr_tests DEPENDS ${_stanli_san_pr_targets})
 
 # ctest starts the tests with the highest COST first. Without timing data
@@ -2698,11 +2771,28 @@ set(STANLI_LONG_TESTS
   test_blas_chains_gp_parallel_free 150
   test_blas_chains_gp_parallel_filled 150
   test_blas_chains_gp 120
-  test_wa_parallel 60
+  test_jit_bits_0 100
+  test_jit_bits_1 100
+  test_jit_bits_2 100
+  test_jit_bits_3 100
+  test_novar_p2_matrix 50
   test_write_array 45
+  test_stdlib_density_0 45
+  test_stdlib_density_1 45
+  test_stdlib_density_2 45
+  test_stdlib_density_3 45
+  test_stdlib_density_4 45
+  test_stdlib_density_5 45
+  test_stdlib_density_6 45
+  test_stdlib_density_7 45
   test_cross_path 40
   test_lower 35
   test_cross_path_cm_ddm 35
+  test_verify_refs 35
+  test_wa_parallel_0 35
+  test_wa_parallel_1 35
+  test_wa_parallel_2 35
+  test_wa_parallel_3 35
   test_mir_decode 30
   test_laplace 30
   test_density_signature_model_generation 30)
@@ -2716,4 +2806,17 @@ foreach(_index RANGE 0 ${_stanli_long_last} 2)
     set_tests_properties(${_test} PROPERTIES COST ${_cost})
   endif()
 endforeach()
+# veclift tests are declared in libs/veclift/CMakeLists.txt (subdirectory scope);
+# set their COST via DIRECTORY when CMake supports it (3.28+).
+if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libs/veclift/CMakeLists.txt")
+  get_directory_property(_stanli_vl_tests DIRECTORY libs/veclift TESTS)
+  if("veclift_unit" IN_LIST _stanli_vl_tests)
+    set_tests_properties(veclift_unit DIRECTORY libs/veclift PROPERTIES COST 80)
+  endif()
+  foreach(_vf 0 1 2 3)
+    if("veclift_fuzz_${_vf}" IN_LIST _stanli_vl_tests)
+      set_tests_properties(veclift_fuzz_${_vf} DIRECTORY libs/veclift PROPERTIES COST 45)
+    endif()
+  endforeach()
+endif()
 endif()  # NOT EMSCRIPTEN

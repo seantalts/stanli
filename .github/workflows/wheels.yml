@@ -2038,13 +2038,13 @@ jobs:
           path: .ccache-delta
           key: ${{ steps.ccache-snapshot.outputs.key }}
 
-      # A pull request runs every test except the signature_refs models, plus
-      # the 10 of them labeled signature_refs_smoke. The full set of 74
-      # signature models still runs on pull requests in the manylinux build,
-      # and here after merge. Pushes and manual runs run every test. ctest
-      # treats a label as a regular expression, so the anchors keep
-      # signature_refs from also matching signature_refs_smoke or any other
-      # label that contains it.
+      # A pull request runs every test except the batched signature_refs
+      # shards labeled signature_refs_full_only, keeping the 10 smoke models
+      # (label signature_refs_smoke) in a single ctest invocation with no
+      # barrier. The full set of 74 signature models still runs on pull
+      # requests in the manylinux build, and here after merge. Pushes and
+      # manual runs run every test. ctest treats a label as a regular
+      # expression, so the anchors keep the label match exact.
       - name: Tests
         env:
           SIGNATURE_SMOKE_ONLY: ${{ github.event_name == 'pull_request' }}
@@ -2053,59 +2053,76 @@ jobs:
             ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure
             exit
           fi
-          # Check the two label filters against the configured test list:
-          # -L selects exactly the 10 smoke signature models, and the two
-          # runs together leave out exactly the other 64 signature models
-          # and no other test.
+          # Check the single label filter against the configured test list:
+          # -LE '^signature_refs_full_only$' selects every non-signature test
+          # plus exactly the 10 smoke signature models, and omits exactly the
+          # other 64 signature models and no other test.
           show() {
             ctest --test-dir build-rel --timeout 600 --show-only=json-v1 "$@"
           }
           show > build-rel/ctest-all.json
-          show -L '^signature_refs_smoke$' > build-rel/ctest-smoke.json
-          show -LE '^signature_refs$' > build-rel/ctest-rest.json
+          show -LE '^signature_refs_full_only$' > build-rel/ctest-pr.json
           python3 -c '
           import json, sys
 
-          def tests(path):
+          def load(path):
               with open(path, encoding="utf-8") as f:
                   inventory = json.load(f)["tests"]
-              return {t["name"]: next((p["value"] for p in t.get("properties", [])
-                                       if p["name"] == "LABELS"), [])
-                      for t in inventory}
+              out = {}
+              for t in inventory:
+                  labels = next((p["value"] for p in t.get("properties", [])
+                                 if p["name"] == "LABELS"), [])
+                  cmd = t.get("command", [])
+                  models = [cmd[i + 1] for i in range(len(cmd) - 1)
+                            if cmd[i] == "--model"]
+                  out[t["name"]] = (labels, models)
+              return out
 
-          every, smoke, rest = (tests(path) for path in sys.argv[1:])
+          every, selected = (load(path) for path in sys.argv[1:])
+          sig_labels = {"signature_refs", "signature_refs_smoke",
+                        "signature_refs_full_only"}
           signatures = {n for n in every if n.startswith("signature_refs_")}
-          expected = {n for n in signatures if "signature_refs_smoke" in every[n]}
-          omitted = set(every) - set(smoke) - set(rest)
+          omitted = set(every) - set(selected)
           problems = []
-          if len(expected) != 10:
-              problems.append(f"{len(expected)} signature models carry signature_refs_smoke, not 10")
-          if set(smoke) != expected:
-              problems.append("-L selects " + ", ".join(sorted(set(smoke) ^ expected))
-                              + " wrongly")
-          if set(smoke) & set(rest):
-              problems.append("both runs select " + ", ".join(sorted(set(smoke) & set(rest))))
-          if omitted != signatures - expected or len(omitted) != 64:
-              problems.append("the runs leave out " + ", ".join(sorted(omitted ^ (signatures - expected)))
-                              + f" wrongly ({len(omitted)} left out, not 64)")
-          if not rest:
-              problems.append("-LE selects no tests")
+          all_models, smoke_models, full_models = [], [], []
+          for name, (labels, models) in sorted(every.items()):
+              bad_labels = set(labels) & sig_labels
+              if name in signatures:
+                  has_smoke = "signature_refs_smoke" in labels
+                  has_full = "signature_refs_full_only" in labels
+                  if "signature_refs" not in labels or has_smoke == has_full:
+                      problems.append(f"{name} has invalid signature labels: {labels}")
+                  if not models:
+                      problems.append(f"{name} lists no --model arguments")
+                  all_models.extend(models)
+                  (smoke_models if has_smoke else full_models).extend(models)
+              elif bad_labels:
+                  problems.append(f"{name} carries signature label(s): {sorted(bad_labels)}")
+          expected_full = {n for n in signatures
+                           if "signature_refs_full_only" in every[n][0]}
+          if len(all_models) != len(set(all_models)):
+              problems.append("duplicate --model entries across signature_refs tests")
+          if len(set(all_models)) != 74:
+              problems.append(f"signature_refs covers {len(set(all_models))} models, not 74")
+          if len(set(smoke_models)) != 10:
+              problems.append(f"{len(set(smoke_models))} signature models carry signature_refs_smoke, not 10")
+          if len(set(full_models)) != 64:
+              problems.append(f"{len(set(full_models))} signature models carry signature_refs_full_only, not 64")
+          if omitted != expected_full:
+              problems.append("omitted tests mismatch: " + ", ".join(sorted(omitted ^ expected_full)))
+          if not (set(selected) - signatures):
+              problems.append("-LE selects no non-signature tests")
           for problem in problems:
               print("error:", problem, file=sys.stderr)
           if problems:
               sys.exit(1)
-          print(f"Pull request: {len(rest)} tests outside signature_refs, and {len(smoke)} of the "
-                f"{len(signatures)} signature_refs models (label signature_refs_smoke).")
-          ' build-rel/ctest-all.json build-rel/ctest-smoke.json build-rel/ctest-rest.json
+          print(f"Pull request: {len(set(selected) - signatures)} tests outside signature_refs, "
+                f"and {len(set(smoke_models))} of the {len(set(all_models))} signature_refs models "
+                f"(label signature_refs_smoke).")
+          ' build-rel/ctest-all.json build-rel/ctest-pr.json
           echo "The other signature_refs models run in the manylinux build and on win_amd64 after merge."
-          # The smoke subset runs first, so that LastTest.log, which the next
-          # step reads, holds the larger run.
-          status=0
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
-            --no-tests=error -L '^signature_refs_smoke$' || status=1
-          ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
-            --no-tests=error -LE '^signature_refs$' || status=1
-          exit "$status"
+            --no-tests=error -LE '^signature_refs_full_only$'
 
       # ctest hides the output of a passing test. These lines give the distance
       # that each ULP bound measured on this platform.
@@ -2678,7 +2695,7 @@ jobs:
           key: ${{ steps.tsan-cache.outputs.cache-primary-key }}
       - name: ctest
         run: >-
-          ctest --test-dir build-tsan --timeout 600 --output-on-failure
+          ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)" --output-on-failure
           -L tsan_threaded -LE no_tsan
 
   # Fast PR-time sanitizer gates: run the focused StanLIR + runtime unit-test
@@ -3189,15 +3206,25 @@ jobs:
 
       - name: opam ${{ env.OPAM_VERSION }}
         if: steps.stancjs-cache.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          OPAMYES: '1'
         run: |
           url=https://github.com/ocaml/opam/releases/download
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
-            -o /tmp/opam \
-            "$url/$OPAM_VERSION/opam-$OPAM_VERSION-x86_64-linux"
+          auth=()
+          if [ -n "${GITHUB_TOKEN:-}" ]; then
+            auth=(-H "Authorization: Bearer $GITHUB_TOKEN")
+          fi
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL "${auth[@]}" -o /tmp/opam \
+              "$url/$OPAM_VERSION/opam-$OPAM_VERSION-x86_64-linux"; then
+              break
+            fi
+            [ "$attempt" -lt 6 ] || exit 1
+            sleep $(( (1 << attempt) + RANDOM % 5 ))
+          done
           sudo install -m 755 /tmp/opam /usr/local/bin/opam
           opam init --bare --disable-sandboxing --no-setup -y
-        env:
-          OPAMYES: '1'
 
       - name: Build browser compilers
         if: steps.stancjs-cache.outputs.cache-hit != 'true'

@@ -88,6 +88,251 @@ def _make_card(
   }
 
 
+class CompareScorecardStrokeTests(unittest.TestCase):
+  def test_mixed_perf_debloat_unconditionally_rejected(self) -> None:
+    base = _make_card(text_bytes=1000, loc_total=1000)
+    cand = _make_card(text_bytes=800, loc_total=900, arm64_geomean=-5.0)
+    res_cycle = compare_scorecard.classify(
+        base, cand, heldout=_good_heldout(), cycle_stroke="mixed_perf_debloat"
+    )
+    self.assertEqual(res_cycle["verdict"], compare_scorecard.REJECT)
+    self.assertIn("banned_mixed_cycle:mixed_perf_debloat", res_cycle["reasons"])
+
+    res_track = compare_scorecard.evaluate_track(
+        {"id": "mix", "kind": "mixed_perf_debloat", "text_bytes_delta": -200, "loc_delta": -100}
+    )
+    self.assertEqual(res_track["verdict"], compare_scorecard.REJECT)
+    self.assertIn("banned_mixed_track_kind:mixed_perf_debloat", res_track["reasons"])
+
+  def test_strict_stroke2_requires_negative_loc_and_allows_bounded_text(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+    base["simplicity"]["loc"]["runtime_plus_veclift"] = 8000
+
+    # Hiding +50 runtime LOC behind -900 text bytes must REJECT in stroke2.
+    cand_pos_loc = _make_card(text_bytes=9100, loc_total=10050)
+    cand_pos_loc["simplicity"]["loc"]["runtime_plus_veclift"] = 8050
+    r1 = compare_scorecard.classify(
+        base, cand_pos_loc, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r1["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke2_requires_negative_loc" in r for r in r1["reasons"]))
+
+    # Zero LOC delta also rejects (must be strictly < 0).
+    cand_zero_loc = _make_card(text_bytes=9500, loc_total=10000)
+    cand_zero_loc["simplicity"]["loc"]["runtime_plus_veclift"] = 8000
+    r2 = compare_scorecard.classify(
+        base, cand_zero_loc, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r2["verdict"], compare_scorecard.REJECT)
+
+    # Negative LOC with small +text bytes inside the 10% / 2x guardrails PASSES stroke2!
+    cand_pos_text = _make_card(text_bytes=10010, loc_total=9900)
+    cand_pos_text["simplicity"]["loc"]["runtime_plus_veclift"] = 7900
+    r3 = compare_scorecard.classify(
+        base, cand_pos_text, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r3["verdict"], compare_scorecard.COMPRESS)
+    self.assertEqual(r3["deltas"]["text_bytes"], 10)
+    self.assertTrue(r3["binary_size_guardrail"]["ok"])
+
+    # Negative runtime+veclift LOC passes pure Stroke-2!
+    cand_ok = _make_card(text_bytes=10000, loc_total=9800)
+    cand_ok["simplicity"]["loc"]["runtime_plus_veclift"] = 7800
+    r4 = compare_scorecard.classify(
+        base, cand_ok, heldout=_good_heldout(), cycle_stroke="stroke2"
+    )
+    self.assertEqual(r4["verdict"], compare_scorecard.COMPRESS)
+    self.assertEqual(r4["deltas"]["runtime_plus_veclift_loc"], -200)
+
+    # Mixing a LAYER_LOWER track into stroke2 rejects.
+    r5 = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+        tracks=[
+            {
+                "id": "t-mix",
+                "kind": "LAYER_LOWER",
+                "text_bytes_delta": 0,
+                "loc_delta": -200,
+                "runtime_plus_veclift_loc_delta": -200,
+                "idioms_geomean_delta_pct": -5.0,
+            }
+        ],
+    )
+    self.assertEqual(r5["verdict"], compare_scorecard.REJECT)
+    self.assertIn(
+        "mixed_track_disallowed_in_stroke2",
+        r5["track_accounting"]["tracks"][0]["reasons"],
+    )
+
+  def test_strict_stroke1_roi_cap_and_separation(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+    base["simplicity"]["loc"]["runtime_plus_veclift"] = 8000
+
+    # +300 LOC for only -0.5% geomean win -> rejected (ROI cap & win threshold).
+    cand_low_roi = _make_card(text_bytes=10000, loc_total=10300, arm64_geomean=-0.5)
+    cand_low_roi["simplicity"]["loc"]["runtime_plus_veclift"] = 8300
+    r1 = compare_scorecard.classify(
+        base,
+        cand_low_roi,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_loc_per_geomean_pct=200.0,
+    )
+    self.assertEqual(r1["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke1_no_geomean_win" in r for r in r1["reasons"]))
+
+    # +300 LOC for -1.0% geomean win (300 LOC/% > 200 cap) -> rejected.
+    cand_bad_ratio = _make_card(text_bytes=10000, loc_total=10300, arm64_geomean=-1.0)
+    cand_bad_ratio["simplicity"]["loc"]["runtime_plus_veclift"] = 8300
+    r2 = compare_scorecard.classify(
+        base,
+        cand_bad_ratio,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_loc_per_geomean_pct=200.0,
+    )
+    self.assertEqual(r2["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("stroke1_roi_exceeds_cap" in r for r in r2["reasons"]))
+
+    # +300 LOC for -2.0% geomean win (150 LOC/% <= 200 cap) -> LAYER_LOWER.
+    cand_ok = _make_card(text_bytes=10000, loc_total=10300, arm64_geomean=-2.0)
+    cand_ok["simplicity"]["loc"]["runtime_plus_veclift"] = 8300
+    r3 = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_loc_per_geomean_pct=200.0,
+    )
+    self.assertEqual(r3["verdict"], compare_scorecard.LAYER_LOWER)
+    self.assertEqual(r3["deltas"]["loc_per_geomean_pct"], 150.0)
+
+    # Mixing a COMPRESS track into stroke1 rejects.
+    r4 = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        tracks=[
+            {
+                "id": "t-c",
+                "kind": "COMPRESS",
+                "text_bytes_delta": 0,
+                "loc_delta": 300,
+                "runtime_plus_veclift_loc_delta": 300,
+            }
+        ],
+    )
+    self.assertEqual(r4["verdict"], compare_scorecard.REJECT)
+    self.assertIn(
+        "mixed_track_disallowed_in_stroke1",
+        r4["track_accounting"]["tracks"][0]["reasons"],
+    )
+
+    # Scoped Stroke-1 LOC > max_layer_lower_loc rejects even when total LOC is 0 and ROI passes.
+    cand_scoped_cap = _make_card(text_bytes=10000, loc_total=10000, arm64_geomean=-5.0)
+    cand_scoped_cap["simplicity"]["loc"]["runtime_plus_veclift"] = 9000
+    r5 = compare_scorecard.classify(
+        base,
+        cand_scoped_cap,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_layer_lower_loc=400,
+        max_loc_per_geomean_pct=250.0,
+    )
+    self.assertEqual(r5["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("loc_growth_exceeds_cap:1000>400" in r for r in r5["reasons"]))
+
+    # Strict Stroke-2 rejects non-LOC/text Pareto regressions (e.g. doubled RSS).
+    cand_rss_reg = _make_card(text_bytes=10000, loc_total=9900, peak_rss=3600.0)
+    cand_rss_reg["simplicity"]["loc"]["runtime_plus_veclift"] = 7900
+    r6 = compare_scorecard.classify(
+        base,
+        cand_rss_reg,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+    )
+    self.assertEqual(r6["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("compression_axis_regressed:peak_tu_rss_mib" in r for r in r6["reasons"]))
+
+    # Incompatible (kind, stroke) pairs reject even when cycle_stroke is omitted.
+    r7 = compare_scorecard.evaluate_track(
+        {
+            "id": "bad-s2",
+            "kind": "LAYER_LOWER",
+            "stroke": 2,
+            "text_bytes_delta": 100,
+            "loc_delta": 100,
+            "idioms_geomean_delta_pct": -5.0,
+        }
+    )
+    self.assertEqual(r7["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_stroke_kind_mismatch:stroke=2,kind=LAYER_LOWER", r7["reasons"])
+
+    r8 = compare_scorecard.evaluate_track(
+        {
+            "id": "bad-s1",
+            "kind": "COMPRESS",
+            "stroke": 1,
+            "text_bytes_delta": -100,
+            "loc_delta": -10,
+        }
+    )
+    self.assertEqual(r8["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_stroke_kind_mismatch:stroke=1,kind=COMPRESS", r8["reasons"])
+
+    # +100 scoped / +500 total LOC with -2% win passes LAYER_LOWER acceptance cap using scoped metric.
+    cand_scoped_ok = _make_card(text_bytes=10000, loc_total=10500, arm64_geomean=-2.0)
+    cand_scoped_ok["simplicity"]["loc"]["runtime_plus_veclift"] = 8100
+    r9 = compare_scorecard.classify(
+        base,
+        cand_scoped_ok,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke1",
+        max_layer_lower_loc=400,
+        max_loc_per_geomean_pct=250.0,
+    )
+    self.assertEqual(r9["verdict"], compare_scorecard.LAYER_LOWER)
+
+    # Contradictory/missing per-track runtime_plus_veclift_loc_delta rejects in reconciliation.
+    cand_rec = _make_card(text_bytes=10000, loc_total=9900)
+    cand_rec["simplicity"]["loc"]["runtime_plus_veclift"] = 7900
+    r10 = compare_scorecard.classify(
+        base,
+        cand_rec,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+        tracks=[
+            {
+                "id": "t-bad-rt",
+                "kind": "COMPRESS",
+                "text_bytes_delta": 0,
+                "loc_delta": -100,
+                "runtime_plus_veclift_loc_delta": -50,
+            }
+        ],
+    )
+    self.assertEqual(r10["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(
+        any(
+            "track_reconciliation:runtime_plus_veclift_loc_mismatch" in r
+            for r in r10["reasons"]
+        )
+    )
+    r11 = compare_scorecard.classify(
+        base,
+        cand_rec,
+        heldout=_good_heldout(),
+        cycle_stroke="stroke2",
+        tracks=[{"id": "t-no-rt", "kind": "COMPRESS", "text_bytes_delta": 0, "loc_delta": -100}],
+    )
+    self.assertEqual(r11["verdict"], compare_scorecard.REJECT)
+    self.assertIn("track_reconciliation:missing_runtime_plus_veclift_loc_delta", r11["reasons"])
+
+
 class ScorecardTests(unittest.TestCase):
   def test_strip_c_comments_handles_literals_and_blocks(self) -> None:
     src = """
@@ -410,16 +655,138 @@ class CompareScorecardTests(unittest.TestCase):
       self.assertEqual(rows[0]["baseline_sha"], "111")
       self.assertEqual(rows[0]["candidate_sha"], "222")
 
+  def test_text_bytes_removed_from_pareto_and_enforced_as_guardrails(self) -> None:
+    base = _make_card(text_bytes=10000, loc_total=10000)
+
+    # Shrinking .text alone is NOT a Pareto compression win.
+    cand_text_only = _make_card(text_bytes=8000, loc_total=10000)
+    r_text = compare_scorecard.classify(base, cand_text_only, heldout=_good_heldout())
+    self.assertEqual(r_text["verdict"], compare_scorecard.REJECT)
+    self.assertIn("no_pareto_or_layer_lowering_gain", r_text["reasons"])
+
+    # COMPRESS track cannot trade +LOC for -.text (loc_vs_text escape hatch removed).
+    tr_bad = compare_scorecard.evaluate_track(
+        {"id": "no-tradeoff", "kind": "COMPRESS", "text_bytes_delta": -900, "loc_delta": 50}
+    )
+    self.assertEqual(tr_bad["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("compression_axis_regressed:loc:+50" in r for r in tr_bad["reasons"]))
+
+    # Huge speedup that exceeds +10% nightly growth cap (vs base_text fallback) REJECTs.
+    cand_nightly_base = _make_card(text_bytes=11100, loc_total=9900, arm64_geomean=-25.0)
+    r_nb = compare_scorecard.classify(base, cand_nightly_base, heldout=_good_heldout())
+    self.assertEqual(r_nb["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("binary_size_nightly_cap:" in r for r in r_nb["reasons"]))
+
+    # Nightly growth cap relative to explicit night_start_text_bytes also REJECTs.
+    cand_nightly_start = _make_card(text_bytes=10600, loc_total=9900, arm64_geomean=-25.0)
+    r_ns = compare_scorecard.classify(
+        base,
+        cand_nightly_start,
+        heldout=_good_heldout(),
+        night_start_text_bytes=9500,
+        max_nightly_text_growth_pct=10.0,
+    )
+    self.assertEqual(r_ns["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("binary_size_nightly_cap:" in r for r in r_ns["reasons"]))
+
+    # Growth <= +10% inside 2x anchor passes.
+    cand_ok = _make_card(text_bytes=10900, loc_total=9900, arm64_geomean=-5.0)
+    r_ok = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        night_start_text_bytes=10000,
+        anchor_text_bytes=10000,
+    )
+    self.assertEqual(r_ok["verdict"], compare_scorecard.COMPRESS)
+    self.assertTrue(r_ok["binary_size_guardrail"]["ok"])
+
+    # Exceeding 2x anchor hard cap REJECTs even when nightly growth is <= +10%.
+    base_near_cap = _make_card(text_bytes=19500, loc_total=10000)
+    cand_over_2x = _make_card(text_bytes=20100, loc_total=9900, arm64_geomean=-25.0)
+    r_cap = compare_scorecard.classify(
+        base_near_cap,
+        cand_over_2x,
+        heldout=_good_heldout(),
+        night_start_text_bytes=19500,
+        anchor_text_bytes=10000,
+        max_text_multiplier=2.0,
+    )
+    self.assertEqual(r_cap["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("binary_size_hard_cap:" in r for r in r_cap["reasons"]))
+
+    # Explicit max_text_bytes cap REJECTs too.
+    r_max = compare_scorecard.classify(
+        base,
+        cand_ok,
+        heldout=_good_heldout(),
+        max_text_bytes=10500,
+    )
+    self.assertEqual(r_max["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("binary_size_hard_cap:10900>10500" in r for r in r_max["reasons"]))
+
+    # Missing candidate or nightly reference fails closed unless allow_partial=True.
+    cand_no_text = _make_card(loc_total=9500)
+    cand_no_text["simplicity"]["library"]["text_bytes"] = None
+    r_miss_cand = compare_scorecard.classify(base, cand_no_text, heldout=_good_heldout())
+    self.assertEqual(r_miss_cand["verdict"], compare_scorecard.REJECT)
+    self.assertIn("binary_size_missing_candidate", r_miss_cand["reasons"])
+    self.assertFalse(r_miss_cand["binary_size_guardrail"]["ok"])
+
+    base_no_text = _make_card(loc_total=10000)
+    base_no_text["simplicity"]["library"]["text_bytes"] = None
+    r_miss_ref = compare_scorecard.classify(base_no_text, cand_ok, heldout=_good_heldout())
+    self.assertEqual(r_miss_ref["verdict"], compare_scorecard.REJECT)
+    self.assertIn("binary_size_missing_nightly_ref", r_miss_ref["reasons"])
+    self.assertFalse(r_miss_ref["binary_size_guardrail"]["ok"])
+
+    r_prov = compare_scorecard.classify(
+        base_no_text, cand_no_text, heldout=_good_heldout(), allow_partial=True
+    )
+    self.assertTrue(r_prov["provisional"])
+    self.assertFalse(r_prov["binary_size_guardrail"]["ok"])
+    self.assertIn("provisional:binary_size_missing_candidate", r_prov["reasons"])
+    self.assertIn("provisional:binary_size_missing_nightly_ref", r_prov["reasons"])
+
+    # Hard cap violation must still REJECT even when allow_partial=True and nightly_ref is missing.
+    r_prov_hard = compare_scorecard.classify(
+        base_no_text, cand_ok, heldout=_good_heldout(), max_text_bytes=500, allow_partial=True
+    )
+    self.assertEqual(r_prov_hard["verdict"], compare_scorecard.REJECT)
+    self.assertTrue(any("binary_size_hard_cap:10900>500" in r for r in r_prov_hard["reasons"]))
+
+    # CLI flags enforce caps cleanly.
+    with tempfile.TemporaryDirectory() as tmp:
+      bp = pathlib.Path(tmp) / "base.json"
+      cp = pathlib.Path(tmp) / "cand.json"
+      hp = pathlib.Path(tmp) / "ho.json"
+      bp.write_text(json.dumps(base_near_cap), encoding="utf-8")
+      cp.write_text(json.dumps(cand_over_2x), encoding="utf-8")
+      hp.write_text(json.dumps(_good_heldout()), encoding="utf-8")
+      rc = compare_scorecard.main([
+          str(bp),
+          str(cp),
+          "--heldout-json",
+          str(hp),
+          "--night-start-text-bytes",
+          "19500",
+          "--anchor-text-bytes",
+          "10000",
+          "--max-text-multiplier",
+          "2.0",
+      ])
+      self.assertEqual(rc, 1)
+
   def test_per_track_pareto_separates_compress_and_layer_lower(self) -> None:
     base = _make_card(text_bytes=10000, loc_total=10000)
-    cand = _make_card(text_bytes=9100, loc_total=10450, arm64_geomean=-0.3)
+    cand = _make_card(text_bytes=10020, loc_total=10350, arm64_geomean=-0.3)
     tracks = [
         {
             "id": "t-compress",
             "kind": "COMPRESS",
             "is_template_collapse": True,
-            "text_bytes_delta": -900,
-            "loc_delta": 50,
+            "text_bytes_delta": 20,
+            "loc_delta": -50,
             "targeted_abba": {
                 "family": "glm_rows",
                 "n_ok": 8,
@@ -445,11 +812,11 @@ class CompareScorecardTests(unittest.TestCase):
     self.assertTrue(ta["all_passed"])
     self.assertEqual(ta["summary"]["n_compress"], 1)
     self.assertEqual(ta["summary"]["n_layer_lower"], 1)
-    self.assertEqual(ta["summary"]["compress_text_bytes_delta"], -900)
-    self.assertEqual(ta["summary"]["compress_loc_delta"], 50)
+    self.assertEqual(ta["summary"]["compress_text_bytes_delta"], 20)
+    self.assertEqual(ta["summary"]["compress_loc_delta"], -50)
     self.assertEqual(ta["summary"]["layer_lower_loc_delta"], 400)
     self.assertEqual(ta["summary"]["targeted_abba_passed"], 1)
-    self.assertIn("loc_vs_text", ta["tracks"][0]["tradeoffs"][0])
+    self.assertEqual(ta["tracks"][0]["tradeoffs"], [])
     md = compare_scorecard.format_markdown(res, "combined cycle")
     self.assertIn("Per-track Pareto accounting", md)
     self.assertIn("t-compress", md)
@@ -787,6 +1154,105 @@ class ProbeStructureTests(unittest.TestCase):
     self.assertEqual(sws[0]["ops"], ["OP_A", "OP_B"])
     self.assertEqual(sws[1]["line"], 8)
     self.assertEqual(sws[1]["ops"], ["OP_X", "OP_Y"])
+
+  def test_source_loc_bloat_scanner(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      rt = root / "runtime/src"
+      vl = root / "libs/veclift/src"
+      rt.mkdir(parents=True)
+      vl.mkdir(parents=True)
+      tiled_loop = (
+          "  for (int i = 0; i < n; i += 4) {\n"
+          "    double acc = 0.0;\n"
+          "    for (int k = 0; k < m; ++k) {\n"
+          "      acc += x[i * m + k] * b[k];\n"
+          "    }\n"
+          "    out[i] = acc;\n"
+          "  }\n"
+      )
+      (rt / "big.cpp").write_text(
+          "void inline_short_concat_demo(int n, int op) {\n"
+          "  if (n <= 4 && op == OP_A) return;\n"
+          "  if (n == 2 && op == OP_B) return;\n"
+          "}\n"
+          "void tile_a(int n, int m, double* x, double* b, double* out) {\n"
+          + tiled_loop
+          + "}\n",
+          encoding="utf-8",
+      )
+      (vl / "dup.cpp").write_text(
+          "void tile_b(int n, int m, double* x, double* b, double* out) {\n"
+          + tiled_loop
+          + "}\n",
+          encoding="utf-8",
+      )
+      fake_proc = mock.Mock(
+          returncode=0,
+          stdout="120\t20\truntime/src/big.cpp\n5\t15\tlibs/veclift/src/dup.cpp\n",
+      )
+      with mock.patch("hillclimb.probe_structure.subprocess.run", return_value=fake_proc):
+        rep = probe_structure.probe_repo(root, base_ref="HEAD~1", min_dup_window=5, top_n=10)
+      bloat = rep["source_loc_bloat"]
+      self.assertEqual(bloat["top_files_by_loc"][0]["file"], "runtime/src/big.cpp")
+      self.assertEqual(bloat["recent_loc_growth"]["net"], 90)
+      self.assertEqual(bloat["recent_loc_growth"]["top_growing_files"][0]["net"], 100)
+      self.assertTrue(
+          any(m["name"] == "inline_short_concat_demo" for m in bloat["narrow_matchers"])
+      )
+      self.assertGreaterEqual(bloat["duplicated_block_count"], 1)
+      self.assertTrue(any(d["has_loop"] for d in bloat["duplicated_blocks"]))
+      md = probe_structure.format_markdown(rep)
+      self.assertIn("Net LOC growth vs `HEAD~1`", md)
+      self.assertIn("inline_short_concat_demo", md)
+
+  def test_reflection_packet_and_markdown(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      rt = root / "runtime/src"
+      rt.mkdir(parents=True)
+      (rt / "foo.cpp").write_text(
+          "void inline_short_demo(int n) { if (n <= 4) return; }\n",
+          encoding="utf-8",
+      )
+      ledger = root / "ledger.jsonl"
+      ledger.write_text(
+          json.dumps({
+              "id": "kept-1",
+              "outcome": "keep",
+              "verdict": "COMPRESS",
+              "deltas": {"text_bytes": -100, "runtime_plus_veclift_loc": -50, "performance": {"x86_64": {"geomean_pct": -1.2}}},
+          }) + "\n"
+          + json.dumps({
+              "id": "rej-1",
+              "outcome": "reject",
+              "verdict": "REJECT",
+              "reason": "missing_lower_primitive",
+              "deltas": {"text_bytes": 200, "runtime_plus_veclift_loc": 300},
+          }) + "\n",
+          encoding="utf-8",
+      )
+      fake_proc = mock.Mock(
+          returncode=0,
+          stdout="1200\t100\truntime/src/foo.cpp\n50\t20\truntime/kernels/bar.cpp\n",
+      )
+      with mock.patch("hillclimb.probe_structure.subprocess.run", return_value=fake_proc):
+        pkt = probe_structure.build_reflection_packet(
+            root, base_ref="HEAD~5", ledger_path=ledger, ledger_tail=10
+        )
+      self.assertEqual(pkt["kind"], "reflection_packet")
+      self.assertEqual(pkt["net_loc_delta"], 1130)
+      self.assertEqual(pkt["recommended_next_stroke"], "stroke2")
+      self.assertEqual(pkt["net_loc_by_dir"][0]["dir"], "runtime/src")
+      self.assertEqual(len(pkt["forcing_questions"]), 5)
+      self.assertEqual(len(pkt["ledger_summary"]["recent_kept"]), 1)
+      self.assertEqual(len(pkt["ledger_summary"]["recent_rejected"]), 1)
+      self.assertEqual(len(pkt["ledger_summary"]["scorecard_trajectory"]), 2)
+      md = probe_structure.format_reflection_markdown(pkt)
+      self.assertIn("Architectural Reflection Packet", md)
+      self.assertIn("Five Architectural Forcing Questions", md)
+      self.assertIn("rej-1", md)
+      self.assertIn("`stroke2`", md)
 
 
 class ResidualAblationTests(unittest.TestCase):

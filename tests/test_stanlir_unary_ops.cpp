@@ -283,11 +283,13 @@ bool own_formula(const std::string& name) {
 
 Observation graph(uint16_t opcode, double x, std::optional<double> seed);
 
-// StanLIR evaluates these scalar unary ops via block_math::*_scalar, which
-// agrees with libm/Stan Math to within 1 ULP.
+// StanLIR evaluates these scalar unary ops via block_math::*_scalar (OP_PHI
+// lowers through erfc_scalar), which agrees with libm/Stan Math to within
+// 1 ULP — except erfc against Windows ARM64 UCRT std::erfc(0.37), which is
+// itself 1.5 ULP from the true IEEE-754 value while erfc_scalar is <= 0.5 ULP.
 bool is_block_math_unary(const std::string& name) {
   return name == "exp" || name == "log" || name == "log1p" || name == "expm1" ||
-         name == "lgamma" || name == "erfc";
+         name == "lgamma" || name == "erfc" || name == "Phi";
 }
 
 void expect_stanlir_double(const std::string& label, const std::string& name,
@@ -297,7 +299,8 @@ void expect_stanlir_double(const std::string& label, const std::string& name,
       !std::isnan(got.value)) {
     const uint64_t g = bits(got.value), w = bits(want.value);
     const uint64_t diff = g > w ? g - w : w - g;
-    if (std::signbit(got.value) != std::signbit(want.value) || diff > 1) {
+    const uint64_t max_ulp = name == "erfc" ? 2 : 1;
+    if (std::signbit(got.value) != std::signbit(want.value) || diff > max_ulp) {
       ++failures;
       std::printf("FAIL %-35s got %.17g want %.17g (%llu ULP)\n", label.c_str(),
                   got.value, want.value, (unsigned long long)diff);
@@ -787,6 +790,43 @@ void test_block_lgamma_partition() {
   }
 }
 
+// Regression check against high-precision IEEE-754 reference values for
+// Phi(0.37) and erfc(0.37) (guards accuracy independently of platform libm
+// UCRT erfc error on Windows ARM64).
+void test_erfc_phi_reference_values() {
+  struct Ref {
+    const char* name;
+    double x;
+    std::optional<double> seed;
+    double want;
+  };
+  const Ref refs[] = {
+      {"Phi", 0.37, std::nullopt, 0.64430875480054672},
+      {"Phi", 0.37, 0.7, 0.45101612836038268},
+      {"erfc", 0.37, 0.7, 0.42055581116990054},
+  };
+  for (const Ref& r : refs) {
+    const Observation got = stanlir_double(r.name, r.x, r.seed);
+    const uint64_t diff =
+        got.category == Category::Value ? ulps_apart(got.value, r.want) : ~0ull;
+    // When erfc_scalar delegates to Windows UCRT std::erfc (x64 without FMA),
+    // UCRT std::erfc(0.37) is ~1.5 ULP from exact, so 0.7 * erfc(0.37) can be
+    // up to 2 ULP from the 53-bit reference.
+    uint64_t max_ulp = 1;
+#if defined(_WIN32)
+    if (!stanli::block_math::kBlockErfcLanes &&
+        std::strcmp(r.name, "erfc") == 0)
+      max_ulp = 2;
+#endif
+    if (got.category != Category::Value || std::signbit(got.value) ||
+        diff > max_ulp) {
+      ++failures;
+      std::printf("FAIL %s(%.2g) ref got %.17g want %.17g (%llu ULP)\n", r.name,
+                  r.x, got.value, r.want, (unsigned long long)diff);
+    }
+  }
+}
+
 int main() {
   test_manifest_and_rows();
   test_manual_unaries();
@@ -795,6 +835,7 @@ int main() {
   test_vector_sin_values();
   test_ode_program();
   test_own_formula_true_values();
+  test_erfc_phi_reference_values();
   test_block_lgamma_partition();
   if (failures == 0) std::printf("test_stanlir_unary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;

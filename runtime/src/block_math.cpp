@@ -19,10 +19,12 @@
 #include <stan/math/prim/fun/multiply_log.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <utility>
 
 namespace stanli {
 
@@ -75,115 +77,68 @@ inline bool buffers_overlap(const double* a, const double* b, int nb) noexcept {
   return lt(a, b + nb) && lt(b, a + nb);
 }
 
-// Run a unary block helper safely over overlapping (in-place or shifted)
-// buffers of arbitrary length nb by staging kB-lane chunks in memmove order.
-template <typename Fn>
-inline void run_unary_overlap(const double* in, double* out, int nb, Fn fn) {
-  alignas(64) double saved[kB];
+// Run a unary/binary/ternary block helper safely over overlapping buffers by
+// staging kB-lane chunks in memmove order, or a full temp buffer on opposing
+// overlaps (possible only when multiple inputs exist).
+template <typename Fn, size_t... Is>
+inline void run_nary_overlap(const double* const (&ins)[sizeof...(Is)],
+                             double* out, int nb, Fn fn,
+                             std::index_sequence<Is...>) noexcept {
   const std::less<const double*> lt{};
-  if (lt(in, out)) {
+  bool rev = false, fwd = false;
+  for (const double* p : ins) {
+    if (buffers_overlap(p, out, nb)) {
+      rev |= lt(p, out);
+      fwd |= lt(out, p);
+    }
+  }
+  if constexpr (sizeof...(Is) > 1) {
+    if (rev && fwd) {
+      alignas(64) double stack_tmp[512];
+      double* heap_tmp =
+          nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
+      double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
+      fn(ins[Is]..., tmp, nb);
+      std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
+      delete[] heap_tmp;
+      return;
+    }
+  }
+  alignas(64) double s[sizeof...(Is)][kB];
+  auto stage = [&](int off, int m) {
+    (std::memcpy(s[Is], ins[Is] + off, static_cast<size_t>(m) * sizeof(double)),
+     ...);
+    fn(s[Is]..., out + off, m);
+  };
+  if (rev) {
     for (int end = nb; end > 0;) {
       const int off = end > kB ? end - kB : 0;
-      const int m = end - off;
-      std::memcpy(saved, in + off, static_cast<size_t>(m) * sizeof(double));
-      fn(saved, out + off, m);
+      stage(off, end - off);
       end = off;
     }
   } else {
-    for (int off = 0; off < nb; off += kB) {
-      const int m = (nb - off) < kB ? (nb - off) : kB;
-      std::memcpy(saved, in + off, static_cast<size_t>(m) * sizeof(double));
-      fn(saved, out + off, m);
-    }
+    for (int off = 0; off < nb; off += kB)
+      stage(off, (nb - off) < kB ? (nb - off) : kB);
   }
 }
 
-// Run a binary block helper safely over overlapping buffers of arbitrary
-// length nb by staging kB-lane chunks in memmove order. When out lies between
-// a and b (opposing overlaps), stage the entire output in a temp buffer first.
+template <typename Fn>
+inline void run_unary_overlap(const double* in, double* out, int nb,
+                              Fn fn) noexcept {
+  run_nary_overlap({in}, out, nb, fn, std::make_index_sequence<1>{});
+}
+
 template <typename Fn>
 inline void run_binary_overlap(const double* a, const double* b, double* out,
-                               int nb, Fn fn) {
-  const std::less<const double*> lt{};
-  const bool ov_a = buffers_overlap(a, out, nb);
-  const bool ov_b = buffers_overlap(b, out, nb);
-  const bool rev_a = ov_a && lt(a, out);
-  const bool rev_b = ov_b && lt(b, out);
-  const bool fwd_a = ov_a && lt(out, a);
-  const bool fwd_b = ov_b && lt(out, b);
-  if ((rev_a || rev_b) && (fwd_a || fwd_b)) {
-    alignas(64) double stack_tmp[512];
-    double* heap_tmp = nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
-    double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
-    fn(a, b, tmp, nb);
-    std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
-    delete[] heap_tmp;
-    return;
-  }
-  alignas(64) double sa[kB];
-  alignas(64) double sb[kB];
-  const bool rev = rev_a || rev_b;
-  if (rev) {
-    for (int end = nb; end > 0;) {
-      const int off = end > kB ? end - kB : 0;
-      const int m = end - off;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, out + off, m);
-      end = off;
-    }
-  } else {
-    for (int off = 0; off < nb; off += kB) {
-      const int m = (nb - off) < kB ? (nb - off) : kB;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, out + off, m);
-    }
-  }
+                               int nb, Fn fn) noexcept {
+  run_nary_overlap({a, b}, out, nb, fn, std::make_index_sequence<2>{});
 }
 
-// Run a ternary block helper safely over overlapping buffers by staging kB-lane
-// chunks in memmove order, or a full temp buffer on opposing overlaps.
 template <typename Fn>
 inline void run_ternary_overlap(const double* a, const double* b,
-                                const double* c, double* out, int nb, Fn fn) {
-  const std::less<const double*> lt{};
-  const bool ov_a = buffers_overlap(a, out, nb);
-  const bool ov_b = buffers_overlap(b, out, nb);
-  const bool ov_c = buffers_overlap(c, out, nb);
-  const bool rev =
-      (ov_a && lt(a, out)) || (ov_b && lt(b, out)) || (ov_c && lt(c, out));
-  const bool fwd =
-      (ov_a && lt(out, a)) || (ov_b && lt(out, b)) || (ov_c && lt(out, c));
-  if (rev && fwd) {
-    alignas(64) double stack_tmp[512];
-    double* heap_tmp = nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
-    double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
-    fn(a, b, c, tmp, nb);
-    std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
-    delete[] heap_tmp;
-    return;
-  }
-  alignas(64) double sa[kB], sb[kB], sc[kB];
-  if (rev) {
-    for (int end = nb; end > 0;) {
-      const int off = end > kB ? end - kB : 0;
-      const int m = end - off;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sc, c + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, sc, out + off, m);
-      end = off;
-    }
-  } else {
-    for (int off = 0; off < nb; off += kB) {
-      const int m = (nb - off) < kB ? (nb - off) : kB;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sc, c + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, sc, out + off, m);
-    }
-  }
+                                const double* c, double* out, int nb,
+                                Fn fn) noexcept {
+  run_nary_overlap({a, b, c}, out, nb, fn, std::make_index_sequence<3>{});
 }
 
 // Unified Tier-1 JIT unary dispatch: checks dispatch_op() first, then stages
@@ -347,28 +302,82 @@ inline void run_trig_block(const double* in, double* out, int nb,
   }
 }
 
-// Shared |x| <= 1.0 masked dispatcher for block_asin and block_acos.
-template <typename FastFn, typename FallbackFn>
-inline void run_unit_domain_unary(const double* in, double* out, int nb,
-                                  FastFn fast_fn,
-                                  FallbackFn fallback_fn) noexcept {
+// Shared masked fast-path + rare scalar fallback dispatcher for unary blocks.
+template <typename Policy>
+STANLI_BLOCK_ALWAYS_INLINE void run_unary_checked(
+    const double* in, double* out, int nb, double safe_val = 0.0) noexcept {
   int special = 0;
   STANLI_LANES
   for (int i = 0; i < nb; ++i) {
     const double v = in[i];
-    const bool ok = std::fabs(v) <= 1.0;
+    const bool ok = Policy::ok(v);
     special |= ok ? 0 : 1;
-    out[i] = fast_fn(ok ? v : 0.0);
+    out[i] = Policy::fast(ok ? v : safe_val);
   }
   if (special) [[unlikely]] {
     for (int i = 0; i < nb; ++i) {
-      if (!(std::fabs(in[i]) <= 1.0)) out[i] = fallback_fn(in[i]);
+      const double v = in[i];
+      if (!Policy::ok(v)) out[i] = Policy::fallback(v);
+    }
+  }
+}
+
+double neg_erfc_slope(double x) noexcept { return -erfc_slope(x); }
+
+template <double (*LaneFn)(double), double (*FallbackFn)(double)>
+STANLI_BLOCK_ALWAYS_INLINE void run_unary_simple(const double* in, double* out,
+                                                 int nb) noexcept {
+  if constexpr (!kBlockErfcLanes) {
+    for (int i = 0; i < nb; ++i) out[i] = FallbackFn(in[i]);
+    return;
+  }
+  STANLI_LANES
+  for (int i = 0; i < nb; ++i) out[i] = LaneFn(in[i]);
+}
+
+// Write a lane function directly when `first` is true, or merge lanes with
+// `x[i] >= Lo` otherwise (used by block_lgamma and block_digamma).
+template <double (*LaneFn)(double), int Lo>
+STANLI_BLOCK_ALWAYS_INLINE void merge_ge_chunk(const double* x, double* y,
+                                               int m, bool& first) noexcept {
+  if (first) {
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) y[i] = LaneFn(x[i]);
+    first = false;
+  } else {
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double v = LaneFn(x[i]);
+      y[i] = x[i] >= static_cast<double>(Lo) ? v : y[i];
     }
   }
 }
 
 // Span runner over in[0, n) in chunks of kB lanes.
-using BlockFn = void (*)(const double*, double*, int);
+using BlockFn = void (*)(const double*, double*, int) noexcept;
+using BinaryBlockFn = void (*)(const double*, const double*, double*,
+                               int) noexcept;
+
+STANLI_BLOCK_ALWAYS_INLINE bool unary_preamble(const double* in, double* out,
+                                               int nb, jit_tier1::Op op,
+                                               BlockFn self) noexcept {
+  if (try_dispatch_unary(in, out, nb, op)) return true;
+  if (buffers_overlap(in, out, nb)) [[unlikely]] {
+    run_unary_overlap(in, out, nb, self);
+    return true;
+  }
+  return false;
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool binary_overlap_preamble(
+    const double* a, const double* b, double* out, int nb,
+    BinaryBlockFn self) noexcept {
+  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
+    run_binary_overlap(a, b, out, nb, self);
+    return true;
+  }
+  return false;
+}
 
 inline void run_span(BlockFn fn, const double* in, double* out,
                      int64_t n) noexcept {
@@ -419,28 +428,16 @@ const double* stan_lgamma_int_table() noexcept {
 
 STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_log)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_log);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_log, block_log)) return;
 #if STANLI_BLOCK_POLY
-  constexpr double kMinNorm = 2.2250738585072014e-308;
-  constexpr double kMaxNorm = 1.7976931348623157e+308;
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    const bool ok = (x >= kMinNorm) & (x <= kMaxNorm);
-    special |= ok ? 0 : 1;
-    out[i] = log_normal(ok ? x : 1.0);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      const double x = in[i];
-      if (!(x >= kMinNorm && x <= kMaxNorm)) out[i] = std::log(x);
+  struct LogPolicy {
+    static bool ok(double x) noexcept {
+      return (x >= kMinNorm) & (x <= kMaxNorm);
     }
-  }
+    static double fast(double x) noexcept { return log_normal(x); }
+    static double fallback(double x) noexcept { return std::log(x); }
+  };
+  run_unary_checked<LogPolicy>(in, out, nb, 1.0);
 #else
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
@@ -454,26 +451,14 @@ STANLI_BLOCK_NOINLINE void block_log(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_exp)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_exp);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_exp, block_exp)) return;
 #if STANLI_BLOCK_POLY
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    const bool ok = std::fabs(x) <= 700.0;
-    special |= ok ? 0 : 1;
-    out[i] = exp_normal(ok ? x : 0.0);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      const double x = in[i];
-      if (!(std::fabs(x) <= 700.0)) out[i] = std::exp(x);
-    }
-  }
+  struct ExpPolicy {
+    static bool ok(double x) noexcept { return std::fabs(x) <= 700.0; }
+    static double fast(double x) noexcept { return exp_normal(x); }
+    static double fallback(double x) noexcept { return std::exp(x); }
+  };
+  run_unary_checked<ExpPolicy>(in, out, nb);
 #else
   if (nb == kB) {
     Eigen::Map<Eigen::Array<double, kB, 1> > y(out);
@@ -487,12 +472,9 @@ STANLI_BLOCK_NOINLINE void block_exp(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
                                                  int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_log1p_unchecked))
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1p_unchecked,
+                     block_log1p_unchecked))
     return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_log1p_unchecked);
-    return;
-  }
 #if STANLI_BLOCK_POLY
   int special = 0;
   for (int i = 0; i < nb; ++i) {
@@ -527,12 +509,9 @@ STANLI_BLOCK_NOINLINE void block_log1p_unchecked(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
                                                  int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_log1m_unchecked))
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_log1m_unchecked,
+                     block_log1m_unchecked))
     return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_log1m_unchecked);
-    return;
-  }
 #if defined(__wasm_simd128__)
   formulas::ScalarOpsBase ops;
   int special = 0;
@@ -547,23 +526,36 @@ STANLI_BLOCK_NOINLINE void block_log1m_unchecked(const double* in, double* out,
   if (special) [[unlikely]] {
     for (int i = 0; i < nb; ++i) {
       const double x = in[i];
-      if (!(x >= -1.0 && x < 1.0)) out[i] = std::log1p(-x);
+      if (!(x >= -1.0 && x < 1.0)) out[i] = std::isnan(x) ? -x : std::log1p(-x);
     }
   }
 #elif STANLI_BLOCK_POLY
-  for (int i = 0; i < nb; ++i) out[i] = std::log1p(-in[i]);
+  for (int i = 0; i < nb; ++i) {
+    const double x = in[i];
+    out[i] = std::isnan(x) ? -x : std::log1p(-x);
+  }
 #else
   alignas(64) double neg[kB];
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
+    int has_nan = 0;
     STANLI_LANES
-    for (int i = 0; i < m; ++i) neg[i] = -in[off + i];
+    for (int i = 0; i < m; ++i) {
+      const double nx = -in[off + i];
+      neg[i] = nx;
+      has_nan |= std::isnan(nx) ? 1 : 0;
+    }
     if (m == kB) {
       Eigen::Map<Eigen::Array<double, kB, 1> > y(out + off);
       y = Eigen::Map<const Eigen::Array<double, kB, 1> >(neg).log1p();
     } else {
       Eigen::Map<Eigen::ArrayXd> y(out + off, m);
       y = Eigen::Map<const Eigen::ArrayXd>(neg, m).log1p();
+    }
+    if (has_nan) [[unlikely]] {
+      for (int i = 0; i < m; ++i) {
+        if (std::isnan(neg[i])) out[off + i] = neg[i];
+      }
     }
   }
 #endif
@@ -620,10 +612,7 @@ STANLI_BLOCK_ALWAYS_INLINE void block_pow_lanes(const double* a,
 STANLI_BLOCK_NOINLINE void block_pow(const double* a, const double* b,
                                      double* out, int nb) noexcept {
   if (try_dispatch_binary(a, b, out, nb, jit_tier1::Op::block_pow)) return;
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_pow);
-    return;
-  }
+  if (binary_overlap_preamble(a, b, out, nb, block_pow)) return;
   block_pow_lanes<false>(a, b, 0.0, out, nb);
 }
 
@@ -653,11 +642,8 @@ STANLI_BLOCK_NOINLINE void block_pow_scalar_exp(const double* a, double b,
 
 STANLI_BLOCK_NOINLINE void block_expm1(const double* in, double* out,
                                        int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_expm1)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_expm1);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_expm1, block_expm1))
     return;
-  }
   struct Expm1Policy {
     static double tiny(double v) noexcept { return expm1_tiny_lane(v); }
     static double tab(double v) noexcept { return expm1_tab_lane(v); }
@@ -686,28 +672,18 @@ STANLI_BLOCK_NOINLINE void block_cosh(const double* in, double* out,
     run_unary_overlap(in, out, nb, block_cosh);
     return;
   }
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double v = in[i];
-    const bool ok = std::fabs(v) <= kExpTabMaxAbs;
-    special |= ok ? 0 : 1;
-    out[i] = cosh_tab_lane(ok ? v : 0.0);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      if (!(std::fabs(in[i]) <= kExpTabMaxAbs)) out[i] = std::cosh(in[i]);
-    }
-  }
+  struct CoshPolicy {
+    static bool ok(double v) noexcept { return std::fabs(v) <= kExpTabMaxAbs; }
+    static double fast(double v) noexcept { return cosh_tab_lane(v); }
+    static double fallback(double v) noexcept { return std::cosh(v); }
+  };
+  run_unary_checked<CoshPolicy>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_tanh(const double* in, double* out,
                                       int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_tanh)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_tanh);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_tanh, block_tanh))
     return;
-  }
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
     const double* x = in + off;
@@ -740,27 +716,18 @@ STANLI_BLOCK_NOINLINE void block_tanh(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_tanh_slope(const double* in, double* out,
                                             int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_tanh_slope)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_tanh_slope);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_tanh_slope,
+                     block_tanh_slope))
     return;
-  }
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double v = in[i];
-    const bool ok = std::fabs(v) <= 350.0;
-    special |= ok ? 0 : 1;
-    out[i] = tanh_slope_lane(ok ? v : 0.0);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      if (!(std::fabs(in[i]) <= 350.0)) {
-        const double ch = std::cosh(in[i]);
-        out[i] = 1.0 / (ch * ch);
-      }
+  struct TanhSlopePolicy {
+    static bool ok(double v) noexcept { return std::fabs(v) <= 350.0; }
+    static double fast(double v) noexcept { return tanh_slope_lane(v); }
+    static double fallback(double v) noexcept {
+      const double ch = std::cosh(v);
+      return 1.0 / (ch * ch);
     }
-  }
+  };
+  run_unary_checked<TanhSlopePolicy>(in, out, nb);
 }
 
 #if defined(__aarch64__) || defined(_M_ARM64) || \
@@ -876,31 +843,8 @@ STANLI_BLOCK_NOINLINE void block_lgamma(const double* in, double* out,
 #endif
       first = false;
     }
-    if (mid) {
-      if (first) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) y[i] = lgamma_lane_mid(x[i]);
-      } else {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = lgamma_lane_mid(x[i]);
-          y[i] = x[i] >= 2.0 ? v : y[i];
-        }
-      }
-      first = false;
-    }
-    if (big) {
-      if (first) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) y[i] = lgamma_lane_big(x[i]);
-      } else {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = lgamma_lane_big(x[i]);
-          y[i] = x[i] >= 8.0 ? v : y[i];
-        }
-      }
-    }
+    if (mid) merge_ge_chunk<lgamma_lane_mid, 2>(x, y, m, first);
+    if (big) merge_ge_chunk<lgamma_lane_big, 8>(x, y, m, first);
     if (other) {
       for (int i = 0; i < m; ++i) {
         const double v = x[i];
@@ -979,11 +923,8 @@ STANLI_BLOCK_NOINLINE double lbeta_unchecked_scalar_fn(double a,
 
 STANLI_BLOCK_NOINLINE void block_digamma(const double* in, double* out,
                                          int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_digamma)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_digamma);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_digamma, block_digamma))
     return;
-  }
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
     const double* x = in + off;
@@ -1002,18 +943,7 @@ STANLI_BLOCK_NOINLINE void block_digamma(const double* in, double* out,
       for (int i = 0; i < m; ++i) y[i] = digamma_lane_small(x[i]);
       first = false;
     }
-    if (big) {
-      if (first) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) y[i] = digamma_lane_big(x[i]);
-      } else {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = digamma_lane_big(x[i]);
-          y[i] = x[i] >= 2.0 ? v : y[i];
-        }
-      }
-    }
+    if (big) merge_ge_chunk<digamma_lane_big, 2>(x, y, m, first);
     if (other) {
       for (int i = 0; i < m; ++i) {
         const double v = x[i];
@@ -1077,27 +1007,20 @@ STANLI_BLOCK_NOINLINE void block_inv_logit(const double* in, double* out,
     run_unary_overlap(in, out, nb, block_inv_logit);
     return;
   }
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    special |= std::fabs(x) <= 700.0 ? 0 : 1;
-    out[i] = inv_logit_lane(x);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      if (!(std::fabs(in[i]) <= 700.0)) out[i] = stan::math::inv_logit(in[i]);
+  struct InvLogitPolicy {
+    static bool ok(double x) noexcept { return std::fabs(x) <= 700.0; }
+    static double fast(double x) noexcept { return inv_logit_lane(x); }
+    static double fallback(double x) noexcept {
+      return stan::math::inv_logit(x);
     }
-  }
+  };
+  run_unary_checked<InvLogitPolicy>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_erfc(const double* in, double* out,
                                       int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_erfc)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_erfc);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erfc, block_erfc))
     return;
-  }
   if constexpr (!kBlockErfcLanes) {
     for (int i = 0; i < nb; ++i) out[i] = std::erfc(in[i]);
     return;
@@ -1141,26 +1064,15 @@ STANLI_BLOCK_NOINLINE void block_erfc(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_erfc_slope(const double* in, double* out,
                                             int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_erfc_slope)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_erfc_slope);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erfc_slope,
+                     block_erfc_slope))
     return;
-  }
-  if constexpr (!kBlockErfcLanes) {
-    for (int i = 0; i < nb; ++i) out[i] = erfc_slope(in[i]);
-    return;
-  }
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) out[i] = erfc_slope_lane(in[i]);
+  run_unary_simple<erfc_slope_lane, erfc_slope>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_sin(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_sin)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_sin);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_sin, block_sin)) return;
   run_trig_block(
       in, out, nb,
       [](double r, double r2, double r4) {
@@ -1174,11 +1086,7 @@ STANLI_BLOCK_NOINLINE void block_sin(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_cos(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_cos)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_cos);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_cos, block_cos)) return;
   run_trig_block(
       in, out, nb,
       [](double r, double r2, double r4) {
@@ -1191,11 +1099,9 @@ STANLI_BLOCK_NOINLINE void block_cos(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_cos_slope(const double* in, double* out,
                                            int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_cos_slope)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_cos_slope);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_cos_slope,
+                     block_cos_slope))
     return;
-  }
   run_trig_block(
       in, out, nb,
       [](double r, double r2, double r4) {
@@ -1209,11 +1115,7 @@ STANLI_BLOCK_NOINLINE void block_cos_slope(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_tan(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_tan)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_tan);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_tan, block_tan)) return;
   run_trig_block(
       in, out, nb,
       [](double r, double r2, double r4) {
@@ -1234,17 +1136,9 @@ STANLI_BLOCK_NOINLINE void block_tan(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_atan(const double* in, double* out,
                                       int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_atan)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_atan);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_atan, block_atan))
     return;
-  }
-  if constexpr (!kBlockErfcLanes) {
-    for (int i = 0; i < nb; ++i) out[i] = std::atan(in[i]);
-    return;
-  }
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) out[i] = atan_lane(in[i]);
+  run_unary_simple<atan_lane, std::atan>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_asin(const double* in, double* out,
@@ -1253,9 +1147,12 @@ STANLI_BLOCK_NOINLINE void block_asin(const double* in, double* out,
     run_unary_overlap(in, out, nb, block_asin);
     return;
   }
-  run_unit_domain_unary(
-      in, out, nb, [](double v) { return asin_fast_lane(v); },
-      [](double v) { return std::asin(v); });
+  struct AsinPolicy {
+    static bool ok(double v) noexcept { return std::fabs(v) <= 1.0; }
+    static double fast(double v) noexcept { return asin_fast_lane(v); }
+    static double fallback(double v) noexcept { return std::asin(v); }
+  };
+  run_unary_checked<AsinPolicy>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_acos(const double* in, double* out,
@@ -1264,18 +1161,18 @@ STANLI_BLOCK_NOINLINE void block_acos(const double* in, double* out,
     run_unary_overlap(in, out, nb, block_acos);
     return;
   }
-  run_unit_domain_unary(
-      in, out, nb, [](double v) { return acos_fast_lane(v); },
-      [](double v) { return std::acos(v); });
+  struct AcosPolicy {
+    static bool ok(double v) noexcept { return std::fabs(v) <= 1.0; }
+    static double fast(double v) noexcept { return acos_fast_lane(v); }
+    static double fallback(double v) noexcept { return std::acos(v); }
+  };
+  run_unary_checked<AcosPolicy>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_atan2(const double* a, const double* b,
                                        double* out, int nb) noexcept {
   if (try_dispatch_binary(a, b, out, nb, jit_tier1::Op::block_atan2)) return;
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_atan2);
-    return;
-  }
+  if (binary_overlap_preamble(a, b, out, nb, block_atan2)) return;
   constexpr double kInf = std::numeric_limits<double>::infinity();
   int special = 0;
   for (int i = 0; i < nb; ++i) {
@@ -1304,11 +1201,7 @@ STANLI_BLOCK_NOINLINE void block_atan2(const double* a, const double* b,
 
 STANLI_BLOCK_NOINLINE void block_erf(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_erf)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_erf);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erf, block_erf)) return;
   if constexpr (!kBlockErfcLanes) {
     for (int i = 0; i < nb; ++i) out[i] = std::erf(in[i]);
     return;
@@ -1371,25 +1264,15 @@ STANLI_BLOCK_NOINLINE void block_erf(const double* in, double* out,
 
 STANLI_BLOCK_NOINLINE void block_erf_slope(const double* in, double* out,
                                            int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_erf_slope)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_erf_slope);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_erf_slope,
+                     block_erf_slope))
     return;
-  }
-  if constexpr (!kBlockErfcLanes) {
-    for (int i = 0; i < nb; ++i) out[i] = -erfc_slope(in[i]);
-    return;
-  }
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) out[i] = erf_slope_lane(in[i]);
+  run_unary_simple<erf_slope_lane, neg_erfc_slope>(in, out, nb);
 }
 
 STANLI_BLOCK_NOINLINE void block_log_sum_exp(const double* a, const double* b,
                                              double* out, int nb) noexcept {
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_log_sum_exp);
-    return;
-  }
+  if (binary_overlap_preamble(a, b, out, nb, block_log_sum_exp)) return;
   constexpr double kInf = std::numeric_limits<double>::infinity();
   alignas(64) double u[kB], hi[kB];
   for (int off = 0; off < nb; off += kB) {
@@ -1425,10 +1308,7 @@ STANLI_BLOCK_NOINLINE void block_log_sum_exp(const double* a, const double* b,
 
 STANLI_BLOCK_NOINLINE void block_log_diff_exp(const double* a, const double* b,
                                               double* out, int nb) noexcept {
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_log_diff_exp);
-    return;
-  }
+  if (binary_overlap_preamble(a, b, out, nb, block_log_diff_exp)) return;
   constexpr double kInf = std::numeric_limits<double>::infinity();
   alignas(64) double e[kB], l1m[kB];
   for (int off = 0; off < nb; off += kB) {
@@ -1468,10 +1348,7 @@ STANLI_BLOCK_NOINLINE void block_log_diff_exp(const double* a, const double* b,
 
 STANLI_BLOCK_NOINLINE void block_multiply_log(const double* a, const double* b,
                                               double* out, int nb) noexcept {
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_multiply_log);
-    return;
-  }
+  if (binary_overlap_preamble(a, b, out, nb, block_multiply_log)) return;
   constexpr double kInf = std::numeric_limits<double>::infinity();
   alignas(64) double lb[kB];
   for (int off = 0; off < nb; off += kB) {
@@ -1570,45 +1447,30 @@ STANLI_BLOCK_NOINLINE void block_log_mix(const double* th, const double* l1,
 
 STANLI_BLOCK_NOINLINE void block_logit(const double* in, double* out,
                                        int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_logit)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_logit);
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_logit, block_logit))
     return;
-  }
-  int special = 0;
-  STANLI_LANES
-  for (int i = 0; i < nb; ++i) {
-    const double x = in[i];
-    const double q = x / (1.0 - x);
-    const bool ok = (q >= kMinNorm) & (q <= kMaxNorm);
-    special |= ok ? 0 : 1;
-    out[i] = log_normal(ok ? q : 1.0);
-  }
-  if (special) [[unlikely]] {
-    for (int i = 0; i < nb; ++i) {
-      const double x = in[i];
+  struct LogitPolicy {
+    static bool ok(double x) noexcept {
       const double q = x / (1.0 - x);
-      if (!(q >= kMinNorm && q <= kMaxNorm)) out[i] = std::log(q);
+      return (q >= kMinNorm) & (q <= kMaxNorm);
     }
-  }
+    static double fast(double x) noexcept { return log_normal(x / (1.0 - x)); }
+    static double fallback(double x) noexcept {
+      return std::log(x / (1.0 - x));
+    }
+  };
+  run_unary_checked<LogitPolicy>(in, out, nb, 0.5);
 }
 
 STANLI_BLOCK_NOINLINE void block_hypot(const double* a, const double* b,
                                        double* out, int nb) noexcept {
-  if (buffers_overlap(a, out, nb) || buffers_overlap(b, out, nb)) [[unlikely]] {
-    run_binary_overlap(a, b, out, nb, block_hypot);
-    return;
-  }
+  if (binary_overlap_preamble(a, b, out, nb, block_hypot)) return;
   for (int i = 0; i < nb; ++i) out[i] = std::hypot(a[i], b[i]);
 }
 
 STANLI_BLOCK_NOINLINE void block_phi(const double* in, double* out,
                                      int nb) noexcept {
-  if (try_dispatch_unary(in, out, nb, jit_tier1::Op::block_phi)) return;
-  if (buffers_overlap(in, out, nb)) [[unlikely]] {
-    run_unary_overlap(in, out, nb, block_phi);
-    return;
-  }
+  if (unary_preamble(in, out, nb, jit_tier1::Op::block_phi, block_phi)) return;
   for (int off = 0; off < nb; off += kB) {
     const int m = (nb - off) < kB ? (nb - off) : kB;
     const double* x = in + off;

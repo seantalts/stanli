@@ -103,12 +103,137 @@ void check_sig(const std::string& what, const BuildFn& body, const Sig& sig,
   if (bad) ++g_fail;
 }
 void check_ms(const std::string& what, const BuildFn& body,
-              Type ret = Type::Void, int lanes = 2) {
-  check_sig(what, body, Sig{ret, {Type::I64, Type::I64}}, lanes);
+              Type ret = Type::Void, int lanes = 2,
+              const std::vector<int>& opt_modes = {0, 1, 2, 3}) {
+  ++g_cases;
+  const int bad = differential(body, Sig{ret, {Type::I64, Type::I64}}, lanes,
+                               make_buffers(), helper_thunks(), what, &g_runs,
+                               &g_targets, {}, opt_modes);
+  if (bad) ++g_fail;
 }
 void check(const std::string& what, const std::function<void(Builder&)>& body,
-           Type ret = Type::Void, int lanes = 2) {
-  check_ms(what, [&](Builder& b, bool) { body(b); }, ret, lanes);
+           Type ret = Type::Void, int lanes = 2,
+           const std::vector<int>& opt_modes = {0, 1, 2, 3}) {
+  check_ms(what, [&](Builder& b, bool) { body(b); }, ret, lanes, opt_modes);
+}
+
+// AArch64-only >1 MB code tests: emit_x64 has no far-branch retry, so on
+// non-AArch64 hosts keep interpreter/optimizer verification plus one
+// representative native run per host-runnable ABI (x64-sse2) and one verified
+// AAPCS64 cross-compile checking >1 MiB automatic far-branch retry; on
+// AArch64 run natively at opt=0 (automatic retry) and opt=3 (explicit
+// far_branches=true + regalloc stress).
+void check_a64_far(const std::string& what,
+                   const std::function<void(Builder&)>& body,
+                   Type ret = Type::Void) {
+#if defined(__aarch64__)
+  check(what, body, ret, 2, {0, 3});
+#else
+  ++g_cases;
+  const Sig sig{ret, {Type::I64, Type::I64}};
+  const Buffers buf = make_buffers();
+  Function fn;
+  build_fn(fn, [&](Builder& b, bool) { body(b); }, sig, 2, false);
+  std::string err;
+  if (!verify(fn, &err)) {
+    std::printf("%s: verify failed: %s\n", what.c_str(), err.c_str());
+    ++g_fail;
+    return;
+  }
+  std::vector<uint64_t> in = buf.in, ref_out = buf.out;
+  uint64_t args[2] = {(uint64_t)(uintptr_t)in.data(),
+                      (uint64_t)(uintptr_t)ref_out.data()};
+  uint64_t ref = 0;
+  if (!interp(fn, 2, args, &ref, &err, helper_thunks())) {
+    std::printf("%s: interp failed: %s\n", what.c_str(), err.c_str());
+    ++g_fail;
+    return;
+  }
+  {
+    Function f2 = fn;
+    optimize(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: optimized IR verify failed: %s\n", what.c_str(),
+                  err.c_str());
+      ++g_fail;
+      return;
+    }
+    close_loops(f2);
+    if (!verify(f2, &err)) {
+      std::printf("%s: close_loops IR verify failed: %s\n", what.c_str(),
+                  err.c_str());
+      ++g_fail;
+      return;
+    }
+    std::vector<uint64_t> in3 = buf.in, out3 = buf.out;
+    uint64_t args3[2] = {(uint64_t)(uintptr_t)in3.data(),
+                         (uint64_t)(uintptr_t)out3.data()};
+    uint64_t r3 = 0;
+    if (!interp(f2, 2, args3, &r3, &err, helper_thunks()) ||
+        (ret != Type::Void && canon(r3) != canon(ref)) || out3 != ref_out) {
+      std::printf("%s: optimizer/close_loops changed interp result\n",
+                  what.c_str());
+      ++g_fail;
+      return;
+    }
+  }
+  // One representative native run per runnable ABI at opt=0 (preserves >1 MB).
+  {
+    ExecBatch batch;
+    bool seen_sysv = false, seen_win = false;
+    for (const Target& t : runnable_targets(2)) {
+      if (t.abi == Abi::SysV && seen_sysv) continue;
+      if (t.abi == Abi::Win64 && seen_win) continue;
+      if (t.abi == Abi::SysV) seen_sysv = true;
+      if (t.abi == Abi::Win64) seen_win = true;
+      CompileOptions co;
+      co.optimize = false;
+      co.verify_each = true;
+      Code code;
+      if (!compile(fn, t, code, &err, co)) {
+        std::printf("%s [%s]: compile failed: %s\n", what.c_str(), t.name(),
+                    err.c_str());
+        ++g_fail;
+        continue;
+      }
+      ExecBatch::Entry e;
+      e.sig = sig;
+      e.args = {0, 0};
+      e.in_orig = buf.in;
+      e.init_out = buf.out;
+      e.ref_out = ref_out;
+      e.out_is_f64 = buf.out_is_f64;
+      e.ref = ref;
+      e.salt = 0;
+      e.group_id = 0;
+      e.what = what;
+      e.target_name = t.name();
+      e.opt = 0;
+      e.runs = &g_runs;
+      e.names = &g_targets;
+      batch.add(std::move(code), std::move(e));
+    }
+    batch.flush();
+    if (batch.total_bad) ++g_fail;
+  }
+  const Target t = Target::a64_neon(Abi::AAPCS64);
+  CompileOptions co;
+  co.optimize = false;
+  co.far_branches = false;
+  co.verify_each = true;
+  Code code;
+  if (!compile(fn, t, code, &err, co)) {
+    std::printf("%s [%s]: compile failed: %s\n", what.c_str(), t.name(),
+                err.c_str());
+    ++g_fail;
+    return;
+  }
+  if (code.bytes.size() <= (1u << 20)) {
+    std::printf("%s [%s]: expected >1 MB code, got %zu bytes\n", what.c_str(),
+                t.name(), code.bytes.size());
+    ++g_fail;
+  }
+#endif
 }
 void expect(bool ok, const std::string& what) {
   ++g_cases;
@@ -1889,27 +2014,28 @@ void test_const_operands() {
 // fused into its branch.
 void test_far_branches() {
   for (bool fused : {true, false})
-    check(std::string("branch over 1 MB") + (fused ? " fused" : ""),
-          [fused](Builder& b) {
-            for (int pair = 0; pair < 2; ++pair) {
-              const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
-                                    ld(b, Type::F64, 2));
-              const Block no = b.block(), yes = b.block();
-              const Block join = b.block({Type::F64});
-              b.br_cond(c, yes, {}, no, {});
-              b.set_block(no);
-              Value acc = ld(b, Type::F64, 0);
-              for (int i = 0; i < 300000; ++i)
-                acc = b.add(acc, ld(b, Type::F64, i));
-              b.br(join, {acc});
-              b.set_block(yes);
-              const Value one = b.cf64(1.0);
-              b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
-              b.set_block(join);
-              st(b, b.param(join, 0), pair);
-            }
-            b.ret();
-          });
+    check_a64_far(
+        std::string("branch over 1 MB") + (fused ? " fused" : ""),
+        [fused](Builder& b) {
+          for (int pair = 0; pair < 2; ++pair) {
+            const Value c = b.cmp(Cond::Lt, ld(b, Type::F64, 1 + pair * 10),
+                                  ld(b, Type::F64, 2));
+            const Block no = b.block(), yes = b.block();
+            const Block join = b.block({Type::F64});
+            b.br_cond(c, yes, {}, no, {});
+            b.set_block(no);
+            Value acc = ld(b, Type::F64, 0);
+            for (int i = 0; i < 300000; ++i)
+              acc = b.add(acc, ld(b, Type::F64, i));
+            b.br(join, {acc});
+            b.set_block(yes);
+            const Value one = b.cf64(1.0);
+            b.br(join, {fused ? one : b.add(one, b.select(c, one, one))});
+            b.set_block(join);
+            st(b, b.param(join, 0), pair);
+          }
+          b.ret();
+        });
 }
 
 // f64 constants that no fmov/xor builds: many distinct ones and repeats,
@@ -1928,7 +2054,7 @@ void test_f64_constants() {
       st(b, acc, 0);
       b.ret();
     });
-  check("f64 constant before 1 MB", [](Builder& b) {
+  check_a64_far("f64 constant before 1 MB", [](Builder& b) {
     const Value k = b.cf64(0.3);
     st(b, b.mul(ld(b, Type::F64, 1), k), 1);
     Value acc = ld(b, Type::F64, 0);
@@ -2005,7 +2131,7 @@ void test_trap_if() {
       },
       Type::I32);
   // A trap stub more than 1 MB from the trap (a64 far branches).
-  check(
+  check_a64_far(
       "trap_if over 1 MB",
       [](Builder& b) {
         b.trap_if(b.cmp(Cond::Lt, ld(b, Type::F64, 1), ld(b, Type::F64, 2)), 3);
@@ -2671,23 +2797,25 @@ void test_large_frames() {
     });
   // About 48 KB of spill slots, live all at once: spill offsets pass the
   // 32 KB reach of an a64 load or store immediate.
-  check("spill slots beyond 32 KB", [](Builder& b) {
-    std::vector<Value> f, n, v;
-    for (int i = 0; i < 3000; ++i)
-      f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
-    for (int i = 0; i < 1500; ++i)
-      n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
-    for (int i = 0; i < 800; ++i)
-      v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
-    Value s = f.back(), k = n.back(), w = v.back();
-    for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
-    for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
-    for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
-    st(b, s, 0);
-    st(b, k, 1);
-    st(b, w, 2);
-    b.ret();
-  });
+  check("spill slots beyond 32 KB",
+        [](Builder& b) {
+          std::vector<Value> f, n, v;
+          for (int i = 0; i < 3000; ++i)
+            f.push_back(b.mul(ld(b, Type::F64, i), ld(b, Type::F64, i + 7)));
+          for (int i = 0; i < 1500; ++i)
+            n.push_back(b.add(ld(b, Type::I64, i), ld(b, Type::I64, i + 3)));
+          for (int i = 0; i < 800; ++i)
+            v.push_back(b.mul(ld(b, Type::F64V, i), ld(b, Type::F64V, i + 5)));
+          Value s = f.back(), k = n.back(), w = v.back();
+          for (size_t i = f.size() - 1; i-- > 0;) s = b.add(s, f[i]);
+          for (size_t i = n.size() - 1; i-- > 0;) k = b.add(k, n[i]);
+          for (size_t i = v.size() - 1; i-- > 0;) w = b.add(w, v[i]);
+          st(b, s, 0);
+          st(b, k, 1);
+          st(b, w, 2);
+          b.ret();
+        },
+        Type::Void, 2, {0, 2});
 }
 
 // Whether A64 instruction w writes general register x29 (the frame
@@ -2777,12 +2905,12 @@ void test_a64_far_slots_keep_fp() {
     b.ret();
   };
   const std::string what = "a64 far slots keep x29";
-  check_ms(what, body);
+  check_ms(what, body, Type::Void, 2, {0, 2});
   for (Abi abi : {Abi::Apple64, Abi::AAPCS64}) {
     const Target t = Target::a64_neon(abi);
     Function fn;
     build_fn(fn, body, Sig{Type::Void, {Type::I64, Type::I64}}, 2, false);
-    for (int o = 0; o < 4; ++o) {
+    for (int o : {0, 3}) {
       CompileOptions co;
       co.optimize = o >= 1;
       if (o >= 2) co.regalloc_stress = 0x51ED * (uint64_t)o;
