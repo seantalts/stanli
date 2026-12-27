@@ -152,6 +152,12 @@ inline double finalize_comp(double sum, double err, bool use_comp) {
   return (use_comp && std::isfinite(sum)) ? (sum + err) : sum;
 }
 
+inline void finalize_cuts(double* dst, const double* sum, const double* err,
+                          int64_t n_cuts, bool use_comp) {
+  for (int64_t k = 0; k < n_cuts; ++k)
+    dst[k] = (use_comp && std::isfinite(sum[k])) ? (sum[k] + err[k]) : sum[k];
+}
+
 template <bool NeedGrad>
 inline void accum_comp_step(double& logp_sum, double& logp_err, double lp_blk,
                             bool use_comp, int64_t n_cuts, double* cut_sum,
@@ -408,8 +414,9 @@ template <bool NeedGrad, bool ScalarY>
     const int c = y[0];
     double dc1 = 0.0, dc2 = 0.0;
     for (int64_t j = 0; j < m; ++j) {
-      const int p2 =
-          (c == n_classes) ? static_cast<int>(j) : static_cast<int>(m + j);
+      const int p2 = (c == 1)           ? 0
+                     : (c == n_classes) ? static_cast<int>(j)
+                                        : static_cast<int>(m + j);
       accum_row(
           c, static_cast<int>(j), p2,
           [&](double d2) {
@@ -597,8 +604,7 @@ double ordered_logistic_core(const double* loc, const int* y, int64_t N,
             ediff_ratio, d_loc, cut_sum, cut_err, cut_chunk);
       });
   if (need_grad && d_cuts != nullptr)
-    for (int64_t k = 0; k < n_cuts; ++k)
-      d_cuts[k] = finalize_comp(cut_sum[k], cut_err[k], use_comp);
+    finalize_cuts(d_cuts, cut_sum, cut_err, n_cuts, use_comp);
   return logp;
 }
 void ordered_logistic_lpmf_fused(KernelCtx& ctx,
@@ -2007,11 +2013,9 @@ constexpr double kOlglmLocationScratch = 2.0;
   logp_out = finalize_comp(logp_sum, logp_err, use_comp);
   const int64_t conn_off = ctx.in[0].len + ctx.in[1].len + ctx.in[2].len;
   if (want_dbeta) std::copy_n(db_buf, cols, ctx.scratch + ctx.in[0].len);
-  if (want_dcuts) {
-    double* d_cuts = ctx.scratch + ctx.in[0].len + ctx.in[1].len;
-    for (int64_t k = 0; k < n_cuts; ++k)
-      d_cuts[k] = finalize_comp(cut_sum[k], cut_err[k], use_comp);
-  }
+  if (want_dcuts)
+    finalize_cuts(ctx.scratch + ctx.in[0].len + ctx.in[1].len, cut_sum, cut_err,
+                  n_cuts, use_comp);
   if (!values_only(ctx) && ctx.scratch != nullptr)
     ctx.scratch[conn_off] = tile_grad ? kOlglmLocationScratch : 0.0;
   return true;
