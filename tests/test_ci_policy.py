@@ -258,21 +258,21 @@ class CiPolicyTest(unittest.TestCase):
                 self.assertTrue(any(name.endswith(suffix) for name in functions))
 
     def test_only_signature_models_carry_a_signature_refs_label(self):
-        """The pull request win_amd64 run skips the tests labeled exactly
-        signature_refs and then runs the smoke subset, so it omits exactly
-        the 64 signature models outside that subset. That holds only if
-        nothing but the signature model loop names a signature_refs label."""
+        """The pull request win_amd64 run excludes only the tests labeled
+        exactly signature_refs_full_only, keeping the 10 smoke models in one
+        ctest run and omitting exactly the other 64 signature models. That
+        holds only if nothing outside the signature batch block names a
+        signature_refs label."""
         text = (ROOT / "CMakeLists.txt").read_text()
         start = text.index("set(STANLI_SIGNATURE_SMOKE_MODELS")
-        loop = text.index("foreach(STANLI_SIGNATURE_STEM IN LISTS _stanli_signature_stems)")
-        end = text.index("endforeach()", loop) + len("endforeach()")
-        block = text[loop:end]
-        self.assertIn('add_test(NAME ${STANLI_SIGNATURE_TEST}', block)
-        self.assertIn('set(STANLI_SIGNATURE_TEST "signature_refs_${STANLI_SIGNATURE_STEM}")', block)
-        self.assertIn("set(STANLI_SIGNATURE_LABELS signature_refs)", block)
-        self.assertIn("list(APPEND STANLI_SIGNATURE_LABELS signature_refs_smoke)", block)
-        self.assertIn('set_tests_properties(${STANLI_SIGNATURE_TEST} PROPERTIES\n'
-                      '      LABELS "${STANLI_SIGNATURE_LABELS}")', block)
+        end_marker = 'stanli_add_signature_batch("signature_refs_batch_${_shard}"'
+        end = text.index("endforeach()", text.index(end_marker)) + len("endforeach()")
+        block = text[start:end]
+        self.assertIn("function(stanli_add_signature_batch TEST_NAME LABELS COST)", block)
+        self.assertIn("--jobs 1 ${_model_args}", block)
+        self.assertIn("signature_refs;signature_refs_smoke", block)
+        self.assertIn("signature_refs;signature_refs_full_only", block)
+        self.assertIn("density_signatures_09 density_signatures_14 density_signatures_16", block)
 
         def code(source):
             """The CMake source without comments or message() calls. Quoted
@@ -295,8 +295,6 @@ class CiPolicyTest(unittest.TestCase):
                                       line)]
                 self.assertEqual(stray, [])
 
-        # The loop adds one test for each committed signature model, and the
-        # smoke subset is 10 of them, so the omitted set is the other 64.
         models = self.signature_manifests()
         smoke = set(self.signature_smoke_models())
         self.assertEqual(len(models), 74)
@@ -304,21 +302,43 @@ class CiPolicyTest(unittest.TestCase):
         self.assertLessEqual(smoke, set(models))
         self.assertEqual(len(set(models) - smoke), 64)
 
-    def run_windows_tests(self, event, fail="", labels=None):
+    def _fake_signature_inventory(self):
+        smoke = set(self.signature_smoke_models())
+        heavy = {"density_signatures_09", "density_signatures_14", "density_signatures_16"}
+        all_stems = sorted(self.signature_manifests())
+        inv = {}
+        smoke_rest, full_rest = [], []
+        for stem in all_stems:
+            if stem in heavy:
+                lbl = "signature_refs_smoke" if stem in smoke else "signature_refs_full_only"
+                inv[f"signature_refs_{stem}"] = (["signature_refs", lbl], [stem])
+            elif stem in smoke:
+                smoke_rest.append(stem)
+            else:
+                full_rest.append(stem)
+        for i in range(2):
+            inv[f"signature_refs_smoke_{i}"] = (["signature_refs", "signature_refs_smoke"],
+                                                smoke_rest[i::2])
+        for i in range(8):
+            inv[f"signature_refs_batch_{i}"] = (["signature_refs", "signature_refs_full_only"],
+                                                full_rest[i::8])
+        return inv
+
+    def run_windows_tests(self, event, fail="", labels=None, extra_models=None):
         """Run the win_amd64 Tests step with a fake ctest, which ends its
         lines with CRLF like the native one; return its status and the ctest
-        calls that ran tests. The fake test list holds the 74 signature
-        models and 300 other tests. labels maps a test name to extra labels
-        for it."""
+        calls that ran tests."""
         step = self.step("windows", "Tests")
-        smoke = set(self.signature_smoke_models())
-        inventory = {f"signature_refs_{stem}":
-                     ["signature_refs"] + (["signature_refs_smoke"] if stem in smoke else [])
-                     for stem in self.signature_manifests()}
-        inventory["test_cmdstan_replay"] = ["cmdstan"]
-        inventory.update({f"test_other_{i}": [] for i in range(299)})
+        inventory = self._fake_signature_inventory()
+        inventory["test_cmdstan_replay"] = (["cmdstan"], [])
+        for i in range(299):
+            inventory[f"test_other_{i}"] = ([], [])
         for name, extra in (labels or {}).items():
-            inventory[name] = inventory[name] + extra
+            lbls, mods = inventory[name]
+            inventory[name] = (lbls + extra, mods)
+        for name, mods in (extra_models or {}).items():
+            lbls, cur = inventory[name]
+            inventory[name] = (lbls, cur + mods)
         with tempfile.TemporaryDirectory() as tmp:
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
@@ -337,14 +357,17 @@ if "--show-only=json-v1" not in args:
 with open({str(tests)!r}) as f:
     inventory = json.load(f)
 selected = []
-for name, labels in inventory.items():
+for name, (labels, models) in inventory.items():
     if "-L" in args and not any(re.search(args[args.index("-L") + 1], label)
                                 for label in labels):
         continue
     if "-LE" in args and any(re.search(args[args.index("-LE") + 1], label)
                              for label in labels):
         continue
-    test = {{"name": name, "command": ["run", name], "properties": []}}
+    cmd = ["verify_refs.py", "--corpus", "signatures"]
+    for m in models:
+        cmd.extend(["--model", m])
+    test = {{"name": name, "command": cmd if models else ["run", name], "properties": []}}
     if labels:
         test["properties"].append({{"name": "LABELS", "value": labels}})
     selected.append(test)
@@ -368,7 +391,6 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             with self.subTest(event=event):
                 result, calls = self.run_windows_tests(event)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                # The full suite, all 74 signature models included.
                 self.assertEqual(len(calls), 1)
                 self.assertNotRegex(calls[0], r"(^|\s)-L")
                 self.assertIn("--timeout 600", calls[0])
@@ -377,41 +399,38 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("300 tests outside signature_refs, and 10 of the 74 "
                       "signature_refs models", result.stdout)
-        self.assertEqual(len(calls), 2)
-        # ctest matches a label as a regular expression, so each filter is
-        # anchored: -LE signature_refs would also skip any test whose label
-        # only contains that text.
-        self.assertRegex(calls[0], r"--no-tests=error -L \^signature_refs_smoke\$$")
-        self.assertRegex(calls[1], r"--no-tests=error -LE \^signature_refs\$$")
-        # A failure in the smoke subset still runs the rest, and either
-        # failure fails the step.
-        for label in ("^signature_refs_smoke$", "^signature_refs$"):
-            with self.subTest(fail=label):
-                result, calls = self.run_windows_tests("pull_request", fail=label)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)
+        self.assertRegex(calls[0], r"--no-tests=error -LE \^signature_refs_full_only\$$")
 
-        # The step checks the configured test list before it runs anything.
-        # A signature_refs label on another test would drop that test from
-        # the pull request run, and a smoke label on it would add it to the
-        # smoke run. Labels that only contain the text are harmless.
-        smoke = sorted(self.signature_smoke_models())
+        result, calls = self.run_windows_tests("pull_request",
+                                               fail="^signature_refs_full_only$")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(calls), 1)
+
         for name, extra, ok in (
                 ("test_cmdstan_replay", ["signature_refs"], False),
                 ("test_cmdstan_replay", ["signature_refs_smoke"], False),
+                ("test_cmdstan_replay", ["signature_refs_full_only"], False),
                 ("test_cmdstan_replay", ["signature_refs_extra"], True),
                 ("test_cmdstan_replay", ["not_signature_refs"], True),
-                (f"signature_refs_{smoke[0]}", ["signature_refs_smoke_slow"], True)):
+                ("signature_refs_density_signatures_14", ["signature_refs_full_only"], False),
+                ("signature_refs_density_signatures_14", ["signature_refs_smoke_slow"], True)):
             with self.subTest(test=name, label=extra):
                 result, calls = self.run_windows_tests("pull_request",
                                                        labels={name: extra})
                 if ok:
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(len(calls), 2)
+                    self.assertEqual(len(calls), 1)
                 else:
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("test_cmdstan_replay", result.stderr)
                     self.assertEqual(calls, [])
+
+        result, calls = self.run_windows_tests(
+            "pull_request",
+            extra_models={"signature_refs_smoke_0": ["density_signatures_14"]})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("duplicate --model", result.stderr)
+        self.assertEqual(calls, [])
 
         # The manylinux build runs every signature model on pull requests too.
         run = self.step("build", "Tests")["run"]
@@ -617,6 +636,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         tsan_ctest = self.step("tsan", "ctest")["run"]
         self.assertIn("--target stanli_tsan_tests", tsan_build)
         self.assertIn("-L tsan_threaded", tsan_ctest)
+        self.assertIn('--parallel "$(nproc)"', tsan_ctest)
         self.assertIn("-LE no_tsan", tsan_ctest)
         self.assertNotIn("-R ", tsan_ctest)
 
@@ -661,6 +681,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", tsan_build)
         self.assertIn("--target stanli_tsan_tests", tsan_build)
         self.assertIn("-L tsan_threaded", tsan_ctest)
+        self.assertIn('--parallel "$(nproc)"', tsan_ctest)
         self.assertIn("-LE no_tsan", tsan_ctest)
 
     @staticmethod
