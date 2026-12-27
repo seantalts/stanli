@@ -334,7 +334,8 @@ inline void log_mix_rule_with_exp(double t, double va, bool gt, double e,
 inline void log_mix_rule(double t, double va, double vb, double vc,
                          double& adj_a, double& adj_b, double& adj_c) {
   const bool gt = vb > vc;
-  const double e = std::exp(gt ? (vc - vb) : (vb - vc));
+  const double d = gt ? (vc - vb) : (vb - vc);
+  const double e = block_math::exp_scalar(d);
   log_mix_rule_with_exp(t, va, gt, e, adj_a, adj_b, adj_c);
 }
 
