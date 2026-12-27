@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <climits>
-#include <functional>
-#include <map>
+#include <cstdarg>
+#include <cstdio>
 #include <queue>
 
 #include "a64_enc.hpp"
@@ -233,6 +233,36 @@ std::vector<uint8_t> pick_intervals(const std::vector<int32_t>& start,
   }
   return picked;
 }
+
+namespace {
+
+void sort_by_start(std::vector<uint32_t>& ids,
+                   const std::vector<int32_t>& start) {
+  std::stable_sort(ids.begin(), ids.end(),
+                   [&](uint32_t a, uint32_t b) { return start[a] < start[b]; });
+}
+
+std::vector<int32_t>& slot_bucket(
+    std::vector<std::pair<int, std::vector<int32_t>>>& buckets, int bytes) {
+  for (auto& kv : buckets)
+    if (kv.first == bytes) return kv.second;
+  buckets.emplace_back(bytes, std::vector<int32_t>{});
+  return buckets.back().second;
+}
+
+bool verify_fail(std::string* err, const char* fmt, ...) {
+  if (err) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    *err = std::string("regalloc verify: ") + buf;
+  }
+  return false;
+}
+
+}  // namespace
 
 bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
               Allocation& out, std::string* err, uint64_t stress) {
@@ -575,8 +605,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     for (uint32_t id : fn.blocks[b].insts)
       if (start[id] >= 0 && used[id]) ivs.push_back(id);
   }
-  std::stable_sort(ivs.begin(), ivs.end(),
-                   [&](uint32_t a, uint32_t b) { return start[a] < start[b]; });
+  sort_by_start(ivs, start);
 
   uint32_t owner[2][32];
   for (auto& o : owner)
@@ -858,10 +887,15 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
             }
           }
         }
-        std::stable_sort(
-            hr, hr + n,
-            [](const std::pair<double, int>& x,
-               const std::pair<double, int>& y) { return x.first < y.first; });
+        for (int i = 1; i < n; ++i) {
+          const auto key = hr[i];
+          int j = i;
+          while (j > 0 && key.first < hr[j - 1].first) {
+            hr[j] = hr[j - 1];
+            --j;
+          }
+          hr[j] = key;
+        }
         for (int i = 0; i < n; ++i) hints[nh++] = hr[i].second;
       } else {
         // The register of the parameter that v flows to, when that is
@@ -998,21 +1032,20 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
     std::vector<uint32_t> want;
     for (uint32_t v = 0; v < nv; ++v)
       if (spilled[v] || needs_save[v]) want.push_back(v);
-    std::stable_sort(want.begin(), want.end(), [&](uint32_t a, uint32_t b) {
-      return start[a] < start[b];
-    });
+    sort_by_start(want, start);
     using Busy = std::pair<int32_t, uint32_t>;  // (end, value)
     std::priority_queue<Busy, std::vector<Busy>, std::greater<Busy>> busy;
-    std::map<int, std::vector<int32_t>> free_slots;  // by size
+    std::vector<std::pair<int, std::vector<int32_t>>> free_slots;  // by size
     std::vector<int32_t> at(nv, 0);
     for (uint32_t v : want) {
       const int bytes = value_bytes(fn.insts[v].type, ri);
       while (!busy.empty() && busy.top().first < start[v]) {
         const uint32_t u = busy.top().second;
-        free_slots[value_bytes(fn.insts[u].type, ri)].push_back(at[u]);
+        slot_bucket(free_slots, value_bytes(fn.insts[u].type, ri))
+            .push_back(at[u]);
         busy.pop();
       }
-      std::vector<int32_t>& fs = free_slots[bytes];
+      std::vector<int32_t>& fs = slot_bucket(free_slots, bytes);
       if (!fs.empty() && (!stress || rnd(2) == 0)) {
         at[v] = fs.back();
         fs.pop_back();
@@ -1059,36 +1092,33 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
 
 bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
                        const Allocation& al, std::string* err) {
-  auto fail = [&](const std::string& msg) {
-    if (err) *err = "regalloc verify: " + msg;
-    return false;
-  };
   const uint32_t nv = (uint32_t)fn.insts.size();
   const uint32_t nb = (uint32_t)fn.blocks.size();
-  if (nb == 0) return fail("no blocks");
+  if (nb == 0) return verify_fail(err, "no blocks");
   if (al.loc.size() != nv || al.save_slot.size() != nv ||
       al.alloca_off.size() != nv || al.save_at_def.size() != nv ||
       al.fused.size() != nv || al.call_saves.size() != nv)
-    return fail("per-value array size mismatch");
+    return verify_fail(err, "per-value array size mismatch");
   if (al.loop_head.size() != nb || al.freq.size() != nb)
-    return fail("per-block array size mismatch");
+    return verify_fail(err, "per-block array size mismatch");
 
   const std::vector<uint32_t> reach = rpo(fn);
   std::vector<uint8_t> is_reach(nb, 0);
   for (uint32_t b : reach) is_reach[b] = 1;
   if (al.order.empty() || al.order[0] != 0)
-    return fail("layout order must start with entry block 0");
+    return verify_fail(err, "layout order must start with entry block 0");
   std::vector<uint8_t> seen_ord(nb, 0);
   for (uint32_t b : al.order) {
-    if (b >= nb) return fail("layout order contains out-of-range block");
+    if (b >= nb)
+      return verify_fail(err, "layout order contains out-of-range block");
     if (seen_ord[b])
-      return fail("layout order duplicates block " + std::to_string(b));
+      return verify_fail(err, "layout order duplicates block %u", b);
     seen_ord[b] = 1;
   }
   for (uint32_t b : reach) {
     if (!seen_ord[b])
-      return fail("reachable block " + std::to_string(b) +
-                  " missing from layout order");
+      return verify_fail(err, "reachable block %u missing from layout order",
+                         b);
   }
 
   auto allocatable = [&](int cls, int r) {
@@ -1110,13 +1140,13 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
   auto slots_overlap = [&](int32_t o1, int b1, int32_t o2, int b2) {
     return o1 < o2 + b2 && o2 < o1 + b1;
   };
-  auto resolve_imm_base = [&](uint32_t u, std::function<void(uint32_t)> fn_cb) {
+  auto resolve_imm_base = [&](uint32_t u, uint32_t* root_out) {
     uint32_t steps = 0;
     while (u < nv && al.loc[u].kind == Loc::Imm && fn.insts[u].op == Op::Add) {
       if (++steps > nv) return false;
       u = fn.insts[u].a;
     }
-    if (u < nv) fn_cb(u);
+    *root_out = u < nv ? u : kNone;
     return true;
   };
 
@@ -1130,8 +1160,8 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       def_blk[v] = b;
       if (al.fused[v]) {
         if (i + 1 >= bi.size() || !can_fuse_cmp(fn, fn.insts[bi[i + 1]], v, ri))
-          return fail("fused cmp v" + std::to_string(v) +
-                      " not followed by fusable user");
+          return verify_fail(err, "fused cmp v%u not followed by fusable user",
+                             v);
       }
     }
   }
@@ -1149,12 +1179,12 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       const int64_t align = in.b;
       if (off < base || align <= 0 || (off % align) != 0 ||
           off + bytes > frame_end)
-        return fail("v" + std::to_string(v) + " has invalid alloca_off " +
-                    std::to_string(off));
+        return verify_fail(err, "v%u has invalid alloca_off %lld", v,
+                           (long long)off);
       for (const AllocaRange& prev : allocas) {
         if (off < prev.off + prev.bytes && prev.off < off + bytes)
-          return fail("alloca overlap between v" + std::to_string(v) +
-                      " and v" + std::to_string(prev.v));
+          return verify_fail(err, "alloca overlap between v%u and v%u", v,
+                             prev.v);
       }
       allocas.push_back({off, bytes, v});
     }
@@ -1163,41 +1193,39 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
     const int cls = reg_class(in.type);
     if (loc.kind == Loc::Reg) {
       if (!allocatable(cls, loc.reg))
-        return fail("v" + std::to_string(v) + " assigned non-allocatable reg " +
-                    std::to_string(loc.reg));
+        return verify_fail(err, "v%u assigned non-allocatable reg %d", v,
+                           loc.reg);
     } else if (loc.kind == Loc::Sp) {
       if (!valid_slot(loc.off, v))
-        return fail("v" + std::to_string(v) + " has invalid spill slot " +
-                    std::to_string(loc.off));
+        return verify_fail(err, "v%u has invalid spill slot %d", v, loc.off);
     } else if (loc.kind == Loc::Imm) {
       if (remat_inst(fn, in, ri) == Remat::None)
-        return fail("v" + std::to_string(v) +
-                    " marked Loc::Imm but is not rematerializable");
+        return verify_fail(
+            err, "v%u marked Loc::Imm but is not rematerializable", v);
       if (loc.off != (int32_t)v)
-        return fail("v" + std::to_string(v) +
-                    " Loc::Imm references wrong instruction v" +
-                    std::to_string(loc.off));
+        return verify_fail(err, "v%u Loc::Imm references wrong instruction v%d",
+                           v, loc.off);
       uint32_t root = kNone;
-      if (!resolve_imm_base(v, [&](uint32_t r) { root = r; }))
-        return fail("cyclic Loc::Imm Add chain at v" + std::to_string(v));
+      if (!resolve_imm_base(v, &root))
+        return verify_fail(err, "cyclic Loc::Imm Add chain at v%u", v);
       if (in.op == Op::Add) {
         if (root == kNone)
-          return fail("invalid Loc::Imm base for v" + std::to_string(v));
+          return verify_fail(err, "invalid Loc::Imm base for v%u", v);
         const Loc::Kind rk = al.loc[root].kind;
         if (rk != Loc::Reg && rk != Loc::Imm &&
             !(rk == Loc::Sp && addr_fold(fn, in, ri)))
-          return fail("Loc::Imm Add v" + std::to_string(v) + " base v" +
-                      std::to_string(root) + " has invalid loc");
+          return verify_fail(err, "Loc::Imm Add v%u base v%u has invalid loc",
+                             v, root);
       }
     } else if (loc.kind == Loc::Fp) {
-      return fail("unexpected Loc::Fp for v" + std::to_string(v));
+      return verify_fail(err, "unexpected Loc::Fp for v%u", v);
     }
     if (al.save_slot[v] >= 0) {
       if (loc.kind != Loc::Reg)
-        return fail("non-register v" + std::to_string(v) + " has save_slot");
+        return verify_fail(err, "non-register v%u has save_slot", v);
       if (!valid_slot(al.save_slot[v], v))
-        return fail("v" + std::to_string(v) + " has invalid save_slot " +
-                    std::to_string(al.save_slot[v]));
+        return verify_fail(err, "v%u has invalid save_slot %d", v,
+                           al.save_slot[v]);
     }
   }
   if (!allocas.empty()) {
@@ -1207,8 +1235,8 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       const auto check_slot = [&](int64_t off, const char* kind) {
         for (const AllocaRange& a : allocas) {
           if (off < a.off + a.bytes && a.off < off + bv)
-            return fail(std::string(kind) + " of v" + std::to_string(v) +
-                        " overlaps alloca v" + std::to_string(a.v));
+            return verify_fail(err, "%s of v%u overlaps alloca v%u", kind, v,
+                               a.v);
         }
         return true;
       };
@@ -1220,9 +1248,7 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
   }
 
   // Independent exact backward liveness over reachable blocks.
-  auto collect_uses = [&](uint32_t b, uint32_t id,
-                          const std::function<void(uint32_t)>& cb) {
-    (void)b;
+  auto collect_uses = [&](uint32_t id, auto&& cb) {
     const Inst& in = fn.insts[id];
     if (in.op == Op::Br || in.op == Op::BrCond) {
       if (in.op == Op::BrCond && in.a != kNone) cb(in.a);
@@ -1283,16 +1309,17 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
         const uint32_t id = bi[ii];
         if (!al.fused[id]) remove_val(cur, id);
         bool cyc = false;
-        collect_uses(b, id, [&](uint32_t u) {
-          if (is_tracked_use(u)) {
-            if (!resolve_imm_base(u, [&](uint32_t r) {
-                  if (is_tracked_use(r) && al.loc[r].kind != Loc::Imm)
-                    add_unique(cur, r);
-                }))
-              cyc = true;
+        collect_uses(id, [&](uint32_t u) {
+          if (!is_tracked_use(u)) return;
+          uint32_t r = kNone;
+          if (!resolve_imm_base(u, &r)) {
+            cyc = true;
+            return;
           }
+          if (r != kNone && is_tracked_use(r) && al.loc[r].kind != Loc::Imm)
+            add_unique(cur, r);
         });
-        if (cyc) return fail("cyclic Loc::Imm chain");
+        if (cyc) return verify_fail(err, "cyclic Loc::Imm chain");
       }
       if (cur.size() != live_in[b].size()) {
         live_in[b] = std::move(cur);
@@ -1314,28 +1341,26 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
       const Loc& lu = al.loc[u];
       if (lv.kind == Loc::Reg && lu.kind == Loc::Reg &&
           cv == reg_class(fn.insts[u].type) && lv.reg == lu.reg) {
-        return fail("register conflict between v" + std::to_string(v) +
-                    " and v" + std::to_string(u) + " on reg " +
-                    std::to_string(lv.reg));
+        return verify_fail(err,
+                           "register conflict between v%u and v%u on reg %d", v,
+                           u, lv.reg);
       }
       const int bu = value_bytes(fn.insts[u].type, ri);
       const int32_t su = al.save_slot[u];
       if (lv.kind == Loc::Sp && lu.kind == Loc::Sp &&
           slots_overlap(lv.off, bv, lu.off, bu)) {
-        return fail("spill slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "spill slot overlap between v%u and v%u", v, u);
       }
       if (lv.kind == Loc::Sp && su >= 0 && slots_overlap(lv.off, bv, su, bu)) {
-        return fail("spill/save slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "spill/save slot overlap between v%u and v%u",
+                           v, u);
       }
       if (sv >= 0 && lu.kind == Loc::Sp && slots_overlap(sv, bv, lu.off, bu)) {
-        return fail("save/spill slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "save/spill slot overlap between v%u and v%u",
+                           v, u);
       }
       if (sv >= 0 && su >= 0 && slots_overlap(sv, bv, su, bu)) {
-        return fail("save slot overlap between v" + std::to_string(v) +
-                    " and v" + std::to_string(u));
+        return verify_fail(err, "save slot overlap between v%u and v%u", v, u);
       }
     }
     return true;
@@ -1354,8 +1379,8 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
         for (uint32_t sv : al.call_saves[id]) {
           if (sv >= nv || al.loc[sv].kind != Loc::Reg ||
               al.save_slot[sv] < base)
-            return fail("invalid call_saves entry v" + std::to_string(sv) +
-                        " at call v" + std::to_string(id));
+            return verify_fail(err, "invalid call_saves entry v%u at call v%u",
+                               sv, id);
         }
         for (uint32_t v : cur) {
           const Loc& lv = al.loc[v];
@@ -1365,32 +1390,34 @@ bool verify_allocation(const Function& fn, const RegInfo& ri, int32_t base,
           bool saved = false;
           for (uint32_t sv : al.call_saves[id]) saved |= (sv == v);
           if (!saved || al.save_slot[v] < base)
-            return fail("v" + std::to_string(v) + " live across call v" +
-                        std::to_string(id) +
-                        " in caller-saved reg without call_save");
+            return verify_fail(err,
+                               "v%u live across call v%u in caller-saved reg "
+                               "without call_save",
+                               v, id);
         }
       } else if (!al.fused[id]) {
         if (in.type != Type::Void && !check_no_conflict(id, cur)) return false;
         remove_val(cur, id);
       }
       bool ok = true;
-      collect_uses(b, id, [&](uint32_t u) {
+      collect_uses(id, [&](uint32_t u) {
         if (!ok || !is_tracked_use(u)) return;
         if (al.loc[u].kind == Loc::None) {
-          ok = fail("used operand v" + std::to_string(u) + " at v" +
-                    std::to_string(id) + " has Loc::None");
+          ok = verify_fail(err, "used operand v%u at v%u has Loc::None", u, id);
           return;
         }
-        if (!resolve_imm_base(u, [&](uint32_t r) {
-              if (!is_tracked_use(r) || al.loc[r].kind == Loc::Imm) return;
-              if (al.loc[r].kind == Loc::None) {
-                ok = fail("Loc::Imm base v" + std::to_string(r) +
-                          " has Loc::None");
-                return;
-              }
-              add_unique(cur, r);
-            }))
-          ok = fail("cyclic Loc::Imm chain");
+        uint32_t r = kNone;
+        if (!resolve_imm_base(u, &r)) {
+          ok = verify_fail(err, "cyclic Loc::Imm chain");
+          return;
+        }
+        if (r == kNone || !is_tracked_use(r) || al.loc[r].kind == Loc::Imm)
+          return;
+        if (al.loc[r].kind == Loc::None) {
+          ok = verify_fail(err, "Loc::Imm base v%u has Loc::None", r);
+          return;
+        }
+        add_unique(cur, r);
       });
       if (!ok) return false;
     }

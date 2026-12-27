@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -75,8 +76,8 @@ inline void emit_diag_cond_trap(Builder& b, Value min_v, Value max_v,
   b.trap_if(b.cmp(Cond::Le, min_v, b.mul(b.cf64(tol), max_v)), 1);
 }
 
-template <typename Body>
-void ir_for(Builder& b, Value start, Value end, Body&& body) {
+inline void ir_for_impl(Builder& b, Value start, Value end,
+                        void (*body)(void*, Value), void* ctx) {
   const Block hdr = b.block({Type::I64});
   const Block lbody = b.block({});
   const Block after = b.block({});
@@ -85,13 +86,13 @@ void ir_for(Builder& b, Value start, Value end, Body&& body) {
   const Value i = b.param(hdr, 0);
   b.br_cond(b.cmp(Cond::Lt, i, end), lbody, {}, after, {});
   b.set_block(lbody);
-  body(i);
+  body(ctx, i);
   b.br(hdr, {b.add(i, b.ci64(1))});
   b.set_block(after);
 }
 
-template <typename Body>
-void ir_for_rev(Builder& b, Value start, Value end, Body&& body) {
+inline void ir_for_rev_impl(Builder& b, Value start, Value end,
+                            void (*body)(void*, Value), void* ctx) {
   const Block hdr = b.block({Type::I64});
   const Block lbody = b.block({});
   const Block after = b.block({});
@@ -100,13 +101,13 @@ void ir_for_rev(Builder& b, Value start, Value end, Body&& body) {
   const Value i = b.param(hdr, 0);
   b.br_cond(b.cmp(Cond::Ge, i, start), lbody, {}, after, {});
   b.set_block(lbody);
-  body(i);
+  body(ctx, i);
   b.br(hdr, {b.sub(i, b.ci64(1))});
   b.set_block(after);
 }
 
-template <typename Body>
-Value ir_fold(Builder& b, Value start, Value end, Value init, Body&& body) {
+inline Value ir_fold_impl(Builder& b, Value start, Value end, Value init,
+                          Value (*body)(void*, Value, Value), void* ctx) {
   const Block hdr = b.block({Type::I64, b.type(init)});
   const Block lbody = b.block({});
   const Block after = b.block({});
@@ -116,10 +117,38 @@ Value ir_fold(Builder& b, Value start, Value end, Value init, Body&& body) {
   const Value acc = b.param(hdr, 1);
   b.br_cond(b.cmp(Cond::Lt, i, end), lbody, {}, after, {});
   b.set_block(lbody);
-  const Value next_acc = body(i, acc);
+  const Value next_acc = body(ctx, i, acc);
   b.br(hdr, {b.add(i, b.ci64(1)), next_acc});
   b.set_block(after);
   return acc;
+}
+
+template <typename Body>
+inline void ir_for(Builder& b, Value start, Value end, Body&& body) {
+  using Fn = std::remove_reference_t<Body>;
+  ir_for_impl(
+      b, start, end, [](void* ctx, Value i) { (*static_cast<Fn*>(ctx))(i); },
+      const_cast<void*>(static_cast<const void*>(&body)));
+}
+
+template <typename Body>
+inline void ir_for_rev(Builder& b, Value start, Value end, Body&& body) {
+  using Fn = std::remove_reference_t<Body>;
+  ir_for_rev_impl(
+      b, start, end, [](void* ctx, Value i) { (*static_cast<Fn*>(ctx))(i); },
+      const_cast<void*>(static_cast<const void*>(&body)));
+}
+
+template <typename Body>
+inline Value ir_fold(Builder& b, Value start, Value end, Value init,
+                     Body&& body) {
+  using Fn = std::remove_reference_t<Body>;
+  return ir_fold_impl(
+      b, start, end, init,
+      [](void* ctx, Value i, Value acc) {
+        return (*static_cast<Fn*>(ctx))(i, acc);
+      },
+      const_cast<void*>(static_cast<const void*>(&body)));
 }
 
 template <typename Then>
