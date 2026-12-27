@@ -77,20 +77,28 @@ def external_load(load_avg, active_workers):
     return max(0.0, float(load_avg) - max(0, int(active_workers)))
 
 
-def wait_for_quiet(limit, log, minutes=30, active_workers_fn=None, log_lock=None):
+def wait_for_quiet(limit, log, minutes=30, active_workers_fn=None, log_lock=None,
+                   stop_event=None):
     deadline = time.time() + minutes * 60
     while time.time() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return False
         raw = os.getloadavg()[0]
         active = active_workers_fn() if active_workers_fn else 0
         if external_load(raw, active) <= limit:
-            return
+            return True
         entry = dict(paused_at=time.time(), load=raw, active_workers=active)
         if log_lock is not None:
             with log_lock:
                 log.append(entry)
         else:
             log.append(entry)
-        time.sleep(30)
+        if stop_event is not None:
+            if stop_event.wait(30):
+                return False
+        else:
+            time.sleep(30)
+    return True
 
 
 def append_result(results_path, record, lock=None):
@@ -109,7 +117,8 @@ def load_done_models(results_path):
     """Read already-recorded model names from OUT_DIR/results.jsonl."""
     if not results_path.exists():
         return set()
-    return {json.loads(line)["model"] for line in results_path.open() if line.strip()}
+    with results_path.open() as fh:
+        return {json.loads(line)["model"] for line in fh if line.strip()}
 
 
 def run_model_record(
@@ -136,8 +145,11 @@ def run_model_record(
     log_lock=None,
     active_counter=None,
     active_lock=None,
+    stop_event=None,
 ):
     """Compile and run all rotated rounds for one model on one optional core."""
+    if stop_event is not None and stop_event.is_set():
+        return None
     record = dict(model=name, status="failed", note="", samples={n: [] for n in names},
                   orders=[], values={}, load_before=os.getloadavg())
     if core is not None:
@@ -152,9 +164,11 @@ def run_model_record(
             return active_counter[0]
 
     try:
-        wait_for_quiet(load_limit, pauses,
-                       active_workers_fn=_active_workers,
-                       log_lock=log_lock)
+        if not wait_for_quiet(load_limit, pauses,
+                              active_workers_fn=_active_workers,
+                              log_lock=log_lock,
+                              stop_event=stop_event):
+            return None
         if active_counter is not None and active_lock is not None:
             with active_lock:
                 active_counter[0] += 1
@@ -164,6 +178,8 @@ def run_model_record(
                                       directory / "data.json")
             source.write_bytes(case.source.read_bytes())
             shutil.copyfile(materialize_data(case, directory), data_json)
+            if stop_event is not None and stop_event.is_set():
+                return None
             runner.require(f"{name}/mir",
                            pin_command([STANLI_COMPILE, "--output", mir, source],
                                        core, taskset_path),
@@ -172,6 +188,8 @@ def run_model_record(
                 order = rotation(names, round_index)
                 record["orders"].append(order)
                 for arm in order:
+                    if stop_event is not None and stop_event.is_set():
+                        return None
                     raw_cmd = [*(["env", *arm_env[arm]] if arm_env[arm] else []),
                                binaries[arm], mir, data_json, "--timed", "--warmup-ms",
                                str(warmup_ms), "--measure-ms", str(measure_ms),
@@ -190,13 +208,77 @@ def run_model_record(
                 with active_lock:
                     active_counter[0] -= 1
     except (PhaseFailure, ValueError) as exc:
+        if stop_event is not None and stop_event.is_set():
+            return None
         record["note"] = str(exc)
+    if stop_event is not None and stop_event.is_set():
+        return None
     record["load_after"] = os.getloadavg()
     append_result(results, record, lock=results_lock)
     tag = f" [core {core}]" if core is not None else ""
     print(f"[{index + 1}/{total}]{tag} {name} {record['status']} {record['note'][:60]}",
           flush=True)
     return record
+
+
+def run_parallel_pinned(pin_cores, pending, cases, runner, common):
+    """Run pending models with one worker thread per core and clean interrupt teardown."""
+    q = queue.Queue()
+    for item in pending:
+        q.put(item)
+    results_lock = threading.Lock()
+    log_lock = threading.Lock()
+    active_lock = threading.Lock()
+    active_counter = [0]
+    stop_event = threading.Event()
+    errors = []
+    errors_lock = threading.Lock()
+
+    def worker(core_id):
+        while not stop_event.is_set():
+            try:
+                index, name = q.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                run_model_record(
+                    index=index,
+                    name=name,
+                    case=cases[name],
+                    core=core_id,
+                    results_lock=results_lock,
+                    log_lock=log_lock,
+                    active_counter=active_counter,
+                    active_lock=active_lock,
+                    stop_event=stop_event,
+                    **common,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                with errors_lock:
+                    errors.append((core_id, name, exc))
+                stop_event.set()
+            finally:
+                q.task_done()
+
+    threads = [
+        threading.Thread(target=worker, args=(cid,), name=f"pin-core-{cid}", daemon=True)
+        for cid in pin_cores
+    ]
+    for t in threads:
+        t.start()
+    try:
+        while any(t.is_alive() for t in threads):
+            for t in threads:
+                t.join(timeout=0.5)
+    except BaseException:
+        stop_event.set()
+        runner.kill_active()
+        for t in threads:
+            t.join(timeout=5.0)
+        raise
+    if errors:
+        core_id, name, exc = errors[0]
+        raise RuntimeError(f"worker on core {core_id} failed on {name}: {exc}") from exc
 
 
 def main():
@@ -273,51 +355,7 @@ def main():
         for index, name in pending:
             run_model_record(index=index, name=name, case=cases[name], **common)
     else:
-        q = queue.Queue()
-        for item in pending:
-            q.put(item)
-        results_lock = threading.Lock()
-        log_lock = threading.Lock()
-        active_lock = threading.Lock()
-        active_counter = [0]
-        errors = []
-        errors_lock = threading.Lock()
-
-        def worker(core_id):
-            while True:
-                try:
-                    index, name = q.get_nowait()
-                except queue.Empty:
-                    return
-                try:
-                    run_model_record(
-                        index=index,
-                        name=name,
-                        case=cases[name],
-                        core=core_id,
-                        results_lock=results_lock,
-                        log_lock=log_lock,
-                        active_counter=active_counter,
-                        active_lock=active_lock,
-                        **common,
-                    )
-                except Exception as exc:  # pragma: no cover - defensive
-                    with errors_lock:
-                        errors.append((core_id, name, exc))
-                finally:
-                    q.task_done()
-
-        threads = [
-            threading.Thread(target=worker, args=(cid,), name=f"pin-core-{cid}", daemon=True)
-            for cid in pin_cores
-        ]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if errors:
-            core_id, name, exc = errors[0]
-            raise RuntimeError(f"worker on core {core_id} failed on {name}: {exc}") from exc
+        run_parallel_pinned(pin_cores, pending, cases, runner, common)
     if pauses:
         (args.output / "pauses.json").write_text(json.dumps(pauses))
 

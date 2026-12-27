@@ -977,6 +977,74 @@ class AbBenchCorpusPinCoresTests(unittest.TestCase):
         t.join()
       self.assertEqual(len(ab.load_done_models(results)), 101)
 
+  def test_parallel_interrupt_kills_active_and_joins_without_partial_rows(self) -> None:
+    ab = self._load_ab()
+    import threading  # noqa: PLC0415
+
+    with tempfile.TemporaryDirectory() as tmp:
+      root = pathlib.Path(tmp)
+      src = root / "m.stan"
+      src.write_text("model {}\n", encoding="utf-8")
+      data_src = root / "d.json"
+      data_src.write_text("{}\n", encoding="utf-8")
+      results = root / "results.jsonl"
+      work = root / "work"
+      work.mkdir()
+      killed = threading.Event()
+      entered = threading.Event()
+
+      class FakeRunner:
+        def kill_active(self):
+          killed.set()
+
+        def require(self, phase, argv, timeout):
+          entered.set()
+          killed.wait(timeout=5.0)
+          raise ab.PhaseFailure("killed")
+
+        def text(self, event):
+          return ""
+
+      fake_case = mock.Mock(source=src)
+      orig_join = threading.Thread.join
+      raised = [False]
+
+      def interrupt_once(self_t, timeout=None):
+        if not raised[0] and entered.wait(timeout=5.0):
+          raised[0] = True
+          raise KeyboardInterrupt()
+        return orig_join(self_t, timeout=timeout)
+
+      common = dict(
+          total=2,
+          names=["base", "new"],
+          binaries={"base": root / "base", "new": root / "new"},
+          arm_env={"base": [], "new": []},
+          rounds=2,
+          warmup_ms=10,
+          measure_ms=10,
+          timeout=10,
+          load_limit=3.0,
+          runner=FakeRunner(),
+          work=work,
+          results=results,
+          pauses=[],
+          taskset_path=None,
+      )
+      with mock.patch("ab_bench_corpus.materialize_data", return_value=data_src), mock.patch(
+          "ab_bench_corpus.os.getloadavg", return_value=(0.5, 0.5, 0.5)
+      ), mock.patch.object(threading.Thread, "join", interrupt_once):
+        with self.assertRaises(KeyboardInterrupt):
+          ab.run_parallel_pinned(
+              [0],
+              [(0, "m1"), (1, "m2")],
+              {"m1": fake_case, "m2": fake_case},
+              common["runner"],
+              common,
+          )
+      self.assertTrue(killed.is_set())
+      self.assertEqual(ab.load_done_models(results), set())
+
 
 if __name__ == "__main__":
   unittest.main()
