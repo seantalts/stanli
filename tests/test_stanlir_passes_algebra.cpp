@@ -547,7 +547,9 @@ std::vector<DD> licm_active_truth(const Prog& p, double th, double sg) {
 Prog fold_program(bool is_while, bool nested, int trips, int size, ValueId* w) {
   return build([=](Builder& b) {
     const ValueId th = b.param(Type::scalar());
-    const ValueId cv = b.constant_vec(std::vector<double>((size_t)size, 1.5));
+    std::vector<double> cvals((size_t)size, 1.5);
+    for (int j = 0; j < size; ++j) cvals[(size_t)j] += 0.01 * j;
+    const ValueId cv = b.constant_vec(cvals);
     const auto term = [&](ValueId i, ValueId acc) {
       *w = mul(b, th, cv);
       const ValueId x =
@@ -4694,6 +4696,120 @@ void test_logistic_log_identities() {
   }
 }
 
+void test_scalarize_uniform_vectors() {
+  // 1. Runtime rep_vector(0, N) + s -> log1p_exp / inv_logit / exp -> Extract
+  // inside a For loop, with an explicit CheckIndex that must be preserved.
+  const Prog before = build([](Builder& b) {
+    const ValueId s1 = b.param(Type::scalar());
+    const ValueId s2 = b.param(Type::scalar());
+    const ValueId s3 = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(8), 0);
+    const ValueId z = b.constant_vec(std::vector<double>(8, 0.0));
+    const ValueId a1 = add(b, z, s1);
+    const ValueId a2 = add(b, z, s2);
+    const ValueId a3 = add(b, z, s3);
+    const ValueId v1 = b.unary(UnaryOp::Log1pExp, a1);
+    const ValueId v2 = b.unary(UnaryOp::InvLogit, a2);
+    const ValueId v3 = b.unary(UnaryOp::Exp, a3);
+    const ValueId acc = b.for_loop(
+        i32(b, 0), i32(b, 7), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          b.check_index(i, 8);
+          const ValueId e1 = b.extract(v1, {i});
+          const ValueId e2 = b.extract(v2, {i});
+          const ValueId e3 = b.extract(v3, {i});
+          const ValueId xi = b.extract(x, {i});
+          const ValueId term = mul(b, add(b, e1, e2), add(b, e3, xi));
+          return std::vector<ValueId>{add(b, c[0], term)};
+        })[0];
+    b.target_add(acc);
+  });
+  Prog after = before;
+  pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+  pass_dce_and_cleanup(after.m, after.fn);
+
+  // All 3 uniform vectors and their Extracts vanish; CheckIndex stays intact.
+  expect_true("uniform_vec check_index preserved",
+              count(after, OpKind::CheckIndex) == 1);
+  auto count_live_vec_unary = [](const Prog& p, bool only_exp = false) {
+    int n = 0;
+    std::function<void(RegionId)> walk = [&](RegionId r) {
+      for (OpId oi : p.m.region(r).ops) {
+        const ir::Op op = p.m.op(oi);
+        if (op.kind == OpKind::Unary && op.n_out == 1 &&
+            (!only_exp || (UnaryOp)op.sub == UnaryOp::Exp) &&
+            p.m.type(p.m.out(op, 0)).size() > 1)
+          ++n;
+        for (int k = 0; k < op.n_regions; ++k) walk(op.region_id(k));
+      }
+    };
+    walk(p.m.functions[p.fn].body);
+    return n;
+  };
+  expect_count("uniform_vec vector unary ops eliminated",
+               count_live_vec_unary(after), 0);
+  // Only Extract(x, i) remains inside the loop.
+  expect_count("uniform_vec extracts reduced to data extract",
+               count(after, OpKind::Extract), 1);
+
+  Prog b_data = before, a_data = after;
+  const std::vector<double> xd = {0.1, -0.3, 0.7, 1.2, -0.5, 0.4, 0.9, -0.2};
+  b_data.m.data_pool = xd;
+  a_data.m.data_pool = xd;
+  check_parity("scalarize_uniform_vectors loop", b_data, a_data,
+               {{0.5, -0.2, 0.3}, {-1.5, 0.8, -0.4}, {2.0, -2.0, 0.1}});
+
+  // 2. Empty N == 0 vector guard: throwing Log(Broadcast(th)) must NOT
+  // materialize a scalar Log that would spuriously throw for th < 0.
+  const Prog empty_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId bv =
+        b.emit1(OpKind::Broadcast, 0, {th}, Type::vec(0), 0, 0, 0);
+    const ValueId lv = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Log, {bv},
+                               Type::vec(0), 0, 0, kMayThrow);
+    b.target_add(b.reduce(ReduceOp::Sum, lv));
+  });
+  Prog empty_after = empty_before;
+  pass_const_fold_and_licm(empty_after.m, empty_after.fn, PassOptions{});
+  pass_dce_and_cleanup(empty_after.m, empty_after.fn);
+  int scalar_log = 0;
+  for (OpId oi :
+       empty_after.m.region(empty_after.m.functions[empty_after.fn].body).ops) {
+    const ir::Op op = empty_after.m.op(oi);
+    if (op.kind == OpKind::Unary && (UnaryOp)op.sub == UnaryOp::Log &&
+        op.n_out == 1 &&
+        empty_after.m.type(empty_after.m.out(op, 0)).size() == 1)
+      ++scalar_log;
+  }
+  expect_count("empty N==0 throwing Log not scalarized", scalar_log, 0);
+  auto ec = compile(empty_after, false);
+  const Outcome eo = evaluate(*ec, {-2.0});
+  expect_true("empty N==0 negative param does not throw",
+              !eo.threw && !eo.threw_double);
+
+  // 3. Elementwise Binary consumer reads uniform vector via its scalar rep.
+  const Prog bin_before = build([](Builder& b) {
+    const ValueId th = b.param(Type::scalar());
+    const ValueId x = b.data(Type::vec(6), 0);
+    const ValueId z = b.constant_vec(std::vector<double>(6, 0.0));
+    const ValueId ev = b.unary(UnaryOp::Exp, add(b, z, th));
+    b.target_add(b.reduce(ReduceOp::Sum, mul(b, x, ev)));
+  });
+  Prog bin_after = bin_before;
+  pass_const_fold_and_licm(bin_after.m, bin_after.fn, PassOptions{});
+  pass_dce_and_cleanup(bin_after.m, bin_after.fn);
+  expect_count("binary consumer uniform exp vectorized op gone",
+               count_live_vec_unary(bin_after, /*only_exp=*/true), 0);
+  Prog bb = bin_before, ba = bin_after;
+  const std::vector<double> xd6 = {0.2, -0.4, 0.6, -0.8, 1.0, 0.3};
+  bb.m.data_pool = xd6;
+  ba.m.data_pool = xd6;
+  // Factoring exp'(th) out of the reduction sum shifts rounding by at most 1
+  // ULP (sum(x_i) * exp'(th) vs sum(x_i * exp'(th))).
+  check_parity("scalarize_uniform_vectors binary", bb, ba,
+               {{0.4}, {-0.7}, {1.2}}, 1e-15);
+}
+
 }  // namespace
 
 int main() {
@@ -4738,5 +4854,6 @@ int main() {
           {"poisson_o1_fold", test_poisson_o1_fold},
           {"wave4b_linalg_rewrites", test_wave4b_linalg_rewrites},
           {"logistic_log_identities", test_logistic_log_identities},
+          {"scalarize_uniform_vectors", test_scalarize_uniform_vectors},
       });
 }

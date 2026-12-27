@@ -768,6 +768,221 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   }
   return n;
 }
+
+// A runtime vector whose elements are provably identical (Broadcast of a
+// scalar, Copy/Reshape thereof, or a pure elementwise op whose operands are all
+// scalar or uniform vectors) can be evaluated once as a scalar at its
+// definition site. Scalar Extract and elementwise Binary/Ternary/Cmp/Select
+// consumers then read that scalar directly, leaving CheckIndex bounds checks
+// intact and letting DCE drop the redundant N-element vector chain.
+int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
+  const FunctionRole role = m.functions[fn_idx].role;
+  if (role == FunctionRole::FwdBwd) return 0;
+  const FnInfo& I = C.info(true);
+  const size_t n_orig_vals = m.types.size();
+  const size_t n_orig_ops = m.num_ops();
+
+  struct UniformInfo {
+    ValueId scalar{};  // existing or materialized scalar representative
+    OpId origin_op{};  // original vector defining op (valid in I.op_region)
+    OpId scalar_op{};  // newly created scalar op (if materialized by us)
+    uint8_t kind = 0;  // 0 = none, 1 = scalar ready, 2 = deferred recipe
+  };
+  vector<UniformInfo> info(n_orig_vals);
+
+  auto is_elemwise_recipe = [&](const Op& op) -> bool {
+    if (!pure_kind(m, op)) return false;
+    switch (op.kind) {
+      case OpKind::Unary:
+      case OpKind::Ternary:
+      case OpKind::Cmp:
+      case OpKind::Select:
+      case OpKind::Cast:
+        return true;
+      case OpKind::Binary:
+        return (BinaryOp)op.sub != BinaryOp::TripCount;
+      default:
+        return false;
+    }
+  };
+
+  auto is_uniform_or_scalar = [&](ValueId v) -> bool {
+    const int64_t nv = len(m, v);
+    if (nv == 1) return true;
+    return nv >= 2 && v.v < info.size() && info[v.v].kind != 0;
+  };
+
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.n_out != 1 || op.n_regions != 0 ||
+        (op.flags & (kEffect | kKeepUnread | kCompensated)) != 0)
+      continue;
+    const ValueId y = m.out(op, 0);
+    const int64_t ny = len(m, y);
+    if (ny < 2 || y.v >= info.size()) continue;
+    if (op.kind == OpKind::Broadcast && op.n_in == 1) {
+      const ValueId x = m.in(op, 0);
+      if (len(m, x) == 1 && m.type(x).elem == m.type(y).elem) {
+        info[y.v] = {x, I.def(x), I.def(x), 1};
+      }
+      continue;
+    }
+    if ((op.kind == OpKind::Copy || op.kind == OpKind::Reshape) &&
+        op.n_in == 1) {
+      const ValueId x = m.in(op, 0);
+      if (m.type(x).elem != m.type(y).elem) continue;
+      if (len(m, x) == 1) {
+        info[y.v] = {x, I.def(x), I.def(x), 1};
+      } else if (x.v < info.size() && info[x.v].kind != 0) {
+        info[y.v] = info[x.v];
+      }
+      continue;
+    }
+    if (is_elemwise_recipe(op) && op.n_in >= 1) {
+      bool all_ok = true;
+      for (int k = 0; all_ok && k < op.n_in; ++k)
+        all_ok = is_uniform_or_scalar(m.in(op, k));
+      if (all_ok) info[y.v] = {{}, oi, {}, 2};
+    }
+  }
+
+  // Fast exit when nothing in the function is a uniform runtime vector.
+  bool any_uniform = false;
+  for (const UniformInfo& u : info) {
+    if (u.kind != 0) {
+      any_uniform = true;
+      break;
+    }
+  }
+  if (!any_uniform) return 0;
+
+  const RegionId fn_body = m.functions[fn_idx].body;
+  auto crosses_loop = [&](OpId use_oi, OpId def_origin_oi) -> bool {
+    const RegionId def_r =
+        def_origin_oi.valid() ? I.op_region[def_origin_oi.v] : fn_body;
+    RegionId cur = I.op_region[use_oi.v];
+    while (cur.valid() && cur != def_r) {
+      const OpId owner = I.region_owner[cur.v];
+      if (!owner.valid()) break;
+      const OpKind ok = m.op(owner).kind;
+      if (ok == OpKind::For || ok == OpKind::While) return true;
+      cur = I.op_region[owner.v];
+    }
+    return false;
+  };
+
+  vector<std::pair<OpId, OpId>> inserts;  // (after original def_oi, new op)
+  auto materialize = [&](auto&& self, ValueId v) -> ValueId {
+    if (v.v >= info.size() || info[v.v].kind == 0) return {};
+    if (info[v.v].kind == 1) return info[v.v].scalar;
+    const OpId def_oi = info[v.v].origin_op;
+    // Copy op and operand IDs before add_value / add_op can reallocate.
+    const Op op = m.op(def_oi);
+    vector<ValueId> orig_ins;
+    orig_ins.reserve((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k) orig_ins.push_back(m.in(op, k));
+    vector<ValueId> s_ins;
+    s_ins.reserve(orig_ins.size());
+    for (ValueId ik : orig_ins) {
+      if (len(m, ik) == 1) {
+        s_ins.push_back(ik);
+      } else {
+        s_ins.push_back(self(self, ik));
+      }
+    }
+    const Type st = Type::scalar(m.type(v).elem);
+    const ValueId s_v = add_value(m, st);
+    const uint8_t s_flags = (uint8_t)(op.flags & ~kAdjOverwrite);
+    const OpId s_op =
+        add_op(m, op.kind, op.sub, s_ins, {s_v}, op.aux, op.law, s_flags);
+    inserts.push_back({def_oi, s_op});
+    info[v.v] = {s_v, def_oi, s_op, 1};
+    return s_v;
+  };
+
+  Remap rm;
+  int n = 0;
+  for (OpId oi : I.ops) {
+    const Op op = m.op(oi);
+    if (op.n_out != 1 || op.n_regions != 0 ||
+        (op.flags & (kEffect | kKeepUnread | kCompensated)) != 0)
+      continue;
+
+    // 1. Scalar Extract(uniform_vec, idx...) -> scalar representative.
+    //    CheckIndex is a separate op and stays untouched.
+    if (op.kind == OpKind::Extract && op.n_in >= 2) {
+      const ValueId out_v = m.out(op, 0);
+      const ValueId src_v = m.in(op, 0);
+      if (len(m, out_v) != 1 || len(m, src_v) < 2 || src_v.v >= info.size() ||
+          info[src_v.v].kind == 0 || m.type(out_v).elem != m.type(src_v).elem)
+        continue;
+      const bool active = I.act(src_v);
+      const bool xloop = crosses_loop(oi, info[src_v.v].origin_op);
+      if (xloop && active && role == FunctionRole::Callback) continue;
+      const ValueId s_v = materialize(materialize, src_v);
+      if (!s_v.valid()) continue;
+      if (xloop && active && info[src_v.v].scalar_op.valid())
+        m.or_op_flags(info[src_v.v].scalar_op, kRequiresCompensatedAdjoint);
+      rm.set(out_v, s_v);
+      ++n;
+      continue;
+    }
+
+    // 2. Elementwise Binary/Ternary/Cmp/Select operand scalarization.
+    int count = 0;
+    switch (op.kind) {
+      case OpKind::Binary:
+        if ((BinaryOp)op.sub == BinaryOp::TripCount) continue;
+        count = 2;
+        break;
+      case OpKind::Ternary:
+      case OpKind::Select:
+        count = 3;
+        break;
+      case OpKind::Cmp:
+        count = 2;
+        break;
+      default:
+        continue;
+    }
+    const uint32_t first_in = op.first_in;
+    for (int k = 0; k < count; ++k) {
+      const ValueId v = m.operands[first_in + (uint32_t)k];
+      if (len(m, v) < 2 || v.v >= info.size() || info[v.v].kind == 0) continue;
+      const bool active = I.act(v);
+      const bool xloop = crosses_loop(oi, info[v.v].origin_op);
+      if (xloop && active && role == FunctionRole::Callback) continue;
+      const ValueId s_v = materialize(materialize, v);
+      if (!s_v.valid()) continue;
+      if (xloop && active && info[v.v].scalar_op.valid())
+        m.or_op_flags(info[v.v].scalar_op, kRequiresCompensatedAdjoint);
+      m.operands[first_in + (uint32_t)k] = s_v;
+      ++n;
+    }
+  }
+
+  if (!inserts.empty()) {
+    vector<OpId> after(n_orig_ops);
+    for (const auto& [before_op, new_op] : inserts) {
+      if (before_op.v >= after.size()) after.resize(before_op.v + 1);
+      after[before_op.v] = new_op;
+    }
+    vector<RegionId> regions;
+    walk_regions(m, fn_body, [&](RegionId r) { regions.push_back(r); });
+    for (RegionId r : regions) {
+      vector<OpId> ops;
+      ops.reserve(m.region(r).ops.size() + inserts.size());
+      for (OpId oi : m.region(r).ops) {
+        ops.push_back(oi);
+        if (oi.v < after.size() && after[oi.v].valid())
+          ops.push_back(after[oi.v]);
+      }
+      m.region(r).ops = std::move(ops);
+    }
+  }
+  if (n > 0) apply_remap(m, fn_idx, rm);
+  return n;
+}
 }  // namespace
 namespace pass_detail {
 // ---------------------------------------------------------------------------
@@ -2258,6 +2473,7 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
       changed += C.changed(algebraic_identities(m, fn_idx, C, opt, stats));
       changed += C.changed(fold_constants(m, fn_idx, C, opt, stats));
       changed += C.changed(scalarize_uniform_constants(m, fn_idx, C));
+      changed += C.changed(scalarize_uniform_vectors(m, fn_idx, C));
       const int dead = dead_code(m, fn_idx, C);
       if (stats) stats->ops_removed += dead;
     }
