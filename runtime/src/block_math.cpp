@@ -19,10 +19,12 @@
 #include <stan/math/prim/fun/multiply_log.hpp>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <utility>
 
 namespace stanli {
 
@@ -75,116 +77,68 @@ inline bool buffers_overlap(const double* a, const double* b, int nb) noexcept {
   return lt(a, b + nb) && lt(b, a + nb);
 }
 
-// Run a unary block helper safely over overlapping (in-place or shifted)
-// buffers of arbitrary length nb by staging kB-lane chunks in memmove order.
+// Run a unary/binary/ternary block helper safely over overlapping buffers by
+// staging kB-lane chunks in memmove order, or a full temp buffer on opposing
+// overlaps (possible only when multiple inputs exist).
+template <typename Fn, size_t... Is>
+inline void run_nary_overlap(const double* const (&ins)[sizeof...(Is)],
+                             double* out, int nb, Fn fn,
+                             std::index_sequence<Is...>) noexcept {
+  const std::less<const double*> lt{};
+  bool rev = false, fwd = false;
+  for (const double* p : ins) {
+    if (buffers_overlap(p, out, nb)) {
+      rev |= lt(p, out);
+      fwd |= lt(out, p);
+    }
+  }
+  if constexpr (sizeof...(Is) > 1) {
+    if (rev && fwd) {
+      alignas(64) double stack_tmp[512];
+      double* heap_tmp =
+          nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
+      double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
+      fn(ins[Is]..., tmp, nb);
+      std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
+      delete[] heap_tmp;
+      return;
+    }
+  }
+  alignas(64) double s[sizeof...(Is)][kB];
+  auto stage = [&](int off, int m) {
+    (std::memcpy(s[Is], ins[Is] + off, static_cast<size_t>(m) * sizeof(double)),
+     ...);
+    fn(s[Is]..., out + off, m);
+  };
+  if (rev) {
+    for (int end = nb; end > 0;) {
+      const int off = end > kB ? end - kB : 0;
+      stage(off, end - off);
+      end = off;
+    }
+  } else {
+    for (int off = 0; off < nb; off += kB)
+      stage(off, (nb - off) < kB ? (nb - off) : kB);
+  }
+}
+
 template <typename Fn>
 inline void run_unary_overlap(const double* in, double* out, int nb,
                               Fn fn) noexcept {
-  alignas(64) double saved[kB];
-  const std::less<const double*> lt{};
-  if (lt(in, out)) {
-    for (int end = nb; end > 0;) {
-      const int off = end > kB ? end - kB : 0;
-      const int m = end - off;
-      std::memcpy(saved, in + off, static_cast<size_t>(m) * sizeof(double));
-      fn(saved, out + off, m);
-      end = off;
-    }
-  } else {
-    for (int off = 0; off < nb; off += kB) {
-      const int m = (nb - off) < kB ? (nb - off) : kB;
-      std::memcpy(saved, in + off, static_cast<size_t>(m) * sizeof(double));
-      fn(saved, out + off, m);
-    }
-  }
+  run_nary_overlap({in}, out, nb, fn, std::make_index_sequence<1>{});
 }
 
-// Run a binary block helper safely over overlapping buffers of arbitrary
-// length nb by staging kB-lane chunks in memmove order. When out lies between
-// a and b (opposing overlaps), stage the entire output in a temp buffer first.
 template <typename Fn>
 inline void run_binary_overlap(const double* a, const double* b, double* out,
-                               int nb, Fn fn) {
-  const std::less<const double*> lt{};
-  const bool ov_a = buffers_overlap(a, out, nb);
-  const bool ov_b = buffers_overlap(b, out, nb);
-  const bool rev_a = ov_a && lt(a, out);
-  const bool rev_b = ov_b && lt(b, out);
-  const bool fwd_a = ov_a && lt(out, a);
-  const bool fwd_b = ov_b && lt(out, b);
-  if ((rev_a || rev_b) && (fwd_a || fwd_b)) {
-    alignas(64) double stack_tmp[512];
-    double* heap_tmp = nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
-    double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
-    fn(a, b, tmp, nb);
-    std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
-    delete[] heap_tmp;
-    return;
-  }
-  alignas(64) double sa[kB];
-  alignas(64) double sb[kB];
-  const bool rev = rev_a || rev_b;
-  if (rev) {
-    for (int end = nb; end > 0;) {
-      const int off = end > kB ? end - kB : 0;
-      const int m = end - off;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, out + off, m);
-      end = off;
-    }
-  } else {
-    for (int off = 0; off < nb; off += kB) {
-      const int m = (nb - off) < kB ? (nb - off) : kB;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, out + off, m);
-    }
-  }
+                               int nb, Fn fn) noexcept {
+  run_nary_overlap({a, b}, out, nb, fn, std::make_index_sequence<2>{});
 }
 
-// Run a ternary block helper safely over overlapping buffers by staging kB-lane
-// chunks in memmove order, or a full temp buffer on opposing overlaps.
 template <typename Fn>
 inline void run_ternary_overlap(const double* a, const double* b,
-                                const double* c, double* out, int nb, Fn fn) {
-  const std::less<const double*> lt{};
-  const bool ov_a = buffers_overlap(a, out, nb);
-  const bool ov_b = buffers_overlap(b, out, nb);
-  const bool ov_c = buffers_overlap(c, out, nb);
-  const bool rev =
-      (ov_a && lt(a, out)) || (ov_b && lt(b, out)) || (ov_c && lt(c, out));
-  const bool fwd =
-      (ov_a && lt(out, a)) || (ov_b && lt(out, b)) || (ov_c && lt(out, c));
-  if (rev && fwd) {
-    alignas(64) double stack_tmp[512];
-    double* heap_tmp = nb > 512 ? new double[static_cast<size_t>(nb)] : nullptr;
-    double* tmp = nb <= 512 ? stack_tmp : heap_tmp;
-    fn(a, b, c, tmp, nb);
-    std::memcpy(out, tmp, static_cast<size_t>(nb) * sizeof(double));
-    delete[] heap_tmp;
-    return;
-  }
-  alignas(64) double sa[kB], sb[kB], sc[kB];
-  if (rev) {
-    for (int end = nb; end > 0;) {
-      const int off = end > kB ? end - kB : 0;
-      const int m = end - off;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sc, c + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, sc, out + off, m);
-      end = off;
-    }
-  } else {
-    for (int off = 0; off < nb; off += kB) {
-      const int m = (nb - off) < kB ? (nb - off) : kB;
-      std::memcpy(sa, a + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sb, b + off, static_cast<size_t>(m) * sizeof(double));
-      std::memcpy(sc, c + off, static_cast<size_t>(m) * sizeof(double));
-      fn(sa, sb, sc, out + off, m);
-    }
-  }
+                                const double* c, double* out, int nb,
+                                Fn fn) noexcept {
+  run_nary_overlap({a, b, c}, out, nb, fn, std::make_index_sequence<3>{});
 }
 
 // Unified Tier-1 JIT unary dispatch: checks dispatch_op() first, then stages
@@ -379,6 +333,24 @@ STANLI_BLOCK_ALWAYS_INLINE void run_unary_simple(const double* in, double* out,
   }
   STANLI_LANES
   for (int i = 0; i < nb; ++i) out[i] = LaneFn(in[i]);
+}
+
+// Write a lane function directly when `first` is true, or merge lanes with
+// `x[i] >= Lo` otherwise (used by block_lgamma and block_digamma).
+template <double (*LaneFn)(double), int Lo>
+STANLI_BLOCK_ALWAYS_INLINE void merge_ge_chunk(const double* x, double* y,
+                                               int m, bool& first) noexcept {
+  if (first) {
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) y[i] = LaneFn(x[i]);
+    first = false;
+  } else {
+    STANLI_LANES
+    for (int i = 0; i < m; ++i) {
+      const double v = LaneFn(x[i]);
+      y[i] = x[i] >= static_cast<double>(Lo) ? v : y[i];
+    }
+  }
 }
 
 // Span runner over in[0, n) in chunks of kB lanes.
@@ -858,31 +830,8 @@ STANLI_BLOCK_NOINLINE void block_lgamma(const double* in, double* out,
 #endif
       first = false;
     }
-    if (mid) {
-      if (first) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) y[i] = lgamma_lane_mid(x[i]);
-      } else {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = lgamma_lane_mid(x[i]);
-          y[i] = x[i] >= 2.0 ? v : y[i];
-        }
-      }
-      first = false;
-    }
-    if (big) {
-      if (first) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) y[i] = lgamma_lane_big(x[i]);
-      } else {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = lgamma_lane_big(x[i]);
-          y[i] = x[i] >= 8.0 ? v : y[i];
-        }
-      }
-    }
+    if (mid) merge_ge_chunk<lgamma_lane_mid, 2>(x, y, m, first);
+    if (big) merge_ge_chunk<lgamma_lane_big, 8>(x, y, m, first);
     if (other) {
       for (int i = 0; i < m; ++i) {
         const double v = x[i];
@@ -981,18 +930,7 @@ STANLI_BLOCK_NOINLINE void block_digamma(const double* in, double* out,
       for (int i = 0; i < m; ++i) y[i] = digamma_lane_small(x[i]);
       first = false;
     }
-    if (big) {
-      if (first) {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) y[i] = digamma_lane_big(x[i]);
-      } else {
-        STANLI_LANES
-        for (int i = 0; i < m; ++i) {
-          const double v = digamma_lane_big(x[i]);
-          y[i] = x[i] >= 2.0 ? v : y[i];
-        }
-      }
-    }
+    if (big) merge_ge_chunk<digamma_lane_big, 2>(x, y, m, first);
     if (other) {
       for (int i = 0; i < m; ++i) {
         const double v = x[i];

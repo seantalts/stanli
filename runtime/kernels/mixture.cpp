@@ -192,6 +192,13 @@ void scatter_tile(const RowsOf& w, const double* tile, int64_t r0, int64_t n,
   }
 }
 
+// Return `stack`, resizing and returning `heap` when K exceeds the stack tile.
+double* tile_buf(double* stack, std::vector<double>& heap, int64_t K) {
+  if (K <= ir::kShortLseMaxLen) return stack;
+  heap.resize((size_t)(kTileRows * K));
+  return heap.data();
+}
+
 // Rows [lo, hi), with every operand in a local: a lambda's captures would
 // be loaded again after each store.
 void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
@@ -219,11 +226,7 @@ void rows_fwd(const RowsOf w, const double* in, double* out, int64_t lo,
   }
   alignas(64) double stack_tile[kTileRows * ir::kShortLseMaxLen];
   std::vector<double> heap_tile;
-  double* tile = stack_tile;
-  if (w.K > ir::kShortLseMaxLen) {
-    heap_tile.resize((size_t)(kTileRows * w.K));
-    tile = heap_tile.data();
-  }
+  double* tile = tile_buf(stack_tile, heap_tile, w.K);
   for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
     const int64_t n = std::min(kTileRows, hi - r0);
     gather_tile(w, in, r0, n, tile);
@@ -275,14 +278,8 @@ void rows_bwd(const RowsOf w, const double* in, const double* out,
   alignas(64) double stack_xt[kTileRows * ir::kShortLseMaxLen],
       stack_ct[kTileRows * ir::kShortLseMaxLen];
   std::vector<double> heap_xt, heap_ct;
-  double* xt = stack_xt;
-  double* ct = stack_ct;
-  if (w.K > ir::kShortLseMaxLen) {
-    heap_xt.resize((size_t)(kTileRows * w.K));
-    heap_ct.resize(heap_xt.size());
-    xt = heap_xt.data();
-    ct = heap_ct.data();
-  }
+  double* xt = tile_buf(stack_xt, heap_xt, w.K);
+  double* ct = tile_buf(stack_ct, heap_ct, w.K);
   for (int64_t r0 = lo; r0 < hi; r0 += kTileRows) {
     const int64_t n = std::min(kTileRows, hi - r0);
     gather_tile(w, in, r0, n, xt);
