@@ -174,27 +174,95 @@ void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
 // ============================================================================
 // Vector V overload (sequential filter): general / fixed-size Eigen path
 // ============================================================================
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_DLM_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STANLI_DLM_NOINLINE __declspec(noinline)
+#else
+#define STANLI_DLM_NOINLINE
+#endif
+
 // For tiny n <= 4 (e.g. 3x3 Kalman filters run thousands of steps per grad),
 // avoid eigen_dgemm_into's packing/call overhead without pulling in extra
-// Eigen generic_product_impl instantiations.
-inline void dlm_sq_gemm_into(double* out, int64_t n, const double* a,
-                             bool trans_a, const double* b, bool trans_b,
-                             double beta) {
+// Eigen generic_product_impl instantiations. Out-of-line with unroll disabled
+// to keep code size tiny across vec_forward and vec_backward.
+STANLI_DLM_NOINLINE void dlm_sq_gemm_into(double* out, int64_t n,
+                                          const double* a, bool trans_a,
+                                          const double* b, bool trans_b,
+                                          double beta) {
   if (n <= 4) {
+    const int64_t sa_i = trans_a ? n : 1;
+    const int64_t sa_k = trans_a ? 1 : n;
+    const int64_t sb_k = trans_b ? n : 1;
+    const int64_t sb_j = trans_b ? 1 : n;
     for (int64_t j = 0; j < n; ++j) {
+      const double* bj = b + j * sb_j;
+      double* oj = out + j * n;
       for (int64_t i = 0; i < n; ++i) {
+        const double* ai = a + i * sa_i;
         double s = 0.0;
-        for (int64_t k = 0; k < n; ++k) {
-          const double av = trans_a ? a[k + i * n] : a[i + k * n];
-          const double bv = trans_b ? b[j + k * n] : b[k + j * n];
-          s += av * bv;
-        }
-        out[i + j * n] = (beta == 0.0) ? s : (beta * out[i + j * n] + s);
+        for (int64_t k = 0; k < n; ++k) s += ai[k * sa_k] * bj[k * sb_k];
+        oj[i] = (beta == 0.0) ? s : (beta * oj[i] + s);
       }
     }
     return;
   }
   eigen_dgemm_into(out, n, n, n, a, n, trans_a, b, n, trans_b, 1.0, beta);
+}
+
+STANLI_DLM_NOINLINE void accum_vec_inplace(double* dst, const double* src,
+                                           int64_t len) {
+  for (int64_t i = 0; i < len; ++i) dst[i] += src[i];
+}
+
+STANLI_DLM_NOINLINE void sym_vec_into(double* dst, const double* src, int64_t n,
+                                      double scale) {
+  for (int64_t j = 0; j < n; ++j) {
+    for (int64_t i = 0; i < n; ++i) {
+      dst[i + j * n] = scale * (src[i + j * n] + src[j + i * n]);
+    }
+  }
+}
+
+STANLI_DLM_NOINLINE void rank1_vec_add(double* dst, int64_t n, const double* a,
+                                       const double* b, double scale,
+                                       bool scale_product = false) {
+  if (scale == 1.0) {
+    for (int64_t j = 0; j < n; ++j) {
+      const double bj = b[j];
+      for (int64_t i = 0; i < n; ++i) dst[i + j * n] += a[i] * bj;
+    }
+    return;
+  }
+  if (scale_product) {
+    for (int64_t j = 0; j < n; ++j) {
+      const double bj = b[j];
+      for (int64_t i = 0; i < n; ++i) dst[i + j * n] += scale * (a[i] * bj);
+    }
+    return;
+  }
+  for (int64_t j = 0; j < n; ++j) {
+    const double bj = b[j];
+    for (int64_t i = 0; i < n; ++i) dst[i + j * n] += (scale * a[i]) * bj;
+  }
+}
+
+STANLI_DLM_NOINLINE void dlm_sq_gemv_into(double* dst, int64_t n,
+                                          const double* a, bool trans_a,
+                                          const double* x) {
+  if (!trans_a) {
+    for (int64_t i = 0; i < n; ++i) dst[i] = 0.0;
+    for (int64_t j = 0; j < n; ++j) {
+      const double xj = x[j];
+      for (int64_t i = 0; i < n; ++i) dst[i] += a[i + j * n] * xj;
+    }
+  } else {
+    for (int64_t j = 0; j < n; ++j) {
+      double s = 0.0;
+      for (int64_t i = 0; i < n; ++i) s += a[i + j * n] * x[i];
+      dst[j] = s;
+    }
+  }
 }
 
 template <int N>
@@ -235,23 +303,25 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
       stash += nn;
     }
 
-    p.noalias() = G * m;
-    m = p;
+    dlm_sq_gemv_into(p.data(), n, G.data(), false, m.data());
+    std::memcpy(m.data(), p.data(), static_cast<size_t>(n) * sizeof(double));
     dlm_sq_gemm_into(tmp_nn.data(), n, G.data(), false, C.data(), false, 0.0);
     dlm_sq_gemm_into(R_mat.data(), n, tmp_nn.data(), false, G.data(), true,
                      0.0);
     symmetrize_inplace(R_mat);
-    C.noalias() = R_mat + W;
+    std::memcpy(C.data(), R_mat.data(),
+                static_cast<size_t>(nn) * sizeof(double));
+    accum_vec_inplace(C.data(), W.data(), nn);
 
     for (int64_t j = 0; j < r; ++j) {
       const auto Fj = F.col(j);
       const double f = Fj.dot(m);
-      p.noalias() = C * Fj;
+      dlm_sq_gemv_into(p.data(), n, C.data(), false, Fj.data());
       const double Q = Fj.dot(p) + V(j);
       if (i == 0) stanli::checks::check_positive(kDlmFn, "Q0", Q);
       const double Q_inv = 1.0 / Q;
       const double e = y(j, i) - f;
-      A.noalias() = p * Q_inv;
+      for (int64_t k = 0; k < n; ++k) A[k] = p[k] * Q_inv;
 
       if (need_stash) {
         std::memcpy(stash, m.data(), static_cast<size_t>(n) * sizeof(double));
@@ -267,9 +337,8 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
       }
 
       if (i + 1 < T || j + 1 < r) {
-        m.noalias() += A * e;
-        tmp_nn.noalias() = A * A.transpose();
-        C.noalias() -= Q * tmp_nn;
+        for (int64_t k = 0; k < n; ++k) m[k] += A[k] * e;
+        rank1_vec_add(C.data(), n, A.data(), A.data(), -Q, true);
         symmetrize_inplace(C);
       }
       lp -= 0.5 * (std::log(Q) + (e * e) * Q_inv);
@@ -322,8 +391,9 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
         y_adj(j, i) += bar_e;
         bar_m.noalias() -= bar_e * F.col(j);
       }
-      tmp_n.noalias() = G.transpose() * bar_m;
-      bar_m = tmp_n;
+      dlm_sq_gemv_into(tmp_n.data(), n, G.data(), true, bar_m.data());
+      std::memcpy(bar_m.data(), tmp_n.data(),
+                  static_cast<size_t>(n) * sizeof(double));
     }
     return;
   }
@@ -369,16 +439,15 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
       double bar_e = (h * Q_inv) * (2.0 * e);
       double bar_Qinv = h * (e * e);
 
-      S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
-      tmp_n.noalias() = S_C * A_j;
+      sym_vec_into(S_C.data(), bar_C.data(), n, 0.5);
+      dlm_sq_gemv_into(tmp_n.data(), n, S_C.data(), false, A_j.data());
       bar_Q -= A_j.dot(tmp_n);
-      bar_A.noalias() = (-2.0 * Q) * tmp_n;
-
-      bar_A.noalias() += e * bar_m;
+      for (int64_t k = 0; k < n; ++k)
+        bar_A[k] = (-2.0 * Q) * tmp_n[k] + e * bar_m[k];
       bar_e += A_j.dot(bar_m);
 
-      tmp_n.noalias() = C_j * Fj;
-      bar_p.noalias() = bar_A * Q_inv;
+      dlm_sq_gemv_into(tmp_n.data(), n, C_j.data(), false, Fj.data());
+      for (int64_t k = 0; k < n; ++k) bar_p[k] = bar_A[k] * Q_inv;
       bar_Qinv += bar_A.dot(tmp_n);
 
       if (need_y) y_adj(j, i) += bar_e;
@@ -387,47 +456,54 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
       bar_Q -= bar_Qinv / (Q * Q);
       bar_V(j) += bar_Q;
 
-      bar_F.col(j).noalias() += C_j * bar_p;
-      bar_F.col(j).noalias() += (2.0 * bar_Q) * tmp_n;
-      bar_F.col(j).noalias() += bar_f * m_j;
+      dlm_sq_gemv_into(tmp_n.data(), n, C_j.data(), false, bar_p.data());
+      double* bar_Fj = bar_F.data() + j * n;
+      for (int64_t k = 0; k < n; ++k) bar_Fj[k] += tmp_n[k];
+      dlm_sq_gemv_into(tmp_n.data(), n, C_j.data(), false, Fj.data());
+      for (int64_t k = 0; k < n; ++k)
+        bar_Fj[k] += (2.0 * bar_Q) * tmp_n[k] + bar_f * m_j[k];
 
-      bar_C = S_C;
-      bar_C.noalias() += bar_p * Fj.transpose();
-      bar_C.noalias() += (bar_Q * Fj) * Fj.transpose();
-      bar_m.noalias() += bar_f * Fj;
+      std::memcpy(bar_C.data(), S_C.data(),
+                  static_cast<size_t>(nn) * sizeof(double));
+      rank1_vec_add(bar_C.data(), n, bar_p.data(), Fj.data(), 1.0);
+      rank1_vec_add(bar_C.data(), n, Fj.data(), Fj.data(), bar_Q);
+      for (int64_t k = 0; k < n; ++k) bar_m[k] += bar_f * Fj[k];
     }
 
     const Eigen::Map<const VecN> m_prev(step_base, n);
     const Eigen::Map<const MatNN> C_prev(step_base + n, n, n);
-    bar_W.noalias() += bar_C;
-    tmp_nn.noalias() = bar_C + bar_C.transpose();
+    accum_vec_inplace(bar_W.data(), bar_C.data(), nn);
+    sym_vec_into(tmp_nn.data(), bar_C.data(), n, 1.0);
     dlm_sq_gemm_into(tmp_nn2.data(), n, G.data(), false, C_prev.data(), false,
                      0.0);
     dlm_sq_gemm_into(bar_G.data(), n, tmp_nn.data(), false, tmp_nn2.data(),
                      false, 1.0);
-    bar_G.noalias() += bar_m * m_prev.transpose();
+    rank1_vec_add(bar_G.data(), n, bar_m.data(), m_prev.data(), 1.0);
 
     dlm_sq_gemm_into(tmp_nn.data(), n, G.data(), true, bar_C.data(), false,
                      0.0);
     dlm_sq_gemm_into(bar_C.data(), n, tmp_nn.data(), false, G.data(), false,
                      0.0);
-    tmp_n.noalias() = G.transpose() * bar_m;
-    bar_m = tmp_n;
+    dlm_sq_gemv_into(tmp_n.data(), n, G.data(), true, bar_m.data());
+    std::memcpy(bar_m.data(), tmp_n.data(),
+                static_cast<size_t>(n) * sizeof(double));
   }
 
   double* p = packed_adj_ptr;
-  Eigen::Map<MatNR>(p, n, r).noalias() += bar_F;
+  accum_vec_inplace(p, bar_F.data(), n * r);
   p += n * r;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_G;
+  accum_vec_inplace(p, bar_G.data(), nn);
   p += nn;
-  Eigen::Map<Eigen::VectorXd>(p, r).noalias() += bar_V;
+  accum_vec_inplace(p, bar_V.data(), r);
   p += r;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_W;
+  accum_vec_inplace(p, bar_W.data(), nn);
   p += nn;
-  Eigen::Map<VecN>(p, n).noalias() += bar_m;
+  accum_vec_inplace(p, bar_m.data(), n);
   p += n;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_C;
+  accum_vec_inplace(p, bar_C.data(), nn);
 }
+
+#undef STANLI_DLM_NOINLINE
 
 }  // namespace
 

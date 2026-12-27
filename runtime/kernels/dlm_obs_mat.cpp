@@ -10,6 +10,37 @@ namespace stanli {
 namespace dlm {
 namespace {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define STANLI_DLM_MAT_NOINLINE __attribute__((noinline))
+#elif defined(_MSC_VER)
+#define STANLI_DLM_MAT_NOINLINE __declspec(noinline)
+#else
+#define STANLI_DLM_MAT_NOINLINE
+#endif
+
+STANLI_DLM_MAT_NOINLINE void accum_mat_inplace(double* dst, const double* src,
+                                               int64_t len) {
+  for (int64_t i = 0; i < len; ++i) dst[i] += src[i];
+}
+
+STANLI_DLM_MAT_NOINLINE void sym_add_t_mat(double* dst, const double* src,
+                                           int64_t n, double scale) {
+  for (int64_t j = 0; j < n; ++j) {
+    for (int64_t i = 0; i < n; ++i) {
+      dst[i + j * n] = scale * (src[i + j * n] + src[j + i * n]);
+    }
+  }
+}
+
+STANLI_DLM_MAT_NOINLINE void rank1_mat_add(double* dst, int64_t m, int64_t n,
+                                           const double* a, const double* b,
+                                           double scale) {
+  for (int64_t j = 0; j < n; ++j) {
+    const double bj = b[j];
+    for (int64_t i = 0; i < m; ++i) dst[i + j * m] += (scale * a[i]) * bj;
+  }
+}
+
 [[noreturn]] void throw_inverse_spd_not_pd_1x1(double q) {
   if (q < 0.0) {
     stanli::checks::throw_domain_error("invese_spd",
@@ -396,55 +427,72 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
     bar_e.noalias() = v - out_adj * u_t;
     if (need_y) y_adj.col(t).noalias() += bar_e;
 
-    S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
-    bar_P.noalias() = bar_m * u_t.transpose();
     if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
+      sym_add_t_mat(S_C.data(), bar_C.data(), n, 0.5);
+      for (int64_t j = 0; j < r; ++j) {
+        const double uj = u_t[j];
+        for (int64_t i = 0; i < n; ++i) bar_P(i, j) = bar_m[i] * uj;
+      }
       eigen_dgemm_into(tmp_nr.data(), n, r, n, S_C.data(), n, false, A_t.data(),
                        n, false, 1.0, 0.0);
-      bar_P.noalias() -= 2.0 * tmp_nr;
+      for (int64_t k = 0; k < n * r; ++k)
+        bar_P.data()[k] -= 2.0 * tmp_nr.data()[k];
 
       eigen_dgemm_into(tmp_rn.data(), r, n, n, A_t.data(), n, true,
                        bar_C.data(), n, false, 1.0, 0.0);
       eigen_dgemm_into(M.data(), r, r, n, tmp_rn.data(), r, false, A_t.data(),
                        n, false, 1.0, 0.0);
+      for (int64_t j = 0; j < r; ++j) {
+        const double uj = u_t[j];
+        const double vj = v[j];
+        for (int64_t i = 0; i < r; ++i) {
+          bar_Q(i, j) = h * Q_inv(i, j) - h * (u_t[i] * uj) -
+                        0.5 * (v[i] * uj + u_t[i] * vj) + M(j, i);
+        }
+      }
+      accum_mat_inplace(bar_V.data(), bar_Q.data(), rr);
+      sym_add_t_mat(bar_Q_2sym.data(), bar_Q.data(), r, 1.0);
     } else {
+      S_C.noalias() = 0.5 * (bar_C + bar_C.transpose());
+      bar_P.noalias() = bar_m * u_t.transpose();
       tmp_nr.noalias() = S_C * A_t;
       bar_P.noalias() -= 2.0 * tmp_nr;
 
       tmp_rn.noalias() = A_t.transpose() * bar_C;
       M.noalias() = tmp_rn * A_t;
-    }
-    bar_Q.noalias() = h * Q_inv;
-    bar_Q.noalias() -= h * (u_t * u_t.transpose());
-    bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
-    bar_Q.noalias() += M.transpose();
-    bar_V.noalias() += bar_Q;
+      bar_Q.noalias() = h * Q_inv;
+      bar_Q.noalias() -= h * (u_t * u_t.transpose());
+      bar_Q.noalias() -= 0.5 * (v * u_t.transpose() + u_t * v.transpose());
+      bar_Q.noalias() += M.transpose();
+      bar_V.noalias() += bar_Q;
 
-    bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
+      bar_Q_2sym.noalias() = bar_Q + bar_Q.transpose();
+    }
     if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
       eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false,
                        bar_Q_2sym.data(), r, false, 1.0, 0.0);
-      tmp_nr.noalias() += bar_P;
+      accum_mat_inplace(tmp_nr.data(), bar_P.data(), n * r);
       eigen_dgemm_into(bar_F.data(), n, r, n, R_t.data(), n, false,
                        tmp_nr.data(), n, false, 1.0, 1.0);
-      bar_F.noalias() -= a_t * bar_e.transpose();
+      rank1_mat_add(bar_F.data(), n, r, a_t.data(), bar_e.data(), -1.0);
 
       bar_a.noalias() = bar_m - F * bar_e;
 
       eigen_dgemm_into(tmp_nr.data(), n, r, r, F.data(), n, false, bar_Q.data(),
                        r, false, 1.0, 0.0);
-      tmp_nr.noalias() += bar_P;
-      bar_R = bar_C;
+      accum_mat_inplace(tmp_nr.data(), bar_P.data(), n * r);
+      std::memcpy(bar_R.data(), bar_C.data(),
+                  static_cast<size_t>(nn) * sizeof(double));
       eigen_dgemm_into(bar_R.data(), n, n, r, tmp_nr.data(), n, false, F.data(),
                        n, true, 1.0, 1.0);
-      bar_W.noalias() += bar_R;
+      accum_mat_inplace(bar_W.data(), bar_R.data(), nn);
 
-      tmp_nn.noalias() = bar_R + bar_R.transpose();
+      sym_add_t_mat(tmp_nn.data(), bar_R.data(), n, 1.0);
       eigen_dgemm_into(tmp_nn2.data(), n, n, n, G.data(), n, false, C_t.data(),
                        n, false, 1.0, 0.0);
       eigen_dgemm_into(bar_G.data(), n, n, n, tmp_nn.data(), n, false,
                        tmp_nn2.data(), n, false, 1.0, 1.0);
-      bar_G.noalias() += bar_a * m_t.transpose();
+      rank1_mat_add(bar_G.data(), n, n, bar_a.data(), m_t.data(), 1.0);
 
       eigen_dgemm_into(tmp_nn.data(), n, n, n, G.data(), n, true, bar_R.data(),
                        n, false, 1.0, 0.0);
@@ -476,18 +524,20 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
   }
 
   double* p = packed_adj_ptr;
-  Eigen::Map<MatNR>(p, n, r).noalias() += bar_F;
+  accum_mat_inplace(p, bar_F.data(), n * r);
   p += n * r;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_G;
+  accum_mat_inplace(p, bar_G.data(), nn);
   p += nn;
-  Eigen::Map<MatRR>(p, r, r).noalias() += bar_V;
+  accum_mat_inplace(p, bar_V.data(), rr);
   p += rr;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_W;
+  accum_mat_inplace(p, bar_W.data(), nn);
   p += nn;
-  Eigen::Map<VecN>(p, n).noalias() += bar_m;
+  accum_mat_inplace(p, bar_m.data(), n);
   p += n;
-  Eigen::Map<MatNN>(p, n, n).noalias() += bar_C;
+  accum_mat_inplace(p, bar_C.data(), nn);
 }
+
+#undef STANLI_DLM_MAT_NOINLINE
 
 }  // namespace
 
