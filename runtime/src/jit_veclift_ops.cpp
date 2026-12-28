@@ -1183,7 +1183,8 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
   return u == UnaryOp::Lgamma || u == UnaryOp::InvLogit ||
-         has_inline_unary_pullback(u);
+         u == UnaryOp::Expm1 || u == UnaryOp::Phi || u == UnaryOp::InvPhi ||
+         u == UnaryOp::Log1pExp || has_inline_unary_pullback(u);
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
@@ -1198,6 +1199,36 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
     const Value a = acc();
     const Value dg = call_nomem((const void*)&digamma_pure, kSigUnary, {x()});
     return b().add(a, b().mul(s, dg));
+  }
+  if (u == UnaryOp::Log1pExp) {
+    const Value sl =
+        call_nomem((const void*)&log1p_exp_slope, kSigUnary, {x()});
+    return b().add(acc(), b().mul(s, sl));
+  }
+  if (u == UnaryOp::Expm1) {
+    // OP_EXPM1 row: seed * (y > -0.5 ? y + 1.0 : std::exp(x)).
+    const Value rx = x(), ry = y();
+    const auto hot = block({});
+    const auto cold = block({}, true);
+    const auto join = block({Type::F64});
+    b().br_cond(b().cmp(Cond::Gt, ry, cf(-0.5)), hot, {}, cold, {});
+    b().set_block(hot);
+    b().br(join, {b().add(ry, cf(1.0))});
+    b().set_block(cold);
+    b().br(join, {call_nomem((const void*)&cold_std_exp, kSigUnary, {rx})});
+    b().set_block(join);
+    return b().add(acc(), b().mul(s, b().param(join, 0)));
+  }
+  if (u == UnaryOp::Phi) {
+    const Value rx = x();
+    const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
+    return b().add(acc(),
+                   b().mul(b().mul(s, cf(block_math::kPhiInvSqrtTwoPi)), ex));
+  }
+  if (u == UnaryOp::InvPhi) {
+    const Value ry = y();
+    const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
+    return b().add(acc(), b().mul(s, b().mul(cf(block_math::kSqrtTwoPi), ex)));
   }
   if (u == UnaryOp::InvLogit) {
     const Value a = acc(), rx = x(), ry = y();
@@ -1394,17 +1425,6 @@ bool Emitter::lower_adj_accum(const Op& op) {
         store_adj(c, b().add(ow ? cf(0.0) : load_adj(c), delta));
         return true;
       };
-      if (u == UnaryOp::Phi) {
-        const Value rx = get(x);
-        const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
-        return add_delta(
-            b().mul(b().mul(rs, cf(block_math::kPhiInvSqrtTwoPi)), ex));
-      }
-      if (u == UnaryOp::InvPhi) {
-        const Value ry = get(y);
-        const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
-        return add_delta(b().mul(rs, b().mul(cf(block_math::kSqrtTwoPi), ex)));
-      }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
         const auto ops = make_mj_ordinal_ops(

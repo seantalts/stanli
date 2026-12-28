@@ -340,6 +340,43 @@ bool Opt::simplify(uint32_t id) {
         if (in.op == Op::Mul && k == 0x4000000000000000ull) {  // x * 2 -> x + x
           in.op = Op::Add;
           in.b = in.a;
+        } else if (in.op == Op::Div) {
+          const uint64_t frac = k & 0x000FFFFFFFFFFFFFull;
+          const uint64_t exp = (k >> 52) & 0x7FFull;
+          if (k == 0x3FE0000000000000ull) {  // x / 0.5 -> x + x
+            in.op = Op::Add;
+            in.b = in.a;
+          } else if (frac == 0 && exp >= 1 && exp <= 2045) {
+            // Exact normal ±2^e -> mul by exact normal ±2^-e (skip 2^1023,
+            // whose reciprocal is subnormal). new_const grows fn_.insts.
+            const uint64_t recip = (k & nzero) | ((2046ull - exp) << 52);
+            const uint32_t rc = new_const(Type::F64, recip);
+            Inst& in2 = fn_.insts[id];
+            in2.op = Op::Mul;
+            in2.b = rc;
+          }
+        }
+      }
+      if (t == Type::F64 || t == Type::F64V) {
+        Inst& f = fn_.insts[id];
+        if (f.op == Op::Add) {
+          if (fn_.insts[f.b].op == Op::Neg) {
+            f.op = Op::Sub;
+            f.b = R(fn_.insts[f.b].a);
+          } else if (fn_.insts[f.a].op == Op::Neg) {
+            f.op = Op::Sub;
+            const uint32_t x = R(fn_.insts[f.a].a);
+            f.a = f.b;
+            f.b = x;
+          }
+        } else if (f.op == Op::Sub && fn_.insts[f.b].op == Op::Neg) {
+          f.op = Op::Add;
+          f.b = R(fn_.insts[f.b].a);
+        } else if ((f.op == Op::Mul || f.op == Op::Div) &&
+                   fn_.insts[f.a].op == Op::Neg &&
+                   fn_.insts[f.b].op == Op::Neg) {
+          f.a = R(fn_.insts[f.a].a);
+          f.b = R(fn_.insts[f.b].a);
         }
       }
       return false;

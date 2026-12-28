@@ -189,9 +189,9 @@ inline bool emit_binary_partials(mj::Builder& b, mj::Type type, ConstFn&& cnst,
 inline bool has_inline_unary_pullback(UnaryOp u) {
   return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
          u == UnaryOp::Log1m || u == UnaryOp::Square || u == UnaryOp::Sqrt ||
-         u == UnaryOp::Atan || u == UnaryOp::Inv || u == UnaryOp::Fabs ||
-         u == UnaryOp::Log1p || u == UnaryOp::Tan || u == UnaryOp::Logit ||
-         u == UnaryOp::Erfc;
+         u == UnaryOp::Atan || u == UnaryOp::Asin || u == UnaryOp::Acos ||
+         u == UnaryOp::Inv || u == UnaryOp::Fabs || u == UnaryOp::Log1p ||
+         u == UnaryOp::Tan || u == UnaryOp::Logit || u == UnaryOp::Erfc;
 }
 
 // Type-polymorphic ops adapter feeding optable.hpp's shared *_pullback_ops
@@ -261,6 +261,14 @@ inline mj::Value emit_unary_pullback_into(mj::Builder& b, mj::Type type,
           pb_select(b, type, fin, b.div(s, b.add(cnst(1.0), xx)),
                     b.div(b.div(s, rx), rx));
       return b.add(a, t);
+    }
+    case UnaryOp::Asin:
+    case UnaryOp::Acos: {
+      // OP_ASIN / OP_ACOS rows: ±(s / sqrt((1 - x) * (1 + x))).
+      const mj::Value rx = x();
+      const mj::Value d =
+          b.div(s, b.sqrt(b.mul(b.sub(cnst(1.0), rx), b.add(cnst(1.0), rx))));
+      return b.add(acc(), u == UnaryOp::Asin ? d : b.neg(d));
     }
     case UnaryOp::Inv:
       return b.add(acc(), inv_pullback_ops(o, x(), s));

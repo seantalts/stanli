@@ -5939,6 +5939,163 @@ void test_nomem_call_opt() {
   }
 }
 
+void test_fp_algebra_opt() {
+  const auto check_opt_shape = [&](const char* what, const BuildFn& body, Op op,
+                                   int want) {
+    const int got = count_op(optimized(body), op, {0});
+    if (got != want) {
+      std::printf("FAIL %s: expected %d, got %d\n", what, want, got);
+      ++g_fail;
+    }
+  };
+  const auto check_bits = [&](const char* what, const BuildFn& body,
+                              const std::vector<double>& vals) {
+    Function raw;
+    {
+      Builder b(raw, 2, Sig{Type::Void, {Type::I64, Type::I64}});
+      body(b, false);
+    }
+    Function opt = raw;
+    optimize(opt);
+    std::string verr;
+    expect(verify(opt, &verr), std::string(what) + " verify: " + verr);
+    const InterpOptions io;
+    for (size_t i = 0; i < vals.size(); ++i) {
+      for (size_t j = 0; j < vals.size(); ++j) {
+        double in[4] = {vals[i], vals[j], vals[(i + 1) % vals.size()],
+                        vals[(j + 1) % vals.size()]};
+        double out_raw[2] = {0.0, 0.0}, out_opt[2] = {0.0, 0.0};
+        uint64_t a_raw[2] = {(uint64_t)(uintptr_t)in,
+                             (uint64_t)(uintptr_t)out_raw};
+        uint64_t a_opt[2] = {(uint64_t)(uintptr_t)in,
+                             (uint64_t)(uintptr_t)out_opt};
+        uint64_t ret = 0;
+        std::string err;
+        expect(interp(raw, 2, a_raw, &ret, &err, io), err);
+        expect(interp(opt, 2, a_opt, &ret, &err, io), err);
+        for (int k = 0; k < 2; ++k) {
+          uint64_t br = 0, bo = 0;
+          std::memcpy(&br, &out_raw[k], 8);
+          std::memcpy(&bo, &out_opt[k], 8);
+          const bool both_nan =
+              std::isnan(out_raw[k]) && std::isnan(out_opt[k]);
+          if (!both_nan && br != bo) {
+            std::printf("FAIL %s [%zu,%zu,%d]: raw=0x%016llx opt=0x%016llx\n",
+                        what, i, j, k, (unsigned long long)br,
+                        (unsigned long long)bo);
+            ++g_fail;
+            return;
+          }
+        }
+      }
+    }
+    ++g_cases;
+  };
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> vals = {0.0,
+                                    -0.0,
+                                    1.0,
+                                    -1.0,
+                                    3.5,
+                                    -3.5,
+                                    std::ldexp(1.0, -1074),
+                                    std::ldexp(1.0, -1022),
+                                    std::ldexp(1.0, 1022),
+                                    std::numeric_limits<double>::max(),
+                                    inf,
+                                    -inf,
+                                    qnan};
+
+  // Exact power-of-two divisions.
+  const auto div_half = [](Builder& b, bool) {
+    st(b, b.div(b.load(Type::F64, b.arg(0), 0, kInTag), b.cf64(0.5)), 0);
+    b.ret();
+  };
+  check_opt_shape("div 0.5 -> add (no div)", div_half, Op::Div, 0);
+  check_opt_shape("div 0.5 -> add (no mul)", div_half, Op::Mul, 0);
+  check_opt_shape("div 0.5 -> add (one add)", div_half, Op::Add, 1);
+  check_bits("div 0.5 bits", div_half, vals);
+
+  for (double d : {2.0, -0.5, -1.0, std::ldexp(1.0, -1022),
+                   std::ldexp(1.0, 1022), -std::ldexp(1.0, 1022)}) {
+    const auto fn = [d](Builder& b, bool) {
+      st(b, b.div(b.load(Type::F64, b.arg(0), 0, kInTag), b.cf64(d)), 0);
+      b.ret();
+    };
+    check_opt_shape("div pow2 -> mul (no div)", fn, Op::Div, 0);
+    check_opt_shape("div pow2 -> mul (one mul)", fn, Op::Mul, 1);
+    check_bits("div pow2 bits", fn, vals);
+  }
+  const auto div_2p1023 = [](Builder& b, bool) {
+    st(b,
+       b.div(b.load(Type::F64, b.arg(0), 0, kInTag),
+             b.cf64(std::ldexp(1.0, 1023))),
+       0);
+    b.ret();
+  };
+  check_opt_shape("div 2^1023 not rewritten", div_2p1023, Op::Div, 1);
+
+  // Add/Sub/Mul/Div with Neg on F64 and F64V.
+  const auto add_neg_r = [](Builder& b, bool) {
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    const Value y = b.load(Type::F64, b.arg(0), 8, kInTag);
+    st(b, b.add(x, b.neg(y)), 0);
+    b.ret();
+  };
+  check_opt_shape("add(x,-y)->sub neg", add_neg_r, Op::Neg, 0);
+  check_opt_shape("add(x,-y)->sub sub", add_neg_r, Op::Sub, 1);
+  check_bits("add(x,-y) bits", add_neg_r, vals);
+
+  const auto add_neg_l = [](Builder& b, bool) {
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    const Value y = b.load(Type::F64, b.arg(0), 8, kInTag);
+    st(b, b.add(b.neg(x), y), 0);
+    b.ret();
+  };
+  check_opt_shape("add(-x,y)->sub neg", add_neg_l, Op::Neg, 0);
+  check_opt_shape("add(-x,y)->sub sub", add_neg_l, Op::Sub, 1);
+  check_bits("add(-x,y) bits", add_neg_l, vals);
+
+  const auto sub_neg_r = [](Builder& b, bool) {
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    const Value y = b.load(Type::F64, b.arg(0), 8, kInTag);
+    st(b, b.sub(x, b.neg(y)), 0);
+    b.ret();
+  };
+  check_opt_shape("sub(x,-y)->add neg", sub_neg_r, Op::Neg, 0);
+  check_opt_shape("sub(x,-y)->add add", sub_neg_r, Op::Add, 1);
+  check_bits("sub(x,-y) bits", sub_neg_r, vals);
+
+  const auto mul_neg_neg = [](Builder& b, bool) {
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    const Value y = b.load(Type::F64, b.arg(0), 8, kInTag);
+    st(b, b.mul(b.neg(x), b.neg(y)), 0);
+    b.ret();
+  };
+  check_opt_shape("mul(-x,-y)->mul neg", mul_neg_neg, Op::Neg, 0);
+  check_bits("mul(-x,-y) bits", mul_neg_neg, vals);
+
+  const auto div_neg_neg = [](Builder& b, bool) {
+    const Value x = b.load(Type::F64, b.arg(0), 0, kInTag);
+    const Value y = b.load(Type::F64, b.arg(0), 8, kInTag);
+    st(b, b.div(b.neg(x), b.neg(y)), 0);
+    b.ret();
+  };
+  check_opt_shape("div(-x,-y)->div neg", div_neg_neg, Op::Neg, 0);
+  check_bits("div(-x,-y) bits", div_neg_neg, vals);
+
+  const auto vec_neg_rules = [](Builder& b, bool) {
+    const Value x = b.load(Type::F64V, b.arg(0), 0, kInTag);
+    const Value y = b.load(Type::F64V, b.arg(0), 16, kInTag);
+    const Value r = b.add(b.sub(b.add(b.neg(x), y), b.neg(x)), b.neg(y));
+    b.store(r, b.arg(1), 0);
+    b.ret();
+  };
+  check_opt_shape("vec add/sub neg fold", vec_neg_rules, Op::Neg, 0);
+  check_bits("vec add/sub neg bits", vec_neg_rules, vals);
+}
+
 int main() {
   wasm_enable("unit");
   test_pointer_sigs();
@@ -5986,6 +6143,7 @@ int main() {
   test_licm_address_in_loop();
   test_opt_options_order();
   test_nomem_call_opt();
+  test_fp_algebra_opt();
   test_wide_args();
   test_large_frames();
   test_a64_far_slots_keep_fp();
