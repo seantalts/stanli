@@ -405,12 +405,12 @@ Compiled compile(const Module& m,
     std::vector<uint8_t> skip = fill_once_ops(m);
     if (skip.empty()) skip.assign(m.num_ops(), 0);
     for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
-      if (skip[oi] != 2) continue;
-      const Op op = m.op(OpId{oi});
-      const int64_t len = m.types[m.out(op, 0).v].size();
-      if ((size_t)op.aux + (size_t)len > m.data_pool.size()) skip[oi] = 0;
-    }
-    for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
+      if (skip[oi] == 2) {
+        const Op op = m.op(OpId{oi});
+        if ((size_t)op.aux + (size_t)m.types[m.out(op, 0).v].size() >
+            m.data_pool.size())
+          skip[oi] = 0;
+      }
       if (!skip[oi]) continue;
       const ValueId y = m.out(m.op(OpId{oi}), 0);
       if (m.types[y.v].size() < 2) continue;
@@ -644,13 +644,12 @@ void Emitter::collect_table_reads() {
       const ValueId y = m_.out(op, 0);
       const uint32_t tv = m_.in(op, 0).v;
       if (is_table[tv] && m_.types[y.v].size() == 1) {
-        if (!is_found[y.v]) {
-          is_found[y.v] = 1;
-          found[y.v] = tables[tv];
-        } else {
-          found[y.v].first = std::min(found[y.v].first, tables[tv].first);
-          found[y.v].second = std::max(found[y.v].second, tables[tv].second);
-        }
+        const auto& t = tables[tv];
+        found[y.v] = is_found[y.v]
+                         ? std::make_pair(std::min(found[y.v].first, t.first),
+                                          std::max(found[y.v].second, t.second))
+                         : t;
+        is_found[y.v] = 1;
         continue;
       }
     }
@@ -753,6 +752,11 @@ void walk_region_ops(const Module& m, RegionId root, Fn&& fn) {
     }
   }
 }
+void clear_marks(std::vector<uint8_t>& buf, std::vector<uint32_t>& touched) {
+  for (uint32_t v : touched) buf[v] = 0;
+  touched.clear();
+}
+
 }  // namespace
 // See kAliasFrame (jit_veclift_emit.hpp) for why these classes are
 // disjoint.
@@ -857,6 +861,18 @@ bool Emitter::within(const std::vector<int64_t>& parent, int64_t r,
 // are never emitted, so a yielded value is always stored.
 void Emitter::build_defer() {
   const size_t nv = m_.types.size();
+  auto analyze = [&](const Function& g, std::vector<int64_t>& parent,
+                     std::vector<int64_t>& def,
+                     std::vector<std::pair<uint32_t, uint32_t>>& reads) {
+    std::vector<uint32_t> order;
+    parent.assign(m_.regions.size(), -1);
+    def.assign(nv, -1);
+    reads.clear();
+    walk_regions(g, order, parent);
+    defs_and_reads(g, order, def, reads);
+  };
+  std::vector<int64_t> parent, def;
+  std::vector<std::pair<uint32_t, uint32_t>> reads;
   if (code_.defer_shared.empty()) {
     std::vector<uint8_t> shared(nv, 0);
     for (const Function& g : m_.functions) {
@@ -864,22 +880,14 @@ void Emitter::build_defer() {
         if (v.v < nv) shared[v.v] = 1;
       for (ValueId v : g.params)
         if (v.v < nv) shared[v.v] = 1;
-      std::vector<uint32_t> order;
-      std::vector<int64_t> gparent(m_.regions.size(), -1), def(nv, -1);
-      std::vector<std::pair<uint32_t, uint32_t>> reads;
-      walk_regions(g, order, gparent);
-      defs_and_reads(g, order, def, reads);
+      analyze(g, parent, def, reads);
       for (const auto& vr : reads)
-        if (def[vr.first] < 0 || !within(gparent, vr.second, def[vr.first]))
+        if (def[vr.first] < 0 || !within(parent, vr.second, def[vr.first]))
           shared[vr.first] = 1;
     }
     code_.defer_shared = std::move(shared);
   }
-  std::vector<uint32_t> order;
-  std::vector<int64_t> parent(m_.regions.size(), -1), def(nv, -1);
-  std::vector<std::pair<uint32_t, uint32_t>> reads;
-  walk_regions(fn_, order, parent);
-  defs_and_reads(fn_, order, def, reads);
+  analyze(fn_, parent, def, reads);
   defer_.readers.assign(nv, 0);
   for (const auto& vr : reads) ++defer_.readers[vr.first];
   defer_.ok.assign(nv, 0);
@@ -1323,12 +1331,9 @@ const Emitter::RegionInfo& Emitter::region_info(RegionId r) {
   wrote_touched_.clear();
   read_touched_.clear();
   scan_region(r, ri, defined_buf_, defined_touched_);
-  for (uint32_t v : defined_touched_) defined_buf_[v] = 0;
-  for (uint32_t v : wrote_touched_) wrote_buf_[v] = 0;
-  for (uint32_t v : read_touched_) read_buf_[v] = 0;
-  defined_touched_.clear();
-  wrote_touched_.clear();
-  read_touched_.clear();
+  clear_marks(defined_buf_, defined_touched_);
+  clear_marks(wrote_buf_, wrote_touched_);
+  clear_marks(read_buf_, read_touched_);
   if (ri.helper) {
     // A helper may change lp and the tape (a fallback op, a kernel).
     for (int64_t k = kKeyMin; k < 0; ++k) ri.writes.push_back(k);
@@ -1498,12 +1503,8 @@ void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
     if (len <= kMaxUnroll) {
       for (int64_t j = 0; j < len; ++j) {
         const auto it = env_.find(voff(src[k]) + j);
-        Value iv;
-        bool exact = false;
-        if (it != env_.end()) {
-          iv = it->second.i;
-          exact = it->second.iexact;
-        }
+        const Value iv = it != env_.end() ? it->second.i : Value{};
+        const bool exact = it != env_.end() && it->second.iexact;
         put(dst[k], j, get(src[k], j), iv, exact);
       }
     } else {
@@ -2089,17 +2090,10 @@ void Emitter::plan_adj_read_aliases() {
         }
         const int64_t dc0 = coff(d), sc0 = vc0 + off;
         const Span ds{dc0, dc0 + ld}, ss{sc0, sc0 + ld};
-        if (ds.lo < ss.hi && ss.lo < ds.hi) {
-          alias_ok = false;
-          break;
-        }
+        auto overlaps = [&](Span a) { return a.lo < ss.hi && ss.lo < a.hi; };
+        alias_ok = !overlaps(ds);
         // Reject if any earlier destination in this run overlaps this read.
-        for (const Span& prev_d : dst_spans) {
-          if (prev_d.lo < ss.hi && ss.lo < prev_d.hi) {
-            alias_ok = false;
-            break;
-          }
-        }
+        for (const Span& prev_d : dst_spans) alias_ok &= !overlaps(prev_d);
         if (!alias_ok) break;
         dst_spans.push_back(ds);
         ++run;
