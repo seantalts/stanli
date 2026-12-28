@@ -327,6 +327,18 @@ struct MurraySimd {
 #endif
 };
 
+[[gnu::cold, gnu::noinline]] void murray_fix_k4_in_order(
+    const double* __restrict W, const double* __restrict Lj, int64_t n,
+    int64_t k_hi, double* __restrict a) noexcept {
+  for (int m = 0; m < 4; ++m) {
+    if (!std::isfinite(a[m])) {
+      const int64_t pk = k_hi - 1 - m;
+      const int64_t pk1 = pk + 1;
+      a[m] = murray_dot_in_order(W + pk * n + pk1, Lj + pk1, n - pk1);
+    }
+  }
+}
+
 [[gnu::always_inline]] inline void murray_dot_scale_vec(
     const double* __restrict C, double* __restrict C_adj, int64_t mb,
     double inv, double& dot_cc) noexcept {
@@ -349,57 +361,6 @@ struct MurraySimd {
   if (!std::isfinite(acc)) [[unlikely]]
     acc = murray_dot_in_order(C_adj, C, mb);
   dot_cc = acc;
-}
-
-[[gnu::always_inline]] inline void murray_col4_vec(
-    const double* __restrict C_adj, const double* __restrict B0,
-    const double* __restrict B1, const double* __restrict B2,
-    const double* __restrict B3, double* __restrict Ba0, double* __restrict Ba1,
-    double* __restrict Ba2, double* __restrict Ba3, int64_t mb, double r0,
-    double r1, double r2, double r3, double& d0, double& d1, double& d2,
-    double& d3) noexcept {
-  using S = MurraySimd;
-  const S::Vec vr0 = S::splat(r0), vr1 = S::splat(r1);
-  const S::Vec vr2 = S::splat(r2), vr3 = S::splat(r3);
-  S::Vec vd0 = S::zero(), vd1 = S::zero(), vd2 = S::zero(), vd3 = S::zero();
-  int64_t i = 0;
-  for (; i + S::kW <= mb; i += S::kW) {
-    const S::Vec ci = S::load(C_adj + i);
-    S::store(Ba0 + i, S::fnma(ci, vr0, S::load(Ba0 + i)));
-    vd0 = S::fmadd(ci, S::load(B0 + i), vd0);
-    S::store(Ba1 + i, S::fnma(ci, vr1, S::load(Ba1 + i)));
-    vd1 = S::fmadd(ci, S::load(B1 + i), vd1);
-    S::store(Ba2 + i, S::fnma(ci, vr2, S::load(Ba2 + i)));
-    vd2 = S::fmadd(ci, S::load(B2 + i), vd2);
-    S::store(Ba3 + i, S::fnma(ci, vr3, S::load(Ba3 + i)));
-    vd3 = S::fmadd(ci, S::load(B3 + i), vd3);
-  }
-  double a0 = S::hsum(vd0), a1 = S::hsum(vd1);
-  double a2 = S::hsum(vd2), a3 = S::hsum(vd3);
-  STANLI_MURRAY_NO_VEC
-  for (; i < mb; ++i) {
-    const double ci = C_adj[i];
-    Ba0[i] -= ci * r0;
-    a0 += ci * B0[i];
-    Ba1[i] -= ci * r1;
-    a1 += ci * B1[i];
-    Ba2[i] -= ci * r2;
-    a2 += ci * B2[i];
-    Ba3[i] -= ci * r3;
-    a3 += ci * B3[i];
-  }
-  auto fix = [&](double& a, const double* B) {
-    if (!std::isfinite(a)) [[unlikely]]
-      a = murray_dot_in_order(C_adj, B, mb);
-  };
-  fix(a0, B0);
-  fix(a1, B1);
-  fix(a2, B2);
-  fix(a3, B3);
-  d0 = a0;
-  d1 = a1;
-  d2 = a2;
-  d3 = a3;
 }
 
 [[gnu::always_inline]] inline void murray_col1_vec(
@@ -425,23 +386,80 @@ struct MurraySimd {
     aj = murray_dot_in_order(C_adj, Bj, mb);
   dj = aj;
 }
+
+// Updates J consecutive columns j..j+J-1 (< k_lo) for 4 consecutive Murray
+// pivots p[m]=k_hi-1-m (m=0..3) in a single load/store pass over W[k_hi:n, :]
+// and L[k_hi:n, :], sharing c0..c3 loads across J columns.
+template <int J>
+[[gnu::always_inline]] inline void murray_k4_cols_vec(
+    const double* __restrict c3, const double* __restrict Bj0,
+    double* __restrict Baj0, int64_t n, int64_t mb, const double r[4][J],
+    double a[4][J]) noexcept {
+  using S = MurraySimd;
+  const double* cs[4] = {c3 + 3 * n, c3 + 2 * n, c3 + n, c3};
+  S::Vec vr[4][J], vd[4][J];
+  for (int m = 0; m < 4; ++m)
+    for (int t = 0; t < J; ++t) {
+      vr[m][t] = S::splat(r[m][t]);
+      vd[m][t] = S::zero();
+    }
+  int64_t i = 0;
+  for (; i + S::kW <= mb; i += S::kW) {
+    S::Vec w[J], l[J];
+    for (int t = 0; t < J; ++t) {
+      w[t] = S::load(Baj0 + t * n + i);
+      l[t] = S::load(Bj0 + t * n + i);
+    }
+    for (int m = 0; m < 4; ++m) {
+      const S::Vec v = S::load(cs[m] + i);
+      for (int t = 0; t < J; ++t) {
+        w[t] = S::fnma(v, vr[m][t], w[t]);
+        vd[m][t] = S::fmadd(v, l[t], vd[m][t]);
+      }
+    }
+    for (int t = 0; t < J; ++t) S::store(Baj0 + t * n + i, w[t]);
+  }
+  for (int m = 0; m < 4; ++m)
+    for (int t = 0; t < J; ++t) a[m][t] = S::hsum(vd[m][t]);
+  auto tail_step = [&](int64_t idx) {
+    double w[J], l[J];
+    for (int t = 0; t < J; ++t) {
+      w[t] = Baj0[t * n + idx];
+      l[t] = Bj0[t * n + idx];
+    }
+    for (int m = 0; m < 4; ++m) {
+      const double v = cs[m][idx];
+      for (int t = 0; t < J; ++t) {
+        w[t] -= v * r[m][t];
+        a[m][t] += v * l[t];
+      }
+    }
+    for (int t = 0; t < J; ++t) Baj0[t * n + idx] = w[t];
+  };
+  if constexpr (S::kW == 2) {
+    if (i < mb) tail_step(i);
+  } else {
+    STANLI_MURRAY_NO_VEC
+    for (; i < mb; ++i) tail_step(i);
+  }
+}
 #undef STANLI_MURRAY_NO_VEC
 
-// Pure C++ column-major rank-1 Murray (2016) reverse pass for Cholesky
-// (L = chol(A)). All inner loops over rows i > k are unit-stride with 4-column
-// j blocking so C_adj is loaded once per 4 columns. Zero Eigen, zero heap,
-// uses only n*n + n scratch doubles. Falls back to chol_bwd_blocked_core if any
-// diagonal entry is non-normal/zero/non-finite.
+// Pure C++ column-major Murray (2016) reverse pass for Cholesky (L = chol(A)).
+// Panels 4 consecutive pivots k at a time (2 columns at a time on ARM64).
+// Falls back to chol_bwd_blocked_core on non-normal/zero/non-finite entries.
 void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
                          int64_t n, double* __restrict adj,
                          ScratchArena* arena) {
   ScratchMark mark(arena);
-  double* __restrict W = mark.alloc<double>(static_cast<size_t>(n * n));
-  double* __restrict inv_d = mark.alloc<double>(static_cast<size_t>(n));
+  double* __restrict buf = mark.alloc<double>(static_cast<size_t>(n * n + n));
+  double* __restrict W = buf;
+  double* __restrict inv_d = buf + n * n;
   uint32_t nonfinite = 0;
-  for (int64_t c = 0; c < n; ++c) {
-    const double d = L[c + c * n];
-    const double inv = 1.0 / d;
+  const double *gc = G, *lc = L;
+  double* wc = W;
+  for (int64_t c = 0; c < n; ++c, gc += n, lc += n, wc += n) {
+    const double d = lc[c], inv = 1.0 / d;
     // Allow d == +inf (where 1/d == 0 cleanly zeroes that pivot's adjoints
     // without triggering chol_bwd_blocked_core's NaN in solveInPlace).
     if (!(d > 0.0) ||
@@ -450,9 +468,6 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
       return;
     }
     inv_d[c] = inv;
-    const double* __restrict gc = G + c * n;
-    const double* __restrict lc = L + c * n;
-    double* __restrict wc = W + c * n;
     const double gc_diag = gc[c];
     nonfinite |= !std::isfinite(gc_diag);
     wc[c] = gc_diag;
@@ -466,55 +481,93 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     chol_bwd_blocked_core(L, G, n, adj, arena);
     return;
   }
-  for (int64_t k = n - 1; k >= 0; --k) {
+  auto sub_diag = [](double& w, double dj, double rj, double d_adj,
+                     double half_d_adj, bool d_ok) {
+    if (d_ok) [[likely]]
+      w -= dj + d_adj * rj;
+    else {
+      w -= dj + half_d_adj * rj;
+      w -= half_d_adj * rj;
+    }
+  };
+  auto finish_pivot = [&](int64_t k, int64_t j_lo, double* d_out, double* h_out,
+                          bool* ok_out) {
     const double inv = inv_d[k];
-    const int64_t k1 = k + 1;
-    const double* __restrict C = L + k * n + k1;
+    const int64_t k1 = k + 1, mb = n - k1;
     double* __restrict C_adj = W + k * n + k1;
-    const int64_t mb = n - k1;
-    double d_adj = W[k + k * n];
     double dot_cc = 0.0;
-    murray_dot_scale_vec(C, C_adj, mb, inv, dot_cc);
-    const double d_raw = d_adj - dot_cc;
-    d_adj = d_raw * inv;
+    murray_dot_scale_vec(L + k * n + k1, C_adj, mb, inv, dot_cc);
+    const double d_raw = W[k + k * n] - dot_cc, d_adj = d_raw * inv;
     const bool d_ok = std::isfinite(d_adj);
     const double half_d_adj = d_ok ? 0.5 * d_adj : d_raw * (0.5 * inv);
-    auto sub_diag = [&](double& w, double dj, double rj) {
-      if (d_ok) [[likely]] {
-        w -= dj + d_adj * rj;
-      } else {
-        w -= dj + half_d_adj * rj;
-        w -= half_d_adj * rj;
-      }
-    };
-    int64_t j = 0;
-    for (; j + 3 < k; j += 4) {
-      const double r0 = L[k + (j + 0) * n], r1 = L[k + (j + 1) * n];
-      const double r2 = L[k + (j + 2) * n], r3 = L[k + (j + 3) * n];
-      double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-      murray_col4_vec(C_adj, L + (j + 0) * n + k1, L + (j + 1) * n + k1,
-                      L + (j + 2) * n + k1, L + (j + 3) * n + k1,
-                      W + (j + 0) * n + k1, W + (j + 1) * n + k1,
-                      W + (j + 2) * n + k1, W + (j + 3) * n + k1, mb, r0, r1,
-                      r2, r3, d0, d1, d2, d3);
-      sub_diag(W[k + (j + 0) * n], d0, r0);
-      sub_diag(W[k + (j + 1) * n], d1, r1);
-      sub_diag(W[k + (j + 2) * n], d2, r2);
-      sub_diag(W[k + (j + 3) * n], d3, r3);
-    }
-    for (; j < k; ++j) {
+    for (int64_t j = j_lo; j < k; ++j) {
       const double rj = L[k + j * n];
       double dj = 0.0;
       murray_col1_vec(C_adj, L + j * n + k1, W + j * n + k1, mb, rj, dj);
-      sub_diag(W[k + j * n], dj, rj);
+      sub_diag(W[k + j * n], dj, rj, d_adj, half_d_adj, d_ok);
     }
     W[k + k * n] = half_d_adj;
+    if (d_out) {
+      *d_out = d_adj;
+      *h_out = half_d_adj;
+      *ok_out = d_ok;
+    }
+  };
+  int64_t k_hi = n;
+  for (; k_hi >= 4; k_hi -= 4) {
+    const int64_t k_lo = k_hi - 4, mb = n - k_hi;
+    double d_adj[4], half_d[4];
+    bool d_ok[4];
+    for (int m = 0; m < 4; ++m)
+      finish_pivot(k_hi - 1 - m, k_lo, &d_adj[m], &half_d[m], &d_ok[m]);
+    const double* Wc[4] = {W + (k_hi - 1) * n, W + (k_hi - 2) * n,
+                           W + (k_hi - 3) * n, W + k_lo * n};
+    const bool all_d_ok = d_ok[0] && d_ok[1] && d_ok[2] && d_ok[3];
+    auto finish_k4 = [&](auto jtag, const double* __restrict Lj0,
+                         double* __restrict Wj0) {
+      constexpr int J = decltype(jtag)::value;
+      double r[4][J], a[4][J];
+      for (int t = 0; t < J; ++t)
+        for (int m = 0; m < 4; ++m) r[m][t] = Lj0[t * n + k_hi - 1 - m];
+      murray_k4_cols_vec<J>(Wc[3] + k_hi, Lj0 + k_hi, Wj0 + k_hi, n, mb, r, a);
+      for (int t = 0; t < J; ++t) {
+        const double* Lt = Lj0 + t * n;
+        double* Wt = Wj0 + t * n;
+        for (int m = 1; m < 4; ++m)
+          for (int s = m - 1; s >= 0; --s) {
+            const int64_t row = k_hi - 1 - s;
+            const double ca = Wc[m][row];
+            Wt[row] -= ca * r[m][t];
+            a[m][t] += ca * Lt[row];
+          }
+        double col_a[4] = {a[0][t], a[1][t], a[2][t], a[3][t]};
+        if (!std::isfinite((col_a[0] + col_a[1]) + (col_a[2] + col_a[3])))
+            [[unlikely]]
+          murray_fix_k4_in_order(W, Lt, n, k_hi, col_a);
+        for (int m = 0; m < 4; ++m)
+          if (all_d_ok) [[likely]]
+            Wt[k_hi - 1 - m] -= col_a[m] + d_adj[m] * r[m][t];
+          else
+            sub_diag(Wt[k_hi - 1 - m], col_a[m], r[m][t], d_adj[m], half_d[m],
+                     d_ok[m]);
+      }
+    };
+    const double* __restrict Lj = L;
+    double* __restrict Wj = W;
+    int64_t j = 0;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    for (; j + 1 < k_lo; j += 2, Lj += 2 * n, Wj += 2 * n)
+      finish_k4(std::integral_constant<int, 2>{}, Lj, Wj);
+#endif
+    for (; j < k_lo; ++j, Lj += n, Wj += n)
+      finish_k4(std::integral_constant<int, 1>{}, Lj, Wj);
   }
-  for (int64_t c = 0; c < n; ++c) {
-    const double* __restrict wc = W + c * n;
-    double* __restrict ac = adj + c * n;
-    for (int64_t r = c; r < n; ++r) ac[r] += wc[r];
-  }
+  for (int64_t k = k_hi - 1; k >= 0; --k)
+    finish_pivot(k, 0, nullptr, nullptr, nullptr);
+  const double* wc_out = W;
+  double* ac_out = adj;
+  for (int64_t c = 0; c < n; ++c, wc_out += n, ac_out += n)
+    for (int64_t r = c; r < n; ++r) ac_out[r] += wc_out[r];
 }
 void chol_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
