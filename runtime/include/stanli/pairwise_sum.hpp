@@ -208,8 +208,8 @@ inline double sum_grouped(const double* x, int64_t n, SumGrouping grouping) {
 // Unfused SIMD leaf for contiguous dot/sum pairwise trees. No __restrict on
 // a/b so aliased dot products (a == b) remain UB-free.
 template <bool IsDot>
-inline double vec_reduce_leaf_simd(const double* a, const double* b,
-                                   int64_t n) noexcept {
+inline double vec_reduce_leaf_simd(const double* a, const double* b, int64_t n,
+                                   double& max_abs) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
@@ -217,6 +217,7 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b,
 #if defined(__aarch64__) || defined(_M_ARM64)
   float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
   float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+  float64x2_t m0 = vdupq_n_f64(0.0);
   auto term = [&](int64_t i) noexcept {
     const float64x2_t va = vld1q_f64(a + i);
     if constexpr (IsDot)
@@ -226,18 +227,32 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b,
   };
   int64_t i = 0;
   for (; i + 8 <= n; i += 8) {
-    s0 = vaddq_f64(s0, term(i));
-    s1 = vaddq_f64(s1, term(i + 2));
-    s2 = vaddq_f64(s2, term(i + 4));
-    s3 = vaddq_f64(s3, term(i + 6));
+    const float64x2_t t0 = term(i), t1 = term(i + 2);
+    const float64x2_t t2 = term(i + 4), t3 = term(i + 6);
+    s0 = vaddq_f64(s0, t0), s1 = vaddq_f64(s1, t1);
+    s2 = vaddq_f64(s2, t2), s3 = vaddq_f64(s3, t3);
+    m0 = vmaxq_f64(m0, vmaxq_f64(vmaxq_f64(vabsq_f64(t0), vabsq_f64(t1)),
+                                 vmaxq_f64(vabsq_f64(t2), vabsq_f64(t3))));
   }
-  for (; i + 2 <= n; i += 2) s0 = vaddq_f64(s0, term(i));
+  for (; i + 2 <= n; i += 2) {
+    const float64x2_t t = term(i);
+    s0 = vaddq_f64(s0, t);
+    m0 = vmaxq_f64(m0, vabsq_f64(t));
+  }
   s0 = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
   double r = vgetq_lane_f64(s0, 0) + vgetq_lane_f64(s0, 1);
-  if (i < n) r += IsDot ? a[i] * b[i] : a[i];
+  double lm = std::max(vgetq_lane_f64(m0, 0), vgetq_lane_f64(m0, 1));
+  if (i < n) {
+    const double t = IsDot ? a[i] * b[i] : a[i];
+    r += t, lm = std::max(lm, std::fabs(t));
+  }
+  max_abs = std::max(max_abs, lm);
   return r;
 #elif defined(__AVX2__)
+  const __m256d abs_m =
+      _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
   __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+  __m256d m0 = _mm256_setzero_pd();
   auto term = [&](int64_t i) noexcept {
     const __m256d va = _mm256_loadu_pd(a + i);
     if constexpr (IsDot)
@@ -247,19 +262,33 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b,
   };
   int64_t i = 0;
   for (; i + 8 <= n; i += 8) {
-    s0 = _mm256_add_pd(s0, term(i));
-    s1 = _mm256_add_pd(s1, term(i + 4));
+    const __m256d t0 = term(i), t1 = term(i + 4);
+    s0 = _mm256_add_pd(s0, t0), s1 = _mm256_add_pd(s1, t1);
+    m0 = _mm256_max_pd(
+        m0, _mm256_max_pd(_mm256_and_pd(t0, abs_m), _mm256_and_pd(t1, abs_m)));
   }
-  for (; i + 4 <= n; i += 4) s0 = _mm256_add_pd(s0, term(i));
+  for (; i + 4 <= n; i += 4) {
+    const __m256d t = term(i);
+    s0 = _mm256_add_pd(s0, t);
+    m0 = _mm256_max_pd(m0, _mm256_and_pd(t, abs_m));
+  }
   s0 = _mm256_add_pd(s0, s1);
   alignas(32) double v[4];
   _mm256_storeu_pd(v, s0);
   double r = (v[0] + v[1]) + (v[2] + v[3]);
-  for (; i < n; ++i) r += IsDot ? a[i] * b[i] : a[i];
+  _mm256_storeu_pd(v, m0);
+  double lm = std::max(std::max(v[0], v[1]), std::max(v[2], v[3]));
+  for (; i < n; ++i) {
+    const double t = IsDot ? a[i] * b[i] : a[i];
+    r += t, lm = std::max(lm, std::fabs(t));
+  }
+  max_abs = std::max(max_abs, lm);
   return r;
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  const __m128d abs_m = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
   __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
   __m128d s2 = _mm_setzero_pd(), s3 = _mm_setzero_pd();
+  __m128d m0 = _mm_setzero_pd();
   auto term = [&](int64_t i) noexcept {
     const __m128d va = _mm_loadu_pd(a + i);
     if constexpr (IsDot)
@@ -269,26 +298,46 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b,
   };
   int64_t i = 0;
   for (; i + 8 <= n; i += 8) {
-    s0 = _mm_add_pd(s0, term(i));
-    s1 = _mm_add_pd(s1, term(i + 2));
-    s2 = _mm_add_pd(s2, term(i + 4));
-    s3 = _mm_add_pd(s3, term(i + 6));
+    const __m128d t0 = term(i), t1 = term(i + 2);
+    const __m128d t2 = term(i + 4), t3 = term(i + 6);
+    s0 = _mm_add_pd(s0, t0), s1 = _mm_add_pd(s1, t1);
+    s2 = _mm_add_pd(s2, t2), s3 = _mm_add_pd(s3, t3);
+    m0 = _mm_max_pd(
+        m0,
+        _mm_max_pd(_mm_max_pd(_mm_and_pd(t0, abs_m), _mm_and_pd(t1, abs_m)),
+                   _mm_max_pd(_mm_and_pd(t2, abs_m), _mm_and_pd(t3, abs_m))));
   }
-  for (; i + 2 <= n; i += 2) s0 = _mm_add_pd(s0, term(i));
+  for (; i + 2 <= n; i += 2) {
+    const __m128d t = term(i);
+    s0 = _mm_add_pd(s0, t);
+    m0 = _mm_max_pd(m0, _mm_and_pd(t, abs_m));
+  }
   s0 = _mm_add_pd(_mm_add_pd(s0, s1), _mm_add_pd(s2, s3));
   double v[2];
   _mm_storeu_pd(v, s0);
   double r = v[0] + v[1];
-  if (i < n) r += IsDot ? a[i] * b[i] : a[i];
+  _mm_storeu_pd(v, m0);
+  double lm = std::max(v[0], v[1]);
+  if (i < n) {
+    const double t = IsDot ? a[i] * b[i] : a[i];
+    r += t, lm = std::max(lm, std::fabs(t));
+  }
+  max_abs = std::max(max_abs, lm);
   return r;
 #else
-  double s[8] = {};
+  double s[8] = {}, lm = 0.0;
   int64_t i = 0;
   for (; i + 8 <= n; i += 8) {
-    for (int j = 0; j < 8; ++j) s[j] += IsDot ? a[i + j] * b[i + j] : a[i + j];
+    for (int j = 0; j < 8; ++j) {
+      const double t = IsDot ? a[i + j] * b[i + j] : a[i + j];
+      s[j] += t, lm = std::max(lm, std::fabs(t));
+    }
   }
-  for (int j = 0; i + j < n; ++j)
-    s[j] += IsDot ? a[i + j] * b[i + j] : a[i + j];
+  for (int j = 0; i + j < n; ++j) {
+    const double t = IsDot ? a[i + j] * b[i + j] : a[i + j];
+    s[j] += t, lm = std::max(lm, std::fabs(t));
+  }
+  max_abs = std::max(max_abs, lm);
   for (int w = 8; w > 1; w /= 2)
     for (int j = 0; j < w / 2; ++j) s[j] = s[2 * j] + s[2 * j + 1];
   return s[0];
@@ -296,24 +345,35 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b,
 }
 
 template <bool IsDot, int64_t Leaf>
-inline double pairwise_reduce_simd(const double* a, const double* b,
-                                   int64_t n) noexcept {
-  if (n <= Leaf) return vec_reduce_leaf_simd<IsDot>(a, b, n);
+inline double pairwise_reduce_simd(const double* a, const double* b, int64_t n,
+                                   double& max_abs) noexcept {
+  if (n <= Leaf) return vec_reduce_leaf_simd<IsDot>(a, b, n, max_abs);
   const int64_t mid = n / 2;
-  return pairwise_reduce_simd<IsDot, Leaf>(a, b, mid) +
+  return pairwise_reduce_simd<IsDot, Leaf>(a, b, mid, max_abs) +
          pairwise_reduce_simd<IsDot, Leaf>(a + mid, IsDot ? b + mid : nullptr,
-                                           n - mid);
+                                           n - mid, max_abs);
+}
+
+inline bool pairwise_sum_safe(double r, double max_abs, int64_t n) noexcept {
+  return std::isfinite(r) && ((max_abs <= 1e300 && n <= 10000000) ||
+                              max_abs <= 1e307 / static_cast<double>(n));
 }
 
 inline double pairwise_sum_simd(const double* x, int64_t n) {
-  const double r = pairwise_reduce_simd<false, 128>(x, nullptr, n);
-  if (std::isfinite(r)) return r;
+  if (n <= 0) return 0.0;
+  double max_abs = 0.0;
+  const double r = pairwise_reduce_simd<false, 128>(x, nullptr, n, max_abs);
+  if (pairwise_sum_safe(r, max_abs, n)) [[likely]]
+    return r;
   return pairwise_sum(x, n);
 }
 
 inline double pairwise_dot_simd(const double* a, const double* b, int64_t n) {
-  const double r = pairwise_reduce_simd<true, 256>(a, b, n);
-  if (std::isfinite(r)) return r;
+  if (n <= 0) return 0.0;
+  double max_abs = 0.0;
+  const double r = pairwise_reduce_simd<true, 256>(a, b, n, max_abs);
+  if (pairwise_sum_safe(r, max_abs, n)) [[likely]]
+    return r;
   return pairwise_dot(a, b, n);
 }
 

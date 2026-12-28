@@ -903,6 +903,22 @@ void test_pairwise_simd_and_scatter8() {
     check(gs == 0.0 && gd == 0.0,
           "add_sum/add_dot cancelling overflow n=" + std::to_string(n));
   }
+  // Inverse case: pairwise tree overflows to (+Inf) + (-Inf) = NaN while
+  // lane-strided SIMD cancels to 0.0; max_abs guard must replay pairwise.
+  for (int64_t n : {int64_t{65}, int64_t{130}, int64_t{260}}) {
+    std::vector<double> a((size_t)n, 0.0), b((size_t)n, 1.0);
+    a[0] = a[1] = 1e308;
+    a[8] = a[9] = -1e308;
+    double gs = 0.0, gd = 0.0;
+    const double* ap = a.data();
+    const double* bp = b.data();
+    stanli::add_sum(gs, n, ap);
+    stanli::add_dot(gd, n, ap, bp);
+    const double ws = stanli::pairwise_sum(ap, n);
+    const double wd = stanli::pairwise_dot(ap, bp, n);
+    check(std::isnan(ws) && std::isnan(gs) && std::isnan(wd) && std::isnan(gd),
+          "add_sum/add_dot inverse cancelling overflow n=" + std::to_string(n));
+  }
   stanli::ScratchArena scratch;
   for (int64_t ns : {int64_t{4}, int64_t{16}, int64_t{51}}) {
     const int64_t n = 1029;
