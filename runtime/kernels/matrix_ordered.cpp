@@ -835,11 +835,14 @@ void oprobit_bwd(KernelCtx& ctx) {
   for (int64_t i = n; i-- > 0;) {
     const double* state = ctx.scratch + 4 * i;
     const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
-    if (outcome == 1 || outcome == width + 1) {
+    if (outcome == 1) {
       const double g = 0.0 + ctx.out_adj * state[0];
-      const bool first = outcome == 1;
-      cuts[first ? 0 : width - 1] += first ? g : -g;
-      locations[i] += first ? -g : g;
+      cuts[0] += g;
+      locations[i] -= g;
+    } else if (outcome == width + 1) {
+      const double g = 0.0 + ctx.out_adj * state[0];
+      locations[i] += g;
+      cuts[width - 1] -= g;
     } else {
       const double lower = 0.0 + (0.0 - ctx.out_adj / state[3]) * state[1];
       const double upper = 0.0 + (0.0 - ctx.out_adj / state[2]) * state[0];
