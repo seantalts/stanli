@@ -1,0 +1,491 @@
+{
+  "identity": {
+    "config": {
+      "bench": "/Users/xitrium/claud/stanli-bench-415-final/build-rel/bench_grad",
+      "build_timeout": 900,
+      "cmdstan": "/Users/xitrium/claud/stanrt/deps/cmdstan",
+      "corpus": "all",
+      "filter": "",
+      "gradient_timeout": 60,
+      "measure_ms": 40,
+      "models": "aalto_binomb,arma11,brms_ma,brms_zoi_beta,bym2_offset_only,casestudies_birthdays_hsgp,casestudies_gumbel_copula,casestudies_mixedsolver_twocpt,casestudies_mvgam_beta_var,casestudies_scr_marginalized,casestudies_splines_b_spline,casestudies_stanecon_joint_iv,ch09_m5_8s,ch09_m5_8s2,ch09_m9_1,ch09_m9_1_chains4,ch09_m9_2,ch09_m9_3,ch09_m9_4,ch09_m9_5,ch09_mp,ch11_m11_10,ch11_m11_11,ch11_m11_4,ch11_m11_5,ch11_m11_6,ch11_m11_7,ch11_m11_8,ch11_m11_9,ch11_m_pois,ch12_m12_1,ch12_m12_2,ch12_m12_3,ch12_m12_3_alt,ch12_m12_4,ch12_m12_5,ch12_m12_6,ch12_m12_7,ch13_m13_1,ch13_m13_2,log10earn_height,sesame_one_pred_a",
+      "pdb": "/Users/xitrium/claud/stanrt/deps/posteriordb",
+      "points": 10,
+      "rounds": 6,
+      "stanc": "/Users/xitrium/claud/stanrt/deps/stanc3/stanc-pinned",
+      "stancflags": "",
+      "stanli_compile": "/Users/xitrium/claud/stanrt/deps/stanc3/embed/4ae5ea7489b1ce19/stanli-compile",
+      "warmup_ms": 20
+    },
+    "executables": {
+      "bench": "17b57137cd8057f1271c65d5e3988fc42fd7aaf63affadefa61431dd111834c8",
+      "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
+      "stanli_compile": "6242d52865a315ae3117b42277d537659efbf73840491bf2ff87bf7d2e0efae3"
+    },
+    "inputs": {
+      "aalto_binomb": {
+        "collection": "educational",
+        "data": "369a429bdb72de6d3cfe58c43578323d1d940c10e6be576eb7e7b85308510177",
+        "gradient_count": 5611,
+        "point_source": "reference_run",
+        "points_sha256": "3f8a4d8994eda57749bbdf6011de788f6ed85e053e847145d65b4a40954187e6",
+        "reference_sha256": "e8344dc40998d32f0fe1ba3ef858d43dc7cf8a747cd4d4f5f2cc615554392457",
+        "stan": "1f6704e45bad9b8d008428b4c4e1bdc9e94442da1c5439c3500d1f662b82095d"
+      },
+      "arma11": {
+        "collection": "posteriordb",
+        "data": "42dae9f7ccca02a5e62f6e89e6e0ffcc15dee5d42638d7540147b0c8b88b8cab",
+        "gradient_count": 11165,
+        "point_source": "reference_run",
+        "points_sha256": "e6803b5488b5cc912ffe04d8dd74bfb393be2a5b74e2ca9a833f6fd52c9e51ab",
+        "reference_sha256": "618127a8ccce8f89f4cb45171dd6d109c93d8b39e14e36eb941d5ffa12a4f8a2",
+        "stan": "aa713e50a5154ab9efda30f2b5fe320d6a77510434ff73cef6708cbf72d1fae8"
+      },
+      "brms_ma": {
+        "collection": "brms",
+        "data": "c95dec2db2cc11054391b296d25b6a061c6845dd4aa8f3914fa1a292b8848448",
+        "gradient_count": 11072,
+        "point_source": "reference_run",
+        "points_sha256": "a3eb1b997b5a334b0029d66a3d982c02d60b01ec52e4f51dc56ad32bc1dae058",
+        "reference_sha256": "bc2f3adf6635ed0e3ee834c3e80cc1171360d2a19a56f9c2389794bcec6fede4",
+        "stan": "e488657669bce08b13bc9339633e5548ec941a0710121d2d0d695ab921067178"
+      },
+      "brms_zoi_beta": {
+        "collection": "brms",
+        "data": "ee3e3f582e0c6ceaed17687ad3bb93dec91d7eca80621792e5c79a92d21c3f42",
+        "gradient_count": 12102,
+        "point_source": "reference_run",
+        "points_sha256": "7a51b910fb1906cacc18a61be1fd3609c2e4162390bf49b4b2d33dcc17f779ee",
+        "reference_sha256": "4e10cc90e5d7588f2c5fb792a30314b02505cfa5f4fde1d3454d045c13ed24d5",
+        "stan": "bd14ecfc0ea3f5ca0703096d95f6fdedbcfa26dabb530afe4e14eb43b6cc747a"
+      },
+      "bym2_offset_only": {
+        "collection": "posteriordb",
+        "data": "c7bae55788db89a30a809a38cea46ad725b0dcd218b10e398abfd67a03dd20c4",
+        "gradient_count": 201980,
+        "point_source": "reference_run",
+        "points_sha256": "1b7438db20703417ca710c33902345fd50b72a8e6e2c37c809f844f833448173",
+        "reference_sha256": "2e78f480bc046586497491458bb5e6ed774ceb0bbd418db2942bf1202aa1b161",
+        "stan": "0137ba98292c5dfeeb4cefa006a740f6d362fcf87ca02aa7b668b3040147ead1"
+      },
+      "casestudies_birthdays_hsgp": {
+        "collection": "casestudies",
+        "data": "a872054585a99721b6429ec16344a16b432fa21767eb9bd2c34995f13e9e6ed8",
+        "gradient_count": 268764,
+        "point_source": "reference_run",
+        "points_sha256": "b15db9196a1ce9bcdd3d839fcb9b4dc79c3a49a2d4dc81b86b923fac233619ee",
+        "reference_sha256": "9a0cf4f39b0993b9679478770a2f9006448eb5340375fc880e9842e8e188d13c",
+        "stan": "1471a7fbac5832ffaa36b1550409b3ed2416001a08b5b1369d9817ef81eb42ed"
+      },
+      "casestudies_gumbel_copula": {
+        "collection": "casestudies",
+        "data": "bfb0010d08654734ed727068ddc4ea5a0fee5afc46a20a45c4382e7946511dbe",
+        "gradient_count": 14360,
+        "point_source": "reference_run",
+        "points_sha256": "2127a43857e21a88a279282add27dfe1cd935d26e279c1c06291edd8a949115a",
+        "reference_sha256": "026f1182d22e955f6134c8621ed07261a67d29da0bc9a9fb85e3aae7f9e04d3f",
+        "stan": "17faa1efe2c258ea5c4207b8bea69b99646d7ef3d57668975ef86a35661bc371"
+      },
+      "casestudies_mixedsolver_twocpt": {
+        "collection": "casestudies",
+        "data": "fae05f079d3d9407022ee4a92f89136e01cb70b1bd0a1d3364865f27c35beaef",
+        "gradient_count": 5000,
+        "point_source": "fixed",
+        "reference_sha256": "1c6fe8c314fa3ad544acd0097f8ab2930701854642267105d82dc838165bbfd0",
+        "stan": "620f72717b4ee84042ca51c7d401d034cb21a1ad6331a29b1a329201a2171cc8"
+      },
+      "casestudies_mvgam_beta_var": {
+        "collection": "casestudies",
+        "data": "1a0471eebf7901e3143b683ddea5f94724a7ed0c55c392f03c53eb46ecfedeca",
+        "gradient_count": 630029,
+        "point_source": "reference_run",
+        "points_sha256": "cb144133354e50e579af6a9b6a9ce2432d22fd1290044607035bd5e319204d92",
+        "reference_sha256": "afa06b8a9148e084385a55bb5c92641ced50c81209eda9eeb8deb560d93ce9b8",
+        "stan": "33fd60a35a80924633585cf4372a49c6a5af8779ee5d8c102de6caf6a581b201"
+      },
+      "casestudies_scr_marginalized": {
+        "collection": "casestudies",
+        "data": "8f6ac334e63d3b869229bc19227d99eeeb96d4f725aa126e33bc87fe5d752a0c",
+        "gradient_count": 15699,
+        "point_source": "reference_run",
+        "points_sha256": "fb8386e4c8ae94e56fd32eee6e003ac98f7f5379a39ed0758e5eaf8fab185636",
+        "reference_sha256": "4c56ec4982d2033e5c9c0871add9e9e26dd1e97479e38240f02ffd47cd2f5cfe",
+        "stan": "ec5638cfc84ff816f21c335ea099c651fe0fa62932874c11818f460616f0dabf"
+      },
+      "casestudies_splines_b_spline": {
+        "collection": "casestudies",
+        "data": "4821727481e247c4656390aeb74c4a02f1fc6c774f2a5cc9beec9187ff720218",
+        "gradient_count": 120065,
+        "point_source": "reference_run",
+        "points_sha256": "df2684a44ae521f9d7a62b820a2645f2f1238092e0225b99e002c20f0ff4551f",
+        "reference_sha256": "724dc3399ca708c92c37da0334ca9fbfbd4bf0ed30607521c24969d2fa0bd0bb",
+        "stan": "75cf47c383f1ed8fe7c692e4b3da01949758485268a59f1be330fecfee825ab1"
+      },
+      "casestudies_stanecon_joint_iv": {
+        "collection": "casestudies",
+        "data": "219793f5b682df55a3e2071acca3052a3cb9de075129937c00f110f46f6bfa5d",
+        "gradient_count": 28414,
+        "point_source": "reference_run",
+        "points_sha256": "e09cce84c5b3504ff49eb1149ee580eb230f8bde3fc0dd405ba3904d2df1635f",
+        "reference_sha256": "c1d13e8ed652ba26670f5eb4b8375ac29ff7260d599505ddb518388fe7082e66",
+        "stan": "6ff7a17ad11be71325d8657e710f8a0552b8d0527afa4b21db57e8f6fe04b718"
+      },
+      "ch09_m5_8s": {
+        "collection": "rethinking",
+        "data": "ff6c8462be9cd91d867c044820e26ba8e10ebbcecc1d6627af3f1b93d00c3eae",
+        "gradient_count": 1373614,
+        "point_source": "reference_run",
+        "points_sha256": "6dd13a4e80762b271322d047142218a108ee940da00713d86af2b420ac41d511",
+        "reference_sha256": "6423939bd991b51620209cfafaf9f11e93f295ffefed4ee71af21d805202827a",
+        "stan": "3666921ac8625e096bd1149220241e81096fbcff5c03d995d8c7bf95ca1c1a09"
+      },
+      "ch09_m5_8s2": {
+        "collection": "rethinking",
+        "data": "ff6c8462be9cd91d867c044820e26ba8e10ebbcecc1d6627af3f1b93d00c3eae",
+        "gradient_count": 1109802,
+        "point_source": "reference_run",
+        "points_sha256": "13b9b210ca822761f12006b9078989a4fd747c650088823f6a1e4d964106ab44",
+        "reference_sha256": "ac00ee44c9ddb739d8955911b7e31ddd5ab0fcc4037c9816be91de604ab9fee4",
+        "stan": "60264cc3ba41c575c77fab60b239b9eb246f50496ef3e587e4099cadcee27caf"
+      },
+      "ch09_m9_1": {
+        "collection": "rethinking",
+        "data": "54f1cc46bd644716c5f9e4dbafbcc7cce457e60fa0732a101aec19bc8e07eaf1",
+        "gradient_count": 11339,
+        "point_source": "reference_run",
+        "points_sha256": "3bb5fc839409f42e7a817b15c08d95a5d023a7e52af7dac611be4ecff26617bc",
+        "reference_sha256": "f0cbbf39e65d5f7dba890c0fc41455e0c02c5f55933ef77b11594f83de45fdbb",
+        "stan": "c21cd7928e328c2dbcea3a872a8f70a674b873d1e9a085de57cbae5716f97425"
+      },
+      "ch09_m9_1_chains4": {
+        "collection": "rethinking",
+        "data": "54f1cc46bd644716c5f9e4dbafbcc7cce457e60fa0732a101aec19bc8e07eaf1",
+        "gradient_count": 11339,
+        "point_source": "reference_run",
+        "points_sha256": "3bb5fc839409f42e7a817b15c08d95a5d023a7e52af7dac611be4ecff26617bc",
+        "reference_sha256": "f0cbbf39e65d5f7dba890c0fc41455e0c02c5f55933ef77b11594f83de45fdbb",
+        "stan": "c21cd7928e328c2dbcea3a872a8f70a674b873d1e9a085de57cbae5716f97425"
+      },
+      "ch09_m9_2": {
+        "collection": "rethinking",
+        "data": "37bbcebbd4b6fce32ec82aacc707bab838ce294a276f148ea51318e8661355e6",
+        "gradient_count": 46703,
+        "point_source": "reference_run",
+        "points_sha256": "181e5ea03f7bb35261b1ccb9b6cc68ec48479d8afee8841906d45869e51ff78d",
+        "reference_sha256": "aa46fd6f38f96866f6bf0b9e3a3fd6edbcf5e905cbb0c524021061d4c093a499",
+        "stan": "8807c3028c508aeb12decd2dc7b58a8a60a831534abf4d0f63bfdc924eca4bd8"
+      },
+      "ch09_m9_3": {
+        "collection": "rethinking",
+        "data": "37bbcebbd4b6fce32ec82aacc707bab838ce294a276f148ea51318e8661355e6",
+        "gradient_count": 10804,
+        "point_source": "reference_run",
+        "points_sha256": "ca93506bada54cefb6e2b5ce0a9a34e45e3214b8187e14b4f55677ecd767486c",
+        "reference_sha256": "847ea5248fab323058c954fe0c711218ae4277cb139fff093fa0992a7bceadf3",
+        "stan": "6c5493b2e698f14efb65d1aff1a9d68b84f66791e3afc65b91634d08983693c3"
+      },
+      "ch09_m9_4": {
+        "collection": "rethinking",
+        "data": "d7fa0b6f011c1a0d034a4f8b1cf3529208b1e8e10a28def6ea074d8b8ebbf8ba",
+        "gradient_count": 1554782,
+        "point_source": "reference_run",
+        "points_sha256": "56e52680d661bbba13ce637ed4be2f7fa7717fd3b8a077ae256a9f93e59e9b53",
+        "reference_sha256": "f3443854f066935fba14029b3ed4247d70bd3521d320ccb26d3e656c21180845",
+        "stan": "c22edea492191554ff17aa216a291bde1ecd0ff21b89c13afea136e6dc481de9"
+      },
+      "ch09_m9_5": {
+        "collection": "rethinking",
+        "data": "d7fa0b6f011c1a0d034a4f8b1cf3529208b1e8e10a28def6ea074d8b8ebbf8ba",
+        "gradient_count": 398076,
+        "point_source": "reference_run",
+        "points_sha256": "d64fd1241565e2b1026b79882cadfd8f004a8c7af67e23b8072faaa512f59d2c",
+        "reference_sha256": "5f2ecbdbcf7e3b621d983315dca11ab81f025db43070ee8750785781d765e23c",
+        "stan": "b59d4cd338c07d6d7ed15040405fd1f35242c16a255e4efd0b5709ad45e068d8"
+      },
+      "ch09_mp": {
+        "collection": "rethinking",
+        "data": "6a3c3c4f99050b033f1360927dbfbb1c8f633d028693dab8db5ca1f8af89116e",
+        "gradient_count": 38916,
+        "point_source": "reference_run",
+        "points_sha256": "358db977ec2bdbc44ae3e87e9acef97834853cee23636974e9eac3e449e6ae0e",
+        "reference_sha256": "928c7cdc57a2464a899e2020e91e041b0cb23a3ffa2dd8d0377a69c1ab9350d9",
+        "stan": "dc2bc393d7104930cfafb8dcc6839a7f99fbdd08ee5493638d9923d47b03014f"
+      },
+      "ch11_m11_10": {
+        "collection": "rethinking",
+        "data": "2e3f0ce76f87204b5683d3d8fb9382b47d483911abd488a3448e481e8003f4a8",
+        "gradient_count": 10673,
+        "point_source": "reference_run",
+        "points_sha256": "43f6b5939f769330dc82bae285026fe1c708ac02bd6a3ccb727d2bb66c0e1c3a",
+        "reference_sha256": "06b59a61b1cfeba7635d2c1d992aa26ebc8e7bdb92d9b8a6536550f273d62279",
+        "stan": "cdd0aad345c787136106239b9410d8133c54c7a242554f88714c9ebedda69ba9"
+      },
+      "ch11_m11_11": {
+        "collection": "rethinking",
+        "data": "9ffe0691246f45b15af6754f66189cd39f40bb6a0b60fdc84b8d68ebd497f81f",
+        "gradient_count": 142998,
+        "point_source": "reference_run",
+        "points_sha256": "6e2db1ebbcc1fce5bbf419eb39ceb4e33d341792651f27ab9879f839e45c5d83",
+        "reference_sha256": "0d1791a03c4e728f1b604f3ddc84dd30f9c3b7e3107df18a31fc0f0eefe85aa3",
+        "stan": "1b03caa9601289eb2ccca0a61cae74dac54ed52e4b3477780a60a6dfab736285"
+      },
+      "ch11_m11_4": {
+        "collection": "rethinking",
+        "data": "d15cc4aa1cee7adb31cb4bede479ee9bef88b799e446f82bd4edfdc3653e46f9",
+        "gradient_count": 16522,
+        "point_source": "reference_run",
+        "points_sha256": "9fe21b09ac4b99bc5564417b3a1829a7110adcd5311705759ab64b73ab5e442d",
+        "reference_sha256": "43e81621318f7dda1c76fdeecb6a5913272f8b9e41bf9f6070b95d33e7931903",
+        "stan": "bbe45fa173a2496a602c3f827e9780999c36ebede6f8aea5338be9950b659d13"
+      },
+      "ch11_m11_5": {
+        "collection": "rethinking",
+        "data": "75107167e3982d65186d6c982a437c9d54849d07de3951482ef565fe36e2feaf",
+        "gradient_count": 29316,
+        "point_source": "reference_run",
+        "points_sha256": "331dd13a25d3e89c6eb5018c77d7f54cf0ec81031c2936e1cf576d9e43e73871",
+        "reference_sha256": "8d9a77e8ae42bb1157547ebf50f9a1d1258b16d7073c510bb3f1200963b582a4",
+        "stan": "93f314e551f252246a2c5b3d1a9f2dbaa63a95f6f3ffea574b479bb6d4fc7d0c"
+      },
+      "ch11_m11_6": {
+        "collection": "rethinking",
+        "data": "b3c05322b6b3949e29050d3382967ee763e307d05b1a3ae95961218e22c673df",
+        "gradient_count": 16698,
+        "point_source": "reference_run",
+        "points_sha256": "e1233682e87551aec3eda73a1359e80761fa753b34eee77fba3bcee8e5cee7d8",
+        "reference_sha256": "6a993c1db5bd4782e38ed2965f360bc0ada02579c6b0575e084fcf05b4b79301",
+        "stan": "612c2aef8a20db059ad9536b70d78374975bf465141b74a8237a79dc6bce7b0e"
+      },
+      "ch11_m11_7": {
+        "collection": "rethinking",
+        "data": "16f18a7d131efceeefb0a57d021ae0c3eca4be7266355dfd181db3e8cd5ec38d",
+        "gradient_count": 7032,
+        "point_source": "reference_run",
+        "points_sha256": "49b4bcf4f5a3f357db54d6453efcaec4bbbc7d1a14f4fef439f19e651f60be47",
+        "reference_sha256": "7d951c431ce49c29a74a2089d4d35abf4ba0a87d5c375349a8e3e4fceb0fd230",
+        "stan": "0abdcde72ea430c077867c287f8c31c454b6ccdf27cfdd961a126cfe8fe2cfa9"
+      },
+      "ch11_m11_8": {
+        "collection": "rethinking",
+        "data": "851a288424cb6b12c5541d3f5d08640bdbf753225eb37f06949ce485e893b651",
+        "gradient_count": 50881,
+        "point_source": "reference_run",
+        "points_sha256": "efd35d2c5ee05978b8f023b046c572dbca67e868ce39d2dc8e4b2baa96e69c70",
+        "reference_sha256": "44960f885e31770badc22a561d7cf51d5a25e266b9ea1e4781c0bf3bc9ca8a60",
+        "stan": "f22fccc328f7b8368dd37b262e5bff935f47e35e8d6326efcc1413704964fe7e"
+      },
+      "ch11_m11_9": {
+        "collection": "rethinking",
+        "data": "2e3f0ce76f87204b5683d3d8fb9382b47d483911abd488a3448e481e8003f4a8",
+        "gradient_count": 5077,
+        "point_source": "reference_run",
+        "points_sha256": "879cecd7f09e3dfc57d3877fd55cd1bf74a908dc59d5c8318c631d223a61a8b7",
+        "reference_sha256": "9fe8f8b25170b1faf4951262aed9ac6c9553b11c42753900aa27c4276378d9b5",
+        "stan": "a76202ef602ea4f3c3e9640533133e6370ead1be1292b6c90cc3921940d5b35a"
+      },
+      "ch11_m_pois": {
+        "collection": "rethinking",
+        "data": "c670ba32fd887a1197d191ef0e4e03c675944eb7a82b169b4e511e0f4a0ddf04",
+        "gradient_count": 6847,
+        "point_source": "reference_run",
+        "points_sha256": "22c763fe599aff2144a95ce6ca94456bda389be96b32b4f0bc017626b4bccfe4",
+        "reference_sha256": "1d374612228a855978affcff7312cbf2ff171aa297fbe6c1e70327eccb7b6583",
+        "stan": "d64162e88151ae9d4646d3cc578227658b42dcd5c8b4edff6d3d98d517515bd9"
+      },
+      "ch12_m12_1": {
+        "collection": "rethinking",
+        "data": "adb4fbdfca519159cf87f6ca038af06e3a260fa9f0d7069b544ae9f7a3a0024f",
+        "gradient_count": 11834,
+        "point_source": "reference_run",
+        "points_sha256": "35aaadf620c23b563e19ba2b9ecc7c4b94876d827853ab4b6c69e46fc4d150b7",
+        "reference_sha256": "9b554babdb45f9f576b78bb01a673f6b27f3efc8d591b11a39613b4376c65c9f",
+        "stan": "a8ecc58377228e5e1435d4a49e6d2ad8351981e5dcd79cc5a0951f9057301790"
+      },
+      "ch12_m12_2": {
+        "collection": "rethinking",
+        "data": "9ffe0691246f45b15af6754f66189cd39f40bb6a0b60fdc84b8d68ebd497f81f",
+        "gradient_count": 64250,
+        "point_source": "reference_run",
+        "points_sha256": "306b291df8af58881421ef039aa2f5d293d278fc44389cf1f722ac00ceff6936",
+        "reference_sha256": "e165e9027a327d0b6278b83f8c79958b625d8caac87b0e326fcc3ccb7c9b5d41",
+        "stan": "f44c27506445e0e43fe9a2be0a411adf00f767324df6769d82e81eaaa9efa01a"
+      },
+      "ch12_m12_3": {
+        "collection": "rethinking",
+        "data": "c37aff992068d299981affb4ade9e372597b8b31d9dd2172a2e21c2a0a8da638",
+        "gradient_count": 10786,
+        "point_source": "reference_run",
+        "points_sha256": "7b8e51cdf8f92923efc1318418f2372f0785ee6e04ab1f52a7c11d590afdde79",
+        "reference_sha256": "8e96cce2454f6300797cc4a1dc3ebe14e07b980dbf16ddb28cfb67221fbe7f1b",
+        "stan": "6b2605c27466454ae942b3ab10ea02cebd46afbe5da603ef8f95e1118db72ef4"
+      },
+      "ch12_m12_3_alt": {
+        "collection": "rethinking",
+        "data": "c37aff992068d299981affb4ade9e372597b8b31d9dd2172a2e21c2a0a8da638",
+        "gradient_count": 11032,
+        "point_source": "reference_run",
+        "points_sha256": "c0b629a6fef915c12bfc8c2167418f61931554e2ea049456c2922d6c9f76ac91",
+        "reference_sha256": "487c292cb454da845791ad7987b85b1acf5a91bbf8e7a4fb0c053ba3788331d5",
+        "stan": "94c86ea3602ad84b5ca04fd935ccab26b6293c22d7fc13f029873459cc527c59"
+      },
+      "ch12_m12_4": {
+        "collection": "rethinking",
+        "data": "7067410ad25ba68cefd5c363c0ec563c037675c68bbbc596d487ae2249388b0f",
+        "gradient_count": 18612,
+        "point_source": "reference_run",
+        "points_sha256": "771b8ab4c117e4c6a37fdbc608df0cee460ba0c97c2023ff8c7283f9b1017cb9",
+        "reference_sha256": "633fa287f6ba6fd09a566f38cd3bb77c789f8308f600a414716438c474cec26d",
+        "stan": "7188491dd81f95d1c7914a47d0a248dbf96ada248d1655592f7b7303a2329a34"
+      },
+      "ch12_m12_5": {
+        "collection": "rethinking",
+        "data": "229cab2947e60a8923fd6905ee24a2f123237ff72c5c5b9cc3bfe80b296b86c2",
+        "gradient_count": 37415,
+        "point_source": "reference_run",
+        "points_sha256": "7dd6c3ff770cb3b5c8fe69fc020f398b54cee2fe961c9283221affd762b7e9d5",
+        "reference_sha256": "5a8a7ca0702c6b7389feaa570e0701e77a50191384010c38792621ce3aee5477",
+        "stan": "05131f702b24b6caf29d07339cef7f796f1a6bf544ded6ee0ce9fb77196bf357"
+      },
+      "ch12_m12_6": {
+        "collection": "rethinking",
+        "data": "aec4ef4dc42db36c21bb596c47bca4fef1f8a31c2b11f385cea6ddaa35f97f8a",
+        "gradient_count": 110861,
+        "point_source": "reference_run",
+        "points_sha256": "53884ede44224c1b48c09983f46ed3445667bde87192b1b99d06f55c12dc2225",
+        "reference_sha256": "84c872e20115af02570109d931e8e31f3b46b9c381a2147593c94b213a8d755c",
+        "stan": "ca4a1998ce4252b3041c6fa3494383cbb6052382a8fb671aa4c54d578e3cf0f9"
+      },
+      "ch12_m12_7": {
+        "collection": "rethinking",
+        "data": "c062c4142d653eeea96f941c97426afc56e1efe4a6af237a1d523dd2ca6187cb",
+        "gradient_count": 48595,
+        "point_source": "reference_run",
+        "points_sha256": "39fb3683cb4e3fee694367aa11cb4585978dd2cd972051c75e68cb13799bba73",
+        "reference_sha256": "c68ca583c7b743a5838dceda3173a6483655e73abf05742a79d88d6e78b24443",
+        "stan": "343bd2f6c6e0a8b352dcc3345bc4dbc3d91baeabc0e3862c876cbde4970d15d6"
+      },
+      "ch13_m13_1": {
+        "collection": "rethinking",
+        "data": "43cd5043bb469cd8bff9f749731cc0ab204d3d6823972650d339375ffacc794b",
+        "gradient_count": 18514,
+        "point_source": "reference_run",
+        "points_sha256": "4e901f5d1086d15a906a3c4616fca30271dc6e550f976eba4e44ad0918ff6f5e",
+        "reference_sha256": "abfc628ffd742ac73e5c0ac56aac4273e4deb1fd81cf7f8d125541a630c4fa59",
+        "stan": "a41ae7a3dae0680f6c6294ffe661ff563a49ff7b0d589fcf85a85999adc96551"
+      },
+      "ch13_m13_2": {
+        "collection": "rethinking",
+        "data": "43cd5043bb469cd8bff9f749731cc0ab204d3d6823972650d339375ffacc794b",
+        "gradient_count": 22911,
+        "point_source": "reference_run",
+        "points_sha256": "f02a8ee71558494fc11d52972ee2e46b4144cdbf4606636f485b877dce42ee8c",
+        "reference_sha256": "21e1353858ff358f411a8a85a9bb2ff52f596d367126ec5ab46191645baa6d45",
+        "stan": "647767e7cdf0c159404803cfa8a1d9d7afca42a46a5c0f89ed7621dff43f3cb1"
+      },
+      "log10earn_height": {
+        "collection": "posteriordb",
+        "data": "a3c1192078b1e08b68bed1c075ebb3072c84db7dc031b678ab66293d3691504c",
+        "gradient_count": 142544,
+        "point_source": "reference_run",
+        "points_sha256": "f76db82fe8ff6f0bb56ad8295ac1cc681c09506c638bb07b05879e677e3a0d3a",
+        "reference_sha256": "e69861586bdc2337f5ca13386adb2886c3b737e8619295bcc579fc424a753bda",
+        "stan": "69df8e51be53f4e4ac8a2756927a3b7dc2ca61cbaf4c6a65d790298287a049c2"
+      },
+      "sesame_one_pred_a": {
+        "collection": "posteriordb",
+        "data": "66f163f15d329a745161bc12b50c0c92964436de01f87a786e6e7a6bb6366262",
+        "gradient_count": 15535,
+        "point_source": "reference_run",
+        "points_sha256": "718aaf17494278164932475a9c31a2ef450bca4a47547bb2360e2c670afce319",
+        "reference_sha256": "94c4b36db795d7935df167eaa1bc05c6df6254122f30d325a1a29ba12219bf27",
+        "stan": "8fa82cd7e6c4d1f23db8de2cd0f8a5eb6efedc8369ddccc5e4f3476a61d6fc73"
+      }
+    },
+    "machine": {
+      "host": "Seans-Mac-Studio.local",
+      "logical_cpus": 32,
+      "platform": "macOS-26.6.2-arm64-arm-64bit",
+      "processor": "arm"
+    },
+    "points_file_sha256": "1d6c82edc3edd55fb85294b44ce1d1bc25a160f1dc456ee15077c7eab999b7fd",
+    "protocol": "stanli-corpus-v6",
+    "reference_settings": {
+      "chains": 1,
+      "delta": 0.8,
+      "draws": 1000,
+      "max_depth": 10,
+      "points": 10,
+      "save_warmup": true,
+      "seed": 1,
+      "warmup": 1000
+    },
+    "sources": {
+      "harnesses/corpus_bench.py": "c9e9f6af9ff31567c044e4c9eda7553bb50ad2c374dac5f180af3de813357175",
+      "tools/bench_cmdstan_grad.cpp": "eb4ef7c0bb27aac34a189f605af5ed0ea0869928293ce5f0aa1793a3a782536f",
+      "tools/bench_grad.cpp": "df640511dfb1c58985ba6736362e86eff63658f994c6e3706c1e3f0f19b4b286",
+      "tools/benchmark_timer.hpp": "08c7b09589d126d78b91b8f81e53b8f772f58dbcdc906bad9ca70397d13181d4",
+      "tools/cmdstan_ref.py": "6b7688625b3aeac2261b77f97c39f6264cc474068e045655acf367cb8fedd65b",
+      "tools/corpus_inventory.py": "700cb1c60d0ac678b0bf448735577f9d09985724eb51c1e039de2cfa07d641c6",
+      "tools/numerical_gates.py": "21b20c6e9bc301aee20b67929e9d7d5b72eeb8648b657bc8b90eab84ce5b03b9",
+      "tools/verify_refs.py": "3b002c12b53cc9dfb40adaa89b92a37f761e7b1368fd6017769e89c94b48bd76"
+    },
+    "stanli_source": {
+      "head": "441e8d0434923ce3b4ed32e556885a12fecb41fa",
+      "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "threads": {
+      "MKL_NUM_THREADS": "1",
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "STAN_NUM_THREADS": "1",
+      "VECLIB_MAXIMUM_THREADS": "1"
+    },
+    "toolchains": {
+      "build_environment": {
+        "CC": null,
+        "CFLAGS": null,
+        "CPPFLAGS": null,
+        "CXX": null,
+        "CXXFLAGS": null,
+        "LDFLAGS": null,
+        "MAKEFLAGS": null
+      },
+      "clang_sha256": "b8763cf250e607a778bb4603cecb5b90338814d0a3dfcba0d57b1de242f610e9",
+      "cmdstan": {
+        "head": "d3d5df6a22565edbe13edbd4eb40762cc8c5a4d6",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "libraries": {
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_cvodes.a": "3c7398013f7c7c2d271be1107495b4af3fa6c91ce4b276987e7da589c1b3a9ab",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_idas.a": "c4fa89a1f841cba924769baf133fa60cd0fac4a94c1c3bfd247664600de62ca7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_kinsol.a": "9c277256b65e09dc5b77e26ccf9c967cbd612c7f86f9334e334ed1678c19a2b7",
+        "stan/lib/stan_math/lib/sundials_6.1.1/lib/libsundials_nvecserial.a": "d1ea28ff4d38bb0e14febc427c257e67141451399ceb3a4f70ad348cfb2e60f3",
+        "stan/lib/stan_math/lib/tbb/libtbb.dylib": "3e1261fbe451cdfd7eddb0c93507065128c8ab02d4fcbbbfb20385a61f6f5289",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc.dylib": "9a6247602224ac8e233f06e381e38be4797a8120c9944828eeba971e75c5879f",
+        "stan/lib/stan_math/lib/tbb/libtbbmalloc_proxy.dylib": "0aba46a96c6c38bb32f8a7aa43dfd8d0b9aa1bc8537a1160d22b566dc8304e21"
+      },
+      "math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_fmt": {
+        "head": "40626af88bd7df9a5fb80be7b25ac85b122d6c21",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "stanli_math": {
+        "head": "5252d51d47c1d5e78005fc043ad996fad6dd8da8",
+        "tracked_diff_sha256": "a46ab8328d3da9cfaa9b5787dc73261f9f96d46bf6a935d1af1e1aed6a8040eb"
+      },
+      "stanli_stan": {
+        "head": "a6806ef8477a7b5f65b27449ec33528c162bc024",
+        "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    }
+  },
+  "run_id": "d87405bfd315928d",
+  "started_utc": "2026-12-28T14:29:39Z"
+}
