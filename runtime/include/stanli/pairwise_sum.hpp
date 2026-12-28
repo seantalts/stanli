@@ -205,12 +205,121 @@ inline double sum_grouped(const double* x, int64_t n, SumGrouping grouping) {
   return sum;
 }
 
+// Unfused SIMD leaf for contiguous dot/sum pairwise trees. No __restrict on
+// a/b so aliased dot products (a == b) remain UB-free.
+template <bool IsDot>
+inline double vec_reduce_leaf_simd(const double* a, const double* b,
+                                   int64_t n) noexcept {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+  if constexpr (!IsDot) (void)b;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+  float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+  auto term = [&](int64_t i) noexcept {
+    const float64x2_t va = vld1q_f64(a + i);
+    if constexpr (IsDot)
+      return vmulq_f64(va, vld1q_f64(b + i));
+    else
+      return va;
+  };
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    s0 = vaddq_f64(s0, term(i));
+    s1 = vaddq_f64(s1, term(i + 2));
+    s2 = vaddq_f64(s2, term(i + 4));
+    s3 = vaddq_f64(s3, term(i + 6));
+  }
+  for (; i + 2 <= n; i += 2) s0 = vaddq_f64(s0, term(i));
+  s0 = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
+  double r = vgetq_lane_f64(s0, 0) + vgetq_lane_f64(s0, 1);
+  if (i < n) r += IsDot ? a[i] * b[i] : a[i];
+  return r;
+#elif defined(__AVX2__)
+  __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
+  auto term = [&](int64_t i) noexcept {
+    const __m256d va = _mm256_loadu_pd(a + i);
+    if constexpr (IsDot)
+      return _mm256_mul_pd(va, _mm256_loadu_pd(b + i));
+    else
+      return va;
+  };
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    s0 = _mm256_add_pd(s0, term(i));
+    s1 = _mm256_add_pd(s1, term(i + 4));
+  }
+  for (; i + 4 <= n; i += 4) s0 = _mm256_add_pd(s0, term(i));
+  s0 = _mm256_add_pd(s0, s1);
+  alignas(32) double v[4];
+  _mm256_storeu_pd(v, s0);
+  double r = (v[0] + v[1]) + (v[2] + v[3]);
+  for (; i < n; ++i) r += IsDot ? a[i] * b[i] : a[i];
+  return r;
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+  __m128d s2 = _mm_setzero_pd(), s3 = _mm_setzero_pd();
+  auto term = [&](int64_t i) noexcept {
+    const __m128d va = _mm_loadu_pd(a + i);
+    if constexpr (IsDot)
+      return _mm_mul_pd(va, _mm_loadu_pd(b + i));
+    else
+      return va;
+  };
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    s0 = _mm_add_pd(s0, term(i));
+    s1 = _mm_add_pd(s1, term(i + 2));
+    s2 = _mm_add_pd(s2, term(i + 4));
+    s3 = _mm_add_pd(s3, term(i + 6));
+  }
+  for (; i + 2 <= n; i += 2) s0 = _mm_add_pd(s0, term(i));
+  s0 = _mm_add_pd(_mm_add_pd(s0, s1), _mm_add_pd(s2, s3));
+  double v[2];
+  _mm_storeu_pd(v, s0);
+  double r = v[0] + v[1];
+  if (i < n) r += IsDot ? a[i] * b[i] : a[i];
+  return r;
+#else
+  double s[8] = {};
+  int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    for (int j = 0; j < 8; ++j) s[j] += IsDot ? a[i + j] * b[i + j] : a[i + j];
+  }
+  for (int j = 0; i + j < n; ++j)
+    s[j] += IsDot ? a[i + j] * b[i + j] : a[i + j];
+  for (int w = 8; w > 1; w /= 2)
+    for (int j = 0; j < w / 2; ++j) s[j] = s[2 * j] + s[2 * j + 1];
+  return s[0];
+#endif
+}
+
+template <bool IsDot, int64_t Leaf>
+inline double pairwise_reduce_simd(const double* a, const double* b,
+                                   int64_t n) noexcept {
+  if (n <= Leaf) return vec_reduce_leaf_simd<IsDot>(a, b, n);
+  const int64_t mid = n / 2;
+  return pairwise_reduce_simd<IsDot, Leaf>(a, b, mid) +
+         pairwise_reduce_simd<IsDot, Leaf>(a + mid, IsDot ? b + mid : nullptr,
+                                           n - mid);
+}
+
+inline double pairwise_sum_simd(const double* x, int64_t n) noexcept {
+  return pairwise_reduce_simd<false, 128>(x, nullptr, n);
+}
+
+inline double pairwise_dot_simd(const double* a, const double* b,
+                                int64_t n) noexcept {
+  return pairwise_reduce_simd<true, 256>(a, b, n);
+}
+
 inline void add_sum(double& acc, int64_t n, const double* x) {
   if (n <= kPairwiseBlock) {
     for (int64_t i = 0; i < n; ++i) acc += x[i];
     return;
   }
-  acc += pairwise_sum(x, n);
+  acc += n > 64 ? pairwise_sum_simd(x, n) : pairwise_sum(x, n);
 }
 
 inline void add_dot(double& acc, int64_t n, const double* a, const double* b) {
@@ -218,7 +327,7 @@ inline void add_dot(double& acc, int64_t n, const double* a, const double* b) {
     for (int64_t i = 0; i < n; ++i) acc += a[i] * b[i];
     return;
   }
-  acc += pairwise_dot(a, b, n);
+  acc += n > 64 ? pairwise_dot_simd(a, b, n) : pairwise_dot(a, b, n);
 }
 
 inline void add_neg_sum(double& acc, int64_t n, const double* x) {
@@ -511,6 +620,26 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
           s3, value(k), value(k + 1), value(k + 2), value(k + 3));
       k += 4;
     }
+  } else if constexpr (L == 8) {
+    double* __restrict sum_r = sum;
+    double* __restrict err_r = error;
+    while (k + 8 <= n) {
+#if defined(__clang__)
+#pragma clang fp reassociate(off) contract(off)
+#endif
+      int64_t s[8];
+      double b[8], a[8], nx[8];
+      for (int l = 0; l < 8; ++l) {
+        s[l] = static_cast<int64_t>(slot(k + l));
+        b[l] = value(k + l);
+      }
+      for (int l = 0; l < 8; ++l) a[l] = sum_r[l * n_slots + s[l]];
+      for (int l = 0; l < 8; ++l) nx[l] = a[l] + b[l];
+      for (int l = 0; l < 8; ++l) sum_r[l * n_slots + s[l]] = nx[l];
+      for (int l = 0; l < 8; ++l)
+        err_r[l * n_slots + s[l]] += two_sum_error(a[l], b[l], nx[l]);
+      k += 8;
+    }
   } else {
     while (k + L <= n) {
       for (int l = 0; l < L; ++l) {
@@ -531,21 +660,18 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
   for (int64_t s = 0; s < n_slots; ++s) {
     double total = slots[s], e = Persistent ? comp[s] : 0.0;
     if constexpr (Persistent) {
-      bool ok = true;
+      int ok = 1;
       for (int l = 0; l < L; ++l) {
-        if (!std::isfinite(sum[l * n_slots + s]) ||
-            !std::isfinite(error[l * n_slots + s])) {
-          ok = false;
-          break;
-        }
-        two_sum_finite_into(total, sum[l * n_slots + s], e);
-        e += error[l * n_slots + s];
-        if (!std::isfinite(total) || !std::isfinite(e)) {
-          ok = false;
-          break;
-        }
+        const double sv = sum[l * n_slots + s];
+        const double ev = error[l * n_slots + s];
+        ok &= static_cast<int>(std::isfinite(sv)) &
+              static_cast<int>(std::isfinite(ev));
+        two_sum_finite_into(total, sv, e);
+        e += ev;
+        ok &= static_cast<int>(std::isfinite(total)) &
+              static_cast<int>(std::isfinite(e));
       }
-      if (ok) {
+      if (ok) [[likely]] {
         slots[s] = total;
         comp[s] = e;
         continue;
@@ -675,9 +801,10 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     }
     return;
   }
-  // For small slot counts (<= 64), 8 lanes fit within 8 KiB in L1 and halve
-  // same-slot store-to-load forwarding collisions vs 4 lanes.
-  if (n_slots <= 64 && n >= 8 * n_slots) {
+  // For very small slot counts (<= 16), 8 lanes fit within 2 KiB in L1 and
+  // reduce same-slot store-to-load forwarding collisions vs 4 lanes; for
+  // 17..512 slots, 4 lanes halve the scratch footprint and reduction work.
+  if (n_slots <= 16 && n >= 8 * n_slots) {
     scatter_add_laned<true, false, 8>(slots, comp, n_slots, n, slot, value,
                                       scratch);
     return;
