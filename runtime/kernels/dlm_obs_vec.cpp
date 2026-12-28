@@ -157,18 +157,12 @@ void backward_vec_n1(int64_t r, int64_t T, double out_adj, const double* F,
 
   // Packed order for n == 1, vector V:
   //   F (r), G (1), V (r), W (1), m0 (1), C0 (1).
-  double* F_adj = packed_adj;
-  double* G_adj = F_adj + r;
-  double* V_adj = G_adj + 1;
-  double* W_adj = V_adj + r;
-  double* m0_adj = W_adj + 1;
-  double* C0_adj = m0_adj + 1;
-  for (int64_t j = 0; j < r; ++j) F_adj[j] += bar_F[j];
-  *G_adj += bar_G;
-  for (int64_t j = 0; j < r; ++j) V_adj[j] += bar_V[j];
-  *W_adj += bar_W;
-  *m0_adj += bar_m;
-  *C0_adj += bar_C;
+  for (int64_t j = 0; j < r; ++j) packed_adj[j] += bar_F[j];
+  packed_adj[r] += bar_G;
+  for (int64_t j = 0; j < r; ++j) packed_adj[r + 1 + j] += bar_V[j];
+  packed_adj[2 * r + 1] += bar_W;
+  packed_adj[2 * r + 2] += bar_m;
+  packed_adj[2 * r + 3] += bar_C;
 }
 
 // ============================================================================
@@ -215,6 +209,29 @@ STANLI_DLM_NOINLINE void accum_vec_inplace(double* dst, const double* src,
   for (int64_t i = 0; i < len; ++i) dst[i] += src[i];
 }
 
+inline void copy_doubles(double* dst, const double* src, int64_t len) {
+  std::memcpy(dst, src, static_cast<size_t>(len) * sizeof(double));
+}
+
+inline void vec_stash_copy(double*& stash, const double* src, int64_t len) {
+  copy_doubles(stash, src, len);
+  stash += len;
+}
+
+inline void vec_accum_pack(double*& p, const double* src, int64_t len) {
+  accum_vec_inplace(p, src, len);
+  p += len;
+}
+
+template <typename Fn>
+inline void rank1_loop(double* dst, int64_t n, const double* a, const double* b,
+                       Fn&& fn) {
+  for (int64_t j = 0; j < n; ++j) {
+    const double bj = b[j];
+    for (int64_t i = 0; i < n; ++i) dst[i + j * n] += fn(a[i], bj);
+  }
+}
+
 STANLI_DLM_NOINLINE void sym_vec_into(double* dst, const double* src, int64_t n,
                                       double scale) {
   for (int64_t j = 0; j < n; ++j) {
@@ -227,24 +244,14 @@ STANLI_DLM_NOINLINE void sym_vec_into(double* dst, const double* src, int64_t n,
 STANLI_DLM_NOINLINE void rank1_vec_add(double* dst, int64_t n, const double* a,
                                        const double* b, double scale,
                                        bool scale_product = false) {
-  if (scale == 1.0) {
-    for (int64_t j = 0; j < n; ++j) {
-      const double bj = b[j];
-      for (int64_t i = 0; i < n; ++i) dst[i + j * n] += a[i] * bj;
-    }
-    return;
-  }
-  if (scale_product) {
-    for (int64_t j = 0; j < n; ++j) {
-      const double bj = b[j];
-      for (int64_t i = 0; i < n; ++i) dst[i + j * n] += scale * (a[i] * bj);
-    }
-    return;
-  }
-  for (int64_t j = 0; j < n; ++j) {
-    const double bj = b[j];
-    for (int64_t i = 0; i < n; ++i) dst[i + j * n] += (scale * a[i]) * bj;
-  }
+  if (scale == 1.0)
+    rank1_loop(dst, n, a, b, [](double ai, double bj) { return ai * bj; });
+  else if (scale_product)
+    rank1_loop(dst, n, a, b,
+               [scale](double ai, double bj) { return scale * (ai * bj); });
+  else
+    rank1_loop(dst, n, a, b,
+               [scale](double ai, double bj) { return (scale * ai) * bj; });
 }
 
 STANLI_DLM_NOINLINE void dlm_sq_gemv_into(double* dst, int64_t n,
@@ -297,20 +304,17 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
 
   for (int64_t i = 0; i < T; ++i) {
     if (need_stash) {
-      std::memcpy(stash, m.data(), static_cast<size_t>(n) * sizeof(double));
-      stash += n;
-      std::memcpy(stash, C.data(), static_cast<size_t>(nn) * sizeof(double));
-      stash += nn;
+      vec_stash_copy(stash, m.data(), n);
+      vec_stash_copy(stash, C.data(), nn);
     }
 
     dlm_sq_gemv_into(p.data(), n, G.data(), false, m.data());
-    std::memcpy(m.data(), p.data(), static_cast<size_t>(n) * sizeof(double));
+    copy_doubles(m.data(), p.data(), n);
     dlm_sq_gemm_into(tmp_nn.data(), n, G.data(), false, C.data(), false, 0.0);
     dlm_sq_gemm_into(R_mat.data(), n, tmp_nn.data(), false, G.data(), true,
                      0.0);
     symmetrize_inplace(R_mat);
-    std::memcpy(C.data(), R_mat.data(),
-                static_cast<size_t>(nn) * sizeof(double));
+    copy_doubles(C.data(), R_mat.data(), nn);
     accum_vec_inplace(C.data(), W.data(), nn);
 
     for (int64_t j = 0; j < r; ++j) {
@@ -324,16 +328,13 @@ double forward_vec(int64_t n, int64_t r, int64_t T, bool include_const,
       for (int64_t k = 0; k < n; ++k) A[k] = p[k] * Q_inv;
 
       if (need_stash) {
-        std::memcpy(stash, m.data(), static_cast<size_t>(n) * sizeof(double));
-        stash += n;
-        std::memcpy(stash, C.data(), static_cast<size_t>(nn) * sizeof(double));
-        stash += nn;
+        vec_stash_copy(stash, m.data(), n);
+        vec_stash_copy(stash, C.data(), nn);
         stash[0] = Q;
         stash[1] = Q_inv;
         stash[2] = e;
         stash += 3;
-        std::memcpy(stash, A.data(), static_cast<size_t>(n) * sizeof(double));
-        stash += n;
+        vec_stash_copy(stash, A.data(), n);
       }
 
       if (i + 1 < T || j + 1 < r) {
@@ -392,31 +393,28 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
         bar_m.noalias() -= bar_e * F.col(j);
       }
       dlm_sq_gemv_into(tmp_n.data(), n, G.data(), true, bar_m.data());
-      std::memcpy(bar_m.data(), tmp_n.data(),
-                  static_cast<size_t>(n) * sizeof(double));
+      copy_doubles(bar_m.data(), tmp_n.data(), n);
     }
     return;
   }
 
   const double h = -0.5 * out_adj;
-  Eigen::Map<MatNN> bar_C(arena->alloc_zero<double>(static_cast<size_t>(n * n)),
-                          n, n);
-  Eigen::Map<MatNR> bar_F(arena->alloc_zero<double>(static_cast<size_t>(n * r)),
-                          n, r);
-  Eigen::Map<MatNN> bar_G(arena->alloc_zero<double>(static_cast<size_t>(n * n)),
-                          n, n);
-  Eigen::Map<Eigen::VectorXd> bar_V(
-      arena->alloc_zero<double>(static_cast<size_t>(r)), r);
-  Eigen::Map<MatNN> bar_W(arena->alloc_zero<double>(static_cast<size_t>(n * n)),
-                          n, n);
-
-  Eigen::Map<MatNN> S_C(arena->alloc<double>(static_cast<size_t>(n * n)), n, n);
-  Eigen::Map<MatNN> tmp_nn(arena->alloc<double>(static_cast<size_t>(n * n)), n,
-                           n);
-  Eigen::Map<MatNN> tmp_nn2(arena->alloc<double>(static_cast<size_t>(n * n)), n,
-                            n);
-  Eigen::Map<VecN> bar_p(arena->alloc<double>(static_cast<size_t>(n)), n);
-  Eigen::Map<VecN> bar_A(arena->alloc<double>(static_cast<size_t>(n)), n);
+  auto alloc_z = [&](int64_t k) {
+    return arena->alloc_zero<double>(static_cast<size_t>(k));
+  };
+  auto alloc_u = [&](int64_t k) {
+    return arena->alloc<double>(static_cast<size_t>(k));
+  };
+  Eigen::Map<MatNN> bar_C(alloc_z(nn), n, n);
+  Eigen::Map<MatNR> bar_F(alloc_z(n * r), n, r);
+  Eigen::Map<MatNN> bar_G(alloc_z(nn), n, n);
+  Eigen::Map<Eigen::VectorXd> bar_V(alloc_z(r), r);
+  Eigen::Map<MatNN> bar_W(alloc_z(nn), n, n);
+  Eigen::Map<MatNN> S_C(alloc_u(nn), n, n);
+  Eigen::Map<MatNN> tmp_nn(alloc_u(nn), n, n);
+  Eigen::Map<MatNN> tmp_nn2(alloc_u(nn), n, n);
+  Eigen::Map<VecN> bar_p(alloc_u(n), n);
+  Eigen::Map<VecN> bar_A(alloc_u(n), n);
 
   double dummy = 0.0;
   Eigen::Map<Eigen::MatrixXd> y_adj(need_y ? y_adj_ptr : &dummy, r,
@@ -462,8 +460,7 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
       for (int64_t k = 0; k < n; ++k)
         bar_Fj[k] += (2.0 * bar_Q) * tmp_n[k] + bar_f * m_j[k];
 
-      std::memcpy(bar_C.data(), S_C.data(),
-                  static_cast<size_t>(nn) * sizeof(double));
+      copy_doubles(bar_C.data(), S_C.data(), nn);
       rank1_vec_add(bar_C.data(), n, bar_p.data(), Fj.data(), 1.0);
       rank1_vec_add(bar_C.data(), n, Fj.data(), Fj.data(), bar_Q);
       for (int64_t k = 0; k < n; ++k) bar_m[k] += bar_f * Fj[k];
@@ -484,21 +481,15 @@ void backward_vec(int64_t n, int64_t r, int64_t T, double out_adj,
     dlm_sq_gemm_into(bar_C.data(), n, tmp_nn.data(), false, G.data(), false,
                      0.0);
     dlm_sq_gemv_into(tmp_n.data(), n, G.data(), true, bar_m.data());
-    std::memcpy(bar_m.data(), tmp_n.data(),
-                static_cast<size_t>(n) * sizeof(double));
+    copy_doubles(bar_m.data(), tmp_n.data(), n);
   }
 
   double* p = packed_adj_ptr;
-  accum_vec_inplace(p, bar_F.data(), n * r);
-  p += n * r;
-  accum_vec_inplace(p, bar_G.data(), nn);
-  p += nn;
-  accum_vec_inplace(p, bar_V.data(), r);
-  p += r;
-  accum_vec_inplace(p, bar_W.data(), nn);
-  p += nn;
-  accum_vec_inplace(p, bar_m.data(), n);
-  p += n;
+  vec_accum_pack(p, bar_F.data(), n * r);
+  vec_accum_pack(p, bar_G.data(), nn);
+  vec_accum_pack(p, bar_V.data(), r);
+  vec_accum_pack(p, bar_W.data(), nn);
+  vec_accum_pack(p, bar_m.data(), n);
   accum_vec_inplace(p, bar_C.data(), nn);
 }
 
@@ -511,17 +502,13 @@ double vec_forward(KernelCtx& ctx, const DlmDims& d, bool need_stash,
                    const double* G_ptr, const double* V_ptr,
                    const double* W_ptr, const double* m0_ptr,
                    const double* C0_ptr) {
-  double lp = 0.0;
-  if (d.n == 1) {
-    lp = forward_vec_n1(d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr,
-                        G_ptr[0], V_ptr, W_ptr[0], m0_ptr[0], C0_ptr[0],
-                        ctx.scratch);
-  } else {
-    lp = forward_vec<Eigen::Dynamic>(d.n, d.r, d.T, d.include_const, need_stash,
+  if (d.n == 1)
+    return forward_vec_n1(d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr,
+                          G_ptr[0], V_ptr, W_ptr[0], m0_ptr[0], C0_ptr[0],
+                          ctx.scratch);
+  return forward_vec<Eigen::Dynamic>(d.n, d.r, d.T, d.include_const, need_stash,
                                      y_ptr, F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr,
                                      C0_ptr, ctx.scratch);
-  }
-  return lp;
 }
 
 void vec_backward(KernelCtx& ctx, const DlmDims& d, const double* F_ptr,
