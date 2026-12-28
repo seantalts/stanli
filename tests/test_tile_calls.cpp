@@ -5,6 +5,7 @@
 // both forms on random and edge inputs and compares bits.
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/pairwise_sum.hpp>
 #include <stanli/stanli_jit.h>
 
 #include <cmath>
@@ -690,6 +691,70 @@ void test_vectorized_special_and_softmax() {
     for (size_t i = 0; i < x.size(); ++i)
       ok = ok && close_value(got[i], want[i]);
     check(ok, "OP_TANHV backward n=70 edge parity");
+  }
+  // OP_GATHER variant 6 run-structured backward: exact bitwise parity with
+  // scatter_add_comp across mixed run lengths, cancellation, and overflow/NaN.
+  {
+    const Kernel* k = find_kernel(OP_GATHER);
+    const int64_t n_slots = 6;
+    const int run_lens[] = {1, 2, 3, 4, 5, 7, 16, 40, 4, 6};
+    const int run_slots[] = {2, 0, 5, 1, 3, 1, 2, 4, 0, 4};
+    std::vector<int> idata;
+    for (size_t r = 0; r < 10; ++r)
+      idata.insert(idata.end(), (size_t)run_lens[r], run_slots[r]);
+    const int64_t n = (int64_t)idata.size();
+    auto check_case = [&](const char* name, std::vector<double> dout) {
+      std::vector<double> got((size_t)n_slots, 0.25),
+          got_c((size_t)n_slots, -1e-18);
+      std::vector<double> ref = got, ref_c = got_c;
+      std::vector<double> dummy_src((size_t)n_slots, 0.0);
+      ScratchArena arena;
+      EvalState st;
+      st.work = &arena;
+      KernelCtx ctx;
+      ctx.variant = 6;
+      ctx.n_in = 1;
+      ctx.in[0] = Desc{dummy_src.data(), n_slots};
+      ctx.in_adj[0] = Desc{got.data(), n_slots};
+      ctx.out = Desc{dummy_src.data(), n};
+      ctx.out_adj_vec = Desc{dout.data(), n};
+      ctx.idata = idata.data();
+      ctx.n_idata = n;
+      ctx.scratch = got_c.data();
+      ctx.eval_state = &st;
+      k->backward(ctx);
+      scatter_add_comp(
+          ref.data(), ref_c.data(), n_slots, n,
+          [&](int64_t i) { return idata[(size_t)i]; },
+          [&](int64_t i) { return dout[(size_t)i]; }, &arena);
+      bool ok = true;
+      for (int64_t s = 0; s < n_slots; ++s) {
+        const auto eq = [](double a, double b) {
+          if (std::isnan(a) && std::isnan(b)) return true;
+          uint64_t ua = 0, ub = 0;
+          std::memcpy(&ua, &a, 8);
+          std::memcpy(&ub, &b, 8);
+          return ua == ub;
+        };
+        ok = ok && eq(got[(size_t)s], ref[(size_t)s]) &&
+             eq(got_c[(size_t)s], ref_c[(size_t)s]);
+      }
+      check(ok, name);
+    };
+    std::vector<double> cancel((size_t)n);
+    for (int64_t i = 0; i < n; ++i)
+      cancel[(size_t)i] = (i % 4 == 0)   ? 1e16
+                          : (i % 4 == 1) ? 1.0
+                          : (i % 4 == 2) ? -1e16
+                                         : 2.0;
+    check_case("OP_GATHER var6 runs cancellation bitwise", cancel);
+    std::vector<double> ov = cancel;
+    ov[22] = 1e308;
+    ov[23] = 1e308;
+    ov[24] = -1e308;
+    ov[25] = -1e308;
+    ov[n - 1] = std::numeric_limits<double>::quiet_NaN();
+    check_case("OP_GATHER var6 runs overflow+NaN replay bitwise", ov);
   }
   // OP_LOG_MIX_VEC backward width=24 with theta[0]==0 (must never yield NaN).
   {
