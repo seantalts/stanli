@@ -179,19 +179,11 @@ struct MjOrdinalOps {
   Expm1Fn mk_expm1;
   Value abs(Value x) const { return b.abs(x); }
   Value neg(Value x) const { return b.neg(x); }
-  Value mul(Value a, Value c) const { return b.mul(a, c); }
-  Value div(Value a, Value c) const { return b.div(a, c); }
   Value sub(Value a, Value c) const { return b.sub(a, c); }
   Value constant(double c) const { return mk_cf(c); }
   Value exp(Value x) const { return mk_exp(x); }
   Value log1p(Value u) const { return mk_log1p(u); }
   Value expm1(Value x) const { return mk_expm1(x); }
-  Value std_log_neg_expm1(Value a) const {
-    return b.call((const void*)&cold_std_log, kSigUnary,
-                  {b.neg(b.call((const void*)&cold_std_expm1, kSigUnary, {a},
-                                /*nomem=*/true))},
-                  /*nomem=*/true);
-  }
   Value select_lt_zero(Value x, Value t, Value f) const {
     return b.select(b.cmp(Cond::Lt, x, mk_cf(0.0)), t, f);
   }
@@ -223,21 +215,6 @@ struct MjOrdinalOps {
                          NormFn&& norm_fn) const {
     return branch_if(b.cmp(Cond::Lt, y, mk_cf(cutoff)), mk_block({}), tail_fn,
                      norm_fn);
-  }
-  template <typename HotFn, typename ColdFn>
-  Value branch_in_neg_range(Value x, double max_abs, bool open_zero,
-                            HotFn&& hot_fn, ColdFn&& cold_fn) const {
-    const Value ok =
-        b.band(b.cmp(Cond::Ge, x, mk_cf(-max_abs)),
-               b.cmp(open_zero ? Cond::Lt : Cond::Le, x, mk_cf(0.0)));
-    return branch_if(ok, mk_cold_block(), std::forward<HotFn>(hot_fn),
-                     std::forward<ColdFn>(cold_fn));
-  }
-  template <typename HiFn, typename LoFn>
-  Value branch_gt_log_half(Value a, HiFn&& hi_fn, LoFn&& lo_fn) const {
-    return branch_if(b.cmp(Cond::Gt, a, mk_cf(stan::math::LOG_HALF)),
-                     mk_block({}), std::forward<HiFn>(hi_fn),
-                     std::forward<LoFn>(lo_fn));
   }
 };
 
@@ -837,23 +814,6 @@ bool Emitter::lower_unary(const Op& op) {
               log_inv_logit_value_ops(
                   ops, x, block_math::kExpTabMaxAbs, [&](Value v) {
                     return call_nomem((const void*)&ordinal_log_inv_logit,
-                                      kSigUnary, {v});
-                  }));
-          return true;
-        }
-        if (op.aux == OP_LOG1M_EXP) {
-          const Value x = el(in(op, 0), 0);
-          const auto ops = make_mj_ordinal_ops(
-              b(), [this](std::initializer_list<Type> ts) { return block(ts); },
-              [this] { return block({}, true); },
-              [this](double c) { return cf(c); },
-              [this](Value v) { return emit_exp_scalar(v); },
-              [this](Value v) { return emit_log1p_scalar(v); },
-              [this](Value v) { return emit_expm1_scalar(v); });
-          put(out(op), 0,
-              log1m_exp_value_ops(
-                  ops, x, block_math::kExpTabMaxAbs, [&](Value v) {
-                    return call_nomem((const void*)&ordinal_log1m_exp,
                                       kSigUnary, {v});
                   }));
           return true;
@@ -1580,24 +1540,12 @@ bool Emitter::lower_adj_accum(const Op& op) {
             rs,
             log_inv_logit_slope_ops(ops, get(y), uaux == OP_LOG1M_INV_LOGIT)));
       }
-      if (u == UnaryOp::Table && uaux == OP_LOG1M_EXP) {
-        const auto ops = make_mj_ordinal_ops(
-            b(), [this](std::initializer_list<Type> ts) { return block(ts); },
-            [this] { return block({}, true); },
-            [this](double c) { return cf(c); },
-            [this](Value v) { return emit_exp_scalar(v); },
-            [this](Value v) { return emit_log1p_scalar(v); },
-            [this](Value v) { return emit_expm1_scalar(v); });
-        return add_delta(log1m_exp_delta_ops(
-            ops, get(x), rs, block_math::kExpTabMaxAbs,
-            [&](Value vx, Value vs) {
-              return call_nomem((const void*)&ordinal_log1m_exp_delta,
-                                kSigBinary, {vx, vs});
-            }));
-      }
-      if (u == UnaryOp::Table && uaux == OP_INV_CLOGLOG) {
-        return add_delta(call_nomem((const void*)&inv_cloglog_delta_pure,
-                                    kSigBinary, {get(x), rs}));
+      if (u == UnaryOp::Table &&
+          (uaux == OP_LOG1M_EXP || uaux == OP_INV_CLOGLOG)) {
+        const void* fn = uaux == OP_LOG1M_EXP
+                             ? (const void*)&ordinal_log1m_exp_delta
+                             : (const void*)&inv_cloglog_delta_pure;
+        return add_delta(call_nomem(fn, kSigBinary, {get(x), rs}));
       }
       const Value r = unary_pullback_into(
           u, rs, [&] { return ow ? cf(0.0) : load_adj(c); },
