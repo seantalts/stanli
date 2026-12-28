@@ -207,6 +207,7 @@ struct MjPbOps {
   mj::Value mul(mj::Value a, mj::Value z) const { return b.mul(a, z); }
   mj::Value div(mj::Value a, mj::Value z) const { return b.div(a, z); }
   mj::Value neg(mj::Value a) const { return b.neg(a); }
+  mj::Value sqrt(mj::Value a) const { return b.sqrt(a); }
   mj::Value select_pos_finite(mj::Value v, mj::Value yes, mj::Value no) const {
     constexpr double kPbInf = std::numeric_limits<double>::infinity();
     const mj::Value ok = b.band(b.cmp(mj::Cond::Gt, v, cnst(0.0)),
@@ -263,13 +264,9 @@ inline mj::Value emit_unary_pullback_into(mj::Builder& b, mj::Type type,
       return b.add(a, t);
     }
     case UnaryOp::Asin:
-    case UnaryOp::Acos: {
-      // OP_ASIN / OP_ACOS rows: ±(s / sqrt((1 - x) * (1 + x))).
-      const mj::Value rx = x();
-      const mj::Value d =
-          b.div(s, b.sqrt(b.mul(b.sub(cnst(1.0), rx), b.add(cnst(1.0), rx))));
-      return b.add(acc(), u == UnaryOp::Asin ? d : b.neg(d));
-    }
+      return b.add(acc(), asin_pullback_ops(o, x(), s));
+    case UnaryOp::Acos:
+      return b.add(acc(), acos_pullback_ops(o, x(), s));
     case UnaryOp::Inv:
       return b.add(acc(), inv_pullback_ops(o, x(), s));
     case UnaryOp::Fabs:

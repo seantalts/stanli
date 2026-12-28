@@ -189,17 +189,29 @@ struct MjLogisticOps {
   Value neg(Value a) const { return b.neg(a); }
   Value exp(Value a) const { return mk_exp(a); }
   template <typename ThenFn, typename ElseFn>
-  Value branch_lt(Value v, double cutoff, ThenFn&& then_fn,
-                  ElseFn&& else_fn) const {
+  Value branch_cmp(Cond cond, Value v, double cutoff, ThenFn&& then_fn,
+                   ElseFn&& else_fn) const {
     const mj::Block hot = mk_block({}), tail = mk_cold(),
                     done = mk_block({Type::F64});
-    b.br_cond(b.cmp(Cond::Lt, v, mk_cf(cutoff)), hot, {}, tail, {});
+    b.br_cond(b.cmp(cond, v, mk_cf(cutoff)), hot, {}, tail, {});
     b.set_block(hot);
     b.br(done, {then_fn()});
     b.set_block(tail);
     b.br(done, {else_fn()});
     b.set_block(done);
     return b.param(done, 0);
+  }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_lt(Value v, double cutoff, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    return branch_cmp(Cond::Lt, v, cutoff, std::forward<ThenFn>(then_fn),
+                      std::forward<ElseFn>(else_fn));
+  }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_gt(Value v, double cutoff, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    return branch_cmp(Cond::Gt, v, cutoff, std::forward<ThenFn>(then_fn),
+                      std::forward<ElseFn>(else_fn));
   }
 };
 
@@ -1206,18 +1218,15 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
     return b().add(acc(), b().mul(s, sl));
   }
   if (u == UnaryOp::Expm1) {
-    // OP_EXPM1 row: seed * (y > -0.5 ? y + 1.0 : std::exp(x)).
     const Value rx = x(), ry = y();
-    const auto hot = block({});
-    const auto cold = block({}, true);
-    const auto join = block({Type::F64});
-    b().br_cond(b().cmp(Cond::Gt, ry, cf(-0.5)), hot, {}, cold, {});
-    b().set_block(hot);
-    b().br(join, {b().add(ry, cf(1.0))});
-    b().set_block(cold);
-    b().br(join, {call_nomem((const void*)&cold_std_exp, kSigUnary, {rx})});
-    b().set_block(join);
-    return b().add(acc(), b().mul(s, b().param(join, 0)));
+    auto o = make_mj_logistic_ops(
+        b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+        [this] { return block({}, true); }, [this](double c) { return cf(c); },
+        [this](Value v) {
+          return call_nomem((const void*)&cold_std_exp, kSigUnary, {v});
+        });
+    const Value d = expm1_pullback_ops(o, rx, ry, s);
+    return b().add(acc(), d);
   }
   if (u == UnaryOp::Phi) {
     const Value rx = x();
