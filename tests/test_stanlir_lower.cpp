@@ -4045,6 +4045,355 @@ model {
     }
   }
 }
+
+void test_svd_single_factors_source() {
+  const auto bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  // Rectangular m > n, rectangular m < n, square, 1x1, empty (0x0, 3x0, 0x3),
+  // data-only (transformed data + GQ) and active parameters, plus repeated
+  // singular values (finite singular_values gradient).
+  const std::string code = R"(
+data {
+  matrix[4, 2] D_tall;
+  matrix[2, 4] D_wide;
+  matrix[3, 3] D_sq;
+}
+transformed data {
+  vector[2] td_sv_t = singular_values(D_tall);
+  matrix[4, 2] td_u_t = svd_U(D_tall);
+  matrix[2, 2] td_v_t = svd_V(D_tall);
+  vector[2] td_sv_w = singular_values(D_wide);
+  matrix[2, 2] td_u_w = svd_U(D_wide);
+  matrix[4, 2] td_v_w = svd_V(D_wide);
+  vector[3] td_sv_s = singular_values(D_sq);
+  matrix[0, 0] e00;
+  matrix[3, 0] e30;
+  matrix[0, 3] e03;
+  vector[0] sv_e00 = singular_values(e00);
+  matrix[0, 0] u_e30 = svd_U(e30);
+  matrix[0, 0] v_e03 = svd_V(e03);
+}
+parameters {
+  matrix[4, 2] A_tall;
+  matrix[2, 4] A_wide;
+  matrix[3, 3] A_sq;
+  matrix[1, 1] A_1x1;
+  real s_rep;
+}
+model {
+  vector[2] sv_t = singular_values(A_tall);
+  matrix[4, 2] u_t = svd_U(A_tall);
+  matrix[2, 2] v_t = svd_V(A_tall);
+  vector[2] sv_w = singular_values(A_wide);
+  matrix[2, 2] u_w = svd_U(A_wide);
+  matrix[4, 2] v_w = svd_V(A_wide);
+  vector[3] sv_s = singular_values(A_sq);
+  matrix[3, 3] u_s = svd_U(A_sq);
+  matrix[3, 3] v_s = svd_V(A_sq);
+  vector[1] sv_1 = singular_values(A_1x1);
+  // Repeated singular values: singular_values gradient is finite (0.3).
+  vector[3] sv_rep = singular_values(diag_matrix(rep_vector(2.0 + 0.1 * s_rep, 3)));
+  matrix[0, 0] ae00;
+  target += 1.3 * sum(sv_t) + 0.2 * sum(u_t) + 0.3 * sum(v_t)
+          + 1.1 * sum(sv_w) + 0.25 * sum(u_w) + 0.15 * sum(v_w)
+          + 0.9 * sum(sv_s) + 0.1 * sum(u_s) + 0.12 * sum(v_s)
+          + 0.8 * sv_1[1] + sum(sv_rep)
+          + sum(singular_values(ae00)) + sum(svd_U(ae00)) + sum(svd_V(ae00))
+          + 0.01 * (sum(td_sv_t) + sum(td_u_t) + sum(td_v_t)
+                    + sum(td_sv_w) + sum(td_u_w) + sum(td_v_w)
+                    + sum(td_sv_s) + sum(sv_e00) + sum(u_e30) + sum(v_e03));
+}
+)";
+  const std::string data = R"({
+    "D_tall": [[1.2, -0.5], [0.3, 2.1], [-1.4, 0.7], [0.8, 1.5]],
+    "D_wide": [[1.1, -0.7, 0.4, 2.0], [-0.3, 1.5, -1.2, 0.6]],
+    "D_sq": [[2.1, 0.4, -0.3], [0.2, -1.7, 0.9], [0.5, 0.6, 1.3]]
+  })";
+  // 8 + 8 + 9 + 1 + 1 = 27 parameters (non-degenerate entries).
+  const std::vector<double> q = {
+      0.8,  -0.4, 1.3,  0.2, -0.9, 1.1,  0.5,  -0.7,       // A_tall (4x2)
+      1.2,  0.3,  -0.6, 1.4, 0.7,  -0.8, 0.4,  1.0,        // A_wide (2x4)
+      1.7,  -0.3, 0.5,  0.4, -1.2, 0.9,  -0.2, 0.6,  1.5,  // A_sq (3x3)
+      -1.3,                                                // A_1x1
+      0.4                                                  // s_rep
+  };
+  SourceRun by_engine[2];
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag = std::string("svd_single_factors") +
+                            (native ? " (native)" : " (interp)");
+    by_engine[native] =
+        run_source("svd_single_factors", code, data, q, native != 0);
+    const SourceRun& r = by_engine[native];
+    expect_eq(tag + ": engine", r.native, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    expect_true(tag + ": finite lp", std::isfinite(r.lp));
+    // Exact derivative wrt s_rep: d/ds sum(3 * (2 + 0.1 * s)) = 0.3.
+    close(tag + ": repeated sv grad", r.grad.back(), 0.3, 1e-12);
+    // Central finite differences across all 27 parameters.
+    const double eps = 1e-6;
+    for (size_t j = 0; j < q.size(); ++j) {
+      std::vector<double> q_hi = q, q_lo = q;
+      q_hi[j] += eps;
+      q_lo[j] -= eps;
+      const double lp_hi =
+          run_source("svd_single_factors", code, data, q_hi, native != 0).lp;
+      const double lp_lo =
+          run_source("svd_single_factors", code, data, q_lo, native != 0).lp;
+      close(tag + ": fd[" + std::to_string(j) + "]", r.grad[j],
+            (lp_hi - lp_lo) / (2.0 * eps), 1e-6);
+    }
+  }
+  if (jit_available()) {
+    expect_true("svd_single_factors: lp bits parity",
+                bits(by_engine[0].lp, by_engine[1].lp));
+    for (size_t j = 0; j < q.size(); ++j)
+      expect_true("svd_single_factors: grad bits parity",
+                  bits(by_engine[0].grad[j], by_engine[1].grad[j]));
+  }
+  // Exact match between singular_values/svd_U/svd_V and svd(A).{1,2,3}.
+  const std::string svd_ref_code = R"(
+parameters {
+  matrix[4, 2] A_tall;
+  matrix[2, 4] A_wide;
+}
+model {
+  tuple(matrix[4, 2], vector[2], matrix[2, 2]) st = svd(A_tall);
+  tuple(matrix[2, 2], vector[2], matrix[4, 2]) sw = svd(A_wide);
+  target += 1.3 * sum(st.2) + 0.2 * sum(st.1) + 0.3 * sum(st.3)
+          + 1.1 * sum(sw.2) + 0.25 * sum(sw.1) + 0.15 * sum(sw.3);
+}
+)";
+  const std::string svd_single_code = R"(
+parameters {
+  matrix[4, 2] A_tall;
+  matrix[2, 4] A_wide;
+}
+model {
+  target += 1.3 * sum(singular_values(A_tall)) + 0.2 * sum(svd_U(A_tall))
+          + 0.3 * sum(svd_V(A_tall))
+          + 1.1 * sum(singular_values(A_wide)) + 0.25 * sum(svd_U(A_wide))
+          + 0.15 * sum(svd_V(A_wide));
+}
+)";
+  const std::vector<double> q16(q.begin(), q.begin() + 16);
+  const SourceRun r_ref =
+      run_source("svd_ref_cmp", svd_ref_code, "{}", q16, false);
+  const SourceRun r_sgl =
+      run_source("svd_sgl_cmp", svd_single_code, "{}", q16, false);
+  close("svd vs singular_values/U/V lp", r_sgl.lp, r_ref.lp, 1e-13);
+  for (size_t j = 0; j < q16.size(); ++j)
+    close("svd vs singular_values/U/V grad[" + std::to_string(j) + "]",
+          r_sgl.grad[j], r_ref.grad[j], 1e-12);
+}
+
+void test_tuple_return_udf_source() {
+  const auto bits = [](double a, double b) {
+    return std::memcmp(&a, &b, sizeof a) == 0;
+  };
+  const std::string code = R"(
+functions {
+  tuple(matrix, matrix) my_qr_thin(matrix A) {
+    return qr_thin(A);
+  }
+  tuple(matrix, matrix) my_qr_thin_nested(matrix A) {
+    return my_qr_thin(A);
+  }
+  tuple(matrix, matrix) my_qr(matrix A) {
+    return qr(A);
+  }
+  tuple(matrix, vector, matrix) my_svd(matrix A) {
+    return svd(A);
+  }
+  tuple(matrix, vector) my_eig(matrix S) {
+    return eigendecompose_sym(S);
+  }
+  tuple(matrix, vector) my_literal(matrix A, vector v) {
+    return (A, v);
+  }
+  tuple(matrix, matrix) my_cond_qr(matrix A, matrix B, real x) {
+    if (x > 0)
+      return qr_thin(A);
+    else
+      return qr_thin(B);
+  }
+  tuple(tuple(matrix, matrix), vector) my_nested_tuple(matrix A) {
+    return (qr_thin(A), singular_values(A));
+  }
+  tuple(vector, array[] int, array[] int) my_csr(matrix D) {
+    return csr_extract(D);
+  }
+  real use_zero_tmp(matrix M) {
+    matrix[0, 0] tmp;
+    tmp = M;
+    return 0.05 * sum(tmp);
+  }
+}
+data {
+  matrix[4, 2] D_tall;
+  matrix[3, 3] D_sparse;
+}
+transformed data {
+  tuple(matrix[4, 2], matrix[2, 2]) td_qr = my_qr_thin(D_tall);
+  tuple(vector[3], array[3] int, array[4] int) td_csr = my_csr(D_sparse);
+}
+parameters {
+  matrix[4, 2] A_tall;
+  matrix[4, 2] B_tall;
+  matrix[3, 3] A_sq;
+  real gate;
+}
+model {
+  // Rectangular M > N, square M == N, nested UDF call, qr, svd, eig, literal,
+  // conditional return, nested tuple, and shadowed inner zero-size locals.
+  tuple(matrix[4, 2], matrix[2, 2]) q1 = my_qr_thin(A_tall);
+  tuple(matrix[4, 2], matrix[2, 2]) q2 = my_qr_thin_nested(A_tall);
+  tuple(matrix[3, 3], matrix[3, 3]) q_sq = my_qr_thin(A_sq);
+  tuple(matrix[4, 4], matrix[4, 2]) q_full = my_qr(A_tall);
+  tuple(matrix[4, 2], vector[2], matrix[2, 2]) s1 = my_svd(A_tall);
+  tuple(matrix[3, 3], vector[3]) e1 = my_eig(A_sq + A_sq');
+  tuple(matrix[4, 2], vector[2]) l1 = my_literal(A_tall, s1.2);
+  tuple(matrix[4, 2], matrix[2, 2]) c1 = my_cond_qr(A_tall, B_tall, gate);
+  tuple(tuple(matrix[4, 2], matrix[2, 2]), vector[2]) n1 = my_nested_tuple(A_tall);
+  real shadowed_acc = 0.0;
+  {
+    matrix[0, 0] tmp;
+    shadowed_acc += use_zero_tmp(A_sq);
+    tmp = A_tall;
+    shadowed_acc += 0.05 * sum(tmp);
+  }
+  target += 0.4 * sum(q1.1) + 0.5 * sum(q1.2)
+          + 0.2 * sum(q2.1) + 0.3 * sum(q2.2)
+          + 0.15 * sum(q_sq.1) + 0.25 * sum(q_sq.2)
+          + 0.1 * sum(q_full.1) + 0.15 * sum(q_full.2)
+          + 0.2 * sum(s1.1) + 0.5 * sum(s1.2) + 0.25 * sum(s1.3)
+          + 0.1 * sum(e1.1) + 0.4 * sum(e1.2)
+          + 0.15 * sum(l1.1) + 0.2 * sum(l1.2)
+          + 0.3 * sum(c1.1) + 0.35 * sum(c1.2)
+          + 0.1 * sum(n1.1.1) + 0.1 * sum(n1.1.2) + 0.2 * sum(n1.2)
+          + shadowed_acc
+          + 0.01 * (sum(td_qr.1) + sum(td_qr.2) + sum(td_csr.1)) * gate;
+}
+)";
+  const std::string data = R"({
+    "D_tall": [[1.2, -0.5], [0.3, 2.1], [-1.4, 0.7], [0.8, 1.5]],
+    "D_sparse": [[1.5, 0.0, 0.0], [0.0, 2.3, 0.0], [0.0, 0.0, -0.8]]
+  })";
+  // 8 + 8 + 9 + 1 = 26 parameters.
+  const std::vector<double> q = {
+      0.8,  -0.4, 1.3, 0.2,  -0.9, 1.1, 0.5,  -0.7,       // A_tall
+      -0.5, 1.1,  0.6, -0.9, 1.4,  0.2, -0.3, 0.8,        // B_tall
+      1.7,  -0.3, 0.5, 0.4,  -1.2, 0.9, -0.2, 0.6,  1.5,  // A_sq
+      0.6                                                 // gate (> 0)
+  };
+  SourceRun by_engine[2];
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("tuple_return_udf") + (native ? " (native)" : " (interp)");
+    by_engine[native] =
+        run_source("tuple_return_udf", code, data, q, native != 0);
+    const SourceRun& r = by_engine[native];
+    expect_eq(tag + ": engine", r.native, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    expect_true(tag + ": finite lp", std::isfinite(r.lp));
+    const double eps = 1e-6;
+    for (size_t j = 0; j < q.size(); ++j) {
+      std::vector<double> q_hi = q, q_lo = q;
+      q_hi[j] += eps;
+      q_lo[j] -= eps;
+      const double lp_hi =
+          run_source("tuple_return_udf", code, data, q_hi, native != 0).lp;
+      const double lp_lo =
+          run_source("tuple_return_udf", code, data, q_lo, native != 0).lp;
+      close(tag + ": fd[" + std::to_string(j) + "]", r.grad[j],
+            (lp_hi - lp_lo) / (2.0 * eps), 1e-6);
+    }
+  }
+  if (jit_available()) {
+    expect_true("tuple_return_udf: lp bits parity",
+                bits(by_engine[0].lp, by_engine[1].lp));
+    for (size_t j = 0; j < q.size(); ++j)
+      expect_true("tuple_return_udf: grad bits parity",
+                  bits(by_engine[0].grad[j], by_engine[1].grad[j]));
+  }
+
+  // Negative test 1: genuinely conflicting tuple return sizes across runtime
+  // branches must still be refused.
+  {
+    const std::string bad_branch = R"(
+functions {
+  tuple(matrix, matrix) bad_qr(matrix A, matrix B, real x) {
+    if (x > 0)
+      return qr_thin(A);
+    else
+      return qr_thin(B);
+  }
+}
+parameters {
+  matrix[3, 2] A;
+  matrix[4, 2] B;
+  real x;
+}
+model {
+  tuple(matrix[3, 2], matrix[2, 2]) r = bad_qr(A, B, x);
+  target += sum(r.1);
+}
+)";
+    const StancResult sr = embedded_stanc_compile(
+        bad_branch.c_str(), "bad_tuple_branch.stan", nullptr, 0, 0);
+    expect_true("bad_tuple_branch: stanc3 ok: " + sr.error, sr.mir.has_value());
+    if (sr.mir) {
+      bool refused = false;
+      try {
+        (void)compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      } catch (const std::exception& ex) {
+        refused = true;
+        expect_true(
+            std::string("bad_tuple_branch refusal: ") + ex.what(),
+            std::string(ex.what()).find("different") != std::string::npos ||
+                std::string(ex.what()).find("size") != std::string::npos);
+      }
+      expect_true("bad_tuple_branch must be refused", refused);
+    }
+  }
+
+  // Negative test 2: genuinely conflicting sizes assigned to the same local
+  // zero-size container across runtime branches must still be refused.
+  {
+    const std::string bad_local = R"(
+parameters {
+  matrix[3, 2] A;
+  matrix[4, 2] B;
+  real x;
+}
+model {
+  matrix[0, 0] tmp;
+  if (x > 0)
+    tmp = A;
+  else
+    tmp = B;
+  target += sum(tmp);
+}
+)";
+    const StancResult sr = embedded_stanc_compile(
+        bad_local.c_str(), "bad_local_branch.stan", nullptr, 0, 0);
+    expect_true("bad_local_branch: stanc3 ok: " + sr.error, sr.mir.has_value());
+    if (sr.mir) {
+      bool refused = false;
+      try {
+        (void)compile_model(*sr.mir, DataMap::from_json("{}"), 1);
+      } catch (const std::exception& ex) {
+        refused = true;
+        expect_true(std::string("bad_local_branch refusal: ") + ex.what(),
+                    std::string(ex.what()).find("different sizes") !=
+                        std::string::npos);
+      }
+      expect_true("bad_local_branch must be refused", refused);
+    }
+  }
+}
 #endif
 
 void test_log_sum_exp_nan() {
@@ -5411,6 +5760,8 @@ int main() {
       {"runtime_range_dot", test_runtime_range_dot},
 #ifdef STANLI_EMBED_STANC
       {"runtime_range_dot_source", test_runtime_range_dot_source},
+      {"svd_single_factors_source", test_svd_single_factors_source},
+      {"tuple_return_udf_source", test_tuple_return_udf_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

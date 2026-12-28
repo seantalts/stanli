@@ -11,7 +11,10 @@
 #include <stanli/eigen_instances.hpp>
 
 #include <stan/math/prim/fun/eigendecompose_sym.hpp>
+#include <stan/math/prim/fun/singular_values.hpp>
 #include <stan/math/prim/fun/svd.hpp>
+#include <stan/math/prim/fun/svd_U.hpp>
+#include <stan/math/prim/fun/svd_V.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -72,16 +75,29 @@ void eigendecompose_sym_bwd(KernelCtx& ctx) {
 }
 
 // Output: U (m x k), the singular values (k), V (n x k), with k = min(m, n).
-// idata = {m, n}.
+// idata = {m, n}. variant bits 0..1 select full svd vs single-factor mode.
 void svd_fwd(KernelCtx& ctx) {
   const int64_t m = ctx.idata[0], n = ctx.idata[1];
+  if (m == 0 || n == 0) return;
   const libdbl::CMat a = libdbl::in_mat(ctx, 0, m, n);
+  const int64_t k = std::min(m, n);
+  const int64_t total = m * k + k + n * k;
   if (!a.allFinite()) {
     // Eigen's JacobiSVD returns early on non-finite input without initializing
     // matrixU()/matrixV(); fill deterministic NaNs instead of reading UB.
-    const int64_t k = std::min(m, n);
-    const int64_t total = m * k + k + n * k;
     std::fill_n(ctx.out.data, total, std::numeric_limits<double>::quiet_NaN());
+    return;
+  }
+  const uint8_t mode = ctx.variant & kSvdModeMask;
+  if (values_only(ctx) && mode != kSvdModeFull) {
+    std::fill_n(ctx.out.data, total, 0.0);
+    if (mode == kSvdModeValues) {
+      libdbl::store_out(ctx, m * k, stan::math::singular_values(a));
+    } else if (mode == kSvdModeU) {
+      libdbl::store_out(ctx, 0, stan::math::svd_U(a));
+    } else if (mode == kSvdModeV) {
+      libdbl::store_out(ctx, m * k + k, stan::math::svd_V(a));
+    }
     return;
   }
   const auto parts = stan::math::svd(a);
@@ -92,37 +108,37 @@ void svd_fwd(KernelCtx& ctx) {
   offset += std::get<1>(parts).size();
   libdbl::store_out(ctx, offset, std::get<2>(parts));
 }
-void svd_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const int64_t m = ctx.idata[0], n = ctx.idata[1];
-  if (m * n == 0) return;
-  const int64_t k = std::min(m, n);
-  const libdbl::CMat U = libdbl::out_mat(ctx, 0, m, k);
-  const libdbl::CMat d = libdbl::out_mat(ctx, m * k, k, 1);
-  const libdbl::CMat V = libdbl::out_mat(ctx, m * k + k, n, k);
-  const libdbl::CMat U_adj = libdbl::seed_mat(ctx, 0, m, k);
-  const libdbl::CMat d_adj = libdbl::seed_mat(ctx, m * k, k, 1);
-  const libdbl::CMat V_adj = libdbl::seed_mat(ctx, m * k + k, n, k);
-  ScratchMark scratch(ctx_scratch(ctx));
-  ScratchArena* arena = scratch.arena();
+
+void svd_d_pullback(ScratchArena* arena, int64_t m, int64_t n, int64_t k,
+                    const libdbl::CMat& U, const libdbl::CMat& V,
+                    const libdbl::CMat& d_adj, double* dst_mn) {
+  Eigen::Map<MatD> tmp_mk(arena->alloc<double>(static_cast<size_t>(m * k)), m,
+                          k);
+  for (int64_t j = 0; j < k; ++j) {
+    const double s = d_adj(j, 0);
+    double* dst = tmp_mk.data() + j * m;
+    const double* src = U.data() + j * m;
+    for (int64_t i = 0; i < m; ++i) dst[i] = src[i] * s;
+  }
+  eigen_dgemm_into(dst_mn, m, n, k, tmp_mk.data(), m, false, V.data(), n, true,
+                   1.0, 0.0);
+}
+
+void svd_u_pullback(ScratchArena* arena, int64_t m, int64_t n, int64_t k,
+                    const libdbl::CMat& U, const libdbl::CMat& d,
+                    const libdbl::CMat& V, const libdbl::CMat& U_adj,
+                    double* dst_mn) {
   const size_t ksz = static_cast<size_t>(k);
   const size_t k2sz = static_cast<size_t>(k * k);
   const size_t m2sz = static_cast<size_t>(m * m);
-  const size_t n2sz = static_cast<size_t>(n * n);
   const size_t mksz = static_cast<size_t>(m * k);
   const size_t mnsz = static_cast<size_t>(m * n);
   Eigen::Map<MatD> Fp(arena->alloc<double>(k2sz), k, k);
-  Eigen::Map<MatD> Fm(arena->alloc<double>(k2sz), k, k);
-  for (int64_t i = 0; i < k; i++) {
-    for (int64_t j = 0; j < k; j++) {
-      const double a = 1.0 / (d(j) - d(i));
-      const double b = 1.0 / (d(i) + d(j));
-      Fp(i, j) = a + b;
-      Fm(i, j) = a - b;
+  for (int64_t i = 0; i < k; ++i) {
+    for (int64_t j = 0; j < k; ++j) {
+      Fp(i, j) = (i == j) ? 0.0 : (1.0 / (d(j) - d(i)) + 1.0 / (d(i) + d(j)));
     }
   }
-  Fp.diagonal().setZero();
-  Fm.diagonal().setZero();
   Eigen::Map<MatD> UUadjT(arena->alloc<double>(k2sz), k, k);
   eigen_dgemm_into(UUadjT.data(), k, k, m, U.data(), m, true, U_adj.data(), m,
                    false, 1.0, 0.0);
@@ -137,9 +153,8 @@ void svd_bwd(KernelCtx& ctx) {
   Eigen::Map<MatD> tmp_mk(arena->alloc<double>(mksz), m, k);
   eigen_dgemm_into(tmp_mk.data(), m, k, k, U.data(), m, false, u_skew.data(), k,
                    false, 0.5, 0.0);
-  Eigen::Map<MatD> u_adj(arena->alloc<double>(mnsz), m, n);
-  eigen_dgemm_into(u_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
-                   true, 1.0, 0.0);
+  eigen_dgemm_into(dst_mn, m, n, k, tmp_mk.data(), m, false, V.data(), n, true,
+                   1.0, 0.0);
   Eigen::Map<Eigen::VectorXd> d_inv_vec(arena->alloc<double>(ksz), k);
   d_inv_vec = d.col(0).cwiseInverse();
   eigen_dgemm_into(tmp_mk.data(), m, k, m, Im_UUt.data(), m, false,
@@ -154,16 +169,24 @@ void svd_bwd(KernelCtx& ctx) {
   Eigen::Map<MatD> u_adj_2(arena->alloc<double>(mnsz), m, n);
   eigen_dgemm_into(u_adj_2.data(), m, n, k, tmp_mk2.data(), m, false, V.data(),
                    n, true, 1.0, 0.0);
-  for (size_t i = 0; i < mnsz; ++i) u_adj.data()[i] += u_adj_2.data()[i];
-  for (int64_t j = 0; j < k; ++j) {
-    const double s = d_adj(j, 0);
-    double* dst = tmp_mk.data() + j * m;
-    const double* src = U.data() + j * m;
-    for (int64_t i = 0; i < m; ++i) dst[i] = src[i] * s;
+  for (size_t i = 0; i < mnsz; ++i) dst_mn[i] += u_adj_2.data()[i];
+}
+
+void svd_v_pullback(ScratchArena* arena, int64_t m, int64_t n, int64_t k,
+                    const libdbl::CMat& U, const libdbl::CMat& d,
+                    const libdbl::CMat& V, const libdbl::CMat& V_adj,
+                    double* dst_mn) {
+  const size_t ksz = static_cast<size_t>(k);
+  const size_t k2sz = static_cast<size_t>(k * k);
+  const size_t n2sz = static_cast<size_t>(n * n);
+  const size_t mksz = static_cast<size_t>(m * k);
+  const size_t mnsz = static_cast<size_t>(m * n);
+  Eigen::Map<MatD> Fm(arena->alloc<double>(k2sz), k, k);
+  for (int64_t i = 0; i < k; ++i) {
+    for (int64_t j = 0; j < k; ++j) {
+      Fm(i, j) = (i == j) ? 0.0 : (1.0 / (d(j) - d(i)) - 1.0 / (d(i) + d(j)));
+    }
   }
-  Eigen::Map<MatD> s_adj(arena->alloc<double>(mnsz), m, n);
-  eigen_dgemm_into(s_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
-                   true, 1.0, 0.0);
   Eigen::Map<MatD> VTVadj(arena->alloc<double>(k2sz), k, k);
   eigen_dgemm_into(VTVadj.data(), k, k, n, V.data(), n, true, V_adj.data(), n,
                    false, 1.0, 0.0);
@@ -175,28 +198,70 @@ void svd_bwd(KernelCtx& ctx) {
   eigen_dgemm_into(In_VVt.data(), n, n, k, V.data(), n, false, V.data(), n,
                    true, -1.0, 0.0);
   In_VVt.diagonal().array() += 1.0;
+  Eigen::Map<MatD> tmp_mk(arena->alloc<double>(mksz), m, k);
   eigen_dgemm_into(tmp_mk.data(), m, k, k, U.data(), m, false, v_skew.data(), k,
                    false, 0.5, 0.0);
-  Eigen::Map<MatD> v_adj(arena->alloc<double>(mnsz), m, n);
-  eigen_dgemm_into(v_adj.data(), m, n, k, tmp_mk.data(), m, false, V.data(), n,
-                   true, 1.0, 0.0);
-  Eigen::Map<MatD> tmp_mn(arena->alloc<double>(mnsz), m, n);
+  eigen_dgemm_into(dst_mn, m, n, k, tmp_mk.data(), m, false, V.data(), n, true,
+                   1.0, 0.0);
+  Eigen::Map<Eigen::VectorXd> d_inv_vec(arena->alloc<double>(ksz), k);
+  d_inv_vec = d.col(0).cwiseInverse();
   for (int64_t j = 0; j < k; ++j) {
     const double s = d_inv_vec(j);
     double* dst = tmp_mk.data() + j * m;
     const double* src = U.data() + j * m;
     for (int64_t i = 0; i < m; ++i) dst[i] = src[i] * s;
   }
+  Eigen::Map<MatD> tmp_mn(arena->alloc<double>(mnsz), m, n);
   eigen_dgemm_into(tmp_mn.data(), m, n, k, tmp_mk.data(), m, false,
                    V_adj.data(), n, true, 1.0, 0.0);
   Eigen::Map<MatD> v_adj_2(arena->alloc<double>(mnsz), m, n);
   eigen_dgemm_into(v_adj_2.data(), m, n, n, tmp_mn.data(), m, false,
                    In_VVt.data(), n, false, 1.0, 0.0);
+  for (size_t i = 0; i < mnsz; ++i) dst_mn[i] += v_adj_2.data()[i];
+}
+
+void svd_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t m = ctx.idata[0], n = ctx.idata[1];
+  if (m * n == 0) return;
+  const int64_t k = std::min(m, n);
+  const libdbl::CMat U = libdbl::out_mat(ctx, 0, m, k);
+  const libdbl::CMat d = libdbl::out_mat(ctx, m * k, k, 1);
+  const libdbl::CMat V = libdbl::out_mat(ctx, m * k + k, n, k);
+  const libdbl::CMat U_adj = libdbl::seed_mat(ctx, 0, m, k);
+  const libdbl::CMat d_adj = libdbl::seed_mat(ctx, m * k, k, 1);
+  const libdbl::CMat V_adj = libdbl::seed_mat(ctx, m * k + k, n, k);
+  ScratchMark scratch(ctx_scratch(ctx));
+  ScratchArena* arena = scratch.arena();
+  const size_t mnsz = static_cast<size_t>(m * n);
   double* out_adj = ctx.in_adj[0].data;
-  for (size_t i = 0; i < mnsz; ++i) {
-    const double va = v_adj.data()[i] + v_adj_2.data()[i];
-    out_adj[i] += (u_adj.data()[i] + s_adj.data()[i]) + va;
+  const uint8_t mode = ctx.variant & kSvdModeMask;
+  if (mode == kSvdModeValues) {
+    double* s_adj = arena->alloc<double>(mnsz);
+    svd_d_pullback(arena, m, n, k, U, V, d_adj, s_adj);
+    for (size_t i = 0; i < mnsz; ++i) out_adj[i] += s_adj[i];
+    return;
   }
+  if (mode == kSvdModeU) {
+    double* u_adj = arena->alloc<double>(mnsz);
+    svd_u_pullback(arena, m, n, k, U, d, V, U_adj, u_adj);
+    for (size_t i = 0; i < mnsz; ++i) out_adj[i] += u_adj[i];
+    return;
+  }
+  if (mode == kSvdModeV) {
+    double* v_adj = arena->alloc<double>(mnsz);
+    svd_v_pullback(arena, m, n, k, U, d, V, V_adj, v_adj);
+    for (size_t i = 0; i < mnsz; ++i) out_adj[i] += v_adj[i];
+    return;
+  }
+  double* u_adj = arena->alloc<double>(mnsz);
+  svd_u_pullback(arena, m, n, k, U, d, V, U_adj, u_adj);
+  double* s_adj = arena->alloc<double>(mnsz);
+  svd_d_pullback(arena, m, n, k, U, V, d_adj, s_adj);
+  double* v_adj = arena->alloc<double>(mnsz);
+  svd_v_pullback(arena, m, n, k, U, d, V, V_adj, v_adj);
+  for (size_t i = 0; i < mnsz; ++i)
+    out_adj[i] += (u_adj[i] + s_adj[i]) + v_adj[i];
 }
 
 }  // namespace

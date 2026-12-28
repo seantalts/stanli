@@ -1,4 +1,5 @@
 #include <stanli/builtin_registry.hpp>
+#include <stanli/kernel_types.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/function_registry.hpp>
 #include <stanli/int_arith.hpp>
@@ -1293,7 +1294,10 @@ BuiltinMatrixMap builtin_matrix_map(
     case BuiltinMatrixOp::Qr:
     case BuiltinMatrixOp::QrThin:
     case BuiltinMatrixOp::EigendecomposeSym:
-    case BuiltinMatrixOp::Svd: {
+    case BuiltinMatrixOp::Svd:
+    case BuiltinMatrixOp::SingularValues:
+    case BuiltinMatrixOp::SvdU:
+    case BuiltinMatrixOp::SvdV: {
       const AppendBlock block =
           spec.matrix_op == BuiltinMatrixOp::EigendecomposeSym
               ? AppendBlock{require_square(a), require_square(a)}
@@ -1323,8 +1327,23 @@ BuiltinMatrixMap builtin_matrix_map(
         case BuiltinMatrixOp::EigendecomposeSym:
           map.parts = {mat(n, n), vec(n)};
           break;
+        case BuiltinMatrixOp::Svd:
+          map.parts = {mat(m, k), vec(k), mat(n, k)};
+          break;
+        case BuiltinMatrixOp::SingularValues:
+          map.parts = {mat(m, k), vec(k), mat(n, k)};
+          map.variant = kSvdModeValues;
+          map.select_part = 1;
+          break;
+        case BuiltinMatrixOp::SvdU:
+          map.parts = {mat(m, k), vec(k), mat(n, k)};
+          map.variant = kSvdModeU;
+          map.select_part = 0;
+          break;
         default:
           map.parts = {mat(m, k), vec(k), mat(n, k)};
+          map.variant = kSvdModeV;
+          map.select_part = 2;
           break;
       }
       int64_t total = 0;
