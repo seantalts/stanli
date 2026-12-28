@@ -181,7 +181,8 @@ bool small_dgemm_jit(double* out, int64_t m, int64_t n, int64_t k,
       cache.get_or_init([](uint64_t, SmallGemmKernels& out_mk) -> bool {
         try {
           const mj::Target t = mj::Target::host();
-          if (!t.has_fma || !mj::host_can_run(t) || !mj::install_supported())
+          if (t.f64_lanes() < 4 || !t.has_fma || !mj::host_can_run(t) ||
+              !mj::install_supported())
             return false;
           mj::Code codes[12];
           std::string err;
