@@ -508,8 +508,9 @@ void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
   return logp;
 }
 
-// Straight-line 2x2 multi_normal_cholesky forward: 2 reciprocals and 1
-// log(l00*l11) when safely normal instead of 7 divisions and 2 logs.
+// Straight-line 2x2 multi_normal_cholesky forward: 2 reciprocals instead of 7
+// divisions, keeping log(l00) + log(l11) separate to avoid log_det
+// cancellation.
 inline int mnc_fwd_2(const double* __restrict y, const double* __restrict mu,
                      const double* __restrict l, unsigned mask, bool propto,
                      bool record, double* __restrict sc, double* out) noexcept {
@@ -521,12 +522,8 @@ inline int mnc_fwd_2(const double* __restrict y, const double* __restrict mu,
   const double h0 = (y[0] - mu[0]) * inv0;
   const double h1 = ((y[1] - mu[1]) - l10 * h0) * inv1;
   double logp = propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * 2.0;
-  if (!propto || (mask & 4u)) {
-    const double prod = l00 * l11;
-    logp -= (prod >= 1e-300 && prod <= 1e300)
-                ? block_math::log_scalar(prod)
-                : (block_math::log_scalar(l00) + block_math::log_scalar(l11));
-  }
+  if (!propto || (mask & 4u))
+    logp -= block_math::log_scalar(l00) + block_math::log_scalar(l11);
   logp += -0.5 * (h0 * h0 + h1 * h1);
   if (!std::isfinite(logp)) return 1;
   if (record) {
