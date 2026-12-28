@@ -671,9 +671,10 @@ LH_COLD Lowering::ParamShape Lowering::param_shape(
     shape.con_len =
         checked_product({shape.n_batch, in_con}, "parameter constrained shape");
   };
-  auto vector_leaf = [&](int64_t free_size) {
+  auto vector_leaf = [&](int64_t shrink) {
     if (leaf != ViewKind::Vector || declared_dims.empty())
       fail("vector parameter transform has a non-vector declaration", raw);
+    const int64_t free_size = declared_dims.back() - shrink;
     finish_raw(free_size, declared_dims.back(), {free_size});
   };
   // The free size of a correlation, covariance or Cholesky-factor leaf,
@@ -703,16 +704,16 @@ LH_COLD Lowering::ParamShape Lowering::param_shape(
     shape.matrix_cols = declared_dims.back();
     const int64_t rr = shape.matrix_rows - d_rows;
     const int64_t rc = shape.matrix_cols - d_cols;
-    finish_raw(
-        checked_product({rr, rc}, raw_msg),
-        checked_product({shape.matrix_rows, shape.matrix_cols}, leaf_msg),
-        {rr, rc});
+    const int64_t in_raw = checked_product({rr, rc}, raw_msg);
+    const int64_t in_con =
+        checked_product({shape.matrix_rows, shape.matrix_cols}, leaf_msg);
+    finish_raw(in_raw, in_con, {rr, rc});
   };
 
   if (tr.kind == mir::Transform::Simplex ||
       tr.kind == mir::Transform::SumToZero) {
     if (leaf == ViewKind::Vector) {
-      vector_leaf(declared_dims.back() - 1);
+      vector_leaf(1);
     } else if (tr.kind == mir::Transform::SumToZero &&
                leaf == ViewKind::Matrix) {
       matrix_grid_leaf(1, 1, "sum-to-zero matrix raw shape",
@@ -723,7 +724,7 @@ LH_COLD Lowering::ParamShape Lowering::param_shape(
   } else if (tr.kind == mir::Transform::Ordered ||
              tr.kind == mir::Transform::PositiveOrdered ||
              tr.kind == mir::Transform::UnitVector) {
-    vector_leaf(declared_dims.back());
+    vector_leaf(0);
   } else if (tr.kind == mir::Transform::CholeskyCorr ||
              tr.kind == mir::Transform::Correlation ||
              tr.kind == mir::Transform::Covariance) {
