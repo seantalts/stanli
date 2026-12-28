@@ -1827,9 +1827,9 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   LoopIv iv{body.args[0].v, ctr, false, 0, 0};
   if (const_bounds(fn_consts_, m_, op, iv.lo, iv.hi))
     iv.known = iv.hi >= iv.lo;  // counter runs in [lo, lo + max(0, hi-lo+1))
+  const Value d = b().i64_to_f64(ctr);
   const bool fits = iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX;
-  put(body.args[0], 0, b().i64_to_f64(ctr), fits ? b().narrow(ctr) : Value{},
-      fits);
+  put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
   loop_ivs_.push_back(iv);
   tape_credit_ = {};
   OpId y;
