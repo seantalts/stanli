@@ -508,6 +508,46 @@ void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
   return logp;
 }
 
+// Straight-line 2x2 multi_normal_cholesky forward: 2 reciprocals and 1
+// log(l00*l11) when safely normal instead of 7 divisions and 2 logs.
+inline int mnc_fwd_2(const double* __restrict y, const double* __restrict mu,
+                     const double* __restrict l, unsigned mask, bool propto,
+                     bool record, double* __restrict sc, double* out) noexcept {
+  const double l00 = l[0], l10 = l[1], l11 = l[3];
+  if (!(std::isfinite(l00) && std::isfinite(l11) && l00 >= 1e-300 &&
+        l11 >= 1e-300 && l00 <= 1e300 && l11 <= 1e300))
+    return 1;
+  const double inv0 = 1.0 / l00, inv1 = 1.0 / l11;
+  const double h0 = (y[0] - mu[0]) * inv0;
+  const double h1 = ((y[1] - mu[1]) - l10 * h0) * inv1;
+  double logp = propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * 2.0;
+  if (!propto || (mask & 4u)) {
+    const double prod = l00 * l11;
+    logp -= (prod >= 1e-300 && prod <= 1e300)
+                ? block_math::log_scalar(prod)
+                : (block_math::log_scalar(l00) + block_math::log_scalar(l11));
+  }
+  logp += -0.5 * (h0 * h0 + h1 * h1);
+  if ((mask & 4u) && !std::isfinite(logp)) return 1;
+  if (record) {
+    const double s1 = h1 * inv1, s0 = (h0 - l10 * s1) * inv0;
+    if (mask & 4u) {
+      const double p00 = s0 * h0 - inv0, p10 = s1 * h0;
+      const double p01 = s0 * h1 - (-l10 * inv0) * inv1, p11 = s1 * h1 - inv1;
+      if (!(std::isfinite(p00) && std::isfinite(p10) && std::isfinite(p01) &&
+            std::isfinite(p11) && std::isfinite(s0) && std::isfinite(s1)))
+        return 1;
+      sc[4] = p00, sc[5] = p10, sc[6] = p01, sc[7] = p11;
+    } else {
+      sc[4] = sc[5] = sc[6] = sc[7] = 0.0;
+    }
+    sc[0] = (mask & 1u) ? -s0 : 0.0, sc[1] = (mask & 1u) ? -s1 : 0.0;
+    sc[2] = (mask & 2u) ? s0 : 0.0, sc[3] = (mask & 2u) ? s1 : 0.0;
+  }
+  *out = logp;
+  return 0;
+}
+
 double mnc_direct_fwd(KernelCtx& ctx, int64_t n) {
   static constexpr const char* function = "multi_normal_cholesky_lpdf";
   const DensityMode mode = density_mode(ctx);
@@ -562,11 +602,15 @@ double mnc_direct_fwd(KernelCtx& ctx, int64_t n) {
   // Canonical straight-line multi_normal_cholesky fast path for n <= 4.
   if (n >= 1 && n <= 4) {
     double small_logp = 0.0;
-    if (jit_small_linalg::mnc_fwd_small(
-            n, ctx.in[0].data, ctx.in[1].data, ctx.in[2].data, mask, propto,
-            record, ctx.scratch, &small_logp,
-            [](double x) noexcept { return block_math::log_scalar(x); }) == 0)
-      return small_logp;
+    const int rc =
+        n == 2
+            ? mnc_fwd_2(ctx.in[0].data, ctx.in[1].data, ctx.in[2].data, mask,
+                        propto, record, ctx.scratch, &small_logp)
+            : jit_small_linalg::mnc_fwd_small(
+                  n, ctx.in[0].data, ctx.in[1].data, ctx.in[2].data, mask,
+                  propto, record, ctx.scratch, &small_logp,
+                  [](double x) noexcept { return block_math::log_scalar(x); });
+    if (rc == 0) return small_logp;
   }
 
   ScratchMark mark(ctx_scratch(ctx));
