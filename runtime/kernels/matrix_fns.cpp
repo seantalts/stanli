@@ -17,6 +17,7 @@
 #include "matrix_fns_impl.hpp"
 
 #include <stanli/block_math.hpp>
+#include <stanli/block_math_prim.hpp>
 #include <stan/math/prim/fun/log_softmax.hpp>
 #include <stan/math/prim/fun/softmax.hpp>
 
@@ -170,11 +171,25 @@ inline void softmax_contiguous(int64_t n, const double* x, double* out) {
     om = stan::math::softmax(xm);
     return;
   }
-  const Eigen::Map<const Eigen::ArrayXd> xa(x, n);
-  Eigen::Map<Eigen::ArrayXd> oa(out, n);
-  oa = (xa - max_x).exp();
-  const double sum = oa.sum();
-  oa /= sum;
+  if (n >= 16) {
+    alignas(64) double xbuf[64];
+    double sum = 0.0;
+    for (int64_t off = 0; off < n; off += 64) {
+      const int k = static_cast<int>(std::min<int64_t>(64, n - off));
+      for (int i = 0; i < k; ++i) xbuf[i] = x[off + i] - max_x;
+      block_math::block_exp(xbuf, out + off, k);
+      for (int i = 0; i < k; ++i) sum += out[off + i];
+    }
+    for (int64_t i = 0; i < n; ++i) out[i] /= sum;
+    return;
+  }
+  double sum = 0.0;
+  for (int64_t i = 0; i < n; ++i) {
+    const double e = block_math::exp_scalar(x[i] - max_x);
+    out[i] = e;
+    sum += e;
+  }
+  for (int64_t i = 0; i < n; ++i) out[i] /= sum;
 }
 
 template <typename F>

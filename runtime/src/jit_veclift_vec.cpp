@@ -1895,8 +1895,10 @@ struct VecGen {
       return false;
     if (!lane_op && vmvec::unary_uses_block_math(u, n, e.voff(x) != e.voff(y)))
       return false;  // route through h_velem -> block_math
-    const PureUnary f = lane_op ? nullptr : pure_unary(op.sub, op.aux);
-    if (!lane_op && !f) return false;
+    const bool inl_math = Emitter::can_inline_elem_math(u, op.aux);
+    const PureUnary f =
+        (lane_op || inl_math) ? nullptr : pure_unary(op.sub, op.aux);
+    if (!lane_op && !inl_math && !f) return false;
     in_mem(x);
     wrote(y);
     const Value xb = vaddr(e.voff(x)), yb = vaddr(e.voff(y));
@@ -1916,9 +1918,11 @@ struct VecGen {
       return true;
     }
     loop(n, [&](Value k) {
-      b().store(e.call_nomem((const void*)f, mj::sig_of(f),
-                             {b().load(Type::F64, at(xb, k), 0, vt(x))}),
-                at(yb, k), 0, vt(y));
+      const Value xv = b().load(Type::F64, at(xb, k), 0, vt(x));
+      const Value yv = inl_math
+                           ? e.emit_elem_math(u, xv)
+                           : e.call_nomem((const void*)f, mj::sig_of(f), {xv});
+      b().store(yv, at(yb, k), 0, vt(y));
     });
     return true;
   }
