@@ -240,24 +240,26 @@ void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
     scale_out(out, mn, beta);
     return;
   }
-  const int64_t a_span = (trans_a ? m - 1 : k - 1) * lda + (trans_a ? k : m);
-  const int64_t b_span = (trans_b ? k - 1 : n - 1) * ldb + (trans_b ? n : k);
-  if (!dense_blas::buffers_overlap(out, mn, a, a_span) &&
-      !dense_blas::buffers_overlap(out, mn, b, b_span)) {
+  if (m >= 8 && n >= 4 && k >= 4) {
+    const int64_t a_span = (trans_a ? m - 1 : k - 1) * lda + (trans_a ? k : m);
+    const int64_t b_span = (trans_b ? k - 1 : n - 1) * ldb + (trans_b ? n : k);
+    if (!dense_blas::buffers_overlap(out, mn, a, a_span) &&
+        !dense_blas::buffers_overlap(out, mn, b, b_span)) {
 #ifdef STANLI_ACCELERATE
-    const bool use_blas = dense_blas::use_gemm(m, n, k) ||
-                          (m >= 16 && n >= 16 && k >= 16 && blas::active());
+      const bool use_blas = dense_blas::use_gemm(m, n, k) ||
+                            (m >= 16 && n >= 16 && k >= 16 && blas::active());
 #else
-    const bool use_blas = dense_blas::use_gemm(m, n, k);
+      const bool use_blas = dense_blas::use_gemm(m, n, k);
 #endif
-    if (use_blas && dense_blas::gemm(trans_a, trans_b, m, n, k, alpha, a, lda,
-                                     b, ldb, beta, out, m))
-      return;
+      if (use_blas && dense_blas::gemm(trans_a, trans_b, m, n, k, alpha, a, lda,
+                                       b, ldb, beta, out, m))
+        return;
 #ifdef STANLI_SMALL_DGEMM_JIT
-    if (m >= 4 && n >= 4 && k >= 4 && !trans_a &&
-        small_dgemm_jit(out, m, n, k, a, lda, b, ldb, trans_b, alpha, beta))
-      return;
+      if (!trans_a &&
+          small_dgemm_jit(out, m, n, k, a, lda, b, ldb, trans_b, alpha, beta))
+        return;
 #endif
+    }
   }
   scale_out(out, mn, beta);
   using Eigen::Index;
