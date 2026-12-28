@@ -516,9 +516,10 @@ class DirectAdjoint {
     }
   }
   static constexpr int64_t kMaxCachedJacStates = 8;
-  void fill_inputs(double t, const double* y, const double* inputs[4]) const {
+  void fill_inputs(const double* t, const double* y,
+                   const double* inputs[4]) const {
     const ir::CallbackLayout& L = spec_->prog->callback;
-    inputs[0] = &t;
+    inputs[0] = t;
     inputs[1] = y;
     inputs[2] = nullptr;
     inputs[3] = nullptr;
@@ -543,7 +544,7 @@ class DirectAdjoint {
       return;
     const ir::CallbackLayout& L = spec_->prog->callback;
     const double* inputs[4];
-    fill_inputs(t, y, inputs);
+    fill_inputs(&t, y, inputs);
     double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
     const int64_t stride[4] = {0, S_, L.n_theta, 0};
     if (L.n_theta) cols[2] = jac_Jth_.data();
@@ -578,7 +579,7 @@ class DirectAdjoint {
     const bool reuse_fwd = allow_cache && vjp_fwd_valid_ && same_ty;
     for (int64_t i = 0; i < S_; ++i) seed_[(size_t)i] = -yB[i];
     const double* inputs[4];
-    fill_inputs(t, y, inputs);
+    fill_inputs(&t, y, inputs);
     if (CallbackRunner::call_vjp_flat(fast_cb_, inputs, seed_.data(),
                                       cb_.grad.data(), reuse_fwd)) {
       vjp_fwd_valid_ = allow_cache;
@@ -622,7 +623,7 @@ class DirectAdjoint {
       jac_Jy_.resize((size_t)(S_ * S_));
       jac_f_.resize((size_t)S_);
       const double* inputs[4];
-      fill_inputs(t, y, inputs);
+      fill_inputs(&t, y, inputs);
       double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
       const int64_t stride[4] = {0, S_, 0, 0};
       const ir::JacobianIo io{inputs, jac_f_.data(), cols, stride};
