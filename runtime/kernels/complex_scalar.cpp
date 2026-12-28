@@ -151,8 +151,7 @@ C cacos(C z) {
   const double m = std::max(std::fabs(x), std::fabs(y));
   if (std::isfinite(m) && m > 1e150) {
     const C lg = clog(z);
-    return C(std::atan2(std::fabs(y), x),
-             -std::copysign(lg.real() + kLog2, y));
+    return C(std::atan2(std::fabs(y), x), -std::copysign(lg.real() + kLog2, y));
   }
   const C s1 = csqrt(C(1.0 + x, y));
   const C s2 = csqrt(C(1.0 - x, -y));
@@ -199,10 +198,9 @@ C catanh(C z) {
   const double ax = std::fabs(x);
   const double dm = 1.0 - ax;
   const double denom = dm * dm + y * y;
-  const double re = denom == 0.0
-                        ? std::copysign(std::numeric_limits<double>::infinity(),
-                                        x)
-                        : std::copysign(0.25 * std::log1p(4.0 * ax / denom), x);
+  const double re =
+      denom == 0.0 ? std::copysign(std::numeric_limits<double>::infinity(), x)
+                   : std::copysign(0.25 * std::log1p(4.0 * ax / denom), x);
   return C(re, 0.5 * std::atan2(2.0 * y, (1.0 - ax) * (1.0 + ax) - y * y));
 }
 
@@ -230,28 +228,62 @@ void complex_scalar_fwd(KernelCtx& ctx) {
   const C a(ctx.in[0].data[0], ctx.in[1].data[0]);
   C w(0.0, 0.0);
   switch (op) {
-    case ComplexScalarOp::Exp: w = std::exp(a); break;
-    case ComplexScalarOp::Log: w = clog(a); break;
+    case ComplexScalarOp::Exp:
+      w = std::exp(a);
+      break;
+    case ComplexScalarOp::Log:
+      w = clog(a);
+      break;
     case ComplexScalarOp::Log10: {
       const C l = clog(a);
       w = C(l.real() / kLog10, l.imag() / kLog10);
       break;
     }
-    case ComplexScalarOp::Sqrt: w = csqrt(a); break;
-    case ComplexScalarOp::Sin: w = std::sin(a); break;
-    case ComplexScalarOp::Cos: w = std::cos(a); break;
-    case ComplexScalarOp::Tan: w = ctan(a); break;
-    case ComplexScalarOp::Sinh: w = std::sinh(a); break;
-    case ComplexScalarOp::Cosh: w = std::cosh(a); break;
-    case ComplexScalarOp::Tanh: w = ctanh(a); break;
-    case ComplexScalarOp::Asin: w = casin(a); break;
-    case ComplexScalarOp::Acos: w = cacos(a); break;
-    case ComplexScalarOp::Atan: w = catan(a); break;
-    case ComplexScalarOp::Asinh: w = casinh(a); break;
-    case ComplexScalarOp::Acosh: w = cacosh(a); break;
-    case ComplexScalarOp::Atanh: w = catanh(a); break;
-    case ComplexScalarOp::Proj: w = cproj(a); break;
-    case ComplexScalarOp::Arg: w = C(std::atan2(a.imag(), a.real()), 0.0); break;
+    case ComplexScalarOp::Sqrt:
+      w = csqrt(a);
+      break;
+    case ComplexScalarOp::Sin:
+      w = std::sin(a);
+      break;
+    case ComplexScalarOp::Cos:
+      w = std::cos(a);
+      break;
+    case ComplexScalarOp::Tan:
+      w = ctan(a);
+      break;
+    case ComplexScalarOp::Sinh:
+      w = std::sinh(a);
+      break;
+    case ComplexScalarOp::Cosh:
+      w = std::cosh(a);
+      break;
+    case ComplexScalarOp::Tanh:
+      w = ctanh(a);
+      break;
+    case ComplexScalarOp::Asin:
+      w = casin(a);
+      break;
+    case ComplexScalarOp::Acos:
+      w = cacos(a);
+      break;
+    case ComplexScalarOp::Atan:
+      w = catan(a);
+      break;
+    case ComplexScalarOp::Asinh:
+      w = casinh(a);
+      break;
+    case ComplexScalarOp::Acosh:
+      w = cacosh(a);
+      break;
+    case ComplexScalarOp::Atanh:
+      w = catanh(a);
+      break;
+    case ComplexScalarOp::Proj:
+      w = cproj(a);
+      break;
+    case ComplexScalarOp::Arg:
+      w = C(std::atan2(a.imag(), a.real()), 0.0);
+      break;
     case ComplexScalarOp::Div: {
       const C b(ctx.in[2].data[0], ctx.in[3].data[0]);
       w = cdiv(a, b);
@@ -308,12 +340,24 @@ void complex_scalar_bwd(KernelCtx& ctx) {
 
   C df(0.0, 0.0);
   switch (op) {
-    case ComplexScalarOp::Exp: df = w; break;
-    case ComplexScalarOp::Log: df = cdiv(C(1.0, 0.0), a); break;
-    case ComplexScalarOp::Log10: df = cdiv(C(1.0 / kLog10, 0.0), a); break;
-    case ComplexScalarOp::Sqrt: df = cdiv(C(0.5, 0.0), w); break;
-    case ComplexScalarOp::Sin: df = std::cos(a); break;
-    case ComplexScalarOp::Cos: df = -std::sin(a); break;
+    case ComplexScalarOp::Exp:
+      df = w;
+      break;
+    case ComplexScalarOp::Log:
+      df = cdiv(C(1.0, 0.0), a);
+      break;
+    case ComplexScalarOp::Log10:
+      df = cdiv(C(1.0 / kLog10, 0.0), a);
+      break;
+    case ComplexScalarOp::Sqrt:
+      df = cdiv(C(0.5, 0.0), w);
+      break;
+    case ComplexScalarOp::Sin:
+      df = std::cos(a);
+      break;
+    case ComplexScalarOp::Cos:
+      df = -std::sin(a);
+      break;
     case ComplexScalarOp::Tan: {
       if (std::fabs(a.imag()) < 300.0) {
         const C c = std::cos(a);
@@ -321,8 +365,12 @@ void complex_scalar_bwd(KernelCtx& ctx) {
       }
       break;
     }
-    case ComplexScalarOp::Sinh: df = std::cosh(a); break;
-    case ComplexScalarOp::Cosh: df = std::sinh(a); break;
+    case ComplexScalarOp::Sinh:
+      df = std::cosh(a);
+      break;
+    case ComplexScalarOp::Cosh:
+      df = std::sinh(a);
+      break;
     case ComplexScalarOp::Tanh: {
       if (std::fabs(a.real()) < 300.0) {
         const C c = std::cosh(a);
@@ -354,7 +402,8 @@ void complex_scalar_bwd(KernelCtx& ctx) {
       df = cdiv(C(1.0, 0.0), C(1.0 - a.real(), -a.imag())) *
            cdiv(C(1.0, 0.0), C(1.0 + a.real(), a.imag()));
       break;
-    default: break;
+    default:
+      break;
   }
   accum_holomorphic(df, adj, ctx, 0, 1);
 }
