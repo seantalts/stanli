@@ -2449,6 +2449,42 @@ void check_lockstep_block_math_dispatch() {
 
 }  // namespace
 
+void check_tanh_slope_saturation_tails() {
+  const auto* k = stanli::jit_tier1::kernels();
+  if (k) expect_true("tanh_slope tier1 kernel present", k->block_tanh_slope);
+  const std::vector<double> vals = {
+      kNaN,  kInf,    -kInf,  0.0,     -0.0,   -350.0,  350.0,  -355.0,
+      355.0, -355.58, 355.58, -356.0,  356.0,  -1000.0, 1000.0, -1e100,
+      1e100, -349.5,  349.5,  -350.25, 350.25, -355.99, 355.99, 1.5};
+  auto ref_tanh_slope = [](double x) {
+    const double ch = std::cosh(x);
+    return 1.0 / (ch * ch);
+  };
+  int bad = 0;
+  for (int n : {1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 64}) {
+    std::vector<double> in(n), out(n), ip(n);
+    for (int i = 0; i < n; ++i) in[i] = vals[i % vals.size()];
+    auto check_eq = [&](double got, double want, bool sat_exact) {
+      if (both_nan(got, want)) return true;
+      return sat_exact ? same_bits(got, want) : ulps(got, want) <= 2;
+    };
+    block_tanh_slope(in.data(), out.data(), n);
+    for (int i = 0; i < n; ++i)
+      bad +=
+          !check_eq(out[i], ref_tanh_slope(in[i]), std::fabs(in[i]) >= 356.0);
+    if (!k) continue;
+    k->block_tanh_slope(in.data(), out.data(), n);
+    ip = in;
+    k->block_tanh_slope(ip.data(), ip.data(), n);
+    for (int i = 0; i < n; ++i) {
+      const double w = ref_tanh_slope(in[i]);
+      const bool sat = std::fabs(in[i]) >= 356.0;
+      bad += !check_eq(out[i], w, sat) || !check_eq(ip[i], w, sat);
+    }
+  }
+  expect_eq("block_tanh_slope saturation tails exact", (double)bad, 0.0);
+}
+
 int main() {
   check_exp_tab();
   check_exp_log1p_scalar();
@@ -2462,5 +2498,6 @@ int main() {
   check_tier1_all_remaining_and_part1();
   check_log_mix_high_arg_and_logit();
   check_lockstep_block_math_dispatch();
+  check_tanh_slope_saturation_tails();
   return finish("test_block_math_ulp");
 }

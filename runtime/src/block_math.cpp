@@ -720,8 +720,13 @@ STANLI_BLOCK_NOINLINE void block_tanh_slope(const double* in, double* out,
                      block_tanh_slope))
     return;
   struct TanhSlopePolicy {
-    static bool ok(double v) noexcept { return std::fabs(v) <= 350.0; }
-    static double fast(double v) noexcept { return tanh_slope_lane(v); }
+    static bool ok(double v) noexcept {
+      const double a = std::fabs(v);
+      return a <= 350.0 || a >= 356.0;
+    }
+    static double fast(double v) noexcept {
+      return std::fabs(v) >= 356.0 ? 0.0 : tanh_slope_lane(v);
+    }
     static double fallback(double v) noexcept {
       const double ch = std::cosh(v);
       return 1.0 / (ch * ch);

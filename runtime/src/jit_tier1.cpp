@@ -1881,17 +1881,47 @@ bool build_block_tanh(const Target& target, mj::OwnedExecMem& mem) {
 }
 
 bool build_block_tanh_slope(const Target& target, mj::OwnedExecMem& mem) {
-  return build_block_unary_simple(
-      target, mem, /*fma=*/bm::kBlockMathUseFma,
-      [](Builder& b, Value x, bool is_vec) {
-        const Value lim = is_vec ? b.splat(b.cf64(350.0)) : b.cf64(350.0);
-        return b.cmp(Cond::Le, b.abs(x), lim);
+  auto fast_v = [](VecKit& vk, Value out, Value i, Value xv) {
+    auto& b = vk.b;
+    const Value ax = b.abs(xv);
+    const Value n_ok = b.cmp(Cond::Le, ax, vk.vf(350.0));
+    const Value sat = b.cmp(Cond::Ge, ax, vk.vf(356.0));
+    const Value xs = b.vselect(n_ok, xv, vk.vf(0.0));
+    VecliftOps o(vk);
+    const Value y = b.vselect(sat, vk.vf(0.0), bm::formulas::tanh_slope(o, xs));
+    b.store_idx(y, out, i, 3, kOutTag);
+    return b.bor(n_ok, sat);
+  };
+  auto cold_fn = reinterpret_cast<const void*>(&cold_tanh_slope);
+  return build_block_unary_ok(
+      target, mem, /*fma=*/bm::kBlockMathUseFma, fast_v,
+      [=](VecKit& vk, Value out, Value i, Value xv) {
+        const Value ax = vk.b.abs(xv);
+        const Value ok = vk.b.bor(vk.b.cmp(Cond::Le, ax, vk.vf(350.0)),
+                                  vk.b.cmp(Cond::Ge, ax, vk.vf(356.0)));
+        emit_cold_lanes_libm(vk, out, i, xv, ok, cold_fn);
       },
-      [](VecKit& vk, Value xs) {
-        VecliftOps o(vk);
-        return bm::formulas::tanh_slope(o, xs);
+      [=](VecKit& vk, Value out, Value i, Value xv) {
+        emit_cold_lanes_libm(vk, out, i, xv, fast_v(vk, out, i, xv), cold_fn);
       },
-      reinterpret_cast<const void*>(&cold_tanh_slope));
+      [=](VecKit& vk, Value out, Value it, Value xs) {
+        emit_scalar_tail_libm(
+            vk, out, it, xs,
+            [](Builder& b, Value x) {
+              const Value ax = b.abs(x);
+              return b.bor(b.cmp(Cond::Le, ax, b.cf64(350.0)),
+                           b.cmp(Cond::Ge, ax, b.cf64(356.0)));
+            },
+            [](VecKit& v, Value x) {
+              auto& b = v.b;
+              VecliftOps o(v);
+              const Value y =
+                  b.extract(bm::formulas::tanh_slope(o, b.splat(x)), 0);
+              return b.select(b.cmp(Cond::Ge, b.abs(x), b.cf64(356.0)),
+                              b.cf64(0.0), y);
+            },
+            cold_fn);
+      });
 }
 
 bool build_block_pow(const Target& target, mj::OwnedExecMem& mem) {
