@@ -70,17 +70,107 @@ inline void mn_zero_inactive(double* scratch, int64_t n, unsigned mask) {
 }
 
 template <typename HalfVec, typename InvMat>
-inline void mn_deposit_cov_partial(double* scratch, int64_t n,
+inline void mn_deposit_cov_partial(double* __restrict scratch, int64_t n,
                                    const HalfVec& half, const InvMat& inverse) {
-  double* p = scratch + 2 * n;
+  double* __restrict p = scratch + 2 * n;
+  const double* __restrict h = half.data();
+  const double* __restrict inv = inverse.data();
   for (int64_t j = 0; j < n; ++j) {
-    const double hj = half[j];
-    double* col = p + j * n;
-    for (int64_t i = 0; i < n; ++i) col[i] = half[i] * hj;
+    const double hj = h[j];
+    double* __restrict col = p + j * n;
+    const double* __restrict icol = inv + j * n;
+    for (int64_t i = 0; i < n; ++i) col[i] = (h[i] * hj - icol[i]) * 0.5;
   }
-  MapM partial(p, n, n);
-  partial -= inverse;
-  partial *= 0.5;
+}
+
+// Cache-blocked symmetry check matching stanli::checks::check_symmetric;
+// callers fall through to check_symmetric on false for the exact message.
+inline bool mn_is_symmetric_fast(const double* a, int64_t n) noexcept {
+  constexpr int64_t kBlock = 16;
+  const double tol = stanli::checks::kConstraintTolerance;
+  for (int64_t mb = 0; mb < n; mb += kBlock) {
+    const int64_t m_end = std::min(n, mb + kBlock);
+    for (int64_t nb = mb; nb < n; nb += kBlock) {
+      const int64_t n_end = std::min(n, nb + kBlock);
+      for (int64_t m = mb; m < m_end; ++m) {
+        const int64_t n_start = std::max(nb, m + 1);
+        for (int64_t j = n_start; j < n_end; ++j) {
+          if (!(std::fabs(a[m + j * n] - a[j + m * n]) <= tol)) return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Cache-blocked copy from lower triangle to strictly upper triangle.
+inline void mn_mirror_lower_to_upper(double* a, int64_t n) noexcept {
+  constexpr int64_t kBlock = 16;
+  for (int64_t jb = 0; jb < n; jb += kBlock) {
+    const int64_t j_end = std::min(n, jb + kBlock);
+    for (int64_t ib = jb; ib < n; ib += kBlock) {
+      const int64_t i_end = std::min(n, ib + kBlock);
+      for (int64_t j = jb; j < j_end; ++j) {
+        const double* src = a + j * n;
+        const int64_t i_start = std::max(ib, j + 1);
+        for (int64_t i = i_start; i < i_end; ++i) a[j + i * n] = src[i];
+      }
+    }
+  }
+}
+
+// Computes max |A(i,j)| and ||A / max||_F over the lower triangle of a
+// symmetric matrix (diag + 2 * off_diag), returning false if max is
+// 0/non-finite.
+inline bool mn_sym_scaled_norm(const double* __restrict a, int64_t n,
+                               double& max_out, double& norm_out) noexcept {
+  double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    const double* __restrict col = a + j * n;
+    int64_t i = j;
+    for (; i + 4 <= n; i += 4) {
+      m0 = std::max(m0, std::fabs(col[i]));
+      m1 = std::max(m1, std::fabs(col[i + 1]));
+      m2 = std::max(m2, std::fabs(col[i + 2]));
+      m3 = std::max(m3, std::fabs(col[i + 3]));
+    }
+    for (; i < n; ++i) m0 = std::max(m0, std::fabs(col[i]));
+  }
+  const double amax = std::max(std::max(m0, m1), std::max(m2, m3));
+  if (!(amax > 0.0 && std::isfinite(amax))) return false;
+  const double inv = 1.0 / amax;
+  const bool mul = std::isfinite(inv);
+  double diag_sq = 0.0, o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    const double* __restrict col = a + j * n;
+    const double dj = mul ? (col[j] * inv) : (col[j] / amax);
+    diag_sq += dj * dj;
+    int64_t i = j + 1;
+    if (mul) {
+      for (; i + 4 <= n; i += 4) {
+        const double s0 = col[i] * inv, s1 = col[i + 1] * inv,
+                     s2 = col[i + 2] * inv, s3 = col[i + 3] * inv;
+        o0 += s0 * s0;
+        o1 += s1 * s1;
+        o2 += s2 * s2;
+        o3 += s3 * s3;
+      }
+      for (; i < n; ++i) {
+        const double s = col[i] * inv;
+        o0 += s * s;
+      }
+    } else {
+      for (; i < n; ++i) {
+        const double s = col[i] / amax;
+        o0 += s * s;
+      }
+    }
+  }
+  const double nrm = std::sqrt(diag_sq + 2.0 * ((o0 + o1) + (o2 + o3)));
+  if (!std::isfinite(nrm)) return false;
+  max_out = amax;
+  norm_out = nrm;
+  return true;
 }
 
 template <typename HalfVec>
@@ -175,12 +265,14 @@ double mn_single_fwd(KernelCtx& ctx) {
                                  sigma.rows());
   stanli::checks::check_finite(function, "Location parameter", mu);
   stanli::checks::check_not_nan(function, "Random variable", y);
-  stanli::checks::check_symmetric(function, "Covariance matrix", sigma);
+  if (n > 1 && !mn_is_symmetric_fast(sigma.data(), n)) [[unlikely]]
+    stanli::checks::check_symmetric(function, "Covariance matrix", sigma);
 
   ScratchMark mark(ctx_scratch(ctx));
   MapM L(mark.alloc<double>(static_cast<size_t>(n * n)), n, n);
-  L.setZero();
-  L.triangularView<Eigen::Lower>() = sigma.triangularView<Eigen::Lower>();
+  for (int64_t j = 0; j < n; ++j)
+    std::memcpy(L.data() + j * n + j, sigma.data() + j * n + j,
+                static_cast<size_t>(n - j) * sizeof(double));
   // For an active covariance above the dense BLAS threshold, compute the
   // inverse via potrf + spd_inverse_from_chol (dpotri on Accelerate,
   // scratch-backed trsm + syrk on jit_blas) when well-conditioned; otherwise
@@ -195,17 +287,15 @@ double mn_single_fwd(KernelCtx& ctx) {
         work = mark.alloc<double>(static_cast<size_t>(n * n));
       if (dense_blas::spd_inverse_from_chol(n, L.data(), n, L.data(), n,
                                             work) == 0) {
-        L.triangularView<Eigen::StrictlyUpper>() = L.transpose();
-        const double smax = sigma.cwiseAbs().maxCoeff();
-        const double imax = L.cwiseAbs().maxCoeff();
-        const double cond =
-            (smax > 0.0 && imax > 0.0 && std::isfinite(smax) &&
-             std::isfinite(imax))
-                ? ((sigma / smax).norm() * (L / imax).norm()) * (smax * imax)
-                : std::numeric_limits<double>::infinity();
+        double smax = 0.0, snorm = 0.0, imax = 0.0, inorm = 0.0;
+        const bool ok_norm = mn_sym_scaled_norm(sigma.data(), n, smax, snorm) &&
+                             mn_sym_scaled_norm(L.data(), n, imax, inorm);
+        const double cond = ok_norm ? (snorm * inorm) * (smax * imax)
+                                    : std::numeric_limits<double>::infinity();
         const double cond_limit =
             1.0 / (1e4 * double(n) * std::numeric_limits<double>::epsilon());
         if (cond < cond_limit && std::isfinite(log_det)) {
+          mn_mirror_lower_to_upper(L.data(), n);
           double logp = propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * n;
           Eigen::Map<VecD> diff(mark.alloc<double>(static_cast<size_t>(n)), n);
           diff = y - mu;

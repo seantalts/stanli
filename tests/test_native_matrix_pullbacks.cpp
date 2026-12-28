@@ -1,7 +1,9 @@
 // Differential checks against the previously used nested Stan Math tape.
 #include "expect.hpp"
 
+#include "../runtime/kernels/matrix_exp_impl.hpp"
 #include <stanli/dense_blas.hpp>
+#include <stanli/eigen_instances.hpp>
 #include <stanli/gp_dist_table.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
@@ -2713,6 +2715,222 @@ static void test_midsize_linalg_parity() {
   }
 }
 
+static void test_eigen_dgemm_into() {
+  std::mt19937_64 rng(0xC44AULL);
+  std::uniform_real_distribution<double> dist(-1.5, 1.5);
+  const int64_t shapes[][3] = {
+      {1, 1, 1},    {3, 5, 7},    {4, 4, 4},    {5, 7, 6},    {8, 6, 4},
+      {10, 10, 10}, {16, 16, 16}, {20, 10, 20}, {20, 20, 20}, {33, 19, 32},
+  };
+  for (const auto& s : shapes) {
+    const int64_t m = s[0], n = s[1], k = s[2];
+    for (bool ta : {false, true}) {
+      for (bool tb : {false, true}) {
+        const int64_t ar = ta ? k : m, ac = ta ? m : k;
+        const int64_t br = tb ? n : k, bc = tb ? k : n;
+        const int64_t lda = ar + 2, ldb = br + 3;
+        std::vector<double> abuf(lda * ac, 99.0), bbuf(ldb * bc, -99.0);
+        Mat A(ar, ac), B(br, bc), C0(m, n);
+        for (int64_t j = 0; j < ac; ++j)
+          for (int64_t i = 0; i < ar; ++i)
+            abuf[i + j * lda] = A(i, j) = dist(rng);
+        for (int64_t j = 0; j < bc; ++j)
+          for (int64_t i = 0; i < br; ++i)
+            bbuf[i + j * ldb] = B(i, j) = dist(rng);
+        for (int64_t j = 0; j < n; ++j)
+          for (int64_t i = 0; i < m; ++i) C0(i, j) = dist(rng);
+        const Mat opA = ta ? Mat(A.transpose()) : A;
+        const Mat opB = tb ? Mat(B.transpose()) : B;
+        const Mat prod = opA * opB;
+        for (double alpha : {0.0, -1.7}) {
+          for (double beta : {0.0, 1.0, -0.5}) {
+            Mat out = (beta == 0.0)
+                          ? Mat::Constant(
+                                m, n, std::numeric_limits<double>::quiet_NaN())
+                          : C0;
+            stanli::eigen_dgemm_into(out.data(), m, n, k, abuf.data(), lda, ta,
+                                     bbuf.data(), ldb, tb, alpha, beta);
+            const Mat want =
+                (beta == 0.0 ? Mat::Zero(m, n) : Mat(beta * C0)) + alpha * prod;
+            for (int64_t i = 0; i < m * n; ++i)
+              check(out.data()[i], want.data()[i], "eigen_dgemm_into");
+          }
+        }
+      }
+    }
+  }
+  // Aliasing with beta == 1.0 must skip Accelerate/JIT fast paths; k <= stack
+  // path packs operands in eigen_dgemm_into's Eigen fallback before writing.
+  {
+    const int64_t n = 16;
+    Mat A(n, n), B(n, n);
+    for (int64_t i = 0; i < n * n; ++i) {
+      A.data()[i] = dist(rng);
+      B.data()[i] = dist(rng);
+    }
+    Mat C = A;
+    const Mat ref_a = 1.5 * A * B + A;
+    stanli::eigen_dgemm_into(C.data(), n, n, n, C.data(), n, false, B.data(), n,
+                             false, 1.5, 1.0);
+    for (int64_t i = 0; i < n * n; ++i)
+      check(C.data()[i], ref_a.data()[i], "eigen_dgemm_into alias out==a");
+    C = B;
+    const Mat ref_b = 1.5 * A * B + B;
+    stanli::eigen_dgemm_into(C.data(), n, n, n, A.data(), n, false, C.data(), n,
+                             false, 1.5, 1.0);
+    for (int64_t i = 0; i < n * n; ++i)
+      check(C.data()[i], ref_b.data()[i], "eigen_dgemm_into alias out==b");
+  }
+  // k == 0, beta == 0 with NaN output.
+  {
+    Mat out = Mat::Constant(6, 5, std::numeric_limits<double>::quiet_NaN());
+    stanli::eigen_dgemm_into(out.data(), 6, 5, 0, nullptr, 6, false, nullptr, 5,
+                             false, 2.0, 0.0);
+    for (int64_t i = 0; i < 30; ++i)
+      check(out.data()[i], 0.0, "eigen_dgemm_into k==0 beta==0", true);
+  }
+}
+
+static void test_matrix_exp_3x3_block_and_getrs() {
+  using namespace stanli;
+  ScratchArena arena;
+  std::mt19937_64 rng(4646ULL);
+  std::uniform_real_distribution<double> udist(-3.0, 3.0);
+  int used_block = 0;
+  double max_rel = 0.0;
+  auto check_mat = [&](const double a[9], const char* tag, bool expect_ok) {
+    double fast[9]{}, pade[9]{};
+    Eigen::Map<const Mat> am(a, 3, 3);
+    Eigen::Map<Mat> fm(fast, 3, 3), pm(pade, 3, 3);
+    const bool ok = matrix_exp_detail::matrix_exp_3x3_block_fwd(a, fast);
+    if (expect_ok) expect_true(tag, ok);
+    matrix_exp_detail::matrix_exp_pade_fwd(&arena, am, pm);
+    if (ok) {
+      ++used_block;
+      expect_true("mexp3 block zero upper", fast[3] == 0.0 && fast[6] == 0.0);
+      const double scale = std::max(1.0, pm.cwiseAbs().maxCoeff());
+      for (int i = 0; i < 9; ++i) {
+        if (i == 3 || i == 6) continue;
+        const double denom =
+            std::max({1e-12 * scale, std::abs(pade[i]), std::abs(fast[i])});
+        const double rel = std::abs(fast[i] - pade[i]) / denom;
+        if (rel > max_rel) max_rel = rel;
+        if (rel > 1e-10) {
+          std::printf("FAIL %s i=%d fast=%.17g pade=%.17g rel=%.3e\n", tag, i,
+                      fast[i], pade[i], rel);
+          expect_true(tag, false);
+        }
+      }
+    }
+  };
+  // PK-shaped (real eig), complex eig, zero coupling, near-singular, extremes.
+  const double pk[9] = {-1.2, 1.2, 0.0, 0.0, -0.7, 0.5, 0.0, 0.3, -0.3};
+  check_mat(pk, "mexp3 block pk", true);
+  const double cplx[9] = {-0.5, 0.4, -0.3, 0.0, -0.2, 1.5, 0.0, -1.5, -0.2};
+  check_mat(cplx, "mexp3 block complex", true);
+  const double zero_u[9] = {-0.8, 0.0, 0.0, 0.0, -0.2, 0.5, 0.0, 0.3, -0.4};
+  check_mat(zero_u, "mexp3 block u==0", true);
+  const double near_sing[9] = {-1.0, 1.0, 0.5, 0.0, -1.0 + 1e-9,
+                               0.0,  0.0, 0.0, -2.0};
+  check_mat(near_sing, "mexp3 near singular", false);
+  const double big_a[9] = {705.0, 1.0, 0.0, 0.0, -1.0, 0.5, 0.0, 0.3, -0.3};
+  expect_true("mexp3 big a fallback",
+              !matrix_exp_detail::matrix_exp_3x3_block_fwd(big_a, nullptr));
+  // Tiny coupling with tiny diagonal shift: must not silently underflow to 0.
+  {
+    const double tiny_c[9] = {0.0, 1e-250, 1e-250, 0.0,   1e-100,
+                              0.0, 0.0,    0.0,    2e-100};
+    double out[9]{};
+    matrix_exp_eval(&arena, Eigen::Map<const Mat>(tiny_c, 3, 3),
+                    Eigen::Map<Mat>(out, 3, 3));
+    expect_true("mexp3 tiny coupling out[1]",
+                std::abs(out[1] - 1e-250) <= 1e-12 * 1e-250);
+    expect_true("mexp3 tiny coupling out[2]",
+                std::abs(out[2] - 1e-250) <= 1e-12 * 1e-250);
+    const double tiny_u[9] = {0.0, 1e-250, 1e-250, 0.0, 1.0,
+                              0.0, 0.0,    0.0,    2.0};
+    double out2[9]{};
+    expect_true("mexp3 tiny u normal B fast",
+                matrix_exp_detail::matrix_exp_3x3_block_fwd(tiny_u, out2));
+    expect_true(
+        "mexp3 tiny u normal B out[1]",
+        std::abs(out2[1] - (std::exp(1.0) - 1.0) * 1e-250) <= 1e-12 * 1e-250);
+    expect_true("mexp3 tiny u normal B out[2]",
+                std::abs(out2[2] - (std::exp(2.0) - 1.0) * 0.5 * 1e-250) <=
+                    1e-12 * 1e-250);
+    // Decoupled structural zero row stays on the fast path; subnormal x falls
+    // back cleanly.
+    const double struct_zero[9] = {0.0, 1e-250, 0.0, 0.0, 1.0,
+                                   0.0, 0.0,    0.0, 2.0};
+    double out3[9]{};
+    expect_true("mexp3 structural zero fast",
+                matrix_exp_detail::matrix_exp_3x3_block_fwd(struct_zero, out3));
+    expect_true(
+        "mexp3 structural zero out[1]",
+        std::abs(out3[1] - (std::exp(1.0) - 1.0) * 1e-250) <= 1e-12 * 1e-250);
+    expect_true("mexp3 structural zero out[2]", out3[2] == 0.0);
+    const double sub_x[9] = {0.0, 1e-307, 0.0, 0.0,  100.0,
+                             0.0, 0.0,    0.0, 200.0};
+    expect_true("mexp3 subnormal x fallback",
+                !matrix_exp_detail::matrix_exp_3x3_block_fwd(sub_x, out3));
+    // b*c underflow in 2x2 spectral path must fall back (not drop e1*p1_11).
+    const double bc_uf[9] = {0.0,    0.0, 0.0,    0.0,   700.0,
+                             1e-200, 0.0, 1e-200, -700.0};
+    const double bc_uf2[4] = {700.0, 1e-200, 1e-200, -700.0};
+    expect_true("mexp2 bc underflow fallback",
+                !matrix_exp_detail::matrix_exp_2x2_fwd(bc_uf2, out3));
+    expect_true("mexp3 bc underflow fallback",
+                !matrix_exp_detail::matrix_exp_3x3_block_fwd(bc_uf, out3));
+    matrix_exp_eval(&arena, Eigen::Map<const Mat>(bc_uf, 3, 3),
+                    Eigen::Map<Mat>(out3, 3, 3));
+    expect_true("mexp3 bc underflow out[8]",
+                std::abs(out3[8] - 5.174653340484717e-103) <=
+                    1e-9 * 5.174653340484717e-103);
+    // Inverse entry s01 underflowing to -0.0 must fall back (Padé matches
+    // baseline).
+    const double s_uf[9] = {0.0, 1e-305, 1e12,   0.0,   -100.0,
+                            0.0, 0.0,    1e-320, -200.0};
+    expect_true("mexp3 s underflow fallback",
+                !matrix_exp_detail::matrix_exp_3x3_block_fwd(s_uf, out3));
+  }
+  for (int t = 0; t < 1000; ++t) {
+    double a[9] = {udist(rng), udist(rng), udist(rng), 0.0,       udist(rng),
+                   udist(rng), 0.0,        udist(rng), udist(rng)};
+    check_mat(a, "mexp3 block rand", false);
+  }
+  expect_true("mexp3 block random hit rate", used_block > 500);
+  // getrs_3x3 exact parity vs small_getrs across trans=false/true + pivoting.
+  for (int t = 0; t < 50; ++t) {
+    double lu[9], rhs1[9], rhs2[9];
+    int64_t piv[3]{};
+    for (int i = 0; i < 9; ++i) {
+      lu[i] = udist(rng) + (i % 4 == 0 ? 4.0 : 0.0);
+      rhs1[i] = rhs2[i] = udist(rng);
+    }
+    const int info = matrix_exp_detail::small_getrf(3, lu, piv);
+    expect_true("getrf 3x3 nonsing", info == 0);
+    for (bool tr : {false, true}) {
+      std::copy_n(rhs2, 9, rhs1);
+      matrix_exp_detail::getrs_3x3(tr, lu, piv, rhs1);
+      matrix_exp_detail::small_getrs(tr, 3, lu, piv, rhs2);
+      for (int i = 0; i < 9; ++i)
+        check(rhs1[i], rhs2[i], "getrs_3x3 vs small_getrs", true);
+    }
+  }
+  // Tiny diagonal triggers portable::getrs fallback cleanly.
+  {
+    double lu[9] = {1e-300, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    int64_t piv[3] = {0, 1, 2};
+    double r1[9] = {1e-300, 2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    double r2[9];
+    std::copy_n(r1, 9, r2);
+    matrix_exp_detail::getrs_3x3(false, lu, piv, r1);
+    dense_blas::portable::getrs(false, 3, 3, lu, 3, piv, r2, 3);
+    for (int i = 0; i < 9; ++i) check(r1[i], r2[i], "getrs_3x3 fallback", true);
+  }
+  std::printf("mexp3 block: used=%d max_rel=%.3e\n", used_block, max_rel);
+}
+
 int main(int argc, char** argv) {
   // Optional local UBSan diagnostic: the pinned Stan Math blocked routine
   // itself binds an empty Eigen block reference at its final panel. The
@@ -3085,6 +3303,8 @@ int main(int argc, char** argv) {
   test_chol2inv_scales();
   test_gemm_tri_variants_and_nonfinite();
   test_midsize_linalg_parity();
+  test_eigen_dgemm_into();
+  test_matrix_exp_3x3_block_and_getrs();
 
   return finish("test_native_matrix_pullbacks");
 }

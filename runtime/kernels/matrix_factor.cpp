@@ -2,6 +2,7 @@
 // from matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -37,8 +38,7 @@ void chol_dense_bwd(KernelCtx& ctx) {
   const auto at = [n](auto* base, int64_t r, int64_t c) {
     return base + r + c * n;
   };
-  int64_t block = std::max<int64_t>(n / 8, 8);
-  block = std::min<int64_t>(block, 128);
+  const int64_t block = std::clamp<int64_t>(n / 8, 8, 128);
   for (int64_t k = n; k > 0; k -= block) {
     const int64_t j = std::max<int64_t>(0, k - block);
     const int64_t nb = k - j, mb = n - k;
@@ -92,12 +92,18 @@ void check_cholesky_input(const KernelCtx& ctx, const char* function,
   stanli::checks::check_not_nan(function, "m", a);
 }
 
+static constexpr const char* kCholFn = "cholesky_decompose";
+
+[[noreturn]] void throw_not_pd() {
+  stanli::checks::throw_domain_error(kCholFn, "Matrix",
+                                     " is not positive definite", "m");
+}
+
 void chol_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
+  CMapM a(ctx.in[0].data, n, n);
   if (dense_blas::use_cholesky(n)) {
-    static constexpr const char* function = "cholesky_decompose";
-    CMapM a(ctx.in[0].data, n, n);
-    check_cholesky_input(ctx, function, a, n);
+    check_cholesky_input(ctx, kCholFn, a, n);
     double* l = ctx.out.data;
     if (l != a.data()) std::copy(a.data(), a.data() + n * n, l);
     const int info = dense_blas::potrf_lower(n, l, n);
@@ -107,9 +113,7 @@ void chol_fwd(KernelCtx& ctx) {
         positive = positive && l[j + j * n] > 0.0;
         for (int64_t i = 0; i < j; ++i) l[i + j * n] = 0.0;
       }
-      if (!positive)
-        stanli::checks::throw_domain_error(function, "Matrix",
-                                           " is not positive definite", "m");
+      if (!positive) throw_not_pd();
       return;
     }
   }
@@ -119,17 +123,14 @@ void chol_fwd(KernelCtx& ctx) {
   // +11-13% on 8x8 brms GP/cosy models).
   if (n >= 1 && n <= 4) {
     double* l = ctx.out.data;
-    if (jit_small_linalg::potrf_lower(n, ctx.in[0].data, n, l, n,
-                                      stanli::checks::kConstraintTolerance) ==
-        0)
+    if (jit_small_linalg::potrf_lower(
+            n, a.data(), n, l, n, stanli::checks::kConstraintTolerance) == 0)
       return;
   }
 #endif
   // Stan Math's cholesky_decompose: the same checks and Eigen's LLT, which
   // here factors the output in place instead of in a new matrix.
-  static constexpr const char* function = "cholesky_decompose";
-  CMapM a(ctx.in[0].data, n, n);
-  check_cholesky_input(ctx, function, a, n);
+  check_cholesky_input(ctx, kCholFn, a, n);
   MapM l(ctx.out.data, n, n);
   if (l.data() != a.data()) l = a;
   // For n < 32, Eigen::LLT itself dispatches to llt_inplace::unblocked; calling
@@ -142,9 +143,7 @@ void chol_fwd(KernelCtx& ctx) {
              (l.diagonal().array() > 0.0).all())
           : (Eigen::LLT<Eigen::Ref<MatD>>(l).info() == Eigen::Success &&
              (l.diagonal().array() > 0.0).all());
-  if (!ok)
-    stanli::checks::throw_domain_error(function, "Matrix",
-                                       " is not positive definite", "m");
+  if (!ok) throw_not_pd();
   l.triangularView<Eigen::StrictlyUpper>().setZero();
 }
 // Fast scalar reverse pass for Cholesky (L = chol(A)) when n <= 2.
@@ -180,8 +179,7 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
   using Eigen::Upper;
   const CMapM L_A(L_data, n, n);
   const int M_ = static_cast<int>(n);
-  int block_size_ = std::max(M_ / 8, 8);
-  block_size_ = std::min(block_size_, 128);
+  const int block_size_ = std::clamp<int>(M_ / 8, 8, 128);
   ScratchMark mark(arena);
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   const size_t bb =
@@ -201,18 +199,20 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
     auto D_adj = L_adj.block(j, j, nb, nb);
     auto B_adj = L_adj.block(k, 0, mb, j);
     auto C_adj = L_adj.block(k, j, mb, nb);
+    auto sub_gemm = [&](auto& dst, int m, int k_dim, const double* a, bool ta,
+                        const double* b) {
+      ScratchMark inner(arena);
+      MapM tmp(
+          inner.alloc<double>(static_cast<size_t>(m) * static_cast<size_t>(j)),
+          m, j);
+      eigen_dgemm_into(tmp.data(), m, j, k_dim, a, n, ta, b, n, false, 1.0,
+                       0.0);
+      dst.noalias() -= tmp;
+    };
     if (mb > 0) {
       dense_blas::portable::trsm(false, true, false, false, mb, nb, 1.0, L_jj,
                                  n, C_adj.data(), n);
-      if (j > 0) {
-        ScratchMark inner(arena);
-        MapM b_tmp(inner.alloc<double>(static_cast<size_t>(mb) *
-                                       static_cast<size_t>(j)),
-                   mb, j);
-        eigen_dgemm_into(b_tmp.data(), mb, j, nb, C_adj.data(), n, false,
-                         R.data(), n, false, 1.0, 0.0);
-        B_adj.noalias() -= b_tmp;
-      }
+      if (j > 0) sub_gemm(B_adj, mb, nb, C_adj.data(), false, R.data());
       MapM d_tmp(tmp_d_ptr, nb, nb);
       eigen_dgemm_into(d_tmp.data(), nb, nb, mb, C_adj.data(), n, true,
                        C.data(), n, false, 1.0, 0.0);
@@ -232,15 +232,7 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
                                D_adj.data(), n);
     dense_blas::portable::trsm(false, true, false, false, nb, nb, 1.0, L_jj, n,
                                D_adj.data(), n);
-    if (j > 0 && mb > 0) {
-      ScratchMark inner(arena);
-      MapM r_tmp(
-          inner.alloc<double>(static_cast<size_t>(nb) * static_cast<size_t>(j)),
-          nb, j);
-      eigen_dgemm_into(r_tmp.data(), nb, j, mb, C_adj.data(), n, true, B.data(),
-                       n, false, 1.0, 0.0);
-      R_adj.noalias() -= r_tmp;
-    }
+    if (j > 0 && mb > 0) sub_gemm(R_adj, nb, mb, C_adj.data(), true, B.data());
     R_adj.noalias() -= D_adj.template selfadjointView<Lower>() * R;
     D_adj.diagonal() *= 0.5;
   }
@@ -266,21 +258,88 @@ void chol_bwd_blocked_core(const double* L_data, const double* G_data,
   return acc;
 }
 
-template <int kW, typename Vec, typename Load, typename Store, typename Splat,
-          typename Fmadd, typename Mul, typename Zero, typename HSum>
+struct MurraySimd {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  static constexpr int kW = 2;
+  using Vec = float64x2_t;
+  static Vec load(const double* p) { return vld1q_f64(p); }
+  static void store(double* p, Vec v) { vst1q_f64(p, v); }
+  static Vec splat(double x) { return vdupq_n_f64(x); }
+  static Vec fmadd(Vec a, Vec b, Vec c) { return vfmaq_f64(c, a, b); }
+  static Vec fnma(Vec a, Vec b, Vec c) { return vfmsq_f64(c, a, b); }
+  static Vec mul(Vec a, Vec b) { return vmulq_f64(a, b); }
+  static Vec zero() { return vdupq_n_f64(0.0); }
+  static double hsum(Vec v) {
+    return vgetq_lane_f64(v, 0) + vgetq_lane_f64(v, 1);
+  }
+#elif defined(__AVX2__)
+  static constexpr int kW = 4;
+  using Vec = __m256d;
+  static Vec load(const double* p) { return _mm256_loadu_pd(p); }
+  static void store(double* p, Vec v) { _mm256_storeu_pd(p, v); }
+  static Vec splat(double x) { return _mm256_set1_pd(x); }
+#if defined(__FMA__)
+  static Vec fmadd(Vec a, Vec b, Vec c) { return _mm256_fmadd_pd(a, b, c); }
+  static Vec fnma(Vec a, Vec b, Vec c) { return _mm256_fnmadd_pd(a, b, c); }
+#else
+  static Vec fmadd(Vec a, Vec b, Vec c) {
+    return _mm256_add_pd(c, _mm256_mul_pd(a, b));
+  }
+  static Vec fnma(Vec a, Vec b, Vec c) {
+    return _mm256_sub_pd(c, _mm256_mul_pd(a, b));
+  }
+#endif
+  static Vec mul(Vec a, Vec b) { return _mm256_mul_pd(a, b); }
+  static Vec zero() { return _mm256_setzero_pd(); }
+  static double hsum(Vec v) {
+    alignas(32) double tmp[4];
+    _mm256_store_pd(tmp, v);
+    return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+  }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  static constexpr int kW = 2;
+  using Vec = __m128d;
+  static Vec load(const double* p) { return _mm_loadu_pd(p); }
+  static void store(double* p, Vec v) { _mm_storeu_pd(p, v); }
+  static Vec splat(double x) { return _mm_set1_pd(x); }
+  static Vec fmadd(Vec a, Vec b, Vec c) {
+    return _mm_add_pd(c, _mm_mul_pd(a, b));
+  }
+  static Vec fnma(Vec a, Vec b, Vec c) {
+    return _mm_sub_pd(c, _mm_mul_pd(a, b));
+  }
+  static Vec mul(Vec a, Vec b) { return _mm_mul_pd(a, b); }
+  static Vec zero() { return _mm_setzero_pd(); }
+  static double hsum(Vec v) {
+    return _mm_cvtsd_f64(v) + _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
+  }
+#else
+  static constexpr int kW = 1;
+  using Vec = double;
+  static Vec load(const double* p) { return *p; }
+  static void store(double* p, Vec v) { *p = v; }
+  static Vec splat(double x) { return x; }
+  static Vec fmadd(Vec a, Vec b, Vec c) { return c + a * b; }
+  static Vec fnma(Vec a, Vec b, Vec c) { return c - a * b; }
+  static Vec mul(Vec a, Vec b) { return a * b; }
+  static Vec zero() { return 0.0; }
+  static double hsum(Vec v) { return v; }
+#endif
+};
+
 [[gnu::always_inline]] inline void murray_dot_scale_vec(
     const double* __restrict C, double* __restrict C_adj, int64_t mb,
-    double inv, double& dot_cc, Load load, Store store, Splat splat,
-    Fmadd fmadd, Mul mul, Zero zero, HSum hsum) noexcept {
-  const Vec vinv = splat(inv);
-  Vec vdot = zero();
+    double inv, double& dot_cc) noexcept {
+  using S = MurraySimd;
+  const S::Vec vinv = S::splat(inv);
+  S::Vec vdot = S::zero();
   int64_t i = 0;
-  for (; i + kW <= mb; i += kW) {
-    const Vec ci = mul(load(C_adj + i), vinv);
-    store(C_adj + i, ci);
-    vdot = fmadd(ci, load(C + i), vdot);
+  for (; i + S::kW <= mb; i += S::kW) {
+    const S::Vec ci = S::mul(S::load(C_adj + i), vinv);
+    S::store(C_adj + i, ci);
+    vdot = S::fmadd(ci, S::load(C + i), vdot);
   }
-  double acc = hsum(vdot);
+  double acc = S::hsum(vdot);
   STANLI_MURRAY_NO_VEC
   for (; i < mb; ++i) {
     const double ci = C_adj[i] * inv;
@@ -292,32 +351,31 @@ template <int kW, typename Vec, typename Load, typename Store, typename Splat,
   dot_cc = acc;
 }
 
-template <int kW, typename Vec, typename Load, typename Store, typename Splat,
-          typename Fmadd, typename Fnma, typename Zero, typename HSum>
 [[gnu::always_inline]] inline void murray_col4_vec(
     const double* __restrict C_adj, const double* __restrict B0,
     const double* __restrict B1, const double* __restrict B2,
     const double* __restrict B3, double* __restrict Ba0, double* __restrict Ba1,
     double* __restrict Ba2, double* __restrict Ba3, int64_t mb, double r0,
     double r1, double r2, double r3, double& d0, double& d1, double& d2,
-    double& d3, Load load, Store store, Splat splat, Fmadd fmadd, Fnma fnma,
-    Zero zero, HSum hsum) noexcept {
-  const Vec vr0 = splat(r0), vr1 = splat(r1);
-  const Vec vr2 = splat(r2), vr3 = splat(r3);
-  Vec vd0 = zero(), vd1 = zero(), vd2 = zero(), vd3 = zero();
+    double& d3) noexcept {
+  using S = MurraySimd;
+  const S::Vec vr0 = S::splat(r0), vr1 = S::splat(r1);
+  const S::Vec vr2 = S::splat(r2), vr3 = S::splat(r3);
+  S::Vec vd0 = S::zero(), vd1 = S::zero(), vd2 = S::zero(), vd3 = S::zero();
   int64_t i = 0;
-  for (; i + kW <= mb; i += kW) {
-    const Vec ci = load(C_adj + i);
-    store(Ba0 + i, fnma(ci, vr0, load(Ba0 + i)));
-    vd0 = fmadd(ci, load(B0 + i), vd0);
-    store(Ba1 + i, fnma(ci, vr1, load(Ba1 + i)));
-    vd1 = fmadd(ci, load(B1 + i), vd1);
-    store(Ba2 + i, fnma(ci, vr2, load(Ba2 + i)));
-    vd2 = fmadd(ci, load(B2 + i), vd2);
-    store(Ba3 + i, fnma(ci, vr3, load(Ba3 + i)));
-    vd3 = fmadd(ci, load(B3 + i), vd3);
+  for (; i + S::kW <= mb; i += S::kW) {
+    const S::Vec ci = S::load(C_adj + i);
+    S::store(Ba0 + i, S::fnma(ci, vr0, S::load(Ba0 + i)));
+    vd0 = S::fmadd(ci, S::load(B0 + i), vd0);
+    S::store(Ba1 + i, S::fnma(ci, vr1, S::load(Ba1 + i)));
+    vd1 = S::fmadd(ci, S::load(B1 + i), vd1);
+    S::store(Ba2 + i, S::fnma(ci, vr2, S::load(Ba2 + i)));
+    vd2 = S::fmadd(ci, S::load(B2 + i), vd2);
+    S::store(Ba3 + i, S::fnma(ci, vr3, S::load(Ba3 + i)));
+    vd3 = S::fmadd(ci, S::load(B3 + i), vd3);
   }
-  double a0 = hsum(vd0), a1 = hsum(vd1), a2 = hsum(vd2), a3 = hsum(vd3);
+  double a0 = S::hsum(vd0), a1 = S::hsum(vd1);
+  double a2 = S::hsum(vd2), a3 = S::hsum(vd3);
   STANLI_MURRAY_NO_VEC
   for (; i < mb; ++i) {
     const double ci = C_adj[i];
@@ -330,36 +388,33 @@ template <int kW, typename Vec, typename Load, typename Store, typename Splat,
     Ba3[i] -= ci * r3;
     a3 += ci * B3[i];
   }
-  if (!std::isfinite(a0)) [[unlikely]]
-    a0 = murray_dot_in_order(C_adj, B0, mb);
-  if (!std::isfinite(a1)) [[unlikely]]
-    a1 = murray_dot_in_order(C_adj, B1, mb);
-  if (!std::isfinite(a2)) [[unlikely]]
-    a2 = murray_dot_in_order(C_adj, B2, mb);
-  if (!std::isfinite(a3)) [[unlikely]]
-    a3 = murray_dot_in_order(C_adj, B3, mb);
+  auto fix = [&](double& a, const double* B) {
+    if (!std::isfinite(a)) [[unlikely]]
+      a = murray_dot_in_order(C_adj, B, mb);
+  };
+  fix(a0, B0);
+  fix(a1, B1);
+  fix(a2, B2);
+  fix(a3, B3);
   d0 = a0;
   d1 = a1;
   d2 = a2;
   d3 = a3;
 }
 
-template <int kW, typename Vec, typename Load, typename Store, typename Splat,
-          typename Fmadd, typename Fnma, typename Zero, typename HSum>
 [[gnu::always_inline]] inline void murray_col1_vec(
     const double* __restrict C_adj, const double* __restrict Bj,
-    double* __restrict Baj, int64_t mb, double rj, double& dj, Load load,
-    Store store, Splat splat, Fmadd fmadd, Fnma fnma, Zero zero,
-    HSum hsum) noexcept {
-  const Vec vrj = splat(rj);
-  Vec vdj = zero();
+    double* __restrict Baj, int64_t mb, double rj, double& dj) noexcept {
+  using S = MurraySimd;
+  const S::Vec vrj = S::splat(rj);
+  S::Vec vdj = S::zero();
   int64_t i = 0;
-  for (; i + kW <= mb; i += kW) {
-    const Vec ci = load(C_adj + i);
-    store(Baj + i, fnma(ci, vrj, load(Baj + i)));
-    vdj = fmadd(ci, load(Bj + i), vdj);
+  for (; i + S::kW <= mb; i += S::kW) {
+    const S::Vec ci = S::load(C_adj + i);
+    S::store(Baj + i, S::fnma(ci, vrj, S::load(Baj + i)));
+    vdj = S::fmadd(ci, S::load(Bj + i), vdj);
   }
-  double aj = hsum(vdj);
+  double aj = S::hsum(vdj);
   STANLI_MURRAY_NO_VEC
   for (; i < mb; ++i) {
     const double ci = C_adj[i];
@@ -411,76 +466,6 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     chol_bwd_blocked_core(L, G, n, adj, arena);
     return;
   }
-#if defined(__aarch64__) || defined(_M_ARM64)
-  constexpr int kW = 2;
-  using Vec = float64x2_t;
-  const auto load = [](const double* p) { return vld1q_f64(p); };
-  const auto store = [](double* p, Vec v) { vst1q_f64(p, v); };
-  const auto splat = [](double x) { return vdupq_n_f64(x); };
-  const auto fmadd = [](Vec a, Vec b, Vec c) { return vfmaq_f64(c, a, b); };
-  const auto fnma = [](Vec a, Vec b, Vec c) { return vfmsq_f64(c, a, b); };
-  const auto mul = [](Vec a, Vec b) { return vmulq_f64(a, b); };
-  const auto zero = []() { return vdupq_n_f64(0.0); };
-  const auto hsum = [](Vec v) {
-    return vgetq_lane_f64(v, 0) + vgetq_lane_f64(v, 1);
-  };
-#elif defined(__AVX2__)
-  constexpr int kW = 4;
-  using Vec = __m256d;
-  const auto load = [](const double* p) { return _mm256_loadu_pd(p); };
-  const auto store = [](double* p, Vec v) { _mm256_storeu_pd(p, v); };
-  const auto splat = [](double x) { return _mm256_set1_pd(x); };
-#if defined(__FMA__)
-  const auto fmadd = [](Vec a, Vec b, Vec c) {
-    return _mm256_fmadd_pd(a, b, c);
-  };
-  const auto fnma = [](Vec a, Vec b, Vec c) {
-    return _mm256_fnmadd_pd(a, b, c);
-  };
-#else
-  const auto fmadd = [](Vec a, Vec b, Vec c) {
-    return _mm256_add_pd(c, _mm256_mul_pd(a, b));
-  };
-  const auto fnma = [](Vec a, Vec b, Vec c) {
-    return _mm256_sub_pd(c, _mm256_mul_pd(a, b));
-  };
-#endif
-  const auto mul = [](Vec a, Vec b) { return _mm256_mul_pd(a, b); };
-  const auto zero = []() { return _mm256_setzero_pd(); };
-  const auto hsum = [](Vec v) {
-    alignas(32) double tmp[4];
-    _mm256_store_pd(tmp, v);
-    return (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
-  };
-#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-  constexpr int kW = 2;
-  using Vec = __m128d;
-  const auto load = [](const double* p) { return _mm_loadu_pd(p); };
-  const auto store = [](double* p, Vec v) { _mm_storeu_pd(p, v); };
-  const auto splat = [](double x) { return _mm_set1_pd(x); };
-  const auto fmadd = [](Vec a, Vec b, Vec c) {
-    return _mm_add_pd(c, _mm_mul_pd(a, b));
-  };
-  const auto fnma = [](Vec a, Vec b, Vec c) {
-    return _mm_sub_pd(c, _mm_mul_pd(a, b));
-  };
-  const auto mul = [](Vec a, Vec b) { return _mm_mul_pd(a, b); };
-  const auto zero = []() { return _mm_setzero_pd(); };
-  const auto hsum = [](Vec v) {
-    return _mm_cvtsd_f64(v) + _mm_cvtsd_f64(_mm_unpackhi_pd(v, v));
-  };
-#else
-  constexpr int kW = 1;
-  using Vec = double;
-  const auto load = [](const double* p) { return *p; };
-  const auto store = [](double* p, Vec v) { *p = v; };
-  const auto splat = [](double x) { return x; };
-  const auto fmadd = [](Vec a, Vec b, Vec c) { return c + a * b; };
-  const auto fnma = [](Vec a, Vec b, Vec c) { return c - a * b; };
-  const auto mul = [](Vec a, Vec b) { return a * b; };
-  const auto zero = []() { return 0.0; };
-  const auto hsum = [](Vec v) { return v; };
-#endif
   for (int64_t k = n - 1; k >= 0; --k) {
     const double inv = inv_d[k];
     const int64_t k1 = k + 1;
@@ -489,8 +474,7 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     const int64_t mb = n - k1;
     double d_adj = W[k + k * n];
     double dot_cc = 0.0;
-    murray_dot_scale_vec<kW, Vec>(C, C_adj, mb, inv, dot_cc, load, store, splat,
-                                  fmadd, mul, zero, hsum);
+    murray_dot_scale_vec(C, C_adj, mb, inv, dot_cc);
     const double d_raw = d_adj - dot_cc;
     d_adj = d_raw * inv;
     const bool d_ok = std::isfinite(d_adj);
@@ -508,12 +492,11 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
       const double r0 = L[k + (j + 0) * n], r1 = L[k + (j + 1) * n];
       const double r2 = L[k + (j + 2) * n], r3 = L[k + (j + 3) * n];
       double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
-      murray_col4_vec<kW, Vec>(
-          C_adj, L + (j + 0) * n + k1, L + (j + 1) * n + k1,
-          L + (j + 2) * n + k1, L + (j + 3) * n + k1, W + (j + 0) * n + k1,
-          W + (j + 1) * n + k1, W + (j + 2) * n + k1, W + (j + 3) * n + k1, mb,
-          r0, r1, r2, r3, d0, d1, d2, d3, load, store, splat, fmadd, fnma, zero,
-          hsum);
+      murray_col4_vec(C_adj, L + (j + 0) * n + k1, L + (j + 1) * n + k1,
+                      L + (j + 2) * n + k1, L + (j + 3) * n + k1,
+                      W + (j + 0) * n + k1, W + (j + 1) * n + k1,
+                      W + (j + 2) * n + k1, W + (j + 3) * n + k1, mb, r0, r1,
+                      r2, r3, d0, d1, d2, d3);
       sub_diag(W[k + (j + 0) * n], d0, r0);
       sub_diag(W[k + (j + 1) * n], d1, r1);
       sub_diag(W[k + (j + 2) * n], d2, r2);
@@ -522,8 +505,7 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
     for (; j < k; ++j) {
       const double rj = L[k + j * n];
       double dj = 0.0;
-      murray_col1_vec<kW, Vec>(C_adj, L + j * n + k1, W + j * n + k1, mb, rj,
-                               dj, load, store, splat, fmadd, fnma, zero, hsum);
+      murray_col1_vec(C_adj, L + j * n + k1, W + j * n + k1, mb, rj, dj);
       sub_diag(W[k + j * n], dj, rj);
     }
     W[k + k * n] = half_d_adj;
@@ -556,7 +538,8 @@ void inverse_fwd(KernelCtx& ctx) {
   MapM(ctx.out.data, n, n) = stan::math::inverse(CMapM(ctx.in[0].data, n, n));
 }
 // For Y = A^-1: adj(A) -= Y' adj(Y) Y', as stan/math/rev/fun/inverse.hpp.
-void inverse_bwd(KernelCtx& ctx) {
+// inverse_spd inverts M = (A + A') / 2, so A takes its symmetric part.
+void inverse_bwd_core(KernelCtx& ctx, bool sym) {
   const int64_t n = ctx.idata[0];
   if (!ctx.in_adj[0].data || n == 0) return;
   const CMapM y(ctx.out.data, n, n);
@@ -568,36 +551,22 @@ void inverse_bwd(KernelCtx& ctx) {
   eigen_dgemm_into(t1.data(), n, n, n, y.data(), n, true, g.data(), n, false,
                    1.0, 0.0);
   eigen_dgemm_into(t2.data(), n, n, n, t1.data(), n, false, y.data(), n, true,
-                   1.0, 0.0);
-  MapM(ctx.in_adj[0].data, n, n) -= t2;
+                   sym ? -1.0 : 1.0, 0.0);
+  // Halve before adding: (x + x) / 2 overflows for a finite x near the
+  // double maximum, while x / 2 + x / 2 is x exactly.
+  if (sym)
+    MapM(ctx.in_adj[0].data, n, n) += 0.5 * t2 + 0.5 * t2.transpose();
+  else
+    MapM(ctx.in_adj[0].data, n, n) -= t2;
 }
+void inverse_bwd(KernelCtx& ctx) { inverse_bwd_core(ctx, false); }
 
 void inverse_spd_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   MapM(ctx.out.data, n, n) =
       stan::math::inverse_spd(CMapM(ctx.in[0].data, n, n));
 }
-// inverse_spd inverts M = (A + A') / 2, so with Y = M^-1 the adjoint of M is
-// -Y' adj(Y) Y', and A takes its symmetric part. Stan Math's var overload
-// differentiates the LDLT solve step by step; this is the same derivative
-// without the tape, and it agrees to rounding.
-void inverse_spd_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.idata[0];
-  if (!ctx.in_adj[0].data || n == 0) return;
-  const CMapM y(ctx.out.data, n, n);
-  const CMapM g(ctx.out_adj_vec.data, n, n);
-  ScratchMark mark(ctx_scratch(ctx));
-  const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
-  MapM t1(mark.alloc<double>(nn), n, n);
-  MapM adj_m(mark.alloc<double>(nn), n, n);
-  eigen_dgemm_into(t1.data(), n, n, n, y.data(), n, true, g.data(), n, false,
-                   1.0, 0.0);
-  eigen_dgemm_into(adj_m.data(), n, n, n, t1.data(), n, false, y.data(), n,
-                   true, -1.0, 0.0);
-  // Halve before adding: (x + x) / 2 overflows for a finite x near the
-  // double maximum, while x / 2 + x / 2 is x exactly.
-  MapM(ctx.in_adj[0].data, n, n) += 0.5 * adj_m + 0.5 * adj_m.transpose();
-}
+void inverse_spd_bwd(KernelCtx& ctx) { inverse_bwd_core(ctx, true); }
 
 void log_det_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];

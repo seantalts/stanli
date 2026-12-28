@@ -180,11 +180,55 @@ inline void small_getrs(bool trans, int64_t n, const double* __restrict a,
   for (int64_t k = n; k-- > 0;) swap_piv_row(n, b, k, piv[k]);
 }
 
+// Straight-line partial-pivot LU solve for 3x3 Pade denominators, matching
+// small_getrs bit-for-bit (falls back to portable::getrs if !inv_safe(d)).
+inline void getrs_3x3(bool trans, const double* __restrict a,
+                      const int64_t* __restrict piv,
+                      double* __restrict b) noexcept {
+  const double d0 = a[0], d1 = a[4], d2 = a[8];
+  if (!inv_safe(d0) || !inv_safe(d1) || !inv_safe(d2)) {
+    dense_blas::portable::getrs(trans, 3, 3, a, 3, piv, b, 3);
+    return;
+  }
+  const double i0 = 1.0 / d0, i1 = 1.0 / d1, i2 = 1.0 / d2;
+  const double l10 = a[1], l20 = a[2], l21 = a[5];
+  const double u01 = a[3], u02 = a[6], u12 = a[7];
+  if (!trans) {
+    for (int64_t k = 0; k < 3; ++k) swap_piv_row(3, b, k, piv[k]);
+    for (int64_t j = 0; j < 3; ++j) {
+      double* bj = b + j * 3;
+      double y0 = bj[0], y1 = bj[1] - l10 * y0, y2 = bj[2] - l20 * y0;
+      y2 -= l21 * y1;
+      const double x2 = y2 * i2;
+      y1 -= u12 * x2;
+      y0 -= u02 * x2;
+      const double x1 = y1 * i1;
+      bj[0] = (y0 - u01 * x1) * i0;
+      bj[1] = x1;
+      bj[2] = x2;
+    }
+    return;
+  }
+  for (int64_t j = 0; j < 3; ++j) {
+    double* bj = b + j * 3;
+    const double y0 = bj[0] * i0;
+    const double y1 = (bj[1] - u01 * y0) * i1;
+    const double y2 = ((bj[2] - u02 * y0) - u12 * y1) * i2;
+    const double x1 = y1 - l21 * y2;
+    bj[0] = (y0 - l10 * x1) - l20 * y2;
+    bj[1] = x1;
+    bj[2] = y2;
+  }
+  for (int64_t k = 3; k-- > 0;) swap_piv_row(3, b, k, piv[k]);
+}
+
 inline void lu_solve_checked(int info, bool trans, int64_t n, int64_t nrhs,
                              const double* lu, const int64_t* piv,
                              double* rhs) {
   if (info == 0) {
-    if (n <= kSmallPadeMax && nrhs == n)
+    if (n == 3 && nrhs == 3)
+      getrs_3x3(trans, lu, piv, rhs);
+    else if (n <= kSmallPadeMax && nrhs == n)
       small_getrs(trans, n, lu, piv, rhs);
     else
       dense_blas::getrs_or_portable(trans, n, nrhs, lu, n, piv, rhs, n);
@@ -255,6 +299,8 @@ inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
   }
   const double half_diff = 0.5 * (a - d);
   const double bc = b * c;
+  const double kMinNorm = std::numeric_limits<double>::min();
+  if (b != 0.0 && c != 0.0 && !(std::abs(bc) >= kMinNorm)) return false;
   const double z = half_diff * half_diff + bc;
   if (!std::isfinite(z) || !(z > 0.0)) return false;
   double r00, r10, r01, r11;
@@ -284,6 +330,9 @@ inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
       p1_00 = bc / (2.0 * delta * (delta - half_diff));
       p1_11 = 0.5 - half_diff * inv;
     }
+    if (b != 0.0 && c != 0.0 &&
+        !(std::abs(p1_00) >= kMinNorm && std::abs(p1_11) >= kMinNorm))
+      return false;
     r00 = e1 * p1_00 + e2 * p1_11;
     r11 = e1 * p1_11 + e2 * p1_00;
     r10 = c * dd;
@@ -368,6 +417,8 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
   // scaled by a power of 2 (1e308 I overflowed g00 + g11).
   const double half_diff = 0.5 * (a - d);
   const double bc = b * c;
+  const double kMinNorm = std::numeric_limits<double>::min();
+  if (b != 0.0 && c != 0.0 && !(std::abs(bc) >= kMinNorm)) return false;
   const double z = half_diff * half_diff + bc;
   if (!std::isfinite(z) || !(z > 0.0)) return false;
   Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
@@ -496,6 +547,23 @@ inline bool matrix_exp_2x2_complex_bwd(const double* m, const double* g_in,
   return true;
 }
 
+template <bool TransA, bool TransB>
+inline void dgemm_3x3(double* __restrict out, const double* __restrict a,
+                      const double* __restrict b, bool zero) noexcept {
+  constexpr int64_t sai = TransA ? 3 : 1, sak = TransA ? 1 : 3;
+  constexpr int64_t sbk = TransB ? 3 : 1, sbj = TransB ? 1 : 3;
+  for (int64_t j = 0; j < 3; ++j) {
+    const double b0 = b[0 * sbk + j * sbj];
+    const double b1 = b[1 * sbk + j * sbj];
+    const double b2 = b[2 * sbk + j * sbj];
+    for (int64_t i = 0; i < 3; ++i) {
+      const double s = a[i * sai + 0 * sak] * b0 + a[i * sai + 1 * sak] * b1 +
+                       a[i * sai + 2 * sak] * b2;
+      out[i + j * 3] = zero ? s : (out[i + j * 3] + s);
+    }
+  }
+}
+
 inline void dgemm_sq(double* __restrict out, int64_t n,
                      const double* __restrict a, bool trans_a,
                      const double* __restrict b, bool trans_b,
@@ -504,19 +572,12 @@ inline void dgemm_sq(double* __restrict out, int64_t n,
       !(trans_a && trans_b)) {
     const bool zero = beta == 0.0;
     if (n == 3) {
-      const int64_t sai = trans_a ? 3 : 1, sak = trans_a ? 1 : 3;
-      const int64_t sbk = trans_b ? 3 : 1, sbj = trans_b ? 1 : 3;
-      for (int64_t j = 0; j < 3; ++j) {
-        const double b0 = b[0 * sbk + j * sbj];
-        const double b1 = b[1 * sbk + j * sbj];
-        const double b2 = b[2 * sbk + j * sbj];
-        for (int64_t i = 0; i < 3; ++i) {
-          const double s = a[i * sai + 0 * sak] * b0 +
-                           a[i * sai + 1 * sak] * b1 +
-                           a[i * sai + 2 * sak] * b2;
-          out[i + j * 3] = zero ? s : (out[i + j * 3] + s);
-        }
-      }
+      if (!trans_a && !trans_b)
+        dgemm_3x3<false, false>(out, a, b, zero);
+      else if (!trans_a)
+        dgemm_3x3<false, true>(out, a, b, zero);
+      else
+        dgemm_3x3<true, false>(out, a, b, zero);
       return;
     }
     if (!trans_a) {
@@ -791,6 +852,79 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
   for (size_t i = 0; i < nn; ++i) adj.data()[i] += std::ldexp(a_b[i], shift);
 }
 
+// Closed-form exp(A) for lower block-triangular 3x3 A = [[a, 0], [u, B]]
+// (m[3] == 0 && m[6] == 0): E = exp(B), w = (E - e^a I) (B - a I)^-1 u.
+// Falls back to Pade on near-singular (B - a I), cancellation, or extreme a.
+inline bool matrix_exp_3x3_block_fwd(const double* m, double* out) {
+  const double a = m[0], u0 = m[1], u1 = m[2];
+  const double b[4] = {m[4], m[5], m[7], m[8]};
+  if (!std::isfinite(a) || !std::isfinite(u0) || !std::isfinite(u1) ||
+      std::abs(a) >= 700.0)
+    return false;
+  const double ea = std::exp(a);
+  if (!std::isfinite(ea) || !(ea > 0.0)) return false;
+  double e[4];
+  const double disc = (b[0] - b[3]) * (b[0] - b[3]) + 4.0 * b[2] * b[1];
+  const bool ok2 =
+      disc > 0 ? matrix_exp_2x2_fwd(b, e) : matrix_exp_2x2_complex_fwd(b, e);
+  if (!ok2 || !std::isfinite(e[0]) || !std::isfinite(e[1]) ||
+      !std::isfinite(e[2]) || !std::isfinite(e[3]))
+    return false;
+  double w0 = 0.0, w1 = 0.0;
+  if (u0 != 0.0 || u1 != 0.0) {
+    const double m00 = b[0] - a, m10 = b[1], m01 = b[2], m11 = b[3] - a;
+    const double p = m01 * m10;
+    const double det = std::fma(m00, m11, -p) + std::fma(-m01, m10, p);
+    const double nm = std::max(std::max(std::abs(m00), std::abs(m10)),
+                               std::max(std::abs(m01), std::abs(m11)));
+    if (!(nm >= 1e-140) || !inv_safe(det) || !(std::abs(det) > 1e-4 * nm * nm))
+      return false;
+    constexpr double kMinNorm = std::numeric_limits<double>::min();
+    const double idet = 1.0 / det;
+    const double s00 = m11 * idet, s01 = -m01 * idet;
+    const double s10 = -m10 * idet, s11 = m00 * idet;
+    if ((m11 != 0.0 && !(std::abs(s00) >= kMinNorm)) ||
+        (m01 != 0.0 && !(std::abs(s01) >= kMinNorm)) ||
+        (m10 != 0.0 && !(std::abs(s10) >= kMinNorm)) ||
+        (m00 != 0.0 && !(std::abs(s11) >= kMinNorm)))
+      return false;
+    const double x0 = s00 * u0 + s01 * u1;
+    const double x1 = s10 * u0 + s11 * u1;
+    w0 = (e[0] - ea) * x0 + e[2] * x1;
+    w1 = e[1] * x0 + (e[3] - ea) * x1;
+    const double b0 =
+        (std::abs(e[0]) + ea) * std::abs(x0) + std::abs(e[2]) * std::abs(x1);
+    const double b1 =
+        std::abs(e[1]) * std::abs(x0) + (std::abs(e[3]) + ea) * std::abs(x1);
+    const bool ok0 =
+        b0 >= kMinNorm
+            ? (std::abs(w0) >= 1e-3 * b0 && std::abs(w0) >= kMinNorm)
+            : (b0 == 0.0 && (u0 == 0.0 || m11 == 0.0) &&
+               (u1 == 0.0 || m01 == 0.0) && (e[2] == 0.0 || x1 == 0.0));
+    const bool ok1 =
+        b1 >= kMinNorm
+            ? (std::abs(w1) >= 1e-3 * b1 && std::abs(w1) >= kMinNorm)
+            : (b1 == 0.0 && (u0 == 0.0 || m10 == 0.0) &&
+               (u1 == 0.0 || m00 == 0.0) && (e[1] == 0.0 || x0 == 0.0));
+    if (!std::isfinite(s00) || !std::isfinite(s01) || !std::isfinite(s10) ||
+        !std::isfinite(s11) || !std::isfinite(x0) || !std::isfinite(x1) ||
+        !std::isfinite(w0) || !std::isfinite(w1) ||
+        (x0 != 0.0 && std::abs(x0) < kMinNorm) ||
+        (x1 != 0.0 && std::abs(x1) < kMinNorm) || !ok0 || !ok1)
+      return false;
+  }
+  out[0] = ea;
+  out[1] = w0;
+  out[2] = w1;
+  out[3] = 0.0;
+  out[4] = e[0];
+  out[5] = e[1];
+  out[6] = 0.0;
+  out[7] = e[2];
+  out[8] = e[3];
+  return true;
+}
+
 }  // namespace matrix_exp_detail
 
 // Evaluates out = exp(a) for any square matrix dimension n backed by `arena`.
@@ -813,6 +947,9 @@ inline void matrix_exp_eval(ScratchArena* arena,
         matrix_exp_detail::matrix_exp_2x2_complex_fwd(m, out.data()))
       return;
   }
+  if (n == 3 && m[3] == 0.0 && m[6] == 0.0 &&
+      matrix_exp_detail::matrix_exp_3x3_block_fwd(m, out.data()))
+    return;
   matrix_exp_detail::matrix_exp_pade_fwd(arena, a, out);
 }
 
