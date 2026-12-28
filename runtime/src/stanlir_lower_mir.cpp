@@ -2925,17 +2925,50 @@ class Lowerer {
   static vector<int64_t> dims_of_val(const Val& v) {
     return dims_of_val_free(v);
   }
+  Val fill_bounded_mat_2d(int64_t max_r, int64_t max_c, ValueId rt_r,
+                          ValueId rt_c, bool is_int,
+                          FunctionRef<ValueId(ValueId, ValueId)> val_at) {
+    Val out =
+        bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, max_r, max_c,
+                               max_r * max_c, {}, is_int, rt_r, rt_c);
+    if (max_r * max_c == 0) return out;
+    const ValueId ld = i32_k(b_, max_r);
+    out.v = bounded_mat_2d_loop(
+        b_, out.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
+          return b_.insert(inner_c, {mat_offset_2d(b_, i, j, ld)},
+                           val_at(i, j));
+        });
+    return out;
+  }
+  void reject_bounded_shape_mismatch(const Val& a, const Val& b, bool is_mat,
+                                     string msg) {
+    const ValueId ar = active_rows(a), br = active_rows(b);
+    const ValueId mismatch =
+        is_mat ? b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, ar, br),
+                           b_.cmp(CmpOp::Ne, active_cols(a), active_cols(b)))
+               : b_.cmp(CmpOp::Ne, ar, br);
+    reject_if_args(b_, mismatch, MessageError::InvalidArgument,
+                   {std::move(msg)});
+  }
+  uint8_t var_operand_pair_mask(const Expr& e) const {
+    return (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
+                     (var_operand(e.args[1]) ? 2 : 0));
+  }
+  template <typename Fn>
+  auto try_map_fn(const string& name, bool wrap, Fn&& fn) -> decltype(fn()) {
+    try {
+      return fn();
+    } catch (const std::invalid_argument& error) {
+      if (wrap) refuse(builtin_error_message(name, error));
+      refuse_fn(name, error.what());
+    }
+  }
   Val assign_bounded_whole(const Val& base, const Val& rhs,
                            const string& label) {
     const bool is_mat = base.kind == ViewKind::Matrix;
-    const ValueId dr = active_rows(base), sr = active_rows(rhs);
-    const ValueId dc = active_cols(base), sc = active_cols(rhs);
-    const ValueId mismatch =
-        is_mat ? b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, dr, sr),
-                           b_.cmp(CmpOp::Ne, dc, sc))
-               : b_.cmp(CmpOp::Ne, dr, sr);
-    reject_if_args(b_, mismatch, MessageError::InvalidArgument,
-                   {"assign: " + label + " size mismatch"});
+    reject_bounded_shape_mismatch(base, rhs, is_mat,
+                                  "assign: " + label + " size mismatch");
+    const ValueId dr = active_rows(base), dc = active_cols(base);
     return is_mat ? make_bounded_matrix(rhs, c0(), c0(), dr, dc, base.rows,
                                         base.cols)
                   : make_bounded_1d(rhs, c0(), dr, base.len, base.kind,
@@ -4581,6 +4614,13 @@ void Lowerer::stmt(const Stmt& s) {
     case Stmt::Return: {
       if (frames_.size() == 1 || !find_local(kReturn))
         refuse("return outside a function");
+      const auto store_return = [&](const string& key, const Binding* prior,
+                                    const Val& v, bool check_type) {
+        if (check_type && prior &&
+            (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
+          refuse("function returns values of different types");
+        scopes_[frame().scope_base][key] = Binding{v, false};
+      };
       if (!s.fn_args.empty()) {
         // A tuple's leaves, each to its own result.
         if (s.fn_args.size() != frame().result_views.size())
@@ -4624,10 +4664,7 @@ void Lowerer::stmt(const Stmt& s) {
             }
             if (after_matching_zero) v = prior->val;
           }
-          if (prior &&
-              (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
-            refuse("function returns values of different types");
-          scopes_[frame().scope_base][key] = Binding{v, false};
+          store_return(key, prior, v, true);
         }
         set_flag(kReturn, 1);
         return;
@@ -4640,11 +4677,8 @@ void Lowerer::stmt(const Stmt& s) {
           v = to_real(v);
         if (!prior && frame().probing_results)
           throw SeedResult{frame().scope_base, {{0, v}}};
-        const bool replaces_seed = frame().seeded_region == b_.current_region();
-        if (prior && !replaces_seed &&
-            (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
-          refuse("function returns values of different types");
-        scopes_[frame().scope_base][kResult] = Binding{v, false};
+        store_return(kResult, prior, v,
+                     frame().seeded_region != b_.current_region());
       }
       frame().seeded_region = RegionId{};
       set_flag(kReturn, 1);
@@ -8089,18 +8123,18 @@ Val Lowerer::rng(const Expr& e) {
       }
       if (!matches) refuse_cat(e.name, ": unsupported argument types");
       const bool matrix = spec->args[k] == RngArgumentKind::Matrix;
-      if (matrix && args[k].kind == ViewKind::RowVector) {
-        idata.push_back(1);
-        idata.push_back((int32_t)args[k].len);
-        continue;
-      }
-      if (location_array) {
-        idata.push_back((int32_t)args[k].dims[0]);
-        idata.push_back((int32_t)(args[k].len / args[k].dims[0]));
-        continue;
-      }
-      idata.push_back(matrix ? (int32_t)args[k].rows : 0);
-      idata.push_back(matrix ? (int32_t)args[k].cols : 0);
+      const auto push_pair = [&](int32_t a, int32_t b) {
+        idata.push_back(a);
+        idata.push_back(b);
+      };
+      if (matrix && args[k].kind == ViewKind::RowVector)
+        push_pair(1, (int32_t)args[k].len);
+      else if (location_array)
+        push_pair((int32_t)args[k].dims[0],
+                  (int32_t)(args[k].len / args[k].dims[0]));
+      else
+        push_pair(matrix ? (int32_t)args[k].rows : 0,
+                  matrix ? (int32_t)args[k].cols : 0);
     }
     int64_t rows = 1, cols = 1;
     switch (spec->family) {
@@ -8662,12 +8696,8 @@ Val Lowerer::matrix_builtin(const Expr& e, const BuiltinSpec& spec,
     args.push_back(to_real(expr(a)));
     shapes.push_back(shape_of(args.back(), false));
   }
-  BuiltinMatrixMap map;
-  try {
-    map = builtin_matrix_map(spec, shapes);
-  } catch (const std::invalid_argument& error) {
-    refuse_fn(e.name, error.what());
-  }
+  const BuiltinMatrixMap map = try_map_fn(
+      e.name, false, [&] { return builtin_matrix_map(spec, shapes); });
   const bool returns_tuple = !map.parts.empty() && map.select_part < 0;
   if (returns_tuple != (parts != nullptr))
     refuse(returns_tuple ? e.name + " returns a tuple"
@@ -9163,6 +9193,12 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
   auto join_pair = [&](ValueId to, ValueId from, bool& changed) {
     join_val(to, dep_of(from), nf_of(from), changed);
   };
+  auto join_args = [&](const Region& reg, size_t dst_off, const Op& src,
+                       int src_off, bool& changed) {
+    for (size_t k = dst_off;
+         k < reg.args.size() && (int)(k - dst_off) + src_off < src.n_in; ++k)
+      join_pair(reg.args[k], m.in(src, (int)(k - dst_off) + src_off), changed);
+  };
   auto acc_dn = [&](uint32_t& d, bool& nf, ValueId v) {
     d |= dep_of(v);
     nf = nf || nf_of(v);
@@ -9238,11 +9274,8 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
             self(self, op.region_id(0), 0, loop_changed);
             if (!body.ops.empty()) {
               const Op y = m.op(body.ops.back());
-              if (y.kind == OpKind::Yield) {
-                for (size_t k = 1;
-                     k < body.args.size() && (int)(k - 1) < y.n_in; ++k)
-                  join_pair(body.args[k], m.in(y, (int)(k - 1)), loop_changed);
-              }
+              if (y.kind == OpKind::Yield)
+                join_args(body, 1, y, 0, loop_changed);
             }
             if (!loop_changed) break;
             changed = true;
@@ -9258,19 +9291,13 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
         case OpKind::While: {
           const Region& r0 = m.region(op.region_id(0));
           const Region& r1 = m.region(op.region_id(1));
-          for (size_t k = 0; k < r0.args.size() && (int)k < op.n_in; ++k)
-            join_pair(r0.args[k], m.in(op, (int)k), changed);
+          join_args(r0, 0, op, 0, changed);
           for (;;) {
             bool loop_changed = false;
             self(self, op.region_id(0), 0, loop_changed);
             self(self, op.region_id(1), 0, loop_changed);
-            const Op yb = m.op(r0.ops.back());
-            const Op ya = m.op(r1.ops.back());
-            for (size_t k = 0; k < r1.args.size() && (int)(k + 1) < yb.n_in;
-                 ++k)
-              join_pair(r1.args[k], m.in(yb, (int)(k + 1)), loop_changed);
-            for (size_t k = 0; k < r0.args.size() && (int)k < ya.n_in; ++k)
-              join_pair(r0.args[k], m.in(ya, (int)k), loop_changed);
+            join_args(r1, 0, m.op(r0.ops.back()), 1, loop_changed);
+            join_args(r0, 0, m.op(r1.ops.back()), 0, loop_changed);
             if (!loop_changed) break;
             changed = true;
           }
@@ -10289,6 +10316,11 @@ Val Lowerer::free_bound(const Expr& e, const CallableTransformSpec& tr) {
     const ValueId zero_v = const_v(0.0);
     const ValueId neg_one_v = const_v(-1.0);
     const ValueId pos_one_v = const_v(1.0);
+    const auto log_diff = [&](ValueId y, ValueId fallback_b, bool upper) {
+      const Val d = upper ? sub(make_val(fallback_b), make_val(y))
+                          : sub(make_val(y), make_val(fallback_b));
+      return elementwise_unary(UnaryOp::Log, 0, d, false);
+    };
     const auto single_bound = [&](bool upper) {
       const ValueId bv = materialize(a[1]);
       const ValueId is_inf =
@@ -10300,9 +10332,7 @@ Val Lowerer::free_bound(const Expr& e, const CallableTransformSpec& tr) {
                 make_val(safe_y), a[1]);
       const ValueId safe_b =
           b_.select(is_inf, upper ? pos_one_v : neg_one_v, bv);
-      const Val diff = upper ? sub(make_val(safe_b), make_val(safe_y))
-                             : sub(make_val(safe_y), make_val(safe_b));
-      const Val fin = elementwise_unary(UnaryOp::Log, 0, diff, false);
+      const Val fin = log_diff(safe_y, safe_b, upper);
       return make_val(b_.select(is_inf, yv, materialize(fin)));
     };
     if (opcode == OP_CONSTRAIN_LOWER || opcode == OP_CONSTRAIN_UPPER)
@@ -10314,11 +10344,6 @@ Val Lowerer::free_bound(const Expr& e, const CallableTransformSpec& tr) {
       const ValueId safe_y_chk = b_.select(li, b_.select(ui, zero_v, yv), yv);
       (void)kernel(OP_CHECK_LUB_FREE, {make_val(safe_y_chk), a[1], a[2]}, Val{},
                    0, 0, {}, e.name);
-      const auto log_diff = [&](ValueId y, ValueId fallback_b, bool upper) {
-        const Val d = upper ? sub(make_val(fallback_b), make_val(y))
-                            : sub(make_val(y), make_val(fallback_b));
-        return elementwise_unary(UnaryOp::Log, 0, d, false);
-      };
       const auto sel_pair = [&](ValueId c, ValueId a_v, ValueId b_v) {
         return b_.select(li, a_v, b_.select(ui, b_v, c));
       };
@@ -10735,24 +10760,17 @@ Val Lowerer::make_bounded_1d(const Val& base, ValueId lo0, ValueId len,
 Val Lowerer::make_bounded_matrix(const Val& base, ValueId r0, ValueId c0,
                                  ValueId rt_r, ValueId rt_c, int64_t max_r,
                                  int64_t max_c) {
-  const int64_t max_len = max_r * max_c;
-  Val out = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, max_r,
-                                   max_c, max_len, {}, false, rt_r, rt_c);
-  if (max_len == 0) return out;
-  const int64_t src_ld = base.rows;
+  if (max_r * max_c == 0)
+    return bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, max_r,
+                                  max_c, 0, {}, false, rt_r, rt_c);
   const ValueId bv = materialize(base);
-  const ValueId dst_ld = i32_k(b_, max_r);
-  const ValueId src_ld_v = i32_k(b_, src_ld);
-  out.v = bounded_mat_2d_loop(
-      b_, out.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
+  const ValueId src_ld = i32_k(b_, base.rows);
+  return fill_bounded_mat_2d(
+      max_r, max_c, rt_r, rt_c, false, [&](ValueId i, ValueId j) {
         const ValueId sidx =
-            i32_add(b_, b_.binary(BinaryOp::IMul, i32_add(b_, c0, j), src_ld_v),
-                    i32_add(b_, r0, i));
-        const ValueId didx =
-            i32_add(b_, b_.binary(BinaryOp::IMul, j, dst_ld), i);
-        return b_.insert(inner_c, {didx}, b_.extract(bv, {sidx}));
+            mat_offset_2d(b_, i32_add(b_, r0, i), i32_add(b_, c0, j), src_ld);
+        return b_.extract(bv, {sidx});
       });
-  return out;
 }
 
 Val Lowerer::bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
@@ -10760,27 +10778,23 @@ Val Lowerer::bounded_fill_scalar(ViewKind kind, int64_t max_r, int64_t max_c,
                                  const Val& fill_val) {
   const bool is_mat = kind == ViewKind::Matrix;
   const int64_t max_len = is_mat ? max_r * max_c : max_r;
+  const bool is_pos_zero =
+      fill_val.known && fill_val.kv[0] == 0.0 && !std::signbit(fill_val.kv[0]);
+  if (is_mat && max_len != 0 && !is_pos_zero) {
+    const ValueId fv = materialize(to_real(fill_val));
+    return fill_bounded_mat_2d(max_r, max_c, rt_r, rt_c, is_int,
+                               [&](ValueId, ValueId) { return fv; });
+  }
   vector<int64_t> dims;
   if (kind == ViewKind::Array) dims = {max_len};
   Val out = bounded_zero_container(kind, ViewKind::Flat, is_mat ? max_r : 0,
                                    is_mat ? max_c : 0, max_len, std::move(dims),
                                    is_int, rt_r, is_mat ? rt_c : ValueId{});
-  if (max_len == 0) return out;
-  if (fill_val.known && fill_val.kv[0] == 0.0 && !std::signbit(fill_val.kv[0]))
-    return out;
+  if (max_len == 0 || is_pos_zero) return out;
   const ValueId fv = materialize(to_real(fill_val));
-  if (!is_mat) {
-    out.v = bounded_1d_loop(b_, out.v, rt_r, [&](ValueId k, ValueId carried) {
-      return b_.insert(carried, {k}, fv);
-    });
-    return out;
-  }
-  const ValueId ld = i32_k(b_, max_r);
-  out.v = bounded_mat_2d_loop(
-      b_, out.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
-        const ValueId didx = i32_add(b_, b_.binary(BinaryOp::IMul, j, ld), i);
-        return b_.insert(inner_c, {didx}, fv);
-      });
+  out.v = bounded_1d_loop(b_, out.v, rt_r, [&](ValueId k, ValueId carried) {
+    return b_.insert(carried, {k}, fv);
+  });
   return out;
 }
 
@@ -11596,16 +11610,9 @@ optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
   const bool is_mat = shape.kind == ViewKind::Matrix;
   const ValueId rt_r = active_rows(shape);
   const ValueId rt_c = active_cols(shape);
-  if (args.size() == 2 && !args[0].scalar() && !args[1].scalar()) {
-    const ValueId ar = active_rows(args[0]), br = active_rows(args[1]);
-    const ValueId ac = active_cols(args[0]), bc = active_cols(args[1]);
-    const ValueId mismatch =
-        is_mat ? b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, ar, br),
-                           b_.cmp(CmpOp::Ne, ac, bc))
-               : b_.cmp(CmpOp::Ne, ar, br);
-    reject_if_args(b_, mismatch, MessageError::InvalidArgument,
-                   {e.name + ": bounded operands differ in size"});
-  }
+  if (args.size() == 2 && !args[0].scalar() && !args[1].scalar())
+    reject_bounded_shape_mismatch(args[0], args[1], is_mat,
+                                  e.name + ": bounded operands differ in size");
   Val out = bounded_zero_container(
       shape.kind, shape.leaf, shape.rows, shape.cols, shape.len, shape.dims,
       e.unsized.leaf == UnsizedLeaf::Int, rt_r, is_mat ? rt_c : ValueId{});
@@ -12535,24 +12542,23 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
 Val Lowerer::call(const Expr& e) {
   if (mir::stateful_intrinsic_kind(e)) {
     if (!track_target_) refuse("target() in this context");
+    ValueId base_v;
     if (whole_model_) {
       // CmdStan's get_lp: lp__ (the Jacobians so far) plus the
       // accumulator's sum.
-      return with_value(
-          known_scalar(0.0, false),
-          b_.binary(BinaryOp::Add,
-                    jac_sum_ ? materialize(*jac_sum_) : b_.constant(0.0),
-                    materialize(scopes_.front()[kTargetDelta].val)));
+      base_v = jac_sum_ ? materialize(*jac_sum_) : b_.constant(0.0);
+    } else {
+      // The caller's target before the region, plus the region's own terms.
+      Binding* prefix = scopes_.front().count(kTargetPrefix)
+                            ? &scopes_.front()[kTargetPrefix]
+                            : extern_binding(kTargetPrefix, true);
+      if (!prefix || !prefix->val.scalar() || prefix->val.is_int)
+        refuse("target() is unavailable in this context");
+      base_v = materialize(prefix->val);
     }
-    // The caller's target before the region, plus the region's own terms.
-    Binding* prefix = scopes_.front().count(kTargetPrefix)
-                          ? &scopes_.front()[kTargetPrefix]
-                          : extern_binding(kTargetPrefix, true);
-    if (!prefix || !prefix->val.scalar() || prefix->val.is_int)
-      refuse("target() is unavailable in this context");
     return with_value(
         known_scalar(0.0, false),
-        b_.binary(BinaryOp::Add, materialize(prefix->val),
+        b_.binary(BinaryOp::Add, base_v,
                   materialize(scopes_.front()[kTargetDelta].val)));
   }
   if (const auto c = mir::nullary_constant(e)) return known_scalar(*c, false);
@@ -12617,13 +12623,10 @@ Val Lowerer::call(const Expr& e) {
   const auto eval_shape_query = [&](const BuiltinSpec& q, const Expr& arg) {
     const Val v = arg_shape(arg);
     if (optional<Val> bq = try_bounded_shape_query(e, q, v)) return *bq;
-    vector<int64_t> extents;
-    try {
-      extents = builtin_shape_query(
+    const vector<int64_t> extents = try_map_fn(e.name, false, [&] {
+      return builtin_shape_query(
           q, shape_of(v, arg.unsized.leaf == UnsizedLeaf::Int));
-    } catch (const std::invalid_argument& error) {
-      refuse_fn(e.name, error.what());
-    }
+    });
     if (q.shape_query != BuiltinShapeQueryKind::Dims)
       return known_scalar((double)extents.front(), true);
     return known_int_array(vector<long>(extents.begin(), extents.end()), {});
@@ -12683,13 +12686,10 @@ Val Lowerer::call(const Expr& e) {
     check_unbounded(e.name, a);
     check_unbounded(e.name, b);
     if (is_paired) return paired_reduction(e, *spec, a, b);
-    BuiltinGroupedDotMap map;
-    try {
-      map = builtin_grouped_dot_map(*spec, shape_of(a, false),
-                                    shape_of(b, false));
-    } catch (const std::invalid_argument& error) {
-      refuse_fn(e.name, error.what());
-    }
+    const BuiltinGroupedDotMap map = try_map_fn(e.name, false, [&] {
+      return builtin_grouped_dot_map(*spec, shape_of(a, false),
+                                     shape_of(b, false));
+    });
     Val out;
     out.kind = function_view_kind(map.result.container);
     out.len = map.groups;
@@ -12711,12 +12711,10 @@ Val Lowerer::call(const Expr& e) {
         reduction->opcode != OP_LOG_SUM_EXP) {
       const Val a = to_real(expr(e.args[0]));
       check_unbounded(e.name, a);
-      try {
+      try_map_fn(e.name, true, [&] {
         (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
                              any_autodiff(e));
-      } catch (const std::invalid_argument& error) {
-        refuse(builtin_error_message(e.name, error));
-      }
+      });
       const bool var_array = reduction->opcode == OP_VARIANCE &&
                              e.args[0].unsized.depth == 1 &&
                              autodiff(e.args[0]);
@@ -13217,19 +13215,11 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
             check_mat_cap(max_r, max_c);
             const ValueId rt_r = by_rows ? cnt_c : active_len(a);
             const ValueId rt_c = by_rows ? active_len(a) : cnt_c;
-            Val out = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
-                                             max_r, max_c, max_r * max_c, {},
-                                             false, rt_r, rt_c);
-            if (max_r * max_c == 0) return out;
             const ValueId av = materialize(to_real(a));
-            const ValueId ld = i32_k(b_, max_r);
-            out.v = bounded_mat_2d_loop(
-                b_, out.v, rt_r, rt_c,
-                [&](ValueId i, ValueId j, ValueId inner_c) {
-                  return b_.insert(inner_c, {mat_offset_2d(b_, i, j, ld)},
-                                   b_.extract(av, {by_rows ? j : i}));
+            return fill_bounded_mat_2d(
+                max_r, max_c, rt_r, rt_c, false, [&](ValueId i, ValueId j) {
+                  return b_.extract(av, {by_rows ? j : i});
                 });
-            return out;
           }
           refuse_unknown_ext(e);
         }
@@ -13293,22 +13283,12 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
     if (map.kind == BuiltinSliceMap::Kind::Transpose) {
       if (is_vec_or_row(a.kind)) return alias_val(out, a, true);
       if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
-        const ValueId rt_r = active_rows(a);
-        const ValueId rt_c = active_cols(a);
-        Val t = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, a.cols,
-                                       a.rows, a.cols * a.rows, {}, a.is_int,
-                                       rt_c, rt_r);
-        if (a.len == 0) return t;
-        const ValueId av = materialize(a);
-        const ValueId src_ld = i32_k(b_, a.rows);
-        const ValueId dst_ld = i32_k(b_, a.cols);
-        t.v = bounded_mat_2d_loop(
-            b_, t.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
-              return b_.insert(
-                  inner_c, {mat_offset_2d(b_, j, i, dst_ld)},
-                  b_.extract(av, {mat_offset_2d(b_, i, j, src_ld)}));
+        const ValueId rt_r = active_rows(a), rt_c = active_cols(a);
+        const ValueId av = materialize(a), src_ld = i32_k(b_, a.rows);
+        return fill_bounded_mat_2d(
+            a.cols, a.rows, rt_c, rt_r, a.is_int, [&](ValueId i, ValueId j) {
+              return b_.extract(av, {mat_offset_2d(b_, j, i, src_ld)});
             });
-        return t;
       }
     }
     if (builtin_slice_is_reshape(slice.slice) &&
@@ -13461,46 +13441,36 @@ Val Lowerer::call_builtin(const Expr& e, const BuiltinSpec& builtin) {
     lowered = {a, b};
     optional<BinaryOp> bop;
     uint8_t law = 0;
-    static constexpr pair<uint16_t, BinaryOp> kBinMap[] = {
-        {OP_LSE2, BinaryOp::LogSumExp},
-        {OP_LOG_DIFF_EXP, BinaryOp::LogDiffExp},
-        {OP_LMULTIPLY, BinaryOp::MultiplyLog},
-        {OP_ATAN2, BinaryOp::Atan2},
-        {OP_HYPOT, BinaryOp::Hypot},
+    static constexpr struct {
+      uint16_t op;
+      BinaryOp real_op;
+      BinaryOp int_op;
+    } kBinMap[] = {
+        {OP_ADD, BinaryOp::Add, BinaryOp::IAdd},
+        {OP_SUB, BinaryOp::Sub, BinaryOp::ISub},
+        {OP_MUL, BinaryOp::Mul, BinaryOp::IMul},
+        {OP_DIV, BinaryOp::Div, BinaryOp::IDiv},
+        {OP_LSE2, BinaryOp::LogSumExp, BinaryOp::LogSumExp},
+        {OP_LOG_DIFF_EXP, BinaryOp::LogDiffExp, BinaryOp::LogDiffExp},
+        {OP_LMULTIPLY, BinaryOp::MultiplyLog, BinaryOp::MultiplyLog},
+        {OP_ATAN2, BinaryOp::Atan2, BinaryOp::Atan2},
+        {OP_HYPOT, BinaryOp::Hypot, BinaryOp::Hypot},
     };
-    switch (op) {
-      case OP_ADD:
-        bop = integer ? BinaryOp::IAdd : BinaryOp::Add;
-        break;
-      case OP_SUB:
-        bop = integer ? BinaryOp::ISub : BinaryOp::Sub;
-        break;
-      case OP_MUL:
-        bop = integer ? BinaryOp::IMul : BinaryOp::Mul;
-        break;
-      case OP_DIV:
-        bop = integer ? BinaryOp::IDiv : BinaryOp::Div;
-        break;
-      case OP_POW:
-        if (autodiff(e.args[0]) && !autodiff(e.args[1]))
-          if (optional<Val> r = var_pow(a, b)) return *r;
-        bop = BinaryOp::Pow;
-        law = mir::pow_zero_base_law(e.args[0], e.args[1],
-                                     var_operand(e.args[1]));
-        break;
-      case OP_FMAX:
-      case OP_FMIN:
-        bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
-        law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
-                        (var_operand(e.args[1]) ? 2 : 0));
-        break;
-      default:
-        for (const auto& entry : kBinMap)
-          if (op == entry.first) {
-            bop = entry.second;
-            break;
-          }
-        break;
+    if (op == OP_POW) {
+      if (autodiff(e.args[0]) && !autodiff(e.args[1]))
+        if (optional<Val> r = var_pow(a, b)) return *r;
+      bop = BinaryOp::Pow;
+      law =
+          mir::pow_zero_base_law(e.args[0], e.args[1], var_operand(e.args[1]));
+    } else if (op == OP_FMAX || op == OP_FMIN) {
+      bop = op == OP_FMAX ? BinaryOp::Fmax : BinaryOp::Fmin;
+      law = var_operand_pair_mask(e);
+    } else {
+      for (const auto& entry : kBinMap)
+        if (op == entry.op) {
+          bop = integer ? entry.int_op : entry.real_op;
+          break;
+        }
     }
     // Scalar lbeta is one op. Stan Math's lbeta checks that both
     // arguments are nonnegative, so it may throw until prove_no_throw
@@ -13712,8 +13682,7 @@ Val Lowerer::call_binary_op(const Expr& e) {
     law = mir::pow_zero_base_law(e.args[0], e.args[1], var_operand(e.args[1]));
   } else if (e.name == "fmax" || e.name == "fmin") {
     op = e.name == "fmax" ? BinaryOp::Fmax : BinaryOp::Fmin;
-    law = (uint8_t)((var_operand(e.args[0]) ? 1 : 0) |
-                    (var_operand(e.args[1]) ? 2 : 0));
+    law = var_operand_pair_mask(e);
   } else {
     for (const auto& entry : kBinOps)
       if (e.name == entry.name) {
@@ -13988,6 +13957,36 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
 
 enum class CallbackFamily { Ode, Dae, Algebra, Quadrature };
 
+Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
+                            bool use_reals) {
+  const size_t n_vals = use_reals ? a.reals.size() : a.ints.size();
+  if (view.depth) {
+    if (use_reals) {
+      if ((int64_t)n_vals != a.len)
+        refuse("integer array values do not match its length");
+      Val v;
+      v.kind = ViewKind::Array;
+      v.dims = callback_array_dimensions(a, view);
+      v.len = a.len;
+      v.is_int = true;
+      v.known = true;
+      v.kv = a.reals;
+      return v;
+    }
+    return known_int_array(vector<long>(a.ints.begin(), a.ints.end()),
+                           callback_array_dimensions(a, view));
+  }
+  if (n_vals != 1) refuse("an integer formal with several values");
+  return known_scalar(use_reals ? a.reals[0] : a.ints[0], true);
+}
+
+void append_live_out(Lowerer& L, const Val& v, const string& name,
+                     vector<ValueId>* results, vector<LiveOut>* outs) {
+  if (!v.scalar() && v.len == 0) return;
+  results->push_back(L.as_real(v));
+  outs->push_back(LiveOut{name, v.scalar() ? 1 : v.len, v.is_int});
+}
+
 // `values_only`: no derivative of the solve leaves it (write_array, data,
 // no active input, or inside a @vjp primal), so a user @vjp callback, or a
 // user @vjp function that it calls, runs its primal alone, and the solver
@@ -14037,55 +14036,43 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         }
         Builder& b = L.builder();
         vector<LiveIn> ins;
-        // t: the solvers never need its derivative.
-        const ValueId t = b.param(Type::scalar(), false, false);
-        ins.push_back(LiveIn{"t", 1, false, false});
-        const auto state = [&](const char* name) {
-          const bool scalar = quadrature;
+        const auto add_in = [&](const char* name, int64_t len, bool active) {
           const ValueId v =
-              b.param(scalar ? Type::scalar() : Type::vec(n_y), true, true);
-          ins.push_back(LiveIn{name, scalar ? 1 : n_y, true, true});
+              b.param(len == 1 ? Type::scalar() : Type::vec((int32_t)len),
+                      active, active);
+          ins.push_back(LiveIn{name, len, active, active});
           return v;
         };
-        const ValueId y = state("y");
-        const ValueId yp = dae ? state("yp") : ValueId{};
-        const ValueId th =
-            n_th ? b.param(Type::vec((int32_t)n_th), true, true) : ValueId{};
-        if (n_th) ins.push_back(LiveIn{"theta", n_th, true, true});
-        const ValueId xr =
-            n_xr ? b.param(Type::vec((int32_t)n_xr), false, false) : ValueId{};
-        if (n_xr) ins.push_back(LiveIn{"x_r", n_xr, false, false});
+        // t: the solvers never need its derivative.
+        const ValueId t = add_in("t", 1, false);
+        const int64_t y_len = quadrature ? 1 : n_y;
+        const ValueId y = add_in("y", y_len, true);
+        const ValueId yp = dae ? add_in("yp", y_len, true) : ValueId{};
+        const ValueId th = n_th ? add_in("theta", n_th, true) : ValueId{};
+        const ValueId xr = n_xr ? add_in("x_r", n_xr, false) : ValueId{};
 
         vector<Val> vals;
         vector<bool> vars;
-        vals.push_back(make_val(t));
-        vars.push_back(false);
+        const auto push_arg = [&](Val v, bool is_var) {
+          vals.push_back(std::move(v));
+          vars.push_back(is_var);
+        };
+        push_arg(make_val(t), false);
         Val yv =
             quadrature ? Val{} : callback_view(f.arg_views[1], n_y, nullptr);
         yv.v = y;
-        vals.push_back(yv);
-        vars.push_back(true);
+        push_arg(yv, true);
         if (dae) {
           Val ypv = callback_view(f.arg_views[2], n_y, nullptr);
           ypv.v = yp;
-          vals.push_back(ypv);
-          vars.push_back(true);
+          push_arg(ypv, true);
         }
         int64_t th_at = 0, xr_at = 0;
         for (size_t k = 0; k < args.size(); ++k) {
           const CallbackArg& a = args[k];
           const mir::UnsizedView& view = f.arg_views[k + lead];
           if (a.is_int && !a.is_param) {
-            if (view.depth) {
-              const vector<int64_t> dims = callback_array_dimensions(a, view);
-              vector<long> values(a.ints.begin(), a.ints.end());
-              vals.push_back(known_int_array(values, dims));
-            } else {
-              if (a.ints.size() != 1)
-                refuse("an integer formal with several values");
-              vals.push_back(known_scalar(a.ints[0], true));
-            }
-            vars.push_back(false);
+            push_arg(make_known_callback_int(a, view, false), false);
             continue;
           }
           if (binds_as_constant(a)) {
@@ -14093,8 +14080,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
             if (v.scalar()) v = known_scalar(a.reals[0], false);
             v.known = true;
             v.kv = a.reals;
-            vals.push_back(v);
-            vars.push_back(false);
+            push_arg(std::move(v), false);
             continue;
           }
           const ValueId src = a.is_param ? th : xr;
@@ -14113,8 +14099,7 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
           }
           if (x.valid()) v.v = a.is_int ? b.cast(CastOp::ToI32, x) : x;
           at += a.len;
-          vals.push_back(v);
-          vars.push_back(a.is_param && !a.is_int);
+          push_arg(std::move(v), a.is_param && !a.is_int);
         }
         if (quadrature) vals[1].v = y;
         // f returns n_y values, as its state does: a vector, or an array of
@@ -14315,11 +14300,8 @@ LowerResult lower_model_once(const vector<Stmt>& body,
   vector<OuterValue> views;
   const vector<Val>& values = wa ? L.columns_ : L.param_vals_;
   for (size_t k = 0; k < values.size(); ++k) {
-    const Val& v = values[k];
-    views.push_back(outer_of(v));
-    if (!v.scalar() && v.len == 0) continue;
-    results.push_back(L.as_real(v));
-    outs.push_back(LiveOut{result_key(k), v.scalar() ? 1 : v.len, v.is_int});
+    views.push_back(outer_of(values[k]));
+    append_live_out(L, values[k], result_key(k), &results, &outs);
   }
   b.set_results(results);
   if (options.max_plain_ops != 0 && m->num_ops() > options.max_plain_ops)
@@ -14441,30 +14423,8 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
           const mir::UnsizedView& view = f.arg_views[k];
           vars.push_back(false);
           if (a.is_int) {
-            const bool use_reals = fold_reals && !a.reals.empty();
-            const size_t n_vals = use_reals ? a.reals.size() : a.ints.size();
-            if (view.depth) {
-              if (use_reals && (int64_t)n_vals != a.len)
-                refuse("integer array values do not match its length");
-              Val v = use_reals
-                          ? Val{}
-                          : known_int_array(
-                                std::vector<long>(a.ints.begin(), a.ints.end()),
-                                callback_array_dimensions(a, view));
-              if (use_reals) {
-                v.kind = ViewKind::Array;
-                v.dims = callback_array_dimensions(a, view);
-                v.len = a.len;
-                v.is_int = true;
-                v.known = true;
-                v.kv = a.reals;
-              }
-              vals.push_back(std::move(v));
-            } else {
-              if (n_vals != 1) refuse("an integer formal with several values");
-              vals.push_back(
-                  known_scalar(use_reals ? a.reals[0] : a.ints[0], true));
-            }
+            vals.push_back(make_known_callback_int(
+                a, view, fold_reals && !a.reals.empty()));
             continue;
           }
           Val v = callback_view(view, a.len, &a);
@@ -14507,14 +14467,10 @@ LowerResult compile_standalone_function(const mir::FunDef& f,
         std::vector<OuterValue> views;
         views.reserve(leaves.size());
         for (size_t k = 0; k < leaves.size(); ++k) {
-          const Val& v = leaves[k];
-          const int64_t n_out = v.scalar() ? 1 : v.len;
-          views.push_back(non_active_outer(v));
-          if (!v.scalar() && v.len == 0) continue;
-          results.push_back(L.as_real(v));
+          views.push_back(non_active_outer(leaves[k]));
           const std::string out_name =
               leaves.size() == 1 ? "result" : "result." + std::to_string(k + 1);
-          outs.push_back(LiveOut{out_name, n_out, v.is_int});
+          append_live_out(L, leaves[k], out_name, &results, &outs);
         }
         b.set_results(results);
         LowerResult r = make_lower_ok(
@@ -14870,10 +14826,7 @@ EvalExprResult eval_mir_expr(const mir::Expr& e,
         const int64_t len = v.scalar() ? 1 : v.len;
         std::vector<ValueId> results;
         std::vector<LiveOut> outs;
-        if (v.scalar() || len > 0) {
-          results.push_back(L.as_real(v));
-          outs.push_back(LiveOut{"result", len, v.is_int});
-        }
+        append_live_out(L, v, "result", &results, &outs);
         b.set_results(results);
         auto p = make_fn_program(m, L.fn_, {}, std::move(outs));
         std::vector<double> out(static_cast<size_t>(len));
