@@ -271,5 +271,77 @@ int main() {
   for (int invalid = 0; invalid < 5; ++invalid)
     for (bool propto : {false, true})
       check(5, 3, 31, 6, false, propto, 1.0, invalid);
+  // Exercise the fused BLAS scalar-sigma path (rows >= 4096, cols >= 16) for
+  // scalar and vector intercepts, active/inactive alpha/sigma, and domain
+  // errors.
+  auto check_blas = [](int n, int cols, unsigned mask, unsigned scalar,
+                       bool propto, int invalid = -1) {
+    const int lens[] = {n, n * cols, (scalar & 2u) ? 1 : n, cols, 1};
+    std::array<std::vector<double>, 5> inputs, adjoints;
+    int total = 0;
+    for (int k = 0; k < 5; ++k) {
+      total += lens[k];
+      inputs[k].resize(lens[k]);
+      adjoints[k].resize(lens[k], -0.25);
+      for (int i = 0; i < lens[k]; ++i)
+        inputs[k][i] = k == 4 ? 1.3 : std::sin(0.17 * i + 0.31 * k);
+    }
+    if (invalid >= 0)
+      inputs[invalid][invalid == 4 ? 0 : (n / 2)] =
+          invalid == 4 ? -1.0 : std::numeric_limits<double>::infinity();
+    std::vector<double> scratch(total, 123.0), expected(total, 456.0);
+    int idata[] = {n, cols, 0};
+    double value = 0.0;
+    KernelCtx ctx;
+    ctx.n_in = 5;
+    ctx.idata = idata;
+    ctx.n_idata = 3;
+    ctx.variant = mask | (propto ? 0x80u : 0u);
+    ctx.out = {&value, 1};
+    ctx.out_adj = -0.73;
+    ctx.scratch = scratch.data();
+    for (int k = 0; k < 5; ++k) {
+      ctx.in[k] = {inputs[k].data(), lens[k]};
+      ctx.in_adj[k] = {(mask & (1u << k)) ? adjoints[k].data() : nullptr,
+                       lens[k]};
+    }
+    const auto* kernel = find_kernel(OP_NORMAL_ID_GLM_LPDF);
+    std::string err, ref_err;
+    try {
+      kernel->forward(ctx);
+    } catch (const std::exception& e) {
+      err = e.what();
+    }
+    KernelCtx ref = ctx;
+    ref.scratch = expected.data();
+    double want = 0.0;
+    try {
+      want = reference_normal_glm(ref);
+    } catch (const std::exception& e) {
+      ref_err = e.what();
+    }
+    if (err != ref_err) {
+      ++failures;
+      std::printf("FAIL blas rejection mismatch: %s / %s\n", err.c_str(),
+                  ref_err.c_str());
+    }
+    if (!err.empty() || !ref_err.empty()) return;
+    const std::string tag = "normal glm blas n=" + std::to_string(n) +
+                            " mask=" + std::to_string(mask) +
+                            " scalar=" + std::to_string(scalar);
+    expect_ulp(tag + " value", value, want, 64);
+    for (int k = 2, at = 0; k < 5; at += lens[k++]) {
+      if (!(mask & (1u << k))) continue;
+      for (int i = 0; i < lens[k]; ++i)
+        expect_ulp(tag + " p" + std::to_string(k), scratch[at + i],
+                   expected[at + i], 128);
+    }
+  };
+  for (unsigned mask : {8u, 12u, 24u, 28u})
+    for (unsigned scalar : {4u, 6u})
+      for (bool propto : {false, true})
+        check_blas(4097, 16, mask, scalar, propto);
+  for (int invalid : {0, 2, 3, 4})
+    check_blas(4097, 16, 28u, 6u, false, invalid);
   return finish("test_normal_glm");
 }

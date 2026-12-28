@@ -671,6 +671,42 @@ bool nid_glm_use_blas(const KernelCtx& ctx, const DensityMode& mode,
          dense_blas::use_glm_gemv(rows, cols);
 }
 
+template <bool AVec, bool WriteDa>
+std::pair<double, double> fuse_scalar_sigma_pass(int64_t N,
+                                                 const double* __restrict yp,
+                                                 const double* __restrict ap,
+                                                 double a0, double inv_s0,
+                                                 double* __restrict ys,
+                                                 double* __restrict d_alpha) {
+  using A4 = Eigen::Array4d;
+  block_math::CompensatedSum sq_total, sm_total;
+  const A4 a_const = A4::Constant(a0);
+  for (int64_t off = 0; off < N; off += 256) {
+    const int64_t end = std::min(off + 256, N);
+    A4 sq = A4::Zero(), sm = A4::Zero();
+    int64_t i = off;
+    for (; i + 4 <= end; i += 4) {
+      A4 a = a_const;
+      if constexpr (AVec) a = Eigen::Map<const A4>(ap + i);
+      const A4 r =
+          (Eigen::Map<const A4>(yp + i) - Eigen::Map<const A4>(ys + i) - a) *
+          inv_s0;
+      Eigen::Map<A4>(ys + i) = r;
+      if constexpr (WriteDa) Eigen::Map<A4>(d_alpha + i) = r * inv_s0;
+      sq += r * r, sm += r;
+    }
+    double sq_s = sq.sum(), sm_s = sm.sum();
+    for (; i < end; ++i) {
+      const double r = (yp[i] - ys[i] - (AVec ? ap[i] : a0)) * inv_s0;
+      ys[i] = r;
+      if constexpr (WriteDa) d_alpha[i] = r * inv_s0;
+      sq_s += r * r, sm_s += r;
+    }
+    sq_total.add(sq_s), sm_total.add(sm_s);
+  }
+  return {sq_total.value(), sm_total.value()};
+}
+
 }  // namespace
 
 namespace dens {
@@ -732,18 +768,41 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
   ScratchMark scratch(ctx_scratch(ctx));
   Eigen::Map<GlmArr> y_scaled(scratch.alloc<double>(static_cast<size_t>(N)), N);
   const GlmCVec beta_v(beta.data, cols);
+  double y_scaled_sq_sum = 0.0;
   const bool blas_path = nid_glm_use_blas(ctx, mode, layout.rows, cols, row_x);
   const bool sigma_vec = sigma.len != 1;
   const double inv_s0 = sigma_vec ? 0.0 : 1.0 / sigma.data[0];
+  const bool fused_blas = blas_path && !sigma_vec && record && y.len == N &&
+                          (alpha.len == 1 || alpha.len == N) &&
+                          inv_s0 >= 1e-100 && inv_s0 <= 1e100;
+  if (fused_blas) {
+    dense_blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
+                     y_scaled.data());
+    const auto run = alpha.len == 1      ? &fuse_scalar_sigma_pass<false, false>
+                     : mode.is_active(2) ? &fuse_scalar_sigma_pass<true, true>
+                                         : &fuse_scalar_sigma_pass<true, false>;
+    const auto [y_sq, y_sum] =
+        run(N, y.data, alpha.data, alpha.len == 1 ? alpha.data[0] : 0.0, inv_s0,
+            y_scaled.data(), d_alpha);
+    y_scaled_sq_sum = y_sq;
+    dense_blas::gemv(true, N, cols, inv_s0, x.data, N, y_scaled.data(), 0.0,
+                     d_beta);
+    if (mode.is_active(2) && alpha.len == 1) {
+      double a_sum = y_sum * inv_s0;
+      if (!std::isfinite(a_sum))
+        for (int64_t i = a_sum = 0; i < N; ++i) a_sum += y_scaled[i] * inv_s0;
+      d_alpha[0] = a_sum;
+    }
+    if (mode.is_active(4))
+      d_sigma[0] = (y_sq - static_cast<double>(N)) * inv_s0;
+  }
   double* inv_sigma_buf =
       sigma_vec ? scratch.alloc<double>(static_cast<size_t>(N)) : nullptr;
   if (sigma_vec)
     Eigen::Map<GlmArr>(inv_sigma_buf, N) = 1.0 / GlmCArr(sigma.data, N);
 
-  // y_scaled = (y - X * beta - alpha) / sigma, computed once without
-  // instantiating 8 scalar/array template combinations, keeping the common
-  // vectorized scalar-sigma paths SIMD-friendly.
-  if (row_x) {
+  if (fused_blas) {
+  } else if (row_x) {
     const double xb =
         (Eigen::Map<const Eigen::RowVectorXd>(x.data, cols) * beta_v)
             .coeff(0, 0);
@@ -780,8 +839,8 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
     }
   }
 
-  double y_scaled_sq_sum = 0.0;
-  if (!record) {
+  if (fused_blas) {
+  } else if (!record) {
     y_scaled_sq_sum = (y_scaled * y_scaled).sum();
   } else {
     Eigen::Map<GlmVec> mu_derivative(
