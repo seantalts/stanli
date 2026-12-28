@@ -895,5 +895,81 @@ int main() {
           "mn n=96 asymmetric error matches Stan Math");
   }
 
+  // Direct tail_density_bwd<3> edge parity across overwrite/unit flags,
+  // signed zero, 0*Inf->NaN, skipped slots, aliasing, and lengths 0..65.
+  {
+    using namespace stanli;
+    const Kernel* kernel = find_kernel(OP_MULTI_NORMAL_CHOL_LPDF);
+    const double inf = std::numeric_limits<double>::infinity();
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    auto bits = [](double v) {
+      uint64_t u = 0;
+      std::memcpy(&u, &v, sizeof(u));
+      return u;
+    };
+    auto same_bits = [&](double a, double b) {
+      return (std::isnan(a) && std::isnan(b)) || bits(a) == bits(b);
+    };
+    for (int n : {0, 1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 65}) {
+      const int64_t len[3] = {n, n, (n + 1) / 2};
+      const int64_t total = len[0] + len[1] + len[2];
+      std::vector<double> scratch((size_t)std::max<int64_t>(1, total));
+      for (int64_t i = 0; i < total; ++i) {
+        const int r = (int)(i % 7);
+        scratch[(size_t)i] = r == 0   ? -0.0
+                             : r == 1 ? 0.0
+                             : r == 2 ? inf
+                             : r == 3 ? -inf
+                             : r == 4 ? qnan
+                                      : 0.25 * (double)(i - 3);
+      }
+      for (double w : {1.0, -1.0, 0.0, -0.0, 2.5}) {
+        for (int ow = 0; ow < 2; ++ow) {
+          for (int alias = 0; alias < 2; ++alias) {
+            std::vector<double> a0((size_t)n, -0.0), a1((size_t)n, 1.5),
+                a2((size_t)len[2], -2.25);
+            for (int i = 0; i < n; ++i) a0[(size_t)i] = (i & 1) ? -0.0 : 0.75;
+            auto r0 = a0, r1 = a1, r2 = a2;
+            KernelCtx ctx;
+            ctx.n_in = 3;
+            ctx.scratch = scratch.data();
+            ctx.out_adj = w;
+            ctx.unit_seed = ow ? kCtxAdjOverwrite : 0;
+            for (int k = 0; k < 3; ++k) ctx.in[k] = Desc{nullptr, len[k]};
+            ctx.in_adj[0] = Desc{n ? a0.data() : nullptr, len[0]};
+            ctx.in_adj[1] =
+                Desc{n ? (alias ? a0.data() : a1.data()) : nullptr, len[1]};
+            ctx.in_adj[2] =
+                Desc{(len[2] && !alias) ? a2.data() : nullptr, len[2]};
+            kernel->backward(ctx);
+
+            const double* s = scratch.data();
+            auto ref_slot = [&](std::vector<double>& d, int64_t m) {
+              for (int64_t i = 0; i < m; ++i) {
+                const double t = w * s[i];
+                d[(size_t)i] = ow ? t : (d[(size_t)i] + t);
+              }
+            };
+            ref_slot(r0, len[0]);
+            s += len[0];
+            ref_slot(alias ? r0 : r1, len[1]);
+            s += len[1];
+            if (!alias) ref_slot(r2, len[2]);
+            for (int i = 0; i < n; ++i) {
+              check(same_bits(a0[(size_t)i], r0[(size_t)i]),
+                    "tail_density_bwd slot0");
+              if (!alias)
+                check(same_bits(a1[(size_t)i], r1[(size_t)i]),
+                      "tail_density_bwd slot1");
+            }
+            for (int64_t i = 0; i < len[2]; ++i)
+              check(same_bits(a2[(size_t)i], r2[(size_t)i]),
+                    "tail_density_bwd slot2");
+          }
+        }
+      }
+    }
+  }
+
   return finish("test_mnc");
 }

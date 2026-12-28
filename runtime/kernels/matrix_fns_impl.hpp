@@ -53,6 +53,26 @@ using MapM = Eigen::Map<MatD>;
 using CMapM = Eigen::Map<const MatD>;
 using CMapV = Eigen::Map<const VecD>;
 
+template <bool Overwrite, bool Unit>
+inline void tail_density_apply(double* __restrict d, const double* __restrict s,
+                               int64_t n, double w) noexcept {
+  auto step = [&](int64_t i) {
+    const double t = Unit ? s[i] : w * s[i];
+    if constexpr (Overwrite)
+      d[i] = t;
+    else
+      d[i] += t;
+  };
+  int64_t i = 0;
+  for (; i + 4 <= n; i += 4) {
+    step(i);
+    step(i + 1);
+    step(i + 2);
+    step(i + 3);
+  }
+  for (; i < n; ++i) step(i);
+}
+
 // Mirror of tail_sink's layout: one partial per element of the first
 // NArgs inputs, in slot order.
 template <int NArgs>
@@ -60,16 +80,25 @@ void tail_density_bwd(KernelCtx& ctx) {
   const double* s = ctx.scratch;
   const double w = ctx.out_adj;
   const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
-  for (int k = 0; k < NArgs; ++k) {
-    if (ctx.in_adj[k].data) {
-      if (ow)
-        Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) =
-            w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
-      else
-        Eigen::Map<Eigen::ArrayXd>(ctx.in_adj[k].data, ctx.in[k].len) +=
-            w * Eigen::Map<const Eigen::ArrayXd>(s, ctx.in[k].len);
+  const bool unit = (w == 1.0);
+  auto run = [&](auto ow_c, auto unit_c) {
+    for (int k = 0; k < NArgs; ++k) {
+      const int64_t n = ctx.in[k].len;
+      if (double* d = ctx.in_adj[k].data)
+        tail_density_apply<ow_c.value, unit_c.value>(d, s, n, w);
+      s += n;
     }
-    s += ctx.in[k].len;
+  };
+  if (ow) {
+    if (unit)
+      run(std::true_type{}, std::true_type{});
+    else
+      run(std::true_type{}, std::false_type{});
+  } else {
+    if (unit)
+      run(std::false_type{}, std::true_type{});
+    else
+      run(std::false_type{}, std::false_type{});
   }
 }
 
