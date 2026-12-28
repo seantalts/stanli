@@ -284,12 +284,14 @@ bool own_formula(const std::string& name) {
 Observation graph(uint16_t opcode, double x, std::optional<double> seed);
 
 // StanLIR evaluates these scalar unary ops via block_math::*_scalar (OP_PHI
-// lowers through erfc_scalar), which agrees with libm/Stan Math to within
-// 1 ULP — except erfc against Windows ARM64 UCRT std::erfc(0.37), which is
-// itself 1.5 ULP from the true IEEE-754 value while erfc_scalar is <= 0.5 ULP.
+// lowers through erfc_scalar, OP_INV_PHI through Estrin Wichura AS241), which
+// agrees with libm/Stan Math to within 1 ULP — except erfc against Windows
+// ARM64 UCRT std::erfc(0.37), which is itself 1.5 ULP from the true IEEE-754
+// value while erfc_scalar is <= 0.5 ULP.
 bool is_block_math_unary(const std::string& name) {
   return name == "exp" || name == "log" || name == "log1p" || name == "expm1" ||
-         name == "lgamma" || name == "erfc" || name == "Phi";
+         name == "lgamma" || name == "erfc" || name == "Phi" ||
+         name == "inv_Phi" || name == "std_normal_qf";
 }
 
 void expect_stanlir_double(const std::string& label, const std::string& name,
