@@ -446,13 +446,13 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 0) return false;
         break;
       case OpKind::Unary:
-        if (!scalar_io(x, 1) || (x.flags & kMayThrow) ||
+        if ((x.flags & kMayThrow) || !scalar_io(x, 1) ||
             !unary_block_fwd_ok((UnaryOp)x.sub, x.aux))
           return false;
         emit_val(m.out(x, 0));
         break;
       case OpKind::Binary: {
-        if (!scalar_io(x, 2) || (x.flags & kMayThrow) ||
+        if ((x.flags & kMayThrow) || !scalar_io(x, 2) ||
             !binary_block_fwd_ok((BinaryOp)x.sub))
           return false;
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
@@ -489,7 +489,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       }
       case OpKind::Cmp:
-        if (!scalar_io(x, 2) || x.sub > (uint16_t)CmpOp::Ne) return false;
+        if (x.sub > (uint16_t)CmpOp::Ne || !scalar_io(x, 2)) return false;
         emit_val(m.out(x, 0));
         break;
       case OpKind::Select:
