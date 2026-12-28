@@ -532,8 +532,14 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
           for (int s = m - 1; s >= 0; --s) {
             const int64_t row = k_hi - 1 - s;
             const double ca = Wc[m][row];
+#if defined(__aarch64__) || defined(_M_ARM64) || \
+    (defined(__AVX2__) && defined(__FMA__))
+            Wt[row] = std::fma(-ca, r[m][t], Wt[row]);
+            a[m][t] = std::fma(ca, Lt[row], a[m][t]);
+#else
             Wt[row] -= ca * r[m][t];
             a[m][t] += ca * Lt[row];
+#endif
           }
           const int64_t pk = k_hi - 1 - m;
           double col_am = a[m][t];
