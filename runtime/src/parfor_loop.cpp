@@ -3610,7 +3610,6 @@ std::shared_ptr<ParForFallback> build_parfor_fallback(
         plan.slot_class[sk] == SlotClass::ScatterSum
             ? emit_zero_const(*fbm, m.type(m.out(orig_for, k)), &fb_pre_ops)
             : add_fb_cap(prol_vals[sk], prol_active[sk]);
-    fb_outs[sk] = fbc.add_val(m.type(m.out(orig_for, k)));
   }
   const ValueId fb_lo = fbb.constant_i32((int32_t)(plan.info.prologue_end + 1));
   const ValueId fb_hi = fbb.constant_i32((int32_t)plan.info.hi);
@@ -3618,6 +3617,8 @@ std::shared_ptr<ParForFallback> build_parfor_fallback(
   const RegionId fb_body = new_region(*fbm);
   fbc.clone_region_args(orig_body, fb_body);
   fbc.clone_region(orig_body, fb_body, nullptr);
+  for (int k = 0; k < K; ++k)
+    fb_outs[(size_t)k] = fbc.add_val(m.type(m.out(orig_for, k)));
   const RegionId fb_root = fbm->functions[fb_fn].body;
   emit_for_op(*fbm, orig_for.flags, fb_lo, fb_hi, fb_init_vals, fb_outs,
               fb_body, nullptr, &fb_root);
@@ -3770,13 +3771,13 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
         sc == SlotClass::Dead)
       drop_top_yield[sk] = 1;
     if (sc == SlotClass::ScatterSum) continue;
-    if (slot_needs_prologue(plan, k) || sc == SlotClass::Dead ||
-        sc == SlotClass::Private) {
+    if (slot_needs_prologue(plan, k)) {
+      slot_child_prol[sk] = ctx.add_capture(m, prol_vals[sk], prol_active[sk]);
+      if (sc == SlotClass::ReadOnly) continue;
+    } else if (sc == SlotClass::Dead || sc == SlotClass::Private) {
       slot_child_prol[sk] =
-          (sc == SlotClass::Dead || sc == SlotClass::Private)
-              ? emit_zero_const(*cm, m.type(m.out(orig_for, k)), &child_pre_ops)
-              : ctx.add_capture(m, prol_vals[sk], prol_active[sk]);
-      if (sc == SlotClass::ReadOnly || sc == SlotClass::Dead) continue;
+          emit_zero_const(*cm, m.type(m.out(orig_for, k)), &child_pre_ops);
+      if (sc == SlotClass::Dead) continue;
     } else if (sc == SlotClass::DataCarried) {
       const Type st = m.type(m.out(orig_for, k));
       if (plan.data_all_const[sk]) {
@@ -4447,8 +4448,11 @@ struct ParForState : KernelState {
     self.set_chunk_input(w, (int64_t)c_idx);
     self.copy_rows((int64_t)c_idx, w.input.data());
     try {
-      self.chunk_values[c_idx] = self.eval_runner(
-          *w.runner, w.input.data(), self.chunk_grads[c_idx].data());
+      double* grad = (self.values_only || !self.has_active)
+                         ? nullptr
+                         : self.chunk_grads[c_idx].data();
+      self.chunk_values[c_idx] =
+          self.eval_runner(*w.runner, w.input.data(), grad);
     } catch (const ParForSpecFallback&) {
       if (!self.spec.fallback) throw;
       self.spec_fallback_hit.store(true, std::memory_order_release);
