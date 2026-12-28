@@ -632,15 +632,17 @@ void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
 
 void X64Emitter::emit_select(uint32_t id, const Inst& in, Type t) {
   const bool fused = fused_cmp(in.a);
+  int cnd = -1;
   if (fused)
     cmp_flags(I(in.a));
   else
-    as_.test_rr(false, G(in.a, 0), G(in.a, 0));
+    cnd = G(in.a, 0);
   if (is_int_scalar(t)) {
     const CC cc = !fused                           ? CC_NE
                   : I(I(in.a).a).type == Type::F64 ? f64_cc((Cond)I(in.a).aux)
                                                    : int_cc((Cond)I(in.a).aux);
     const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
+    if (!fused) as_.test_rr(false, cnd, cnd);
     if (d == a) {
       as_.cmov((CC)(cc ^ 1u), true, d, b);
     } else {
@@ -651,6 +653,7 @@ void X64Emitter::emit_select(uint32_t id, const Inst& in, Type t) {
   }
   const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
   const int skip = as_.label();
+  if (!fused) as_.test_rr(false, cnd, cnd);
   const auto j = [&](bool tv) {
     fused ? cmp_jump(I(in.a), tv, skip) : as_.jcc(tv ? CC_NE : CC_E, skip);
   };
