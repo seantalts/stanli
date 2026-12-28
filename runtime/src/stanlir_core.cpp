@@ -119,6 +119,25 @@ void lower_to_core(Module& m) {
   std::vector<FwdKey> fwd_sites;
   std::vector<BwdKey> bwd_sites;
 
+  const auto add_site = [&](int n_in, KernelFn fwd, KernelFn bwd,
+                            uint8_t adj_mask, uint8_t primal_mask,
+                            std::vector<int32_t> idata) -> uint32_t {
+    const uint32_t id = static_cast<uint32_t>(m.sites.size());
+    KernelSite site;
+    site.noexcept_call = true;
+    site.n_in = n_in;
+    site.forward = fwd;
+    site.backward = bwd;
+    site.may_throw = false;
+    site.stateful = false;
+    site.adjoint_mask = adj_mask;
+    site.primal_read_mask = primal_mask;
+    site.scratch_len = 0;
+    site.idata = std::move(idata);
+    m.sites.push_back(std::move(site));
+    return id;
+  };
+
   const auto get_fwd_site = [&](uint16_t sub, uint8_t law, uint32_t aux,
                                 int64_t n) -> uint32_t {
     if (sub >= static_cast<uint16_t>(ReduceOp::Count_))
@@ -127,21 +146,11 @@ void lower_to_core(Module& m) {
         select_reduce_fwd_kernel(static_cast<ReduceOp>(sub), law, n);
     for (const FwdKey& entry : fwd_sites)
       if (entry.matches(fn, sub, law, aux)) return entry.id;
-    const uint32_t id = static_cast<uint32_t>(m.sites.size());
-    KernelSite site;
-    site.noexcept_call = true;
-    site.n_in = 1;
-    site.forward = fn;
-    site.backward = nullptr;
-    site.may_throw = false;
-    site.stateful = false;
-    site.adjoint_mask = 0;
-    site.scratch_len = 0;
-    if (fn == &reduce_generic_fwd_kernel) {
-      site.idata = {static_cast<int32_t>(sub), static_cast<int32_t>(law),
-                    static_cast<int32_t>(aux)};
-    }
-    m.sites.push_back(std::move(site));
+    std::vector<int32_t> idata;
+    if (fn == &reduce_generic_fwd_kernel)
+      idata = {static_cast<int32_t>(sub), static_cast<int32_t>(law),
+               static_cast<int32_t>(aux)};
+    const uint32_t id = add_site(1, fn, nullptr, 0, 0, std::move(idata));
     fwd_sites.push_back({fn, sub, law, aux, id});
     return id;
   };
@@ -153,26 +162,16 @@ void lower_to_core(Module& m) {
         select_reduce_bwd_kernel(static_cast<ReduceOp>(reduce_op), n);
     for (const BwdKey& entry : bwd_sites)
       if (entry.matches(fn, reduce_op)) return entry.id;
-    const uint32_t id = static_cast<uint32_t>(m.sites.size());
-    KernelSite site;
-    site.noexcept_call = true;
-    site.n_in = 2;
-    site.forward = nullptr;
-    site.backward = fn;
-    site.may_throw = false;
-    site.stateful = false;
-    site.adjoint_mask = 1u;
     // Sum's pullback reads only input 1 (seed); Max/Min/LogSumExp read
     // inputs 0 (val_x) and 1 (seed) plus output 0 (val_y).
-    site.primal_read_mask =
+    const uint8_t pmask =
         reduce_op == static_cast<uint32_t>(ReduceOp::Sum)
             ? static_cast<uint8_t>(1u << 1)
             : static_cast<uint8_t>((1u << 0) | (1u << 1) | (1u << 6));
-    site.scratch_len = 0;
-    if (fn == &reduce_generic_bwd_kernel) {
-      site.idata = {static_cast<int32_t>(reduce_op)};
-    }
-    m.sites.push_back(std::move(site));
+    std::vector<int32_t> idata;
+    if (fn == &reduce_generic_bwd_kernel)
+      idata = {static_cast<int32_t>(reduce_op)};
+    const uint32_t id = add_site(2, nullptr, fn, 1u, pmask, std::move(idata));
     bwd_sites.push_back({fn, reduce_op, id});
     return id;
   };
@@ -195,106 +194,50 @@ void lower_to_core(Module& m) {
       if (visited_op[oi.v]) continue;
       visited_op[oi.v] = 1;
       const Op op = m.op(oi);
-      switch (op.kind) {
-        case OpKind::Copy: {
-          Op repl = op;
-          repl.kind = OpKind::Reshape;
-          m.replace_op(oi, repl);
-          break;
+      if (op.kind == OpKind::Copy) {
+        Op repl = op;
+        repl.kind = OpKind::Reshape;
+        m.replace_op(oi, repl);
+      } else if (op.kind == OpKind::Reduce) {
+        if (op.n_in < 1 || op.n_out < 1)
+          throw std::logic_error("StanLIR: Reduce needs 1 input and 1 output");
+        const int64_t n = m.type(m.in(op, 0)).size();
+        const uint32_t site_id = get_fwd_site(op.sub, op.law, op.aux, n);
+        Op repl = op;
+        repl.kind = OpKind::CallKernel;
+        repl.sub = static_cast<uint16_t>(KernelCall::Forward);
+        repl.law = 0;
+        repl.aux = site_id;
+        m.replace_op(oi, repl);
+      } else if (op.kind == OpKind::AdjAccum &&
+                 static_cast<AdjMode>(op.sub) == AdjMode::ReduceRule) {
+        if (op.n_in < 4)
+          throw std::logic_error("StanLIR: ReduceRule needs 4 operands");
+        const ValueId dst = m.in(op, 0), val_x = m.in(op, 1),
+                      val_y = m.in(op, 2), seed = m.in(op, 3);
+        const uint32_t site_id = get_bwd_site(op.aux, m.type(dst).size());
+        const uint32_t first_in = static_cast<uint32_t>(m.operands.size());
+        // orig_in = [dst, seed], val_in = [val_x, seed],
+        // orig_out = [seed] (no adjoint cell), val_out = [val_y].
+        for (ValueId v : {dst, seed, val_x, seed, seed, val_y})
+          m.operands.push_back(v);
+        Op repl = op;
+        repl.kind = OpKind::CallKernel;
+        repl.sub = static_cast<uint16_t>(KernelCall::BackwardRead);
+        repl.law = 2;
+        repl.n_in = 6;
+        repl.n_out = 0;
+        repl.first_in = first_in;
+        repl.first_out = 0;
+        repl.aux = site_id;
+        m.replace_op(oi, repl);
+      } else if (op.kind == OpKind::For || op.kind == OpKind::While ||
+                 op.kind == OpKind::If) {
+        for (int k = 0; k < op.n_regions; ++k) {
+          const RegionId child = op.region_id(k);
+          if (child.valid() && child.v < m.regions.size())
+            stack.push_back(child);
         }
-        case OpKind::Reduce: {
-          if (op.n_in < 1 || op.n_out < 1)
-            throw std::logic_error(
-                "StanLIR: Reduce needs 1 input and 1 output");
-          const int64_t n = m.type(m.in(op, 0)).size();
-          const uint32_t site_id = get_fwd_site(op.sub, op.law, op.aux, n);
-          Op repl = op;
-          repl.kind = OpKind::CallKernel;
-          repl.sub = static_cast<uint16_t>(KernelCall::Forward);
-          repl.law = 0;
-          repl.aux = site_id;
-          m.replace_op(oi, repl);
-          break;
-        }
-        case OpKind::AdjAccum: {
-          if (static_cast<AdjMode>(op.sub) == AdjMode::ReduceRule) {
-            if (op.n_in < 4)
-              throw std::logic_error("StanLIR: ReduceRule needs 4 operands");
-            const ValueId dst = m.in(op, 0);
-            const ValueId val_x = m.in(op, 1);
-            const ValueId val_y = m.in(op, 2);
-            const ValueId seed = m.in(op, 3);
-            const int64_t n = m.type(dst).size();
-            const uint32_t site_id = get_bwd_site(op.aux, n);
-            const uint32_t first_in = static_cast<uint32_t>(m.operands.size());
-            // orig_in = [dst, seed], val_in = [val_x, seed],
-            // orig_out = [seed] (no adjoint cell), val_out = [val_y].
-            m.operands.push_back(dst);
-            m.operands.push_back(seed);
-            m.operands.push_back(val_x);
-            m.operands.push_back(seed);
-            m.operands.push_back(seed);
-            m.operands.push_back(val_y);
-            Op repl = op;
-            repl.kind = OpKind::CallKernel;
-            repl.sub = static_cast<uint16_t>(KernelCall::BackwardRead);
-            repl.law = 2;
-            repl.n_in = 6;
-            repl.n_out = 0;
-            repl.first_in = first_in;
-            repl.first_out = 0;
-            repl.aux = site_id;
-            m.replace_op(oi, repl);
-          }
-          break;
-        }
-        case OpKind::For:
-        case OpKind::While:
-        case OpKind::If:
-          for (int k = 0; k < op.n_regions; ++k) {
-            const RegionId child = op.region_id(k);
-            if (child.valid() && child.v < m.regions.size())
-              stack.push_back(child);
-          }
-          break;
-        case OpKind::Const:
-        case OpKind::Arg:
-        case OpKind::Unary:
-        case OpKind::Binary:
-        case OpKind::Ternary:
-        case OpKind::Cmp:
-        case OpKind::Select:
-        case OpKind::Cast:
-        case OpKind::Extract:
-        case OpKind::Insert:
-        case OpKind::Gather:
-        case OpKind::ScatterAdd:
-        case OpKind::Broadcast:
-        case OpKind::Reshape:
-        case OpKind::Concat:
-        case OpKind::CallKernel:
-        case OpKind::Yield:
-        case OpKind::TargetAdd:
-        case OpKind::Reject:
-        case OpKind::FatalError:
-        case OpKind::Print:
-        case OpKind::Rng:
-        case OpKind::TapePushF64:
-        case OpKind::TapePopF64:
-        case OpKind::TapePushBit:
-        case OpKind::TapePopBit:
-        case OpKind::TapePushTrip:
-        case OpKind::TapePopTrip:
-        case OpKind::TapeReadF64:
-        case OpKind::TapeReadBit:
-        case OpKind::TapeReadTrip:
-        case OpKind::AdjZero:
-        case OpKind::AdjRead:
-        case OpKind::CheckIndex:
-        case OpKind::DotRun:
-        case OpKind::CustomVjp:  // stripped above
-        case OpKind::Count_:
-          break;
       }
     }
   }
@@ -356,6 +299,13 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
     const uint32_t cc = f.comp_cell[c];
     if (cc != kNone && cc < f.n_adj_cells) eff.reads.push_back(cc);
   };
+  auto write_val = [&](ValueId dst, int64_t wlen) {
+    const uint32_t c = cell_of(dst);
+    if (c != kNone) {
+      eff.writes.push_back({c, wlen});
+      add_comp_read(c);
+    }
+  };
   auto distinct_full_writes = [&]() -> bool {
     if (eff.writes.empty()) return false;
     for (size_t i = 0; i < eff.writes.size(); ++i) {
@@ -409,143 +359,65 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
     }
 
     bool mode_ok = false;
+    auto rule_writes = [&](int arity) {
+      if (op.n_in < 2 * arity + 2) return false;
+      const int64_t n = val_len(m.in(op, 2 * arity + 1));
+      bool shape_ok = n > 0;
+      for (int k = 0; k < arity; ++k) {
+        if (((op.aux >> (16 + k)) & 1u) == 0) continue;
+        const ValueId dst = m.in(op, k);
+        const bool ok = val_len(dst) == n && val_len(m.in(op, arity + k)) == n;
+        shape_ok = shape_ok && ok;
+        write_val(dst, ok ? n : 0);
+      }
+      return adj_accum_supports_overwrite(op) && shape_ok;
+    };
     switch (mode) {
-      case AdjMode::Assign: {
+      case AdjMode::Assign:
         eff.unconditional_overwrite = true;
         if (op.n_in >= 2) {
-          const ValueId dst = m.in(op, 0);
-          const ValueId src = m.in(op, 1);
-          const uint32_t c = cell_of(dst);
-          const int64_t ld = val_len(dst);
-          const int64_t ls = val_len(src);
-          const bool shape_ok = ld > 0 && ld == ls;
-          if (c != kNone) {
-            eff.writes.push_back({c, shape_ok ? ld : 0});
-            add_comp_read(c);
-          }
-          mode_ok = shape_ok;
+          const int64_t ld = val_len(m.in(op, 0));
+          mode_ok = ld > 0 && ld == val_len(m.in(op, 1));
+          write_val(m.in(op, 0), mode_ok ? ld : 0);
         } else if (op.n_in >= 1) {
-          const uint32_t c = cell_of(m.in(op, 0));
-          if (c != kNone) {
-            eff.writes.push_back({c, 0});
-            add_comp_read(c);
-          }
+          write_val(m.in(op, 0), 0);
         }
         break;
-      }
-      case AdjMode::Whole: {
+      case AdjMode::Whole:
         if (op.n_in >= 2) {
-          const ValueId dst = m.in(op, 0);
-          const ValueId src = m.in(op, 1);
-          const uint32_t c = cell_of(dst);
-          const int64_t ld = val_len(dst);
-          const int64_t ls = val_len(src);
-          const bool shape_ok =
-              ld > 0 && ls > 0 && (ld == ls || ld == 1 || ls == 1);
-          if (c != kNone) {
-            eff.writes.push_back({c, shape_ok ? ld : 0});
-            add_comp_read(c);
-          }
-          mode_ok = shape_ok;
+          const int64_t ld = val_len(m.in(op, 0)), ls = val_len(m.in(op, 1));
+          mode_ok = ld > 0 && ls > 0 && (ld == ls || ld == 1 || ls == 1);
+          write_val(m.in(op, 0), mode_ok ? ld : 0);
         }
         break;
-      }
-      case AdjMode::Slice: {
+      case AdjMode::Slice:
         if (op.n_in >= 2) {
-          const ValueId dst = m.in(op, 0);
-          const ValueId src = m.in(op, 1);
-          const uint32_t c = cell_of(dst);
-          const int64_t ld = val_len(dst);
-          const int64_t ls = val_len(src);
-          const bool shape_ok =
-              ld > 0 && static_cast<int64_t>(op.aux) + ld <= ls;
-          if (c != kNone) {
-            eff.writes.push_back({c, shape_ok ? ld : 0});
-            add_comp_read(c);
-          }
-          mode_ok = shape_ok;
+          const int64_t ld = val_len(m.in(op, 0)), ls = val_len(m.in(op, 1));
+          mode_ok = ld > 0 && static_cast<int64_t>(op.aux) + ld <= ls;
+          write_val(m.in(op, 0), mode_ok ? ld : 0);
         }
         break;
-      }
-      case AdjMode::Lp: {
+      case AdjMode::Lp:
         if (op.n_in >= 1) {
-          const ValueId dst = m.in(op, 0);
-          const uint32_t c = cell_of(dst);
-          const int64_t ld = val_len(dst);
-          if (c != kNone) {
-            eff.writes.push_back({c, ld > 0 ? ld : 0});
-            add_comp_read(c);
-          }
+          const int64_t ld = val_len(m.in(op, 0));
+          write_val(m.in(op, 0), ld > 0 ? ld : 0);
           mode_ok = ld > 0;
         }
         break;
-      }
-      case AdjMode::UnaryRule: {
+      case AdjMode::UnaryRule:
         if (op.n_in >= 4) {
-          const ValueId dst = m.in(op, 0);
-          const ValueId seed = m.in(op, 3);
-          const uint32_t c = cell_of(dst);
-          const int64_t ld = val_len(dst);
-          const int64_t ls = val_len(seed);
+          const int64_t ld = val_len(m.in(op, 0)), ls = val_len(m.in(op, 3));
           // UnaryRule writes exactly L(seed) elements.
-          const bool shape_ok = ld > 0 && ls == ld;
-          if (c != kNone) {
-            eff.writes.push_back({c, ls > 0 ? ls : 0});
-            add_comp_read(c);
-          }
-          mode_ok = adj_accum_supports_overwrite(op) && shape_ok;
+          write_val(m.in(op, 0), ls > 0 ? ls : 0);
+          mode_ok = adj_accum_supports_overwrite(op) && ld > 0 && ls == ld;
         }
         break;
-      }
-      case AdjMode::BinaryRule: {
-        if (op.n_in >= 6) {
-          const int64_t n = val_len(m.in(op, 5));
-          const bool act_a = ((op.aux >> 16) & 1u) != 0;
-          const bool act_b = ((op.aux >> 17) & 1u) != 0;
-          bool shape_ok = n > 0;
-          if (act_a) {
-            const uint32_t c = cell_of(m.in(op, 0));
-            const bool a_ok =
-                val_len(m.in(op, 0)) == n && val_len(m.in(op, 2)) == n;
-            shape_ok = shape_ok && a_ok;
-            if (c != kNone) {
-              eff.writes.push_back({c, a_ok ? n : 0});
-              add_comp_read(c);
-            }
-          }
-          if (act_b) {
-            const uint32_t c = cell_of(m.in(op, 1));
-            const bool b_ok =
-                val_len(m.in(op, 1)) == n && val_len(m.in(op, 3)) == n;
-            shape_ok = shape_ok && b_ok;
-            if (c != kNone) {
-              eff.writes.push_back({c, b_ok ? n : 0});
-              add_comp_read(c);
-            }
-          }
-          mode_ok = adj_accum_supports_overwrite(op) && shape_ok;
-        }
+      case AdjMode::BinaryRule:
+        mode_ok = rule_writes(2);
         break;
-      }
-      case AdjMode::TernaryRule: {
-        if (op.n_in >= 8) {
-          const int64_t n = val_len(m.in(op, 7));
-          bool shape_ok = n > 0;
-          for (int k = 0; k < 3; ++k) {
-            if (((op.aux >> (16 + k)) & 1u) == 0) continue;
-            const uint32_t c = cell_of(m.in(op, k));
-            const bool k_ok =
-                val_len(m.in(op, k)) == n && val_len(m.in(op, 3 + k)) == n;
-            shape_ok = shape_ok && k_ok;
-            if (c != kNone) {
-              eff.writes.push_back({c, k_ok ? n : 0});
-              add_comp_read(c);
-            }
-          }
-          mode_ok = adj_accum_supports_overwrite(op) && shape_ok;
-        }
+      case AdjMode::TernaryRule:
+        mode_ok = rule_writes(3);
         break;
-      }
       case AdjMode::Index:
       case AdjMode::Scatter:
       case AdjMode::GatherFrom:
@@ -553,18 +425,11 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
       case AdjMode::SelectRoute:
       case AdjMode::ReduceRule:
       case AdjMode::DotRule:
-      case AdjMode::Count_: {
-        for (int k = 0; k < op.n_in; ++k) {
-          if (!adj_writes(op, k)) continue;
-          const uint32_t c = cell_of(m.in(op, k));
-          if (c != kNone) {
-            eff.writes.push_back({c, val_len(m.in(op, k))});
-            add_comp_read(c);
-          }
-        }
+      case AdjMode::Count_:
+        for (int k = 0; k < op.n_in; ++k)
+          if (adj_writes(op, k)) write_val(m.in(op, k), val_len(m.in(op, k)));
         mode_ok = false;
         break;
-      }
     }
     eff.can_overwrite =
         mode_ok && (op.flags & kCompensated) == 0 && distinct_full_writes();

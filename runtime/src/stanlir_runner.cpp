@@ -35,17 +35,14 @@
 namespace stanli {
 namespace ir {
 
-int64_t StanLirProgram::n_inputs() const {
+template <typename Range>
+static int64_t sum_lens(const Range& r) {
   int64_t n = 0;
-  for (const LiveIn& in : ins) n += in.len;
+  for (const auto& item : r) n += item.len;
   return n;
 }
-
-int64_t StanLirProgram::n_outputs() const {
-  int64_t n = 0;
-  for (const LiveOut& out : outs) n += out.len;
-  return n;
-}
+int64_t StanLirProgram::n_inputs() const { return sum_lens(ins); }
+int64_t StanLirProgram::n_outputs() const { return sum_lens(outs); }
 
 namespace {
 
@@ -223,13 +220,13 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
     slot->policy.compile = jit_compile_default();
     slot->policy.apply_env();
     slot->module = program.module;
+    const std::string label = std::string("stanlir ") + kind_name(program.kind);
     if (slot->policy.mode == JitMode::Off || !jit_compiled_in()) {
       // Remember the decision: an empty slot that never compiles.
       for (JitGroup g : {kMainGroup, kValuesGroup}) slot->publish(g, nullptr);
       if (slot->policy.mode == JitMode::Off && slot->policy.stats)
-        (void)JitRunner::compile(
-            *program.module, JitEntries{}, slot->policy,
-            std::string("stanlir ") + kind_name(program.kind));
+        (void)JitRunner::compile(*program.module, JitEntries{}, slot->policy,
+                                 label);
     }
     // Every module compiles whatever its size: the run count decides.
     slot->policy.min_ops = 1;
@@ -245,7 +242,6 @@ std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
     slot->background = slot->policy.mode == JitMode::Auto &&
                        slot->policy.compile == JitCompile::Background &&
                        program.kind != ProgramKind::Callback;
-    const std::string label = std::string("stanlir ") + kind_name(program.kind);
     JitEntries& e = slot->entries[kMainGroup];
     if (program.ad.fwdbwd_fn != kNone) {
       e.fwd = program.ad.fwdbwd_fn;
@@ -515,14 +511,12 @@ int jit_cores_available() noexcept {
   cpu_set_t set;
   if (sched_getaffinity(0, sizeof set, &set) == 0) {
     cores = CPU_COUNT(&set);
-  } else {
+  } else
+#endif
+  {
     const unsigned n = std::thread::hardware_concurrency();
     cores = n > 0 ? (int)n : 1;
   }
-#else
-  const unsigned n = std::thread::hardware_concurrency();
-  cores = n > 0 ? (int)n : 1;
-#endif
   if (stanli::cran_limit_cores()) cores = std::min(cores, 2);
   return cores;
 }
