@@ -1478,7 +1478,8 @@ int hoist_simplex_log_extracts(Module& m, uint32_t fn_idx,
             return false;
         }
         const OpKind dk = dop.kind;
-        if (!elementwise_kind(dk) && dk != OpKind::Const && dk != OpKind::Cmp &&
+        if (dk != OpKind::Const && dk != OpKind::Binary &&
+            dk != OpKind::Unary && dk != OpKind::Cmp && dk != OpKind::Select &&
             dk != OpKind::Cast && dk != OpKind::Extract &&
             dk != OpKind::CheckIndex)
           return false;
