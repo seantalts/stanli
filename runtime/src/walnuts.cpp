@@ -224,7 +224,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
           .build();
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
-  auto run_steps = [&](int count, auto&& step) {
+  auto run_steps = [&](const int& count, auto&& step) {
     for (int i = 0; i < count; ++i) {
       if (stopped || (cfg.poll && throttle.stop_requested())) return false;
       step();
