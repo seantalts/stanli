@@ -413,30 +413,21 @@ struct CoreScalarOps {
   STANLI_BLOCK_ALWAYS_INLINE static uint32_t high_word(double x) noexcept {
     return static_cast<uint32_t>(double_bits(x) >> 32);
   }
-
-  STANLI_BLOCK_ALWAYS_INLINE static double f(double v) noexcept { return v; }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t i(int64_t v) noexcept {
-    return static_cast<uint64_t>(v);
+#define STANLI_BM_OP1(name, ret, arg, expr) \
+  STANLI_BLOCK_ALWAYS_INLINE static ret name(arg a) noexcept { return expr; }
+#define STANLI_BM_OP2(name, ret, t1, t2, expr)                      \
+  STANLI_BLOCK_ALWAYS_INLINE static ret name(t1 a, t2 b) noexcept { \
+    return expr;                                                    \
   }
-  STANLI_BLOCK_ALWAYS_INLINE static double add(double a, double b) noexcept {
-    return a + b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double sub(double a, double b) noexcept {
-    return a - b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double mul(double a, double b) noexcept {
-    return a * b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double div(double a, double b) noexcept {
-    return a / b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double neg(double a) noexcept { return -a; }
-  STANLI_BLOCK_ALWAYS_INLINE static double abs(double a) noexcept {
-    return std::fabs(a);
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double sqrt(double a) noexcept {
-    return std::sqrt(a);
-  }
+  STANLI_BM_OP1(f, double, double, a)
+  STANLI_BM_OP1(i, uint64_t, int64_t, static_cast<uint64_t>(a))
+  STANLI_BM_OP2(add, double, double, double, a + b)
+  STANLI_BM_OP2(sub, double, double, double, a - b)
+  STANLI_BM_OP2(mul, double, double, double, a* b)
+  STANLI_BM_OP2(div, double, double, double, a / b)
+  STANLI_BM_OP1(neg, double, double, -a)
+  STANLI_BM_OP1(abs, double, double, std::fabs(a))
+  STANLI_BM_OP1(sqrt, double, double, std::sqrt(a))
   STANLI_BLOCK_ALWAYS_INLINE static double madd(double a, double b,
                                                 double c) noexcept {
     return ::stanli::block_math::madd(a, b, c);
@@ -445,54 +436,21 @@ struct CoreScalarOps {
                                                         double c) noexcept {
     return a * b + c;
   }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t add_i(uint64_t a,
-                                                   uint64_t b) noexcept {
-    return a + b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t sub_i(uint64_t a,
-                                                   uint64_t b) noexcept {
-    return a - b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t band(uint64_t a,
-                                                  uint64_t b) noexcept {
-    return a & b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t bor(uint64_t a,
-                                                 uint64_t b) noexcept {
-    return a | b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t shl(uint64_t a, int s) noexcept {
-    return a << s;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t lshr(uint64_t a, int s) noexcept {
-    return a >> s;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool band_m(bool a, bool b) noexcept {
-    return a & b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool bor_m(bool a, bool b) noexcept {
-    return a | b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool lnot(bool m) noexcept { return !m; }
-  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_lt(double a, double b) noexcept {
-    return a < b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_le(double a, double b) noexcept {
-    return a <= b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_gt(double a, double b) noexcept {
-    return a > b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_ge(double a, double b) noexcept {
-    return a >= b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_eq(double a, double b) noexcept {
-    return a == b;
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static bool cmp_ne_i(uint64_t a,
-                                                  uint64_t b) noexcept {
-    return a != b;
-  }
+  STANLI_BM_OP2(add_i, uint64_t, uint64_t, uint64_t, a + b)
+  STANLI_BM_OP2(sub_i, uint64_t, uint64_t, uint64_t, a - b)
+  STANLI_BM_OP2(band, uint64_t, uint64_t, uint64_t, a& b)
+  STANLI_BM_OP2(bor, uint64_t, uint64_t, uint64_t, a | b)
+  STANLI_BM_OP2(shl, uint64_t, uint64_t, int, a << b)
+  STANLI_BM_OP2(lshr, uint64_t, uint64_t, int, a >> b)
+  STANLI_BM_OP2(band_m, bool, bool, bool, a& b)
+  STANLI_BM_OP2(bor_m, bool, bool, bool, a | b)
+  STANLI_BM_OP1(lnot, bool, bool, !a)
+  STANLI_BM_OP2(cmp_lt, bool, double, double, a < b)
+  STANLI_BM_OP2(cmp_le, bool, double, double, a <= b)
+  STANLI_BM_OP2(cmp_gt, bool, double, double, a > b)
+  STANLI_BM_OP2(cmp_ge, bool, double, double, a >= b)
+  STANLI_BM_OP2(cmp_eq, bool, double, double, a == b)
+  STANLI_BM_OP2(cmp_ne_i, bool, uint64_t, uint64_t, a != b)
   STANLI_BLOCK_ALWAYS_INLINE static double sel(bool m, double a,
                                                double b) noexcept {
     return m ? a : b;
@@ -501,19 +459,13 @@ struct CoreScalarOps {
                                                bool b) noexcept {
     return m ? a : b;
   }
-  STANLI_BLOCK_ALWAYS_INLINE static double copysign(double mag,
-                                                    double sgn) noexcept {
-    return std::copysign(mag, sgn);
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static uint64_t f_to_i(double x) noexcept {
-    return double_bits(x);
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double i_to_f(uint64_t x) noexcept {
-    return bits_double(x);
-  }
-  STANLI_BLOCK_ALWAYS_INLINE static double i64_to_f64(uint64_t x) noexcept {
-    return static_cast<double>(static_cast<int64_t>(x));
-  }
+  STANLI_BM_OP2(copysign, double, double, double, std::copysign(a, b))
+  STANLI_BM_OP1(f_to_i, uint64_t, double, double_bits(a))
+  STANLI_BM_OP1(i_to_f, double, uint64_t, bits_double(a))
+  STANLI_BM_OP1(i64_to_f64, double, uint64_t,
+                static_cast<double>(static_cast<int64_t>(a)))
+#undef STANLI_BM_OP2
+#undef STANLI_BM_OP1
   STANLI_BLOCK_ALWAYS_INLINE static void exp_tab_lookup(
       uint64_t idx, double& tail, uint64_t& sbits) noexcept {
     const ExpTabEntry& e = kExpTab[idx];
@@ -873,17 +825,15 @@ using veclift::math_tables::kExpm1E9;
 using veclift::math_tables::kExpm1TinyMax;
 using veclift::math_tables::kExpm1ZeroMax;
 
+#define STANLI_BM_FWD1(name, fn)                              \
+  STANLI_BLOCK_ALWAYS_INLINE double name(double x) noexcept { \
+    formulas::ScalarOpsBase ops;                              \
+    return formulas::fn(ops, x);                              \
+  }
 // expm1(x) for |x| < kExpm1TinyMax (1/16): delegates to shared formula.
-STANLI_BLOCK_ALWAYS_INLINE double expm1_tiny_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::expm1_tiny(ops, x);
-}
-
+STANLI_BM_FWD1(expm1_tiny_lane, expm1_tiny)
 // expm1(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 1 ULP).
-STANLI_BLOCK_ALWAYS_INLINE double expm1_tab_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::expm1_tab(ops, x);
-}
+STANLI_BM_FWD1(expm1_tab_lane, expm1_tab)
 
 // expm1(x) for |x| <= kExpTabMaxAbs (<= 1 ULP):
 //   |x| < 2^-54: returns x (preserves +-0.0 and subnormals).
@@ -898,41 +848,13 @@ STANLI_BLOCK_ALWAYS_INLINE double expm1_scalar(double x) noexcept {
   return expm1_tab_lane(x);
 }
 
-// sinh(x) for |x| < kExpm1TinyMax (1/16).
-STANLI_BLOCK_ALWAYS_INLINE double sinh_tiny_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::sinh_tiny(ops, x);
-}
-
-// sinh(x) for kExpm1TinyMax <= |x| <= kExpTabMaxAbs (<= 2 ULP).
-STANLI_BLOCK_ALWAYS_INLINE double sinh_tab_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::sinh_tab(ops, x);
-}
-
-// cosh(x) for |x| <= kExpTabMaxAbs (<= 1 ULP).
-STANLI_BLOCK_ALWAYS_INLINE double cosh_tab_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::cosh_tab(ops, x);
-}
-
-// tanh(x) for |x| < kExpm1TinyMax (1/16).
-STANLI_BLOCK_ALWAYS_INLINE double tanh_tiny_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::tanh_tiny(ops, x);
-}
-
-// tanh(x) for finite |x| >= kExpm1TinyMax (and +-Inf).
-STANLI_BLOCK_ALWAYS_INLINE double tanh_tab_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::tanh_tab(ops, x);
-}
-
-// sech(x)^2 = 1 / cosh(x)^2 for |x| <= 350.0.
-STANLI_BLOCK_ALWAYS_INLINE double tanh_slope_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::tanh_slope(ops, x);
-}
+// Hyperbolic lanes (sinh/cosh/tanh/sech^2) delegating to shared formulas.
+STANLI_BM_FWD1(sinh_tiny_lane, sinh_tiny)
+STANLI_BM_FWD1(sinh_tab_lane, sinh_tab)
+STANLI_BM_FWD1(cosh_tab_lane, cosh_tab)
+STANLI_BM_FWD1(tanh_tiny_lane, tanh_tiny)
+STANLI_BM_FWD1(tanh_tab_lane, tanh_tab)
+STANLI_BM_FWD1(tanh_slope_lane, tanh_slope)
 
 // Exact product r * ci where ci = 1 + (2*idx+1)/256 has at most 9 significant
 // bits (uses hardware FMA when available, single-operand split otherwise).
@@ -1074,30 +996,15 @@ STANLI_BLOCK_ALWAYS_INLINE double tan_fast_lane(double x,
   return formulas::tan_fast(ops, x, to_trig_red(t));
 }
 
-STANLI_BLOCK_ALWAYS_INLINE double atan_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::atan_full(ops, x);
-}
-
+STANLI_BM_FWD1(atan_lane, atan_full)
 STANLI_BLOCK_ALWAYS_INLINE double atan2_fast_lane(double y, double x) noexcept {
   formulas::ScalarOpsBase ops;
   return formulas::atan2_fast(ops, y, x);
 }
-
-STANLI_BLOCK_ALWAYS_INLINE double asin_fast_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::asin_fast(ops, x);
-}
-
-STANLI_BLOCK_ALWAYS_INLINE double acos_fast_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::acos_fast(ops, x);
-}
-
-STANLI_BLOCK_ALWAYS_INLINE double erf_near_lane(double x) noexcept {
-  formulas::ScalarOpsBase ops;
-  return formulas::erf_near(ops, x);
-}
+STANLI_BM_FWD1(asin_fast_lane, asin_fast)
+STANLI_BM_FWD1(acos_fast_lane, acos_fast)
+STANLI_BM_FWD1(erf_near_lane, erf_near)
+#undef STANLI_BM_FWD1
 
 // ---------------------------------------------------------------------------
 // Single 513-entry integer lgamma lookup table: table[k] = lgamma(k) for

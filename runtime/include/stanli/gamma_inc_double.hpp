@@ -209,6 +209,15 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_prefix(double a, double x,
   return try_gamma_prefix_impl<true>(a, x, prefix, log_prefix);
 }
 
+// Shared Kahan compensated step for series loops.
+STANLI_BLOCK_ALWAYS_INLINE void kahan_add(double& sum, double& comp,
+                                          double x) noexcept {
+  const double y = x - comp;
+  const double u = sum + y;
+  comp = (u - sum) - y;
+  sum = u;
+}
+
 // Evaluates the lower incomplete gamma series factor:
 //   S(a, x) = (1/a) * sum_{n=0}^{inf} x^n / ((a+1)...(a+n))
 // so that P(a, x) = prefix(a, x) * S(a, x).
@@ -219,68 +228,52 @@ inline bool try_lower_gamma_series(double a, double x, double& sum_out,
   double sum = term;
   double comp = 0.0;
   constexpr double kEps = 2.2204460492503131e-16;  // 2^-52
+  auto run_tail = [&](int n) noexcept {
+    for (; n <= max_iter; ++n) {
+      const double an = a + static_cast<double>(n);
+      term *= x / an;
+      kahan_add(sum, comp, term);
+      if (term <= sum * kEps && an > x) {
+        sum_out = sum;
+        return std::isfinite(sum);
+      }
+    }
+    return false;
+  };
   // Batch four terms per division when overflow-safe to cut serial fdiv
   // latency on the common regime (e.g. a < 1e30, x < 1e30).
   if (a < 1e30 && x < 1e30) {
-    const double x2 = x * x;
-    const double x3 = x2 * x;
-    const double x4 = x2 * x2;
+    const double x2 = x * x, x3 = x2 * x, x4 = x2 * x2;
     int n = 1;
     for (; n + 3 <= max_iter; n += 4) {
       const double d0 = a + static_cast<double>(n);
-      const double d1 = d0 + 1.0;
-      const double d2 = d0 + 2.0;
-      const double d3 = d0 + 3.0;
-      const double d01 = d0 * d1;
-      const double d23 = d2 * d3;
+      const double d1 = d0 + 1.0, d2 = d0 + 2.0, d3 = d0 + 3.0;
+      const double d01 = d0 * d1, d23 = d2 * d3;
       const double inv = 1.0 / (d01 * d23);
       // t_1 = term*x/d0, t_2 = term*x^2/d01, t_3 = term*x^3/(d01*d2),
       // t_4 = term*x^4/(d01*d23).
-      const double num = term * (d23 * (x * d1 + x2) + x3 * d3 + x4);
-      const double add = num * inv;
+      const double add = (term * (d23 * (x * d1 + x2) + x3 * d3 + x4)) * inv;
       term = (term * x4) * inv;
       if (!std::isfinite(add) || !std::isfinite(term)) return false;
-      const double y = add - comp;
-      const double u = sum + y;
-      comp = (u - sum) - y;
-      sum = u;
+      kahan_add(sum, comp, add);
       if (term <= sum * kEps && d3 > x) {
         sum_out = sum;
         return std::isfinite(sum);
       }
     }
-    if (n <= max_iter) {
-      for (; n <= max_iter; ++n) {
-        const double an = a + static_cast<double>(n);
-        term *= x / an;
-        const double y = term - comp;
-        const double u = sum + y;
-        comp = (u - sum) - y;
-        sum = u;
-        if (term <= sum * kEps && an > x) {
-          sum_out = sum;
-          return std::isfinite(sum);
-        }
-      }
-    }
-    return false;
+    return n <= max_iter ? run_tail(n) : false;
   }
   // Pair two terms per division when overflow-safe to halve serial fdiv
   // latency on moderate-large regimes (e.g. a <= 1e60, x <= 1e60).
   if (a < 1e60 && x < 1e60) {
     const double x2 = x * x;
-    int n = 1;
-    for (; n + 1 <= max_iter; n += 2) {
+    for (int n = 1; n + 1 <= max_iter; n += 2) {
       const double d0 = a + static_cast<double>(n);
       const double d1 = d0 + 1.0;
       const double inv = 1.0 / (d0 * d1);
-      const double num = (term * x) * (d1 + x);
-      const double add = num * inv;
+      const double add = ((term * x) * (d1 + x)) * inv;
       term = (term * x2) * inv;
-      const double y = add - comp;
-      const double u = sum + y;
-      comp = (u - sum) - y;
-      sum = u;
+      kahan_add(sum, comp, add);
       if (term <= sum * kEps && d1 > x) {
         sum_out = sum;
         return std::isfinite(sum);
@@ -288,19 +281,7 @@ inline bool try_lower_gamma_series(double a, double x, double& sum_out,
     }
     return false;
   }
-  for (int n = 1; n <= max_iter; ++n) {
-    const double an = a + static_cast<double>(n);
-    term *= x / an;
-    const double y = term - comp;
-    const double u = sum + y;
-    comp = (u - sum) - y;
-    sum = u;
-    if (term <= sum * kEps && an > x) {
-      sum_out = sum;
-      return std::isfinite(sum);
-    }
-  }
-  return false;
+  return run_tail(1);
 }
 
 // Evaluates the upper incomplete gamma continued fraction factor:
@@ -408,15 +389,9 @@ STANLI_BLOCK_NOINLINE inline bool try_gamma_p_series_with_grad(
     const double inv_an = 1.0 / an;
     t *= x * inv_an;
     d -= inv_an;
-    const double yt = t - comp_t;
-    const double ut = sum_t + yt;
-    comp_t = (ut - sum_t) - yt;
-    sum_t = ut;
+    kahan_add(sum_t, comp_t, t);
     const double td = t * d;
-    const double yd = td - comp_d;
-    const double ud = sum_d + yd;
-    comp_d = (ud - sum_d) - yd;
-    sum_d = ud;
+    kahan_add(sum_d, comp_d, td);
     if (an > x && t <= kEps * sum_t &&
         std::fabs(td) <= kGradEps * (std::fabs(sum_d) + sum_t)) {
       if (!std::isfinite(sum_t) || !std::isfinite(sum_d)) return false;
@@ -428,45 +403,51 @@ STANLI_BLOCK_NOINLINE inline bool try_gamma_p_series_with_grad(
   return false;
 }
 
+STANLI_BLOCK_ALWAYS_INLINE bool unit_prob_ok(double p, bool strict_lo,
+                                             bool strict_hi) noexcept {
+  return (strict_lo ? p > 0.0 : p >= 0.0) && (strict_hi ? p < 1.0 : p <= 1.0) &&
+         std::isfinite(p);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool try_p_from_series(
+    double a, double x, double prefix, double& p_out, bool strict_lo = false,
+    bool strict_hi = false) noexcept {
+  double s;
+  if (!try_lower_gamma_series(a, x, s)) return false;
+  p_out = prefix * s;
+  return unit_prob_ok(p_out, strict_lo, strict_hi);
+}
+
+STANLI_BLOCK_ALWAYS_INLINE bool try_q_from_cf(double a, double x, double prefix,
+                                              double& q_out,
+                                              bool strict_lo = false,
+                                              bool strict_hi = false) noexcept {
+  double cf;
+  if (!try_upper_gamma_cf(a, x, cf)) return false;
+  q_out = prefix * cf;
+  return unit_prob_ok(q_out, strict_lo, strict_hi);
+}
+
 // Fast pure-double gamma_p(a, x) for finite a > 0, x >= 0.
 // Returns false when falling back to Stan Math / Boost is safer.
 STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p(double a, double x,
                                             double& p_out) noexcept {
-  if (!(a > 0.0 && x >= 0.0 && std::isfinite(a) && std::isfinite(x))) {
+  if (!(a > 0.0 && x >= 0.0 && std::isfinite(a) && std::isfinite(x)))
     return false;
-  }
   if (x == 0.0) {
     p_out = 0.0;
     return true;
   }
   // Large-a near x == a uses Temme expansion in Boost; avoid slow series/CF.
   if (a > 250.0 && x > 0.7 * a && x < 1.3 * a) return false;
-
   double prefix, log_prefix_unused;
   if (!try_gamma_prefix_impl<false>(a, x, prefix, log_prefix_unused))
     return false;
-
-  if (x < a + 1.0) {
-    double s;
-    if (!try_lower_gamma_series(a, x, s)) return false;
-    const double p = prefix * s;
-    if (!(p >= 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    p_out = p;
-    return true;
-  }
-  double cf;
-  if (!try_upper_gamma_cf(a, x, cf)) return false;
-  const double q = prefix * cf;
-  if (!(q >= 0.0 && q <= 1.0 && std::isfinite(q))) return false;
+  if (x < a + 1.0) return try_p_from_series(a, x, prefix, p_out);
+  double q;
+  if (!try_q_from_cf(a, x, prefix, q)) return false;
   // Avoid cancellation in 1 - q when q is close to 1.
-  if (q > 0.5) {
-    double s;
-    if (!try_lower_gamma_series(a, x, s)) return false;
-    const double p = prefix * s;
-    if (!(p >= 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    p_out = p;
-    return true;
-  }
+  if (q > 0.5) return try_p_from_series(a, x, prefix, p_out);
   p_out = 1.0 - q;
   return true;
 }
@@ -475,44 +456,27 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_p(double a, double x,
 // Returns false when falling back to Stan Math / Boost is safer.
 STANLI_BLOCK_ALWAYS_INLINE bool try_gamma_q(double a, double x,
                                             double& q_out) noexcept {
-  if (!(a > 0.0 && x >= 0.0 && std::isfinite(a) && std::isfinite(x))) {
+  if (!(a > 0.0 && x >= 0.0 && std::isfinite(a) && std::isfinite(x)))
     return false;
-  }
   if (x == 0.0) {
     q_out = 1.0;
     return true;
   }
   if (a > 250.0 && x > 0.7 * a && x < 1.3 * a) return false;
-
   double prefix, log_prefix_unused;
   if (!try_gamma_prefix_impl<false>(a, x, prefix, log_prefix_unused))
     return false;
-
   if (x < a + 1.0) {
-    double s;
-    if (!try_lower_gamma_series(a, x, s)) return false;
-    const double p = prefix * s;
-    if (!(p >= 0.0 && p <= 1.0 && std::isfinite(p))) return false;
+    double p;
+    if (!try_p_from_series(a, x, prefix, p)) return false;
     // Stay on the strictly-positive lower series until p is near 1: the upper
     // CF alternates for x < a and loses precision (and iterations) when p is
     // only moderately above 0.5.
-    if (p > 0.9) {
-      double cf;
-      if (!try_upper_gamma_cf(a, x, cf)) return false;
-      const double q = prefix * cf;
-      if (!(q >= 0.0 && q <= 1.0 && std::isfinite(q))) return false;
-      q_out = q;
-      return true;
-    }
+    if (p > 0.9) return try_q_from_cf(a, x, prefix, q_out);
     q_out = 1.0 - p;
     return true;
   }
-  double cf;
-  if (!try_upper_gamma_cf(a, x, cf)) return false;
-  const double q = prefix * cf;
-  if (!(q >= 0.0 && q <= 1.0 && std::isfinite(q))) return false;
-  q_out = q;
-  return true;
+  return try_q_from_cf(a, x, prefix, q_out);
 }
 
 // Combined pure-double (P, dP/da, prefix, optional log_P) for gamma_lcdf and
@@ -523,98 +487,80 @@ inline bool try_gamma_p_with_grad_a(double a, double x, bool need_grad_a,
                                     double& p_out, double& dp_da_out,
                                     double& prefix_out,
                                     double* log_p_out = nullptr) noexcept {
-  if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
+  if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x)))
     return false;
-  }
   if (a > 250.0 && x > 0.7 * a && x < 1.3 * a) return false;
-
   double prefix, log_prefix_unused;
   if (!try_gamma_prefix_impl<false>(a, x, prefix, log_prefix_unused))
     return false;
   prefix_out = prefix;
 
-  auto finish_from_q = [&](double q, double dq, bool use_log1p) -> bool {
-    if (!(q >= 0.0 && q <= 0.5 && std::isfinite(q))) return false;
-    p_out = 1.0 - q;
-    if (log_p_out) {
-      *log_p_out = use_log1p ? block_math::log1p_scalar(-q)
-                             : block_math::log_scalar(p_out);
-    }
-    dp_da_out = -dq;
-    return !need_grad_a || std::isfinite(dp_da_out);
-  };
-
-  if (x < a + 1.0) {
-    if (!need_grad_a) {
-      double s;
-      if (!try_lower_gamma_series(a, x, s)) return false;
-      const double p = prefix * s;
-      if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-      if (p > 0.9) {
-        double cf;
-        if (!try_upper_gamma_cf(a, x, cf)) return false;
-        return finish_from_q(prefix * cf, 0.0, true);
-      }
-      p_out = p;
-      if (log_p_out) *log_p_out = block_math::log_scalar(p);
-      dp_da_out = 0.0;
-      return true;
-    }
-    const double log_x = block_math::log_scalar(x);
-    double p, dp;
-    if (!try_gamma_p_series_with_grad(a, x, prefix, log_x, p, dp)) return false;
-    if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    if (p > 0.9) {
-      double cf, dlog_cf;
-      if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
-      const double q = prefix * cf;
-      const double dq = q * ((log_x - block_math::digamma_scalar(a)) + dlog_cf);
-      if (!std::isfinite(dq)) return false;
-      return finish_from_q(q, dq, true);
-    }
+  auto finish_from_p = [&](double p, double dp) noexcept -> bool {
     p_out = p;
     if (log_p_out) *log_p_out = block_math::log_scalar(p);
     dp_da_out = dp;
     return true;
-  }
-  if (!need_grad_a) {
-    double cf;
-    if (!try_upper_gamma_cf(a, x, cf)) return false;
-    const double q = prefix * cf;
-    if (!(q >= 0.0 && q < 1.0 && std::isfinite(q))) return false;
-    if (q > 0.5) {
-      double s;
-      if (!try_lower_gamma_series(a, x, s)) return false;
-      const double p = prefix * s;
-      if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-      p_out = p;
-      if (log_p_out) *log_p_out = block_math::log_scalar(p);
-      dp_da_out = 0.0;
-      return true;
-    }
-    // Match stan::math::gamma_lcdf's log(1 - q) rounding in the x >= a + 1
-    // regime so ill-conditioned log_diff_exp callers (e.g.
-    // epinow2_estimate_infections) match CmdStan within 1e-9.
-    return finish_from_q(q, 0.0, false);
-  }
-  double cf, dlog_cf;
-  if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
-  const double q = prefix * cf;
-  if (!(q >= 0.0 && q < 1.0 && std::isfinite(q))) return false;
-  const double log_x = block_math::log_scalar(x);
-  const double dlog_q = (log_x - block_math::digamma_scalar(a)) + dlog_cf;
-  const double dq = q * dlog_q;
-  if (!std::isfinite(dq)) return false;
-  if (q > 0.5) {
-    double s;
-    if (!try_lower_gamma_series(a, x, s)) return false;
-    const double p = prefix * s;
-    if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    p_out = p;
-    if (log_p_out) *log_p_out = block_math::log_scalar(p);
+  };
+  auto finish_from_q = [&](double q, double dq,
+                           bool use_log1p) noexcept -> bool {
+    if (!(q >= 0.0 && q <= 0.5 && std::isfinite(q))) return false;
+    p_out = 1.0 - q;
+    if (log_p_out)
+      *log_p_out = use_log1p ? block_math::log1p_scalar(-q)
+                             : block_math::log_scalar(p_out);
     dp_da_out = -dq;
-    return true;
+    return !need_grad_a || std::isfinite(dp_da_out);
+  };
+  auto eval_cf_opt = [&](double& q, double& dq) noexcept -> bool {
+    if (!need_grad_a) {
+      dq = 0.0;
+      return try_q_from_cf(a, x, prefix, q);
+    }
+    double cf, dlog_cf;
+    if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
+    q = prefix * cf;
+    dq = q * ((block_math::log_scalar(x) - block_math::digamma_scalar(a)) +
+              dlog_cf);
+    return std::isfinite(dq);
+  };
+
+  if (x < a + 1.0) {
+    double p, dp = 0.0;
+    if (!need_grad_a) {
+      if (!try_p_from_series(a, x, prefix, p, true, false)) return false;
+    } else {
+      if (!try_gamma_p_series_with_grad(a, x, prefix, block_math::log_scalar(x),
+                                        p, dp) ||
+          !unit_prob_ok(p, true, false))
+        return false;
+    }
+    if (p > 0.9) {
+      double q, dq;
+      if (!eval_cf_opt(q, dq)) return false;
+      return finish_from_q(q, dq, true);
+    }
+    return finish_from_p(p, dp);
   }
+  double q, dq = 0.0;
+  if (!need_grad_a) {
+    if (!try_q_from_cf(a, x, prefix, q, false, true)) return false;
+  } else {
+    double cf, dlog_cf;
+    if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
+    q = prefix * cf;
+    if (!unit_prob_ok(q, false, true)) return false;
+    dq = q * ((block_math::log_scalar(x) - block_math::digamma_scalar(a)) +
+              dlog_cf);
+    if (!std::isfinite(dq)) return false;
+  }
+  if (q > 0.5) {
+    double p;
+    if (!try_p_from_series(a, x, prefix, p, true, false)) return false;
+    return finish_from_p(p, -dq);
+  }
+  // Match stan::math::gamma_lcdf's log(1 - q) rounding in the x >= a + 1
+  // regime so ill-conditioned log_diff_exp callers (e.g.
+  // epinow2_estimate_infections) match CmdStan within 1e-9.
   return finish_from_q(q, dq, false);
 }
 
@@ -623,15 +569,13 @@ inline bool try_gamma_p_with_grad_a(double a, double x, bool need_grad_a,
 inline bool try_log_gamma_q_with_grad(double a, double x, bool need_grad_a,
                                       double& log_q_out, double& dlog_q_da_out,
                                       double& q_inv_prefix_out) noexcept {
-  if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x))) {
+  if (!(a > 0.0 && x > 0.0 && std::isfinite(a) && std::isfinite(x)))
     return false;
-  }
   if (a > 250.0 && x > 0.7 * a && x < 1.3 * a) return false;
-
   double prefix, log_prefix;
   if (!try_gamma_prefix(a, x, prefix, log_prefix)) return false;
 
-  if (x >= a + 1.0) {
+  auto finish_cf = [&]() noexcept -> bool {
     if (!need_grad_a) {
       double cf;
       if (!try_upper_gamma_cf(a, x, cf)) return false;
@@ -643,52 +587,34 @@ inline bool try_log_gamma_q_with_grad(double a, double x, bool need_grad_a,
     double cf, dlog_cf;
     if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
     log_q_out = log_prefix + block_math::log_scalar(cf);
-    const double log_x = block_math::log_scalar(x);
-    dlog_q_da_out = (log_x - block_math::digamma_scalar(a)) + dlog_cf;
+    dlog_q_da_out =
+        (block_math::log_scalar(x) - block_math::digamma_scalar(a)) + dlog_cf;
     q_inv_prefix_out = 1.0 / cf;
     return std::isfinite(log_q_out) && std::isfinite(dlog_q_da_out) &&
            std::isfinite(q_inv_prefix_out);
-  }
-  if (!need_grad_a) {
-    double s;
-    if (!try_lower_gamma_series(a, x, s)) return false;
-    const double p = prefix * s;
-    if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
-    if (p > 0.9) {
-      double cf;
-      if (!try_upper_gamma_cf(a, x, cf)) return false;
-      log_q_out = log_prefix + block_math::log_scalar(cf);
-      dlog_q_da_out = 0.0;
-      q_inv_prefix_out = 1.0 / cf;
-      return std::isfinite(log_q_out) && std::isfinite(q_inv_prefix_out);
-    }
+  };
+  auto finish_p = [&](double p, double dp) noexcept -> bool {
     const double q = 1.0 - p;
     if (!(q > 0.0)) return false;
     log_q_out = block_math::log1p_scalar(-p);
-    dlog_q_da_out = 0.0;
+    dlog_q_da_out = need_grad_a ? -dp / q : 0.0;
     q_inv_prefix_out = prefix / q;
-    return std::isfinite(log_q_out) && std::isfinite(q_inv_prefix_out);
-  }
-  const double log_x = block_math::log_scalar(x);
-  double p, dp;
-  if (!try_gamma_p_series_with_grad(a, x, prefix, log_x, p, dp)) return false;
-  if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
-  if (p > 0.9) {
-    double cf, dlog_cf;
-    if (!try_upper_gamma_cf_with_grad(a, x, cf, dlog_cf)) return false;
-    log_q_out = log_prefix + block_math::log_scalar(cf);
-    dlog_q_da_out = (log_x - block_math::digamma_scalar(a)) + dlog_cf;
-    q_inv_prefix_out = 1.0 / cf;
-    return std::isfinite(log_q_out) && std::isfinite(dlog_q_da_out) &&
+    return std::isfinite(log_q_out) &&
+           (!need_grad_a || std::isfinite(dlog_q_da_out)) &&
            std::isfinite(q_inv_prefix_out);
+  };
+
+  if (x >= a + 1.0) return finish_cf();
+  double p, dp = 0.0;
+  if (!need_grad_a) {
+    if (!try_p_from_series(a, x, prefix, p, false, true)) return false;
+  } else {
+    if (!try_gamma_p_series_with_grad(a, x, prefix, block_math::log_scalar(x),
+                                      p, dp) ||
+        !unit_prob_ok(p, false, true))
+      return false;
   }
-  const double q = 1.0 - p;
-  if (!(q > 0.0)) return false;
-  log_q_out = block_math::log1p_scalar(-p);
-  dlog_q_da_out = -dp / q;
-  q_inv_prefix_out = prefix / q;
-  return std::isfinite(log_q_out) && std::isfinite(dlog_q_da_out) &&
-         std::isfinite(q_inv_prefix_out);
+  return p > 0.9 ? finish_cf() : finish_p(p, dp);
 }
 
 // Shared far-tail shortcut for poisson_lcdf (common in truncated Poisson
@@ -808,19 +734,18 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
     return false;
   }
 
-  // Match stan::math::gamma_p's domain behavior: return false on corner cases
-  // so callers fall back.
-  if (lam >= a + 1.0) {
+  auto finish_cf = [&]() noexcept -> bool {
     double cf;
     if (!try_upper_gamma_cf(a, lam, cf)) return false;
     const double q = prefix * cf;
     if (!(q > 0.0 && q <= 1.0 && std::isfinite(q))) return false;
     log_p_out = log_prefix + block_math::log_scalar(cf);
-    if (need_grad) {
-      dlam_out = -1.0 / (lam * cf);
-    }
+    if (need_grad) dlam_out = -1.0 / (lam * cf);
     return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
-  }
+  };
+  // Match stan::math::gamma_p's domain behavior: return false on corner cases
+  // so callers fall back.
+  if (lam >= a + 1.0) return finish_cf();
 
   // lam < a + 1.0: fast skip when P is provably below 2^-54.
   if (lam <= 0.9 * a && log_prefix < -45.0) {
@@ -829,26 +754,13 @@ STANLI_BLOCK_ALWAYS_INLINE bool try_poisson_lcdf_term(
     return !need_grad || std::isfinite(dlam_out);
   }
 
-  double s;
-  if (!try_lower_gamma_series(a, lam, s)) return false;
-  const double p = prefix * s;
-  if (!(p >= 0.0 && p < 1.0 && std::isfinite(p))) return false;
+  double p;
+  if (!try_p_from_series(a, lam, prefix, p, false, true)) return false;
   if (p < 1e-12 || (1.0 - p) == 1.0) return false;
-  const double q = 1.0 - p;
-  if (p > 0.9) {
-    // Avoid cancellation in 1 - p using upper CF.
-    double cf;
-    if (!try_upper_gamma_cf(a, lam, cf)) return false;
-    const double q_cf = prefix * cf;
-    if (!(q_cf > 0.0 && q_cf <= 1.0 && std::isfinite(q_cf))) return false;
-    log_p_out = log_prefix + block_math::log_scalar(cf);
-    if (need_grad) dlam_out = -1.0 / (lam * cf);
-    return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
-  }
+  // Avoid cancellation in 1 - p using upper CF.
+  if (p > 0.9) return finish_cf();
   log_p_out = block_math::log1p_scalar(-p);
-  if (need_grad) {
-    dlam_out = -(prefix / lam) / q;
-  }
+  if (need_grad) dlam_out = -(prefix / lam) / (1.0 - p);
   return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
 }
 
@@ -863,46 +775,28 @@ inline bool try_poisson_lccdf_term(int n, double lam, bool need_grad,
     const double p = -block_math::expm1_scalar(-lam);
     if (!(p > 0.0 && std::isfinite(p))) return false;
     log_p_out = block_math::log_scalar(p);
-    if (need_grad) {
-      dlam_out = block_math::exp_scalar(-lam) / p;
-    }
+    if (need_grad) dlam_out = block_math::exp_scalar(-lam) / p;
     return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
   }
   const double a = static_cast<double>(n) + 1.0;
   if (a > 250.0 && lam > 0.7 * a && lam < 1.3 * a) return false;
-
   double prefix, log_prefix;
   if (!try_gamma_prefix(a, lam, prefix, log_prefix)) return false;
 
-  if (lam < a + 1.0) {
+  auto finish_s = [&]() noexcept -> bool {
     double s;
     if (!try_lower_gamma_series(a, lam, s)) return false;
-    const double p = prefix * s;
-    if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
-    log_p_out = log_prefix + block_math::log_scalar(s);
-    if (need_grad) {
-      dlam_out = 1.0 / (lam * s);
-    }
-    return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
-  }
-
-  double cf;
-  if (!try_upper_gamma_cf(a, lam, cf)) return false;
-  const double q = prefix * cf;
-  if (!(q >= 0.0 && q < 1.0 && std::isfinite(q))) return false;
-  if (q > 0.5) {
-    double s;
-    if (!try_lower_gamma_series(a, lam, s)) return false;
-    const double p = prefix * s;
-    if (!(p > 0.0 && p <= 1.0 && std::isfinite(p))) return false;
+    if (!unit_prob_ok(prefix * s, true, false)) return false;
     log_p_out = log_prefix + block_math::log_scalar(s);
     if (need_grad) dlam_out = 1.0 / (lam * s);
     return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
-  }
+  };
+  if (lam < a + 1.0) return finish_s();
+  double q;
+  if (!try_q_from_cf(a, lam, prefix, q, false, true)) return false;
+  if (q > 0.5) return finish_s();
   log_p_out = block_math::log1p_scalar(-q);
-  if (need_grad) {
-    dlam_out = (prefix / lam) / (1.0 - q);
-  }
+  if (need_grad) dlam_out = (prefix / lam) / (1.0 - q);
   return std::isfinite(log_p_out) && (!need_grad || std::isfinite(dlam_out));
 }
 
