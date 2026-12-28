@@ -305,13 +305,16 @@ inline double pairwise_reduce_simd(const double* a, const double* b,
                                            n - mid);
 }
 
-inline double pairwise_sum_simd(const double* x, int64_t n) noexcept {
-  return pairwise_reduce_simd<false, 128>(x, nullptr, n);
+inline double pairwise_sum_simd(const double* x, int64_t n) {
+  const double r = pairwise_reduce_simd<false, 128>(x, nullptr, n);
+  if (std::isfinite(r)) return r;
+  return pairwise_sum(x, n);
 }
 
-inline double pairwise_dot_simd(const double* a, const double* b,
-                                int64_t n) noexcept {
-  return pairwise_reduce_simd<true, 256>(a, b, n);
+inline double pairwise_dot_simd(const double* a, const double* b, int64_t n) {
+  const double r = pairwise_reduce_simd<true, 256>(a, b, n);
+  if (std::isfinite(r)) return r;
+  return pairwise_dot(a, b, n);
 }
 
 inline void add_sum(double& acc, int64_t n, const double* x) {
@@ -671,7 +674,7 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
         ok &= static_cast<int>(std::isfinite(total)) &
               static_cast<int>(std::isfinite(e));
       }
-      if (ok) [[likely]] {
+      if (ok) {
         slots[s] = total;
         comp[s] = e;
         continue;

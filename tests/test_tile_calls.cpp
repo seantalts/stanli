@@ -815,14 +815,17 @@ void test_pairwise_simd_and_scatter8() {
   auto ulp_close = [](double a, double b, uint64_t max_ulp) {
     if (std::isnan(a) && std::isnan(b)) return true;
     if (a == b) return true;
-    int64_t ia = 0, ib = 0;
-    std::memcpy(&ia, &a, sizeof(ia));
-    std::memcpy(&ib, &b, sizeof(ib));
-    if (ia < 0) ia = INT64_MIN - ia;
-    if (ib < 0) ib = INT64_MIN - ib;
-    const uint64_t d = static_cast<uint64_t>(ia > ib ? ia - ib : ib - ia);
+    uint64_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, sizeof(ua));
+    std::memcpy(&ub, &b, sizeof(ub));
+    auto to_ordered = [](uint64_t u) {
+      return (u & (uint64_t{1} << 63)) ? ~u : (u | (uint64_t{1} << 63));
+    };
+    const uint64_t oa = to_ordered(ua), ob = to_ordered(ub);
+    const uint64_t d = oa > ob ? oa - ob : ob - oa;
     return d <= max_ulp;
   };
+  check(!ulp_close(2.0, -2.0, 0), "ulp_close opposite-sign no overflow");
   for (int64_t n :
        {int64_t{8}, int64_t{64}, int64_t{65}, int64_t{257}, int64_t{11544}}) {
     std::vector<double> a((size_t)n), b((size_t)n);
@@ -885,6 +888,20 @@ void test_pairwise_simd_and_scatter8() {
       check(gz == 0.0 && gzd == 0.0 && !std::signbit(gz) && !std::signbit(gzd),
             "add_sum/add_dot -0.0");
     }
+  }
+  // Finite cancelling overflow at lane stride 8 must fall back to
+  // pairwise_sum/pairwise_dot rather than returning NaN.
+  for (int64_t n : {int64_t{65}, int64_t{300}}) {
+    std::vector<double> a((size_t)n, 0.0), b((size_t)n, 1.0);
+    a[0] = a[8] = 1e308;
+    a[1] = a[9] = -1e308;
+    double gs = 0.0, gd = 0.0;
+    const double* ap = a.data();
+    const double* bp = b.data();
+    stanli::add_sum(gs, n, ap);
+    stanli::add_dot(gd, n, ap, bp);
+    check(gs == 0.0 && gd == 0.0,
+          "add_sum/add_dot cancelling overflow n=" + std::to_string(n));
   }
   stanli::ScratchArena scratch;
   for (int64_t ns : {int64_t{4}, int64_t{16}, int64_t{51}}) {
