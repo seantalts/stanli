@@ -800,7 +800,7 @@ bool allocate(const Function& fn, const RegInfo& ri_in, int32_t base,
   sort_by_start(ivs, start);
 
   uint32_t owner[2][32];
-  std::fill_n(&owner[0][0], 64, kNone);
+  for (auto& row : owner) std::fill_n(row, 32, kNone);
   std::vector<uint32_t> active;
   std::vector<uint8_t> needs_save(nv, 0);
   std::vector<uint8_t> spilled(nv, 0);

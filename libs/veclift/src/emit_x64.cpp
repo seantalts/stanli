@@ -830,7 +830,10 @@ void X64Emitter::emit_mem_op(uint32_t id, const Inst& in, Type t, bool l) {
   } else if (in.op == Op::Store16) {
     as_.store16(m, r);
   } else {
-    mem_rw(load, r, m, cls, is_vector(t) ? (l ? 32 : 16) : 8);
+    mem_rw(load, r, m, cls,
+           t == Type::I32 ? 4
+           : is_vector(t) ? (l ? 32 : 16)
+                          : 8);
   }
   if (load) W(id, r);
 }
