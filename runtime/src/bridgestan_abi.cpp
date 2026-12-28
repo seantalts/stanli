@@ -82,6 +82,21 @@ int refuse(char** error_msg, const std::string& what) {
   return -1;
 }
 
+template <typename Fn>
+int bs_guard(char** error_msg, const char* fn_name, Fn&& fn) {
+  try {
+    return fn();
+  } catch (const std::exception& e) {
+    return refuse(error_msg, e.what());
+  } catch (...) {
+    return refuse(error_msg, std::string("unknown error in ") + fn_name);
+  }
+}
+
+bool is_json_path(const std::string& s) {
+  return s.size() >= 5 && s.compare(s.size() - 5, 5, ".json") == 0;
+}
+
 const char kFlagLimitation[] =
     "stanli's BridgeStan interface supports only propto=true, jacobian=true: "
     "a stanli program bakes in the dropped constants and the "
@@ -94,9 +109,8 @@ const char kFlagLimitation[] =
 stanli::DataMap load_data(const char* data) {
   if (data == nullptr || data[0] == '\0') return stanli::DataMap();
   const std::string s(data);
-  if (s.size() >= 5 && s.compare(s.size() - 5, 5, ".json") == 0)
-    return stanli::DataMap::from_json_file(s);
-  return stanli::DataMap::from_json(s);
+  return is_json_path(s) ? stanli::DataMap::from_json_file(s)
+                         : stanli::DataMap::from_json(s);
 }
 
 // A flat constrained block, split into the named values the init interpreter
@@ -127,19 +141,23 @@ class bs_model {
   // Set when the manifest asked for a whitening: the free vector is z.
   std::shared_ptr<const stanli::WhitenSpec> whiten;
 
-  void unconstrain_json(const char* json, double* out) const {
-    if (!whiten) return stanli::unconstrain_inits_json(cm, json, out);
+  template <typename Fn>
+  void unconstrain_with(double* out, Fn&& fn) const {
+    if (!whiten) return fn(out);
     std::vector<double> q((size_t)whiten->n);
-    stanli::unconstrain_inits_json(cm, json, q.data());
+    fn(q.data());
     whiten->to_z(q.data(), out);
+  }
+  void unconstrain_json(const char* json, double* out) const {
+    unconstrain_with(out, [&](double* dst) {
+      stanli::unconstrain_inits_json(cm, json, dst);
+    });
   }
   void unconstrain_values(
       const std::map<std::string, stanli::DataMap::Entry>& inits,
       double* out) const {
-    if (!whiten) return stanli::unconstrain_inits(cm, inits, out);
-    std::vector<double> q((size_t)whiten->n);
-    stanli::unconstrain_inits(cm, inits, q.data());
-    whiten->to_z(q.data(), out);
+    unconstrain_with(
+        out, [&](double* dst) { stanli::unconstrain_inits(cm, inits, dst); });
   }
 
   // The write_array side: a second, forward-only graph plus its own pool.
@@ -181,24 +199,30 @@ class bs_model {
     return n;
   }
 
+  template <typename OutFn>
+  void copy_views(const std::vector<stanli::CompiledModel::ParamView>& views,
+                  const stanli::Executor& lease, OutFn&& emit) const {
+    for (const auto& v : views) {
+      const double* p = lease.value_ptr(v.slot);
+      for (int64_t i = 0; i < v.len; ++i) emit(p[v.storage_index(i)]);
+    }
+  }
+
   // Every CSV column for one unconstrained draw, in column order. `rng`
   // may be null, which the ABI allows whenever generated quantities were
   // not requested.
   std::vector<double> full_row(const double* theta_unc,
                                stanli::WaRng* rng) const {
     std::vector<double> row;
-    stanli::ExecutorPool& p = wa_pool ? *wa_pool : *pool;
-    auto lease = p.acquire();
+    auto lease = (wa_pool ? *wa_pool : *pool).acquire();
     stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
     // The compiled graph always evaluates the complete row. Discarded generated
     // quantities therefore draw from a scratch stream when the caller did not
     // request them.
     stanli::WaRng scratch(1);
     lease->run_forward_only(stanli::EvalState{rng == nullptr ? &scratch : rng});
-    for (const auto& c : cols) {
-      const double* v = std::as_const(*lease).value_ptr(c.slot);
-      for (int64_t i = 0; i < c.len; ++i) row.push_back(v[c.storage_index(i)]);
-    }
+    copy_views(cols, std::as_const(*lease),
+               [&](double x) { row.push_back(x); });
     return row;
   }
 
@@ -209,10 +233,7 @@ class bs_model {
     auto lease = pool->acquire();
     stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
     lease->run_forward_only();
-    for (const auto& v : cm.views) {
-      const double* p = std::as_const(*lease).value_ptr(v.slot);
-      for (int64_t i = 0; i < v.len; ++i) *out++ = p[v.storage_index(i)];
-    }
+    copy_views(cm.views, std::as_const(*lease), [&](double x) { *out++ = x; });
   }
 
   // forward(), or forward + reverse when grad is non-null.
@@ -276,6 +297,7 @@ std::string base64_decode(const std::string& text, const char* field) {
 
 std::string manifest_array_bytes(const stanli_rapidjson::Value& obj,
                                  const char* field, bool required) {
+  const std::string pfx = std::string("whiten.") + field;
   const auto it = obj.FindMember(field);
   if (it == obj.MemberEnd()) {
     if (required)
@@ -283,14 +305,11 @@ std::string manifest_array_bytes(const stanli_rapidjson::Value& obj,
                                "\" field");
     return {};
   }
-  if (!it->value.IsString())
-    throw std::runtime_error(std::string("whiten.") + field +
-                             " is not a string");
+  if (!it->value.IsString()) throw std::runtime_error(pfx + " is not a string");
   std::string bytes = base64_decode(
       std::string(it->value.GetString(), it->value.GetStringLength()), field);
   if (bytes.size() % 8 != 0)
-    throw std::runtime_error(std::string("whiten.") + field +
-                             " is not a whole number of 8-byte values");
+    throw std::runtime_error(pfx + " is not a whole number of 8-byte values");
   return bytes;
 }
 
@@ -448,23 +467,21 @@ bs_model* model_from_data(
     // whose write_array could not be lowered is refused, with the reason.
     if (m->cm.write_array) m->cm.write_array->require();
     dm = stanli::DataMap();
-    m->ex.reset(new stanli::Executor(std::move(m->cm.program)));
-    if (whiten) {
-      m->ex = whitened_executor(*m->ex, whiten);
-      m->whiten = whiten;
-    }
-    m->pool.reset(new stanli::ExecutorPool(*m->ex));
-
-    if (m->cm.write_array) {
+    auto init_exec = [&](std::unique_ptr<stanli::Executor>& ex,
+                         std::unique_ptr<stanli::ExecutorPool>& pool,
+                         auto&& prog) {
+      ex.reset(new stanli::Executor(std::move(prog)));
+      if (whiten) ex = whitened_executor(*ex, whiten);
+      pool.reset(new stanli::ExecutorPool(*ex));
+    };
+    init_exec(m->ex, m->pool, m->cm.program);
+    if (whiten) m->whiten = whiten;
+    if (m->cm.write_array && !m->cm.write_array->columns.empty()) {
       auto& wa = *m->cm.write_array;
-      if (!wa.columns.empty()) {
-        m->wa_ex.reset(new stanli::Executor(std::move(wa.program)));
-        if (whiten) m->wa_ex = whitened_executor(*m->wa_ex, whiten);
-        m->wa_pool.reset(new stanli::ExecutorPool(*m->wa_ex));
-        m->cols = wa.columns;
-        m->n_tp_start = wa.n_tp_start;
-        m->n_gq_start = wa.n_gq_start;
-      }
+      init_exec(m->wa_ex, m->wa_pool, wa.program);
+      m->cols = wa.columns;
+      m->n_tp_start = wa.n_tp_start;
+      m->n_gq_start = wa.n_gq_start;
     }
     stanli::report_execution_host("bridgestan", m->cm, m->wa_ex != nullptr,
                                   "parameters_only");
@@ -555,7 +572,7 @@ bs_model* bs_model_construct(const char* data, unsigned int seed,
       // Same resolution rule as load_data: a path ending in ".json" means
       // the file's contents, anything else is the JSON itself.
       std::string text(data);
-      if (text.size() >= 5 && text.compare(text.size() - 5, 5, ".json") == 0) {
+      if (is_json_path(text)) {
         std::ifstream f(text);
         if (!f) {
           set_error(error_msg, "could not read data file " + text);
@@ -623,7 +640,7 @@ int bs_param_unc_num(const bs_model* m) { return (int)m->cm.n_unconstrained; }
 int bs_param_constrain(const bs_model* m, bool include_tp, bool include_gq,
                        const double* theta_unc, double* theta, bs_rng* rng,
                        char** error_msg) {
-  try {
+  return bs_guard(error_msg, "bs_param_constrain", [&]() {
     if (include_gq && rng == nullptr)
       return refuse(error_msg,
                     "bs_param_constrain needs a bs_rng when include_gq is "
@@ -661,11 +678,7 @@ int bs_param_constrain(const bs_model* m, bool include_tp, bool include_gq,
         for (int64_t k = 0; k < m->cols[i].len; ++k)
           theta[out++] = row[offset[i] + (size_t)k];
     return 0;
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_param_constrain");
-  }
+  });
 }
 
 // Keep the implementation-only initialization helpers in C++ linkage. GCC
@@ -703,7 +716,7 @@ extern "C" {
 
 int bs_param_unconstrain(const bs_model* m, const double* theta,
                          double* theta_unc, char** error_msg) {
-  try {
+  return bs_guard(error_msg, "bs_param_unconstrain", [&]() {
     int64_t declared = 0;
     for (const auto& view : m->cm.views) declared += view.len;
     if (declared != (int64_t)m->count(false, false))
@@ -714,29 +727,21 @@ int bs_param_unconstrain(const bs_model* m, const double* theta,
                         "; theta cannot be split");
     m->unconstrain_values(inits_from_flat(m->cm, theta), theta_unc);
     return 0;
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_param_unconstrain");
-  }
+  });
 }
 
 int bs_param_unconstrain_json(const bs_model* m, const char* json,
                               double* theta_unc, char** error_msg) {
-  try {
+  return bs_guard(error_msg, "bs_param_unconstrain_json", [&]() {
     m->unconstrain_json(json, theta_unc);
     return 0;
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_param_unconstrain_json");
-  }
+  });
 }
 
 int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
                         double init_radius, int max_tries, bool jacobian,
                         double* theta_unc, char** error_msg) {
-  try {
+  return bs_guard(error_msg, "bs_param_initialize", [&]() {
     if (!jacobian) return refuse(error_msg, kFlagLimitation);
     if (json != nullptr) {
       // An explicit point is taken as given: the retries below exist to find
@@ -788,12 +793,11 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
       lp = m->density(theta_unc, grad.data());
       if (!std::isfinite(lp)) continue;
       bool grad_finite = true;
-      for (int64_t i = 0; i < n; ++i) {
+      for (int64_t i = 0; i < n; ++i)
         if (!std::isfinite(grad[(size_t)i])) {
           grad_finite = false;
           break;
         }
-      }
       if (grad_finite) return 0;
     }
     return refuse(error_msg,
@@ -802,67 +806,38 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
                       std::to_string(max_tries) + " attempts within [-" +
                       std::to_string(init_radius) + ", " +
                       std::to_string(init_radius) + ")");
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_param_initialize");
-  }
+  });
 }
 
 int bs_log_density(const bs_model* m, bool propto, bool jacobian,
                    const double* theta_unc, double* lp, char** error_msg) {
   if (!propto || !jacobian) return refuse(error_msg, kFlagLimitation);
-  try {
+  return bs_guard(error_msg, "bs_log_density", [&]() {
     *lp = m->density(theta_unc, nullptr);
     return 0;
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_log_density");
-  }
+  });
 }
 
 int bs_log_density_gradient(const bs_model* m, bool propto, bool jacobian,
                             const double* theta_unc, double* val, double* grad,
                             char** error_msg) {
   if (!propto || !jacobian) return refuse(error_msg, kFlagLimitation);
-  try {
+  return bs_guard(error_msg, "bs_log_density_gradient", [&]() {
     *val = m->density(theta_unc, grad);
     return 0;
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_log_density_gradient");
-  }
+  });
 }
 
-int bs_log_density_hessian(const bs_model* m, bool propto, bool jacobian,
-                           const double* theta_unc, double* val, double* grad,
-                           double* hessian, char** error_msg) {
-  (void)m;
-  (void)propto;
-  (void)jacobian;
-  (void)theta_unc;
-  (void)val;
-  (void)grad;
-  (void)hessian;
+int bs_log_density_hessian(const bs_model*, bool, bool, const double*, double*,
+                           double*, double*, char** error_msg) {
   return refuse(error_msg,
                 "bs_log_density_hessian is not available: stanli computes "
                 "first derivatives only");
 }
 
-int bs_log_density_hessian_vector_product(const bs_model* m, bool propto,
-                                          bool jacobian,
-                                          const double* theta_unc,
-                                          const double* vector, double* val,
-                                          double* hvp, char** error_msg) {
-  (void)m;
-  (void)propto;
-  (void)jacobian;
-  (void)theta_unc;
-  (void)vector;
-  (void)val;
-  (void)hvp;
+int bs_log_density_hessian_vector_product(const bs_model*, bool, bool,
+                                          const double*, const double*, double*,
+                                          double*, char** error_msg) {
   return refuse(error_msg,
                 "bs_log_density_hessian_vector_product is not available: "
                 "stanli computes first derivatives only");
@@ -880,7 +855,7 @@ bs_rng* bs_rng_construct(unsigned int seed, char** error_msg) {
 void bs_rng_destruct(bs_rng* rng) { delete rng; }
 
 int bs_set_print_callback(STREAM_CALLBACK callback, char** error_msg) {
-  try {
+  return bs_guard(error_msg, "bs_set_print_callback", [&]() {
     if (callback == nullptr) {
       stanli::set_message_sink(nullptr);
       return 0;
@@ -895,11 +870,7 @@ int bs_set_print_callback(STREAM_CALLBACK callback, char** error_msg) {
       callback(line.data(), line.size());
     });
     return 0;
-  } catch (const std::exception& e) {
-    return refuse(error_msg, e.what());
-  } catch (...) {
-    return refuse(error_msg, "unknown error in bs_set_print_callback");
-  }
+  });
 }
 
 }  // extern "C"

@@ -114,21 +114,20 @@ std::vector<double> make_rank_normal_table(Eigen::Index size) {
 // Exact match to stan::analyze::rank_transform(chains), writing into pre-sized
 // `out` and leaving `val_idx` sorted by value so callers can read exact
 // quantiles in O(1) without sorting again.
+// Exact match to stan::analyze::rank_transform(chains), writing into `out`
+// and leaving `val_idx` sorted by value for O(1) quantile lookup.
 template <typename KeyFn>
 void rank_transform_by_into(const Eigen::MatrixXd& chains,
                             const std::vector<double>& z_table, KeyFn&& key,
                             std::vector<std::pair<double, int>>& val_idx,
                             Eigen::MatrixXd& out) {
-  const Eigen::Index rows = chains.rows();
-  const Eigen::Index cols = chains.cols();
+  const Eigen::Index rows = chains.rows(), cols = chains.cols();
   const Eigen::Index size = rows * cols;
   val_idx.resize((size_t)size);
   const double* src = chains.data();
-  for (Eigen::Index i = 0; i < size; ++i) {
+  for (Eigen::Index i = 0; i < size; ++i)
     val_idx[(size_t)i] = {key(src[i]), (int)i};
-  }
   std::sort(val_idx.begin(), val_idx.end());
-
   out.resize(rows, cols);
   double* dst = out.data();
   const double denom = (double)size + 0.25;
@@ -139,18 +138,12 @@ void rank_transform_by_into(const Eigen::MatrixXd& chains,
       continue;
     }
     double sum_ranks = (double)j;
-    Eigen::Index count = 1;
-    while (j < size && val_idx[(size_t)j].first == val_idx[(size_t)i].first) {
+    for (; j < size && val_idx[(size_t)j].first == val_idx[(size_t)i].first;
+         ++j)
       sum_ranks += (double)(j + 1);
-      ++j;
-      ++count;
-    }
-    const double avg_rank = sum_ranks / (double)count;
-    const double p = (avg_rank - 0.375) / denom;
-    const double q = block_math::inv_Phi_unchecked_scalar(p);
-    for (Eigen::Index k = i; k < j; ++k) {
-      dst[val_idx[(size_t)k].second] = q;
-    }
+    const double q = block_math::inv_Phi_unchecked_scalar(
+        (sum_ranks / (double)(j - i) - 0.375) / denom);
+    for (Eigen::Index k = i; k < j; ++k) dst[val_idx[(size_t)k].second] = q;
     i = j - 1;
   }
 }
@@ -252,36 +245,31 @@ double ess_with_workspace(const Eigen::MatrixXd& chains, WorkerScratch& ws) {
   double rho_hat_even = 1.0;
   ws.rho_hat_t(0) = rho_hat_even;
 
+  auto load_acov_row = [&](size_t row) {
+    for (Eigen::Index i = 0; i < num_chains; ++i)
+      ws.acov_t(i) = ws.acov.col(i)((Eigen::Index)row);
+  };
   ws.acov_t.resize(num_chains);
-  for (Eigen::Index i = 0; i < num_chains; ++i) {
-    ws.acov_t(i) = ws.acov(1, i);
-  }
+  load_acov_row(1);
   double rho_hat_odd = 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
   ws.rho_hat_t(1) = rho_hat_odd;
 
   size_t t = 1;
   while (t < (size_t)draws_per_chain - 4 && (rho_hat_even + rho_hat_odd > 0) &&
          !std::isnan(rho_hat_even + rho_hat_odd)) {
-    for (Eigen::Index i = 0; i < num_chains; ++i) {
-      ws.acov_t(i) = ws.acov.col(i)((Eigen::Index)(t + 1));
-    }
+    load_acov_row(t + 1);
     rho_hat_even = 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
-    for (Eigen::Index i = 0; i < num_chains; ++i) {
-      ws.acov_t(i) = ws.acov.col(i)((Eigen::Index)(t + 2));
-    }
+    load_acov_row(t + 2);
     rho_hat_odd = 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
+    const auto ti = (Eigen::Index)t;
     if ((rho_hat_even + rho_hat_odd) >= 0) {
-      ws.rho_hat_t((Eigen::Index)(t + 1)) = rho_hat_even;
-      ws.rho_hat_t((Eigen::Index)(t + 2)) = rho_hat_odd;
+      ws.rho_hat_t(ti + 1) = rho_hat_even;
+      ws.rho_hat_t(ti + 2) = rho_hat_odd;
     }
-    if (ws.rho_hat_t((Eigen::Index)(t + 1)) +
-            ws.rho_hat_t((Eigen::Index)(t + 2)) >
-        ws.rho_hat_t((Eigen::Index)(t - 1)) + ws.rho_hat_t((Eigen::Index)t)) {
-      ws.rho_hat_t((Eigen::Index)(t + 1)) =
-          (ws.rho_hat_t((Eigen::Index)(t - 1)) +
-           ws.rho_hat_t((Eigen::Index)t)) /
-          2.0;
-      ws.rho_hat_t((Eigen::Index)(t + 2)) = ws.rho_hat_t((Eigen::Index)(t + 1));
+    const double prev_pair = ws.rho_hat_t(ti - 1) + ws.rho_hat_t(ti);
+    if (ws.rho_hat_t(ti + 1) + ws.rho_hat_t(ti + 2) > prev_pair) {
+      ws.rho_hat_t(ti + 1) = prev_pair / 2.0;
+      ws.rho_hat_t(ti + 2) = ws.rho_hat_t(ti + 1);
     }
     t += 2;
   }
@@ -424,37 +412,25 @@ void run_parallel_slices(int64_t n_cols, int64_t n_threads, Fn&& fn) {
     return q * (t + 1) + std::min(t + 1, r);
   };
 
-  int64_t fallback_start = n_threads;
-  for (int64_t t = 1; t < n_threads; ++t) {
-    const int64_t lo = slice_lo(t);
-    const int64_t hi = slice_hi(t);
-    try {
-      threads.emplace_back([&, t, lo, hi]() {
-        try {
-          fn(t, lo, hi);
-        } catch (...) {
-          errors[(size_t)t] = std::current_exception();
-        }
-      });
-    } catch (const std::system_error&) {
-      fallback_start = t;
-      break;
-    }
-  }
-
   const auto run_local = [&](int64_t t) {
-    const int64_t lo = slice_lo(t);
-    const int64_t hi = slice_hi(t);
+    const int64_t lo = slice_lo(t), hi = slice_hi(t);
     try {
       fn(t, lo, hi);
     } catch (...) {
       errors[(size_t)t] = std::current_exception();
     }
   };
-  run_local(0);
-  for (int64_t t = fallback_start; t < n_threads; ++t) {
-    run_local(t);
+  int64_t fallback_start = n_threads;
+  for (int64_t t = 1; t < n_threads; ++t) {
+    try {
+      threads.emplace_back([&, t]() { run_local(t); });
+    } catch (const std::system_error&) {
+      fallback_start = t;
+      break;
+    }
   }
+  run_local(0);
+  for (int64_t t = fallback_start; t < n_threads; ++t) run_local(t);
 
   for (auto& th : threads) {
     if (th.joinable()) th.join();
@@ -490,13 +466,11 @@ void fill_sampler_diagnostics(const DrawSet& d, const double* stats,
           fd.max_treedepth_by_chain[(size_t)c]++;
         acc += row[COL_ACCEPT_STAT];
       }
-      if (d.n_draws > 0) {
-        fd.accept_stat_by_chain[(size_t)c] = acc / (double)d.n_draws;
-        // The adapted stepsize is constant post-warmup; the last row
-        // reports it, and taking the last rather than the first says so.
-        fd.stepsize_by_chain[(size_t)c] =
-            base[(d.n_draws - 1) * N_SAMPLER_COLS + COL_STEPSIZE];
-      }
+      fd.accept_stat_by_chain[(size_t)c] = acc / (double)d.n_draws;
+      // The adapted stepsize is constant post-warmup; the last row
+      // reports it, and taking the last rather than the first says so.
+      fd.stepsize_by_chain[(size_t)c] =
+          base[(d.n_draws - 1) * N_SAMPLER_COLS + COL_STEPSIZE];
       fd.ebfmi_by_chain[(size_t)c] =
           ebfmi(base + COL_ENERGY, d.n_draws, N_SAMPLER_COLS);
       fd.n_divergent += fd.divergent_by_chain[(size_t)c];
@@ -505,53 +479,73 @@ void fill_sampler_diagnostics(const DrawSet& d, const double* stats,
   }
 }
 
-struct PartialDiag {
-  double max_rhat = 0;
-  int64_t max_rhat_col = -1;
-  double min_ess_bulk = 0;
-  int64_t min_ess_bulk_col = -1;
-  double min_ess_tail = 0;
-  int64_t min_ess_tail_col = -1;
-  bool first_rhat = true;
-  bool first_bulk = true;
-  bool first_tail = true;
+struct StatExtreme {
+  double value = 0;
+  int64_t col = -1;
+  bool empty = true;
 
-  void consider(int64_t col, double rhat, double ess_bulk, double ess_tail) {
-    if (!std::isnan(rhat) && (first_rhat || rhat > max_rhat)) {
-      max_rhat = rhat;
-      max_rhat_col = col;
-      first_rhat = false;
-    }
-    if (!std::isnan(ess_bulk) && (first_bulk || ess_bulk < min_ess_bulk)) {
-      min_ess_bulk = ess_bulk;
-      min_ess_bulk_col = col;
-      first_bulk = false;
-    }
-    if (!std::isnan(ess_tail) && (first_tail || ess_tail < min_ess_tail)) {
-      min_ess_tail = ess_tail;
-      min_ess_tail_col = col;
-      first_tail = false;
+  void update(bool valid, double v, int64_t c, bool want_max) {
+    if (valid && (empty || (want_max ? v > value : v < value))) {
+      value = v;
+      col = c;
+      empty = false;
     }
   }
-
-  void merge(const PartialDiag& p) {
-    if (!p.first_rhat && (first_rhat || p.max_rhat > max_rhat)) {
-      max_rhat = p.max_rhat;
-      max_rhat_col = p.max_rhat_col;
-      first_rhat = false;
-    }
-    if (!p.first_bulk && (first_bulk || p.min_ess_bulk < min_ess_bulk)) {
-      min_ess_bulk = p.min_ess_bulk;
-      min_ess_bulk_col = p.min_ess_bulk_col;
-      first_bulk = false;
-    }
-    if (!p.first_tail && (first_tail || p.min_ess_tail < min_ess_tail)) {
-      min_ess_tail = p.min_ess_tail;
-      min_ess_tail_col = p.min_ess_tail_col;
-      first_tail = false;
+  template <typename NameLookup>
+  void apply(double& dst_val, std::string& dst_name,
+             NameLookup&& name_at) const {
+    if (empty) {
+      dst_val = kNaN;
+    } else {
+      dst_val = value;
+      dst_name = name_at(col);
     }
   }
 };
+
+struct PartialDiag {
+  StatExtreme max_rhat, min_ess_bulk, min_ess_tail;
+
+  void consider(int64_t col, double rhat, double ess_bulk, double ess_tail) {
+    max_rhat.update(!std::isnan(rhat), rhat, col, true);
+    min_ess_bulk.update(!std::isnan(ess_bulk), ess_bulk, col, false);
+    min_ess_tail.update(!std::isnan(ess_tail), ess_tail, col, false);
+  }
+  void merge(const PartialDiag& p) {
+    max_rhat.update(!p.max_rhat.empty, p.max_rhat.value, p.max_rhat.col, true);
+    min_ess_bulk.update(!p.min_ess_bulk.empty, p.min_ess_bulk.value,
+                        p.min_ess_bulk.col, false);
+    min_ess_tail.update(!p.min_ess_tail.empty, p.min_ess_tail.value,
+                        p.min_ess_tail.col, false);
+  }
+  template <typename NameLookup>
+  void apply_to(FitDiagnostics& fd, NameLookup&& name_at) const {
+    max_rhat.apply(fd.max_rhat, fd.max_rhat_param, name_at);
+    min_ess_bulk.apply(fd.min_ess_bulk, fd.min_ess_bulk_param, name_at);
+    min_ess_tail.apply(fd.min_ess_tail, fd.min_ess_tail_param, name_at);
+  }
+};
+
+// Copies rows [row_off, row_off + n_rows) for tile columns [tb, tb + tile_len)
+// from chain c into destination column dst_col of each matrix in tile.
+void copy_chain_slice(const DrawSet& d, int64_t c, int64_t row_off,
+                      int64_t n_rows, int64_t tb, int64_t tile_len,
+                      Eigen::Index dst_col,
+                      std::vector<Eigen::MatrixXd>& tile) {
+  for (int64_t i = 0; i < n_rows; ++i) {
+    const double* row = d.at(c, row_off + i) + tb;
+    for (int64_t b = 0; b < tile_len; ++b)
+      tile[(size_t)b]((Eigen::Index)i, dst_col) = row[b];
+  }
+}
+
+std::vector<Eigen::MatrixXd> make_tile_mats(int64_t tile_cols,
+                                            Eigen::Index rows,
+                                            Eigen::Index cols) {
+  std::vector<Eigen::MatrixXd> mats((size_t)tile_cols);
+  for (auto& m : mats) m.resize(rows, cols);
+  return mats;
+}
 
 template <typename NameLookup>
 FitDiagnostics diagnose_draws_impl(const DrawSet& d, NameLookup&& name_at,
@@ -586,42 +580,24 @@ FitDiagnostics diagnose_draws_impl(const DrawSet& d, NameLookup&& name_at,
         WorkerScratch ws;
         const int64_t tile_cols =
             choose_tile_cols(col_end - col_begin, split_rows, split_cols);
-        std::vector<Eigen::MatrixXd> tile_split((size_t)tile_cols);
-        for (int64_t b = 0; b < tile_cols; ++b) {
-          tile_split[(size_t)b].resize(split_rows, split_cols);
-        }
+        auto tile_split = make_tile_mats(tile_cols, split_rows, split_cols);
         std::vector<uint8_t> middle_nan((size_t)tile_cols, 0);
         PartialDiag& local = partials[(size_t)t];
 
         for (int64_t tb = col_begin; tb < col_end; tb += tile_cols) {
           const int64_t tile_len = std::min(tile_cols, col_end - tb);
-          if (has_middle_draw) {
+          if (has_middle_draw)
             std::fill(middle_nan.begin(), middle_nan.begin() + tile_len, 0);
-          }
-
-          // Cache-friendly tiled extraction directly into split-chain matrices:
-          // each draw row is read sequentially for `tile_len` adjacent columns.
           for (int64_t c = 0; c < d.n_chains; ++c) {
-            for (int64_t i = 0; i < half; ++i) {
-              const double* row = d.at(c, i) + tb;
-              for (int64_t b = 0; b < tile_len; ++b) {
-                tile_split[(size_t)b]((Eigen::Index)i, (Eigen::Index)(2 * c)) =
-                    row[b];
-              }
-            }
+            copy_chain_slice(d, c, 0, half, tb, tile_len, (Eigen::Index)(2 * c),
+                             tile_split);
             if (has_middle_draw) {
               const double* mid = d.at(c, half) + tb;
-              for (int64_t b = 0; b < tile_len; ++b) {
+              for (int64_t b = 0; b < tile_len; ++b)
                 if (std::isnan(mid[b])) middle_nan[(size_t)b] = 1;
-              }
             }
-            for (int64_t i = 0; i < half; ++i) {
-              const double* row = d.at(c, tail_start + i) + tb;
-              for (int64_t b = 0; b < tile_len; ++b) {
-                tile_split[(size_t)b]((Eigen::Index)i,
-                                      (Eigen::Index)(2 * c + 1)) = row[b];
-              }
-            }
+            copy_chain_slice(d, c, tail_start, half, tb, tile_len,
+                             (Eigen::Index)(2 * c + 1), tile_split);
           }
 
           for (int64_t b = 0; b < tile_len; ++b) {
@@ -637,25 +613,7 @@ FitDiagnostics diagnose_draws_impl(const DrawSet& d, NameLookup&& name_at,
   // matches the sequential 0..n_cols-1 scan identically.
   PartialDiag merged;
   for (int64_t t = 0; t < n_threads; ++t) merged.merge(partials[(size_t)t]);
-
-  if (merged.first_rhat) {
-    fd.max_rhat = kNaN;
-  } else {
-    fd.max_rhat = merged.max_rhat;
-    fd.max_rhat_param = name_at(merged.max_rhat_col);
-  }
-  if (merged.first_bulk) {
-    fd.min_ess_bulk = kNaN;
-  } else {
-    fd.min_ess_bulk = merged.min_ess_bulk;
-    fd.min_ess_bulk_param = name_at(merged.min_ess_bulk_col);
-  }
-  if (merged.first_tail) {
-    fd.min_ess_tail = kNaN;
-  } else {
-    fd.min_ess_tail = merged.min_ess_tail;
-    fd.min_ess_tail_param = name_at(merged.min_ess_tail_col);
-  }
+  merged.apply_to(fd, name_at);
   return fd;
 }
 
@@ -738,22 +696,13 @@ std::vector<ParamSummary> summarize(const DrawSet& d,
         WorkerScratch ws;
         const int64_t tile_cols =
             choose_tile_cols(col_end - col_begin, d.n_draws, d.n_chains);
-        std::vector<Eigen::MatrixXd> tile_m((size_t)tile_cols);
-        for (int64_t b = 0; b < tile_cols; ++b) {
-          tile_m[(size_t)b].resize((Eigen::Index)d.n_draws,
-                                   (Eigen::Index)d.n_chains);
-        }
-
+        auto tile_m = make_tile_mats(tile_cols, (Eigen::Index)d.n_draws,
+                                     (Eigen::Index)d.n_chains);
         for (int64_t tb = col_begin; tb < col_end; tb += tile_cols) {
           const int64_t tile_len = std::min(tile_cols, col_end - tb);
-          for (int64_t c = 0; c < d.n_chains; ++c) {
-            for (int64_t i = 0; i < d.n_draws; ++i) {
-              const double* row = d.at(c, i) + tb;
-              for (int64_t b = 0; b < tile_len; ++b) {
-                tile_m[(size_t)b]((Eigen::Index)i, (Eigen::Index)c) = row[b];
-              }
-            }
-          }
+          for (int64_t c = 0; c < d.n_chains; ++c)
+            copy_chain_slice(d, c, 0, d.n_draws, tb, tile_len, (Eigen::Index)c,
+                             tile_m);
 
           for (int64_t b = 0; b < tile_len; ++b) {
             ParamSummary& s = out[(size_t)(tb + b)];
@@ -840,15 +789,8 @@ FitDiagnostics diagnose(const DrawSet& d,
   for (size_t i = 0; i < summary.size(); ++i)
     worst.consider((int64_t)i, summary[i].rhat, summary[i].ess_bulk,
                    summary[i].ess_tail);
-  fd.max_rhat = worst.first_rhat ? kNaN : worst.max_rhat;
-  if (!worst.first_rhat)
-    fd.max_rhat_param = summary[(size_t)worst.max_rhat_col].name;
-  fd.min_ess_bulk = worst.first_bulk ? kNaN : worst.min_ess_bulk;
-  if (!worst.first_bulk)
-    fd.min_ess_bulk_param = summary[(size_t)worst.min_ess_bulk_col].name;
-  fd.min_ess_tail = worst.first_tail ? kNaN : worst.min_ess_tail;
-  if (!worst.first_tail)
-    fd.min_ess_tail_param = summary[(size_t)worst.min_ess_tail_col].name;
+  worst.apply_to(fd,
+                 [&summary](int64_t col) { return summary[(size_t)col].name; });
   return fd;
 }
 
@@ -903,24 +845,13 @@ std::string render_summary_table(
 }
 
 std::string format_summary(const std::vector<ParamSummary>& s) {
-  const std::vector<std::string> headers = {"Mean",     "MCSE",     "StdDev",
-                                            "5%",       "50%",      "95%",
-                                            "ESS_bulk", "ESS_tail", "R_hat"};
-  std::vector<std::vector<std::string>> rows;
-  rows.reserve(s.size());
-  for (const auto& r : s) {
-    rows.push_back({r.name, fmt(r.mean), fmt(r.mcse_mean), fmt(r.sd), fmt(r.q5),
-                    fmt(r.q50), fmt(r.q95), fmt(r.ess_bulk, 0),
-                    fmt(r.ess_tail, 0), fmt(r.rhat, 3)});
-  }
-  return render_summary_table(headers, rows, false);
+  return format_summary_with(s, {});
 }
 
 std::string format_summary_with(const std::vector<ParamSummary>& s,
                                 const SummaryFormat& format) {
-  if (format.sig_figs <= 0 && format.percentiles.empty())
-    return format_summary(s);
-  const auto number = [&format](double v, int fixed_prec) {
+  const bool auto_width = format.sig_figs > 0 || !format.percentiles.empty();
+  auto number = [&format](double v, int fixed_prec) {
     if (format.sig_figs <= 0) return fmt(v, fixed_prec);
     if (std::isnan(v)) return std::string("nan");
     char buf[64];
@@ -943,19 +874,17 @@ std::string format_summary_with(const std::vector<ParamSummary>& s,
   for (const auto& r : s) {
     std::vector<std::string> row = {r.name, number(r.mean, 4),
                                     number(r.mcse_mean, 4), number(r.sd, 4)};
-    if (format.percentiles.empty()) {
+    if (format.percentiles.empty())
       for (double q : {r.q5, r.q50, r.q95}) row.push_back(number(q, 4));
-    } else {
+    else
       for (size_t i = 0; i < format.percentiles.size(); ++i)
         row.push_back(
             number(i < r.quantiles.size() ? r.quantiles[i] : kNaN, 4));
-    }
-    row.push_back(fmt(r.ess_bulk, 0));
-    row.push_back(fmt(r.ess_tail, 0));
-    row.push_back(number(r.rhat, 3));
+    row.insert(row.end(),
+               {fmt(r.ess_bulk, 0), fmt(r.ess_tail, 0), number(r.rhat, 3)});
     rows.push_back(std::move(row));
   }
-  return render_summary_table(headers, rows, true);
+  return render_summary_table(headers, rows, auto_width);
 }
 
 std::string format_diagnostics(const FitDiagnostics& d) {
@@ -964,68 +893,74 @@ std::string format_diagnostics(const FitDiagnostics& d) {
 
 DiagnosticReport diagnostic_report(const FitDiagnostics& d) {
   std::string out;
-  int problems = 0;
-  int unavailable = 0;
-  const auto line = [&out](const std::string& s) { out += s + "\n"; };
+  int problems = 0, unavailable = 0;
   char buf[512];
+  auto line = [&](const std::string& s) { out += s + "\n"; };
+  auto fixed = [](double v, int prec) {
+    char nb[64];
+    std::snprintf(nb, sizeof nb, "%.*f", prec, v);
+    return std::string(nb);
+  };
+  auto check_metric = [&](double val, bool is_bad, const char* unavail_msg,
+                          const std::string& bad_msg,
+                          const std::string& ok_msg) {
+    if (std::isnan(val)) {
+      ++unavailable;
+      line(unavail_msg);
+    } else if (is_bad) {
+      ++problems;
+      line(bad_msg);
+    } else {
+      line(ok_msg);
+    }
+  };
 
+  auto linef = [&](const char* f, auto... args) {
+    std::snprintf(buf, sizeof buf, f, args...);
+    line(buf);
+  };
   const int64_t n_total = d.n_chains * d.n_draws;
   if (!d.divergent_by_chain.empty()) {
     if (d.n_divergent > 0) {
       ++problems;
-      std::snprintf(buf, sizeof buf,
-                    "%lld of %lld transitions (%.1f%%) diverged. The "
-                    "posterior is biased: raise adapt_delta above the "
-                    "current target or reparameterize.",
-                    (long long)d.n_divergent, (long long)n_total,
-                    100.0 * (double)d.n_divergent / (double)n_total);
-      line(buf);
+      linef(
+          "%lld of %lld transitions (%.1f%%) diverged. The posterior is "
+          "biased: raise adapt_delta above the current target or "
+          "reparameterize.",
+          (long long)d.n_divergent, (long long)n_total,
+          100.0 * (double)d.n_divergent / (double)n_total);
     } else {
       line("No divergent transitions.");
     }
-
     if (d.n_max_treedepth > 0) {
       ++problems;
-      std::snprintf(buf, sizeof buf,
-                    "%lld of %lld transitions saturated the maximum "
-                    "treedepth of %d. This costs efficiency, not "
-                    "validity: raise max_depth.",
-                    (long long)d.n_max_treedepth, (long long)n_total,
-                    d.max_depth);
-      line(buf);
+      linef(
+          "%lld of %lld transitions saturated the maximum treedepth of %d. "
+          "This costs efficiency, not validity: raise max_depth.",
+          (long long)d.n_max_treedepth, (long long)n_total, d.max_depth);
     } else {
-      std::snprintf(buf, sizeof buf,
-                    "No transitions saturated the maximum treedepth of %d.",
-                    d.max_depth);
-      line(buf);
+      linef("No transitions saturated the maximum treedepth of %d.",
+            d.max_depth);
     }
 
     int bad_e = 0, missing_e = 0;
     double worst_e = 0;
-    for (size_t c = 0; c < d.ebfmi_by_chain.size(); ++c) {
-      const double e = d.ebfmi_by_chain[c];
+    for (double e : d.ebfmi_by_chain) {
       if (!std::isfinite(e)) {
         ++missing_e;
-        continue;
-      }
-      if (e < kEbfmiThreshold) {
-        if (bad_e == 0 || e < worst_e) worst_e = e;
-        ++bad_e;
+      } else if (e < kEbfmiThreshold) {
+        if (bad_e++ == 0 || e < worst_e) worst_e = e;
       }
     }
     if (bad_e > 0) {
       ++problems;
-      std::snprintf(buf, sizeof buf,
-                    "E-BFMI is below %.1f in %d of %lld chains (lowest "
-                    "%.2f). The momentum resampling is not moving the "
-                    "chain across the energy distribution, so the tails "
-                    "are explored badly; reparameterize.",
-                    kEbfmiThreshold, bad_e, (long long)d.n_chains, worst_e);
-      line(buf);
+      linef(
+          "E-BFMI is below %.1f in %d of %lld chains (lowest %.2f). The "
+          "momentum resampling is not moving the chain across the energy "
+          "distribution, so the tails are explored badly; reparameterize.",
+          kEbfmiThreshold, bad_e, (long long)d.n_chains, worst_e);
     } else if (missing_e == 0) {
-      std::snprintf(buf, sizeof buf, "E-BFMI is above %.1f in every chain.",
-                    kEbfmiThreshold);
-      line(buf);
+      linef("E-BFMI is above %.1f in every chain.", kEbfmiThreshold);
     }
     if (missing_e > 0) {
       ++unavailable;
@@ -1035,72 +970,43 @@ DiagnosticReport diagnostic_report(const FitDiagnostics& d) {
     }
   }
 
-  if (std::isnan(d.max_rhat)) {
-    ++unavailable;
-    line("R-hat is unavailable (too few draws or non-varying parameters).");
-  } else {
-    char num1[64], num2[64];
-    if (d.max_rhat > kRhatThreshold) {
-      ++problems;
-      std::snprintf(num1, sizeof num1, "%.3f", d.max_rhat);
-      std::snprintf(num2, sizeof num2, "%.2f", kRhatThreshold);
-      line(std::string("R-hat reaches ") + num1 + " (" + d.max_rhat_param +
-           "), above " + num2 +
-           ". The chains have not mixed; run longer warmup or reparameterize.");
-    } else {
-      std::snprintf(num1, sizeof num1, "%.2f", kRhatThreshold);
-      std::snprintf(num2, sizeof num2, "%.3f", d.max_rhat);
-      line(std::string("R-hat is below ") + num1 +
-           " for every parameter (worst " + num2 + ", " + d.max_rhat_param +
-           ").");
-    }
-  }
+  const std::string rhat_thr = fixed(kRhatThreshold, 2);
+  const std::string rhat_val = fixed(d.max_rhat, 3);
+  check_metric(
+      d.max_rhat, d.max_rhat > kRhatThreshold,
+      "R-hat is unavailable (too few draws or non-varying parameters).",
+      "R-hat reaches " + rhat_val + " (" + d.max_rhat_param + "), above " +
+          rhat_thr +
+          ". The chains have not mixed; run longer warmup or reparameterize.",
+      "R-hat is below " + rhat_thr + " for every parameter (worst " + rhat_val +
+          ", " + d.max_rhat_param + ").");
 
   // ESS is judged per chain, which is how the Vehtari et al. threshold is
   // stated: 100 per chain, not 100 overall.
   const double ess_floor = kEssPerChainThreshold * (double)d.n_chains;
-  if (std::isnan(d.min_ess_bulk)) {
-    ++unavailable;
-    line("Bulk ESS is unavailable (too few draws or non-varying parameters).");
-  } else {
-    char num1[64], num2[64], num3[64];
-    if (d.min_ess_bulk < ess_floor) {
-      ++problems;
-      std::snprintf(num1, sizeof num1, "%.0f", d.min_ess_bulk);
-      std::snprintf(num2, sizeof num2, "%.0f", ess_floor);
-      std::snprintf(num3, sizeof num3, "%.0f", kEssPerChainThreshold);
-      line(std::string("Bulk ESS falls to ") + num1 + " (" +
-           d.min_ess_bulk_param + "), below " + num2 + " (" + num3 +
-           " per chain). The central estimates are noisy; draw more samples.");
-    } else {
-      std::snprintf(num1, sizeof num1, "%.0f", kEssPerChainThreshold);
-      std::snprintf(num2, sizeof num2, "%.0f", d.min_ess_bulk);
-      line(std::string("Bulk ESS is at least ") + num1 +
-           " per chain for every parameter (worst " + num2 + ", " +
-           d.min_ess_bulk_param + ").");
-    }
-  }
-  if (std::isnan(d.min_ess_tail)) {
-    ++unavailable;
-    line("Tail ESS is unavailable (too few draws or non-varying parameters).");
-  } else {
-    char num1[64], num2[64];
-    if (d.min_ess_tail < ess_floor) {
-      ++problems;
-      std::snprintf(num1, sizeof num1, "%.0f", d.min_ess_tail);
-      std::snprintf(num2, sizeof num2, "%.0f", ess_floor);
-      line(std::string("Tail ESS falls to ") + num1 + " (" +
-           d.min_ess_tail_param + "), below " + num2 +
-           ". The 5% and 95% quantiles are unreliable even where the mean is "
-           "not; draw more samples.");
-    } else {
-      std::snprintf(num1, sizeof num1, "%.0f", kEssPerChainThreshold);
-      std::snprintf(num2, sizeof num2, "%.0f", d.min_ess_tail);
-      line(std::string("Tail ESS is at least ") + num1 +
-           " per chain for every parameter (worst " + num2 + ", " +
-           d.min_ess_tail_param + ").");
-    }
-  }
+  const std::string ess_thr = fixed(kEssPerChainThreshold, 0);
+  const std::string ess_flr = fixed(ess_floor, 0);
+  const std::string bulk_val = fixed(d.min_ess_bulk, 0);
+  check_metric(
+      d.min_ess_bulk, d.min_ess_bulk < ess_floor,
+      "Bulk ESS is unavailable (too few draws or non-varying parameters).",
+      "Bulk ESS falls to " + bulk_val + " (" + d.min_ess_bulk_param +
+          "), below " + ess_flr + " (" + ess_thr +
+          " per chain). The central estimates are noisy; draw more samples.",
+      "Bulk ESS is at least " + ess_thr +
+          " per chain for every parameter (worst " + bulk_val + ", " +
+          d.min_ess_bulk_param + ").");
+  const std::string tail_val = fixed(d.min_ess_tail, 0);
+  check_metric(
+      d.min_ess_tail, d.min_ess_tail < ess_floor,
+      "Tail ESS is unavailable (too few draws or non-varying parameters).",
+      "Tail ESS falls to " + tail_val + " (" + d.min_ess_tail_param +
+          "), below " + ess_flr +
+          ". The 5% and 95% quantiles are unreliable even where the mean is "
+          "not; draw more samples.",
+      "Tail ESS is at least " + ess_thr +
+          " per chain for every parameter (worst " + tail_val + ", " +
+          d.min_ess_tail_param + ").");
 
   if (problems == 0 && unavailable > 0)
     line("Diagnostics are incomplete; unavailable checks have not passed.");
@@ -1120,59 +1026,43 @@ std::string format_sampling_warnings(const std::vector<ChainProblems>& chains,
       "See https://mc-stan.org/misc/warnings for details.\n";
   const int64_t n_chains = (int64_t)chains.size();
   const int64_t total = n_chains * transitions_per_chain;
-  int64_t n_divergent = 0, n_max_treedepth = 0;
-  int64_t n_low = 0, n_undefined = 0;
+  int64_t n_divergent = 0, n_max_treedepth = 0, n_low = 0, n_undefined = 0;
   for (const auto& c : chains) {
     n_divergent += c.n_divergent;
     n_max_treedepth += c.n_max_treedepth;
-    if (std::isnan(c.ebfmi)) {
-      if (transitions_per_chain >= 3) ++n_undefined;
-    } else if (c.ebfmi < kEbfmiThreshold) {
+    if (std::isnan(c.ebfmi))
+      n_undefined += (transitions_per_chain >= 3);
+    else if (c.ebfmi < kEbfmiThreshold)
       ++n_low;
-    }
   }
   std::string out;
   char buf[256];
-  const auto percent = [&](int64_t k) {
+  auto percent = [&](int64_t k) {
     return total > 0 ? 100.0 * (double)k / (double)total : 0.0;
   };
-  if (n_divergent > 0) {
-    std::snprintf(buf, sizeof buf,
-                  "Warning: %lld of %lld (%.1f%%) transitions ended with a "
-                  "divergence.\n",
-                  (long long)n_divergent, (long long)total,
-                  percent(n_divergent));
+  auto warnf = [&](const char* f, auto... args) {
+    std::snprintf(buf, sizeof buf, f, args...);
     if (!out.empty()) out += "\n";
     out += buf;
     out += kSeeWarnings;
-  }
-  if (n_max_treedepth > 0) {
-    std::snprintf(buf, sizeof buf,
-                  "Warning: %lld of %lld (%.1f%%) transitions hit the maximum "
-                  "treedepth limit of %d.\n",
-                  (long long)n_max_treedepth, (long long)total,
-                  percent(n_max_treedepth), max_depth);
-    if (!out.empty()) out += "\n";
-    out += buf;
-    out += kSeeWarnings;
-  }
-  if (n_undefined > 0) {
-    std::snprintf(buf, sizeof buf,
-                  "Warning: %lld of %lld chains have a NaN E-BFMI.\n",
-                  (long long)n_undefined, (long long)n_chains);
-    if (!out.empty()) out += "\n";
-    out += buf;
-    out += kSeeWarnings;
-  }
-  if (n_low > 0) {
-    std::snprintf(buf, sizeof buf,
-                  "Warning: %lld of %lld chains had an E-BFMI less than "
-                  "%.1f.\n",
-                  (long long)n_low, (long long)n_chains, kEbfmiThreshold);
-    if (!out.empty()) out += "\n";
-    out += buf;
-    out += kSeeWarnings;
-  }
+  };
+  if (n_divergent > 0)
+    warnf(
+        "Warning: %lld of %lld (%.1f%%) transitions ended with a "
+        "divergence.\n",
+        (long long)n_divergent, (long long)total, percent(n_divergent));
+  if (n_max_treedepth > 0)
+    warnf(
+        "Warning: %lld of %lld (%.1f%%) transitions hit the maximum "
+        "treedepth limit of %d.\n",
+        (long long)n_max_treedepth, (long long)total, percent(n_max_treedepth),
+        max_depth);
+  if (n_undefined > 0)
+    warnf("Warning: %lld of %lld chains have a NaN E-BFMI.\n",
+          (long long)n_undefined, (long long)n_chains);
+  if (n_low > 0)
+    warnf("Warning: %lld of %lld chains had an E-BFMI less than %.1f.\n",
+          (long long)n_low, (long long)n_chains, kEbfmiThreshold);
   return out;
 }
 
