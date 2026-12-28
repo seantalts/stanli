@@ -186,48 +186,26 @@ size_t kernel_call_ops(const Module& m) {
 // pullback expressions the graph kernels and the register programs use
 // (UnaryRule, through table_value_of and table_pullback_of).
 namespace {
-constexpr double kOrdinalLogHalf = -0.693147180559945309417232121458176568;
-
 // Share one out-of-line copy of the scalar helpers across the ordinal ops so
 // stanlir_interp.cpp stays well within the code-size budget while keeping
 // exp_tab inline in the hot value/tail paths.
 [[gnu::noinline]] double ordinal_log1p_unit_signed(double u) noexcept {
-  if (std::fabs(u) < block_math::kLog1pTinyMax)
-    return block_math::log1p_tiny(u);
-  const double u1 = 1.0 + u;
-  return block_math::log_tab_core<true>(u1, u - (u1 - 1.0));
+  return ordinal_log1p_unit_signed_inline(u);
 }
 
 [[gnu::noinline]] double ordinal_expm1(double x) noexcept {
   return block_math::expm1_scalar(x);
 }
 
-struct DoubleOrdinalOps {
-  double abs(double x) const noexcept { return std::fabs(x); }
-  double neg(double x) const noexcept { return -x; }
-  double sub(double a, double b) const noexcept { return a - b; }
-  double constant(double c) const noexcept { return c; }
-  double exp(double x) const noexcept { return block_math::exp_tab(x); }
-  double log1p(double u) const noexcept { return ordinal_log1p_unit_signed(u); }
-  double expm1(double x) const noexcept { return ordinal_expm1(x); }
-  double select_lt_zero(double x, double t, double f) const noexcept {
-    return x < 0.0 ? t : f;
-  }
-  template <typename HotFn, typename ColdFn>
-  double branch_le_max_abs(double a, double max_abs, HotFn&& hot_fn,
-                           ColdFn&& cold_fn) const {
-    return a <= max_abs ? hot_fn() : cold_fn();
-  }
-  template <typename HotFn, typename ColdFn>
-  double branch_le_zero(double y, HotFn&& hot_fn, ColdFn&& cold_fn) const {
-    return y <= 0.0 ? hot_fn() : cold_fn();
-  }
-  template <typename TailFn, typename NormFn>
-  double branch_lt_cutoff(double y, double cutoff, TailFn&& tail_fn,
-                          NormFn&& norm_fn) const {
-    return y < cutoff ? tail_fn() : norm_fn();
+struct OutOfLineLog1p {
+  double operator()(double u) const noexcept {
+    return ordinal_log1p_unit_signed(u);
   }
 };
+struct OutOfLineExpm1 {
+  double operator()(double x) const noexcept { return ordinal_expm1(x); }
+};
+using DoubleOrdinalOps = OrdinalDoubleOps<OutOfLineLog1p, OutOfLineExpm1>;
 
 double ordinal_log_inv_logit_impl(double x) noexcept {
   DoubleOrdinalOps ops;
@@ -245,10 +223,9 @@ double ordinal_log1m_inv_logit(double x) noexcept {
 }
 
 double ordinal_log1m_exp(double x) noexcept {
-  if (!(x >= -block_math::kExpTabMaxAbs && x <= 0.0))
-    return UnaryRule<OP_LOG1M_EXP>::value(x);
-  if (x > kOrdinalLogHalf) return std::log(-std::expm1(x));
-  return ordinal_log1p_unit_signed(-block_math::exp_tab(x));
+  DoubleOrdinalOps ops;
+  return log1m_exp_value_ops(ops, x, block_math::kExpTabMaxAbs,
+                             UnaryRule<OP_LOG1M_EXP>::value);
 }
 
 [[gnu::noinline]] double ordinal_log_inv_logit_slope(double y) noexcept {
@@ -261,10 +238,11 @@ double ordinal_log1m_inv_logit_slope(double y) noexcept {
 }
 
 double ordinal_log1m_exp_delta(double x, double seed) noexcept {
-  if (!(x >= -block_math::kExpTabMaxAbs && x < 0.0))
-    return UnaryRule<OP_LOG1M_EXP>::delta(x, 0.0, seed);
-  if (x < -37.0) return -(seed * block_math::exp_tab(x));
-  return -(seed / ordinal_expm1(-x));
+  DoubleOrdinalOps ops;
+  return log1m_exp_delta_ops(
+      ops, x, seed, block_math::kExpTabMaxAbs, [](double v, double sv) {
+        return UnaryRule<OP_LOG1M_EXP>::delta(v, 0.0, sv);
+      });
 }
 
 double table_value(uint32_t opcode, double x) {

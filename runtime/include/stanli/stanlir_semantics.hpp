@@ -56,6 +56,62 @@ double ordinal_log_inv_logit_slope(double y) noexcept;
 double ordinal_log1m_inv_logit_slope(double y) noexcept;
 double ordinal_log1m_exp_delta(double x, double seed) noexcept;
 
+// Shared ordinal helpers parameterized by log1p/expm1 policy so the
+// interpreter keeps out-of-line cold-size helpers while the JIT's vector table
+// helpers inline them cleanly with identical bit semantics.
+STANLI_BLOCK_ALWAYS_INLINE double ordinal_log1p_unit_signed_inline(
+    double u) noexcept {
+  if (std::fabs(u) < block_math::kLog1pTinyMax)
+    return block_math::log1p_tiny(u);
+  const double u1 = 1.0 + u;
+  return block_math::log_tab_core<true>(u1, u - (u1 - 1.0));
+}
+
+template <typename Log1pOp, typename Expm1Op>
+struct OrdinalDoubleOps {
+  Log1pOp log1p_op;
+  Expm1Op expm1_op;
+  double abs(double x) const noexcept { return std::fabs(x); }
+  double neg(double x) const noexcept { return -x; }
+  double mul(double a, double b) const noexcept { return a * b; }
+  double div(double a, double b) const noexcept { return a / b; }
+  double sub(double a, double b) const noexcept { return a - b; }
+  double constant(double c) const noexcept { return c; }
+  double exp(double x) const noexcept { return block_math::exp_tab(x); }
+  double log1p(double u) const noexcept { return log1p_op(u); }
+  double expm1(double x) const noexcept { return expm1_op(x); }
+  double std_log_neg_expm1(double x) const noexcept {
+    return std::log(-std::expm1(x));
+  }
+  double select_lt_zero(double x, double t, double f) const noexcept {
+    return x < 0.0 ? t : f;
+  }
+  template <typename HotFn, typename ColdFn>
+  double branch_le_max_abs(double a, double max_abs, HotFn&& h,
+                           ColdFn&& c) const {
+    return a <= max_abs ? h() : c();
+  }
+  template <typename HotFn, typename ColdFn>
+  double branch_le_zero(double y, HotFn&& h, ColdFn&& c) const {
+    return y <= 0.0 ? h() : c();
+  }
+  template <typename TailFn, typename NormFn>
+  double branch_lt_cutoff(double y, double cut, TailFn&& t, NormFn&& n) const {
+    return y < cut ? t() : n();
+  }
+  template <typename HotFn, typename ColdFn>
+  double branch_in_neg_range(double x, double max_abs, bool open_zero,
+                             HotFn&& h, ColdFn&& c) const {
+    const bool in =
+        open_zero ? (x >= -max_abs && x < 0.0) : (x >= -max_abs && x <= 0.0);
+    return in ? h() : c();
+  }
+  template <typename HiFn, typename LoFn>
+  double branch_gt_log_half(double x, HiFn&& hi, LoFn&& lo) const {
+    return x > stan::math::LOG_HALF ? hi() : lo();
+  }
+};
+
 template <>
 inline double table_value_of<OP_LOG_INV_LOGIT>(double x) {
   return ordinal_log_inv_logit(x);
