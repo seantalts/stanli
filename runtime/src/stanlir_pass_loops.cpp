@@ -194,10 +194,15 @@ bool lp_fresh_producer_body_ok(const Module& m, const vector<OpId>& ops,
 struct ValSpan {
   const ValueId* p = nullptr;
   size_t n = 0;
+  ValueId buf[4]{};
   ValSpan() = default;
-  ValSpan(std::initializer_list<ValueId> l) : p(l.begin()), n(l.size()) {}
+  ValSpan(ValueId a) : n(1), buf{a} {}
+  ValSpan(ValueId a, ValueId b) : n(2), buf{a, b} {}
+  ValSpan(ValueId a, ValueId b, ValueId c) : n(3), buf{a, b, c} {}
+  ValSpan(ValueId a, ValueId b, ValueId c, ValueId d) : n(4), buf{a, b, c, d} {}
   ValSpan(const std::vector<ValueId>& v) : p(v.data()), n(v.size()) {}
   ValSpan(const ValueId* ptr, size_t len) : p(ptr), n(len) {}
+  const ValueId* data() const { return p ? p : buf; }
 };
 [[gnu::noinline]] OpId lp_add_op(Module& m, OpKind kind, uint16_t sub,
                                  ValSpan ins, ValSpan outs, uint32_t aux = 0,
@@ -211,9 +216,9 @@ struct ValSpan {
   op.n_in = (uint16_t)ins.n;
   op.n_out = (uint16_t)outs.n;
   op.first_in = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), ins.p, ins.p + ins.n);
+  m.operands.insert(m.operands.end(), ins.data(), ins.data() + ins.n);
   op.first_out = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), outs.p, outs.p + outs.n);
+  m.operands.insert(m.operands.end(), outs.data(), outs.data() + outs.n);
   return m.add_op(op);
 }
 [[gnu::noinline]] OpId lp_const_op_for(Module& m, ValueId y, const double* x) {
