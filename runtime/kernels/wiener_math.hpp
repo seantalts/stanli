@@ -79,6 +79,8 @@
 #undef STANLI_UNDEF_PRIM_FUN
 #endif
 
+#include <stanli/block_math_prim.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -91,6 +93,36 @@
 namespace stanli {
 namespace wiener {
 namespace {
+
+// Bit-identical to C99 std::fmax/std::fmin without libm PLT calls on x86-64
+// while keeping single-instruction fmaxnm/fminnm on ARM64 and AVX-512.
+[[gnu::always_inline]] inline double wiener_fmax(double a, double b) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__)
+  return std::fmax(a, b);
+#else
+  if (a > b) return a;
+  if (b > a) return b;
+  if (a == b) return (a == 0.0 && std::signbit(a)) ? b : a;
+  return std::isnan(a) ? b : a;
+#endif
+}
+
+[[gnu::always_inline]] inline double wiener_fmin(double a, double b) noexcept {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX512F__)
+  return std::fmin(a, b);
+#else
+  if (a < b) return a;
+  if (b < a) return b;
+  if (a == b) return (a == 0.0 && std::signbit(b)) ? b : a;
+  return std::isnan(a) ? b : a;
+#endif
+}
+
+// Inline exp for guaranteed small-t FixedCubature hot paths, falling back
+// to std::exp for subnormal arguments (d < -700).
+[[gnu::always_inline]] inline double wiener_exp_neg_fast(double d) noexcept {
+  return d >= -700.0 ? block_math::exp_tab(d) : std::exp(d);
+}
 
 // Counts integrand evaluations, for tests and probes.
 struct CubatureStats {
@@ -131,7 +163,7 @@ double hcubature(const F& integrand, const ParsTuple& pars, const int dim,
   int numevals = evals_per_box;
   int64_t boxes = 1;
   auto done = [&](double e, double v) {
-    return e <= std::fmax(reqRelError * std::fabs(v), reqAbsError);
+    return e <= wiener_fmax(reqRelError * std::fabs(v), reqAbsError);
   };
   auto finish = [&](double value) {
     if (stats) {
@@ -252,14 +284,14 @@ double wiener4_lpdf(double y, double alpha, double tau, double beta,
   const double one_over_pi_times_sqrt_x = 1.0 / pi() * sqrt_x;
   double kl = one_over_pi_times_sqrt_x;
   if (PI_TIMES_WIENER_ERR * x < 1)
-    kl = std::fmax(
+    kl = wiener_fmax(
         kl,
         std::sqrt(-2.0 * SQRT_PI * (LOG_PI_LOG_WIENER_ERR + log_x)) / sqrt_x);
   const double tmp_expr0 = TWO_TIMES_SQRT_TWO_PI_TIMES_WIENER_ERR * sqrt_x;
   double ks = 2.0;
   if (tmp_expr0 < 1)
-    ks = std::fmax(2.0 + sqrt_x * std::sqrt(-2 * std::log(tmp_expr0)),
-                   sqrt_x + 1.0);
+    ks = wiener_fmax(2.0 + sqrt_x * std::sqrt(-2 * std::log(tmp_expr0)),
+                     sqrt_x + 1.0);
   // d tmp / dx and d tmp / d(1 - beta), and the sum whose log is taken.
   double tmp_x = 0, tmp_u = 0, series = 0;
   if (ks < kl) {
@@ -501,14 +533,14 @@ struct Wiener5Base {
   const bool dg = density || grad_w;
   const double n1 =
       (std::sqrt((density ? 2.0 : 3.0) * b.y_asq) + b.one_m_w) * 0.5;
-  const double u = std::fmin(
+  const double u = wiener_fmin(
       dg ? -1.0 : -3.0,
       (dg ? kDC : kGC) + (dg ? 2.0 : 4.0) * b.log_y_asq + 2.0 * error);
   const double arg =
       -(dg ? 1.0 : 3.0) * b.y_asq * (u - std::sqrt(-2.0 * u - 2.0));
   if (arg <= 0.0) return std::ceil(n1);
   const double n2 = 0.5 * (std::sqrt(arg) + (grad_w ? b.one_m_w : -b.one_m_w));
-  return std::ceil(std::fmax(n1, n2));
+  return std::ceil(wiener_fmax(n1, n2));
 }
 
 [[gnu::always_inline]] inline double wiener5_n_large_fast(
@@ -519,21 +551,21 @@ struct Wiener5Base {
     const double n1 = 1.0 / (kPi * std::sqrt(b.y_asq));
     const double two_l = -2.0 * (stan::math::LOG_PI + b.log_y_asq + error);
     const double n2 = two_l >= 0.0 ? std::sqrt(two_l / (kPiSq * b.y_asq)) : 0.0;
-    return std::ceil(std::fmax(n1, n2));
+    return std::ceil(wiener_fmax(n1, n2));
   }
   static const double kWC =
       std::log(4.0) - std::log(9.0) + 2.0 * stan::math::LOG_PI;
   static const double kGC = std::log(3.0) - std::log(5.0) + stan::math::LOG_PI;
   const double n1 = std::sqrt((grad_w ? 2.0 : 3.0) / b.y_asq) / kPi;
   const double u =
-      std::fmin(-1.0, grad_w ? (kWC + 3.0 * b.log_y_asq + 2.0 * error)
-                             : (kGC + 2.0 * b.log_y_asq + error));
+      wiener_fmin(-1.0, grad_w ? (kWC + 3.0 * b.log_y_asq + 2.0 * error)
+                               : (kGC + 2.0 * b.log_y_asq + error));
   const double d = -(u - std::sqrt(-2.0 * u - 2.0));
   const double arg = grad_w ? d : (2.0 / kPiSq / b.y_asq) * d;
   const double n2 =
       arg > 0.0 ? (grad_w ? std::sqrt(arg / b.y_asq) / kPi : std::sqrt(arg))
                 : n1;
-  return std::ceil(std::fmax(n1, n2));
+  return std::ceil(wiener_fmax(n1, n2));
 }
 
 // Evaluates small-t series in factored linear space (exp(t0) * (sp - sn)) to
@@ -543,7 +575,7 @@ struct Wiener5Base {
 inline bool wiener5_small_t_linear(double y_asq, double q, double n_d,
                                    double n_g, double& t0_out, double& lin_d,
                                    double& lin_g) noexcept {
-  const double n_max = std::fmax(n_d, n_g);
+  const double n_max = wiener_fmax(n_d, n_g);
   if (!(q >= 1e-10 && q < 1.0 && n_max >= 1.0 && n_max < 1e4 &&
         n_max == std::floor(n_max)))
     return false;
@@ -557,22 +589,23 @@ inline bool wiener5_small_t_linear(double y_asq, double q, double n_d,
   auto can_prune = [&](double w, double d) {
     if (d < -746.0) return true;
     if (!(w > x_peak && d < -50.0)) return false;
-    const double sref = (n_d > 0.0 && n_g > 0.0) ? std::fmin(sp1, sp3)
+    const double sref = (n_d > 0.0 && n_g > 0.0) ? wiener_fmin(sp1, sp3)
                         : n_d > 0.0              ? sp1
                                                  : sp3;
     const double poly = n_g > 0.0 ? (w * w * w) : w;
     return poly <= 1e4 * sref;
   };
   double k_cur = 1.0;
-  auto step = [&](double w, double d, double& s1, double& s3, bool& done) {
-    if (can_prune(w, d)) {
-      done = true;
-      return;
-    }
-    const double e = std::exp(d);
-    if (k_cur <= n_d) s1 += w * e;
-    if (k_cur <= n_g) s3 += (w * w * w) * e;
-  };
+  auto step = [&](double w, double d, double& s1, double& s3, bool& done)
+                  __attribute__((always_inline)) {
+                    if (can_prune(w, d)) {
+                      done = true;
+                      return;
+                    }
+                    const double e = wiener_exp_neg_fast(d);
+                    if (k_cur <= n_d) s1 += w * e;
+                    if (k_cur <= n_g) s3 += (w * w * w) * e;
+                  };
   for (; k_cur <= n_max && !(p_done && m_done); k_cur += 1.0) {
     if (!p_done)
       step(q + 2.0 * k_cur, -4.0 * k_cur * (k_cur + q) * s, sp1, sp3, p_done);
@@ -698,9 +731,10 @@ inline double wiener5_density_fast_pre(const Wiener5Base& b, double log_err,
                              lin_g)) {
     const double ld_base = pref + t0;
     if constexpr (NaturalScale)
-      if (ld_base > -700.0 && ld_base < 700.0) return lin_d * std::exp(ld_base);
+      if (ld_base > -700.0 && ld_base < 700.0)
+        return lin_d * block_math::exp_tab(ld_base);
     const double ld = ld_base + std::log(lin_d);
-    return NaturalScale ? std::exp(ld) : ld;
+    return NaturalScale ? block_math::exp_scalar(ld) : ld;
   }
   const double res =
       wiener5_log_sum_exp_fast_impl(true, b.y_asq, b.one_m_w, n_small, n_large)
@@ -740,7 +774,7 @@ inline double wiener5_grad_ta_fast(double y, double a, double v, double w,
   const double n_large = wiener5_n_large_fast(b, false, false, log_error);
   const double lead = IsT ? (dp1 - 1.5 / b.y) : (dp1 + 1.0 / b.a);
   const double err_ld = std::log(
-      std::fmax(std::fabs(lead), std::fabs(IsT ? dp1 : (dp1 - 2.0 / b.a))));
+      wiener_fmax(std::fabs(lead), std::fabs(IsT ? dp1 : (dp1 - 2.0 / b.a))));
   const double lg_s =
       IsT ? (b.log_error_term - b.two_log_a - 1.5 * stan::math::LOG_TWO -
              stan::math::LOG_SQRT_PI - 3.5 * b.log_y_asq)
@@ -759,8 +793,9 @@ inline double wiener5_grad_ta_fast(double y, double a, double v, double w,
                             stan::math::LOG_SQRT_PI - 1.5 * b.log_y_asq + t0;
         const double lg_b = lg_s + t0;
         if (ld_b > -700.0 && ld_b < 700.0 && lg_b > -700.0 && lg_b < 700.0) {
-          const double term = lin_g * std::exp(lg_b);
-          return lead * (lin_d * std::exp(ld_b)) + (IsT ? term : -term);
+          const double term = lin_g * block_math::exp_tab(lg_b);
+          return lead * (lin_d * block_math::exp_tab(ld_b)) +
+                 (IsT ? term : -term);
         }
       }
     }
@@ -784,7 +819,8 @@ inline double wiener5_grad_ta_fast(double y, double a, double v, double w,
 }
 
 inline double wiener5_grad_w_fast_base(const Wiener5Base& b, double v,
-                                       double sv, double log_err) noexcept {
+                                       double sv, double log_err,
+                                       bool fast_small_t = false) noexcept {
   const double q = b.one_m_w, sv_sqr = sv * sv;
   const double pref_grad_w =
       (-b.a * v - (b.a * b.a) * sv_sqr * q) / (1.0 + sv_sqr * b.y);
@@ -794,19 +830,19 @@ inline double wiener5_grad_w_fast_base(const Wiener5Base& b, double v,
   double raw = 0.0, draw_dw = 0.0;
   if (2.0 * n_sd <= n_ld) {
     const int n_small = static_cast<int>(
-        std::fmax(n_sd, wiener5_n_small_fast(b, false, true, log_error)));
+        wiener_fmax(n_sd, wiener5_n_small_fast(b, false, true, log_error)));
     const double two_y = 2.0 * b.y_asq, max_log = -(q * q) / two_y;
     for (int k = -n_small; k <= n_small; ++k) {
       const double z = q + 2.0 * static_cast<double>(k), z2 = z * z;
       const double d = -z2 / two_y - max_log;
       if (d < -746.0) continue;
-      const double e = std::exp(d);
+      const double e = fast_small_t ? wiener_exp_neg_fast(d) : std::exp(d);
       raw += z * e;
       draw_dw += (z2 / b.y_asq - 1.0) * e;
     }
   } else {
     const int n_large = static_cast<int>(
-        std::fmax(n_ld, wiener5_n_large_fast(b, false, true, log_error)));
+        wiener_fmax(n_ld, wiener5_n_large_fast(b, false, true, log_error)));
     static constexpr double kPi = stan::math::pi();
     const double half_pi2_y = 0.5 * (kPi * kPi) * b.y_asq;
     for (int k = 1; k <= n_large; ++k) {
@@ -841,7 +877,7 @@ inline double call6(Fn7 fn, double y, double a, double v, double w, double s,
       const Wiener5Base b = wiener5_make_base(y, a, v, w, s);
       const double g =
           fn == Fn7::W5GradW
-              ? wiener5_grad_w_fast_base(b, v, s, log_error)
+              ? wiener5_grad_w_fast_base(b, v, s, log_error, fast_small_t)
               : (fn == Fn7::W5GradV
                      ? smi::wiener5_grad_v<false>(y, a, v, w, s, log_error)
                      : smi::wiener5_grad_sv<false>(y, a, v, w, s, log_error));
@@ -1042,7 +1078,7 @@ inline void wiener7_init_box(double y, double t0, double sv, double sw,
     xmin[0] = -1;
     xmax[0] = 1;
   }
-  if (st0 != 0) xmax[dim - 1] = std::fmin(1.0, (y - t0) / st0);
+  if (st0 != 0) xmax[dim - 1] = wiener_fmin(1.0, (y - t0) / st0);
 }
 
 // One observation of wiener_lpdf(y | a, t0, w, v, sv, sw, st0, precision)
