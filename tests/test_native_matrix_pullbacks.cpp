@@ -1,6 +1,7 @@
 // Differential checks against the previously used nested Stan Math tape.
 #include "expect.hpp"
 
+#include "../runtime/kernels/matrix_exp_impl.hpp"
 #include <stanli/dense_blas.hpp>
 #include <stanli/eigen_instances.hpp>
 #include <stanli/gp_dist_table.hpp>
@@ -2790,6 +2791,89 @@ static void test_eigen_dgemm_into() {
   }
 }
 
+static void test_matrix_exp_3x3_block_and_getrs() {
+  using namespace stanli;
+  ScratchArena arena;
+  std::mt19937_64 rng(4646ULL);
+  std::uniform_real_distribution<double> udist(-3.0, 3.0);
+  int used_block = 0;
+  double max_rel = 0.0;
+  auto check_mat = [&](const double a[9], const char* tag, bool expect_ok) {
+    double fast[9]{}, pade[9]{};
+    Eigen::Map<const Mat> am(a, 3, 3);
+    Eigen::Map<Mat> fm(fast, 3, 3), pm(pade, 3, 3);
+    const bool ok = matrix_exp_detail::matrix_exp_3x3_block_fwd(a, fast);
+    if (expect_ok) expect_true(tag, ok);
+    matrix_exp_detail::matrix_exp_pade_fwd(&arena, am, pm);
+    if (ok) {
+      ++used_block;
+      expect_true("mexp3 block zero upper", fast[3] == 0.0 && fast[6] == 0.0);
+      const double scale = std::max(1.0, pm.cwiseAbs().maxCoeff());
+      for (int i = 0; i < 9; ++i) {
+        if (i == 3 || i == 6) continue;
+        const double denom =
+            std::max({1e-12 * scale, std::abs(pade[i]), std::abs(fast[i])});
+        const double rel = std::abs(fast[i] - pade[i]) / denom;
+        if (rel > max_rel) max_rel = rel;
+        if (rel > 1e-10) {
+          std::printf("FAIL %s i=%d fast=%.17g pade=%.17g rel=%.3e\n", tag, i,
+                      fast[i], pade[i], rel);
+          expect_true(tag, false);
+        }
+      }
+    }
+  };
+  // PK-shaped (real eig), complex eig, zero coupling, near-singular, extremes.
+  const double pk[9] = {-1.2, 1.2, 0.0, 0.0, -0.7, 0.5, 0.0, 0.3, -0.3};
+  check_mat(pk, "mexp3 block pk", true);
+  const double cplx[9] = {-0.5, 0.4, -0.3, 0.0, -0.2, 1.5, 0.0, -1.5, -0.2};
+  check_mat(cplx, "mexp3 block complex", true);
+  const double zero_u[9] = {-0.8, 0.0, 0.0, 0.0, -0.2, 0.5, 0.0, 0.3, -0.4};
+  check_mat(zero_u, "mexp3 block u==0", true);
+  const double near_sing[9] = {-1.0, 1.0, 0.5, 0.0, -1.0 + 1e-9,
+                               0.0,  0.0, 0.0, -2.0};
+  check_mat(near_sing, "mexp3 near singular", false);
+  const double big_a[9] = {705.0, 1.0, 0.0, 0.0, -1.0, 0.5, 0.0, 0.3, -0.3};
+  expect_true("mexp3 big a fallback",
+              !matrix_exp_detail::matrix_exp_3x3_block_fwd(big_a, nullptr));
+  for (int t = 0; t < 1000; ++t) {
+    double a[9] = {udist(rng), udist(rng), udist(rng), 0.0,       udist(rng),
+                   udist(rng), 0.0,        udist(rng), udist(rng)};
+    check_mat(a, "mexp3 block rand", false);
+  }
+  expect_true("mexp3 block random hit rate", used_block > 500);
+  // getrs_3x3 exact parity vs small_getrs across trans=false/true + pivoting.
+  for (int t = 0; t < 50; ++t) {
+    double lu[9], rhs1[9], rhs2[9];
+    int64_t piv[3]{};
+    for (int i = 0; i < 9; ++i) {
+      lu[i] = udist(rng) + (i % 4 == 0 ? 4.0 : 0.0);
+      rhs1[i] = rhs2[i] = udist(rng);
+    }
+    const int info = matrix_exp_detail::small_getrf(3, lu, piv);
+    expect_true("getrf 3x3 nonsing", info == 0);
+    for (bool tr : {false, true}) {
+      std::copy_n(rhs2, 9, rhs1);
+      matrix_exp_detail::getrs_3x3(tr, lu, piv, rhs1);
+      matrix_exp_detail::small_getrs(tr, 3, lu, piv, rhs2);
+      for (int i = 0; i < 9; ++i)
+        check(rhs1[i], rhs2[i], "getrs_3x3 vs small_getrs", true);
+    }
+  }
+  // Tiny diagonal triggers portable::getrs fallback cleanly.
+  {
+    double lu[9] = {1e-300, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    int64_t piv[3] = {0, 1, 2};
+    double r1[9] = {1e-300, 2.0, 3.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};
+    double r2[9];
+    std::copy_n(r1, 9, r2);
+    matrix_exp_detail::getrs_3x3(false, lu, piv, r1);
+    dense_blas::portable::getrs(false, 3, 3, lu, 3, piv, r2, 3);
+    for (int i = 0; i < 9; ++i) check(r1[i], r2[i], "getrs_3x3 fallback", true);
+  }
+  std::printf("mexp3 block: used=%d max_rel=%.3e\n", used_block, max_rel);
+}
+
 int main(int argc, char** argv) {
   // Optional local UBSan diagnostic: the pinned Stan Math blocked routine
   // itself binds an empty Eigen block reference at its final panel. The
@@ -3163,6 +3247,7 @@ int main(int argc, char** argv) {
   test_gemm_tri_variants_and_nonfinite();
   test_midsize_linalg_parity();
   test_eigen_dgemm_into();
+  test_matrix_exp_3x3_block_and_getrs();
 
   return finish("test_native_matrix_pullbacks");
 }
