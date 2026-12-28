@@ -244,11 +244,7 @@ inline double fast_lgamma_scalar(double x) noexcept {
       if (k >= s) z *= y + (s - 1);
     return r + bm::log_tab_core<false>(z, 0.0);
   }
-  const double t = bm::log_tab_core<false>(x, 0.0);
-  const double z = 1.0 / x, y = z * z;
-  const double w =
-      mt::kLgammaW[0] + z * mf::horner_plain<mt::kLgammaW, 1, 1, 6>(ops, y);
-  return (x - 0.5) * (t - 1.0) + w;
+  return bm::lgamma_lane_big(x);
 }
 
 inline double fast_inv_logit_scalar(double x) noexcept {
