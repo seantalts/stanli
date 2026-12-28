@@ -183,22 +183,11 @@ class X64Emitter final : public Emitter {
       as_.mov_rr(bytes == 8, d, s);  // a 32-bit mov zero-extends
   }
   void mem_rw(bool load, int r, const Mem& m, int cls, int bytes) {
-    if (cls == 0) {
-      if (load)
-        as_.load(bytes == 8, r, m);
-      else
-        as_.store(bytes == 8, m, r);
-    } else if (bytes == 8) {
-      if (load)
-        as_.movsd_load(r, m);
-      else
-        as_.movsd_store(m, r);
-    } else {
-      if (load)
-        as_.movupd_load(r, m, bytes >= 32);
-      else
-        as_.movupd_store(m, r, bytes >= 32);
-    }
+    if (cls == 0)
+      return load ? as_.load(bytes == 8, r, m) : as_.store(bytes == 8, m, r);
+    if (bytes == 8) return load ? as_.movsd_load(r, m) : as_.movsd_store(m, r);
+    load ? as_.movupd_load(r, m, bytes >= 32)
+         : as_.movupd_store(m, r, bytes >= 32);
   }
   void xmm_save_restore(bool store, int reg, int32_t off) {
     const Mem m = mem(RSP, off);
@@ -369,19 +358,21 @@ void X64Emitter::prologue(int32_t outgoing) {
   frame_ = off + (k & 1 ? 8 : 0);
   const bool win = t_.abi == Abi::Win64;
   const bool probe = frame_ >= 4096;
-  if (probe && win) {
-    // __chkstk's walk: touch each page below rsp, top down, before any
-    // stack pointer change (no unwind codes needed yet).
-    const int32_t total = 8 + 8 * k + frame_;
-    as_.lea(R11, mem(RSP, -total));
-    as_.mov_rr(true, RAX, RSP);
+  const auto probe_pages = [&](int reg, int32_t span, bool move_sp) {
+    as_.lea(R11, mem(RSP, -span));
+    if (!move_sp) as_.mov_rr(true, reg, RSP);
     const int top = as_.label();
     as_.bind(top);
-    as_.alu_ri(SUB, true, RAX, 4096);
-    as_.test_m32(mem(RAX, 0), RAX);
-    as_.alu_rr(CMP, true, RAX, R11);
+    as_.alu_ri(SUB, true, reg, 4096);
+    as_.test_m32(mem(reg, 0), RAX);
+    as_.alu_rr(CMP, true, reg, R11);
     as_.jcc(CC_A, top);
-  }
+    if (move_sp) as_.mov_rr(true, RSP, R11);
+  };
+  if (probe && win)
+    // __chkstk's walk: touch each page below rsp, top down, before any
+    // stack pointer change (no unwind codes needed yet).
+    probe_pages(RAX, 8 + 8 * k + frame_, false);
   as_.push(RBP);
   unwind_code(UWOP_PUSH_NONVOL, RBP);
   as_.mov_rr(true, RBP, RSP);
@@ -389,19 +380,10 @@ void X64Emitter::prologue(int32_t outgoing) {
     as_.push(r);
     unwind_code(UWOP_PUSH_NONVOL, (uint8_t)r);
   }
-  if (probe && !win) {
-    // Move rsp down one page at a time, touching each page.
-    as_.lea(R11, mem(RSP, -frame_));
-    const int top = as_.label();
-    as_.bind(top);
-    as_.alu_ri(SUB, true, RSP, 4096);
-    as_.test_m32(mem(RSP, 0), RAX);
-    as_.alu_rr(CMP, true, RSP, R11);
-    as_.jcc(CC_A, top);
-    as_.mov_rr(true, RSP, R11);
-  } else if (frame_ > 0) {
+  if (probe && !win)
+    probe_pages(RSP, frame_, true);
+  else if (frame_ > 0)
     as_.alu_ri(SUB, true, RSP, frame_);
-  }
   if (frame_ > 0) {
     if (frame_ <= 128)
       unwind_code(UWOP_ALLOC_SMALL, (uint8_t)((frame_ - 8) / 8));
@@ -562,7 +544,7 @@ void X64Emitter::int_binop(uint32_t id, const Inst& in) {
 }
 
 void X64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool l) {
-  if (t == Type::I32 || t == Type::I64) return int_binop(id, in);
+  if (is_int_scalar(t)) return int_binop(id, in);
   if (in.op == Op::Shl || in.op == Op::Lshr) {  // i64v, constant count
     const int a = F(in.a, 0), d = D(id, 1);
     const int s = (int)(fn_->const_bits(in.b) & 63),
@@ -592,7 +574,7 @@ void X64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool l) {
 void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
   const Type st = I(in.a).type;
   const Cond c = (Cond)in.aux;
-  if (st == Type::I32 || st == Type::I64) {
+  if (is_int_scalar(st)) {
     int_cmp(in);
     const int d = D(id, 0);
     setcc(int_cc(c), d);
@@ -604,33 +586,14 @@ void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
     const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 0);
     const bool swap = c == Cond::Lt || c == Cond::Le;
     as_.sse(P_66, M_0F, 0x2E, swap ? b : a, -1, swap ? a : b, nullptr);
-    switch (c) {
-      case Cond::Eq:
-        as_.setcc(CC_NP, RCX);
-        as_.setcc(CC_E, d);
-        as_.alu_rr(AND, false, d, RCX);
-        as_.movzx8(d, d);
-        break;
-      case Cond::Ne:
-        as_.setcc(CC_P, RCX);
-        as_.setcc(CC_NE, d);
-        as_.alu_rr(OR, false, d, RCX);
-        as_.movzx8(d, d);
-        break;
-      case Cond::Lt:
-      case Cond::Gt:
-        setcc(CC_A, d);
-        break;
-      case Cond::Le:
-      case Cond::Ge:
-        setcc(CC_AE, d);
-        break;
-      case Cond::Ord:
-        setcc(CC_NP, d);
-        break;
-      default:
-        setcc(CC_P, d);
-        break;  // Uno
+    if (c == Cond::Eq || c == Cond::Ne) {
+      const bool eq = c == Cond::Eq;
+      as_.setcc(eq ? CC_NP : CC_P, RCX);
+      as_.setcc(eq ? CC_E : CC_NE, d);
+      as_.alu_rr(eq ? AND : OR, false, d, RCX);
+      as_.movzx8(d, d);
+    } else {
+      setcc(f64_cc(c), d);
     }
     return W(id, d);
   }
@@ -668,61 +631,35 @@ void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
 }
 
 void X64Emitter::emit_select(uint32_t id, const Inst& in, Type t) {
-  if (fused_cmp(in.a)) {
-    // The compare, then a cmov or the branch that the Select makes
-    // anyway, on its flags. The compare reads its operands before the
-    // Select writes d.
-    const Inst& ci = I(in.a);
-    cmp_flags(ci);
-    if (t == Type::I32 || t == Type::I64) {
-      const CC cc = I(ci.a).type == Type::F64 ? f64_cc((Cond)ci.aux)
-                                              : int_cc((Cond)ci.aux);
-      const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
-      if (d == a) {
-        as_.cmov((CC)(cc ^ 1u), true, d, b);
-      } else {
-        if (d != b) as_.mov_rr(true, d, b);  // flags survive mov
-        as_.cmov(cc, true, d, a);
-      }
-      return W(id, d);
-    }
-    const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
-    const int skip = as_.label();
-    if (d == a) {
-      cmp_jump(ci, true, skip);
-      as_.movapd(d, b, wide_);
-    } else {
-      if (d != b) as_.movapd(d, b, wide_);
-      cmp_jump(ci, false, skip);
-      as_.movapd(d, a, wide_);
-    }
-    as_.bind(skip);
-    return W(id, d);
-  }
-  const int cnd = G(in.a, 0);
-  if (t == Type::I32 || t == Type::I64) {
+  const bool fused = fused_cmp(in.a);
+  if (fused)
+    cmp_flags(I(in.a));
+  else
+    as_.test_rr(false, G(in.a, 0), G(in.a, 0));
+  if (is_int_scalar(t)) {
+    const CC cc = !fused                           ? CC_NE
+                  : I(I(in.a).a).type == Type::F64 ? f64_cc((Cond)I(in.a).aux)
+                                                   : int_cc((Cond)I(in.a).aux);
     const int a = G(in.b, 1), b = G(in.c, 2), d = D(id, 0);
-    as_.test_rr(false, cnd, cnd);
     if (d == a) {
-      as_.cmov(CC_E, true, d, b);
+      as_.cmov((CC)(cc ^ 1u), true, d, b);
     } else {
-      as_.mov_rr(true, d, b);  // flags survive mov
-      as_.cmov(CC_NE, true, d, a);
+      if (d != b || !fused) as_.mov_rr(true, d, b);  // flags survive mov
+      as_.cmov(cc, true, d, a);
     }
     return W(id, d);
   }
   const int a = F(in.b, 1), b = F(in.c, 2), d = D(id, 1);
   const int skip = as_.label();
-  as_.test_rr(false, cnd, cnd);
+  const auto j = [&](bool tv) {
+    fused ? cmp_jump(I(in.a), tv, skip) : as_.jcc(tv ? CC_NE : CC_E, skip);
+  };
   if (d == a) {
-    as_.jcc(CC_NE, skip);
+    j(true);
     as_.movapd(d, b, wide_);
-  } else if (d == b) {
-    as_.jcc(CC_E, skip);
-    as_.movapd(d, a, wide_);
   } else {
-    as_.movapd(d, b, wide_);
-    as_.jcc(CC_E, skip);
+    if (d != b) as_.movapd(d, b, wide_);
+    j(false);
     as_.movapd(d, a, wide_);
   }
   as_.bind(skip);
@@ -739,21 +676,19 @@ void X64Emitter::emit_vgather(uint32_t id, const Inst& in, Type t) {
     as_.movapd(tmp, idx, t_.vex);
     idx = tmp;
   }
-  if (t_.avx512) {
-    as_.mov_ri(RAX, 0xFF);
-    as_.kmovw_kr(1, RAX);
+  if (t_.avx512 || t_.avx2) {
     const Mem m = mem_idx(base, idx, in.aux, disp);
-    as_.evexop(P_66, M_0F38, true, 2, t == Type::F64V ? 0x93 : 0x91, dst, 0, 0,
-               &m, 0, 1, false, 8, /*vsib=*/true);
-    return W(id, dst);
-  }
-  if (t_.avx2) {
-    const int mask = scratch(1, 2);
-    as_.vexop(P_66, M_0F, false, true, 0x76, mask, mask, mask, nullptr,
-              0);  // vpcmpeqd all-ones mask
-    const Mem m = mem_idx(base, idx, in.aux, disp);
-    as_.vexop(P_66, M_0F38, true, true, t == Type::F64V ? 0x93 : 0x91, dst,
-              mask, 0, &m, 0);
+    const uint8_t op = t == Type::F64V ? 0x93 : 0x91;
+    if (t_.avx512) {
+      as_.mov_ri(RAX, 0xFF);
+      as_.kmovw_kr(1, RAX);
+      as_.evexop(P_66, M_0F38, true, 2, op, dst, 0, 0, &m, 0, 1, false, 8,
+                 /*vsib=*/true);
+    } else {
+      const int mask = scratch(1, 2);
+      as_.vexop(P_66, M_0F, false, true, 0x76, mask, mask, mask, nullptr, 0);
+      as_.vexop(P_66, M_0F38, true, true, op, dst, mask, 0, &m, 0);
+    }
     return W(id, dst);
   }
   const int gtmp = scratch(0, 1);
@@ -796,22 +731,15 @@ void X64Emitter::emit_vselect(uint32_t id, const Inst& in, Type t, bool l) {
   // (free, or a's copy). When d aliases m or b, the scratch register
   // of that operand is free (it is in a register).
   const int d = L(id).kind == Loc::Reg ? L(id).reg : scratch(1, 1);
-  if (d != m && d != b) {
-    as_.movapd(d, a);
-    as_.sse(P_66, M_0F, 0x57, d, -1, b, nullptr);
-    as_.sse(P_66, M_0F, 0x54, d, -1, m, nullptr);
-    as_.sse(P_66, M_0F, 0x57, d, -1, b, nullptr);
+  const int tmp = d != m && d != b ? d : d == b ? scratch(1, 2) : scratch(1, 0);
+  as_.movapd(tmp, a);
+  as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
+  as_.sse(P_66, M_0F, 0x54, tmp, -1, m, nullptr);
+  if (d == b) {
+    as_.sse(P_66, M_0F, 0x57, d, -1, tmp, nullptr);
   } else {
-    const int tmp = d == b ? scratch(1, 2) : scratch(1, 0);
-    as_.movapd(tmp, a);
     as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
-    as_.sse(P_66, M_0F, 0x54, tmp, -1, m, nullptr);
-    if (d == b) {
-      as_.sse(P_66, M_0F, 0x57, d, -1, tmp, nullptr);
-    } else {
-      as_.sse(P_66, M_0F, 0x57, tmp, -1, b, nullptr);
-      as_.movapd(d, tmp);
-    }
+    if (d != tmp) as_.movapd(d, tmp);
   }
   return W(id, d);
 }
@@ -973,7 +901,7 @@ void X64Emitter::inst(uint32_t id) {
     case Op::Ashr:
       return emit_binop(id, in, t, l);
     case Op::Neg:
-      if (t == Type::I32 || t == Type::I64) {
+      if (is_int_scalar(t)) {
         const int d = D(id, 0);
         gload(d, in.a);
         as_.neg(t == Type::I64, d);
@@ -982,10 +910,9 @@ void X64Emitter::inst(uint32_t id) {
       [[fallthrough]];
     case Op::Abs: {
       const int a = F(in.a, 0), d = D(id, 1);
-      if (in.op == Op::Neg)
-        bin_lit(0x57, d, a, 0x8000000000000000ull, l);
-      else
-        bin_lit(0x54, d, a, 0x7FFFFFFFFFFFFFFFull, l);
+      const bool neg = in.op == Op::Neg;
+      bin_lit(neg ? 0x57 : 0x54, d, a,
+              neg ? 0x8000000000000000ull : 0x7FFFFFFFFFFFFFFFull, l);
       return W(id, d);
     }
     case Op::Sqrt: {
