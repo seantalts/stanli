@@ -848,7 +848,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
   auto slice_ext = [&](ValueId orig) -> ValueId {
     if (const uint64_t* p = sliced_ext.find(orig.v))
       return ValueId{static_cast<uint32_t>(*p)};
-    const Type& ot = m.type(orig);
+    const Type ot = m.type(orig);
     const int64_t c = (ot.rank == 2 && ot.dims[0] == plan.N)
                           ? ot.dims[1]
                           : ot.size() / plan.N;
