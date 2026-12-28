@@ -284,12 +284,104 @@ inline void normalize_pow2(M& m, int* shift) {
   *shift += k;
 }
 
+inline bool all_finite4(const double* p) noexcept {
+  return std::isfinite(p[0]) && std::isfinite(p[1]) && std::isfinite(p[2]) &&
+         std::isfinite(p[3]);
+}
+inline bool any_nan4(const double* p) noexcept {
+  return std::isnan(p[0]) || std::isnan(p[1]) || std::isnan(p[2]) ||
+         std::isnan(p[3]);
+}
+
+inline double scale_exp_pow2(double e, int* shift) noexcept {
+  int eshift = 0;
+  (void)std::frexp(e, &eshift);
+  *shift += eshift;
+  return std::ldexp(e, -eshift);
+}
+
+struct Eig2x2 {
+  double e1, e2, dd, p1_00, p1_11, inv;
+};
+
+// Distinct real eigenvalues lam1,2 = mu +- delta (delta = sqrt(z) >= 1) with
+// Vieta-stabilized roots to avoid catastrophic cancellation.
+inline Eig2x2 spectral_2x2(double a, double c, double b, double d,
+                           double half_diff, double bc, double z) noexcept {
+  const double delta = std::sqrt(z);
+  const double mu = 0.5 * (a + d);
+  const double bc_err = std::fma(-b, c, bc);
+  const double det = std::fma(a, d, -bc) + bc_err;
+  double lam1 = mu + delta, lam2 = mu - delta;
+  if (std::isfinite(det)) {
+    if (mu >= 0.0 && lam1 != 0.0)
+      lam2 = det / lam1;
+    else if (mu < 0.0 && lam2 != 0.0)
+      lam1 = det / lam2;
+  }
+  const double e1 = std::exp(lam1), e2 = std::exp(lam2);
+  const double dd = e1 * (-std::expm1(-2.0 * delta)) / (2.0 * delta);
+  const double inv = 1.0 / (2.0 * delta);
+  const double p1_00 = half_diff >= 0.0
+                           ? 0.5 + half_diff * inv
+                           : bc / (2.0 * delta * (delta - half_diff));
+  const double p1_11 = half_diff >= 0.0
+                           ? bc / (2.0 * delta * (delta + half_diff))
+                           : 0.5 - half_diff * inv;
+  return {e1, e2, dd, p1_00, p1_11, inv};
+}
+
+inline bool exp_2x2_series_fwd(double half_diff, double c, double b, double mu,
+                               double z, bool strict, double* out) noexcept {
+  double f0, f1, f1p;
+  exp_2x2_coefs(z, &f0, &f1, &f1p);
+  const double e = std::exp(mu);
+  if (strict && (std::abs(mu) >= 700.0 || !std::isfinite(e) ||
+                 !(e >= std::numeric_limits<double>::min()) ||
+                 !std::isfinite(f0) || !std::isfinite(f1)))
+    return false;
+  const double ef1 = e * f1;
+  const double r[4] = {e * (f0 + f1 * half_diff), ef1 * c, ef1 * b,
+                       e * (f0 - f1 * half_diff)};
+  if (strict ? !all_finite4(r) : any_nan4(r)) return false;
+  std::copy_n(r, 4, out);
+  return true;
+}
+
+inline bool exp_2x2_series_bwd(double half_diff, double c, double b, double mu,
+                               double z, const double* g_in, bool strict,
+                               double* adj) noexcept {
+  double f0, f1, f1p;
+  exp_2x2_coefs(z, &f0, &f1, &f1p);
+  double e = std::exp(mu);
+  if (strict &&
+      (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(f1p) ||
+       std::abs(mu) >= 700.0 || !std::isfinite(e) ||
+       !(e >= std::numeric_limits<double>::min())))
+    return false;
+  Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
+  int shift = 0;
+  normalize_pow2(gs, &shift);
+  if (strict || (std::isfinite(e) && e > 0.0)) e = scale_exp_pow2(e, &shift);
+  const double* g = gs.data();
+  const double g00 = g[0], g10 = g[1], g01 = g[2], g11 = g[3];
+  const double gd = g00 - g11, s = g00 + g11;
+  const double t = half_diff * gd + b * g01 + c * g10;
+  const double mu_b = e * (f0 * s + f1 * t);
+  const double z_b = e * (0.5 * f1 * s + f1p * t);
+  const double ef1 = e * f1;
+  const double hd_b = 2 * half_diff * z_b + ef1 * gd;
+  const double r[4] = {0.5 * mu_b + 0.5 * hd_b, z_b * b + ef1 * g10,
+                       z_b * c + ef1 * g01, 0.5 * mu_b - 0.5 * hd_b};
+  if (any_nan4(r)) return false;
+  for (int i = 0; i < 4; ++i) adj[i] += std::ldexp(r[i], shift);
+  return true;
+}
+
 inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
   // Column-major: m = {a, c, b, d} for [[a, b], [c, d]].
+  if (!all_finite4(m)) return false;
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
-      !std::isfinite(d))
-    return false;
   if (b == 0.0 && c == 0.0) {
     out[0] = std::exp(a);
     out[1] = 0.0;
@@ -297,95 +389,31 @@ inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
     out[3] = std::exp(d);
     return true;
   }
-  const double half_diff = 0.5 * (a - d);
-  const double bc = b * c;
-  const double kMinNorm = std::numeric_limits<double>::min();
+  const double half_diff = 0.5 * (a - d), bc = b * c;
+  constexpr double kMinNorm = std::numeric_limits<double>::min();
   if (b != 0.0 && c != 0.0 && !(std::abs(bc) >= kMinNorm)) return false;
   const double z = half_diff * half_diff + bc;
   if (!std::isfinite(z) || !(z > 0.0)) return false;
-  double r00, r10, r01, r11;
-  if (z >= 1.0) {
-    // Spectral form exp(A) = e1 P1 + e2 P2 with Vieta-stabilized eigenvalues
-    // to avoid catastrophic cancellation in delta*cosh - (a-d)*sinh when
-    // eigenvalues are far apart (e.g. diag(100, 0) or skewed 2x2 matrices).
-    const double delta = std::sqrt(z);
-    const double mu = 0.5 * (a + d);
-    const double bc_err = std::fma(-b, c, bc);
-    const double det = std::fma(a, d, -bc) + bc_err;
-    double lam1 = mu + delta, lam2 = mu - delta;
-    if (std::isfinite(det)) {
-      if (mu >= 0.0 && lam1 != 0.0)
-        lam2 = det / lam1;
-      else if (mu < 0.0 && lam2 != 0.0)
-        lam1 = det / lam2;
-    }
-    const double e1 = std::exp(lam1), e2 = std::exp(lam2);
-    const double dd = e1 * (-std::expm1(-2.0 * delta)) / (2.0 * delta);
-    const double inv = 1.0 / (2.0 * delta);
-    double p1_00, p1_11;
-    if (half_diff >= 0.0) {
-      p1_00 = 0.5 + half_diff * inv;
-      p1_11 = bc / (2.0 * delta * (delta + half_diff));
-    } else {
-      p1_00 = bc / (2.0 * delta * (delta - half_diff));
-      p1_11 = 0.5 - half_diff * inv;
-    }
-    if (b != 0.0 && c != 0.0 &&
-        !(std::abs(p1_00) >= kMinNorm && std::abs(p1_11) >= kMinNorm))
-      return false;
-    r00 = e1 * p1_00 + e2 * p1_11;
-    r11 = e1 * p1_11 + e2 * p1_00;
-    r10 = c * dd;
-    r01 = b * dd;
-  } else {
-    double f0, f1, f1p;
-    exp_2x2_coefs(z, &f0, &f1, &f1p);
-    const double mu = 0.5 * (a + d);
-    const double e = std::exp(mu);
-    const double ef1 = e * f1;
-    r00 = e * (f0 + f1 * half_diff);
-    r10 = ef1 * c;
-    r01 = ef1 * b;
-    r11 = e * (f0 - f1 * half_diff);
-  }
-  if (std::isnan(r00) || std::isnan(r10) || std::isnan(r01) || std::isnan(r11))
+  if (z < 1.0)
+    return exp_2x2_series_fwd(half_diff, c, b, 0.5 * (a + d), z, false, out);
+  const Eig2x2 s = spectral_2x2(a, c, b, d, half_diff, bc, z);
+  if (b != 0.0 && c != 0.0 &&
+      !(std::abs(s.p1_00) >= kMinNorm && std::abs(s.p1_11) >= kMinNorm))
     return false;
-  out[0] = r00;
-  out[1] = r10;
-  out[2] = r01;
-  out[3] = r11;
+  const double r[4] = {s.e1 * s.p1_00 + s.e2 * s.p1_11, c * s.dd, b * s.dd,
+                       s.e1 * s.p1_11 + s.e2 * s.p1_00};
+  if (any_nan4(r)) return false;
+  std::copy_n(r, 4, out);
   return true;
 }
 
 inline bool matrix_exp_2x2_complex_fwd(const double* m, double* out) {
+  if (!all_finite4(m)) return false;
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
-      !std::isfinite(d))
-    return false;
   const double half_diff = 0.5 * (a - d);
   const double z = half_diff * half_diff + b * c;
   if (!std::isfinite(z) || std::abs(z) > 1e12) return false;
-  double f0, f1, f1p;
-  exp_2x2_coefs(z, &f0, &f1, &f1p);
-  const double mu = 0.5 * (a + d);
-  const double e = std::exp(mu);
-  if (std::abs(mu) >= 700.0 || !std::isfinite(e) ||
-      !(e >= std::numeric_limits<double>::min()) || !std::isfinite(f0) ||
-      !std::isfinite(f1))
-    return false;
-  const double ef1 = e * f1;
-  const double r00 = e * (f0 + f1 * half_diff);
-  const double r10 = ef1 * c;
-  const double r01 = ef1 * b;
-  const double r11 = e * (f0 - f1 * half_diff);
-  if (!std::isfinite(r00) || !std::isfinite(r10) || !std::isfinite(r01) ||
-      !std::isfinite(r11))
-    return false;
-  out[0] = r00;
-  out[1] = r10;
-  out[2] = r01;
-  out[3] = r11;
-  return true;
+  return exp_2x2_series_fwd(half_diff, c, b, 0.5 * (a + d), z, true, out);
 }
 
 // The reverse of the forward's 2 x 2 closed form. Returns false, with no
@@ -395,10 +423,8 @@ inline bool matrix_exp_2x2_complex_fwd(const double* m, double* out) {
 inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
                                double* adj) {
   // Column-major: m = {a, c, b, d} for [[a, b], [c, d]].
+  if (!all_finite4(m)) return false;
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
-      !std::isfinite(d))
-    return false;
   if (b == 0.0 && c == 0.0) {
     const double e0 = std::exp(a), e1 = std::exp(d);
     const double dd = (a == d)  ? e0
@@ -413,86 +439,37 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
     adj[3] += g_in[3] * e1;
     return true;
   }
-  // The pullback is linear in G, so a G near the double range limits runs
-  // scaled by a power of 2 (1e308 I overflowed g00 + g11).
-  const double half_diff = 0.5 * (a - d);
-  const double bc = b * c;
-  const double kMinNorm = std::numeric_limits<double>::min();
+  const double half_diff = 0.5 * (a - d), bc = b * c;
+  constexpr double kMinNorm = std::numeric_limits<double>::min();
   if (b != 0.0 && c != 0.0 && !(std::abs(bc) >= kMinNorm)) return false;
   const double z = half_diff * half_diff + bc;
   if (!std::isfinite(z) || !(z > 0.0)) return false;
+  if (z < 1.0)
+    return exp_2x2_series_bwd(half_diff, c, b, 0.5 * (a + d), z, g_in, false,
+                              adj);
+  // The pullback is linear in G, so a G near the double range limits runs
+  // scaled by a power of 2 (1e308 I overflowed g00 + g11).
   Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
   int shift = 0;
   normalize_pow2(gs, &shift);
-  const double* g = gs.data();
-  const double g00 = g[0], g10 = g[1], g01 = g[2], g11 = g[3];
-  Eigen::Matrix2d r;
-  if (z >= 1) {
-    // Distinct real eigenvalues lam1,2 = mu +- delta, delta = sqrt(z) >= 1.
-    // Use the spectral form exp(A) = e1 P1 + e2 P2 to avoid cancellation when
-    // eigenvalues are far apart.
-    const double delta = std::sqrt(z);
-    const double mu = 0.5 * (a + d);
-    const double bc_err = std::fma(-b, c, bc);
-    const double det = std::fma(a, d, -bc) + bc_err;
-    double lam1 = mu + delta, lam2 = mu - delta;
-    if (std::isfinite(det)) {
-      if (mu >= 0)
-        lam2 = det / lam1;
-      else
-        lam1 = det / lam2;
-    }
-    double e1 = std::exp(lam1), e2 = std::exp(lam2);
-    double dd = e1 * (-std::expm1(-2 * delta)) / (2 * delta);
-    // Keep exp(lam1) near unity so multiplying by normalized G and P1/P2
-    // cannot overflow when lam1 ~ 708 and G was scaled up from a tiny seed.
-    if (std::isfinite(e1) && e1 > 0) {
-      int eshift = 0;
-      (void)std::frexp(e1, &eshift);
-      e1 = std::ldexp(e1, -eshift);
-      e2 = std::ldexp(e2, -eshift);
-      dd = std::ldexp(dd, -eshift);
-      shift += eshift;
-    }
-    const double inv = 1 / (2 * delta);
-    Eigen::Matrix2d p1;
-    if (half_diff >= 0) {
-      p1(0, 0) = 0.5 + half_diff * inv;
-      p1(1, 1) = bc / (2 * delta * (delta + half_diff));
-    } else {
-      p1(0, 0) = bc / (2 * delta * (delta - half_diff));
-      p1(1, 1) = 0.5 - half_diff * inv;
-    }
-    p1(0, 1) = b * inv;
-    p1(1, 0) = c * inv;
-    Eigen::Matrix2d p2;
-    p2 << p1(1, 1), -p1(0, 1), -p1(1, 0), p1(0, 0);
-    const Eigen::Matrix2d q1 = p1.transpose(), q2 = p2.transpose();
-    r = e1 * (q1 * gs * q1) + e2 * (q2 * gs * q2) +
-        dd * (q1 * gs * q2 + q2 * gs * q1);
-  } else {
-    double f0, f1, f1p;
-    exp_2x2_coefs(z, &f0, &f1, &f1p);
-    double e = std::exp(0.5 * (a + d));
-    if (std::isfinite(e) && e > 0) {
-      int eshift = 0;
-      (void)std::frexp(e, &eshift);
-      e = std::ldexp(e, -eshift);
-      shift += eshift;
-    }
-    const double gd = g00 - g11;
-    const double s = g00 + g11;
-    const double t = half_diff * gd + b * g01 + c * g10;
-    const double mu_b = e * (f0 * s + f1 * t);
-    const double z_b = e * (0.5 * f1 * s + f1p * t);
-    const double ef1 = e * f1;
-    const double hd_b = 2 * half_diff * z_b + ef1 * gd;
-    r << 0.5 * mu_b + 0.5 * hd_b, z_b * c + ef1 * g01, z_b * b + ef1 * g10,
-        0.5 * mu_b - 0.5 * hd_b;
+  Eig2x2 s = spectral_2x2(a, c, b, d, half_diff, bc, z);
+  // Keep exp(lam1) near unity so multiplying by normalized G and P1/P2
+  // cannot overflow when lam1 ~ 708 and G was scaled up from a tiny seed.
+  if (std::isfinite(s.e1) && s.e1 > 0.0) {
+    int eshift = 0;
+    (void)std::frexp(s.e1, &eshift);
+    s.e1 = std::ldexp(s.e1, -eshift);
+    s.e2 = std::ldexp(s.e2, -eshift);
+    s.dd = std::ldexp(s.dd, -eshift);
+    shift += eshift;
   }
-  if (std::isnan(r.data()[0]) || std::isnan(r.data()[1]) ||
-      std::isnan(r.data()[2]) || std::isnan(r.data()[3]))
-    return false;
+  Eigen::Matrix2d p1, p2;
+  p1 << s.p1_00, b * s.inv, c * s.inv, s.p1_11;
+  p2 << s.p1_11, -p1(0, 1), -p1(1, 0), s.p1_00;
+  const Eigen::Matrix2d q1 = p1.transpose(), q2 = p2.transpose();
+  const Eigen::Matrix2d r = s.e1 * (q1 * gs * q1) + s.e2 * (q2 * gs * q2) +
+                            s.dd * (q1 * gs * q2 + q2 * gs * q1);
+  if (any_nan4(r.data())) return false;
   for (int i = 0; i < 4; ++i) adj[i] += std::ldexp(r.data()[i], shift);
   return true;
 }
@@ -502,49 +479,12 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
 // non-finite inputs, extreme |z|, or underflowing/overflowing exp(mu).
 inline bool matrix_exp_2x2_complex_bwd(const double* m, const double* g_in,
                                        double* adj) {
+  if (!all_finite4(m)) return false;
   const double a = m[0], c = m[1], b = m[2], d = m[3];
-  if (!std::isfinite(a) || !std::isfinite(b) || !std::isfinite(c) ||
-      !std::isfinite(d))
-    return false;
   const double half_diff = 0.5 * (a - d);
   const double z = half_diff * half_diff + b * c;
   if (!std::isfinite(z) || std::abs(z) > 1e12) return false;
-  double f0, f1, f1p;
-  exp_2x2_coefs(z, &f0, &f1, &f1p);
-  if (!std::isfinite(f0) || !std::isfinite(f1) || !std::isfinite(f1p))
-    return false;
-  const double mu = 0.5 * (a + d);
-  double e = std::exp(mu);
-  if (std::abs(mu) >= 700.0 || !std::isfinite(e) ||
-      !(e >= std::numeric_limits<double>::min()))
-    return false;
-  Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
-  int shift = 0;
-  normalize_pow2(gs, &shift);
-  int eshift = 0;
-  (void)std::frexp(e, &eshift);
-  e = std::ldexp(e, -eshift);
-  shift += eshift;
-  const double* g = gs.data();
-  const double g00 = g[0], g10 = g[1], g01 = g[2], g11 = g[3];
-  const double gd = g00 - g11;
-  const double s = g00 + g11;
-  const double t = half_diff * gd + b * g01 + c * g10;
-  const double mu_b = e * (f0 * s + f1 * t);
-  const double z_b = e * (0.5 * f1 * s + f1p * t);
-  const double ef1 = e * f1;
-  const double hd_b = 2 * half_diff * z_b + ef1 * gd;
-  const double r0 = 0.5 * mu_b + 0.5 * hd_b;
-  const double r1 = z_b * b + ef1 * g10;
-  const double r2 = z_b * c + ef1 * g01;
-  const double r3 = 0.5 * mu_b - 0.5 * hd_b;
-  if (std::isnan(r0) || std::isnan(r1) || std::isnan(r2) || std::isnan(r3))
-    return false;
-  adj[0] += std::ldexp(r0, shift);
-  adj[1] += std::ldexp(r1, shift);
-  adj[2] += std::ldexp(r2, shift);
-  adj[3] += std::ldexp(r3, shift);
-  return true;
+  return exp_2x2_series_bwd(half_diff, c, b, 0.5 * (a + d), z, g_in, true, adj);
 }
 
 template <bool TransA, bool TransB>
@@ -624,28 +564,23 @@ inline double col_l1_norm(const double* a, int64_t n) {
   return best;
 }
 
+template <bool Add = false>
 inline void pade_lincomb2(double* dst, size_t nn, double c1, const double* m1,
                           double c2, const double* m2) {
-  for (size_t i = 0; i < nn; ++i) dst[i] = c1 * m1[i] + c2 * m2[i];
+  for (size_t i = 0; i < nn; ++i) {
+    const double v = c1 * m1[i] + c2 * m2[i];
+    dst[i] = Add ? dst[i] + v : v;
+  }
 }
 
-inline void pade_axpy_lincomb2(double* dst, size_t nn, double c1,
-                               const double* m1, double c2, const double* m2) {
-  for (size_t i = 0; i < nn; ++i) dst[i] += c1 * m1[i] + c2 * m2[i];
-}
-
+template <bool Add = false>
 inline void pade_lincomb3(double* dst, size_t nn, double c1, const double* m1,
                           double c2, const double* m2, double c3,
                           const double* m3) {
-  for (size_t i = 0; i < nn; ++i)
-    dst[i] = (c1 * m1[i] + c2 * m2[i]) + c3 * m3[i];
-}
-
-inline void pade_axpy_lincomb3(double* dst, size_t nn, double c1,
-                               const double* m1, double c2, const double* m2,
-                               double c3, const double* m3) {
-  for (size_t i = 0; i < nn; ++i)
-    dst[i] += (c1 * m1[i] + c2 * m2[i]) + c3 * m3[i];
+  for (size_t i = 0; i < nn; ++i) {
+    const double v = (c1 * m1[i] + c2 * m2[i]) + c3 * m3[i];
+    dst[i] = Add ? dst[i] + v : v;
+  }
 }
 
 inline void pade_add_diag(double* m, int64_t n, double d) {
@@ -707,13 +642,13 @@ inline PadeState pade_setup(ScratchMark& mark, const CMapM& a_in,
     pade_lincomb3(st.t1_ptr, st.nn, b[13], st.p_ptrs[3], b[11], st.p_ptrs[2],
                   b[9], st.p_ptrs[1]);
     dgemm_sq(st.tmp_ptr, st.n, st.p_ptrs[3], false, st.t1_ptr, false);
-    pade_axpy_lincomb3(st.tmp_ptr, st.nn, b[7], st.p_ptrs[3], b[5],
-                       st.p_ptrs[2], b[3], st.p_ptrs[1]);
+    pade_lincomb3<true>(st.tmp_ptr, st.nn, b[7], st.p_ptrs[3], b[5],
+                        st.p_ptrs[2], b[3], st.p_ptrs[1]);
     pade_lincomb3(st.t2_ptr, st.nn, b[12], st.p_ptrs[3], b[10], st.p_ptrs[2],
                   b[8], st.p_ptrs[1]);
     dgemm_sq(st.v_ptr, st.n, st.p_ptrs[3], false, st.t2_ptr, false);
-    pade_axpy_lincomb3(st.v_ptr, st.nn, b[6], st.p_ptrs[3], b[4], st.p_ptrs[2],
-                       b[2], st.p_ptrs[1]);
+    pade_lincomb3<true>(st.v_ptr, st.nn, b[6], st.p_ptrs[3], b[4], st.p_ptrs[2],
+                        b[2], st.p_ptrs[1]);
   } else {
     for (size_t i = 0; i < st.nn; ++i) {
       st.tmp_ptr[i] = b[3] * st.p_ptrs[1][i];
@@ -836,9 +771,9 @@ inline void matrix_exp_pade_bwd(ScratchArena* arena, const CMapM& a_in,
     double* t2_b = u_b;
     dgemm_sq(t1_b, n, st.p_ptrs[3], true, tmp_b, false);
     dgemm_sq(t2_b, n, st.p_ptrs[3], true, v_b, false);
-    pade_axpy_lincomb2(pb_ptrs[3], nn, b[13], t1_b, b[12], t2_b);
-    pade_axpy_lincomb2(pb_ptrs[2], nn, b[11], t1_b, b[10], t2_b);
-    pade_axpy_lincomb2(pb_ptrs[1], nn, b[9], t1_b, b[8], t2_b);
+    pade_lincomb2<true>(pb_ptrs[3], nn, b[13], t1_b, b[12], t2_b);
+    pade_lincomb2<true>(pb_ptrs[2], nn, b[11], t1_b, b[10], t2_b);
+    pade_lincomb2<true>(pb_ptrs[1], nn, b[9], t1_b, b[8], t2_b);
   }
   // p[j] = p[j-1] A2 for j >= 2.
   for (int j = st.top; j >= 2; --j) {
@@ -867,9 +802,7 @@ inline bool matrix_exp_3x3_block_fwd(const double* m, double* out) {
   const double disc = (b[0] - b[3]) * (b[0] - b[3]) + 4.0 * b[2] * b[1];
   const bool ok2 =
       disc > 0 ? matrix_exp_2x2_fwd(b, e) : matrix_exp_2x2_complex_fwd(b, e);
-  if (!ok2 || !std::isfinite(e[0]) || !std::isfinite(e[1]) ||
-      !std::isfinite(e[2]) || !std::isfinite(e[3]))
-    return false;
+  if (!ok2 || !all_finite4(e)) return false;
   double w0 = 0.0, w1 = 0.0;
   if (u0 != 0.0 || u1 != 0.0) {
     const double m00 = b[0] - a, m10 = b[1], m01 = b[2], m11 = b[3] - a;
@@ -881,36 +814,33 @@ inline bool matrix_exp_3x3_block_fwd(const double* m, double* out) {
       return false;
     constexpr double kMinNorm = std::numeric_limits<double>::min();
     const double idet = 1.0 / det;
-    const double s00 = m11 * idet, s01 = -m01 * idet;
-    const double s10 = -m10 * idet, s11 = m00 * idet;
-    if ((m11 != 0.0 && !(std::abs(s00) >= kMinNorm)) ||
-        (m01 != 0.0 && !(std::abs(s01) >= kMinNorm)) ||
-        (m10 != 0.0 && !(std::abs(s10) >= kMinNorm)) ||
-        (m00 != 0.0 && !(std::abs(s11) >= kMinNorm)))
+    const double s[4] = {m11 * idet, -m10 * idet, -m01 * idet, m00 * idet};
+    if ((m11 != 0.0 && !(std::abs(s[0]) >= kMinNorm)) ||
+        (m10 != 0.0 && !(std::abs(s[1]) >= kMinNorm)) ||
+        (m01 != 0.0 && !(std::abs(s[2]) >= kMinNorm)) ||
+        (m00 != 0.0 && !(std::abs(s[3]) >= kMinNorm)))
       return false;
-    const double x0 = s00 * u0 + s01 * u1;
-    const double x1 = s10 * u0 + s11 * u1;
+    const double x0 = s[0] * u0 + s[2] * u1;
+    const double x1 = s[1] * u0 + s[3] * u1;
     w0 = (e[0] - ea) * x0 + e[2] * x1;
     w1 = e[1] * x0 + (e[3] - ea) * x1;
     const double b0 =
         (std::abs(e[0]) + ea) * std::abs(x0) + std::abs(e[2]) * std::abs(x1);
     const double b1 =
         std::abs(e[1]) * std::abs(x0) + (std::abs(e[3]) + ea) * std::abs(x1);
-    const bool ok0 =
-        b0 >= kMinNorm
-            ? (std::abs(w0) >= 1e-3 * b0 && std::abs(w0) >= kMinNorm)
-            : (b0 == 0.0 && (u0 == 0.0 || m11 == 0.0) &&
-               (u1 == 0.0 || m01 == 0.0) && (e[2] == 0.0 || x1 == 0.0));
-    const bool ok1 =
-        b1 >= kMinNorm
-            ? (std::abs(w1) >= 1e-3 * b1 && std::abs(w1) >= kMinNorm)
-            : (b1 == 0.0 && (u0 == 0.0 || m10 == 0.0) &&
-               (u1 == 0.0 || m00 == 0.0) && (e[1] == 0.0 || x0 == 0.0));
-    if (!std::isfinite(s00) || !std::isfinite(s01) || !std::isfinite(s10) ||
-        !std::isfinite(s11) || !std::isfinite(x0) || !std::isfinite(x1) ||
+    auto w_ok = [&](double w, double bk, double m0_, double m1_, double e_off,
+                    double x_off) noexcept {
+      return bk >= kMinNorm
+                 ? (std::abs(w) >= 1e-3 * bk && std::abs(w) >= kMinNorm)
+                 : (bk == 0.0 && (u0 == 0.0 || m0_ == 0.0) &&
+                    (u1 == 0.0 || m1_ == 0.0) &&
+                    (e_off == 0.0 || x_off == 0.0));
+    };
+    if (!all_finite4(s) || !std::isfinite(x0) || !std::isfinite(x1) ||
         !std::isfinite(w0) || !std::isfinite(w1) ||
         (x0 != 0.0 && std::abs(x0) < kMinNorm) ||
-        (x1 != 0.0 && std::abs(x1) < kMinNorm) || !ok0 || !ok1)
+        (x1 != 0.0 && std::abs(x1) < kMinNorm) ||
+        !w_ok(w0, b0, m11, m01, e[2], x1) || !w_ok(w1, b1, m10, m00, e[1], x0))
       return false;
   }
   out[0] = ea;

@@ -71,6 +71,21 @@ void validate_oprobit_empty_y(const KernelCtx& ctx) {
 // it: ordered_logistic with every argument data under propto, which gives 0
 // after the checks, and ordered_probit with no locations. Neither has a
 // derivative to propagate.
+template <typename Fn>
+inline void with_scalar_or_vec(const CMapV& v, Fn&& fn) {
+  if (v.size() == 1)
+    fn(v(0));
+  else
+    fn(v);
+}
+
+inline double* pick_buf(bool need, int64_t len, int64_t cap, double* stk,
+                        ScratchMark& mark) {
+  return need ? ((len <= cap) ? stk
+                              : mark.alloc<double>(static_cast<size_t>(len)))
+              : nullptr;
+}
+
 template <OrderedKind Kind>
 double ordered_prim(const KernelCtx& ctx) {
   const VectorizedLayout layout = ordered_layout(ctx);
@@ -90,16 +105,14 @@ double ordered_prim(const KernelCtx& ctx) {
   const std::vector<int> y(ctx.idata, ctx.idata + N);
   const CMapV location(ctx.in[0].data, ctx.in[0].len);
   const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
-  if constexpr (Kind == kOrderedLogistic)
-    return location.size() == 1 ? stan::math::ordered_logistic_lpmf<true>(
-                                      y, location(0), cutpoints)
-                                : stan::math::ordered_logistic_lpmf<true>(
-                                      y, location, cutpoints);
-  else
-    return location.size() == 1
-               ? stan::math::ordered_probit_lpmf<false>(y, location(0),
-                                                        cutpoints)
-               : stan::math::ordered_probit_lpmf<false>(y, location, cutpoints);
+  double res = 0.0;
+  with_scalar_or_vec(location, [&](const auto& loc) {
+    if constexpr (Kind == kOrderedLogistic)
+      res = stan::math::ordered_logistic_lpmf<true>(y, loc, cutpoints);
+    else
+      res = stan::math::ordered_probit_lpmf<false>(y, loc, cutpoints);
+  });
+  return res;
 }
 
 struct OrderedOut {
@@ -326,13 +339,9 @@ template <bool NeedGrad, bool ScalarY>
   int cnt = 0;
   if constexpr (ScalarY) {
     const int c = y[0];
-    if (c == 1) {
-      const double c0 = cut[0];
-      for (int64_t j = 0; j < m; ++j) cs[j] = loc[base + j] - c0;
-      cnt = static_cast<int>(m);
-    } else if (c == n_classes) {
-      const double cn = cut[n_cuts - 1];
-      for (int64_t j = 0; j < m; ++j) cs[j] = loc[base + j] - cn;
+    if (c == 1 || c == n_classes) {
+      const double cval = cut[c == 1 ? 0 : n_cuts - 1];
+      for (int64_t j = 0; j < m; ++j) cs[j] = loc[base + j] - cval;
       cnt = static_cast<int>(m);
     } else {
       const double chi = cut[c - 1], clo = cut[c - 2];
@@ -414,13 +423,6 @@ template <bool NeedGrad, bool ScalarY>
   }
 #endif
   double lp_blk = 0.0;
-  auto accum_row = [&](int c, int p1, int p2, auto&& emit_first,
-                       auto&& emit_last, auto&& emit_mid) {
-    lp_blk += ordered_logistic_eval_row<NeedGrad, true>(
-        c, n_classes, cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
-        NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff,
-        ediff_ratio, emit_first, emit_last, emit_mid);
-  };
   if constexpr (ScalarY) {
     const int c = y[0];
     double dc1 = 0.0, dc2 = 0.0;
@@ -428,8 +430,11 @@ template <bool NeedGrad, bool ScalarY>
       const int p2 = (c == 1)           ? 0
                      : (c == n_classes) ? static_cast<int>(j)
                                         : static_cast<int>(m + j);
-      accum_row(
-          c, static_cast<int>(j), p2,
+      const int p1 = static_cast<int>(j);
+      lp_blk += ordered_logistic_eval_row<NeedGrad, true>(
+          c, n_classes, cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
+          NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff,
+          ediff_ratio,
           [&](double d2) {
             d_loc[base + j] = -d2;
             dc1 += d2;
@@ -476,12 +481,11 @@ double ordered_logistic_scalar_chunk(
     const int c = ScalarY ? y[0] : y[i];
     const double li = loc[i];
     double e1 = 0.0, e2 = 0.0, l1 = 0.0, l2 = 0.0;
-    if (c == 1) {
-      e1 = std::exp(-std::fabs(li - cut[0]));
-      l1 = std::log1p(e1);
-    } else if (c == n_classes) {
-      e2 = std::exp(-std::fabs(li - cut[n_cuts - 1]));
-      l2 = std::log1p(e2);
+    if (c == 1 || c == n_classes) {
+      const double e = std::exp(-std::fabs(li - cut[c == 1 ? 0 : n_cuts - 1]));
+      const double l = std::log1p(e);
+      (c == 1 ? e1 : e2) = e;
+      (c == 1 ? l1 : l2) = l;
     } else {
       // Both exps from one libm call where the two arguments have the
       // same sign: exp(cut[k] - cut[k + 1]) relates them.
@@ -601,8 +605,10 @@ double ordered_logistic_core(const double* loc, const int* y, int64_t N,
   double* ediff_tbl = scratch.alloc<double>(nc);
   double* ediff_ratio = scratch.alloc<double>(nc);
   double* cut_sum = need_grad ? scratch.alloc<double>(nc) : nullptr;
-  double* cut_err = need_grad ? scratch.alloc<double>(nc) : nullptr;
-  double* cut_chunk = need_grad ? scratch.alloc<double>(nc) : nullptr;
+  double* cut_err =
+      (need_grad && use_comp) ? scratch.alloc<double>(nc) : nullptr;
+  double* cut_chunk =
+      (need_grad && use_comp) ? scratch.alloc<double>(nc) : nullptr;
   init_cut_state(cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio, need_grad,
                  use_comp, cut_sum, cut_err);
   const double logp =
@@ -635,12 +641,10 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
                                            "Locations", lambda_vec);
   const bool lambda_ok =
       scalar_lambda ? std::isfinite(lambda[0]) : lambda_vec.isFinite().all();
-  if (!lambda_ok) {
-    if (scalar_lambda)
-      stanli::checks::check_finite(function, "Location parameter", lambda[0]);
-    else
-      stanli::checks::check_finite(function, "Location parameter", lambda_vec);
-  }
+  if (!lambda_ok)
+    with_scalar_or_vec(CMapV(lambda, L), [&](const auto& v) {
+      stanli::checks::check_finite(function, "Location parameter", v);
+    });
   if (L == 0) {
     zero_ordered(o);
     return;
@@ -683,23 +687,26 @@ void ologistic_bwd(KernelCtx& ctx) { recorded_tail_bwd<2>(ctx); }
   const CMapV cuts(ctx.in[1].data, width), locations(ctx.in[0].data, n);
   constexpr const char* fn = "ordered_probit";
   stanli::checks::check_nonzero_size(fn, "Cut-points", cuts);
-  if (n == 1)
+  with_scalar_or_vec(locations, [&](const auto& loc) {
     stanli::checks::check_consistent_sizes(fn, "Integers", outcomes,
-                                           "Locations", locations(0));
-  else
-    stanli::checks::check_consistent_sizes(fn, "Integers", outcomes,
-                                           "Locations", locations);
+                                           "Locations", loc);
+  });
   stanli::checks::check_bounded(fn, "Random variable", outcomes, 1, width + 1);
   stanli::checks::check_nonzero_size(fn, "First cutpoint set", cuts);
   check_cuts_ordered_finite(fn, cuts, "Final cut point", "First cut point");
-  if (n == 1)
-    stanli::checks::check_finite(fn, "Location parameter", locations(0));
-  else
-    stanli::checks::check_finite(fn, "Location parameter", locations);
+  with_scalar_or_vec(locations, [&](const auto& loc) {
+    stanli::checks::check_finite(fn, "Location parameter", loc);
+  });
 }
 // For shared cutpoints retain the primitive CDF partials and log-difference
 // denominators. The weighted reverse follows rev/fun/log_diff_exp.hpp before
 // multiplying the CDF partial, preserving its division/rounding order.
+inline unsigned effective_active(const KernelCtx& ctx, unsigned mask) {
+  const DensityMode mode = density_mode(ctx);
+  const unsigned raw = mode.active & mask;
+  return (!mode.propto && raw == 0) ? mask : raw;
+}
+
 void oprobit_fwd(KernelCtx& ctx) {
   const VectorizedLayout layout = ordered_layout(ctx);
   // No locations: Stan Math's checks, and nothing to differentiate.
@@ -725,11 +732,9 @@ void oprobit_fwd(KernelCtx& ctx) {
     ctx.out.data[0] = 0.0;
     return;
   }
-  const unsigned raw_active = density_mode(ctx).active & 0x3u;
-  const bool propto = density_mode(ctx).propto;
   // Stan Math's ordered_probit_lpmf<true> has no all-data shortcut: always
   // evaluate the density, but skip gradient scratch work when active_mask == 0.
-  const unsigned active_mask = (!propto && raw_active == 0) ? 0x3u : raw_active;
+  const unsigned active_mask = effective_active(ctx, 0x3u);
   const bool need_grad =
       !values_only(ctx) && ctx.scratch != nullptr && active_mask != 0;
   const bool scalar_y = layout.n_outcomes == 1;
@@ -835,14 +840,11 @@ void oprobit_bwd(KernelCtx& ctx) {
   for (int64_t i = n; i-- > 0;) {
     const double* state = ctx.scratch + 4 * i;
     const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
-    if (outcome == 1) {
+    if (outcome == 1 || outcome == width + 1) {
       const double g = 0.0 + ctx.out_adj * state[0];
-      cuts[0] += g;
-      locations[i] -= g;
-    } else if (outcome == width + 1) {
-      const double g = 0.0 + ctx.out_adj * state[0];
-      locations[i] += g;
-      cuts[width - 1] -= g;
+      const double s = outcome == 1 ? 1.0 : -1.0;
+      cuts[outcome == 1 ? 0 : width - 1] += s * g;
+      locations[i] -= s * g;
     } else {
       const double lower = 0.0 + (0.0 - ctx.out_adj / state[3]) * state[1];
       const double upper = 0.0 + (0.0 - ctx.out_adj / state[2]) * state[0];
@@ -1318,15 +1320,12 @@ inline bool clglm_tile_pass4_lp_and_da(
   alignas(64) double dk_stack[kStackC * kTile], ek_stack[kStackC * kTile];
   alignas(64) double da_stack[kStackC], db_stack[kStackBC];
   ScratchMark mark(ctx_scratch(ctx));
-  auto pick = [&](bool need, int64_t len, int64_t cap, double* stk) {
-    return need ? ((len <= cap) ? stk
-                                : mark.alloc<double>(static_cast<size_t>(len)))
-                : nullptr;
-  };
-  double* dk_all = pick(true, classes * kTile, kStackC * kTile, dk_stack);
-  double* ek_all = pick(true, classes * kTile, kStackC * kTile, ek_stack);
-  double* da = pick(want_da, classes, kStackC, da_stack);
-  double* db = pick(want_db, bc, kStackBC, db_stack);
+  double* dk_all =
+      pick_buf(true, classes * kTile, kStackC * kTile, dk_stack, mark);
+  double* ek_all =
+      pick_buf(true, classes * kTile, kStackC * kTile, ek_stack, mark);
+  double* da = pick_buf(want_da, classes, kStackC, da_stack, mark);
+  double* db = pick_buf(want_db, bc, kStackBC, db_stack, mark);
   if (want_da) std::fill_n(da, classes, 0.0);
   if (want_db) std::fill_n(db, bc, 0.0);
 
@@ -1633,20 +1632,25 @@ void clglm_rows_bwd(KernelCtx& ctx) {
   if (!alpha_adj && !beta_adj) return;
   ScratchMark scratch(ctx_scratch(ctx));
   double* terms = scratch.alloc<double>(static_cast<size_t>(rows));
+  auto accum_terms = [&](double& dst, auto&& fn) {
+    for (int64_t i = 0; i < rows; ++i) terms[i] = fn(i);
+    dst += compensated_sum(terms, rows);
+  };
   if (alpha_adj)
     for (int64_t k = 0; k < classes; ++k) {
       const double* gk = g + k * rows;
-      for (int64_t i = 0; i < rows; ++i) terms[i] = w[i] * gk[i];
-      ctx.in_adj[1].data[k] += compensated_sum(terms, rows);
+      accum_terms(ctx.in_adj[1].data[k],
+                  [&](int64_t i) { return w[i] * gk[i]; });
     }
   if (beta_adj)
-    for (int64_t k = 0; k < classes; ++k)
+    for (int64_t k = 0; k < classes; ++k) {
+      const double* gk = g + k * rows;
       for (int64_t c = 0; c < cols; ++c) {
-        const double* gk = g + k * rows;
         const double* xc = xs + c * rows;
-        for (int64_t i = 0; i < rows; ++i) terms[i] = xc[i] * w[i] * gk[i];
-        ctx.in_adj[2].data[c + k * cols] += compensated_sum(terms, rows);
+        accum_terms(ctx.in_adj[2].data[c + k * cols],
+                    [&](int64_t i) { return xc[i] * w[i] * gk[i]; });
       }
+    }
 }
 
 void clglm_bwd(KernelCtx& ctx) {
@@ -1666,9 +1670,6 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
   const int64_t N_instances = row_vec ? n_y : rows;
   const int* y_data = ctx.idata;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-  auto make_y_vec = [&] {
-    return std::vector<int>(y_data, y_data + layout.n_outcomes);
-  };
   check_glm_y_size(fn, y_data, layout.n_outcomes, scalar_y, N_instances);
   const CMapM x_val(ctx.in[0].data, rows, cols);
   const CMapV alpha_val(ctx.in[1].data, ctx.in[1].len);
@@ -1679,24 +1680,20 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
                                         classes);
   stanli::checks::check_size_match(fn, "x.cols()", cols, "beta.rows()",
                                    beta_val.rows());
-  if (N_instances == 0 || classes == 1) {
+  auto zero_exit = [&] {
     s.value = 0.0;
     if (need_grad) *s.connected = 0.0;
-    return;
-  }
+  };
+  if (N_instances == 0 || classes == 1) return zero_exit();
   if (!outcomes_in_bounds(y_data, layout.n_outcomes, static_cast<int>(classes)))
       [[unlikely]] {
-    std::vector<int> y_vec = make_y_vec();
+    std::vector<int> y_vec(y_data, y_data + layout.n_outcomes);
     with_glm_integer(y_vec, scalar_y, [&](const auto& outcome) {
       stanli::checks::check_bounded(fn, "categorical outcome out of support",
                                     outcome, 1, classes);
     });
   }
-  if (propto && active_mask == 0) {
-    s.value = 0.0;
-    if (need_grad) *s.connected = 0.0;
-    return;
-  }
+  if (propto && active_mask == 0) return zero_exit();
   const int64_t x_rows = row_vec ? 1 : rows;
   const size_t rc = static_cast<size_t>(x_rows * classes);
   const size_t xr = static_cast<size_t>(x_rows);
@@ -1787,12 +1784,11 @@ void clglm_fwd(KernelCtx& ctx) {
   // clglm_rows_compensated and clglm_rows_fwd.
   const int64_t classes = cols > 0 ? ctx.in[2].len / cols : ctx.in[1].len;
   const bool scalar_y = layout.scalar_outcome(0);
-  const unsigned raw_active = density_mode(ctx).active & 0x7u;
-  const bool propto = density_mode(ctx).propto;
-  const unsigned active_mask = (!propto && raw_active == 0) ? 0x7u : raw_active;
+  const DensityMode mode = density_mode(ctx);
+  const unsigned active_mask = effective_active(ctx, 0x7u);
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   TailSink s = tail_sink<3>(ctx);
-  if (propto && raw_active == 0) {
+  if (mode.propto && (mode.active & 0x7u) == 0) {
     std::vector<int> y(ctx.idata, ctx.idata + layout.n_outcomes);
     const CMapM Xd(ctx.in[0].data, rows, cols);
     const CMapV alpha_d(ctx.in[1].data, ctx.in[1].len);
@@ -1810,7 +1806,7 @@ void clglm_fwd(KernelCtx& ctx) {
     clglm_rows_compensated(ctx, s, ctx.idata, scalar_y, rows, cols,
                            active_mask);
   else
-    clglm_direct_fwd(ctx, s, layout, classes, propto, active_mask);
+    clglm_direct_fwd(ctx, s, layout, classes, mode.propto, active_mask);
   ctx.out.data[0] = s.value;
 }
 [[gnu::noinline]] void olglm_slow(KernelCtx& ctx, const GlmLayout& layout) {
@@ -1891,20 +1887,14 @@ void clglm_fwd(KernelCtx& ctx) {
     Eigen::ArrayXd d1 = inv_neg2 - exp_cuts_diff / (exp_cuts_diff - 1.0);
     Eigen::ArrayXd d2 = 1.0 / (1.0 - exp_cuts_diff) - inv_neg1;
     Eigen::RowVectorXd dloc = (d1 - d2).matrix().transpose();
-    if (ctx.in[0].len > 0) {
-      Eigen::Map<MatD> dX(s.buf[0], row_vec ? 1 : rows, cols);
-      if (row_vec)
-        dX = (beta_d * dloc.sum()).transpose();
-      else
-        dX = (beta_d * dloc).transpose();
-    }
-    if (ctx.in[1].len > 0) {
-      Eigen::Map<VecD> db(s.buf[1], cols);
-      if (row_vec)
-        db = Xd.row(0).transpose() * dloc.sum();
-      else
-        db = (dloc * Xd).transpose();
-    }
+    if (ctx.in[0].len > 0)
+      Eigen::Map<MatD>(s.buf[0], row_vec ? 1 : rows, cols) =
+          row_vec ? MatD((beta_d * dloc.sum()).transpose())
+                  : MatD((beta_d * dloc).transpose());
+    if (ctx.in[1].len > 0)
+      Eigen::Map<VecD>(s.buf[1], cols) =
+          row_vec ? VecD(Xd.row(0).transpose() * dloc.sum())
+                  : VecD((dloc * Xd).transpose());
     std::fill_n(s.buf[2], n_cuts, 0.0);
     for (int64_t i = 0; i < N_instances; ++i) {
       const int c = scalar_y ? ctx.idata[0] : ctx.idata[i];
@@ -1944,16 +1934,10 @@ constexpr double kOlglmLocationScratch = 2.0;
   alignas(64) double loc[kChunk], dloc_tile[kChunk];
   alignas(64) double db_stack[kStackCols], cut_stack[6][kStackCuts];
   ScratchMark scratch(ctx_scratch(ctx));
-  double* db_buf =
-      want_dbeta ? ((cols <= kStackCols)
-                        ? db_stack
-                        : scratch.alloc<double>(static_cast<size_t>(cols)))
-                 : nullptr;
+  double* db_buf = pick_buf(want_dbeta, cols, kStackCols, db_stack, scratch);
   const auto nc = static_cast<size_t>(n_cuts);
-  auto cut_buf = [&](int idx, bool need = true) -> double* {
-    return need ? ((n_cuts <= kStackCuts) ? cut_stack[idx]
-                                          : scratch.alloc<double>(nc))
-                : nullptr;
+  auto cut_buf = [&](int idx, bool need = true) {
+    return pick_buf(need, n_cuts, kStackCuts, cut_stack[idx], scratch);
   };
   double* log1m_exp_diff = cut_buf(0);
   double* ediff_tbl = cut_buf(1);
@@ -2012,9 +1996,7 @@ void olglm_fwd(KernelCtx& ctx) {
   const GlmLayout layout = glm_layout(ctx.idata, ctx.n_idata);
   const int64_t rows = layout.rows, cols = layout.cols;
   const int64_t n_cuts = ctx.in[2].len;
-  const unsigned raw_active = density_mode(ctx).active & 0x7u;
-  const bool propto = density_mode(ctx).propto;
-  const unsigned active_mask = (!propto && raw_active == 0) ? 0x7u : raw_active;
+  const unsigned active_mask = effective_active(ctx, 0x7u);
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
   // Single-pass path: avoids allocating 13 Eigen temporaries, precomputes
   // the C-1 interior cutpoint difference terms once, and evaluates
