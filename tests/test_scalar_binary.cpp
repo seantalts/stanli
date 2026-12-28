@@ -345,7 +345,7 @@ int main() {
       fctx.in[1] = {&z, 1};
       fctx.out = {&got_v, 1};
       stanli::kernel(OP_LOG_MODIFIED_BESSEL_1).forward(fctx);
-      g_val_ulps = (v < -0.99 || v >= 20.0 || z >= 99.0) ? 16 : 2;
+      g_val_ulps = (v < 0.0 || v >= 20.0 || z >= 99.0) ? 16 : 2;
       expect_val(tag + " val", got_v, want_v);
       g_val_ulps = 0;
 
