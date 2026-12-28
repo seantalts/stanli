@@ -52,6 +52,7 @@
 
 #include <boost/random/uniform_real_distribution.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -208,14 +209,21 @@ class bs_model {
     }
   }
 
+  stanli::ExecutorPool::Lease acquire_with(
+      const std::unique_ptr<stanli::ExecutorPool>& p,
+      const double* theta_unc) const {
+    auto lease = p->acquire();
+    stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
+    return lease;
+  }
+
   // Every CSV column for one unconstrained draw, in column order. `rng`
   // may be null, which the ABI allows whenever generated quantities were
   // not requested.
   std::vector<double> full_row(const double* theta_unc,
                                stanli::WaRng* rng) const {
     std::vector<double> row;
-    auto lease = (wa_pool ? *wa_pool : *pool).acquire();
-    stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
+    auto lease = acquire_with(wa_pool ? wa_pool : pool, theta_unc);
     // The compiled graph always evaluates the complete row. Discarded generated
     // quantities therefore draw from a scratch stream when the caller did not
     // request them.
@@ -230,16 +238,14 @@ class bs_model {
   // the model block and checks the transformed parameters' bounds but runs
   // no generated quantities.
   void params_row(const double* theta_unc, double* out) const {
-    auto lease = pool->acquire();
-    stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
+    auto lease = acquire_with(pool, theta_unc);
     lease->run_forward_only();
     copy_views(cm.views, std::as_const(*lease), [&](double x) { *out++ = x; });
   }
 
   // forward(), or forward + reverse when grad is non-null.
   double density(const double* theta_unc, double* grad) const {
-    auto lease = pool->acquire();
-    stanli::copy_doubles(lease->params_data(), theta_unc, lease->n_params());
+    auto lease = acquire_with(pool, theta_unc);
     return grad == nullptr ? lease->forward() : lease->gradient(grad);
   }
 };
@@ -382,13 +388,16 @@ bool read_manifest(const stanli_rapidjson::Value& root, BsManifest* out,
     return it != root.MemberEnd() && it->value.IsString() ? &it->value
                                                           : nullptr;
   };
+  auto sv = [](const stanli_rapidjson::Value& v) {
+    return std::string(v.GetString(), v.GetStringLength());
+  };
   if (!root.IsObject()) return say("manifest is not a JSON object");
   const stanli_rapidjson::Value* id_field = text_field("build_id");
   if (id_field == nullptr)
     return say("manifest has no string \"build_id\" field");
   const stanli_rapidjson::Value* mir_field = text_field("mir");
   if (mir_field == nullptr) return say("manifest has no string \"mir\" field");
-  const std::string id(id_field->GetString(), id_field->GetStringLength());
+  const std::string id = sv(*id_field);
   // A stale pair must fail loudly. The MIR dialect and the lowering that
   // reads it move together, so a manifest written by another build could
   // lower to something subtly different rather than not lower at all.
@@ -397,11 +406,9 @@ bool read_manifest(const stanli_rapidjson::Value& root, BsManifest* out,
                id + "\", this runtime is \"" + std::string(runtime_build_id()) +
                "\"");
   out->build_id = id;
-  out->mir.assign(mir_field->GetString(), mir_field->GetStringLength());
+  out->mir = sv(*mir_field);
   const stanli_rapidjson::Value* name_field = text_field("name");
-  out->name = name_field != nullptr ? std::string(name_field->GetString(),
-                                                  name_field->GetStringLength())
-                                    : std::string();
+  out->name = name_field != nullptr ? sv(*name_field) : std::string();
   if (out->name.empty()) out->name = "stanli_model";
   out->whiten = nullptr;
   const auto whiten = root.FindMember("whiten");
@@ -567,6 +574,10 @@ bs_model* bs_model_construct(const char* data, unsigned int seed,
   // sidecar manifest found through dladdr -- which cost ~29 MB per model
   // and could not work on Windows. A caller that still hands us plain
   // data gets an error saying where the model should have been.
+  auto fail = [&](const std::string& msg) -> bs_model* {
+    set_error(error_msg, msg);
+    return nullptr;
+  };
   try {
     if (data != nullptr && data[0] != '\0') {
       // Same resolution rule as load_data: a path ending in ".json" means
@@ -574,10 +585,7 @@ bs_model* bs_model_construct(const char* data, unsigned int seed,
       std::string text(data);
       if (is_json_path(text)) {
         std::ifstream f(text);
-        if (!f) {
-          set_error(error_msg, "could not read data file " + text);
-          return nullptr;
-        }
+        if (!f) return fail("could not read data file " + text);
         std::ostringstream ss;
         ss << f.rdbuf();
         text = ss.str();
@@ -588,10 +596,8 @@ bs_model* bs_model_construct(const char* data, unsigned int seed,
         if (member != root.MemberEnd()) {
           stanli::BsManifest man;
           std::string err;
-          if (!stanli::read_manifest(member->value, &man, &err)) {
-            set_error(error_msg, "embedded __stanli manifest: " + err);
-            return nullptr;
-          }
+          if (!stanli::read_manifest(member->value, &man, &err))
+            return fail("embedded __stanli manifest: " + err);
           root.EraseMember(member);
           return model_from_data(man.mir.c_str(),
                                  stanli::data_from_document(root), seed,
@@ -600,18 +606,15 @@ bs_model* bs_model_construct(const char* data, unsigned int seed,
       }
     }
   } catch (const std::exception& e) {
-    set_error(error_msg, std::string("data argument: ") + e.what());
-    return nullptr;
+    return fail(std::string("data argument: ") + e.what());
   } catch (...) {
-    set_error(error_msg, "unknown error reading the embedded manifest");
-    return nullptr;
+    return fail("unknown error reading the embedded manifest");
   }
-  set_error(error_msg,
-            "the data argument carries no \"__stanli\" manifest: this "
-            "runtime takes the model embedded in the data JSON "
-            "(stanli.bridgestan_model() builds it), not a per-model "
-            "library");
-  return nullptr;
+  return fail(
+      "the data argument carries no \"__stanli\" manifest: this "
+      "runtime takes the model embedded in the data JSON "
+      "(stanli.bridgestan_model() builds it), not a per-model "
+      "library");
 }
 
 void bs_model_destruct(bs_model* m) { delete m; }
@@ -771,7 +774,7 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
     std::vector<double> grad((size_t)n);
     for (int t = 0; t < max_tries; ++t) {
       if (init_radius == 0.0) {
-        for (int64_t i = 0; i < n; ++i) theta_unc[(size_t)i] = 0.0;
+        std::fill_n(theta_unc, n, 0.0);
       } else {
         boost::random::uniform_real_distribution<double> unif(-init_radius,
                                                               init_radius);
@@ -792,13 +795,9 @@ int bs_param_initialize(const bs_model* m, const char* json, bs_rng* rng,
       // exception during gradient evaluation as fatal.
       lp = m->density(theta_unc, grad.data());
       if (!std::isfinite(lp)) continue;
-      bool grad_finite = true;
-      for (int64_t i = 0; i < n; ++i)
-        if (!std::isfinite(grad[(size_t)i])) {
-          grad_finite = false;
-          break;
-        }
-      if (grad_finite) return 0;
+      if (std::all_of(grad.begin(), grad.end(),
+                      [](double x) { return std::isfinite(x); }))
+        return 0;
     }
     return refuse(error_msg,
                   "initialization failed to find a point with finite log "
