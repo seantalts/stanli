@@ -2873,6 +2873,25 @@ static void test_matrix_exp_3x3_block_and_getrs() {
                              0.0, 0.0,    0.0, 200.0};
     expect_true("mexp3 subnormal x fallback",
                 !matrix_exp_detail::matrix_exp_3x3_block_fwd(sub_x, out3));
+    // b*c underflow in 2x2 spectral path must fall back (not drop e1*p1_11).
+    const double bc_uf[9] = {0.0,    0.0, 0.0,    0.0,   700.0,
+                             1e-200, 0.0, 1e-200, -700.0};
+    const double bc_uf2[4] = {700.0, 1e-200, 1e-200, -700.0};
+    expect_true("mexp2 bc underflow fallback",
+                !matrix_exp_detail::matrix_exp_2x2_fwd(bc_uf2, out3));
+    expect_true("mexp3 bc underflow fallback",
+                !matrix_exp_detail::matrix_exp_3x3_block_fwd(bc_uf, out3));
+    matrix_exp_eval(&arena, Eigen::Map<const Mat>(bc_uf, 3, 3),
+                    Eigen::Map<Mat>(out3, 3, 3));
+    expect_true("mexp3 bc underflow out[8]",
+                std::abs(out3[8] - 5.174653340484717e-103) <=
+                    1e-9 * 5.174653340484717e-103);
+    // Inverse entry s01 underflowing to -0.0 must fall back (Padé matches
+    // baseline).
+    const double s_uf[9] = {0.0, 1e-305, 1e12,   0.0,   -100.0,
+                            0.0, 0.0,    1e-320, -200.0};
+    expect_true("mexp3 s underflow fallback",
+                !matrix_exp_detail::matrix_exp_3x3_block_fwd(s_uf, out3));
   }
   for (int t = 0; t < 1000; ++t) {
     double a[9] = {udist(rng), udist(rng), udist(rng), 0.0,       udist(rng),

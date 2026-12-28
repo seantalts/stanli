@@ -299,6 +299,8 @@ inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
   }
   const double half_diff = 0.5 * (a - d);
   const double bc = b * c;
+  const double kMinNorm = std::numeric_limits<double>::min();
+  if (b != 0.0 && c != 0.0 && !(std::abs(bc) >= kMinNorm)) return false;
   const double z = half_diff * half_diff + bc;
   if (!std::isfinite(z) || !(z > 0.0)) return false;
   double r00, r10, r01, r11;
@@ -328,6 +330,9 @@ inline bool matrix_exp_2x2_fwd(const double* m, double* out) {
       p1_00 = bc / (2.0 * delta * (delta - half_diff));
       p1_11 = 0.5 - half_diff * inv;
     }
+    if (b != 0.0 && c != 0.0 &&
+        !(std::abs(p1_00) >= kMinNorm && std::abs(p1_11) >= kMinNorm))
+      return false;
     r00 = e1 * p1_00 + e2 * p1_11;
     r11 = e1 * p1_11 + e2 * p1_00;
     r10 = c * dd;
@@ -412,6 +417,8 @@ inline bool matrix_exp_2x2_bwd(const double* m, const double* g_in,
   // scaled by a power of 2 (1e308 I overflowed g00 + g11).
   const double half_diff = 0.5 * (a - d);
   const double bc = b * c;
+  const double kMinNorm = std::numeric_limits<double>::min();
+  if (b != 0.0 && c != 0.0 && !(std::abs(bc) >= kMinNorm)) return false;
   const double z = half_diff * half_diff + bc;
   if (!std::isfinite(z) || !(z > 0.0)) return false;
   Eigen::Matrix2d gs = Eigen::Map<const Eigen::Matrix2d>(g_in);
@@ -876,6 +883,11 @@ inline bool matrix_exp_3x3_block_fwd(const double* m, double* out) {
     const double idet = 1.0 / det;
     const double s00 = m11 * idet, s01 = -m01 * idet;
     const double s10 = -m10 * idet, s11 = m00 * idet;
+    if ((m11 != 0.0 && !(std::abs(s00) >= kMinNorm)) ||
+        (m01 != 0.0 && !(std::abs(s01) >= kMinNorm)) ||
+        (m10 != 0.0 && !(std::abs(s10) >= kMinNorm)) ||
+        (m00 != 0.0 && !(std::abs(s11) >= kMinNorm)))
+      return false;
     const double x0 = s00 * u0 + s01 * u1;
     const double x1 = s10 * u0 + s11 * u1;
     w0 = (e[0] - ea) * x0 + e[2] * x1;
