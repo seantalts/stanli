@@ -396,14 +396,6 @@ void run_parallel_slices(int64_t n_cols, int64_t n_threads, Fn&& fn) {
   std::vector<std::exception_ptr> errors((size_t)n_threads);
   std::vector<std::thread> threads;
   threads.reserve((size_t)(n_threads - 1));
-  struct JoinGuard {
-    std::vector<std::thread>& ts;
-    ~JoinGuard() {
-      for (auto& th : ts) {
-        if (th.joinable()) th.join();
-      }
-    }
-  } join_guard{threads};
 
   const int64_t q = n_cols / n_threads;
   const int64_t r = n_cols % n_threads;
@@ -420,6 +412,15 @@ void run_parallel_slices(int64_t n_cols, int64_t n_threads, Fn&& fn) {
       errors[(size_t)t] = std::current_exception();
     }
   };
+  // Declare after closures so unwinding joins workers before destroying them.
+  struct JoinGuard {
+    std::vector<std::thread>& ts;
+    ~JoinGuard() {
+      for (auto& th : ts) {
+        if (th.joinable()) th.join();
+      }
+    }
+  } join_guard{threads};
   int64_t fallback_start = n_threads;
   for (int64_t t = 1; t < n_threads; ++t) {
     try {
