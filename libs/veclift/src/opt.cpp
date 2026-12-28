@@ -218,31 +218,24 @@ class Opt {
          bad = false;
     double score = 0;
   };
+  struct LicmCtx {
+    uint32_t li = kNone, h = kNone, P = kNone;
+    std::vector<std::pair<uint32_t, int>> out_edges;
+    std::vector<uint32_t> topo, stores, mems;
+    std::vector<std::pair<uint32_t, uint32_t>> back;
+    std::vector<uint8_t> gather_aliases;
+    bool any_call = false;
+  };
   bool loop_licm(uint32_t li);
-  uint32_t licm_ensure_preheader(
-      uint32_t li, uint32_t h,
-      const std::vector<std::pair<uint32_t, int>>& out_edges, uint32_t& P);
-  void licm_topo_order(uint32_t li, uint32_t h, std::vector<uint32_t>& topo,
-                       std::vector<std::pair<uint32_t, uint32_t>>& back);
-  bool licm_hoist(uint32_t li, uint32_t h,
-                  const std::vector<std::pair<uint32_t, int>>& out_edges,
-                  uint32_t& P, const std::vector<uint32_t>& topo,
-                  const std::vector<uint32_t>& stores, bool any_call);
-  std::vector<LicmCand> licm_promote_cands(
-      uint32_t li, const std::vector<uint32_t>& mems,
-      const std::vector<uint8_t>& gather_aliases, bool any_call);
-  bool licm_can_promote_cfg(
-      uint32_t li, uint32_t h, const std::vector<uint32_t>& topo,
-      const std::vector<std::pair<uint32_t, uint32_t>>& back) const;
+  uint32_t licm_ensure_preheader(LicmCtx& cx);
+  void licm_topo_order(LicmCtx& cx);
+  bool licm_hoist(LicmCtx& cx);
+  std::vector<LicmCand> licm_promote_cands(const LicmCtx& cx);
+  bool licm_can_promote_cfg(const LicmCtx& cx) const;
   void licm_sync_exits(uint32_t li, uint32_t b, const std::vector<LicmCand>& xs,
                        const std::vector<uint32_t>& vals,
                        const std::vector<uint8_t>& synced);
-  bool licm_promote(uint32_t li, uint32_t h,
-                    const std::vector<std::pair<uint32_t, int>>& out_edges,
-                    uint32_t& P, const std::vector<uint32_t>& topo,
-                    const std::vector<std::pair<uint32_t, uint32_t>>& back,
-                    const std::vector<uint32_t>& mems,
-                    const std::vector<uint8_t>& gather_aliases, bool any_call);
+  bool licm_promote(LicmCtx& cx);
   struct MemIndex;
   void index_mems(const std::vector<uint32_t>& ids, MemIndex& ix) const;
   template <class Skip>
@@ -288,6 +281,16 @@ class Opt {
   void build_def_blk(const std::vector<uint32_t>& order);
   void attach_block_to_loops(uint32_t blk, uint32_t l);
   uint32_t new_inst(const Inst& in, uint32_t block);
+  void rewrite_operands(uint32_t id) {
+    for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
+  }
+  bool outside_loop(uint32_t v, uint32_t li) const {
+    return def_blk_[v] != kNone && !in_loop(def_blk_[v], li);
+  }
+  int read_edges(uint32_t term, uint32_t targets[2],
+                 std::vector<uint32_t> args[2]) const;
+  void set_edge_rec(uint32_t term, int ns, const uint32_t targets[2],
+                    const std::vector<uint32_t> args[2]);
   void append_edge_args(uint32_t term, uint32_t target,
                         const std::vector<uint32_t>& add);
   uint32_t split_edge(uint32_t from, int which);
@@ -575,18 +578,11 @@ bool Opt::simplify(uint32_t id) {
                std::equal(e[0].args, e[0].args + e[0].n, e[1].args))
         take = 0;
       if (take >= 0) {
-        const uint32_t off = in.b;
-        const uint32_t tn = fn_.extra[off + 1];
+        const uint32_t off = in.b, tn = fn_.extra[off + 1];
         in.op = Op::Br;
-        if (take == 0) {
-          in.a = fn_.extra[off];
-          in.b = off + 2;
-          in.c = tn;
-        } else {
-          in.a = fn_.extra[off + 2 + tn];
-          in.c = fn_.extra[off + 3 + tn];
-          in.b = off + 4 + tn;
-        }
+        in.a = e[take].block;
+        in.c = e[take].n;
+        in.b = off + 2 + (take ? tn + 2 : 0);
       }
       return false;
     }
@@ -710,16 +706,15 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
                   tag.alias,
                   tag.readonly};
       if (is_load(in.op)) {
-        bool hit = false;
         // Narrow stores carry unmasked i32 values; do not forward them to
         // zero-extending loads (a prior Load8Z/Load16Z entry is masked).
-        for (const Entry& e : mem)
-          if (same_word(e, probe) && !(e.stored && probe.size < 4)) {
-            replace(id, e.value);
-            hit = true;
-            break;
-          }
-        if (hit) continue;  // removed
+        auto hit = std::find_if(mem.begin(), mem.end(), [&](const Entry& e) {
+          return same_word(e, probe) && !(e.stored && probe.size < 4);
+        });
+        if (hit != mem.end()) {
+          replace(id, hit->value);
+          continue;
+        }
         const uint32_t built = vector_from_words(mem, probe, b);
         if (built != kNone) {
           replace(id, built);
@@ -736,16 +731,17 @@ void Opt::forward_block(uint32_t b, uint32_t idom) {
         probe.value = id;
         mem.push_back(probe);
       } else {
-        bool same = false;
-        for (const Entry& e : mem)
-          if (same_word(e, probe) && e.value == in.c) same = true;
-        if (same) continue;  // memory holds the value already
-        for (size_t k = 0; k < pending.size(); ++k)
-          if (same_word(pending[k].first, probe)) {
-            dead.push_back(pending[k].second);
-            pending.erase(pending.begin() + (ptrdiff_t)k);
-            break;
-          }
+        if (std::any_of(mem.begin(), mem.end(), [&](const Entry& e) {
+              return same_word(e, probe) && e.value == in.c;
+            }))
+          continue;  // memory holds the value already
+        auto pit = std::find_if(
+            pending.begin(), pending.end(),
+            [&](const auto& pe) { return same_word(pe.first, probe); });
+        if (pit != pending.end()) {
+          dead.push_back(pit->second);
+          pending.erase(pit);
+        }
         filter_vec(mem, [&](const Entry& e) {
           return e.readonly || !alias_e(e, probe);
         });
@@ -810,65 +806,64 @@ uint32_t Opt::new_inst(const Inst& in, uint32_t block) {
   return id;
 }
 
+int Opt::read_edges(uint32_t term, uint32_t targets[2],
+                    std::vector<uint32_t> args[2]) const {
+  Function::Edge e[2];
+  const int ns = fn_.succs(fn_.insts[term], e);
+  for (int k = 0; k < ns; ++k) {
+    targets[k] = e[k].block;
+    args[k].assign(e[k].args, e[k].args + e[k].n);
+  }
+  return ns;
+}
+
+void Opt::set_edge_rec(uint32_t term, int ns, const uint32_t targets[2],
+                       const std::vector<uint32_t> args[2]) {
+  Inst& t = fn_.insts[term];
+  t.b = (uint32_t)fn_.extra.size();
+  if (t.op == Op::Br) {
+    t.a = targets[0];
+    t.c = (uint32_t)args[0].size();
+    fn_.extra.insert(fn_.extra.end(), args[0].begin(), args[0].end());
+    return;
+  }
+  for (int k = 0; k < ns; ++k) {
+    fn_.extra.push_back(targets[k]);
+    fn_.extra.push_back((uint32_t)args[k].size());
+    fn_.extra.insert(fn_.extra.end(), args[k].begin(), args[k].end());
+  }
+}
+
 // Appends `add` to the arguments of every edge of terminator `term` that
 // goes to `target`. The record is rewritten at the end of extra.
 void Opt::append_edge_args(uint32_t term, uint32_t target,
                            const std::vector<uint32_t>& add) {
-  Function::Edge e[2];
-  const int ns = fn_.succs(fn_.insts[term], e);
-  std::vector<uint32_t> rec;
-  for (int k = 0; k < ns; ++k) {
-    std::vector<uint32_t> args(e[k].args, e[k].args + e[k].n);
-    if (e[k].block == target) args.insert(args.end(), add.begin(), add.end());
-    if (fn_.insts[term].op == Op::BrCond) {
-      rec.push_back(e[k].block);
-      rec.push_back((uint32_t)args.size());
-    }
-    rec.insert(rec.end(), args.begin(), args.end());
-  }
-  Inst& t = fn_.insts[term];
-  t.b = (uint32_t)fn_.extra.size();
-  if (t.op == Op::Br) t.c = (uint32_t)rec.size();
-  fn_.extra.insert(fn_.extra.end(), rec.begin(), rec.end());
+  uint32_t targets[2] = {};
+  std::vector<uint32_t> args[2];
+  const int ns = read_edges(term, targets, args);
+  for (int k = 0; k < ns; ++k)
+    if (targets[k] == target)
+      args[k].insert(args[k].end(), add.begin(), add.end());
+  set_edge_rec(term, ns, targets, args);
 }
 
 // Puts a new block s on edge `which` of from's terminator: the edge goes to
 // s with no arguments, and s branches on with the edge's old arguments.
 uint32_t Opt::split_edge(uint32_t from, int which) {
   const uint32_t term = fn_.blocks[from].insts.back();
-  Function::Edge e[2];
-  const int ns = fn_.succs(fn_.insts[term], e);
-  const uint32_t t = e[which].block;
-  // Copies: the edges' arguments point into extra, which grows below.
+  uint32_t targets[2] = {};
   std::vector<uint32_t> eargs[2];
-  for (int k = 0; k < ns; ++k) eargs[k].assign(e[k].args, e[k].args + e[k].n);
-  const std::vector<uint32_t>& args = eargs[which];
+  // Copies: the edges' arguments point into extra, which grows below.
+  const int ns = read_edges(term, targets, eargs);
+  const uint32_t t = targets[which];
   const uint32_t s = (uint32_t)fn_.blocks.size();
   fn_.blocks.emplace_back();
   fn_.blocks[s].cold = fn_.blocks[t].cold;
-  const Inst br = make_br(fn_, t, args);
+  const Inst br = make_br(fn_, t, eargs[which]);
   fn_.blocks[s].insts.push_back(new_inst(br, s));
-  // Rewrite from's terminator with edge `which` going to s.
-  std::vector<uint32_t> rec;
-  for (int k = 0; k < ns; ++k) {
-    const bool here = k == which;
-    if (fn_.insts[term].op == Op::BrCond) {
-      rec.push_back(here ? s : e[k].block);
-      rec.push_back(here ? 0 : e[k].n);
-    } else if (here) {
-      continue;
-    }
-    if (!here) rec.insert(rec.end(), eargs[k].begin(), eargs[k].end());
-  }
-  Inst& ti = fn_.insts[term];
-  if (ti.op == Op::Br) {
-    ti.a = s;
-    ti.b = (uint32_t)fn_.extra.size();
-    ti.c = 0;
-  } else {
-    ti.b = (uint32_t)fn_.extra.size();
-    fn_.extra.insert(fn_.extra.end(), rec.begin(), rec.end());
-  }
+  targets[which] = s;
+  eargs[which].clear();
+  set_edge_rec(term, ns, targets, eargs);
   for (auto& pe : in_edges_[t])
     if (pe.first == from && pe.second == which) pe = {s, 0};
   in_edges_.push_back({{from, which}});
@@ -1149,72 +1144,64 @@ bool Opt::aliases_any(const MemIndex& ix, const Inst& probe, Skip skip) const {
 //    promoted: those that the most accesses read and write, counting an access
 //    in a cold block 1/64.
 // Returns whether L changed.
-uint32_t Opt::licm_ensure_preheader(
-    uint32_t li, uint32_t h,
-    const std::vector<std::pair<uint32_t, int>>& out_edges, uint32_t& P) {
-  if (P != kNone) return P;
+uint32_t Opt::licm_ensure_preheader(LicmCtx& cx) {
+  if (cx.P != kNone) return cx.P;
   std::vector<Loop>& ls = *loops_;
-  if (out_edges.size() == 1) {
-    P = split_edge(out_edges[0].first, out_edges[0].second);
+  if (cx.out_edges.size() == 1) {
+    cx.P = split_edge(cx.out_edges[0].first, cx.out_edges[0].second);
   } else {
-    P = (uint32_t)fn_.blocks.size();
+    cx.P = (uint32_t)fn_.blocks.size();
     fn_.blocks.emplace_back();
-    fn_.blocks[P].cold = fn_.blocks[h].cold;
+    fn_.blocks[cx.P].cold = fn_.blocks[cx.h].cold;
     std::vector<uint32_t> p_args;
-    p_args.reserve(fn_.blocks[h].params.size());
-    for (size_t i = 0; i < fn_.blocks[h].params.size(); ++i)
-      p_args.push_back(add_param(P, fn_.insts[fn_.blocks[h].params[i]].type));
-    const Inst br = make_br(fn_, h, p_args);
-    fn_.blocks[P].insts.push_back(new_inst(br, P));
-    for (const auto& pe : out_edges) {
-      Inst& ti = fn_.insts[fn_.blocks[pe.first].insts.back()];
-      if (ti.op == Op::Br) {
-        if (ti.a == h) ti.a = P;
-      } else if (ti.op == Op::BrCond) {
-        const uint32_t off = ti.b;
-        const uint32_t tn = fn_.extra[off + 1];
-        const uint32_t fn_n = fn_.extra[off + 3 + tn];
-        if (fn_.extra[off] == h || fn_.extra[off + 2 + tn] == h) {
-          const uint32_t copy = copy_extra(fn_, off, 4 + tn + fn_n);
-          if (fn_.extra[copy] == h) fn_.extra[copy] = P;
-          if (fn_.extra[copy + 2 + tn] == h) fn_.extra[copy + 2 + tn] = P;
-          ti.b = copy;
+    p_args.reserve(fn_.blocks[cx.h].params.size());
+    for (uint32_t hp : fn_.blocks[cx.h].params)
+      p_args.push_back(add_param(cx.P, fn_.insts[hp].type));
+    const Inst br = make_br(fn_, cx.h, p_args);
+    fn_.blocks[cx.P].insts.push_back(new_inst(br, cx.P));
+    for (const auto& pe : cx.out_edges) {
+      const uint32_t term = fn_.blocks[pe.first].insts.back();
+      uint32_t targets[2] = {};
+      std::vector<uint32_t> args[2];
+      const int ns = read_edges(term, targets, args);
+      bool hit = false;
+      for (int k = 0; k < ns; ++k)
+        if (targets[k] == cx.h) {
+          targets[k] = cx.P;
+          hit = true;
         }
-      }
+      if (hit) set_edge_rec(term, ns, targets, args);
     }
-    auto& hin = in_edges_[h];
-    filter_vec(hin, [&](const auto& pe) { return in_loop(pe.first, li); });
-    hin.push_back({P, 0});
-    in_edges_.push_back(out_edges);
+    auto& hin = in_edges_[cx.h];
+    filter_vec(hin, [&](const auto& pe) { return in_loop(pe.first, cx.li); });
+    hin.push_back({cx.P, 0});
+    in_edges_.push_back(cx.out_edges);
   }
   // P belongs to every enclosing loop that contains all outside entries.
-  uint32_t l = ls[li].parent;
-  while (l != kNone) {
-    bool all_in = true;
-    for (const auto& pe : out_edges) all_in &= in_loop(pe.first, l);
-    if (all_in) break;
+  uint32_t l = ls[cx.li].parent;
+  while (l != kNone &&
+         !std::all_of(cx.out_edges.begin(), cx.out_edges.end(),
+                      [&](const auto& pe) { return in_loop(pe.first, l); }))
     l = ls[l].parent;
-  }
-  attach_block_to_loops(P, l);
+  attach_block_to_loops(cx.P, l);
   mark_.resize(fn_.insts.size(), 0);
-  return P;
+  return cx.P;
 }
 
-void Opt::licm_topo_order(uint32_t li, uint32_t h, std::vector<uint32_t>& topo,
-                          std::vector<std::pair<uint32_t, uint32_t>>& back) {
+void Opt::licm_topo_order(LicmCtx& cx) {
   std::unordered_map<uint32_t, uint8_t> state;  // 1 on the stack, 2 done
-  std::vector<std::pair<uint32_t, int>> st{{h, 0}};
-  state[h] = 1;
+  std::vector<std::pair<uint32_t, int>> st{{cx.h, 0}};
+  state[cx.h] = 1;
   while (!st.empty()) {
     auto& top = st.back();
     Function::Edge e[2];
     const int ns = fn_.succs(fn_.insts[fn_.blocks[top.first].insts.back()], e);
     if (top.second < ns) {
       const uint32_t t = e[top.second++].block;
-      if (!in_loop(t, li)) continue;
+      if (!in_loop(t, cx.li)) continue;
       const uint8_t s = state[t];
       if (s == 1)
-        back.push_back({top.first, t});
+        cx.back.push_back({top.first, t});
       else if (s == 0) {
         state[t] = 1;
         st.push_back({t, 0});
@@ -1222,39 +1209,36 @@ void Opt::licm_topo_order(uint32_t li, uint32_t h, std::vector<uint32_t>& topo,
       continue;
     }
     state[top.first] = 2;
-    topo.push_back(top.first);
+    cx.topo.push_back(top.first);
     st.pop_back();
   }
-  std::reverse(topo.begin(), topo.end());
+  std::reverse(cx.topo.begin(), cx.topo.end());
 }
 
-bool Opt::licm_hoist(uint32_t li, uint32_t h,
-                     const std::vector<std::pair<uint32_t, int>>& out_edges,
-                     uint32_t& P, const std::vector<uint32_t>& topo,
-                     const std::vector<uint32_t>& stores, bool any_call) {
+bool Opt::licm_hoist(LicmCtx& cx) {
   std::vector<Loop>& ls = *loops_;
-  const auto invariant = [&](uint32_t v) {
-    return def_blk_[v] != kNone && !in_loop(def_blk_[v], li);
-  };
   MemIndex st_ix;
-  index_mems(stores, st_ix);
+  index_mems(cx.stores, st_ix);
   // Candidates in order; marked (mark_) while they are considered.
   std::vector<uint32_t> cand;
   mark_.resize(fn_.insts.size(), 0);
-  const auto inv = [&](uint32_t v) { return mark_[v] || invariant(v); };
-  for (uint32_t b : topo)
+  const auto inv = [&](uint32_t v) {
+    return mark_[v] || outside_loop(v, cx.li);
+  };
+  for (uint32_t b : cx.topo)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Inst& in = fn_.insts[id];
       bool ok;
       if (is_load(in.op)) {
-        ok = (in.aux2 & kMemMovable) && invariant(in.a) &&
-             (!is_indexed(in) || invariant(in.b)) &&
+        ok = (in.aux2 & kMemMovable) && outside_loop(in.a, cx.li) &&
+             (!is_indexed(in) || outside_loop(in.b, cx.li)) &&
              ((in.aux2 & kMemReadonly) ||
-              (!any_call &&
+              (!cx.any_call &&
                !aliases_any(st_ix, in, [](uint32_t) { return false; })));
       } else if (in.op == Op::Vgather) {
-        ok = (in.aux2 & kMemMovable) && invariant(in.a) && invariant(in.b) &&
-             ((in.aux2 & kMemReadonly) || (!any_call && stores.empty()));
+        ok = (in.aux2 & kMemMovable) && outside_loop(in.a, cx.li) &&
+             outside_loop(in.b, cx.li) &&
+             ((in.aux2 & kMemReadonly) || (!cx.any_call && cx.stores.empty()));
       } else if (fn_.is_const(id)) {
         ok = true;  // moves only with code that reads it (below)
       } else {
@@ -1272,21 +1256,12 @@ bool Opt::licm_hoist(uint32_t li, uint32_t h,
   for (size_t i = cand.size(); i-- > 0;) {
     const uint32_t id = cand[i];
     const Inst& in = fn_.insts[id];
-    bool always = is_load(in.op) || in.op == Op::Vgather ||
-                  (reg_class(in.type) == 1 && !fn_.is_const(id));
-    switch (in.op) {
-      case Op::Div:
-      case Op::Sext:
-      case Op::Zext:
-      case Op::Narrow:
-      case Op::F64ToI32:
-      case Op::F64ToI64:
-      case Op::Bitcast:
-        always = true;
-        break;
-      default:
-        break;
-    }
+    const Op op = in.op;
+    const bool always = is_load(op) || op == Op::Vgather ||
+                        (reg_class(in.type) == 1 && !fn_.is_const(id)) ||
+                        op == Op::Div || op == Op::Sext || op == Op::Zext ||
+                        op == Op::Narrow || op == Op::F64ToI32 ||
+                        op == Op::F64ToI64 || op == Op::Bitcast;
     keep[i] = always || mark_[id] == 2;
     if (keep[i])
       for_each_operand(fn_, in, [&](uint32_t u) {
@@ -1301,14 +1276,14 @@ bool Opt::licm_hoist(uint32_t li, uint32_t h,
     mark_[cand[i]] = 1;  // until removed from its block below
   }
   if (moved.empty()) return false;
-  licm_ensure_preheader(li, h, out_edges, P);
-  preheaders_.push_back(P);
-  for (uint32_t b : ls[li].blocks)
+  licm_ensure_preheader(cx);
+  preheaders_.push_back(cx.P);
+  for (uint32_t b : ls[cx.li].blocks)
     filter_vec(fn_.blocks[b].insts, [&](uint32_t id) { return !mark_[id]; });
-  std::vector<uint32_t>& pi = fn_.blocks[P].insts;
+  std::vector<uint32_t>& pi = fn_.blocks[cx.P].insts;
   pi.insert(pi.end() - 1, moved.begin(), moved.end());
   for (uint32_t id : moved) {
-    def_blk_[id] = P;
+    def_blk_[id] = cx.P;
     mark_[id] = 1;
   }
   // Clear kMemMovable on accesses reading moved base/index values.
@@ -1324,54 +1299,48 @@ bool Opt::licm_hoist(uint32_t li, uint32_t h,
   return true;
 }
 
-std::vector<Opt::LicmCand> Opt::licm_promote_cands(
-    uint32_t li, const std::vector<uint32_t>& mems,
-    const std::vector<uint8_t>& gather_aliases, bool any_call) {
+std::vector<Opt::LicmCand> Opt::licm_promote_cands(const LicmCtx& cx) {
   std::vector<Loop>& ls = *loops_;
-  const auto addr_invariant = [&](uint32_t v) {
-    return def_blk_[v] != kNone && !in_loop(def_blk_[v], li);
-  };
   std::vector<LicmCand> cs;
   std::unordered_map<uint64_t, std::vector<uint32_t>> cs_at;
-  for (uint32_t b : ls[li].blocks)
+  for (uint32_t b : ls[cx.li].blocks)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Inst& in = fn_.insts[id];
-      if (!is_promotable_mem(in) || is_indexed(in) || !addr_invariant(in.a))
+      if (!is_promotable_mem(in) || is_indexed(in) ||
+          !outside_loop(in.a, cx.li))
         continue;
       std::vector<uint32_t>& at = cs_at[licm_word_key(in.a, in.b)];
-      size_t k = 0;
-      while (k < at.size() && cs[at[k]].type != in.type) ++k;
-      if (k == at.size()) {
+      auto it = std::find_if(at.begin(), at.end(), [&](uint32_t idx) {
+        return cs[idx].type == in.type;
+      });
+      if (it == at.end()) {
         at.push_back((uint32_t)cs.size());
         cs.push_back(LicmCand{in.a, in.b, in.type,
                               (uint8_t)(alias_class(in) << kAliasShift)});
+        it = at.end() - 1;
       }
-      LicmCand& c = cs[at[k]];
+      LicmCand& c = cs[*it];
       if (alias_class(in) != (c.bits >> kAliasShift)) c.bad = true;
       c.movable |= (in.aux2 & kMemMovable) != 0;
       c.movable_st |= in.op == Op::Store && (in.aux2 & kMemMovable) != 0;
       c.hot |= in.op == Op::Load && !fn_.blocks[b].cold;
       c.stored |= in.op == Op::Store;
-      c.bad |= loop_of_[b] != li;
+      c.bad |= loop_of_[b] != cx.li;
       c.score += fn_.blocks[b].cold ? 1.0 / 64 : 1.0;
     }
   MemIndex mem_ix;
-  index_mems(mems, mem_ix);
+  index_mems(cx.mems, mem_ix);
   std::vector<uint32_t> ok;
   for (uint32_t k = 0; k < (uint32_t)cs.size(); ++k) {
     const LicmCand& c = cs[k];
     if (c.bad || !c.movable || (c.stored && !c.movable_st) || !c.hot ||
-        !(c.stored || any_call))
+        !(c.stored || cx.any_call))
       continue;
     const Inst probe = cand_inst(c, Op::Load);
     const uint8_t c_alias = (uint8_t)(c.bits >> kAliasShift);
-    bool gather_may_alias = false;
-    for (uint8_t ga : gather_aliases) {
-      if (alias_overlaps(ga, c_alias)) {
-        gather_may_alias = true;
-        break;
-      }
-    }
+    const bool gather_may_alias =
+        std::any_of(cx.gather_aliases.begin(), cx.gather_aliases.end(),
+                    [&](uint8_t ga) { return alias_overlaps(ga, c_alias); });
     if (!gather_may_alias && !aliases_any(mem_ix, probe, [&](uint32_t m) {
           return exact_cand(fn_.insts[m], c);
         }))
@@ -1396,23 +1365,21 @@ std::vector<Opt::LicmCand> Opt::licm_promote_cands(
   return xs;
 }
 
-bool Opt::licm_can_promote_cfg(
-    uint32_t li, uint32_t h, const std::vector<uint32_t>& topo,
-    const std::vector<std::pair<uint32_t, uint32_t>>& back) const {
+bool Opt::licm_can_promote_cfg(const LicmCtx& cx) const {
   const std::vector<Loop>& ls = *loops_;
-  if (topo.size() != ls[li].blocks.size()) return false;
-  for (const auto& be : back) {
-    if (be.second == h) continue;
+  if (cx.topo.size() != ls[cx.li].blocks.size()) return false;
+  for (const auto& be : cx.back) {
+    if (be.second == cx.h) continue;
     bool natural = false;
-    for (uint32_t l = loop_of_[be.first]; l != kNone && l != li;
+    for (uint32_t l = loop_of_[be.first]; l != kNone && l != cx.li;
          l = ls[l].parent)
       natural |= ls[l].head == be.second;
     if (!natural) return false;
   }
-  for (uint32_t b : topo)
-    if (b != h)
+  for (uint32_t b : cx.topo)
+    if (b != cx.h)
       for (const auto& pe : in_edges_[b])
-        if (!in_loop(pe.first, li)) return false;
+        if (!in_loop(pe.first, cx.li)) return false;
   return true;
 }
 
@@ -1422,9 +1389,8 @@ void Opt::licm_sync_exits(uint32_t li, uint32_t b,
                           const std::vector<uint8_t>& synced) {
   std::vector<Loop>& ls = *loops_;
   const size_t nx = xs.size();
-  bool any_unsynced = false;
-  for (size_t x = 0; x < nx; ++x) any_unsynced |= !synced[x];
-  if (!any_unsynced) return;
+  if (std::all_of(synced.begin(), synced.end(), [](uint8_t s) { return s; }))
+    return;
   Function::Edge e[2];
   const int ns = fn_.succs(fn_.insts[fn_.blocks[b].insts.back()], e);
   uint32_t targets[2] = {kNone, kNone};
@@ -1448,26 +1414,22 @@ void Opt::licm_sync_exits(uint32_t li, uint32_t b,
   }
 }
 
-bool Opt::licm_promote(uint32_t li, uint32_t h,
-                       const std::vector<std::pair<uint32_t, int>>& out_edges,
-                       uint32_t& P, const std::vector<uint32_t>& topo,
-                       const std::vector<std::pair<uint32_t, uint32_t>>& back,
-                       const std::vector<uint32_t>& mems,
-                       const std::vector<uint8_t>& gather_aliases,
-                       bool any_call) {
-  std::vector<LicmCand> xs =
-      licm_promote_cands(li, mems, gather_aliases, any_call);
-  if (xs.empty() || !licm_can_promote_cfg(li, h, topo, back)) return false;
+bool Opt::licm_promote(LicmCtx& cx) {
+  std::vector<LicmCand> xs = licm_promote_cands(cx);
+  if (xs.empty() || !licm_can_promote_cfg(cx)) return false;
+  const uint32_t li = cx.li, h = cx.h;
+  const auto& topo = cx.topo;
+  const auto& back = cx.back;
   std::unordered_map<uint64_t, std::vector<uint32_t>> x_at;
   for (uint32_t x = 0; x < (uint32_t)xs.size(); ++x)
     x_at[licm_word_key(xs[x].base, xs[x].disp)].push_back(x);
   const size_t nx = xs.size();
   const auto is_back = [&](uint32_t from, uint32_t to) {
-    for (const auto& be : back)
-      if (be.first == from && be.second == to) return true;
-    return false;
+    return std::any_of(back.begin(), back.end(), [&](const auto& be) {
+      return be.first == from && be.second == to;
+    });
   };
-  licm_ensure_preheader(li, h, out_edges, P);
+  const uint32_t P = licm_ensure_preheader(cx);
   std::vector<uint32_t> hp(nx), init(nx);
   for (size_t x = 0; x < nx; ++x) {
     hp[x] = add_param(h, xs[x].type);
@@ -1572,13 +1534,13 @@ bool Opt::licm_promote(uint32_t li, uint32_t h,
     licm_sync_exits(li, b, xs, cur.v, cur.synced);
     out[b] = std::move(cur);
   }
-  for (const auto& pe : in_edges_[h]) {
-    if (pe.first == P) continue;
-    bool seen = false;
-    for (const auto& q : in_edges_[h])
-      if (&q < &pe && q.first == pe.first) seen = true;
-    if (seen) continue;
-    append_edge_args(fn_.blocks[pe.first].insts.back(), h, out.at(pe.first).v);
+  for (size_t i = 0; i < in_edges_[h].size(); ++i) {
+    const uint32_t u = in_edges_[h][i].first;
+    if (u == P ||
+        std::any_of(in_edges_[h].begin(), in_edges_[h].begin() + (ptrdiff_t)i,
+                    [&](const auto& q) { return q.first == u; }))
+      continue;
+    append_edge_args(fn_.blocks[u].insts.back(), h, out.at(u).v);
   }
   preheaders_.push_back(P);
   return true;
@@ -1586,48 +1548,38 @@ bool Opt::licm_promote(uint32_t li, uint32_t h,
 
 bool Opt::loop_licm(uint32_t li) {
   std::vector<Loop>& ls = *loops_;
-  const uint32_t h = ls[li].head;
-  std::vector<std::pair<uint32_t, int>> out_edges;
-  for (const auto& pe : in_edges_[h])
-    if (!in_loop(pe.first, li)) out_edges.push_back(pe);
-  if (out_edges.empty()) return false;
-  uint32_t P = kNone;
-  if (out_edges.size() == 1 &&
-      fn_.insts[fn_.blocks[out_edges[0].first].insts.back()].op == Op::Br)
-    P = out_edges[0].first;
-  bool any_call = false, hot_call = false, inner_call = false;
-  std::vector<uint32_t> stores, mems;
-  std::vector<uint8_t> gather_aliases;
+  LicmCtx cx;
+  cx.li = li;
+  cx.h = ls[li].head;
+  for (const auto& pe : in_edges_[cx.h])
+    if (!in_loop(pe.first, li)) cx.out_edges.push_back(pe);
+  if (cx.out_edges.empty()) return false;
+  if (cx.out_edges.size() == 1 &&
+      fn_.insts[fn_.blocks[cx.out_edges[0].first].insts.back()].op == Op::Br)
+    cx.P = cx.out_edges[0].first;
+  bool hot_call = false, inner_call = false;
   for (uint32_t b : ls[li].blocks)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Inst& in = fn_.insts[id];
       if (is_mem_call(in)) {
-        any_call = true;
+        cx.any_call = true;
         hot_call |= !fn_.blocks[b].cold;
         inner_call |= loop_of_[b] != li;
       } else if (is_store(in.op)) {
-        stores.push_back(id);
+        cx.stores.push_back(id);
       }
       if ((is_load(in.op) && !(in.aux2 & kMemReadonly)) || is_store(in.op))
-        mems.push_back(id);
+        cx.mems.push_back(id);
       if (in.op == Op::Vgather && !(in.aux2 & kMemReadonly))
-        gather_aliases.push_back(alias_class(in));
+        cx.gather_aliases.push_back(alias_class(in));
+      rewrite_operands(id);
     }
-  for (uint32_t b : ls[li].blocks)
-    for (uint32_t id : fn_.blocks[b].insts)
-      for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
 
-  std::vector<uint32_t> topo;
-  std::vector<std::pair<uint32_t, uint32_t>> back;
-  licm_topo_order(li, h, topo, back);
+  licm_topo_order(cx);
 
-  bool changed = false;
-  if (oo_.hoist)
-    changed |= licm_hoist(li, h, out_edges, P, topo, stores, any_call);
+  bool changed = oo_.hoist ? licm_hoist(cx) : false;
   if (!oo_.promote || hot_call || inner_call) return changed;
-  changed |= licm_promote(li, h, out_edges, P, topo, back, mems, gather_aliases,
-                          any_call);
-  return changed;
+  return changed | licm_promote(cx);
 }
 
 // Makes each block that no path reaches (order lists those that one does)
@@ -1733,14 +1685,17 @@ void Opt::dce() {
   const auto fits = [&](uint32_t target, uint32_t n) {
     return target == 0 || keep[target].size() == n;
   };
+  const auto compact_args = [&](uint32_t tb, uint32_t r, uint32_t w,
+                                uint32_t n) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; ++i)
+      if (tb == 0 || keep[tb][i]) fn_.extra[w + m++] = fn_.extra[r + i];
+    return m;
+  };
   for (uint32_t b : order) {
     Inst& t = fn_.insts[fn_.blocks[b].insts.back()];
     if (t.op == Op::Br) {
-      if (t.a == 0 || !fits(t.a, t.c)) continue;
-      uint32_t w = 0;
-      for (uint32_t i = 0; i < t.c; ++i)
-        if (keep[t.a][i]) fn_.extra[t.b + w++] = fn_.extra[t.b + i];
-      t.c = w;
+      if (t.a != 0 && fits(t.a, t.c)) t.c = compact_args(t.a, t.b, t.b, t.c);
     } else if (t.op == Op::BrCond) {
       const uint32_t p = t.b, q = p + 2 + fn_.extra[p + 1];
       if (!fits(fn_.extra[p], fn_.extra[p + 1]) ||
@@ -1749,14 +1704,10 @@ void Opt::dce() {
       uint32_t r = t.b, w = t.b;
       for (int k = 0; k < 2; ++k) {
         const uint32_t tb = fn_.extra[r], n = fn_.extra[r + 1];
-        const uint32_t at = w;
         fn_.extra[w] = tb;
-        w += 2;
-        uint32_t m = 0;
-        for (uint32_t i = 0; i < n; ++i)
-          if (tb == 0 || keep[tb][i]) fn_.extra[w + m++] = fn_.extra[r + 2 + i];
-        fn_.extra[at + 1] = m;
-        w += m;
+        const uint32_t m = compact_args(tb, r + 2, w + 2, n);
+        fn_.extra[w + 1] = m;
+        w += 2 + m;
         r += 2 + n;
       }
     }
@@ -1809,8 +1760,7 @@ void Opt::run() {
 // replacements).
 void Opt::resolve() {
   for (uint32_t b : rpo(fn_))
-    for (uint32_t id : fn_.blocks[b].insts)
-      for_each_operand_mut(fn_, fn_.insts[id], [&](uint32_t& u) { u = R(u); });
+    for (uint32_t id : fn_.blocks[b].insts) rewrite_operands(id);
 }
 
 // Walks the dominator tree: rewrites operands, simplifies, numbers
@@ -1849,8 +1799,7 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
       std::vector<uint32_t>& insts = fn_.blocks[f.b].insts;
       size_t w = 0;
       for (uint32_t id : insts) {
-        for_each_operand_mut(fn_, fn_.insts[id],
-                             [&](uint32_t& u) { u = R(u); });
+        rewrite_operands(id);
         if (simplify(id)) continue;
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         // A readonly load gives the same value wherever it runs: the
