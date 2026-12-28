@@ -30,6 +30,11 @@
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -87,7 +92,22 @@ void ledger_rule_tests() {
   const std::string name = "ar1";
   const std::string mir_text = slurp(dir + "/" + name + ".mir");
   DataMap data = DataMap::from_json(slurp(dir + "/" + name + ".json"));
-  const fs::path file = fs::temp_directory_path() / "stanli_ledger_rules.json";
+  const long pid =
+#ifdef _WIN32
+      static_cast<long>(_getpid());
+#else
+      static_cast<long>(getpid());
+#endif
+  const fs::path file =
+      fs::temp_directory_path() /
+      ("stanli_ledger_rules_" + std::to_string(pid) + ".json");
+  struct FileGuard {
+    fs::path path;
+    ~FileGuard() {
+      std::error_code ec;
+      fs::remove(path, ec);
+    }
+  } guard{file};
   const auto load = [&](const std::string& body) {
     std::ofstream(file) << body;
     return cross::Ledger::load(file.string());
@@ -114,7 +134,7 @@ void ledger_rule_tests() {
 
   const cross::Ledger elsewhere = load("[" + entry(other) + "]");
   expect(elsewhere.error.empty(), "ledger with a platform loads");
-  expect(!elsewhere.entries[0].applies_here(),
+  expect(!elsewhere.entries.empty() && !elsewhere.entries[0].applies_here(),
          "an entry for another platform does not apply here");
   expect(elsewhere.find(name, "lp", "default/no_cse") == nullptr,
          "an entry for another platform is not found");
@@ -122,22 +142,24 @@ void ledger_rule_tests() {
   expect(r.ok, "an entry for another platform is not stale here");
 
   const cross::Ledger own_os = load("[" + entry(os) + "]");
-  expect(own_os.error.empty() && own_os.entries[0].applies_here(),
+  expect(own_os.error.empty() && !own_os.entries.empty() &&
+             own_os.entries[0].applies_here(),
          "an entry for this operating system applies here");
   const cross::Ledger own = load("[" + entry(cross::LedgerEntry::here()) + "]");
-  expect(own.error.empty() && own.entries[0].applies_here(),
+  expect(own.error.empty() && !own.entries.empty() &&
+             own.entries[0].applies_here(),
          "an entry for this operating system and architecture applies here");
   const std::string arch =
       cross::LedgerEntry::here().find("arm64") != std::string::npos ? "x86_64"
                                                                     : "arm64";
   const cross::Ledger other_arch = load("[" + entry(os + "-" + arch) + "]");
-  expect(other_arch.error.empty() && !other_arch.entries[0].applies_here(),
+  expect(other_arch.error.empty() && !other_arch.entries.empty() &&
+             !other_arch.entries[0].applies_here(),
          "an entry for another architecture does not apply here");
   const cross::Ledger unknown = load("[" + entry("plan9") + "]");
   expect(!unknown.error.empty(), "an unknown platform is refused");
   expect(!load("[" + entry("linux-sparc") + "]").error.empty(),
          "an unknown architecture is refused");
-  fs::remove(file);
 }
 
 }  // namespace
