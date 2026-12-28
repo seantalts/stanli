@@ -1009,7 +1009,7 @@ bool FoldEvaluator::run_high_op(OpId oi) {
     scratch.resize(dst.size());
     for (size_t k = 0; k < dst.size(); ++k) {
       const ValueId src = m_.in(y, first + (int)k);
-      const double* p = &val_at(src);
+      const double* p = f.vals + m_.val_offset[src.v];
       scratch[k].assign(p, p + m_.types[src.v].size());
     }
     for (size_t k = 0; k < dst.size(); ++k) set(dst[k], scratch[k].data());
