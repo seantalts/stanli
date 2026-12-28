@@ -1130,6 +1130,169 @@ void test_c99_kahan_probes() {
     expect_true("P5 pow(0, 0.5) grad singular (non-finite)",
                 !std::isfinite(res.grad[0]));
   }
+
+  // R3-1: mismatched elementwise binary container division [2] ./ [1, 1]
+  // throws.
+  {
+    const std::string code = R"(
+      data {
+        int<lower=1> N;
+        int<lower=1> M;
+        complex_vector[N] x;
+        complex_vector[M] y;
+      }
+      parameters { real a; }
+      model {
+        complex_vector[N] q = x ./ y;
+        target += -0.5 * a * a + get_real(sum(q));
+      }
+    )";
+    const std::string data =
+        R"({"N": 1, "M": 2, "x": [[2.0, 0.0]], "y": [[1.0, 0.0], [1.0, 0.0]]})";
+    bool threw = false;
+    try {
+      CompiledModel cm = compile_stan_model("r3_shape_mismatch", code, data);
+      ir::StanLirRunner runner(cm.program.program, /*allow_native=*/false);
+      double q = 0.0, g = 0.0;
+      (void)runner.gradient(nullptr, &q, nullptr, &g);
+    } catch (const std::exception&) {
+      threw = true;
+    }
+    expect_true("R3-1 mismatched [1] ./ [2] throws", threw);
+  }
+
+  // R3-2: active-exponent zero-base pow(0, b) at b = 2 has grad_b == 0 (not
+  // NaN).
+  {
+    const std::string code = R"(
+      parameters { real b; }
+      model { target += get_real(pow(to_complex(0.0, 0.0), to_complex(b, 0.0))); }
+    )";
+    CompiledModel cm = compile_stan_model("r3_pow_zero_active_b", code);
+    EvalResult res = eval_both_engines("r3_pow_zero_active_b", cm, {2.0});
+    expect_near("R3-2 pow(0, b=2) lp", res.lp, 0.0, 1e-15);
+    expect_near("R3-2 pow(0, b=2) grad_b", res.grad[0], 0.0, 1e-15);
+  }
+
+  // R3-3, R3-5, R3-6, R3-8, R3-9: cdiv overflow & finite/inf, mixed-scale sqrt,
+  // near-pole atanh/atan, componentwise-finite exp/sin, C99 non-finite
+  // sqrt/asin.
+  {
+    const std::string code = R"(
+      data {
+        complex big_c;
+        complex quarter_c;
+        complex mix_sq;
+        complex pole_ath;
+        complex pole_at;
+        complex exp710;
+        complex sin711;
+      }
+      parameters { real a; }
+      model { target += -0.5 * a * a; }
+      generated quantities {
+        complex d_ov = big_c / quarter_c;
+        complex d_inf = big_c / to_complex(positive_infinity(), positive_infinity());
+        complex sq_mix = sqrt(mix_sq);
+        complex ath_p = atanh(pole_ath);
+        complex at_p = atan(pole_at);
+        complex ex_hi = exp(exp710);
+        complex sn_hi = sin(sin711);
+        complex sq_minf_nan = sqrt(to_complex(negative_infinity(), not_a_number()));
+        complex asn_pinf = asin(to_complex(positive_infinity(), 0.0));
+        complex asn_minf = asin(to_complex(negative_infinity(), 0.0));
+      }
+    )";
+    const std::string data = R"({
+      "big_c": [1e308, 1e308],
+      "quarter_c": [0.25, 0.25],
+      "mix_sq": [1e308, 1e-100],
+      "pole_ath": [1.0, 1e-200],
+      "pole_at": [1e-200, 1.0],
+      "exp710": [710.0, 1.0],
+      "sin711": [1e-300, 711.0]
+    })";
+    CompiledModel cm = compile_stan_model("r3_numerics", code, data);
+    EvalResult res = eval_both_engines("r3_numerics", cm, {0.0});
+    // wa: a(0), d_ov(1,2), d_inf(3,4), sq_mix(5,6), ath_p(7,8), at_p(9,10),
+    //     ex_hi(11,12), sn_hi(13,14), sq_minf_nan(15,16), asn_pinf(17,18),
+    //     asn_minf(19,20).
+    expect_true("R3-3 Re((1e308+1e308i)/(0.25+0.25i)) == +inf",
+                std::isinf(res.write_array[1]) && res.write_array[1] > 0.0);
+    expect_rel("R3-3 Im((1e308+1e308i)/(0.25+0.25i)) == 0", res.write_array[2],
+               0.0);
+    expect_rel("R3-3 Re((1e308+1e308i)/(inf+inf*i)) == 0", res.write_array[3],
+               0.0);
+    expect_rel("R3-3 Im((1e308+1e308i)/(inf+inf*i)) == 0", res.write_array[4],
+               0.0);
+    expect_rel("R3-5 Re(sqrt(1e308+1e-100i))", res.write_array[5], 1e154);
+    expect_rel("R3-5 Im(sqrt(1e308+1e-100i))", res.write_array[6], 5e-255);
+    const double want_pole = 0.5 * (std::log(2.0) - std::log(1e-200));
+    expect_rel("R3-6 Re(atanh(1+1e-200i))", res.write_array[7], want_pole);
+    expect_rel("R3-6 Im(atanh(1+1e-200i))", res.write_array[8], 0.25 * kPi);
+    expect_rel("R3-6 Re(atan(1e-200+i))", res.write_array[9], 0.25 * kPi);
+    expect_rel("R3-6 Im(atan(1e-200+i))", res.write_array[10], want_pole);
+    const double eh710 = std::exp(355.0);
+    expect_rel("R3-8 Re(exp(710+i))", res.write_array[11],
+               (eh710 * std::cos(1.0)) * eh710);
+    const double eh711 = std::exp(355.5);
+    expect_rel("R3-8 Re(sin(1e-300+711i))", res.write_array[13],
+               (eh711 * (0.5 * 1e-300)) * eh711);
+    expect_true("R3-9 Re(sqrt(-inf+nan*i)) is NaN",
+                std::isnan(res.write_array[15]));
+    expect_true("R3-9 Im(sqrt(-inf+nan*i)) is inf",
+                std::isinf(res.write_array[16]));
+    expect_rel("R3-9 Re(asin(+inf+0i)) == +pi/2", res.write_array[17],
+               0.5 * kPi);
+    expect_true("R3-9 Im(asin(+inf+0i)) == +inf",
+                std::isinf(res.write_array[18]) && res.write_array[18] > 0.0);
+    expect_rel("R3-9 Re(asin(-inf+0i)) == -pi/2", res.write_array[19],
+               -0.5 * kPi);
+    expect_true("R3-9 Im(asin(-inf+0i)) == +inf",
+                std::isinf(res.write_array[20]) && res.write_array[20] > 0.0);
+  }
+
+  // R3-4: seed-scaled pullback in Div (a = b = 1e-320, seed = 1e-320 -> da=+1,
+  // db=-1).
+  {
+    const std::string code = R"(
+      parameters {
+        complex a;
+        complex b;
+      }
+      model {
+        target += 1e-320 * get_real(a / b);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("r3_div_seed_scale", code);
+    const std::vector<double> q = {1e-320, 0.0, 1e-320, 0.0};
+    EvalResult res = eval_both_engines("r3_div_seed_scale", cm, q);
+    expect_rel("R3-4 d/da.re", res.grad[0], 1.0);
+    expect_rel("R3-4 d/da.im", res.grad[1], 0.0);
+    expect_rel("R3-4 d/db.re", res.grad[2], -1.0);
+    expect_rel("R3-4 d/db.im", res.grad[3], 0.0);
+  }
+
+  // R3-7: tanh/tan derivatives beyond 300 (1e260 * Re(tanh(300+0i)) -> grad
+  // ~ 1.06015862).
+  {
+    const std::string code = R"(
+      parameters {
+        complex z;
+        complex w;
+      }
+      model {
+        target += 1e260 * get_real(tanh(z)) + 1e260 * get_imag(tan(w));
+      }
+    )";
+    CompiledModel cm = compile_stan_model("r3_tanh_tan_300", code);
+    const std::vector<double> q = {300.0, 0.0, 0.0, 300.0};
+    EvalResult res = eval_both_engines("r3_tanh_tan_300", cm, q);
+    const double e300 = std::exp(-300.0);
+    const double want = (2.0 * e300) * ((2.0 * e300) * 1e260);
+    expect_rel("R3-7 d/dz.re 1e260*Re(tanh(300))", res.grad[0], want);
+    expect_rel("R3-7 d/dw.im 1e260*Im(tan(300i))", res.grad[3], want);
+  }
 }
 
 void test_nested_arrays_and_broadcast() {

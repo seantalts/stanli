@@ -546,11 +546,26 @@ class Desugarer {
     return dst;
   }
 
+  void emit_same_shape_check(const Expr& a, const Expr& b,
+                             std::vector<Stmt>& out) {
+    if (is_scalar_num(a) || is_scalar_num(b)) return;
+    std::vector<Expr> da = expr_extents(a), db = expr_extents(b);
+    for (size_t k = 0; k < da.size() && k < db.size(); ++k) {
+      Stmt err;
+      err.kind = Stmt::NRFunApp;
+      err.fn_lib = Expr::Lib::Internal;
+      err.fn_name = "FnFatalError";
+      err.fn_args = {mk_str("complex container dimensions do not match")};
+      out.push_back(mk_if(mk_bin("NEquals__", da[k], db[k], kInt), {err}));
+    }
+  }
+
   template <typename ScalarFn>
   Pair lift_binary_pair(const Pair& a, const Pair& b, UnsizedView rv,
                         std::vector<Stmt>& out, ScalarFn&& fn) {
     if (is_scalar_real(rv)) return fn(a, b, out);
     Pair ab = bind_pair(a, out), bb = bind_pair(b, out);
+    emit_same_shape_check(ab.re, bb.re, out);
     const Expr& donor = !is_scalar_num(ab.re) ? ab.re : bb.re;
     const bool data = ab.re.data_only && ab.im.data_only && bb.re.data_only &&
                       bb.im.data_only;
@@ -717,6 +732,11 @@ class Desugarer {
         if (!is_scalar_num(r) && is_scalar_num(i)) {
           Expr rb = bind_temp(r, out);
           return {rb, broadcast_scalar(i, rv, rb)};
+        }
+        if (!is_scalar_num(r) && !is_scalar_num(i)) {
+          Expr rb = bind_temp(r, out), ib = bind_temp(i, out);
+          emit_same_shape_check(rb, ib, out);
+          return {std::move(rb), std::move(ib)};
         }
         return {std::move(r), std::move(i)};
       }

@@ -18,12 +18,23 @@ namespace complex_scalar_detail {
 
 using C = std::complex<double>;
 
+constexpr double kPi = 3.14159265358979323846264338327950288;
 constexpr double kHalfPi = 1.57079632679489661923132169163975144;
+constexpr double kQuarterPi = 0.785398163397448309615660845819875721;
+constexpr double kThreeQuarterPi = 2.35619449019234492884698253745962716;
 constexpr double kLog2 = 0.693147180559945309417232121458176568;
 constexpr double kLog10 = 2.30258509299404568401799145468436421;
 
-// Overflow- and underflow-free complex division (exact frexp/ldexp scaling +
-// C99 Annex G.5.1 non-finite handling).
+double max_finite_exp(double a, double b, int* out_exp) {
+  int ea = 0, eb = 0;
+  if (a != 0.0) std::frexp(a, &ea);
+  if (b != 0.0) std::frexp(b, &eb);
+  *out_exp = (a == 0.0) ? eb : (b == 0.0 ? ea : std::max(ea, eb));
+  return std::max(std::fabs(a), std::fabs(b));
+}
+
+// Overflow- and underflow-free complex division (separate numerator/denominator
+// frexp/ldexp scaling + exact mixed-scale term fallback + C99 Annex G.5.1).
 C cdiv(C num, C den) {
   const double a = num.real(), b = num.imag();
   const double c = den.real(), d = den.imag();
@@ -31,19 +42,41 @@ C cdiv(C num, C den) {
       !std::isfinite(d) || (c == 0.0 && d == 0.0)) {
     if ((std::isinf(c) || std::isinf(d)) && std::isfinite(a) &&
         std::isfinite(b)) {
+      int ea = 0;
+      max_finite_exp(a, b, &ea);
+      const double as = std::ldexp(a, -ea);
+      const double bs = std::ldexp(b, -ea);
       const double cs = std::isinf(c) ? std::copysign(1.0, c) : 0.0;
       const double ds = std::isinf(d) ? std::copysign(1.0, d) : 0.0;
-      return C(0.0 * (a * cs + b * ds), 0.0 * (b * cs - a * ds));
+      return C(0.0 * (as * cs + bs * ds), 0.0 * (bs * cs - as * ds));
     }
     if ((std::isinf(a) || std::isinf(b)) && std::isfinite(c) &&
         std::isfinite(d)) {
+      int eb = 0;
+      max_finite_exp(c, d, &eb);
+      const double cs = std::ldexp(c, -eb);
+      const double ds = std::ldexp(d, -eb);
       const double as = std::isinf(a) ? std::copysign(1.0, a) : 0.0;
       const double bs = std::isinf(b) ? std::copysign(1.0, b) : 0.0;
       const double inf = std::numeric_limits<double>::infinity();
-      return C(inf * (as * c + bs * d), inf * (bs * c - as * d));
+      return C(inf * (as * cs + bs * ds), inf * (bs * cs - as * ds));
     }
     return num / den;
   }
+  if (a == 0.0 && b == 0.0) {
+    int eb = 0;
+    max_finite_exp(c, d, &eb);
+    const double cs = std::ldexp(c, -eb);
+    const double ds = std::ldexp(d, -eb);
+    return C(a * cs + b * ds, b * cs - a * ds);
+  }
+
+  int ea = 0, eb = 0;
+  max_finite_exp(a, b, &ea);
+  max_finite_exp(c, d, &eb);
+  const double as = std::ldexp(a, -ea), bs = std::ldexp(b, -ea);
+  const double cs = std::ldexp(c, -eb), ds = std::ldexp(d, -eb);
+
   auto prod_term = [](double x, double y, double md, double ts, int ed) {
     if (x == 0.0 || y == 0.0) return (x * y) / std::copysign(1.0, md * ts);
     int ex, ey;
@@ -56,43 +89,57 @@ C cdiv(C num, C den) {
     const double mx = std::frexp(x, &ex);
     return std::ldexp(mx / ts, ex - ed);
   };
+
   if (std::fabs(c) >= std::fabs(d)) {
-    int ec;
-    const double mc = std::frexp(c, &ec);
-    const double ds = std::ldexp(d, -ec);
-    const double r = ds / mc;
-    const double ts = mc + ds * r;
-    return C(quot_term(a, ts, ec) + prod_term(b, d, mc, ts, ec),
-             quot_term(b, ts, ec) - prod_term(a, d, mc, ts, ec));
+    const double r = ds / cs;
+    const double ts = cs + ds * r;
+    const bool under = std::fabs(r) < 1e-250;
+    const double re = (under && std::fabs(as) < 1e-200)
+                          ? quot_term(a, ts, eb) + prod_term(b, d, cs, ts, eb)
+                          : std::ldexp((as + bs * r) / ts, ea - eb);
+    const double im = (under && std::fabs(bs) < 1e-200)
+                          ? quot_term(b, ts, eb) - prod_term(a, d, cs, ts, eb)
+                          : std::ldexp((bs - as * r) / ts, ea - eb);
+    return C(re, im);
   }
-  int ed;
-  const double md = std::frexp(d, &ed);
-  const double cs = std::ldexp(c, -ed);
-  const double r = cs / md;
-  const double ts = md + cs * r;
-  return C(prod_term(a, c, md, ts, ed) + quot_term(b, ts, ed),
-           prod_term(b, c, md, ts, ed) - quot_term(a, ts, ed));
+  const double r = cs / ds;
+  const double ts = ds + cs * r;
+  const bool under = std::fabs(r) < 1e-250;
+  const double re = (under && std::fabs(bs) < 1e-200)
+                        ? prod_term(a, c, ds, ts, eb) + quot_term(b, ts, eb)
+                        : std::ldexp((as * r + bs) / ts, ea - eb);
+  const double im = (under && std::fabs(as) < 1e-200)
+                        ? prod_term(b, c, ds, ts, eb) - quot_term(a, ts, eb)
+                        : std::ldexp((bs * r - as) / ts, ea - eb);
+  return C(re, im);
 }
 
 // C99 Annex G.6.4.2 + even-exponent frexp/ldexp scaling (handles extremes,
-// subnormals like sqrt(0.01 + denorm_min*i), signed zeros, and Inf/NaN).
+// mixed-scale sqrt(1e308 + 1e-100i), subnormals, signed zeros, and Inf/NaN).
 C csqrt(C z) {
   const double x = z.real(), y = z.imag();
   const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
   if (std::isinf(y)) return C(inf, std::copysign(inf, y));
   if (std::isinf(x)) {
-    if (std::isnan(y))
-      return C(x < 0.0 ? std::numeric_limits<double>::quiet_NaN() : inf, y);
+    if (std::isnan(y)) return x < 0.0 ? C(qnan, inf) : C(inf, qnan);
     return x < 0.0 ? C(0.0, std::copysign(inf, y))
                    : C(inf, std::copysign(0.0, y));
   }
-  if (std::isnan(x) || std::isnan(y))
-    return C(std::numeric_limits<double>::quiet_NaN(),
-             std::numeric_limits<double>::quiet_NaN());
+  if (std::isnan(x) || std::isnan(y)) return C(qnan, qnan);
   if (x == 0.0 && y == 0.0) return C(0.0, y);
+
   int ex = 0, ey = 0;
   if (x != 0.0) std::frexp(x, &ex);
   if (y != 0.0) std::frexp(y, &ey);
+  // When |x| vastly dominates |y|, avoid underflowing y under x's scale.
+  if (x != 0.0 && (y == 0.0 || ex - ey > 60)) {
+    const int k = ex / 2;
+    const double u = std::ldexp(std::sqrt(std::fabs(std::ldexp(x, -2 * k))), k);
+    const double v = (y == 0.0) ? y : (y / u) * 0.5;
+    if (x >= 0.0) return C(u, v);
+    return C(std::fabs(v), std::copysign(u, y));
+  }
   const int e = (x == 0.0) ? ey : (y == 0.0 ? ex : std::max(ex, ey));
   const int k = e / 2;
   const double xs = std::ldexp(x, -2 * k);
@@ -105,6 +152,50 @@ C csqrt(C z) {
   const double v = std::copysign(std::sqrt(0.5 * (r - xs)), y);
   return C(std::ldexp(std::fabs(ys / v) * 0.5, k), std::ldexp(v, k));
 }
+
+// Compute exp(x) * scale without premature overflow when x > 709 and |scale|<1.
+double exp_mul(double x, double scale) {
+  if (scale == 0.0 && std::isfinite(x)) return std::copysign(0.0, scale);
+  if (x > 709.0 && x < 1500.0 && std::isfinite(scale)) {
+    const double h = std::exp(0.5 * x);
+    return (h * scale) * h;
+  }
+  return std::exp(x) * scale;
+}
+
+C cexp(C z) {
+  const double x = z.real(), y = z.imag();
+  if (x > 709.0 && std::isfinite(x) && std::isfinite(y))
+    return C(exp_mul(x, std::cos(y)), exp_mul(x, std::sin(y)));
+  return std::exp(z);
+}
+
+C csinh(C z) {
+  const double x = z.real(), y = z.imag();
+  if (std::fabs(x) > 709.0 && std::isfinite(x) && std::isfinite(y)) {
+    const double ax = std::fabs(x);
+    const double sgn = x < 0.0 ? -0.5 : 0.5;
+    return C(exp_mul(ax, sgn * std::cos(y)), exp_mul(ax, 0.5 * std::sin(y)));
+  }
+  return std::sinh(z);
+}
+
+C ccosh(C z) {
+  const double x = z.real(), y = z.imag();
+  if (std::fabs(x) > 709.0 && std::isfinite(x) && std::isfinite(y)) {
+    const double ax = std::fabs(x);
+    const double sgn = x < 0.0 ? -0.5 : 0.5;
+    return C(exp_mul(ax, 0.5 * std::cos(y)), exp_mul(ax, sgn * std::sin(y)));
+  }
+  return std::cosh(z);
+}
+
+C csin(C z) {
+  const C w = csinh(C(-z.imag(), z.real()));
+  return C(w.imag(), -w.real());
+}
+
+C ccos(C z) { return ccosh(C(-z.imag(), z.real())); }
 
 // C99 Annex G.6.3.2 complex log: overflow-free and accurate near |z| == 1.
 C clog(C z) {
@@ -130,7 +221,7 @@ C cpow(C a, C b) {
   if (b.real() == 1.0 && b.imag() == 0.0) return a;
   if (a.real() == 0.0 && a.imag() == 0.0 && b.real() > 0.0 && b.imag() == 0.0)
     return C(0.0, 0.0);
-  return std::exp(b * clog(a));
+  return cexp(b * clog(a));
 }
 
 C ctan(C z) {
@@ -145,9 +236,19 @@ C ctanh(C z) {
   return cdiv(C(tx * cy, sy), C(cy, tx * sy));
 }
 
-// Kahan (1987) branch-cut-exact, cancellation-free inverse trig/hyperbolic:
+// Kahan (1987) + C99 Annex G.6.2 inverse trig/hyperbolic:
 C cacos(C z) {
   const double x = z.real(), y = z.imag();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  if (std::isinf(x) || std::isinf(y)) {
+    if (std::isnan(y)) return C(qnan, inf);
+    if (std::isnan(x)) return C(qnan, -std::copysign(inf, y));
+    if (std::isinf(x) && std::isinf(y))
+      return C(x < 0.0 ? kThreeQuarterPi : kQuarterPi, -std::copysign(inf, y));
+    if (std::isinf(x)) return C(x < 0.0 ? kPi : 0.0, -std::copysign(inf, y));
+    return C(kHalfPi, -std::copysign(inf, y));
+  }
   const double m = std::max(std::fabs(x), std::fabs(y));
   if (std::isfinite(m) && m > 1e150) {
     const C lg = clog(z);
@@ -161,6 +262,17 @@ C cacos(C z) {
 
 C casin(C z) {
   const double x = z.real(), y = z.imag();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  if (std::isinf(x) || std::isinf(y)) {
+    if (std::isnan(y)) return C(qnan, inf);
+    if (std::isnan(x)) return C(qnan, std::copysign(inf, y));
+    if (std::isinf(x) && std::isinf(y))
+      return C(std::copysign(kQuarterPi, x), std::copysign(inf, y));
+    if (std::isinf(x))
+      return C(std::copysign(kHalfPi, x), std::copysign(inf, y));
+    return C(std::copysign(0.0, x), std::copysign(inf, y));
+  }
   const double m = std::max(std::fabs(x), std::fabs(y));
   if (std::isfinite(m) && m > 1e150) {
     const C lg = clog(z);
@@ -179,6 +291,15 @@ C casinh(C z) {
 
 C cacosh(C z) {
   const double x = z.real(), y = z.imag();
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  if (std::isinf(x) || std::isinf(y)) {
+    if (std::isnan(x) || std::isnan(y)) return C(inf, qnan);
+    if (std::isinf(x) && std::isinf(y))
+      return C(inf, std::copysign(x < 0.0 ? kThreeQuarterPi : kQuarterPi, y));
+    if (std::isinf(x)) return C(inf, std::copysign(x < 0.0 ? kPi : 0.0, y));
+    return C(inf, std::copysign(kHalfPi, y));
+  }
   const double m = std::max(std::fabs(x), std::fabs(y));
   if (std::isfinite(m) && m > 1e150) {
     const C lg = clog(z);
@@ -192,15 +313,30 @@ C cacosh(C z) {
 
 C catanh(C z) {
   const double x = z.real(), y = z.imag();
+  if (std::isinf(x) || std::isinf(y)) {
+    if (std::isnan(y)) return C(std::copysign(0.0, x), y);
+    if (std::isnan(x)) return C(0.0, std::copysign(kHalfPi, y));
+    return C(std::copysign(0.0, x), std::copysign(kHalfPi, y));
+  }
   const double m = std::max(std::fabs(x), std::fabs(y));
   if (std::isfinite(m) && m > 1e150)
     return C(cdiv(C(1.0, 0.0), z).real(), std::copysign(kHalfPi, y));
   const double ax = std::fabs(x);
   const double dm = 1.0 - ax;
-  const double denom = dm * dm + y * y;
-  const double re =
-      denom == 0.0 ? std::copysign(std::numeric_limits<double>::infinity(), x)
-                   : std::copysign(0.25 * std::log1p(4.0 * ax / denom), x);
+  double re;
+  if (std::max(std::fabs(dm), std::fabs(y)) < 1e-100) {
+    const double h_minus = std::hypot(dm, y);
+    re = h_minus == 0.0
+             ? std::copysign(std::numeric_limits<double>::infinity(), x)
+             : std::copysign(0.5 * (std::log(std::hypot(1.0 + ax, y)) -
+                                    std::log(h_minus)),
+                             x);
+  } else {
+    const double denom = dm * dm + y * y;
+    re = denom == 0.0
+             ? std::copysign(std::numeric_limits<double>::infinity(), x)
+             : std::copysign(0.25 * std::log1p(4.0 * ax / denom), x);
+  }
   return C(re, 0.5 * std::atan2(2.0 * y, (1.0 - ax) * (1.0 + ax) - y * y));
 }
 
@@ -216,11 +352,42 @@ C cproj(C z) {
   return z;
 }
 
-void accum_holomorphic(C df, C adj_out, KernelCtx& ctx, int re_idx,
-                       int im_idx) {
-  const C g = std::conj(df) * adj_out;
+void add_adj(C g, KernelCtx& ctx, int re_idx, int im_idx) {
   if (ctx.in_adj[re_idx].data) ctx.in_adj[re_idx].data[0] += g.real();
   if (ctx.in_adj[im_idx].data) ctx.in_adj[im_idx].data[0] += g.imag();
+}
+
+void accum_holomorphic(C df, C adj_out, KernelCtx& ctx, int re_idx,
+                       int im_idx) {
+  add_adj(std::conj(df) * adj_out, ctx, re_idx, im_idx);
+}
+
+// Seed-scaled pullback for sech^2(u) (shared by tanh(z) with u=z and tan(z)
+// with u=-i*z): avoids artificial 300 cutoff when |adj| is large (e.g. 1e260).
+C sech2_pullback(C u, C adj) {
+  const double ax = std::fabs(u.real());
+  if (ax <= 20.0) {
+    const C c = std::cosh(u);
+    return cdiv(cdiv(adj, std::conj(c)), std::conj(c));
+  }
+  const double y = u.imag();
+  const C phase(std::cos(y), u.real() > 0.0 ? std::sin(y) : -std::sin(y));
+  if (ax <= 700.0) {
+    const double e1 = std::exp(-ax);
+    const C denom = C(1.0, 0.0) + (e1 * e1) * (phase * phase);
+    const C t1 = cdiv((2.0 * e1) * (adj * phase), denom);
+    return cdiv((2.0 * e1) * (t1 * phase), denom);
+  }
+  // ax > 700: exp(-2*ax) < 1e-600 so denom == 1 to full precision; apply
+  // exp(-0.5*ax) in four steps to prevent premature underflow against large
+  // adj.
+  const double eh = std::exp(-0.5 * ax);
+  C g = adj * phase;
+  g = (2.0 * eh) * g;
+  g = eh * g;
+  g = g * phase;
+  g = (2.0 * eh) * g;
+  return eh * g;
 }
 
 void complex_scalar_fwd(KernelCtx& ctx) {
@@ -229,7 +396,7 @@ void complex_scalar_fwd(KernelCtx& ctx) {
   C w(0.0, 0.0);
   switch (op) {
     case ComplexScalarOp::Exp:
-      w = std::exp(a);
+      w = cexp(a);
       break;
     case ComplexScalarOp::Log:
       w = clog(a);
@@ -243,19 +410,19 @@ void complex_scalar_fwd(KernelCtx& ctx) {
       w = csqrt(a);
       break;
     case ComplexScalarOp::Sin:
-      w = std::sin(a);
+      w = csin(a);
       break;
     case ComplexScalarOp::Cos:
-      w = std::cos(a);
+      w = ccos(a);
       break;
     case ComplexScalarOp::Tan:
       w = ctan(a);
       break;
     case ComplexScalarOp::Sinh:
-      w = std::sinh(a);
+      w = csinh(a);
       break;
     case ComplexScalarOp::Cosh:
-      w = std::cosh(a);
+      w = ccosh(a);
       break;
     case ComplexScalarOp::Tanh:
       w = ctanh(a);
@@ -308,9 +475,14 @@ void complex_scalar_bwd(KernelCtx& ctx) {
 
   if (op == ComplexScalarOp::Div) {
     const C b(ctx.in[2].data[0], ctx.in[3].data[0]);
-    if (need_a) accum_holomorphic(cdiv(C(1.0, 0.0), b), adj, ctx, 0, 1);
-    if (ctx.in_adj[2].data || ctx.in_adj[3].data)
-      accum_holomorphic(cdiv(-w, b), adj, ctx, 2, 3);
+    const C ga = cdiv(adj, std::conj(b));
+    if (need_a) add_adj(ga, ctx, 0, 1);
+    if (ctx.in_adj[2].data || ctx.in_adj[3].data) {
+      const C gb = (std::isfinite(ga.real()) && std::isfinite(ga.imag()))
+                       ? -(ga * std::conj(w))
+                       : -cdiv(adj * std::conj(w), std::conj(b));
+      add_adj(gb, ctx, 2, 3);
+    }
     return;
   }
   if (op == ComplexScalarOp::Pow) {
@@ -321,20 +493,41 @@ void complex_scalar_bwd(KernelCtx& ctx) {
                        : b * cpow(a, b - C(1.0, 0.0));
       accum_holomorphic(da, adj, ctx, 0, 1);
     }
-    if (ctx.in_adj[2].data || ctx.in_adj[3].data)
-      accum_holomorphic(w * clog(a), adj, ctx, 2, 3);
+    if (ctx.in_adj[2].data || ctx.in_adj[3].data) {
+      const bool zero_pos_real = (a.real() == 0.0 && a.imag() == 0.0 &&
+                                  b.real() > 0.0 && b.imag() == 0.0);
+      const C db = zero_pos_real ? C(0.0, 0.0) : w * clog(a);
+      accum_holomorphic(db, adj, ctx, 2, 3);
+    }
     return;
   }
   if (!need_a) return;
   if (op == ComplexScalarOp::Proj) {
-    if (!std::isinf(a.real()) && !std::isinf(a.imag())) {
-      if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] += adj.real();
-      if (ctx.in_adj[1].data) ctx.in_adj[1].data[0] += adj.imag();
-    }
+    if (!std::isinf(a.real()) && !std::isinf(a.imag())) add_adj(adj, ctx, 0, 1);
     return;
   }
   if (op == ComplexScalarOp::Arg) {
-    accum_holomorphic(cdiv(C(1.0, 0.0), a), C(0.0, adj.real()), ctx, 0, 1);
+    add_adj(cdiv(C(0.0, adj.real()), std::conj(a)), ctx, 0, 1);
+    return;
+  }
+  if (op == ComplexScalarOp::Log) {
+    add_adj(cdiv(adj, std::conj(a)), ctx, 0, 1);
+    return;
+  }
+  if (op == ComplexScalarOp::Log10) {
+    add_adj(cdiv(adj / kLog10, std::conj(a)), ctx, 0, 1);
+    return;
+  }
+  if (op == ComplexScalarOp::Sqrt) {
+    add_adj(cdiv(adj, 2.0 * std::conj(w)), ctx, 0, 1);
+    return;
+  }
+  if (op == ComplexScalarOp::Tanh) {
+    add_adj(sech2_pullback(a, adj), ctx, 0, 1);
+    return;
+  }
+  if (op == ComplexScalarOp::Tan) {
+    add_adj(sech2_pullback(C(a.imag(), -a.real()), adj), ctx, 0, 1);
     return;
   }
 
@@ -343,41 +536,18 @@ void complex_scalar_bwd(KernelCtx& ctx) {
     case ComplexScalarOp::Exp:
       df = w;
       break;
-    case ComplexScalarOp::Log:
-      df = cdiv(C(1.0, 0.0), a);
-      break;
-    case ComplexScalarOp::Log10:
-      df = cdiv(C(1.0 / kLog10, 0.0), a);
-      break;
-    case ComplexScalarOp::Sqrt:
-      df = cdiv(C(0.5, 0.0), w);
-      break;
     case ComplexScalarOp::Sin:
-      df = std::cos(a);
+      df = ccos(a);
       break;
     case ComplexScalarOp::Cos:
-      df = -std::sin(a);
+      df = -csin(a);
       break;
-    case ComplexScalarOp::Tan: {
-      if (std::fabs(a.imag()) < 300.0) {
-        const C c = std::cos(a);
-        df = cdiv(C(1.0, 0.0), c) * cdiv(C(1.0, 0.0), c);
-      }
-      break;
-    }
     case ComplexScalarOp::Sinh:
-      df = std::cosh(a);
+      df = ccosh(a);
       break;
     case ComplexScalarOp::Cosh:
-      df = std::sinh(a);
+      df = csinh(a);
       break;
-    case ComplexScalarOp::Tanh: {
-      if (std::fabs(a.real()) < 300.0) {
-        const C c = std::cosh(a);
-        df = cdiv(C(1.0, 0.0), c) * cdiv(C(1.0, 0.0), c);
-      }
-      break;
-    }
     case ComplexScalarOp::Asin:
       df = cdiv(C(1.0, 0.0), csqrt(C(1.0 + a.real(), a.imag()))) *
            cdiv(C(1.0, 0.0), csqrt(C(1.0 - a.real(), -a.imag())));
