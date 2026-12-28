@@ -22,7 +22,7 @@ QuickJSR, or in V8 when V8 is installed.
   `3298` PASS, CPU:elapsed `1.03`).
 * 3-OS GitHub Actions `R CMD check --as-cran` (`ubuntu-latest` release/devel,
   `macos-latest`, `windows-latest` Rtools45), win-builder (R-release and
-  R-devel), and mac-builder: run on the final `0.45.0` tarball prior to
+  R-devel), and mac-builder: run on the final `0.46.0` tarball prior to
   submission.
 
 ## R CMD check results
@@ -39,7 +39,7 @@ macOS (arm64, `--as-cran --no-manual --no-vignettes`): 0 errors |
 
 ## Notes on the package
 
-* Source package size. The staged tarball is `2.74 MiB` (`962` files,
+* Source package size. The staged tarball is `2.87 MiB` (`967` files,
   longest path 75 characters), including the native `veclift` JIT library
   and bundled `inst/js/stanc.js` (2.69 MB).
 * Zero bundled Eigen and zero `stan/math/rev/` includes. The package links
@@ -56,7 +56,7 @@ macOS (arm64, `--as-cran --no-manual --no-vignettes`): 0 errors |
 * Warnings. Under `-O2 -Wall -Wpedantic -Wsign-compare`, staged C/C++ sources
   compile with 0 errors and 0 warnings on Apple clang 21.0.0 and GCC.
 * Bundled headers. The package needs a newer Stan Math than StanHeaders
-  ships, so `src/include/` holds the pinned Stan Math (`437` files, trimmed
+  ships, so `src/include/` holds the pinned Stan Math (`438` files, trimmed
   from 946), Stan (36 files), and RapidJSON (24 files) headers that its
   sources include.
 * Licenses of bundled code. The package's own code is BSD 3-Clause, and

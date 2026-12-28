@@ -1,7 +1,7 @@
 {
   "identity": {
     "config": {
-      "bench": "/Users/xitrium/claud/stanli-bench-415/build-rel/bench_grad",
+      "bench": "/Users/xitrium/claud/stanli-bench-415-final/build-rel/bench_grad",
       "build_timeout": 900,
       "cmdstan": "/Users/xitrium/claud/stanrt/deps/cmdstan",
       "corpus": "all",
@@ -17,7 +17,7 @@
       "warmup_ms": 20
     },
     "executables": {
-      "bench": "c41fcdcaae2da890dc68c89ae19083508f6e17991ea920a9f05a0a9a0e99912f",
+      "bench": "17b57137cd8057f1271c65d5e3988fc42fd7aaf63affadefa61431dd111834c8",
       "stanc": "d549f0ddbccff17f6b882a54109339f2a0f718b3d1fc09fce118ccdf452adc2d",
       "stanli_compile": "6242d52865a315ae3117b42277d537659efbf73840491bf2ff87bf7d2e0efae3"
     },
@@ -3785,8 +3785,8 @@
       "tools/verify_refs.py": "3b002c12b53cc9dfb40adaa89b92a37f761e7b1368fd6017769e89c94b48bd76"
     },
     "stanli_source": {
-      "head": "ae3b35461ac30611fee0ca8d5c34788eeaa97bee",
-      "tracked_diff_sha256": "eecf67898e236144b4ffda6b0bf1ff71f4220250c7ac80793b1ac4c8c55db9ba"
+      "head": "441e8d0434923ce3b4ed32e556885a12fecb41fa",
+      "tracked_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     },
     "threads": {
       "MKL_NUM_THREADS": "1",
@@ -3841,6 +3841,6 @@
       }
     }
   },
-  "run_id": "fb19daadb88a368e",
-  "started_utc": "2026-12-28T11:27:49Z"
+  "run_id": "31dfa78c0795e25c",
+  "started_utc": "2026-12-28T13:43:52Z"
 }

@@ -1,5 +1,92 @@
 # Changelog
 
+## 0.46.0
+
+`0.46.0` lifts the full **415-model** Apple M3 Ultra corpus to **4.34x
+median** / **5.17x geomean** faster gradients than CmdStan (**415/415** models
+at par or faster, **39x median** / **36x geomean** total sampling proxy;
+**24.99 h → 3.91 h**, saving **21.08 h / 84.4%**), delivers 60 cycles of
+multi-objective hill-climbing across `StanLIR`, `veclift`, and runtime kernels
+(**-1.89 MiB** Linux ELF / **-1.55 MiB** macOS ARM64 `.text` in Cycles 2–21
+plus over `10,800` net lines removed across Stroke-2 compression waves), adds
+front-door `complex` number support (unlocking 51 upstream `stanc3` complex
+models with zero new Stan Math headers) and
+`singular_values`/`svd_U`/`svd_V` builtins, and expands the public benchmark
+corpus from `404` to `415` models (`429/429` numerically verified against
+CmdStan).
+
+### Performance
+
+- **Full 415/415 M3 Ultra benchmark refresh (run `31dfa78c0795e25c`):**
+  - Lifts the entire **415-model** corpus to **4.34x median** / **5.17x
+    geomean** faster gradients than CmdStan (**415/415** models at par or
+    faster, **39x median** / **36x geomean** total sampling proxy; **24.99 h →
+    3.91 h**, saving **21.08 h / 84.4%**).
+  - All 11 newly added corpus models are built, timed, and categorized with
+    zero unmeasured models.
+- **Direct power-series `log_modified_bessel_first_kind` fast path (#977):**
+  - Added `log_bessel_i_series` for `v > -1`, `v != 0/1`, `0 < z <= 100`,
+    precomputing `kLogFact[2..20]` with a derivative-only `!A0 && A1` chain
+    path.
+  - `casestudies_birthdays_hsgp` improved from `0.93x` to **`2.74x`** faster
+    than CmdStan on M3 Ultra (**-63%** gradient time) and **`-31.3%`** on
+    Linux x86-64, bringing **415/415** corpus models faster than CmdStan.
+- **Multi-objective hill-climbing Cycles 2–61 (#961, #962, #963, #966, #968, #969, #970, #971, #972, #973, #974, #975):**
+  - Cycles 2–21 (#961): **-8.30%** 404-model geomean, **-5.46%** blind
+    held-out geomean, **-1.89 MiB** Linux ELF / **-1.55 MiB** macOS ARM64
+    `.text`.
+  - High-ROI kernel and JIT wins: slot-major zero-spill `scatter_add_laned`
+    (#972); AVX2/AVX-512 `small_dgemm_jit` (`NN`/`NT`/`TN`/`TT`) and widened
+    `getrs_n_v2` cutting `ctsem_ctsm_post4_100` by **-9.3%** and **-2.8%**
+    (**-887 s** setup-inclusive, #970, #972); single canonical small-MNC helper
+    (`stanguide_copula` **-9.8%** warm / **-67%** first-grad, #973); bit-exact
+    hoisted `mu == 0` / `sg == 1` `offset_multiplier_forward` fast paths (#973);
+    fused scalar-`sigma` `normal_id_glm_fwd` (`diamonds` **-22%** on ARM64) and
+    4-pivot `chol_bwd` (#975); faster `tail_density_bwd` (#974); runtime-first
+    link order and x86-64 function/loop alignment (#966); and `nes`
+    (**-20.2%**) / `brms_sar` (**-18.2%**) speedups (#971).
+  - Stroke-2 compression and architectural unification across `runtime/` and
+    `libs/veclift/`: collapsed duplicate init, cold, WASM, lowering, and JIT
+    code (**-2,181** LOC in #962, **-1,907** in #963, **-6,767** across
+    #966/#968–#975) while shrinking Linux ELF `.text` and passing the
+    numerical reference gates on all `429/429` models.
+
+### Features
+
+- **Front-door `complex` number support (#967):**
+  - Self-contained MIR-to-real desugaring (`mir_desugar_complex`) plus a
+    pure-C++ `<complex>` C99 Annex G `OP_COMPLEX_SCALAR` kernel with zero new
+    Stan Math headers.
+  - Unlocks 51 upstream `stanc3` complex models and adds R complex data
+    round-trip support.
+- **`singular_values`, `svd_U`, and `svd_V` builtins (#965):**
+  - Exposed `singular_values(A)`, `svd_U(A)`, and `svd_V(A)` on mode-aware
+    `OP_SVD`.
+
+### Fixes
+
+- **Tuple-returning UDFs and homonymous tuple temporaries (#965):**
+  - Scope-keyed zero-size locals fix `return qr_thin(A);` and colliding tuple
+    temporary names.
+- **`Reroller::def` heap out-of-bounds fix (#964):**
+  - Added `sync_index_sizes()` to keep index buffers in sync during rerolling.
+- **Bidirectional overflow-safe SIMD reductions (#971):**
+  - `pairwise_sum_safe` preserves exact `NaN`/`±Inf` cancellation semantics in
+    both directions.
+- **Linux GCC / glibc 2.28 build fixes (#962).**
+
+### Docs and Internal
+
+- **Expanded corpus and basis idioms (#964, #976):**
+  - Added `+11` permissive real-world models (`404 → 415` timed, `418 → 429`
+    reference-verified) categorized in `tools/model_categories.json`, plus `+7`
+    Stan 2.30–2.36 `benchmarks/basis_idioms/` (`62 → 69`).
+- **Faster CI and CTest (#962, #963, #966):**
+  - Sharded signature, ASan, and JIT-bits test suites
+    (`STANLI_SIGNATURE_FULL_SHARDS=16`, `STANLI_JIT_BITS_SHARDS=8`).
+- **R documentation fix (#960):**
+  - Use an absolute GitHub URL for `lp-constant.md` in `r/README.md`.
+
 ## 0.45.0
 
 `0.45.0` completes the transition to a unified `StanLIR` + `veclift` JIT
