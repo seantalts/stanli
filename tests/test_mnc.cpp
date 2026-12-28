@@ -801,5 +801,22 @@ int main() {
                                OP_MULTI_NORMAL_CHOL_LPDF);
           }
 
+  // Regression: summing log(L_ii) preserves small nonzero log_det when
+  // multiplying L_00 * L_11 would round to 1.0 (e.g. 1 + 2^-27 and 1 - 2^-27).
+  {
+    const double eps = std::ldexp(1.0, -27);
+    Inputs cancel;
+    cancel.n = 2;
+    cancel.m = 1;
+    cancel.y = {0.0, 0.0};
+    cancel.mu = {0.0, 0.0};
+    cancel.L = {1.0 + eps, 0.0, 0.0, 1.0 - eps};
+    const auto got = run_direct(cancel, 0x84u, 1.0, sentinel(2, 1.0),
+                                sentinel(2, 2.0), sentinel(4, 3.0));
+    const double want = -(std::log(1.0 + eps) + std::log(1.0 - eps));
+    check(std::fabs(got.density - want) <= 1e-18,
+          "mnc cancellation log_det preserved");
+  }
+
   return finish("test_mnc");
 }

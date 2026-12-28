@@ -897,17 +897,8 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   if (rc != 0) return rc;
   if (!propto || (mask & 4u)) {
     double log_det = 0.0;
-    double prod = l[0];
-    bool fast_prod = prod >= 1e-50 && prod <= 1e50;
-    for (int64_t i = 1; i < n; ++i) {
-      const double d = l[i + i * n];
-      fast_prod = fast_prod && d >= 1e-50 && d <= 1e50;
-      prod *= d;
-    }
-    if (fast_prod)
-      log_det = block_math::log_scalar(prod);
-    else
-      for (int64_t i = 0; i < n; ++i) log_det += std::log(l[i + i * n]);
+    for (int64_t i = 0; i < n; ++i)
+      log_det += block_math::log_scalar(l[i + i * n]);
     logp -= log_det;
   }
   logp += quad;
