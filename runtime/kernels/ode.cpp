@@ -319,6 +319,62 @@ KernelState* make_ode_state(const KernelShape&) { return new OdeState(); }
 // (CallbackRunner::jacobian_rows), which is how Stan Math's var evaluation
 // took each row, with each derivative read as a var's adjoint is (0 plus
 // the sweep's value).
+template <bool ThetaAutodiff>
+ir::JacobianIo make_jac_io(const ir::CallbackLayout& L, double& t,
+                           const double* y, const double* theta,
+                           const double* x_r, size_t states,
+                           size_t theta_source, double* f_out, double* jy_out,
+                           double* jth_out, const double* inputs[4],
+                           double* cols[4], int64_t stride[4]) {
+  const size_t n_th = static_cast<size_t>(L.n_theta);
+  inputs[0] = &t;
+  inputs[1] = y;
+  inputs[2] = nullptr;
+  inputs[3] = nullptr;
+  size_t n_inputs = 2;
+  if (n_th) inputs[n_inputs++] = theta;
+  if (L.n_xr) inputs[n_inputs++] = x_r;
+  cols[0] = nullptr;
+  cols[1] = jy_out;
+  cols[2] = nullptr;
+  cols[3] = nullptr;
+  stride[0] = 0;
+  stride[1] = static_cast<int64_t>(states);
+  stride[2] = static_cast<int64_t>(theta_source);
+  stride[3] = 0;
+  if constexpr (ThetaAutodiff) {
+    if (n_th) cols[2] = jth_out;
+  }
+  return ir::JacobianIo{inputs, f_out, cols, stride};
+}
+
+inline void eval_rhs_values(CallbackRunner& cb, const ir::FastCallbackFn& fast,
+                            const ir::CallbackLayout& layout, double t,
+                            const double* y, const double* theta,
+                            const double* x_r, double* out) {
+  if (!CallbackRunner::call_values_flat(fast, layout, t, y, nullptr, theta, x_r,
+                                        out))
+    run_callback(cb, t, y, nullptr, theta, x_r, out);
+}
+
+template <bool YAutodiff, bool ThetaAutodiff>
+inline void store_ode_state(KernelCtx& ctx, const double* state,
+                            size_t time_index, size_t states,
+                            size_t theta_source, size_t y_lanes, size_t width) {
+  for (size_t output_state = 0; output_state < states; ++output_state) {
+    const size_t output = time_index * states + output_state;
+    ctx.out.data[output] = state[output_state];
+    if constexpr (YAutodiff)
+      for (size_t lane = 0; lane < states; ++lane)
+        ctx.scratch[output * width + lane] =
+            state[states + states * lane + output_state];
+    if constexpr (ThetaAutodiff)
+      for (size_t lane = 0; lane < theta_source; ++lane)
+        ctx.scratch[output * width + states + lane] =
+            state[states + states * y_lanes + states * lane + output_state];
+  }
+}
+
 class DirectRkDerivative {
  public:
   DirectRkDerivative(const OdeSpec& spec, size_t theta_source,
@@ -333,8 +389,8 @@ class DirectRkDerivative {
   }
 
   template <bool ThetaAutodiff>
-  void evaluate_slow(double t, const double* y, const double* theta,
-                     const double* x_r) {
+  void evaluate(double t, const double* y, const double* theta,
+                const double* x_r) {
     const ir::CallbackLayout& L = program_.callback;
     const size_t n_y = (size_t)L.n_y;
     const size_t n_th = (size_t)L.n_theta;
@@ -358,46 +414,16 @@ class DirectRkDerivative {
           });
       return;
     }
-    const double* inputs[4] = {&t, y, nullptr, nullptr};
-    size_t n_inputs = 2;
-    if (n_th) inputs[n_inputs++] = theta;
-    if (L.n_xr) inputs[n_inputs++] = x_r;
-    double* cols[4] = {nullptr, workspace_.J_y.data(), nullptr, nullptr};
-    const int64_t stride[4] = {0, (int64_t)n_y, (int64_t)theta_source_, 0};
-    if constexpr (ThetaAutodiff) {
-      if (n_th) cols[2] = workspace_.J_theta.data();
-    }
-    const ir::JacobianIo io{inputs, workspace_.f.data(), cols, stride};
-    workspace_.callback.jacobian(io);
-  }
-
-  template <bool ThetaAutodiff>
-  void evaluate(double t, const double* y, const double* theta,
-                const double* x_r) {
-    if (exact_ && fast_cb_.has_jac()) {
-      const ir::CallbackLayout& L = program_.callback;
-      const size_t n_y = (size_t)L.n_y;
-      const size_t n_th = (size_t)L.n_theta;
-      if (workspace_.f.size() != n_y) workspace_.f.resize(n_y);
-      if (workspace_.J_y.size() != n_y * n_y) workspace_.J_y.resize(n_y * n_y);
-      if constexpr (ThetaAutodiff) {
-        if (workspace_.J_theta.size() != n_y * theta_source_)
-          workspace_.J_theta.assign(n_y * theta_source_, 0.0);
-      }
-      const double* inputs[4] = {&t, y, nullptr, nullptr};
-      size_t n_inputs = 2;
-      if (n_th) inputs[n_inputs++] = theta;
-      if (L.n_xr) inputs[n_inputs++] = x_r;
-      double* cols[4] = {nullptr, workspace_.J_y.data(), nullptr, nullptr};
-      const int64_t stride[4] = {0, (int64_t)n_y, (int64_t)theta_source_, 0};
-      if constexpr (ThetaAutodiff) {
-        if (n_th) cols[2] = workspace_.J_theta.data();
-      }
-      const ir::JacobianIo io{inputs, workspace_.f.data(), cols, stride};
+    const double* inputs[4];
+    double* cols[4];
+    int64_t stride[4];
+    const ir::JacobianIo io = make_jac_io<ThetaAutodiff>(
+        L, t, y, theta, x_r, n_y, theta_source_, workspace_.f.data(),
+        workspace_.J_y.data(), workspace_.J_theta.data(), inputs, cols, stride);
+    if (fast_cb_.has_jac())
       CallbackRunner::call_jac_flat(fast_cb_, io, workspace_.callback);
-      return;
-    }
-    evaluate_slow<ThetaAutodiff>(t, y, theta, x_r);
+    else
+      workspace_.callback.jacobian(io);
   }
 
  private:
@@ -457,10 +483,8 @@ class DirectRkSystem {
     const size_t y_lanes = YAutodiff ? states_ : 0;
     if constexpr (!YAutodiff && !ThetaAutodiff) {
       // Stan Math's double system: f alone, on doubles.
-      if (!CallbackRunner::call_values_flat(fast_cb_, layout_, t, z, nullptr,
-                                            theta_, x_r_, dz)) {
-        run_callback(workspace_.callback, t, z, nullptr, theta_, x_r_, dz);
-      }
+      eval_rhs_values(workspace_.callback, fast_cb_, layout_, t, z, theta_,
+                      x_r_, dz);
       return;
     }
 
@@ -474,20 +498,16 @@ class DirectRkSystem {
     const double* jth = nullptr;
     if (exact_ && fast_cb_.has_jac() && states <= 4 &&
         (!ThetaAutodiff || theta_source <= 6)) {
-      const size_t n_th = static_cast<size_t>(layout_.n_theta);
       if constexpr (ThetaAutodiff) {
-        if (n_th < theta_source) std::fill_n(jth_s, states * theta_source, 0.0);
+        if (static_cast<size_t>(layout_.n_theta) < theta_source)
+          std::fill_n(jth_s, states * theta_source, 0.0);
       }
-      const double* inputs[4] = {&t, z, nullptr, nullptr};
-      size_t n_inputs = 2;
-      if (n_th) inputs[n_inputs++] = theta_;
-      if (layout_.n_xr) inputs[n_inputs++] = x_r_;
-      double* cols[4] = {nullptr, jy_s, nullptr, nullptr};
-      const int64_t stride[4] = {0, (int64_t)states, (int64_t)theta_source, 0};
-      if constexpr (ThetaAutodiff) {
-        if (n_th) cols[2] = jth_s;
-      }
-      const ir::JacobianIo io{inputs, f_s, cols, stride};
+      const double* inputs[4];
+      double* cols[4];
+      int64_t stride[4];
+      const ir::JacobianIo io = make_jac_io<ThetaAutodiff>(
+          layout_, t, z, theta_, x_r_, states, theta_source, f_s, jy_s, jth_s,
+          inputs, cols, stride);
       CallbackRunner::call_jac_flat(fast_cb_, io, workspace_.callback);
       f = f_s;
       jy = jy_s;
@@ -503,32 +523,20 @@ class DirectRkSystem {
       double jy_r[S * S];
       for (size_t i = 0; i < S; ++i) dz[i] = f[i];
       for (size_t i = 0; i < S * S; ++i) jy_r[i] = jy[i];
-      if constexpr (YAutodiff) {
-        for (size_t lane = 0; lane < S; ++lane) {
-          const size_t off = S + S * lane;
-          const double* s_in = z + off;
-          double* s_out = dz + off;
-          for (size_t out = 0; out < S; ++out) {
-            double d = 0.0;
-            for (size_t in = 0; in < S; ++in)
-              d += s_in[in] * jy_r[out * S + in];
-            s_out[out] = d;
-          }
+      auto fill_lanes = [&](size_t first_lane, size_t count, auto base_fn) {
+        for (size_t lane = 0; lane < count; ++lane) {
+          const size_t off = S + S * (first_lane + lane);
+          for (size_t out = 0; out < S; ++out)
+            dz[off + out] =
+                sens_rhs_dot(jy_r + out * S, z + off, S, base_fn(out, lane));
         }
-      }
-      if constexpr (ThetaAutodiff) {
-        for (size_t lane = 0; lane < theta_source; ++lane) {
-          const size_t off = S + S * (y_lanes + lane);
-          const double* s_in = z + off;
-          double* s_out = dz + off;
-          for (size_t out = 0; out < S; ++out) {
-            double d = jth[out * theta_source + lane];
-            for (size_t in = 0; in < S; ++in)
-              d += s_in[in] * jy_r[out * S + in];
-            s_out[out] = d;
-          }
-        }
-      }
+      };
+      if constexpr (YAutodiff)
+        fill_lanes(0, S, [](size_t, size_t) { return 0.0; });
+      if constexpr (ThetaAutodiff)
+        fill_lanes(y_lanes, theta_source, [&](size_t out, size_t lane) {
+          return jth[out * theta_source + lane];
+        });
     };
     switch (states) {
       case 1:
@@ -932,38 +940,25 @@ void run_direct_rk_integrator(const OdeSpec& spec,
   const size_t coupled_size = workspace.state.size();
   try {
     if (spec.solver == OdeSpec::RK45) {
-      if (coupled) {
-        switch (coupled_size) {
-          case 2:
-            integrate_dopri5_impl<2>(coupled_size, workspace.state.data(),
-                                     workspace.times, setup.atol, setup.rtol,
-                                     setup.max_steps, workspace.dopri5_buf,
-                                     adapter, adapter);
-            break;
-          case 3:
-            integrate_dopri5_impl<3>(coupled_size, workspace.state.data(),
-                                     workspace.times, setup.atol, setup.rtol,
-                                     setup.max_steps, workspace.dopri5_buf,
-                                     adapter, adapter);
-            break;
-          case 4:
-            integrate_dopri5_impl<4>(coupled_size, workspace.state.data(),
-                                     workspace.times, setup.atol, setup.rtol,
-                                     setup.max_steps, workspace.dopri5_buf,
-                                     adapter, adapter);
-            break;
-          default:
-            integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
-                                     workspace.times, setup.atol, setup.rtol,
-                                     setup.max_steps, workspace.dopri5_buf,
-                                     adapter, adapter);
-            break;
-        }
-      } else {
-        integrate_dopri5_impl<0>(coupled_size, workspace.state.data(),
-                                 workspace.times, setup.atol, setup.rtol,
-                                 setup.max_steps, workspace.dopri5_buf, adapter,
-                                 adapter);
+      auto run_dopri5 = [&](auto fixed_n) {
+        integrate_dopri5_impl<decltype(fixed_n)::value>(
+            coupled_size, workspace.state.data(), workspace.times, setup.atol,
+            setup.rtol, setup.max_steps, workspace.dopri5_buf, adapter,
+            adapter);
+      };
+      switch (coupled ? coupled_size : 0) {
+        case 2:
+          run_dopri5(std::integral_constant<size_t, 2>{});
+          break;
+        case 3:
+          run_dopri5(std::integral_constant<size_t, 3>{});
+          break;
+        case 4:
+          run_dopri5(std::integral_constant<size_t, 4>{});
+          break;
+        default:
+          run_dopri5(std::integral_constant<size_t, 0>{});
+          break;
       }
     } else {
       if (!workspace.ckrk || workspace.ckrk_size != coupled_size) {
@@ -1023,18 +1018,8 @@ void solve_direct_rk(KernelCtx& ctx, const OdeSpec& spec, double t0,
     }
     if (time_index >= n_ts)
       throw std::runtime_error("direct RK observer produced too many states");
-    for (size_t output_state = 0; output_state < states; ++output_state) {
-      const size_t output = time_index * states + output_state;
-      ctx.out.data[output] = state[output_state];
-      if constexpr (YAutodiff)
-        for (size_t lane = 0; lane < states; ++lane)
-          ctx.scratch[output * width + lane] =
-              state[states + states * lane + output_state];
-      if constexpr (ThetaAutodiff)
-        for (size_t lane = 0; lane < theta_source; ++lane)
-          ctx.scratch[output * width + states + lane] =
-              state[states + states * y_lanes + states * lane + output_state];
-    }
+    store_ode_state<YAutodiff, ThetaAutodiff>(ctx, state, time_index, states,
+                                              theta_source, y_lanes, width);
     ++time_index;
   };
   const DirectRkAdapter adapter{
@@ -1059,12 +1044,8 @@ struct DirectCvodesCallbacks {
     return self->cb_err.guard([&] {
       DirectRkWorkspace& ws = *self->workspace;
       if (!ws.callback) ws.callback.reset(self->spec->prog);
-      if (!CallbackRunner::call_values_flat(
-              self->fast_cb, self->spec->prog->callback, t, NV_DATA_S(y),
-              nullptr, self->theta, self->x_r, NV_DATA_S(ydot))) {
-        run_callback(ws.callback, t, NV_DATA_S(y), nullptr, self->theta,
-                     self->x_r, NV_DATA_S(ydot));
-      }
+      eval_rhs_values(ws.callback, self->fast_cb, self->spec->prog->callback, t,
+                      NV_DATA_S(y), self->theta, self->x_r, NV_DATA_S(ydot));
     });
   }
 
@@ -1142,9 +1123,6 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
   const size_t theta_source = setup.theta_source;
   const size_t y_lanes = setup.y_lanes;
   const size_t num_sens = setup.num_sens;
-  const double rtol = setup.rtol;
-  const double atol = setup.atol;
-  const long max_steps = setup.max_steps;
 
   const int lmm = spec.solver == OdeSpec::BDF ? CV_BDF : CV_ADAMS;
   const sunindextype n_states = static_cast<sunindextype>(states);
@@ -1153,40 +1131,30 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
       cache.num_sens != n_sens || cache.y_autodiff != YAutodiff ||
       cache.theta_autodiff != ThetaAutodiff) {
     cache.reset();
+    auto require_alloc = [&](const void* ptr, const char* what) {
+      if (ptr != nullptr) return;
+      cache.reset();
+      throw std::runtime_error(std::string(what) +
+                               " failed to allocate memory");
+    };
     cache.nv_state = N_VMake_Serial(n_states, workspace.state.data(),
                                     cache.sundials_context);
-    if (cache.nv_state == nullptr) {
-      cache.reset();
-      throw std::runtime_error("N_VMake_Serial failed to allocate memory");
-    }
+    require_alloc(cache.nv_state, "N_VMake_Serial");
     // Before the solver and the sensitivities clone it, so that every
     // vector of the solve takes the fixed-length operations.
     use_fixed_length_ops(cache.nv_state);
     cache.A = SUNDenseMatrix(n_states, n_states, cache.sundials_context);
-    if (cache.A == nullptr) {
-      cache.reset();
-      throw std::runtime_error("SUNDenseMatrix failed to allocate memory");
-    }
+    require_alloc(cache.A, "SUNDenseMatrix");
     cache.LS = SUNLinSol_Dense(cache.nv_state, cache.A, cache.sundials_context);
-    if (cache.LS == nullptr) {
-      cache.reset();
-      throw std::runtime_error("SUNLinSol_Dense failed to allocate memory");
-    }
+    require_alloc(cache.LS, "SUNLinSol_Dense");
     use_fixed_dense_linsol(cache.LS, n_states);
     if (n_sens > 0) {
       cache.nv_state_sens = N_VCloneEmptyVectorArray(n_sens, cache.nv_state);
-      if (cache.nv_state_sens == nullptr) {
-        cache.reset();
-        throw std::runtime_error(
-            "N_VCloneEmptyVectorArray failed to allocate memory");
-      }
+      require_alloc(cache.nv_state_sens, "N_VCloneEmptyVectorArray");
       cache.num_sens = n_sens;
     }
     cache.cvodes_mem = CVodeCreate(lmm, cache.sundials_context);
-    if (cache.cvodes_mem == nullptr) {
-      cache.reset();
-      throw std::runtime_error("CVodeCreate failed to allocate memory");
-    }
+    require_alloc(cache.cvodes_mem, "CVodeCreate");
     cache.lmm = lmm;
     cache.states = n_states;
     cache.y_autodiff = YAutodiff;
@@ -1225,8 +1193,8 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
 
     CHECK_CVODES_CALL(
         CVodeSetUserData(mem, static_cast<void*>(&cache.user_data)));
-    set_cvodes_options(mem, max_steps);
-    CHECK_CVODES_CALL(CVodeSStolerances(mem, rtol, atol));
+    set_cvodes_options(mem, setup.max_steps);
+    CHECK_CVODES_CALL(CVodeSStolerances(mem, setup.rtol, setup.atol));
 
     if constexpr (YAutodiff || ThetaAutodiff) {
       if (n_sens > 0) {
@@ -1262,19 +1230,8 @@ void solve_direct_cvodes(KernelCtx& ctx, const OdeSpec& spec, double t0,
           }
         }
       }
-      for (size_t output_state = 0; output_state < states; ++output_state) {
-        const size_t output = n * states + output_state;
-        ctx.out.data[output] = workspace.state[output_state];
-        if constexpr (YAutodiff)
-          for (size_t lane = 0; lane < states; ++lane)
-            ctx.scratch[output * width + lane] =
-                workspace.state[states + states * lane + output_state];
-        if constexpr (ThetaAutodiff)
-          for (size_t lane = 0; lane < theta_source; ++lane)
-            ctx.scratch[output * width + states + lane] =
-                workspace.state[states + states * y_lanes + states * lane +
-                                output_state];
-      }
+      store_ode_state<YAutodiff, ThetaAutodiff>(
+          ctx, workspace.state.data(), n, states, theta_source, y_lanes, width);
       t_init = t_final;
     }
   } catch (...) {
@@ -1315,10 +1272,7 @@ void ode_time_columns(KernelCtx& ctx, const OdeSpec& spec,
   workspace.f.resize(S);
   double* f = workspace.f.data();
   if (t0_active) {
-    if (!CallbackRunner::call_values_flat(fast_cb, layout, t0, ctx.in[0].data,
-                                          nullptr, theta, x_r, f)) {
-      run_callback(cb, t0, ctx.in[0].data, nullptr, theta, x_r, f);
-    }
+    eval_rhs_values(cb, fast_cb, layout, t0, ctx.in[0].data, theta, x_r, f);
     for (size_t o = 0; o < n_ts * S; ++o) {
       double* row = ctx.scratch + o * width;
       double dyt_dt0 = 0.0;
@@ -1328,12 +1282,8 @@ void ode_time_columns(KernelCtx& ctx, const OdeSpec& spec,
   }
   if (ts_active) {
     for (size_t n = 0; n < n_ts; ++n) {
-      if (!CallbackRunner::call_values_flat(fast_cb, layout, ts_values[n],
-                                            ctx.out.data + n * S, nullptr,
-                                            theta, x_r, f)) {
-        run_callback(cb, ts_values[n], ctx.out.data + n * S, nullptr, theta,
-                     x_r, f);
-      }
+      eval_rhs_values(cb, fast_cb, layout, ts_values[n], ctx.out.data + n * S,
+                      theta, x_r, f);
       for (size_t j = 0; j < S; ++j)
         ctx.scratch[(n * S + j) * width + S + P + 1 + n] = f[j];
     }

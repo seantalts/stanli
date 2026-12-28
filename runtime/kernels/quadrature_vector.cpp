@@ -147,29 +147,23 @@ void ts_node(double t, double crossover, double& x_out, double& w_out) {
 void fill_tanh_sinh(size_t row, std::vector<double>& xs,
                     std::vector<double>& ws) {
   const double crossover = ts_crossover();
+  auto push = [&](double t) {
+    double x = 0.0, w = 0.0;
+    ts_node(t, crossover, x, w);
+    xs.push_back(x);
+    ws.push_back(w);
+  };
   if (row == 0) {
     xs.reserve(kTsInitialLen + 1);
     ws.reserve(kTsInitialLen + 1);
-    for (size_t i = 0; i <= kTsInitialLen; ++i) {
-      double x = 0.0;
-      double w = 0.0;
-      ts_node(static_cast<double>(i), crossover, x, w);
-      xs.push_back(x);
-      ws.push_back(w);
-    }
+    for (size_t i = 0; i <= kTsInitialLen; ++i) push(static_cast<double>(i));
     return;
   }
   const double h = std::ldexp(1.0, -static_cast<int>(row));
   const size_t n = static_cast<size_t>(std::ceil((kTsTMax - h) / (2.0 * h)));
   xs.reserve(n);
   ws.reserve(n);
-  for (double pos = h; pos < kTsTMax; pos += 2.0 * h) {
-    double x = 0.0;
-    double w = 0.0;
-    ts_node(pos, crossover, x, w);
-    xs.push_back(x);
-    ws.push_back(w);
-  }
+  for (double pos = h; pos < kTsTMax; pos += 2.0 * h) push(pos);
 }
 
 void fill_exp_sinh(size_t row, std::vector<double>& xs,
@@ -523,15 +517,17 @@ void tanh_sinh(Tables& tab, Scratch& s, NodeXc g, size_t n,
         return true;
       };
       double yp = 0, ym = s.ym[c];
-      if (!find_finite(lp, li, kLeftEnd, yp)) {
+      auto raise_nonfinite = [&] {
         raise_component(res, s, c, n,
                         Raise{Raise::Evaluation, function, kNonFinite, ym});
+      };
+      if (!find_finite(lp, li, kLeftEnd, yp)) {
+        raise_nonfinite();
         continue;
       }
       s.flag_l[c] = std::abs(s.L1[c] * tail_tolerance) > std::abs(yp * wr[li]);
       if (!find_finite(rp, ri, kRightEnd, ym)) {
-        raise_component(res, s, c, n,
-                        Raise{Raise::Evaluation, function, kNonFinite, ym});
+        raise_nonfinite();
         continue;
       }
       s.flag_r[c] = std::abs(s.L1[c] * tail_tolerance) > std::abs(ym * wr[ri]);
@@ -774,20 +770,18 @@ void sinh_sinh(Tables& tab, Scratch& s, Node g, size_t n, double tolerance,
   const size_t mr = prepare_de(tab, s, res, n, max_refinements);
   s.b.resize(n);
   s.c.resize(n);
-  // Boost checks +infinity before it calls the integrand at -infinity.
-  g(kMax, s.a.data());
-  for (size_t c = 0; c < n; ++c)
-    if (s.live[c] && std::abs(s.a[c]) > kEps)
-      raise_component(res, s, c, n,
-                      Raise{Raise::Domain, function, kPlusInf, s.a[c]});
-  if (!any_live(s, n)) return;
-  g(-kMax, s.b.data());
-  for (size_t c = 0; c < n; ++c)
-    if (s.live[c] && std::abs(s.b[c]) > kEps)
-      // Boost reports the value at +infinity here too.
-      raise_component(res, s, c, n,
-                      Raise{Raise::Domain, function, kMinusInf, s.a[c]});
-  if (!any_live(s, n)) return;
+  // Boost checks +infinity before it calls the integrand at -infinity,
+  // and reports the value at +infinity for both.
+  auto check_inf = [&](double x, double* buf, const char* msg) {
+    g(x, buf);
+    for (size_t c = 0; c < n; ++c)
+      if (s.live[c] && std::abs(buf[c]) > kEps)
+        raise_component(res, s, c, n,
+                        Raise{Raise::Domain, function, msg, s.a[c]});
+    return any_live(s, n);
+  };
+  if (!check_inf(kMax, s.a.data(), kPlusInf)) return;
+  if (!check_inf(-kMax, s.b.data(), kMinusInf)) return;
   g(0, s.c.data());
   for (size_t c = 0; c < n; ++c) {
     s.I0[c] = s.c[c] * boost::math::constants::half_pi<double>();
@@ -871,10 +865,7 @@ void tanh_sinh_xc(Tables& tab, Scratch& s, NodeXc f, double a, double b,
                   size_t n, double tolerance, size_t max_refinements,
                   Result& res) {
   auto u = [&](double z, double zc, double* out) {
-    if (z < 0)
-      f((a - b) * zc / 2 + a, (b - a) * zc / 2, out);
-    else
-      f((a - b) * zc / 2 + b, (b - a) * zc / 2, out);
+    f((a - b) * zc / 2 + (z < 0 ? a : b), (b - a) * zc / 2, out);
   };
   const double diff = (b - a) * 0.5;
   tanh_sinh(tab, s, u, n, kMin * 4, kMin * 4, tolerance, max_refinements, res);
