@@ -446,131 +446,6 @@ void gather_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
   for (int64_t k = 0; k < n; ++k) dst[k] = src[idata[k]];
 }
-// Run-structured persistent-compensation scatter for OP_GATHER using direct
-// contiguous vector loads and GPR 64-bit run checks (avoids NEON->GPR umaxv
-// stalls on ARM64 and scalar _mm256_set_pd packing on x86-64). Matches
-// scatter_add_comp's lane grouping, finiteness guards, and replay fallback.
-inline bool gather_run4_eq(const int* idata, int64_t k, uint64_t r64) noexcept {
-  uint64_t w0 = 0, w1 = 0;
-  std::memcpy(&w0, idata + k, sizeof(w0));
-  std::memcpy(&w1, idata + k + 2, sizeof(w1));
-  return ((w0 ^ r64) | (w1 ^ r64)) == 0;
-}
-
-[[gnu::always_inline]] inline void gather_accum_run4(
-    int64_t& k, int64_t n, uint64_t r64, const int* __restrict idata,
-    const double* __restrict out_adj, double (&c)[kScatterLanes],
-    double (&e)[kScatterLanes]) noexcept {
-  constexpr int L = kScatterLanes;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  constexpr auto add = [](float64x2_t x, float64x2_t y) {
-    return vaddq_f64(x, y);
-  };
-  constexpr auto sub = [](float64x2_t x, float64x2_t y) {
-    return vsubq_f64(x, y);
-  };
-  float64x2_t c01 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
-  float64x2_t e01 = vdupq_n_f64(0.0), e23 = vdupq_n_f64(0.0);
-  do {
-    two_sum_into_vec(c01, vld1q_f64(out_adj + k), e01, add, sub);
-    two_sum_into_vec(c23, vld1q_f64(out_adj + k + 2), e23, add, sub);
-    k += L;
-  } while (k + L <= n && gather_run4_eq(idata, k, r64));
-  vst1q_f64(c, c01);
-  vst1q_f64(c + 2, c23);
-  vst1q_f64(e, e01);
-  vst1q_f64(e + 2, e23);
-#elif defined(__AVX2__)
-  constexpr auto add = [](__m256d x, __m256d y) { return _mm256_add_pd(x, y); };
-  constexpr auto sub = [](__m256d x, __m256d y) { return _mm256_sub_pd(x, y); };
-  __m256d cv = _mm256_setzero_pd(), ev = _mm256_setzero_pd();
-  do {
-    two_sum_into_vec(cv, _mm256_loadu_pd(out_adj + k), ev, add, sub);
-    k += L;
-  } while (k + L <= n && gather_run4_eq(idata, k, r64));
-  _mm256_storeu_pd(c, cv);
-  _mm256_storeu_pd(e, ev);
-#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-  constexpr auto add = [](__m128d x, __m128d y) { return _mm_add_pd(x, y); };
-  constexpr auto sub = [](__m128d x, __m128d y) { return _mm_sub_pd(x, y); };
-  __m128d c01 = _mm_setzero_pd(), c23 = _mm_setzero_pd();
-  __m128d e01 = _mm_setzero_pd(), e23 = _mm_setzero_pd();
-  do {
-    two_sum_into_vec(c01, _mm_loadu_pd(out_adj + k), e01, add, sub);
-    two_sum_into_vec(c23, _mm_loadu_pd(out_adj + k + 2), e23, add, sub);
-    k += L;
-  } while (k + L <= n && gather_run4_eq(idata, k, r64));
-  _mm_storeu_pd(c, c01);
-  _mm_storeu_pd(c + 2, c23);
-  _mm_storeu_pd(e, e01);
-  _mm_storeu_pd(e + 2, e23);
-#else
-  do {
-    for (int l = 0; l < L; ++l) two_sum_into(c[l], out_adj[k + l], e[l]);
-    k += L;
-  } while (k + L <= n && gather_run4_eq(idata, k, r64));
-#endif
-}
-
-void gather_scatter_comp_runs(double* __restrict slots, double* __restrict comp,
-                              int64_t n, const int* __restrict idata,
-                              const double* __restrict out_adj) noexcept {
-  constexpr int L = kScatterLanes;
-  int64_t k = 0;
-  while (k < n) {
-    const int run = idata[k];
-    const uint64_t r64 =
-        static_cast<uint32_t>(run) |
-        (static_cast<uint64_t>(static_cast<uint32_t>(run)) << 32);
-    if (k + L <= n && gather_run4_eq(idata, k, r64)) {
-      const int64_t run_start = k;
-      double c[L] = {}, e[L] = {};
-      gather_accum_run4(k, n, r64, idata, out_adj, c, e);
-      double sv = slots[run], ce = comp[run];
-      double sv_try = sv, ce_try = ce;
-      double c01 = c[0], e01 = e[0];
-      two_sum_into(c01, c[1], e01);
-      e01 += e[1];
-      double c23 = c[2], e23 = e[2];
-      two_sum_into(c23, c[3], e23);
-      e23 += e[3];
-      double c_tot = c01, e_tot = e01;
-      two_sum_into(c_tot, c23, e_tot);
-      e_tot += e23;
-      bool finite_ok = std::isfinite(c_tot) && std::isfinite(e_tot);
-      if (finite_ok) {
-        two_sum_finite_into(sv_try, c_tot, ce_try);
-        ce_try += e_tot;
-        finite_ok = std::isfinite(sv_try) && std::isfinite(ce_try);
-      }
-      if (finite_ok) {
-        while (k < n && idata[k] == run)
-          two_sum_into(sv_try, out_adj[k++], ce_try);
-        if (!std::isfinite(sv_try) || !std::isfinite(ce_try)) [[unlikely]]
-          finite_ok = false;
-      } else {
-        while (k < n && idata[k] == run) ++k;
-      }
-      if (finite_ok) {
-        sv = sv_try;
-        ce = ce_try;
-      } else {
-        for (int64_t i = run_start; i < k; ++i)
-          two_sum_finite_into(sv, out_adj[i], ce);
-      }
-      slots[run] = sv;
-      comp[run] = ce;
-    } else {
-      double sv = slots[run], ce = comp[run];
-      do {
-        two_sum_finite_into(sv, out_adj[k++], ce);
-      } while (k < n && idata[k] == run);
-      slots[run] = sv;
-      comp[run] = ce;
-    }
-  }
-}
-
 // A source element that receives many adjoints, as theta does in
 // log(theta[doc[n], k]) once the loop over n becomes one vector gather, needs
 // a compensated sum.
@@ -619,16 +494,9 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   if (ctx.variant == 6 || ctx.variant == 5 ||
       (ctx.variant <= 1 && n > kPlainSumMax * ctx.in[0].len)) {
     if (ctx.scratch != nullptr) {
-      if (n >= 4 && ctx.in[0].len > 0 &&
-          is_scatter_run_structured(n,
-                                    [idata](int64_t k) { return idata[k]; })) {
-        gather_scatter_comp_runs(in_adj, ctx.scratch, n, idata, out_adj);
-        return;
-      }
-      scatter_add_comp(
-          in_adj, ctx.scratch, ctx.in[0].len, n,
-          [idata](int64_t k) { return idata[k]; },
-          [out_adj](int64_t k) { return out_adj[k]; }, ctx_scratch(ctx));
+      scatter_add_comp(in_adj, ctx.scratch, ctx.in[0].len, n,
+                       ScatterRawSlot{idata}, ScatterRawValue{out_adj},
+                       ctx_scratch(ctx));
       return;
     }
     scatter_add(
