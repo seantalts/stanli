@@ -2373,7 +2373,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
 int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   const AliasClasses alias = build_alias_classes(m, fn_idx, I);
-  auto read_i32_at = [&](uint32_t off, int32_t* out_v) {
+  auto read_i32_at = [&](size_t off, int32_t* out_v) {
     if (off >= m.pool.size() || !is_int_double(m.pool[off])) return false;
     const auto n = narrow<int32_t>(m.pool[off]);
     return n && (*out_v = *n, true);
@@ -2403,7 +2403,7 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
     out->resize((size_t)out_len);
     for (int64_t k = 0; k < out_len; ++k) {
       int32_t e = 0;
-      if (!read_i32_at(co.aux + (uint32_t)k, &e) || e < 0 || e >= src_len)
+      if (!read_i32_at(co.aux + (size_t)k, &e) || e < 0 || e >= src_len)
         return false;
       (*out)[(size_t)k] = e;
     }
