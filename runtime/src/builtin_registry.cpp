@@ -537,7 +537,6 @@ ConstructorValue evaluate_constructor_builtin(
       result.values[static_cast<size_t>(one_at)] = 1.0;
     }
     result.dimensions = {n};
-    return result;
   };
   using C = BuiltinConstructor;
   switch (spec.constructor) {
@@ -549,8 +548,8 @@ ConstructorValue evaluate_constructor_builtin(
                             : fn_name("zeros_int_array", "zeros_array",
                                       "zeros_row_vector", "zeros_vector");
       stanli::checks::check_nonnegative(fn, "size", n);
-      return fill_unit(static_cast<size_t>(n), ones ? 1 : 0, ones ? 1.0 : 0.0,
-                       -1);
+      fill_unit(static_cast<size_t>(n), ones ? 1 : 0, ones ? 1.0 : 0.0, -1);
+      return result;
     }
     case C::LinSpaced: {
       const char* fn = fn_name("linspaced_int_array", "linspaced_array",
@@ -618,12 +617,13 @@ ConstructorValue evaluate_constructor_builtin(
       const int k = as_int(1);
       stanli::checks::check_positive(fn, "size", n);
       stanli::checks::check_bounded(fn, "k", k, 1, n);
-      return fill_unit(static_cast<size_t>(n), 0, 0.0, k - 1);
+      fill_unit(static_cast<size_t>(n), 0, 0.0, k - 1);
+      return result;
     }
     case C::UniformSimplex: {
       stanli::checks::check_positive("uniform_simplex", "size", n);
-      return fill_unit(static_cast<size_t>(n), 0, 1.0 / static_cast<double>(n),
-                       -1);
+      fill_unit(static_cast<size_t>(n), 0, 1.0 / static_cast<double>(n), -1);
+      return result;
     }
     case C::None:
       break;

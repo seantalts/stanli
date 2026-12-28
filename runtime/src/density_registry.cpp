@@ -133,12 +133,10 @@ double eval_discrete_range_prob(const char* fn, const T_y& y, const T_lo& lo,
   if (any_int_arg_empty(y, lo, hi)) return empty_val;
   const size_t len = max_int_arg_size(y, lo, hi);
   for (size_t i = 0; i < len; ++i)
-    if (early_pred(int_arg_at(y, i), int_arg_at(lo, i), int_arg_at(hi, i)))
-      return early_val;
+    if (early_pred(i)) return early_val;
   double acc = empty_val;
   for (size_t i = 0; i < len; ++i) {
-    const double t =
-        term(int_arg_at(y, i), int_arg_at(lo, i), int_arg_at(hi, i));
+    const double t = term(i);
     acc = multiplicative ? acc * t : acc + t;
   }
   return acc;
@@ -148,12 +146,12 @@ template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_cdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
   return eval_discrete_range_prob(
       "discrete_range_cdf", y, lo, hi, 1.0, 0.0, true,
-      [](int yi, int li, int) { return yi < li; },
-      [](int yi, int li, int hi_i) {
-        const double yd = static_cast<double>(yi);
-        const double hd = static_cast<double>(hi_i);
+      [&](size_t i) { return int_arg_at(y, i) < int_arg_at(lo, i); },
+      [&](size_t i) {
+        const double yd = static_cast<double>(int_arg_at(y, i));
+        const double hd = static_cast<double>(int_arg_at(hi, i));
         if (yd > hd) return 1.0;
-        const double ld = static_cast<double>(li);
+        const double ld = static_cast<double>(int_arg_at(lo, i));
         return (yd - ld + 1.0) / (hd - ld + 1.0);
       });
 }
@@ -162,11 +160,14 @@ template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_lcdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
   return eval_discrete_range_prob(
       "discrete_range_lcdf", y, lo, hi, 0.0, kLogZero, false,
-      [](int yi, int li, int) { return yi < li; },
-      [](int yi, int li, int hi_i) {
-        return yi < hi_i ? std::log(static_cast<double>(yi - li + 1)) -
-                               std::log(static_cast<double>(hi_i - li + 1))
-                         : 0.0;
+      [&](size_t i) { return int_arg_at(y, i) < int_arg_at(lo, i); },
+      [&](size_t i) {
+        const int yi = int_arg_at(y, i);
+        const int hi_i = int_arg_at(hi, i);
+        if (yi >= hi_i) return 0.0;
+        const int li = int_arg_at(lo, i);
+        return std::log(static_cast<double>(yi - li + 1)) -
+               std::log(static_cast<double>(hi_i - li + 1));
       });
 }
 
@@ -174,11 +175,14 @@ template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_lccdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
   return eval_discrete_range_prob(
       "discrete_range_lccdf", y, lo, hi, 0.0, kLogZero, false,
-      [](int yi, int, int hi_i) { return yi >= hi_i; },
-      [](int yi, int li, int hi_i) {
-        return yi >= li ? std::log(static_cast<double>(hi_i - yi)) -
-                              std::log(static_cast<double>(hi_i - li + 1))
-                        : 0.0;
+      [&](size_t i) { return int_arg_at(y, i) >= int_arg_at(hi, i); },
+      [&](size_t i) {
+        const int yi = int_arg_at(y, i);
+        const int li = int_arg_at(lo, i);
+        if (yi < li) return 0.0;
+        const int hi_i = int_arg_at(hi, i);
+        return std::log(static_cast<double>(hi_i - yi)) -
+               std::log(static_cast<double>(hi_i - li + 1));
       });
 }
 
