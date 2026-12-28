@@ -116,32 +116,12 @@ struct Buf {
   }
 };
 
-uint8_t valtype(Type t) {
-  switch (t) {
-    case Type::I32:
-      return kI32;
-    case Type::I64:
-      return kI64;
-    case Type::F64:
-      return kF64;
-    default:
-      return kV128;
-  }
-}
 // Local groups, one per WebAssembly value type.
 int group(Type t) {
-  switch (t) {
-    case Type::I32:
-      return 0;
-    case Type::I64:
-      return 1;
-    case Type::F64:
-      return 2;
-    default:
-      return 3;
-  }
+  return t == Type::I32 ? 0 : t == Type::I64 ? 1 : t == Type::F64 ? 2 : 3;
 }
 constexpr uint8_t kGroupType[4] = {kI32, kI64, kF64, kV128};
+uint8_t valtype(Type t) { return kGroupType[group(t)]; }
 
 struct FuncType {
   std::vector<uint8_t> params, results;
@@ -244,6 +224,7 @@ class FnEmitter {
   void int_div(const Inst& in);
   void round(const Inst& in);
   void edge_moves(const Function::Edge& e);
+  void emit_ret(const Inst& term);
   void structured();
   void dispatch();
 };
@@ -570,28 +551,17 @@ void FnEmitter::binary(const Inst& in) {
       out_.simd(ops[(int)in.op - (int)Op::Add]);
       return;
     }
-    default:  // I64V, MV
-      switch (in.op) {
-        case Op::Add:
-          out_.simd(206);
-          return;
-        case Op::Sub:
-          out_.simd(209);
-          return;
-        case Op::And:
-          out_.simd(78);
-          return;
-        case Op::Or:
-          out_.simd(80);
-          return;
-        case Op::Xor:
-          out_.simd(81);
-          return;
-        default:
-          fail(std::string("no WebAssembly form for ") + op_name(in.op) + " " +
-               type_name(t));
-          return;
+    default: {  // I64V, MV
+      static constexpr uint32_t kOps[] = {206, 209, 0, 0, 78, 80, 81};
+      const size_t i = static_cast<size_t>((int)in.op - (int)Op::Add);
+      if (i < 7 && kOps[i]) {
+        out_.simd(kOps[i]);
+        return;
       }
+      fail(std::string("no WebAssembly form for ") + op_name(in.op) + " " +
+           type_name(t));
+      return;
+    }
   }
 }
 
@@ -687,57 +657,22 @@ void FnEmitter::unary(const Inst& in) {
     return;
   }
   get(in.a);
-  if (t == Type::F64) {
-    switch (in.op) {
-      case Op::Neg:
-        out_.u8(0x9A);
+  const int idx = (int)in.op - (int)Op::Neg;
+  if (idx >= 0 && idx < 8) {
+    if (t == Type::F64) {
+      static constexpr uint8_t kF64[] = {0x9A, 0x99, 0x9F, 0x9C,
+                                         0x9B, 0x9D, 0,    0x9E};
+      if (kF64[idx]) {
+        out_.u8(kF64[idx]);
         return;
-      case Op::Abs:
-        out_.u8(0x99);
+      }
+    } else if (t == Type::F64V) {
+      static constexpr uint32_t kF64V[] = {237, 236, 239, 117,
+                                           116, 122, 0,   148};
+      if (kF64V[idx]) {
+        out_.simd(kF64V[idx]);
         return;
-      case Op::Sqrt:
-        out_.u8(0x9F);
-        return;
-      case Op::Floor:
-        out_.u8(0x9C);
-        return;
-      case Op::Ceil:
-        out_.u8(0x9B);
-        return;
-      case Op::Trunc:
-        out_.u8(0x9D);
-        return;
-      case Op::RoundEven:
-        out_.u8(0x9E);
-        return;
-      default:
-        break;
-    }
-  } else if (t == Type::F64V) {
-    switch (in.op) {
-      case Op::Neg:
-        out_.simd(237);
-        return;
-      case Op::Abs:
-        out_.simd(236);
-        return;
-      case Op::Sqrt:
-        out_.simd(239);
-        return;
-      case Op::Floor:
-        out_.simd(117);
-        return;
-      case Op::Ceil:
-        out_.simd(116);
-        return;
-      case Op::Trunc:
-        out_.simd(122);
-        return;
-      case Op::RoundEven:
-        out_.simd(148);
-        return;
-      default:
-        break;
+      }
     }
   }
   fail(std::string("no WebAssembly form for ") + op_name(in.op) + " " +
@@ -878,15 +813,10 @@ void FnEmitter::inst(uint32_t id) {
       else
         out_.i32c(INT32_MIN);
       get(in.a);
-      double lo = w ? -9223372036854775808.0 : -2147483649.0;
-      double hi = w ? 9223372036854775808.0 : 2147483648.0;
-      uint64_t lb, hb;
-      std::memcpy(&lb, &lo, 8);
-      std::memcpy(&hb, &hi, 8);
-      out_.f64c(lb);
+      out_.f64c(w ? 0xC3E0000000000000ull : 0xC1E0000000200000ull);
       out_.u8(w ? 0x66 : 0x64);  // x >= -2^63 / x > -2^31 - 1
       get(in.a);
-      out_.f64c(hb);
+      out_.f64c(w ? 0x43E0000000000000ull : 0x41E0000000000000ull);
       out_.u8(0x63);  // x < hi
       out_.u8(0x71);
       out_.u8(0x1B);
@@ -897,25 +827,17 @@ void FnEmitter::inst(uint32_t id) {
     case Op::Load16Z: {
       uint32_t off;
       addr(in, &off);
+      const int g = group(in.type);
       if (in.op == Op::Load8Z) {
         out_.mem(0x2D, 0, off);
       } else if (in.op == Op::Load16Z) {
         out_.mem(0x2F, 1, off);
+      } else if (g < 3) {
+        static constexpr uint8_t kOp[3] = {0x28, 0x29, 0x2B};
+        static constexpr uint32_t kAlign[3] = {2, 3, 3};
+        out_.mem(kOp[g], kAlign[g], off);
       } else {
-        switch (in.type) {
-          case Type::I32:
-            out_.mem(0x28, 2, off);
-            break;
-          case Type::I64:
-            out_.mem(0x29, 3, off);
-            break;
-          case Type::F64:
-            out_.mem(0x2B, 3, off);
-            break;
-          default:
-            out_.simd_mem(0, off);
-            break;
-        }
+        out_.simd_mem(0, off);
       }
       break;
     }
@@ -925,25 +847,17 @@ void FnEmitter::inst(uint32_t id) {
       uint32_t off;
       addr(in, &off);
       get(in.c);
+      const int g = group(f_.insts[in.c].type);
       if (in.op == Op::Store8) {
         out_.mem(0x3A, 0, off);
       } else if (in.op == Op::Store16) {
         out_.mem(0x3B, 1, off);
+      } else if (g < 3) {
+        static constexpr uint8_t kOp[3] = {0x36, 0x37, 0x39};
+        static constexpr uint32_t kAlign[3] = {2, 3, 3};
+        out_.mem(kOp[g], kAlign[g], off);
       } else {
-        switch (f_.insts[in.c].type) {
-          case Type::I32:
-            out_.mem(0x36, 2, off);
-            break;
-          case Type::I64:
-            out_.mem(0x37, 3, off);
-            break;
-          case Type::F64:
-            out_.mem(0x39, 3, off);
-            break;
-          default:
-            out_.simd_mem(11, off);
-            break;
-        }
+        out_.simd_mem(11, off);
       }
       return;
     }
@@ -1074,6 +988,14 @@ void FnEmitter::edge_moves(const Function::Edge& e) {
   for (uint32_t i = e.n; i-- > 0;) set(ps[i]);
 }
 
+void FnEmitter::emit_ret(const Inst& term) {
+  if (term.a != kNone) {
+    get(term.a);
+    if (f_.sig.ptr_ret) out_.u8(0xA7);
+  }
+  out_.u8(0x0F);
+}
+
 // --- control flow
 // ----------------------------------------------------------------
 
@@ -1119,11 +1041,7 @@ void FnEmitter::structured() {
         for (size_t i = 0; i + 1 < is.size(); ++i) inst(is[i]);
         const Inst& term = f_.insts[is.back()];
         if (term.op == Op::Ret) {
-          if (term.a != kNone) {
-            get(term.a);
-            if (f_.sig.ptr_ret) out_.u8(0xA7);
-          }
-          out_.u8(0x0F);
+          emit_ret(term);
         } else if (term.op == Op::Br) {
           tasks.push_back({Edge, t.a, 0});
         } else {
@@ -1193,11 +1111,7 @@ void FnEmitter::dispatch() {
     for (size_t i = 0; i + 1 < is.size(); ++i) inst(is[i]);
     const Inst& term = f_.insts[is.back()];
     if (term.op == Op::Ret) {
-      if (term.a != kNone) {
-        get(term.a);
-        if (f_.sig.ptr_ret) out_.u8(0xA7);
-      }
-      out_.u8(0x0F);
+      emit_ret(term);
       continue;
     }
     Function::Edge e[2];
@@ -1280,12 +1194,14 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
   m.b = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
   Buf ty;
   ty.uleb(types.v.size());
+  auto write_vec = [&](const std::vector<uint8_t>& v) {
+    ty.uleb(v.size());
+    ty.b.insert(ty.b.end(), v.begin(), v.end());
+  };
   for (const FuncType& t : types.v) {
     ty.u8(0x60);
-    ty.uleb(t.params.size());
-    ty.b.insert(ty.b.end(), t.params.begin(), t.params.end());
-    ty.uleb(t.results.size());
-    ty.b.insert(ty.b.end(), t.results.begin(), t.results.end());
+    write_vec(t.params);
+    write_vec(t.results);
   }
   m.section(1, ty);
   Buf im;
