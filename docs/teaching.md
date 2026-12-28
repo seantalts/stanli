@@ -19,8 +19,8 @@ install.packages(
 The R-universe binary already bundles both the Stan compiler (`stanc.js`) and
 the compiled StanLIR runtime with native JIT—no second download step is needed,
 and compiling and sampling require no network access. See the
-[R package install notes](../r/README.md#install) for source installs and
-optional standalone runtimes (`STANLI_RUNTIME`).
+[R package install notes](../r/README.md#install) for updating and optional
+local runtime overrides (`STANLI_RUNTIME`).
 
 ### Linux labs
 
@@ -143,16 +143,12 @@ CmdStan.
 ## Offline labs
 
 Install R, stanli (from R-universe or CRAN), and the tutorial packages on the
-lab image while online. Because the R-universe binary bundles both the Stan
-compiler and the compiled StanLIR runtime, no extra runtime archive or
-environment variable is needed once the package is installed—students can
-compile and sample completely offline.
-
-If a lab image installs the lightweight GitHub bridge (`remotes::install_github(..., subdir = "r")`)
-or wants an optional standalone runtime pre-staged, download the matching release
-runtime tarball (`stanli-runtime-<os>-<arch>.tar.gz`), unpack it onto the image,
-and set an absolute `STANLI_RUNTIME` path in the lab's `.Renviron`. For R running under
-Rosetta on Apple Silicon, use the Intel runtime.
+lab image while online. Because the R-universe binary (and CRAN source package)
+bundles both the Stan compiler and the compiled StanLIR runtime, no extra
+runtime archive or environment variable is needed once the package is
+installed—students can compile and sample completely offline. (Set
+`STANLI_RUNTIME` only if you want to override the built-in runtime with a
+locally built library.)
 
 ## Browser demo and webR
 
