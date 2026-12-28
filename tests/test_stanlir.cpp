@@ -13091,6 +13091,108 @@ void test_wave2a_active_if_assign_local_cell() {
               same_bits(frb.lp, frs.lp));
 }
 
+void test_adj_div_inline_jit_parity() {
+  if (!jit_available()) return;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const std::vector<double> vals_a = {0.0,   -0.0,   1.5, -2.25, 1e-200,
+                                      1e200, 1e-310, 3.0, -4.0};
+  const std::vector<double> vals_b = {2.0, -0.5, 1e200, 1e-200, 1e-310,
+                                      0.0, 7.0,  kInf,  kNaN};
+  const std::vector<double> vals_s = {1.0,  -2.0, 0.0,   -0.0,   3.5,
+                                      -1.5, 0.25, 1e150, -1e-150};
+
+  auto check_case = [&](const char* name, int64_t n, bool vec_a, bool vec_b,
+                        bool act_a, bool act_b, uint8_t law, bool ow) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const Type ta = vec_a ? Type::vec((int32_t)n) : Type::scalar();
+    const Type tb = vec_b ? Type::vec((int32_t)n) : Type::scalar();
+    const Type ts = Type::vec((int32_t)n);
+    const ValueId va = b.param(ta);
+    const ValueId vb = b.param(tb);
+    const ValueId vy = b.binary(BinaryOp::Div, va, vb, law);
+    const ValueId s = b.param(ts);
+    const uint32_t aux = (uint32_t)BinaryOp::Div | (act_a ? (1u << 16) : 0u) |
+                         (act_b ? (1u << 17) : 0u);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::BinaryRule,
+           {va, vb, va, vb, vy, s}, {}, aux, law,
+           ow ? kAdjOverwrite : uint8_t{0});
+    b.set_results({vy});
+    layout_values(m);
+
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.adj_cell_offset.clear();
+    int64_t adj_off = 0;
+    if (act_a) {
+      f.val_to_adj_cell[va.v] = (uint32_t)f.adj_cell_offset.size();
+      f.adj_cell_offset.push_back(adj_off);
+      adj_off += ta.size();
+    }
+    if (act_b) {
+      f.val_to_adj_cell[vb.v] = (uint32_t)f.adj_cell_offset.size();
+      f.adj_cell_offset.push_back(adj_off);
+      adj_off += tb.size();
+    }
+    f.n_adj = adj_off;
+
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = fn;
+    auto code = JitRunner::compile(m, e, pol, name);
+    expect_true(name, code && code->compiled());
+    if (!code || !code->compiled()) return;
+
+    auto init_vals = [&](std::vector<double>& v) {
+      v.assign((size_t)m.n_vals, 0.0);
+      for (int64_t k = 0; k < ta.size(); ++k)
+        v[(size_t)(m.val_offset[va.v] + k)] = vals_a[(size_t)k];
+      for (int64_t k = 0; k < tb.size(); ++k)
+        v[(size_t)(m.val_offset[vb.v] + k)] = vals_b[(size_t)k];
+      for (int64_t k = 0; k < n; ++k)
+        v[(size_t)(m.val_offset[s.v] + k)] = vals_s[(size_t)k];
+      fill_consts(m, v);
+    };
+    std::vector<double> vi, vj, ai((size_t)f.n_adj, 0.5),
+        aj((size_t)f.n_adj, 0.5);
+    init_vals(vi);
+    init_vals(vj);
+    IrFrame fi, fj;
+    fi.vals = vi.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = ai.data();
+    fi.n_adj = f.n_adj;
+    fi.lp_adj = 1.0;
+    fi.pool = m.pool.data();
+    fj.vals = vj.data();
+    fj.n_vals = m.n_vals;
+    fj.adj = aj.data();
+    fj.n_adj = f.n_adj;
+    fj.lp_adj = 1.0;
+    fj.pool = m.pool.data();
+    expect_true(name, interpret(m, fn, fi) == 0);
+    expect_true(name, code->run(m, fn, fj) == 0);
+    for (int64_t k = 0; k < f.n_adj; ++k)
+      expect_true(name, same_bits(aj[(size_t)k], ai[(size_t)k]) ||
+                            both_nan(aj[(size_t)k], ai[(size_t)k]));
+  };
+
+  for (uint8_t law : {kDivReplayGrouping, kDivSafeGrouping}) {
+    for (bool ow : {false, true}) {
+      for (int64_t n : {int64_t{2}, int64_t{7}, int64_t{9}}) {
+        check_case("adj_div vv aa", n, true, true, true, true, law, ow);
+        check_case("adj_div vs a0", n, true, false, true, false, law, ow);
+        check_case("adj_div vs aa", n, true, false, true, true, law, ow);
+        check_case("adj_div sv aa", n, false, true, true, true, law, ow);
+        check_case("adj_div vv 0b", n, true, true, false, true, law, ow);
+      }
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -13185,6 +13287,7 @@ int main() {
        test_wave2a_active_if_inv_phi_mixed_tail},
       {"wave2a_active_if_assign_local_cell",
        test_wave2a_active_if_assign_local_cell},
+      {"adj_div_inline_jit_parity", test_adj_div_inline_jit_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;
