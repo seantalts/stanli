@@ -3975,7 +3975,8 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
         const ValueId ramp_v = emit_const_pool(*cm, ivt, ramp.data(),
                                                ramp.size(), nullptr, &seg_r);
         const ValueId idxs =
-            emit_i32_binop(*cm, BinaryOp::IAdd, bvec, ramp_v, nullptr, &seg_r);
+            emit_simple_op(*cm, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                           {bvec, ramp_v}, ivt, nullptr, &seg_r);
         inner_inits.push_back(emit_simple_op(*cm, OpKind::Gather, 0,
                                              {slot_data_tbl[(size_t)k], idxs},
                                              st, nullptr, &seg_r));

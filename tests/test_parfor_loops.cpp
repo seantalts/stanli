@@ -2640,7 +2640,8 @@ void check_stan_models_threads_bit_exact() {
 // ---------------------------------------------------------------------------
 // 15. Data-segmented OP_PAR_FOR for resetting-recurrence loops
 // ---------------------------------------------------------------------------
-std::pair<std::shared_ptr<Module>, uint32_t> build_segmented_classes_loop() {
+std::pair<std::shared_ptr<Module>, uint32_t> build_segmented_classes_loop(
+    bool vary_vec80 = false) {
   constexpr int64_t N = 20;  // i=0 prologue, i=1..19 -> 5 segments
   auto m = std::make_shared<Module>();
   m->data_pool.resize((size_t)(N + 80));
@@ -2724,8 +2725,14 @@ std::pair<std::shared_ptr<Module>, uint32_t> build_segmented_classes_loop() {
               return std::vector<ValueId>{st[0], next_hyb, next_priv,
                                           b.binary(BinaryOp::IAdd, st[3], ci1)};
             });
+        const ValueId next_vec80 =
+            vary_vec80
+                ? b.insert(st[4],
+                           {b.binary(BinaryOp::IMod, iv, b.constant_i32(80))},
+                           b.cast(CastOp::ToF64, iv))
+                : st[4];
         return std::vector<ValueId>{updated[0], updated[1], updated[2],
-                                    updated[3], st[4]};
+                                    updated[3], next_vec80};
       });
   // Use ReadOnly slot 0 and DataCarried slot 3 after the loop.
   b.target_add(b.binary(BinaryOp::Mul, b.extract(out[0], {ci0}),
@@ -2795,6 +2802,37 @@ void check_segmented_prologue_and_classes() {
               bits_equal(g[k], ref_g[k]));
       }
     }
+  }
+
+  // Regression test: nonconstant multi-element DataCarried slot must keep
+  // vector type `ivt` on the segment-table index addition.
+  {
+    auto [vom, vofn] = build_segmented_classes_loop(/*vary_vec80=*/true);
+    const SegmentedParForAnalysis va =
+        analyze_segmented_parfor_loop(*vom, vofn, first_top_for(*vom, vofn));
+    expect_true("vary vec80 accepted: " + va.reason, va.safe);
+    expect_true("vary vec80 data_carried == 2", va.n_data_carried_slots == 2);
+    auto voprog =
+        compile_high_module(vom, vofn, {LiveIn{"theta", 3, true, true}});
+    StanLirRunner vorunner(voprog);
+    std::vector<double> vog(3, 0.0);
+    const double volp =
+        vorunner.gradient(nullptr, x.data(), nullptr, vog.data());
+
+    auto [vm, vfn] = build_segmented_classes_loop(/*vary_vec80=*/true);
+    ChunkScope force_v(ChunkLayer::Loop, 4);
+    expect_true("vary vec80 outlined == 1",
+                pass_outline_parfor_loops(*vm, vfn) == 1);
+    auto vprog = compile_high_module(vm, vfn, {LiveIn{"theta", 3, true, true}});
+    StanLirRunner vr(vprog);
+    std::vector<double> vg(3, 0.0);
+    const double vlp = vr.gradient(nullptr, x.data(), nullptr, vg.data());
+    expect_true("vary vec80 lp matches oracle",
+                std::fabs(vlp - volp) <= 1e-11 * (1.0 + std::fabs(volp)));
+    for (size_t k = 0; k < 3; ++k)
+      expect_true(
+          "vary vec80 grad matches oracle",
+          std::fabs(vg[k] - vog[k]) <= 1e-11 * (1.0 + std::fabs(vog[k])));
   }
 }
 
