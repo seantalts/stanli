@@ -63,9 +63,15 @@ or `--skip-js` to skip the JavaScript compiler rebuild.
 
 ## R
 
-The `runtime-release` job attaches six runtime tarballs
-(`stanli-runtime-<os>-<arch>.tar.gz`, used by `STANLI_RUNTIME` and webR
-builds, including `emscripten-wasm32`), the R source package, and the
+Prebuilt R-universe binaries and the CRAN source package compile the runtime
+directly into the package, so users need no separate runtime download.
+`remotes::install_github("seantalts/stanli", subdir = "r")` is a developer-only
+shortcut that builds the lightweight bridge alone and expects `STANLI_RUNTIME`
+to point at a locally built runtime matching `STANLI_ABI_VERSION`.
+
+The `runtime-release` job currently attaches six runtime tarballs
+(`stanli-runtime-<os>-<arch>.tar.gz`, including `emscripten-wasm32` which
+`r/configure` fetches for webR cross-builds), the R source package, and the
 portable compiler `stanli-compiler.js` with its `.stamp` provenance file
 to the GitHub Release. The compiler is the js_of_ocaml build of the pinned
 stanc3 fork; it turns `.stan` source into the portable MIR that this
@@ -74,12 +80,6 @@ release's runtime accepts. The same bytes are committed as
 because a published release is immutable. R-universe's registry
 tracks `*release`, so a new release advances the package automatically,
 after R-universe's own platform builds finish.
-Prebuilt R-universe binaries and the CRAN source package compile the runtime
-directly into the package; `remotes::install_github("seantalts/stanli", subdir = "r")`
-builds the lightweight bridge alone, which expects `STANLI_RUNTIME` to point
-at a matching runtime library. A commit that bumped the ABI since the last
-release has no released runtime matching it, so the bridge refuses to load
-(#570) until the next release.
 
 The R package builds from `r/` alone, so it carries a copy of
 `runtime/include/stanli/capi.h` in `r/src/stanli_capi.h`. Copy the header

@@ -22,13 +22,12 @@ other CPUs) and the bundled JavaScript `stanc3` compiler through `QuickJSR` or
 
 Re-run the same `install.packages(...)` command above.
 
-### Optional external runtime
+### Optional local runtime override
 
-`stanli_runtime_info()` reports which runtime a session is using. To override
-the built-in runtime with a locally built library (or a standalone release
-archive that embeds the native `stanc3` compiler and, on Apple silicon Macs,
-uses Apple Accelerate BLAS), set the `STANLI_RUNTIME` environment variable to
-the path of that shared library before loading `stanli`.
+`stanli_runtime_info()` reports which runtime a session is using. Most users
+never need this. To override the built-in runtime with a locally built shared
+library (for example, while developing the runtime or testing a custom build),
+set `STANLI_RUNTIME` to that library's path before loading `stanli`.
 
 ## Highlights
 
