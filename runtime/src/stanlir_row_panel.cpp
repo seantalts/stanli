@@ -92,31 +92,25 @@ struct SmallIdMap {
   }
 
   [[gnu::noinline]] bool set(uint32_t k, uint64_t v) {
-    if (dense) {
-      ensure_dense(k);
-      const bool is_new = present[k] == 0;
-      if (is_new) {
-        present[k] = 1;
+    if (!dense) {
+      for (auto& kv : flat)
+        if (kv.first == k) {
+          kv.second = v;
+          return false;
+        }
+      if (flat.size() < kFlatLimit) {
         flat.emplace_back(k, v);
-      }
-      vals[k] = v;
-      return is_new;
-    }
-    for (auto& kv : flat) {
-      if (kv.first == k) {
-        kv.second = v;
-        return false;
+        return true;
       }
     }
-    if (flat.size() >= kFlatLimit) {
-      ensure_dense(k);
+    ensure_dense(k);
+    const bool is_new = present[k] == 0;
+    if (is_new) {
       present[k] = 1;
-      vals[k] = v;
       flat.emplace_back(k, v);
-      return true;
     }
-    flat.emplace_back(k, v);
-    return true;
+    vals[k] = v;
+    return is_new;
   }
 
   bool insert(uint32_t k) { return set(k, 1); }
@@ -180,46 +174,60 @@ struct SmallIdMap {
   return id;
 }
 
+[[gnu::noinline]] OpId rp_emit_site_call(
+    Module& m, uint16_t opcode, decltype(KernelSite::forward) fwd,
+    decltype(KernelSite::backward) bwd, uint8_t primal_read_mask,
+    uint8_t adjoint_mask, bool may_throw, std::shared_ptr<const void> udata,
+    std::initializer_list<int64_t> in_lens, int64_t out_len,
+    std::initializer_list<ValueId> ins, ValueId out,
+    decltype(KernelSite::primal_reads) reads = nullptr,
+    int64_t scratch_len = 0) {
+  KernelSite s;
+  s.opcode = opcode;
+  s.n_in = static_cast<uint8_t>(ins.size());
+  s.forward = fwd;
+  s.backward = bwd;
+  s.primal_reads = reads;
+  s.primal_read_mask = primal_read_mask;
+  s.adjoint_mask = adjoint_mask;
+  s.scratch_len = scratch_len;
+  s.may_throw = may_throw;
+  s.noexcept_call = false;
+  s.udata = std::move(udata);
+  size_t k = 0;
+  for (int64_t len : in_lens) s.in_len[k++] = len;
+  s.out_len = out_len;
+  return rp_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins,
+                   {out}, rp_push_site(m, std::move(s)));
+}
+
 [[gnu::noinline]] OpId rp_emit_cat_logit(Module& m, int64_t rows, int64_t K,
                                          bool act_v, ValueId y_p, ValueId v_p,
                                          ValueId o_new) {
-  auto desc =
-      std::make_shared<RowPanelCatLogitDesc>(RowPanelCatLogitDesc{rows, K});
-  KernelSite s;
-  s.opcode = OP_CATEGORICAL;
-  s.n_in = 2;
-  s.forward = &rp_cat_logit_fwd;
-  s.backward = act_v ? &rp_cat_logit_bwd : nullptr;
-  s.primal_reads = &rp_cat_logit_reads;
-  s.adjoint_mask = act_v ? 0x2 : 0x0;
-  s.scratch_len = rows;
-  s.may_throw = true;
-  s.noexcept_call = false;
-  s.udata = std::move(desc);
-  s.in_len[0] = rows;
-  s.in_len[1] = rows * K;
-  s.out_len = 1;
-  const uint32_t sid = rp_push_site(m, std::move(s));
-  return rp_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
-                   {y_p, v_p}, {o_new}, sid);
+  return rp_emit_site_call(
+      m, OP_CATEGORICAL, &rp_cat_logit_fwd, act_v ? &rp_cat_logit_bwd : nullptr,
+      0, act_v ? 0x2 : 0x0, true,
+      std::make_shared<RowPanelCatLogitDesc>(RowPanelCatLogitDesc{rows, K}),
+      {rows, rows * K}, 1, {y_p, v_p}, o_new, &rp_cat_logit_reads, rows);
 }
 
-// Returns the number of rows and columns of a rank-1 or rank-2 F64 value, or
-// false if not a matrix/vector.
-bool get_rc(const Module& m, ValueId v, int64_t* rows, int64_t* cols) {
-  const Type& t = m.type(v);
-  if (t.elem != Elem::F64) return false;
-  if (t.rank == 1 && t.dims[0] > 0) {
-    *rows = t.dims[0];
-    *cols = 1;
-    return true;
-  }
-  if (t.rank == 2 && t.dims[0] > 0 && t.dims[1] > 0) {
-    *rows = t.dims[0];
-    *cols = t.dims[1];
-    return true;
-  }
-  return false;
+bool is_fwd_call(const Op& op, int n_in, int n_out = 1) {
+  return op.kind == OpKind::CallKernel &&
+         static_cast<KernelCall>(op.sub) == KernelCall::Forward &&
+         (n_in < 0 || op.n_in == n_in) && op.n_out == n_out;
+}
+
+bool is_plain_site(const KernelSite& s) {
+  return !s.stateful && !s.make_state && s.udata == nullptr;
+}
+
+bool is_matmul_site(const KernelSite& s, int64_t want_n = -1) {
+  if (!is_plain_site(s)) return false;
+  const bool ok =
+      (s.opcode == OP_GEMM && (s.variant & kGemmLeftLowerTri) == 0 &&
+       s.idata.size() >= 3) ||
+      (s.opcode == OP_MATVEC && s.idata.size() >= 2);
+  return ok && (want_n < 0 || s.idata[0] == want_n);
 }
 
 const double* const_pool_data(const Module& m, const FnInfo& I, ValueId v,
@@ -236,10 +244,7 @@ const double* const_pool_data(const Module& m, const FnInfo& I, ValueId v,
 }
 
 bool is_cat_logit_op(const Module& m, const Op& op, bool want_rows) {
-  if (op.kind != OpKind::CallKernel ||
-      static_cast<KernelCall>(op.sub) != KernelCall::Forward || op.n_in != 2 ||
-      op.n_out != 1)
-    return false;
+  if (!is_fwd_call(op, 2)) return false;
   const KernelSite& cs = m.sites[op.aux];
   constexpr uint8_t kBase = kCategoricalScalarOutcome | kCategoricalLogit;
   const bool has_rows = (cs.variant & kCategoricalRows) != 0;
@@ -268,20 +273,13 @@ bool is_row_major_transpose_gather(const Module& m, const FnInfo& I, OpId oi,
 bool is_pure_panel_elemwise(const Op& op) {
   if (op.n_regions != 0 || op.n_out != 1 || (op.flags & kMayThrow) != 0)
     return false;
-  switch (op.kind) {
-    case OpKind::Unary:
-    case OpKind::Binary:
-    case OpKind::Ternary:
-    case OpKind::Cmp:
-    case OpKind::Select:
-    case OpKind::Cast:
-    case OpKind::Copy:
-    case OpKind::Reshape:
-    case OpKind::Broadcast:
-      return true;
-    default:
-      return false;
-  }
+  static constexpr OpKind kKinds[] = {
+      OpKind::Unary, OpKind::Binary,  OpKind::Ternary,
+      OpKind::Cmp,   OpKind::Select,  OpKind::Cast,
+      OpKind::Copy,  OpKind::Reshape, OpKind::Broadcast};
+  for (OpKind k : kKinds)
+    if (op.kind == k) return true;
+  return false;
 }
 
 // Matches a literal `For(lo, hi)` consumer loop whose body extracts y[r],
@@ -356,15 +354,14 @@ bool match_cat_logit_for_consumer(const Module& m, const FnInfo& I, OpId f_oi,
   if (gidx_op.kind != OpKind::Binary || (BinaryOp)gidx_op.sub != BinaryOp::IAdd)
     return false;
   ValueId col_off{}, r_val{};
-  if (is_row_idx(m.in(gidx_op, 1))) {
-    col_off = m.in(gidx_op, 0);
-    r_val = m.in(gidx_op, 1);
-  } else if (is_row_idx(m.in(gidx_op, 0))) {
-    col_off = m.in(gidx_op, 1);
-    r_val = m.in(gidx_op, 0);
-  } else {
-    return false;
-  }
+  bool matched = false;
+  for (int k = 0; k < 2 && !matched; ++k)
+    if (is_row_idx(m.in(gidx_op, k))) {
+      r_val = m.in(gidx_op, k);
+      col_off = m.in(gidx_op, 1 - k);
+      matched = true;
+    }
+  if (!matched) return false;
   const double* off_data = const_pool_data(m, I, col_off, K);
   if (!off_data) return false;
   for (int64_t k = 0; k < K; ++k) {
@@ -393,12 +390,9 @@ bool match_cat_logit_for_consumer(const Module& m, const FnInfo& I, OpId f_oi,
 }
 
 bool is_scalar_target_density(const Module& m, const Op& op) {
-  if (op.kind != OpKind::CallKernel || op.n_out != 1 ||
-      static_cast<KernelCall>(op.sub) != KernelCall::Forward)
-    return false;
+  if (!is_fwd_call(op, -1)) return false;
   const KernelSite& s = m.sites[op.aux];
-  if (s.stateful || s.make_state || s.udata != nullptr || !s.idata.empty())
-    return false;
+  if (!is_plain_site(s) || !s.idata.empty()) return false;
   if (m.type(m.out(op, 0)).size() != 1) return false;
   // Require an explicit allowlist of unbounded-support additive log-densities
   // AND verify no whole-call support guard (`sd->support`) or multiplicative
@@ -411,25 +405,13 @@ bool is_scalar_target_density(const Module& m, const Op& op) {
 }
 
 bool is_nonthrowing_panel_kernel(const KernelSite& s) {
-  if (s.stateful || s.make_state || s.udata != nullptr) return false;
-  switch (s.opcode) {
-    case OP_GEMM:
-    case OP_MATVEC:
-    case OP_DOT:
-    case OP_TANHV:
-    case OP_INV_LOGIT:
-    case OP_NEG:
-    case OP_EXPV:
-    case OP_SQUARE:
-    case OP_ABS:
-    case OP_ADD:
-    case OP_SUB:
-    case OP_MUL:
-    case OP_DIV:
-      return true;
-    default:
-      return false;
-  }
+  if (!is_plain_site(s)) return false;
+  static constexpr uint16_t kOps[] = {
+      OP_GEMM,   OP_MATVEC, OP_DOT, OP_TANHV, OP_INV_LOGIT, OP_NEG, OP_EXPV,
+      OP_SQUARE, OP_ABS,    OP_ADD, OP_SUB,   OP_MUL,       OP_DIV};
+  for (uint16_t op : kOps)
+    if (s.opcode == op) return true;
+  return false;
 }
 
 template <class Pred>
@@ -528,19 +510,10 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   const Function& fn = m.functions[fn_idx];
   if (I.op_region[anchor_oi.v] != fn.body) return false;
   const Op aop = m.op(anchor_oi);
-  if (aop.kind != OpKind::CallKernel ||
-      static_cast<KernelCall>(aop.sub) != KernelCall::Forward ||
-      aop.n_in != 2 || aop.n_out != 1)
-    return false;
+  if (!is_fwd_call(aop, 2)) return false;
   const KernelSite& as = m.sites[aop.aux];
-  if (as.stateful || as.make_state || as.udata != nullptr) return false;
+  if (!is_matmul_site(as)) return false;
   const bool is_gemm = as.opcode == OP_GEMM;
-  const bool is_matvec = as.opcode == OP_MATVEC;
-  if (!is_gemm && !is_matvec) return false;
-  if (is_gemm && (as.variant & kGemmLeftLowerTri) != 0) return false;
-
-  const size_t need_idata = is_gemm ? 3 : 2;
-  if (as.idata.size() < need_idata) return false;
   const int64_t N = as.idata[0];
   const int64_t ca = as.idata[1];
   const int64_t cb = is_gemm ? as.idata[2] : 1;
@@ -687,15 +660,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       }
 
       // 3. Downstream OP_GEMM / OP_MATVEC with left operand == sunk N x K1.
-      if (uop.kind == OpKind::CallKernel &&
-          static_cast<KernelCall>(uop.sub) == KernelCall::Forward &&
-          uop.n_in == 2 && uop.n_out == 1 && arg_idx == 0) {
+      if (is_fwd_call(uop, 2) && arg_idx == 0) {
         const KernelSite& us = m.sites[uop.aux];
-        if (!us.stateful && !us.make_state && us.udata == nullptr &&
-            ((us.opcode == OP_GEMM && (us.variant & kGemmLeftLowerTri) == 0 &&
-              us.idata.size() >= 3 && us.idata[0] == N) ||
-             (us.opcode == OP_MATVEC && us.idata.size() >= 2 &&
-              us.idata[0] == N))) {
+        if (is_matmul_site(us, N)) {
           const ValueId rhs = m.in(uop, 1);
           if (plan.sunk_cols.contains(rhs.v)) return false;
           const int64_t uc = us.opcode == OP_GEMM ? us.idata[2] : 1;
@@ -732,13 +699,10 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       }
 
       // 5. Direct OP_DOT(v, v) (dot_self) feeding scalar -> TargetAdd.
-      if (uop.kind == OpKind::CallKernel &&
-          static_cast<KernelCall>(uop.sub) == KernelCall::Forward &&
-          uop.n_in == 2 && uop.n_out == 1 && m.in(uop, 0) == v &&
-          m.in(uop, 1) == v) {
+      if (is_fwd_call(uop, 2) && m.in(uop, 0) == v && m.in(uop, 1) == v) {
         const KernelSite& us = m.sites[uop.aux];
-        if (us.opcode == OP_DOT && !us.stateful && !us.make_state &&
-            us.udata == nullptr && m.type(m.out(uop, 0)).size() == 1) {
+        if (us.opcode == OP_DOT && is_plain_site(us) &&
+            m.type(m.out(uop, 0)).size() == 1) {
           sink_op(uoi, m.out(uop, 0), 0);
           continue;
         }
@@ -768,14 +732,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   // and collect them in topological order in a single linear scan (avoiding
   // std::sort / std::__introsort code bloat).
   const auto& top_ops = m.region(fn.body).ops;
-  size_t sink_pos = top_ops.size();
-  for (size_t i = 0; i < top_ops.size(); ++i) {
-    if (top_ops[i] == plan.sink) {
-      sink_pos = i;
-      break;
-    }
-  }
-  if (sink_pos == top_ops.size()) return false;
+  const auto sit = std::find(top_ops.begin(), top_ops.end(), plan.sink);
+  if (sit == top_ops.end()) return false;
+  const size_t sink_pos = static_cast<size_t>(sit - top_ops.begin());
   std::vector<OpId> ordered_sunk;
   ordered_sunk.reserve(plan.sunk_ops.size());
   for (size_t i = 0; i < sink_pos; ++i) {
@@ -847,21 +806,21 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   if (N < 2 * plan.B_n) return false;
 
   // Verify no external op outside sunk_ops reads any sunk value.
-  for (const auto& [vv, _] : plan.sunk_cols.flat) {
-    for (const auto& [uoi, _a] : I.users[vv]) {
-      if (plan.sunk_op_set.contains(uoi.v) || uoi == plan.sink) continue;
-      if (!plan.for_cat_consumers.empty()) {
-        const OpId owner = I.region_owner[I.op_region[uoi.v].v];
-        if (owner == plan.sink && m.op(uoi).kind == OpKind::Gather) continue;
+  auto no_external_users = [&](const SmallIdMap& vals, bool allow_for_cat) {
+    for (const auto& [vv, _] : vals.flat)
+      for (const auto& [uoi, _a] : I.users[vv]) {
+        if (plan.sunk_op_set.contains(uoi.v) || uoi == plan.sink) continue;
+        if (allow_for_cat &&
+            I.region_owner[I.op_region[uoi.v].v] == plan.sink &&
+            m.op(uoi).kind == OpKind::Gather)
+          continue;
+        return false;
       }
-      return false;
-    }
-  }
-  for (const auto& [vv, _] : scalar_sunk_vals.flat) {
-    for (const auto& [uoi, _a] : I.users[vv]) {
-      if (!plan.sunk_op_set.contains(uoi.v) && uoi != plan.sink) return false;
-    }
-  }
+    return true;
+  };
+  if (!no_external_users(plan.sunk_cols, !plan.for_cat_consumers.empty()) ||
+      !no_external_users(scalar_sunk_vals, false))
+    return false;
 
   *out = std::move(plan);
   return true;
@@ -869,14 +828,10 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
 
 Type panel_type(const Type& orig, int64_t N, int64_t rows) {
   Type t = orig;
-  if (t.rank == 1 && t.dims[0] == N) {
+  if ((t.rank == 1 || t.rank == 2) && t.dims[0] == N)
     t.dims[0] = rows;
-  } else if (t.rank == 2 && t.dims[0] == N) {
-    t.dims[0] = rows;
-  } else if (t.rank == 1 && t.dims[0] % N == 0) {
-    const int64_t cols = t.dims[0] / N;
-    t.dims[0] = rows * cols;
-  }
+  else if (t.rank == 1 && t.dims[0] % N == 0)
+    t.dims[0] = rows * (t.dims[0] / N);
   return t;
 }
 
@@ -898,28 +853,13 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
                           ? ot.dims[1]
                           : ot.size() / plan.N;
     const bool act = I.act(orig);
-    auto desc = std::make_shared<RowPanelSliceDesc>(
-        RowPanelSliceDesc{plan.N, c, plan.B_n, rows, base_row});
-    KernelSite s;
-    s.opcode = 0;
-    s.n_in = 2;
-    s.forward = &rp_slice_fwd;
-    s.backward = act ? &rp_slice_bwd : nullptr;
-    s.primal_read_mask = 0x2;  // reads panel index p
-    s.adjoint_mask = act ? 0x1 : 0x0;
-    s.may_throw = false;
-    s.noexcept_call = false;
-    s.udata = std::move(desc);
-    s.in_len[0] = ot.size();
-    s.in_len[1] = 1;
-    s.out_len = rows * c;
-    const uint32_t sid = rp_push_site(m, std::move(s));
-
-    const Type pt = panel_type(ot, plan.N, rows);
-    const ValueId pv = rp_add_value(m, pt);
-    out_ops.push_back(rp_add_op(m, OpKind::CallKernel,
-                                (uint16_t)KernelCall::Forward, {orig, p_val},
-                                {pv}, sid));
+    const ValueId pv = rp_add_value(m, panel_type(ot, plan.N, rows));
+    out_ops.push_back(
+        rp_emit_site_call(m, 0, &rp_slice_fwd, act ? &rp_slice_bwd : nullptr,
+                          0x2, act ? 0x1 : 0x0, false,
+                          std::make_shared<RowPanelSliceDesc>(RowPanelSliceDesc{
+                              plan.N, c, plan.B_n, rows, base_row}),
+                          {ot.size(), 1}, rows * c, {orig, p_val}, pv));
     sliced_ext.set(orig.v, pv.v);
     return pv;
   };
@@ -953,35 +893,19 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       const int64_t N = as.idata[0];
       const int64_t ca = as.idata[1];
       const int64_t cb = is_gemm ? as.idata[2] : 1;
-      const bool act_x = I.act(X);
-      const bool act_b = I.act(B);
-      auto desc = std::make_shared<RowPanelGemmDesc>(
-          RowPanelGemmDesc{N, ca, cb, plan.B_n, rows, base_row});
-      KernelSite s;
-      s.opcode = as.opcode;
-      s.variant = 0;
-      s.n_in = 3;
-      s.forward = is_gemm ? &rp_gemm_fwd : &rp_matvec_fwd;
-      s.backward = is_gemm ? &rp_gemm_bwd : &rp_matvec_bwd;
-      s.primal_read_mask =
-          static_cast<uint8_t>((act_b ? 0x1 : 0x0) | (act_x ? 0x2 : 0x0) | 0x4);
-      s.adjoint_mask =
-          static_cast<uint8_t>((act_x ? 0x1 : 0x0) | (act_b ? 0x2 : 0x0));
-      s.may_throw = false;
-      s.noexcept_call = false;
-      s.udata = std::move(desc);
-      s.in_len[0] = N * ca;
-      s.in_len[1] = ca * cb;
-      s.in_len[2] = 1;
-      s.out_len = rows * cb;
-      const uint32_t sid = rp_push_site(m, std::move(s));
-
+      const bool act_x = I.act(X), act_b = I.act(B);
       const ValueId o_orig = m.out(op, 0);
       const ValueId o_new =
           rp_add_value(m, panel_type(m.type(o_orig), plan.N, rows));
-      out_ops.push_back(rp_add_op(m, OpKind::CallKernel,
-                                  (uint16_t)KernelCall::Forward, {X, B, p_val},
-                                  {o_new}, sid));
+      out_ops.push_back(rp_emit_site_call(
+          m, as.opcode, is_gemm ? &rp_gemm_fwd : &rp_matvec_fwd,
+          is_gemm ? &rp_gemm_bwd : &rp_matvec_bwd,
+          static_cast<uint8_t>((act_b ? 0x1 : 0x0) | (act_x ? 0x2 : 0x0) | 0x4),
+          static_cast<uint8_t>((act_x ? 0x1 : 0x0) | (act_b ? 0x2 : 0x0)),
+          false,
+          std::make_shared<RowPanelGemmDesc>(
+              RowPanelGemmDesc{N, ca, cb, plan.B_n, rows, base_row}),
+          {N * ca, ca * cb, 1}, rows * cb, {X, B, p_val}, o_new));
       vmap.set(o_orig.v, o_new.v);
       continue;
     }
@@ -1008,14 +932,18 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       continue;
     }
 
-    // Downstream OP_GEMM / OP_MATVEC, OP_DOT, or stdlib density CallKernel.
+    // Downstream CallKernel or Elementwise / Concat / Reshape / Broadcast.
+    std::vector<ValueId> ins;
+    ins.reserve(op.n_in);
+    uint32_t op_aux = op.aux;
+    const ValueId o_orig = m.out(op, 0);
+    ValueId o_new{};
     if (op.kind == OpKind::CallKernel) {
       // Copy by value: resolve_in / slice_ext appends to m.sites and can
       // reallocate it, invalidating any reference into m.sites.
       const KernelSite orig_s = m.sites[op.aux];
       const bool is_downstream_matmul =
           orig_s.opcode == OP_GEMM || orig_s.opcode == OP_MATVEC;
-      std::vector<ValueId> ins;
       std::array<int64_t, 6> lens{};
       for (int k = 0; k < op.n_in; ++k) {
         // For downstream OP_GEMM/OP_MATVEC, operand 1 is the contracted RHS
@@ -1027,15 +955,13 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
         ins.push_back(iv);
         if (k < 6) lens[(size_t)k] = m.type(iv).size();
       }
-      const ValueId o_orig = m.out(op, 0);
-      const ValueId o_new = make_panel_out(o_orig);
+      o_new = make_panel_out(o_orig);
       const int64_t out_sz = m.type(o_new).size();
 
       KernelSite ns;
       if (is_downstream_matmul) {
         const bool is_gemm = orig_s.opcode == OP_GEMM;
-        const int64_t ca = orig_s.idata[1];
-        const int64_t cb = is_gemm ? orig_s.idata[2] : 1;
+        const int64_t ca = orig_s.idata[1], cb = is_gemm ? orig_s.idata[2] : 1;
         ns = orig_s;
         ns.idata = is_gemm ? std::vector<int32_t>{(int32_t)rows, (int32_t)ca,
                                                   (int32_t)cb}
@@ -1058,21 +984,12 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
         ns.noexcept_call = orig_s.noexcept_call;
         ns.primal_read_mask = orig_s.primal_read_mask;
       }
-      const uint32_t sid = rp_push_site(m, std::move(ns));
-      out_ops.push_back(rp_add_op_vec(m, OpKind::CallKernel,
-                                      (uint16_t)KernelCall::Forward, ins,
-                                      {o_new}, sid, op.law, op.flags));
-      vmap.set(o_orig.v, o_new.v);
-      continue;
+      op_aux = rp_push_site(m, std::move(ns));
+    } else {
+      for (int k = 0; k < op.n_in; ++k) ins.push_back(resolve_in(m.in(op, k)));
+      o_new = make_panel_out(o_orig);
     }
-
-    // Elementwise / Concat / Reshape / Broadcast.
-    std::vector<ValueId> ins;
-    ins.reserve(op.n_in);
-    for (int k = 0; k < op.n_in; ++k) ins.push_back(resolve_in(m.in(op, k)));
-    const ValueId o_orig = m.out(op, 0);
-    const ValueId o_new = make_panel_out(o_orig);
-    out_ops.push_back(rp_add_op_vec(m, op.kind, op.sub, ins, {o_new}, op.aux,
+    out_ops.push_back(rp_add_op_vec(m, op.kind, op.sub, ins, {o_new}, op_aux,
                                     op.law, op.flags));
     vmap.set(o_orig.v, o_new.v);
   }

@@ -54,13 +54,6 @@ bool stdlib_region_always_rejects(const Module& m, RegionId rr) {
   return false;
 }
 
-std::vector<OpId> take_emitted_ops(Builder& b, size_t start_idx) {
-  auto& ops = b.module().region(b.current_region()).ops;
-  std::vector<OpId> emitted(ops.begin() + (ptrdiff_t)start_idx, ops.end());
-  ops.resize(start_idx);
-  return emitted;
-}
-
 bool is_reject_only_if(const Module& m, const Op& op) {
   return op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2 &&
          stdlib_region_always_rejects(m, op.region_id(0));
@@ -70,7 +63,10 @@ template <class Fn>
 void rewrite_emitted_reject_ifs(Builder& b, size_t start_idx, Fn&& on_if) {
   Module& m = b.module();
   const RegionId r = b.current_region();
-  const std::vector<OpId> emitted = take_emitted_ops(b, start_idx);
+  auto& ops_r = m.region(r).ops;
+  const std::vector<OpId> emitted(ops_r.begin() + (ptrdiff_t)start_idx,
+                                  ops_r.end());
+  ops_r.resize(start_idx);
   auto process = [&](auto&& self, const std::vector<OpId>& ops) -> void {
     for (OpId oi : ops) {
       const Op op = m.op(oi);
@@ -108,22 +104,15 @@ ValueId extract_reject_pred_from_emitted(Builder& b, size_t start_idx) {
 // Picks the single matching Reject op inside a stdlib check's always-rejecting
 // region `r` given whether the named argument is a vector (`is_vec_name`).
 OpId pick_check_reject_op(const Module& m, RegionId r, bool is_vec_name) {
-  auto first_reject_in = [&](RegionId rr) -> OpId {
-    for (OpId oi : m.region(rr).ops) {
-      if (m.op(oi).kind == OpKind::Reject) return oi;
-    }
-    return OpId{};
-  };
   OpId direct_rej{};
   for (OpId oi : m.region(r).ops) {
     const Op op = m.op(oi);
     if (op.kind == OpKind::If && op.n_out == 0 && op.n_regions == 2) {
-      if (OpId picked = first_reject_in(op.region_id(is_vec_name ? 0 : 1));
-          picked.valid())
-        return picked;
-      continue;
+      for (OpId ri : m.region(op.region_id(is_vec_name ? 0 : 1)).ops)
+        if (m.op(ri).kind == OpKind::Reject) return ri;
+    } else if (op.kind == OpKind::Reject && !direct_rej.valid()) {
+      direct_rej = oi;
     }
-    if (op.kind == OpKind::Reject && !direct_rej.valid()) direct_rej = oi;
   }
   return direct_rej;
 }
@@ -171,17 +160,18 @@ void simplify_emitted_inline_check(Builder& b, size_t start_idx,
           kept.push_back(defs[k]);
           for (int j = 0; j < (int)d.n_in; ++j) need.insert(m.in(d, j).v);
         }
+        auto push_yield = [&](std::vector<OpId>& dst,
+                              const std::vector<OpId>& src) {
+          if (!src.empty() && m.op(src.back()).kind == OpKind::Yield)
+            dst.push_back(src.back());
+        };
         std::vector<OpId> new_then(kept.rbegin(), kept.rend());
         new_then.push_back(rej);
-        if (!m.region(rt).ops.empty() &&
-            m.op(m.region(rt).ops.back()).kind == OpKind::Yield)
-          new_then.push_back(m.region(rt).ops.back());
+        push_yield(new_then, m.region(rt).ops);
         m.region(rt).ops = std::move(new_then);
-
         *else_ops = m.region(re).ops;
         std::vector<OpId> new_else;
-        if (!else_ops->empty() && m.op(else_ops->back()).kind == OpKind::Yield)
-          new_else.push_back(else_ops->back());
+        push_yield(new_else, *else_ops);
         m.region(re).ops = std::move(new_else);
 
         m.region(r).ops.push_back(oi);
@@ -246,6 +236,31 @@ ValueId emit_mir_density(const StdlibDensity& d, Builder& b, uint32_t fn,
       b, outside, [&] { return lower_stdlib_part(b, fn, d.terms, call); });
 }
 
+ValueId emit_extract_scalar(Builder& b, ValueId vec, ValueId idx,
+                            uint8_t flags = 0) {
+  Type et = Type::scalar(b.module().type(vec).elem);
+  et.flags = flags;
+  return b.emit1(OpKind::Extract, 0, {vec, idx}, et, 0, 0, 0u);
+}
+
+template <class Fn>
+void emit_guarded_void(Builder& b, ValueId cond, Fn&& then_fn) {
+  b.if_else(
+      cond,
+      [&]() -> std::vector<ValueId> {
+        then_fn();
+        return {};
+      },
+      [&]() -> std::vector<ValueId> { return {}; });
+}
+
+bool is_fwd_kernel(const Op& op, bool pure, int n_in = -1) {
+  return op.kind == OpKind::CallKernel &&
+         (KernelCall)op.sub == KernelCall::Forward &&
+         (!pure || (op.flags & kEffect) == 0) &&
+         (n_in < 0 || op.n_in == n_in) && op.n_out == 1 && op.n_regions == 0;
+}
+
 // The arguments of a call at trip `iv` that `mask` names (all of them for
 // 0): an element of each container, the scalars themselves. The others stay
 // invalid, which the lowering reads as 0.
@@ -257,15 +272,24 @@ StdlibPartCall density_elems(const StdlibDensity& d, Builder& b,
   call.args.resize(args.size());
   for (size_t k = 0; k < args.size(); ++k) {
     if (mask != 0u && ((mask >> k) & 1u) == 0u) continue;
-    if (!is_vec[k]) {
-      call.args[k] = args[k];
-      continue;
-    }
-    Type et = Type::scalar(b.module().type(args[k]).elem);
-    et.flags = (uint8_t)(b.module().type(args[k]).flags & kStaticVar);
-    call.args[k] = b.emit1(OpKind::Extract, 0, {args[k], iv}, et, 0, 0, 0u);
+    call.args[k] =
+        is_vec[k] ? emit_extract_scalar(
+                        b, args[k], iv,
+                        (uint8_t)(b.module().type(args[k]).flags & kStaticVar))
+                  : args[k];
   }
   return call;
+}
+
+std::vector<bool> vec_arg_flags(const Module& m,
+                                const std::vector<ValueId>& args,
+                                uint32_t* mask_out = nullptr) {
+  std::vector<bool> is_vec(args.size());
+  uint32_t mask = 0;
+  for (size_t k = 0; k < args.size(); ++k)
+    if ((is_vec[k] = len(m, args[k]) > 1)) mask |= 1u << k;
+  if (mask_out) *mask_out = mask;
+  return is_vec;
 }
 
 // A vectorized call (N > 1) as emit_speculative_checked_block_loop's
@@ -280,13 +304,8 @@ ValueId emit_mir_density_vec(const StdlibDensity& d, Builder& b, uint32_t fn,
   const bool zero = propto_returns(d, active, propto);
   if (zero && d.order == StdlibDensity::Order::AfterBoth)
     return to_target ? ValueId{} : b.constant(0.0);
-  const size_t K = args.size();
-  std::vector<bool> is_vec(K);
   uint32_t vec_mask = 0;
-  for (size_t k = 0; k < K; ++k) {
-    is_vec[k] = len(b.module(), args[k]) > 1;
-    if (is_vec[k]) vec_mask |= 1u << k;
-  }
+  const std::vector<bool> is_vec = vec_arg_flags(b.module(), args, &vec_mask);
   const auto elems = [&d, args, is_vec, active, propto](
                          Builder& bb, ValueId iv,
                          uint32_t mask) -> StdlibPartCall {
@@ -354,8 +373,7 @@ ValueId emit_mir_density_elementwise(const StdlibDensity& d, Builder& b,
                                      const std::vector<ValueId>& args,
                                      int64_t M, uint32_t active, bool propto) {
   Module& m = b.module();
-  std::vector<bool> is_vec(args.size());
-  for (size_t k = 0; k < args.size(); ++k) is_vec[k] = len(m, args[k]) > 1;
+  const std::vector<bool> is_vec = vec_arg_flags(m, args);
   const ValueId init = b.emit1(OpKind::Broadcast, 0, {b.constant(0.0)},
                                Type::vec((int32_t)M, Elem::F64));
   ValueId carried_v{}, yielded{};
@@ -394,10 +412,6 @@ ValueId emit_mir_density_empty(const StdlibDensity& d, Builder& b, uint32_t fn,
   return b.constant(d.multiplicative ? 1.0 : 0.0);
 }
 
-}  // namespace
-
-namespace {
-
 // The stdlib density that a kernel call computes, and how its integer
 // arguments arrive: in the site's idata, or as runtime values of input 0
 // (RuntimeIntDensity, planned in log_prob or unplanned in write_array).
@@ -425,11 +439,9 @@ DensityCallOf density_call_of(const KernelSite& site) {
 }
 
 bool is_all_ones_group(const IntGroup& g) {
-  if (g.count <= 0) return false;
-  for (int64_t i = 0; i < g.count; ++i) {
+  for (int64_t i = 0; i < g.count; ++i)
     if (g.values[i] != 1) return false;
-  }
-  return true;
+  return g.count > 0;
 }
 
 bool cond_proves_vec_abs_bounded(const Module& m,
@@ -447,18 +459,26 @@ bool cond_proves_vec_abs_bounded(const Module& m,
     return m.type(v).elem == elem && m.type(v).size() == 1 &&
            pass_detail::const_scalar(m, info, v, out_val);
   };
-  auto is_finite_const = [&](ValueId v) -> bool {
+  auto is_finite_const = [&](ValueId v) {
     double val = 0.0;
     return has_const(v, Elem::F64, &val) && std::isfinite(val) && val >= 0.0;
   };
-  auto is_i32_val = [&](ValueId v, int64_t expected) -> bool {
+  auto is_i32_val = [&](ValueId v, int64_t expected) {
     double val = 0.0;
     return has_const(v, Elem::I32, &val) &&
            static_cast<int64_t>(val) == expected;
   };
-  auto is_i1_const_true = [&](ValueId v) -> bool {
+  auto is_i1_const_true = [&](ValueId v) {
     double val = 0.0;
     return has_const(v, Elem::I1, &val) && val != 0.0;
+  };
+  auto comm_other = [&](const Op& op, auto pred, ValueId* other) -> bool {
+    for (int k = 0; k < 2; ++k)
+      if (pred(m.in(op, k))) {
+        *other = m.in(op, 1 - k);
+        return true;
+      }
+    return false;
   };
   auto is_elem_abs_cmp = [&](ValueId cmp_v, ValueId iv) -> bool {
     Op cmp_op{}, fabs_op{}, ext_op{};
@@ -494,11 +514,7 @@ bool cond_proves_vec_abs_bounded(const Module& m,
         !def_op(m.in(yop, 0), &bop) || bop.kind != OpKind::Binary ||
         (BinaryOp)bop.sub != bin_op || bop.n_in != 2)
       return false;
-    if (m.in(bop, 0) == acc)
-      *other_out = m.in(bop, 1);
-    else if (m.in(bop, 1) == acc)
-      *other_out = m.in(bop, 0);
-    else
+    if (!comm_other(bop, [&](ValueId v) { return v == acc; }, other_out))
       return false;
     *iv_out = body.args[0];
     return true;
@@ -509,12 +525,10 @@ bool cond_proves_vec_abs_bounded(const Module& m,
   // emit_vec_abs_bound_check for n >= 16).
   if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Eq && cop.n_in == 2) {
     ValueId bad_v{};
-    if (is_i32_val(m.in(cop, 1), 0))
-      bad_v = m.in(cop, 0);
-    else if (is_i32_val(m.in(cop, 0), 0))
-      bad_v = m.in(cop, 1);
     Op fop{}, sel_op{};
-    return bad_v.valid() && def_op(bad_v, &fop) &&
+    return comm_other(
+               cop, [&](ValueId v) { return is_i32_val(v, 0); }, &bad_v) &&
+           def_op(bad_v, &fop) &&
            match_accum_loop(
                fop, [&](ValueId v) { return is_i32_val(v, 0); }, BinaryOp::Add,
                &iv, &step_v) &&
@@ -611,14 +625,7 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
       }
       const Op t_call = m.op(t_ops[0]);
       const Op e_call = m.op(e_ops[e_ops.size() - 2]);
-      auto is_fwd_unary_kernel = [](const Op& op, bool pure) {
-        return op.kind == OpKind::CallKernel &&
-               (KernelCall)op.sub == KernelCall::Forward &&
-               (!pure || (op.flags & kEffect) == 0) && op.n_in == 1 &&
-               op.n_out == 1 && op.n_regions == 0;
-      };
-      if (!is_fwd_unary_kernel(t_call, true) ||
-          !is_fwd_unary_kernel(e_call, false))
+      if (!is_fwd_kernel(t_call, true, 1) || !is_fwd_kernel(e_call, false, 1))
         continue;
       const KernelSite t_site = m.site(t_call.site_id());
       const KernelSite e_site = m.site(e_call.site_id());
@@ -642,16 +649,14 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
                           &groups))
         continue;
       const int64_t eta_len = m.type(eta).size();
-      if (groups.group[0].count <= 0 || !is_all_ones_group(groups.group[1]))
+      const auto& g0 = groups.group[0];
+      const auto& g1 = groups.group[1];
+      if (g0.count <= 0 || !is_all_ones_group(g1) ||
+          (!g0.scalar && g0.count != eta_len) ||
+          (!g1.scalar && g1.count != eta_len) ||
+          (!g0.scalar && !g1.scalar && g0.count != g1.count))
         continue;
-      if (!groups.group[0].scalar && !groups.group[1].scalar &&
-          groups.group[0].count != groups.group[1].count)
-        continue;
-      if (!groups.group[0].scalar && groups.group[0].count != eta_len) continue;
-      if (!groups.group[1].scalar && groups.group[1].count != eta_len) continue;
-      std::vector<int32_t> bern_idata(
-          groups.group[0].values,
-          groups.group[0].values + groups.group[0].count);
+      std::vector<int32_t> bern_idata(g0.values, g0.values + g0.count);
       KernelSite bern_ks;
       if (!bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF, t_site.variant, {eta_len},
                             1, bern_idata, nullptr, &bern_ks))
@@ -662,10 +667,8 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
       m.sites.push_back(std::move(bern_ks));
       Op w = t_call;
       w.aux = new_site;
-      if (may_throw)
-        w.flags |= kMayThrow;
-      else
-        w.flags &= (uint8_t)~kMayThrow;
+      w.flags = may_throw ? (uint8_t)(w.flags | kMayThrow)
+                          : (uint8_t)(w.flags & ~kMayThrow);
       m.replace_op(t_ops[0], w);
       const auto& ops = m.region(r).ops;
       const auto pos = std::find(ops.begin(), ops.end(), oi);
@@ -700,9 +703,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   std::vector<OpId> single_user;
   pass_detail_analyze_for_stdlib_inline(m, fn_idx, &act_flags, &use_counts,
                                         &single_user);
-  auto is_active = [&](ValueId v) -> bool {
-    return v.v < act_flags.size() && act_flags[v.v] != 0;
-  };
   const StageMap stage(m, fn_idx);
 
   // The shape of a stdlib density call: n elements (1 for a scalar call),
@@ -719,10 +719,7 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   // A call that nothing reads (kKeepUnread) inlines too.
   auto classify = [&](const Op& op) -> CallShape {
     CallShape no;
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward ||
-        (op.flags & kEffect) != 0 || op.n_out != 1 || op.n_regions != 0)
-      return no;
+    if (!is_fwd_kernel(op, true)) return no;
     // No density site is stateful.
     const KernelSite& site = m.site(op.site_id());
     if (site.stateful || site.make_state != nullptr) return no;
@@ -750,8 +747,12 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       if ((int)dc.ints->arguments.size() != n_int + op.n_in - 1) return no;
       for (int k = 0; k < (int)dc.ints->arguments.size(); ++k)
         if (dc.ints->arguments[(size_t)k].integer != (k < n_int)) return no;
-      for (int k = 0; k < n_int; ++k)
-        if (!take(dc.ints->arguments[(size_t)k].len)) return no;
+      int64_t total_ints = 0;
+      for (int k = 0; k < n_int; ++k) {
+        const int64_t alen = dc.ints->arguments[(size_t)k].len;
+        if (!take(alen)) return no;
+        total_ints += alen;
+      }
       // A planned call packs each integer argument (scalar or 1D array) into
       // input 0. Its slots write each packed integer into idata any number of
       // times: once per element of a vector argument that the outcome
@@ -760,9 +761,6 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       // density does, so only the packed length and slots' sources need
       // checking.
       if (dc.ints->planned()) {
-        int64_t total_ints = 0;
-        for (int k = 0; k < n_int; ++k)
-          total_ints += dc.ints->arguments[(size_t)k].len;
         const Type& it0 = m.type(m.in(op, 0));
         if (it0.elem != Elem::F64 || it0.size() != total_ints) return no;
         for (const auto& slot : dc.ints->slots)
@@ -795,8 +793,9 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       // An active argument that the site gives no adjoint, or that the
       // variant marks inactive (so a kernel would drop its partial): the
       // inlined ops would pass it one. The lowering never makes such a call.
-      if (is_active(in_v) && (((site.adjoint_mask >> k) & 1u) == 0 ||
-                              !mode.is_active(k - first_real)))
+      if (in_v.v < act_flags.size() && act_flags[in_v.v] != 0 &&
+          (((site.adjoint_mask >> k) & 1u) == 0 ||
+           !mode.is_active(k - first_real)))
         return no;
     }
     if (s.elementwise) {
@@ -871,9 +870,8 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
             v = b.gather_run(ins[0], b.constant_i32((int32_t)a.offset),
                              (int32_t)a.len);
           else if (m.type(ins[0]).rank != 0)
-            v = b.emit1(OpKind::Extract, 0,
-                        {ins[0], b.constant_i32((int32_t)a.offset)},
-                        Type::scalar(Elem::F64));
+            v = emit_extract_scalar(b, ins[0],
+                                    b.constant_i32((int32_t)a.offset));
           full_args.push_back(b.cast(CastOp::ToI32, v));
           if (int_is_data) data_mask |= 1u << j;
         }
@@ -904,24 +902,24 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
       const StdlibDensity& d = *stdlib_density(opcode);
       const auto vit = vec_ta_of.find(i);
       ValueId res{};
-      if (shape.empty) {
+      if (shape.empty)
         res = emit_mir_density_empty(d, b, fn_idx, full_args, full_active,
                                      mode.propto);
-      } else if (shape.elementwise) {
+      else if (shape.elementwise)
         res = emit_mir_density_elementwise(d, b, fn_idx, full_args, shape.n,
                                            full_active, mode.propto);
-      } else if (shape.n == 1) {
+      else if (shape.n == 1)
         res =
             emit_mir_density(d, b, fn_idx, full_args, full_active, mode.propto);
-      } else if (vit != vec_ta_of.end()) {
-        const Op ta_op = m.op(orig_ops[vit->second]);
-        emit_mir_density_vec(
-            d, b, fn_idx, full_args, shape.n, full_active, mode.propto, true,
-            (uint8_t)((ta_op.flags & ~kEffect) | kCompensated), data_mask);
-      } else {
+      else {
+        const bool to_ta = vit != vec_ta_of.end();
+        const uint8_t ta_flags =
+            to_ta ? (uint8_t)((m.op(orig_ops[vit->second]).flags & ~kEffect) |
+                              kCompensated)
+                  : 0u;
         res =
             emit_mir_density_vec(d, b, fn_idx, full_args, shape.n, full_active,
-                                 mode.propto, false, 0u, data_mask);
+                                 mode.propto, to_ta, ta_flags, data_mask);
       }
       // An unread call keeps its terms, as mark_unread_ops kept the kernel
       // call: Stan Math's reverse sweep runs their partials with a zero
@@ -981,14 +979,8 @@ void emit_speculative_checked_block_loop(
     return b.cast(CastOp::ToI1, v);
   };
   auto emit_reject_if = [&](const SpeculativeArgCheck& chk, ValueId iv) {
-    const ValueId bad = to_i1(chk.is_bad(b, iv));
-    b.if_else(
-        bad,
-        [&]() -> std::vector<ValueId> {
-          chk.reject_at(b, iv);
-          return {};
-        },
-        [&]() -> std::vector<ValueId> { return {}; });
+    emit_guarded_void(b, to_i1(chk.is_bad(b, iv)),
+                      [&] { chk.reject_at(b, iv); });
   };
   auto emit_or_reduce_loop = [&](const auto& pred) -> ValueId {
     return b.for_loop(
@@ -1027,56 +1019,51 @@ void emit_speculative_checked_block_loop(
   //    final_sum + final_comp.
   // Activity propagates naturally via compute_activity (never set kStaticVar
   // on a Const value).
+  auto emit_void_loop = [&](const auto& emit_one) {
+    b.for_loop(
+        spec.lo, spec.hi, {},
+        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
+          emit_one(iv);
+          return {};
+        });
+  };
   auto emit_body_loop = [&]() {
     if (spec.out_value != nullptr) {
       if (!spec.emit_body) {
         *spec.out_value = b.constant(spec.product ? 1.0 : 0.0);
         return;
       }
-      if (spec.product) {
-        ValueId carried_p{}, yielded_p{};
-        const std::vector<ValueId> outs = b.for_loop(
-            spec.lo, spec.hi, {b.constant(1.0)},
-            [&](ValueId iv,
-                const std::vector<ValueId>& carried) -> std::vector<ValueId> {
-              carried_p = carried[0];
-              yielded_p =
-                  b.binary(BinaryOp::Mul, carried[0], spec.emit_body(b, iv));
-              return {yielded_p};
-            });
-        set_var_flags(b.module(), yielded_p, {carried_p, outs[0]});
-        *spec.out_value = outs[0];
-        return;
-      }
-      ValueId sum_carried{};
-      ValueId comp_carried{};
-      ValueId yielded_s{};
-      std::vector<ValueId> outs = b.for_loop(
-          spec.lo, spec.hi, {b.constant(0.0), b.constant(0.0)},
+      std::vector<ValueId> carried_v;
+      ValueId yielded{};
+      const std::vector<ValueId> inits =
+          spec.product ? std::vector<ValueId>{b.constant(1.0)}
+                       : std::vector<ValueId>{b.constant(0.0), b.constant(0.0)};
+      const std::vector<ValueId> outs = b.for_loop(
+          spec.lo, spec.hi, inits,
           [&](ValueId iv,
               const std::vector<ValueId>& carried) -> std::vector<ValueId> {
-            sum_carried = carried[0];
-            comp_carried = carried[1];
+            carried_v = carried;
             const ValueId term = spec.emit_body(b, iv);
+            if (spec.product) {
+              yielded = b.binary(BinaryOp::Mul, carried[0], term);
+              return {yielded};
+            }
             const auto [ns, nc] =
                 pass_detail_emit_twosum_step(b, carried[0], carried[1], term);
-            yielded_s = ns;
+            yielded = ns;
             return {ns, nc};
           });
-      set_var_flags(b.module(), yielded_s,
-                    {sum_carried, comp_carried, outs[0], outs[1]});
-      *spec.out_value = b.binary(BinaryOp::Add, outs[0], outs[1]);
+      for (ValueId v : carried_v) set_var_flags(b.module(), yielded, {v});
+      for (ValueId v : outs) set_var_flags(b.module(), yielded, {v});
+      *spec.out_value =
+          spec.product ? outs[0] : b.binary(BinaryOp::Add, outs[0], outs[1]);
       return;
     }
     if (!spec.emit_body) return;
-    b.for_loop(
-        spec.lo, spec.hi, {},
-        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
-          const ValueId term = spec.emit_body(b, iv);
-          b.emit(OpKind::TargetAdd, 0, {term}, {}, 0, 0,
-                 (uint8_t)(kEffect | spec.target_add_flags));
-          return {};
-        });
+    emit_void_loop([&](ValueId iv) {
+      b.emit(OpKind::TargetAdd, 0, {spec.emit_body(b, iv)}, {}, 0, 0,
+             (uint8_t)(kEffect | spec.target_add_flags));
+    });
     mark_if_block_ok(b.module().region(b.current_region()).ops.back());
   };
 
@@ -1098,14 +1085,6 @@ void emit_speculative_checked_block_loop(
   //  - runtime vector checks: n_out == 0 kForBlock SIMD check loop with
   //    is_reject_only If(bad_i) { Reject } lowered as register-fused F64X2 SIMD
   //    with exact lane-order replay on failure.
-  auto emit_check_loop = [&](const auto& emit_one) {
-    b.for_loop(
-        spec.lo, spec.hi, {},
-        [&](ValueId iv, const std::vector<ValueId>&) -> std::vector<ValueId> {
-          emit_one(iv);
-          return {};
-        });
-  };
   for (const auto& chk : spec.checks) {
     if (chk.is_scalar) {
       if (chk.emit_inline_check)
@@ -1113,16 +1092,11 @@ void emit_speculative_checked_block_loop(
       else
         emit_reject_if(chk, spec.lo);
     } else if (chk.is_data) {
-      const ValueId any_bad = emit_or_reduce_loop(chk.is_bad);
-      b.if_else(
-          any_bad,
-          [&]() -> std::vector<ValueId> {
-            emit_check_loop([&](ValueId iv) { emit_reject_if(chk, iv); });
-            return {};
-          },
-          [&]() -> std::vector<ValueId> { return {}; });
+      emit_guarded_void(b, emit_or_reduce_loop(chk.is_bad), [&] {
+        emit_void_loop([&](ValueId iv) { emit_reject_if(chk, iv); });
+      });
     } else {
-      emit_check_loop([&](ValueId iv) {
+      emit_void_loop([&](ValueId iv) {
         if (chk.emit_inline_check) {
           chk.emit_inline_check(b, iv);
           return;
