@@ -1248,9 +1248,11 @@ inline double wiener5_lpdf_lane(const double* arg, double precision,
       return wiener5_grad_ta_fast<false, false>(args...);
     });
   if (is_active(kW))
-    grad[kW] = partial([](auto&&... args) {
-      return smi::wiener5_grad_w<GradientCalc::OFF>(args...);
-    });
+    grad[kW] = partial(
+        [](double y, double a, double v, double w, double sv, double log_err) {
+          return wiener5_grad_w_fast_base(wiener5_make_base(y, a, v, w, sv), v,
+                                          sv, log_err);
+        });
   if (is_active(kV))
     grad[kV] = smi::wiener5_grad_v<GradientCalc::OFF>(
         y_value - t0_value, a_value, v_value, w_value, sv_value,
