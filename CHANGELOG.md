@@ -48,8 +48,8 @@ CmdStan).
   - Stroke-2 compression and architectural unification across `runtime/` and
     `libs/veclift/`: collapsed duplicate init, cold, WASM, lowering, and JIT
     code (**-2,181** LOC in #962, **-1,907** in #963, **-6,767** across
-    #966/#968–#975) while shrinking Linux ELF `.text` and keeping `429/429`
-    exact reference parity.
+    #966/#968–#975) while shrinking Linux ELF `.text` and passing the
+    numerical reference gates on all `429/429` models.
 
 ### Features
 
