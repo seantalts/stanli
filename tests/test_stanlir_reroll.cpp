@@ -931,6 +931,90 @@ void test_insert_chain_density_reroll() {
   }
 }
 
+void test_sequential_chains_rewritten_value() {
+  // Two sequential Insert chains in the same phase where the first emits a new
+  // ValueId and calls replace_uses, and the second inspects that rewritten
+  // ValueId through lanes() -> compute() -> leaf() -> number() -> def().
+  // 1) Full Insert chain followed by a full Insert chain reading it.
+  {
+    constexpr int N = 40;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th1 = b.param(Type::vec(N));
+      const ValueId th2 = b.param(Type::vec(N));
+      ValueId a = b.broadcast(b.constant(0.0), Type::vec(N));
+      for (int i = 0; i < N; ++i)
+        a = b.insert(a, {i32(b, i)},
+                     b.unary(UnaryOp::Exp, b.extract(th1, {i32(b, i)})));
+      ValueId c = b.broadcast(b.constant(0.0), Type::vec(N));
+      for (int i = 0; i < N; ++i) {
+        const ValueId lhs = b.extract(th2, {i32(b, i)});
+        // Alternate reading the rewritten chain result and an original param
+        // so extract_lanes declines and leaf() -> number() -> def() runs on it.
+        const ValueId rhs = (i % 2 == 0) ? b.extract(a, {i32(b, i % 4)})
+                                         : b.extract(th1, {i32(b, i)});
+        c = b.insert(c, {i32(b, i)}, b.binary(BinaryOp::Add, lhs, rhs));
+      }
+      b.target_add(b.reduce(ReduceOp::Sum, c));
+    });
+    Prog after = before;
+    expect_count("two full chains rewritten",
+                 pass_reroll_densities(after.m, after.fn), 2);
+    expect_count("two full chains: zero Inserts", count(after, OpKind::Insert),
+                 0);
+    std::vector<double> pt((size_t)(2 * N));
+    for (int i = 0; i < N; ++i) {
+      pt[(size_t)i] = -0.5 + 0.02 * i;
+      pt[(size_t)(N + i)] = 0.25 - 0.015 * i;
+    }
+    check_parity("sequential full insert chains", before, after, {pt}, 1e-12,
+                 1e-12);
+  }
+  // 2) Partial density slice chain (emits insert_run) followed by a full
+  //    Insert chain reading the new insert_run ValueId.
+  {
+    constexpr int N = 50, Start = 5, M = N - Start;
+    const Prog before = build([&](Builder& b) {
+      const ValueId th1 = b.param(Type::vec(M));
+      const ValueId th2 = b.param(Type::vec(M));
+      ValueId lp = b.broadcast(b.constant(-1.0), Type::vec(N));
+      for (int i = 0; i < M; ++i) {
+        KernelSite site;
+        if (!bind_kernel_site(OP_POISSON_LPMF,
+                              DensityMode{0x1, false, false}.byte(), {1}, 1,
+                              {(i * 2) % 5}, nullptr, &site))
+          throw std::runtime_error("no poisson_lpmf kernel");
+        site.adjoint_mask = 0x1;
+        const ValueId rate = b.unary(UnaryOp::Exp, b.extract(th1, {i32(b, i)}));
+        const ValueId term = b.call_kernel(b.add_site(std::move(site)), {rate},
+                                           {Type::scalar()})[0];
+        lp = b.insert(lp, {i32(b, Start + i)},
+                      b.binary(BinaryOp::Add, b.constant(-0.1), term));
+      }
+      ValueId out = b.broadcast(b.constant(0.0), Type::vec(M));
+      for (int i = 0; i < M; ++i) {
+        const ValueId lhs = b.extract(th2, {i32(b, i)});
+        const ValueId rhs = (i % 2 == 0)
+                                ? b.extract(lp, {i32(b, Start + (i % 4))})
+                                : b.extract(th1, {i32(b, i)});
+        out = b.insert(out, {i32(b, i)}, b.binary(BinaryOp::Add, lhs, rhs));
+      }
+      b.target_add(b.reduce(ReduceOp::Sum, out));
+    });
+    Prog after = before;
+    expect_count("density slice + full chain rewritten",
+                 pass_reroll_densities(after.m, after.fn), 2);
+    expect_count("density slice + full chain: one Insert (kInsertRun)",
+                 count(after, OpKind::Insert), 1);
+    std::vector<double> pt((size_t)(2 * M));
+    for (int i = 0; i < M; ++i) {
+      pt[(size_t)i] = -0.3 + 0.015 * i;
+      pt[(size_t)(M + i)] = 0.4 - 0.02 * i;
+    }
+    check_parity("density slice then full chain", before, after, {pt}, 1e-12,
+                 1e-12);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -952,6 +1036,8 @@ int main() {
        test_target_cost_model_and_code_bytes},
       {"compound_without_density_stays", test_compound_without_density_stays},
       {"insert_chain_density_reroll", test_insert_chain_density_reroll},
+      {"sequential_chains_rewritten_value",
+       test_sequential_chains_rewritten_value},
   };
   for (const auto& c : cases) {
     const int before = failures;

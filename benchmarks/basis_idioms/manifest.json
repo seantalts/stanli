@@ -546,6 +546,62 @@
       "data_preset": "vec_k_y",
       "data_params": {"K": 16},
       "description": "sum_to_zero_vector constrained parameter transform."
+    },
+    {
+      "id": "solver_dae_robertson",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_dae_robertson.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "Stiff 3-state Robertson chemical kinetics DAE solved via dae_tol."
+    },
+    {
+      "id": "solver_algebra_newton",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_algebra_newton.stan",
+      "data_preset": "vec2_y",
+      "data_params": {"y": [1.5, 0.8]},
+      "description": "2D nonlinear equilibrium solved via solve_newton and solve_powell."
+    },
+    {
+      "id": "solver_ode_adams_ckrk",
+      "family": "solvers_callbacks",
+      "stan_file": "models/solver_ode_adams_ckrk.stan",
+      "data_preset": "ode_ts",
+      "data_params": {"T": 10},
+      "description": "Non-stiff damped harmonic oscillator solved via ode_adams and ode_ckrk."
+    },
+    {
+      "id": "tuple_decomp_qr",
+      "family": "dense_linalg",
+      "stan_file": "models/tuple_decomp_qr.stan",
+      "data_preset": "glm_normal",
+      "data_params": {"N": 64, "K": 6},
+      "description": "qr_thin tuple decomposition paired with a tuple-returning user-defined function."
+    },
+    {
+      "id": "linalg_svd_matrix_power",
+      "family": "dense_linalg",
+      "stan_file": "models/linalg_svd_matrix_power.stan",
+      "data_preset": "mat_a_y",
+      "data_params": {"n": 8},
+      "description": "svd tuple decomposition and matrix_power at n=8."
+    },
+    {
+      "id": "hmm_stochastic_matrix",
+      "family": "mixtures_hmm_ssm",
+      "stan_file": "models/hmm_stochastic_matrix.stan",
+      "data_preset": "hmm_series_y",
+      "data_params": {"T": 64, "K": 3},
+      "description": "3-state discrete HMM using column_stochastic_matrix and hmm_marginal."
+    },
+    {
+      "id": "dist_dirichlet_multinomial",
+      "family": "glm_hierarchy",
+      "stan_file": "models/dist_dirichlet_multinomial.stan",
+      "data_preset": "dirichlet_multinomial_reg",
+      "data_params": {"N": 64, "K": 5},
+      "description": "Compositional dirichlet_multinomial_lpmf regression with softmax link."
     }
   ],
   "perturbation_pairs": [

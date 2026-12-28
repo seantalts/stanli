@@ -140,13 +140,38 @@ as test inputs. Each directory's `licenses/` holds the license text.
   James A. Martindale, Michael J. Thomson, Thomas I. J. Bartos and Luke E. K.
   Broadbent. The model has no `#include` and is copied as published.
 
-Also in the repository, not in the binary: `tests/examplemodels/` holds 23
-programs from stan-dev/example-models at commit `e5b7d9e2`, unchanged, with
-their data. The repository's README places the examples under the new BSD
-license unless a directory says otherwise; the `BPA/` directory carries
-BSD-3-Clause, Copyright (c) 2016 Hiroki Itô, and `jupyter/sum-to-zero/` carries
-BSD-3-Clause for its code, Copyright (c) 2018-2022 Stan Development Team and
-their assignees. The license texts are in `tests/examplemodels/licenses/`.
+Also in the repository, not in the binary: `tests/examplemodels/` holds 27
+programs from stan-dev/example-models at commit `e5b7d9e2` (the original 23
+unchanged plus `bym2_islands`, `planetary_motion`, `reduce_sum_redcard`, and
+`sir_negbin` with trailing whitespace stripped), with their data. The
+repository's README places the examples under the new BSD license unless a
+directory says otherwise; the `BPA/` directory carries BSD-3-Clause, Copyright
+(c) 2016 Hiroki Itô, and `jupyter/sum-to-zero/` carries BSD-3-Clause for its
+code, Copyright (c) 2018-2022 Stan Development Team and their assignees. The
+license texts are in `tests/examplemodels/licenses/`.
+
+Also in the repository, not in the binary: `tests/casestudies/` holds seven
+permissively licensed (`BSD-3-Clause`, `MIT`, `CC0-1.0`) Stan case-study and
+package models, used as test inputs, with pinned upstream commits, adaptation
+notes, and full license texts in `tests/casestudies/README.md` and
+`tests/casestudies/licenses/`:
+- `avehtari/casestudies` (`f664d70b`, `Birthdays/gpbf3.stan` +
+  `gpbasisfun_functions.stan`), BSD-3-Clause code grant in
+  `Birthdays/birthdays.R`, Copyright (c) 2020-2023 Aki Vehtari.
+- `charlesm93/MixedSolver` (`1b8bfce8`, `fTwoCpt/`), BSD-3-Clause, Copyright
+  (c) 2017 Charles Margossian.
+- `milkha/Splines_in_Stan` (`912ba642`, `b_spline.stan`, published in
+  `stan-dev/stan-dev.github.io` `14cdc223`), BSD-3-Clause code grant in
+  `splines_in_stan.Rmd`, Copyright (c) 2017 Milad Kharratzadeh.
+- `khakieconomics/stanecon_short_course` (`80263f84`, `models/joint_iv_2.stan`),
+  CC0-1.0 Universal (Public Domain).
+- `mbjoseph/scr-stan` (`ed0654c2`, `ch07/exponential-encounter-fn.stan`), MIT,
+  Copyright 2020 Maxwell B. Joseph.
+- `nicholasjclark/mvgam` (`765e2020`, `R/stan_assembly.R`), MIT, Copyright (c)
+  2021 Nicholas Clark.
+- `spinkney/helpful_stan_functions` (`583d31de`, `gumbel_copula`),
+  BSD-3-Clause, Copyright (c) 2021 Sean Pinkney (`gumbel_copula_lpdf` by Ben
+  Goodrich).
 
 Also in the repository, not in the binary: `tests/stanguide/` holds six code
 blocks from the Stan User's Guide (stan-dev/docs at commit `b07b2a99`, whose
