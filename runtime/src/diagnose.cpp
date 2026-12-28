@@ -343,13 +343,9 @@ SplitRankDiag compute_split_rank_diag(const Eigen::MatrixXd& split_draws,
     const double ess_tail_05 = ess_with_workspace(ws.z, ws);
     ws.z = (split_draws.array() >= r.q95).cast<double>();
     const double ess_tail_95 = ess_with_workspace(ws.z, ws);
-    if (std::isnan(ess_tail_05)) {
-      r.ess_tail = ess_tail_95;
-    } else if (std::isnan(ess_tail_95)) {
-      r.ess_tail = ess_tail_05;
-    } else {
-      r.ess_tail = std::min(ess_tail_05, ess_tail_95);
-    }
+    r.ess_tail = std::isnan(ess_tail_05)   ? ess_tail_95
+                 : std::isnan(ess_tail_95) ? ess_tail_05
+                                           : std::min(ess_tail_05, ess_tail_95);
   }
   return r;
 }
@@ -553,9 +549,7 @@ FitDiagnostics diagnose_draws_impl(const DrawSet& d, NameLookup&& name_at,
   const bool has_middle_draw = (d.n_draws > 0) && ((d.n_draws & 1) != 0);
 
   if (d.n_cols <= 0 || n_total <= 0 || d.draws == nullptr || half < 2) {
-    fd.max_rhat = kNaN;
-    fd.min_ess_bulk = kNaN;
-    fd.min_ess_tail = kNaN;
+    fd.max_rhat = fd.min_ess_bulk = fd.min_ess_tail = kNaN;
     return fd;
   }
 
@@ -745,11 +739,8 @@ std::vector<ParamSummary> summarize(const DrawSet& d,
             // MCSE for mean and sd, matching stan::analyze::mcse_mean /
             // stan::analyze::mcse_sd bit-for-bit while reusing `ws.fft`.
             const bool m_ok = m.rows() >= 4 && is_finite_and_varies(m);
-            if (m_ok) {
-              s.mcse_mean = std::sqrt(sample_var / ess_with_workspace(m, ws));
-            } else {
-              s.mcse_mean = kNaN;
-            }
+            s.mcse_mean =
+                m_ok ? std::sqrt(sample_var / ess_with_workspace(m, ws)) : kNaN;
             if (m.rows() >= 8 && m_ok) {
               ws.draws_ctr = (m.array() - s.mean).abs().matrix();
               split_chains_into(ws.draws_ctr, ws.split_ctr);
@@ -1042,8 +1033,7 @@ std::string format_sampling_warnings(const std::vector<ChainProblems>& chains,
   };
   if (n_divergent > 0)
     warnf(
-        "Warning: %lld of %lld (%.1f%%) transitions ended with a "
-        "divergence.\n",
+        "Warning: %lld of %lld (%.1f%%) transitions ended with a divergence.\n",
         (long long)n_divergent, (long long)total, percent(n_divergent));
   if (n_max_treedepth > 0)
     warnf(
