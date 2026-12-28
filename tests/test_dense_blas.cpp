@@ -1436,7 +1436,10 @@ void portable_fallback_agrees() {
 void mnc_2x2_reciprocal_overflow_fallback() {
   using namespace stanli;
   const Kernel* k = find_kernel(OP_MULTI_NORMAL_CHOL_LPDF);
-  if (!registered(k, OP_MULTI_NORMAL_CHOL_LPDF)) return;
+  if (!k || !k->forward || !k->backward) {
+    expect_true("OP_MULTI_NORMAL_CHOL_LPDF registered", false);
+    return;
+  }
   const int dims[] = {2, 1, 1, 0};
   double y[2] = {49.0, 1e200};
   double mu[2] = {0.0, 0.0};
