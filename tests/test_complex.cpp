@@ -1379,6 +1379,38 @@ void test_c99_kahan_probes() {
     expect_rel("R4-4 Im(sinh(1000+dmin*i))", res.write_array[4], want_hyp_im);
     expect_rel("R4-4 Im(cosh(1000+dmin*i))", res.write_array[6], want_hyp_im);
   }
+
+  // R5-1: Div pullback mixed-scale seed (a=b=1, seed=(1e308, 1e-100) ->
+  // db=(-1e308, -1e-100) without flushing tiny component).
+  {
+    const std::string code = R"(
+      parameters {
+        complex a;
+        complex b;
+      }
+      model {
+        complex q = a / b;
+        target += 1e308 * get_real(q) + 1e-100 * get_imag(q);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("r5_div_mixed_seed", code);
+    EvalResult res =
+        eval_both_engines("r5_div_mixed_seed", cm, {1.0, 0.0, 1.0, 0.0});
+    expect_rel("R5-1 d/db.re", res.grad[2], -1e308);
+    expect_rel("R5-1 d/db.im", res.grad[3], -1e-100);
+  }
+
+  // R5-2: Log10 pullback with large seed (a=0.5, seed=1e308 -> 2e308/ln(10)).
+  {
+    const std::string code = R"(
+      parameters { complex a; }
+      model { target += 1e308 * get_real(log10(a)); }
+    )";
+    CompiledModel cm = compile_stan_model("r5_log10_big_seed", code);
+    EvalResult res = eval_both_engines("r5_log10_big_seed", cm, {0.5, 0.0});
+    expect_rel("R5-2 log10 big seed grad", res.grad[0],
+               (1e308 / std::log(10.0)) / 0.5);
+  }
 }
 
 void test_nested_arrays_and_broadcast() {

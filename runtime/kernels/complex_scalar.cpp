@@ -501,9 +501,19 @@ void complex_scalar_bwd(KernelCtx& ctx) {
 
   if (op == ComplexScalarOp::Div) {
     const C b(ctx.in[2].data[0], ctx.in[3].data[0]);
-    if (need_a) add_adj(cdiv(adj, std::conj(b)), ctx, 0, 1);
-    if (ctx.in_adj[2].data || ctx.in_adj[3].data)
-      add_adj(-cmul_div_scaled(adj, std::conj(w), std::conj(b)), ctx, 2, 3);
+    const C ga = cdiv(adj, std::conj(b));
+    if (need_a) add_adj(ga, ctx, 0, 1);
+    if (ctx.in_adj[2].data || ctx.in_adj[3].data) {
+      const C direct = -(ga * std::conj(w));
+      const bool direct_ok = std::isfinite(direct.real()) &&
+                             std::isfinite(direct.imag()) &&
+                             ((direct.real() != 0.0 || direct.imag() != 0.0) ||
+                              (adj.real() == 0.0 && adj.imag() == 0.0) ||
+                              (w.real() == 0.0 && w.imag() == 0.0));
+      add_adj(direct_ok ? direct
+                        : -cmul_div_scaled(adj, std::conj(w), std::conj(b)),
+              ctx, 2, 3);
+    }
     return;
   }
   if (op == ComplexScalarOp::Pow) {
@@ -536,7 +546,10 @@ void complex_scalar_bwd(KernelCtx& ctx) {
     return;
   }
   if (op == ComplexScalarOp::Log10) {
-    add_adj(cdiv(adj, std::conj(a)) / kLog10, ctx, 0, 1);
+    const double am = std::max(std::fabs(adj.real()), std::fabs(adj.imag()));
+    add_adj(am > 1e300 ? cdiv(adj / kLog10, std::conj(a))
+                       : cdiv(adj, std::conj(a)) / kLog10,
+            ctx, 0, 1);
     return;
   }
   if (op == ComplexScalarOp::Sqrt) {
