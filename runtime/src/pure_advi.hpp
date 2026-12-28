@@ -41,60 +41,64 @@ inline double std_normal_draw(RNG& rng) {
   return norm_rng();
 }
 
+inline void throw_domain(const char* fn, const std::string& msg) {
+  throw std::domain_error(std::string(fn) + ": " + msg);
+}
+
 inline void check_positive(const char* fn, const char* name, double v) {
   if (!(v > 0))
-    throw std::domain_error(std::string(fn) + ": " + name + " is " +
-                            std::to_string(v) +
-                            ", but must be greater than 0!");
+    throw_domain(fn, std::string(name) + " is " + std::to_string(v) +
+                         ", but must be greater than 0!");
 }
 
 inline void check_size_match(const char* fn, Eigen::Index a, Eigen::Index b) {
   if (a != b)
-    throw std::domain_error(std::string(fn) + ": size mismatch (" +
-                            std::to_string(a) + " vs " + std::to_string(b) +
-                            ")");
+    throw_domain(fn, "size mismatch (" + std::to_string(a) + " vs " +
+                         std::to_string(b) + ")");
 }
 
 template <typename Derived>
 inline void check_not_nan(const char* fn, const char* name,
                           const Eigen::MatrixBase<Derived>& m) {
   if (m.array().isNaN().any())
-    throw std::domain_error(std::string(fn) + ": " + name + " contains NaN");
+    throw_domain(fn, std::string(name) + " contains NaN");
 }
 
 template <typename Derived>
 inline void check_finite(const char* fn, const char* name,
                          const Eigen::MatrixBase<Derived>& m) {
   if (!m.array().isFinite().all())
-    throw std::domain_error(std::string(fn) + ": " + name + " is not finite");
+    throw_domain(fn, std::string(name) + " is not finite");
 }
 
 inline void check_finite_scalar(const char* fn, const char* name, double v) {
-  if (!std::isfinite(v))
-    throw std::domain_error(std::string(fn) + ": " + name + " is not finite");
+  if (!std::isfinite(v)) throw_domain(fn, std::string(name) + " is not finite");
 }
 
 inline void throw_max_drops(const char* fn, int n_drops) {
-  throw std::domain_error(
-      std::string(fn) +
-      ": The number of dropped evaluations has reached its maximum amount (" +
-      std::to_string(n_drops) +
-      "). Your model may be either severely ill-conditioned or misspecified.");
+  throw_domain(
+      fn, "The number of dropped evaluations has reached its maximum amount (" +
+              std::to_string(n_drops) +
+              "). Your model may be either severely ill-conditioned or "
+              "misspecified.");
 }
 
-struct QBufs {
-  double* a;
-  double* b;
-  Eigen::Index na;
-  Eigen::Index nb;
-};
+inline void set_vec_checked(Eigen::VectorXd& dst, const char* fn, int dim,
+                            const Eigen::VectorXd& v) {
+  check_size_match(fn, v.size(), dim);
+  check_not_nan(fn, "Input vector", v);
+  dst = v;
+}
 
-struct QConstBufs {
-  const double* a;
-  const double* b;
+template <typename T>
+struct QBufsT {
+  T* a;
+  T* b;
   Eigen::Index na;
   Eigen::Index nb;
 };
+using QBufs = QBufsT<double>;
+using QConstBufs = QBufsT<const double>;
 
 namespace advi_detail {
 
@@ -257,14 +261,10 @@ class NormalMeanfield
   const Eigen::VectorXd& omega() const { return second_; }
 
   void set_mu(const Eigen::VectorXd& mu) {
-    check_size_match("normal_meanfield::set_mu", mu.size(), dim_);
-    check_not_nan("normal_meanfield::set_mu", "Input vector", mu);
-    mu_ = mu;
+    set_vec_checked(mu_, "normal_meanfield::set_mu", dim_, mu);
   }
   void set_omega(const Eigen::VectorXd& omega) {
-    check_size_match("normal_meanfield::set_omega", omega.size(), dim_);
-    check_not_nan("normal_meanfield::set_omega", "Input vector", omega);
-    second_ = omega;
+    set_vec_checked(second_, "normal_meanfield::set_omega", dim_, omega);
   }
   void set_to_zero() {
     mu_.setZero(dim_);
@@ -425,42 +425,33 @@ struct QOps {
 
 template <class Q>
 struct QOpsFor {
-  static int dimension(const void* q) {
-    return static_cast<const Q*>(q)->dimension();
+  static const Q* cq(const void* q) { return static_cast<const Q*>(q); }
+  static Q* mq(void* q) { return static_cast<Q*>(q); }
+  static int dimension(const void* q) { return cq(q)->dimension(); }
+  static double entropy(const void* q) { return cq(q)->entropy(); }
+  static const Eigen::VectorXd& mean(const void* q) { return cq(q)->mean(); }
+  static void sample(const void* q, stan::rng_t& r, Eigen::VectorXd& e) {
+    cq(q)->sample(r, e);
   }
-  static double entropy(const void* q) {
-    return static_cast<const Q*>(q)->entropy();
+  static void sample_log_g(const void* q, stan::rng_t& r, Eigen::VectorXd& e,
+                           double& lg) {
+    cq(q)->sample_log_g(r, e, lg);
   }
-  static const Eigen::VectorXd& mean(const void* q) {
-    return static_cast<const Q*>(q)->mean();
-  }
-  static void sample(const void* q, stan::rng_t& rng, Eigen::VectorXd& eta) {
-    static_cast<const Q*>(q)->sample(rng, eta);
-  }
-  static void sample_log_g(const void* q, stan::rng_t& rng,
-                           Eigen::VectorXd& eta, double& log_g) {
-    static_cast<const Q*>(q)->sample_log_g(rng, eta, log_g);
-  }
-  static void calc_grad(const void* q, void* elbo_grad, detail::ServiceModel& m,
-                        const Eigen::VectorXd& cont_params, int n_mc,
-                        stan::rng_t& rng, stan::callbacks::logger& logger) {
-    static_cast<const Q*>(q)->calc_grad(*static_cast<Q*>(elbo_grad), m,
-                                        cont_params, n_mc, rng, logger);
+  static void calc_grad(const void* q, void* eg, detail::ServiceModel& m,
+                        const Eigen::VectorXd& c, int n, stan::rng_t& r,
+                        stan::callbacks::logger& l) {
+    cq(q)->calc_grad(*mq(eg), m, c, n, r, l);
   }
   static void* make_zero(size_t dim) { return new Q(dim); }
-  static void* make_from_cont(const Eigen::VectorXd& cont) {
-    return new Q(cont);
+  static void* make_from_cont(const Eigen::VectorXd& c) { return new Q(c); }
+  static void destroy(void* q) { delete mq(q); }
+  static void reset_from_cont(void* q, const Eigen::VectorXd& c) {
+    *mq(q) = Q(c);
   }
-  static void destroy(void* q) { delete static_cast<Q*>(q); }
-  static void reset_from_cont(void* q, const Eigen::VectorXd& cont) {
-    *static_cast<Q*>(q) = Q(cont);
-  }
-  static void set_to_zero(void* q) { static_cast<Q*>(q)->set_to_zero(); }
-  static QBufs mutable_buffers(void* q) {
-    return static_cast<Q*>(q)->mutable_buffers();
-  }
+  static void set_to_zero(void* q) { mq(q)->set_to_zero(); }
+  static QBufs mutable_buffers(void* q) { return mq(q)->mutable_buffers(); }
   static QConstBufs const_buffers(const void* q) {
-    return static_cast<const Q*>(q)->const_buffers();
+    return cq(q)->const_buffers();
   }
   static constexpr QOps table = {
       &dimension,     &entropy,         &mean,        &sample,
@@ -535,9 +526,8 @@ class AdviRunner {
           "misspecified.");
     }
 
-    ScopedQ elbo_grad(ops_, ops_.make_zero(model_.num_params_r()));
-    ScopedQ history_grad_sq(ops_, ops_.make_zero(model_.num_params_r()));
-    const double tau = 1.0, pre = 0.9, post = 0.1;
+    ScopedQ elbo_grad(ops_, make_zero_q());
+    ScopedQ history_grad_sq(ops_, make_zero_q());
     double eta_best = 0.0;
     bool keep_tuning = true;
     int idx = 0;
@@ -553,8 +543,7 @@ class AdviRunner {
         } catch (const std::domain_error&) {
           ops_.set_to_zero(elbo_grad.p);
         }
-        adagrad_step(q, elbo_grad.p, history_grad_sq.p, it, eta, tau, pre,
-                     post);
+        adagrad_step(q, elbo_grad.p, history_grad_sq.p, it, eta);
       }
       try {
         elbo = calc_ELBO(q, logger);
@@ -562,29 +551,21 @@ class AdviRunner {
         elbo = -std::numeric_limits<double>::max();
       }
       if (elbo < elbo_best && elbo_best > elbo_init) {
-        char buf[160];
-        std::snprintf(buf, sizeof buf, "Success! Found best value [eta = %g]%s",
-                      eta_best,
-                      idx < n_seq - 1 ? " earlier than expected." : ".");
-        logger.info(buf);
-        logger.info("");
+        log_found_best(logger, eta_best, idx < n_seq - 1);
         keep_tuning = false;
       } else {
         if (idx < n_seq - 1) {
           elbo_best = elbo;
           eta_best = eta;
         } else if (elbo > elbo_init) {
-          char buf[128];
-          std::snprintf(buf, sizeof buf,
-                        "Success! Found best value [eta = %g].", eta_best);
-          logger.info(buf);
-          logger.info("");
+          log_found_best(logger, eta_best, false);
           eta_best = eta;
           keep_tuning = false;
         } else {
-          throw std::domain_error(
-              "advi::adapt_eta: All proposed step-sizes failed. Your model "
-              "may be either severely ill-conditioned or misspecified.");
+          throw_domain(
+              fn,
+              "All proposed step-sizes failed. Your model may be either "
+              "severely ill-conditioned or misspecified.");
         }
         ops_.set_to_zero(history_grad_sq.p);
       }
@@ -602,9 +583,8 @@ class AdviRunner {
     check_positive(fn, "Relative objective function tolerance", tol_rel_obj);
     check_positive(fn, "Maximum iterations", max_iters);
 
-    ScopedQ elbo_grad(ops_, ops_.make_zero(model_.num_params_r()));
-    ScopedQ history_grad_sq(ops_, ops_.make_zero(model_.num_params_r()));
-    const double tau = 1.0, pre = 0.9, post = 0.1;
+    ScopedQ elbo_grad(ops_, make_zero_q());
+    ScopedQ history_grad_sq(ops_, make_zero_q());
 
     double elbo = 0.0;
     double elbo_best = -std::numeric_limits<double>::max();
@@ -621,7 +601,7 @@ class AdviRunner {
     for (int it = 1; keep_going; ++it) {
       ops_.calc_grad(q, elbo_grad.p, model_, cont_params_, n_mc_grad_, rng_,
                      logger);
-      adagrad_step(q, elbo_grad.p, history_grad_sq.p, it, eta, tau, pre, post);
+      adagrad_step(q, elbo_grad.p, history_grad_sq.p, it, eta);
 
       if (it % eval_elbo_ == 0) {
         elbo_prev = elbo;
@@ -723,9 +703,17 @@ class AdviRunner {
     ScopedQ(const ScopedQ&) = delete;
     ScopedQ& operator=(const ScopedQ&) = delete;
   };
+  void* make_zero_q() const { return ops_.make_zero(model_.num_params_r()); }
+  static void log_found_best(stan::callbacks::logger& logger, double eta_best,
+                             bool early) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "Success! Found best value [eta = %g]%s",
+                  eta_best, early ? " earlier than expected." : ".");
+    logger.info(buf);
+    logger.info("");
+  }
   void adagrad_step(void* q, const void* elbo_grad, void* history_grad_sq,
-                    int it, double eta, double tau, double pre,
-                    double post) const {
+                    int it, double eta) const {
     const QBufs qb = ops_.mutable_buffers(q);
     const QConstBufs gb = ops_.const_buffers(elbo_grad);
     const QBufs hb = ops_.mutable_buffers(history_grad_sq);
@@ -734,12 +722,12 @@ class AdviRunner {
     check_size_match("advi::adagrad_step", qb.nb, gb.nb);
     check_size_match("advi::adagrad_step", qb.nb, hb.nb);
     const double eta_scaled = eta / std::sqrt(static_cast<double>(it));
-    adagrad_update_buf(qb.a, gb.a, hb.a, qb.na, it, eta_scaled, tau, pre, post);
-    adagrad_update_buf(qb.b, gb.b, hb.b, qb.nb, it, eta_scaled, tau, pre, post);
+    adagrad_update_buf(qb.a, gb.a, hb.a, qb.na, it, eta_scaled);
+    adagrad_update_buf(qb.b, gb.b, hb.b, qb.nb, it, eta_scaled);
   }
   static void adagrad_update_buf(double* q, const double* g, double* h,
-                                 Eigen::Index n, int it, double eta_scaled,
-                                 double tau, double pre, double post) {
+                                 Eigen::Index n, int it, double eta_scaled) {
+    constexpr double tau = 1.0, pre = 0.9, post = 0.1;
     for (Eigen::Index i = 0; i < n; ++i) {
       const double gi = g[i];
       const double hi =

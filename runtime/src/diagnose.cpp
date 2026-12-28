@@ -111,9 +111,6 @@ std::vector<double> make_rank_normal_table(Eigen::Index size) {
   return table;
 }
 
-// Exact match to stan::analyze::rank_transform(chains), writing into pre-sized
-// `out` and leaving `val_idx` sorted by value so callers can read exact
-// quantiles in O(1) without sorting again.
 // Exact match to stan::analyze::rank_transform(chains), writing into `out`
 // and leaving `val_idx` sorted by value for O(1) quantile lookup.
 template <typename KeyFn>
@@ -245,22 +242,20 @@ double ess_with_workspace(const Eigen::MatrixXd& chains, WorkerScratch& ws) {
   double rho_hat_even = 1.0;
   ws.rho_hat_t(0) = rho_hat_even;
 
-  auto load_acov_row = [&](size_t row) {
+  auto rho_at = [&](size_t row) {
     for (Eigen::Index i = 0; i < num_chains; ++i)
       ws.acov_t(i) = ws.acov.col(i)((Eigen::Index)row);
+    return 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
   };
   ws.acov_t.resize(num_chains);
-  load_acov_row(1);
-  double rho_hat_odd = 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
+  double rho_hat_odd = rho_at(1);
   ws.rho_hat_t(1) = rho_hat_odd;
 
   size_t t = 1;
   while (t < (size_t)draws_per_chain - 4 && (rho_hat_even + rho_hat_odd > 0) &&
          !std::isnan(rho_hat_even + rho_hat_odd)) {
-    load_acov_row(t + 1);
-    rho_hat_even = 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
-    load_acov_row(t + 2);
-    rho_hat_odd = 1.0 - (w_chain_var - ws.acov_t.mean()) / var_plus;
+    rho_hat_even = rho_at(t + 1);
+    rho_hat_odd = rho_at(t + 2);
     const auto ti = (Eigen::Index)t;
     if ((rho_hat_even + rho_hat_odd) >= 0) {
       ws.rho_hat_t(ti + 1) = rho_hat_even;
@@ -412,15 +407,15 @@ void run_parallel_slices(int64_t n_cols, int64_t n_threads, Fn&& fn) {
       errors[(size_t)t] = std::current_exception();
     }
   };
+  auto join_all = [&] {
+    for (auto& th : threads)
+      if (th.joinable()) th.join();
+  };
   // Declare after closures so unwinding joins workers before destroying them.
   struct JoinGuard {
-    std::vector<std::thread>& ts;
-    ~JoinGuard() {
-      for (auto& th : ts) {
-        if (th.joinable()) th.join();
-      }
-    }
-  } join_guard{threads};
+    decltype(join_all)& fn;
+    ~JoinGuard() { fn(); }
+  } join_guard{join_all};
   int64_t fallback_start = n_threads;
   for (int64_t t = 1; t < n_threads; ++t) {
     try {
@@ -432,10 +427,7 @@ void run_parallel_slices(int64_t n_cols, int64_t n_threads, Fn&& fn) {
   }
   run_local(0);
   for (int64_t t = fallback_start; t < n_threads; ++t) run_local(t);
-
-  for (auto& th : threads) {
-    if (th.joinable()) th.join();
-  }
+  join_all();
   for (const auto& ep : errors) {
     if (ep) std::rethrow_exception(ep);
   }
@@ -834,14 +826,15 @@ std::string render_summary_table(
     const std::string sp(n - v.size(), ' ');
     return left ? v + sp : sp + v;
   };
-  std::string out = pad("name", name_width, true);
-  for (const auto& h : headers) out += pad(h, width, false);
-  out += "\n";
-  for (const auto& row : rows) {
-    out += pad(row[0], name_width, true);
-    for (size_t i = 1; i < row.size(); ++i) out += pad(row[i], width, false);
-    out += "\n";
-  }
+  auto emit_row = [&](const std::string& label, const auto& cols,
+                      size_t start) {
+    std::string line = pad(label, name_width, true);
+    for (size_t i = start; i < cols.size(); ++i)
+      line += pad(cols[i], width, false);
+    return line + "\n";
+  };
+  std::string out = emit_row("name", headers, 0);
+  for (const auto& row : rows) out += emit_row(row[0], row, 1);
   return out;
 }
 

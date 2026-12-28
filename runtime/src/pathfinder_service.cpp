@@ -52,12 +52,11 @@ AlgorithmResult run_pathfinder_paths(Executor& ex, const AlgorithmHost& host,
   size_t path_count = 0;
 
   detail::PathfinderHooks ph;
-  ph.log_prob_elbo = [&](const Eigen::VectorXd& q) {
+  const auto lp_val = [&](const Eigen::VectorXd& q) {
     return model.log_prob_value(q);
   };
-  ph.log_prob_value = [&](const Eigen::VectorXd& q) {
-    return model.log_prob_value(q);
-  };
+  ph.log_prob_elbo = lp_val;
+  ph.log_prob_value = lp_val;
   ph.value_and_grad = [&](const Eigen::VectorXd& q, double& lp,
                           Eigen::VectorXd& g) {
     model.value_and_grad(q, lp, g);

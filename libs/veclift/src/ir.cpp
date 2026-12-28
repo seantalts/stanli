@@ -30,104 +30,73 @@ const char* cond_name(Cond c) {
 
 bool op_legal(Op op, Type t, Type src) {
   using T = Type;
-  auto in = [t](std::initializer_list<T> l) {
+  auto in_t = [t](std::initializer_list<T> l) {
     for (T x : l)
       if (x == t) return true;
     return false;
   };
+  auto in_o = [op](std::initializer_list<Op> l) {
+    for (Op x : l)
+      if (x == op) return true;
+    return false;
+  };
+  auto p = [&](T a, T b) { return t == a && src == b; };
+  if (in_o({Op::Param, Op::Select})) return t != T::Void;
+  if (in_o({Op::ConstI32, Op::Load8Z, Op::Load16Z, Op::Store8, Op::Store16}))
+    return t == T::I32;
+  if (in_o({Op::ConstI64, Op::Alloca})) return t == T::I64;
+  if (in_o({Op::Add, Op::Sub, Op::Load, Op::Store}))
+    return in_t({T::I32, T::I64, T::F64, T::F64V, T::I64V});
+  if (in_o({Op::Mul, Op::Div, Op::Neg}))
+    return in_t({T::I32, T::I64, T::F64, T::F64V});
+  if (in_o({Op::And, Op::Or, Op::Xor}))
+    return in_t({T::I32, T::I64, T::I64V, T::MV});
+  if (in_o({Op::Abs, Op::Sqrt, Op::Floor, Op::Ceil, Op::Trunc, Op::Round,
+            Op::RoundEven, Op::Fma}))
+    return in_t({T::F64, T::F64V});
+  if (in_o({Op::Br, Op::BrCond, Op::Ret})) return t == T::Void;
+  if (in_o({Op::Vany, Op::Vall, Op::Vmovemask})) return p(T::I32, T::MV);
+  if (in_o({Op::Vinsert, Op::Vgather})) return t == T::F64V || t == T::I64V;
   switch (op) {
-    case Op::Param:
-      return t != T::Void;
-    case Op::ConstI32:
-      return t == T::I32;
-    case Op::ConstI64:
-      return t == T::I64;
     case Op::ConstF64:
       return t == T::F64;
-    case Op::Add:
-    case Op::Sub:
-      return in({T::I32, T::I64, T::F64, T::F64V, T::I64V});
-    case Op::Mul:
-    case Op::Div:
-      return in({T::I32, T::I64, T::F64, T::F64V});
-    case Op::And:
-    case Op::Or:
-    case Op::Xor:
-      return in({T::I32, T::I64, T::I64V, T::MV});
     case Op::Shl:
     case Op::Lshr:
-      return in({T::I32, T::I64, T::I64V});
+      return in_t({T::I32, T::I64, T::I64V});
     case Op::Ashr:
-      return in({T::I32, T::I64});
-    case Op::Neg:
-      return in({T::I32, T::I64, T::F64, T::F64V});
-    case Op::Abs:
-    case Op::Sqrt:
-    case Op::Floor:
-    case Op::Ceil:
-    case Op::Trunc:
-    case Op::Round:
-    case Op::RoundEven:
-    case Op::Fma:
-      return in({T::F64, T::F64V});
+      return in_t({T::I32, T::I64});
     case Op::Cmp:
       return (t == T::I32 &&
               (src == T::I32 || src == T::I64 || src == T::F64)) ||
-             (t == T::MV && src == T::F64V);
-    case Op::Select:
-      return t != T::Void;
+             p(T::MV, T::F64V);
     case Op::Bitcast:
-      return (t == T::I64 && src == T::F64) || (t == T::F64 && src == T::I64) ||
-             (t == T::F64V && src == T::I64V) ||
-             (t == T::I64V && src == T::F64V) ||
-             (t == T::MV && src == T::I64V) || (t == T::I64V && src == T::MV);
+      return p(T::I64, T::F64) || p(T::F64, T::I64) || p(T::F64V, T::I64V) ||
+             p(T::I64V, T::F64V) || p(T::MV, T::I64V) || p(T::I64V, T::MV);
     case Op::Sext:
     case Op::Zext:
-      return t == T::I64 && src == T::I32;
+      return p(T::I64, T::I32);
     case Op::Narrow:
-      return t == T::I32 && src == T::I64;
+      return p(T::I32, T::I64);
     case Op::I32ToF64:
-      return t == T::F64 && src == T::I32;
+      return p(T::F64, T::I32);
     case Op::I64ToF64:
-      return t == T::F64 && src == T::I64;
+      return p(T::F64, T::I64);
     case Op::F64ToI32:
-      return t == T::I32 && src == T::F64;
+      return p(T::I32, T::F64);
     case Op::F64ToI64:
-      return t == T::I64 && src == T::F64;
-    case Op::Load:
-    case Op::Store:
-      return in({T::I32, T::I64, T::F64, T::F64V, T::I64V});
-    case Op::Load8Z:
-    case Op::Load16Z:
-    case Op::Store8:
-    case Op::Store16:
-      return t == T::I32;
-    case Op::Alloca:
-      return t == T::I64;
+      return p(T::I64, T::F64);
     case Op::Call:
-      return in({T::Void, T::I32, T::I64, T::F64});
+      return in_t({T::Void, T::I32, T::I64, T::F64});
     case Op::Vsplat:
-      return (t == T::F64V && src == T::F64) || (t == T::I64V && src == T::I64);
+      return p(T::F64V, T::F64) || p(T::I64V, T::I64);
     case Op::Vextract:
-      return (t == T::F64 && src == T::F64V) || (t == T::I64 && src == T::I64V);
-    case Op::Vinsert:
-      return t == T::F64V || t == T::I64V;
+      return p(T::F64, T::F64V) || p(T::I64, T::I64V);
     case Op::Vselect:
-      return in({T::F64V, T::I64V, T::MV});
-    case Op::Vgather:
-      return t == T::F64V || t == T::I64V;
+      return in_t({T::F64V, T::I64V, T::MV});
     case Op::Vhadd:
-      return t == T::F64 && src == T::F64V;
-    case Op::Vany:
-    case Op::Vall:
-    case Op::Vmovemask:
-      return t == T::I32 && src == T::MV;
-    case Op::Br:
-    case Op::BrCond:
-    case Op::Ret:
-      return t == T::Void;
+      return p(T::F64, T::F64V);
     case Op::TrapIf:
-      return t == T::Void && src == T::I32;
+      return p(T::Void, T::I32);
     default:
       return false;
   }
@@ -516,44 +485,20 @@ namespace {
 // Value operands in a, b, c for ops that for_each_operand's default case
 // covers (0 for the others).
 int op_arity(Op op) {
-  switch (op) {
-    case Op::Add:
-    case Op::Sub:
-    case Op::Mul:
-    case Op::Div:
-    case Op::And:
-    case Op::Or:
-    case Op::Xor:
-    case Op::Shl:
-    case Op::Lshr:
-    case Op::Ashr:
-    case Op::Cmp:
-    case Op::Vinsert:
-      return 2;
-    case Op::Fma:
-    case Op::Select:
-    case Op::Vselect:
-      return 3;
-    case Op::Param:
-    case Op::ConstI32:
-    case Op::ConstI64:
-    case Op::ConstF64:
-    case Op::Alloca:
-    case Op::Load:
-    case Op::Load8Z:
-    case Op::Load16Z:
-    case Op::Vgather:
-    case Op::Store:
-    case Op::Store8:
-    case Op::Store16:
-    case Op::Call:
-    case Op::Br:
-    case Op::BrCond:
-    case Op::Ret:
-      return 0;
-    default:
-      return 1;
-  }
+  auto in = [op](std::initializer_list<Op> l) {
+    for (Op x : l)
+      if (x == op) return true;
+    return false;
+  };
+  if (in({Op::Add, Op::Sub, Op::Mul, Op::Div, Op::And, Op::Or, Op::Xor, Op::Shl,
+          Op::Lshr, Op::Ashr, Op::Cmp, Op::Vinsert}))
+    return 2;
+  if (in({Op::Fma, Op::Select, Op::Vselect})) return 3;
+  if (in({Op::Param, Op::ConstI32, Op::ConstI64, Op::ConstF64, Op::Alloca,
+          Op::Load, Op::Load8Z, Op::Load16Z, Op::Vgather, Op::Store, Op::Store8,
+          Op::Store16, Op::Call, Op::Br, Op::BrCond, Op::Ret}))
+    return 0;
+  return 1;
 }
 }  // namespace
 
@@ -740,11 +685,9 @@ bool verify(const Function& fn, std::string* err) {
             return fail_at(err, fn, v, "condition does not apply to this type");
           break;
         case Op::Select:
-          if (T(in.a) != Type::I32 || T(in.b) != in.type || T(in.c) != in.type)
-            return fail_at(err, fn, v, "operand types");
-          break;
         case Op::Vselect:
-          if (T(in.a) != Type::MV || T(in.b) != in.type || T(in.c) != in.type)
+          if (T(in.a) != (in.op == Op::Select ? Type::I32 : Type::MV) ||
+              T(in.b) != in.type || T(in.c) != in.type)
             return fail_at(err, fn, v, "operand types");
           break;
         case Op::Bitcast:
@@ -776,26 +719,26 @@ bool verify(const Function& fn, std::string* err) {
         case Op::Store:
         case Op::Store8:
         case Op::Store16:
-          if (T(in.a) != Type::I64)
-            return fail_at(err, fn, v, "base must be i64");
-          if ((in.aux2 & kMemIndexed) && (T(in.b) != Type::I64 || in.aux > 3))
-            return fail_at(err, fn, v, "index must be i64, scale 1/2/4/8");
-          if (!(in.aux2 & kMemIndexed) && in.aux != 0)
-            return fail_at(err, fn, v, "scale without an index");
-          if (is_store(in.op) && (in.aux2 & kMemReadonly))
-            return fail_at(err, fn, v, "readonly store");
-          if (is_store(in.op) && T(in.c) != in.type)
-            return fail_at(err, fn, v, "stored type");
-          break;
         case Op::Vgather:
           if (T(in.a) != Type::I64)
             return fail_at(err, fn, v, "base must be i64");
-          if (T(in.b) != Type::I64V)
-            return fail_at(err, fn, v, "gather index must be i64v");
-          if (in.aux > 3)
-            return fail_at(err, fn, v, "gather scale must be 1/2/4/8");
-          if (in.aux2 & kMemIndexed)
-            return fail_at(err, fn, v, "gather must not set kMemIndexed");
+          if (in.op == Op::Vgather) {
+            if (T(in.b) != Type::I64V)
+              return fail_at(err, fn, v, "gather index must be i64v");
+            if (in.aux > 3)
+              return fail_at(err, fn, v, "gather scale must be 1/2/4/8");
+            if (in.aux2 & kMemIndexed)
+              return fail_at(err, fn, v, "gather must not set kMemIndexed");
+          } else {
+            if ((in.aux2 & kMemIndexed) && (T(in.b) != Type::I64 || in.aux > 3))
+              return fail_at(err, fn, v, "index must be i64, scale 1/2/4/8");
+            if (!(in.aux2 & kMemIndexed) && in.aux != 0)
+              return fail_at(err, fn, v, "scale without an index");
+            if (is_store(in.op) && (in.aux2 & kMemReadonly))
+              return fail_at(err, fn, v, "readonly store");
+            if (is_store(in.op) && T(in.c) != in.type)
+              return fail_at(err, fn, v, "stored type");
+          }
           break;
         case Op::Call: {
           if (in.c >= fn.sigs.size())
@@ -896,27 +839,28 @@ std::string dump(const Function& fn) {
                   fn.const_bits(v));
           break;
         case Op::Vgather:
-          appendf(s, " [v%u + v%u << %u", in.a, in.b, (unsigned)in.aux);
-          if ((int32_t)in.c != 0) appendf(s, " + %d", (int32_t)in.c);
-          s += "]";
-          mem_tags(in);
-          break;
         case Op::Load:
         case Op::Load8Z:
         case Op::Load16Z:
         case Op::Store:
         case Op::Store8:
-        case Op::Store16:
+        case Op::Store16: {
           if (is_store(in.op))
             appendf(s, " %s v%u, [v%u", type_name(in.type), in.c, in.a);
           else
             appendf(s, " [v%u", in.a);
-          if (in.aux2 & kMemIndexed)
+          if (in.op == Op::Vgather) {
+            appendf(s, " + v%u << %u", in.b, (unsigned)in.aux);
+            if ((int32_t)in.c != 0) appendf(s, " + %d", (int32_t)in.c);
+            s += "]";
+          } else if (in.aux2 & kMemIndexed) {
             appendf(s, " + v%u << %u]", in.b, (unsigned)in.aux);
-          else
+          } else {
             appendf(s, " + %d]", (int32_t)in.b);
+          }
           mem_tags(in);
           break;
+        }
         case Op::Alloca:
           appendf(s, " %u, align %u", in.a, in.b);
           break;

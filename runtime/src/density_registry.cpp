@@ -123,66 +123,67 @@ double eval_discrete_range_lpmf(const T_y& y, const T_lo& lo, const T_hi& hi,
   return logp;
 }
 
+template <typename T_y, typename T_lo, typename T_hi, typename Pred,
+          typename Term>
+double eval_discrete_range_prob(const char* fn, const T_y& y, const T_lo& lo,
+                                const T_hi& hi, double empty_val,
+                                double early_val, bool multiplicative,
+                                Pred&& early_pred, Term&& term) {
+  check_discrete_range(fn, lo, hi);
+  if (any_int_arg_empty(y, lo, hi)) return empty_val;
+  const size_t len = max_int_arg_size(y, lo, hi);
+  for (size_t i = 0; i < len; ++i)
+    if (early_pred(i)) return early_val;
+  double acc = empty_val;
+  for (size_t i = 0; i < len; ++i) {
+    const double t = term(i);
+    acc = multiplicative ? acc * t : acc + t;
+  }
+  return acc;
+}
+
 template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_cdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
-  check_discrete_range("discrete_range_cdf", lo, hi);
-  if (any_int_arg_empty(y, lo, hi)) return 1.0;
-  const size_t len = max_int_arg_size(y, lo, hi);
-  for (size_t i = 0; i < len; ++i) {
-    if (int_arg_at(y, i) < int_arg_at(lo, i)) return 0.0;
-  }
-  double cdf = 1.0;
-  for (size_t i = 0; i < len; ++i) {
-    const double yd = static_cast<double>(int_arg_at(y, i));
-    const double hd = static_cast<double>(int_arg_at(hi, i));
-    if (yd <= hd) {
-      const double ld = static_cast<double>(int_arg_at(lo, i));
-      cdf *= (yd - ld + 1.0) / (hd - ld + 1.0);
-    }
-  }
-  return cdf;
+  return eval_discrete_range_prob(
+      "discrete_range_cdf", y, lo, hi, 1.0, 0.0, true,
+      [&](size_t i) { return int_arg_at(y, i) < int_arg_at(lo, i); },
+      [&](size_t i) {
+        const double yd = static_cast<double>(int_arg_at(y, i));
+        const double hd = static_cast<double>(int_arg_at(hi, i));
+        if (yd > hd) return 1.0;
+        const double ld = static_cast<double>(int_arg_at(lo, i));
+        return (yd - ld + 1.0) / (hd - ld + 1.0);
+      });
 }
 
 template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_lcdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
-  check_discrete_range("discrete_range_lcdf", lo, hi);
-  if (any_int_arg_empty(y, lo, hi)) return 0.0;
-  const size_t len = max_int_arg_size(y, lo, hi);
-  for (size_t i = 0; i < len; ++i) {
-    if (int_arg_at(y, i) < int_arg_at(lo, i)) return kLogZero;
-  }
-  double cdf = 0.0;
-  for (size_t i = 0; i < len; ++i) {
-    const int yi = int_arg_at(y, i);
-    const int hi_i = int_arg_at(hi, i);
-    if (yi < hi_i) {
-      const int li = int_arg_at(lo, i);
-      cdf += std::log(static_cast<double>(yi - li + 1)) -
-             std::log(static_cast<double>(hi_i - li + 1));
-    }
-  }
-  return cdf;
+  return eval_discrete_range_prob(
+      "discrete_range_lcdf", y, lo, hi, 0.0, kLogZero, false,
+      [&](size_t i) { return int_arg_at(y, i) < int_arg_at(lo, i); },
+      [&](size_t i) {
+        const int yi = int_arg_at(y, i);
+        const int hi_i = int_arg_at(hi, i);
+        if (yi >= hi_i) return 0.0;
+        const int li = int_arg_at(lo, i);
+        return std::log(static_cast<double>(yi - li + 1)) -
+               std::log(static_cast<double>(hi_i - li + 1));
+      });
 }
 
 template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_lccdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
-  check_discrete_range("discrete_range_lccdf", lo, hi);
-  if (any_int_arg_empty(y, lo, hi)) return 0.0;
-  const size_t len = max_int_arg_size(y, lo, hi);
-  for (size_t i = 0; i < len; ++i) {
-    if (int_arg_at(y, i) >= int_arg_at(hi, i)) return kLogZero;
-  }
-  double ccdf = 0.0;
-  for (size_t i = 0; i < len; ++i) {
-    const int yi = int_arg_at(y, i);
-    const int li = int_arg_at(lo, i);
-    if (yi >= li) {
-      const int hi_i = int_arg_at(hi, i);
-      ccdf += std::log(static_cast<double>(hi_i - yi)) -
-              std::log(static_cast<double>(hi_i - li + 1));
-    }
-  }
-  return ccdf;
+  return eval_discrete_range_prob(
+      "discrete_range_lccdf", y, lo, hi, 0.0, kLogZero, false,
+      [&](size_t i) { return int_arg_at(y, i) >= int_arg_at(hi, i); },
+      [&](size_t i) {
+        const int yi = int_arg_at(y, i);
+        const int li = int_arg_at(lo, i);
+        if (yi < li) return 0.0;
+        const int hi_i = int_arg_at(hi, i);
+        return std::log(static_cast<double>(hi_i - yi)) -
+               std::log(static_cast<double>(hi_i - li + 1));
+      });
 }
 
 template <typename F>
@@ -282,129 +283,74 @@ constexpr const char* kLo = "Lower bound parameter";
 constexpr const char* kHi = "Upper bound parameter";
 constexpr const char* kOut = "Outcome variable";
 
+#define DS_TAIL3(name, ...)                                         \
+  {#name "_cdf", {__VA_ARGS__}}, {#name "_lccdf", {__VA_ARGS__}}, { \
+    #name "_lcdf", { __VA_ARGS__ }                                  \
+  }
+#define DS_LCCDF2(name, ...)         \
+  {#name "_lccdf", {__VA_ARGS__}}, { \
+    #name "_lcdf", { __VA_ARGS__ }   \
+  }
+#define DS_FAM4(name, density, ...)     \
+  DS_TAIL3(name, __VA_ARGS__), {        \
+    #name "_" #density, { __VA_ARGS__ } \
+  }
+
 static constexpr DensitySizeCheck kDensitySizeChecks[] = {
-    {"bernoulli_cdf", {{0, kRV}, {1, kPr}}},
-    {"bernoulli_lccdf", {{0, kRV}, {1, kPr}}},
-    {"bernoulli_lcdf", {{0, kRV}, {1, kPr}}},
+    DS_TAIL3(bernoulli, {0, kRV}, {1, kPr}),
     {"bernoulli_logit_lpmf", {{0, kRV}, {1, kPr}}},
     {"bernoulli_lpmf", {{0, kRV}, {1, kPr}}},
-    {"beta_binomial_cdf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
-    {"beta_binomial_lccdf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
-    {"beta_binomial_lcdf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
-    {"beta_binomial_lpmf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
-    {"beta_cdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
-    {"beta_lccdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
-    {"beta_lcdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
-    {"beta_lpdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
-    {"beta_neg_binomial_cdf", {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
-    {"beta_neg_binomial_lccdf",
-     {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
-    {"beta_neg_binomial_lcdf", {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
-    {"beta_neg_binomial_lpmf", {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
-    {"beta_proportion_lccdf", {{0, kRV}, {1, kLoc}, {2, kPrec}}},
-    {"beta_proportion_lcdf", {{0, kRV}, {1, kLoc}, {2, kPrec}}},
+    DS_FAM4(beta_binomial, lpmf, {0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}),
+    DS_FAM4(beta, lpdf, {0, kRV}, {1, kSh1}, {2, kSh2}),
+    DS_FAM4(beta_neg_binomial, lpmf, {0, kFail}, {1, kNSucc}, {2, kPrS},
+            {3, kPrF}),
+    DS_LCCDF2(beta_proportion, {0, kRV}, {1, kLoc}, {2, kPrec}),
     {"beta_proportion_lpdf", {{0, kRV}, {1, kLoc}, {2, kPrec}}},
-    {"binomial_cdf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
-    {"binomial_lccdf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
-    {"binomial_lcdf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
+    DS_TAIL3(binomial, {0, kSucc}, {1, kPop}, {2, kPr}),
     {"binomial_logit_lpmf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
     {"binomial_lpmf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
-    {"cauchy_cdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
-    {"cauchy_lccdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
-    {"cauchy_lcdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    DS_TAIL3(cauchy, {0, kRV}, {1, kLoc}, {2, kScP}),
     {"cauchy_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"chi_square_cdf", {{0, kRV}, {1, kDof}}},
-    {"chi_square_lccdf", {{0, kRV}, {1, kDof}}},
-    {"chi_square_lcdf", {{0, kRV}, {1, kDof}}},
-    {"chi_square_lpdf", {{0, kRV}, {1, kDof}}},
-    {"double_exponential_lccdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
-    {"double_exponential_lcdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    DS_FAM4(chi_square, lpdf, {0, kRV}, {1, kDof}),
+    DS_LCCDF2(double_exponential, {0, kRV}, {1, kLoc}, {2, kScP}),
     {"double_exponential_lpdf", {{0, kRV}, {1, kLoc}, {2, kSh}}},
-    {"exp_mod_normal_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
-    {"exp_mod_normal_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
-    {"exp_mod_normal_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
-    {"exp_mod_normal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
+    DS_FAM4(exp_mod_normal, lpdf, {0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}),
     {"exponential_lpdf", {{0, kRV}, {1, kISc}}},
     {"frechet_lpdf", {{0, kRV}, {1, kSh}, {2, kSc}}},
-    {"gamma_cdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
-    {"gamma_lccdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
-    {"gamma_lcdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
-    {"gamma_lpdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
+    DS_FAM4(gamma, lpdf, {0, kRV}, {1, kSh}, {2, kISc}),
     {"gumbel_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
     {"gumbel_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
     {"gumbel_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"inv_chi_square_cdf", {{0, kRV}, {1, kDof}}},
-    {"inv_chi_square_lccdf", {{0, kRV}, {1, kDof}}},
-    {"inv_chi_square_lcdf", {{0, kRV}, {1, kDof}}},
-    {"inv_chi_square_lpdf", {{0, kRV}, {1, kDof}}},
-    {"inv_gamma_cdf", {{0, kRV}, {1, kSh}, {2, kScP}}},
-    {"inv_gamma_lccdf", {{0, kRV}, {1, kSh}, {2, kScP}}},
-    {"inv_gamma_lcdf", {{0, kRV}, {1, kSh}, {2, kScP}}},
+    DS_FAM4(inv_chi_square, lpdf, {0, kRV}, {1, kDof}),
+    DS_TAIL3(inv_gamma, {0, kRV}, {1, kSh}, {2, kScP}),
     {"inv_gamma_lpdf", {{0, kRV}, {1, kSh}, {2, kSc}}},
-    {"logistic_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"logistic_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"logistic_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"logistic_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    DS_FAM4(logistic, lpdf, {0, kRV}, {1, kLoc}, {2, kSc}),
     {"loglogistic_cdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
     {"loglogistic_lpdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
     {"lognormal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"neg_binomial_2_cdf", {{0, kRV}, {1, kLoc}, {2, kPrecP}}},
-    {"neg_binomial_2_lccdf", {{0, kRV}, {1, kLoc}, {2, kPrecP}}},
-    {"neg_binomial_2_lcdf", {{0, kRV}, {1, kLoc}, {2, kPrecP}}},
+    DS_TAIL3(neg_binomial_2, {0, kRV}, {1, kLoc}, {2, kPrecP}),
     {"neg_binomial_2_log_lpmf",
      {{0, kFail}, {1, "Log location parameter"}, {2, kPrec}}},
     {"neg_binomial_2_lpmf", {{0, kFail}, {1, kLoc}, {2, kPrec}}},
-    {"neg_binomial_cdf", {{0, kFail}, {1, kSh}, {2, kISc}}},
-    {"neg_binomial_lccdf", {{0, kFail}, {1, kSh}, {2, kISc}}},
-    {"neg_binomial_lcdf", {{0, kFail}, {1, kSh}, {2, kISc}}},
-    {"neg_binomial_lpmf", {{0, kFail}, {1, kSh}, {2, kISc}}},
+    DS_FAM4(neg_binomial, lpmf, {0, kFail}, {1, kSh}, {2, kISc}),
     {"normal_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
     {"normal_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
     {"normal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
     {"ordered_logistic_lpmf", {{0, "Integers"}, {1, "Locations"}}},
     {"ordered_probit_lpmf", {{0, "Integers"}, {1, "Locations"}}},
-    {"pareto_cdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
-    {"pareto_lccdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
-    {"pareto_lcdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
-    {"pareto_lpdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
-    {"pareto_type_2_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"pareto_type_2_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"pareto_type_2_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"pareto_type_2_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"poisson_cdf", {{0, kRV}, {1, kRate}}},
-    {"poisson_lccdf", {{0, kRV}, {1, kRate}}},
-    {"poisson_lcdf", {{0, kRV}, {1, kRate}}},
+    DS_FAM4(pareto, lpdf, {0, kRV}, {1, kSc}, {2, kSh}),
+    DS_FAM4(pareto_type_2, lpdf, {0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}),
+    DS_TAIL3(poisson, {0, kRV}, {1, kRate}),
     {"poisson_log_lpmf", {{0, kRV}, {1, "Log rate parameter"}}},
     {"poisson_lpmf", {{0, kRV}, {1, kRate}}},
-    {"rayleigh_cdf", {{0, kRV}, {1, kSc}}},
-    {"rayleigh_lccdf", {{0, kRV}, {1, kSc}}},
-    {"rayleigh_lcdf", {{0, kRV}, {1, kSc}}},
-    {"rayleigh_lpdf", {{0, kRV}, {1, kSc}}},
-    {"scaled_inv_chi_square_cdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
-    {"scaled_inv_chi_square_lccdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
-    {"scaled_inv_chi_square_lcdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
-    {"scaled_inv_chi_square_lpdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
-    {"skew_double_exponential_cdf",
-     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
-    {"skew_double_exponential_lccdf",
-     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
-    {"skew_double_exponential_lcdf",
-     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
-    {"skew_double_exponential_lpdf",
-     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
-    {"skew_normal_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"skew_normal_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"skew_normal_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
-    {"skew_normal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    DS_FAM4(rayleigh, lpdf, {0, kRV}, {1, kSc}),
+    DS_FAM4(scaled_inv_chi_square, lpdf, {0, kRV}, {1, kDof}, {2, kSc}),
+    DS_FAM4(skew_double_exponential, lpdf, {0, kRV}, {1, kLoc}, {2, kSh},
+            {3, kSkew}),
+    DS_FAM4(skew_normal, lpdf, {0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}),
     {"student_t_lpdf", {{0, kRV}, {1, kDof}, {2, kLoc}, {3, kSc}}},
-    {"uniform_cdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
-    {"uniform_lccdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
-    {"uniform_lcdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
-    {"uniform_lpdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
-    {"von_mises_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"von_mises_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"von_mises_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
-    {"von_mises_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    DS_FAM4(uniform, lpdf, {0, kRV}, {1, kLo}, {2, kHi}),
+    DS_FAM4(von_mises, lpdf, {0, kRV}, {1, kLoc}, {2, kSc}),
     {"weibull_lpdf", {{0, kRV}, {1, kSh}, {2, kSc}}},
     {"wiener_lpdf",
      {{0, kRV},
@@ -412,11 +358,13 @@ static constexpr DensitySizeCheck kDensitySizeChecks[] = {
       {3, "A-priori bias"},
       {2, "Nondecision time"},
       {4, "Drift rate"}}},
-    {"yule_simon_cdf", {{0, kOut}, {1, kSh}}},
-    {"yule_simon_lccdf", {{0, kOut}, {1, kSh}}},
-    {"yule_simon_lcdf", {{0, kOut}, {1, kSh}}},
+    DS_TAIL3(yule_simon, {0, kOut}, {1, kSh}),
     {"yule_simon_lpmf", {{0, kFail}, {1, kSh}}},
 };
+
+#undef DS_FAM4
+#undef DS_LCCDF2
+#undef DS_TAIL3
 
 constexpr bool density_size_checks_sorted() {
   constexpr size_t n =
@@ -787,12 +735,18 @@ DensityCallPlan density_call_plan(
   if (spec.glm_layout) {
     const auto [rows, cols] = matrix_dimensions(spec.glm_matrix_arg, true);
     int64_t instances = rows;
-    const bool row_design = (spec.opcode == OP_POISSON_LOG_GLM_LPMF ||
-                             spec.opcode == OP_BERNOULLI_LOGIT_GLM_LPMF ||
-                             spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF) &&
-                            real_shapes[spec.glm_matrix_arg].container ==
+    const bool row_vec_design = real_shapes[spec.glm_matrix_arg].container ==
                                 FunctionContainerKind::RowVector;
-    if (row_design) {
+    const char* glm_function =
+        spec.opcode == OP_POISSON_LOG_GLM_LPMF ? "poisson_log_glm_lpmf"
+        : spec.opcode == OP_BERNOULLI_LOGIT_GLM_LPMF
+            ? "bernoulli_logit_glm_lpmf"
+        : spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
+            ? "neg_binomial_2_log_glm_lpmf"
+        : spec.opcode == OP_NORMAL_ID_GLM_LPDF ? "normal_id_glm_lpdf"
+                                               : nullptr;
+    const bool is_normal_glm = spec.opcode == OP_NORMAL_ID_GLM_LPDF;
+    if (glm_function != nullptr && !is_normal_glm && row_vec_design) {
       glm_flags |= kGlmRowVectorDesign;
       instances =
           spec.integer_args == 1 ? static_cast<int64_t>(plan.idata.size()) : 1;
@@ -801,8 +755,7 @@ DensityCallPlan density_call_plan(
     }
     if (spec.opcode == OP_CATEGORICAL_LOGIT_GLM_LPMF) {
       const char* function = "categorical_logit_glm_lpmf";
-      const int64_t beta_rows = matrix_dimensions(2).first;
-      const int64_t beta_cols = matrix_dimensions(2).second;
+      const auto [beta_rows, beta_cols] = matrix_dimensions(2);
       try {
         stanli::checks::check_consistent_size(
             function, "Intercept vector",
@@ -846,26 +799,16 @@ DensityCallPlan density_call_plan(
     // neg_binomial_2_log_glm's precision are each a scalar or one value per
     // instance. The kernels read a one-element vector as a shared scalar, so
     // the check Stan Math makes on it happens here.
-    const char* glm_function =
-        spec.opcode == OP_POISSON_LOG_GLM_LPMF ? "poisson_log_glm_lpmf"
-        : spec.opcode == OP_BERNOULLI_LOGIT_GLM_LPMF
-            ? "bernoulli_logit_glm_lpmf"
-        : spec.opcode == OP_NEG_BINOMIAL_2_LOG_GLM_LPMF
-            ? "neg_binomial_2_log_glm_lpmf"
-        : spec.opcode == OP_NORMAL_ID_GLM_LPDF ? "normal_id_glm_lpdf"
-                                               : nullptr;
     if (glm_function != nullptr) {
       const size_t alpha = spec.glm_matrix_arg + 1u;
       int64_t expected = instances;
-      if (spec.opcode == OP_NORMAL_ID_GLM_LPDF &&
-          real_shapes[spec.glm_matrix_arg].container ==
-              FunctionContainerKind::RowVector)
+      if (is_normal_glm && row_vec_design)
         expected = real_shapes[0].container == FunctionContainerKind::Scalar
                        ? 1
                        : real_shapes[0].storage_size;
       // Stan Math checks y, beta, sigma or phi, then alpha. The kernel
       // checks beta.
-      if (spec.opcode == OP_NORMAL_ID_GLM_LPDF) {
+      if (is_normal_glm) {
         check_glm_argument_size(glm_function, "Vector of dependent variables",
                                 real_shapes[0], expected);
         check_glm_argument_size(glm_function, "Vector of scale parameters",
@@ -879,10 +822,7 @@ DensityCallPlan density_call_plan(
     }
     // normal_id_glm has no integer outcomes; its row_vector design is the
     // same flag.
-    if (spec.opcode == OP_NORMAL_ID_GLM_LPDF &&
-        real_shapes[spec.glm_matrix_arg].container ==
-            FunctionContainerKind::RowVector)
-      glm_flags |= kGlmRowVectorDesign;
+    if (is_normal_glm && row_vec_design) glm_flags |= kGlmRowVectorDesign;
     append_glm_layout(plan.idata, as_int_extent(rows), as_int_extent(cols),
                       glm_flags);
   }

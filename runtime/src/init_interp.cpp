@@ -41,6 +41,21 @@ ViewKind leaf_kind_of(const std::string& base) {
   return ViewKind::Flat;
 }
 
+std::vector<double> entry_reals(const DataMap::Entry& e) {
+  if (!e.r.empty() || e.i.empty()) return e.r;
+  return std::vector<double>(e.i.begin(), e.i.end());
+}
+
+void copy_unc_result(const CompiledModel& cm, const std::vector<double>& unc,
+                     double* out) {
+  if (static_cast<int64_t>(unc.size()) != cm.n_unconstrained)
+    throw std::runtime_error("the inverse transforms produced " +
+                             std::to_string(unc.size()) +
+                             " unconstrained values, expected " +
+                             std::to_string(cm.n_unconstrained));
+  if (!unc.empty()) std::copy(unc.begin(), unc.end(), out);
+}
+
 bool bind_base_env_entry(
     const std::string& name, const std::map<std::string, DataMap::Entry>& env,
     const std::map<std::string, const mir::SizedType*>& types,
@@ -48,8 +63,7 @@ bool bind_base_env_entry(
   const auto it = env.find(name);
   if (it == env.end()) return false;
   const DataMap::Entry& e = it->second;
-  std::vector<double> r = e.r;
-  if (r.empty() && !e.i.empty()) r.assign(e.i.begin(), e.i.end());
+  std::vector<double> r = entry_reals(e);
 
   ir::OuterValue out;
   out.active = false;
@@ -57,19 +71,15 @@ bool bind_base_env_entry(
 
   const auto bt = types.find(name);
   const mir::SizedType* st = bt != types.end() ? bt->second : nullptr;
-  if (st != nullptr && st->base == "SInt") {
+  const std::string base = st ? st->base : std::string();
+  if (base == "SInt" || base == "SReal") {
     out.kind = ViewKind::Flat;
     out.len = 1;
-    out.is_int = true;
-  } else if (st != nullptr && st->base == "SReal") {
-    out.kind = ViewKind::Flat;
-    out.len = 1;
-    out.is_int = false;
-  } else if (st != nullptr &&
-             (st->base == "SVector" || st->base == "SRowVector")) {
-    out.kind = st->base == "SVector" ? ViewKind::Vector : ViewKind::RowVector;
+    out.is_int = base == "SInt";
+  } else if (base == "SVector" || base == "SRowVector") {
+    out.kind = base == "SVector" ? ViewKind::Vector : ViewKind::RowVector;
     out.len = static_cast<int64_t>(r.size());
-  } else if (st != nullptr && st->base == "SMatrix") {
+  } else if (base == "SMatrix") {
     out.kind = ViewKind::Matrix;
     if (e.dims.size() == 2) {
       out.rows = e.dims[0];
@@ -82,7 +92,7 @@ bool bind_base_env_entry(
       out.cols = 1;
     }
     out.len = out.rows * out.cols;
-  } else if (st != nullptr && st->base == "SArray") {
+  } else if (base == "SArray") {
     out.kind = ViewKind::Array;
     out.leaf = leaf_kind_of(st->elem_base);
     out.is_int = st->elem_base == "SInt";
@@ -205,30 +215,22 @@ std::vector<double> InitInterp::eval_impl(
   std::map<std::string, DataMap::Entry> split_inits;
   const std::map<std::string, DataMap::Entry>* inits_ptr = &raw_inits;
   if (prog_->tuples) {
-    bool has_complex_param = false;
+    std::set<std::string> consumed_sources;
     for (const InitParam& p : params_) {
       const mir::detail::TupleLeaf* leaf = prog_->tuples->leaf(p.name);
-      if (leaf && leaf->is_complex) {
-        has_complex_param = true;
-        break;
+      if (!leaf || !leaf->is_complex) continue;
+      if (inits_ptr == &raw_inits) {
+        split_inits = raw_inits;
+        inits_ptr = &split_inits;
       }
+      const auto it = raw_inits.find(leaf->complex_source_key);
+      if (it == raw_inits.end()) continue;
+      consumed_sources.insert(leaf->complex_source_key);
+      split_inits[p.key] = mir::split_complex_entry(*leaf, p.dims, it->second,
+                                                    VarStage::ParameterInit);
     }
-    if (has_complex_param) {
-      split_inits = raw_inits;
-      std::set<std::string> consumed_sources;
-      for (const InitParam& p : params_) {
-        const mir::detail::TupleLeaf* leaf = prog_->tuples->leaf(p.name);
-        if (!leaf || !leaf->is_complex) continue;
-        const auto it = raw_inits.find(leaf->complex_source_key);
-        if (it == raw_inits.end()) continue;
-        consumed_sources.insert(leaf->complex_source_key);
-        split_inits[p.key] = mir::split_complex_entry(*leaf, p.dims, it->second,
-                                                      VarStage::ParameterInit);
-      }
-      for (const std::string& src_key : consumed_sources)
-        split_inits.erase(src_key);
-      inits_ptr = &split_inits;
-    }
+    for (const std::string& src_key : consumed_sources)
+      split_inits.erase(src_key);
   }
   const std::map<std::string, DataMap::Entry>& inits = *inits_ptr;
   // Validate before running. stanc3 synthesizes these checks in its C++
@@ -288,10 +290,7 @@ std::vector<double> InitInterp::eval_impl(
                                         (partial ? plan->total_free : 0)));
   for (const size_t idx : plan->supplied_indices) {
     const InitParam& p = params_[idx];
-    const DataMap::Entry& given = inits.at(p.key);
-    std::vector<double> vals = given.r;
-    if (vals.empty() && !given.i.empty())
-      vals.assign(given.i.begin(), given.i.end());
+    std::vector<double> vals = entry_reals(inits.at(p.key));
     if (const mir::detail::TupleLeaf* leaf =
             mir::detail::tuple_leaf(*prog_, p.name);
         leaf && !leaf->is_complex) {
@@ -341,13 +340,7 @@ const InitInterp& transform_inits_interp(const CompiledModel& cm) {
 void unconstrain_inits(const CompiledModel& cm,
                        const std::map<std::string, DataMap::Entry>& inits,
                        double* out) {
-  const std::vector<double> unc = transform_inits_interp(cm).eval(inits);
-  if (static_cast<int64_t>(unc.size()) != cm.n_unconstrained)
-    throw std::runtime_error("the inverse transforms produced " +
-                             std::to_string(unc.size()) +
-                             " unconstrained values, expected " +
-                             std::to_string(cm.n_unconstrained));
-  std::copy(unc.begin(), unc.end(), out);
+  copy_unc_result(cm, transform_inits_interp(cm).eval(inits), out);
 }
 
 void unconstrain_inits_partial(
@@ -361,14 +354,10 @@ void unconstrain_inits_partial(
         std::to_string(cm.n_unconstrained));
   if (cm.n_unconstrained > 0 && out == nullptr)
     throw std::invalid_argument("null out_q in unconstrain_inits_partial");
-  const std::vector<double> unc =
-      transform_inits_interp(cm).eval_partial(inits, fallback_q, fallback_len);
-  if (static_cast<int64_t>(unc.size()) != cm.n_unconstrained)
-    throw std::runtime_error("the inverse transforms produced " +
-                             std::to_string(unc.size()) +
-                             " unconstrained values, expected " +
-                             std::to_string(cm.n_unconstrained));
-  if (!unc.empty()) std::copy(unc.begin(), unc.end(), out);
+  copy_unc_result(
+      cm,
+      transform_inits_interp(cm).eval_partial(inits, fallback_q, fallback_len),
+      out);
 }
 
 }  // namespace stanli

@@ -169,6 +169,13 @@ inline Eigen::MatrixXd scale_cols_mat(const Eigen::MatrixXd& m,
   return out;
 }
 
+inline void gemv_into(double* out, const Eigen::MatrixXd& a, bool trans_a,
+                      const Eigen::VectorXd& x, double beta = 0.0) {
+  stanli::eigen_dgemm_into(out, trans_a ? a.cols() : a.rows(), 1,
+                           trans_a ? a.rows() : a.cols(), a.data(), a.rows(),
+                           trans_a, x.data(), x.size(), false, 1.0, beta);
+}
+
 inline Eigen::MatrixXd self_tcrossprod(const Eigen::MatrixXd& a) {
   const Eigen::Index m = a.rows(), k = a.cols();
   Eigen::MatrixXd out(m, m);
@@ -203,8 +210,7 @@ inline TaylorApprox taylor_approximation_dense(
   Eigen::MatrixXd L_hk = Hk.llt().matrixL().transpose();
   double logdetcholHk = L_hk.diagonal().array().abs().log().sum();
   Eigen::VectorXd hg(p);
-  stanli::eigen_dgemm_into(hg.data(), p, 1, p, Hk.data(), p, false,
-                           grad_est.data(), p, false, 1.0, 0.0);
+  gemv_into(hg.data(), Hk, false, grad_est);
   Eigen::VectorXd x_center = point_est - hg;
   return {std::move(x_center),   logdetcholHk, std::move(L_hk),
           Eigen::MatrixXd(0, 0), alpha,        true};
@@ -252,25 +258,15 @@ inline TaylorApprox taylor_approximation_sparse(
   double logdetcholHk = L_approx.diagonal().array().abs().log().sum() +
                         0.5 * alpha.array().log().sum();
   Eigen::VectorXd ninvRSTg(history_size);
-  stanli::eigen_dgemm_into(ninvRSTg.data(), history_size, 1, num_params,
-                           ninvRST.data(), history_size, false, grad_est.data(),
-                           num_params, false, 1.0, 0.0);
+  gemv_into(ninvRSTg.data(), ninvRST, false, grad_est);
   Eigen::VectorXd alpha_mul_grad = (alpha.array() * grad_est.array()).matrix();
   Eigen::VectorXd yg(num_params);
-  stanli::eigen_dgemm_into(yg.data(), num_params, 1, history_size,
-                           Ykt_mat.data(), num_params, false, ninvRSTg.data(),
-                           history_size, false, 1.0, 0.0);
+  gemv_into(yg.data(), Ykt_mat, false, ninvRSTg);
   Eigen::VectorXd inner(history_size);
-  stanli::eigen_dgemm_into(inner.data(), history_size, 1, num_params,
-                           Ykt_mat.data(), num_params, true,
-                           alpha_mul_grad.data(), num_params, false, 1.0, 0.0);
-  stanli::eigen_dgemm_into(inner.data(), history_size, 1, history_size,
-                           y_tcrossprod_alpha.data(), history_size, false,
-                           ninvRSTg.data(), history_size, false, 1.0, 1.0);
+  gemv_into(inner.data(), Ykt_mat, true, alpha_mul_grad);
+  gemv_into(inner.data(), y_tcrossprod_alpha, false, ninvRSTg, 1.0);
   Eigen::VectorXd nt_inner(num_params);
-  stanli::eigen_dgemm_into(nt_inner.data(), num_params, 1, history_size,
-                           ninvRST.data(), history_size, true, inner.data(),
-                           history_size, false, 1.0, 0.0);
+  gemv_into(nt_inner.data(), ninvRST, true, inner);
   Eigen::VectorXd x_center =
       point_est -
       (alpha_mul_grad + (alpha.array() * yg.array()).matrix() + nt_inner);
@@ -377,10 +373,18 @@ inline int run_pathfinder_single(
     double lp0 = 0.0;
     hooks.value_and_grad(prev_params, lp0, prev_grads);
   }
-  if (save_iterations) {
-    if (hooks.on_record) hooks.on_record(0);
-    if (hooks.on_iter) hooks.on_iter(0, prev_params);
-  }
+  const auto flush_lbfgs = [&]() {
+    if (!lbfgs_ss.str().empty()) {
+      logger.info(lbfgs_ss);
+      lbfgs_ss.str("");
+    }
+  };
+  const auto record_iter = [&](int iter) {
+    if (!save_iterations) return;
+    if (hooks.on_record) hooks.on_record(iter);
+    if (hooks.on_iter) hooks.on_iter(iter, prev_params);
+  };
+  record_iter(0);
 
   Eigen::VectorXd alpha = Eigen::VectorXd::Ones(num_parameters);
   Eigen::Index best_iteration = -1;
@@ -421,16 +425,10 @@ inline int run_pathfinder_single(
     };
     history_size =
         std::min(history_size + 1, static_cast<size_t>(max_history_size));
-    if (save_iterations) {
-      if (hooks.on_record) hooks.on_record((int)lbfgs.iter_num());
-      if (hooks.on_iter) hooks.on_iter((int)lbfgs.iter_num(), prev_params);
-    }
+    record_iter((int)lbfgs.iter_num());
     if (ret == -1) {
       print_log_remainder(std::numeric_limits<double>::quiet_NaN());
-      if (!lbfgs_ss.str().empty()) {
-        logger.info(lbfgs_ss);
-        lbfgs_ss.str("");
-      }
+      flush_lbfgs();
       break;
     }
     try {
@@ -449,24 +447,22 @@ inline int run_pathfinder_single(
                        (y_alpha_y / s_inv_alpha_s) *
                            (Sk.array() / alpha.array()).square());
       }
-      Eigen::Map<Eigen::MatrixXd> Ykt_map(Ykt_mat.data(), num_parameters,
-                                          (Eigen::Index)history_size);
-      for (Eigen::Index i = 0; i < (Eigen::Index)history_size; ++i)
-        Ykt_map.col(i) = grad_buff[(size_t)i];
-      Eigen::Map<Eigen::MatrixXd> Skt_map(Skt_mat.data(), num_parameters,
-                                          (Eigen::Index)history_size);
-      for (Eigen::Index i = 0; i < (Eigen::Index)history_size; ++i)
-        Skt_map.col(i) = param_buff[(size_t)i];
+      auto fill_hist = [&](Eigen::MatrixXd& dst, const auto& buff) {
+        Eigen::Map<Eigen::MatrixXd> view(dst.data(), num_parameters,
+                                         (Eigen::Index)history_size);
+        for (Eigen::Index i = 0; i < (Eigen::Index)history_size; ++i)
+          view.col(i) = buff[(size_t)i];
+        return view;
+      };
+      auto Ykt_map = fill_hist(Ykt_mat, grad_buff);
+      auto Skt_map = fill_hist(Skt_mat, param_buff);
 
       std::string iter_msg =
           path_num + "Iter: [" + std::to_string(lbfgs.iter_num()) + "] ";
       auto res = pathfinder_impl::eval_approx(
           rng, hooks, alpha, lbfgs.curr_x(), lbfgs.curr_g(), Ykt_map, Skt_map,
           (size_t)num_elbo_draws, iter_msg, logger);
-      if (!lbfgs_ss.str().empty()) {
-        logger.info(lbfgs_ss);
-        lbfgs_ss.str("");
-      }
+      flush_lbfgs();
       const double res_elbo = res.first.elbo;
       if (!std::isinf(res_elbo) && res_elbo > elbo_best.elbo) {
         elbo_best = std::move(res.first);
@@ -475,10 +471,7 @@ inline int run_pathfinder_single(
       }
       print_log_remainder(res_elbo);
     } catch (const std::exception& e) {
-      if (!lbfgs_ss.str().empty()) {
-        logger.info(lbfgs_ss);
-        lbfgs_ss.str("");
-      }
+      flush_lbfgs();
       logger.error(e.what());
       return stan::services::error_codes::SOFTWARE;
     }
@@ -517,27 +510,26 @@ inline int run_pathfinder_single(
     hooks.write_row(rng, u, row.data());
     hooks.on_draw(lp_approx, lp, (double)stride_id, row.data());
   };
-  const auto& elbo_draws = elbo_best.repeat_draws;
-  const auto& elbo_lp_mat = elbo_best.lp_mat;
+  const auto emit_all = [&](const pathfinder_impl::ElboEst& est,
+                            Eigen::Index count) {
+    for (Eigen::Index i = 0; i < count; ++i)
+      emit(est.lp_mat(i, 0), est.lp_mat(i, 1), est.repeat_draws.col(i));
+  };
   const int remaining = num_draws - (int)elbo_best.lp_ratio.rows();
   if (remaining > 0) {
     try {
       auto extra = pathfinder_impl::est_approx_draws(
           hooks, rng, taylor_best, (size_t)remaining, calculate_lp, false);
-      for (Eigen::Index i = 0; i < elbo_draws.cols(); ++i)
-        emit(elbo_lp_mat(i, 0), elbo_lp_mat(i, 1), elbo_draws.col(i));
-      for (Eigen::Index j = 0; j < extra.repeat_draws.cols(); ++j)
-        emit(extra.lp_mat(j, 0), extra.lp_mat(j, 1), extra.repeat_draws.col(j));
+      emit_all(elbo_best, elbo_best.repeat_draws.cols());
+      emit_all(extra, extra.repeat_draws.cols());
     } catch (const std::domain_error& e) {
       logger.warn(
           path_num +
           "Final sampling approximation failed with error: " + e.what());
-      for (Eigen::Index i = 0; i < elbo_draws.cols(); ++i)
-        emit(elbo_lp_mat(i, 0), elbo_lp_mat(i, 1), elbo_draws.col(i));
+      emit_all(elbo_best, elbo_best.repeat_draws.cols());
     }
   } else {
-    for (Eigen::Index i = 0; i < num_draws; ++i)
-      emit(elbo_lp_mat(i, 0), elbo_lp_mat(i, 1), elbo_draws.col(i));
+    emit_all(elbo_best, num_draws);
   }
   return stan::services::error_codes::OK;
 }

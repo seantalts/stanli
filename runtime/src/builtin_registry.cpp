@@ -20,39 +20,36 @@ bool same_builtin_shape(const BuiltinArgumentShape& a,
 }
 
 const char* slice_function_name(BuiltinSlice slice) {
-  struct NameRow {
-    BuiltinSlice slice;
-    const char* name;
+  using S = BuiltinSlice;
+  static constexpr std::pair<S, const char*> kNames[] = {
+      {S::Head, "head"},
+      {S::Tail, "tail"},
+      {S::Segment, "segment"},
+      {S::Col, "col"},
+      {S::Row, "row"},
+      {S::SubCol, "sub_col"},
+      {S::SubRow, "sub_row"},
+      {S::Block, "block"},
+      {S::Diagonal, "diagonal"},
+      {S::Reverse, "reverse"},
+      {S::Transpose, "transpose"},
+      {S::ToVector, "to_vector"},
+      {S::ToRowVector, "to_row_vector"},
+      {S::ToMatrix, "to_matrix"},
+      {S::ToVectorArray, "to_vector_array"},
+      {S::ToRowVectorArray, "to_row_vector_array"},
+      {S::ToArray1d, "to_array_1d"},
+      {S::ToArray2d, "to_array_2d"},
+      {S::RepVector, "rep_vector"},
+      {S::RepRowVector, "rep_row_vector"},
+      {S::RepMatrix, "rep_matrix"},
+      {S::RepArray, "rep_array"},
+      {S::AppendRow, "append_row"},
+      {S::AppendCol, "append_col"},
+      {S::AppendArray, "append_array"},
   };
-  static constexpr NameRow kNames[] = {
-      {BuiltinSlice::Head, "head"},
-      {BuiltinSlice::Tail, "tail"},
-      {BuiltinSlice::Segment, "segment"},
-      {BuiltinSlice::Col, "col"},
-      {BuiltinSlice::Row, "row"},
-      {BuiltinSlice::SubCol, "sub_col"},
-      {BuiltinSlice::SubRow, "sub_row"},
-      {BuiltinSlice::Block, "block"},
-      {BuiltinSlice::Diagonal, "diagonal"},
-      {BuiltinSlice::Reverse, "reverse"},
-      {BuiltinSlice::Transpose, "transpose"},
-      {BuiltinSlice::ToVector, "to_vector"},
-      {BuiltinSlice::ToRowVector, "to_row_vector"},
-      {BuiltinSlice::ToMatrix, "to_matrix"},
-      {BuiltinSlice::ToVectorArray, "to_vector_array"},
-      {BuiltinSlice::ToRowVectorArray, "to_row_vector_array"},
-      {BuiltinSlice::ToArray1d, "to_array_1d"},
-      {BuiltinSlice::ToArray2d, "to_array_2d"},
-      {BuiltinSlice::RepVector, "rep_vector"},
-      {BuiltinSlice::RepRowVector, "rep_row_vector"},
-      {BuiltinSlice::RepMatrix, "rep_matrix"},
-      {BuiltinSlice::RepArray, "rep_array"},
-      {BuiltinSlice::AppendRow, "append_row"},
-      {BuiltinSlice::AppendCol, "append_col"},
-      {BuiltinSlice::AppendArray, "append_array"},
-  };
-  for (const NameRow& row : kNames)
-    if (row.slice == slice) return row.name;
+  for (const auto& [kind, name] : kNames)
+    if (kind == slice) return name;
   throw std::logic_error("builtin is not a slice");
 }
 
@@ -338,29 +335,28 @@ RangeSelection resolve_range_selector(SelectorSite site, int64_t extent,
 
 const char* range_selector_label(SelectorSite site, bool upfrom, bool upper,
                                  bool assign) {
-  switch (site) {
-    case SelectorSite::Vector:
-      return assign ? (upfrom  ? "vector[min] assign"
-                       : upper ? "vector[min_max] max assign"
-                               : "vector[min_max] min assign")
-                    : (upfrom  ? "vector[min] indexing"
-                       : upper ? "vector[min_max] max indexing"
-                               : "vector[min_max] min indexing");
-    case SelectorSite::MatrixRow:
-      return upfrom  ? (assign ? "matrix[min] assign row"
-                               : "matrix[min] row indexing")
-             : upper ? "matrix[min_max] max row indexing"
-                     : "matrix[min_max] min row indexing";
-    case SelectorSite::MatrixColumn:
-      return assign ? (upfrom  ? "matrix[..., min] assign column"
-                       : upper ? "matrix[..., min_max] assign max column"
-                               : "matrix[..., min_max] assign min column")
-                    : (upfrom  ? "matrix[..., min] column indexing"
-                       : upper ? "matrix[..., min_max] max column indexing"
-                               : "matrix[..., min_max] min column indexing");
-    case SelectorSite::Array:
-      break;
-  }
+  static constexpr const char* kVector[2][2][2] = {
+      {{"vector[min_max] min indexing", "vector[min_max] max indexing"},
+       {"vector[min_max] min assign", "vector[min_max] max assign"}},
+      {{"vector[min] indexing", "vector[min] indexing"},
+       {"vector[min] assign", "vector[min] assign"}},
+  };
+  static constexpr const char* kMatrixCol[2][2][2] = {
+      {{"matrix[..., min_max] min column indexing",
+        "matrix[..., min_max] max column indexing"},
+       {"matrix[..., min_max] assign min column",
+        "matrix[..., min_max] assign max column"}},
+      {{"matrix[..., min] column indexing", "matrix[..., min] column indexing"},
+       {"matrix[..., min] assign column", "matrix[..., min] assign column"}},
+  };
+  if (site == SelectorSite::Vector) return kVector[upfrom][assign][upper];
+  if (site == SelectorSite::MatrixColumn)
+    return kMatrixCol[upfrom][assign][upper];
+  if (site == SelectorSite::MatrixRow)
+    return upfrom ? (assign ? "matrix[min] assign row"
+                            : "matrix[min] row indexing")
+                  : (upper ? "matrix[min_max] max row indexing"
+                           : "matrix[min_max] min row indexing");
   return assign ? "array[multi, ...] assign" : "array[..., ...] index";
 }
 
@@ -533,22 +529,29 @@ ConstructorValue evaluate_constructor_builtin(
   };
 
   ConstructorValue result;
+  const auto fill_unit = [&](size_t sz, int iv, double rv, int one_at) {
+    if (integer_result) result.integers.assign(sz, iv);
+    result.values.assign(sz, rv);
+    if (one_at >= 0) {
+      if (integer_result) result.integers[static_cast<size_t>(one_at)] = 1;
+      result.values[static_cast<size_t>(one_at)] = 1.0;
+    }
+    result.dimensions = {n};
+  };
+  using C = BuiltinConstructor;
   switch (spec.constructor) {
-    case BuiltinConstructor::Zeros:
-    case BuiltinConstructor::Ones: {
-      const bool ones = spec.constructor == BuiltinConstructor::Ones;
+    case C::Zeros:
+    case C::Ones: {
+      const bool ones = spec.constructor == C::Ones;
       const char* fn = ones ? fn_name("ones_int_array", "ones_array",
                                       "ones_row_vector", "ones_vector")
                             : fn_name("zeros_int_array", "zeros_array",
                                       "zeros_row_vector", "zeros_vector");
       stanli::checks::check_nonnegative(fn, "size", n);
-      const size_t sz = static_cast<size_t>(n);
-      if (integer_result) result.integers.assign(sz, ones ? 1 : 0);
-      result.values.assign(sz, ones ? 1.0 : 0.0);
-      result.dimensions = {n};
+      fill_unit(static_cast<size_t>(n), ones ? 1 : 0, ones ? 1.0 : 0.0, -1);
       return result;
     }
-    case BuiltinConstructor::LinSpaced: {
+    case C::LinSpaced: {
       const char* fn = fn_name("linspaced_int_array", "linspaced_array",
                                "linspaced_row_vector", "linspaced_vector");
       stanli::checks::check_nonnegative(fn, "size", n);
@@ -599,7 +602,7 @@ ConstructorValue evaluate_constructor_builtin(
       }
       return result;
     }
-    case BuiltinConstructor::Identity: {
+    case C::Identity: {
       stanli::checks::check_nonnegative("identity_matrix", "size", n);
       const int64_t nn = static_cast<int64_t>(n);
       result.values.assign(static_cast<size_t>(nn * nn), 0.0);
@@ -608,30 +611,21 @@ ConstructorValue evaluate_constructor_builtin(
       result.dimensions = {nn, nn};
       return result;
     }
-    case BuiltinConstructor::OneHot: {
+    case C::OneHot: {
       const char* fn = fn_name("one_hot_int_array", "one_hot_array",
                                "one_hot_row_vector", "one_hot_vector");
       const int k = as_int(1);
       stanli::checks::check_positive(fn, "size", n);
       stanli::checks::check_bounded(fn, "k", k, 1, n);
-      const size_t sz = static_cast<size_t>(n);
-      if (integer_result) {
-        result.integers.assign(sz, 0);
-        result.integers[static_cast<size_t>(k - 1)] = 1;
-      }
-      result.values.assign(sz, 0.0);
-      result.values[static_cast<size_t>(k - 1)] = 1.0;
-      result.dimensions = {n};
+      fill_unit(static_cast<size_t>(n), 0, 0.0, k - 1);
       return result;
     }
-    case BuiltinConstructor::UniformSimplex: {
+    case C::UniformSimplex: {
       stanli::checks::check_positive("uniform_simplex", "size", n);
-      result.values.assign(static_cast<size_t>(n),
-                           1.0 / static_cast<double>(n));
-      result.dimensions = {n};
+      fill_unit(static_cast<size_t>(n), 0, 1.0 / static_cast<double>(n), -1);
       return result;
     }
-    case BuiltinConstructor::None:
+    case C::None:
       break;
   }
   throw std::logic_error("unknown constructor builtin");
@@ -640,28 +634,26 @@ ConstructorValue evaluate_constructor_builtin(
 BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
                                   const BuiltinArgumentShape& input,
                                   const std::vector<int64_t>& indexes) {
-  if (spec.shape != BuiltinShapePolicy::SliceView ||
-      spec.slice == BuiltinSlice::None)
+  using K = FunctionContainerKind;
+  using A = FunctionArgumentKind;
+  using S = BuiltinSlice;
+  if (spec.shape != BuiltinShapePolicy::SliceView || spec.slice == S::None)
     throw std::logic_error("builtin is not a slice");
   const char* function = slice_function_name(spec.slice);
   if (indexes.size() + 1 != spec.arity)
     throw std::invalid_argument("wrong number of arguments");
-
-  const bool along_outer = spec.slice == BuiltinSlice::Head ||
-                           spec.slice == BuiltinSlice::Tail ||
-                           spec.slice == BuiltinSlice::Segment ||
-                           spec.slice == BuiltinSlice::Reverse;
-  if (along_outer) {
-    if (input.container != FunctionContainerKind::Vector &&
-        input.container != FunctionContainerKind::RowVector &&
-        input.container != FunctionContainerKind::Array)
+  const auto vec_s = slice_vector_shape;
+  const auto mat_s = slice_matrix_shape;
+  const S sl = spec.slice;
+  if (sl == S::Head || sl == S::Tail || sl == S::Segment || sl == S::Reverse) {
+    if (input.container != K::Vector && input.container != K::RowVector &&
+        input.container != K::Array)
       throw std::invalid_argument(
           "argument is not a vector, row vector, or array");
-    const bool array = input.container == FunctionContainerKind::Array;
+    const bool array = input.container == K::Array;
     const int64_t outer = input.dimensions.front();
-    if (spec.slice == BuiltinSlice::Reverse)
-      return slice_along_outer(input, 0, outer, true);
-    if (spec.slice == BuiltinSlice::Segment) {
+    if (sl == S::Reverse) return slice_along_outer(input, 0, outer, true);
+    if (sl == S::Segment) {
       // The Eigen overload's checks name both bounds "n"; the std::vector
       // overload names them "i" and "i+n-1". Both throw std::domain_error.
       const int64_t from = indexes[0], count = indexes[1];
@@ -674,53 +666,41 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     if (count != 0)
       check_slice_index(function, count, outer,
                         array ? " for n" : " for size of n");
-    const int64_t start = spec.slice == BuiltinSlice::Head ? 0 : outer - count;
-    return slice_along_outer(input, start, count, false);
+    return slice_along_outer(input, sl == S::Head ? 0 : outer - count, count,
+                             false);
   }
-
-  if (spec.slice == BuiltinSlice::Transpose) {
-    if (input.container == FunctionContainerKind::Vector ||
-        input.container == FunctionContainerKind::RowVector)
-      return slice_identity_map(
-          slice_vector_shape(input.value,
-                             input.container == FunctionContainerKind::Vector
-                                 ? FunctionContainerKind::RowVector
-                                 : FunctionContainerKind::Vector,
-                             input.storage_size));
-    if (input.container != FunctionContainerKind::Matrix)
+  if (sl == S::Transpose) {
+    if (input.container == K::Vector || input.container == K::RowVector)
+      return slice_identity_map(vec_s(
+          input.value, input.container == K::Vector ? K::RowVector : K::Vector,
+          input.storage_size));
+    if (input.container != K::Matrix)
       throw std::invalid_argument("needs a vector, row vector, or matrix");
     return slice_transpose_map(input.value, input.dimensions[1],
                                input.dimensions[0]);
   }
-  if (spec.slice == BuiltinSlice::ToVector ||
-      spec.slice == BuiltinSlice::ToRowVector) {
+  if (sl == S::ToVector || sl == S::ToRowVector) {
     // Column-major flattening is the identity on every backend's storage.
     if (!slice_flat_source(input))
       throw std::invalid_argument(
           "argument is not a vector, row vector, matrix, or "
           "one-dimensional array");
-    return slice_identity_map(slice_vector_shape(
-        FunctionArgumentKind::Real,
-        spec.slice == BuiltinSlice::ToVector ? FunctionContainerKind::Vector
-                                             : FunctionContainerKind::RowVector,
-        input.storage_size));
+    return slice_identity_map(
+        vec_s(A::Real, sl == S::ToVector ? K::Vector : K::RowVector,
+              input.storage_size));
   }
-  if (spec.slice == BuiltinSlice::ToVectorArray ||
-      spec.slice == BuiltinSlice::ToRowVectorArray ||
-      spec.slice == BuiltinSlice::ToArray2d) {
-    if (input.container != FunctionContainerKind::Matrix)
+  if (sl == S::ToVectorArray || sl == S::ToRowVectorArray ||
+      sl == S::ToArray2d) {
+    if (input.container != K::Matrix)
       throw std::invalid_argument("expected a matrix");
-    const bool columns = spec.slice == BuiltinSlice::ToVectorArray;
+    const bool columns = sl == S::ToVectorArray;
     const int64_t rows = input.dimensions[0], cols = input.dimensions[1];
-    const int64_t outer = columns ? cols : rows;
-    const int64_t width = columns ? rows : cols;
-    FunctionContainerKind leaf = columns ? FunctionContainerKind::Vector
-                                         : FunctionContainerKind::RowVector;
-    if (spec.slice == BuiltinSlice::ToArray2d)
-      leaf = FunctionContainerKind::Scalar;
+    const K leaf = sl == S::ToArray2d ? K::Scalar
+                   : columns          ? K::Vector
+                                      : K::RowVector;
     auto map = slice_identity_map(make_function_shape(
-        FunctionArgumentKind::Real, FunctionContainerKind::Array, leaf,
-        {outer, width}, input.storage_size));
+        A::Real, K::Array, leaf, {columns ? cols : rows, columns ? rows : cols},
+        input.storage_size));
     // Matrix inputs are column-major; outer-major column arrays share that
     // order while row arrays transpose.
     if (!columns) {
@@ -730,117 +710,93 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     }
     return map;
   }
-  if (spec.slice == BuiltinSlice::ToMatrix) {
+  if (sl == S::ToMatrix) {
     if (spec.arity == 1) {
-      if (input.container == FunctionContainerKind::Matrix)
-        return slice_identity_map(input);
-      if (input.container == FunctionContainerKind::Vector)
-        return slice_identity_map(slice_matrix_shape(FunctionArgumentKind::Real,
-                                                     input.storage_size, 1));
-      if (input.container == FunctionContainerKind::RowVector)
-        return slice_identity_map(slice_matrix_shape(FunctionArgumentKind::Real,
-                                                     1, input.storage_size));
-      const bool matrix_shaped_array =
-          input.container == FunctionContainerKind::Array &&
-          input.dimensions.size() == 2 &&
-          input.array_leaf != FunctionContainerKind::Matrix;
-      if (!matrix_shaped_array)
+      if (input.container == K::Matrix) return slice_identity_map(input);
+      if (input.container == K::Vector)
+        return slice_identity_map(mat_s(A::Real, input.storage_size, 1, false));
+      if (input.container == K::RowVector)
+        return slice_identity_map(mat_s(A::Real, 1, input.storage_size, false));
+      if (input.container != K::Array || input.dimensions.size() != 2 ||
+          input.array_leaf == K::Matrix)
         throw std::invalid_argument("cannot convert this shape to a matrix");
-      const bool vectors = input.array_leaf == FunctionContainerKind::Vector;
+      const bool vectors = input.array_leaf == K::Vector;
       const int64_t outer = input.dimensions[0];
       const int64_t width = outer == 0 ? 0 : input.dimensions[1];
       const int64_t rows = vectors ? width : outer;
-      const int64_t columns = vectors ? outer : width;
+      const int64_t cols = vectors ? outer : width;
       // Column vectors become columns; row vectors and scalar arrays become
       // rows. An empty outer array loses its suffix extent in Stan Math.
-      if (vectors)
-        return slice_identity_map(
-            slice_matrix_shape(FunctionArgumentKind::Real, rows, columns));
-      return slice_transpose_map(FunctionArgumentKind::Real, rows, columns);
+      return vectors ? slice_identity_map(mat_s(A::Real, rows, cols, false))
+                     : slice_transpose_map(A::Real, rows, cols);
     }
     if (!slice_flat_source(input))
       throw std::invalid_argument(
           "argument is not a vector, row vector, matrix, or "
           "one-dimensional array");
-    const bool array = input.container == FunctionContainerKind::Array;
+    const bool array = input.container == K::Array;
     const int64_t rows = indexes[0], columns = indexes[1];
     const bool column_major = spec.arity == 3 || indexes[2] != 0;
     // Stan Math leaves negative extents whose product still matches to
     // Eigen's undefined behavior; reject them as a size domain error.
     stanli::checks::check_nonnegative(function, "rows", rows);
     stanli::checks::check_nonnegative(function, "columns", columns);
-    if (!column_major && array)
-      stanli::checks::check_size_match("to_matrix", "rows * columns",
-                                       rows * columns, "matrix size",
-                                       input.storage_size);
-    else
-      stanli::checks::check_size_match(
-          array ? "to_matrix(array)" : "to_matrix(matrix)", "rows * columns",
-          rows * columns, "vector size", input.storage_size);
-    if (column_major)
-      return slice_identity_map(
-          slice_matrix_shape(FunctionArgumentKind::Real, rows, columns));
-    return slice_transpose_map(FunctionArgumentKind::Real, rows, columns);
+    const bool mat_sz = !column_major && array;
+    stanli::checks::check_size_match(
+        mat_sz ? "to_matrix"
+               : (array ? "to_matrix(array)" : "to_matrix(matrix)"),
+        "rows * columns", rows * columns,
+        mat_sz ? "matrix size" : "vector size", input.storage_size);
+    return column_major
+               ? slice_identity_map(mat_s(A::Real, rows, columns, false))
+               : slice_transpose_map(A::Real, rows, columns);
   }
-  if (spec.slice == BuiltinSlice::ToArray1d) {
-    const auto result_shape = [&](FunctionArgumentKind value) {
-      return make_function_shape(value, FunctionContainerKind::Array,
-                                 FunctionContainerKind::Scalar,
-                                 {input.storage_size}, input.storage_size);
+  if (sl == S::ToArray1d) {
+    const auto res = [&](A value) {
+      return slice_identity_map(make_function_shape(value, K::Array, K::Scalar,
+                                                    {input.storage_size},
+                                                    input.storage_size));
     };
-    if (input.container == FunctionContainerKind::Vector ||
-        input.container == FunctionContainerKind::RowVector ||
-        input.container == FunctionContainerKind::Matrix)
-      return slice_identity_map(result_shape(FunctionArgumentKind::Real));
-    if (input.container != FunctionContainerKind::Array ||
-        input.array_leaf != FunctionContainerKind::Scalar)
+    if (is_eigen_shape(input)) return res(A::Real);
+    if (input.container != K::Array || input.array_leaf != K::Scalar)
       throw std::invalid_argument(
           "argument is not a vector, row vector, matrix, or scalar array");
     // Stan flattens arrays row-major (leftmost index slowest), matching
     // outer-major storage directly.
-    return slice_identity_map(result_shape(input.value));
+    return res(input.value);
   }
-
-  if (spec.slice == BuiltinSlice::RepVector ||
-      spec.slice == BuiltinSlice::RepRowVector) {
-    if (input.container != FunctionContainerKind::Scalar)
+  if (sl == S::RepVector || sl == S::RepRowVector) {
+    if (input.container != K::Scalar)
       throw std::invalid_argument("needs a scalar fill value");
     const int64_t count = indexes[0];
     // Stan Math's rep_row_vector reuses rep_vector's own check name.
     stanli::checks::check_nonnegative("rep_vector", "n", count);
     return slice_strided_map(
         0, 0, count,
-        slice_vector_shape(FunctionArgumentKind::Real,
-                           spec.slice == BuiltinSlice::RepVector
-                               ? FunctionContainerKind::Vector
-                               : FunctionContainerKind::RowVector,
-                           count));
+        vec_s(A::Real, sl == S::RepVector ? K::Vector : K::RowVector, count));
   }
-  if (spec.slice == BuiltinSlice::RepMatrix) {
-    BuiltinSliceMap map;
+  if (sl == S::RepMatrix) {
     if (spec.arity == 3) {
-      if (input.container != FunctionContainerKind::Scalar)
+      if (input.container != K::Scalar)
         throw std::invalid_argument("needs a scalar fill value");
       const int64_t rows = indexes[0], columns = indexes[1];
       stanli::checks::check_nonnegative(function, "rows", rows);
       stanli::checks::check_nonnegative(function, "cols", columns);
-      auto res =
-          slice_matrix_shape(FunctionArgumentKind::Real, rows, columns, true);
+      auto res = mat_s(A::Real, rows, columns, true);
       const int64_t cnt = res.storage_size;
       return slice_strided_map(0, 0, cnt, std::move(res));
     }
     const int64_t count = indexes[0];
-    const bool by_rows = input.container == FunctionContainerKind::RowVector;
-    if (!by_rows && input.container != FunctionContainerKind::Vector)
+    const bool by_rows = input.container == K::RowVector;
+    if (!by_rows && input.container != K::Vector)
       throw std::invalid_argument("needs a vector or row vector");
     stanli::checks::check_nonnegative(function, by_rows ? "rows" : "cols",
                                       count);
-    const int64_t length = input.storage_size;
-    const int64_t rows = by_rows ? count : length;
-    const int64_t columns = by_rows ? length : count;
+    const int64_t rows = by_rows ? count : input.storage_size;
+    const int64_t columns = by_rows ? input.storage_size : count;
+    BuiltinSliceMap map;
     map.kind = BuiltinSliceMap::Kind::Gather;
-    map.result =
-        slice_matrix_shape(FunctionArgumentKind::Real, rows, columns, true);
+    map.result = mat_s(A::Real, rows, columns, true);
     map.count = map.result.storage_size;
     map.gather.reserve(static_cast<size_t>(map.count));
     // Column-major result: a column vector repeats across columns (source
@@ -849,7 +805,7 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       map.gather.push_back(by_rows ? cell / rows : cell % rows);
     return map;
   }
-  if (spec.slice == BuiltinSlice::RepArray) {
+  if (sl == S::RepArray) {
     static constexpr const char* kExtentNames[3][3] = {
         {"n", nullptr, nullptr},
         {"rows", "cols", nullptr},
@@ -866,17 +822,16 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       copies = checked_slice_product(copies, indexes[k]);
       dimensions.push_back(indexes[k]);
     }
-    if (input.container != FunctionContainerKind::Scalar)
+    if (input.container != K::Scalar)
       dimensions.insert(dimensions.end(), input.dimensions.begin(),
                         input.dimensions.end());
-    const FunctionContainerKind leaf =
-        input.container == FunctionContainerKind::Array ? input.array_leaf
-                                                        : input.container;
+    const K leaf =
+        input.container == K::Array ? input.array_leaf : input.container;
     const int64_t width = input.storage_size;
     BuiltinSliceMap map;
     map.count = checked_slice_product(copies, width);
-    map.result = make_function_shape(input.value, FunctionContainerKind::Array,
-                                     leaf, std::move(dimensions), map.count);
+    map.result = make_function_shape(input.value, K::Array, leaf,
+                                     std::move(dimensions), map.count);
     map.kind = BuiltinSliceMap::Kind::Gather;
     map.gather.reserve(static_cast<size_t>(map.count));
     // In outer-major storage the element tiles as whole chunks.
@@ -885,27 +840,23 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     return map;
   }
 
-  if (input.container != FunctionContainerKind::Matrix)
+  if (input.container != K::Matrix)
     throw std::invalid_argument("needs a matrix");
   const int64_t rows = input.dimensions[0], cols = input.dimensions[1];
-  BuiltinSliceMap map;
-  switch (spec.slice) {
-    case BuiltinSlice::Col: {
+  switch (sl) {
+    case S::Col: {
       const int64_t j = indexes[0];
       check_slice_index(function, j, cols, " for columns of j");
-      return slice_contig_map(
-          (j - 1) * rows, rows,
-          slice_vector_shape(input.value, FunctionContainerKind::Vector, rows));
+      return slice_contig_map((j - 1) * rows, rows,
+                              vec_s(input.value, K::Vector, rows));
     }
-    case BuiltinSlice::Row: {
+    case S::Row: {
       const int64_t i = indexes[0];
       check_slice_index(function, i, rows, " for rows of i");
-      return slice_strided_map(
-          i - 1, rows, cols,
-          slice_vector_shape(input.value, FunctionContainerKind::RowVector,
-                             cols));
+      return slice_strided_map(i - 1, rows, cols,
+                               vec_s(input.value, K::RowVector, cols));
     }
-    case BuiltinSlice::SubCol: {
+    case S::SubCol: {
       const int64_t i = indexes[0], j = indexes[1], count = indexes[2];
       check_slice_index(function, i, rows, " for rows of i");
       // Stan Math leaves a negative count to Eigen's undefined behavior;
@@ -915,12 +866,10 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
         check_slice_index(function, i + count - 1, rows,
                           " for rows of i+nrows-1");
       check_slice_index(function, j, cols, " for columns of j");
-      return slice_contig_map(
-          (j - 1) * rows + i - 1, count,
-          slice_vector_shape(input.value, FunctionContainerKind::Vector,
-                             count));
+      return slice_contig_map((j - 1) * rows + i - 1, count,
+                              vec_s(input.value, K::Vector, count));
     }
-    case BuiltinSlice::SubRow: {
+    case S::SubRow: {
       const int64_t i = indexes[0], j = indexes[1], count = indexes[2];
       check_slice_index(function, i, rows, " for rows of i");
       check_slice_index(function, j, cols, " for columns of j");
@@ -928,12 +877,10 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       if (count > 0)
         check_slice_index(function, j + count - 1, cols,
                           " for columns of j+ncols-1");
-      return slice_strided_map(
-          (j - 1) * rows + i - 1, rows, count,
-          slice_vector_shape(input.value, FunctionContainerKind::RowVector,
-                             count));
+      return slice_strided_map((j - 1) * rows + i - 1, rows, count,
+                               vec_s(input.value, K::RowVector, count));
     }
-    case BuiltinSlice::Block: {
+    case S::Block: {
       const int64_t i = indexes[0], j = indexes[1];
       const int64_t height = indexes[2], columns = indexes[3];
       stanli::checks::check_nonnegative(function, "nrows", height);
@@ -944,21 +891,20 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       check_slice_index(function, j, cols, " for columns of j");
       check_slice_index(function, j + columns - 1, cols,
                         " for columns of j+ncols-1");
+      BuiltinSliceMap map;
       map.kind = BuiltinSliceMap::Kind::Gather;
       map.count = height * columns;
       map.gather.reserve(static_cast<size_t>(map.count));
       for (int64_t c = 0; c < columns; ++c)
         for (int64_t k = 0; k < height; ++k)
           map.gather.push_back((j - 1 + c) * rows + i - 1 + k);
-      map.result = slice_matrix_shape(input.value, height, columns);
+      map.result = mat_s(input.value, height, columns, false);
       return map;
     }
-    case BuiltinSlice::Diagonal: {
+    case S::Diagonal: {
       const int64_t count = std::min(rows, cols);
-      return slice_strided_map(
-          0, rows + 1, count,
-          slice_vector_shape(input.value, FunctionContainerKind::Vector,
-                             count));
+      return slice_strided_map(0, rows + 1, count,
+                               vec_s(input.value, K::Vector, count));
     }
     default:
       break;
@@ -1073,118 +1019,110 @@ BuiltinGroupedDotMap builtin_grouped_dot_map(const BuiltinSpec& spec,
   };
   const AppendBlock a = eigen_block(lhs);
   const AppendBlock b = eigen_block(rhs);
+  const bool cols = spec.slice == BuiltinSlice::ColumnsDot;
   if (spec.arity == 2 && (a.rows != b.rows || a.columns != b.columns)) {
     // Stan Math's own size validation. The AoS reverse-mode overload the
     // model block instantiates passes "check_matching_dims" itself as
     // columns_dot_product's function name; rows_dot_product uses its own.
     throw std::invalid_argument(matrix_dims_mismatch_message(
-        spec.slice == BuiltinSlice::ColumnsDot ? "check_matching_dims"
-                                               : "rows_dot_product",
-        "v1", lhs, "v2", rhs));
+        cols ? "check_matching_dims" : "rows_dot_product", "v1", lhs, "v2",
+        rhs));
   }
-  BuiltinGroupedDotMap map;
-  if (spec.slice == BuiltinSlice::ColumnsDot) {
-    map.groups = a.columns;
-    map.width = a.rows;
-    map.group_stride = a.rows;
-    map.cell_stride = 1;
-    map.result =
-        slice_vector_shape(FunctionArgumentKind::Real,
-                           FunctionContainerKind::RowVector, map.groups);
-  } else {
-    map.groups = a.rows;
-    map.width = a.columns;
-    map.group_stride = 1;
-    map.cell_stride = a.rows;
-    map.result = slice_vector_shape(FunctionArgumentKind::Real,
-                                    FunctionContainerKind::Vector, map.groups);
-  }
-  return map;
+  const int64_t groups = cols ? a.columns : a.rows;
+  return {groups, cols ? a.rows : a.columns, cols ? a.rows : 1,
+          cols ? 1 : a.rows,
+          slice_vector_shape(FunctionArgumentKind::Real,
+                             cols ? FunctionContainerKind::RowVector
+                                  : FunctionContainerKind::Vector,
+                             groups)};
 }
 
 BuiltinMatrixMap builtin_matrix_map(
     const BuiltinSpec& spec, const std::vector<BuiltinArgumentShape>& shapes) {
-  if (spec.shape != BuiltinShapePolicy::MatrixOp ||
-      spec.matrix_op == BuiltinMatrixOp::None || shapes.size() != spec.arity)
+  using M = BuiltinMatrixOp;
+  using K = FunctionContainerKind;
+  using A = FunctionArgumentKind;
+  if (spec.shape != BuiltinShapePolicy::MatrixOp || spec.matrix_op == M::None ||
+      shapes.size() != spec.arity)
     throw std::invalid_argument("descriptor is not a matrix operation");
   const BuiltinArgumentShape& a = shapes[0];
-  const auto matrix_shape = [](int64_t rows, int64_t columns) {
-    return slice_matrix_shape(FunctionArgumentKind::Real, rows, columns, true);
+  const auto mat_s = [](int64_t rows, int64_t cols) {
+    return slice_matrix_shape(A::Real, rows, cols, true);
   };
-  const auto require_matrix = [&](const BuiltinArgumentShape& shape) {
-    if (shape.container != FunctionContainerKind::Matrix)
+  const auto vec_s = [](int64_t size) {
+    return slice_vector_shape(A::Real, K::Vector, size);
+  };
+  const auto req_mat = [&](const BuiltinArgumentShape& shape) {
+    if (shape.container != K::Matrix)
       throw std::invalid_argument("needs a matrix");
     return AppendBlock{shape.dimensions[0], shape.dimensions[1]};
   };
-  const auto require_square = [&](const BuiltinArgumentShape& shape) {
-    const AppendBlock block = require_matrix(shape);
+  const auto req_sq = [&](const BuiltinArgumentShape& shape) {
+    const AppendBlock block = req_mat(shape);
     if (block.rows != block.columns)
       throw std::invalid_argument("needs a square matrix");
     return block.rows;
   };
   BuiltinMatrixMap map;
-  switch (spec.matrix_op) {
-    case BuiltinMatrixOp::CholeskyDecompose:
-    case BuiltinMatrixOp::MatrixExp:
-    case BuiltinMatrixOp::Inverse:
-    case BuiltinMatrixOp::InverseSpd:
-    case BuiltinMatrixOp::EigenvectorsSym: {
-      const int64_t n = require_square(a);
+  const M op = spec.matrix_op;
+  switch (op) {
+    case M::CholeskyDecompose:
+    case M::MatrixExp:
+    case M::Inverse:
+    case M::InverseSpd:
+    case M::EigenvectorsSym: {
+      const int64_t n = req_sq(a);
       map.idata = {n};
-      map.result = matrix_shape(n, n);
-      if (spec.matrix_op == BuiltinMatrixOp::InverseSpd) map.active_variant = 1;
+      map.result = mat_s(n, n);
+      if (op == M::InverseSpd) map.active_variant = 1;
       return map;
     }
-    case BuiltinMatrixOp::LogDeterminant: {
-      map.idata = {require_square(a)};
+    case M::LogDeterminant:
+    case M::Determinant:
+    case M::LogDeterminantSpd:
+      map.idata = {req_sq(a)};
+      if (op != M::LogDeterminant) map.active_variant = kMatrixActiveForward;
       map.result = real_scalar_shape();
       return map;
-    }
-    case BuiltinMatrixOp::EigenvaluesSym: {
-      const int64_t n = require_square(a);
+    case M::EigenvaluesSym: {
+      const int64_t n = req_sq(a);
       map.idata = {n};
-      map.result = slice_vector_shape(FunctionArgumentKind::Real,
-                                      FunctionContainerKind::Vector, n);
+      map.result = vec_s(n);
       return map;
     }
-    case BuiltinMatrixOp::Crossprod:
-    case BuiltinMatrixOp::MultiplyLowerTriSelfTranspose: {
-      const AppendBlock block = require_matrix(a);
+    case M::Crossprod:
+    case M::MultiplyLowerTriSelfTranspose: {
+      const AppendBlock block = req_mat(a);
+      const int64_t n = op == M::Crossprod ? block.columns : block.rows;
       map.idata = {block.rows, block.columns};
-      const int64_t n = spec.matrix_op == BuiltinMatrixOp::Crossprod
-                            ? block.columns
-                            : block.rows;
-      map.result = matrix_shape(n, n);
+      map.result = mat_s(n, n);
       map.active_variant = 1;
       return map;
     }
-    case BuiltinMatrixOp::DiagMatrix: {
-      if (a.container != FunctionContainerKind::Vector &&
-          a.container != FunctionContainerKind::RowVector)
+    case M::DiagMatrix:
+      if (a.container != K::Vector && a.container != K::RowVector)
         throw std::invalid_argument("needs a vector");
-      map.result = matrix_shape(a.storage_size, a.storage_size);
+      map.result = mat_s(a.storage_size, a.storage_size);
       return map;
-    }
-    case BuiltinMatrixOp::AddDiag: {
-      const AppendBlock block = require_matrix(a);
+    case M::AddDiag: {
+      const AppendBlock block = req_mat(a);
       const BuiltinArgumentShape& d = shapes[1];
-      const bool scalar = d.container == FunctionContainerKind::Scalar;
-      if (!scalar && d.container != FunctionContainerKind::Vector &&
-          d.container != FunctionContainerKind::RowVector)
+      const bool scalar = d.container == K::Scalar;
+      if (!scalar && d.container != K::Vector && d.container != K::RowVector)
         throw std::invalid_argument("diagonal must be a scalar or vector");
       if (!scalar && d.storage_size != std::min(block.rows, block.columns))
         throw std::invalid_argument("diagonal length mismatch");
       map.idata = {block.rows, block.columns};
       map.variant = scalar ? 1 : 0;
-      map.result = matrix_shape(block.rows, block.columns);
+      map.result = mat_s(block.rows, block.columns);
       return map;
     }
-    case BuiltinMatrixOp::QuadForm:
-    case BuiltinMatrixOp::QuadFormSym: {
-      const int64_t n = require_square(a);
+    case M::QuadForm:
+    case M::QuadFormSym: {
+      const int64_t n = req_sq(a);
       const BuiltinArgumentShape& b = shapes[1];
-      const bool b_matrix = b.container == FunctionContainerKind::Matrix;
-      if (!b_matrix && b.container != FunctionContainerKind::Vector)
+      const bool b_matrix = b.container == K::Matrix;
+      if (!b_matrix && b.container != K::Vector)
         throw std::invalid_argument(
             "second argument is not a matrix or vector");
       const int64_t rb = b_matrix ? b.dimensions[0] : b.storage_size;
@@ -1198,191 +1136,147 @@ BuiltinMatrixMap builtin_matrix_map(
       // stan-math's other association of the same vector product.
       map.variant = b_matrix ? 0 : 1;
       map.active_variant = 2;
-      map.result = b_matrix ? matrix_shape(m, m) : real_scalar_shape();
+      map.result = b_matrix ? mat_s(m, m) : real_scalar_shape();
       return map;
     }
-    case BuiltinMatrixOp::Determinant:
-    case BuiltinMatrixOp::LogDeterminantSpd: {
-      map.idata = {require_square(a)};
-      map.active_variant = kMatrixActiveForward;
-      map.result = real_scalar_shape();
-      return map;
-    }
-    case BuiltinMatrixOp::Chol2inv:
-    case BuiltinMatrixOp::MatrixPower: {
-      const int64_t n = require_square(a);
+    case M::Chol2inv:
+    case M::MatrixPower: {
+      const int64_t n = req_sq(a);
       map.idata = {n};
       map.active_variant = kMatrixActiveForward;
-      map.result = matrix_shape(n, n);
+      map.result = mat_s(n, n);
       return map;
     }
-    case BuiltinMatrixOp::GeneralizedInverse:
-    case BuiltinMatrixOp::QrQ:
-    case BuiltinMatrixOp::QrR:
-    case BuiltinMatrixOp::QrThinQ:
-    case BuiltinMatrixOp::QrThinR: {
-      const AppendBlock block = require_matrix(a);
+    case M::GeneralizedInverse:
+    case M::QrQ:
+    case M::QrR:
+    case M::QrThinQ:
+    case M::QrThinR: {
+      const auto [m, n] = req_mat(a);
+      const int64_t k = std::min(m, n);
+      map.idata = {m, n};
+      map.active_variant = kMatrixActiveForward;
+      const int64_t rr = op == M::GeneralizedInverse ? n
+                         : op == M::QrThinR          ? k
+                                                     : m;
+      const int64_t rc = op == M::GeneralizedInverse || op == M::QrQ ? m
+                         : op == M::QrThinQ                          ? k
+                                                                     : n;
+      map.result = mat_s(rr, rc);
+      return map;
+    }
+    case M::Qr:
+    case M::QrThin:
+    case M::EigendecomposeSym:
+    case M::Svd:
+    case M::SingularValues:
+    case M::SvdU:
+    case M::SvdV: {
+      const AppendBlock block = op == M::EigendecomposeSym
+                                    ? AppendBlock{req_sq(a), req_sq(a)}
+                                    : req_mat(a);
       const int64_t m = block.rows, n = block.columns, k = std::min(m, n);
       map.idata = {m, n};
       map.active_variant = kMatrixActiveForward;
-      switch (spec.matrix_op) {
-        case BuiltinMatrixOp::GeneralizedInverse:
-          map.result = matrix_shape(n, m);
-          break;
-        case BuiltinMatrixOp::QrQ:
-          map.result = matrix_shape(m, m);
-          break;
-        case BuiltinMatrixOp::QrR:
-          map.result = matrix_shape(m, n);
-          break;
-        case BuiltinMatrixOp::QrThinQ:
-          map.result = matrix_shape(m, k);
-          break;
-        default:
-          map.result = matrix_shape(k, n);
-          break;
-      }
-      return map;
-    }
-    case BuiltinMatrixOp::Qr:
-    case BuiltinMatrixOp::QrThin:
-    case BuiltinMatrixOp::EigendecomposeSym:
-    case BuiltinMatrixOp::Svd:
-    case BuiltinMatrixOp::SingularValues:
-    case BuiltinMatrixOp::SvdU:
-    case BuiltinMatrixOp::SvdV: {
-      const AppendBlock block =
-          spec.matrix_op == BuiltinMatrixOp::EigendecomposeSym
-              ? AppendBlock{require_square(a), require_square(a)}
-              : require_matrix(a);
-      const int64_t m = block.rows, n = block.columns, k = std::min(m, n);
-      map.idata = {m, n};
-      map.active_variant = kMatrixActiveForward;
-      const auto vector_shape = [](int64_t size) {
-        return slice_vector_shape(FunctionArgumentKind::Real,
-                                  FunctionContainerKind::Vector, size);
-      };
       // Stan Math returns every result empty for an empty argument.
       const bool empty = m == 0 || n == 0;
-      const auto mat = [&](int64_t rows, int64_t columns) {
-        return empty ? matrix_shape(0, 0) : matrix_shape(rows, columns);
+      const auto mat = [&](int64_t r, int64_t c) {
+        return empty ? mat_s(0, 0) : mat_s(r, c);
       };
-      const auto vec = [&](int64_t size) {
-        return vector_shape(empty ? 0 : size);
-      };
-      switch (spec.matrix_op) {
-        case BuiltinMatrixOp::Qr:
-          map.parts = {mat(m, m), mat(m, n)};
-          break;
-        case BuiltinMatrixOp::QrThin:
-          map.parts = {mat(m, k), mat(k, n)};
-          break;
-        case BuiltinMatrixOp::EigendecomposeSym:
-          map.parts = {mat(n, n), vec(n)};
-          break;
-        case BuiltinMatrixOp::Svd:
-          map.parts = {mat(m, k), vec(k), mat(n, k)};
-          break;
-        case BuiltinMatrixOp::SingularValues:
-          map.parts = {mat(m, k), vec(k), mat(n, k)};
+      const auto vec = [&](int64_t sz) { return vec_s(empty ? 0 : sz); };
+      if (op == M::Qr) {
+        map.parts = {mat(m, m), mat(m, n)};
+      } else if (op == M::QrThin) {
+        map.parts = {mat(m, k), mat(k, n)};
+      } else if (op == M::EigendecomposeSym) {
+        map.parts = {mat(n, n), vec(n)};
+      } else {
+        map.parts = {mat(m, k), vec(k), mat(n, k)};
+        if (op == M::SingularValues) {
           map.variant = kSvdModeValues;
           map.select_part = 1;
-          break;
-        case BuiltinMatrixOp::SvdU:
-          map.parts = {mat(m, k), vec(k), mat(n, k)};
+        } else if (op == M::SvdU) {
           map.variant = kSvdModeU;
           map.select_part = 0;
-          break;
-        default:
-          map.parts = {mat(m, k), vec(k), mat(n, k)};
+        } else if (op == M::SvdV) {
           map.variant = kSvdModeV;
           map.select_part = 2;
-          break;
+        }
       }
       int64_t total = 0;
       for (const BuiltinArgumentShape& part : map.parts)
         total += part.storage_size;
-      map.result = vector_shape(total);
+      map.result = vec_s(total);
       return map;
     }
-    case BuiltinMatrixOp::MatrixExpMultiply:
-    case BuiltinMatrixOp::ScaleMatrixExpMultiply: {
-      const bool scaled =
-          spec.matrix_op == BuiltinMatrixOp::ScaleMatrixExpMultiply;
-      const AppendBlock block_a = require_matrix(shapes[scaled ? 1 : 0]);
-      const AppendBlock block_b = require_matrix(shapes[scaled ? 2 : 1]);
-      map.idata = {block_a.rows, block_a.columns, block_b.rows,
-                   block_b.columns};
+    case M::MatrixExpMultiply:
+    case M::ScaleMatrixExpMultiply: {
+      const bool scaled = op == M::ScaleMatrixExpMultiply;
+      const auto [ar, ac] = req_mat(shapes[scaled ? 1 : 0]);
+      const auto [br, bc] = req_mat(shapes[scaled ? 2 : 1]);
+      map.idata = {ar, ac, br, bc};
       map.active_variant = kMatrixActiveForward;
-      map.result = matrix_shape(block_a.rows, block_b.columns);
+      map.result = mat_s(ar, bc);
       return map;
     }
-    case BuiltinMatrixOp::TraceDot:
-    case BuiltinMatrixOp::Trace:
-    case BuiltinMatrixOp::Norm1:
-    case BuiltinMatrixOp::Norm2:
-    case BuiltinMatrixOp::Distance:
-    case BuiltinMatrixOp::IncBeta:
-    case BuiltinMatrixOp::InvIncBeta:
-    case BuiltinMatrixOp::Hypergeometric2F1:
-    case BuiltinMatrixOp::Hypergeometric3F2:
-    case BuiltinMatrixOp::HypergeometricPFq: {
-      if (spec.matrix_op == BuiltinMatrixOp::TraceDot) {
-        const AppendBlock lhs = require_matrix(a);
-        const AppendBlock rhs = require_matrix(shapes[1]);
-        map.idata = {lhs.rows, lhs.columns, rhs.rows, rhs.columns};
-      }
-      if (spec.matrix_op == BuiltinMatrixOp::Trace) {
-        const AppendBlock m = require_matrix(a);
-        map.idata = {m.rows, m.columns};
+    case M::TraceDot:
+    case M::Trace:
+    case M::Norm1:
+    case M::Norm2:
+    case M::Distance:
+    case M::IncBeta:
+    case M::InvIncBeta:
+    case M::Hypergeometric2F1:
+    case M::Hypergeometric3F2:
+    case M::HypergeometricPFq: {
+      if (op == M::TraceDot) {
+        const auto [lr, lc] = req_mat(a);
+        const auto [rr, rc] = req_mat(shapes[1]);
+        map.idata = {lr, lc, rr, rc};
+      } else if (op == M::Trace) {
+        const auto [mr, mc] = req_mat(a);
+        map.idata = {mr, mc};
       }
       map.active_variant = kMatrixActiveForward;
       map.result = real_scalar_shape();
       return map;
     }
-    case BuiltinMatrixOp::LogMix: {
-      const BuiltinArgumentShape& lambda = shapes[1];
-      const bool nested =
-          lambda.container == FunctionContainerKind::Array &&
-          lambda.array_depth == 1 &&
-          (lambda.array_leaf == FunctionContainerKind::Vector ||
-           lambda.array_leaf == FunctionContainerKind::RowVector);
-      if (!nested && lambda.container != FunctionContainerKind::Vector &&
-          lambda.container != FunctionContainerKind::RowVector &&
-          !(lambda.container == FunctionContainerKind::Array &&
-            lambda.array_depth == 1 &&
-            lambda.array_leaf == FunctionContainerKind::Scalar))
+    case M::LogMix: {
+      const BuiltinArgumentShape& lam = shapes[1];
+      const bool vec_arr =
+          lam.container == K::Array && lam.array_depth == 1 &&
+          (lam.array_leaf == K::Vector || lam.array_leaf == K::RowVector);
+      if (!vec_arr && lam.container != K::Vector &&
+          lam.container != K::RowVector &&
+          !(lam.container == K::Array && lam.array_depth == 1 &&
+            lam.array_leaf == K::Scalar))
         throw std::invalid_argument("second argument is not a vector");
-      map.idata = nested ? std::vector<int64_t>{lambda.dimensions[0],
-                                                lambda.dimensions[1]}
-                         : std::vector<int64_t>{-1, lambda.storage_size};
+      map.idata =
+          vec_arr ? std::vector<int64_t>{lam.dimensions[0], lam.dimensions[1]}
+                  : std::vector<int64_t>{-1, lam.storage_size};
       map.active_variant = kMatrixActiveForward;
       map.result = real_scalar_shape();
       return map;
     }
-    case BuiltinMatrixOp::HmmMarginal:
-    case BuiltinMatrixOp::HmmHiddenStateProb: {
-      const AppendBlock omega = require_matrix(a);
-      map.idata = {omega.rows, omega.columns};
+    case M::HmmMarginal:
+    case M::HmmHiddenStateProb: {
+      const auto [wr, wc] = req_mat(a);
+      map.idata = {wr, wc};
       map.active_variant = kMatrixActiveForward;
-      map.result = spec.matrix_op == BuiltinMatrixOp::HmmMarginal
-                       ? real_scalar_shape()
-                       : matrix_shape(omega.rows, omega.columns);
+      map.result = op == M::HmmMarginal ? real_scalar_shape() : mat_s(wr, wc);
       return map;
     }
-    case BuiltinMatrixOp::Quantile: {
-      const BuiltinArgumentShape& probabilities = shapes[1];
-      const bool many = probabilities.container == FunctionContainerKind::Array;
+    case M::Quantile: {
+      const BuiltinArgumentShape& probs = shapes[1];
+      const bool many = probs.container == K::Array;
       map.idata = {many ? 1 : 0};
-      map.result = many ? make_function_shape(FunctionArgumentKind::Real,
-                                              FunctionContainerKind::Array,
-                                              FunctionContainerKind::Scalar,
-                                              {probabilities.storage_size},
-                                              probabilities.storage_size)
-                        : real_scalar_shape();
+      map.result =
+          many ? make_function_shape(A::Real, K::Array, K::Scalar,
+                                     {probs.storage_size}, probs.storage_size)
+               : real_scalar_shape();
       return map;
     }
-    case BuiltinMatrixOp::None:
+    case M::None:
       break;
   }
   throw std::invalid_argument("descriptor is not a matrix operation");

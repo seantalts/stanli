@@ -96,23 +96,25 @@ struct Buf {
     u64le(lo);
     u64le(hi);
   }
-  void local_get(uint32_t l) {
-    u8(0x20);
-    uleb(l);
-  }
-  void local_set(uint32_t l) {
-    u8(0x21);
-    uleb(l);
-  }
-  void mem(uint8_t op, uint32_t align, uint32_t off) {
+  void op_uleb(uint8_t op, uint32_t x) {
     u8(op);
-    uleb(align);
+    uleb(x);
+  }
+  void local_get(uint32_t l) { op_uleb(0x20, l); }
+  void local_set(uint32_t l) { op_uleb(0x21, l); }
+  void br(uint32_t d) { op_uleb(0x0C, d); }
+  void mem(uint8_t op, uint32_t align, uint32_t off) {
+    op_uleb(op, align);
     uleb(off);
   }
   void simd_mem(uint32_t op, uint32_t off) {
     simd(op);
     uleb(4);
     uleb(off);
+  }
+  void simd_lane(uint32_t op, uint8_t lane) {
+    simd(op);
+    u8(lane);
   }
 };
 
@@ -225,6 +227,7 @@ class FnEmitter {
   void round(const Inst& in);
   void edge_moves(const Function::Edge& e);
   void emit_ret(const Inst& term);
+  const Inst& emit_body(uint32_t b);
   void structured();
   void dispatch();
 };
@@ -237,16 +240,18 @@ bool FnEmitter::run(Buf& body, uint32_t* frame_bytes, WasmModule& stats,
   // The sum is 64-bit and checked: each alloca may take up to
   // kMaxFrameBytes, so four of them would wrap a 32-bit total to 0, giving
   // a later alloca the first one's offset and the host a 0-byte frame.
+  auto fail_run = [&](const std::string& m) {
+    if (err) *err = m;
+    return false;
+  };
   alloca_off_.assign(f_.insts.size(), 0);
   uint64_t frame = 0;
   for (uint32_t v = 0; v < f_.insts.size(); ++v) {
     const Inst& in = f_.insts[v];
     if (in.op != Op::Alloca) continue;
     frame = (frame + in.b - 1) / in.b * in.b;
-    if (frame + in.a > kMaxFrameBytes) {
-      if (err) *err = "stack frame larger than 1 GiB";
-      return false;
-    }
+    if (frame + in.a > kMaxFrameBytes)
+      return fail_run("stack frame larger than 1 GiB");
     alloca_off_[v] = (uint32_t)frame;
     frame += in.a;
   }
@@ -265,10 +270,7 @@ bool FnEmitter::run(Buf& body, uint32_t* frame_bytes, WasmModule& stats,
     structured();
   out_.u8(0x00);  // unreachable: every path has returned
   out_.u8(0x0B);
-  if (!err_.empty()) {
-    if (err) *err = err_;
-    return false;
-  }
+  if (!err_.empty()) return fail_run(err_);
   Buf decl;
   uint32_t groups = 0;
   for (int g = 0; g < 4; ++g) groups += group_count_[g] != 0;
@@ -281,13 +283,10 @@ bool FnEmitter::run(Buf& body, uint32_t* frame_bytes, WasmModule& stats,
   // The JavaScript API's limit on one function body (V8 and SpiderMonkey
   // refuse a module with a larger one).
   constexpr size_t kMaxBody = 7654321;
-  if (decl.b.size() + out_.b.size() > kMaxBody) {
-    if (err)
-      *err = "function body of " +
-             std::to_string(decl.b.size() + out_.b.size()) +
-             " bytes is over the WebAssembly limit of 7654321";
-    return false;
-  }
+  if (decl.b.size() + out_.b.size() > kMaxBody)
+    return fail_run("function body of " +
+                    std::to_string(decl.b.size() + out_.b.size()) +
+                    " bytes is over the WebAssembly limit of 7654321");
   body.uleb(decl.b.size() + out_.b.size());
   body.append(decl);
   body.append(out_);
@@ -528,39 +527,31 @@ void FnEmitter::binary(const Inst& in) {
   }
   get(in.a);
   get(in.b);
+  const size_t i = static_cast<size_t>((int)in.op - (int)Op::Add);
   switch (t) {
     case Type::I32: {
-      static const uint8_t ops[] = {0x6A, 0x6B, 0x6C, 0,    0x71,
-                                    0x72, 0x73, 0x74, 0x76, 0x75};
-      out_.u8(ops[(int)in.op - (int)Op::Add]);
-      return;
+      static constexpr uint8_t kOps[] = {0x6A, 0x6B, 0x6C, 0,    0x71,
+                                         0x72, 0x73, 0x74, 0x76, 0x75};
+      return out_.u8(kOps[i]);
     }
     case Type::I64: {
-      static const uint8_t ops[] = {0x7C, 0x7D, 0x7E, 0,    0x83,
-                                    0x84, 0x85, 0x86, 0x88, 0x87};
-      out_.u8(ops[(int)in.op - (int)Op::Add]);
-      return;
+      static constexpr uint8_t kOps[] = {0x7C, 0x7D, 0x7E, 0,    0x83,
+                                         0x84, 0x85, 0x86, 0x88, 0x87};
+      return out_.u8(kOps[i]);
     }
     case Type::F64: {
-      static const uint8_t ops[] = {0xA0, 0xA1, 0xA2, 0xA3};
-      out_.u8(ops[(int)in.op - (int)Op::Add]);
-      return;
+      static constexpr uint8_t kOps[] = {0xA0, 0xA1, 0xA2, 0xA3};
+      return out_.u8(kOps[i]);
     }
     case Type::F64V: {
-      static const uint32_t ops[] = {240, 241, 242, 243};
-      out_.simd(ops[(int)in.op - (int)Op::Add]);
-      return;
+      static constexpr uint32_t kOps[] = {240, 241, 242, 243};
+      return out_.simd(kOps[i]);
     }
     default: {  // I64V, MV
       static constexpr uint32_t kOps[] = {206, 209, 0, 0, 78, 80, 81};
-      const size_t i = static_cast<size_t>((int)in.op - (int)Op::Add);
-      if (i < 7 && kOps[i]) {
-        out_.simd(kOps[i]);
-        return;
-      }
+      if (i < 7 && kOps[i]) return out_.simd(kOps[i]);
       fail(std::string("no WebAssembly form for ") + op_name(in.op) + " " +
            type_name(t));
-      return;
     }
   }
 }
@@ -600,45 +591,42 @@ void FnEmitter::int_div(const Inst& in) {
 // Round half away from zero: t = trunc(x); |x - t| >= 0.5 ? t + copysign(1,
 // x) : t. x - t is exact, and so is t + 1 wherever |x - t| can be 0.5.
 void FnEmitter::round(const Inst& in) {
-  if (in.type == Type::F64) {
+  const bool v = in.type == Type::F64V;
+  const uint32_t tmp = v ? tmp_v128_ : tmp_f64_;
+  constexpr uint64_t kSign = 0x8000000000000000ull,
+                     kOne = 0x3FF0000000000000ull,
+                     kHalf = 0x3FE0000000000000ull;
+  auto emit_fw = [&](uint8_t s, uint32_t w) { v ? out_.simd(w) : out_.u8(s); };
+  auto emit_k = [&](uint64_t bits) {
+    if (v)
+      out_.v128c(bits, bits);
+    else
+      out_.f64c(bits);
+  };
+  get(in.a);
+  emit_fw(0x9D, 122);  // trunc
+  out_.local_set(tmp);
+  out_.local_get(tmp);
+  if (v) {
     get(in.a);
-    out_.u8(0x9D);  // f64.trunc
-    out_.local_set(tmp_f64_);
-    out_.local_get(tmp_f64_);
-    out_.f64c(0x3FF0000000000000ull);
+    emit_k(kSign);
+    out_.simd(78);  // and
+    emit_k(kOne);
+    out_.simd(80);  // or: copysign(1, x)
+  } else {
+    emit_k(kOne);
     get(in.a);
     out_.u8(0xA6);  // f64.copysign
-    out_.u8(0xA0);
-    out_.local_get(tmp_f64_);
-    get(in.a);
-    out_.local_get(tmp_f64_);
-    out_.u8(0xA1);
-    out_.u8(0x99);  // f64.abs
-    out_.f64c(0x3FE0000000000000ull);
-    out_.u8(0x66);  // f64.ge
-    out_.u8(0x1B);
-    return;
   }
-  const uint64_t sign = 0x8000000000000000ull, one = 0x3FF0000000000000ull,
-                 half = 0x3FE0000000000000ull;
+  emit_fw(0xA0, 240);  // add
+  out_.local_get(tmp);
   get(in.a);
-  out_.simd(122);  // f64x2.trunc
-  out_.local_set(tmp_v128_);
-  out_.local_get(tmp_v128_);
-  get(in.a);
-  out_.v128c(sign, sign);
-  out_.simd(78);  // and
-  out_.v128c(one, one);
-  out_.simd(80);   // or: copysign(1, x)
-  out_.simd(240);  // f64x2.add
-  out_.local_get(tmp_v128_);
-  get(in.a);
-  out_.local_get(tmp_v128_);
-  out_.simd(241);
-  out_.simd(236);  // f64x2.abs
-  out_.v128c(half, half);
-  out_.simd(76);  // f64x2.ge
-  out_.simd(82);  // bitselect
+  out_.local_get(tmp);
+  emit_fw(0xA1, 241);  // sub
+  emit_fw(0x99, 236);  // abs
+  emit_k(kHalf);
+  emit_fw(0x66, 76);  // ge
+  emit_fw(0x1B, 82);  // select / bitselect
 }
 
 void FnEmitter::unary(const Inst& in) {
@@ -659,21 +647,11 @@ void FnEmitter::unary(const Inst& in) {
   get(in.a);
   const int idx = (int)in.op - (int)Op::Neg;
   if (idx >= 0 && idx < 8) {
-    if (t == Type::F64) {
-      static constexpr uint8_t kF64[] = {0x9A, 0x99, 0x9F, 0x9C,
-                                         0x9B, 0x9D, 0,    0x9E};
-      if (kF64[idx]) {
-        out_.u8(kF64[idx]);
-        return;
-      }
-    } else if (t == Type::F64V) {
-      static constexpr uint32_t kF64V[] = {237, 236, 239, 117,
-                                           116, 122, 0,   148};
-      if (kF64V[idx]) {
-        out_.simd(kF64V[idx]);
-        return;
-      }
-    }
+    static constexpr uint8_t kF64[] = {0x9A, 0x99, 0x9F, 0x9C,
+                                       0x9B, 0x9D, 0,    0x9E};
+    static constexpr uint32_t kF64V[] = {237, 236, 239, 117, 116, 122, 0, 148};
+    if (t == Type::F64 && kF64[idx]) return out_.u8(kF64[idx]);
+    if (t == Type::F64V && kF64V[idx]) return out_.simd(kF64V[idx]);
   }
   fail(std::string("no WebAssembly form for ") + op_name(in.op) + " " +
        type_name(t));
@@ -684,36 +662,30 @@ void FnEmitter::cmp(const Inst& in) {
   const Cond c = (Cond)in.aux;
   if (st == Type::F64 || st == Type::F64V) {
     const bool v = st == Type::F64V;
+    auto emit_fw = [&](uint8_t s, uint32_t w) {
+      v ? out_.simd(w) : out_.u8(s);
+    };
     if (c == Cond::Ord || c == Cond::Uno) {
       // Ord: a == a && b == b; Uno: a != a || b != b.
       const bool ord = c == Cond::Ord;
       for (uint32_t x : {in.a, in.b}) {
         get(x);
         get(x);
-        if (v)
-          out_.simd(ord ? 71 : 72);
-        else
-          out_.u8(ord ? 0x61 : 0x62);
+        emit_fw(ord ? 0x61 : 0x62, ord ? 71 : 72);
       }
-      if (v)
-        out_.simd(ord ? 78 : 80);
-      else
-        out_.u8(ord ? 0x71 : 0x72);
+      emit_fw(ord ? 0x71 : 0x72, ord ? 78 : 80);
       return;
     }
     get(in.a);
     get(in.b);
     // Eq, Ne, Lt, Le, Gt, Ge
-    static const uint8_t s[] = {0x61, 0x62, 0x63, 0x65, 0x64, 0x66};
-    static const uint32_t w[] = {71, 72, 73, 75, 74, 76};
+    static constexpr uint8_t s[] = {0x61, 0x62, 0x63, 0x65, 0x64, 0x66};
+    static constexpr uint32_t w[] = {71, 72, 73, 75, 74, 76};
     if ((int)c > (int)Cond::Ge) {
       fail("unsigned compare of f64");
       return;
     }
-    if (v)
-      out_.simd(w[(int)c]);
-    else
-      out_.u8(s[(int)c]);
+    emit_fw(s[(int)c], w[(int)c]);
     return;
   }
   get(in.a);
@@ -732,6 +704,23 @@ void FnEmitter::cmp(const Inst& in) {
 
 void FnEmitter::inst(uint32_t id) {
   const Inst& in = f_.insts[id];
+  const bool dead = local_[id] == kNone;
+  if (dead && ((is_pure(in.op) && in.op != Op::Fma) || in.op == Op::Alloca))
+    return;
+  auto emit_mem = [&](bool ld, int g, uint32_t off) {
+    if (in.op == Op::Load8Z || in.op == Op::Store8) {
+      out_.mem(ld ? 0x2D : 0x3A, 0, off);
+    } else if (in.op == Op::Load16Z || in.op == Op::Store16) {
+      out_.mem(ld ? 0x2F : 0x3B, 1, off);
+    } else if (g < 3) {
+      static constexpr uint8_t kLd[3] = {0x28, 0x29, 0x2B};
+      static constexpr uint8_t kSt[3] = {0x36, 0x37, 0x39};
+      static constexpr uint32_t kAl[3] = {2, 3, 3};
+      out_.mem(ld ? kLd[g] : kSt[g], kAl[g], off);
+    } else {
+      out_.simd_mem(ld ? 0 : 11, off);
+    }
+  };
   switch (in.op) {
     case Op::Param:
     case Op::ConstI32:
@@ -748,7 +737,6 @@ void FnEmitter::inst(uint32_t id) {
     case Op::Shl:
     case Op::Lshr:
     case Op::Ashr:
-      if (local_[id] == kNone) return;  // dead and pure
       binary(in);
       break;
     case Op::Neg:
@@ -759,25 +747,25 @@ void FnEmitter::inst(uint32_t id) {
     case Op::Trunc:
     case Op::Round:
     case Op::RoundEven:
-      if (local_[id] == kNone) return;
       unary(in);
       break;
     case Op::Fma:
       fail("internal: Fma survived legalization");
       return;
     case Op::Cmp:
-      if (local_[id] == kNone) return;
       cmp(in);
       break;
     case Op::Select:
-      if (local_[id] == kNone) return;
+    case Op::Vselect:
       get(in.b);
       get(in.c);
       get(in.a);
-      out_.u8(0x1B);
+      if (in.op == Op::Select)
+        out_.u8(0x1B);
+      else
+        out_.simd(82);
       break;
     case Op::Bitcast: {
-      if (local_[id] == kNone) return;
       get(in.a);
       const Type from = f_.insts[in.a].type;
       if (in.type == Type::I64 && from == Type::F64)
@@ -791,7 +779,6 @@ void FnEmitter::inst(uint32_t id) {
     case Op::Narrow:
     case Op::I32ToF64:
     case Op::I64ToF64:
-      if (local_[id] == kNone) return;
       get(in.a);
       out_.u8(in.op == Op::Sext       ? 0xAC
               : in.op == Op::Zext     ? 0xAD
@@ -803,11 +790,9 @@ void FnEmitter::inst(uint32_t id) {
     case Op::F64ToI64: {
       // NaN and out-of-range inputs give MIN: the saturating truncation
       // where the input is in range, else MIN.
-      if (local_[id] == kNone) return;
       const bool w = in.op == Op::F64ToI64;
       get(in.a);
-      out_.u8(0xFC);
-      out_.uleb(w ? 6 : 2);  // i64/i32.trunc_sat_f64_s
+      out_.op_uleb(0xFC, w ? 6 : 2);  // i64/i32.trunc_sat_f64_s
       if (w)
         out_.i64c(INT64_MIN);
       else
@@ -827,18 +812,7 @@ void FnEmitter::inst(uint32_t id) {
     case Op::Load16Z: {
       uint32_t off;
       addr(in, &off);
-      const int g = group(in.type);
-      if (in.op == Op::Load8Z) {
-        out_.mem(0x2D, 0, off);
-      } else if (in.op == Op::Load16Z) {
-        out_.mem(0x2F, 1, off);
-      } else if (g < 3) {
-        static constexpr uint8_t kOp[3] = {0x28, 0x29, 0x2B};
-        static constexpr uint32_t kAlign[3] = {2, 3, 3};
-        out_.mem(kOp[g], kAlign[g], off);
-      } else {
-        out_.simd_mem(0, off);
-      }
+      emit_mem(true, group(in.type), off);
       break;
     }
     case Op::Store:
@@ -847,22 +821,10 @@ void FnEmitter::inst(uint32_t id) {
       uint32_t off;
       addr(in, &off);
       get(in.c);
-      const int g = group(f_.insts[in.c].type);
-      if (in.op == Op::Store8) {
-        out_.mem(0x3A, 0, off);
-      } else if (in.op == Op::Store16) {
-        out_.mem(0x3B, 1, off);
-      } else if (g < 3) {
-        static constexpr uint8_t kOp[3] = {0x36, 0x37, 0x39};
-        static constexpr uint32_t kAlign[3] = {2, 3, 3};
-        out_.mem(kOp[g], kAlign[g], off);
-      } else {
-        out_.simd_mem(11, off);
-      }
+      emit_mem(false, group(f_.insts[in.c].type), off);
       return;
     }
     case Op::Alloca:
-      if (local_[id] == kNone) return;
       out_.local_get(frame_local_);
       if (alloca_off_[id]) {
         out_.i32c((int32_t)alloca_off_[id]);
@@ -880,40 +842,32 @@ void FnEmitter::inst(uint32_t id) {
       const void* target = f_.call_target(in);
       out_.i32c((int32_t)(o_.table_index ? o_.table_index(target, o_.user)
                                          : (uint32_t)(uintptr_t)target));
-      out_.u8(0x11);  // call_indirect
-      out_.uleb(types_.index(wasm_type(sig, false)));
-      out_.u8(0x00);  // table 0
+      out_.op_uleb(0x11, types_.index(wasm_type(sig, false)));  // call_indirect
+      out_.u8(0x00);                                            // table 0
       if (in.type == Type::Void) return;
       if (sig.ptr_ret) out_.u8(0xAD);
       break;
     }
     case Op::Vsplat:
-      if (local_[id] == kNone) return;
       get(in.a);
       out_.simd(in.type == Type::F64V ? 20 : 18);
       break;
     case Op::Vextract:
-      if (local_[id] == kNone) return;
       get(in.a);
-      out_.simd(in.type == Type::F64 ? 33 : 29);
-      out_.u8(in.aux);
+      out_.simd_lane(in.type == Type::F64 ? 33 : 29, in.aux);
       break;
     case Op::Vinsert:
-      if (local_[id] == kNone) return;
       get(in.a);
       get(in.b);
-      out_.simd(in.type == Type::F64V ? 34 : 30);
-      out_.u8(in.aux);
+      out_.simd_lane(in.type == Type::F64V ? 34 : 30, in.aux);
       break;
     case Op::Vgather: {
       const int32_t disp = (int32_t)in.c;
-      out_.simd(12);  // v128.const 0
-      for (int k = 0; k < 16; ++k) out_.u8(0);
+      out_.v128c(0, 0);
       for (int l = 0; l < 2; ++l) {
         get(in.a);
         get(in.b);
-        out_.simd(29);  // i64x2.extract_lane
-        out_.u8((uint8_t)l);
+        out_.simd_lane(29, (uint8_t)l);  // i64x2.extract_lane
         if (in.aux > 0) {
           out_.i64c(in.aux);
           out_.u8(0x86);  // i64.shl
@@ -921,40 +875,28 @@ void FnEmitter::inst(uint32_t id) {
         out_.u8(0x7C);  // i64.add
         if (disp != 0) {
           out_.i64c((int64_t)disp);
-          out_.u8(0x7C);  // i64.add
+          out_.u8(0x7C);
         }
         out_.u8(0xA7);  // i32.wrap_i64
         out_.mem(in.type == Type::F64V ? 0x2B : 0x29, 3, 0);
-        out_.simd(in.type == Type::F64V ? 34 : 30);  // replace_lane
-        out_.u8((uint8_t)l);
+        out_.simd_lane(in.type == Type::F64V ? 34 : 30, (uint8_t)l);
       }
-      if (local_[id] == kNone) {
+      if (dead) {
         out_.u8(0x1A);  // drop unused result after executing loads
         return;
       }
       break;
     }
-    case Op::Vselect:
-      if (local_[id] == kNone) return;
-      get(in.b);
-      get(in.c);
-      get(in.a);
-      out_.simd(82);
-      break;
     case Op::Vhadd:
-      if (local_[id] == kNone) return;
       get(in.a);
-      out_.simd(33);
-      out_.u8(0);
+      out_.simd_lane(33, 0);
       get(in.a);
-      out_.simd(33);
-      out_.u8(1);
+      out_.simd_lane(33, 1);
       out_.u8(0xA0);
       break;
     case Op::Vany:
     case Op::Vall:
     case Op::Vmovemask:
-      if (local_[id] == kNone) return;
       get(in.a);
       out_.simd(in.op == Op::Vany ? 83 : in.op == Op::Vall ? 195 : 196);
       break;
@@ -962,7 +904,6 @@ void FnEmitter::inst(uint32_t id) {
       get(in.a);
       out_.u8(0x04);
       out_.u8(0x40);
-      // The function's WebAssembly result: a pointer result is an i32.
       if (f_.sig.ret == Type::I64 && !f_.sig.ptr_ret)
         out_.i64c((int64_t)(int32_t)in.b);
       else
@@ -986,6 +927,12 @@ void FnEmitter::edge_moves(const Function::Edge& e) {
   const std::vector<uint32_t>& ps = f_.blocks[e.block].params;
   for (uint32_t i = 0; i < e.n; ++i) get(e.args[i]);
   for (uint32_t i = e.n; i-- > 0;) set(ps[i]);
+}
+
+const Inst& FnEmitter::emit_body(uint32_t b) {
+  const std::vector<uint32_t>& is = f_.blocks[b].insts;
+  for (size_t i = 0; i + 1 < is.size(); ++i) inst(is[i]);
+  return f_.insts[is.back()];
 }
 
 void FnEmitter::emit_ret(const Inst& term) {
@@ -1037,9 +984,7 @@ void FnEmitter::structured() {
         break;
       }
       case Body: {
-        const std::vector<uint32_t>& is = f_.blocks[t.a].insts;
-        for (size_t i = 0; i + 1 < is.size(); ++i) inst(is[i]);
-        const Inst& term = f_.insts[is.back()];
+        const Inst& term = emit_body(t.a);
         if (term.op == Op::Ret) {
           emit_ret(term);
         } else if (term.op == Op::Br) {
@@ -1061,15 +1006,12 @@ void FnEmitter::structured() {
         const Function::Edge& ed = e[t.b];
         edge_moves(ed);
         const uint32_t s = ed.block;
-        if (rpo_[s] <= rpo_[t.a]) {
-          out_.u8(0x0C);
-          out_.uleb(depth_of(s, true));
-        } else if (merge_[s]) {
-          out_.u8(0x0C);
-          out_.uleb(depth_of(s, false));
-        } else {
+        if (rpo_[s] <= rpo_[t.a])
+          out_.br(depth_of(s, true));
+        else if (merge_[s])
+          out_.br(depth_of(s, false));
+        else
           tasks.push_back({DoTree, s, 0});
-        }
         break;
       }
       case Else:
@@ -1101,15 +1043,11 @@ void FnEmitter::dispatch() {
     edge_moves(e);
     out_.i32c((int32_t)rpo_[e.block]);
     out_.local_set(tmp_i32_);
-    out_.u8(0x0C);
-    out_.uleb(depth_of(kNone, true));
+    out_.br(depth_of(kNone, true));
   };
   for (uint32_t k = 0; k < n && err_.empty(); ++k) {
     close();
-    const uint32_t b = order_[k];
-    const std::vector<uint32_t>& is = f_.blocks[b].insts;
-    for (size_t i = 0; i + 1 < is.size(); ++i) inst(is[i]);
-    const Inst& term = f_.insts[is.back()];
+    const Inst& term = emit_body(order_[k]);
     if (term.op == Op::Ret) {
       emit_ret(term);
       continue;
@@ -1147,13 +1085,19 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
   Buf code;
   code.uleb(fns.size());
   bool calls = false;
+  auto fail = [&](const std::string& msg) {
+    if (err) *err = msg;
+    return false;
+  };
   for (const WasmFunc& wf : fns) {
-    if (!wf.fn || wf.fn->lanes != target.lanes) {
-      if (err) *err = "a WebAssembly function has W = 2";
-      return false;
-    }
+    if (!wf.fn || wf.fn->lanes != target.lanes)
+      return fail("a WebAssembly function has W = 2");
     if (!verify(*wf.fn, err)) return false;
     Function fn = *wf.fn;
+    auto check_ir = [&](const char* phase) {
+      return !opt.verify_each || verify(fn, err) ||
+             fail(wf.name + ": " + phase + ": " + (err ? *err : ""));
+    };
     if (opt.optimize) {
       // Locals are not registers, so the default budget is well past a
       // register file's. It stays finite because every call in a loop
@@ -1163,19 +1107,11 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
       for (int& b : passes.promote_budget)
         if (b < 0) b = 64;
       optimize(fn, passes);
-      if (opt.verify_each && !verify(fn, err)) {
-        if (err) *err = wf.name + ": post-optimize: " + *err;
-        return false;
-      }
+      if (!check_ir("post-optimize")) return false;
     }
-    if (!legalize(fn, target)) {
-      if (err) *err = "no helper functions for WebAssembly";
-      return false;
-    }
-    if (opt.verify_each && !verify(fn, err)) {
-      if (err) *err = wf.name + ": post-legalize: " + *err;
-      return false;
-    }
+    if (!legalize(fn, target))
+      return fail("no helper functions for WebAssembly");
+    if (!check_ir("post-legalize")) return false;
     // The calls that can run: FnEmitter emits the reachable blocks only.
     for (uint32_t b : rpo(fn))
       for (uint32_t id : fn.blocks[b].insts)
@@ -1184,10 +1120,7 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
     FnEmitter em(fn, opt, types);
     uint32_t frame = 0;
     std::string e;
-    if (!em.run(code, &frame, out, &e)) {
-      if (err) *err = wf.name + ": " + e;
-      return false;
-    }
+    if (!em.run(code, &frame, out, &e)) return fail(wf.name + ": " + e);
     out.frame_bytes.push_back(frame);
   }
   Buf m;
@@ -1205,20 +1138,17 @@ bool compile_wasm(const std::vector<WasmFunc>& fns, const WasmOptions& opt,
   }
   m.section(1, ty);
   Buf im;
-  im.uleb(calls ? 2 : 1);
-  im.name("env");
-  im.name("memory");
-  im.u8(0x02);  // memory, no maximum, at least 0 pages
-  im.u8(0x00);
-  im.uleb(0);
-  if (calls) {
+  auto add_import = [&](const char* nm, uint8_t kind, bool has_elem) {
     im.name("env");
-    im.name("table");
-    im.u8(0x01);  // table of funcref, at least 0 entries
-    im.u8(0x70);
+    im.name(nm);
+    im.u8(kind);
+    if (has_elem) im.u8(0x70);  // funcref
     im.u8(0x00);
     im.uleb(0);
-  }
+  };
+  im.uleb(calls ? 2 : 1);
+  add_import("memory", 0x02, false);           // memory, no maximum, >= 0 pages
+  if (calls) add_import("table", 0x01, true);  // table of funcref, >= 0 entries
   m.section(2, im);
   Buf fs;
   fs.uleb(fn_type.size());

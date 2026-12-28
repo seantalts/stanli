@@ -233,14 +233,9 @@ int64_t finite_draw_mean(const std::vector<std::vector<double>>& draws,
   for (const auto& draw : draws) {
     if ((int64_t)draw.size() != n)
       throw std::runtime_error("pathfinder returned a draw of the wrong size");
-    bool finite = true;
-    for (int64_t j = 0; j < n; ++j) {
-      if (!std::isfinite(draw[(size_t)j])) {
-        finite = false;
-        break;
-      }
-    }
-    if (!finite) continue;
+    if (!std::all_of(draw.begin(), draw.end(),
+                     [](double v) { return std::isfinite(v); }))
+      continue;
     for (int64_t j = 0; j < n; ++j) sum[(size_t)j] += draw[(size_t)j];
     ++n_finite;
   }

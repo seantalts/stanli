@@ -34,18 +34,15 @@ struct ExecLogpGrad {
   void operator()(const Eigen::VectorXd& x, double& logp,
                   Eigen::VectorXd& grad) const {
     const int64_t n = ex->n_params();
-    if (stopped != nullptr && *stopped) {
+    auto reject = [&]() {
       logp = -std::numeric_limits<double>::infinity();
       grad.resize(n);
       grad.setZero();
-      return;
-    }
-    if (throttle != nullptr && throttle->stop_requested()) {
+    };
+    if ((stopped != nullptr && *stopped) ||
+        (throttle != nullptr && throttle->stop_requested())) {
       if (stopped != nullptr) *stopped = true;
-      logp = -std::numeric_limits<double>::infinity();
-      grad.resize(n);
-      grad.setZero();
-      return;
+      return reject();
     }
     for (int64_t i = 0; i < n; ++i) ex->params_data()[i] = x(i);
     grad.resize(n);
@@ -68,12 +65,7 @@ struct ExecLogpGrad {
     // non-finite gradient at a finite logp gets the same treatment,
     // because one more leapfrog step through it turns the position and
     // then the momentum into NaN anyway.
-    bool ok = std::isfinite(logp);
-    for (int64_t i = 0; ok && i < n; ++i) ok = std::isfinite(grad(i));
-    if (!ok) {
-      logp = -std::numeric_limits<double>::infinity();
-      grad.setZero();
-    }
+    if (!std::isfinite(logp) || !grad.allFinite()) reject();
   }
 };
 
@@ -232,25 +224,22 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
           .build();
   walnutpie::AdaptiveWalnuts<ExecLogpGrad, std::mt19937_64, CollectHandler>
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
-  for (int i = 0; i < cfg.warmup; ++i) {
-    if (stopped || (cfg.poll && throttle.stop_requested()))
-      return finish_interrupted();
-    adaptive();
-    handler.rethrow_fatal();
-    if (stopped) return finish_interrupted();
-  }
+  auto run_steps = [&](const int& count, auto&& step) {
+    for (int i = 0; i < count; ++i) {
+      if (stopped || (cfg.poll && throttle.stop_requested())) return false;
+      step();
+      handler.rethrow_fatal();
+      if (stopped) return false;
+    }
+    return true;
+  };
+  if (!run_steps(cfg.warmup, adaptive)) return finish_interrupted();
 
   // sampler() freezes the adapted step size, mass matrix, and micro-step
   // floor, and fires on_warmup_complete; the draws it produces are the
   // Markov chain.
   auto sampler = adaptive.sampler();
-  for (int i = 0; i < cfg.samples; ++i) {
-    if (stopped || (cfg.poll && throttle.stop_requested()))
-      return finish_interrupted();
-    sampler();
-    handler.rethrow_fatal();
-    if (stopped) return finish_interrupted();
-  }
+  if (!run_steps(cfg.samples, sampler)) return finish_interrupted();
 
   return draws;
 }
