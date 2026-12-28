@@ -44,6 +44,11 @@ static void expect_val(const std::string& what, double got, double want) {
     expect_true(what + " non-finite class/sign agrees", same);
     return;
   }
+  if (got == 0.0 && want == 0.0) {
+    expect_true(what + " zero sign agrees",
+                std::signbit(got) == std::signbit(want));
+    return;
+  }
   expect_ulp_measured("test_scalar_binary", what, got, want, g_val_ulps);
 }
 
@@ -311,15 +316,22 @@ int main() {
   g_val_ulps = 0;
   g_grad_ulps = 0;
   // Exercise the !A0 && A1 derivative-only fast path and series boundaries:
-  // v -> -1+, factorial table edges (2, 20, 21), z = 100 / 100.1 boundary,
-  // tiny/subnormal z (<= 1e-150), huge v, and non-finite/negative seeds.
+  // v -> -1+, negative-order stationary point (near-zero derivative),
+  // factorial table edges (2, 20, 21), z = 100 / 100.1 boundary,
+  // tiny/subnormal z (<= 1e-150, 1e-315, denorm_min), huge v, and
+  // negative/tiny/huge seeds.
   {
     const std::pair<double, double> cases[] = {
-        {-0.999, 0.5},    {-0.9, 1e-6},   {-0.5, 2.0},   {2.0, 0.25},
-        {2.0, 10.0},      {10.0, 5.0},    {20.0, 12.0},  {21.0, 12.0},
-        {3.5, 100.0},     {3.5, 100.1},   {2.0, 1e-150}, {2.0, 1e-151},
-        {2.0, 1e-300},    {1000.0, 50.0}, {10.0, 1e-12}, {0.5, 99.9},
-        {1.5, 1.0 + 1e-9}};
+        {-0.999, 0.5},  {-0.9, 1e-6},
+        {-0.5, 2.0},    {-0.5, 0.771702},
+        {2.0, 0.25},    {2.0, 10.0},
+        {10.0, 5.0},    {20.0, 12.0},
+        {21.0, 12.0},   {3.5, 100.0},
+        {3.5, 100.1},   {2.0, 1e-150},
+        {2.0, 1e-151},  {2.0, 1e-300},
+        {2.0, 1e-315},  {2.0, std::numeric_limits<double>::denorm_min()},
+        {1000.0, 50.0}, {10.0, 1e-12},
+        {0.5, 99.9},    {1.5, 1.0 + 1e-9}};
     for (auto [v, z] : cases) {
       const std::string tag =
           "bessel_edge(" + std::to_string(v) + "," + std::to_string(z) + ")";
@@ -337,8 +349,7 @@ int main() {
       expect_val(tag + " val", got_v, want_v);
       g_val_ulps = 0;
 
-      // Compare !A0 && A1 (fast series) directly against A0 && A1 (dual path)
-      // and Stan Math reverse mode.
+      // Compare !A0 && A1 (fast series) directly against A0 && A1 (dual path).
       double dz_only = 0.0, dv_both = 0.0, dz_both = 0.0, out = 0.0;
       stanli::KernelCtx b1;
       b1.n_in = 2;
