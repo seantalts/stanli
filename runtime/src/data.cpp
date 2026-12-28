@@ -94,25 +94,19 @@ struct JsonFilter {
     return path;
   }
 
-  std::string current_slot_path() const { return slot_path(stack_.size()); }
-
-  std::string parent_slot_path() const {
-    return stack_.empty() ? std::string() : slot_path(stack_.size() - 1);
+  bool check_depth() {
+    return stack_.size() < kMaxNestingDepth
+               ? true
+               : fail("JSON nesting depth exceeds maximum");
   }
-
-  // Checks/records a scalar or object value for a nested tuple slot.
-  bool check_nested_slot_leaf(ElemKind kind) {
+  bool record_slot(ElemKind leaf, int rank, const char* rank_err) {
     if (stack_.size() <= 1 || !stack_.back().is_object) return true;
-    const std::string path = current_slot_path();
-    auto [it, inserted] = slot_shapes_.emplace(path, SlotShape{kind, 0});
-    if (!inserted) {
-      if (it->second.rank != 0 || (it->second.leaf_kind != ElemKind::None &&
-                                   it->second.leaf_kind != kind)) {
-        return fail("mismatched value type across tuple elements");
-      }
-      it->second.leaf_kind = kind;
-    }
-    return true;
+    auto [it, ins] =
+        slot_shapes_.emplace(slot_path(stack_.size()), SlotShape{leaf, rank});
+    if (ins) return true;
+    if (it->second.rank != rank) return fail(rank_err);
+    return merge_leaf(it->second.leaf_kind, leaf,
+                      "mismatched value type across tuple elements");
   }
 
   bool record_element(ElemKind kind) {
@@ -120,12 +114,11 @@ struct JsonFilter {
       return fail("expecting JSON object");
     }
     Frame& top = stack_.back();
-    if (top.is_object) {
-      if (kind == ElemKind::Scalar || kind == ElemKind::Object) {
-        return check_nested_slot_leaf(kind);
-      }
-      return true;
-    }
+    if (top.is_object)
+      return (kind == ElemKind::Scalar || kind == ElemKind::Object)
+                 ? record_slot(kind, 0,
+                               "mismatched value type across tuple elements")
+                 : true;
     if (top.elem_kind != ElemKind::None && top.elem_kind != kind) {
       return fail("mixed element types in array");
     }
@@ -147,51 +140,31 @@ struct JsonFilter {
     return true;
   }
 
-  bool Null() {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.null();
+  bool merge_leaf(ElemKind& dst, ElemKind src, const char* msg) {
+    if (src == ElemKind::None) return true;
+    if (dst != ElemKind::None && dst != src) return fail(msg);
+    dst = src;
     return true;
   }
-  bool Bool(bool b) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.boolean(b);
-    return true;
+#define SJ_SCALAR(SIG, CALL)                             \
+  bool SIG {                                             \
+    if (!record_element(ElemKind::Scalar)) return false; \
+    CALL;                                                \
+    return true;                                         \
   }
-  bool Int(int i) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.number_int(i);
-    return true;
-  }
-  bool Uint(unsigned u) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.number_unsigned_int(u);
-    return true;
-  }
-  bool Int64(int64_t i) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.number_int64(i);
-    return true;
-  }
-  bool Uint64(uint64_t u) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.number_unsigned_int64(u);
-    return true;
-  }
-  bool Double(double d) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.number_double(d);
-    return true;
-  }
+  SJ_SCALAR(Null(), h_.null())
+  SJ_SCALAR(Bool(bool b), h_.boolean(b))
+  SJ_SCALAR(Int(int i), h_.number_int(i))
+  SJ_SCALAR(Uint(unsigned u), h_.number_unsigned_int(u))
+  SJ_SCALAR(Int64(int64_t i), h_.number_int64(i))
+  SJ_SCALAR(Uint64(uint64_t u), h_.number_unsigned_int64(u))
+  SJ_SCALAR(Double(double d), h_.number_double(d))
   bool RawNumber(const char*, stanli_rapidjson::SizeType, bool) { return true; }
-  bool String(const char* str, stanli_rapidjson::SizeType len, bool) {
-    if (!record_element(ElemKind::Scalar)) return false;
-    h_.string(std::string(str, len));
-    return true;
-  }
+  SJ_SCALAR(String(const char* str, stanli_rapidjson::SizeType len, bool),
+            h_.string(std::string(str, len)))
+#undef SJ_SCALAR
   bool StartObject() {
-    if (stack_.size() >= kMaxNestingDepth) {
-      return fail("JSON nesting depth exceeds maximum");
-    }
+    if (!check_depth()) return false;
     if (!stack_.empty() && !record_element(ElemKind::Object)) return false;
     stack_.push_back(Frame{/*is_object=*/true});
     h_.start_object();
@@ -210,11 +183,9 @@ struct JsonFilter {
       return fail("duplicate key '" + key + "'");
     }
     if (stack_.size() > 1) {
-      const std::string tuple_path = parent_slot_path();
-      auto it = tuple_keys_.find(tuple_path);
-      if (it != tuple_keys_.end() && it->second.count(key) == 0) {
+      auto it = tuple_keys_.find(slot_path(stack_.size() - 1));
+      if (it != tuple_keys_.end() && it->second.count(key) == 0)
         return fail("mismatched tuple slot key '" + key + "'");
-      }
     }
     top.current_key = key;
     h_.key(key);
@@ -229,7 +200,7 @@ struct JsonFilter {
       return fail("empty object is not allowed in Stan JSON data");
     }
     if (is_nested) {
-      const std::string tuple_path = parent_slot_path();
+      const std::string tuple_path = slot_path(stack_.size() - 1);
       auto it = tuple_keys_.find(tuple_path);
       if (it == tuple_keys_.end()) {
         tuple_keys_.emplace(tuple_path, std::move(stack_.back().seen_keys));
@@ -242,30 +213,22 @@ struct JsonFilter {
     return true;
   }
   bool StartArray() {
-    if (stack_.empty()) {
-      return fail("expecting JSON object, found array");
-    }
-    if (stack_.size() >= kMaxNestingDepth) {
-      return fail("JSON nesting depth exceeds maximum");
-    }
-    if (!record_element(ElemKind::Array)) return false;
+    if (stack_.empty()) return fail("expecting JSON object, found array");
+    if (!check_depth() || !record_element(ElemKind::Array)) return false;
 
     Frame child{/*is_object=*/false};
     const Frame& parent = stack_.back();
     if (!parent.is_object) {
       child.leaf_kind = parent.leaf_kind;
-      if (parent.elem_rank >= 1) {
+      if (parent.elem_rank >= 1)
         child.expected_rank = parent.elem_rank;
-      } else if (parent.expected_rank > 1) {
+      else if (parent.expected_rank > 1)
         child.expected_rank = parent.expected_rank - 1;
-      }
     } else if (stack_.size() > 1) {
-      const std::string path = current_slot_path();
-      auto it = slot_shapes_.find(path);
+      auto it = slot_shapes_.find(slot_path(stack_.size()));
       if (it != slot_shapes_.end()) {
-        if (it->second.rank == 0) {
+        if (it->second.rank == 0)
           return fail("mismatched value type across tuple elements");
-        }
         child.expected_rank = it->second.rank;
         child.leaf_kind = it->second.leaf_kind;
       }
@@ -291,30 +254,13 @@ struct JsonFilter {
           return fail("mismatched array nesting depth");
         }
         parent.elem_rank = child_rank;
-        if (child.leaf_kind != ElemKind::None) {
-          if (parent.leaf_kind != ElemKind::None &&
-              parent.leaf_kind != child.leaf_kind) {
-            return fail("mixed element types in array");
-          }
-          parent.leaf_kind = child.leaf_kind;
-        }
-      } else if (stack_.size() > 1) {
-        const std::string path = current_slot_path();
-        auto it = slot_shapes_.find(path);
-        if (it == slot_shapes_.end()) {
-          slot_shapes_.emplace(path, SlotShape{child.leaf_kind, child_rank});
-        } else {
-          if (it->second.rank != child_rank) {
-            return fail("mismatched array nesting depth across tuple elements");
-          }
-          if (child.leaf_kind != ElemKind::None) {
-            if (it->second.leaf_kind != ElemKind::None &&
-                it->second.leaf_kind != child.leaf_kind) {
-              return fail("mismatched value type across tuple elements");
-            }
-            it->second.leaf_kind = child.leaf_kind;
-          }
-        }
+        if (!merge_leaf(parent.leaf_kind, child.leaf_kind,
+                        "mixed element types in array"))
+          return false;
+      } else if (!record_slot(
+                     child.leaf_kind, child_rank,
+                     "mismatched array nesting depth across tuple elements")) {
+        return false;
       }
     }
     h_.end_array();
@@ -409,41 +355,27 @@ class ByteStream {
 struct JsonDispatch {
   JsonFilter* filter = nullptr;
   stanli_rapidjson::Document* doc = nullptr;
-
   explicit JsonDispatch(JsonFilter* f) : filter(f) {}
   explicit JsonDispatch(stanli_rapidjson::Document* d) : doc(d) {}
-
-  bool Null() { return filter ? filter->Null() : doc->Null(); }
-  bool Bool(bool b) { return filter ? filter->Bool(b) : doc->Bool(b); }
-  bool Int(int i) { return filter ? filter->Int(i) : doc->Int(i); }
-  bool Uint(unsigned u) { return filter ? filter->Uint(u) : doc->Uint(u); }
-  bool Int64(int64_t i) { return filter ? filter->Int64(i) : doc->Int64(i); }
-  bool Uint64(uint64_t u) {
-    return filter ? filter->Uint64(u) : doc->Uint64(u);
-  }
-  bool Double(double d) { return filter ? filter->Double(d) : doc->Double(d); }
-  bool RawNumber(const char* s, stanli_rapidjson::SizeType len, bool copy) {
-    return filter ? filter->RawNumber(s, len, copy)
-                  : doc->RawNumber(s, len, copy);
-  }
-  bool String(const char* s, stanli_rapidjson::SizeType len, bool copy) {
-    return filter ? filter->String(s, len, copy) : doc->String(s, len, copy);
-  }
-  bool StartObject() {
-    return filter ? filter->StartObject() : doc->StartObject();
-  }
-  bool Key(const char* s, stanli_rapidjson::SizeType len, bool copy) {
-    return filter ? filter->Key(s, len, copy) : doc->Key(s, len, copy);
-  }
-  bool EndObject(stanli_rapidjson::SizeType n) {
-    return filter ? filter->EndObject(n) : doc->EndObject(n);
-  }
-  bool StartArray() {
-    return filter ? filter->StartArray() : doc->StartArray();
-  }
-  bool EndArray(stanli_rapidjson::SizeType n) {
-    return filter ? filter->EndArray(n) : doc->EndArray(n);
-  }
+#define SJ_FWD(NAME, PARAMS, ARGS) \
+  bool NAME PARAMS { return filter ? filter->NAME ARGS : doc->NAME ARGS; }
+  SJ_FWD(Null, (), ())
+  SJ_FWD(Bool, (bool b), (b))
+  SJ_FWD(Int, (int i), (i))
+  SJ_FWD(Uint, (unsigned u), (u))
+  SJ_FWD(Int64, (int64_t i), (i))
+  SJ_FWD(Uint64, (uint64_t u), (u))
+  SJ_FWD(Double, (double d), (d))
+  SJ_FWD(RawNumber, (const char* s, stanli_rapidjson::SizeType l, bool c),
+         (s, l, c))
+  SJ_FWD(String, (const char* s, stanli_rapidjson::SizeType l, bool c),
+         (s, l, c))
+  SJ_FWD(StartObject, (), ())
+  SJ_FWD(Key, (const char* s, stanli_rapidjson::SizeType l, bool c), (s, l, c))
+  SJ_FWD(EndObject, (stanli_rapidjson::SizeType n), (n))
+  SJ_FWD(StartArray, (), ())
+  SJ_FWD(EndArray, (stanli_rapidjson::SizeType n), (n))
+#undef SJ_FWD
 };
 
 // Use CmdStan's handler and parser flags, but feed RapidJSON directly instead
@@ -461,36 +393,38 @@ DataMap read_json(FunctionRef<std::string(JsonFilter&)> feed) {
   if (!error.empty()) throw stan::json::json_error(error);
   handler.end_text();
   DataMap data;
-  for (auto& [name, value] : reals) {
-    if (value.second.empty())
-      data.set_real(name, value.first.at(0));
+  for (auto& [name, v] : reals)
+    if (v.second.empty())
+      data.set_real(name, v.first.at(0));
     else
-      data.set_real_array(name, std::move(value.first),
-                          {value.second.begin(), value.second.end()});
-  }
-  for (auto& [name, value] : integers) {
-    if (value.second.empty())
-      data.set_int(name, value.first.at(0));
+      data.set_real_array(name, std::move(v.first),
+                          {v.second.begin(), v.second.end()});
+  for (auto& [name, v] : integers)
+    if (v.second.empty())
+      data.set_int(name, v.first.at(0));
     else
-      data.set_int_array(name, std::move(value.first),
-                         {value.second.begin(), value.second.end()});
-  }
+      data.set_int_array(name, std::move(v.first),
+                         {v.second.begin(), v.second.end()});
   return data;
+}
+
+std::string parse_stream(ByteStream& input, JsonDispatch& dispatch,
+                         const std::string& handler_message) {
+  stanli_rapidjson::Reader reader;
+  try {
+    if (reader.Parse<kDataParseFlags>(input, dispatch)) return {};
+  } catch (const RapidjsonAssertion&) {
+    return parse_error_message(input.Tell(),
+                               stanli_rapidjson::kParseErrorValueInvalid, "");
+  }
+  return parse_error_message(reader.GetErrorOffset(),
+                             reader.GetParseErrorCode(), handler_message);
 }
 
 DataMap read_json_stream(ByteStream& input) {
   return read_json([&](JsonFilter& filter) {
-    stanli_rapidjson::Reader reader;
     JsonDispatch dispatch(&filter);
-    try {
-      if (reader.Parse<kDataParseFlags>(input, dispatch)) return std::string();
-    } catch (const RapidjsonAssertion&) {
-      return parse_error_message(input.Tell(),
-                                 stanli_rapidjson::kParseErrorValueInvalid, "");
-    }
-    return parse_error_message(reader.GetErrorOffset(),
-                               reader.GetParseErrorCode(),
-                               filter.error_message_);
+    return parse_stream(input, dispatch, filter.error_message_);
   });
 }
 }  // namespace
@@ -516,20 +450,10 @@ DataMap DataMap::from_json_file(const std::string& path) {
 stanli_rapidjson::Document parse_data_document(const std::string& text) {
   stanli_rapidjson::Document doc;
   ByteStream input(text.data(), text.size(), /*strip_bom=*/true);
-  stanli_rapidjson::Reader reader;
   std::string err;
-  auto gen = [&](stanli_rapidjson::Document& d) -> bool {
+  auto gen = [&](stanli_rapidjson::Document& d) {
     JsonDispatch dispatch(&d);
-    try {
-      if (reader.Parse<kDataParseFlags>(input, dispatch)) return true;
-    } catch (const RapidjsonAssertion&) {
-      err = parse_error_message(input.Tell(),
-                                stanli_rapidjson::kParseErrorValueInvalid, "");
-      return false;
-    }
-    err = parse_error_message(reader.GetErrorOffset(),
-                              reader.GetParseErrorCode(), std::string());
-    return false;
+    return (err = parse_stream(input, dispatch, {})).empty();
   };
   doc.Populate(gen);
   if (!err.empty()) throw stan::json::json_error(err);
@@ -545,25 +469,22 @@ DataMap data_from_document(const stanli_rapidjson::Value& object) {
   });
 }
 
+static std::map<std::string, DataMap::Entry> json_entries(const char* json) {
+  const DataMap supplied = DataMap::from_json(json == nullptr ? "{}" : json);
+  return {supplied.entries().begin(), supplied.entries().end()};
+}
+
 void unconstrain_inits_json(const CompiledModel& cm, const char* json,
                             double* out) {
-  const DataMap supplied = DataMap::from_json(json == nullptr ? "{}" : json);
-  unconstrain_inits(cm,
-                    std::map<std::string, DataMap::Entry>(
-                        supplied.entries().begin(), supplied.entries().end()),
-                    out);
+  unconstrain_inits(cm, json_entries(json), out);
 }
 
 void unconstrain_inits_partial_json(const CompiledModel& cm, const char* json,
                                     const double* fallback_q,
                                     size_t fallback_len, double* out,
                                     size_t out_len) {
-  const DataMap supplied = DataMap::from_json(json == nullptr ? "{}" : json);
-  unconstrain_inits_partial(
-      cm,
-      std::map<std::string, DataMap::Entry>(supplied.entries().begin(),
-                                            supplied.entries().end()),
-      fallback_q, fallback_len, out, out_len);
+  unconstrain_inits_partial(cm, json_entries(json), fallback_q, fallback_len,
+                            out, out_len);
 }
 
 }  // namespace stanli

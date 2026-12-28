@@ -173,14 +173,14 @@ struct FunctionKey {
     const auto mix = [&](size_t value) {
       hash ^= value + (size_t)0x9e3779b9 + (hash << 6) + (hash >> 2);
     };
-    for (const auto& shape : dims) {
-      mix(shape.size());
-      for (auto extent : shape) mix(std::hash<int64_t>{}(extent));
-    }
-    for (const auto& values : integers) {
-      mix(values.size());
-      for (auto value : values) mix(std::hash<int>{}(value));
-    }
+    const auto mix_all = [&](const auto& seq) {
+      for (const auto& v : seq) {
+        mix(v.size());
+        for (auto x : v) mix(std::hash<decltype(x)>{}(x));
+      }
+    };
+    mix_all(dims);
+    mix_all(integers);
     return hash;
   }
   bool operator==(const FunctionKey& other) const {
@@ -237,6 +237,16 @@ std::vector<int> graph_positions(const std::vector<int64_t>& dims, int depth,
   return {};
 }
 
+void apply_order(const double* src, double* dst, size_t n,
+                 const std::vector<int>& order, bool gather) {
+  if (order.empty()) {
+    std::copy(src, src + n, dst);
+    return;
+  }
+  for (size_t k = 0; k < n; ++k)
+    (gather ? dst[k] : dst[order[k]]) = (gather ? src[order[k]] : src[k]);
+}
+
 std::shared_ptr<const FunctionPlan> compile_function(
     const stanli::mir::FunDef& definition,
     const std::map<std::string, const stanli::mir::FunDef*>& functions,
@@ -244,6 +254,11 @@ std::shared_ptr<const FunctionPlan> compile_function(
     bool fold_reals = false) {
   using namespace stanli;
   auto out = std::make_shared<FunctionPlan>();
+  auto reset_refusal = [&](const std::string& why) {
+    *out = FunctionPlan{};
+    out->refusal = why;
+    out->storage = sizeof(FunctionPlan) + out->refusal.size();
+  };
   try {
     for (const auto& result_type : definition.results)
       if (!direct_function_view(result_type))
@@ -266,20 +281,13 @@ std::shared_ptr<const FunctionPlan> compile_function(
         arg.cols = value.dims[1];
       }
       if (fold_reals && !value.r.empty()) {
-        const std::vector<int> order =
-            graph_positions(value.dims, view.depth, value.r.size());
-        if (order.empty()) {
-          arg.reals = value.r;
-        } else {
-          arg.reals.resize(value.r.size());
-          for (size_t i = 0; i < value.r.size(); ++i)
-            arg.reals[order[i]] = value.r[i];
-        }
+        arg.reals.resize(value.r.size());
+        apply_order(value.r.data(), arg.reals.data(), value.r.size(),
+                    graph_positions(value.dims, view.depth, value.r.size()),
+                    false);
       }
       args.push_back(std::move(arg));
     }
-    // Failed compilation cannot execute user code or expose partial side
-    // effects.
     ir::LowerResult lowered = ir::compile_standalone_function(
         definition, functions, args, fold_reals, false,
         lower_detail::standalone_higher_order_hook(functions));
@@ -305,12 +313,7 @@ std::shared_ptr<const FunctionPlan> compile_function(
                result.kind == ViewKind::RowVector)
         item.dims = {result.len};
       const size_t result_rank =
-          static_cast<size_t>(result_type.depth) +
-          (result_type.leaf == mir::UnsizedLeaf::Matrix ? 2
-           : result_type.leaf == mir::UnsizedLeaf::Vector ||
-                   result_type.leaf == mir::UnsizedLeaf::RowVector
-               ? 1
-               : 0);
+          static_cast<size_t>(result_type.depth) + leaf_rank(result_type.leaf);
       if (item.dims.size() != result_rank)
         throw Refusal{
             "standalone result disagrees with its typed logical view"};
@@ -324,11 +327,10 @@ std::shared_ptr<const FunctionPlan> compile_function(
     // Real arguments reach the program by formal name. The lowerer omits
     // formals that the body never reads or that concrete specialization folded.
     for (const auto& in : program.ins) {
-      size_t k = 0;
-      while (k < definition.arg_names.size() &&
-             definition.arg_names[k] != in.name)
-        ++k;
-      if (k == definition.arg_names.size() ||
+      const auto it = std::find(definition.arg_names.begin(),
+                                definition.arg_names.end(), in.name);
+      const size_t k = static_cast<size_t>(it - definition.arg_names.begin());
+      if (it == definition.arg_names.end() ||
           (size_t)in.len != values[k].r.size())
         throw Refusal{"standalone live-in does not match an argument"};
       out->inputs.push_back(
@@ -346,17 +348,12 @@ std::shared_ptr<const FunctionPlan> compile_function(
           sizeof(FunctionPlan::MappedInput) + input.order.size() * sizeof(int);
     out->ok = true;
   } catch (const Refusal& failure) {
-    // Nothing from a refused compilation survives in the cache.
-    *out = FunctionPlan{};
-    out->refusal = failure.why;
-    out->storage = sizeof(FunctionPlan) + out->refusal.size();
+    reset_refusal(failure.why);
   } catch (const std::bad_alloc&) {
     throw;  // Resource exhaustion is not a reusable semantic refusal.
   } catch (const std::exception& failure) {
-    *out = FunctionPlan{};
-    out->refusal =
-        "standalone compilation refused: " + std::string(failure.what());
-    out->storage = sizeof(FunctionPlan) + out->refusal.size();
+    reset_refusal("standalone compilation refused: " +
+                  std::string(failure.what()));
   }
   return out;
 }
@@ -405,112 +402,94 @@ std::shared_ptr<const FunctionPlan> compile_ephemeral(
   return compile_function(definition, functions, values, true);
 }
 
+// Assumes function.cache_mutex is held.
+std::shared_ptr<const FunctionPlan> find_cached_plan(
+    const stanli_function& fn, const FunctionKey& key,
+    std::optional<std::string>& refusal) {
+  for (const auto& c : fn.cache)
+    if (c.key == key) {
+      if (c.plan->ok) return c.plan;
+      refusal = c.plan->refusal;
+      break;
+    }
+  return nullptr;
+}
+
 PlanResult resolve_plan(const stanli_function& function,
                         const stanli::mir::FunDef& definition,
                         const std::vector<stanli::DataMap::Entry>& values) {
-  // Bound retained programs and their potential per-call register buffers.
-  // Kernel metadata/string overhead is additional; this is not a process RSS
-  // cap. In-flight calls may retain an evicted immutable plan until completion.
   constexpr size_t capacity = 8;
   constexpr size_t storage_budget = 4 * 1024 * 1024;
+  auto eph = [&](bool fold, std::string note) -> PlanResult {
+    return {compile_ephemeral(definition, function.functions, values, fold),
+            false, std::move(note)};
+  };
   FunctionKey key;
   key.definition = &definition;
   size_t key_storage = sizeof(FunctionKey);
   for (const auto& value : values) {
-    // DataMap::set_int accepts long and keeps that value in the real mirror,
-    // even if narrowing to Stan's int changed the integer mirror. Preserve
-    // that legacy API behavior without allowing two distinct mirrors to
-    // collide on the integer-only specialization key.
     if (value.is_int)
       for (size_t i = 0; i < value.i.size(); ++i)
         if (value.r[i] != (double)value.i[i] ||
             (value.r[i] == 0 && std::signbit(value.r[i])))
-          return {
-              compile_ephemeral(definition, function.functions, values, true),
-              false,
-              "standalone integer input mirrors require concrete "
-              "specialization"};
+          return eph(true,
+                     "standalone integer input mirrors require concrete "
+                     "specialization");
     key_storage +=
         value.dims.size() * sizeof(int64_t) + value.i.size() * sizeof(int);
     if (key_storage > storage_budget)
-      return {compile_ephemeral(definition, function.functions, values, false),
-              false, "standalone specialization key exceeds the cache budget"};
+      return eph(false,
+                 "standalone specialization key exceeds the cache budget");
     key.dims.push_back(value.dims);
     key.integers.push_back(value.i);
   }
+  std::optional<std::string> cached_refusal;
+  bool awaiting_repeat = false;
   {
-    std::optional<std::string> cached_refusal;
-    bool awaiting_repeat = false;
-    {
-      std::lock_guard<std::mutex> lock(function.cache_mutex);
-      for (const auto& cached : function.cache)
-        if (cached.key == key) {
-          if (cached.plan->ok) return {cached.plan, true, ""};
-          cached_refusal = cached.plan->refusal;
-          break;
-        }
-      if (!cached_refusal &&
-          (function.cache.size() >= capacity || function.cache_saturated)) {
-        // One-off signatures must not evict cached plans. A stable new
-        // signature promotes on its second miss. Fingerprint collisions only
-        // cause earlier admission: actual plan lookup always compares the
-        // complete key above.
-        const size_t fingerprint = key.fingerprint();
-        if (function.pending_fingerprint != fingerprint) {
-          function.pending_fingerprint = fingerprint;
-          awaiting_repeat = true;
-        } else {
-          function.pending_fingerprint.reset();
-        }
+    std::lock_guard<std::mutex> lock(function.cache_mutex);
+    if (auto hit = find_cached_plan(function, key, cached_refusal))
+      return {std::move(hit), true, ""};
+    if (!cached_refusal &&
+        (function.cache.size() >= capacity || function.cache_saturated)) {
+      const size_t fp = key.fingerprint();
+      if (function.pending_fingerprint != fp) {
+        function.pending_fingerprint = fp;
+        awaiting_repeat = true;
+      } else {
+        function.pending_fingerprint.reset();
       }
     }
-    if (cached_refusal)
-      return {compile_ephemeral(definition, function.functions, values, true),
-              false, std::move(*cached_refusal)};
-    if (awaiting_repeat)
-      return {compile_ephemeral(definition, function.functions, values, false),
-              false, "standalone cache awaiting a repeated signature"};
   }
+  if (cached_refusal) return eph(true, std::move(*cached_refusal));
+  if (awaiting_repeat)
+    return eph(false, "standalone cache awaiting a repeated signature");
   auto plan = compile_function(definition, function.functions, values, false);
-  if (plan->storage + key_storage > storage_budget) {
-    if (plan->ok)
-      return {std::move(plan), false,
-              "standalone compiled program exceeds the cache budget"};
-    const std::string refusal = plan->refusal;
-    return {compile_ephemeral(definition, function.functions, values, true),
-            false, refusal};
-  }
   const size_t storage = plan->storage + key_storage;
+  if (storage > storage_budget)
+    return plan->ok
+               ? PlanResult{std::move(plan), false,
+                            "standalone compiled program exceeds the cache "
+                            "budget"}
+               : eph(true, plan->refusal);
   {
-    std::optional<std::string> cached_refusal;
-    {
-      std::lock_guard<std::mutex> lock(function.cache_mutex);
-      for (const auto& cached : function.cache)
-        if (cached.key == key) {
-          if (cached.plan->ok) return {cached.plan, true, ""};
-          cached_refusal = cached.plan->refusal;
-          break;
-        }
-      if (!cached_refusal) {
-        while (!function.cache.empty() &&
-               (function.cache.size() >= capacity ||
-                function.cache_storage + storage > storage_budget)) {
-          function.cache_saturated = true;
-          function.cache_storage -= function.cache.front().storage;
-          function.cache.erase(function.cache.begin());
-        }
-        function.cache.push_back({std::move(key), plan, storage});
-        function.cache_storage += storage;
+    std::lock_guard<std::mutex> lock(function.cache_mutex);
+    if (auto hit = find_cached_plan(function, key, cached_refusal))
+      return {std::move(hit), true, ""};
+    if (!cached_refusal) {
+      while (!function.cache.empty() &&
+             (function.cache.size() >= capacity ||
+              function.cache_storage + storage > storage_budget)) {
+        function.cache_saturated = true;
+        function.cache_storage -= function.cache.front().storage;
+        function.cache.erase(function.cache.begin());
       }
+      function.cache.push_back({std::move(key), plan, storage});
+      function.cache_storage += storage;
     }
-    if (cached_refusal)
-      return {compile_ephemeral(definition, function.functions, values, true),
-              false, std::move(*cached_refusal)};
   }
-  if (plan->ok) return {std::move(plan), true, ""};
-  const std::string refusal = plan->refusal;
-  return {compile_ephemeral(definition, function.functions, values, true),
-          false, refusal};
+  if (cached_refusal) return eph(true, std::move(*cached_refusal));
+  return plan->ok ? PlanResult{std::move(plan), true, ""}
+                  : eph(true, plan->refusal);
 }
 
 std::vector<stanli::DataMap::Entry> run_function(
@@ -523,15 +502,11 @@ std::vector<stanli::DataMap::Entry> run_function(
   size_t at = 0;
   for (const auto& input : plan.inputs) {
     const auto& r = values[input.argument].r;
-    if (input.order.empty())
-      std::copy(r.begin(), r.end(), in.begin() + at);
-    else
-      for (size_t k = 0; k < r.size(); ++k) in[at + input.order[k]] = r[k];
+    apply_order(r.data(), in.data() + at, r.size(), input.order, false);
     at += r.size();
   }
   stanli::ir::StanLirRunner runner(plan.program, allow_native);
-  const int64_t n_out = plan.program->n_outputs();
-  std::vector<double> graph((size_t)n_out);
+  std::vector<double> graph(static_cast<size_t>(plan.program->n_outputs()));
   runner.forward_values(in.empty() ? nullptr : in.data(),
                         graph.empty() ? nullptr : graph.data());
   std::vector<stanli::DataMap::Entry> results;
@@ -541,26 +516,49 @@ std::vector<stanli::DataMap::Entry> run_function(
     stanli::DataMap::Entry result;
     result.dims = output.dims;
     const size_t len = static_cast<size_t>(output.len);
-    if (output.order.empty()) {
-      result.r.assign(graph.begin() + offset, graph.begin() + offset + len);
-    } else {
-      result.r.resize(len);
-      for (size_t k = 0; k < len; ++k)
-        result.r[k] = graph[offset + output.order[k]];
-    }
+    result.r.resize(len);
+    apply_order(graph.data() + offset, result.r.data(), len, output.order,
+                true);
     offset += len;
     if (output.integer) {
       result.is_int = true;
-      result.i.reserve(result.r.size());
+      result.i.reserve(len);
       for (double value : result.r) result.i.push_back(static_cast<int>(value));
     }
     results.push_back(std::move(result));
   }
   return results;
 }
+bool stmt_has_print(const stanli::mir::Stmt& s,
+                    const std::vector<stanli::mir::FunDef>& fun_defs,
+                    std::set<const stanli::mir::FunDef*>* seen);
 bool expr_has_print(const stanli::mir::Expr& e,
                     const std::vector<stanli::mir::FunDef>& fun_defs,
                     std::set<const stanli::mir::FunDef*>* seen);
+
+bool body_has_print(const stanli::mir::FunDef& f,
+                    const std::vector<stanli::mir::FunDef>& fun_defs,
+                    std::set<const stanli::mir::FunDef*>* seen) {
+  if (!seen->insert(&f).second) return false;
+  for (const auto& st : f.body)
+    if (stmt_has_print(st, fun_defs, seen)) return true;
+  return false;
+}
+
+bool any_matching_fn_has_print(const std::vector<stanli::mir::FunDef>& fun_defs,
+                               std::set<const stanli::mir::FunDef*>* seen,
+                               const std::string& name,
+                               const std::string* key) {
+  for (const auto& f : fun_defs) {
+    const bool match =
+        key ? (key->empty()
+                   ? f.name == name
+                   : stanli::mir::function_key(f) == *key || f.name == name)
+            : (f.name == name);
+    if (match && body_has_print(f, fun_defs, seen)) return true;
+  }
+  return false;
+}
 
 bool stmt_has_print(const stanli::mir::Stmt& s,
                     const std::vector<stanli::mir::FunDef>& fun_defs,
@@ -575,15 +573,7 @@ bool stmt_has_print(const stanli::mir::Stmt& s,
   if (s.kind == stanli::mir::Stmt::NRFunApp &&
       s.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
     const std::string key = stanli::mir::function_key(s.fn_name, s.fn_overload);
-    for (const auto& f : fun_defs) {
-      if ((key.empty()
-               ? f.name == s.fn_name
-               : stanli::mir::function_key(f) == key || f.name == s.fn_name) &&
-          seen->insert(&f).second) {
-        for (const auto& st : f.body)
-          if (stmt_has_print(st, fun_defs, seen)) return true;
-      }
-    }
+    if (any_matching_fn_has_print(fun_defs, seen, s.fn_name, &key)) return true;
   }
   for (const auto& child : s.body)
     if (stmt_has_print(child, fun_defs, seen)) return true;
@@ -593,24 +583,13 @@ bool stmt_has_print(const stanli::mir::Stmt& s,
 bool expr_has_print(const stanli::mir::Expr& e,
                     const std::vector<stanli::mir::FunDef>& fun_defs,
                     std::set<const stanli::mir::FunDef*>* seen) {
-  if (e.kind == stanli::mir::Expr::Var) {
-    for (const auto& f : fun_defs) {
-      if (f.name == e.name && seen->insert(&f).second) {
-        for (const auto& st : f.body)
-          if (stmt_has_print(st, fun_defs, seen)) return true;
-      }
-    }
-  }
+  if (e.kind == stanli::mir::Expr::Var &&
+      any_matching_fn_has_print(fun_defs, seen, e.name, nullptr))
+    return true;
   if (e.kind == stanli::mir::Expr::FunApp &&
       e.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
     const std::string key = stanli::mir::function_key(e);
-    for (const auto& f : fun_defs) {
-      if ((stanli::mir::function_key(f) == key || f.name == e.name) &&
-          seen->insert(&f).second) {
-        for (const auto& st : f.body)
-          if (stmt_has_print(st, fun_defs, seen)) return true;
-      }
-    }
+    if (any_matching_fn_has_print(fun_defs, seen, e.name, &key)) return true;
   }
   for (const auto& a : e.args)
     if (expr_has_print(a, fun_defs, seen)) return true;
@@ -621,11 +600,8 @@ bool function_candidates_have_print(
     const std::vector<const stanli::mir::FunDef*>& candidates,
     const std::vector<stanli::mir::FunDef>& fun_defs) {
   std::set<const stanli::mir::FunDef*> seen;
-  for (const auto* f : candidates) {
-    if (!seen.insert(f).second) continue;
-    for (const auto& st : f->body)
-      if (stmt_has_print(st, fun_defs, &seen)) return true;
-  }
+  for (const auto* f : candidates)
+    if (body_has_print(*f, fun_defs, &seen)) return true;
   return false;
 }
 
@@ -740,39 +716,32 @@ int stanli_function_call(const stanli_function* function,
     }
 
     const PlanResult resolved = resolve_plan(*function, *selected, values);
-    if (!resolved.plan || !resolved.plan->ok) {
-      const std::string why =
-          resolved.plan && !resolved.plan->refusal.empty()
-              ? resolved.plan->refusal
-              : (!resolved.note.empty()
-                     ? resolved.note
-                     : "standalone function compilation failed");
-      if (function->report_execution)
-        stanli::report_execution_function(selected->name, false, why, 0);
-      throw std::runtime_error(why);
-    }
+    const bool ok = resolved.plan && resolved.plan->ok;
+    const std::string why =
+        ok ? resolved.note
+           : (resolved.plan && !resolved.plan->refusal.empty()
+                  ? resolved.plan->refusal
+                  : (!resolved.note.empty()
+                         ? resolved.note
+                         : "standalone function compilation failed"));
     if (function->report_execution)
       stanli::report_execution_function(
-          selected->name, true, resolved.note,
-          resolved.plan->program
+          selected->name, ok, why,
+          ok && resolved.plan->program
               ? (int64_t)resolved.plan->program->module->types.size()
               : 0);
+    if (!ok) throw std::runtime_error(why);
     // Execution errors propagate. Never repeat effects through a fallback.
     std::vector<stanli::DataMap::Entry> results =
         run_function(*resolved.plan, values, resolved.allow_native);
-    if (results.empty()) {
-      // A void function invokes the writer once with an empty result.
-      if (write_result(result_context, 0, nullptr, 0, nullptr, 0, nullptr, 0) !=
-          0)
+    if (results.empty()) results.emplace_back();
+    for (const stanli::DataMap::Entry& r : results)
+      if (write_result(result_context, r.is_int ? 1 : 0,
+                       r.r.empty() ? nullptr : r.r.data(), r.r.size(),
+                       r.i.empty() ? nullptr : r.i.data(), r.i.size(),
+                       r.dims.empty() ? nullptr : r.dims.data(),
+                       r.dims.size()) != 0)
         throw std::runtime_error("function result writer failed");
-    } else {
-      for (const stanli::DataMap::Entry& result : results) {
-        if (write_result(result_context, result.is_int ? 1 : 0, result.r.data(),
-                         result.r.size(), result.i.data(), result.i.size(),
-                         result.dims.data(), result.dims.size()) != 0)
-          throw std::runtime_error("function result writer failed");
-      }
-    }
     if (report_trace)
       stanli::emit_diagnostic(stanli::execution_trace_report(trace));
     return 0;
@@ -812,28 +781,29 @@ int stanli_function_call_values(const stanli_function* function,
       if (static_cast<uint64_t>(checked_elements(dims, name)) != arg.size)
         throw std::runtime_error("argument '" + name +
                                  "' storage does not match its dimensions");
-      if (arg.is_int == 1) {
-        if (arg.size != 0 && arg.ints == nullptr)
-          throw std::runtime_error("integer argument '" + name + "' is null");
-        if (dims.empty()) {
-          values.set_int(name, arg.ints[0]);
-        } else {
-          std::vector<int> data;
-          if (arg.size != 0) data.assign(arg.ints, arg.ints + arg.size);
-          values.set_int_array(name, std::move(data), std::move(dims));
-        }
-      } else if (arg.is_int == 0) {
-        if (arg.size != 0 && arg.reals == nullptr)
-          throw std::runtime_error("real argument '" + name + "' is null");
-        if (dims.empty()) {
-          values.set_real(name, arg.reals[0]);
-        } else {
-          std::vector<double> data;
-          if (arg.size != 0) data.assign(arg.reals, arg.reals + arg.size);
-          values.set_real_array(name, std::move(data), std::move(dims));
-        }
-      } else {
+      if (arg.is_int != 0 && arg.is_int != 1)
         throw std::runtime_error("argument '" + name + "' has invalid is_int");
+      if (arg.size != 0 &&
+          (arg.is_int ? (arg.ints == nullptr) : (arg.reals == nullptr)))
+        throw std::runtime_error(std::string(arg.is_int ? "integer" : "real") +
+                                 " argument '" + name + "' is null");
+      if (arg.is_int) {
+        if (dims.empty())
+          values.set_int(name, arg.ints[0]);
+        else
+          values.set_int_array(
+              name,
+              arg.size ? std::vector<int>(arg.ints, arg.ints + arg.size)
+                       : std::vector<int>{},
+              std::move(dims));
+      } else if (dims.empty()) {
+        values.set_real(name, arg.reals[0]);
+      } else {
+        values.set_real_array(
+            name,
+            arg.size ? std::vector<double>(arg.reals, arg.reals + arg.size)
+                     : std::vector<double>{},
+            std::move(dims));
       }
     }
     return stanli_function_call(function, &values, write_result, result_context,

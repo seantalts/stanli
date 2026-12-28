@@ -207,15 +207,20 @@ const std::map<std::string, const mir::FunDef*>& stdlib_functions(
   return lib->funs;
 }
 
+const std::vector<const mir::FunDef*>* overloads_of(std::string_view name) {
+  const Library* lib = library(name);
+  if (lib == nullptr) return nullptr;
+  const auto found = lib->overloads.find(name);
+  return found == lib->overloads.end() ? nullptr : &found->second;
+}
+
 const mir::FunDef* stdlib_overload(std::string_view name,
                                    const std::vector<mir::UnsizedView>& args,
                                    bool* elementwise) {
   *elementwise = false;
-  const Library* lib = library(name);
-  if (lib == nullptr) return nullptr;
-  const auto found = lib->overloads.find(name);
-  if (found == lib->overloads.end()) return nullptr;
-  const std::vector<const mir::FunDef*>& candidates = found->second;
+  const auto* found = overloads_of(name);
+  if (found == nullptr) return nullptr;
+  const std::vector<const mir::FunDef*>& candidates = *found;
   // The same call with every container a real, and with every container a
   // vector: the forms an elementwise function has.
   const mir::UnsizedView* shape = nullptr;
@@ -282,6 +287,11 @@ const DensityName* density_name(uint16_t opcode) {
     if (n.opcode == opcode) return &n;
   return nullptr;
 }
+const DensityName* density_name(std::string_view name) {
+  for (const DensityName& n : kDensityNames)
+    if (name == n.name) return &n;
+  return nullptr;
+}
 
 bool ends_with(std::string_view s, std::string_view suffix) {
   return s.size() >= suffix.size() &&
@@ -319,10 +329,7 @@ class Splitter {
       formal_[f_.arg_names[k]] = (int)k;
     }
     const std::vector<mir::Stmt>& body =
-        f_.body.size() == 1 && (f_.body[0].kind == mir::Stmt::Block ||
-                                f_.body[0].kind == mir::Stmt::SList)
-            ? f_.body[0].body
-            : f_.body;
+        f_.body.size() == 1 && is_seq(f_.body[0]) ? f_.body[0].body : f_.body;
     int empty_at = -1;
     std::vector<const mir::Expr*> guards;
     size_t i = 0;
@@ -380,12 +387,14 @@ class Splitter {
       if (any_stmt(c, pred)) return true;
     return false;
   }
-  static bool rejects(const mir::Stmt& s) {
-    return any_stmt(s, [](const mir::Stmt& t) {
-      return t.kind == mir::Stmt::NRFunApp &&
-             (t.fn_name == "FnReject" || t.fn_name == "FnFatalError");
-    });
+  static bool is_reject(const mir::Stmt& t) {
+    return t.kind == mir::Stmt::NRFunApp &&
+           (t.fn_name == "FnReject" || t.fn_name == "FnFatalError");
   }
+  static bool is_seq(const mir::Stmt& s) {
+    return s.kind == mir::Stmt::Block || s.kind == mir::Stmt::SList;
+  }
+  static bool rejects(const mir::Stmt& s) { return any_stmt(s, is_reject); }
   static bool returns(const mir::Stmt& s) {
     return any_stmt(
         s, [](const mir::Stmt& t) { return t.kind == mir::Stmt::Return; });
@@ -412,9 +421,7 @@ class Splitter {
   static const mir::Expr* guard(const mir::Stmt& s, const mir::Expr** value) {
     if (s.kind != mir::Stmt::IfElse || s.body.size() != 1) return nullptr;
     const mir::Stmt* r = &s.body[0];
-    while ((r->kind == mir::Stmt::Block || r->kind == mir::Stmt::SList) &&
-           r->body.size() == 1)
-      r = &r->body[0];
+    while (is_seq(*r) && r->body.size() == 1) r = &r->body[0];
     if (r->kind != mir::Stmt::Return || !r->has_init) return nullptr;
     *value = &r->rhs;
     return &s.cond;
@@ -447,9 +454,7 @@ class Splitter {
     while (!stack.empty()) {
       const mir::Stmt* t = stack.back();
       stack.pop_back();
-      if (t->kind == mir::Stmt::NRFunApp &&
-          (t->fn_name == "FnReject" || t->fn_name == "FnFatalError"))
-        message = t;
+      if (is_reject(*t)) message = t;
       for (auto it = t->body.rbegin(); it != t->body.rend(); ++it)
         stack.push_back(&*it);
     }
@@ -471,34 +476,22 @@ class Splitter {
     d_.checks.push_back(std::move(c));
   }
 
-  // Single source of truth for the three Stan Math densities that return 0.0
-  // for all-data propto BEFORE running domain checks
-  // (prim/prob/{cauchy,double_exponential,skew_double_exponential}_lpdf.hpp).
-  static bool is_propto_before_checks(std::string_view name) {
-    static constexpr std::string_view kAfterBoth[] = {
-        "cauchy_lpdf",
-        "double_exponential_lpdf",
-        "skew_double_exponential_lpdf",
-    };
-    for (std::string_view n : kAfterBoth)
-      if (name == n) return true;
-    return false;
-  }
-
   // Stan Math's order: the checks before both returns, after empty, or
-  // after both empty and all-data propto.
+  // after both empty and all-data propto (prim/prob/{cauchy,
+  // double_exponential,skew_double_exponential}_lpdf.hpp).
   void order(int empty_at) {
     const int n = (int)d_.checks.size();
-    const bool empty_last = empty_at < 0 || empty_at == n;
-    if (!d_.no_propto && is_propto_before_checks(f_.name)) {
+    const bool after_both = f_.name == "cauchy_lpdf" ||
+                            f_.name == "double_exponential_lpdf" ||
+                            f_.name == "skew_double_exponential_lpdf";
+    if (!d_.no_propto && after_both)
       d_.order = StdlibDensity::Order::AfterBoth;
-    } else if (n == 0 || empty_last) {
+    else if (n == 0 || empty_at < 0 || empty_at == n)
       d_.order = StdlibDensity::Order::First;
-    } else if (empty_at == 0) {
+    else if (empty_at == 0)
       d_.order = StdlibDensity::Order::AfterEmpty;
-    } else {
+    else
       fail("runs checks between returns in an order that Stan Math does not");
-    }
   }
 
   mir::FunDef support(const std::vector<const mir::Expr*>& guards) const {
@@ -551,11 +544,9 @@ Densities& densities() {
 }
 
 const mir::FunDef* scalar_overload(std::string_view name) {
-  const Library* lib = library(name);
-  if (lib == nullptr) return nullptr;
-  const auto found = lib->overloads.find(name);
-  if (found == lib->overloads.end()) return nullptr;
-  for (const mir::FunDef* f : found->second) {
+  const auto* found = overloads_of(name);
+  if (found == nullptr) return nullptr;
+  for (const mir::FunDef* f : *found) {
     bool all = true;
     for (const mir::UnsizedView& v : f->arg_views) all = all && scalar(v);
     if (all) return f;
@@ -566,10 +557,7 @@ const mir::FunDef* scalar_overload(std::string_view name) {
 }  // namespace
 
 bool stdlib_density_name(std::string_view name) {
-  if (entry(name) == nullptr) return false;
-  for (const DensityName& n : kDensityNames)
-    if (name == n.name) return true;
-  return false;
+  return entry(name) != nullptr && density_name(name) != nullptr;
 }
 
 int stdlib_density_n_int(uint16_t opcode) {
@@ -599,9 +587,8 @@ const StdlibDensity* stdlib_density(uint16_t opcode) {
 }
 
 const StdlibDensity* stdlib_density(std::string_view name) {
-  for (const DensityName& n : kDensityNames)
-    if (name == n.name) return stdlib_density(n.opcode);
-  return nullptr;
+  const DensityName* dn = density_name(name);
+  return dn != nullptr ? stdlib_density(dn->opcode) : nullptr;
 }
 
 std::vector<const StdlibDensity*> stdlib_densities() {

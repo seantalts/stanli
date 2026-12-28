@@ -68,6 +68,26 @@ void constrain_kernel(Lowering& lo, const mir::Stmt& s,
     pr->constants.push_back(0.0);
   };
   uint16_t& opcode = pr->opcode;
+  enum { kNone, kVec, kMat };
+  using K = mir::Transform::Kind;
+  struct Entry {
+    K kind;
+    uint16_t op;
+    uint8_t meta;
+  };
+  static constexpr Entry kMap[] = {
+      {K::CholeskyCorr, OP_CONSTRAIN_CHOL_CORR, kMat},
+      {K::Simplex, OP_CONSTRAIN_SIMPLEX, kVec},
+      {K::Ordered, OP_CONSTRAIN_ORDERED, kVec},
+      {K::PositiveOrdered, OP_CONSTRAIN_POS_ORDERED, kVec},
+      {K::UnitVector, OP_CONSTRAIN_UNIT_VECTOR, kVec},
+      {K::Correlation, OP_CONSTRAIN_CORR_MATRIX, kMat},
+      {K::Covariance, OP_CONSTRAIN_COV_MATRIX, kMat},
+      {K::CholeskyCov, OP_CONSTRAIN_CHOL_COV, kMat},
+      {K::StochasticColumn, OP_CONSTRAIN_STOCHASTIC_COLUMN, kMat},
+      {K::StochasticRow, OP_CONSTRAIN_STOCHASTIC_ROW, kMat},
+  };
+  uint8_t meta = kNone;
   switch (tr.kind) {
     case mir::Transform::Identity:
       opcode = 0;
@@ -85,72 +105,46 @@ void constrain_kernel(Lowering& lo, const mir::Stmt& s,
       arg(tr.args[0]);
       arg(tr.args[1]);
       break;
-    case mir::Transform::CholeskyCorr:
-      opcode = OP_CONSTRAIN_CHOL_CORR;
-      break;
-    case mir::Transform::Simplex:
-      opcode = OP_CONSTRAIN_SIMPLEX;
-      break;
-    case mir::Transform::Ordered:
-      opcode = OP_CONSTRAIN_ORDERED;
-      break;
-    case mir::Transform::PositiveOrdered:
-      opcode = OP_CONSTRAIN_POS_ORDERED;
-      break;
     case mir::Transform::Offset:
-      opcode = OP_CONSTRAIN_OFFSET_MULT;
-      arg(tr.args[0]);
-      constant(1.0);
-      break;
     case mir::Transform::Multiplier:
-      opcode = OP_CONSTRAIN_OFFSET_MULT;
-      constant(0.0);
-      arg(tr.args[0]);
-      break;
     case mir::Transform::OffsetMultiplier:
       opcode = OP_CONSTRAIN_OFFSET_MULT;
-      arg(tr.args[0]);
-      arg(tr.args[1]);
+      if (tr.kind == mir::Transform::Multiplier)
+        constant(0.0);
+      else
+        arg(tr.args[0]);
+      if (tr.kind == mir::Transform::Offset)
+        constant(1.0);
+      else
+        arg(tr.args[tr.kind == mir::Transform::Multiplier ? 0 : 1]);
       break;
-    case mir::Transform::UnitVector:
-      opcode = OP_CONSTRAIN_UNIT_VECTOR;
+    case mir::Transform::SumToZero: {
+      const bool mat = shape.leaf == ViewKind::Matrix;
+      opcode = mat ? OP_CONSTRAIN_SUM_TO_ZERO_MAT : OP_CONSTRAIN_SUM_TO_ZERO;
+      meta = mat ? kMat : kVec;
       break;
-    case mir::Transform::SumToZero:
-      opcode = shape.leaf == ViewKind::Matrix ? OP_CONSTRAIN_SUM_TO_ZERO_MAT
-                                              : OP_CONSTRAIN_SUM_TO_ZERO;
-      break;
-    case mir::Transform::Correlation:
-      opcode = OP_CONSTRAIN_CORR_MATRIX;
-      break;
-    case mir::Transform::Covariance:
-      opcode = OP_CONSTRAIN_COV_MATRIX;
-      break;
-    case mir::Transform::CholeskyCov:
-      opcode = OP_CONSTRAIN_CHOL_COV;
-      break;
-    case mir::Transform::StochasticColumn:
-      opcode = OP_CONSTRAIN_STOCHASTIC_COLUMN;
-      break;
-    case mir::Transform::StochasticRow:
-      opcode = OP_CONSTRAIN_STOCHASTIC_ROW;
-      break;
-    default:
-      lo.fail("this parameter constraint is not supported yet", tr.raw);
+    }
+    default: {
+      bool found = false;
+      for (const Entry& e : kMap)
+        if (e.kind == tr.kind) {
+          opcode = e.op;
+          meta = e.meta;
+          found = true;
+          break;
+        }
+      if (!found)
+        lo.fail("this parameter constraint is not supported yet", tr.raw);
+    }
   }
   const auto imm = [&](int64_t v, const char* what) {
     return (int32_t)lo.checked_immediate(v, what);
   };
-  if (opcode == OP_CONSTRAIN_SIMPLEX || opcode == OP_CONSTRAIN_ORDERED ||
-      opcode == OP_CONSTRAIN_POS_ORDERED ||
-      opcode == OP_CONSTRAIN_UNIT_VECTOR || opcode == OP_CONSTRAIN_SUM_TO_ZERO)
+  if (meta == kVec)
     pr->idata = {imm(shape.n_batch, "structured parameter batch"),
                  imm(shape.inner_raw, "structured raw leaf"),
                  imm(shape.inner_con, "structured constrained leaf")};
-  if (opcode == OP_CONSTRAIN_CHOL_CORR || opcode == OP_CONSTRAIN_CORR_MATRIX ||
-      opcode == OP_CONSTRAIN_COV_MATRIX || opcode == OP_CONSTRAIN_CHOL_COV ||
-      opcode == OP_CONSTRAIN_STOCHASTIC_COLUMN ||
-      opcode == OP_CONSTRAIN_STOCHASTIC_ROW ||
-      opcode == OP_CONSTRAIN_SUM_TO_ZERO_MAT)
+  else if (meta == kMat)
     pr->idata = {imm(shape.n_batch, "structured parameter batch"),
                  imm(shape.inner_raw, "structured raw leaf"),
                  imm(shape.matrix_rows, "structured matrix rows"),
@@ -277,14 +271,13 @@ class DirectHost {
       const Lowering::ParamShape shape = lo_.param_shape(
           other.type, *other.read_transform, other.read_dims, raw);
       leaf_is_matrix.push_back(shape.leaf == ViewKind::Matrix);
-      CompiledModel::UncParam::Leaf free;
+      using Leaf = CompiledModel::UncParam::Leaf;
+      Leaf free;
       for (const mir::detail::TupleSlot& slot : other.path) {
-        const int comp =
-            slot.is_complex
-                ? (slot.component == 1
-                       ? CompiledModel::UncParam::Leaf::kComplexRealComponent
-                       : CompiledModel::UncParam::Leaf::kComplexImagComponent)
-                : slot.component;
+        const int comp = slot.is_complex ? (slot.component == 1
+                                                ? Leaf::kComplexRealComponent
+                                                : Leaf::kComplexImagComponent)
+                                         : slot.component;
         free.path.emplace_back(slot.before, comp);
       }
       free.dims = shape.raw_dims;
@@ -364,19 +357,17 @@ class DirectHost {
         param.offset = gather.empty() ? 0 : gather[0];
         if (!contiguous) param.gather = std::move(gather);
         param.leaf = leaf;
-        params_[s.decl_id] = param;
-        order_.push_back(s.decl_id);
-        continue;
+      } else {
+        param.offset = n_unconstrained_;
+        n_unconstrained_ += param.shape.raw_len;
+        param_names_.push_back(s.decl_id);
+        CompiledModel::UncParam u;
+        u.name = s.decl_id;
+        u.len = param.shape.raw_len;
+        u.dims = param.shape.raw_dims;
+        u.transform = s.read_transform->kind;
+        unc_params_.push_back(std::move(u));
       }
-      param.offset = n_unconstrained_;
-      n_unconstrained_ += param.shape.raw_len;
-      param_names_.push_back(s.decl_id);
-      CompiledModel::UncParam u;
-      u.name = s.decl_id;
-      u.len = param.shape.raw_len;
-      u.dims = param.shape.raw_dims;
-      u.transform = s.read_transform->kind;
-      unc_params_.push_back(std::move(u));
       params_[s.decl_id] = param;
       order_.push_back(s.decl_id);
     }
@@ -400,58 +391,47 @@ class DirectHost {
       o.reduce_sum.min_chunk_ns = options_.reduce_sum_min_chunk_ns;
       o.reduce_sum.max_chunks = options_.reduce_sum_max_chunks;
     }
-    o.extern_int = [this](const mir::Expr& x, long* out) {
+    auto data_entry =
+        [this](const mir::Expr& x,
+               std::optional<DataMap::Entry>& tmp) -> const DataMap::Entry* {
+      if (x.kind == mir::Expr::Var) return lo_.td_find(x.name);
+      tmp = lo_.try_eval_pure(x);
+      return tmp ? &*tmp : nullptr;
+    };
+    o.extern_int = [this, data_entry](const mir::Expr& x, long* out) {
       if (!x.data_only) return false;
-      if (x.kind == mir::Expr::Var) {
+      if (x.kind == mir::Expr::Var)
         if (auto it = lo_.int_env.find(x.name); it != lo_.int_env.end()) {
           *out = it->second;
           return true;
         }
-        if (const DataMap::Entry* en = lo_.td_find(x.name);
-            en && en->is_int && en->i.size() == 1 && en->dims.empty()) {
-          *out = en->i[0];
-          return true;
-        }
+      std::optional<DataMap::Entry> tmp;
+      const DataMap::Entry* en = data_entry(x, tmp);
+      if (!en || !en->is_int || en->i.size() != 1 ||
+          (x.kind == mir::Expr::Var && !en->dims.empty()))
         return false;
-      }
-      auto evaluated = lo_.try_eval_pure(x);
-      if (!evaluated || !evaluated->is_int || evaluated->i.size() != 1)
-        return false;
-      *out = evaluated->i[0];
+      *out = en->i[0];
       return true;
     };
-    o.extern_real = [this](const mir::Expr& x, double* value) {
-      if (x.kind == mir::Expr::Var) {
-        const DataMap::Entry* en = lo_.td_find(x.name);
-        if (!en || en->is_int || en->r.size() != 1 || !en->dims.empty())
-          return false;
-        *value = en->r[0];
-        return true;
-      }
-      auto evaluated = lo_.try_eval_pure(x);
-      if (!evaluated || evaluated->is_int || evaluated->r.size() != 1)
+    o.extern_real = [data_entry](const mir::Expr& x, double* value) {
+      std::optional<DataMap::Entry> tmp;
+      const DataMap::Entry* en = data_entry(x, tmp);
+      if (!en || en->is_int || en->r.size() != 1 ||
+          (x.kind == mir::Expr::Var && !en->dims.empty()))
         return false;
-      *value = evaluated->r[0];
+      *value = en->r[0];
       return true;
     };
-    o.extern_ints = [this](const mir::Expr& x, std::vector<long>* values,
-                           std::vector<int64_t>* dims) {
+    o.extern_ints = [data_entry](const mir::Expr& x, std::vector<long>* values,
+                                 std::vector<int64_t>* dims) {
       if (!x.data_only || x.unsized.depth == 0 ||
           x.unsized.leaf != mir::UnsizedLeaf::Int)
         return false;
-      if (x.kind == mir::Expr::Var) {
-        const DataMap::Entry* en = lo_.td_find(x.name);
-        if (!en || !en->is_int || en->i.size() != en->r.size()) return false;
-        values->assign(en->i.begin(), en->i.end());
-        *dims = en->dims;
-        return true;
-      }
-      auto evaluated = lo_.try_eval_pure(x);
-      if (!evaluated || !evaluated->is_int ||
-          evaluated->i.size() != evaluated->r.size())
-        return false;
-      values->assign(evaluated->i.begin(), evaluated->i.end());
-      *dims = evaluated->dims;
+      std::optional<DataMap::Entry> tmp;
+      const DataMap::Entry* en = data_entry(x, tmp);
+      if (!en || !en->is_int || en->i.size() != en->r.size()) return false;
+      values->assign(en->i.begin(), en->i.end());
+      *dims = en->dims;
       return true;
     };
     o.higher_order = [this](const mir::Expr& x, ir::RegionCalls& c,
@@ -603,7 +583,10 @@ class DirectHost {
     o.write_columns = true;
     const ir::LowerResult r =
         ir::lower_mir_model(p_.generate_quantities, o, passes());
-    if (!r.ok) throw CompileError("write_array cannot be compiled: " + r.why);
+    auto fail_wa = [](const std::string& msg) -> void {
+      throw CompileError("write_array cannot be compiled: " + msg);
+    };
+    if (!r.ok) fail_wa(r.why);
     CompiledModel::WriteArray wa;
     wa.n_unconstrained = n_unconstrained_;
     ModelProgram mp;
@@ -629,10 +612,7 @@ class DirectHost {
                 lo_.sized_len(var.type, nullptr, nullptr, var.name)};
           });
       if (owner == nullptr)
-        throw CompileError(
-            "write_array cannot be compiled: FnWriteParam "
-            "matches no output variable: " +
-            col.raw);
+        fail_wa("FnWriteParam matches no output variable: " + col.raw);
       if (owner->block != mir::OutputVar::Block::Parameters && !n_tp_start)
         n_tp_start = wa.columns.size();
       if (owner->block == mir::OutputVar::Block::GeneratedQuantities &&
@@ -640,14 +620,9 @@ class DirectHost {
         n_gq_start = wa.columns.size();
       leaf = mir::detail::output_leaf(lo_.tuples, *owner, leaf, cursor.part());
       if (!leaf && mir::detail::is_tuple_or_complex(owner->type))
-        throw CompileError(
-            "write_array cannot be compiled: cannot name a write of part of "
-            "tuple " +
-            owner->name);
+        fail_wa("cannot name a write of part of tuple " + owner->name);
       auto named = mir::detail::output_name(owner->name, leaf, col.index);
-      if (!named)
-        throw CompileError("write_array cannot be compiled: a column of " +
-                           owner->name + " has no name");
+      if (!named) fail_wa("a column of " + owner->name + " has no name");
       const int slot = mp.add_slot(len);
       CompiledModel::ParamView pv{std::move(named->name), slot, len};
       pv.variable = std::move(named->variable);
@@ -658,10 +633,7 @@ class DirectHost {
           break;
         case ir::WriteColumn::Naming::Matrix:
           if (col.view.kind != ViewKind::Matrix)
-            throw CompileError(
-                "write_array cannot be compiled: FnWriteParam of a matrix "
-                "with unknown shape: " +
-                pv.name);
+            fail_wa("FnWriteParam of a matrix with unknown shape: " + pv.name);
           pv.rows = col.view.rows;
           pv.naming = Naming::Matrix;
           break;

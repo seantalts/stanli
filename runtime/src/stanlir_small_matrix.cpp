@@ -95,24 +95,22 @@ bool static_f64(const Module& m, ValueId v) {
 bool small(int64_t d) { return d >= 1 && d <= kSmallMatrixMaxDim; }
 
 std::optional<Shape> shape_for_opcode(uint16_t opcode) {
-  switch (opcode) {
-    case OP_GEMM:
-    case OP_MATVEC:
-      return Shape::Product;
-    case OP_CHOLESKY:
-      return Shape::Cholesky;
-    case OP_MDIVIDE_LEFT_TRI_LOW:
-      return Shape::TriLow;
-    case OP_QUAD_FORM:
-    case OP_QUAD_FORM_SYM:
-      return Shape::QuadForm;
-    case OP_DIAG_MULTIPLY:
-      return Shape::Diag;
-    case OP_DOT:
-      return Shape::Dot;
-    default:
-      return std::nullopt;
-  }
+  static constexpr std::pair<uint16_t, Shape> kTable[] = {
+      {OP_GEMM, Shape::Product},       {OP_MATVEC, Shape::Product},
+      {OP_CHOLESKY, Shape::Cholesky},  {OP_MDIVIDE_LEFT_TRI_LOW, Shape::TriLow},
+      {OP_QUAD_FORM, Shape::QuadForm}, {OP_QUAD_FORM_SYM, Shape::QuadForm},
+      {OP_DIAG_MULTIPLY, Shape::Diag}, {OP_DOT, Shape::Dot},
+  };
+  for (const auto& [op, sh] : kTable)
+    if (op == opcode) return sh;
+  return std::nullopt;
+}
+
+std::optional<int64_t> const_int64(const Module& m, const FnInfo& I,
+                                   ValueId v) {
+  double x = 0;
+  return pass_detail::const_scalar(m, I, v, &x) ? narrow<int64_t>(x)
+                                                : std::nullopt;
 }
 
 std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
@@ -154,25 +152,27 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
   if (!sh) return std::nullopt;
   Call c;
   c.shape = *sh;
+  const auto set_rc = [&](int64_t r, int64_t co) {
+    c.rows = r;
+    c.cols = co;
+    return small(r) && small(co);
+  };
+  const bool two_in = op.n_in == 2 && id.size() == 2;
   switch (*sh) {
     case Shape::Product: {
       const bool gemm = s.opcode == OP_GEMM;
       if (op.n_in != 2 || id.size() != (gemm ? 3u : 2u) || s.variant != 0)
         return std::nullopt;
-      c.rows = id[0];
       c.inner = id[1];
-      c.cols = gemm ? id[2] : 1;
-      if (!small(c.rows) || !small(c.inner) || !small(c.cols) ||
+      if (!set_rc(id[0], gemm ? id[2] : 1) || !small(c.inner) ||
           !lens({c.rows * c.inner, c.inner * c.cols, c.rows * c.cols}))
         return std::nullopt;
       c.flops = c.rows * c.inner * c.cols;
       return c;
     }
     case Shape::Cholesky: {
-      if (op.n_in != 1 || id.size() != 1) return std::nullopt;
-      c.shape = Shape::Cholesky;
-      c.rows = id[0];
-      if (!small(c.rows) || !lens({c.rows * c.rows, c.rows * c.rows}))
+      if (op.n_in != 1 || id.size() != 1 || !set_rc(id[0], id[0]) ||
+          !lens({c.rows * c.rows, c.rows * c.rows}))
         return std::nullopt;
       c.flops = c.rows * c.rows * (c.rows + 3) / 3;
       return c;
@@ -180,26 +180,17 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
     case Shape::TriLow: {
       // Bit 0: a var result, which Stan Math's reverse-mode overload
       // solves as a dynamic matrix, so a vector takes the matrix kernel.
-      if (op.n_in != 2 || id.size() != 2 || !(s.variant & 1u))
-        return std::nullopt;
-      c.shape = Shape::TriLow;
-      c.rows = id[0];
-      c.cols = id[1];
-      if (!small(c.rows) || !small(c.cols) ||
+      if (!two_in || !(s.variant & 1u) || !set_rc(id[0], id[1]) ||
           !lens({c.rows * c.rows, c.rows * c.cols, c.rows * c.cols}))
         return std::nullopt;
       c.flops = c.rows * (c.rows + 1) / 2 * c.cols + c.rows;
       return c;
     }
     case Shape::QuadForm: {
-      if (op.n_in != 2 || id.size() != 2) return std::nullopt;
-      c.shape = Shape::QuadForm;
       c.symmetric = s.opcode == OP_QUAD_FORM_SYM;
       c.vector = (s.variant & 1u) != 0;
       c.var_assoc = (s.variant & 2u) != 0;
-      c.rows = id[0];
-      c.cols = id[1];
-      if (!small(c.rows) || !small(c.cols) || (c.vector && c.cols != 1) ||
+      if (!two_in || !set_rc(id[0], id[1]) || (c.vector && c.cols != 1) ||
           !lens({c.rows * c.rows, c.rows * c.cols,
                  c.vector ? 1 : c.cols * c.cols}))
         return std::nullopt;
@@ -212,16 +203,10 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
       // diag_post_multiply (0 or 1) keeps its kernel: Stan Math sums each
       // row or column of the vector's adjoint in one callback, and the
       // inlined products would add the terms one at a time in reverse.
-      if (op.n_in != 2 || id.size() != 2 || s.variant < 2 || s.variant > 3)
-        return std::nullopt;
-      c.shape = Shape::Diag;
       c.post = (s.variant & 1u) != 0;
-      c.rows = id[0];
-      c.cols = id[1];
-      const int64_t nv = c.post ? c.cols : c.rows;
-      if (!small(c.rows) || !small(c.cols) ||
-          !(c.post ? lens({c.rows * c.cols, nv, c.rows * c.cols})
-                   : lens({nv, c.rows * c.cols, c.rows * c.cols})))
+      if (!two_in || s.variant < 2 || s.variant > 3 || !set_rc(id[0], id[1]) ||
+          !(c.post ? lens({c.rows * c.cols, c.cols, c.rows * c.cols})
+                   : lens({c.rows, c.rows * c.cols, c.rows * c.cols})))
         return std::nullopt;
       c.flops = c.rows * c.cols;
       return c;
@@ -229,40 +214,30 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
     case Shape::Dot: {
       if (!id.empty() || (s.variant != 0 && s.variant != 1) || len(m, y) != 1)
         return std::nullopt;
+      c.dot_self = (s.variant == 1);
       if (op.n_in == 2) {
         const int64_t n = len(m, m.in(op, 0));
         if (n < 0 || n > kSmallDotMaxLen) return std::nullopt;
-        if (s.variant == 0 && len(m, m.in(op, 1)) != n) return std::nullopt;
-        c.shape = Shape::Dot;
-        c.inner = n;
-        c.dot_self = (s.variant == 1);
-        c.flops = n;
+        if (!c.dot_self && len(m, m.in(op, 1)) != n) return std::nullopt;
+        c.inner = c.flops = n;
         return c;
       }
-      if (op.n_in == 6) {
-        double lo0_d = 0, hi0_d = 0, lo1_d = 0, hi1_d = 0;
-        if (!pass_detail::const_scalar(m, I, m.in(op, 2), &lo0_d) ||
-            !pass_detail::const_scalar(m, I, m.in(op, 3), &hi0_d) ||
-            !pass_detail::const_scalar(m, I, m.in(op, 4), &lo1_d) ||
-            !pass_detail::const_scalar(m, I, m.in(op, 5), &hi1_d))
-          return std::nullopt;
-        const auto lo0 = narrow<int64_t>(lo0_d), hi0 = narrow<int64_t>(hi0_d);
-        const auto lo1 = narrow<int64_t>(lo1_d), hi1 = narrow<int64_t>(hi1_d);
-        if (!lo0 || !hi0 || !lo1 || !hi1) return std::nullopt;
-        const int64_t len0 = len(m, m.in(op, 0)), len1 = len(m, m.in(op, 1));
-        if (*lo0 < 1 || *hi0 > len0 || *hi0 < *lo0 - 1) return std::nullopt;
-        if (*lo1 < 1 || *hi1 > len1 || *hi1 < *lo1 - 1) return std::nullopt;
-        const int64_t n0 = *hi0 - *lo0 + 1, n1 = *hi1 - *lo1 + 1;
-        if (n0 != n1 || n0 < 0 || n0 > kSmallDotMaxLen) return std::nullopt;
-        c.shape = Shape::Dot;
-        c.inner = n0;
-        c.dot_off0 = *lo0 - 1;
-        c.dot_off1 = *lo1 - 1;
-        c.dot_self = (s.variant == 1);
-        c.flops = n0;
-        return c;
-      }
-      return std::nullopt;
+      if (op.n_in != 6) return std::nullopt;
+      const auto lo0 = const_int64(m, I, m.in(op, 2));
+      const auto hi0 = const_int64(m, I, m.in(op, 3));
+      const auto lo1 = const_int64(m, I, m.in(op, 4));
+      const auto hi1 = const_int64(m, I, m.in(op, 5));
+      if (!lo0 || !hi0 || !lo1 || !hi1) return std::nullopt;
+      const int64_t len0 = len(m, m.in(op, 0)), len1 = len(m, m.in(op, 1));
+      if (*lo0 < 1 || *hi0 > len0 || *hi0 < *lo0 - 1 || *lo1 < 1 ||
+          *hi1 > len1 || *hi1 < *lo1 - 1)
+        return std::nullopt;
+      const int64_t n0 = *hi0 - *lo0 + 1, n1 = *hi1 - *lo1 + 1;
+      if (n0 != n1 || n0 < 0 || n0 > kSmallDotMaxLen) return std::nullopt;
+      c.inner = c.flops = n0;
+      c.dot_off0 = *lo0 - 1;
+      c.dot_off1 = *lo1 - 1;
+      return c;
     }
     default:
       return std::nullopt;
@@ -277,10 +252,7 @@ int64_t const_element(const Module& m, const FnInfo& I, const Op& r) {
   const int count = r.n_in - 1;
   vector<int64_t> at((size_t)count);
   for (int k = 0; k < count; ++k) {
-    double x = 0;
-    const ValueId i = m.in(r, k + 1);
-    if (!pass_detail::const_scalar(m, I, i, &x)) return -1;
-    const std::optional<int64_t> n = narrow<int64_t>(x);
+    const auto n = const_int64(m, I, m.in(r, k + 1));
     if (!n) return -1;
     at[(size_t)k] = *n;
   }
@@ -385,12 +357,7 @@ class Inliner {
     ValueId& e = it->second[(size_t)k];
     if (!e.valid()) {
       e = part_of(x, k);
-      if (!e.valid()) {
-        // A constant index in range: the Extract cannot throw.
-        Type t = Type::scalar();
-        t.flags = (uint8_t)(m_.type(x).flags & kStaticVar);
-        e = b_.emit1(OpKind::Extract, 0, {x, b_.constant_i32((int32_t)k)}, t);
-      }
+      if (!e.valid()) e = element(x, k);
       log_.push_back({x.v, k});
     }
     return e;
@@ -414,6 +381,13 @@ class Inliner {
   }
 
   ValueId mul(ValueId a, ValueId b) { return b_.binary(BinaryOp::Mul, a, b); }
+  ValueId sum_seq(int64_t n, FunctionRef<ValueId(int64_t)> term) {
+    ValueId s = term(0);
+    for (int64_t l = 1; l < n; ++l)
+      s = b_.binary(BinaryOp::Add, s, term(l), kNoContract);
+    return s;
+  }
+
   ValueId sub(ValueId a, ValueId b) { return b_.binary(BinaryOp::Sub, a, b); }
 
   // sum_l a(l) * b(l), in l order.
@@ -455,6 +429,13 @@ class Inliner {
     return a.valid() ? b_.binary(BinaryOp::And, a, b) : b;
   }
 
+  ValueId call_orig_kernel(const Op& op, uint32_t at_site) {
+    vector<ValueId> ins;
+    ins.reserve((size_t)op.n_in);
+    for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
+    return b_.call_kernel(at_site, ins, {m_.type(m_.out(op, 0))})[0];
+  }
+
   // Unless `ok`, the original kernel runs on the original inputs and raises
   // Stan Math's error. The test is Stan Math's own, so the Reject after the
   // call is not reached.
@@ -463,13 +444,10 @@ class Inliner {
     KernelSite site = m_.site(op.site_id());
     site.adjoint_mask = 0;
     const uint32_t at_site = b_.add_site(std::move(site));
-    vector<ValueId> ins;
-    for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
-    const Type out = m_.type(m_.out(op, 0));
     b_.if_else(
         ok, [] { return vector<ValueId>{}; },
         [&] {
-          b_.call_kernel(at_site, ins, {out});
+          call_orig_kernel(op, at_site);
           b_.reject(message);
           return vector<ValueId>{};
         });
@@ -508,15 +486,11 @@ class Inliner {
         if (c.inner == 0) {
           out = {b_.constant(0.0)};
         } else {
-          auto term = [&](int64_t l) {
+          out = {sum_seq(c.inner, [&](int64_t l) {
             const ValueId x0 = at(a, c.dot_off0 + l);
             return c.dot_self ? b_.unary(UnaryOp::Square, x0)
                               : mul(x0, at(bv, c.dot_off1 + l));
-          };
-          ValueId s = term(0);
-          for (int64_t l = 1; l < c.inner; ++l)
-            s = b_.binary(BinaryOp::Add, s, term(l), kNoContract);
-          out = {s};
+          })};
         }
         break;
       }
@@ -559,9 +533,8 @@ class Inliner {
       const ValueId akk = at(a, k + k * n);
       ValueId pivot = akk;
       if (k > 0) {
-        ValueId s = mul(L(k, 0), L(k, 0));
-        for (int64_t j = 1; j < k; ++j)
-          s = b_.binary(BinaryOp::Add, s, mul(L(k, j), L(k, j)), kNoContract);
+        const ValueId s =
+            sum_seq(k, [&](int64_t j) { return mul(L(k, j), L(k, j)); });
         pivot = b_.binary(BinaryOp::Sub, akk, s, kNoContract);
       }
       const ValueId good = b_.cmp(CmpOp::Gt, pivot, mul(margin, akk));
@@ -579,10 +552,10 @@ class Inliner {
     }
     // The lower triangle, column by column: the scalars, or the kernel's.
     vector<int64_t> idx;
-    for (int64_t j = 0; j < n; ++j)
-      for (int64_t i = j; i < n; ++i) idx.push_back(i + j * n);
     Elems low;
-    for (int64_t k : idx) low.push_back(l[(size_t)k]);
+    for (int64_t j = 0; j < n; ++j)
+      for (int64_t i = j; i < n; ++i)
+        low.push_back(l[(size_t)idx.emplace_back(i + j * n)]);
     const Elems chosen = or_kernel(ok, op, low, idx);
     for (size_t p = 0; p < idx.size(); ++p) l[(size_t)idx[p]] = chosen[p];
     return l;
@@ -593,13 +566,10 @@ class Inliner {
   Elems or_kernel(ValueId ok, const Op& op, const Elems& scalars,
                   const vector<int64_t>& idx) {
     const uint32_t at_site = b_.add_site(m_.site(op.site_id()));
-    vector<ValueId> ins;
-    for (int k = 0; k < op.n_in; ++k) ins.push_back(m_.in(op, k));
-    const Type out = m_.type(m_.out(op, 0));
     return b_.if_else(
         ok, [&] { return scalars; },
         [&] {
-          const ValueId f = b_.call_kernel(at_site, ins, {out})[0];
+          const ValueId f = call_orig_kernel(op, at_site);
           Elems e;
           for (int64_t k : idx) e.push_back(element(f, k));
           return e;
