@@ -565,9 +565,9 @@ int vector_integer_rng_draw(const double* probabilities, size_t size,
                             WaRng& rng, uint8_t variant) {
   if (size != 0 && probabilities == nullptr)
     throw std::logic_error("malformed categorical RNG arguments");
-  Eigen::VectorXd theta(static_cast<Eigen::Index>(size));
-  for (size_t i = 0; i < size; ++i)
-    theta[static_cast<Eigen::Index>(i)] = probabilities[i];
+  const Eigen::VectorXd theta =
+      size ? Eigen::VectorXd(RealMap(probabilities, (Eigen::Index)size))
+           : Eigen::VectorXd();
   switch (variant) {
     case kCategoricalRngVariant:
       return stan::math::categorical_rng(theta, rng.gen());
@@ -605,21 +605,20 @@ void multi_normal_rng_draw(const double* location, size_t location_size,
         "Size of location parameter", location_size,
         "rows of covariance parameter", covariance_rows);
 
-  Eigen::VectorXd mu(static_cast<Eigen::Index>(location_size));
-  for (size_t i = 0; i < location_size; ++i)
-    mu[static_cast<Eigen::Index>(i)] = location[i];
-  Eigen::MatrixXd sigma(static_cast<Eigen::Index>(covariance_rows),
-                        static_cast<Eigen::Index>(covariance_cols));
-  for (size_t j = 0; j < covariance_cols; ++j)
-    for (size_t i = 0; i < covariance_rows; ++i)
-      sigma(static_cast<Eigen::Index>(i), static_cast<Eigen::Index>(j)) =
-          covariance[j * covariance_rows + i];
-
+  const Eigen::VectorXd mu =
+      location_size
+          ? Eigen::VectorXd(RealMap(location, (Eigen::Index)location_size))
+          : Eigen::VectorXd();
+  const Eigen::MatrixXd sigma =
+      covariance_size ? Eigen::MatrixXd(Eigen::Map<const Eigen::MatrixXd>(
+                            covariance, (Eigen::Index)covariance_rows,
+                            (Eigen::Index)covariance_cols))
+                      : Eigen::MatrixXd((Eigen::Index)covariance_rows,
+                                        (Eigen::Index)covariance_cols);
   const Eigen::VectorXd draw =
       cholesky ? stan::math::multi_normal_cholesky_rng(mu, sigma, rng.gen())
                : stan::math::multi_normal_rng(mu, sigma, rng.gen());
-  for (size_t i = 0; i < output_size; ++i)
-    output[i] = draw[static_cast<Eigen::Index>(i)];
+  if (output_size) std::copy_n(draw.data(), output_size, output);
 }
 
 void dirichlet_rng_draw(const double* alpha, size_t alpha_size, double* output,
@@ -627,14 +626,13 @@ void dirichlet_rng_draw(const double* alpha, size_t alpha_size, double* output,
   if ((alpha_size != 0 && alpha == nullptr) ||
       (output_size != 0 && output == nullptr) || output_size != alpha_size)
     throw std::logic_error("malformed dirichlet RNG arguments");
-  Eigen::VectorXd a(static_cast<Eigen::Index>(alpha_size));
-  for (size_t i = 0; i < alpha_size; ++i)
-    a[static_cast<Eigen::Index>(i)] = alpha[i];
+  const Eigen::VectorXd a =
+      alpha_size ? Eigen::VectorXd(RealMap(alpha, (Eigen::Index)alpha_size))
+                 : Eigen::VectorXd();
   // Stan Math reads the first element of an empty vector.
   stan::math::check_nonzero_size("dirichlet_rng", "prior sample sizes", a);
   const Eigen::VectorXd draw = stan::math::dirichlet_rng(a, rng.gen());
-  for (size_t i = 0; i < output_size; ++i)
-    output[i] = draw[static_cast<Eigen::Index>(i)];
+  if (output_size) std::copy_n(draw.data(), output_size, output);
 }
 
 namespace {
@@ -728,6 +726,10 @@ RngDraw rng_result(const std::vector<Eigen::VectorXd>& draws) {
   out.cols = static_cast<int64_t>(draws.size());
   return out;
 }
+template <class Fn>
+RngDraw call_loc_or_vec(const RngArgument& arg, Fn&& fn) {
+  return arg.rows != 0 ? fn(rng_locations(arg)) : fn(rng_vector(arg));
+}
 }  // namespace
 
 const LibraryRngSpec* library_rng_spec(const std::string& name) {
@@ -802,17 +804,15 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
       return rng_result(hidden_states);
     }
     case LibraryRng::MultiStudentT:
-      if (a[1].rows != 0)
-        return rng_result(m::multi_student_t_rng(
-            a[0].data[0], rng_locations(a[1]), rng_matrix(a[2]), g));
-      return rng_result(m::multi_student_t_rng(a[0].data[0], rng_vector(a[1]),
-                                               rng_matrix(a[2]), g));
+      return call_loc_or_vec(a[1], [&](const auto& loc) {
+        return rng_result(
+            m::multi_student_t_rng(a[0].data[0], loc, rng_matrix(a[2]), g));
+      });
     case LibraryRng::MultiStudentTCholesky:
-      if (a[1].rows != 0)
-        return rng_result(m::multi_student_t_cholesky_rng(
-            a[0].data[0], rng_locations(a[1]), rng_matrix(a[2]), g));
-      return rng_result(m::multi_student_t_cholesky_rng(
-          a[0].data[0], rng_vector(a[1]), rng_matrix(a[2]), g));
+      return call_loc_or_vec(a[1], [&](const auto& loc) {
+        return rng_result(m::multi_student_t_cholesky_rng(a[0].data[0], loc,
+                                                          rng_matrix(a[2]), g));
+      });
     case LibraryRng::OrderedLogistic:
       return rng_result(
           m::ordered_logistic_rng(a[0].data[0], rng_vector(a[1]), g));
@@ -862,11 +862,9 @@ RngDraw library_rng_draw(const LibraryRngSpec& spec, const RngArgument* args,
       return rng_result(draw);
     }
     case LibraryRng::MultiNormalPrec:
-      if (a[0].rows != 0)
-        return rng_result(
-            m::multi_normal_prec_rng(rng_locations(a[0]), rng_matrix(a[1]), g));
-      return rng_result(
-          m::multi_normal_prec_rng(rng_vector(a[0]), rng_matrix(a[1]), g));
+      return call_loc_or_vec(a[0], [&](const auto& loc) {
+        return rng_result(m::multi_normal_prec_rng(loc, rng_matrix(a[1]), g));
+      });
     case LibraryRng::MatrixNormalPrec: {
       // Avoid pulling in RowMajor * Transpose<ColMajor> generic_product_impl
       // from stan::math::matrix_normal_prec_rng by applying LDLT solves and

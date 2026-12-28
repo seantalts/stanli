@@ -47,6 +47,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -62,7 +63,7 @@ struct has_neg_log_prob_grad<
                std::declval<Eigen::VectorXd&>(),
                std::declval<stan::callbacks::logger&>()))>> : std::true_type {};
 
-template <class Model, class Point, class BaseRNG>
+template <typename Model, typename Point, typename BaseRNG>
 class base_hamiltonian {
  public:
   explicit base_hamiltonian(const Model& model) : model_(model) {}
@@ -72,16 +73,20 @@ class base_hamiltonian {
 
   virtual double T(Point& z) = 0;
   double V(Point& z) { return z.V; }
-  virtual double tau(Point& z) = 0;
-  virtual double phi(Point& z) = 0;
+  virtual double tau(Point& z) { return T(z); }
+  virtual double phi(Point& z) { return V(z); }
   double H(Point& z) { return T(z) + V(z); }
 
-  virtual double dG_dt(Point& z, stan::callbacks::logger& logger) = 0;
-  virtual Eigen::VectorXd dtau_dq(Point& z,
-                                  stan::callbacks::logger& logger) = 0;
+  virtual double dG_dt(Point& z, stan::callbacks::logger&) {
+    return 2 * T(z) - z.q.dot(z.g);
+  }
+  virtual Eigen::VectorXd dtau_dq(Point&, stan::callbacks::logger&) {
+    return Eigen::VectorXd::Zero(model_.num_params_r());
+  }
   virtual Eigen::VectorXd dtau_dp(Point& z) = 0;
-  virtual Eigen::VectorXd dphi_dq(Point& z,
-                                  stan::callbacks::logger& logger) = 0;
+  virtual Eigen::VectorXd dphi_dq(Point& z, stan::callbacks::logger&) {
+    return z.g;
+  }
   virtual void sample_p(Point& z, BaseRNG& rng) = 0;
 
   void init(Point& z, stan::callbacks::logger& logger) {
@@ -139,6 +144,13 @@ class base_hamiltonian {
   }
 };
 
+template <class BaseRNG, class Fn>
+inline void fill_std_normal(BaseRNG& rng, Eigen::Index n, Fn&& assign) {
+  boost::variate_generator<BaseRNG&, boost::normal_distribution<>> draw(
+      rng, boost::normal_distribution<>());
+  for (Eigen::Index i = 0; i < n; ++i) assign(i, draw());
+}
+
 template <class Model, class BaseRNG>
 class unit_e_metric
     : public base_hamiltonian<Model, stan::mcmc::unit_e_point, BaseRNG> {
@@ -149,15 +161,6 @@ class unit_e_metric
   double T(stan::mcmc::unit_e_point& z) override {
     return 0.5 * z.p.squaredNorm();
   }
-  double tau(stan::mcmc::unit_e_point& z) override { return T(z); }
-  double phi(stan::mcmc::unit_e_point& z) override { return this->V(z); }
-  double dG_dt(stan::mcmc::unit_e_point& z, stan::callbacks::logger&) override {
-    return 2 * T(z) - z.q.dot(z.g);
-  }
-  Eigen::VectorXd dtau_dq(stan::mcmc::unit_e_point&,
-                          stan::callbacks::logger&) override {
-    return Eigen::VectorXd::Zero(this->model_.num_params_r());
-  }
   Eigen::VectorXd dtau_dp(stan::mcmc::unit_e_point& z) override { return z.p; }
   void dtau_dp_into(stan::mcmc::unit_e_point& z, Eigen::VectorXd& out) const {
     out.noalias() = z.p;
@@ -165,14 +168,9 @@ class unit_e_metric
   void advance_q(stan::mcmc::unit_e_point& z, double epsilon) {
     z.q.noalias() += epsilon * z.p;
   }
-  Eigen::VectorXd dphi_dq(stan::mcmc::unit_e_point& z,
-                          stan::callbacks::logger&) override {
-    return z.g;
-  }
   void sample_p(stan::mcmc::unit_e_point& z, BaseRNG& rng) override {
-    boost::variate_generator<BaseRNG&, boost::normal_distribution<>>
-        rand_unit_gaus(rng, boost::normal_distribution<>());
-    for (int i = 0; i < z.p.size(); ++i) z.p(i) = rand_unit_gaus();
+    fill_std_normal(rng, z.p.size(),
+                    [&](Eigen::Index i, double v) { z.p(i) = v; });
   }
 };
 
@@ -186,15 +184,6 @@ class diag_e_metric
   double T(stan::mcmc::diag_e_point& z) override {
     return 0.5 * z.p.dot(z.inv_e_metric_.cwiseProduct(z.p));
   }
-  double tau(stan::mcmc::diag_e_point& z) override { return T(z); }
-  double phi(stan::mcmc::diag_e_point& z) override { return this->V(z); }
-  double dG_dt(stan::mcmc::diag_e_point& z, stan::callbacks::logger&) override {
-    return 2 * T(z) - z.q.dot(z.g);
-  }
-  Eigen::VectorXd dtau_dq(stan::mcmc::diag_e_point&,
-                          stan::callbacks::logger&) override {
-    return Eigen::VectorXd::Zero(this->model_.num_params_r());
-  }
   Eigen::VectorXd dtau_dp(stan::mcmc::diag_e_point& z) override {
     return z.inv_e_metric_.cwiseProduct(z.p);
   }
@@ -204,15 +193,10 @@ class diag_e_metric
   void advance_q(stan::mcmc::diag_e_point& z, double epsilon) {
     z.q.noalias() += epsilon * z.inv_e_metric_.cwiseProduct(z.p);
   }
-  Eigen::VectorXd dphi_dq(stan::mcmc::diag_e_point& z,
-                          stan::callbacks::logger&) override {
-    return z.g;
-  }
   void sample_p(stan::mcmc::diag_e_point& z, BaseRNG& rng) override {
-    boost::variate_generator<BaseRNG&, boost::normal_distribution<>>
-        rand_diag_gaus(rng, boost::normal_distribution<>());
-    for (int i = 0; i < z.p.size(); ++i)
-      z.p(i) = rand_diag_gaus() / std::sqrt(z.inv_e_metric_(i));
+    fill_std_normal(rng, z.p.size(), [&](Eigen::Index i, double v) {
+      z.p(i) = v / std::sqrt(z.inv_e_metric_(i));
+    });
   }
 };
 
@@ -226,22 +210,9 @@ class dense_e_metric
   double T(stan::mcmc::dense_e_point& z) override {
     return 0.5 * z.p.transpose() * z.inv_e_metric_ * z.p;
   }
-  double tau(stan::mcmc::dense_e_point& z) override { return T(z); }
-  double phi(stan::mcmc::dense_e_point& z) override { return this->V(z); }
-  double dG_dt(stan::mcmc::dense_e_point& z,
-               stan::callbacks::logger&) override {
-    return 2 * T(z) - z.q.dot(z.g);
-  }
-  Eigen::VectorXd dtau_dq(stan::mcmc::dense_e_point&,
-                          stan::callbacks::logger&) override {
-    return Eigen::VectorXd::Zero(this->model_.num_params_r());
-  }
   Eigen::VectorXd dtau_dp(stan::mcmc::dense_e_point& z) override {
-    const Eigen::Index m = z.inv_e_metric_.rows();
-    Eigen::VectorXd out(m);
-    stanli::eigen_dgemm_into(out.data(), m, 1, z.inv_e_metric_.cols(),
-                             z.inv_e_metric_.data(), m, false, z.p.data(),
-                             z.p.size(), false, 1.0, 0.0);
+    Eigen::VectorXd out;
+    dtau_dp_into(z, out);
     return out;
   }
   void dtau_dp_into(stan::mcmc::dense_e_point& z, Eigen::VectorXd& out) const {
@@ -252,22 +223,13 @@ class dense_e_metric
                              z.p.size(), false, 1.0, 0.0);
   }
   void advance_q(stan::mcmc::dense_e_point& z, double epsilon) {
-    const Eigen::Index m = z.inv_e_metric_.rows();
-    tmp_.resize(m);
-    stanli::eigen_dgemm_into(tmp_.data(), m, 1, z.inv_e_metric_.cols(),
-                             z.inv_e_metric_.data(), m, false, z.p.data(),
-                             z.p.size(), false, 1.0, 0.0);
+    dtau_dp_into(z, tmp_);
     z.q.noalias() += epsilon * tmp_;
   }
-  Eigen::VectorXd dphi_dq(stan::mcmc::dense_e_point& z,
-                          stan::callbacks::logger&) override {
-    return z.g;
-  }
   void sample_p(stan::mcmc::dense_e_point& z, BaseRNG& rng) override {
-    boost::variate_generator<BaseRNG&, boost::normal_distribution<>>
-        rand_dense_gaus(rng, boost::normal_distribution<>());
     if (u_.size() != z.p.size()) u_.resize(z.p.size());
-    for (Eigen::Index i = 0; i < u_.size(); ++i) u_(i) = rand_dense_gaus();
+    fill_std_normal(rng, u_.size(),
+                    [&](Eigen::Index i, double v) { u_(i) = v; });
     z.p = z.inv_e_metric_.llt().matrixU().solve(u_);
   }
 
@@ -354,25 +316,25 @@ struct NutsArenaCore {
     pt.V = 0;
   }
 
+  static void maybe_replace_(void* self, const NutsArenaOps& ops,
+                             stan::mcmc::ps_point& dst,
+                             const stan::mcmc::ps_point& src, double lsw_cand,
+                             double lsw_ref) {
+    if (lsw_cand > lsw_ref ||
+        ops.rand_uniform(self) < std::exp(lsw_cand - lsw_ref))
+      copy_ps_point_(dst, src);
+  }
+
   void ensure_scratch_(Eigen::Index n, int max_depth) {
     const int need_levels = std::max(max_depth, 0);
     if (n != scratch_n_) {
-      resize_ps_point_(z_fwd_, n);
-      resize_ps_point_(z_bck_, n);
-      resize_ps_point_(z_sample_, n);
-      resize_ps_point_(z_propose_, n);
-      p_fwd_fwd_.resize(n);
-      p_sharp_fwd_fwd_.resize(n);
-      p_fwd_bck_.resize(n);
-      p_sharp_fwd_bck_.resize(n);
-      p_bck_fwd_.resize(n);
-      p_sharp_bck_fwd_.resize(n);
-      p_bck_bck_.resize(n);
-      p_sharp_bck_bck_.resize(n);
-      rho_.resize(n);
-      rho_fwd_.resize(n);
-      rho_bck_.resize(n);
-      rho_extended_.resize(n);
+      for (auto* pt : {&z_fwd_, &z_bck_, &z_sample_, &z_propose_})
+        resize_ps_point_(*pt, n);
+      for (auto* v :
+           {&p_fwd_fwd_, &p_sharp_fwd_fwd_, &p_fwd_bck_, &p_sharp_fwd_bck_,
+            &p_bck_fwd_, &p_sharp_bck_fwd_, &p_bck_bck_, &p_sharp_bck_bck_,
+            &rho_, &rho_fwd_, &rho_bck_, &rho_extended_})
+        v->resize(n);
       levels_.clear();
       scratch_n_ = n;
       scratch_max_depth_ = 0;
@@ -451,14 +413,8 @@ struct NutsArenaCore {
     log_sum_weight =
         stan::math::log_sum_exp(log_sum_weight, log_sum_weight_subtree);
 
-    if (log_sum_weight_final > log_sum_weight_subtree) {
-      copy_ps_point_(z_propose, ls.z_propose_final);
-    } else {
-      double accept_prob =
-          std::exp(log_sum_weight_final - log_sum_weight_subtree);
-      if (ops.rand_uniform(self) < accept_prob)
-        copy_ps_point_(z_propose, ls.z_propose_final);
-    }
+    maybe_replace_(self, ops, z_propose, ls.z_propose_final,
+                   log_sum_weight_final, log_sum_weight_subtree);
 
     ls.rho_subtree.noalias() = ls.rho_init + ls.rho_final;
     rho.noalias() += ls.rho_subtree;
@@ -500,24 +456,13 @@ struct NutsArenaCore {
     ops.sample_p(self);
     if (!can_reuse_vg) ops.init(self, logger);
 
-    copy_ps_point_(z_fwd_, z);
-    copy_ps_point_(z_bck_, z_fwd_);
-    copy_ps_point_(z_sample_, z_fwd_);
-    copy_ps_point_(z_propose_, z_fwd_);
-
-    p_fwd_fwd_.noalias() = z.p;
+    for (auto* pt : {&z_fwd_, &z_bck_, &z_sample_, &z_propose_})
+      copy_ps_point_(*pt, z);
     ops.dtau_dp_into(self, p_sharp_fwd_fwd_);
-
-    p_fwd_bck_.noalias() = z.p;
-    p_sharp_fwd_bck_.noalias() = p_sharp_fwd_fwd_;
-
-    p_bck_fwd_.noalias() = z.p;
-    p_sharp_bck_fwd_.noalias() = p_sharp_fwd_fwd_;
-
-    p_bck_bck_.noalias() = z.p;
-    p_sharp_bck_bck_.noalias() = p_sharp_fwd_fwd_;
-
-    rho_.noalias() = z.p;
+    for (auto* p : {&p_fwd_fwd_, &p_fwd_bck_, &p_bck_fwd_, &p_bck_bck_, &rho_})
+      p->noalias() = z.p;
+    for (auto* p : {&p_sharp_fwd_bck_, &p_sharp_bck_fwd_, &p_sharp_bck_bck_})
+      p->noalias() = p_sharp_fwd_fwd_;
 
     double log_sum_weight = 0;
     double H0 = ops.H(self);
@@ -564,13 +509,8 @@ struct NutsArenaCore {
 
       ++depth;
 
-      if (log_sum_weight_subtree > log_sum_weight) {
-        copy_ps_point_(z_sample_, z_propose_);
-      } else {
-        double accept_prob = std::exp(log_sum_weight_subtree - log_sum_weight);
-        if (ops.rand_uniform(self) < accept_prob)
-          copy_ps_point_(z_sample_, z_propose_);
-      }
+      maybe_replace_(self, ops, z_sample_, z_propose_, log_sum_weight_subtree,
+                     log_sum_weight);
 
       log_sum_weight =
           stan::math::log_sum_exp(log_sum_weight, log_sum_weight_subtree);
@@ -710,43 +650,45 @@ template <class Model, class BaseRNG>
 class unit_e_nuts
     : public pure_nuts_base<Model, unit_e_metric, pure_expl_leapfrog, BaseRNG> {
  public:
-  unit_e_nuts(const Model& model, BaseRNG& rng)
-      : pure_nuts_base<Model, unit_e_metric, pure_expl_leapfrog, BaseRNG>(
-            model, rng) {}
+  using pure_nuts_base<Model, unit_e_metric, pure_expl_leapfrog,
+                       BaseRNG>::pure_nuts_base;
 };
 
 template <class Model, class BaseRNG>
 class diag_e_nuts
     : public pure_nuts_base<Model, diag_e_metric, pure_expl_leapfrog, BaseRNG> {
  public:
-  diag_e_nuts(const Model& model, BaseRNG& rng)
-      : pure_nuts_base<Model, diag_e_metric, pure_expl_leapfrog, BaseRNG>(
-            model, rng) {}
+  using pure_nuts_base<Model, diag_e_metric, pure_expl_leapfrog,
+                       BaseRNG>::pure_nuts_base;
 };
 
 template <class Model, class BaseRNG>
 class dense_e_nuts : public pure_nuts_base<Model, dense_e_metric,
                                            pure_expl_leapfrog, BaseRNG> {
  public:
-  dense_e_nuts(const Model& model, BaseRNG& rng)
-      : pure_nuts_base<Model, dense_e_metric, pure_expl_leapfrog, BaseRNG>(
-            model, rng) {}
+  using pure_nuts_base<Model, dense_e_metric, pure_expl_leapfrog,
+                       BaseRNG>::pure_nuts_base;
 };
 
-template <class Model, class BaseRNG>
-class adapt_unit_e_nuts : public unit_e_nuts<Model, BaseRNG>,
-                          public stan::mcmc::stepsize_adapter {
+template <class BaseNuts, class Adapter, class Derived>
+class adapt_nuts_base : public BaseNuts, public Adapter {
  public:
-  adapt_unit_e_nuts(const Model& model, BaseRNG& rng)
-      : unit_e_nuts<Model, BaseRNG>(model, rng) {}
+  template <class Model, class BaseRNG, class... AdapterArgs>
+  adapt_nuts_base(const Model& model, BaseRNG& rng, AdapterArgs&&... args)
+      : BaseNuts(model, rng), Adapter(std::forward<AdapterArgs>(args)...) {}
 
   stan::mcmc::sample transition(stan::mcmc::sample& init_sample,
                                 stan::callbacks::logger& logger) {
-    stan::mcmc::sample s =
-        unit_e_nuts<Model, BaseRNG>::transition(init_sample, logger);
-    if (this->adapt_flag_)
+    stan::mcmc::sample s = BaseNuts::transition(init_sample, logger);
+    if (this->adapt_flag_) {
       this->stepsize_adaptation_.learn_stepsize(this->nom_epsilon_,
                                                 s.accept_stat());
+      if (static_cast<Derived*>(this)->learn_metric_()) {
+        this->init_stepsize(logger);
+        this->stepsize_adaptation_.set_mu(std::log(10 * this->nom_epsilon_));
+        this->stepsize_adaptation_.restart();
+      }
+    }
     return s;
   }
 
@@ -754,69 +696,63 @@ class adapt_unit_e_nuts : public unit_e_nuts<Model, BaseRNG>,
     stan::mcmc::base_adapter::disengage_adaptation();
     this->stepsize_adaptation_.complete_adaptation(this->nom_epsilon_);
   }
+
+ protected:
+  bool learn_metric_() { return false; }
 };
 
 template <class Model, class BaseRNG>
-class adapt_diag_e_nuts : public diag_e_nuts<Model, BaseRNG>,
-                          public stan::mcmc::stepsize_var_adapter {
+class adapt_unit_e_nuts
+    : public adapt_nuts_base<unit_e_nuts<Model, BaseRNG>,
+                             stan::mcmc::stepsize_adapter,
+                             adapt_unit_e_nuts<Model, BaseRNG>> {
+  using Base =
+      adapt_nuts_base<unit_e_nuts<Model, BaseRNG>, stan::mcmc::stepsize_adapter,
+                      adapt_unit_e_nuts<Model, BaseRNG>>;
+
+ public:
+  adapt_unit_e_nuts(const Model& model, BaseRNG& rng) : Base(model, rng) {}
+};
+
+template <class Model, class BaseRNG>
+class adapt_diag_e_nuts
+    : public adapt_nuts_base<diag_e_nuts<Model, BaseRNG>,
+                             stan::mcmc::stepsize_var_adapter,
+                             adapt_diag_e_nuts<Model, BaseRNG>> {
+  using Base = adapt_nuts_base<diag_e_nuts<Model, BaseRNG>,
+                               stan::mcmc::stepsize_var_adapter,
+                               adapt_diag_e_nuts<Model, BaseRNG>>;
+  friend Base;
+
  public:
   adapt_diag_e_nuts(const Model& model, BaseRNG& rng)
-      : diag_e_nuts<Model, BaseRNG>(model, rng),
-        stan::mcmc::stepsize_var_adapter(model.num_params_r()) {}
+      : Base(model, rng, model.num_params_r()) {}
 
-  stan::mcmc::sample transition(stan::mcmc::sample& init_sample,
-                                stan::callbacks::logger& logger) {
-    stan::mcmc::sample s =
-        diag_e_nuts<Model, BaseRNG>::transition(init_sample, logger);
-    if (this->adapt_flag_) {
-      this->stepsize_adaptation_.learn_stepsize(this->nom_epsilon_,
-                                                s.accept_stat());
-      bool update = this->var_adaptation_.learn_variance(this->z_.inv_e_metric_,
-                                                         this->z_.q);
-      if (update) {
-        this->init_stepsize(logger);
-        this->stepsize_adaptation_.set_mu(std::log(10 * this->nom_epsilon_));
-        this->stepsize_adaptation_.restart();
-      }
-    }
-    return s;
-  }
-
-  void disengage_adaptation() noexcept {
-    stan::mcmc::base_adapter::disengage_adaptation();
-    this->stepsize_adaptation_.complete_adaptation(this->nom_epsilon_);
+ private:
+  bool learn_metric_() {
+    return this->var_adaptation_.learn_variance(this->z_.inv_e_metric_,
+                                                this->z_.q);
   }
 };
 
 template <class Model, class BaseRNG>
-class adapt_dense_e_nuts : public dense_e_nuts<Model, BaseRNG>,
-                           public stan::mcmc::stepsize_covar_adapter {
+class adapt_dense_e_nuts
+    : public adapt_nuts_base<dense_e_nuts<Model, BaseRNG>,
+                             stan::mcmc::stepsize_covar_adapter,
+                             adapt_dense_e_nuts<Model, BaseRNG>> {
+  using Base = adapt_nuts_base<dense_e_nuts<Model, BaseRNG>,
+                               stan::mcmc::stepsize_covar_adapter,
+                               adapt_dense_e_nuts<Model, BaseRNG>>;
+  friend Base;
+
  public:
   adapt_dense_e_nuts(const Model& model, BaseRNG& rng)
-      : dense_e_nuts<Model, BaseRNG>(model, rng),
-        stan::mcmc::stepsize_covar_adapter(model.num_params_r()) {}
+      : Base(model, rng, model.num_params_r()) {}
 
-  stan::mcmc::sample transition(stan::mcmc::sample& init_sample,
-                                stan::callbacks::logger& logger) {
-    stan::mcmc::sample s =
-        dense_e_nuts<Model, BaseRNG>::transition(init_sample, logger);
-    if (this->adapt_flag_) {
-      this->stepsize_adaptation_.learn_stepsize(this->nom_epsilon_,
-                                                s.accept_stat());
-      bool update = this->covar_adaptation_.learn_covariance(
-          this->z_.inv_e_metric_, this->z_.q);
-      if (update) {
-        this->init_stepsize(logger);
-        this->stepsize_adaptation_.set_mu(std::log(10 * this->nom_epsilon_));
-        this->stepsize_adaptation_.restart();
-      }
-    }
-    return s;
-  }
-
-  void disengage_adaptation() noexcept {
-    stan::mcmc::base_adapter::disengage_adaptation();
-    this->stepsize_adaptation_.complete_adaptation(this->nom_epsilon_);
+ private:
+  bool learn_metric_() {
+    return this->covar_adaptation_.learn_covariance(this->z_.inv_e_metric_,
+                                                    this->z_.q);
   }
 };
 
