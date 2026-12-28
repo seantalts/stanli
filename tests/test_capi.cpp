@@ -2926,6 +2926,43 @@ void expect_sample_options_validated() {
             rej_cap.n_err == 5 && rej_cap.all_nan && !rej_cap.msg.empty());
     stanli_model_free(rej_m);
   }
+
+  // Empty reject("") in generated quantities still delivers a non-null error
+  // pointer and NaNs to the streaming draw callback.
+  if (stanli_has_embedded_stanc()) {
+    stanli_model* empty_rej_m = from_stan(
+        "parameters { real x; }\n"
+        "model { x ~ normal(0, 1); }\n"
+        "generated quantities { real y = 0; reject(\"\"); }\n");
+    expect_true("build empty-reject gq model", empty_rej_m != nullptr);
+    if (empty_rej_m != nullptr) {
+      struct EmptyRejCap {
+        int n_err = 0;
+        bool all_nan = true;
+      } cap;
+      auto cb = [](int32_t, int64_t, const double*, const double*,
+                   const double* wa, int64_t n_wa, const char* wa_err,
+                   void* user) {
+        auto* self = static_cast<EmptyRejCap*>(user);
+        if (wa_err != nullptr) ++self->n_err;
+        for (int64_t i = 0; i < n_wa; ++i)
+          if (!std::isnan(wa[i])) self->all_nan = false;
+      };
+      stanli_sample_opts opts;
+      stanli_sample_opts_init(&opts);
+      opts.chains = 1;
+      opts.warmup = 10;
+      opts.samples = 2;
+      expect_true("streaming gq empty reject surfaces non-null wa_error",
+                  abi9_sample_multi_stream(empty_rej_m, &opts, nullptr, nullptr,
+                                           0, 1, 0, nullptr, nullptr, nullptr,
+                                           cb, &cap, nullptr, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr,
+                                           nullptr, err, sizeof err) == 0 &&
+                      cap.n_err == 2 && cap.all_nan);
+      stanli_model_free(empty_rej_m);
+    }
+  }
 }
 
 double type7_quantile(std::vector<double> x, double p) {

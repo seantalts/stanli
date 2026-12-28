@@ -369,16 +369,18 @@ void write_row(const stanli_model& m, stanli::Executor& ex,
   }
 }
 
-void write_row_or_nan(const stanli_model& m, stanli::Executor& ex,
+bool write_row_or_nan(const stanli_model& m, stanli::Executor& ex,
                       stanli::Executor* wa_ex, const double* q, double* out,
                       int64_t width, stanli::WaRng& rng, int64_t draw_idx,
                       std::string* err_out = nullptr) {
   try {
     write_row(m, ex, wa_ex, q, out, rng);
+    return false;
   } catch (const std::domain_error& e) {
     if (width > 0)
       std::fill(out, out + width, std::numeric_limits<double>::quiet_NaN());
     if (err_out != nullptr) *err_out = e.what();
+    return true;
   } catch (const std::exception& e) {
     throw std::runtime_error("write_array failed on draw " +
                              std::to_string(draw_idx) + ": " + e.what());
@@ -2965,11 +2967,10 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
                       : slot != nullptr && !slot->buf.empty() ? slot->buf.data()
                                                               : nullptr;
         std::string wa_error_msg;
-        write_row_or_nan(*m, *execs[(size_t)c],
-                         slot != nullptr ? slot->ex : nullptr, q, out, width,
-                         rng, row, &wa_error_msg);
-        const char* wa_error =
-            wa_error_msg.empty() ? nullptr : wa_error_msg.c_str();
+        const bool rejected = write_row_or_nan(
+            *m, *execs[(size_t)c], slot != nullptr ? slot->ex : nullptr, q, out,
+            width, rng, row, &wa_error_msg);
+        const char* wa_error = rejected ? wa_error_msg.c_str() : nullptr;
         if (cb.draw != nullptr)
           cb.draw(c, row, n > 0 ? q : nullptr, sampler_row.data(), out, width,
                   wa_error, cb.draw_user);
