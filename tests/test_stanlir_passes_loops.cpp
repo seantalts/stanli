@@ -5902,6 +5902,105 @@ void test_localize_dead_col_carried() {
   }
 }
 
+void test_hoist_shared_loop_cones() {
+  PassOptions po;
+  auto count_op = [](const Prog& p, OpKind k, uint16_t sub) {
+    int n = 0;
+    pass_detail::walk_region(p.m, p.m.functions[p.fn].body,
+                             [&](OpId oi, RegionId) {
+                               const Op op = p.m.op(oi);
+                               if (op.kind == k && op.sub == sub) ++n;
+                             });
+    return n;
+  };
+  constexpr int N = 24;
+  std::vector<double> x_data(N), w1(N), w2(N);
+  for (int i = 0; i < N; ++i) {
+    x_data[(size_t)i] = -2.0 + 0.2 * i;
+    w1[(size_t)i] = 0.3 + 0.05 * i;
+    w2[(size_t)i] = 1.1 - 0.03 * i;
+  }
+  auto emit_cone = [](Builder& b, ValueId x, ValueId iv) {
+    const ValueId xv = b.extract(x, {iv});
+    const ValueId lt = b.cmp(CmpOp::Lt, xv, b.constant(0.0));
+    const ValueId neg = b.unary(UnaryOp::Neg, xv);
+    const ValueId na = b.select(lt, xv, neg);
+    return b.unary(UnaryOp::Log1p, b.unary(UnaryOp::Exp, na));
+  };
+  std::vector<double> all = w1;
+  all.insert(all.end(), w2.begin(), w2.end());
+  // 1) Shared log1p(exp(-|x|)) cone across two sibling For(0..N-1) loops
+  //    hoists once as flat vector ops with exact interp + native parity.
+  {
+    const Prog base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(N));
+          const ValueId a = b.data(Type::vec(N), 0);
+          const ValueId d = b.data(Type::vec(N), N);
+          b.for_loop(
+              i32(b, 0), i32(b, N - 1), {},
+              [&](ValueId iv, const std::vector<ValueId>&) {
+                b.target_add(mul(b, b.extract(a, {iv}), emit_cone(b, x, iv)));
+                return std::vector<ValueId>{};
+              });
+          b.for_loop(
+              i32(b, 0), i32(b, N - 1), {},
+              [&](ValueId iv, const std::vector<ValueId>&) {
+                b.target_add(mul(b, b.extract(d, {iv}), emit_cone(b, x, iv)));
+                return std::vector<ValueId>{};
+              });
+        },
+        all);
+    Prog opt = base;
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "hoist_shared_loop_cones");
+    expect_count("hoist_exp_once",
+                 count_op(opt, OpKind::Unary, (uint16_t)UnaryOp::Exp), 1);
+    expect_count("hoist_log1p_once",
+                 count_op(opt, OpKind::Unary, (uint16_t)UnaryOp::Log1p), 1);
+    check_parity("hoist_shared_interp", base, opt, {x_data}, 1e-12);
+    check_parity("hoist_shared_native", base, opt, {x_data}, 1e-12, true);
+  }
+  // 2) Loops with mismatched bounds must NOT hoist/share across loops.
+  {
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N));
+      b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   b.target_add(emit_cone(b, x, iv));
+                   return std::vector<ValueId>{};
+                 });
+      b.for_loop(i32(b, 0), i32(b, N - 2), {},
+                 [&](ValueId iv, const std::vector<ValueId>&) {
+                   b.target_add(emit_cone(b, x, iv));
+                   return std::vector<ValueId>{};
+                 });
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("hoist_mismatched_bounds_exp_kept",
+                 count_op(opt, OpKind::Unary, (uint16_t)UnaryOp::Exp), 2);
+  }
+  // 3) Checked log1p (op_can_ever_throw) must NOT be hoisted before loop 1.
+  {
+    Prog opt = build([&](Builder& b) {
+      const ValueId x = b.param(Type::vec(N));
+      for (int k = 0; k < 2; ++k)
+        b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     const ValueId v = b.emit1(
+                         OpKind::Unary, (uint16_t)UnaryOp::Log1p,
+                         {b.extract(x, {iv})}, Type::scalar(), kLog1pChecked);
+                     b.target_add(v);
+                     return std::vector<ValueId>{};
+                   });
+    });
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    expect_count("hoist_checked_log1p_kept",
+                 count_op(opt, OpKind::Unary, (uint16_t)UnaryOp::Log1p), 2);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5954,5 +6053,6 @@ int main() {
            test_runtime_reduce_local_acc_and_fma},
           {"collapse_sym_cov_exp_loops", test_collapse_sym_cov_exp_loops},
           {"localize_dead_col_carried", test_localize_dead_col_carried},
+          {"hoist_shared_loop_cones", test_hoist_shared_loop_cones},
       });
 }
