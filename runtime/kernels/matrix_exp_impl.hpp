@@ -89,11 +89,105 @@ inline void pade_order(double l1norm, int* order, int* squarings) {
   }
 }
 
+inline constexpr int64_t kSmallPadeMax = 6;
+
+inline void swap_piv_row(int64_t n, double* b, int64_t k, int64_t p) noexcept {
+  if (p != k)
+    for (int64_t j = 0; j < n; ++j) std::swap(b[k + j * n], b[p + j * n]);
+}
+inline bool inv_safe(double d) noexcept {
+  const double ad = std::abs(d);
+  return ad >= 1e-290 && ad <= 1e290;
+}
+
+// Fast partial-pivot LU for small square Pade denominators (n <= 6),
+// matching dense_blas::portable::getrf (0-based piv, no zero-skipping so
+// IEEE 0*inf / 0*NaN propagation matches Eigen's PartialPivLU).
+inline int small_getrf(int64_t n, double* __restrict a,
+                       int64_t* __restrict piv) noexcept {
+  int info = 0;
+  for (int64_t k = 0; k < n; ++k) {
+    int64_t max_row = k;
+    double max_val = std::abs(a[k + k * n]);
+    for (int64_t i = k + 1; i < n; ++i)
+      if (const double v = std::abs(a[i + k * n]); v > max_val)
+        max_val = v, max_row = i;
+    piv[k] = max_row;
+    swap_piv_row(n, a, k, max_row);
+    double* __restrict col = a + k * n;
+    const double d = col[k];
+    if (d != 0.0 && inv_safe(d)) {
+      const double inv = 1.0 / d;
+      for (int64_t i = k + 1; i < n; ++i) col[i] *= inv;
+    } else if (d != 0.0) {
+      for (int64_t i = k + 1; i < n; ++i) col[i] /= d;
+    } else if (info == 0) {
+      info = static_cast<int>(k + 1);
+    }
+    for (int64_t j = k + 1; j < n; ++j) {
+      double* __restrict aj = a + j * n;
+      const double akj = aj[k];
+      for (int64_t i = k + 1; i < n; ++i) aj[i] -= col[i] * akj;
+    }
+  }
+  return info;
+}
+
+inline void small_getrs(bool trans, int64_t n, const double* __restrict a,
+                        const int64_t* __restrict piv,
+                        double* __restrict b) noexcept {
+  double inv_d[kSmallPadeMax];
+  for (int64_t k = 0; k < n; ++k) {
+    const double d = a[k + k * n];
+    if (!inv_safe(d)) {
+      dense_blas::portable::getrs(trans, n, n, a, n, piv, b, n);
+      return;
+    }
+    inv_d[k] = 1.0 / d;
+  }
+  if (!trans) {
+    for (int64_t k = 0; k < n; ++k) swap_piv_row(n, b, k, piv[k]);
+    for (int64_t j = 0; j < n; ++j) {
+      double* __restrict bj = b + j * n;
+      for (int64_t k = 0; k < n; ++k) {
+        const double x = bj[k];
+        const double* __restrict ak = a + k * n;
+        for (int64_t i = k + 1; i < n; ++i) bj[i] -= ak[i] * x;
+      }
+      for (int64_t k = n; k-- > 0;) {
+        const double x = (bj[k] *= inv_d[k]);
+        const double* __restrict ak = a + k * n;
+        for (int64_t i = 0; i < k; ++i) bj[i] -= ak[i] * x;
+      }
+    }
+    return;
+  }
+  for (int64_t j = 0; j < n; ++j) {
+    double* __restrict bj = b + j * n;
+    for (int64_t k = 0; k < n; ++k) {
+      double s = bj[k];
+      const double* __restrict ak = a + k * n;
+      for (int64_t i = 0; i < k; ++i) s -= ak[i] * bj[i];
+      bj[k] = s * inv_d[k];
+    }
+    for (int64_t k = n; k-- > 0;) {
+      double s = bj[k];
+      const double* __restrict ak = a + k * n;
+      for (int64_t i = k + 1; i < n; ++i) s -= ak[i] * bj[i];
+      bj[k] = s;
+    }
+  }
+  for (int64_t k = n; k-- > 0;) swap_piv_row(n, b, k, piv[k]);
+}
+
 inline void lu_solve_checked(int info, bool trans, int64_t n, int64_t nrhs,
                              const double* lu, const int64_t* piv,
                              double* rhs) {
   if (info == 0) {
-    dense_blas::getrs_or_portable(trans, n, nrhs, lu, n, piv, rhs, n);
+    if (n <= kSmallPadeMax && nrhs == n)
+      small_getrs(trans, n, lu, piv, rhs);
+    else
+      dense_blas::getrs_or_portable(trans, n, nrhs, lu, n, piv, rhs, n);
   } else {
     dense_blas::portable::getrs(trans, n, nrhs, lu, n, piv, rhs, n);
   }
@@ -402,8 +496,58 @@ inline bool matrix_exp_2x2_complex_bwd(const double* m, const double* g_in,
   return true;
 }
 
-inline void dgemm_sq(double* out, int64_t n, const double* a, bool trans_a,
-                     const double* b, bool trans_b, double beta = 0.0) {
+inline void dgemm_sq(double* __restrict out, int64_t n,
+                     const double* __restrict a, bool trans_a,
+                     const double* __restrict b, bool trans_b,
+                     double beta = 0.0) {
+  if (n <= kSmallPadeMax && (beta == 0.0 || beta == 1.0) &&
+      !(trans_a && trans_b)) {
+    const bool zero = beta == 0.0;
+    if (n == 3) {
+      const int64_t sai = trans_a ? 3 : 1, sak = trans_a ? 1 : 3;
+      const int64_t sbk = trans_b ? 3 : 1, sbj = trans_b ? 1 : 3;
+      for (int64_t j = 0; j < 3; ++j) {
+        const double b0 = b[0 * sbk + j * sbj];
+        const double b1 = b[1 * sbk + j * sbj];
+        const double b2 = b[2 * sbk + j * sbj];
+        for (int64_t i = 0; i < 3; ++i) {
+          const double s = a[i * sai + 0 * sak] * b0 +
+                           a[i * sai + 1 * sak] * b1 +
+                           a[i * sai + 2 * sak] * b2;
+          out[i + j * 3] = zero ? s : (out[i + j * 3] + s);
+        }
+      }
+      return;
+    }
+    if (!trans_a) {
+      double acc[kSmallPadeMax];
+      for (int64_t j = 0; j < n; ++j) {
+        double* __restrict cj = out + j * n;
+        if (zero)
+          for (int64_t i = 0; i < n; ++i) acc[i] = 0.0;
+        else
+          for (int64_t i = 0; i < n; ++i) acc[i] = cj[i];
+        for (int64_t k = 0; k < n; ++k) {
+          const double bkj = trans_b ? b[j + k * n] : b[k + j * n];
+          const double* __restrict ak = a + k * n;
+          for (int64_t i = 0; i < n; ++i) acc[i] += ak[i] * bkj;
+        }
+        for (int64_t i = 0; i < n; ++i) cj[i] = acc[i];
+      }
+      return;
+    }
+    for (int64_t j = 0; j < n; ++j) {
+      const double* __restrict bj = b + j * n;
+      double* __restrict cj = out + j * n;
+      for (int64_t i = 0; i < n; ++i) {
+        const double* __restrict ai = a + i * n;
+        double s = 0.0;
+        for (int64_t k = 0; k < n; ++k) s += ai[k] * bj[k];
+        cj[i] = zero ? s : (cj[i] + s);
+      }
+    }
+    return;
+  }
   stanli::eigen_dgemm_into(out, n, n, n, a, n, trans_a, b, n, trans_b, 1.0,
                            beta);
 }
@@ -530,8 +674,9 @@ inline PadeState pade_setup(ScratchMark& mark, const CMapM& a_in,
   st.denom_ptr = mark.alloc<double>(st.nn);
   st.piv = mark.alloc<int64_t>(static_cast<size_t>(st.n));
   pade_lincomb2(st.denom_ptr, st.nn, 1.0, st.v_ptr, -1.0, st.u_ptr);
-  st.info =
-      dense_blas::getrf_or_portable(st.n, st.n, st.denom_ptr, st.n, st.piv);
+  st.info = st.n <= kSmallPadeMax ? small_getrf(st.n, st.denom_ptr, st.piv)
+                                  : dense_blas::getrf_or_portable(
+                                        st.n, st.n, st.denom_ptr, st.n, st.piv);
 
   pade_lincomb2(r0_out, st.nn, 1.0, st.u_ptr, 1.0, st.v_ptr);
   lu_solve_checked(st.info, /*trans=*/false, st.n, st.n, st.denom_ptr, st.piv,
