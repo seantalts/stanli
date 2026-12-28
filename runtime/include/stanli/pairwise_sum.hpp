@@ -214,40 +214,70 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b, int64_t n,
 #pragma clang fp reassociate(off) contract(off)
 #endif
   if constexpr (!IsDot) (void)b;
+#if defined(__aarch64__) || defined(_M_ARM64) ||                      \
+    ((defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)) && \
+     !defined(__AVX2__))
 #if defined(__aarch64__) || defined(_M_ARM64)
-  float64x2_t s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
-  float64x2_t s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
-  float64x2_t m0 = vdupq_n_f64(0.0);
+  using Vec2 = float64x2_t;
+  constexpr auto load2 = [](const double* p) noexcept { return vld1q_f64(p); };
+  constexpr auto mul2 = [](Vec2 x, Vec2 y) noexcept { return vmulq_f64(x, y); };
+  constexpr auto add2 = [](Vec2 x, Vec2 y) noexcept { return vaddq_f64(x, y); };
+  constexpr auto max2 = [](Vec2 x, Vec2 y) noexcept { return vmaxq_f64(x, y); };
+  const auto abs2 = [](Vec2 x) noexcept { return vabsq_f64(x); };
+  Vec2 s0 = vdupq_n_f64(0.0), s1 = vdupq_n_f64(0.0);
+  Vec2 s2 = vdupq_n_f64(0.0), s3 = vdupq_n_f64(0.0);
+  Vec2 m0 = vdupq_n_f64(0.0);
+#else
+  using Vec2 = __m128d;
+  const Vec2 abs_m = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
+  constexpr auto load2 = [](const double* p) noexcept {
+    return _mm_loadu_pd(p);
+  };
+  constexpr auto mul2 = [](Vec2 x, Vec2 y) noexcept {
+    return _mm_mul_pd(x, y);
+  };
+  constexpr auto add2 = [](Vec2 x, Vec2 y) noexcept {
+    return _mm_add_pd(x, y);
+  };
+  constexpr auto max2 = [](Vec2 x, Vec2 y) noexcept {
+    return _mm_max_pd(x, y);
+  };
+  const auto abs2 = [&](Vec2 x) noexcept { return _mm_and_pd(x, abs_m); };
+  Vec2 s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
+  Vec2 s2 = _mm_setzero_pd(), s3 = _mm_setzero_pd();
+  Vec2 m0 = _mm_setzero_pd();
+#endif
   auto term = [&](int64_t i) noexcept {
-    const float64x2_t va = vld1q_f64(a + i);
+    const Vec2 va = load2(a + i);
     if constexpr (IsDot)
-      return vmulq_f64(va, vld1q_f64(b + i));
+      return mul2(va, load2(b + i));
     else
       return va;
   };
   int64_t i = 0;
   for (; i + 8 <= n; i += 8) {
-    const float64x2_t t0 = term(i), t1 = term(i + 2);
-    const float64x2_t t2 = term(i + 4), t3 = term(i + 6);
-    s0 = vaddq_f64(s0, t0), s1 = vaddq_f64(s1, t1);
-    s2 = vaddq_f64(s2, t2), s3 = vaddq_f64(s3, t3);
-    m0 = vmaxq_f64(m0, vmaxq_f64(vmaxq_f64(vabsq_f64(t0), vabsq_f64(t1)),
-                                 vmaxq_f64(vabsq_f64(t2), vabsq_f64(t3))));
+    const Vec2 t0 = term(i), t1 = term(i + 2);
+    const Vec2 t2 = term(i + 4), t3 = term(i + 6);
+    s0 = add2(s0, t0), s1 = add2(s1, t1);
+    s2 = add2(s2, t2), s3 = add2(s3, t3);
+    m0 = max2(m0, max2(max2(abs2(t0), abs2(t1)), max2(abs2(t2), abs2(t3))));
   }
   for (; i + 2 <= n; i += 2) {
-    const float64x2_t t = term(i);
-    s0 = vaddq_f64(s0, t);
-    m0 = vmaxq_f64(m0, vabsq_f64(t));
+    const Vec2 t = term(i);
+    s0 = add2(s0, t);
+    m0 = max2(m0, abs2(t));
   }
-  s0 = vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3));
+  s0 = add2(add2(s0, s1), add2(s2, s3));
+#if defined(__aarch64__) || defined(_M_ARM64)
   double r = vgetq_lane_f64(s0, 0) + vgetq_lane_f64(s0, 1);
   double lm = std::max(vgetq_lane_f64(m0, 0), vgetq_lane_f64(m0, 1));
-  if (i < n) {
-    const double t = IsDot ? a[i] * b[i] : a[i];
-    r += t, lm = std::max(lm, std::fabs(t));
-  }
-  max_abs = std::max(max_abs, lm);
-  return r;
+#else
+  double v[2];
+  _mm_storeu_pd(v, s0);
+  double r = v[0] + v[1];
+  _mm_storeu_pd(v, m0);
+  double lm = std::max(v[0], v[1]);
+#endif
 #elif defined(__AVX2__)
   const __m256d abs_m =
       _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffLL));
@@ -278,52 +308,6 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b, int64_t n,
   double r = (v[0] + v[1]) + (v[2] + v[3]);
   _mm256_storeu_pd(v, m0);
   double lm = std::max(std::max(v[0], v[1]), std::max(v[2], v[3]));
-  for (; i < n; ++i) {
-    const double t = IsDot ? a[i] * b[i] : a[i];
-    r += t, lm = std::max(lm, std::fabs(t));
-  }
-  max_abs = std::max(max_abs, lm);
-  return r;
-#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-  const __m128d abs_m = _mm_castsi128_pd(_mm_set1_epi64x(0x7fffffffffffffffLL));
-  __m128d s0 = _mm_setzero_pd(), s1 = _mm_setzero_pd();
-  __m128d s2 = _mm_setzero_pd(), s3 = _mm_setzero_pd();
-  __m128d m0 = _mm_setzero_pd();
-  auto term = [&](int64_t i) noexcept {
-    const __m128d va = _mm_loadu_pd(a + i);
-    if constexpr (IsDot)
-      return _mm_mul_pd(va, _mm_loadu_pd(b + i));
-    else
-      return va;
-  };
-  int64_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    const __m128d t0 = term(i), t1 = term(i + 2);
-    const __m128d t2 = term(i + 4), t3 = term(i + 6);
-    s0 = _mm_add_pd(s0, t0), s1 = _mm_add_pd(s1, t1);
-    s2 = _mm_add_pd(s2, t2), s3 = _mm_add_pd(s3, t3);
-    m0 = _mm_max_pd(
-        m0,
-        _mm_max_pd(_mm_max_pd(_mm_and_pd(t0, abs_m), _mm_and_pd(t1, abs_m)),
-                   _mm_max_pd(_mm_and_pd(t2, abs_m), _mm_and_pd(t3, abs_m))));
-  }
-  for (; i + 2 <= n; i += 2) {
-    const __m128d t = term(i);
-    s0 = _mm_add_pd(s0, t);
-    m0 = _mm_max_pd(m0, _mm_and_pd(t, abs_m));
-  }
-  s0 = _mm_add_pd(_mm_add_pd(s0, s1), _mm_add_pd(s2, s3));
-  double v[2];
-  _mm_storeu_pd(v, s0);
-  double r = v[0] + v[1];
-  _mm_storeu_pd(v, m0);
-  double lm = std::max(v[0], v[1]);
-  if (i < n) {
-    const double t = IsDot ? a[i] * b[i] : a[i];
-    r += t, lm = std::max(lm, std::fabs(t));
-  }
-  max_abs = std::max(max_abs, lm);
-  return r;
 #else
   double s[8] = {}, lm = 0.0;
   int64_t i = 0;
@@ -341,6 +325,15 @@ inline double vec_reduce_leaf_simd(const double* a, const double* b, int64_t n,
   for (int w = 8; w > 1; w /= 2)
     for (int j = 0; j < w / 2; ++j) s[j] = s[2 * j] + s[2 * j + 1];
   return s[0];
+#endif
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__AVX2__) || \
+    defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  for (; i < n; ++i) {
+    const double t = IsDot ? a[i] * b[i] : a[i];
+    r += t, lm = std::max(lm, std::fabs(t));
+  }
+  max_abs = std::max(max_abs, lm);
+  return r;
 #endif
 }
 
@@ -564,6 +557,13 @@ template <typename Slot>
   }
 }
 
+// Combines compensated pair (s1, e1) into (s0, e0).
+[[gnu::always_inline]] inline void merge_comp(double& s0, double& e0, double s1,
+                                              double e1) noexcept {
+  two_sum_into(s0, s1, e0);
+  e0 += e1;
+}
+
 template <typename Slot, typename Value>
 [[gnu::always_inline]] inline int64_t accumulate_run_4lane(
     int64_t k, int64_t n, int64_t run, const Slot& slot, const Value& value,
@@ -573,31 +573,42 @@ template <typename Slot, typename Value>
   const auto next_all_run = [&]() {
     return k + L <= n && scatter_run4_eq(slot, k, run);
   };
+#if defined(__aarch64__) || defined(_M_ARM64) ||                      \
+    ((defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)) && \
+     !defined(__AVX2__))
 #if defined(__aarch64__) || defined(_M_ARM64)
-  constexpr auto add = [](float64x2_t x, float64x2_t y) {
-    return vaddq_f64(x, y);
-  };
-  constexpr auto sub = [](float64x2_t x, float64x2_t y) {
-    return vsubq_f64(x, y);
-  };
-  float64x2_t c01 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
-  float64x2_t e01 = vdupq_n_f64(0.0), e23 = vdupq_n_f64(0.0);
+  using Vec2 = float64x2_t;
+  constexpr auto add = [](Vec2 x, Vec2 y) { return vaddq_f64(x, y); };
+  constexpr auto sub = [](Vec2 x, Vec2 y) { return vsubq_f64(x, y); };
+  constexpr auto load2 = [](const double* p) { return vld1q_f64(p); };
+  constexpr auto store2 = [](double* p, Vec2 v) { vst1q_f64(p, v); };
+  constexpr auto make2 = [](double x, double y) { return Vec2{x, y}; };
+  Vec2 c01 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
+  Vec2 e01 = vdupq_n_f64(0.0), e23 = vdupq_n_f64(0.0);
+#else
+  using Vec2 = __m128d;
+  constexpr auto add = [](Vec2 x, Vec2 y) { return _mm_add_pd(x, y); };
+  constexpr auto sub = [](Vec2 x, Vec2 y) { return _mm_sub_pd(x, y); };
+  constexpr auto load2 = [](const double* p) { return _mm_loadu_pd(p); };
+  constexpr auto store2 = [](double* p, Vec2 v) { _mm_storeu_pd(p, v); };
+  constexpr auto make2 = [](double x, double y) { return _mm_set_pd(y, x); };
+  Vec2 c01 = _mm_setzero_pd(), c23 = _mm_setzero_pd();
+  Vec2 e01 = _mm_setzero_pd(), e23 = _mm_setzero_pd();
+#endif
   do {
     if constexpr (kRawVal) {
-      two_sum_into_vec(c01, vld1q_f64(value.p + k), e01, add, sub);
-      two_sum_into_vec(c23, vld1q_f64(value.p + k + 2), e23, add, sub);
+      two_sum_into_vec(c01, load2(value.p + k), e01, add, sub);
+      two_sum_into_vec(c23, load2(value.p + k + 2), e23, add, sub);
     } else {
-      const float64x2_t v01 = {value(k), value(k + 1)};
-      const float64x2_t v23 = {value(k + 2), value(k + 3)};
-      two_sum_into_vec(c01, v01, e01, add, sub);
-      two_sum_into_vec(c23, v23, e23, add, sub);
+      two_sum_into_vec(c01, make2(value(k), value(k + 1)), e01, add, sub);
+      two_sum_into_vec(c23, make2(value(k + 2), value(k + 3)), e23, add, sub);
     }
     k += L;
   } while (next_all_run());
-  vst1q_f64(c, c01);
-  vst1q_f64(c + 2, c23);
-  vst1q_f64(e, e01);
-  vst1q_f64(e + 2, e23);
+  store2(c, c01);
+  store2(c + 2, c23);
+  store2(e, e01);
+  store2(e + 2, e23);
 #elif defined(__AVX2__)
   constexpr auto add = [](__m256d x, __m256d y) { return _mm256_add_pd(x, y); };
   constexpr auto sub = [](__m256d x, __m256d y) { return _mm256_sub_pd(x, y); };
@@ -614,27 +625,6 @@ template <typename Slot, typename Value>
   } while (next_all_run());
   _mm256_storeu_pd(c, cv);
   _mm256_storeu_pd(e, ev);
-#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
-  constexpr auto add = [](__m128d x, __m128d y) { return _mm_add_pd(x, y); };
-  constexpr auto sub = [](__m128d x, __m128d y) { return _mm_sub_pd(x, y); };
-  __m128d c01 = _mm_setzero_pd(), c23 = _mm_setzero_pd();
-  __m128d e01 = _mm_setzero_pd(), e23 = _mm_setzero_pd();
-  do {
-    if constexpr (kRawVal) {
-      two_sum_into_vec(c01, _mm_loadu_pd(value.p + k), e01, add, sub);
-      two_sum_into_vec(c23, _mm_loadu_pd(value.p + k + 2), e23, add, sub);
-    } else {
-      const __m128d v01 = _mm_set_pd(value(k + 1), value(k));
-      const __m128d v23 = _mm_set_pd(value(k + 3), value(k + 2));
-      two_sum_into_vec(c01, v01, e01, add, sub);
-      two_sum_into_vec(c23, v23, e23, add, sub);
-    }
-    k += L;
-  } while (next_all_run());
-  _mm_storeu_pd(c, c01);
-  _mm_storeu_pd(c + 2, c23);
-  _mm_storeu_pd(e, e01);
-  _mm_storeu_pd(e + 2, e23);
 #else
   do {
     for (int l = 0; l < L; ++l) two_sum_into(c[l], value(k + l), e[l]);
@@ -642,6 +632,43 @@ template <typename Slot, typename Value>
   } while (next_all_run());
 #endif
   return k;
+}
+
+template <bool Persistent, int L>
+[[gnu::always_inline]] inline bool scatter_reduce_lanes(const double* sr,
+                                                        const double* er,
+                                                        double* slots,
+                                                        double* comp,
+                                                        int64_t s) {
+  double total = slots[s], e = Persistent ? comp[s] : 0.0;
+  if constexpr (Persistent) {
+    int ok = 1;
+    for (int l = 0; l < L; ++l) {
+      const double sv = sr[l], ev = er[l];
+      ok &= static_cast<int>(std::isfinite(sv)) &
+            static_cast<int>(std::isfinite(ev));
+      two_sum_finite_into(total, sv, e);
+      e += ev;
+      ok &= static_cast<int>(std::isfinite(total)) &
+            static_cast<int>(std::isfinite(e));
+    }
+    if (ok) [[likely]] {
+      slots[s] = total;
+      comp[s] = e;
+      return true;
+    }
+    return false;
+  }
+  for (int l = 0; l < L; ++l) {
+    two_sum_finite_into(total, sr[l], e);
+    e += er[l];
+  }
+  const double r = std::isfinite(total) ? total + e : total;
+  if (std::isfinite(r)) [[likely]] {
+    slots[s] = r;
+    return true;
+  }
+  return false;
 }
 
 template <bool Persistent, int L, typename Slot, typename Value>
@@ -652,37 +679,9 @@ template <bool Persistent, int L, typename Slot, typename Value>
   ScratchMark mark(scratch);
   uint8_t* bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
   for (int64_t s = start_s; s < n_slots; ++s) {
-    const double* sr = sum + s * L;
-    const double* er = error + s * L;
-    double total = slots[s], e = Persistent ? comp[s] : 0.0;
-    if constexpr (Persistent) {
-      int ok = 1;
-      for (int l = 0; l < L; ++l) {
-        const double sv = sr[l], ev = er[l];
-        ok &= static_cast<int>(std::isfinite(sv)) &
-              static_cast<int>(std::isfinite(ev));
-        two_sum_finite_into(total, sv, e);
-        e += ev;
-        ok &= static_cast<int>(std::isfinite(total)) &
-              static_cast<int>(std::isfinite(e));
-      }
-      if (ok) {
-        slots[s] = total;
-        comp[s] = e;
-        continue;
-      }
-    } else {
-      for (int l = 0; l < L; ++l) {
-        two_sum_finite_into(total, sr[l], e);
-        e += er[l];
-      }
-      const double r = std::isfinite(total) ? total + e : total;
-      if (std::isfinite(r)) [[likely]] {
-        slots[s] = r;
-        continue;
-      }
-    }
-    bad[s] = 1;
+    if (!scatter_reduce_lanes<Persistent, L>(sum + s * L, error + s * L, slots,
+                                             comp, s))
+      bad[s] = 1;
   }
   if constexpr (Persistent) {
     scatter_replay_in_order(slots, comp, bad, n, slot, value);
@@ -719,8 +718,7 @@ template <bool Persistent, bool CheckRuns, int L, typename Slot, typename Value>
               two_sum_finite_into(sr[l], c[l], er[l]);
               if (std::isfinite(c[l]) && std::isfinite(sr[l])) er[l] += e[l];
             } else {
-              two_sum_into(sr[l], c[l], er[l]);
-              er[l] += e[l];
+              merge_comp(sr[l], er[l], c[l], e[l]);
             }
           }
           continue;
@@ -763,39 +761,12 @@ template <bool Persistent, bool CheckRuns, int L, typename Slot, typename Value>
     two_sum_into(sum[s * L], value(idx), error[s * L]);
   }
   for (int64_t s = 0; s < n_slots; ++s) {
-    const double* sr = sum + s * L;
-    const double* er = error + s * L;
-    double total = slots[s], e = Persistent ? comp[s] : 0.0;
-    if constexpr (Persistent) {
-      int ok = 1;
-      for (int l = 0; l < L; ++l) {
-        const double sv = sr[l], ev = er[l];
-        ok &= static_cast<int>(std::isfinite(sv)) &
-              static_cast<int>(std::isfinite(ev));
-        two_sum_finite_into(total, sv, e);
-        e += ev;
-        ok &= static_cast<int>(std::isfinite(total)) &
-              static_cast<int>(std::isfinite(e));
-      }
-      if (ok) [[likely]] {
-        slots[s] = total;
-        comp[s] = e;
-        continue;
-      }
-    } else {
-      for (int l = 0; l < L; ++l) {
-        two_sum_finite_into(total, sr[l], e);
-        e += er[l];
-      }
-      const double r = std::isfinite(total) ? total + e : total;
-      if (std::isfinite(r)) [[likely]] {
-        slots[s] = r;
-        continue;
-      }
+    if (!scatter_reduce_lanes<Persistent, L>(sum + s * L, error + s * L, slots,
+                                             comp, s)) {
+      scatter_laned_replay<Persistent, L>(slots, comp, sum, error, n_slots, n,
+                                          s, slot, value, scratch);
+      return;
     }
-    scatter_laned_replay<Persistent, L>(slots, comp, sum, error, n_slots, n, s,
-                                        slot, value, scratch);
-    return;
   }
 }
 
@@ -873,19 +844,13 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
         k = accumulate_run_4lane(k, n, run, slot, value, c, e);
         double sv = slots[run], ce = comp[run];
         double sv_try = sv, ce_try = ce;
-        double c01 = c[0], e01 = e[0];
-        two_sum_into(c01, c[1], e01);
-        e01 += e[1];
-        double c23 = c[2], e23 = e[2];
-        two_sum_into(c23, c[3], e23);
-        e23 += e[3];
-        double c_tot = c01, e_tot = e01;
-        two_sum_into(c_tot, c23, e_tot);
-        e_tot += e23;
-        bool lane_finite = std::isfinite(c_tot) && std::isfinite(e_tot);
+        merge_comp(c[0], e[0], c[1], e[1]);
+        merge_comp(c[2], e[2], c[3], e[3]);
+        merge_comp(c[0], e[0], c[2], e[2]);
+        bool lane_finite = std::isfinite(c[0]) && std::isfinite(e[0]);
         if (lane_finite) {
-          two_sum_finite_into(sv_try, c_tot, ce_try);
-          ce_try += e_tot;
+          two_sum_finite_into(sv_try, c[0], ce_try);
+          ce_try += e[0];
           lane_finite = std::isfinite(sv_try) && std::isfinite(ce_try);
         }
         if (lane_finite) {
