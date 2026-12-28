@@ -751,7 +751,7 @@ PureUnary pure_unary(uint16_t op, uint32_t aux) noexcept {
     case UnaryOp::Erfc:
       return &pure_u<UnaryOp::Erfc>;
     case UnaryOp::Digamma:
-      return &pure_u<UnaryOp::Digamma>;
+      return &digamma_pure;
     case UnaryOp::InvLogit:
       return &pure_u<UnaryOp::InvLogit>;
     case UnaryOp::Logit:

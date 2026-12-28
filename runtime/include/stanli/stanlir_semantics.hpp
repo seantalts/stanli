@@ -204,6 +204,59 @@ inline double contracted_fma(double a, double b, double c) {
 #define STANLI_FOLD_OP [[gnu::always_inline]]
 #endif
 
+// Fast scalar lgamma using kLogTab[128] (division-free) instead of fdlibm
+// log_normal's rational division. Shared by interpreter, constant folding, and
+// JIT pure_u<UnaryOp::Lgamma> for exact bitwise parity.
+inline double fast_lgamma_scalar(double x) noexcept {
+  namespace bm = stanli::block_math;
+  namespace mt = veclift::math_tables;
+  namespace mf = veclift::math_formulas;
+  if (!(x >= mt::kLgammaLaneMin && x < mt::kLgammaLaneMax))
+    return bm::lgamma_fallback_scalar(x);
+  bm::formulas::CoreScalarOps ops;
+  if (x < 2.0) {
+    const uint32_t ix = static_cast<uint32_t>(bm::double_bits(x) >> 32);
+    const bool lo = ix <= mt::kLgammaLoMaxHi;
+    const bool i0 = lo ? ix >= mt::kLgammaLoI0Hi : ix >= mt::kLgammaHiI0Hi;
+    const bool i1 =
+        !i0 && (lo ? ix >= mt::kLgammaLoI1Hi : ix >= mt::kLgammaHiI1Hi);
+    const double r0 = lo ? -bm::log_tab_core<false>(x, 0.0) : 0.0;
+    const double y = lo ? (i0   ? 1.0 - x
+                           : i1 ? x - (mt::kLgammaTC - 1.0)
+                                : x)
+                        : (i0   ? 2.0 - x
+                           : i1 ? x - mt::kLgammaTC
+                                : x - 1.0);
+    if (i0) return r0 + mf::lgamma_small_a(ops, y, y * y);
+    if (i1) return r0 + mf::lgamma_small_t(ops, y, y * y);
+    return r0 + mf::lgamma_small_u(ops, y);
+  }
+  if (x < 8.0) {
+    const double t = (x + mt::kRoundShift) - mt::kRoundShift;
+    const double k = t > x ? t - 1.0 : t;
+    const double y = x - k;
+    const double p = y * mf::horner_plain<mt::kLgammaS, 0, 1, 7>(ops, y);
+    const double q = 1.0 + y * mf::horner_plain<mt::kLgammaR, 0, 1, 6>(ops, y);
+    const double r = 0.5 * y + p / q;
+    if (k < 3.0) return r;
+    double z = k >= 7.0 ? y + 6.0 : 1.0;
+    for (int s = 6; s >= 3; --s)
+      if (k >= s) z *= y + (s - 1);
+    return r + bm::log_tab_core<false>(z, 0.0);
+  }
+  const double t = bm::log_tab_core<false>(x, 0.0);
+  const double z = 1.0 / x, y = z * z;
+  const double w =
+      mt::kLgammaW[0] + z * mf::horner_plain<mt::kLgammaW, 1, 1, 6>(ops, y);
+  return (x - 0.5) * (t - 1.0) + w;
+}
+
+inline double fast_inv_logit_scalar(double x) noexcept {
+  if (!(std::fabs(x) <= 700.0)) return stan::math::inv_logit(x);
+  const double u = stanli::block_math::exp_tab(-std::fabs(x));
+  return (x >= 0.0 ? 1.0 : u) / (1.0 + u);
+}
+
 template <UnaryOp op>
 STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   if constexpr (op == UnaryOp::Neg) {
@@ -245,7 +298,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Acos) {
     return std::acos(x);
   } else if constexpr (op == UnaryOp::Lgamma) {
-    return stanli::block_math::lgamma_scalar(x);
+    return fast_lgamma_scalar(x);
   } else if constexpr (op == UnaryOp::Erf) {
     return std::erf(x);
   } else if constexpr (op == UnaryOp::Erfc) {
@@ -261,7 +314,7 @@ STANLI_FOLD_OP inline double unary_value_of(uint32_t aux, double x) {
   } else if constexpr (op == UnaryOp::Inv) {
     return 1.0 / x;
   } else if constexpr (op == UnaryOp::InvLogit) {
-    return stan::math::inv_logit(x);
+    return fast_inv_logit_scalar(x);
   } else if constexpr (op == UnaryOp::Logit) {
     return stan::math::logit(x);
   } else if constexpr (op == UnaryOp::INeg) {
