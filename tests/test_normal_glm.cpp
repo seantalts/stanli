@@ -344,12 +344,13 @@ int main() {
   for (int invalid : {0, 2, 3, 4})
     check_blas(4097, 16, 28u, 6u, false, invalid);
   check_blas(4097, 16, 28u, 4u, false, 2);
-  {  // Deferred inv_s0 scaling in gemv must not overflow finite d_beta.
+  auto check_blas_scale = [](const char* label, double y_val, double x0_val,
+                             double sigma_val, uint64_t max_ulp) {
     const int n = 4097, cols = 16;
-    std::vector<double> y(n, 1e110), x(n * cols, 0.0), beta(cols, 0.0),
+    std::vector<double> y(n, y_val), x(n * cols, 0.0), beta(cols, 0.0),
         adj(cols, 0.0), scratch(1 + cols + 1, 0.0), expected(1 + cols + 1, 0.0);
-    std::fill_n(x.data(), n, 1e300);
-    double alpha = 0.0, sigma = 1e100, value = 0.0;
+    std::fill_n(x.data(), n, x0_val);
+    double alpha = 0.0, sigma = sigma_val, value = 0.0;
     int idata[] = {n, cols, 0};
     KernelCtx ctx;
     ctx.n_in = 5;
@@ -369,9 +370,12 @@ int main() {
     KernelCtx ref = ctx;
     ref.scratch = expected.data();
     const double want = reference_normal_glm(ref);
-    expect_ulp("normal glm blas overflow value", value, want, 64);
-    expect_ulp("normal glm blas overflow d_beta0", scratch[1], expected[1],
-               512);
-  }
+    expect_ulp(std::string(label) + " value", value, want, 64);
+    expect_ulp(std::string(label) + " d_beta0", scratch[1], expected[1],
+               max_ulp);
+  };
+  check_blas_scale("normal glm blas overflow", 1e110, 1e300, 1e100, 512);
+  check_blas_scale("normal glm blas underflow0", 1e-140, 1e-200, 1e-10, 512);
+  check_blas_scale("normal glm blas underflow_sub", 1e-130, 1e-200, 1e-10, 512);
   return finish("test_normal_glm");
 }

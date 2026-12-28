@@ -787,8 +787,11 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
     y_scaled_sq_sum = y_sq;
     dense_blas::gemv(true, N, cols, inv_s0, x.data, N, y_scaled.data(), 0.0,
                      d_beta);
-    if (std::isfinite(y_sq) && std::any_of(d_beta, d_beta + cols, [](double v) {
-          return !std::isfinite(v) || (v != 0.0 && !std::isnormal(v));
+    const double underflow_cut = inv_s0 > 1.0 ? inv_s0 * 1e-300 : 0.0;
+    if (std::isfinite(y_sq) &&
+        std::any_of(d_beta, d_beta + cols, [underflow_cut](double v) {
+          return !std::isfinite(v) || (v != 0.0 && !std::isnormal(v)) ||
+                 std::fabs(v) < underflow_cut;
         })) {
       Eigen::Map<GlmVec> mu(scratch.alloc<double>(static_cast<size_t>(N)), N);
       mu = (inv_s0 * y_scaled).matrix();
