@@ -1565,6 +1565,144 @@ void test_nested_arrays_and_broadcast() {
                 1e-14);
 }
 
+void test_empty_containers_and_div_validation() {
+  // Invalid empty complex matrix right-divisions must be rejected BEFORE any
+  // empty-matrix early return (both matrix/matrix and row_vector/matrix).
+  auto expect_empty_div_throws = [](const std::string& name,
+                                    const std::string& decls,
+                                    const std::string& res_decl) {
+    const std::string code =
+        "parameters { real a; }\n"
+        "model {\n" +
+        decls + "\n  " + res_decl +
+        "\n  target += -0.5 * a * a + 0.0 * num_elements(X);\n}\n";
+    bool threw = false;
+    std::string msg;
+    try {
+      CompiledModel cm = compile_stan_model(name, code);
+      ir::StanLirRunner runner(cm.program.program, /*allow_native=*/false);
+      double q = 0.0, g = 0.0;
+      (void)runner.gradient(nullptr, &q, nullptr, &g);
+    } catch (const std::exception& ex) {
+      threw = true;
+      msg = ex.what();
+    }
+    expect_true(name + " throws mdivide_right error (got: " + msg + ")",
+                threw && msg.find("mdivide_right") != std::string::npos);
+  };
+  expect_empty_div_throws(
+      "empty_div_0x2_3x3",
+      "  complex_matrix[0, 2] A;\n  complex_matrix[3, 3] B = "
+      "rep_matrix(to_complex(1.0, 0.0), 3, 3);",
+      "complex_matrix[0, 2] X = A / B;");
+  expect_empty_div_throws(
+      "empty_div_0x2_2x3",
+      "  complex_matrix[0, 2] A;\n  complex_matrix[2, 3] B = "
+      "rep_matrix(to_complex(1.0, 0.0), 2, 3);",
+      "complex_matrix[0, 2] X = A / B;");
+  expect_empty_div_throws(
+      "empty_div_2x0_1x1",
+      "  complex_matrix[2, 0] A;\n  complex_matrix[1, 1] B = "
+      "rep_matrix(to_complex(1.0, 0.0), 1, 1);",
+      "complex_matrix[2, 0] X = A / B;");
+  expect_empty_div_throws(
+      "empty_div_r0_1x1",
+      "  complex_row_vector[0] r;\n  complex_matrix[1, 1] B = "
+      "rep_matrix(to_complex(1.0, 0.0), 1, 1);",
+      "complex_row_vector[0] X = r / B;");
+  expect_empty_div_throws(
+      "empty_div_r0_0x2",
+      "  complex_row_vector[0] r;\n  complex_matrix[0, 2] B;",
+      "complex_row_vector[0] X = r / B;");
+
+  // Valid empty complex matrix divisions and empty array dims() handling
+  // (array[0] row_vector[2], nested array[2, 0] row_vector[2],
+  // array[0] matrix[2, 3], array[0] vector[3], array[2] row_vector[0],
+  // plus elementwise binary, prod, and UDF forwarding).
+  const std::string code = R"(
+    functions {
+      array[] row_vector abs_rv1(array[] complex_row_vector x) {
+        return abs(x);
+      }
+      array[,] row_vector abs_rv2(array[,] complex_row_vector x) {
+        return abs(x);
+      }
+    }
+    data {
+      array[0] complex_row_vector[2] crv0;
+      array[2, 0] complex_row_vector[2] crv20;
+      array[0] complex_matrix[2, 3] cm0;
+      array[0] complex_vector[3] cv0;
+      array[2] complex_row_vector[0] crv_inner0;
+      array[0] row_vector[2] rv0;
+      array[0] complex ca0;
+    }
+    parameters {
+      real a;
+      array[0] complex_row_vector[2] p_crv0;
+    }
+    transformed parameters {
+      complex_matrix[0, 2] A02;
+      complex_matrix[2, 2] B22 = rep_matrix(to_complex(1.0, 0.0), 2, 2);
+      complex_matrix[0, 2] Q02 = A02 / B22;
+      complex_matrix[2, 0] A20;
+      complex_matrix[0, 0] B00;
+      complex_matrix[2, 0] Q20 = A20 / B00;
+      complex_row_vector[0] r0;
+      complex_row_vector[0] qr0 = r0 / B00;
+
+      array[0] row_vector[2] abs0 = abs(crv0);
+      array[0] complex_row_vector[2] conj0 = conj(crv0);
+      array[0] complex_row_vector[2] tc0 = to_complex(rv0, 0.5);
+      array[0] complex_row_vector[2] tc00 = to_complex(rv0, rv0);
+      array[2, 0] row_vector[2] abs20 = abs(crv20);
+      array[2, 0] complex_row_vector[2] conj20 = conj(crv20);
+      array[0] matrix[2, 3] absm0 = abs(cm0);
+      array[0] vector[3] absv0 = abs(cv0);
+      array[2] row_vector[0] abs_inner0 = abs(crv_inner0);
+      array[0] row_vector[2] udf0 = abs_rv1(crv0);
+      array[2, 0] row_vector[2] udf20 = abs_rv2(crv20);
+      complex p_empty = prod(ca0);
+    }
+    model {
+      target += -0.5 * a * a + get_real(p_empty);
+    }
+    generated quantities {
+      int n_q02 = rows(Q02) + cols(Q02);
+      int n_q20 = rows(Q20) + cols(Q20);
+      int n_qr0 = cols(qr0);
+      int n_abs0 = size(abs0) + size(udf0) + size(tc00);
+      int n_abs20 = size(abs20) + size(udf20);
+      int n_absm0 = size(absm0);
+      int n_absv0 = size(absv0);
+      int n_inner0 = size(abs_inner0);
+      int n_conj0 = size(conj0) + size(tc0) + size(conj20);
+    }
+  )";
+  const std::string data = R"({
+    "crv0": [],
+    "crv20": [[], []],
+    "cm0": [],
+    "cv0": [],
+    "crv_inner0": [[], []],
+    "rv0": [],
+    "ca0": []
+  })";
+  CompiledModel cm = compile_stan_model("empty_cx", code, data);
+  EvalResult res = eval_both_engines("empty_cx", cm, {0.5});
+  // lp = -0.5 * 0.25 + Re(prod(empty) = 1.0) = 0.875
+  expect_near("empty_cx: lp", res.lp, 0.875, 1e-12);
+  expect_near("empty_cx: grad", res.grad[0], -0.5, 1e-12);
+  // GQ trailing 9 ints: n_q02=2, n_q20=2, n_qr0=0, n_abs0=0, n_abs20=4,
+  // n_absm0=0, n_absv0=0, n_inner0=2, n_conj0=2.
+  const size_t n = res.write_array.size();
+  expect_true("empty_cx: wa len >= 10", n >= 10);
+  const double want[9] = {2, 2, 0, 0, 4, 0, 0, 2, 2};
+  for (size_t k = 0; k < 9; ++k)
+    expect_near("empty_cx: gq[" + std::to_string(k) + "]",
+                res.write_array[n - 9 + k], want[k], 1e-12);
+}
+
 }  // namespace
 
 int main() {
@@ -1582,6 +1720,7 @@ int main() {
   test_zero_base_pow_gradient();
   test_deep_nesting_and_complex_print();
   test_c99_kahan_probes();
+  test_empty_containers_and_div_validation();
   test_fail_closed_refusals();
   return finish("test_complex");
 }

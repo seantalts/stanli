@@ -339,57 +339,6 @@ Stmt mk_write_param(Expr value, std::optional<Transform> tr = {}) {
   return s;
 }
 
-std::vector<Expr> expr_extents(const Expr& x) {
-  if (x.unsized.depth == 0) {
-    if (x.unsized.leaf == UnsizedLeaf::Vector)
-      return {mk_unary("rows", x, kInt)};
-    if (x.unsized.leaf == UnsizedLeaf::RowVector)
-      return {mk_unary("cols", x, kInt)};
-    if (x.unsized.leaf == UnsizedLeaf::Matrix)
-      return {mk_unary("rows", x, kInt), mk_unary("cols", x, kInt)};
-    return {};
-  }
-  Expr d = mk_unary("dims", x, UnsizedView{1, UnsizedLeaf::Int});
-  auto at = [&](size_t k1) {
-    return mk_indexed(d, {mk_idx_single(mk_int(static_cast<long>(k1)))}, kInt);
-  };
-  const size_t ad = static_cast<size_t>(x.unsized.depth);
-  std::vector<Expr> dims;
-  for (size_t k = 1; k <= ad; ++k) dims.push_back(at(k));
-  // Stan Math dims() emits {rows, cols} for every Eigen leaf:
-  // vector -> {n, 1}, row_vector -> {1, n}, matrix -> {r, c}.
-  if (x.unsized.leaf == UnsizedLeaf::Vector) {
-    dims.push_back(at(ad + 1));
-  } else if (x.unsized.leaf == UnsizedLeaf::RowVector) {
-    dims.push_back(at(ad + 2));
-  } else if (x.unsized.leaf == UnsizedLeaf::Matrix) {
-    dims.push_back(at(ad + 1));
-    dims.push_back(at(ad + 2));
-  }
-  return dims;
-}
-
-Expr broadcast_scalar(const Expr& s, UnsizedView target_view,
-                      const Expr& donor) {
-  if (is_scalar_real(target_view)) return s;
-  std::vector<Expr> dims = expr_extents(donor);
-  const size_t ad = target_view.depth;
-  Expr val = s;
-  if (target_view.leaf == UnsizedLeaf::Vector)
-    val = mk_call("rep_vector", {val, dims[ad]}, {0, UnsizedLeaf::Vector});
-  else if (target_view.leaf == UnsizedLeaf::RowVector)
-    val =
-        mk_call("rep_row_vector", {val, dims[ad]}, {0, UnsizedLeaf::RowVector});
-  else if (target_view.leaf == UnsizedLeaf::Matrix)
-    val = mk_call("rep_matrix", {val, dims[ad], dims[ad + 1]},
-                  {0, UnsizedLeaf::Matrix});
-  if (ad == 0) return val;
-  std::vector<Expr> args = {std::move(val)};
-  args.insert(args.end(), dims.begin(),
-              dims.begin() + static_cast<ptrdiff_t>(ad));
-  return mk_call("rep_array", std::move(args), target_view);
-}
-
 bool is_componentwise_complex_fn(std::string_view name) {
   static constexpr std::string_view kFns[] = {
       "Transpose__",  "rep_vector",     "rep_row_vector",
@@ -491,10 +440,70 @@ class Desugarer {
         });
   }
 
-  Expr zero_like(const Expr& donor) {
+  std::vector<Expr> expr_extents(const Expr& x, std::vector<Stmt>& out) {
+    if (x.unsized.depth == 0) {
+      if (x.unsized.leaf == UnsizedLeaf::Vector)
+        return {mk_unary("rows", x, kInt)};
+      if (x.unsized.leaf == UnsizedLeaf::RowVector)
+        return {mk_unary("cols", x, kInt)};
+      if (x.unsized.leaf == UnsizedLeaf::Matrix)
+        return {mk_unary("rows", x, kInt), mk_unary("cols", x, kInt)};
+      return {};
+    }
+    // Stan Math dims() recurses into x[0], so an empty outer array dimension
+    // truncates the returned array (e.g. array[0] row_vector[2] -> {0},
+    // array[2, 0] row_vector[2] -> {2, 0}). Guard every read against size(d)
+    // and return 0 past the truncation point.
+    Expr d =
+        bind_temp(mk_unary("dims", x, UnsizedView{1, UnsizedLeaf::Int}), out);
+    Expr dlen = bind_temp(mk_unary("size", d, kInt), out);
+    auto at = [&](size_t k1) {
+      Expr k = mk_int(static_cast<long>(k1));
+      return mk_ternary(mk_bin("Leq__", k, dlen, kInt),
+                        mk_indexed(d, {mk_idx_single(k)}, kInt), mk_int(0),
+                        kInt);
+    };
+    const size_t ad = static_cast<size_t>(x.unsized.depth);
+    std::vector<Expr> dims;
+    for (size_t k = 1; k <= ad; ++k) dims.push_back(at(k));
+    // Stan Math dims() emits {rows, cols} for every Eigen leaf:
+    // vector -> {n, 1}, row_vector -> {1, n}, matrix -> {r, c}.
+    if (x.unsized.leaf == UnsizedLeaf::Vector) {
+      dims.push_back(at(ad + 1));
+    } else if (x.unsized.leaf == UnsizedLeaf::RowVector) {
+      dims.push_back(at(ad + 2));
+    } else if (x.unsized.leaf == UnsizedLeaf::Matrix) {
+      dims.push_back(at(ad + 1));
+      dims.push_back(at(ad + 2));
+    }
+    return dims;
+  }
+
+  Expr broadcast_scalar(const Expr& s, UnsizedView target_view,
+                        const Expr& donor, std::vector<Stmt>& out) {
+    if (is_scalar_real(target_view)) return s;
+    std::vector<Expr> dims = expr_extents(donor, out);
+    const size_t ad = target_view.depth;
+    Expr val = s;
+    if (target_view.leaf == UnsizedLeaf::Vector)
+      val = mk_call("rep_vector", {val, dims[ad]}, {0, UnsizedLeaf::Vector});
+    else if (target_view.leaf == UnsizedLeaf::RowVector)
+      val = mk_call("rep_row_vector", {val, dims[ad]},
+                    {0, UnsizedLeaf::RowVector});
+    else if (target_view.leaf == UnsizedLeaf::Matrix)
+      val = mk_call("rep_matrix", {val, dims[ad], dims[ad + 1]},
+                    {0, UnsizedLeaf::Matrix});
+    if (ad == 0) return val;
+    std::vector<Expr> args = {std::move(val)};
+    args.insert(args.end(), dims.begin(),
+                dims.begin() + static_cast<ptrdiff_t>(ad));
+    return mk_call("rep_array", std::move(args), target_view);
+  }
+
+  Expr zero_like(const Expr& donor, std::vector<Stmt>& out) {
     UnsizedView rv = to_real_view(donor.unsized);
     if (rv.leaf == UnsizedLeaf::Int) rv.leaf = UnsizedLeaf::Real;
-    return broadcast_scalar(mk_real(0.0), rv, donor);
+    return broadcast_scalar(mk_real(0.0), rv, donor, out);
   }
 
   // ---- Generic elementwise loop helpers ------------------------------------
@@ -522,7 +531,7 @@ class Desugarer {
   template <typename LeafFn>
   Expr emit_elementwise_real(UnsizedView rv, const Expr& donor,
                              std::vector<Stmt>& out, LeafFn&& fn) {
-    std::vector<Expr> dims = expr_extents(donor);
+    std::vector<Expr> dims = expr_extents(donor, out);
     std::string id = fresh("rr");
     out.push_back(mk_decl(id, sized_type_for(rv, dims), donor.data_only));
     std::vector<Expr> idx;
@@ -537,7 +546,7 @@ class Desugarer {
   template <typename LeafFn>
   Pair emit_elementwise_pair(UnsizedView rv, const Expr& donor, bool data_only,
                              std::vector<Stmt>& out, LeafFn&& fn) {
-    std::vector<Expr> dims = expr_extents(donor);
+    std::vector<Expr> dims = expr_extents(donor, out);
     SizedType st = sized_type_for(rv, dims);
     std::string r_id = fresh("cr"), i_id = fresh("ci");
     out.push_back(mk_decl(r_id, st, data_only));
@@ -556,7 +565,7 @@ class Desugarer {
   void emit_same_shape_check(const Expr& a, const Expr& b,
                              std::vector<Stmt>& out) {
     if (is_scalar_num(a) || is_scalar_num(b)) return;
-    std::vector<Expr> da = expr_extents(a), db = expr_extents(b);
+    std::vector<Expr> da = expr_extents(a, out), db = expr_extents(b, out);
     for (size_t k = 0; k < da.size() && k < db.size(); ++k) {
       Stmt err;
       err.kind = Stmt::NRFunApp;
@@ -651,7 +660,7 @@ class Desugarer {
   Pair desugar_complex_expr(const Expr& e, std::vector<Stmt>& out) {
     if (!is_complex_expr(e)) {
       Expr rb = bind_temp(promote_to_real(desugar_real_expr(e, out), out), out);
-      return {rb, zero_like(rb)};
+      return {rb, zero_like(rb, out)};
     }
     const UnsizedView rv = to_real_view(e.unsized);
     switch (e.kind) {
@@ -734,11 +743,11 @@ class Desugarer {
         Expr i = promote_to_real(desugar_real_expr(e.args[1], out), out);
         if (is_scalar_num(r) && !is_scalar_num(i)) {
           Expr ib = bind_temp(i, out);
-          return {broadcast_scalar(r, rv, ib), ib};
+          return {broadcast_scalar(r, rv, ib, out), ib};
         }
         if (!is_scalar_num(r) && is_scalar_num(i)) {
           Expr rb = bind_temp(r, out);
-          return {rb, broadcast_scalar(i, rv, rb)};
+          return {rb, broadcast_scalar(i, rv, rb, out)};
         }
         if (!is_scalar_num(r) && !is_scalar_num(i)) {
           Expr rb = bind_temp(r, out), ib = bind_temp(i, out);
@@ -795,7 +804,32 @@ class Desugarer {
         const bool data = ab.re.data_only && ab.im.data_only &&
                           bb.re.data_only && bb.im.data_only;
         Expr n = bind_temp(mk_unary("cols", ab.re, kInt), out);
+        Expr br = bind_temp(mk_unary("rows", bb.re, kInt), out);
+        Expr bc = bind_temp(mk_unary("cols", bb.re, kInt), out);
+        // Validate square B and cols(A) == rows(B) before any empty-matrix
+        // shortcut so invalid empty shapes (e.g. [0,2]/[3,3], [0,2]/[2,3],
+        // [2,0]/[1,1]) are always rejected.
+        {
+          Expr bad = mk_logic(Expr::EOr, mk_bin("NEquals__", br, bc, kInt),
+                              mk_bin("NEquals__", n, br, kInt));
+          Stmt err;
+          err.kind = Stmt::NRFunApp;
+          err.fn_lib = Expr::Lib::Internal;
+          err.fn_name = "FnFatalError";
+          err.fn_args = {mk_str(
+              "mdivide_right: incompatible matrix dimensions for complex "
+              "division")};
+          out.push_back(mk_if(std::move(bad), {std::move(err)}));
+        }
         if (rv.leaf == UnsizedLeaf::RowVector) {
+          std::string r_id = fresh("dr"), i_id = fresh("di");
+          SizedType st = sized_type_for(rv, {n});
+          out.push_back(mk_decl(r_id, st, data));
+          out.push_back(mk_decl(i_id, std::move(st), data));
+          Pair res{mk_var(std::move(r_id), rv, data),
+                   mk_var(std::move(i_id), rv, data)};
+          std::vector<Stmt> b_empty, b_solve;
+          assign_pair(res, ab, b_empty);
           Expr m_top = mk_call("append_col", {bb.re, bb.im}, mv);
           Expr m_bot = mk_call("append_col",
                                {mk_unary("PMinus__", bb.im, mv), bb.re}, mv);
@@ -803,8 +837,14 @@ class Desugarer {
               mk_call("append_row", {std::move(m_top), std::move(m_bot)}, mv);
           Expr rhs = mk_call("append_col", {ab.re, ab.im}, rv);
           Expr x = bind_temp(
-              mk_bin("Divide__", std::move(rhs), std::move(m_blk), rv), out);
-          return {mk_call("head", {x, n}, rv), mk_call("tail", {x, n}, rv)};
+              mk_bin("Divide__", std::move(rhs), std::move(m_blk), rv),
+              b_solve);
+          assign_pair(
+              res, {mk_call("head", {x, n}, rv), mk_call("tail", {x, n}, rv)},
+              b_solve);
+          out.push_back(mk_if(mk_bin("Equals__", n, mk_int(0), kInt),
+                              std::move(b_empty), std::move(b_solve)));
+          return res;
         }
         Expr k = bind_temp(mk_unary("rows", ab.re, kInt), out);
         std::string r_id = fresh("dr"), i_id = fresh("di");
@@ -886,7 +926,7 @@ class Desugarer {
                             Pair{mk_real(1.0), mk_real(0.0)});
       std::vector<Expr> idx;
       emit_index_loops(
-          expr_extents(x.re), 0, idx, out,
+          expr_extents(x.re, out), 0, idx, out,
           [&](const std::vector<Expr>& cur, std::vector<Stmt>& body) {
             Pair next = complex_bilinear(
                 "Times__", acc, {elem_at(x.re, cur), elem_at(x.im, cur)}, kReal,
@@ -1067,7 +1107,7 @@ class Desugarer {
       out.push_back(mk_write_param(p.im, tr));
       return;
     }
-    std::vector<Expr> dims = expr_extents(p.re);
+    std::vector<Expr> dims = expr_extents(p.re, out);
     const size_t ad = rv.depth;
     std::vector<size_t> order;
     if (transform_inits) {

@@ -1,6 +1,6 @@
 {
  "code-gen/complex_numbers/basic_ops_mix.stan": {
-  "cause": "Points 1 and 2 set all parameter entries of cvmat identically (rank-deficient / singular complex matrix right-division rowvec / cvmat); Eigen complex LU produces inf while stanli's 2N x 2N real block solve produces nan on the singular pivot.",
+  "cause": "Points 1 (periodic rank-5 cvmat, row 6 == row 1) and 2 (all-zero cvmat) divide rowvec by a singular 6x6 complex matrix; mathematically undefined rowvec / singular_cvmat yields inf/-inf in tp_c_rowvector.6 under Eigen 6x6 complex PartialPivLU (one zero complex pivot solved first) vs nan under stanli's 12x12 real block solve (nullity >= 2, imaginary block back-substituted before real block propagates 0*inf/0/0 = nan).",
   "points": {
    "1": "mismatch",
    "2": "mismatch"
