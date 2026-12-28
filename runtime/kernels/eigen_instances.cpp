@@ -120,9 +120,9 @@ bool build_nn_tile(const mj::Target& t, int nv, int nc, bool b0, mj::Code& c) {
   mj::Builder b(fn, w, sig);
   const mj::MemTag ta{1, true, false}, tb{2, true, false}, tc{3, false, false},
       tab{4, true, true};
+  // Use unfused mul+add to match -ffp-contract=off reference rounding.
   auto efma = [&](mj::Value a, mj::Value x, mj::Value acc) {
-    return t.has_fma ? b.fma(a, x, acc, mj::FmaKind::MulAdd)
-                     : b.add(b.mul(a, x), acc);
+    return b.add(b.mul(a, x), acc);
   };
   mj::Value k = b.arg(0), A = b.arg(1), lda = b.arg(2), B = b.arg(3);
   mj::Value bk = b.arg(4), bn = b.arg(5), C = b.arg(6), ldc = b.arg(7);
