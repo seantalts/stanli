@@ -23,7 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <stanli/block_math_prim.hpp>
 #include <stanli/stanli_jit.h>
 #include <veclift/blas.hpp>
 
@@ -130,19 +129,20 @@ int qr_solve_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
 // pivots or non-finite logp/partials without mutating scratch or *out_logp, and
 // -1 when n is outside [1, 4]). Pure portable C++; does not depend on the JIT.
 // Caller must already have validated y/mu/L sizes, mu finite, y not-NaN, and
-// !(propto && mask == 0).
+// !(propto && mask == 0), and supplies the scalar log callable (e.g.
+// block_math::log_scalar) so this header stays free of block_math_prim.hpp.
 // Scratch layout when record is true: [d_y (n), d_mu (n), d_L (n*n)].
 namespace detail {
 
 // Matches stan::math::NEG_LOG_SQRT_TWO_PI (-std::log(root_two_pi)) bit-for-bit.
 constexpr double kNegLogSqrtTwoPi = -0.91893853320467274178032973640562;
 
-template <int N>
+template <int N, typename LogFn>
 inline int mnc_fwd_small_n(const double* __restrict y,
                            const double* __restrict mu,
                            const double* __restrict l, unsigned mask,
                            bool propto, bool record, double* __restrict scratch,
-                           double* out_logp) noexcept {
+                           double* out_logp, LogFn log_fn) noexcept {
   double L[N][N];
   double h[N];
   for (int c = 0; c < N; ++c)
@@ -161,7 +161,7 @@ inline int mnc_fwd_small_n(const double* __restrict y,
   double logp = propto ? 0.0 : kNegLogSqrtTwoPi * N;
   if (!propto || (mask & 4u)) {
     double log_det = 0.0;
-    for (int i = 0; i < N; ++i) log_det += block_math::log_scalar(L[i][i]);
+    for (int i = 0; i < N; ++i) log_det += log_fn(L[i][i]);
     logp -= log_det;
   }
   logp += -0.5 * quad;
@@ -208,23 +208,24 @@ inline int mnc_fwd_small_n(const double* __restrict y,
 
 }  // namespace detail
 
+template <typename LogFn>
 inline int mnc_fwd_small(int64_t n, const double* y, const double* mu,
                          const double* l, unsigned mask, bool propto,
-                         bool record, double* scratch,
-                         double* out_logp) noexcept {
+                         bool record, double* scratch, double* out_logp,
+                         LogFn log_fn) noexcept {
   switch (n) {
     case 1:
       return detail::mnc_fwd_small_n<1>(y, mu, l, mask, propto, record, scratch,
-                                        out_logp);
+                                        out_logp, log_fn);
     case 2:
       return detail::mnc_fwd_small_n<2>(y, mu, l, mask, propto, record, scratch,
-                                        out_logp);
+                                        out_logp, log_fn);
     case 3:
       return detail::mnc_fwd_small_n<3>(y, mu, l, mask, propto, record, scratch,
-                                        out_logp);
+                                        out_logp, log_fn);
     case 4:
       return detail::mnc_fwd_small_n<4>(y, mu, l, mask, propto, record, scratch,
-                                        out_logp);
+                                        out_logp, log_fn);
     default:
       return -1;
   }

@@ -4,6 +4,7 @@
 // matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/LDLT_factor.hpp>
@@ -561,9 +562,10 @@ double mnc_direct_fwd(KernelCtx& ctx, int64_t n) {
   // Canonical straight-line multi_normal_cholesky fast path for n <= 4.
   if (n >= 1 && n <= 4) {
     double small_logp = 0.0;
-    if (jit_small_linalg::mnc_fwd_small(n, ctx.in[0].data, ctx.in[1].data,
-                                        ctx.in[2].data, mask, propto, record,
-                                        ctx.scratch, &small_logp) == 0)
+    if (jit_small_linalg::mnc_fwd_small(
+            n, ctx.in[0].data, ctx.in[1].data, ctx.in[2].data, mask, propto,
+            record, ctx.scratch, &small_logp,
+            [](double x) noexcept { return block_math::log_scalar(x); }) == 0)
       return small_logp;
   }
 
