@@ -11,6 +11,9 @@ type leaf =
   | Vector
   | RowVector
   | Matrix
+  | ComplexVector
+  | ComplexRowVector
+  | ComplexMatrix
 
 type unsized_view = {depth: int; leaf: leaf}
 
@@ -267,10 +270,18 @@ let lower_leaf = function
   | UVector -> Vector
   | URowVector -> RowVector
   | UMatrix -> Matrix
-  | UTuple _ | UComplexVector | UComplexRowVector | UComplexMatrix | UFun _
-   |UMathLibraryFunction ->
-      Unknown
+  | UComplexVector -> ComplexVector
+  | UComplexRowVector -> ComplexRowVector
+  | UComplexMatrix -> ComplexMatrix
+  | UTuple _ | UFun _ | UMathLibraryFunction -> Unknown
   | UArray _ -> assert false
+
+let rec is_complex_unsized = function
+  | UnsizedType.UComplex | UComplexVector | UComplexRowVector | UComplexMatrix
+    ->
+      true
+  | UArray inner -> is_complex_unsized inner
+  | _ -> false
 
 let is_unknown = function Unknown -> true | _ -> false
 
@@ -404,6 +415,16 @@ let rec lower_expr_inner (env : env) ~outer_meta ~promoted ~override_raw
       make_unsupported_expr ~outer_meta ~promoted ~override_raw expr
   | _ when has_tuple expr.meta.type_ ->
       make_unsupported_expr ~outer_meta ~promoted ~override_raw expr
+  | Promotion (inner, _, _)
+    when is_complex_unsized expr.meta.type_
+         && not (is_complex_unsized inner.meta.type_) ->
+      let lowered_inner = lower_expr env inner in
+      { desc=
+          mk_fun_app (StanLib ("to_complex", FnPlain)) false [lowered_inner]
+      ; meta=
+          make_meta ~outer_meta ~promoted:true ~override_raw
+            ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
+            ~base_raw:"" }
   | Promotion (inner, _, _) ->
       let view = lower_view expr.meta.type_ in
       let outer_meta =
@@ -447,8 +468,20 @@ let rec lower_expr_inner (env : env) ~outer_meta ~promoted ~override_raw
           make_meta ~outer_meta ~promoted ~override_raw
             ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
             ~base_raw:"" }
-  | Lit (Imaginary, _) ->
-      raise (Not_supported "imaginary literals are not supported")
+  | Lit (Imaginary, spelling) ->
+      let real_meta =
+        { unsized= {depth= 0; leaf= Real}
+        ; data_only= true
+        ; promoted= false
+        ; raw= "" } in
+      let zero = {desc= LitReal 0.0; meta= real_meta} in
+      let imag =
+        {desc= LitReal (float_of_literal spelling); meta= real_meta} in
+      { desc= mk_fun_app (StanLib ("to_complex", FnPlain)) false [zero; imag]
+      ; meta=
+          make_meta ~outer_meta ~promoted ~override_raw
+            ~inner_type:expr.meta.type_ ~inner_adlevel:expr.meta.adlevel
+            ~base_raw:"" }
   | Lit (Str, spelling) ->
       { desc= LitStr spelling
       ; meta=

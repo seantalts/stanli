@@ -127,6 +127,7 @@ void register_ode_adjoint_kernels();
 void register_constrain_kernels();
 void register_eltwise_kernels();
 void register_scalar_binary_kernels();
+void register_complex_scalar_kernel();
 void register_scalar_unary_ad_kernels();
 void register_mixture_kernels();
 void register_message_kernels();
@@ -150,6 +151,7 @@ static void register_all_kernels() {
   register_rng_kernel();
   register_eltwise_kernels();
   register_scalar_binary_kernels();
+  register_complex_scalar_kernel();
   register_scalar_unary_ad_kernels();
   register_mixture_kernels();
   register_reduce_sum_kernel();

@@ -18,6 +18,9 @@
 /compiler/portable_ir/wire_spec.json @seantalts
 /compiler/portable_ir/SCHEMA.md @seantalts
 /compiler/ocaml/stanli_ir.ml @seantalts
+/runtime/src/mir_desugar_complex.cpp @seantalts
+/runtime/kernels/complex_scalar.cpp @seantalts
+/runtime/src/mir_tuples.hpp @seantalts
 /runtime/include/stanli/stanlir.hpp @seantalts
 /runtime/include/stanli/stanlir_types.hpp @seantalts
 /runtime/include/stanli/stanlir_module.hpp @seantalts

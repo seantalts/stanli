@@ -2,6 +2,7 @@
 // compile-time evaluation of sizes and data-only expressions, and the
 // parameter layout.
 #include "lower_host.hpp"
+#include "mir_desugar_complex.hpp"
 
 #include <stanli/execution_report.hpp>
 #include <stanli/int_arith.hpp>
@@ -177,9 +178,17 @@ void Lowering::validate_data_dims(const std::string& name,
 }
 void Lowering::report_missing_data(const mir::Program& p) {
   std::string names;
+  std::set<std::string> seen;
   for (const auto& input : p.input_vars) {
     const std::string& key = mir::detail::data_key(p, input.first);
-    if (!data_entry(key)) names += (names.empty() ? "" : ", ") + key;
+    if (!data_entry(key)) {
+      const mir::detail::TupleLeaf* leaf =
+          p.tuples ? p.tuples->leaf(input.first) : nullptr;
+      const std::string& report =
+          (leaf && leaf->is_complex) ? leaf->complex_source_key : key;
+      if (seen.insert(report).second)
+        names += (names.empty() ? "" : ", ") + report;
+    }
   }
   fail("missing data for " + names +
        "; the data must give every variable in the data block");
@@ -205,6 +214,15 @@ LH_COLD void Lowering::bind_declared_shape(const std::string& key,
     ExtentScope extents(data_extent_scope);
     dims = sized_dims(type);
   } catch (const CompileError&) {
+    return;
+  }
+  if (leaf && leaf->is_complex) {
+    const std::string& src_key = leaf->complex_source_key;
+    if (!data.has(src_key)) return;
+    for (int64_t d : dims)
+      if (d < 0) fail("negative extent for data " + src_key, type.raw);
+    reshaped_data->set(key, mir::split_complex_entry(
+                                *leaf, dims, data.at(src_key), VarStage::Data));
     return;
   }
   const bool int_declared = type.base == "SInt" ||
@@ -783,12 +801,15 @@ LH_COLD void Lowering::tuple_parameter_views(
     const auto& [slot, shape] = block.constrained.at(names[k]);
     const CompiledModel::UncParam::Leaf& whole = constrained.leaves[k];
     const int64_t per = whole.len / whole.elements();
-    int64_t element = 0;
+    const bool matrix = shape.leaf == ViewKind::Matrix;
+    const bool complex_matrix_index = matrix && each.is_complex &&
+                                      index.size() >= 2 &&
+                                      index.size() == whole.dims.size();
+    const int64_t element = mir::detail::element_storage_index(
+        whole.dims, index, complex_matrix_index);
     std::vector<int64_t> position;
-    for (size_t d = 0; d < index.size(); ++d) {
-      element = element * whole.dims[d] + index[d];
-      position.push_back(index[d] + 1);
-    }
+    position.reserve(index.size());
+    for (size_t d = 0; d < index.size(); ++d) position.push_back(index[d] + 1);
     auto named = mir::detail::output_name(leaf.base, &each, position);
     if (!named) fail("cannot name a column of tuple parameter " + leaf.base);
     CompiledModel::ParamView view{std::move(named->name), slot, per};
@@ -797,7 +818,6 @@ LH_COLD void Lowering::tuple_parameter_views(
     view.binding = names[k];
     const std::vector<int64_t> own(
         whole.dims.begin() + (std::ptrdiff_t)index.size(), whole.dims.end());
-    const bool matrix = shape.leaf == ViewKind::Matrix;
     if (own.empty()) {
       view.naming = Naming::Scalar;
     } else {

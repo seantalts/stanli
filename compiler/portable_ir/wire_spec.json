@@ -19,7 +19,10 @@
       {"name": "Complex", "tag": 3},
       {"name": "Vector", "tag": 4},
       {"name": "RowVector", "tag": 5},
-      {"name": "Matrix", "tag": 6}
+      {"name": "Matrix", "tag": 6},
+      {"name": "ComplexVector", "tag": 7},
+      {"name": "ComplexRowVector", "tag": 8},
+      {"name": "ComplexMatrix", "tag": 9}
     ],
     "library": [
       {"name": "StanLib", "tag": 0},

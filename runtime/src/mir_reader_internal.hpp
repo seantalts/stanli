@@ -19,6 +19,10 @@ void finalize_program(Program& program);
 // first whole-variable assignment supplies the shape.
 SizedType unsized_declaration(const UnsizedView& view, std::string raw);
 
+// Canonical overload signature for a user function's argument views, e.g.
+// `(real,vector[])`. Shared by mir_reader and mir_desugar_complex.
+std::string view_signature(const std::vector<UnsizedView>& views);
+
 // The view a sized or unsized declaration gives its variable.
 UnsizedView declaration_view(const SizedType& type);
 

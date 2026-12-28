@@ -114,6 +114,9 @@ u8 leaf
 | 4 | `Vector` |
 | 5 | `RowVector` |
 | 6 | `Matrix` |
+| 7 | `ComplexVector` |
+| 8 | `ComplexRowVector` |
+| 9 | `ComplexMatrix` |
 
 `depth` is the array nesting depth. Unknown leaf tags are errors.
 
@@ -196,8 +199,10 @@ tuples as `reduce_sum`'s sliced argument.
 For `LitInt`, the C++ compatibility field `Expr.lit` is reconstructed as the
 exact `double` conversion of the decoded `i32`; it is not redundantly encoded.
 The producer flattens stanc3 `Promotion` nodes into the promoted inner
-expression and sets `promoted`. No producer writes tag 5, and the decoder
-rejects it.
+expression and sets `promoted`, except when promoting a non-complex expression
+to a complex type: that case is lowered to an explicit `StanLib` `to_complex`
+call (`to_complex(inner)`), and imaginary literals are lowered to
+`to_complex(0.0, value)`. No producer writes tag 5, and the decoder rejects it.
 
 The index kinds (11-15) occur only after the base of an `Indexed` expression
 and in an assignment's `lhs_indices`; their arities are validated after
@@ -525,6 +530,13 @@ Malformed input therefore becomes a compiler error rather than undefined
 behavior. `data_only` is producer metadata and is checked only where the
 compiler phase makes equality meaningful; generated-quantities reads can
 legitimately differ from declaration-level autodiff metadata.
+
+After decoding and stack-size dispatch in `compile_model`, the runtime runs
+`mir::desugar_complex()` as a self-contained front-door MIR pass that lowers
+all supported complex types, operations, UDFs, and interface metadata into pure
+real `(re, im)` pairs (reusing `TupleInterface` for CmdStan `[..., 2]` JSON
+inputs, interleaved unconstrained parameters, and `.real`/`.imag` CSV names)
+and fails closed on unsupported complex constructs before StanLIR lowering.
 
 ## Producer invariants
 

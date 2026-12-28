@@ -19,6 +19,9 @@ let leaf_complex = 3
 let leaf_vector = 4
 let leaf_row_vector = 5
 let leaf_matrix = 6
+let leaf_complex_vector = 7
+let leaf_complex_row_vector = 8
+let leaf_complex_matrix = 9
 
 let lib_stan_lib = 0
 let lib_internal = 1

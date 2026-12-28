@@ -21,8 +21,8 @@ MAX_LIST_ITEMS: int = 1000000
 MAX_TOTAL_LIST_ITEMS: int = 10000000
 MAX_VALUES: int = 10000000
 
-LEAF_TAGS: Tuple[str, ...] = ('Unknown', 'Int', 'Real', 'Complex', 'Vector', 'RowVector', 'Matrix',)
-LEAF_TAGS_BY_NAME: Dict[str, int] = {'Unknown': 0, 'Int': 1, 'Real': 2, 'Complex': 3, 'Vector': 4, 'RowVector': 5, 'Matrix': 6}
+LEAF_TAGS: Tuple[str, ...] = ('Unknown', 'Int', 'Real', 'Complex', 'Vector', 'RowVector', 'Matrix', 'ComplexVector', 'ComplexRowVector', 'ComplexMatrix',)
+LEAF_TAGS_BY_NAME: Dict[str, int] = {'Unknown': 0, 'Int': 1, 'Real': 2, 'Complex': 3, 'Vector': 4, 'RowVector': 5, 'Matrix': 6, 'ComplexVector': 7, 'ComplexRowVector': 8, 'ComplexMatrix': 9}
 LIB_TAGS: Tuple[str, ...] = ('StanLib', 'Internal', 'UserDefined',)
 LIB_TAGS_BY_NAME: Dict[str, int] = {'StanLib': 0, 'Internal': 1, 'UserDefined': 2}
 SUFFIX_TAGS: Tuple[str, ...] = ('Plain', 'Rng', 'Lpdf', 'Lpmf', 'Target', 'Jacobian',)

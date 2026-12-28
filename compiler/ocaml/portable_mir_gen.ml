@@ -26,6 +26,9 @@ module Make (W : WRITER) = struct
     | Vector -> Portable_mir_tags.leaf_vector
     | RowVector -> Portable_mir_tags.leaf_row_vector
     | Matrix -> Portable_mir_tags.leaf_matrix
+    | ComplexVector -> Portable_mir_tags.leaf_complex_vector
+    | ComplexRowVector -> Portable_mir_tags.leaf_complex_row_vector
+    | ComplexMatrix -> Portable_mir_tags.leaf_complex_matrix
 
   let suffix_tag = function
     | Stanli_ir.FnPlain -> Portable_mir_tags.suffix_plain

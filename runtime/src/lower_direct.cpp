@@ -266,6 +266,8 @@ class DirectHost {
     const std::vector<std::string>& names = lo_.tuples->leaves_of.at(leaf.base);
     CompiledModel::UncParam u;
     u.name = leaf.base;
+    std::vector<bool> leaf_is_matrix;
+    leaf_is_matrix.reserve(names.size());
     for (const std::string& name : names) {
       const mir::detail::TupleLeaf& other = lo_.tuples->leaves.at(name);
       if (!other.read_transform)
@@ -274,9 +276,17 @@ class DirectHost {
             raw);
       const Lowering::ParamShape shape = lo_.param_shape(
           other.type, *other.read_transform, other.read_dims, raw);
+      leaf_is_matrix.push_back(shape.leaf == ViewKind::Matrix);
       CompiledModel::UncParam::Leaf free;
-      for (const mir::detail::TupleSlot& slot : other.path)
-        free.path.emplace_back(slot.before, slot.component);
+      for (const mir::detail::TupleSlot& slot : other.path) {
+        const int comp =
+            slot.is_complex
+                ? (slot.component == 1
+                       ? CompiledModel::UncParam::Leaf::kComplexRealComponent
+                       : CompiledModel::UncParam::Leaf::kComplexImagComponent)
+                : slot.component;
+        free.path.emplace_back(slot.before, comp);
+      }
       free.dims = shape.raw_dims;
       free.len = shape.raw_len;
       free.transform = other.read_transform->kind;
@@ -288,16 +298,33 @@ class DirectHost {
     for (size_t k = 0; k < names.size(); ++k)
       gathers[k].resize((size_t)u.leaves[k].len);
     int64_t next = 0;
-    u.for_each_element([&](size_t k, const std::vector<int64_t>& index) {
-      const CompiledModel::UncParam::Leaf& free = u.leaves[k];
-      const int64_t per = free.len / free.elements();
-      int64_t element = 0;
-      for (size_t d = 0; d < index.size(); ++d)
-        element = element * free.dims[d] + index[d];
-      for (int64_t j = 0; j < per; ++j)
-        gathers[k][(size_t)(element * per + j)] = lo_.checked_immediate(
-            layout.start + next++, "tuple parameter block");
-    });
+    const bool pure_complex = names.size() == 2 &&
+                              lo_.tuples->leaves.at(names[0]).is_complex &&
+                              lo_.tuples->leaves.at(names[0]).path.size() == 1;
+    if (pure_complex) {
+      const int64_t len = u.leaves[0].len;
+      for (int64_t e = 0; e < len; ++e) {
+        gathers[0][(size_t)e] = lo_.checked_immediate(
+            layout.start + 2 * e, "complex parameter block");
+        gathers[1][(size_t)e] = lo_.checked_immediate(
+            layout.start + 2 * e + 1, "complex parameter block");
+      }
+      next = 2 * len;
+    } else {
+      u.for_each_element([&](size_t k, const std::vector<int64_t>& index) {
+        const CompiledModel::UncParam::Leaf& free = u.leaves[k];
+        const mir::detail::TupleLeaf& other = lo_.tuples->leaves.at(names[k]);
+        const int64_t per = free.len / free.elements();
+        const bool complex_matrix_index =
+            leaf_is_matrix[k] && other.is_complex && index.size() >= 2 &&
+            index.size() == free.dims.size();
+        const int64_t element = mir::detail::element_storage_index(
+            free.dims, index, complex_matrix_index);
+        for (int64_t j = 0; j < per; ++j)
+          gathers[k][(size_t)(element * per + j)] = lo_.checked_immediate(
+              layout.start + next++, "tuple parameter block");
+      });
+    }
     u.len = next;
     for (size_t k = 0; k < names.size(); ++k)
       layout.gather[names[k]] = std::move(gathers[k]);
@@ -594,7 +621,7 @@ class DirectHost {
           leaf ? leaf->base : col.base,
           mir::detail::leaf_index(lo_.tuples, leaf), len,
           [&](const mir::OutputVar& var) {
-            if (mir::detail::is_tuple(var.type))
+            if (mir::detail::is_tuple_or_complex(var.type))
               return mir::detail::output_parts(
                   lo_.tuples, var,
                   [&](const mir::Expr& d) { return lo_.eval_int(d); });
@@ -612,7 +639,7 @@ class DirectHost {
           !n_gq_start)
         n_gq_start = wa.columns.size();
       leaf = mir::detail::output_leaf(lo_.tuples, *owner, leaf, cursor.part());
-      if (!leaf && mir::detail::is_tuple(owner->type))
+      if (!leaf && mir::detail::is_tuple_or_complex(owner->type))
         throw CompileError(
             "write_array cannot be compiled: cannot name a write of part of "
             "tuple " +

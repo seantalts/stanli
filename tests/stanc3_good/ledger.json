@@ -1,39 +1,24 @@
 {
- "code-gen/complex_numbers/basic_op_param.stan": {
-  "cause": "parameter read dimensions do not match its declaration",
-  "status": "unsupported"
- },
- "code-gen/complex_numbers/basic_operations.stan": {
-  "cause": "complex numbers are not supported yet (in variable cmat) | in: (SComplexMatrix ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
  "code-gen/complex_numbers/basic_ops_mix.stan": {
-  "cause": "complex numbers are not supported yet (in variable cmat) | in: (SComplexMatrix ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "code-gen/complex_numbers/complex_data.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
+  "cause": "Points 1 (periodic rank-5 cvmat, row 6 == row 1) and 2 (all-zero cvmat) divide rowvec by a singular 6x6 complex matrix; mathematically undefined rowvec / singular_cvmat yields inf/-inf in tp_c_rowvector.6 under Eigen 6x6 complex PartialPivLU (one zero complex pivot solved first) vs nan under stanli's 12x12 real block solve (nullity >= 2, imaginary block back-substituted before real block propagates 0*inf/0/0 = nan).",
+  "points": {
+   "1": "mismatch",
+   "2": "mismatch"
+  }
  },
  "code-gen/complex_numbers/complex_scalar.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "code-gen/complex_numbers/complex_vectors.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "code-gen/complex_numbers/user_function_templating.stan": {
-  "cause": "mir: indistinguishable overloads of foo",
-  "status": "unsupported"
+  "cause": "Both throw the same transformed-data array assignment size mismatch (2 vs 3), but stanli names the desugared real component td_complex_array.real instead of td_complex_array.",
+  "status": "data_message_mismatch"
  },
  "code-gen/cpp-reserved-words.stan": {
-  "cause": "complex numbers are not supported yet (in variable delete)",
-  "status": "unsupported"
- },
- "code-gen/expressions/ternary_if.stan": {
-  "cause": "complex numbers are not supported yet (in variable zp)",
-  "status": "unsupported"
+  "cause": "CmdStan's C++ codegen emits mangled _stan_not.real/_stan_not.imag for complex parameters named with C++ reserved words (not, nullptr), while stanli emits the unmangled Stan names not.real/not.imag.",
+  "points": {
+   "0": "mismatch",
+   "1": "mismatch",
+   "2": "mismatch",
+   "3": "mismatch",
+   "4": "mismatch"
+  }
  },
  "code-gen/laplace_bernoulli_logit.stan": {
   "cause": "unsupported function laplace_marginal_bernoulli_logit_lpmf",
@@ -73,37 +58,11 @@
   "cause": "unsupported function laplace_marginal_poisson_log_lpmf",
   "status": "unsupported"
  },
- "code-gen/promotion.stan": {
-  "cause": "CmdStan's write_array throws an out-of-range index error on zs[0] before emitting zi; stanli's write_array lowering refuses the complex variable zi at compile time.",
-  "points": {
-   "0": "message_mismatch",
-   "1": "message_mismatch",
-   "2": "message_mismatch",
-   "3": "message_mismatch",
-   "4": "message_mismatch"
-  }
- },
- "code-gen/return-position-types.stan": {
-  "cause": "complex numbers are not supported yet (in variable z2)",
-  "status": "unsupported"
- },
- "compiler-optimizations/mem_patterns/complex-fails.stan": {
-  "cause": "complex numbers are not supported yet (in variable A_complex_tp) | in: (SComplexMatrix ((pattern (Lit Int 10)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Lit Int 10)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
  "compiler-optimizations/mem_patterns/reductions_allowed.stan": {
   "cause": "tp_matrix_aos_from_mix takes a branch on sum(soa_x) > 0 for a matrix of 50 values. At point 1 the values cancel exactly: their exact sum is 0, CmdStan's in-order sum is 6.9e-18, and stanli's compensated sum is 0, so CmdStan takes the first branch (aos_x + aos_y) and stanli the second (aos_y), which is the branch of the exact sum.",
   "points": {
    "1": "mismatch"
   }
- },
- "compiler-optimizations/partial-eval.stan": {
-  "cause": "complex numbers are not supported yet (in variable z)",
-  "status": "unsupported"
- },
- "fun-defs-lpdf.stan": {
-  "cause": "complex numbers are not supported yet (in variable z)",
-  "status": "unsupported"
  },
  "function-signatures/distributions/univariate/continuous/logistic/logistic_lccdf.stan": {
   "cause": "At point 4, Stan Math's logistic_lccdf computes 1 - inv_logit(z) which underflows to 0 for large z and produces 0 / 0 = NaN partials (propagating NaN through 0 * NaN into unused transformed parameters). Stanli computes the exact log-scale form -log1p_exp(z) with finite derivative -inv_logit(z) / sigma, yielding the true finite gradient 0.",
@@ -128,48 +87,8 @@
   "cause": "generate_laplace_options, which returns a tuple, is not supported yet | in: (UTuple (UVector UReal UInt UInt UInt UInt))",
   "status": "unsupported"
  },
- "function-signatures/math/functions/get_imag.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/functions/get_real.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/functions/to_complex.stan": {
-  "cause": "complex numbers are not supported yet (in variable transformed_data_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/abs.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/add_diag.stan": {
   "cause": "complex numbers are not supported yet (in variable C) | in: (SComplexMatrix ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var N)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/append_col.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/append_row.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/block.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/col.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/cols.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/columns_dot_product.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/columns_dot_self.stan": {
@@ -180,32 +99,12 @@
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/conj.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/csr_extract_v.stan": {
   "cause": "unsupported function csr_extract_v",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/csr_extract_w.stan": {
   "cause": "unsupported function csr_extract_w",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/diag_post_multiply.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/diag_pre_multiply.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/diagonal.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/dot_product.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/dot_self.stan": {
@@ -240,14 +139,6 @@
   "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/get_imag.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/get_real.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/inv_fft.stan": {
   "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
@@ -256,44 +147,8 @@
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/minus.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/num_elements.stan": {
-  "cause": "complex numbers are not supported yet (in variable cx3x) | in: (SComplexVector ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/pow.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/prod.stan": {
   "cause": "mismatch in dimension declared and found in context; processing stage=data initialization; variable name=d_complex_array; position=0; dims declared=(6); dims found=(6,2)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/rep_matrix.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/rep_row_vector.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/rep_vector.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_complex)",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/row.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/rows.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/rows_dot_product.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cvector) | in: (SComplexVector ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
  "function-signatures/math/matrix/rows_dot_self.stan": {
@@ -313,14 +168,6 @@
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/sub_col.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/sub_row.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/svd.stan": {
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
@@ -337,32 +184,12 @@
   "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/to_complex.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/to_matrix.stan": {
-  "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/to_row_vector.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/to_row_vector_array.stan": {
   "cause": "mir: malformed sized declaration type",
   "status": "unsupported"
  },
- "function-signatures/math/matrix/to_vector.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
  "function-signatures/math/matrix/to_vector_array.stan": {
   "cause": "mir: malformed sized declaration type",
-  "status": "unsupported"
- },
- "function-signatures/math/matrix/trace.stan": {
-  "cause": "complex numbers are not supported yet (in variable d_cmatrix) | in: (SComplexMatrix ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))) ((pattern (Var d_int)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
   "status": "unsupported"
  },
  "laplace_deriv_check.stan": {
@@ -379,40 +206,6 @@
   "cause": "Generated data contains y[i] up to 59,258,163; at point 4 Stan Math's neg_binomial_2_log_lpmf computes d/deta = y - (y + phi) * exp(eta - log_sum_exp(eta, log(phi))) which cancels 5.9e7 - 5.9e7 (~9e-9 error on lp_grad[53]), whereas stanli's neg_binomial_2_log_t2_3 computes y * inv_logit(-d) - phi * inv_logit(d) without cancellation.",
   "points": {
    "4": "mismatch"
-  }
- },
- "overloading/minimum_promotion.stan": {
-  "cause": "unsupported expression",
-  "status": "unsupported"
- },
- "promotion/array_promotion.stan": {
-  "cause": "unsupported expression",
-  "status": "unsupported"
- },
- "promotion/complex_functions.stan": {
-  "cause": "imaginary literals are not supported",
-  "status": "unsupported"
- },
- "promotion/return_position.stan": {
-  "cause": "complex numbers are not supported yet (in variable c) | in: (SComplexVector ((pattern (Lit Int 2)) (meta ((type_ UInt) (loc <opaque>) (adlevel DataOnly)))))",
-  "status": "unsupported"
- },
- "tuples/arrays-tuples-nested.stan": {
-  "cause": "complex numbers are not supported yet (in variable very_deep.2.2.1)",
-  "status": "unsupported"
- },
- "tuples/tuple-promotion.stan": {
-  "cause": "complex numbers are not supported yet (in variable basic.2)",
-  "status": "unsupported"
- },
- "tuples/tuple_exprs.stan": {
-  "cause": "stanli write_array unsupported: complex numbers are not supported yet (in output z)",
-  "points": {
-   "0": "wa_unsupported",
-   "1": "wa_unsupported",
-   "2": "wa_unsupported",
-   "3": "wa_unsupported",
-   "4": "wa_unsupported"
   }
  },
  "tuples/unpack_promote.stan": {

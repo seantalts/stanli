@@ -8,6 +8,7 @@
 // namespace. A source with a namespace-scope using-directive goes last.
 
 #include "lower_direct.cpp"         // NOLINT(bugprone-suspicious-include)
+#include "mir_desugar_complex.cpp"  // NOLINT(bugprone-suspicious-include)
 #include "mir_reader.cpp"           // NOLINT(bugprone-suspicious-include)
 #include "mir_decode.cpp"           // NOLINT(bugprone-suspicious-include)
 #include "portable_mir_reader.cpp"  // NOLINT(bugprone-suspicious-include)

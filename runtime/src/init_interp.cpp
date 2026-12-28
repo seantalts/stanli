@@ -1,5 +1,6 @@
 #include <stanli/init_interp.hpp>
 
+#include "mir_desugar_complex.hpp"
 #include "mir_tuples.hpp"
 
 #include <stanli/compile.hpp>
@@ -199,8 +200,37 @@ std::vector<double> InitInterp::eval_partial(
 }
 
 std::vector<double> InitInterp::eval_impl(
-    const std::map<std::string, DataMap::Entry>& inits,
+    const std::map<std::string, DataMap::Entry>& raw_inits,
     const double* fallback_q, size_t fallback_len, bool partial) const {
+  std::map<std::string, DataMap::Entry> split_inits;
+  const std::map<std::string, DataMap::Entry>* inits_ptr = &raw_inits;
+  if (prog_->tuples) {
+    bool has_complex_param = false;
+    for (const InitParam& p : params_) {
+      const mir::detail::TupleLeaf* leaf = prog_->tuples->leaf(p.name);
+      if (leaf && leaf->is_complex) {
+        has_complex_param = true;
+        break;
+      }
+    }
+    if (has_complex_param) {
+      split_inits = raw_inits;
+      std::set<std::string> consumed_sources;
+      for (const InitParam& p : params_) {
+        const mir::detail::TupleLeaf* leaf = prog_->tuples->leaf(p.name);
+        if (!leaf || !leaf->is_complex) continue;
+        const auto it = raw_inits.find(leaf->complex_source_key);
+        if (it == raw_inits.end()) continue;
+        consumed_sources.insert(leaf->complex_source_key);
+        split_inits[p.key] = mir::split_complex_entry(*leaf, p.dims, it->second,
+                                                      VarStage::ParameterInit);
+      }
+      for (const std::string& src_key : consumed_sources)
+        split_inits.erase(src_key);
+      inits_ptr = &split_inits;
+    }
+  }
+  const std::map<std::string, DataMap::Entry>& inits = *inits_ptr;
   // Validate before running. stanc3 synthesizes these checks in its C++
   // backend rather than in the MIR (Lower_program.ml's `validate_dims`), so
   // the section carries none: an undersized value would fail deep inside the
@@ -263,7 +293,8 @@ std::vector<double> InitInterp::eval_impl(
     if (vals.empty() && !given.i.empty())
       vals.assign(given.i.begin(), given.i.end());
     if (const mir::detail::TupleLeaf* leaf =
-            mir::detail::tuple_leaf(*prog_, p.name)) {
+            mir::detail::tuple_leaf(*prog_, p.name);
+        leaf && !leaf->is_complex) {
       const std::vector<size_t> source =
           mir::detail::reader_order(*leaf, p.dims);
       if (!source.empty()) {

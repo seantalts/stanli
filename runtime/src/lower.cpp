@@ -2,6 +2,7 @@
 // prepares the data and lower_direct lowers log_prob and write_array to one
 // StanLIR program each.
 #include "lower_host.hpp"
+#include "mir_desugar_complex.hpp"
 
 #include <stanli/debug_switch.hpp>
 #include <stanli/execution_report.hpp>
@@ -159,6 +160,7 @@ CompiledModel compile_model(const std::string& mir_text, const DataMap& data,
       throw CompileError(e.what());
     }
   }
+  mir::desugar_complex(*prog);
   prep.plain("compile", "parse_mir", parse_time, PrepTrace::Extra::MirBytes,
              static_cast<int64_t>(mir_text.size()));
   Lowering lo(data, prep, dumper, "log_prob", WaRng(seed));
@@ -235,7 +237,12 @@ void CompiledModel::UncParam::append_names(
     for (const auto& [before, component] : leaf.path) {
       for (; used < before; ++used)
         prefix += "." + std::to_string(index[used] + 1);
-      prefix += ":" + std::to_string(component);
+      if (component == Leaf::kComplexRealComponent)
+        prefix += ".real";
+      else if (component == Leaf::kComplexImagComponent)
+        prefix += ".imag";
+      else
+        prefix += ":" + std::to_string(component);
     }
     const std::vector<int64_t> own(leaf.dims.begin() + (std::ptrdiff_t)used,
                                    leaf.dims.end());

@@ -41,6 +41,7 @@ inline bool is_tuple(const SizedType& t) {
 struct TupleSlot {
   size_t before = 0;
   int component = 0;  // from 1
+  bool is_complex = false;
 };
 
 // A variable the compiler made for one leaf of a tuple input or output
@@ -54,6 +55,12 @@ struct TupleLeaf {
   SizedType type;
   // CmdStan's JSON key: the base name followed by each component, `p.2`.
   std::string key;
+  // For a complex variable's real/imag leaf, the CmdStan JSON key holding the
+  // interleaved `[..., 2]` array (e.g. `z` or `t.1`), while `key` names this
+  // split leaf (`z.real` / `z.imag`).
+  std::string complex_source_key;
+  bool is_complex = false;
+  bool is_imag = false;
   // A parameter leaf's read: its transform and the dimensions FnReadParam
   // reads, from the log density's declaration of the leaf.
   std::optional<Transform> read_transform;
@@ -181,11 +188,15 @@ inline const TupleLeaf* leaf_of_part(const TupleInterface* tuples,
 // of another leaf, so the position decides where it can; inside an array of
 // tuples only the leaf read can. Null when `owner` is not a tuple or the
 // leaf cannot be told.
+inline bool is_tuple_or_complex(const SizedType& t) {
+  return is_tuple(t) || is_complex(t);
+}
+
 inline const TupleLeaf* output_leaf(const TupleInterface* tuples,
                                     const OutputVar& owner,
                                     const TupleLeaf* read,
                                     std::optional<size_t> part) {
-  if (!is_tuple(owner.type)) return nullptr;
+  if (!is_tuple_or_complex(owner.type)) return nullptr;
   if (const TupleLeaf* at = leaf_of_part(tuples, owner, part)) return at;
   return read && read->base == owner.name ? read : nullptr;
 }
@@ -211,7 +222,10 @@ inline std::optional<OutputName> output_name(
       if (slot.before > indices.size()) return std::nullopt;
       for (; used < slot.before; ++used)
         out.name += "." + std::to_string(indices[used]);
-      out.name += ":" + std::to_string(slot.component);
+      if (slot.is_complex)
+        out.name += (slot.component == 1 ? ".real" : ".imag");
+      else
+        out.name += ":" + std::to_string(slot.component);
       out.variable = out.name;
     }
   for (; used < indices.size(); ++used) {
@@ -219,6 +233,26 @@ inline std::optional<OutputName> output_name(
     out.index.push_back(indices[used]);
   }
   return out;
+}
+
+// Flat storage element index for a tuple/complex leaf's `index` within `dims`.
+// Outer array dimensions are row-major; an innermost complex matrix's (r, c)
+// dimensions are column-major to match StanLIR's Eigen matrix arena layout.
+inline int64_t element_storage_index(const std::vector<int64_t>& dims,
+                                     const std::vector<int64_t>& index,
+                                     bool complex_matrix_index) {
+  int64_t element = 0;
+  const size_t row_major_end =
+      complex_matrix_index ? index.size() - 2 : index.size();
+  for (size_t d = 0; d < row_major_end; ++d)
+    element = element * dims[d] + index[d];
+  if (complex_matrix_index) {
+    const int64_t rows = dims[index.size() - 2];
+    const int64_t cols = dims[index.size() - 1];
+    element = element * (rows * cols) + index[index.size() - 1] * rows +
+              index[index.size() - 2];
+  }
+  return element;
 }
 
 // Give each MultiAssign target the view and adlevel of its declaration.

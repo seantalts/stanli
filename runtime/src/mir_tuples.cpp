@@ -147,11 +147,12 @@ void record_tuple_reads(Program& program) {
 
 std::vector<size_t> reader_order(const TupleLeaf& leaf,
                                  const std::vector<int64_t>& dims) {
-  // Each slot ends a group of dimensions; the outermost group varies
-  // slowest in the reader's layout.
+  // Each non-complex tuple slot ends a group of dimensions; the outermost
+  // group varies slowest in the reader's layout. Complex slots represent the
+  // trailing [re, im] pair inside the innermost group, not an enclosing tuple.
   std::vector<size_t> ends;
   for (const TupleSlot& slot : leaf.path)
-    if (slot.before > (ends.empty() ? 0 : ends.back()))
+    if (!slot.is_complex && slot.before > (ends.empty() ? 0 : ends.back()))
       ends.push_back(slot.before);
   if (ends.empty() || ends.back() > dims.size()) return {};
   if (ends.back() < dims.size()) ends.push_back(dims.size());

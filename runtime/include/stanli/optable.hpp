@@ -849,9 +849,36 @@ double log1p_exp_slope(double x) noexcept;
   X(OP_PAR_FOR)                    \
   X(OP_PAR_FOR_BAIL)
 
-// Kernels that only a runtime/stdlib function's intrinsic emits
-// (stdlib_mir.hpp). OP_LDLT_D: ldlt_d(matrix), values only.
-#define STANLI_STDLIB_OPCODE_LIST(X) X(OP_LDLT_D)
+// Kernels that only a runtime/stdlib function's intrinsic or front-door
+// complex desugaring emits. OP_LDLT_D: ldlt_d(matrix), values only.
+// OP_COMPLEX_SCALAR: C99/Kahan scalar complex ops (complex_scalar.cpp).
+#define STANLI_STDLIB_OPCODE_LIST(X) \
+  X(OP_LDLT_D)                       \
+  X(OP_COMPLEX_SCALAR)
+
+// Sub-opcodes carried in KernelCtx::idata[0] for OP_COMPLEX_SCALAR.
+enum class ComplexScalarOp : int32_t {
+  Exp = 0,
+  Log,
+  Log10,
+  Sqrt,
+  Sin,
+  Cos,
+  Tan,
+  Sinh,
+  Cosh,
+  Tanh,
+  Asin,
+  Acos,
+  Atan,
+  Asinh,
+  Acosh,
+  Atanh,
+  Proj,
+  Arg,
+  Div,
+  Pow,
+};
 
 // Every opcode list, in enum order, named once. The enum and the name
 // table both expand this, so a list added to one cannot be forgotten in

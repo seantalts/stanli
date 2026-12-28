@@ -235,11 +235,17 @@ CASES = [
         }""",
      {}, {"same_as": """parameters { vector[2] v; }
                         model { v ~ normal(0, 1); }"""}),
-    ("an array of complex is refused, not written as reals",
+    ("an array of complex lowers to real and imag pairs",
      """parameters { real r; }
         transformed parameters { array[2] complex z = {r, 3}; }
         model { r ~ normal(0, 1); }""",
-     {}, {"compile_fail": "complex numbers are not supported yet"}),
+     {}, {"values": [0.1, 0.1, 0.0, 3.0, 0.0]}),
+    ("unsupported complex builtin is refused, not lowered as real",
+     """data { complex_vector[2] x; }
+        parameters { real r; }
+        model { complex_vector[2] y = fft(x); r ~ normal(0, 1); }""",
+     {"x": [[1, 0], [0, 1]]},
+     {"compile_fail": "complex function 'fft' is not supported yet"}),
     ("adding vectors of different sizes",
      """parameters { vector[2] v; }
         model { v ~ normal(0, 1); target += sum(v + [1, 2, 3]'); }""",
@@ -283,11 +289,11 @@ CASES = [
         model { b ~ normal(0, 1); }""",
      {}, {"same_as": """parameters { vector<upper=1>[2] b; }
                         model { b ~ normal(0, 1); }"""}),
-    ("a complex generated quantity is refused, not written as reals",
+    ("a complex generated quantity writes real and imag pairs",
      """parameters { real r; }
         model { r ~ normal(0, 1); }
         generated quantities { array[2] complex z = {1, 3}; complex w = 2; }""",
-     {}, {"wa_fail": "complex numbers are not supported yet"}),
+     {}, {"values": [0.1, 1.0, 0.0, 3.0, 0.0, 2.0, 0.0]}),
     ("a static index on a short-circuited operand is not evaluated",
      """data { int k; }
         parameters { vector[2] v; }

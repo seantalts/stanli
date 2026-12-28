@@ -340,23 +340,34 @@ test_that("compiler warnings reach the user once when data is written", {
   expect_true(is.character(bridgestan_data(m)))
 })
 
-test_that("complex data goes out as cmdstanr writes it and gets the runtime's message", {
+test_that("complex data goes out as cmdstanr writes it and round-trips through the runtime", {
   expect_equal(stanli:::to_json(list(z = 1+2i)), "{\"z\": [1, 2]}")
   expect_equal(stanli:::to_json(list(zv = c(3+4i, 5+6i))),
                "{\"zv\": [[3, 4], [5, 6]]}")
   expect_equal(stanli:::to_json(list(zm = matrix(c(1+2i, 3+4i), 1, 2))),
                "{\"zm\": [[[1, 2], [3, 4]]]}")
   skip_without_runtime()
-  for (case in list(
-    list("complex z;", list(z = 1+2i)),
-    list("complex_vector[2] z;", list(z = c(3+4i, 5+6i))),
-    list("array[2] complex_row_vector[3] z;",
-         list(z = matrix(complex(real = 1:6, imaginary = 6:1), 2, 3)))))
-    expect_error(stanli_model(code = paste("data {", case[[1]],
-                                           "} parameters { real mu; } model { mu ~ normal(0, 1); }"),
-                              data = case[[2]]),
-                 "complex numbers are not supported yet (in variable z)",
-                 fixed = TRUE)
+  m1 <- stanli_model(
+    code = "data { complex z; } generated quantities { vector[2] out = [get_real(z), get_imag(z)]'; }",
+    data = list(z = 1+2i))
+  expect_equal(echo_draw(m1, "out"), c(1, 2))
+
+  m2 <- stanli_model(
+    code = "data { complex_vector[2] z; } generated quantities { vector[4] out = append_row(get_real(z), get_imag(z)); }",
+    data = list(z = c(3+4i, 5+6i)))
+  expect_equal(echo_draw(m2, "out"), c(3, 5, 4, 6))
+
+  mat <- matrix(complex(real = 1:6, imaginary = 6:1), 2, 3)
+  m3 <- stanli_model(
+    code = paste(
+      "data { array[2] complex_row_vector[3] z; }",
+      "generated quantities {",
+      "  vector[6] re_out = [get_real(z[1, 1]), get_real(z[2, 1]), get_real(z[1, 2]), get_real(z[2, 2]), get_real(z[1, 3]), get_real(z[2, 3])]';",
+      "  vector[6] im_out = [get_imag(z[1, 1]), get_imag(z[2, 1]), get_imag(z[1, 2]), get_imag(z[2, 2]), get_imag(z[1, 3]), get_imag(z[2, 3])]';",
+      "}"),
+    data = list(z = mat))
+  expect_equal(echo_draw(m3, "re_out"), as.numeric(Re(mat)))
+  expect_equal(echo_draw(m3, "im_out"), as.numeric(Im(mat)))
 })
 
 test_that("to_json preserves double precision, rejects NA_character_, and escapes strings", {

@@ -1,5 +1,5 @@
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: COMPILE_FAIL log_prob cannot be compiled: complex numbers are not supported yet (in variable w)
+// STANLI-LIT-EXPECT: OK
 parameters {
   real mu;
 }

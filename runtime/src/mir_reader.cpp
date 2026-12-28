@@ -448,16 +448,22 @@ UnsizedView declared_view(const SizedType& type) {
     view.leaf = UnsizedLeaf::RowVector;
   else if (base == "SMatrix")
     view.leaf = UnsizedLeaf::Matrix;
+  else if (base == "SComplexVector")
+    view.leaf = UnsizedLeaf::ComplexVector;
+  else if (base == "SComplexRowVector")
+    view.leaf = UnsizedLeaf::ComplexRowVector;
+  else if (base == "SComplexMatrix")
+    view.leaf = UnsizedLeaf::ComplexMatrix;
   if (type.base != "SArray") return view;
-  // A complex container has no view, in an array as on its own; the
-  // lowering reports that complex numbers are not supported yet.
-  if (base.rfind("SComplex", 0) == 0 && base != "SComplex") return view;
 
   size_t leaf_rank = 0;
-  if (view.leaf == UnsizedLeaf::Matrix)
+  if (view.leaf == UnsizedLeaf::Matrix ||
+      view.leaf == UnsizedLeaf::ComplexMatrix)
     leaf_rank = 2;
   else if (view.leaf == UnsizedLeaf::Vector ||
-           view.leaf == UnsizedLeaf::RowVector)
+           view.leaf == UnsizedLeaf::RowVector ||
+           view.leaf == UnsizedLeaf::ComplexVector ||
+           view.leaf == UnsizedLeaf::ComplexRowVector)
     leaf_rank = 1;
   if (view.leaf == UnsizedLeaf::Unknown || type.dims.size() < leaf_rank ||
       type.dims.size() - leaf_rank > std::numeric_limits<uint8_t>::max())
@@ -763,6 +769,15 @@ std::string signature(const std::vector<UnsizedView>& views) {
       case UnsizedLeaf::Matrix:
         out += "matrix";
         break;
+      case UnsizedLeaf::ComplexVector:
+        out += "complex_vector";
+        break;
+      case UnsizedLeaf::ComplexRowVector:
+        out += "complex_row_vector";
+        break;
+      case UnsizedLeaf::ComplexMatrix:
+        out += "complex_matrix";
+        break;
       default:
         out += "?";
         break;
@@ -873,6 +888,10 @@ SizedType detail::unsized_declaration(const UnsizedView& view,
 
 UnsizedView detail::declaration_view(const SizedType& type) {
   return declared_view(type);
+}
+
+std::string detail::view_signature(const std::vector<UnsizedView>& views) {
+  return signature(views);
 }
 
 void detail::validate_portable_program(const Program& prog) {

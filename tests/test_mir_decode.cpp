@@ -153,6 +153,12 @@ const char* write_leaf(mir::UnsizedLeaf value) {
       return "RowVector";
     case mir::UnsizedLeaf::Matrix:
       return "Matrix";
+    case mir::UnsizedLeaf::ComplexVector:
+      return "ComplexVector";
+    case mir::UnsizedLeaf::ComplexRowVector:
+      return "ComplexRowVector";
+    case mir::UnsizedLeaf::ComplexMatrix:
+      return "ComplexMatrix";
   }
   return "Unknown";
 }

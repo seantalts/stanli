@@ -1893,6 +1893,10 @@ if(STANLI_EMBED_OBJECT)
   # only, against Stan Math's var solvers: values, adjoints and errors.
   stanli_add_test(test_novar_p3)
   stanli_embed_stanc(test_novar_p3)
+  # End-to-end complex front-door desugaring tests compile Stan source (and
+  # exercise both interpreter and JIT in one process).
+  stanli_add_test(test_complex)
+  stanli_embed_stanc(test_complex)
   stanli_add_engine_test(test_stateful_loops VERIFY)
   # @grad functions: the same two engines, and each model on both engines
   # in one process (engines_match).
@@ -2715,6 +2719,7 @@ set(STANLI_SAN_PR_TESTS
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the
   # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
   # build with the embedded stanc3 runs them.
+  test_complex
   test_custom_vjp test_custom_vjp_jit
   test_grad_annotation test_grad_annotation_jit
   test_vectorize_annotation test_vectorize_annotation_jit
