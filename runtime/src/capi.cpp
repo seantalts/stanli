@@ -403,6 +403,12 @@ int64_t kept_before(int64_t t, int64_t thin) {
   return t <= 0 ? 0 : (t - 1) / thin + 1;
 }
 
+bool struct_size_err(const char* prefix, const char* type_name, char* err,
+                     size_t err_len) {
+  put_err(err, err_len, (std::string(prefix) + type_name).c_str());
+  return false;
+}
+
 template <typename T>
 bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
                      const char* type_name, char* err, size_t err_len) {
@@ -411,17 +417,11 @@ bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
     return true;
   }
   const size_t sz = src->struct_size;
-  if (sz < sizeof(size_t)) {
-    put_err(err, err_len,
-            (std::string("invalid struct_size in ") + type_name).c_str());
-    return false;
-  }
-  if (sz > sizeof(T)) {
-    put_err(err, err_len,
-            (std::string("struct_size exceeds runtime size of ") + type_name)
-                .c_str());
-    return false;
-  }
+  if (sz < sizeof(size_t))
+    return struct_size_err("invalid struct_size in ", type_name, err, err_len);
+  if (sz > sizeof(T))
+    return struct_size_err("struct_size exceeds runtime size of ", type_name,
+                           err, err_len);
   std::memset(dst, 0, sizeof(T));
   std::memcpy(dst, src, sz);
   dst->struct_size = sizeof(T);
@@ -506,6 +506,33 @@ int eval_exception_status(const std::exception& e) {
                                       : STANLI_EVAL_FAILED;
 }
 
+template <typename Fn>
+int eval_guarded(double* lp, std::string* why, char* err, size_t err_len,
+                 const char* unknown_msg, const bool* reject_domain, Fn&& fn) {
+  int status = STANLI_EVAL_OK;
+  auto record = [&](const char* msg) {
+    if (why) *why = msg;
+    if (err) put_err(err, err_len, msg);
+  };
+  try {
+    *lp = fn();
+    return STANLI_EVAL_OK;
+  } catch (const std::domain_error& e) {
+    status = (reject_domain == nullptr || *reject_domain)
+                 ? STANLI_EVAL_REJECTED
+                 : eval_exception_status(e);
+    record(e.what());
+  } catch (const std::exception& e) {
+    status = eval_exception_status(e);
+    record(e.what());
+  } catch (...) {
+    status = STANLI_EVAL_INTERNAL_ERROR;
+    record(unknown_msg);
+  }
+  *lp = -std::numeric_limits<double>::infinity();
+  return status;
+}
+
 template <typename Opts, typename CheckFn, typename Body>
 int run_with_opts(const Opts* opts, void (*init_fn)(Opts*),
                   const char* type_name, CheckFn&& check_fn,
@@ -555,21 +582,15 @@ bool check_report_size(const T* dst, size_t count, size_t* out_stride,
   }
   const size_t stride = dst->struct_size;
   if (stride < sizeof(size_t) || stride > sizeof(T) ||
-      (count > 1 && stride > SIZE_MAX / count)) {
-    put_err(err, err_len,
-            (std::string("invalid struct_size in ") + type_name).c_str());
-    return false;
-  }
+      (count > 1 && stride > SIZE_MAX / count))
+    return struct_size_err("invalid struct_size in ", type_name, err, err_len);
   const auto* base = reinterpret_cast<const unsigned char*>(dst);
   for (size_t i = 1; i < count; ++i) {
     size_t sz = 0;
     std::memcpy(&sz, base + i * stride, sizeof(size_t));
-    if (sz != stride) {
-      put_err(
-          err, err_len,
-          (std::string("inconsistent struct_size in ") + type_name).c_str());
-      return false;
-    }
+    if (sz != stride)
+      return struct_size_err("inconsistent struct_size in ", type_name, err,
+                             err_len);
   }
   if (out_stride != nullptr) *out_stride = stride;
   return true;
@@ -900,8 +921,9 @@ stanli::ChainState read_resume(const stanli_model& m, int c,
 constexpr size_t kMaxJsonStringLen = (UINT32_MAX - 2u) / 6u;
 constexpr size_t kMaxJsonDepth = 256;
 
-void check_json_string_len(size_t len, const char* field) {
-  if (len > kMaxJsonStringLen)
+void check_json_string_len(size_t len, const char* field,
+                           size_t limit = kMaxJsonStringLen) {
+  if (len > limit)
     throw std::length_error(std::string("BridgeStan manifest field \"") +
                             field + "\" exceeds JSON string length limit");
 }
@@ -948,9 +970,7 @@ std::string base64_encode(const void* data, size_t bytes, const char* field) {
   static constexpr char digits[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   constexpr size_t kMaxRawBytes = (kMaxJsonStringLen / 4) * 3;
-  if (bytes > kMaxRawBytes)
-    throw std::length_error(std::string("BridgeStan manifest field \"") +
-                            field + "\" exceeds JSON string length limit");
+  check_json_string_len(bytes, field, kMaxRawBytes);
   const size_t encoded_len = ((bytes + 2) / 3) * 4;
   check_json_string_len(encoded_len, field);
   const auto* p = static_cast<const unsigned char*>(data);
@@ -996,10 +1016,10 @@ std::string bridgestan_payload(const std::string& data_json,
   manifest.AddMember("mir", jstr(mir), a);
   manifest.AddMember("name", jstr(name), a);
   if (whiten != nullptr) {
-    auto pack = [&](const auto& vec, const char* field) {
-      if (vec.size() > SIZE_MAX / 8)
-        throw std::length_error(std::string("BridgeStan manifest field \"") +
-                                field + "\" exceeds JSON string length limit");
+    stanli_rapidjson::Value w(stanli_rapidjson::kObjectType);
+    auto add_w = [&](const char* key, const auto& vec) {
+      const std::string field = std::string("whiten.") + key;
+      check_json_string_len(vec.size(), field.c_str(), SIZE_MAX / 8);
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
       std::vector<uint8_t> le_bytes(vec.size() * 8);
       for (size_t i = 0; i < vec.size(); ++i) {
@@ -1007,16 +1027,12 @@ std::string bridgestan_payload(const std::string& data_json,
         std::memcpy(&bits, &vec[i], 8);
         put_u64(le_bytes.data() + i * 8, bits);
       }
-      return jstr(base64_encode(le_bytes.data(), le_bytes.size(), field));
+      auto val =
+          jstr(base64_encode(le_bytes.data(), le_bytes.size(), field.c_str()));
 #else
-      return jstr(base64_encode(vec.data(), vec.size() * 8, field));
+      auto val = jstr(base64_encode(vec.data(), vec.size() * 8, field.c_str()));
 #endif
-    };
-    stanli_rapidjson::Value w(stanli_rapidjson::kObjectType);
-    auto add_w = [&](const char* key, const auto& vec) {
-      const std::string field = std::string("whiten.") + key;
-      w.AddMember(stanli_rapidjson::StringRef(key), pack(vec, field.c_str()),
-                  a);
+      w.AddMember(stanli_rapidjson::StringRef(key), val, a);
     };
     add_w("q_hat", whiten->q_hat);
     add_w("perm", whiten->perm);
@@ -2010,34 +2026,6 @@ int stanli_whitening_get_precision(const stanli_whitening* r, double* out) {
 
 void stanli_whitening_free(stanli_whitening* r) { delete r; }
 
-namespace {
-int eval_point(stanli::Executor& ex, const double* q, int64_t n, double* lp,
-               double* grad, std::string* why, char* err, size_t err_len,
-               const char* unknown_msg) {
-  int status = STANLI_EVAL_OK;
-  auto record = [&](const char* msg) {
-    if (why) *why = msg;
-    if (err) put_err(err, err_len, msg);
-  };
-  try {
-    copy_doubles(ex.params_data(), q, n);
-    *lp = grad == nullptr ? ex.forward() : ex.gradient(grad);
-    return STANLI_EVAL_OK;
-  } catch (const std::domain_error& e) {
-    status = STANLI_EVAL_REJECTED;
-    record(e.what());
-  } catch (const std::exception& e) {
-    status = eval_exception_status(e);
-    record(e.what());
-  } catch (...) {
-    status = STANLI_EVAL_INTERNAL_ERROR;
-    record(unknown_msg);
-  }
-  *lp = -std::numeric_limits<double>::infinity();
-  return status;
-}
-}  // namespace
-
 int stanli_grad(stanli_model* m, const double* q, int jacobian, double* lp,
                 double* grad, char* err, size_t err_len) {
   if (m == nullptr || lp == nullptr) {
@@ -2051,19 +2039,14 @@ int stanli_grad(stanli_model* m, const double* q, int jacobian, double* lp,
     *lp = -std::numeric_limits<double>::infinity();
     return STANLI_EVAL_FAILED;
   }
-  try {
-    stanli::Executor& ex = m->executor(jacobian != 0);
-    return eval_point(ex, q, n, lp, grad, nullptr, err, err_len,
-                      "unknown error in stanli_grad");
-  } catch (const std::exception& e) {
-    put_err(err, err_len, e.what());
-    *lp = -std::numeric_limits<double>::infinity();
-    return eval_exception_status(e);
-  } catch (...) {
-    put_err(err, err_len, "unknown error in stanli_grad");
-    *lp = -std::numeric_limits<double>::infinity();
-    return STANLI_EVAL_INTERNAL_ERROR;
-  }
+  bool ready = false;
+  return eval_guarded(
+      lp, nullptr, err, err_len, "unknown error in stanli_grad", &ready, [&] {
+        stanli::Executor& ex = m->executor(jacobian != 0);
+        ready = true;
+        copy_doubles(ex.params_data(), q, n);
+        return grad == nullptr ? ex.forward() : ex.gradient(grad);
+      });
 }
 
 namespace {
@@ -2163,9 +2146,12 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
         const bool first = failure.index < 0;
         int code;
         try {
-          code = eval_point(ex, q + d * n, n, &lp[d], nullptr,
-                            first ? &failure.message : nullptr, nullptr, 0,
-                            "unknown error in stanli_log_prob_batch");
+          code = eval_guarded(
+              &lp[d], first ? &failure.message : nullptr, nullptr, 0,
+              "unknown error in stanli_log_prob_batch", nullptr, [&] {
+                copy_doubles(ex.params_data(), q + d * n, n);
+                return ex.forward();
+              });
         } catch (...) {
           lp[d] = -std::numeric_limits<double>::infinity();
           code = STANLI_EVAL_FAILED;
@@ -2223,7 +2209,6 @@ int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
         const stanli::ParallelChainsScope parallel(threads);
         work(base, failures[0]);
       }
-      for (auto& th : pool) th.join();
     }
 
     const BatchFailure* first = nullptr;
@@ -2288,15 +2273,14 @@ int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           size_t err_len) {
   return run_with_opts(
       opts, stanli_walnuts_opts_init, "stanli_walnuts_opts",
-      [&](const stanli_walnuts_opts* o, char*, size_t) {
+      [&](const stanli_walnuts_opts* o, char* e, size_t n) {
         require_model(m);
         Rules r;
         r.chain_ids(o->chain_id, 1);
         r.at_least("warmup", o->warmup, 0);
         r.at_least("samples", o->samples, 0);
         r.init_radius(o->init_radius);
-        if (!r.ok()) throw std::invalid_argument(r.problem());
-        return 0;
+        return r.report(e, n);
       },
       callbacks, err, err_len,
       [&](const stanli_walnuts_opts& o, const stanli_run_callbacks& cb) {
@@ -3245,15 +3229,13 @@ int stanli_optimize(stanli_model* m, const stanli_optimize_opts* opts,
             algorithm_host(m, nullptr, nullptr, cb.poll, cb.poll_user);
         const stanli::OptimizeResult r =
             stanli::run_optimize(m->executor(cfg.jacobian), host, cfg);
-        if (r.interrupted) {
-          if (cb.interrupted != nullptr) *cb.interrupted = 1;
-          return 0;
-        }
+        const int rc = algorithm_status(r, cb.interrupted, err, err_len,
+                                        "L-BFGS did not converge");
+        if (r.interrupted) return rc;
         copy_out(unconstrained, r.unconstrained);
         copy_out(values, r.values);
         if (lp != nullptr) *lp = r.lp;
-        return algorithm_status(r, cb.interrupted, err, err_len,
-                                "L-BFGS did not converge");
+        return rc;
       });
 }
 
