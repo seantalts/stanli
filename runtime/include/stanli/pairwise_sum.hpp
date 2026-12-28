@@ -477,29 +477,32 @@ template <typename Vec, typename AddFn, typename SubFn>
   sum = next;
 }
 
-// Four-lane sum-first / error-second update over disjoint lane slices so
-// store-to-load forwarding on small n_slots only waits for one fadd instead of
-// the full TwoSum error chain.
+// Four-lane sum-first / error-second update over slot-major lane slices
+// (`sr[s * L + h + l]`, `er[s * L + h + l]`). Using a single base pointer for
+// `sr` and one for `er` avoids holding 2 * L base pointers live and eliminates
+// stack spills in the L = 8 inner loop on x86-64.
+template <int L, int H>
 [[gnu::always_inline]] inline void scatter_add_4lane_step(
-    double* __restrict__ s0p, double* __restrict__ s1p,
-    double* __restrict__ s2p, double* __restrict__ s3p,
-    double* __restrict__ e0p, double* __restrict__ e1p,
-    double* __restrict__ e2p, double* __restrict__ e3p, int64_t s0, int64_t s1,
+    double* __restrict sr, double* __restrict er, int64_t s0, int64_t s1,
     int64_t s2, int64_t s3, double b0, double b1, double b2,
     double b3) noexcept {
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-  const double a0 = s0p[s0], a1 = s1p[s1], a2 = s2p[s2], a3 = s3p[s3];
+  const int64_t o0 = s0 * L + H;
+  const int64_t o1 = s1 * L + H + 1;
+  const int64_t o2 = s2 * L + H + 2;
+  const int64_t o3 = s3 * L + H + 3;
+  const double a0 = sr[o0], a1 = sr[o1], a2 = sr[o2], a3 = sr[o3];
   const double n0 = a0 + b0, n1 = a1 + b1, n2 = a2 + b2, n3 = a3 + b3;
-  s0p[s0] = n0;
-  s1p[s1] = n1;
-  s2p[s2] = n2;
-  s3p[s3] = n3;
-  e0p[s0] += two_sum_error(a0, b0, n0);
-  e1p[s1] += two_sum_error(a1, b1, n1);
-  e2p[s2] += two_sum_error(a2, b2, n2);
-  e3p[s3] += two_sum_error(a3, b3, n3);
+  sr[o0] = n0;
+  sr[o1] = n1;
+  sr[o2] = n2;
+  sr[o3] = n3;
+  er[o0] += two_sum_error(a0, b0, n0);
+  er[o1] += two_sum_error(a1, b1, n1);
+  er[o2] += two_sum_error(a2, b2, n2);
+  er[o3] += two_sum_error(a3, b3, n3);
 }
 
 // O(1) run-structure check for scatter_add_comp. For short arrays, checks the
@@ -641,92 +644,21 @@ template <typename Slot, typename Value>
   return k;
 }
 
-template <bool Persistent, bool CheckRuns = true, int L = kScatterLanes,
-          typename Slot, typename Value>
-void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
-                       const Slot& slot, const Value& value,
-                       ScratchArena* scratch) {
+template <bool Persistent, int L, typename Slot, typename Value>
+[[gnu::cold, gnu::noinline]] void scatter_laned_replay(
+    double* slots, double* comp, const double* sum, const double* error,
+    int64_t n_slots, int64_t n, int64_t start_s, const Slot& slot,
+    const Value& value, ScratchArena* scratch) {
   ScratchMark mark(scratch);
-  const auto size = static_cast<size_t>(2 * L * n_slots);
-  double* sum = mark.alloc_zero<double>(size);
-  double* error = sum + L * n_slots;
-  int64_t k = 0;
-  if constexpr (L == 4) {
-    while (k + L <= n) {
-      const auto s0 = static_cast<int64_t>(slot(k));
-      const auto s1 = static_cast<int64_t>(slot(k + 1));
-      const auto s2 = static_cast<int64_t>(slot(k + 2));
-      const auto s3 = static_cast<int64_t>(slot(k + 3));
-      if constexpr (CheckRuns) {
-        if (s0 == s1 && s0 == s2 && s0 == s3) {
-          const int64_t run = s0;
-          double c[4] = {}, e[4] = {};
-          k = accumulate_run_4lane(k, n, run, slot, value, c, e);
-          for (int l = 0; l < 4; ++l) {
-            if constexpr (Persistent) {
-              two_sum_finite_into(sum[l * n_slots + run], c[l],
-                                  error[l * n_slots + run]);
-              if (std::isfinite(c[l]) && std::isfinite(sum[l * n_slots + run]))
-                error[l * n_slots + run] += e[l];
-            } else {
-              two_sum_into(sum[l * n_slots + run], c[l],
-                           error[l * n_slots + run]);
-              error[l * n_slots + run] += e[l];
-            }
-          }
-          continue;
-        }
-      }
-      scatter_add_4lane_step(
-          sum, sum + n_slots, sum + 2 * n_slots, sum + 3 * n_slots, error,
-          error + n_slots, error + 2 * n_slots, error + 3 * n_slots, s0, s1, s2,
-          s3, value(k), value(k + 1), value(k + 2), value(k + 3));
-      k += 4;
-    }
-  } else if constexpr (L == 8) {
-    double* __restrict sum_r = sum;
-    double* __restrict err_r = error;
-    while (k + 8 <= n) {
-#if defined(__clang__)
-#pragma clang fp reassociate(off) contract(off)
-#endif
-      int64_t s[8];
-      double b[8], a[8], nx[8];
-      for (int l = 0; l < 8; ++l) {
-        s[l] = static_cast<int64_t>(slot(k + l));
-        b[l] = value(k + l);
-      }
-      for (int l = 0; l < 8; ++l) a[l] = sum_r[l * n_slots + s[l]];
-      for (int l = 0; l < 8; ++l) nx[l] = a[l] + b[l];
-      for (int l = 0; l < 8; ++l) sum_r[l * n_slots + s[l]] = nx[l];
-      for (int l = 0; l < 8; ++l)
-        err_r[l * n_slots + s[l]] += two_sum_error(a[l], b[l], nx[l]);
-      k += 8;
-    }
-  } else {
-    while (k + L <= n) {
-      for (int l = 0; l < L; ++l) {
-        const auto s = static_cast<int64_t>(slot(k + l));
-        two_sum_into(sum[l * n_slots + s], value(k + l),
-                     error[l * n_slots + s]);
-      }
-      k += L;
-    }
-  }
-  const int64_t rem = n - k;
-  for (int64_t i = 0; i < L && i < rem; ++i) {
-    const int64_t idx = k + i;
-    const auto s = static_cast<int64_t>(slot(idx));
-    two_sum_into(sum[s], value(idx), error[s]);
-  }
-  uint8_t* bad = nullptr;
-  for (int64_t s = 0; s < n_slots; ++s) {
+  uint8_t* bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
+  for (int64_t s = start_s; s < n_slots; ++s) {
+    const double* sr = sum + s * L;
+    const double* er = error + s * L;
     double total = slots[s], e = Persistent ? comp[s] : 0.0;
     if constexpr (Persistent) {
       int ok = 1;
       for (int l = 0; l < L; ++l) {
-        const double sv = sum[l * n_slots + s];
-        const double ev = error[l * n_slots + s];
+        const double sv = sr[l], ev = er[l];
         ok &= static_cast<int>(std::isfinite(sv)) &
               static_cast<int>(std::isfinite(ev));
         two_sum_finite_into(total, sv, e);
@@ -739,34 +671,154 @@ void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
         comp[s] = e;
         continue;
       }
-      // The slot takes its values again, in order, from where it was.
     } else {
       for (int l = 0; l < L; ++l) {
-        two_sum_finite_into(total, sum[l * n_slots + s], e);
-        e += error[l * n_slots + s];
+        two_sum_finite_into(total, sr[l], e);
+        e += er[l];
       }
       const double r = std::isfinite(total) ? total + e : total;
       if (std::isfinite(r)) [[likely]] {
         slots[s] = r;
         continue;
       }
-      // A lane overflowed on values that cancel, or a lane's error is NaN:
-      // this slot takes its values again, in order. Lane 0's error for s is
-      // spent, so it holds the slot's in-order error from here on.
-      error[s] = 0.0;
     }
-    if (bad == nullptr)
-      bad = mark.alloc_zero<uint8_t>(static_cast<size_t>(n_slots));
     bad[s] = 1;
   }
-  if (bad == nullptr) return;
   if constexpr (Persistent) {
     scatter_replay_in_order(slots, comp, bad, n, slot, value);
   } else {
-    scatter_replay_in_order(slots, error, bad, n, slot, value);
+    double* replay_err = mark.alloc_zero<double>(static_cast<size_t>(n_slots));
+    scatter_replay_in_order(slots, replay_err, bad, n, slot, value);
     for (int64_t s = 0; s < n_slots; ++s)
-      if (bad[s] && std::isfinite(slots[s])) slots[s] += error[s];
+      if (bad[s] && std::isfinite(slots[s])) slots[s] += replay_err[s];
   }
+}
+
+template <bool Persistent, bool CheckRuns, int L, typename Slot, typename Value>
+[[gnu::always_inline]] inline void scatter_add_laned_impl(
+    double* slots, double* comp, int64_t n_slots, int64_t n, const Slot& slot,
+    const Value& value, double* buf, ScratchArena* scratch) {
+  double* __restrict sum = buf;
+  double* __restrict error = buf + L * n_slots;
+  int64_t k = 0;
+  if constexpr (L == 4) {
+    while (k + L <= n) {
+      const auto s0 = static_cast<int64_t>(slot(k));
+      const auto s1 = static_cast<int64_t>(slot(k + 1));
+      const auto s2 = static_cast<int64_t>(slot(k + 2));
+      const auto s3 = static_cast<int64_t>(slot(k + 3));
+      if constexpr (CheckRuns) {
+        if (s0 == s1 && s0 == s2 && s0 == s3) {
+          const int64_t run = s0;
+          double c[4] = {}, e[4] = {};
+          k = accumulate_run_4lane(k, n, run, slot, value, c, e);
+          double* sr = sum + run * L;
+          double* er = error + run * L;
+          for (int l = 0; l < 4; ++l) {
+            if constexpr (Persistent) {
+              two_sum_finite_into(sr[l], c[l], er[l]);
+              if (std::isfinite(c[l]) && std::isfinite(sr[l])) er[l] += e[l];
+            } else {
+              two_sum_into(sr[l], c[l], er[l]);
+              er[l] += e[l];
+            }
+          }
+          continue;
+        }
+      }
+      scatter_add_4lane_step<4, 0>(sum, error, s0, s1, s2, s3, value(k),
+                                   value(k + 1), value(k + 2), value(k + 3));
+      k += 4;
+    }
+  } else if constexpr (L == 8) {
+    // Two 4-lane halves keep all active offsets and TwoSum intermediates in
+    // registers (zero stack spills in the x86-64 inner loop) while preserving
+    // 8 independent lanes per slot to avoid forwarding collisions.
+    while (k + 8 <= n) {
+      scatter_add_4lane_step<8, 0>(sum, error, static_cast<int64_t>(slot(k)),
+                                   static_cast<int64_t>(slot(k + 1)),
+                                   static_cast<int64_t>(slot(k + 2)),
+                                   static_cast<int64_t>(slot(k + 3)), value(k),
+                                   value(k + 1), value(k + 2), value(k + 3));
+      scatter_add_4lane_step<8, 4>(
+          sum, error, static_cast<int64_t>(slot(k + 4)),
+          static_cast<int64_t>(slot(k + 5)), static_cast<int64_t>(slot(k + 6)),
+          static_cast<int64_t>(slot(k + 7)), value(k + 4), value(k + 5),
+          value(k + 6), value(k + 7));
+      k += 8;
+    }
+  } else {
+    while (k + L <= n) {
+      for (int l = 0; l < L; ++l) {
+        const auto s = static_cast<int64_t>(slot(k + l));
+        two_sum_into(sum[s * L + l], value(k + l), error[s * L + l]);
+      }
+      k += L;
+    }
+  }
+  const int64_t rem = n - k;
+  for (int64_t i = 0; i < L && i < rem; ++i) {
+    const int64_t idx = k + i;
+    const auto s = static_cast<int64_t>(slot(idx));
+    two_sum_into(sum[s * L], value(idx), error[s * L]);
+  }
+  for (int64_t s = 0; s < n_slots; ++s) {
+    const double* sr = sum + s * L;
+    const double* er = error + s * L;
+    double total = slots[s], e = Persistent ? comp[s] : 0.0;
+    if constexpr (Persistent) {
+      int ok = 1;
+      for (int l = 0; l < L; ++l) {
+        const double sv = sr[l], ev = er[l];
+        ok &= static_cast<int>(std::isfinite(sv)) &
+              static_cast<int>(std::isfinite(ev));
+        two_sum_finite_into(total, sv, e);
+        e += ev;
+        ok &= static_cast<int>(std::isfinite(total)) &
+              static_cast<int>(std::isfinite(e));
+      }
+      if (ok) [[likely]] {
+        slots[s] = total;
+        comp[s] = e;
+        continue;
+      }
+    } else {
+      for (int l = 0; l < L; ++l) {
+        two_sum_finite_into(total, sr[l], e);
+        e += er[l];
+      }
+      const double r = std::isfinite(total) ? total + e : total;
+      if (std::isfinite(r)) [[likely]] {
+        slots[s] = r;
+        continue;
+      }
+    }
+    scatter_laned_replay<Persistent, L>(slots, comp, sum, error, n_slots, n, s,
+                                        slot, value, scratch);
+    return;
+  }
+}
+
+template <bool Persistent, bool CheckRuns = true, int L = kScatterLanes,
+          typename Slot, typename Value>
+void scatter_add_laned(double* slots, double* comp, int64_t n_slots, int64_t n,
+                       const Slot& slot, const Value& value,
+                       ScratchArena* scratch) {
+  // Keep below the 4 KiB stack-probe threshold while covering L=8 up to
+  // n_slots=26 and L=4 up to n_slots=52 without touching ScratchArena.
+  constexpr size_t kStackDoubles = 416;
+  const auto size = static_cast<size_t>(2 * L * n_slots);
+  if (size <= kStackDoubles) {
+    alignas(16) double stack_buf[kStackDoubles];
+    std::memset(stack_buf, 0, size * sizeof(double));
+    scatter_add_laned_impl<Persistent, CheckRuns, L>(
+        slots, comp, n_slots, n, slot, value, stack_buf, scratch);
+    return;
+  }
+  ScratchMark mark(scratch);
+  double* buf = mark.alloc_zero<double>(size);
+  scatter_add_laned_impl<Persistent, CheckRuns, L>(slots, comp, n_slots, n,
+                                                   slot, value, buf, scratch);
 }
 
 // scatter_add when every slot receives kScatterLanes values on average or

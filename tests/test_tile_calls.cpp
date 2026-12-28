@@ -955,6 +955,40 @@ void test_pairwise_simd_and_scatter8() {
                            s_ref[(size_t)s] + c_ref[(size_t)s], 4);
     check(ok, "scatter_add_comp replay ns=" + std::to_string(ns));
   }
+  // Exercise both stack-buffer (ns<=64) and arena (ns>64) paths for
+  // non-persistent scatter_add_dense, including cancelling overflow replay.
+  for (int64_t ns : {int64_t{4}, int64_t{16}, int64_t{51}, int64_t{80}}) {
+    const int64_t n = 1029;
+    std::uniform_int_distribution<int> ui(0, (int)ns - 1);
+    std::vector<int> idx((size_t)n);
+    std::vector<double> vals((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+      idx[(size_t)i] = ui(rng);
+      vals[(size_t)i] = u(rng);
+    }
+    vals[16] = 1e308;
+    vals[17] = -1e308;
+    vals[20] = 1e308;
+    vals[21] = -1e308;
+    idx[16] = idx[17] = idx[20] = idx[21] = 1;
+    idx[n - 1] = (int)(ns - 1);
+    vals[n - 1] = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> got((size_t)ns, 0.0), ref((size_t)ns, 0.0),
+        ref_c((size_t)ns, 0.0);
+    stanli::scatter_add_dense(got.data(), ns, n,
+                              stanli::ScatterRawSlot{idx.data()},
+                              stanli::ScatterRawValue{vals.data()}, &scratch);
+    for (int64_t k = 0; k < n; ++k)
+      stanli::two_sum_finite_into(ref[(size_t)idx[(size_t)k]], vals[(size_t)k],
+                                  ref_c[(size_t)idx[(size_t)k]]);
+    bool ok = std::isnan(got[(size_t)(ns - 1)]) && std::isfinite(got[1]) &&
+              ulp_close(got[1], ref[1] + ref_c[1], 0);
+    for (int64_t s = 0; s < ns - 1; ++s)
+      if (s != 1)
+        ok = ok &&
+             ulp_close(got[(size_t)s], ref[(size_t)s] + ref_c[(size_t)s], 4);
+    check(ok, "scatter_add_dense replay ns=" + std::to_string(ns));
+  }
 }
 
 }  // namespace
