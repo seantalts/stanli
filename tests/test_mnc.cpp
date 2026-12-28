@@ -818,5 +818,82 @@ int main() {
           "mnc cancellation log_det preserved");
   }
 
+  // Exercise the dense BLAS multi_normal path (n = 96) across normal scale,
+  // extreme scales that force the two-pass condition fallback, near-singular
+  // conditioning, and an asymmetric covariance matrix.
+  {
+    constexpr int n = 96;
+    for (int mode : {0, 1, 2, 3}) {
+      Inputs x;
+      x.n = n;
+      x.m = 1;
+      x.y.resize(n);
+      x.mu.resize(n);
+      x.L.assign((size_t)n * n, 0.0);
+      const double diag = mode == 1 ? 1e160 : (mode == 2 ? 1e-160 : 2.0);
+      for (int i = 0; i < n; ++i) {
+        x.y[(size_t)i] = (mode == 1 ? 1e80 : (mode == 2 ? 1e-80 : 1.0)) *
+                         std::sin(0.13 * (i + 1));
+        x.mu[(size_t)i] = (mode == 1 ? 1e80 : (mode == 2 ? 1e-80 : 1.0)) *
+                          std::cos(0.07 * (i + 2));
+        x.L[(size_t)i * n + i] = diag;
+      }
+      if (mode == 0) {
+        for (int j = 0; j < n; ++j)
+          for (int i = j + 1; i < n; ++i) {
+            const double v = 0.05 * std::exp(-0.2 * (i - j));
+            x.L[(size_t)j * n + i] = v;
+            x.L[(size_t)i * n + j] = v;
+          }
+      }
+      if (mode == 3) {
+        x.L[0] = 1.0;
+        x.L[(size_t)n * n - 1] = 1e-14;
+      }
+      const auto got = run_direct(x, 0x86u, 1.0, std::vector<double>(n, 0.0),
+                                  std::vector<double>(n, 0.0),
+                                  std::vector<double>((size_t)n * n, 0.0), true,
+                                  OP_MULTI_NORMAL_LPDF);
+      Eigen::Map<const VecD> y(x.y.data(), n), mu(x.mu.data(), n);
+      Eigen::Map<const MatD> S(x.L.data(), n, n);
+      stan::math::nested_rev_autodiff nested;
+      VarV muv(n);
+      for (int i = 0; i < n; ++i) muv(i) = x.mu[(size_t)i];
+      VarM Sv(n, n);
+      for (int i = 0; i < n * n; ++i) Sv.data()[i] = x.L[(size_t)i];
+      stan::math::var ref = stan::math::multi_normal_lpdf<true>(y, muv, Sv);
+      stan::math::grad(ref.vi_);
+      const std::string tag = "mn n=96 mode=" + std::to_string(mode);
+      expect_close(tag + " density", got.density, ref.val());
+      for (int i = 0; i < n; ++i)
+        expect_close(tag + " dmu" + std::to_string(i), got.dmu[(size_t)i],
+                     muv(i).adj());
+      for (int i = 0; i < n * n; ++i)
+        expect_close(tag + " dS" + std::to_string(i), got.dL[(size_t)i],
+                     Sv.data()[i].adj());
+    }
+    Inputs asym;
+    asym.n = n;
+    asym.m = 1;
+    asym.y.assign(n, 0.0);
+    asym.mu.assign(n, 0.0);
+    asym.L.assign((size_t)n * n, 0.0);
+    for (int i = 0; i < n; ++i) asym.L[(size_t)i * n + i] = 1.0;
+    asym.L[(size_t)17 * n + 53] = 1.0;
+    const auto err_got = thrown([&] {
+      (void)run_direct(asym, 0x86u, 1.0, std::vector<double>(n, 0.0),
+                       std::vector<double>(n, 0.0),
+                       std::vector<double>((size_t)n * n, 0.0), true,
+                       OP_MULTI_NORMAL_LPDF);
+    });
+    const auto err_ref = thrown([&] {
+      Eigen::Map<const VecD> y(asym.y.data(), n), mu(asym.mu.data(), n);
+      Eigen::Map<const MatD> S(asym.L.data(), n, n);
+      (void)stan::math::multi_normal_lpdf<true>(y, mu, S);
+    });
+    check(!err_got.empty() && err_got == err_ref,
+          "mn n=96 asymmetric error matches Stan Math");
+  }
+
   return finish("test_mnc");
 }
