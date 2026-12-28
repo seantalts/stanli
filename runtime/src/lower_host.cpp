@@ -13,6 +13,41 @@ namespace lower_detail {
 
 namespace {
 
+bool is_int_type(const mir::SizedType& t) {
+  return t.base == "SInt" || (t.base == "SArray" && t.elem_base == "SInt");
+}
+
+void set_param_view_layout(CompiledModel::ParamView& view,
+                           std::vector<int64_t> dims, bool matrix) {
+  using Naming = CompiledModel::ParamView::Naming;
+  if (dims.empty()) {
+    view.naming = Naming::Scalar;
+    return;
+  }
+  view.naming = matrix ? Naming::Matrix : Naming::Container;
+  view.set_serial_layout(std::move(dims), matrix);
+  if (matrix) view.rows = view.dims.at(view.dims.size() - 2);
+}
+
+void reset_outer_value(ir::OuterValue* ov, bool is_int) {
+  *ov = ir::OuterValue{};
+  ov->is_int = is_int;
+  ov->active = false;
+  ov->static_var = false;
+}
+
+template <class Opts>
+void bind_host_callbacks(const Lowering* self, Opts& opts) {
+  opts.bind_data = [self](const std::string& name, ir::OuterValue* ov,
+                          std::vector<double>* values) {
+    return self->bind_td_entry(name, ov, values);
+  };
+  opts.higher_order = [self](const mir::Expr& x, ir::RegionCalls& c,
+                             ir::RegionValue* out_val) {
+    return const_cast<Lowering*>(self)->region_higher_order(x, c, out_val);
+  };
+}
+
 DataMap::Entry entry_from_graph(const ir::OuterValue& ov,
                                 std::vector<double> graph_vals) {
   DataMap::Entry entry;
@@ -75,12 +110,9 @@ bool Lowering::bind_td_entry(const std::string& name, ir::OuterValue* ov,
   if (!en) {
     auto it = int_env.find(name);
     if (it == int_env.end()) return false;
-    *ov = ir::OuterValue{};
+    reset_outer_value(ov, true);
     ov->kind = ViewKind::Flat;
     ov->len = 1;
-    ov->is_int = true;
-    ov->active = false;
-    ov->static_var = false;
     *values = {static_cast<double>(it->second)};
     return true;
   }
@@ -95,7 +127,7 @@ bool Lowering::bind_td_entry(const std::string& name, ir::OuterValue* ov,
     const int64_t expected_len = si.kind == ViewKind::Flat ? 1 : dl->second.len;
     if (static_cast<int64_t>(tmp.r.size()) != expected_len) return false;
     *values = graph_order(tmp, is_matrix(si), nested_matrix);
-    *ov = ir::OuterValue{};
+    reset_outer_value(ov, tmp.is_int);
     ov->len = dl->second.len;
     ov->kind = si.kind;
     ov->rows = si.rows;
@@ -105,9 +137,6 @@ bool Lowering::bind_td_entry(const std::string& name, ir::OuterValue* ov,
       ov->dims = arr.dims;
       ov->leaf = arr.leaf;
     }
-    ov->is_int = tmp.is_int;
-    ov->active = false;
-    ov->static_var = false;
     return true;
   }
   // Not in `decls`: scalar int (always omitted from decls) or a local
@@ -115,10 +144,7 @@ bool Lowering::bind_td_entry(const std::string& name, ir::OuterValue* ov,
   std::vector<double> r = en->r;
   if (en->is_int && r.size() != en->i.size())
     r.assign(en->i.begin(), en->i.end());
-  *ov = ir::OuterValue{};
-  ov->is_int = en->is_int;
-  ov->active = false;
-  ov->static_var = false;
+  reset_outer_value(ov, en->is_int);
   if (en->dims.empty()) {
     if (r.size() != 1) return false;
     ov->kind = ViewKind::Flat;
@@ -146,14 +172,7 @@ std::optional<DataMap::Entry> Lowering::eval_via_stanlir(const mir::Expr& e,
   opts.refuse_propto = true;
   opts.allow_rng = allow_rng;
   opts.rng = allow_rng ? &td_rng : nullptr;
-  opts.bind_data = [this](const std::string& name, ir::OuterValue* ov,
-                          std::vector<double>* values) {
-    return bind_td_entry(name, ov, values);
-  };
-  opts.higher_order = [this](const mir::Expr& x, ir::RegionCalls& c,
-                             ir::RegionValue* out_val) {
-    return region_higher_order(x, c, out_val);
-  };
+  bind_host_callbacks(this, opts);
   ir::EvalExprResult res = ir::eval_mir_expr(e, opts);
   if (!res.ok) return std::nullopt;
   if (res.used_rng) out.transformed_data_draws = true;
@@ -172,9 +191,8 @@ void Lowering::validate_data_dims(const std::string& name,
   const std::vector<int64_t> declared = sized_dims(t);
   for (int64_t d : declared)
     if (d < 0) fail("negative extent for data " + name, t.raw);
-  check_declared_dims(
-      VarStage::Data, name, declared, data.at(name),
-      t.base == "SInt" || (t.base == "SArray" && t.elem_base == "SInt"));
+  check_declared_dims(VarStage::Data, name, declared, data.at(name),
+                      is_int_type(t));
 }
 void Lowering::report_missing_data(const mir::Program& p) {
   std::string names;
@@ -225,10 +243,8 @@ LH_COLD void Lowering::bind_declared_shape(const std::string& key,
                                 *leaf, dims, data.at(src_key), VarStage::Data));
     return;
   }
-  const bool int_declared = type.base == "SInt" ||
-                            (type.base == "SArray" && type.elem_base == "SInt");
   std::optional<DataMap::Entry> value = declared_shape_value(
-      dims, int_declared, data.has(key) ? &data.at(key) : nullptr, [&] {
+      dims, is_int_type(type), data.has(key) ? &data.at(key) : nullptr, [&] {
         return leaf ? mir::detail::reader_order(*leaf, dims)
                     : std::vector<size_t>{};
       });
@@ -257,8 +273,7 @@ LH_COLD void Lowering::bind_data(const mir::Program& p) {
       continue;
     }
     DataMap::Entry dst;
-    const bool want_int = type.base == "SInt" ||
-                          (type.base == "SArray" && type.elem_base == "SInt");
+    const bool want_int = is_int_type(type);
     dst.is_int = want_int;
     dst.r = src.r;
     dst.dims = src.dims;
@@ -412,20 +427,13 @@ LH_COLD void Lowering::bind_data(const mir::Program& p) {
     opts.refuse_propto = true;
     opts.skip_prebound_inputs = skip_prebound;
     opts.input_names = &input_names;
-    opts.bind_data = [this](const std::string& name, ir::OuterValue* ov,
-                            std::vector<double>* values) {
-      return bind_td_entry(name, ov, values);
-    };
     opts.read_data = [this](const std::string& key, DataMap::Entry* dst) {
       const DataMap::Entry* found = data_entry(key);
       if (!found) return false;
       *dst = *found;
       return true;
     };
-    opts.higher_order = [this](const mir::Expr& x, ir::RegionCalls& c,
-                               ir::RegionValue* out_val) {
-      return region_higher_order(x, c, out_val);
-    };
+    bind_host_callbacks(this, opts);
     if (with_fallback_int) {
       opts.fallback_int = [this](const mir::Expr& x, long* out_val) {
         auto evaluated = eval_via_stanlir(x, /*allow_rng=*/false,
@@ -475,13 +483,18 @@ LH_COLD void Lowering::bind_data(const mir::Program& p) {
         ++pos;
         continue;
       }
+      auto eval_cond = [&](const char* what) {
+        auto cond = eval_via_stanlir(st.cond, /*allow_rng=*/true);
+        if (!cond || cond->r.empty()) fail(what, st.raw);
+        return cond->r[0] != 0.0;
+      };
       if (st.kind == mir::Stmt::IfElse) {
         if (!st.body.empty()) {
-          auto cond = eval_via_stanlir(st.cond, /*allow_rng=*/true);
-          if (!cond || cond->r.empty())
-            fail("if condition in transformed data could not be evaluated",
-                 st.raw);
-          const size_t arm = cond->r[0] != 0.0 ? 0 : 1;
+          const size_t arm =
+              eval_cond(
+                  "if condition in transformed data could not be evaluated")
+                  ? 0
+                  : 1;
           if (arm < st.body.size()) {
             const PrepFlow flow =
                 exec_prepare_slice(st.body, arm, arm + 1, nullptr);
@@ -512,11 +525,9 @@ LH_COLD void Lowering::bind_data(const mir::Program& p) {
         int64_t guard = 0;
         while (true) {
           if (++guard > 100000000) fail("while loop did not terminate");
-          auto cond = eval_via_stanlir(st.cond, /*allow_rng=*/true);
-          if (!cond || cond->r.empty())
-            fail("while condition in transformed data could not be evaluated",
-                 st.raw);
-          if (cond->r[0] == 0.0) break;
+          if (!eval_cond(
+                  "while condition in transformed data could not be evaluated"))
+            break;
           const PrepFlow flow =
               exec_prepare_slice(st.body, 0, st.body.size(), nullptr);
           if (flow == PrepFlow::Break) break;
@@ -594,15 +605,13 @@ LH_COLD void Lowering::bind_data(const mir::Program& p) {
 }
 CompiledModel::ParamView Lowering::parameter_view(const mir::Stmt& s, int slot,
                                                   int64_t len) {
-  using Naming = CompiledModel::ParamView::Naming;
   CompiledModel::ParamView view{parameter_name(s.decl_id), slot, len};
   if (view.name != s.decl_id) view.binding = s.decl_id;
   if (s.decl_type.base == "SReal" || s.decl_type.base == "SInt" ||
       s.decl_type.base == "SComplex") {
-    view.naming = Naming::Scalar;
+    view.naming = CompiledModel::ParamView::Naming::Scalar;
     return view;
   }
-  view.naming = Naming::Container;
   std::vector<int64_t> dims;
   for (const auto& dim : s.decl_type.dims) dims.push_back(eval_int(dim));
   int64_t declared_len = 1;
@@ -612,64 +621,60 @@ CompiledModel::ParamView Lowering::parameter_view(const mir::Stmt& s, int slot,
   const bool matrix_storage =
       s.decl_type.base == "SMatrix" ||
       (s.decl_type.base == "SArray" && s.decl_type.elem_base == "SMatrix");
-  view.set_serial_layout(std::move(dims), matrix_storage);
-  if (matrix_storage) {
-    view.naming = Naming::Matrix;
-    view.rows = view.dims.at(view.dims.size() - 2);
-  }
+  set_param_view_layout(view, std::move(dims), matrix_storage);
   return view;
 }
 LH_COLD Lowering::ParamShape Lowering::param_shape(
     const mir::SizedType& type, const mir::Transform& tr,
     const std::vector<mir::Expr>& read_dims, const std::string& raw) {
   ParamShape shape;
-  std::vector<int64_t>& declared_dims = shape.declared_dims;
-  declared_dims = sized_dims(type);
-  ViewKind& leaf = shape.leaf;
-  leaf =
+  shape.declared_dims = sized_dims(type);
+  const std::vector<int64_t>& declared_dims = shape.declared_dims;
+  shape.leaf =
       type.base == "SArray" ? leaf_kind(type.elem_base) : leaf_kind(type.base);
+  const ViewKind leaf = shape.leaf;
   const size_t leaf_dims = static_cast<size_t>(leaf_rank(leaf));
   if (declared_dims.size() < leaf_dims)
     fail("parameter declaration has incomplete leaf dimensions", raw);
   const std::vector<int64_t> outer_dims(declared_dims.begin(),
                                         declared_dims.end() - leaf_dims);
-  int64_t& n_batch = shape.n_batch;
-  n_batch = checked_product(outer_dims, "parameter batch");
+  shape.n_batch = checked_product(outer_dims, "parameter batch");
 
   // Unstructured transforms use FnReadParam's declared raw shape. A
   // structured leaf replaces only its innermost dimensions below; the
   // outer array geometry remains declaration-owned and orthogonal.
-  std::vector<int64_t>& raw_dims = shape.raw_dims;
-  for (const auto& d : read_dims) raw_dims.push_back(eval_int(d));
+  for (const auto& d : read_dims) shape.raw_dims.push_back(eval_int(d));
+  auto require_matrix = [&] {
+    if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
+      fail("matrix parameter transform has a non-matrix declaration", raw);
+  };
   std::vector<int64_t> expected_read_dims = declared_dims;
   if (tr.kind == mir::Transform::CholeskyCorr ||
       tr.kind == mir::Transform::Correlation ||
       tr.kind == mir::Transform::Covariance) {
-    if (leaf != ViewKind::Matrix || expected_read_dims.size() < 2)
-      fail("matrix parameter transform has a non-matrix declaration", raw);
+    require_matrix();
     expected_read_dims.pop_back();
   }
-  if (raw_dims != expected_read_dims)
+  if (shape.raw_dims != expected_read_dims)
     fail("parameter read dimensions do not match its declaration", raw);
-  int64_t& con_len = shape.con_len;
-  int64_t& raw_len = shape.raw_len;
-  int64_t& inner_raw = shape.inner_raw;
-  int64_t& inner_con = shape.inner_con;
-  int64_t& matrix_rows = shape.matrix_rows;
-  int64_t& matrix_cols = shape.matrix_cols;
-  con_len = checked_product(raw_dims, "parameter read shape");
-  raw_len = con_len;
+  shape.con_len = checked_product(shape.raw_dims, "parameter read shape");
+  shape.raw_len = shape.con_len;
 
+  auto finish_raw = [&](int64_t in_raw, int64_t in_con,
+                        std::initializer_list<int64_t> tail) {
+    shape.inner_raw = in_raw;
+    shape.inner_con = in_con;
+    shape.raw_dims = outer_dims;
+    shape.raw_dims.insert(shape.raw_dims.end(), tail.begin(), tail.end());
+    shape.raw_len =
+        checked_product({shape.n_batch, in_raw}, "parameter raw shape");
+    shape.con_len =
+        checked_product({shape.n_batch, in_con}, "parameter constrained shape");
+  };
   auto vector_leaf = [&](int64_t free_size) {
     if (leaf != ViewKind::Vector || declared_dims.empty())
       fail("vector parameter transform has a non-vector declaration", raw);
-    inner_raw = free_size;
-    inner_con = declared_dims.back();
-    raw_dims = outer_dims;
-    raw_dims.push_back(inner_raw);
-    raw_len = checked_product({n_batch, inner_raw}, "parameter raw shape");
-    con_len =
-        checked_product({n_batch, inner_con}, "parameter constrained shape");
+    finish_raw(free_size, declared_dims.back(), {free_size});
   };
   // The free size of a correlation, covariance or Cholesky-factor leaf,
   // from the formula that every other transform caller shares.
@@ -684,18 +689,24 @@ LH_COLD Lowering::ParamShape Lowering::param_shape(
     return free_rows;
   };
   auto flat_matrix_leaf = [&](int64_t free_size) {
-    if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
-      fail("matrix parameter transform has a non-matrix declaration", raw);
-    matrix_rows = declared_dims[declared_dims.size() - 2];
-    matrix_cols = declared_dims.back();
-    inner_raw = free_size;
-    inner_con =
-        checked_product({matrix_rows, matrix_cols}, "parameter matrix leaf");
-    raw_dims = outer_dims;
-    raw_dims.push_back(inner_raw);
-    raw_len = checked_product({n_batch, inner_raw}, "parameter raw shape");
-    con_len =
-        checked_product({n_batch, inner_con}, "parameter constrained shape");
+    require_matrix();
+    shape.matrix_rows = declared_dims[declared_dims.size() - 2];
+    shape.matrix_cols = declared_dims.back();
+    finish_raw(free_size,
+               checked_product({shape.matrix_rows, shape.matrix_cols},
+                               "parameter matrix leaf"),
+               {free_size});
+  };
+  auto matrix_grid_leaf = [&](int64_t d_rows, int64_t d_cols,
+                              const char* raw_msg, const char* leaf_msg) {
+    shape.matrix_rows = declared_dims[declared_dims.size() - 2];
+    shape.matrix_cols = declared_dims.back();
+    const int64_t rr = shape.matrix_rows - d_rows;
+    const int64_t rc = shape.matrix_cols - d_cols;
+    finish_raw(
+        checked_product({rr, rc}, raw_msg),
+        checked_product({shape.matrix_rows, shape.matrix_cols}, leaf_msg),
+        {rr, rc});
   };
 
   if (tr.kind == mir::Transform::Simplex ||
@@ -704,58 +715,31 @@ LH_COLD Lowering::ParamShape Lowering::param_shape(
       vector_leaf(declared_dims.back() - 1);
     } else if (tr.kind == mir::Transform::SumToZero &&
                leaf == ViewKind::Matrix) {
-      matrix_rows = declared_dims[declared_dims.size() - 2];
-      matrix_cols = declared_dims.back();
-      inner_raw = checked_product({matrix_rows - 1, matrix_cols - 1},
-                                  "sum-to-zero matrix raw shape");
-      inner_con = checked_product({matrix_rows, matrix_cols},
-                                  "sum-to-zero matrix leaf");
-      raw_dims = outer_dims;
-      raw_dims.push_back(matrix_rows - 1);
-      raw_dims.push_back(matrix_cols - 1);
-      raw_len = checked_product({n_batch, inner_raw}, "parameter raw shape");
-      con_len =
-          checked_product({n_batch, inner_con}, "parameter constrained shape");
+      matrix_grid_leaf(1, 1, "sum-to-zero matrix raw shape",
+                       "sum-to-zero matrix leaf");
     } else {
       fail("sum-to-zero or simplex transform has an invalid declaration", raw);
     }
   } else if (tr.kind == mir::Transform::Ordered ||
              tr.kind == mir::Transform::PositiveOrdered ||
              tr.kind == mir::Transform::UnitVector) {
-    if (leaf != ViewKind::Vector || declared_dims.empty())
-      fail("vector parameter transform has a non-vector declaration", raw);
     vector_leaf(declared_dims.back());
   } else if (tr.kind == mir::Transform::CholeskyCorr ||
              tr.kind == mir::Transform::Correlation ||
              tr.kind == mir::Transform::Covariance) {
-    if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
-      fail("matrix parameter transform has a non-matrix declaration", raw);
+    require_matrix();
     const int64_t K = declared_dims.back();
     if (declared_dims[declared_dims.size() - 2] != K)
       fail("square matrix transform has a rectangular declaration", raw);
     flat_matrix_leaf(triangular_free_size(K, K));
   } else if (tr.kind == mir::Transform::StochasticColumn ||
              tr.kind == mir::Transform::StochasticRow) {
-    if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
-      fail("matrix parameter transform has a non-matrix declaration", raw);
-    matrix_rows = declared_dims[declared_dims.size() - 2];
-    matrix_cols = declared_dims.back();
+    require_matrix();
     const bool column = tr.kind == mir::Transform::StochasticColumn;
-    const int64_t raw_rows = matrix_rows - (column ? 1 : 0);
-    const int64_t raw_cols = matrix_cols - (column ? 0 : 1);
-    inner_raw =
-        checked_product({raw_rows, raw_cols}, "stochastic matrix raw shape");
-    inner_con =
-        checked_product({matrix_rows, matrix_cols}, "stochastic matrix leaf");
-    raw_dims = outer_dims;
-    raw_dims.push_back(raw_rows);
-    raw_dims.push_back(raw_cols);
-    raw_len = checked_product({n_batch, inner_raw}, "parameter raw shape");
-    con_len =
-        checked_product({n_batch, inner_con}, "parameter constrained shape");
+    matrix_grid_leaf(column ? 1 : 0, column ? 0 : 1,
+                     "stochastic matrix raw shape", "stochastic matrix leaf");
   } else if (tr.kind == mir::Transform::CholeskyCov) {
-    if (leaf != ViewKind::Matrix || declared_dims.size() < 2)
-      fail("matrix parameter transform has a non-matrix declaration", raw);
+    require_matrix();
     const int64_t M = declared_dims[declared_dims.size() - 2];
     const int64_t N = declared_dims.back();
     if (M < N) fail("cholesky-factor-cov rows are smaller than columns", raw);
@@ -766,7 +750,6 @@ LH_COLD Lowering::ParamShape Lowering::param_shape(
 }
 LH_COLD void Lowering::tuple_parameter_views(
     const mir::detail::TupleLeaf& leaf) {
-  using Naming = CompiledModel::ParamView::Naming;
   const TupleBlock& block = tuple_blocks.at(leaf.base);
   const std::vector<std::string>& names = tuples->leaves_of.at(leaf.base);
   const CompiledModel::UncParam* free = nullptr;
@@ -783,15 +766,9 @@ LH_COLD void Lowering::tuple_parameter_views(
     whole.dims = shape.declared_dims;
     whole.len = shape.con_len;
     constrained.leaves.push_back(whole);
-    const bool matrix = shape.leaf == ViewKind::Matrix;
     CompiledModel::ParamView view{names[k], slot, shape.con_len};
-    if (shape.declared_dims.empty()) {
-      view.naming = Naming::Scalar;
-    } else {
-      view.naming = matrix ? Naming::Matrix : Naming::Container;
-      view.set_serial_layout(shape.declared_dims, matrix);
-      if (matrix) view.rows = view.dims.at(view.dims.size() - 2);
-    }
+    set_param_view_layout(view, shape.declared_dims,
+                          shape.leaf == ViewKind::Matrix);
     out.param_leaves.push_back({-1, std::move(view), free->leaves[k].len,
                                 free->leaves[k].transform, each.key});
   }
@@ -816,15 +793,11 @@ LH_COLD void Lowering::tuple_parameter_views(
     view.variable = std::move(named->variable);
     view.index = std::move(named->index);
     view.binding = names[k];
-    const std::vector<int64_t> own(
-        whole.dims.begin() + (std::ptrdiff_t)index.size(), whole.dims.end());
-    if (own.empty()) {
-      view.naming = Naming::Scalar;
-    } else {
-      view.naming = matrix ? Naming::Matrix : Naming::Container;
-      view.set_serial_layout(own, matrix);
-      if (matrix) view.rows = own.at(own.size() - 2);
-    }
+    set_param_view_layout(
+        view,
+        std::vector<int64_t>(whole.dims.begin() + (std::ptrdiff_t)index.size(),
+                             whole.dims.end()),
+        matrix);
     if (element != 0 || index.size() > 0) {
       std::vector<int64_t> order((size_t)per);
       for (int64_t j = 0; j < per; ++j)
@@ -893,17 +866,20 @@ long Lowering::eval_int(const mir::Expr& e) {
       for (size_t k = 1; all_single && k < e.args.size(); ++k)
         all_single = e.args[k].kind == mir::Expr::IndexSingle;
       const size_t rank = en ? std::max<size_t>(en->dims.size(), 1) : 0;
+      auto check_index = [&](int64_t extent, long index) {
+        if (index < 1 || index > extent)
+          reject(MessageError::OutOfRange,
+                 index_out_of_range_message("array[uni, ...] index", extent,
+                                            index),
+                 e.raw);
+      };
       if (all_single && e.args.size() - 1 == rank) {
         size_t offset = 0, stride = 1;
         for (size_t d = 0; d < rank; ++d) {
           const int64_t extent =
               en->dims.empty() ? (int64_t)stored : en->dims[d];
           const long index = eval_int(e.args[d + 1].args[0]);
-          if (index < 1 || index > extent)
-            reject(MessageError::OutOfRange,
-                   index_out_of_range_message("array[uni, ...] index", extent,
-                                              index),
-                   e.raw);
+          check_index(extent, index);
           offset += (size_t)(index - 1) * stride;
           stride *= (size_t)extent;
         }
@@ -920,12 +896,7 @@ long Lowering::eval_int(const mir::Expr& e) {
         for (size_t d = 0; d < dims.size() && d + 1 < e.args.size() &&
                            e.args[d + 1].kind == mir::Expr::IndexSingle;
              ++d) {
-          const long index = eval_int(e.args[d + 1].args[0]);
-          if (index < 1 || index > dims[d])
-            reject(MessageError::OutOfRange,
-                   index_out_of_range_message("array[uni, ...] index", dims[d],
-                                              index),
-                   e.raw);
+          check_index(dims[d], eval_int(e.args[d + 1].args[0]));
         }
       }
       // dims(x)[k] and friends: evaluate the base as a compile-time
@@ -953,7 +924,7 @@ long Lowering::eval_int(const mir::Expr& e) {
       if (e.args.size() != 2) fail("malformed logical size expression", e.raw);
       return eval_int(e.args[0]) != 0 && eval_int(e.args[1]) != 0;
     }
-    case mir::Expr::FunApp:
+    case mir::Expr::FunApp: {
       if (const FunctionSpec* function = function_spec(e);
           function != nullptr && function->builtin() != nullptr &&
           function->builtin()->shape == BuiltinShapePolicy::Elementwise &&
@@ -1010,27 +981,19 @@ long Lowering::eval_int(const mir::Expr& e) {
         const double lhs = scalar(e.args[0]), rhs = scalar(e.args[1]);
         return evaluate_predicate_builtin(*pred, lhs, rhs);
       }
-      // Shape queries on a data variable answer from its declared view
+      // A shape query on a data variable answers from its declared view
       // before the interpreter, which cannot recover vector orientation.
-      if (scalar_shape_query(e) && e.args.size() == 1 &&
-          e.args[0].kind == mir::Expr::Var) {
-        auto dl = decls.find(e.args[0].name);
-        if (dl != decls.end())
+      const bool scalar_td_query = scalar_shape_query(e) &&
+                                   e.args.size() == 1 &&
+                                   e.args[0].kind == mir::Expr::Var;
+      if (scalar_td_query) {
+        if (auto dl = decls.find(e.args[0].name); dl != decls.end())
           return answer_shape_query(e, dl->second.si, dl->second.len);
-        // A name td_env knows but decls does not: the scalar `int` input, which
-        // has no declared view. The data_only branch below does not catch
-        // it, because a shape query in a real-valued context is not
-        // data_only (`real p = size(n)` in transformed parameters).
-        if (td_find(e.args[0].name)) {
-          try {
-            return eval_int_via_stanlir(e);
-          } catch (const CompileError&) {
-          }
-        }
       }
-      // Anything else data-only that StanLIR can evaluate (sum of an
-      // int array in a size expression, etc.).
-      if (e.data_only) {
+      // Anything data-only (or a shape query on a scalar `int` input in
+      // td_env, which has no declared view and may not be data_only) that
+      // StanLIR can evaluate.
+      if (e.data_only || (scalar_td_query && td_find(e.args[0].name))) {
         try {
           return eval_int_via_stanlir(e);
         } catch (const CompileError&) {
@@ -1054,6 +1017,7 @@ long Lowering::eval_int(const mir::Expr& e) {
         return eval_int_via_stanlir(call);
       }
       fail("unsupported int size function " + e.name, e.raw);
+    }
     default:
       fail("unsupported size expression", e.raw);
   }
@@ -1324,34 +1288,28 @@ Lowering::StaticProbe<Lowering::StaticView> Lowering::try_static_view(
 
   const bool rd = rows.value.drops_dimension;
   const bool cd = cols.value.drops_dimension;
+  struct SubviewKind {
+    mir::UnsizedLeaf leaf;
+    const char* err;
+  };
+  constexpr SubviewKind kKinds[2][2] = {
+      {{mir::UnsizedLeaf::Matrix,
+        "static matrix subview has an inconsistent result type"},
+       {mir::UnsizedLeaf::Vector,
+        "static matrix column has an inconsistent result type"}},
+      {{mir::UnsizedLeaf::RowVector,
+        "static matrix row has an inconsistent result type"},
+       {mir::UnsizedLeaf::Real,
+        "static matrix element has an inconsistent result type"}},
+  };
   StaticView out;
   out.len = checked_product({rows.value.count, cols.value.count},
                             "static matrix subview");
-  if (!rd && !cd) {
-    if (!mir::is_unsized(e, mir::UnsizedLeaf::Matrix))
-      return {StaticProbeState::Invalid,
-              {},
-              "static matrix subview has an inconsistent result type"};
-    out.si = matrix_view(rows.value.count, cols.value.count);
-  } else if (rd && !cd) {
-    if (!mir::is_unsized(e, mir::UnsizedLeaf::RowVector))
-      return {StaticProbeState::Invalid,
-              {},
-              "static matrix row has an inconsistent result type"};
-    out.si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::RowVector});
-  } else if (!rd && cd) {
-    if (!mir::is_unsized(e, mir::UnsizedLeaf::Vector))
-      return {StaticProbeState::Invalid,
-              {},
-              "static matrix column has an inconsistent result type"};
-    out.si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::Vector});
-  } else {
-    if (!mir::is_unsized(e, mir::UnsizedLeaf::Real))
-      return {StaticProbeState::Invalid,
-              {},
-              "static matrix element has an inconsistent result type"};
-    out.si = view_of(mir::UnsizedView{0, mir::UnsizedLeaf::Real});
-  }
+  const SubviewKind kind = kKinds[rd ? 1 : 0][cd ? 1 : 0];
+  if (!mir::is_unsized(e, kind.leaf))
+    return {StaticProbeState::Invalid, {}, kind.err};
+  out.si = (!rd && !cd) ? matrix_view(rows.value.count, cols.value.count)
+                        : view_of(mir::UnsizedView{0, kind.leaf});
   return {StaticProbeState::Known, out, {}};
 }
 Lowering::StaticProbe<int64_t> Lowering::try_static_shape_query(
