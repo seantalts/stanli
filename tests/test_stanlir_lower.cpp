@@ -4394,6 +4394,39 @@ model {
     }
   }
 }
+
+void test_bounded_rowvec_vec_matmul_source() {
+  const std::string code = R"(
+parameters {
+  vector[5] u;
+  real c;
+}
+model {
+  int k = 0;
+  if (c > 0)
+    k = 3;
+  else
+    k = 2;
+  row_vector[k] a = rep_row_vector(2.0, k);
+  vector[k] b = u[1:k];
+  real z = a * b;
+  target += z;
+}
+)";
+  const std::vector<double> q = {1.0, 2.0, 4.0, 8.0, 16.0, 1.0};
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag = std::string("bounded_rowvec_vec_matmul") +
+                            (native ? " (native)" : " (interp)");
+    const SourceRun r =
+        run_source("bounded_rowvec_vec_matmul", code, "{}", q, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    close(tag + ": lp", r.lp, 14.0, 1e-12);
+    for (size_t j = 0; j < 5; ++j)
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j],
+            j < 3 ? 2.0 : 0.0, 1e-12);
+  }
+}
 #endif
 
 void test_log_sum_exp_nan() {
@@ -5762,6 +5795,8 @@ int main() {
       {"runtime_range_dot_source", test_runtime_range_dot_source},
       {"svd_single_factors_source", test_svd_single_factors_source},
       {"tuple_return_udf_source", test_tuple_return_udf_source},
+      {"bounded_rowvec_vec_matmul_source",
+       test_bounded_rowvec_vec_matmul_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

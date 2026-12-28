@@ -11742,7 +11742,8 @@ std::optional<Val> Lowerer::try_bounded_linalg(const mir::Expr& e) {
       b_mat ? repack_mat(B, max_k, max_c) : repack_1d(B, outer ? max_c : max_k);
   const Val out = ((a_mat && b_mat) || outer) ? out_mat(max_r, max_c, r, c)
                   : a_mat ? out_vec(max_r, ViewKind::Vector, r)
-                          : out_vec(max_c, ViewKind::RowVector, c);
+                  : b_mat ? out_vec(max_c, ViewKind::RowVector, c)
+                          : Val{};
   return kernel(OP_BOUNDED_MATMUL, {Ap, Bp, dim_val(r), dim_val(k), dim_val(c)},
                 out, 0, ad_mask_of(ad),
                 {(int32_t)max_r, (int32_t)max_k, (int32_t)max_c}, nm);
