@@ -173,8 +173,8 @@ struct SmallGemmKernels {
   SmallTileFn nn[2][3][2] = {};  // [nv-1][nc in {4,2,1}][beta_gen]
 };
 bool small_dgemm_jit(double* out, int64_t m, int64_t n, int64_t k,
-                     const double* a, int64_t lda, const double* b, int64_t ldb,
-                     bool tb, double alpha, double beta) noexcept {
+                     const double* a, int64_t lda, bool ta, const double* b,
+                     int64_t ldb, bool tb, double alpha, double beta) noexcept {
   if (!jit_blas::active()) return false;
   static mj::OnceCache<SmallGemmKernels> cache;
   const SmallGemmKernels* mk =
@@ -201,6 +201,15 @@ bool small_dgemm_jit(double* out, int64_t m, int64_t n, int64_t k,
         }
       });
   if (!mk) return false;
+  alignas(64) double a_t[24 * 24];
+  if (ta) {
+    for (int64_t i = 0; i < m; ++i) {
+      const double* src = a + i * lda;
+      for (int64_t p = 0; p < k; ++p) a_t[i + p * m] = src[p];
+    }
+    a = a_t;
+    lda = m;
+  }
   const int g = (beta == 0.0) ? 0 : 1, w = mk->lanes;
   const double ab[2] = {alpha, beta};
   const int64_t lda_b = lda * 8, ldc_b = m * 8;
@@ -251,8 +260,9 @@ void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
                            beta, out, m))
         return;
 #ifdef STANLI_SMALL_DGEMM_JIT
-      if (!trans_a && m <= 24 && n <= 24 && k <= 24 &&
-          small_dgemm_jit(out, m, n, k, a, lda, b, ldb, trans_b, alpha, beta))
+      if (m <= 24 && n <= 24 && k <= 24 &&
+          small_dgemm_jit(out, m, n, k, a, lda, trans_a, b, ldb, trans_b, alpha,
+                          beta))
         return;
 #endif
     }
