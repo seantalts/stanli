@@ -126,15 +126,73 @@ int pmove(Emitter& em, std::vector<Mv> mv, bool at_call) {
   return n;
 }
 
-void vgather_scratch_mask(const Target& t, uint8_t mask[2]) {
-  if (t.avx512) {
-    mask[0] |= 0b001;
-    mask[1] |= 0b010;
-  } else if (t.avx2) {
-    mask[1] |= 0b110;
-  } else {
-    mask[0] |= 0b011;
-    mask[1] |= 0b110;
+void x64_op_scratch_mask(const Function& fn, const Target& t, const RegInfo& ri,
+                         const Inst& in, uint8_t mask[2],
+                         bool cmp_fused = false) {
+  const Type ty = in.type;
+  const bool is_int = is_int_scalar(ty);
+  switch (in.op) {
+    case Op::Div:
+      if (is_int)
+        mask[0] |= 0b111;
+      else if (!t.vex)
+        mask[1] |= 0b100;
+      break;
+    case Op::Shl:
+    case Op::Lshr:
+    case Op::Ashr:
+      if (is_int && !imm_b(fn, in, ri)) mask[0] |= 0b010;
+      break;
+    case Op::Sub:
+      if (is_int) {
+        if (!imm_b(fn, in, ri)) mask[0] |= 0b001;
+      } else if (!t.vex) {
+        mask[1] |= 0b100;
+      }
+      break;
+    case Op::Cmp: {
+      const Type st = fn.insts[in.a].type;
+      const Cond c = (Cond)in.aux;
+      if (st == Type::F64) {
+        if (!cmp_fused && (c == Cond::Eq || c == Cond::Ne)) mask[0] |= 0b010;
+      } else if (is_vector(st) && !t.vex &&
+                 (c == Cond::Lt || c == Cond::Le || c == Cond::Gt ||
+                  c == Cond::Ge)) {
+        mask[1] |= 0b100;
+      }
+      break;
+    }
+    case Op::Round:
+      mask[1] |= 0b110;
+      break;
+    case Op::Vextract:
+      if (in.aux >= 2) mask[1] |= 0b010;
+      if (ty != Type::F64) mask[1] |= 0b100;
+      break;
+    case Op::Vinsert:
+      mask[1] |= 0b100;
+      if (t.avx512) mask[0] |= 0b001;
+      break;
+    case Op::Vhadd:
+      mask[1] |= 0b100;
+      if (t.lanes >= 4 || t.avx512) mask[1] |= 0b010;
+      break;
+    case Op::Vselect:
+      if (!t.vex) mask[1] |= 0b111;
+      break;
+    case Op::Vgather:
+      if (t.avx512) {
+        mask[0] |= 0b001;
+        mask[1] |= 0b010;
+      } else if (t.avx2) {
+        mask[1] |= 0b110;
+      } else {
+        mask[0] |= 0b011;
+        mask[1] |= 0b110;
+      }
+      break;
+    default:
+      break;
   }
 }
 
@@ -149,6 +207,24 @@ std::vector<Mv> collect_edge_moves(const Function& fn, const Allocation& al,
                   value_bytes(fn.insts[p].type, ri)});
   }
   return filter ? filter_moves(std::move(mv)) : mv;
+}
+
+std::vector<Mv> collect_entry_moves(const Function& fn, const Allocation& al,
+                                    const RegInfo& ri,
+                                    std::vector<ArgLoc>& args,
+                                    int32_t incoming_base) {
+  abi_args(ri, fn.sig.args, args);
+  std::vector<Mv> mv;
+  const auto& ps = fn.blocks[0].params;
+  for (size_t i = 0; i < ps.size(); ++i) {
+    const int cls = reg_class(fn.sig.args[i]);
+    const Loc src = args[i].in_reg ? Loc::r(args[i].reg)
+                                   : Loc::fp(incoming_base + args[i].off);
+    const int bytes =
+        args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
+    mv.push_back({al.loc[ps[i]], src, cls, bytes});
+  }
+  return mv;
 }
 
 std::vector<Mv> collect_call_arg_moves(const Function& fn, const Allocation& al,
@@ -196,68 +272,9 @@ void x64_emit_scratch_mask(const Function& fn, const Target& t,
     for (size_t i = 0; i < bi.size(); ++i) {
       const uint32_t id = bi[i];
       const Inst& in = fn.insts[id];
-      const Type ty = in.type;
-      const bool is_int = ty == Type::I32 || ty == Type::I64;
-      switch (in.op) {
-        case Op::Div:
-          if (is_int)
-            mask[0] |= 0b111;
-          else if (!t.vex)
-            mask[1] |= 0b100;
-          break;
-        case Op::Shl:
-        case Op::Lshr:
-        case Op::Ashr:
-          if (is_int && !imm_b(fn, in, ri_base)) mask[0] |= 0b010;
-          break;
-        case Op::Sub:
-          if (is_int) {
-            if (!imm_b(fn, in, ri_base)) mask[0] |= 0b001;
-          } else if (!t.vex) {
-            mask[1] |= 0b100;
-          }
-          break;
-        case Op::Cmp: {
-          const Type st = fn.insts[in.a].type;
-          const Cond c = (Cond)in.aux;
-          if (st == Type::F64) {
-            if (c == Cond::Eq || c == Cond::Ne) {
-              const bool fused =
-                  i + 1 < bi.size() &&
-                  can_fuse_cmp(fn, fn.insts[bi[i + 1]], id, ri_base);
-              if (!fused) mask[0] |= 0b010;
-            }
-          } else if (is_vector(st) && !t.vex) {
-            if (c == Cond::Lt || c == Cond::Le || c == Cond::Gt ||
-                c == Cond::Ge)
-              mask[1] |= 0b100;
-          }
-          break;
-        }
-        case Op::Round:
-          mask[1] |= 0b110;
-          break;
-        case Op::Vextract:
-          if (in.aux >= 2) mask[1] |= 0b010;
-          if (ty != Type::F64) mask[1] |= 0b100;
-          break;
-        case Op::Vinsert:
-          mask[1] |= 0b100;
-          if (t.avx512) mask[0] |= 0b001;
-          break;
-        case Op::Vhadd:
-          mask[1] |= 0b100;
-          if (t.lanes >= 4 || t.avx512) mask[1] |= 0b010;
-          break;
-        case Op::Vselect:
-          if (!t.vex) mask[1] |= 0b111;
-          break;
-        case Op::Vgather:
-          vgather_scratch_mask(t, mask);
-          break;
-        default:
-          break;
-      }
+      const bool cmp_fused = in.op == Op::Cmp && i + 1 < bi.size() &&
+                             can_fuse_cmp(fn, fn.insts[bi[i + 1]], id, ri_base);
+      x64_op_scratch_mask(fn, t, ri_base, in, mask, cmp_fused);
     }
   }
 }
@@ -341,20 +358,7 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
 
   // Entry argument parallel move.
   std::vector<ArgLoc> args;
-  {
-    abi_args(ri, fn.sig.args, args);
-    std::vector<Mv> mv;
-    const auto& ps = fn.blocks[0].params;
-    for (size_t i = 0; i < ps.size(); ++i) {
-      const int cls = reg_class(fn.sig.args[i]);
-      const Loc src =
-          args[i].in_reg ? Loc::r(args[i].reg) : Loc::fp(16 + args[i].off);
-      const int bytes =
-          args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
-      mv.push_back({al.loc[ps[i]], src, cls, bytes});
-    }
-    pmove_scratch_mask(mv, true, mask);
-  }
+  pmove_scratch_mask(collect_entry_moves(fn, al, ri, args, 16), true, mask);
 
   for (uint32_t b : al.order) {
     for (uint32_t id : fn.blocks[b].insts) {
@@ -366,6 +370,7 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         continue;
       if (ty != Type::Void && !is_terminator(in.op))
         need_dst(id, reg_class(ty));
+      x64_op_scratch_mask(fn, t, ri, in, mask);
       switch (in.op) {
         case Op::Call: {
           abi_args(ri, fn.sigs[in.c].args, args);
@@ -399,22 +404,15 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         case Op::Ret:
           break;
         case Op::Div:
-          if (ty == Type::I32 || ty == Type::I64)
-            mask[0] |= 0b111;
-          else {
+          if (!is_int_scalar(ty)) {
             need_op(in.a, 1, 0);
             need_op(in.b, 1, 1);
-            if (!t.vex) mask[1] |= 0b100;
           }
           break;
         case Op::Shl:
         case Op::Lshr:
         case Op::Ashr:
-          if (ty == Type::I32 || ty == Type::I64) {
-            if (!imm_b(fn, in, ri)) mask[0] |= 0b010;
-          } else {
-            need_op(in.a, 1, 0);
-          }
+          if (!is_int_scalar(ty)) need_op(in.a, 1, 0);
           break;
         case Op::Add:
         case Op::Sub:
@@ -422,26 +420,22 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         case Op::And:
         case Op::Or:
         case Op::Xor:
-          if (ty == Type::I32 || ty == Type::I64) {
-            if ((in.op == Op::Add || in.op == Op::Sub) && imm_b(fn, in, ri)) {
-              // gload(d, in.a) covered by need_dst
-            } else {
+          if (is_int_scalar(ty)) {
+            if (!((in.op == Op::Add || in.op == Op::Sub) &&
+                  imm_b(fn, in, ri))) {
               need_op(in.b, 0, 1);
-              if (in.op == Op::Sub)
-                mask[0] |= 0b001;
-              else if (al.loc[id].kind == Loc::Reg &&
-                       al.loc[in.b].kind == Loc::Reg &&
-                       al.loc[id].reg == al.loc[in.b].reg)
+              if (in.op != Op::Sub && al.loc[id].kind == Loc::Reg &&
+                  al.loc[in.b].kind == Loc::Reg &&
+                  al.loc[id].reg == al.loc[in.b].reg)
                 need_op(in.a, 0, 0);
             }
           } else {
             need_op(in.a, 1, 0);
             need_op(in.b, 1, 1);
-            if (in.op == Op::Sub && !t.vex) mask[1] |= 0b100;
           }
           break;
         case Op::Neg:
-          if (ty != Type::I32 && ty != Type::I64) need_op(in.a, 1, 0);
+          if (!is_int_scalar(ty)) need_op(in.a, 1, 0);
           break;
         case Op::Abs:
         case Op::Sqrt:
@@ -455,52 +449,37 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         case Op::Vmovemask:
         case Op::Vany:
         case Op::Vall:
+        case Op::Vextract:
+        case Op::Vhadd:
           need_op(in.a, 1, 0);
-          if (in.op == Op::Round) mask[1] |= 0b110;
           break;
         case Op::Fma:
+        case Op::Vselect:
           need_op(in.a, 1, 0);
           need_op(in.b, 1, 1);
           need_op(in.c, 1, 2);
           break;
-        case Op::Cmp: {
-          const Type st = fn.insts[in.a].type;
-          const Cond c = (Cond)in.aux;
-          if (st == Type::I32 || st == Type::I64) {
+        case Op::Cmp:
+          if (is_int_scalar(fn.insts[in.a].type)) {
             need_cmp(in);
-          } else if (st == Type::F64) {
-            need_op(in.a, 1, 0);
-            need_op(in.b, 1, 1);
-            if (c == Cond::Eq || c == Cond::Ne) mask[0] |= 0b010;
           } else {
             need_op(in.a, 1, 0);
             need_op(in.b, 1, 1);
-            if (!t.vex && (c == Cond::Lt || c == Cond::Le || c == Cond::Gt ||
-                           c == Cond::Ge))
-              mask[1] |= 0b100;
           }
           break;
-        }
         case Op::Select: {
           if (al.fused[in.a])
             need_cmp(fn.insts[in.a]);
           else
             need_op(in.a, 0, 0);
-          const int cls = (ty == Type::I32 || ty == Type::I64) ? 0 : 1;
+          const int cls = reg_class(ty);
           need_op(in.b, cls, 1);
           need_op(in.c, cls, 2);
           break;
         }
-        case Op::Vselect:
-          need_op(in.a, 1, 0);
-          need_op(in.b, 1, 1);
-          need_op(in.c, 1, 2);
-          if (!t.vex) mask[1] |= 0b111;
-          break;
         case Op::Vgather:
           need_op(in.a, 0, t.avx512 ? 1 : 0);
           need_op(in.b, 1, 1);
-          vgather_scratch_mask(t, mask);
           break;
         case Op::Bitcast:
           need_op(in.a, reg_class(fn.insts[in.a].type), 0);
@@ -526,24 +505,12 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
         case Op::Vsplat:
           need_op(in.a, ty == Type::F64V ? 1 : 0, 0);
           break;
-        case Op::Vextract:
-          need_op(in.a, 1, 0);
-          if (in.aux >= 2) mask[1] |= 0b010;
-          if (ty != Type::F64) mask[1] |= 0b100;
-          break;
         case Op::Vinsert:
           need_op(in.a, 1, 0);
           if (ty == Type::F64V)
             need_op(in.b, 1, 1);
           else
             need_op(in.b, 0, 0);
-          mask[1] |= 0b100;
-          if (t.avx512) mask[0] |= 0b001;
-          break;
-        case Op::Vhadd:
-          need_op(in.a, 1, 0);
-          mask[1] |= 0b100;
-          if (t.lanes >= 4 || t.avx512) mask[1] |= 0b010;
           break;
         default:
           break;
@@ -817,6 +784,11 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   double t1 = times ? now_us() : 0;
   Function fn = fn_in;
   const RegInfo ri_base = reg_info(t);
+  auto check_ir = [&](const char* phase) {
+    if (!opt.verify_each || verify(fn, err)) return true;
+    if (err) *err = std::string(phase) + ": " + *err;
+    return false;
+  };
   if (opt.optimize) {
     // Promoted words hold registers around their loops: half of each
     // class at most, so that the loop body keeps the other half.
@@ -830,25 +802,16 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       if (passes.promote_budget[cls] < 0)
         passes.promote_budget[cls] = ri_opt.norder[cls] / 2;
     optimize(fn, passes);
-    if (opt.verify_each && !verify(fn, err)) {
-      if (err) *err = "post-optimize: " + *err;
-      return false;
-    }
+    if (!check_ir("post-optimize")) return false;
   }
   if (!legalize(fn, t)) {
     if (err) *err = "no helper functions for this calling convention";
     return false;
   }
-  if (opt.verify_each && !verify(fn, err)) {
-    if (err) *err = "post-legalize: " + *err;
-    return false;
-  }
+  if (!check_ir("post-legalize")) return false;
   if (opt.passes.exits) {
     close_loops(fn);
-    if (opt.verify_each && !verify(fn, err)) {
-      if (err) *err = "post-close_loops: " + *err;
-      return false;
-    }
+    if (!check_ir("post-close_loops")) return false;
   }
   double t2 = times ? now_us() : 0;
 
@@ -903,21 +866,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
       return value_bytes(fn.insts[v].type, ri);
     };
     // Incoming arguments to the entry block's parameters.
-    {
-      abi_args(ri, fn.sig.args, args);
-      std::vector<Mv> mv;
-      const std::vector<uint32_t>& ps = fn.blocks[0].params;
-      for (size_t i = 0; i < ps.size(); ++i) {
-        const int cls = reg_class(fn.sig.args[i]);
-        const Loc src = args[i].in_reg
-                            ? Loc::r(args[i].reg)
-                            : Loc::fp(em->incoming_base() + args[i].off);
-        const int bytes =
-            args[i].in_reg ? 8 : (fn.sig.args[i] == Type::I32 ? 4 : 8);
-        mv.push_back({al.loc[ps[i]], src, cls, bytes});
-      }
-      pmove(*em, mv, true);
-    }
+    pmove(*em, collect_entry_moves(fn, al, ri, args, em->incoming_base()),
+          true);
 
     std::vector<int> lab(fn.blocks.size(), -1);
     for (uint32_t b : al.order) lab[b] = em->label();
@@ -1028,21 +978,19 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
             Function::Edge e[2];
             fn.succs(in, e);
             const std::vector<Mv> m0 = edge_moves(e[0]), m1 = edge_moves(e[1]);
-            if (m0.empty() && m1.empty()) {
-              if (e[0].block == next) {
-                branch(in.a, false, lab[e[1].block]);
-              } else {
-                branch(in.a, true, lab[e[0].block]);
-                if (e[1].block != next) em->jump(lab[e[1].block]);
-              }
-            } else if (m0.empty()) {
-              branch(in.a, true, lab[e[0].block]);
-              edge_pmove(b, e[1].block, m1);
-              if (e[1].block != next) em->jump(lab[e[1].block]);
-            } else if (m1.empty()) {
+            auto emit_edge = [&](bool take_true, const Function::Edge& b0,
+                                 const Function::Edge& b1,
+                                 const std::vector<Mv>& mb1) {
+              branch(in.a, take_true, lab[b0.block]);
+              if (!mb1.empty()) edge_pmove(b, b1.block, mb1);
+              if (b1.block != next) em->jump(lab[b1.block]);
+            };
+            if (m0.empty() && m1.empty() && e[0].block == next) {
               branch(in.a, false, lab[e[1].block]);
-              edge_pmove(b, e[0].block, m0);
-              if (e[0].block != next) em->jump(lab[e[0].block]);
+            } else if (m0.empty()) {
+              emit_edge(true, e[0], e[1], m1);
+            } else if (m1.empty()) {
+              emit_edge(false, e[1], e[0], m0);
             } else {
               const int lf = em->label();
               branch(in.a, false, lf);

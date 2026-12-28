@@ -98,6 +98,26 @@ struct SmallKernels {
 
 mj::OnceCache<SmallKernels> g_cache;
 
+struct GenSolveHdr {
+  mj::Value n, k, a, lda, b, ldb, x, ldx;
+};
+GenSolveHdr load_solve_hdr(mj::Builder& b, mj::Value p) {
+  auto ld = [&](int i) { return b.load(mj::Type::I64, p, i * 8); };
+  return {ld(0), ld(1), ld(2), ld(3), ld(4), ld(5), ld(6), ld(7)};
+}
+
+void emit_reg_diag_cond_trap(mj::Builder& b, int n, const RegMat& m,
+                             bool take_abs, double tol) {
+  auto diag = [&](int j) { return take_abs ? b.abs(m.v[j][j]) : m.v[j][j]; };
+  mj::Value max_v = diag(0), min_v = max_v;
+  for (int j = 1; j < n; ++j) {
+    const mj::Value d = diag(j);
+    max_v = ir_max2(b, max_v, d);
+    min_v = ir_min2(b, d, min_v);
+  }
+  emit_diag_cond_trap(b, min_v, max_v, tol);
+}
+
 bool build_potrf_small(const mj::Target& target, int n, mj::Code& code,
                        std::string* err) {
   mj::Function fn;
@@ -106,12 +126,7 @@ bool build_potrf_small(const mj::Target& target, int n, mj::Code& code,
       {mj::Type::I32, {mj::Type::I64, mj::Type::I64, mj::Type::F64}, 0b011});
   RegMat L{};
   emit_potrf_regs(b, n, b.arg(0), true, b.arg(2), L);
-  mj::Value max_v = L.v[0][0], min_v = L.v[0][0];
-  for (int j = 1; j < n; ++j) {
-    max_v = ir_max2(b, max_v, L.v[j][j]);
-    min_v = ir_min2(b, L.v[j][j], min_v);
-  }
-  emit_diag_cond_trap(b, min_v, max_v, 1e-2);
+  emit_reg_diag_cond_trap(b, n, L, /*take_abs=*/false, 1e-2);
   const mj::Value zero = b.cf64(0.0);
   for (int c = 0; c < n; ++c)
     for (int r = 0; r < n; ++r)
@@ -136,19 +151,15 @@ bool build_spd_solve_fwd_small(const mj::Target& target, int n, bool left,
   const StaticLoops sl{n};
 
   auto scalar_solve = [&](mj::Value outer, bool is_left) {
+    auto idx_of = [&](int i) {
+      return is_left ? b.add(outer, b.ci64(i))
+                     : b.add(outer, b.mul(b.ci64(i), k));
+    };
     RegVec v{};
-    for (int i = 0; i < n; ++i) {
-      const mj::Value idx =
-          is_left ? b.add(outer, b.ci64(i)) : b.add(outer, b.mul(b.ci64(i), k));
-      v.v[i] = ir_load_d(b, b_ptr, idx);
-    }
+    for (int i = 0; i < n; ++i) v.v[i] = ir_load_d(b, b_ptr, idx_of(i));
     emit_tri_sub(b, sl, L, v, /*lower=*/true, /*trans=*/false);
     emit_tri_sub(b, sl, L, v, /*lower=*/true, /*trans=*/true);
-    for (int i = 0; i < n; ++i) {
-      const mj::Value idx =
-          is_left ? b.add(outer, b.ci64(i)) : b.add(outer, b.mul(b.ci64(i), k));
-      ir_store_d(b, v.v[i], x_ptr, idx);
-    }
+    for (int i = 0; i < n; ++i) ir_store_d(b, v.v[i], x_ptr, idx_of(i));
   };
 
   if (left) {
@@ -192,14 +203,7 @@ bool build_qr_solve_fwd_small(const mj::Target& target, int n, mj::Code& code,
     for (int r = 0; r < n; ++r)
       A.v[r][c] = b.load(mj::Type::F64, a_ptr, (r + c * n) * 8);
   emit_qr_regs(b, n, A, tau);
-
-  mj::Value max_v = b.abs(A.v[0][0]), min_v = max_v;
-  for (int j = 1; j < n; ++j) {
-    const mj::Value d = b.abs(A.v[j][j]);
-    max_v = ir_max2(b, max_v, d);
-    min_v = ir_min2(b, d, min_v);
-  }
-  emit_diag_cond_trap(b, min_v, max_v, 1e-4);
+  emit_reg_diag_cond_trap(b, n, A, /*take_abs=*/true, 1e-4);
 
   ir_if(b,
         b.band(b.cmp(mj::Cond::Ne, qr_out, b.ci64(0)),
@@ -234,14 +238,9 @@ bool build_spd_fwd_gen(const mj::Target& target, bool left, mj::Code& code,
   mj::Function fn;
   mj::Builder b(fn, lanes, {mj::Type::I32, {mj::Type::I64}, 0b1});
   const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value k = b.load(mj::Type::I64, p, 8);
-  const mj::Value a_ptr = b.load(mj::Type::I64, p, 16);
-  const mj::Value lda = b.load(mj::Type::I64, p, 24);
-  const mj::Value b_ptr = b.load(mj::Type::I64, p, 32);
-  const mj::Value ldb = b.load(mj::Type::I64, p, 40);
-  const mj::Value x_ptr = b.load(mj::Type::I64, p, 48);
-  const mj::Value ldx = b.load(mj::Type::I64, p, 56);
+  const GenSolveHdr h = load_solve_hdr(b, p);
+  const mj::Value n = h.n, k = h.k, a_ptr = h.a, lda = h.lda, b_ptr = h.b,
+                  ldb = h.ldb, x_ptr = h.x, ldx = h.ldx;
   const mj::Value sym_tol = b.load(mj::Type::F64, p, 64);
 
   const mj::MemTag tag_s = scratch_tag();
@@ -357,14 +356,9 @@ bool build_qr_fwd_gen(const mj::Target& target, mj::Code& code,
   mj::Function fn;
   mj::Builder b(fn, target.f64_lanes(), {mj::Type::I32, {mj::Type::I64}, 0b1});
   const mj::Value p = b.arg(0);
-  const mj::Value n = b.load(mj::Type::I64, p, 0);
-  const mj::Value k = b.load(mj::Type::I64, p, 8);
-  const mj::Value a_ptr = b.load(mj::Type::I64, p, 16);
-  const mj::Value lda = b.load(mj::Type::I64, p, 24);
-  const mj::Value b_ptr = b.load(mj::Type::I64, p, 32);
-  const mj::Value ldb = b.load(mj::Type::I64, p, 40);
-  const mj::Value x_ptr = b.load(mj::Type::I64, p, 48);
-  const mj::Value ldx = b.load(mj::Type::I64, p, 56);
+  const GenSolveHdr h = load_solve_hdr(b, p);
+  const mj::Value n = h.n, k = h.k, a_ptr = h.a, lda = h.lda, b_ptr = h.b,
+                  ldb = h.ldb, x_ptr = h.x, ldx = h.ldx;
   const mj::Value qr_out = b.load(mj::Type::I64, p, 64);
   const mj::Value tau_out = b.load(mj::Type::I64, p, 72);
 
@@ -507,44 +501,38 @@ int potrf_lower(int64_t n, const double* a, int64_t lda, double* l, int64_t ldl,
 #endif
 }
 
-int spd_solve_left_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
-                       const double* b, int64_t ldb, double* x, int64_t ldx,
-                       double sym_tol) noexcept {
+static int spd_solve_fwd(bool left, int64_t n, int64_t k, const double* a,
+                         int64_t lda, const double* b, int64_t ldb, double* x,
+                         int64_t ldx, double sym_tol) noexcept {
 #ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || k <= 0 || !a || !b || !x || lda < n || ldb < n ||
-      ldx < n)
+  const int64_t min_ld = left ? n : k;
+  if (n < 1 || n > kMaxDim || k <= 0 || !a || !b || !x || lda < n ||
+      ldb < min_ld || ldx < min_ld)
     return -1;
   const SmallKernels* sk = get_kernels();
   if (!sk) return -1;
-  if (n <= 4 && lda == n && ldb == n && ldx == n)
-    return mj::call_entry(sk->spd_l_fwd[n], k, a, b, x, sym_tol);
+  if (n <= 4 && lda == n && ldb == min_ld && ldx == min_ld)
+    return mj::call_entry((left ? sk->spd_l_fwd : sk->spd_r_fwd)[n], k, a, b, x,
+                          sym_tol);
   const GenSpdFwdArgs args{n, k, a, lda, b, ldb, x, ldx, sym_tol};
-  return mj::call_entry(sk->spd_l_fwd_gen, &args);
+  return mj::call_entry(left ? sk->spd_l_fwd_gen : sk->spd_r_fwd_gen, &args);
 #else
-  (void)n, (void)k, (void)a, (void)lda, (void)b, (void)ldb, (void)x, (void)ldx;
-  (void)sym_tol;
+  (void)left, (void)n, (void)k, (void)a, (void)lda, (void)b, (void)ldb;
+  (void)x, (void)ldx, (void)sym_tol;
   return -1;
 #endif
+}
+
+int spd_solve_left_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
+                       const double* b, int64_t ldb, double* x, int64_t ldx,
+                       double sym_tol) noexcept {
+  return spd_solve_fwd(true, n, k, a, lda, b, ldb, x, ldx, sym_tol);
 }
 
 int spd_solve_right_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
                         const double* b, int64_t ldb, double* x, int64_t ldx,
                         double sym_tol) noexcept {
-#ifdef VECLIFT_SMALL_LINALG_BACKEND
-  if (n < 1 || n > kMaxDim || k <= 0 || !a || !b || !x || lda < n || ldb < k ||
-      ldx < k)
-    return -1;
-  const SmallKernels* sk = get_kernels();
-  if (!sk) return -1;
-  if (n <= 4 && lda == n && ldb == k && ldx == k)
-    return mj::call_entry(sk->spd_r_fwd[n], k, a, b, x, sym_tol);
-  const GenSpdFwdArgs args{n, k, a, lda, b, ldb, x, ldx, sym_tol};
-  return mj::call_entry(sk->spd_r_fwd_gen, &args);
-#else
-  (void)n, (void)k, (void)a, (void)lda, (void)b, (void)ldb, (void)x, (void)ldx;
-  (void)sym_tol;
-  return -1;
-#endif
+  return spd_solve_fwd(false, n, k, a, lda, b, ldb, x, ldx, sym_tol);
 }
 
 int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept {

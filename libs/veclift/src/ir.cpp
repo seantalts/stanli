@@ -173,6 +173,30 @@ uint32_t* Function::edge_args_mut(const Inst& t, int which, uint32_t* n) {
 
 // --- Builder ----------------------------------------------------------------
 
+namespace {
+Inst mk(Op op, Type ty = Type::Void, uint32_t a = kNone, uint32_t b = kNone,
+        uint32_t c = kNone, uint8_t aux = 0, uint8_t aux2 = 0) {
+  Inst in;
+  in.op = op;
+  in.type = ty;
+  in.aux = aux;
+  in.aux2 = aux2;
+  in.a = a;
+  in.b = b;
+  in.c = c;
+  return in;
+}
+Inst mk_mem(Op op, Type ty, Value base, int32_t disp, MemTag tag,
+            uint32_t c = kNone) {
+  return mk(op, ty, base.id, (uint32_t)disp, c, 0, mem_tag_bits(tag));
+}
+Inst mk_mem_idx(Op op, Type ty, Value base, Value idx, int log2_scale,
+                MemTag tag, uint32_t c = kNone) {
+  return mk(op, ty, base.id, idx.id, c, (uint8_t)log2_scale,
+            (uint8_t)(kMemIndexed | mem_tag_bits(tag)));
+}
+}  // namespace
+
 Builder::Builder(Function& f, int lanes, const Sig& sig) : f_(f) {
   f_ = Function();
   f_.lanes = lanes;
@@ -184,13 +208,8 @@ Block Builder::block(const std::vector<Type>& params) {
   const uint32_t id = (uint32_t)f_.blocks.size();
   f_.blocks.emplace_back();
   for (size_t i = 0; i < params.size(); ++i) {
-    Inst in;
-    in.op = Op::Param;
-    in.type = params[i];
-    in.a = id;
-    in.b = (uint32_t)i;
     f_.blocks[id].params.push_back((uint32_t)f_.insts.size());
-    f_.insts.push_back(in);
+    f_.insts.push_back(mk(Op::Param, params[i], id, (uint32_t)i));
   }
   return Block{id};
 }
@@ -203,270 +222,105 @@ Value Builder::emit(const Inst& in) {
 }
 
 Value Builder::ci32(int32_t v) {
-  Inst in;
-  in.op = Op::ConstI32;
-  in.type = Type::I32;
-  in.a = (uint32_t)v;
-  return emit(in);
+  return emit(mk(Op::ConstI32, Type::I32, (uint32_t)v));
 }
 Value Builder::ci64(int64_t v) {
-  Inst in;
-  in.op = Op::ConstI64;
-  in.type = Type::I64;
-  in.a = (uint32_t)(uint64_t)v;
-  in.b = (uint32_t)((uint64_t)v >> 32);
-  return emit(in);
+  const uint64_t b = (uint64_t)v;
+  return emit(mk(Op::ConstI64, Type::I64, (uint32_t)b, (uint32_t)(b >> 32)));
 }
 Value Builder::cf64(double v) {
   const uint64_t b = sem::bits(v);
-  Inst in;
-  in.op = Op::ConstF64;
-  in.type = Type::F64;
-  in.a = (uint32_t)b;
-  in.b = (uint32_t)(b >> 32);
-  return emit(in);
+  return emit(mk(Op::ConstF64, Type::F64, (uint32_t)b, (uint32_t)(b >> 32)));
 }
 Value Builder::bin(Op op, Value a, Value b) {
-  Inst in;
-  in.op = op;
-  in.type = type(a);
-  in.a = a.id;
-  in.b = b.id;
-  return emit(in);
+  return emit(mk(op, type(a), a.id, b.id));
 }
-Value Builder::un(Op op, Value a) {
-  Inst in;
-  in.op = op;
-  in.type = type(a);
-  in.a = a.id;
-  return emit(in);
-}
-Value Builder::conv(Op op, Value a, Type to) {
-  Inst in;
-  in.op = op;
-  in.type = to;
-  in.a = a.id;
-  return emit(in);
-}
+Value Builder::un(Op op, Value a) { return emit(mk(op, type(a), a.id)); }
+Value Builder::conv(Op op, Value a, Type to) { return emit(mk(op, to, a.id)); }
 Value Builder::fma(Value a, Value b, Value c, FmaKind k) {
-  Inst in;
-  in.op = Op::Fma;
-  in.type = type(a);
-  in.aux = (uint8_t)k;
-  in.a = a.id;
-  in.b = b.id;
-  in.c = c.id;
-  return emit(in);
+  return emit(mk(Op::Fma, type(a), a.id, b.id, c.id, (uint8_t)k));
 }
 Value Builder::cmp(Cond c, Value a, Value b) {
-  Inst in;
-  in.op = Op::Cmp;
-  in.type = type(a) == Type::F64V ? Type::MV : Type::I32;
-  in.aux = (uint8_t)c;
-  in.a = a.id;
-  in.b = b.id;
-  return emit(in);
+  return emit(mk(Op::Cmp, type(a) == Type::F64V ? Type::MV : Type::I32, a.id,
+                 b.id, kNone, (uint8_t)c));
 }
 Value Builder::select(Value cond, Value a, Value b) {
-  Inst in;
-  in.op = Op::Select;
-  in.type = type(a);
-  in.a = cond.id;
-  in.b = a.id;
-  in.c = b.id;
-  return emit(in);
+  return emit(mk(Op::Select, type(a), cond.id, a.id, b.id));
 }
 Value Builder::bitcast(Value a, Type to) { return conv(Op::Bitcast, a, to); }
 Value Builder::load(Type t, Value base, int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Load;
-  in.type = t;
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = (uint32_t)disp;
-  return emit(in);
+  return emit(mk_mem(Op::Load, t, base, disp, tag));
 }
 Value Builder::load_idx(Type t, Value base, Value idx, int log2_scale,
                         MemTag tag) {
-  Inst in;
-  in.op = Op::Load;
-  in.type = t;
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
-  in.a = base.id;
-  in.b = idx.id;
-  return emit(in);
+  return emit(mk_mem_idx(Op::Load, t, base, idx, log2_scale, tag));
 }
 Value Builder::load8z(Value base, int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Load8Z;
-  in.type = Type::I32;
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = (uint32_t)disp;
-  return emit(in);
+  return emit(mk_mem(Op::Load8Z, Type::I32, base, disp, tag));
 }
 Value Builder::load8z_idx(Value base, Value idx, int log2_scale, MemTag tag) {
-  Inst in;
-  in.op = Op::Load8Z;
-  in.type = Type::I32;
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
-  in.a = base.id;
-  in.b = idx.id;
-  return emit(in);
+  return emit(mk_mem_idx(Op::Load8Z, Type::I32, base, idx, log2_scale, tag));
 }
 Value Builder::load16z(Value base, int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Load16Z;
-  in.type = Type::I32;
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = (uint32_t)disp;
-  return emit(in);
+  return emit(mk_mem(Op::Load16Z, Type::I32, base, disp, tag));
 }
 Value Builder::load16z_idx(Value base, Value idx, int log2_scale, MemTag tag) {
-  Inst in;
-  in.op = Op::Load16Z;
-  in.type = Type::I32;
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
-  in.a = base.id;
-  in.b = idx.id;
-  return emit(in);
+  return emit(mk_mem_idx(Op::Load16Z, Type::I32, base, idx, log2_scale, tag));
 }
 void Builder::store(Value v, Value base, int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Store;
-  in.type = type(v);
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = (uint32_t)disp;
-  in.c = v.id;
-  emit(in);
+  emit(mk_mem(Op::Store, type(v), base, disp, tag, v.id));
 }
 void Builder::store_idx(Value v, Value base, Value idx, int log2_scale,
                         MemTag tag) {
-  Inst in;
-  in.op = Op::Store;
-  in.type = type(v);
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
-  in.a = base.id;
-  in.b = idx.id;
-  in.c = v.id;
-  emit(in);
+  emit(mk_mem_idx(Op::Store, type(v), base, idx, log2_scale, tag, v.id));
 }
 void Builder::store8(Value v, Value base, int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Store8;
-  in.type = type(v);
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = (uint32_t)disp;
-  in.c = v.id;
-  emit(in);
+  emit(mk_mem(Op::Store8, type(v), base, disp, tag, v.id));
 }
 void Builder::store8_idx(Value v, Value base, Value idx, int log2_scale,
                          MemTag tag) {
-  Inst in;
-  in.op = Op::Store8;
-  in.type = type(v);
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
-  in.a = base.id;
-  in.b = idx.id;
-  in.c = v.id;
-  emit(in);
+  emit(mk_mem_idx(Op::Store8, type(v), base, idx, log2_scale, tag, v.id));
 }
 void Builder::store16(Value v, Value base, int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Store16;
-  in.type = type(v);
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = (uint32_t)disp;
-  in.c = v.id;
-  emit(in);
+  emit(mk_mem(Op::Store16, type(v), base, disp, tag, v.id));
 }
 void Builder::store16_idx(Value v, Value base, Value idx, int log2_scale,
                           MemTag tag) {
-  Inst in;
-  in.op = Op::Store16;
-  in.type = type(v);
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = (uint8_t)(kMemIndexed | mem_tag_bits(tag));
-  in.a = base.id;
-  in.b = idx.id;
-  in.c = v.id;
-  emit(in);
+  emit(mk_mem_idx(Op::Store16, type(v), base, idx, log2_scale, tag, v.id));
 }
 Value Builder::alloca_(uint32_t bytes, uint32_t align) {
-  Inst in;
-  in.op = Op::Alloca;
-  in.type = Type::I64;
-  in.a = bytes;
-  in.b = align;
-  return emit(in);
+  return emit(mk(Op::Alloca, Type::I64, bytes, align));
 }
 Value Builder::call(const void* fn, const Sig& sig,
                     const std::vector<Value>& args, bool nomem) {
   uint32_t si = 0;
   while (si < f_.sigs.size() && !(f_.sigs[si] == sig)) ++si;
   if (si == f_.sigs.size()) f_.sigs.push_back(sig);
-  Inst in;
-  in.op = Op::Call;
-  in.type = sig.ret;
-  in.a = (uint32_t)f_.extra.size();
-  in.b = (uint32_t)args.size();
-  in.c = si;
-  in.aux2 = nomem ? kCallNoMem : 0;
+  const uint32_t off = (uint32_t)f_.extra.size();
   const uint64_t p = (uint64_t)(uintptr_t)fn;
   f_.extra.push_back((uint32_t)p);
   f_.extra.push_back((uint32_t)(p >> 32));
   for (Value v : args) f_.extra.push_back(v.id);
-  return emit(in);
+  return emit(mk(Op::Call, sig.ret, off, (uint32_t)args.size(), si, 0,
+                 nomem ? kCallNoMem : 0));
 }
 Value Builder::splat(Value s) {
   return conv(Op::Vsplat, s, type(s) == Type::F64 ? Type::F64V : Type::I64V);
 }
 Value Builder::extract(Value v, int lane) {
-  Inst in;
-  in.op = Op::Vextract;
-  in.type = type(v) == Type::F64V ? Type::F64 : Type::I64;
-  in.aux = (uint8_t)lane;
-  in.a = v.id;
-  return emit(in);
+  return emit(mk(Op::Vextract, type(v) == Type::F64V ? Type::F64 : Type::I64,
+                 v.id, kNone, kNone, (uint8_t)lane));
 }
 Value Builder::insert(Value v, Value s, int lane) {
-  Inst in;
-  in.op = Op::Vinsert;
-  in.type = type(v);
-  in.aux = (uint8_t)lane;
-  in.a = v.id;
-  in.b = s.id;
-  return emit(in);
+  return emit(mk(Op::Vinsert, type(v), v.id, s.id, kNone, (uint8_t)lane));
 }
 Value Builder::vselect(Value mask, Value a, Value b) {
-  Inst in;
-  in.op = Op::Vselect;
-  in.type = type(a);
-  in.a = mask.id;
-  in.b = a.id;
-  in.c = b.id;
-  return emit(in);
+  return emit(mk(Op::Vselect, type(a), mask.id, a.id, b.id));
 }
 Value Builder::vgather(Type t, Value base, Value idx, int log2_scale,
                        int32_t disp, MemTag tag) {
-  Inst in;
-  in.op = Op::Vgather;
-  in.type = t;
-  in.aux = (uint8_t)log2_scale;
-  in.aux2 = mem_tag_bits(tag);
-  in.a = base.id;
-  in.b = idx.id;
-  in.c = (uint32_t)disp;
-  return emit(in);
+  return emit(mk(Op::Vgather, t, base.id, idx.id, (uint32_t)disp,
+                 (uint8_t)log2_scale, mem_tag_bits(tag)));
 }
 Value Builder::hadd(Value v) { return conv(Op::Vhadd, v, Type::F64); }
 Value Builder::any(Value m) { return conv(Op::Vany, m, Type::I32); }
@@ -474,40 +328,25 @@ Value Builder::all(Value m) { return conv(Op::Vall, m, Type::I32); }
 Value Builder::movemask(Value m) { return conv(Op::Vmovemask, m, Type::I32); }
 
 void Builder::br(Block b, const std::vector<Value>& args) {
-  Inst in;
-  in.op = Op::Br;
-  in.a = b.id;
-  in.b = (uint32_t)f_.extra.size();
-  in.c = (uint32_t)args.size();
+  const uint32_t off = (uint32_t)f_.extra.size();
   for (Value v : args) f_.extra.push_back(v.id);
-  emit(in);
+  emit(mk(Op::Br, Type::Void, b.id, off, (uint32_t)args.size()));
 }
 void Builder::br_cond(Value cond, Block t, const std::vector<Value>& targs,
                       Block f, const std::vector<Value>& fargs) {
-  Inst in;
-  in.op = Op::BrCond;
-  in.a = cond.id;
-  in.b = (uint32_t)f_.extra.size();
-  f_.extra.push_back(t.id);
-  f_.extra.push_back((uint32_t)targs.size());
-  for (Value v : targs) f_.extra.push_back(v.id);
-  f_.extra.push_back(f.id);
-  f_.extra.push_back((uint32_t)fargs.size());
-  for (Value v : fargs) f_.extra.push_back(v.id);
-  emit(in);
+  const uint32_t off = (uint32_t)f_.extra.size();
+  auto push_edge = [&](Block blk, const std::vector<Value>& args) {
+    f_.extra.push_back(blk.id);
+    f_.extra.push_back((uint32_t)args.size());
+    for (Value v : args) f_.extra.push_back(v.id);
+  };
+  push_edge(t, targs);
+  push_edge(f, fargs);
+  emit(mk(Op::BrCond, Type::Void, cond.id, off));
 }
-void Builder::ret(Value v) {
-  Inst in;
-  in.op = Op::Ret;
-  in.a = v.id;
-  emit(in);
-}
+void Builder::ret(Value v) { emit(mk(Op::Ret, Type::Void, v.id)); }
 void Builder::trap_if(Value cond, int32_t code) {
-  Inst in;
-  in.op = Op::TrapIf;
-  in.a = cond.id;
-  in.b = (uint32_t)code;
-  emit(in);
+  emit(mk(Op::TrapIf, Type::Void, cond.id, (uint32_t)code));
 }
 
 // --- CFG --------------------------------------------------------------------
@@ -1042,6 +881,11 @@ std::string dump(const Function& fn) {
         appendf(s, "  v%u:%s = %s", v, type_name(in.type), op_name(in.op));
       else
         appendf(s, "  %s", op_name(in.op));
+      auto mem_tags = [&](const Inst& m) {
+        if (alias_class(m)) appendf(s, " alias%u", alias_class(m));
+        if (m.aux2 & kMemReadonly) s += " readonly";
+        if (m.aux2 & kMemMovable) s += " movable";
+      };
       switch (in.op) {
         case Op::ConstI32:
         case Op::ConstI64:
@@ -1055,9 +899,7 @@ std::string dump(const Function& fn) {
           appendf(s, " [v%u + v%u << %u", in.a, in.b, (unsigned)in.aux);
           if ((int32_t)in.c != 0) appendf(s, " + %d", (int32_t)in.c);
           s += "]";
-          if (alias_class(in)) appendf(s, " alias%u", alias_class(in));
-          if (in.aux2 & kMemReadonly) s += " readonly";
-          if (in.aux2 & kMemMovable) s += " movable";
+          mem_tags(in);
           break;
         case Op::Load:
         case Op::Load8Z:
@@ -1073,9 +915,7 @@ std::string dump(const Function& fn) {
             appendf(s, " + v%u << %u]", in.b, (unsigned)in.aux);
           else
             appendf(s, " + %d]", (int32_t)in.b);
-          if (alias_class(in)) appendf(s, " alias%u", alias_class(in));
-          if (in.aux2 & kMemReadonly) s += " readonly";
-          if (in.aux2 & kMemMovable) s += " movable";
+          mem_tags(in);
           break;
         case Op::Alloca:
           appendf(s, " %u, align %u", in.a, in.b);
