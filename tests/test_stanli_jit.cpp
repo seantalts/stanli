@@ -1434,6 +1434,133 @@ void test_rng_and_non_fill_once_arg() {
 
 // Cold Print, Reject, FatalError, CheckIndex, Cast::ToI32 overflow,
 // kAdjZeroRange, and explicit TapePushBit/Trip + underflow.
+void test_inline_unary_pullback_edges() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const struct Case {
+    const char* name;
+    UnaryOp op;
+    std::vector<double> vals;
+    std::vector<double> seeds;
+    bool skip_vec_block;
+  } cases[] = {
+      {"sqrt",
+       UnaryOp::Sqrt,
+       {0.0, 1e-300, 0.25, 1.0, 4.0, 1e200, inf, 9.0},
+       {1.0, -2.0, 0.5, 3.0, -0.25, 1.0, 2.0, 0.0},
+       false},
+      {"inv",
+       UnaryOp::Inv,
+       {0.0, -0.0, 1e-200, 1e200, 0.5, -2.0, inf, qnan},
+       {0.0, 1.0, 1.0, 1.0, -3.0, 2.0, 1.0, 1.0},
+       false},
+      {"fabs",
+       UnaryOp::Fabs,
+       {-2.0, -0.0, 0.0, 3.0, -1e-300, 1e300, inf, qnan},
+       {1.5, 2.0, -2.0, 3.0, 1.0, -1.0, 0.5, 1.0},
+       false},
+      {"log1p",
+       UnaryOp::Log1p,
+       {-0.5, -1e-12, 0.0, 1e-12, 1.0, 10.0, 1e20, 0.25},
+       {1.0, -1.0, 2.0, 0.5, -3.0, 4.0, 1.0, 0.25},
+       false},
+      {"tan",
+       UnaryOp::Tan,
+       {-1.2, -0.5, -0.0, 0.0, 0.5, 0.7, 1.2, 0.1},
+       {1.0, -2.0, 0.5, 3.0, -0.5, 1.5, 2.0, -1.0},
+       false},
+      {"logit",
+       UnaryOp::Logit,
+       {0.01, 0.1, 0.25, 0.5, 0.75, 0.9, 0.99, 0.3},
+       {1.0, -1.0, 0.5, 2.0, -3.0, 1.5, 0.25, -0.5},
+       false},
+      {"inv_logit",
+       UnaryOp::InvLogit,
+       {-20.0, -1.0, 0.0, 0.74, 0.75, 0.76, 20.0, 750.0},
+       {1.0, 2.0, -1.5, 3.0, 1.0, -2.0, 4.0, 5.0},
+       true},
+      {"log1m",
+       UnaryOp::Log1m,
+       {-2.0, -0.5, -0.0, 0.0, 0.5, 0.99, 0.25, qnan},
+       {1.0, -1.0, 2.0, 0.5, -3.0, 4.0, -0.25, 1.0},
+       false},
+      {"atan",
+       UnaryOp::Atan,
+       {-1e200, -10.0, -1.0, 0.0, 1.0, 10.0, 1e200, inf},
+       {1.0, -1.0, 2.0, 3.0, -2.0, 0.5, 1.0, 1.0},
+       false},
+  };
+  for (const Case& c : cases) {
+    // Scalar (exercises Emitter::unary_pullback_into).
+    for (size_t i = 0; i < c.vals.size(); ++i) {
+      auto M = make([&](Builder& b) {
+        b.module().data_pool = {c.seeds[i]};
+        const ValueId p = b.param(Type::scalar());
+        const ValueId t = b.data(Type::scalar(), 0);
+        b.target_add(b.binary(BinaryOp::Mul, t, b.unary(c.op, p)));
+      });
+      same_on_jit(std::string("inline pb scalar ") + c.name + "[" +
+                      std::to_string(i) + "]",
+                  *M, {c.vals[i]});
+    }
+    // Vector (exercises VecLower::adj_unary_rule and inline_unary).
+    const int n = (int)c.vals.size();
+    auto Mv = make([&](Builder& b) {
+      b.module().data_pool = c.seeds;
+      const ValueId p = b.param(Type::vec(n));
+      const ValueId t = b.data(Type::vec(n), 0);
+      b.target_add(b.reduce(ReduceOp::Sum,
+                            b.binary(BinaryOp::Mul, t, b.unary(c.op, p))));
+    });
+    same_on_jit(std::string("inline pb vec ") + c.name, *Mv, c.vals);
+
+    // Block loop (exercises BlockGen inline_unary_pb fused SIMD path).
+    if (!c.skip_vec_block) {
+      constexpr int m = 64;
+      std::vector<double> mv(m), ms(m);
+      for (int i = 0; i < m; ++i) {
+        mv[(size_t)i] = c.vals[(size_t)(i % n)];
+        ms[(size_t)i] = c.seeds[(size_t)(i % n)];
+      }
+      auto Mb = make([&](Builder& b) {
+        b.module().data_pool = ms;
+        const ValueId p = b.param(Type::vec(m));
+        const ValueId t = b.data(Type::vec(m), 0);
+        const ValueId sum = b.for_loop(
+            b.constant_i32(0), b.constant_i32(m - 1), {b.constant(0.0)},
+            [&](ValueId i, const std::vector<ValueId>& acc) {
+              const ValueId pi = b.extract(p, {i});
+              const ValueId ti = b.extract(t, {i});
+              return std::vector<ValueId>{
+                  b.binary(BinaryOp::Add, acc[0],
+                           b.binary(BinaryOp::Mul, ti, b.unary(c.op, pi)))};
+            })[0];
+        b.target_add(sum);
+      });
+      same_on_jit(std::string("inline pb block ") + c.name, *Mb, mv);
+    }
+  }
+  // Pure-math kCallNoMem loop: verifies LICM/GVN stays bit-exact when
+  // pure math calls (lgamma, erfc, pow) sit inside a carried loop.
+  auto Ml = make([&](Builder& b) {
+    const ValueId p = b.param(Type::scalar());
+    const ValueId q = b.param(Type::scalar());
+    const auto out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(16), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& acc) {
+          const ValueId fi = b.cast(CastOp::ToF64, i);
+          const ValueId lg =
+              b.unary(UnaryOp::Lgamma, b.binary(BinaryOp::Add, p, fi));
+          const ValueId er = b.unary(
+              UnaryOp::Erfc, b.binary(BinaryOp::Mul, q, b.constant(0.1)));
+          const ValueId term = b.binary(BinaryOp::Add, lg, er);
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, acc[0], term)};
+        });
+    b.target_add(out[0]);
+  });
+  same_on_jit("nomem pure math loop", *Ml, {1.75, 0.4});
+}
+
 void test_cold_messages_and_errors() {
   // 1. Print with print_sink parity.
   {
@@ -1592,6 +1719,66 @@ void test_cold_messages_and_errors() {
   }
 }
 
+void test_inline_extremum_and_pow_pb() {
+  const double inf = std::numeric_limits<double>::infinity();
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> as = {-2.0, -0.0, +0.0, 1.5, qnan, qnan, 3.0, 1.0};
+  const std::vector<double> bs = {1.0, +0.0, -0.0, 1.5, 2.0, qnan, qnan, 1.0};
+  const std::vector<double> ts = {1.0, -2.0, 3.0, 0.5, -1.5, 2.0, 4.0, -0.5};
+  for (BinaryOp bo : {BinaryOp::Fmax, BinaryOp::Fmin}) {
+    for (uint8_t law : {uint8_t{0}, uint8_t{1}, uint8_t{3}}) {
+      for (size_t i = 0; i < as.size(); ++i) {
+        auto Ms = make([&](Builder& b) {
+          b.module().data_pool = {ts[i], bs[i]};
+          const ValueId p = b.param(Type::scalar());
+          const ValueId q =
+              law == 1 ? b.data(Type::scalar(), 1) : b.param(Type::scalar());
+          const ValueId t = b.data(Type::scalar(), 0);
+          b.target_add(b.binary(BinaryOp::Mul, t, b.binary(bo, p, q, law)));
+        });
+        same_on_jit(std::string("ext scalar ") +
+                        (bo == BinaryOp::Fmax ? "fmax" : "fmin") + " law=" +
+                        std::to_string(law) + "[" + std::to_string(i) + "]",
+                    *Ms,
+                    law == 1 ? std::vector<double>{as[i]}
+                             : std::vector<double>{as[i], bs[i]});
+      }
+    }
+    const int n = (int)as.size();
+    auto Mv = make([&](Builder& b) {
+      b.module().data_pool = ts;
+      const ValueId p = b.param(Type::vec(n));
+      const ValueId q = b.param(Type::vec(n));
+      const ValueId t = b.data(Type::vec(n), 0);
+      b.target_add(b.reduce(ReduceOp::Sum,
+                            b.binary(BinaryOp::Mul, t, b.binary(bo, p, q, 3))));
+    });
+    std::vector<double> both = as;
+    both.insert(both.end(), bs.begin(), bs.end());
+    same_on_jit(
+        std::string("ext vec ") + (bo == BinaryOp::Fmax ? "fmax" : "fmin"), *Mv,
+        both);
+  }
+  // Scalar Pow pullback edges incl. a == 0, subnormal, and ca == cb aliasing.
+  const std::pair<double, double> pcases[] = {{2.0, 3.0},  {0.5, 2.0},
+                                              {0.0, 2.0},  {1e-300, 2.0},
+                                              {1.5, -1.0}, {3.0, inf}};
+  for (size_t i = 0; i < std::size(pcases); ++i) {
+    auto Mp = make([&](Builder& b) {
+      const ValueId p = b.param(Type::scalar());
+      const ValueId q = b.param(Type::scalar());
+      b.target_add(b.binary(BinaryOp::Pow, p, q));
+    });
+    same_on_jit("scalar pow pb[" + std::to_string(i) + "]", *Mp,
+                {pcases[i].first, pcases[i].second});
+  }
+  auto Malias = make([&](Builder& b) {
+    const ValueId p = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Pow, p, p));
+  });
+  same_on_jit("scalar pow pb alias", *Malias, {2.5});
+}
+
 }  // namespace
 
 int main() {
@@ -1619,6 +1806,8 @@ int main() {
       {"while_parallel_yield_wide", test_while_parallel_yield_wide},
       {"rng_and_non_fill_once_arg", test_rng_and_non_fill_once_arg},
       {"cold_messages_and_errors", test_cold_messages_and_errors},
+      {"inline_unary_pullback_edges", test_inline_unary_pullback_edges},
+      {"inline_extremum_and_pow_pb", test_inline_extremum_and_pow_pb},
   };
   for (const auto& c : cases) {
     const int before = failures;

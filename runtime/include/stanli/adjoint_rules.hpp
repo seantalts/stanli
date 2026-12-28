@@ -130,10 +130,8 @@ inline void extremum_rule(bool maximum, uint8_t law, double t, double x,
 // draw rather than accept a finite gradient computed from nothing.
 inline void fabs_rule(double t, double x, double& adj_a) {
   // As selects rather than branches, so that a loop of these vectorizes.
-  adj_a = std::isnan(x) ? std::numeric_limits<double>::quiet_NaN()
-          : x > 0.0     ? adj_a + t
-          : x < 0.0     ? adj_a - t
-                        : adj_a;
+  ScalarPbOps o;
+  adj_a = fabs_pullback_ops(o, adj_a, x, t);
 }
 
 // rev/fun/softmax.hpp for a Matrix<var> argument: in_adj += p * (out_adj -

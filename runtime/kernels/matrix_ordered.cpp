@@ -753,7 +753,9 @@ void oprobit_fwd(KernelCtx& ctx) {
   // The cumulative probabilities, a chunk of elements at a time, from
   // std_normal_lcdf.hpp (Stan Math's value and dncdf derivative).
   constexpr int64_t kChunk = 64;
-  double xs[2 * kChunk], vs[2 * kChunk], ds[2 * kChunk];
+  alignas(64) double xs[2 * kChunk], vs[2 * kChunk], ds[2 * kChunk];
+  alignas(64) double diff_buf[kChunk], em_buf[kChunk], neg_em_buf[kChunk],
+      log_buf[kChunk];
   double value = 0;
   for (int64_t i0 = 0; i0 < n; i0 += kChunk) {
     const int64_t i1 = std::min(n, i0 + kChunk);
@@ -772,7 +774,35 @@ void oprobit_fwd(KernelCtx& ctx) {
     }
     std_normal_lcdf_val_deriv_block(xs, vs, need_grad ? ds : nullptr,
                                     static_cast<int>(m));
+    // Collect interior diffs (lower - upper) for batched expm1 + log.
+    int64_t mi = 0, n_int = 0;
+    for (int64_t i = i0; i < i1; ++i) {
+      const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
+      if (outcome == 1 || outcome == width + 1) {
+        ++mi;
+        continue;
+      }
+      double upper = vs[mi], lower = vs[mi + 1];
+      if (upper - lower < 1e-8 && xs[mi] > xs[mi + 1]) [[unlikely]] {
+        // Preserve accurate interval log-probability/gradients when closely
+        // spaced cutpoints suffer cancellation after block rounding.
+        upper =
+            std_normal_lcdf_val_deriv(xs[mi], need_grad ? &ds[mi] : nullptr);
+        lower = std_normal_lcdf_val_deriv(xs[mi + 1],
+                                          need_grad ? &ds[mi + 1] : nullptr);
+        vs[mi] = upper;
+        vs[mi + 1] = lower;
+      }
+      diff_buf[n_int++] = lower - upper;
+      mi += 2;
+    }
+    if (n_int > 0) {
+      block_math::block_expm1(diff_buf, em_buf, static_cast<int>(n_int));
+      for (int64_t k = 0; k < n_int; ++k) neg_em_buf[k] = -em_buf[k];
+      block_math::block_log(neg_em_buf, log_buf, static_cast<int>(n_int));
+    }
     m = 0;
+    int64_t ki = 0;
     for (int64_t i = i0; i < i1; ++i) {
       double* state = need_grad ? (ctx.scratch + 4 * i) : nullptr;
       const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
@@ -782,22 +812,28 @@ void oprobit_fwd(KernelCtx& ctx) {
         ++m;
         continue;
       }
-      double upper = vs[m], lower = vs[m + 1];
-      double d_upper = state ? ds[m] : 0.0;
-      double d_lower = state ? ds[m + 1] : 0.0;
-      if (upper - lower < 1e-8 && xs[m] > xs[m + 1]) [[unlikely]] {
-        // Preserve accurate interval log-probability/gradients when closely
-        // spaced cutpoints suffer cancellation after block rounding.
-        upper = std_normal_lcdf_val_deriv(xs[m], state ? &d_upper : nullptr);
-        lower =
-            std_normal_lcdf_val_deriv(xs[m + 1], state ? &d_lower : nullptr);
-      }
-      value += stan::math::log_diff_exp(upper, lower);
-      if (state) {
-        state[0] = d_upper;
-        state[1] = d_lower;
-        state[2] = std::expm1(lower - upper);
-        state[3] = std::expm1(upper - lower);
+      const double upper = vs[m], lower = vs[m + 1];
+      const double d = diff_buf[ki], em = em_buf[ki], lg = log_buf[ki];
+      ++ki;
+      // Keep log(-expm1(d)) and -em / (1 + em) strictly inside (-ln(2), -1e-8]
+      // where em in (-0.5, 0) avoids both near-zero and near-(-1) cancellation.
+      if (std::isfinite(d) && d > -0.693 && d <= -1e-8 && em > -0.5 &&
+          em < 0.0 && std::isfinite(lg)) {
+        value += upper + lg;
+        if (state) {
+          state[0] = ds[m];
+          state[1] = ds[m + 1];
+          state[2] = em;
+          state[3] = -em / (1.0 + em);
+        }
+      } else {
+        value += stan::math::log_diff_exp(upper, lower);
+        if (state) {
+          state[0] = ds[m];
+          state[1] = ds[m + 1];
+          state[2] = std::expm1(lower - upper);
+          state[3] = std::expm1(upper - lower);
+        }
       }
       m += 2;
     }
@@ -1659,13 +1695,15 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
   const int64_t N_instances = row_vec ? n_y : rows;
   const int* y_data = ctx.idata;
   const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-  std::vector<int> y_vec(y_data, y_data + layout.n_outcomes);
+  auto make_y_vec = [&] {
+    return std::vector<int>(y_data, y_data + layout.n_outcomes);
+  };
   if (scalar_y)
     stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
                                           y_data[0], N_instances);
-  else
+  else if (layout.n_outcomes != N_instances)
     stanli::checks::check_consistent_size(fn, "Vector of dependent variables",
-                                          y_vec, N_instances);
+                                          make_y_vec(), N_instances);
   const CMapM x_val(ctx.in[0].data, rows, cols);
   const CMapV alpha_val(ctx.in[1].data, ctx.in[1].len);
   const int64_t beta_rows =
@@ -1680,31 +1718,56 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
     if (need_grad) *s.connected = 0.0;
     return;
   }
-  with_glm_integer(y_vec, scalar_y, [&](const auto& outcome) {
-    stanli::checks::check_bounded(fn, "categorical outcome out of support",
-                                  outcome, 1, classes);
-  });
+  bool y_ok = true;
+  for (int64_t i = 0; i < layout.n_outcomes; ++i)
+    y_ok = y_ok && y_data[i] >= 1 && y_data[i] <= classes;
+  if (!y_ok) [[unlikely]] {
+    std::vector<int> y_vec = make_y_vec();
+    with_glm_integer(y_vec, scalar_y, [&](const auto& outcome) {
+      stanli::checks::check_bounded(fn, "categorical outcome out of support",
+                                    outcome, 1, classes);
+    });
+  }
   if (propto && active_mask == 0) {
     s.value = 0.0;
     if (need_grad) *s.connected = 0.0;
     return;
   }
-  const Eigen::MatrixXd x_mat = x_val;
-  const Eigen::MatrixXd beta_mat = beta_val;
-  const auto alpha_row = alpha_val.transpose();
   const int64_t x_rows = row_vec ? 1 : rows;
-  Eigen::ArrayXXd lin =
-      cols > 0 ? Eigen::ArrayXXd((x_mat * beta_mat).rowwise() + alpha_row)
-               : Eigen::ArrayXXd(alpha_row.array().replicate(x_rows, 1));
-  Eigen::ArrayXd lin_max = lin.rowwise().maxCoeff();
+  const size_t rc = static_cast<size_t>(x_rows * classes);
+  const size_t xr = static_cast<size_t>(x_rows);
+  ScratchMark mark(ctx_scratch(ctx));
+  using Arr2DMap = Eigen::Map<Eigen::ArrayXXd, Eigen::Aligned16>;
+  using Arr1DMap = Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16>;
+  using MatDMap = Eigen::Map<MatD, Eigen::Aligned16>;
+  MatDMap x_mat(mark.alloc<double>(static_cast<size_t>(rows * cols)), rows,
+                cols);
+  MatDMap beta_mat(mark.alloc<double>(static_cast<size_t>(beta_rows * classes)),
+                   beta_rows, classes);
+  if (rows * cols > 0) std::copy_n(x_val.data(), rows * cols, x_mat.data());
+  if (beta_rows * classes > 0)
+    std::copy_n(beta_val.data(), beta_rows * classes, beta_mat.data());
+  const auto alpha_row = alpha_val.transpose();
+  Arr2DMap lin(mark.alloc<double>(rc), x_rows, classes);
+  Arr2DMap exp_lin(mark.alloc<double>(rc), x_rows, classes);
+  Arr1DMap lin_max(mark.alloc<double>(xr), x_rows);
+  Arr1DMap inv_sum_exp_lin(mark.alloc<double>(xr), x_rows);
+  if (cols > 0) {
+    MatDMap prod(mark.alloc<double>(rc), x_rows, classes);
+    prod.noalias() = x_mat * beta_mat;
+    lin = (prod.rowwise() + alpha_row).array();
+  } else {
+    lin = alpha_row.array().replicate(x_rows, 1);
+  }
+  lin_max = lin.rowwise().maxCoeff();
   using std::exp;
-  Eigen::ArrayXXd exp_lin = exp(lin.colwise() - lin_max);
-  Eigen::ArrayXd inv_sum_exp_lin = 1 / exp_lin.rowwise().sum();
+  exp_lin = exp(lin.colwise() - lin_max);
+  inv_sum_exp_lin = 1 / exp_lin.rowwise().sum();
   double logp = inv_sum_exp_lin.log().sum() - lin_max.sum();
   if (row_vec) logp *= static_cast<double>(N_instances);
   for (int64_t i = 0; i < N_instances; ++i) {
     const int yi = (scalar_y ? y_data[0] : y_data[i]) - 1;
-    logp += row_vec ? lin(0, yi) : lin(i, yi);
+    logp += lin(row_vec ? 0 : i, yi);
   }
   if (!std::isfinite(logp)) {
     stanli::checks::check_finite(fn, "Weight vector", beta_val);
@@ -1714,8 +1777,11 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
   if (need_grad) {
     const double scale = row_vec ? static_cast<double>(N_instances) : 1.0;
     if (cols > 0 && (active_mask & 1u)) {
+      const size_t xcols = static_cast<size_t>(x_rows * cols);
       Eigen::Map<Eigen::ArrayXXd> dx(s.buf[0], x_rows, cols);
-      Eigen::ArrayXXd beta_y = Eigen::ArrayXXd::Zero(x_rows, cols);
+      Arr2DMap beta_y(mark.alloc<double>(xcols), x_rows, cols);
+      Arr2DMap ebt(mark.alloc<double>(xcols), x_rows, cols);
+      beta_y.setZero();
       for (int64_t i = 0; i < N_instances; ++i) {
         const auto col =
             beta_mat.col((scalar_y ? y_data[0] : y_data[i]) - 1).transpose();
@@ -1724,25 +1790,23 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
         else
           beta_y.row(i) = col.array();
       }
-      dx =
-          beta_y - (exp_lin.matrix() * beta_mat.transpose()).array().colwise() *
-                       inv_sum_exp_lin * scale;
+      ebt.matrix().noalias() = exp_lin.matrix() * beta_mat.transpose();
+      dx = beta_y - ebt.colwise() * inv_sum_exp_lin * scale;
     }
     if (active_mask & 6u) {
-      Eigen::ArrayXXd neg_softmax = exp_lin.colwise() * -inv_sum_exp_lin;
+      exp_lin.colwise() *= -inv_sum_exp_lin;
       if (active_mask & 2u) {
         Eigen::Map<VecD> da(s.buf[1], classes);
-        da = neg_softmax.colwise().sum().transpose() * scale;
+        da = exp_lin.colwise().sum().transpose() * scale;
         for (int64_t i = 0; i < N_instances; ++i)
           da[(scalar_y ? y_data[0] : y_data[i]) - 1] += 1.0;
       }
       if (active_mask & 4u && cols > 0) {
         Eigen::Map<MatD> db(s.buf[2], cols, classes);
-        MatD beta_deriv = x_mat.transpose() * neg_softmax.matrix() * scale;
+        db.noalias() = (x_mat.transpose() * exp_lin.matrix()) * scale;
         for (int64_t i = 0; i < N_instances; ++i)
-          beta_deriv.col((scalar_y ? y_data[0] : y_data[i]) - 1) +=
+          db.col((scalar_y ? y_data[0] : y_data[i]) - 1) +=
               x_mat.row(row_vec ? 0 : i).transpose();
-        db = std::move(beta_deriv);
       }
     }
     s.deposited = true;
@@ -1932,9 +1996,14 @@ constexpr double kOlglmLocationScratch = 2.0;
   constexpr int64_t kStackCols = 16;
   alignas(64) double loc[kChunk];
   alignas(64) double dloc_tile[kChunk];
-  alignas(64) double db_buf[kStackCols];
+  alignas(64) double db_stack[kStackCols];
   alignas(64) double cut_stack[6][kStackCuts];
   ScratchMark scratch(ctx_scratch(ctx));
+  double* db_buf =
+      want_dbeta ? ((cols <= kStackCols)
+                        ? db_stack
+                        : scratch.alloc<double>(static_cast<size_t>(cols)))
+                 : nullptr;
   const auto nc = static_cast<size_t>(n_cuts);
   auto cut_buf = [&](int idx, bool need = true) -> double* {
     return need ? ((n_cuts <= kStackCuts) ? cut_stack[idx]
@@ -2055,7 +2124,7 @@ void olglm_fwd(KernelCtx& ctx) {
   const bool want_dloc = need_grad && ((active_mask & 3u) != 0);
   const bool want_dbeta = need_grad && ((active_mask & 2u) != 0);
   const bool want_dcuts = need_grad && ((active_mask & 4u) != 0);
-  if ((active_mask & 1u) == 0 && cols <= 16) {
+  if ((active_mask & 1u) == 0) {
     double logp = 0.0;
     if (olglm_tiled_inactive_x(ctx, rows, cols, y, scalar_y, cut, n_cuts,
                                want_dbeta, want_dcuts, logp)) {

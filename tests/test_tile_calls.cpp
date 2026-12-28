@@ -5,6 +5,7 @@
 // both forms on random and edge inputs and compares bits.
 #include <stanli/kernel_types.hpp>
 #include <stanli/optable.hpp>
+#include <stanli/stanli_jit.h>
 
 #include <cmath>
 #include <cstdint>
@@ -62,9 +63,13 @@ bool is_block_math_unary(uint16_t opcode) {
     case stanli::OP_TANHV:
     case stanli::OP_DIGAMMA:
     case stanli::OP_EXPM1:
+    case stanli::OP_LOG1P:
+    case stanli::OP_LOG1M_EXP:
     case stanli::OP_ERF:
     case stanli::OP_ERFC:
     case stanli::OP_LOG1P_EXP:
+    case stanli::OP_LOG_INV_LOGIT:
+    case stanli::OP_LOG1M_INV_LOGIT:
     case stanli::OP_SIN:
     case stanli::OP_COS:
     case stanli::OP_TAN:
@@ -234,10 +239,384 @@ void test_unary_kernels() {
   check(equal >= 20, "most scalar unary kernels match bitwise");
 }
 
+void test_block_unary_edge_and_inplace() {
+  using namespace stanli;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  auto run_fwd_1 = [](const Kernel* k, double x, uint8_t variant = 0) {
+    double out = 0.0;
+    KernelCtx ctx;
+    ctx.variant = variant;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{&x, 1};
+    ctx.out = Desc{&out, 1};
+    k->forward(ctx);
+    return out;
+  };
+  // OP_LOG1P must still throw domain_error on x < -1.0 when batched (n >= 16).
+  {
+    const Kernel* k = find_kernel(OP_LOG1P);
+    std::vector<double> x(20, 0.25), out(20, 0.0);
+    x[17] = -1.5;
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{x.data(), 20};
+    ctx.out = Desc{out.data(), 20};
+    check(attempt([&] { k->forward(ctx); }).threw,
+          "OP_LOG1P batched throws on x < -1");
+  }
+  // In-place (in == out) and edge values for newly vectorized unary kernels.
+  for (uint16_t op : {OP_INV_LOGIT, OP_LOG_INV_LOGIT, OP_LOG1M_INV_LOGIT}) {
+    const Kernel* k = find_kernel(op);
+    std::vector<double> buf(70);
+    for (size_t i = 0; i < buf.size(); ++i) buf[i] = -35.0 + 1.0 * i;
+    buf[0] = -inf;
+    buf[1] = inf;
+    buf[2] = -0.0;
+    buf[3] = 0.0;
+    buf[4] = 800.0;
+    buf[5] = -800.0;
+    buf[6] = qnan;
+    std::vector<double> want(buf.size());
+    for (size_t i = 0; i < buf.size(); ++i) want[i] = run_fwd_1(k, buf[i]);
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{buf.data(), (int64_t)buf.size()};
+    ctx.out = Desc{buf.data(), (int64_t)buf.size()};
+    k->forward(ctx);
+    bool ok = true;
+    for (size_t i = 0; i < buf.size(); ++i)
+      ok = ok && close_value(buf[i], want[i]);
+    check(ok, "in-place edge parity for unary op " + std::to_string(op));
+  }
+  // OP_INV_LOGIT kUnaryScalarExact stays bitwise-equal to scalar.
+  {
+    const Kernel* k = find_kernel(OP_INV_LOGIT);
+    std::vector<double> x(32), out(32, 0.0);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = -8.0 + 0.5 * i;
+    KernelCtx ctx;
+    ctx.variant = kUnaryScalarExact;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{x.data(), 32};
+    ctx.out = Desc{out.data(), 32};
+    k->forward(ctx);
+    bool ok = true;
+    for (size_t i = 0; i < x.size(); ++i)
+      ok = ok && same_value(out[i], run_fwd_1(k, x[i], kUnaryScalarExact));
+    check(ok, "OP_INV_LOGIT kUnaryScalarExact bitwise parity");
+  }
+  // OP_LOG1M_EXP: all-lo, all-hi, and mixed/edge chunks (in-place safe).
+  {
+    const Kernel* k = find_kernel(OP_LOG1M_EXP);
+    std::vector<double> x(192);
+    for (int i = 0; i < 64; ++i) x[(size_t)i] = -1.0 - 0.5 * i;  // all-lo
+    for (int i = 0; i < 64; ++i) x[64 + (size_t)i] = -0.01 - 0.005 * i;  // hi
+    for (int i = 0; i < 64; ++i) x[128 + (size_t)i] = -0.5 - 0.01 * i;
+    x[128] = 0.0;
+    x[129] = 1.0;
+    x[130] = -1000.0;
+    x[131] = -inf;
+    x[132] = qnan;
+    std::vector<double> want(x.size());
+    for (size_t i = 0; i < x.size(); ++i) want[i] = run_fwd_1(k, x[i]);
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{x.data(), (int64_t)x.size()};
+    ctx.out = Desc{x.data(), (int64_t)x.size()};
+    k->forward(ctx);
+    bool ok = true;
+    for (size_t i = 0; i < x.size(); ++i) ok = ok && close_value(x[i], want[i]);
+    check(ok, "OP_LOG1M_EXP lo/hi/mixed/edge in-place parity");
+  }
+}
+
+void test_log_mix_kernels() {
+  using namespace stanli;
+  // OP_LOG_MIX_VEC: arrays=3, width=24 (with theta[0]==0), arrays=0, bad theta.
+  {
+    const Kernel* k = find_kernel(OP_LOG_MIX_VEC);
+    const int64_t arrays = 3, width = 24;
+    std::vector<double> theta((size_t)width, 1.0 / (double)(width - 1));
+    theta[0] = 0.0;
+    std::vector<double> lam((size_t)(arrays * width));
+    for (size_t i = 0; i < lam.size(); ++i) lam[i] = -2.0 + 0.1 * (double)i;
+    int idata[2] = {(int)arrays, (int)width};
+    double out = 0.0;
+    ScratchArena arena;
+    EvalState state;
+    state.work = &arena;
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.in[0] = Desc{theta.data(), width};
+    ctx.in[1] = Desc{lam.data(), arrays * width};
+    ctx.out = Desc{&out, 1};
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    ctx.eval_state = &state;
+    k->forward(ctx);
+    double want = 0.0;
+    for (int64_t m = 0; m < arrays; ++m) {
+      double mx = -std::numeric_limits<double>::infinity();
+      for (int64_t n = 1; n < width; ++n)
+        mx = std::max(
+            mx, lam[(size_t)(m * width + n)] + std::log(theta[(size_t)n]));
+      double s = 0.0;
+      for (int64_t n = 1; n < width; ++n)
+        s += std::exp(lam[(size_t)(m * width + n)] +
+                      std::log(theta[(size_t)n]) - mx);
+      want += mx + std::log(s);
+    }
+    check(close_value(out, want), "OP_LOG_MIX_VEC zero-theta parity");
+    idata[0] = 0;
+    ctx.in[1] = Desc{nullptr, 0};
+    out = 99.0;
+    k->forward(ctx);
+    check(out == 0.0, "OP_LOG_MIX_VEC arrays=0 returns 0");
+    theta[1] = 1.5;
+    idata[0] = (int)arrays;
+    ctx.in[1] = Desc{lam.data(), arrays * width};
+    check(attempt([&] { k->forward(ctx); }).threw,
+          "OP_LOG_MIX_VEC throws on theta > 1");
+  }
+  // OP_SPECIAL_ELEMENTWISE log_mix fwd+bwd across >1 kMixBlockChunk (n=70).
+  {
+    const Kernel* k = find_kernel(OP_SPECIAL_ELEMENTWISE);
+    const int64_t n = 70;
+    int idata[1] = {STANLI_JIT_SPECIAL_LOG_MIX};
+    std::vector<double> a((size_t)n), b((size_t)n), c((size_t)n),
+        out((size_t)n, 0.0), dout((size_t)n), ga((size_t)n, 0.0),
+        gb((size_t)n, 0.0), gc((size_t)n, 0.0);
+    for (int64_t i = 0; i < n; ++i) {
+      a[(size_t)i] = 0.1 + 0.01 * (double)i;
+      b[(size_t)i] = -3.0 + 0.07 * (double)i;
+      c[(size_t)i] = -1.5 - 0.03 * (double)i;
+      dout[(size_t)i] = 0.25 + 0.01 * (double)i;
+    }
+    a[65] = 0.0;  // boundary fallback lane in second chunk
+    KernelCtx ctx;
+    ctx.n_in = 3;
+    ctx.in[0] = Desc{a.data(), n};
+    ctx.in[1] = Desc{b.data(), n};
+    ctx.in[2] = Desc{c.data(), n};
+    ctx.out = Desc{out.data(), n};
+    ctx.idata = idata;
+    ctx.n_idata = 1;
+    k->forward(ctx);
+    ctx.out_adj_vec = Desc{dout.data(), n};
+    ctx.in_adj[0] = Desc{ga.data(), n};
+    ctx.in_adj[1] = Desc{gb.data(), n};
+    ctx.in_adj[2] = Desc{gc.data(), n};
+    k->backward(ctx);
+    bool ok = true;
+    for (int64_t i = 0; i < n; ++i) {
+      double y1 = 0.0, g1[3] = {0.0, 0.0, 0.0};
+      KernelCtx sctx;
+      sctx.n_in = 3;
+      sctx.in[0] = Desc{&a[(size_t)i], 1};
+      sctx.in[1] = Desc{&b[(size_t)i], 1};
+      sctx.in[2] = Desc{&c[(size_t)i], 1};
+      sctx.out = Desc{&y1, 1};
+      sctx.idata = idata;
+      sctx.n_idata = 1;
+      k->forward(sctx);
+      sctx.out_adj_vec = Desc{&dout[(size_t)i], 1};
+      sctx.in_adj[0] = Desc{&g1[0], 1};
+      sctx.in_adj[1] = Desc{&g1[1], 1};
+      sctx.in_adj[2] = Desc{&g1[2], 1};
+      k->backward(sctx);
+      ok = ok && close_value(out[(size_t)i], y1) &&
+           close_value(ga[(size_t)i], g1[0]) &&
+           close_value(gb[(size_t)i], g1[1]) &&
+           close_value(gc[(size_t)i], g1[2]);
+    }
+    check(ok, "OP_SPECIAL_ELEMENTWISE log_mix fwd+bwd n=70 parity");
+  }
+}
+
+void test_vectorized_special_and_softmax() {
+  using namespace stanli;
+  const double qnan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  // softmax and log_softmax: n=70 (multi-chunk, in-place safe) + non-finite.
+  for (uint16_t op : {OP_SOFTMAX, OP_LOG_SOFTMAX}) {
+    const Kernel* k = find_kernel(op);
+    std::vector<double> x(70), ref(70, 0.0), got(70, 0.0);
+    double mx = -inf;
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = -3.0 + 0.1 * (double)i;
+      mx = std::max(mx, x[i]);
+    }
+    double sum_e = 0.0;
+    for (size_t i = 0; i < x.size(); ++i) sum_e += std::exp(x[i] - mx);
+    for (size_t i = 0; i < x.size(); ++i)
+      ref[i] = op == OP_SOFTMAX ? std::exp(x[i] - mx) / sum_e
+                                : (x[i] - mx) - std::log(sum_e);
+    got = x;
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{got.data(), (int64_t)got.size()};
+    ctx.out = Desc{got.data(), (int64_t)got.size()};
+    k->forward(ctx);
+    bool ok = true;
+    for (size_t i = 0; i < x.size(); ++i)
+      ok = ok && close_value(got[i], ref[i]);
+    check(ok, "in-place n=70 parity for op " + std::to_string(op));
+    got[13] = inf;
+    ctx.in[0] = Desc{got.data(), (int64_t)got.size()};
+    ctx.out = Desc{ref.data(), (int64_t)ref.size()};
+    k->forward(ctx);
+    const bool nf_ok =
+        op == OP_SOFTMAX
+            ? (std::isnan(ref[0]) || (ref[0] == 0.0 && ref[13] == 1.0))
+            : (ref[0] == -inf && std::isnan(ref[13]));
+    check(nf_ok, "non-finite fallback for op " + std::to_string(op));
+    // Dominant-logit regression: [0, -37, ..., -37] (70 elements) must preserve
+    // all 69 small terms rather than swamping them into 1.0.
+    if (op == OP_LOG_SOFTMAX) {
+      std::vector<double> dom(70, -37.0), dout(70, 0.0);
+      dom[0] = 0.0;
+      ctx.in[0] = Desc{dom.data(), (int64_t)dom.size()};
+      ctx.out = Desc{dout.data(), (int64_t)dout.size()};
+      k->forward(ctx);
+      const double tail_sum = 69.0 * std::exp(-37.0);
+      const double want0 = -std::log1p(tail_sum);
+      check(dout[0] < 0.0 &&
+                std::fabs(dout[0] - want0) <= 1e-12 * std::fabs(want0),
+            "OP_LOG_SOFTMAX dominant-logit preserves small terms");
+    }
+  }
+  // OP_LSE2 and OP_LOG_DIFF_EXP: contiguous n=70 (incl. near-equal, -inf, NaN)
+  // + in-place, compared against scalar len=1 path.
+  for (uint16_t op : {OP_LSE2, OP_LOG_DIFF_EXP}) {
+    const Kernel* k = find_kernel(op);
+    std::vector<double> a(70), b(70), got(70, 0.0), want(70, 0.0);
+    for (size_t i = 0; i < a.size(); ++i) {
+      a[i] = 2.0 + 0.05 * (double)i;
+      b[i] = op == OP_LOG_DIFF_EXP ? (a[i] - 1.2 - 0.02 * (double)i)
+                                   : (-1.0 + 0.08 * (double)i);
+    }
+    if (op == OP_LOG_DIFF_EXP) {
+      b[0] = a[0] - 1e-6;  // near-equal cancellation guard
+      b[1] = a[1];         // exact equal -> -inf
+      b[2] = -inf;
+      a[3] = inf;
+      b[4] = qnan;
+      b[5] = a[5] - 800.0;
+    } else {
+      a[0] = -inf;
+      b[1] = inf;
+      b[2] = qnan;
+      a[3] = 800.0;
+      b[3] = 800.0;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+      KernelCtx sctx;
+      sctx.n_in = 2;
+      sctx.in[0] = Desc{&a[i], 1};
+      sctx.in[1] = Desc{&b[i], 1};
+      sctx.out = Desc{&want[i], 1};
+      k->forward(sctx);
+    }
+    got = a;
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.in[0] = Desc{got.data(), (int64_t)got.size()};
+    ctx.in[1] = Desc{b.data(), (int64_t)b.size()};
+    ctx.out = Desc{got.data(), (int64_t)got.size()};
+    k->forward(ctx);
+    bool ok = true;
+    for (size_t i = 0; i < a.size(); ++i)
+      ok = ok && close_value(got[i], want[i]);
+    check(ok, "in-place edge parity for binary op " + std::to_string(op));
+  }
+  // tanhv_bwd n=70 (incl. large |x| > 350 and NaN).
+  {
+    const Kernel* k = find_kernel(OP_TANHV);
+    std::vector<double> x(70), dout(70), got(70, 0.0), want(70, 0.0);
+    for (size_t i = 0; i < x.size(); ++i) {
+      x[i] = -3.5 + 0.1 * (double)i;
+      dout[i] = 0.25 + 0.03 * (double)i;
+    }
+    x[0] = 400.0;
+    x[1] = -400.0;
+    x[2] = inf;
+    x[3] = qnan;
+    for (size_t i = 0; i < x.size(); ++i) {
+      const double c = std::cosh(x[i]);
+      want[i] = dout[i] / (c * c);
+    }
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{x.data(), (int64_t)x.size()};
+    ctx.out_adj_vec = Desc{dout.data(), (int64_t)dout.size()};
+    ctx.in_adj[0] = Desc{got.data(), (int64_t)got.size()};
+    ctx.out = Desc{x.data(), (int64_t)x.size()};
+    k->backward(ctx);
+    bool ok = true;
+    for (size_t i = 0; i < x.size(); ++i)
+      ok = ok && close_value(got[i], want[i]);
+    check(ok, "OP_TANHV backward n=70 edge parity");
+  }
+  // OP_LOG_MIX_VEC backward width=24 with theta[0]==0 (must never yield NaN).
+  {
+    const Kernel* k = find_kernel(OP_LOG_MIX_VEC);
+    const int64_t arrays = 2, width = 24;
+    std::vector<double> theta((size_t)width, 1.0 / (double)(width - 1));
+    theta[0] = 0.0;
+    std::vector<double> lam((size_t)(arrays * width));
+    for (size_t i = 0; i < lam.size(); ++i) lam[i] = -1.5 + 0.1 * (double)i;
+    lam[0] = 1000.0;  // extreme lambda at theta[0]==0
+    std::vector<double> g_th((size_t)width, 0.0),
+        g_lam((size_t)(arrays * width), 0.0), want_th((size_t)width, 0.0);
+    int idata[2] = {(int)arrays, (int)width};
+    double out = 0.0;
+    ScratchArena arena;
+    EvalState state;
+    state.work = &arena;
+    KernelCtx ctx;
+    ctx.n_in = 2;
+    ctx.in[0] = Desc{theta.data(), width};
+    ctx.in[1] = Desc{lam.data(), arrays * width};
+    ctx.in_adj[0] = Desc{g_th.data(), width};
+    ctx.in_adj[1] = Desc{g_lam.data(), arrays * width};
+    ctx.out = Desc{&out, 1};
+    ctx.out_adj = 1.5;
+    ctx.idata = idata;
+    ctx.n_idata = 2;
+    ctx.eval_state = &state;
+    k->backward(ctx);
+    bool ok = std::isfinite(g_lam[0]) && g_lam[0] == 0.0;
+    for (int64_t a = 0; a < arrays; ++a) {
+      double mx = -inf;
+      for (int64_t m = 1; m < width; ++m)
+        mx = std::max(
+            mx, std::log(theta[(size_t)m]) + lam[(size_t)(a * width + m)]);
+      double sum_e = 0.0;
+      for (int64_t m = 1; m < width; ++m)
+        sum_e += std::exp(std::log(theta[(size_t)m]) +
+                          lam[(size_t)(a * width + m)] - mx);
+      const double lp = mx + std::log(sum_e);
+      for (int64_t m = 0; m < width; ++m) {
+        want_th[(size_t)m] += 1.5 * std::exp(lam[(size_t)(a * width + m)] - lp);
+        if (m == 0) continue;
+        const double wt = 1.5 * std::exp(std::log(theta[(size_t)m]) +
+                                         lam[(size_t)(a * width + m)] - lp);
+        ok = ok && close_value(g_lam[(size_t)(a * width + m)], wt);
+      }
+    }
+    for (int64_t m = 0; m < width; ++m)
+      ok = ok && close_value(g_th[(size_t)m], want_th[(size_t)m]);
+    check(ok, "OP_LOG_MIX_VEC backward width=24 zero-theta extreme parity");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_unary_kernels();
+  test_block_unary_edge_and_inplace();
+  test_log_mix_kernels();
+  test_vectorized_special_and_softmax();
   if (failures) {
     std::printf("%d of %d checks failed\n", failures, checks);
     return 1;

@@ -127,55 +127,52 @@ STANLI_CDF_ALWAYS_INLINE void with_real_check(const RealSpan& s,
     check(Eigen::Map<const Eigen::VectorXd>(s.data, s.len));
 }
 
-STANLI_BLOCK_NOINLINE void chk_pos_finite_slow(const char* fn, const char* name,
-                                               const RealSpan& s) {
-  with_real_check(s, [&](const auto& v) {
-    stanli::checks::check_positive_finite(fn, name, v);
-  });
-}
+#define STANLI_DEF_REAL_CHECK(fn_name, check_expr, fast_cond)                 \
+  STANLI_BLOCK_NOINLINE void fn_name##_slow(const char* fn, const char* name, \
+                                            const RealSpan& s) {              \
+    with_real_check(s, [&](const auto& v) { check_expr; });                   \
+  }                                                                           \
+  inline void fn_name(const char* fn, const char* name, const RealSpan& s) {  \
+    if (s.is_scalar() && (fast_cond)) return;                                 \
+    fn_name##_slow(fn, name, s);                                              \
+  }
 
-inline void chk_pos_finite(const char* fn, const char* name,
-                           const RealSpan& s) {
-  if (s.is_scalar() && s.data[0] > 0.0 && std::isfinite(s.data[0])) return;
-  chk_pos_finite_slow(fn, name, s);
-}
+STANLI_DEF_REAL_CHECK(chk_pos_finite,
+                      stanli::checks::check_positive_finite(fn, name, v),
+                      s.data[0] > 0.0 && std::isfinite(s.data[0]))
+STANLI_DEF_REAL_CHECK(chk_nonneg,
+                      stanli::checks::check_nonnegative(fn, name, v),
+                      s.data[0] >= 0.0)
+STANLI_DEF_REAL_CHECK(chk_pos, stanli::checks::check_positive(fn, name, v),
+                      s.data[0] > 0.0)
+STANLI_DEF_REAL_CHECK(chk_finite, stanli::checks::check_finite(fn, name, v),
+                      std::isfinite(s.data[0]))
+STANLI_DEF_REAL_CHECK(chk_not_nan, stanli::checks::check_not_nan(fn, name, v),
+                      !std::isnan(s.data[0]))
+#undef STANLI_DEF_REAL_CHECK
 
-STANLI_BLOCK_NOINLINE void chk_nonneg_slow(const char* fn, const char* name,
-                                           const RealSpan& s) {
-  with_real_check(s, [&](const auto& v) {
-    stanli::checks::check_nonnegative(fn, name, v);
-  });
-}
+#define STANLI_DEF_INT_CHECK(fn_name, check_expr, fast_cond)                  \
+  STANLI_BLOCK_NOINLINE void fn_name##_slow(const char* fn, const char* name, \
+                                            const IntSpan& s) {               \
+    if (s.is_scalar()) {                                                      \
+      const int v = s.data[0];                                                \
+      check_expr;                                                             \
+    } else {                                                                  \
+      const Eigen::Map<const Eigen::VectorXi> v(s.data, s.len);               \
+      check_expr;                                                             \
+    }                                                                         \
+  }                                                                           \
+  inline void fn_name(const char* fn, const char* name, const IntSpan& s) {   \
+    if (s.is_scalar() && (fast_cond)) return;                                 \
+    fn_name##_slow(fn, name, s);                                              \
+  }
 
-inline void chk_nonneg(const char* fn, const char* name, const RealSpan& s) {
-  if (s.is_scalar() && s.data[0] >= 0.0) return;
-  chk_nonneg_slow(fn, name, s);
-}
-
-STANLI_BLOCK_NOINLINE void chk_nonneg_int_slow(const char* fn, const char* name,
-                                               const IntSpan& s) {
-  if (s.is_scalar())
-    stanli::checks::check_nonnegative(fn, name, s.data[0]);
-  else
-    stanli::checks::check_nonnegative(
-        fn, name, Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
-}
-
-inline void chk_nonneg_int(const char* fn, const char* name, const IntSpan& s) {
-  if (s.is_scalar() && s.data[0] >= 0) return;
-  chk_nonneg_int_slow(fn, name, s);
-}
-
-STANLI_BLOCK_NOINLINE void chk_pos_slow(const char* fn, const char* name,
-                                        const RealSpan& s) {
-  with_real_check(
-      s, [&](const auto& v) { stanli::checks::check_positive(fn, name, v); });
-}
-
-inline void chk_pos(const char* fn, const char* name, const RealSpan& s) {
-  if (s.is_scalar() && s.data[0] > 0.0) return;
-  chk_pos_slow(fn, name, s);
-}
+STANLI_DEF_INT_CHECK(chk_nonneg_int,
+                     stanli::checks::check_nonnegative(fn, name, v),
+                     s.data[0] >= 0)
+STANLI_DEF_INT_CHECK(chk_not_nan_int,
+                     stanli::checks::check_not_nan(fn, name, v), true)
+#undef STANLI_DEF_INT_CHECK
 
 STANLI_BLOCK_NOINLINE void chk_less_slow(const char* fn, const char* name,
                                          const RealSpan& s, double hi) {
@@ -203,44 +200,6 @@ inline void chk_bounded(const char* fn, const char* name, const RealSpan& s,
   chk_bounded_slow(fn, name, s, lo, hi);
 }
 
-STANLI_BLOCK_NOINLINE void chk_finite_slow(const char* fn, const char* name,
-                                           const RealSpan& s) {
-  with_real_check(
-      s, [&](const auto& v) { stanli::checks::check_finite(fn, name, v); });
-}
-
-inline void chk_finite(const char* fn, const char* name, const RealSpan& s) {
-  if (s.is_scalar() && std::isfinite(s.data[0])) return;
-  chk_finite_slow(fn, name, s);
-}
-
-STANLI_BLOCK_NOINLINE void chk_not_nan_slow(const char* fn, const char* name,
-                                            const RealSpan& s) {
-  with_real_check(
-      s, [&](const auto& v) { stanli::checks::check_not_nan(fn, name, v); });
-}
-
-inline void chk_not_nan(const char* fn, const char* name, const RealSpan& s) {
-  if (s.is_scalar() && !std::isnan(s.data[0])) return;
-  chk_not_nan_slow(fn, name, s);
-}
-
-STANLI_BLOCK_NOINLINE void chk_not_nan_int_slow(const char* fn,
-                                                const char* name,
-                                                const IntSpan& s) {
-  if (s.is_scalar())
-    stanli::checks::check_not_nan(fn, name, s.data[0]);
-  else
-    stanli::checks::check_not_nan(
-        fn, name, Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
-}
-
-inline void chk_not_nan_int(const char* fn, const char* name,
-                            const IntSpan& s) {
-  if (s.is_scalar()) return;
-  chk_not_nan_int_slow(fn, name, s);
-}
-
 template <typename F>
 STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const RealSpan& s,
                                                       F&& f) {
@@ -254,71 +213,57 @@ STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const IntSpan& s, F&& f) {
   return f(Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
 }
 
-template <typename A1, typename A2>
-STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, const char* n1,
-                                          const A1& a1, const char* n2,
-                                          const A2& a2) {
-  with_size_arg(a1, [&](const auto& v1) {
-    with_size_arg(a2, [&](const auto& v2) {
-      stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2);
-    });
+inline bool all_scalars() noexcept { return true; }
+template <typename S, typename... Rest>
+inline bool all_scalars(const char*, const S& s, Rest... rest) noexcept {
+  return s.is_scalar() && all_scalars(rest...);
+}
+
+template <typename F>
+STANLI_CDF_ALWAYS_INLINE void apply_size_args(F&& f) {
+  f();
+}
+template <typename F, typename S, typename... Rest>
+STANLI_CDF_ALWAYS_INLINE void apply_size_args(F&& f, const char* name,
+                                              const S& s, Rest... rest) {
+  with_size_arg(s, [&](const auto& v) {
+    apply_size_args([&](auto&&... vs) { f(name, v, vs...); }, rest...);
   });
 }
 
-template <typename A1, typename A2>
-inline void chk_sizes(const char* fn, const char* n1, const A1& a1,
-                      const char* n2, const A2& a2) {
-  if (a1.is_scalar() && a2.is_scalar()) return;
-  chk_sizes_slow(fn, n1, a1, n2, a2);
+template <typename... Rest>
+STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, Rest... rest) {
+  apply_size_args(
+      [&](auto&&... args) {
+        stanli::checks::check_consistent_sizes(fn, args...);
+      },
+      rest...);
 }
 
-template <typename A1, typename A2, typename A3>
-STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, const char* n1,
-                                          const A1& a1, const char* n2,
-                                          const A2& a2, const char* n3,
-                                          const A3& a3) {
-  with_size_arg(a1, [&](const auto& v1) {
-    with_size_arg(a2, [&](const auto& v2) {
-      with_size_arg(a3, [&](const auto& v3) {
-        stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2, n3, v3);
-      });
-    });
-  });
+template <typename... Rest>
+inline void chk_sizes(const char* fn, Rest... rest) {
+  if (all_scalars(rest...)) return;
+  chk_sizes_slow(fn, rest...);
 }
 
-template <typename A1, typename A2, typename A3>
-inline void chk_sizes(const char* fn, const char* n1, const A1& a1,
-                      const char* n2, const A2& a2, const char* n3,
-                      const A3& a3) {
-  if (a1.is_scalar() && a2.is_scalar() && a3.is_scalar()) return;
-  chk_sizes_slow(fn, n1, a1, n2, a2, n3, a3);
+template <CdfMode M>
+constexpr const char* cdf_fn(const char* c, const char* l,
+                             const char* lc) noexcept {
+  return M == CdfMode::kCdf ? c : (M == CdfMode::kLcdf ? l : lc);
 }
 
-template <typename A1, typename A2, typename A3, typename A4>
-STANLI_BLOCK_NOINLINE void chk_sizes_slow(const char* fn, const char* n1,
-                                          const A1& a1, const char* n2,
-                                          const A2& a2, const char* n3,
-                                          const A3& a3, const char* n4,
-                                          const A4& a4) {
-  with_size_arg(a1, [&](const auto& v1) {
-    with_size_arg(a2, [&](const auto& v2) {
-      with_size_arg(a3, [&](const auto& v3) {
-        with_size_arg(a4, [&](const auto& v4) {
-          stanli::checks::check_consistent_sizes(fn, n1, v1, n2, v2, n3, v3, n4,
-                                                 v4);
-        });
-      });
-    });
-  });
+template <CdfMode M>
+STANLI_CDF_ALWAYS_INLINE void cdf_accum(double& acc, double p) noexcept {
+  if constexpr (M == CdfMode::kCdf)
+    acc *= p;
+  else
+    acc += std::log(p);
 }
 
-template <typename A1, typename A2, typename A3, typename A4>
-inline void chk_sizes(const char* fn, const char* n1, const A1& a1,
-                      const char* n2, const A2& a2, const char* n3,
-                      const A3& a3, const char* n4, const A4& a4) {
-  if (a1.is_scalar() && a2.is_scalar() && a3.is_scalar() && a4.is_scalar())
-    return;
-  chk_sizes_slow(fn, n1, a1, n2, a2, n3, a3, n4, a4);
+inline bool has_neg_int(const IntSpan& n) noexcept {
+  for (int64_t i = 0; i < n.len; ++i)
+    if (n.data[i] < 0) return true;
+  return false;
 }
 
 bool any_empty(std::initializer_list<int64_t> lens) noexcept {
@@ -442,9 +387,7 @@ template <CdfMode M>
 void bernoulli_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "bernoulli_cdf"
-          : (M == CdfMode::kLcdf ? "bernoulli_lcdf" : "bernoulli_lccdf");
+      cdf_fn<M>("bernoulli_cdf", "bernoulli_lcdf", "bernoulli_lccdf");
   const IntSpan n = int_span_single(ctx);
   const RealSpan th = real_span(ctx, 0);
   chk_sizes(fn, "Random variable", n, "Probability parameter", th);
@@ -454,11 +397,9 @@ void bernoulli_impl(KernelCtx& ctx) {
     out.finish_empty(empty_val(M));
     return;
   }
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
+    return;
   }
   if constexpr (M == CdfMode::kLccdf) {
     for (int64_t i = 0; i < n.len; ++i) {
@@ -508,8 +449,7 @@ template <CdfMode M>
 void beta_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf ? "beta_cdf"
-                         : (M == CdfMode::kLcdf ? "beta_lcdf" : "beta_lccdf");
+      cdf_fn<M>("beta_cdf", "beta_lcdf", "beta_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan a = real_span(ctx, 1);
   const RealSpan b = real_span(ctx, 2);
@@ -542,10 +482,7 @@ void beta_impl(KernelCtx& ctx) {
     const double ad = a.at(i), bd = b.at(i);
     const double I = stan::math::inc_beta(ad, bd, yd);
     const double Pn = comp ? 1.0 - I : I;
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pn;
-    else
-      acc += std::log(Pn);
+    cdf_accum<M>(acc, Pn);
     if (out.act[0] || out.act[1] || out.act[2]) {
       double dy = 0.0, da = 0.0, db = 0.0;
       inc_beta_log_partials(ad, bd, yd, comp, I, Pn, out.act[0], out.act[1],
@@ -615,10 +552,8 @@ void beta_proportion_impl(KernelCtx& ctx) {
 template <CdfMode M>
 void beta_binomial_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
-  static constexpr const char* fn =
-      M == CdfMode::kCdf ? "beta_binomial_cdf"
-                         : (M == CdfMode::kLcdf ? "beta_binomial_lcdf"
-                                                : "beta_binomial_lccdf");
+  static constexpr const char* fn = cdf_fn<M>(
+      "beta_binomial_cdf", "beta_binomial_lcdf", "beta_binomial_lccdf");
   const IntGroups g = int_groups(ctx.idata, ctx.n_idata, 2);
   const IntSpan n{g.group[0].values, g.group[0].count, g.group[0].scalar};
   const IntSpan Ntrials{g.group[1].values, g.group[1].count, g.group[1].scalar};
@@ -635,11 +570,9 @@ void beta_binomial_impl(KernelCtx& ctx) {
   chk_nonneg_int(fn, "Population size parameter", Ntrials);
   chk_pos_finite(fn, "First prior sample size parameter", a);
   chk_pos_finite(fn, "Second prior sample size parameter", b);
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
+    return;
   }
   const int64_t N = max_len({n.len, Ntrials.len, a.len, b.len});
   double acc = (M == CdfMode::kCdf) ? 1.0 : 0.0;
@@ -662,10 +595,7 @@ void beta_binomial_impl(KernelCtx& ctx) {
                stan::math::lbeta(Nm, nd + 2.0);
     C = F * std::exp(C) / (Nd + 1.0);
     const double Pi = (M == CdfMode::kLccdf) ? C : (1.0 - C);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pi;
-    else
-      acc += std::log(Pi);
+    cdf_accum<M>(acc, Pi);
     if (out.act[0] || out.act[1]) {
       const double dd =
           stan::math::digamma(ad + bd) - stan::math::digamma(mu + nu);
@@ -694,9 +624,8 @@ template <CdfMode M>
 void beta_neg_binomial_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf ? "beta_neg_binomial_cdf"
-                         : (M == CdfMode::kLcdf ? "beta_neg_binomial_lcdf"
-                                                : "beta_neg_binomial_lccdf");
+      cdf_fn<M>("beta_neg_binomial_cdf", "beta_neg_binomial_lcdf",
+                "beta_neg_binomial_lccdf");
   const IntSpan n = int_span_single(ctx);
   const RealSpan r = real_span(ctx, 0);
   const RealSpan a = real_span(ctx, 1);
@@ -711,11 +640,9 @@ void beta_neg_binomial_impl(KernelCtx& ctx) {
   chk_pos_finite(fn, "Number of successes parameter", r);
   chk_pos_finite(fn, "Prior success parameter", a);
   chk_pos_finite(fn, "Prior failure parameter", b);
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
+    return;
   }
   const int64_t N = max_len({n.len, r.len, a.len, b.len});
   double acc = (M == CdfMode::kCdf) ? 1.0 : 0.0;
@@ -771,9 +698,7 @@ template <CdfMode M>
 void binomial_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "binomial_cdf"
-          : (M == CdfMode::kLcdf ? "binomial_lcdf" : "binomial_lccdf");
+      cdf_fn<M>("binomial_cdf", "binomial_lcdf", "binomial_lccdf");
   const IntGroups g = int_groups(ctx.idata, ctx.n_idata, 2);
   const IntSpan n{g.group[0].values, g.group[0].count, g.group[0].scalar};
   const IntSpan Ntrials{g.group[1].values, g.group[1].count, g.group[1].scalar};
@@ -787,11 +712,9 @@ void binomial_impl(KernelCtx& ctx) {
     out.finish_empty(empty_val(M));
     return;
   }
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
+    return;
   }
   const int64_t N = max_len({n.len, Ntrials.len, th.len});
   double acc = (M == CdfMode::kCdf) ? 1.0 : 0.0;
@@ -808,10 +731,7 @@ void binomial_impl(KernelCtx& ctx) {
     const double Pi = (M == CdfMode::kLccdf)
                           ? stan::math::inc_beta(nd + 1.0, Nd - nd, td)
                           : stan::math::inc_beta(Nd - nd, nd + 1.0, 1.0 - td);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pi;
-    else
-      acc += std::log(Pi);
+    cdf_accum<M>(acc, Pi);
     if (out.act[0]) {
       const double denom = stan::math::beta(Nd - nd, nd + 1.0) * Pi;
       const double g = stan::math::pow(td, nd) *
@@ -849,9 +769,7 @@ template <CdfMode M>
 void chi_square_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "chi_square_cdf"
-          : (M == CdfMode::kLcdf ? "chi_square_lcdf" : "chi_square_lccdf");
+      cdf_fn<M>("chi_square_cdf", "chi_square_lcdf", "chi_square_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan nu = real_span(ctx, 1);
   chk_sizes(fn, "Random variable", y, "Degrees of freedom parameter", nu);
@@ -887,10 +805,7 @@ void chi_square_impl(KernelCtx& ctx) {
     const double a = 0.5 * nu.at(i), z = 0.5 * yd;
     const double Pn =
         (M == CdfMode::kLccdf) ? gamma_q_cold(a, z) : gamma_p_cold(a, z);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pn;
-    else
-      acc += std::log(Pn);
+    cdf_accum<M>(acc, Pn);
     constexpr double sign = (M == CdfMode::kLccdf) ? -1.0 : 1.0;
     if (out.act[0])
       out.add(0, i,
@@ -998,22 +913,48 @@ inline bool shape_grad_needs_stan_fallback(double a, double z) noexcept {
   return disc > 0.0 && a < std::sqrt(disc);
 }
 
-void gamma_cdf_impl(KernelCtx& ctx) {
+template <CdfMode M>
+inline bool gamma_setup(KernelCtx& ctx, RealSpan& y, RealSpan& a, RealSpan& b,
+                        CdfOut<3>& out) {
   ensure_not_elementwise(ctx);
-  static constexpr const char* fn = "gamma_cdf";
-  const RealSpan y = real_span(ctx, 0);
-  const RealSpan a = real_span(ctx, 1);
-  const RealSpan b = real_span(ctx, 2);
+  static constexpr const char* fn =
+      cdf_fn<M>("gamma_cdf", "gamma_lcdf", "gamma_lccdf");
+  y = real_span(ctx, 0);
+  a = real_span(ctx, 1);
+  b = real_span(ctx, 2);
   chk_sizes(fn, "Random variable", y, "Shape parameter", a,
             "Inverse scale parameter", b);
   chk_pos_finite(fn, "Shape parameter", a);
   chk_pos_finite(fn, "Inverse scale parameter", b);
   chk_nonneg(fn, "Random variable", y);
-  CdfOut<3> out(ctx);
   if (any_empty({y.len, a.len, b.len})) {
-    out.finish_empty(1.0);
+    out.finish_empty(empty_val(M));
+    return false;
+  }
+  return true;
+}
+
+inline void gamma_log_add_yb(CdfOut<3>& out, int64_t i, bool comp, double ad,
+                             double bd, double yd, double z, double log_p,
+                             double num) {
+  if (!out.act[0] && !out.act[2]) return;
+  const double dy = num / yd;
+  const double db = num / bd;
+  if (std::isfinite(dy) && std::isfinite(db)) {
+    out.add(0, i, comp ? -dy : dy);
+    out.add(2, i, comp ? -db : db);
     return;
   }
+  double dy_fb = 0.0, db_fb = 0.0;
+  gamma_log_pdf_grads(comp, ad, bd, yd, z, log_p, dy_fb, db_fb);
+  out.add(0, i, dy_fb);
+  out.add(2, i, db_fb);
+}
+
+void gamma_cdf_impl(KernelCtx& ctx) {
+  RealSpan y, a, b;
+  CdfOut<3> out(ctx);
+  if (!gamma_setup<CdfMode::kCdf>(ctx, y, a, b, out)) return;
   for (int64_t i = 0; i < y.len; ++i) {
     if (y.data[i] == 0.0) {
       out.finish_zero_grads(0.0);
@@ -1041,21 +982,9 @@ void gamma_cdf_impl(KernelCtx& ctx) {
 }
 
 void gamma_lcdf_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn = "gamma_lcdf";
-  const RealSpan y = real_span(ctx, 0);
-  const RealSpan a = real_span(ctx, 1);
-  const RealSpan b = real_span(ctx, 2);
-  chk_sizes(fn, "Random variable", y, "Shape parameter", a,
-            "Inverse scale parameter", b);
-  chk_pos_finite(fn, "Shape parameter", a);
-  chk_pos_finite(fn, "Inverse scale parameter", b);
-  chk_nonneg(fn, "Random variable", y);
+  RealSpan y, a, b;
   CdfOut<3> out(ctx);
-  if (any_empty({y.len, a.len, b.len})) {
-    out.finish_empty(0.0);
-    return;
-  }
+  if (!gamma_setup<CdfMode::kLcdf>(ctx, y, a, b, out)) return;
   for (int64_t i = 0; i < y.len; ++i) {
     if (y.data[i] == 0.0) {
       out.finish_zero_grads(stan::math::NEGATIVE_INFTY);
@@ -1077,20 +1006,7 @@ void gamma_lcdf_impl(KernelCtx& ctx) {
         gamma_inc::try_gamma_p_with_grad_a(ad, z, need_a, Pn, dp_da, prefix,
                                            &log_Pn)) {
       P += log_Pn;
-      if (out.act[0] || out.act[2]) {
-        const double inv_pn = 1.0 / Pn;
-        const double dy = (prefix / yd) * inv_pn;
-        const double db = (prefix / bd) * inv_pn;
-        if (std::isfinite(dy) && std::isfinite(db)) {
-          out.add(0, i, dy);
-          out.add(2, i, db);
-        } else {
-          double dy_fb = 0.0, db_fb = 0.0;
-          gamma_log_pdf_grads(false, ad, bd, yd, z, log_Pn, dy_fb, db_fb);
-          out.add(0, i, dy_fb);
-          out.add(2, i, db_fb);
-        }
-      }
+      gamma_log_add_yb(out, i, false, ad, bd, yd, z, log_Pn, prefix / Pn);
       if (need_a) out.add(1, i, dp_da / Pn);
     } else {
       const bool need_yb = out.act[0] || out.act[2];
@@ -1108,21 +1024,9 @@ void gamma_lcdf_impl(KernelCtx& ctx) {
 }
 
 void gamma_lccdf_impl(KernelCtx& ctx) {
-  ensure_not_elementwise(ctx);
-  static constexpr const char* fn = "gamma_lccdf";
-  const RealSpan y = real_span(ctx, 0);
-  const RealSpan a = real_span(ctx, 1);
-  const RealSpan b = real_span(ctx, 2);
-  chk_sizes(fn, "Random variable", y, "Shape parameter", a,
-            "Inverse scale parameter", b);
-  chk_pos_finite(fn, "Shape parameter", a);
-  chk_pos_finite(fn, "Inverse scale parameter", b);
-  chk_nonneg(fn, "Random variable", y);
+  RealSpan y, a, b;
   CdfOut<3> out(ctx);
-  if (any_empty({y.len, a.len, b.len})) {
-    out.finish_empty(0.0);
-    return;
-  }
+  if (!gamma_setup<CdfMode::kLccdf>(ctx, y, a, b, out)) return;
   const int64_t N = max_len({y.len, a.len, b.len});
   double P = 0.0;
   for (int64_t i = 0; i < N; ++i) {
@@ -1145,19 +1049,7 @@ void gamma_lccdf_impl(KernelCtx& ctx) {
                                              q_inv_prefix);
     if (use_fast) {
       P += log_q;
-      if (out.act[0] || out.act[2]) {
-        const double dy = q_inv_prefix / yd;
-        const double db = q_inv_prefix / bd;
-        if (std::isfinite(dy) && std::isfinite(db)) {
-          out.add(0, i, -dy);
-          out.add(2, i, -db);
-        } else {
-          double dy_fb = 0.0, db_fb = 0.0;
-          gamma_log_pdf_grads(true, ad, bd, yd, z, log_q, dy_fb, db_fb);
-          out.add(0, i, dy_fb);
-          out.add(2, i, db_fb);
-        }
-      }
+      gamma_log_add_yb(out, i, true, ad, bd, yd, z, log_q, q_inv_prefix);
       if (need_a) out.add(1, i, dlog_q_da);
     } else {
       const bool need_yb = out.act[0] || out.act[2];
@@ -1184,10 +1076,8 @@ void gamma_lccdf_impl(KernelCtx& ctx) {
 template <CdfMode M>
 void inv_chi_square_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
-  static constexpr const char* fn =
-      M == CdfMode::kCdf ? "inv_chi_square_cdf"
-                         : (M == CdfMode::kLcdf ? "inv_chi_square_lcdf"
-                                                : "inv_chi_square_lccdf");
+  static constexpr const char* fn = cdf_fn<M>(
+      "inv_chi_square_cdf", "inv_chi_square_lcdf", "inv_chi_square_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan nu = real_span(ctx, 1);
   chk_sizes(fn, "Random variable", y, "Degrees of freedom parameter", nu);
@@ -1218,10 +1108,7 @@ void inv_chi_square_impl(KernelCtx& ctx) {
     const double yi = 1.0 / yd, a = 0.5 * nu.at(i), z = 0.5 * yi;
     const double Pn =
         (M == CdfMode::kLccdf) ? gamma_p_cold(a, z) : gamma_q_cold(a, z);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pn;
-    else
-      acc += std::log(Pn);
+    cdf_accum<M>(acc, Pn);
     constexpr double sign = (M == CdfMode::kLccdf) ? -1.0 : 1.0;
     if (out.act[0])
       out.add(0, i,
@@ -1240,9 +1127,7 @@ template <CdfMode M>
 void inv_gamma_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "inv_gamma_cdf"
-          : (M == CdfMode::kLcdf ? "inv_gamma_lcdf" : "inv_gamma_lccdf");
+      cdf_fn<M>("inv_gamma_cdf", "inv_gamma_lcdf", "inv_gamma_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan a = real_span(ctx, 1);
   const RealSpan b = real_span(ctx, 2);
@@ -1276,10 +1161,7 @@ void inv_gamma_impl(KernelCtx& ctx) {
     const double yi = 1.0 / yd, ad = a.at(i), bd = b.at(i), z = bd * yi;
     const double Pn =
         (M == CdfMode::kLccdf) ? gamma_p_cold(ad, z) : gamma_q_cold(ad, z);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pn;
-    else
-      acc += std::log(Pn);
+    cdf_accum<M>(acc, Pn);
     constexpr double sign = (M == CdfMode::kLccdf) ? -1.0 : 1.0;
     if (out.act[0] || out.act[2]) {
       const double tg = stan::math::tgamma(ad);
@@ -1300,9 +1182,7 @@ template <CdfMode M>
 void neg_binomial_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "neg_binomial_cdf"
-          : (M == CdfMode::kLcdf ? "neg_binomial_lcdf" : "neg_binomial_lccdf");
+      cdf_fn<M>("neg_binomial_cdf", "neg_binomial_lcdf", "neg_binomial_lccdf");
   const IntSpan n = int_span_single(ctx);
   const RealSpan a = real_span(ctx, 0);
   const RealSpan b = real_span(ctx, 1);
@@ -1315,11 +1195,9 @@ void neg_binomial_impl(KernelCtx& ctx) {
     out.finish_empty(empty_val(M));
     return;
   }
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(M == CdfMode::kLccdf ? 0.0 : zero_prob_val(M));
+    return;
   }
   constexpr bool comp = (M == CdfMode::kLccdf);
   const int64_t N = max_len({n.len, a.len, b.len});
@@ -1336,10 +1214,7 @@ void neg_binomial_impl(KernelCtx& ctx) {
     const double dd = inv_bp1 * inv_bp1;
     const double I = stan::math::inc_beta(ad, nd + 1.0, pd);
     const double Pn = comp ? 1.0 - I : I;
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pn;
-    else
-      acc += std::log(Pn);
+    cdf_accum<M>(acc, Pn);
     if (out.act[0] || out.act[1]) {
       double dp = 0.0, da = 0.0, db = 0.0;
       inc_beta_log_partials(ad, nd + 1.0, pd, comp, I, Pn, out.act[1],
@@ -1367,11 +1242,9 @@ void neg_binomial_2_cdf_impl(KernelCtx& ctx) {
     out.finish_empty(1.0);
     return;
   }
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(0.0);
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(0.0);
+    return;
   }
   const int64_t N = max_len({n.len, mu.len, phi.len});
   double P = 1.0;
@@ -1412,11 +1285,9 @@ void poisson_cdf_impl(KernelCtx& ctx) {
     out.finish_empty(1.0);
     return;
   }
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(0.0);
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(0.0);
+    return;
   }
   const int64_t N = max_len({n.len, lam.len});
   double P = 1.0;
@@ -1446,11 +1317,9 @@ STANLI_BLOCK_NOINLINE void poisson_log_cdf_general_impl(KernelCtx& ctx) {
     out.finish_empty(0.0);
     return;
   }
-  for (int64_t i = 0; i < n.len; ++i) {
-    if (n.data[i] < 0) {
-      out.finish_zero_grads(Comp ? 0.0 : stan::math::NEGATIVE_INFTY);
-      return;
-    }
+  if (has_neg_int(n)) {
+    out.finish_zero_grads(Comp ? 0.0 : stan::math::NEGATIVE_INFTY);
+    return;
   }
   const int64_t N = max_len({n.len, lam.len});
   double P = 0.0;
@@ -1533,10 +1402,8 @@ template <CdfMode M>
 void scaled_inv_chi_square_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "scaled_inv_chi_square_cdf"
-          : (M == CdfMode::kLcdf ? "scaled_inv_chi_square_lcdf"
-                                 : "scaled_inv_chi_square_lccdf");
+      cdf_fn<M>("scaled_inv_chi_square_cdf", "scaled_inv_chi_square_lcdf",
+                "scaled_inv_chi_square_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan nu = real_span(ctx, 1);
   const RealSpan s = real_span(ctx, 2);
@@ -1572,10 +1439,7 @@ void scaled_inv_chi_square_impl(KernelCtx& ctx) {
     const double z = 2.0 * hn * hs2x;
     const double Pn =
         (M == CdfMode::kLccdf) ? gamma_p_cold(hn, z) : gamma_q_cold(hn, z);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= Pn;
-    else
-      acc += std::log(Pn);
+    cdf_accum<M>(acc, Pn);
     constexpr double sign = (M == CdfMode::kLccdf) ? -1.0 : 1.0;
     const double gpd =
         std::exp(-z) * stan::math::pow(z, hn - 1.0) / stan::math::tgamma(hn);
@@ -1595,9 +1459,7 @@ template <CdfMode M>
 void skew_normal_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "skew_normal_cdf"
-          : (M == CdfMode::kLcdf ? "skew_normal_lcdf" : "skew_normal_lccdf");
+      cdf_fn<M>("skew_normal_cdf", "skew_normal_lcdf", "skew_normal_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan mu = real_span(ctx, 1);
   const RealSpan sig = real_span(ctx, 2);
@@ -1625,10 +1487,7 @@ void skew_normal_impl(KernelCtx& ctx) {
     const double ot = stan::math::owens_t(diff, ad);
     const double pi_val =
         comp ? (1.0 - 0.5 * ems + 2.0 * ot) : (0.5 * ems - 2.0 * ot);
-    if constexpr (M == CdfMode::kCdf)
-      acc *= pi_val;
-    else
-      acc += std::log(pi_val);
+    cdf_accum<M>(acc, pi_val);
     const bool cancel_single = (M == CdfMode::kCdf && N == 1);
     if (out.act[0] || out.act[1] || out.act[2]) {
       const double f_a = (M == CdfMode::kCdf)
@@ -1661,9 +1520,7 @@ template <CdfMode M>
 void student_t_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "student_t_cdf"
-          : (M == CdfMode::kLcdf ? "student_t_lcdf" : "student_t_lccdf");
+      cdf_fn<M>("student_t_cdf", "student_t_lcdf", "student_t_lccdf");
   const RealSpan y = real_span(ctx, 0);
   const RealSpan nu = real_span(ctx, 1);
   const RealSpan mu = real_span(ctx, 2);
@@ -1709,50 +1566,33 @@ void student_t_impl(KernelCtx& ctx) {
     const double J = 2.0 * r * r * q / t;
     const double bnh = stan::math::beta(0.5, 0.5 * nd);
     double zj = t > 0.0 ? -0.5 : 0.5;
-    if (q < 2.0) {
-      const double z = stan::math::inc_beta(0.5 * nd, 0.5, 1.0 - r);
-      const double Pn = comp ? (t > 0.0 ? 0.5 * z : 1.0 - 0.5 * z)
-                             : (t > 0.0 ? 1.0 - 0.5 * z : 0.5 * z);
-      const double dib = stan::math::pow(r, -0.5) *
-                         stan::math::pow(1.0 - r, 0.5 * nd - 1.0) / bnh;
-      if constexpr (M == CdfMode::kCdf)
-        acc *= Pn;
+    const bool small_q = q < 2.0;
+    const double z = small_q ? stan::math::inc_beta(0.5 * nd, 0.5, 1.0 - r)
+                             : (1.0 - stan::math::inc_beta(0.5, 0.5 * nd, r));
+    if (!small_q) zj *= -1.0;
+    const double loc_sign = small_q ? -zj : zj;
+    const double Pn = comp ? (t > 0.0 ? 0.5 * z : 1.0 - 0.5 * z)
+                           : (t > 0.0 ? 1.0 - 0.5 * z : 0.5 * z);
+    const double dib = stan::math::pow(r, -0.5) *
+                       stan::math::pow(1.0 - r, 0.5 * nd - 1.0) / bnh;
+    cdf_accum<M>(acc, Pn);
+    out.add(0, i, comp_sign * (loc_sign * dib * J * sig_inv / Pn));
+    if (out.act[1]) {
+      double g1 = 0.0, g2 = 0.0;
+      const double d_nd = stan::math::digamma(0.5 * nd);
+      const double d_sum = stan::math::digamma(0.5 + 0.5 * nd);
+      if (small_q)
+        stan::math::grad_reg_inc_beta(g1, g2, 0.5 * nd, 0.5, 1.0 - r, d_nd,
+                                      d_half, d_sum, bnh);
       else
-        acc += std::log(Pn);
-      out.add(0, i, comp_sign * (-zj * dib * J * sig_inv / Pn));
-      if (out.act[1]) {
-        double g1 = 0.0, g2 = 0.0;
-        stan::math::grad_reg_inc_beta(g1, g2, 0.5 * nd, 0.5, 1.0 - r,
-                                      stan::math::digamma(0.5 * nd), d_half,
-                                      stan::math::digamma(0.5 + 0.5 * nd), bnh);
-        out.add(1, i,
-                comp_sign * (zj * (dib * (r / t) * (r / t) + 0.5 * g1) / Pn));
-      }
-      out.add(2, i, comp_sign * (zj * dib * J * sig_inv / Pn));
-      out.add(3, i, comp_sign * (zj * dib * J * sig_inv * t / Pn));
-    } else {
-      const double z = 1.0 - stan::math::inc_beta(0.5, 0.5 * nd, r);
-      zj *= -1.0;
-      const double Pn = comp ? (t > 0.0 ? 0.5 * z : 1.0 - 0.5 * z)
-                             : (t > 0.0 ? 1.0 - 0.5 * z : 0.5 * z);
-      const double dib = stan::math::pow(1.0 - r, 0.5 * nd - 1.0) *
-                         stan::math::pow(r, -0.5) / bnh;
-      if constexpr (M == CdfMode::kCdf)
-        acc *= Pn;
-      else
-        acc += std::log(Pn);
-      out.add(0, i, comp_sign * (zj * dib * J * sig_inv / Pn));
-      if (out.act[1]) {
-        double g1 = 0.0, g2 = 0.0;
-        stan::math::grad_reg_inc_beta(g1, g2, 0.5, 0.5 * nd, r, d_half,
-                                      stan::math::digamma(0.5 * nd),
-                                      stan::math::digamma(0.5 + 0.5 * nd), bnh);
-        out.add(1, i,
-                comp_sign * (zj * (-dib * (r / t) * (r / t) + 0.5 * g2) / Pn));
-      }
-      out.add(2, i, comp_sign * (-zj * dib * J * sig_inv / Pn));
-      out.add(3, i, comp_sign * (-zj * dib * J * sig_inv * t / Pn));
+        stan::math::grad_reg_inc_beta(g1, g2, 0.5, 0.5 * nd, r, d_half, d_nd,
+                                      d_sum, bnh);
+      const double d_term = small_q ? (dib * (r / t) * (r / t) + 0.5 * g1)
+                                    : (-dib * (r / t) * (r / t) + 0.5 * g2);
+      out.add(1, i, comp_sign * (zj * d_term / Pn));
     }
+    out.add(2, i, comp_sign * (-loc_sign * dib * J * sig_inv / Pn));
+    out.add(3, i, comp_sign * (-loc_sign * dib * J * sig_inv * t / Pn));
   }
   out.finish(acc, acc, M == CdfMode::kCdf);
 }
@@ -1764,9 +1604,7 @@ template <CdfMode M>
 void yule_simon_impl(KernelCtx& ctx) {
   ensure_not_elementwise(ctx);
   static constexpr const char* fn =
-      M == CdfMode::kCdf
-          ? "yule_simon_cdf"
-          : (M == CdfMode::kLcdf ? "yule_simon_lcdf" : "yule_simon_lccdf");
+      cdf_fn<M>("yule_simon_cdf", "yule_simon_lcdf", "yule_simon_lccdf");
   const IntSpan n = int_span_single(ctx);
   const RealSpan a = real_span(ctx, 0);
   chk_sizes(fn, "Outcome variable", n, "Shape parameter", a);
@@ -1815,123 +1653,38 @@ void yule_simon_impl(KernelCtx& ctx) {
 
 }  // namespace
 
-void bernoulli_cdf_fwd_gen(KernelCtx& c) { bernoulli_impl<CdfMode::kCdf>(c); }
-void bernoulli_lcdf_fwd_gen(KernelCtx& c) { bernoulli_impl<CdfMode::kLcdf>(c); }
-void bernoulli_lccdf_fwd_gen(KernelCtx& c) {
-  bernoulli_impl<CdfMode::kLccdf>(c);
-}
+#define STANLI_CDF3(fn)                                                  \
+  void fn##_cdf_fwd_gen(KernelCtx& c) { fn##_impl<CdfMode::kCdf>(c); }   \
+  void fn##_lcdf_fwd_gen(KernelCtx& c) { fn##_impl<CdfMode::kLcdf>(c); } \
+  void fn##_lccdf_fwd_gen(KernelCtx& c) { fn##_impl<CdfMode::kLccdf>(c); }
 
-void beta_cdf_fwd_gen(KernelCtx& c) { beta_impl<CdfMode::kCdf>(c); }
-void beta_lcdf_fwd_gen(KernelCtx& c) { beta_impl<CdfMode::kLcdf>(c); }
-void beta_lccdf_fwd_gen(KernelCtx& c) { beta_impl<CdfMode::kLccdf>(c); }
-
+STANLI_CDF3(bernoulli)
+STANLI_CDF3(beta)
 void beta_proportion_lcdf_fwd_gen(KernelCtx& c) {
   beta_proportion_impl<CdfMode::kLcdf>(c);
 }
 void beta_proportion_lccdf_fwd_gen(KernelCtx& c) {
   beta_proportion_impl<CdfMode::kLccdf>(c);
 }
-
-void beta_binomial_cdf_fwd_gen(KernelCtx& c) {
-  beta_binomial_impl<CdfMode::kCdf>(c);
-}
-void beta_binomial_lcdf_fwd_gen(KernelCtx& c) {
-  beta_binomial_impl<CdfMode::kLcdf>(c);
-}
-void beta_binomial_lccdf_fwd_gen(KernelCtx& c) {
-  beta_binomial_impl<CdfMode::kLccdf>(c);
-}
-
-void beta_neg_binomial_cdf_fwd_gen(KernelCtx& c) {
-  beta_neg_binomial_impl<CdfMode::kCdf>(c);
-}
-void beta_neg_binomial_lcdf_fwd_gen(KernelCtx& c) {
-  beta_neg_binomial_impl<CdfMode::kLcdf>(c);
-}
-void beta_neg_binomial_lccdf_fwd_gen(KernelCtx& c) {
-  beta_neg_binomial_impl<CdfMode::kLccdf>(c);
-}
-
-void binomial_cdf_fwd_gen(KernelCtx& c) { binomial_impl<CdfMode::kCdf>(c); }
-void binomial_lcdf_fwd_gen(KernelCtx& c) { binomial_impl<CdfMode::kLcdf>(c); }
-void binomial_lccdf_fwd_gen(KernelCtx& c) { binomial_impl<CdfMode::kLccdf>(c); }
-
-void chi_square_cdf_fwd_gen(KernelCtx& c) { chi_square_impl<CdfMode::kCdf>(c); }
-void chi_square_lcdf_fwd_gen(KernelCtx& c) {
-  chi_square_impl<CdfMode::kLcdf>(c);
-}
-void chi_square_lccdf_fwd_gen(KernelCtx& c) {
-  chi_square_impl<CdfMode::kLccdf>(c);
-}
-
+STANLI_CDF3(beta_binomial)
+STANLI_CDF3(beta_neg_binomial)
+STANLI_CDF3(binomial)
+STANLI_CDF3(chi_square)
 void gamma_cdf_fwd_gen(KernelCtx& c) { gamma_cdf_impl(c); }
 void gamma_lcdf_fwd_gen(KernelCtx& c) { gamma_lcdf_impl(c); }
 void gamma_lccdf_fwd_gen(KernelCtx& c) { gamma_lccdf_impl(c); }
-
-void inv_chi_square_cdf_fwd_gen(KernelCtx& c) {
-  inv_chi_square_impl<CdfMode::kCdf>(c);
-}
-void inv_chi_square_lcdf_fwd_gen(KernelCtx& c) {
-  inv_chi_square_impl<CdfMode::kLcdf>(c);
-}
-void inv_chi_square_lccdf_fwd_gen(KernelCtx& c) {
-  inv_chi_square_impl<CdfMode::kLccdf>(c);
-}
-
-void inv_gamma_cdf_fwd_gen(KernelCtx& c) { inv_gamma_impl<CdfMode::kCdf>(c); }
-void inv_gamma_lcdf_fwd_gen(KernelCtx& c) { inv_gamma_impl<CdfMode::kLcdf>(c); }
-void inv_gamma_lccdf_fwd_gen(KernelCtx& c) {
-  inv_gamma_impl<CdfMode::kLccdf>(c);
-}
-
-void neg_binomial_cdf_fwd_gen(KernelCtx& c) {
-  neg_binomial_impl<CdfMode::kCdf>(c);
-}
-void neg_binomial_lcdf_fwd_gen(KernelCtx& c) {
-  neg_binomial_impl<CdfMode::kLcdf>(c);
-}
-void neg_binomial_lccdf_fwd_gen(KernelCtx& c) {
-  neg_binomial_impl<CdfMode::kLccdf>(c);
-}
+STANLI_CDF3(inv_chi_square)
+STANLI_CDF3(inv_gamma)
+STANLI_CDF3(neg_binomial)
 void neg_binomial_2_cdf_fwd_gen(KernelCtx& c) { neg_binomial_2_cdf_impl(c); }
-
 void poisson_cdf_fwd_gen(KernelCtx& c) { poisson_cdf_impl(c); }
 void poisson_lcdf_fwd_gen(KernelCtx& c) { poisson_log_cdf_impl<false>(c); }
 void poisson_lccdf_fwd_gen(KernelCtx& c) { poisson_log_cdf_impl<true>(c); }
-
-void scaled_inv_chi_square_cdf_fwd_gen(KernelCtx& c) {
-  scaled_inv_chi_square_impl<CdfMode::kCdf>(c);
-}
-void scaled_inv_chi_square_lcdf_fwd_gen(KernelCtx& c) {
-  scaled_inv_chi_square_impl<CdfMode::kLcdf>(c);
-}
-void scaled_inv_chi_square_lccdf_fwd_gen(KernelCtx& c) {
-  scaled_inv_chi_square_impl<CdfMode::kLccdf>(c);
-}
-
-void skew_normal_cdf_fwd_gen(KernelCtx& c) {
-  skew_normal_impl<CdfMode::kCdf>(c);
-}
-void skew_normal_lcdf_fwd_gen(KernelCtx& c) {
-  skew_normal_impl<CdfMode::kLcdf>(c);
-}
-void skew_normal_lccdf_fwd_gen(KernelCtx& c) {
-  skew_normal_impl<CdfMode::kLccdf>(c);
-}
-
-void student_t_cdf_fwd_gen(KernelCtx& c) { student_t_impl<CdfMode::kCdf>(c); }
-void student_t_lcdf_fwd_gen(KernelCtx& c) { student_t_impl<CdfMode::kLcdf>(c); }
-void student_t_lccdf_fwd_gen(KernelCtx& c) {
-  student_t_impl<CdfMode::kLccdf>(c);
-}
-
-void yule_simon_cdf_fwd_gen(KernelCtx& c) { yule_simon_impl<CdfMode::kCdf>(c); }
-void yule_simon_lcdf_fwd_gen(KernelCtx& c) {
-  yule_simon_impl<CdfMode::kLcdf>(c);
-}
-void yule_simon_lccdf_fwd_gen(KernelCtx& c) {
-  yule_simon_impl<CdfMode::kLccdf>(c);
-}
+STANLI_CDF3(scaled_inv_chi_square)
+STANLI_CDF3(skew_normal)
+STANLI_CDF3(student_t)
+STANLI_CDF3(yule_simon)
+#undef STANLI_CDF3
 
 // ---------------------------------------------------------------------------
 // Tail CDFs folded in from matrix_tail_cdf: von_mises_{cdf,lcdf,lccdf} and
@@ -2158,6 +1911,69 @@ VmElementGrad vm_element_dual(double x_n, double mu_n, double k_n) {
 
 enum class VmKind { Cdf, Lcdf, Lccdf };
 
+double vm_eval_cdf_grads(const KernelCtx& ctx, int64_t N, double seed,
+                         double* adj0, int64_t len0, double* adj1, int64_t len1,
+                         double* adj2, int64_t len2, ScratchArena* arena) {
+  const double pi = stan::math::pi();
+  VmElementGrad* el = arena->alloc<VmElementGrad>(static_cast<size_t>(N));
+  double* prefix = arena->alloc<double>(static_cast<size_t>(N));
+  double prod = 1.0;
+  for (int64_t n = 0; n < N; ++n) {
+    prefix[n] = prod;
+    const double x_n = tcdf_val(ctx, 0, n);
+    if (x_n == -pi) {
+      el[n] = {0.0, 0.0, 0.0, 0.0};
+      prod = 0.0;
+    } else if (x_n == pi) {
+      el[n] = {1.0, 0.0, 0.0, 0.0};
+    } else {
+      el[n] = vm_element_dual(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
+      prod *= el[n].value;
+    }
+  }
+  double suffix = 1.0;
+  for (int64_t n = N - 1; n >= 0; --n) {
+    const double x_n = tcdf_val(ctx, 0, n);
+    if (x_n != -pi && x_n != pi) {
+      const double g = seed * prefix[n] * suffix;
+      tcdf_at(adj0, len0, n) += g * el[n].dx;
+      tcdf_at(adj1, len1, n) += g * el[n].dmu;
+      tcdf_at(adj2, len2, n) += g * el[n].dk;
+    }
+    suffix *= el[n].value;
+  }
+  return prod;
+}
+
+template <VmKind Kind>
+double vm_eval_log_grads(const KernelCtx& ctx, int64_t N, double seed,
+                         double* adj0, int64_t len0, double* adj1, int64_t len1,
+                         double* adj2, int64_t len2, bool want_adj) {
+  const double pi = stan::math::pi();
+  double res = 0.0;
+  for (int64_t n = 0; n < N; ++n) {
+    const double x_n = tcdf_val(ctx, 0, n);
+    if (x_n == -pi) {
+      if constexpr (Kind == VmKind::Lcdf) res += stan::math::NEGATIVE_INFTY;
+    } else if (x_n == pi) {
+      if constexpr (Kind == VmKind::Lccdf) res += stan::math::NEGATIVE_INFTY;
+    } else {
+      const VmElementGrad e =
+          vm_element_dual(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
+      res += (Kind == VmKind::Lcdf) ? std::log(e.value)
+                                    : stan::math::log1m(e.value);
+      if (want_adj && (e.dx != 0.0 || e.dmu != 0.0 || e.dk != 0.0)) {
+        const double g = (Kind == VmKind::Lcdf) ? (seed / e.value)
+                                                : (seed / (e.value - 1.0));
+        tcdf_at(adj0, len0, n) += g * e.dx;
+        tcdf_at(adj1, len1, n) += g * e.dmu;
+        tcdf_at(adj2, len2, n) += g * e.dk;
+      }
+    }
+  }
+  return res;
+}
+
 template <VmKind Kind>
 TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
   const double pi = stan::math::pi();
@@ -2177,46 +1993,12 @@ TcdfAdj<3> vm_reverse(const KernelCtx& ctx, double seed, ScratchArena* arena) {
     return adj;
   }
   if constexpr (Kind == VmKind::Cdf) {
-    VmElementGrad* el = arena->alloc<VmElementGrad>(static_cast<size_t>(N));
-    double* prefix = arena->alloc<double>(static_cast<size_t>(N));
-    double prod = 1.0;
-    for (int64_t n = 0; n < N; ++n) {
-      prefix[n] = prod;
-      const double x_n = tcdf_val(ctx, 0, n);
-      if (x_n == -pi) {
-        el[n] = {0.0, 0.0, 0.0, 0.0};
-        prod = 0.0;
-      } else if (x_n == pi) {
-        el[n] = {1.0, 0.0, 0.0, 0.0};
-      } else {
-        el[n] = vm_element_dual(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
-        prod *= el[n].value;
-      }
-    }
-    double suffix = 1.0;
-    for (int64_t n = N - 1; n >= 0; --n) {
-      const double x_n = tcdf_val(ctx, 0, n);
-      if (x_n != -pi && x_n != pi) {
-        const double g = seed * prefix[n] * suffix;
-        tcdf_at(adj.data[0], adj.len[0], n) += g * el[n].dx;
-        tcdf_at(adj.data[1], adj.len[1], n) += g * el[n].dmu;
-        tcdf_at(adj.data[2], adj.len[2], n) += g * el[n].dk;
-      }
-      suffix *= el[n].value;
-    }
+    (void)vm_eval_cdf_grads(ctx, N, seed, adj.data[0], adj.len[0], adj.data[1],
+                            adj.len[1], adj.data[2], adj.len[2], arena);
   } else {
-    for (int64_t n = 0; n < N; ++n) {
-      const double x_n = tcdf_val(ctx, 0, n);
-      if (x_n == -pi || x_n == pi) continue;
-      const VmElementGrad e =
-          vm_element_dual(x_n, tcdf_val(ctx, 1, n), tcdf_val(ctx, 2, n));
-      if (e.dx == 0.0 && e.dmu == 0.0 && e.dk == 0.0) continue;
-      const double g =
-          Kind == VmKind::Lcdf ? seed / e.value : seed / (e.value - 1.0);
-      tcdf_at(adj.data[0], adj.len[0], n) += g * e.dx;
-      tcdf_at(adj.data[1], adj.len[1], n) += g * e.dmu;
-      tcdf_at(adj.data[2], adj.len[2], n) += g * e.dk;
-    }
+    (void)vm_eval_log_grads<Kind>(ctx, N, seed, adj.data[0], adj.len[0],
+                                  adj.data[1], adj.len[1], adj.data[2],
+                                  adj.len[2], true);
   }
   return adj;
 }
@@ -2254,67 +2036,20 @@ void vm_fwd(KernelCtx& ctx) {
       double prod = 1.0;
       for (int64_t n = 0; n < N; ++n) {
         const double x_n = y.at(n);
-        if (x_n == -pi) {
+        if (x_n == -pi)
           prod *= 0.0;
-        } else if (x_n != pi) {
+        else if (x_n != pi)
           prod *= vm_element_dual(x_n, mu.at(n), k.at(n)).value;
-        }
       }
       ctx.out.data[0] = prod;
       return;
     }
     ScratchMark scratch(ctx_scratch(ctx));
-    VmElementGrad* el =
-        scratch.arena()->alloc<VmElementGrad>(static_cast<size_t>(N));
-    double* prefix = scratch.arena()->alloc<double>(static_cast<size_t>(N));
-    double prod = 1.0;
-    for (int64_t n = 0; n < N; ++n) {
-      prefix[n] = prod;
-      const double x_n = y.at(n);
-      if (x_n == -pi) {
-        el[n] = {0.0, 0.0, 0.0, 0.0};
-        prod = 0.0;
-      } else if (x_n == pi) {
-        el[n] = {1.0, 0.0, 0.0, 0.0};
-      } else {
-        el[n] = vm_element_dual(x_n, mu.at(n), k.at(n));
-        prod *= el[n].value;
-      }
-    }
-    ctx.out.data[0] = prod;
-    double suffix = 1.0;
-    for (int64_t n = N - 1; n >= 0; --n) {
-      const double x_n = y.at(n);
-      if (x_n != -pi && x_n != pi) {
-        const double g = prefix[n] * suffix;
-        tcdf_at(adj0, y.len, n) += g * el[n].dx;
-        tcdf_at(adj1, mu.len, n) += g * el[n].dmu;
-        tcdf_at(adj2, k.len, n) += g * el[n].dk;
-      }
-      suffix *= el[n].value;
-    }
+    ctx.out.data[0] = vm_eval_cdf_grads(ctx, N, 1.0, adj0, y.len, adj1, mu.len,
+                                        adj2, k.len, scratch.arena());
   } else {
-    double res = 0.0;
-    for (int64_t n = 0; n < N; ++n) {
-      const double x_n = y.at(n);
-      if (x_n == -pi) {
-        if constexpr (Kind == VmKind::Lcdf) res += stan::math::NEGATIVE_INFTY;
-      } else if (x_n == pi) {
-        if constexpr (Kind == VmKind::Lccdf) res += stan::math::NEGATIVE_INFTY;
-      } else {
-        const VmElementGrad e = vm_element_dual(x_n, mu.at(n), k.at(n));
-        res += (Kind == VmKind::Lcdf) ? std::log(e.value)
-                                      : stan::math::log1m(e.value);
-        if (stash && (e.dx != 0.0 || e.dmu != 0.0 || e.dk != 0.0)) {
-          const double g = (Kind == VmKind::Lcdf) ? (1.0 / e.value)
-                                                  : (1.0 / (e.value - 1.0));
-          tcdf_at(adj0, y.len, n) += g * e.dx;
-          tcdf_at(adj1, mu.len, n) += g * e.dmu;
-          tcdf_at(adj2, k.len, n) += g * e.dk;
-        }
-      }
-    }
-    ctx.out.data[0] = res;
+    ctx.out.data[0] = vm_eval_log_grads<Kind>(ctx, N, 1.0, adj0, y.len, adj1,
+                                              mu.len, adj2, k.len, stash);
   }
 }
 
@@ -2328,6 +2063,43 @@ STANLI_VM_KERNEL(von_mises_lccdf, VmKind::Lccdf)
 
 // Shared reverse fallback for neg_binomial_2_{lcdf,lccdf}, reusing
 // inc_beta_log_partials instead of duplicating the inc_beta gradient stack.
+struct Nb2Param {
+  double p = 0.0, dd = 1.0, scale = 0.0, phi_s = 0.0, mu_s = 0.0, sum_s = 0.0;
+  double beta_dbl = 0.0;
+};
+
+template <bool Complement>
+inline Nb2Param nb2_param(double mu, double phi) noexcept {
+  Nb2Param q;
+  if constexpr (Complement) {
+    q.beta_dbl = phi / mu;
+    const double inv_bp1 = 1.0 / (q.beta_dbl + 1.0);
+    q.p = q.beta_dbl * inv_bp1;
+    q.dd = inv_bp1 * inv_bp1;
+  } else {
+    q.scale = std::max(phi, mu);
+    q.phi_s = phi / q.scale;
+    q.mu_s = mu / q.scale;
+    q.sum_s = q.phi_s + q.mu_s;
+    q.p = q.phi_s / q.sum_s;
+  }
+  return q;
+}
+
+template <bool Complement>
+inline void nb2_accum_mu_phi(double g, double mu, const Nb2Param& q,
+                             double& mu_slot, double& phi_slot) noexcept {
+  if constexpr (Complement) {
+    const double g_over_mu = g / mu;
+    phi_slot += g_over_mu;
+    mu_slot -= g_over_mu * q.beta_dbl;
+  } else {
+    const double factor = (g / q.scale) / (q.sum_s * q.sum_s);
+    phi_slot += factor * q.mu_s;
+    mu_slot -= factor * q.phi_s;
+  }
+}
+
 template <bool Complement>
 TcdfAdj<2> nb2_log_reverse(const KernelCtx& ctx, double seed,
                            ScratchArena* arena) {
@@ -2345,52 +2117,30 @@ TcdfAdj<2> nb2_log_reverse(const KernelCtx& ctx, double seed,
   double* partial_pair =
       arena->alloc_zero<double>(static_cast<size_t>(size_pair));
   double* partial_alpha = arena->alloc_zero<double>(static_cast<size_t>(lp));
-  const auto n_val = [&](int64_t i) -> double {
-    return n[size_n == 1 ? 0 : i];
-  };
   for (int64_t i = 0; i < N && !negative; ++i) {
-    const double n_dbl = n_val(i);
+    const double n_dbl = n[size_n == 1 ? 0 : i];
     if constexpr (Complement) {
       if (n_dbl == std::numeric_limits<int>::max()) break;
     }
     const double mu = tcdf_val(ctx, 0, i), phi = tcdf_val(ctx, 1, i);
-    double p_dbl = 0.0, dd = 1.0;
-    if constexpr (Complement) {
-      const double beta_dbl = phi / mu;
-      const double inv_bp1 = stan::math::inv(beta_dbl + 1.0);
-      p_dbl = beta_dbl * inv_bp1;
-      dd = stan::math::square(inv_bp1);
-    } else {
-      const double scale = std::max(phi, mu);
-      const double phi_s = phi / scale, mu_s = mu / scale;
-      p_dbl = phi_s / (phi_s + mu_s);
-    }
-    const double I = stan::math::inc_beta(phi, n_dbl + 1.0, p_dbl);
+    const Nb2Param q = nb2_param<Complement>(mu, phi);
+    const double I = stan::math::inc_beta(phi, n_dbl + 1.0, q.p);
     const double P = Complement ? 1.0 - I : I;
     double dp = 0.0, da = 0.0, db = 0.0;
-    inc_beta_log_partials(phi, n_dbl + 1.0, p_dbl, Complement, I, P, true, true,
+    inc_beta_log_partials(phi, n_dbl + 1.0, q.p, Complement, I, P, true, true,
                           false, dp, da, db);
     tcdf_at(partial_alpha, lp, i) += da;
-    tcdf_at(partial_pair, size_pair, i) += dd * dp;
+    tcdf_at(partial_pair, size_pair, i) += q.dd * dp;
   }
   double* mu_adj = adj.data[0];
   double* phi_adj = adj.data[1];
   for (int64_t i = 0; i < lp; ++i) phi_adj[i] += seed * partial_alpha[i];
   for (int64_t i = size_pair - 1; i >= 0; --i) {
     const double mu = tcdf_val(ctx, 0, i), phi = tcdf_val(ctx, 1, i);
-    const double g = seed * partial_pair[i];
-    if constexpr (Complement) {
-      const double g_over_mu = g / mu;
-      tcdf_at(phi_adj, adj.len[1], i) += g_over_mu;
-      tcdf_at(mu_adj, adj.len[0], i) -= g_over_mu * (phi / mu);
-    } else {
-      const double scale = std::max(phi, mu);
-      const double phi_s = phi / scale, mu_s = mu / scale;
-      const double sum_s = phi_s + mu_s;
-      const double factor = (g / scale) / (sum_s * sum_s);
-      tcdf_at(phi_adj, adj.len[1], i) += factor * mu_s;
-      tcdf_at(mu_adj, adj.len[0], i) -= factor * phi_s;
-    }
+    const Nb2Param q = nb2_param<Complement>(mu, phi);
+    nb2_accum_mu_phi<Complement>(seed * partial_pair[i], mu, q,
+                                 tcdf_at(mu_adj, adj.len[0], i),
+                                 tcdf_at(phi_adj, adj.len[1], i));
   }
   return adj;
 }
@@ -2406,17 +2156,14 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
   if ((size_n != 1 && size_n != N) || (lm != 1 && lm != N) ||
       (lp != 1 && lp != N))
     return false;
-  for (int64_t i = 0; i < lm; ++i) {
-    const double v = ctx.in[0].data[i];
-    if (!(v > 0.0 && std::isfinite(v))) return false;
-  }
-  for (int64_t i = 0; i < lp; ++i) {
-    const double v = ctx.in[1].data[i];
-    if (!(v > 0.0 && std::isfinite(v))) return false;
-  }
-  for (int64_t i = 0; i < size_n; ++i) {
+  for (int64_t i = 0; i < lm; ++i)
+    if (!(ctx.in[0].data[i] > 0.0 && std::isfinite(ctx.in[0].data[i])))
+      return false;
+  for (int64_t i = 0; i < lp; ++i)
+    if (!(ctx.in[1].data[i] > 0.0 && std::isfinite(ctx.in[1].data[i])))
+      return false;
+  for (int64_t i = 0; i < size_n; ++i)
     if (n[i] < 0 || n[i] == std::numeric_limits<int>::max()) return false;
-  }
   double* mu_adj = need_grad ? ctx.scratch : nullptr;
   double* phi_adj = need_grad ? ctx.scratch + lm : nullptr;
   if (need_grad) {
@@ -2428,38 +2175,21 @@ bool try_nb2_fast_fwd(KernelCtx& ctx) {
     const double mu = ctx.in[0].data[lm == 1 ? 0 : i];
     const double phi = ctx.in[1].data[lp == 1 ? 0 : i];
     const double b_dbl = static_cast<double>(n[size_n == 1 ? 0 : i]) + 1.0;
-    double y_dbl = 0.0, scale = 0.0, phi_s = 0.0, mu_s = 0.0, sum_s = 0.0;
-    double beta_dbl = 0.0, inv_beta_p1 = 0.0;
-    if constexpr (Complement) {
-      beta_dbl = phi / mu;
-      inv_beta_p1 = 1.0 / (beta_dbl + 1.0);
-      y_dbl = beta_dbl * inv_beta_p1;
-    } else {
-      scale = std::max(phi, mu);
-      phi_s = phi / scale;
-      mu_s = mu / scale;
-      sum_s = phi_s + mu_s;
-      y_dbl = phi_s / sum_s;
-    }
-    if (!(y_dbl > 0.0 && y_dbl < 1.0)) return false;
-    const double I = stan::math::inc_beta(phi, b_dbl, y_dbl);
+    const Nb2Param q = nb2_param<Complement>(mu, phi);
+    if (!(q.p > 0.0 && q.p < 1.0)) return false;
+    const double I = stan::math::inc_beta(phi, b_dbl, q.p);
     const double P = Complement ? 1.0 - I : I;
     if (!(P > 0.0)) return false;
     if (need_grad) {
       double d_y = 0.0, d_a = 0.0, d_b = 0.0;
-      if (!log_inc_beta_grad(phi, b_dbl, y_dbl, Complement, I, d_y, d_a, d_b) ||
+      if (!log_inc_beta_grad(phi, b_dbl, q.p, Complement, I, d_y, d_a, d_b) ||
           !std::isfinite(d_y)) {
         return false;
       }
-      if constexpr (Complement) {
-        const double g_over_mu = (inv_beta_p1 * inv_beta_p1 * d_y) / mu;
-        mu_adj[lm == 1 ? 0 : i] -= g_over_mu * beta_dbl;
-        phi_adj[lp == 1 ? 0 : i] += d_a + g_over_mu;
-      } else {
-        const double factor = (d_y / scale) / (sum_s * sum_s);
-        mu_adj[lm == 1 ? 0 : i] -= factor * phi_s;
-        phi_adj[lp == 1 ? 0 : i] += d_a + factor * mu_s;
-      }
+      double& ps = phi_adj[lp == 1 ? 0 : i];
+      ps += d_a;
+      nb2_accum_mu_phi<Complement>(q.dd * d_y, mu, q, mu_adj[lm == 1 ? 0 : i],
+                                   ps);
     }
     log_p += std::log(P);
   }

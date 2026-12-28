@@ -173,6 +173,42 @@ make_mj_ordinal_ops(mj::Builder& b, BlockFn mk_block, ColdBlockFn mk_cold,
                     Expm1Fn mk_expm1) {
   return {b, mk_block, mk_cold, mk_cf, mk_exp, mk_log1p, mk_expm1};
 }
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn>
+struct MjLogisticOps {
+  mj::Builder& b;
+  BlockFn mk_block;
+  ColdBlockFn mk_cold;
+  CfFn mk_cf;
+  ExpFn mk_exp;
+  Value constant(double c) const { return mk_cf(c); }
+  Value add(Value a, Value c) const { return b.add(a, c); }
+  Value sub(Value a, Value c) const { return b.sub(a, c); }
+  Value mul(Value a, Value c) const { return b.mul(a, c); }
+  Value div(Value a, Value c) const { return b.div(a, c); }
+  Value neg(Value a) const { return b.neg(a); }
+  Value exp(Value a) const { return mk_exp(a); }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_lt(Value v, double cutoff, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    const mj::Block hot = mk_block({}), tail = mk_cold(),
+                    done = mk_block({Type::F64});
+    b.br_cond(b.cmp(Cond::Lt, v, mk_cf(cutoff)), hot, {}, tail, {});
+    b.set_block(hot);
+    b.br(done, {then_fn()});
+    b.set_block(tail);
+    b.br(done, {else_fn()});
+    b.set_block(done);
+    return b.param(done, 0);
+  }
+};
+
+template <typename BlockFn, typename ColdBlockFn, typename CfFn, typename ExpFn>
+MjLogisticOps<BlockFn, ColdBlockFn, CfFn, ExpFn> make_mj_logistic_ops(
+    mj::Builder& b, BlockFn mk_block, ColdBlockFn mk_cold, CfFn mk_cf,
+    ExpFn mk_exp) {
+  return {b, mk_block, mk_cold, mk_cf, mk_exp};
+}
 }  // namespace
 
 int64_t Emitter::elementwise_len(const Op& op) const {
@@ -251,7 +287,7 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
         else if (use_hw_fma)
           r = b().fma(a, bb, c);
         else
-          r = call_pure((const void*)&std_fma_pure, kSigTernary, {a, bb, c});
+          r = call_nomem((const void*)&std_fma_pure, kSigTernary, {a, bb, c});
         put(out(op), k, r);
       }
       return true;
@@ -648,7 +684,7 @@ bool Emitter::lower_unary(const Op& op) {
           const Value arg = checked_log1p ? x : b().neg(x);
           const Value r =
               n == 1 ? emit_log1p_scalar(arg)
-                     : call_pure((const void*)log1p_fn, kSigUnary, {arg});
+                     : call_nomem((const void*)log1p_fn, kSigUnary, {arg});
           put(out(op), k, b().select(b().cmp(Cond::Ne, x, x), arg, r));
         }
         return true;
@@ -675,7 +711,7 @@ bool Emitter::lower_unary(const Op& op) {
         cold_throw_unary(bad, x, 0);
         const void* fn = is_phi ? (const void*)&phi_unchecked_pure
                                 : (const void*)&inv_phi_unchecked_pure;
-        put(out(op), 0, call_pure(fn, kSigUnary, {x}));
+        put(out(op), 0, call_nomem(fn, kSigUnary, {x}));
         return true;
       }
       if (n == 1 && u == UnaryOp::Table) {
@@ -692,13 +728,13 @@ bool Emitter::lower_unary(const Op& op) {
           put(out(op), 0,
               log_inv_logit_value_ops(
                   ops, x, block_math::kExpTabMaxAbs, [&](Value v) {
-                    return call_pure((const void*)&ordinal_log_inv_logit,
-                                     kSigUnary, {v});
+                    return call_nomem((const void*)&ordinal_log_inv_logit,
+                                      kSigUnary, {v});
                   }));
           return true;
         }
         if (const void* fn = inline_table_fn(op.aux)) {
-          put(out(op), 0, call_pure(fn, kSigUnary, {el(in(op, 0), 0)}));
+          put(out(op), 0, call_nomem(fn, kSigUnary, {el(in(op, 0), 0)}));
           return true;
         }
       }
@@ -713,7 +749,7 @@ bool Emitter::lower_unary(const Op& op) {
       if (f) {
         for (int64_t k = 0; k < n; ++k)
           put(out(op), k,
-              call_pure((const void*)f, kSigUnary, {el(in(op, 0), k)}));
+              call_nomem((const void*)f, kSigUnary, {el(in(op, 0), k)}));
         return true;
       }
       if (n != 1) return false;
@@ -746,6 +782,16 @@ bool Emitter::lower_binary(const Op& op) {
             : bop == BinaryOp::Sub ? b().sub(x, z)
             : bop == BinaryOp::Mul ? b().mul(x, z)
                                    : b().div(x, z));
+      }
+      return true;
+    case BinaryOp::Fmax:
+    case BinaryOp::Fmin:
+      for (int64_t k = 0; k < n; ++k) {
+        const Value x = el(in(op, 0), k), z = el(in(op, 1), k);
+        put(out(op), k,
+            emit_extremum_value(
+                b(), Type::F64, [this](double c) { return cf(c); },
+                bop == BinaryOp::Fmax, x, z));
       }
       return true;
     case BinaryOp::IAdd:
@@ -791,8 +837,8 @@ bool Emitter::lower_binary(const Op& op) {
       const PureBinary f = pure_binary(op.sub);
       for (int64_t k = 0; k < n; ++k)
         put(out(op), k,
-            call_pure((const void*)f, kSigBinary,
-                      {el(in(op, 0), k), el(in(op, 1), k)}));
+            call_nomem((const void*)f, kSigBinary,
+                       {el(in(op, 0), k), el(in(op, 1), k)}));
       return true;
     }
     case BinaryOp::LogDiffExp: {
@@ -803,8 +849,8 @@ bool Emitter::lower_binary(const Op& op) {
           [this] { return block({}, true); },
           [this](double c) { return cf(c); });
       put(out(op), 0, log_diff_exp_value_ops(ops, x, y, [&] {
-            return call_pure((const void*)&cold_log_diff_exp, kSigBinary,
-                             {x, y});
+            return call_nomem((const void*)&cold_log_diff_exp, kSigBinary,
+                              {x, y});
           }));
       return true;
     }
@@ -826,8 +872,8 @@ bool Emitter::lower_binary(const Op& op) {
       fail_now();
       b().set_block(cont);
       put(out(op), 0,
-          call_pure((const void*)&block_math::lbeta_unchecked_scalar_fn,
-                    kSigBinary, {a, z}));
+          call_nomem((const void*)&block_math::lbeta_unchecked_scalar_fn,
+                     kSigBinary, {a, z}));
       return true;
     }
     default: {
@@ -837,8 +883,8 @@ bool Emitter::lower_binary(const Op& op) {
         if (const PureBinary f = pure_binary(op.sub)) {
           for (int64_t k = 0; k < n; ++k)
             put(out(op), k,
-                call_pure((const void*)f, kSigBinary,
-                          {el(in(op, 0), k), el(in(op, 1), k)}));
+                call_nomem((const void*)f, kSigBinary,
+                           {el(in(op, 0), k), el(in(op, 1), k)}));
           return true;
         }
       }
@@ -1136,21 +1182,32 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 }
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
-  return u == UnaryOp::Lgamma ||
-         (u != UnaryOp::Log1m && has_inline_unary_pullback(u));
+  return u == UnaryOp::Lgamma || u == UnaryOp::InvLogit ||
+         has_inline_unary_pullback(u);
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
                                    const ValueFn& x, const ValueFn& y) {
   if (u == UnaryOp::Erfc) {
     const Value a = acc();
-    const Value sl = call_pure((const void*)&erfc_slope_pure, kSigUnary, {x()});
+    const Value sl =
+        call_nomem((const void*)&erfc_slope_pure, kSigUnary, {x()});
     return b().add(a, b().mul(s, sl));
   }
   if (u == UnaryOp::Lgamma) {
     const Value a = acc();
-    const Value dg = call_pure((const void*)&digamma_pure, kSigUnary, {x()});
+    const Value dg = call_nomem((const void*)&digamma_pure, kSigUnary, {x()});
     return b().add(a, b().mul(s, dg));
+  }
+  if (u == UnaryOp::InvLogit) {
+    const Value a = acc(), rx = x(), ry = y();
+    auto o = make_mj_logistic_ops(
+        b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+        [this] { return block({}, true); }, [this](double c) { return cf(c); },
+        [this](Value v) {
+          return call_nomem((const void*)&cold_std_exp, kSigUnary, {v});
+        });
+    return b().add(a, b().mul(s, logistic_slope_ops(o, rx, ry)));
   }
   if (!has_unary_pullback_into(u)) return Value{};
   return emit_unary_pullback_into(
@@ -1366,7 +1423,7 @@ bool Emitter::lower_adj_accum(const Op& op) {
         const void* fn = uaux == OP_LOG1M_EXP
                              ? (const void*)&ordinal_log1m_exp_delta
                              : (const void*)&inv_cloglog_delta_pure;
-        return add_delta(call_pure(fn, kSigBinary, {get(x), rs}));
+        return add_delta(call_nomem(fn, kSigBinary, {get(x), rs}));
       }
       const Value r = unary_pullback_into(
           u, rs, [&] { return ow ? cf(0.0) : load_adj(c); },
@@ -1432,11 +1489,42 @@ bool Emitter::lower_adj_accum(const Op& op) {
             [&] { return get(va); }, [&] { return get(vb); },
             [&] { return get(vy); },
             [&](Value rb) {
-              return call_pure((const void*)&std_log_pure, kSigUnary, {rb});
+              return call_nomem((const void*)&std_log_pure, kSigUnary, {rb});
             },
             ca >= 0 ? &pa : nullptr, cb >= 0 ? &pb : nullptr, nullptr);
         if (ca >= 0) into(ca, pa);
         if (cb >= 0) into(cb, pb);
+        return true;
+      }
+      if ((bop == BinaryOp::Fmax || bop == BinaryOp::Fmin) &&
+          !(ca >= 0 && ca == cb)) {
+        const Value t = get(s), ra = get(va), rb = get(vb);
+        emit_extremum_pullback(
+            b(), Type::F64, [this](double c) { return cf(c); },
+            bop == BinaryOp::Fmax, op.law, ra, rb, t, ca >= 0, cb >= 0,
+            [&] { return ow ? cf(0.0) : load_adj(ca); },
+            [&] { return ow ? cf(0.0) : load_adj(cb); },
+            [&](Value x) { store_adj(ca, x); },
+            [&](Value x) { store_adj(cb, x); });
+        return true;
+      }
+      if (bop == BinaryOp::Pow && !(ca >= 0 && ca == cb)) {
+        const Value t = get(s), ra = get(va), rb = get(vb), ry = get(vy);
+        const Value p_ca = ca >= 0 ? adj_addr(ca) : ci(0);
+        const Value p_cb = cb >= 0 ? adj_addr(cb) : ci(0);
+        emit_pow_pullback(
+            b(), [this] { return block(); }, [this] { return block({}, true); },
+            [this](double c) { return cf(c); }, ra, rb, ry, t, ca >= 0, cb >= 0,
+            [&](Value x) { into(ca, x); }, [&](Value x) { into(cb, x); },
+            [&](Value a) {
+              return call_nomem((const void*)&std_log_pure, kSigUnary, {a});
+            },
+            [&] {
+              b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
+                       {p_ca, p_cb, ra, rb, ry, t, ci32((int32_t)op.law),
+                        ci32(ow ? 1 : 0)});
+            });
+        last_adj_ = LastAdj{};
         return true;
       }
       if (bop == BinaryOp::LogDiffExp && !(ca >= 0 && ca == cb)) {
@@ -1453,15 +1541,15 @@ bool Emitter::lower_adj_accum(const Op& op) {
       }
       if (bop == BinaryOp::Lbeta && !(ca >= 0 && ca == cb)) {
         const Value t = get(s), ra = get(va), rb = get(vb);
-        const Value dab =
-            call_pure((const void*)&digamma_pure, kSigUnary, {b().add(ra, rb)});
+        const Value dab = call_nomem((const void*)&digamma_pure, kSigUnary,
+                                     {b().add(ra, rb)});
         if (ca >= 0)
-          into(ca, b().mul(t, b().sub(call_pure((const void*)&digamma_pure,
-                                                kSigUnary, {ra}),
+          into(ca, b().mul(t, b().sub(call_nomem((const void*)&digamma_pure,
+                                                 kSigUnary, {ra}),
                                       dab)));
         if (cb >= 0)
-          into(cb, b().mul(t, b().sub(call_pure((const void*)&digamma_pure,
-                                                kSigUnary, {rb}),
+          into(cb, b().mul(t, b().sub(call_nomem((const void*)&digamma_pure,
+                                                 kSigUnary, {rb}),
                                       dab)));
         return true;
       }

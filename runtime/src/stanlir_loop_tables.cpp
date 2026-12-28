@@ -298,45 +298,7 @@ class Recorder {
       // Its region, a pullback, runs only in a reverse sweep.
       case OpKind::CustomVjp:
         break;
-      case OpKind::Const:
-      case OpKind::Arg:
-      case OpKind::Unary:
-      case OpKind::Binary:
-      case OpKind::Ternary:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Cast:
-      case OpKind::Extract:
-      case OpKind::Insert:
-      case OpKind::Gather:
-      case OpKind::ScatterAdd:
-      case OpKind::Broadcast:
-      case OpKind::Reshape:
-      case OpKind::Concat:
-      case OpKind::Reduce:
-      case OpKind::CallKernel:
-      case OpKind::Yield:
-      case OpKind::TargetAdd:
-      case OpKind::Reject:
-      case OpKind::FatalError:
-      case OpKind::Print:
-      case OpKind::Rng:
-      case OpKind::TapePushF64:
-      case OpKind::TapePopF64:
-      case OpKind::TapePushBit:
-      case OpKind::TapePopBit:
-      case OpKind::TapePushTrip:
-      case OpKind::TapePopTrip:
-      case OpKind::TapeReadF64:
-      case OpKind::TapeReadBit:
-      case OpKind::TapeReadTrip:
-      case OpKind::AdjAccum:
-      case OpKind::AdjZero:
-      case OpKind::AdjRead:
-      case OpKind::Copy:
-      case OpKind::CheckIndex:
-      case OpKind::DotRun:
-      case OpKind::Count_:
+      default:
         if (known_op(oi) && budget_ > 0 && ev_->run_counted(oi, &budget_)) {
           // Data-stage work outside the recorded loops moves to prep: its
           // results become constants, and the op goes, an index check or an
@@ -877,40 +839,7 @@ class Recorder {
         if (zero) return ++resolved_, true;
         break;
       }
-      case OpKind::Const:
-      case OpKind::Arg:
-      case OpKind::Unary:
-      case OpKind::Binary:
-      case OpKind::Ternary:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Cast:
-      case OpKind::Extract:
-      case OpKind::Insert:
-      case OpKind::Gather:
-      case OpKind::ScatterAdd:
-      case OpKind::Broadcast:
-      case OpKind::Reshape:
-      case OpKind::Concat:
-      case OpKind::Reduce:
-      case OpKind::CallKernel:
-      case OpKind::Yield:
-      case OpKind::TapePushF64:
-      case OpKind::TapePopF64:
-      case OpKind::TapePushBit:
-      case OpKind::TapePopBit:
-      case OpKind::TapePushTrip:
-      case OpKind::TapePopTrip:
-      case OpKind::TapeReadF64:
-      case OpKind::TapeReadBit:
-      case OpKind::TapeReadTrip:
-      case OpKind::AdjAccum:
-      case OpKind::AdjZero:
-      case OpKind::AdjRead:
-      case OpKind::Copy:
-      case OpKind::CheckIndex:
-      case OpKind::DotRun:
-      case OpKind::Count_:
+      default:
         break;
     }
     if (known_op(oi)) {
@@ -2988,6 +2917,17 @@ bool LoopDataSliceEvaluator::check_and_eval_outer(const vector<OpId>& outer_ops,
   return true;
 }
 
+namespace {
+bool run_slice_trip(FoldEvaluator& fe, const LoopDataSlice& slice, ValueId iv,
+                    int64_t iv_i) {
+  const double iv_val = (double)iv_i;
+  fe.set(iv, &iv_val);
+  for (OpId oi : slice.inner_ops)
+    if (!fe.run_one(oi)) return false;
+  return true;
+}
+}  // namespace
+
 LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
     ValueId root, RegionId body_r, ValueId iv, int64_t lo, int64_t N) {
   LoopDataEvalSummary res;
@@ -2997,7 +2937,6 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
   const int64_t inner_cost =
       N * std::max<int64_t>(1, (int64_t)slice.inner_ops.size());
   if (!check_and_eval_outer(slice.outer_ops, inner_cost)) return res;
-
   FoldEvaluator& fe = ensure_ev();
   if (slice.inner_ops.empty()) budget_->eval_ops += N;
 
@@ -3006,11 +2945,7 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
   double comp = 0.0;
   double sum_abs = 0.0;
   for (int64_t t = 0; t < N; ++t) {
-    const double iv_val = (double)(lo + t);
-    fe.set(iv, &iv_val);
-    for (OpId oi : slice.inner_ops) {
-      if (!fe.run_one(oi)) return res;
-    }
+    if (!run_slice_trip(fe, slice, iv, lo + t)) return res;
     const double val = *fe.value(root);
     if (!std::isfinite(val)) {
       res.all_finite = false;
@@ -3061,22 +2996,16 @@ bool LoopDataSliceEvaluator::eval_any_conjunction(const vector<ValueId>& roots,
   const int64_t inner_cost =
       N * std::max<int64_t>(1, (int64_t)slice.inner_ops.size());
   if (!check_and_eval_outer(slice.outer_ops, inner_cost)) return false;
-
   FoldEvaluator& fe = ensure_ev();
   if (slice.inner_ops.empty()) budget_->eval_ops += N;
   for (int64_t t = 0; t < N; ++t) {
-    const double iv_val = (double)(lo + t);
-    fe.set(iv, &iv_val);
-    for (OpId oi : slice.inner_ops) {
-      if (!fe.run_one(oi)) return false;
-    }
+    if (!run_slice_trip(fe, slice, iv, lo + t)) return false;
     bool all_t = true;
-    for (ValueId target : roots) {
+    for (ValueId target : roots)
       if (*fe.value(target) == 0.0) {
         all_t = false;
         break;
       }
-    }
     if (all_t) {
       *any_true = true;
       return true;
@@ -3104,11 +3033,7 @@ bool LoopDataSliceEvaluator::eval_partition(ValueId cond, RegionId body_r,
   idx_false->reserve((size_t)N);
   for (int64_t t = 0; t < N; ++t) {
     const int64_t iv_i = lo + t;
-    const double iv_val = (double)iv_i;
-    fe.set(iv, &iv_val);
-    for (OpId oi : slice.inner_ops) {
-      if (!fe.run_one(oi)) return false;
-    }
+    if (!run_slice_trip(fe, slice, iv, iv_i)) return false;
     if (*fe.value(cond) != 0.0)
       idx_true->push_back((int32_t)iv_i);
     else
@@ -3617,25 +3542,10 @@ class LoopDataHoistAndSpec {
         maybe_replace_uniform_operands(oi, op, sc);
         return;
       }
-      vector<vector<double>> out_vals;
-      bool valid_const = true;
-      for (int j = 0; j < op.n_out; ++j) {
-        const ValueId y = m_.out(op, j);
-        vector<double> v = ev_->copy(y);
-        if (!valid_const_elements(m_.type(y).elem, v.data(), (int64_t)v.size()))
-          valid_const = false;
-        ValEntry ve;
-        ve.uniform = true;
-        ve.elem_len = (int64_t)v.size();
-        ve.iv_deps = 0;
-        ve.cone_cost = 0;
-        ve.data = v;
-        sc.local_vals[y.v] = std::move(ve);
-        out_vals.push_back(std::move(v));
-      }
-      if (valid_const) {
-        add_uniform_fold(oi.v, std::move(out_vals));
-      }
+      vector<vector<double>> out_vals((size_t)op.n_out);
+      for (int j = 0; j < op.n_out; ++j)
+        out_vals[(size_t)j] = ev_->copy(m_.out(op, j));
+      record_eval_outputs(oi, op, r, out_vals, 1, 0, 0, 0, sc);
       return;
     }
 

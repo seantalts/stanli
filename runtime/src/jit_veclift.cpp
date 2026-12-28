@@ -1073,6 +1073,11 @@ Value Emitter::call_pure(const void* fn, const Sig& sig,
   return b().call(fn, sig, args);
 }
 
+Value Emitter::call_nomem(const void* fn, const Sig& sig,
+                          const std::vector<Value>& args) {
+  return b().call(fn, sig, args, /*nomem=*/true);
+}
+
 void Emitter::check_rc(Value rc) { fail_if(rc); }
 
 // A TrapIf: no failure block with an edge from every check.

@@ -406,5 +406,36 @@ int main() {
     }
   }
 
+  // corr_matrix truncated-prefix product must not multiply L(0,1)=0 by
+  // L(2,1)=NaN into entries (0,2) and (2,0).
+  {
+    const Kernel* k = find_kernel(OP_CONSTRAIN_CORR_MATRIX);
+    check(k != nullptr, "corr_matrix kernel registered");
+    const std::vector<double> x = {0.2, 0.3,
+                                   std::numeric_limits<double>::quiet_NaN()};
+    std::vector<double> out(9, 0.0);
+    double out2 = 0.0;
+    const int idata[] = {1, 3, 3, 3};
+    KernelCtx ctx;
+    ctx.n_in = 1;
+    ctx.in[0] = Desc{const_cast<double*>(x.data()), 3};
+    ctx.out = Desc{out.data(), 9};
+    ctx.out2 = Desc{&out2, 1};
+    ctx.idata = idata;
+    ctx.n_idata = 4;
+    k->forward(ctx);
+    const Eigen::ArrayXd tx =
+        Eigen::Map<const Eigen::ArrayXd>(x.data(), 3).tanh();
+    const double t0 = tx(0), t1 = tx(1);
+    expect_ulp("corr_matrix NaN prefix (0,0)", out[0], 1.0, 0);
+    expect_ulp("corr_matrix NaN prefix (1,0)", out[1], t0, 0);
+    expect_ulp("corr_matrix NaN prefix (0,1)", out[3], t0, 0);
+    expect_ulp("corr_matrix NaN prefix (1,1)", out[4], 1.0, 0);
+    expect_ulp("corr_matrix NaN prefix (2,0)", out[2], t1, 0);
+    expect_ulp("corr_matrix NaN prefix (0,2)", out[6], t1, 0);
+    check(std::isnan(out[5]) && std::isnan(out[7]) && std::isnan(out[8]),
+          "corr_matrix NaN propagates to (1,2), (2,1), (2,2)");
+  }
+
   return finish("test_constrain_structured");
 }

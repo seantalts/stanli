@@ -373,8 +373,7 @@ struct BlockGen {
   }
   // The unary_pullback_of laws that lane_instr computes inline.
   static bool inline_unary_pb(UnaryOp u) {
-    return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
-           u == UnaryOp::Square || u == UnaryOp::Log1m;
+    return has_inline_unary_pullback(u) && u != UnaryOp::Erfc;
   }
   // Whether I runs inside a fused run (as lane arithmetic). Every block
   // that this lowering runs is a full one (full = true in run_tiles), so an
@@ -852,21 +851,11 @@ struct BlockGen {
         set_mask(it, I.y, b().bor(nonzero(it, I.a), nonzero(it, I.b)));
         return;
       case BinaryOp::Fmax:
-      case BinaryOp::Fmin: {
-        const bool is_max = (BinaryOp)I.sub == BinaryOp::Fmax;
-        const Value b_nan = b().cmp(Cond::Ne, z, z);
-        const Value cmp = b().cmp(is_max ? Cond::Gt : Cond::Lt, x, z);
-        const Value both_z = b().band(b().cmp(Cond::Eq, x, vsplat(0.0)),
-                                      b().cmp(Cond::Eq, z, vsplat(0.0)));
-        const Value xb = b().bitcast(x, Type::I64V);
-        const Value zb = b().bitcast(z, Type::I64V);
-        const Value zpick = b().bitcast(
-            is_max ? b().band(xb, zb) : b().bor(xb, zb), Type::F64V);
-        y = b().vselect(cmp, x, z);
-        y = b().vselect(both_z, zpick, y);
-        y = b().vselect(b_nan, x, y);
+      case BinaryOp::Fmin:
+        y = emit_extremum_value(
+            b(), Type::F64V, [&](double c) { return vsplat(c); },
+            (BinaryOp)I.sub == BinaryOp::Fmax, x, z);
         break;
-      }
       default:
         y = b().div(x, z);
         break;
@@ -974,33 +963,13 @@ struct BlockGen {
   void lane_acc_binary(Iter& it, const Instr& I) {
     const auto bo = (BinaryOp)I.sub;
     if (bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) {
-      const bool is_max = bo == BinaryOp::Fmax;
-      const bool a_active = I.law == 0 || (I.law & 1u) != 0;
-      const bool b_active = I.law == 0 || (I.law & 2u) != 0;
-      const bool ge_law = (I.law == 1);
-      const Value x = get(it, I.a), y = get(it, I.b), t = get(it, I.d);
-      const Value x_nan = b().cmp(Cond::Ne, x, x);
-      const Value y_nan = b().cmp(Cond::Ne, y, y);
-      const Value both_nan = b().band(x_nan, y_nan);
-      const Value beats = b().cmp(is_max ? (ge_law ? Cond::Ge : Cond::Gt)
-                                         : (ge_law ? Cond::Le : Cond::Lt),
-                                  x, y);
-      const Value not_x_nan = b().cmp(Cond::Eq, x, x);
-      const Value a_wins = b().bor(y_nan, b().band(not_x_nan, beats));
-      const Value nan_v = vsplat(std::numeric_limits<double>::quiet_NaN());
-      if (I.da != p.sink && a_active) {
-        const Value cur = get(it, I.da);
-        const Value miss = ge_law ? b().add(cur, vsplat(0.0)) : cur;
-        const Value routed = b().vselect(a_wins, b().add(cur, t), miss);
-        set(it, I.da,
-            mask_cell_set(it, I.da, b().vselect(both_nan, nan_v, routed)));
-      }
-      if (I.db != p.sink && b_active) {
-        const Value cur = get(it, I.db);
-        const Value routed = b().vselect(a_wins, cur, b().add(cur, t));
-        set(it, I.db,
-            mask_cell_set(it, I.db, b().vselect(both_nan, nan_v, routed)));
-      }
+      emit_extremum_pullback(
+          b(), Type::F64V, [&](double c) { return vsplat(c); },
+          bo == BinaryOp::Fmax, I.law, get(it, I.a), get(it, I.b), get(it, I.d),
+          I.da != p.sink, I.db != p.sink, [&] { return get(it, I.da); },
+          [&] { return get(it, I.db); },
+          [&](Value v) { set(it, I.da, mask_cell_set(it, I.da, v)); },
+          [&](Value v) { set(it, I.db, mask_cell_set(it, I.db, v)); });
       return;
     }
     // binary_pullback_of: ca += pa, then cb += pb (or cb -= t for Sub).
@@ -3024,7 +2993,8 @@ struct BlockGen {
       const PureUnary f = pure_unary((uint16_t)u.u, u.aux);
       Value y;
       if (f) {
-        y = b().call((const void*)f, Sig{Type::F64, {Type::F64}}, {x});
+        y = b().call((const void*)f, Sig{Type::F64, {Type::F64}}, {x},
+                     /*nomem=*/true);
       } else {
         const Value dst = tile_addr(u.tile);
         const Value rc = b().call(

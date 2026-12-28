@@ -1088,6 +1088,33 @@ template <int OP>
   }
 }
 
+using AdjUnaryBlockFn = void (*)(const double*, double*, int) noexcept;
+
+constexpr AdjUnaryBlockFn adj_unary_block_fn(UnaryOp uop) noexcept {
+  switch (uop) {
+    case UnaryOp::Log1pExp:
+      return block_math::block_inv_logit;
+    case UnaryOp::Lgamma:
+      return block_math::block_digamma;
+    case UnaryOp::Erfc:
+      return block_math::block_erfc_slope;
+    case UnaryOp::Erf:
+      return block_math::block_erf_slope;
+    case UnaryOp::Sin:
+      return block_math::block_cos;
+    case UnaryOp::Cos:
+      return block_math::block_cos_slope;
+    case UnaryOp::Sinh:
+      return block_math::block_cosh;
+    case UnaryOp::Cosh:
+      return block_math::block_sinh;
+    case UnaryOp::Tanh:
+      return block_math::block_tanh_slope;
+    default:
+      return nullptr;
+  }
+}
+
 template <int OP>
 [[gnu::always_inline]] inline void adj_unary_v(const VmUnaryVRule& r,
                                                const double* __restrict vals,
@@ -1098,14 +1125,16 @@ template <int OP>
   const double* const sv = vals + r.vseed;
   const UnaryOp uop =
       OP == kAnyOp ? (UnaryOp)(r.op_aux & 0xFFFFu) : (UnaryOp)OP;
-  if (uop == UnaryOp::Log1pExp) {
-    // The pullback is seed * inv_logit(x). block_inv_logit computes each
-    // lane with the same inv_logit_lane (and Stan Math's inv_logit past
-    // |x| > 700) that the scalar rule uses, so the bits are the same.
+  const AdjUnaryBlockFn block_fn =
+      OP == kAnyOp ? adj_unary_block_fn(uop) : adj_unary_block_fn((UnaryOp)OP);
+  if (block_fn != nullptr && (uop == UnaryOp::Log1pExp || r.len >= 16)) {
+    // Log1pExp uses block_inv_logit unconditionally (matching the scalar
+    // inv_logit_lane bits); the other transcendental slopes dispatch for
+    // r.len >= 16 to amortize block_math preamble cost.
     double g[64];
     for (size_t n0 = 0; n0 < r.len; n0 += 64) {
       const uint32_t k = (uint32_t)(r.len - n0 < 64 ? r.len - n0 : 64);
-      block_math::block_inv_logit(xv + n0, g, (int)k);
+      block_fn(xv + n0, g, (int)k);
       if (r.ow) {
         for (uint32_t i = 0; i < k; ++i) {
           double acc = 0.0;

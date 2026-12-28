@@ -820,6 +820,13 @@ int64_t mat_span(bool trans, int64_t rows, int64_t cols, int64_t ld) noexcept {
   return (rc - 1) * ld + rr;
 }
 
+inline void copy_col_major(double* dst, int64_t ldd, const double* src,
+                           int64_t lds, int64_t m, int64_t n) noexcept {
+  for (int64_t j = 0; j < n; ++j)
+    std::memcpy(dst + j * ldd, src + j * lds,
+                static_cast<size_t>(m) * sizeof(double));
+}
+
 void gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
           double alpha, const double* a, int64_t lda, const double* b,
           int64_t ldb, double beta, double* c, int64_t ldc) {
@@ -834,16 +841,10 @@ void gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
   if (buffers_overlap(c, c_span, a, a_span) ||
       buffers_overlap(c, c_span, b, b_span)) {
     std::vector<double> tmp(static_cast<size_t>(m * n));
-    if (beta != 0.0) {
-      for (int64_t j = 0; j < n; ++j)
-        std::memcpy(tmp.data() + j * m, c + j * ldc,
-                    static_cast<size_t>(m) * sizeof(double));
-    }
+    if (beta != 0.0) copy_col_major(tmp.data(), m, c, ldc, m, n);
     gemm_noalias(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta,
                  tmp.data(), m);
-    for (int64_t j = 0; j < n; ++j)
-      std::memcpy(c + j * ldc, tmp.data() + j * m,
-                  static_cast<size_t>(m) * sizeof(double));
+    copy_col_major(c, ldc, tmp.data(), m, m, n);
     return;
   }
   gemm_noalias(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
@@ -1181,6 +1182,17 @@ namespace {
 
 namespace mj = ::veclift;
 
+bool compile_kernel_opt(mj::Function& fn, const mj::Target& target,
+                        mj::Code& code, std::string* err) {
+  mj::CompileOptions opt;
+  opt.optimize = true;
+  opt.passes.hoist = true;
+  opt.passes.promote = true;
+  opt.passes.exits = true;
+  opt.loop_align = 32;
+  return mj::compile(fn, target, code, err, opt);
+}
+
 // Register micro-kernel tile limits (shared by cross-target compile_info()).
 constexpr int64_t kMaxMr = 16;
 constexpr int64_t kMaxNr = 6;
@@ -1252,14 +1264,23 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
     }
   };
 
-  std::vector<mj::Type> loop_params;
-  loop_params.reserve(3 + static_cast<size_t>(nacc));
-  loop_params.push_back(mj::Type::I64);  // k_rem
-  loop_params.push_back(mj::Type::I64);  // a_ptr
-  loop_params.push_back(mj::Type::I64);  // b_ptr
-  for (int i = 0; i < nacc; ++i) loop_params.push_back(mj::Type::F64V);
+  auto pack_state = [&](mj::Value k, mj::Value a, mj::Value bval,
+                        const std::vector<mj::Value>& acc) {
+    std::vector<mj::Value> v{k, a, bval};
+    v.insert(v.end(), acc.begin(), acc.end());
+    return v;
+  };
+  auto block_acc = [&](mj::Block blk, int base) {
+    std::vector<mj::Value> acc(static_cast<size_t>(nacc));
+    for (int i = 0; i < nacc; ++i)
+      acc[static_cast<size_t>(i)] = b.param(blk, base + i);
+    return acc;
+  };
 
   std::vector<mj::Type> epi_params(static_cast<size_t>(nacc), mj::Type::F64V);
+  std::vector<mj::Type> loop_params{mj::Type::I64, mj::Type::I64,
+                                    mj::Type::I64};
+  loop_params.insert(loop_params.end(), epi_params.begin(), epi_params.end());
 
   const mj::Block hdr4 = b.block(loop_params);
   const mj::Block body4 = b.block();
@@ -1267,64 +1288,36 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
   const mj::Block body1 = b.block();
   const mj::Block epi = b.block(epi_params);
 
-  std::vector<mj::Value> init_args;
-  init_args.reserve(3 + static_cast<size_t>(nacc));
-  init_args.push_back(k_in);
-  init_args.push_back(a_in);
-  init_args.push_back(b_in);
   const mj::Value zero_v = b.splat(b.cf64(0.0));
-  for (int i = 0; i < nacc; ++i) init_args.push_back(zero_v);
-  b.br(hdr4, init_args);
+  b.br(hdr4,
+       pack_state(k_in, a_in, b_in,
+                  std::vector<mj::Value>(static_cast<size_t>(nacc), zero_v)));
 
   b.set_block(hdr4);
-  const mj::Value k4 = b.param(hdr4, 0);
-  const mj::Value a4 = b.param(hdr4, 1);
-  const mj::Value b4 = b.param(hdr4, 2);
-  std::vector<mj::Value> acc4(static_cast<size_t>(nacc));
-  for (int i = 0; i < nacc; ++i)
-    acc4[static_cast<size_t>(i)] = b.param(hdr4, 3 + i);
-
-  std::vector<mj::Value> pass4;
-  pass4.reserve(3 + static_cast<size_t>(nacc));
-  pass4.push_back(k4);
-  pass4.push_back(a4);
-  pass4.push_back(b4);
-  for (int i = 0; i < nacc; ++i) pass4.push_back(acc4[static_cast<size_t>(i)]);
-  b.br_cond(b.cmp(mj::Cond::Ge, k4, b.ci64(4)), body4, {}, hdr1, pass4);
+  const mj::Value k4 = b.param(hdr4, 0), a4 = b.param(hdr4, 1),
+                  b4 = b.param(hdr4, 2);
+  auto acc4 = block_acc(hdr4, 3);
+  b.br_cond(b.cmp(mj::Cond::Ge, k4, b.ci64(4)), body4, {}, hdr1,
+            pack_state(k4, a4, b4, acc4));
 
   b.set_block(body4);
   for (int u = 0; u < 4; ++u) emit_k_step(a4, b4, u, acc4);
-  std::vector<mj::Value> next4;
-  next4.reserve(3 + static_cast<size_t>(nacc));
-  next4.push_back(b.sub(k4, b.ci64(4)));
-  next4.push_back(b.add(a4, b.ci64(4 * mr * 8)));
-  next4.push_back(b.add(b4, b.ci64(4 * nr * 8)));
-  for (int i = 0; i < nacc; ++i) next4.push_back(acc4[static_cast<size_t>(i)]);
-  b.br(hdr4, next4);
+  b.br(hdr4, pack_state(b.sub(k4, b.ci64(4)), b.add(a4, b.ci64(4 * mr * 8)),
+                        b.add(b4, b.ci64(4 * nr * 8)), acc4));
 
   b.set_block(hdr1);
-  const mj::Value k1 = b.param(hdr1, 0);
-  const mj::Value a1 = b.param(hdr1, 1);
-  const mj::Value b1 = b.param(hdr1, 2);
-  std::vector<mj::Value> acc1(static_cast<size_t>(nacc));
-  for (int i = 0; i < nacc; ++i)
-    acc1[static_cast<size_t>(i)] = b.param(hdr1, 3 + i);
+  const mj::Value k1 = b.param(hdr1, 0), a1 = b.param(hdr1, 1),
+                  b1 = b.param(hdr1, 2);
+  auto acc1 = block_acc(hdr1, 3);
   b.br_cond(b.cmp(mj::Cond::Gt, k1, b.ci64(0)), body1, {}, epi, acc1);
 
   b.set_block(body1);
   emit_k_step(a1, b1, 0, acc1);
-  std::vector<mj::Value> next1;
-  next1.reserve(3 + static_cast<size_t>(nacc));
-  next1.push_back(b.sub(k1, b.ci64(1)));
-  next1.push_back(b.add(a1, b.ci64(mr * 8)));
-  next1.push_back(b.add(b1, b.ci64(nr * 8)));
-  for (int i = 0; i < nacc; ++i) next1.push_back(acc1[static_cast<size_t>(i)]);
-  b.br(hdr1, next1);
+  b.br(hdr1, pack_state(b.sub(k1, b.ci64(1)), b.add(a1, b.ci64(mr * 8)),
+                        b.add(b1, b.ci64(nr * 8)), acc1));
 
   b.set_block(epi);
-  std::vector<mj::Value> acc_f(static_cast<size_t>(nacc));
-  for (int i = 0; i < nacc; ++i)
-    acc_f[static_cast<size_t>(i)] = b.param(epi, i);
+  const auto acc_f = block_acc(epi, 0);
   const mj::Value alpha_v = b.splat(b.load(mj::Type::F64, ab_ptr, 0, tag_ab));
   mj::Value beta_v;
   if (!beta_zero) {
@@ -1353,14 +1346,7 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
     }
   }
   b.ret();
-
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.passes.hoist = true;
-  opt.passes.promote = true;
-  opt.passes.exits = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
+  return compile_kernel_opt(fn, target, code, err);
 }
 
 void default_tile(const mj::Target& target, int* mr, int* nr) noexcept {
@@ -1421,42 +1407,41 @@ void emit_col4_striped_loop(mj::Builder& b, int lanes, mj::Value m_in,
                              ? b.block(std::vector<mj::Type>(4, mj::Type::F64))
                              : b.block();
 
+  auto step_args = [&](const mj::Value* p, int64_t step, int64_t step_b,
+                       const std::vector<mj::Value>& acc) {
+    std::vector<mj::Value> next{b.sub(p[0], b.ci64(step))};
+    for (int i = 1; i < 6; ++i) next.push_back(b.add(p[i], b.ci64(step_b)));
+    next.insert(next.end(), acc.begin(), acc.end());
+    return next;
+  };
+  auto load_params = [&](mj::Block blk, mj::Value* p) {
+    for (int i = 0; i < 6; ++i) p[i] = b.param(blk, i);
+  };
+  auto load_acc = [&](mj::Block blk, int base, int n) {
+    std::vector<mj::Value> acc(has_vec_acc ? static_cast<size_t>(n) : 0);
+    for (size_t i = 0; i < acc.size(); ++i)
+      acc[i] = b.param(blk, base + static_cast<int>(i));
+    return acc;
+  };
   std::vector<mj::Value> init2 = {m_in, a0_in, a1_in, a2_in, a3_in, vec_in};
-  if (has_vec_acc) {
-    const mj::Value zero_v = b.splat(b.cf64(0.0));
-    for (int i = 0; i < 8; ++i) init2.push_back(zero_v);
-  }
+  if (has_vec_acc) init2.insert(init2.end(), 8, b.splat(b.cf64(0.0)));
   b.br(hdr2, init2);
 
   b.set_block(hdr2);
   mj::Value p2[6];
-  for (int i = 0; i < 6; ++i) p2[i] = b.param(hdr2, i);
-  std::vector<mj::Value> acc2a(has_vec_acc ? 4 : 0), acc2b(has_vec_acc ? 4 : 0);
-  if (has_vec_acc) {
-    for (int i = 0; i < 4; ++i) {
-      acc2a[static_cast<size_t>(i)] = b.param(hdr2, 6 + i);
-      acc2b[static_cast<size_t>(i)] = b.param(hdr2, 10 + i);
-    }
-  }
+  load_params(hdr2, p2);
+  auto acc2a = load_acc(hdr2, 6, 4), acc2b = load_acc(hdr2, 10, 4);
   std::vector<mj::Value> pass2(p2, p2 + 6);
-  if (has_vec_acc) {
-    pass2.insert(pass2.end(), acc2a.begin(), acc2a.end());
-    pass2.insert(pass2.end(), acc2b.begin(), acc2b.end());
-  }
-  const mj::Value step2 = b.ci64(2 * lanes);
-  const mj::Value step2_b = b.ci64(2 * lanes * 8);
-  b.br_cond(b.cmp(mj::Cond::Ge, p2[0], step2), body2, {},
+  pass2.insert(pass2.end(), acc2a.begin(), acc2a.end());
+  pass2.insert(pass2.end(), acc2b.begin(), acc2b.end());
+  b.br_cond(b.cmp(mj::Cond::Ge, p2[0], b.ci64(2 * lanes)), body2, {},
             has_vec_acc ? merge2 : hdr_v, pass2);
 
   b.set_block(body2);
   vec_body(p2 + 1, p2[5], 0, acc2a);
   vec_body(p2 + 1, p2[5], lanes * 8, acc2b);
-  std::vector<mj::Value> next2 = {b.sub(p2[0], step2)};
-  for (int i = 1; i < 6; ++i) next2.push_back(b.add(p2[i], step2_b));
-  if (has_vec_acc) {
-    next2.insert(next2.end(), acc2a.begin(), acc2a.end());
-    next2.insert(next2.end(), acc2b.begin(), acc2b.end());
-  }
+  auto next2 = step_args(p2, 2 * lanes, 2 * lanes * 8, acc2a);
+  next2.insert(next2.end(), acc2b.begin(), acc2b.end());
   b.br(hdr2, next2);
 
   if (has_vec_acc) {
@@ -1470,27 +1455,15 @@ void emit_col4_striped_loop(mj::Builder& b, int lanes, mj::Value m_in,
 
   b.set_block(hdr_v);
   mj::Value pv[6];
-  for (int i = 0; i < 6; ++i) pv[i] = b.param(hdr_v, i);
-  std::vector<mj::Value> accv(has_vec_acc ? 4 : 0);
-  if (has_vec_acc) {
-    for (int i = 0; i < 4; ++i)
-      accv[static_cast<size_t>(i)] = b.param(hdr_v, 6 + i);
-  }
-  const mj::Value step_v = b.ci64(lanes);
-  const mj::Value step_vb = b.ci64(lanes * 8);
-  if (has_vec_acc) {
-    b.br_cond(b.cmp(mj::Cond::Ge, pv[0], step_v), body_v, {}, reduce_blk, accv);
-  } else {
-    b.br_cond(b.cmp(mj::Cond::Ge, pv[0], step_v), body_v, {}, hdr_s,
-              std::vector<mj::Value>(pv, pv + 6));
-  }
+  load_params(hdr_v, pv);
+  auto accv = load_acc(hdr_v, 6, 4);
+  b.br_cond(b.cmp(mj::Cond::Ge, pv[0], b.ci64(lanes)), body_v, {},
+            has_vec_acc ? reduce_blk : hdr_s,
+            has_vec_acc ? accv : std::vector<mj::Value>(pv, pv + 6));
 
   b.set_block(body_v);
   vec_body(pv + 1, pv[5], 0, accv);
-  std::vector<mj::Value> nextv = {b.sub(pv[0], step_v)};
-  for (int i = 1; i < 6; ++i) nextv.push_back(b.add(pv[i], step_vb));
-  nextv.insert(nextv.end(), accv.begin(), accv.end());
-  b.br(hdr_v, nextv);
+  b.br(hdr_v, step_args(pv, lanes, lanes * 8, accv));
 
   if (has_vec_acc) {
     b.set_block(reduce_blk);
@@ -1501,21 +1474,13 @@ void emit_col4_striped_loop(mj::Builder& b, int lanes, mj::Value m_in,
 
   b.set_block(hdr_s);
   mj::Value ps[6];
-  for (int i = 0; i < 6; ++i) ps[i] = b.param(hdr_s, i);
-  std::vector<mj::Value> accs(has_vec_acc ? 4 : 0);
-  if (has_vec_acc) {
-    for (int i = 0; i < 4; ++i)
-      accs[static_cast<size_t>(i)] = b.param(hdr_s, 6 + i);
-  }
-  b.br_cond(b.cmp(mj::Cond::Gt, ps[0], b.ci64(0)), body_s, {}, done,
-            has_vec_acc ? accs : std::vector<mj::Value>{});
+  load_params(hdr_s, ps);
+  auto accs = load_acc(hdr_s, 6, 4);
+  b.br_cond(b.cmp(mj::Cond::Gt, ps[0], b.ci64(0)), body_s, {}, done, accs);
 
   b.set_block(body_s);
   scalar_body(ps + 1, ps[5], accs);
-  std::vector<mj::Value> nexts = {b.sub(ps[0], b.ci64(1))};
-  for (int i = 1; i < 6; ++i) nexts.push_back(b.add(ps[i], b.ci64(8)));
-  nexts.insert(nexts.end(), accs.begin(), accs.end());
-  b.br(hdr_s, nexts);
+  b.br(hdr_s, step_args(ps, 1, 8, accs));
 
   b.set_block(done);
   if (final_scalar_acc) {
@@ -1584,14 +1549,7 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
         b.store(acc, yp, 0, tag_y);
       });
   b.ret();
-
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.passes.hoist = true;
-  opt.passes.promote = true;
-  opt.passes.exits = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
+  return compile_kernel_opt(fn, target, code, err);
 }
 
 bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
@@ -1630,14 +1588,7 @@ bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
   for (int c = 0; c < 4; ++c)
     b.store(final_acc[static_cast<size_t>(c)], b.arg(4), c * 8, tag_o);
   b.ret();
-
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.passes.hoist = true;
-  opt.passes.promote = true;
-  opt.passes.exits = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
+  return compile_kernel_opt(fn, target, code, err);
 }
 
 using GebpFn = void (*)(int64_t k, const double* a_pack, const double* b_pack,
@@ -1896,14 +1847,7 @@ bool compile_small_gemv_kernel(const mj::Target& target, mj::Code& code,
             b.shl(rows, b.ci64(3)), ret_blk);
   b.set_block(ret_blk);
   b.ret();
-
-  mj::CompileOptions opt;
-  opt.optimize = true;
-  opt.passes.hoist = true;
-  opt.passes.promote = true;
-  opt.passes.exits = true;
-  opt.loop_align = 32;
-  return mj::compile(fn, target, code, err, opt);
+  return compile_kernel_opt(fn, target, code, err);
 }
 
 bool build_small_gemv_fwd_kernel(const mj::Target& target, mj::Code& code,
@@ -2211,10 +2155,10 @@ void gemm_impl(const GebpKernels* mk, bool trans_a, bool trans_b, int64_t m,
   }
 }
 
-void trsm_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
-              bool unit, int64_t m, int64_t n, double alpha, const double* a,
-              int64_t lda, double* b, int64_t ldb, GemmWorkspace* ws) {
-  constexpr int64_t kBase = 16;
+template <bool IsTrsm>
+void tri_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
+             bool unit, int64_t m, int64_t n, double alpha, const double* a,
+             int64_t lda, double* b, int64_t ldb, GemmWorkspace* ws) {
   if (m <= 0 || n <= 0) return;
   if (alpha == 0.0) {
     unblocked::scale_col_major(m, n, 0.0, b, ldb);
@@ -2222,75 +2166,54 @@ void trsm_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
   }
   const int64_t d = left ? m : n;
   const int64_t other = left ? n : m;
-  if (d <= kBase || other <= 4) {
-    unblocked::trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
+  const int64_t min_d = IsTrsm ? 16 : thresholds().trmm_min_dim;
+  const int64_t min_o = IsTrsm ? 4 : 3;
+  if (IsTrsm ? (d <= min_d || other <= min_o) : (d < min_d || other <= min_o)) {
+    if constexpr (IsTrsm)
+      unblocked::trsm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
+    else
+      unblocked::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
     return;
   }
   const int64_t k = ((d / 2) + 7) & ~int64_t{7};
-  const int64_t k1 = (k >= d) ? (d / 2) : k;
-  const int64_t k2 = d - k1;
+  const int64_t d1 = (k >= d) ? (d / 2) : k;
+  const int64_t d2 = d - d1;
   const double* a00 = a;
-  const double* a10 = a + k1;
-  const double* a01 = a + k1 * lda;
-  const double* a11 = a + k1 + k1 * lda;
+  const double* a11 = a + d1 + d1 * lda;
+  const double* a_off = lower ? (a + d1) : (a + d1 * lda);
+  double* b0 = b;
+  double* b1 = left ? (b + d1) : (b + d1 * ldb);
+  const bool first_is_1 = IsTrsm ? (left ? (lower == trans) : (lower != trans))
+                                 : (left ? (lower != trans) : (lower == trans));
+  const int64_t fd = first_is_1 ? d2 : d1;
+  const int64_t sd = first_is_1 ? d1 : d2;
+  const double* fa = first_is_1 ? a11 : a00;
+  const double* sa = first_is_1 ? a00 : a11;
+  double* fb = first_is_1 ? b1 : b0;
+  double* sb = first_is_1 ? b0 : b1;
+  const int64_t gd = IsTrsm ? sd : fd;
+  const int64_t gs = IsTrsm ? fd : sd;
+  double* g_dst = IsTrsm ? sb : fb;
+  const double* g_src = IsTrsm ? fb : sb;
+  const double g_alpha = IsTrsm ? -1.0 : alpha;
+  const double g_beta = IsTrsm ? alpha : 1.0;
 
-  if (left) {
-    double* b0 = b;
-    double* b1 = b + k1;
-    if (!trans && lower) {
-      trsm_rec(mk, true, true, false, unit, k1, n, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, false, false, k2, n, k1, -1.0, a10, lda, b0, ldb, alpha, b1,
-                ldb, ws);
-      trsm_rec(mk, true, true, false, unit, k2, n, 1.0, a11, lda, b1, ldb, ws);
-    } else if (trans && lower) {
-      trsm_rec(mk, true, true, true, unit, k2, n, alpha, a11, lda, b1, ldb, ws);
-      gemm_impl(mk, true, false, k1, n, k2, -1.0, a10, lda, b1, ldb, alpha, b0,
-                ldb, ws);
-      trsm_rec(mk, true, true, true, unit, k1, n, 1.0, a00, lda, b0, ldb, ws);
-    } else if (!trans && !lower) {
-      trsm_rec(mk, true, false, false, unit, k2, n, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, false, false, k1, n, k2, -1.0, a01, lda, b1, ldb, alpha, b0,
-                ldb, ws);
-      trsm_rec(mk, true, false, false, unit, k1, n, 1.0, a00, lda, b0, ldb, ws);
-    } else {
-      trsm_rec(mk, true, false, true, unit, k1, n, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, true, false, k2, n, k1, -1.0, a01, lda, b0, ldb, alpha, b1,
-                ldb, ws);
-      trsm_rec(mk, true, false, true, unit, k2, n, 1.0, a11, lda, b1, ldb, ws);
-    }
-  } else {
-    double* b0 = b;
-    double* b1 = b + k1 * ldb;
-    if (!trans && lower) {
-      trsm_rec(mk, false, true, false, unit, m, k2, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, false, false, m, k1, k2, -1.0, b1, ldb, a10, lda, alpha, b0,
-                ldb, ws);
-      trsm_rec(mk, false, true, false, unit, m, k1, 1.0, a00, lda, b0, ldb, ws);
-    } else if (trans && lower) {
-      trsm_rec(mk, false, true, true, unit, m, k1, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, false, true, m, k2, k1, -1.0, b0, ldb, a10, lda, alpha, b1,
-                ldb, ws);
-      trsm_rec(mk, false, true, true, unit, m, k2, 1.0, a11, lda, b1, ldb, ws);
-    } else if (!trans && !lower) {
-      trsm_rec(mk, false, false, false, unit, m, k1, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, false, false, m, k2, k1, -1.0, b0, ldb, a01, lda, alpha, b1,
-                ldb, ws);
-      trsm_rec(mk, false, false, false, unit, m, k2, 1.0, a11, lda, b1, ldb,
-               ws);
-    } else {
-      trsm_rec(mk, false, false, true, unit, m, k2, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, false, true, m, k1, k2, -1.0, b1, ldb, a01, lda, alpha, b0,
-                ldb, ws);
-      trsm_rec(mk, false, false, true, unit, m, k1, 1.0, a00, lda, b0, ldb, ws);
-    }
-  }
+  tri_rec<IsTrsm>(mk, left, lower, trans, unit, left ? fd : m, left ? n : fd,
+                  alpha, fa, lda, fb, ldb, ws);
+  if (left)
+    gemm_impl(mk, trans, false, gd, n, gs, g_alpha, a_off, lda, g_src, ldb,
+              g_beta, g_dst, ldb, ws);
+  else
+    gemm_impl(mk, false, trans, m, gd, gs, g_alpha, g_src, ldb, a_off, lda,
+              g_beta, g_dst, ldb, ws);
+  tri_rec<IsTrsm>(mk, left, lower, trans, unit, left ? sd : m, left ? n : sd,
+                  IsTrsm ? 1.0 : alpha, sa, lda, sb, ldb, ws);
+}
+
+void trsm_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
+              bool unit, int64_t m, int64_t n, double alpha, const double* a,
+              int64_t lda, double* b, int64_t ldb, GemmWorkspace* ws) {
+  tri_rec<true>(mk, left, lower, trans, unit, m, n, alpha, a, lda, b, ldb, ws);
 }
 
 void gemv_impl(const GemvKernels* mk, bool trans, int64_t m, int64_t n,
@@ -2388,87 +2311,7 @@ void gemv_impl(const GemvKernels* mk, bool trans, int64_t m, int64_t n,
 void trmm_rec(const GebpKernels* mk, bool left, bool lower, bool trans,
               bool unit, int64_t m, int64_t n, double alpha, const double* a,
               int64_t lda, double* b, int64_t ldb, GemmWorkspace* ws) {
-  if (m <= 0 || n <= 0) return;
-  if (alpha == 0.0) {
-    unblocked::scale_col_major(m, n, 0.0, b, ldb);
-    return;
-  }
-  const int64_t d = left ? m : n;
-  const int64_t other = left ? n : m;
-  if (d < thresholds().trmm_min_dim || other < 4) {
-    unblocked::trmm(left, lower, trans, unit, m, n, alpha, a, lda, b, ldb);
-    return;
-  }
-  const int64_t k1 = ((d / 2) + 7) & ~int64_t{7};
-  const int64_t d1 = (k1 >= d) ? (d / 2) : k1;
-  const int64_t d2 = d - d1;
-  const double* a00 = a;
-  const double* a10 = a + d1;
-  const double* a01 = a + d1 * lda;
-  const double* a11 = a + d1 + d1 * lda;
-  if (left) {
-    double* b0 = b;
-    double* b1 = b + d1;
-    if (!trans && lower) {
-      trmm_rec(mk, true, true, false, unit, d2, n, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, false, false, d2, n, d1, alpha, a10, lda, b0, ldb, 1.0, b1,
-                ldb, ws);
-      trmm_rec(mk, true, true, false, unit, d1, n, alpha, a00, lda, b0, ldb,
-               ws);
-    } else if (trans && lower) {
-      trmm_rec(mk, true, true, true, unit, d1, n, alpha, a00, lda, b0, ldb, ws);
-      gemm_impl(mk, true, false, d1, n, d2, alpha, a10, lda, b1, ldb, 1.0, b0,
-                ldb, ws);
-      trmm_rec(mk, true, true, true, unit, d2, n, alpha, a11, lda, b1, ldb, ws);
-    } else if (!trans && !lower) {
-      trmm_rec(mk, true, false, false, unit, d1, n, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, false, false, d1, n, d2, alpha, a01, lda, b1, ldb, 1.0, b0,
-                ldb, ws);
-      trmm_rec(mk, true, false, false, unit, d2, n, alpha, a11, lda, b1, ldb,
-               ws);
-    } else {
-      trmm_rec(mk, true, false, true, unit, d2, n, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, true, false, d2, n, d1, alpha, a01, lda, b0, ldb, 1.0, b1,
-                ldb, ws);
-      trmm_rec(mk, true, false, true, unit, d1, n, alpha, a00, lda, b0, ldb,
-               ws);
-    }
-  } else {
-    double* b0 = b;
-    double* b1 = b + d1 * ldb;
-    if (!trans && lower) {
-      trmm_rec(mk, false, true, false, unit, m, d1, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, false, false, m, d1, d2, alpha, b1, ldb, a10, lda, 1.0, b0,
-                ldb, ws);
-      trmm_rec(mk, false, true, false, unit, m, d2, alpha, a11, lda, b1, ldb,
-               ws);
-    } else if (trans && lower) {
-      trmm_rec(mk, false, true, true, unit, m, d2, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, false, true, m, d2, d1, alpha, b0, ldb, a10, lda, 1.0, b1,
-                ldb, ws);
-      trmm_rec(mk, false, true, true, unit, m, d1, alpha, a00, lda, b0, ldb,
-               ws);
-    } else if (!trans && !lower) {
-      trmm_rec(mk, false, false, false, unit, m, d2, alpha, a11, lda, b1, ldb,
-               ws);
-      gemm_impl(mk, false, false, m, d2, d1, alpha, b0, ldb, a01, lda, 1.0, b1,
-                ldb, ws);
-      trmm_rec(mk, false, false, false, unit, m, d1, alpha, a00, lda, b0, ldb,
-               ws);
-    } else {
-      trmm_rec(mk, false, false, true, unit, m, d1, alpha, a00, lda, b0, ldb,
-               ws);
-      gemm_impl(mk, false, true, m, d1, d2, alpha, b1, ldb, a01, lda, 1.0, b0,
-                ldb, ws);
-      trmm_rec(mk, false, false, true, unit, m, d2, alpha, a11, lda, b1, ldb,
-               ws);
-    }
-  }
+  tri_rec<false>(mk, left, lower, trans, unit, m, n, alpha, a, lda, b, ldb, ws);
 }
 
 void syrk_impl(const GebpKernels* mk, bool lower, bool trans, int64_t n,
@@ -2951,16 +2794,10 @@ bool gemm(bool trans_a, bool trans_b, int64_t m, int64_t n, int64_t k,
   if (buffers_overlap(c, c_span, a, a_span) ||
       buffers_overlap(c, c_span, b, b_span)) {
     std::vector<double> tmp(static_cast<size_t>(m * n));
-    if (beta != 0.0) {
-      for (int64_t j = 0; j < n; ++j)
-        std::memcpy(tmp.data() + j * m, c + j * ldc,
-                    static_cast<size_t>(m) * sizeof(double));
-    }
+    if (beta != 0.0) unblocked::copy_col_major(tmp.data(), m, c, ldc, m, n);
     gemm_impl(mk, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta,
               tmp.data(), m, &ws);
-    for (int64_t j = 0; j < n; ++j)
-      std::memcpy(c + j * ldc, tmp.data() + j * m,
-                  static_cast<size_t>(m) * sizeof(double));
+    unblocked::copy_col_major(c, ldc, tmp.data(), m, m, n);
     return true;
   }
   gemm_impl(mk, trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,

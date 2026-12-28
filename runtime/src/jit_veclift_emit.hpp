@@ -443,6 +443,10 @@ class Emitter {
   // A function of doubles that never sees the frame.
   mj::Value call_pure(const void* fn, const mj::Sig& sig,
                       const std::vector<mj::Value>& args);
+  // A pure math function that reads and writes no memory visible to the JIT
+  // (sets veclift's kCallNoMem so LICM/GVN/DSE stay live across the call).
+  mj::Value call_nomem(const void* fn, const mj::Sig& sig,
+                       const std::vector<mj::Value>& args);
   // Branches to the failure exit when rc is nonzero.
   void check_rc(mj::Value rc);
   // Fails (status 1) when the i32 cond is nonzero; fail_now() always does

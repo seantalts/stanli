@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 
 namespace stanli::constraint_double {
@@ -158,14 +159,36 @@ inline bool factor_cov_matrix(const Eigen::MatrixXd& Sigma,
   return true;
 }
 
+// Direct-write zero-heap variants used by runtime constraint kernels.
+template <bool Positive>
+inline void ordered_constrain_into(const double* x, Eigen::Index k, double& lp,
+                                   double* out, double* exp_out = nullptr) {
+  if (k == 0) return;
+  if constexpr (Positive) {
+    for (Eigen::Index i = 0; i < k; ++i) lp += x[i];
+    const double e0 = std::exp(x[0]);
+    if (exp_out) exp_out[0] = e0;
+    out[0] = e0;
+  } else {
+    for (Eigen::Index i = 1; i < k; ++i) lp += x[i];
+    out[0] = x[0];
+  }
+  double prev = out[0];
+  for (Eigen::Index i = 1; i < k; ++i) {
+    const double e = std::exp(x[i]);
+    if (exp_out) exp_out[Positive ? i : i - 1] = e;
+    prev += e;
+    out[i] = prev;
+  }
+}
+
 template <bool Positive, typename EigVec>
 inline Eigen::VectorXd ordered_constrain_impl(const EigVec& x) {
   const Eigen::Index k = x.size();
   Eigen::VectorXd y(k);
-  if (k == 0) return y;
-  y.coeffRef(0) = Positive ? std::exp(x.coeff(0)) : x.coeff(0);
-  for (Eigen::Index i = 1; i < k; ++i)
-    y.coeffRef(i) = y.coeff(i - 1) + std::exp(x.coeff(i));
+  const Eigen::VectorXd xv = x;
+  double dummy = 0.0;
+  ordered_constrain_into<Positive>(xv.data(), k, dummy, y.data());
   return y;
 }
 
@@ -216,35 +239,53 @@ inline Eigen::VectorXd positive_ordered_free(const EigVec& y) {
   return x;
 }
 
-template <typename EigVec>
-inline Eigen::VectorXd simplex_constrain_impl(const EigVec& y, double* lp) {
-  const Eigen::Index N = y.size();
-  Eigen::VectorXd z = Eigen::VectorXd::Zero(N + 1);
+// aligned_tmp must be 16-byte aligned with at least N + 1 doubles whenever
+// out_stride != 1 or out is not 16-byte aligned.
+inline void simplex_constrain_strided_into(const double* y,
+                                           Eigen::Index y_stride,
+                                           Eigen::Index N, double& lp,
+                                           double* out, Eigen::Index out_stride,
+                                           double* aligned_tmp = nullptr) {
   if (N == 0) {
-    z.coeffRef(0) = 1.0;
-    return z;
+    out[0] = 1.0;
+    return;
   }
+  double* z = (out_stride == 1 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
+                  ? out
+                  : aligned_tmp;
+  for (Eigen::Index i = 0; i <= N; ++i) z[i] = 0.0;
   double sum_w = 0.0;
   double d = 0.0;
   double max_val = 0.0;
   double max_val_old = -std::numeric_limits<double>::infinity();
   for (int i = static_cast<int>(N); i > 0; --i) {
     const double n = static_cast<double>(i);
-    const double w = y(i - 1) * inv_sqrt_d(n * (n + 1.0));
+    const double w = y[(i - 1) * y_stride] * inv_sqrt_d(n * (n + 1.0));
     sum_w += w;
-    z.coeffRef(i - 1) += sum_w;
-    z.coeffRef(i) -= w * n;
-    max_val = std::fmax(max_val_old, z.coeff(i));
-    d = d * std::exp(max_val_old - max_val) + std::exp(z.coeff(i) - max_val);
+    z[i - 1] += sum_w;
+    z[i] -= w * n;
+    max_val = std::fmax(max_val_old, z[i]);
+    d = d * std::exp(max_val_old - max_val) + std::exp(z[i] - max_val);
     max_val_old = max_val;
   }
-  max_val = std::fmax(max_val_old, z.coeff(0));
-  d = d * std::exp(max_val_old - max_val) + std::exp(z.coeff(0) - max_val);
-  z.array() = (z.array() - max_val).exp() / d;
-  if (lp != nullptr) {
-    *lp += -static_cast<double>(N + 1) * (max_val + std::log(d)) +
-           0.5 * std::log(static_cast<double>(N + 1));
+  max_val = std::fmax(max_val_old, z[0]);
+  d = d * std::exp(max_val_old - max_val) + std::exp(z[0] - max_val);
+  Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16> zm(z, N + 1);
+  zm = (zm - max_val).exp() / d;
+  if (z != out) {
+    for (Eigen::Index i = 0; i <= N; ++i) out[i * out_stride] = z[i];
   }
+  lp += -static_cast<double>(N + 1) * (max_val + std::log(d)) +
+        0.5 * std::log(static_cast<double>(N + 1));
+}
+
+template <typename EigVec>
+inline Eigen::VectorXd simplex_constrain_impl(const EigVec& y, double* lp) {
+  const Eigen::VectorXd yv = y;
+  Eigen::VectorXd z(yv.size() + 1);
+  double dummy = 0.0;
+  simplex_constrain_strided_into(yv.data(), 1, yv.size(), lp ? *lp : dummy,
+                                 z.data(), 1);
   return z;
 }
 
@@ -274,13 +315,29 @@ inline Eigen::VectorXd simplex_free(const EigVec& x) {
   return y;
 }
 
+inline void unit_vector_constrain_into(const double* y, Eigen::Index n,
+                                       double& lp, double* out,
+                                       bool check_norm) {
+  const Eigen::Map<const Eigen::VectorXd> ym(y, n);
+  if (check_norm) {
+    stanli::checks::check_nonzero_size("unit_vector_constrain", "y", ym);
+  } else {
+    stanli::checks::check_nonzero_size("unit_vector", "y", ym);
+  }
+  const double SN = ym.squaredNorm();
+  if (check_norm)
+    stanli::checks::check_positive_finite("unit_vector_constrain", "norm", SN);
+  lp -= 0.5 * SN;
+  const double norm = std::sqrt(SN);
+  for (Eigen::Index i = 0; i < n; ++i) out[i] = y[i] / norm;
+}
+
 template <typename EigVec>
 inline Eigen::VectorXd unit_vector_constrain(const EigVec& y, double& lp) {
-  stanli::checks::check_nonzero_size("unit_vector_constrain", "y", y);
-  const double SN = y.squaredNorm();
-  stanli::checks::check_positive_finite("unit_vector_constrain", "norm", SN);
-  lp -= 0.5 * SN;
-  return (y.array() / std::sqrt(SN)).matrix();
+  const Eigen::VectorXd yv = y;
+  Eigen::VectorXd out(yv.size());
+  unit_vector_constrain_into(yv.data(), yv.size(), lp, out.data(), true);
+  return out;
 }
 
 template <typename EigVec>
@@ -296,19 +353,25 @@ inline Eigen::VectorXd unit_vector_free(const EigVec& x) {
   return x;
 }
 
-template <typename EigVec>
-inline Eigen::VectorXd sum_to_zero_constrain_vec(const EigVec& y) {
-  const Eigen::Index N = y.size();
-  Eigen::VectorXd z = Eigen::VectorXd::Zero(N + 1);
-  if (N == 0) return z;
+inline void sum_to_zero_vec_constrain_into(const double* y, Eigen::Index N,
+                                           double* out) {
+  std::fill_n(out, N + 1, 0.0);
+  if (N == 0) return;
   double sum_w = 0.0;
   for (int i = static_cast<int>(N); i > 0; --i) {
     const double n = static_cast<double>(i);
-    const double w = y.coeff(i - 1) * inv_sqrt_d(n * (n + 1.0));
+    const double w = y[i - 1] * inv_sqrt_d(n * (n + 1.0));
     sum_w += w;
-    z.coeffRef(i - 1) += sum_w;
-    z.coeffRef(i) -= w * n;
+    out[i - 1] += sum_w;
+    out[i] -= w * n;
   }
+}
+
+template <typename EigVec>
+inline Eigen::VectorXd sum_to_zero_constrain_vec(const EigVec& y) {
+  const Eigen::VectorXd yv = y;
+  Eigen::VectorXd z(yv.size() + 1);
+  sum_to_zero_vec_constrain_into(yv.data(), yv.size(), z.data());
   return z;
 }
 
@@ -351,8 +414,42 @@ inline Eigen::MatrixXd sum_to_zero_mat_impl(const Eigen::MatrixXd& in) {
   return out;
 }
 
+// beta_buf must hold at least N doubles when N > 0 && M > 0.
+inline void sum_to_zero_mat_constrain_into(const double* in, Eigen::Index N,
+                                           Eigen::Index M, Eigen::Index out_r,
+                                           Eigen::Index out_c, double* out,
+                                           double* beta_buf) {
+  std::fill_n(out, static_cast<size_t>(out_r * out_c), 0.0);
+  if (N == 0 || M == 0) return;
+  std::fill_n(beta_buf, static_cast<size_t>(N), 0.0);
+  const Eigen::Index ld = N + 1;
+  for (int j = static_cast<int>(M) - 1; j >= 0; --j) {
+    double ax_previous = 0.0;
+    const double a_j = inv_sqrt_d((j + 1.0) * (j + 2.0));
+    const double b_j = (j + 1.0) * a_j;
+    for (int i = static_cast<int>(N) - 1; i >= 0; --i) {
+      const double a_i = inv_sqrt_d((i + 1.0) * (i + 2.0));
+      const double b_i = (i + 1.0) * a_i;
+      const double x_ij = in[j * N + i];
+      const double b_i_x = b_i * x_ij - ax_previous;
+      const double z_ij = (b_j * b_i_x) - beta_buf[i];
+      out[j * ld + i] = z_ij;
+      beta_buf[i] += a_j * b_i_x;
+      out[j * ld + N] -= z_ij;
+      out[M * ld + i] -= z_ij;
+      ax_previous += a_i * x_ij;
+    }
+    out[M * ld + N] -= out[j * ld + N];
+  }
+}
+
 inline Eigen::MatrixXd sum_to_zero_constrain_mat(const Eigen::MatrixXd& x) {
-  return sum_to_zero_mat_impl<false>(x);
+  const Eigen::Index N = x.rows(), M = x.cols();
+  Eigen::MatrixXd out(N + 1, M + 1);
+  Eigen::VectorXd beta(N > 0 && M > 0 ? N : 0);
+  sum_to_zero_mat_constrain_into(x.data(), N, M, N + 1, M + 1, out.data(),
+                                 beta.data());
+  return out;
 }
 
 template <typename EigVec>
@@ -548,16 +645,81 @@ inline Eigen::VectorXd cholesky_factor_free(const Eigen::MatrixXd& y) {
                                     static_cast<int>(y.cols()));
 }
 
+// work must hold raw + (K - 1) + K * K doubles when K >= 2.
+inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
+                                       Eigen::Index K, double* lp, double* out,
+                                       double* work) {
+  const Eigen::Index k_choose_2 = (K * (K - 1)) / 2;
+  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", y_len,
+                                   "k_choose_2", k_choose_2);
+  if (K == 0) return;
+  if (K == 1) {
+    out[0] = 1.0;
+    return;
+  }
+  double* z = work;
+  double* acc = z + k_choose_2;
+  double* l_buf = acc + (K - 1);
+  Eigen::Map<Eigen::ArrayXd>(z, k_choose_2) =
+      Eigen::Map<const Eigen::ArrayXd>(y, k_choose_2).tanh();
+  if (lp) {
+    double jac = 0.0;
+    for (Eigen::Index i = 0; i < k_choose_2; ++i)
+      jac += std::log1p(-(z[i] * z[i]));
+    *lp += jac;
+    size_t pos_c = 0;
+    double c_acc = 0.0;
+    for (size_t k = 1; k <= static_cast<size_t>(K - 2); ++k) {
+      for (size_t i = k + 1; i <= static_cast<size_t>(K); ++i) {
+        const double c = z[pos_c++];
+        c_acc += static_cast<double>(static_cast<size_t>(K) - k - 1) *
+                 std::log1p(-(c * c));
+      }
+    }
+    *lp += 0.5 * c_acc;
+  }
+  std::fill_n(l_buf, static_cast<size_t>(K * K), 0.0);
+  Eigen::Map<Eigen::MatrixXd> Lt(l_buf, K, K);
+  size_t pos = 0;
+  Eigen::Index pull = K - 1;
+  Lt(0, 0) = 1.0;
+  for (Eigen::Index r = 0; r < pull; ++r) {
+    const double t = z[r];
+    Lt(0, r + 1) = t;
+    acc[r] = 1.0 - t * t;
+  }
+  for (Eigen::Index i = 1; i < K - 1; ++i) {
+    pos += static_cast<size_t>(pull);
+    --pull;
+    Lt(i, i) = std::sqrt(acc[i - 1]);
+    for (Eigen::Index r = 0; r < pull; ++r) {
+      const double t = z[pos + static_cast<size_t>(r)];
+      const Eigen::Index row = i + 1 + r;
+      Lt(i, row) = t * std::sqrt(acc[i + r]);
+      acc[i + r] *= 1.0 - t * t;
+    }
+  }
+  Lt(K - 1, K - 1) = std::sqrt(acc[K - 2]);
+  Eigen::Map<Eigen::MatrixXd> out_m(out, K, K);
+  for (Eigen::Index m = 0; m < K; ++m) {
+    const Eigen::Index k = m + 1;
+    out_m(m, m) = Lt.col(m).head(k).squaredNorm();
+    for (Eigen::Index n = m + 1; n < K; ++n)
+      out_m(n, m) = out_m(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
+  }
+}
+
 template <typename EigVec>
 inline Eigen::MatrixXd corr_matrix_constrain_impl(const EigVec& x,
                                                   Eigen::Index k, double* lp) {
-  const Eigen::Index k_choose_2 = (k * (k - 1)) / 2;
-  stanli::checks::check_size_match("cov_matrix_constrain", "x.size()", x.size(),
-                                   "k_choose_2", k_choose_2);
-  if (lp)
-    return read_corr_matrix(corr_constrain(x, *lp), static_cast<size_t>(k),
-                            *lp);
-  return read_corr_matrix(corr_constrain(x), static_cast<size_t>(k));
+  const Eigen::VectorXd xv(x);
+  Eigen::MatrixXd out(k, k);
+  const size_t work_n =
+      k >= 2 ? static_cast<size_t>((k * (k - 1)) / 2 + (k - 1) + k * k) : 0;
+  std::vector<double> work(work_n);
+  corr_matrix_constrain_into(xv.data(), xv.size(), k, lp, out.data(),
+                             work.data());
+  return out;
 }
 
 template <typename EigVec>
@@ -620,6 +782,36 @@ inline Eigen::VectorXd cov_matrix_free(const Eigen::MatrixXd& y) {
   Eigen::LLT<Eigen::MatrixXd> llt(K);
   llt.compute(y);
   return cholesky_factor_pack_lower(Eigen::MatrixXd(llt.matrixL()), K, K);
+}
+
+inline void cholesky_factor_cov_constrain_into(const double* x,
+                                               Eigen::Index x_len,
+                                               Eigen::Index M, Eigen::Index N,
+                                               double& lp, double* out) {
+  const Eigen::Index expected = (N * (N + 1)) / 2 + (M - N) * N;
+  stanli::checks::check_size_match("cholesky_factor_constrain", "x.size()",
+                                   x_len, "((N * (N + 1)) / 2 + (M - N) * N)",
+                                   expected);
+  int pos = 0;
+  for (Eigen::Index n = 0; n < N; ++n) {
+    pos += static_cast<int>(n);
+    lp += x[pos++];
+  }
+  stanli::checks::check_greater_or_equal(
+      "cholesky_factor_constrain",
+      "num rows (must be greater or equal to num cols)", static_cast<int>(M),
+      static_cast<int>(N));
+  stanli::checks::check_size_match(
+      "cholesky_factor_constrain", "constrain size", x_len,
+      "((N * (N + 1)) / 2 + (M - N) * N)", expected);
+  pos = 0;
+  for (Eigen::Index m = 0; m < N; ++m) {
+    for (Eigen::Index j = 0; j < m; ++j) out[j * M + m] = x[pos++];
+    out[m * M + m] = std::exp(x[pos++]);
+    for (Eigen::Index j = m + 1; j < N; ++j) out[j * M + m] = 0.0;
+  }
+  for (Eigen::Index m = N; m < M; ++m)
+    for (Eigen::Index j = 0; j < N; ++j) out[j * M + m] = x[pos++];
 }
 
 }  // namespace stanli::constraint_double

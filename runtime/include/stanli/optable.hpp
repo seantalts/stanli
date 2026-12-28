@@ -526,14 +526,99 @@ inline constexpr double kLogisticSlopeFromTail = 0.75;
 // the StanLIR Unary op, stan::math::inv_logit's value and logit's pullback
 // seed / (x - x * x), so that a vector call can replace the Unary op.
 inline constexpr uint8_t kUnaryScalarExact = 1;
+struct ScalarPbOps {
+  double constant(double c) const { return c; }
+  double add(double a, double b) const { return a + b; }
+  double sub(double a, double b) const { return a - b; }
+  double mul(double a, double b) const { return a * b; }
+  double div(double a, double b) const { return a / b; }
+  double neg(double a) const { return -a; }
+  double exp(double a) const { return std::exp(a); }
+  double select_pos_finite(double v, double yes, double no) const {
+    return std::isfinite(v) && v != 0.0 ? yes : no;
+  }
+  double select_lt_zero(double v, double yes, double no) const {
+    return v < 0.0 ? yes : no;
+  }
+  double select_gt_zero(double v, double yes, double no) const {
+    return v > 0.0 ? yes : no;
+  }
+  double select_isnan(double v, double yes, double no) const {
+    return std::isnan(v) ? yes : no;
+  }
+  template <typename ThenFn, typename ElseFn>
+  double branch_lt(double v, double cutoff, ThenFn&& then_fn,
+                   ElseFn&& else_fn) const {
+    return v < cutoff ? then_fn() : else_fn();
+  }
+};
+
+// Ops-abstracted pullback helpers shared by optable.hpp, adjoint_rules.hpp,
+// stanlir_semantics.hpp, and the veclift JIT so formulas and edge cases live
+// in exactly one place.
+template <typename Ops, typename T>
+inline T logistic_slope_from_tail_ops(Ops& o, T u) {
+  const T t = o.exp(o.neg(u));
+  const T q = o.div(t, o.add(o.constant(1.0), t));
+  return o.mul(q, o.sub(o.constant(1.0), q));
+}
+template <typename Ops, typename T>
+inline T logistic_slope_ops(Ops& o, T u, T y) {
+  return o.branch_lt(
+      u, kLogisticSlopeFromTail,
+      [&] { return o.mul(y, o.sub(o.constant(1.0), y)); },
+      [&] { return logistic_slope_from_tail_ops(o, u); });
+}
+template <typename Ops, typename T>
+inline T inv_pullback_ops(Ops& o, T x, T seed) {
+  const T xx = o.mul(x, x);
+  const T term =
+      o.select_pos_finite(xx, o.div(seed, xx), o.div(o.div(seed, x), x));
+  return o.neg(term);
+}
+template <typename Ops, typename T>
+inline T log1p_pullback_ops(Ops& o, T x, T seed) {
+  return o.div(seed, o.add(o.constant(1.0), x));
+}
+template <typename Ops, typename T>
+inline T tan_pullback_ops(Ops& o, T y, T seed) {
+  return o.mul(seed, o.add(o.constant(1.0), o.mul(y, y)));
+}
+template <typename Ops, typename T>
+inline T logit_pullback_ops(Ops& o, T x, T seed) {
+  return o.div(seed, o.sub(x, o.mul(x, x)));
+}
+template <typename Ops, typename T>
+inline T fabs_pullback_ops(Ops& o, T adj_a, T x, T seed) {
+  const T neg_r = o.select_lt_zero(x, o.sub(adj_a, seed), adj_a);
+  const T pos_r = o.select_gt_zero(x, o.add(adj_a, seed), neg_r);
+  return o.select_isnan(x, o.constant(std::numeric_limits<double>::quiet_NaN()),
+                        pos_r);
+}
+
 inline double logistic_slope_from_tail(double u) {
-  const double t = std::exp(-u);
-  const double q = t / (1.0 + t);
-  return q * (1.0 - q);
+  ScalarPbOps o;
+  return logistic_slope_from_tail_ops(o, u);
 }
 inline double logistic_slope(double u, double y) {
-  return u < kLogisticSlopeFromTail ? y * (1.0 - y)
-                                    : logistic_slope_from_tail(u);
+  ScalarPbOps o;
+  return logistic_slope_ops(o, u, y);
+}
+inline double inv_pullback(double x, double seed) {
+  ScalarPbOps o;
+  return inv_pullback_ops(o, x, seed);
+}
+inline double log1p_pullback(double x, double seed) {
+  ScalarPbOps o;
+  return log1p_pullback_ops(o, x, seed);
+}
+inline double tan_pullback(double y, double seed) {
+  ScalarPbOps o;
+  return tan_pullback_ops(o, y, seed);
+}
+inline double logit_pullback(double x, double seed) {
+  ScalarPbOps o;
+  return logit_pullback_ops(o, x, seed);
 }
 
 // Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), and log1p_exp'(x),
@@ -563,7 +648,7 @@ double log1p_exp_slope(double x) noexcept;
     UnaryTopology::Chained)                                                    \
   X(OP_DIGAMMA, digamma, stan::math::digamma(x),                               \
     seed* stan::math::trigamma(x), UnaryTopology::Chained)                     \
-  X(OP_LOG1P, log1p, stan::math::log1p(x), seed / (1.0 + x),                   \
+  X(OP_LOG1P, log1p, stan::math::log1p(x), log1p_pullback(x, seed),            \
     UnaryTopology::Chained)                                                    \
   X(OP_EXPM1, expm1, stan::math::expm1(x),                                     \
     seed*(y > -0.5 ? y + 1.0 : std::exp(x)), UnaryTopology::Chained)           \
@@ -576,9 +661,7 @@ double log1p_exp_slope(double x) noexcept;
     seed*(stan::math::TWO_OVER_SQRT_PI * std::exp(-x * x)),                    \
     UnaryTopology::Chained)                                                    \
   X(OP_ERFC, erfc, std::erfc(x), seed* erfc_slope(x), UnaryTopology::Chained)  \
-  X(OP_INV, inv, 1.0 / x,                                                      \
-    -(std::isfinite(x * x) && x * x != 0.0 ? seed / (x * x) : (seed / x) / x), \
-    UnaryTopology::Chained)                                                    \
+  X(OP_INV, inv, 1.0 / x, inv_pullback(x, seed), UnaryTopology::Chained)       \
   X(OP_INV_SQRT, inv_sqrt, stan::math::inv_sqrt(x),                            \
     -(std::isfinite(x * std::sqrt(x)) && x * std::sqrt(x) != 0.0               \
           ? (0.5 * seed) / (x * std::sqrt(x))                                  \
@@ -601,7 +684,7 @@ double log1p_exp_slope(double x) noexcept;
     seed* std::exp(x - std::exp(x)), UnaryTopology::Chained)                   \
   X(OP_SIN, sin, std::sin(x), seed* std::cos(x), UnaryTopology::Chained)       \
   X(OP_COS, cos, std::cos(x), -(seed * std::sin(x)), UnaryTopology::Chained)   \
-  X(OP_TAN, tan, std::tan(x), seed * (1.0 + y * y), UnaryTopology::Chained)    \
+  X(OP_TAN, tan, std::tan(x), tan_pullback(y, seed), UnaryTopology::Chained)   \
   X(OP_ASIN, asin, std::asin(x), seed / std::sqrt((1.0 - x) * (1.0 + x)),      \
     UnaryTopology::Chained)                                                    \
   X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt((1.0 - x) * (1.0 + x))),   \

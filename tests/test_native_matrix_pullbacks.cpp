@@ -209,7 +209,7 @@ static void gp_per_dimension(int n, int d, int active, stanli::GpCov family,
       " family=" + std::to_string(family) + " n=" + std::to_string(n) +
       " d=" + std::to_string(d) + " mask=" + std::to_string(active);
   for (int i = 0; i < n * n; ++i)
-    check(out[i], cov.data()[i].val(), ("ARD value" + context).c_str(), true);
+    check(out[i], cov.data()[i].val(), ("ARD value" + context).c_str());
   if (active & 1)
     for (int i = 0; i < n; ++i)
       for (int q = 0; q < d; ++q)

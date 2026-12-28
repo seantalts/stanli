@@ -321,7 +321,7 @@ STANLI_FOLD_OP inline void unary_pullback_of(uint32_t aux, double x, double y,
   } else if constexpr (op == UnaryOp::InvLogit) {
     acc += t * logistic_slope(x, y);
   } else if constexpr (op == UnaryOp::Logit) {
-    acc += t / (x - x * x);
+    acc += logit_pullback(x, t);
   } else if constexpr (op == UnaryOp::Digamma) {
     table_pullback_of<OP_DIGAMMA>(x, y, t, acc);
   } else if constexpr (op == UnaryOp::Log1pExp) {

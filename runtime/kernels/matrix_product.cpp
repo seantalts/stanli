@@ -867,22 +867,32 @@ void crossprod_bwd(KernelCtx& ctx) {
 // rounding of it far beyond the accuracy contract.
 void mlt_self_transpose_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
-  const MatD masked =
-      CMapM(ctx.in[0].data, rows, cols).triangularView<Eigen::Lower>();
+  if (!rows) return;
+  if (!cols) {
+    std::fill_n(ctx.out.data, static_cast<size_t>(rows * rows), 0.0);
+    return;
+  }
+  ScratchMark mark(ctx_scratch(ctx));
+  MapM masked(mark.alloc<double>(static_cast<size_t>(rows * cols)), rows, cols);
+  masked = CMapM(ctx.in[0].data, rows, cols).triangularView<Eigen::Lower>();
   MapM(ctx.out.data, rows, rows) =
       masked.triangularView<Eigen::Lower>() * masked.transpose();
 }
 void mlt_self_transpose_bwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
   if (!ctx.in_adj[0].data || !rows || !cols) return;
-  const CMapM a(ctx.in[0].data, rows, cols);
-  const MatD masked = a.triangularView<Eigen::Lower>();
+  ScratchMark mark(ctx_scratch(ctx));
+  const size_t rc = static_cast<size_t>(rows * cols);
+  const size_t rr = static_cast<size_t>(rows * rows);
+  MapM masked(mark.alloc<double>(rc), rows, cols);
+  masked = CMapM(ctx.in[0].data, rows, cols).triangularView<Eigen::Lower>();
   // Match the existing weighted-sum tape's initially zero output adjoints,
   // then its triangular callback and final input scatter. In particular,
   // direct assignment of the seed would change negative-zero behavior.
-  const MatD seed =
-      (CMapM(ctx.out_adj_vec.data, rows, rows).array() + 0.0).matrix();
-  MatD local = MatD::Zero(rows, cols);
+  MapM seed(mark.alloc<double>(rr), rows, rows);
+  seed = (CMapM(ctx.out_adj_vec.data, rows, rows).array() + 0.0).matrix();
+  MapM local(mark.alloc<double>(rc), rows, cols);
+  local.setZero();
   local += ((seed.transpose() + seed) * masked.triangularView<Eigen::Lower>())
                .triangularView<Eigen::Lower>();
   for (int64_t i = 0; i < ctx.in[0].len; ++i)

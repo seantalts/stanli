@@ -608,10 +608,13 @@ void tanhv_fwd(KernelCtx& ctx) {
 }
 void tanhv_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  const double* dout = ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
-  for (int64_t i = 0; i < ctx.out.len; ++i) {
-    const double c = std::cosh(ctx.in[0].data[i]);
-    ctx.in_adj[0].data[i] += dout[i] / (c * c);
+  const int64_t n = ctx.out.len;
+  const double* in = ctx.in[0].data;
+  const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
+  double* adj = ctx.in_adj[0].data;
+  for (int64_t i = 0; i < n; ++i) {
+    const double c = std::cosh(in[i]);
+    adj[i] += dout[i] / (c * c);
   }
 }
 
@@ -842,9 +845,14 @@ void invlogit_fwd(KernelCtx& ctx) {
     }
   } else {
     const double* x = ctx.in[0].data;
+    double* out = ctx.out.data;
+    if (block_unary_safe(x, out, n)) {
+      run_block_unary(x, out, n, stanli::block_math::block_inv_logit);
+      return;
+    }
     for (int64_t i = 0; i < n; ++i) {
       const double e = std::exp(x[i]);
-      ctx.out.data[i] = std::isinf(e) ? 1.0 : e / (1.0 + e);
+      out[i] = std::isinf(e) ? 1.0 : e / (1.0 + e);
     }
   }
 }
@@ -1073,12 +1081,67 @@ int64_t dispersion_scratch(const KernelShape& shape) { return shape.in_len[0]; }
 // Shape-preserving and elementwise, so a vectorized loop arrives here as one
 // op. Skipping disconnected pullbacks is observably different from 0*dout for
 // non-finite upstream adjoints.
-using BlockUnaryFn = void (*)(const double*, double*, int) noexcept;
+void block_log1p_checked(const double* in, double* out, int nb) {
+  for (int i = 0; i < nb; ++i) {
+    if (STANLI_CHECKS_UNLIKELY(in[i] < -1.0)) {
+      (void)stan::math::log1p(in[i]);
+    }
+  }
+  stanli::block_math::block_log1p_unchecked(in, out, nb);
+}
+
+void block_log_inv_logit(const double* in, double* out, int nb) noexcept {
+  alignas(64) double neg[64];
+  alignas(64) double tmp[64];
+  for (int off = 0; off < nb; off += 64) {
+    const int m = (nb - off) < 64 ? (nb - off) : 64;
+    for (int i = 0; i < m; ++i) neg[i] = -in[off + i];
+    stanli::block_math::block_log1p_exp(neg, tmp, m);
+    for (int i = 0; i < m; ++i) out[off + i] = -tmp[i];
+  }
+}
+
+void block_log1m_inv_logit(const double* in, double* out, int nb) noexcept {
+  stanli::block_math::block_log1p_exp(in, out, nb);
+  for (int i = 0; i < nb; ++i) out[i] = -out[i];
+}
+
+void block_log1m_exp(const double* in, double* out, int nb) noexcept {
+  alignas(64) double buf[64];
+  for (int off = 0; off < nb; off += 64) {
+    const int m = (nb - off) < 64 ? (nb - off) : 64;
+    const double* x = in + off;
+    double* y = out + off;
+    int mask = 0;  // bit 0: hi, bit 1: lo, bit 2: edge/other
+    for (int i = 0; i < m; ++i) {
+      const double v = x[i];
+      mask |= (v > stan::math::LOG_HALF && v < 0.0)        ? 1
+              : (v <= stan::math::LOG_HALF && v >= -700.0) ? 2
+                                                           : 4;
+    }
+    if (mask == 2) {
+      stanli::block_math::block_exp(x, buf, m);
+      stanli::block_math::block_log1m_unchecked(buf, y, m);
+    } else if (mask == 1) {
+      stanli::block_math::block_expm1(x, buf, m);
+      for (int i = 0; i < m; ++i) buf[i] = -buf[i];
+      stanli::block_math::block_log(buf, y, m);
+    } else {
+      for (int i = 0; i < m; ++i) y[i] = stan::math::log1m_exp(x[i]);
+    }
+  }
+}
+
+using BlockUnaryFn = void (*)(const double*, double*, int);
 template <uint16_t Code>
 constexpr BlockUnaryFn block_unary_fn() noexcept {
   if constexpr (Code == OP_EXPM1) return stanli::block_math::block_expm1;
+  if constexpr (Code == OP_LOG1P) return block_log1p_checked;
+  if constexpr (Code == OP_LOG1M_EXP) return block_log1m_exp;
   if constexpr (Code == OP_LOG1P_EXP)
     return stanli::block_math::block_log1p_exp;
+  if constexpr (Code == OP_LOG_INV_LOGIT) return block_log_inv_logit;
+  if constexpr (Code == OP_LOG1M_INV_LOGIT) return block_log1m_inv_logit;
   if constexpr (Code == OP_SIN) return stanli::block_math::block_sin;
   if constexpr (Code == OP_COS) return stanli::block_math::block_cos;
   if constexpr (Code == OP_TAN) return stanli::block_math::block_tan;

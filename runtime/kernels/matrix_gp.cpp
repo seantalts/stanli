@@ -387,7 +387,8 @@ const char* gp_cov_fn_name(GpCov family) {
 
 MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
                         const double* rho_ptr, int64_t rho_len,
-                        const double* x_raw, int64_t N, int64_t D) {
+                        const double* x_raw, int64_t N, int64_t D,
+                        ScratchArena* scratch = nullptr) {
   const char* fn = gp_cov_fn_name(family);
   const Eigen::Map<const VecD> x_flat(x_raw, N * D);
   if (per_dimension) {
@@ -421,8 +422,17 @@ MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
   const double sigma_sq = sigma * sigma;
   MatD cov(N, N);
   if (per_dimension) {
-    std::vector<double> scaled(static_cast<size_t>(N * D));
-    gp_scale_points(x_raw, N, D, rho_ptr, scaled.data());
+    ScratchMark mark(scratch);
+    const size_t x_len = static_cast<size_t>(N * D);
+    std::vector<double> scaled_heap;
+    double* scaled_ptr = nullptr;
+    if (scratch) {
+      scaled_ptr = mark.arena()->alloc<double>(x_len);
+    } else {
+      scaled_heap.resize(x_len);
+      scaled_ptr = scaled_heap.data();
+    }
+    gp_scale_points(x_raw, N, D, rho_ptr, scaled_ptr);
     const double root_3 = std::sqrt(3.0);
     const double root_5 = std::sqrt(5.0);
     for (int64_t j = 0; j < N; ++j) {
@@ -432,8 +442,7 @@ MatD gp_cov_eval_double(GpCov family, bool per_dimension, double sigma,
       // overflows to Inf), so include i == j for kGpMatern32.
       const int64_t i_start = (family == kGpMatern32) ? j : j + 1;
       for (int64_t i = i_start; i < N; ++i) {
-        const double d2 =
-            gp_sq_dist(scaled.data() + i * D, scaled.data() + j * D, D);
+        const double d2 = gp_sq_dist(scaled_ptr + i * D, scaled_ptr + j * D, D);
         double v = sigma_sq;
         if (family == kGpExpQuad) {
           v = sigma_sq * std::exp(-0.5 * d2);
@@ -543,44 +552,42 @@ void gp_cov_fwd(KernelCtx& ctx) {
         const double sigma_sq = sigma * sigma;
         const double diag_val = has_jitter ? sigma_sq + jitter : sigma_sq;
         double* out = ctx.out.data;
-        for (int64_t j = 0; j < N; ++j) out[j * N + j] = diag_val;
-        if (mode.family == kGpExpQuad) {
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-            const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
-            const double v = sigma_sq * std::exp(d2 * -0.5);
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        } else if (mode.family == kGpExponential) {
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-            const double dist =
-                std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
-            const double v = sigma_sq * std::exp(-dist);
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        } else if (mode.family == kGpMatern32) {
-          const double root_3 = std::sqrt(3.0);
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-            const double dist =
-                std::sqrt(gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D));
-            const double r = root_3 * dist;
-            const double v = sigma_sq * (1.0 + r) * std::exp(-r);
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
-        } else {
-          const double root_5 = std::sqrt(5.0);
-          constexpr double five_thirds = 5.0 / 3.0;
-          for_gp_blocks(N, [&](int64_t i, int64_t j, size_t) {
-            const double d2 = gp_sq_dist(x_scaled + i * D, x_scaled + j * D, D);
-            const double dist = std::sqrt(d2);
-            const double r = root_5 * dist;
-            const double v =
-                sigma_sq * (1.0 + r + five_thirds * d2) * std::exp(-r);
-            out[j * N + i] = v;
-            out[i * N + j] = v;
-          });
+        constexpr int64_t kChunk = 256;
+        alignas(64) double arg[kChunk];
+        alignas(64) double ev[kChunk];
+        alignas(64) double poly[kChunk];
+        const double root_3 = std::sqrt(3.0);
+        const double root_5 = std::sqrt(5.0);
+        constexpr double five_thirds = 5.0 / 3.0;
+        for (int64_t j = 0; j < N; ++j) {
+          out[j * N + j] = diag_val;
+          const double* xj = x_scaled + j * D;
+          for (int64_t i0 = j + 1; i0 < N; i0 += kChunk) {
+            const int64_t m = std::min<int64_t>(N - i0, kChunk);
+            for (int64_t t = 0; t < m; ++t) {
+              const double d2 = gp_sq_dist(x_scaled + (i0 + t) * D, xj, D);
+              if (mode.family == kGpExpQuad) {
+                arg[t] = d2 * -0.5;
+              } else if (mode.family == kGpExponential) {
+                arg[t] = -std::sqrt(d2);
+              } else if (mode.family == kGpMatern32) {
+                arg[t] = -(root_3 * std::sqrt(d2));
+              } else {
+                const double r = root_5 * std::sqrt(d2);
+                arg[t] = -r;
+                poly[t] = 1.0 + r + five_thirds * d2;
+              }
+            }
+            block_math::exp_tab_vec(arg, ev, static_cast<size_t>(m));
+            for (int64_t t = 0; t < m; ++t) {
+              const double scale = mode.family == kGpMatern32   ? (1.0 - arg[t])
+                                   : mode.family == kGpMatern52 ? poly[t]
+                                                                : 1.0;
+              const double v = sigma_sq * scale * ev[t];
+              out[j * N + i0 + t] = v;
+              out[(i0 + t) * N + j] = v;
+            }
+          }
         }
         return;
       }
@@ -588,7 +595,7 @@ void gp_cov_fwd(KernelCtx& ctx) {
   }
   MatD c =
       gp_cov_eval_double(mode.family, mode.per_dimension, sigma, ctx.in[2].data,
-                         ctx.in[2].len, ctx.in[0].data, N, D);
+                         ctx.in[2].len, ctx.in[0].data, N, D, ctx_scratch(ctx));
   if (has_jitter) {
     for (int64_t i = 0; i < N; ++i) c(i, i) += jitter;
   }

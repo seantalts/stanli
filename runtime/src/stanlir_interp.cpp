@@ -675,34 +675,19 @@ void binary_pb_loop(const double* a, const double* b, const double* y,
   }
 }
 
-template <size_t... I>
-constexpr std::array<UnaryLoop, sizeof...(I)> unary_loops(
-    std::index_sequence<I...>) {
-  return {&unary_loop<(UnaryOp)I>...};
-}
-template <size_t... I>
-constexpr std::array<UnaryPbLoop, sizeof...(I)> unary_pb_loops(
-    std::index_sequence<I...>) {
-  return {&unary_pb_loop<(UnaryOp)I>...};
-}
-template <size_t... I>
-constexpr std::array<BinaryLoop, sizeof...(I)> binary_loops(
-    std::index_sequence<I...>) {
-  return {&binary_loop<(BinaryOp)I>...};
-}
-template <size_t... I>
-constexpr std::array<BinaryPbLoop, sizeof...(I)> binary_pb_loops(
-    std::index_sequence<I...>) {
-  return {&binary_pb_loop<(BinaryOp)I>...};
-}
-constexpr auto kUnaryLoops =
-    unary_loops(std::make_index_sequence<(size_t)UnaryOp::Count_>{});
-constexpr auto kUnaryPbLoops =
-    unary_pb_loops(std::make_index_sequence<(size_t)UnaryOp::Count_>{});
-constexpr auto kBinaryLoops =
-    binary_loops(std::make_index_sequence<(size_t)BinaryOp::Count_>{});
-constexpr auto kBinaryPbLoops =
-    binary_pb_loops(std::make_index_sequence<(size_t)BinaryOp::Count_>{});
+#define STANLI_LOOP_TABLE(NAME, FN_TYPE, ENUM, LOOP_FN)  \
+  template <size_t... I>                                 \
+  constexpr std::array<FN_TYPE, sizeof...(I)> NAME##_mk( \
+      std::index_sequence<I...>) {                       \
+    return {&LOOP_FN<(ENUM)I>...};                       \
+  }                                                      \
+  constexpr auto NAME =                                  \
+      NAME##_mk(std::make_index_sequence<(size_t)ENUM::Count_>{});
+STANLI_LOOP_TABLE(kUnaryLoops, UnaryLoop, UnaryOp, unary_loop)
+STANLI_LOOP_TABLE(kUnaryPbLoops, UnaryPbLoop, UnaryOp, unary_pb_loop)
+STANLI_LOOP_TABLE(kBinaryLoops, BinaryLoop, BinaryOp, binary_loop)
+STANLI_LOOP_TABLE(kBinaryPbLoops, BinaryPbLoop, BinaryOp, binary_pb_loop)
+#undef STANLI_LOOP_TABLE
 void log_mix_loop(const double* __restrict a, const double* __restrict b,
                   const double* __restrict c, double* __restrict y, int64_t n) {
   for (int64_t l = 0; l < n; ++l)
@@ -798,41 +783,31 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       return k;
     }
 
+    static size_t find_slot(const std::vector<std::pair<uint32_t, int32_t>>& s,
+                            uint32_t k) {
+      const size_t mask = s.size() - 1;
+      size_t i = mix(k) & mask;
+      while (s[i].first != kEmpty && s[i].first != k) i = (i + 1) & mask;
+      return i;
+    }
+
     void rehash(size_t new_cap) {
       std::vector<std::pair<uint32_t, int32_t>> next(new_cap, {kEmpty, -1});
-      const size_t mask = new_cap - 1;
-      for (const auto& kv : slots) {
-        if (kv.first == kEmpty) continue;
-        size_t i = mix(kv.first) & mask;
-        while (next[i].first != kEmpty) i = (i + 1) & mask;
-        next[i] = kv;
-      }
+      for (const auto& kv : slots)
+        if (kv.first != kEmpty) next[find_slot(next, kv.first)] = kv;
       slots.swap(next);
     }
 
     int32_t get(uint32_t k) const {
-      const size_t mask = slots.size() - 1;
-      size_t i = mix(k) & mask;
-      while (slots[i].first != kEmpty) {
-        if (slots[i].first == k) return slots[i].second;
-        i = (i + 1) & mask;
-      }
-      return -1;
+      const size_t i = find_slot(slots, k);
+      return slots[i].first == kEmpty ? -1 : slots[i].second;
     }
 
     void set(uint32_t k, int32_t val) {
       if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2);
-      const size_t mask = slots.size() - 1;
-      size_t i = mix(k) & mask;
-      while (slots[i].first != kEmpty) {
-        if (slots[i].first == k) {
-          slots[i].second = val;
-          return;
-        }
-        i = (i + 1) & mask;
-      }
-      slots[i] = {k, val};
-      ++count;
+      auto& slot = slots[find_slot(slots, k)];
+      if (slot.first == kEmpty) ++count;
+      slot = {k, val};
     }
   };
   const int32_t n_body = (int32_t)plan.body_vals.size();
@@ -948,16 +923,11 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       case OpKind::Ternary:
         if ((TernaryOp)x.sub == TernaryOp::LogMix) {
           if (!pure) {
-            Instr chk_th{};
-            chk_th.k = K::RejectNonFinite;
-            chk_th.a = operand(in(0));
-            chk_th.flag = 2;  // theta outside [0, 1] or NaN replays scalar
-            p.code.push_back(chk_th);
-            for (int k = 1; k <= 2; ++k) {
+            for (int k = 0; k < 3; ++k) {
               Instr chk{};
               chk.k = K::RejectNonFinite;
               chk.a = operand(in(k));
-              chk.flag = 0;  // NaN log-density replays scalar
+              chk.flag = k == 0 ? 2 : 0;  // theta outside [0,1] or NaN inputs
               p.code.push_back(chk);
             }
           }
@@ -1371,6 +1341,23 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   // Values that only a reject's message reads (the If's region, which a
   // tile never runs: a failing lane replays the trips scalar) are dead here.
   // Ops that may fail stay.
+  const auto for_each_read = [](const Instr& I, auto&& fn) {
+    if (I.k == K::IfBegin) {
+      if (I.a >= 0) fn(I.a);
+      return;
+    }
+    if (I.k == K::IfEnd) return;
+    for (int32_t t : {I.a, I.b, I.c, I.d})
+      if (t >= 0) fn(t);
+    if (I.k == K::AccLogMix && I.y >= 0) fn(I.y);
+  };
+  const auto compact_code = [](std::vector<Instr>& code,
+                               const std::vector<uint8_t>& keep) {
+    size_t w = 0;
+    for (size_t i = 0; i < code.size(); ++i)
+      if (keep[i]) code[w++] = code[i];
+    code.resize(w);
+  };
   {
     std::vector<uint8_t> live((size_t)nt, 0);
     for (int32_t t : p.target_tiles) live[t] = 1;
@@ -1384,35 +1371,17 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         keep[i] = 0;
         continue;
       }
-      if (I.k == K::IfBegin) {
-        if (I.a >= 0) live[I.a] = 1;
-        continue;
-      }
-      if (I.k == K::IfEnd) continue;
-      for (int32_t t : {I.a, I.b, I.c, I.d})
-        if (t >= 0) live[t] = 1;
-      if (I.k == K::AccLogMix && I.y >= 0) live[I.y] = 1;
+      for_each_read(I, [&](int32_t t) { live[t] = 1; });
     }
-    std::vector<Instr> code;
-    for (size_t i = 0; i < p.code.size(); ++i)
-      if (keep[i]) code.push_back(p.code[i]);
-    p.code.swap(code);
+    compact_code(p.code, keep);
   }
   // The finiteness check lowers to Or(Eq(fabs(x), +inf), Ne(x, x)) feeding a
   // reject; it fails exactly when !isfinite(x), which one pass over x tests.
   // The four ops go when nothing else reads what they write.
   {
     std::vector<int32_t> uses((size_t)nt, 0);
-    for (const Instr& I : p.code) {
-      if (I.k == K::IfBegin) {
-        if (I.a >= 0) ++uses[I.a];
-        continue;
-      }
-      if (I.k == K::IfEnd) continue;
-      for (int32_t t : {I.a, I.b, I.c, I.d})
-        if (t >= 0) ++uses[t];
-      if (I.k == K::AccLogMix && I.y >= 0) ++uses[I.y];
-    }
+    for (const Instr& I : p.code)
+      for_each_read(I, [&](int32_t t) { ++uses[t]; });
     for (int32_t t : p.target_tiles) ++uses[t];
     const auto def_of = [&](size_t before, int32_t t) -> int64_t {
       for (size_t j = before; j-- > 0;)
@@ -1435,7 +1404,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       }
       return false;
     };
-    std::vector<uint8_t> drop(p.code.size(), 0);
+    std::vector<uint8_t> keep(p.code.size(), 1);
     for (size_t i = 0; i < p.code.size(); ++i) {
       Instr& R = p.code[i];
       if (R.k != K::Reject || R.flag != 1 || uses[R.a] != 1) continue;
@@ -1444,7 +1413,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
           p.code[io].flag == (uint8_t)CmpOp::Ne &&
           p.code[io].a == p.code[io].b) {
         // Ne(x, x) alone: fail on NaN only.
-        drop[io] = 1;
+        keep[io] = 0;
         uses[p.code[io].a] -= 1;
         R.k = K::RejectNonFinite;
         R.a = p.code[io].a;
@@ -1475,16 +1444,13 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       const int32_t x = p.code[in].a;
       if (uses[p.code[io].a] != 1 || uses[p.code[io].b] != 1 || uses[E.a] != 1)
         continue;
-      drop[io] = drop[ie] = drop[in] = drop[ia] = 1;
+      keep[io] = keep[ie] = keep[in] = keep[ia] = 0;
       uses[x] -= 2;
       R.k = K::RejectNonFinite;
       R.a = x;
       R.flag = 1;
     }
-    std::vector<Instr> code;
-    for (size_t i = 0; i < p.code.size(); ++i)
-      if (!drop[i]) code.push_back(p.code[i]);
-    p.code.swap(code);
+    compact_code(p.code, keep);
   }
   // A read of a tile that nothing writes later in the block (CheckIndex, and
   // Copy into a value) may alias it instead of copying.
@@ -2103,16 +2069,13 @@ struct ColdCtx {
         const bool mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
         if (mix) {
           if (kComp) {
-            const double* const ea = act_a ? comp_of(in(op, 0)) : nullptr;
-            const double* const eb = act_b ? comp_of(in(op, 1)) : nullptr;
-            const double* const ec = act_c ? comp_of(in(op, 2)) : nullptr;
-            const int64_t cell[3] = {
-                act_a ? (int64_t)(C(in(op, 0)) - f_.adj) : -1,
-                act_b ? (int64_t)(C(in(op, 1)) - f_.adj) : -1,
-                act_c ? (int64_t)(C(in(op, 2)) - f_.adj) : -1};
-            const int64_t comp[3] = {ea ? (int64_t)(ea - f_.adj) : -1,
-                                     eb ? (int64_t)(eb - f_.adj) : -1,
-                                     ec ? (int64_t)(ec - f_.adj) : -1};
+            int64_t cell[3], comp[3];
+            for (int k = 0; k < 3; ++k) {
+              const bool act = ((op.aux >> (16 + k)) & 1u) != 0;
+              const double* e = act ? comp_of(in(op, k)) : nullptr;
+              cell[k] = act ? (int64_t)(C(in(op, k)) - f_.adj) : -1;
+              comp[k] = e ? (int64_t)(e - f_.adj) : -1;
+            }
             vmvec::log_mix_fold_loop(V(a), V(b), V(c), V(seed), f_.adj, cell,
                                      comp, L(seed), sa, sb, sc);
           } else {
@@ -2310,17 +2273,22 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     const uint64_t m = ensure_if_mask(mr.slot, n);
     return mr.want_true ? m : (~m & all_mask);
   };
+  const auto run_masked = [&](int64_t n, bool masked, uint64_t cur_mask,
+                              auto&& fn) {
+    if (masked) {
+      for (int64_t l = 0; l < n; ++l)
+        if ((cur_mask >> l) & 1u) fn(l, 1);
+    } else {
+      fn(0, n);
+    }
+  };
   const auto dispatch_op = [&](const blk::Instr& I, int64_t n, bool full,
                                bool masked, uint64_t cur_mask,
                                auto call_callout, auto call_lane) {
-    if (masked) {
-      for (int64_t l = 0; l < n; ++l)
-        if ((cur_mask >> l) & 1u) call_lane(l, 1);
-    } else if (full && I.callout) {
+    if (!masked && full && I.callout)
       call_callout();
-    } else {
-      call_lane(0, n);
-    }
+    else
+      run_masked(n, masked, cur_mask, call_lane);
   };
   // Runs one instruction over n lanes; false when a lane fails.
   const auto step = [&](const blk::Instr& I, int64_t n, bool full,
@@ -2368,71 +2336,67 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
                   len);
             });
         break;
-      case K::AccLogMix: {
-        if (masked) {
-          auto fn_lane = reinterpret_cast<blk::TernaryPbLoop>(I.lane);
-          for (int64_t l = 0; l < n; ++l)
-            if ((cur_mask >> l) & 1u)
-              fn_lane(tile(I.a) + l, tile(I.b) + l, tile(I.c) + l,
-                      tile(I.d) + l, tile(I.y) + l, tile(I.da) + l,
-                      tile(I.db) + l, tile(I.dc) + l, 1);
-        } else {
+      case K::AccLogMix:
+        run_masked(n, masked, cur_mask, [&](int64_t l, int64_t len) {
           reinterpret_cast<blk::TernaryPbLoop>(I.lane)(
-              tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.y), tile(I.da),
-              tile(I.db), tile(I.dc), n);
-        }
+              tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.d) + l,
+              tile(I.y) + l, tile(I.da) + l, tile(I.db) + l, tile(I.dc) + l,
+              len);
+        });
         break;
-      }
       case K::Fma: {
         const double* __restrict a = tile(I.a);
         const double* __restrict b = tile(I.b);
         const double* __restrict c = tile(I.c);
         double* __restrict y = tile(I.y);
-        switch (I.flag) {
-          case 0:
-            for (int64_t l = 0; l < n; ++l)
-              y[l] = contracted_fma(a[l], b[l], c[l]);
-            break;
-          case 1:
-            for (int64_t l = 0; l < n; ++l)
-              y[l] = contracted_fma(-a[l], b[l], c[l]);
-            break;
-          case 2:
-            for (int64_t l = 0; l < n; ++l)
-              y[l] = contracted_fma(a[l], b[l], -c[l]);
-            break;
-          case 4:
-            for (int64_t l = 0; l < n; ++l) y[l] = std::fma(a[l], b[l], c[l]);
-            break;
-          default:
-            for (int64_t l = 0; l < n; ++l)
-              y[l] = contracted_fma(-a[l], b[l], -c[l]);
-            break;
-        }
+        auto run = [&](auto fn) {
+          for (int64_t l = 0; l < n; ++l) y[l] = fn(a[l], b[l], c[l]);
+        };
+        if (I.flag == 4)
+          run([](double x, double z, double w) { return std::fma(x, z, w); });
+        else if (I.flag == 0)
+          run([](double x, double z, double w) {
+            return contracted_fma(x, z, w);
+          });
+        else if (I.flag == 1)
+          run([](double x, double z, double w) {
+            return contracted_fma(-x, z, w);
+          });
+        else if (I.flag == 2)
+          run([](double x, double z, double w) {
+            return contracted_fma(x, z, -w);
+          });
+        else
+          run([](double x, double z, double w) {
+            return contracted_fma(-x, z, -w);
+          });
         break;
       }
       case K::Cmp: {
         const double* __restrict a = tile(I.a);
         const double* __restrict b = tile(I.b);
         double* __restrict y = tile(I.y);
+        auto run = [&](auto pred) {
+          for (int64_t l = 0; l < n; ++l) y[l] = pred(a[l], b[l]) ? 1.0 : 0.0;
+        };
         switch ((CmpOp)I.flag) {
           case CmpOp::Lt:
-            for (int64_t l = 0; l < n; ++l) y[l] = a[l] < b[l] ? 1.0 : 0.0;
+            run([](double x, double z) { return x < z; });
             break;
           case CmpOp::Le:
-            for (int64_t l = 0; l < n; ++l) y[l] = a[l] <= b[l] ? 1.0 : 0.0;
+            run([](double x, double z) { return x <= z; });
             break;
           case CmpOp::Gt:
-            for (int64_t l = 0; l < n; ++l) y[l] = a[l] > b[l] ? 1.0 : 0.0;
+            run([](double x, double z) { return x > z; });
             break;
           case CmpOp::Ge:
-            for (int64_t l = 0; l < n; ++l) y[l] = a[l] >= b[l] ? 1.0 : 0.0;
+            run([](double x, double z) { return x >= z; });
             break;
           case CmpOp::Eq:
-            for (int64_t l = 0; l < n; ++l) y[l] = a[l] == b[l] ? 1.0 : 0.0;
+            run([](double x, double z) { return x == z; });
             break;
           default:
-            for (int64_t l = 0; l < n; ++l) y[l] = a[l] != b[l] ? 1.0 : 0.0;
+            run([](double x, double z) { return x != z; });
             break;
         }
         break;
@@ -2516,22 +2480,19 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       }
       case K::RejectNonFinite: {
         const double* __restrict a = tile(I.a);
-        bool hit = false;
-        if (I.flag == 1)
-          for (int64_t l = 0; l < n; ++l) {
-            if (!masked || ((cur_mask >> l) & 1u))
-              hit |=
-                  !(std::fabs(a[l]) < std::numeric_limits<double>::infinity());
-          }
-        else if (I.flag == 2)
-          for (int64_t l = 0; l < n; ++l) {
-            if (!masked || ((cur_mask >> l) & 1u))
-              hit |= !(a[l] >= 0.0 && a[l] <= 1.0);
-          }
-        else
-          for (int64_t l = 0; l < n; ++l) {
-            if (!masked || ((cur_mask >> l) & 1u)) hit |= a[l] != a[l];
-          }
+        auto any_bad = [&](auto bad) {
+          bool hit = false;
+          for (int64_t l = 0; l < n; ++l)
+            if (!masked || ((cur_mask >> l) & 1u)) hit |= bad(a[l]);
+          return hit;
+        };
+        const bool hit =
+            I.flag == 1 ? any_bad([](double v) {
+              return !(std::fabs(v) < std::numeric_limits<double>::infinity());
+            })
+            : I.flag == 2
+                ? any_bad([](double v) { return !(v >= 0.0 && v <= 1.0); })
+                : any_bad([](double v) { return v != v; });
         if (hit) return false;
         break;
       }
@@ -2550,22 +2511,10 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         const double* __restrict a = is_lp ? nullptr : tile(I.a);
         double* __restrict d = tile(I.da);
         const bool mcell = masked && is_local_cell(I.da);
-        if (mcell) {
-          for (int64_t l = 0; l < n; ++l) {
-            if (!((cur_mask >> l) & 1u)) continue;
-            const double v = is_lp ? lp_adj : a[l];
-            if (I.asg)
-              d[l] = v;
-            else
-              d[l] += v;
-          }
-        } else if (I.asg) {
-          if (is_lp)
-            std::fill_n(d, n, lp_adj);
-          else
-            std::memcpy(d, a, (size_t)n * sizeof(double));
-        } else {
-          for (int64_t l = 0; l < n; ++l) d[l] += is_lp ? lp_adj : a[l];
+        for (int64_t l = 0; l < n; ++l) {
+          if (mcell && !((cur_mask >> l) & 1u)) continue;
+          const double v = is_lp ? lp_adj : a[l];
+          d[l] = I.asg ? v : (d[l] + v);
         }
         break;
       }
@@ -2575,16 +2524,13 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         double* d = tile(I.da);
         const bool want = I.flag != 0;
         const bool mcell = masked && is_local_cell(I.da);
-        if (I.asg)
-          for (int64_t l = 0; l < n; ++l) {
-            if (mcell && !((cur_mask >> l) & 1u)) continue;
-            d[l] = (c[l] != 0.0) == want ? a[l] : -0.0;
-          }
-        else
-          for (int64_t l = 0; l < n; ++l) {
-            if (mcell && !((cur_mask >> l) & 1u)) continue;
-            if ((c[l] != 0.0) == want) d[l] += a[l];
-          }
+        for (int64_t l = 0; l < n; ++l) {
+          if (mcell && !((cur_mask >> l) & 1u)) continue;
+          if ((c[l] != 0.0) == want)
+            d[l] = I.asg ? a[l] : (d[l] + a[l]);
+          else if (I.asg)
+            d[l] = -0.0;
+        }
         if (I.d >= 0) {
           uint8_t* msk = sc.smask.data() + (size_t)I.d * kTile;
           for (int64_t l = 0; l < n; ++l)
@@ -2609,87 +2555,55 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
                                ix});
         break;
       }
-      case K::AccUnary: {
-        if (masked) {
-          auto fn_lane = reinterpret_cast<blk::UnaryPbLoop>(I.lane);
-          for (int64_t l = 0; l < n; ++l)
-            if ((cur_mask >> l) & 1u)
-              fn_lane(tile(I.a) + l, tile(I.b) + l, tile(I.c) + l,
-                      tile(I.da) + l, 1, I.aux);
-        } else if (full && I.callout) {
-          double* slope = tile(p.scratch);
-          reinterpret_cast<stanli_jit_block_unary_fn>(
-              const_cast<void*>(I.callout))(tile(I.a), slope, (int32_t)n);
-          const double* __restrict t = tile(I.c);
-          double* __restrict d = tile(I.da);
-          for (int64_t l = 0; l < n; ++l) d[l] += t[l] * slope[l];
-        } else {
-          reinterpret_cast<blk::UnaryPbLoop>(I.lane)(
-              tile(I.a), tile(I.b), tile(I.c), tile(I.da), n, I.aux);
-        }
+      case K::AccUnary:
+        dispatch_op(
+            I, n, full, masked, cur_mask,
+            [&] {
+              double* slope = tile(p.scratch);
+              reinterpret_cast<stanli_jit_block_unary_fn>(
+                  const_cast<void*>(I.callout))(tile(I.a), slope, (int32_t)n);
+              const double* __restrict t = tile(I.c);
+              double* __restrict d = tile(I.da);
+              for (int64_t l = 0; l < n; ++l) d[l] += t[l] * slope[l];
+            },
+            [&](int64_t l, int64_t len) {
+              reinterpret_cast<blk::UnaryPbLoop>(I.lane)(
+                  tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.da) + l,
+                  len, I.aux);
+            });
         break;
-      }
-      case K::AccBinary: {
-        if (masked) {
-          auto fn_lane = reinterpret_cast<blk::BinaryPbLoop>(I.lane);
-          for (int64_t l = 0; l < n; ++l)
-            if ((cur_mask >> l) & 1u)
-              fn_lane(tile(I.a) + l, tile(I.b) + l, tile(I.c) + l,
-                      tile(I.d) + l, tile(I.da) + l, tile(I.db) + l, 1, I.law);
-        } else {
+      case K::AccBinary:
+        run_masked(n, masked, cur_mask, [&](int64_t l, int64_t len) {
           reinterpret_cast<blk::BinaryPbLoop>(I.lane)(
-              tile(I.a), tile(I.b), tile(I.c), tile(I.d), tile(I.da),
-              tile(I.db), n, I.law);
-        }
+              tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.d) + l,
+              tile(I.da) + l, tile(I.db) + l, len, I.law);
+        });
         break;
-      }
       case K::AccTernary: {
         const double* a = tile(I.a);
         const double* b = tile(I.b);
         const double* t = tile(I.c);
-        double* da = tile(I.da);
-        double* db = tile(I.db);
-        double* dc = tile(I.dc);
         const bool neg_p = (I.flag & 1) != 0, neg_c = (I.flag & 2) != 0;
-        const bool ma = masked && is_local_cell(I.da);
-        const bool mb = masked && is_local_cell(I.db);
-        const bool mc = masked && is_local_cell(I.dc);
-        if (I.flag & 4) {
-          if (I.asg & 1)
-            for (int64_t l = 0; l < n; ++l) {
-              if (ma && !((cur_mask >> l) & 1u)) continue;
-              da[l] = neg_p ? -(t[l] * b[l]) : (t[l] * b[l]);
-            }
-          else
-            for (int64_t l = 0; l < n; ++l) {
-              if (ma && !((cur_mask >> l) & 1u)) continue;
-              da[l] += neg_p ? -(t[l] * b[l]) : (t[l] * b[l]);
-            }
-        }
-        if (I.flag & 8) {
-          if (I.asg & 2)
-            for (int64_t l = 0; l < n; ++l) {
-              if (mb && !((cur_mask >> l) & 1u)) continue;
-              db[l] = neg_p ? -(t[l] * a[l]) : (t[l] * a[l]);
-            }
-          else
-            for (int64_t l = 0; l < n; ++l) {
-              if (mb && !((cur_mask >> l) & 1u)) continue;
-              db[l] += neg_p ? -(t[l] * a[l]) : (t[l] * a[l]);
-            }
-        }
-        if (I.flag & 16) {
-          if (I.asg & 4)
-            for (int64_t l = 0; l < n; ++l) {
-              if (mc && !((cur_mask >> l) & 1u)) continue;
-              dc[l] = neg_c ? -t[l] : t[l];
-            }
-          else
-            for (int64_t l = 0; l < n; ++l) {
-              if (mc && !((cur_mask >> l) & 1u)) continue;
-              dc[l] += neg_c ? -t[l] : t[l];
-            }
-        }
+        auto arm = [&](uint8_t act_bit, uint8_t asg_bit, int32_t dst_tile,
+                       auto term) {
+          if (!(I.flag & act_bit)) return;
+          double* d = tile(dst_tile);
+          const bool m = masked && is_local_cell(dst_tile);
+          const bool asg = (I.asg & asg_bit) != 0;
+          for (int64_t l = 0; l < n; ++l) {
+            if (m && !((cur_mask >> l) & 1u)) continue;
+            const double v = term(l);
+            if (asg)
+              d[l] = v;
+            else
+              d[l] += v;
+          }
+        };
+        arm(4, 1, I.da,
+            [&](int64_t l) { return neg_p ? -(t[l] * b[l]) : (t[l] * b[l]); });
+        arm(8, 2, I.db,
+            [&](int64_t l) { return neg_p ? -(t[l] * a[l]) : (t[l] * a[l]); });
+        arm(16, 4, I.dc, [&](int64_t l) { return neg_c ? -t[l] : t[l]; });
         break;
       }
       case K::BinVS:
@@ -2698,30 +2612,24 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         const double* __restrict v = tile(vs ? I.a : I.b);
         const double sc0 = tile(vs ? I.b : I.a)[0];
         double* __restrict y = tile(I.y);
+        auto run = [&](auto op) {
+          if (vs)
+            for (int64_t l = 0; l < n; ++l) y[l] = op(v[l], sc0);
+          else
+            for (int64_t l = 0; l < n; ++l) y[l] = op(sc0, v[l]);
+        };
         switch ((BinaryOp)I.sub) {
           case BinaryOp::Add:
-            if (vs)
-              for (int64_t l = 0; l < n; ++l) y[l] = v[l] + sc0;
-            else
-              for (int64_t l = 0; l < n; ++l) y[l] = sc0 + v[l];
+            run([](double x, double z) { return x + z; });
             break;
           case BinaryOp::Mul:
-            if (vs)
-              for (int64_t l = 0; l < n; ++l) y[l] = v[l] * sc0;
-            else
-              for (int64_t l = 0; l < n; ++l) y[l] = sc0 * v[l];
+            run([](double x, double z) { return x * z; });
             break;
           case BinaryOp::Sub:
-            if (vs)
-              for (int64_t l = 0; l < n; ++l) y[l] = v[l] - sc0;
-            else
-              for (int64_t l = 0; l < n; ++l) y[l] = sc0 - v[l];
+            run([](double x, double z) { return x - z; });
             break;
           default:
-            if (vs)
-              for (int64_t l = 0; l < n; ++l) y[l] = v[l] / sc0;
-            else
-              for (int64_t l = 0; l < n; ++l) y[l] = sc0 / v[l];
+            run([](double x, double z) { return x / z; });
             break;
         }
         break;
@@ -2809,34 +2717,31 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
   };
 
   // Adds lane by lane, in trip order, what the scalar loop would add.
+  const auto fold_or_add = [](double& cell, double* comp, double v) {
+    if (comp)
+      fold_add(cell, v, *comp);
+    else
+      cell += v;
+  };
   const auto commit_lanes = [&](int64_t n) {
     const uint64_t all_mask = n >= 64 ? ~uint64_t{0} : ((uint64_t{1} << n) - 1);
     for (int64_t l = 0; l < n; ++l) {
       for (size_t k = 0; k < plan.target_adds.size(); ++k) {
-        if (p.has_if_mask && p.target_masks[k].slot >= 0) {
-          const uint64_t am = ref_mask(p.target_masks[k], n, all_mask);
-          if (!((am >> l) & 1u)) continue;
-        }
-        const double v = tile(p.target_tiles[k])[l];
-        if (plan.target_adds[k].compensated)
-          fold_add(f_.lp, v, f_.lp_comp);
-        else
-          f_.lp += v;
+        if (p.has_if_mask && p.target_masks[k].slot >= 0 &&
+            !((ref_mask(p.target_masks[k], n, all_mask) >> l) & 1u))
+          continue;
+        fold_or_add(f_.lp,
+                    plan.target_adds[k].compensated ? &f_.lp_comp : nullptr,
+                    tile(p.target_tiles[k])[l]);
       }
       for (size_t k = 0; k < n_sh; ++k) {
         if (p.has_if_mask && p.shadow_mask[k].slot >= 0) {
-          const uint64_t am = ref_mask(p.shadow_mask[k], n, all_mask);
-          if (!((am >> l) & 1u)) continue;
+          if (!((ref_mask(p.shadow_mask[k], n, all_mask) >> l) & 1u)) continue;
         } else if (!sc.smask[k * kTile + (size_t)l]) {
           continue;
         }
-        const double v = tile(p.shadow0 + (int32_t)k)[l];
-        double* cell = sc.shadows[k].cell;
-        double* comp = sc.shadows[k].comp;
-        if (comp)
-          fold_add(*cell, v, *comp);
-        else
-          *cell += v;
+        fold_or_add(*sc.shadows[k].cell, sc.shadows[k].comp,
+                    tile(p.shadow0 + (int32_t)k)[l]);
       }
     }
   };
@@ -2885,10 +2790,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     for (int64_t l = 0; l < n; ++l)
       for (const auto& di : sc.deferred) {
         const int64_t at = (int64_t)di.idx[l];
-        if (di.comp)
-          fold_add(di.dst[at], di.val[l], di.comp[at]);
-        else
-          di.dst[at] += di.val[l];
+        fold_or_add(di.dst[at], di.comp ? di.comp + at : nullptr, di.val[l]);
       }
   };
   const auto replay_scalar = [&](int64_t start, int64_t count) -> int32_t {
@@ -2907,15 +2809,25 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     if (chunk_reduce) {
       double tent_lp = f_.lp, tent_lp_comp = f_.lp_comp;
       bool ok = true;
+      auto mask_into_tmp = [&](const double*& v, auto keep) -> bool {
+        bool any = false;
+        for (int64_t l = 0; l < 64; ++l) {
+          if (keep(l)) {
+            tmpA[l] = v[l];
+            any = true;
+          } else {
+            tmpA[l] = -0.0;
+          }
+        }
+        if (any) v = tmpA;
+        return any;
+      };
       auto apply_if_mask = [&](const blk::Prog::MaskRef& mr,
                                const double*& v) -> bool {
         const uint64_t am = ref_mask(mr, 64, ~uint64_t{0});
         if (am == 0) return false;
-        if (am != ~uint64_t{0}) {
-          for (int64_t l = 0; l < 64; ++l)
-            tmpA[l] = ((am >> l) & 1u) ? v[l] : -0.0;
-          v = tmpA;
-        }
+        if (am != ~uint64_t{0})
+          return mask_into_tmp(v, [&](int64_t l) { return (am >> l) & 1u; });
         return true;
       };
       for (size_t k = 0; k < plan.target_adds.size(); ++k) {
@@ -2940,17 +2852,8 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
           if (!apply_if_mask(p.shadow_mask[k], sv)) continue;
         } else if (p.shadow_partial[k]) {
           const uint8_t* msk = sc.smask.data() + k * kTile;
-          bool any = false;
-          for (int64_t l = 0; l < 64; ++l) {
-            if (msk[l]) {
-              tmpA[l] = sv[l];
-              any = true;
-            } else {
-              tmpA[l] = -0.0;
-            }
-          }
-          if (!any) continue;
-          sv = tmpA;
+          if (!mask_into_tmp(sv, [&](int64_t l) { return msk[l] != 0; }))
+            continue;
         }
         const double* comp = sc.shadows[k].comp;
         auto& tc = sc.tent_cells[sc.shadows[k].tent];
@@ -3076,11 +2979,9 @@ void reduce_plain_sum_fwd_kernel(KernelCtx& ctx) noexcept {
 }
 
 void reduce_sum_bwd_kernel(KernelCtx& ctx) noexcept {
-  double* c = ctx.in_adj[0].data;
-  if (!c) return;
-  const int64_t n = ctx.in_adj[0].len;
-  const double t = ctx.in[1].data[0];
-  for (int64_t k = 0; k < n; ++k) c[k] += t;
+  if (double* c = ctx.in_adj[0].data)
+    reduce_pullback(ReduceOp::Sum, nullptr, ctx.in_adj[0].len, 0.0,
+                    ctx.in[1].data[0], c);
 }
 
 void reduce_plain_max_fwd_kernel(KernelCtx& ctx) noexcept {
@@ -3092,19 +2993,9 @@ void reduce_plain_min_fwd_kernel(KernelCtx& ctx) noexcept {
 }
 
 void reduce_extrema_bwd_kernel(KernelCtx& ctx) noexcept {
-  double* c = ctx.in_adj[0].data;
-  if (!c) return;
-  const double* x = ctx.in[0].data;
-  const int64_t n = ctx.in_adj[0].len;
-  const double y = ctx.out.data[0];
-  const double t = ctx.in[1].data[0];
-  for (int64_t k = 0; k < n; ++k) {
-    const double xv = x[k];
-    if (xv == y || (std::isnan(xv) && std::isnan(y))) {
-      c[k] += t;
-      break;
-    }
-  }
+  if (double* c = ctx.in_adj[0].data)
+    reduce_pullback(ReduceOp::Max, ctx.in[0].data, ctx.in_adj[0].len,
+                    ctx.out.data[0], ctx.in[1].data[0], c);
 }
 
 void reduce_generic_fwd_kernel(KernelCtx& ctx) noexcept {
@@ -3394,12 +3285,7 @@ struct DirectEval : ColdCtx {
     }
     for (size_t k = 0; k < n; ++k) {
       const uint32_t s = voff(src[k]), d = voff(dst[k]);
-      if (s == d) continue;
-      const int64_t len = L(dst[k]);
-      if (len == 1)
-        vals[d] = vals[s];
-      else if (len > 1)
-        std::memcpy(vals + d, vals + s, (size_t)len * sizeof(double));
+      if (s != d) copy_small_or_mem(vals + d, vals + s, L(dst[k]));
     }
   }
 
@@ -3428,10 +3314,7 @@ struct DirectEval : ColdCtx {
 
   static void accum_vec(double* c, const double* sv, int64_t ld, bool ow) {
     if (ld == 1) {
-      if (ow)
-        c[0] = sv[0];
-      else
-        c[0] += sv[0];
+      c[0] = ow ? sv[0] : (c[0] + sv[0]);
     } else if (ow) {
       if (ld > 0) std::memcpy(c, sv, (size_t)ld * sizeof(double));
     } else {
@@ -3440,10 +3323,7 @@ struct DirectEval : ColdCtx {
   }
   static void accum_fill(double* c, double v, int64_t ld, bool ow) {
     if (ld == 1) {
-      if (ow)
-        c[0] = v;
-      else
-        c[0] += v;
+      c[0] = ow ? v : (c[0] + v);
     } else if (ow) {
       if (ld > 0) std::fill_n(c, ld, v);
     } else {
@@ -3592,29 +3472,16 @@ struct DirectEval : ColdCtx {
         double* const cb = act_b ? C(db) : nullptr;
         const int64_t len = L(seed);
         const BinaryOp bop = (BinaryOp)(op.aux & 0xFFFFu);
-        if (len == 1) {
+        if (len == 1 && (bop == BinaryOp::Add || bop == BinaryOp::Sub ||
+                         bop == BinaryOp::Mul)) {
           const double t = V(seed)[0];
-          auto apply_pair = [&](double ga, double gb) {
-            if (ow) {
-              if (ca) ca[0] = ga;
-              if (cb) cb[0] = gb;
-            } else {
-              if (ca) ca[0] += ga;
-              if (cb) cb[0] += gb;
-            }
-          };
-          if (bop == BinaryOp::Add) {
-            apply_pair(t, t);
-            return;
-          }
-          if (bop == BinaryOp::Sub) {
-            apply_pair(t, -t);
-            return;
-          }
-          if (bop == BinaryOp::Mul) {
-            apply_pair(t * V(b)[0], t * V(a)[0]);
-            return;
-          }
+          const double ga = bop == BinaryOp::Mul ? t * V(b)[0] : t;
+          const double gb = bop == BinaryOp::Add   ? t
+                            : bop == BinaryOp::Sub ? -t
+                                                   : t * V(a)[0];
+          if (ca) ca[0] = ow ? ga : (ca[0] + ga);
+          if (cb) cb[0] = ow ? gb : (cb[0] + gb);
+          return;
         }
         if (len == 0) return;
         const VmBinRule rule{act_a ? coff(da) : kNone,
@@ -3972,12 +3839,30 @@ struct DirectEval : ColdCtx {
     throw std::logic_error("StanLIR: bad tape op");
   }
 
+  double elem_at(const Op& op, int first, ValueId base,
+                 const double* ptr) const {
+    const Type& t = m_.type(base);
+    if (op.n_in == first + 1 && (t.rank == 1 || L(in(op, first)) == 1))
+      return ptr[vm_checked_index(V(in(op, first))[0], L(base))];
+    if (op.n_in == first + 2 && t.rank == 2) {
+      const int64_t d0 = t.dims[0], d1 = t.dims[1];
+      return ptr[vm_checked_index(V(in(op, first))[0], d0) +
+                 vm_checked_index(V(in(op, first + 1))[0], d1) * d0];
+    }
+    return ptr[flat_index(op, first, op.n_in - first, t)];
+  }
   static void zero_small(double* p, int64_t n) {
     if (n <= 16) {
       for (int64_t k = 0; k < n; ++k) p[k] = 0.0;
     } else {
       std::memset(p, 0, (size_t)n * sizeof(double));
     }
+  }
+  static void copy_small_or_mem(double* dst, const double* src, int64_t len) {
+    if (len == 1)
+      dst[0] = src[0];
+    else if (len > 1)
+      std::memcpy(dst, src, (size_t)len * sizeof(double));
   }
 
   int32_t exec_adj_zero(const Op& op) {
@@ -4011,16 +3896,10 @@ struct DirectEval : ColdCtx {
   int32_t exec_op(OpId oi, const Op& op) {
     TapeArena& tape = f_.tape;
     switch (op.kind) {
-      case OpKind::Const: {
-        if (filled_const(oi)) return 0;
-        const ValueId y = out(op);
-        const int64_t len = L(y);
-        if (len == 1)
-          V(y)[0] = pool_[op.aux];
-        else if (len > 1)
-          std::memcpy(V(y), pool_ + op.aux, (size_t)len * sizeof(double));
+      case OpKind::Const:
+        if (!filled_const(oi))
+          copy_small_or_mem(V(out(op)), pool_ + op.aux, L(out(op)));
         return 0;
-      }
       case OpKind::Arg: {
         if (filled_arg(oi)) return 0;
         const ValueId y = out(op);
@@ -4041,12 +3920,8 @@ struct DirectEval : ColdCtx {
         const ValueId a = in(op, 0), b = in(op, 1), y = out(op);
         const int64_t len = L(y);
         const CmpOp cop = (CmpOp)op.sub;
-        if (len == 1) {
-          V(y)[0] = cmp_value(cop, V(a)[0], V(b)[0]) ? 1.0 : 0.0;
-          return 0;
-        }
-        double* const yv = V(y);
         const double *av = V(a), *bv = V(b);
+        double* const yv = V(y);
         const int64_t sa = L(a) == 1 ? 0 : 1, sb = L(b) == 1 ? 0 : 1;
         for (int64_t n = 0; n < len; ++n)
           yv[n] = cmp_value(cop, av[n * sa], bv[n * sb]) ? 1.0 : 0.0;
@@ -4055,12 +3930,8 @@ struct DirectEval : ColdCtx {
       case OpKind::Select: {
         const ValueId c = in(op, 0), a = in(op, 1), b = in(op, 2), y = out(op);
         const int64_t len = L(y);
-        if (len == 1) {
-          V(y)[0] = V(c)[0] != 0.0 ? V(a)[0] : V(b)[0];
-          return 0;
-        }
-        double* const yv = V(y);
         const double *cv = V(c), *av = V(a), *bv = V(b);
+        double* const yv = V(y);
         const int64_t sc = L(c) == 1 ? 0 : 1, sa = L(a) == 1 ? 0 : 1,
                       sb = L(b) == 1 ? 0 : 1;
         for (int64_t n = 0; n < len; ++n)
@@ -4070,18 +3941,8 @@ struct DirectEval : ColdCtx {
       case OpKind::Cast:
         return exec_cast_op(op);
       case OpKind::Extract: {
-        const ValueId x = in(op, 0), y = out(op);
-        const Type& t = m_.type(x);
-        if (op.n_in == 2 && (t.rank == 1 || L(in(op, 1)) == 1)) {
-          V(y)[0] = V(x)[vm_checked_index(V(in(op, 1))[0], L(x))];
-        } else if (op.n_in == 3 && t.rank == 2) {
-          const int64_t d0 = t.dims[0], d1 = t.dims[1];
-          const int64_t i0 = vm_checked_index(V(in(op, 1))[0], d0);
-          const int64_t i1 = vm_checked_index(V(in(op, 2))[0], d1);
-          V(y)[0] = V(x)[i0 + i1 * d0];
-        } else {
-          V(y)[0] = V(x)[flat_index(op, 1, op.n_in - 1, t)];
-        }
+        const ValueId x = in(op, 0);
+        V(out(op))[0] = elem_at(op, 1, x, V(x));
         return 0;
       }
       case OpKind::Insert: {
@@ -4131,12 +3992,7 @@ struct DirectEval : ColdCtx {
         const ValueId x = in(op, 0), y = out(op);
         const int64_t len = L(y);
         if (L(x) != len) throw std::logic_error("StanLIR: copy size mismatch");
-        if (V(x) != V(y)) {
-          if (len == 1)
-            V(y)[0] = V(x)[0];
-          else if (len > 1)
-            std::memcpy(V(y), V(x), (size_t)len * sizeof(double));
-        }
+        if (V(x) != V(y)) copy_small_or_mem(V(y), V(x), len);
         return 0;
       }
       case OpKind::Concat: {
@@ -4179,16 +4035,10 @@ struct DirectEval : ColdCtx {
             }
           }
         }
-        if (len == 1) {
-          if (comp)
-            fold_add(f_.lp, xv[0], f_.lp_comp);
-          else
-            f_.lp += xv[0];
-        } else if (comp) {
+        if (comp)
           for (int64_t n = 0; n < len; ++n) fold_add(f_.lp, xv[n], f_.lp_comp);
-        } else {
+        else
           for (int64_t n = 0; n < len; ++n) f_.lp += xv[n];
-        }
         return 0;
       }
       case OpKind::Reject:
@@ -4218,18 +4068,10 @@ struct DirectEval : ColdCtx {
       case OpKind::AdjRead: {
         const ValueId v = in(op, 0), y = out(op);
         const double* c = C(v);
-        if (op.n_in == 1) {
-          const int64_t len = L(y);
-          if (len == 1)
-            V(y)[0] = c[0];
-          else if (len > 1)
-            std::memcpy(V(y), c, (size_t)len * sizeof(double));
-        } else if (op.n_in == 2 &&
-                   (m_.type(v).rank == 1 || L(in(op, 1)) == 1)) {
-          V(y)[0] = c[vm_checked_index(V(in(op, 1))[0], L(v))];
-        } else {
-          V(y)[0] = c[flat_index(op, 1, op.n_in - 1, m_.type(v))];
-        }
+        if (op.n_in == 1)
+          copy_small_or_mem(V(y), c, L(y));
+        else
+          V(y)[0] = elem_at(op, 1, v, c);
         return 0;
       }
       case OpKind::CheckIndex: {
@@ -4374,11 +4216,14 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         if (sh.comp) *sh.comp = sh.saved_e;
       }
     };
-    const auto restore = [&]() {
-      restore_lp_sh();
+    const auto restore_idx = [&]() {
       for (const auto& ib : idx_backups)
         std::memcpy(f.adj + ib.off, ib.saved.data(),
                     (size_t)ib.len * sizeof(double));
+    };
+    const auto restore = [&]() {
+      restore_lp_sh();
+      restore_idx();
     };
     int64_t failed_at = -1;
     for (int64_t l = 0; l < 64; ++l) {
@@ -4437,9 +4282,7 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         if (shadows[k].comp) *shadows[k].comp = tent_sh[k].second;
       }
     } else {
-      for (const auto& ib : idx_backups)
-        std::memcpy(f.adj + ib.off, ib.saved.data(),
-                    (size_t)ib.len * sizeof(double));
+      restore_idx();
       if (vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache, iv_val,
                              lo, s, 64) != 0)
         return 1;
@@ -4610,17 +4453,16 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
         return false;
       };
       int64_t prefix_count = 0;
-      std::function<void(RegionId)> count_prefixes = [&](RegionId r) {
+      auto count_prefixes = [&](auto&& self, RegionId r) -> void {
         for (OpId oi : m.region(r).ops) {
           const Op& op = m.op(oi);
           if (op.kind == OpKind::AdjZero && (op.law & kAdjZeroPrefix))
             ++prefix_count;
-          for (int k = 0; k < op.n_regions; ++k)
-            count_prefixes(op.region_id(k));
+          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
         }
       };
       const RegionId entry_body = m.functions[ad.fwdbwd_fn].body;
-      count_prefixes(entry_body);
+      count_prefixes(count_prefixes, entry_body);
       int64_t single_prefix = 0;
       bool safe_top_level = false;
       if (prefix_count == 1) {
@@ -4753,22 +4595,23 @@ inline int64_t sum_value_sizes(const Module& m,
   for (ValueId v : vs) n += m.type(v).size();
   return n;
 }
+inline uint32_t primary_fn_of(const AdResult& ad, uint32_t lp_fn,
+                              uint32_t wa_fn) noexcept {
+  return ad.fwdbwd_fn != kNone ? ad.fwdbwd_fn
+         : ad.fwd_fn != kNone  ? ad.fwd_fn
+         : lp_fn != kNone      ? lp_fn
+                               : wa_fn;
+}
 }  // namespace
 
 int64_t InterpRunner::n_params() const {
-  const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
-                      : ad_.fwd_fn != kNone  ? ad_.fwd_fn
-                      : lp_fn_ != kNone      ? lp_fn_
-                                             : wa_fn_;
-  return sum_value_sizes(m_, m_.functions[fn].params);
+  return sum_value_sizes(
+      m_, m_.functions[primary_fn_of(ad_, lp_fn_, wa_fn_)].params);
 }
 
 int64_t InterpRunner::n_results() const {
-  const uint32_t fn = ad_.fwdbwd_fn != kNone ? ad_.fwdbwd_fn
-                      : ad_.fwd_fn != kNone  ? ad_.fwd_fn
-                      : lp_fn_ != kNone      ? lp_fn_
-                                             : wa_fn_;
-  return sum_value_sizes(m_, m_.functions[fn].results);
+  return sum_value_sizes(
+      m_, m_.functions[primary_fn_of(ad_, lp_fn_, wa_fn_)].results);
 }
 
 // Inline: a small model's whole evaluation costs a few times this setup,
@@ -5446,34 +5289,22 @@ bool InterpRunner::gradient_chunk_add(const double* params, bool reload_all,
   frame_.skip_adj_zero_prefix = use_skip ? 1 : 0;
   SkipGuard skip_guard{frame_.skip_adj_zero_prefix};
   STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
-  if (prefix_covered_by_params_ && prefix_clean_out) {
-    for (size_t i = 0; i < n_dsts; ++i) {
-      const CellAt& p = param_cells_[i];
-      if (p.off < 0) continue;
-      double* src = adj_.data() + p.off;
-      double* dst = dst_ptrs[i];
-      if (dst) {
-        for (int64_t k = 0; k < p.len; ++k) {
-          dst[k] += src[k];
-          src[k] = 0.0;
-        }
-      } else if (p.off < az_prefix_) {
-        const int64_t zlen = std::min<int64_t>(p.len, az_prefix_ - p.off);
-        zero_values(src, (size_t)zlen);
+  const bool clear_src = prefix_covered_by_params_ && prefix_clean_out;
+  for (size_t i = 0; i < n_dsts; ++i) {
+    const CellAt& p = param_cells_[i];
+    if (p.off < 0) continue;
+    double* src = adj_.data() + p.off;
+    double* dst = dst_ptrs[i];
+    if (dst) {
+      for (int64_t k = 0; k < p.len; ++k) {
+        dst[k] += src[k];
+        if (clear_src) src[k] = 0.0;
       }
+    } else if (clear_src && p.off < az_prefix_) {
+      zero_values(src, (size_t)std::min<int64_t>(p.len, az_prefix_ - p.off));
     }
-    *prefix_clean_out = true;
-  } else {
-    for (size_t i = 0; i < n_dsts; ++i) {
-      double* dst = dst_ptrs[i];
-      if (!dst) continue;
-      const CellAt& p = param_cells_[i];
-      if (p.off < 0) continue;
-      const double* src = adj_.data() + p.off;
-      for (int64_t k = 0; k < p.len; ++k) dst[k] += src[k];
-    }
-    if (prefix_clean_out) *prefix_clean_out = false;
   }
+  if (prefix_clean_out) *prefix_clean_out = clear_src;
   *lp_out = frame_.lp;
   return true;
 }
@@ -5495,12 +5326,15 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   poison_all_adj();
 #endif
   zero_values(adj_.data(), (size_t)adj_zero_);
-  if (frame_.multi_sweep) {
-    frame_.tape.rewind_cursors();
-    sites_.rewind_state_stacks();
-  } else {
-    frame_.reverse_ready = false;
-  }
+  auto rewind_for_sweep = [&]() {
+    if (frame_.multi_sweep) {
+      frame_.tape.rewind_cursors();
+      sites_.rewind_state_stacks();
+    } else {
+      frame_.reverse_ready = false;
+    }
+  };
+  rewind_for_sweep();
   frame_.lp_adj = lp_adj;
   frame_.mode = 0;
   // adj_ is zero here, so each seed adds to its cell: a cell that several
@@ -5595,12 +5429,15 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
           std::atomic_signal_fence(std::memory_order_seq_cst);
         }
       }
-      if (frame_.multi_sweep) {
-        frame_.tape.rewind_cursors();
-        sites_.rewind_state_stacks();
-      } else {
-        frame_.reverse_ready = false;
-      }
+      auto rewind_for_sweep = [&]() {
+        if (frame_.multi_sweep) {
+          frame_.tape.rewind_cursors();
+          sites_.rewind_state_stacks();
+        } else {
+          frame_.reverse_ready = false;
+        }
+      };
+      rewind_for_sweep();
       frame_.lp_adj = 0.0;
       frame_.mode = 0;
       if (r.off >= 0) adj[r.off + k] = 1.0;

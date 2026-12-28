@@ -42,6 +42,28 @@ struct KeyHash {
   }
 };
 
+static bool is_nomem_call(const Inst& in) {
+  return in.op == Op::Call && (in.aux2 & kCallNoMem) != 0;
+}
+struct CallKey {
+  uint64_t fn_ptr;
+  uint32_t sig;
+  uint8_t type;
+  std::vector<uint32_t> args;
+  bool operator==(const CallKey& o) const {
+    return fn_ptr == o.fn_ptr && sig == o.sig && type == o.type &&
+           args == o.args;
+  }
+};
+struct CallKeyHash {
+  size_t operator()(const CallKey& k) const {
+    uint64_t h = k.fn_ptr * 0x9E3779B97F4A7C15ull ^
+                 ((uint64_t)k.sig | ((uint64_t)k.type << 32));
+    for (uint32_t a : k.args) h = h * 0x9E3779B97F4A7C15ull ^ a;
+    return (size_t)(h ^ (h >> 29));
+  }
+};
+
 bool commutative(Op op) {
   switch (op) {
     case Op::Add:
@@ -1147,6 +1169,7 @@ bool Opt::licm_hoist(uint32_t li, uint32_t h,
       } else if (fn_.is_const(id)) {
         ok = true;  // moves only with code that reads it (below)
       } else {
+        // kCallNoMem may still throw, so never hoist calls out of loops.
         ok = is_pure(in.op) && !fn_.blocks[b].cold;
         for_each_operand(fn_, in, [&](uint32_t u) { ok = ok && inv(u); });
       }
@@ -1656,6 +1679,7 @@ void Opt::dce() {
   for (uint32_t b : order)
     for (uint32_t id : fn_.blocks[b].insts) {
       const Op op = fn_.insts[id].op;
+      // kCallNoMem may still throw, so treat all calls as DCE roots.
       if (is_store(op) || op == Op::Call || is_terminator(op)) mark(id);
       // A TrapIf whose condition is the constant 0 never exits.
       if (op == Op::TrapIf) {
@@ -1818,15 +1842,19 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
   struct Frame {
     uint32_t b;
     size_t undo_mark;
+    size_t call_undo_mark;
     size_t next_kid;
   };
+  std::unordered_map<CallKey, uint32_t, CallKeyHash> call_table;
+  std::vector<CallKey> call_undo;
   std::vector<Frame> st;
-  st.push_back({0, 0, 0});
+  st.push_back({0, 0, 0, 0});
   bool entered = false;
   while (!st.empty()) {
     Frame& f = st.back();
     if (!entered) {
       f.undo_mark = undo_.size();
+      f.call_undo_mark = call_undo.size();
       std::vector<uint32_t>& insts = fn_.blocks[f.b].insts;
       size_t w = 0;
       for (uint32_t id : insts) {
@@ -1836,8 +1864,25 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
         const Inst& in = fn_.insts[id];  // simplify may grow fn_.insts
         // A readonly load gives the same value wherever it runs: the
         // dominating one serves (it has run, so this adds no fault).
-        if (is_pure(in.op) || ((is_load(in.op) || in.op == Op::Vgather) &&
-                               (in.aux2 & kMemReadonly))) {
+        // A dominating nomem call with identical callee/sig/type/args has
+        // already executed on every path (preserving any throw).
+        if (is_nomem_call(in) && in.type != Type::Void) {
+          const uint64_t fn_ptr =
+              (uint64_t)fn_.extra[in.a] | ((uint64_t)fn_.extra[in.a + 1] << 32);
+          CallKey ck{fn_ptr, in.c, (uint8_t)in.type, {}};
+          ck.args.reserve(in.b);
+          for (uint32_t i = 0; i < in.b; ++i)
+            ck.args.push_back(fn_.extra[in.a + 2 + i]);
+          auto it = call_table.find(ck);
+          if (it != call_table.end()) {
+            replace(id, it->second);
+            continue;
+          }
+          call_undo.push_back(ck);
+          call_table.emplace(std::move(ck), id);
+        } else if (is_pure(in.op) ||
+                   ((is_load(in.op) || in.op == Op::Vgather) &&
+                    (in.aux2 & kMemReadonly))) {
           Key k{(uint8_t)in.op,
                 (uint8_t)in.type,
                 in.aux,
@@ -1862,13 +1907,17 @@ void Opt::gvn(const std::vector<uint32_t>* fwd_only) {
     }
     if (f.next_kid < kids[f.b].size()) {
       const uint32_t k = kids[f.b][f.next_kid++];
-      st.push_back({k, 0, 0});
+      st.push_back({k, 0, 0, 0});
       entered = false;
       continue;
     }
     while (undo_.size() > f.undo_mark) {
       table_.erase(undo_.back());
       undo_.pop_back();
+    }
+    while (call_undo.size() > f.call_undo_mark) {
+      call_table.erase(call_undo.back());
+      call_undo.pop_back();
     }
     mem_out_[f.b].clear();
     mem_out_[f.b].shrink_to_fit();
