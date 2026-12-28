@@ -5478,13 +5478,14 @@ void Lowerer::write_param(const mir::Stmt& s) {
   std::vector<int64_t> ixs;
   std::vector<const mir::Expr*> raw_ixs;
   const mir::Expr* base = unwrap_indexed(&s.fn_args[0], &raw_ixs);
-  for (const mir::Expr* ix : raw_ixs) {
-    if (ix->kind != mir::Expr::IndexSingle)
+  // Preserve the outermost/rightmost-first evaluation and error order.
+  for (auto it = raw_ixs.rbegin(); it != raw_ixs.rend(); ++it) {
+    if ((*it)->kind != mir::Expr::IndexSingle)
       refuse("FnWriteParam under a non-scalar index");
-    ixs.push_back(int_of(ix->args[0]));
+    ixs.push_back(int_of((*it)->args[0]));
   }
   if (base->kind == mir::Expr::Var) col.base = base->name;
-  col.index = std::move(ixs);
+  col.index.assign(ixs.rbegin(), ixs.rend());
   const mir::Expr& t = s.fn_args[0];
   col.naming =
       mir::language_scalar(t) || mir::is_unsized(t, mir::UnsizedLeaf::Complex)
@@ -12506,7 +12507,7 @@ bool Lowerer::literalize_locals(mir::Expr* e) {
         e->name = data_names_[v.v.v];
         return true;
       }
-      if (v.known && v.scalar() && !caller_value) {
+      if (v.known && v.scalar() && (v.is_int || !caller_value)) {
         const bool is_int = v.is_int;
         const double raw = v.kv[0];
         *e = mir::Expr{};
