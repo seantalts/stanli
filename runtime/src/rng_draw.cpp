@@ -95,85 +95,117 @@ const ScalarRng* scalar_rng_family(const std::string& name) {
   return &spec->builtin()->rng;
 }
 
-size_t scalar_rng_arity(ScalarRng family) {
-  switch (family) {
-    case ScalarRng::StdNormal:
-      return 0;
-    case ScalarRng::ChiSquare:
-    case ScalarRng::PoissonLog:
-    case ScalarRng::Bernoulli:
-    case ScalarRng::Exponential:
-    case ScalarRng::Poisson:
-    case ScalarRng::BernoulliLogit:
-    case ScalarRng::YuleSimon:
-    case ScalarRng::InvChiSquare:
-    case ScalarRng::Rayleigh:
-      return 1;
-    case ScalarRng::Uniform:
-    case ScalarRng::Normal:
-    case ScalarRng::Lognormal:
-    case ScalarRng::Binomial:
-    case ScalarRng::Gumbel:
-    case ScalarRng::Gamma:
-    case ScalarRng::InvGamma:
-    case ScalarRng::Beta:
-    case ScalarRng::Cauchy:
-    case ScalarRng::DoubleExponential:
-    case ScalarRng::Logistic:
-    case ScalarRng::Weibull:
-    case ScalarRng::NegBinomial2:
-    case ScalarRng::NegBinomial2Log:
-    case ScalarRng::BetaProportion:
-    case ScalarRng::DiscreteRange:
-    case ScalarRng::Frechet:
-    case ScalarRng::Loglogistic:
-    case ScalarRng::NegBinomial:
-    case ScalarRng::Pareto:
-    case ScalarRng::ScaledInvChiSquare:
-    case ScalarRng::VonMises:
-      return 2;
-    case ScalarRng::BetaBinomial:
-    case ScalarRng::StudentT:
-    case ScalarRng::BetaNegBinomial:
-    case ScalarRng::ExpModNormal:
-    case ScalarRng::ParetoType2:
-    case ScalarRng::SkewDoubleExponential:
-    case ScalarRng::SkewNormal:
-      return 3;
+namespace {
+constexpr const char* kLoc = "Location parameter";
+constexpr const char* kSc = "Scale parameter";
+constexpr const char* kScP = "Scale Parameter";
+constexpr const char* kSh = "Shape parameter";
+constexpr const char* kShP = "Shape Parameter";
+constexpr const char* kDf = "Degrees of freedom parameter";
+constexpr const char* kInvSc = "Inverse scale parameter";
+constexpr const char* kPrec = "Precision parameter";
+constexpr const char* kPop = "Population size parameter";
+constexpr const char* kProb = "Probability parameter";
+
+struct RngErrorInfo {
+  const char* fn;
+  const char* names[3];
+};
+
+struct ScalarRngMeta {
+  ScalarRng family;
+  uint8_t arity;
+  bool is_int;
+  uint8_t int_args;
+  RngErrorInfo err;
+};
+
+#define STANLI_RNG_M(Fam, Ar, Int, Ia, Fn, ...) \
+  {                                             \
+    ScalarRng::Fam, Ar, Int, Ia, {              \
+      Fn, { __VA_ARGS__ }                       \
+    }                                           \
   }
+constexpr ScalarRngMeta kScalarRngMeta[] = {
+    STANLI_RNG_M(StdNormal, 0, false, 0, "std_normal_rng"),
+    STANLI_RNG_M(ChiSquare, 1, false, 0, "chi_square_rng", kDf),
+    STANLI_RNG_M(PoissonLog, 1, true, 0, "poisson_log_rng",
+                 "Log rate parameter"),
+    STANLI_RNG_M(Bernoulli, 1, true, 0, "bernoulli_rng", kProb),
+    STANLI_RNG_M(Exponential, 1, false, 0, "exponential_rng", kInvSc),
+    STANLI_RNG_M(Poisson, 1, true, 0, "poisson_rng", "Rate parameter"),
+    STANLI_RNG_M(BernoulliLogit, 1, true, 0, "bernoulli_logit_rng",
+                 "Logit transformed probability parameter"),
+    STANLI_RNG_M(YuleSimon, 1, true, 0, "yule_simon_rng", kSh),
+    STANLI_RNG_M(InvChiSquare, 1, false, 0, "inv_chi_square_rng", kDf),
+    STANLI_RNG_M(Rayleigh, 1, false, 0, "rayleigh_rng", kSc),
+    STANLI_RNG_M(Uniform, 2, false, 0, "uniform_rng", "Lower bound parameter",
+                 "Upper bound parameter"),
+    STANLI_RNG_M(Normal, 2, false, 0, "normal_rng", kLoc, kSc),
+    STANLI_RNG_M(Lognormal, 2, false, 0, "lognormal_rng", kLoc, kSc),
+    STANLI_RNG_M(Binomial, 2, true, 1, "binomial_rng", kPop, kProb),
+    STANLI_RNG_M(Gumbel, 2, false, 0, "gumbel_rng", kLoc, kSc),
+    STANLI_RNG_M(Gamma, 2, false, 0, "gamma_rng", kSh, kInvSc),
+    STANLI_RNG_M(InvGamma, 2, false, 0, "inv_gamma_rng", kSh, kSc),
+    STANLI_RNG_M(Beta, 2, false, 0, "beta_rng", "First shape parameter",
+                 "Second shape parameter"),
+    STANLI_RNG_M(Cauchy, 2, false, 0, "cauchy_rng", kLoc, kSc),
+    STANLI_RNG_M(DoubleExponential, 2, false, 0, "double_exponential_rng", kLoc,
+                 kSc),
+    STANLI_RNG_M(Logistic, 2, false, 0, "logistic_rng", kLoc, kSc),
+    STANLI_RNG_M(Weibull, 2, false, 0, "weibull_rng", kSh, kSc),
+    STANLI_RNG_M(NegBinomial2, 2, true, 0, "neg_binomial_2_rng", kLoc, kPrec),
+    STANLI_RNG_M(NegBinomial2Log, 2, true, 0, "neg_binomial_2_log_rng",
+                 "Log-location parameter", "Inverse dispersion parameter"),
+    STANLI_RNG_M(BetaProportion, 2, false, 0, "beta_proportion_rng", kLoc,
+                 kPrec),
+    STANLI_RNG_M(DiscreteRange, 2, true, 3, "discrete_range_rng", nullptr,
+                 "Upper bound parameter"),
+    STANLI_RNG_M(Frechet, 2, false, 0, "frechet_rng", kSh, kSc),
+    STANLI_RNG_M(Loglogistic, 2, false, 0, "loglogistic_rng", kSc, kSh),
+    STANLI_RNG_M(NegBinomial, 2, true, 0, "neg_binomial_rng", kSh, kInvSc),
+    STANLI_RNG_M(Pareto, 2, false, 0, "pareto_rng", kSc, kSh),
+    STANLI_RNG_M(ScaledInvChiSquare, 2, false, 0, "scaled_inv_chi_square_rng",
+                 kDf, kSc),
+    STANLI_RNG_M(VonMises, 2, false, 0, "von_mises_rng", kLoc, kSc),
+    STANLI_RNG_M(BetaBinomial, 3, true, 1, "beta_binomial_rng", kPop,
+                 "First prior sample size parameter",
+                 "Second prior sample size parameter"),
+    STANLI_RNG_M(StudentT, 3, false, 0, "student_t_rng", kDf, kLoc, kSc),
+    STANLI_RNG_M(BetaNegBinomial, 3, true, 0, "beta_neg_binomial_rng",
+                 "Number of successes parameter", "Prior success parameter",
+                 "Prior failure parameter"),
+    STANLI_RNG_M(ExpModNormal, 3, false, 0, "exp_mod_normal_rng", kLoc, kSc,
+                 "Inv_scale parameter"),
+    STANLI_RNG_M(ParetoType2, 3, false, 0, "pareto_type_2_rng", kLoc, kSc, kSh),
+    STANLI_RNG_M(SkewDoubleExponential, 3, false, 0,
+                 "skew_double_exponential_rng", kLoc, kSc,
+                 "Skewness parameter"),
+    STANLI_RNG_M(SkewNormal, 3, false, 0, "skew_normal_rng", kLoc, kSc, kSh),
+};
+#undef STANLI_RNG_M
+
+const ScalarRngMeta* find_scalar_rng_meta(ScalarRng family) {
+  for (const ScalarRngMeta& meta : kScalarRngMeta)
+    if (meta.family == family) return &meta;
+  return nullptr;
+}
+}  // namespace
+
+size_t scalar_rng_arity(ScalarRng family) {
+  if (const ScalarRngMeta* meta = find_scalar_rng_meta(family))
+    return meta->arity;
   throw std::logic_error("unknown scalar RNG family");
 }
 
 bool scalar_rng_is_int(ScalarRng family) {
-  switch (family) {
-    case ScalarRng::PoissonLog:
-    case ScalarRng::Bernoulli:
-    case ScalarRng::Poisson:
-    case ScalarRng::BernoulliLogit:
-    case ScalarRng::Binomial:
-    case ScalarRng::BetaBinomial:
-    case ScalarRng::NegBinomial2:
-    case ScalarRng::NegBinomial2Log:
-    case ScalarRng::YuleSimon:
-    case ScalarRng::BetaNegBinomial:
-    case ScalarRng::DiscreteRange:
-    case ScalarRng::NegBinomial:
-      return true;
-    default:
-      return false;
-  }
+  const ScalarRngMeta* meta = find_scalar_rng_meta(family);
+  return meta && meta->is_int;
 }
 
 unsigned scalar_rng_int_arguments(ScalarRng family) {
-  switch (family) {
-    case ScalarRng::Binomial:
-    case ScalarRng::BetaBinomial:
-      return 1;
-    case ScalarRng::DiscreteRange:
-      return 3;
-    default:
-      return 0;
-  }
+  const ScalarRngMeta* meta = find_scalar_rng_meta(family);
+  return meta ? meta->int_args : 0;
 }
 
 namespace {
@@ -242,122 +274,9 @@ std::vector<int> make_rng_int_vec(const RngArgument& arg, size_t scalar_len) {
   return out;
 }
 
-struct RngErrorInfo {
-  const char* fn;
-  const char* names[3];
-};
-
 RngErrorInfo rng_error_info(ScalarRng family) {
-  switch (family) {
-    case ScalarRng::StdNormal:
-      return {"std_normal_rng", {nullptr, nullptr, nullptr}};
-    case ScalarRng::ChiSquare:
-      return {"chi_square_rng",
-              {"Degrees of freedom parameter", nullptr, nullptr}};
-    case ScalarRng::PoissonLog:
-      return {"poisson_log_rng", {"Log rate parameter", nullptr, nullptr}};
-    case ScalarRng::Bernoulli:
-      return {"bernoulli_rng", {"Probability parameter", nullptr, nullptr}};
-    case ScalarRng::Exponential:
-      return {"exponential_rng", {"Inverse scale parameter", nullptr, nullptr}};
-    case ScalarRng::Poisson:
-      return {"poisson_rng", {"Rate parameter", nullptr, nullptr}};
-    case ScalarRng::BernoulliLogit:
-      return {"bernoulli_logit_rng",
-              {"Logit transformed probability parameter", nullptr, nullptr}};
-    case ScalarRng::YuleSimon:
-      return {"yule_simon_rng", {"Shape parameter", nullptr, nullptr}};
-    case ScalarRng::InvChiSquare:
-      return {"inv_chi_square_rng",
-              {"Degrees of freedom parameter", nullptr, nullptr}};
-    case ScalarRng::Rayleigh:
-      return {"rayleigh_rng", {"Scale parameter", nullptr, nullptr}};
-    case ScalarRng::Uniform:
-      return {"uniform_rng",
-              {"Lower bound parameter", "Upper bound parameter", nullptr}};
-    case ScalarRng::Normal:
-      return {"normal_rng", {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Lognormal:
-      return {"lognormal_rng",
-              {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Binomial:
-      return {"binomial_rng",
-              {"Population size parameter", "Probability parameter", nullptr}};
-    case ScalarRng::Gumbel:
-      return {"gumbel_rng", {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Gamma:
-      return {"gamma_rng",
-              {"Shape parameter", "Inverse scale parameter", nullptr}};
-    case ScalarRng::InvGamma:
-      return {"inv_gamma_rng", {"Shape parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Beta:
-      return {"beta_rng",
-              {"First shape parameter", "Second shape parameter", nullptr}};
-    case ScalarRng::Cauchy:
-      return {"cauchy_rng", {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::DoubleExponential:
-      return {"double_exponential_rng",
-              {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Logistic:
-      return {"logistic_rng",
-              {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Weibull:
-      return {"weibull_rng", {"Shape parameter", "Scale parameter", nullptr}};
-    case ScalarRng::NegBinomial2:
-      return {"neg_binomial_2_rng",
-              {"Location parameter", "Precision parameter", nullptr}};
-    case ScalarRng::NegBinomial2Log:
-      return {
-          "neg_binomial_2_log_rng",
-          {"Log-location parameter", "Inverse dispersion parameter", nullptr}};
-    case ScalarRng::BetaProportion:
-      return {"beta_proportion_rng",
-              {"Location parameter", "Precision parameter", nullptr}};
-    case ScalarRng::DiscreteRange:
-      return {"discrete_range_rng",
-              {nullptr, "Upper bound parameter", nullptr}};
-    case ScalarRng::Frechet:
-      return {"frechet_rng", {"Shape parameter", "Scale parameter", nullptr}};
-    case ScalarRng::Loglogistic:
-      return {"loglogistic_rng",
-              {"Scale parameter", "Shape parameter", nullptr}};
-    case ScalarRng::NegBinomial:
-      return {"neg_binomial_rng",
-              {"Shape parameter", "Inverse scale parameter", nullptr}};
-    case ScalarRng::Pareto:
-      return {"pareto_rng", {"Scale parameter", "Shape parameter", nullptr}};
-    case ScalarRng::ScaledInvChiSquare:
-      return {"scaled_inv_chi_square_rng",
-              {"Degrees of freedom parameter", "Scale parameter", nullptr}};
-    case ScalarRng::VonMises:
-      return {"von_mises_rng",
-              {"Location parameter", "Scale parameter", nullptr}};
-    case ScalarRng::BetaBinomial:
-      return {"beta_binomial_rng",
-              {"Population size parameter", "First prior sample size parameter",
-               "Second prior sample size parameter"}};
-    case ScalarRng::StudentT:
-      return {"student_t_rng",
-              {"Degrees of freedom parameter", "Location parameter",
-               "Scale parameter"}};
-    case ScalarRng::BetaNegBinomial:
-      return {"beta_neg_binomial_rng",
-              {"Number of successes parameter", "Prior success parameter",
-               "Prior failure parameter"}};
-    case ScalarRng::ExpModNormal:
-      return {"exp_mod_normal_rng",
-              {"Location parameter", "Scale parameter", "Inv_scale parameter"}};
-    case ScalarRng::ParetoType2:
-      return {"pareto_type_2_rng",
-              {"Location parameter", "Scale parameter", "Shape parameter"}};
-    case ScalarRng::SkewDoubleExponential:
-      return {"skew_double_exponential_rng",
-              {"Location parameter", "Scale parameter", "Skewness parameter"}};
-    case ScalarRng::SkewNormal:
-      return {"skew_normal_rng",
-              {"Location parameter", "Scale parameter", "Shape parameter"}};
-  }
-  return {"", {nullptr, nullptr, nullptr}};
+  const ScalarRngMeta* meta = find_scalar_rng_meta(family);
+  return meta ? meta->err : RngErrorInfo{"", {nullptr, nullptr, nullptr}};
 }
 
 void check_rng_three_arg_sizes(const RngArgument* args, const char* fn,
@@ -381,42 +300,29 @@ void check_rng_three_arg_sizes(const RngArgument* args, const char* fn,
 void check_rng_broadcast_sizes(ScalarRng family, const RngArgument* args,
                                size_t nargs, bool has_scalar) {
   if (nargs != 3 || !has_scalar) return;
-  switch (family) {
-    case ScalarRng::StudentT: {
-      static constexpr const char* kNames[3] = {"Degrees of freedom parameter",
-                                                "Location parameter",
-                                                "Scale Parameter"};
-      return check_rng_three_arg_sizes(args, "student_t_rng", kNames);
-    }
-    case ScalarRng::BetaNegBinomial: {
-      static constexpr const char* kNames[3] = {"Number of successes parameter",
-                                                "Prior success parameter",
-                                                "Prior failure parameter"};
-      return check_rng_three_arg_sizes(args, "beta_neg_binomial_rng", kNames);
-    }
-    case ScalarRng::ExpModNormal: {
-      static constexpr const char* kNames[3] = {
-          "Location parameter", "Scale Parameter", "Inv_scale Parameter"};
-      return check_rng_three_arg_sizes(args, "exp_mod_normal_rng", kNames);
-    }
-    case ScalarRng::ParetoType2: {
-      static constexpr const char* kNames[3] = {
-          "Location parameter", "Scale Parameter", "Shape Parameter"};
-      return check_rng_three_arg_sizes(args, "pareto_type_2_rng", kNames);
-    }
-    case ScalarRng::SkewDoubleExponential: {
-      static constexpr const char* kNames[3] = {
-          "Location parameter", "Scale Parameter", "Skewness Parameter"};
-      return check_rng_three_arg_sizes(args, "skew_double_exponential_rng",
-                                       kNames);
-    }
-    case ScalarRng::SkewNormal: {
-      static constexpr const char* kNames[3] = {
-          "Location parameter", "Scale Parameter", "Shape Parameter"};
-      return check_rng_three_arg_sizes(args, "skew_normal_rng", kNames);
-    }
-    default:
-      return;
+  struct SizeCheckEntry {
+    ScalarRng family;
+    const char* fn;
+    const char* names[3];
+  };
+  static constexpr SizeCheckEntry kEntries[] = {
+      {ScalarRng::StudentT, "student_t_rng", {kDf, kLoc, kScP}},
+      {ScalarRng::BetaNegBinomial,
+       "beta_neg_binomial_rng",
+       {"Number of successes parameter", "Prior success parameter",
+        "Prior failure parameter"}},
+      {ScalarRng::ExpModNormal,
+       "exp_mod_normal_rng",
+       {kLoc, kScP, "Inv_scale Parameter"}},
+      {ScalarRng::ParetoType2, "pareto_type_2_rng", {kLoc, kScP, kShP}},
+      {ScalarRng::SkewDoubleExponential,
+       "skew_double_exponential_rng",
+       {kLoc, kScP, "Skewness Parameter"}},
+      {ScalarRng::SkewNormal, "skew_normal_rng", {kLoc, kScP, kShP}},
+  };
+  for (const SizeCheckEntry& e : kEntries) {
+    if (e.family == family)
+      return check_rng_three_arg_sizes(args, e.fn, e.names);
   }
 }
 
@@ -490,116 +396,60 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
   const auto i1 = [&](size_t k) { return make_rng_int_vec(args[k], bc.len); };
   namespace m = stan::math;
   try {
+#define STANLI_RNG1(Fam, Fn) \
+  case ScalarRng::Fam:       \
+    return draw(m::Fn(r1(0).view, g));
+#define STANLI_RNG2(Fam, Fn)               \
+  case ScalarRng::Fam: {                   \
+    const auto a = r1(0), b = r1(1);       \
+    return draw(m::Fn(a.view, b.view, g)); \
+  }
+#define STANLI_RNG3(Fam, Fn)                       \
+  case ScalarRng::Fam: {                           \
+    const auto a = r1(0), b = r1(1), c = r1(2);    \
+    return draw(m::Fn(a.view, b.view, c.view, g)); \
+  }
     switch (family) {
       case ScalarRng::StdNormal:
         return draw(m::std_normal_rng(g));
-      case ScalarRng::ChiSquare:
-        return draw(m::chi_square_rng(r1(0).view, g));
-      case ScalarRng::PoissonLog:
-        return draw(m::poisson_log_rng(r1(0).view, g));
-      case ScalarRng::Bernoulli:
-        return draw(m::bernoulli_rng(r1(0).view, g));
-      case ScalarRng::Exponential:
-        return draw(m::exponential_rng(r1(0).view, g));
-      case ScalarRng::Poisson:
-        return draw(m::poisson_rng(r1(0).view, g));
-      case ScalarRng::BernoulliLogit:
-        return draw(m::bernoulli_logit_rng(r1(0).view, g));
-      case ScalarRng::YuleSimon:
-        return draw(m::yule_simon_rng(r1(0).view, g));
-      case ScalarRng::InvChiSquare:
-        return draw(m::inv_chi_square_rng(r1(0).view, g));
-      case ScalarRng::Rayleigh:
-        return draw(m::rayleigh_rng(r1(0).view, g));
-      case ScalarRng::Uniform: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::uniform_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Normal: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::normal_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Lognormal: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::lognormal_rng(a.view, b.view, g));
-      }
+        STANLI_RNG1(ChiSquare, chi_square_rng)
+        STANLI_RNG1(PoissonLog, poisson_log_rng)
+        STANLI_RNG1(Bernoulli, bernoulli_rng)
+        STANLI_RNG1(Exponential, exponential_rng)
+        STANLI_RNG1(Poisson, poisson_rng)
+        STANLI_RNG1(BernoulliLogit, bernoulli_logit_rng)
+        STANLI_RNG1(YuleSimon, yule_simon_rng)
+        STANLI_RNG1(InvChiSquare, inv_chi_square_rng)
+        STANLI_RNG1(Rayleigh, rayleigh_rng)
+        STANLI_RNG2(Uniform, uniform_rng)
+        STANLI_RNG2(Normal, normal_rng)
+        STANLI_RNG2(Lognormal, lognormal_rng)
       case ScalarRng::Binomial: {
         const auto a = i1(0);
         const auto b = r1(1);
         return draw(m::binomial_rng(a, b.view, g));
       }
-      case ScalarRng::Gumbel: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::gumbel_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Gamma: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::gamma_rng(a.view, b.view, g));
-      }
-      case ScalarRng::InvGamma: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::inv_gamma_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Beta: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::beta_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Cauchy: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::cauchy_rng(a.view, b.view, g));
-      }
-      case ScalarRng::DoubleExponential: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::double_exponential_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Logistic: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::logistic_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Weibull: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::weibull_rng(a.view, b.view, g));
-      }
-      case ScalarRng::NegBinomial2: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::neg_binomial_2_rng(a.view, b.view, g));
-      }
-      case ScalarRng::NegBinomial2Log: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::neg_binomial_2_log_rng(a.view, b.view, g));
-      }
-      case ScalarRng::BetaProportion: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::beta_proportion_rng(a.view, b.view, g));
-      }
+        STANLI_RNG2(Gumbel, gumbel_rng)
+        STANLI_RNG2(Gamma, gamma_rng)
+        STANLI_RNG2(InvGamma, inv_gamma_rng)
+        STANLI_RNG2(Beta, beta_rng)
+        STANLI_RNG2(Cauchy, cauchy_rng)
+        STANLI_RNG2(DoubleExponential, double_exponential_rng)
+        STANLI_RNG2(Logistic, logistic_rng)
+        STANLI_RNG2(Weibull, weibull_rng)
+        STANLI_RNG2(NegBinomial2, neg_binomial_2_rng)
+        STANLI_RNG2(NegBinomial2Log, neg_binomial_2_log_rng)
+        STANLI_RNG2(BetaProportion, beta_proportion_rng)
       case ScalarRng::DiscreteRange: {
         const auto a = i1(0), b = i1(1);
         return draw(m::discrete_range_rng(a, b, g));
       }
-      case ScalarRng::Frechet: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::frechet_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Loglogistic: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::loglogistic_rng(a.view, b.view, g));
-      }
-      case ScalarRng::NegBinomial: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::neg_binomial_rng(a.view, b.view, g));
-      }
-      case ScalarRng::Pareto: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::pareto_rng(a.view, b.view, g));
-      }
-      case ScalarRng::ScaledInvChiSquare: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::scaled_inv_chi_square_rng(a.view, b.view, g));
-      }
-      case ScalarRng::VonMises: {
-        const auto a = r1(0), b = r1(1);
-        return draw(m::von_mises_rng(a.view, b.view, g));
-      }
+        STANLI_RNG2(Frechet, frechet_rng)
+        STANLI_RNG2(Loglogistic, loglogistic_rng)
+        STANLI_RNG2(NegBinomial, neg_binomial_rng)
+        STANLI_RNG2(Pareto, pareto_rng)
+        STANLI_RNG2(ScaledInvChiSquare, scaled_inv_chi_square_rng)
+        STANLI_RNG2(VonMises, von_mises_rng)
       case ScalarRng::BetaBinomial: {
         // When both shape parameters are scalar, Stan Math draws a single
         // shared beta variate for all elements of N.
@@ -630,10 +480,7 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
         const auto a = rv(1, ab_bc.len), b = rv(2, ab_bc.len);
         return draw(m::beta_binomial_rng(n_vec, a.view, b.view, g));
       }
-      case ScalarRng::StudentT: {
-        const auto a = r1(0), b = r1(1), c = r1(2);
-        return draw(m::student_t_rng(a.view, b.view, c.view, g));
-      }
+        STANLI_RNG3(StudentT, student_t_rng)
       case ScalarRng::BetaNegBinomial: {
         // Match Stan Math's validation even when r is empty (no size_zero
         // early return upstream) and draw a single shared beta variate when
@@ -660,18 +507,13 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
         }
         const RngBroadcast ab_bc = compute_rng_broadcast(args + 1, 2);
         if (bc.all_empty) {
-          if (args[0].scalar)
-            m::check_positive_finite("beta_neg_binomial_rng",
-                                     "Number of successes parameter",
-                                     args[0].data[0]);
-          if (args[1].scalar)
-            m::check_positive_finite("beta_neg_binomial_rng",
-                                     "Prior success parameter",
-                                     args[1].data[0]);
-          if (args[2].scalar)
-            m::check_positive_finite("beta_neg_binomial_rng",
-                                     "Prior failure parameter",
-                                     args[2].data[0]);
+          const char* const kNames[3] = {"Number of successes parameter",
+                                         "Prior success parameter",
+                                         "Prior failure parameter"};
+          for (size_t k = 0; k < 3; ++k)
+            if (args[k].scalar)
+              m::check_positive_finite("beta_neg_binomial_rng", kNames[k],
+                                       args[k].data[0]);
         }
         const auto r_vec = r1(0);
         const auto a = rv(1, ab_bc.len), b = rv(2, ab_bc.len);
@@ -682,10 +524,9 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
         // still run when non-scalar inputs are all empty.
         if (bc.all_empty && bc.has_scalar) {
           if (args[0].scalar)
-            m::check_finite("exp_mod_normal_rng", "Location parameter",
-                            args[0].data[0]);
+            m::check_finite("exp_mod_normal_rng", kLoc, args[0].data[0]);
           if (args[1].scalar)
-            m::check_positive_finite("exp_mod_normal_rng", "Scale parameter",
+            m::check_positive_finite("exp_mod_normal_rng", kSc,
                                      args[1].data[0]);
           if (args[2].scalar)
             m::check_positive_finite("exp_mod_normal_rng",
@@ -694,19 +535,13 @@ void container_rng_draw(ScalarRng family, const RngArgument* args, size_t nargs,
         const auto a = r1(0), b = r1(1), c = r1(2);
         return draw(m::exp_mod_normal_rng(a.view, b.view, c.view, g));
       }
-      case ScalarRng::ParetoType2: {
-        const auto a = r1(0), b = r1(1), c = r1(2);
-        return draw(m::pareto_type_2_rng(a.view, b.view, c.view, g));
-      }
-      case ScalarRng::SkewDoubleExponential: {
-        const auto a = r1(0), b = r1(1), c = r1(2);
-        return draw(m::skew_double_exponential_rng(a.view, b.view, c.view, g));
-      }
-      case ScalarRng::SkewNormal: {
-        const auto a = r1(0), b = r1(1), c = r1(2);
-        return draw(m::skew_normal_rng(a.view, b.view, c.view, g));
-      }
+        STANLI_RNG3(ParetoType2, pareto_type_2_rng)
+        STANLI_RNG3(SkewDoubleExponential, skew_double_exponential_rng)
+        STANLI_RNG3(SkewNormal, skew_normal_rng)
     }
+#undef STANLI_RNG3
+#undef STANLI_RNG2
+#undef STANLI_RNG1
   } catch (const std::domain_error& e) {
     if (bc.has_scalar)
       rethrow_normalized_rng_error(e, family, args, nargs, bc.all_scalar);
@@ -808,103 +643,50 @@ constexpr auto kInt = RngArgumentKind::Int;
 constexpr auto kVector = RngArgumentKind::Vector;
 constexpr auto kMatrix = RngArgumentKind::Matrix;
 
+constexpr auto kRInt = RngResultKind::Int;
+constexpr auto kRIntArr = RngResultKind::IntArray;
+constexpr auto kRVec = RngResultKind::Vector;
+constexpr auto kRMat = RngResultKind::Matrix;
+
+#define STANLI_LIB_RNG(Fam, Name, Ar, Res, ...) \
+  {LibraryRng::Fam, Name, Ar, {__VA_ARGS__}, Res}
 constexpr LibraryRngSpec kLibraryRngs[] = {
-    {LibraryRng::Multinomial,
-     "multinomial_rng",
-     2,
-     {kVector, kInt},
-     RngResultKind::IntArray},
-    {LibraryRng::MultinomialLogit,
-     "multinomial_logit_rng",
-     2,
-     {kVector, kInt},
-     RngResultKind::IntArray},
-    {LibraryRng::DirichletMultinomial,
-     "dirichlet_multinomial_rng",
-     2,
-     {kVector, kInt},
-     RngResultKind::IntArray},
-    {LibraryRng::HmmLatent,
-     "hmm_latent_rng",
-     3,
-     {kMatrix, kMatrix, kVector},
-     RngResultKind::IntArray},
-    {LibraryRng::MultiStudentT,
-     "multi_student_t_rng",
-     3,
-     {kReal, kVector, kMatrix},
-     RngResultKind::Vector},
-    {LibraryRng::MultiStudentTCholesky,
-     "multi_student_t_cholesky_rng",
-     3,
-     {kReal, kVector, kMatrix},
-     RngResultKind::Vector},
-    {LibraryRng::OrderedLogistic,
-     "ordered_logistic_rng",
-     2,
-     {kReal, kVector},
-     RngResultKind::Int},
-    {LibraryRng::OrderedProbit,
-     "ordered_probit_rng",
-     2,
-     {kReal, kVector},
-     RngResultKind::Int},
-    {LibraryRng::Hypergeometric,
-     "hypergeometric_rng",
-     3,
-     {kInt, kInt, kInt},
-     RngResultKind::Int},
-    {LibraryRng::LkjCorr,
-     "lkj_corr_rng",
-     2,
-     {kInt, kReal},
-     RngResultKind::Matrix},
-    {LibraryRng::LkjCorrCholesky,
-     "lkj_corr_cholesky_rng",
-     2,
-     {kInt, kReal},
-     RngResultKind::Matrix},
-    {LibraryRng::Wishart,
-     "wishart_rng",
-     2,
-     {kReal, kMatrix},
-     RngResultKind::Matrix},
-    {LibraryRng::WishartCholesky,
-     "wishart_cholesky_rng",
-     2,
-     {kReal, kMatrix},
-     RngResultKind::Matrix},
-    {LibraryRng::InvWishart,
-     "inv_wishart_rng",
-     2,
-     {kReal, kMatrix},
-     RngResultKind::Matrix},
-    {LibraryRng::InvWishartCholesky,
-     "inv_wishart_cholesky_rng",
-     2,
-     {kReal, kMatrix},
-     RngResultKind::Matrix},
-    {LibraryRng::BernoulliLogitGlm,
-     "bernoulli_logit_glm_rng",
-     3,
-     {kMatrix, kVector, kVector},
-     RngResultKind::IntArray},
-    {LibraryRng::BernoulliLogitGlmScalar,
-     "bernoulli_logit_glm_rng",
-     3,
-     {kMatrix, kReal, kVector},
-     RngResultKind::IntArray},
-    {LibraryRng::MultiNormalPrec,
-     "multi_normal_prec_rng",
-     2,
-     {kVector, kMatrix},
-     RngResultKind::Vector},
-    {LibraryRng::MatrixNormalPrec,
-     "matrix_normal_prec_rng",
-     3,
-     {kMatrix, kMatrix, kMatrix},
-     RngResultKind::Matrix},
+    STANLI_LIB_RNG(Multinomial, "multinomial_rng", 2, kRIntArr, kVector, kInt),
+    STANLI_LIB_RNG(MultinomialLogit, "multinomial_logit_rng", 2, kRIntArr,
+                   kVector, kInt),
+    STANLI_LIB_RNG(DirichletMultinomial, "dirichlet_multinomial_rng", 2,
+                   kRIntArr, kVector, kInt),
+    STANLI_LIB_RNG(HmmLatent, "hmm_latent_rng", 3, kRIntArr, kMatrix, kMatrix,
+                   kVector),
+    STANLI_LIB_RNG(MultiStudentT, "multi_student_t_rng", 3, kRVec, kReal,
+                   kVector, kMatrix),
+    STANLI_LIB_RNG(MultiStudentTCholesky, "multi_student_t_cholesky_rng", 3,
+                   kRVec, kReal, kVector, kMatrix),
+    STANLI_LIB_RNG(OrderedLogistic, "ordered_logistic_rng", 2, kRInt, kReal,
+                   kVector),
+    STANLI_LIB_RNG(OrderedProbit, "ordered_probit_rng", 2, kRInt, kReal,
+                   kVector),
+    STANLI_LIB_RNG(Hypergeometric, "hypergeometric_rng", 3, kRInt, kInt, kInt,
+                   kInt),
+    STANLI_LIB_RNG(LkjCorr, "lkj_corr_rng", 2, kRMat, kInt, kReal),
+    STANLI_LIB_RNG(LkjCorrCholesky, "lkj_corr_cholesky_rng", 2, kRMat, kInt,
+                   kReal),
+    STANLI_LIB_RNG(Wishart, "wishart_rng", 2, kRMat, kReal, kMatrix),
+    STANLI_LIB_RNG(WishartCholesky, "wishart_cholesky_rng", 2, kRMat, kReal,
+                   kMatrix),
+    STANLI_LIB_RNG(InvWishart, "inv_wishart_rng", 2, kRMat, kReal, kMatrix),
+    STANLI_LIB_RNG(InvWishartCholesky, "inv_wishart_cholesky_rng", 2, kRMat,
+                   kReal, kMatrix),
+    STANLI_LIB_RNG(BernoulliLogitGlm, "bernoulli_logit_glm_rng", 3, kRIntArr,
+                   kMatrix, kVector, kVector),
+    STANLI_LIB_RNG(BernoulliLogitGlmScalar, "bernoulli_logit_glm_rng", 3,
+                   kRIntArr, kMatrix, kReal, kVector),
+    STANLI_LIB_RNG(MultiNormalPrec, "multi_normal_prec_rng", 2, kRVec, kVector,
+                   kMatrix),
+    STANLI_LIB_RNG(MatrixNormalPrec, "matrix_normal_prec_rng", 3, kRMat,
+                   kMatrix, kMatrix, kMatrix),
 };
+#undef STANLI_LIB_RNG
 
 Eigen::VectorXd rng_vector(const RngArgument& arg) {
   return Eigen::Map<const Eigen::VectorXd>(arg.data, arg.size);

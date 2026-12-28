@@ -20,62 +20,39 @@ bool same_builtin_shape(const BuiltinArgumentShape& a,
 }
 
 const char* slice_function_name(BuiltinSlice slice) {
-  switch (slice) {
-    case BuiltinSlice::Head:
-      return "head";
-    case BuiltinSlice::Tail:
-      return "tail";
-    case BuiltinSlice::Segment:
-      return "segment";
-    case BuiltinSlice::Col:
-      return "col";
-    case BuiltinSlice::Row:
-      return "row";
-    case BuiltinSlice::SubCol:
-      return "sub_col";
-    case BuiltinSlice::SubRow:
-      return "sub_row";
-    case BuiltinSlice::Block:
-      return "block";
-    case BuiltinSlice::Diagonal:
-      return "diagonal";
-    case BuiltinSlice::Reverse:
-      return "reverse";
-    case BuiltinSlice::Transpose:
-      return "transpose";
-    case BuiltinSlice::ToVector:
-      return "to_vector";
-    case BuiltinSlice::ToRowVector:
-      return "to_row_vector";
-    case BuiltinSlice::ToMatrix:
-      return "to_matrix";
-    case BuiltinSlice::ToVectorArray:
-      return "to_vector_array";
-    case BuiltinSlice::ToRowVectorArray:
-      return "to_row_vector_array";
-    case BuiltinSlice::ToArray1d:
-      return "to_array_1d";
-    case BuiltinSlice::ToArray2d:
-      return "to_array_2d";
-    case BuiltinSlice::RepVector:
-      return "rep_vector";
-    case BuiltinSlice::RepRowVector:
-      return "rep_row_vector";
-    case BuiltinSlice::RepMatrix:
-      return "rep_matrix";
-    case BuiltinSlice::RepArray:
-      return "rep_array";
-    case BuiltinSlice::AppendRow:
-      return "append_row";
-    case BuiltinSlice::AppendCol:
-      return "append_col";
-    case BuiltinSlice::AppendArray:
-      return "append_array";
-    case BuiltinSlice::ColumnsDot:
-    case BuiltinSlice::RowsDot:
-    case BuiltinSlice::None:
-      break;
-  }
+  struct NameRow {
+    BuiltinSlice slice;
+    const char* name;
+  };
+  static constexpr NameRow kNames[] = {
+      {BuiltinSlice::Head, "head"},
+      {BuiltinSlice::Tail, "tail"},
+      {BuiltinSlice::Segment, "segment"},
+      {BuiltinSlice::Col, "col"},
+      {BuiltinSlice::Row, "row"},
+      {BuiltinSlice::SubCol, "sub_col"},
+      {BuiltinSlice::SubRow, "sub_row"},
+      {BuiltinSlice::Block, "block"},
+      {BuiltinSlice::Diagonal, "diagonal"},
+      {BuiltinSlice::Reverse, "reverse"},
+      {BuiltinSlice::Transpose, "transpose"},
+      {BuiltinSlice::ToVector, "to_vector"},
+      {BuiltinSlice::ToRowVector, "to_row_vector"},
+      {BuiltinSlice::ToMatrix, "to_matrix"},
+      {BuiltinSlice::ToVectorArray, "to_vector_array"},
+      {BuiltinSlice::ToRowVectorArray, "to_row_vector_array"},
+      {BuiltinSlice::ToArray1d, "to_array_1d"},
+      {BuiltinSlice::ToArray2d, "to_array_2d"},
+      {BuiltinSlice::RepVector, "rep_vector"},
+      {BuiltinSlice::RepRowVector, "rep_row_vector"},
+      {BuiltinSlice::RepMatrix, "rep_matrix"},
+      {BuiltinSlice::RepArray, "rep_array"},
+      {BuiltinSlice::AppendRow, "append_row"},
+      {BuiltinSlice::AppendCol, "append_col"},
+      {BuiltinSlice::AppendArray, "append_array"},
+  };
+  for (const NameRow& row : kNames)
+    if (row.slice == slice) return row.name;
   throw std::logic_error("builtin is not a slice");
 }
 
@@ -167,13 +144,46 @@ BuiltinArgumentShape slice_vector_shape(FunctionArgumentKind value,
                              {size}, size);
 }
 
-BuiltinSliceMap slice_identity_map(BuiltinArgumentShape result) {
+BuiltinArgumentShape slice_matrix_shape(FunctionArgumentKind value,
+                                        int64_t rows, int64_t columns,
+                                        bool check_overflow = false) {
+  const int64_t count =
+      check_overflow ? checked_slice_product(rows, columns) : rows * columns;
+  return make_function_shape(value, FunctionContainerKind::Matrix,
+                             FunctionContainerKind::Scalar, {rows, columns},
+                             count);
+}
+
+BuiltinArgumentShape real_scalar_shape() {
+  return make_function_shape(FunctionArgumentKind::Real,
+                             FunctionContainerKind::Scalar,
+                             FunctionContainerKind::Scalar, {}, 1);
+}
+
+BuiltinSliceMap slice_contig_map(int64_t offset, int64_t count,
+                                 BuiltinArgumentShape result) {
   BuiltinSliceMap map;
   map.kind = BuiltinSliceMap::Kind::Contiguous;
-  map.offset = 0;
-  map.count = result.storage_size;
+  map.offset = offset;
+  map.count = count;
   map.result = std::move(result);
   return map;
+}
+
+BuiltinSliceMap slice_strided_map(int64_t offset, int64_t stride, int64_t count,
+                                  BuiltinArgumentShape result) {
+  BuiltinSliceMap map;
+  map.kind = BuiltinSliceMap::Kind::Strided;
+  map.offset = offset;
+  map.stride = stride;
+  map.count = count;
+  map.result = std::move(result);
+  return map;
+}
+
+BuiltinSliceMap slice_identity_map(BuiltinArgumentShape result) {
+  const int64_t count = result.storage_size;
+  return slice_contig_map(0, count, std::move(result));
 }
 
 BuiltinSliceMap slice_transpose_map(FunctionArgumentKind value, int64_t rows,
@@ -181,9 +191,7 @@ BuiltinSliceMap slice_transpose_map(FunctionArgumentKind value, int64_t rows,
   BuiltinSliceMap map;
   map.kind = BuiltinSliceMap::Kind::Transpose;
   map.count = rows * columns;
-  map.result = make_function_shape(value, FunctionContainerKind::Matrix,
-                                   FunctionContainerKind::Scalar,
-                                   {rows, columns}, map.count);
+  map.result = slice_matrix_shape(value, rows, columns);
   return map;
 }
 
@@ -727,15 +735,11 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       if (input.container == FunctionContainerKind::Matrix)
         return slice_identity_map(input);
       if (input.container == FunctionContainerKind::Vector)
-        return slice_identity_map(make_function_shape(
-            FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
-            FunctionContainerKind::Scalar, {input.storage_size, 1},
-            input.storage_size));
+        return slice_identity_map(slice_matrix_shape(FunctionArgumentKind::Real,
+                                                     input.storage_size, 1));
       if (input.container == FunctionContainerKind::RowVector)
-        return slice_identity_map(make_function_shape(
-            FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
-            FunctionContainerKind::Scalar, {1, input.storage_size},
-            input.storage_size));
+        return slice_identity_map(slice_matrix_shape(FunctionArgumentKind::Real,
+                                                     1, input.storage_size));
       const bool matrix_shaped_array =
           input.container == FunctionContainerKind::Array &&
           input.dimensions.size() == 2 &&
@@ -750,10 +754,8 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       // Column vectors become columns; row vectors and scalar arrays become
       // rows. An empty outer array loses its suffix extent in Stan Math.
       if (vectors)
-        return slice_identity_map(make_function_shape(
-            FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
-            FunctionContainerKind::Scalar, {rows, columns},
-            input.storage_size));
+        return slice_identity_map(
+            slice_matrix_shape(FunctionArgumentKind::Real, rows, columns));
       return slice_transpose_map(FunctionArgumentKind::Real, rows, columns);
     }
     if (!slice_flat_source(input))
@@ -776,9 +778,8 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
           array ? "to_matrix(array)" : "to_matrix(matrix)", "rows * columns",
           rows * columns, "vector size", input.storage_size);
     if (column_major)
-      return slice_identity_map(make_function_shape(
-          FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
-          FunctionContainerKind::Scalar, {rows, columns}, input.storage_size));
+      return slice_identity_map(
+          slice_matrix_shape(FunctionArgumentKind::Real, rows, columns));
     return slice_transpose_map(FunctionArgumentKind::Real, rows, columns);
   }
   if (spec.slice == BuiltinSlice::ToArray1d) {
@@ -807,17 +808,13 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     const int64_t count = indexes[0];
     // Stan Math's rep_row_vector reuses rep_vector's own check name.
     stanli::checks::check_nonnegative("rep_vector", "n", count);
-    BuiltinSliceMap map;
-    map.kind = BuiltinSliceMap::Kind::Strided;
-    map.offset = 0;
-    map.stride = 0;
-    map.count = count;
-    map.result = slice_vector_shape(FunctionArgumentKind::Real,
-                                    spec.slice == BuiltinSlice::RepVector
-                                        ? FunctionContainerKind::Vector
-                                        : FunctionContainerKind::RowVector,
-                                    count);
-    return map;
+    return slice_strided_map(
+        0, 0, count,
+        slice_vector_shape(FunctionArgumentKind::Real,
+                           spec.slice == BuiltinSlice::RepVector
+                               ? FunctionContainerKind::Vector
+                               : FunctionContainerKind::RowVector,
+                           count));
   }
   if (spec.slice == BuiltinSlice::RepMatrix) {
     BuiltinSliceMap map;
@@ -827,14 +824,10 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       const int64_t rows = indexes[0], columns = indexes[1];
       stanli::checks::check_nonnegative(function, "rows", rows);
       stanli::checks::check_nonnegative(function, "cols", columns);
-      map.kind = BuiltinSliceMap::Kind::Strided;
-      map.offset = 0;
-      map.stride = 0;
-      map.count = checked_slice_product(rows, columns);
-      map.result = make_function_shape(
-          FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
-          FunctionContainerKind::Scalar, {rows, columns}, map.count);
-      return map;
+      auto res =
+          slice_matrix_shape(FunctionArgumentKind::Real, rows, columns, true);
+      const int64_t cnt = res.storage_size;
+      return slice_strided_map(0, 0, cnt, std::move(res));
     }
     const int64_t count = indexes[0];
     const bool by_rows = input.container == FunctionContainerKind::RowVector;
@@ -846,10 +839,9 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     const int64_t rows = by_rows ? count : length;
     const int64_t columns = by_rows ? length : count;
     map.kind = BuiltinSliceMap::Kind::Gather;
-    map.count = checked_slice_product(rows, columns);
-    map.result = make_function_shape(
-        FunctionArgumentKind::Real, FunctionContainerKind::Matrix,
-        FunctionContainerKind::Scalar, {rows, columns}, map.count);
+    map.result =
+        slice_matrix_shape(FunctionArgumentKind::Real, rows, columns, true);
+    map.count = map.result.storage_size;
     map.gather.reserve(static_cast<size_t>(map.count));
     // Column-major result: a column vector repeats across columns (source
     // cell k % rows), a row vector repeats down each column (cell k / rows).
@@ -901,23 +893,17 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
     case BuiltinSlice::Col: {
       const int64_t j = indexes[0];
       check_slice_index(function, j, cols, " for columns of j");
-      map.kind = BuiltinSliceMap::Kind::Contiguous;
-      map.offset = (j - 1) * rows;
-      map.count = rows;
-      map.result =
-          slice_vector_shape(input.value, FunctionContainerKind::Vector, rows);
-      return map;
+      return slice_contig_map(
+          (j - 1) * rows, rows,
+          slice_vector_shape(input.value, FunctionContainerKind::Vector, rows));
     }
     case BuiltinSlice::Row: {
       const int64_t i = indexes[0];
       check_slice_index(function, i, rows, " for rows of i");
-      map.kind = BuiltinSliceMap::Kind::Strided;
-      map.offset = i - 1;
-      map.stride = rows;
-      map.count = cols;
-      map.result = slice_vector_shape(input.value,
-                                      FunctionContainerKind::RowVector, cols);
-      return map;
+      return slice_strided_map(
+          i - 1, rows, cols,
+          slice_vector_shape(input.value, FunctionContainerKind::RowVector,
+                             cols));
     }
     case BuiltinSlice::SubCol: {
       const int64_t i = indexes[0], j = indexes[1], count = indexes[2];
@@ -929,12 +915,10 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
         check_slice_index(function, i + count - 1, rows,
                           " for rows of i+nrows-1");
       check_slice_index(function, j, cols, " for columns of j");
-      map.kind = BuiltinSliceMap::Kind::Contiguous;
-      map.offset = (j - 1) * rows + i - 1;
-      map.count = count;
-      map.result =
-          slice_vector_shape(input.value, FunctionContainerKind::Vector, count);
-      return map;
+      return slice_contig_map(
+          (j - 1) * rows + i - 1, count,
+          slice_vector_shape(input.value, FunctionContainerKind::Vector,
+                             count));
     }
     case BuiltinSlice::SubRow: {
       const int64_t i = indexes[0], j = indexes[1], count = indexes[2];
@@ -944,13 +928,10 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       if (count > 0)
         check_slice_index(function, j + count - 1, cols,
                           " for columns of j+ncols-1");
-      map.kind = BuiltinSliceMap::Kind::Strided;
-      map.offset = (j - 1) * rows + i - 1;
-      map.stride = rows;
-      map.count = count;
-      map.result = slice_vector_shape(input.value,
-                                      FunctionContainerKind::RowVector, count);
-      return map;
+      return slice_strided_map(
+          (j - 1) * rows + i - 1, rows, count,
+          slice_vector_shape(input.value, FunctionContainerKind::RowVector,
+                             count));
     }
     case BuiltinSlice::Block: {
       const int64_t i = indexes[0], j = indexes[1];
@@ -969,19 +950,15 @@ BuiltinSliceMap builtin_slice_map(const BuiltinSpec& spec,
       for (int64_t c = 0; c < columns; ++c)
         for (int64_t k = 0; k < height; ++k)
           map.gather.push_back((j - 1 + c) * rows + i - 1 + k);
-      map.result = make_function_shape(
-          input.value, FunctionContainerKind::Matrix,
-          FunctionContainerKind::Scalar, {height, columns}, map.count);
+      map.result = slice_matrix_shape(input.value, height, columns);
       return map;
     }
     case BuiltinSlice::Diagonal: {
-      map.kind = BuiltinSliceMap::Kind::Strided;
-      map.offset = 0;
-      map.stride = rows + 1;
-      map.count = std::min(rows, cols);
-      map.result = slice_vector_shape(input.value,
-                                      FunctionContainerKind::Vector, map.count);
-      return map;
+      const int64_t count = std::min(rows, cols);
+      return slice_strided_map(
+          0, rows + 1, count,
+          slice_vector_shape(input.value, FunctionContainerKind::Vector,
+                             count));
     }
     default:
       break;
@@ -1023,14 +1000,10 @@ BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
                 rhs.value == FunctionArgumentKind::Integer
             ? FunctionArgumentKind::Integer
             : FunctionArgumentKind::Real;
-    BuiltinSliceMap map;
-    map.count = total;
-    map.result =
+    return slice_contig_map(
+        0, total,
         make_function_shape(value, FunctionContainerKind::Array, lhs.array_leaf,
-                            std::move(dimensions), total);
-    map.kind = BuiltinSliceMap::Kind::Contiguous;
-    map.offset = 0;
-    return map;
+                            std::move(dimensions), total));
   }
 
   if (lhs.container == FunctionContainerKind::Scalar &&
@@ -1039,49 +1012,40 @@ BuiltinSliceMap builtin_append_map(const BuiltinSpec& spec,
         "needs a vector, row vector, or matrix argument");
   const AppendBlock a = append_block(lhs);
   const AppendBlock b = append_block(rhs);
-  BuiltinSliceMap map;
-  map.count = total;
+  const auto is_s_or = [&](const BuiltinArgumentShape& s,
+                           FunctionContainerKind k) {
+    return s.container == FunctionContainerKind::Scalar || s.container == k;
+  };
   if (spec.slice == BuiltinSlice::AppendCol) {
     stanli::checks::check_size_match(function, "rows of A", a.rows, "rows of B",
                                      b.rows);
     // Column-major storage makes adding columns a plain concatenation.
-    map.kind = BuiltinSliceMap::Kind::Contiguous;
-    map.offset = 0;
-    const bool row_result =
-        (lhs.container == FunctionContainerKind::Scalar ||
-         lhs.container == FunctionContainerKind::RowVector) &&
-        (rhs.container == FunctionContainerKind::Scalar ||
-         rhs.container == FunctionContainerKind::RowVector);
-    map.result =
-        row_result
-            ? slice_vector_shape(FunctionArgumentKind::Real,
-                                 FunctionContainerKind::RowVector, total)
-            : make_function_shape(FunctionArgumentKind::Real,
-                                  FunctionContainerKind::Matrix,
-                                  FunctionContainerKind::Scalar,
-                                  {a.rows, a.columns + b.columns}, total);
-    return map;
+    const bool row_result = is_s_or(lhs, FunctionContainerKind::RowVector) &&
+                            is_s_or(rhs, FunctionContainerKind::RowVector);
+    return slice_contig_map(
+        0, total,
+        row_result ? slice_vector_shape(FunctionArgumentKind::Real,
+                                        FunctionContainerKind::RowVector, total)
+                   : slice_matrix_shape(FunctionArgumentKind::Real, a.rows,
+                                        a.columns + b.columns));
   }
   stanli::checks::check_size_match(function, "columns of A", a.columns,
                                    "columns of B", b.columns);
-  const bool vector_result = (lhs.container == FunctionContainerKind::Scalar ||
-                              lhs.container == FunctionContainerKind::Vector) &&
-                             (rhs.container == FunctionContainerKind::Scalar ||
-                              rhs.container == FunctionContainerKind::Vector);
-  map.result = vector_result
-                   ? slice_vector_shape(FunctionArgumentKind::Real,
-                                        FunctionContainerKind::Vector, total)
-                   : make_function_shape(FunctionArgumentKind::Real,
-                                         FunctionContainerKind::Matrix,
-                                         FunctionContainerKind::Scalar,
-                                         {a.rows + b.rows, a.columns}, total);
+  const bool vector_result = is_s_or(lhs, FunctionContainerKind::Vector) &&
+                             is_s_or(rhs, FunctionContainerKind::Vector);
+  BuiltinArgumentShape result =
+      vector_result ? slice_vector_shape(FunctionArgumentKind::Real,
+                                         FunctionContainerKind::Vector, total)
+                    : slice_matrix_shape(FunctionArgumentKind::Real,
+                                         a.rows + b.rows, a.columns);
   if (a.columns <= 1) {
     // One column: stacking rows is itself a plain concatenation.
-    map.kind = BuiltinSliceMap::Kind::Contiguous;
-    map.offset = 0;
-    return map;
+    return slice_contig_map(0, total, std::move(result));
   }
   // Column-major operands interleave one column at a time.
+  BuiltinSliceMap map;
+  map.count = total;
+  map.result = std::move(result);
   map.kind = BuiltinSliceMap::Kind::Gather;
   map.gather.reserve(static_cast<size_t>(total));
   for (int64_t column = 0; column < a.columns; ++column) {
@@ -1145,10 +1109,7 @@ BuiltinMatrixMap builtin_matrix_map(
     throw std::invalid_argument("descriptor is not a matrix operation");
   const BuiltinArgumentShape& a = shapes[0];
   const auto matrix_shape = [](int64_t rows, int64_t columns) {
-    return make_function_shape(FunctionArgumentKind::Real,
-                               FunctionContainerKind::Matrix,
-                               FunctionContainerKind::Scalar, {rows, columns},
-                               checked_slice_product(rows, columns));
+    return slice_matrix_shape(FunctionArgumentKind::Real, rows, columns, true);
   };
   const auto require_matrix = [&](const BuiltinArgumentShape& shape) {
     if (shape.container != FunctionContainerKind::Matrix)
@@ -1176,9 +1137,7 @@ BuiltinMatrixMap builtin_matrix_map(
     }
     case BuiltinMatrixOp::LogDeterminant: {
       map.idata = {require_square(a)};
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
+      map.result = real_scalar_shape();
       return map;
     }
     case BuiltinMatrixOp::EigenvaluesSym: {
@@ -1239,20 +1198,14 @@ BuiltinMatrixMap builtin_matrix_map(
       // stan-math's other association of the same vector product.
       map.variant = b_matrix ? 0 : 1;
       map.active_variant = 2;
-      map.result =
-          b_matrix ? matrix_shape(m, m)
-                   : make_function_shape(FunctionArgumentKind::Real,
-                                         FunctionContainerKind::Scalar,
-                                         FunctionContainerKind::Scalar, {}, 1);
+      map.result = b_matrix ? matrix_shape(m, m) : real_scalar_shape();
       return map;
     }
     case BuiltinMatrixOp::Determinant:
     case BuiltinMatrixOp::LogDeterminantSpd: {
       map.idata = {require_square(a)};
       map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
+      map.result = real_scalar_shape();
       return map;
     }
     case BuiltinMatrixOp::Chol2inv:
@@ -1384,9 +1337,7 @@ BuiltinMatrixMap builtin_matrix_map(
         map.idata = {m.rows, m.columns};
       }
       map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
+      map.result = real_scalar_shape();
       return map;
     }
     case BuiltinMatrixOp::LogMix: {
@@ -1406,9 +1357,7 @@ BuiltinMatrixMap builtin_matrix_map(
                                                 lambda.dimensions[1]}
                          : std::vector<int64_t>{-1, lambda.storage_size};
       map.active_variant = kMatrixActiveForward;
-      map.result = make_function_shape(FunctionArgumentKind::Real,
-                                       FunctionContainerKind::Scalar,
-                                       FunctionContainerKind::Scalar, {}, 1);
+      map.result = real_scalar_shape();
       return map;
     }
     case BuiltinMatrixOp::HmmMarginal:
@@ -1416,26 +1365,21 @@ BuiltinMatrixMap builtin_matrix_map(
       const AppendBlock omega = require_matrix(a);
       map.idata = {omega.rows, omega.columns};
       map.active_variant = kMatrixActiveForward;
-      map.result =
-          spec.matrix_op == BuiltinMatrixOp::HmmMarginal
-              ? make_function_shape(FunctionArgumentKind::Real,
-                                    FunctionContainerKind::Scalar,
-                                    FunctionContainerKind::Scalar, {}, 1)
-              : matrix_shape(omega.rows, omega.columns);
+      map.result = spec.matrix_op == BuiltinMatrixOp::HmmMarginal
+                       ? real_scalar_shape()
+                       : matrix_shape(omega.rows, omega.columns);
       return map;
     }
     case BuiltinMatrixOp::Quantile: {
       const BuiltinArgumentShape& probabilities = shapes[1];
       const bool many = probabilities.container == FunctionContainerKind::Array;
       map.idata = {many ? 1 : 0};
-      map.result =
-          many ? make_function_shape(
-                     FunctionArgumentKind::Real, FunctionContainerKind::Array,
-                     FunctionContainerKind::Scalar,
-                     {probabilities.storage_size}, probabilities.storage_size)
-               : make_function_shape(FunctionArgumentKind::Real,
-                                     FunctionContainerKind::Scalar,
-                                     FunctionContainerKind::Scalar, {}, 1);
+      map.result = many ? make_function_shape(FunctionArgumentKind::Real,
+                                              FunctionContainerKind::Array,
+                                              FunctionContainerKind::Scalar,
+                                              {probabilities.storage_size},
+                                              probabilities.storage_size)
+                        : real_scalar_shape();
       return map;
     }
     case BuiltinMatrixOp::None:
@@ -1459,61 +1403,44 @@ BuiltinProductMap builtin_product_map(const BuiltinArgumentShape& a,
                         std::to_string(columns) + ") and Rows of " + name2 +
                         " (" + std::to_string(rows) + ") must match in size");
   };
-  BuiltinProductMap map;
-  if (a.container == Kind::Scalar || b.container == Kind::Scalar) {
-    map.kind = BuiltinProductMap::Kind::ScalarScale;
-    map.result = a.container == Kind::Scalar ? b : a;
-    return map;
-  }
+  const auto finish = [](BuiltinProductMap::Kind kind, int64_t m, int64_t k,
+                         int64_t n, BuiltinArgumentShape result) {
+    return BuiltinProductMap{kind, m, k, n, std::move(result)};
+  };
+  if (a.container == Kind::Scalar || b.container == Kind::Scalar)
+    return finish(BuiltinProductMap::Kind::ScalarScale, 0, 0, 0,
+                  a.container == Kind::Scalar ? b : a);
   if (a.container == Kind::Matrix && b.container == Kind::Vector) {
     if (a.dimensions[1] != b.storage_size)
       mismatch("m1", a.dimensions[1], "m2", b.storage_size);
-    map.kind = BuiltinProductMap::Kind::MatVec;
-    map.m = a.dimensions[0];
-    map.k = a.dimensions[1];
-    map.n = 1;
-    map.result = shaped(Kind::Vector, {map.m}, map.m);
-    return map;
+    return finish(BuiltinProductMap::Kind::MatVec, a.dimensions[0],
+                  a.dimensions[1], 1,
+                  shaped(Kind::Vector, {a.dimensions[0]}, a.dimensions[0]));
   }
   if (a.container == Kind::Matrix && b.container == Kind::Matrix) {
     if (a.dimensions[1] != b.dimensions[0])
       mismatch("m1", a.dimensions[1], "m2", b.dimensions[0]);
-    map.kind = BuiltinProductMap::Kind::Gemm;
-    map.m = a.dimensions[0];
-    map.k = a.dimensions[1];
-    map.n = b.dimensions[1];
-    map.result = shaped(Kind::Matrix, {map.m, map.n},
-                        checked_slice_product(map.m, map.n));
-    return map;
+    const int64_t m = a.dimensions[0], n = b.dimensions[1];
+    return finish(BuiltinProductMap::Kind::Gemm, m, a.dimensions[1], n,
+                  shaped(Kind::Matrix, {m, n}, checked_slice_product(m, n)));
   }
   if (a.container == Kind::RowVector && b.container == Kind::Matrix) {
     if (a.storage_size != b.dimensions[0])
       mismatch("m1", a.storage_size, "m2", b.dimensions[0]);
-    map.kind = BuiltinProductMap::Kind::Gemm;
-    map.m = 1;
-    map.k = a.storage_size;
-    map.n = b.dimensions[1];
-    map.result = shaped(Kind::RowVector, {map.n}, map.n);
-    return map;
+    return finish(BuiltinProductMap::Kind::Gemm, 1, a.storage_size,
+                  b.dimensions[1],
+                  shaped(Kind::RowVector, {b.dimensions[1]}, b.dimensions[1]));
   }
   if (a.container == Kind::Vector && b.container == Kind::RowVector) {
-    map.kind = BuiltinProductMap::Kind::Outer;
-    map.m = a.storage_size;
-    map.k = 1;
-    map.n = b.storage_size;
-    map.result = shaped(Kind::Matrix, {map.m, map.n},
-                        checked_slice_product(map.m, map.n));
-    return map;
+    const int64_t m = a.storage_size, n = b.storage_size;
+    return finish(BuiltinProductMap::Kind::Outer, m, 1, n,
+                  shaped(Kind::Matrix, {m, n}, checked_slice_product(m, n)));
   }
   if (a.container == Kind::RowVector && b.container == Kind::Vector) {
     if (a.storage_size != b.storage_size)
       mismatch("rv", a.storage_size, "v", b.storage_size);
-    map.kind = BuiltinProductMap::Kind::Inner;
-    map.m = 1;
-    map.k = a.storage_size;
-    map.n = 1;
-    map.result = shaped(Kind::Scalar, {}, 1);
-    return map;
+    return finish(BuiltinProductMap::Kind::Inner, 1, a.storage_size, 1,
+                  real_scalar_shape());
   }
   throw std::invalid_argument(
       "needs scalar, vector, row_vector, or matrix operands");
@@ -1531,39 +1458,25 @@ BuiltinSolveMap builtin_solve_map(const BuiltinSpec& spec,
   if (divisor.container != Kind::Matrix ||
       divisor.dimensions[0] != divisor.dimensions[1])
     throw std::invalid_argument("requires a square matrix divisor");
-  BuiltinSolveMap map;
-  map.order = divisor.dimensions[0];
-  if (spec.solve_left) {
-    // divisor \ dividend: the dividend is a vector or matrix with `order`
-    // rows and keeps its shape.
-    if (dividend.container == Kind::Vector) {
-      if (dividend.storage_size != map.order)
-        throw std::invalid_argument("right-hand side size mismatch");
-      map.columns = 1;
-    } else if (dividend.container == Kind::Matrix) {
-      if (dividend.dimensions[0] != map.order)
-        throw std::invalid_argument("right-hand side size mismatch");
-      map.columns = dividend.dimensions[1];
-    } else {
-      throw std::invalid_argument("needs a vector or matrix dividend");
-    }
+  const bool left = spec.solve_left;
+  const int64_t order = divisor.dimensions[0];
+  int64_t columns = 1;
+  // left: divisor \ dividend (vector or matrix, order rows).
+  // right: dividend / divisor (row_vector or matrix, order columns).
+  if (dividend.container == (left ? Kind::Vector : Kind::RowVector)) {
+    if (dividend.storage_size != order)
+      throw std::invalid_argument(left ? "right-hand side size mismatch"
+                                       : "left-hand side size mismatch");
+  } else if (dividend.container == Kind::Matrix) {
+    if (dividend.dimensions[left ? 0 : 1] != order)
+      throw std::invalid_argument(left ? "right-hand side size mismatch"
+                                       : "left-hand side size mismatch");
+    columns = dividend.dimensions[left ? 1 : 0];
   } else {
-    // dividend / divisor: the dividend is a row_vector or matrix with
-    // `order` columns and keeps its shape.
-    if (dividend.container == Kind::RowVector) {
-      if (dividend.storage_size != map.order)
-        throw std::invalid_argument("left-hand side size mismatch");
-      map.columns = 1;
-    } else if (dividend.container == Kind::Matrix) {
-      if (dividend.dimensions[1] != map.order)
-        throw std::invalid_argument("left-hand side size mismatch");
-      map.columns = dividend.dimensions[0];
-    } else {
-      throw std::invalid_argument("needs a row_vector or matrix dividend");
-    }
+    throw std::invalid_argument(left ? "needs a vector or matrix dividend"
+                                     : "needs a row_vector or matrix dividend");
   }
-  map.result = dividend;
-  return map;
+  return BuiltinSolveMap{order, columns, dividend};
 }
 
 std::vector<int64_t> builtin_shape_query(const BuiltinSpec& spec,

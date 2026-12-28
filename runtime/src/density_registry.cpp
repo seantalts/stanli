@@ -93,13 +93,17 @@ double eval_hypergeometric_lpmf(const T_n& n, const T_N& N, const T_a& a,
   return logp;
 }
 
-template <typename T_y, typename T_lo, typename T_hi>
-double eval_discrete_range_lpmf(const T_y& y, const T_lo& lo, const T_hi& hi,
-                                bool propto) {
-  static constexpr const char* fn = "discrete_range_lpmf";
+template <typename T_lo, typename T_hi>
+void check_discrete_range(const char* fn, const T_lo& lo, const T_hi& hi) {
   checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
                                  "Upper bound parameter", hi);
   checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+}
+
+template <typename T_y, typename T_lo, typename T_hi>
+double eval_discrete_range_lpmf(const T_y& y, const T_lo& lo, const T_hi& hi,
+                                bool propto) {
+  check_discrete_range("discrete_range_lpmf", lo, hi);
   if (any_int_arg_empty(y, lo, hi) || propto) return 0.0;
   const size_t n_lu = max_int_arg_size(lo, hi);
   const size_t len = max_int_arg_size(y, lo, hi);
@@ -121,10 +125,7 @@ double eval_discrete_range_lpmf(const T_y& y, const T_lo& lo, const T_hi& hi,
 
 template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_cdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
-  static constexpr const char* fn = "discrete_range_cdf";
-  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
-                                 "Upper bound parameter", hi);
-  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  check_discrete_range("discrete_range_cdf", lo, hi);
   if (any_int_arg_empty(y, lo, hi)) return 1.0;
   const size_t len = max_int_arg_size(y, lo, hi);
   for (size_t i = 0; i < len; ++i) {
@@ -144,10 +145,7 @@ double eval_discrete_range_cdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
 
 template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_lcdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
-  static constexpr const char* fn = "discrete_range_lcdf";
-  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
-                                 "Upper bound parameter", hi);
-  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  check_discrete_range("discrete_range_lcdf", lo, hi);
   if (any_int_arg_empty(y, lo, hi)) return 0.0;
   const size_t len = max_int_arg_size(y, lo, hi);
   for (size_t i = 0; i < len; ++i) {
@@ -168,10 +166,7 @@ double eval_discrete_range_lcdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
 
 template <typename T_y, typename T_lo, typename T_hi>
 double eval_discrete_range_lccdf(const T_y& y, const T_lo& lo, const T_hi& hi) {
-  static constexpr const char* fn = "discrete_range_lccdf";
-  checks::check_consistent_sizes(fn, "Lower bound parameter", lo,
-                                 "Upper bound parameter", hi);
-  checks::check_greater_or_equal(fn, "Upper bound parameter", hi, lo);
+  check_discrete_range("discrete_range_lccdf", lo, hi);
   if (any_int_arg_empty(y, lo, hi)) return 0.0;
   const size_t len = max_int_arg_size(y, lo, hi);
   for (size_t i = 0; i < len; ++i) {
@@ -200,49 +195,56 @@ double with_integer_argument(const IntegerDensityArgument& argument, F&& f) {
   return std::forward<F>(f)(argument.values);
 }
 
+template <typename F>
+double with_3_int_args(const std::vector<IntegerDensityArgument>& arguments,
+                       F&& f) {
+  return with_integer_argument(arguments[0], [&](const auto& a) {
+    return with_integer_argument(arguments[1], [&](const auto& b) {
+      return with_integer_argument(arguments[2],
+                                   [&](const auto& c) { return f(a, b, c); });
+    });
+  });
+}
+
 double evaluate_all_integer(
     AllIntegerDensity density,
     const std::vector<IntegerDensityArgument>& arguments, bool propto) {
-  switch (density) {
-    case AllIntegerDensity::HypergeometricLpmf:
-      return with_integer_argument(arguments[0], [&](const auto& n) {
-        return with_integer_argument(arguments[1], [&](const auto& N) {
-          return with_integer_argument(arguments[2], [&](const auto& a) {
-            return with_integer_argument(arguments[3], [&](const auto& b) {
-              return eval_hypergeometric_lpmf(n, N, a, b, propto);
-            });
+  if (density == AllIntegerDensity::HypergeometricLpmf) {
+    return with_3_int_args(
+        arguments, [&](const auto& n, const auto& N, const auto& a) {
+          return with_integer_argument(arguments[3], [&](const auto& b) {
+            return eval_hypergeometric_lpmf(n, N, a, b, propto);
           });
         });
-      });
-    case AllIntegerDensity::DiscreteRangeLpmf:
-      return with_integer_argument(arguments[0], [&](const auto& y) {
-        return with_integer_argument(arguments[1], [&](const auto& lower) {
-          return with_integer_argument(arguments[2], [&](const auto& upper) {
-            return eval_discrete_range_lpmf(y, lower, upper, propto);
-          });
-        });
-      });
-    case AllIntegerDensity::DiscreteRangeCdf:
-    case AllIntegerDensity::DiscreteRangeLcdf:
-    case AllIntegerDensity::DiscreteRangeLccdf:
-      return with_integer_argument(arguments[0], [&](const auto& y) {
-        return with_integer_argument(arguments[1], [&](const auto& lower) {
-          return with_integer_argument(arguments[2], [&](const auto& upper) {
-            switch (density) {
-              case AllIntegerDensity::DiscreteRangeCdf:
-                return eval_discrete_range_cdf(y, lower, upper);
-              case AllIntegerDensity::DiscreteRangeLcdf:
-                return eval_discrete_range_lcdf(y, lower, upper);
-              default:
-                return eval_discrete_range_lccdf(y, lower, upper);
-            }
-          });
-        });
-      });
-    case AllIntegerDensity::None:
-      break;
   }
-  throw std::logic_error("unknown all-integer density evaluator");
+  if (density == AllIntegerDensity::None)
+    throw std::logic_error("unknown all-integer density evaluator");
+  return with_3_int_args(
+      arguments, [&](const auto& y, const auto& lo, const auto& hi) {
+        switch (density) {
+          case AllIntegerDensity::DiscreteRangeLpmf:
+            return eval_discrete_range_lpmf(y, lo, hi, propto);
+          case AllIntegerDensity::DiscreteRangeCdf:
+            return eval_discrete_range_cdf(y, lo, hi);
+          case AllIntegerDensity::DiscreteRangeLcdf:
+            return eval_discrete_range_lcdf(y, lo, hi);
+          case AllIntegerDensity::DiscreteRangeLccdf:
+            return eval_discrete_range_lccdf(y, lo, hi);
+          case AllIntegerDensity::HypergeometricLpmf:
+          case AllIntegerDensity::None:
+            break;
+        }
+        throw std::logic_error("unknown all-integer density evaluator");
+      });
+}
+
+[[noreturn]] void rethrow_density_size(const char* fn,
+                                       const std::invalid_argument& error) {
+  const std::string prefix = std::string(fn) + ": ";
+  std::string message = error.what();
+  if (message.compare(0, prefix.size(), prefix) == 0)
+    message.erase(0, prefix.size());
+  throw DensitySizeError(message);
 }
 
 }  // namespace
@@ -253,421 +255,167 @@ void density_layout_error(const char* what) { throw std::logic_error(what); }
 // check_consistent_sizes arguments and names, case included. Sorted by
 // function name for binary search; test_density_sizes checks every entry
 // against Stan Math itself.
+constexpr const char* kRV = "Random variable";
+constexpr const char* kLoc = "Location parameter";
+constexpr const char* kSc = "Scale parameter";
+constexpr const char* kScP = "Scale Parameter";
+constexpr const char* kSh = "Shape parameter";
+constexpr const char* kDof = "Degrees of freedom parameter";
+constexpr const char* kFail = "Failures variable";
+constexpr const char* kPr = "Probability parameter";
+constexpr const char* kSucc = "Successes variable";
+constexpr const char* kPop = "Population size parameter";
+constexpr const char* kISc = "Inverse scale parameter";
+constexpr const char* kPrec = "Precision parameter";
+constexpr const char* kPrecP = "Precision Parameter";
+constexpr const char* kPri1 = "First prior sample size parameter";
+constexpr const char* kPri2 = "Second prior sample size parameter";
+constexpr const char* kSh1 = "First shape parameter";
+constexpr const char* kSh2 = "Second shape parameter";
+constexpr const char* kNSucc = "Number of successes parameter";
+constexpr const char* kPrS = "Prior success parameter";
+constexpr const char* kPrF = "Prior failure parameter";
+constexpr const char* kInvSc = "Inv_scale parameter";
+constexpr const char* kRate = "Rate parameter";
+constexpr const char* kSkew = "Skewness parameter";
+constexpr const char* kLo = "Lower bound parameter";
+constexpr const char* kHi = "Upper bound parameter";
+constexpr const char* kOut = "Outcome variable";
+
 static constexpr DensitySizeCheck kDensitySizeChecks[] = {
-    {"bernoulli_cdf", {{0, "Random variable"}, {1, "Probability parameter"}}},
-    {"bernoulli_lccdf", {{0, "Random variable"}, {1, "Probability parameter"}}},
-    {"bernoulli_lcdf", {{0, "Random variable"}, {1, "Probability parameter"}}},
-    {"bernoulli_logit_lpmf",
-     {{0, "Random variable"}, {1, "Probability parameter"}}},
-    {"bernoulli_lpmf", {{0, "Random variable"}, {1, "Probability parameter"}}},
-    {"beta_binomial_cdf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "First prior sample size parameter"},
-      {3, "Second prior sample size parameter"}}},
-    {"beta_binomial_lccdf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "First prior sample size parameter"},
-      {3, "Second prior sample size parameter"}}},
-    {"beta_binomial_lcdf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "First prior sample size parameter"},
-      {3, "Second prior sample size parameter"}}},
-    {"beta_binomial_lpmf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "First prior sample size parameter"},
-      {3, "Second prior sample size parameter"}}},
-    {"beta_cdf",
-     {{0, "Random variable"},
-      {1, "First shape parameter"},
-      {2, "Second shape parameter"}}},
-    {"beta_lccdf",
-     {{0, "Random variable"},
-      {1, "First shape parameter"},
-      {2, "Second shape parameter"}}},
-    {"beta_lcdf",
-     {{0, "Random variable"},
-      {1, "First shape parameter"},
-      {2, "Second shape parameter"}}},
-    {"beta_lpdf",
-     {{0, "Random variable"},
-      {1, "First shape parameter"},
-      {2, "Second shape parameter"}}},
-    {"beta_neg_binomial_cdf",
-     {{0, "Failures variable"},
-      {1, "Number of successes parameter"},
-      {2, "Prior success parameter"},
-      {3, "Prior failure parameter"}}},
+    {"bernoulli_cdf", {{0, kRV}, {1, kPr}}},
+    {"bernoulli_lccdf", {{0, kRV}, {1, kPr}}},
+    {"bernoulli_lcdf", {{0, kRV}, {1, kPr}}},
+    {"bernoulli_logit_lpmf", {{0, kRV}, {1, kPr}}},
+    {"bernoulli_lpmf", {{0, kRV}, {1, kPr}}},
+    {"beta_binomial_cdf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
+    {"beta_binomial_lccdf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
+    {"beta_binomial_lcdf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
+    {"beta_binomial_lpmf", {{0, kSucc}, {1, kPop}, {2, kPri1}, {3, kPri2}}},
+    {"beta_cdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
+    {"beta_lccdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
+    {"beta_lcdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
+    {"beta_lpdf", {{0, kRV}, {1, kSh1}, {2, kSh2}}},
+    {"beta_neg_binomial_cdf", {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
     {"beta_neg_binomial_lccdf",
-     {{0, "Failures variable"},
-      {1, "Number of successes parameter"},
-      {2, "Prior success parameter"},
-      {3, "Prior failure parameter"}}},
-    {"beta_neg_binomial_lcdf",
-     {{0, "Failures variable"},
-      {1, "Number of successes parameter"},
-      {2, "Prior success parameter"},
-      {3, "Prior failure parameter"}}},
-    {"beta_neg_binomial_lpmf",
-     {{0, "Failures variable"},
-      {1, "Number of successes parameter"},
-      {2, "Prior success parameter"},
-      {3, "Prior failure parameter"}}},
-    {"beta_proportion_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Precision parameter"}}},
-    {"beta_proportion_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Precision parameter"}}},
-    {"beta_proportion_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Precision parameter"}}},
-    {"binomial_cdf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "Probability parameter"}}},
-    {"binomial_lccdf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "Probability parameter"}}},
-    {"binomial_lcdf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "Probability parameter"}}},
-    {"binomial_logit_lpmf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "Probability parameter"}}},
-    {"binomial_lpmf",
-     {{0, "Successes variable"},
-      {1, "Population size parameter"},
-      {2, "Probability parameter"}}},
-    {"cauchy_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale Parameter"}}},
-    {"cauchy_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale Parameter"}}},
-    {"cauchy_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale Parameter"}}},
-    {"cauchy_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"chi_square_cdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"chi_square_lccdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"chi_square_lcdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"chi_square_lpdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"double_exponential_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale Parameter"}}},
-    {"double_exponential_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale Parameter"}}},
-    {"double_exponential_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Shape parameter"}}},
-    {"exp_mod_normal_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Inv_scale parameter"}}},
-    {"exp_mod_normal_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Inv_scale parameter"}}},
-    {"exp_mod_normal_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Inv_scale parameter"}}},
-    {"exp_mod_normal_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Inv_scale parameter"}}},
-    {"exponential_lpdf",
-     {{0, "Random variable"}, {1, "Inverse scale parameter"}}},
-    {"frechet_lpdf",
-     {{0, "Random variable"}, {1, "Shape parameter"}, {2, "Scale parameter"}}},
-    {"gamma_cdf",
-     {{0, "Random variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"gamma_lccdf",
-     {{0, "Random variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"gamma_lcdf",
-     {{0, "Random variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"gamma_lpdf",
-     {{0, "Random variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"gumbel_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"gumbel_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"gumbel_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"inv_chi_square_cdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"inv_chi_square_lccdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"inv_chi_square_lcdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"inv_chi_square_lpdf",
-     {{0, "Random variable"}, {1, "Degrees of freedom parameter"}}},
-    {"inv_gamma_cdf",
-     {{0, "Random variable"}, {1, "Shape parameter"}, {2, "Scale Parameter"}}},
-    {"inv_gamma_lccdf",
-     {{0, "Random variable"}, {1, "Shape parameter"}, {2, "Scale Parameter"}}},
-    {"inv_gamma_lcdf",
-     {{0, "Random variable"}, {1, "Shape parameter"}, {2, "Scale Parameter"}}},
-    {"inv_gamma_lpdf",
-     {{0, "Random variable"}, {1, "Shape parameter"}, {2, "Scale parameter"}}},
-    {"logistic_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"logistic_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"logistic_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"logistic_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"loglogistic_cdf",
-     {{0, "Random variable"}, {1, "Scale parameter"}, {2, "Shape parameter"}}},
-    {"loglogistic_lpdf",
-     {{0, "Random variable"}, {1, "Scale parameter"}, {2, "Shape parameter"}}},
-    {"lognormal_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"neg_binomial_2_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Precision Parameter"}}},
-    {"neg_binomial_2_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Precision Parameter"}}},
-    {"neg_binomial_2_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Precision Parameter"}}},
+     {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
+    {"beta_neg_binomial_lcdf", {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
+    {"beta_neg_binomial_lpmf", {{0, kFail}, {1, kNSucc}, {2, kPrS}, {3, kPrF}}},
+    {"beta_proportion_lccdf", {{0, kRV}, {1, kLoc}, {2, kPrec}}},
+    {"beta_proportion_lcdf", {{0, kRV}, {1, kLoc}, {2, kPrec}}},
+    {"beta_proportion_lpdf", {{0, kRV}, {1, kLoc}, {2, kPrec}}},
+    {"binomial_cdf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
+    {"binomial_lccdf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
+    {"binomial_lcdf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
+    {"binomial_logit_lpmf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
+    {"binomial_lpmf", {{0, kSucc}, {1, kPop}, {2, kPr}}},
+    {"cauchy_cdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    {"cauchy_lccdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    {"cauchy_lcdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    {"cauchy_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"chi_square_cdf", {{0, kRV}, {1, kDof}}},
+    {"chi_square_lccdf", {{0, kRV}, {1, kDof}}},
+    {"chi_square_lcdf", {{0, kRV}, {1, kDof}}},
+    {"chi_square_lpdf", {{0, kRV}, {1, kDof}}},
+    {"double_exponential_lccdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    {"double_exponential_lcdf", {{0, kRV}, {1, kLoc}, {2, kScP}}},
+    {"double_exponential_lpdf", {{0, kRV}, {1, kLoc}, {2, kSh}}},
+    {"exp_mod_normal_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
+    {"exp_mod_normal_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
+    {"exp_mod_normal_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
+    {"exp_mod_normal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kInvSc}}},
+    {"exponential_lpdf", {{0, kRV}, {1, kISc}}},
+    {"frechet_lpdf", {{0, kRV}, {1, kSh}, {2, kSc}}},
+    {"gamma_cdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
+    {"gamma_lccdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
+    {"gamma_lcdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
+    {"gamma_lpdf", {{0, kRV}, {1, kSh}, {2, kISc}}},
+    {"gumbel_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"gumbel_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"gumbel_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"inv_chi_square_cdf", {{0, kRV}, {1, kDof}}},
+    {"inv_chi_square_lccdf", {{0, kRV}, {1, kDof}}},
+    {"inv_chi_square_lcdf", {{0, kRV}, {1, kDof}}},
+    {"inv_chi_square_lpdf", {{0, kRV}, {1, kDof}}},
+    {"inv_gamma_cdf", {{0, kRV}, {1, kSh}, {2, kScP}}},
+    {"inv_gamma_lccdf", {{0, kRV}, {1, kSh}, {2, kScP}}},
+    {"inv_gamma_lcdf", {{0, kRV}, {1, kSh}, {2, kScP}}},
+    {"inv_gamma_lpdf", {{0, kRV}, {1, kSh}, {2, kSc}}},
+    {"logistic_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"logistic_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"logistic_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"logistic_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"loglogistic_cdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
+    {"loglogistic_lpdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
+    {"lognormal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"neg_binomial_2_cdf", {{0, kRV}, {1, kLoc}, {2, kPrecP}}},
+    {"neg_binomial_2_lccdf", {{0, kRV}, {1, kLoc}, {2, kPrecP}}},
+    {"neg_binomial_2_lcdf", {{0, kRV}, {1, kLoc}, {2, kPrecP}}},
     {"neg_binomial_2_log_lpmf",
-     {{0, "Failures variable"},
-      {1, "Log location parameter"},
-      {2, "Precision parameter"}}},
-    {"neg_binomial_2_lpmf",
-     {{0, "Failures variable"},
-      {1, "Location parameter"},
-      {2, "Precision parameter"}}},
-    {"neg_binomial_cdf",
-     {{0, "Failures variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"neg_binomial_lccdf",
-     {{0, "Failures variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"neg_binomial_lcdf",
-     {{0, "Failures variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"neg_binomial_lpmf",
-     {{0, "Failures variable"},
-      {1, "Shape parameter"},
-      {2, "Inverse scale parameter"}}},
-    {"normal_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"normal_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"normal_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
+     {{0, kFail}, {1, "Log location parameter"}, {2, kPrec}}},
+    {"neg_binomial_2_lpmf", {{0, kFail}, {1, kLoc}, {2, kPrec}}},
+    {"neg_binomial_cdf", {{0, kFail}, {1, kSh}, {2, kISc}}},
+    {"neg_binomial_lccdf", {{0, kFail}, {1, kSh}, {2, kISc}}},
+    {"neg_binomial_lcdf", {{0, kFail}, {1, kSh}, {2, kISc}}},
+    {"neg_binomial_lpmf", {{0, kFail}, {1, kSh}, {2, kISc}}},
+    {"normal_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"normal_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"normal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
     {"ordered_logistic_lpmf", {{0, "Integers"}, {1, "Locations"}}},
     {"ordered_probit_lpmf", {{0, "Integers"}, {1, "Locations"}}},
-    {"pareto_cdf",
-     {{0, "Random variable"}, {1, "Scale parameter"}, {2, "Shape parameter"}}},
-    {"pareto_lccdf",
-     {{0, "Random variable"}, {1, "Scale parameter"}, {2, "Shape parameter"}}},
-    {"pareto_lcdf",
-     {{0, "Random variable"}, {1, "Scale parameter"}, {2, "Shape parameter"}}},
-    {"pareto_lpdf",
-     {{0, "Random variable"}, {1, "Scale parameter"}, {2, "Shape parameter"}}},
-    {"pareto_type_2_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"pareto_type_2_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"pareto_type_2_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"pareto_type_2_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"poisson_cdf", {{0, "Random variable"}, {1, "Rate parameter"}}},
-    {"poisson_lccdf", {{0, "Random variable"}, {1, "Rate parameter"}}},
-    {"poisson_lcdf", {{0, "Random variable"}, {1, "Rate parameter"}}},
-    {"poisson_log_lpmf", {{0, "Random variable"}, {1, "Log rate parameter"}}},
-    {"poisson_lpmf", {{0, "Random variable"}, {1, "Rate parameter"}}},
-    {"rayleigh_cdf", {{0, "Random variable"}, {1, "Scale parameter"}}},
-    {"rayleigh_lccdf", {{0, "Random variable"}, {1, "Scale parameter"}}},
-    {"rayleigh_lcdf", {{0, "Random variable"}, {1, "Scale parameter"}}},
-    {"rayleigh_lpdf", {{0, "Random variable"}, {1, "Scale parameter"}}},
-    {"scaled_inv_chi_square_cdf",
-     {{0, "Random variable"},
-      {1, "Degrees of freedom parameter"},
-      {2, "Scale parameter"}}},
-    {"scaled_inv_chi_square_lccdf",
-     {{0, "Random variable"},
-      {1, "Degrees of freedom parameter"},
-      {2, "Scale parameter"}}},
-    {"scaled_inv_chi_square_lcdf",
-     {{0, "Random variable"},
-      {1, "Degrees of freedom parameter"},
-      {2, "Scale parameter"}}},
-    {"scaled_inv_chi_square_lpdf",
-     {{0, "Random variable"},
-      {1, "Degrees of freedom parameter"},
-      {2, "Scale parameter"}}},
+    {"pareto_cdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
+    {"pareto_lccdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
+    {"pareto_lcdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
+    {"pareto_lpdf", {{0, kRV}, {1, kSc}, {2, kSh}}},
+    {"pareto_type_2_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"pareto_type_2_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"pareto_type_2_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"pareto_type_2_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"poisson_cdf", {{0, kRV}, {1, kRate}}},
+    {"poisson_lccdf", {{0, kRV}, {1, kRate}}},
+    {"poisson_lcdf", {{0, kRV}, {1, kRate}}},
+    {"poisson_log_lpmf", {{0, kRV}, {1, "Log rate parameter"}}},
+    {"poisson_lpmf", {{0, kRV}, {1, kRate}}},
+    {"rayleigh_cdf", {{0, kRV}, {1, kSc}}},
+    {"rayleigh_lccdf", {{0, kRV}, {1, kSc}}},
+    {"rayleigh_lcdf", {{0, kRV}, {1, kSc}}},
+    {"rayleigh_lpdf", {{0, kRV}, {1, kSc}}},
+    {"scaled_inv_chi_square_cdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
+    {"scaled_inv_chi_square_lccdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
+    {"scaled_inv_chi_square_lcdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
+    {"scaled_inv_chi_square_lpdf", {{0, kRV}, {1, kDof}, {2, kSc}}},
     {"skew_double_exponential_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Shape parameter"},
-      {3, "Skewness parameter"}}},
+     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
     {"skew_double_exponential_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Shape parameter"},
-      {3, "Skewness parameter"}}},
+     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
     {"skew_double_exponential_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Shape parameter"},
-      {3, "Skewness parameter"}}},
+     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
     {"skew_double_exponential_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Shape parameter"},
-      {3, "Skewness parameter"}}},
-    {"skew_normal_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"skew_normal_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"skew_normal_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"skew_normal_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"},
-      {3, "Shape parameter"}}},
-    {"student_t_lpdf",
-     {{0, "Random variable"},
-      {1, "Degrees of freedom parameter"},
-      {2, "Location parameter"},
-      {3, "Scale parameter"}}},
-    {"uniform_cdf",
-     {{0, "Random variable"},
-      {1, "Lower bound parameter"},
-      {2, "Upper bound parameter"}}},
-    {"uniform_lccdf",
-     {{0, "Random variable"},
-      {1, "Lower bound parameter"},
-      {2, "Upper bound parameter"}}},
-    {"uniform_lcdf",
-     {{0, "Random variable"},
-      {1, "Lower bound parameter"},
-      {2, "Upper bound parameter"}}},
-    {"uniform_lpdf",
-     {{0, "Random variable"},
-      {1, "Lower bound parameter"},
-      {2, "Upper bound parameter"}}},
-    {"von_mises_cdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"von_mises_lccdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"von_mises_lcdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"von_mises_lpdf",
-     {{0, "Random variable"},
-      {1, "Location parameter"},
-      {2, "Scale parameter"}}},
-    {"weibull_lpdf",
-     {{0, "Random variable"}, {1, "Shape parameter"}, {2, "Scale parameter"}}},
+     {{0, kRV}, {1, kLoc}, {2, kSh}, {3, kSkew}}},
+    {"skew_normal_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"skew_normal_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"skew_normal_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"skew_normal_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}, {3, kSh}}},
+    {"student_t_lpdf", {{0, kRV}, {1, kDof}, {2, kLoc}, {3, kSc}}},
+    {"uniform_cdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
+    {"uniform_lccdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
+    {"uniform_lcdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
+    {"uniform_lpdf", {{0, kRV}, {1, kLo}, {2, kHi}}},
+    {"von_mises_cdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"von_mises_lccdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"von_mises_lcdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"von_mises_lpdf", {{0, kRV}, {1, kLoc}, {2, kSc}}},
+    {"weibull_lpdf", {{0, kRV}, {1, kSh}, {2, kSc}}},
     {"wiener_lpdf",
-     {{0, "Random variable"},
+     {{0, kRV},
       {1, "Boundary separation"},
       {3, "A-priori bias"},
       {2, "Nondecision time"},
       {4, "Drift rate"}}},
-    {"yule_simon_cdf", {{0, "Outcome variable"}, {1, "Shape parameter"}}},
-    {"yule_simon_lccdf", {{0, "Outcome variable"}, {1, "Shape parameter"}}},
-    {"yule_simon_lcdf", {{0, "Outcome variable"}, {1, "Shape parameter"}}},
-    {"yule_simon_lpmf", {{0, "Failures variable"}, {1, "Shape parameter"}}},
+    {"yule_simon_cdf", {{0, kOut}, {1, kSh}}},
+    {"yule_simon_lccdf", {{0, kOut}, {1, kSh}}},
+    {"yule_simon_lcdf", {{0, kOut}, {1, kSh}}},
+    {"yule_simon_lpmf", {{0, kFail}, {1, kSh}}},
 };
 
 constexpr bool density_size_checks_sorted() {
@@ -684,20 +432,14 @@ static_assert(density_size_checks_sorted(),
               "kDensitySizeChecks must be strictly sorted by function name");
 
 const DensitySizeCheck* density_size_check(std::string_view function) {
-  size_t lo = 0;
-  size_t hi = sizeof(kDensitySizeChecks) / sizeof(kDensitySizeChecks[0]);
-  while (lo < hi) {
-    const size_t mid = lo + (hi - lo) / 2;
-    const std::string_view name(kDensitySizeChecks[mid].function);
-    if (name < function) {
-      lo = mid + 1;
-    } else if (name > function) {
-      hi = mid;
-    } else {
-      return &kDensitySizeChecks[mid];
-    }
-  }
-  return nullptr;
+  const auto* end = kDensitySizeChecks + std::size(kDensitySizeChecks);
+  const auto* it =
+      std::lower_bound(kDensitySizeChecks, end, function,
+                       [](const DensitySizeCheck& c, std::string_view f) {
+                         return std::string_view(c.function) < f;
+                       });
+  return (it != end && std::string_view(it->function) == function) ? it
+                                                                   : nullptr;
 }
 
 DensityCallArgument integer_density_argument(std::vector<int> values,
@@ -785,11 +527,7 @@ void check_consistent_density_sizes(
           check.function, first->name, std::vector<double>(first_size),
           named.name, std::vector<double>(size));
     } catch (const std::invalid_argument& error) {
-      const std::string prefix = std::string(check.function) + ": ";
-      std::string message = error.what();
-      if (message.compare(0, prefix.size(), prefix) == 0)
-        message.erase(0, prefix.size());
-      throw DensitySizeError(message);
+      rethrow_density_size(check.function, error);
     }
   }
 }
@@ -807,11 +545,7 @@ void check_glm_argument_size(const char* function, const char* name,
                                           Eigen::VectorXd(shape.storage_size),
                                           static_cast<size_t>(instances));
   } catch (const std::invalid_argument& error) {
-    const std::string prefix = std::string(function) + ": ";
-    std::string message = error.what();
-    if (message.compare(0, prefix.size(), prefix) == 0)
-      message.erase(0, prefix.size());
-    throw DensitySizeError(message);
+    rethrow_density_size(function, error);
   }
 }
 

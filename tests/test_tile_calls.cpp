@@ -809,6 +809,154 @@ void test_vectorized_special_and_softmax() {
   }
 }
 
+void test_pairwise_simd_and_scatter8() {
+  std::mt19937_64 rng(492);
+  std::uniform_real_distribution<double> u(-1.5, 1.5);
+  auto ulp_close = [](double a, double b, uint64_t max_ulp) {
+    if (std::isnan(a) && std::isnan(b)) return true;
+    if (a == b) return true;
+    uint64_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, sizeof(ua));
+    std::memcpy(&ub, &b, sizeof(ub));
+    auto to_ordered = [](uint64_t u) {
+      return (u & (uint64_t{1} << 63)) ? ~u : (u | (uint64_t{1} << 63));
+    };
+    const uint64_t oa = to_ordered(ua), ob = to_ordered(ub);
+    const uint64_t d = oa > ob ? oa - ob : ob - oa;
+    return d <= max_ulp;
+  };
+  check(!ulp_close(2.0, -2.0, 0), "ulp_close opposite-sign no overflow");
+  for (int64_t n :
+       {int64_t{8}, int64_t{64}, int64_t{65}, int64_t{257}, int64_t{11544}}) {
+    std::vector<double> a((size_t)n), b((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+      a[(size_t)i] = u(rng);
+      b[(size_t)i] = u(rng);
+    }
+    const double* ap = a.data();
+    const double* bp = b.data();
+    double gs = 0.0, gd = 0.0, gself = 0.0;
+    stanli::add_sum(gs, n, ap);
+    stanli::add_dot(gd, n, ap, bp);
+    stanli::add_dot(gself, n, ap, ap);
+    const double ws = stanli::pairwise_sum(ap, n);
+    const double wd = stanli::pairwise_dot(ap, bp, n);
+    const double wself = stanli::pairwise_dot(ap, ap, n);
+    auto near_sum = [&](double got, double want, double scale,
+                        uint64_t exact_ulp) {
+      if (exact_ulp == 0) return ulp_close(got, want, 0);
+      return std::fabs(got - want) <=
+             16.0 * std::numeric_limits<double>::epsilon() *
+                 std::max(scale, 1.0);
+    };
+    double scale_a = 0.0, scale_d = 0.0, scale_s = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+      scale_a += std::fabs(ap[i]);
+      scale_d += std::fabs(ap[i] * bp[i]);
+      scale_s += ap[i] * ap[i];
+    }
+    check(near_sum(gs, ws, scale_a, n <= 64 ? 0 : 1),
+          "add_sum parity n=" + std::to_string(n));
+    check(near_sum(gd, wd, scale_d, n <= 64 ? 0 : 1),
+          "add_dot parity n=" + std::to_string(n));
+    check(near_sum(gself, wself, scale_s, n <= 64 ? 0 : 1),
+          "add_dot self-alias n=" + std::to_string(n));
+    if (n == 257) {
+      a[130] = std::numeric_limits<double>::quiet_NaN();
+      double gn = 0.0, gnd = 0.0;
+      stanli::add_sum(gn, n, ap);
+      stanli::add_dot(gnd, n, ap, bp);
+      check(std::isnan(gn) && std::isnan(gnd), "add_sum/add_dot NaN");
+      a[130] = std::numeric_limits<double>::infinity();
+      b[130] = 2.0;
+      double gi = 0.0, gid = 0.0;
+      stanli::add_sum(gi, n, ap);
+      stanli::add_dot(gid, n, ap, bp);
+      check(std::isinf(gi) && gi > 0 && std::isinf(gid) && gid > 0,
+            "add_sum/add_dot +Inf");
+      a[130] = -std::numeric_limits<double>::infinity();
+      double gni = 0.0, gnid = 0.0;
+      stanli::add_sum(gni, n, ap);
+      stanli::add_dot(gnid, n, ap, bp);
+      check(std::isinf(gni) && gni < 0 && std::isinf(gnid) && gnid < 0,
+            "add_sum/add_dot -Inf");
+      std::fill(a.begin(), a.end(), -0.0);
+      std::fill(b.begin(), b.end(), 1.0);
+      double gz = 0.0, gzd = 0.0;
+      stanli::add_sum(gz, n, ap);
+      stanli::add_dot(gzd, n, ap, bp);
+      check(gz == 0.0 && gzd == 0.0 && !std::signbit(gz) && !std::signbit(gzd),
+            "add_sum/add_dot -0.0");
+    }
+  }
+  // Finite cancelling overflow at lane stride 8 must fall back to
+  // pairwise_sum/pairwise_dot rather than returning NaN.
+  for (int64_t n : {int64_t{65}, int64_t{300}}) {
+    std::vector<double> a((size_t)n, 0.0), b((size_t)n, 1.0);
+    a[0] = a[8] = 1e308;
+    a[1] = a[9] = -1e308;
+    double gs = 0.0, gd = 0.0;
+    const double* ap = a.data();
+    const double* bp = b.data();
+    stanli::add_sum(gs, n, ap);
+    stanli::add_dot(gd, n, ap, bp);
+    check(gs == 0.0 && gd == 0.0,
+          "add_sum/add_dot cancelling overflow n=" + std::to_string(n));
+  }
+  // Inverse case: pairwise tree overflows to (+Inf) + (-Inf) = NaN while
+  // lane-strided SIMD cancels to 0.0; max_abs guard must replay pairwise.
+  for (int64_t n : {int64_t{65}, int64_t{130}, int64_t{260}}) {
+    std::vector<double> a((size_t)n, 0.0), b((size_t)n, 1.0);
+    a[0] = a[1] = 1e308;
+    a[8] = a[9] = -1e308;
+    double gs = 0.0, gd = 0.0;
+    const double* ap = a.data();
+    const double* bp = b.data();
+    stanli::add_sum(gs, n, ap);
+    stanli::add_dot(gd, n, ap, bp);
+    const double ws = stanli::pairwise_sum(ap, n);
+    const double wd = stanli::pairwise_dot(ap, bp, n);
+    check(std::isnan(ws) && std::isnan(gs) && std::isnan(wd) && std::isnan(gd),
+          "add_sum/add_dot inverse cancelling overflow n=" + std::to_string(n));
+  }
+  stanli::ScratchArena scratch;
+  for (int64_t ns : {int64_t{4}, int64_t{16}, int64_t{51}}) {
+    const int64_t n = 1029;
+    std::uniform_int_distribution<int> ui(0, (int)ns - 1);
+    std::vector<int> idx((size_t)n);
+    std::vector<double> vals((size_t)n);
+    for (int64_t i = 0; i < n; ++i) {
+      idx[(size_t)i] = ui(rng);
+      vals[(size_t)i] = u(rng);
+    }
+    // Place [+1e308, -1e308] at stride 8 so both L=8 and L=4 lanes overflow
+    // while in-order replay cancels cleanly to a finite sum.
+    vals[16] = 1e308;
+    vals[17] = -1e308;
+    vals[24] = 1e308;
+    vals[25] = -1e308;
+    idx[16] = idx[17] = idx[24] = idx[25] = 0;
+    idx[n - 1] = (int)(ns - 1);
+    vals[n - 1] = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> s_got((size_t)ns, 0.0), c_got((size_t)ns, 0.0);
+    std::vector<double> s_ref((size_t)ns, 0.0), c_ref((size_t)ns, 0.0);
+    stanli::scatter_add_comp(s_got.data(), c_got.data(), ns, n,
+                             stanli::ScatterRawSlot{idx.data()},
+                             stanli::ScatterRawValue{vals.data()}, &scratch);
+    for (int64_t k = 0; k < n; ++k)
+      stanli::two_sum_finite_into(s_ref[(size_t)idx[(size_t)k]],
+                                  vals[(size_t)k],
+                                  c_ref[(size_t)idx[(size_t)k]]);
+    bool ok = std::isnan(s_got[(size_t)(ns - 1)]) && std::isfinite(s_got[0]) &&
+              std::isfinite(c_got[0]) &&
+              ulp_close(s_got[0] + c_got[0], s_ref[0] + c_ref[0], 0);
+    for (int64_t s = 1; s < ns - 1; ++s)
+      ok = ok && ulp_close(s_got[(size_t)s] + c_got[(size_t)s],
+                           s_ref[(size_t)s] + c_ref[(size_t)s], 4);
+    check(ok, "scatter_add_comp replay ns=" + std::to_string(ns));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -816,6 +964,7 @@ int main() {
   test_block_unary_edge_and_inplace();
   test_log_mix_kernels();
   test_vectorized_special_and_softmax();
+  test_pairwise_simd_and_scatter8();
   if (failures) {
     std::printf("%d of %d checks failed\n", failures, checks);
     return 1;

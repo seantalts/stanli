@@ -264,12 +264,8 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
       b.set_block(write);
       const Value dst = b.add(sinks[p].first, b.mul(row, sinks[p].second));
       const int64_t c = plan.params[p].cell;
-      if (c >= 0) {
-        const Value src = at(adj, 8 * c);
-        fill(dst, &src, plan.params[p].len);
-      } else {
-        fill(dst, nullptr, plan.params[p].len);
-      }
+      const Value src = c >= 0 ? at(adj, 8 * c) : Value{};
+      fill(dst, c >= 0 ? &src : nullptr, plan.params[p].len);
       b.br(next);
       b.set_block(next);
     }
@@ -716,8 +712,48 @@ int covered(const std::vector<std::pair<int64_t, int64_t>>& runs, int64_t lo,
   if (it == runs.end() || it->first >= hi) return 0;
   return it->first <= lo && hi <= it->second ? 1 : -1;
 }
-}  // namespace
+template <typename T>
+void sort_unique(std::vector<T>& v) {
+  std::sort(v.begin(), v.end());
+  v.erase(std::unique(v.begin(), v.end()), v.end());
+}
 
+bool const_bounds(const FnConsts& fc, const Module& m, const Op& op,
+                  int64_t& lo, int64_t& hi) {
+  const auto clo = fc.vals.find(m.in(op, 0).v);
+  const auto chi = fc.vals.find(m.in(op, 1).v);
+  if (clo == fc.vals.end() || chi == fc.vals.end() ||
+      !(std::fabs(clo->second) < 1e15 && std::fabs(chi->second) < 1e15))
+    return false;
+  lo = (int64_t)clo->second;
+  hi = (int64_t)chi->second;
+  return true;
+}
+
+bool changed_at_edge(const Env::value_type& kv, const Env& at_head,
+                     const std::vector<int64_t>& keys) {
+  if (!kv.second.dirty ||
+      std::binary_search(keys.begin(), keys.end(), kv.first))
+    return false;
+  const auto h = at_head.find(kv.first);
+  return h == at_head.end() || !(h->second.v == kv.second.v);
+}
+
+template <typename Fn>
+void walk_region_ops(const Module& m, RegionId root, Fn&& fn) {
+  std::vector<RegionId> stack{root};
+  while (!stack.empty()) {
+    const Region& g = m.region(stack.back());
+    stack.pop_back();
+    if (!fn(g)) return;
+    for (OpId k : g.ops) {
+      const Op& o = m.op(k);
+      for (uint16_t q = 0; q < o.n_regions; ++q)
+        stack.push_back(o.region_id(q));
+    }
+  }
+}
+}  // namespace
 // See kAliasFrame (jit_veclift_emit.hpp) for why these classes are
 // disjoint.
 void Emitter::build_alias_ranges() {
@@ -1193,13 +1229,6 @@ void Emitter::join(std::vector<Arm> arms) {
   env_ = std::move(merged);
 }
 
-namespace {
-void sort_unique_i64(std::vector<int64_t>& v) {
-  std::sort(v.begin(), v.end());
-  v.erase(std::unique(v.begin(), v.end()), v.end());
-}
-}  // namespace
-
 void Emitter::scan_region(RegionId r, RegionInfo& ri,
                           std::vector<uint8_t>& defined,
                           std::vector<uint32_t>& touched) {
@@ -1304,8 +1333,8 @@ const Emitter::RegionInfo& Emitter::region_info(RegionId r) {
     // A helper may change lp and the tape (a fallback op, a kernel).
     for (int64_t k = kKeyMin; k < 0; ++k) ri.writes.push_back(k);
   }
-  sort_unique_i64(ri.writes);
-  sort_unique_i64(ri.reads_outside);
+  sort_unique(ri.writes);
+  sort_unique(ri.reads_outside);
   has_rinfo_[r.v] = 1;
   return ri;
 }
@@ -1325,12 +1354,12 @@ std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
     reads.insert(reads.end(), ri.reads_outside.begin(), ri.reads_outside.end());
     helper |= ri.helper;
   }
-  sort_unique_i64(writes);
-  sort_unique_i64(reads);
+  sort_unique(writes);
+  sort_unique(reads);
   // A body that calls helpers would store the dirty values on every trip.
   if (helper) flush();
   std::vector<int64_t> in_keys = must;
-  sort_unique_i64(in_keys);
+  sort_unique(in_keys);
   std::vector<int64_t> keys = in_keys;
   for (auto it = env_.begin(); it != env_.end();) {
     const int64_t key = it->first;
@@ -1353,7 +1382,7 @@ std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
     keys.push_back(kKeyLp);
     keys.push_back(kKeyLpComp);
   }
-  sort_unique_i64(keys);
+  sort_unique(keys);
   return keys;
 }
 
@@ -1362,8 +1391,7 @@ std::vector<int64_t> Emitter::int_keys(const ValueId* vs, size_t n) const {
   for (size_t k = 0; k < n; ++k)
     if (L(vs[k]) == 1 && m_.type(vs[k]).elem == Elem::I32)
       keys.push_back(voff(vs[k]));
-  std::sort(keys.begin(), keys.end());
-  keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+  sort_unique(keys);
   return keys;
 }
 
@@ -1752,19 +1780,12 @@ bool Emitter::lower_while(const Op& op, int depth) {
   if (!err_.empty()) return true;
   if (y.v != ya.v) return fail("while without a yield"), true;
   if (nb > 0) copy_values_parallel(ya_vals, before.args.data(), nb);
-  {
-    // What either region defines and memory needs is stored on the back
-    // edge: the next trip starts from the head, which holds only what it
-    // held on entry. (A push in the condition region leaves the tape top
-    // here.)
-    for (auto& kv : env_)
-      if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
-          kv.second.dirty && needed(kv.second)) {
-        const auto h = at_head.find(kv.first);
-        if (h == at_head.end() || !(h->second.v == kv.second.v))
-          store_key(kv.first, kv.second.v);
-      }
-  }
+  // What either region defines and memory needs is stored on the back edge:
+  // the next trip starts from the head, which holds only what it held on
+  // entry. (A push in the condition region leaves the tape top here.)
+  for (auto& kv : env_)
+    if (changed_at_edge(kv, at_head, keys) && needed(kv.second))
+      store_key(kv.first, kv.second.v);
   std::vector<Value> args{b().add(n, ci(1))};
   const std::vector<Value> ba = back_args(keys, ints);
   args.insert(args.end(), ba.begin(), ba.end());
@@ -1789,17 +1810,13 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   for (size_t k = 0; k < n_carried; ++k)
     if (L(carried[k]) == 1) must.push_back(voff(carried[k]));
   // The loop variable is set at the top of each trip; its old value is dead.
-  {
-    const int64_t s = voff(body.args[0]);
-    const auto it = env_.find(s);
-    if (it != env_.end()) {
-      if (it->second.dirty && needed(it->second)) store_key(s, it->second.v);
-      env_.erase(it);
-    }
+  const int64_t s = voff(body.args[0]);
+  if (auto it = env_.find(s); it != env_.end()) {
+    if (it->second.dirty && needed(it->second)) store_key(s, it->second.v);
+    env_.erase(it);
   }
   std::vector<int64_t> keys = loop_keys({op.region_id(0)}, must);
-  keys.erase(std::remove(keys.begin(), keys.end(), voff(body.args[0])),
-             keys.end());
+  keys.erase(std::remove(keys.begin(), keys.end(), s), keys.end());
   const std::vector<int64_t> ints = int_keys(carried, n_carried);
   const mj::Block head = loop_head(keys, {Type::I64}, {from}, ints);
   const Value ctr = b().param(head, 0);
@@ -1808,23 +1825,11 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   b().br_cond(b().cmp(mj::Cond::Lt, ctr, end), bb, {}, exit, {});
   b().set_block(bb);
   LoopIv iv{body.args[0].v, ctr, false, 0, 0};
-  {
-    const auto clo = fn_consts_.vals.find(in(op, 0).v);
-    const auto chi = fn_consts_.vals.find(in(op, 1).v);
-    if (clo != fn_consts_.vals.end() && chi != fn_consts_.vals.end() &&
-        std::fabs(clo->second) < 1e15 && std::fabs(chi->second) < 1e15) {
-      // The counter runs from (int64)lo while it is below
-      // lo + max(0, hi - lo + 1).
-      iv.lo = (int64_t)clo->second;
-      iv.hi = (int64_t)chi->second;
-      iv.known = iv.hi >= iv.lo;
-    }
-  }
-  {
-    const Value d = b().i64_to_f64(ctr);
-    const bool fits = iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX;
-    put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
-  }
+  if (const_bounds(fn_consts_, m_, op, iv.lo, iv.hi))
+    iv.known = iv.hi >= iv.lo;  // counter runs in [lo, lo + max(0, hi-lo+1))
+  const Value d = b().i64_to_f64(ctr);
+  const bool fits = iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX;
+  put(body.args[0], 0, d, fits ? b().narrow(ctr) : Value{}, fits);
   loop_ivs_.push_back(iv);
   tape_credit_ = {};
   OpId y;
@@ -1834,18 +1839,11 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   if (!err_.empty()) return;
   if (n_carried > 0) {
     if (!y.valid()) return (void)fail("for without yield");
-    const ValueId* ys = &m_.operands[m_.op(y).first_in];
-    copy_values_parallel(ys, carried, n_carried);
+    copy_values_parallel(&m_.operands[m_.op(y).first_in], carried, n_carried);
   }
-  {
-    for (auto& kv : env_)
-      if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
-          kv.second.dirty && needed(kv.second)) {
-        const auto h = at_head.find(kv.first);
-        if (h == at_head.end() || !(h->second.v == kv.second.v))
-          store_key(kv.first, kv.second.v);
-      }
-  }
+  for (auto& kv : env_)
+    if (changed_at_edge(kv, at_head, keys) && needed(kv.second))
+      store_key(kv.first, kv.second.v);
   std::vector<Value> args{b().add(ctr, ci(1))};
   const std::vector<Value> ba = back_args(keys, ints);
   args.insert(args.end(), ba.begin(), ba.end());
@@ -1868,24 +1866,19 @@ void Emitter::unrolled_trips(const Op& op, int depth, int64_t first,
   std::vector<uint32_t> outer;
   {
     std::vector<uint8_t> def(m_.types.size(), 0);
-    std::vector<RegionId> stack{r};
     std::vector<uint32_t> reads;
-    while (!stack.empty()) {
-      const Region& g = m_.region(stack.back());
-      stack.pop_back();
+    walk_region_ops(m_, r, [&](const Region& g) {
       for (ValueId a : g.args) def[a.v] = 1;
       for (OpId k : g.ops) {
         const Op& o = m_.op(k);
         for (int q = 0; q < o.n_out; ++q) def[out(o, q).v] = 1;
         for (int q = 0; q < o.n_in; ++q) reads.push_back(in(o, q).v);
-        for (uint16_t q = 0; q < o.n_regions; ++q)
-          stack.push_back(o.region_id(q));
       }
-    }
+      return true;
+    });
     for (uint32_t v : reads)
       if (!def[v] && v < remaining_.size()) outer.push_back(v);
-    std::sort(outer.begin(), outer.end());
-    outer.erase(std::unique(outer.begin(), outer.end()), outer.end());
+    sort_unique(outer);
   }
   // As loop_keys: a body that calls helpers (a fallback op, a kernel)
   // would store the dirty values at each call, and every copy has its own.
@@ -1913,40 +1906,28 @@ void Emitter::unrolled_trips(const Op& op, int depth, int64_t first,
     }
     if (n_carried > 0) {
       if (!y.valid()) return (void)fail("for without yield");
-      const ValueId* ys = &m_.operands[m_.op(y).first_in];
-      copy_values_parallel(ys, carried, n_carried);
+      copy_values_parallel(&m_.operands[m_.op(y).first_in], carried, n_carried);
     }
   }
 }
 
 bool Emitter::unroll_fits(const Op& op, int64_t n) const {
   int64_t ops = 0;
-  std::vector<RegionId> stack{op.region_id(0)};
-  while (!stack.empty() && ops * n < kUnrollOps) {
-    const Region& g = m_.region(stack.back());
-    stack.pop_back();
-    for (OpId k : g.ops) {
-      ++ops;
-      const Op& o = m_.op(k);
-      for (uint16_t q = 0; q < o.n_regions; ++q)
-        stack.push_back(o.region_id(q));
-    }
-  }
+  walk_region_ops(m_, op.region_id(0), [&](const Region& g) {
+    ops += (int64_t)g.ops.size();
+    return ops * n < kUnrollOps;
+  });
   return ops * n < kUnrollOps;
 }
 
 bool Emitter::lower_unrolled_for(const Op& op, int depth) {
-  if (op.n_regions != 1 || (op.law & kForReverse)) return false;
-  const auto clo = fn_consts_.vals.find(in(op, 0).v);
-  const auto chi = fn_consts_.vals.find(in(op, 1).v);
-  if (clo == fn_consts_.vals.end() || chi == fn_consts_.vals.end())
+  int64_t lo = 0, hi = 0;
+  if (op.n_regions != 1 || (op.law & kForReverse) ||
+      !const_bounds(fn_consts_, m_, op, lo, hi))
     return false;
-  const double lo_d = clo->second, hi_d = chi->second;
-  if (!(std::fabs(lo_d) < 1e15 && std::fabs(hi_d) < 1e15)) return false;
   // As the VM's ForFwdInit: the counter runs from (int64)lo for max(0, hi - lo
   // + 1) trips.
-  const int64_t lo = (int64_t)lo_d;
-  const int64_t n = std::max<int64_t>(0, (int64_t)hi_d - lo + 1);
+  const int64_t n = std::max<int64_t>(0, hi - lo + 1);
   if (n >= kMinBlockTrips || !unroll_fits(op, n)) return false;
   const Region& body = m_.region(op.region_id(0));
   const size_t n_carried = body.args.size() - 1;
@@ -2005,12 +1986,8 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
     tape_credit_ = {};
     if (!err_.empty()) return true;
     for (auto& kv : env_)
-      if (!std::binary_search(keys.begin(), keys.end(), kv.first) &&
-          kv.second.dirty && needed(kv.second)) {
-        const auto h = at_head.find(kv.first);
-        if (h == at_head.end() || !(h->second.v == kv.second.v))
-          store_key(kv.first, kv.second.v);
-      }
+      if (changed_at_edge(kv, at_head, keys) && needed(kv.second))
+        store_key(kv.first, kv.second.v);
     std::vector<Value> args{t1};
     const std::vector<Value> ba = back_args(keys);
     args.insert(args.end(), ba.begin(), ba.end());
@@ -2061,17 +2038,15 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
 void Emitter::plan_adj_read_aliases() {
   if (force_slow_) return;
   const size_t nv = m_.types.size();
-  std::vector<uint32_t> uses(nv, 0);
-  std::vector<uint32_t> defs(nv, 0);
-  auto scan_counts = [&](auto&& self, RegionId r) -> void {
-    for (OpId oi : m_.region(r).ops) {
+  std::vector<uint32_t> uses(nv, 0), defs(nv, 0);
+  walk_region_ops(m_, fn_.body, [&](const Region& g) {
+    for (OpId oi : g.ops) {
       const Op op = m_.op(oi);
       for (int k = 0; k < op.n_in; ++k) ++uses[in(op, k).v];
       for (int k = 0; k < op.n_out; ++k) ++defs[out(op, k).v];
-      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
     }
-  };
-  scan_counts(scan_counts, fn_.body);
+    return true;
+  });
   for (ValueId rv : fn_.results) ++uses[rv.v];
   for (const Region& rg : m_.regions)
     for (ValueId a : rg.args) ++defs[a.v];
@@ -2090,7 +2065,7 @@ void Emitter::plan_adj_read_aliases() {
       struct Span {
         int64_t lo, hi;
       };
-      std::vector<Span> dst_spans, src_spans;
+      std::vector<Span> dst_spans;
       size_t run = 0;
       bool alias_ok = true;
       for (size_t j = i + 1; j < ops.size(); ++j) {
@@ -2127,7 +2102,6 @@ void Emitter::plan_adj_read_aliases() {
         }
         if (!alias_ok) break;
         dst_spans.push_back(ds);
-        src_spans.push_back(ss);
         ++run;
       }
       if (alias_ok && run > 0 && uses[y.v] == run) {

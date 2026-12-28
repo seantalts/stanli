@@ -25,6 +25,11 @@
 #endif
 
 namespace stanli {
+// Forward-declared to keep this header free of Eigen and Stan Math includes.
+void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
+                      const double* a, int64_t lda, bool trans_a,
+                      const double* b, int64_t ldb, bool trans_b, double alpha,
+                      double beta);
 void mdivide_left_bwd(KernelCtx& ctx);
 void register_matrix_solve_right_kernels();
 void register_matrix_solve_spd_tri_kernels();
@@ -336,7 +341,12 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
     copy_mat(lu, a, n * n);
     const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
     if (info == 0 && lu_factor_ok(lu, n)) {
-      double* x = mark.alloc<double>(static_cast<size_t>(n * k));
+      const bool direct_out =
+          !dense_blas::buffers_overlap(ctx.out.data, n * k, a, n * n) &&
+          !dense_blas::buffers_overlap(ctx.out.data, n * k, b, n * k) &&
+          !dense_blas::buffers_overlap(ctx.out.data, n * k, lu, n * n);
+      double* x = direct_out ? ctx.out.data
+                             : mark.alloc<double>(static_cast<size_t>(n * k));
       copy_mat(x, b, n * k);
       dense_blas::getrs_or_portable(false, n, k, lu, n, piv, x, n);
       if (all_finite(x, n * k)) {
@@ -345,7 +355,7 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
                       static_cast<size_t>(n) * sizeof(int64_t));
           write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchLU);
         }
-        copy_mat(ctx.out.data, x, n * k);
+        if (!direct_out) copy_mat(ctx.out.data, x, n * k);
         return;
       }
     }
@@ -548,8 +558,7 @@ inline void plain_left_bwd(KernelCtx& ctx, int64_t n, int64_t k,
   const auto finish = [&]() {
     if (dividend_var) add_inplace(adj_b, y, n * k);
     if (divisor_var) {
-      dense_blas::gemm_or_portable(false, true, n, n, k, -1.0, y, n, x, n, 1.0,
-                                   adj_a, n);
+      eigen_dgemm_into(adj_a, n, n, k, y, n, false, x, n, true, -1.0, 1.0);
     }
   };
 
@@ -648,8 +657,7 @@ inline void plain_right_bwd(KernelCtx& ctx, int64_t n, int64_t k,
     if (dividend_var) add_transpose_inplace(adj_b, y, n, k);
     if (divisor_var) {
       // dA = -X^T * G * A^{-T} = -X^T * Y^T.
-      dense_blas::gemm_or_portable(true, true, n, n, k, -1.0, x, k, y, n, 1.0,
-                                   adj_a, n);
+      eigen_dgemm_into(adj_a, n, n, k, x, k, true, y, n, true, -1.0, 1.0);
     }
   };
 

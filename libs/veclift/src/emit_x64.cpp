@@ -29,28 +29,10 @@ enum : uint8_t {
 };
 
 CC int_cc(Cond c) {
-  switch (c) {
-    case Cond::Eq:
-      return CC_E;
-    case Cond::Ne:
-      return CC_NE;
-    case Cond::Lt:
-      return CC_L;
-    case Cond::Le:
-      return CC_LE;
-    case Cond::Gt:
-      return CC_G;
-    case Cond::Ge:
-      return CC_GE;
-    case Cond::Ult:
-      return CC_B;
-    case Cond::Ule:
-      return CC_BE;
-    case Cond::Ugt:
-      return CC_A;
-    default:
-      return CC_AE;  // Uge
-  }
+  static constexpr CC kMap[10] = {CC_E,  CC_NE, CC_L,  CC_LE, CC_G,
+                                  CC_GE, CC_B,  CC_BE, CC_A,  CC_AE};
+  const size_t i = static_cast<size_t>(c);
+  return i < 10 ? kMap[i] : CC_AE;
 }
 
 class X64Emitter final : public Emitter {
@@ -200,8 +182,7 @@ class X64Emitter final : public Emitter {
     else
       as_.mov_rr(bytes == 8, d, s);  // a 32-bit mov zero-extends
   }
-  void emit_mem_move(bool load, int r, Loc slot, int cls, int bytes) override {
-    const Mem m = M(slot);
+  void mem_rw(bool load, int r, const Mem& m, int cls, int bytes) {
     if (cls == 0) {
       if (load)
         as_.load(bytes == 8, r, m);
@@ -218,6 +199,17 @@ class X64Emitter final : public Emitter {
       else
         as_.movupd_store(m, r, bytes >= 32);
     }
+  }
+  void xmm_save_restore(bool store, int reg, int32_t off) {
+    const Mem m = mem(RSP, off);
+    const uint8_t op = store ? 0x29 : 0x28;
+    if (t_.avx512)
+      as_.evexop(P_66, M_0F, true, 0, op, reg, 0, 0, &m, 0, 0, false, 16);
+    else
+      as_.sse(P_NONE, M_0F, op, reg, -1, 0, &m);
+  }
+  void emit_mem_move(bool load, int r, Loc slot, int cls, int bytes) override {
+    mem_rw(load, r, M(slot), cls, bytes);
   }
 
  private:
@@ -420,12 +412,7 @@ void X64Emitter::prologue(int32_t outgoing) {
                   {(uint16_t)frame_, (uint16_t)((uint32_t)frame_ >> 16)});
   }
   for (const Save& s : xsaves_) {
-    const Mem m = mem(RSP, s.off);
-    if (t_.avx512)
-      as_.evexop(P_66, M_0F, true, 0, 0x29, s.reg, 0, 0, &m, 0, 0, false,
-                 16);  // vmovapd [rsp+off], xmm (16-byte aligned)
-    else
-      as_.sse(P_NONE, M_0F, 0x29, s.reg, -1, 0, &m);  // movaps [rsp+off], xmm
+    xmm_save_restore(true, s.reg, s.off);
     if (s.off / 16 <= 0xFFFF)
       unwind_code(UWOP_SAVE_XMM128, (uint8_t)s.reg, {(uint16_t)(s.off / 16)});
     else
@@ -454,14 +441,7 @@ void X64Emitter::prologue(int32_t outgoing) {
 }
 
 void X64Emitter::epilogue() {
-  for (const Save& s : xsaves_) {
-    const Mem m = mem(RSP, s.off);
-    if (t_.avx512)
-      as_.evexop(P_66, M_0F, true, 0, 0x28, s.reg, 0, 0, &m, 0, 0, false,
-                 16);  // vmovapd xmm, [rsp+off]
-    else
-      as_.sse(P_NONE, M_0F, 0x28, s.reg, -1, 0, &m);  // movaps xmm, [rsp+off]
-  }
+  for (const Save& s : xsaves_) xmm_save_restore(false, s.reg, s.off);
   if (t_.vex) as_.vzeroupper();  // the result is in xmm0 or rax
   if (frame_ > 0) as_.alu_ri(ADD, true, RSP, frame_);
   for (size_t i = gsaves_.size(); i-- > 0;) as_.pop(gsaves_[i]);
@@ -558,26 +538,13 @@ void X64Emitter::int_binop(uint32_t id, const Inst& in) {
   const int b = G(in.b, 1), d = D(id, 0);
   const int ra = L(in.a).kind == Loc::Reg ? L(in.a).reg : -1;
   auto op = [&](int dd, int src) {
-    switch (in.op) {
-      case Op::Add:
-        as_.alu_rr(ADD, w, dd, src);
-        break;
-      case Op::Sub:
-        as_.alu_rr(SUB, w, dd, src);
-        break;
-      case Op::Mul:
-        as_.imul(w, dd, src);
-        break;
-      case Op::And:
-        as_.alu_rr(AND, w, dd, src);
-        break;
-      case Op::Or:
-        as_.alu_rr(OR, w, dd, src);
-        break;
-      default:
-        as_.alu_rr(XOR, w, dd, src);
-        break;
-    }
+    if (in.op == Op::Mul) return as_.imul(w, dd, src);
+    const auto a = in.op == Op::Add   ? ADD
+                   : in.op == Op::Sub ? SUB
+                   : in.op == Op::And ? AND
+                   : in.op == Op::Or  ? OR
+                                      : XOR;
+    as_.alu_rr(a, w, dd, src);
   };
   if (d == b && ra != d) {
     if (in.op != Op::Sub) {
@@ -610,31 +577,14 @@ void X64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool l) {
   }
   const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
   const int pp = t == Type::F64 ? P_F2 : P_66;
-  uint8_t op = 0;
-  bool comm = true;
-  switch (in.op) {
-    case Op::Add:
-      op = t == Type::I64V ? 0xD4 : 0x58;
-      break;
-    case Op::Sub:
-      op = t == Type::I64V ? 0xFB : 0x5C, comm = false;
-      break;
-    case Op::Mul:
-      op = 0x59;
-      break;
-    case Op::Div:
-      op = 0x5E, comm = false;
-      break;
-    case Op::And:
-      op = 0x54;
-      break;
-    case Op::Or:
-      op = 0x56;
-      break;
-    default:
-      op = 0x57;
-      break;
-  }
+  const bool comm = in.op != Op::Sub && in.op != Op::Div;
+  const uint8_t op = in.op == Op::Add   ? (t == Type::I64V ? 0xD4 : 0x58)
+                     : in.op == Op::Sub ? (t == Type::I64V ? 0xFB : 0x5C)
+                     : in.op == Op::Mul ? 0x59
+                     : in.op == Op::Div ? 0x5E
+                     : in.op == Op::And ? 0x54
+                     : in.op == Op::Or  ? 0x56
+                                        : 0x57;
   bin(pp, op, d, a, b, l, comm);
   return W(id, d);
 }
@@ -687,41 +637,32 @@ void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
   // cmppd predicates: 0 eq, 1 lt, 2 le, 3 unord, 4 neq (true when
   // unordered), 7 ord. a > b is b < a.
   const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
-  int pred = 0;
-  bool swap = false, comm = true;
-  switch (c) {
-    case Cond::Eq:
-      pred = 0;
-      break;
-    case Cond::Ne:
-      pred = 4;
-      break;
-    case Cond::Lt:
-      pred = 1, comm = false;
-      break;
-    case Cond::Le:
-      pred = 2, comm = false;
-      break;
-    case Cond::Gt:
-      pred = 1, swap = true, comm = false;
-      break;
-    case Cond::Ge:
-      pred = 2, swap = true, comm = false;
-      break;
-    case Cond::Ord:
-      pred = 7;
-      break;
-    default:
-      pred = 3;
-      break;
-  }
+  struct CmpSpec {
+    uint8_t pred;
+    bool swap, comm;
+  };
+  static constexpr CmpSpec kVecCmp[12] = {
+      {0, false, true},   // Eq
+      {4, false, true},   // Ne
+      {1, false, false},  // Lt
+      {2, false, false},  // Le
+      {1, true, false},   // Gt
+      {2, true, false},   // Ge
+      {3, false, true},   // Ult (unused)
+      {3, false, true},   // Ule (unused)
+      {3, false, true},   // Ugt (unused)
+      {3, false, true},   // Uge (unused)
+      {7, false, true},   // Ord
+      {3, false, true},   // Uno
+  };
+  const CmpSpec s = (size_t)c < 12 ? kVecCmp[(size_t)c] : kVecCmp[11];
+  const int pa = s.swap ? b : a, pb = s.swap ? a : b;
   if (t_.avx512) {
-    as_.evexop(P_66, M_0F, true, L256(st) ? 2 : 0, 0xC2, 1, swap ? b : a,
-               swap ? a : b, nullptr, 1);
-    as_.b8((uint8_t)pred);
+    as_.evexop(P_66, M_0F, true, L256(st) ? 2 : 0, 0xC2, 1, pa, pb, nullptr, 1);
+    as_.b8(s.pred);
     as_.vpmovm2q(d, 1);
   } else {
-    bin(P_66, 0xC2, d, swap ? b : a, swap ? a : b, L256(st), comm, M_0F, pred);
+    bin(P_66, 0xC2, d, pa, pb, L256(st), s.comm, M_0F, s.pred);
   }
   return W(id, d);
 }
@@ -793,12 +734,12 @@ void X64Emitter::emit_vgather(uint32_t id, const Inst& in, Type t) {
   int idx = F(in.b, 1);
   const int dst = D(id, 1);
   const int32_t disp = (int32_t)in.c;
+  if (dst == idx) {
+    const int tmp = scratch(1, 1);
+    as_.movapd(tmp, idx, t_.vex);
+    idx = tmp;
+  }
   if (t_.avx512) {
-    if (dst == idx) {
-      const int tmp = scratch(1, 1);
-      as_.movapd(tmp, idx, true);
-      idx = tmp;
-    }
     as_.mov_ri(RAX, 0xFF);
     as_.kmovw_kr(1, RAX);
     const Mem m = mem_idx(base, idx, in.aux, disp);
@@ -807,11 +748,6 @@ void X64Emitter::emit_vgather(uint32_t id, const Inst& in, Type t) {
     return W(id, dst);
   }
   if (t_.avx2) {
-    if (dst == idx) {
-      const int tmp = scratch(1, 1);
-      as_.movapd(tmp, idx, true);
-      idx = tmp;
-    }
     const int mask = scratch(1, 2);
     as_.vexop(P_66, M_0F, false, true, 0x76, mask, mask, mask, nullptr,
               0);  // vpcmpeqd all-ones mask
@@ -819,11 +755,6 @@ void X64Emitter::emit_vgather(uint32_t id, const Inst& in, Type t) {
     as_.vexop(P_66, M_0F38, true, true, t == Type::F64V ? 0x93 : 0x91, dst,
               mask, 0, &m, 0);
     return W(id, dst);
-  }
-  if (dst == idx) {
-    const int tmp = scratch(1, 1);
-    as_.movapd(tmp, idx, false);
-    idx = tmp;
   }
   const int gtmp = scratch(0, 1);
   const int ftmp = scratch(1, 2);
@@ -899,27 +830,10 @@ void X64Emitter::emit_mem_op(uint32_t id, const Inst& in, Type t, bool l) {
   } else if (in.op == Op::Store16) {
     as_.store16(m, r);
   } else {
-    switch (t) {
-      case Type::I32:
-      case Type::I64:
-        if (load)
-          as_.load(t == Type::I64, r, m);
-        else
-          as_.store(t == Type::I64, m, r);
-        break;
-      case Type::F64:
-        if (load)
-          as_.movsd_load(r, m);
-        else
-          as_.movsd_store(m, r);
-        break;
-      default:
-        if (load)
-          as_.movupd_load(r, m, l);
-        else
-          as_.movupd_store(m, r, l);
-        break;
-    }
+    mem_rw(load, r, m, cls,
+           t == Type::I32 ? 4
+           : is_vector(t) ? (l ? 32 : 16)
+                          : 8);
   }
   if (load) W(id, r);
 }

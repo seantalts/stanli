@@ -2942,9 +2942,10 @@ struct BlockGen {
       const Value x = inv.count(u.x)
                           ? inv[u.x]
                           : b().load(Type::F64, tile_addr(u.x), 0, bank_tag);
-      const PureUnary f = pure_unary((uint16_t)u.u, u.aux);
       Value y;
-      if (f) {
+      if (Emitter::can_inline_elem_math(u.u, u.aux)) {
+        y = e.emit_elem_math(u.u, x);
+      } else if (const PureUnary f = pure_unary((uint16_t)u.u, u.aux)) {
         y = b().call((const void*)f, Sig{Type::F64, {Type::F64}}, {x},
                      /*nomem=*/true);
       } else {

@@ -35,23 +35,10 @@ namespace stanli {
 
 namespace {
 
-void validate_diag_inv_metric(const Eigen::VectorXd& inv_metric,
-                              stan::callbacks::logger& logger) {
+template <typename Fn>
+void validate_inv_metric(stan::callbacks::logger& logger, Fn&& check) {
   try {
-    stanli::checks::check_finite("check_finite", "inv_metric", inv_metric);
-    stanli::checks::check_positive("check_positive", "inv_metric", inv_metric);
-  } catch (const std::domain_error&) {
-    logger.error("Inverse Euclidean metric not positive definite.");
-    throw std::domain_error("Initialization failure");
-  }
-}
-
-void validate_dense_inv_metric(const Eigen::MatrixXd& inv_metric,
-                               stan::callbacks::logger& logger) {
-  try {
-    if (inv_metric.size() > 0)
-      stanli::checks::check_pos_definite("check_pos_definite", "inv_metric",
-                                         inv_metric);
+    check();
   } catch (const std::domain_error&) {
     logger.error("Inverse Euclidean metric not positive definite.");
     throw std::domain_error("Initialization failure");
@@ -301,12 +288,19 @@ void validate_metric_config(const NutsConfig& cfg, int64_t n_params) {
   RecordingLogger logger;
   try {
     if (cfg.metric == Metric::Diag) {
-      validate_diag_inv_metric(
-          Eigen::Map<const Eigen::VectorXd>(cfg.inv_metric, n_params), logger);
+      const Eigen::Map<const Eigen::VectorXd> m(cfg.inv_metric, n_params);
+      validate_inv_metric(logger, [&] {
+        stanli::checks::check_finite("check_finite", "inv_metric", m);
+        stanli::checks::check_positive("check_positive", "inv_metric", m);
+      });
     } else {
-      validate_dense_inv_metric(
-          Eigen::Map<const Eigen::MatrixXd>(cfg.inv_metric, n_params, n_params),
-          logger);
+      const Eigen::Map<const Eigen::MatrixXd> m(cfg.inv_metric, n_params,
+                                                n_params);
+      validate_inv_metric(logger, [&] {
+        if (m.size() > 0)
+          stanli::checks::check_pos_definite("check_pos_definite", "inv_metric",
+                                             m);
+      });
     }
   } catch (const std::domain_error& e) {
     throw std::invalid_argument(logger.message.empty() ? e.what()
@@ -329,45 +323,38 @@ std::vector<std::vector<double>> run_nuts(Executor& ex, const NutsConfig& cfg,
   PureExecutorModel model(ex);
   WaRng chain_rng(cfg.seed, cfg.chain_id);
   rng_t& rng = chain_rng.gen();
+  auto launch = [&](auto&& tag, auto&& sampler) {
+    constexpr Metric M = std::decay_t<decltype(tag)>::value;
+    return run_nuts_impl(ex, cfg, chain_rng, &sampler,
+                         nuts_sampler_ops<M, std::decay_t<decltype(sampler)>>(),
+                         stats, observe, progress, report);
+  };
+  const bool step_only = cfg.adapt && !cfg.adapt_metric;
   switch (cfg.metric) {
-    case Metric::Unit: {
-      pure_mcmc::adapt_unit_e_nuts<PureExecutorModel, rng_t> sampler(model,
-                                                                     rng);
-      return run_nuts_impl(ex, cfg, chain_rng, &sampler,
-                           nuts_sampler_ops<Metric::Unit, decltype(sampler)>(),
-                           stats, observe, progress, report);
-    }
+    case Metric::Unit:
+      return launch(
+          std::integral_constant<Metric, Metric::Unit>{},
+          pure_mcmc::adapt_unit_e_nuts<PureExecutorModel, rng_t>(model, rng));
     case Metric::Dense:
-      if (cfg.adapt && !cfg.adapt_metric) {
-        adapt_stepsize_only_nuts<
-            pure_mcmc::dense_e_nuts<PureExecutorModel, rng_t>>
-            sampler(model, rng);
-        return run_nuts_impl(
-            ex, cfg, chain_rng, &sampler,
-            nuts_sampler_ops<Metric::Dense, decltype(sampler)>(), stats,
-            observe, progress, report);
-      } else {
-        pure_mcmc::adapt_dense_e_nuts<PureExecutorModel, rng_t> sampler(model,
-                                                                        rng);
-        return run_nuts_impl(
-            ex, cfg, chain_rng, &sampler,
-            nuts_sampler_ops<Metric::Dense, decltype(sampler)>(), stats,
-            observe, progress, report);
-      }
+      if (step_only)
+        return launch(
+            std::integral_constant<Metric, Metric::Dense>{},
+            adapt_stepsize_only_nuts<
+                pure_mcmc::dense_e_nuts<PureExecutorModel, rng_t>>(model, rng));
+      return launch(
+          std::integral_constant<Metric, Metric::Dense>{},
+          pure_mcmc::adapt_dense_e_nuts<PureExecutorModel, rng_t>(model, rng));
     case Metric::Diag:
       break;
   }
-  if (cfg.adapt && !cfg.adapt_metric) {
-    adapt_stepsize_only_nuts<pure_mcmc::diag_e_nuts<PureExecutorModel, rng_t>>
-        sampler(model, rng);
-    return run_nuts_impl(ex, cfg, chain_rng, &sampler,
-                         nuts_sampler_ops<Metric::Diag, decltype(sampler)>(),
-                         stats, observe, progress, report);
-  }
-  pure_mcmc::adapt_diag_e_nuts<PureExecutorModel, rng_t> sampler(model, rng);
-  return run_nuts_impl(ex, cfg, chain_rng, &sampler,
-                       nuts_sampler_ops<Metric::Diag, decltype(sampler)>(),
-                       stats, observe, progress, report);
+  if (step_only)
+    return launch(
+        std::integral_constant<Metric, Metric::Diag>{},
+        adapt_stepsize_only_nuts<
+            pure_mcmc::diag_e_nuts<PureExecutorModel, rng_t>>(model, rng));
+  return launch(
+      std::integral_constant<Metric, Metric::Diag>{},
+      pure_mcmc::adapt_diag_e_nuts<PureExecutorModel, rng_t>(model, rng));
 }
 
 namespace {
@@ -668,6 +655,10 @@ std::vector<ChainResult> run_nuts_chains(
   std::condition_variable progress_ready;
   std::deque<ProgressEvent> progress_events;
   int live_workers = 0;
+  const auto dec_live_workers = [&] {
+    std::lock_guard<std::mutex> lock(progress_mutex);
+    --live_workers;
+  };
   MessageQueue* const parent_message_queue = current_thread_message_queue();
 
   // Declared after all shared state so unwinding joins every launched worker
@@ -715,20 +706,14 @@ std::vector<ChainResult> run_nuts_chains(
             };
           run_one(c, one_progress, {});
         }
-        {
-          // Completion is part of the condition-variable predicate, so mutate
-          // it under the same mutex. Otherwise the final notify can race
-          // between the caller's predicate check and its wait and be lost.
-          std::lock_guard<std::mutex> lock(progress_mutex);
-          --live_workers;
-        }
+        // Completion is part of the condition-variable predicate, so mutate
+        // it under the same mutex. Otherwise the final notify can race
+        // between the caller's predicate check and its wait and be lost.
+        dec_live_workers();
         progress_ready.notify_one();
       });
     } catch (...) {
-      {
-        std::lock_guard<std::mutex> lock(progress_mutex);
-        --live_workers;
-      }
+      dec_live_workers();
       throw;
     }
   }

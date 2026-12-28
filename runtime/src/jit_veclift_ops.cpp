@@ -624,6 +624,13 @@ const void* inline_table_fn(uint32_t aux) {
 }
 }  // namespace
 
+Value Emitter::emit_elem_math(UnaryOp u, Value x) {
+  return u == UnaryOp::Exp     ? emit_exp_scalar(x)
+         : u == UnaryOp::Log1p ? emit_log1p_scalar(x)
+         : u == UnaryOp::Log   ? emit_log_scalar(x)
+                               : emit_expm1_scalar(x);
+}
+
 Value Emitter::emit_exp_scalar(Value x) {
   return scalar_math(b()).exp_scalar(x, (const void*)&cold_std_exp, kConstTag);
 }
@@ -760,28 +767,25 @@ bool Emitter::lower_unary(const Op& op) {
       };
       const bool checked_log1p = u == UnaryOp::Log1p && op.aux == kLog1pChecked;
       if (checked_log1p || u == UnaryOp::Log1m) {
-        const PureUnary log1p_fn = pure_unary((uint16_t)UnaryOp::Log1p, 0);
         for (int64_t k = 0; k < n; ++k) {
           const Value x = el(in(op, 0), k);
           const Value bad = checked_log1p ? b().cmp(Cond::Lt, x, cf(-1.0))
                                           : b().cmp(Cond::Gt, x, cf(1.0));
           cold_throw_unary(bad, x, k);
           const Value arg = checked_log1p ? x : b().neg(x);
-          const Value r =
-              n == 1 ? emit_log1p_scalar(arg)
-                     : call_nomem((const void*)log1p_fn, kSigUnary, {arg});
+          const Value r = emit_log1p_scalar(arg);
           put(out(op), k, b().select(b().cmp(Cond::Ne, x, x), arg, r));
         }
         return true;
       }
-      if (n == 1 && (u == UnaryOp::Exp || u == UnaryOp::Log1p ||
-                     u == UnaryOp::Log || u == UnaryOp::Expm1)) {
-        const Value x = el(in(op, 0), 0);
-        const Value y = u == UnaryOp::Exp     ? emit_exp_scalar(x)
-                        : u == UnaryOp::Log1p ? emit_log1p_scalar(x)
-                        : u == UnaryOp::Log   ? emit_log_scalar(x)
-                                              : emit_expm1_scalar(x);
-        put(out(op), 0, y);
+      const int64_t xi = (int64_t)voff(in(op, 0));
+      const int64_t yi = (int64_t)voff(out(op));
+      const bool disjoint = xi + L(in(op, 0)) <= yi || yi + n <= xi;
+      const bool block_math = vmvec::unary_uses_block_math(u, n, disjoint);
+      if (can_inline_elem_math(u, op.aux) && !block_math && n <= 4 &&
+          (n == 1 || disjoint || xi >= yi)) {
+        for (int64_t k = 0; k < n; ++k)
+          put(out(op), k, emit_elem_math(u, el(in(op, 0), k)));
         return true;
       }
       if (n == 1 && (u == UnaryOp::Phi || u == UnaryOp::InvPhi)) {
@@ -826,10 +830,6 @@ bool Emitter::lower_unary(const Op& op) {
       // A libm function that cannot throw: call it directly, as the
       // interpreter's unary_value does, unless vmvec::unary_uses_block_math
       // routes this op and shape through block_math.
-      const int64_t xi = (int64_t)voff(in(op, 0));
-      const int64_t yi = (int64_t)voff(out(op));
-      const bool disjoint = xi + L(in(op, 0)) <= yi || yi + n <= xi;
-      const bool block_math = vmvec::unary_uses_block_math(u, n, disjoint);
       const PureUnary f = block_math ? nullptr : pure_unary(op.sub, op.aux);
       if (f) {
         for (int64_t k = 0; k < n; ++k)

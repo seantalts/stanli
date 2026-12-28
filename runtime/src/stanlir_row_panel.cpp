@@ -222,24 +222,43 @@ bool get_rc(const Module& m, ValueId v, int64_t* rows, int64_t* cols) {
   return false;
 }
 
+const double* const_pool_data(const Module& m, const FnInfo& I, ValueId v,
+                              int64_t expected_len) {
+  if (m.type(v).size() != expected_len) return nullptr;
+  const OpId id = I.def(v);
+  if (!id.valid()) return nullptr;
+  const Op op = m.op(id);
+  if (op.kind != OpKind::Const ||
+      static_cast<size_t>(op.aux) + static_cast<size_t>(expected_len) >
+          m.pool.size())
+    return nullptr;
+  return m.pool.data() + op.aux;
+}
+
+bool is_cat_logit_op(const Module& m, const Op& op, bool want_rows) {
+  if (op.kind != OpKind::CallKernel ||
+      static_cast<KernelCall>(op.sub) != KernelCall::Forward || op.n_in != 2 ||
+      op.n_out != 1)
+    return false;
+  const KernelSite& cs = m.sites[op.aux];
+  constexpr uint8_t kBase = kCategoricalScalarOutcome | kCategoricalLogit;
+  const bool has_rows = (cs.variant & kCategoricalRows) != 0;
+  return cs.opcode == OP_CATEGORICAL && (cs.variant & kBase) == kBase &&
+         has_rows == want_rows && !cs.stateful && !cs.make_state;
+}
+
 bool is_row_major_transpose_gather(const Module& m, const FnInfo& I, OpId oi,
                                    int64_t N, int64_t K) {
   const Op op = m.op(oi);
-  if (op.kind != OpKind::Gather || op.n_in != 2 || op.n_out != 1) return false;
-  if ((op.law & kGatherRun) != 0) return false;
-  const ValueId idx = m.in(op, 1);
-  const Type& it = m.type(idx);
-  if (it.size() != N * K) return false;
-  const OpId id = I.def(idx);
-  if (!id.valid()) return false;
-  const Op iop = m.op(id);
-  if (iop.kind != OpKind::Const) return false;
-  if (static_cast<size_t>(iop.aux) + static_cast<size_t>(N * K) > m.pool.size())
+  if (op.kind != OpKind::Gather || op.n_in != 2 || op.n_out != 1 ||
+      (op.law & kGatherRun) != 0)
     return false;
+  const double* data = const_pool_data(m, I, m.in(op, 1), N * K);
+  if (!data) return false;
   for (int64_t r = 0; r < N; ++r) {
     for (int64_t k = 0; k < K; ++k) {
-      const double want = static_cast<double>(r + k * N);
-      if (m.pool[iop.aux + static_cast<size_t>(r * K + k)] != want)
+      if (data[static_cast<size_t>(r * K + k)] !=
+          static_cast<double>(r + k * N))
         return false;
     }
   }
@@ -294,14 +313,7 @@ bool match_cat_logit_for_consumer(const Module& m, const FnInfo& I, OpId f_oi,
       continue;
     }
     if (bop.kind == OpKind::CallKernel) {
-      if (cat_oi.valid() ||
-          static_cast<KernelCall>(bop.sub) != KernelCall::Forward ||
-          bop.n_in != 2 || bop.n_out != 1)
-        return false;
-      const KernelSite& cs = m.sites[bop.aux];
-      constexpr uint8_t kNeed = kCategoricalScalarOutcome | kCategoricalLogit;
-      if (cs.opcode != OP_CATEGORICAL || (cs.variant & kNeed) != kNeed ||
-          (cs.variant & kCategoricalRows) != 0 || cs.stateful || cs.make_state)
+      if (cat_oi.valid() || !is_cat_logit_op(m, bop, /*want_rows=*/false))
         return false;
       cat_oi = boi;
       continue;
@@ -353,15 +365,10 @@ bool match_cat_logit_for_consumer(const Module& m, const FnInfo& I, OpId f_oi,
   } else {
     return false;
   }
-  const OpId off_def = I.def(col_off);
-  if (!off_def.valid() || m.op(off_def).kind != OpKind::Const) return false;
-  const Op off_op = m.op(off_def);
-  if (m.type(col_off).size() != K ||
-      static_cast<size_t>(off_op.aux) + static_cast<size_t>(K) > m.pool.size())
-    return false;
+  const double* off_data = const_pool_data(m, I, col_off, K);
+  if (!off_data) return false;
   for (int64_t k = 0; k < K; ++k) {
-    if (m.pool[off_op.aux + static_cast<size_t>(k)] !=
-        static_cast<double>(k * N))
+    if (off_data[static_cast<size_t>(k)] != static_cast<double>(k * N))
       return false;
   }
 
@@ -425,6 +432,19 @@ bool is_nonthrowing_panel_kernel(const KernelSite& s) {
   }
 }
 
+template <class Pred>
+bool any_nested_op(const Module& m, const Op& op, Pred pred) {
+  if (op.kind != OpKind::For && op.kind != OpKind::If &&
+      op.kind != OpKind::While)
+    return false;
+  for (int k = 0; k < op.n_regions; ++k) {
+    for (OpId boi : m.region(op.region_id(k)).ops) {
+      if (pred(m.op(boi))) return true;
+    }
+  }
+  return false;
+}
+
 bool op_may_throw_panel(const Module& m, const Op& op) {
   // CallKernel sites default to may_throw = true (stanlir.hpp:384) and
   // Builder::call_kernel mirrors that into kMayThrow even for statically shaped
@@ -439,15 +459,8 @@ bool op_may_throw_panel(const Module& m, const Op& op) {
   if ((op.flags & kMayThrow) != 0 || op.kind == OpKind::CheckIndex ||
       op.kind == OpKind::Reject || op.kind == OpKind::FatalError)
     return true;
-  if (op.kind == OpKind::For || op.kind == OpKind::If ||
-      op.kind == OpKind::While) {
-    for (int k = 0; k < op.n_regions; ++k) {
-      for (OpId boi : m.region(op.region_id(k)).ops) {
-        if (op_may_throw_panel(m, m.op(boi))) return true;
-      }
-    }
-  }
-  return false;
+  return any_nested_op(
+      m, op, [&](const Op& child) { return op_may_throw_panel(m, child); });
 }
 
 bool op_has_observable_effect_panel(const Module& m, const Op& op) {
@@ -456,15 +469,9 @@ bool op_has_observable_effect_panel(const Module& m, const Op& op) {
     return true;
   if (op_may_throw_panel(m, op)) return true;
   if (op.kind == OpKind::CallKernel && m.sites[op.aux].stateful) return true;
-  if (op.kind == OpKind::For || op.kind == OpKind::If ||
-      op.kind == OpKind::While) {
-    for (int k = 0; k < op.n_regions; ++k) {
-      for (OpId boi : m.region(op.region_id(k)).ops) {
-        if (op_has_observable_effect_panel(m, m.op(boi))) return true;
-      }
-    }
-  }
-  return false;
+  return any_nested_op(m, op, [&](const Op& child) {
+    return op_has_observable_effect_panel(m, child);
+  });
 }
 
 // A candidate tiled DAG anchored at an OP_GEMM or OP_MATVEC.
@@ -532,27 +539,16 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   if (!is_gemm && !is_matvec) return false;
   if (is_gemm && (as.variant & kGemmLeftLowerTri) != 0) return false;
 
-  int64_t N = 0, ca = 0, cb = 1;
-  if (is_gemm) {
-    if (as.idata.size() < 3) return false;
-    N = as.idata[0];
-    ca = as.idata[1];
-    cb = as.idata[2];
-    if (N <= 0 || ca <= 0 || cb <= 0) return false;
-    if (m.type(m.in(aop, 0)).size() != N * ca ||
-        m.type(m.in(aop, 1)).size() != ca * cb ||
-        m.type(m.out(aop, 0)).size() != N * cb)
-      return false;
-  } else {
-    if (as.idata.size() < 2) return false;
-    N = as.idata[0];
-    ca = as.idata[1];
-    cb = 1;
-    if (N <= 0 || ca <= 0) return false;
-    if (m.type(m.in(aop, 0)).size() != N * ca ||
-        m.type(m.in(aop, 1)).size() != ca || m.type(m.out(aop, 0)).size() != N)
-      return false;
-  }
+  const size_t need_idata = is_gemm ? 3 : 2;
+  if (as.idata.size() < need_idata) return false;
+  const int64_t N = as.idata[0];
+  const int64_t ca = as.idata[1];
+  const int64_t cb = is_gemm ? as.idata[2] : 1;
+  if (N <= 0 || ca <= 0 || cb <= 0) return false;
+  if (m.type(m.in(aop, 0)).size() != N * ca ||
+      m.type(m.in(aop, 1)).size() != ca * cb ||
+      m.type(m.out(aop, 0)).size() != N * cb)
+    return false;
   if (N < 128) return false;  // < 2 * kMinPanel (64)
 
   const ValueId a_out = m.out(aop, 0);
@@ -561,18 +557,36 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   PanelPlan plan;
   plan.N = N;
   plan.anchor = anchor_oi;
-  plan.sunk_ops.push_back(anchor_oi);
-  plan.sunk_op_set.insert(anchor_oi.v);
-  plan.sunk_cols.set(a_out.v, cb);
-
-  std::vector<ValueId> work{a_out};
-  int64_t total_cols = cb;
-
+  std::vector<ValueId> work;
+  int64_t total_cols = 0;
   // Map scalar value (from OP_CATEGORICAL / density / dot_self) to op.
   SmallIdMap scalar_sunk_vals;
   // Record (mul_op, other_operand) for post-traversal invariance checking.
   std::vector<std::pair<OpId, ValueId>> scalar_muls;
   OpId target_add_sink{};
+
+  auto sink_op = [&](OpId uoi, ValueId uo, int64_t cols) {
+    plan.sunk_ops.push_back(uoi);
+    plan.sunk_op_set.insert(uoi.v);
+    if (cols > 0) {
+      plan.sunk_cols.set(uo.v, cols);
+      total_cols += cols;
+    } else {
+      scalar_sunk_vals.insert(uo.v);
+    }
+    work.push_back(uo);
+  };
+  auto try_for_cat = [&](OpId owner, ValueId v, int64_t v_cols) -> bool {
+    if (target_add_sink.valid() || v_cols < 2) return false;
+    ValueId y_val{};
+    if (!match_cat_logit_for_consumer(m, I, owner, v, N, v_cols, &y_val) ||
+        plan.sunk_cols.contains(y_val.v))
+      return false;
+    plan.for_cat_consumers.push_back({owner, v, y_val, v_cols});
+    target_add_sink = owner;
+    return true;
+  };
+  sink_op(anchor_oi, a_out, cb);
 
   while (!work.empty()) {
     const ValueId v = work.back();
@@ -588,18 +602,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         const OpId owner = I.region_owner[I.op_region[uoi.v].v];
         if (!scalar_sunk_vals.contains(v.v) && owner.valid() &&
             I.op_region[owner.v] == fn.body &&
-            m.op(owner).kind == OpKind::For && !target_add_sink.valid() &&
-            plan.sunk_cols.at_i64(v.v) >= 2) {
-          ValueId y_val{};
-          if (match_cat_logit_for_consumer(
-                  m, I, owner, v, N, plan.sunk_cols.at_i64(v.v), &y_val) &&
-              !plan.sunk_cols.contains(y_val.v)) {
-            plan.for_cat_consumers.push_back(
-                {owner, v, y_val, plan.sunk_cols.at_i64(v.v)});
-            target_add_sink = owner;
-            continue;
-          }
-        }
+            m.op(owner).kind == OpKind::For &&
+            try_for_cat(owner, v, plan.sunk_cols.at_i64(v.v)))
+          continue;
         return false;
       }
       if (plan.sunk_op_set.contains(uoi.v)) continue;
@@ -625,11 +630,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
             return false;
           const ValueId uo = m.out(uop, 0);
           if (is_fn_result(fn, uo)) return false;
-          plan.sunk_ops.push_back(uoi);
-          plan.sunk_op_set.insert(uoi.v);
-          scalar_sunk_vals.insert(uo.v);
           scalar_muls.emplace_back(uoi, other);
-          work.push_back(uo);
+          sink_op(uoi, uo, 0);
           continue;
         }
         return false;
@@ -641,31 +643,23 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       if (is_pure_panel_elemwise(uop)) {
         const ValueId uo = m.out(uop, 0);
         const Type& ut = m.type(uo);
+        if (ut.elem != Elem::F64) return false;
         int64_t u_cols = 0;
-        if (ut.elem == Elem::F64 && ut.rank == 1 && ut.dims[0] == N) {
+        if (ut.rank == 1 && ut.dims[0] == N)
           u_cols = 1;
-        } else if (ut.elem == Elem::F64 && ut.rank == 2 && ut.dims[0] == N &&
-                   ut.dims[1] > 0) {
+        else if (ut.rank == 2 && ut.dims[0] == N && ut.dims[1] > 0)
           u_cols = ut.dims[1];
-        } else if (ut.elem == Elem::F64 && ut.rank == 1 &&
-                   ut.dims[0] == N * v_cols) {
+        else if (ut.rank == 1 && ut.dims[0] == N * v_cols)
           u_cols = v_cols;
-        } else {
+        else
           return false;
-        }
         // Check all inputs are either scalar, sunk N-row with matching shape,
         // or external N-row with matching shape (to be sliced).
         for (int k = 0; k < uop.n_in; ++k) {
-          const ValueId ik = m.in(uop, k);
-          const int64_t sz = m.type(ik).size();
-          if (sz == 1) continue;
-          if (sz != N * u_cols) return false;
+          const int64_t sz = m.type(m.in(uop, k)).size();
+          if (sz != 1 && sz != N * u_cols) return false;
         }
-        plan.sunk_ops.push_back(uoi);
-        plan.sunk_op_set.insert(uoi.v);
-        plan.sunk_cols.set(uo.v, u_cols);
-        total_cols += u_cols;
-        work.push_back(uo);
+        sink_op(uoi, uo, u_cols);
         continue;
       }
 
@@ -688,11 +682,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         }
         if (sum_c != ut.size() / N) return false;
         if (ut.rank == 2 && ut.dims[0] != N) return false;
-        plan.sunk_ops.push_back(uoi);
-        plan.sunk_op_set.insert(uoi.v);
-        plan.sunk_cols.set(uo.v, sum_c);
-        total_cols += sum_c;
-        work.push_back(uo);
+        sink_op(uoi, uo, sum_c);
         continue;
       }
 
@@ -713,11 +703,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
           const ValueId uo = m.out(uop, 0);
           if (ca_u != v_cols || uc <= 0 || m.type(uo).size() != N * uc)
             return false;
-          plan.sunk_ops.push_back(uoi);
-          plan.sunk_op_set.insert(uoi.v);
-          plan.sunk_cols.set(uo.v, uc);
-          total_cols += uc;
-          work.push_back(uo);
+          sink_op(uoi, uo, uc);
           continue;
         }
       }
@@ -731,16 +717,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         const auto [cat_oi, cat_arg] = I.users[g_out.v][0];
         if (cat_arg != 1 || I.op_region[cat_oi.v] != fn.body) return false;
         const Op cop = m.op(cat_oi);
-        if (cop.kind != OpKind::CallKernel ||
-            static_cast<KernelCall>(cop.sub) != KernelCall::Forward ||
-            cop.n_in != 2 || cop.n_out != 1)
-          return false;
-        const KernelSite& cs = m.sites[cop.aux];
-        constexpr uint8_t kNeed =
-            kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalRows;
-        if (cs.opcode != OP_CATEGORICAL || (cs.variant & kNeed) != kNeed ||
-            cs.stateful || cs.make_state)
-          return false;
+        if (!is_cat_logit_op(m, cop, /*want_rows=*/true)) return false;
         const ValueId y_val = m.in(cop, 0);
         if (m.type(y_val).size() != N || plan.sunk_cols.contains(y_val.v))
           return false;
@@ -749,11 +726,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         plan.sunk_ops.push_back(uoi);
         plan.sunk_op_set.insert(uoi.v);
         plan.cat_transpose_src.set(g_out.v, v.v);
-        plan.sunk_ops.push_back(cat_oi);
-        plan.sunk_op_set.insert(cat_oi.v);
         plan.cat_ops.insert(cat_oi.v);
-        scalar_sunk_vals.insert(c_out.v);
-        work.push_back(c_out);
+        sink_op(cat_oi, c_out, 0);
         continue;
       }
 
@@ -765,45 +739,23 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         const KernelSite& us = m.sites[uop.aux];
         if (us.opcode == OP_DOT && !us.stateful && !us.make_state &&
             us.udata == nullptr && m.type(m.out(uop, 0)).size() == 1) {
-          const ValueId uo = m.out(uop, 0);
-          plan.sunk_ops.push_back(uoi);
-          plan.sunk_op_set.insert(uoi.v);
-          scalar_sunk_vals.insert(uo.v);
-          work.push_back(uo);
+          sink_op(uoi, m.out(uop, 0), 0);
           continue;
         }
       }
 
       // 6. Direct row-wise stdlib density CallKernel feeding TargetAdd.
       if (is_scalar_target_density(m, uop) && v_cols == 1) {
-        bool args_ok = true;
         for (int k = 0; k < uop.n_in; ++k) {
-          const ValueId ik = m.in(uop, k);
-          const int64_t sz = m.type(ik).size();
-          if (sz != 1 && sz != N) {
-            args_ok = false;
-            break;
-          }
+          const int64_t sz = m.type(m.in(uop, k)).size();
+          if (sz != 1 && sz != N) return false;
         }
-        if (!args_ok) return false;
-        const ValueId uo = m.out(uop, 0);
-        plan.sunk_ops.push_back(uoi);
-        plan.sunk_op_set.insert(uoi.v);
-        scalar_sunk_vals.insert(uo.v);
-        work.push_back(uo);
+        sink_op(uoi, m.out(uop, 0), 0);
         continue;
       }
 
       // 4b. Literal For(1..N) categorical_logit(v[n]') consumer loop.
-      if (uop.kind == OpKind::For && !target_add_sink.valid() && v_cols >= 2) {
-        ValueId y_val{};
-        if (match_cat_logit_for_consumer(m, I, uoi, v, N, v_cols, &y_val) &&
-            !plan.sunk_cols.contains(y_val.v)) {
-          plan.for_cat_consumers.push_back({uoi, v, y_val, v_cols});
-          target_add_sink = uoi;
-          continue;
-        }
-      }
+      if (uop.kind == OpKind::For && try_for_cat(uoi, v, v_cols)) continue;
 
       return false;
     }
@@ -941,19 +893,10 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
   auto slice_ext = [&](ValueId orig) -> ValueId {
     if (const uint64_t* p = sliced_ext.find(orig.v))
       return ValueId{static_cast<uint32_t>(*p)};
-    int64_t r = 0, c = 0;
     const Type& ot = m.type(orig);
-    if (ot.rank == 1 && ot.dims[0] == plan.N) {
-      r = plan.N;
-      c = 1;
-    } else if (ot.rank == 2 && ot.dims[0] == plan.N) {
-      r = plan.N;
-      c = ot.dims[1];
-    } else {
-      r = plan.N;
-      c = ot.size() / plan.N;
-    }
-    (void)r;
+    const int64_t c = (ot.rank == 2 && ot.dims[0] == plan.N)
+                          ? ot.dims[1]
+                          : ot.size() / plan.N;
     const bool act = I.act(orig);
     auto desc = std::make_shared<RowPanelSliceDesc>(
         RowPanelSliceDesc{plan.N, c, plan.B_n, rows, base_row});
@@ -989,6 +932,13 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
         (m.type(orig).rank == 1 || m.type(orig).dims[0] == plan.N))
       return slice_ext(orig);
     return orig;
+  };
+
+  auto make_panel_out = [&](ValueId o_orig) -> ValueId {
+    const Type ot = (m.type(o_orig).size() == 1)
+                        ? m.type(o_orig)
+                        : panel_type(m.type(o_orig), plan.N, rows);
+    return rp_add_value(m, ot);
   };
 
   for (OpId oi : plan.sunk_ops) {
@@ -1078,37 +1028,29 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
         if (k < 6) lens[(size_t)k] = m.type(iv).size();
       }
       const ValueId o_orig = m.out(op, 0);
-      const Type ot = (m.type(o_orig).size() == 1)
-                          ? m.type(o_orig)
-                          : panel_type(m.type(o_orig), plan.N, rows);
-      const ValueId o_new = rp_add_value(m, ot);
+      const ValueId o_new = make_panel_out(o_orig);
+      const int64_t out_sz = m.type(o_new).size();
 
       KernelSite ns;
-      if (orig_s.opcode == OP_GEMM) {
-        const int64_t ra = rows;
+      if (is_downstream_matmul) {
+        const bool is_gemm = orig_s.opcode == OP_GEMM;
         const int64_t ca = orig_s.idata[1];
-        const int64_t cb = orig_s.idata[2];
+        const int64_t cb = is_gemm ? orig_s.idata[2] : 1;
         ns = orig_s;
-        ns.idata = {(int32_t)ra, (int32_t)ca, (int32_t)cb};
-        ns.in_len[0] = ra * ca;
+        ns.idata = is_gemm ? std::vector<int32_t>{(int32_t)rows, (int32_t)ca,
+                                                  (int32_t)cb}
+                           : std::vector<int32_t>{(int32_t)rows, (int32_t)ca};
+        ns.in_len[0] = rows * ca;
         ns.in_len[1] = ca * cb;
-        ns.out_len = ra * cb;
-      } else if (orig_s.opcode == OP_MATVEC) {
-        const int64_t ra = rows;
-        const int64_t ca = orig_s.idata[1];
-        ns = orig_s;
-        ns.idata = {(int32_t)ra, (int32_t)ca};
-        ns.in_len[0] = ra * ca;
-        ns.in_len[1] = ca;
-        ns.out_len = ra;
+        ns.out_len = rows * cb;
       } else {
         // OP_DOT or stdlib density: re-bind cleanly for panel size.
         std::vector<int64_t> lv(lens.begin(), lens.begin() + op.n_in);
-        if (!bind_kernel_site(orig_s.opcode, orig_s.variant, lv, ot.size(), {},
+        if (!bind_kernel_site(orig_s.opcode, orig_s.variant, lv, out_sz, {},
                               nullptr, &ns)) {
           ns = orig_s;
           ns.in_len = lens;
-          ns.out_len = ot.size();
+          ns.out_len = out_sz;
         }
         ns.unit_seed = orig_s.unit_seed;
         ns.adjoint_mask = orig_s.adjoint_mask;
@@ -1129,10 +1071,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     ins.reserve(op.n_in);
     for (int k = 0; k < op.n_in; ++k) ins.push_back(resolve_in(m.in(op, k)));
     const ValueId o_orig = m.out(op, 0);
-    const Type ot = (m.type(o_orig).size() == 1)
-                        ? m.type(o_orig)
-                        : panel_type(m.type(o_orig), plan.N, rows);
-    const ValueId o_new = rp_add_value(m, ot);
+    const ValueId o_new = make_panel_out(o_orig);
     out_ops.push_back(rp_add_op_vec(m, op.kind, op.sub, ins, {o_new}, op.aux,
                                     op.law, op.flags));
     vmap.set(o_orig.v, o_new.v);

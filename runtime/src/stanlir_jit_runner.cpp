@@ -545,7 +545,48 @@ struct JitRunner::Impl {
     if (wasm_handle >= 0) stanli_wasm_jit_free(wasm_handle);
   }
 #endif
+
+  int find_entry(uint32_t fn) const noexcept {
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
+      if (entry_fn[k] == fn) return k;
+    return -1;
+  }
+  void set_entries(const uint32_t want[STANLI_JIT_FUNCTION_ENTRY_COUNT]) {
+    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
+      entry_fn[k] = want[k];
+  }
+  void record_interp_run() const noexcept {
+    if (!count) return;
+    interp_runs.fetch_add(1, std::memory_order_relaxed);
+    if (stats) totals().interp_runs.fetch_add(1, std::memory_order_relaxed);
+  }
 };
+
+namespace {
+[[maybe_unused]] double elapsed_ms_since(
+    std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - t0)
+      .count();
+}
+
+#if defined(STANLI_HAS_JIT) || defined(STANLI_HAS_WASM_JIT)
+// Provides temporary per-call scratch for callers that pass a bare IrFrame
+// without SiteStorage::bind (so h_block_bank still works).
+struct LocalCacheScope {
+  std::optional<FrameOpCache> local_cache;
+  IrFrame& frame;
+  bool clear;
+  explicit LocalCacheScope(IrFrame& f)
+      : frame(f), clear(f.op_cache == nullptr) {
+    if (clear) frame.op_cache = &local_cache.emplace();
+  }
+  ~LocalCacheScope() {
+    if (clear) frame.op_cache = nullptr;
+  }
+};
+#endif
+}  // namespace
 
 JitRunner::JitRunner() : impl_(std::make_unique<Impl>()) {}
 JitRunner::~JitRunner() = default;
@@ -553,11 +594,8 @@ JitRunner::~JitRunner() = default;
 bool JitRunner::compiled() const noexcept { return impl_->fallback.empty(); }
 bool JitRunner::runs_native(uint32_t fn) const noexcept {
 #ifdef STANLI_HAS_JIT
-  if (impl_->cpp) {
-    if (fn == kNone || !impl_->fallback.empty()) return false;
-    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
-      if (impl_->entry_fn[k] == fn) return true;
-  }
+  if (impl_->cpp && fn != kNone && impl_->fallback.empty())
+    return impl_->find_entry(fn) >= 0;
 #else
   (void)fn;
 #endif
@@ -681,8 +719,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("cppjit: " + c.error);
     return r;
   }
-  for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
-    I.entry_fn[k] = want[k];
+  I.set_entries(want);
   I.cpp = std::move(c.code);
   // Install now: a process that refuses executable memory interprets from
   // the start rather than trying to map the code again on every run.
@@ -692,9 +729,7 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
   }
   I.jacobian = jacobian;
   I.code_bytes = c.stats.code_bytes;
-  I.compile_ms = std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - t0)
-                     .count();
+  I.compile_ms = elapsed_ms_since(t0);
   if (policy.stats) {
     char tail[256];
     std::snprintf(
@@ -770,14 +805,11 @@ std::shared_ptr<const JitRunner> JitRunner::compile(const Module& m,
     finish("wasm_compile_disabled");
     return r;
   }
-  for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
-    I.entry_fn[k] = want[k];
+  I.set_entries(want);
   I.wasm = std::move(c.code);
   I.wasm_handle = handle;
   I.code_bytes = c.stats.code_bytes;
-  I.compile_ms = std::chrono::duration<double, std::milli>(
-                     std::chrono::steady_clock::now() - t0)
-                     .count();
+  I.compile_ms = elapsed_ms_since(t0);
   finish("");
   return r;
 #else
@@ -793,21 +825,11 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
   const Impl& I = *impl_;
 #ifdef STANLI_HAS_JIT
   if (I.cpp) {
-    if (I.fallback.empty())
-      for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
-        if (I.entry_fn[k] != fn) continue;
+    if (I.fallback.empty()) {
+      const int k = I.find_entry(fn);
+      if (k >= 0) {
         if (!frame.module) frame.module = &m;
-        // Provide temporary per-call scratch for callers that pass a bare
-        // IrFrame without SiteStorage::bind (so h_block_bank still works).
-        std::optional<FrameOpCache> local_cache;
-        struct ResetCache {
-          IrFrame& frame;
-          bool clear;
-          ~ResetCache() {
-            if (clear) frame.op_cache = nullptr;
-          }
-        } reset_cache{frame, frame.op_cache == nullptr};
-        if (reset_cache.clear) frame.op_cache = &local_cache.emplace();
+        const LocalCacheScope cache_scope(frame);
         const int32_t rc = cppjit::run(*I.cpp, k, frame);
         if (rc >= 0) {
           if (I.count) {
@@ -817,12 +839,9 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
           }
           return rc;
         }
-        break;
       }
-    if (I.count) {
-      I.interp_runs.fetch_add(1, std::memory_order_relaxed);
-      if (I.stats) totals().interp_runs.fetch_add(1, std::memory_order_relaxed);
     }
+    I.record_interp_run();
     return interpret(m, fn, frame);
   }
 #elif defined(STANLI_HAS_WASM_JIT)
@@ -831,18 +850,10 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
     int32_t st = I.wasm_ready.load(std::memory_order_acquire);
     if (st == 0) {
       st = stanli_wasm_jit_state(I.wasm_handle);
-      if (st > 0) {
-        I.wasm_ready.store(1, std::memory_order_release);
-      } else if (st < 0) {
-        I.wasm_ready.store(-1, std::memory_order_release);
-      }
+      if (st != 0)
+        I.wasm_ready.store(st > 0 ? 1 : -1, std::memory_order_release);
     }
-    int entry = -1;
-    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k)
-      if (I.entry_fn[k] == fn) {
-        entry = k;
-        break;
-      }
+    int entry = I.find_entry(fn);
     const cppjit::Code& code = *I.wasm;
     // The interpreter fallback reads Arg slots that InterpRunner fills from
     // the module's own data (cppjit::run declines the same way).
@@ -855,17 +866,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
                         " async compile failed, interpreting");
     } else if (st > 0 && entry >= 0) {
       if (!frame.module) frame.module = &m;
-      // Per-call scratch for callers that pass a bare IrFrame without
-      // SiteStorage::bind (so that h_block_bank still works).
-      std::optional<FrameOpCache> local_cache;
-      struct ResetCache {
-        IrFrame& frame;
-        bool clear;
-        ~ResetCache() {
-          if (clear) frame.op_cache = nullptr;
-        }
-      } reset_cache{frame, frame.op_cache == nullptr};
-      if (reset_cache.clear) frame.op_cache = &local_cache.emplace();
+      const LocalCacheScope cache_scope(frame);
       // The entry's alloca area, 16-byte aligned, one per nesting depth
       // (std::deque keeps the outer areas in place when it grows), since
       // a helper may run another module (reduce_sum, solver callbacks).
@@ -914,10 +915,7 @@ int32_t JitRunner::run(const Module& m, uint32_t fn,
     }
   }
 #endif
-  if (I.count) {
-    I.interp_runs.fetch_add(1, std::memory_order_relaxed);
-    if (I.stats) totals().interp_runs.fetch_add(1, std::memory_order_relaxed);
-  }
+  I.record_interp_run();
   return interpret(m, fn, frame);
 }
 
@@ -928,13 +926,9 @@ JitDirect JitRunner::direct(uint32_t fwd, uint32_t bwd,
   if (impl_->cpp) {
     const Impl& I = *impl_;
     if (!I.fallback.empty() || I.count || I.cpp->needs_own_data) return d;
-    int fwd_entry = -1, bwd_entry = -1, plain_entry = -1;
-    for (int k = 0; k < STANLI_JIT_FUNCTION_ENTRY_COUNT; ++k) {
-      if (fwd_entry < 0 && I.entry_fn[k] == fwd) fwd_entry = k;
-      if (bwd != kNone && bwd_entry < 0 && I.entry_fn[k] == bwd) bwd_entry = k;
-      if (plain != kNone && plain_entry < 0 && I.entry_fn[k] == plain)
-        plain_entry = k;
-    }
+    const int fwd_entry = I.find_entry(fwd);
+    const int bwd_entry = bwd != kNone ? I.find_entry(bwd) : -1;
+    const int plain_entry = plain != kNone ? I.find_entry(plain) : -1;
     if (fwd_entry < 0 || (bwd != kNone && bwd_entry < 0)) return d;
     // All entries come from one installation, which d.exec records.
     const cppjit::ExecMem* e = I.cpp->current();

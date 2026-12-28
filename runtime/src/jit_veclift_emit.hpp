@@ -544,6 +544,11 @@ class Emitter {
   bool lower_arg(const Op& op);
   bool lower_message(const Op& op, int32_t kind);
   bool lower_target_add(OpId oi, const Op& op);
+  static bool can_inline_elem_math(UnaryOp u, uint32_t aux) noexcept {
+    return u == UnaryOp::Exp || u == UnaryOp::Log || u == UnaryOp::Expm1 ||
+           (u == UnaryOp::Log1p && aux != kLog1pChecked);
+  }
+  mj::Value emit_elem_math(UnaryOp u, mj::Value x);
   mj::Value emit_exp_scalar(mj::Value x);
   mj::Value emit_log1p_tiny(mj::Value x);
   mj::Value emit_log1p_scalar(mj::Value x);

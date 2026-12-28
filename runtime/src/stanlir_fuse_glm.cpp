@@ -92,31 +92,18 @@ FusedGlmGroupIndex build_fused_glm_group_index(const int* J, int64_t N,
 }
 
 const char* glm_family_name(GlmFamily f) {
-  switch (f) {
-    case GlmFamily::BernoulliLogit:
-      return "bernoulli_logit";
-    case GlmFamily::NormalId:
-      return "normal_id";
-    case GlmFamily::PoissonLog:
-      return "poisson_log";
-    case GlmFamily::NegBinomial2Log:
-      return "neg_binomial_2_log";
-  }
-  return "unknown";
+  static constexpr const char* kNames[] = {"bernoulli_logit", "normal_id",
+                                           "poisson_log", "neg_binomial_2_log"};
+  const int idx = static_cast<int>(f);
+  return (idx >= 0 && idx < 4) ? kNames[idx] : "unknown";
 }
 
 const char* glm_function_name(GlmFamily f) {
-  switch (f) {
-    case GlmFamily::BernoulliLogit:
-      return "bernoulli_logit_glm_lpmf";
-    case GlmFamily::NormalId:
-      return "normal_id_glm_lpdf";
-    case GlmFamily::PoissonLog:
-      return "poisson_log_glm_lpmf";
-    case GlmFamily::NegBinomial2Log:
-      return "neg_binomial_2_log_glm_lpmf";
-  }
-  return "unknown";
+  static constexpr const char* kNames[] = {
+      "bernoulli_logit_glm_lpmf", "normal_id_glm_lpdf", "poisson_log_glm_lpmf",
+      "neg_binomial_2_log_glm_lpmf"};
+  const int idx = static_cast<int>(f);
+  return (idx >= 0 && idx < 4) ? kNames[idx] : "unknown";
 }
 
 FusedGlmLayout fused_glm_layout(const int* idata, int64_t n_idata) {
@@ -160,22 +147,18 @@ namespace {
 bool env_on(const char* v) { return v && v[0] != '\0' && v[0] != '0'; }
 
 bool family_of(uint16_t opcode, GlmFamily* f) {
-  switch (opcode) {
-    case OP_BERNOULLI_LOGIT_GLM_LPMF:
-      *f = GlmFamily::BernoulliLogit;
+  static constexpr std::pair<uint16_t, GlmFamily> kTable[] = {
+      {OP_BERNOULLI_LOGIT_GLM_LPMF, GlmFamily::BernoulliLogit},
+      {OP_NORMAL_ID_GLM_LPDF, GlmFamily::NormalId},
+      {OP_POISSON_LOG_GLM_LPMF, GlmFamily::PoissonLog},
+      {OP_NEG_BINOMIAL_2_LOG_GLM_LPMF, GlmFamily::NegBinomial2Log},
+  };
+  for (const auto& [op, fam] : kTable)
+    if (opcode == op) {
+      *f = fam;
       return true;
-    case OP_NORMAL_ID_GLM_LPDF:
-      *f = GlmFamily::NormalId;
-      return true;
-    case OP_POISSON_LOG_GLM_LPMF:
-      *f = GlmFamily::PoissonLog;
-      return true;
-    case OP_NEG_BINOMIAL_2_LOG_GLM_LPMF:
-      *f = GlmFamily::NegBinomial2Log;
-      return true;
-    default:
-      return false;
-  }
+    }
+  return false;
 }
 
 // The GLM op's arguments by role.
@@ -223,6 +206,68 @@ using ir::KernelSite;
 using ir::OpId;
 using ir::OpKind;
 using ir::RegionId;
+
+enum : uint8_t { kIvalPass = 1, kInCone = 2 };
+
+// Exhaustive OpKind classification kept centralized for -Werror=switch-enum.
+uint8_t op_class(OpKind k) {
+  switch (k) {
+    case OpKind::Const:
+    case OpKind::Binary:
+    case OpKind::Ternary:
+    case OpKind::Cast:
+    case OpKind::Extract:
+      return kIvalPass | kInCone;
+    case OpKind::Insert:
+      return kIvalPass | kInCone;
+    case OpKind::Copy:
+    case OpKind::DotRun:
+    case OpKind::CustomVjp:
+    case OpKind::Count_:
+      return 0;
+    case OpKind::Arg:
+    case OpKind::Unary:
+    case OpKind::Cmp:
+    case OpKind::Select:
+    case OpKind::Gather:
+    case OpKind::ScatterAdd:
+    case OpKind::Broadcast:
+    case OpKind::Reshape:
+    case OpKind::Concat:
+    case OpKind::Reduce:
+    case OpKind::CallKernel:
+    case OpKind::For:
+    case OpKind::While:
+    case OpKind::If:
+    case OpKind::Yield:
+    case OpKind::TargetAdd:
+    case OpKind::Reject:
+    case OpKind::FatalError:
+    case OpKind::Print:
+    case OpKind::Rng:
+    case OpKind::TapePushF64:
+    case OpKind::TapePopF64:
+    case OpKind::TapePushBit:
+    case OpKind::TapePopBit:
+    case OpKind::TapePushTrip:
+    case OpKind::TapePopTrip:
+    case OpKind::TapeReadF64:
+    case OpKind::TapeReadBit:
+    case OpKind::TapeReadTrip:
+    case OpKind::AdjAccum:
+    case OpKind::AdjZero:
+    case OpKind::AdjRead:
+    case OpKind::CheckIndex:
+      return kIvalPass;
+  }
+  return 0;
+}
+
+RegionId new_region(ir::Module& m) {
+  const RegionId r{(uint32_t)m.regions.size()};
+  m.regions.emplace_back();
+  return r;
+}
 
 // The values a matched site reads, and how alpha adds its terms.
 struct IrPeel {
@@ -327,79 +372,36 @@ class IrGlmFuser {
       return x >= std::numeric_limits<int32_t>::min() &&
              x <= std::numeric_limits<int32_t>::max();
     };
-    switch (op.kind) {
-      case OpKind::Const: {
-        const double x = m_.pool[op.aux];
-        if (x != std::trunc(x) || !fits((int64_t)x)) return false;
-        *out = (int64_t)x;
-        return true;
-      }
-      case OpKind::Cast: {
-        if ((ir::CastOp)op.sub != ir::CastOp::ToI32) return false;
-        return fval(m_.in(op, 0), iv, n, out, depth + 1);
-      }
-      case OpKind::Extract:
-        if (m_.type(m_.in(op, 0)).elem != Elem::I32) return false;
-        return fval(v, iv, n, out, depth);
-      case OpKind::Binary: {
-        const auto bop = (BinaryOp)op.sub;
-        if (bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
-            bop != BinaryOp::IMul)
-          return false;
-        int64_t a, b;
-        if (!ival(m_.in(op, 0), iv, n, &a, depth + 1) ||
-            !ival(m_.in(op, 1), iv, n, &b, depth + 1))
-          return false;
-        const int64_t r = bop == BinaryOp::IAdd   ? a + b
-                          : bop == BinaryOp::ISub ? a - b
-                                                  : a * b;
-        if (!fits(r)) return false;
-        *out = r;
-        return true;
-      }
-      case OpKind::Arg:
-      case OpKind::Unary:
-      case OpKind::Ternary:
-      case OpKind::Cmp:
-      case OpKind::Select:
-      case OpKind::Insert:
-      case OpKind::Gather:
-      case OpKind::ScatterAdd:
-      case OpKind::Broadcast:
-      case OpKind::Reshape:
-      case OpKind::Concat:
-      case OpKind::Reduce:
-      case OpKind::CallKernel:
-      case OpKind::For:
-      case OpKind::While:
-      case OpKind::If:
-      case OpKind::Yield:
-      case OpKind::TargetAdd:
-      case OpKind::Reject:
-      case OpKind::FatalError:
-      case OpKind::Print:
-      case OpKind::Rng:
-      case OpKind::TapePushF64:
-      case OpKind::TapePopF64:
-      case OpKind::TapePushBit:
-      case OpKind::TapePopBit:
-      case OpKind::TapePushTrip:
-      case OpKind::TapePopTrip:
-      case OpKind::TapeReadF64:
-      case OpKind::TapeReadBit:
-      case OpKind::TapeReadTrip:
-      case OpKind::AdjAccum:
-      case OpKind::AdjZero:
-      case OpKind::AdjRead:
-      case OpKind::CheckIndex:
-        return op.n_in == 1 && ival(m_.in(op, 0), iv, n, out, depth + 1);
-      case OpKind::Copy:
-      case OpKind::DotRun:
-      case OpKind::CustomVjp:
-      case OpKind::Count_:
-        return false;
+    if (op.kind == OpKind::Const) {
+      const double x = m_.pool[op.aux];
+      if (x != std::trunc(x) || !fits((int64_t)x)) return false;
+      *out = (int64_t)x;
+      return true;
     }
-    return false;
+    if (op.kind == OpKind::Cast)
+      return (ir::CastOp)op.sub == ir::CastOp::ToI32 &&
+             fval(m_.in(op, 0), iv, n, out, depth + 1);
+    if (op.kind == OpKind::Extract)
+      return m_.type(m_.in(op, 0)).elem == Elem::I32 &&
+             fval(v, iv, n, out, depth);
+    if (op.kind == OpKind::Binary) {
+      const auto bop = (BinaryOp)op.sub;
+      if (bop != BinaryOp::IAdd && bop != BinaryOp::ISub &&
+          bop != BinaryOp::IMul)
+        return false;
+      int64_t a, b;
+      if (!ival(m_.in(op, 0), iv, n, &a, depth + 1) ||
+          !ival(m_.in(op, 1), iv, n, &b, depth + 1))
+        return false;
+      const int64_t r = bop == BinaryOp::IAdd   ? a + b
+                        : bop == BinaryOp::ISub ? a - b
+                                                : a * b;
+      if (!fits(r)) return false;
+      *out = r;
+      return true;
+    }
+    return (op_class(op.kind) & kIvalPass) != 0 && op.n_in == 1 &&
+           ival(m_.in(op, 0), iv, n, out, depth + 1);
   }
   // A read of a constant vector at an integer index, as an integer.
   bool fval(ValueId v, ValueId iv, int64_t n, int64_t* out, int depth) const {
@@ -442,14 +444,21 @@ class IrGlmFuser {
       if (at[(size_t)t] != t) return false;
     return true;
   }
-  // x[row] for a vector x of length N defined outside the loop.
-  bool row_read(const Body& B, ValueId v, ValueId* x) const {
+  bool extract_in_region(const Body& B, ValueId v, ValueId* c,
+                         ValueId* idx) const {
     const OpId d = def(v);
     if (!d.valid() || op_region_[d.v] != B.region) return false;
     const ir::Op op = m_.op(d);
     if (op.kind != OpKind::Extract || op.n_in != 2) return false;
-    const ValueId c = m_.in(op, 0);
-    if (m_.type(c).rank != 1 || len(c) != B.N || !row_index(B, m_.in(op, 1)))
+    *c = m_.in(op, 0);
+    *idx = m_.in(op, 1);
+    return true;
+  }
+  // x[row] for a vector x of length N defined outside the loop.
+  bool row_read(const Body& B, ValueId v, ValueId* x) const {
+    ValueId c, idx;
+    if (!extract_in_region(B, v, &c, &idx) || m_.type(c).rank != 1 ||
+        len(c) != B.N || !row_index(B, idx))
       return false;
     *x = c;
     return true;
@@ -457,16 +466,12 @@ class IrGlmFuser {
   // r[J[row]] (0-based groups in range), r defined outside the loop.
   bool gather_read(const Body& B, ValueId v, ValueId* r,
                    std::vector<int>* J) const {
-    const OpId d = def(v);
-    if (!d.valid() || op_region_[d.v] != B.region) return false;
-    const ir::Op op = m_.op(d);
-    if (op.kind != OpKind::Extract || op.n_in != 2) return false;
-    const ValueId c = m_.in(op, 0);
-    if (m_.type(c).rank != 1 || m_.type(c).elem != Elem::F64 ||
-        !outside(c, B.region) || len(c) < 1)
+    ValueId c, idx;
+    if (!extract_in_region(B, v, &c, &idx) || m_.type(c).rank != 1 ||
+        m_.type(c).elem != Elem::F64 || !outside(c, B.region) || len(c) < 1)
       return false;
     std::vector<int64_t> at;
-    if (!index_values(B, m_.in(op, 1), &at)) return false;
+    if (!index_values(B, idx, &at)) return false;
     J->resize((size_t)B.N);
     for (int64_t t = 0; t < B.N; ++t) {
       if (at[(size_t)t] < 0 || at[(size_t)t] >= len(c)) return false;
@@ -505,22 +510,31 @@ class IrGlmFuser {
     ValueId v, a, b;  // Leaf: v; Prod: a * b
     int lhs = -1, rhs = -1;
   };
-  int parse(const Body& B, ValueId v, std::vector<Node>* nodes,
-            int depth = 0) const {
+  int parse_sum_node(const Body* B, ValueId v, int64_t N,
+                     std::vector<Node>* nodes, int depth = 0) const {
     Node nd;
     nd.v = v;
     const OpId d = def(v);
-    const bool here =
-        d.valid() && op_region_[d.v] == B.region && len(v) == 1 && depth < 4;
+    const bool here = d.valid() && depth < 4 &&
+                      (B ? (op_region_[d.v] == B->region && len(v) == 1)
+                         : (len(v) == N && m_.type(v).elem == Elem::F64 &&
+                            (depth == 0 || uses_[v.v] == 1)));
     if (here) {
       const ir::Op op = m_.op(d);
-      if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add) {
+      const BinaryOp bop =
+          B ? ((op.kind == OpKind::Binary) ? (BinaryOp)op.sub : BinaryOp::Pow)
+            : binary_of(op);
+      const bool is_fma =
+          op.kind == OpKind::Ternary &&
+          (ir::TernaryOp)op.sub == ir::TernaryOp::Fma &&
+          (B ? op.aux == ir::kFmaContracted
+             : ((op.aux & ~ir::kFmaContracted) == 0 && len(m_.in(op, 0)) == N &&
+                len(m_.in(op, 1)) <= N));
+      if (bop == BinaryOp::Add) {
         nd.kind = Node::Sum;
-        nd.lhs = parse(B, m_.in(op, 0), nodes, depth + 1);
-        nd.rhs = parse(B, m_.in(op, 1), nodes, depth + 1);
-      } else if (op.kind == OpKind::Ternary &&
-                 (ir::TernaryOp)op.sub == ir::TernaryOp::Fma &&
-                 op.aux == ir::kFmaContracted) {
+        nd.lhs = parse_sum_node(B, m_.in(op, 0), N, nodes, depth + 1);
+        nd.rhs = parse_sum_node(B, m_.in(op, 1), N, nodes, depth + 1);
+      } else if (is_fma) {
         Node prod;
         prod.kind = Node::Prod;
         prod.v = v;
@@ -529,9 +543,8 @@ class IrGlmFuser {
         nodes->push_back(prod);
         nd.kind = Node::Sum;
         nd.lhs = (int)nodes->size() - 1;
-        nd.rhs = parse(B, m_.in(op, 2), nodes, depth + 1);
-      } else if (op.kind == OpKind::Binary &&
-                 (BinaryOp)op.sub == BinaryOp::Mul) {
+        nd.rhs = parse_sum_node(B, m_.in(op, 2), N, nodes, depth + 1);
+      } else if (bop == BinaryOp::Mul) {
         nd.kind = Node::Prod;
         nd.a = m_.in(op, 0);
         nd.b = m_.in(op, 1);
@@ -540,16 +553,56 @@ class IrGlmFuser {
     nodes->push_back(nd);
     return (int)nodes->size() - 1;
   }
+  template <typename IsBaseFn, typename IsTermFn>
+  bool match_peel_sum(const std::vector<Node>& nodes, const Node& rt,
+                      IsBaseFn&& is_base, IsTermFn&& is_term, IrPeel* Q) const {
+    for (int s = 0; s < 2; ++s) {
+      const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
+      const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
+      const IrPeel init_q = *Q;
+      if (is_base(x)) {
+        Q->base = x.v;
+        // B + T1, or B + (T1 + T2).
+        if (is_term(t, Q, 0)) {
+          Q->n_gathers = 1;
+          return true;
+        }
+        if (t.kind == Node::Sum && is_term(nodes[(size_t)t.lhs], Q, 0) &&
+            is_term(nodes[(size_t)t.rhs], Q, 1)) {
+          Q->n_gathers = 2;
+          Q->grouped = true;
+          return true;
+        }
+      } else if (x.kind == Node::Sum && is_term(t, Q, 1)) {
+        // (B + T1) + T2.
+        for (int u = 0; u < 2; ++u) {
+          const Node& xm = nodes[(size_t)(u ? x.rhs : x.lhs)];
+          const Node& xt = nodes[(size_t)(u ? x.lhs : x.rhs)];
+          if (is_base(xm) && is_term(xt, Q, 0)) {
+            Q->base = xm.v;
+            Q->n_gathers = 2;
+            return true;
+          }
+        }
+      }
+      *Q = init_q;
+    }
+    return false;
+  }
+  void peel_alpha(ValueId alpha, int64_t N, IrPeel* P) const {
+    if (!peel_loop(alpha, N, P) && !peel_vector(alpha, N, P)) {
+      *P = IrPeel{};
+      P->base = alpha;
+    }
+    peel_scalar_add(N, P);
+  }
   bool is_mu(const Body& B, const Node& n) const {
     ValueId x;
     return n.kind == Node::Leaf && row_read_carried(B, n.v, &x);
   }
   bool row_read_carried(const Body& B, ValueId v, ValueId* x) const {
-    const OpId d = def(v);
-    if (!d.valid() || op_region_[d.v] != B.region) return false;
-    const ir::Op op = m_.op(d);
-    if (op.kind != OpKind::Extract || op.n_in != 2 || m_.in(op, 0) != B.mu ||
-        !row_index(B, m_.in(op, 1)))
+    ValueId c, idx;
+    if (!extract_in_region(B, v, &c, &idx) || c != B.mu || !row_index(B, idx))
       return false;
     *x = B.mu;
     return true;
@@ -596,106 +649,35 @@ class IrGlmFuser {
         !row_index(B, m_.in(iop, 1)) || uses_[B.mu.v] != 2)
       return false;
     std::vector<Node> nodes;
-    const int root = parse(B, m_.in(iop, 2), &nodes);
+    const int root = parse_sum_node(&B, m_.in(iop, 2), 1, &nodes);
     const Node& rt = nodes[(size_t)root];
     if (rt.kind != Node::Sum) return false;
     IrPeel Q;
-    Q.base = init;
     Q.loop = fo;
-    bool ok = false;
-    for (int s = 0; s < 2 && !ok; ++s) {
-      const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
-      const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
-      if (is_mu(B, x)) {
-        // B + T1, or B + (T1 + T2).
-        if (term_node(B, t, &Q, 0)) {
-          Q.n_gathers = 1;
-          ok = true;
-        } else if (t.kind == Node::Sum &&
-                   term_node(B, nodes[(size_t)t.lhs], &Q, 0) &&
-                   term_node(B, nodes[(size_t)t.rhs], &Q, 1)) {
-          Q.n_gathers = 2;
-          Q.grouped = true;
-          ok = true;
-        }
-      } else if (x.kind == Node::Sum && term_node(B, t, &Q, 1)) {
-        // (B + T1) + T2.
-        for (int u = 0; u < 2 && !ok; ++u) {
-          const Node& xm = nodes[(size_t)(u ? x.rhs : x.lhs)];
-          const Node& xt = nodes[(size_t)(u ? x.lhs : x.rhs)];
-          if (is_mu(B, xm) && term_node(B, xt, &Q, 0)) {
-            Q.n_gathers = 2;
-            ok = true;
-          }
-        }
-      }
-    }
-    if (!ok) return false;
+    if (!match_peel_sum(
+            nodes, rt, [&](const Node& x) { return is_mu(B, x); },
+            [&](const Node& t, IrPeel* out, int k) {
+              return term_node(B, t, out, k);
+            },
+            &Q))
+      return false;
+    Q.base = init;
     // Every op of the body feeds the Insert, or is an index check that
     // cannot fail; nothing else (no effect, no other result) may go.
-    struct OpIdSet {
-      enum : uint32_t { kEmpty = UINT32_MAX };
-      std::vector<uint32_t> slots;
-      size_t count = 0;
-
-      explicit OpIdSet(size_t expected) {
-        size_t cap = 16;
-        while (cap < expected * 2) cap <<= 1;
-        slots.assign(cap, kEmpty);
-      }
-
-      static size_t mix(uint32_t k) {
-        k ^= k >> 16;
-        k *= 0x7feb352du;
-        k ^= k >> 15;
-        k *= 0x846ca68bu;
-        k ^= k >> 16;
-        return k;
-      }
-
-      void rehash(size_t new_cap) {
-        std::vector<uint32_t> next(new_cap, kEmpty);
-        const size_t mask = new_cap - 1;
-        for (uint32_t k : slots) {
-          if (k == kEmpty) continue;
-          size_t i = mix(k) & mask;
-          while (next[i] != kEmpty) i = (i + 1) & mask;
-          next[i] = k;
-        }
-        slots.swap(next);
-      }
-
-      bool insert(uint32_t k) {
-        if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2);
-        const size_t mask = slots.size() - 1;
-        size_t i = mix(k) & mask;
-        while (slots[i] != kEmpty) {
-          if (slots[i] == k) return false;
-          i = (i + 1) & mask;
-        }
-        slots[i] = k;
-        ++count;
-        return true;
-      }
-
-      bool contains(uint32_t k) const {
-        const size_t mask = slots.size() - 1;
-        size_t i = mix(k) & mask;
-        while (slots[i] != kEmpty) {
-          if (slots[i] == k) return true;
-          i = (i + 1) & mask;
-        }
-        return false;
-      }
-    };
-    OpIdSet cone(R.ops.size() + 8);
+    if (cone_mark_.size() < m_.num_ops()) cone_mark_.assign(m_.num_ops(), 0);
+    if (++cone_gen_ == 0) {
+      std::fill(cone_mark_.begin(), cone_mark_.end(), 0);
+      cone_gen_ = 1;
+    }
+    const uint32_t gen = cone_gen_;
     std::vector<ValueId> stack{m_.in(y, 0)};
     while (!stack.empty()) {
       const ValueId v = stack.back();
       stack.pop_back();
       const OpId d = def(v);
-      if (!d.valid() || op_region_[d.v] != B.region || !cone.insert(d.v))
+      if (!d.valid() || op_region_[d.v] != B.region || cone_mark_[d.v] == gen)
         continue;
+      cone_mark_[d.v] = gen;
       const ir::Op o = m_.op(d);
       for (int k = 0; k < o.n_in; ++k) stack.push_back(m_.in(o, k));
     }
@@ -710,54 +692,9 @@ class IrGlmFuser {
           if (i < 1 || i > (int64_t)o.aux) return false;
         continue;
       }
-      if (!cone.contains(oi.v) || o.n_regions != 0) return false;
-      switch (o.kind) {
-        case OpKind::Const:
-        case OpKind::Binary:
-        case OpKind::Ternary:
-        case OpKind::Cast:
-        case OpKind::Extract:
-        case OpKind::Insert:
-          break;
-        case OpKind::Arg:
-        case OpKind::Unary:
-        case OpKind::Cmp:
-        case OpKind::Select:
-        case OpKind::Gather:
-        case OpKind::ScatterAdd:
-        case OpKind::Broadcast:
-        case OpKind::Reshape:
-        case OpKind::Concat:
-        case OpKind::Reduce:
-        case OpKind::CallKernel:
-        case OpKind::For:
-        case OpKind::While:
-        case OpKind::If:
-        case OpKind::Yield:
-        case OpKind::TargetAdd:
-        case OpKind::Reject:
-        case OpKind::FatalError:
-        case OpKind::Print:
-        case OpKind::Rng:
-        case OpKind::TapePushF64:
-        case OpKind::TapePopF64:
-        case OpKind::TapePushBit:
-        case OpKind::TapePopBit:
-        case OpKind::TapePushTrip:
-        case OpKind::TapePopTrip:
-        case OpKind::TapeReadF64:
-        case OpKind::TapeReadBit:
-        case OpKind::TapeReadTrip:
-        case OpKind::AdjAccum:
-        case OpKind::AdjZero:
-        case OpKind::AdjRead:
-        case OpKind::Copy:
-        case OpKind::CheckIndex:
-        case OpKind::DotRun:
-        case OpKind::CustomVjp:
-        case OpKind::Count_:
-          return false;
-      }
+      if (cone_mark_[oi.v] != gen || o.n_regions != 0 ||
+          (op_class(o.kind) & kInCone) == 0)
+        return false;
     }
     *P = std::move(Q);
     return true;
@@ -775,49 +712,7 @@ class IrGlmFuser {
   }
 
   // The vector form of the same alpha, as lowering writes brms's loop when
-  // it lifts it to whole vectors: Add (or Fma) of the base and terms
-  // Gather(r, J) or Gather(r, J) * Z, where J is a constant index vector of
-  // length N in range for r, and Z is a vector of length N or a scalar.
-  // Fast mode's pass_fuse_fma may have turned a product and its sum into
-  // one Fma. Every value between alpha and its leaves must have no other
-  // reader, so that the fused site replaces all of them.
-  int parse_vec(ValueId v, int64_t N, std::vector<Node>* nodes,
-                int depth = 0) const {
-    Node nd;
-    nd.v = v;
-    const OpId d = def(v);
-    const bool here = d.valid() && len(v) == N && depth < 4 &&
-                      m_.type(v).elem == Elem::F64 &&
-                      (depth == 0 || uses_[v.v] == 1);
-    if (here) {
-      const ir::Op op = m_.op(d);
-      const BinaryOp bop = binary_of(op);
-      if (bop == BinaryOp::Add) {
-        nd.kind = Node::Sum;
-        nd.lhs = parse_vec(m_.in(op, 0), N, nodes, depth + 1);
-        nd.rhs = parse_vec(m_.in(op, 1), N, nodes, depth + 1);
-      } else if (op.kind == OpKind::Ternary &&
-                 (ir::TernaryOp)op.sub == ir::TernaryOp::Fma &&
-                 (op.aux & ~ir::kFmaContracted) == 0 &&
-                 len(m_.in(op, 0)) == N && len(m_.in(op, 1)) <= N) {
-        Node prod;
-        prod.kind = Node::Prod;
-        prod.v = v;
-        prod.a = m_.in(op, 0);
-        prod.b = m_.in(op, 1);
-        nodes->push_back(prod);
-        nd.kind = Node::Sum;
-        nd.lhs = (int)nodes->size() - 1;
-        nd.rhs = parse_vec(m_.in(op, 2), N, nodes, depth + 1);
-      } else if (bop == BinaryOp::Mul) {
-        nd.kind = Node::Prod;
-        nd.a = m_.in(op, 0);
-        nd.b = m_.in(op, 1);
-      }
-    }
-    nodes->push_back(nd);
-    return (int)nodes->size() - 1;
-  }
+  // it lifts it to whole vectors (see parse_sum_node).
   // Gather(r, J) of length N: r a real vector, J constant and in range.
   bool gather_vec(ValueId v, int64_t N, ValueId* r, std::vector<int>* J) const {
     const OpId d = def(v);
@@ -879,7 +774,7 @@ class IrGlmFuser {
   bool peel_vector(ValueId alpha, int64_t N, IrPeel* P) const {
     if (len(alpha) != N || uses_[alpha.v] != 1) return false;
     std::vector<Node> nodes;
-    const int root = parse_vec(alpha, N, &nodes);
+    const int root = parse_sum_node(nullptr, alpha, N, &nodes);
     const Node& rt = nodes[(size_t)root];
     IrPeel Q;
     if (rt.kind != Node::Sum) {
@@ -893,38 +788,15 @@ class IrGlmFuser {
       }
       return false;
     }
-    for (int s = 0; s < 2; ++s) {
-      const Node& x = nodes[(size_t)(s ? rt.rhs : rt.lhs)];
-      const Node& t = nodes[(size_t)(s ? rt.lhs : rt.rhs)];
-      Q = IrPeel{};
-      if (vbase(nodes, x, N)) {
-        Q.base = x.v;
-        // B + T1, or B + (T1 + T2).
-        if (vterm(t, N, &Q, 0)) {
-          Q.n_gathers = 1;
-        } else if (t.kind == Node::Sum &&
-                   vterm(nodes[(size_t)t.lhs], N, &Q, 0) &&
-                   vterm(nodes[(size_t)t.rhs], N, &Q, 1)) {
-          Q.n_gathers = 2;
-          Q.grouped = true;
-        }
-      } else if (x.kind == Node::Sum && vterm(t, N, &Q, 1)) {
-        // (B + T1) + T2.
-        for (int u = 0; u < 2 && Q.n_gathers == 0; ++u) {
-          const Node& xm = nodes[(size_t)(u ? x.rhs : x.lhs)];
-          const Node& xt = nodes[(size_t)(u ? x.lhs : x.rhs)];
-          if (vbase(nodes, xm, N) && vterm(xt, N, &Q, 0)) {
-            Q.base = xm.v;
-            Q.n_gathers = 2;
-          }
-        }
-      }
-      if (Q.n_gathers > 0) {
-        *P = std::move(Q);
-        return true;
-      }
-    }
-    return false;
+    if (!match_peel_sum(
+            nodes, rt, [&](const Node& x) { return vbase(nodes, x, N); },
+            [&](const Node& t, IrPeel* out, int k) {
+              return vterm(t, N, out, k);
+            },
+            &Q))
+      return false;
+    *P = std::move(Q);
+    return true;
   }
 
   // A base of length N that is one Add of a vector and a scalar, read
@@ -1086,9 +958,7 @@ class IrGlmFuser {
   }
 
   bool is_plain_add(const ir::Op& op) const {
-    return op.n_in == 2 && op.n_out == 1 && op.n_regions == 0 &&
-           op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
-           op.law == 0;
+    return binary_of(op) == BinaryOp::Add && op.law == 0;
   }
 
   // Matches a single-use linear predictor `root` of length `N` whose exact
@@ -1191,6 +1061,8 @@ class IrGlmFuser {
   std::vector<RegionId> val_region_, op_region_, region_parent_;
   std::vector<uint32_t> uses_;
   std::vector<OpId> order_;
+  mutable std::vector<uint32_t> cone_mark_;
+  mutable uint32_t cone_gen_ = 0;
   int lifted_ = 0;
 };
 
@@ -1259,11 +1131,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
       if (m_.type(t).elem != Elem::F64 || (len(t) != 1 && len(t) != N))
         return false;
       alpha_var = m_.type(t).has(ir::kStaticVar);
-      if (!peel_loop(t, N, &P) && !peel_vector(t, N, &P)) {
-        P = IrPeel{};
-        P.base = t;
-      }
-      peel_scalar_add(N, &P);
+      peel_alpha(t, N, &P);
       if ((P.base.v != ir::kNone && !finite_if_data(P.base)) ||
           (P.a.v != ir::kNone && !finite_if_data(P.a)))
         return false;
@@ -1356,11 +1224,7 @@ bool IrGlmFuser::fuse_one(OpId oi) {
     return false;
 
   IrPeel P;
-  if (!peel_loop(alpha, N, &P) && !peel_vector(alpha, N, &P)) {
-    P = IrPeel{};
-    P.base = alpha;
-  }
-  peel_scalar_add(N, &P);
+  peel_alpha(alpha, N, &P);
 
   const ValueId y_val = A.y >= 0 ? m_.in(glm, A.y) : ValueId{};
   const ValueId aux_val = A.aux >= 0 ? m_.in(glm, A.aux) : ValueId{};
@@ -1400,8 +1264,7 @@ bool IrGlmFuser::emit_fused(OpId oi, const KernelSite& site, GlmFamily family,
     return d.valid() &&
            (m_.op(d).kind == OpKind::Arg || m_.op(d).kind == OpKind::Const);
   };
-  const RegionId tmp{(uint32_t)m_.regions.size()};
-  m_.regions.emplace_back();
+  const RegionId tmp = new_region(m_);
   Builder b(m_);
   b.set_region(tmp);
   const ValueId base_val =
@@ -1641,10 +1504,7 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
     if (it.second) groups.emplace_back();
     groups[it.first->second].push_back(r);
   }
-  const RegionId at_cat{(uint32_t)m_.regions.size()};
-  m_.regions.emplace_back();
-  const RegionId at_ta{(uint32_t)m_.regions.size()};
-  m_.regions.emplace_back();
+  const RegionId at_cat = new_region(m_), at_ta = new_region(m_);
   Builder b(m_);
   const auto give_up = [&] {
     m_.region(at_cat).ops.clear();

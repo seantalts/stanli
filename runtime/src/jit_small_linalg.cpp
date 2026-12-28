@@ -4,6 +4,7 @@
 // spd_solve_*_fwd, qr_solve_fwd) to veclift::blas::small, and keeps Stan-
 // specific reverse-mode AD pullbacks and multi_normal_cholesky_lpdf forward
 // + partials here so standalone veclift stays Stan-free.
+#include <stanli/block_math_prim.hpp>
 #include <stanli/jit_env.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/stanli_jit.h>
@@ -896,7 +897,8 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   if (rc != 0) return rc;
   if (!propto || (mask & 4u)) {
     double log_det = 0.0;
-    for (int64_t i = 0; i < n; ++i) log_det += std::log(l[i + i * n]);
+    for (int64_t i = 0; i < n; ++i)
+      log_det += block_math::log_scalar(l[i + i * n]);
     logp -= log_det;
   }
   logp += quad;

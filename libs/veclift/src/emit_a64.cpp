@@ -25,53 +25,16 @@ using a64::VS;
 using a64::ZR;
 
 a64::Cond int_cond(Cond c) {
-  switch (c) {
-    case Cond::Eq:
-      return EQ;
-    case Cond::Ne:
-      return NE;
-    case Cond::Lt:
-      return LT;
-    case Cond::Le:
-      return LE;
-    case Cond::Gt:
-      return GT;
-    case Cond::Ge:
-      return GE;
-    case Cond::Ult:
-      return LO;
-    case Cond::Ule:
-      return LS;
-    case Cond::Ugt:
-      return HI;
-    case Cond::Uge:
-      return HS;
-    default:
-      return AL;
-  }
+  static_assert((int)Cond::Uno == 11, "cond order");
+  static const a64::Cond kMap[] = {EQ, NE, LT, LE, GT, GE,
+                                   LO, LS, HI, HS, AL, AL};
+  return (unsigned)c <= (unsigned)Cond::Uno ? kMap[(int)c] : AL;
 }
 // After fcmp: unordered sets C and V.
 a64::Cond fp_cond(Cond c) {
-  switch (c) {
-    case Cond::Eq:
-      return EQ;
-    case Cond::Ne:
-      return NE;
-    case Cond::Lt:
-      return MI;
-    case Cond::Le:
-      return LS;
-    case Cond::Gt:
-      return GT;
-    case Cond::Ge:
-      return GE;
-    case Cond::Ord:
-      return VC;
-    case Cond::Uno:
-      return VS;
-    default:
-      return AL;
-  }
+  static const a64::Cond kMap[] = {EQ, NE, MI, LS, GT, GE,
+                                   AL, AL, AL, AL, VC, VS};
+  return (unsigned)c <= (unsigned)Cond::Uno ? kMap[(int)c] : AL;
 }
 
 class A64Emitter final : public Emitter {
@@ -264,6 +227,12 @@ class A64Emitter final : public Emitter {
     if (!as_.mem_imm(sz, load, t, kFarBase, off & 0xFFF))
       as_.fail("misaligned frame slot");
   }
+  void mem_disp(int sz, bool load, int r, int base, int32_t disp, int tmp) {
+    if (!as_.mem_imm(sz, load, r, base, disp)) {
+      as_.mov_imm(tmp, (uint64_t)(int64_t)disp);
+      as_.mem_reg(sz, load, r, base, tmp, false);
+    }
+  }
   static constexpr int kFarBase = 30;  // x30 (lr), see mem()
   void fconst(int d, uint64_t bits);
   // d = sp + off (an alloca's address), with no other register: an offset
@@ -329,57 +298,22 @@ void A64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool x) {
     return W(id, d);
   }
   if (t == Type::I32 || t == Type::I64) {
+    static_assert((int)Op::Ashr - (int)Op::Add == 9, "bin op order");
+    using BinFn = void (Asm::*)(bool, int, int, int);
+    static const BinFn kInt[] = {&Asm::add,  &Asm::sub, &Asm::mul, &Asm::sdiv,
+                                 &Asm::and_, &Asm::orr, &Asm::eor, &Asm::lslv,
+                                 &Asm::lsrv, &Asm::asrv};
     const int a = G(in.a, 0), b = G(in.b, 1), d = D(id, 0);
-    switch (in.op) {
-      case Op::Add:
-        as_.add(x, d, a, b);
-        break;
-      case Op::Sub:
-        as_.sub(x, d, a, b);
-        break;
-      case Op::Mul:
-        as_.mul(x, d, a, b);
-        break;
-      case Op::Div:
-        as_.sdiv(x, d, a, b);
-        break;
-      case Op::And:
-        as_.and_(x, d, a, b);
-        break;
-      case Op::Or:
-        as_.orr(x, d, a, b);
-        break;
-      case Op::Xor:
-        as_.eor(x, d, a, b);
-        break;
-      case Op::Shl:
-        as_.lslv(x, d, a, b);
-        break;
-      case Op::Lshr:
-        as_.lsrv(x, d, a, b);
-        break;
-      default:
-        as_.asrv(x, d, a, b);
-        break;
-    }
+    (as_.*kInt[(int)in.op - (int)Op::Add])(x, d, a, b);
     return W(id, d);
   }
   if (t == Type::F64) {
+    static_assert((int)Op::Div - (int)Op::Add == 3, "fp bin op order");
+    using FBinFn = void (Asm::*)(int, int, int);
+    static const FBinFn kF64[] = {&Asm::fadd, &Asm::fsub, &Asm::fmul,
+                                  &Asm::fdiv};
     const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
-    switch (in.op) {
-      case Op::Add:
-        as_.fadd(d, a, b);
-        break;
-      case Op::Sub:
-        as_.fsub(d, a, b);
-        break;
-      case Op::Mul:
-        as_.fmul(d, a, b);
-        break;
-      default:
-        as_.fdiv(d, a, b);
-        break;
-    }
+    (as_.*kF64[(int)in.op - (int)Op::Add])(d, a, b);
     return W(id, d);
   }
   const int a = F(in.a, 0), d = D(id, 1);
@@ -393,32 +327,16 @@ void A64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool x) {
       as_.ushr_2d(d, a, s);
     return W(id, d);
   }
+  static_assert((int)Op::Xor - (int)Op::Add == 6, "vec bin op order");
   const int b = F(in.b, 1);
-  uint32_t op = 0;
-  switch (in.op) {
-    case Op::Add:
-      op = t == Type::F64V ? Asm::VFADD : Asm::VADD;
-      break;
-    case Op::Sub:
-      op = t == Type::F64V ? Asm::VFSUB : Asm::VSUB;
-      break;
-    case Op::Mul:
-      op = Asm::VFMUL;
-      break;
-    case Op::Div:
-      op = Asm::VFDIV;
-      break;
-    case Op::And:
-      op = Asm::VAND;
-      break;
-    case Op::Or:
-      op = Asm::VORR;
-      break;
-    default:
-      op = Asm::VEOR;
-      break;
-  }
-  as_.rrr(op, d, a, b);
+  const uint32_t kVec[] = {t == Type::F64V ? Asm::VFADD : Asm::VADD,
+                           t == Type::F64V ? Asm::VFSUB : Asm::VSUB,
+                           Asm::VFMUL,
+                           Asm::VFDIV,
+                           Asm::VAND,
+                           Asm::VORR,
+                           Asm::VEOR};
+  as_.rrr(kVec[(int)in.op - (int)Op::Add], d, a, b);
   return W(id, d);
 }
 
@@ -428,36 +346,14 @@ void A64Emitter::emit_unary(uint32_t id, const Inst& in, Type t, bool x) {
     as_.neg(x, d, a);
     return W(id, d);
   }
-  const bool v = t == Type::F64V;
+  static_assert((int)Op::RoundEven - (int)Op::Neg == 7, "unary op order");
+  static const uint32_t kUnary[][2] = {
+      {Asm::FNEG, Asm::VFNEG},     {Asm::FABS, Asm::VFABS},
+      {Asm::FSQRT, Asm::VFSQRT},   {Asm::FRINTM, Asm::VFRINTM},
+      {Asm::FRINTP, Asm::VFRINTP}, {Asm::FRINTZ, Asm::VFRINTZ},
+      {Asm::FRINTA, Asm::VFRINTA}, {Asm::FRINTN, Asm::VFRINTN}};
   const int a = F(in.a, 0), d = D(id, 1);
-  uint32_t op = 0;
-  switch (in.op) {
-    case Op::Neg:
-      op = v ? +Asm::VFNEG : +Asm::FNEG;
-      break;
-    case Op::Abs:
-      op = v ? +Asm::VFABS : +Asm::FABS;
-      break;
-    case Op::Sqrt:
-      op = v ? +Asm::VFSQRT : +Asm::FSQRT;
-      break;
-    case Op::Floor:
-      op = v ? +Asm::VFRINTM : +Asm::FRINTM;
-      break;
-    case Op::Ceil:
-      op = v ? +Asm::VFRINTP : +Asm::FRINTP;
-      break;
-    case Op::Trunc:
-      op = v ? +Asm::VFRINTZ : +Asm::FRINTZ;
-      break;
-    case Op::Round:
-      op = v ? +Asm::VFRINTA : +Asm::FRINTA;
-      break;
-    default:
-      op = v ? +Asm::VFRINTN : +Asm::FRINTN;
-      break;
-  }
-  as_.f1(op, d, a);
+  as_.f1(kUnary[(int)in.op - (int)Op::Neg][t == Type::F64V], d, a);
   return W(id, d);
 }
 
@@ -586,11 +482,7 @@ void A64Emitter::emit_mem_op(uint32_t id, const Inst& in) {
       as_.mem_imm(sz, load, r, scratch(0, 0), 0);
     }
   } else {
-    const int32_t off = (int32_t)in.b;
-    if (!as_.mem_imm(sz, load, r, base, off)) {
-      as_.mov_imm(scratch(0, 1), (uint64_t)(int64_t)off);
-      as_.mem_reg(sz, load, r, base, scratch(0, 1), false);
-    }
+    mem_disp(sz, load, r, base, (int32_t)in.b, scratch(0, 1));
   }
   if (load) W(id, r);
 }
@@ -608,22 +500,16 @@ void A64Emitter::emit_vgather(uint32_t id, const Inst& in, Type t) {
   const int gtmp = scratch(0, 1);
   const int gdisp = scratch(0, 2);
   const int ftmp = scratch(1, 2);
+  const bool is_f = t == Type::F64V;
   for (int l = 0; l < t_.lanes; ++l) {
     as_.umov(gtmp, idx, l);
     as_.add_lsl(gtmp, base, gtmp, in.aux);
-    if (t == Type::F64V) {
-      if (!as_.mem_imm(Asm::D8, true, ftmp, gtmp, disp)) {
-        as_.mov_imm(gdisp, (uint64_t)(int64_t)disp);
-        as_.mem_reg(Asm::D8, true, ftmp, gtmp, gdisp, false);
-      }
+    mem_disp(is_f ? Asm::D8 : Asm::X8, true, is_f ? ftmp : gtmp, gtmp, disp,
+             gdisp);
+    if (is_f)
       as_.ins_elem(dst, l, ftmp, 0);
-    } else {
-      if (!as_.mem_imm(Asm::X8, true, gtmp, gtmp, disp)) {
-        as_.mov_imm(gdisp, (uint64_t)(int64_t)disp);
-        as_.mem_reg(Asm::X8, true, gtmp, gtmp, gdisp, false);
-      }
+    else
       as_.ins_x(dst, l, gtmp);
-    }
   }
   return W(id, dst);
 }
