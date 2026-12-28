@@ -759,48 +759,59 @@ void gp_cov_bwd(KernelCtx& ctx) {
     dist_ptr = need_dist ? st.dist.data() : nullptr;
   }
 
-  const double* out = ctx.out.data;
-  const double* adj = ctx.out_adj_vec.data;
+  const double* __restrict out = ctx.out.data;
+  const double* __restrict adj = ctx.out_adj_vec.data;
   double covariance_sum = 0.0;
   double rho_accum = 0.0;
+  constexpr int64_t kBlock = 10;
+  auto bwd_blocks = [&](auto&& body) {
+    size_t p = 0;
+    for (int64_t jb = 0; jb < n; jb += kBlock) {
+      const int64_t j_end = std::min(n, jb + kBlock);
+      for (int64_t ib = jb; ib < n; ib += kBlock) {
+        const int64_t i_end = std::min(n, ib + kBlock);
+        for (int64_t j = jb; j < j_end; ++j) {
+          const double* __restrict out_j = out + j * n;
+          const double* __restrict adj_j = adj + j * n;
+          double col_cov = 0.0, col_rho = 0.0;
+          for (int64_t i = std::max(ib, j + 1); i < i_end; ++i, ++p) {
+            const double k_ij = out_j[i];
+            const double weighted = k_ij * (adj[i * n + j] + adj_j[i]);
+            col_cov += weighted;
+            body(p, k_ij, weighted, col_rho);
+          }
+          covariance_sum += col_cov;
+          rho_accum += col_rho;
+        }
+      }
+    }
+  };
   if (mode.family == kGpExpQuad) {
-    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
-      const double seed = adj[i * n + j] + adj[j * n + i];
-      const double weighted = out[j * n + i] * seed;
-      rho_accum += weighted * d2_ptr[p];
-      covariance_sum += weighted;
-    });
+    const double* __restrict d2 = d2_ptr;
+    bwd_blocks(
+        [&](size_t p, double, double w, double& cr) { cr += w * d2[p]; });
     rho_accum /= (rho * rho * rho);
   } else if (mode.family == kGpExponential) {
-    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
-      const double seed = adj[i * n + j] + adj[j * n + i];
-      const double weighted = out[j * n + i] * seed;
-      rho_accum += weighted * dist_ptr[p];
-      covariance_sum += weighted;
-    });
+    const double* __restrict dp = dist_ptr;
+    bwd_blocks(
+        [&](size_t p, double, double w, double& cr) { cr += w * dp[p]; });
     rho_accum /= (rho * rho);
   } else if (mode.family == kGpMatern32) {
+    const double* __restrict dp = dist_ptr;
     const double scale = std::sqrt(3.0) / rho;
-    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
-      const double seed = adj[i * n + j] + adj[j * n + i];
-      const double k_ij = out[j * n + i];
-      const double weighted = k_ij * seed;
-      covariance_sum += weighted;
-      const double r = scale * dist_ptr[p];
-      if (r > 0.0 && k_ij > 0.0) rho_accum += weighted * (r * r / (1.0 + r));
+    bwd_blocks([&](size_t p, double k_ij, double w, double& cr) {
+      const double r = scale * dp[p];
+      if (r > 0.0 && k_ij > 0.0) cr += w * (r * r / (1.0 + r));
     });
     rho_accum /= rho;
   } else {
+    const double* __restrict dp = dist_ptr;
     const double scale = std::sqrt(5.0) / rho;
-    for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
-      const double seed = adj[i * n + j] + adj[j * n + i];
-      const double k_ij = out[j * n + i];
-      const double weighted = k_ij * seed;
-      covariance_sum += weighted;
-      const double r = scale * dist_ptr[p];
+    bwd_blocks([&](size_t p, double k_ij, double w, double& cr) {
+      const double r = scale * dp[p];
       if (r > 0.0 && k_ij > 0.0) {
         const double r2 = r * r;
-        rho_accum += weighted * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));
+        cr += w * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));
       }
     });
     rho_accum /= rho;
