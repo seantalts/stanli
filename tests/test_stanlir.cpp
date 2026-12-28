@@ -6228,6 +6228,21 @@ void test_block_op_traits_and_plan() {
               b.constant(0.0));
         },
         idx_data);
+
+    // NaN/Inf constants in Select/Copy must be rejected before float->int64
+    // casts in int_const / irange_of during JIT compilation.
+    run_iops(
+        "traits_iops nan_const_select",
+        [](Builder& b, ValueId, ValueId a, ValueId) {
+          const ValueId nan_c =
+              b.constant(std::numeric_limits<double>::quiet_NaN());
+          const ValueId inf_c =
+              b.constant(std::numeric_limits<double>::infinity());
+          const ValueId cond = b.cmp(CmpOp::Lt, a, b.constant(10.0));
+          const ValueId picked = b.select(cond, a, nan_c);
+          return b.select(cond, picked, b.select(cond, inf_c, b.constant(0.0)));
+        },
+        idx_data);
   }
 
   // 5. Throwing / checked ops remain rejected by plan_block_loop.

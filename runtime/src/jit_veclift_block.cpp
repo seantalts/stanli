@@ -706,7 +706,7 @@ struct BlockGen {
   }
   bool int_const(int32_t t, int64_t* c) const {
     double v = 0.0;
-    if (!const_tile_val(t, &v) || std::fabs(v) > 2147483648.0 ||
+    if (!const_tile_val(t, &v) || !(std::fabs(v) <= 2147483648.0) ||
         v != (double)(int64_t)v)
       return false;
     return *c = (int64_t)v, true;
@@ -714,8 +714,9 @@ struct BlockGen {
   bool irange_of(const Iter& it, int32_t t, IRange* out) const {
     if (const IRange* r = it.irange.get(t)) return *out = *r, true;
     double v = 0.0;
-    if (!const_tile_val(t, &v) || v < (double)INT32_MIN ||
-        v > (double)INT32_MAX || v != (double)(int64_t)v)
+    if (!const_tile_val(t, &v) ||
+        !(v >= (double)INT32_MIN && v <= (double)INT32_MAX) ||
+        v != (double)(int64_t)v)
       return false;
     return *out = IRange{(int64_t)v, (int64_t)v, std::signbit(v)}, true;
   }
