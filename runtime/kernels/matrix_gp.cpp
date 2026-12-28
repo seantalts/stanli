@@ -781,11 +781,12 @@ void gp_cov_bwd(KernelCtx& ctx) {
           int64_t i = std::max(ib, j + 1);
           const double* __restrict out_j = out + j * n;
           const double* __restrict adj_j = adj + j * n;
-          const double* __restrict adj_row = adj + i * n + j;
+          size_t row_off = static_cast<size_t>(i) * static_cast<size_t>(n) +
+                           static_cast<size_t>(j);
           double col_cov = 0.0, col_rho = 0.0;
-          for (; i < i_end; ++i, ++p, adj_row += n) {
+          for (; i < i_end; ++i, ++p, row_off += static_cast<size_t>(n)) {
             const double k_ij = out_j[i];
-            const double w = k_ij * (*adj_row + adj_j[i]);
+            const double w = k_ij * (adj[row_off] + adj_j[i]);
             col_cov += w;
             if constexpr (Fam == kGpExpQuad || Fam == kGpExponential) {
               col_rho += w * src[p];
