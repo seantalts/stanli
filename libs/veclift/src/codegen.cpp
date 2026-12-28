@@ -306,9 +306,6 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
     if (u != kNone && al.loc[u].kind != Loc::Reg)
       mask[cls] |= (uint8_t)(1u << k);
   };
-  auto need_dst = [&](uint32_t id, int cls) {
-    if (al.loc[id].kind != Loc::Reg) mask[cls] |= 0b001;
-  };
   auto fold_addr = [&](uint32_t v,
                        bool allow_sp) -> std::pair<uint32_t, int64_t> {
     int64_t disp = 0;
@@ -352,6 +349,16 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
       if (!imm_b(fn, ci, ri)) need_op(ci.b, 0, 1);
     }
   };
+  auto need_cond = [&](uint32_t a) {
+    if (al.fused[a])
+      need_cmp(fn.insts[a]);
+    else
+      need_op(a, 0, 0);
+  };
+  auto need_ab = [&](const Inst& in, int cls) {
+    need_op(in.a, cls, 0);
+    need_op(in.b, cls, 1);
+  };
   auto edge_moves = [&](const Function::Edge& e) {
     return collect_edge_moves(fn, al, ri, e, /*filter=*/false);
   };
@@ -368,8 +375,9 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
       if (al.loc[id].kind == Loc::Imm ||
           (fn.is_const(id) && al.loc[id].kind == Loc::None))
         continue;
-      if (ty != Type::Void && !is_terminator(in.op))
-        need_dst(id, reg_class(ty));
+      if (ty != Type::Void && !is_terminator(in.op) &&
+          al.loc[id].kind != Loc::Reg)
+        mask[reg_class(ty)] |= 0b001;
       x64_op_scratch_mask(fn, t, ri, in, mask);
       switch (in.op) {
         case Op::Call: {
@@ -378,40 +386,27 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
                              mask);
           break;
         }
-        case Op::Br: {
-          Function::Edge e[2];
-          fn.succs(in, e);
-          pmove_scratch_mask(edge_moves(e[0]), false, mask);
-          break;
-        }
+        case Op::Br:
         case Op::BrCond: {
-          if (al.fused[in.a])
-            need_cmp(fn.insts[in.a]);
-          else
-            need_op(in.a, 0, 0);
+          if (in.op == Op::BrCond) need_cond(in.a);
           Function::Edge e[2];
-          fn.succs(in, e);
-          pmove_scratch_mask(edge_moves(e[0]), false, mask);
-          pmove_scratch_mask(edge_moves(e[1]), false, mask);
+          const int ns = fn.succs(in, e);
+          for (int k = 0; k < ns; ++k)
+            pmove_scratch_mask(edge_moves(e[k]), false, mask);
           break;
         }
         case Op::TrapIf:
-          if (al.fused[in.a])
-            need_cmp(fn.insts[in.a]);
-          else
-            need_op(in.a, 0, 0);
+          need_cond(in.a);
           break;
         case Op::Ret:
           break;
         case Op::Div:
-          if (!is_int_scalar(ty)) {
-            need_op(in.a, 1, 0);
-            need_op(in.b, 1, 1);
-          }
+          if (!is_int_scalar(ty)) need_ab(in, 1);
           break;
         case Op::Shl:
         case Op::Lshr:
         case Op::Ashr:
+        case Op::Neg:
           if (!is_int_scalar(ty)) need_op(in.a, 1, 0);
           break;
         case Op::Add:
@@ -430,12 +425,8 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
                 need_op(in.a, 0, 0);
             }
           } else {
-            need_op(in.a, 1, 0);
-            need_op(in.b, 1, 1);
+            need_ab(in, 1);
           }
-          break;
-        case Op::Neg:
-          if (!is_int_scalar(ty)) need_op(in.a, 1, 0);
           break;
         case Op::Abs:
         case Op::Sqrt:
@@ -455,23 +446,17 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
           break;
         case Op::Fma:
         case Op::Vselect:
-          need_op(in.a, 1, 0);
-          need_op(in.b, 1, 1);
+          need_ab(in, 1);
           need_op(in.c, 1, 2);
           break;
         case Op::Cmp:
-          if (is_int_scalar(fn.insts[in.a].type)) {
+          if (is_int_scalar(fn.insts[in.a].type))
             need_cmp(in);
-          } else {
-            need_op(in.a, 1, 0);
-            need_op(in.b, 1, 1);
-          }
+          else
+            need_ab(in, 1);
           break;
         case Op::Select: {
-          if (al.fused[in.a])
-            need_cmp(fn.insts[in.a]);
-          else
-            need_op(in.a, 0, 0);
+          need_cond(in.a);
           const int cls = reg_class(ty);
           need_op(in.b, cls, 1);
           need_op(in.c, cls, 2);
@@ -482,25 +467,21 @@ void x64_post_alloc_scratch_mask(const Function& fn, const Target& t,
           need_op(in.b, 1, 1);
           break;
         case Op::Bitcast:
-          need_op(in.a, reg_class(fn.insts[in.a].type), 0);
-          break;
         case Op::Sext:
         case Op::Zext:
         case Op::Narrow:
         case Op::I32ToF64:
         case Op::I64ToF64:
-          need_op(in.a, 0, 0);
+          need_op(in.a, reg_class(fn.insts[in.a].type), 0);
           break;
         case Op::Load:
         case Op::Load8Z:
         case Op::Load16Z:
-          need_addr(in);
-          break;
         case Op::Store:
         case Op::Store8:
         case Op::Store16:
           need_addr(in);
-          need_op(in.c, reg_class(ty), 2);
+          if (is_store(in.op)) need_op(in.c, reg_class(ty), 2);
           break;
         case Op::Vsplat:
           need_op(in.a, ty == Type::F64V ? 1 : 0, 0);
@@ -594,18 +575,10 @@ const void* legalize_helper(Op op, const Target& t) {
 
 bool legalize(Function& fn, const Target& t) {
   auto needs = [&](const Inst& in) {
-    switch (in.op) {
-      case Op::Fma:
-        return !t.has_fma;
-      case Op::Floor:
-      case Op::Ceil:
-      case Op::Trunc:
-      case Op::Round:
-      case Op::RoundEven:
-        return !t.has_round;
-      default:
-        return false;
-    }
+    if (in.op == Op::Fma) return !t.has_fma;
+    return !t.has_round &&
+           (in.op == Op::Floor || in.op == Op::Ceil || in.op == Op::Trunc ||
+            in.op == Op::Round || in.op == Op::RoundEven);
   };
   // Only the blocks that a path reaches: the backends emit no others, so a
   // dead block's op needs no helper call (whose table or stack space would
@@ -672,8 +645,9 @@ bool legalize(Function& fn, const Target& t) {
         for (uint32_t a : args) fn.extra.push_back(a);
         return add(in);
       };
+      const bool is_fma = in0.op == Op::Fma;
       auto scalar = [&](uint32_t a, uint32_t b, uint32_t c) -> uint32_t {
-        if (in0.op == Op::Fma) {
+        if (is_fma) {
           const FmaKind k = (FmaKind)in0.aux;
           if (k == FmaKind::NegMulAdd || k == FmaKind::NegMulSub)
             a = mk(Op::Neg, Type::F64, a);
@@ -681,16 +655,11 @@ bool legalize(Function& fn, const Target& t) {
             c = mk(Op::Neg, Type::F64, c);
           return call(hp.fma, si3, {a, b, c});
         }
-        const void* f = in0.op == Op::Floor   ? hp.floor
-                        : in0.op == Op::Ceil  ? hp.ceil
-                        : in0.op == Op::Trunc ? hp.trunc
-                        : in0.op == Op::Round ? hp.round
-                                              : hp.round_even;
-        return call(f, si1, {a});
+        return call(legalize_helper(in0.op, t), si1, {a});
       };
       const uint32_t a = R(in0.a);
-      const uint32_t b = in0.op == Op::Fma ? R(in0.b) : kNone;
-      const uint32_t c = in0.op == Op::Fma ? R(in0.c) : kNone;
+      const uint32_t b = is_fma ? R(in0.b) : kNone;
+      const uint32_t c = is_fma ? R(in0.c) : kNone;
       uint32_t r;
       if (in0.type == Type::F64) {
         r = scalar(a, b, c);
@@ -699,11 +668,12 @@ bool legalize(Function& fn, const Target& t) {
         for (int lane = 0; lane < fn.lanes; ++lane) {
           const uint32_t ea =
               mk(Op::Vextract, Type::F64, a, kNone, (uint8_t)lane);
-          uint32_t eb = kNone, ec = kNone;
-          if (in0.op == Op::Fma) {
-            eb = mk(Op::Vextract, Type::F64, b, kNone, (uint8_t)lane);
-            ec = mk(Op::Vextract, Type::F64, c, kNone, (uint8_t)lane);
-          }
+          const uint32_t eb =
+              is_fma ? mk(Op::Vextract, Type::F64, b, kNone, (uint8_t)lane)
+                     : kNone;
+          const uint32_t ec =
+              is_fma ? mk(Op::Vextract, Type::F64, c, kNone, (uint8_t)lane)
+                     : kNone;
           const uint32_t e = scalar(ea, eb, ec);
           r = mk(Op::Vinsert, Type::F64V, r, e, (uint8_t)lane);
         }
@@ -771,15 +741,15 @@ double now_us() {
 
 bool compile(const Function& fn_in, const Target& t, Code& out,
              std::string* err, const CompileOptions& opt, CompileTimes* times) {
+  auto fail = [&](const char* msg) {
+    if (err) *err = msg;
+    return false;
+  };
   double t0 = times ? now_us() : 0;
-  if (t.isa == Isa::Wasm) {
-    if (err) *err = "WebAssembly targets compile through compile_wasm";
-    return false;
-  }
-  if (fn_in.lanes != t.lanes) {
-    if (err) *err = "function lanes do not match the target";
-    return false;
-  }
+  if (t.isa == Isa::Wasm)
+    return fail("WebAssembly targets compile through compile_wasm");
+  if (fn_in.lanes != t.lanes)
+    return fail("function lanes do not match the target");
   if (!verify(fn_in, err)) return false;
   double t1 = times ? now_us() : 0;
   Function fn = fn_in;
@@ -804,10 +774,8 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     optimize(fn, passes);
     if (!check_ir("post-optimize")) return false;
   }
-  if (!legalize(fn, t)) {
-    if (err) *err = "no helper functions for this calling convention";
-    return false;
-  }
+  if (!legalize(fn, t))
+    return fail("no helper functions for this calling convention");
   if (!check_ir("post-legalize")) return false;
   if (opt.passes.exits) {
     close_loops(fn);
@@ -854,10 +822,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
   for (const bool far : {false, true}) {
     std::unique_ptr<Emitter> em =
         t.isa == Isa::A64 ? make_a64_emitter(t, ri) : make_x64_emitter(t, ri);
-    if (!em) {
-      if (err) *err = "no emitter for this target";
-      return false;
-    }
+    if (!em) return fail("no emitter for this target");
     em->attach(&fn, &al);
     if (far || opt.far_branches) em->set_far_branches();
     em->prologue(outgoing);
@@ -897,11 +862,15 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
     };
     // TrapIf exits: one stub per exit code, after the last block.
     std::vector<std::pair<int32_t, int>> traps;
+    // Writes or reloads v's save slot.
+    auto slot_move = [&](bool load, uint32_t v) {
+      const int cls = reg_class(fn.insts[v].type);
+      const Loc sp = Loc::sp(al.save_slot[v]);
+      em->move(load ? al.loc[v] : sp, load ? sp : al.loc[v], cls, bytes_of(v));
+    };
     // Writes v's save slot where v is defined (Allocation::save_at_def).
     auto save_def = [&](uint32_t v) {
-      if (al.save_at_def[v])
-        em->move(Loc::sp(al.save_slot[v]), al.loc[v],
-                 reg_class(fn.insts[v].type), bytes_of(v));
+      if (al.save_at_def[v]) slot_move(false, v);
     };
     // An operand that is built where it is used (Loc::Imm) from an Add
     // reads that Add's base, and so on down the chain.
@@ -951,9 +920,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
             const Sig& sig = fn.sigs[in.c];
             abi_args(ri, sig.args, args);
             for (uint32_t v : al.call_saves[id])
-              if (!al.save_at_def[v])
-                em->move(Loc::sp(al.save_slot[v]), al.loc[v],
-                         reg_class(fn.insts[v].type), bytes_of(v));
+              if (!al.save_at_def[v]) slot_move(false, v);
             pmove(*em, collect_call_arg_moves(fn, al, args, in), true);
             em->call(fn.call_target(in));
             if (in.type != Type::Void && al.loc[id].kind != Loc::None) {
@@ -961,9 +928,7 @@ bool compile(const Function& fn_in, const Target& t, Code& out,
               em->move(al.loc[id], Loc::r(ri.ret[cls]), cls, 8);
             }
             for (uint32_t v : al.call_saves[id])
-              if (reload_after(b, ii, v))
-                em->move(al.loc[v], Loc::sp(al.save_slot[v]),
-                         reg_class(fn.insts[v].type), bytes_of(v));
+              if (reload_after(b, ii, v)) slot_move(true, v);
             save_def(id);
             break;
           }
