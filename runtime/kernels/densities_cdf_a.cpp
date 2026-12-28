@@ -384,25 +384,23 @@ inline bool cdf_early_eq(CdfOut<NArgs>& out, const RealSpan& s, double v,
 
 // Shared helper for inc_beta Stan Math partials and log_inc_beta_grad fast path
 // with Stan Math fallback when log_inc_beta_grad returns false or d_x is
-// non-finite.
-inline void inc_beta_stan_partials(double a, double b, double x, bool comp,
-                                   double P, bool need_x, bool need_a,
-                                   bool need_b, double& d_x, double& d_a,
-                                   double& d_b) {
+// non-finite. Returns inv(P) and leaves d_a/d_b unscaled so callers can combine
+// before scaling by inv(P).
+inline double inc_beta_stan_partials(double a, double b, double x, bool comp,
+                                     double P, bool need_x, bool need_a,
+                                     bool need_b, double& d_x, double& d_a,
+                                     double& d_b) {
   const double sign = comp ? -1.0 : 1.0;
   const double betafunc = stan::math::beta(a, b);
   const double inv_P = stan::math::inv(P);
   if (need_x)
     d_x = sign * stan::math::pow(1.0 - x, b - 1.0) *
           stan::math::pow(x, a - 1.0) * inv_P / betafunc;
-  if (need_a || need_b) {
-    double g1 = 0.0, g2 = 0.0;
-    stan::math::grad_reg_inc_beta(g1, g2, a, b, x, stan::math::digamma(a),
+  if (need_a || need_b)
+    stan::math::grad_reg_inc_beta(d_a, d_b, a, b, x, stan::math::digamma(a),
                                   stan::math::digamma(b),
                                   stan::math::digamma(a + b), betafunc);
-    d_a = g1 * inv_P;
-    d_b = g2 * inv_P;
-  }
+  return inv_P;
 }
 
 inline void inc_beta_log_partials(double a, double b, double x, bool comp,
@@ -419,10 +417,12 @@ inline void inc_beta_log_partials(double a, double b, double x, bool comp,
                              d_b);
     return;
   }
-  inc_beta_stan_partials(a, b, x, comp, P, need_x, need_a, need_b, d_x, d_a,
-                         d_b);
-  d_a *= sign;
-  d_b *= sign;
+  const double inv_P = inc_beta_stan_partials(a, b, x, comp, P, need_x, need_a,
+                                              need_b, d_x, d_a, d_b);
+  if (need_a || need_b) {
+    d_a = sign * d_a * inv_P;
+    d_b = sign * d_b * inv_P;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -561,12 +561,12 @@ void beta_proportion_impl(KernelCtx& ctx) {
     log_p += std::log(Pn);
     if (out.act[0] || out.act[1] || out.act[2]) {
       double dy = 0.0, g1 = 0.0, g2 = 0.0;
-      inc_beta_stan_partials(mk, kmk, yd, comp, Pn, out.act[0],
-                             out.act[1] || out.act[2], out.act[1] || out.act[2],
-                             dy, g1, g2);
+      const double inv_Pn = inc_beta_stan_partials(
+          mk, kmk, yd, comp, Pn, out.act[0], out.act[1] || out.act[2],
+          out.act[1] || out.act[2], dy, g1, g2);
       out.add(0, i, dy);
-      out.add(1, i, sign * kd * (g1 - g2));
-      out.add(2, i, sign * (g1 * md + g2 * (1.0 - md)));
+      out.add(1, i, sign * kd * (g1 - g2) * inv_Pn);
+      out.add(2, i, sign * (g1 * md + g2 * (1.0 - md)) * inv_Pn);
     }
   }
   out.finish(log_p);
