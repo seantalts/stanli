@@ -1350,8 +1350,8 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
         if (r.live[i]) continue;
         const Op x = m.op(body.ops[i]);
         if (x.kind == OpKind::Const || x.kind == OpKind::Yield) continue;
-        cd.skips.push_back({0,
-                            body.ops[i].v,
+        cd.skips.push_back({body.ops[i].v,
+                            0,
                             r.fill_mask[i],
                             {r.fill[i][0], r.fill[i][1], r.fill[i][2]}});
         cd.work += (x.kind != OpKind::AdjZero && x.kind != OpKind::AdjRead);
