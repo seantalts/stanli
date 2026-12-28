@@ -214,17 +214,8 @@ void emit_bern_lp_d_vec(mj::Builder& b, mj::Value y, mj::Value u, mj::Value sg,
   dv = b.mul(sg, q_d);
 }
 
-// Load a vector of element k across `lanes` rows starting at base with byte
-// row stride rs_bytes.
-mj::Value load_strided_col(mj::Builder& b, int lanes, mj::Value base,
-                           mj::Value rs_bytes, int k, mj::MemTag tag) {
-  return mj::loop::load_strided_col(b, lanes, base, rs_bytes, k, tag);
-}
-
-void store_strided_col(mj::Builder& b, int lanes, mj::Value v, mj::Value base,
-                       mj::Value rs_bytes, int k, mj::MemTag tag) {
-  mj::loop::store_strided_col(b, lanes, v, base, rs_bytes, k, tag);
-}
+using mj::loop::load_strided_col;
+using mj::loop::store_strided_col;
 
 // --- 1. short_lse_rows (two-phase tile, K in 2..8) -------------------------
 
@@ -260,7 +251,6 @@ bool build_short_lse_rows(const mj::Target& target, int K, mj::Code& code,
   const mj::Value inf_v =
       b.splat(b.cf64(std::numeric_limits<double>::infinity()));
   const mj::Value neg_one_v = b.splat(b.cf64(-1.0));
-  const mj::Value zero_v = b.splat(b.cf64(0.0));
   const mj::Value all_ones_mv = b.bitcast(b.splat(b.ci64(-1)), mj::Type::MV);
 
   const mj::Block tile_hdr =
@@ -380,7 +370,6 @@ bool build_short_lse_rows(const mj::Target& target, int K, mj::Code& code,
 
   b.set_block(done);
   b.ret();
-  (void)zero_v;
   return mj::compile(fn, target, code, err);
 }
 
@@ -528,34 +517,8 @@ bool build_glm_eta(const mj::Target& target, mj::Code& code, std::string* err) {
   const mj::Block k0_hdr = b.block({mj::Type::I64});
   const mj::Block k0_body = b.block();
   const mj::Block s4_hdr = b.block({mj::Type::I64});
-  const mj::Block s4_body = b.block();
-  const mj::Block s4_init0 = b.block();
-  const mj::Block s4_load = b.block();
-  const mj::Block s4_khdr =
-      b.block({mj::Type::I64, mj::Type::I64, mj::Type::F64V, mj::Type::F64V,
-               mj::Type::F64V, mj::Type::F64V});
-  const mj::Block s4_kbody = b.block();
-  const mj::Block s4_store =
-      b.block({mj::Type::F64V, mj::Type::F64V, mj::Type::F64V, mj::Type::F64V});
-
   const mj::Block s1_hdr = b.block({mj::Type::I64});
-  const mj::Block s1_body = b.block();
-  const mj::Block s1_init0 = b.block();
-  const mj::Block s1_load = b.block();
-  const mj::Block s1_khdr =
-      b.block({mj::Type::I64, mj::Type::I64, mj::Type::F64V});
-  const mj::Block s1_kbody = b.block();
-  const mj::Block s1_store = b.block({mj::Type::F64V});
-
   const mj::Block sc_hdr = b.block({mj::Type::I64});
-  const mj::Block sc_body = b.block();
-  const mj::Block sc_init0 = b.block();
-  const mj::Block sc_load = b.block();
-  const mj::Block sc_khdr =
-      b.block({mj::Type::I64, mj::Type::I64, mj::Type::F64});
-  const mj::Block sc_kbody = b.block();
-  const mj::Block sc_store = b.block({mj::Type::F64});
-
   const mj::Block done = b.block();
 
   b.br(k0_hdr, {b.ci64(0)});
@@ -571,136 +534,73 @@ bool build_glm_eta(const mj::Target& target, mj::Code& code, std::string* err) {
   const mj::Value x_k0_base = b.add(X, b.mul(k0, ldX_bytes));
   b.br(s4_hdr, {b.ci64(0)});
 
-  // 4-vector strip loop
-  b.set_block(s4_hdr);
-  const mj::Value i4 = b.param(s4_hdr, 0);
-  b.br_cond(b.cmp(mj::Cond::Le, b.add(i4, b.ci64(strip)), m), s4_body, {},
-            s1_hdr, {i4});
+  auto emit_eta_loop = [&](mj::Block hdr, mj::Block next_hdr,
+                           mj::Value next_arg, int nv, int64_t step,
+                           mj::Type ty, bool scalar, bool pass_i) {
+    std::vector<mj::Type> kh_types{mj::Type::I64, mj::Type::I64};
+    std::vector<mj::Type> st_types;
+    for (int j = 0; j < nv; ++j) {
+      kh_types.push_back(ty);
+      st_types.push_back(ty);
+    }
+    const mj::Block body = b.block();
+    const mj::Block init0 = b.block();
+    const mj::Block load = b.block();
+    const mj::Block khdr = b.block(kh_types);
+    const mj::Block kbody = b.block();
+    const mj::Block store = b.block(st_types);
+    const auto splat_if = [&](mj::Value v) { return scalar ? v : b.splat(v); };
 
-  b.set_block(s4_body);
-  const mj::Value i4_bytes = b.shl(i4, b.ci64(3));
-  const mj::Value e4_ptr = b.add(eta, i4_bytes);
-  const mj::Value x4_ptr = b.add(x_k0_base, i4_bytes);
-  b.br_cond(is_first, s4_init0, {}, s4_load, {});
+    b.set_block(hdr);
+    const mj::Value i = b.param(hdr, 0);
+    const mj::Value cond = scalar
+                               ? b.cmp(mj::Cond::Lt, i, m)
+                               : b.cmp(mj::Cond::Le, b.add(i, b.ci64(step)), m);
+    b.br_cond(cond, body, {}, next_hdr, {pass_i ? i : next_arg});
 
-  b.set_block(s4_init0);
-  const mj::Value b0_4 = b.splat(b.load(mj::Type::F64, beta, 0, tag_b));
-  const mj::Value e0_i = b.mul(b.load(mj::Type::F64V, x4_ptr, 0, tag_x), b0_4);
-  const mj::Value e1_i =
-      b.mul(b.load(mj::Type::F64V, x4_ptr, lanes * 8, tag_x), b0_4);
-  const mj::Value e2_i =
-      b.mul(b.load(mj::Type::F64V, x4_ptr, 2 * lanes * 8, tag_x), b0_4);
-  const mj::Value e3_i =
-      b.mul(b.load(mj::Type::F64V, x4_ptr, 3 * lanes * 8, tag_x), b0_4);
-  b.br(s4_khdr, {b.ci64(1), b.add(x4_ptr, ldX_bytes), e0_i, e1_i, e2_i, e3_i});
+    b.set_block(body);
+    const mj::Value i_bytes = b.shl(i, b.ci64(3));
+    const mj::Value e_ptr = b.add(eta, i_bytes);
+    const mj::Value x_ptr = b.add(x_k0_base, i_bytes);
+    b.br_cond(is_first, init0, {}, load, {});
 
-  b.set_block(s4_load);
-  const mj::Value e0_l = b.load(mj::Type::F64V, e4_ptr, 0, tag_e);
-  const mj::Value e1_l = b.load(mj::Type::F64V, e4_ptr, lanes * 8, tag_e);
-  const mj::Value e2_l = b.load(mj::Type::F64V, e4_ptr, 2 * lanes * 8, tag_e);
-  const mj::Value e3_l = b.load(mj::Type::F64V, e4_ptr, 3 * lanes * 8, tag_e);
-  b.br(s4_khdr, {k0, x4_ptr, e0_l, e1_l, e2_l, e3_l});
+    b.set_block(init0);
+    const mj::Value b0 = splat_if(b.load(mj::Type::F64, beta, 0, tag_b));
+    std::vector<mj::Value> iargs{b.ci64(1), b.add(x_ptr, ldX_bytes)};
+    for (int j = 0; j < nv; ++j)
+      iargs.push_back(b.mul(b.load(ty, x_ptr, j * lanes * 8, tag_x), b0));
+    b.br(khdr, iargs);
 
-  b.set_block(s4_khdr);
-  const mj::Value k4 = b.param(s4_khdr, 0);
-  const mj::Value xk4 = b.param(s4_khdr, 1);
-  const mj::Value a0 = b.param(s4_khdr, 2);
-  const mj::Value a1 = b.param(s4_khdr, 3);
-  const mj::Value a2 = b.param(s4_khdr, 4);
-  const mj::Value a3 = b.param(s4_khdr, 5);
-  b.br_cond(b.cmp(mj::Cond::Lt, k4, k1), s4_kbody, {}, s4_store,
-            {a0, a1, a2, a3});
+    b.set_block(load);
+    std::vector<mj::Value> largs{k0, x_ptr};
+    for (int j = 0; j < nv; ++j)
+      largs.push_back(b.load(ty, e_ptr, j * lanes * 8, tag_e));
+    b.br(khdr, largs);
 
-  b.set_block(s4_kbody);
-  const mj::Value bk4 = b.splat(b.load_idx(mj::Type::F64, beta, k4, 3, tag_b));
-  const mj::Value n0 =
-      emit_madd(b, use_fma, b.load(mj::Type::F64V, xk4, 0, tag_x), bk4, a0);
-  const mj::Value n1 = emit_madd(
-      b, use_fma, b.load(mj::Type::F64V, xk4, lanes * 8, tag_x), bk4, a1);
-  const mj::Value n2 = emit_madd(
-      b, use_fma, b.load(mj::Type::F64V, xk4, 2 * lanes * 8, tag_x), bk4, a2);
-  const mj::Value n3 = emit_madd(
-      b, use_fma, b.load(mj::Type::F64V, xk4, 3 * lanes * 8, tag_x), bk4, a3);
-  b.br(s4_khdr, {b.add(k4, b.ci64(1)), b.add(xk4, ldX_bytes), n0, n1, n2, n3});
+    b.set_block(khdr);
+    const mj::Value k = b.param(khdr, 0);
+    const mj::Value xk = b.param(khdr, 1);
+    std::vector<mj::Value> accs;
+    for (int j = 0; j < nv; ++j) accs.push_back(b.param(khdr, 2 + j));
+    b.br_cond(b.cmp(mj::Cond::Lt, k, k1), kbody, {}, store, accs);
 
-  b.set_block(s4_store);
-  b.store(b.param(s4_store, 0), e4_ptr, 0, tag_e);
-  b.store(b.param(s4_store, 1), e4_ptr, lanes * 8, tag_e);
-  b.store(b.param(s4_store, 2), e4_ptr, 2 * lanes * 8, tag_e);
-  b.store(b.param(s4_store, 3), e4_ptr, 3 * lanes * 8, tag_e);
-  b.br(s4_hdr, {b.add(i4, b.ci64(strip))});
+    b.set_block(kbody);
+    const mj::Value bk = splat_if(b.load_idx(mj::Type::F64, beta, k, 3, tag_b));
+    std::vector<mj::Value> nargs{b.add(k, b.ci64(1)), b.add(xk, ldX_bytes)};
+    for (int j = 0; j < nv; ++j)
+      nargs.push_back(emit_madd(
+          b, use_fma, b.load(ty, xk, j * lanes * 8, tag_x), bk, accs[j]));
+    b.br(khdr, nargs);
 
-  // 1-vector tail loop
-  b.set_block(s1_hdr);
-  const mj::Value i1 = b.param(s1_hdr, 0);
-  b.br_cond(b.cmp(mj::Cond::Le, b.add(i1, b.ci64(lanes)), m), s1_body, {},
-            sc_hdr, {i1});
+    b.set_block(store);
+    for (int j = 0; j < nv; ++j)
+      b.store(b.param(store, j), e_ptr, j * lanes * 8, tag_e);
+    b.br(hdr, {b.add(i, b.ci64(step))});
+  };
 
-  b.set_block(s1_body);
-  const mj::Value i1_bytes = b.shl(i1, b.ci64(3));
-  const mj::Value e1_ptr = b.add(eta, i1_bytes);
-  const mj::Value x1_ptr = b.add(x_k0_base, i1_bytes);
-  b.br_cond(is_first, s1_init0, {}, s1_load, {});
-
-  b.set_block(s1_init0);
-  const mj::Value b0_1 = b.splat(b.load(mj::Type::F64, beta, 0, tag_b));
-  const mj::Value v0_i = b.mul(b.load(mj::Type::F64V, x1_ptr, 0, tag_x), b0_1);
-  b.br(s1_khdr, {b.ci64(1), b.add(x1_ptr, ldX_bytes), v0_i});
-
-  b.set_block(s1_load);
-  const mj::Value v0_l = b.load(mj::Type::F64V, e1_ptr, 0, tag_e);
-  b.br(s1_khdr, {k0, x1_ptr, v0_l});
-
-  b.set_block(s1_khdr);
-  const mj::Value k1i = b.param(s1_khdr, 0);
-  const mj::Value xk1 = b.param(s1_khdr, 1);
-  const mj::Value va = b.param(s1_khdr, 2);
-  b.br_cond(b.cmp(mj::Cond::Lt, k1i, k1), s1_kbody, {}, s1_store, {va});
-
-  b.set_block(s1_kbody);
-  const mj::Value bk1 = b.splat(b.load_idx(mj::Type::F64, beta, k1i, 3, tag_b));
-  const mj::Value vn =
-      emit_madd(b, use_fma, b.load(mj::Type::F64V, xk1, 0, tag_x), bk1, va);
-  b.br(s1_khdr, {b.add(k1i, b.ci64(1)), b.add(xk1, ldX_bytes), vn});
-
-  b.set_block(s1_store);
-  b.store(b.param(s1_store, 0), e1_ptr, 0, tag_e);
-  b.br(s1_hdr, {b.add(i1, b.ci64(lanes))});
-
-  // Scalar tail loop
-  b.set_block(sc_hdr);
-  const mj::Value ic = b.param(sc_hdr, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, ic, m), sc_body, {}, k0_hdr, {k1});
-
-  b.set_block(sc_body);
-  const mj::Value ic_bytes = b.shl(ic, b.ci64(3));
-  const mj::Value ec_ptr = b.add(eta, ic_bytes);
-  const mj::Value xc_ptr = b.add(x_k0_base, ic_bytes);
-  b.br_cond(is_first, sc_init0, {}, sc_load, {});
-
-  b.set_block(sc_init0);
-  const mj::Value b0_s = b.load(mj::Type::F64, beta, 0, tag_b);
-  const mj::Value sc_i = b.mul(b.load(mj::Type::F64, xc_ptr, 0, tag_x), b0_s);
-  b.br(sc_khdr, {b.ci64(1), b.add(xc_ptr, ldX_bytes), sc_i});
-
-  b.set_block(sc_load);
-  b.br(sc_khdr, {k0, xc_ptr, b.load(mj::Type::F64, ec_ptr, 0, tag_e)});
-
-  b.set_block(sc_khdr);
-  const mj::Value kc = b.param(sc_khdr, 0);
-  const mj::Value xkc = b.param(sc_khdr, 1);
-  const mj::Value sa = b.param(sc_khdr, 2);
-  b.br_cond(b.cmp(mj::Cond::Lt, kc, k1), sc_kbody, {}, sc_store, {sa});
-
-  b.set_block(sc_kbody);
-  const mj::Value bkc = b.load_idx(mj::Type::F64, beta, kc, 3, tag_b);
-  const mj::Value sn =
-      emit_madd(b, use_fma, b.load(mj::Type::F64, xkc, 0, tag_x), bkc, sa);
-  b.br(sc_khdr, {b.add(kc, b.ci64(1)), b.add(xkc, ldX_bytes), sn});
-
-  b.set_block(sc_store);
-  b.store(b.param(sc_store, 0), ec_ptr, 0, tag_e);
-  b.br(sc_hdr, {b.add(ic, b.ci64(1))});
+  emit_eta_loop(s4_hdr, s1_hdr, {}, 4, strip, mj::Type::F64V, false, true);
+  emit_eta_loop(s1_hdr, sc_hdr, {}, 1, lanes, mj::Type::F64V, false, true);
+  emit_eta_loop(sc_hdr, k0_hdr, k1, 1, 1, mj::Type::F64, true, false);
 
   b.set_block(done);
   b.ret();
@@ -801,76 +701,99 @@ mj::Value emit_bern_exp_pass(mj::Builder& b, int lanes, bool use_fma,
   return b.param(e_done, 0);
 }
 
+struct BernTags {
+  mj::MemTag yt{1, true, false};
+  mj::MemTag sg{2, true, false};
+  mj::MemTag lp{3, false, false};
+  mj::MemTag d{4, false, false};
+  mj::MemTag x{5, true, false};
+  mj::MemTag sum{7, false, false};
+};
+
+std::vector<mj::Value> block_params(mj::Builder& b, mj::Block blk, size_t n) {
+  std::vector<mj::Value> out(n);
+  for (size_t k = 0; k < n; ++k) out[k] = b.param(blk, static_cast<int>(k));
+  return out;
+}
+
+void emit_bern_lp_d_step(mj::Builder& b, bool use_fma, mj::Value yt,
+                         mj::Value sign, mj::Value lp, mj::Value d,
+                         mj::Value off, int32_t disp, const BernTags& tags,
+                         mj::Value& lv, mj::Value& dv) {
+  emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, off), disp, tags.yt),
+                     b.load(mj::Type::F64V, b.add(d, off), disp, tags.d),
+                     b.load(mj::Type::F64V, b.add(sign, off), disp, tags.sg),
+                     use_fma, lv, dv);
+  b.store(lv, b.add(lp, off), disp, tags.lp);
+  b.store(dv, b.add(d, off), disp, tags.d);
+}
+
+void emit_bern_scalar_lp_d_loop(mj::Builder& b, bool use_fma, mj::Block hdr,
+                                mj::Value yt, mj::Value sign, mj::Value lp,
+                                mj::Value d, mj::Value m, const BernTags& tags,
+                                int32_t ret_val) {
+  const mj::Block body = b.block();
+  const mj::Block done = b.block();
+  b.set_block(hdr);
+  const mj::Value i = b.param(hdr, 0);
+  b.br_cond(b.cmp(mj::Cond::Lt, i, m), body, {}, done, {});
+  b.set_block(body);
+  mj::Value lv, dv;
+  emit_bern_lp_d_vec(b, b.splat(b.load_idx(mj::Type::F64, yt, i, 3, tags.yt)),
+                     b.splat(b.load_idx(mj::Type::F64, d, i, 3, tags.d)),
+                     b.splat(b.load_idx(mj::Type::F64, sign, i, 3, tags.sg)),
+                     use_fma, lv, dv);
+  b.store_idx(b.extract(lv, 0), lp, i, 3, tags.lp);
+  b.store_idx(b.extract(dv, 0), d, i, 3, tags.d);
+  b.br(hdr, {b.add(i, b.ci64(1))});
+  b.set_block(done);
+  b.ret(b.ci32(ret_val));
+}
+
+void load_bern_lps_ds(mj::Builder& b, int lanes, mj::Value lps4, mj::Value ds4,
+                      mj::MemTag tag_sum, std::vector<mj::Value>& dst) {
+  if (lanes == 4) {
+    dst.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
+    dst.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
+  } else {
+    dst.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
+    dst.push_back(b.load(mj::Type::F64V, lps4, 16, tag_sum));
+    dst.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
+    dst.push_back(b.load(mj::Type::F64V, ds4, 16, tag_sum));
+  }
+}
+
+void store_bern_lps_ds(mj::Builder& b, int lanes, mj::Block blk, mj::Value lps4,
+                       mj::Value ds4, mj::MemTag tag_sum) {
+  if (lanes == 4) {
+    b.store(b.param(blk, 1), lps4, 0, tag_sum);
+    b.store(b.param(blk, 2), ds4, 0, tag_sum);
+  } else {
+    b.store(b.param(blk, 1), lps4, 0, tag_sum);
+    b.store(b.param(blk, 2), lps4, 16, tag_sum);
+    b.store(b.param(blk, 3), ds4, 0, tag_sum);
+    b.store(b.param(blk, 4), ds4, 16, tag_sum);
+  }
+}
+
 // Plain lp_d path (no sums updated, returns 0).
 void emit_bern_plain_path(mj::Builder& b, int lanes, bool use_fma,
                           mj::Block plain_vhdr, mj::Value yt, mj::Value sign,
                           mj::Value lp, mj::Value d, mj::Value m,
-                          mj::MemTag tag_yt, mj::MemTag tag_sg,
-                          mj::MemTag tag_lp, mj::MemTag tag_d) {
+                          const BernTags& tags) {
   const mj::Block plain_vbody = b.block();
   const mj::Block plain_thdr = b.block({mj::Type::I64});
-  const mj::Block plain_tbody = b.block();
-  const mj::Block ret_zero = b.block();
-
   b.set_block(plain_vhdr);
   const mj::Value pi = b.param(plain_vhdr, 0);
   b.br_cond(b.cmp(mj::Cond::Le, b.add(pi, b.ci64(lanes)), m), plain_vbody, {},
             plain_thdr, {pi});
-
   b.set_block(plain_vbody);
   const mj::Value poff = b.shl(pi, b.ci64(3));
   mj::Value plp, pdv;
-  emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, poff), 0, tag_yt),
-                     b.load(mj::Type::F64V, b.add(d, poff), 0, tag_d),
-                     b.load(mj::Type::F64V, b.add(sign, poff), 0, tag_sg),
-                     use_fma, plp, pdv);
-  b.store(plp, b.add(lp, poff), 0, tag_lp);
-  b.store(pdv, b.add(d, poff), 0, tag_d);
+  emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, poff, 0, tags, plp, pdv);
   b.br(plain_vhdr, {b.add(pi, b.ci64(lanes))});
-
-  b.set_block(plain_thdr);
-  const mj::Value pti = b.param(plain_thdr, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, pti, m), plain_tbody, {}, ret_zero, {});
-
-  b.set_block(plain_tbody);
-  mj::Value ptlp, ptdv;
-  emit_bern_lp_d_vec(b, b.splat(b.load_idx(mj::Type::F64, yt, pti, 3, tag_yt)),
-                     b.splat(b.load_idx(mj::Type::F64, d, pti, 3, tag_d)),
-                     b.splat(b.load_idx(mj::Type::F64, sign, pti, 3, tag_sg)),
-                     use_fma, ptlp, ptdv);
-  b.store_idx(b.extract(ptlp, 0), lp, pti, 3, tag_lp);
-  b.store_idx(b.extract(ptdv, 0), d, pti, 3, tag_d);
-  b.br(plain_thdr, {b.add(pti, b.ci64(1))});
-
-  b.set_block(ret_zero);
-  b.ret(b.ci32(0));
-}
-
-// Scalar tail loop for fused-sums path (returns 1).
-void emit_bern_tail_loop(mj::Builder& b, bool use_fma, mj::Block tail_hdr,
-                         mj::Value yt, mj::Value sign, mj::Value lp,
-                         mj::Value d, mj::Value m, mj::MemTag tag_yt,
-                         mj::MemTag tag_sg, mj::MemTag tag_lp,
-                         mj::MemTag tag_d) {
-  const mj::Block tail_body = b.block();
-  const mj::Block ret_one = b.block();
-
-  b.set_block(tail_hdr);
-  const mj::Value stt = b.param(tail_hdr, 0);
-  b.br_cond(b.cmp(mj::Cond::Lt, stt, m), tail_body, {}, ret_one, {});
-
-  b.set_block(tail_body);
-  mj::Value tlv, tdv;
-  emit_bern_lp_d_vec(b, b.splat(b.load_idx(mj::Type::F64, yt, stt, 3, tag_yt)),
-                     b.splat(b.load_idx(mj::Type::F64, d, stt, 3, tag_d)),
-                     b.splat(b.load_idx(mj::Type::F64, sign, stt, 3, tag_sg)),
-                     use_fma, tlv, tdv);
-  b.store_idx(b.extract(tlv, 0), lp, stt, 3, tag_lp);
-  b.store_idx(b.extract(tdv, 0), d, stt, 3, tag_d);
-  b.br(tail_hdr, {b.add(stt, b.ci64(1))});
-
-  b.set_block(ret_one);
-  b.ret(b.ci32(1));
+  emit_bern_scalar_lp_d_loop(b, use_fma, plain_thdr, yt, sign, lp, d, m, tags,
+                             0);
 }
 
 // --- 5. bernoulli_logit_block (two-loop exp_pass + lp_d + fused sums) ------
@@ -903,20 +826,15 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   const mj::Value ds4 = b.arg(8);
   const mj::Value cols_p = b.arg(9);
 
-  const mj::MemTag tag_yt{1, true, false};
-  const mj::MemTag tag_sg{2, true, false};
-  const mj::MemTag tag_lp{3, false, false};
-  const mj::MemTag tag_d{4, false, false};
-  const mj::MemTag tag_x{5, true, false};
-  const mj::MemTag tag_sum{7, false, false};
+  const BernTags tags;
 
   // Load x column pointers once.
   mj::Value x_ptr[8];
   for (int c = 0; c < n_cols; ++c)
-    x_ptr[c] = b.load(mj::Type::I64, x_cols, c * 8, tag_x);
+    x_ptr[c] = b.load(mj::Type::I64, x_cols, c * 8, tags.x);
 
   const mj::Value any_outside =
-      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tag_yt, tag_d,
+      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tags.yt, tags.d,
                          target.avx2 || target.isa == mj::Isa::A64);
 
   // --- Loop 2: branch to fused-sums path or plain lp_d path ---
@@ -927,8 +845,7 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   const mj::Block plain_vhdr = b.block({mj::Type::I64});
   b.br_cond(can_sum, sum_entry, {}, plain_vhdr, {b.ci64(0)});
 
-  emit_bern_plain_path(b, lanes, use_fma, plain_vhdr, yt, sign, lp, d, m,
-                       tag_yt, tag_sg, tag_lp, tag_d);
+  emit_bern_plain_path(b, lanes, use_fma, plain_vhdr, yt, sign, lp, d, m, tags);
 
   // Fused lp_d + Redux4 + Pair2 sums path (all rows in [-20, 20], returns 1)
   const int n_redux_vecs = (lanes == 4) ? 2 : 4;  // lps + ds
@@ -958,57 +875,44 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
   b.set_block(sum_entry);
   std::vector<mj::Value> init_args;
   init_args.push_back(b.ci64(0));
+  load_bern_lps_ds(b, lanes, lps4, ds4, tags.sum, init_args);
   if (lanes == 4) {
-    init_args.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
-    init_args.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
     if (n_cols > 0) {
       const mj::Value z0 = b.splat(b.cf64(0.0));
       init_args.push_back(z0);  // shared |x| sum
       for (int c = 0; c < n_cols; ++c) {
         mj::Value acc =
-            b.insert(z0, b.load(mj::Type::F64, cols_p, c * 16, tag_sum), 0);
-        acc = b.insert(acc, b.load(mj::Type::F64, cols_p, c * 16 + 8, tag_sum),
+            b.insert(z0, b.load(mj::Type::F64, cols_p, c * 16, tags.sum), 0);
+        acc = b.insert(acc, b.load(mj::Type::F64, cols_p, c * 16 + 8, tags.sum),
                        1);
         init_args.push_back(acc);
       }
     }
   } else {
-    init_args.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
-    init_args.push_back(b.load(mj::Type::F64V, lps4, 16, tag_sum));
-    init_args.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
-    init_args.push_back(b.load(mj::Type::F64V, ds4, 16, tag_sum));
     for (int c = 0; c < n_cols; ++c)
-      init_args.push_back(b.load(mj::Type::F64V, cols_p, c * 16, tag_sum));
+      init_args.push_back(b.load(mj::Type::F64V, cols_p, c * 16, tags.sum));
   }
   b.br(sum_hdr, init_args);
 
   b.set_block(sum_hdr);
-  const mj::Value si = b.param(sum_hdr, 0);
-  std::vector<mj::Value> s_cur(sum_params.size());
-  for (size_t k = 0; k < sum_params.size(); ++k)
-    s_cur[k] = b.param(sum_hdr, static_cast<int>(k));
-  b.br_cond(b.cmp(mj::Cond::Le, b.add(si, b.ci64(4)), m), sum_body, {},
+  auto s_cur = block_params(b, sum_hdr, sum_params.size());
+  b.br_cond(b.cmp(mj::Cond::Le, b.add(s_cur[0], b.ci64(4)), m), sum_body, {},
             sum_pair, s_cur);
 
   b.set_block(sum_body);
   std::vector<mj::Value> s_next = s_cur;
-  s_next[0] = b.add(si, b.ci64(4));
-  const mj::Value soff = b.shl(si, b.ci64(3));
+  s_next[0] = b.add(s_cur[0], b.ci64(4));
+  const mj::Value soff = b.shl(s_cur[0], b.ci64(3));
   if (lanes == 4) {
     mj::Value lv, dv;
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, soff), 0, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, soff), 0, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, soff), 0, tag_sg),
-                       use_fma, lv, dv);
-    b.store(lv, b.add(lp, soff), 0, tag_lp);
-    b.store(dv, b.add(d, soff), 0, tag_d);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, soff, 0, tags, lv, dv);
     s_next[1] = b.add(s_cur[1], lv);
     s_next[2] = b.add(s_cur[2], dv);
     if (n_cols > 0) {
       mj::Value x_abs = s_cur[3];
       for (int c = 0; c < n_cols; ++c) {
         const mj::Value xv =
-            b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tag_x);
+            b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tags.x);
         s_next[col_base + c] =
             emit_madd(b, use_fma, xv, dv, s_cur[col_base + c]);
         x_abs = b.add(x_abs, b.abs(xv));
@@ -1017,27 +921,17 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
     }
   } else {
     mj::Value l0, d0, l1, d1;
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, soff), 0, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, soff), 0, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, soff), 0, tag_sg),
-                       use_fma, l0, d0);
-    b.store(l0, b.add(lp, soff), 0, tag_lp);
-    b.store(d0, b.add(d, soff), 0, tag_d);
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, soff), 16, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, soff), 16, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, soff), 16, tag_sg),
-                       use_fma, l1, d1);
-    b.store(l1, b.add(lp, soff), 16, tag_lp);
-    b.store(d1, b.add(d, soff), 16, tag_d);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, soff, 0, tags, l0, d0);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, soff, 16, tags, l1, d1);
     s_next[1] = b.add(s_cur[1], l0);
     s_next[2] = b.add(s_cur[2], l1);
     s_next[3] = b.add(s_cur[3], d0);
     s_next[4] = b.add(s_cur[4], d1);
     for (int c = 0; c < n_cols; ++c) {
       const mj::Value x0 =
-          b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tag_x);
+          b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 0, tags.x);
       const mj::Value x1 =
-          b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 16, tag_x);
+          b.load(mj::Type::F64V, b.add(x_ptr[c], soff), 16, tags.x);
       mj::Value vc = emit_madd(b, use_fma, x0, d0, s_cur[5 + c]);
       vc = emit_madd(b, use_fma, x1, d1, vc);
       s_next[5 + c] = vc;
@@ -1047,9 +941,7 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
 
   // Optional leftover pair (columns only; Redux4 reads tail from lp/d)
   b.set_block(sum_pair);
-  std::vector<mj::Value> sp_cur(sum_params.size());
-  for (size_t k = 0; k < sum_params.size(); ++k)
-    sp_cur[k] = b.param(sum_pair, static_cast<int>(k));
+  auto sp_cur = block_params(b, sum_pair, sum_params.size());
   b.br_cond(b.cmp(mj::Cond::Le, b.add(sp_cur[0], b.ci64(2)), m), sum_pair_body,
             {}, sum_store, sp_cur);
 
@@ -1063,21 +955,21 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       const int32_t disp = j * 8;
       mj::Value lv, dv;
       emit_bern_lp_d_vec(
-          b, b.splat(b.load(mj::Type::F64, b.add(yt, spoff), disp, tag_yt)),
-          b.splat(b.load(mj::Type::F64, b.add(d, spoff), disp, tag_d)),
-          b.splat(b.load(mj::Type::F64, b.add(sign, spoff), disp, tag_sg)),
+          b, b.splat(b.load(mj::Type::F64, b.add(yt, spoff), disp, tags.yt)),
+          b.splat(b.load(mj::Type::F64, b.add(d, spoff), disp, tags.d)),
+          b.splat(b.load(mj::Type::F64, b.add(sign, spoff), disp, tags.sg)),
           use_fma, lv, dv);
       const mj::Value ls = b.extract(lv, 0);
       ds_pair[j] = b.extract(dv, 0);
-      b.store(ls, b.add(lp, spoff), disp, tag_lp);
-      b.store(ds_pair[j], b.add(d, spoff), disp, tag_d);
+      b.store(ls, b.add(lp, spoff), disp, tags.lp);
+      b.store(ds_pair[j], b.add(d, spoff), disp, tags.d);
     }
     if (n_cols > 0) {
       mj::Value x_abs = sp_cur[3];
       for (int c = 0; c < n_cols; ++c) {
         const mj::Value xp = b.add(x_ptr[c], spoff);
-        const mj::Value x0 = b.load(mj::Type::F64, xp, 0, tag_x);
-        const mj::Value x1 = b.load(mj::Type::F64, xp, 8, tag_x);
+        const mj::Value x0 = b.load(mj::Type::F64, xp, 0, tags.x);
+        const mj::Value x1 = b.load(mj::Type::F64, xp, 8, tags.x);
         mj::Value acc = sp_cur[col_base + c];
         const mj::Value a0 =
             emit_madd(b, use_fma, x0, ds_pair[0], b.extract(acc, 0));
@@ -1093,15 +985,10 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
     }
   } else {
     mj::Value lv, dv;
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, spoff), 0, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, spoff), 0, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, spoff), 0, tag_sg),
-                       use_fma, lv, dv);
-    b.store(lv, b.add(lp, spoff), 0, tag_lp);
-    b.store(dv, b.add(d, spoff), 0, tag_d);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, spoff, 0, tags, lv, dv);
     for (int c = 0; c < n_cols; ++c) {
       const mj::Value xv =
-          b.load(mj::Type::F64V, b.add(x_ptr[c], spoff), 0, tag_x);
+          b.load(mj::Type::F64V, b.add(x_ptr[c], spoff), 0, tags.x);
       sp_next[5 + c] = emit_madd(b, use_fma, xv, dv, sp_cur[5 + c]);
     }
   }
@@ -1109,9 +996,8 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
 
   b.set_block(sum_store);
   const mj::Value sti = b.param(sum_store, 0);
+  store_bern_lps_ds(b, lanes, sum_store, lps4, ds4, tags.sum);
   if (lanes == 4) {
-    b.store(b.param(sum_store, 1), lps4, 0, tag_sum);
-    b.store(b.param(sum_store, 2), ds4, 0, tag_sum);
     if (n_cols > 0) {
       const mj::Block sum_store_ok = b.block();
       const mj::Block sum_recompute = b.block();
@@ -1121,10 +1007,10 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       const mj::Value tol_rel = b.cf64(1e-9);
       mj::Value s_abs = b.hadd(b.param(sum_store, 3));
       for (int c = 0; c < n_cols; ++c) {
-        s_abs =
-            b.add(s_abs, b.abs(b.load(mj::Type::F64, cols_p, c * 16, tag_sum)));
+        s_abs = b.add(s_abs,
+                      b.abs(b.load(mj::Type::F64, cols_p, c * 16, tags.sum)));
         s_abs = b.add(
-            s_abs, b.abs(b.load(mj::Type::F64, cols_p, c * 16 + 8, tag_sum)));
+            s_abs, b.abs(b.load(mj::Type::F64, cols_p, c * 16 + 8, tags.sum)));
       }
       const mj::Value err_bound = b.mul(b.mul(b.i64_to_f64(m), four_u), s_abs);
       mj::Value all_ok = b.cmp(mj::Cond::Le, b.abs(s_abs), fmax);
@@ -1148,8 +1034,8 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
 
       b.set_block(sum_store_ok);
       for (int c = 0; c < n_cols; ++c) {
-        b.store(evens[c], cols_p, c * 16, tag_sum);
-        b.store(odds[c], cols_p, c * 16 + 8, tag_sum);
+        b.store(evens[c], cols_p, c * 16, tags.sum);
+        b.store(odds[c], cols_p, c * 16 + 8, tags.sum);
       }
       b.br(sum_tail, {sti});
 
@@ -1170,11 +1056,12 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
 
       b.set_block(rc_cbody);
       const mj::Value rc_coff = b.shl(rc_c, b.ci64(4));
-      const mj::Value rc_xp = b.load_idx(mj::Type::I64, x_cols, rc_c, 3, tag_x);
+      const mj::Value rc_xp =
+          b.load_idx(mj::Type::I64, x_cols, rc_c, 3, tags.x);
       const mj::Value rc_a0 =
-          b.load(mj::Type::F64, b.add(cols_p, rc_coff), 0, tag_sum);
+          b.load(mj::Type::F64, b.add(cols_p, rc_coff), 0, tags.sum);
       const mj::Value rc_a1 =
-          b.load(mj::Type::F64, b.add(cols_p, rc_coff), 8, tag_sum);
+          b.load(mj::Type::F64, b.add(cols_p, rc_coff), 8, tags.sum);
       b.br(rc_ihdr, {b.ci64(0), rc_a0, rc_a1});
 
       b.set_block(rc_ihdr);
@@ -1187,32 +1074,27 @@ bool build_bernoulli_block(const mj::Target& target, int n_cols, mj::Code& code,
       b.set_block(rc_ibody);
       const mj::Value roff = b.shl(rc_i, b.ci64(3));
       const mj::Value nx0 = emit_madd(
-          b, use_fma, b.load(mj::Type::F64, b.add(rc_xp, roff), 0, tag_x),
-          b.load(mj::Type::F64, b.add(d, roff), 0, tag_d), cur0);
+          b, use_fma, b.load(mj::Type::F64, b.add(rc_xp, roff), 0, tags.x),
+          b.load(mj::Type::F64, b.add(d, roff), 0, tags.d), cur0);
       const mj::Value nx1 = emit_madd(
-          b, use_fma, b.load(mj::Type::F64, b.add(rc_xp, roff), 8, tag_x),
-          b.load(mj::Type::F64, b.add(d, roff), 8, tag_d), cur1);
+          b, use_fma, b.load(mj::Type::F64, b.add(rc_xp, roff), 8, tags.x),
+          b.load(mj::Type::F64, b.add(d, roff), 8, tags.d), cur1);
       b.br(rc_ihdr, {b.add(rc_i, b.ci64(2)), nx0, nx1});
 
       b.set_block(rc_cstore);
-      b.store(b.param(rc_cstore, 0), b.add(cols_p, rc_coff), 0, tag_sum);
-      b.store(b.param(rc_cstore, 1), b.add(cols_p, rc_coff), 8, tag_sum);
+      b.store(b.param(rc_cstore, 0), b.add(cols_p, rc_coff), 0, tags.sum);
+      b.store(b.param(rc_cstore, 1), b.add(cols_p, rc_coff), 8, tags.sum);
       b.br(rc_chdr, {b.add(rc_c, b.ci64(1))});
     } else {
       b.br(sum_tail, {sti});
     }
   } else {
-    b.store(b.param(sum_store, 1), lps4, 0, tag_sum);
-    b.store(b.param(sum_store, 2), lps4, 16, tag_sum);
-    b.store(b.param(sum_store, 3), ds4, 0, tag_sum);
-    b.store(b.param(sum_store, 4), ds4, 16, tag_sum);
     for (int c = 0; c < n_cols; ++c)
-      b.store(b.param(sum_store, 5 + c), cols_p, c * 16, tag_sum);
+      b.store(b.param(sum_store, 5 + c), cols_p, c * 16, tags.sum);
     b.br(sum_tail, {sti});
   }
 
-  emit_bern_tail_loop(b, use_fma, sum_tail, yt, sign, lp, d, m, tag_yt, tag_sg,
-                      tag_lp, tag_d);
+  emit_bern_scalar_lp_d_loop(b, use_fma, sum_tail, yt, sign, lp, d, m, tags, 1);
   return mj::compile(fn, target, code, err);
 }
 
@@ -1247,15 +1129,10 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   const mj::Value ds4 = b.arg(9);
   const mj::Value p8 = b.arg(10);
 
-  const mj::MemTag tag_yt{1, true, false};
-  const mj::MemTag tag_sg{2, true, false};
-  const mj::MemTag tag_lp{3, false, false};
-  const mj::MemTag tag_d{4, false, false};
-  const mj::MemTag tag_x{5, true, false};
-  const mj::MemTag tag_sum{7, false, false};
+  const BernTags tags;
 
   const mj::Value any_out =
-      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tag_yt, tag_d,
+      emit_bern_exp_pass(b, lanes, use_fma, yt, d, m, tags.yt, tags.d,
                          target.avx2 || target.isa == mj::Isa::A64);
 
   const mj::Value can_sum = b.band(b.cmp(mj::Cond::Ne, do_sums, b.ci32(0)),
@@ -1265,8 +1142,7 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   const mj::Block plain_vhdr = b.block({mj::Type::I64});
   b.br_cond(can_sum, sum_entry, {}, plain_vhdr, {b.ci64(0)});
 
-  emit_bern_plain_path(b, lanes, use_fma, plain_vhdr, yt, sign, lp, d, m,
-                       tag_yt, tag_sg, tag_lp, tag_d);
+  emit_bern_plain_path(b, lanes, use_fma, plain_vhdr, yt, sign, lp, d, m, tags);
 
   // Fused lp_d + Redux4 + Inner8 path (8 rows per iteration up to inner8_end)
   const int n_acc = (lanes == 4) ? 4 : 8;  // lps, ds, p8
@@ -1284,25 +1160,18 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   b.set_block(sum_entry);
   std::vector<mj::Value> init;
   init.push_back(b.ci64(0));
+  load_bern_lps_ds(b, lanes, lps4, ds4, tags.sum, init);
   if (lanes == 4) {
-    init.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
-    init.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
-    init.push_back(b.load(mj::Type::F64V, p8, 0, tag_sum));
-    init.push_back(b.load(mj::Type::F64V, p8, 32, tag_sum));
+    init.push_back(b.load(mj::Type::F64V, p8, 0, tags.sum));
+    init.push_back(b.load(mj::Type::F64V, p8, 32, tags.sum));
   } else {
-    init.push_back(b.load(mj::Type::F64V, lps4, 0, tag_sum));
-    init.push_back(b.load(mj::Type::F64V, lps4, 16, tag_sum));
-    init.push_back(b.load(mj::Type::F64V, ds4, 0, tag_sum));
-    init.push_back(b.load(mj::Type::F64V, ds4, 16, tag_sum));
     for (int q = 0; q < 4; ++q)
-      init.push_back(b.load(mj::Type::F64V, p8, q * 16, tag_sum));
+      init.push_back(b.load(mj::Type::F64V, p8, q * 16, tags.sum));
   }
   b.br(s8_hdr, init);
 
   b.set_block(s8_hdr);
-  std::vector<mj::Value> cur(s_types.size());
-  for (size_t k = 0; k < s_types.size(); ++k)
-    cur[k] = b.param(s8_hdr, static_cast<int>(k));
+  auto cur = block_params(b, s8_hdr, s_types.size());
   b.br_cond(b.cmp(mj::Cond::Le, b.add(cur[0], b.ci64(8)), inner8_end), s8_body,
             {}, s4_hdr, cur);
 
@@ -1312,39 +1181,24 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   const mj::Value off8 = b.shl(cur[0], b.ci64(3));
   if (lanes == 4) {
     mj::Value l0, d0, l1, d1;
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, off8), 0, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, off8), 0, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, off8), 0, tag_sg),
-                       use_fma, l0, d0);
-    b.store(l0, b.add(lp, off8), 0, tag_lp);
-    b.store(d0, b.add(d, off8), 0, tag_d);
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, off8), 32, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, off8), 32, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, off8), 32, tag_sg),
-                       use_fma, l1, d1);
-    b.store(l1, b.add(lp, off8), 32, tag_lp);
-    b.store(d1, b.add(d, off8), 32, tag_d);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, off8, 0, tags, l0, d0);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, off8, 32, tags, l1, d1);
     nxt[1] = b.add(b.add(cur[1], l0), l1);
     nxt[2] = b.add(b.add(cur[2], d0), d1);
-    nxt[3] =
-        emit_madd(b, use_fma, b.load(mj::Type::F64V, b.add(x0, off8), 0, tag_x),
-                  d0, cur[3]);
+    nxt[3] = emit_madd(b, use_fma,
+                       b.load(mj::Type::F64V, b.add(x0, off8), 0, tags.x), d0,
+                       cur[3]);
     nxt[4] = emit_madd(b, use_fma,
-                       b.load(mj::Type::F64V, b.add(x0, off8), 32, tag_x), d1,
+                       b.load(mj::Type::F64V, b.add(x0, off8), 32, tags.x), d1,
                        cur[4]);
   } else {
     mj::Value lv[4], dv[4];
     for (int q = 0; q < 4; ++q) {
       const int32_t disp = q * 16;
-      emit_bern_lp_d_vec(
-          b, b.load(mj::Type::F64V, b.add(yt, off8), disp, tag_yt),
-          b.load(mj::Type::F64V, b.add(d, off8), disp, tag_d),
-          b.load(mj::Type::F64V, b.add(sign, off8), disp, tag_sg), use_fma,
-          lv[q], dv[q]);
-      b.store(lv[q], b.add(lp, off8), disp, tag_lp);
-      b.store(dv[q], b.add(d, off8), disp, tag_d);
+      emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, off8, disp, tags, lv[q],
+                          dv[q]);
       nxt[5 + q] = emit_madd(
-          b, use_fma, b.load(mj::Type::F64V, b.add(x0, off8), disp, tag_x),
+          b, use_fma, b.load(mj::Type::F64V, b.add(x0, off8), disp, tags.x),
           dv[q], cur[5 + q]);
     }
     nxt[1] = b.add(b.add(cur[1], lv[0]), lv[2]);
@@ -1356,9 +1210,7 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
 
   // Remaining full groups of 4 rows (Redux4 only, NOT Inner8)
   b.set_block(s4_hdr);
-  std::vector<mj::Value> c4(s_types.size());
-  for (size_t k = 0; k < s_types.size(); ++k)
-    c4[k] = b.param(s4_hdr, static_cast<int>(k));
+  auto c4 = block_params(b, s4_hdr, s_types.size());
   b.br_cond(b.cmp(mj::Cond::Le, b.add(c4[0], b.ci64(4)), m), s4_body, {},
             s_store, c4);
 
@@ -1368,28 +1220,13 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
   const mj::Value off4 = b.shl(c4[0], b.ci64(3));
   if (lanes == 4) {
     mj::Value l0, d0;
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, off4), 0, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, off4), 0, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, off4), 0, tag_sg),
-                       use_fma, l0, d0);
-    b.store(l0, b.add(lp, off4), 0, tag_lp);
-    b.store(d0, b.add(d, off4), 0, tag_d);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, off4, 0, tags, l0, d0);
     n4[1] = b.add(c4[1], l0);
     n4[2] = b.add(c4[2], d0);
   } else {
     mj::Value l0, d0, l1, d1;
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, off4), 0, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, off4), 0, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, off4), 0, tag_sg),
-                       use_fma, l0, d0);
-    b.store(l0, b.add(lp, off4), 0, tag_lp);
-    b.store(d0, b.add(d, off4), 0, tag_d);
-    emit_bern_lp_d_vec(b, b.load(mj::Type::F64V, b.add(yt, off4), 16, tag_yt),
-                       b.load(mj::Type::F64V, b.add(d, off4), 16, tag_d),
-                       b.load(mj::Type::F64V, b.add(sign, off4), 16, tag_sg),
-                       use_fma, l1, d1);
-    b.store(l1, b.add(lp, off4), 16, tag_lp);
-    b.store(d1, b.add(d, off4), 16, tag_d);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, off4, 0, tags, l0, d0);
+    emit_bern_lp_d_step(b, use_fma, yt, sign, lp, d, off4, 16, tags, l1, d1);
     n4[1] = b.add(c4[1], l0);
     n4[2] = b.add(c4[2], l1);
     n4[3] = b.add(c4[3], d0);
@@ -1399,23 +1236,17 @@ bool build_bernoulli_k1(const mj::Target& target, mj::Code& code,
 
   b.set_block(s_store);
   const mj::Value sti = b.param(s_store, 0);
+  store_bern_lps_ds(b, lanes, s_store, lps4, ds4, tags.sum);
   if (lanes == 4) {
-    b.store(b.param(s_store, 1), lps4, 0, tag_sum);
-    b.store(b.param(s_store, 2), ds4, 0, tag_sum);
-    b.store(b.param(s_store, 3), p8, 0, tag_sum);
-    b.store(b.param(s_store, 4), p8, 32, tag_sum);
+    b.store(b.param(s_store, 3), p8, 0, tags.sum);
+    b.store(b.param(s_store, 4), p8, 32, tags.sum);
   } else {
-    b.store(b.param(s_store, 1), lps4, 0, tag_sum);
-    b.store(b.param(s_store, 2), lps4, 16, tag_sum);
-    b.store(b.param(s_store, 3), ds4, 0, tag_sum);
-    b.store(b.param(s_store, 4), ds4, 16, tag_sum);
     for (int q = 0; q < 4; ++q)
-      b.store(b.param(s_store, 5 + q), p8, q * 16, tag_sum);
+      b.store(b.param(s_store, 5 + q), p8, q * 16, tags.sum);
   }
   b.br(s_tail, {sti});
 
-  emit_bern_tail_loop(b, use_fma, s_tail, yt, sign, lp, d, m, tag_yt, tag_sg,
-                      tag_lp, tag_d);
+  emit_bern_scalar_lp_d_loop(b, use_fma, s_tail, yt, sign, lp, d, m, tags, 1);
   return mj::compile(fn, target, code, err);
 }
 
