@@ -6154,29 +6154,38 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
   const FnInfo I = analyze(m, fn_idx, false);
   using LR = std::tuple<size_t, RegionId, ValueId, int64_t, int64_t>;
   std::vector<uint8_t> cov(m.num_ops(), 0);
+  std::vector<int64_t> memo(m.types.size(), 0);
+  std::vector<ValueId> memo_ix(m.types.size());
+  std::vector<uint32_t> touched;
+  std::map<vector<uint64_t>, uint64_t> intern;
   auto out_of = [&](RegionId r, ValueId v) {
     const auto& a = m.region(r).args;
     return !lp_def_in(I, v, r).valid() &&
            std::find(a.begin(), a.end(), v) == a.end();
   };
-  auto key_of = [&](auto&& self, const LR& lr, ValueId v, vector<uint64_t>* k,
-                    ValueId* ix, bool mark, int d) -> bool {
+  auto id_of = [&](auto&& self, const LR& lr, ValueId v, int d) -> int64_t {
+    if (d > 64 || v == std::get<2>(lr) || v.v >= memo.size()) return -1;
+    if (memo[v.v] != 0) return memo[v.v];
+    touched.push_back(v.v);
     const RegionId br = std::get<1>(lr);
     const OpId oi = lp_def_in(I, v, br);
-    if (d > 24 || v == std::get<2>(lr)) return false;
+    auto put = [&](vector<uint64_t> node, ValueId ix) -> int64_t {
+      memo_ix[v.v] = ix;
+      return memo[v.v] =
+                 (int64_t)intern.emplace(std::move(node), intern.size() + 1)
+                     .first->second;
+    };
     if (!oi.valid())
-      return out_of(br, v) && (!k || (k->insert(k->end(), {2, v.v}), true));
+      return out_of(br, v) ? put({2, v.v}, {}) : (memo[v.v] = -1);
     const Op op = m.op(oi);
     if (op.n_regions || op.n_out != 1 || len(m, v) != 1 ||
         (op.kind != OpKind::Extract && op_is_pinned(op)) ||
         (op.flags & (kEffect | kKeepUnread | kRequiresCompensatedAdjoint)))
-      return false;
-    if (mark && oi.v < cov.size()) cov[oi.v] = 1;
+      return memo[v.v] = -1;
     if (op.kind == OpKind::Const) {
       uint64_t b = 0;
       std::memcpy(&b, &m.pool[op.aux], sizeof b);
-      return !k ||
-             (k->insert(k->end(), {3, (uint64_t)m.type(v).elem, b}), true);
+      return put({3, (uint64_t)m.type(v).elem, b}, {});
     }
     if (op.kind == OpKind::Extract) {
       const Type ct = m.type(m.in(op, 0));
@@ -6185,22 +6194,33 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
       if (op.n_in != 2 || !out_of(br, m.in(op, 0)) || ct.rank != 1 ||
           ct.size() != trip || !flat_index_affine(m, I, op, 1, 1, ct, &a) ||
           a.iv != std::get<2>(lr).v || a.coef != 1 || a.off != -lo)
-        return false;
-      if (k) k->insert(k->end(), {4, m.in(op, 0).v, (uint64_t)ct.elem});
-      if (!ix->valid()) *ix = m.in(op, 1);
-      return true;
+        return memo[v.v] = -1;
+      return put({4, m.in(op, 0).v, (uint64_t)ct.elem}, m.in(op, 1));
     }
     if (op.kind < OpKind::Unary || op.kind > OpKind::Cast ||
         op_can_ever_throw(m, op))
-      return false;
-    if (k)
-      k->insert(k->end(), {5,
-                           (uint64_t)op.kind | ((uint64_t)op.sub << 16) |
-                               ((uint64_t)op.law << 32),
-                           op.aux, (uint64_t)m.type(v).elem});
+      return memo[v.v] = -1;
+    vector<uint64_t> node{
+        5,
+        (uint64_t)op.kind | ((uint64_t)op.sub << 16) | ((uint64_t)op.law << 32),
+        op.aux, (uint64_t)m.type(v).elem};
+    ValueId ix{};
+    for (int j = 0; j < op.n_in; ++j) {
+      const ValueId cj = m.in(op, j);
+      const int64_t cid = self(self, lr, cj, d + 1);
+      if (cid <= 0) return memo[v.v] = -1;
+      node.push_back((uint64_t)cid);
+      if (!ix.valid()) ix = memo_ix[cj.v];
+    }
+    return put(std::move(node), ix);
+  };
+  auto mark = [&](auto&& self, RegionId br, OpId oi) -> void {
+    if (oi.v >= cov.size() || cov[oi.v]) return;
+    cov[oi.v] = 1;
+    const Op op = m.op(oi);
     for (int j = 0; j < op.n_in; ++j)
-      if (!self(self, lr, m.in(op, j), k, ix, mark, d + 1)) return false;
-    return true;
+      if (const OpId d = lp_def_in(I, m.in(op, j), br); d.valid())
+        self(self, br, d);
   };
   int changed = 0;
   for (RegionId r : I.regions) {
@@ -6213,22 +6233,25 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
           hi - lo + 1 >= 16 && hi - lo + 1 <= (1 << 20))
         lrs.emplace_back(i, op.region_id(0), m.region(op, 0).args[0], lo, hi);
     }
-    std::map<vector<uint64_t>, vector<std::tuple<size_t, OpId, ValueId>>>
+    std::map<std::tuple<uint64_t, int64_t, int64_t>,
+             vector<std::tuple<size_t, OpId, ValueId>>>
         groups;
-    for (size_t li = 0; li < lrs.size() && lrs.size() >= 2; ++li)
+    for (size_t li = 0; li < lrs.size() && lrs.size() >= 2; ++li) {
       for (OpId boi : m.region(std::get<1>(lrs[li])).ops) {
         const Op op = m.op(boi);
-        vector<uint64_t> k{(uint64_t)std::get<3>(lrs[li]),
-                           (uint64_t)std::get<4>(lrs[li])};
-        ValueId ix{};
-        if (op.n_out == 1 && lp_is_f64_scalar(m, m.out(op, 0)) &&
-            ((op.kind == OpKind::Unary && unary_is_heavy((UnaryOp)op.sub)) ||
-             (op.kind == OpKind::Binary &&
-              binary_is_heavy((BinaryOp)op.sub))) &&
-            key_of(key_of, lrs[li], m.out(op, 0), &k, &ix, false, 0) &&
-            ix.valid())
-          groups[std::move(k)].emplace_back(li, boi, ix);
+        if (op.n_out != 1 || !lp_is_f64_scalar(m, m.out(op, 0)) ||
+            !((op.kind == OpKind::Unary && unary_is_heavy((UnaryOp)op.sub)) ||
+              (op.kind == OpKind::Binary && binary_is_heavy((BinaryOp)op.sub))))
+          continue;
+        const ValueId ov = m.out(op, 0);
+        const int64_t id = id_of(id_of, lrs[li], ov, 0);
+        if (id > 0 && memo_ix[ov.v].valid())
+          groups[{(uint64_t)id, std::get<3>(lrs[li]), std::get<4>(lrs[li])}]
+              .emplace_back(li, boi, memo_ix[ov.v]);
       }
+      for (uint32_t tv : touched) memo[tv] = 0, memo_ix[tv] = {};
+      touched.clear();
+    }
     std::map<size_t, vector<OpId>> ins_pre;
     for (auto it = groups.rbegin(); it != groups.rend(); ++it) {
       const auto& os = it->second;
@@ -6277,13 +6300,12 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
         continue;
       }
       for (const auto& [oi_li, rt, oi_ix] : os) {
-        ValueId ix = oi_ix;
-        key_of(key_of, lrs[oi_li], m.out(m.op(rt), 0), nullptr, &ix, true, 0);
+        mark(mark, std::get<1>(lrs[oi_li]), rt);
         Op ext = m.op(rt);
         ext.kind = OpKind::Extract;
         ext.sub = ext.aux = ext.law = ext.flags = 0;
         m.replace_op(rt, ext);
-        set_ins(m, rt, {hv, ix});
+        set_ins(m, rt, {hv, oi_ix});
         ++changed;
       }
     }

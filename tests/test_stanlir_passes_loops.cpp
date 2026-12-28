@@ -5999,6 +5999,35 @@ void test_hoist_shared_loop_cones() {
     expect_count("hoist_checked_log1p_kept",
                  count_op(opt, OpKind::Unary, (uint16_t)UnaryOp::Log1p), 2);
   }
+  // 4) Deep shared DAG (21x v = v * v) must hash-cons in O(N) time/memory.
+  {
+    std::vector<double> xd(N);
+    for (int i = 0; i < N; ++i) xd[(size_t)i] = 0.999 + 1e-4 * i;
+    auto emit_dag = [](Builder& b, ValueId x, ValueId iv) {
+      ValueId v = b.extract(x, {iv});
+      for (int s = 0; s < 21; ++s) v = mul(b, v, v);
+      return b.unary(UnaryOp::Exp, v);
+    };
+    const Prog base = build(
+        [&](Builder& b) {
+          const ValueId x = b.param(Type::vec(N));
+          for (int k = 0; k < 2; ++k)
+            b.for_loop(i32(b, 0), i32(b, N - 1), {},
+                       [&](ValueId iv, const std::vector<ValueId>&) {
+                         b.target_add(emit_dag(b, x, iv));
+                         return std::vector<ValueId>{};
+                       });
+        },
+        all);
+    Prog opt = base;
+    pass_fuse_loops(opt.m, opt.fn, po, kFuseAll);
+    assert_function_valid(opt.m, FuncId{opt.fn}, IrStage::High,
+                          "hoist_shared_dag");
+    expect_count("hoist_dag_exp_once",
+                 count_op(opt, OpKind::Unary, (uint16_t)UnaryOp::Exp), 1);
+    check_parity("hoist_dag_interp", base, opt, {xd}, 1e-12);
+    check_parity("hoist_dag_native", base, opt, {xd}, 1e-12, true);
+  }
 }
 
 }  // namespace
