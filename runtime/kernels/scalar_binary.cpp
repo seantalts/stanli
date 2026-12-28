@@ -416,37 +416,29 @@ struct BesselDual {
   double v, dv, dz;  // value, d/d(order), d/d(argument)
 };
 inline BesselDual bd_const(double x) { return {x, 0.0, 0.0}; }
-inline BesselDual operator+(BesselDual a, BesselDual b) {
-  return {a.v + b.v, a.dv + b.dv, a.dz + b.dz};
-}
-inline BesselDual operator-(BesselDual a, BesselDual b) {
-  return {a.v - b.v, a.dv - b.dv, a.dz - b.dz};
-}
-inline BesselDual operator*(BesselDual a, BesselDual b) {
-  return {a.v * b.v, a.dv * b.v + a.v * b.dv, a.dz * b.v + a.v * b.dz};
-}
+#define STANLI_BD_OP(op, rv, rdv, rdz)                        \
+  inline BesselDual operator op(BesselDual a, BesselDual b) { \
+    return {rv, rdv, rdz};                                    \
+  }
+STANLI_BD_OP(+, a.v + b.v, a.dv + b.dv, a.dz + b.dz)
+STANLI_BD_OP(-, a.v - b.v, a.dv - b.dv, a.dz - b.dz)
+STANLI_BD_OP(*, a.v* b.v, a.dv* b.v + a.v * b.dv, a.dz* b.v + a.v * b.dz)
+#undef STANLI_BD_OP
 inline BesselDual operator/(BesselDual a, BesselDual b) {
   const double q = a.v / b.v;
   return {q, (a.dv - q * b.dv) / b.v, (a.dz - q * b.dz) / b.v};
 }
-inline BesselDual operator*(double c, BesselDual a) {
-  return {c * a.v, c * a.dv, c * a.dz};
-}
-inline BesselDual operator*(BesselDual a, double c) {
-  return {a.v * c, a.dv * c, a.dz * c};
-}
-inline BesselDual operator+(BesselDual a, double c) {
-  return {a.v + c, a.dv, a.dz};
-}
-inline BesselDual operator+(double c, BesselDual a) {
-  return {c + a.v, a.dv, a.dz};
-}
-inline BesselDual operator-(BesselDual a, double c) {
-  return {a.v - c, a.dv, a.dz};
-}
-inline BesselDual operator-(double c, BesselDual a) {
-  return {c - a.v, -a.dv, -a.dz};
-}
+#define STANLI_BD_SCAL(op, lv, ldv, ldz, rv, rdv, rdz)    \
+  inline BesselDual operator op(double c, BesselDual a) { \
+    return {lv, ldv, ldz};                                \
+  }                                                       \
+  inline BesselDual operator op(BesselDual a, double c) { \
+    return {rv, rdv, rdz};                                \
+  }
+STANLI_BD_SCAL(*, c* a.v, c* a.dv, c* a.dz, a.v* c, a.dv* c, a.dz* c)
+STANLI_BD_SCAL(+, c + a.v, a.dv, a.dz, a.v + c, a.dv, a.dz)
+STANLI_BD_SCAL(-, c - a.v, -a.dv, -a.dz, a.v - c, a.dv, a.dz)
+#undef STANLI_BD_SCAL
 // Chain rule for a function whose derivative at a.v is d.
 inline BesselDual bd_apply(BesselDual a, double value, double d) {
   return {value, a.dv * d, a.dz * d};
@@ -1079,23 +1071,21 @@ void binary_int_fwd(KernelCtx& ctx, F&& f) {
 
 // Both macros hand their lambda (real, int) and put the two back in the
 // function's own order, so the kernel templates stay ignorant of it.
-#define STANLI_DEFINE_BINARY_INT_FIRST(code, name, fn) \
-  void name##_2fwd(KernelCtx& ctx) {                   \
-    binary_int_fwd<true>(ctx, IntRule<code>::value);   \
-  }                                                    \
-  void name##_2bwd(KernelCtx& ctx) { binary_int_bwd<true, IntRule<code>>(ctx); }
-STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_DEFINE_BINARY_INT_FIRST)
-#undef STANLI_DEFINE_BINARY_INT_FIRST
-
-#define STANLI_DEFINE_BINARY_INT_SECOND(code, name, fn) \
-  void name##_2fwd(KernelCtx& ctx) {                    \
-    binary_int_fwd<false>(ctx, IntRule<code>::value);   \
-  }                                                     \
-  void name##_2bwd(KernelCtx& ctx) {                    \
-    binary_int_bwd<false, IntRule<code>>(ctx);          \
+#define STANLI_DEFINE_BINARY_INT(code, name, int_first)   \
+  void name##_2fwd(KernelCtx& ctx) {                      \
+    binary_int_fwd<int_first>(ctx, IntRule<code>::value); \
+  }                                                       \
+  void name##_2bwd(KernelCtx& ctx) {                      \
+    binary_int_bwd<int_first, IntRule<code>>(ctx);        \
   }
-STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_DEFINE_BINARY_INT_SECOND)
-#undef STANLI_DEFINE_BINARY_INT_SECOND
+#define STANLI_DEF_IF(code, name, fn) STANLI_DEFINE_BINARY_INT(code, name, true)
+#define STANLI_DEF_IS(code, name, fn) \
+  STANLI_DEFINE_BINARY_INT(code, name, false)
+STANLI_SCALAR_BINARY_INT_FIRST_LIST(STANLI_DEF_IF)
+STANLI_SCALAR_BINARY_INT_SECOND_LIST(STANLI_DEF_IS)
+#undef STANLI_DEF_IS
+#undef STANLI_DEF_IF
+#undef STANLI_DEFINE_BINARY_INT
 
 }  // namespace
 

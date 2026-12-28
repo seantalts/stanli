@@ -26,6 +26,11 @@ namespace {
 
 // ---- pure-double matrix & vector kernels ----------------------------------
 
+inline void set_identity(double* m, int64_t n) {
+  std::fill_n(m, n * n, 0.0);
+  for (int64_t i = 0; i < n; ++i) m[i + i * n] = 1.0;
+}
+
 void determinant_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0];
   const CMapMat m(ctx.in[0].data, n, n);
@@ -56,8 +61,7 @@ void determinant_bwd(KernelCtx& ctx) {
     det *= lu[i + i * n];
     if (piv[i] != i) det = -det;
   }
-  std::fill_n(inv, nn, 0.0);
-  for (int64_t i = 0; i < n; ++i) inv[i + i * n] = 1.0;
+  set_identity(inv, n);
   // A^T * inv = I => inv = A^{-T}. Use portable::getrs when singular to keep
   // IEEE 0/0 -> NaN parity with Eigen's PartialPivLU inverse.
   if (info == 0) {
@@ -79,16 +83,12 @@ void log_det_spd_fwd(KernelCtx& ctx) {
   const CMapMat a(ctx.in[0].data, n, n);
   stanli::checks::check_symmetric("log_determinant", "M", a);
   const auto ldlt = a.ldlt();
-  if (ldlt.info() != Eigen::Success) {
-    constexpr double y = 0;
+  if (ldlt.info() != Eigen::Success)
     stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
-                                       y, "failed LDLT factorization");
-  }
-  if (ldlt.isNegative() || (ldlt.vectorD().array() <= 1e-16).any()) {
-    constexpr double y = 0;
+                                       0.0, "failed LDLT factorization");
+  if (ldlt.isNegative() || (ldlt.vectorD().array() <= 1e-16).any())
     stanli::checks::throw_domain_error("log_determinant_spd", "matrix argument",
-                                       y, "matrix is negative definite");
-  }
+                                       0.0, "matrix is negative definite");
   ctx.out.data[0] = ldlt.vectorD().array().log().sum();
 }
 void log_det_spd_bwd(KernelCtx& ctx) {
@@ -167,8 +167,7 @@ void chol2inv_bwd(KernelCtx& ctx) {
   double* dL =
       use_stack ? stack_dl : mark.alloc<double>(static_cast<size_t>(nn));
 
-  std::fill_n(M, nn, 0.0);
-  for (int64_t i = 0; i < n; ++i) M[i + i * n] = 1.0;
+  set_identity(M, n);
   dense_blas::trsm_or_portable(true, true, false, false, n, n, 1.0, L, n, M, n);
   for (int64_t j = 0; j < n; ++j)
     for (int64_t i = 0; i < n; ++i)
@@ -179,21 +178,12 @@ void chol2inv_bwd(KernelCtx& ctx) {
                                n);
   dense_blas::trsm_or_portable(true, true, true, false, n, n, 1.0, L, n, dL, n);
 
-  bool dl_has_nan = false;
-  for (int64_t i = 0; i < nn; ++i) {
-    if (std::isnan(dL[i])) {
-      dl_has_nan = true;
-      break;
-    }
-  }
+  const bool dl_has_nan =
+      std::any_of(dL, dL + nn, [](double v) { return std::isnan(v); });
   if (dl_has_nan) {
     bool all_fin = true;
-    for (int64_t i = 0; i < nn; ++i) {
-      if (!std::isfinite(M[i]) || !std::isfinite(S[i])) {
-        all_fin = false;
-        break;
-      }
-    }
+    for (int64_t i = 0; i < nn && all_fin; ++i)
+      all_fin = std::isfinite(M[i]) && std::isfinite(S[i]);
     if (all_fin) {
       // A product that overflows to inf, times a zero entry of M, gives
       // inf * 0 = NaN where the derivative is 0 (diagonal L of 1e-150, seed on
@@ -312,6 +302,21 @@ inline void fill_log_theta(const double* theta, double* log_theta,
     for (int64_t n = 0; n < width; ++n) log_theta[n] = std::log(theta[n]);
 }
 
+inline void fill_log_mix_tmp(const double* lam, const double* log_theta,
+                             double* tmp, int64_t width, double& mx,
+                             int64_t& m_idx) {
+  mx = width > 0 ? lam[0] + log_theta[0] : 0.0;
+  m_idx = 0;
+  for (int64_t n = 0; n < width; ++n) {
+    const double v = lam[n] + log_theta[n];
+    tmp[n] = v;
+    if (v > mx) {
+      mx = v;
+      m_idx = n;
+    }
+  }
+}
+
 inline double log_mix_lse_chunked(const double* tmp, int64_t width, double mx,
                                   int64_t m_idx) {
   if (!std::isfinite(mx)) return stan::math::log_sum_exp(CMapVec(tmp, width));
@@ -338,8 +343,8 @@ void log_mix_vec_fwd(KernelCtx& ctx) {
         stan::math::log_mix(theta, CMapVec(ctx.in[1].data, ctx.in[1].len));
     return;
   }
+  stanli::checks::check_bounded("log_mix", "theta", theta, 0, 1);
   if (width <= 0 || arrays == 0) {
-    stanli::checks::check_bounded("log_mix", "theta", theta, 0, 1);
     ctx.out.data[0] =
         arrays == 0
             ? 0.0
@@ -348,7 +353,6 @@ void log_mix_vec_fwd(KernelCtx& ctx) {
                                                   Vec<double>(width)));
     return;
   }
-  stanli::checks::check_bounded("log_mix", "theta", theta, 0, 1);
   for (int64_t m = 0; m < arrays; ++m) {
     const CMapVec lam(ctx.in[1].data + m * width, width);
     stanli::checks::check_not_nan("log_mix", "lambda", lam);
@@ -362,18 +366,10 @@ void log_mix_vec_fwd(KernelCtx& ctx) {
   double* logp = scratch.alloc<double>(static_cast<size_t>(arrays));
   fill_log_theta(ctx.in[0].data, log_theta, width);
   for (int64_t m = 0; m < arrays; ++m) {
-    const double* lam = ctx.in[1].data + m * width;
-    double mx = lam[0] + log_theta[0];
+    double mx = 0.0;
     int64_t m_idx = 0;
-    tmp[0] = mx;
-    for (int64_t n = 1; n < width; ++n) {
-      const double v = lam[n] + log_theta[n];
-      tmp[n] = v;
-      if (v > mx) {
-        mx = v;
-        m_idx = n;
-      }
-    }
+    fill_log_mix_tmp(ctx.in[1].data + m * width, log_theta, tmp, width, mx,
+                     m_idx);
     logp[m] = log_mix_lse_chunked(tmp, width, mx, m_idx);
   }
   ctx.out.data[0] = CMapVec(logp, arrays).sum();
@@ -401,16 +397,9 @@ void log_mix_vec_bwd(KernelCtx& ctx) {
   alignas(64) double xbuf[64], ebuf[64];
   for (int64_t a = 0; a < arrays; ++a) {
     const double* lam = ctx.in[1].data + a * M;
-    double mx = M > 0 ? log_theta[0] + lam[0] : 0.0;
+    double mx = 0.0;
     int64_t m_idx = 0;
-    for (int64_t m = 0; m < M; ++m) {
-      const double v = log_theta[m] + lam[m];
-      tmp[m] = v;
-      if (v > mx) {
-        mx = v;
-        m_idx = m;
-      }
-    }
+    fill_log_mix_tmp(lam, log_theta, tmp, M, mx, m_idx);
     const double lp = M >= 16 ? log_mix_lse_chunked(tmp, M, mx, m_idx)
                               : stan::math::log_sum_exp(CMapVec(tmp, M));
     double* adj0 = ctx.in_adj[0].data;

@@ -28,9 +28,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-
-#include <cmath>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -77,45 +74,32 @@ void check_leaf(const double* values, int64_t rows, int64_t cols,
   Eigen::Map<const Eigen::VectorXd> vector(values, (Eigen::Index)rows);
   Eigen::Map<const Eigen::MatrixXd> matrix(values, (Eigen::Index)rows,
                                            (Eigen::Index)cols);
-  constexpr const char* function = "";
+  const char* cname = name.c_str();
   switch (spec.kind) {
     case mir::Transform::Simplex:
-      stanli::checks::check_simplex(function, name.c_str(), vector);
-      return;
+      return stanli::checks::check_simplex("", cname, vector);
     case mir::Transform::Ordered:
-      stanli::checks::check_ordered(function, name.c_str(), vector);
-      return;
+      return stanli::checks::check_ordered("", cname, vector);
     case mir::Transform::PositiveOrdered:
-      stanli::checks::check_positive_ordered(function, name.c_str(), vector);
-      return;
+      return stanli::checks::check_positive_ordered("", cname, vector);
     case mir::Transform::UnitVector:
-      stanli::checks::check_unit_vector(function, name.c_str(), vector);
-      return;
+      return stanli::checks::check_unit_vector("", cname, vector);
     case mir::Transform::SumToZero:
       if (spec.leaf == StructuredLeaf::Matrix)
-        stanli::checks::check_sum_to_zero(function, name.c_str(), matrix);
-      else
-        stanli::checks::check_sum_to_zero(function, name.c_str(), vector);
-      return;
+        return stanli::checks::check_sum_to_zero("", cname, matrix);
+      return stanli::checks::check_sum_to_zero("", cname, vector);
     case mir::Transform::CholeskyCorr:
-      stanli::checks::check_cholesky_factor_corr(function, name.c_str(),
-                                                 matrix);
-      return;
+      return stanli::checks::check_cholesky_factor_corr("", cname, matrix);
     case mir::Transform::Correlation:
-      stanli::checks::check_corr_matrix(function, name.c_str(), matrix);
-      return;
+      return stanli::checks::check_corr_matrix("", cname, matrix);
     case mir::Transform::Covariance:
-      stanli::checks::check_cov_matrix(function, name.c_str(), matrix);
-      return;
+      return stanli::checks::check_cov_matrix("", cname, matrix);
     case mir::Transform::CholeskyCov:
-      stanli::checks::check_cholesky_factor(function, name.c_str(), matrix);
-      return;
+      return stanli::checks::check_cholesky_factor("", cname, matrix);
     case mir::Transform::StochasticColumn:
-      stanli::checks::check_stochastic_column(function, name.c_str(), matrix);
-      return;
+      return stanli::checks::check_stochastic_column("", cname, matrix);
     case mir::Transform::StochasticRow:
-      stanli::checks::check_stochastic_row(function, name.c_str(), matrix);
-      return;
+      return stanli::checks::check_stochastic_row("", cname, matrix);
     default:
       throw std::logic_error("unsupported structured-check kind");
   }
@@ -145,16 +129,65 @@ bool pos_definite_valid_fast(const double* one, int64_t rows) {
   }
   Eigen::Map<const Eigen::MatrixXd> matrix(one, (Eigen::Index)rows,
                                            (Eigen::Index)rows);
+  auto ldlt_ok = [&](auto& ldlt) {
+    return ldlt.info() == Eigen::Success && ldlt.isPositive() &&
+           (ldlt.vectorD().array() > 0.0).all();
+  };
   if (rows <= 8) {
     using SmallMat =
         Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 8, 8>;
     Eigen::LDLT<SmallMat> ldlt(matrix);
-    return ldlt.info() == Eigen::Success && ldlt.isPositive() &&
-           (ldlt.vectorD().array() > 0.0).all();
+    return ldlt_ok(ldlt);
   }
   Eigen::LDLT<Eigen::MatrixXd> ldlt(matrix);
-  return ldlt.info() == Eigen::Success && ldlt.isPositive() &&
-         (ldlt.vectorD().array() > 0.0).all();
+  return ldlt_ok(ldlt);
+}
+
+bool cholesky_shape_valid(const double* one, int64_t rows, int64_t cols) {
+  for (int64_t c = 1; c < cols; ++c)
+    for (int64_t r = 0; r < c; ++r)
+      if (one[r + c * rows] != 0.0) return false;
+  for (int64_t d = 0; d < cols; ++d)
+    if (!(one[d + d * rows] > 0.0)) return false;
+  return true;
+}
+
+template <bool Column>
+bool stochastic_valid(const double* one, int64_t rows, int64_t cols,
+                      double tol) {
+  if (rows <= 0 || cols <= 0) return false;
+  const int64_t outer = Column ? cols : rows;
+  const int64_t inner = Column ? rows : cols;
+  for (int64_t o = 0; o < outer; ++o) {
+    double vec_sum = 0.0;
+    for (int64_t k = 0; k < inner; ++k) {
+      const double v = one[Column ? (k + o * rows) : (o + k * rows)];
+      if (!(v >= 0.0)) return false;
+      vec_sum += v;
+    }
+    if (!(std::fabs(1.0 - vec_sum) <= tol)) return false;
+  }
+  return true;
+}
+
+void decode_outer_index(int64_t leaf, const std::vector<int64_t>& dims,
+                        size_t outer_rank, int64_t* index) {
+  int64_t rem = leaf;
+  for (size_t d = outer_rank; d-- > 0;) {
+    index[d] = rem % dims[d];
+    rem /= dims[d];
+  }
+}
+
+int64_t outer_serial_offset(const int64_t* index,
+                            const std::vector<int64_t>& dims,
+                            size_t outer_rank) {
+  int64_t offset = 0, stride = 1;
+  for (size_t d = 0; d < outer_rank; ++d) {
+    offset += index[d] * stride;
+    stride *= dims[d];
+  }
+  return offset;
 }
 
 bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
@@ -209,11 +242,7 @@ bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
     case mir::Transform::CholeskyCorr: {
       if (rows != cols) return false;
       if (rows == 0) return true;
-      for (int64_t c = 1; c < cols; ++c)
-        for (int64_t r = 0; r < c; ++r)
-          if (one[r + c * rows] != 0.0) return false;
-      for (int64_t d = 0; d < rows; ++d)
-        if (!(one[d + d * rows] > 0.0)) return false;
+      if (!cholesky_shape_valid(one, rows, cols)) return false;
       const double safe_tol = cols <= 1024 ? tol * 0.99 : 0.0;
       for (int64_t r = 0; r < rows; ++r) {
         double ssq = 0.0;
@@ -240,45 +269,16 @@ bool leaf_valid_fast(const double* one, int64_t rows, int64_t cols,
       if (rows != cols || rows <= 0) return false;
       return pos_definite_valid_fast(one, rows);
     case mir::Transform::CholeskyCov:
-      if (cols > rows || cols <= 0) return false;
-      for (int64_t c = 1; c < cols; ++c)
-        for (int64_t r = 0; r < c; ++r)
-          if (one[r + c * rows] != 0.0) return false;
-      for (int64_t d = 0; d < cols; ++d)
-        if (!(one[d + d * rows] > 0.0)) return false;
-      return true;
+      return cols <= rows && cols > 0 && cholesky_shape_valid(one, rows, cols);
     case mir::Transform::StochasticColumn:
-      if (rows <= 0 || cols <= 0) return false;
-      for (int64_t j = 0; j < cols; ++j) {
-        const double* col = one + j * rows;
-        double vec_sum = 0.0;
-        for (int64_t i = 0; i < rows; ++i) {
-          if (!(col[i] >= 0.0)) return false;
-          vec_sum += col[i];
-        }
-        if (!(std::fabs(1.0 - vec_sum) <= tol)) return false;
-      }
-      return true;
+      return stochastic_valid<true>(one, rows, cols, tol);
     case mir::Transform::StochasticRow:
-      if (rows <= 0 || cols <= 0) return false;
-      for (int64_t i = 0; i < rows; ++i) {
-        double vec_sum = 0.0;
-        for (int64_t j = 0; j < cols; ++j) {
-          const double v = one[i + j * rows];
-          if (!(v >= 0.0)) return false;
-          vec_sum += v;
-        }
-        if (!(std::fabs(1.0 - vec_sum) <= tol)) return false;
-      }
-      return true;
+      return stochastic_valid<false>(one, rows, cols, tol);
     default:
       return false;
   }
 }
 
-}  // namespace
-
-namespace {
 void check_structured_value_with_arena(const double* values, int64_t len,
                                        const StructuredCheckSpec& spec,
                                        ScratchArena* arena) {
@@ -314,11 +314,7 @@ void check_structured_value_with_arena(const double* values, int64_t len,
     if (spec.kind != mir::Transform::Correlation &&
         spec.kind != mir::Transform::Covariance && outer_rank > 0) {
       std::vector<int64_t> index(outer_rank);
-      int64_t rem = leaf;
-      for (size_t d = outer_rank; d-- > 0;) {
-        index[d] = rem % spec.dims[d];
-        rem /= spec.dims[d];
-      }
+      decode_outer_index(leaf, spec.dims, outer_rank, index.data());
       for (int64_t i : index) name += "[" + std::to_string(i + 1) + "]";
     }
     without_check_prefix([&] { check_leaf(one, rows, cols, name, spec); });
@@ -336,17 +332,9 @@ void check_structured_value_with_arena(const double* values, int64_t len,
   double* gathered = scratch.alloc<double>(static_cast<size_t>(leaf_len));
   int64_t* index = scratch.alloc<int64_t>(outer_rank);
   for (int64_t leaf = 0; leaf < batch; ++leaf) {
-    int64_t rem = leaf;
-    for (size_t d = outer_rank; d-- > 0;) {
-      index[d] = rem % spec.dims[d];
-      rem /= spec.dims[d];
-    }
-    int64_t outer_serial = 0;
-    int64_t stride = 1;
-    for (size_t d = 0; d < outer_rank; ++d) {
-      outer_serial += index[d] * stride;
-      stride *= spec.dims[d];
-    }
+    decode_outer_index(leaf, spec.dims, outer_rank, index);
+    const int64_t outer_serial =
+        outer_serial_offset(index, spec.dims, outer_rank);
     for (int64_t e = 0; e < leaf_len; ++e)
       gathered[e] = values[outer_serial + batch * e];
     if (!leaf_valid_fast(gathered, rows, cols, spec))
@@ -365,12 +353,10 @@ void check_bound_value(const double* values, int64_t len, const double* bound,
                        const CheckGeometry& geometry, bool lower) {
   const bool scalar_bound = bound_len == 1;
   bool all_pass = true;
-  if (lower)
-    for (int64_t i = 0; i < len; ++i)
-      all_pass &= values[i] >= bound[scalar_bound ? 0 : i];
-  else
-    for (int64_t i = 0; i < len; ++i)
-      all_pass &= values[i] <= bound[scalar_bound ? 0 : i];
+  for (int64_t i = 0; i < len; ++i) {
+    const double b = bound[scalar_bound ? 0 : i];
+    all_pass &= lower ? (values[i] >= b) : (values[i] <= b);
+  }
   if (all_pass) return;
   const auto check = [&](const std::string& element_name, const auto& y,
                          const auto& b) {
@@ -404,22 +390,15 @@ void check_bound_value(const double* values, int64_t len, const double* bound,
                 out.begin());
       return;
     }
-    int64_t outer_serial = 0, stride = 1;
-    for (size_t d = 0; d < outer_rank; ++d) {
-      outer_serial += index[d] * stride;
-      stride *= dims[d];
-    }
+    const int64_t outer_serial =
+        outer_serial_offset(index.data(), dims, outer_rank);
     for (int64_t e = 0; e < leaf_len; ++e)
       out[(size_t)e] = source[outer_serial + batch * e];
   };
   const int64_t rows = dims[outer_rank];
   const int64_t cols = geometry.leaf_rank == 2 ? dims[outer_rank + 1] : 1;
   for (int64_t leaf = 0; leaf < batch; ++leaf) {
-    int64_t rem = leaf;
-    for (size_t d = outer_rank; d-- > 0;) {
-      index[d] = rem % dims[d];
-      rem /= dims[d];
-    }
+    decode_outer_index(leaf, dims, outer_rank, index.data());
     gather(values, leaf, y_leaf);
     if (!scalar_bound) gather(bound, leaf, b_leaf);
     std::string element_name = name;
@@ -583,31 +562,23 @@ void categorical_fwd(KernelCtx& ctx) {
   // Each row's lp, or their sum left to right, as the chained ADD_N of
   // per-row terms adds them.
   double lp = 0.0;
-  if (logit_ad) {
-    for (int64_t r = 0; r < rows.rows; ++r) {
-      const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
-                                                  rows.width);
+  for (int64_t r = 0; r < rows.rows; ++r) {
+    const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
+                                                rows.width);
+    const int outcome = categorical_outcome(y_data[r]);
+    double row;
+    if (logit_ad) {
       double normalizer = 0.0;
-      const double row = cat_detail::categorical_logit_row_value(
-          categorical_outcome(y_data[r]), arg,
-          save_norm ? &normalizer : nullptr);
+      row = cat_detail::categorical_logit_row_value(
+          outcome, arg, save_norm ? &normalizer : nullptr);
       if (save_norm) ctx.scratch[r] = normalizer;
-      if (rows.per_row)
-        out_data[r] = row;
-      else
-        lp = r == 0 ? row : lp + row;
+    } else {
+      row = categorical_row_value(ctx, r, outcome, arg);
     }
-  } else {
-    for (int64_t r = 0; r < rows.rows; ++r) {
-      const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
-                                                  rows.width);
-      const double row =
-          categorical_row_value(ctx, r, categorical_outcome(y_data[r]), arg);
-      if (rows.per_row)
-        out_data[r] = row;
-      else
-        lp = r == 0 ? row : lp + row;
-    }
+    if (rows.per_row)
+      out_data[r] = row;
+    else
+      lp = r == 0 ? row : lp + row;
   }
   if (!rows.per_row) out_data[0] = lp;
 }
@@ -622,22 +593,19 @@ void categorical_bwd(KernelCtx& ctx) {
   double* adj_data = ctx.in_adj[1].data;
   const double* out_adj_vec = ctx.out_adj_vec.data;
   const double out_adj = ctx.out_adj;
-  if (is_logit) {
-    for (int64_t r = 0; r < rows.rows; ++r) {
-      const double seed =
-          rows.per_row ? (out_adj_vec ? out_adj_vec[r] : 0.0) : out_adj;
+  for (int64_t r = 0; r < rows.rows; ++r) {
+    const double seed =
+        rows.per_row ? (out_adj_vec ? out_adj_vec[r] : 0.0) : out_adj;
+    const int outcome = categorical_outcome(y_data[r]);
+    if (is_logit) {
       cat_detail::categorical_logit_row_adjoint(
-          categorical_outcome(y_data[r]), rows.width, arg_data + r * rows.width,
-          1, ctx.scratch[r], adj_data + r * rows.width, seed);
-    }
-  } else {
-    for (int64_t r = 0; r < rows.rows; ++r) {
+          outcome, rows.width, arg_data + r * rows.width, 1, ctx.scratch[r],
+          adj_data + r * rows.width, seed);
+    } else {
       const Eigen::Map<const Eigen::VectorXd> arg(arg_data + r * rows.width,
                                                   rows.width);
-      const double seed =
-          rows.per_row ? (out_adj_vec ? out_adj_vec[r] : 0.0) : out_adj;
-      categorical_row_adjoint(ctx.variant, categorical_outcome(y_data[r]), arg,
-                              0.0, adj_data + r * rows.width, seed);
+      categorical_row_adjoint(ctx.variant, outcome, arg, 0.0,
+                              adj_data + r * rows.width, seed);
     }
   }
 }

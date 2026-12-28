@@ -271,5 +271,111 @@ int main() {
   for (int invalid = 0; invalid < 5; ++invalid)
     for (bool propto : {false, true})
       check(5, 3, 31, 6, false, propto, 1.0, invalid);
+  // Exercise the fused BLAS scalar-sigma path (rows >= 4096, cols >= 16) for
+  // scalar and vector intercepts, active/inactive alpha/sigma, and domain
+  // errors.
+  auto check_blas = [](int n, int cols, unsigned mask, unsigned scalar,
+                       bool propto, int invalid = -1) {
+    const int lens[] = {n, n * cols, (scalar & 2u) ? 1 : n, cols, 1};
+    std::array<std::vector<double>, 5> inputs, adjoints;
+    int total = 0;
+    for (int k = 0; k < 5; ++k) {
+      total += lens[k];
+      inputs[k].resize(lens[k]);
+      adjoints[k].resize(lens[k], -0.25);
+      for (int i = 0; i < lens[k]; ++i)
+        inputs[k][i] = k == 4 ? 1.3 : std::sin(0.17 * i + 0.31 * k);
+    }
+    if (invalid >= 0)
+      inputs[invalid][lens[invalid] / 2] =
+          invalid == 4 ? -1.0 : std::numeric_limits<double>::infinity();
+    std::vector<double> scratch(total, 123.0), expected(total, 456.0);
+    int idata[] = {n, cols, 0};
+    double value = 0.0;
+    KernelCtx ctx;
+    ctx.n_in = 5;
+    ctx.idata = idata;
+    ctx.n_idata = 3;
+    ctx.variant = mask | (propto ? 0x80u : 0u);
+    ctx.out = {&value, 1};
+    ctx.out_adj = -0.73;
+    ctx.scratch = scratch.data();
+    for (int k = 0; k < 5; ++k) {
+      ctx.in[k] = {inputs[k].data(), lens[k]};
+      ctx.in_adj[k] = {(mask & (1u << k)) ? adjoints[k].data() : nullptr,
+                       lens[k]};
+    }
+    const auto* kernel = find_kernel(OP_NORMAL_ID_GLM_LPDF);
+    std::string err, ref_err;
+    try {
+      kernel->forward(ctx);
+    } catch (const std::exception& e) {
+      err = e.what();
+    }
+    KernelCtx ref = ctx;
+    ref.scratch = expected.data();
+    double want = 0.0;
+    try {
+      want = reference_normal_glm(ref);
+    } catch (const std::exception& e) {
+      ref_err = e.what();
+    }
+    if (err != ref_err) {
+      ++failures;
+      std::printf("FAIL blas rejection mismatch: %s / %s\n", err.c_str(),
+                  ref_err.c_str());
+    }
+    if (!err.empty() || !ref_err.empty()) return;
+    const std::string tag = "normal glm blas n=" + std::to_string(n) +
+                            " mask=" + std::to_string(mask) +
+                            " scalar=" + std::to_string(scalar);
+    expect_ulp(tag + " value", value, want, 64);
+    for (int k = 2, at = 0; k < 5; at += lens[k++]) {
+      if (!(mask & (1u << k))) continue;
+      for (int i = 0; i < lens[k]; ++i)
+        expect_ulp(tag + " p" + std::to_string(k), scratch[at + i],
+                   expected[at + i], 128);
+    }
+  };
+  for (unsigned mask : {8u, 12u, 24u, 28u})
+    for (unsigned scalar : {4u, 6u})
+      for (bool propto : {false, true})
+        check_blas(4097, 16, mask, scalar, propto);
+  for (int invalid : {0, 2, 3, 4})
+    check_blas(4097, 16, 28u, 6u, false, invalid);
+  check_blas(4097, 16, 28u, 4u, false, 2);
+  auto check_blas_scale = [](const char* label, double y_val, double x0_val,
+                             double sigma_val, uint64_t max_ulp) {
+    const int n = 4097, cols = 16;
+    std::vector<double> y(n, y_val), x(n * cols, 0.0), beta(cols, 0.0),
+        adj(cols, 0.0), scratch(1 + cols + 1, 0.0), expected(1 + cols + 1, 0.0);
+    std::fill_n(x.data(), n, x0_val);
+    double alpha = 0.0, sigma = sigma_val, value = 0.0;
+    int idata[] = {n, cols, 0};
+    KernelCtx ctx;
+    ctx.n_in = 5;
+    ctx.idata = idata;
+    ctx.n_idata = 3;
+    ctx.variant = 8u;
+    ctx.out = {&value, 1};
+    ctx.out_adj = 1.0;
+    ctx.scratch = scratch.data();
+    ctx.in[0] = {y.data(), n};
+    ctx.in[1] = {x.data(), n * cols};
+    ctx.in[2] = {&alpha, 1};
+    ctx.in[3] = {beta.data(), cols};
+    ctx.in[4] = {&sigma, 1};
+    ctx.in_adj[3] = {adj.data(), cols};
+    find_kernel(OP_NORMAL_ID_GLM_LPDF)->forward(ctx);
+    KernelCtx ref = ctx;
+    ref.scratch = expected.data();
+    const double want = reference_normal_glm(ref);
+    expect_ulp(std::string(label) + " value", value, want, 64);
+    expect_ulp(std::string(label) + " d_beta0", scratch[1], expected[1],
+               max_ulp);
+  };
+  check_blas_scale("normal glm blas overflow", 1e110, 1e300, 1e100, 512);
+  check_blas_scale("normal glm blas underflow0", 1e-140, 1e-200, 1e-10, 512);
+  check_blas_scale("normal glm blas underflow_sub", 1e-130, 1e-200, 1e-10, 512);
   return finish("test_normal_glm");
 }

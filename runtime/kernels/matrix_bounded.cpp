@@ -18,6 +18,7 @@
 #include <Eigen/Cholesky>
 #include <Eigen/LU>
 
+#include <array>
 #include <cmath>
 #include <stdexcept>
 
@@ -59,6 +60,18 @@ void fill_zero(double* dst, int64_t len) { std::fill_n(dst, len, 0.0); }
 int64_t req_dim(const char* fn, const KernelCtx& ctx, int ii, int ai,
                 const char* name) {
   return checked_dim(fn, name, ctx.in[ai], ctx.idata[ii]);
+}
+
+template <size_t N>
+std::array<int64_t, N> req_dims(const char* fn, const KernelCtx& ctx,
+                                const char* const (&names)[N],
+                                bool check = false) {
+  if (check) check_idata(fn, ctx, static_cast<int64_t>(N));
+  std::array<int64_t, N> d{};
+  for (size_t i = 0; i < N; ++i)
+    d[i] = req_dim(fn, ctx, static_cast<int>(i), static_cast<int>(2 + i),
+                   names[i]);
+  return d;
 }
 
 bool prep1_fwd(const char* fn, const KernelCtx& ctx, int64_t& max_n, int64_t& k,
@@ -155,11 +168,14 @@ MapM symmetrize_half(ScratchMark& mark, const MapM& a) {
 }
 
 Eigen::LLT<Eigen::Ref<MatD>> factor_spd_inplace(const char* fn, const char* arg,
-                                                MapM& A) {
+                                                MapM& A,
+                                                MapM* sym_out = nullptr) {
   stanli::checks::check_symmetric(fn, arg, A);
   stanli::checks::check_not_nan(fn, arg, A);
-  Eigen::LLT<Eigen::Ref<MatD>> llt(A);
-  if (llt.info() != Eigen::Success || !(A.diagonal().array() > 0.0).all())
+  if (sym_out) sym_out->noalias() = 0.5 * A + 0.5 * A.transpose();
+  MapM& target = sym_out ? *sym_out : A;
+  Eigen::LLT<Eigen::Ref<MatD>> llt(target);
+  if (llt.info() != Eigen::Success || !(target.diagonal().array() > 0.0).all())
     stanli::checks::throw_domain_error(fn, "Matrix",
                                        " is not positive definite", arg);
   return llt;
@@ -201,10 +217,8 @@ void bchol_bwd(KernelCtx& ctx) {
 template <bool Spd>
 void bsolve_fwd(KernelCtx& ctx) {
   const char* fn = Spd ? "mdivide_left_spd" : "mdivide_left_tri_low";
-  check_idata(fn, ctx, 2);
+  const auto [k, m] = req_dims<2>(fn, ctx, {"k", "m"}, true);
   const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
-  const int64_t k = req_dim(fn, ctx, 0, 2, "k");
-  const int64_t m = req_dim(fn, ctx, 1, 3, "m");
   if (k == 0 || (!Spd && m == 0)) {
     fill_zero(ctx.out.data, max_n * max_m);
     return;
@@ -221,20 +235,19 @@ void bsolve_fwd(KernelCtx& ctx) {
     MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
     llt.solveInPlace(B);
     scatter_rect_zero(B, ctx.out.data, max_n, max_m);
-  } else {
-    MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
-    A.triangularView<Eigen::Lower>().solveInPlace(B);
-    scatter_rect_zero(B, ctx.out.data, max_n, max_m);
+    return;
   }
+  MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
+  A.triangularView<Eigen::Lower>().solveInPlace(B);
+  scatter_rect_zero(B, ctx.out.data, max_n, max_m);
 }
 
 template <bool Spd>
 void bsolve_bwd(KernelCtx& ctx) {
   if (!has_adj2(ctx)) return;
   const char* fn = Spd ? "mdivide_left_spd" : "mdivide_left_tri_low";
-  const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
-  const int64_t k = req_dim(fn, ctx, 0, 2, "k");
-  const int64_t m = req_dim(fn, ctx, 1, 3, "m");
+  const auto [k, m] = req_dims<2>(fn, ctx, {"k", "m"});
+  const int64_t max_n = ctx.idata[0];
   if (k == 0 || m == 0) return;
   ScratchMark mark(ctx_scratch(ctx));
   MapM A = Spd ? pack_rect(mark, ctx.in[0].data, max_n, k, k)
@@ -263,15 +276,10 @@ void binv_spd_fwd(KernelCtx& ctx) {
   if (!prep1_fwd(fn, ctx, max_n, k, 0.0, true)) return;
   ScratchMark mark(ctx_scratch(ctx));
   MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
-  stanli::checks::check_symmetric(fn, "m", A);
-  stanli::checks::check_not_nan(fn, "m", A);
   // Symmetrize before factoring so forward matches inverse_spd and
   // binv_spd_bwd when off-diagonal entries differ within check_symmetric tol.
-  MapM sym = symmetrize_half(mark, A);
-  Eigen::LLT<Eigen::Ref<MatD>> llt(sym);
-  if (llt.info() != Eigen::Success || !(sym.diagonal().array() > 0.0).all())
-    stanli::checks::throw_domain_error(fn, "Matrix",
-                                       " is not positive definite", "m");
+  MapM sym = alloc_mat(mark, k, k);
+  auto llt = factor_spd_inplace(fn, "m", A, &sym);
   MapM Inv = alloc_id(mark, k);
   llt.solveInPlace(Inv);
   scatter_rect_zero(Inv, ctx.out.data, max_n, max_n);
@@ -370,24 +378,25 @@ void bmn_fwd_impl(KernelCtx& ctx) {
       mode.propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * k;
   const bool skip = mode.propto && (mode.active & 0x7u) == 0u;
   double lp = base_lp;
+  auto finish_lp = [&](auto&& quad) {
+    if (skip) return;
+    if (!mode.propto || mode.is_active(2))
+      lp -= M.diagonal().array().log().sum();
+    y -= mu;
+    lp -= 0.5 * quad();
+  };
   if constexpr (Chol) {
-    if (!skip) {
-      if (!mode.propto || mode.is_active(2))
-        lp -= M.diagonal().array().log().sum();
-      y -= mu;
+    finish_lp([&] {
       M.triangularView<Eigen::Lower>().solveInPlace(y);
-      lp -= 0.5 * y.dot(y);
-    }
+      return y.dot(y);
+    });
   } else {
     const Eigen::LLT<Eigen::Ref<MatD>> llt = factor_spd_inplace(fn, "Sigma", M);
-    if (!skip) {
-      if (!mode.propto || mode.is_active(2))
-        lp -= M.diagonal().array().log().sum();
-      y -= mu;
+    finish_lp([&] {
       MapV half = pack_vec(mark, y.data(), k);
       llt.solveInPlace(half);
-      lp -= 0.5 * y.dot(half);
-    }
+      return y.dot(half);
+    });
   }
   ctx.out.data[0] = lp;
 }
@@ -441,10 +450,8 @@ void bmn_bwd_impl(KernelCtx& ctx) {
 // 9. OP_BOUNDED_QUAD_FORM: in=(A, B, k, m), idata={max_n, max_m} -> C
 void bqf_fwd(KernelCtx& ctx) {
   static constexpr const char* fn = "quad_form";
-  check_idata(fn, ctx, 2);
+  const auto [k, m] = req_dims<2>(fn, ctx, {"k", "m"}, true);
   const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
-  const int64_t k = req_dim(fn, ctx, 0, 2, "k");
-  const int64_t m = req_dim(fn, ctx, 1, 3, "m");
   if (k == 0 || m == 0) {
     fill_zero(ctx.out.data, max_m * max_m);
     return;
@@ -460,9 +467,8 @@ void bqf_fwd(KernelCtx& ctx) {
 
 void bqf_bwd(KernelCtx& ctx) {
   if (!has_adj2(ctx)) return;
+  const auto [k, m] = req_dims<2>("quad_form", ctx, {"k", "m"});
   const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
-  const int64_t k = req_dim("quad_form", ctx, 0, 2, "k");
-  const int64_t m = req_dim("quad_form", ctx, 1, 3, "m");
   if (k == 0 || m == 0) return;
   ScratchMark mark(ctx_scratch(ctx));
   MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
@@ -529,12 +535,9 @@ void bqf_diag_bwd(KernelCtx& ctx) {
 // 11. OP_BOUNDED_MATMUL: in=(A, B, r, k, c), idata={max_r, max_k, max_c} -> C
 void bmm_fwd(KernelCtx& ctx) {
   static constexpr const char* fn = "multiply";
-  check_idata(fn, ctx, 3);
+  const auto [r, k, c] = req_dims<3>(fn, ctx, {"r", "k", "c"}, true);
   const int64_t max_r = ctx.idata[0], max_k = ctx.idata[1],
                 max_c = ctx.idata[2];
-  const int64_t r = req_dim(fn, ctx, 0, 2, "r");
-  const int64_t k = req_dim(fn, ctx, 1, 3, "k");
-  const int64_t c = req_dim(fn, ctx, 2, 4, "c");
   if (r == 0 || k == 0 || c == 0) {
     fill_zero(ctx.out.data, max_r * max_c);
     return;
@@ -549,11 +552,8 @@ void bmm_fwd(KernelCtx& ctx) {
 
 void bmm_bwd(KernelCtx& ctx) {
   if (!has_adj2(ctx)) return;
-  const int64_t max_r = ctx.idata[0], max_k = ctx.idata[1],
-                max_c = ctx.idata[2];
-  const int64_t r = req_dim("multiply", ctx, 0, 2, "r");
-  const int64_t k = req_dim("multiply", ctx, 1, 3, "k");
-  const int64_t c = req_dim("multiply", ctx, 2, 4, "c");
+  const auto [r, k, c] = req_dims<3>("multiply", ctx, {"r", "k", "c"});
+  const int64_t max_r = ctx.idata[0], max_k = ctx.idata[1];
   if (r == 0 || k == 0 || c == 0) return;
   ScratchMark mark(ctx_scratch(ctx));
   MapM A = pack_rect(mark, ctx.in[0].data, max_r, r, k);
@@ -574,24 +574,20 @@ void bmm_bwd(KernelCtx& ctx) {
 
 void register_matrix_bounded_kernels() {
   using namespace bounded_detail;
-  register_kernel(OP_BOUNDED_CHOLESKY, Kernel{bchol_fwd, bchol_bwd, nullptr});
-  register_kernel(OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW,
-                  Kernel{bsolve_fwd<false>, bsolve_bwd<false>, nullptr});
-  register_kernel(OP_BOUNDED_MDIVIDE_LEFT_SPD,
-                  Kernel{bsolve_fwd<true>, bsolve_bwd<true>, nullptr});
-  register_kernel(OP_BOUNDED_INVERSE_SPD,
-                  Kernel{binv_spd_fwd, binv_spd_bwd, nullptr});
-  register_kernel(OP_BOUNDED_LOG_DET_SPD,
-                  Kernel{blogdet_spd_fwd, blogdet_spd_bwd, nullptr});
-  register_kernel(OP_BOUNDED_DETERMINANT, Kernel{bdet_fwd, bdet_bwd, nullptr});
-  register_kernel(OP_BOUNDED_MULTI_NORMAL_CHOLESKY,
-                  Kernel{bmn_fwd_impl<true>, bmn_bwd_impl<true>, nullptr});
-  register_kernel(OP_BOUNDED_MULTI_NORMAL,
-                  Kernel{bmn_fwd_impl<false>, bmn_bwd_impl<false>, nullptr});
-  register_kernel(OP_BOUNDED_QUAD_FORM, Kernel{bqf_fwd, bqf_bwd, nullptr});
-  register_kernel(OP_BOUNDED_QUAD_FORM_DIAG,
-                  Kernel{bqf_diag_fwd, bqf_diag_bwd, nullptr});
-  register_kernel(OP_BOUNDED_MATMUL, Kernel{bmm_fwd, bmm_bwd, nullptr});
+  auto reg = [](Opcode op, void (*f)(KernelCtx&), void (*b)(KernelCtx&)) {
+    register_kernel(op, Kernel{f, b, nullptr});
+  };
+  reg(OP_BOUNDED_CHOLESKY, bchol_fwd, bchol_bwd);
+  reg(OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW, bsolve_fwd<false>, bsolve_bwd<false>);
+  reg(OP_BOUNDED_MDIVIDE_LEFT_SPD, bsolve_fwd<true>, bsolve_bwd<true>);
+  reg(OP_BOUNDED_INVERSE_SPD, binv_spd_fwd, binv_spd_bwd);
+  reg(OP_BOUNDED_LOG_DET_SPD, blogdet_spd_fwd, blogdet_spd_bwd);
+  reg(OP_BOUNDED_DETERMINANT, bdet_fwd, bdet_bwd);
+  reg(OP_BOUNDED_MULTI_NORMAL_CHOLESKY, bmn_fwd_impl<true>, bmn_bwd_impl<true>);
+  reg(OP_BOUNDED_MULTI_NORMAL, bmn_fwd_impl<false>, bmn_bwd_impl<false>);
+  reg(OP_BOUNDED_QUAD_FORM, bqf_fwd, bqf_bwd);
+  reg(OP_BOUNDED_QUAD_FORM_DIAG, bqf_diag_fwd, bqf_diag_bwd);
+  reg(OP_BOUNDED_MATMUL, bmm_fwd, bmm_bwd);
 }
 
 }  // namespace stanli

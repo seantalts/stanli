@@ -23,6 +23,16 @@ STANLI_DLM_MAT_NOINLINE void accum_mat_inplace(double* dst, const double* src,
   for (int64_t i = 0; i < len; ++i) dst[i] += src[i];
 }
 
+inline void mat_stash_copy(double*& stash, const double* src, int64_t len) {
+  std::memcpy(stash, src, static_cast<size_t>(len) * sizeof(double));
+  stash += len;
+}
+
+inline void mat_accum_pack(double*& p, const double* src, int64_t len) {
+  accum_mat_inplace(p, src, len);
+  p += len;
+}
+
 STANLI_DLM_MAT_NOINLINE void sym_add_t_mat(double* dst, const double* src,
                                            int64_t n, double scale) {
   for (int64_t j = 0; j < n; ++j) {
@@ -219,6 +229,21 @@ bool invert_spd_3x3(const Eigen::Matrix<double, 3, 3>& Q,
 // ============================================================================
 // Matrix V overload: general / fixed-size Eigen path
 // ============================================================================
+template <bool TA, bool TB, typename Dst, typename A, typename B>
+inline void dlm_mul(Dst& dst, const A& a, const B& b) {
+  if constexpr (std::decay_t<Dst>::RowsAtCompileTime == Eigen::Dynamic) {
+    eigen_dgemm_into(dst.data(), TA ? a.cols() : a.rows(),
+                     TB ? b.rows() : b.cols(), TA ? a.rows() : a.cols(),
+                     a.data(), a.rows(), TA, b.data(), b.rows(), TB, 1.0, 0.0);
+  } else if constexpr (TA) {
+    dst.noalias() = a.transpose() * b;
+  } else if constexpr (TB) {
+    dst.noalias() = a * b.transpose();
+  } else {
+    dst.noalias() = a * b;
+  }
+}
+
 template <int N, int R>
 double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
                    bool need_stash, const double* y_ptr, const double* F_ptr,
@@ -268,37 +293,21 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
   for (int64_t t = 0; t < T; ++t) {
     if (need_stash) {
-      std::memcpy(stash, m.data(), static_cast<size_t>(n) * sizeof(double));
-      stash += n;
-      std::memcpy(stash, C.data(), static_cast<size_t>(nn) * sizeof(double));
-      stash += nn;
+      mat_stash_copy(stash, m.data(), n);
+      mat_stash_copy(stash, C.data(), nn);
     }
 
     // Predict state: a_t = G * m_{t-1}, R_t = sym(G * C_{t-1} * G') + W
     a.noalias() = G * m;
-    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
-      eigen_dgemm_into(tmp_nn.data(), n, n, n, G.data(), n, false, C.data(), n,
-                       false, 1.0, 0.0);
-      eigen_dgemm_into(R_mat.data(), n, n, n, tmp_nn.data(), n, false, G.data(),
-                       n, true, 1.0, 0.0);
-    } else {
-      tmp_nn.noalias() = G * C;
-      R_mat.noalias() = tmp_nn * G.transpose();
-    }
+    dlm_mul<false, false>(tmp_nn, G, C);
+    dlm_mul<false, true>(R_mat, tmp_nn, G);
     symmetrize_inplace(R_mat);
     R_mat += W;
 
     // Predict observation: f_t = F' * a_t, Q_t = sym(F' * R_t * F) + V
     f.noalias() = F.transpose() * a;
-    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
-      eigen_dgemm_into(tmp_rn.data(), r, n, n, F.data(), n, true, R_mat.data(),
-                       n, false, 1.0, 0.0);
-      eigen_dgemm_into(Q.data(), r, r, n, tmp_rn.data(), r, false, F.data(), n,
-                       false, 1.0, 0.0);
-    } else {
-      tmp_rn.noalias() = F.transpose() * R_mat;
-      Q.noalias() = tmp_rn * F;
-    }
+    dlm_mul<true, false>(tmp_rn, F, R_mat);
+    dlm_mul<false, false>(Q, tmp_rn, F);
     symmetrize_inplace(Q);
     Q += V;
 
@@ -340,43 +349,22 @@ double forward_mat(int64_t n, int64_t r, int64_t T, bool include_const,
 
     // Filtered state: e_t = y_t - f_t, A_t = R_t * F * Q_t^{-1}
     e.noalias() = y.col(t) - f;
-    if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
-      eigen_dgemm_into(P.data(), n, r, n, R_mat.data(), n, false, F.data(), n,
-                       false, 1.0, 0.0);
-      eigen_dgemm_into(A.data(), n, r, r, P.data(), n, false, Q_inv.data(), r,
-                       false, 1.0, 0.0);
-    } else {
-      P.noalias() = R_mat * F;
-      A.noalias() = P * Q_inv;
-    }
+    dlm_mul<false, false>(P, R_mat, F);
+    dlm_mul<false, false>(A, P, Q_inv);
     u.noalias() = Q_inv * e;
 
     if (need_stash) {
-      std::memcpy(stash, a.data(), static_cast<size_t>(n) * sizeof(double));
-      stash += n;
-      std::memcpy(stash, u.data(), static_cast<size_t>(r) * sizeof(double));
-      stash += r;
-      std::memcpy(stash, R_mat.data(),
-                  static_cast<size_t>(nn) * sizeof(double));
-      stash += nn;
-      std::memcpy(stash, Q_inv.data(),
-                  static_cast<size_t>(rr) * sizeof(double));
-      stash += rr;
-      std::memcpy(stash, A.data(), static_cast<size_t>(nr) * sizeof(double));
-      stash += nr;
+      mat_stash_copy(stash, a.data(), n);
+      mat_stash_copy(stash, u.data(), r);
+      mat_stash_copy(stash, R_mat.data(), nn);
+      mat_stash_copy(stash, Q_inv.data(), rr);
+      mat_stash_copy(stash, A.data(), nr);
     }
 
     if (t + 1 < T) {
       m.noalias() = a + A * e;
-      if constexpr (N == Eigen::Dynamic && R == Eigen::Dynamic) {
-        eigen_dgemm_into(tmp_nr.data(), n, r, r, A.data(), n, false, Q.data(),
-                         r, false, 1.0, 0.0);
-        eigen_dgemm_into(tmp_nn.data(), n, n, r, tmp_nr.data(), n, false,
-                         A.data(), n, true, 1.0, 0.0);
-      } else {
-        tmp_nr.noalias() = A * Q;
-        tmp_nn.noalias() = tmp_nr * A.transpose();
-      }
+      dlm_mul<false, false>(tmp_nr, A, Q);
+      dlm_mul<false, true>(tmp_nn, tmp_nr, A);
       symmetrize_inplace(tmp_nn);
       C.noalias() = R_mat - tmp_nn;
     }
@@ -566,16 +554,11 @@ void backward_mat(int64_t n, int64_t r, int64_t T, double out_adj,
   }
 
   double* p = packed_adj_ptr;
-  accum_mat_inplace(p, bar_F.data(), n * r);
-  p += n * r;
-  accum_mat_inplace(p, bar_G.data(), nn);
-  p += nn;
-  accum_mat_inplace(p, bar_V.data(), rr);
-  p += rr;
-  accum_mat_inplace(p, bar_W.data(), nn);
-  p += nn;
-  accum_mat_inplace(p, bar_m.data(), n);
-  p += n;
+  mat_accum_pack(p, bar_F.data(), n * r);
+  mat_accum_pack(p, bar_G.data(), nn);
+  mat_accum_pack(p, bar_V.data(), rr);
+  mat_accum_pack(p, bar_W.data(), nn);
+  mat_accum_pack(p, bar_m.data(), n);
   accum_mat_inplace(p, bar_C.data(), nn);
 }
 
@@ -588,21 +571,17 @@ double mat_forward(KernelCtx& ctx, const DlmDims& d, bool need_stash,
                    const double* G_ptr, const double* V_ptr,
                    const double* W_ptr, const double* m0_ptr,
                    const double* C0_ptr) {
-  double lp = 0.0;
-  if (d.n == 1 && d.r == 1) {
-    lp = forward_mat_1x1(d.T, d.include_const, need_stash, y_ptr, F_ptr[0],
-                         G_ptr[0], V_ptr[0], W_ptr[0], m0_ptr[0], C0_ptr[0],
-                         ctx.scratch);
-  } else if (d.n == 3 && d.r == 3) {
-    lp = forward_mat<3, 3>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr,
-                           F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr,
+  if (d.n == 1 && d.r == 1)
+    return forward_mat_1x1(d.T, d.include_const, need_stash, y_ptr, F_ptr[0],
+                           G_ptr[0], V_ptr[0], W_ptr[0], m0_ptr[0], C0_ptr[0],
                            ctx.scratch);
-  } else {
-    lp = forward_mat<Eigen::Dynamic, Eigen::Dynamic>(
-        d.n, d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr, G_ptr, V_ptr,
-        W_ptr, m0_ptr, C0_ptr, ctx.scratch);
-  }
-  return lp;
+  if (d.n == 3 && d.r == 3)
+    return forward_mat<3, 3>(d.n, d.r, d.T, d.include_const, need_stash, y_ptr,
+                             F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr,
+                             ctx.scratch);
+  return forward_mat<Eigen::Dynamic, Eigen::Dynamic>(
+      d.n, d.r, d.T, d.include_const, need_stash, y_ptr, F_ptr, G_ptr, V_ptr,
+      W_ptr, m0_ptr, C0_ptr, ctx.scratch);
 }
 
 void mat_backward(KernelCtx& ctx, const DlmDims& d, const double* F_ptr,

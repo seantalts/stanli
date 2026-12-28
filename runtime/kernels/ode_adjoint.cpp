@@ -38,6 +38,7 @@
 #include <cstring>
 #include <exception>
 #include <memory>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -90,19 +91,15 @@ struct AdjointControls {
             static_cast<int>(c[2 * S + 7]),
             static_cast<int>(c[2 * S + 8])};
   }
-  bool operator==(const AdjointControls& o) const {
-    return relative_tolerance_forward == o.relative_tolerance_forward &&
-           absolute_tolerance_forward == o.absolute_tolerance_forward &&
-           relative_tolerance_backward == o.relative_tolerance_backward &&
-           absolute_tolerance_backward == o.absolute_tolerance_backward &&
-           relative_tolerance_quadrature == o.relative_tolerance_quadrature &&
-           absolute_tolerance_quadrature == o.absolute_tolerance_quadrature &&
-           max_num_steps == o.max_num_steps &&
-           num_steps_between_checkpoints == o.num_steps_between_checkpoints &&
-           interpolation_polynomial == o.interpolation_polynomial &&
-           solver_forward == o.solver_forward &&
-           solver_backward == o.solver_backward;
+  auto tied() const {
+    return std::tie(relative_tolerance_forward, absolute_tolerance_forward,
+                    relative_tolerance_backward, absolute_tolerance_backward,
+                    relative_tolerance_quadrature,
+                    absolute_tolerance_quadrature, max_num_steps,
+                    num_steps_between_checkpoints, interpolation_polynomial,
+                    solver_forward, solver_backward);
   }
+  bool operator==(const AdjointControls& o) const { return tied() == o.tied(); }
 };
 
 // Stan Math's cvodes_integrator_adjoint_vari, with the right-hand side a
@@ -143,10 +140,8 @@ class DirectAdjoint {
     vjp_fwd_valid_ = false;
     n_in_ = 1 + L.n_y + L.n_theta + L.n_xr;
     cb_.in.assign((size_t)n_in_, 0.0);
-    for (int64_t i = 0; i < L.n_theta; ++i)
-      cb_.in[(size_t)(1 + S + i)] = theta[i];
-    for (int64_t i = 0; i < L.n_xr; ++i)
-      cb_.in[(size_t)(1 + S + L.n_theta + i)] = spec.x_r[(size_t)i];
+    std::copy_n(theta, L.n_theta, cb_.in.begin() + 1 + S);
+    std::copy_n(spec.x_r.data(), L.n_xr, cb_.in.begin() + 1 + S + L.n_theta);
     cb_.out.resize((size_t)S);
     cb_.seed.resize((size_t)S);
     cb_.grad.resize((size_t)n_in_);
@@ -231,15 +226,11 @@ class DirectAdjoint {
     vjp_fwd_valid_ = false;
     try {
       // ts: d/dts[i] = adj(y(ts[i])) . f(ts[i], y(ts[i])).
-      step_sens_.assign((size_t)S_, 0.0);
       for (int64_t i = 0; i < N_; ++i) {
-        for (int64_t j = 0; j < S_; ++j)
-          step_sens_[(size_t)j] += out_adj[i * S_ + j];
         rhs(ts_[(size_t)i], y_.data() + i * S_, f_.data());
         ts_adj[i] =
-            0.0 + Eigen::Map<const Eigen::VectorXd>(step_sens_.data(), S_)
+            0.0 + Eigen::Map<const Eigen::VectorXd>(out_adj + i * S_, S_)
                       .dot(Eigen::Map<const Eigen::VectorXd>(f_.data(), S_));
-        std::fill(step_sens_.begin(), step_sens_.end(), 0.0);
       }
       std::fill(state_backward_.begin(), state_backward_.end(), 0.0);
       std::fill(quad_.begin(), quad_.end(), 0.0);
@@ -391,6 +382,12 @@ class DirectAdjoint {
     create(controls);
   }
 
+  template <typename T>
+  static T require_alloc(T p) {
+    if (!p) throw std::bad_alloc();
+    return p;
+  }
+
   // CVODES' memory and vectors, as cvodes_solver sets them up.
   void create(const AdjointControls& c) {
     using stan::math::cvodes_check;
@@ -408,15 +405,13 @@ class DirectAdjoint {
     nv_quad_ = vec(quad_);
     nv_atol_forward_ = vec(atol_forward_);
     nv_atol_backward_ = vec(atol_backward_);
-    a_forward_ = SUNDenseMatrix(S_, S_, context_);
-    if (!a_forward_) throw std::bad_alloc();
-    a_backward_ = SUNDenseMatrix(S_, S_, context_);
-    if (!a_backward_) throw std::bad_alloc();
-    ls_forward_ = SUNLinSol_Dense(nv_forward_, a_forward_, context_);
-    if (!ls_forward_) throw std::bad_alloc();
+    a_forward_ = require_alloc(SUNDenseMatrix(S_, S_, context_));
+    a_backward_ = require_alloc(SUNDenseMatrix(S_, S_, context_));
+    ls_forward_ =
+        require_alloc(SUNLinSol_Dense(nv_forward_, a_forward_, context_));
     use_fixed_dense_linsol(ls_forward_, S_);
-    ls_backward_ = SUNLinSol_Dense(nv_backward_, a_backward_, context_);
-    if (!ls_backward_) throw std::bad_alloc();
+    ls_backward_ =
+        require_alloc(SUNLinSol_Dense(nv_backward_, a_backward_, context_));
     use_fixed_dense_linsol(ls_backward_, S_);
     mem_ = CVodeCreate(c.solver_forward, context_);
     if (!mem_)
@@ -477,9 +472,8 @@ class DirectAdjoint {
           "SUNTRUE)");
   }
   N_Vector vec(std::vector<double>& data) {
-    N_Vector v =
-        N_VMake_Serial((sunindextype)data.size(), data.data(), context_);
-    if (!v) throw std::bad_alloc();
+    N_Vector v = require_alloc(
+        N_VMake_Serial((sunindextype)data.size(), data.data(), context_));
     use_fixed_length_ops(v);
     return v;
   }
@@ -522,6 +516,26 @@ class DirectAdjoint {
     }
   }
   static constexpr int64_t kMaxCachedJacStates = 8;
+  void fill_inputs(const double* t, const double* y,
+                   const double* inputs[4]) const {
+    const ir::CallbackLayout& L = spec_->prog->callback;
+    inputs[0] = t;
+    inputs[1] = y;
+    inputs[2] = nullptr;
+    inputs[3] = nullptr;
+    size_t n_in = 2;
+    if (L.n_theta) inputs[n_in++] = theta_.data();
+    if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+  }
+  void load_cb_in(double t, const double* y) {
+    cb_.in[0] = t;
+    std::copy(y, y + S_, cb_.in.begin() + 1);
+  }
+  void fill_dense_jacobian(SUNMatrix J, const double* jy) const {
+    for (int64_t c = 0; c < S_; ++c)
+      for (int64_t r = 0; r < S_; ++r)
+        SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + jy[r * S_ + c];
+  }
   // Populate (jac_Jy_, jac_Jth_) at (t, y) via direct Jacobian (or
   // interpreter callback_jacobian), reusing cached entries on bitwise (t, y).
   void ensure_jac(double t, const double* y) {
@@ -529,10 +543,8 @@ class DirectAdjoint {
         doubles_bits_equal(y, jac_y_.data(), S_))
       return;
     const ir::CallbackLayout& L = spec_->prog->callback;
-    const double* inputs[4] = {&t, y, nullptr, nullptr};
-    size_t n_in = 2;
-    if (L.n_theta) inputs[n_in++] = theta_.data();
-    if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+    const double* inputs[4];
+    fill_inputs(&t, y, inputs);
     double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
     const int64_t stride[4] = {0, S_, L.n_theta, 0};
     if (L.n_theta) cols[2] = jac_Jth_.data();
@@ -549,8 +561,7 @@ class DirectAdjoint {
                                          nullptr, theta_.data(),
                                          spec_->x_r.data(), f))
       return;
-    cb_.in[0] = t;
-    std::copy(y, y + S_, cb_.in.begin() + 1);
+    load_cb_in(t, y);
     cb_.values(f);
   }
   // (-yB)^T d f / d in at (t, y): cb_.grad. Caches the full VJP for identical
@@ -567,17 +578,13 @@ class DirectAdjoint {
       return;
     const bool reuse_fwd = allow_cache && vjp_fwd_valid_ && same_ty;
     for (int64_t i = 0; i < S_; ++i) seed_[(size_t)i] = -yB[i];
-    const ir::CallbackLayout& L = spec_->prog->callback;
-    const double* inputs[4] = {&t, y, nullptr, nullptr};
-    size_t n_in = 2;
-    if (L.n_theta) inputs[n_in++] = theta_.data();
-    if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+    const double* inputs[4];
+    fill_inputs(&t, y, inputs);
     if (CallbackRunner::call_vjp_flat(fast_cb_, inputs, seed_.data(),
                                       cb_.grad.data(), reuse_fwd)) {
       vjp_fwd_valid_ = allow_cache;
     } else {
-      cb_.in[0] = t;
-      std::copy(y, y + S_, cb_.in.begin() + 1);
+      load_cb_in(t, y);
       cb_.forward(cb_.in.data(), cb_.out.data());
       cb_.backward(seed_.data(), cb_.grad.data());
       vjp_fwd_valid_ = false;
@@ -607,10 +614,7 @@ class DirectAdjoint {
   void jacobian(double t, const double* y, SUNMatrix J) {
     if (use_jac_cache_) {
       ensure_jac(t, y);
-      const double* jy = jac_Jy_.data();
-      for (int64_t c = 0; c < S_; ++c)
-        for (int64_t r = 0; r < S_; ++r)
-          SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + jy[r * S_ + c];
+      fill_dense_jacobian(J, jac_Jy_.data());
       return;
     }
     vjp_cache_valid_ = false;
@@ -618,23 +622,16 @@ class DirectAdjoint {
     if (fast_cb_.has_jac()) {
       jac_Jy_.resize((size_t)(S_ * S_));
       jac_f_.resize((size_t)S_);
-      const ir::CallbackLayout& L = spec_->prog->callback;
-      const double* inputs[4] = {&t, y, nullptr, nullptr};
-      size_t n_in = 2;
-      if (L.n_theta) inputs[n_in++] = theta_.data();
-      if (L.n_xr) inputs[n_in++] = spec_->x_r.data();
+      const double* inputs[4];
+      fill_inputs(&t, y, inputs);
       double* cols[4] = {nullptr, jac_Jy_.data(), nullptr, nullptr};
       const int64_t stride[4] = {0, S_, 0, 0};
       const ir::JacobianIo io{inputs, jac_f_.data(), cols, stride};
       CallbackRunner::call_jac_flat(fast_cb_, io, cb_);
-      const double* jy = jac_Jy_.data();
-      for (int64_t c = 0; c < S_; ++c)
-        for (int64_t r = 0; r < S_; ++r)
-          SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + jy[r * S_ + c];
+      fill_dense_jacobian(J, jac_Jy_.data());
       return;
     }
-    cb_.in[0] = t;
-    std::copy(y, y + S_, cb_.in.begin() + 1);
+    load_cb_in(t, y);
     cb_.jacobian_rows(cb_.out.data(), [&](size_t r, const double* g) {
       for (int64_t c = 0; c < S_; ++c)
         SM_ELEMENT_D(J, (sunindextype)r, c) = 0.0 + g[1 + c];
@@ -682,24 +679,18 @@ class DirectAdjoint {
       double* out = NV_DATA_S(qBdot);
       const int64_t n_theta = a.spec_->prog->callback.n_theta;
       if (a.use_jac_cache_) {
-        if (n_theta == 0) {
-          for (int64_t s = 0; s < a.P_; ++s) out[s] = 0.0;
-          return;
-        }
-        a.ensure_jac(t, NV_DATA_S(y));
-        const double* yb = NV_DATA_S(yB);
-        const double* jth = a.jac_Jth_.data();
-        const int64_t S = a.S_;
-        for (int64_t s = 0; s < a.P_; ++s) {
-          if (s < n_theta) {
+        if (n_theta > 0) {
+          a.ensure_jac(t, NV_DATA_S(y));
+          const double* yb = NV_DATA_S(yB);
+          const double* jth = a.jac_Jth_.data();
+          for (int64_t s = 0; s < n_theta; ++s) {
             double acc = 0.0;
-            for (int64_t r = 0; r < S; ++r)
+            for (int64_t r = 0; r < a.S_; ++r)
               acc += (-yb[r]) * jth[r * n_theta + s];
             out[s] = 0.0 + acc;
-          } else {
-            out[s] = 0.0;
           }
         }
+        std::fill(out + n_theta, out + a.P_, 0.0);
         return;
       }
       a.sweep_cached(t, NV_DATA_S(y), NV_DATA_S(yB));
@@ -740,8 +731,8 @@ class DirectAdjoint {
   bool vjp_fwd_valid_ = false;
   bool use_jac_cache_ = false;
   bool jac_cache_valid_ = false;
-  std::vector<double> y0_, ts_, theta_, y_, step_sens_, f_, adjoint_, seed_,
-      vjp_y_, vjp_yB_, jac_y_, jac_Jy_, jac_Jth_, jac_f_;
+  std::vector<double> y0_, ts_, theta_, y_, f_, adjoint_, seed_, vjp_y_,
+      vjp_yB_, jac_y_, jac_Jy_, jac_Jth_, jac_f_;
   std::vector<double> state_forward_, state_backward_, quad_, atol_forward_,
       atol_backward_;
   SUNContext context_ = nullptr;
@@ -782,6 +773,16 @@ AdjointControls adjoint_controls(const KernelCtx& ctx,
   return AdjointControls::of(ctx.in[4].data, S);
 }
 
+DirectAdjoint& acquire_solver(KernelCtx& ctx, bool gradient,
+                              std::unique_ptr<DirectAdjoint>& local) {
+  auto* state = static_cast<OdeAdjointState*>(ctx.state);
+  if (!state) {
+    local = std::make_unique<DirectAdjoint>(gradient);
+    return *local;
+  }
+  return gradient ? state->direct : state->values;
+}
+
 void ode_adjoint_fwd(KernelCtx& ctx) {
   const OdeAdjointSpec& spec = *static_cast<const OdeAdjointSpec*>(ctx.udata);
   const int64_t S = ctx.in[0].len;
@@ -789,12 +790,9 @@ void ode_adjoint_fwd(KernelCtx& ctx) {
   const AdjointControls controls = adjoint_controls(ctx, spec);
   // A gradient's forward solve keeps checkpoints, as Stan Math's does with
   // var inputs; a value-only one is Stan Math's all-double solve.
-  const bool gradient = active && !values_only(ctx);
-  auto* state = static_cast<OdeAdjointState*>(ctx.state);
   std::unique_ptr<DirectAdjoint> local;
-  if (!state) local = std::make_unique<DirectAdjoint>(gradient);
   DirectAdjoint& solver =
-      state ? (gradient ? state->direct : state->values) : *local;
+      acquire_solver(ctx, active && !values_only(ctx), local);
   const int64_t N = ctx.in[2].len;
   solver.forward(spec, controls, ctx.in[0].data, S, ctx.in[1].data[0],
                  ctx.in[2].data, N, ctx.in[3].data, ctx.in[3].len);
@@ -808,18 +806,13 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
   const SolverActivity active = solver_activity(ctx);
   if (!active.any()) return;
   const OdeAdjointSpec& spec = *static_cast<const OdeAdjointSpec*>(ctx.udata);
-  const int64_t S = ctx.in[0].len;
-  const int64_t N = ctx.in[2].len;
-  const int64_t P = ctx.in[3].len;
+  const int64_t S = ctx.in[0].len, N = ctx.in[2].len, P = ctx.in[3].len;
   const AdjointControls controls = adjoint_controls(ctx, spec);
-  auto* state = static_cast<OdeAdjointState*>(ctx.state);
   std::unique_ptr<DirectAdjoint> local;
-  if (!state) local = std::make_unique<DirectAdjoint>(true);
-  DirectAdjoint& direct = state ? state->direct : *local;
-  const double* y0v = ctx.in[0].data;
+  DirectAdjoint& direct = acquire_solver(ctx, true, local);
+  const double *y0v = ctx.in[0].data, *tsv = ctx.in[2].data,
+               *thv = ctx.in[3].data;
   const double t0v = ctx.in[1].data[0];
-  const double* tsv = ctx.in[2].data;
-  const double* thv = ctx.in[3].data;
   // The forward solve of these inputs, unless the state still holds it
   // (another call of the site may have run since).
   if (!direct.holds(controls, y0v, S, t0v, tsv, N, thv, P))
@@ -827,16 +820,15 @@ void ode_adjoint_bwd(KernelCtx& ctx) {
   std::vector<double>& a = direct.adjoint_buffer(S + 1 + N + P);
   direct.backward(controls, ctx.out_adj_vec.data, a.data(), a.data() + S,
                   a.data() + S + 1, a.data() + S + 1 + N);
-  if (active.is_active(0) && ctx.in_adj[0].data)
-    for (int64_t i = 0; i < S; ++i) ctx.in_adj[0].data[i] += a[(size_t)i];
-  if (active.is_active(1) && ctx.in_adj[1].data)
-    ctx.in_adj[1].data[0] += a[(size_t)S];
-  if (active.is_active(2) && ctx.in_adj[2].data)
-    for (int64_t i = 0; i < N; ++i)
-      ctx.in_adj[2].data[i] += a[(size_t)(S + 1 + i)];
-  if (active.is_active(3) && ctx.in_adj[3].data)
-    for (int64_t i = 0; i < P; ++i)
-      ctx.in_adj[3].data[i] += a[(size_t)(S + 1 + N + i)];
+  auto accum = [&](int slot, int64_t off, int64_t n) {
+    if (active.is_active(slot) && ctx.in_adj[slot].data)
+      for (int64_t i = 0; i < n; ++i)
+        ctx.in_adj[slot].data[i] += a[(size_t)(off + i)];
+  };
+  accum(0, 0, S);
+  accum(1, S, 1);
+  accum(2, S + 1, N);
+  accum(3, S + 1 + N, P);
 }
 
 }  // namespace
