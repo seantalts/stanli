@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
@@ -357,19 +359,44 @@ template <typename Slot>
   return hits >= 9;
 }
 
+struct ScatterRawSlot {
+  const int* p;
+  int operator()(int64_t k) const noexcept { return p[k]; }
+};
+struct ScatterRawValue {
+  const double* p;
+  double operator()(int64_t k) const noexcept { return p[k]; }
+};
+
+template <typename Slot>
+[[gnu::always_inline]] inline bool scatter_run4_eq(const Slot& slot, int64_t k,
+                                                   int64_t run) noexcept {
+  if constexpr (std::is_same_v<std::decay_t<Slot>, ScatterRawSlot>) {
+    const uint64_t r64 =
+        static_cast<uint32_t>(run) |
+        (static_cast<uint64_t>(static_cast<uint32_t>(run)) << 32);
+    uint64_t w0 = 0, w1 = 0;
+    std::memcpy(&w0, slot.p + k, sizeof(w0));
+    std::memcpy(&w1, slot.p + k + 2, sizeof(w1));
+    return ((w0 ^ r64) | (w1 ^ r64)) == 0;
+  } else {
+    const auto r = static_cast<uint64_t>(run);
+    return ((static_cast<uint64_t>(static_cast<int64_t>(slot(k))) ^ r) |
+            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 1))) ^ r) |
+            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 2))) ^ r) |
+            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 3))) ^ r)) ==
+           0;
+  }
+}
+
 template <typename Slot, typename Value>
 [[gnu::always_inline]] inline int64_t accumulate_run_4lane(
     int64_t k, int64_t n, int64_t run, const Slot& slot, const Value& value,
     double (&c)[kScatterLanes], double (&e)[kScatterLanes]) {
   constexpr int L = kScatterLanes;
-  const auto r = static_cast<uint64_t>(run);
+  constexpr bool kRawVal = std::is_same_v<std::decay_t<Value>, ScatterRawValue>;
   const auto next_all_run = [&]() {
-    return k + L <= n &&
-           ((static_cast<uint64_t>(static_cast<int64_t>(slot(k))) ^ r) |
-            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 1))) ^ r) |
-            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 2))) ^ r) |
-            (static_cast<uint64_t>(static_cast<int64_t>(slot(k + 3))) ^ r)) ==
-               0;
+    return k + L <= n && scatter_run4_eq(slot, k, run);
   };
 #if defined(__aarch64__) || defined(_M_ARM64)
   constexpr auto add = [](float64x2_t x, float64x2_t y) {
@@ -381,10 +408,15 @@ template <typename Slot, typename Value>
   float64x2_t c01 = vdupq_n_f64(0.0), c23 = vdupq_n_f64(0.0);
   float64x2_t e01 = vdupq_n_f64(0.0), e23 = vdupq_n_f64(0.0);
   do {
-    const float64x2_t v01 = {value(k), value(k + 1)};
-    const float64x2_t v23 = {value(k + 2), value(k + 3)};
-    two_sum_into_vec(c01, v01, e01, add, sub);
-    two_sum_into_vec(c23, v23, e23, add, sub);
+    if constexpr (kRawVal) {
+      two_sum_into_vec(c01, vld1q_f64(value.p + k), e01, add, sub);
+      two_sum_into_vec(c23, vld1q_f64(value.p + k + 2), e23, add, sub);
+    } else {
+      const float64x2_t v01 = {value(k), value(k + 1)};
+      const float64x2_t v23 = {value(k + 2), value(k + 3)};
+      two_sum_into_vec(c01, v01, e01, add, sub);
+      two_sum_into_vec(c23, v23, e23, add, sub);
+    }
     k += L;
   } while (next_all_run());
   vst1q_f64(c, c01);
@@ -396,9 +428,13 @@ template <typename Slot, typename Value>
   constexpr auto sub = [](__m256d x, __m256d y) { return _mm256_sub_pd(x, y); };
   __m256d cv = _mm256_setzero_pd(), ev = _mm256_setzero_pd();
   do {
-    const __m256d vv =
-        _mm256_set_pd(value(k + 3), value(k + 2), value(k + 1), value(k));
-    two_sum_into_vec(cv, vv, ev, add, sub);
+    if constexpr (kRawVal) {
+      two_sum_into_vec(cv, _mm256_loadu_pd(value.p + k), ev, add, sub);
+    } else {
+      const __m256d vv =
+          _mm256_set_pd(value(k + 3), value(k + 2), value(k + 1), value(k));
+      two_sum_into_vec(cv, vv, ev, add, sub);
+    }
     k += L;
   } while (next_all_run());
   _mm256_storeu_pd(c, cv);
@@ -409,10 +445,15 @@ template <typename Slot, typename Value>
   __m128d c01 = _mm_setzero_pd(), c23 = _mm_setzero_pd();
   __m128d e01 = _mm_setzero_pd(), e23 = _mm_setzero_pd();
   do {
-    const __m128d v01 = _mm_set_pd(value(k + 1), value(k));
-    const __m128d v23 = _mm_set_pd(value(k + 3), value(k + 2));
-    two_sum_into_vec(c01, v01, e01, add, sub);
-    two_sum_into_vec(c23, v23, e23, add, sub);
+    if constexpr (kRawVal) {
+      two_sum_into_vec(c01, _mm_loadu_pd(value.p + k), e01, add, sub);
+      two_sum_into_vec(c23, _mm_loadu_pd(value.p + k + 2), e23, add, sub);
+    } else {
+      const __m128d v01 = _mm_set_pd(value(k + 1), value(k));
+      const __m128d v23 = _mm_set_pd(value(k + 3), value(k + 2));
+      two_sum_into_vec(c01, v01, e01, add, sub);
+      two_sum_into_vec(c23, v23, e23, add, sub);
+    }
     k += L;
   } while (next_all_run());
   _mm_storeu_pd(c, c01);
@@ -585,9 +626,7 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     int64_t k = 0;
     while (k < n) {
       const auto run = static_cast<int64_t>(slot(k));
-      if (k + L <= n && static_cast<int64_t>(slot(k + 1)) == run &&
-          static_cast<int64_t>(slot(k + 2)) == run &&
-          static_cast<int64_t>(slot(k + 3)) == run) {
+      if (k + L <= n && scatter_run4_eq(slot, k, run)) {
         const int64_t run_start = k;
         double c[L] = {}, e[L] = {};
         k = accumulate_run_4lane(k, n, run, slot, value, c, e);

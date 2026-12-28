@@ -348,38 +348,36 @@ STANLI_BLOCK_NOINLINE inline bool try_upper_gamma_cf_with_grad(
   const double b0 = x + 1.0 - a;
   if (std::fabs(b0) < kTiny) return false;
   double f = b0;
-  double C = b0;
-  double dC = -1.0;
+  double inv_C = 1.0 / b0;
+  double gC = -inv_C;  // dC / C
   double D = 0.0;
-  double dD = 0.0;
-  double g = -1.0 / b0;  // f' / f
+  double gD = 0.0;  // dD / D
+  double g = gC;    // f' / f
   for (int i = 1; i <= max_iter; ++i) {
     const double di = static_cast<double>(i);
     const double ak = di * (a - di);
-    const double dak = di;
     const double bk = b0 + 2.0 * di;
-    // D = 1 / (bk + ak * D)
     const double den = bk + ak * D;
-    if (std::fabs(den) < kTiny) return false;
-    const double dden = -1.0 + dak * D + ak * dD;
-    const double new_D = 1.0 / den;
-    const double new_dD = -dden * new_D * new_D;
-    // C = bk + ak / C
-    const double inv_C = 1.0 / C;
     const double new_C = bk + ak * inv_C;
-    if (std::fabs(new_C) < kTiny) return false;
-    const double new_dC = -1.0 + (dak * C - ak * dC) * inv_C * inv_C;
-    // delta = C * D
+    if (std::fabs(den) < kTiny || std::fabs(new_C) < kTiny) return false;
+    const double dden = -1.0 + (di + ak * gD) * D;
+    const double new_dC = -1.0 + (di - ak * gC) * inv_C;
+    // Issue 1/den and 1/new_C independently (no cross-dependency) and reuse
+    // 1/new_C next step, removing the 3rd division ddelta/delta entirely.
+    const double new_D = 1.0 / den;
+    const double new_inv_C = 1.0 / new_C;
+    const double new_gD = -dden * new_D;
+    const double new_gC = new_dC * new_inv_C;
     const double delta = new_C * new_D;
-    const double ddelta = new_dC * new_D + new_C * new_dD;
+    const double dlog_delta = new_gC + new_gD;
     D = new_D;
-    dD = new_dD;
-    C = new_C;
-    dC = new_dC;
+    gD = new_gD;
+    inv_C = new_inv_C;
+    gC = new_gC;
     f *= delta;
-    g += ddelta / delta;
+    g += dlog_delta;
     if (std::fabs(delta - 1.0) <= kEps &&
-        std::fabs(ddelta) <= kEps * (1.0 + std::fabs(g))) {
+        std::fabs(delta * dlog_delta) <= kEps * (1.0 + std::fabs(g))) {
       cf_out = 1.0 / f;
       dlog_cf_da = -g;
       return cf_out > 0.0 && std::isfinite(cf_out) && std::isfinite(dlog_cf_da);
@@ -407,8 +405,9 @@ STANLI_BLOCK_NOINLINE inline bool try_gamma_p_series_with_grad(
   constexpr double kGradEps = 2.2204460492503131e-15;
   for (int n = 1; n <= max_iter; ++n) {
     const double an = a + static_cast<double>(n);
-    t *= x / an;
-    d -= 1.0 / an;
+    const double inv_an = 1.0 / an;
+    t *= x * inv_an;
+    d -= inv_an;
     const double yt = t - comp_t;
     const double ut = sum_t + yt;
     comp_t = (ut - sum_t) - yt;

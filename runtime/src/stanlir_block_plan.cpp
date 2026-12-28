@@ -175,6 +175,31 @@ class ValMap {
   std::vector<T> vals_;
 };
 
+template <class Fn>
+void walk_regions(const Module& m, RegionId root, Fn&& visit) {
+  std::vector<RegionId> stack{root};
+  while (!stack.empty()) {
+    const RegionId r = stack.back();
+    stack.pop_back();
+    for (OpId oi : m.region(r).ops) {
+      const Op x = m.op(oi);
+      visit(oi, x);
+      for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
+    }
+  }
+}
+
+int64_t fn_adj_offset(const Module& m, const Function& fn, ValueId v) {
+  constexpr int64_t kNo = std::numeric_limits<int64_t>::min();
+  if (v.v >= fn.val_to_adj_cell.size() || fn.val_to_adj_cell[v.v] == kNone)
+    return kNo;
+  const uint32_t c = fn.val_to_adj_cell[v.v];
+  if (c >= fn.adj_cell_offset.size()) return kNo;
+  const int64_t at = fn.adj_cell_offset[c];
+  if (at < 0 || at + (int64_t)m.types[v.v].size() > fn.n_adj) return kNo;
+  return at;
+}
+
 }  // namespace
 
 FnConsts collect_fn_consts(const Module& m, const Function& fn) {
@@ -189,20 +214,13 @@ FnConsts collect_fn_consts(const Module& m, const Function& fn) {
     uint32_t body_reg, lo, hi;
   };
   std::vector<ForBounds> fors;
-  std::vector<RegionId> stack{fn.body};
-  while (!stack.empty()) {
-    const RegionId r = stack.back();
-    stack.pop_back();
-    for (OpId oi : m.region(r).ops) {
-      const Op x = m.op(oi);
-      if (x.kind == OpKind::Const && x.n_out == 1 && x.aux < m.pool.size())
-        c.vals[m.out(x, 0).v] = m.pool[x.aux];
-      else if (x.kind == OpKind::For && x.n_regions == 1 && x.n_in >= 2 &&
-               !(x.law & kForReverse))
-        fors.push_back({x.first_region, m.in(x, 0).v, m.in(x, 1).v});
-      for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
-    }
-  }
+  walk_regions(m, fn.body, [&](OpId, const Op& x) {
+    if (x.kind == OpKind::Const && x.n_out == 1 && x.aux < m.pool.size())
+      c.vals[m.out(x, 0).v] = m.pool[x.aux];
+    else if (x.kind == OpKind::For && x.n_regions == 1 && x.n_in >= 2 &&
+             !(x.law & kForReverse))
+      fors.push_back({x.first_region, m.in(x, 0).v, m.in(x, 1).v});
+  });
   for (const ForBounds& fb : fors) {
     if (!(c.vals.count(fb.lo) && c.vals.count(fb.hi)))
       c.runtime_for_bodies.insert(fb.body_reg);
@@ -220,17 +238,10 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   const auto len = [&](ValueId v) { return (int64_t)m.types[v.v].size(); };
   if (len(iv_val) != 1) return false;
 
-  const auto has_c = [&](ValueId v) {
-    return v.v < fn.val_to_adj_cell.size() && fn.val_to_adj_cell[v.v] != kNone;
-  };
   const auto adj_offset = [&](ValueId v) -> int64_t {
-    if (!has_c(v)) return kNo;
-    const uint32_t c = fn.val_to_adj_cell[v.v];
-    if (c >= fn.adj_cell_offset.size()) return kNo;
-    const int64_t at = fn.adj_cell_offset[c];
-    if (at < 0 || at + len(v) > fn.n_adj) return kNo;
-    return at;
+    return fn_adj_offset(m, fn, v);
   };
+  const auto has_c = [&](ValueId v) { return adj_offset(v) != kNo; };
   const auto comp_offset = [&](ValueId v) -> int64_t {
     if (!has_c(v) || fn.comp_cell.empty()) return kNo;
     const uint32_t ci = fn.val_to_adj_cell[v.v];
@@ -251,11 +262,9 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       const Op x = m.op(oi);
       if (x.kind == OpKind::Reject)
         has_rej = true;
-      else if (x.kind == OpKind::Const ||
-               (x.kind == OpKind::Yield && x.n_in == 0)) {
-      } else {
+      else if (x.kind != OpKind::Const &&
+               !(x.kind == OpKind::Yield && x.n_in == 0))
         return false;
-      }
     }
     return has_rej;
   };
@@ -290,46 +299,45 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   mark_body_val(iv_val);
   record_affine(iv_val, 0, false);
 
-  const auto note_outs = [&](const auto& self, const Op& x) -> bool {
-    for (int k = 0; k < x.n_out; ++k) {
-      const ValueId y = m.out(x, k);
-      if (len(y) != 1) return false;
-      defined[y.v] = 1;
-      if (has_c(y)) {
-        const int64_t off = adj_offset(y);
-        if (off == kNo) return false;
-        add_cell(off);
-      }
-    }
-    if (x.kind == OpKind::If && x.n_regions == 2)
-      for (uint32_t r = x.first_region; r < x.first_region + 2; ++r)
-        for (OpId ri : m.regions[r].ops)
-          if (!self(self, m.op(ri))) return false;
-    return true;
-  };
-  for (OpId oi : body.ops)
-    if (!note_outs(note_outs, m.op(oi))) return false;
-  const auto note_adj_ops = [&](const auto& self, uint32_t reg) -> bool {
+  const auto visit_if_tree = [&](const auto& self, uint32_t reg,
+                                 auto&& fn_op) -> bool {
     for (OpId oi : m.regions[reg].ops) {
       const Op x = m.op(oi);
-      if (x.kind == OpKind::AdjZero && x.n_in == 1) {
-        const ValueId v = m.in(x, 0);
-        if (len(v) != 1 || !defined[v.v]) return false;
-        const int64_t off = adj_offset(v);
-        if (off == kNo) return false;
-        add_cell(off);
-      }
-      if (x.kind == OpKind::AdjRead && x.n_in == 1) {
-        const int64_t off = adj_offset(m.in(x, 0));
-        if (off == kNo || !is_cell(off)) return false;
-      }
+      if (!fn_op(x)) return false;
       if (x.kind == OpKind::If && x.n_regions == 2)
         for (uint32_t r = x.first_region; r < x.first_region + 2; ++r)
-          if (!self(self, r)) return false;
+          if (!self(self, r, fn_op)) return false;
     }
     return true;
   };
-  if (!note_adj_ops(note_adj_ops, body_reg)) return false;
+  if (!visit_if_tree(visit_if_tree, body_reg, [&](const Op& x) {
+        for (int k = 0; k < x.n_out; ++k) {
+          const ValueId y = m.out(x, k);
+          if (len(y) != 1) return false;
+          defined[y.v] = 1;
+          if (has_c(y)) {
+            const int64_t off = adj_offset(y);
+            if (off == kNo) return false;
+            add_cell(off);
+          }
+        }
+        return true;
+      }))
+    return false;
+  if (!visit_if_tree(visit_if_tree, body_reg, [&](const Op& x) {
+        if (x.kind == OpKind::AdjZero && x.n_in == 1) {
+          const ValueId v = m.in(x, 0);
+          const int64_t off = adj_offset(v);
+          if (len(v) != 1 || !defined[v.v] || off == kNo) return false;
+          add_cell(off);
+        }
+        if (x.kind == OpKind::AdjRead && x.n_in == 1) {
+          const int64_t off = adj_offset(m.in(x, 0));
+          if (off == kNo || !is_cell(off)) return false;
+        }
+        return true;
+      }))
+    return false;
   if (out) plan.cell_tiles = cells;
 
   size_t n_vals = 0;
@@ -339,62 +347,47 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
     for (size_t i = 0; i < rops.size(); ++i) {
       const Op x = m.op(rops[i]);
       if (x.kind == OpKind::Yield) return i + 1 == rops.size();
-      if (x.flags & kMayThrow) return false;
-      const auto lens1 = [&] {
-        for (int k = 0; k < x.n_in; ++k)
-          if (len(m.in(x, k)) != 1) return false;
-        for (int k = 0; k < x.n_out; ++k)
-          if (len(m.out(x, k)) != 1) return false;
-        return true;
-      };
+      if ((x.flags & kMayThrow) || x.n_out != 1) return false;
+      for (int k = 0; k < x.n_in; ++k)
+        if (len(m.in(x, k)) != 1) return false;
+      if (len(m.out(x, 0)) != 1) return false;
+      bool ok = false;
       switch (x.kind) {
-        case OpKind::Const: {
-          if (x.n_out != 1 || !lens1() || x.aux >= m.pool.size()) return false;
-          const ValueId y = m.out(x, 0);
-          mark_body_val(y);
+        case OpKind::Const:
+          if (x.aux >= m.pool.size()) return false;
+          mark_body_val(m.out(x, 0));
           continue;
-        }
-        case OpKind::Unary: {
-          const auto u = (UnaryOp)x.sub;
-          if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
-              (!unary_block_inline(u) && u != UnaryOp::INeg))
-            return false;
+        case OpKind::Unary:
+          ok = x.n_in == 1 && (unary_block_inline((UnaryOp)x.sub) ||
+                               (UnaryOp)x.sub == UnaryOp::INeg);
           break;
-        }
-        case OpKind::Binary: {
-          const auto b = (BinaryOp)x.sub;
-          if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
-              (!binary_block_inline(b) && b != BinaryOp::IAdd &&
-               b != BinaryOp::ISub && b != BinaryOp::IMul))
-            return false;
+        case OpKind::Binary:
+          ok = x.n_in == 2 && (binary_block_inline((BinaryOp)x.sub) ||
+                               (BinaryOp)x.sub == BinaryOp::IAdd ||
+                               (BinaryOp)x.sub == BinaryOp::ISub ||
+                               (BinaryOp)x.sub == BinaryOp::IMul);
           break;
-        }
         case OpKind::Ternary:
-          if (x.n_in != 3 || x.n_out != 1 || !lens1() ||
-              (TernaryOp)x.sub != TernaryOp::Fma ||
-              (x.aux & kFmaContracted) == 0)
-            return false;
+          ok = x.n_in == 3 && (TernaryOp)x.sub == TernaryOp::Fma &&
+               (x.aux & kFmaContracted) != 0;
           break;
         case OpKind::Cmp:
-          if (x.n_in != 2 || x.n_out != 1 || !lens1() ||
-              x.sub > (uint16_t)CmpOp::Ne)
-            return false;
+          ok = x.n_in == 2 && x.sub <= (uint16_t)CmpOp::Ne;
           break;
         case OpKind::Select:
-          if (x.n_in != 3 || x.n_out != 1 || !lens1()) return false;
+          ok = x.n_in == 3;
           break;
         case OpKind::Cast:
           // CastOp::ToI32 may throw on NaN/out-of-range, so never
           // speculatively execute it inside a pure If arm.
-          if (x.n_in != 1 || x.n_out != 1 || !lens1() ||
-              ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1))
-            return false;
+          ok = x.n_in == 1 && ((CastOp)x.sub == CastOp::ToF64 ||
+                               (CastOp)x.sub == CastOp::ToI1);
           break;
         default:
-          return false;
+          break;
       }
-      const ValueId y = m.out(x, 0);
-      mark_body_val(y);
+      if (!ok) return false;
+      mark_body_val(m.out(x, 0));
       ++n_vals;
     }
     return false;
@@ -402,11 +395,11 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
 
   // An affine offset constant must be an exact i32.
   const auto int_const = [](double c) -> int64_t {
-    if (std::isfinite(c) && c == std::trunc(c) &&
-        c >= (double)std::numeric_limits<int32_t>::min() &&
-        c <= (double)std::numeric_limits<int32_t>::max())
-      return (int64_t)c;
-    return kNo;
+    return (std::isfinite(c) && c == std::trunc(c) &&
+            c >= (double)std::numeric_limits<int32_t>::min() &&
+            c <= (double)std::numeric_limits<int32_t>::max())
+               ? (int64_t)c
+               : kNo;
   };
 
   std::vector<int64_t> shadow_offs;
@@ -425,6 +418,11 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   // inline scatters run only when no_lane_fails() holds). So checks, casts,
   // extracts, and indexed scatters may appear in any order.
   std::optional<FnConsts> own_consts;
+  const auto emit_val = [&](ValueId y, bool add_work = true) {
+    mark_body_val(y);
+    ++n_vals;
+    if (add_work) ++work;
+  };
   const auto scan_op = [&](const auto& self, OpId oi, uint32_t mask_cond,
                            bool mask_when_true, bool in_active_if) -> bool {
     const Op x = m.op(oi);
@@ -433,49 +431,40 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_out != 1 || x.aux >= m.pool.size()) return false;
         const ValueId y = m.out(x, 0);
         mark_body_val(y);
-        const double cv = m.pool[x.aux];
-        cint[y.v] = int_const(cv);
+        cint[y.v] = int_const(m.pool[x.aux]);
         break;
       }
       case OpKind::Yield:
         if (x.n_in != 0) return false;
         break;
-      case OpKind::Unary: {
+      case OpKind::Unary:
         if (x.n_in != 1 || x.n_out != 1 || (x.flags & kMayThrow) ||
-            !lens(x, 0, 1))
+            !lens(x, 0, 1) || !unary_block_fwd_ok((UnaryOp)x.sub, x.aux))
           return false;
-        if (!unary_block_fwd_ok((UnaryOp)x.sub, x.aux)) return false;
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        emit_val(m.out(x, 0));
         break;
-      }
       case OpKind::Binary: {
         if (x.n_in != 2 || x.n_out != 1 || (x.flags & kMayThrow) ||
-            !lens(x, 0, 2))
+            !lens(x, 0, 2) || !binary_block_fwd_ok((BinaryOp)x.sub))
           return false;
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
         const auto bop = (BinaryOp)x.sub;
-        if (!binary_block_fwd_ok(bop)) return false;
-        if (bop == BinaryOp::IAdd && aff[a.v] != kNo && cint[b.v] != kNo) {
-          const int32_t off = (int32_t)((uint32_t)(int32_t)aff[a.v] +
-                                        (uint32_t)(int32_t)cint[b.v]);
-          record_affine(y, off, true);
-        } else if (bop == BinaryOp::IAdd && cint[a.v] != kNo &&
-                   aff[b.v] != kNo) {
-          const int32_t off = (int32_t)((uint32_t)(int32_t)cint[a.v] +
-                                        (uint32_t)(int32_t)aff[b.v]);
-          record_affine(y, off, true);
-        } else if (bop == BinaryOp::ISub && aff[a.v] != kNo &&
-                   cint[b.v] != kNo) {
-          const int32_t off = (int32_t)((uint32_t)(int32_t)aff[a.v] -
-                                        (uint32_t)(int32_t)cint[b.v]);
-          record_affine(y, off, true);
+        if (bop == BinaryOp::IAdd || bop == BinaryOp::ISub) {
+          const auto aff_step = [&](int64_t av, int64_t cv, bool sub) {
+            if (av != kNo && cv != kNo)
+              record_affine(
+                  y,
+                  (int32_t)(sub ? (uint32_t)(int32_t)av - (uint32_t)(int32_t)cv
+                                : (uint32_t)(int32_t)av +
+                                      (uint32_t)(int32_t)cv),
+                  true);
+          };
+          if (bop == BinaryOp::ISub || aff[a.v] != kNo)
+            aff_step(aff[a.v], cint[b.v], bop == BinaryOp::ISub);
+          else
+            aff_step(aff[b.v], cint[a.v], false);
         }
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        emit_val(y);
         break;
       }
       case OpKind::Ternary: {
@@ -490,70 +479,47 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         } else {
           return false;
         }
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        emit_val(m.out(x, 0));
         break;
       }
-      case OpKind::Cmp: {
+      case OpKind::Cmp:
         if (x.n_in != 2 || x.n_out != 1 || x.sub > (uint16_t)CmpOp::Ne ||
             !lens(x, 0, 2))
           return false;
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        emit_val(m.out(x, 0));
         break;
-      }
-      case OpKind::Select: {
+      case OpKind::Select:
         if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        emit_val(m.out(x, 0));
         break;
-      }
-      case OpKind::Cast: {
-        if (x.n_in != 1 || x.n_out != 1) return false;
+      case OpKind::Cast:
+        if (x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1)) return false;
         if ((CastOp)x.sub == CastOp::ToI32) {
           if (in_active_if || !cpu_has_native_round()) return false;
-        }
-        if (!lens(x, 0, 1) ||
-            ((CastOp)x.sub != CastOp::ToF64 && (CastOp)x.sub != CastOp::ToI1 &&
-             (CastOp)x.sub != CastOp::ToI32))
+        } else if ((CastOp)x.sub != CastOp::ToF64 &&
+                   (CastOp)x.sub != CastOp::ToI1) {
           return false;
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        }
+        emit_val(m.out(x, 0));
         break;
-      }
       case OpKind::Extract: {
         if (x.n_in != 2 || x.n_out != 1) return false;
         const ValueId base = m.in(x, 0), idx = m.in(x, 1);
-        if (body_vals[base.v] || len(idx) != 1) return false;
-        if (len(base) > std::numeric_limits<int32_t>::max()) return false;
+        if (body_vals[base.v] || len(idx) != 1 ||
+            len(base) > std::numeric_limits<int32_t>::max())
+          return false;
         if (in_active_if && aff[idx.v] == kNo) return false;
-        if (aff[idx.v] != kNo) {
-          if (out)
-            plan.contig_checks.push_back(
-                {base.v, (int32_t)aff[idx.v], aff_wrapped[idx.v] != 0});
-        }
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
-        ++work;
+        if (aff[idx.v] != kNo && out)
+          plan.contig_checks.push_back(
+              {base.v, (int32_t)aff[idx.v], aff_wrapped[idx.v] != 0});
+        emit_val(m.out(x, 0));
         break;
       }
-      case OpKind::CheckIndex: {
+      case OpKind::CheckIndex:
         if (in_active_if || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
           return false;
-        const ValueId y = m.out(x, 0);
-        mark_body_val(y);
-        ++n_vals;
+        emit_val(m.out(x, 0), false);
         break;
-      }
       case OpKind::If: {
         // A branch bit pushed per trip is a tape effect that the SIMD
         // schedules do not reproduce.
@@ -641,15 +607,15 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         switch ((AdjMode)x.sub) {
           case AdjMode::Whole:
           case AdjMode::Assign:
-            if (x.n_in != 2 || !lens(x, 1, 1)) return false;
-            if (!reg_dst(m.in(x, 0), 0)) return false;
+            if (x.n_in != 2 || !lens(x, 1, 1) || !reg_dst(m.in(x, 0), 0))
+              return false;
             break;
           case AdjMode::Lp:
             if (x.n_in != 1 || !reg_dst(m.in(x, 0), 0)) return false;
             break;
           case AdjMode::SelectRoute:
-            if (x.n_in != 3 || !lens(x, 1, 2)) return false;
-            if (!reg_dst(m.in(x, 0), 0)) return false;
+            if (x.n_in != 3 || !lens(x, 1, 2) || !reg_dst(m.in(x, 0), 0))
+              return false;
             break;
           case AdjMode::Index: {
             if (in_active_if || x.n_in != 3) return false;
@@ -686,51 +652,48 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             break;
           }
           case AdjMode::UnaryRule: {
-            if (x.n_in < 4) return false;
             const auto u = (UnaryOp)(x.aux & 0xFFFFu);
-            if (!unary_block_pb_ok(u, x.aux >> 16)) return false;
-            if (!lens(x, 1, 3)) return false;
-            if (!reg_dst(m.in(x, 0), 0)) return false;
+            if (x.n_in < 4 || !unary_block_pb_ok(u, x.aux >> 16) ||
+                !lens(x, 1, 3) || !reg_dst(m.in(x, 0), 0))
+              return false;
             break;
           }
           case AdjMode::BinaryRule: {
-            if (x.n_in < 6) return false;
             const auto bop = (BinaryOp)(x.aux & 0xFFFFu);
-            if (!binary_block_pb_ok(bop)) return false;
-            const bool act_a = ((x.aux >> 16) & 1u) != 0;
-            const bool act_b = ((x.aux >> 17) & 1u) != 0;
-            if (!lens(x, 2, 4)) return false;
+            const bool act_a = ((x.aux >> 16) & 1u) != 0,
+                       act_b = ((x.aux >> 17) & 1u) != 0;
+            if (x.n_in < 6 || !binary_block_pb_ok(bop) || !lens(x, 2, 4))
+              return false;
             if (act_a && act_b &&
                 (bop == BinaryOp::Div || binary_block_pb_lane_call(bop))) {
               const int64_t ca = adj_offset(m.in(x, 0));
-              const int64_t cb = adj_offset(m.in(x, 1));
-              if (ca != kNo && ca == cb) return false;
+              if (ca != kNo && ca == adj_offset(m.in(x, 1))) return false;
             }
-            if (act_a && !reg_dst(m.in(x, 0), 0)) return false;
-            if (act_b && !reg_dst(m.in(x, 1), 1)) return false;
+            if ((act_a && !reg_dst(m.in(x, 0), 0)) ||
+                (act_b && !reg_dst(m.in(x, 1), 1)))
+              return false;
             break;
           }
           case AdjMode::TernaryRule: {
             const auto top = (TernaryOp)(x.aux & 0xFFFFu);
             if (x.n_in < 8 ||
-                (top != TernaryOp::Fma && top != TernaryOp::LogMix))
+                (top != TernaryOp::Fma && top != TernaryOp::LogMix) ||
+                !lens(x, 3, 5))
               return false;
-            if (!lens(x, 3, 5)) return false;
-            const bool act_a = ((x.aux >> 16) & 1u) != 0;
-            const bool act_b = ((x.aux >> 17) & 1u) != 0;
-            const bool act_c = ((x.aux >> 18) & 1u) != 0;
+            const bool act[3] = {((x.aux >> 16) & 1u) != 0,
+                                 ((x.aux >> 17) & 1u) != 0,
+                                 ((x.aux >> 18) & 1u) != 0};
             if (top == TernaryOp::LogMix) {
-              const int64_t ca = act_a ? adj_offset(m.in(x, 0)) : kNo;
-              const int64_t cb = act_b ? adj_offset(m.in(x, 1)) : kNo;
-              const int64_t cc = act_c ? adj_offset(m.in(x, 2)) : kNo;
-              if ((act_a && act_b && ca != kNo && ca == cb) ||
-                  (act_a && act_c && ca != kNo && ca == cc) ||
-                  (act_b && act_c && cb != kNo && cb == cc))
-                return false;
+              const int64_t off[3] = {act[0] ? adj_offset(m.in(x, 0)) : kNo,
+                                      act[1] ? adj_offset(m.in(x, 1)) : kNo,
+                                      act[2] ? adj_offset(m.in(x, 2)) : kNo};
+              for (int a = 0; a < 3; ++a)
+                for (int b = a + 1; b < 3; ++b)
+                  if (act[a] && act[b] && off[a] != kNo && off[a] == off[b])
+                    return false;
             }
-            if (act_a && !reg_dst(m.in(x, 0), 0)) return false;
-            if (act_b && !reg_dst(m.in(x, 1), 1)) return false;
-            if (act_c && !reg_dst(m.in(x, 2), 2)) return false;
+            for (int k = 0; k < 3; ++k)
+              if (act[k] && !reg_dst(m.in(x, k), (uint8_t)k)) return false;
             break;
           }
           default:
@@ -749,12 +712,15 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   // An indexed destination may not overlap the body's cells or a shadow.
   // Two indexed destinations may overlap: the engines commit such scatters
   // lane by lane, in trip order (commit_deferred).
+  const auto any_in = [&](int64_t lo, int64_t hi, const auto& offs) {
+    for (int64_t o : offs)
+      if (o >= lo && o < hi) return true;
+    return false;
+  };
   for (const auto& ir : index_ranges) {
     const int64_t ioff = ir[0], iend = ioff + ir[1];
-    for (int64_t c : cells)
-      if (c >= ioff && c < iend) return false;
-    for (int64_t s : shadow_offs)
-      if (s >= ioff && s < iend) return false;
+    if (any_in(ioff, iend, cells) || any_in(ioff, iend, shadow_offs))
+      return false;
     for (const auto& cf : comp_first)
       if (cf.second >= ioff && cf.second < iend) return false;
   }
@@ -787,17 +753,10 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   // The body's own definitions and uses (If arms included).
   ValMap<OpId> def;
   ValMap<std::vector<OpId>> uses;
-  std::vector<RegionId> stack{loop.region_id(0)};
-  while (!stack.empty()) {
-    const RegionId r = stack.back();
-    stack.pop_back();
-    for (OpId oi : m.region(r).ops) {
-      const Op x = m.op(oi);
-      for (int k = 0; k < x.n_out; ++k) def[m.out(x, k).v] = oi;
-      for (int k = 0; k < x.n_in; ++k) uses[m.in(x, k).v].push_back(oi);
-      for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
-    }
-  }
+  walk_regions(m, loop.region_id(0), [&](OpId oi, const Op& x) {
+    for (int k = 0; k < x.n_out; ++k) def[m.out(x, k).v] = oi;
+    for (int k = 0; k < x.n_in; ++k) uses[m.in(x, k).v].push_back(oi);
+  });
   const auto top = [&](ValueId v) -> std::optional<Op> {
     const OpId* it = def.find(v.v);
     if (!it) return std::nullopt;
@@ -808,16 +767,14 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   const auto op_of = [&](ValueId v) { return *def.find(v.v); };
   // A Const's value, defined in the body or (def_op) anywhere before it.
   const auto konst = [&](ValueId v) -> std::optional<double> {
-    if (const auto x = top(v))
-      return x->kind == OpKind::Const && m.types[v.v].size() == 1
-                 ? std::optional<double>(m.pool[x->aux])
-                 : std::nullopt;
-    if (!def_op || v.v >= def_op->size() || !(*def_op)[v.v].valid())
+    const auto x = top(v);
+    const OpId id =
+        x ? *def.find(v.v)
+          : (def_op && v.v < def_op->size() ? (*def_op)[v.v] : OpId{});
+    if (!id.valid() || m.op(id).kind != OpKind::Const ||
+        m.types[v.v].size() != 1)
       return std::nullopt;
-    const Op x = m.op((*def_op)[v.v]);
-    if (x.kind != OpKind::Const || m.types[v.v].size() != 1)
-      return std::nullopt;
-    return m.pool[x.aux];
+    return m.pool[m.op(id).aux];
   };
   const auto n_uses = [&](ValueId v) {
     const auto* it = uses.find(v.v);
@@ -833,6 +790,11 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
       return std::nullopt;
     return x;
   };
+  const auto other_in = [&](const Op& op, ValueId a, ValueId* out_b) {
+    if (m.in(op, 0) == a) return *out_b = m.in(op, 1), true;
+    if (m.in(op, 1) == a) return *out_b = m.in(op, 0), true;
+    return false;
+  };
   ReduceLoopShape shape;
   shape.carries.resize((size_t)nc);
   std::vector<uint8_t> done((size_t)nc, 0);
@@ -841,36 +803,35 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   for (int k = 0; k < nc && nc >= 2; ++k) {
     const ValueId sum = body.args[(size_t)k + 1];
     const auto s_op = bin(m.in(y, k), BinaryOp::Add);
-    if (!s_op || !scalar(sum, Elem::F64) || n_uses(sum) != 3) continue;
-    const ValueId s = m.in(y, k);
     ValueId term;
-    if (m.in(*s_op, 0) == sum)
-      term = m.in(*s_op, 1);
-    else if (m.in(*s_op, 1) == sum)
-      term = m.in(*s_op, 0);
-    else
+    if (!s_op || !scalar(sum, Elem::F64) || n_uses(sum) != 3 ||
+        !other_in(*s_op, sum, &term))
       continue;
+    const ValueId s = m.in(y, k);
     // comp' = comp + Select(|s| < inf, e, 0) for some carried j.
     for (int j = 0; j < nc; ++j) {
       if (j == k || done[(size_t)j]) continue;
       const ValueId comp = body.args[(size_t)j + 1];
       const auto c_op = bin(m.in(y, j), BinaryOp::Add);
-      if (!c_op || !scalar(comp, Elem::F64) || n_uses(comp) != 1) continue;
-      const ValueId es =
-          m.in(*c_op, 0) == comp ? m.in(*c_op, 1) : m.in(*c_op, 0);
-      if (m.in(*c_op, 0) != comp && m.in(*c_op, 1) != comp) continue;
-      const auto es_op = top(es);
-      if (!es_op || es_op->kind != OpKind::Select) continue;
-      const auto zero = konst(m.in(*es_op, 2));
-      if (!zero || *zero != 0.0) continue;
-      const auto fin = top(m.in(*es_op, 0));
-      if (!fin || fin->kind != OpKind::Cmp || (CmpOp)fin->sub != CmpOp::Lt)
+      ValueId es;
+      if (!c_op || !scalar(comp, Elem::F64) || n_uses(comp) != 1 ||
+          !other_in(*c_op, comp, &es))
         continue;
-      const auto inf = konst(m.in(*fin, 1));
-      const auto abs = top(m.in(*fin, 0));
-      if (!inf || !(*inf == std::numeric_limits<double>::infinity()) || !abs ||
-          abs->kind != OpKind::Unary || (UnaryOp)abs->sub != UnaryOp::Fabs ||
-          m.in(*abs, 0) != s)
+      const auto es_op = top(es);
+      const auto zero = es_op && es_op->kind == OpKind::Select
+                            ? konst(m.in(*es_op, 2))
+                            : std::nullopt;
+      const auto fin =
+          zero && *zero == 0.0 ? top(m.in(*es_op, 0)) : std::nullopt;
+      const auto inf =
+          fin && fin->kind == OpKind::Cmp && (CmpOp)fin->sub == CmpOp::Lt
+              ? konst(m.in(*fin, 1))
+              : std::nullopt;
+      const auto abs = inf && *inf == std::numeric_limits<double>::infinity()
+                           ? top(m.in(*fin, 0))
+                           : std::nullopt;
+      if (!abs || abs->kind != OpKind::Unary ||
+          (UnaryOp)abs->sub != UnaryOp::Fabs || m.in(*abs, 0) != s)
         continue;
       // e = (sum - (s - v)) + (term - v), v = s - sum.
       const ValueId e = m.in(*es_op, 1);
@@ -933,15 +894,10 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
     const bool is_or = scalar(a, Elem::I1);
     if (!is_or && !scalar(a, Elem::F64)) return false;
     const auto op = bin(yv, is_or ? BinaryOp::Or : BinaryOp::Add);
-    if (!op || n_uses(a) != 1 || n_uses(yv) != 1) return false;
     ValueId term;
-    if (m.in(*op, 0) == a)
-      term = m.in(*op, 1);
-    else if (m.in(*op, 1) == a)
-      term = m.in(*op, 0);
-    else
+    if (!op || n_uses(a) != 1 || n_uses(yv) != 1 || !other_in(*op, a, &term) ||
+        m.types[term.v].size() != 1)
       return false;
-    if (m.types[term.v].size() != 1) return false;
     shape.carries[(size_t)k] = {is_or ? ReduceCarry::kOr : ReduceCarry::kSum,
                                 term};
     red.push_back(op_of(yv));
@@ -974,21 +930,15 @@ struct ArmFact {
   bool is_zero() const { return kind == kZero || (kind == kExact && k == 0.0); }
 };
 
-ArmFact arm_fact(ArmFact::Kind kind, double k = 0.0) {
-  ArmFact f;
-  f.kind = kind;
-  f.k = k;
-  return f;
-}
+ArmFact arm_fact(ArmFact::Kind kind, double k = 0.0) { return {kind, k, {}}; }
 
 // r, also assuming what a and b assume.
 ArmFact arm_with(ArmFact r, const ArmFact& a, const ArmFact& b) {
   if (r.kind == ArmFact::kUnknown) return ArmFact{};
-  for (const ArmFact* s : {&a, &b})
-    for (uint32_t v : s->finite)
-      if (std::find(r.finite.begin(), r.finite.end(), v) == r.finite.end())
-        r.finite.push_back(v);
+  r.finite.insert(r.finite.end(), a.finite.begin(), a.finite.end());
+  r.finite.insert(r.finite.end(), b.finite.begin(), b.finite.end());
   std::sort(r.finite.begin(), r.finite.end());
+  r.finite.erase(std::unique(r.finite.begin(), r.finite.end()), r.finite.end());
   return r;
 }
 
@@ -1056,28 +1006,19 @@ class ArmAnalysis {
   }
 
   int64_t def_pos(ValueId v) const { return def_pos_[v.v]; }
-  const double* const_of(ValueId v) const {
-    const auto it = consts_.vals.find(v.v);
-    return it == consts_.vals.end() ? nullptr : &it->second;
-  }
   bool is_inf_const(ValueId v) const {
-    const double* c = const_of(v);
-    return c && std::isinf(*c);
+    const auto it = consts_.vals.find(v.v);
+    return it != consts_.vals.end() && std::isinf(it->second);
   }
 
   // The body-local cell (an index into plan.cell_tiles) of v's adjoint, or
   // -1 for a shadow.
   int64_t cell_of(ValueId v) const {
-    if (!(v.v < fn_.val_to_adj_cell.size() &&
-          fn_.val_to_adj_cell[v.v] != kNone))
-      return -1;
-    const uint32_t c = fn_.val_to_adj_cell[v.v];
-    if (c >= fn_.adj_cell_offset.size()) return -1;
-    const int64_t off = fn_.adj_cell_offset[c];
+    const int64_t off = fn_adj_offset(m_, fn_, v);
+    if (off == std::numeric_limits<int64_t>::min()) return -1;
     const auto& ct = plan_.cell_tiles;
     const auto it = std::lower_bound(ct.begin(), ct.end(), off);
-    if (it == ct.end() || *it != off) return -1;
-    return it - ct.begin();
+    return (it == ct.end() || *it != off) ? -1 : it - ct.begin();
   }
 
   // The values that x reads, not counting the cells that it writes.
@@ -1138,12 +1079,11 @@ class ArmAnalysis {
         }
         case OpKind::Binary: {
           const ArmFact a = fact(m_.in(x, 0)), b = fact(m_.in(x, 1));
-          if ((BinaryOp)x.sub == BinaryOp::Mul)
+          const auto bo = (BinaryOp)x.sub;
+          if (bo == BinaryOp::Mul)
             r = arm_mul(a, b);
-          else if ((BinaryOp)x.sub == BinaryOp::Add)
-            r = arm_add(a, b, false);
-          else if ((BinaryOp)x.sub == BinaryOp::Sub)
-            r = arm_add(a, b, true);
+          else if (bo == BinaryOp::Add || bo == BinaryOp::Sub)
+            r = arm_add(a, b, bo == BinaryOp::Sub);
           break;
         }
         default:
@@ -1156,10 +1096,9 @@ class ArmAnalysis {
   ArmFact fact(ValueId v) const {
     if (def_pos_[v.v] >= 0) return facts_[v.v];
     if (v == body_.args[0]) return arm_fact(ArmFact::kFinite);
-    if (const double* c = const_of(v)) return arm_fact(ArmFact::kExact, *c);
-    ArmFact r = arm_fact(ArmFact::kFinite);
-    r.finite.push_back(v.v);
-    return r;
+    if (const auto it = consts_.vals.find(v.v); it != consts_.vals.end())
+      return arm_fact(ArmFact::kExact, it->second);
+    return {ArmFact::kFinite, 0.0, {v.v}};
   }
 
   // What an AdjAccum adds to its destination operand k, onto -0.0: the
@@ -1406,20 +1345,16 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
       an.compute_facts(c, pol);
       const ArmAnalysis::Result r = an.liveness(c, pol);
       if (r.live.empty()) continue;
-      Cand cd;
-      cd.guard.cond = c.v;
-      cd.guard.when_true = pol;
-      cd.guard.finite = r.finite;
+      Cand cd{{c.v, pol, r.finite}, {}, 0};
       for (size_t i = after; i < body.ops.size(); ++i) {
         if (r.live[i]) continue;
         const Op x = m.op(body.ops[i]);
         if (x.kind == OpKind::Const || x.kind == OpKind::Yield) continue;
-        BlockLoopPlan::ArmSkip s;
-        s.op_idx = body.ops[i].v;
-        s.fill_mask = r.fill_mask[i];
-        for (int k = 0; k < 3; ++k) s.fill[k] = r.fill[i][k];
-        cd.skips.push_back(s);
-        if (x.kind != OpKind::AdjZero && x.kind != OpKind::AdjRead) ++cd.work;
+        cd.skips.push_back({body.ops[i].v,
+                            0,
+                            r.fill_mask[i],
+                            {r.fill[i][0], r.fill[i][1], r.fill[i][2]}});
+        cd.work += (x.kind != OpKind::AdjZero && x.kind != OpKind::AdjRead);
       }
       if (cd.work > 0) cands.push_back(std::move(cd));
     }
@@ -1428,11 +1363,16 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   // ones that skip the most ops. Sort via plain pair<long long, unsigned int>
   // to reuse the existing std::sort instantiation instead of generating
   // comparator-specific sort code.
-  std::vector<std::pair<long long, unsigned int>> cand_order(cands.size());
-  for (size_t i = 0; i < cands.size(); ++i)
-    cand_order[i] = {-static_cast<long long>(cands[i].work),
-                     static_cast<unsigned int>(i)};
-  std::sort(cand_order.begin(), cand_order.end());
+  const auto order_by = [](size_t n, auto&& key_of) {
+    std::vector<std::pair<long long, unsigned int>> order(n);
+    for (size_t i = 0; i < n; ++i)
+      order[i] = {key_of(i), static_cast<unsigned int>(i)};
+    std::sort(order.begin(), order.end());
+    return order;
+  };
+  auto cand_order = order_by(cands.size(), [&](size_t i) {
+    return -static_cast<long long>(cands[i].work);
+  });
   if (cand_order.size() > BlockLoopPlan::kMaxArmGuards)
     cand_order.resize(BlockLoopPlan::kMaxArmGuards);
   for (const auto& [neg_work, idx] : cand_order) {
@@ -1447,12 +1387,9 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   }
   ValMap<uint32_t> pos(0);
   for (size_t i = 0; i < body.ops.size(); ++i) pos[body.ops[i].v] = (uint32_t)i;
-  std::vector<std::pair<long long, unsigned int>> skip_order(
-      plan->arm_skips.size());
-  for (size_t i = 0; i < plan->arm_skips.size(); ++i)
-    skip_order[i] = {static_cast<long long>(pos[plan->arm_skips[i].op_idx]),
-                     static_cast<unsigned int>(i)};
-  std::sort(skip_order.begin(), skip_order.end());
+  const auto skip_order = order_by(plan->arm_skips.size(), [&](size_t i) {
+    return static_cast<long long>(pos[plan->arm_skips[i].op_idx]);
+  });
   std::vector<BlockLoopPlan::ArmSkip> sorted_skips;
   sorted_skips.reserve(skip_order.size());
   for (const auto& [p, idx] : skip_order) {
@@ -1480,21 +1417,14 @@ template <typename Fn>
 void for_each_block_loop(const Module& m, const Function& fn, Fn&& visit) {
   if (fn.body.v >= m.regions.size()) return;
   std::optional<FnConsts> consts;
-  std::vector<RegionId> stack{fn.body};
-  while (!stack.empty()) {
-    const RegionId r = stack.back();
-    stack.pop_back();
-    for (OpId oi : m.region(r).ops) {
-      const Op op = m.op(oi);
-      if (op.kind == OpKind::For && (op.law & kForBlock) &&
-          !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
-          op.n_regions == 1) {
-        if (!consts) consts = collect_fn_consts(m, fn);
-        visit(oi, op, *consts);
-      }
-      for (int k = 0; k < op.n_regions; ++k) stack.push_back(op.region_id(k));
+  walk_regions(m, fn.body, [&](OpId oi, const Op& op) {
+    if (op.kind == OpKind::For && (op.law & kForBlock) &&
+        !(op.law & (kForReverse | kLoopPushTrip)) && op.n_out == 0 &&
+        op.n_regions == 1) {
+      if (!consts) consts = collect_fn_consts(m, fn);
+      visit(oi, op, *consts);
     }
-  }
+  });
 }
 
 std::vector<BlockLoopPlanEntry> plan_module_block_loops(const Module& m) {

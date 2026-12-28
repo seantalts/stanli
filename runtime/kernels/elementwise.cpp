@@ -451,8 +451,8 @@ void gather_fwd(KernelCtx& ctx) {
 // a compensated sum.
 STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
   if (!ctx.in_adj[0].data) return;
-  double* in_adj = ctx.in_adj[0].data;
-  const double* out_adj = ctx.out_adj_vec.data;
+  double* __restrict in_adj = ctx.in_adj[0].data;
+  const double* __restrict out_adj = ctx.out_adj_vec.data;
   if (ctx.variant == 2) {
     const int* idata = ctx.idata;
     const int idx = idata[0];
@@ -488,15 +488,15 @@ STANLI_ALIGN_FUNCTION_64 void gather_bwd(KernelCtx& ctx) {
     return;
   }
   const bool tiled = ctx.variant >= 3 && ctx.variant <= 5;
-  const int* idata = ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
+  const int* __restrict idata =
+      ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
   const int64_t n = ctx.out.len;
   if (ctx.variant == 6 || ctx.variant == 5 ||
       (ctx.variant <= 1 && n > kPlainSumMax * ctx.in[0].len)) {
     if (ctx.scratch != nullptr) {
-      scatter_add_comp(
-          in_adj, ctx.scratch, ctx.in[0].len, n,
-          [idata](int64_t k) { return idata[k]; },
-          [out_adj](int64_t k) { return out_adj[k]; }, ctx_scratch(ctx));
+      scatter_add_comp(in_adj, ctx.scratch, ctx.in[0].len, n,
+                       ScatterRawSlot{idata}, ScatterRawValue{out_adj},
+                       ctx_scratch(ctx));
       return;
     }
     scatter_add(

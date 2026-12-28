@@ -550,6 +550,149 @@ void test_inv_cloglog_edges() {
   run_raw(false);
 }
 
+void test_ordinal_table_edges() {
+  constexpr double inf = std::numeric_limits<double>::infinity();
+  constexpr double qnan = std::numeric_limits<double>::quiet_NaN();
+  const std::vector<double> xs = {
+      -1000.0, -700.0, -37.5,  -36.5, -10.0, -2.0, -0.6931471805599453,
+      -0.5,    -1e-8,  -1e-16, -0.0,  0.0,   1e-8, 0.5,
+      2.0,     37.5,   1000.0, inf};
+  const std::vector<double> xs_tail = {
+      -inf,  qnan,  1.0,   -1.5,  -0.25,  -40.0, 0.0,    -0.0,  -0.7,
+      -0.69, -37.0, -36.9, -37.1, -500.0, 500.0, -750.0, 750.0, -0.1};
+  const std::vector<double> ts(18, 1.25);
+  const std::vector<double> ts_zero(18, -0.0);
+  auto check_vec = [&](uint32_t table_op, const char* name, bool alias,
+                       bool overwrite, const std::vector<double>& xv,
+                       const std::vector<double>& tv) {
+    const int64_t n = (int64_t)xv.size();
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(n));
+    const ValueId t = b.param(Type::vec(n));
+    const ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                              Type::vec(n), table_op);
+    b.target_add(b.reduce(ReduceOp::Sum, y));
+    const uint32_t aux = (uint32_t)UnaryOp::Table | (table_op << 16);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule, {x, x, y, t}, {},
+           aux, 0, kEffect | (overwrite ? kAdjOverwrite : 0));
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].val_to_adj_cell[x.v] = 0;
+    m.functions[fn].adj_cell_offset = {0};
+    m.functions[fn].n_adj_cells = 1;
+    m.functions[fn].n_adj = n;
+    lower_to_core(m);
+    layout_values(m);
+    if (alias) m.val_offset[y.v] = m.val_offset[x.v];
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(m, e, policy, name);
+    expect_true(std::string(name) + " compiles: " + code->fallback(),
+                code->compiled());
+    if (!code->compiled()) return;
+    expect_true(std::string(name) + " runs natively", code->runs_native(fn));
+    auto run_one = [&](const std::shared_ptr<const JitRunner>& jit,
+                       double* out_lp, std::vector<double>* dx) {
+      SiteStorage storage(m);
+      EvalState eval;
+      IrFrame f;
+      std::vector<double> vals((size_t)m.n_vals, 0.0);
+      dx->assign((size_t)n, -0.0);
+      std::copy(xv.begin(), xv.end(), vals.begin() + m.val_offset[x.v]);
+      std::copy(tv.begin(), tv.end(), vals.begin() + m.val_offset[t.v]);
+      f.vals = vals.data();
+      f.n_vals = m.n_vals;
+      f.adj = dx->data();
+      f.n_adj = n;
+      storage.bind(m, f, eval);
+      JitRunner::bind_sites(m, f);
+      const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+      *out_lp = f.lp;
+      return rc;
+    };
+    double ilp = 0, jlp = 0;
+    std::vector<double> idx, jdx;
+    const int irc = run_one(nullptr, &ilp, &idx);
+    const int jrc = run_one(code, &jlp, &jdx);
+    expect_true(std::string(name) + " rc", irc == 0 && jrc == 0);
+    expect_true(std::string(name) + " lp", same_value(ilp, jlp));
+    for (int64_t i = 0; i < n; ++i)
+      expect_true(std::string(name) + " dx[" + std::to_string(i) + "]",
+                  same_value(idx[(size_t)i], jdx[(size_t)i]));
+  };
+  for (bool ow : {true, false}) {
+    for (bool alias : {false, true}) {
+      check_vec(OP_LOG_INV_LOGIT, "vtab_lil", alias, ow, xs, ts);
+      check_vec(OP_LOG1M_INV_LOGIT, "vtab_l1mil", alias, ow, xs, ts_zero);
+      check_vec(OP_LOG1M_EXP, "vtab_l1me", alias, ow, xs_tail, ts);
+    }
+  }
+  // Scalar OP_LOG1M_EXP forward + backward bitwise parity (hi/lo/cold).
+  auto check_scalar_l1me = [&](bool overwrite) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId t = b.param(Type::scalar());
+    const ValueId y = b.emit1(OpKind::Unary, (uint16_t)UnaryOp::Table, {x},
+                              Type::scalar(), OP_LOG1M_EXP);
+    b.target_add(y);
+    const uint32_t aux = (uint32_t)UnaryOp::Table | (OP_LOG1M_EXP << 16);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::UnaryRule, {x, x, y, t}, {},
+           aux, 0, kEffect | (overwrite ? kAdjOverwrite : 0));
+    m.functions[fn].val_to_adj_cell.assign(m.types.size(), kNone);
+    m.functions[fn].val_to_adj_cell[x.v] = 0;
+    m.functions[fn].adj_cell_offset = {0};
+    m.functions[fn].n_adj_cells = 1;
+    m.functions[fn].n_adj = 1;
+    lower_to_core(m);
+    layout_values(m);
+    JitPolicy policy;
+    policy.mode = JitMode::Force;
+    JitEntries e;
+    e.plain = fn;
+    const auto code = JitRunner::compile(m, e, policy, "scalar_l1me");
+    expect_true("scalar_l1me compiles", code->compiled());
+    if (!code->compiled()) return;
+    for (double xv : {-1000.0, -700.0, -37.5, -36.5, -2.0, -0.6931471805599453,
+                      -0.5, -1e-8, -1e-16, -0.0, 0.0, 1.0, -inf, inf, qnan}) {
+      for (double tv : {1.5, 0.0, -0.0}) {
+        auto run_one = [&](const std::shared_ptr<const JitRunner>& jit,
+                           double* out_lp, double* dx) {
+          SiteStorage storage(m);
+          EvalState eval;
+          IrFrame f;
+          std::vector<double> vals((size_t)m.n_vals, 0.0);
+          std::vector<double> adj(1, -0.0);
+          vals[(size_t)m.val_offset[x.v]] = xv;
+          vals[(size_t)m.val_offset[t.v]] = tv;
+          f.vals = vals.data();
+          f.n_vals = m.n_vals;
+          f.adj = adj.data();
+          f.n_adj = 1;
+          storage.bind(m, f, eval);
+          JitRunner::bind_sites(m, f);
+          const int rc = jit ? jit->run(m, fn, f) : interpret(m, fn, f);
+          *out_lp = f.lp;
+          *dx = adj[0];
+          return rc;
+        };
+        double ilp = 0, jlp = 0, idx = 0, jdx = 0;
+        const int irc = run_one(nullptr, &ilp, &idx);
+        const int jrc = run_one(code, &jlp, &jdx);
+        expect_true("scalar_l1me rc", irc == 0 && jrc == 0);
+        expect_true("scalar_l1me lp", same_value(ilp, jlp));
+        expect_true("scalar_l1me dx", same_value(idx, jdx));
+      }
+    }
+  };
+  check_scalar_l1me(true);
+  check_scalar_l1me(false);
+}
+
 void test_pow_pullback_edges() {
   const double min_sub = std::numeric_limits<double>::denorm_min();
   const std::vector<double> as = {0.5,     1e-160,  1e-301,  1e-160, 0.5,
@@ -1825,6 +1968,7 @@ int main() {
       {"pow_pullback_edges", test_pow_pullback_edges},
       {"log_diff_exp_edges", test_log_diff_exp_edges},
       {"inv_cloglog_edges", test_inv_cloglog_edges},
+      {"ordinal_table_edges", test_ordinal_table_edges},
       {"special_fn_parity_and_rejections",
        test_special_fn_parity_and_rejections},
       {"select_wide", test_select_wide},

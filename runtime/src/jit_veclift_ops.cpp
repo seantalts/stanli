@@ -61,6 +61,59 @@ double inv_cloglog_delta_pure(double x, double seed) noexcept {
   return UnaryRule<OP_INV_CLOGLOG>::delta(x, 0.0, seed);
 }
 
+// Fast inline ordinal vector helpers reusing shared OrdinalDoubleOps and
+// *_ops formulas from stanlir_semantics.hpp / adjoint_rules.hpp.
+struct InlineLog1p {
+  double operator()(double u) const noexcept {
+    return ordinal_log1p_unit_signed_inline(u);
+  }
+};
+struct InlineExpm1 {
+  double operator()(double x) const noexcept {
+    return block_math::expm1_scalar(x);
+  }
+};
+using InlineOrdinalOps = OrdinalDoubleOps<InlineLog1p, InlineExpm1>;
+template <bool Neg>
+void vtable_log_inv_logit(const double* x, double* y, int64_t n) noexcept {
+  InlineOrdinalOps ops;
+  auto cold = [](double v) noexcept { return ordinal_log_inv_logit(v); };
+  for (int64_t i = 0; i < n; ++i)
+    y[i] = log_inv_logit_value_ops(ops, Neg ? -x[i] : x[i],
+                                   block_math::kExpTabMaxAbs, cold);
+}
+template <bool Neg>
+void vtable_log_inv_logit_adj(const double* y, const double* s, double* adj,
+                              int64_t n, int32_t ow) noexcept {
+  InlineOrdinalOps ops;
+  for (int64_t i = 0; i < n; ++i) {
+    const double d = s[i] * log_inv_logit_slope_ops(ops, y[i], Neg);
+    adj[i] = ow ? (0.0 + d) : (adj[i] + d);
+  }
+}
+void vtable_log1m_exp(const double* x, double* y, int64_t n) noexcept {
+  InlineOrdinalOps ops;
+  auto cold = [](double v) noexcept { return ordinal_log1m_exp(v); };
+  for (int64_t i = 0; i < n; ++i)
+    y[i] = log1m_exp_value_ops(ops, x[i], block_math::kExpTabMaxAbs, cold);
+}
+void vtable_log1m_exp_adj(const double* x, const double* s, double* adj,
+                          int64_t n, int32_t ow) noexcept {
+  InlineOrdinalOps ops;
+  auto cold = [](double v, double sv) noexcept {
+    return ordinal_log1m_exp_delta(v, sv);
+  };
+  for (int64_t i = 0; i < n; ++i) {
+    const double d =
+        log1m_exp_delta_ops(ops, x[i], s[i], block_math::kExpTabMaxAbs, cold);
+    adj[i] = ow ? (0.0 + d) : (adj[i] + d);
+  }
+}
+bool is_fast_table_op(uint32_t aux) noexcept {
+  return aux == OP_LOG_INV_LOGIT || aux == OP_LOG1M_INV_LOGIT ||
+         aux == OP_LOG1M_EXP;
+}
+
 template <typename BlockFn, typename ColdBlockFn, typename CfFn>
 struct MjLogDiffExpOps {
   mj::Builder& b;
@@ -633,6 +686,26 @@ Value Emitter::emit_pow_const(Value x, double y) {
 
 bool Emitter::lower_unary(const Op& op) {
   const UnaryOp u = (UnaryOp)op.sub;
+  if (u == UnaryOp::Table && op.n_in == 1 && op.n_out == 1 &&
+      is_fast_table_op(op.aux)) {
+    const int64_t vn = L(out(op));
+    if (vn > 1 && L(in(op, 0)) == vn) {
+      const int64_t xi = (int64_t)voff(in(op, 0)), yi = (int64_t)voff(out(op));
+      if (xi + vn <= yi || yi + vn <= xi || xi == yi) {
+        flush_range(xi, xi + vn);
+        forget_value(out(op));
+        const void* fn = op.aux == OP_LOG_INV_LOGIT
+                             ? (const void*)&vtable_log_inv_logit<false>
+                         : op.aux == OP_LOG1M_INV_LOGIT
+                             ? (const void*)&vtable_log_inv_logit<true>
+                             : (const void*)&vtable_log1m_exp;
+        b().call(fn, mj::sig_of(&vtable_log_inv_logit<false>),
+                 {b().add(V_, ci(xi * 8)), b().add(V_, ci(yi * 8)), ci(vn)},
+                 /*nomem=*/false);
+        return true;
+      }
+    }
+  }
   const int64_t n = elementwise_len(op);
   if (n < 0) return false;
   switch (u) {
@@ -1425,10 +1498,30 @@ bool Emitter::lower_adj_accum(const Op& op) {
     }
     case AdjMode::UnaryRule: {
       const ValueId d = in(op, 0), x = in(op, 1), y = in(op, 2), s = in(op, 3);
-      if (!has_cell(d) || L(s) != 1 || L(d) != 1) return false;
-      const int64_t c = coff(d) * 8;
+      if (!has_cell(d)) return false;
       const UnaryOp u = (UnaryOp)(op.aux & 0xFFFFu);
       const uint32_t uaux = op.aux >> 16;
+      if (L(s) > 1 && L(d) == L(s) && L(x) == L(s) && L(y) == L(s) &&
+          u == UnaryOp::Table && is_fast_table_op(uaux)) {
+        const int64_t vn = L(s);
+        const ValueId val_in = uaux == OP_LOG1M_EXP ? x : y;
+        flush_range(voff(val_in), voff(val_in) + vn);
+        flush_range(voff(s), voff(s) + vn);
+        const void* fn = uaux == OP_LOG_INV_LOGIT
+                             ? (const void*)&vtable_log_inv_logit_adj<false>
+                         : uaux == OP_LOG1M_INV_LOGIT
+                             ? (const void*)&vtable_log_inv_logit_adj<true>
+                             : (const void*)&vtable_log1m_exp_adj;
+        b().call(
+            fn, mj::sig_of(&vtable_log_inv_logit_adj<false>),
+            {b().add(V_, ci(voff(val_in) * 8)), b().add(V_, ci(voff(s) * 8)),
+             adj_addr(coff(d) * 8), ci(vn), ci32(ow ? 1 : 0)},
+            /*nomem=*/false);
+        last_adj_ = LastAdj{};
+        return true;
+      }
+      if (L(s) != 1 || L(d) != 1) return false;
+      const int64_t c = coff(d) * 8;
       const Value rs = get(s);
       const auto add_delta = [&](Value delta) {
         store_adj(c, b().add(ow ? cf(0.0) : load_adj(c), delta));

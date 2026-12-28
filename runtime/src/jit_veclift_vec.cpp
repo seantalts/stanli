@@ -1013,6 +1013,7 @@ struct VecGen {
       wrote_adj();
       return true;
     }
+    if (bo == BinaryOp::Div && adj_div(op, n, sa, sb)) return true;
     if (bo == BinaryOp::Pow && adj_pow(op, n, sa, sb)) return true;
     if ((bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) &&
         adj_extremum(op, bo == BinaryOp::Fmax, n, sa, sb))
@@ -1031,6 +1032,61 @@ struct VecGen {
     r->sb = e.L(vb) == 1 ? 0 : 1;
     r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
     call_rule(std::move(r), adj_bin_v_fn((uint32_t)bo), true);
+    return true;
+  }
+
+  // h_adj_bin_of<Div> inline via emit_div_partials: SIMD lanes when every
+  // active cell steps with the elements, else scalar loop in left-to-right
+  // order to match vmvec::adj_bin_v<Div>.
+  bool adj_div(const Op& op, int64_t n, int sa, int sb) {
+    const ValueId da = e.in(op, 0), db = e.in(op, 1), va = e.in(op, 2),
+                  vb = e.in(op, 3), y = e.in(op, 4), s = e.in(op, 5);
+    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
+    const bool ow = (op.flags & kAdjOverwrite) != 0;
+    const bool safe = op.law == kDivSafeGrouping;
+    if ((sa && e.L(va) != n) || (sb && e.L(vb) != n) || (safe && e.L(y) != n) ||
+        (!act_a && !act_b))
+      return false;
+    if (act_a && act_b &&
+        overlap(e.coff(da), sa ? n : 1, e.coff(db), sb ? n : 1))
+      return false;
+    if (ow && ((act_a && !sa) || (act_b && !sb))) return false;
+    in_mem(va);
+    in_mem(vb);
+    if (safe) in_mem(y);
+    in_mem(s);
+    const Value ra = scalar_of(va), rb = scalar_of(vb);
+    const Value ya = safe ? vaddr(e.voff(y)) : Value{}, sv = vaddr(e.voff(s));
+    const Value ca = act_a ? aaddr(e.coff(da)) : Value{},
+                cb = act_b ? aaddr(e.coff(db)) : Value{};
+    const mj::MemTag ta = act_a ? ct(da, sa ? n : 1) : mj::MemTag{},
+                     tb = act_b ? ct(db, sb ? n : 1) : mj::MemTag{};
+    const auto emit_step = [&](Value k, Type ty) {
+      const auto cnst = [&](double c) {
+        return ty == Type::F64V ? b().splat(e.cf(c)) : e.cf(c);
+      };
+      const Value zero = cnst(0.0);
+      const Value t = b().load(ty, at(sv, k), 0, vt(s));
+      const Value z = elem(vb, rb, k, ty);
+      Value pa, pb;
+      emit_div_partials(
+          b(), ty, cnst, t, [&] { return elem(va, ra, k, ty); }, z,
+          [&] { return b().load(ty, at(ya, k), 0, vt(y)); }, op.law,
+          act_a ? &pa : nullptr, act_b ? &pb : nullptr);
+      const auto store_at = [&](Value base, int st, mj::MemTag tag, Value dx) {
+        const Value q = st ? at(base, k) : base;
+        const Value v =
+            ow ? b().add(zero, dx) : b().add(b().load(ty, q, 0, tag), dx);
+        b().store(v, q, 0, tag);
+      };
+      if (act_a) store_at(ca, sa, ta, pa);
+      if (act_b) store_at(cb, sb, tb, pb);
+    };
+    if ((!act_a || sa) && (!act_b || sb))
+      lanes(n, emit_step);
+    else
+      loop(n, [&](Value k) { emit_step(k, Type::F64); });
+    wrote_adj();
     return true;
   }
 

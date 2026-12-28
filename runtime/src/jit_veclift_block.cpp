@@ -331,6 +331,7 @@ struct BlockGen {
       case UnaryOp::Ceil:
       case UnaryOp::Trunc:
       case UnaryOp::Round:
+      case UnaryOp::INeg:
         return true;
       default:
         return false;
@@ -346,6 +347,9 @@ struct BlockGen {
       case BinaryOp::Or:
       case BinaryOp::Fmax:
       case BinaryOp::Fmin:
+      case BinaryOp::IAdd:
+      case BinaryOp::ISub:
+      case BinaryOp::IMul:
         return true;
       default:
         return false;
@@ -566,10 +570,20 @@ struct BlockGen {
   // them while the loop is emitted).
   SmallMap<uint64_t, Value> vconst;
   void prime_vconst() {
-    for (double x : {kInf, -0.0, 0.0, 1.0}) {
+    auto add = [&](double x) {
       uint64_t k;
       std::memcpy(&k, &x, 8);
       vconst[k] = b().splat(cf(x));
+    };
+    for (double x : {kInf, -0.0, 0.0, 1.0}) add(x);
+    for (const Instr& I : p.code) {
+      if ((I.k == K::Unary && (UnaryOp)I.sub == UnaryOp::INeg) ||
+          ((I.k == K::Binary || I.k == K::BinVS || I.k == K::BinSV) &&
+           ((BinaryOp)I.sub == BinaryOp::IAdd ||
+            (BinaryOp)I.sub == BinaryOp::ISub))) {
+        for (double x : {2147483647.0, -2147483648.0, 4294967296.0}) add(x);
+        break;
+      }
     }
   }
   Value vsplat(double x) {
@@ -596,6 +610,11 @@ struct BlockGen {
     Value bad, ok;
   };
   // One fused iteration: the vector of each tile that the run has, by tile.
+  // Proven exact int32_t range [lo, hi] (may_neg0 tracks -0.0).
+  struct IRange {
+    int64_t lo, hi;
+    bool may_neg0;
+  };
   struct Iter {
     DenseTileMap<Value> cur;
     DenseTileSet wrote;
@@ -608,6 +627,7 @@ struct BlockGen {
     // Tiles that hold the loop variable plus a constant, and the loop
     // variable of lane 0 (i64): such an index needs no conversion.
     DenseTileMap<int64_t> aff;
+    DenseTileMap<IRange> irange;
     Value iv_int;
     // Consecutive reads and scatters at the loop variable: per array (see
     // PtrKey), its element of trip lo + s (made before the loop, by
@@ -673,15 +693,36 @@ struct BlockGen {
     *disp = (int32_t)d;
     return true;
   }
-  // A constant tile's value when it is an integer of at most 2^31.
-  bool int_const(int32_t t, int64_t* c) const {
+  // A constant tile's value (from p.consts or compile-time p.splats).
+  bool const_tile_val(int32_t t, double* out) const {
     for (const auto& k : p.consts)
-      if (k.tile == t && std::fabs(k.c) <= 2147483648.0 &&
-          k.c == (double)(int64_t)k.c) {
-        *c = (int64_t)k.c;
-        return true;
+      if (k.tile == t) return *out = k.c, true;
+    for (const auto& s : p.splats)
+      if (s.tile == t) {
+        const auto it = e.fn_consts_.vals.find(s.v);
+        if (it != e.fn_consts_.vals.end()) return *out = it->second, true;
       }
     return false;
+  }
+  bool int_const(int32_t t, int64_t* c) const {
+    double v = 0.0;
+    if (!const_tile_val(t, &v) || !(std::fabs(v) <= 2147483648.0) ||
+        v != (double)(int64_t)v)
+      return false;
+    return *c = (int64_t)v, true;
+  }
+  bool irange_of(const Iter& it, int32_t t, IRange* out) const {
+    if (const IRange* r = it.irange.get(t)) return *out = *r, true;
+    double v = 0.0;
+    if (!const_tile_val(t, &v) ||
+        !(v >= (double)INT32_MIN && v <= (double)INT32_MAX) ||
+        v != (double)(int64_t)v)
+      return false;
+    return *out = IRange{(int64_t)v, (int64_t)v, std::signbit(v)}, true;
+  }
+  void set_ir(Iter& it, int32_t t, Value v, IRange r) {
+    set(it, t, v);
+    it.irange[t] = r;
   }
   // The loop variable of the step's lanes: lo + s + i, as i64 and as the
   // tile's vector.
@@ -691,6 +732,7 @@ struct BlockGen {
     it.splats.erase(p.iv);
     it.cur[p.iv] = b().add(b().splat(b().i64_to_f64(it.iv_int)), lane_iota);
     it.aff[p.iv] = 0;
+    it.irange[p.iv] = IRange{iv_lo_, iv_hi_, false};
   }
   Value get(Iter& it, int32_t t) {
     if (const Value* c = it.cur.get(t)) return *c;
@@ -709,6 +751,7 @@ struct BlockGen {
     it.cur[t] = v;
     it.wrote.insert(t);
     it.mask.erase(t);
+    it.irange.erase(t);
   }
   void set_mask(Iter& it, int32_t t, Value m) {
     set(it, t, as01(m));
@@ -834,6 +877,64 @@ struct BlockGen {
             b(), Type::F64V, [&](double c) { return vsplat(c); },
             (BinaryOp)I.sub == BinaryOp::Fmax, x, z);
         break;
+      case BinaryOp::IAdd:
+      case BinaryOp::ISub:
+      case BinaryOp::IMul: {
+        // int_arith(Add/Sub/Mul, to_int(x), to_int(z)): exact F64 ops when
+        // proven in int32_t; otherwise wrap mod 2^32 and canonicalize -0.0.
+        const auto bo = (BinaryOp)I.sub;
+        IRange rx{}, rz{};
+        const bool hx = irange_of(it, I.a, &rx), hz = irange_of(it, I.b, &rz);
+        const Value tx = hx ? x : b().trunc(x), tz = hz ? z : b().trunc(z);
+        const bool both = hx && hz;
+        if (bo == BinaryOp::IMul) {
+          if (both) {
+            const int64_t p0 = rx.lo * rz.lo, p1 = rx.lo * rz.hi,
+                          p2 = rx.hi * rz.lo, p3 = rx.hi * rz.hi;
+            const int64_t lo = std::min({p0, p1, p2, p3}),
+                          hi = std::max({p0, p1, p2, p3});
+            if (lo >= INT32_MIN && hi <= INT32_MAX) {
+              Value r = b().mul(tx, tz);
+              if (lo <= 0 && hi >= 0 &&
+                  (rx.may_neg0 || rz.may_neg0 || (rx.lo < 0 && rz.hi >= 0) ||
+                   (rz.lo < 0 && rx.hi >= 0)))
+                r = b().add(r, vsplat(0.0));
+              return set_ir(it, I.y, r, {lo, hi, false});
+            }
+          }
+          Value res = tx;
+          for (int j = 0; j < lanes_of(it); ++j) {
+            const Value p = b().mul(b().f64_to_i64(b().extract(tx, j)),
+                                    b().f64_to_i64(b().extract(tz, j)));
+            res = b().insert(
+                res, b().i64_to_f64(b().ashr(b().shl(p, ci(32)), ci(32))), j);
+          }
+          return set_ir(it, I.y, res, {INT32_MIN, INT32_MAX, false});
+        }
+        const bool is_add = bo == BinaryOp::IAdd;
+        Value s = is_add ? b().add(tx, tz) : b().sub(tx, tz);
+        const int64_t lo = both ? (is_add ? rx.lo + rz.lo : rx.lo - rz.hi) : 0;
+        const int64_t hi = both ? (is_add ? rx.hi + rz.hi : rx.hi - rz.lo) : 0;
+        if (both && lo >= INT32_MIN && hi <= INT32_MAX) {
+          int64_t c = 0;
+          if (it.aff.count(I.a) && int_const(I.b, &c))
+            it.aff[I.y] = it.aff[I.a] + (is_add ? c : -c);
+          else if (is_add && it.aff.count(I.b) && int_const(I.a, &c))
+            it.aff[I.y] = it.aff[I.b] + c;
+          if (lo <= 0 && hi >= 0 &&
+              (is_add ? (rx.may_neg0 && rz.may_neg0) : rx.may_neg0))
+            s = b().add(s, vsplat(0.0));
+          return set_ir(it, I.y, s, {lo, hi, false});
+        }
+        if (!both || hi > INT32_MAX)
+          s = b().vselect(b().cmp(Cond::Gt, s, vsplat(2147483647.0)),
+                          b().sub(s, vsplat(4294967296.0)), s);
+        if (!both || lo < INT32_MIN)
+          s = b().vselect(b().cmp(Cond::Lt, s, vsplat(-2147483648.0)),
+                          b().add(s, vsplat(4294967296.0)), s);
+        return set_ir(it, I.y, b().add(s, vsplat(0.0)),
+                      {INT32_MIN, INT32_MAX, false});
+      }
       default:
         y = b().div(x, z);
         break;
@@ -978,6 +1079,20 @@ struct BlockGen {
       case UnaryOp::Trunc:
         y = b().trunc(x);
         break;
+      case UnaryOp::INeg: {
+        // int_negate(to_int(x)): INT32_MIN wraps to itself; canonicalize -0.0.
+        IRange rx{};
+        const bool hx = irange_of(it, I.a, &rx);
+        const Value tx = hx ? x : b().trunc(x);
+        Value r = b().neg(tx);
+        if (!hx || rx.lo == INT32_MIN)
+          r = b().vselect(b().cmp(Cond::Eq, tx, vsplat(-2147483648.0)), tx, r);
+        if (!hx || (rx.lo <= 0 && rx.hi >= 0)) r = b().add(r, vsplat(0.0));
+        return set_ir(it, I.y, r,
+                      hx && rx.lo > INT32_MIN
+                          ? IRange{-rx.hi, -rx.lo, false}
+                          : IRange{INT32_MIN, INT32_MAX, false});
+      }
       default:
         y = b().round(x);
         break;
@@ -1014,24 +1129,36 @@ struct BlockGen {
                          get(it, I.b)));
         return;
       }
-      case K::Select:
+      case K::Select: {
+        IRange ra{}, rb{};
+        const bool ok = irange_of(it, I.a, &ra) && irange_of(it, I.b, &rb);
         set(it, I.y, b().vselect(nonzero(it, I.c), get(it, I.a), get(it, I.b)));
+        if (ok)
+          it.irange[I.y] =
+              IRange{std::min(ra.lo, rb.lo), std::max(ra.hi, rb.hi),
+                     ra.may_neg0 || rb.may_neg0};
         return;
-      case K::Copy:
+      }
+      case K::Copy: {
+        IRange ra{};
+        const bool ok = irange_of(it, I.a, &ra);
         if (it.aff.count(I.a) && !is_local_cell(I.y)) it.aff[I.y] = it.aff[I.a];
         set(it, I.y, mask_cell_set(it, I.y, get(it, I.a)));
+        if (ok && !is_local_cell(I.y)) it.irange[I.y] = ra;
         return;
+      }
       case K::Bool:
         set_mask(it, I.y, nonzero(it, I.a));
         return;
       case K::CastI32: {
+        IRange ra{};
+        const bool ok = irange_of(it, I.a, &ra);
         const Value v = get(it, I.a);
-        const Value ok =
-            b().band(b().cmp(Cond::Ge, v, vsplat((double)INT_MIN)),
-                     b().cmp(Cond::Le, v, vsplat((double)INT_MAX)));
-        fail_unless(it, ok);
-        set(it, I.y, b().trunc(v));
-        return;
+        fail_unless(it,
+                    b().band(b().cmp(Cond::Ge, v, vsplat((double)INT_MIN)),
+                             b().cmp(Cond::Le, v, vsplat((double)INT_MAX))));
+        return set_ir(it, I.y, b().trunc(v),
+                      ok ? ra : IRange{INT32_MIN, INT32_MAX, true});
       }
       case K::CheckIndex: {
         const Value v = get(it, I.a);
@@ -1041,6 +1168,8 @@ struct BlockGen {
                      b().cmp(Cond::Eq, v, b().trunc(v)));
         fail_unless(it, ok);
         set(it, I.y, v);
+        if ((int64_t)I.aux >= 1 && (int64_t)I.aux <= INT32_MAX)
+          it.irange[I.y] = IRange{1, (int64_t)I.aux, false};
         return;
       }
       case K::Extract:
@@ -2368,6 +2497,7 @@ struct BlockGen {
 
   // --- the loop -----------------------------------------------------------
   Value lo_;
+  int64_t iv_lo_ = INT32_MIN, iv_hi_ = INT32_MAX;
   Code::BlockCounts* counts = nullptr;
   // Adds one to counter k of this loop (STANLI_CPP_JIT_COUNT).
   void bump(int k) {
@@ -2450,7 +2580,12 @@ struct BlockGen {
             static_ok = static_ok && strip <= size && first >= 0 &&
                         first <= size - strip;
           }
-          if (!static_ok) B = 0;
+          if (static_ok) {
+            iv_lo_ = slo;
+            iv_hi_ = slo + strip - 1;
+          } else {
+            B = 0;
+          }
         }
       }
     }

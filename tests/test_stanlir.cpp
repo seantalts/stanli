@@ -6082,6 +6082,169 @@ void test_block_op_traits_and_plan() {
     }
   }
 
+  // 4b. Integer block ops (IAdd/ISub/IMul/INeg) match bitwise between scalar
+  //     and block interp/JIT across wrap-around, INT32_MIN/MAX, -0.0, and
+  //     fractional truncation (both unknown-range and proven-range fast paths).
+  {
+    constexpr int N = 70;
+    const double imin = (double)std::numeric_limits<int32_t>::min();
+    const double imax = (double)std::numeric_limits<int32_t>::max();
+    std::vector<double> xs(N, 1.0), ys(N, 1.0);
+    const std::vector<std::pair<double, double>> cases = {
+        {imax, 1.0},        {imin, -1.0},       {imax, imin},
+        {imin, imax},       {imin, 0.0},        {0.0, imin},
+        {-0.0, -0.0},       {-0.0, 0.0},        {0.0, -0.0},
+        {-0.0, -1.0},       {1.9, 2.7},         {-1.9, -0.9},
+        {65536.0, 65536.0}, {50000.0, 50000.0}, {-50000.0, 50000.0},
+        {imin, -1.0},       {imin, imin},       {imax, imax},
+        {-1.0, 0.0},
+    };
+    for (size_t k = 0; k < cases.size(); ++k) {
+      xs[k] = cases[k].first;
+      ys[k] = cases[k].second;
+      xs[N - 1 - (k % 6)] = cases[k].first;  // partial tail lanes
+      ys[N - 1 - (k % 6)] = cases[k].second;
+    }
+    std::vector<double> data(xs.begin(), xs.end());
+    data.insert(data.end(), ys.begin(), ys.end());
+
+    const auto run_iops = [&](const std::string& tag, auto&& emit_body,
+                              const std::vector<double>& d) {
+      std::vector<double> lp(2);
+      for (const bool block : {false, true}) {
+        auto M = std::make_unique<Model>();
+        Builder b(M->m);
+        M->lp = b.begin_function(FunctionRole::LogProb);
+        const ValueId dummy = b.param(Type::scalar());
+        const ValueId x = b.data(Type::vec(N), 0);
+        const ValueId y = b.data(Type::vec(N), N);
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     b.target_add(b.binary(BinaryOp::Add, dummy,
+                                           emit_body(b, iv, b.extract(x, {iv}),
+                                                     b.extract(y, {iv}))));
+                     return std::vector<ValueId>{};
+                   });
+        if (block)
+          for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+            if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+        lower_to_core(M->m);
+        layout_values(M->m);
+        const auto entries = plan_module_block_loops(M->m);
+        expect_true(tag + " plan_module_block_loops",
+                    block ? !entries.empty() : entries.empty());
+        const double th = 0.0;
+        auto r = runner(*M);
+        r->set_data(d.data());
+        lp[block] = r->forward_double(&th);
+        if (jit_available()) {
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          JitEntries e;
+          e.fwd = M->lp;
+          auto code = JitRunner::compile(M->m, e, pol, tag.c_str());
+          expect_true(tag + " JIT compiles", code && code->compiled());
+          auto rj = runner(*M);
+          rj->set_jit(code);
+          rj->set_data(d.data());
+          const double lj = rj->forward_double(&th);
+          expect_true(tag + (block ? " block" : " scalar") + " lp interp==JIT",
+                      std::memcmp(&lj, &lp[block], sizeof(double)) == 0);
+        }
+      }
+      expect_true(tag + " block==scalar",
+                  std::memcmp(&lp[0], &lp[1], sizeof(double)) == 0);
+      return lp[1];
+    };
+
+    for (const BinaryOp bop :
+         {BinaryOp::IAdd, BinaryOp::ISub, BinaryOp::IMul}) {
+      const std::string tag = std::string("traits_iops ") + binary_op_name(bop);
+      run_iops(
+          tag,
+          [bop](Builder& b, ValueId iv, ValueId a, ValueId c) {
+            const ValueId r = b.binary(bop, a, c);
+            return b.binary(BinaryOp::Mul, r,
+                            b.cast(CastOp::ToF64, b.binary(BinaryOp::Add, iv,
+                                                           b.constant_i32(1))));
+          },
+          data);
+    }
+    run_iops(
+        "traits_iops INeg",
+        [](Builder& b, ValueId iv, ValueId a, ValueId) {
+          const ValueId r = b.unary(UnaryOp::INeg, a);
+          return b.binary(BinaryOp::Mul, r,
+                          b.cast(CastOp::ToF64, b.binary(BinaryOp::Add, iv,
+                                                         b.constant_i32(1))));
+        },
+        data);
+
+    // Check -0.0 -> +0.0 canonicalization directly via signbit.
+    std::vector<double> neg0_data(N, -0.0);
+    neg0_data.insert(neg0_data.end(), N, -0.0);
+    const auto check_pos0 = [&](const std::string& tag, auto&& fn) {
+      const double lp = run_iops(tag, fn, neg0_data);
+      expect_true(tag + " is +0.0", lp == 0.0 && !std::signbit(lp));
+    };
+    check_pos0("traits_iops IAdd neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId c) {
+                 return b.binary(BinaryOp::IAdd, a, c);
+               });
+    check_pos0("traits_iops ISub neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId c) {
+                 return b.binary(BinaryOp::ISub, a, c);
+               });
+    check_pos0("traits_iops IMul neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId c) {
+                 return b.binary(BinaryOp::IMul, a, c);
+               });
+    check_pos0("traits_iops INeg neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId) {
+                 return b.unary(UnaryOp::INeg, a);
+               });
+
+    // Proven-range fast path (CheckIndex + CastI32 + Const + Select).
+    std::vector<double> idx_data(2 * N);
+    for (int k = 0; k < N; ++k) {
+      idx_data[k] = (double)(k % 61 + 1);
+      idx_data[N + k] = (double)(k % 17 + 1);
+    }
+    run_iops(
+        "traits_iops proven_range",
+        [](Builder& b, ValueId iv, ValueId a, ValueId c) {
+          const ValueId ca = b.cast(CastOp::ToI32, b.check_index(a, 61));
+          const ValueId cc = b.cast(CastOp::ToI32, b.check_index(c, 17));
+          const ValueId a0 = b.binary(BinaryOp::ISub, ca, b.constant_i32(1));
+          const ValueId m = b.binary(BinaryOp::IMul, a0, b.constant_i32(5));
+          const ValueId s = b.binary(BinaryOp::IAdd, m, cc);
+          const ValueId n = b.unary(UnaryOp::INeg, s);
+          const ValueId cond = b.cmp(CmpOp::Lt, cc, b.constant_i32(9));
+          return b.binary(
+              BinaryOp::Add,
+              b.binary(BinaryOp::Mul, b.select(cond, s, n),
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::Add, iv, b.constant_i32(1)))),
+              b.constant(0.0));
+        },
+        idx_data);
+
+    // NaN/Inf constants in Select/Copy must be rejected before float->int64
+    // casts in int_const / irange_of during JIT compilation.
+    run_iops(
+        "traits_iops nan_const_select",
+        [](Builder& b, ValueId, ValueId a, ValueId) {
+          const ValueId nan_c =
+              b.constant(std::numeric_limits<double>::quiet_NaN());
+          const ValueId inf_c =
+              b.constant(std::numeric_limits<double>::infinity());
+          const ValueId cond = b.cmp(CmpOp::Lt, a, b.constant(10.0));
+          const ValueId picked = b.select(cond, a, nan_c);
+          return b.select(cond, picked, b.select(cond, inf_c, b.constant(0.0)));
+        },
+        idx_data);
+  }
+
   // 5. Throwing / checked ops remain rejected by plan_block_loop.
   {
     auto build_for = [](auto&& emit_body) {
@@ -13091,6 +13254,108 @@ void test_wave2a_active_if_assign_local_cell() {
               same_bits(frb.lp, frs.lp));
 }
 
+void test_adj_div_inline_jit_parity() {
+  if (!jit_available()) return;
+  constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+  constexpr double kInf = std::numeric_limits<double>::infinity();
+  const std::vector<double> vals_a = {0.0,   -0.0,   1.5, -2.25, 1e-200,
+                                      1e200, 1e-310, 3.0, -4.0};
+  const std::vector<double> vals_b = {2.0, -0.5, 1e200, 1e-200, 1e-310,
+                                      0.0, 7.0,  kInf,  kNaN};
+  const std::vector<double> vals_s = {1.0,  -2.0, 0.0,   -0.0,   3.5,
+                                      -1.5, 0.25, 1e150, -1e-150};
+
+  auto check_case = [&](const char* name, int64_t n, bool vec_a, bool vec_b,
+                        bool act_a, bool act_b, uint8_t law, bool ow) {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const Type ta = vec_a ? Type::vec((int32_t)n) : Type::scalar();
+    const Type tb = vec_b ? Type::vec((int32_t)n) : Type::scalar();
+    const Type ts = Type::vec((int32_t)n);
+    const ValueId va = b.param(ta);
+    const ValueId vb = b.param(tb);
+    const ValueId vy = b.binary(BinaryOp::Div, va, vb, law);
+    const ValueId s = b.param(ts);
+    const uint32_t aux = (uint32_t)BinaryOp::Div | (act_a ? (1u << 16) : 0u) |
+                         (act_b ? (1u << 17) : 0u);
+    b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::BinaryRule,
+           {va, vb, va, vb, vy, s}, {}, aux, law,
+           ow ? kAdjOverwrite : uint8_t{0});
+    b.set_results({vy});
+    layout_values(m);
+
+    Function& f = m.functions[fn];
+    f.val_to_adj_cell.assign(m.types.size(), kNone);
+    f.adj_cell_offset.clear();
+    int64_t adj_off = 0;
+    if (act_a) {
+      f.val_to_adj_cell[va.v] = (uint32_t)f.adj_cell_offset.size();
+      f.adj_cell_offset.push_back(adj_off);
+      adj_off += ta.size();
+    }
+    if (act_b) {
+      f.val_to_adj_cell[vb.v] = (uint32_t)f.adj_cell_offset.size();
+      f.adj_cell_offset.push_back(adj_off);
+      adj_off += tb.size();
+    }
+    f.n_adj = adj_off;
+
+    JitPolicy pol;
+    pol.mode = JitMode::Force;
+    JitEntries e;
+    e.fwd = fn;
+    auto code = JitRunner::compile(m, e, pol, name);
+    expect_true(name, code && code->compiled());
+    if (!code || !code->compiled()) return;
+
+    auto init_vals = [&](std::vector<double>& v) {
+      v.assign((size_t)m.n_vals, 0.0);
+      for (int64_t k = 0; k < ta.size(); ++k)
+        v[(size_t)(m.val_offset[va.v] + k)] = vals_a[(size_t)k];
+      for (int64_t k = 0; k < tb.size(); ++k)
+        v[(size_t)(m.val_offset[vb.v] + k)] = vals_b[(size_t)k];
+      for (int64_t k = 0; k < n; ++k)
+        v[(size_t)(m.val_offset[s.v] + k)] = vals_s[(size_t)k];
+      fill_consts(m, v);
+    };
+    std::vector<double> vi, vj, ai((size_t)f.n_adj, 0.5),
+        aj((size_t)f.n_adj, 0.5);
+    init_vals(vi);
+    init_vals(vj);
+    IrFrame fi, fj;
+    fi.vals = vi.data();
+    fi.n_vals = m.n_vals;
+    fi.adj = ai.data();
+    fi.n_adj = f.n_adj;
+    fi.lp_adj = 1.0;
+    fi.pool = m.pool.data();
+    fj.vals = vj.data();
+    fj.n_vals = m.n_vals;
+    fj.adj = aj.data();
+    fj.n_adj = f.n_adj;
+    fj.lp_adj = 1.0;
+    fj.pool = m.pool.data();
+    expect_true(name, interpret(m, fn, fi) == 0);
+    expect_true(name, code->run(m, fn, fj) == 0);
+    for (int64_t k = 0; k < f.n_adj; ++k)
+      expect_true(name, same_bits(aj[(size_t)k], ai[(size_t)k]) ||
+                            both_nan(aj[(size_t)k], ai[(size_t)k]));
+  };
+
+  for (uint8_t law : {kDivReplayGrouping, kDivSafeGrouping}) {
+    for (bool ow : {false, true}) {
+      for (int64_t n : {int64_t{2}, int64_t{7}, int64_t{9}}) {
+        check_case("adj_div vv aa", n, true, true, true, true, law, ow);
+        check_case("adj_div vs a0", n, true, false, true, false, law, ow);
+        check_case("adj_div vs aa", n, true, false, true, true, law, ow);
+        check_case("adj_div sv aa", n, false, true, true, true, law, ow);
+        check_case("adj_div vv 0b", n, true, true, false, true, law, ow);
+      }
+    }
+  }
+}
+
 int main() {
   const std::pair<const char*, void (*)()> cases[] = {
       {"while_trips", test_while_trips},
@@ -13185,6 +13450,7 @@ int main() {
        test_wave2a_active_if_inv_phi_mixed_tail},
       {"wave2a_active_if_assign_local_cell",
        test_wave2a_active_if_assign_local_cell},
+      {"adj_div_inline_jit_parity", test_adj_div_inline_jit_parity},
   };
   for (const auto& c : cases) {
     const int before = failures;

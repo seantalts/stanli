@@ -384,6 +384,32 @@ inline T log_inv_logit_slope_ops(Ops& o, T y, bool negate) {
       [&] { return o.constant(std::numeric_limits<double>::quiet_NaN()); });
 }
 
+template <typename Ops, typename T, typename ColdFn>
+inline T log1m_exp_value_ops(Ops& o, T x, double max_abs, ColdFn&& cold_fn) {
+  return o.branch_in_neg_range(
+      x, max_abs, /*open_zero=*/false,
+      [&] {
+        return o.branch_gt_log_half(
+            x, [&] { return o.std_log_neg_expm1(x); },
+            [&] { return o.log1p(o.neg(o.exp(x))); });
+      },
+      [&] { return cold_fn(x); });
+}
+
+template <typename Ops, typename T, typename ColdFn>
+inline T log1m_exp_delta_ops(Ops& o, T x, T seed, double max_abs,
+                             ColdFn&& cold_fn) {
+  return o.branch_in_neg_range(
+      x, max_abs, /*open_zero=*/true,
+      [&] {
+        return o.branch_lt_cutoff(
+            x, kOrdinalLogInvLogitSlopeCutoff,
+            [&] { return o.neg(o.mul(seed, o.exp(x))); },
+            [&] { return o.neg(o.div(seed, o.expm1(o.neg(x)))); });
+      },
+      [&] { return cold_fn(x, seed); });
+}
+
 inline void lmultiply_rule(double t, double va, double vb, double& adj_a,
                            double& adj_b) {
   adj_a += t * std::log(vb);
