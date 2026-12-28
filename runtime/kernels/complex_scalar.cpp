@@ -225,7 +225,9 @@ C clog(C z) {
 }
 
 C cpow(C a, C b) {
-  if (b.real() == 0.0 && b.imag() == 0.0) return C(1.0, 0.0);
+  if (b.real() == 0.0 && b.imag() == 0.0 &&
+      (a.real() != 0.0 || a.imag() != 0.0))
+    return C(1.0, 0.0);
   if (b.real() == 1.0 && b.imag() == 0.0) return a;
   if (a.real() == 0.0 && a.imag() == 0.0 && b.real() > 0.0 && b.imag() == 0.0)
     return C(0.0, 0.0);
@@ -519,8 +521,12 @@ void complex_scalar_bwd(KernelCtx& ctx) {
   if (op == ComplexScalarOp::Pow) {
     const C b(ctx.in[2].data[0], ctx.in[3].data[0]);
     if (need_a) {
+      const double qnan = std::numeric_limits<double>::quiet_NaN();
+      const bool a_zero = (a.real() == 0.0 && a.imag() == 0.0);
       const C da = (b.real() == 0.0 && b.imag() == 0.0)
-                       ? C(0.0, 0.0)
+                       ? (a_zero ? C(qnan, qnan) : C(0.0, 0.0))
+                   : (b.real() == 1.0 && b.imag() == 0.0)
+                       ? C(1.0, 0.0)
                        : b * cpow(a, b - C(1.0, 0.0));
       accum_holomorphic(da, adj, ctx, 0, 1);
     }

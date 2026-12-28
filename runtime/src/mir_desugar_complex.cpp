@@ -349,16 +349,23 @@ std::vector<Expr> expr_extents(const Expr& x) {
       return {mk_unary("rows", x, kInt), mk_unary("cols", x, kInt)};
     return {};
   }
-  const size_t leaf_rank = x.unsized.leaf == UnsizedLeaf::Matrix ? 2u
-                           : (x.unsized.leaf == UnsizedLeaf::Vector ||
-                              x.unsized.leaf == UnsizedLeaf::RowVector)
-                               ? 1u
-                               : 0u;
   Expr d = mk_unary("dims", x, UnsizedView{1, UnsizedLeaf::Int});
+  auto at = [&](size_t k1) {
+    return mk_indexed(d, {mk_idx_single(mk_int(static_cast<long>(k1)))}, kInt);
+  };
+  const size_t ad = static_cast<size_t>(x.unsized.depth);
   std::vector<Expr> dims;
-  for (size_t k = 0; k < static_cast<size_t>(x.unsized.depth) + leaf_rank; ++k)
-    dims.push_back(
-        mk_indexed(d, {mk_idx_single(mk_int(static_cast<long>(k + 1)))}, kInt));
+  for (size_t k = 1; k <= ad; ++k) dims.push_back(at(k));
+  // Stan Math dims() emits {rows, cols} for every Eigen leaf:
+  // vector -> {n, 1}, row_vector -> {1, n}, matrix -> {r, c}.
+  if (x.unsized.leaf == UnsizedLeaf::Vector) {
+    dims.push_back(at(ad + 1));
+  } else if (x.unsized.leaf == UnsizedLeaf::RowVector) {
+    dims.push_back(at(ad + 2));
+  } else if (x.unsized.leaf == UnsizedLeaf::Matrix) {
+    dims.push_back(at(ad + 1));
+    dims.push_back(at(ad + 2));
+  }
   return dims;
 }
 
@@ -775,7 +782,68 @@ class Desugarer {
       return complex_bilinear(fn.c_str(), a, b, rv, conj_lhs, out);
     }
 
-    if ((fn == "Divide__" || fn == "EltDivide__") && e.args.size() == 2) {
+    if (fn == "Divide__" && e.args.size() == 2) {
+      Pair a = desugar_complex_expr(e.args[0], out);
+      Pair b = desugar_complex_expr(e.args[1], out);
+      // Complex matrix right-division A * B^{-1} (matrix/matrix or
+      // row_vector/matrix) via real 2N x 2N block solve:
+      //   [Xr, Xi] * [[Br, Bi], [-Bi, Br]] = [Ar, Ai].
+      if (!is_scalar_num(a.re) && b.re.unsized.depth == 0 &&
+          b.re.unsized.leaf == UnsizedLeaf::Matrix) {
+        Pair ab = bind_pair(a, out), bb = bind_pair(b, out);
+        const UnsizedView mv{0, UnsizedLeaf::Matrix};
+        const bool data = ab.re.data_only && ab.im.data_only &&
+                          bb.re.data_only && bb.im.data_only;
+        Expr n = bind_temp(mk_unary("cols", ab.re, kInt), out);
+        if (rv.leaf == UnsizedLeaf::RowVector) {
+          Expr m_top = mk_call("append_col", {bb.re, bb.im}, mv);
+          Expr m_bot = mk_call("append_col",
+                               {mk_unary("PMinus__", bb.im, mv), bb.re}, mv);
+          Expr m_blk =
+              mk_call("append_row", {std::move(m_top), std::move(m_bot)}, mv);
+          Expr rhs = mk_call("append_col", {ab.re, ab.im}, rv);
+          Expr x = bind_temp(
+              mk_bin("Divide__", std::move(rhs), std::move(m_blk), rv), out);
+          return {mk_call("head", {x, n}, rv), mk_call("tail", {x, n}, rv)};
+        }
+        Expr k = bind_temp(mk_unary("rows", ab.re, kInt), out);
+        std::string r_id = fresh("dr"), i_id = fresh("di");
+        SizedType st = sized_type_for(rv, {k, n});
+        out.push_back(mk_decl(r_id, st, data));
+        out.push_back(mk_decl(i_id, std::move(st), data));
+        Pair res{mk_var(std::move(r_id), rv, data),
+                 mk_var(std::move(i_id), rv, data)};
+        Expr empty = mk_logic(Expr::EOr, mk_bin("Equals__", k, mk_int(0), kInt),
+                              mk_bin("Equals__", n, mk_int(0), kInt));
+        std::vector<Stmt> b_empty, b_solve;
+        assign_pair(res, ab, b_empty);
+        Expr m_top = mk_call("append_col", {bb.re, bb.im}, mv);
+        Expr m_bot =
+            mk_call("append_col", {mk_unary("PMinus__", bb.im, mv), bb.re}, mv);
+        Expr m_blk =
+            mk_call("append_row", {std::move(m_top), std::move(m_bot)}, mv);
+        Expr rhs = mk_call("append_col", {ab.re, ab.im}, rv);
+        Expr x = bind_temp(
+            mk_bin("Divide__", std::move(rhs), std::move(m_blk), rv), b_solve);
+        Expr np1 = mk_bin("Plus__", n, mk_int(1), kInt);
+        assign_pair(
+            res,
+            {mk_call("block", {x, mk_int(1), mk_int(1), k, n}, rv),
+             mk_call("block", {x, mk_int(1), std::move(np1), k, n}, rv)},
+            b_solve);
+        out.push_back(
+            mk_if(std::move(empty), std::move(b_empty), std::move(b_solve)));
+        return res;
+      }
+      return lift_binary_pair(
+          a, b, rv, out,
+          [&](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
+            return call_cx_scalar(ComplexScalarOp::Div,
+                                  {x.re, x.im, y.re, y.im}, body);
+          });
+    }
+
+    if (fn == "EltDivide__" && e.args.size() == 2) {
       return lift_binary_pair(
           desugar_complex_expr(e.args[0], out),
           desugar_complex_expr(e.args[1], out), rv, out,

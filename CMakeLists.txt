@@ -1790,7 +1790,7 @@ set(STANLI_TESTS
   test_adjoint test_diagnose test_multichain test_newtrans test_rejectprint
   test_odevariadic test_callback_values test_algebra
   test_callback_runner_lifetime test_brmsmono
-  test_udf_activity test_complex
+  test_udf_activity
   test_reduce_sum test_row_kernel test_parfor_loops
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_novar_p2_constrain
@@ -1833,8 +1833,6 @@ stanli_embed_stanc(test_sparse_indicator_mv)
 stanli_embed_stanc(test_stanlir_lower)
 # The end-to-end cases compare whole models with Stan Math.
 stanli_embed_stanc(test_stanlir_small_matrix)
-# End-to-end complex front-door desugaring tests compile Stan source.
-stanli_embed_stanc(test_complex)
 # Pure StanLIR IR unit test: links stanli_ir without heavy Stan Math kernels,
 # SUNDIALS, MIR fixtures or the Stan Math test PCH. This is why
 # stanlir_stage.cpp and stanlir_builder.cpp, the two objects that it takes
@@ -1895,6 +1893,10 @@ if(STANLI_EMBED_OBJECT)
   # only, against Stan Math's var solvers: values, adjoints and errors.
   stanli_add_test(test_novar_p3)
   stanli_embed_stanc(test_novar_p3)
+  # End-to-end complex front-door desugaring tests compile Stan source (and
+  # exercise both interpreter and JIT in one process).
+  stanli_add_test(test_complex)
+  stanli_embed_stanc(test_complex)
   stanli_add_engine_test(test_stateful_loops VERIFY)
   # @grad functions: the same two engines, and each model on both engines
   # in one process (engines_match).
@@ -2705,7 +2707,6 @@ endforeach()
 # without running the heavy Stan Math density-oracle shards or full corpus.
 set(STANLI_SAN_PR_TESTS
   test_stanlir
-  test_complex
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
@@ -2718,6 +2719,7 @@ set(STANLI_SAN_PR_TESTS
   # These exist only with STANLI_EMBED_STANC (the _jit ones also need the
   # JIT). The CI sanitizer jobs do not set it, so only a local sanitizer
   # build with the embedded stanc3 runs them.
+  test_complex
   test_custom_vjp test_custom_vjp_jit
   test_grad_annotation test_grad_annotation_jit
   test_vectorize_annotation test_vectorize_annotation_jit

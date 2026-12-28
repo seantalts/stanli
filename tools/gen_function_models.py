@@ -244,6 +244,13 @@ def render():
             "every registered constructor overload in transformed data, "
             "graph, runtime-control, and generated-quantities contexts"
         )
+    for name in ("arg", "conj", "get_imag", "get_real", "norm", "polar",
+                 "proj", "to_complex"):
+        focused[name] = (
+            "tests/test_complex.cpp and tests/stanc3_good complex fixtures "
+            "exercise front-door complex desugaring on interpreter and JIT "
+            "against CmdStan and finite differences"
+        )
     missing = (candidates - covered - signature_names() - set(refusals)
                - set(focused))
     if missing:

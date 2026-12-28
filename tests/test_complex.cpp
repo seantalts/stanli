@@ -735,11 +735,12 @@ void test_p1_edge_cases() {
       real gr = get_real(bump_lp(z));
       if (0) print(rt);
       complex p_pos = pow(to_complex(0.0, 0.0), to_complex(2.0, 0.0));
-      complex p_zero = pow(to_complex(0.0, 0.0), to_complex(0.0, 0.0));
+      complex p_zero = pow(to_complex(2.0, 1.0), to_complex(0.0, 0.0));
       target += -0.5 * sum(tmp) + 0.1 * gr + get_real(ac[2]) + get_imag(ac2[3])
                 + get_real(p_pos) + get_real(p_zero);
     }
     generated quantities {
+      complex p_00 = pow(to_complex(0.0, 0.0), to_complex(0.0, 0.0));
       complex p_neg = pow(to_complex(0.0, 0.0), to_complex(-1.0, 0.0));
       complex p_imag_exp = pow(to_complex(0.0, 0.0), to_complex(0.0, 1.0));
     }
@@ -757,8 +758,11 @@ void test_p1_edge_cases() {
   expect_near("p1_edges: lp", res.lp, ref_lp, 1e-12);
   check_finite_diff_grad("p1_edges", cm, q, res.grad);
 
-  // P1-6: pow(0, -1) and pow(0, i) must NOT short-circuit to (0, 0).
+  // P1-6: pow(0, 0), pow(0, -1), and pow(0, i) match CmdStan (non-finite).
   const size_t n_wa = res.write_array.size();
+  expect_true("p1_edges: pow(0,0) non-finite (matches CmdStan)",
+              std::isnan(res.write_array[n_wa - 6]) &&
+                  std::isnan(res.write_array[n_wa - 5]));
   expect_true("p1_edges: pow(0,-1) non-finite",
               !std::isfinite(res.write_array[n_wa - 4]) ||
                   !std::isfinite(res.write_array[n_wa - 3]));
@@ -913,7 +917,7 @@ void test_zero_base_pow_gradient() {
       complex z = to_complex(a - 0.1, 0.0);
       complex p1 = pow(z, to_complex(1.0, 0.0));
       complex p2 = pow(z, to_complex(2.0, 0.0));
-      complex p0 = pow(z, to_complex(0.0, 0.0));
+      complex p0 = pow(to_complex(a + 1.0, 0.0), to_complex(0.0, 0.0));
       complex pb = pow(to_complex(2.0, 0.5), b);
       target += get_real(p1) + get_real(p2) + get_real(p0) + get_real(pb);
     }
@@ -1410,6 +1414,78 @@ void test_c99_kahan_probes() {
     EvalResult res = eval_both_engines("r5_log10_big_seed", cm, {0.5, 0.0});
     expect_rel("R5-2 log10 big seed grad", res.grad[0],
                (1e308 / std::log(10.0)) / 0.5);
+  }
+
+  // Array of complex_row_vector: dims() returns {K, 1, N}, so elementwise
+  // abs/conj/to_complex/pow must index the N-th extent (dims[depth + 2]).
+  {
+    const std::string code = R"(
+      data {
+        array[3] row_vector[2] rr;
+        array[3] complex_row_vector[2] cr;
+      }
+      parameters {
+        array[3] complex_row_vector[2] cp;
+      }
+      transformed parameters {
+        array[3] row_vector[2] a_cp = abs(cp);
+        array[3] complex_row_vector[2] c_cp = conj(cp);
+        array[3] complex_row_vector[2] tc = to_complex(rr, 0.5);
+        array[3] complex_row_vector[2] pw = pow(cp, cr);
+      }
+      model {
+        real acc = 0.0;
+        for (i in 1:3)
+          acc += -0.5 * sum(a_cp[i]) + 0.1 * get_real(sum(c_cp[i] + tc[i] + pw[i]));
+        target += acc;
+      }
+    )";
+    const std::string data = R"({
+      "rr": [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+      "cr": [[[1.0, 0.0], [2.0, 0.0]], [[1.5, 0.0], [0.5, 0.0]], [[2.0, 0.0], [1.0, 0.0]]]
+    })";
+    CompiledModel cm = compile_stan_model("arr_row_vec_cx", code, data);
+    const std::vector<double> q = {1.1, 0.2, 1.3, -0.4, 0.9, 0.5,
+                                   1.2, 0.1, 0.8, -0.3, 1.4, 0.6};
+    EvalResult res = eval_both_engines("arr_row_vec_cx", cm, q);
+    check_finite_diff_grad("arr_row_vec_cx", cm, q, res.grad);
+  }
+
+  // Complex matrix right-division: A / B == A * B^{-1} (matrix/matrix and
+  // row_vector/matrix) verified via (A / B) * B == A and finite-diff AD.
+  {
+    const std::string code = R"(
+      data {
+        complex_matrix[2, 2] A;
+        complex_row_vector[2] r;
+      }
+      parameters {
+        complex_matrix[2, 2] B;
+      }
+      transformed parameters {
+        complex_matrix[2, 2] X = A / B;
+        complex_row_vector[2] y = r / B;
+        complex_matrix[2, 2] resid_M = X * B - A;
+        complex_row_vector[2] resid_r = y * B - r;
+      }
+      model {
+        target += -0.5 * get_real(trace(X)) + 0.3 * get_imag(sum(y));
+      }
+    )";
+    const std::string data = R"({
+      "A": [[[1.0, 0.5], [-0.3, 1.2]], [[0.7, -0.4], [2.0, 0.1]]],
+      "r": [[0.8, -0.6], [1.5, 0.2]]
+    })";
+    CompiledModel cm = compile_stan_model("cx_mdivide_right", code, data);
+    const std::vector<double> q = {2.1, 0.3, -0.4, 0.7, 0.5, -0.6, 1.8, 0.2};
+    EvalResult res = eval_both_engines("cx_mdivide_right", cm, q);
+    check_finite_diff_grad("cx_mdivide_right", cm, q, res.grad);
+    // resid_M (8 doubles) and resid_r (4 doubles) at end of write_array must be
+    // 0.
+    const size_t n_wa = res.write_array.size();
+    for (size_t k = n_wa - 12; k < n_wa; ++k)
+      expect_near("cx_mdivide_right: resid[" + std::to_string(k) + "]",
+                  res.write_array[k], 0.0, 1e-12);
   }
 }
 
