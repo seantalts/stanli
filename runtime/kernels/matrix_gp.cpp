@@ -16,6 +16,9 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace stanli {
@@ -764,56 +767,63 @@ void gp_cov_bwd(KernelCtx& ctx) {
   double covariance_sum = 0.0;
   double rho_accum = 0.0;
   constexpr int64_t kBlock = 10;
-  auto bwd_blocks = [&](auto&& body) {
+  auto bwd_blocks =
+      [&](auto fam_tag, double scale,
+          const double* __restrict src) -> std::pair<double, double> {
+    constexpr GpCov Fam = decltype(fam_tag)::value;
+    double cov_sum = 0.0, rho_sum = 0.0;
     size_t p = 0;
     for (int64_t jb = 0; jb < n; jb += kBlock) {
       const int64_t j_end = std::min(n, jb + kBlock);
       for (int64_t ib = jb; ib < n; ib += kBlock) {
         const int64_t i_end = std::min(n, ib + kBlock);
         for (int64_t j = jb; j < j_end; ++j) {
+          int64_t i = std::max(ib, j + 1);
           const double* __restrict out_j = out + j * n;
           const double* __restrict adj_j = adj + j * n;
+          const double* __restrict adj_row = adj + i * n + j;
           double col_cov = 0.0, col_rho = 0.0;
-          for (int64_t i = std::max(ib, j + 1); i < i_end; ++i, ++p) {
+          for (; i < i_end; ++i, ++p, adj_row += n) {
             const double k_ij = out_j[i];
-            const double weighted = k_ij * (adj[i * n + j] + adj_j[i]);
-            col_cov += weighted;
-            body(p, k_ij, weighted, col_rho);
+            const double w = k_ij * (*adj_row + adj_j[i]);
+            col_cov += w;
+            if constexpr (Fam == kGpExpQuad || Fam == kGpExponential) {
+              col_rho += w * src[p];
+            } else if constexpr (Fam == kGpMatern32) {
+              const double r = scale * src[p];
+              if (r > 0.0 && k_ij > 0.0) col_rho += w * (r * r / (1.0 + r));
+            } else {
+              const double r = scale * src[p];
+              if (r > 0.0 && k_ij > 0.0) {
+                const double r2 = r * r;
+                col_rho += w * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));
+              }
+            }
           }
-          covariance_sum += col_cov;
-          rho_accum += col_rho;
+          cov_sum += col_cov;
+          rho_sum += col_rho;
         }
       }
     }
+    return {cov_sum, rho_sum};
   };
   if (mode.family == kGpExpQuad) {
-    const double* __restrict d2 = d2_ptr;
-    bwd_blocks(
-        [&](size_t p, double, double w, double& cr) { cr += w * d2[p]; });
+    std::tie(covariance_sum, rho_accum) =
+        bwd_blocks(std::integral_constant<GpCov, kGpExpQuad>{}, 1.0, d2_ptr);
     rho_accum /= (rho * rho * rho);
   } else if (mode.family == kGpExponential) {
-    const double* __restrict dp = dist_ptr;
-    bwd_blocks(
-        [&](size_t p, double, double w, double& cr) { cr += w * dp[p]; });
+    std::tie(covariance_sum, rho_accum) = bwd_blocks(
+        std::integral_constant<GpCov, kGpExponential>{}, 1.0, dist_ptr);
     rho_accum /= (rho * rho);
   } else if (mode.family == kGpMatern32) {
-    const double* __restrict dp = dist_ptr;
-    const double scale = std::sqrt(3.0) / rho;
-    bwd_blocks([&](size_t p, double k_ij, double w, double& cr) {
-      const double r = scale * dp[p];
-      if (r > 0.0 && k_ij > 0.0) cr += w * (r * r / (1.0 + r));
-    });
+    std::tie(covariance_sum, rho_accum) =
+        bwd_blocks(std::integral_constant<GpCov, kGpMatern32>{},
+                   std::sqrt(3.0) / rho, dist_ptr);
     rho_accum /= rho;
   } else {
-    const double* __restrict dp = dist_ptr;
-    const double scale = std::sqrt(5.0) / rho;
-    bwd_blocks([&](size_t p, double k_ij, double w, double& cr) {
-      const double r = scale * dp[p];
-      if (r > 0.0 && k_ij > 0.0) {
-        const double r2 = r * r;
-        cr += w * (r2 * (1.0 + r) / (3.0 + 3.0 * r + r2));
-      }
-    });
+    std::tie(covariance_sum, rho_accum) =
+        bwd_blocks(std::integral_constant<GpCov, kGpMatern52>{},
+                   std::sqrt(5.0) / rho, dist_ptr);
     rho_accum /= rho;
   }
   const double sigma_sq = sigma * sigma;
