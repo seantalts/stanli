@@ -655,6 +655,10 @@ std::vector<ChainResult> run_nuts_chains(
   std::condition_variable progress_ready;
   std::deque<ProgressEvent> progress_events;
   int live_workers = 0;
+  const auto dec_live_workers = [&] {
+    std::lock_guard<std::mutex> lock(progress_mutex);
+    --live_workers;
+  };
   MessageQueue* const parent_message_queue = current_thread_message_queue();
 
   // Declared after all shared state so unwinding joins every launched worker
@@ -675,10 +679,6 @@ std::vector<ChainResult> run_nuts_chains(
   pool.reserve((size_t)threads);
   PoolJoinGuard join_guard{pool, stop, true};
 
-  const auto dec_live_workers = [&] {
-    std::lock_guard<std::mutex> lock(progress_mutex);
-    --live_workers;
-  };
   const auto x87 = detail::X87ControlWord::of_this_thread();
   for (int t = 0; t < threads; ++t) {
     {
