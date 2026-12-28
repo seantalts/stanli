@@ -255,7 +255,7 @@ void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
                                        b, ldb, beta, out, m))
         return;
 #ifdef STANLI_SMALL_DGEMM_JIT
-      if (!trans_a &&
+      if (!trans_a && m <= 24 && n <= 24 && k <= 24 &&
           small_dgemm_jit(out, m, n, k, a, lda, b, ldb, trans_b, alpha, beta))
         return;
 #endif
