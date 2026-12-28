@@ -6148,6 +6148,175 @@ int fuse_elementwise_into_loops_impl(Module& m, uint32_t fn_idx,
   return total_substituted;
 }
 
+// Hoist pure non-throwing heavy F64 cones shared by >= 2 sibling static loops.
+int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
+  if (is_post_ad_role(m.functions[fn_idx].role)) return 0;
+  const FnInfo I = analyze(m, fn_idx, false);
+  using LR = std::tuple<size_t, RegionId, ValueId, int64_t, int64_t>;
+  std::vector<uint8_t> cov(m.num_ops(), 0);
+  std::vector<int64_t> memo(m.types.size(), 0);
+  std::vector<ValueId> memo_ix(m.types.size());
+  std::vector<uint32_t> touched;
+  std::map<vector<uint64_t>, uint64_t> intern;
+  auto out_of = [&](RegionId r, ValueId v) {
+    const auto& a = m.region(r).args;
+    return !lp_def_in(I, v, r).valid() &&
+           std::find(a.begin(), a.end(), v) == a.end();
+  };
+  auto id_of = [&](auto&& self, const LR& lr, ValueId v, int d) -> int64_t {
+    if (d > 64 || v == std::get<2>(lr) || v.v >= memo.size()) return -1;
+    if (memo[v.v] != 0) return memo[v.v];
+    touched.push_back(v.v);
+    const RegionId br = std::get<1>(lr);
+    const OpId oi = lp_def_in(I, v, br);
+    auto put = [&](vector<uint64_t> node, ValueId ix) -> int64_t {
+      memo_ix[v.v] = ix;
+      return memo[v.v] =
+                 (int64_t)intern.emplace(std::move(node), intern.size() + 1)
+                     .first->second;
+    };
+    if (!oi.valid())
+      return out_of(br, v) ? put({2, v.v}, {}) : (memo[v.v] = -1);
+    const Op op = m.op(oi);
+    if (op.n_regions || op.n_out != 1 || len(m, v) != 1 ||
+        (op.kind != OpKind::Extract && op_is_pinned(op)) ||
+        (op.flags & (kEffect | kKeepUnread | kRequiresCompensatedAdjoint)))
+      return memo[v.v] = -1;
+    if (op.kind == OpKind::Const) {
+      uint64_t b = 0;
+      std::memcpy(&b, &m.pool[op.aux], sizeof b);
+      return put({3, (uint64_t)m.type(v).elem, b}, {});
+    }
+    if (op.kind == OpKind::Extract) {
+      const Type ct = m.type(m.in(op, 0));
+      Affine a;
+      const int64_t lo = std::get<3>(lr), trip = std::get<4>(lr) - lo + 1;
+      if (op.n_in != 2 || !out_of(br, m.in(op, 0)) || ct.rank != 1 ||
+          ct.size() != trip || !flat_index_affine(m, I, op, 1, 1, ct, &a) ||
+          a.iv != std::get<2>(lr).v || a.coef != 1 || a.off != -lo)
+        return memo[v.v] = -1;
+      return put({4, m.in(op, 0).v, (uint64_t)ct.elem}, m.in(op, 1));
+    }
+    if (op.kind < OpKind::Unary || op.kind > OpKind::Cast ||
+        op_can_ever_throw(m, op))
+      return memo[v.v] = -1;
+    vector<uint64_t> node{
+        5,
+        (uint64_t)op.kind | ((uint64_t)op.sub << 16) | ((uint64_t)op.law << 32),
+        op.aux, (uint64_t)m.type(v).elem};
+    ValueId ix{};
+    for (int j = 0; j < op.n_in; ++j) {
+      const ValueId cj = m.in(op, j);
+      const int64_t cid = self(self, lr, cj, d + 1);
+      if (cid <= 0) return memo[v.v] = -1;
+      node.push_back((uint64_t)cid);
+      if (!ix.valid()) ix = memo_ix[cj.v];
+    }
+    return put(std::move(node), ix);
+  };
+  auto mark = [&](auto&& self, RegionId br, OpId oi) -> void {
+    if (oi.v >= cov.size() || cov[oi.v]) return;
+    cov[oi.v] = 1;
+    const Op op = m.op(oi);
+    for (int j = 0; j < op.n_in; ++j)
+      if (const OpId d = lp_def_in(I, m.in(op, j), br); d.valid())
+        self(self, br, d);
+  };
+  int changed = 0;
+  for (RegionId r : I.regions) {
+    vector<OpId> ops = m.region(r).ops;
+    vector<LR> lrs;
+    for (size_t i = 0; i < ops.size(); ++i) {
+      const Op op = m.op(ops[i]);
+      int64_t lo = 0, hi = -1;
+      if (fuse_plain_for(m, op) && for_bounds(m, I, op, &lo, &hi) &&
+          hi - lo + 1 >= 16 && hi - lo + 1 <= (1 << 20))
+        lrs.emplace_back(i, op.region_id(0), m.region(op, 0).args[0], lo, hi);
+    }
+    std::map<std::tuple<uint64_t, int64_t, int64_t>,
+             vector<std::tuple<size_t, OpId, ValueId>>>
+        groups;
+    for (size_t li = 0; li < lrs.size() && lrs.size() >= 2; ++li) {
+      for (OpId boi : m.region(std::get<1>(lrs[li])).ops) {
+        const Op op = m.op(boi);
+        if (op.n_out != 1 || !lp_is_f64_scalar(m, m.out(op, 0)) ||
+            !((op.kind == OpKind::Unary && unary_is_heavy((UnaryOp)op.sub)) ||
+              (op.kind == OpKind::Binary && binary_is_heavy((BinaryOp)op.sub))))
+          continue;
+        const ValueId ov = m.out(op, 0);
+        const int64_t id = id_of(id_of, lrs[li], ov, 0);
+        if (id > 0 && memo_ix[ov.v].valid())
+          groups[{(uint64_t)id, std::get<3>(lrs[li]), std::get<4>(lrs[li])}]
+              .emplace_back(li, boi, memo_ix[ov.v]);
+      }
+      for (uint32_t tv : touched) memo[tv] = 0, memo_ix[tv] = {};
+      touched.clear();
+    }
+    std::map<size_t, vector<OpId>> ins_pre;
+    for (auto it = groups.rbegin(); it != groups.rend(); ++it) {
+      const auto& os = it->second;
+      const size_t l0 = std::get<0>(os[0]);
+      if (std::all_of(os.begin(), os.end(),
+                      [&](const auto& o) { return std::get<0>(o) == l0; }) ||
+          std::any_of(os.begin(), os.end(),
+                      [&](const auto& o) { return cov[std::get<1>(o).v]; }))
+        continue;
+      const LR& flr = lrs[l0];
+      const int64_t ftrip = std::get<4>(flr) - std::get<3>(flr) + 1;
+      DenseValueMap vm;
+      auto& pre = ins_pre[std::get<0>(flr)];
+      const size_t pre0 = pre.size();
+      auto emit = [&](auto&& self, OpId coi) -> ValueId {
+        const Op c = m.op(coi);
+        const ValueId oo = m.out(c, 0);
+        if (const ValueId h = vm.get(oo.v); h.valid()) return h;
+        vector<ValueId> ins;
+        uint8_t vf = 0;
+        bool av = false;
+        for (int j = 0; j < c.n_in; ++j) {
+          ValueId nv = m.in(c, j);
+          if (const OpId kd = lp_def_in(I, nv, std::get<1>(flr)); kd.valid()) {
+            const Op ko = m.op(kd);
+            nv = ko.kind == OpKind::Extract ? m.in(ko, 0)
+                 : ko.kind == OpKind::Const
+                     ? (vm[nv.v] =
+                            lp_emit_const(m, pre, m.type(nv), &m.pool[ko.aux]))
+                     : self(self, kd);
+          }
+          av |= len(m, nv) == ftrip;
+          vf |= lp_sflags(m, nv);
+          ins.push_back(nv);
+        }
+        const Elem el = m.type(oo).elem;
+        const Type ot = av ? lp_vec_type(ftrip, el, el == Elem::F64 ? vf : 0)
+                           : Type::scalar(el);
+        return vm[oo.v] =
+                   lp_emit_val_op_vi(m, pre, c.kind, c.sub, ins, ot, c.aux,
+                                     c.law, (uint8_t)(c.flags & ~kMayThrow));
+      };
+      const ValueId hv = emit(emit, std::get<1>(os[0]));
+      if (len(m, hv) != ftrip) {
+        pre.resize(pre0);
+        continue;
+      }
+      for (const auto& [oi_li, rt, oi_ix] : os) {
+        mark(mark, std::get<1>(lrs[oi_li]), rt);
+        Op ext = m.op(rt);
+        ext.kind = OpKind::Extract;
+        ext.sub = ext.aux = ext.law = ext.flags = 0;
+        m.replace_op(rt, ext);
+        set_ins(m, rt, {hv, oi_ix});
+        ++changed;
+      }
+    }
+    for (auto it = ins_pre.rbegin(); it != ins_pre.rend(); ++it)
+      ops.insert(ops.begin() + (ptrdiff_t)it->first, it->second.begin(),
+                 it->second.end());
+    if (!ins_pre.empty()) m.region(r).ops = std::move(ops);
+  }
+  return changed;
+}
+
 }  // namespace
 
 int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
@@ -6158,7 +6327,9 @@ int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
   if (modes & kFuseProducerLoops) total += fuse_producer_loops_impl(m, fn_idx);
   if (modes & kFuseElementwise)
     total += fuse_elementwise_into_loops_impl(m, fn_idx, stats);
-  if (modes == kFuseAll) total += localize_dead_col_carried(m, fn_idx);
+  if (modes == kFuseAll)
+    total += hoist_shared_loop_cones(m, fn_idx) +
+             localize_dead_col_carried(m, fn_idx);
   if (total > 0) {
     if (opt.const_fold || opt.licm) pass_const_fold_and_licm(m, fn_idx, opt);
     if (opt.cse) pass_cse(m, fn_idx, opt);

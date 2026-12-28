@@ -511,14 +511,22 @@ void group_dot_fwd(KernelCtx& ctx) {
   const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
   const double* a = ctx.in[0].data;
   const double* b = ctx.in[1].data;
+  double* out = ctx.out.data;
   for (int64_t g = 0; g < groups; ++g) {
+    const double* ag = a + g * gs;
+    const double* bg = b + g * gs;
     double sum = 0.0;
-    for (int64_t k = 0; k < width; ++k)
-      sum += a[g * gs + k * cs] * b[g * gs + k * cs];
-    ctx.out.data[g] = sum;
+    if (cs == 1)
+      for (int64_t k = 0; k < width; ++k) sum += ag[k] * bg[k];
+    else
+      for (int64_t k = 0; k < width; ++k) sum += ag[k * cs] * bg[k * cs];
+    out[g] = sum;
   }
 }
 void group_dot_bwd(KernelCtx& ctx) {
+  double* d0 = ctx.in_adj[0].data;
+  double* d1 = ctx.in_adj[1].data;
+  if (!d0 && !d1) return;
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
   const int64_t gs = ctx.idata[2], cs = ctx.idata[3];
   const double* a = ctx.in[0].data;
@@ -528,12 +536,19 @@ void group_dot_bwd(KernelCtx& ctx) {
   // adjoint form the caller populated.
   const double* dout =
       ctx.out_adj_vec.data != nullptr ? ctx.out_adj_vec.data : &ctx.out_adj;
-  for (int64_t g = 0; g < groups; ++g)
-    for (int64_t k = 0; k < width; ++k) {
-      const int64_t at = g * gs + k * cs;
-      if (ctx.in_adj[0].data) ctx.in_adj[0].data[at] += dout[g] * b[at];
-      if (ctx.in_adj[1].data) ctx.in_adj[1].data[at] += dout[g] * a[at];
-    }
+  auto accum = [&](double* d, const double* x, int64_t g, double dg) {
+    double* dg_ptr = d + g * gs;
+    const double* xg = x + g * gs;
+    if (cs == 1)
+      for (int64_t k = 0; k < width; ++k) dg_ptr[k] += dg * xg[k];
+    else
+      for (int64_t k = 0; k < width; ++k) dg_ptr[k * cs] += dg * xg[k * cs];
+  };
+  for (int64_t g = 0; g < groups; ++g) {
+    const double dg = dout[g];
+    if (d0) accum(d0, b, g, dg);
+    if (d1) accum(d1, a, g, dg);
+  }
 }
 
 // ---- unaries ---------------------------------------------------------------
@@ -612,6 +627,16 @@ void tanhv_bwd(KernelCtx& ctx) {
   const double* in = ctx.in[0].data;
   const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
   double* adj = ctx.in_adj[0].data;
+  if (n >= 16 && !dense_blas::buffers_overlap(in, n, adj, n)) {
+    constexpr int64_t kChunk = 1024;
+    alignas(64) double slope[kChunk];
+    for (int64_t off = 0; off < n; off += kChunk) {
+      const int m = static_cast<int>(std::min<int64_t>(kChunk, n - off));
+      stanli::block_math::block_tanh_slope(in + off, slope, m);
+      for (int i = 0; i < m; ++i) adj[off + i] += dout[off + i] * slope[i];
+    }
+    return;
+  }
   for (int64_t i = 0; i < n; ++i) {
     const double c = std::cosh(in[i]);
     adj[i] += dout[i] / (c * c);
@@ -833,19 +858,19 @@ void logv_bwd(KernelCtx& ctx) {
 // multiplies inheriting it. So the scalar functor is spelled out.
 void invlogit_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
+  const double* x = ctx.in[0].data;
+  double* out = ctx.out.data;
   if (n == 1 || (ctx.variant & kUnaryScalarExact)) {
     for (int64_t i = 0; i < n; ++i) {
-      const double x = ctx.in[0].data[i];
-      if (x < 0.0) {
-        const double ex = std::exp(x);
-        ctx.out.data[i] = ex / (1.0 + ex);
+      const double xi = x[i];
+      if (xi < 0.0) {
+        const double ex = std::exp(xi);
+        out[i] = ex / (1.0 + ex);
       } else {
-        ctx.out.data[i] = 1.0 / (1.0 + std::exp(-x));
+        out[i] = 1.0 / (1.0 + std::exp(-xi));
       }
     }
   } else {
-    const double* x = ctx.in[0].data;
-    double* out = ctx.out.data;
     if (block_unary_safe(x, out, n)) {
       run_block_unary(x, out, n, stanli::block_math::block_inv_logit);
       return;
@@ -861,34 +886,25 @@ void invlogit_bwd(KernelCtx& ctx) {
   const bool ow = (ctx.unit_seed & kCtxAdjOverwrite) != 0;
   const double* x = ctx.in[0].data;
   const double* y = ctx.out.data;
+  double* adj = ctx.in_adj[0].data;
   if (ctx.out.len == 1) {
     if (ow)
-      ctx.in_adj[0].data[0] = ctx.out_adj * logistic_slope(x[0], y[0]);
+      adj[0] = ctx.out_adj * logistic_slope(x[0], y[0]);
     else
-      ctx.in_adj[0].data[0] += ctx.out_adj * logistic_slope(x[0], y[0]);
+      adj[0] += ctx.out_adj * logistic_slope(x[0], y[0]);
     return;
   }
-  // logistic_slope for every element: y * (1 - y) first, then the form from
-  // the tail where x needs it. The indices of those are gathered without a
-  // branch, so that a mix of the two mispredicts no branch.
   const int64_t n = ctx.out.len;
-  ScratchMark scratch(ctx_scratch(ctx));
-  double* slope = scratch.alloc<double>(static_cast<size_t>(n));
-  int64_t* tail = scratch.alloc<int64_t>(static_cast<size_t>(n));
-  int64_t tails = 0;
+  const double* dout = ctx.out_adj_vec.data;
   for (int64_t i = 0; i < n; ++i) {
-    slope[i] = y[i] * (1.0 - y[i]);
-    tail[tails] = i;
-    tails += !(x[i] < kLogisticSlopeFromTail);
-  }
-  for (int64_t k = 0; k < tails; ++k)
-    slope[tail[k]] = logistic_slope_from_tail(x[tail[k]]);
-  if (ow) {
-    for (int64_t i = 0; i < n; ++i)
-      ctx.in_adj[0].data[i] = ctx.out_adj_vec.data[i] * slope[i];
-  } else {
-    for (int64_t i = 0; i < n; ++i)
-      ctx.in_adj[0].data[i] += ctx.out_adj_vec.data[i] * slope[i];
+    const double xi = x[i];
+    const double s = xi < kLogisticSlopeFromTail ? y[i] * (1.0 - y[i])
+                                                 : logistic_slope_from_tail(xi);
+    const double d = dout[i] * s;
+    if (ow)
+      adj[i] = d;
+    else
+      adj[i] += d;
   }
 }
 void sqrtv_fwd(KernelCtx& ctx) { out_a(ctx) = in_a(ctx, 0).sqrt(); }
@@ -1107,7 +1123,8 @@ void block_log1m_inv_logit(const double* in, double* out, int nb) noexcept {
 }
 
 void block_log1m_exp(const double* in, double* out, int nb) noexcept {
-  alignas(64) double buf[64];
+  alignas(64) double buf[64], hi[64], lo[64];
+  uint8_t hi_idx[64], lo_idx[64];
   for (int off = 0; off < nb; off += 64) {
     const int m = (nb - off) < 64 ? (nb - off) : 64;
     const double* x = in + off;
@@ -1127,12 +1144,76 @@ void block_log1m_exp(const double* in, double* out, int nb) noexcept {
       for (int i = 0; i < m; ++i) buf[i] = -buf[i];
       stanli::block_math::block_log(buf, y, m);
     } else {
-      for (int i = 0; i < m; ++i) y[i] = stan::math::log1m_exp(x[i]);
+      int n_hi = 0, n_lo = 0;
+      for (int i = 0; i < m; ++i) {
+        const double v = x[i];
+        if (v > stan::math::LOG_HALF && v < 0.0) {
+          hi[n_hi] = v;
+          hi_idx[n_hi++] = static_cast<uint8_t>(i);
+        } else if (v <= stan::math::LOG_HALF && v >= -700.0) {
+          lo[n_lo] = v;
+          lo_idx[n_lo++] = static_cast<uint8_t>(i);
+        } else {
+          y[i] = stan::math::log1m_exp(v);
+        }
+      }
+      if (n_lo >= 4) {
+        stanli::block_math::block_exp(lo, buf, n_lo);
+        stanli::block_math::block_log1m_unchecked(buf, buf, n_lo);
+        for (int i = 0; i < n_lo; ++i) y[lo_idx[i]] = buf[i];
+      } else {
+        for (int i = 0; i < n_lo; ++i)
+          y[lo_idx[i]] = stan::math::log1m_exp(lo[i]);
+      }
+      if (n_hi >= 4) {
+        stanli::block_math::block_expm1(hi, buf, n_hi);
+        for (int i = 0; i < n_hi; ++i) buf[i] = -buf[i];
+        stanli::block_math::block_log(buf, buf, n_hi);
+        for (int i = 0; i < n_hi; ++i) y[hi_idx[i]] = buf[i];
+      } else {
+        for (int i = 0; i < n_hi; ++i)
+          y[hi_idx[i]] = stan::math::log1m_exp(hi[i]);
+      }
     }
   }
 }
 
+void block_log1m_exp_slope(const double* in, double* out, int nb) noexcept {
+  alignas(64) double neg[64];
+  for (int off = 0; off < nb; off += 64) {
+    const int m = (nb - off) < 64 ? (nb - off) : 64;
+    for (int i = 0; i < m; ++i) neg[i] = -in[off + i];
+    stanli::block_math::block_expm1(neg, out + off, m);
+  }
+}
+
+void block_log_inv_logit_slope(const double* in, double* out, int nb) noexcept {
+  alignas(64) double neg[64];
+  for (int off = 0; off < nb; off += 64) {
+    const int m = (nb - off) < 64 ? (nb - off) : 64;
+    for (int i = 0; i < m; ++i) neg[i] = -in[off + i];
+    stanli::block_math::block_inv_logit(neg, out + off, m);
+  }
+}
+
 using BlockUnaryFn = void (*)(const double*, double*, int);
+template <uint16_t Code>
+constexpr BlockUnaryFn block_unary_slope_fn() noexcept {
+  if constexpr (Code == OP_LOG_INV_LOGIT) return block_log_inv_logit_slope;
+  if constexpr (Code == OP_LOG1M_INV_LOGIT)
+    return stanli::block_math::block_inv_logit;
+  if constexpr (Code == OP_LOG1P_EXP)
+    return stanli::block_math::block_inv_logit;
+  if constexpr (Code == OP_LOG1M_EXP) return block_log1m_exp_slope;
+  if constexpr (Code == OP_ERF) return stanli::block_math::block_erf_slope;
+  if constexpr (Code == OP_ERFC) return stanli::block_math::block_erfc_slope;
+  if constexpr (Code == OP_SIN) return stanli::block_math::block_cos;
+  if constexpr (Code == OP_COS) return stanli::block_math::block_sin;
+  if constexpr (Code == OP_SINH) return stanli::block_math::block_cosh;
+  if constexpr (Code == OP_COSH) return stanli::block_math::block_sinh;
+  return nullptr;
+}
+
 template <uint16_t Code>
 constexpr BlockUnaryFn block_unary_fn() noexcept {
   if constexpr (Code == OP_EXPM1) return stanli::block_math::block_expm1;
@@ -1156,35 +1237,61 @@ constexpr BlockUnaryFn block_unary_fn() noexcept {
   return nullptr;
 }
 
-#define STANLI_DEFINE_UNARY(code, name, VAL, DELTA, TOPOLOGY)                \
-  void name##_ufwd(KernelCtx& ctx) {                                         \
-    const int64_t n = ctx.out.len;                                           \
-    const double* in = ctx.in[0].data;                                       \
-    double* out = ctx.out.data;                                              \
-    if constexpr (block_unary_fn<code>() != nullptr) {                       \
-      if (block_unary_safe(in, out, n)) {                                    \
-        run_block_unary(in, out, n, block_unary_fn<code>());                 \
-        return;                                                              \
-      }                                                                      \
-    }                                                                        \
-    for (int64_t i = 0; i < n; ++i) {                                        \
-      const double x = in[i];                                                \
-      out[i] = (VAL);                                                        \
-    }                                                                        \
-  }                                                                          \
-  void name##_ubwd(KernelCtx& ctx) {                                         \
-    if (!ctx.in_adj[0].data) return;                                         \
-    const double* dout =                                                     \
-        ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;              \
-    for (int64_t i = 0; i < ctx.out.len; ++i) {                              \
-      const double x = ctx.in[0].data[i];                                    \
-      const double y = ctx.out.data[i];                                      \
-      const double seed = dout[i];                                           \
-      (void)x;                                                               \
-      (void)y;                                                               \
-      (void)seed;                                                            \
-      if (unary_has_pullback(TOPOLOGY, x)) ctx.in_adj[0].data[i] += (DELTA); \
-    }                                                                        \
+#define STANLI_DEFINE_UNARY(code, name, VAL, DELTA, TOPOLOGY)                 \
+  void name##_ufwd(KernelCtx& ctx) {                                          \
+    const int64_t n = ctx.out.len;                                            \
+    const double* in = ctx.in[0].data;                                        \
+    double* out = ctx.out.data;                                               \
+    if constexpr (block_unary_fn<code>() != nullptr) {                        \
+      if (block_unary_safe(in, out, n)) {                                     \
+        run_block_unary(in, out, n, block_unary_fn<code>());                  \
+        return;                                                               \
+      }                                                                       \
+    }                                                                         \
+    for (int64_t i = 0; i < n; ++i) {                                         \
+      const double x = in[i];                                                 \
+      out[i] = (VAL);                                                         \
+    }                                                                         \
+  }                                                                           \
+  void name##_ubwd(KernelCtx& ctx) {                                          \
+    if (!ctx.in_adj[0].data) return;                                          \
+    const int64_t n = ctx.out.len;                                            \
+    const double* in = ctx.in[0].data;                                        \
+    const double* dout = n == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;        \
+    double* adj = ctx.in_adj[0].data;                                         \
+    if constexpr (block_unary_slope_fn<code>() != nullptr &&                  \
+                  (TOPOLOGY) == UnaryTopology::Chained) {                     \
+      if (n >= kBlockUnaryMinLen &&                                           \
+          !dense_blas::buffers_overlap(in, n, adj, n)) {                      \
+        constexpr int64_t kChunk = 256;                                       \
+        alignas(64) double slope[kChunk];                                     \
+        for (int64_t off = 0; off < n; off += kChunk) {                       \
+          const int m = static_cast<int>(std::min<int64_t>(kChunk, n - off)); \
+          block_unary_slope_fn<code>()(in + off, slope, m);                   \
+          for (int i = 0; i < m; ++i) {                                       \
+            const double seed = dout[off + i];                                \
+            if constexpr (code == OP_COS)                                     \
+              adj[off + i] += -(seed * slope[i]);                             \
+            else if constexpr (code == OP_LOG1M_INV_LOGIT)                    \
+              adj[off + i] += seed * -slope[i];                               \
+            else if constexpr (code == OP_LOG1M_EXP)                          \
+              adj[off + i] += -(seed / slope[i]);                             \
+            else                                                              \
+              adj[off + i] += seed * slope[i];                                \
+          }                                                                   \
+        }                                                                     \
+        return;                                                               \
+      }                                                                       \
+    }                                                                         \
+    for (int64_t i = 0; i < n; ++i) {                                         \
+      const double x = in[i];                                                 \
+      const double y = ctx.out.data[i];                                       \
+      const double seed = dout[i];                                            \
+      (void)x;                                                                \
+      (void)y;                                                                \
+      (void)seed;                                                             \
+      if (unary_has_pullback(TOPOLOGY, x)) adj[i] += (DELTA);                 \
+    }                                                                         \
   }
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY)
 #undef STANLI_DEFINE_UNARY

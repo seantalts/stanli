@@ -189,17 +189,29 @@ struct MjLogisticOps {
   Value neg(Value a) const { return b.neg(a); }
   Value exp(Value a) const { return mk_exp(a); }
   template <typename ThenFn, typename ElseFn>
-  Value branch_lt(Value v, double cutoff, ThenFn&& then_fn,
-                  ElseFn&& else_fn) const {
+  Value branch_cmp(Cond cond, Value v, double cutoff, ThenFn&& then_fn,
+                   ElseFn&& else_fn) const {
     const mj::Block hot = mk_block({}), tail = mk_cold(),
                     done = mk_block({Type::F64});
-    b.br_cond(b.cmp(Cond::Lt, v, mk_cf(cutoff)), hot, {}, tail, {});
+    b.br_cond(b.cmp(cond, v, mk_cf(cutoff)), hot, {}, tail, {});
     b.set_block(hot);
     b.br(done, {then_fn()});
     b.set_block(tail);
     b.br(done, {else_fn()});
     b.set_block(done);
     return b.param(done, 0);
+  }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_lt(Value v, double cutoff, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    return branch_cmp(Cond::Lt, v, cutoff, std::forward<ThenFn>(then_fn),
+                      std::forward<ElseFn>(else_fn));
+  }
+  template <typename ThenFn, typename ElseFn>
+  Value branch_gt(Value v, double cutoff, ThenFn&& then_fn,
+                  ElseFn&& else_fn) const {
+    return branch_cmp(Cond::Gt, v, cutoff, std::forward<ThenFn>(then_fn),
+                      std::forward<ElseFn>(else_fn));
   }
 };
 
@@ -1183,7 +1195,8 @@ void Emitter::fold_add(Value& c, Value& e, Value x) {
 
 bool Emitter::has_unary_pullback_into(UnaryOp u) {
   return u == UnaryOp::Lgamma || u == UnaryOp::InvLogit ||
-         has_inline_unary_pullback(u);
+         u == UnaryOp::Expm1 || u == UnaryOp::Phi || u == UnaryOp::InvPhi ||
+         u == UnaryOp::Log1pExp || has_inline_unary_pullback(u);
 }
 
 Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
@@ -1198,6 +1211,33 @@ Value Emitter::unary_pullback_into(UnaryOp u, Value s, const ValueFn& acc,
     const Value a = acc();
     const Value dg = call_nomem((const void*)&digamma_pure, kSigUnary, {x()});
     return b().add(a, b().mul(s, dg));
+  }
+  if (u == UnaryOp::Log1pExp) {
+    const Value sl =
+        call_nomem((const void*)&log1p_exp_slope, kSigUnary, {x()});
+    return b().add(acc(), b().mul(s, sl));
+  }
+  if (u == UnaryOp::Expm1) {
+    const Value rx = x(), ry = y();
+    auto o = make_mj_logistic_ops(
+        b(), [this](std::initializer_list<Type> ts) { return block(ts); },
+        [this] { return block({}, true); }, [this](double c) { return cf(c); },
+        [this](Value v) {
+          return call_nomem((const void*)&cold_std_exp, kSigUnary, {v});
+        });
+    const Value d = expm1_pullback_ops(o, rx, ry, s);
+    return b().add(acc(), d);
+  }
+  if (u == UnaryOp::Phi) {
+    const Value rx = x();
+    const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
+    return b().add(acc(),
+                   b().mul(b().mul(s, cf(block_math::kPhiInvSqrtTwoPi)), ex));
+  }
+  if (u == UnaryOp::InvPhi) {
+    const Value ry = y();
+    const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
+    return b().add(acc(), b().mul(s, b().mul(cf(block_math::kSqrtTwoPi), ex)));
   }
   if (u == UnaryOp::InvLogit) {
     const Value a = acc(), rx = x(), ry = y();
@@ -1394,17 +1434,6 @@ bool Emitter::lower_adj_accum(const Op& op) {
         store_adj(c, b().add(ow ? cf(0.0) : load_adj(c), delta));
         return true;
       };
-      if (u == UnaryOp::Phi) {
-        const Value rx = get(x);
-        const Value ex = emit_exp_scalar(b().mul(b().mul(cf(-0.5), rx), rx));
-        return add_delta(
-            b().mul(b().mul(rs, cf(block_math::kPhiInvSqrtTwoPi)), ex));
-      }
-      if (u == UnaryOp::InvPhi) {
-        const Value ry = get(y);
-        const Value ex = emit_exp_scalar(b().mul(b().mul(cf(0.5), ry), ry));
-        return add_delta(b().mul(rs, b().mul(cf(block_math::kSqrtTwoPi), ex)));
-      }
       if (u == UnaryOp::Table &&
           (uaux == OP_LOG_INV_LOGIT || uaux == OP_LOG1M_INV_LOGIT)) {
         const auto ops = make_mj_ordinal_ops(

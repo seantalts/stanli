@@ -48,16 +48,22 @@ VectorizedLayout ordered_layout(const KernelCtx& ctx) {
 // Stan supports ordered_probit(array[] int | real, vector), whereas Stan Math's
 // ordered_probit_lpmf sets N = size(lambda) and would index y[0] out of bounds
 // for empty y with scalar lambda.
+void check_cuts_ordered_finite(const char* fn, const CMapV& cuts,
+                               const char* final_label,
+                               const char* first_label) {
+  const int64_t nc = cuts.size();
+  stanli::checks::check_ordered(fn, "Cut-points", cuts);
+  if (nc > 1) stanli::checks::check_finite(fn, final_label, cuts(nc - 1));
+  if (nc > 0) stanli::checks::check_finite(fn, first_label, cuts(0));
+}
+
 void validate_oprobit_empty_y(const KernelCtx& ctx) {
   static constexpr const char* fn = "ordered_probit";
   const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
   stanli::checks::check_nonzero_size(fn, "Cut-points", cutpoints);
   stanli::checks::check_nonzero_size(fn, "First cutpoint set", cutpoints);
-  stanli::checks::check_ordered(fn, "Cut-points", cutpoints);
-  if (cutpoints.size() > 1)
-    stanli::checks::check_finite(fn, "Final cut point",
-                                 cutpoints(cutpoints.size() - 1));
-  stanli::checks::check_finite(fn, "First cut point", cutpoints(0));
+  check_cuts_ordered_finite(fn, cutpoints, "Final cut point",
+                            "First cut point");
   stanli::checks::check_finite(fn, "Location parameter", ctx.in[0].data[0]);
 }
 
@@ -122,52 +128,94 @@ void zero_ordered(const OrderedOut& o) {
 // against 94 at 4, 62 against 58 at 8 and 34 against 25 at 64.
 constexpr int64_t kOrderedSpanMin = 8;
 
-// Canonical per-class log-probability and pullback helpers shared by
-// ordered_logistic_accum_row (HasP = false, evaluates num / (1 + e)) and
-// ordered_chunk_spans (HasP = true, using precomputed p = e / (1 + e)).
-template <bool NeedGrad, bool HasP, typename Emit>
-[[gnu::always_inline]] inline double ordered_logistic_row_first(
-    double cut1, double e1, double l1, double p1, Emit&& emit_cut1) {
-  if constexpr (NeedGrad) {
-    const double d2 = HasP ? (cut1 > 0.0 ? 1.0 - p1 : p1)
-                           : ((cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1));
-    emit_cut1(d2);
-  }
-  return (cut1 > 0.0 ? -cut1 : 0.0) - l1;
+bool cuts_ordered_finite(const double* cut, int64_t n_cuts) {
+  for (int64_t i = 1; i < n_cuts; ++i)
+    if (!(cut[i] > cut[i - 1])) return false;
+  if (n_cuts >= 1 && !std::isfinite(cut[0])) return false;
+  if (n_cuts >= 2 && !std::isfinite(cut[n_cuts - 1])) return false;
+  return true;
 }
 
-template <bool NeedGrad, bool HasP, typename Emit>
-[[gnu::always_inline]] inline double ordered_logistic_row_last(
-    double cut2, double e2, double l2, double p2, Emit&& emit_cut2) {
-  if constexpr (NeedGrad) {
-    const double inv2 = HasP ? (cut2 > 0.0 ? p2 : 1.0 - p2)
-                             : ((cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2));
-    emit_cut2(inv2);
-  }
-  return (cut2 <= 0.0 ? cut2 : 0.0) - l2;
+bool outcomes_in_bounds(const int* y, int64_t n, int max_y) {
+  for (int64_t i = 0; i < n; ++i)
+    if (y[i] < 1 || y[i] > max_y) return false;
+  return true;
 }
 
-template <bool NeedGrad, bool HasP, typename Emit>
-[[gnu::always_inline]] inline double ordered_logistic_row_interior(
-    double cut1, double cut2, double e1, double e2, double l1, double l2,
-    double p1, double p2, double ld, double r, Emit&& emit_cuts) {
+bool all_finite_buf(const double* p, int64_t n) {
+  for (int64_t i = 0; i < n; ++i)
+    if (__builtin_expect(!std::isfinite(p[i]), 0)) return false;
+  return true;
+}
+
+inline double finalize_comp(double sum, double err, bool use_comp) {
+  return (use_comp && std::isfinite(sum)) ? (sum + err) : sum;
+}
+
+inline void finalize_cuts(double* dst, const double* sum, const double* err,
+                          int64_t n_cuts, bool use_comp) {
+  for (int64_t k = 0; k < n_cuts; ++k)
+    dst[k] = (use_comp && std::isfinite(sum[k])) ? (sum[k] + err[k]) : sum[k];
+}
+
+template <bool NeedGrad>
+inline void accum_comp_step(double& logp_sum, double& logp_err, double lp_blk,
+                            bool use_comp, int64_t n_cuts, double* cut_sum,
+                            double* cut_chunk, double* cut_err) {
+  if (use_comp) {
+    two_sum_finite_into(logp_sum, lp_blk, logp_err);
+    if constexpr (NeedGrad)
+      for (int64_t k = 0; k < n_cuts; ++k)
+        two_sum_finite_into(cut_sum[k], cut_chunk[k], cut_err[k]);
+  } else {
+    logp_sum += lp_blk;
+  }
+}
+
+template <typename Fn>
+inline double dispatch_bool2(bool a, bool b, Fn&& fn) {
+  return a ? (b ? fn(std::true_type{}, std::true_type{})
+                : fn(std::true_type{}, std::false_type{}))
+           : (b ? fn(std::false_type{}, std::true_type{})
+                : fn(std::false_type{}, std::false_type{}));
+}
+
+template <bool HasP, bool Pos>
+[[gnu::always_inline]] inline double ordered_logistic_sig(double cut, double e,
+                                                          double p) {
+  if constexpr (HasP) return (cut > 0.0) == Pos ? (1.0 - p) : p;
+  return ((cut > 0.0) == Pos ? 1.0 : e) / (1.0 + e);
+}
+
+// Canonical per-class log-probability and pullback helper shared by
+// ordered_logistic_accum_row (HasP = false) and ordered_chunk_spans (HasP =
+// true, using precomputed p = e / (1 + e)).
+template <bool NeedGrad, bool HasP, typename EmitFirst, typename EmitLast,
+          typename EmitMid>
+[[gnu::always_inline]] inline double ordered_logistic_eval_row(
+    int c, int n_classes, double cut1, double cut2, double e1, double e2,
+    double l1, double l2, double p1, double p2,
+    const double* __restrict log1m_exp_diff,
+    const double* __restrict ediff_ratio, EmitFirst&& emit_first,
+    EmitLast&& emit_last, EmitMid&& emit_mid) {
+  if (c == 1) {
+    if constexpr (NeedGrad)
+      emit_first(ordered_logistic_sig<HasP, true>(cut1, e1, p1));
+    return (cut1 > 0.0 ? -cut1 : 0.0) - l1;
+  }
+  if (c == n_classes) {
+    if constexpr (NeedGrad)
+      emit_last(ordered_logistic_sig<HasP, false>(cut2, e2, p2));
+    return (cut2 <= 0.0 ? cut2 : 0.0) - l2;
+  }
   const double m_lin = cut1 >= 0.0 ? -cut1 : (cut2 <= 0.0 ? cut2 : 0.0);
-  if constexpr (NeedGrad) {
-    const double inv1_pos = HasP ? (cut1 > 0.0 ? 1.0 - p1 : p1)
-                                 : ((cut1 > 0.0 ? 1.0 : e1) / (1.0 + e1));
-    const double inv2 = HasP ? (cut2 > 0.0 ? p2 : 1.0 - p2)
-                             : ((cut2 > 0.0 ? e2 : 1.0) / (1.0 + e2));
-    emit_cuts(inv1_pos, inv2, r);
-  }
-  return (m_lin - l2) + ld - l1;
+  if constexpr (NeedGrad)
+    emit_mid(ordered_logistic_sig<HasP, true>(cut1, e1, p1),
+             ordered_logistic_sig<HasP, false>(cut2, e2, p2),
+             ediff_ratio[c - 2]);
+  return (m_lin - l2) + log1m_exp_diff[c - 2] - l1;
 }
 
-// One observation's log probability for ordered_logistic_loop, and with
-// NeedGrad its derivatives: the location's goes to d_loc[i], and those of
-// the cutpoints are added into dst_cuts. e1 = exp(-|li - cut[c - 1]|) and
-// e2 = exp(-|li - cut[c - 2]|), with l1 = log1p(e1) and l2 = log1p(e2); an
-// end class reads only the one of them that it has. The callers differ only
-// in how they evaluate these exps and log1ps.
 template <bool NeedGrad>
 [[gnu::always_inline]] inline double ordered_logistic_accum_row(
     int c, int n_classes, double li, const double* __restrict cut,
@@ -175,24 +223,19 @@ template <bool NeedGrad>
     const double* __restrict log1m_exp_diff,
     const double* __restrict ediff_ratio, double* __restrict d_loc, int64_t i,
     double* __restrict dst_cuts) {
-  if (c == 1) {
-    return ordered_logistic_row_first<NeedGrad, false>(li - cut[0], e1, l1, 0.0,
-                                                       [&](double d2) {
-                                                         d_loc[i] = -d2;
-                                                         dst_cuts[0] += d2;
-                                                       });
-  }
-  if (c == n_classes) {
-    return ordered_logistic_row_last<NeedGrad, false>(
-        li - cut[n_cuts - 1], e2, l2, 0.0, [&](double inv2) {
-          d_loc[i] = inv2;
-          dst_cuts[n_cuts - 1] -= inv2;
-        });
-  }
-  const int64_t k = static_cast<int64_t>(c - 2);
-  return ordered_logistic_row_interior<NeedGrad, false>(
-      li - cut[c - 1], li - cut[c - 2], e1, e2, l1, l2, 0.0, 0.0,
-      log1m_exp_diff[k], NeedGrad ? ediff_ratio[k] : 0.0,
+  const double cut1 = (c == n_classes) ? 0.0 : (li - cut[c - 1]);
+  const double cut2 = (c == 1) ? 0.0 : (li - cut[c - 2]);
+  return ordered_logistic_eval_row<NeedGrad, false>(
+      c, n_classes, cut1, cut2, e1, e2, l1, l2, 0.0, 0.0, log1m_exp_diff,
+      ediff_ratio,
+      [&](double d2) {
+        d_loc[i] = -d2;
+        dst_cuts[0] += d2;
+      },
+      [&](double inv2) {
+        d_loc[i] = inv2;
+        dst_cuts[n_cuts - 1] -= inv2;
+      },
       [&](double inv1_pos, double inv2, double r) {
         d_loc[i] = inv2 - inv1_pos;
         dst_cuts[c - 1] += inv1_pos + r;
@@ -362,26 +405,18 @@ template <bool NeedGrad, bool ScalarY>
   double lp_blk = 0.0;
   auto accum_row = [&](int c, int p1, int p2, auto&& emit_first,
                        auto&& emit_last, auto&& emit_mid) {
-    if (c == 1) {
-      lp_blk += ordered_logistic_row_first<NeedGrad, true>(
-          cs[p1], es[p1], ls[p1], NeedGrad ? rs[p1] : 0.0, emit_first);
-    } else if (c == n_classes) {
-      lp_blk += ordered_logistic_row_last<NeedGrad, true>(
-          cs[p2], es[p2], ls[p2], NeedGrad ? rs[p2] : 0.0, emit_last);
-    } else {
-      const int64_t k = static_cast<int64_t>(c - 2);
-      lp_blk += ordered_logistic_row_interior<NeedGrad, true>(
-          cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
-          NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff[k],
-          NeedGrad ? ediff_ratio[k] : 0.0, emit_mid);
-    }
+    lp_blk += ordered_logistic_eval_row<NeedGrad, true>(
+        c, n_classes, cs[p1], cs[p2], es[p1], es[p2], ls[p1], ls[p2],
+        NeedGrad ? rs[p1] : 0.0, NeedGrad ? rs[p2] : 0.0, log1m_exp_diff,
+        ediff_ratio, emit_first, emit_last, emit_mid);
   };
   if constexpr (ScalarY) {
     const int c = y[0];
     double dc1 = 0.0, dc2 = 0.0;
     for (int64_t j = 0; j < m; ++j) {
-      const int p2 =
-          (c == n_classes) ? static_cast<int>(j) : static_cast<int>(m + j);
+      const int p2 = (c == 1)           ? 0
+                     : (c == n_classes) ? static_cast<int>(j)
+                                        : static_cast<int>(m + j);
       accum_row(
           c, static_cast<int>(j), p2,
           [&](double d2) {
@@ -508,17 +543,10 @@ double ordered_logistic_loop(
     const double lp_blk = ordered_logistic_eval_tile<NeedGrad, ScalarY>(
         loc, y, base, end, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio,
         d_loc, dst_cuts);
-    if (use_comp) {
-      two_sum_finite_into(logp_sum, lp_blk, logp_err);
-      if constexpr (NeedGrad)
-        for (int64_t k = 0; k < n_cuts; ++k)
-          two_sum_finite_into(cut_sum[k], cut_chunk[k], cut_err[k]);
-    } else {
-      logp_sum += lp_blk;
-    }
+    accum_comp_step<NeedGrad>(logp_sum, logp_err, lp_blk, use_comp, n_cuts,
+                              cut_sum, cut_chunk, cut_err);
   }
-  return (use_comp && std::isfinite(logp_sum)) ? (logp_sum + logp_err)
-                                               : logp_sum;
+  return finalize_comp(logp_sum, logp_err, use_comp);
 }
 
 // Precompute interior cutpoint terms once for ordered_logistic_core and
@@ -543,51 +571,8 @@ void ordered_logistic_prep_cuts(const double* cut, int64_t n_cuts,
   }
 }
 
-double ordered_logistic_core_with_bufs(
-    const double* loc, const int* y, int64_t N, bool scalar_y,
-    const double* cut, int64_t n_cuts, double* d_loc, double* d_cuts,
-    double* log1m_exp_diff, double* ediff_tbl, double* ediff_ratio,
-    double* cut_sum, double* cut_err, double* cut_chunk) {
-  const bool need_grad = d_loc != nullptr;
-  ordered_logistic_prep_cuts(cut, n_cuts, log1m_exp_diff, ediff_tbl,
-                             ediff_ratio);
-  const bool use_comp = N > kPairwiseBlock;
-  if (need_grad) {
-    std::fill_n(cut_sum, static_cast<std::size_t>(n_cuts), 0.0);
-    if (use_comp) std::fill_n(cut_err, static_cast<std::size_t>(n_cuts), 0.0);
-  }
-  auto dispatch = [&](auto ng) {
-    constexpr bool kNg = decltype(ng)::value;
-    return scalar_y
-               ? ordered_logistic_loop<kNg, true>(
-                     loc, y, N, use_comp, cut, n_cuts, log1m_exp_diff,
-                     ediff_tbl, ediff_ratio, d_loc, cut_sum, cut_err, cut_chunk)
-               : ordered_logistic_loop<kNg, false>(
-                     loc, y, N, use_comp, cut, n_cuts, log1m_exp_diff,
-                     ediff_tbl, ediff_ratio, d_loc, cut_sum, cut_err,
-                     cut_chunk);
-  };
-  const double logp =
-      need_grad ? dispatch(std::true_type{}) : dispatch(std::false_type{});
-  if (need_grad && d_cuts != nullptr) {
-    for (int64_t k = 0; k < n_cuts; ++k) {
-      d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
-                      ? (cut_sum[k] + cut_err[k])
-                      : cut_sum[k];
-    }
-  }
-  return logp;
-}
-
 // Single-pass ordered-logistic log-PMF and gradient core shared by
-// ordered_logistic_lpmf_fused and olglm_fwd. Precomputes the n_cuts - 1
-// interior cutpoint terms once using std::expm1 whenever diff > -ln(2)
-// (matching log1m_exp so close cutpoints avoid cancellation), reuses
-// exp(cut[k] - cut[k+1]) to halve exp calls on same-sign interior terms,
-// computes d_loc directly from inv_logit terms, and accumulates logp / d_cuts
-// with chunk-compensated summation for N > kPairwiseBlock. Each chunk of 64
-// observations (of at least kOrderedSpanMin) takes its exps in one exp_span
-// call and its log1ps in one log1p_span call (block_spans.hpp).
+// ordered_logistic_lpmf_fused and olglm_fwd.
 double ordered_logistic_core(const double* loc, const int* y, int64_t N,
                              bool scalar_y, const double* cut, int64_t n_cuts,
                              double* d_loc, double* d_cuts,
@@ -598,15 +583,29 @@ double ordered_logistic_core(const double* loc, const int* y, int64_t N,
   }
   ScratchMark scratch(arena);
   const auto nc = static_cast<std::size_t>(n_cuts);
+  const bool need_grad = d_loc != nullptr;
+  const bool use_comp = N > kPairwiseBlock;
   double* log1m_exp_diff = scratch.alloc<double>(nc);
   double* ediff_tbl = scratch.alloc<double>(nc);
   double* ediff_ratio = scratch.alloc<double>(nc);
-  double* cut_sum = d_loc != nullptr ? scratch.alloc<double>(nc) : nullptr;
-  double* cut_err = d_loc != nullptr ? scratch.alloc<double>(nc) : nullptr;
-  double* cut_chunk = d_loc != nullptr ? scratch.alloc<double>(nc) : nullptr;
-  return ordered_logistic_core_with_bufs(
-      loc, y, N, scalar_y, cut, n_cuts, d_loc, d_cuts, log1m_exp_diff,
-      ediff_tbl, ediff_ratio, cut_sum, cut_err, cut_chunk);
+  double* cut_sum = need_grad ? scratch.alloc<double>(nc) : nullptr;
+  double* cut_err = need_grad ? scratch.alloc<double>(nc) : nullptr;
+  double* cut_chunk = need_grad ? scratch.alloc<double>(nc) : nullptr;
+  ordered_logistic_prep_cuts(cut, n_cuts, log1m_exp_diff, ediff_tbl,
+                             ediff_ratio);
+  if (need_grad) {
+    std::fill_n(cut_sum, nc, 0.0);
+    if (use_comp) std::fill_n(cut_err, nc, 0.0);
+  }
+  const double logp =
+      dispatch_bool2(need_grad, scalar_y, [&](auto ng, auto sy) {
+        return ordered_logistic_loop<decltype(ng)::value, decltype(sy)::value>(
+            loc, y, N, use_comp, cut, n_cuts, log1m_exp_diff, ediff_tbl,
+            ediff_ratio, d_loc, cut_sum, cut_err, cut_chunk);
+      });
+  if (need_grad && d_cuts != nullptr)
+    finalize_cuts(d_cuts, cut_sum, cut_err, n_cuts, use_comp);
+  return logp;
 }
 void ordered_logistic_lpmf_fused(KernelCtx& ctx,
                                  const VectorizedLayout& layout) {
@@ -623,42 +622,27 @@ void ordered_logistic_lpmf_fused(KernelCtx& ctx,
     stanli::checks::check_size_match(function, "Integers", 0, "Locations", 1);
   const Eigen::Map<const Eigen::ArrayXd> lambda_vec(lambda, L);
   const auto yvec = [&] { return std::vector<int>(y, y + n); };
-  const auto cut_vec = [&] {
-    return Eigen::Map<const Eigen::VectorXd>(cut, C);
-  };
-  const auto check_lambda = [&] {
-    if (scalar_lambda)
-      stanli::checks::check_finite(function, "Location parameter", lambda[0]);
-    else
-      stanli::checks::check_finite(function, "Location parameter", lambda_vec);
-  };
   if (!scalar_lambda && n != L)
     stanli::checks::check_consistent_sizes(function, "Integers", yvec(),
                                            "Locations", lambda_vec);
   const bool lambda_ok =
       scalar_lambda ? std::isfinite(lambda[0]) : lambda_vec.isFinite().all();
-  if (!lambda_ok) check_lambda();
+  if (!lambda_ok) {
+    if (scalar_lambda)
+      stanli::checks::check_finite(function, "Location parameter", lambda[0]);
+    else
+      stanli::checks::check_finite(function, "Location parameter", lambda_vec);
+  }
   if (L == 0) {
     zero_ordered(o);
     return;
   }
   const int K = static_cast<int>(C) + 1;
-  bool y_ok = true;
-  for (int64_t i = 0; i < n; ++i) y_ok = y_ok && y[i] >= 1 && y[i] <= K;
-  if (!y_ok)
+  if (!outcomes_in_bounds(y, n, K))
     stanli::checks::check_bounded(function, "Random variable", yvec(), 1, K);
-  bool cuts_ok = true;
-  for (int64_t i = 1; i < C; ++i) cuts_ok = cuts_ok && cut[i] > cut[i - 1];
-  if (C >= 1) cuts_ok = cuts_ok && std::isfinite(cut[0]);
-  if (C >= 2) cuts_ok = cuts_ok && std::isfinite(cut[C - 1]);
-  if (!cuts_ok) {
-    stanli::checks::check_ordered(function, "Cut-points", cut_vec());
-    if (K > 1) {
-      if (K > 2)
-        stanli::checks::check_finite(function, "Final cut-point", cut[K - 2]);
-      stanli::checks::check_finite(function, "First cut-point", cut[0]);
-    }
-  }
+  if (!cuts_ordered_finite(cut, C))
+    check_cuts_ordered_finite(function, CMapV(cut, C), "Final cut-point",
+                              "First cut-point");
   if (n != (scalar_lambda ? 1 : L))
     stanli::checks::check_size_match(function, "Integers", n, "Locations", L);
   const int64_t N = scalar_lambda ? 1 : L;
@@ -699,10 +683,7 @@ void ologistic_bwd(KernelCtx& ctx) { recorded_tail_bwd<2>(ctx); }
                                            "Locations", locations);
   stanli::checks::check_bounded(fn, "Random variable", outcomes, 1, width + 1);
   stanli::checks::check_nonzero_size(fn, "First cutpoint set", cuts);
-  stanli::checks::check_ordered(fn, "Cut-points", cuts);
-  if (width > 1)
-    stanli::checks::check_finite(fn, "Final cut point", cuts(width - 1));
-  stanli::checks::check_finite(fn, "First cut point", cuts(0));
+  check_cuts_ordered_finite(fn, cuts, "Final cut point", "First cut point");
   if (n == 1)
     stanli::checks::check_finite(fn, "Location parameter", locations(0));
   else
@@ -727,16 +708,10 @@ void oprobit_fwd(KernelCtx& ctx) {
   const double* locs = ctx.in[0].data;
   const double* cut = ctx.in[1].data;
   bool ok = width > 0 && layout.n_outcomes > 0 &&
-            (n == 1 || layout.n_outcomes == n || layout.n_outcomes == 1);
-  if (ok) {
-    const int max_y = static_cast<int>(width) + 1;
-    for (int64_t i = 0; i < layout.n_outcomes; ++i)
-      ok = ok && layout.outcomes[i] >= 1 && layout.outcomes[i] <= max_y;
-    for (int64_t k = 1; k < width; ++k) ok = ok && (cut[k] > cut[k - 1]);
-    if (width > 1) ok = ok && std::isfinite(cut[width - 1]);
-    ok = ok && std::isfinite(cut[0]);
-    for (int64_t i = 0; i < n; ++i) ok = ok && std::isfinite(locs[i]);
-  }
+            (n == 1 || layout.n_outcomes == n || layout.n_outcomes == 1) &&
+            outcomes_in_bounds(layout.outcomes, layout.n_outcomes,
+                               static_cast<int>(width) + 1) &&
+            cuts_ordered_finite(cut, width) && all_finite_buf(locs, n);
   if (!ok) oprobit_validate_slow(ctx, layout);
   if (layout.n_outcomes == 0) {
     ctx.out.data[0] = 0.0;
@@ -1306,8 +1281,7 @@ inline bool clglm_tile_pass4_lp_and_da(
   const double* __restrict x = ctx.in[0].data;
   const double* __restrict alpha = ctx.in[1].data;
   const double* __restrict beta = ctx.in[2].data;
-  for (int64_t k = 0; k < classes; ++k)
-    if (__builtin_expect(!std::isfinite(alpha[k]), 0)) return false;
+  if (!all_finite_buf(alpha, classes)) return false;
   const int64_t bc = cols * classes;
   double b_min = beta[0], b_max = beta[0];
   for (int64_t i = 0; i < bc; ++i) {
@@ -1493,18 +1467,10 @@ inline bool clglm_tile_pass4_lp_and_da(
     }
   }
 
-  const double logp = (rows <= kTile || !std::isfinite(logp_sum))
-                          ? logp_sum
-                          : (logp_sum + logp_err);
+  const double logp = finalize_comp(logp_sum, logp_err, rows > kTile);
   if (__builtin_expect(!std::isfinite(logp), 0)) return false;
-  if (want_da) {
-    for (int64_t k = 0; k < classes; ++k)
-      if (__builtin_expect(!std::isfinite(da[k]), 0)) return false;
-  }
-  if (want_db) {
-    for (int64_t i = 0; i < bc; ++i)
-      if (__builtin_expect(!std::isfinite(db[i]), 0)) return false;
-  }
+  if (want_da && !all_finite_buf(da, classes)) return false;
+  if (want_db && !all_finite_buf(db, bc)) return false;
   if (want_da) std::copy_n(da, classes, s.buf[1]);
   if (want_db) std::copy_n(db, bc, s.buf[2]);
   if (need_grad) {
@@ -1718,10 +1684,8 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
     if (need_grad) *s.connected = 0.0;
     return;
   }
-  bool y_ok = true;
-  for (int64_t i = 0; i < layout.n_outcomes; ++i)
-    y_ok = y_ok && y_data[i] >= 1 && y_data[i] <= classes;
-  if (!y_ok) [[unlikely]] {
+  if (!outcomes_in_bounds(y_data, layout.n_outcomes, static_cast<int>(classes)))
+      [[unlikely]] {
     std::vector<int> y_vec = make_y_vec();
     with_glm_integer(y_vec, scalar_y, [&](const auto& outcome) {
       stanli::checks::check_bounded(fn, "categorical outcome out of support",
@@ -1769,11 +1733,7 @@ void clglm_direct_fwd(KernelCtx& ctx, TailSink& s, const GlmLayout& layout,
     const int yi = (scalar_y ? y_data[0] : y_data[i]) - 1;
     logp += lin(row_vec ? 0 : i, yi);
   }
-  if (!std::isfinite(logp)) {
-    stanli::checks::check_finite(fn, "Weight vector", beta_val);
-    stanli::checks::check_finite(fn, "Intercept", alpha_val);
-    stanli::checks::check_finite(fn, "Matrix of independent variables", x_val);
-  }
+  if (!std::isfinite(logp)) clglm_check_finite(ctx, rows, cols);
   if (need_grad) {
     const double scale = row_vec ? static_cast<double>(N_instances) : 1.0;
     if (cols > 0 && (active_mask & 1u)) {
@@ -1883,13 +1843,7 @@ void clglm_fwd(KernelCtx& ctx) {
     stanli::checks::check_bounded(fn, "Vector of dependent variables", outcome,
                                   1, N_classes);
   });
-  stanli::checks::check_ordered(fn, "Cut-points", cuts_d);
-  if (N_classes > 1) {
-    if (N_classes > 2)
-      stanli::checks::check_finite(fn, "Final cut-point",
-                                   cuts_d[N_classes - 2]);
-    stanli::checks::check_finite(fn, "First cut-point", cuts_d[0]);
-  }
+  check_cuts_ordered_finite(fn, cuts_d, "Final cut-point", "First cut-point");
   if (N_instances == 0 || n_cuts == 0 || (propto && active_mask == 0)) {
     if (need_grad) *s.connected = 0.0;
     ctx.out.data[0] = 0.0;
@@ -2040,27 +1994,15 @@ constexpr double kOlglmLocationScratch = 2.0;
     if (tile_grad && use_comp) std::fill_n(cut_chunk, nc, 0.0);
     double* __restrict dst_cuts = (tile_grad && use_comp) ? cut_chunk : cut_sum;
     const int* __restrict yt = scalar_y ? y : (y + r0);
-    auto eval_step2 = [&](auto ng, auto sy) {
-      constexpr bool kNg = decltype(ng)::value;
-      constexpr bool kSy = decltype(sy)::value;
-      return ordered_logistic_eval_tile<kNg, kSy>(
-          loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_tbl, ediff_ratio,
-          kNg ? dloc_tile : nullptr, kNg ? dst_cuts : nullptr);
-    };
     const double lp_blk =
-        tile_grad
-            ? (scalar_y ? eval_step2(std::true_type{}, std::true_type{})
-                        : eval_step2(std::true_type{}, std::false_type{}))
-            : (scalar_y ? eval_step2(std::false_type{}, std::true_type{})
-                        : eval_step2(std::false_type{}, std::false_type{}));
-    if (use_comp) {
-      two_sum_finite_into(logp_sum, lp_blk, logp_err);
-      if (tile_grad)
-        for (int64_t k = 0; k < n_cuts; ++k)
-          two_sum_finite_into(cut_sum[k], cut_chunk[k], cut_err[k]);
-    } else {
-      logp_sum += lp_blk;
-    }
+        dispatch_bool2(tile_grad, scalar_y, [&](auto ng, auto sy) {
+          constexpr bool kNg = decltype(ng)::value;
+          return ordered_logistic_eval_tile<kNg, decltype(sy)::value>(
+              loc, yt, 0, m, cut, n_cuts, log1m_exp_diff, ediff_tbl,
+              ediff_ratio, kNg ? dloc_tile : nullptr, kNg ? dst_cuts : nullptr);
+        });
+    accum_comp_step<true>(logp_sum, logp_err, lp_blk, use_comp,
+                          tile_grad ? n_cuts : 0, cut_sum, cut_chunk, cut_err);
 
     // Step 3: accumulate d_beta = X^T * dloc while tile is hot in L1.
     if (want_dbeta)
@@ -2068,17 +2010,12 @@ constexpr double kOlglmLocationScratch = 2.0;
                                            db_buf);
   }
 
-  logp_out =
-      (use_comp && std::isfinite(logp_sum)) ? (logp_sum + logp_err) : logp_sum;
+  logp_out = finalize_comp(logp_sum, logp_err, use_comp);
   const int64_t conn_off = ctx.in[0].len + ctx.in[1].len + ctx.in[2].len;
   if (want_dbeta) std::copy_n(db_buf, cols, ctx.scratch + ctx.in[0].len);
-  if (want_dcuts) {
-    double* d_cuts = ctx.scratch + ctx.in[0].len + ctx.in[1].len;
-    for (int64_t k = 0; k < n_cuts; ++k)
-      d_cuts[k] = (use_comp && std::isfinite(cut_sum[k]))
-                      ? (cut_sum[k] + cut_err[k])
-                      : cut_sum[k];
-  }
+  if (want_dcuts)
+    finalize_cuts(ctx.scratch + ctx.in[0].len + ctx.in[1].len, cut_sum, cut_err,
+                  n_cuts, use_comp);
   if (!values_only(ctx) && ctx.scratch != nullptr)
     ctx.scratch[conn_off] = tile_grad ? kOlglmLocationScratch : 0.0;
   return true;
@@ -2105,13 +2042,8 @@ void olglm_fwd(KernelCtx& ctx) {
   }
   const int* y = ctx.idata;
   const double* cut = ctx.in[2].data;
-  const int n_classes = static_cast<int>(n_cuts) + 1;
-  bool ok = true;
-  for (int64_t i = 0; i < n_y; ++i) ok = ok && y[i] >= 1 && y[i] <= n_classes;
-  for (int64_t k = 1; k < n_cuts; ++k) ok = ok && (cut[k] > cut[k - 1]);
-  if (n_cuts > 1) ok = ok && std::isfinite(cut[n_cuts - 1]);
-  ok = ok && std::isfinite(cut[0]);
-  if (!ok) {
+  if (!outcomes_in_bounds(y, n_y, static_cast<int>(n_cuts) + 1) ||
+      !cuts_ordered_finite(cut, n_cuts)) {
     olglm_slow(ctx, layout);
     return;
   }

@@ -767,44 +767,36 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     enum : uint32_t { kEmpty = UINT32_MAX };
     std::vector<std::pair<uint32_t, int32_t>> slots;
     size_t count = 0;
-
     explicit FlatTileMap(size_t expected) {
       size_t cap = 16;
       while (cap < expected * 2) cap <<= 1;
       slots.assign(cap, {kEmpty, -1});
     }
-
-    static size_t mix(uint32_t k) {
-      k ^= k >> 16;
-      k *= 0x7feb352du;
-      k ^= k >> 15;
-      k *= 0x846ca68bu;
-      k ^= k >> 16;
-      return k;
-    }
-
     static size_t find_slot(const std::vector<std::pair<uint32_t, int32_t>>& s,
                             uint32_t k) {
+      uint32_t h = k;
+      h ^= h >> 16;
+      h *= 0x7feb352du;
+      h ^= h >> 15;
+      h *= 0x846ca68bu;
+      h ^= h >> 16;
       const size_t mask = s.size() - 1;
-      size_t i = mix(k) & mask;
+      size_t i = h & mask;
       while (s[i].first != kEmpty && s[i].first != k) i = (i + 1) & mask;
       return i;
     }
-
-    void rehash(size_t new_cap) {
-      std::vector<std::pair<uint32_t, int32_t>> next(new_cap, {kEmpty, -1});
-      for (const auto& kv : slots)
-        if (kv.first != kEmpty) next[find_slot(next, kv.first)] = kv;
-      slots.swap(next);
-    }
-
     int32_t get(uint32_t k) const {
-      const size_t i = find_slot(slots, k);
-      return slots[i].first == kEmpty ? -1 : slots[i].second;
+      const auto& slot = slots[find_slot(slots, k)];
+      return slot.first == kEmpty ? -1 : slot.second;
     }
-
     void set(uint32_t k, int32_t val) {
-      if ((count + 1) * 2 > slots.size()) rehash(slots.size() * 2);
+      if ((count + 1) * 2 > slots.size()) {
+        std::vector<std::pair<uint32_t, int32_t>> next(slots.size() * 2,
+                                                       {kEmpty, -1});
+        for (const auto& kv : slots)
+          if (kv.first != kEmpty) next[find_slot(next, kv.first)] = kv;
+        slots.swap(next);
+      }
       auto& slot = slots[find_slot(slots, k)];
       if (slot.first == kEmpty) ++count;
       slot = {k, val};
@@ -861,8 +853,23 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     if (cur_mask.slot >= 0) p.shadow_mask[sw] = cur_mask;
     return p.shadow0 + (int32_t)sw++;
   };
-  const auto callout_of = [](const BlockCalloutInfo* info) -> const void* {
-    return stanli_jit_default_fns()[info->jit_fn_id];
+  const auto push_nonfinite_chk = [&](int32_t a, uint8_t flag) {
+    Instr chk{};
+    chk.k = K::RejectNonFinite;
+    chk.a = a;
+    chk.flag = flag;
+    p.code.push_back(chk);
+  };
+  const auto set_callout = [](Instr& I, OpKind kind, uint16_t sub,
+                              uint32_t aux = 0, bool req_aux0 = false) {
+    if (const auto* info = find_block_callout(kind, sub, aux);
+        info && (!req_aux0 || !info->for_block_req_aux0 || aux == 0))
+      I.callout = stanli_jit_default_fns()[info->jit_fn_id];
+  };
+  const auto is_affine_iv = [&](ValueId v) {
+    for (const auto& af : plan.affine_iv)
+      if (af.val == v.v && !af.wrapped) return uint8_t{1};
+    return uint8_t{0};
   };
 
   // `pure`: an op of an If's value region, which never calls out.
@@ -895,17 +902,9 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.aux = x.aux;
         I.lane = reinterpret_cast<void (*)()>(blk::kUnaryLoops[(size_t)u]);
         if (!pure) {
-          if (u == UnaryOp::Phi || u == UnaryOp::InvPhi) {
-            Instr chk{};
-            chk.k = K::RejectNonFinite;
-            chk.a = I.a;
-            chk.flag = u == UnaryOp::Phi ? 0 : 2;
-            p.code.push_back(chk);
-          }
-          if (const auto* info =
-                  find_block_callout(OpKind::Unary, x.sub, x.aux);
-              info && (!info->for_block_req_aux0 || x.aux == 0))
-            I.callout = callout_of(info);
+          if (u == UnaryOp::Phi || u == UnaryOp::InvPhi)
+            push_nonfinite_chk(I.a, u == UnaryOp::Phi ? 0 : 2);
+          set_callout(I, OpKind::Unary, x.sub, x.aux, true);
         }
         break;
       }
@@ -916,42 +915,29 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         I.b = operand(in(1));
         I.y = out(0);
         I.lane = reinterpret_cast<void (*)()>(blk::kBinaryLoops[x.sub]);
-        if (!pure)
-          if (const auto* info = find_block_callout(OpKind::Binary, x.sub))
-            I.callout = callout_of(info);
+        if (!pure) set_callout(I, OpKind::Binary, x.sub);
         break;
       case OpKind::Ternary:
-        if ((TernaryOp)x.sub == TernaryOp::LogMix) {
-          if (!pure) {
-            for (int k = 0; k < 3; ++k) {
-              Instr chk{};
-              chk.k = K::RejectNonFinite;
-              chk.a = operand(in(k));
-              chk.flag = k == 0 ? 2 : 0;  // theta outside [0,1] or NaN inputs
-              p.code.push_back(chk);
-            }
-          }
-          I.k = K::LogMix;
-          I.a = operand(in(0));
-          I.b = operand(in(1));
-          I.c = operand(in(2));
-          I.y = out(0);
-          I.lane = reinterpret_cast<void (*)()>(&blk::log_mix_loop);
-          if (!pure)
-            if (const auto* info = find_block_callout(OpKind::Ternary, x.sub))
-              I.callout = callout_of(info);
-          break;
-        }
-        I.k = K::Fma;
         I.a = operand(in(0));
         I.b = operand(in(1));
         I.c = operand(in(2));
         I.y = out(0);
-        I.flag = (x.aux & kFmaContracted)
-                     ? (uint8_t)(((x.aux & kFmaNegProduct) ? 1 : 0) |
-                                 ((x.aux & kFmaNegAddend) ? 2 : 0))
-                     : (uint8_t)4;  // explicit fma: one rounding
-
+        if ((TernaryOp)x.sub == TernaryOp::LogMix) {
+          if (!pure) {
+            push_nonfinite_chk(I.a, 2);
+            push_nonfinite_chk(I.b, 0);
+            push_nonfinite_chk(I.c, 0);
+          }
+          I.k = K::LogMix;
+          I.lane = reinterpret_cast<void (*)()>(&blk::log_mix_loop);
+          if (!pure) set_callout(I, OpKind::Ternary, x.sub);
+        } else {
+          I.k = K::Fma;
+          I.flag = (x.aux & kFmaContracted)
+                       ? (uint8_t)(((x.aux & kFmaNegProduct) ? 1 : 0) |
+                                   ((x.aux & kFmaNegAddend) ? 2 : 0))
+                       : (uint8_t)4;  // explicit fma: one rounding
+        }
         break;
       case OpKind::Cmp:
         I.k = K::Cmp;
@@ -977,62 +963,44 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
         break;
       }
       case OpKind::Extract:
-        if (pure) {
-          ok = false;
-          return;
-        }
+        if (pure) return (void)(ok = false);
         I.k = K::Extract;
         I.v = in(0).v;
         I.a = operand(in(1));
         I.y = out(0);
-        // An index that is the induction variable plus a constant reads
-        // consecutive elements.
-        for (const auto& af : plan.affine_iv)
-          if (af.val == in(1).v && !af.wrapped) I.flag = 1;
+        I.flag = is_affine_iv(in(1));
         break;
       case OpKind::CheckIndex:
-        if (pure) {
-          ok = false;
-          return;
-        }
+        if (pure) return (void)(ok = false);
         I.k = K::CheckIndex;
         I.a = operand(in(0));
         I.aux = x.aux;
         I.y = out(0);
         break;
       case OpKind::If: {
-        if (pure) {
-          ok = false;
-          return;
-        }
+        if (pure) return (void)(ok = false);
         const int32_t cond = operand(in(0));
         if (x.n_out == 0) {
-          bool is_rej = false;
-          bool reject_on_true = true;
           for (const auto& ri : plan.reject_ifs)
             if (ri.op_idx == oi.v) {
-              is_rej = true;
-              reject_on_true = ri.reject_on_true;
-              break;
+              I.k = K::Reject;
+              I.a = cond;
+              I.flag = ri.reject_on_true ? 1 : 0;
+              p.code.push_back(I);
+              return;
             }
-          if (is_rej) {
-            I.k = K::Reject;
-            I.a = cond;
-            I.flag = reject_on_true ? 1 : 0;
-            break;
-          }
           // Non-nested active If: emit IfBegin/IfEnd per non-empty arm.
           const int32_t slot = get_if_slot(cond);
           const blk::Prog::MaskRef saved = cur_mask;
           for (int r = 0; r < 2; ++r) {
             const auto& rops = m.regions[x.first_region + r].ops;
             if (rops.empty()) continue;
+            const size_t beg_idx = p.code.size();
             Instr beg{};
             beg.k = K::IfBegin;
             beg.a = cond;
             beg.flag = (uint8_t)r;  // 0: then (cond != 0), 1: else (cond == 0)
             beg.d = slot;
-            const size_t beg_idx = p.code.size();
             p.code.push_back(beg);
             cur_mask = {slot, (uint8_t)(r == 0 ? 1 : 0)};
             for (OpId roi : rops) self(roi, false, self);
@@ -1046,7 +1014,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
           return;
         }
         OpId yield[2];
-        for (int r = 0; r < 2; ++r) {
+        for (int r = 0; r < 2; ++r)
           for (OpId roi : m.regions[x.first_region + r].ops) {
             if (m.op(roi).kind == OpKind::Yield) {
               yield[r] = roi;
@@ -1054,11 +1022,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             }
             self(roi, true, self);
           }
-        }
-        if (!yield[0].valid() || !yield[1].valid()) {
-          ok = false;
-          return;
-        }
+        if (!yield[0].valid() || !yield[1].valid()) return (void)(ok = false);
         const Op yt = m.op(yield[0]), ye = m.op(yield[1]);
         for (int k = 0; k < x.n_out; ++k) {
           Instr S{};
@@ -1121,8 +1085,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             I.a = operand(in(1));
             I.b = operand(in(2));
             I.aux = (x.flags & kCompensated) ? 1u : 0u;
-            for (const auto& af : plan.affine_iv)
-              if (af.val == in(2).v && !af.wrapped) I.flag = 1;
+            I.flag = is_affine_iv(in(2));
             p.has_index = true;
             break;
           case AdjMode::UnaryRule: {
@@ -1157,29 +1120,23 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
             break;
           }
           case AdjMode::TernaryRule:
-            if ((TernaryOp)(x.aux & 0xFFFFu) == TernaryOp::LogMix) {
-              I.k = K::AccLogMix;
-              I.a = operand(in(3));
-              I.b = operand(in(4));
-              I.c = operand(in(5));
-              I.d = operand(in(6));
-              // Seed tile index stored in I.y (unused on AccLogMix).
-              I.y = operand(in(7));
-              I.da = ((x.aux >> 16) & 1u) ? dst(in(0), false) : p.sink;
-              I.db = ((x.aux >> 17) & 1u) ? dst(in(1), false) : p.sink;
-              I.dc = ((x.aux >> 18) & 1u) ? dst(in(2), false) : p.sink;
-              I.lane = reinterpret_cast<void (*)()>(&blk::log_mix_pb_loop);
-              break;
-            }
-            I.k = K::AccTernary;
             I.a = operand(in(3));
             I.b = operand(in(4));
-            I.c = operand(in(7));
             I.da = ((x.aux >> 16) & 1u) ? dst(in(0), false) : p.sink;
             I.db = ((x.aux >> 17) & 1u) ? dst(in(1), false) : p.sink;
             I.dc = ((x.aux >> 18) & 1u) ? dst(in(2), false) : p.sink;
-            I.flag = (uint8_t)(((x.aux & kRuleNegProduct) ? 1 : 0) |
-                               ((x.aux & kRuleNegAddend) ? 2 : 0));
+            if ((TernaryOp)(x.aux & 0xFFFFu) == TernaryOp::LogMix) {
+              I.k = K::AccLogMix;
+              I.c = operand(in(5));
+              I.d = operand(in(6));
+              I.y = operand(in(7));  // seed tile (unused on AccLogMix)
+              I.lane = reinterpret_cast<void (*)()>(&blk::log_mix_pb_loop);
+            } else {
+              I.k = K::AccTernary;
+              I.c = operand(in(7));
+              I.flag = (uint8_t)(((x.aux & kRuleNegProduct) ? 1 : 0) |
+                                 ((x.aux & kRuleNegAddend) ? 2 : 0));
+            }
             break;
           default:
             ok = false;
@@ -1259,14 +1216,8 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   std::vector<Instr> kept;
   int if_depth = 0;
   for (const Instr& I : p.code) {
-    if (I.k == K::IfBegin) {
-      ++if_depth;
-      std::fill(state.begin(), state.end(), kUnknown);
-      kept.push_back(I);
-      continue;
-    }
-    if (I.k == K::IfEnd) {
-      if (if_depth > 0) --if_depth;
+    if (I.k == K::IfBegin || I.k == K::IfEnd) {
+      if_depth += I.k == K::IfBegin ? 1 : (if_depth > 0 ? -1 : 0);
       std::fill(state.begin(), state.end(), kUnknown);
       kept.push_back(I);
       continue;
@@ -1319,16 +1270,15 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   const auto dead = [&](int32_t t) { return is_cell(t) && !read[t - cell0]; };
   p.code.clear();
   for (Instr I : kept) {
-    if ((I.k == K::AdjZero || I.k == K::AccLp || I.k == K::AccAdd ||
-         I.k == K::AccSelect) &&
-        dead(I.da))
+    if (((I.k == K::AdjZero || I.k == K::AccLp || I.k == K::AccAdd ||
+          I.k == K::AccSelect) &&
+         dead(I.da)) ||
+        (I.k == K::Copy && dead(I.y)))
       continue;
-    if (I.k == K::Copy && dead(I.y)) continue;
     if (I.k == K::AccUnary || I.k == K::AccBinary || I.k == K::AccTernary ||
         I.k == K::AccLogMix) {
-      if (dead(I.da)) I.da = p.sink;
-      if (dead(I.db)) I.db = p.sink;
-      if (dead(I.dc)) I.dc = p.sink;
+      for (int32_t* d : {&I.da, &I.db, &I.dc})
+        if (dead(*d)) *d = p.sink;
       if (I.da == p.sink && (I.k == K::AccUnary || I.db == p.sink) &&
           ((I.k != K::AccTernary && I.k != K::AccLogMix) || I.dc == p.sink))
         continue;
@@ -1341,6 +1291,9 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
   // Values that only a reject's message reads (the If's region, which a
   // tile never runs: a failing lane replays the trips scalar) are dead here.
   // Ops that may fail stay.
+  const auto is_data_op = [](const Instr& I) {
+    return I.k != K::IfBegin && I.k != K::IfEnd && I.k != K::AccLogMix;
+  };
   const auto for_each_read = [](const Instr& I, auto&& fn) {
     if (I.k == K::IfBegin) {
       if (I.a >= 0) fn(I.a);
@@ -1359,25 +1312,22 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     code.resize(w);
   };
   {
-    std::vector<uint8_t> live((size_t)nt, 0);
+    std::vector<uint8_t> live((size_t)nt, 0), keep(p.code.size(), 1);
     for (int32_t t : p.target_tiles) live[t] = 1;
-    std::vector<uint8_t> keep(p.code.size(), 1);
     for (size_t i = p.code.size(); i-- > 0;) {
       const Instr& I = p.code[i];
       const bool pure = I.k == K::Unary || I.k == K::Binary || I.k == K::Fma ||
                         I.k == K::LogMix || I.k == K::Cmp || I.k == K::Select ||
                         I.k == K::Bool || (I.k == K::Copy && I.y < cell0);
-      if (pure && !live[I.y]) {
+      if (pure && !live[I.y])
         keep[i] = 0;
-        continue;
-      }
-      for_each_read(I, [&](int32_t t) { live[t] = 1; });
+      else
+        for_each_read(I, [&](int32_t t) { live[t] = 1; });
     }
     compact_code(p.code, keep);
   }
   // The finiteness check lowers to Or(Eq(fabs(x), +inf), Ne(x, x)) feeding a
   // reject; it fails exactly when !isfinite(x), which one pass over x tests.
-  // The four ops go when nothing else reads what they write.
   {
     std::vector<int32_t> uses((size_t)nt, 0);
     for (const Instr& I : p.code)
@@ -1385,23 +1335,24 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
     for (int32_t t : p.target_tiles) ++uses[t];
     const auto def_of = [&](size_t before, int32_t t) -> int64_t {
       for (size_t j = before; j-- > 0;)
-        if (p.code[j].k != K::AccLogMix && p.code[j].k != K::IfBegin &&
-            p.code[j].k != K::IfEnd && p.code[j].y == t)
-          return (int64_t)j;
+        if (is_data_op(p.code[j]) && p.code[j].y == t) return (int64_t)j;
       return -1;
+    };
+    const auto is_ne_self = [&](int64_t j) {
+      return j >= 0 && p.code[j].k == K::Cmp &&
+             p.code[j].flag == (uint8_t)CmpOp::Ne && p.code[j].a == p.code[j].b;
     };
     const auto is_inf_const = [&](int32_t t) {
       constexpr double inf = std::numeric_limits<double>::infinity();
       for (const auto& c : p.consts)
         if (c.tile == t) return c.c == inf;
-      for (const auto& sp : p.splats) {
-        if (sp.tile != t) continue;
-        for (OpId coi : m.region(fn.body).ops) {
-          const Op def = m.op(coi);
-          if (def.n_out == 1 && m.out(def, 0).v == sp.v)
-            return def.kind == OpKind::Const && m.pool[def.aux] == inf;
-        }
-      }
+      for (const auto& sp : p.splats)
+        if (sp.tile == t)
+          for (OpId coi : m.region(fn.body).ops) {
+            const Op def = m.op(coi);
+            if (def.n_out == 1 && m.out(def, 0).v == sp.v)
+              return def.kind == OpKind::Const && m.pool[def.aux] == inf;
+          }
       return false;
     };
     std::vector<uint8_t> keep(p.code.size(), 1);
@@ -1409,10 +1360,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       Instr& R = p.code[i];
       if (R.k != K::Reject || R.flag != 1 || uses[R.a] != 1) continue;
       const int64_t io = def_of(i, R.a);
-      if (io >= 0 && p.code[io].k == K::Cmp &&
-          p.code[io].flag == (uint8_t)CmpOp::Ne &&
-          p.code[io].a == p.code[io].b) {
-        // Ne(x, x) alone: fail on NaN only.
+      if (is_ne_self(io)) {
         keep[io] = 0;
         uses[p.code[io].a] -= 1;
         R.k = K::RejectNonFinite;
@@ -1424,11 +1372,6 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
           p.code[io].sub != (uint16_t)BinaryOp::Or || p.code[io].callout)
         continue;
       int64_t ie = def_of(io, p.code[io].a), in = def_of(io, p.code[io].b);
-      const auto is_ne_self = [&](int64_t j) {
-        return j >= 0 && p.code[j].k == K::Cmp &&
-               p.code[j].flag == (uint8_t)CmpOp::Ne &&
-               p.code[j].a == p.code[j].b;
-      };
       if (is_ne_self(ie)) std::swap(ie, in);
       if (!is_ne_self(in) || ie < 0) continue;
       const Instr& E = p.code[ie];
@@ -1439,30 +1382,26 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       const int64_t ia = def_of(ie, E.a);
       if (ia < 0 || p.code[ia].k != K::Unary ||
           p.code[ia].sub != (uint16_t)UnaryOp::Fabs || p.code[ia].callout ||
-          p.code[ia].a != p.code[in].a)
-        continue;
-      const int32_t x = p.code[in].a;
-      if (uses[p.code[io].a] != 1 || uses[p.code[io].b] != 1 || uses[E.a] != 1)
+          p.code[ia].a != p.code[in].a || uses[p.code[io].a] != 1 ||
+          uses[p.code[io].b] != 1 || uses[E.a] != 1)
         continue;
       keep[io] = keep[ie] = keep[in] = keep[ia] = 0;
-      uses[x] -= 2;
+      uses[p.code[in].a] -= 2;
       R.k = K::RejectNonFinite;
-      R.a = x;
+      R.a = p.code[in].a;
       R.flag = 1;
     }
     compact_code(p.code, keep);
   }
-  // A read of a tile that nothing writes later in the block (CheckIndex, and
-  // Copy into a value) may alias it instead of copying.
+  // A read of a tile that nothing writes later in the block may alias it.
   for (size_t i = 0; i < p.code.size(); ++i) {
     Instr& I = p.code[i];
     if (!((I.k == K::Copy && I.y < cell0) || I.k == K::CheckIndex)) continue;
     bool written = false;
     for (size_t j = i + 1; j < p.code.size() && !written; ++j) {
       const Instr& J = p.code[j];
-      written = (J.k != K::IfBegin && J.k != K::IfEnd && J.k != K::AccLogMix &&
-                 J.y == I.a) ||
-                J.da == I.a || J.db == I.a || J.dc == I.a;
+      written = (is_data_op(J) && J.y == I.a) || J.da == I.a || J.db == I.a ||
+                J.dc == I.a;
     }
     if (!written) I.flag = 1;
   }
@@ -1503,9 +1442,7 @@ void compile_block_prog(const Module& m, const Function& fn, const Op& loop,
       for (uint32_t g = 0; g < p.guards.size(); ++g)
         if (((I.guards >> g) & 1u) && !written[p.guards[g].cond])
           off |= 1u << g;
-      if (I.k != K::AccLogMix && I.k != K::IfBegin && I.k != K::IfEnd &&
-          I.y >= 0)
-        written[I.y] = 1;
+      if (is_data_op(I) && I.y >= 0) written[I.y] = 1;
     }
     for (Instr& I : p.code) I.guards &= (uint16_t)~off;
   }
@@ -1619,21 +1556,22 @@ struct ColdCtx {
     return v.v < fn_.val_to_adj_cell.size() &&
            fn_.val_to_adj_cell[v.v] != kNone;
   }
-  double* C_opt(ValueId v) const {
-    if (v.v >= fn_.val_to_adj_cell.size()) return nullptr;
-    const uint32_t cell = fn_.val_to_adj_cell[v.v];
-    if (cell == kNone) return nullptr;
+  uint32_t adj_cell_of(ValueId v) const {
+    return v.v < fn_.val_to_adj_cell.size() ? fn_.val_to_adj_cell[v.v] : kNone;
+  }
+  double* adj_ptr(uint32_t cell) const {
     const int64_t off = fn_.adj_cell_offset[cell];
     return off == 0 ? f_.adj : f_.adj + off;
   }
+  double* C_opt(ValueId v) const {
+    const uint32_t cell = adj_cell_of(v);
+    return cell == kNone ? nullptr : adj_ptr(cell);
+  }
   double* C(ValueId v) const {
-    if (v.v >= fn_.val_to_adj_cell.size()) [[unlikely]]
-      throw std::logic_error("StanLIR: adjoint of a value without a cell");
-    const uint32_t cell = fn_.val_to_adj_cell[v.v];
+    const uint32_t cell = adj_cell_of(v);
     if (cell == kNone) [[unlikely]]
       throw std::logic_error("StanLIR: adjoint of a value without a cell");
-    const int64_t off = fn_.adj_cell_offset[cell];
-    return off == 0 ? f_.adj : f_.adj + off;
+    return adj_ptr(cell);
   }
   double* comp_of(ValueId v) const {
     const uint32_t comp = find_comp_cell(fn_, v);
@@ -1669,8 +1607,7 @@ struct ColdCtx {
     const int n_idx = op.n_in - 2;
     const int64_t size = L(x), lv = L(v);
     if (op.law & kInsertRun) {
-      const int64_t start = checked_index(V(in(op, 1))[0], size);
-      if (lv > size - start) checked_index((double)size, size);
+      const int64_t start = run_start(V(in(op, 1))[0], lv, size);
       if (op.law & kInsertSaveOld) f_.tape.push_f64(V(x) + start, lv);
       if (V(y) != V(x)) std::memcpy(V(y), V(x), (size_t)size * sizeof(double));
       std::memmove(V(y) + start, V(v), (size_t)lv * sizeof(double));
@@ -1727,19 +1664,13 @@ struct ColdCtx {
       ctx.n_in = n;
       const ValueId o0 = out(op, 0);
       ctx.out = Desc{V(o0), L(o0)};
-      if (op.n_out > 1) {
-        const ValueId o1 = out(op, 1);
-        ctx.out2 = Desc{V(o1), L(o1)};
-      } else {
-        ctx.out2 = Desc{nullptr, 0};
-      }
-      ctx.out_adj = 0.0;
+      ctx.out2 =
+          op.n_out > 1 ? Desc{V(out(op, 1)), L(out(op, 1))} : Desc{nullptr, 0};
+      ctx.out_adj = ctx.out2_adj = 0.0;
       ctx.out_adj_vec = Desc{nullptr, 0};
-      ctx.out2_adj = 0.0;
       return;
     }
-    const int n = op.law;
-    const int k_out = (op.n_in - 2 * n) / 2;
+    const int n = op.law, k_out = (op.n_in - 2 * n) / 2;
     for (int k = 0; k < n; ++k) {
       const ValueId orig = in(op, k), val = in(op, n + k);
       ctx.in[k] = Desc{K(val), L(val)};
@@ -1750,13 +1681,9 @@ struct ColdCtx {
     const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
     ctx.out = Desc{V(val0), L(val0)};
     const int64_t l0 = L(out0);
-    if (double* c0 = C_opt(out0)) {
-      ctx.out_adj_vec = Desc{c0, l0};
-      ctx.out_adj = l0 > 0 ? c0[0] : 0.0;
-    } else {
-      ctx.out_adj_vec = Desc{nullptr, l0};
-      ctx.out_adj = 0.0;
-    }
+    double* c0 = C_opt(out0);
+    ctx.out_adj_vec = Desc{c0, l0};
+    ctx.out_adj = (c0 && l0 > 0) ? c0[0] : 0.0;
     if (k_out > 1) {
       const ValueId out1 = in(op, 2 * n + 1), val1 = in(op, 2 * n + k_out + 1);
       ctx.out2 = Desc{V(val1), L(val1)};
@@ -1930,8 +1857,7 @@ struct ColdCtx {
         const double *sv = V(src), *iv = V(idx);
         const int64_t ld = L(dst), ls = L(src);
         if (op.law & kGatherRun) {
-          const int64_t start = checked_index(iv[0], ld);
-          if (ls > ld - start) checked_index((double)ld, ld);
+          const int64_t start = run_start(iv[0], ls, ld);
           for (int64_t n = 0; n < ls; ++n) c(start + n, sv[n]);
           return;
         }
@@ -1976,24 +1902,19 @@ struct ColdCtx {
         const ValueId dst = in(op, 0), xp = in(op, 1);
         double* cx = C(xp);
         const int64_t lv = L(dst), size = L(xp);
+        auto pull = [&](int64_t dk, int64_t at) {
+          cv(dk, cx[at]);
+          cx[at] = 0.0;
+        };
         if (op.law & kInsertRun) {
-          const int64_t start = checked_index(V(in(op, 2))[0], size);
-          if (lv > size - start) checked_index((double)size, size);
-          for (int64_t k = 0; k < lv; ++k) {
-            cv(k, cx[start + k]);
-            cx[start + k] = 0.0;
-          }
+          const int64_t start = run_start(V(in(op, 2))[0], lv, size);
+          for (int64_t k = 0; k < lv; ++k) pull(k, start + k);
         } else if (op.n_in == 3 && m_.type(in(op, 2)).rank >= 1) {
           const ValueId idx = in(op, 2);
-          for (int64_t k = L(idx) - 1; k >= 0; --k) {
-            const int64_t at = checked_index(V(idx)[k], size);
-            cv(lv == 1 ? 0 : k, cx[at]);
-            cx[at] = 0.0;
-          }
+          for (int64_t k = L(idx) - 1; k >= 0; --k)
+            pull(lv == 1 ? 0 : k, checked_index(V(idx)[k], size));
         } else {
-          const int64_t at = flat_index(op, 2, op.n_in - 2, m_.type(xp));
-          cv(0, cx[at]);
-          cx[at] = 0.0;
+          pull(0, flat_index(op, 2, op.n_in - 2, m_.type(xp)));
         }
         return;
       }
@@ -2008,30 +1929,24 @@ struct ColdCtx {
         // The cell is looked up when a lane first routes to it, so a
         // missing cell is an error only then.
         const ValueId dst = in(op, 0), c = in(op, 1), seed = in(op, 2);
-        const int64_t lc = L(c), ld = L(dst);
+        const int64_t lc = L(c), ld = L(dst), len = L(seed);
         const bool want = op.aux != 0;
         const double *cv = V(c), *sv = V(seed);
-        const int64_t len = L(seed);
-        if (!kComp && ld == 1) {  // the plain sum stays in a register
-          double* cd = nullptr;
-          double a = 0.0;
-          for (int64_t n = 0; n < len; ++n)
-            if ((cv[lc == 1 ? 0 : n] != 0.0) == want) {
-              if (!cd) {
-                cd = C(dst);
-                a = cd[0];
-              }
-              a += sv[n];
-            }
-          if (cd) cd[0] = a;
-          return;
-        }
+        double a = 0.0;
         Acc cd{nullptr, nullptr};
+        const bool reg_sum = !kComp && ld == 1;
         for (int64_t n = 0; n < len; ++n)
           if ((cv[lc == 1 ? 0 : n] != 0.0) == want) {
-            if (!cd.c) cd = acc(0);
-            cd(ld == 1 ? 0 : n, sv[n]);
+            if (!cd.c) {
+              cd = acc(0);
+              if (reg_sum) a = cd.c[0];
+            }
+            if (reg_sum)
+              a += sv[n];
+            else
+              cd(ld == 1 ? 0 : n, sv[n]);
           }
+        if (reg_sum && cd.c) cd.c[0] = a;
         return;
       }
       case AdjMode::UnaryRule: {
@@ -2086,11 +2001,12 @@ struct ColdCtx {
           }
           return;
         }
+        if (!act_a && !act_b && !act_c) break;
+        const auto act_acc = [&](int k) -> Acc {
+          return ((op.aux >> (16 + k)) & 1u) ? acc(k) : Acc{nullptr, nullptr};
+        };
         if (kComp) {
-          const Acc none{nullptr, nullptr};
-          const Acc ca = act_a ? acc(0) : none;
-          const Acc cb = act_b ? acc(1) : none;
-          const Acc cc = act_c ? acc(2) : none;
+          const Acc ca = act_acc(0), cb = act_acc(1), cc = act_acc(2);
           const bool neg_p = (op.aux & kRuleNegProduct) != 0;
           const bool neg_c = (op.aux & kRuleNegAddend) != 0;
           const double *av = V(a), *bv = V(b), *sv = V(seed);
@@ -2302,46 +2218,44 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         dispatch_op(
             I, n, full, masked, cur_mask,
             [&] {
-              reinterpret_cast<stanli_jit_block_unary_fn>(const_cast<void*>(
-                  I.callout))(tile(I.a), tile(I.y), (int32_t)n);
+              ((stanli_jit_block_unary_fn) const_cast<void*>(I.callout))(
+                  tile(I.a), tile(I.y), (int32_t)n);
             },
             [&](int64_t l, int64_t len) {
-              reinterpret_cast<blk::UnaryLoop>(I.lane)(
-                  tile(I.a) + l, tile(I.y) + l, len, I.aux);
+              ((blk::UnaryLoop)I.lane)(tile(I.a) + l, tile(I.y) + l, len,
+                                       I.aux);
             });
         break;
       case K::Binary:
         dispatch_op(
             I, n, full, masked, cur_mask,
             [&] {
-              reinterpret_cast<stanli_jit_block_binary_fn>(const_cast<void*>(
-                  I.callout))(tile(I.a), tile(I.b), tile(I.y), (int32_t)n);
+              ((stanli_jit_block_binary_fn) const_cast<void*>(I.callout))(
+                  tile(I.a), tile(I.b), tile(I.y), (int32_t)n);
             },
             [&](int64_t l, int64_t len) {
-              reinterpret_cast<blk::BinaryLoop>(I.lane)(
-                  tile(I.a) + l, tile(I.b) + l, tile(I.y) + l, len);
+              ((blk::BinaryLoop)I.lane)(tile(I.a) + l, tile(I.b) + l,
+                                        tile(I.y) + l, len);
             });
         break;
       case K::LogMix:
         dispatch_op(
             I, n, full, masked, cur_mask,
             [&] {
-              reinterpret_cast<stanli_jit_block_ternary_fn>(
-                  const_cast<void*>(I.callout))(tile(I.a), tile(I.b), tile(I.c),
-                                                tile(I.y), (int32_t)n);
+              ((stanli_jit_block_ternary_fn) const_cast<void*>(I.callout))(
+                  tile(I.a), tile(I.b), tile(I.c), tile(I.y), (int32_t)n);
             },
             [&](int64_t l, int64_t len) {
-              reinterpret_cast<blk::TernaryLoop>(I.lane)(
-                  tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.y) + l,
-                  len);
+              ((blk::TernaryLoop)I.lane)(tile(I.a) + l, tile(I.b) + l,
+                                         tile(I.c) + l, tile(I.y) + l, len);
             });
         break;
       case K::AccLogMix:
         run_masked(n, masked, cur_mask, [&](int64_t l, int64_t len) {
-          reinterpret_cast<blk::TernaryPbLoop>(I.lane)(
-              tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.d) + l,
-              tile(I.y) + l, tile(I.da) + l, tile(I.db) + l, tile(I.dc) + l,
-              len);
+          ((blk::TernaryPbLoop)I.lane)(tile(I.a) + l, tile(I.b) + l,
+                                       tile(I.c) + l, tile(I.d) + l,
+                                       tile(I.y) + l, tile(I.da) + l,
+                                       tile(I.db) + l, tile(I.dc) + l, len);
         });
         break;
       case K::Fma: {
@@ -2349,56 +2263,23 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         const double* __restrict b = tile(I.b);
         const double* __restrict c = tile(I.c);
         double* __restrict y = tile(I.y);
-        auto run = [&](auto fn) {
-          for (int64_t l = 0; l < n; ++l) y[l] = fn(a[l], b[l], c[l]);
-        };
-        if (I.flag == 4)
-          run([](double x, double z, double w) { return std::fma(x, z, w); });
-        else if (I.flag == 0)
-          run([](double x, double z, double w) {
-            return contracted_fma(x, z, w);
-          });
-        else if (I.flag == 1)
-          run([](double x, double z, double w) {
-            return contracted_fma(-x, z, w);
-          });
-        else if (I.flag == 2)
-          run([](double x, double z, double w) {
-            return contracted_fma(x, z, -w);
-          });
-        else
-          run([](double x, double z, double w) {
-            return contracted_fma(-x, z, -w);
-          });
+        if (I.flag == 4) {
+          for (int64_t l = 0; l < n; ++l) y[l] = std::fma(a[l], b[l], c[l]);
+        } else {
+          const bool neg_p = (I.flag & 1) != 0, neg_c = (I.flag & 2) != 0;
+          for (int64_t l = 0; l < n; ++l)
+            y[l] = contracted_fma(neg_p ? -a[l] : a[l], b[l],
+                                  neg_c ? -c[l] : c[l]);
+        }
         break;
       }
       case K::Cmp: {
         const double* __restrict a = tile(I.a);
         const double* __restrict b = tile(I.b);
         double* __restrict y = tile(I.y);
-        auto run = [&](auto pred) {
-          for (int64_t l = 0; l < n; ++l) y[l] = pred(a[l], b[l]) ? 1.0 : 0.0;
-        };
-        switch ((CmpOp)I.flag) {
-          case CmpOp::Lt:
-            run([](double x, double z) { return x < z; });
-            break;
-          case CmpOp::Le:
-            run([](double x, double z) { return x <= z; });
-            break;
-          case CmpOp::Gt:
-            run([](double x, double z) { return x > z; });
-            break;
-          case CmpOp::Ge:
-            run([](double x, double z) { return x >= z; });
-            break;
-          case CmpOp::Eq:
-            run([](double x, double z) { return x == z; });
-            break;
-          default:
-            run([](double x, double z) { return x != z; });
-            break;
-        }
+        const CmpOp cop = (CmpOp)I.flag;
+        for (int64_t l = 0; l < n; ++l)
+          y[l] = cmp_value(cop, a[l], b[l]) ? 1.0 : 0.0;
         break;
       }
       case K::Select: {
@@ -2560,21 +2441,21 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
             I, n, full, masked, cur_mask,
             [&] {
               double* slope = tile(p.scratch);
-              reinterpret_cast<stanli_jit_block_unary_fn>(
-                  const_cast<void*>(I.callout))(tile(I.a), slope, (int32_t)n);
+              ((stanli_jit_block_unary_fn) const_cast<void*>(I.callout))(
+                  tile(I.a), slope, (int32_t)n);
               const double* __restrict t = tile(I.c);
               double* __restrict d = tile(I.da);
               for (int64_t l = 0; l < n; ++l) d[l] += t[l] * slope[l];
             },
             [&](int64_t l, int64_t len) {
-              reinterpret_cast<blk::UnaryPbLoop>(I.lane)(
-                  tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.da) + l,
-                  len, I.aux);
+              ((blk::UnaryPbLoop)I.lane)(tile(I.a) + l, tile(I.b) + l,
+                                         tile(I.c) + l, tile(I.da) + l, len,
+                                         I.aux);
             });
         break;
       case K::AccBinary:
         run_masked(n, masked, cur_mask, [&](int64_t l, int64_t len) {
-          reinterpret_cast<blk::BinaryPbLoop>(I.lane)(
+          ((blk::BinaryPbLoop)I.lane)(
               tile(I.a) + l, tile(I.b) + l, tile(I.c) + l, tile(I.d) + l,
               tile(I.da) + l, tile(I.db) + l, len, I.law);
         });
@@ -2612,25 +2493,13 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         const double* __restrict v = tile(vs ? I.a : I.b);
         const double sc0 = tile(vs ? I.b : I.a)[0];
         double* __restrict y = tile(I.y);
-        auto run = [&](auto op) {
-          if (vs)
-            for (int64_t l = 0; l < n; ++l) y[l] = op(v[l], sc0);
-          else
-            for (int64_t l = 0; l < n; ++l) y[l] = op(sc0, v[l]);
-        };
-        switch ((BinaryOp)I.sub) {
-          case BinaryOp::Add:
-            run([](double x, double z) { return x + z; });
-            break;
-          case BinaryOp::Mul:
-            run([](double x, double z) { return x * z; });
-            break;
-          case BinaryOp::Sub:
-            run([](double x, double z) { return x - z; });
-            break;
-          default:
-            run([](double x, double z) { return x / z; });
-            break;
+        const BinaryOp bop = (BinaryOp)I.sub;
+        for (int64_t l = 0; l < n; ++l) {
+          const double x = vs ? v[l] : sc0, z = vs ? sc0 : v[l];
+          y[l] = bop == BinaryOp::Add   ? (x + z)
+                 : bop == BinaryOp::Mul ? (x * z)
+                 : bop == BinaryOp::Sub ? (x - z)
+                                        : (x / z);
         }
         break;
       }
@@ -2835,9 +2704,8 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
         if (p.has_if_mask && p.target_masks[k].slot >= 0 &&
             !apply_if_mask(p.target_masks[k], tv))
           continue;
-        const double cs = chunk_reduce_64_plain(tv);
         if (!try_combine_chunk(plan.target_adds[k].compensated, tent_lp,
-                               tent_lp_comp, cs)) {
+                               tent_lp_comp, chunk_reduce_64_plain(tv))) {
           ok = false;
           break;
         }
@@ -2855,10 +2723,10 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
           if (!mask_into_tmp(sv, [&](int64_t l) { return msk[l] != 0; }))
             continue;
         }
-        const double* comp = sc.shadows[k].comp;
         auto& tc = sc.tent_cells[sc.shadows[k].tent];
-        const double cs = chunk_reduce_64_plain(sv);
-        if (!try_combine_chunk(comp != nullptr, tc.s, tc.e, cs)) ok = false;
+        if (!try_combine_chunk(sc.shadows[k].comp != nullptr, tc.s, tc.e,
+                               chunk_reduce_64_plain(sv)))
+          ok = false;
       }
       if (ok) {
         if (!plan.target_adds.empty()) {
@@ -3092,12 +2960,16 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
   // 2 = all writers are identical Arg ops, 3 = disqualified.
   std::vector<uint8_t> state(nv, 0);
   std::vector<uint32_t> aux(nv, 0);
+  auto is_const_or_arg = [](const Op& op) {
+    return (op.kind == OpKind::Const || op.kind == OpKind::Arg) &&
+           op.n_out == 1;
+  };
   auto disqualify = [&](ValueId v) {
     if (v.v < nv) state[v.v] = 3;
   };
   for (OpId oi : live_ops) {
     const Op op = m.op(oi);
-    if ((op.kind == OpKind::Const || op.kind == OpKind::Arg) && op.n_out == 1) {
+    if (is_const_or_arg(op)) {
       const ValueId y = m.out(op, 0);
       if (y.v < nv) {
         const uint8_t want = op.kind == OpKind::Const ? 1 : 2;
@@ -3112,10 +2984,9 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
     }
     for (int k = 0; k < op.n_out; ++k) disqualify(m.out(op, k));
   }
-  for (size_t ri = 0; ri < m.regions.size(); ++ri) {
-    if (!seen_reg[ri]) continue;
-    for (ValueId a : m.regions[ri].args) disqualify(a);
-  }
+  for (size_t ri = 0; ri < m.regions.size(); ++ri)
+    if (seen_reg[ri])
+      for (ValueId a : m.regions[ri].args) disqualify(a);
   for (const Function& f : m.functions) {
     for (ValueId p : f.params) disqualify(p);
     for (ValueId r : f.results) disqualify(r);
@@ -3138,8 +3009,7 @@ std::vector<uint8_t> fill_once_ops(const Module& m) {
   std::vector<uint8_t> skip;
   for (OpId oi : live_ops) {
     const Op op = m.op(oi);
-    if ((op.kind != OpKind::Const && op.kind != OpKind::Arg) || op.n_out != 1)
-      continue;
+    if (!is_const_or_arg(op)) continue;
     const ValueId y = m.out(op, 0);
     if (y.v >= nv || (state[y.v] != 1 && state[y.v] != 2)) continue;
     const int64_t len = m.types[y.v].size();
@@ -3252,14 +3122,8 @@ struct DirectEval : ColdCtx {
         const uint32_t d0 = voff(dst[j]), s0 = voff(src[j]);
         if (d0 == s0) continue;
         const int64_t dlen = L(dst[j]);
-        for (size_t k = j + 1; k < n; ++k) {
-          const uint32_t sk = voff(src[k]);
-          const int64_t slen = L(src[k]);
-          if (sk < d0 + dlen && d0 < sk + slen) {
-            overlap = true;
-            break;
-          }
-        }
+        for (size_t k = j + 1; k < n && !overlap; ++k)
+          overlap = ranges_overlap(d0, dlen, voff(src[k]), L(src[k]));
       }
       if (overlap) {
         struct Pair {
@@ -3812,25 +3676,25 @@ struct DirectEval : ColdCtx {
       case OpKind::TapePushBit:
         tape.push_bit(V(in(op, 0))[0] != 0.0);
         return 0;
-      case OpKind::TapePopBit:
-      case OpKind::TapeReadBit: {
-        int64_t& pos =
-            op.kind == OpKind::TapeReadBit ? tape.bit_cursor : tape.bit_top;
-        if (pos < 1) [[unlikely]]
-          throw std::logic_error("StanLIR: bit tape underflow");
-        V(out(op))[0] = tape.bit_at(--pos) ? 1.0 : 0.0;
-        return 0;
-      }
       case OpKind::TapePushTrip:
         tape.push_trip((int64_t)V(in(op, 0))[0]);
         return 0;
+      case OpKind::TapePopBit:
+      case OpKind::TapeReadBit:
       case OpKind::TapePopTrip:
       case OpKind::TapeReadTrip: {
-        int64_t& pos =
-            op.kind == OpKind::TapeReadTrip ? tape.trip_cursor : tape.trip_top;
+        const bool is_bit =
+            op.kind == OpKind::TapePopBit || op.kind == OpKind::TapeReadBit;
+        const bool is_read =
+            op.kind == OpKind::TapeReadBit || op.kind == OpKind::TapeReadTrip;
+        int64_t& pos = is_bit ? (is_read ? tape.bit_cursor : tape.bit_top)
+                              : (is_read ? tape.trip_cursor : tape.trip_top);
         if (pos < 1) [[unlikely]]
-          throw std::logic_error("StanLIR: trip tape underflow");
-        V(out(op))[0] = (double)tape.trips[--pos];
+          throw std::logic_error(is_bit ? "StanLIR: bit tape underflow"
+                                        : "StanLIR: trip tape underflow");
+        --pos;
+        V(out(op))
+        [0] = is_bit ? (tape.bit_at(pos) ? 1.0 : 0.0) : (double)tape.trips[pos];
         return 0;
       }
       default:
@@ -3880,8 +3744,7 @@ struct DirectEval : ColdCtx {
       if (r.len > 0) std::fill(c + r.begin, c + r.begin + r.len, 0.0);
     } else if (op.law & kInsertRun) {
       const int64_t size = L(v), n = (int64_t)op.aux;
-      const int64_t start = checked_index(V(in(op, 1))[0], size);
-      if (n > size - start) checked_index((double)size, size);
+      const int64_t start = run_start(V(in(op, 1))[0], n, size);
       std::fill(c + start, c + start + n, 0.0);
     } else if (op.n_in == 2 && m_.type(in(op, 1)).rank >= 1) {
       const ValueId idx = in(op, 1);
@@ -4173,13 +4036,10 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
   bool shadows_distinct = true;
   for (const auto& sw : cp.plan.shadow_writes) {
     double* cell = f.adj + sw.adj_off;
-    double* comp = nullptr;
-    if (sw.compensated && !fn.comp_cell.empty() &&
-        sw.dst < fn.val_to_adj_cell.size()) {
-      const uint32_t c = fn.val_to_adj_cell[sw.dst];
-      if (c != kNone && c < fn.comp_cell.size() && fn.comp_cell[c] != kNone)
-        comp = f.adj + fn.adj_cell_offset[fn.comp_cell[c]];
-    }
+    const uint32_t comp_c =
+        sw.compensated ? find_comp_cell(fn, ValueId{sw.dst}) : kNone;
+    double* comp =
+        comp_c == kNone ? nullptr : f.adj + fn.adj_cell_offset[comp_c];
     for (const auto& existing : shadows)
       if (existing.cell == cell) shadows_distinct = false;
     shadows.push_back({cell, comp, *cell, comp ? *comp : 0.0, {}});
@@ -4193,9 +4053,11 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
 
   DirectEval eval(m, fn_idx, f, skips, sc, block_cache, &cap);
   int64_t s = 0;
+  auto for_each_idx = [&](auto&& fn) {
+    for (auto& ib : idx_backups) fn(ib);
+  };
   for (; s + 64 <= trip; s += 64) {
-    const double saved_lp = f.lp;
-    const double saved_lp_comp = f.lp_comp;
+    const double saved_lp = f.lp, saved_lp_comp = f.lp_comp;
     for (auto& ts : cap.target_sites) {
       ts.any = false;
       ts.vals.fill(-0.0);
@@ -4205,9 +4067,10 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       sh.saved_e = sh.comp ? *sh.comp : 0.0;
       sh.vals.fill(-0.0);
     }
-    for (auto& ib : idx_backups)
+    for_each_idx([&](IndexBackup& ib) {
       std::memcpy(ib.saved.data(), f.adj + ib.off,
                   (size_t)ib.len * sizeof(double));
+    });
     const auto restore_lp_sh = [&]() {
       f.lp = saved_lp;
       f.lp_comp = saved_lp_comp;
@@ -4217,13 +4080,10 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       }
     };
     const auto restore_idx = [&]() {
-      for (const auto& ib : idx_backups)
+      for_each_idx([&](const IndexBackup& ib) {
         std::memcpy(f.adj + ib.off, ib.saved.data(),
                     (size_t)ib.len * sizeof(double));
-    };
-    const auto restore = [&]() {
-      restore_lp_sh();
-      restore_idx();
+      });
     };
     int64_t failed_at = -1;
     for (int64_t l = 0; l < 64; ++l) {
@@ -4248,7 +4108,8 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
       for (auto& sh : shadows) sh.vals[(size_t)l] = *sh.cell;
     }
     if (failed_at >= 0) {
-      restore();
+      restore_lp_sh();
+      restore_idx();
       f.exception = nullptr;
       return vm_replay_for_body(m, fn_idx, body, f, skips, sc, block_cache,
                                 iv_val, lo, s, failed_at + 1);
@@ -4256,20 +4117,17 @@ int32_t vm_run_chunk_reduce_scalar(const Module& m, uint32_t fn_idx, IrFrame& f,
     restore_lp_sh();
     double tent_lp = f.lp, tent_lp_comp = f.lp_comp;
     bool ok = true;
-    for (const auto& ts : cap.target_sites) {
-      if (!ts.any) continue;
-      const double cs = chunk_reduce_64_plain(ts.vals.data());
-      if (!try_combine_chunk(ts.compensated, tent_lp, tent_lp_comp, cs)) {
-        ok = false;
+    for (const auto& ts : cap.target_sites)
+      if (ts.any &&
+          !(ok = try_combine_chunk(ts.compensated, tent_lp, tent_lp_comp,
+                                   chunk_reduce_64_plain(ts.vals.data()))))
         break;
-      }
-    }
     std::vector<std::pair<double, double>> tent_sh(shadows.size());
     for (size_t k = 0; ok && k < shadows.size(); ++k) {
       const auto& sh = shadows[k];
-      const double cs = chunk_reduce_64_plain(sh.vals.data());
       double ns = sh.saved_s, ne = sh.saved_e;
-      if (!try_combine_chunk(sh.comp != nullptr, ns, ne, cs)) ok = false;
+      ok = try_combine_chunk(sh.comp != nullptr, ns, ne,
+                             chunk_reduce_64_plain(sh.vals.data()));
       tent_sh[k] = {ns, ne};
     }
     if (ok) {
@@ -4407,6 +4265,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   poison_doubles(vals_.data(), vals_.size());
   const auto values = [&](const std::vector<ValueId>& vs) {
     std::vector<CellAt> out;
+    out.reserve(vs.size());
     for (ValueId v : vs)
       out.push_back({(int64_t)m.val_offset[v.v], m.type(v).size()});
     return out;
@@ -4433,50 +4292,29 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     param_vals_ = values(m.functions[io_fn].params);
     result_vals_ = values(m.functions[io_fn].results);
     if (ad.fwdbwd_fn != kNone && adj_zero_ == 0) {
-      // Only allow skipping AdjZero(kAdjZeroPrefix) when the function contains
-      // exactly one such op across all regions, that op is directly at the top
-      // level of the entry region, no preceding top-level op (or anything
-      // nested inside one) may touch adjoint state, and non-overlapping
-      // parameter cells cover every element in [0, single_prefix).
-      auto op_may_touch_adj = [&](auto&& self, const Op& op) -> bool {
-        if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
-            op.kind == OpKind::AdjAccum)
-          return true;
-        if (op.kind == OpKind::CallKernel &&
-            op.sub != (uint16_t)KernelCall::Forward &&
-            op.sub != (uint16_t)KernelCall::ForwardSaveScratch)
-          return true;
-        for (int k = 0; k < op.n_regions; ++k) {
-          for (OpId q : m.region(op.region_id(k)).ops)
-            if (self(self, m.op(q))) return true;
-        }
-        return false;
-      };
-      int64_t prefix_count = 0;
-      auto count_prefixes = [&](auto&& self, RegionId r) -> void {
+      int64_t prefix_count = 0, single_prefix = 0;
+      auto scan = [&](auto&& self, RegionId r, bool check_top) -> bool {
+        bool touched = false;
         for (OpId oi : m.region(r).ops) {
           const Op& op = m.op(oi);
-          if (op.kind == OpKind::AdjZero && (op.law & kAdjZeroPrefix))
-            ++prefix_count;
-          for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
-        }
-      };
-      const RegionId entry_body = m.functions[ad.fwdbwd_fn].body;
-      count_prefixes(count_prefixes, entry_body);
-      int64_t single_prefix = 0;
-      bool safe_top_level = false;
-      if (prefix_count == 1) {
-        for (OpId oi : m.region(entry_body).ops) {
-          const Op& op = m.op(oi);
           if (op.kind == OpKind::AdjZero && (op.law & kAdjZeroPrefix)) {
-            single_prefix = (int64_t)op.aux;
-            safe_top_level = true;
-            break;
+            ++prefix_count;
+            if (check_top && !touched) single_prefix = (int64_t)op.aux;
+            touched = true;
+          } else if (op.kind == OpKind::AdjZero || op.kind == OpKind::AdjRead ||
+                     op.kind == OpKind::AdjAccum ||
+                     (op.kind == OpKind::CallKernel &&
+                      op.sub != (uint16_t)KernelCall::Forward &&
+                      op.sub != (uint16_t)KernelCall::ForwardSaveScratch)) {
+            touched = true;
           }
-          if (op_may_touch_adj(op_may_touch_adj, op)) break;
+          for (int k = 0; k < op.n_regions; ++k)
+            if (self(self, op.region_id(k), false)) touched = true;
         }
-      }
-      if (safe_top_level && single_prefix > 0 &&
+        return touched;
+      };
+      scan(scan, m.functions[ad.fwdbwd_fn].body, true);
+      if (prefix_count == 1 && single_prefix > 0 &&
           single_prefix <= (int64_t)adj_.size()) {
         std::vector<uint8_t> covered((size_t)single_prefix, 0);
         bool overlap = false;
@@ -4484,11 +4322,8 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
         for (const CellAt& p : param_cells_) {
           if (p.off < 0) continue;
           const int64_t end = std::min<int64_t>(p.off + p.len, single_prefix);
-          for (int64_t j = p.off; j < end; ++j) {
-            if (covered[(size_t)j]) {
-              overlap = true;
-              break;
-            }
+          for (int64_t j = p.off; j < end && !overlap; ++j) {
+            overlap = covered[(size_t)j] != 0;
             covered[(size_t)j] = 1;
             ++count;
           }
@@ -4512,15 +4347,17 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   sites_.bind(m, frame_, eval_);
   frame_.multi_sweep = ad.bwd_fn != kNone && m.functions[ad.bwd_fn].multi_sweep;
   std::vector<uint8_t> skip = fill_once_ops(m);
+  auto for_each_live_skip = [&](auto&& fn) {
+    for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi)
+      if (skip[oi]) fn(oi, m.out(m.op(OpId{oi}), 0));
+  };
   if (!skip.empty()) {
     prefill_ = std::make_shared<Prefill>();
     std::vector<uint8_t> filled(m.types.size(), 0);
-    for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
-      if (!skip[oi]) continue;
-      const Op op = m.op(OpId{oi});
-      const ValueId y = m.out(op, 0);
-      if (filled[y.v]) continue;
+    for_each_live_skip([&](uint32_t oi, ValueId y) {
+      if (filled[y.v]) return;
       filled[y.v] = 1;
+      const Op op = m.op(OpId{oi});
       const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
       if (skip[oi] == 1)
         std::memcpy(vals_.data() + off, m.pool.data() + op.aux,
@@ -4532,15 +4369,13 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
         for (uint32_t oj = 0; oj < (uint32_t)skip.size(); ++oj)
           if (skip[oj] == 2 && m.out(m.op(OpId{oj}), 0).v == y.v) skip[oj] = 0;
       }
-    }
+    });
     // Generated code reads values of two or more elements in place.
-    for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
-      if (!skip[oi]) continue;
-      const ValueId y = m.out(m.op(OpId{oi}), 0);
-      if (m.types[y.v].size() < 2) continue;
+    for_each_live_skip([&](uint32_t oi, ValueId y) {
+      if (m.types[y.v].size() < 2) return;
       if (prefill_->source.empty()) prefill_->source.assign(m.types.size(), -1);
       prefill_->source[y.v] = (int32_t)oi;
-    }
+    });
     prefill_->skip = std::move(skip);
     fill_args();
   }
@@ -4555,31 +4390,52 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
         if (!prefill_->skip[oi]) continue;
         const ValueId y = m.out(m.op(OpId{oi}), 0);
         const size_t off = static_cast<size_t>(m.val_offset[y.v]);
-        const size_t len = static_cast<size_t>(m.types[y.v].size());
-        const size_t end = std::min(off + len, keep.size());
-        for (size_t k = off; k < end; ++k) keep[k] = 1;
+        const size_t end = std::min(
+            off + static_cast<size_t>(m.types[y.v].size()), keep.size());
+        std::fill(keep.begin() + (ptrdiff_t)off, keep.begin() + (ptrdiff_t)end,
+                  uint8_t{1});
       }
-      size_t k = 0;
-      while (k < keep.size()) {
+      for (size_t k = 0; k < keep.size();) {
         while (k < keep.size() && keep[k]) ++k;
         const size_t begin = k;
         while (k < keep.size() && !keep[k]) ++k;
         if (k > begin)
-          poison_vals_ranges_.emplace_back(static_cast<int64_t>(begin),
-                                           static_cast<int64_t>(k));
+          poison_vals_ranges_.emplace_back((int64_t)begin, (int64_t)k);
       }
     }
   }
 #endif
 }
 
+inline void rewind_frame_for_sweep(IrFrame& frame,
+                                   SiteStorage& sites) noexcept {
+  if (frame.multi_sweep) {
+    frame.tape.rewind_cursors();
+    sites.rewind_state_stacks();
+  } else {
+    frame.reverse_ready = false;
+  }
+}
+
 #ifdef STANLI_HAVE_POISON_SCRATCH
+inline void poison_val_ranges(double* base,
+                              const std::pair<int64_t, int64_t>* ranges,
+                              size_t n) noexcept {
+  for (size_t i = 0; i < n; ++i)
+    poison_doubles_unchecked(
+        base + ranges[i].first,
+        static_cast<size_t>(ranges[i].second - ranges[i].first));
+}
+
+inline void poison_grad_if_safe(double* dst, const double* src,
+                                size_t n) noexcept {
+  if (dst && !poison_ranges_overlap(dst, n, src, n)) poison_doubles(dst, n);
+}
+
 void InterpRunner::poison_working_vals() noexcept {
   if (!poison_scratch_enabled()) return;
-  double* base = vals_.data();
-  for (const auto& r : poison_vals_ranges_)
-    poison_doubles_unchecked(base + r.first,
-                             static_cast<size_t>(r.second - r.first));
+  poison_val_ranges(vals_.data(), poison_vals_ranges_.data(),
+                    poison_vals_ranges_.size());
 }
 
 void InterpRunner::poison_all_adj() noexcept {
@@ -4689,11 +4545,13 @@ inline void add_seed_cells(double* adj, const CellAt* cells, size_t n,
 
 inline void copy_cell_vals(double* dst, const double* vals, const CellAt* cells,
                            size_t n) noexcept {
-  for (size_t i = 0; i < n; ++i) {
-    const CellAt r = cells[i];
-    copy_values(dst, vals + r.off, r.len);
-    dst += r.len;
-  }
+  store_cell_ranges(dst, vals, cells, n, false);
+}
+
+inline void load_cell_ptrs(double* vals, const CellAt* cells, size_t n,
+                           const double* const* ptrs) noexcept {
+  for (size_t i = 0; i < n; ++i)
+    copy_values(vals + cells[i].off, ptrs[i], cells[i].len);
 }
 
 inline void copy_fn_results(const Module& m, uint32_t fn, const double* vals,
@@ -4788,13 +4646,6 @@ struct FastStateBase {
   const CellAt* param_cells = nullptr;
   size_t n_param_cells = 0;
 
-  void clear_base() noexcept {
-    exec = nullptr;
-    fwd = nullptr;
-    bwd = nullptr;
-    base = nullptr;
-  }
-
   void bind_common(IrFrame* f, EvalState* e, const JitDirect& d,
                    const std::vector<double>& vals_buf,
                    const std::vector<double>& adj_buf, int64_t adj_zero_count,
@@ -4830,12 +4681,8 @@ struct FastStateBase {
   }
 #ifdef STANLI_HAVE_POISON_SCRATCH
   static inline void poison_vals_if_on(const FastStateBase& s) noexcept {
-    if (!poison_scratch_enabled()) return;
-    double* b = s.vals;
-    for (size_t i = 0; i < s.n_poison_vals; ++i)
-      poison_doubles_unchecked(b + s.poison_vals[i].first,
-                               static_cast<size_t>(s.poison_vals[i].second -
-                                                   s.poison_vals[i].first));
+    if (poison_scratch_enabled())
+      poison_val_ranges(s.vals, s.poison_vals, s.n_poison_vals);
   }
   static inline void poison_adj_if_on(const FastStateBase& s) noexcept {
     if (poison_scratch_enabled()) poison_doubles_unchecked(s.adj, s.n_adj);
@@ -4844,8 +4691,7 @@ struct FastStateBase {
                                        double* lp_out, double* grad_out,
                                        size_t n) noexcept {
     if (lp_out) poison_double(*lp_out);
-    if (grad_out && !poison_ranges_overlap(grad_out, n, q, n))
-      poison_doubles(grad_out, n);
+    poison_grad_if_safe(grad_out, q, n);
   }
 #endif
 #endif
@@ -4925,17 +4771,14 @@ struct InterpRunner::FastGradState : FastStateBase {
 };
 
 void InterpRunner::update_fast_grad() {
-  if (fast_grad_) {
-    fast_grad_->clear_base();
-    fast_grad_->fn = FastGradFn{};
-  }
+  if (fast_grad_) *fast_grad_ = FastGradState{};
 #ifdef STANLI_HAS_JIT
-  if (!direct_ || !jit_ || frame_.state_stacks || frame_.multi_sweep) return;
-  if (prefill_ && frame_.data != prefill_->data) return;
-  if (ad_.fwdbwd_fn == kNone &&
-      (ad_.fwd_fn == kNone || ad_.bwd_fn == kNone || !direct_.bwd))
+  if (!direct_ || !jit_ || frame_.state_stacks || frame_.multi_sweep ||
+      (prefill_ && frame_.data != prefill_->data) ||
+      (ad_.fwdbwd_fn == kNone &&
+       (ad_.fwd_fn == kNone || ad_.bwd_fn == kNone || !direct_.bwd)) ||
+      !JitRunner::current(direct_))
     return;
-  if (!JitRunner::current(direct_)) return;
   if (!fast_grad_) fast_grad_ = std::make_shared<FastGradState>();
   FastGradState* s = fast_grad_.get();
   s->bind_common(&frame_, &eval_, direct_, vals_, adj_, adj_zero_, param_vals_,
@@ -4946,30 +4789,27 @@ void InterpRunner::update_fast_grad() {
   s->bind_poison(adj_.size(), static_cast<size_t>(n_total_params_),
                  poison_vals_ranges_);
 #endif
-  s->fn.ctx = s;
   if (ad_.fwdbwd_fn != kNone) {
     bool scalar_ok = param_vals_.size() == param_cells_.size() &&
                      param_vals_.size() <= FastGradState::kMaxInlineScalars;
-    for (size_t i = 0; scalar_ok && i < param_vals_.size(); ++i) {
-      if (param_vals_[i].len != 1 || param_cells_[i].len != 1 ||
-          param_cells_[i].off < 0)
-        scalar_ok = false;
-    }
+    for (size_t i = 0; scalar_ok && i < param_vals_.size(); ++i)
+      scalar_ok = param_vals_[i].len == 1 && param_cells_[i].len == 1 &&
+                  param_cells_[i].off >= 0;
     if (scalar_ok) {
       s->n_scalar = param_vals_.size();
       for (size_t i = 0; i < s->n_scalar; ++i) {
         s->val_offs[i] = param_vals_[i].off;
         s->adj_offs[i] = param_cells_[i].off;
       }
-      s->fn.fn = &FastGradState::joint_scalar<false>;
-      s->fn.fn_neg = &FastGradState::joint_scalar<true>;
+      s->fn = {&FastGradState::joint_scalar<false>,
+               &FastGradState::joint_scalar<true>, s};
     } else {
-      s->fn.fn = &FastGradState::eval_full<false, false>;
-      s->fn.fn_neg = &FastGradState::eval_full<true, false>;
+      s->fn = {&FastGradState::eval_full<false, false>,
+               &FastGradState::eval_full<true, false>, s};
     }
   } else {
-    s->fn.fn = &FastGradState::eval_full<false, true>;
-    s->fn.fn_neg = &FastGradState::eval_full<true, true>;
+    s->fn = {&FastGradState::eval_full<false, true>,
+             &FastGradState::eval_full<true, true>, s};
   }
   s->exec = direct_.exec;
 #endif
@@ -5003,10 +4843,8 @@ struct InterpRunner::FastCallbackState : FastStateBase {
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_vals_if_on(s);
 #endif
-    for (size_t p = 0; p < s.n_plain_param_vals && p < n_inputs; ++p) {
-      const auto& pv = s.plain_param_vals[p];
-      copy_values(vals + pv.off, inputs[p], pv.len);
-    }
+    load_cell_ptrs(vals, s.plain_param_vals,
+                   std::min(s.n_plain_param_vals, n_inputs), inputs);
     const int32_t rc = stanli::call_jit(s.plain, frame, s.base);
     frame->tape.reset();
     if (rc != 0) [[unlikely]]
@@ -5041,10 +4879,7 @@ struct InterpRunner::FastCallbackState : FastStateBase {
 #ifdef STANLI_HAVE_POISON_SCRATCH
       poison_vals_if_on(s);
 #endif
-      for (size_t p = 0; p < s.n_param_vals; ++p) {
-        const auto& pv = s.param_vals[p];
-        copy_values(s.vals + pv.off, inputs[p], pv.len);
-      }
+      load_cell_ptrs(s.vals, s.param_vals, s.n_param_vals, inputs);
       if (stanli::call_jit(s.fwd, frame, s.base) != 0) [[unlikely]]
         s.owner->rethrow_failure();
     }
@@ -5068,16 +4903,12 @@ struct InterpRunner::FastCallbackState : FastStateBase {
 };
 
 void InterpRunner::update_fast_callback() {
-  if (fast_cb_) {
-    fast_cb_->clear_base();
-    fast_cb_->plain = nullptr;
-    fast_cb_->jac = nullptr;
-    fast_cb_->fn = FastCallbackFn{};
-  }
+  if (fast_cb_) *fast_cb_ = FastCallbackState{};
 #ifdef STANLI_HAS_JIT
-  if (!direct_ || !jit_ || frame_.state_stacks) return;
-  if (prefill_ && frame_.data != prefill_->data) return;
-  if (!JitRunner::current(direct_)) return;
+  if (!direct_ || !jit_ || frame_.state_stacks ||
+      (prefill_ && frame_.data != prefill_->data) ||
+      !JitRunner::current(direct_))
+    return;
   const bool has_ad = ad_.fwdbwd_fn == kNone && ad_.fwd_fn != kNone &&
                       ad_.bwd_fn != kNone && direct_.bwd != nullptr;
   const bool has_plain = lp_fn_ != kNone && direct_.plain != nullptr;
@@ -5231,10 +5062,7 @@ double InterpRunner::gradient(const double* params, double lp_adj,
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_working_vals();
   poison_all_adj();
-  if (grad &&
-      !poison_ranges_overlap(grad, static_cast<size_t>(n_total_params_), params,
-                             static_cast<size_t>(n_total_params_)))
-    poison_doubles(grad, static_cast<size_t>(n_total_params_));
+  poison_grad_if_safe(grad, params, static_cast<size_t>(n_total_params_));
 #endif
   load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
                    params);
@@ -5326,15 +5154,7 @@ void InterpRunner::run_backward(const double* seeds, double lp_adj,
   poison_all_adj();
 #endif
   zero_values(adj_.data(), (size_t)adj_zero_);
-  auto rewind_for_sweep = [&]() {
-    if (frame_.multi_sweep) {
-      frame_.tape.rewind_cursors();
-      sites_.rewind_state_stacks();
-    } else {
-      frame_.reverse_ready = false;
-    }
-  };
-  rewind_for_sweep();
+  rewind_frame_for_sweep(frame_, sites_);
   frame_.lp_adj = lp_adj;
   frame_.mode = 0;
   // adj_ is zero here, so each seed adds to its cell: a cell that several
@@ -5374,15 +5194,12 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_working_vals();
 #endif
-  for (size_t p = 0; p < param_vals_.size(); ++p)
-    copy_values(vals_.data() + param_vals_[p].off, io.inputs[p],
-                param_vals_[p].len);
+  load_cell_ptrs(vals_.data(), param_vals_.data(), param_vals_.size(),
+                 io.inputs);
   if (native) {
     if (stanli::call_jit(direct_.fwd, &frame_, direct_.base) != 0)
       throw_failure();
   } else if (direct_) {
-    // Installed before a fork: run() installs the code again, and direct_
-    // takes its new entries.
     direct_ = JitDirect();
     update_fast_callback();
     run_or_throw(ad_.fwd_fn);
@@ -5429,24 +5246,14 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
           std::atomic_signal_fence(std::memory_order_seq_cst);
         }
       }
-      auto rewind_for_sweep = [&]() {
-        if (frame_.multi_sweep) {
-          frame_.tape.rewind_cursors();
-          sites_.rewind_state_stacks();
-        } else {
-          frame_.reverse_ready = false;
-        }
-      };
-      rewind_for_sweep();
+      rewind_frame_for_sweep(frame_, sites_);
       frame_.lp_adj = 0.0;
       frame_.mode = 0;
       if (r.off >= 0) adj[r.off + k] = 1.0;
-      if (native) {
-        if (stanli::call_jit(direct_.bwd, &frame_, direct_.base) != 0)
-          throw_failure();
-      } else {
-        run_or_throw(ad_.bwd_fn);
-      }
+      const bool ok =
+          native ? (stanli::call_jit(direct_.bwd, &frame_, direct_.base) == 0)
+                 : (run_or_throw(ad_.bwd_fn), true);
+      if (!ok) throw_failure();
       for (size_t p = 0; p < param_cells_.size(); ++p) {
         double* dst = io.cols[p];
         if (!dst) continue;

@@ -189,9 +189,9 @@ inline bool emit_binary_partials(mj::Builder& b, mj::Type type, ConstFn&& cnst,
 inline bool has_inline_unary_pullback(UnaryOp u) {
   return u == UnaryOp::Neg || u == UnaryOp::Exp || u == UnaryOp::Log ||
          u == UnaryOp::Log1m || u == UnaryOp::Square || u == UnaryOp::Sqrt ||
-         u == UnaryOp::Atan || u == UnaryOp::Inv || u == UnaryOp::Fabs ||
-         u == UnaryOp::Log1p || u == UnaryOp::Tan || u == UnaryOp::Logit ||
-         u == UnaryOp::Erfc;
+         u == UnaryOp::Atan || u == UnaryOp::Asin || u == UnaryOp::Acos ||
+         u == UnaryOp::Inv || u == UnaryOp::Fabs || u == UnaryOp::Log1p ||
+         u == UnaryOp::Tan || u == UnaryOp::Logit || u == UnaryOp::Erfc;
 }
 
 // Type-polymorphic ops adapter feeding optable.hpp's shared *_pullback_ops
@@ -207,6 +207,7 @@ struct MjPbOps {
   mj::Value mul(mj::Value a, mj::Value z) const { return b.mul(a, z); }
   mj::Value div(mj::Value a, mj::Value z) const { return b.div(a, z); }
   mj::Value neg(mj::Value a) const { return b.neg(a); }
+  mj::Value sqrt(mj::Value a) const { return b.sqrt(a); }
   mj::Value select_pos_finite(mj::Value v, mj::Value yes, mj::Value no) const {
     constexpr double kPbInf = std::numeric_limits<double>::infinity();
     const mj::Value ok = b.band(b.cmp(mj::Cond::Gt, v, cnst(0.0)),
@@ -262,6 +263,10 @@ inline mj::Value emit_unary_pullback_into(mj::Builder& b, mj::Type type,
                     b.div(b.div(s, rx), rx));
       return b.add(a, t);
     }
+    case UnaryOp::Asin:
+      return b.add(acc(), asin_pullback_ops(o, x(), s));
+    case UnaryOp::Acos:
+      return b.add(acc(), acos_pullback_ops(o, x(), s));
     case UnaryOp::Inv:
       return b.add(acc(), inv_pullback_ops(o, x(), s));
     case UnaryOp::Fabs:

@@ -533,6 +533,7 @@ struct ScalarPbOps {
   double mul(double a, double b) const { return a * b; }
   double div(double a, double b) const { return a / b; }
   double neg(double a) const { return -a; }
+  double sqrt(double a) const { return std::sqrt(a); }
   double exp(double a) const { return std::exp(a); }
   double select_pos_finite(double v, double yes, double no) const {
     return std::isfinite(v) && v != 0.0 ? yes : no;
@@ -550,6 +551,11 @@ struct ScalarPbOps {
   double branch_lt(double v, double cutoff, ThenFn&& then_fn,
                    ElseFn&& else_fn) const {
     return v < cutoff ? then_fn() : else_fn();
+  }
+  template <typename ThenFn, typename ElseFn>
+  double branch_gt(double v, double cutoff, ThenFn&& then_fn,
+                   ElseFn&& else_fn) const {
+    return v > cutoff ? then_fn() : else_fn();
   }
 };
 
@@ -595,6 +601,22 @@ inline T fabs_pullback_ops(Ops& o, T adj_a, T x, T seed) {
   return o.select_isnan(x, o.constant(std::numeric_limits<double>::quiet_NaN()),
                         pos_r);
 }
+template <typename Ops, typename T>
+inline T asin_pullback_ops(Ops& o, T x, T seed) {
+  const T one = o.constant(1.0);
+  return o.div(seed, o.sqrt(o.mul(o.sub(one, x), o.add(one, x))));
+}
+template <typename Ops, typename T>
+inline T acos_pullback_ops(Ops& o, T x, T seed) {
+  return o.neg(asin_pullback_ops(o, x, seed));
+}
+template <typename Ops, typename T>
+inline T expm1_pullback_ops(Ops& o, T x, T y, T seed) {
+  const T slope = o.branch_gt(
+      y, -0.5, [&] { return o.add(y, o.constant(1.0)); },
+      [&] { return o.exp(x); });
+  return o.mul(seed, slope);
+}
 
 inline double logistic_slope_from_tail(double u) {
   ScalarPbOps o;
@@ -619,6 +641,18 @@ inline double tan_pullback(double y, double seed) {
 inline double logit_pullback(double x, double seed) {
   ScalarPbOps o;
   return logit_pullback_ops(o, x, seed);
+}
+inline double asin_pullback(double x, double seed) {
+  ScalarPbOps o;
+  return asin_pullback_ops(o, x, seed);
+}
+inline double acos_pullback(double x, double seed) {
+  ScalarPbOps o;
+  return acos_pullback_ops(o, x, seed);
+}
+inline double expm1_pullback(double x, double y, double seed) {
+  ScalarPbOps o;
+  return expm1_pullback_ops(o, x, y, seed);
 }
 
 // Derivative of erfc(x): -2/sqrt(pi) * exp(-x^2), and log1p_exp'(x),
@@ -650,8 +684,8 @@ double log1p_exp_slope(double x) noexcept;
     seed* stan::math::trigamma(x), UnaryTopology::Chained)                     \
   X(OP_LOG1P, log1p, stan::math::log1p(x), log1p_pullback(x, seed),            \
     UnaryTopology::Chained)                                                    \
-  X(OP_EXPM1, expm1, stan::math::expm1(x),                                     \
-    seed*(y > -0.5 ? y + 1.0 : std::exp(x)), UnaryTopology::Chained)           \
+  X(OP_EXPM1, expm1, stan::math::expm1(x), expm1_pullback(x, y, seed),         \
+    UnaryTopology::Chained)                                                    \
   X(OP_PHI, Phi, stan::math::Phi(x),                                           \
     (seed * stan::math::INV_SQRT_TWO_PI) * std::exp(-0.5 * x * x),             \
     UnaryTopology::Chained)                                                    \
@@ -685,9 +719,9 @@ double log1p_exp_slope(double x) noexcept;
   X(OP_SIN, sin, std::sin(x), seed* std::cos(x), UnaryTopology::Chained)       \
   X(OP_COS, cos, std::cos(x), -(seed * std::sin(x)), UnaryTopology::Chained)   \
   X(OP_TAN, tan, std::tan(x), tan_pullback(y, seed), UnaryTopology::Chained)   \
-  X(OP_ASIN, asin, std::asin(x), seed / std::sqrt((1.0 - x) * (1.0 + x)),      \
+  X(OP_ASIN, asin, std::asin(x), asin_pullback(x, seed),                       \
     UnaryTopology::Chained)                                                    \
-  X(OP_ACOS, acos, std::acos(x), -(seed / std::sqrt((1.0 - x) * (1.0 + x))),   \
+  X(OP_ACOS, acos, std::acos(x), acos_pullback(x, seed),                       \
     UnaryTopology::Chained)                                                    \
   X(OP_ATAN, atan, std::atan(x),                                               \
     std::isfinite(x* x) ? seed / (1.0 + (x * x)) : (seed / x) / x,             \

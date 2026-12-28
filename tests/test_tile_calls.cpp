@@ -328,6 +328,140 @@ void test_block_unary_edge_and_inplace() {
     for (size_t i = 0; i < x.size(); ++i) ok = ok && close_value(x[i], want[i]);
     check(ok, "OP_LOG1M_EXP lo/hi/mixed/edge in-place parity");
   }
+  // Vectorized unary backward slopes vs scalar (incl. extreme/NaN/Inf).
+  {
+    const uint16_t ops[] = {OP_LOG_INV_LOGIT, OP_LOG1M_INV_LOGIT,
+                            OP_LOG1P_EXP,     OP_LOG1M_EXP,
+                            OP_ERF,           OP_ERFC,
+                            OP_SIN,           OP_COS,
+                            OP_SINH,          OP_COSH};
+    for (uint16_t code : ops) {
+      const Kernel* k = find_kernel(code);
+      const bool neg_dom = (code == OP_LOG1M_EXP);
+      std::vector<double> x(64), y(64), dout(64), adj(64, 0.25), want(64, 0.25);
+      for (int i = 0; i < 64; ++i) {
+        x[(size_t)i] = neg_dom ? (-0.02 - 0.15 * i) : (-8.0 + 0.25 * i);
+        dout[(size_t)i] = 0.5 + 0.03 * i;
+      }
+      if (neg_dom) {
+        x[60] = -1000.0;
+        x[61] = -0.001;
+        x[62] = -inf;
+        x[63] = qnan;
+      } else {
+        x[58] = -800.0;
+        x[59] = 800.0;
+        x[60] = -40.0;
+        x[61] = 40.0;
+        x[62] = inf;
+        x[63] = qnan;
+      }
+      KernelCtx fctx;
+      fctx.n_in = 1;
+      fctx.in[0] = Desc{x.data(), 64};
+      fctx.out = Desc{y.data(), 64};
+      k->forward(fctx);
+      KernelCtx bctx;
+      bctx.n_in = 1;
+      bctx.in[0] = Desc{x.data(), 64};
+      bctx.in_adj[0] = Desc{adj.data(), 64};
+      bctx.out = Desc{y.data(), 64};
+      bctx.out_adj_vec = Desc{dout.data(), 64};
+      k->backward(bctx);
+      bool ok = true;
+      for (size_t i = 0; i < 64; ++i) {
+        KernelCtx sctx;
+        sctx.n_in = 1;
+        sctx.in[0] = Desc{&x[i], 1};
+        sctx.in_adj[0] = Desc{&want[i], 1};
+        sctx.out = Desc{&y[i], 1};
+        sctx.out_adj = dout[i];
+        k->backward(sctx);
+        if (!close_value(adj[i], want[i], 1e-11)) {
+          std::fprintf(
+              stderr, "ubwd mismatch code=%u i=%zu x=%g got=%.17g want=%.17g\n",
+              code, i, x[i], adj[i], want[i]);
+          ok = false;
+        }
+      }
+      check(ok, "vectorized unary ubwd parity");
+    }
+  }
+  // OP_GROUP_DOT (cs == 1 and cs > 1) and OP_INV_LOGIT tail-mixed bwd.
+  {
+    const Kernel* k = find_kernel(OP_GROUP_DOT);
+    for (int cs : {1, 3}) {
+      const int groups = 4, width = 5, gs = cs == 1 ? width : 1;
+      const int n = cs == 1 ? groups * width : width * groups;
+      std::vector<double> a((size_t)n), b((size_t)n), out((size_t)groups, 0.0),
+          dout((size_t)groups), da((size_t)n, 0.5), db((size_t)n, -0.25),
+          wa((size_t)n, 0.5), wb((size_t)n, -0.25);
+      for (int i = 0; i < n; ++i) {
+        a[(size_t)i] = 0.1 * (i + 1);
+        b[(size_t)i] = -0.05 * (i + 2);
+      }
+      for (int g = 0; g < groups; ++g) dout[(size_t)g] = 0.7 - 0.2 * g;
+      int idata[4] = {groups, width, gs, cs};
+      KernelCtx ctx;
+      ctx.n_in = 2;
+      ctx.in[0] = Desc{a.data(), n};
+      ctx.in[1] = Desc{b.data(), n};
+      ctx.out = Desc{out.data(), groups};
+      ctx.out_adj_vec = Desc{dout.data(), groups};
+      ctx.in_adj[0] = Desc{da.data(), n};
+      ctx.in_adj[1] = Desc{db.data(), n};
+      ctx.idata = idata;
+      ctx.n_idata = 4;
+      k->forward(ctx);
+      k->backward(ctx);
+      bool ok = true;
+      for (int g = 0; g < groups; ++g) {
+        double s = 0.0;
+        for (int j = 0; j < width; ++j) {
+          const int at = g * gs + j * cs;
+          s += a[(size_t)at] * b[(size_t)at];
+          wa[(size_t)at] += dout[(size_t)g] * b[(size_t)at];
+          wb[(size_t)at] += dout[(size_t)g] * a[(size_t)at];
+        }
+        ok = ok && same_value(out[(size_t)g], s);
+      }
+      for (int i = 0; i < n; ++i)
+        ok = ok && same_value(da[(size_t)i], wa[(size_t)i]) &&
+             same_value(db[(size_t)i], wb[(size_t)i]);
+      check(ok,
+            cs == 1 ? "OP_GROUP_DOT cs=1 parity" : "OP_GROUP_DOT cs>1 parity");
+    }
+    const Kernel* kl = find_kernel(OP_INV_LOGIT);
+    std::vector<double> x(32), y(32), dout(32), adj(32, 1.0), want(32, 1.0);
+    for (int i = 0; i < 32; ++i) {
+      x[(size_t)i] = (i % 3 == 0) ? 45.0 : (-4.0 + 0.5 * i);
+      dout[(size_t)i] = 0.3 + 0.1 * i;
+    }
+    KernelCtx fctx;
+    fctx.n_in = 1;
+    fctx.in[0] = Desc{x.data(), 32};
+    fctx.out = Desc{y.data(), 32};
+    kl->forward(fctx);
+    KernelCtx bctx;
+    bctx.n_in = 1;
+    bctx.in[0] = Desc{x.data(), 32};
+    bctx.in_adj[0] = Desc{adj.data(), 32};
+    bctx.out = Desc{y.data(), 32};
+    bctx.out_adj_vec = Desc{dout.data(), 32};
+    kl->backward(bctx);
+    bool ok = true;
+    for (size_t i = 0; i < 32; ++i) {
+      KernelCtx sctx;
+      sctx.n_in = 1;
+      sctx.in[0] = Desc{&x[i], 1};
+      sctx.in_adj[0] = Desc{&want[i], 1};
+      sctx.out = Desc{&y[i], 1};
+      sctx.out_adj = dout[i];
+      kl->backward(sctx);
+      ok = ok && same_value(adj[i], want[i]);
+    }
+    check(ok, "OP_INV_LOGIT tail-mixed bwd parity");
+  }
 }
 
 void test_log_mix_kernels() {

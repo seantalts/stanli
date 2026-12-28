@@ -439,9 +439,12 @@ void gather_fwd(KernelCtx& ctx) {
     return;
   }
   const bool tiled = ctx.variant >= 3 && ctx.variant <= 5;
-  const int* idata = ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
-  for (int64_t k = 0; k < ctx.out.len; ++k)
-    ctx.out.data[k] = ctx.in[0].data[idata[k]];
+  const int* __restrict idata =
+      ctx.idata + (tiled ? (int64_t)ctx.in[1].data[0] : 0);
+  const double* __restrict src = ctx.in[0].data;
+  double* __restrict dst = ctx.out.data;
+  const int64_t n = ctx.out.len;
+  for (int64_t k = 0; k < n; ++k) dst[k] = src[idata[k]];
 }
 // A source element that receives many adjoints, as theta does in
 // log(theta[doc[n], k]) once the loop over n becomes one vector gather, needs
