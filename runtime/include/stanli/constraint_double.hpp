@@ -245,6 +245,32 @@ inline Eigen::VectorXd positive_ordered_free(const EigVec& y) {
   return x;
 }
 
+inline double simplex_inv_sqrt(int i) noexcept {
+  static constexpr int kTable = 65;
+  static const double* table = []() {
+    static double t[kTable];
+    for (int k = 1; k < kTable; ++k) {
+      const double n = static_cast<double>(k);
+      t[k] = 1.0 / std::sqrt(n * (n + 1.0));
+    }
+    return t;
+  }();
+  if (i < kTable) return table[i];
+  const double n = static_cast<double>(i);
+  return inv_sqrt_d(n * (n + 1.0));
+}
+
+inline double simplex_half_log_k(Eigen::Index k) noexcept {
+  static constexpr int kTable = 65;
+  static const double* table = []() {
+    static double t[kTable];
+    for (int j = 1; j < kTable; ++j)
+      t[j] = 0.5 * std::log(static_cast<double>(j));
+    return t;
+  }();
+  return k < kTable ? table[k] : 0.5 * std::log(static_cast<double>(k));
+}
+
 // aligned_tmp must be 16-byte aligned with at least N + 1 doubles whenever
 // out_stride != 1 or out is not 16-byte aligned.
 inline void simplex_constrain_strided_into(const double* y,
@@ -259,30 +285,40 @@ inline void simplex_constrain_strided_into(const double* y,
   double* z = (out_stride == 1 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0)
                   ? out
                   : aligned_tmp;
-  for (Eigen::Index i = 0; i <= N; ++i) z[i] = 0.0;
   double sum_w = 0.0;
   double d = 0.0;
   double max_val = 0.0;
   double max_val_old = -std::numeric_limits<double>::infinity();
+  auto update_d = [&](double zi) {
+    if (zi <= max_val_old && std::isfinite(max_val_old)) {
+      max_val = max_val_old;
+      d = d + std::exp(zi - max_val);
+    } else if (d == 0.0 && std::isfinite(zi)) {
+      max_val = zi;
+      d = 1.0;
+    } else {
+      max_val = std::fmax(max_val_old, zi);
+      d = d * std::exp(max_val_old - max_val) + std::exp(zi - max_val);
+    }
+    max_val_old = max_val;
+  };
   for (int i = static_cast<int>(N); i > 0; --i) {
     const double n = static_cast<double>(i);
-    const double w = y[(i - 1) * y_stride] * inv_sqrt_d(n * (n + 1.0));
+    const double w = y[(i - 1) * y_stride] * simplex_inv_sqrt(i);
+    const double zi = sum_w - w * n;
+    z[i] = zi;
     sum_w += w;
-    z[i - 1] += sum_w;
-    z[i] -= w * n;
-    max_val = std::fmax(max_val_old, z[i]);
-    d = d * std::exp(max_val_old - max_val) + std::exp(z[i] - max_val);
-    max_val_old = max_val;
+    update_d(zi);
   }
-  max_val = std::fmax(max_val_old, z[0]);
-  d = d * std::exp(max_val_old - max_val) + std::exp(z[0] - max_val);
+  z[0] = sum_w;
+  update_d(sum_w);
   Eigen::Map<Eigen::ArrayXd, Eigen::Aligned16> zm(z, N + 1);
   zm = (zm - max_val).exp() / d;
   if (z != out) {
     for (Eigen::Index i = 0; i <= N; ++i) out[i * out_stride] = z[i];
   }
   lp += -static_cast<double>(N + 1) * (max_val + std::log(d)) +
-        0.5 * std::log(static_cast<double>(N + 1));
+        simplex_half_log_k(N + 1);
 }
 
 template <typename EigVec>
