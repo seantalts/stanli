@@ -23,11 +23,34 @@ using stan::math::var;
 // ULP budget for gradients, zero (bitwise) for every op but one. Stan Math
 // has no var overload for log_modified_bessel_first_kind: its gradient is
 // the reverse sweep of the prim template, and the kernel differentiates the
-// same approximation in forward mode instead. The two round differently:
+// same approximation in forward mode instead (or uses a direct positive-term
+// power series for v > -1, z <= 100, which also differs by <= 2 ULP on lp and
+// is closer to mpmath truth on vv/vs). The two round differently:
 // up to 4 ULP per partial on the cases here, and 12 ULP where the aliased
 // slot sums two partials that nearly cancel. test_novar_p2 measures both
 // against an mpmath reference.
 static uint64_t g_grad_ulps = 0;
+static uint64_t g_val_ulps = 0;
+
+static void expect_val(const std::string& what, double got, double want) {
+  if (g_val_ulps == 0) {
+    expect_eq(what, got, want);
+    return;
+  }
+  if (!std::isfinite(got) || !std::isfinite(want)) {
+    const bool same = (std::isnan(got) && std::isnan(want)) ||
+                      (std::isinf(got) && std::isinf(want) &&
+                       std::signbit(got) == std::signbit(want));
+    expect_true(what + " non-finite class/sign agrees", same);
+    return;
+  }
+  if (got == 0.0 && want == 0.0) {
+    expect_true(what + " zero sign agrees",
+                std::signbit(got) == std::signbit(want));
+    return;
+  }
+  expect_ulp_measured("test_scalar_binary", what, got, want, g_val_ulps);
+}
 
 static void expect_grad(const std::string& what, double got, double want,
                         bool nan_ok = true) {
@@ -182,7 +205,7 @@ static void check_shape(const std::string& tag, uint16_t opcode,
   for (int64_t i = 0; i < n; ++i)
     lp += f(a[av.size() == 1 ? 0 : i], b[bv.size() == 1 ? 0 : i]);
   lp.grad();
-  expect_eq(tag + " lp", r.value, lp.val());
+  expect_val(tag + " lp", r.value, lp.val());
   size_t gi = 0;
   for (const auto& x : a) {
     expect_grad(tag + " g" + std::to_string(gi), r.grad[gi], x.adj(), false);
@@ -286,10 +309,90 @@ int main() {
            F(log_falling_factorial));
   check_fn("log_inv_logit_diff", OP_LOG_INV_LOGIT_DIFF, hi, lo,
            F(log_inv_logit_diff));
+  g_val_ulps = 2;
   g_grad_ulps = 16;
   check_fn("log_modified_bessel_first_kind", OP_LOG_MODIFIED_BESSEL_1, ps, qs,
            F(log_modified_bessel_first_kind));
+  g_val_ulps = 0;
   g_grad_ulps = 0;
+  // Exercise the !A0 && A1 derivative-only fast path and series boundaries:
+  // v -> -1+, negative-order stationary point (near-zero derivative),
+  // factorial table edges (2, 20, 21), z = 100 / 100.1 boundary,
+  // tiny/subnormal z (<= 1e-150, 1e-315, denorm_min), huge v, and
+  // negative/tiny/huge seeds.
+  {
+    const std::pair<double, double> cases[] = {
+        {-0.999, 0.5},  {-0.9, 1e-6},
+        {-0.5, 2.0},    {-0.5, 0.771702},
+        {2.0, 0.25},    {2.0, 10.0},
+        {10.0, 5.0},    {20.0, 12.0},
+        {21.0, 12.0},   {3.5, 100.0},
+        {3.5, 100.1},   {2.0, 1e-150},
+        {2.0, 1e-151},  {2.0, 1e-300},
+        {2.0, 1e-315},  {2.0, std::numeric_limits<double>::denorm_min()},
+        {1000.0, 50.0}, {10.0, 1e-12},
+        {0.5, 99.9},    {1.5, 1.0 + 1e-9}};
+    for (auto [v, z] : cases) {
+      const std::string tag =
+          "bessel_edge(" + std::to_string(v) + "," + std::to_string(z) + ")";
+      // Forward value vs Stan Math (strict non-finite class/sign, <= 16 ULP
+      // near extreme v -> -1+ / huge v, <= 2 ULP elsewhere).
+      const double want_v = stan::math::log_modified_bessel_first_kind(v, z);
+      double got_v = 0.0;
+      stanli::KernelCtx fctx;
+      fctx.n_in = 2;
+      fctx.in[0] = {&v, 1};
+      fctx.in[1] = {&z, 1};
+      fctx.out = {&got_v, 1};
+      stanli::kernel(OP_LOG_MODIFIED_BESSEL_1).forward(fctx);
+      g_val_ulps = (v < 0.0 || v >= 20.0 || z >= 99.0) ? 16 : 2;
+      expect_val(tag + " val", got_v, want_v);
+      g_val_ulps = 0;
+
+      // Compare !A0 && A1 (fast series) directly against A0 && A1 (dual path).
+      double dz_only = 0.0, dv_both = 0.0, dz_both = 0.0, out = 0.0;
+      stanli::KernelCtx b1;
+      b1.n_in = 2;
+      b1.in[0] = {&v, 1};
+      b1.in[1] = {&z, 1};
+      b1.in_adj[0] = {nullptr, 1};
+      b1.in_adj[1] = {&dz_only, 1};
+      b1.out = {&out, 1};
+      b1.out_adj = 1.0;
+      stanli::kernel(OP_LOG_MODIFIED_BESSEL_1).backward(b1);
+
+      stanli::KernelCtx b2 = b1;
+      b2.in_adj[0] = {&dv_both, 1};
+      b2.in_adj[1] = {&dz_both, 1};
+      stanli::kernel(OP_LOG_MODIFIED_BESSEL_1).backward(b2);
+
+      // Finite, non-subnormal boundary cases agree tightly with A0 && A1.
+      if (std::isfinite(dz_both) && std::isfinite(dz_only)) {
+        const double denom = std::max(1.0, std::fabs(dz_both));
+        expect_true(tag + " dv_only vs both",
+                    std::fabs(dz_only - dz_both) <= 1e-12 * denom);
+      } else {
+        expect_true(tag + " dv_only nonfinite agrees",
+                    (std::isnan(dz_only) && std::isnan(dz_both)) ||
+                        (std::isinf(dz_only) && std::isinf(dz_both) &&
+                         std::signbit(dz_only) == std::signbit(dz_both)));
+      }
+    }
+    // Check negative / large seeds through !A0 && A1 (bypassing dual path when
+    // z > 1e-150) and tiny z (falling back to dual path when z <= 1e-150).
+    for (double seed : {-3.5, 1e-200, 1e200}) {
+      g_grad_ulps = 16;
+      check_seeded_scalar<false, true>(
+          "bessel_dv_seed(" + std::to_string(seed) + ")",
+          OP_LOG_MODIFIED_BESSEL_1, 5.0, 2.5, seed, false,
+          F(log_modified_bessel_first_kind));
+      check_seeded_scalar<false, true>(
+          "bessel_dv_tiny(" + std::to_string(seed) + ")",
+          OP_LOG_MODIFIED_BESSEL_1, 2.0, 1e-151, seed, false,
+          F(log_modified_bessel_first_kind));
+      g_grad_ulps = 0;
+    }
+  }
   check_fn("log_rising_factorial", OP_LOG_RISING_FACTORIAL, ps, qs,
            F(log_rising_factorial));
   check_fn("owens_t", OP_OWENS_T, xs, ys, F(owens_t));
