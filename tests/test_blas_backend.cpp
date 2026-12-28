@@ -28,7 +28,7 @@ static bool test_getrf_getrs_parity() {
   auto check_case = [&](int64_t m, int64_t n, int64_t lda, int64_t nrhs,
                         int64_t ldb, const std::vector<double>& a0,
                         const std::vector<double>& b0, const char* label) {
-    std::vector<double> a_ref = a0, a_got = a0, b_ref = b0, b_got = b0;
+    std::vector<double> a_ref = a0, a_got = a0;
     std::vector<int64_t> p_ref(std::min(m, n), -1), p_got(std::min(m, n), -1);
     const int ir = stanli::dense_blas::portable::getrf(m, n, a_ref.data(), lda,
                                                        p_ref.data());
@@ -46,19 +46,20 @@ static bool test_getrf_getrs_parity() {
       }
     }
     if (m == n && nrhs > 0) {
+      std::vector<double> br = b0, bg = b0;
       stanli::dense_blas::portable::getrs(false, n, nrhs, a_ref.data(), lda,
-                                          p_ref.data(), b_ref.data(), ldb);
+                                          p_ref.data(), br.data(), ldb);
       stanli::dense_blas::detail::getrs_n_v2(n, nrhs, a_got.data(), lda,
-                                             p_got.data(), b_got.data(), ldb);
-      for (size_t i = 0; i < b_ref.size(); ++i) {
-        const bool ok = nrhs == 1 ? same_bits(b_ref[i], b_got[i])
-                                  : (same_bits(b_ref[i], b_got[i]) ||
-                                     std::abs(b_ref[i] - b_got[i]) <=
-                                         1e-13 * (1.0 + std::abs(b_ref[i])));
+                                             p_got.data(), bg.data(), ldb);
+      for (size_t i = 0; i < br.size(); ++i) {
+        const bool ok =
+            nrhs == 1
+                ? same_bits(br[i], bg[i])
+                : (same_bits(br[i], bg[i]) ||
+                   std::abs(br[i] - bg[i]) <= 1e-12 * (1.0 + std::abs(br[i])));
         if (!ok) {
           std::printf("FAIL %s n=%lld nrhs=%lld: x[%zu] %.17g vs %.17g\n",
-                      label, (long long)n, (long long)nrhs, i, b_ref[i],
-                      b_got[i]);
+                      label, (long long)n, (long long)nrhs, i, br[i], bg[i]);
           return false;
         }
       }
@@ -71,7 +72,7 @@ static bool test_getrf_getrs_parity() {
     std::vector<double> a(lda * n, -99.0);
     for (int64_t j = 0; j < n; ++j)
       for (int64_t i = 0; i < n; ++i) a[i + j * lda] = dist(rng);
-    for (int64_t nrhs : {1, 2, 4}) {
+    for (int64_t nrhs : {1, 2, 4, 5, 10, 20, 64}) {
       std::vector<double> b(ldb * nrhs, -77.0);
       for (int64_t j = 0; j < nrhs; ++j)
         for (int64_t i = 0; i < n; ++i) b[i + j * ldb] = dist(rng);

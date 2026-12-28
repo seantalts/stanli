@@ -608,6 +608,26 @@ inline void lu_axpy(int64_t r, const double* __restrict col,
                                STANLI_LU_MUL(STANLI_LU_LD(col + i), vs)));
   if (i < r) dst[i] -= col[i] * s;
 }
+inline void lu_axpy4(int64_t r, const double* __restrict col, double* y0,
+                     double* y1, double* y2, double* y3, double s0, double s1,
+                     double s2, double s3) noexcept {
+  const LuV2 v0 = STANLI_LU_SP(s0), v1 = STANLI_LU_SP(s1),
+             v2 = STANLI_LU_SP(s2), v3 = STANLI_LU_SP(s3);
+  int64_t i = 0;
+  for (; i + 1 < r; i += 2) {
+    const LuV2 cv = STANLI_LU_LD(col + i);
+#define STANLI_LU_U(y, v) \
+  STANLI_LU_ST((y) + i,   \
+               STANLI_LU_SUB(STANLI_LU_LD((y) + i), STANLI_LU_MUL(cv, v)))
+    STANLI_LU_U(y0, v0), STANLI_LU_U(y1, v1), STANLI_LU_U(y2, v2),
+        STANLI_LU_U(y3, v3);
+#undef STANLI_LU_U
+  }
+  if (i < r) {
+    const double ci = col[i];
+    y0[i] -= ci * s0, y1[i] -= ci * s1, y2[i] -= ci * s2, y3[i] -= ci * s3;
+  }
+}
 // 2-wide SIMD partial-pivoting LU (unfused mul+sub matches -ffp-contract=off;
 // no zero-skipping so IEEE 0*inf / 0*NaN match Eigen's PartialPivLU).
 inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
@@ -680,7 +700,21 @@ inline void getrs_n_v2(int64_t n, int64_t nrhs, const double* __restrict a,
     if (piv[k] != k)
       for (int64_t j = 0; j < nrhs; ++j)
         std::swap(b[k + j * ldb], b[piv[k] + j * ldb]);
-  for (int64_t rhs = 0; rhs < nrhs; ++rhs) {
+  int64_t rhs = 0;
+  for (; rhs + 3 < nrhs; rhs += 4) {
+    double* x0 = b + rhs * ldb;
+    double *x1 = x0 + ldb, *x2 = x1 + ldb, *x3 = x2 + ldb;
+    for (int64_t j = 0; j < n; ++j)
+      lu_axpy4(n - j - 1, a + j * lda + j + 1, x0 + j + 1, x1 + j + 1,
+               x2 + j + 1, x3 + j + 1, x0[j], x1[j], x2[j], x3[j]);
+    for (int64_t j = n - 1; j >= 0; --j) {
+      const double* col = a + j * lda;
+      const double d = col[j];
+      x0[j] /= d, x1[j] /= d, x2[j] /= d, x3[j] /= d;
+      lu_axpy4(j, col, x0, x1, x2, x3, x0[j], x1[j], x2[j], x3[j]);
+    }
+  }
+  for (; rhs < nrhs; ++rhs) {
     double* x = b + rhs * ldb;
     for (int64_t j = 0; j < n; ++j)
       lu_axpy(n - j - 1, a + j * lda + j + 1, x + j + 1, x[j]);
@@ -714,7 +748,7 @@ inline void getrs_or_portable(bool trans, int64_t n, int64_t nrhs,
                               double* b, int64_t ldb) {
   if (getrs(trans, n, nrhs, a, lda, piv, b, ldb)) return;
 #ifdef STANLI_LU_HAVE_V2
-  if (!trans && n > 0 && n <= 64 && nrhs > 0 && nrhs <= 4)
+  if (!trans && n > 0 && n <= 64 && nrhs > 0 && nrhs <= 64)
     return detail::getrs_n_v2(n, nrhs, a, lda, piv, b, ldb);
 #endif
   portable::getrs(trans, n, nrhs, a, lda, piv, b, ldb);
