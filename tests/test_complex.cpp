@@ -1293,6 +1293,92 @@ void test_c99_kahan_probes() {
     expect_rel("R3-7 d/dz.re 1e260*Re(tanh(300))", res.grad[0], want);
     expect_rel("R3-7 d/dw.im 1e260*Im(tan(300i))", res.grad[3], want);
   }
+
+  // R4-1: Div denominator pullback when ga = adj/conj(b) underflows but
+  // -(adj * conj(w)) / conj(b) is finite (a=1e308, b=1e154, seed=1e-200 ->
+  // db=-1e-200).
+  {
+    const std::string code = R"(
+      parameters {
+        complex a;
+        complex b;
+      }
+      model {
+        target += 1e-200 * get_real(a / b);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("r4_div_den_underflow", code);
+    const std::vector<double> q = {1e308, 0.0, 1e154, 0.0};
+    EvalResult res = eval_both_engines("r4_div_den_underflow", cm, q);
+    expect_rel("R4-1 d/db.re", res.grad[2], -1e-200);
+    expect_rel("R4-1 d/db.im", res.grad[3], 0.0);
+  }
+
+  // R4-2: Log10 divide-order with denorm_min (a = seed = denorm_min ->
+  // 1/ln(10)).
+  {
+    const std::string code = R"(
+      data { real s; }
+      parameters { complex a; }
+      model { target += s * get_real(log10(a)); }
+    )";
+    const std::string data = R"({"s": 4.9406564584124654e-324})";
+    CompiledModel cm = compile_stan_model("r4_log10_denorm", code, data);
+    const double dmin = std::numeric_limits<double>::denorm_min();
+    EvalResult res = eval_both_engines("r4_log10_denorm", cm, {dmin, 0.0});
+    expect_rel("R4-2 log10 denorm grad", res.grad[0], 1.0 / std::log(10.0));
+  }
+
+  // R4-3: sech2_pullback damping BEFORE phase multiply (adj = 1.7e308
+  // + 1.7e308i).
+  {
+    const std::string code = R"(
+      parameters { complex z; }
+      model {
+        target += 1.7e308 * get_real(tanh(z)) + 1.7e308 * get_imag(tanh(z));
+      }
+    )";
+    CompiledModel cm = compile_stan_model("r4_sech2_phase_overflow", code);
+    EvalResult res =
+        eval_both_engines("r4_sech2_phase_overflow", cm, {300.0, 0.25 * kPi});
+    const double e300 = std::exp(-300.0);
+    const double mag = (2.0 * e300) * ((2.0 * e300) * 1.7e308);
+    expect_rel("R4-3 d/dz.re", res.grad[0], -mag);
+    expect_rel("R4-3 d/dz.im", res.grad[1], mag);
+  }
+
+  // R4-4: exp(1450 + i*denorm_min) and sinh/cosh(1000 + i*denorm_min).
+  {
+    const std::string code = R"(
+      data {
+        complex z_exp;
+        complex z_hyp;
+      }
+      parameters { real a; }
+      model { target += -0.5 * a * a; }
+      generated quantities {
+        complex w_exp = exp(z_exp);
+        complex w_sh = sinh(z_hyp);
+        complex w_ch = cosh(z_hyp);
+      }
+    )";
+    const std::string data = R"({
+      "z_exp": [1450.0, 4.9406564584124654e-324],
+      "z_hyp": [1000.0, 4.9406564584124654e-324]
+    })";
+    CompiledModel cm = compile_stan_model("r4_exp_mul_subnorm", code, data);
+    EvalResult res = eval_both_engines("r4_exp_mul_subnorm", cm, {0.0});
+    const double dmin = std::numeric_limits<double>::denorm_min();
+    const double want_exp_im =
+        std::exp(1450.0 - 2091.0 * std::log(2.0)) * std::ldexp(dmin, 2091);
+    const double want_hyp_im =
+        std::exp(1000.0 - 1442.0 * std::log(2.0)) * std::ldexp(dmin, 1441);
+    expect_true("R4-4 Re(exp(1450+dmin*i)) == +inf",
+                std::isinf(res.write_array[1]) && res.write_array[1] > 0.0);
+    expect_rel("R4-4 Im(exp(1450+dmin*i))", res.write_array[2], want_exp_im);
+    expect_rel("R4-4 Im(sinh(1000+dmin*i))", res.write_array[4], want_hyp_im);
+    expect_rel("R4-4 Im(cosh(1000+dmin*i))", res.write_array[6], want_hyp_im);
+  }
 }
 
 void test_nested_arrays_and_broadcast() {

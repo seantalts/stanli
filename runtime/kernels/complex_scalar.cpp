@@ -153,14 +153,22 @@ C csqrt(C z) {
   return C(std::ldexp(std::fabs(ys / v) * 0.5, k), std::ldexp(v, k));
 }
 
-// Compute exp(x) * scale without premature overflow when x > 709 and |scale|<1.
-double exp_mul(double x, double scale) {
+// Compute 2^shift * exp(x) * scale without intermediate overflow or subnormal
+// flush (Cody-Waite split of ln(2) preserves full 53-bit accuracy).
+double exp_mul(double x, double scale, int shift = 0) {
   if (scale == 0.0 && std::isfinite(x)) return std::copysign(0.0, scale);
-  if (x > 709.0 && x < 1500.0 && std::isfinite(scale)) {
-    const double h = std::exp(0.5 * x);
-    return (h * scale) * h;
+  if (!std::isfinite(x) || !std::isfinite(scale))
+    return std::ldexp(std::exp(x) * scale, shift);
+  if (x > 709.0 && x < 2200.0) {
+    constexpr double kLn2Hi = 0.693147180369123816490e+00;
+    constexpr double kLn2Lo = 1.90821492927058770002e-10;
+    const double kf = std::floor(x / kLog2);
+    const double r = (x - kf * kLn2Hi) - kf * kLn2Lo;
+    int es = 0;
+    const double ms = std::frexp(scale, &es);
+    return std::ldexp(std::exp(r) * ms, static_cast<int>(kf) + es + shift);
   }
-  return std::exp(x) * scale;
+  return std::ldexp(std::exp(x), shift) * scale;
 }
 
 C cexp(C z) {
@@ -174,8 +182,8 @@ C csinh(C z) {
   const double x = z.real(), y = z.imag();
   if (std::fabs(x) > 709.0 && std::isfinite(x) && std::isfinite(y)) {
     const double ax = std::fabs(x);
-    const double sgn = x < 0.0 ? -0.5 : 0.5;
-    return C(exp_mul(ax, sgn * std::cos(y)), exp_mul(ax, 0.5 * std::sin(y)));
+    const double sgn = x < 0.0 ? -1.0 : 1.0;
+    return C(exp_mul(ax, sgn * std::cos(y), -1), exp_mul(ax, std::sin(y), -1));
   }
   return std::sinh(z);
 }
@@ -184,8 +192,8 @@ C ccosh(C z) {
   const double x = z.real(), y = z.imag();
   if (std::fabs(x) > 709.0 && std::isfinite(x) && std::isfinite(y)) {
     const double ax = std::fabs(x);
-    const double sgn = x < 0.0 ? -0.5 : 0.5;
-    return C(exp_mul(ax, 0.5 * std::cos(y)), exp_mul(ax, sgn * std::sin(y)));
+    const double sgn = x < 0.0 ? -1.0 : 1.0;
+    return C(exp_mul(ax, std::cos(y), -1), exp_mul(ax, sgn * std::sin(y), -1));
   }
   return std::cosh(z);
 }
@@ -362,8 +370,31 @@ void accum_holomorphic(C df, C adj_out, KernelCtx& ctx, int re_idx,
   add_adj(std::conj(df) * adj_out, ctx, re_idx, im_idx);
 }
 
+// Overflow- and underflow-free (p * q) / d for complex reverse-mode pullbacks.
+C cmul_div_scaled(C p, C q, C d) {
+  if (!std::isfinite(p.real()) || !std::isfinite(p.imag()) ||
+      !std::isfinite(q.real()) || !std::isfinite(q.imag()) ||
+      !std::isfinite(d.real()) || !std::isfinite(d.imag()) ||
+      (p.real() == 0.0 && p.imag() == 0.0) ||
+      (q.real() == 0.0 && q.imag() == 0.0) ||
+      (d.real() == 0.0 && d.imag() == 0.0)) {
+    return cdiv(p * q, d);
+  }
+  int ep = 0, eq = 0, ed = 0;
+  max_finite_exp(p.real(), p.imag(), &ep);
+  max_finite_exp(q.real(), q.imag(), &eq);
+  max_finite_exp(d.real(), d.imag(), &ed);
+  const C ps(std::ldexp(p.real(), -ep), std::ldexp(p.imag(), -ep));
+  const C qs(std::ldexp(q.real(), -eq), std::ldexp(q.imag(), -eq));
+  const C ds(std::ldexp(d.real(), -ed), std::ldexp(d.imag(), -ed));
+  const C res = cdiv(ps * qs, ds);
+  const int shift = ep + eq - ed;
+  return C(std::ldexp(res.real(), shift), std::ldexp(res.imag(), shift));
+}
+
 // Seed-scaled pullback for sech^2(u) (shared by tanh(z) with u=z and tan(z)
-// with u=-i*z): avoids artificial 300 cutoff when |adj| is large (e.g. 1e260).
+// with u=-i*z): damps adj BEFORE phase multiplication so |adj| ~ 1.7e308 never
+// overflows, and avoids any artificial cutoff past 300.
 C sech2_pullback(C u, C adj) {
   const double ax = std::fabs(u.real());
   if (ax <= 20.0) {
@@ -375,19 +406,14 @@ C sech2_pullback(C u, C adj) {
   if (ax <= 700.0) {
     const double e1 = std::exp(-ax);
     const C denom = C(1.0, 0.0) + (e1 * e1) * (phase * phase);
-    const C t1 = cdiv((2.0 * e1) * (adj * phase), denom);
-    return cdiv((2.0 * e1) * (t1 * phase), denom);
+    const C t1 = cdiv(((2.0 * e1) * adj) * phase, denom);
+    return cdiv(((2.0 * e1) * t1) * phase, denom);
   }
-  // ax > 700: exp(-2*ax) < 1e-600 so denom == 1 to full precision; apply
-  // exp(-0.5*ax) in four steps to prevent premature underflow against large
-  // adj.
   const double eh = std::exp(-0.5 * ax);
-  C g = adj * phase;
+  C g = (2.0 * eh) * adj;
+  g = (eh * g) * phase;
   g = (2.0 * eh) * g;
-  g = eh * g;
-  g = g * phase;
-  g = (2.0 * eh) * g;
-  return eh * g;
+  return (eh * g) * phase;
 }
 
 void complex_scalar_fwd(KernelCtx& ctx) {
@@ -475,14 +501,9 @@ void complex_scalar_bwd(KernelCtx& ctx) {
 
   if (op == ComplexScalarOp::Div) {
     const C b(ctx.in[2].data[0], ctx.in[3].data[0]);
-    const C ga = cdiv(adj, std::conj(b));
-    if (need_a) add_adj(ga, ctx, 0, 1);
-    if (ctx.in_adj[2].data || ctx.in_adj[3].data) {
-      const C gb = (std::isfinite(ga.real()) && std::isfinite(ga.imag()))
-                       ? -(ga * std::conj(w))
-                       : -cdiv(adj * std::conj(w), std::conj(b));
-      add_adj(gb, ctx, 2, 3);
-    }
+    if (need_a) add_adj(cdiv(adj, std::conj(b)), ctx, 0, 1);
+    if (ctx.in_adj[2].data || ctx.in_adj[3].data)
+      add_adj(-cmul_div_scaled(adj, std::conj(w), std::conj(b)), ctx, 2, 3);
     return;
   }
   if (op == ComplexScalarOp::Pow) {
@@ -515,7 +536,7 @@ void complex_scalar_bwd(KernelCtx& ctx) {
     return;
   }
   if (op == ComplexScalarOp::Log10) {
-    add_adj(cdiv(adj / kLog10, std::conj(a)), ctx, 0, 1);
+    add_adj(cdiv(adj, std::conj(a)) / kLog10, ctx, 0, 1);
     return;
   }
   if (op == ComplexScalarOp::Sqrt) {
