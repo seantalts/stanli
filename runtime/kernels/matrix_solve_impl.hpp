@@ -252,15 +252,6 @@ inline bool lu_factor_ok(const double* lu_mat, int64_t n) noexcept {
   return max_diag > 0.0 && min_diag > kLuPivotRelTol * max_diag;
 }
 
-inline void write_lu_scratch(double* scratch, int64_t n, const double* lu_mat,
-                             const int64_t* piv) noexcept {
-  static_assert(sizeof(int64_t) == sizeof(double));
-  if (scratch == nullptr) return;
-  copy_mat(scratch, lu_mat, n * n);
-  std::memcpy(scratch + n * n, piv, static_cast<size_t>(n) * sizeof(int64_t));
-  write_left_solve_tag(scratch, n, kLeftSolveScratchLU);
-}
-
 inline void solve_spd_in_place(int64_t n, int64_t k, bool left, const double* l,
                                double* b) {
   const int64_t m = left ? n : k;
@@ -338,7 +329,9 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
                                const double* a, const double* b) {
   if (all_finite(a, n * n) && all_finite(b, n * k)) {
     ScratchMark mark(ctx_scratch(ctx));
-    double* lu = mark.alloc<double>(static_cast<size_t>(n * n));
+    double* lu = ctx.scratch != nullptr
+                     ? ctx.scratch
+                     : mark.alloc<double>(static_cast<size_t>(n * n));
     int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
     copy_mat(lu, a, n * n);
     const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
@@ -347,7 +340,11 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
       copy_mat(x, b, n * k);
       dense_blas::getrs_or_portable(false, n, k, lu, n, piv, x, n);
       if (all_finite(x, n * k)) {
-        write_lu_scratch(ctx.scratch, n, lu, piv);
+        if (ctx.scratch != nullptr) {
+          std::memcpy(ctx.scratch + n * n, piv,
+                      static_cast<size_t>(n) * sizeof(int64_t));
+          write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchLU);
+        }
         copy_mat(ctx.out.data, x, n * k);
         return;
       }

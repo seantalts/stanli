@@ -9,10 +9,21 @@
 // exactly the code of a build without the option.
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 #include <stanli/jit_blas.hpp>
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define STANLI_LU_HAVE_V2 1
+#elif defined(__SSE2__) || defined(_M_X64) || \
+    (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define STANLI_LU_HAVE_V2 1
+#endif
 
 namespace stanli {
 
@@ -568,18 +579,142 @@ inline int potrf_lower_or_portable(int64_t n, double* a, int64_t lda) {
   }
   return portable::potrf_lower(n, a, lda);
 }
+#ifdef STANLI_LU_HAVE_V2
+namespace detail {
+#if defined(__aarch64__) || defined(_M_ARM64)
+using LuV2 = float64x2_t;
+#define STANLI_LU_LD(p) vld1q_f64(p)
+#define STANLI_LU_ST(p, x) vst1q_f64(p, x)
+#define STANLI_LU_SP(s) vdupq_n_f64(s)
+#define STANLI_LU_MUL(a, b) vmulq_f64(a, b)
+#define STANLI_LU_SUB(a, b) vsubq_f64(a, b)
+#define STANLI_LU_DIV(a, b) vdivq_f64(a, b)
+#else
+using LuV2 = __m128d;
+#define STANLI_LU_LD(p) _mm_loadu_pd(p)
+#define STANLI_LU_ST(p, x) _mm_storeu_pd(p, x)
+#define STANLI_LU_SP(s) _mm_set1_pd(s)
+#define STANLI_LU_MUL(a, b) _mm_mul_pd(a, b)
+#define STANLI_LU_SUB(a, b) _mm_sub_pd(a, b)
+#define STANLI_LU_DIV(a, b) _mm_div_pd(a, b)
+#endif
+inline void lu_axpy(int64_t r, const double* __restrict col,
+                    double* __restrict dst, double s) noexcept {
+  const LuV2 vs = STANLI_LU_SP(s);
+  int64_t i = 0;
+  for (; i + 1 < r; i += 2)
+    STANLI_LU_ST(dst + i,
+                 STANLI_LU_SUB(STANLI_LU_LD(dst + i),
+                               STANLI_LU_MUL(STANLI_LU_LD(col + i), vs)));
+  if (i < r) dst[i] -= col[i] * s;
+}
+// 2-wide SIMD partial-pivoting LU (unfused mul+sub matches -ffp-contract=off;
+// no zero-skipping so IEEE 0*inf / 0*NaN match Eigen's PartialPivLU).
+inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
+                    int64_t* __restrict piv) noexcept {
+  const int64_t p = m < n ? m : n;
+  int info = 0;
+  for (int64_t k = 0; k < p; ++k) {
+    double* col = a + k * lda;
+    int64_t max_row = k;
+    double max_val = std::abs(col[k]);
+    for (int64_t i = k + 1; i < m; ++i) {
+      const double v = std::abs(col[i]);
+      const bool gt = v > max_val;
+      max_val = gt ? v : max_val;
+      max_row = gt ? i : max_row;
+    }
+    piv[k] = max_row;
+    if (max_row != k) {
+      double *pk = a + k, *pm = a + max_row;
+      for (int64_t j = 0; j < n; ++j, pk += lda, pm += lda) std::swap(*pk, *pm);
+    }
+    const double d = col[k];
+    const int64_t k1 = k + 1, r = m - k1;
+    double* lcol = col + k1;
+    if (d != 0.0) {
+      const LuV2 vd = STANLI_LU_SP(d);
+      int64_t i = 0;
+      for (; i + 1 < r; i += 2)
+        STANLI_LU_ST(lcol + i, STANLI_LU_DIV(STANLI_LU_LD(lcol + i), vd));
+      if (i < r) lcol[i] /= d;
+    } else if (info == 0) {
+      info = static_cast<int>(k1);
+    }
+    if (r <= 0 || k1 >= n) continue;
+    int64_t j = k1;
+    double* base = a + j * lda;
+    for (; j + 3 < n; j += 4, base += 4 * lda) {
+      double *c0 = base + k1, *c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
+      const double s[4] = {base[k], base[lda + k], base[2 * lda + k],
+                           base[3 * lda + k]};
+      const LuV2 k0 = STANLI_LU_SP(s[0]), k1v = STANLI_LU_SP(s[1]),
+                 k2 = STANLI_LU_SP(s[2]), k3 = STANLI_LU_SP(s[3]);
+      int64_t i = 0;
+      for (; i + 1 < r; i += 2) {
+        const LuV2 cv = STANLI_LU_LD(lcol + i);
+#define STANLI_LU_U(c, kv) \
+  STANLI_LU_ST((c) + i,    \
+               STANLI_LU_SUB(STANLI_LU_LD((c) + i), STANLI_LU_MUL(cv, kv)))
+        STANLI_LU_U(c0, k0), STANLI_LU_U(c1, k1v), STANLI_LU_U(c2, k2),
+            STANLI_LU_U(c3, k3);
+#undef STANLI_LU_U
+      }
+      if (i < r) {
+        const double ci = lcol[i];
+        c0[i] -= ci * s[0], c1[i] -= ci * s[1];
+        c2[i] -= ci * s[2], c3[i] -= ci * s[3];
+      }
+    }
+    for (; j < n; ++j, base += lda) lu_axpy(r, lcol, base + k1, base[k]);
+  }
+  return info;
+}
+inline void getrs_n_v2(int64_t n, int64_t nrhs, const double* __restrict a,
+                       int64_t lda, const int64_t* __restrict piv,
+                       double* __restrict b, int64_t ldb) noexcept {
+  for (int64_t k = 0; k < n; ++k)
+    if (piv[k] != k)
+      for (int64_t j = 0; j < nrhs; ++j)
+        std::swap(b[k + j * ldb], b[piv[k] + j * ldb]);
+  for (int64_t rhs = 0; rhs < nrhs; ++rhs) {
+    double* x = b + rhs * ldb;
+    for (int64_t j = 0; j < n; ++j)
+      lu_axpy(n - j - 1, a + j * lda + j + 1, x + j + 1, x[j]);
+    for (int64_t j = n - 1; j >= 0; --j) {
+      const double* col = a + j * lda;
+      x[j] /= col[j];
+      lu_axpy(j, col, x, x[j]);
+    }
+  }
+}
+#undef STANLI_LU_LD
+#undef STANLI_LU_ST
+#undef STANLI_LU_SP
+#undef STANLI_LU_MUL
+#undef STANLI_LU_SUB
+#undef STANLI_LU_DIV
+}  // namespace detail
+#endif
+
 inline int getrf_or_portable(int64_t m, int64_t n, double* a, int64_t lda,
                              int64_t* piv) {
   const int info = getrf(m, n, a, lda, piv);
   if (info >= 0) return info;
+#ifdef STANLI_LU_HAVE_V2
+  if (std::min(m, n) <= 64) return detail::getrf_v2(m, n, a, lda, piv);
+#endif
   return portable::getrf(m, n, a, lda, piv);
 }
 inline void getrs_or_portable(bool trans, int64_t n, int64_t nrhs,
                               const double* a, int64_t lda, const int64_t* piv,
                               double* b, int64_t ldb) {
-  if (!getrs(trans, n, nrhs, a, lda, piv, b, ldb)) {
-    portable::getrs(trans, n, nrhs, a, lda, piv, b, ldb);
-  }
+  if (getrs(trans, n, nrhs, a, lda, piv, b, ldb)) return;
+#ifdef STANLI_LU_HAVE_V2
+  if (!trans && n > 0 && n <= 64 && nrhs > 0 && nrhs <= 4)
+    return detail::getrs_n_v2(n, nrhs, a, lda, piv, b, ldb);
+#endif
+  portable::getrs(trans, n, nrhs, a, lda, piv, b, ldb);
 }
 inline int geqrf_or_portable(int64_t m, int64_t n, double* a, int64_t lda,
                              double* tau) {
