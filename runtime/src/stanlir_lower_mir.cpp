@@ -2517,6 +2517,7 @@ class Lowerer {
   Val int_elementwise(const Val& a, const Val* b,
                       FunctionRef<Val(const Val&, const Val*)> f);
   Val make_array(const mir::Expr& e);
+  Val complex_scalar(const mir::Expr& e);
   // Two container operands of a binary operator differ in shape. Where
   // the operator has one, Stan Math's check_matching_dims message is raised
   // when the statement runs, and the result stands in for the operator's;
@@ -9852,6 +9853,23 @@ Val Lowerer::stdlib_intrinsic_call(const mir::Expr& e) {
              std::to_string(e.args.size()), " arguments");
 }
 
+Val Lowerer::complex_scalar(const mir::Expr& e) {
+  if (e.args.size() != 3 && e.args.size() != 5)
+    refuse("FnComplexScalar: expected 3 or 5 arguments");
+  const int32_t sub_op = static_cast<int32_t>(e.args[0].lit_i);
+  std::vector<Val> ins;
+  ins.reserve(e.args.size() - 1);
+  uint8_t adj_mask = 0;
+  for (size_t k = 1; k < e.args.size(); ++k) {
+    ins.push_back(to_real(expr(e.args[k])));
+    if (autodiff(e.args[k])) adj_mask |= static_cast<uint8_t>(1u << (k - 1));
+  }
+  Val out;
+  out.kind = ViewKind::Vector;
+  out.len = 2;
+  return kernel(OP_COMPLEX_SCALAR, ins, out, 0, adj_mask, {sub_op}, e.name);
+}
+
 Val Lowerer::user_call(const mir::Expr& e, const mir::FunDef& f,
                        bool void_call) {
   if (f.arg_names.size() != e.args.size())
@@ -12931,6 +12949,7 @@ Val Lowerer::call(const mir::Expr& e) {
   if (e.fn_lib == mir::Expr::Lib::Internal) {
     if (e.name == "FnMakeArray" || e.name == "FnMakeRowVec")
       return make_array(e);
+    if (e.name == "FnComplexScalar") return complex_scalar(e);
     if (e.name == "FnLength" && e.args.size() == 1)
       return eval_shape_query(
           *shaped_builtin_spec("size", 1, BuiltinShapePolicy::ShapeQuery),

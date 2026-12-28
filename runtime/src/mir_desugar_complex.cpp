@@ -4,6 +4,7 @@
 #include "mir_tuples.hpp"
 
 #include <stanli/compile.hpp>
+#include <stanli/optable.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -21,11 +22,25 @@ namespace stanli {
 namespace mir {
 namespace desugar_complex_detail {
 
-constexpr double kHalfPi = 1.57079632679489661923132169163975144;
-constexpr double kLog2 = 0.693147180559945309417232121458176568;
-constexpr double kLog10 = 2.30258509299404568401799145468436421;
 constexpr UnsizedView kReal{0, UnsizedLeaf::Real};
 constexpr UnsizedView kInt{0, UnsizedLeaf::Int};
+
+std::optional<ComplexScalarOp> unary_complex_kernel_op(std::string_view fn) {
+  static constexpr std::pair<std::string_view, ComplexScalarOp> kOps[] = {
+      {"exp", ComplexScalarOp::Exp},     {"log", ComplexScalarOp::Log},
+      {"log10", ComplexScalarOp::Log10}, {"sqrt", ComplexScalarOp::Sqrt},
+      {"sin", ComplexScalarOp::Sin},     {"cos", ComplexScalarOp::Cos},
+      {"tan", ComplexScalarOp::Tan},     {"sinh", ComplexScalarOp::Sinh},
+      {"cosh", ComplexScalarOp::Cosh},   {"tanh", ComplexScalarOp::Tanh},
+      {"asin", ComplexScalarOp::Asin},   {"acos", ComplexScalarOp::Acos},
+      {"atan", ComplexScalarOp::Atan},   {"asinh", ComplexScalarOp::Asinh},
+      {"acosh", ComplexScalarOp::Acosh}, {"atanh", ComplexScalarOp::Atanh},
+      {"proj", ComplexScalarOp::Proj},
+  };
+  for (const auto& [name, op] : kOps)
+    if (name == fn) return op;
+  return std::nullopt;
+}
 
 std::string re_name(const std::string& name) { return name + ".real"; }
 std::string im_name(const std::string& name) { return name + ".imag"; }
@@ -259,43 +274,6 @@ Expr mk_logic(Expr::Kind kind, Expr a, Expr b) {
   return e;
 }
 
-// Local real-scalar expression DSL so every complex math formula reads as math.
-struct R {
-  Expr e;
-  R(Expr x) : e(std::move(x)) {}       // NOLINT(google-explicit-constructor)
-  R(double v) : e(mk_real(v)) {}       // NOLINT(google-explicit-constructor)
-  operator Expr() const { return e; }  // NOLINT(google-explicit-constructor)
-};
-
-R operator+(const R& a, const R& b) {
-  return mk_bin("Plus__", a.e, b.e, kReal);
-}
-R operator-(const R& a, const R& b) {
-  return mk_bin("Minus__", a.e, b.e, kReal);
-}
-R operator*(const R& a, const R& b) {
-  return mk_bin("Times__", a.e, b.e, kReal);
-}
-R operator/(const R& a, const R& b) {
-  return mk_bin("Divide__", a.e, b.e, kReal);
-}
-R operator-(const R& a) { return mk_unary("PMinus__", a.e, kReal); }
-Expr r_lt(const R& a, const R& b) { return mk_bin("Less__", a.e, b.e, kInt); }
-Expr r_gt(const R& a, const R& b) {
-  return mk_bin("Greater__", a.e, b.e, kInt);
-}
-Expr r_ge(const R& a, const R& b) { return mk_bin("Geq__", a.e, b.e, kInt); }
-Expr r_eq(const R& a, const R& b) { return mk_bin("Equals__", a.e, b.e, kInt); }
-R r_fn(const char* fn, const R& a) { return mk_unary(fn, a.e, kReal); }
-R r_fn2(const char* fn, const R& a, const R& b) {
-  return mk_bin(fn, a.e, b.e, kReal);
-}
-R r_sel(Expr c, const R& t, const R& f) {
-  return mk_ternary(std::move(c), t.e, f.e, kReal);
-}
-// Exact IEEE-754 signbit in pure real MIR (distinguishes -0.0 from +0.0).
-Expr r_signbit(const R& x) { return r_lt(r_fn2("atan2", x, -1.0), 0.0); }
-
 Stmt mk_decl(std::string id, SizedType type, bool data_only,
              std::optional<Expr> init = std::nullopt) {
   Stmt s;
@@ -496,12 +474,13 @@ class Desugarer {
     if (e.unsized.leaf != UnsizedLeaf::Int) return e;
     if (e.unsized.depth == 0)
       return e.kind == Expr::LitInt ? mk_real(static_cast<double>(e.lit_i))
-                                    : Expr(R(e) + 0.0);
+                                    : mk_bin("Plus__", e, mk_real(0.0), kReal);
     Expr eb = bind_temp(e, out);
     return emit_elementwise_real(
         {eb.unsized.depth, UnsizedLeaf::Real}, eb, out,
         [&](const std::vector<Expr>& idx, std::vector<Stmt>&) {
-          return Expr(R(mk_indexed(eb, idx, kInt)) + 0.0);
+          return mk_bin("Plus__", mk_indexed(eb, idx, kInt), mk_real(0.0),
+                        kReal);
         });
   }
 
@@ -597,262 +576,20 @@ class Desugarer {
                    rv)};
   }
 
-  // ---- Scalar complex math formulas (verified to ~1e-15 vs std::complex) ---
+  // ---- Native C99/Kahan complex scalar kernel dispatch ---------------------
 
-  // Scaled Smith's formula: power-of-two scaling avoids overflow/underflow
-  // (e.g. (1e308+1e308i)/(1e308+1e308i)) with zero rounding error and exact AD.
-  Pair scalar_div(const Pair& num, const Pair& den, std::vector<Stmt>& out) {
-    Pair n = bind_pair(num, out), d = bind_pair(den, out);
-    auto scale_for = [&](const Pair& p) -> R {
-      R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
-      return bind_temp(
-          r_sel(r_gt(m, 1e300), 0.25,
-                r_sel(mk_logic(Expr::EAnd, r_gt(m, 0.0), r_lt(m, 1e-250)),
-                      0x1p+100, 1.0)),
-          out);
-    };
-    R sn = scale_for(n), sd = scale_for(d);
-    R nr = bind_temp(R(n.re) * sn, out), ni = bind_temp(R(n.im) * sn, out);
-    R dr = bind_temp(R(d.re) * sd, out), di = bind_temp(R(d.im) * sd, out);
-    R unscale = bind_temp(sd / sn, out);
-    Pair res = alloc_pair(
-        "d", kReal,
-        n.re.data_only && n.im.data_only && d.re.data_only && d.im.data_only,
-        out);
-    auto smith = [&](const R& big, const R& small, bool c_dom) {
-      std::vector<Stmt> b;
-      R r = bind_temp(small / big, b);
-      R den_v = bind_temp(big + small * r, b);
-      assign_pair(res,
-                  {((c_dom ? (nr + ni * r) : (nr * r + ni)) / den_v) * unscale,
-                   ((c_dom ? (ni - nr * r) : (ni * r - nr)) / den_v) * unscale},
-                  b);
-      return b;
-    };
-    out.push_back(mk_if(r_ge(r_fn("abs", dr), r_fn("abs", di)),
-                        smith(dr, di, true), smith(di, dr, false)));
-    return res;
-  }
-
-  // Overflow/underflow-safe complex log: log(hi) + 0.5 * log1p((lo/hi)^2).
-  Pair scalar_log(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    R ax = bind_temp(r_fn("abs", p.re), out);
-    R ay = bind_temp(r_fn("abs", p.im), out);
-    const bool data = p.re.data_only && p.im.data_only;
-    std::string lr = fresh("lr");
-    out.push_back(mk_decl_u(lr, kReal, data));
-    auto log_branch = [&](const R& hi, const R& lo) {
-      std::vector<Stmt> b;
-      std::vector<Stmt> b_z = {mk_assign(lr, {}, r_fn("log", hi))};
-      std::vector<Stmt> b_nz;
-      R q = bind_temp(lo / hi, b_nz);
-      b_nz.push_back(
-          mk_assign(lr, {}, r_fn("log", hi) + 0.5 * r_fn("log1p", q * q)));
-      b.push_back(mk_if(r_eq(hi, 0.0), std::move(b_z), std::move(b_nz)));
-      return b;
-    };
-    out.push_back(mk_if(r_ge(ax, ay), log_branch(ax, ay), log_branch(ay, ax)));
-    return {mk_var(std::move(lr), kReal, data), r_fn2("atan2", p.im, p.re)};
-  }
-
-  // Overflow/underflow-safe complex sqrt with signed-zero branch preservation.
-  Pair scalar_sqrt_branch(const Pair& z, Expr neg_branch,
-                          std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
-    Expr big = bind_temp(r_gt(m, 1e300), out);
-    Expr tiny =
-        bind_temp(mk_logic(Expr::EAnd, r_gt(m, 0.0), r_lt(m, 1e-250)), out);
-    R s = bind_temp(r_sel(big, 0.25, r_sel(tiny, 0x1p+100, 1.0)), out);
-    R inv_sqrt_s = bind_temp(r_sel(big, 2.0, r_sel(tiny, 0x1p-50, 1.0)), out);
-    R x = bind_temp(R(p.re) * s, out), y = bind_temp(R(p.im) * s, out);
-    R r = bind_temp(r_fn2("hypot", x, y), out);
-    Pair res = alloc_pair("s", kReal, p.re.data_only && p.im.data_only, out);
-    std::vector<Stmt> b_pos, b_neg;
-    R u = bind_temp(r_fn("sqrt", 0.5 * r + 0.5 * x), b_pos);
-    assign_pair(
-        res,
-        {u * inv_sqrt_s, r_sel(r_eq(u, 0.0), p.im, (0.5 * y / u) * inv_sqrt_s)},
-        b_pos);
-    R va = bind_temp(r_fn("sqrt", 0.5 * r - 0.5 * x), b_neg);
-    R v = bind_temp(r_sel(std::move(neg_branch), -va, va), b_neg);
-    assign_pair(
-        res,
-        {r_sel(r_eq(va, 0.0), 0.0, (0.5 * y / v) * inv_sqrt_s), v * inv_sqrt_s},
-        b_neg);
-    out.push_back(mk_if(r_ge(x, 0.0), std::move(b_pos), std::move(b_neg)));
-    return res;
-  }
-
-  Pair scalar_pow(const Pair& base, const Pair& expo, std::vector<Stmt>& out) {
-    Pair a = bind_pair(base, out), b = bind_pair(expo, out);
-    Pair res = alloc_pair(
-        "p", kReal,
-        a.re.data_only && a.im.data_only && b.re.data_only && b.im.data_only,
-        out);
-    Expr a_zero = mk_logic(Expr::EAnd, r_eq(a.re, 0.0), r_eq(a.im, 0.0));
-    Expr b_zero = mk_logic(Expr::EAnd, r_eq(b.re, 0.0), r_eq(b.im, 0.0));
-    Expr b_one = mk_logic(Expr::EAnd, r_eq(b.re, 1.0), r_eq(b.im, 0.0));
-    // Only 0^0=(1,0), 0^1=a (preserves d/da=1), and 0^(pos real != 1)=(0,0)
-    // short-circuit; negative/complex exponents fall through to exp(b*log(a)).
-    Expr b_pos_real = mk_logic(Expr::EAnd, r_gt(b.re, 0.0), r_eq(b.im, 0.0));
-    Expr special =
-        mk_logic(Expr::EAnd, a_zero, mk_logic(Expr::EOr, b_zero, b_pos_real));
-    std::vector<Stmt> b_z, b_one_arm, b_other_z, b_nz;
-    assign_pair(res, a, b_one_arm);
-    assign_pair(res, {r_sel(b_zero, 1.0, 0.0), mk_real(0.0)}, b_other_z);
-    b_z.push_back(
-        mk_if(std::move(b_one), std::move(b_one_arm), std::move(b_other_z)));
-    assign_pair(res,
-                *unary_math("exp", kReal,
-                            complex_bilinear("Times__", b, scalar_log(a, b_nz),
-                                             kReal, false, b_nz),
-                            b_nz),
-                b_nz);
-    out.push_back(mk_if(std::move(special), std::move(b_z), std::move(b_nz)));
-    return res;
-  }
-
-  Pair scalar_asinh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Expr flip = bind_temp(r_signbit(p.re), out);
-    R ax = bind_temp(r_sel(flip, -R(p.re), p.re), out);
-    R ay = bind_temp(r_sel(flip, -R(p.im), p.im), out);
-    R m = bind_temp(r_fn2("fmax", ax, r_fn("abs", ay)), out);
-    Pair w = alloc_pair("as", kReal, p.re.data_only && p.im.data_only, out);
-    std::vector<Stmt> b_big, b_small, b_tiny, b_mid;
-    // For |z| > 1e150, sqrt(z^2 + 1) == z to full 53-bit precision:
-    // asinh(z) = log(z) + log(2) without overflowing z^2 or 2*z.
-    Pair lg = scalar_log({ax, ay}, b_big);
-    assign_pair(w, {R(lg.re) + kLog2, lg.im}, b_big);
-    assign_pair(w, {ax, ay}, b_tiny);
-    Pair s = scalar_sqrt_branch({ax * ax - ay * ay + 1.0, 2.0 * ax * ay},
-                                r_signbit(ay), b_mid);
-    assign_pair(w, scalar_log({ax + R(s.re), ay + R(s.im)}, b_mid), b_mid);
-    b_small.push_back(
-        mk_if(r_lt(m, 1e-10), std::move(b_tiny), std::move(b_mid)));
-    out.push_back(mk_if(r_gt(m, 1e150), std::move(b_big), std::move(b_small)));
-    return {r_sel(flip, -R(w.re), w.re), r_sel(flip, -R(w.im), w.im)};
-  }
-
-  // asin(z) = i * asinh(-i * z): matches C99 Annex G across all 4 quadrants.
-  Pair scalar_asin(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    Pair w = scalar_asinh({p.im, -R(p.re)}, out);
-    return {-R(w.im), w.re};
-  }
-
-  Pair scalar_atanh(const Pair& z, std::vector<Stmt>& out) {
-    Pair p = bind_pair(z, out);
-    R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
-    Pair res = alloc_pair("at", kReal, p.re.data_only && p.im.data_only, out);
-    std::vector<Stmt> b_tiny, b_reg;
-    assign_pair(res, p, b_tiny);
-    Pair a = scalar_log({1.0 + R(p.re), p.im}, b_reg);
-    Pair b = scalar_log({1.0 - R(p.re), -R(p.im)}, b_reg);
-    assign_pair(res, {0.5 * (R(a.re) - R(b.re)), 0.5 * (R(a.im) - R(b.im))},
-                b_reg);
-    out.push_back(mk_if(r_lt(m, 1e-10), std::move(b_tiny), std::move(b_reg)));
-    return res;
-  }
-
-  // Parameterized unary math: handles scalar AND Eigen containers natively for
-  // conj/PMinus__/exp/sin/cos/sinh/cosh, and scalar formulas for all 19 ops.
-  std::optional<Pair> unary_math(std::string_view fn, UnsizedView rv,
-                                 const Pair& z, std::vector<Stmt>& out) {
-    const bool vec_ok = is_scalar_real(rv) || is_eigen_real_view(rv);
-    const char* mul = is_eigen_real_view(rv) ? "EltTimes__" : "Times__";
-    if (vec_ok) {
-      if (fn == "conj") return Pair{z.re, mk_unary("PMinus__", z.im, rv)};
-      if (fn == "PMinus__")
-        return Pair{mk_unary("PMinus__", z.re, rv),
-                    mk_unary("PMinus__", z.im, rv)};
-      if (fn == "exp") {
-        Pair p = bind_pair(z, out);
-        Expr r = bind_temp(mk_unary("exp", p.re, rv), out);
-        return Pair{mk_bin(mul, r, mk_unary("cos", p.im, rv), rv),
-                    mk_bin(mul, r, mk_unary("sin", p.im, rv), rv)};
-      }
-      if (fn == "sin" || fn == "cos" || fn == "sinh" || fn == "cosh") {
-        Pair p = bind_pair(z, out);
-        const bool hyp = fn == "sinh" || fn == "cosh";
-        const bool is_cos = fn == "cos" || fn == "cosh";
-        Expr re = mk_bin(mul,
-                         mk_unary(hyp ? (is_cos ? "cosh" : "sinh")
-                                      : (is_cos ? "cos" : "sin"),
-                                  p.re, rv),
-                         mk_unary(hyp ? "cos" : "cosh", p.im, rv), rv);
-        Expr im = mk_bin(mul,
-                         mk_unary(hyp ? (is_cos ? "sinh" : "cosh")
-                                      : (is_cos ? "sin" : "cos"),
-                                  p.re, rv),
-                         mk_unary(hyp ? "sin" : "sinh", p.im, rv), rv);
-        if (fn == "cos") im = mk_unary("PMinus__", std::move(im), rv);
-        return Pair{std::move(re), std::move(im)};
-      }
-    }
-    if (!is_scalar_real(rv)) return std::nullopt;
-    if (fn == "log") return scalar_log(z, out);
-    if (fn == "log10") {
-      Pair l = scalar_log(z, out);
-      return Pair{R(l.re) / kLog10, R(l.im) / kLog10};
-    }
-    if (fn == "sqrt") {
-      Pair p = bind_pair(z, out);
-      return scalar_sqrt_branch(p, r_signbit(p.im), out);
-    }
-    if (fn == "tan") {
-      Pair p = bind_pair(z, out);
-      R sx = bind_temp(r_fn("sin", p.re), out);
-      R cx = bind_temp(r_fn("cos", p.re), out);
-      R ty = bind_temp(r_fn("tanh", p.im), out);
-      return scalar_div({sx, cx * ty}, {cx, -(sx * ty)}, out);
-    }
-    if (fn == "tanh") {
-      Pair p = bind_pair(z, out);
-      R tx = bind_temp(r_fn("tanh", p.re), out);
-      R sy = bind_temp(r_fn("sin", p.im), out);
-      R cy = bind_temp(r_fn("cos", p.im), out);
-      return scalar_div({tx * cy, sy}, {cy, tx * sy}, out);
-    }
-    if (fn == "asinh") return scalar_asinh(z, out);
-    if (fn == "asin") return scalar_asin(z, out);
-    if (fn == "acos") {
-      Pair a = scalar_asin(z, out);
-      return Pair{kHalfPi - R(a.re), -R(a.im)};
-    }
-    if (fn == "acosh") {
-      Pair p = bind_pair(z, out);
-      R m = bind_temp(r_fn2("fmax", r_fn("abs", p.re), r_fn("abs", p.im)), out);
-      Pair res = alloc_pair("ac", kReal, p.re.data_only && p.im.data_only, out);
-      std::vector<Stmt> b_big, b_reg;
-      Pair lg = scalar_log(p, b_big);
-      assign_pair(res, {R(lg.re) + kLog2, lg.im}, b_big);
-      Expr neg_y = r_signbit(p.im);
-      Pair s1 = scalar_sqrt_branch({R(p.re) + 1.0, p.im}, neg_y, b_reg);
-      Pair s2 = scalar_sqrt_branch({R(p.re) - 1.0, p.im}, neg_y, b_reg);
-      Pair prod = complex_bilinear("Times__", s1, s2, kReal, false, b_reg);
-      assign_pair(
-          res, scalar_log({R(p.re) + R(prod.re), R(p.im) + R(prod.im)}, b_reg),
-          b_reg);
-      out.push_back(mk_if(r_gt(m, 1e150), std::move(b_big), std::move(b_reg)));
-      return res;
-    }
-    if (fn == "atanh") return scalar_atanh(z, out);
-    if (fn == "atan") {
-      Pair p = bind_pair(z, out);
-      Pair w = scalar_atanh({p.im, -R(p.re)}, out);
-      return Pair{-R(w.im), w.re};
-    }
-    if (fn == "proj") {
-      Pair p = bind_pair(z, out);
-      Expr inf = mk_logic(Expr::EOr, mk_unary("is_inf", p.re, kInt),
-                          mk_unary("is_inf", p.im, kInt));
-      return Pair{r_sel(inf, mk_call("positive_infinity", {}, kReal), p.re),
-                  r_sel(inf, r_sel(r_signbit(p.im), -0.0, 0.0), p.im)};
-    }
-    return std::nullopt;
+  Pair call_cx_scalar(ComplexScalarOp op, std::vector<Expr> real_args,
+                      std::vector<Stmt>& out) {
+    std::vector<Expr> args;
+    args.reserve(1 + real_args.size());
+    args.push_back(mk_int(static_cast<long>(op)));
+    for (Expr& a : real_args) args.push_back(std::move(a));
+    Expr vec =
+        force_bind(mk_call("FnComplexScalar", std::move(args),
+                           {0, UnsizedLeaf::Vector}, Expr::Lib::Internal),
+                   out);
+    return {mk_indexed(vec, {mk_idx_single(mk_int(1))}, kReal),
+            mk_indexed(vec, {mk_idx_single(mk_int(2))}, kReal)};
   }
 
   // ---- Index & argument list helpers ---------------------------------------
@@ -985,11 +722,13 @@ class Desugarer {
       }
     }
     if (fn == "polar" && e.args.size() == 2) {
-      R r = bind_temp(promote_to_real(desugar_real_expr(e.args[0], out), out),
-                      out);
-      R th = bind_temp(promote_to_real(desugar_real_expr(e.args[1], out), out),
-                       out);
-      return {r * r_fn("cos", th), r * r_fn("sin", th)};
+      Expr r = bind_temp(
+          promote_to_real(desugar_real_expr(e.args[0], out), out), out);
+      Expr th = bind_temp(
+          promote_to_real(desugar_real_expr(e.args[1], out), out), out);
+      return {mk_bin("Times__", r, mk_unary("cos", th, kReal), kReal),
+              mk_bin("Times__", std::move(r),
+                     mk_unary("sin", std::move(th), kReal), kReal)};
     }
     if (fn == "PPlus__" && e.args.size() == 1)
       return desugar_complex_expr(e.args[0], out);
@@ -1017,17 +756,12 @@ class Desugarer {
     }
 
     if ((fn == "Divide__" || fn == "EltDivide__") && e.args.size() == 2) {
-      Pair a = desugar_complex_expr(e.args[0], out);
-      Pair b = desugar_complex_expr(e.args[1], out);
-      // P1-6: only use Eigen scalar-scale fast path on Eigen containers.
-      if (is_scalar_real(b.re.unsized) && is_eigen_real_view(rv)) {
-        Pair inv = scalar_div({mk_real(1.0), mk_real(0.0)}, b, out);
-        return complex_bilinear("Times__", a, inv, rv, false, out);
-      }
       return lift_binary_pair(
-          a, b, rv, out,
+          desugar_complex_expr(e.args[0], out),
+          desugar_complex_expr(e.args[1], out), rv, out,
           [&](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
-            return scalar_div(x, y, body);
+            return call_cx_scalar(ComplexScalarOp::Div,
+                                  {x.re, x.im, y.re, y.im}, body);
           });
     }
 
@@ -1036,7 +770,8 @@ class Desugarer {
           desugar_complex_expr(e.args[0], out),
           desugar_complex_expr(e.args[1], out), rv, out,
           [&](const Pair& x, const Pair& y, std::vector<Stmt>& body) {
-            return scalar_pow(x, y, body);
+            return call_cx_scalar(ComplexScalarOp::Pow,
+                                  {x.re, x.im, y.re, y.im}, body);
           });
     }
 
@@ -1074,16 +809,32 @@ class Desugarer {
     }
 
     if (e.args.size() == 1) {
-      Pair z = desugar_complex_expr(e.args[0], out);
-      if (auto direct = unary_math(fn, rv, z, out)) return std::move(*direct);
-      std::vector<Stmt> probe;
-      if (unary_math(fn, kReal, {mk_real(0.0), mk_real(0.0)}, probe)) {
+      if ((fn == "conj" || fn == "PMinus__") &&
+          (is_scalar_real(rv) || is_eigen_real_view(rv))) {
+        Pair z = desugar_complex_expr(e.args[0], out);
+        if (fn == "conj") return Pair{z.re, mk_unary("PMinus__", z.im, rv)};
+        return Pair{mk_unary("PMinus__", z.re, rv),
+                    mk_unary("PMinus__", z.im, rv)};
+      }
+      if (fn == "conj" || fn == "PMinus__") {
+        Pair zb = bind_pair(desugar_complex_expr(e.args[0], out), out);
+        return emit_elementwise_pair(
+            rv, zb.re, zb.re.data_only && zb.im.data_only, out,
+            [&](const std::vector<Expr>& idx, std::vector<Stmt>&) {
+              Expr re = elem_at(zb.re, idx), im = elem_at(zb.im, idx);
+              return Pair{fn == "conj" ? re : mk_unary("PMinus__", re, kReal),
+                          mk_unary("PMinus__", im, kReal)};
+            });
+      }
+      if (auto op = unary_complex_kernel_op(fn)) {
+        Pair z = desugar_complex_expr(e.args[0], out);
+        if (is_scalar_real(rv)) return call_cx_scalar(*op, {z.re, z.im}, out);
         Pair zb = bind_pair(z, out);
         return emit_elementwise_pair(
             rv, zb.re, zb.re.data_only && zb.im.data_only, out,
             [&](const std::vector<Expr>& idx, std::vector<Stmt>& body) {
-              return *unary_math(
-                  fn, kReal, {elem_at(zb.re, idx), elem_at(zb.im, idx)}, body);
+              return call_cx_scalar(
+                  *op, {elem_at(zb.re, idx), elem_at(zb.im, idx)}, body);
             });
       }
     }
@@ -1190,10 +941,12 @@ class Desugarer {
                       mk_unary("square", p.im, e.unsized), e.unsized);
       }
       auto eval = [&](const Pair& s, std::vector<Stmt>& body) -> Expr {
-        if (fn == "abs") return r_fn2("hypot", s.re, s.im);
-        if (fn == "arg") return r_fn2("atan2", s.im, s.re);
+        if (fn == "abs") return mk_bin("hypot", s.re, s.im, kReal);
+        if (fn == "arg")
+          return call_cx_scalar(ComplexScalarOp::Arg, {s.re, s.im}, body).re;
         Pair p = bind_pair(s, body);
-        return R(p.re) * R(p.re) + R(p.im) * R(p.im);
+        return mk_bin("Plus__", mk_bin("Times__", p.re, p.re, kReal),
+                      mk_bin("Times__", p.im, p.im, kReal), kReal);
       };
       if (is_scalar_real(e.unsized)) return eval(z, out);
       Pair zb = bind_pair(z, out);

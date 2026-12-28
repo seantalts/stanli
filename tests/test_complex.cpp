@@ -83,9 +83,13 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
                                    grad_j.empty() ? nullptr : grad_j.data());
 
   expect_near(tag + ": lp interp vs jit", lp_i, lp_j, 1e-13);
-  for (size_t k = 0; k < q.size(); ++k)
+  for (size_t k = 0; k < q.size(); ++k) {
+    if (std::isnan(grad_i[k]) && std::isnan(grad_j[k])) continue;
+    if (grad_i[k] == grad_j[k]) continue;
+    const double tol = 1e-13 * std::max(1e-300, std::abs(grad_i[k]));
     expect_near(tag + ": grad[" + std::to_string(k) + "] interp vs jit",
-                grad_i[k], grad_j[k], 1e-13);
+                grad_i[k], grad_j[k], tol);
+  }
 
   EvalResult out;
   out.lp = lp_i;
@@ -115,8 +119,9 @@ EvalResult eval_both_engines(const std::string& tag, const CompiledModel& cm,
     for (size_t k = 0; k < out.write_array.size(); ++k) {
       if (std::isnan(out.write_array[k]) && std::isnan(wa_jit[k])) continue;
       if (out.write_array[k] == wa_jit[k]) continue;
+      const double tol = 1e-13 * std::max(1e-300, std::abs(out.write_array[k]));
       expect_near(tag + ": wa[" + std::to_string(k) + "] interp vs jit",
-                  out.write_array[k], wa_jit[k], 1e-13);
+                  out.write_array[k], wa_jit[k], tol);
     }
   }
   return out;
@@ -736,7 +741,7 @@ void test_p1_edge_cases() {
     }
     generated quantities {
       complex p_neg = pow(to_complex(0.0, 0.0), to_complex(-1.0, 0.0));
-      complex p_cx_exp = pow(to_complex(0.0, 0.0), to_complex(1.0, 1.0));
+      complex p_imag_exp = pow(to_complex(0.0, 0.0), to_complex(0.0, 1.0));
     }
   )";
   const std::string data =
@@ -752,12 +757,12 @@ void test_p1_edge_cases() {
   expect_near("p1_edges: lp", res.lp, ref_lp, 1e-12);
   check_finite_diff_grad("p1_edges", cm, q, res.grad);
 
-  // P1-6: pow(0, -1) and pow(0, 1+i) must NOT short-circuit to (0, 0).
+  // P1-6: pow(0, -1) and pow(0, i) must NOT short-circuit to (0, 0).
   const size_t n_wa = res.write_array.size();
   expect_true("p1_edges: pow(0,-1) non-finite",
               !std::isfinite(res.write_array[n_wa - 4]) ||
                   !std::isfinite(res.write_array[n_wa - 3]));
-  expect_true("p1_edges: pow(0,1+i) non-finite",
+  expect_true("p1_edges: pow(0,i) non-finite",
               !std::isfinite(res.write_array[n_wa - 2]) ||
                   !std::isfinite(res.write_array[n_wa - 1]));
 }
@@ -811,10 +816,12 @@ void test_extreme_values_no_overflow() {
                       double rel_tol = 1e-12) {
     const double gr = res.write_array[1 + 2 * slot];
     const double gi = res.write_array[1 + 2 * slot + 1];
-    expect_near("extreme:" + label + ".re", gr, want.real(),
-                rel_tol * std::max(1.0, std::abs(want.real())));
-    expect_near("extreme:" + label + ".im", gi, want.imag(),
-                rel_tol * std::max(1.0, std::abs(want.imag())));
+    const double tol_r =
+        want.real() == 0.0 ? 1e-15 : rel_tol * std::abs(want.real());
+    const double tol_i =
+        want.imag() == 0.0 ? 1e-15 : rel_tol * std::abs(want.imag());
+    expect_near("extreme:" + label + ".re", gr, want.real(), tol_r);
+    expect_near("extreme:" + label + ".im", gi, want.imag(), tol_i);
   };
   constexpr double kPi = 3.14159265358979323846;
   const double log17 = std::log(1.7e308);
@@ -831,7 +838,7 @@ void test_extreme_values_no_overflow() {
   check_cx(7, "asn_big", C(0.5 * kPi, log17 + log2));
   check_cx(8, "acs_big", C(0.0, -(log17 + log2)));
   check_cx(9, "at_big", C(0.5 * kPi, 0.0));
-  check_cx(10, "ath_big", C(0.0, 0.5 * kPi));
+  check_cx(10, "ath_big", C(1.0 / 1.7e308, 0.5 * kPi));
   check_cx(11, "as_med", C(log1e200 + 1.5 * log2, 0.25 * kPi));
   check_cx(12, "ac_med", C(log1e200 + 1.5 * log2, 0.25 * kPi));
   check_cx(13, "d_tiny", C(1.0, 0.0));
@@ -960,6 +967,171 @@ void test_deep_nesting_and_complex_print() {
   expect_true("print_complex: formatted (1.5,-2.5)", captured == "(1.5,-2.5)");
 }
 
+void test_c99_kahan_probes() {
+  // All 7 C99/Kahan probes with strict relative tolerances (no absolute floor):
+  // 1. Container division by subnormal scalar: [1e-300+0i] / (1e-320+0i) ~ 1e20
+  // 2. Extreme mixed-scale division: (1e308+0i) / (1e-300+1e100i) ~ 1e-192 -
+  // 1e208i
+  // 3. Im(log(z)), arg(z), abs(z) gradients at 1e-200 and 1e+200
+  // 4. Small/large asinh, atanh(1e20) value & grad, acos(1+1e-20i) value & grad
+  // 5. Active pow(a, 0.5) at a=0 has singular/non-finite grad (not fabricated
+  // 0)
+  // 6. Subnormal sqrt(0.01 + denorm_min*i) ~ (0.1, 5*denorm_min)
+  // 7. log(inf+inf*i), sqrt(1+inf*i), proj(inf - nan*i) preserving -0.0 signbit
+  constexpr double kPi = 3.14159265358979323846;
+  auto expect_rel = [](const std::string& what, double got, double want,
+                       double rel_tol = 1e-12) {
+    const double tol = want == 0.0 ? 1e-15 : rel_tol * std::abs(want);
+    expect_near(what, got, want, tol);
+  };
+
+  // Probes 1, 2, 6, 7 (values & signbits via write_array, interp + JIT).
+  {
+    const std::string code = R"(
+      data {
+        complex_vector[2] v_small;
+        complex sub_den;
+        complex big_num;
+        complex mix_den;
+        complex sub_sq;
+      }
+      parameters { real a; }
+      model { target += -0.5 * a * a; }
+      generated quantities {
+        complex_vector[2] v_div = v_small / sub_den;
+        complex mix_q = big_num / mix_den;
+        complex sq_sub = sqrt(sub_sq);
+        complex log_ii = log(to_complex(positive_infinity(), positive_infinity()));
+        complex sq_1i = sqrt(to_complex(1.0, positive_infinity()));
+        complex pr_inan = proj(to_complex(positive_infinity(), -not_a_number()));
+      }
+    )";
+    const std::string data = R"({
+      "v_small": [[1e-300, 0.0], [2e-300, -1e-300]],
+      "sub_den": [1e-320, 0.0],
+      "big_num": [1e308, 0.0],
+      "mix_den": [1e-300, 1e100],
+      "sub_sq": [0.01, 4.9406564584124654e-324]
+    })";
+    CompiledModel cm = compile_stan_model("kahan_vals", code, data);
+    EvalResult res = eval_both_engines("kahan_vals", cm, {0.0});
+    // wa layout: a(0), v_div[1](1,2), v_div[2](3,4), mix_q(5,6), sq_sub(7,8),
+    //            log_ii(9,10), sq_1i(11,12), pr_inan(13,14).
+    const double sub_d = 1e-320;  // exact IEEE-754 subnormal value
+    expect_rel("P1 v_div[1].re", res.write_array[1], 1e-300 / sub_d);
+    expect_rel("P1 v_div[1].im", res.write_array[2], 0.0);
+    expect_rel("P1 v_div[2].re", res.write_array[3], 2e-300 / sub_d);
+    expect_rel("P1 v_div[2].im", res.write_array[4], -1e-300 / sub_d);
+    expect_rel("P2 mix_q.re", res.write_array[5], 1e-192);
+    expect_rel("P2 mix_q.im", res.write_array[6], -1e208);
+    expect_rel("P6 sq_sub.re", res.write_array[7], 0.1);
+    expect_rel("P6 sq_sub.im", res.write_array[8],
+               5.0 * std::numeric_limits<double>::denorm_min());
+    expect_true("P7 Re(log(inf+inf*i)) == +inf",
+                std::isinf(res.write_array[9]) && res.write_array[9] > 0.0);
+    expect_rel("P7 Im(log(inf+inf*i)) == pi/4", res.write_array[10],
+               0.25 * kPi);
+    expect_true("P7 Re(sqrt(1+inf*i)) == +inf",
+                std::isinf(res.write_array[11]) && res.write_array[11] > 0.0);
+    expect_true("P7 Im(sqrt(1+inf*i)) == +inf",
+                std::isinf(res.write_array[12]) && res.write_array[12] > 0.0);
+    expect_true("P7 Re(proj(inf-nan*i)) == +inf",
+                std::isinf(res.write_array[13]) && res.write_array[13] > 0.0);
+    expect_true(
+        "P7 Im(proj(inf-nan*i)) == -0.0",
+        res.write_array[14] == 0.0 && std::signbit(res.write_array[14]));
+  }
+
+  // Probe 3: Im(log(z)), arg(z), abs(z) gradients at 1e-200 and 1e+200.
+  {
+    const std::string code = R"(
+      parameters {
+        complex z_lo;
+        complex z_hi;
+        complex z_arg_lo;
+        complex z_arg_hi;
+        complex z_abs_lo;
+        complex z_abs_hi;
+      }
+      model {
+        target += get_imag(log(z_lo)) + get_imag(log(z_hi))
+                  + arg(z_arg_lo) + arg(z_arg_hi)
+                  + abs(z_abs_lo) + abs(z_abs_hi);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("kahan_log_arg_grad", code);
+    const std::vector<double> q = {1e-200, 1e-200, 1e200, 1e200,
+                                   1e-200, 1e-200, 1e200, 1e200,
+                                   1e-200, 1e-200, 1e200, 1e200};
+    EvalResult res = eval_both_engines("kahan_log_arg_grad", cm, q);
+    expect_rel("P3 dImLog_lo/dx", res.grad[0], -5e199);
+    expect_rel("P3 dImLog_lo/dy", res.grad[1], 5e199);
+    expect_rel("P3 dImLog_hi/dx", res.grad[2], -5e-201);
+    expect_rel("P3 dImLog_hi/dy", res.grad[3], 5e-201);
+    expect_rel("P3 dArg_lo/dx", res.grad[4], -5e199);
+    expect_rel("P3 dArg_lo/dy", res.grad[5], 5e199);
+    expect_rel("P3 dArg_hi/dx", res.grad[6], -5e-201);
+    expect_rel("P3 dArg_hi/dy", res.grad[7], 5e-201);
+    const double inv_s2 = 1.0 / std::sqrt(2.0);
+    expect_rel("P3 dAbs_lo/dx", res.grad[8], inv_s2);
+    expect_rel("P3 dAbs_lo/dy", res.grad[9], inv_s2);
+    expect_rel("P3 dAbs_hi/dx", res.grad[10], inv_s2);
+    expect_rel("P3 dAbs_hi/dy", res.grad[11], inv_s2);
+  }
+
+  // Probe 4: asinh(1e-10), atanh(1e-10), atanh(1e20), acos(1+1e-20i) values +
+  // grads.
+  {
+    const std::string code = R"(
+      parameters {
+        complex z1;
+        complex z2;
+        complex z3;
+        complex z4;
+      }
+      transformed parameters {
+        complex w1 = asinh(z1);
+        complex w2 = atanh(z2);
+        complex w3 = atanh(z3);
+        complex w4 = acos(z4);
+      }
+      model {
+        target += get_real(w1) + get_real(w2) + get_real(w3) + get_real(w4);
+      }
+    )";
+    CompiledModel cm = compile_stan_model("kahan_inv_trig", code);
+    const std::vector<double> q = {1e-10, 0.0, 1e-10, 0.0,
+                                   1e20,  0.0, 1.0,   1e-20};
+    EvalResult res = eval_both_engines("kahan_inv_trig", cm, q);
+    // wa: z1..z4 (0..7), w1(8,9), w2(10,11), w3(12,13), w4(14,15).
+    expect_rel("P4 asinh(1e-10).re", res.write_array[8], 1e-10);
+    expect_rel("P4 atanh(1e-10).re", res.write_array[10], 1e-10);
+    expect_rel("P4 atanh(1e20).re", res.write_array[12], 1e-20);
+    expect_rel("P4 atanh(1e20).im", res.write_array[13], 0.5 * kPi);
+    expect_rel("P4 acos(1+1e-20i).re", res.write_array[14], 1e-10);
+    expect_rel("P4 acos(1+1e-20i).im", res.write_array[15], -1e-10);
+    expect_rel("P4 d/dz1 asinh(1e-10)", res.grad[0], 1.0);
+    expect_rel("P4 d/dz2 atanh(1e-10)", res.grad[2], 1.0);
+    expect_rel("P4 d/dz3 atanh(1e20)", res.grad[4], -1e-40);
+    expect_rel("P4 d/dx acos(1+1e-20i)", res.grad[6], -5e9);
+    expect_rel("P4 d/dy acos(1+1e-20i)", res.grad[7], 5e9);
+  }
+
+  // Probe 5: active pow(to_complex(a, 0), to_complex(0.5, 0)) at a = 0 must
+  // NOT fabricate a zero gradient.
+  {
+    const std::string code = R"(
+      parameters { real a; }
+      model { target += get_real(pow(to_complex(a, 0.0), to_complex(0.5, 0.0))); }
+    )";
+    CompiledModel cm = compile_stan_model("kahan_pow_half_zero", code);
+    EvalResult res = eval_both_engines("kahan_pow_half_zero", cm, {0.0});
+    expect_near("P5 pow(0, 0.5) lp", res.lp, 0.0, 1e-15);
+    expect_true("P5 pow(0, 0.5) grad singular (non-finite)",
+                !std::isfinite(res.grad[0]));
+  }
+}
+
 void test_nested_arrays_and_broadcast() {
   const std::string code = R"(
     data {
@@ -1052,6 +1224,7 @@ int main() {
   test_signed_zero_branch_cuts();
   test_zero_base_pow_gradient();
   test_deep_nesting_and_complex_print();
+  test_c99_kahan_probes();
   test_fail_closed_refusals();
   return finish("test_complex");
 }
