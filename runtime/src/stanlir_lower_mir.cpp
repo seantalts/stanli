@@ -8311,7 +8311,7 @@ Val Lowerer::elementwise_unary(UnaryOp op, uint32_t aux, const Val& a,
   Val r = a;
   r.known = false;
   r.kv.clear();
-  if (integer && !is_int_scalar(a))
+  if (integer && !a.scalar() && a.is_int)
     return int_elementwise(a, nullptr, [&](const Val& x, const Val*) {
       return elementwise_unary(op, aux, x, true);
     });
