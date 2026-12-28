@@ -3495,7 +3495,7 @@ struct DirectEval : ColdCtx {
           r = unary_value_of<UnaryOp::Log>(0, xv);
           break;
         case UnaryOp::InvLogit:
-          r = stan::math::inv_logit(xv);
+          r = fast_inv_logit_scalar(xv);
           break;
         case UnaryOp::Log1pExp:
           r = stan::math::log1p_exp(xv);

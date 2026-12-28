@@ -17,6 +17,7 @@
 #include <stanli/stanlir_verify.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_runner.hpp>
+#include <stanli/stanlir_semantics.hpp>
 
 #include <stan/math/prim.hpp>
 #ifdef STANLI_EMBED_STANC
@@ -1755,11 +1756,11 @@ void expect_values(const std::string& what, const std::vector<double>& xs,
     }
 }
 
-// lgamma's native op gives block_math::lgamma_scalar's bits, and its pullback
-// seed * block_math::digamma_scalar's, in the interpreter and in generated
-// code, for scalars and for a vector. block_lgamma, the block loops' callout,
-// gives the same bits for every element, in a block and alone: lgamma_lane
-// (block_math_special.hpp, within 2 ULP of the true value,
+// lgamma's native op gives stanli::ir::fast_lgamma_scalar's bits, and its
+// pullback seed * block_math::digamma_scalar's, in the interpreter and in
+// generated code, for scalars and for a vector. block_lgamma, the block loops'
+// callout, gives the same bits for every element, in a block and alone:
+// lgamma_lane (block_math_special.hpp, within 2 ULP of the true value,
 // test_block_math_ulp) for positive normal x below 2^58, the integer table for
 // integers below 512, and lgamma_fallback_scalar for the rest.
 void test_lgamma_bits() {
@@ -1787,7 +1788,7 @@ void test_lgamma_bits() {
   const size_t n = xs.size();
   std::vector<double> want(n), dwant(n);
   for (size_t k = 0; k < n; ++k) {
-    want[k] = block_math::lgamma_scalar(xs[k]);
+    want[k] = stanli::ir::fast_lgamma_scalar(xs[k]);
     dwant[k] = 1.0 * block_math::digamma_scalar(xs[k]);
   }
   {

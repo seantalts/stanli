@@ -402,7 +402,7 @@ inline void run_block_unary_chunked(const double* xv, double* yv, uint32_t len,
                                 stanli::block_math::block_inv_logit);
         break;
       }
-      for (uint32_t n = 0; n < len; ++n) yv[n] = stan::math::inv_logit(xv[n]);
+      for (uint32_t n = 0; n < len; ++n) yv[n] = fast_inv_logit_scalar(xv[n]);
       break;
     case UnaryOp::Log1pExp:
       if (use_block) {
