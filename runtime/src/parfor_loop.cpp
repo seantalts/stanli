@@ -102,11 +102,39 @@ bool stan_num_threads_pinned() {
 namespace {
 
 using DataVec = std::vector<double>;
+using OptDataVec = std::optional<DataVec>;
+using BitVec = std::vector<uint8_t>;
+using BitTable = std::vector<BitVec>;
 
 template <typename T>
 void set_at(std::vector<T>& vec, uint32_t idx, T val, T fill = T{}) {
   if (idx >= vec.size()) vec.resize(idx + 1, fill);
   vec[idx] = std::move(val);
+}
+
+bool is_const_or_arg(OpKind k) {
+  return k == OpKind::Const || k == OpKind::Arg;
+}
+
+bool size_fits(const Module& m, ValueId v, int64_t cap) {
+  const int64_t sz = m.type(v).size();
+  return sz >= 0 && sz <= cap;
+}
+
+RegionId new_region(Module& m) {
+  const RegionId r{(uint32_t)m.regions.size()};
+  m.regions.emplace_back();
+  return r;
+}
+
+std::optional<Op> region_yield_op(const Module& m, RegionId r,
+                                  int expected_n_in = -1) {
+  const auto& ops = m.region(r).ops;
+  if (ops.empty()) return std::nullopt;
+  const Op y = m.op(ops.back());
+  if (y.kind != OpKind::Yield) return std::nullopt;
+  if (expected_n_in >= 0 && y.n_in != expected_n_in) return std::nullopt;
+  return y;
 }
 
 bool doubles_bits_equal(const double* a, const double* b, size_t n) {
@@ -139,17 +167,16 @@ bool fits_int32(int64_t v) {
          v <= std::numeric_limits<int32_t>::max();
 }
 
-using DropMaskTable = std::vector<std::pair<uint32_t, std::vector<uint8_t>>>;
+using DropMaskTable = std::vector<std::pair<uint32_t, BitVec>>;
 
-std::vector<uint8_t>& get_drop_mask(DropMaskTable& tbl, uint32_t key) {
+BitVec& get_drop_mask(DropMaskTable& tbl, uint32_t key) {
   for (auto& kv : tbl)
     if (kv.first == key) return kv.second;
   tbl.push_back({key, {}});
   return tbl.back().second;
 }
 
-const std::vector<uint8_t>* find_drop_mask(const DropMaskTable& tbl,
-                                           uint32_t key) {
+const BitVec* find_drop_mask(const DropMaskTable& tbl, uint32_t key) {
   for (const auto& kv : tbl)
     if (kv.first == key) return &kv.second;
   return nullptr;
@@ -177,7 +204,7 @@ ValueId new_val(Module& m, Type t, bool clear_needs_adj = true) {
 OpId append_op(Module& m, Op op, const std::vector<ValueId>& ins,
                const std::vector<ValueId>& outs,
                std::vector<OpId>* out_ops = nullptr,
-               RegionId* dst_r = nullptr) {
+               const RegionId* dst_r = nullptr) {
   op.first_in = (uint32_t)m.operands.size();
   op.n_in = (uint16_t)ins.size();
   m.operands.insert(m.operands.end(), ins.begin(), ins.end());
@@ -192,7 +219,7 @@ OpId append_op(Module& m, Op op, const std::vector<ValueId>& ins,
 
 OpId emit_yield_op(Module& m, const std::vector<ValueId>& ins,
                    std::vector<OpId>* out_ops = nullptr,
-                   RegionId* dst_r = nullptr) {
+                   const RegionId* dst_r = nullptr) {
   Op y;
   y.kind = OpKind::Yield;
   return append_op(m, y, ins, {}, out_ops, dst_r);
@@ -200,7 +227,7 @@ OpId emit_yield_op(Module& m, const std::vector<ValueId>& ins,
 
 OpId append_target_add(Module& m, ValueId v, uint8_t flags,
                        std::vector<OpId>* out_ops = nullptr,
-                       RegionId* dst_r = nullptr) {
+                       const RegionId* dst_r = nullptr) {
   Op ta;
   ta.kind = OpKind::TargetAdd;
   ta.flags = flags;
@@ -211,7 +238,7 @@ OpId emit_for_op(Module& m, uint8_t flags, ValueId lo, ValueId hi,
                  const std::vector<ValueId>& inits,
                  const std::vector<ValueId>& outs, RegionId body,
                  std::vector<OpId>* out_ops = nullptr,
-                 RegionId* dst_r = nullptr) {
+                 const RegionId* dst_r = nullptr) {
   Op fop;
   fop.kind = OpKind::For;
   fop.flags = flags;
@@ -227,7 +254,7 @@ OpId emit_for_op(Module& m, uint8_t flags, ValueId lo, ValueId hi,
 
 ValueId emit_const_pool(Module& m, Type t, const double* data, size_t count,
                         std::vector<OpId>* out_ops = nullptr,
-                        RegionId* dst_r = nullptr) {
+                        const RegionId* dst_r = nullptr) {
   const uint32_t off = (uint32_t)m.pool.size();
   if (data)
     m.pool.insert(m.pool.end(), data, data + count);
@@ -241,24 +268,60 @@ ValueId emit_const_pool(Module& m, Type t, const double* data, size_t count,
   return y;
 }
 
+ValueId emit_const_i32(Module& m, int64_t val,
+                       std::vector<OpId>* out_ops = nullptr,
+                       const RegionId* dst_r = nullptr) {
+  const double d = (double)val;
+  return emit_const_pool(m, Type::scalar(Elem::I32), &d, 1, out_ops, dst_r);
+}
+
+OpId emit_if_op(Module& m, ValueId cond, RegionId r0,
+                std::vector<OpId>* out_ops = nullptr,
+                const RegionId* dst_r = nullptr) {
+  Op op;
+  op.kind = OpKind::If;
+  op.first_region = r0.v;
+  op.n_regions = 2;
+  return append_op(m, op, {cond}, {}, out_ops, dst_r);
+}
+
+bool append_kernel_call(Module& m, uint16_t opcode, uint8_t variant,
+                        const std::vector<int64_t>& in_lens, int64_t out_len,
+                        std::shared_ptr<const void> udata,
+                        const std::vector<ValueId>& ins,
+                        const std::vector<ValueId>& outs, uint8_t adjoint_mask,
+                        bool may_throw, uint8_t flags,
+                        std::vector<OpId>* out_ops = nullptr,
+                        const RegionId* dst_r = nullptr) {
+  KernelSite site;
+  if (!bind_kernel_site(opcode, variant, in_lens, out_len, {}, std::move(udata),
+                        &site))
+    return false;
+  site.adjoint_mask = adjoint_mask;
+  site.may_throw = may_throw;
+  const uint32_t sid = (uint32_t)m.sites.size();
+  m.sites.push_back(std::move(site));
+  Op op;
+  op.kind = OpKind::CallKernel;
+  op.sub = (uint16_t)ir::KernelCall::Forward;
+  op.aux = sid;
+  op.flags = flags;
+  append_op(m, op, ins, outs, out_ops, dst_r);
+  return true;
+}
+
 ValueId emit_sum_vec_call(Module& m, ValueId src_v, uint8_t variant,
                           bool active, std::vector<OpId>* out_ops = nullptr,
-                          RegionId* dst_r = nullptr) {
-  KernelSite sum_site;
-  if (!bind_kernel_site(OP_SUM_VEC, variant, {m.type(src_v).size()}, 1, {},
-                        nullptr, &sum_site))
-    return ValueId{};
-  sum_site.adjoint_mask = active ? 1u : 0u;
-  const uint32_t sid = (uint32_t)m.sites.size();
-  m.sites.push_back(std::move(sum_site));
+                          const RegionId* dst_r = nullptr) {
   Type pt = Type::scalar(Elem::F64);
   if (active) pt.flags |= kStaticVar;
   const ValueId sv = new_val(m, pt, /*clear_needs_adj=*/false);
-  Op sop;
-  sop.kind = OpKind::CallKernel;
-  sop.sub = (uint16_t)ir::KernelCall::Forward;
-  sop.aux = sid;
-  append_op(m, sop, {src_v}, {sv}, out_ops, dst_r);
+  if (!append_kernel_call(m, OP_SUM_VEC, variant, {m.type(src_v).size()}, 1,
+                          nullptr, {src_v}, {sv}, active ? 1u : 0u, false, 0,
+                          out_ops, dst_r)) {
+    m.types.pop_back();
+    return ValueId{};
+  }
   return sv;
 }
 
@@ -275,8 +338,8 @@ bool is_post_ad_or_core_op(OpKind k) {
 ValueId emit_simple_op(Module& m, OpKind kind, uint16_t sub,
                        const std::vector<ValueId>& ins, Type out_t,
                        std::vector<OpId>* out_ops = nullptr,
-                       RegionId* dst_r = nullptr, bool clear_needs_adj = true,
-                       uint8_t flags = 0) {
+                       const RegionId* dst_r = nullptr,
+                       bool clear_needs_adj = true, uint8_t flags = 0) {
   const ValueId y = new_val(m, out_t, clear_needs_adj);
   Op op;
   op.kind = kind;
@@ -287,7 +350,8 @@ ValueId emit_simple_op(Module& m, OpKind kind, uint16_t sub,
 }
 
 ValueId emit_i32_binop(Module& m, BinaryOp sub, ValueId a, ValueId c,
-                       std::vector<OpId>* out_ops, RegionId* dst_r = nullptr) {
+                       std::vector<OpId>* out_ops,
+                       const RegionId* dst_r = nullptr) {
   return emit_simple_op(m, OpKind::Binary, (uint16_t)sub, {a, c},
                         Type::scalar(Elem::I32), out_ops, dst_r);
 }
@@ -381,15 +445,15 @@ struct BodyCheck {
       }
       switch (op.kind) {
         case OpKind::Print:
-          if (check_safety) return refuse_ns("body contains Print", ns);
-          break;
         case OpKind::Rng:
-          if (check_safety) return refuse_ns("body contains Rng", ns);
+          if (check_safety)
+            return refuse_ns(op.kind == OpKind::Print ? "body contains Print"
+                                                      : "body contains Rng",
+                             ns);
           break;
         case OpKind::TargetAdd:
           has_target_add = true;
-          ns += 2.0;
-          break;
+          [[fallthrough]];
         case OpKind::Reject:
         case OpKind::FatalError:
           ns += 2.0;
@@ -400,31 +464,22 @@ struct BodyCheck {
             return ns;
           }
           const KernelSite& s = m.sites[op.aux];
-          if (check_safety) {
-            // Stateful kernel sites keep their state (or per-trip state stack)
-            // per runner and site without cross-thread synchronization, so keep
-            // loops containing any solver (ODE, DAE, algebra, quadrature)
-            // sequential.
-            if (s.stateful || s.make_state != nullptr)
-              return refuse_ns("body contains stateful kernel site", ns);
-            if (is_disallowed_kernel(s.opcode))
-              return refuse_ns(
-                  "body contains disallowed/nested-parallel kernel", ns);
-          }
+          if (check_safety && (s.stateful || s.make_state != nullptr))
+            return refuse_ns("body contains stateful kernel site", ns);
+          if (check_safety && is_disallowed_kernel(s.opcode))
+            return refuse_ns("body contains disallowed/nested-parallel kernel",
+                             ns);
           ns += kernel_site_work_ns(s);
           break;
         }
         case OpKind::For: {
-          int64_t lo = 0, hi = 0;
-          int64_t trips = kUnknownTrips;
+          int64_t lo = 0, hi = 0, trips = kUnknownTrips;
           if (const_int_value(m, def, m.in(op, 0), &lo) &&
               const_int_value(m, def, m.in(op, 1), &hi) && fits_int32(lo) &&
-              fits_int32(hi)) {
+              fits_int32(hi))
             trips = hi >= lo ? (hi - lo + 1) : 0;
-          }
-          const double inner_ns =
-              walk_region(m, def, op.region_id(0), check_safety);
-          ns += (double)trips * inner_ns;
+          ns += (double)trips *
+                walk_region(m, def, op.region_id(0), check_safety);
           break;
         }
         case OpKind::While:
@@ -435,13 +490,11 @@ struct BodyCheck {
                 walk_region(m, def, op.region_id(1), false);
           break;
         case OpKind::If: {
-          const double then_ns =
-              walk_region(m, def, op.region_id(0), check_safety);
-          const double else_ns =
-              walk_region(m, def, op.region_id(1), check_safety);
           // Use max rather than average so early-return guards (e.g. cm_ddm,
           // mr_ss) do not dilute the hot branch's cost.
-          ns += 2.0 + std::max(then_ns, else_ns);
+          const double t = walk_region(m, def, op.region_id(0), check_safety);
+          const double e = walk_region(m, def, op.region_id(1), check_safety);
+          ns += 2.0 + std::max(t, e);
           break;
         }
         case OpKind::Const:
@@ -466,31 +519,25 @@ struct BodyCheck {
         case OpKind::Insert:
         case OpKind::CheckIndex: {
           const int64_t len = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 1;
-          double unit = 2.0;
-          if (op.kind == OpKind::Unary && is_heavy_unary((UnaryOp)op.sub))
-            unit = 15.0;
-          else if (op.kind == OpKind::Binary &&
-                   is_heavy_binary((BinaryOp)op.sub))
-            unit = 15.0;
-          else if (op.kind == OpKind::Ternary)
-            unit = 3.0;
+          const bool heavy =
+              (op.kind == OpKind::Unary && is_heavy_unary((UnaryOp)op.sub)) ||
+              (op.kind == OpKind::Binary && is_heavy_binary((BinaryOp)op.sub));
+          const double unit =
+              heavy ? 15.0 : (op.kind == OpKind::Ternary ? 3.0 : 2.0);
           ns += unit * (double)len;
           break;
         }
         case OpKind::Reduce: {
           const int64_t len = op.n_in > 0 ? m.type(m.in(op, 0)).size() : 1;
-          const bool lse = (ReduceOp)op.sub == ReduceOp::LogSumExp;
-          ns += (lse ? 18.0 : 2.5) * (double)len;
+          ns += ((ReduceOp)op.sub == ReduceOp::LogSumExp ? 18.0 : 2.5) *
+                (double)len;
           break;
         }
         case OpKind::DotRun:
           ns += 2.5 * (double)std::max<int64_t>(1, (int64_t)op.aux);
           break;
         case OpKind::Count_:
-          if (check_safety) {
-            refuse("invalid op kind");
-            return ns;
-          }
+          if (check_safety) return refuse_ns("invalid op kind", ns);
           break;
         default:
           break;
@@ -715,16 +762,10 @@ struct IrRegionCloner {
 
   uint32_t copy_const_or_arg_pool(const Op& sop, const Type& t) {
     if (&src == &dst) return sop.aux;
-    const int64_t sz = t.size();
-    if (sop.kind == OpKind::Const) {
-      const uint32_t off = (uint32_t)dst.pool.size();
-      dst.pool.insert(dst.pool.end(), src.pool.begin() + sop.aux,
-                      src.pool.begin() + sop.aux + sz);
-      return off;
-    }
-    const uint32_t off = (uint32_t)dst.data_pool.size();
-    dst.data_pool.insert(dst.data_pool.end(), src.data_pool.begin() + sop.aux,
-                         src.data_pool.begin() + sop.aux + sz);
+    const auto& sp = sop.kind == OpKind::Const ? src.pool : src.data_pool;
+    auto& dp = sop.kind == OpKind::Const ? dst.pool : dst.data_pool;
+    const uint32_t off = (uint32_t)dp.size();
+    dp.insert(dp.end(), sp.begin() + sop.aux, sp.begin() + sop.aux + t.size());
     return off;
   }
 
@@ -733,7 +774,7 @@ struct IrRegionCloner {
     const OpId did = ov.v < def.size() ? def[ov.v] : OpId{};
     if (!did.valid()) return false;
     const Op dop = src.op(did);
-    if (dop.kind != OpKind::Const && dop.kind != OpKind::Arg) return false;
+    if (!is_const_or_arg(dop.kind)) return false;
     const Type t = src.type(ov);
     const ValueId nv = add_val(t);
     Op nop = dop;
@@ -764,18 +805,9 @@ struct IrRegionCloner {
   }
 
   void emit_bail_op(RegionId tr_id) {
-    KernelSite bail_site;
-    if (!bind_kernel_site(OP_PAR_FOR_BAIL, 0, {}, 0, {}, nullptr, &bail_site))
+    if (!append_kernel_call(dst, OP_PAR_FOR_BAIL, 0, {}, 0, nullptr, {}, {}, 0,
+                            true, kEffect | kMayThrow, nullptr, &tr_id))
       throw std::logic_error("OP_PAR_FOR_BAIL kernel is not registered");
-    bail_site.may_throw = true;
-    const uint32_t sid = (uint32_t)dst.sites.size();
-    dst.sites.push_back(std::move(bail_site));
-    Op fb;
-    fb.kind = OpKind::CallKernel;
-    fb.sub = (uint16_t)ir::KernelCall::Forward;
-    fb.aux = sid;
-    fb.flags = kEffect | kMayThrow;
-    append_op(dst, fb, {}, {}, nullptr, &tr_id);
   }
 
   void clone_region(RegionId src_r, RegionId dst_r,
@@ -840,7 +872,7 @@ struct IrRegionCloner {
       }
       nop.n_out = n_out;
 
-      if (sop.kind == OpKind::Const || sop.kind == OpKind::Arg) {
+      if (is_const_or_arg(sop.kind)) {
         nop.aux = copy_const_or_arg_pool(sop, src.type(src.out(sop, 0)));
       } else if (sop.kind == OpKind::CallKernel) {
         const uint32_t sidx = (uint32_t)dst.sites.size();
@@ -868,80 +900,58 @@ struct IrRegionCloner {
           // Clone the else arm normally; replace the speculative then arm with
           // OP_PAR_FOR_BAIL (guarded by the slot's ever_written bitmask when
           // the slot is Hybrid so static ReadOnly holes stay on the fast path).
-          const RegionId sr0 = sop.region_id(0);
-          const RegionId sr1 = sop.region_id(1);
-          const RegionId dr1{first_r + 1u};
+          const RegionId sr0 = sop.region_id(0), sr1 = sop.region_id(1);
+          const RegionId dr0{first_r}, dr1{first_r + 1u};
           clone_region(sr1, dr1, drop_out);
-          const RegionId dr0{first_r};
           const ValueId ew_tbl = oi.v < spec_guard_ew_tbl.size()
                                      ? spec_guard_ew_tbl[oi.v]
                                      : ValueId{};
           const auto& sr0_ops = src.region(sr0).ops;
-          Op src_ext_op{};
-          bool have_ext = false;
-          if (ew_tbl.valid() && !sr0_ops.empty()) {
-            const Op op0 = src.op(sr0_ops[0]);
-            if (op0.kind == OpKind::Extract && op0.n_in >= 2) {
-              src_ext_op = op0;
-              have_ext = true;
-            }
-          }
-          if (have_ext) {
-            RegionId d_reg = dr0;
+          if (ew_tbl.valid() && !sr0_ops.empty() &&
+              src.op(sr0_ops[0]).kind == OpKind::Extract &&
+              src.op(sr0_ops[0]).n_in >= 2) {
+            const Op ext = src.op(sr0_ops[0]);
             std::vector<ValueId> eins{ew_tbl};
-            for (int ii = 1; ii < src_ext_op.n_in; ++ii)
-              eins.push_back(map_val(src.in(src_ext_op, ii)));
+            for (int ii = 1; ii < ext.n_in; ++ii)
+              eins.push_back(map_val(src.in(ext, ii)));
             const ValueId ew_v =
                 emit_simple_op(dst, OpKind::Extract, 0, eins,
-                               Type::scalar(Elem::I32), nullptr, &d_reg);
-            const ValueId zv = emit_const_pool(dst, Type::scalar(Elem::I32),
-                                               nullptr, 1, nullptr, &d_reg);
+                               Type::scalar(Elem::I32), nullptr, &dr0);
+            const ValueId zv = emit_const_i32(dst, 0, nullptr, &dr0);
             const ValueId cv = emit_simple_op(
                 dst, OpKind::Cmp, (uint16_t)CmpOp::Ne, {ew_v, zv},
-                Type::scalar(Elem::I1), nullptr, &d_reg);
-
-            const uint32_t g_r0 = (uint32_t)dst.regions.size();
-            dst.regions.emplace_back();
-            dst.regions.emplace_back();
-            RegionId gr0{g_r0}, gr1{g_r0 + 1u};
+                Type::scalar(Elem::I1), nullptr, &dr0);
+            const RegionId gr0 = new_region(dst);
+            const RegionId gr1 = new_region(dst);
             emit_bail_op(gr0);
             emit_yield_op(dst, {}, nullptr, &gr0);
             emit_yield_op(dst, {}, nullptr, &gr1);
-            Op gif;
-            gif.kind = OpKind::If;
-            gif.first_region = g_r0;
-            gif.n_regions = 2;
-            append_op(dst, gif, {cv}, {}, nullptr, &d_reg);
-
+            emit_if_op(dst, cv, gr0, nullptr, &dr0);
             clone_region(sr0, dr0, drop_out);
           } else {
             const Op ey = src.op(src.region(sr1).ops.back());
             emit_bail_op(dr0);
-            RegionId d_reg = dr0;
             std::vector<ValueId> dummy_ins;
             for (int k = 0; k < sop.n_out; ++k) {
-              if (drop_out && k < (int)drop_out->size() &&
-                  (*drop_out)[(size_t)k])
-                continue;
-              const ValueId ev = src.in(ey, k);
-              const ValueId mv = get_vmap(ev.v);
+              if (is_dropped(drop_out, k)) continue;
+              const ValueId ev = src.in(ey, k), mv = get_vmap(ev.v);
+              bool in_sr1 = false;
               if (mv.valid()) {
-                bool in_sr1 = false;
                 for (OpId r_oi : src.region(sr1).ops) {
                   const Op rop = src.op(r_oi);
                   for (int o = 0; o < rop.n_out; ++o)
                     if (src.out(rop, o) == ev) in_sr1 = true;
                 }
-                if (!in_sr1) {
-                  dummy_ins.push_back(mv);
-                  continue;
-                }
               }
-              const Type et = src.type(ev);
-              dummy_ins.push_back(emit_const_pool(
-                  dst, et, nullptr, (size_t)et.size(), nullptr, &d_reg));
+              if (mv.valid() && !in_sr1) {
+                dummy_ins.push_back(mv);
+              } else {
+                const Type et = src.type(ev);
+                dummy_ins.push_back(emit_const_pool(
+                    dst, et, nullptr, (size_t)et.size(), nullptr, &dr0));
+              }
             }
-            emit_yield_op(dst, dummy_ins, nullptr, &d_reg);
+            emit_yield_op(dst, dummy_ins, nullptr, &dr0);
           }
         } else {
           for (int k = 0; k < sop.n_regions; ++k) {
@@ -1065,25 +1075,14 @@ ValueId emit_parfor_call(
     }
   }
 
-  KernelSite site;
-  if (!bind_kernel_site(OP_PAR_FOR, 0, in_lens, 1, {}, spec, &site))
-    return ValueId{};
-  site.adjoint_mask = mask;
-  site.may_throw = true;
-  const uint32_t site_idx = (uint32_t)m.sites.size();
-  m.sites.push_back(std::move(site));
-
   Type res_t = Type::scalar(Elem::F64);
   if (any_active) res_t.flags |= kStaticVar;
-  const ValueId res_v{(uint32_t)m.types.size()};
-  m.types.push_back(res_t);
-
-  Op call_op;
-  call_op.kind = OpKind::CallKernel;
-  call_op.sub = (uint16_t)ir::KernelCall::Forward;
-  call_op.aux = site_idx;
-  call_op.flags = kEffect | kMayThrow;
-  append_op(m, call_op, inputs, {res_v}, out_ops);
+  const ValueId res_v = new_val(m, res_t, /*clear_needs_adj=*/false);
+  if (!append_kernel_call(m, OP_PAR_FOR, 0, in_lens, 1, spec, inputs, {res_v},
+                          mask, true, kEffect | kMayThrow, out_ops)) {
+    m.types.pop_back();
+    return ValueId{};
+  }
 
   if (emit_target_add)
     append_target_add(m, res_v, kEffect | (any_compensated ? kCompensated : 0),
@@ -1206,8 +1205,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
   out.captured_vals = std::move(ctx.captured_vals);
   out.captured_active = std::move(ctx.captured_active);
 
-  const RegionId child_for_body{(uint32_t)cm->regions.size()};
-  cm->regions.emplace_back();
+  const RegionId child_for_body = new_region(*cm);
   const ValueId orig_iv = m.region(orig_body).args[0];
   cloner.clone_region_args(orig_body, child_for_body);
   const ValueId new_iv = cloner.map_val(orig_iv);
@@ -1222,9 +1220,7 @@ OutlinedLoop build_outlined_child(const Module& m, const StageMap& stage,
       y = emit_i32_binop(*cm, BinaryOp::ISub, new_iv, p_lo, &index_ops);
     } else {
       const ValueId base = self(self, 0);
-      const double dd = (double)d;
-      const ValueId k =
-          emit_const_pool(*cm, Type::scalar(Elem::I32), &dd, 1, &index_ops);
+      const ValueId k = emit_const_i32(*cm, d, &index_ops);
       y = emit_i32_binop(*cm, BinaryOp::IAdd, base, k, &index_ops);
     }
     slot_index.push_back({d, y});
@@ -1561,13 +1557,11 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
     for (const auto& [op_id, dv] : tbl) {
       const Op iop = m.op(OpId{op_id});
       for (int arm = 0; arm < n_arms; ++arm) {
-        const Region& ar = m.region(iop, arm);
-        if (ar.ops.empty()) return false;
-        const Op yop = m.op(ar.ops.back());
-        if (yop.kind != OpKind::Yield || yop.n_in != iop.n_out) return false;
+        const auto yop = region_yield_op(m, iop.region_id(arm), iop.n_out);
+        if (!yop) return false;
         for (int k = 0; k < iop.n_out; ++k)
           if (dv[(size_t)k] &&
-              (!is_carrier[m.in(yop, k).v] ||
+              (!is_carrier[m.in(*yop, k).v] ||
                (check_init && !is_carrier[m.in(iop, 2 + k).v])))
             return false;
       }
@@ -1578,7 +1572,7 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
       !check_drop(plan->drop_for_slots, 1, true))
     return false;
 
-  bool found_insert = false;
+  int n_inserts = 0, n_matched_inserts = 0;
   std::vector<uint8_t> has_insert_delta(m.num_ops(), 0);
   for (uint32_t cv : carrier_list) {
     for (const auto& [uoi, idx] : users[cv]) {
@@ -1607,37 +1601,31 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
         plan->drop_extracts.push_back(uoi.v);
         plan->drop_adds.push_back(add_oi.v);
         plan->insert_to_delta.push_back({ins_oi.v, delta});
-        has_insert_delta[ins_oi.v] = 1;
+        if (!has_insert_delta[ins_oi.v]) {
+          has_insert_delta[ins_oi.v] = 1;
+          ++n_matched_inserts;
+        }
       } else if (u.kind == OpKind::Insert && idx == 0) {
-        found_insert = true;
+        ++n_inserts;
       }
     }
   }
-  if (!found_insert) return false;
-  for (uint32_t cv : carrier_list) {
-    for (const auto& [uoi, idx] : users[cv]) {
-      if (!uoi.valid()) continue;
-      const Op u = m.op(uoi);
-      if (u.kind == OpKind::Insert && idx == 0 && !has_insert_delta[uoi.v])
-        return false;
-    }
-  }
+  if (n_inserts == 0 || n_matched_inserts != n_inserts) return false;
 
-  auto is_same_or_excl = [&](RegionId r1, RegionId r2) -> bool {
+  auto chain = [&](RegionId r) {
+    std::vector<std::pair<uint32_t, int>> out;
+    for (int d = 0;
+         d < 256 && r.v < reg_owner.size() && reg_owner[r.v].op.valid(); ++d) {
+      const Owner ow = reg_owner[r.v];
+      out.push_back({ow.op.v, ow.arm});
+      if (r == body_r) break;
+      r = op_reg(ow.op);
+      if (!r.valid()) break;
+    }
+    return out;
+  };
+  auto is_excl = [&](RegionId r1, RegionId r2) {
     if (r1 == r2) return false;
-    auto chain = [&](RegionId r) {
-      std::vector<std::pair<uint32_t, int>> out;
-      for (int d = 0;
-           d < 256 && r.v < reg_owner.size() && reg_owner[r.v].op.valid();
-           ++d) {
-        const Owner ow = reg_owner[r.v];
-        out.push_back({ow.op.v, ow.arm});
-        if (r == body_r) break;
-        r = op_reg(ow.op);
-        if (!r.valid()) break;
-      }
-      return out;
-    };
     const auto c1 = chain(r1), c2 = chain(r2);
     for (const auto& [op1, arm1] : c1)
       for (const auto& [op2, arm2] : c2)
@@ -1656,7 +1644,7 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
     }
     for (size_t i = 0; i < fwd_regs.size(); ++i)
       for (size_t j = i + 1; j < fwd_regs.size(); ++j)
-        if (!is_same_or_excl(fwd_regs[i], fwd_regs[j])) return false;
+        if (!is_excl(fwd_regs[i], fwd_regs[j])) return false;
   }
   return true;
 }
@@ -1707,10 +1695,10 @@ struct SegTracer {
   std::vector<uint8_t> cur_present;
   std::vector<uint32_t> cur_dirty;
   // Per-iteration bitsets.
-  std::vector<std::vector<uint8_t>> rbw;
-  std::vector<std::vector<uint8_t>> write;
-  std::vector<std::vector<uint8_t>> killed;
-  std::vector<uint8_t> nan_guard_slots;
+  BitTable rbw;
+  BitTable write;
+  BitTable killed;
+  BitVec nan_guard_slots;
   std::vector<uint32_t> spec_nan_guard_ifs;
   std::vector<std::pair<uint32_t, int>> spec_nan_guard_src_slot;
   bool has_effect = false;
@@ -1755,13 +1743,7 @@ struct SegTracer {
     set_sym(v.v, {SymTag::KnownData, -1});
   }
 
-  void clear_sym() {
-    for (uint32_t v : cur_dirty) {
-      cur_present[v] = 0;
-      cur_sym[v] = SymTag{};
-    }
-    cur_dirty.clear();
-  }
+  void clear_sym() { rollback_to(0); }
 
   void rollback_to(size_t mark) {
     while (cur_dirty.size() > mark) {
@@ -1776,9 +1758,8 @@ struct SegTracer {
     if (v.v < cur_present.size() && cur_present[v.v]) return cur_sym[v.v];
     if (v.v < def.size() && def[v.v].valid()) {
       const Op dop = m.op(def[v.v]);
-      if (dop.kind == OpKind::Const || dop.kind == OpKind::Arg) {
-        const int64_t sz = m.type(v).size();
-        if (sz >= 0 && sz <= kSegMaxDataElems && ev.has_value(v))
+      if (is_const_or_arg(dop.kind)) {
+        if (size_fits(m, v, kSegMaxDataElems) && ev.has_value(v))
           return {SymTag::KnownData, -1};
       }
     }
@@ -1887,8 +1868,8 @@ struct SegTracer {
       nan_guard_slots[(size_t)slot] = 1;
   }
 
-  void mark_slot_elem(std::vector<std::vector<uint8_t>>& bits, int slot,
-                      int64_t flat, const std::vector<uint8_t>* mask) {
+  void mark_slot_elem(BitTable& bits, int slot, int64_t flat,
+                      const BitVec* mask) {
     if (slot < 0 || slot >= K || is_scatter_sum[(size_t)slot]) return;
     if (mask && in_nan_guard_) return mark_nan_guard(slot);
     const SlotTrack& tr = tracks[(size_t)slot];
@@ -1926,13 +1907,49 @@ struct SegTracer {
   void clear_outs(const Op& op) {
     for (int k = 0; k < op.n_out; ++k) set_sym(m.out(op, k).v, SymTag{});
   }
-  bool set_local_mask(ValueId out, int copy_slot, std::vector<uint8_t> nan_m,
-                      std::vector<uint8_t> copy_m) {
+  size_t slot_bits(int slot) const { return tracks[(size_t)slot].bits_size(); }
+  int new_empty_overlay(int slot) {
+    return new_overlay(slot, BitVec(slot_bits(slot), 0));
+  }
+  bool set_local_mask(ValueId out, int copy_slot, BitVec nan_m, BitVec copy_m) {
     const int mid =
         new_local_mask(copy_slot, std::move(nan_m), std::move(copy_m));
     if (mid < 0) return false;
     set_sym(out.v, {SymTag::LocalMask, mid});
     return true;
+  }
+
+  template <typename OnElem, typename OnAll>
+  void visit_indexed(const Op& op, ValueId base, int n_idx, bool is_run,
+                     int64_t run_len, int slot, OnElem&& on_elem,
+                     OnAll&& on_all) {
+    const SlotTrack& tr = tracks[(size_t)slot];
+    if (!tr.elem_tracked) return on_all();
+    if (is_run) {
+      const double* iv = lookup_data(m.in(op, 1));
+      int64_t start = 0;
+      if (iv && m.type(m.in(op, 1)).size() == 1 && as_int(iv[0], &start) &&
+          run_len >= 0 && start >= 0 && start + run_len <= tr.len) {
+        for (int64_t e = start; e < start + run_len; ++e) on_elem(e);
+        return;
+      }
+      return on_all();
+    }
+    if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
+      const double* iv = lookup_data(m.in(op, 1));
+      if (!iv) return on_all();
+      const int64_t iv_len = m.type(m.in(op, 1)).size();
+      for (int64_t j = 0; j < iv_len; ++j) {
+        int64_t at = 0;
+        if (as_int(iv[j], &at) && at >= 0 && at < tr.len) on_elem(at);
+      }
+      return;
+    }
+    int64_t flat = 0;
+    if (eval_flat_idx(op, 1, n_idx, m.type(base), &flat))
+      on_elem(flat);
+    else
+      on_all();
   }
 
   void mark_local_mask_copied_rbw(const LocalMaskRef& lm,
@@ -2006,15 +2023,15 @@ struct SegTracer {
 
   bool try_fold_pure(OpId oi, const Op& op) {
     if (!is_fold_pure_op(op) || !all_inputs_data(op)) return false;
-    const int64_t out_sz = op.n_out > 0 ? m.type(m.out(op, 0)).size() : 0;
-    if (out_sz < 0 || out_sz > kSegMaxDataElems) return false;
+    if (op.n_out > 0 && !size_fits(m, m.out(op, 0), kSegMaxDataElems))
+      return false;
     for (int k = 0; k < op.n_in; ++k) {
       if (!ev.has_value(m.in(op, k))) return false;
     }
     for (int k = 0; k < op.n_out; ++k) {
       if (!ev.has_value(m.out(op, k))) return false;
     }
-    if (op.kind == OpKind::Const || op.kind == OpKind::Arg) {
+    if (is_const_or_arg(op.kind)) {
       if (op.n_out > 0) set_sym(m.out(op, 0).v, {SymTag::KnownData, -1});
       return true;
     }
@@ -2055,11 +2072,8 @@ struct SegTracer {
 
   std::optional<Op> single_yield_else(const Op& op) const {
     if (op.n_out != 1 || op.n_regions != 2) return std::nullopt;
-    const Region& else_r = m.region(op, 1);
-    if (else_r.ops.size() != 1) return std::nullopt;
-    const Op ey = m.op(else_r.ops[0]);
-    if (ey.kind != OpKind::Yield || ey.n_in != 1) return std::nullopt;
-    return ey;
+    if (m.region(op, 1).ops.size() != 1) return std::nullopt;
+    return region_yield_op(m, op.region_id(1), 1);
   }
 
   bool match_direct_hole_fill_copy(const Op& op, ValueId dst_arr,
@@ -2071,12 +2085,11 @@ struct SegTracer {
     if (m.in(*ey, 0) != dst_arr) return false;
     const Region& then_r = m.region(op, 0);
     if (then_r.ops.size() < 2 || then_r.ops.size() > 3) return false;
-    const Op ty = m.op(then_r.ops.back());
-    if (ty.kind != OpKind::Yield || ty.n_in != 1) return false;
-    const OpId ins_id = then_r.ops[then_r.ops.size() - 2];
-    const Op ins_op = m.op(ins_id);
+    const auto ty = region_yield_op(m, op.region_id(0), 1);
+    if (!ty) return false;
+    const Op ins_op = m.op(then_r.ops[then_r.ops.size() - 2]);
     if (ins_op.kind != OpKind::Insert || (ins_op.law & kInsertRun) != 0 ||
-        ins_op.n_in < 3 || m.out(ins_op, 0) != m.in(ty, 0) ||
+        ins_op.n_in < 3 || m.out(ins_op, 0) != m.in(*ty, 0) ||
         m.in(ins_op, 0) != dst_arr)
       return false;
     if (dst_ext_id.valid()) {
@@ -2088,8 +2101,9 @@ struct SegTracer {
     }
     const ValueId src_val = m.in(ins_op, ins_op.n_in - 1);
     const OpId src_ext_id = find_extract_def(src_val);
-    if (!src_ext_id.valid()) return false;
-    if (then_r.ops.size() == 3 && then_r.ops[0] != src_ext_id) return false;
+    if (!src_ext_id.valid() ||
+        (then_r.ops.size() == 3 && then_r.ops[0] != src_ext_id))
+      return false;
     const int src_slot =
         non_scatter_src_slot(m.in(m.op(src_ext_id), 0), dst_arr);
     if (src_slot < 0) return false;
@@ -2104,24 +2118,23 @@ struct SegTracer {
     const auto ey = single_yield_else(op);
     if (!ey) return false;
     const Type ot = m.type(m.out(op, 0));
-    if (ot.rank != 0 || ot.size() != 1) return false;
     int64_t ev_i = 1;
-    if (!const_int_value(m, def, m.in(*ey, 0), &ev_i) || ev_i != 0)
+    if (ot.rank != 0 || ot.size() != 1 ||
+        !const_int_value(m, def, m.in(*ey, 0), &ev_i) || ev_i != 0)
       return false;
     const Region& then_r = m.region(op, 0);
     if (then_r.ops.size() < 4 || then_r.ops.size() > 6) return false;
-    const Op ty = m.op(then_r.ops.back());
-    if (ty.kind != OpKind::Yield || ty.n_in != 1) return false;
+    const auto ty = region_yield_op(m, op.region_id(0), 1);
+    if (!ty) return false;
     size_t idx = 0;
     const Op ext_op = m.op(then_r.ops[idx++]);
     if (ext_op.kind != OpKind::Extract || ext_op.n_in < 2) return false;
-    const ValueId sv = m.out(ext_op, 0);
     const int src_slot = non_scatter_src_slot(m.in(ext_op, 0), dst_arr);
     if (src_slot < 0) return false;
     const Op cmp_op = m.op(then_r.ops[idx++]);
-    if (!is_self_ne(cmp_op) || m.in(cmp_op, 0) != sv) return false;
     const Op not_op = m.op(then_r.ops[idx++]);
-    if (not_op.kind != OpKind::Unary || (UnaryOp)not_op.sub != UnaryOp::Not ||
+    if (!is_self_ne(cmp_op) || m.in(cmp_op, 0) != m.out(ext_op, 0) ||
+        not_op.kind != OpKind::Unary || (UnaryOp)not_op.sub != UnaryOp::Not ||
         not_op.n_in != 1 || m.in(not_op, 0) != m.out(cmp_op, 0))
       return false;
     ValueId cur_v = m.out(not_op, 0);
@@ -2132,9 +2145,10 @@ struct SegTracer {
         return false;
       cur_v = m.out(cast_op, 0);
     }
-    if (idx + 1 != then_r.ops.size() || m.in(ty, 0) != cur_v) return false;
+    if (idx + 1 != then_r.ops.size() || m.in(*ty, 0) != cur_v ||
+        !cur_region_ops_)
+      return false;
 
-    if (!cur_region_ops_) return false;
     ValueId cond_v = m.out(op, 0);
     bool matched_consumer = false;
     for (size_t p = cur_op_pos_ + 1; p < cur_region_ops_->size(); ++p) {
@@ -2142,21 +2156,20 @@ struct SegTracer {
       if (next_op.kind == OpKind::If && next_op.n_in == 1 &&
           m.in(next_op, 0) == cond_v) {
         int cslot = -1;
-        if (match_direct_hole_fill_copy(next_op, dst_arr, dst_ext_id, &cslot,
-                                        nullptr) &&
-            cslot == src_slot) {
-          matched_consumer = true;
-          break;
-        }
-        return false;
+        if (!match_direct_hole_fill_copy(next_op, dst_arr, dst_ext_id, &cslot,
+                                         nullptr) ||
+            cslot != src_slot)
+          return false;
+        matched_consumer = true;
+        break;
       }
       if (next_op.kind == OpKind::Cmp && next_op.n_in == 2 &&
           (CmpOp)next_op.sub == CmpOp::Ne) {
         if (match_ne_zero(next_op, cond_v, &cond_v)) continue;
         return false;
       }
-      if (next_op.kind == OpKind::Extract && next_op.n_in >= 2) continue;
-      if (next_op.kind == OpKind::Copy || next_op.kind == OpKind::CheckIndex)
+      if ((next_op.kind == OpKind::Extract && next_op.n_in >= 2) ||
+          next_op.kind == OpKind::Copy || next_op.kind == OpKind::CheckIndex)
         continue;
       return false;
     }
@@ -2193,46 +2206,31 @@ struct SegTracer {
   }
 
   void trace_custom_vjp(const Op& op) {
-    // Scan pullback region for outer captures and throwing/effectful ops.
-    // Only allow pure, exception-free pullbacks that capture no carried
-    // Overlay state (e.g. symmetric projection in quad_form_sym).
+    // Allow only pure, exception-free pullbacks capturing no carried Overlay.
     if (op.n_regions != 1) return fail("malformed CustomVjp");
-    bool bad = false;
     std::vector<ValueId> pb_outer;
     collect_outer_uses(m, op.region_id(0), &pb_outer);
-    for (ValueId ov : pb_outer) {
-      if (lookup_sym(ov).kind == SymTag::Overlay) {
-        bad = true;
-        break;
-      }
-    }
+    for (ValueId ov : pb_outer)
+      if (lookup_sym(ov).kind == SymTag::Overlay)
+        return fail("CustomVjp pullback captures carried state or may throw");
+    static constexpr OpKind kBad[] = {OpKind::Reject,     OpKind::FatalError,
+                                      OpKind::Print,      OpKind::Rng,
+                                      OpKind::TargetAdd,  OpKind::CheckIndex,
+                                      OpKind::CallKernel, OpKind::CustomVjp};
+    bool bad = false;
     auto check_pb = [&](auto&& self, RegionId r) -> void {
-      if (bad) return;
       for (OpId poi : m.region(r).ops) {
+        if (bad) return;
         const Op pop = m.op(poi);
-        switch (pop.kind) {
-          case OpKind::Reject:
-          case OpKind::FatalError:
-          case OpKind::Print:
-          case OpKind::Rng:
-          case OpKind::TargetAdd:
-          case OpKind::CheckIndex:
-          case OpKind::CallKernel:
-          case OpKind::CustomVjp:
-            bad = true;
-            return;
-          default:
-            if (pop.flags & (kMayThrow | kEffect)) {
-              bad = true;
-              return;
-            }
-            for (int rk = 0; rk < pop.n_regions; ++rk)
-              self(self, pop.region_id(rk));
-            break;
+        if (in_table(kBad, pop.kind) || (pop.flags & (kMayThrow | kEffect))) {
+          bad = true;
+          return;
         }
+        for (int rk = 0; rk < pop.n_regions; ++rk)
+          self(self, pop.region_id(rk));
       }
     };
-    if (!bad) check_pb(check_pb, op.region_id(0));
+    check_pb(check_pb, op.region_id(0));
     if (bad)
       return fail("CustomVjp pullback captures carried state or may throw");
     read_inputs(op);
@@ -2240,33 +2238,31 @@ struct SegTracer {
   }
 
   void trace_select(const Op& op) {
+    const ValueId out = m.out(op, 0);
     const double* cond = lookup_data(m.in(op, 0));
-    if (cond) {
-      const ValueId chosen = (cond[0] != 0.0) ? m.in(op, 1) : m.in(op, 2);
-      const SymTag cv = lookup_sym(chosen);
-      const int64_t chosen_sz = m.type(chosen).size();
-      const int64_t out_sz = m.type(m.out(op, 0)).size();
-      if (chosen_sz == out_sz) {
-        if (cv.kind == SymTag::KnownData &&
-            !(out_sz >= 0 && out_sz <= kSegMaxDataElems))
-          return set_sym(m.out(op, 0).v, SymTag{});
-        assign_sym_from(m.out(op, 0), chosen, cv, /*use_ev_set=*/true);
-        return;
-      }
-      if (cv.kind == SymTag::KnownData && chosen_sz == 1 && out_sz >= 0 &&
-          out_sz <= kSegMaxDataElems && ev.has_value(chosen)) {
-        const DataVec filled((size_t)out_sz, ev.value(chosen)[0]);
-        set_data(m.out(op, 0), filled.data());
-        return;
-      }
-      // Shape mismatch (e.g. scalar broadcast to vector): consume any
-      // scalar Overlay dependency rather than mis-mapping element indices.
-      consume_overlay(cv);
-      set_sym(m.out(op, 0).v, SymTag{});
-      return;
+    if (!cond) {
+      read_inputs(op, 0, 3);
+      return set_sym(out.v, SymTag{});
     }
-    read_inputs(op, 0, 3);
-    set_sym(m.out(op, 0).v, SymTag{});
+    const ValueId chosen = m.in(op, cond[0] != 0.0 ? 1 : 2);
+    const SymTag cv = lookup_sym(chosen);
+    const int64_t chosen_sz = m.type(chosen).size();
+    const int64_t out_sz = m.type(out).size();
+    if (chosen_sz == out_sz) {
+      if (cv.kind == SymTag::KnownData &&
+          !(out_sz >= 0 && out_sz <= kSegMaxDataElems))
+        return set_sym(out.v, SymTag{});
+      return assign_sym_from(out, chosen, cv, /*use_ev_set=*/true);
+    }
+    if (cv.kind == SymTag::KnownData && chosen_sz == 1 &&
+        size_fits(m, out, kSegMaxDataElems) && ev.has_value(chosen)) {
+      const DataVec filled((size_t)out_sz, ev.value(chosen)[0]);
+      return set_data(out, filled.data());
+    }
+    // Shape mismatch (e.g. scalar broadcast to vector): consume any
+    // scalar Overlay dependency rather than mis-mapping element indices.
+    consume_overlay(cv);
+    set_sym(out.v, SymTag{});
   }
 
   void trace_extract(OpId oi, const Op& op) {
@@ -2305,146 +2301,92 @@ struct SegTracer {
   void trace_gather(OpId oi, const Op& op) {
     if (try_fold_pure(oi, op)) return;
     const ValueId base = m.in(op, 0);
-    const ValueId idx = m.in(op, 1);
-    read_whole(idx);
+    read_whole(m.in(op, 1));
     const SymTag bsv = lookup_sym(base);
     if (bsv.kind == SymTag::Overlay) {
       const OverlayRef& ov = overlays[(size_t)bsv.id];
-      const double* iv = lookup_data(idx);
-      const int64_t iv_len = m.type(idx).size();
-      if (op.law & kGatherRun) {
-        const int64_t out_len = m.type(m.out(op, 0)).size();
-        int64_t start = 0;
-        if (iv && iv_len == 1 && as_int(iv[0], &start) && out_len >= 0 &&
-            start >= 0 && start + out_len <= tracks[(size_t)ov.slot].len &&
-            tracks[(size_t)ov.slot].elem_tracked) {
-          for (int64_t e = start; e < start + out_len; ++e)
-            mark_rbw_elem(ov.slot, e, ov.written);
-        } else {
-          mark_rbw_all(ov.slot, ov.written);
-        }
-      } else if (iv && tracks[(size_t)ov.slot].elem_tracked) {
-        for (int64_t j = 0; j < iv_len; ++j) {
-          int64_t at = 0;
-          if (as_int(iv[j], &at)) mark_rbw_elem(ov.slot, at, ov.written);
-        }
-      } else {
-        mark_rbw_all(ov.slot, ov.written);
-      }
+      visit_indexed(
+          op, base, 1, (op.law & kGatherRun) != 0, m.type(m.out(op, 0)).size(),
+          ov.slot, [&](int64_t e) { mark_rbw_elem(ov.slot, e, ov.written); },
+          [&]() { mark_rbw_all(ov.slot, ov.written); });
     }
     set_sym(m.out(op, 0).v, SymTag{});
   }
 
   void trace_insert(OpId oi, const Op& op) {
     if (try_fold_pure(oi, op)) return;
-    const ValueId base = m.in(op, 0);
-    const ValueId val = m.in(op, op.n_in - 1);
+    const ValueId base = m.in(op, 0), val = m.in(op, op.n_in - 1);
+    const ValueId out = m.out(op, 0);
     const int n_idx = op.n_in - 2;
     read_inputs(op, 1);
     const bool scalar_idx = (op.law & kInsertRun) == 0 &&
                             !(n_idx == 1 && m.type(m.in(op, 1)).rank >= 1);
     const SymTag bsv = lookup_sym(base);
     if (bsv.kind == SymTag::KnownData && scalar_idx && ev.has_value(base) &&
-        is_all_nan(ev.value(base), m.type(base).size())) {
+        is_all_nan(ev.value(base), m.type(base).size()) &&
+        m.type(base).size() >= 1 && m.type(base).size() <= kSegMaxElemTrack) {
       const int64_t len = m.type(base).size();
-      if (len >= 1 && len <= kSegMaxElemTrack) {
-        int64_t flat = 0;
-        std::vector<uint8_t> nan_m((size_t)len, 1);
-        if (eval_flat_idx(op, 1, n_idx, m.type(base), &flat) && flat >= 0 &&
-            flat < len)
-          nan_m[(size_t)flat] = 0;
-        else
-          std::fill(nan_m.begin(), nan_m.end(), 0);
-        set_local_mask(m.out(op, 0), -1, std::move(nan_m),
-                       std::vector<uint8_t>((size_t)len, 0));
-        return;
-      }
+      int64_t flat = 0;
+      BitVec nan_m((size_t)len, 1);
+      if (eval_flat_idx(op, 1, n_idx, m.type(base), &flat) && flat >= 0 &&
+          flat < len)
+        nan_m[(size_t)flat] = 0;
+      else
+        std::fill(nan_m.begin(), nan_m.end(), 0);
+      set_local_mask(out, -1, std::move(nan_m), BitVec((size_t)len, 0));
+      return;
     }
     if (bsv.kind == SymTag::LocalMask) {
       const LocalMaskRef prev = local_masks[(size_t)bsv.id];
       int64_t flat = 0;
       if (scalar_idx && eval_flat_idx(op, 1, n_idx, m.type(base), &flat) &&
           flat >= 0 && (size_t)flat < prev.is_nan.size()) {
-        std::vector<uint8_t> nan_m = prev.is_nan, copy_m = prev.copied;
+        BitVec nan_m = prev.is_nan, copy_m = prev.copied;
         const double* vd = lookup_data(val);
         nan_m[(size_t)flat] =
             (vd && m.type(val).size() == 1 && std::isnan(vd[0])) ? 1 : 0;
         copy_m[(size_t)flat] = 0;
-        set_local_mask(m.out(op, 0), prev.copy_slot, std::move(nan_m),
+        set_local_mask(out, prev.copy_slot, std::move(nan_m),
                        std::move(copy_m));
         return;
       }
       consume_overlay(bsv);
-      return set_sym(m.out(op, 0).v, SymTag{});
+      return set_sym(out.v, SymTag{});
     }
-    if (bsv.kind == SymTag::Overlay) {
-      const OverlayRef ov = overlays[(size_t)bsv.id];
-      if (is_scatter_sum[(size_t)ov.slot]) {
-        if (track_scatter_indices_) {
-          const double* iv = lookup_data(m.in(op, 1));
-          int64_t idx_val = -1;
-          if (!iv || m.type(m.in(op, 1)).size() != 1 ||
-              !as_int(iv[0], &idx_val) || idx_val < 0 ||
-              idx_val >= tracks[(size_t)ov.slot].len)
-            return fail("ScatterSum index is not provably in-bounds");
-          if (scatter_has_last_idx_.size() != (size_t)K) {
-            scatter_has_last_idx_.assign((size_t)K, 0);
-            scatter_last_idx_.assign((size_t)K, -1);
-          }
-          const size_t sslot = (size_t)ov.slot;
-          if (scatter_has_last_idx_[sslot] &&
-              idx_val <= scatter_last_idx_[sslot])
-            return fail("ScatterSum indices must be strictly increasing");
-          scatter_has_last_idx_[sslot] = 1;
-          scatter_last_idx_[sslot] = idx_val;
-        }
-        set_sym(m.out(op, 0).v, bsv);
-        return;
-      }
-      std::vector<uint8_t> nw = ov.written;
-      const SlotTrack& tr = tracks[(size_t)ov.slot];
-      auto mark_elem_w = [&](int64_t e) {
-        mark_write_elem(ov.slot, e);
-        nw[(size_t)e] = 1;
-      };
-      if (!tr.elem_tracked) {
-        mark_write_all(ov.slot);
-      } else if (op.law & kInsertRun) {
-        const double* sv_start = lookup_data(m.in(op, 1));
-        int64_t start = 0;
-        const int64_t lv = m.type(val).size();
-        if (sv_start && m.type(m.in(op, 1)).size() == 1 &&
-            as_int(sv_start[0], &start) && start >= 0 && start + lv <= tr.len) {
-          for (int64_t e = start; e < start + lv; ++e) mark_elem_w(e);
-        } else {
-          mark_write_all(ov.slot);
-        }
-      } else if (n_idx == 1 && m.type(m.in(op, 1)).rank >= 1) {
+    if (bsv.kind != SymTag::Overlay) return set_sym(out.v, SymTag{});
+    const OverlayRef ov = overlays[(size_t)bsv.id];
+    const size_t sslot = (size_t)ov.slot;
+    if (is_scatter_sum[sslot]) {
+      if (track_scatter_indices_) {
         const double* iv = lookup_data(m.in(op, 1));
-        const int64_t iv_len = m.type(m.in(op, 1)).size();
-        if (iv) {
-          for (int64_t j = 0; j < iv_len; ++j) {
-            int64_t at = 0;
-            if (as_int(iv[j], &at) && at >= 0 && at < tr.len) mark_elem_w(at);
-          }
-        } else {
-          mark_write_all(ov.slot);
+        int64_t idx_val = -1;
+        if (!iv || m.type(m.in(op, 1)).size() != 1 ||
+            !as_int(iv[0], &idx_val) || idx_val < 0 ||
+            idx_val >= tracks[sslot].len)
+          return fail("ScatterSum index is not provably in-bounds");
+        if (scatter_has_last_idx_.size() != (size_t)K) {
+          scatter_has_last_idx_.assign((size_t)K, 0);
+          scatter_last_idx_.assign((size_t)K, -1);
         }
-      } else {
-        int64_t flat = 0;
-        if (eval_flat_idx(op, 1, n_idx, m.type(base), &flat)) {
-          mark_write_elem(ov.slot, flat);
-          if (flat >= 0 && flat < tr.len) nw[(size_t)flat] = 1;
-        } else {
-          mark_write_all(ov.slot);
-        }
+        if (scatter_has_last_idx_[sslot] && idx_val <= scatter_last_idx_[sslot])
+          return fail("ScatterSum indices must be strictly increasing");
+        scatter_has_last_idx_[sslot] = 1;
+        scatter_last_idx_[sslot] = idx_val;
       }
-      const int oid = new_overlay(ov.slot, std::move(nw));
-      if (oid < 0) return;
-      set_sym(m.out(op, 0).v, {SymTag::Overlay, oid});
-      return;
+      return set_sym(out.v, bsv);
     }
-    set_sym(m.out(op, 0).v, SymTag{});
+    BitVec nw = ov.written;
+    const SlotTrack& tr = tracks[sslot];
+    visit_indexed(
+        op, base, n_idx, (op.law & kInsertRun) != 0, m.type(val).size(),
+        ov.slot,
+        [&](int64_t e) {
+          mark_write_elem(ov.slot, e);
+          if (e >= 0 && e < tr.len) nw[(size_t)e] = 1;
+        },
+        [&]() { mark_write_all(ov.slot); });
+    const int oid = new_overlay(ov.slot, std::move(nw));
+    if (oid >= 0) set_sym(out.v, {SymTag::Overlay, oid});
   }
 
   void trace_yield_to_out(const Op& op, int region_idx) {
@@ -2479,20 +2421,6 @@ struct SegTracer {
     }
   }
 
-  void bind_carry(const std::vector<ValueId>& args, size_t arg_off, int n_carry,
-                  const std::vector<SymTag>& carry,
-                  const std::vector<DataVec>& carry_data) {
-    apply_carry(n_carry, carry, carry_data,
-                [&](int k) { return args[arg_off + (size_t)k]; });
-  }
-
-  void write_carry_outs(const Op& op, int n_carry,
-                        const std::vector<SymTag>& carry,
-                        const std::vector<DataVec>& carry_data) {
-    apply_carry(n_carry, carry, carry_data,
-                [&](int k) { return m.out(op, k); });
-  }
-
   bool try_trace_nan_hole_fill(OpId oi, const Op& op) {
     // Minimal IEEE-754 element hole-fill guard for mcalc/state updates:
     // `if (isnan(dst[idx]) [&& !isnan(src[sidx])]) dst[idx] = src[sidx];`
@@ -2512,10 +2440,8 @@ struct SegTracer {
           o.n_regions == 2) {
         const double* cd = lookup_data(m.in(o, 0));
         if (cd && cd[0] != 0.0) {
-          const auto& r0 = m.region(o, 0).ops;
-          if (!r0.empty() && m.op(r0.back()).kind == OpKind::Yield &&
-              m.op(r0.back()).n_in == 1) {
-            raw_cv = m.in(m.op(r0.back()), 0);
+          if (const auto r0y = region_yield_op(m, o.region_id(0), 1)) {
+            raw_cv = m.in(*r0y, 0);
             continue;
           }
         }
@@ -2535,57 +2461,51 @@ struct SegTracer {
         cop.n_in == 1) {
       const ValueId nc_v = m.in(cop, 0);
       const OpId ncd = nc_v.v < def.size() ? def[nc_v.v] : OpId{};
-      if (ncd.valid() && is_self_ne(m.op(ncd))) {
-        const OpId cext_id = find_extract_def(m.in(m.op(ncd), 0));
-        int src_slot = -1;
-        ValueId src_ext_val{};
-        if (cext_id.valid() &&
-            match_direct_hole_fill_copy(op, ValueId{}, OpId{}, &src_slot,
-                                        &src_ext_val)) {
-          const Op ey = m.op(m.region(op, 1).ops[0]);
-          const ValueId dst_arr = m.in(ey, 0);
-          const SymTag dsv = lookup_sym(dst_arr);
-          const OpId src_ext_id = find_extract_def(src_ext_val);
-          if (dsv.kind == SymTag::LocalMask && src_ext_id.valid()) {
-            const LocalMaskRef lm = local_masks[(size_t)dsv.id];
-            const Op src_ext = m.op(src_ext_id);
-            const Op cext = m.op(cext_id);
-            const Op& then_r_ins =
-                m.op(m.region(op, 0).ops[m.region(op, 0).ops.size() - 2]);
-            int64_t flat = -1, sflat = -2, gflat = -3;
-            const bool ok_idx =
-                eval_flat_idx(then_r_ins, 1, then_r_ins.n_in - 2,
-                              m.type(dst_arr), &flat) &&
-                eval_flat_idx(src_ext, 1, src_ext.n_in - 1,
-                              m.type(m.in(src_ext, 0)), &sflat) &&
-                eval_flat_idx(cext, 1, cext.n_in - 1, m.type(m.in(cext, 0)),
-                              &gflat) &&
-                m.in(cext, 0) == m.in(src_ext, 0) && flat == sflat &&
-                gflat == sflat && flat >= 0 &&
-                (size_t)flat < lm.is_nan.size() &&
-                lm.is_nan[(size_t)flat] == 1 &&
-                (lm.copy_slot == -1 || lm.copy_slot == src_slot);
-            if (ok_idx) {
-              const SymTag src_arr_sv = lookup_sym(m.in(src_ext, 0));
-              bool src_elem_unmodified = false;
-              if (src_arr_sv.kind == SymTag::Overlay) {
-                const OverlayRef& ov = overlays[(size_t)src_arr_sv.id];
-                mark_rbw_elem(src_slot, flat, ov.written);
-                const SlotTrack& tr = tracks[(size_t)src_slot];
-                const size_t widx = tr.elem_tracked ? (size_t)flat : 0;
-                src_elem_unmodified =
-                    widx < ov.written.size() && !ov.written[widx];
-              }
-              mark_nan_guard(src_slot);
-              std::vector<uint8_t> nan_m = lm.is_nan;
-              std::vector<uint8_t> copy_m = lm.copied;
-              nan_m[(size_t)flat] = 0;
-              copy_m[(size_t)flat] = src_elem_unmodified ? 1 : 0;
-              set_local_mask(m.out(op, 0),
-                             src_elem_unmodified ? src_slot : lm.copy_slot,
-                             std::move(nan_m), std::move(copy_m));
-              return true;
+      const OpId cext_id = (ncd.valid() && is_self_ne(m.op(ncd)))
+                               ? find_extract_def(m.in(m.op(ncd), 0))
+                               : OpId{};
+      int src_slot = -1;
+      ValueId src_ext_val{};
+      if (cext_id.valid() &&
+          match_direct_hole_fill_copy(op, ValueId{}, OpId{}, &src_slot,
+                                      &src_ext_val)) {
+        const ValueId dst_arr = m.in(m.op(m.region(op, 1).ops[0]), 0);
+        const SymTag dsv = lookup_sym(dst_arr);
+        const OpId src_ext_id = find_extract_def(src_ext_val);
+        if (dsv.kind == SymTag::LocalMask && src_ext_id.valid()) {
+          const LocalMaskRef lm = local_masks[(size_t)dsv.id];
+          const Op src_ext = m.op(src_ext_id), cext = m.op(cext_id);
+          const auto& tr_ops = m.region(op, 0).ops;
+          const Op& ins = m.op(tr_ops[tr_ops.size() - 2]);
+          int64_t flat = -1, sflat = -2, gflat = -3;
+          const ValueId src_arr = m.in(src_ext, 0);
+          const bool ok_idx =
+              eval_flat_idx(ins, 1, ins.n_in - 2, m.type(dst_arr), &flat) &&
+              eval_flat_idx(src_ext, 1, src_ext.n_in - 1, m.type(src_arr),
+                            &sflat) &&
+              eval_flat_idx(cext, 1, cext.n_in - 1, m.type(m.in(cext, 0)),
+                            &gflat) &&
+              m.in(cext, 0) == src_arr && flat == sflat && gflat == sflat &&
+              flat >= 0 && (size_t)flat < lm.is_nan.size() &&
+              lm.is_nan[(size_t)flat] == 1 &&
+              (lm.copy_slot == -1 || lm.copy_slot == src_slot);
+          if (ok_idx) {
+            const SymTag src_arr_sv = lookup_sym(src_arr);
+            bool unmodified = false;
+            if (src_arr_sv.kind == SymTag::Overlay) {
+              const OverlayRef& ov = overlays[(size_t)src_arr_sv.id];
+              mark_rbw_elem(src_slot, flat, ov.written);
+              const size_t widx =
+                  tracks[(size_t)src_slot].elem_tracked ? (size_t)flat : 0;
+              unmodified = widx < ov.written.size() && !ov.written[widx];
             }
+            mark_nan_guard(src_slot);
+            BitVec nan_m = lm.is_nan, copy_m = lm.copied;
+            nan_m[(size_t)flat] = 0;
+            copy_m[(size_t)flat] = unmodified ? 1 : 0;
+            set_local_mask(m.out(op, 0), unmodified ? src_slot : lm.copy_slot,
+                           std::move(nan_m), std::move(copy_m));
+            return true;
           }
         }
       }
@@ -2596,23 +2516,21 @@ struct SegTracer {
           dst_ext_id.valid() ? m.in(m.op(dst_ext_id), 0) : ValueId{};
       int src_slot = -1;
       ValueId cond_v{};
-      if (match_short_circuit_nan_hole_fill(op, dst_arr, dst_ext_id, &src_slot,
-                                            &cond_v)) {
-        mark_nan_guard(src_slot);
-        upsert_spec_nan_guard(&spec_nan_guard_ifs, spec_nan_guard_src_slot,
-                              oi.v, src_slot);
+      const bool short_c = match_short_circuit_nan_hole_fill(
+          op, dst_arr, dst_ext_id, &src_slot, &cond_v);
+      if (!short_c && !match_direct_hole_fill_copy(op, dst_arr, dst_ext_id,
+                                                   &src_slot, nullptr))
+        return false;
+      mark_nan_guard(src_slot);
+      upsert_spec_nan_guard(&spec_nan_guard_ifs, spec_nan_guard_src_slot, oi.v,
+                            src_slot);
+      if (short_c) {
         approved_nan_bool_ = cond_v;
         set_sym(m.out(op, 0).v, SymTag{});
-        return true;
-      }
-      if (match_direct_hole_fill_copy(op, dst_arr, dst_ext_id, &src_slot,
-                                      nullptr)) {
-        mark_nan_guard(src_slot);
-        upsert_spec_nan_guard(&spec_nan_guard_ifs, spec_nan_guard_src_slot,
-                              oi.v, src_slot);
+      } else {
         trace_yield_to_out(op, 1);
-        return true;
       }
+      return true;
     }
     return false;
   }
@@ -2634,31 +2552,28 @@ struct SegTracer {
     if (try_trace_nan_hole_fill(oi, op)) return;
     // Unknown condition: trace both arms conservatively with rollback.
     read_whole(m.in(op, 0));
-    const size_t mark = cur_dirty.size();
-    const size_t ov_mark = overlays.size();
-    const size_t lm_mark = local_masks.size();
-    std::vector<uint8_t> entry_scat_has, then_scat_has;
+    const SavedMarks mk = save_marks();
+    BitVec entry_scat_has, then_scat_has;
     std::vector<int64_t> entry_scat_last, then_scat_last;
     if (track_scatter_indices_) {
       entry_scat_has = scatter_has_last_idx_;
       entry_scat_last = scatter_last_idx_;
     }
-    std::vector<SymTag> then_y((size_t)op.n_out);
+    std::vector<SymTag> then_y((size_t)op.n_out), else_y((size_t)op.n_out);
     std::vector<DataVec> then_data((size_t)op.n_out);
+    std::vector<ValueId> else_src((size_t)op.n_out);
     {
       const OpId y0 = trace_region(op.region_id(0));
       if (!ok) return;
       if (y0.valid()) capture_carry(m.op(y0), 0, op.n_out, then_y, then_data);
     }
-    rollback_and_compact(mark, ov_mark, lm_mark, {&then_y});
+    restore_marks(mk, {&then_y});
     if (track_scatter_indices_) {
       then_scat_has = scatter_has_last_idx_;
       then_scat_last = scatter_last_idx_;
       scatter_has_last_idx_ = entry_scat_has;
       scatter_last_idx_ = entry_scat_last;
     }
-    std::vector<SymTag> else_y((size_t)op.n_out);
-    std::vector<ValueId> else_src((size_t)op.n_out);
     {
       const OpId y1 = trace_region(op.region_id(1));
       if (!ok) return;
@@ -2670,13 +2585,12 @@ struct SegTracer {
         }
       }
     }
-    rollback_to(mark);
+    rollback_to(mk.dirty);
     if (track_scatter_indices_)
       merge_scatter_indices(then_scat_has, then_scat_last);
     std::vector<SymTag> merged((size_t)op.n_out);
     for (int k = 0; k < op.n_out; ++k) {
-      const SymTag a = then_y[(size_t)k];
-      const SymTag b = else_y[(size_t)k];
+      const SymTag a = then_y[(size_t)k], b = else_y[(size_t)k];
       if (a.kind == SymTag::KnownData && b.kind == SymTag::KnownData &&
           ev.has_value(else_src[(size_t)k]) && ev.has_value(m.out(op, k)) &&
           doubles_bits_equal(then_data[(size_t)k].data(),
@@ -2697,15 +2611,13 @@ struct SegTracer {
                      local_masks[(size_t)b.id].is_nan.size()) {
         const auto& la = local_masks[(size_t)a.id];
         const auto& lb = local_masks[(size_t)b.id];
-        const int cs = (la.copy_slot == lb.copy_slot)
-                           ? la.copy_slot
-                           : (la.copy_slot == -1
-                                  ? lb.copy_slot
-                                  : (lb.copy_slot == -1 ? la.copy_slot : -1));
-        std::vector<uint8_t> nan_m = intersect_bits(la.is_nan, lb.is_nan);
-        std::vector<uint8_t> copy_m =
-            cs >= 0 ? intersect_bits(la.copied, lb.copied)
-                    : std::vector<uint8_t>(la.copied.size(), 0);
+        const int cs = (la.copy_slot == lb.copy_slot) ? la.copy_slot
+                       : la.copy_slot == -1           ? lb.copy_slot
+                       : lb.copy_slot == -1           ? la.copy_slot
+                                                      : -1;
+        BitVec nan_m = intersect_bits(la.is_nan, lb.is_nan);
+        BitVec copy_m = cs >= 0 ? intersect_bits(la.copied, lb.copied)
+                                : BitVec(la.copied.size(), 0);
         if (cs != la.copy_slot && la.copy_slot >= 0) consume_overlay(a);
         if (cs != lb.copy_slot && lb.copy_slot >= 0) consume_overlay(b);
         const int mid = new_local_mask(cs, std::move(nan_m), std::move(copy_m));
@@ -2717,7 +2629,7 @@ struct SegTracer {
         merged[(size_t)k] = SymTag{};
       }
     }
-    compact_symvals_to(ov_mark, lm_mark, {&merged});
+    compact_symvals_to(mk.ov, mk.lm, {&merged});
     for (int k = 0; k < op.n_out; ++k)
       set_sym(m.out(op, k).v, merged[(size_t)k]);
   }
@@ -2749,6 +2661,17 @@ struct SegTracer {
     }
   }
 
+  struct SavedMarks {
+    size_t dirty, ov, lm;
+  };
+  SavedMarks save_marks() const {
+    return {cur_dirty.size(), overlays.size(), local_masks.size()};
+  }
+  void restore_marks(SavedMarks mk,
+                     std::initializer_list<std::vector<SymTag>*> live) {
+    rollback_and_compact(mk.dirty, mk.ov, mk.lm, live);
+  }
+
   void trace_for(const Op& op) {
     const double* lo_d = lookup_data(m.in(op, 0));
     const double* hi_d = lookup_data(m.in(op, 1));
@@ -2758,42 +2681,37 @@ struct SegTracer {
                               fits_int32(ihi);
     const Region& br = m.region(op, 0);
     const int n_carry = op.n_out;
+    const SavedMarks mk = save_marks();
     if (known_bounds && ihi >= ilo && (ihi - ilo + 1) <= kSegMaxInnerForTrips) {
       std::vector<SymTag> carry((size_t)n_carry);
       std::vector<DataVec> carry_data((size_t)n_carry);
       capture_carry(op, 2, n_carry, carry, carry_data);
-      const int64_t step = (op.law & kForReverse) ? -1 : 1;
-      const int64_t start = (op.law & kForReverse) ? ihi : ilo;
-      const int64_t stop = (op.law & kForReverse) ? ilo - 1 : ihi + 1;
-      const size_t fmark = cur_dirty.size();
-      const size_t ov_mark = overlays.size();
-      const size_t lm_mark = local_masks.size();
+      const bool rev = (op.law & kForReverse) != 0;
+      const int64_t step = rev ? -1 : 1;
+      const int64_t start = rev ? ihi : ilo, stop = rev ? ilo - 1 : ihi + 1;
       for (int64_t iv = start; iv != stop; iv += step) {
-        rollback_and_compact(fmark, ov_mark, lm_mark, {&carry});
+        restore_marks(mk, {&carry});
         const double iv_d = (double)iv;
         set_data(br.args[0], &iv_d);
-        bind_carry(br.args, 1, n_carry, carry, carry_data);
+        apply_carry(n_carry, carry, carry_data,
+                    [&](int k) { return br.args[1 + (size_t)k]; });
         const OpId yid = trace_region(op.region_id(0));
         if (!ok) return;
         if (yid.valid())
           capture_carry(m.op(yid), 0, n_carry, carry, carry_data);
       }
-      rollback_and_compact(fmark, ov_mark, lm_mark, {&carry});
-      write_carry_outs(op, n_carry, carry, carry_data);
+      restore_marks(mk, {&carry});
+      apply_carry(n_carry, carry, carry_data,
+                  [&](int k) { return m.out(op, k); });
       return;
     }
     // Unknown or large-trip inner For: drop KnownData, keep Overlays.
-    for (int k = 0; k < op.n_in; ++k) read_whole(m.in(op, k));
-    const size_t fmark = cur_dirty.size();
-    const size_t ov_mark = overlays.size();
-    const size_t lm_mark = local_masks.size();
+    read_inputs(op);
     set_sym(br.args[0].v, SymTag{});
     for (int k = 0; k < n_carry; ++k) {
       const SymTag st = lookup_sym(m.in(op, 2 + k));
       if (st.kind == SymTag::Overlay) {
-        const int slot = overlays[(size_t)st.id].slot;
-        const int oid = new_overlay(
-            slot, std::vector<uint8_t>(tracks[(size_t)slot].bits_size(), 0));
+        const int oid = new_empty_overlay(overlays[(size_t)st.id].slot);
         if (oid < 0) return;
         set_sym(br.args[1 + (size_t)k].v, {SymTag::Overlay, oid});
       } else {
@@ -2801,9 +2719,9 @@ struct SegTracer {
       }
     }
     trace_region(op.region_id(0));
-    rollback_and_compact(fmark, ov_mark, lm_mark, {});
+    restore_marks(mk, {});
     if (!ok) return;
-    for (int k = 0; k < n_carry; ++k) set_sym(m.out(op, k).v, SymTag{});
+    clear_outs(op);
   }
 
   void trace_while(const Op& op) {
@@ -2813,15 +2731,19 @@ struct SegTracer {
     std::vector<SymTag> carry((size_t)n_carry);
     std::vector<DataVec> carry_data((size_t)n_carry);
     capture_carry(op, 0, n_carry, carry, carry_data);
-    const size_t wmark = cur_dirty.size();
-    const size_t ov_mark = overlays.size();
-    const size_t lm_mark = local_masks.size();
-    int64_t trips = 0;
-    for (;;) {
-      rollback_and_compact(wmark, ov_mark, lm_mark, {&carry});
-      bind_carry(cond_r.args, 0, n_carry, carry, carry_data);
-      const OpId cy = trace_region(op.region_id(0));
-      if (!ok || !cy.valid()) return fail("While condition failed to trace");
+    const SavedMarks mk = save_marks();
+    auto run_arm = [&](const Region& reg, RegionId rid, const char* err) {
+      restore_marks(mk, {&carry});
+      apply_carry(n_carry, carry, carry_data,
+                  [&](int k) { return reg.args[(size_t)k]; });
+      const OpId yid = trace_region(rid);
+      if (!ok || !yid.valid()) return fail(err), OpId{};
+      return yid;
+    };
+    for (int64_t trips = 0;;) {
+      const OpId cy =
+          run_arm(cond_r, op.region_id(0), "While condition failed to trace");
+      if (!cy.valid()) return;
       const Op cy_op = m.op(cy);
       if (cy_op.n_in != 1 + n_carry)
         return fail("malformed While condition Yield");
@@ -2832,14 +2754,14 @@ struct SegTracer {
       if (!go) break;
       if (++trips > kSegMaxWhileTrips)
         return fail("While exceeded staging trip cap");
-      rollback_and_compact(wmark, ov_mark, lm_mark, {&carry});
-      bind_carry(body_r.args, 0, n_carry, carry, carry_data);
-      const OpId by = trace_region(op.region_id(1));
-      if (!ok || !by.valid()) return fail("While body failed to trace");
+      const OpId by =
+          run_arm(body_r, op.region_id(1), "While body failed to trace");
+      if (!by.valid()) return;
       capture_carry(m.op(by), 0, n_carry, carry, carry_data);
     }
-    rollback_and_compact(wmark, ov_mark, lm_mark, {&carry});
-    write_carry_outs(op, n_carry, carry, carry_data);
+    restore_marks(mk, {&carry});
+    apply_carry(n_carry, carry, carry_data,
+                [&](int k) { return m.out(op, k); });
   }
 
   void trace_op(OpId oi, const Op& op) {
@@ -2873,53 +2795,38 @@ struct SegTracer {
       }
       case OpKind::Const:
       case OpKind::Arg: {
-        const int64_t sz = m.type(m.out(op, 0)).size();
-        set_sym(m.out(op, 0).v, (sz >= 0 && sz <= kSegMaxDataElems &&
-                                 ev.has_value(m.out(op, 0)))
-                                    ? SymTag{SymTag::KnownData, -1}
-                                    : SymTag{});
-        return;
+        const ValueId out = m.out(op, 0);
+        return set_sym(
+            out.v, (size_fits(m, out, kSegMaxDataElems) && ev.has_value(out))
+                       ? SymTag{SymTag::KnownData, -1}
+                       : SymTag{});
       }
       case OpKind::Copy:
       case OpKind::Reshape: {
-        const SymTag src = lookup_sym(m.in(op, 0));
-        if (src.kind == SymTag::KnownData) {
-          const int64_t sz = m.type(m.out(op, 0)).size();
-          if (sz >= 0 && sz <= kSegMaxDataElems && ev.has_value(m.in(op, 0)) &&
-              ev.has_value(m.out(op, 0)) && ev.run_one(oi)) {
-            set_sym(m.out(op, 0).v, src);
-            return;
-          }
-          set_sym(m.out(op, 0).v, SymTag{});
-          return;
-        }
-        set_sym(m.out(op, 0).v, src);
-        return;
+        const ValueId in0 = m.in(op, 0), out0 = m.out(op, 0);
+        const SymTag src = lookup_sym(in0);
+        if (src.kind != SymTag::KnownData) return set_sym(out0.v, src);
+        const bool ok_ev = size_fits(m, out0, kSegMaxDataElems) &&
+                           ev.has_value(in0) && ev.has_value(out0) &&
+                           ev.run_one(oi);
+        return set_sym(out0.v, ok_ev ? src : SymTag{});
       }
       case OpKind::Select:
-        trace_select(op);
-        return;
+        return trace_select(op);
       case OpKind::Extract:
-        trace_extract(oi, op);
-        return;
+        return trace_extract(oi, op);
       case OpKind::Gather:
-        trace_gather(oi, op);
-        return;
+        return trace_gather(oi, op);
       case OpKind::Insert:
-        trace_insert(oi, op);
-        return;
+        return trace_insert(oi, op);
       case OpKind::If:
-        trace_if(oi, op);
-        return;
+        return trace_if(oi, op);
       case OpKind::For:
-        trace_for(op);
-        return;
+        return trace_for(op);
       case OpKind::While:
-        trace_while(op);
-        return;
+        return trace_while(op);
       case OpKind::Count_:
-        fail("invalid op kind");
-        return;
+        return fail("invalid op kind");
       default:
         if (try_fold_pure(oi, op)) return;
         read_inputs(op);
@@ -2927,12 +2834,11 @@ struct SegTracer {
     }
   }
 
-  bool trace_one_iter_inplace(
-      OpId for_op, int64_t iv,
-      const std::vector<std::optional<DataVec>>& cur_data,
-      const std::vector<uint8_t>* force_overlay,
-      std::vector<std::optional<DataVec>>* out_exit_data,
-      std::vector<uint8_t>* out_seeded_as_data) {
+  bool trace_one_iter_inplace(OpId for_op, int64_t iv,
+                              const std::vector<OptDataVec>& cur_data,
+                              const BitVec* force_overlay,
+                              std::vector<OptDataVec>* out_exit_data,
+                              BitVec* out_seeded_as_data) {
     ensure_sym_capacity();
     overlays.clear();
     local_masks.clear();
@@ -2952,9 +2858,10 @@ struct SegTracer {
       killed.assign((size_t)K, {});
     }
     for (int k = 0; k < K; ++k) {
-      const size_t n = tracks[(size_t)k].bits_size();
-      for (auto* bv : {&rbw[(size_t)k], &write[(size_t)k], &killed[(size_t)k]})
-        bv->assign(n, 0);
+      const size_t sk = (size_t)k, n = slot_bits(k);
+      rbw[sk].assign(n, 0);
+      write[sk].assign(n, 0);
+      killed[sk].assign(n, 0);
     }
     out_exit_data->assign((size_t)K, std::nullopt);
     out_seeded_as_data->assign((size_t)K, 0);
@@ -2973,8 +2880,7 @@ struct SegTracer {
         set_data(ak, cur_data[(size_t)k]->data());
         (*out_seeded_as_data)[(size_t)k] = 1;
       } else {
-        const int oid = new_overlay(
-            k, std::vector<uint8_t>(tracks[(size_t)k].bits_size(), 0));
+        const int oid = new_empty_overlay(k);
         if (oid < 0) return false;
         set_sym(ak.v, {SymTag::Overlay, oid});
       }
@@ -2993,29 +2899,23 @@ struct SegTracer {
     };
     const Op yop = m.op(yid);
     for (int k = 0; k < K; ++k) {
+      const size_t sk = (size_t)k;
       const ValueId ysrc = m.in(yop, k);
       const SymTag yv = lookup_sym(ysrc);
       if (yv.kind == SymTag::KnownData) {
         const double* p = ev.value(ysrc);
-        (*out_exit_data)[(size_t)k].emplace(p, p + m.type(ysrc).size());
+        (*out_exit_data)[sk].emplace(p, p + m.type(ysrc).size());
         fill_wk_all(k);
       } else if (yv.kind == SymTag::Overlay &&
                  overlays[(size_t)yv.id].slot == k) {
-        if (!is_scatter_sum[(size_t)k])
-          killed[(size_t)k] = overlays[(size_t)yv.id].written;
+        if (!is_scatter_sum[sk]) killed[sk] = overlays[(size_t)yv.id].written;
       } else if (yv.kind == SymTag::LocalMask &&
                  local_masks[(size_t)yv.id].copy_slot == k &&
-                 local_masks[(size_t)yv.id].copied.size() ==
-                     write[(size_t)k].size()) {
+                 local_masks[(size_t)yv.id].copied.size() == write[sk].size()) {
         const auto& lm = local_masks[(size_t)yv.id];
-        if (!is_scatter_sum[(size_t)k]) {
-          for (size_t e = 0; e < lm.copied.size(); ++e) {
-            if (!lm.copied[e]) {
-              write[(size_t)k][e] = 1;
-              killed[(size_t)k][e] = 1;
-            }
-          }
-        }
+        if (!is_scatter_sum[sk])
+          for (size_t e = 0; e < lm.copied.size(); ++e)
+            if (!lm.copied[e]) write[sk][e] = killed[sk][e] = 1;
       } else {
         consume_overlay(yv);
         fill_wk_all(k);
@@ -3067,13 +2967,12 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
     if (depth > 16 || !v.valid() || v.v >= def.size() || !def[v.v].valid())
       return;
     if (stage.of(v).kind > Stage::Data) return;
-    const int64_t sz = m.type(v).size();
-    if (sz < 0 || sz > kSegMaxDataElems) return;
+    if (!size_fits(m, v, kSegMaxDataElems)) return;
     const OpId oid = def[v.v];
     if (seen[oid.v]) return;
     seen[oid.v] = 1;
     const Op op = m.op(oid);
-    if (op.kind != OpKind::Const && op.kind != OpKind::Arg) {
+    if (!is_const_or_arg(op.kind)) {
       for (int k = 0; k < op.n_in; ++k) self(self, m.in(op, k), depth + 1);
       for (int rk = 0; rk < op.n_regions; ++rk) {
         std::vector<ValueId> caps;
@@ -3091,20 +2990,16 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
   *out_outer_count = outer_post.size();
   *out_ops = std::move(outer_post);
 
-  auto val_fits = [&](ValueId v, int64_t cap) {
-    const int64_t sz = m.type(v).size();
-    return sz >= 0 && sz <= cap;
-  };
   auto walk_body = [&](auto&& self, RegionId r) -> void {
     const Region& reg = m.region(r);
     for (ValueId a : reg.args)
-      if (val_fits(a, kSegMaxDataSlotLen)) out_extra_vals->push_back(a);
+      if (size_fits(m, a, kSegMaxDataSlotLen)) out_extra_vals->push_back(a);
     for (OpId oi : reg.ops) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::Yield) continue;
       if (op.n_regions > 0) {
         for (int k = 0; k < op.n_out; ++k)
-          if (val_fits(m.out(op, k), kSegMaxDataSlotLen))
+          if (size_fits(m, m.out(op, k), kSegMaxDataSlotLen))
             out_extra_vals->push_back(m.out(op, k));
         for (int rk = 0; rk < op.n_regions; ++rk) self(self, op.region_id(rk));
         continue;
@@ -3112,9 +3007,9 @@ void collect_fold_ops(const Module& m, const StageMap& stage,
       if (!is_fold_pure_op(op)) continue;
       bool bounded = true;
       for (int k = 0; k < op.n_in && bounded; ++k)
-        bounded = val_fits(m.in(op, k), kSegMaxDataElems);
+        bounded = size_fits(m, m.in(op, k), kSegMaxDataElems);
       for (int k = 0; k < op.n_out && bounded; ++k)
-        bounded = val_fits(m.out(op, k), kSegMaxDataElems);
+        bounded = size_fits(m, m.out(op, k), kSegMaxDataElems);
       if (bounded && !seen[oi.v]) {
         seen[oi.v] = 1;
         out_ops->push_back(oi);
@@ -3226,7 +3121,7 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     for (size_t i = 0; i < outer_fold_count; ++i) {
       const OpId oid = fold_ops[i];
       const Op o = m.op(oid);
-      if (o.kind == OpKind::Const || o.kind == OpKind::Arg) {
+      if (is_const_or_arg(o.kind)) {
         outer_ok[oid.v] = 1;
         continue;
       }
@@ -3255,10 +3150,9 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     }
     for (int k = 0; k < K; ++k) {
       const ValueId iv = m.in(op, 2 + k);
-      const int64_t sz = m.type(iv).size();
-      if (sz >= 0 && sz <= kSegMaxDataElems && val_ok(iv)) {
+      if (size_fits(m, iv, kSegMaxDataElems) && val_ok(iv)) {
         const double* p = ev.value(iv);
-        init_data[(size_t)k].emplace(p, p + sz);
+        init_data[(size_t)k].emplace(p, p + m.type(iv).size());
       }
     }
   }
@@ -3296,20 +3190,23 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
           tracks[(size_t)k].len > kSegMaxDataSlotLen)
         st.force_overlay[(size_t)k] = 1;
 
+    auto zero_bits = [&](BitTable& bt) {
+      bt.resize((size_t)K);
+      for (int k = 0; k < K; ++k)
+        bt[(size_t)k].assign(tracks[(size_t)k].bits_size(), 0);
+    };
     auto trace_step = [&](SegTracer& tr, int64_t i,
-                          const std::vector<std::optional<DataVec>>& cur,
-                          std::vector<std::optional<DataVec>>* nxt,
-                          std::vector<uint8_t>* s) -> bool {
+                          const std::vector<OptDataVec>& cur,
+                          std::vector<OptDataVec>* nxt, BitVec* s) -> bool {
       if (tr.trace_one_iter_inplace(for_op, i, cur, &st.force_overlay, nxt, s))
         return true;
       total_trace_ops = tr.trace_ops_;
       out_plan->info.reason = tr.reason;
       return false;
     };
-    auto run_prefix = [&](SegTracer& tr,
-                          std::vector<std::optional<DataVec>>* cur_data,
-                          std::vector<std::optional<DataVec>>* next_data,
-                          std::vector<uint8_t>* seeded) -> bool {
+    auto run_prefix = [&](SegTracer& tr, std::vector<OptDataVec>* cur_data,
+                          std::vector<OptDataVec>* next_data,
+                          BitVec* seeded) -> bool {
       *cur_data = init_data;
       for (int64_t i = lo; i <= p_end; ++i) {
         if (!trace_step(tr, i, *cur_data, next_data, seeded)) return false;
@@ -3335,23 +3232,21 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
         SegTracer tr{m, stage, def, tracks, is_scatter_sum, ev, K};
         tr.trace_ops_ = total_trace_ops;
         tr.track_scatter_indices_ = any_scatter_sum;
-        std::vector<std::optional<DataVec>> cur_data, next_data;
-        std::vector<uint8_t> seeded;
+        std::vector<OptDataVec> cur_data, next_data;
+        BitVec seeded;
         if (!run_prefix(tr, &cur_data, &next_data, &seeded)) return false;
 
-        std::vector<std::vector<uint8_t>> rest_written;
-        std::vector<uint8_t> rest_all_same, any_seeded((size_t)K, 0),
-            all_known((size_t)K, 1), all_same((size_t)K, 1);
+        BitTable rest_written;
+        BitVec rest_all_same, any_seeded((size_t)K, 0), all_known((size_t)K, 1),
+            all_same((size_t)K, 1);
         std::vector<DataVec> rest_first_entry, first_entry((size_t)K);
         if (save_rest) {
-          rest_written.resize((size_t)K);
+          zero_bits(rest_written);
           rest_all_same.assign((size_t)K, 1);
           rest_first_entry.resize((size_t)K);
         }
+        zero_bits(st.ever_written);
         for (int k = 0; k < K; ++k) {
-          const size_t n = tracks[(size_t)k].bits_size();
-          st.ever_written[(size_t)k].assign(n, 0);
-          if (save_rest) rest_written[(size_t)k].assign(n, 0);
           if (is_scatter_sum[(size_t)k] || st.force_overlay[(size_t)k])
             all_known[(size_t)k] = 0;
         }
@@ -3361,15 +3256,14 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
           if (!trace_step(tr, i, cur_data, &next_data, &seeded)) return false;
           for (int k = 0; k < K; ++k) {
             if (is_scatter_sum[(size_t)k]) continue;
-            if (seeded[(size_t)k]) any_seeded[(size_t)k] = 1;
-            const bool is_ng = is_ng_slot(tr, k);
-            if (all_known[(size_t)k]) {
-              if (!seeded[(size_t)k] || !next_data[(size_t)k] ||
-                  (int64_t)next_data[(size_t)k]->size() !=
-                      tracks[(size_t)k].len) {
-                all_known[(size_t)k] = 0;
+            const size_t sk = (size_t)k;
+            if (seeded[sk]) any_seeded[sk] = 1;
+            if (all_known[sk]) {
+              if (!seeded[sk] || !next_data[sk] ||
+                  (int64_t)next_data[sk]->size() != tracks[sk].len) {
+                all_known[sk] = 0;
               } else {
-                const DataVec& cv = *cur_data[(size_t)k];
+                const DataVec& cv = *cur_data[sk];
                 auto check_eq = [&](bool first, uint8_t& same, DataVec& fv) {
                   if (first)
                     fv = cv;
@@ -3377,24 +3271,22 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
                            !doubles_bits_equal(cv.data(), fv.data(), fv.size()))
                     same = 0;
                 };
-                check_eq(i == post_lo, all_same[(size_t)k],
-                         first_entry[(size_t)k]);
+                check_eq(i == post_lo, all_same[sk], first_entry[sk]);
                 if (save_rest && i >= post_lo + 1)
-                  check_eq(i == post_lo + 1, rest_all_same[(size_t)k],
-                           rest_first_entry[(size_t)k]);
+                  check_eq(i == post_lo + 1, rest_all_same[sk],
+                           rest_first_entry[sk]);
               }
             }
-            if ((!all_known[(size_t)k] || is_ng) && any_seeded[(size_t)k] &&
-                !st.force_overlay[(size_t)k]) {
-              st.force_overlay[(size_t)k] = 1;
+            if ((!all_known[sk] || is_ng_slot(tr, k)) && any_seeded[sk] &&
+                !st.force_overlay[sk]) {
+              st.force_overlay[sk] = 1;
               early_retry = true;
             }
-            const std::vector<uint8_t>& w = tr.write[(size_t)k];
+            const BitVec& w = tr.write[sk];
             for (size_t e = 0; e < w.size(); ++e)
               if (w[e]) {
-                st.ever_written[(size_t)k][e] = 1;
-                if (save_rest && i >= post_lo + 1)
-                  rest_written[(size_t)k][e] = 1;
+                st.ever_written[sk][e] = 1;
+                if (save_rest && i >= post_lo + 1) rest_written[sk][e] = 1;
               }
           }
           if (early_retry) break;
@@ -3444,46 +3336,45 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
 
     SegTracer tr{m, stage, def, tracks, is_scatter_sum, ev, K};
     tr.trace_ops_ = total_trace_ops;
-    std::vector<std::optional<DataVec>> cur_data;
-    std::vector<std::optional<DataVec>> next_data;
-    std::vector<uint8_t> seeded;
+    std::vector<OptDataVec> cur_data, next_data;
+    BitVec seeded;
     if (!run_prefix(tr, &cur_data, &next_data, &seeded)) return false;
     tr.spec_nan_guard_ifs.clear();
     tr.spec_nan_guard_src_slot.clear();
 
-    std::vector<std::vector<uint8_t>> W((size_t)K);
-    std::vector<std::vector<uint8_t>> any_rbw((size_t)K);
-    for (int k = 0; k < K; ++k) {
-      W[(size_t)k].assign(tracks[(size_t)k].bits_size(), 0);
-      any_rbw[(size_t)k].assign(tracks[(size_t)k].bits_size(), 0);
-      out_plan->seg_inits[(size_t)k].clear();
-    }
+    BitTable W, any_rbw;
+    zero_bits(W);
+    zero_bits(any_rbw);
+    for (int k = 0; k < K; ++k) out_plan->seg_inits[(size_t)k].clear();
 
     std::vector<std::pair<int64_t, int64_t>> segs;
     int64_t seg_start = post_lo;
     int64_t table_elems_used = 0;
+    auto is_ov_slot = [&](int k) {
+      return !st.is_data[(size_t)k] && !is_scatter_sum[(size_t)k];
+    };
     auto is_clean_start_now = [&]() -> bool {
       for (int k = 0; k < K; ++k) {
-        if (st.is_data[(size_t)k] || is_scatter_sum[(size_t)k]) continue;
-        const size_t n = tracks[(size_t)k].bits_size();
-        for (size_t e = 0; e < n; ++e)
-          if (st.ever_written[(size_t)k][e] && tr.rbw[(size_t)k][e])
-            return false;
+        if (!is_ov_slot(k)) continue;
+        const size_t sk = (size_t)k;
+        for (size_t e = 0; e < tracks[sk].bits_size(); ++e)
+          if (st.ever_written[sk][e] && tr.rbw[sk][e]) return false;
       }
       return true;
     };
     auto record_seg_init = [&]() -> bool {
       for (int k = 0; k < K; ++k) {
-        if (!st.is_data[(size_t)k]) continue;
-        if (st.data_all_const[(size_t)k]) {
-          if (out_plan->seg_inits[(size_t)k].empty())
-            out_plan->seg_inits[(size_t)k].push_back(*cur_data[(size_t)k]);
+        const size_t sk = (size_t)k;
+        if (!st.is_data[sk]) continue;
+        if (st.data_all_const[sk]) {
+          if (out_plan->seg_inits[sk].empty())
+            out_plan->seg_inits[sk].push_back(*cur_data[sk]);
           continue;
         }
-        table_elems_used += tracks[(size_t)k].len;
+        table_elems_used += tracks[sk].len;
         if (table_elems_used > kSegMaxDataTableElems)
           return fail_plan(&tr, "DataCarried init table exceeds size budget");
-        out_plan->seg_inits[(size_t)k].push_back(*cur_data[(size_t)k]);
+        out_plan->seg_inits[sk].push_back(*cur_data[sk]);
       }
       return true;
     };
@@ -3491,46 +3382,41 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     for (int64_t i = post_lo; i <= hi; ++i) {
       if (!trace_step(tr, i, cur_data, &next_data, &seeded)) return false;
       const bool clean = is_clean_start_now();
-      if (i == post_lo) {
-        if (!clean)
-          return fail_plan(&tr, "cross-segment dependency at first segment");
+      if (i == post_lo && !clean)
+        return fail_plan(&tr, "cross-segment dependency at first segment");
+      if (i == post_lo || clean) {
+        if (i != post_lo) {
+          segs.push_back({seg_start, i - 1});
+          for (int k = 0; k < K; ++k)
+            std::fill(W[(size_t)k].begin(), W[(size_t)k].end(), 0);
+        }
         seg_start = i;
-        if (!record_seg_init()) return false;
-      } else if (clean) {
-        segs.push_back({seg_start, i - 1});
-        seg_start = i;
-        for (int k = 0; k < K; ++k)
-          std::fill(W[(size_t)k].begin(), W[(size_t)k].end(), 0);
         if (!record_seg_init()) return false;
       }
-
       for (int k = 0; k < K; ++k) {
-        if (st.is_data[(size_t)k] || is_scatter_sum[(size_t)k]) continue;
-        const size_t n = tracks[(size_t)k].bits_size();
-        for (size_t el = 0; el < n; ++el) {
-          if (tr.rbw[(size_t)k][el] && !W[(size_t)k][el]) {
-            any_rbw[(size_t)k][el] = 1;
-            if (st.ever_written[(size_t)k][el])
+        if (!is_ov_slot(k)) continue;
+        const size_t sk = (size_t)k;
+        for (size_t el = 0; el < tracks[sk].bits_size(); ++el) {
+          if (tr.rbw[sk][el] && !W[sk][el]) {
+            any_rbw[sk][el] = 1;
+            if (st.ever_written[sk][el])
               return fail_plan(
                   &tr, "unproven cross-segment read-before-write dependency");
           }
-          if (tr.killed[(size_t)k][el]) W[(size_t)k][el] = 1;
+          if (tr.killed[sk][el]) W[sk][el] = 1;
         }
       }
       cur_data.swap(next_data);
     }
     segs.push_back({seg_start, hi});
     total_trace_ops = tr.trace_ops_;
-
     if ((int64_t)segs.size() < kSegMinSegments)
       return fail_plan(nullptr, "fewer than 2 independent segments");
 
     for (int k = 0; k < K; ++k) {
-      if (st.is_data[(size_t)k] || is_scatter_sum[(size_t)k] ||
-          !out_plan->out_used_outside[(size_t)k])
-        continue;
-      if (std::any_of(st.ever_written[(size_t)k].begin(),
-                      st.ever_written[(size_t)k].end(),
+      const size_t sk = (size_t)k;
+      if (is_ov_slot(k) && out_plan->out_used_outside[sk] &&
+          std::any_of(st.ever_written[sk].begin(), st.ever_written[sk].end(),
                       [](uint8_t w) { return w != 0; }))
         return fail_plan(nullptr,
                          "modified carried slot is live after the loop");
@@ -3558,35 +3444,37 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     info.n_readonly_slots = info.n_private_slots = info.n_hybrid_slots =
         info.n_scatter_sum_slots = info.n_data_carried_slots = 0;
     for (int k = 0; k < K; ++k) {
-      if (is_scatter_sum[(size_t)k]) {
-        out_plan->slot_class[(size_t)k] = SlotClass::ScatterSum;
+      const size_t sk = (size_t)k;
+      if (is_scatter_sum[sk]) {
+        out_plan->slot_class[sk] = SlotClass::ScatterSum;
         ++info.n_scatter_sum_slots;
-      } else if (st.is_data[(size_t)k]) {
-        out_plan->slot_class[(size_t)k] = SlotClass::DataCarried;
-        out_plan->final_data[(size_t)k] = st.final_data[(size_t)k];
-        out_plan->data_all_const[(size_t)k] = st.data_all_const[(size_t)k];
+      } else if (st.is_data[sk]) {
+        out_plan->slot_class[sk] = SlotClass::DataCarried;
+        out_plan->final_data[sk] = st.final_data[sk];
+        out_plan->data_all_const[sk] = st.data_all_const[sk];
         ++info.n_data_carried_slots;
       } else {
         bool any_w = false, any_r = false, any_ro_r = false;
-        const size_t n = tracks[(size_t)k].bits_size();
-        for (size_t el = 0; el < n; ++el) {
-          if (st.ever_written[(size_t)k][el]) any_w = true;
-          if (any_rbw[(size_t)k][el]) {
+        for (size_t el = 0; el < tracks[sk].bits_size(); ++el) {
+          const bool w = st.ever_written[sk][el] != 0;
+          any_w |= w;
+          if (any_rbw[sk][el]) {
             any_r = true;
-            if (!st.ever_written[(size_t)k][el]) any_ro_r = true;
+            any_ro_r |= !w;
           }
         }
-        if (!any_w && (any_r || out_plan->out_used_outside[(size_t)k])) {
-          out_plan->slot_class[(size_t)k] = SlotClass::ReadOnly;
+        auto& sc = out_plan->slot_class[sk];
+        if (!any_w && (any_r || out_plan->out_used_outside[sk])) {
+          sc = SlotClass::ReadOnly;
           ++info.n_readonly_slots;
         } else if (any_w && any_ro_r) {
-          out_plan->slot_class[(size_t)k] = SlotClass::Hybrid;
+          sc = SlotClass::Hybrid;
           ++info.n_hybrid_slots;
         } else if (any_w) {
-          out_plan->slot_class[(size_t)k] = SlotClass::Private;
+          sc = SlotClass::Private;
           ++info.n_private_slots;
         } else {
-          out_plan->slot_class[(size_t)k] = SlotClass::Dead;
+          sc = SlotClass::Dead;
         }
       }
     }
@@ -3602,10 +3490,8 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
     return p_none;
   if (trips >= 3) {
     SegPlan p_one = plan;
-    if (try_prologue(lo, &p_one,
-                     cached_from_none.valid ? &cached_from_none : nullptr,
-                     nullptr))
-      return p_one;
+    try_prologue(lo, &p_one,
+                 cached_from_none.valid ? &cached_from_none : nullptr, nullptr);
     return p_one;
   }
   return p_none;
@@ -3656,11 +3542,6 @@ bool replace_op_with_ops(Module& m, RegionId r, OpId target,
 ValueId emit_zero_const(Module& m, Type t, std::vector<OpId>* out_ops) {
   return emit_const_pool(m, t, nullptr, (size_t)std::max<int64_t>(0, t.size()),
                          out_ops);
-}
-
-ValueId emit_const_vec(Module& m, Type t, const DataVec& vals,
-                       std::vector<OpId>* out_ops) {
-  return emit_const_pool(m, t, vals.data(), vals.size(), out_ops);
 }
 
 ValueId emit_data_arg_typed(Module& m, Type t, const DataVec& vals,
@@ -3719,31 +3600,26 @@ std::shared_ptr<ParForFallback> build_parfor_fallback(
   };
 
   std::vector<OpId> fb_pre_ops;
-  for (ValueId ov : outer_vals) {
-    if (fbc.try_clone_const_or_arg(def, ov, &fb_pre_ops)) continue;
-    fbc.set_vmap(ov.v, add_fb_cap(ov, stage.active(ov)));
-  }
-  std::vector<ValueId> fb_init_vals((size_t)K);
+  for (ValueId ov : outer_vals)
+    if (!fbc.try_clone_const_or_arg(def, ov, &fb_pre_ops))
+      fbc.set_vmap(ov.v, add_fb_cap(ov, stage.active(ov)));
+  std::vector<ValueId> fb_init_vals((size_t)K), fb_outs((size_t)K);
   for (int k = 0; k < K; ++k) {
-    if (plan.slot_class[(size_t)k] == SlotClass::ScatterSum) {
-      fb_init_vals[(size_t)k] =
-          emit_zero_const(*fbm, m.type(m.out(orig_for, k)), &fb_pre_ops);
-    } else {
-      fb_init_vals[(size_t)k] =
-          add_fb_cap(prol_vals[(size_t)k], prol_active[(size_t)k]);
-    }
+    const size_t sk = (size_t)k;
+    fb_init_vals[sk] =
+        plan.slot_class[sk] == SlotClass::ScatterSum
+            ? emit_zero_const(*fbm, m.type(m.out(orig_for, k)), &fb_pre_ops)
+            : add_fb_cap(prol_vals[sk], prol_active[sk]);
   }
   const ValueId fb_lo = fbb.constant_i32((int32_t)(plan.info.prologue_end + 1));
   const ValueId fb_hi = fbb.constant_i32((int32_t)plan.info.hi);
   append_root_ops(*fbm, fb_fn, fb_pre_ops);
-  const RegionId fb_body{(uint32_t)fbm->regions.size()};
-  fbm->regions.emplace_back();
+  const RegionId fb_body = new_region(*fbm);
   fbc.clone_region_args(orig_body, fb_body);
   fbc.clone_region(orig_body, fb_body, nullptr);
-  std::vector<ValueId> fb_outs((size_t)K);
   for (int k = 0; k < K; ++k)
     fb_outs[(size_t)k] = fbc.add_val(m.type(m.out(orig_for, k)));
-  RegionId fb_root = fbm->functions[fb_fn].body;
+  const RegionId fb_root = fbm->functions[fb_fn].body;
   emit_for_op(*fbm, orig_for.flags, fb_lo, fb_hi, fb_init_vals, fb_outs,
               fb_body, nullptr, &fb_root);
 
@@ -3792,19 +3668,14 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
 
   if (has_prologue) {
     const ValueId p_lo = m.in(orig_for, 0);
-    const double p_end_d = (double)plan.info.prologue_end;
-    const ValueId p_hi =
-        emit_const_pool(m, Type::scalar(Elem::I32), &p_end_d, 1, &pre_ops);
-
-    const RegionId prol_body{(uint32_t)m.regions.size()};
-    m.regions.emplace_back();
+    const ValueId p_hi = emit_const_i32(m, plan.info.prologue_end, &pre_ops);
+    const RegionId prol_body = new_region(m);
     IrRegionCloner pc{m, m};
     std::vector<ValueId> outer_vals;
     collect_outer_uses(m, orig_body, &outer_vals);
     for (ValueId ov : outer_vals) pc.set_vmap(ov.v, ov);
     pc.clone_region_args(orig_body, prol_body);
     pc.clone_region(orig_body, prol_body);
-
     std::vector<ValueId> p_inits((size_t)K);
     for (int k = 0; k < K; ++k) {
       p_inits[(size_t)k] = m.in(orig_for, 2 + k);
@@ -3856,8 +3727,9 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
     cc.set_spec_guard_ew_tbl(if_id, slot_ew_tbl[(size_t)sl]);
   }
   for (int k = 0; k < K; ++k) {
-    if (plan.slot_class[(size_t)k] != SlotClass::ScatterSum) continue;
-    const auto& sp = plan.scatter_plans[(size_t)k];
+    const size_t sk = (size_t)k;
+    if (plan.slot_class[sk] != SlotClass::ScatterSum) continue;
+    const auto& sp = plan.scatter_plans[sk];
     for (uint32_t d : sp.drop_extracts) cc.mark_drop_op(d);
     for (uint32_t d : sp.drop_adds) cc.mark_drop_op(d);
     for (const auto& [ins_oi, dv] : sp.insert_to_delta)
@@ -3872,14 +3744,12 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
     merge_drops(cc.drop_if_outs, sp.drop_if_outs);
     merge_drops(cc.drop_for_slots, sp.drop_for_slots);
   }
-
   std::vector<ValueId> outer_vals;
   collect_outer_uses(m, orig_body, &outer_vals);
   std::vector<OpId> child_pre_ops;
-  for (ValueId ov : outer_vals) {
-    if (cc.try_clone_const_or_arg(def, ov, &child_pre_ops)) continue;
-    cc.set_vmap(ov.v, ctx.add_capture(m, ov, stage.active(ov)));
-  }
+  for (ValueId ov : outer_vals)
+    if (!cc.try_clone_const_or_arg(def, ov, &child_pre_ops))
+      cc.set_vmap(ov.v, ctx.add_capture(m, ov, stage.active(ov)));
 
   DataVec seg_lo_vec((size_t)n_segs), seg_hi_vec((size_t)n_segs);
   for (int64_t s = 0; s < n_segs; ++s) {
@@ -3892,43 +3762,33 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
       emit_data_arg_vec(*cm, Elem::I32, seg_hi_vec, &child_pre_ops);
 
   std::vector<int> kept_slots;
-  std::vector<uint8_t> drop_top_yield((size_t)K, 0);
-  std::vector<ValueId> slot_child_prol((size_t)K);
-  std::vector<ValueId> slot_data_tbl((size_t)K);
+  BitVec drop_top_yield((size_t)K, 0);
+  std::vector<ValueId> slot_child_prol((size_t)K), slot_data_tbl((size_t)K);
   for (int k = 0; k < K; ++k) {
-    const SlotClass sc = plan.slot_class[(size_t)k];
-    if (sc == SlotClass::ScatterSum) {
-      drop_top_yield[(size_t)k] = 1;
-      continue;
-    }
+    const size_t sk = (size_t)k;
+    const SlotClass sc = plan.slot_class[sk];
+    if (sc == SlotClass::ScatterSum || sc == SlotClass::ReadOnly ||
+        sc == SlotClass::Dead)
+      drop_top_yield[sk] = 1;
+    if (sc == SlotClass::ScatterSum) continue;
     if (slot_needs_prologue(plan, k)) {
-      slot_child_prol[(size_t)k] =
-          ctx.add_capture(m, prol_vals[(size_t)k], prol_active[(size_t)k]);
-      if (sc == SlotClass::ReadOnly) {
-        drop_top_yield[(size_t)k] = 1;
-        continue;
-      }
+      slot_child_prol[sk] = ctx.add_capture(m, prol_vals[sk], prol_active[sk]);
+      if (sc == SlotClass::ReadOnly) continue;
     } else if (sc == SlotClass::Dead || sc == SlotClass::Private) {
-      slot_child_prol[(size_t)k] =
+      slot_child_prol[sk] =
           emit_zero_const(*cm, m.type(m.out(orig_for, k)), &child_pre_ops);
-      if (sc == SlotClass::Dead) {
-        drop_top_yield[(size_t)k] = 1;
-        continue;
-      }
+      if (sc == SlotClass::Dead) continue;
     } else if (sc == SlotClass::DataCarried) {
       const Type st = m.type(m.out(orig_for, k));
-      if (plan.data_all_const[(size_t)k]) {
-        slot_child_prol[(size_t)k] = emit_data_arg_typed(
-            *cm, st, plan.seg_inits[(size_t)k][0], &child_pre_ops);
+      if (plan.data_all_const[sk]) {
+        slot_child_prol[sk] =
+            emit_data_arg_typed(*cm, st, plan.seg_inits[sk][0], &child_pre_ops);
       } else {
-        const int64_t slen = st.size();
         DataVec flat_tbl;
-        flat_tbl.reserve((size_t)(n_segs * slen));
-        for (int64_t s = 0; s < n_segs; ++s) {
-          const DataVec& d = plan.seg_inits[(size_t)k][(size_t)s];
+        flat_tbl.reserve((size_t)(n_segs * st.size()));
+        for (const DataVec& d : plan.seg_inits[sk])
           flat_tbl.insert(flat_tbl.end(), d.begin(), d.end());
-        }
-        slot_data_tbl[(size_t)k] =
+        slot_data_tbl[sk] =
             emit_data_arg_vec(*cm, st.elem, flat_tbl, &child_pre_ops);
       }
     }
@@ -3937,8 +3797,7 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
 
   append_root_ops(*cm, child_fn, child_pre_ops);
 
-  const RegionId seg_body{(uint32_t)cm->regions.size()};
-  cm->regions.emplace_back();
+  const RegionId seg_body = new_region(*cm);
   const ValueId seg_iv = add_cval(Type::scalar(Elem::I32));
   cm->regions[seg_body.v].args.push_back(seg_iv);
 
@@ -3953,59 +3812,52 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   std::vector<ValueId> inner_inits;
   inner_inits.reserve(kept_slots.size());
   for (int k : kept_slots) {
-    if (plan.slot_class[(size_t)k] == SlotClass::DataCarried &&
-        !plan.data_all_const[(size_t)k]) {
-      const Type st = m.type(m.out(orig_for, k));
-      const int64_t slen = st.size();
-      if (slen == 1) {
-        inner_inits.push_back(
-            emit_extract(seg_body, slot_data_tbl[(size_t)k], seg_iv, st.elem));
-      } else {
-        RegionId seg_r = seg_body;
-        const double slen_d = (double)slen;
-        const ValueId slen_c = emit_const_pool(*cm, Type::scalar(Elem::I32),
-                                               &slen_d, 1, nullptr, &seg_r);
-        const ValueId base_off = emit_i32_binop(*cm, BinaryOp::IMul, seg_iv,
-                                                slen_c, nullptr, &seg_r);
-        const Type ivt = Type::vec((int32_t)slen, Elem::I32);
-        const ValueId bvec = emit_simple_op(*cm, OpKind::Broadcast, 0,
-                                            {base_off}, ivt, nullptr, &seg_r);
-        DataVec ramp((size_t)slen);
-        for (int64_t j = 0; j < slen; ++j) ramp[(size_t)j] = (double)j;
-        const ValueId ramp_v = emit_const_pool(*cm, ivt, ramp.data(),
-                                               ramp.size(), nullptr, &seg_r);
-        const ValueId idxs =
-            emit_simple_op(*cm, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
-                           {bvec, ramp_v}, ivt, nullptr, &seg_r);
-        inner_inits.push_back(emit_simple_op(*cm, OpKind::Gather, 0,
-                                             {slot_data_tbl[(size_t)k], idxs},
-                                             st, nullptr, &seg_r));
-      }
-    } else {
+    if (plan.slot_class[(size_t)k] != SlotClass::DataCarried ||
+        plan.data_all_const[(size_t)k]) {
       inner_inits.push_back(slot_child_prol[(size_t)k]);
+      continue;
     }
+    const Type st = m.type(m.out(orig_for, k));
+    const int64_t slen = st.size();
+    if (slen == 1) {
+      inner_inits.push_back(
+          emit_extract(seg_body, slot_data_tbl[(size_t)k], seg_iv, st.elem));
+      continue;
+    }
+    const ValueId slen_c = emit_const_i32(*cm, slen, nullptr, &seg_body);
+    const ValueId base_off =
+        emit_i32_binop(*cm, BinaryOp::IMul, seg_iv, slen_c, nullptr, &seg_body);
+    const Type ivt = Type::vec((int32_t)slen, Elem::I32);
+    const ValueId bvec = emit_simple_op(*cm, OpKind::Broadcast, 0, {base_off},
+                                        ivt, nullptr, &seg_body);
+    DataVec ramp((size_t)slen);
+    for (int64_t j = 0; j < slen; ++j) ramp[(size_t)j] = (double)j;
+    const ValueId ramp_v =
+        emit_const_pool(*cm, ivt, ramp.data(), ramp.size(), nullptr, &seg_body);
+    const ValueId idxs =
+        emit_simple_op(*cm, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
+                       {bvec, ramp_v}, ivt, nullptr, &seg_body);
+    inner_inits.push_back(emit_simple_op(*cm, OpKind::Gather, 0,
+                                         {slot_data_tbl[(size_t)k], idxs}, st,
+                                         nullptr, &seg_body));
   }
 
-  const RegionId inner_body{(uint32_t)cm->regions.size()};
-  cm->regions.emplace_back();
-  {
-    const ValueId orig_iv = m.region(orig_body).args[0];
-    const ValueId new_iv = add_cval(m.type(orig_iv));
-    cc.set_vmap(orig_iv.v, new_iv);
-    cm->regions[inner_body.v].args.push_back(new_iv);
-    for (int k = 0; k < K; ++k) {
-      const SlotClass sc = plan.slot_class[(size_t)k];
-      if (sc == SlotClass::ReadOnly || sc == SlotClass::Dead) {
-        cc.set_vmap(m.region(orig_body).args[1 + (size_t)k].v,
-                    slot_child_prol[(size_t)k]);
-      }
-    }
-    for (int k : kept_slots) {
-      const ValueId old_a = m.region(orig_body).args[1 + (size_t)k];
-      const ValueId new_a = add_cval(m.type(old_a));
-      cc.set_vmap(old_a.v, new_a);
-      cm->regions[inner_body.v].args.push_back(new_a);
-    }
+  const RegionId inner_body = new_region(*cm);
+  const ValueId orig_iv = m.region(orig_body).args[0];
+  const ValueId new_iv = add_cval(m.type(orig_iv));
+  cc.set_vmap(orig_iv.v, new_iv);
+  cm->regions[inner_body.v].args.push_back(new_iv);
+  for (int k = 0; k < K; ++k) {
+    const size_t sk = (size_t)k;
+    const SlotClass sc = plan.slot_class[sk];
+    if (sc == SlotClass::ReadOnly || sc == SlotClass::Dead)
+      cc.set_vmap(m.region(orig_body).args[1 + sk].v, slot_child_prol[sk]);
+  }
+  for (int k : kept_slots) {
+    const ValueId old_a = m.region(orig_body).args[1 + (size_t)k];
+    const ValueId new_a = add_cval(m.type(old_a));
+    cc.set_vmap(old_a.v, new_a);
+    cm->regions[inner_body.v].args.push_back(new_a);
   }
   cc.clone_region(orig_body, inner_body, &drop_top_yield);
 
@@ -4013,10 +3865,9 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   inner_outs.reserve(kept_slots.size());
   for (int k : kept_slots)
     inner_outs.push_back(add_cval(m.type(m.out(orig_for, k))));
-  RegionId seg_r = seg_body;
   emit_for_op(*cm, orig_for.flags, s_lo_v, s_hi_v, inner_inits, inner_outs,
-              inner_body, nullptr, &seg_r);
-  emit_yield_op(*cm, {}, nullptr, &seg_r);
+              inner_body, nullptr, &seg_body);
+  emit_yield_op(*cm, {}, nullptr, &seg_body);
   RegionId child_root = cm->functions[ctx.child_fn].body;
   emit_for_op(*cm, 0, p_seg_lo, p_seg_hi, {}, {}, seg_body, nullptr,
               &child_root);
@@ -4032,11 +3883,10 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   auto spec = make_parfor_spec(ctx, 0, n_segs - 1, chunks, plan.info.work_ns,
                                cc.has_effect || cc.has_target_add,
                                "parfor_seg_outline:core");
-  for (size_t k = 0; k < captured_vals.size(); ++k) {
+  for (size_t k = 0; k < captured_vals.size(); ++k)
     spec->bindings.push_back(ChildWindow{(int)k, 0,
                                          m.type(captured_vals[k]).size(),
                                          cap_at[k], captured_active[k]});
-  }
 
   std::shared_ptr<ParForFallback> fallback;
   std::vector<int> fb_src_cap;
@@ -4066,36 +3916,33 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   std::vector<std::pair<ValueId, ValueId>> remaps;
   std::vector<OpId> erases;
   for (int k = 0; k < K; ++k) {
-    const SlotClass sc = plan.slot_class[(size_t)k];
-    if (sc == SlotClass::ReadOnly && plan.out_used_outside[(size_t)k]) {
-      remaps.push_back({m.out(orig_for, k), prol_vals[(size_t)k]});
-    } else if (sc == SlotClass::DataCarried &&
-               plan.out_used_outside[(size_t)k]) {
-      const ValueId cv = emit_const_vec(m, m.type(m.out(orig_for, k)),
-                                        plan.final_data[(size_t)k], &pre_ops);
+    const size_t sk = (size_t)k;
+    const SlotClass sc = plan.slot_class[sk];
+    if (sc == SlotClass::ReadOnly && plan.out_used_outside[sk]) {
+      remaps.push_back({m.out(orig_for, k), prol_vals[sk]});
+    } else if (sc == SlotClass::DataCarried && plan.out_used_outside[sk]) {
+      const ValueId cv = emit_const_pool(m, m.type(m.out(orig_for, k)),
+                                         plan.final_data[sk].data(),
+                                         plan.final_data[sk].size(), &pre_ops);
       remaps.push_back({m.out(orig_for, k), cv});
     } else if (sc == SlotClass::ScatterSum) {
-      const auto& sp = plan.scatter_plans[(size_t)k];
+      const auto& sp = plan.scatter_plans[sk];
       erases.push_back(sp.sum_op);
-      auto emit_prologue_sum = [&]() -> ValueId {
-        return emit_sum_vec_call(m, prol_vals[(size_t)k],
-                                 m.sites[m.op(sp.sum_op).aux].variant,
-                                 prol_active[(size_t)k], &pre_ops);
-      };
+      ValueId psum_v{};
+      if (has_prologue) {
+        psum_v = emit_sum_vec_call(m, prol_vals[sk],
+                                   m.sites[m.op(sp.sum_op).aux].variant,
+                                   prol_active[sk], &pre_ops);
+        if (!psum_v.valid()) return false;
+      }
       if (plan.body_has_target_add) {
         erases.push_back(sp.sole_tadd_op);
-        if (has_prologue) {
-          const ValueId psum_v = emit_prologue_sum();
-          if (!psum_v.valid()) return false;
-          append_target_add(m, psum_v, tadd_flags, &pre_ops);
-        }
+        if (has_prologue) append_target_add(m, psum_v, tadd_flags, &pre_ops);
       } else {
         ValueId total_v = res_v;
         if (has_prologue) {
-          const ValueId psum_v = emit_prologue_sum();
-          if (!psum_v.valid()) return false;
           Type add_t = Type::scalar(Elem::F64);
-          if (any_active || prol_active[(size_t)k]) add_t.flags |= kStaticVar;
+          if (any_active || prol_active[sk]) add_t.flags |= kStaticVar;
           total_v =
               emit_simple_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
                              {psum_v, res_v}, add_t, &pre_ops, nullptr, false);
@@ -4198,71 +4045,63 @@ SegmentedParForAnalysis analyze_segmented_parfor_loop(const ir::Module& m,
       .info;
 }
 
+template <typename Fn>
+int64_t eval_loop_chunks(int64_t override_chunks, double work_ns,
+                         int64_t n_trips, double frac, Fn&& overhead_fn) {
+  if (override_chunks > 0) return std::min<int64_t>(override_chunks, n_trips);
+  if (!std::isfinite(work_ns) || !kLoopChunkCost.splits(work_ns)) return 1;
+  return compute_chunk_cap(work_ns, n_trips, overhead_fn(), frac);
+}
+
 int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
                                         std::vector<int64_t>* outlined_chunks) {
   if (fn_idx >= m.functions.size()) return 0;
   const int64_t override_chunks = forced_chunks(ChunkLayer::Loop);
   if (override_chunks < 0) return 0;
 
-  std::vector<uint8_t> skipped_ops(m.num_ops(), 0);
+  BitVec skipped_ops(m.num_ops(), 0);
   auto mark_skip = [&](uint32_t id) { set_at<uint8_t>(skipped_ops, id, 1, 0); };
   int outlined = 0;
   for (;;) {
     const FnInfo fn_info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
     const StageMap stage(m, fn_idx);
-
     bool found_one = false;
     RegionId cand_region{};
     SegPlan cand_plan;
     int64_t cand_chunks = 1;
-
     for_each_if_for(
         m, m.functions[fn_idx].body,
         [&](RegionId r, OpId oi, const Op& op) {
-          if (op.n_out == 0) return;
-          if (oi.v < skipped_ops.size() && skipped_ops[oi.v]) return;
-          if (override_chunks == 0 &&
-              (op.law & (kForBlock | kForRowPanel)) != 0)
+          if (op.n_out == 0 || (oi.v < skipped_ops.size() && skipped_ops[oi.v]))
+            return;
+          if (override_chunks == 0 && (op.law & (kForBlock | kForRowPanel)))
             return;
           SegPlan plan =
               analyze_segmented_parfor_impl(m, stage, fn_info, r, oi);
-          if (!plan.info.safe) {
-            mark_skip(oi.v);
-            return;
-          }
+          if (!plan.info.safe) return mark_skip(oi.v);
           const int64_t n_segs = (int64_t)plan.info.segments.size();
-          int64_t chunks = 1;
-          if (override_chunks > 0) {
-            chunks = std::min<int64_t>(override_chunks, n_segs);
-          } else if (std::isfinite(plan.info.work_ns) &&
-                     kLoopChunkCost.splits(plan.info.work_ns)) {
-            std::vector<ValueId> outer_vals;
-            collect_outer_uses(m, op.region_id(0), &outer_vals);
-            int64_t total_cap_len = 0, active_cap_len = 0;
-            sum_outer_cap_lens(m, stage, fn_info, outer_vals, &total_cap_len,
-                               &active_cap_len, [](ValueId) { return false; });
-            int64_t carry_reinit_len = 0;
-            for (int k = 0; k < plan.K; ++k) {
-              const SlotClass sc = plan.slot_class[(size_t)k];
-              const int64_t sz = m.type(m.out(op, k)).size();
-              if (slot_needs_prologue(plan, k)) {
-                total_cap_len += sz;
-                if (stage.active(m.out(op, k))) active_cap_len += sz;
-              }
-              if (sc == SlotClass::Hybrid || sc == SlotClass::Private ||
-                  sc == SlotClass::DataCarried)
-                carry_reinit_len += sz;
-            }
-            const double per_chunk_overhead_ns =
-                1200.0 + 0.75 * (double)total_cap_len +
-                2.5 * (double)active_cap_len + 0.08 * (double)carry_reinit_len;
-            chunks = compute_chunk_cap(plan.info.work_ns, n_segs,
-                                       per_chunk_overhead_ns, 0.015);
-          }
-          if (chunks < 2) {
-            mark_skip(oi.v);
-            return;
-          }
+          const int64_t chunks = eval_loop_chunks(
+              override_chunks, plan.info.work_ns, n_segs, 0.015, [&]() {
+                std::vector<ValueId> outer_vals;
+                collect_outer_uses(m, op.region_id(0), &outer_vals);
+                int64_t tot_cap = 0, act_cap = 0, reinit = 0;
+                sum_outer_cap_lens(m, stage, fn_info, outer_vals, &tot_cap,
+                                   &act_cap, [](ValueId) { return false; });
+                for (int k = 0; k < plan.K; ++k) {
+                  const SlotClass sc = plan.slot_class[(size_t)k];
+                  const int64_t sz = m.type(m.out(op, k)).size();
+                  if (slot_needs_prologue(plan, k)) {
+                    tot_cap += sz;
+                    if (stage.active(m.out(op, k))) act_cap += sz;
+                  }
+                  if (sc == SlotClass::Hybrid || sc == SlotClass::Private ||
+                      sc == SlotClass::DataCarried)
+                    reinit += sz;
+                }
+                return 1200.0 + 0.75 * (double)tot_cap + 2.5 * (double)act_cap +
+                       0.08 * (double)reinit;
+              });
+          if (chunks < 2) return mark_skip(oi.v);
           found_one = true;
           cand_region = r;
           cand_plan = std::move(plan);
@@ -4270,7 +4109,6 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
         },
         &found_one);
     if (!found_one) break;
-
     if (stage_and_outline_segmented_loop(m, fn_idx, stage, fn_info.def_op,
                                          cand_region, cand_plan, cand_chunks)) {
       ++outlined;
@@ -4279,10 +4117,9 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
       mark_skip(cand_plan.for_op.v);
     }
   }
-  if (outlined > 0) {
+  if (outlined > 0)
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                           "pass_outline_segmented_parfor_loops");
-  }
   return outlined;
 }
 
@@ -4295,55 +4132,41 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
   const FnInfo fn_info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
   const auto& def = fn_info.def_op;
   const StageMap stage(m, fn_idx);
-
   struct Candidate {
     RegionId region;
     OpId for_op;
     ParForAnalysis info;
-    int64_t chunks = 1;
+    int64_t chunks;
   };
   std::vector<Candidate> candidates;
-
   for_each_if_for(
       m, m.functions[fn_idx].body, [&](RegionId r, OpId oi, const Op& op) {
-        if (override_chunks == 0 && (op.law & kForRowPanel) != 0) return;
+        if (override_chunks == 0 && (op.law & kForRowPanel)) return;
         const bool is_block = (op.law & kForBlock) != 0;
         ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
         if (!info.safe) return;
-        // kForBlock loops run 64-lane SIMD blocks (~4x+ faster than
-        // BodyCheck's scalar cost estimate). Scale work_ns and
-        // require a higher threshold so small/medium SIMD loops
-        // (radon_pooled, election88_full) stay inline while
-        // genuinely heavy loops (ldaK5) outline with kForBlock
-        // preserved.
-        constexpr double kBlockSimdCostFactor = 0.25;
-        constexpr double kBlockParForMinNs = 500'000.0;
-        if (override_chunks == 0 && is_block) {
-          info.work_ns *= kBlockSimdCostFactor;
-          if (info.work_ns < kBlockParForMinNs) return;
-        }
-        int64_t chunks = 1;
-        if (override_chunks > 0) {
-          chunks = std::min<int64_t>(override_chunks, info.trip_count);
-        } else if (std::isfinite(info.work_ns) &&
-                   kLoopChunkCost.splits(info.work_ns)) {
-          std::vector<ValueId> outer_vals;
-          collect_outer_uses(m, op.region_id(0), &outer_vals);
-          int64_t active_cap_len = 0;
-          sum_outer_cap_lens(
-              m, stage, fn_info, outer_vals, nullptr, &active_cap_len,
-              [&](ValueId ov) {
-                return !stage.active(ov) ||
-                       row_window(m, def, oi, ov, info.lo, info.hi).has_value();
-              });
-          const double per_chunk_overhead_ns =
-              400.0 + 1.5 * (double)active_cap_len;
-          chunks =
-              compute_chunk_cap(info.work_ns, info.trip_count,
-                                per_chunk_overhead_ns, is_block ? 0.05 : 0.025);
-        }
-        if (chunks < 2) return;
-        candidates.push_back({r, oi, info, chunks});
+        // kForBlock loops run 64-lane SIMD blocks; scale work_ns and require a
+        // higher threshold so small/medium loops stay inline while heavy ones
+        // (ldaK5) outline with kForBlock preserved.
+        if (override_chunks == 0 && is_block &&
+            (info.work_ns *= 0.25) < 500'000.0)
+          return;
+        const int64_t chunks = eval_loop_chunks(
+            override_chunks, info.work_ns, info.trip_count,
+            is_block ? 0.05 : 0.025, [&]() {
+              std::vector<ValueId> outer_vals;
+              collect_outer_uses(m, op.region_id(0), &outer_vals);
+              int64_t act_cap = 0;
+              sum_outer_cap_lens(m, stage, fn_info, outer_vals, nullptr,
+                                 &act_cap, [&](ValueId ov) {
+                                   return !stage.active(ov) ||
+                                          row_window(m, def, oi, ov, info.lo,
+                                                     info.hi)
+                                              .has_value();
+                                 });
+              return 400.0 + 1.5 * (double)act_cap;
+            });
+        if (chunks >= 2) candidates.push_back({r, oi, info, chunks});
       });
   if (candidates.empty())
     return pass_outline_segmented_parfor_loops(m, fn_idx, outlined_chunks);
@@ -4352,25 +4175,22 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
   for (const Candidate& cand : candidates) {
     OutlinedLoop ol = build_outlined_child(m, stage, def, cand.for_op,
                                            cand.info, cand.chunks);
-    std::vector<OpId> replacement_ops;
-    const ValueId res_v =
-        emit_parfor_call(m, ol.spec, ol.captured_vals, ol.captured_active,
-                         /*emit_target_add=*/true, ol.any_compensated,
-                         &replacement_ops, nullptr);
-    if (!res_v.valid()) continue;
-
-    if (replace_op_with_ops(m, cand.region, cand.for_op, replacement_ops)) {
+    std::vector<OpId> rep;
+    if (!emit_parfor_call(m, ol.spec, ol.captured_vals, ol.captured_active,
+                          /*emit_target_add=*/true, ol.any_compensated, &rep,
+                          nullptr)
+             .valid())
+      continue;
+    if (replace_op_with_ops(m, cand.region, cand.for_op, rep)) {
       ++outlined;
       if (outlined_chunks) outlined_chunks->push_back(cand.chunks);
     }
   }
-
-  if (outlined > 0) {
+  if (outlined > 0)
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High,
                           "pass_outline_parfor_loops");
-  }
-  outlined += pass_outline_segmented_parfor_loops(m, fn_idx, outlined_chunks);
-  return outlined;
+  return outlined +
+         pass_outline_segmented_parfor_loops(m, fn_idx, outlined_chunks);
 }
 
 // ---------------------------------------------------------------------------
@@ -4548,14 +4368,25 @@ struct ParForState : KernelState {
     }
   }
 
+  static std::unique_ptr<WorkerSlot> make_worker(
+      const std::shared_ptr<const ir::StanLirProgram>& prog, int64_t n_in) {
+    auto w = std::make_unique<WorkerSlot>();
+    w->runner = std::make_unique<ir::StanLirRunner>(prog);
+    w->input.assign((size_t)n_in, 0.0);
+    w->grad.assign((size_t)n_in, 0.0);
+    return w;
+  }
+
+  double eval_runner(ir::StanLirRunner& r, const double* in,
+                     double* grad) const {
+    return (values_only || !has_active)
+               ? r.forward_values(in, nullptr)
+               : r.gradient(nullptr, in, nullptr, grad);
+  }
+
   void ensure_workers(size_t count) {
-    while (workers.size() < count) {
-      auto w = std::make_unique<WorkerSlot>();
-      w->runner = std::make_unique<ir::StanLirRunner>(spec.program);
-      w->input.assign((size_t)n_inputs, 0.0);
-      w->grad.assign((size_t)n_inputs, 0.0);
-      workers.push_back(std::move(w));
-    }
+    while (workers.size() < count)
+      workers.push_back(make_worker(spec.program, n_inputs));
   }
 
   void ensure_chunk_grads() {
@@ -4617,13 +4448,11 @@ struct ParForState : KernelState {
     self.set_chunk_input(w, (int64_t)c_idx);
     self.copy_rows((int64_t)c_idx, w.input.data());
     try {
-      if (self.values_only || !self.has_active) {
-        self.chunk_values[c_idx] =
-            w.runner->forward_values(w.input.data(), nullptr);
-      } else {
-        self.chunk_values[c_idx] = w.runner->gradient(
-            nullptr, w.input.data(), nullptr, self.chunk_grads[c_idx].data());
-      }
+      double* grad = (self.values_only || !self.has_active)
+                         ? nullptr
+                         : self.chunk_grads[c_idx].data();
+      self.chunk_values[c_idx] =
+          self.eval_runner(*w.runner, w.input.data(), grad);
     } catch (const ParForSpecFallback&) {
       if (!self.spec.fallback) throw;
       self.spec_fallback_hit.store(true, std::memory_order_release);
@@ -4655,29 +4484,20 @@ void run_parfor_fallback(KernelCtx& c, ParForState& state) {
     state.fallback_input.assign((size_t)prog->n_inputs(), 0.0);
     state.fallback_grad.assign((size_t)prog->n_inputs(), 0.0);
   }
-  for (const auto& b : state.spec.fallback->bindings) {
-    if (b.len > 0) {
+  for (const auto& b : state.spec.fallback->bindings)
+    if (b.len > 0)
       std::copy_n(c.in[b.input].data + b.offset, b.len,
                   state.fallback_input.data() + b.at);
-    }
-  }
   const ParallelChainsScope single_threaded_blas(
       ParallelChainsScope::kUnknownParallelism);
-  if (state.values_only || !state.has_active) {
-    c.out.data[0] = state.fallback_runner->forward_values(
-        state.fallback_input.data(), nullptr);
-    if (!state.values_only) {
-      state.partials.zero();
-      state.ready = true;
-    }
-    return;
-  }
   c.out.data[0] =
-      state.fallback_runner->gradient(nullptr, state.fallback_input.data(),
-                                      nullptr, state.fallback_grad.data());
+      state.eval_runner(*state.fallback_runner, state.fallback_input.data(),
+                        state.fallback_grad.data());
+  if (state.values_only) return;
   state.partials.zero();
-  state.accum_binding_grads(state.spec.fallback->bindings,
-                            state.fallback_grad.data(), -1);
+  if (state.has_active)
+    state.accum_binding_grads(state.spec.fallback->bindings,
+                              state.fallback_grad.data(), -1);
   state.ready = true;
 }
 
@@ -4820,14 +4640,14 @@ void parfor_forward(KernelCtx& c) {
   if (probe) {
     const double forced_ns =
         g_parfor_cost_override.load(std::memory_order_relaxed);
-    if (forced_ns > 0.0) {
-      state.record_probe(forced_ns, state.runs_native());
-    } else {
-      const double ns =
-          std::chrono::duration<double, std::nano>(Clock::now() - started)
-              .count();
-      state.record_probe(ns, w.runner->gradient_engine() == ir::Engine::Native);
-    }
+    const double ns =
+        forced_ns > 0.0
+            ? forced_ns
+            : std::chrono::duration<double, std::nano>(Clock::now() - started)
+                  .count();
+    state.record_probe(ns, forced_ns > 0.0 ? state.runs_native()
+                                           : w.runner->gradient_engine() ==
+                                                 ir::Engine::Native);
   }
   if (state.values_only) return;
   state.ready = true;

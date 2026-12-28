@@ -503,8 +503,33 @@ inline void offset_multiplier_forward(const Args& c) {
   const double* mu = c.a;
   const double* sg = c.b;
   const bool mu_v = c.a_len != 1, sg_v = c.b_len != 1;
-  for (int64_t i = 0; i < n; ++i)
-    c.out[i] = std::fma(sg[sg_v ? i : 0], x[i], mu[mu_v ? i : 0]);
+  // Hoist multiplier-only (mu == +-0) and offset-only (sigma == 1) loops so
+  // baseline x86-64 avoids libm fma@plt while matching std::fma bit-for-bit.
+  if (!mu_v && mu[0] == 0.0) {
+    const bool pos_zero = !std::signbit(mu[0]);
+    if (!sg_v) {
+      const double s = sg[0];
+      for (int64_t i = 0; i < n; ++i) {
+        const double xi = x[i];
+        c.out[i] = pos_zero && xi == 0.0 ? 0.0 : s * xi;
+      }
+    } else {
+      for (int64_t i = 0; i < n; ++i) {
+        const double xi = x[i];
+        c.out[i] = pos_zero && xi == 0.0 ? 0.0 : sg[i] * xi;
+      }
+    }
+  } else if (!sg_v && sg[0] == 1.0) {
+    if (!mu_v) {
+      const double m = mu[0];
+      for (int64_t i = 0; i < n; ++i) c.out[i] = x[i] + m;
+    } else {
+      for (int64_t i = 0; i < n; ++i) c.out[i] = x[i] + mu[i];
+    }
+  } else {
+    for (int64_t i = 0; i < n; ++i)
+      c.out[i] = std::fma(sg[sg_v ? i : 0], x[i], mu[mu_v ? i : 0]);
+  }
   if (sg_v) {
     *c.jac = pairwise_sum_cb(0, n, [&](int64_t i) { return std::log(sg[i]); });
   } else {

@@ -9,9 +9,7 @@
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/stanli_jit.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -44,8 +42,6 @@ bool jit_disabled_by_env() noexcept {
 
 #ifdef STANLI_JIT_SMALL_AD_BACKEND
 
-constexpr double kNegLogSqrtTwoPi = -0.91893853320467274178032973640562;
-
 namespace mj = ::veclift;
 using namespace veclift::blas::small_ir;
 
@@ -56,9 +52,6 @@ using QrSolveSmallBwdFn = int (*)(int64_t k, const double* a, const double* x,
                                   const double* g, const double* qr_in,
                                   const double* tau_in, double* adj_a,
                                   double* adj_b, int32_t flags);
-using MncSmallFwdFn = int (*)(const double* y, const double* mu,
-                              const double* l, double* scratch,
-                              double* out_quad, int32_t flags);
 
 struct GenSpdBwdArgs {
   int64_t n, k;
@@ -104,7 +97,6 @@ struct StanSmallKernels {
   SpdSolveSmallBwdFn spd_l_bwd[5] = {};
   SpdSolveSmallBwdFn spd_r_bwd[5] = {};
   QrSolveSmallBwdFn qr_bwd[5] = {};
-  MncSmallFwdFn mnc_fwd[5] = {};
 
   SpdBwdGenFn spd_l_bwd_gen = nullptr;
   SpdBwdGenFn spd_r_bwd_gen = nullptr;
@@ -552,86 +544,6 @@ bool build_qr_bwd_gen(const mj::Target& target, mj::Code& code,
   return compile_fn(fn, target, code, err);
 }
 
-bool build_mnc_fwd_small(const mj::Target& target, int n, mj::Code& code,
-                         std::string* err) {
-  mj::Function fn;
-  mj::Builder b(fn, target.f64_lanes(),
-                {mj::Type::I32,
-                 {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                  mj::Type::I64, mj::Type::I32},
-                 0b011111});
-  const mj::Value y_ptr = b.arg(0), mu_ptr = b.arg(1), l_ptr = b.arg(2),
-                  scratch = b.arg(3), out_quad = b.arg(4), flags = b.arg(5);
-
-  RegMat L{};
-  RegVec h{};
-  for (int c = 0; c < n; ++c)
-    for (int r = c; r < n; ++r)
-      L.v[r][c] = b.load(mj::Type::F64, l_ptr, (r + c * n) * 8);
-  for (int i = 0; i < n; ++i) {
-    // Subnormal or non-finite L diagonals diverge between division and
-    // LAPACK reciprocal-first solve (e.g. 0 * (1 / 1e-310) = NaN).
-    b.trap_if(b.bor(ir_is_not_finite(b, L.v[i][i]),
-                    b.cmp(mj::Cond::Lt, L.v[i][i], b.cf64(1e-300))),
-              1);
-    h.v[i] = b.sub(b.load(mj::Type::F64, y_ptr, i * 8),
-                   b.load(mj::Type::F64, mu_ptr, i * 8));
-  }
-  const StaticLoops sl{n};
-  emit_tri_sub(b, sl, L, h, /*lower=*/true, /*trans=*/false);
-
-  mj::Value quad = b.cf64(0.0);
-  for (int i = 0; i < n; ++i) quad = b.add(quad, b.mul(h.v[i], h.v[i]));
-  b.store(b.mul(b.cf64(-0.5), quad), out_quad, 0);
-
-  ir_if(b, b.band(flags, b.ci32(8)), [&]() {
-    RegVec s = h;
-    emit_tri_sub(b, sl, L, s, /*lower=*/true, /*trans=*/true);
-    const mj::Value m0 = b.band(flags, b.ci32(1));
-    const mj::Value m1 = b.band(flags, b.ci32(2));
-    const mj::Value m2 = b.band(flags, b.ci32(4));
-    const mj::Value zero = b.cf64(0.0);
-    for (int i = 0; i < n; ++i) {
-      b.store(b.select(m0, b.neg(s.v[i]), zero), scratch, i * 8);
-      b.store(b.select(m1, s.v[i], zero), scratch, (n + i) * 8);
-    }
-    ir_if_else(
-        b, m2,
-        [&]() {
-          // inv_L = L^{-1} (lower triangular), partial_L = s * h^T - inv_L^T.
-          mj::Value invL[4][4];
-          for (int c = 0; c < n; ++c) {
-            for (int r = 0; r < n; ++r) {
-              if (r < c) {
-                invL[r][c] = zero;
-              } else if (r == c) {
-                invL[r][c] = b.div(b.cf64(1.0), L.v[r][r]);
-              } else {
-                mj::Value sum = zero;
-                for (int p = c; p < r; ++p)
-                  sum = b.add(sum, b.mul(L.v[r][p], invL[p][c]));
-                invL[r][c] = b.div(b.neg(sum), L.v[r][r]);
-              }
-            }
-          }
-          for (int c = 0; c < n; ++c) {
-            for (int r = 0; r < n; ++r) {
-              const mj::Value pv = b.sub(b.mul(s.v[r], h.v[c]), invL[c][r]);
-              b.trap_if(ir_is_not_finite(b, pv), 1);
-              b.store(pv, scratch, (2 * n + r + c * n) * 8);
-            }
-          }
-          for (int i = 0; i < n; ++i) b.trap_if(ir_is_not_finite(b, s.v[i]), 1);
-        },
-        [&]() {
-          for (int p = 0; p < n * n; ++p)
-            b.store(zero, scratch, (2 * n + p) * 8);
-        });
-  });
-  b.ret(b.ci32(0));
-  return compile_fn(fn, target, code, err);
-}
-
 inline const StanSmallKernels* get_stan_kernels() noexcept {
   return g_stan_cache.get_or_init([](uint64_t, StanSmallKernels& sk) -> bool {
     const mj::Target target = mj::Target::host();
@@ -644,8 +556,8 @@ inline const StanSmallKernels* get_stan_kernels() noexcept {
     sk.info.target_name = target.name();
 
     SmallKernelBatch<StanSmallKernels> batch;
-    batch.codes.reserve(19);
-    batch.bindings.reserve(19);
+    batch.codes.reserve(15);
+    batch.bindings.reserve(15);
     mj::Code c;
     std::string err;
     for (int n = 1; n <= 4; ++n) {
@@ -654,9 +566,7 @@ inline const StanSmallKernels* get_stan_kernels() noexcept {
           !build_spd_solve_bwd_small(target, n, false, c, &err) ||
           !batch.add(std::move(c), &sk, sk.spd_r_bwd[n]) ||
           !build_qr_solve_bwd_small(target, n, c, &err) ||
-          !batch.add(std::move(c), &sk, sk.qr_bwd[n]) ||
-          !build_mnc_fwd_small(target, n, c, &err) ||
-          !batch.add(std::move(c), &sk, sk.mnc_fwd[n])) {
+          !batch.add(std::move(c), &sk, sk.qr_bwd[n])) {
         return false;
       }
     }
@@ -883,28 +793,13 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   if (jit_disabled_by_env()) return -1;
   if (n < 1 || n > 4 || !y || !mu || !l || !out_logp) return -1;
   if (record && !scratch) return -1;
-  const StanSmallKernels* sk = get_stan_kernels();
-  if (!sk) return -1;
-  double logp = propto ? 0.0 : kNegLogSqrtTwoPi * static_cast<double>(n);
   if (propto && mask == 0) {
-    *out_logp = logp;
+    *out_logp = 0.0;
     return 0;
   }
-  double quad = 0.0;
-  const int32_t flags = static_cast<int32_t>((mask & 7u) | (record ? 8u : 0u));
-  const int rc =
-      mj::call_entry(sk->mnc_fwd[n], y, mu, l, scratch, &quad, flags);
-  if (rc != 0) return rc;
-  if (!propto || (mask & 4u)) {
-    double log_det = 0.0;
-    for (int64_t i = 0; i < n; ++i)
-      log_det += block_math::log_scalar(l[i + i * n]);
-    logp -= log_det;
-  }
-  logp += quad;
-  if ((mask & 4u) && !std::isfinite(logp)) return 1;
-  *out_logp = logp;
-  return 0;
+  return mnc_fwd_small(
+      n, y, mu, l, mask, propto, record, scratch, out_logp,
+      [](double x) noexcept { return block_math::log_scalar(x); });
 #else
   (void)n, (void)y, (void)mu, (void)l, (void)mask, (void)propto, (void)record;
   (void)scratch, (void)out_logp;

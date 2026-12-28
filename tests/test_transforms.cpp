@@ -1961,6 +1961,39 @@ static void test_offset_multiplier_validation() {
   expect_om_throws("vec bad offset", {0.0, inf}, {1.0, 1.0}, 0, "offset[2]");
   expect_om_throws("mat bad mult", {0.0, 0.0, 0.0, 0.0}, {1.0, 1.0, -1.0, 1.0},
                    2, "multiplier[1, 2]");
+  const auto expect_om = [&](const char* label, const std::vector<double>& xv,
+                             const std::vector<double>& mv,
+                             const std::vector<double>& sv) {
+    const int64_t n = static_cast<int64_t>(xv.size());
+    std::vector<double> x = xv, mu = mv, sg = sv, out(n, 0.0), scratch(n + 1);
+    double jac = 0.0;
+    KernelCtx ctx;
+    ctx.n_in = 3;
+    ctx.in[0] = {x.data(), n};
+    ctx.in[1] = {mu.data(), static_cast<int64_t>(mu.size())};
+    ctx.in[2] = {sg.data(), static_cast<int64_t>(sg.size())};
+    ctx.out = {out.data(), n};
+    ctx.out2 = {&jac, 1};
+    ctx.scratch = scratch.data();
+    k.forward(ctx);
+    for (int64_t i = 0; i < n; ++i) {
+      const double want = std::fma(sg[sg.size() == 1 ? 0 : i], x[i],
+                                   mu[mu.size() == 1 ? 0 : i]);
+      expect_eq(std::string(label) + "[" + std::to_string(i) + "]", out[i],
+                want);
+    }
+  };
+  expect_om("om mul +0", {-0.0, 0.0, -1e-320, 1e-320, 1e308, -2.5}, {0.0},
+            {1e-320});
+  expect_om("om mul -0", {-0.0, 0.0, -1e-320, 1e-320, 1e308, -2.5}, {-0.0},
+            {2.5});
+  expect_om("om mul vec", {-0.0, 1.5, -1e-320, 2.0}, {0.0},
+            {0.5, 2.0, 1e-320, 1e307});
+  expect_om("om off scalar", {-0.0, 0.0, -1.5, 1e308, -1e308}, {-0.0}, {1.0});
+  expect_om("om off vec", {-0.0, 0.0, 1.25, -1e-320}, {-0.0, 0.0, 3.5, 1.0},
+            {1.0});
+  expect_om("om gen fma", {1e308, 1.0 - 0x1p-27}, {-1e308, -1.0},
+            {2.0, 1.0 + 0x1p-27});
 }
 
 // Lower-upper bounds that are known when the model is prepared reach
