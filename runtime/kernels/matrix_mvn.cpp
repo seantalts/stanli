@@ -528,14 +528,15 @@ inline int mnc_fwd_2(const double* __restrict y, const double* __restrict mu,
                 : (block_math::log_scalar(l00) + block_math::log_scalar(l11));
   }
   logp += -0.5 * (h0 * h0 + h1 * h1);
-  if ((mask & 4u) && !std::isfinite(logp)) return 1;
+  if (!std::isfinite(logp)) return 1;
   if (record) {
     const double s1 = h1 * inv1, s0 = (h0 - l10 * s1) * inv0;
+    if (!(std::isfinite(s0) && std::isfinite(s1))) return 1;
     if (mask & 4u) {
       const double p00 = s0 * h0 - inv0, p10 = s1 * h0;
       const double p01 = s0 * h1 - (-l10 * inv0) * inv1, p11 = s1 * h1 - inv1;
       if (!(std::isfinite(p00) && std::isfinite(p10) && std::isfinite(p01) &&
-            std::isfinite(p11) && std::isfinite(s0) && std::isfinite(s1)))
+            std::isfinite(p11)))
         return 1;
       sc[4] = p00, sc[5] = p10, sc[6] = p01, sc[7] = p11;
     } else {

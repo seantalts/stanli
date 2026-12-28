@@ -1430,9 +1430,56 @@ void portable_fallback_agrees() {
   }
 }
 
+// Regression test: reciprocal rounding in the 2x2 mnc_direct_fwd fast path
+// leaves h1 ~ 1.7e184 whose square overflows for y=(49, 1e200), L=[[49,0],
+// [1e200,1]] with mask=1, propto=true; must fall back to exact division.
+void mnc_2x2_reciprocal_overflow_fallback() {
+  using namespace stanli;
+  const Kernel* k = find_kernel(OP_MULTI_NORMAL_CHOL_LPDF);
+  if (!registered(k, OP_MULTI_NORMAL_CHOL_LPDF)) return;
+  const int dims[] = {2, 1, 1, 0};
+  double y[2] = {49.0, 1e200};
+  double mu[2] = {0.0, 0.0};
+  double L[4] = {49.0, 1e200, 0.0, 1.0};
+  double dy[2] = {0.0, 0.0};
+  double out = 0.0;
+  KernelShape op;
+  op.in_len[0] = 2;
+  op.in_len[1] = 2;
+  op.in_len[2] = 4;
+  op.out_len = 1;
+  op.opcode = OP_MULTI_NORMAL_CHOL_LPDF;
+  op.variant = 0x81;  // propto = true, mask = 1 (y active only)
+  op.n_in = 3;
+  op.idata = dims;
+  op.n_idata = 4;
+  std::vector<double> scratch(
+      (size_t)std::max<int64_t>(1, k->scratch_size(op)));
+  KernelCtx ctx;
+  ctx.n_in = 3;
+  ctx.idata = dims;
+  ctx.n_idata = 4;
+  ctx.variant = 0x81;
+  ctx.in[0] = {y, 2};
+  ctx.in[1] = {mu, 2};
+  ctx.in[2] = {L, 4};
+  ctx.in_adj[0] = {dy, 2};
+  ctx.out = {&out, 1};
+  ctx.out_adj = 1.0;
+  ctx.scratch = scratch.data();
+  k->forward(ctx);
+  k->backward(ctx);
+  expect_true("mnc 2x2 reciprocal overflow fallback lp", out == -0.5);
+  expect_true("mnc 2x2 reciprocal overflow fallback dy0",
+              std::isfinite(dy[0]) && std::abs(dy[0] - (-1.0 / 49.0)) < 1e-15);
+  expect_true("mnc 2x2 reciprocal overflow fallback dy1",
+              std::isfinite(dy[1]) && dy[1] == 0.0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  mnc_2x2_reciprocal_overflow_fallback();
   prefers_direct_normal_glm_policy();
   thread_policy();
   portable_fallback_agrees();
