@@ -287,7 +287,7 @@ int main() {
         inputs[k][i] = k == 4 ? 1.3 : std::sin(0.17 * i + 0.31 * k);
     }
     if (invalid >= 0)
-      inputs[invalid][invalid == 4 ? 0 : (n / 2)] =
+      inputs[invalid][lens[invalid] / 2] =
           invalid == 4 ? -1.0 : std::numeric_limits<double>::infinity();
     std::vector<double> scratch(total, 123.0), expected(total, 456.0);
     int idata[] = {n, cols, 0};
@@ -343,5 +343,35 @@ int main() {
         check_blas(4097, 16, mask, scalar, propto);
   for (int invalid : {0, 2, 3, 4})
     check_blas(4097, 16, 28u, 6u, false, invalid);
+  check_blas(4097, 16, 28u, 4u, false, 2);
+  {  // Deferred inv_s0 scaling in gemv must not overflow finite d_beta.
+    const int n = 4097, cols = 16;
+    std::vector<double> y(n, 1e110), x(n * cols, 0.0), beta(cols, 0.0),
+        adj(cols, 0.0), scratch(1 + cols + 1, 0.0), expected(1 + cols + 1, 0.0);
+    std::fill_n(x.data(), n, 1e300);
+    double alpha = 0.0, sigma = 1e100, value = 0.0;
+    int idata[] = {n, cols, 0};
+    KernelCtx ctx;
+    ctx.n_in = 5;
+    ctx.idata = idata;
+    ctx.n_idata = 3;
+    ctx.variant = 8u;
+    ctx.out = {&value, 1};
+    ctx.out_adj = 1.0;
+    ctx.scratch = scratch.data();
+    ctx.in[0] = {y.data(), n};
+    ctx.in[1] = {x.data(), n * cols};
+    ctx.in[2] = {&alpha, 1};
+    ctx.in[3] = {beta.data(), cols};
+    ctx.in[4] = {&sigma, 1};
+    ctx.in_adj[3] = {adj.data(), cols};
+    find_kernel(OP_NORMAL_ID_GLM_LPDF)->forward(ctx);
+    KernelCtx ref = ctx;
+    ref.scratch = expected.data();
+    const double want = reference_normal_glm(ref);
+    expect_ulp("normal glm blas overflow value", value, want, 64);
+    expect_ulp("normal glm blas overflow d_beta0", scratch[1], expected[1],
+               512);
+  }
   return finish("test_normal_glm");
 }

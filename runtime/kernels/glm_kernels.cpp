@@ -774,7 +774,7 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
   const double inv_s0 = sigma_vec ? 0.0 : 1.0 / sigma.data[0];
   const bool fused_blas = blas_path && !sigma_vec && record && y.len == N &&
                           (alpha.len == 1 || alpha.len == N) &&
-                          inv_s0 >= 1e-100 && inv_s0 <= 1e100;
+                          inv_s0 >= 1e-100 && inv_s0 <= 1e10;
   if (fused_blas) {
     dense_blas::gemv(false, N, cols, 1.0, x.data, N, beta.data, 0.0,
                      y_scaled.data());
@@ -787,6 +787,13 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
     y_scaled_sq_sum = y_sq;
     dense_blas::gemv(true, N, cols, inv_s0, x.data, N, y_scaled.data(), 0.0,
                      d_beta);
+    if (std::isfinite(y_sq) && std::any_of(d_beta, d_beta + cols, [](double v) {
+          return !std::isfinite(v) || (v != 0.0 && !std::isnormal(v));
+        })) {
+      Eigen::Map<GlmVec> mu(scratch.alloc<double>(static_cast<size_t>(N)), N);
+      mu = (inv_s0 * y_scaled).matrix();
+      dense_blas::gemv(true, N, cols, 1.0, x.data, N, mu.data(), 0.0, d_beta);
+    }
     if (mode.is_active(2) && alpha.len == 1) {
       double a_sum = y_sum * inv_s0;
       if (!std::isfinite(a_sum))
