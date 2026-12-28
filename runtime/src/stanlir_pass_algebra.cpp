@@ -44,24 +44,11 @@ int eval_summary_cmp(CmpOp sub, const ValueFacts& s, bool abs_wrapped, double c,
   if (std::isnan(c)) return sub == CmpOp::Ne ? 1 : 0;
   if (!s.not_nan) return -1;
   if (flipped) {
-    switch (sub) {
-      case CmpOp::Lt:
-        sub = CmpOp::Gt;
-        break;
-      case CmpOp::Le:
-        sub = CmpOp::Ge;
-        break;
-      case CmpOp::Gt:
-        sub = CmpOp::Lt;
-        break;
-      case CmpOp::Ge:
-        sub = CmpOp::Le;
-        break;
-      case CmpOp::Eq:
-      case CmpOp::Ne:
-      case CmpOp::Count_:
-        break;
-    }
+    sub = sub == CmpOp::Lt   ? CmpOp::Gt
+          : sub == CmpOp::Le ? CmpOp::Ge
+          : sub == CmpOp::Gt ? CmpOp::Lt
+          : sub == CmpOp::Ge ? CmpOp::Le
+                             : sub;
   }
   const double lo = abs_wrapped ? s.min_abs : s.lo;
   const double hi = abs_wrapped ? s.max_abs : s.hi;
@@ -177,22 +164,30 @@ bool is_uniform_const_bits(const double* p, int64_t n) {
 }
 
 bool eval_cmp_const(CmpOp cop, double x, double z) {
-  switch (cop) {
-    case CmpOp::Lt:
-      return x < z;
-    case CmpOp::Le:
-      return x <= z;
-    case CmpOp::Gt:
-      return x > z;
-    case CmpOp::Ge:
-      return x >= z;
-    case CmpOp::Eq:
-      return x == z;
-    case CmpOp::Ne:
-      return x != z;
-    default:
-      return false;
-  }
+  return cop == CmpOp::Lt   ? x < z
+         : cop == CmpOp::Le ? x <= z
+         : cop == CmpOp::Gt ? x > z
+         : cop == CmpOp::Ge ? x >= z
+         : cop == CmpOp::Eq ? x == z
+                            : cop == CmpOp::Ne && x != z;
+}
+bool is_scalar_i1(const Module& m, ValueId v) {
+  return len(m, v) == 1 && m.type(v).elem == Elem::I1;
+}
+bool has_marked_in(const Module& m, const Op& op, const vector<uint8_t>& mark) {
+  for (int k = 0; k < op.n_in; ++k)
+    if (mark[m.in(op, k).v]) return true;
+  return false;
+}
+void mark_cell_refs(const Module& m, const Op& op, vector<uint8_t>& cell_ref) {
+  for (int k = 0; k < op.n_in; ++k)
+    if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
+}
+bool has_marked_out(const Module& m, const Op& op,
+                    const vector<uint8_t>& mark) {
+  for (int j = 0; j < op.n_out; ++j)
+    if (mark[m.out(op, j).v]) return true;
+  return false;
 }
 }  // namespace
 
@@ -232,11 +227,7 @@ void init_post_ad_cells(const Module& m, const FnInfo& I,
                         vector<uint8_t>& aliased, vector<uint8_t>& cell_ref) {
   aliased = aliased_storage_values(m);
   cell_ref.assign(m.types.size(), 0);
-  for (OpId oi : I.ops) {
-    const Op op = m.op(oi);
-    for (int k = 0; k < op.n_in; ++k)
-      if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
-  }
+  for (OpId oi : I.ops) mark_cell_refs(m, m.op(oi), cell_ref);
 }
 
 bool is_static_active_extract(const Module& m, const FnInfo& I, const Op& op) {
@@ -285,6 +276,10 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
       const vector<double> fill((size_t)ny, val);
       emit_rep(old_op, const_op_for(m, y, fill.data()));
     }
+  };
+  const auto emit_not = [&](OpId old_op, ValueId x, ValueId y) {
+    emit_rep(old_op,
+             add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Not, {x}, {y}));
   };
   // `out` takes the value of `x`, which has the same shape. An active x then
   // sums out's adjoint contributions with its own, in another order.
@@ -421,14 +416,13 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
           forward_to(y, cv != 0.0 ? a : b);
         } else if (a == b) {
           forward_to(y, a);
-        } else if (len(m, c) == 1 && m.type(c).elem == Elem::I1) {
+        } else if (is_scalar_i1(m, c)) {
           ValueId nc = c, arms[2] = {a, b};
           bool changed = false;
           Op cop;
           if (def_op_of(nc, &cop) && cop.kind == OpKind::Unary &&
               (UnaryOp)cop.sub == UnaryOp::Not && cop.n_in == 1 &&
-              len(m, m.in(cop, 0)) == 1 &&
-              m.type(m.in(cop, 0)).elem == Elem::I1) {
+              is_scalar_i1(m, m.in(cop, 0))) {
             nc = m.in(cop, 0);
             std::swap(arms[0], arms[1]);
             changed = true;
@@ -483,8 +477,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
                   break;
                 }
               } else if (len(m, y) == 1 && len(m, b) == 1) {
-                emit_rep(oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Not,
-                                    {b}, {y}));
+                emit_not(oi, b, y);
                 folded = true;
                 break;
               }
@@ -496,7 +489,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
               continue;
             const ValueId c1 = m.in(sel, 0), sa = m.in(sel, 1),
                           sb = m.in(sel, 2);
-            if (m.type(c1).elem != Elem::I1 || len(m, c1) != 1) continue;
+            if (!is_scalar_i1(m, c1)) continue;
             // Select(c1, 1, Cast<ToI32>(c2)) !=/== 0 -> Or / Not(Or)
             // Select(c1, Cast<ToI32>(c2), 0) !=/== 0 -> And / Not(And)
             const bool is_or = const_all(m, I, sa, 1.0);
@@ -531,8 +524,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
               sel.kind != OpKind::Select || sel.n_in != 3)
             continue;
           const ValueId sc = m.in(sel, 0);
-          if (m.type(sc).elem != Elem::I1 || len(m, sc) != 1 ||
-              !const_scalar(m, I, m.in(sel, 1), &k1) ||
+          if (!is_scalar_i1(m, sc) || !const_scalar(m, I, m.in(sel, 1), &k1) ||
               !const_scalar(m, I, m.in(sel, 2), &k2))
             continue;
           const bool r1 = eval_cmp_const((CmpOp)op.sub, side == 0 ? k1 : k3,
@@ -545,8 +537,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
             if (!is_canonical_i1(m, I, rm, sc)) continue;
             forward_to(y, sc);
           } else {
-            emit_rep(oi, add_op(m, OpKind::Unary, (uint16_t)UnaryOp::Not, {sc},
-                                {y}));
+            emit_not(oi, sc, y);
           }
           folded = true;
           break;
@@ -894,6 +885,11 @@ bool FoldEvaluator::run_counted(OpId oi, int64_t* budget) {
     for (int j = 0; j < y.n_in; ++j) in.push_back(copy(m_.in(y, j)));
     return true;
   };
+  const auto step_budget = [&] {
+    if (--*budget < 0) return false;
+    if (evals_) ++*evals_;
+    return true;
+  };
   vector<vector<double>> cur;
   const int first = o.kind == OpKind::For ? 2 : o.kind == OpKind::If ? 1 : 0;
   for (int j = first; j < o.n_in; ++j) cur.push_back(copy(m_.in(o, j)));
@@ -906,8 +902,7 @@ bool FoldEvaluator::run_counted(OpId oi, int64_t* budget) {
     const bool rev = (o.law & kForReverse) != 0;
     for (double t = rev ? hi : lo; rev ? (t >= lo) : (t <= hi);
          t += rev ? -1.0 : 1.0) {
-      if (--*budget < 0) return false;
-      if (evals_) ++*evals_;
+      if (!step_budget()) return false;
       cur.insert(cur.begin(), vector<double>{t});
       if (!region(o.region_id(0), cur)) return false;
     }
@@ -917,9 +912,7 @@ bool FoldEvaluator::run_counted(OpId oi, int64_t* budget) {
       const bool go = cur[0][0] != 0.0;
       cur.erase(cur.begin());
       if (!go) break;
-      if (--*budget < 0) return false;
-      if (evals_) ++*evals_;
-      if (!region(o.region_id(1), cur)) return false;
+      if (!step_budget() || !region(o.region_id(1), cur)) return false;
     }
   }
   for (int j = 0; j < o.n_out; ++j) set(m_.out(o, j), cur[(size_t)j].data());
@@ -997,8 +990,11 @@ bool FoldEvaluator::run_high_op(OpId oi) {
   const Op o = m_.op(oi);
   if (!is_control(o.kind) || !contains_non_core_op(oi)) return run_leaf(oi);
   IrFrame& f = frame_;
+  const auto val_at = [&](ValueId v) -> double& {
+    return f.vals[m_.val_offset[v.v]];
+  };
   if (o.kind == OpKind::If) {
-    const bool take_then = f.vals[m_.val_offset[m_.in(o, 0).v]] != 0.0;
+    const bool take_then = val_at(m_.in(o, 0)) != 0.0;
     OpId yid;
     if (!run_high_region(o.region_id(take_then ? 0 : 1), yid)) return false;
     if (o.n_out > 0) {
@@ -1018,18 +1014,18 @@ bool FoldEvaluator::run_high_op(OpId oi) {
     }
     for (size_t k = 0; k < dst.size(); ++k) set(dst[k], scratch[k].data());
   };
+  vector<vector<double>> scratch;
   if (o.kind == OpKind::For) {
-    const int64_t lo = (int64_t)f.vals[m_.val_offset[m_.in(o, 0).v]];
-    const int64_t hi = (int64_t)f.vals[m_.val_offset[m_.in(o, 1).v]];
+    const int64_t lo = (int64_t)val_at(m_.in(o, 0));
+    const int64_t hi = (int64_t)val_at(m_.in(o, 1));
     const int64_t trip = std::max<int64_t>(0, hi - lo + 1);
     const bool rev = (o.law & kForReverse) != 0;
     const Region& body = m_.region(o, 0);
     const vector<ValueId> carried(body.args.begin() + 1, body.args.end());
     for (size_t k = 0; k < carried.size(); ++k)
       copy_val(carried[k], m_.in(o, (int)(2 + k)));
-    vector<vector<double>> scratch;
     for (int64_t t = 0; t < trip; ++t) {
-      f.vals[m_.val_offset[body.args[0].v]] = (double)(rev ? hi - t : lo + t);
+      val_at(body.args[0]) = (double)(rev ? hi - t : lo + t);
       OpId yid;
       if (!run_high_region(o.region_id(0), yid)) return false;
       if (!carried.empty()) {
@@ -1046,12 +1042,11 @@ bool FoldEvaluator::run_high_op(OpId oi) {
   const Region& after = m_.region(o, 1);
   for (int k = 0; k < o.n_in; ++k)
     copy_val(before.args[(size_t)k], m_.in(o, k));
-  vector<vector<double>> scratch;
   for (;;) {
     OpId yb_id;
     if (!run_high_region(o.region_id(0), yb_id) || !yb_id.valid()) return false;
     const Op yb = m_.op(yb_id);
-    if (f.vals[m_.val_offset[m_.in(yb, 0).v]] == 0.0) {
+    if (val_at(m_.in(yb, 0)) == 0.0) {
       for (int j = 0; j < o.n_out; ++j)
         copy_val(m_.out(o, j), m_.in(yb, 1 + j));
       return true;
@@ -1128,9 +1123,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     aliased = aliased_storage_values(m);
     cell_ref.assign(m.types.size(), 0);
     walk_region(m, fn_body, [&](OpId oi, RegionId) {
-      const Op op = m.op(oi);
-      for (int k = 0; k < op.n_in; ++k)
-        if (is_cell_operand(op, k)) cell_ref[m.in(op, k).v] = 1;
+      mark_cell_refs(m, m.op(oi), cell_ref);
     });
   }
   auto is_blocked = [&](ValueId v) {
@@ -1449,8 +1442,7 @@ class Licm {
         }
         if (op.kind == OpKind::If) lift_consts(oi, up);
         keep.push_back(oi);
-        if (op_is_pinned(op) || is_control(op.kind) || op.kind == OpKind::Rng ||
-            op.kind == OpKind::CheckIndex || stateful_kernel(m_, op))
+        if (op_is_pinned(op) || is_control(op.kind) || is_common_barrier(op))
           barrier = true;
         if (!reject_barrier && blocks_reject_hoist(li, op))
           reject_barrier = true;
@@ -1494,6 +1486,10 @@ class Licm {
     }
   }
 
+  bool is_common_barrier(const Op& op) const {
+    return op.kind == OpKind::Rng || op.kind == OpKind::CheckIndex ||
+           stateful_kernel(m_, op);
+  }
   // An active value (one that depends on a parameter) may leave the loop.
   // Its value keeps its bits: the op reads the same operands. Its adjoint
   // changes grouping: the reverse loop adds each trip's adjoint to the
@@ -1516,8 +1512,7 @@ class Licm {
   // is loop-invariant.
   bool blocks_reject_hoist(OpId li, const Op& op) const {
     if (op.kind == OpKind::Print || op.kind == OpKind::FatalError ||
-        op.kind == OpKind::Rng || op.kind == OpKind::CheckIndex ||
-        stateful_kernel(m_, op))
+        is_common_barrier(op))
       return true;
     // Do not hoist a later invariant Reject ahead of a non-Reject op that may
     // throw (e.g. checked Log1m/Lbeta, throwing Extract/IDiv/CallKernel),
@@ -1622,11 +1617,9 @@ class Licm {
     }
     if (is_reject_guard ? reject_barrier : (throws && barrier)) return false;
     if (post_ad_) {
-      for (int j = 0; j < op.n_out; ++j)
-        if (aliased_[m_.out(op, j).v] || cell_ref_[m_.out(op, j).v])
-          return false;
-      for (int k = 0; k < op.n_in; ++k)
-        if (aliased_[m_.in(op, k).v]) return false;
+      if (has_marked_out(m_, op, aliased_) ||
+          has_marked_out(m_, op, cell_ref_) || has_marked_in(m_, op, aliased_))
+        return false;
     }
     // A static read of an active container (an Extract at constant
     // indices) is a load: moving it saves nothing, and the vectorizer reads
@@ -1682,19 +1675,11 @@ bool commutative(const Op& op) {
   if (op.kind == OpKind::Cmp)
     return (CmpOp)op.sub == CmpOp::Eq || (CmpOp)op.sub == CmpOp::Ne;
   if (op.kind != OpKind::Binary) return false;
-  switch ((BinaryOp)op.sub) {
-    case BinaryOp::Add:
-    case BinaryOp::Mul:
-    case BinaryOp::IAdd:
-    case BinaryOp::IMul:
-    case BinaryOp::And:
-    case BinaryOp::Or:
-      return true;
-    default:
-      // fmax and fmin route a tie by operand order; hypot and
-      // log_sum_exp are not promised to be symmetric in every bit.
-      return false;
-  }
+  const BinaryOp b = (BinaryOp)op.sub;
+  // fmax and fmin route a tie by operand order; hypot and log_sum_exp are
+  // not promised to be symmetric in every bit.
+  return b == BinaryOp::Add || b == BinaryOp::Mul || b == BinaryOp::IAdd ||
+         b == BinaryOp::IMul || b == BinaryOp::And || b == BinaryOp::Or;
 }
 
 // Merges identical pure values, active ones included: the merged value's
@@ -1756,12 +1741,7 @@ class Cse {
         added.push_back(&table_.emplace(key, oi).first->first);
         continue;
       }
-      if (post_ad_) {
-        bool cell_pinned = false;
-        for (int j = 0; j < op.n_out; ++j)
-          if (cell_ref_[m_.out(op, j).v]) cell_pinned = true;
-        if (cell_pinned) continue;
-      }
+      if (post_ad_ && has_marked_out(m_, op, cell_ref_)) continue;
       if (op.flags & kRequiresCompensatedAdjoint)
         m_.or_op_flags(found->second, kRequiresCompensatedAdjoint);
       const Op keep = m_.op(found->second);
@@ -1782,10 +1762,8 @@ class Cse {
     }
     if (!pure_kind(m_, op) || op.n_out < 1) return false;
     if (post_ad_) {
-      for (int j = 0; j < op.n_out; ++j)
-        if (aliased_[m_.out(op, j).v]) return false;
-      for (int k = 0; k < op.n_in; ++k)
-        if (aliased_[m_.in(op, k).v]) return false;
+      if (has_marked_out(m_, op, aliased_) || has_marked_in(m_, op, aliased_))
+        return false;
     } else if (is_static_active_extract(m_, I_, op)) {
       // A static read of an active container (an Extract at constant
       // indices) merges only within its own region: as in Licm, it stays
@@ -1808,19 +1786,18 @@ class Cse {
       case OpKind::CallKernel: {
         const KernelSite& s = m_.sites[op.aux];
         if (s.rematerializable) return false;
-        key.push_back((uint64_t)s.opcode | (uint64_t)s.variant << 16 |
-                      (uint64_t)s.unit_seed << 24 | (uint64_t)s.n_in << 32 |
-                      (uint64_t)s.may_throw << 40 |
-                      (uint64_t)s.primal_read_mask << 48 |
-                      (uint64_t)s.adjoint_mask << 56);
-        key.push_back((uint64_t)s.noexcept_call);
-        key.push_back((uint64_t)(uintptr_t)s.forward);
-        key.push_back((uint64_t)(uintptr_t)s.backward);
-        key.push_back((uint64_t)(uintptr_t)s.primal_reads);
-        key.push_back((uint64_t)(uintptr_t)s.adj_overwrite);
-        key.push_back((uint64_t)(uintptr_t)s.udata.get());
-        key.push_back((uint64_t)s.scratch_len);
-        key.push_back((uint64_t)s.out_len);
+        key.insert(key.end(),
+                   {(uint64_t)s.opcode | (uint64_t)s.variant << 16 |
+                        (uint64_t)s.unit_seed << 24 | (uint64_t)s.n_in << 32 |
+                        (uint64_t)s.may_throw << 40 |
+                        (uint64_t)s.primal_read_mask << 48 |
+                        (uint64_t)s.adjoint_mask << 56,
+                    (uint64_t)s.noexcept_call, (uint64_t)(uintptr_t)s.forward,
+                    (uint64_t)(uintptr_t)s.backward,
+                    (uint64_t)(uintptr_t)s.primal_reads,
+                    (uint64_t)(uintptr_t)s.adj_overwrite,
+                    (uint64_t)(uintptr_t)s.udata.get(), (uint64_t)s.scratch_len,
+                    (uint64_t)s.out_len});
         for (int64_t x : s.in_len) key.push_back((uint64_t)x);
         key.push_back(s.idata.size());
         for (int32_t x : s.idata) key.push_back((uint64_t)(uint32_t)x);
@@ -1922,8 +1899,7 @@ int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
         const double x = m.pool[w.aux + (size_t)k];
         c.kind = OpKind::Const;
         c.sub = 0;
-        c.law = 0;
-        c.flags = 0;
+        c.law = c.flags = 0;
         c.n_in = 0;
         c.aux = (uint32_t)m.pool.size();
         m.pool.push_back(x);
@@ -2229,10 +2205,10 @@ STANLI_ALG_NOINLINE bool const_table_in_bounds(
     vector<std::pair<uint32_t, int64_t>>& ok_cache,
     vector<std::pair<uint32_t, int64_t>>& bad_cache) {
   const auto key = std::make_pair(tbl.v, src_len);
-  for (const auto& kv : ok_cache)
-    if (kv == key) return true;
-  for (const auto& kv : bad_cache)
-    if (kv == key) return false;
+  if (std::find(ok_cache.begin(), ok_cache.end(), key) != ok_cache.end())
+    return true;
+  if (std::find(bad_cache.begin(), bad_cache.end(), key) != bad_cache.end())
+    return false;
   const int64_t n_tbl = len(m, tbl);
   const double* p = const_data(m, I, tbl);
   bool ok = p && n_tbl > 0 && n_tbl <= (1 << 20) && src_len > 0;
@@ -2317,9 +2293,9 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
         all_ok = false;
         break;
       }
-      uint32_t slot = 0;
-      while (slot < uniq_k.size() && uniq_k[slot] != k) ++slot;
-      if (slot == uniq_k.size()) uniq_k.push_back(k);
+      const auto it = std::find(uniq_k.begin(), uniq_k.end(), k);
+      const uint32_t slot = (uint32_t)(it - uniq_k.begin());
+      if (it == uniq_k.end()) uniq_k.push_back(k);
       use_slots.push_back({u_oi, slot});
     }
     if (!all_ok || (uniq_k.size() > 4 && (int64_t)uniq_k.size() * 2 > len_y))

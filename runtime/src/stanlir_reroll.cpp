@@ -84,6 +84,7 @@
 namespace stanli {
 namespace ir {
 namespace {
+using std::vector;
 
 // A Concat holds at most this many operands (Op::n_in).
 constexpr size_t kMaxLanes = 0xFFFF;
@@ -143,9 +144,9 @@ class Reroller {
 
  private:
   struct Run {
-    std::vector<size_t> at;  // body positions of the TargetAdds
-    uint32_t site = 0;       // the first lane's site
-    bool rows = false;       // the lanes of a call that has a rows form
+    vector<size_t> at;  // body positions of the TargetAdds
+    uint32_t site = 0;  // the first lane's site
+    bool rows = false;  // the lanes of a call that has a rows form
   };
   struct Lanes {
     ValueId v;
@@ -155,23 +156,23 @@ class Reroller {
   // container, each Insert the only reader of the one before.
   struct Chain {
     ValueId init;
-    std::vector<size_t> at;        // body positions of the Inserts
-    std::vector<int32_t> indices;  // flat index written by each Insert
-    std::vector<ValueId> vals;     // stored values, in chain order
+    vector<size_t> at;        // body positions of the Inserts
+    vector<int32_t> indices;  // flat index written by each Insert
+    vector<ValueId> vals;     // stored values, in chain order
     int64_t container_len = 0;
     bool full = false;
   };
   // The lanes of one compound term shape (find_compounds): the body
   // positions of their TargetAdds and the terms that the TargetAdds read.
   struct Compound {
-    std::vector<size_t> at;
-    std::vector<ValueId> roots;
+    vector<size_t> at;
+    vector<ValueId> roots;
   };
   // New ops by the body position that they go before, and the body
   // positions that go.
   struct Splice {
-    std::vector<std::vector<OpId>> before;
-    std::vector<uint8_t> gone;
+    vector<vector<OpId>> before;
+    vector<uint8_t> gone;
     bool any_gone = false;
     void mark_gone(size_t p) {
       if (p >= gone.size()) gone.resize(p + 1, 0);
@@ -192,16 +193,16 @@ class Reroller {
     return Pending{m_.region(body_).ops.size(), b_.mark()};
   }
   void finish(const Pending& p, size_t at, Splice& splice) {
-    std::vector<OpId>& ops = m_.region(body_).ops;
+    vector<OpId>& ops = m_.region(body_).ops;
     if (at >= splice.before.size()) splice.before.resize(at + 1);
-    std::vector<OpId>& slot = splice.before[at];
+    vector<OpId>& slot = splice.before[at];
     slot.insert(slot.end(), ops.begin() + (ptrdiff_t)p.region_ops, ops.end());
     ops.resize(p.region_ops);
     sync_index_sizes();
   }
 
   void apply(const Splice& splice) {
-    std::vector<OpId> out;
+    vector<OpId> out;
     out.reserve(body_ops_.size());
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       if (p < splice.before.size() && !splice.before[p].empty())
@@ -212,12 +213,18 @@ class Reroller {
     m_.region(body_).ops = std::move(out);
   }
 
+  ValueId body_in0(size_t p) const { return m_.in(m_.op(body_ops_[p]), 0); }
+  Op call_at(size_t p) const { return *def(body_in0(p)); }
+  ValueId flat_vec(ValueId x) {
+    const Type& t = m_.type(x);
+    return t.rank == 1 ? x : b_.reshape(x, vec_type(t.size(), t.flags));
+  }
+
   int rewrite(const Run& run, Splice& splice) {
     if (repeats(run)) {
       if (trace_)
-        ::stanli::emit_diagnosticf(
-            "reroll: %s x%zu left to CSE: few distinct lanes",
-            opcode_name(m_.sites[run.site].opcode), run.at.size());
+        emit_diagnosticf("reroll: %s x%zu left to CSE: few distinct lanes",
+                         opcode_name(m_.sites[run.site].opcode), run.at.size());
       return 0;
     }
     const Pending p = start();
@@ -228,22 +235,21 @@ class Reroller {
     finish(p, run.at.back(), splice);
     for (size_t q : run.at) {
       splice.mark_gone(q);
-      const int32_t dp = def_pos_of(m_.in(m_.op(body_ops_[q]), 0));
+      const int32_t dp = def_pos_of(body_in0(q));
       if (dp >= 0) splice.mark_gone((size_t)dp);
     }
     if (trace_)
-      ::stanli::emit_diagnosticf(
-          "reroll: %s x%zu leaves=%d gathers=%d vector_ops=%d",
-          opcode_name(m_.sites[run.site].opcode), run.at.size(), leaves_,
-          gathers_, vector_ops_);
+      emit_diagnosticf("reroll: %s x%zu leaves=%d gathers=%d vector_ops=%d",
+                       opcode_name(m_.sites[run.site].opcode), run.at.size(),
+                       leaves_, gathers_, vector_ops_);
     return 1;
   }
 
   // Completes a chain or contiguous density-slice rewrite at `at`.
   void finish_chain(const Pending& p, ValueId last, ValueId v, bool invariant,
                     int64_t len, bool whole, ValueId init, int32_t start_idx,
-                    size_t at, Splice& splice, const std::vector<size_t>& gone,
-                    const std::vector<size_t>& dead_outs) {
+                    size_t at, Splice& splice, const vector<size_t>& gone,
+                    const vector<size_t>& dead_outs) {
     Type t = m_.type(last);
     if (invariant) v = bcast_vec(v, len);
     if (whole) {
@@ -267,12 +273,12 @@ class Reroller {
 
   int rewrite_density_slices(const Chain& chain, Splice& splice) {
     const size_t m = chain.at.size();
-    std::vector<Shape> shapes(m);
+    vector<Shape> shapes(m);
     for (size_t k = 0; k < m; ++k)
       if (is_node(chain.vals[k])) shape_of(chain.vals[k], shapes[k]);
     int rewritten = 0;
-    std::vector<uint8_t> slice_ops(body_ops_.size(), 0);
-    std::vector<size_t> slice_keys;
+    vector<uint8_t> slice_ops(body_ops_.size(), 0);
+    vector<size_t> slice_keys;
     auto mark_slice = [&](size_t pos) {
       if (pos >= slice_ops.size()) slice_ops.resize(pos + 1, 0);
       if (!slice_ops[pos]) slice_ops[pos] = 1, slice_keys.push_back(pos);
@@ -287,7 +293,7 @@ class Reroller {
              shapes[hi].key == shapes[lo].key)
         ++hi;
       const size_t len = hi - lo;
-      std::vector<std::pair<int32_t, size_t>> order;
+      vector<std::pair<int32_t, size_t>> order;
       bool contiguous = (int64_t)len > kPlainSumMax;
       if (contiguous) {
         order.reserve(len);
@@ -306,7 +312,7 @@ class Reroller {
       slice_keys.clear();
       size_t min_pos = chain.at[lo];
       const size_t max_pos = chain.at[hi - 1];
-      std::vector<size_t> dead_outs;
+      vector<size_t> dead_outs;
       dead_outs.reserve(len);
       for (size_t j = lo; j < hi; ++j) {
         dead_outs.push_back(chain.at[j]);
@@ -325,7 +331,7 @@ class Reroller {
         lo = hi;
         continue;
       }
-      std::vector<ValueId> ordered_vals(len);
+      vector<ValueId> ordered_vals(len);
       for (size_t r = 0; r < len; ++r)
         ordered_vals[r] = chain.vals[order[r].second];
       const Pending p = start();
@@ -337,10 +343,10 @@ class Reroller {
       }
       finish_chain(p, m_.out(m_.op(body_ops_[max_pos])), l.v, l.invariant,
                    (int64_t)len, (int64_t)len == chain.container_len,
-                   m_.in(m_.op(body_ops_[chain.at[lo]]), 0), run_start, max_pos,
-                   splice, slice_keys, dead_outs);
+                   body_in0(chain.at[lo]), run_start, max_pos, splice,
+                   slice_keys, dead_outs);
       if (trace_)
-        ::stanli::emit_diagnosticf(
+        emit_diagnosticf(
             "reroll: density insert chain x%zu (start=%d/%lld) leaves=%d "
             "gathers=%d vector_ops=%d",
             len, run_start, (long long)chain.container_len, leaves_, gathers_,
@@ -354,7 +360,7 @@ class Reroller {
   int rewrite(const Chain& chain, Splice& splice) {
     if (const int n = rewrite_density_slices(chain, splice); n > 0) return n;
     if (!chain.full) return 0;
-    std::vector<ValueId> by_index((size_t)chain.container_len);
+    vector<ValueId> by_index((size_t)chain.container_len);
     for (size_t k = 0; k < chain.at.size(); ++k)
       by_index[(size_t)chain.indices[k]] = chain.vals[k];
     const Pending p = start();
@@ -367,7 +373,7 @@ class Reroller {
                  (int64_t)by_index.size(), true, ValueId{}, 0, chain.at.back(),
                  splice, chain.at, chain.at);
     if (trace_)
-      ::stanli::emit_diagnosticf(
+      emit_diagnosticf(
           "reroll: insert chain x%zu leaves=%d gathers=%d vector_ops=%d",
           chain.at.size(), leaves_, gathers_, vector_ops_);
     return 1;
@@ -380,10 +386,10 @@ class Reroller {
   // which costs far less than a vector call that evaluates every lane
   // (ch12_m12_4: 9,930 lanes of 7 terms).
   bool repeats(const Run& run) {
-    std::set<std::vector<int64_t>> distinct;
-    std::vector<int64_t> key;
+    std::set<vector<int64_t>> distinct;
+    vector<int64_t> key;
     for (size_t q : run.at) {
-      const Op call = *def(m_.in(m_.op(body_ops_[q]), 0));
+      const Op call = call_at(q);
       const KernelSite& s = m_.sites[call.aux];
       key.assign(s.idata.begin(), s.idata.end());
       for (int k = 0; k < call.n_in; ++k) {
@@ -431,8 +437,8 @@ class Reroller {
     return t.elem == Elem::F64 && (t.rank == 1 || t.rank == 2);
   }
 
-  std::vector<Chain> find_chains() const {
-    std::vector<Chain> chains;
+  vector<Chain> find_chains() const {
+    vector<Chain> chains;
     const auto insert_at = [&](size_t p) {
       const Op op = m_.op(body_ops_[p]);
       return op.kind == OpKind::Insert && !(op.law & kInsertRun) &&
@@ -442,17 +448,15 @@ class Reroller {
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       if (!insert_at(p)) continue;
       // A chain starts at an Insert whose container no chain Insert made.
-      {
-        const ValueId x = m_.in(m_.op(body_ops_[p]), 0);
-        const int32_t q = def_pos_of(x);
-        if (q >= 0 && insert_at((size_t)q) && uses_of(x) == 1) continue;
-      }
+      const ValueId init = body_in0(p);
+      const int32_t prev = def_pos_of(init);
+      if (prev >= 0 && insert_at((size_t)prev) && uses_of(init) == 1) continue;
       Chain c;
-      c.init = m_.in(m_.op(body_ops_[p]), 0);
+      c.init = init;
       const Type bt = m_.type(c.init);
       const int64_t n = bt.size();
       c.container_len = n;
-      std::vector<uint8_t> seen((size_t)n, 0);
+      vector<uint8_t> seen((size_t)n, 0);
       size_t q = p;
       bool ok = true;
       while (true) {
@@ -591,8 +595,8 @@ class Reroller {
   // pass_sum_density_runs's depth: the longest chain of body ops that leads
   // to an op. A term that a value carried from trip to trip reaches is
   // deeper on every trip, so a recurrence does not form a run.
-  std::vector<int64_t> depths() const {
-    std::vector<int64_t> depth(body_ops_.size(), 0);
+  vector<int64_t> depths() const {
+    vector<int64_t> depth(body_ops_.size(), 0);
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       const Op op = m_.op(body_ops_[p]);
       int64_t d = 0;
@@ -605,9 +609,9 @@ class Reroller {
     return depth;
   }
 
-  std::vector<Run> find_runs() const {
-    const std::vector<int64_t> depth = depths();
-    std::vector<Run> runs;
+  vector<Run> find_runs() const {
+    const vector<int64_t> depth = depths();
+    vector<Run> runs;
     Run cur;
     int64_t cur_depth = 0;
     const auto keep = [&](const Run& r) {
@@ -619,7 +623,7 @@ class Reroller {
       cur = Run{};
     };
     // The open runs of calls with a rows form, by call shape and depth.
-    std::map<std::vector<int64_t>, Run> open;
+    std::map<vector<int64_t>, Run> open;
     const auto close_rows = [&] {
       for (const auto& kv : open) keep(kv.second);
       open.clear();
@@ -632,8 +636,8 @@ class Reroller {
         if (!density_term(op, &site, &rows) || rows) {
           if (rows) {
             const KernelSite& s = m_.sites[site];
-            std::vector<int64_t> key{depth[(size_t)def_pos_of(m_.in(op, 0))],
-                                     s.opcode, s.variant, s.adjoint_mask};
+            vector<int64_t> key{depth[(size_t)def_pos_of(m_.in(op, 0))],
+                                s.opcode, s.variant, s.adjoint_mask};
             key.insert(key.end(), s.in_len.begin(), s.in_len.end());
             Run& r = open[key];
             if (r.at.empty()) r = Run{{}, site, true};
@@ -701,14 +705,14 @@ class Reroller {
     *pool_off = c->aux;
     return true;
   }
-  uint8_t static_var(const std::vector<ValueId>& xs) const {
+  uint8_t static_var(const vector<ValueId>& xs) const {
     uint8_t f = 0;
     for (ValueId x : xs) f |= (uint8_t)(m_.type(x).flags & kStaticVar);
     return f;
   }
   // Checks that every lane in xs is a single-use body op matching `first`
   // (ignoring site id for CallKernel when same_call holds, if `allow_call`).
-  bool lanes_match_op(const std::vector<ValueId>& xs, const Op& first,
+  bool lanes_match_op(const vector<ValueId>& xs, const Op& first,
                       bool allow_call) const {
     for (ValueId x : xs) {
       const std::optional<Op> op = def(x);
@@ -729,7 +733,7 @@ class Reroller {
   // Appends the constant indices of a Gather (law 0 or kGatherRun) reading
   // `base` over `w` consecutive elements starting at 0; false otherwise.
   bool gather_const_indices(ValueId x, ValueId base, int64_t w,
-                            std::vector<int32_t>* out) const {
+                            vector<int32_t>* out) const {
     ValueId src;
     bool is_run = false;
     uint32_t off = 0;
@@ -746,10 +750,10 @@ class Reroller {
   }
   // Emits `op` over lane-vectors `args`, broadcasting invariant operands for
   // non-Binary ops (which require matching shapes).
-  Lanes emit_lane_op(const Op& op, const std::vector<Lanes>& args, size_t n,
+  Lanes emit_lane_op(const Op& op, const vector<Lanes>& args, size_t n,
                      bool all_invariant, ValueId reuse_if_inv) {
     if (all_invariant && reuse_if_inv.valid()) return Lanes{reuse_if_inv, true};
-    std::vector<ValueId> ins;
+    vector<ValueId> ins;
     ins.reserve(args.size());
     uint8_t flags = 0;
     for (const Lanes& a : args) {
@@ -768,8 +772,8 @@ class Reroller {
                           op.aux, op.law, op.flags),
                  false};
   }
-  std::vector<ValueId> op_column(const std::vector<ValueId>& xs, int k) const {
-    std::vector<ValueId> col(xs.size());
+  vector<ValueId> op_column(const vector<ValueId>& xs, int k) const {
+    vector<ValueId> col(xs.size());
     for (size_t l = 0; l < xs.size(); ++l) col[l] = m_.in(*def(xs[l]), k);
     return col;
   }
@@ -777,14 +781,12 @@ class Reroller {
   RowEmitter rows_of(size_t n) {
     return RowEmitter{
         m_, (int64_t)n,
-        [this](OpKind kind, uint16_t sub, const std::vector<ValueId>& ins,
-               Type t, uint32_t aux, uint8_t law, uint8_t flags) {
+        [this](OpKind kind, uint16_t sub, const vector<ValueId>& ins, Type t,
+               uint32_t aux, uint8_t law, uint8_t flags) {
           ++(kind == OpKind::Gather ? gathers_ : vector_ops_);
           return b_.emit1(kind, sub, ins, t, aux, law, flags);
         },
-        [this](const std::vector<int32_t>& idx) {
-          return b_.constant_ivec(idx);
-        }};
+        [this](const vector<int32_t>& idx) { return b_.constant_ivec(idx); }};
   }
 
   // A number for each value that names its value: values with one number
@@ -796,8 +798,8 @@ class Reroller {
     uint32_t& slot = numbers_[v.v];
     if (slot != kUnset) return slot;
     const Type& t = m_.type(v);
-    std::vector<int64_t> key{(int64_t)t.elem, t.rank,
-                             (int64_t)(t.flags & kStaticVar)};
+    vector<int64_t> key{(int64_t)t.elem, t.rank,
+                        (int64_t)(t.flags & kStaticVar)};
     for (int k = 0; k < 4; ++k) key.push_back(t.dims[(size_t)k]);
     const std::optional<Op> op = def(v);
     const auto itself = [&] {
@@ -878,16 +880,16 @@ class Reroller {
     return numbers_[v.v] = it.first->second;
   }
 
-  Lanes leaf(const std::vector<ValueId>& xs) {
+  Lanes leaf(const vector<ValueId>& xs) {
     ++leaves_;
     // Lanes that compute few distinct values: each once, then a gather.
     // Flat vector for <= 32 distinct keys, promoting to dense vector beyond.
     static constexpr size_t kSmallRepCap = 32;
-    std::vector<std::pair<uint32_t, int32_t>> rep_small;
-    std::vector<int32_t> rep_dense;
+    vector<std::pair<uint32_t, int32_t>> rep_small;
+    vector<int32_t> rep_dense;
     bool rep_is_dense = false;
-    std::vector<ValueId> reps;
-    std::vector<int32_t> which;
+    vector<ValueId> reps;
+    vector<int32_t> which;
     const auto rep_slot = [&](uint32_t k, ValueId x) -> int32_t {
       if (rep_is_dense) {
         if (k >= rep_dense.size()) rep_dense.resize((size_t)k + 1, -1);
@@ -945,11 +947,11 @@ class Reroller {
 
   // The lanes' elements of one container, when every lane reads one
   // element of it at a constant index.
-  bool extract_lanes(const std::vector<ValueId>& xs, Lanes* out) {
+  bool extract_lanes(const vector<ValueId>& xs, Lanes* out) {
     ValueId base, b;
     int32_t i;
     if (!element_of(xs[0], &base, &i)) return false;
-    std::vector<int32_t> idx;
+    vector<int32_t> idx;
     idx.reserve(xs.size());
     for (ValueId x : xs) {
       if (!element_of(x, &b, &i) || b != base) return false;
@@ -968,7 +970,7 @@ class Reroller {
     if (decode_const_gather(base, &src, &is_run, &off, m_.type(base).size())) {
       const double lim = (double)m_.type(src).size();
       bool ok = m_.type(src).elem == Elem::F64;
-      std::vector<int32_t> composed;
+      vector<int32_t> composed;
       for (int32_t j_idx : idx) {
         const double j = is_run ? m_.pool[off] + (double)j_idx
                                 : m_.pool[off + (uint32_t)j_idx];
@@ -988,24 +990,22 @@ class Reroller {
     if (const auto hit = gather_memo_.find({base.v, idx});
         hit != gather_memo_.end())
       return *out = Lanes{hit->second, false}, true;
-    const ValueId flat =
-        st.rank == 1 ? base : b_.reshape(base, vec_type(st.size(), st.flags));
     const ValueId v =
         (run && st.rank == 1)
             ? b_.gather_run(base, b_.constant_i32(idx[0]), (int32_t)n)
-            : b_.gather(flat, b_.constant_ivec(idx));
+            : b_.gather(flat_vec(base), b_.constant_ivec(idx));
     gather_memo_.emplace(std::make_pair(base.v, idx), v);
     return *out = Lanes{v, false}, true;
   }
 
   // One vector (or one shared scalar) for the k-th lane values `xs`.
-  Lanes lanes(const std::vector<ValueId>& xs, int depth) {
+  Lanes lanes(const vector<ValueId>& xs, int depth) {
     bool equal = true;
     for (ValueId x : xs) equal &= x == xs[0];
     if (equal) return Lanes{xs[0], true};
     for (ValueId x : xs)
       if (!scalar_f64(x)) return Lanes{};
-    std::vector<uint32_t> key;
+    vector<uint32_t> key;
     key.reserve(xs.size());
     for (ValueId x : xs) key.push_back(x.v);
     const auto hit = memo_.find(key);
@@ -1027,10 +1027,10 @@ class Reroller {
     return op.kind == OpKind::Ternary;
   }
 
-  Lanes compute(const std::vector<ValueId>& xs, int depth) {
+  Lanes compute(const vector<ValueId>& xs, int depth) {
     const size_t n = xs.size();
     {
-      std::vector<double> values(n);
+      vector<double> values(n);
       bool all = true;
       for (size_t k = 0; all && k < n; ++k)
         all = const_scalar(xs[k], &values[k]);
@@ -1047,7 +1047,7 @@ class Reroller {
       return leaf(xs);
     for (int k = 0; k < first.n_in; ++k)
       if (m_.type(m_.in(first, k)).size() != 1) return leaf(xs);
-    std::vector<Lanes> args;
+    vector<Lanes> args;
     bool all_invariant = true;
     for (int k = 0; k < first.n_in; ++k) {
       const Lanes a = lanes(op_column(xs, k), depth + 1);
@@ -1107,9 +1107,9 @@ class Reroller {
   // group, or the two integer groups of the binomials (density_layout.hpp's
   // [count, values..., count, values..., scalar_mask]).
   static bool outcome_groups(const KernelSite& s,
-                             std::vector<std::vector<int32_t>>* out) {
+                             vector<vector<int32_t>>* out) {
     out->clear();
-    const std::vector<int32_t>& d = s.idata;
+    const vector<int32_t>& d = s.idata;
     if (!has_op_trait(s.opcode, op_trait::kMergeableIdataDensity))
       return d.empty();
     if (d.empty()) return false;
@@ -1149,7 +1149,7 @@ class Reroller {
       const Type& t = m_.type(m_.in(op, k));
       if (t.elem != Elem::F64 || !widen(t.size())) return false;
     }
-    std::vector<std::vector<int32_t>> groups;
+    vector<vector<int32_t>> groups;
     if (!outcome_groups(s, &groups)) return false;
     for (const auto& g : groups)
       if (!widen((int64_t)g.size())) return false;
@@ -1166,7 +1166,7 @@ class Reroller {
   // Appends the shape of node `x` to `key`, and its body position and its
   // nodes' to `own`. Counts the density calls; `wide` when one adds more
   // than one element or reads integer groups.
-  void shape(ValueId x, std::vector<int64_t>& key, std::vector<size_t>& own,
+  void shape(ValueId x, vector<int64_t>& key, vector<size_t>& own,
              int* densities, bool* wide) const {
     const std::optional<Op> op_opt = def(x);
     if (!op_opt) return;
@@ -1180,7 +1180,7 @@ class Reroller {
       *wide = *wide || w != 1 || is_grouped_int_density(s.opcode);
       key.insert(key.end(),
                  {-2, s.opcode, s.variant, s.adjoint_mask, op.n_in, w});
-      std::vector<std::vector<int32_t>> groups;
+      vector<vector<int32_t>> groups;
       outcome_groups(s, &groups);
       key.push_back((int64_t)groups.size());
       for (const auto& g : groups) key.push_back((int64_t)g.size());
@@ -1201,8 +1201,8 @@ class Reroller {
   }
 
   struct Shape {
-    std::vector<int64_t> key;
-    std::vector<size_t> own;
+    vector<int64_t> key;
+    vector<size_t> own;
     int densities = 0;
     bool wide = false;
   };
@@ -1214,11 +1214,11 @@ class Reroller {
     shape(x, s.key, s.own, &s.densities, &s.wide);
   }
 
-  std::vector<Compound> find_compounds() const {
-    const std::vector<int64_t> depth = depths();
-    std::vector<Compound> groups;
-    std::map<std::vector<int64_t>, size_t> group_of;
-    std::vector<bool> open;
+  vector<Compound> find_compounds() const {
+    const vector<int64_t> depth = depths();
+    vector<Compound> groups;
+    std::map<vector<int64_t>, size_t> group_of;
+    vector<bool> open;
     Shape sh;
     for (size_t p = 0; p < body_ops_.size(); ++p) {
       const Op op = m_.op(body_ops_[p]);
@@ -1244,7 +1244,7 @@ class Reroller {
         std::fill(open.begin(), open.end(), false);
       }
     }
-    std::vector<Compound> out;
+    vector<Compound> out;
     for (Compound& c : groups)
       if ((int64_t)c.at.size() > kPlainSumMax && c.at.size() <= kMaxLanes)
         out.push_back(std::move(c));
@@ -1254,7 +1254,7 @@ class Reroller {
   // Appends to `key` what names the value of node `x`: its ops, the
   // outcomes and the numbers of its leaves. False when a leaf has no
   // number.
-  bool lane_name(ValueId x, std::vector<int64_t>& key) {
+  bool lane_name(ValueId x, vector<int64_t>& key) {
     const std::optional<Op> op_opt = def(x);
     if (!op_opt) return false;
     const Op op = *op_opt;
@@ -1285,8 +1285,8 @@ class Reroller {
     // emitting a vector kElementwiseBit + pairwise_sum call for a small
     // deduplicated set).
     {
-      std::set<std::vector<int64_t>> seen;
-      std::vector<int64_t> key;
+      std::set<vector<int64_t>> seen;
+      vector<int64_t> key;
       bool named = true;
       for (size_t k = 0; named && k < c.roots.size(); ++k) {
         key.clear();
@@ -1323,7 +1323,7 @@ class Reroller {
         if (density_node(op, &w)) {
           if (w > 1) multi_elem = true;
           if (!outcome_cse && has_outcome_lgamma(m_.sites[op.aux].opcode)) {
-            std::vector<int32_t> uniq_y;
+            vector<int32_t> uniq_y;
             for (ValueId r : c.roots) {
               shape_of(r, rsh);
               for (size_t rq : rsh.own)
@@ -1411,7 +1411,7 @@ class Reroller {
         (rop != BinaryOp::Add && rop != BinaryOp::Sub))
       return false;
     // Try each side as the density-free tail (Sub only supports rhs tail).
-    const auto has_heavy_op = [&](const std::vector<size_t>& own) {
+    const auto has_heavy_op = [&](const vector<size_t>& own) {
       for (size_t q : own) {
         const Op op = m_.op(body_ops_[q]);
         if ((op.kind == OpKind::Unary &&
@@ -1437,7 +1437,7 @@ class Reroller {
     }
     if (tail_side < 0) return false;
     const int kept_side = 1 - tail_side;
-    std::vector<ValueId> tails;
+    vector<ValueId> tails;
     tails.reserve(c.roots.size());
     for (size_t i = 0; i < c.roots.size(); ++i) {
       const Op ri = *def(c.roots[i]);
@@ -1455,7 +1455,7 @@ class Reroller {
     }
     // Recombine per lane before TargetAdd so lane-local cancellation (e.g.
     // +inf - inf) and exact TargetAdd summation order are preserved.
-    std::vector<ValueId> ins2(2);
+    vector<ValueId> ins2(2);
     for (size_t i = 0; i < c.roots.size(); ++i) {
       const ValueId kv = m_.in(*def(c.roots[i]), kept_side);
       ins2[0] = l.v;
@@ -1486,15 +1486,15 @@ class Reroller {
   }
 
   // One vector (or one shared scalar) for the node column `xs`.
-  Lanes node_lanes(const std::vector<ValueId>& xs) {
+  Lanes node_lanes(const vector<ValueId>& xs) {
     const size_t n = xs.size();
     const Op first = *def(xs[0]);  // a copy: emitting may move m_.ops
     int64_t w = 1;
     if (density_node(first, &w)) return density_lanes(xs, w);
-    std::vector<Lanes> args;
+    vector<Lanes> args;
     bool all_invariant = true;
     for (int k = 0; k < first.n_in; ++k) {
-      const std::vector<ValueId> col = op_column(xs, k);
+      const vector<ValueId> col = op_column(xs, k);
       const Lanes a = is_node(col[0]) ? node_lanes(col) : lanes(col, 0);
       if (!a.v.valid()) return Lanes{};
       all_invariant &= a.invariant;
@@ -1504,7 +1504,7 @@ class Reroller {
   }
 
   // The w-element arguments `xs` of the lanes, concatenated.
-  ValueId wide_lanes(const std::vector<ValueId>& xs, int64_t w, int depth = 0) {
+  ValueId wide_lanes(const vector<ValueId>& xs, int64_t w, int depth = 0) {
     uint8_t sv = 0;
     for (ValueId x : xs) {
       const Type& t = m_.type(x);
@@ -1522,18 +1522,13 @@ class Reroller {
     return rows_of(n).spread(a.v, w, true);
   }
 
-  ValueId wide_values(const std::vector<ValueId>& xs, int64_t w,
-                      int depth = 0) {
+  ValueId wide_values(const vector<ValueId>& xs, int64_t w, int depth = 0) {
     const size_t n = xs.size();
     bool equal = true;
     for (ValueId x : xs) equal = equal && x == xs[0];
-    const auto flat = [&](ValueId x) {
-      const Type& t = m_.type(x);
-      return t.rank == 1 ? x : b_.reshape(x, vec_type(t.size(), t.flags));
-    };
-    if (equal) return rows_of(n).spread(flat(xs[0]), w, false);
+    if (equal) return rows_of(n).spread(flat_vec(xs[0]), w, false);
     {
-      std::vector<double> c;
+      vector<double> c;
       bool all = true;
       for (size_t l = 0; all && l < n; ++l) {
         const std::optional<Op> d = def(xs[l]);
@@ -1551,7 +1546,7 @@ class Reroller {
       const ValueId base = m_.in(*g0, 0);
       const Type bt = m_.type(base);
       bool ok = bt.elem == Elem::F64 && bt.rank == 1;
-      std::vector<int32_t> idx;
+      vector<int32_t> idx;
       for (size_t l = 0; ok && l < n; ++l)
         ok = gather_const_indices(xs[l], base, w, &idx);
       if (ok) {
@@ -1560,8 +1555,8 @@ class Reroller {
       }
     }
     ++leaves_;
-    std::vector<ValueId> parts;
-    for (ValueId x : xs) parts.push_back(flat(x));
+    vector<ValueId> parts;
+    for (ValueId x : xs) parts.push_back(flat_vec(x));
     return b_.concat(parts);
   }
 
@@ -1570,7 +1565,7 @@ class Reroller {
   // repeated w times) and vectors of w elements, a Concat of such pieces
   // (one Gather of their concatenation), or a call that has a grouped form
   // (rows_site).
-  ValueId wide_op(const std::vector<ValueId>& xs, int64_t w, int depth) {
+  ValueId wide_op(const vector<ValueId>& xs, int64_t w, int depth) {
     const size_t n = xs.size();
     const std::optional<Op> f = def(xs[0]);
     if (!f || depth >= kMaxDepth || f->n_out != 1 || f->n_regions != 0)
@@ -1592,8 +1587,8 @@ class Reroller {
                              vec_type((int64_t)n * w, static_var({in})));
     }
     if (first.kind == OpKind::Concat) {
-      std::vector<ValueId> pieces;
-      std::vector<int64_t> widths;
+      vector<ValueId> pieces;
+      vector<int64_t> widths;
       int64_t total = 0;
       for (int k = 0; k < first.n_in; ++k) {
         pieces.push_back(wide_lanes(op_column(xs, k), width(k), depth + 1));
@@ -1605,7 +1600,7 @@ class Reroller {
                                vec_type(total, static_var(pieces)));
     }
     if (!elementwise(first)) return ValueId{};
-    std::vector<ValueId> ins;
+    vector<ValueId> ins;
     uint8_t flags = 0;
     for (int k = 0; k < first.n_in; ++k) {
       ValueId v;
@@ -1630,9 +1625,9 @@ class Reroller {
   // vectors laid end to end.
   bool emit_rows(const Run& run) {
     const size_t n = run.at.size();
-    std::vector<ValueId> ys, zs;
+    vector<ValueId> ys, zs;
     for (size_t p : run.at) {
-      const Op call = *def(m_.in(m_.op(body_ops_[p]), 0));
+      const Op call = call_at(p);
       ys.push_back(m_.in(call, 0));
       zs.push_back(m_.in(call, 1));
     }
@@ -1642,15 +1637,15 @@ class Reroller {
     const ValueId z = wide_lanes(zs, rows.in_len[1] / (int64_t)n);
     if (!y.v.valid() || !z.valid()) return false;
     const ValueId yv = y.invariant ? bcast_vec(y.v, (int64_t)n) : y.v;
-    const Op call0 = *def(m_.in(m_.op(body_ops_[run.at[0]]), 0));
-    const ValueId lp = rows_of(n).call(call0, std::move(rows), {yv, z},
-                                       scalar_type(static_var({yv, z})));
+    const ValueId lp =
+        rows_of(n).call(call_at(run.at[0]), std::move(rows), {yv, z},
+                        scalar_type(static_var({yv, z})));
     rr_emit_target_add(lp, m_.op(body_ops_[run.at.back()]).flags);
     return true;
   }
 
   [[gnu::noinline]] ValueId rr_call_kernel1_vec(uint32_t site,
-                                                const std::vector<ValueId>& ins,
+                                                const vector<ValueId>& ins,
                                                 Type out) {
     out.flags = static_var(ins);
     return b_.emit1(OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins, out,
@@ -1662,9 +1657,9 @@ class Reroller {
 
   // One vector of the lanes' terms (or one shared scalar term) for the
   // density column `xs`, each lane adding w elements.
-  Lanes density_lanes(const std::vector<ValueId>& xs, int64_t w) {
+  Lanes density_lanes(const vector<ValueId>& xs, int64_t w) {
     const size_t n = xs.size();
-    std::vector<Op> calls;
+    vector<Op> calls;
     for (ValueId x : xs) calls.push_back(*def(x));
     const KernelSite site0 = m_.sites[calls[0].aux];
     // The same call of equal values in every lane: once.
@@ -1677,7 +1672,7 @@ class Reroller {
       }
     }
     if (same) {
-      std::vector<ValueId> ins;
+      vector<ValueId> ins;
       for (int k = 0; k < calls[0].n_in; ++k) ins.push_back(m_.in(calls[0], k));
       const ValueId v =
           rr_call_kernel1_vec(b_.add_site(site0), ins, Type::scalar());
@@ -1685,8 +1680,8 @@ class Reroller {
     }
     const int64_t total = (int64_t)n * w;
     if (total > INT32_MAX) return Lanes{};
-    std::vector<ValueId> col(n), ins;
-    std::vector<int64_t> lens;
+    vector<ValueId> col(n), ins;
+    vector<int64_t> lens;
     for (int k = 0; k < calls[0].n_in; ++k) {
       for (size_t l = 0; l < n; ++l) col[l] = m_.in(calls[l], k);
       ValueId v = m_.type(col[0]).size() == 1 ? [&] {
@@ -1698,8 +1693,8 @@ class Reroller {
       ins.push_back(v);
       lens.push_back(m_.type(v).size());
     }
-    std::vector<int32_t> idata;
-    std::vector<std::vector<std::vector<int32_t>>> outcomes(n);
+    vector<int32_t> idata;
+    vector<vector<vector<int32_t>>> outcomes(n);
     for (size_t l = 0; l < n; ++l)
       if (!outcome_groups(m_.sites[calls[l].aux], &outcomes[l])) return Lanes{};
     const size_t n_groups = outcomes[0].size();
@@ -1707,7 +1702,7 @@ class Reroller {
     for (size_t g = 0; g < n_groups; ++g) {
       if (grouped) idata.push_back((int32_t)total);
       for (size_t l = 0; l < n; ++l) {
-        const std::vector<int32_t>& o = outcomes[l][g];
+        const vector<int32_t>& o = outcomes[l][g];
         for (int64_t j = 0; j < w; ++j)
           idata.push_back(o[o.size() == 1 ? 0 : (size_t)j]);
       }
@@ -1742,25 +1737,25 @@ class Reroller {
 
   bool emit(const Run& run) {
     const size_t n = run.at.size();
-    std::vector<Op> calls;
-    for (size_t p : run.at)
-      calls.push_back(*def(m_.in(m_.op(body_ops_[p]), 0)));
+    vector<Op> calls;
+    calls.reserve(n);
+    for (size_t p : run.at) calls.push_back(call_at(p));
     const KernelSite& first_site = m_.sites[run.site];
     const uint16_t opcode = first_site.opcode;
     const uint8_t variant = first_site.variant;
     const uint8_t adjoint_mask = first_site.adjoint_mask;
-    std::vector<int32_t> idata;
+    vector<int32_t> idata;
     if (has_op_trait(opcode, op_trait::kMergeableIdataDensity)) {
       for (const Op& c : calls) idata.push_back(m_.sites[c.aux].idata[0]);
       if (!first_site.idata.empty())
         idata.insert(idata.end(), first_site.idata.begin() + 1,
                      first_site.idata.end());
     }
-    std::vector<ValueId> ins;
-    std::vector<int64_t> lens;
+    vector<ValueId> ins;
+    vector<int64_t> lens;
     uint8_t flags = 0;
     for (int k = 0; k < calls[0].n_in; ++k) {
-      std::vector<ValueId> col(n);
+      vector<ValueId> col(n);
       for (size_t l = 0; l < n; ++l) col[l] = m_.in(calls[l], k);
       const Lanes a = lanes(col, 0);
       // A container argument (the cutpoints) must be one value for every
@@ -1789,17 +1784,17 @@ class Reroller {
   RegionId body_;
   Builder b_;
   bool trace_ = false;
-  std::vector<OpId> body_ops_;
-  std::vector<OpId> def_op_;
-  std::vector<int32_t> def_pos_;
-  std::vector<uint32_t> uses_;
+  vector<OpId> body_ops_;
+  vector<OpId> def_op_;
+  vector<int32_t> def_pos_;
+  vector<uint32_t> uses_;
   // The body position of the Insert that stores into each value.
-  std::vector<int32_t> consumer_;
+  vector<int32_t> consumer_;
   static constexpr uint32_t kUnset = kNone - 1;
-  std::vector<uint32_t> numbers_;
-  std::map<std::vector<int64_t>, uint32_t> names_;
-  std::map<std::pair<uint32_t, std::vector<int32_t>>, ValueId> gather_memo_;
-  std::map<std::vector<uint32_t>, Lanes> memo_;
+  vector<uint32_t> numbers_;
+  std::map<vector<int64_t>, uint32_t> names_;
+  std::map<std::pair<uint32_t, vector<int32_t>>, ValueId> gather_memo_;
+  std::map<vector<uint32_t>, Lanes> memo_;
   int leaves_ = 0, gathers_ = 0, vector_ops_ = 0;
 };
 

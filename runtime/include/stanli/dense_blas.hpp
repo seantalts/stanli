@@ -412,7 +412,9 @@ inline int trtri_lower(int64_t n, double* a, int64_t lda) {
   return blas::trtri_lower(n, a, lda);
 }
 inline int getrf(int64_t m, int64_t n, double* a, int64_t lda, int64_t* piv) {
-  if (std::min(m, n) < 16 || !blas::active()) return -1;
+  // On Apple Silicon, detail::getrf_v2 beats Accelerate's dgetrf_ below 32
+  // (1.95x at n=16, 1.64x at n=20, 1.30x at n=24, 1.22x at n=28).
+  if (std::min(m, n) < 32 || !blas::active()) return -1;
   return blas::getrf(m, n, a, lda, piv);
 }
 inline bool getrs(bool trans, int64_t n, int64_t nrhs, const double* a,
@@ -608,24 +610,21 @@ inline void lu_axpy(int64_t r, const double* __restrict col,
                                STANLI_LU_MUL(STANLI_LU_LD(col + i), vs)));
   if (i < r) dst[i] -= col[i] * s;
 }
-inline void lu_axpy4(int64_t r, const double* __restrict col, double* y0,
-                     double* y1, double* y2, double* y3, double s0, double s1,
-                     double s2, double s3) noexcept {
-  const LuV2 v0 = STANLI_LU_SP(s0), v1 = STANLI_LU_SP(s1),
-             v2 = STANLI_LU_SP(s2), v3 = STANLI_LU_SP(s3);
+template <int W>
+inline void lu_axpy_w(int64_t r, const double* __restrict col, double* const* y,
+                      const double* s) noexcept {
+  LuV2 v[W];
+  for (int t = 0; t < W; ++t) v[t] = STANLI_LU_SP(s[t]);
   int64_t i = 0;
   for (; i + 1 < r; i += 2) {
     const LuV2 cv = STANLI_LU_LD(col + i);
-#define STANLI_LU_U(y, v) \
-  STANLI_LU_ST((y) + i,   \
-               STANLI_LU_SUB(STANLI_LU_LD((y) + i), STANLI_LU_MUL(cv, v)))
-    STANLI_LU_U(y0, v0), STANLI_LU_U(y1, v1), STANLI_LU_U(y2, v2),
-        STANLI_LU_U(y3, v3);
-#undef STANLI_LU_U
+    for (int t = 0; t < W; ++t)
+      STANLI_LU_ST(y[t] + i, STANLI_LU_SUB(STANLI_LU_LD(y[t] + i),
+                                           STANLI_LU_MUL(cv, v[t])));
   }
   if (i < r) {
     const double ci = col[i];
-    y0[i] -= ci * s0, y1[i] -= ci * s1, y2[i] -= ci * s2, y3[i] -= ci * s3;
+    for (int t = 0; t < W; ++t) y[t][i] -= ci * s[t];
   }
 }
 // 2-wide SIMD partial-pivoting LU (unfused mul+sub matches -ffp-contract=off;
@@ -668,23 +667,8 @@ inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
       double *c0 = base + k1, *c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
       const double s[4] = {base[k], base[lda + k], base[2 * lda + k],
                            base[3 * lda + k]};
-      const LuV2 k0 = STANLI_LU_SP(s[0]), k1v = STANLI_LU_SP(s[1]),
-                 k2 = STANLI_LU_SP(s[2]), k3 = STANLI_LU_SP(s[3]);
-      int64_t i = 0;
-      for (; i + 1 < r; i += 2) {
-        const LuV2 cv = STANLI_LU_LD(lcol + i);
-#define STANLI_LU_U(c, kv) \
-  STANLI_LU_ST((c) + i,    \
-               STANLI_LU_SUB(STANLI_LU_LD((c) + i), STANLI_LU_MUL(cv, kv)))
-        STANLI_LU_U(c0, k0), STANLI_LU_U(c1, k1v), STANLI_LU_U(c2, k2),
-            STANLI_LU_U(c3, k3);
-#undef STANLI_LU_U
-      }
-      if (i < r) {
-        const double ci = lcol[i];
-        c0[i] -= ci * s[0], c1[i] -= ci * s[1];
-        c2[i] -= ci * s[2], c3[i] -= ci * s[3];
-      }
+      double* const cs[4] = {c0, c1, c2, c3};
+      lu_axpy_w<4>(r, lcol, cs, s);
     }
     for (; j < n; ++j) {
       double* base = a + j * lda;
@@ -692,6 +676,30 @@ inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
     }
   }
   return info;
+}
+template <int W>
+inline void getrs_n_block(int64_t n, const double* __restrict a, int64_t lda,
+                          double* b, int64_t ldb) noexcept {
+  double* x[W];
+  double* xp[W];
+  double s[W];
+  for (int t = 0; t < W; ++t) x[t] = b + t * ldb;
+  for (int64_t j = 0; j < n; ++j) {
+    for (int t = 0; t < W; ++t) {
+      s[t] = x[t][j];
+      xp[t] = x[t] + j + 1;
+    }
+    lu_axpy_w<W>(n - j - 1, a + j * lda + j + 1, xp, s);
+  }
+  for (int64_t j = n - 1; j >= 0; --j) {
+    const double* col = a + j * lda;
+    const double d = col[j];
+    for (int t = 0; t < W; ++t) {
+      s[t] = x[t][j] / d;
+      x[t][j] = s[t];
+    }
+    lu_axpy_w<W>(j, col, x, s);
+  }
 }
 inline void getrs_n_v2(int64_t n, int64_t nrhs, const double* __restrict a,
                        int64_t lda, const int64_t* __restrict piv,
@@ -701,29 +709,11 @@ inline void getrs_n_v2(int64_t n, int64_t nrhs, const double* __restrict a,
       for (int64_t j = 0; j < nrhs; ++j)
         std::swap(b[k + j * ldb], b[piv[k] + j * ldb]);
   int64_t rhs = 0;
-  for (; rhs + 3 < nrhs; rhs += 4) {
-    double* x0 = b + rhs * ldb;
-    double *x1 = x0 + ldb, *x2 = x1 + ldb, *x3 = x2 + ldb;
-    for (int64_t j = 0; j < n; ++j)
-      lu_axpy4(n - j - 1, a + j * lda + j + 1, x0 + j + 1, x1 + j + 1,
-               x2 + j + 1, x3 + j + 1, x0[j], x1[j], x2[j], x3[j]);
-    for (int64_t j = n - 1; j >= 0; --j) {
-      const double* col = a + j * lda;
-      const double d = col[j];
-      x0[j] /= d, x1[j] /= d, x2[j] /= d, x3[j] /= d;
-      lu_axpy4(j, col, x0, x1, x2, x3, x0[j], x1[j], x2[j], x3[j]);
-    }
-  }
-  for (; rhs < nrhs; ++rhs) {
-    double* x = b + rhs * ldb;
-    for (int64_t j = 0; j < n; ++j)
-      lu_axpy(n - j - 1, a + j * lda + j + 1, x + j + 1, x[j]);
-    for (int64_t j = n - 1; j >= 0; --j) {
-      const double* col = a + j * lda;
-      x[j] /= col[j];
-      lu_axpy(j, col, x, x[j]);
-    }
-  }
+  for (; rhs + 7 < nrhs; rhs += 8)
+    getrs_n_block<8>(n, a, lda, b + rhs * ldb, ldb);
+  for (; rhs + 3 < nrhs; rhs += 4)
+    getrs_n_block<4>(n, a, lda, b + rhs * ldb, ldb);
+  for (; rhs < nrhs; ++rhs) getrs_n_block<1>(n, a, lda, b + rhs * ldb, ldb);
 }
 #undef STANLI_LU_LD
 #undef STANLI_LU_ST

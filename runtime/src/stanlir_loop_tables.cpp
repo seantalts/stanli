@@ -159,6 +159,12 @@ void prepend_ops(Module& m, RegionId r, const vector<OpId>& ops) {
   dst.insert(dst.begin(), ops.begin(), ops.end());
 }
 
+int run_dead_code(Module& m, uint32_t fn_idx, PassStats* stats) {
+  const int removed = dead_code(m, fn_idx);
+  if (stats) stats->ops_removed += removed;
+  return removed;
+}
+
 template <class Fn>
 void rewrite_regions(Module& m, RegionId root, Fn&& emit_op) {
   vector<RegionId> regions;
@@ -2483,12 +2489,10 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
       int multi_classes = 0;
       for (ValueId v : chain_vals) {
         const uint32_t vr = alias.find(v);
-        if (alias.uses(v) != 1) {
-          if (vr != fan_root) {
-            fan = v;
-            fan_root = vr;
-            ++multi_classes;
-          }
+        if (alias.uses(v) != 1 && vr != fan_root) {
+          fan = v;
+          fan_root = vr;
+          ++multi_classes;
         }
       }
       if (multi_classes == 0) {
@@ -2663,10 +2667,7 @@ int run_trip_slice_and_gather_rewrites(Module& m, uint32_t fn_idx,
   }
   if (slice_changes || !spec_by_op) {
     slice_changes += fuse_const_gathers(m, fn_idx, &rem_doubles);
-    if (slice_changes) {
-      const int removed = dead_code(m, fn_idx);
-      if (stats) stats->ops_removed += removed;
-    }
+    if (slice_changes) run_dead_code(m, fn_idx, stats);
   }
   if (budget && !rem_evals_io && !rem_doubles_io) {
     budget->eval_ops += std::max<int64_t>(0, init_evals - rem_evals);
@@ -2704,10 +2705,7 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
   const auto run_post = [&](int total,
                             const vector<std::pair<size_t, OpId>>& spec_loops,
                             vector<uint8_t>* failed_spec) -> int {
-    if (total) {
-      const int removed = dead_code(m, fn_idx);
-      if (stats) stats->ops_removed += removed;
-    }
+    if (total) run_dead_code(m, fn_idx, stats);
     int64_t rem_doubles = rec.remaining_doubles();
     SpecOpMap spec_by_op;
     for (const auto& kv : spec_loops) spec_by_op.set(kv.second.v, kv.first);
@@ -2819,12 +2817,9 @@ bool LoopDataSliceEvaluator::collect_slice(const vector<ValueId>& roots,
       continue;
     }
     const Op d = m_.op(d_id);
-    if (d.kind == OpKind::Arg) {
-      if (!is_data_arg(m_, d, data_, data_size_)) return false;
-      work.push_back({fr.v, true});
-      continue;
-    }
-    if (d.kind == OpKind::Const) {
+    if (d.kind == OpKind::Arg || d.kind == OpKind::Const) {
+      if (d.kind == OpKind::Arg && !is_data_arg(m_, d, data_, data_size_))
+        return false;
       work.push_back({fr.v, true});
       continue;
     }
@@ -2861,16 +2856,24 @@ bool LoopDataSliceEvaluator::check_and_eval_outer(const vector<OpId>& outer_ops,
 }
 
 namespace {
-bool collect_and_cost_slice(const LoopDataSliceEvaluator& ev,
-                            const vector<ValueId>& roots, RegionId body_r,
-                            ValueId iv, int64_t N, bool require_inner,
-                            LoopDataSlice* slice, int64_t* inner_cost) {
+template <class EvalOuter>
+bool prepare_slice(const LoopDataSliceEvaluator& ev,
+                   const vector<ValueId>& roots, RegionId body_r, ValueId iv,
+                   int64_t N, bool require_inner, LoopDataSlice* slice,
+                   PrepEvalBudget* budget, EvalOuter&& eval_outer) {
   if (N < 1 || !ev.budget().can_eval(N) ||
       !ev.collect_slice(roots, body_r, iv, slice) ||
       (require_inner && slice->inner_ops.empty()))
     return false;
-  *inner_cost = N * std::max<int64_t>(1, (int64_t)slice->inner_ops.size());
+  const int64_t inner_cost =
+      N * std::max<int64_t>(1, (int64_t)slice->inner_ops.size());
+  if (!eval_outer(slice->outer_ops, inner_cost)) return false;
+  if (slice->inner_ops.empty()) budget->eval_ops += N;
   return true;
+}
+
+double neumaier_err(double a, double b, double s) {
+  return (std::abs(a) >= std::abs(b)) ? ((a - s) + b) : ((b - s) + a);
 }
 
 bool run_slice_trip(FoldEvaluator& fe, const LoopDataSlice& slice, ValueId iv,
@@ -2887,13 +2890,12 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
     ValueId root, RegionId body_r, ValueId iv, int64_t lo, int64_t N) {
   LoopDataEvalSummary res;
   LoopDataSlice slice;
-  int64_t inner_cost = 0;
-  if (!collect_and_cost_slice(*this, {root}, body_r, iv, N, false, &slice,
-                              &inner_cost) ||
-      !check_and_eval_outer(slice.outer_ops, inner_cost))
+  if (!prepare_slice(*this, {root}, body_r, iv, N, false, &slice, budget_,
+                     [this](const vector<OpId>& ops, int64_t c) {
+                       return check_and_eval_outer(ops, c);
+                     }))
     return res;
   FoldEvaluator& fe = ensure_ev();
-  if (slice.inner_ops.empty()) budget_->eval_ops += N;
 
   // Neumaier compensated sum across iv = lo .. lo + N - 1.
   double sum = 0.0;
@@ -2915,10 +2917,7 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
       res.max_abs = std::max(res.max_abs, aval);
       sum_abs += aval;
       const double next = sum + val;
-      if (std::abs(sum) >= aval)
-        comp += (sum - next) + val;
-      else
-        comp += (val - next) + sum;
+      comp += neumaier_err(sum, val, next);
       sum = next;
     }
     if (val != 0.0) {
@@ -2929,8 +2928,7 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
   const double sum_hi = sum + comp;
   double sum_lo = 0.0;
   if (std::isfinite(sum_hi) && std::isfinite(sum) && std::isfinite(comp)) {
-    sum_lo = (std::abs(sum) >= std::abs(comp)) ? ((sum - sum_hi) + comp)
-                                               : ((comp - sum_hi) + sum);
+    sum_lo = neumaier_err(sum, comp, sum_hi);
     if (!std::isfinite(sum_lo)) sum_lo = 0.0;
   }
   res.sum = sum_hi;
@@ -2946,13 +2944,12 @@ bool LoopDataSliceEvaluator::eval_any_conjunction(const vector<ValueId>& roots,
                                                   bool* any_true) {
   *any_true = false;
   LoopDataSlice slice;
-  int64_t inner_cost = 0;
-  if (!collect_and_cost_slice(*this, roots, body_r, iv, N, false, &slice,
-                              &inner_cost) ||
-      !check_and_eval_outer(slice.outer_ops, inner_cost))
+  if (!prepare_slice(*this, roots, body_r, iv, N, false, &slice, budget_,
+                     [this](const vector<OpId>& ops, int64_t c) {
+                       return check_and_eval_outer(ops, c);
+                     }))
     return false;
   FoldEvaluator& fe = ensure_ev();
-  if (slice.inner_ops.empty()) budget_->eval_ops += N;
   for (int64_t t = 0; t < N; ++t) {
     if (!run_slice_trip(fe, slice, iv, lo + t)) return false;
     bool all_t = true;
@@ -2976,10 +2973,10 @@ bool LoopDataSliceEvaluator::eval_partition(ValueId cond, RegionId body_r,
   idx_true->clear();
   idx_false->clear();
   LoopDataSlice slice;
-  int64_t inner_cost = 0;
-  if (!collect_and_cost_slice(*this, {cond}, body_r, iv, N, true, &slice,
-                              &inner_cost) ||
-      !check_and_eval_outer(slice.outer_ops, inner_cost))
+  if (!prepare_slice(*this, {cond}, body_r, iv, N, true, &slice, budget_,
+                     [this](const vector<OpId>& ops, int64_t c) {
+                       return check_and_eval_outer(ops, c);
+                     }))
     return false;
   FoldEvaluator& fe = ensure_ev();
   idx_true->reserve((size_t)N);
@@ -3088,14 +3085,14 @@ class LoopDataHoistAndSpec {
         const Op op = m_.op(oi);
         if (op.n_out != 1) return;
         const ValueId y = m_.out(op, 0);
-        if (op.kind == OpKind::Const &&
+        const bool is_const = op.kind == OpKind::Const;
+        if ((is_const || is_data_arg(m_, op, data_, data_size_)) &&
             (ev_->has_prefilled(y) || ev_->run_one(oi))) {
           record_uniform(y);
-          if (y.v >= is_const_val_.size()) is_const_val_.resize(y.v + 1, 0);
-          is_const_val_[y.v] = 1;
-        } else if (is_data_arg(m_, op, data_, data_size_) &&
-                   (ev_->has_prefilled(y) || ev_->run_one(oi))) {
-          record_uniform(y);
+          if (is_const) {
+            if (y.v >= is_const_val_.size()) is_const_val_.resize(y.v + 1, 0);
+            is_const_val_[y.v] = 1;
+          }
         }
       });
       walk(body, root);
@@ -3406,19 +3403,18 @@ class LoopDataHoistAndSpec {
       return;
     }
 
-    if (op.kind == OpKind::If) {
-      walk_if(oi, op, sc);
-      return;
-    }
-
-    if (op.kind == OpKind::For) {
-      walk_for(oi, op, r, sc);
-      return;
-    }
-
-    if (op.kind == OpKind::While) {
-      walk_while(oi, op, sc);
-      return;
+    switch (op.kind) {
+      case OpKind::If:
+        walk_if(oi, op, sc);
+        return;
+      case OpKind::For:
+        walk_for(oi, op, r, sc);
+        return;
+      case OpKind::While:
+        walk_while(oi, op, sc);
+        return;
+      default:
+        break;
     }
 
     if (!eval_leaf_op(oi, op, r, sc))
@@ -3556,9 +3552,8 @@ class LoopDataHoistAndSpec {
     if (else_idx.empty() || then_idx.empty()) {
       const bool take_then = else_idx.empty();
       const double cval = take_then ? 1.0 : 0.0;
-      if (cond.v >= is_const_val_.size() || !is_const_val_[cond.v]) {
+      if (!has_flag(is_const_val_, cond.v))
         use_const_repls_.push_back({oi, 0, m_.type(cond), {cval}});
-      }
       const RegionId live_r = op.region_id(take_then ? 0 : 1);
       Scope child = make_child_scope(sc);
       walk(live_r, child);
@@ -3827,11 +3822,8 @@ class LoopDataHoistAndSpec {
         if (can_joint && yop) {
           for (size_t k = 1; k < body.args.size(); ++k) {
             if (m_.in(*yop, (int)(k - 1)) == body.args[k]) {
-              if (const ValEntry* proj =
-                      lookup(m_.in(op, (int)(1 + k)), child)) {
-                ValEntry copy = *proj;
-                child.local_vals[body.args[k].v] = std::move(copy);
-              }
+              if (const ValEntry* proj = lookup(m_.in(op, (int)(1 + k)), child))
+                child.local_vals[body.args[k].v] = *proj;
             }
           }
         }
@@ -4028,9 +4020,7 @@ class LoopDataHoistAndSpec {
     // 6. Prepend new Const ops to fn_body and apply CheckIndex pass-through
     // remaps.
     prepend_ops(m_, fn_body, entry_ops);
-    if (!check_remaps_.empty()) {
-      apply_remap(m_, fn_, check_remaps_);
-    }
+    if (!check_remaps_.empty()) apply_remap(m_, fn_, check_remaps_);
     return rewrites;
   }
 

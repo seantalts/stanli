@@ -83,8 +83,9 @@ using std::vector;
 // models of the corpus carry 2 to 4 elements.
 constexpr int64_t kSroaMaxLen = kShortLogSumExp;
 
-bool is_f64_vec(const Type& t) {
-  return t.elem == Elem::F64 && t.rank == 1 && t.size() >= 1;
+bool is_f64_vec(const Type& t, int64_t exact_n = -1) {
+  return t.elem == Elem::F64 && t.rank == 1 && t.size() >= 1 &&
+         (exact_n < 0 || t.size() == exact_n);
 }
 bool is_f64_scalar(const Type& t) {
   return t.elem == Elem::F64 && t.rank == 0 && t.size() == 1;
@@ -1001,7 +1002,6 @@ class Rewrite {
     vector<int> pos;
     for (int k = 0; k < op.n_out; ++k)
       if (member(m_.out(op, k))) pos.push_back(k);
-    vector<ValueId> outs = outs_of(m_, op);
     vector<ValueId> added;
     for (int k : pos) {
       vector<ValueId> e;
@@ -1241,9 +1241,8 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
           dhi != std::trunc(dhi))
         continue;
       const int64_t lo = (int64_t)dlo, hi = (int64_t)dhi, K = hi - lo + 1;
-      const Type& vt = m.type(m.out(inner, 0));
-      if ((lo != 0 && lo != 1) || K < min_k || K > 64 || !is_f64_vec(vt) ||
-          vt.size() != K)
+      if ((lo != 0 && lo != 1) || K < min_k || K > 64 ||
+          !is_f64_vec(m.type(m.out(inner, 0)), K))
         continue;
       const RegionId inner_body = inner.region_id(0);
       const Region& ibr = m.region(inner_body);
@@ -1716,6 +1715,12 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
     const vector<OpId> old_ops = m.region(outer_body).ops;
     vector<OpId> new_ops;
     Emit E{m, &new_ops};
+    auto get_sc = [&](ValueId v) {
+      return (v.v < sc.size() && !sc[v.v].empty())
+                 ? sc[v.v]
+                 : (len(m, v) == 1 ? vector<ValueId>((size_t)hit.K, v)
+                                   : emit_const_extracts(E, v, hit.K));
+    };
     for (OpId oi : old_ops) {
       if (oi == hit.inner) {
         vector<ValueId> elems((size_t)hit.K);
@@ -1733,18 +1738,11 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       }
       const Op op = m.op(oi);
       if (op.kind == OpKind::Copy && op.n_out == 1 && is_web(m.out(op, 0))) {
-        const ValueId v = m.in(op, 0);
-        set_sc(m.out(op, 0).v, (v.v < sc.size() && !sc[v.v].empty())
-                                   ? sc[v.v]
-                                   : emit_const_extracts(E, v, hit.K));
+        set_sc(m.out(op, 0).v, get_sc(m.in(op, 0)));
         continue;
       }
       if (elementwise_kind(op.kind) && op.n_out == 1 && is_web(m.out(op, 0))) {
-        set_sc(m.out(op, 0).v, emit_web_elemwise(E, op, hit.K, [&](ValueId v) {
-                 if (v.v < sc.size() && !sc[v.v].empty()) return sc[v.v];
-                 return len(m, v) == 1 ? vector<ValueId>((size_t)hit.K, v)
-                                       : emit_const_extracts(E, v, hit.K);
-               }));
+        set_sc(m.out(op, 0).v, emit_web_elemwise(E, op, hit.K, get_sc));
         continue;
       }
       if (is_lse_reduce(m, op) && is_web(m.in(op, 0))) {
@@ -1842,7 +1840,7 @@ STANLI_SROA_COLD int drop_write_only_carried_slots(
         vector<std::pair<OpId, int>> dead_if_slots;
         auto add = [&](ValueId v) {
           if (member.has(v.v)) return true;
-          if (!is_f64_vec(m.type(v)) || m.type(v).size() != n) return false;
+          if (!is_f64_vec(m.type(v), n)) return false;
           member.add(v.v);
           work.push_back(v);
           return true;

@@ -72,13 +72,8 @@ class DenseIndex {
 
   STANLI_BP_NOINLINE int32_t find(uint32_t k) const {
     if (keys_.empty()) return -1;
-    const size_t mask = keys_.size() - 1;
-    size_t i = mix(k) & mask;
-    while (keys_[i] != kEmpty) {
-      if (keys_[i] == k) return (int32_t)vals_[i];
-      i = (i + 1) & mask;
-    }
-    return -1;
+    const size_t i = probe(keys_, k);
+    return keys_[i] == kEmpty ? -1 : (int32_t)vals_[i];
   }
 
   STANLI_BP_NOINLINE uint32_t get_or_insert(uint32_t k, uint32_t next_idx,
@@ -87,14 +82,10 @@ class DenseIndex {
       rehash(16);
     else if ((count_ + 1) * 2 > keys_.size())
       rehash(keys_.size() * 2);
-    const size_t mask = keys_.size() - 1;
-    size_t i = mix(k) & mask;
-    while (keys_[i] != kEmpty) {
-      if (keys_[i] == k) {
-        *inserted = false;
-        return vals_[i];
-      }
-      i = (i + 1) & mask;
+    const size_t i = probe(keys_, k);
+    if (keys_[i] != kEmpty) {
+      *inserted = false;
+      return vals_[i];
     }
     keys_[i] = k;
     vals_[i] = next_idx;
@@ -110,6 +101,13 @@ class DenseIndex {
   }
 
  private:
+  static size_t probe(const std::vector<uint32_t>& keys, uint32_t k) {
+    const size_t mask = keys.size() - 1;
+    size_t i = mix(k) & mask;
+    while (keys[i] != kEmpty && keys[i] != k) i = (i + 1) & mask;
+    return i;
+  }
+
   static size_t mix(uint32_t k) {
     k ^= k >> 16;
     k *= 0x7feb352du;
@@ -122,11 +120,9 @@ class DenseIndex {
   STANLI_BP_NOINLINE void rehash(size_t new_cap) {
     std::vector<uint32_t> nk(new_cap, kEmpty);
     std::vector<uint32_t> nv(new_cap, 0);
-    const size_t mask = new_cap - 1;
     for (size_t s = 0; s < keys_.size(); ++s) {
       if (keys_[s] == kEmpty) continue;
-      size_t i = mix(keys_[s]) & mask;
-      while (nk[i] != kEmpty) i = (i + 1) & mask;
+      const size_t i = probe(nk, keys_[s]);
       nk[i] = keys_[s];
       nv[i] = vals_[s];
     }
@@ -187,6 +183,16 @@ void walk_regions(const Module& m, RegionId root, Fn&& visit) {
       for (int k = 0; k < x.n_regions; ++k) stack.push_back(x.region_id(k));
     }
   }
+}
+
+template <class T>
+bool contains(const std::vector<T>& v, const T& x) {
+  return std::find(v.begin(), v.end(), x) != v.end();
+}
+
+void sort_unique(std::vector<uint32_t>& v) {
+  std::sort(v.begin(), v.end());
+  v.erase(std::unique(v.begin(), v.end()), v.end());
 }
 
 int64_t fn_adj_offset(const Module& m, const Function& fn, ValueId v) {
@@ -340,6 +346,15 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
     return false;
   if (out) plan.cell_tiles = cells;
 
+  const auto lens = [&](const Op& x, int first, int count) {
+    for (int k = first; k < first + count; ++k)
+      if (len(m.in(x, k)) != 1) return false;
+    return true;
+  };
+  const auto scalar_io = [&](const Op& x, int ni) {
+    return x.n_in == ni && x.n_out == 1 && lens(x, 0, ni);
+  };
+
   size_t n_vals = 0;
   const auto check_pure = [&](uint32_t r) {
     const auto& rops = m.regions[r].ops;
@@ -347,10 +362,9 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
     for (size_t i = 0; i < rops.size(); ++i) {
       const Op x = m.op(rops[i]);
       if (x.kind == OpKind::Yield) return i + 1 == rops.size();
-      if ((x.flags & kMayThrow) || x.n_out != 1) return false;
-      for (int k = 0; k < x.n_in; ++k)
-        if (len(m.in(x, k)) != 1) return false;
-      if (len(m.out(x, 0)) != 1) return false;
+      if ((x.flags & kMayThrow) || x.n_out != 1 || !lens(x, 0, x.n_in) ||
+          len(m.out(x, 0)) != 1)
+        return false;
       bool ok = false;
       switch (x.kind) {
         case OpKind::Const:
@@ -407,12 +421,6 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   std::vector<std::array<int64_t, 2>> index_ranges;
   size_t work = 0;
 
-  const auto lens = [&](const Op& x, int first, int count) {
-    for (int k = first; k < first + count; ++k)
-      if (len(m.in(x, k)) != 1) return false;
-    return true;
-  };
-
   // Outer scatters are deferred until all checks in the block pass (in both
   // the interpreter's commit_deferred and the JIT's deferred scatter commit;
   // inline scatters run only when no_lane_fails() holds). So checks, casts,
@@ -438,14 +446,14 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (x.n_in != 0) return false;
         break;
       case OpKind::Unary:
-        if (x.n_in != 1 || x.n_out != 1 || (x.flags & kMayThrow) ||
-            !lens(x, 0, 1) || !unary_block_fwd_ok((UnaryOp)x.sub, x.aux))
+        if ((x.flags & kMayThrow) || !scalar_io(x, 1) ||
+            !unary_block_fwd_ok((UnaryOp)x.sub, x.aux))
           return false;
         emit_val(m.out(x, 0));
         break;
       case OpKind::Binary: {
-        if (x.n_in != 2 || x.n_out != 1 || (x.flags & kMayThrow) ||
-            !lens(x, 0, 2) || !binary_block_fwd_ok((BinaryOp)x.sub))
+        if ((x.flags & kMayThrow) || !scalar_io(x, 2) ||
+            !binary_block_fwd_ok((BinaryOp)x.sub))
           return false;
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
         const auto bop = (BinaryOp)x.sub;
@@ -471,29 +479,25 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         // A contracted Fma, an explicit fma (one rounding; no negation flags),
         // or LogMix.
         const auto top = (TernaryOp)x.sub;
-        if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
+        if (!scalar_io(x, 3)) return false;
         if (top == TernaryOp::Fma) {
           if ((x.aux & kFmaContracted) == 0 && x.aux != 0) return false;
-        } else if (top == TernaryOp::LogMix) {
-          if (x.flags & kMayThrow) return false;
-        } else {
+        } else if (top != TernaryOp::LogMix || (x.flags & kMayThrow)) {
           return false;
         }
         emit_val(m.out(x, 0));
         break;
       }
       case OpKind::Cmp:
-        if (x.n_in != 2 || x.n_out != 1 || x.sub > (uint16_t)CmpOp::Ne ||
-            !lens(x, 0, 2))
-          return false;
+        if (x.sub > (uint16_t)CmpOp::Ne || !scalar_io(x, 2)) return false;
         emit_val(m.out(x, 0));
         break;
       case OpKind::Select:
-        if (x.n_in != 3 || x.n_out != 1 || !lens(x, 0, 3)) return false;
+        if (!scalar_io(x, 3)) return false;
         emit_val(m.out(x, 0));
         break;
       case OpKind::Cast:
-        if (x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1)) return false;
+        if (!scalar_io(x, 1)) return false;
         if ((CastOp)x.sub == CastOp::ToI32) {
           if (in_active_if || !cpu_has_native_round()) return false;
         } else if ((CastOp)x.sub != CastOp::ToF64 &&
@@ -516,8 +520,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         break;
       }
       case OpKind::CheckIndex:
-        if (in_active_if || x.n_in != 1 || x.n_out != 1 || !lens(x, 0, 1))
-          return false;
+        if (in_active_if || !scalar_io(x, 1)) return false;
         emit_val(m.out(x, 0), false);
         break;
       case OpKind::If: {
@@ -528,26 +531,22 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           return false;
         const uint32_t rt = x.first_region, re = x.first_region + 1;
         if (x.n_out == 0) {
-          if (is_reject_only(rt) && is_empty(re)) {
-            if (out) plan.reject_ifs.push_back({oi.v, true});
-          } else if (is_empty(rt) && is_reject_only(re)) {
-            if (out) plan.reject_ifs.push_back({oi.v, false});
+          const bool rt_rej = is_reject_only(rt) && is_empty(re);
+          const bool re_rej = is_empty(rt) && is_reject_only(re);
+          if (rt_rej || re_rej) {
+            if (out) plan.reject_ifs.push_back({oi.v, rt_rej});
           } else if (!in_active_if) {
             // Non-nested active If: tracked with a single uint64_t mask.
             const uint32_t cond_v = m.in(x, 0).v;
-            for (OpId ri : m.regions[rt].ops)
-              if (!self(self, ri, cond_v, true, true)) return false;
-            for (OpId ri : m.regions[re].ops)
-              if (!self(self, ri, cond_v, false, true)) return false;
+            for (int arm = 0; arm < 2; ++arm)
+              for (OpId ri : m.regions[rt + (uint32_t)arm].ops)
+                if (!self(self, ri, cond_v, arm == 0, true)) return false;
           } else {
             return false;
           }
         } else {
           if (!check_pure(rt) || !check_pure(re)) return false;
-          for (int k = 0; k < x.n_out; ++k) {
-            const ValueId y = m.out(x, k);
-            mark_body_val(y);
-          }
+          for (int k = 0; k < x.n_out; ++k) mark_body_val(m.out(x, k));
           n_vals += (size_t)x.n_out;
           ++work;
         }
@@ -622,12 +621,9 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
             // Only allow compensated AdjMode::Index on runtime-bound For loops
             // so static-bound loops stay completely unchanged.
             if (comp) {
-              const FnConsts& fc =
-                  consts
-                      ? *consts
-                      : (own_consts ? *own_consts
-                                    : *(own_consts = collect_fn_consts(m, fn)));
-              if (!fc.runtime_for_bodies.count(body_reg)) return false;
+              if (!consts)
+                consts = &own_consts.emplace(collect_fn_consts(m, fn));
+              if (!consts->runtime_for_bodies.count(body_reg)) return false;
             }
             // AdjAccum::Index operand order: (dst, val, idx).
             const ValueId d = m.in(x, 0), v = m.in(x, 1), idx = m.in(x, 2);
@@ -684,13 +680,12 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
                                  ((x.aux >> 17) & 1u) != 0,
                                  ((x.aux >> 18) & 1u) != 0};
             if (top == TernaryOp::LogMix) {
-              const int64_t off[3] = {act[0] ? adj_offset(m.in(x, 0)) : kNo,
-                                      act[1] ? adj_offset(m.in(x, 1)) : kNo,
-                                      act[2] ? adj_offset(m.in(x, 2)) : kNo};
               for (int a = 0; a < 3; ++a)
                 for (int b = a + 1; b < 3; ++b)
-                  if (act[a] && act[b] && off[a] != kNo && off[a] == off[b])
-                    return false;
+                  if (act[a] && act[b]) {
+                    const int64_t oa = adj_offset(m.in(x, a));
+                    if (oa != kNo && oa == adj_offset(m.in(x, b))) return false;
+                  }
             }
             for (int k = 0; k < 3; ++k)
               if (act[k] && !reg_dst(m.in(x, k), (uint8_t)k)) return false;
@@ -862,9 +857,7 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
       bool closed = true;
       for (ValueId v : step)
         for (OpId u : uses[v.v])
-          if (u != body.ops.back() &&
-              std::find(ops.begin(), ops.end(), u) == ops.end())
-            closed = false;
+          if (u != body.ops.back() && !contains(ops, u)) closed = false;
       if (!closed) continue;
       shape.carries[(size_t)k] = {ReduceCarry::kTwoSumSum, term};
       shape.carries[(size_t)j] = {ReduceCarry::kTwoSumComp, term};
@@ -905,7 +898,7 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   // A term may not read a carried value (through the reduction only).
   for (int k = 0; k < nc; ++k)
     for (OpId u : uses[body.args[(size_t)k + 1].v])
-      if (std::find(red.begin(), red.end(), u) == red.end()) return false;
+      if (!contains(red, u)) return false;
   if (out) {
     shape.reduction_ops = std::move(red);
     *out = std::move(shape);
@@ -937,8 +930,7 @@ ArmFact arm_with(ArmFact r, const ArmFact& a, const ArmFact& b) {
   if (r.kind == ArmFact::kUnknown) return ArmFact{};
   r.finite.insert(r.finite.end(), a.finite.begin(), a.finite.end());
   r.finite.insert(r.finite.end(), b.finite.begin(), b.finite.end());
-  std::sort(r.finite.begin(), r.finite.end());
-  r.finite.erase(std::unique(r.finite.begin(), r.finite.end()), r.finite.end());
+  sort_unique(r.finite);
   return r;
 }
 
@@ -1270,9 +1262,7 @@ class ArmAnalysis {
       }
       again = cell_live != cells_before;
     }
-    std::sort(res.finite.begin(), res.finite.end());
-    res.finite.erase(std::unique(res.finite.begin(), res.finite.end()),
-                     res.finite.end());
+    sort_unique(res.finite);
     return res;
   }
 
@@ -1318,8 +1308,7 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
     else
       continue;
     if (c == body.args[0]) continue;
-    if (std::find(conds.begin(), conds.end(), c) == conds.end())
-      conds.push_back(c);
+    if (!contains(conds, c)) conds.push_back(c);
   }
 
   struct Cand {
@@ -1375,9 +1364,8 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   });
   if (cand_order.size() > BlockLoopPlan::kMaxArmGuards)
     cand_order.resize(BlockLoopPlan::kMaxArmGuards);
-  for (const auto& [neg_work, idx] : cand_order) {
-    (void)neg_work;
-    Cand& cd = cands[idx];
+  for (const auto& entry : cand_order) {
+    Cand& cd = cands[entry.second];
     const uint32_t g = (uint32_t)plan->arm_guards.size();
     plan->arm_guards.push_back(std::move(cd.guard));
     for (BlockLoopPlan::ArmSkip& s : cd.skips) {
@@ -1392,10 +1380,8 @@ void plan_arm_skips(const Module& m, const Function& fn, uint32_t body_reg,
   });
   std::vector<BlockLoopPlan::ArmSkip> sorted_skips;
   sorted_skips.reserve(skip_order.size());
-  for (const auto& [p, idx] : skip_order) {
-    (void)p;
-    sorted_skips.push_back(plan->arm_skips[idx]);
-  }
+  for (const auto& entry : skip_order)
+    sorted_skips.push_back(plan->arm_skips[entry.second]);
   plan->arm_skips = std::move(sorted_skips);
 }
 

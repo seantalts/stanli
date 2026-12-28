@@ -67,12 +67,12 @@ static bool test_getrf_getrs_parity() {
     return true;
   };
   for (int64_t n :
-       {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 17, 20, 32, 64}) {
+       {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 15, 16, 17, 20, 24, 28, 32, 64}) {
     const int64_t lda = n + 3, ldb = n + 2;
     std::vector<double> a(lda * n, -99.0);
     for (int64_t j = 0; j < n; ++j)
       for (int64_t i = 0; i < n; ++i) a[i + j * lda] = dist(rng);
-    for (int64_t nrhs : {1, 2, 4, 5, 10, 20, 64}) {
+    for (int64_t nrhs : {1, 2, 4, 5, 8, 10, 12, 16, 20, 24, 64}) {
       std::vector<double> b(ldb * nrhs, -77.0);
       for (int64_t j = 0; j < nrhs; ++j)
         for (int64_t i = 0; i < n; ++i) b[i + j * ldb] = dist(rng);

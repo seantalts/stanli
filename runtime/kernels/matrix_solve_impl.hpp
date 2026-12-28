@@ -157,6 +157,22 @@ inline void copy_mat(double* dst, const double* src, int64_t len) noexcept {
   }
 }
 
+inline bool copy_and_check_finite(double* dst, const double* src,
+                                  int64_t len) noexcept {
+  int ok = 1;
+  if (dst != src) {
+    for (int64_t i = 0; i < len; ++i) {
+      const double v = src[i];
+      dst[i] = v;
+      ok &= static_cast<int>(std::isfinite(v));
+    }
+  } else {
+    for (int64_t i = 0; i < len; ++i)
+      ok &= static_cast<int>(std::isfinite(src[i]));
+  }
+  return ok != 0;
+}
+
 inline void copy_lower_tri(double* dst, const double* src, int64_t n) noexcept {
   for (int64_t j = 0; j < n; ++j) {
     for (int64_t i = 0; i < j; ++i) dst[i + j * n] = 0.0;
@@ -332,13 +348,12 @@ inline void qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k, const double* a,
 // or near-singular pivots, or non-finite results.
 inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
                                const double* a, const double* b) {
-  if (all_finite(a, n * n) && all_finite(b, n * k)) {
-    ScratchMark mark(ctx_scratch(ctx));
-    double* lu = ctx.scratch != nullptr
-                     ? ctx.scratch
-                     : mark.alloc<double>(static_cast<size_t>(n * n));
+  ScratchMark mark(ctx_scratch(ctx));
+  double* lu = ctx.scratch != nullptr
+                   ? ctx.scratch
+                   : mark.alloc<double>(static_cast<size_t>(n * n));
+  if (copy_and_check_finite(lu, a, n * n)) {
     int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
-    copy_mat(lu, a, n * n);
     const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
     if (info == 0 && lu_factor_ok(lu, n)) {
       const bool direct_out =
@@ -347,16 +362,17 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
           !dense_blas::buffers_overlap(ctx.out.data, n * k, lu, n * n);
       double* x = direct_out ? ctx.out.data
                              : mark.alloc<double>(static_cast<size_t>(n * k));
-      copy_mat(x, b, n * k);
-      dense_blas::getrs_or_portable(false, n, k, lu, n, piv, x, n);
-      if (all_finite(x, n * k)) {
-        if (ctx.scratch != nullptr) {
-          std::memcpy(ctx.scratch + n * n, piv,
-                      static_cast<size_t>(n) * sizeof(int64_t));
-          write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchLU);
+      if (copy_and_check_finite(x, b, n * k)) {
+        dense_blas::getrs_or_portable(false, n, k, lu, n, piv, x, n);
+        if (all_finite(x, n * k)) {
+          if (ctx.scratch != nullptr) {
+            std::memcpy(ctx.scratch + n * n, piv,
+                        static_cast<size_t>(n) * sizeof(int64_t));
+            write_left_solve_tag(ctx.scratch, n, kLeftSolveScratchLU);
+          }
+          if (!direct_out) copy_mat(ctx.out.data, x, n * k);
+          return;
         }
-        if (!direct_out) copy_mat(ctx.out.data, x, n * k);
-        return;
       }
     }
   }
