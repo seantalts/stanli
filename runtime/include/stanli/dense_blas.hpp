@@ -626,8 +626,8 @@ inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
     }
     piv[k] = max_row;
     if (max_row != k) {
-      double *pk = a + k, *pm = a + max_row;
-      for (int64_t j = 0; j < n; ++j, pk += lda, pm += lda) std::swap(*pk, *pm);
+      for (int64_t j = 0; j < n; ++j)
+        std::swap(a[k + j * lda], a[max_row + j * lda]);
     }
     const double d = col[k];
     const int64_t k1 = k + 1, r = m - k1;
@@ -643,8 +643,8 @@ inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
     }
     if (r <= 0 || k1 >= n) continue;
     int64_t j = k1;
-    double* base = a + j * lda;
-    for (; j + 3 < n; j += 4, base += 4 * lda) {
+    for (; j + 3 < n; j += 4) {
+      double* base = a + j * lda;
       double *c0 = base + k1, *c1 = c0 + lda, *c2 = c1 + lda, *c3 = c2 + lda;
       const double s[4] = {base[k], base[lda + k], base[2 * lda + k],
                            base[3 * lda + k]};
@@ -666,7 +666,10 @@ inline int getrf_v2(int64_t m, int64_t n, double* __restrict a, int64_t lda,
         c2[i] -= ci * s[2], c3[i] -= ci * s[3];
       }
     }
-    for (; j < n; ++j, base += lda) lu_axpy(r, lcol, base + k1, base[k]);
+    for (; j < n; ++j) {
+      double* base = a + j * lda;
+      lu_axpy(r, lcol, base + k1, base[k]);
+    }
   }
   return info;
 }

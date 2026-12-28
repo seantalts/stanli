@@ -12,12 +12,14 @@
 #error "CMake passes STANLI_EXPECTED_BLAS"
 #endif
 
+#ifdef STANLI_LU_HAVE_V2
 static bool same_bits(double a, double b) {
   uint64_t ua = 0, ub = 0;
   std::memcpy(&ua, &a, sizeof(ua));
   std::memcpy(&ub, &b, sizeof(ub));
   return ua == ub || (std::isnan(a) && std::isnan(b));
 }
+#endif
 
 static bool test_getrf_getrs_parity() {
 #ifdef STANLI_LU_HAVE_V2
