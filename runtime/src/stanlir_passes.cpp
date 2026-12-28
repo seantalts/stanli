@@ -834,30 +834,57 @@ bool const_min_max(const Module& m, const FnInfo& I, ValueId v, double* lo_out,
   return true;
 }
 
+bool ps_def_op(const Module& m, const FnInfo& I, ValueId v, Op* out) {
+  const OpId d = I.def(v);
+  if (!d.valid()) return false;
+  *out = m.op(d);
+  return true;
+}
+
+bool ps_is_binop(const Op& op, BinaryOp bop) {
+  return op.kind == OpKind::Binary && (BinaryOp)op.sub == bop && op.n_in == 2;
+}
+
+bool ps_is_unary(const Op& op, UnaryOp uop) {
+  return op.kind == OpKind::Unary && (UnaryOp)op.sub == uop && op.n_in == 1;
+}
+
+bool extract_idx_in_bounds(const Module& m, const FnInfo& I, const Op& op);
+
+bool ps_is_passthrough_op(const Module& m, const FnInfo& I, const Op& op,
+                          bool check_extract_bounds) {
+  if ((op.kind == OpKind::Extract && op.n_in >= 2 &&
+       (!check_extract_bounds || extract_idx_in_bounds(m, I, op))) ||
+      (op.kind == OpKind::Gather && op.n_in >= 2) ||
+      ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
+        op.kind == OpKind::Copy) &&
+       op.n_in >= 1))
+    return true;
+  return false;
+}
+
+void ps_decode_cmp_bound(CmpOp cmp, bool* is_lower, bool* strict) {
+  *is_lower = (cmp == CmpOp::Ge || cmp == CmpOp::Gt);
+  *strict = (cmp == CmpOp::Gt || cmp == CmpOp::Lt);
+}
+
 // Matches `1.0 - p` (either Sub(1.0, p) or Add(1.0, Neg(p))).
 ValueId match_one_minus(const Module& m, const FnInfo& I, ValueId v) {
-  const OpId d = I.def(v);
-  if (!d.valid()) return ValueId{};
-  const Op op = m.op(d);
+  Op op;
+  if (!ps_def_op(m, I, v, &op)) return ValueId{};
   auto is_one = [&](ValueId c) {
     double lo = 0.0, hi = 0.0;
     bool fin = false, nn = false;
     return const_min_max(m, I, c, &lo, &hi, &fin, &nn) && fin && lo == 1.0 &&
            hi == 1.0;
   };
-  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Sub &&
-      op.n_in == 2 && is_one(m.in(op, 0)))
-    return m.in(op, 1);
-  if (op.kind == OpKind::Binary && (BinaryOp)op.sub == BinaryOp::Add &&
-      op.n_in == 2) {
+  if (ps_is_binop(op, BinaryOp::Sub) && is_one(m.in(op, 0))) return m.in(op, 1);
+  if (ps_is_binop(op, BinaryOp::Add)) {
     for (int side = 0; side < 2; ++side) {
       if (!is_one(m.in(op, side))) continue;
-      const ValueId other = m.in(op, 1 - side);
-      const OpId od = I.def(other);
-      if (!od.valid()) continue;
-      const Op oop = m.op(od);
-      if (oop.kind == OpKind::Unary && (UnaryOp)oop.sub == UnaryOp::Neg &&
-          oop.n_in == 1)
+      Op oop;
+      if (ps_def_op(m, I, m.in(op, 1 - side), &oop) &&
+          ps_is_unary(oop, UnaryOp::Neg))
         return m.in(oop, 0);
     }
   }
@@ -867,12 +894,8 @@ ValueId match_one_minus(const Module& m, const FnInfo& I, ValueId v) {
 // Matches `v = p * c` (or `c * p`) where `c` is a finite constant in [0, 1].
 bool match_mul_unit_const(const Module& m, const FnInfo& I, ValueId v,
                           ValueId* var_out) {
-  const OpId d = I.def(v);
-  if (!d.valid()) return false;
-  const Op op = m.op(d);
-  if (op.kind != OpKind::Binary || (BinaryOp)op.sub != BinaryOp::Mul ||
-      op.n_in != 2)
-    return false;
+  Op op;
+  if (!ps_def_op(m, I, v, &op) || !ps_is_binop(op, BinaryOp::Mul)) return false;
   ValueId ops[2] = {m.in(op, 0), m.in(op, 1)};
   for (int side = 0; side < 2; ++side) {
     double lo = 0.0, hi = 0.0;
@@ -1015,6 +1038,10 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
         return false;
     }
   }
+  auto same_sign_pair = [&](ValueId a, ValueId b, bool strict_b) {
+    return (rec(a, true, 0.0, false) && rec(b, true, 0.0, strict_b)) ||
+           (rec(a, false, 0.0, false) && rec(b, false, 0.0, strict_b));
+  };
   if (op.kind == OpKind::Binary && op.n_in == 2) {
     const ValueId a = m.in(op, 0), b = m.in(op, 1);
     const BinaryOp bop = (BinaryOp)op.sub;
@@ -1068,11 +1095,9 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     }
     if (bop == BinaryOp::Mul) {
       // Never strict > 0.0 due to underflow/zero.
-      if (ge(0.0) && value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
-        if ((rec(a, true, 0.0, false) && rec(b, true, 0.0, false)) ||
-            (rec(a, false, 0.0, false) && rec(b, false, 0.0, false)))
-          return true;
-      }
+      if (ge(0.0) && value_never_inf(m, I, a) && value_never_inf(m, I, b) &&
+          same_sign_pair(a, b, false))
+        return true;
       if (!is_lower && (strict ? bound > 1.0 : bound >= 1.0)) {
         // Product of two values in [0, 1] is <= 1.0.
         if (rec(a, true, 0.0, false) && rec(a, false, 1.0, false) &&
@@ -1084,10 +1109,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     if (bop == BinaryOp::Div) {
       // Denominator MUST be strictly > 0 or strictly < 0 to exclude -0.0
       // (e.g. square(x) / sqrt(-0.0) == -Inf!).
-      return ge(0.0) && ((rec(a, true, 0.0, false) &&
-                          rec(b, true, 0.0, /*strict=*/true)) ||
-                         (rec(a, false, 0.0, false) &&
-                          rec(b, false, 0.0, /*strict=*/true)));
+      return ge(0.0) && same_sign_pair(a, b, true);
     }
   }
   if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
@@ -1095,13 +1117,8 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
     // a * b + c with a, b same sign (so a * b >= 0), no 0 * Inf = NaN, and
     // c >= bound (or >).
     const ValueId a = m.in(op, 0), b = m.in(op, 1), c = m.in(op, 2);
-    if (is_lower && value_never_inf(m, I, a) && value_never_inf(m, I, b)) {
-      const bool ab_nonneg =
-          (rec(a, true, 0.0, false) && rec(b, true, 0.0, false)) ||
-          (rec(a, false, 0.0, false) && rec(b, false, 0.0, false));
-      if (ab_nonneg && rec(c, true, bound, strict)) return true;
-    }
-    return false;
+    return is_lower && value_never_inf(m, I, a) && value_never_inf(m, I, b) &&
+           same_sign_pair(a, b, false) && rec(c, true, bound, strict);
   }
   if (op.kind == OpKind::Select && op.n_in == 3) {
     return rec(m.in(op, 1), is_lower, bound, strict) &&
@@ -1111,12 +1128,7 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       op.n_in == 1) {
     return rec(m.in(op, 0), is_lower, bound, strict);
   }
-  if ((op.kind == OpKind::Extract && op.n_in >= 2 &&
-       extract_idx_in_bounds(m, I, op)) ||
-      (op.kind == OpKind::Gather && op.n_in >= 2) ||
-      ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
-        op.kind == OpKind::Copy) &&
-       op.n_in >= 1)) {
+  if (ps_is_passthrough_op(m, I, op, true)) {
     return rec(m.in(op, 0), is_lower, bound, strict);
   }
   if (op.kind == OpKind::Insert && op.n_in >= 3) {
@@ -1128,6 +1140,16 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
       op.n_out >= 1 && m.out(op, 0) == v) {
     const KernelFactRule* rule = find_kernel_fact_rule(m.sites[op.aux].opcode);
     if (rule == nullptr) return false;
+    const auto const_arg_satisfies = [&](int arg_idx, bool check_lo) {
+      double lo = 0.0, hi = 0.0;
+      bool all_fin = false, no_nan = false;
+      if (!const_min_max(m, I, m.in(op, arg_idx), &lo, &hi, &all_fin,
+                         &no_nan) ||
+          !all_fin)
+        return false;
+      return check_lo ? (strict ? bound < lo : bound <= lo)
+                      : (strict ? bound > hi : bound >= hi);
+    };
     switch (rule->bound) {
       case BoundRule::Forward:
         return op.n_in >= 1 && rec(m.in(op, 0), is_lower, bound, strict);
@@ -1139,37 +1161,11 @@ bool value_satisfies_bound(const Module& m, const FnInfo& I, OpId at_oi,
         return in_range(-1.0, 1.0);
       case BoundRule::LowerArg1:
         // exp(x) + lb: exp(-1000) == 0.0, so non-strict >= lb only.
-        if (is_lower && op.n_in >= 2) {
-          double lo = 0.0, hi = 0.0;
-          bool all_fin = false, no_nan = false;
-          if (const_min_max(m, I, m.in(op, 1), &lo, &hi, &all_fin, &no_nan) &&
-              all_fin)
-            return strict ? bound < lo : bound <= lo;
-        }
-        return false;
+        return is_lower && op.n_in >= 2 && const_arg_satisfies(1, true);
       case BoundRule::UpperArg1:
-        if (!is_lower && op.n_in >= 2) {
-          double lo = 0.0, hi = 0.0;
-          bool all_fin = false, no_nan = false;
-          if (const_min_max(m, I, m.in(op, 1), &lo, &hi, &all_fin, &no_nan) &&
-              all_fin)
-            return strict ? bound > hi : bound >= hi;
-        }
-        return false;
+        return !is_lower && op.n_in >= 2 && const_arg_satisfies(1, false);
       case BoundRule::LuArgs12:
-        if (op.n_in >= 3) {
-          double lo = 0.0, hi = 0.0;
-          bool all_fin = false, no_nan = false;
-          if (is_lower &&
-              const_min_max(m, I, m.in(op, 1), &lo, &hi, &all_fin, &no_nan) &&
-              all_fin)
-            return strict ? bound < lo : bound <= lo;
-          if (!is_lower &&
-              const_min_max(m, I, m.in(op, 2), &lo, &hi, &all_fin, &no_nan) &&
-              all_fin)
-            return strict ? bound > hi : bound >= hi;
-        }
-        return false;
+        return op.n_in >= 3 && const_arg_satisfies(is_lower ? 1 : 2, is_lower);
       case BoundRule::None:
         return false;
     }
@@ -1246,11 +1242,9 @@ bool match_is_inf_cmp(const Module& m, const FnInfo& I, const Op& op,
     if (!cp || len(m, m.in(op, 1 - side)) != 1 || !std::isinf(*cp) ||
         !(*cp > 0.0))
       continue;
-    const OpId fd = I.def(m.in(op, side));
-    if (!fd.valid()) continue;
-    const Op fop = m.op(fd);
-    if (fop.kind == OpKind::Unary && (UnaryOp)fop.sub == UnaryOp::Fabs &&
-        fop.n_in == 1) {
+    Op fop;
+    if (ps_def_op(m, I, m.in(op, side), &fop) &&
+        ps_is_unary(fop, UnaryOp::Fabs)) {
       if (x_out) *x_out = m.in(fop, 0);
       return true;
     }
@@ -1385,23 +1379,20 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
       auto strip_copy = [&](ValueId w) -> ValueId {
         for (int k = 0; k < 4; ++k) {
           if (len(m, w) != 1) return ValueId{};
-          const OpId wd = I.def(w);
-          if (!wd.valid()) break;
-          const Op wop = m.op(wd);
-          if (wop.kind != OpKind::Copy || wop.n_in != 1) break;
+          Op wop;
+          if (!ps_def_op(m, I, w, &wop) || wop.kind != OpKind::Copy ||
+              wop.n_in != 1)
+            break;
           w = m.in(wop, 0);
         }
         return len(m, w) == 1 ? w : ValueId{};
       };
       auto unwrap_i1 = [&](ValueId w) -> ValueId {
+        Op wop;
         const ValueId s = strip_copy(w);
-        if (!s.valid()) return ValueId{};
-        const OpId wd = I.def(s);
-        if (!wd.valid()) return ValueId{};
-        const Op wop = m.op(wd);
-        if (wop.kind == OpKind::Cast && (CastOp)wop.sub == CastOp::ToI32 &&
-            wop.n_in == 1 && len(m, m.in(wop, 0)) == 1 &&
-            m.type(m.in(wop, 0)).elem == Elem::I1)
+        if (s.valid() && ps_def_op(m, I, s, &wop) && wop.kind == OpKind::Cast &&
+            (CastOp)wop.sub == CastOp::ToI32 && wop.n_in == 1 &&
+            len(m, m.in(wop, 0)) == 1 && m.type(m.in(wop, 0)).elem == Elem::I1)
           return m.in(wop, 0);
         return ValueId{};
       };
@@ -1593,10 +1584,9 @@ bool region_rejects_when_true(const Module& m, const FnInfo& I, RegionId r,
         region_rejects_when_true(m, I, iop.region_id(0), bad_i, iv1, iv2,
                                  depth + 1))
       return true;
-    const OpId cd = I.def(m.in(iop, 0));
-    if (cd.valid() && m.op(cd).kind == OpKind::Unary &&
-        (UnaryOp)m.op(cd).sub == UnaryOp::Not && m.op(cd).n_in == 1 &&
-        expr_equiv_with_iv(m, I, bad_i, iv1, m.in(m.op(cd), 0), iv2) &&
+    Op cop;
+    if (ps_def_op(m, I, m.in(iop, 0), &cop) && ps_is_unary(cop, UnaryOp::Not) &&
+        expr_equiv_with_iv(m, I, bad_i, iv1, m.in(cop, 0), iv2) &&
         region_rejects_when_true(m, I, iop.region_id(1), bad_i, iv1, iv2,
                                  depth + 1))
       return true;
@@ -1644,25 +1634,21 @@ bool region_may_reject_via_for(const Module& m, RegionId r) {
 bool or_for_parts(const Module& m, const FnInfo& I, ValueId cond,
                   int64_t* lo_out, int64_t* hi_out, const Region** r1_out,
                   ValueId* iv1_out, ValueId* bad_i_out) {
-  const OpId fd = I.def(cond);
-  if (!fd.valid()) return false;
-  const Op fop = m.op(fd);
-  if (fop.kind != OpKind::For || fop.n_out != 1 || fop.n_in != 3 ||
-      fop.n_regions != 1)
+  Op fop;
+  if (!ps_def_op(m, I, cond, &fop) || fop.kind != OpKind::For ||
+      fop.n_out != 1 || fop.n_in != 3 || fop.n_regions != 1)
     return false;
   int64_t lo1 = 0, hi1 = -1;
-  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1) return false;
-  if (!const_all(m, I, m.in(fop, 2), 0.0)) return false;
+  if (!for_bounds(m, I, fop, &lo1, &hi1) || lo1 > hi1 ||
+      !const_all(m, I, m.in(fop, 2), 0.0))
+    return false;
   const Region& r1 = m.region(fop.region_id(0));
   if (r1.args.size() != 2 || r1.ops.empty()) return false;
   const ValueId iv1 = r1.args[0], acc = r1.args[1];
   const Op yop = m.op(r1.ops.back());
-  if (yop.kind != OpKind::Yield || yop.n_in != 1) return false;
-  const OpId ord = I.def(m.in(yop, 0));
-  if (!ord.valid()) return false;
-  const Op orop = m.op(ord);
-  if (orop.kind != OpKind::Binary || (BinaryOp)orop.sub != BinaryOp::Or ||
-      orop.n_in != 2)
+  Op orop;
+  if (yop.kind != OpKind::Yield || yop.n_in != 1 ||
+      !ps_def_op(m, I, m.in(yop, 0), &orop) || !ps_is_binop(orop, BinaryOp::Or))
     return false;
   ValueId bad_i{};
   if (m.in(orop, 0) == acc)
@@ -1712,11 +1698,9 @@ ValueId find_loop_extract(const Module& m, const Region& r1, ValueId vec,
 
 bool match_extract_in_range(const Module& m, const FnInfo& I, ValueId x,
                             int64_t lo1, int64_t hi1, ValueId* vec) {
-  const OpId xd = I.def(x);
-  if (!xd.valid()) return false;
-  const Op xop = m.op(xd);
-  if (xop.kind != OpKind::Extract || xop.n_in != 2 ||
-      !loop_idx_in_range(m, I, m.in(xop, 1), lo1, hi1))
+  Op xop;
+  if (!ps_def_op(m, I, x, &xop) || xop.kind != OpKind::Extract ||
+      xop.n_in != 2 || !loop_idx_in_range(m, I, m.in(xop, 1), lo1, hi1))
     return false;
   *vec = m.in(xop, 0);
   return true;
@@ -1764,24 +1748,32 @@ bool for_extracts_imply_le(const Module& m, const FnInfo& I, const Region& r1,
          cond_implies_goal(m, I, cond, want_true, gk, Goal::le_val(gn));
 }
 
+bool for_cond_implies_goal(const Module& m, const FnInfo& I, const Region& r1,
+                           ValueId iv1, int64_t lo1, int64_t hi1, ValueId cond,
+                           bool want_true, ValueId x, const Goal& g,
+                           bool whole_vec, bool idx_ok, ValueId vec) {
+  if (cond_implies_goal(m, I, cond, want_true, x, g)) return true;
+  if (g.kind == Goal::LeVal)
+    return for_extracts_imply_le(m, I, r1, iv1, lo1, hi1, cond, want_true, x,
+                                 g.rhs_val);
+  return (whole_vec &&
+          for_extracts_imply_goal(m, I, r1, x, iv1, cond, want_true, g)) ||
+         (idx_ok &&
+          for_extracts_imply_goal(m, I, r1, vec, iv1, cond, want_true, g));
+}
+
 bool for_or_guard_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
                                ValueId x, const Goal& g) {
   int64_t lo1 = 0, hi1 = -1;
   const Region* r1p = nullptr;
-  ValueId iv1{}, bad_i{};
+  ValueId iv1{}, bad_i{}, vec{};
   if (!or_for_parts(m, I, cond, &lo1, &hi1, &r1p, &iv1, &bad_i)) return false;
-  const Region& r1 = *r1p;
-  if (cond_implies_goal(m, I, bad_i, false, x, g)) return true;
-  if (g.kind == Goal::LeVal)
-    return for_extracts_imply_le(m, I, r1, iv1, lo1, hi1, bad_i, false, x,
-                                 g.rhs_val);
   const int64_t lx = len(m, x);
-  if (lx >= 1 && lo1 == 0 && hi1 == lx - 1 &&
-      for_extracts_imply_goal(m, I, r1, x, iv1, bad_i, false, g))
-    return true;
-  ValueId vec{};
-  return match_extract_in_range(m, I, x, lo1, hi1, &vec) &&
-         for_extracts_imply_goal(m, I, r1, vec, iv1, bad_i, false, g);
+  const bool whole_vec = lx >= 1 && lo1 == 0 && hi1 == lx - 1;
+  const bool idx_ok =
+      !whole_vec && match_extract_in_range(m, I, x, lo1, hi1, &vec);
+  return for_cond_implies_goal(m, I, *r1p, iv1, lo1, hi1, bad_i, false, x, g,
+                               whole_vec, idx_ok, vec);
 }
 
 bool for_reject_guard_implies_goal(const Module& m, const FnInfo& I,
@@ -1802,7 +1794,6 @@ bool for_reject_guard_implies_goal(const Module& m, const FnInfo& I,
     const Op if_op = m.op(oi);
     if (if_op.kind != OpKind::If || if_op.n_in != 1 || if_op.n_regions != 2)
       continue;
-    const ValueId cond = m.in(if_op, 0);
     bool want_true = false;
     if (region_always_rejects(m, if_op.region_id(0)))
       want_true = false;
@@ -1810,17 +1801,8 @@ bool for_reject_guard_implies_goal(const Module& m, const FnInfo& I,
       want_true = true;
     else
       continue;
-    if (cond_implies_goal(m, I, cond, want_true, x, g)) return true;
-    if (g.kind == Goal::LeVal) {
-      if (for_extracts_imply_le(m, I, r1, iv1, lo1, hi1, cond, want_true, x,
-                                g.rhs_val))
-        return true;
-      continue;
-    }
-    if ((whole_vec &&
-         for_extracts_imply_goal(m, I, r1, x, iv1, cond, want_true, g)) ||
-        (idx_ok &&
-         for_extracts_imply_goal(m, I, r1, vec, iv1, cond, want_true, g)))
+    if (for_cond_implies_goal(m, I, r1, iv1, lo1, hi1, m.in(if_op, 0),
+                              want_true, x, g, whole_vec, idx_ok, vec))
       return true;
   }
   return false;
@@ -1912,12 +1894,10 @@ bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
       return false;
   }
   ValueId x_src{};
-  if (const OpId xd = I.def(x); xd.valid()) {
-    const Op xop = m.op(xd);
-    if ((xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
-        xop.n_in >= 2)
-      x_src = m.in(xop, 0);
-  }
+  if (Op xop; ps_def_op(m, I, x, &xop) &&
+              (xop.kind == OpKind::Extract || xop.kind == OpKind::Gather) &&
+              xop.n_in >= 2)
+    x_src = m.in(xop, 0);
   const DensityMode dm = DensityMode::of(m.sites[g.aux].variant);
   const int64_t out_len = len(m, m.out(g, 0));
   const int n = std::min<int>(g.n_in, 4);
@@ -1991,12 +1971,7 @@ bool value_satisfies_prop(const Module& m, const FnInfo& I, OpId at_oi,
     const Elem src = m.type(m.in(op, 0)).elem;
     if (src == Elem::I32 || src == Elem::I1) return true;
   }
-  if ((op.kind == OpKind::Extract && op.n_in >= 2 &&
-       extract_idx_in_bounds(m, I, op)) ||
-      (op.kind == OpKind::Gather && op.n_in >= 2) ||
-      ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
-        op.kind == OpKind::Copy) &&
-       op.n_in >= 1))
+  if (ps_is_passthrough_op(m, I, op, true))
     return prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1);
   if (op.kind == OpKind::Insert && op.n_in >= 3)
     return prove_prop_at(m, I, at_oi, m.in(op, 0), prop, depth + 1) &&
@@ -2387,6 +2362,10 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
       }
       continue;
     }
+    const auto clear_throw = [&](OpId id) {
+      m.clear_op_flags(id, kMayThrow);
+      ++changed;
+    };
     switch (op.kind) {
       case OpKind::CheckIndex: {
         Affine a;
@@ -2398,15 +2377,12 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
         }
         break;
       }
-      case OpKind::Extract: {
-        if (!(op.flags & kMayThrow)) break;
-        const Type& t = m.type(m.in(op, 0));
-        if (element_index_in_range(m, I, op, 1, op.n_in - 1, t)) {
-          m.clear_op_flags(oi, kMayThrow);
-          ++changed;
-        }
+      case OpKind::Extract:
+        if ((op.flags & kMayThrow) &&
+            element_index_in_range(m, I, op, 1, op.n_in - 1,
+                                   m.type(m.in(op, 0))))
+          clear_throw(oi);
         break;
-      }
       case OpKind::Insert: {
         if (!(op.flags & kMayThrow)) break;
         const Type& t = m.type(m.in(op, 0));
@@ -2431,18 +2407,14 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
                    !element_index_in_range(m, I, op, 1, n_idx, t)) {
           break;
         }
-        m.clear_op_flags(oi, kMayThrow);
-        ++changed;
+        clear_throw(oi);
         break;
       }
       case OpKind::Gather:
-      case OpKind::ScatterAdd: {
-        if (!(op.flags & kMayThrow) || !gather_indices_in_range(m, I, op))
-          break;
-        m.clear_op_flags(oi, kMayThrow);
-        ++changed;
+      case OpKind::ScatterAdd:
+        if ((op.flags & kMayThrow) && gather_indices_in_range(m, I, op))
+          clear_throw(oi);
         break;
-      }
       case OpKind::Binary: {
         const BinaryOp b = (BinaryOp)op.sub;
         if (!(op.flags & kMayThrow) || (op.flags & kKeepUnread)) break;
@@ -2452,21 +2424,16 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
         bool ok = true;
         for (int64_t k = 0, n = len(m, m.in(op, 1)); ok && k < n; ++k)
           ok = p[k] != 0.0 && p[k] == std::trunc(p[k]);
-        if (!ok) break;
-        m.clear_op_flags(oi, kMayThrow);
-        ++changed;
+        if (ok) clear_throw(oi);
         break;
       }
-      case OpKind::Cast: {
+      case OpKind::Cast:
         // ToI32 of an I1 (0 or 1) is never NaN or out of range.
-        if (!(op.flags & kMayThrow) || (op.flags & kKeepUnread) ||
-            (CastOp)op.sub != CastOp::ToI32 ||
-            m.type(m.in(op, 0)).elem != Elem::I1)
-          break;
-        m.clear_op_flags(oi, kMayThrow);
-        ++changed;
+        if ((op.flags & kMayThrow) && !(op.flags & kKeepUnread) &&
+            (CastOp)op.sub == CastOp::ToI32 &&
+            m.type(m.in(op, 0)).elem == Elem::I1)
+          clear_throw(oi);
         break;
-      }
       case OpKind::Unary:  // the domains of unary ops: domain_of above
         break;
       case OpKind::Cmp: {
@@ -2491,8 +2458,8 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
                 const_data(m, I, x) == nullptr) {
               if (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Le ||
                   cmp == CmpOp::Lt) {
-                const bool is_lower = (cmp == CmpOp::Ge || cmp == CmpOp::Gt);
-                const bool strict = (cmp == CmpOp::Gt || cmp == CmpOp::Lt);
+                bool is_lower = false, strict = false;
+                ps_decode_cmp_bound(cmp, &is_lower, &strict);
                 if (prove_prop_at(m, I, oi, x, ValProp::NotNan) &&
                     prove_bound_at(m, I, oi, x, is_lower, c, strict)) {
                   folded = 1;
@@ -2639,8 +2606,8 @@ bool collect_required_check_props(const Module& m, const FnInfo& I, OpId at_oi,
     if (!extract_var_cmp_const(m, I, lhs, rhs, &cmp, &x, &c)) return false;
     if (cmp == CmpOp::Ge || cmp == CmpOp::Gt || cmp == CmpOp::Le ||
         cmp == CmpOp::Lt) {
-      const bool is_lower = (cmp == CmpOp::Ge || cmp == CmpOp::Gt);
-      const bool strict = (cmp == CmpOp::Gt || cmp == CmpOp::Lt);
+      bool is_lower = false, strict = false;
+      ps_decode_cmp_bound(cmp, &is_lower, &strict);
       if (!want_false) {
         // Want `x <cmp> c` to be TRUE: need bound for non-NaN x + NotNan(x).
         if (!prove_bound_at(m, I, d, x, is_lower, c, strict)) return false;
@@ -2693,11 +2660,7 @@ bool expand_to_leaf_guards(const Module& m, uint32_t fn_idx, const FnInfo& I,
       }
       return false;
     };
-    if ((op.kind == OpKind::Gather && op.n_in >= 2) ||
-        (op.kind == OpKind::Extract && op.n_in >= 2) ||
-        ((op.kind == OpKind::Reshape || op.kind == OpKind::Broadcast ||
-          op.kind == OpKind::Copy) &&
-         op.n_in >= 1)) {
+    if (ps_is_passthrough_op(m, I, op, false)) {
       if (expand_to_leaf_guards(m, fn_idx, I, loop_oi, m.in(op, 0), prop,
                                 leaves, depth + 1))
         return true;
@@ -2818,12 +2781,10 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
     vector<LeafGuard> leaves;
     for (const LeafGuard& req : raw_reqs) {
       ValueId target = req.val;
-      const OpId td = I.def(target);
-      if (td.valid()) {
-        const Op top = m.op(td);
-        if (top.kind == OpKind::Extract && top.n_in == 2 && m.in(top, 1) == iv)
-          target = m.in(top, 0);
-      }
+      Op top;
+      if (ps_def_op(m, I, target, &top) && top.kind == OpKind::Extract &&
+          top.n_in == 2 && m.in(top, 1) == iv)
+        target = m.in(top, 0);
       if (!expand_to_leaf_guards(m, fn_idx, I, foi, target, req.prop,
                                  &leaves)) {
         ok = false;
@@ -2854,13 +2815,6 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
     const ValueId inf = bb.constant(std::numeric_limits<double>::infinity());
     const ValueId is_inf = bb.cmp(CmpOp::Eq, ax, inf);
     return bb.binary(BinaryOp::Or, is_inf, is_nan);
-  };
-  auto emit_const_i1 = [&](Builder& bb, bool v) -> ValueId {
-    const uint32_t at = (uint32_t)bb.module().pool.size();
-    bb.module().pool.push_back(v ? 1.0 : 0.0);
-    Type t = Type::scalar(Elem::I1);
-    t.flags = kData;
-    return bb.emit1(OpKind::Const, 0, {}, t, at);
   };
 
   for (RegionId r : collect_regions(m, fn_idx)) {
@@ -2905,7 +2859,7 @@ int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx,
         } else {
           vector<ValueId> outs = b.for_loop(
               b.constant_i32(0), b.constant_i32((int32_t)(L - 1)),
-              {emit_const_i1(b, false)},
+              {inline_const_i1(b, false)},
               [&](ValueId iv,
                   const vector<ValueId>& carried) -> vector<ValueId> {
                 Type et = Type::scalar(Elem::F64);
@@ -3104,15 +3058,17 @@ void reset_marked_keys(vector<T>& marks, vector<uint32_t>& keys, T zero = T{}) {
   keys.clear();
 }
 
+bool ps_is_fwd_op(const Module& m, const Op& op, uint16_t opcode, int n_in) {
+  return op.kind == OpKind::CallKernel &&
+         (KernelCall)op.sub == KernelCall::Forward && op.n_in == n_in &&
+         op.aux < m.sites.size() && m.sites[op.aux].opcode == opcode;
+}
+
 bool is_fwd_kernel_call(const Module& m, const Op& op, uint16_t opcode,
                         int n_in, int n_out) {
-  if (op.kind != OpKind::CallKernel ||
-      (KernelCall)op.sub != KernelCall::Forward || op.n_in != n_in ||
-      op.n_out != n_out || op.aux >= m.sites.size())
-    return false;
+  if (!ps_is_fwd_op(m, op, opcode, n_in) || op.n_out != n_out) return false;
   const KernelSite& s = m.sites[op.aux];
-  return s.opcode == opcode && s.udata == nullptr && s.n_in == n_in &&
-         s.out_len == n_out;
+  return s.udata == nullptr && s.n_in == n_in && s.out_len == n_out;
 }
 
 // Rewrites single-vector multi_normal_cholesky_lpdf(y | mu, s * L_data) when
@@ -3165,25 +3121,17 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       }
     }
 
-    for (OpId oi : orig_ops) {
-      if (oi.v < moved_ops.size() && moved_ops[oi.v]) continue;
+    auto try_rewrite = [&](OpId oi) -> bool {
       const Op op = m.op(oi);
-      if (!is_fwd_kernel_call(m, op, OP_MULTI_NORMAL_CHOL_LPDF, 3, 1)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!is_fwd_kernel_call(m, op, OP_MULTI_NORMAL_CHOL_LPDF, 3, 1))
+        return false;
       const KernelSite old_site = m.sites[op.aux];
       const DensityMode dm = DensityMode::of(old_site.variant);
-      if (dm.elementwise || (dm.active & 4u) == 0) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (dm.elementwise || (dm.active & 4u) == 0) return false;
       const VectorizedLayout layout = vectorized_layout(
           old_site.idata.data(), static_cast<int>(old_site.idata.size()), 2);
-      if (layout.is_array(0) || layout.is_array(1) || layout.width < 1) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (layout.is_array(0) || layout.is_array(1) || layout.width < 1)
+        return false;
       const int64_t n = layout.width;
       const ValueId y = m.in(op, 0);
       const ValueId mu = m.in(op, 1);
@@ -3191,26 +3139,15 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       const ValueId out = m.out(op, 0);
       if (len(m, y) != n || len(m, mu) != n || len(m, L_mul) != n * n ||
           len(m, out) != 1 || m.type(y).rank > 1 || m.type(mu).rank > 1 ||
-          !f64(m, y) || !f64(m, mu) || !f64(m, L_mul)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+          !f64(m, y) || !f64(m, mu) || !f64(m, L_mul))
+        return false;
 
       const OpId mul_id = I.def(L_mul);
-      if (!mul_id.valid()) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!mul_id.valid()) return false;
       const Op mul_op = m.op(mul_id);
-      if (mul_op.n_in != 2 || mul_op.n_out != 1 || (mul_op.flags & kEffect)) {
-        new_ops.push_back(oi);
-        continue;
-      }
-      if (mul_op.kind != OpKind::Binary ||
-          (BinaryOp)mul_op.sub != BinaryOp::Mul) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (mul_op.n_out != 1 || (mul_op.flags & kEffect) ||
+          !ps_is_binop(mul_op, BinaryOp::Mul))
+        return false;
 
       ValueId s{}, L_data{};
       const ValueId a = m.in(mul_op, 0), b = m.in(mul_op, 1);
@@ -3222,41 +3159,20 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
         s = b;
         L_data = a;
       } else {
-        new_ops.push_back(oi);
-        continue;
+        return false;
       }
-      if (!I.active[s.v] || I.active[L_data.v]) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!I.active[s.v] || I.active[L_data.v]) return false;
 
       const double* L_ptr = static_buffer_of(m, I, L_data, data, data_size);
-      if (!L_ptr) {
-        new_ops.push_back(oi);
-        continue;
-      }
-      bool L_ok = true;
+      if (!L_ptr) return false;
       double log_det_L = 0.0;
-      for (int64_t idx = 0; idx < n * n; ++idx) {
-        const double x = L_ptr[idx];
-        if (!std::isfinite(x) || std::fabs(x) > 1e30) {
-          L_ok = false;
-          break;
-        }
-      }
-      if (L_ok) {
-        for (int64_t i = 0; i < n; ++i) {
-          const double d = L_ptr[i + i * n];
-          if (!(d >= 1e-30 && d <= 1e30)) {
-            L_ok = false;
-            break;
-          }
-          log_det_L += std::log(d);
-        }
-      }
-      if (!L_ok) {
-        new_ops.push_back(oi);
-        continue;
+      for (int64_t idx = 0; idx < n * n; ++idx)
+        if (!std::isfinite(L_ptr[idx]) || std::fabs(L_ptr[idx]) > 1e30)
+          return false;
+      for (int64_t i = 0; i < n; ++i) {
+        const double d = L_ptr[i + i * n];
+        if (!(d >= 1e-30 && d <= 1e30)) return false;
+        log_det_L += std::log(d);
       }
 
       // Check compile-time bounds for static y / mu to avoid runtime loops.
@@ -3275,10 +3191,8 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       bool y_known_ok = false, mu_known_ok = false;
       const bool y_static = static_bounded(y, &y_known_ok);
       const bool mu_static = static_bounded(mu, &mu_known_ok);
-      if ((y_static && !y_known_ok) || (mu_static && !mu_known_ok)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if ((y_static && !y_known_ok) || (mu_static && !mu_known_ok))
+        return false;
 
       // Bind replacement kernel sites before mutating IR so a missing
       // kernel leaves the region untouched.
@@ -3293,10 +3207,8 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
                             &mnc_fast_ks) ||
           !bind_kernel_site(OP_MULTI_NORMAL_CHOL_LPDF, old_site.variant,
                             {n, n, n * n}, 1, old_site.idata, nullptr,
-                            &mnc_else_ks)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+                            &mnc_else_ks))
+        return false;
 
       // Guard: 1e-30 <= s <= 1e30 and |y|, |mu| <= 1e30 (matching L_data in
       // [1e-30, 1e30]) so every forward AND reverse-mode intermediate (diff,
@@ -3306,24 +3218,20 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       const ValueId c_lo = ps_emit_const(m, new_ops, Type::scalar(), &lo_s);
       const ValueId c_hi = ps_emit_const(m, new_ops, Type::scalar(), &hi_s);
       Type i1_t = Type::scalar(Elem::I1);
-      const ValueId ge_lo = ps_emit_val_op(m, new_ops, i1_t, OpKind::Cmp,
-                                           (uint16_t)CmpOp::Ge, {s, c_lo});
-      const ValueId le_hi = ps_emit_val_op(m, new_ops, i1_t, OpKind::Cmp,
-                                           (uint16_t)CmpOp::Le, {s, c_hi});
-      ValueId cond = ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
-                                    (uint16_t)BinaryOp::And, {ge_lo, le_hi});
-      if (!y_static) {
-        const ValueId y_ok =
-            emit_vec_abs_bound_check(m, y, 1e30, /*strict=*/false, new_ops);
-        cond = ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
-                              (uint16_t)BinaryOp::And, {cond, y_ok});
-      }
-      if (!mu_static) {
-        const ValueId mu_ok =
-            emit_vec_abs_bound_check(m, mu, 1e30, /*strict=*/false, new_ops);
-        cond = ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
-                              (uint16_t)BinaryOp::And, {cond, mu_ok});
-      }
+      auto emit_and = [&](ValueId x, ValueId z) {
+        return ps_emit_val_op(m, new_ops, i1_t, OpKind::Binary,
+                              (uint16_t)BinaryOp::And, {x, z});
+      };
+      ValueId cond = emit_and(ps_emit_val_op(m, new_ops, i1_t, OpKind::Cmp,
+                                             (uint16_t)CmpOp::Ge, {s, c_lo}),
+                              ps_emit_val_op(m, new_ops, i1_t, OpKind::Cmp,
+                                             (uint16_t)CmpOp::Le, {s, c_hi}));
+      if (!y_static)
+        cond = emit_and(cond,
+                        emit_vec_abs_bound_check(m, y, 1e30, false, new_ops));
+      if (!mu_static)
+        cond = emit_and(cond,
+                        emit_vec_abs_bound_check(m, mu, 1e30, false, new_ops));
 
       const auto [then_id, else_id] = alloc_if_branches(m);
 
@@ -3381,6 +3289,11 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
       emit_guarded_if(m, then_id, else_id, std::move(eops), lp_else, cond, out,
                       new_ops);
       ++changed;
+      return true;
+    };
+    for (OpId oi : orig_ops) {
+      if (oi.v < moved_ops.size() && moved_ops[oi.v]) continue;
+      if (!try_rewrite(oi)) new_ops.push_back(oi);
     }
     reset_marked_keys(moved_ops, moved_keys);
     reset_marked_keys(local_mul_def, local_mul_keys);
@@ -3419,21 +3332,12 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
         return false;
       const Op t_call = m.op(t_ops[t_ops.size() - 2]);
       const Op e_call = m.op(e_ops[e_ops.size() - 2]);
-      if (t_call.kind != OpKind::CallKernel ||
-          (KernelCall)t_call.sub != KernelCall::Forward || t_call.n_in != 1 ||
-          t_call.aux >= m.sites.size() ||
-          m.sites[t_call.aux].opcode != OP_BINOMIAL_LOGIT_LPMF)
+      if (!ps_is_fwd_op(m, t_call, OP_BINOMIAL_LOGIT_LPMF, 1) ||
+          !ps_is_fwd_op(m, e_call, OP_BINOMIAL_LPMF, 1))
         return false;
-      if (e_call.kind != OpKind::CallKernel ||
-          (KernelCall)e_call.sub != KernelCall::Forward || e_call.n_in != 1 ||
-          e_call.aux >= m.sites.size() ||
-          m.sites[e_call.aux].opcode != OP_BINOMIAL_LPMF)
-        return false;
-      const OpId inv_id = I.def(m.in(e_call, 0));
-      if (!inv_id.valid()) return false;
-      const Op inv_op = m.op(inv_id);
-      return inv_op.kind == OpKind::Unary &&
-             (UnaryOp)inv_op.sub == UnaryOp::InvLogit && inv_op.n_in == 1 &&
+      Op inv_op;
+      return ps_def_op(m, I, m.in(e_call, 0), &inv_op) &&
+             ps_is_unary(inv_op, UnaryOp::InvLogit) &&
              m.in(inv_op, 0) == m.in(t_call, 0);
     };
 
@@ -3451,44 +3355,30 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
       }
     }
 
-    for (OpId oi : orig_ops) {
-      if (oi.v < moved_ops.size() && moved_ops[oi.v]) continue;
+    auto try_rewrite = [&](OpId oi) -> bool {
       const Op op = m.op(oi);
-      if (!is_fwd_kernel_call(m, op, OP_BINOMIAL_LPMF, 1, 1)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!is_fwd_kernel_call(m, op, OP_BINOMIAL_LPMF, 1, 1)) return false;
       const KernelSite old_site = m.sites[op.aux];
       const ValueId p = m.in(op, 0);
       const ValueId out = m.out(op, 0);
       const OpId inv_id = I.def(p);
       // Require len >= 32 so the runtime |eta| <= 12 guard + If region does
       // not add net overhead on small vectors (N = 12..28).
-      if (!inv_id.valid() || len(m, out) != 1 || len(m, p) < 32) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!inv_id.valid() || len(m, out) != 1 || len(m, p) < 32) return false;
       const Op inv_op = m.op(inv_id);
-      if (inv_op.kind != OpKind::Unary ||
-          (UnaryOp)inv_op.sub != UnaryOp::InvLogit || inv_op.n_in != 1 ||
-          inv_op.n_out != 1 || (inv_op.flags & kEffect)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!ps_is_unary(inv_op, UnaryOp::InvLogit) || inv_op.n_out != 1 ||
+          (inv_op.flags & kEffect))
+        return false;
       const ValueId eta = m.in(inv_op, 0);
-      if (!f64(m, eta) || len(m, eta) != len(m, p) || m.type(eta).rank > 1) {
-        new_ops.push_back(oi);
-        continue;
-      }
+      if (!f64(m, eta) || len(m, eta) != len(m, p) || m.type(eta).rank > 1)
+        return false;
       KernelSite logit_ks, orig_ks;
       if (!bind_kernel_site(OP_BINOMIAL_LOGIT_LPMF, old_site.variant,
                             {len(m, eta)}, 1, old_site.idata, nullptr,
                             &logit_ks) ||
           !bind_kernel_site(OP_BINOMIAL_LPMF, old_site.variant, {len(m, p)}, 1,
-                            old_site.idata, nullptr, &orig_ks)) {
-        new_ops.push_back(oi);
-        continue;
-      }
+                            old_site.idata, nullptr, &orig_ks))
+        return false;
 
       // Guard |eta[i]| <= 12.0 where inv_logit(eta) matches binomial_lpmf on
       // both lp (~1e-13) and gradient (~1.2e-12 with logistic_slope). Larger
@@ -3520,6 +3410,11 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx) {
       emit_guarded_if(m, then_id, else_id, std::move(eops), lp_else, cond, out,
                       new_ops);
       ++changed;
+      return true;
+    };
+    for (OpId oi : orig_ops) {
+      if (oi.v < moved_ops.size() && moved_ops[oi.v]) continue;
+      if (!try_rewrite(oi)) new_ops.push_back(oi);
     }
     reset_marked_keys(moved_ops, moved_keys);
     reset_marked_keys(local_ops, local_ops_keys);
@@ -3633,15 +3528,18 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
                  ? t.dims[0]
                  : 0;
     };
+    const auto const_pool_ptr = [&](ValueId v, int64_t n) -> const double* {
+      Op dop;
+      if (!ps_def_op(m, info, v, &dop) || dop.kind != OpKind::Const ||
+          dop.n_out != 1 || n <= 0 ||
+          (int64_t)dop.aux + n > (int64_t)m.pool.size())
+        return nullptr;
+      return m.pool.data() + dop.aux;
+    };
     const auto inspect_const_square = [&](ValueId v, int64_t n) -> MatProp {
       if (n <= 0 || n > 256) return kMatNone;
-      const OpId d = info.def(v);
-      if (!d.valid()) return kMatNone;
-      const Op dop = m.op(d);
-      if (dop.kind != OpKind::Const || dop.n_out != 1 ||
-          (int64_t)dop.aux + n * n > (int64_t)m.pool.size())
-        return kMatNone;
-      const double* p = m.pool.data() + dop.aux;
+      const double* p = const_pool_ptr(v, n * n);
+      if (!p) return kMatNone;
       bool exact_sym = true, lower = true, upper = true, diag = true,
            all_fin = true;
       for (int64_t j = 0; j < n && all_fin; ++j) {
@@ -3679,14 +3577,9 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     // entries finite) before omitting kMatTriNeedsCheck; value_never_inf does
     // not exclude NaN (e.g. Sin(NaN) or InvLogit(NaN)).
     const auto const_all_finite = [&](ValueId v) -> bool {
-      const OpId d = info.def(v);
-      if (!d.valid()) return false;
-      const Op dop = m.op(d);
       const int64_t n = len(m, v);
-      if (dop.kind != OpKind::Const || dop.n_out != 1 || n <= 0 ||
-          (int64_t)dop.aux + n > (int64_t)m.pool.size())
-        return false;
-      const double* p = m.pool.data() + dop.aux;
+      const double* p = const_pool_ptr(v, n);
+      if (!p) return false;
       for (int64_t i = 0; i < n; ++i)
         if (!std::isfinite(p[i])) return false;
       return true;
@@ -3701,13 +3594,9 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
       m.set_op_aux(oi, static_cast<uint32_t>(m.sites.size() - 1));
     };
     const auto is_transpose_of = [&](ValueId maybe_t, ValueId orig) -> bool {
-      const OpId tid = info.def(maybe_t);
-      if (!tid.valid()) return false;
-      const Op top = m.op(tid);
-      return top.kind == OpKind::CallKernel &&
-             (KernelCall)top.sub == KernelCall::Forward && top.n_in == 1 &&
-             top.aux < m.sites.size() &&
-             m.sites[top.aux].opcode == OP_TRANSPOSE && m.in(top, 0) == orig;
+      Op top;
+      return ps_def_op(m, info, maybe_t, &top) &&
+             ps_is_fwd_op(m, top, OP_TRANSPOSE, 1) && m.in(top, 0) == orig;
     };
 
     const auto set_fact = [&](ValueId v, int64_t n, MatProp p) {
