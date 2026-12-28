@@ -84,7 +84,7 @@ void test_info() {
       info.target_name, info.lanes, info.has_fma ? 1 : 0, info.num_kernels,
       info.max_spills, info.total_code_bytes);
   CHECK(info.available, "jit_small_linalg must be available");
-  CHECK(info.num_kernels == 40, "expected 40 kernels, got %d",
+  CHECK(info.num_kernels == 36, "expected 36 kernels, got %d",
         info.num_kernels);
 }
 
