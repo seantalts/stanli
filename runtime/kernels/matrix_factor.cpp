@@ -327,16 +327,11 @@ struct MurraySimd {
 #endif
 };
 
-[[gnu::cold, gnu::noinline]] void murray_fix_k4_in_order(
-    const double* __restrict W, const double* __restrict Lj, int64_t n,
-    int64_t k_hi, double* __restrict a) noexcept {
-  for (int m = 0; m < 4; ++m) {
-    if (!std::isfinite(a[m])) {
-      const int64_t pk = k_hi - 1 - m;
-      const int64_t pk1 = pk + 1;
-      a[m] = murray_dot_in_order(W + pk * n + pk1, Lj + pk1, n - pk1);
-    }
-  }
+[[gnu::cold, gnu::noinline]] double murray_fix_pivot_in_order(
+    const double* __restrict W, const double* __restrict Lt, int64_t n,
+    int64_t pk) noexcept {
+  const int64_t pk1 = pk + 1;
+  return murray_dot_in_order(W + pk * n + pk1, Lt + pk1, n - pk1);
 }
 
 [[gnu::always_inline]] inline void murray_dot_scale_vec(
@@ -533,23 +528,22 @@ void chol_bwd_murray_col(const double* __restrict L, const double* __restrict G,
       for (int t = 0; t < J; ++t) {
         const double* Lt = Lj0 + t * n;
         double* Wt = Wj0 + t * n;
-        for (int m = 1; m < 4; ++m)
+        for (int m = 0; m < 4; ++m) {
           for (int s = m - 1; s >= 0; --s) {
             const int64_t row = k_hi - 1 - s;
             const double ca = Wc[m][row];
             Wt[row] -= ca * r[m][t];
             a[m][t] += ca * Lt[row];
           }
-        double col_a[4] = {a[0][t], a[1][t], a[2][t], a[3][t]};
-        if (!std::isfinite((col_a[0] + col_a[1]) + (col_a[2] + col_a[3])))
-            [[unlikely]]
-          murray_fix_k4_in_order(W, Lt, n, k_hi, col_a);
-        for (int m = 0; m < 4; ++m)
+          const int64_t pk = k_hi - 1 - m;
+          double col_am = a[m][t];
+          if (!std::isfinite(col_am)) [[unlikely]]
+            col_am = murray_fix_pivot_in_order(W, Lt, n, pk);
           if (all_d_ok) [[likely]]
-            Wt[k_hi - 1 - m] -= col_a[m] + d_adj[m] * r[m][t];
+            Wt[pk] -= col_am + d_adj[m] * r[m][t];
           else
-            sub_diag(Wt[k_hi - 1 - m], col_a[m], r[m][t], d_adj[m], half_d[m],
-                     d_ok[m]);
+            sub_diag(Wt[pk], col_am, r[m][t], d_adj[m], half_d[m], d_ok[m]);
+        }
       }
     };
     const double* __restrict Lj = L;
