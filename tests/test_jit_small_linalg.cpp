@@ -642,14 +642,37 @@ void test_mnc_fwd(std::mt19937_64& rng) {
       }
     }
     (void)lp_full;
-    // Singular L with active L -> must return 1 for fallback.
+    // Singular L with active L -> must return 1 without clobbering scratch.
     MatD l_sing = L;
     l_sing(n - 1, n - 1) = 0.0;
-    std::vector<double> scratch(static_cast<size_t>(2 * n + n * n), 0.0);
-    double lp = 0.0;
+    std::vector<double> scratch(static_cast<size_t>(2 * n + n * n), -99.0);
+    double lp = -99.0;
     CHECK(sl::mnc_fwd(n, y.data(), mu.data(), l_sing.data(), 7u, false, true,
                       scratch.data(), &lp) == 1,
           "mnc_fwd singular L must return 1 n=%lld", static_cast<long long>(n));
+    CHECK(lp == -99.0, "mnc_fwd singular L must leave out_logp untouched");
+    for (double v : scratch)
+      CHECK(v == -99.0, "mnc_fwd singular L must leave scratch untouched");
+  }
+  // Finite logp but overflowing invL partial -> must return 1 without
+  // clobbering scratch or *out_logp.
+  {
+    VecD y = VecD::Zero(2);
+    VecD mu = VecD::Zero(2);
+    MatD l = MatD::Zero(2, 2);
+    l(0, 0) = 1e-200;
+    l(1, 0) = 1.0;
+    l(1, 1) = 1e-200;
+    std::vector<double> scratch(8, -99.0);
+    double lp = -99.0;
+    CHECK(sl::mnc_fwd(2, y.data(), mu.data(), l.data(), 7u, false, true,
+                      scratch.data(), &lp) == 1,
+          "mnc_fwd overflowing invL partial must return 1");
+    CHECK(lp == -99.0,
+          "mnc_fwd overflowing invL must leave out_logp untouched");
+    for (double v : scratch)
+      CHECK(v == -99.0,
+            "mnc_fwd overflowing invL must leave scratch untouched");
   }
   // Subnormal pivot guard: must fall back so Stan Math's reciprocal-first
   // arithmetic yields NaN rather than division yielding 0 and a finite logp.

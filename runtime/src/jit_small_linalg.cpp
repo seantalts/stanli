@@ -4,14 +4,11 @@
 // spd_solve_*_fwd, qr_solve_fwd) to veclift::blas::small, and keeps Stan-
 // specific reverse-mode AD pullbacks and multi_normal_cholesky_lpdf forward
 // + partials here so standalone veclift stays Stan-free.
-#include <stanli/block_math_prim.hpp>
 #include <stanli/jit_env.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/stanli_jit.h>
 
-#include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -43,8 +40,6 @@ bool jit_disabled_by_env() noexcept {
 #endif
 
 #ifdef STANLI_JIT_SMALL_AD_BACKEND
-
-constexpr double kNegLogSqrtTwoPi = -0.91893853320467274178032973640562;
 
 namespace mj = ::veclift;
 using namespace veclift::blas::small_ir;
@@ -797,66 +792,11 @@ int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
   if (jit_disabled_by_env()) return -1;
   if (n < 1 || n > 4 || !y || !mu || !l || !out_logp) return -1;
   if (record && !scratch) return -1;
-  double logp = propto ? 0.0 : kNegLogSqrtTwoPi * static_cast<double>(n);
   if (propto && mask == 0) {
-    *out_logp = logp;
+    *out_logp = 0.0;
     return 0;
   }
-  double h[4], s[4], invL[4][4]{};
-  for (int64_t i = 0; i < n; ++i) {
-    const double lii = l[i + i * n];
-    if (!std::isfinite(lii) || lii < 1e-300) return 1;
-    h[i] = y[i] - mu[i];
-  }
-  double quad = 0.0;
-  for (int64_t r = 0; r < n; ++r) {
-    double acc = h[r];
-    for (int64_t c = 0; c < r; ++c) acc -= l[r + c * n] * h[c];
-    h[r] = acc / l[r + r * n];
-    quad += h[r] * h[r];
-  }
-  if (!propto || (mask & 4u)) {
-    double log_det = 0.0;
-    for (int64_t i = 0; i < n; ++i)
-      log_det += block_math::log_scalar(l[i + i * n]);
-    logp -= log_det;
-  }
-  logp += -0.5 * quad;
-  if ((mask & 4u) && !std::isfinite(logp)) return 1;
-  if (record) {
-    for (int64_t i = 0; i < n; ++i) s[i] = h[i];
-    for (int64_t r = n - 1; r >= 0; --r) {
-      double acc = s[r];
-      for (int64_t c = r + 1; c < n; ++c) acc -= l[c + r * n] * s[c];
-      s[r] = acc / l[r + r * n];
-    }
-    for (int64_t i = 0; i < n; ++i) {
-      scratch[i] = (mask & 1u) ? -s[i] : 0.0;
-      scratch[n + i] = (mask & 2u) ? s[i] : 0.0;
-    }
-    if (mask & 4u) {
-      for (int64_t c = 0; c < n; ++c) {
-        invL[c][c] = 1.0 / l[c + c * n];
-        for (int64_t r = c + 1; r < n; ++r) {
-          double acc = 0.0;
-          for (int64_t p = c; p < r; ++p) acc += l[r + p * n] * invL[p][c];
-          invL[r][c] = (-acc) / l[r + r * n];
-        }
-      }
-      for (int64_t c = 0; c < n; ++c)
-        for (int64_t r = 0; r < n; ++r) {
-          const double pv = s[r] * h[c] - invL[c][r];
-          if (!std::isfinite(pv)) return 1;
-          scratch[2 * n + r + c * n] = pv;
-        }
-      for (int64_t i = 0; i < n; ++i)
-        if (!std::isfinite(s[i])) return 1;
-    } else {
-      std::fill_n(scratch + 2 * n, n * n, 0.0);
-    }
-  }
-  *out_logp = logp;
-  return 0;
+  return mnc_fwd_small(n, y, mu, l, mask, propto, record, scratch, out_logp);
 #else
   (void)n, (void)y, (void)mu, (void)l, (void)mask, (void)propto, (void)record;
   (void)scratch, (void)out_logp;

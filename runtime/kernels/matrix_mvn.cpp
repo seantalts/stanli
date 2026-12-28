@@ -4,7 +4,7 @@
 // matrix_fns.cpp; see matrix_fns_impl.hpp.
 #include "matrix_fns_impl.hpp"
 
-#include <stanli/block_math_prim.hpp>
+#include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/LDLT_factor.hpp>
 #include <stan/math/prim/fun/constants.hpp>
@@ -507,81 +507,6 @@ void mn_bwd(KernelCtx& ctx) { tail_density_bwd<3>(ctx); }
   return logp;
 }
 
-// The overload's arithmetic, with its temporaries in the scratch arena so
-// that no size allocates. The value takes two triangular solves whatever
-// the activity of L, and only L's partial forms the explicit inverse. The
-// partials start at zero and are updated with -= and +=, as the
-// propagator's are. scaled_diff feeds only the partials, so a value-only
-// call skips it.
-template <int N>
-inline bool mnc_fwd_small(const double* __restrict y,
-                          const double* __restrict mu,
-                          const double* __restrict l, unsigned mask,
-                          bool propto, bool record, double* __restrict scratch,
-                          double* out_logp) noexcept {
-  double L[N][N];
-  double h[N];
-  for (int c = 0; c < N; ++c)
-    for (int r = c; r < N; ++r) L[r][c] = l[r + c * N];
-  for (int i = 0; i < N; ++i) {
-    if (!std::isfinite(L[i][i]) || L[i][i] < 1e-300) return false;
-    h[i] = y[i] - mu[i];
-  }
-  for (int r = 0; r < N; ++r) {
-    double acc = h[r];
-    for (int c = 0; c < r; ++c) acc -= L[r][c] * h[c];
-    h[r] = acc / L[r][r];
-  }
-  double quad = 0.0;
-  for (int i = 0; i < N; ++i) quad += h[i] * h[i];
-  double logp = propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * N;
-  if (!propto || (mask & 4u)) {
-    double log_det = 0.0;
-    for (int i = 0; i < N; ++i) log_det += block_math::log_scalar(L[i][i]);
-    logp -= log_det;
-  }
-  logp += -0.5 * quad;
-  if ((mask & 4u) && !std::isfinite(logp)) return false;
-  if (record) {
-    double s[N];
-    for (int i = 0; i < N; ++i) s[i] = h[i];
-    for (int r = N - 1; r >= 0; --r) {
-      double acc = s[r];
-      for (int c = r + 1; c < N; ++c) acc -= L[c][r] * s[c];
-      s[r] = acc / L[r][r];
-    }
-    if (mask & 4u) {
-      double invL[N][N]{};
-      for (int c = 0; c < N; ++c) {
-        invL[c][c] = 1.0 / L[c][c];
-        for (int r = c + 1; r < N; ++r) {
-          double acc = 0.0;
-          for (int p = c; p < r; ++p) acc += L[r][p] * invL[p][c];
-          invL[r][c] = (-acc) / L[r][r];
-        }
-      }
-      double pbuf[N * N];
-      for (int c = 0; c < N; ++c)
-        for (int r = 0; r < N; ++r) {
-          const double pv = s[r] * h[c] - invL[c][r];
-          if (!std::isfinite(pv)) return false;
-          pbuf[r + c * N] = pv;
-        }
-      for (int i = 0; i < N; ++i)
-        if (!std::isfinite(s[i])) return false;
-      std::copy_n(pbuf, N * N, scratch + 2 * N);
-    } else {
-      std::fill_n(scratch + 2 * N, N * N, 0.0);
-    }
-    for (int i = 0; i < N; ++i) {
-      scratch[i] = (mask & 1u) ? -s[i] : 0.0;
-      scratch[N + i] = (mask & 2u) ? s[i] : 0.0;
-    }
-  }
-  *out_logp = logp;
-  return true;
-}
-
 double mnc_direct_fwd(KernelCtx& ctx, int64_t n) {
   static constexpr const char* function = "multi_normal_cholesky_lpdf";
   const DensityMode mode = density_mode(ctx);
@@ -633,34 +558,13 @@ double mnc_direct_fwd(KernelCtx& ctx, int64_t n) {
     return logp;
   }
 
-  // Register-resident unrolled multi_normal_cholesky fast path for n <= 4.
+  // Canonical straight-line multi_normal_cholesky fast path for n <= 4.
   if (n >= 1 && n <= 4) {
     double small_logp = 0.0;
-    const double* yp = ctx.in[0].data;
-    const double* mp = ctx.in[1].data;
-    const double* lp = ctx.in[2].data;
-    bool ok = false;
-    switch (n) {
-      case 1:
-        ok = mnc_fwd_small<1>(yp, mp, lp, mask, propto, record, ctx.scratch,
-                              &small_logp);
-        break;
-      case 2:
-        ok = mnc_fwd_small<2>(yp, mp, lp, mask, propto, record, ctx.scratch,
-                              &small_logp);
-        break;
-      case 3:
-        ok = mnc_fwd_small<3>(yp, mp, lp, mask, propto, record, ctx.scratch,
-                              &small_logp);
-        break;
-      case 4:
-        ok = mnc_fwd_small<4>(yp, mp, lp, mask, propto, record, ctx.scratch,
-                              &small_logp);
-        break;
-      default:
-        break;
-    }
-    if (ok) return small_logp;
+    if (jit_small_linalg::mnc_fwd_small(n, ctx.in[0].data, ctx.in[1].data,
+                                        ctx.in[2].data, mask, propto, record,
+                                        ctx.scratch, &small_logp) == 0)
+      return small_logp;
   }
 
   ScratchMark mark(ctx_scratch(ctx));

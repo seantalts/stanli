@@ -18,9 +18,12 @@
 // Deliberately NOT gated on STANLI_DISABLE_JIT so the StanLIR bytecode
 // interpreter and model JIT always execute identical matrix kernels.
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
+#include <stanli/block_math_prim.hpp>
 #include <stanli/stanli_jit.h>
 #include <veclift/blas.hpp>
 
@@ -122,12 +125,115 @@ int qr_solve_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
                  bool dividend_var, double* adj_a, int64_t ld_aa, double* adj_b,
                  int64_t ld_ab) noexcept;
 
+// Canonical single-vector multi_normal_cholesky_lpdf forward + scratch partials
+// for 1 <= n <= 4 (returns 0 on success, 1 to fall back on subnormal/non-finite
+// pivots or non-finite logp/partials without mutating scratch or *out_logp, and
+// -1 when n is outside [1, 4]). Pure portable C++; does not depend on the JIT.
+// Caller must already have validated y/mu/L sizes, mu finite, y not-NaN, and
+// !(propto && mask == 0).
+// Scratch layout when record is true: [d_y (n), d_mu (n), d_L (n*n)].
+namespace detail {
+
+// Matches stan::math::NEG_LOG_SQRT_TWO_PI (-std::log(root_two_pi)) bit-for-bit.
+constexpr double kNegLogSqrtTwoPi = -0.91893853320467274178032973640562;
+
+template <int N>
+inline int mnc_fwd_small_n(const double* __restrict y,
+                           const double* __restrict mu,
+                           const double* __restrict l, unsigned mask,
+                           bool propto, bool record, double* __restrict scratch,
+                           double* out_logp) noexcept {
+  double L[N][N];
+  double h[N];
+  for (int c = 0; c < N; ++c)
+    for (int r = c; r < N; ++r) L[r][c] = l[r + c * N];
+  for (int i = 0; i < N; ++i) {
+    if (!std::isfinite(L[i][i]) || L[i][i] < 1e-300) return 1;
+    h[i] = y[i] - mu[i];
+  }
+  for (int r = 0; r < N; ++r) {
+    double acc = h[r];
+    for (int c = 0; c < r; ++c) acc -= L[r][c] * h[c];
+    h[r] = acc / L[r][r];
+  }
+  double quad = 0.0;
+  for (int i = 0; i < N; ++i) quad += h[i] * h[i];
+  double logp = propto ? 0.0 : kNegLogSqrtTwoPi * N;
+  if (!propto || (mask & 4u)) {
+    double log_det = 0.0;
+    for (int i = 0; i < N; ++i) log_det += block_math::log_scalar(L[i][i]);
+    logp -= log_det;
+  }
+  logp += -0.5 * quad;
+  if ((mask & 4u) && !std::isfinite(logp)) return 1;
+  if (record) {
+    double s[N];
+    for (int i = 0; i < N; ++i) s[i] = h[i];
+    for (int r = N - 1; r >= 0; --r) {
+      double acc = s[r];
+      for (int c = r + 1; c < N; ++c) acc -= L[c][r] * s[c];
+      s[r] = acc / L[r][r];
+    }
+    if (mask & 4u) {
+      double invL[N][N]{};
+      for (int c = 0; c < N; ++c) {
+        invL[c][c] = 1.0 / L[c][c];
+        for (int r = c + 1; r < N; ++r) {
+          double acc = 0.0;
+          for (int p = c; p < r; ++p) acc += L[r][p] * invL[p][c];
+          invL[r][c] = (-acc) / L[r][r];
+        }
+      }
+      double pbuf[N * N];
+      for (int c = 0; c < N; ++c)
+        for (int r = 0; r < N; ++r) {
+          const double pv = s[r] * h[c] - invL[c][r];
+          if (!std::isfinite(pv)) return 1;
+          pbuf[r + c * N] = pv;
+        }
+      for (int i = 0; i < N; ++i)
+        if (!std::isfinite(s[i])) return 1;
+      std::copy_n(pbuf, N * N, scratch + 2 * N);
+    } else {
+      std::fill_n(scratch + 2 * N, N * N, 0.0);
+    }
+    for (int i = 0; i < N; ++i) {
+      scratch[i] = (mask & 1u) ? -s[i] : 0.0;
+      scratch[N + i] = (mask & 2u) ? s[i] : 0.0;
+    }
+  }
+  *out_logp = logp;
+  return 0;
+}
+
+}  // namespace detail
+
+inline int mnc_fwd_small(int64_t n, const double* y, const double* mu,
+                         const double* l, unsigned mask, bool propto,
+                         bool record, double* scratch,
+                         double* out_logp) noexcept {
+  switch (n) {
+    case 1:
+      return detail::mnc_fwd_small_n<1>(y, mu, l, mask, propto, record, scratch,
+                                        out_logp);
+    case 2:
+      return detail::mnc_fwd_small_n<2>(y, mu, l, mask, propto, record, scratch,
+                                        out_logp);
+    case 3:
+      return detail::mnc_fwd_small_n<3>(y, mu, l, mask, propto, record, scratch,
+                                        out_logp);
+    case 4:
+      return detail::mnc_fwd_small_n<4>(y, mu, l, mask, propto, record, scratch,
+                                        out_logp);
+    default:
+      return -1;
+  }
+}
+
 // Direct single-vector multi_normal_cholesky_lpdf forward + scratch partials
-// (1 <= n <= 4; returns -1 for n > 4):
-// Caller must already have validated y/mu/L sizes, mu finite, and y not-NaN.
-// Writes partials to scratch (layout: [d_y (n), d_mu (n), d_L (n*n)]) when
-// record is true, and returns logp in *out_logp. Returns 1 to fall back on
-// non-finite intermediates (so exact Stan Math Inf/NaN handling runs).
+// (1 <= n <= 4; returns -1 for n > 4 or when disabled by env/build):
+// Thin checked wrapper over mnc_fwd_small() that also handles null checks and
+// propto && mask == 0.
 int mnc_fwd(int64_t n, const double* y, const double* mu, const double* l,
             unsigned mask, bool propto, bool record, double* scratch,
             double* out_logp) noexcept;
