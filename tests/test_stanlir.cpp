@@ -6082,6 +6082,154 @@ void test_block_op_traits_and_plan() {
     }
   }
 
+  // 4b. Integer block ops (IAdd/ISub/IMul/INeg) match bitwise between scalar
+  //     and block interp/JIT across wrap-around, INT32_MIN/MAX, -0.0, and
+  //     fractional truncation (both unknown-range and proven-range fast paths).
+  {
+    constexpr int N = 70;
+    const double imin = (double)std::numeric_limits<int32_t>::min();
+    const double imax = (double)std::numeric_limits<int32_t>::max();
+    std::vector<double> xs(N, 1.0), ys(N, 1.0);
+    const std::vector<std::pair<double, double>> cases = {
+        {imax, 1.0},        {imin, -1.0},       {imax, imin},
+        {imin, imax},       {imin, 0.0},        {0.0, imin},
+        {-0.0, -0.0},       {-0.0, 0.0},        {0.0, -0.0},
+        {-0.0, -1.0},       {1.9, 2.7},         {-1.9, -0.9},
+        {65536.0, 65536.0}, {50000.0, 50000.0}, {-50000.0, 50000.0},
+        {imin, -1.0},       {imin, imin},       {imax, imax},
+        {-1.0, 0.0},
+    };
+    for (size_t k = 0; k < cases.size(); ++k) {
+      xs[k] = cases[k].first;
+      ys[k] = cases[k].second;
+      xs[N - 1 - (k % 6)] = cases[k].first;  // partial tail lanes
+      ys[N - 1 - (k % 6)] = cases[k].second;
+    }
+    std::vector<double> data(xs.begin(), xs.end());
+    data.insert(data.end(), ys.begin(), ys.end());
+
+    const auto run_iops = [&](const std::string& tag, auto&& emit_body,
+                              const std::vector<double>& d) {
+      std::vector<double> lp(2);
+      for (const bool block : {false, true}) {
+        auto M = std::make_unique<Model>();
+        Builder b(M->m);
+        M->lp = b.begin_function(FunctionRole::LogProb);
+        const ValueId dummy = b.param(Type::scalar());
+        const ValueId x = b.data(Type::vec(N), 0);
+        const ValueId y = b.data(Type::vec(N), N);
+        b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+                   [&](ValueId iv, const std::vector<ValueId>&) {
+                     b.target_add(b.binary(BinaryOp::Add, dummy,
+                                           emit_body(b, iv, b.extract(x, {iv}),
+                                                     b.extract(y, {iv}))));
+                     return std::vector<ValueId>{};
+                   });
+        if (block)
+          for (OpId oi : M->m.region(M->m.functions[M->lp].body).ops)
+            if (M->m.op(oi).kind == OpKind::For) M->m.or_op_law(oi, kForBlock);
+        lower_to_core(M->m);
+        layout_values(M->m);
+        const auto entries = plan_module_block_loops(M->m);
+        expect_true(tag + " plan_module_block_loops",
+                    block ? !entries.empty() : entries.empty());
+        const double th = 0.0;
+        auto r = runner(*M);
+        r->set_data(d.data());
+        lp[block] = r->forward_double(&th);
+        if (jit_available()) {
+          JitPolicy pol;
+          pol.mode = JitMode::Force;
+          JitEntries e;
+          e.fwd = M->lp;
+          auto code = JitRunner::compile(M->m, e, pol, tag.c_str());
+          expect_true(tag + " JIT compiles", code && code->compiled());
+          auto rj = runner(*M);
+          rj->set_jit(code);
+          rj->set_data(d.data());
+          const double lj = rj->forward_double(&th);
+          expect_true(tag + (block ? " block" : " scalar") + " lp interp==JIT",
+                      std::memcmp(&lj, &lp[block], sizeof(double)) == 0);
+        }
+      }
+      expect_true(tag + " block==scalar",
+                  std::memcmp(&lp[0], &lp[1], sizeof(double)) == 0);
+      return lp[1];
+    };
+
+    for (const BinaryOp bop :
+         {BinaryOp::IAdd, BinaryOp::ISub, BinaryOp::IMul}) {
+      const std::string tag = std::string("traits_iops ") + binary_op_name(bop);
+      run_iops(
+          tag,
+          [bop](Builder& b, ValueId iv, ValueId a, ValueId c) {
+            const ValueId r = b.binary(bop, a, c);
+            return b.binary(BinaryOp::Mul, r,
+                            b.cast(CastOp::ToF64, b.binary(BinaryOp::Add, iv,
+                                                           b.constant_i32(1))));
+          },
+          data);
+    }
+    run_iops(
+        "traits_iops INeg",
+        [](Builder& b, ValueId iv, ValueId a, ValueId) {
+          const ValueId r = b.unary(UnaryOp::INeg, a);
+          return b.binary(BinaryOp::Mul, r,
+                          b.cast(CastOp::ToF64, b.binary(BinaryOp::Add, iv,
+                                                         b.constant_i32(1))));
+        },
+        data);
+
+    // Check -0.0 -> +0.0 canonicalization directly via signbit.
+    std::vector<double> neg0_data(N, -0.0);
+    neg0_data.insert(neg0_data.end(), N, -0.0);
+    const auto check_pos0 = [&](const std::string& tag, auto&& fn) {
+      const double lp = run_iops(tag, fn, neg0_data);
+      expect_true(tag + " is +0.0", lp == 0.0 && !std::signbit(lp));
+    };
+    check_pos0("traits_iops IAdd neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId c) {
+                 return b.binary(BinaryOp::IAdd, a, c);
+               });
+    check_pos0("traits_iops ISub neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId c) {
+                 return b.binary(BinaryOp::ISub, a, c);
+               });
+    check_pos0("traits_iops IMul neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId c) {
+                 return b.binary(BinaryOp::IMul, a, c);
+               });
+    check_pos0("traits_iops INeg neg0",
+               [](Builder& b, ValueId, ValueId a, ValueId) {
+                 return b.unary(UnaryOp::INeg, a);
+               });
+
+    // Proven-range fast path (CheckIndex + CastI32 + Const + Select).
+    std::vector<double> idx_data(2 * N);
+    for (int k = 0; k < N; ++k) {
+      idx_data[k] = (double)(k % 61 + 1);
+      idx_data[N + k] = (double)(k % 17 + 1);
+    }
+    run_iops(
+        "traits_iops proven_range",
+        [](Builder& b, ValueId iv, ValueId a, ValueId c) {
+          const ValueId ca = b.cast(CastOp::ToI32, b.check_index(a, 61));
+          const ValueId cc = b.cast(CastOp::ToI32, b.check_index(c, 17));
+          const ValueId a0 = b.binary(BinaryOp::ISub, ca, b.constant_i32(1));
+          const ValueId m = b.binary(BinaryOp::IMul, a0, b.constant_i32(5));
+          const ValueId s = b.binary(BinaryOp::IAdd, m, cc);
+          const ValueId n = b.unary(UnaryOp::INeg, s);
+          const ValueId cond = b.cmp(CmpOp::Lt, cc, b.constant_i32(9));
+          return b.binary(
+              BinaryOp::Add,
+              b.binary(BinaryOp::Mul, b.select(cond, s, n),
+                       b.cast(CastOp::ToF64,
+                              b.binary(BinaryOp::Add, iv, b.constant_i32(1)))),
+              b.constant(0.0));
+        },
+        idx_data);
+  }
+
   // 5. Throwing / checked ops remain rejected by plan_block_loop.
   {
     auto build_for = [](auto&& emit_body) {
