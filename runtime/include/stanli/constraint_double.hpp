@@ -15,9 +15,20 @@ namespace stanli::constraint_double {
 
 inline double inv_sqrt_d(double x) { return 1.0 / std::sqrt(x); }
 
+template <typename LtMat, typename OutMat>
+inline void sym_lt_self_product(const LtMat& Lt, OutMat& out, Eigen::Index K,
+                                Eigen::Index J) {
+  for (Eigen::Index m = 0; m < K; ++m) {
+    const Eigen::Index k = (J < m + 1) ? J : m + 1;
+    out(m, m) = Lt.col(m).head(k).squaredNorm();
+    for (Eigen::Index n = m + 1; n < K; ++n)
+      out(n, m) = out(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
+  }
+}
+
 inline Eigen::MatrixXd multiply_lower_tri_self_transpose(
     const Eigen::MatrixXd& L) {
-  const int K = static_cast<int>(L.rows());
+  const Eigen::Index K = L.rows();
   if (K == 0) return L;
   if (K == 1) {
     Eigen::MatrixXd result(1, 1);
@@ -25,16 +36,9 @@ inline Eigen::MatrixXd multiply_lower_tri_self_transpose(
     result.coeffRef(0) = v * v;
     return result;
   }
-  const int J = static_cast<int>(L.cols());
   Eigen::MatrixXd LLt(K, K);
   const Eigen::MatrixXd Lt = L.transpose();
-  for (int m = 0; m < K; ++m) {
-    const int k = (J < m + 1) ? J : m + 1;
-    LLt(m, m) = Lt.col(m).head(k).squaredNorm();
-    for (int n = m + 1; n < K; ++n) {
-      LLt(n, m) = LLt(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
-    }
-  }
+  sym_lt_self_product(Lt, LLt, K, L.cols());
   return LLt;
 }
 
@@ -84,21 +88,23 @@ inline Eigen::MatrixXd read_corr_L(const Eigen::VectorXd& CPCs, size_t K) {
   return L;
 }
 
-inline Eigen::MatrixXd read_corr_L(const Eigen::VectorXd& CPCs, size_t K,
-                                   double& lp) {
-  if (K == 0) return {};
-  if (K == 1) return Eigen::MatrixXd::Identity(1, 1);
-
+inline double corr_L_log_jac(const double* z, size_t K) {
   size_t pos = 0;
   double acc = 0.0;
   for (size_t k = 1; k <= (K - 2); ++k) {
     for (size_t i = k + 1; i <= K; ++i) {
-      const double c = CPCs(static_cast<Eigen::Index>(pos));
+      const double c = z[pos++];
       acc += static_cast<double>(K - k - 1) * std::log1p(-(c * c));
-      ++pos;
     }
   }
-  lp += 0.5 * acc;
+  return 0.5 * acc;
+}
+
+inline Eigen::MatrixXd read_corr_L(const Eigen::VectorXd& CPCs, size_t K,
+                                   double& lp) {
+  if (K == 0) return {};
+  if (K == 1) return Eigen::MatrixXd::Identity(1, 1);
+  lp += corr_L_log_jac(CPCs.data(), K);
   return read_corr_L(CPCs, K);
 }
 
@@ -375,15 +381,12 @@ inline Eigen::VectorXd sum_to_zero_constrain_vec(const EigVec& y) {
   return z;
 }
 
-template <bool Free>
-inline Eigen::MatrixXd sum_to_zero_mat_impl(const Eigen::MatrixXd& in) {
-  if constexpr (Free)
-    stanli::checks::check_sum_to_zero("stan::math::sum_to_zero_free",
-                                      "sum_to_zero variable", in);
-  const Eigen::Index N = Free ? in.rows() - 1 : in.rows();
-  const Eigen::Index M = Free ? in.cols() - 1 : in.cols();
-  Eigen::MatrixXd out =
-      Free ? Eigen::MatrixXd::Zero(N, M) : Eigen::MatrixXd::Zero(N + 1, M + 1);
+inline Eigen::MatrixXd sum_to_zero_free_mat(const Eigen::MatrixXd& in) {
+  stanli::checks::check_sum_to_zero("stan::math::sum_to_zero_free",
+                                    "sum_to_zero variable", in);
+  const Eigen::Index N = in.rows() - 1;
+  const Eigen::Index M = in.cols() - 1;
+  Eigen::MatrixXd out = Eigen::MatrixXd::Zero(N, M);
   if (N == 0 || M == 0) return out;
   Eigen::VectorXd beta = Eigen::VectorXd::Zero(N);
   for (int j = static_cast<int>(M) - 1; j >= 0; --j) {
@@ -393,23 +396,12 @@ inline Eigen::MatrixXd sum_to_zero_mat_impl(const Eigen::MatrixXd& in) {
     for (int i = static_cast<int>(N) - 1; i >= 0; --i) {
       const double a_i = inv_sqrt_d((i + 1.0) * (i + 2.0));
       const double b_i = (i + 1.0) * a_i;
-      if constexpr (Free) {
-        const double alpha_plus_beta = in.coeff(i, j) + beta.coeff(i);
-        const double x_ij = (alpha_plus_beta + b_j * ax_previous) / (b_j * b_i);
-        out.coeffRef(i, j) = x_ij;
-        beta.coeffRef(i) += a_j * (b_i * x_ij - ax_previous);
-        ax_previous += a_i * x_ij;
-      } else {
-        const double b_i_x = b_i * in.coeff(i, j) - ax_previous;
-        const double z_ij = (b_j * b_i_x) - beta.coeff(i);
-        out.coeffRef(i, j) = z_ij;
-        beta.coeffRef(i) += a_j * b_i_x;
-        out.coeffRef(N, j) -= z_ij;
-        out.coeffRef(i, M) -= z_ij;
-        ax_previous += a_i * in.coeff(i, j);
-      }
+      const double alpha_plus_beta = in.coeff(i, j) + beta.coeff(i);
+      const double x_ij = (alpha_plus_beta + b_j * ax_previous) / (b_j * b_i);
+      out.coeffRef(i, j) = x_ij;
+      beta.coeffRef(i) += a_j * (b_i * x_ij - ax_previous);
+      ax_previous += a_i * x_ij;
     }
-    if constexpr (!Free) out.coeffRef(N, M) -= out.coeff(N, j);
   }
   return out;
 }
@@ -469,10 +461,6 @@ inline Eigen::VectorXd sum_to_zero_free_vec(const EigVec& z) {
     y.coeffRef(i) = (sum_w - z.coeff(i + 1)) * std::sqrt(n * (n + 1.0)) / n;
   }
   return y;
-}
-
-inline Eigen::MatrixXd sum_to_zero_free_mat(const Eigen::MatrixXd& z) {
-  return sum_to_zero_mat_impl<true>(z);
 }
 
 template <bool Column, typename EigMat>
@@ -667,16 +655,7 @@ inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
     for (Eigen::Index i = 0; i < k_choose_2; ++i)
       jac += std::log1p(-(z[i] * z[i]));
     *lp += jac;
-    size_t pos_c = 0;
-    double c_acc = 0.0;
-    for (size_t k = 1; k <= static_cast<size_t>(K - 2); ++k) {
-      for (size_t i = k + 1; i <= static_cast<size_t>(K); ++i) {
-        const double c = z[pos_c++];
-        c_acc += static_cast<double>(static_cast<size_t>(K) - k - 1) *
-                 std::log1p(-(c * c));
-      }
-    }
-    *lp += 0.5 * c_acc;
+    *lp += corr_L_log_jac(z, static_cast<size_t>(K));
   }
   std::fill_n(l_buf, static_cast<size_t>(K * K), 0.0);
   Eigen::Map<Eigen::MatrixXd> Lt(l_buf, K, K);
@@ -701,12 +680,7 @@ inline void corr_matrix_constrain_into(const double* y, Eigen::Index y_len,
   }
   Lt(K - 1, K - 1) = std::sqrt(acc[K - 2]);
   Eigen::Map<Eigen::MatrixXd> out_m(out, K, K);
-  for (Eigen::Index m = 0; m < K; ++m) {
-    const Eigen::Index k = m + 1;
-    out_m(m, m) = Lt.col(m).head(k).squaredNorm();
-    for (Eigen::Index n = m + 1; n < K; ++n)
-      out_m(n, m) = out_m(m, n) = Lt.col(m).head(k).dot(Lt.col(n).head(k));
-  }
+  sym_lt_self_product(Lt, out_m, K, K);
 }
 
 template <typename EigVec>

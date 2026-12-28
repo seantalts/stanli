@@ -635,47 +635,48 @@ inline void free_leaf_widths(CallableTransformKind kind, const Shape& s,
   *out_leaf = mat_out ? s.out_rows * s.out_cols : s.out_rows;
 }
 
-template <CallableTransformKind K, bool IsMatrix = false, typename Y,
+template <CallableTransformKind K, bool WithLp, bool IsMatrix, typename Y,
           typename Lp>
-inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
-                                 int64_t out_cols,
-                                 bool check_unit_vector_norm = true) {
+inline auto apply_constrain_leaf_impl(const Y& y, Lp& lp, int64_t out_rows,
+                                      int64_t out_cols,
+                                      bool check_unit_vector_norm) {
   // For double inputs, use pure-double constraint_double helpers so runtime
   // translation units do not pull <stan/math/prim/constraint/*.hpp>. For
   // autodiff Y, unqualified calls rely on argument-dependent lookup at the
   // point of instantiation (callers include <stan/math.hpp>).
   constexpr bool kIsDouble = std::is_same_v<typename Y::Scalar, double>;
+#define STANLI_LEAF_CALL(fn, ...)                      \
+  do {                                                 \
+    if constexpr (WithLp) {                            \
+      if constexpr (kIsDouble)                         \
+        return constraint_double::fn(__VA_ARGS__, lp); \
+      else                                             \
+        return fn(__VA_ARGS__, lp);                    \
+    } else {                                           \
+      if constexpr (kIsDouble)                         \
+        return constraint_double::fn(__VA_ARGS__);     \
+      else                                             \
+        return fn(__VA_ARGS__);                        \
+    }                                                  \
+  } while (0)
   if constexpr (K == CallableTransformKind::Simplex) {
-    if constexpr (kIsDouble)
-      return constraint_double::simplex_constrain(y, lp);
-    else
-      return simplex_constrain(y, lp);
+    STANLI_LEAF_CALL(simplex_constrain, y);
   } else if constexpr (K == CallableTransformKind::Ordered) {
-    if constexpr (kIsDouble)
-      return constraint_double::ordered_constrain(y, lp);
-    else
-      return ordered_constrain(y, lp);
+    STANLI_LEAF_CALL(ordered_constrain, y);
   } else if constexpr (K == CallableTransformKind::PositiveOrdered) {
-    if constexpr (kIsDouble)
-      return constraint_double::positive_ordered_constrain(y, lp);
-    else
-      return positive_ordered_constrain(y, lp);
+    STANLI_LEAF_CALL(positive_ordered_constrain, y);
   } else if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
-    if constexpr (kIsDouble)
-      return constraint_double::cholesky_corr_constrain(
-          y, static_cast<int>(out_rows), lp);
-    else
-      return cholesky_corr_constrain(y, static_cast<int>(out_rows), lp);
+    STANLI_LEAF_CALL(cholesky_corr_constrain, y, static_cast<int>(out_rows));
   } else if constexpr (K == CallableTransformKind::UnitVector) {
-    if constexpr (!kIsDouble) {
-      return unit_vector_constrain(y, lp);
-    } else {
+    if constexpr (WithLp && kIsDouble) {
       if (check_unit_vector_norm)
         return constraint_double::unit_vector_constrain(y, lp);
       stanli::checks::check_nonzero_size("unit_vector", "y", y);
       const double SN = y.squaredNorm();
       lp -= 0.5 * SN;
       return Eigen::VectorXd(y.array() / std::sqrt(SN));
+    } else {
+      STANLI_LEAF_CALL(unit_vector_constrain, y);
     }
   } else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
     // Volume preserving: intentionally leave lp untouched.
@@ -697,35 +698,29 @@ inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
     else
       return sum_to_zero_constrain(y);
   } else if constexpr (K == CallableTransformKind::StochasticColumn) {
-    if constexpr (kIsDouble)
-      return constraint_double::stochastic_column_constrain(y, lp);
-    else
-      return stochastic_column_constrain(y, lp);
+    STANLI_LEAF_CALL(stochastic_column_constrain, y);
   } else if constexpr (K == CallableTransformKind::StochasticRow) {
-    if constexpr (kIsDouble)
-      return constraint_double::stochastic_row_constrain(y, lp);
-    else
-      return stochastic_row_constrain(y, lp);
+    STANLI_LEAF_CALL(stochastic_row_constrain, y);
   } else if constexpr (K == CallableTransformKind::CorrMatrix) {
-    if constexpr (kIsDouble)
-      return constraint_double::corr_matrix_constrain(
-          y, static_cast<Eigen::Index>(out_rows), lp);
-    else
-      return corr_matrix_constrain(y, static_cast<Eigen::Index>(out_rows), lp);
+    STANLI_LEAF_CALL(corr_matrix_constrain, y,
+                     static_cast<Eigen::Index>(out_rows));
   } else if constexpr (K == CallableTransformKind::CovMatrix) {
-    if constexpr (kIsDouble)
-      return constraint_double::cov_matrix_constrain(
-          y, static_cast<Eigen::Index>(out_rows), lp);
-    else
-      return cov_matrix_constrain(y, static_cast<Eigen::Index>(out_rows), lp);
+    STANLI_LEAF_CALL(cov_matrix_constrain, y,
+                     static_cast<Eigen::Index>(out_rows));
   } else {
-    if constexpr (kIsDouble)
-      return constraint_double::cholesky_factor_constrain(
-          y, static_cast<int>(out_rows), static_cast<int>(out_cols), lp);
-    else
-      return cholesky_factor_constrain(y, static_cast<int>(out_rows),
-                                       static_cast<int>(out_cols), lp);
+    STANLI_LEAF_CALL(cholesky_factor_constrain, y, static_cast<int>(out_rows),
+                     static_cast<int>(out_cols));
   }
+#undef STANLI_LEAF_CALL
+}
+
+template <CallableTransformKind K, bool IsMatrix = false, typename Y,
+          typename Lp>
+inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
+                                 int64_t out_cols,
+                                 bool check_unit_vector_norm = true) {
+  return apply_constrain_leaf_impl<K, true, IsMatrix>(y, lp, out_rows, out_cols,
+                                                      check_unit_vector_norm);
 }
 
 // The same transforms through stan-math's overloads that take no log-density
@@ -735,79 +730,9 @@ inline auto apply_constrain_leaf(const Y& y, Lp& lp, int64_t out_rows,
 template <CallableTransformKind K, bool IsMatrix = false, typename Y>
 inline auto apply_constrain_value_leaf(const Y& y, int64_t out_rows,
                                        int64_t out_cols) {
-  // Same dispatch as apply_constrain_leaf.
-  constexpr bool kIsDouble = std::is_same_v<typename Y::Scalar, double>;
-  if constexpr (K == CallableTransformKind::Simplex) {
-    if constexpr (kIsDouble)
-      return constraint_double::simplex_constrain(y);
-    else
-      return simplex_constrain(y);
-  } else if constexpr (K == CallableTransformKind::Ordered) {
-    if constexpr (kIsDouble)
-      return constraint_double::ordered_constrain(y);
-    else
-      return ordered_constrain(y);
-  } else if constexpr (K == CallableTransformKind::PositiveOrdered) {
-    if constexpr (kIsDouble)
-      return constraint_double::positive_ordered_constrain(y);
-    else
-      return positive_ordered_constrain(y);
-  } else if constexpr (K == CallableTransformKind::CholeskyFactorCorr) {
-    if constexpr (kIsDouble)
-      return constraint_double::cholesky_corr_constrain(
-          y, static_cast<int>(out_rows));
-    else
-      return cholesky_corr_constrain(y, static_cast<int>(out_rows));
-  } else if constexpr (K == CallableTransformKind::UnitVector) {
-    if constexpr (kIsDouble)
-      return constraint_double::unit_vector_constrain(y);
-    else
-      return unit_vector_constrain(y);
-  } else if constexpr (K == CallableTransformKind::SumToZero && IsMatrix) {
-    // See apply_constrain_leaf: an empty input gives the full zero matrix.
-    using Mat =
-        Eigen::Matrix<typename Y::Scalar, Eigen::Dynamic, Eigen::Dynamic>;
-    if (y.rows() == 0 || y.cols() == 0)
-      return Mat(Mat::Zero(out_rows, out_cols));
-    if constexpr (kIsDouble)
-      return constraint_double::sum_to_zero_constrain_mat(Mat(y));
-    else
-      return Mat(sum_to_zero_constrain(y));
-  } else if constexpr (K == CallableTransformKind::SumToZero) {
-    if constexpr (kIsDouble)
-      return constraint_double::sum_to_zero_constrain_vec(y);
-    else
-      return sum_to_zero_constrain(y);
-  } else if constexpr (K == CallableTransformKind::StochasticColumn) {
-    if constexpr (kIsDouble)
-      return constraint_double::stochastic_column_constrain(y);
-    else
-      return stochastic_column_constrain(y);
-  } else if constexpr (K == CallableTransformKind::StochasticRow) {
-    if constexpr (kIsDouble)
-      return constraint_double::stochastic_row_constrain(y);
-    else
-      return stochastic_row_constrain(y);
-  } else if constexpr (K == CallableTransformKind::CorrMatrix) {
-    if constexpr (kIsDouble)
-      return constraint_double::corr_matrix_constrain(
-          y, static_cast<Eigen::Index>(out_rows));
-    else
-      return corr_matrix_constrain(y, static_cast<Eigen::Index>(out_rows));
-  } else if constexpr (K == CallableTransformKind::CovMatrix) {
-    if constexpr (kIsDouble)
-      return constraint_double::cov_matrix_constrain(
-          y, static_cast<Eigen::Index>(out_rows));
-    else
-      return cov_matrix_constrain(y, static_cast<Eigen::Index>(out_rows));
-  } else {
-    if constexpr (kIsDouble)
-      return constraint_double::cholesky_factor_constrain(
-          y, static_cast<int>(out_rows), static_cast<int>(out_cols));
-    else
-      return cholesky_factor_constrain(y, static_cast<int>(out_rows),
-                                       static_cast<int>(out_cols));
-  }
+  int unused_lp = 0;
+  return apply_constrain_leaf_impl<K, false, IsMatrix>(y, unused_lp, out_rows,
+                                                       out_cols, true);
 }
 
 // WithJacobian selects the overloads that add the Jacobian to *lp. Without
@@ -930,81 +855,59 @@ inline void unconstrain_span(CallableTransformKind kind, const Shape& s,
       return Mat(Eigen::Map<const Mat>(input, s.in_rows, s.in_cols));
     };
     constexpr bool kIsDouble = std::is_same_v<T, double>;
+#define STANLI_UNCONSTRAIN_CALL(OutT, d_fn, a_fn, arg) \
+  do {                                                 \
+    if constexpr (kIsDouble)                           \
+      store(OutT(constraint_double::d_fn(arg)));       \
+    else                                               \
+      store(OutT(a_fn(arg)));                          \
+  } while (0)
     switch (kind) {
       case CallableTransformKind::Ordered:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::ordered_free(vec())));
-        else
-          store(Vec(ordered_free(vec())));
+        STANLI_UNCONSTRAIN_CALL(Vec, ordered_free, ordered_free, vec());
         break;
       case CallableTransformKind::PositiveOrdered:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::positive_ordered_free(vec())));
-        else
-          store(Vec(positive_ordered_free(vec())));
+        STANLI_UNCONSTRAIN_CALL(Vec, positive_ordered_free,
+                                positive_ordered_free, vec());
         break;
       case CallableTransformKind::Simplex:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::simplex_free(vec())));
-        else
-          store(Vec(simplex_free(vec())));
+        STANLI_UNCONSTRAIN_CALL(Vec, simplex_free, simplex_free, vec());
         break;
       case CallableTransformKind::UnitVector:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::unit_vector_free(vec())));
-        else
-          store(Vec(unit_vector_free(vec())));
+        STANLI_UNCONSTRAIN_CALL(Vec, unit_vector_free, unit_vector_free, vec());
         break;
       case CallableTransformKind::SumToZero:
-        if (s.is_matrix) {
-          if constexpr (kIsDouble)
-            store(Mat(constraint_double::sum_to_zero_free_mat(mat())));
-          else
-            store(Mat(sum_to_zero_free(mat())));
-        } else {
-          if constexpr (kIsDouble)
-            store(Vec(constraint_double::sum_to_zero_free_vec(Vec(vec()))));
-          else
-            store(Vec(sum_to_zero_free(Vec(vec()))));
-        }
+        if (s.is_matrix)
+          STANLI_UNCONSTRAIN_CALL(Mat, sum_to_zero_free_mat, sum_to_zero_free,
+                                  mat());
+        else
+          STANLI_UNCONSTRAIN_CALL(Vec, sum_to_zero_free_vec, sum_to_zero_free,
+                                  Vec(vec()));
         break;
       case CallableTransformKind::StochasticColumn:
-        if constexpr (kIsDouble)
-          store(Mat(constraint_double::stochastic_column_free(mat())));
-        else
-          store(Mat(stochastic_column_free(mat())));
+        STANLI_UNCONSTRAIN_CALL(Mat, stochastic_column_free,
+                                stochastic_column_free, mat());
         break;
       case CallableTransformKind::StochasticRow:
-        if constexpr (kIsDouble)
-          store(Mat(constraint_double::stochastic_row_free(mat())));
-        else
-          store(Mat(stochastic_row_free(mat())));
+        STANLI_UNCONSTRAIN_CALL(Mat, stochastic_row_free, stochastic_row_free,
+                                mat());
         break;
       case CallableTransformKind::CholeskyFactorCorr:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::cholesky_corr_free(mat())));
-        else
-          store(Vec(cholesky_corr_free(mat())));
+        STANLI_UNCONSTRAIN_CALL(Vec, cholesky_corr_free, cholesky_corr_free,
+                                mat());
         break;
       case CallableTransformKind::CorrMatrix:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::corr_matrix_free(mat())));
-        else
-          store(Vec(corr_matrix_free(mat())));
+        STANLI_UNCONSTRAIN_CALL(Vec, corr_matrix_free, corr_matrix_free, mat());
         break;
       case CallableTransformKind::CovMatrix:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::cov_matrix_free(mat())));
-        else
-          store(Vec(cov_matrix_free(mat())));
+        STANLI_UNCONSTRAIN_CALL(Vec, cov_matrix_free, cov_matrix_free, mat());
         break;
       default:
-        if constexpr (kIsDouble)
-          store(Vec(constraint_double::cholesky_factor_free(mat())));
-        else
-          store(Vec(cholesky_factor_free(mat())));
+        STANLI_UNCONSTRAIN_CALL(Vec, cholesky_factor_free, cholesky_factor_free,
+                                mat());
         break;
     }
+#undef STANLI_UNCONSTRAIN_CALL
   }
   if (overlaps) std::copy(staged.begin(), staged.end(), out);
 }

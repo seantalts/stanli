@@ -110,12 +110,18 @@ inline void pipe_in(std::stringstream& ss, const Arg0& arg0,
   pipe_in(ss, args...);
 }
 
+template <typename Exc, typename... Args>
+[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_msg(
+    const Args&... args) {
+  std::stringstream ss;
+  pipe_in(ss, args...);
+  throw Exc(ss.str());
+}
+
 template <typename... Args>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void
 elementwise_throw_domain_error(const Args&... args) {
-  std::stringstream ss;
-  pipe_in(ss, args...);
-  throw std::domain_error(ss.str());
+  throw_msg<std::domain_error>(args...);
 }
 
 inline std::string make_iter_name(const char* name) {
@@ -193,76 +199,63 @@ namespace detail {
 
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_positive_size(
     const char* function, const char* name, const char* expr, int size) {
-  std::stringstream msg;
-  msg << "; dimension size expression = " << expr;
-  const std::string msg_str = msg.str();
-  invalid_argument(function, name, size, "must have a positive size, but is ",
-                   msg_str.c_str());
+  throw_msg<std::invalid_argument>(function, ": ", name,
+                                   " must have a positive size, but is ", size,
+                                   "; dimension size expression = ", expr);
 }
 
 template <typename T_size1, typename T_size2>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_size_match(
     const char* function, const char* name_i, T_size1 i, const char* name_j,
     T_size2 j) {
-  std::ostringstream msg;
-  msg << ") and " << name_j << " (" << j << ") must match in size";
-  const std::string msg_str = msg.str();
-  invalid_argument(function, name_i, i, "(", msg_str.c_str());
+  throw_msg<std::invalid_argument>(function, ": ", name_i, " (", i, ") and ",
+                                   name_j, " (", j, ") must match in size");
 }
 
 template <typename T_size1, typename T_size2>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_size_match_expr(
     const char* function, const char* expr_i, const char* name_i, T_size1 i,
     const char* expr_j, const char* name_j, T_size2 j) {
-  std::ostringstream updated_name;
-  updated_name << expr_i << name_i;
-  const std::string updated_name_str = updated_name.str();
-  std::ostringstream msg;
-  msg << ") and " << expr_j << name_j << " (" << j << ") must match in size";
-  const std::string msg_str = msg.str();
-  invalid_argument(function, updated_name_str.c_str(), i, "(", msg_str.c_str());
+  throw_msg<std::invalid_argument>(function, ": ", expr_i, name_i, " (", i,
+                                   ") and ", expr_j, name_j, " (", j,
+                                   ") must match in size");
 }
 
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_consistent_size(
     const char* function, const char* name, size_t actual, size_t expected) {
-  std::stringstream msg;
-  msg << ", expecting dimension = " << expected
-      << "; a function was called with arguments of different scalar, "
-         "array, vector, or matrix types, and they were not consistently "
-         "sized;  all arguments must be scalars or multidimensional values "
-         "of the same shape.";
-  const std::string msg_str = msg.str();
-  invalid_argument(function, name, actual, "has dimension = ", msg_str.c_str());
+  throw_msg<std::invalid_argument>(
+      function, ": ", name, " has dimension = ", actual,
+      ", expecting dimension = ", expected,
+      "; a function was called with arguments of different scalar, "
+      "array, vector, or matrix types, and they were not consistently "
+      "sized;  all arguments must be scalars or multidimensional values "
+      "of the same shape.");
 }
 
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_consistent_sizes(
     const char* function, const char* name1, size_t size_x1, const char* name2,
     size_t size_x2) {
-  std::stringstream msg;
-  msg << ", but " << name2 << " has size " << size_x2
-      << "; and they must be the same size.";
-  const std::string msg_str = msg.str();
-  invalid_argument(function, name1, size_x1, "has size = ", msg_str.c_str());
+  throw_msg<std::invalid_argument>(
+      function, ": ", name1, " has size = ", size_x1, ", but ", name2,
+      " has size ", size_x2, "; and they must be the same size.");
 }
 
 template <typename T_y, typename T_lo, typename T_hi>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_bounded_vec(
     const char* function, const char* name, const T_y& y, size_t n,
     const T_lo& lo, const T_hi& hi) {
-  std::stringstream msg;
-  msg << ", but must be in the interval [" << lo << ", " << hi << "]";
-  const std::string msg_str = msg.str();
-  throw_domain_error_vec(function, name, y, n, "is ", msg_str.c_str());
+  throw_msg<std::domain_error>(
+      function, ": ", name, "[", n + kErrorIndex, "] is ", seq_get(y, n),
+      ", but must be in the interval [", lo, ", ", hi, "]");
 }
 
 template <typename T_y, typename T_lo, typename T_hi>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_bounded_scalar(
     const char* function, const char* name, const T_y& y, const T_lo& lo,
     const T_hi& hi) {
-  std::stringstream msg;
-  msg << ", but must be in the interval [" << lo << ", " << hi << "]";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, y, "is ", msg_str.c_str());
+  throw_msg<std::domain_error>(function, ": ", name, " is ", y,
+                               ", but must be in the interval [", lo, ", ", hi,
+                               "]");
 }
 
 template <typename T_yv, typename T_bv, typename... Ixs>
@@ -279,157 +272,85 @@ template <typename T_yv, typename T_bv, typename... Ixs>
     const char* error_msg) {
   std::stringstream msg;
   msg << "; index position = " << nested_level;
-  const std::string msg_str = msg.str();
-  out_of_range(function, max, index, msg_str.c_str(), error_msg);
+  out_of_range(function, max, index, msg.str().c_str(), error_msg);
 }
 
 template <typename T_v>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_lower_triangular(
     const char* function, const char* name, Eigen::Index m, Eigen::Index n,
     const T_v& v) {
-  std::stringstream msg;
-  msg << "is not lower triangular; " << name << "[" << (kErrorIndex + m) << ","
-      << (kErrorIndex + n) << "]=";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, v, msg_str.c_str());
+  throw_msg<std::domain_error>(function, ": ", name,
+                               " is not lower triangular; ", name, "[",
+                               kErrorIndex + m, ",", kErrorIndex + n, "]=", v);
 }
 
 template <typename T_v1, typename T_v2>
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_symmetric(
     const char* function, const char* name, Eigen::Index m, Eigen::Index n,
     const T_v1& v1, const T_v2& v2) {
-  std::ostringstream msg1;
-  msg1 << "is not symmetric. " << name << "[" << (kErrorIndex + m) << ","
-       << (kErrorIndex + n) << "] = ";
-  const std::string msg1_str = msg1.str();
-  std::ostringstream msg2;
-  msg2 << ", but " << name << "[" << (kErrorIndex + n) << ","
-       << (kErrorIndex + m) << "] = " << v2;
-  const std::string msg2_str = msg2.str();
-  throw_domain_error(function, name, v1, msg1_str.c_str(), msg2_str.c_str());
+  throw_msg<std::domain_error>(function, ": ", name, " is not symmetric. ",
+                               name, "[", kErrorIndex + m, ",", kErrorIndex + n,
+                               "] = ", v1, ", but ", name, "[", kErrorIndex + n,
+                               ",", kErrorIndex + m, "] = ", v2);
 }
 
 template <typename T_v>
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_sorted(
-    const char* function, const char* name, size_t n, const T_v& cur,
-    const T_v& prev) {
-  std::ostringstream msg1;
-  msg1 << "is not a valid sorted vector. The element at " << (kErrorIndex + n)
-       << " is ";
-  const std::string msg1_str = msg1.str();
-  std::ostringstream msg2;
-  msg2 << ", but should be greater than or equal to the previous element, "
-       << prev;
-  const std::string msg2_str = msg2.str();
-  throw_domain_error(function, name, cur, msg1_str.c_str(), msg2_str.c_str());
-}
-
-template <typename T_v>
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_ordered(
-    const char* function, const char* name, size_t n, const T_v& cur,
-    const T_v& prev) {
-  std::ostringstream msg1;
-  msg1 << "is not a valid ordered vector. The element at " << (kErrorIndex + n)
-       << " is ";
-  const std::string msg1_str = msg1.str();
-  std::ostringstream msg2;
-  msg2 << ", but should be greater than the previous element, " << prev;
-  const std::string msg2_str = msg2.str();
-  throw_domain_error(function, name, cur, msg1_str.c_str(), msg2_str.c_str());
+[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_order_violation(
+    const char* kind, const char* cmp, const char* function, const char* name,
+    size_t n, const T_v& cur, const T_v& prev) {
+  throw_msg<std::domain_error>(function, ": ", name, " is not a valid ", kind,
+                               " vector. The element at ", kErrorIndex + n,
+                               " is ", cur, ", but should be ", cmp,
+                               " the previous element, ", prev);
 }
 
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_positive_ordered(
     const char* function, const char* name, double y0) {
-  std::ostringstream msg;
-  msg << "is not a valid positive_ordered vector. The element at "
-      << kErrorIndex << " is ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, y0, msg_str.c_str(),
-                     ", but should be positive.");
+  throw_msg<std::domain_error>(function, ": ", name,
+                               " is not a valid positive_ordered vector. The "
+                               "element at ",
+                               kErrorIndex, " is ", y0,
+                               ", but should be positive.");
 }
 
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_simplex_sum(
-    const char* function, const char* name, double sum) {
+template <typename... LabelArgs>
+[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_sum_check(
+    const char* function, const char* name, const char* desc, double sum,
+    double target, const LabelArgs&... label) {
   std::stringstream msg;
-  msg << "is not a valid simplex.";
+  msg << function << ": " << name << " " << desc;
   msg.precision(10);
-  msg << " sum(" << name << ") = " << sum << ", but should be ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, 1.0, msg_str.c_str());
+  msg << " sum(" << name;
+  pipe_in(msg, label...);
+  msg << ") = " << sum << ", but should be ";
+  msg.precision(6);
+  msg << target;
+  throw std::domain_error(msg.str());
 }
 
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_simplex_neg(
     const char* function, const char* name, Eigen::Index n, double v) {
-  std::ostringstream msg;
-  msg << "is not a valid simplex. " << name << "[" << (n + kErrorIndex)
-      << "] = ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, v, msg_str.c_str(),
-                     ", but should be greater than or equal to 0");
+  throw_msg<std::domain_error>(
+      function, ": ", name, " is not a valid simplex. ", name, "[",
+      n + kErrorIndex, "] = ", v, ", but should be greater than or equal to 0");
 }
 
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_sum_to_zero(
-    const char* function, const char* name, double sum) {
-  std::stringstream msg;
-  msg << "does not sum to zero.";
-  msg.precision(10);
-  msg << " sum(" << name << ") = " << sum << ", but should be ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, 0.0, msg_str.c_str());
-}
-
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_stochastic_col_neg(
-    const char* function, const char* name, Eigen::Index i, double v) {
-  // Matches Stan Math's check_stochastic_column message verbatim.
-  std::ostringstream msg;
-  msg << "is not a valid column stochastic matrix. " << name << "["
-      << (i + kErrorIndex) << ", " << (i + kErrorIndex) << "] = ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, v, msg_str.c_str(),
-                     ", but should be greater than or equal to 0");
-}
-
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_stochastic_col_sum(
-    const char* function, const char* name, Eigen::Index j, double vec_sum) {
-  std::stringstream msg;
-  msg << "is not a valid column stochastic matrix.";
-  msg.precision(10);
-  msg << " sum(" << name << "[:, " << (j + kErrorIndex) << "]) = " << vec_sum
-      << ", but should be ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, 1.0, msg_str.c_str());
-}
-
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_stochastic_row_neg(
-    const char* function, const char* name, Eigen::Index i, double v) {
-  // Matches Stan Math's check_stochastic_row message verbatim.
-  std::ostringstream msg;
-  msg << "is not a valid row stochastic matrix. " << name << "["
-      << (i + kErrorIndex) << ", " << (i + kErrorIndex) << "] = ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, v, msg_str.c_str(),
-                     ", but should be greater than or equal to 0");
-}
-
-[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_stochastic_row_sum(
-    const char* function, const char* name, Eigen::Index i, double vec_sum) {
-  std::stringstream msg;
-  msg << "is not a valid row stochastic matrix.";
-  msg.precision(10);
-  msg << " sum(" << name << "[" << (i + kErrorIndex) << ",:]) = " << vec_sum
-      << ", but should be ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, 1.0, msg_str.c_str());
+[[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_stochastic_neg(
+    const char* kind, const char* function, const char* name, Eigen::Index i,
+    double v) {
+  // Matches Stan Math's check_stochastic_{column,row} message verbatim.
+  throw_msg<std::domain_error>(
+      function, ": ", name, " is not a valid ", kind, " stochastic matrix. ",
+      name, "[", i + kErrorIndex, ", ", i + kErrorIndex, "] = ", v,
+      ", but should be greater than or equal to 0");
 }
 
 [[noreturn]] STANLI_CHECKS_COLD_NOINLINE inline void throw_corr_matrix_diag(
     const char* function, const char* name, Eigen::Index k, double d) {
-  std::ostringstream msg;
-  msg << "is not a valid correlation matrix. " << name << "("
-      << (kErrorIndex + k) << "," << (kErrorIndex + k) << ") is ";
-  const std::string msg_str = msg.str();
-  throw_domain_error(function, name, d, msg_str.c_str(),
-                     ", but should be near 1.0");
+  throw_msg<std::domain_error>(function, ": ", name,
+                               " is not a valid correlation matrix. ", name,
+                               "(", kErrorIndex + k, ",", kErrorIndex + k,
+                               ") is ", d, ", but should be near 1.0");
 }
 
 }  // namespace detail
@@ -815,7 +736,8 @@ inline void check_sorted(const char* function, const char* name, const T& y) {
     const auto cur = detail::seq_get(y, n);
     const auto prev = detail::seq_get(y, n - 1);
     if (STANLI_CHECKS_UNLIKELY(!(cur >= prev))) {
-      detail::throw_sorted(function, name, n, cur, prev);
+      detail::throw_order_violation("sorted", "greater than or equal to",
+                                    function, name, n, cur, prev);
     }
   }
 }
@@ -833,7 +755,8 @@ inline void check_ordered(const char* function, const char* name, const T& y) {
       const auto cur = detail::seq_get(y, n);
       const auto prev = detail::seq_get(y, n - 1);
       if (STANLI_CHECKS_UNLIKELY(!(cur > prev))) {
-        detail::throw_ordered(function, name, n, cur, prev);
+        detail::throw_order_violation("ordered", "greater than", function, name,
+                                      n, cur, prev);
       }
     }
   }
@@ -870,7 +793,8 @@ inline void check_simplex(const char* function, const char* name,
     const double sum = static_cast<double>(theta.sum());
     if (STANLI_CHECKS_UNLIKELY(
             !(std::fabs(1.0 - sum) <= kConstraintTolerance))) {
-      detail::throw_simplex_sum(function, name, sum);
+      detail::throw_sum_check(function, name, "is not a valid simplex.", sum,
+                              1.0);
     }
     for (Eigen::Index n = 0; n < theta.size(); ++n) {
       const double v = detail::scalar_val(theta.coeff(n));
@@ -914,7 +838,48 @@ inline void check_sum_to_zero(const char* function, const char* name,
     check_nonzero_size(function, name, theta);
     const double sum = static_cast<double>(theta.sum());
     if (STANLI_CHECKS_UNLIKELY(!(std::fabs(sum) <= kConstraintTolerance))) {
-      detail::throw_sum_to_zero(function, name, sum);
+      detail::throw_sum_check(function, name, "does not sum to zero.", sum,
+                              0.0);
+    }
+  }
+}
+
+template <bool Column, typename T>
+inline void check_stochastic_impl(const char* function, const char* name,
+                                  const T& theta) {
+  if constexpr (detail::is_std_vector_v<T>) {
+    for (size_t i = 0; i < theta.size(); ++i) {
+      check_stochastic_impl<Column>(
+          function, detail::make_iter_name(name, i).c_str(), theta[i]);
+    }
+  } else {
+    check_nonzero_size(function, name, theta);
+    constexpr const char* kKind = Column ? "column" : "row";
+    constexpr const char* kDesc =
+        Column ? "is not a valid column stochastic matrix."
+               : "is not a valid row stochastic matrix.";
+    const Eigen::Index outer = Column ? theta.cols() : theta.rows();
+    const Eigen::Index inner = Column ? theta.rows() : theta.cols();
+    for (Eigen::Index o = 0; o < outer; ++o) {
+      double vec_sum = 0.0;
+      for (Eigen::Index k = 0; k < inner; ++k) {
+        const Eigen::Index r = Column ? k : o;
+        const Eigen::Index c = Column ? o : k;
+        const double v = detail::scalar_val(theta.coeff(r, c));
+        if (STANLI_CHECKS_UNLIKELY(!(v >= 0.0))) {
+          detail::throw_stochastic_neg(kKind, function, name, r, v);
+        }
+        vec_sum += v;
+      }
+      if (STANLI_CHECKS_UNLIKELY(
+              !(std::fabs(1.0 - vec_sum) <= kConstraintTolerance))) {
+        if constexpr (Column)
+          detail::throw_sum_check(function, name, kDesc, vec_sum, 1.0, "[:, ",
+                                  o + kErrorIndex, "]");
+        else
+          detail::throw_sum_check(function, name, kDesc, vec_sum, 1.0, "[",
+                                  o + kErrorIndex, ",:]");
+      }
     }
   }
 }
@@ -922,92 +887,48 @@ inline void check_sum_to_zero(const char* function, const char* name,
 template <typename T>
 inline void check_stochastic_column(const char* function, const char* name,
                                     const T& theta) {
-  if constexpr (detail::is_std_vector_v<T>) {
-    for (size_t i = 0; i < theta.size(); ++i) {
-      check_stochastic_column(function, detail::make_iter_name(name, i).c_str(),
-                              theta[i]);
-    }
-  } else {
-    check_nonzero_size(function, name, theta);
-    for (Eigen::Index j = 0; j < theta.cols(); ++j) {
-      double vec_sum = 0.0;
-      for (Eigen::Index i = 0; i < theta.rows(); ++i) {
-        const double v = detail::scalar_val(theta.coeff(i, j));
-        if (STANLI_CHECKS_UNLIKELY(!(v >= 0.0))) {
-          detail::throw_stochastic_col_neg(function, name, i, v);
-        }
-        vec_sum += v;
-      }
-      if (STANLI_CHECKS_UNLIKELY(
-              !(std::fabs(1.0 - vec_sum) <= kConstraintTolerance))) {
-        detail::throw_stochastic_col_sum(function, name, j, vec_sum);
-      }
-    }
-  }
+  check_stochastic_impl<true>(function, name, theta);
 }
 
 template <typename T>
 inline void check_stochastic_row(const char* function, const char* name,
                                  const T& theta) {
-  if constexpr (detail::is_std_vector_v<T>) {
-    for (size_t i = 0; i < theta.size(); ++i) {
-      check_stochastic_row(function, detail::make_iter_name(name, i).c_str(),
-                           theta[i]);
-    }
-  } else {
-    check_nonzero_size(function, name, theta);
-    for (Eigen::Index i = 0; i < theta.rows(); ++i) {
-      double vec_sum = 0.0;
-      for (Eigen::Index j = 0; j < theta.cols(); ++j) {
-        const double v = detail::scalar_val(theta.coeff(i, j));
-        if (STANLI_CHECKS_UNLIKELY(!(v >= 0.0))) {
-          detail::throw_stochastic_row_neg(function, name, i, v);
-        }
-        vec_sum += v;
-      }
-      if (STANLI_CHECKS_UNLIKELY(
-              !(std::fabs(1.0 - vec_sum) <= kConstraintTolerance))) {
-        detail::throw_stochastic_row_sum(function, name, i, vec_sum);
-      }
-    }
+  check_stochastic_impl<false>(function, name, theta);
+}
+
+template <bool Strict, typename T>
+inline void check_pos_def_impl(const char* function, const char* name,
+                               const T& y) {
+  constexpr const char* kMsg =
+      Strict ? "is not positive definite." : "is not positive semi-definite.";
+  check_symmetric(function, name, y);
+  check_positive(function, name, "rows", static_cast<int>(y.rows()));
+  check_not_nan(function, name, y);
+  if (STANLI_CHECKS_UNLIKELY(
+          y.rows() == 1 &&
+          !(Strict ? (detail::scalar_val(y(0, 0)) > kConstraintTolerance)
+                   : (detail::scalar_val(y(0, 0)) >= 0.0)))) {
+    throw_domain_error(function, name, kMsg, "");
   }
+  const Eigen::LDLT<Eigen::MatrixXd> cholesky =
+      Eigen::MatrixXd(y.derived()).ldlt();
+  const bool bad = cholesky.info() != Eigen::Success ||
+                   (Strict ? (!cholesky.isPositive() ||
+                              (cholesky.vectorD().array() <= 0.0).any())
+                           : (cholesky.vectorD().array() < 0.0).any());
+  if (STANLI_CHECKS_UNLIKELY(bad)) throw_domain_error(function, name, kMsg, "");
 }
 
 template <typename T>
 inline void check_pos_definite(const char* function, const char* name,
                                const T& y) {
-  check_symmetric(function, name, y);
-  check_positive(function, name, "rows", static_cast<int>(y.rows()));
-  check_not_nan(function, name, y);
-  if (STANLI_CHECKS_UNLIKELY(y.rows() == 1 && !(detail::scalar_val(y(0, 0)) >
-                                                kConstraintTolerance))) {
-    throw_domain_error(function, name, "is not positive definite.", "");
-  }
-  const Eigen::LDLT<Eigen::MatrixXd> cholesky =
-      Eigen::MatrixXd(y.derived()).ldlt();
-  if (STANLI_CHECKS_UNLIKELY(cholesky.info() != Eigen::Success ||
-                             !cholesky.isPositive() ||
-                             (cholesky.vectorD().array() <= 0.0).any())) {
-    throw_domain_error(function, name, "is not positive definite.", "");
-  }
+  check_pos_def_impl<true>(function, name, y);
 }
 
 template <typename T>
 inline void check_pos_semidefinite(const char* function, const char* name,
                                    const T& y) {
-  check_symmetric(function, name, y);
-  check_positive(function, name, "rows", static_cast<int>(y.rows()));
-  check_not_nan(function, name, y);
-  if (STANLI_CHECKS_UNLIKELY(y.rows() == 1 &&
-                             !(detail::scalar_val(y(0, 0)) >= 0.0))) {
-    throw_domain_error(function, name, "is not positive semi-definite.", "");
-  }
-  const Eigen::LDLT<Eigen::MatrixXd> cholesky =
-      Eigen::MatrixXd(y.derived()).ldlt();
-  if (STANLI_CHECKS_UNLIKELY(cholesky.info() != Eigen::Success ||
-                             (cholesky.vectorD().array() < 0.0).any())) {
-    throw_domain_error(function, name, "is not positive semi-definite.", "");
-  }
+  check_pos_def_impl<false>(function, name, y);
 }
 
 template <typename T>
