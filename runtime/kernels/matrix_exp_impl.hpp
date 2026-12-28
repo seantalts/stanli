@@ -872,17 +872,33 @@ inline bool matrix_exp_3x3_block_fwd(const double* m, double* out) {
                                std::max(std::abs(m01), std::abs(m11)));
     if (!(nm >= 1e-140) || !inv_safe(det) || !(std::abs(det) > 1e-4 * nm * nm))
       return false;
+    constexpr double kMinNorm = std::numeric_limits<double>::min();
     const double idet = 1.0 / det;
-    const double x0 = (m11 * u0 - m01 * u1) * idet;
-    const double x1 = (-m10 * u0 + m00 * u1) * idet;
+    const double s00 = m11 * idet, s01 = -m01 * idet;
+    const double s10 = -m10 * idet, s11 = m00 * idet;
+    const double x0 = s00 * u0 + s01 * u1;
+    const double x1 = s10 * u0 + s11 * u1;
     w0 = (e[0] - ea) * x0 + e[2] * x1;
     w1 = e[1] * x0 + (e[3] - ea) * x1;
     const double b0 =
         (std::abs(e[0]) + ea) * std::abs(x0) + std::abs(e[2]) * std::abs(x1);
     const double b1 =
         std::abs(e[1]) * std::abs(x0) + (std::abs(e[3]) + ea) * std::abs(x1);
-    if (!std::isfinite(w0) || !std::isfinite(w1) ||
-        !(std::abs(w0) >= 1e-3 * b0) || !(std::abs(w1) >= 1e-3 * b1))
+    const bool ok0 =
+        b0 >= kMinNorm
+            ? (std::abs(w0) >= 1e-3 * b0 && std::abs(w0) >= kMinNorm)
+            : (b0 == 0.0 && (u0 == 0.0 || m11 == 0.0) &&
+               (u1 == 0.0 || m01 == 0.0) && (e[2] == 0.0 || x1 == 0.0));
+    const bool ok1 =
+        b1 >= kMinNorm
+            ? (std::abs(w1) >= 1e-3 * b1 && std::abs(w1) >= kMinNorm)
+            : (b1 == 0.0 && (u0 == 0.0 || m10 == 0.0) &&
+               (u1 == 0.0 || m00 == 0.0) && (e[1] == 0.0 || x0 == 0.0));
+    if (!std::isfinite(s00) || !std::isfinite(s01) || !std::isfinite(s10) ||
+        !std::isfinite(s11) || !std::isfinite(x0) || !std::isfinite(x1) ||
+        !std::isfinite(w0) || !std::isfinite(w1) ||
+        (x0 != 0.0 && std::abs(x0) < kMinNorm) ||
+        (x1 != 0.0 && std::abs(x1) < kMinNorm) || !ok0 || !ok1)
       return false;
   }
   out[0] = ea;

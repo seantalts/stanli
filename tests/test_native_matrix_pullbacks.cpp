@@ -2836,6 +2836,44 @@ static void test_matrix_exp_3x3_block_and_getrs() {
   const double big_a[9] = {705.0, 1.0, 0.0, 0.0, -1.0, 0.5, 0.0, 0.3, -0.3};
   expect_true("mexp3 big a fallback",
               !matrix_exp_detail::matrix_exp_3x3_block_fwd(big_a, nullptr));
+  // Tiny coupling with tiny diagonal shift: must not silently underflow to 0.
+  {
+    const double tiny_c[9] = {0.0, 1e-250, 1e-250, 0.0,   1e-100,
+                              0.0, 0.0,    0.0,    2e-100};
+    double out[9]{};
+    matrix_exp_eval(&arena, Eigen::Map<const Mat>(tiny_c, 3, 3),
+                    Eigen::Map<Mat>(out, 3, 3));
+    expect_true("mexp3 tiny coupling out[1]",
+                std::abs(out[1] - 1e-250) <= 1e-12 * 1e-250);
+    expect_true("mexp3 tiny coupling out[2]",
+                std::abs(out[2] - 1e-250) <= 1e-12 * 1e-250);
+    const double tiny_u[9] = {0.0, 1e-250, 1e-250, 0.0, 1.0,
+                              0.0, 0.0,    0.0,    2.0};
+    double out2[9]{};
+    expect_true("mexp3 tiny u normal B fast",
+                matrix_exp_detail::matrix_exp_3x3_block_fwd(tiny_u, out2));
+    expect_true(
+        "mexp3 tiny u normal B out[1]",
+        std::abs(out2[1] - (std::exp(1.0) - 1.0) * 1e-250) <= 1e-12 * 1e-250);
+    expect_true("mexp3 tiny u normal B out[2]",
+                std::abs(out2[2] - (std::exp(2.0) - 1.0) * 0.5 * 1e-250) <=
+                    1e-12 * 1e-250);
+    // Decoupled structural zero row stays on the fast path; subnormal x falls
+    // back cleanly.
+    const double struct_zero[9] = {0.0, 1e-250, 0.0, 0.0, 1.0,
+                                   0.0, 0.0,    0.0, 2.0};
+    double out3[9]{};
+    expect_true("mexp3 structural zero fast",
+                matrix_exp_detail::matrix_exp_3x3_block_fwd(struct_zero, out3));
+    expect_true(
+        "mexp3 structural zero out[1]",
+        std::abs(out3[1] - (std::exp(1.0) - 1.0) * 1e-250) <= 1e-12 * 1e-250);
+    expect_true("mexp3 structural zero out[2]", out3[2] == 0.0);
+    const double sub_x[9] = {0.0, 1e-307, 0.0, 0.0,  100.0,
+                             0.0, 0.0,    0.0, 200.0};
+    expect_true("mexp3 subnormal x fallback",
+                !matrix_exp_detail::matrix_exp_3x3_block_fwd(sub_x, out3));
+  }
   for (int t = 0; t < 1000; ++t) {
     double a[9] = {udist(rng), udist(rng), udist(rng), 0.0,       udist(rng),
                    udist(rng), 0.0,        udist(rng), udist(rng)};
