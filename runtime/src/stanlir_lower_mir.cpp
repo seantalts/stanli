@@ -13284,11 +13284,20 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
       if (is_vec_or_row(a.kind)) return alias_val(out, a, true);
       if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {
         const ValueId rt_r = active_rows(a), rt_c = active_cols(a);
-        const ValueId av = materialize(a), src_ld = i32_k(b_, a.rows);
-        return fill_bounded_mat_2d(
-            a.cols, a.rows, rt_c, rt_r, a.is_int, [&](ValueId i, ValueId j) {
-              return b_.extract(av, {mat_offset_2d(b_, j, i, src_ld)});
+        Val t = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat, a.cols,
+                                       a.rows, a.cols * a.rows, {}, a.is_int,
+                                       rt_c, rt_r);
+        if (a.len == 0) return t;
+        const ValueId av = materialize(a);
+        const ValueId src_ld = i32_k(b_, a.rows);
+        const ValueId dst_ld = i32_k(b_, a.cols);
+        t.v = bounded_mat_2d_loop(
+            b_, t.v, rt_r, rt_c, [&](ValueId i, ValueId j, ValueId inner_c) {
+              return b_.insert(
+                  inner_c, {mat_offset_2d(b_, j, i, dst_ld)},
+                  b_.extract(av, {mat_offset_2d(b_, i, j, src_ld)}));
             });
+        return t;
       }
     }
     if (builtin_slice_is_reshape(slice.slice) &&
@@ -14036,20 +14045,23 @@ LowerResult lower_callback(const mir::FunDef& f, const FunMap& funs, int n_y,
         }
         Builder& b = L.builder();
         vector<LiveIn> ins;
-        const auto add_in = [&](const char* name, int64_t len, bool active) {
+        const auto add_in = [&](const char* name, int64_t len, bool active,
+                                bool scalar) {
           const ValueId v =
-              b.param(len == 1 ? Type::scalar() : Type::vec((int32_t)len),
-                      active, active);
+              b.param(scalar ? Type::scalar() : Type::vec((int32_t)len), active,
+                      active);
           ins.push_back(LiveIn{name, len, active, active});
           return v;
         };
         // t: the solvers never need its derivative.
-        const ValueId t = add_in("t", 1, false);
+        const ValueId t = add_in("t", 1, false, true);
         const int64_t y_len = quadrature ? 1 : n_y;
-        const ValueId y = add_in("y", y_len, true);
-        const ValueId yp = dae ? add_in("yp", y_len, true) : ValueId{};
-        const ValueId th = n_th ? add_in("theta", n_th, true) : ValueId{};
-        const ValueId xr = n_xr ? add_in("x_r", n_xr, false) : ValueId{};
+        const ValueId y = add_in("y", y_len, true, quadrature);
+        const ValueId yp =
+            dae ? add_in("yp", y_len, true, quadrature) : ValueId{};
+        const ValueId th =
+            n_th ? add_in("theta", n_th, true, false) : ValueId{};
+        const ValueId xr = n_xr ? add_in("x_r", n_xr, false, false) : ValueId{};
 
         vector<Val> vals;
         vector<bool> vars;
