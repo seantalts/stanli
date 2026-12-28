@@ -455,22 +455,21 @@ bool cond_proves_vec_abs_bounded(const Module& m,
   };
   Op cop{};
   if (!def_op(cond, &cop)) return false;
-  auto has_const = [&](ValueId v, Elem elem, double* out_val) -> bool {
+  auto is_const_where = [&](ValueId v, Elem elem, auto pred) {
+    double val = 0.0;
     return m.type(v).elem == elem && m.type(v).size() == 1 &&
-           pass_detail::const_scalar(m, info, v, out_val);
+           pass_detail::const_scalar(m, info, v, &val) && pred(val);
   };
   auto is_finite_const = [&](ValueId v) {
-    double val = 0.0;
-    return has_const(v, Elem::F64, &val) && std::isfinite(val) && val >= 0.0;
+    return is_const_where(
+        v, Elem::F64, [](double x) { return std::isfinite(x) && x >= 0.0; });
   };
   auto is_i32_val = [&](ValueId v, int64_t expected) {
-    double val = 0.0;
-    return has_const(v, Elem::I32, &val) &&
-           static_cast<int64_t>(val) == expected;
+    return is_const_where(v, Elem::I32,
+                          [&](double x) { return (int64_t)x == expected; });
   };
   auto is_i1_const_true = [&](ValueId v) {
-    double val = 0.0;
-    return has_const(v, Elem::I1, &val) && val != 0.0;
+    return is_const_where(v, Elem::I1, [](double x) { return x != 0.0; });
   };
   auto comm_other = [&](const Op& op, auto pred, ValueId* other) -> bool {
     for (int k = 0; k < 2; ++k)
@@ -581,13 +580,10 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
     if (ta_idx == ops.size()) return false;
     const RegionId then_r = if_op.region_id(0);
     const RegionId else_r = if_op.region_id(1);
-    const Op ty = m.op(m.region(then_r).ops.back());
-    const Op ey = m.op(m.region(else_r).ops.back());
-    if (ty.kind != OpKind::Yield || ty.n_in != 1 || ey.kind != OpKind::Yield ||
-        ey.n_in != 1)
-      return false;
-    const ValueId tv = m.in(ty, 0);
-    const ValueId ev = m.in(ey, 0);
+    const auto ty = pass_detail::yield_of(m, m.region(then_r));
+    const auto ey = pass_detail::yield_of(m, m.region(else_r));
+    if (!ty || ty->n_in != 1 || !ey || ey->n_in != 1) return false;
+    const ValueId tv = m.in(*ty, 0), ev = m.in(*ey, 0);
     Builder b(m);
     for (auto [arm, val] : {std::pair{then_r, tv}, std::pair{else_r, ev}}) {
       m.region(arm).ops.pop_back();
@@ -618,8 +614,8 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
       const auto& t_ops = m.region(if_op.region_id(0)).ops;
       const auto& e_ops = m.region(if_op.region_id(1)).ops;
       if (t_ops.size() != 2 || e_ops.size() < 2 ||
-          m.op(t_ops[1]).kind != OpKind::Yield ||
-          m.op(e_ops.back()).kind != OpKind::Yield) {
+          !pass_detail::yield_of(m, m.region(if_op.region_id(0))) ||
+          !pass_detail::yield_of(m, m.region(if_op.region_id(1)))) {
         recurse_regions();
         continue;
       }
@@ -875,22 +871,20 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
           full_args.push_back(b.cast(CastOp::ToI32, v));
           if (int_is_data) data_mask |= 1u << j;
         }
-      } else {
-        const auto int_arg = [&](const int32_t* v, int64_t count) {
+      } else if (n_int > 0) {
+        const auto int_arg = [&](int g, const int32_t* v, int64_t count) {
           full_args.push_back(
               count == 1 ? b.constant_i32(v[0])
                          : b.constant_ivec(std::vector<int32_t>(v, v + count)));
+          data_mask |= 1u << g;
         };
-        if (n_int == 1) {
-          int_arg(site.idata.data(), (int64_t)site.idata.size());
-          data_mask |= 1u;
-        } else if (n_int == 2) {
+        if (n_int == 1)
+          int_arg(0, site.idata.data(), (int64_t)site.idata.size());
+        else {
           const IntGroups groups =
               int_groups(site.idata.data(), (int64_t)site.idata.size(), 2);
-          for (int g = 0; g < 2; ++g) {
-            int_arg(groups.group[g].values, groups.group[g].count);
-            data_mask |= 1u << g;
-          }
+          for (int g = 0; g < 2; ++g)
+            int_arg(g, groups.group[g].values, groups.group[g].count);
         }
       }
       const size_t first_real = dc.ints ? 1 : 0;
