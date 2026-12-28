@@ -245,14 +245,9 @@ void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
     const int64_t b_span = (trans_b ? k - 1 : n - 1) * ldb + (trans_b ? n : k);
     if (!dense_blas::buffers_overlap(out, mn, a, a_span) &&
         !dense_blas::buffers_overlap(out, mn, b, b_span)) {
-#ifdef STANLI_ACCELERATE
-      const bool use_blas = dense_blas::use_gemm(m, n, k) ||
-                            (m >= 16 && n >= 16 && k >= 16 && blas::active());
-#else
-      const bool use_blas = dense_blas::use_gemm(m, n, k);
-#endif
-      if (use_blas && dense_blas::gemm(trans_a, trans_b, m, n, k, alpha, a, lda,
-                                       b, ldb, beta, out, m))
+      if (dense_blas::use_gemm(m, n, k) &&
+          dense_blas::gemm(trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb,
+                           beta, out, m))
         return;
 #ifdef STANLI_SMALL_DGEMM_JIT
       if (!trans_a && m <= 24 && n <= 24 && k <= 24 &&
