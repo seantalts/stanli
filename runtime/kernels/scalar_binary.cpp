@@ -612,8 +612,97 @@ inline BesselDual log_bessel_i_dual(BesselDual v, BesselDual z) {
   return out;
 }
 
+// Fast power-series evaluation of log I_v(z) and (optionally) d/dz log I_v(z)
+// for v > -1 and finite z > 0. Every series term t_m = (z^2/4)^m / (m!
+// prod(v+j)) is strictly positive, avoiding the per-term log/exp/log_sum_exp
+// overhead of the log-domain recurrence. Returns false when the caller should
+// fall back to the existing approximation/asymptotic paths (v == 0/1, v == -1,
+// z == 0, non-finite, or very large z).
+static bool log_bessel_i_series(double v, double z, double* out_val,
+                                double* out_dz) {
+  if (!(v > -1.0 && z > 0.0 && std::isfinite(v) && std::isfinite(z) &&
+        v != 0.0 && v != 1.0 && z <= 100.0)) {
+    return false;
+  }
+  const double w = 0.25 * z * z;
+  double sum_tail = 0.0;
+  double dsum = 0.0;
+  double term = 1.0;
+  double log_scale = 0.0;
+  double scale = 1.0;
+  bool converged = (w == 0.0);
+  if (!converged) {
+    for (int m = 1; m <= 256; ++m) {
+      const double denom =
+          static_cast<double>(m) * (v + static_cast<double>(m));
+      term *= w / denom;
+      sum_tail += term;
+      if (out_dz) dsum += static_cast<double>(m) * term;
+      if (sum_tail > 0x1p256 || term > 0x1p256) {
+        scale *= 0x1p-256;
+        sum_tail *= 0x1p-256;
+        dsum *= 0x1p-256;
+        term *= 0x1p-256;
+        log_scale += 256.0 * stan::math::LOG_TWO;
+      }
+      const double sum_est = scale + sum_tail;
+      if (w <= denom && term <= sum_est * 0x1p-54 &&
+          (!out_dz || dsum == 0.0 ||
+           static_cast<double>(m) * term <= dsum * 0x1p-54)) {
+        converged = true;
+        break;
+      }
+    }
+  }
+  if (!converged) return false;
+  if (out_val) {
+    // Precomputed log(n!) for integer orders 2..20 avoids lgamma in periodic
+    // HSGP models.
+    static constexpr double kLogFact[21] = {
+        0.0,
+        0.0,
+        0.69314718055994530942,
+        1.79175946922805500081,
+        3.17805383034794561965,
+        4.78749174278204599425,
+        6.57925121201010099506,
+        8.52516136106541430017,
+        10.6046029027452502284,
+        12.8018274800814696112,
+        15.1044125730755152952,
+        17.5023078458738858393,
+        19.9872144956618861495,
+        22.5521638531234228856,
+        25.1912211827386815000,
+        27.8992713838408915661,
+        30.6718601060806728038,
+        33.5050734501368888840,
+        36.3954452080330535762,
+        39.3398841871994940362,
+        42.3356164607534850297,
+    };
+    const double lgam = (v >= 2.0 && v <= 20.0 && v == std::floor(v))
+                            ? kLogFact[static_cast<int>(v)]
+                            : std::lgamma(v + 1.0);
+    const double log_s = (log_scale == 0.0)
+                             ? std::log1p(sum_tail)
+                             : std::log(scale + sum_tail) + log_scale;
+    const double val = v * std::log(0.5 * z) - lgam + log_s;
+    if (!std::isfinite(val)) return false;
+    *out_val = val;
+  }
+  if (out_dz) {
+    const double dz = (v + 2.0 * (dsum / (scale + sum_tail))) / z;
+    if (!std::isfinite(dz)) return false;
+    *out_dz = dz;
+  }
+  return true;
+}
+
 struct LogModifiedBessel1Rule {
   static double value(double v, double z) {
+    double val = 0.0;
+    if (log_bessel_i_series(v, z, &val, nullptr)) return val;
     return stan::math::log_modified_bessel_first_kind(v, z);
   }
   template <bool A0, bool A1>
@@ -626,6 +715,13 @@ struct LogModifiedBessel1Rule {
     const bool reaches_z = z != 0;
     const bool reaches_v =
         reaches_z && !stan::math::is_inf(z) && v != 0 && v != 1;
+    if constexpr (!A0 && A1) {
+      double dz = 0.0;
+      if (reaches_z && z > 1e-150 && log_bessel_i_series(v, z, nullptr, &dz)) {
+        lz += g * dz;
+        return;
+      }
+    }
     // Seed directly with g when |g| <= 1 so divisions like g / z avoid
     // overflowing 1 / z for subnormal z, and seed with 1.0 when |g| > 1
     // (scaling after) so large seeds like 1e308 do not overflow intermediate

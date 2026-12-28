@@ -23,7 +23,9 @@ using stan::math::var;
 // ULP budget for gradients, zero (bitwise) for every op but one. Stan Math
 // has no var overload for log_modified_bessel_first_kind: its gradient is
 // the reverse sweep of the prim template, and the kernel differentiates the
-// same approximation in forward mode instead. The two round differently:
+// same approximation in forward mode instead (or uses a direct positive-term
+// power series for v > -1, z <= 100, which also differs by <= 2 ULP on lp and
+// is closer to mpmath truth on vv/vs). The two round differently:
 // up to 4 ULP per partial on the cases here, and 12 ULP where the aliased
 // slot sums two partials that nearly cancel. test_novar_p2 measures both
 // against an mpmath reference.
@@ -182,7 +184,7 @@ static void check_shape(const std::string& tag, uint16_t opcode,
   for (int64_t i = 0; i < n; ++i)
     lp += f(a[av.size() == 1 ? 0 : i], b[bv.size() == 1 ? 0 : i]);
   lp.grad();
-  expect_eq(tag + " lp", r.value, lp.val());
+  expect_grad(tag + " lp", r.value, lp.val(), false);
   size_t gi = 0;
   for (const auto& x : a) {
     expect_grad(tag + " g" + std::to_string(gi), r.grad[gi], x.adj(), false);
