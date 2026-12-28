@@ -157,19 +157,17 @@ inline void copy_mat(double* dst, const double* src, int64_t len) noexcept {
   }
 }
 
-inline bool copy_and_check_finite(double* dst, const double* src,
-                                  int64_t len) noexcept {
+inline bool copy_and_check_finite(double* dst, const double* src, int64_t len,
+                                  int64_t* nnz = nullptr) noexcept {
   int ok = 1;
-  if (dst != src) {
-    for (int64_t i = 0; i < len; ++i) {
-      const double v = src[i];
-      dst[i] = v;
-      ok &= static_cast<int>(std::isfinite(v));
-    }
-  } else {
-    for (int64_t i = 0; i < len; ++i)
-      ok &= static_cast<int>(std::isfinite(src[i]));
+  int64_t nz = 0;
+  for (int64_t i = 0; i < len; ++i) {
+    const double v = src[i];
+    if (dst != src) dst[i] = v;
+    ok &= static_cast<int>(std::isfinite(v));
+    nz += (v != 0.0);
   }
+  if (nnz != nullptr) *nnz = nz;
   return ok != 0;
 }
 
@@ -249,6 +247,62 @@ inline void trsv_upper_trans_skip_zero(int64_t n, const double* a, int64_t lda,
     double s = x[j];
     for (int64_t i = 0; i < j; ++i) s -= aj[i] * x[i];
     x[j] = (s == 0.0) ? 0.0 : (s / aj[j]);
+  }
+}
+
+// Partial-pivoting LU skipping zero columns (same pivots as LAPACK dgetrf).
+inline int getrf_skip_zero(int64_t n, double* a, int64_t* piv) noexcept {
+  for (int64_t k = 0; k < n; ++k) {
+    double* ak = a + k * n;
+    int64_t p = k;
+    double best = std::fabs(ak[k]);
+    for (int64_t i = k + 1; i < n; ++i)
+      if (double v = std::fabs(ak[i]); v > best) best = v, p = i;
+    piv[k] = p;
+    const double diag = ak[p];
+    if (diag == 0.0) return static_cast<int>(k + 1);
+    if (p != k)
+      for (int64_t j = 0; j < n; ++j) std::swap(a[k + j * n], a[p + j * n]);
+    const double inv = 1.0 / diag;
+    const bool ok = std::isfinite(inv) && inv != 0.0;
+    for (int64_t i = k + 1; i < n; ++i) ak[i] = ok ? ak[i] * inv : ak[i] / diag;
+    for (int64_t j = k + 1; j < n; ++j) {
+      double* aj = a + j * n;
+      if (const double ajk = aj[k]; ajk != 0.0)
+        for (int64_t i = k + 1; i < n; ++i) aj[i] -= ak[i] * ajk;
+    }
+  }
+  return 0;
+}
+
+inline double dot_sub_u4(double s0, const double* a, const double* x, int64_t i,
+                         int64_t hi) noexcept {
+  double s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  for (; i + 3 < hi; i += 4)
+    s0 -= a[i] * x[i], s1 -= a[i + 1] * x[i + 1], s2 -= a[i + 2] * x[i + 2],
+        s3 -= a[i + 3] * x[i + 3];
+  double s = (s0 + s1) + (s2 + s3);
+  for (; i < hi; ++i) s -= a[i] * x[i];
+  return s;
+}
+
+// Direct stride-1 vector triangular solves for k == 1 LU solutions.
+inline void solve_lu_rhs(bool trans, int64_t n, int64_t k, const double* lu,
+                         const int64_t* piv, double* x) {
+  if (k != 1 || n < 16)
+    return dense_blas::getrs_or_portable(trans, n, k, lu, n, piv, x, n);
+  if (!trans) {
+    for (int64_t i = 0; i < n; ++i)
+      if (piv[i] != i) std::swap(x[i], x[piv[i]]);
+    trsv_unit_lower_skip_zero(n, lu, n, x);
+    trsv_upper_skip_zero(n, lu, n, x);
+  } else {
+    for (int64_t j = 0; j < n; ++j)
+      x[j] = dot_sub_u4(x[j], lu + j * n, x, 0, j) / lu[j + j * n];
+    for (int64_t j = n - 1; j >= 0; --j)
+      x[j] = dot_sub_u4(x[j], lu + j * n, x, j + 1, n);
+    for (int64_t i = n - 1; i >= 0; --i)
+      if (piv[i] != i) std::swap(x[i], x[piv[i]]);
   }
 }
 
@@ -352,9 +406,12 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
   double* lu = ctx.scratch != nullptr
                    ? ctx.scratch
                    : mark.alloc<double>(static_cast<size_t>(n * n));
-  if (copy_and_check_finite(lu, a, n * n)) {
+  int64_t nnz = 0;
+  if (copy_and_check_finite(lu, a, n * n, &nnz)) {
     int64_t* piv = mark.alloc<int64_t>(static_cast<size_t>(n));
-    const int info = dense_blas::getrf_or_portable(n, n, lu, n, piv);
+    const int info = (n >= 16 && n <= 64 && nnz * 2 <= n * n)
+                         ? getrf_skip_zero(n, lu, piv)
+                         : dense_blas::getrf_or_portable(n, n, lu, n, piv);
     if (info == 0 && lu_factor_ok(lu, n)) {
       const bool direct_out =
           !dense_blas::buffers_overlap(ctx.out.data, n * k, a, n * n) &&
@@ -363,7 +420,7 @@ inline void lu_or_qr_solve_fwd(KernelCtx& ctx, int64_t n, int64_t k,
       double* x = direct_out ? ctx.out.data
                              : mark.alloc<double>(static_cast<size_t>(n * k));
       if (copy_and_check_finite(x, b, n * k)) {
-        dense_blas::getrs_or_portable(false, n, k, lu, n, piv, x, n);
+        solve_lu_rhs(false, n, k, lu, piv, x);
         if (all_finite(x, n * k)) {
           if (ctx.scratch != nullptr) {
             std::memcpy(ctx.scratch + n * n, piv,
@@ -587,7 +644,7 @@ inline void plain_left_bwd(KernelCtx& ctx, int64_t n, int64_t k,
       std::memcpy(piv, scratch + n * n,
                   static_cast<size_t>(n) * sizeof(int64_t));
       copy_mat(y, g, n * k);
-      dense_blas::getrs_or_portable(true, n, k, scratch, n, piv, y, n);
+      solve_lu_rhs(true, n, k, scratch, piv, y);
       if (all_finite(y, n * k)) {
         finish();
         return;
@@ -613,7 +670,7 @@ inline void plain_left_bwd(KernelCtx& ctx, int64_t n, int64_t k,
         }
         if (rhs_ok) {
           copy_mat(y, g, n * k);
-          dense_blas::getrs_or_portable(true, n, k, lu, n, piv, y, n);
+          solve_lu_rhs(true, n, k, lu, piv, y);
           if (all_finite(y, n * k)) {
             finish();
             return;
@@ -683,7 +740,7 @@ inline void plain_right_bwd(KernelCtx& ctx, int64_t n, int64_t k,
     const int info = dense_blas::getrf_or_portable(n, n, buf, n, piv);
     if (info == 0 && lu_factor_ok(buf, n)) {
       copy_transpose(y, g, k, n);
-      dense_blas::getrs_or_portable(false, n, k, buf, n, piv, y, n);
+      solve_lu_rhs(false, n, k, buf, piv, y);
       if (all_finite(y, n * k)) {
         finish();
         return;
