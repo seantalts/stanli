@@ -2,6 +2,7 @@
 #include "expect.hpp"
 
 #include <stanli/dense_blas.hpp>
+#include <stanli/eigen_instances.hpp>
 #include <stanli/gp_dist_table.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/kernel_types.hpp>
@@ -2713,6 +2714,82 @@ static void test_midsize_linalg_parity() {
   }
 }
 
+static void test_eigen_dgemm_into() {
+  std::mt19937_64 rng(0xC44AULL);
+  std::uniform_real_distribution<double> dist(-1.5, 1.5);
+  const int64_t shapes[][3] = {
+      {1, 1, 1},    {3, 5, 7},    {4, 4, 4},    {5, 7, 6},    {8, 6, 4},
+      {10, 10, 10}, {16, 16, 16}, {20, 10, 20}, {20, 20, 20}, {33, 19, 32},
+  };
+  for (const auto& s : shapes) {
+    const int64_t m = s[0], n = s[1], k = s[2];
+    for (bool ta : {false, true}) {
+      for (bool tb : {false, true}) {
+        const int64_t ar = ta ? k : m, ac = ta ? m : k;
+        const int64_t br = tb ? n : k, bc = tb ? k : n;
+        const int64_t lda = ar + 2, ldb = br + 3;
+        std::vector<double> abuf(lda * ac, 99.0), bbuf(ldb * bc, -99.0);
+        Mat A(ar, ac), B(br, bc), C0(m, n);
+        for (int64_t j = 0; j < ac; ++j)
+          for (int64_t i = 0; i < ar; ++i)
+            abuf[i + j * lda] = A(i, j) = dist(rng);
+        for (int64_t j = 0; j < bc; ++j)
+          for (int64_t i = 0; i < br; ++i)
+            bbuf[i + j * ldb] = B(i, j) = dist(rng);
+        for (int64_t j = 0; j < n; ++j)
+          for (int64_t i = 0; i < m; ++i) C0(i, j) = dist(rng);
+        const Mat opA = ta ? Mat(A.transpose()) : A;
+        const Mat opB = tb ? Mat(B.transpose()) : B;
+        const Mat prod = opA * opB;
+        for (double alpha : {0.0, -1.7}) {
+          for (double beta : {0.0, 1.0, -0.5}) {
+            Mat out = (beta == 0.0)
+                          ? Mat::Constant(
+                                m, n, std::numeric_limits<double>::quiet_NaN())
+                          : C0;
+            stanli::eigen_dgemm_into(out.data(), m, n, k, abuf.data(), lda, ta,
+                                     bbuf.data(), ldb, tb, alpha, beta);
+            const Mat want =
+                (beta == 0.0 ? Mat::Zero(m, n) : Mat(beta * C0)) + alpha * prod;
+            for (int64_t i = 0; i < m * n; ++i)
+              check(out.data()[i], want.data()[i], "eigen_dgemm_into");
+          }
+        }
+      }
+    }
+  }
+  // Aliasing with beta == 1.0 must skip Accelerate/JIT fast paths; k <= stack
+  // path packs operands in eigen_dgemm_into's Eigen fallback before writing.
+  {
+    const int64_t n = 16;
+    Mat A(n, n), B(n, n);
+    for (int64_t i = 0; i < n * n; ++i) {
+      A.data()[i] = dist(rng);
+      B.data()[i] = dist(rng);
+    }
+    Mat C = A;
+    const Mat ref_a = 1.5 * A * B + A;
+    stanli::eigen_dgemm_into(C.data(), n, n, n, C.data(), n, false, B.data(), n,
+                             false, 1.5, 1.0);
+    for (int64_t i = 0; i < n * n; ++i)
+      check(C.data()[i], ref_a.data()[i], "eigen_dgemm_into alias out==a");
+    C = B;
+    const Mat ref_b = 1.5 * A * B + B;
+    stanli::eigen_dgemm_into(C.data(), n, n, n, A.data(), n, false, C.data(), n,
+                             false, 1.5, 1.0);
+    for (int64_t i = 0; i < n * n; ++i)
+      check(C.data()[i], ref_b.data()[i], "eigen_dgemm_into alias out==b");
+  }
+  // k == 0, beta == 0 with NaN output.
+  {
+    Mat out = Mat::Constant(6, 5, std::numeric_limits<double>::quiet_NaN());
+    stanli::eigen_dgemm_into(out.data(), 6, 5, 0, nullptr, 6, false, nullptr, 5,
+                             false, 2.0, 0.0);
+    for (int64_t i = 0; i < 30; ++i)
+      check(out.data()[i], 0.0, "eigen_dgemm_into k==0 beta==0", true);
+  }
+}
+
 int main(int argc, char** argv) {
   // Optional local UBSan diagnostic: the pinned Stan Math blocked routine
   // itself binds an empty Eigen block reference at its final panel. The
@@ -3085,6 +3162,7 @@ int main(int argc, char** argv) {
   test_chol2inv_scales();
   test_gemm_tri_variants_and_nonfinite();
   test_midsize_linalg_parity();
+  test_eigen_dgemm_into();
 
   return finish("test_native_matrix_pullbacks");
 }
