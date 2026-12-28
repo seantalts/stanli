@@ -233,9 +233,9 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
   bool grows = !(rho < 1.0);
   double g = 0.0, g2 = 0.0;
   if (!grows) {
-    const double inv_1mr = 1.0 / (1.0 - rho);
-    g = rho * inv_1mr;
-    g2 = g * inv_1mr;
+    const double inv = 1.0 / (1.0 - rho);
+    g = rho * inv;
+    g2 = g * inv;
   }
   bool converged = false;
   double k = 0.0;
@@ -243,29 +243,35 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
     const double rat = a_j * ib_j;
     return x_lo == 0.0 ? rat * x : (rat * x + rat * x_lo);
   };
-  // Advance past the initial growing prefix (if any) until all remaining
-  // term ratios are provably bounded by next < 1.
-  while (grows && k < kMaxTerms) {
+  const auto check_conv = [&](double ia, double id) {
+    return t * g <= kTol * F && t * (s_A * g + ia * g2) <= kTol * dF_dA &&
+           t * (s_D * g + id * g2) <= kTol * dF_dD;
+  };
+  const auto step_one = [&](double& inv_a, double& inc_d) {
     const double ak = A + k, bk = P1 + k;
-    const double inv_a = 1.0 / ak;
+    inv_a = 1.0 / ak;
     const double inv_b = 1.0 / bk;
-    const double inc_d = (P1 * inv_b) * inv_a;
+    inc_d = (P1 * inv_b) * inv_a;
     s_A += inv_a;
     s_D += inc_d;
     t *= term_r(ak, inv_b);
     F += t;
     dF_dA += t * s_A;
     dF_dD += t * s_D;
+  };
+  // Advance past the initial growing prefix (if any) until all remaining
+  // term ratios are provably bounded by next < 1.
+  while (grows && k < kMaxTerms) {
+    double inv_a, inc_d;
+    step_one(inv_a, inc_d);
     const double next = std::fmax((A + (k + 1.0)) / (P1 + (k + 1.0)) * x, x);
     k += 1.0;
     if (next < 1.0) {
-      const double inv_1mn = 1.0 / (1.0 - next);
-      g = next * inv_1mn;
-      g2 = g * inv_1mn;
+      const double inv = 1.0 / (1.0 - next);
+      g = next * inv;
+      g2 = g * inv;
       grows = false;
-      if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
-          t * (s_D * g + inc_d * g2) <= kTol * dF_dD)
-        converged = true;
+      if (check_conv(inv_a, inc_d)) converged = true;
     }
   }
   // Unroll 4 terms with 8 independent divisions once ratios are bounded so
@@ -294,26 +300,16 @@ inline bool series_log_grad(double p, double q, double x, double x_lo, double u,
       t = t3;
       s_A = sa3;
       s_D = sd3;
-      if (t * g <= kTol * F && t * (s_A * g + ia3 * g2) <= kTol * dF_dA &&
-          t * (s_D * g + d3 * g2) <= kTol * dF_dD) {
+      if (check_conv(ia3, d3)) {
         converged = true;
         break;
       }
     }
   }
   for (; !converged && !grows && k < kMaxTerms; k += 1.0) {
-    const double ak = A + k, bk = P1 + k;
-    const double inv_a = 1.0 / ak;  // 1/(A + k)
-    const double inv_b = 1.0 / bk;
-    const double inc_d = (P1 * inv_b) * inv_a;  // P1/((A + k)(P1 + k))
-    s_A += inv_a;
-    s_D += inc_d;
-    t *= term_r(ak, inv_b);
-    F += t;
-    dF_dA += t * s_A;
-    dF_dD += t * s_D;
-    if (t * g <= kTol * F && t * (s_A * g + inv_a * g2) <= kTol * dF_dA &&
-        t * (s_D * g + inc_d * g2) <= kTol * dF_dD) {
+    double inv_a, inc_d;
+    step_one(inv_a, inc_d);
+    if (check_conv(inv_a, inc_d)) {
       converged = true;
       break;
     }
@@ -392,23 +388,19 @@ struct BetaIntegrand {
   // (next to t = 0 or t = 1), and otherwise negative.
   void at(double v, double t_edge, double u_edge, double& log_w, double& l1,
           double& l2) const {
-    double m1, m2;  // l1 - v/t0 and l2 + v/u0
-    const double r1 = v * inv_t0;
-    if (std::fabs(v) <= 0.5 * t0) {
-      m1 = fast_log1pmx(r1);
-      l1 = m1 + r1;
-    } else {
-      l1 = std::log(t_edge >= 0.0 ? t_edge : t0 + v) - log_t0;
-      m1 = l1 - r1;
-    }
-    const double r2 = -v * inv_u0;
-    if (std::fabs(v) <= 0.5 * u0) {
-      m2 = fast_log1pmx(r2);
-      l2 = m2 + r2;
-    } else {
-      l2 = std::log(u_edge >= 0.0 ? u_edge : u0 - v) - log_u0;
-      m2 = l2 - r2;
-    }
+    auto term = [v](double dv, double base, double inv_base, double log_base,
+                    double edge, double& l_out) {
+      const double r = dv * inv_base;
+      if (std::fabs(v) <= 0.5 * base) {
+        const double m = fast_log1pmx(r);
+        l_out = m + r;
+        return m;
+      }
+      l_out = std::log(edge >= 0.0 ? edge : base + dv) - log_base;
+      return l_out - r;
+    };
+    const double m1 = term(v, t0, inv_t0, log_t0, t_edge, l1);
+    const double m2 = term(-v, u0, inv_u0, log_u0, u_edge, l2);
     log_w = v * c1 + am1 * m1 + bm1 * m2;
   }
 };
@@ -509,58 +501,43 @@ inline bool tanh_sinh_interval(const BetaIntegrand& f, double v_lo, double v_hi,
     const int k_step =
         use_tab ? (level == 0 ? k_start_stride : 2 * k_start_stride) : 0;
     for (int dir = -1; dir <= 1; dir += 2) {
-      // The previous term in this direction, and the log of its w.
-      double prev_w = INFINITY, prev_log_w = 0.0;
-      if (use_tab) {
-        int idx = (level == 0 && dir < 0) ? 0 : k_start_stride;
-        for (;; idx += k_step) {
-          double log_w;
-          const QuadSums n =
-              eval_node(tab.nodes[static_cast<size_t>(idx)], dir < 0, log_w);
-          add.add(n, 1.0, 1.0);
-          bool falling = n.w < prev_w;
-          const double tau = static_cast<double>(idx) /
-                             static_cast<double>(TanhSinhTable::kStride);
-          if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0) {
-            const double prev_tau = static_cast<double>(idx - k_step) /
-                                    static_cast<double>(TanhSinhTable::kStride);
-            falling = log_term(dir * tau, log_w) <
-                      log_term(dir * prev_tau, prev_log_w);
-          }
-          prev_w = n.w;
-          prev_log_w = log_w;
-          if (tau > 3.0 && falling &&
-              (n.w == 0.0 ||
-               (n.w < kNegligible * (total.w + add.w) &&
-                n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
-                n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
-            break;
-          if (idx + k_step >= TanhSinhTable::kCount) return false;
+      // Stop at a negligible term only while falling (so thin boundary layers
+      // are not skipped). Between two underflowed zeros the log terms decide.
+      constexpr double kInvStride =
+          1.0 / static_cast<double>(TanhSinhTable::kStride);
+      double prev_w = INFINITY, prev_log_w = 0.0, tau_cur = h;
+      int idx = (level == 0 && dir < 0) ? 0 : k_start_stride;
+      for (;;) {
+        double log_w = 0.0, tau = 0.0, prev_tau = 0.0;
+        QuadSums n;
+        if (use_tab) {
+          tau = static_cast<double>(idx) * kInvStride;
+          prev_tau = static_cast<double>(idx - k_step) * kInvStride;
+          n = eval_node(tab.nodes[static_cast<size_t>(idx)], dir < 0, log_w);
+        } else {
+          tau = tau_cur;
+          prev_tau = tau_cur - step;
+          n = at(dir * tau_cur, log_w);
         }
-      } else {
-        for (double tau = h;; tau += step) {
-          double log_w;
-          const QuadSums n = at(dir * tau, log_w);
-          add.add(n, 1.0, 1.0);
-          // The direction stops at a negligible term only where the terms
-          // fall. Where w has a layer much thinner than L next to the end
-          // (of width 1/b at z = 1e-15, a = 1, b = 1e16 on [z, 1]), the
-          // terms before it are negligible but rising, and stopping there
-          // misses the layer. A zero term (exp underflow, as in a far tail)
-          // is negligible too; between two of them the logs decide.
-          bool falling = n.w < prev_w;
-          if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0)
-            falling = log_term(dir * tau, log_w) <
-                      log_term(dir * (tau - step), prev_log_w);
-          prev_w = n.w;
-          prev_log_w = log_w;
-          if (tau > 3.0 && falling &&
-              (n.w == 0.0 ||
-               (n.w < kNegligible * (total.w + add.w) &&
-                n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
-                n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
-            break;
-          if (tau + step > kTauMax) return false;
+        add.add(n, 1.0, 1.0);
+        bool falling = n.w < prev_w;
+        if (n.w == 0.0 && prev_w == 0.0 && tau > 3.0)
+          falling =
+              log_term(dir * tau, log_w) < log_term(dir * prev_tau, prev_log_w);
+        prev_w = n.w;
+        prev_log_w = log_w;
+        if (tau > 3.0 && falling &&
+            (n.w == 0.0 ||
+             (n.w < kNegligible * (total.w + add.w) &&
+              n.abs_l1 <= kNegligible * (total.abs_l1 + add.abs_l1) &&
+              n.abs_l2 <= kNegligible * (total.abs_l2 + add.abs_l2))))
+          break;
+        if (use_tab) {
+          if (idx + k_step >= TanhSinhTable::kCount) return false;
+          idx += k_step;
+        } else {
+          if (tau_cur + step > kTauMax) return false;
+          tau_cur += step;
         }
       }
     }
@@ -888,17 +865,17 @@ inline bool log_inc_beta_grad(double a, double b, double z, bool upper,
     return !s.grows && s.mean_terms <= kSeriesMeanTerms;
   };
   constexpr bool kLastResort = true, kLate = true;
-  return series_log_inc_beta_grad(a, b, z, upper, I, bound_i, bound_c,
-                                  short_series(bound_i), short_series(bound_c),
-                                  !kLastResort, !kLate, d_z, d_a, d_b) ||
+  const auto try_s = [&](bool ui, bool uc, bool lr, bool lt) {
+    return series_log_inc_beta_grad(a, b, z, upper, I, bound_i, bound_c, ui, uc,
+                                    lr, lt, d_z, d_a, d_b);
+  };
+  return try_s(short_series(bound_i), short_series(bound_c), !kLastResort,
+               !kLate) ||
          quadrature_log_grad(a, b, z, upper, d_z, d_a, d_b) ||
-         series_log_inc_beta_grad(a, b, z, upper, I, bound_i, bound_c,
-                                  series_stops(bound_i, !kLate),
-                                  series_stops(bound_c, !kLate), kLastResort,
-                                  !kLate, d_z, d_a, d_b) ||
-         series_log_inc_beta_grad(
-             a, b, z, upper, I, bound_i, bound_c, series_stops(bound_i, kLate),
-             series_stops(bound_c, kLate), kLastResort, kLate, d_z, d_a, d_b);
+         try_s(series_stops(bound_i, !kLate), series_stops(bound_c, !kLate),
+               kLastResort, !kLate) ||
+         try_s(series_stops(bound_i, kLate), series_stops(bound_c, kLate),
+               kLastResort, kLate);
 }
 
 }  // namespace dens
