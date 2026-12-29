@@ -88,7 +88,7 @@
       "category": "referees",
       "invariant": "Enforces CI routing, sanitizer/release gating, cache safety, and silent-failure guards.",
       "check": "Assertions reflect real gates; never weaken a check just to turn a red workflow green.",
-      "read_focus": "CiPolicyTest, DevRuntimeReleaseTest, ReleasePromotionTest, CheckVersionsTest, SilentFailureGuardTest."
+      "read_focus": "CiPolicyTest, ReleasePromotionTest, CheckVersionsTest, SilentFailureGuardTest."
     },
     {
       "path": ".github/workflows/wheels.yml",

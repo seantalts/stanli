@@ -1,5 +1,6 @@
 """Exercise workflow routing and the actual required-gate shell (needs PyYAML)."""
 import ast
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -2377,6 +2378,27 @@ class SilentFailureGuardTest(unittest.TestCase):
                             f"{path.name}:{owner}/{step.get('name')} uses '| tee' without shell: bash / pipefail",
                         )
 
+    def test_build_macos_x64_pipes_enable_pipefail(self):
+        job = workflow("wheels.yml")["jobs"]["build-macos-x64"]
+        default_shell = (job.get("defaults", {}) or {}).get("run", {}).get("shell")
+        pipe_re = re.compile(r"\|\s*(?:tee|grep|awk|head|tail|sort|wc)\b")
+        checked = 0
+        for step in job.get("steps", []):
+            script = step.get("run", "")
+            if not pipe_re.search(script):
+                continue
+            checked += 1
+            shell = step.get("shell") or default_shell
+            has_pipefail = (shell == "bash") or bool(
+                re.search(r"set\s+-[a-zA-Z]*o\s+pipefail", script)
+            )
+            with self.subTest(step=step.get("name")):
+                self.assertTrue(
+                    has_pipefail,
+                    f"build-macos-x64/{step.get('name')} uses a pipe without shell: bash / pipefail",
+                )
+        self.assertGreaterEqual(checked, 1)
+
     def test_windows_pwsh_python_steps_check_exit_codes(self):
         doc = workflow("wheels.yml")
         cmd_re = re.compile(r"^\s*(?:python|wheeltest\\Scripts\\(?:pip|python))\b")
@@ -2589,16 +2611,19 @@ class SilentFailureGuardTest(unittest.TestCase):
             static_stems.update(
                 re.findall(r"[a-z0-9_]+", match.group(1).replace("\\\n", " "))
             )
+        wired_globs = set(re.findall(r"tests/test_[a-zA-Z0-9_*?\[\]]+\.py", wf_text))
         allow_unwired = set()
         orphans = []
         for path in sorted((ROOT / "tests").glob("test_*.py")):
             if path.name in allow_unwired:
                 continue
             stem = path.stem[len("test_"):]
+            rel = f"tests/{path.name}"
             if (
                 path.name not in cmake
                 and path.name not in wf_text
                 and stem not in static_stems
+                and not any(fnmatch.fnmatch(rel, pat) for pat in wired_globs)
             ):
                 orphans.append(path.name)
         self.assertEqual(orphans, [], f"unwired Python tests: {orphans}")

@@ -1079,6 +1079,9 @@ jobs:
     if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
     runs-on: macos-15-intel
     timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
     env:
       MACOSX_DEPLOYMENT_TARGET: '10.15'
     steps:
@@ -1255,6 +1258,7 @@ jobs:
 
       - name: Install the wheel and run the Python tests
         run: |
+          set -euo pipefail
           python3 -m venv /tmp/wheeltest
           /tmp/wheeltest/bin/pip install dist/*.whl
           /tmp/wheeltest/bin/python tests/test_python.py
