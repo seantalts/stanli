@@ -317,9 +317,12 @@ int main() {
     }
 
     // Worker exception safety: std::runtime_error from on_stored fails only
-    // that chain, and a non-std::exception (throw 42) is captured on the
-    // worker and rethrown on the caller thread without calling std::terminate.
+    // that chain, while exceptions reaching the outer worker catch (both a
+    // non-std::exception `throw 42` and a throwing copy during worker setup)
+    // run off the caller thread, wake/drain main-thread progress cleanly, and
+    // rethrow on the caller thread without calling std::terminate.
     {
+      const std::thread::id main_tid = std::this_thread::get_id();
       WalnutsConfig ecfg = cfg;
       ecfg.warmup = 10;
       ecfg.samples = 10;
@@ -343,17 +346,84 @@ int main() {
       }
 
       int caught_int = 0;
+      std::atomic<bool> threw_on_worker{false};
+      std::atomic<int> prog_calls{0};
+      std::atomic<bool> prog_on_main{true};
       try {
         (void)run_walnuts_chains(
-            execs, ecfg, kChains, [](int, int64_t, bool, int64_t, int64_t) {},
-            5, {},
-            [](int chain, int64_t row, const double*, const SamplerRow&) {
-              if (chain == 2 && row == 0) throw 42;
+            execs, ecfg, kChains,
+            [&](int, int64_t, bool, int64_t, int64_t) {
+              prog_calls.fetch_add(1, std::memory_order_relaxed);
+              if (std::this_thread::get_id() != main_tid)
+                prog_on_main.store(false, std::memory_order_relaxed);
+            },
+            1, {},
+            [&](int chain, int64_t row, const double*, const SamplerRow&) {
+              if (chain == 2 && row == 0) {
+                if (std::this_thread::get_id() != main_tid)
+                  threw_on_worker.store(true, std::memory_order_relaxed);
+                throw 42;
+              }
             });
       } catch (int v) {
         caught_int = v;
       }
       expect_in("par worker non-std::exception rethrown", caught_int, 42, 42);
+      expect_in("par worker throw off main thread",
+                threw_on_worker.load() ? 1 : 0, 1, 1);
+      expect_in("par worker progress delivered", prog_calls.load() >= 1 ? 1 : 0,
+                1, 1);
+      expect_in("par worker progress on main thread",
+                prog_on_main.load() ? 1 : 0, 1, 1);
+
+      // Throwing copy constructor during worker setup (`WalnutsConfig cc =
+      // cfg`) hits chain_runner.hpp's outer worker catch before walnuts.cpp's
+      // inner try/catch.
+      struct ThrowingCopyOnStored {
+        std::thread::id main_tid;
+        std::atomic<int>* worker_copies;
+        std::atomic<bool>* threw_off_main;
+        ThrowingCopyOnStored(std::thread::id mt, std::atomic<int>* wc,
+                             std::atomic<bool>* tom)
+            : main_tid(mt), worker_copies(wc), threw_off_main(tom) {}
+        ThrowingCopyOnStored(const ThrowingCopyOnStored& o)
+            : main_tid(o.main_tid),
+              worker_copies(o.worker_copies),
+              threw_off_main(o.threw_off_main) {
+          if (std::this_thread::get_id() != main_tid) {
+            if (worker_copies->fetch_add(1, std::memory_order_relaxed) == 1) {
+              threw_off_main->store(true, std::memory_order_relaxed);
+              throw std::runtime_error("copy-boom");
+            }
+          }
+        }
+        ThrowingCopyOnStored(ThrowingCopyOnStored&&) noexcept = default;
+        void operator()(int64_t, const double*, const SamplerRow&) const {}
+      };
+      std::atomic<int> worker_copies{0};
+      std::atomic<bool> copy_threw_off_main{false};
+      std::atomic<bool> copy_prog_on_main{true};
+      WalnutsConfig copy_cfg = ecfg;
+      copy_cfg.on_stored =
+          ThrowingCopyOnStored{main_tid, &worker_copies, &copy_threw_off_main};
+      std::string caught_copy;
+      try {
+        (void)run_walnuts_chains(
+            execs, copy_cfg, kChains,
+            [&](int, int64_t, bool, int64_t, int64_t) {
+              if (std::this_thread::get_id() != main_tid)
+                copy_prog_on_main.store(false, std::memory_order_relaxed);
+            },
+            1);
+      } catch (const std::runtime_error& e) {
+        caught_copy = e.what();
+      }
+      expect_in("par worker copy-ctor exception rethrown",
+                caught_copy == "copy-boom" ? 1 : 0, 1, 1);
+      expect_in("par worker copy-ctor threw off main thread",
+                copy_threw_off_main.load() ? 1 : 0, 1, 1);
+      expect_in("par worker copy-ctor progress on main thread",
+                copy_prog_on_main.load() ? 1 : 0, 1, 1);
     }
   }
 
