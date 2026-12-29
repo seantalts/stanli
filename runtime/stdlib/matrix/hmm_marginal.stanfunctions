@@ -39,6 +39,40 @@ real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
   int K = rows(log_omegas);
   int T = cols(log_omegas);
   matrix[K, K] Gt = Gamma';
+  // Keep the hot forward loop branch-free. Only enter the shifted log-space
+  // path when an emission approaches IEEE-754 subnormal range (exp(-690)
+  // ~ 2.2e-300), where dividing by stop_grad(norm) would overflow 1 / norm
+  // in reverse-mode AD.
+  if (min(log_omegas) < -690.0) {
+    real s0 = stop_grad(max(log_omegas[, 1]));
+    real init_s = 0.0;
+    vector[K] a0 = exp(log_omegas[, 1]) .* rho;
+    real n0 = stop_grad(max(a0));
+    if (n0 > 0.0 && n0 <= 1e-300 && !is_inf(s0) && !is_nan(s0)) {
+      init_s = s0;
+      a0 = exp(log_omegas[, 1] - init_s) .* rho;
+      n0 = stop_grad(max(a0));
+    }
+    vector[K] alpha = a0 / n0;
+    real log_norm = init_s + log(n0);
+    for (t in 2:T) {
+      vector[K] prev = Gt * alpha;
+      alpha = exp(log_omegas[, t]) .* prev;
+      real col_norm = stop_grad(max(alpha));
+      real col_s = 0.0;
+      if (col_norm > 0.0 && col_norm <= 1e-300) {
+        real s_col = stop_grad(max(log_omegas[, t]));
+        if (!is_inf(s_col) && !is_nan(s_col)) {
+          col_s = s_col;
+          alpha = exp(log_omegas[, t] - col_s) .* prev;
+          col_norm = stop_grad(max(alpha));
+        }
+      }
+      alpha = alpha / col_norm;
+      log_norm = col_s + log(col_norm) + log_norm;
+    }
+    return log(sum(alpha)) + log_norm;
+  }
   matrix[K, T] omegas = exp(log_omegas);
   vector[K] alpha = omegas[, 1] .* rho;
   real norm = stop_grad(max(alpha));

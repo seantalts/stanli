@@ -320,6 +320,51 @@ void test_extreme_and_nonfinite() {
     c.Gamma = {0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0};
     run_oracle_check("permutation_gamma", c, 7u);
   }
+  // Subnormal positive emission normalizers must not overflow 1 / norm in
+  // reverse mode AD (omega = exp(-720) ~ 2.03e-313).
+  {
+    const std::string src = hmm_model_src(1, 1, 7u);
+    CompiledModel cm = compile_model(stanc("subnorm_1x1", src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    p[0] = -720.0;
+    p[1] = 1.0;
+    p[2] = 1.0;
+    std::vector<double> grad(3, 0.0);
+    const double lp = ex.gradient(grad.data());
+    check_hmm_val("subnorm_1x1: val", lp, -720.0);
+    check_hmm_val("subnorm_1x1: g_lo[0]", grad[0], 1.0);
+    check_hmm_val("subnorm_1x1: g_G[0]", grad[1], 0.0);
+    check_hmm_val("subnorm_1x1: g_r[0]", grad[2], 1.0);
+  }
+  {
+    const HmmCase c = {
+        2, 1, {-720.0, -725.0}, {1.0, 0.0, 0.0, 1.0}, {0.5, 0.5}};
+    const std::string src = hmm_model_src(2, 1, 7u);
+    CompiledModel cm = compile_model(stanc("subnorm_2x1", src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    std::copy(c.log_omega.begin(), c.log_omega.end(), p);
+    std::copy(c.Gamma.begin(), c.Gamma.end(), p + 2);
+    std::copy(c.rho.begin(), c.rho.end(), p + 6);
+    std::vector<double> grad(static_cast<size_t>(ex.n_params()), 0.0);
+    const double lp = ex.gradient(grad.data());
+    // Shift-invariant oracle (+720 on log_omega).
+    stan::math::nested_rev_autodiff nested;
+    VarMat lo_v(2, 1), G_v(2, 2);
+    VarVec r_v(2);
+    lo_v(0, 0) = 0.0;
+    lo_v(1, 0) = -5.0;
+    for (int i = 0; i < 4; ++i) G_v.data()[i] = c.Gamma[i];
+    for (int i = 0; i < 2; ++i) r_v.data()[i] = c.rho[i];
+    Var out = stan::math::hmm_marginal(lo_v, G_v, r_v);
+    stan::math::grad(out.vi_);
+    check_hmm_val("subnorm_2x1: val", lp, out.val() - 720.0);
+    check_hmm_val("subnorm_2x1: g_lo[0]", grad[0], lo_v(0, 0).adj());
+    check_hmm_val("subnorm_2x1: g_lo[1]", grad[1], lo_v(1, 0).adj());
+    check_hmm_val("subnorm_2x1: g_r[0]", grad[6], r_v(0).adj());
+    check_hmm_val("subnorm_2x1: g_r[1]", grad[7], r_v(1).adj());
+  }
 }
 
 void test_error_handling() {

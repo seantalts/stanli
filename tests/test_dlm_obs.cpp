@@ -367,6 +367,37 @@ void test_empty_and_errors() {
     d.V_mat(0, 0) = 0.0;
     expect_domain("zero_Q0_mat", d);
   }
+  // Permutation-invariant pivoted LDLT rejection on borderline matrices
+  // (2x2, 3x3, and 4x4 general Cholesky paths).
+  auto make_borderline = [&](int k, bool permute) {
+    DlmInputs d;
+    d.r = k;
+    d.T = 1;
+    d.n = k;
+    d.v_matrix = true;
+    d.y = Eigen::MatrixXd::Zero(k, 1);
+    d.F = Eigen::MatrixXd::Zero(k, k);
+    d.G = Eigen::MatrixXd::Zero(k, k);
+    d.W = Eigen::MatrixXd::Zero(k, k);
+    d.m0 = Eigen::VectorXd::Zero(k);
+    d.C0 = Eigen::MatrixXd::Identity(k, k);
+    d.V_mat = Eigen::MatrixXd::Identity(k, k);
+    const int a = permute ? 1 : 0;
+    const int b = permute ? 0 : 1;
+    d.V_mat(a, a) = 1.5e-16;
+    d.V_mat(b, b) = 1.0;
+    d.V_mat(a, b) = 1e-8;
+    d.V_mat(b, a) = 1e-8;
+    return d;
+  };
+  for (int k : {2, 3, 4}) {
+    expect_domain(
+        "borderline_ldlt_" + std::to_string(k) + "x" + std::to_string(k),
+        make_borderline(k, false));
+    expect_domain(
+        "borderline_ldlt_perm_" + std::to_string(k) + "x" + std::to_string(k),
+        make_borderline(k, true));
+  }
 }
 
 void test_executor_reuse_and_threads() {

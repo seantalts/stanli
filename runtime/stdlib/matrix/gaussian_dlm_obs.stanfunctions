@@ -141,28 +141,34 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       real q00 = f00 * p00 + f10 * p10 + v00;
       real q10 = f01 * p00 + f11 * p10 + v10;
       real q11 = f01 * p01 + f11 * p11 + v11;
-      real d0 = q00;
+      // Pivoted 2x2 LDLT of Q matching Eigen's LDLT pivot selection and
+      // threshold (rejects borderline matrices whose pivoted residual <= 1e-16).
+      int sw = q11 > q00 ? 1 : 0;
+      real d0 = sw ? q11 : q00;
+      real qb = sw ? q00 : q11;
       if (!(d0 > 1e-16))
         reject("log_determinant_spd: matrix argument is 0, ",
                "matrix is negative definite");
       real id0 = 1.0 / d0;
       real l10 = q10 * id0;
-      real d1 = q11 - l10 * q10;
-      if (!(d1 > 1e-16))
+      real d1 = qb - l10 * q10;
+      if (!(d1 > 1e-16) || !(d1 > 1e-16 * d0))
         reject("log_determinant_spd: matrix argument is 0, ",
                "matrix is negative definite");
       real id1 = 1.0 / d1;
       real e0 = y[1, t] - (f00 * a0 + f10 * a1);
       real e1 = y[2, t] - (f01 * a0 + f11 * a1);
-      real z0 = e0;
-      real z1 = e1 - l10 * z0;
+      real ea = sw ? e1 : e0;
+      real eb = sw ? e0 : e1;
+      real z0 = ea;
+      real z1 = eb - l10 * z0;
       real wz0 = z0 * id0;
       real wz1 = z1 * id1;
       acc += log(d0) + log(d1) + z0 * wz0 + z1 * wz1;
-      real u00 = p00;
-      real u10 = p01 - l10 * u00;
-      real u01 = p10;
-      real u11 = p11 - l10 * u01;
+      real u00 = sw ? p01 : p00;
+      real u10 = (sw ? p00 : p01) - l10 * u00;
+      real u01 = sw ? p11 : p10;
+      real u11 = (sw ? p10 : p11) - l10 * u01;
       real iu00 = u00 * id0; real iu10 = u10 * id1;
       real iu01 = u01 * id0; real iu11 = u11 * id1;
       m0_s = a0 + u00 * wz0 + u10 * wz1;
@@ -232,7 +238,10 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       real q11 = f01 * p01 + f11 * p11 + f21 * p21 + v11;
       real q21 = f02 * p01 + f12 * p11 + f22 * p21 + v21;
       real q22 = f02 * p02 + f12 * p12 + f22 * p22 + v22;
-      // Unpivoted 3x3 LDLT of Q: Q = L * D * L'
+      // Unpivoted 3x3 LDLT of Q: Q = L * D * L'. For ill-conditioned pivots
+      // (<= 1e-4 * max_diag), verify against pivoted Eigen LDLT so rejection
+      // semantics match Stan Math regardless of row/column permutation.
+      real max_d = fmax(fmax(q00, q11), q22);
       real d0 = q00;
       if (!(d0 > 1e-16))
         reject("log_determinant_spd: matrix argument is 0, ",
@@ -251,6 +260,17 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       if (!(d2 > 1e-16))
         reject("log_determinant_spd: matrix argument is 0, ",
                "matrix is negative definite");
+      if (!(d0 > 1e-4 * max_d && d1 > 1e-4 * max_d && d2 > 1e-4 * max_d)) {
+        matrix[3, 3] Qm;
+        Qm[1, 1] = q00; Qm[2, 1] = q10; Qm[3, 1] = q20;
+        Qm[1, 2] = q10; Qm[2, 2] = q11; Qm[3, 2] = q21;
+        Qm[1, 3] = q20; Qm[2, 3] = q21; Qm[3, 3] = q22;
+        vector[3] dp = ldlt_d(Qm);
+        real mdp = max(dp);
+        if (!(min(dp) > 1e-16) || !(min(dp) > 1e-16 * mdp))
+          reject("log_determinant_spd: matrix argument is 0, ",
+                 "matrix is negative definite");
+      }
       real id2 = 1.0 / d2;
       // e = y[, t] - F' * a
       real e0 = y[1, t] - (f00 * a0 + f10 * a1 + f20 * a2);
@@ -321,13 +341,23 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       } else {
         matrix[r, r] L = cholesky_decompose(Q);
         vector[r] dL = diagonal(L);
+        real max_dL = max(dL);
         real log_det = 0;
+        int near_sing = 0;
         for (k in 1:r) {
           real dk = dL[k];
           if (!(dk > 1e-8))
             reject("log_determinant_spd: matrix argument is 0, ",
                    "matrix is negative definite");
+          if (!(dk > 1e-4 * max_dL)) near_sing = 1;
           log_det += log(dk);
+        }
+        if (near_sing) {
+          vector[r] dp = ldlt_d(Q);
+          real mdp = max(dp);
+          if (!(min(dp) > 1e-16) || !(min(dp) > 1e-16 * mdp))
+            reject("log_determinant_spd: matrix argument is 0, ",
+                   "matrix is negative definite");
         }
         vector[r] z = mdivide_left_tri_low(L, e);
         if (t < T) {
