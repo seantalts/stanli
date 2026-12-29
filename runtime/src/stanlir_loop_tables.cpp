@@ -631,6 +631,7 @@ class Recorder {
     // and its frame, and the bound also stops such a recording early.
     max_body_ = 2 * weight(nest) + 32;
     max_copied_ = weight(nest) + 16;
+    if (budget_ <= 0) return false;
     // The outermost cut first: its blocks are the loop's own trips.
     for (target_ = 0; target_ <= depth; ++target_) {
       ++epoch_;
@@ -645,11 +646,15 @@ class Recorder {
       fail_ = Fail::None;
       visits_ = resolved_ = recorded_ = body_ = whole_ops_ = 0;
       rec_depth_ = INT_MAX;
-      limit_ = budget_;
+      // Reserve part of the remaining budget so a single failing outer loop
+      // nest cannot starve its inner loops, siblings, or the post-hoist pass.
+      const int64_t attempt_limit =
+          depth > 0 ? std::max<int64_t>(1, budget_ / 2) : budget_;
+      limit_ = attempt_limit;
       block_ = -1;
       arm_ = -1;
       const bool ok = op(nest, 0) && results();
-      budget_ = limit_ - visits_;
+      budget_ -= attempt_limit - (limit_ - visits_);
       if (fail_ == Fail::Stop || budget_ <= 0) return false;
       // Whether an op is known does not depend on the cut: a cut at or
       // below the shallowest op that the parameters reach records it
