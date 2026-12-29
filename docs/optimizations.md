@@ -545,6 +545,15 @@ and `Own LOC` excludes the shared `libs/veclift/` compiler backend
 | Hoist unary ops past gather | `hoist_unary_gather` | 540 | **1.000×** | 1.000× | +0.05% | 6 / 1 / 0 | 5 / 0 | `ldaK2` 1.34×, `diamonds` 1.15×, `radon_variable_slope_noncentered` 1.09× |
 | Row-panel L1 tiling | `row_panel` | 1,264 | **1.000×** | 1.000× | +0.94% | 4 / 0 / 0 | 2 / 0 | `diamonds` 1.16×, `nn_rbm1bJ100` 1.08×, `arK` 1.06× |
 
+Sorted by `All-411 GM` descending. **`All-411 GM`** is the geometric mean of
+`time_off / time_on` across all 411 corpus models (each model gets an equal
+`1/411` vote). **`Fam GM`** is the same geometric mean after grouping related
+model variants into 342 families. **`v3 Eff %`** is the family-deduplicated
+total gradient-time increase when the pass is disabled, with each family
+iteratively capped at ≤ 10% of total baseline weight (via
+`tools/hillclimb/scorecard.py`), so heavy models count more than tiny ones
+without a couple of giants dominating.
+
 ### Methodology & Caveats
 
 - **Reproducing:** `python3 harnesses/ablate_roi.py <posteriordb> <out_dir> --bin build-rel/bench_grad --rounds 3` (each arm interleaves baseline and ablated evaluations round-by-round on the same binary, writing full raw per-model JSONL files under `<out_dir>`).
