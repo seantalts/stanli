@@ -88,14 +88,14 @@
       "category": "referees",
       "invariant": "Enforces CI routing, sanitizer/release gating, cache safety, and silent-failure guards.",
       "check": "Assertions reflect real gates; never weaken a check just to turn a red workflow green.",
-      "read_focus": "CiPolicyTest, DevRuntimeReleaseTest, ReleasePromotionTest, CheckVersionsTest, SilentFailureGuardTest."
+      "read_focus": "CiPolicyTest, ReleasePromotionTest, CheckVersionsTest, SilentFailureGuardTest."
     },
     {
       "path": ".github/workflows/wheels.yml",
       "category": "release_and_governance",
       "invariant": "Authoritative CI, sanitizer, replay, packaging, Pages, and release-promotion workflow.",
       "check": "PR/main/tag gates fail closed, shell pipes enable pipefail, and releases require verified checks.",
-      "read_focus": "changes, static_checks, asan, pages, release-source, runtime-release, publish-cran-source, dev-runtime-release."
+      "read_focus": "changes, static_checks, asan, pages, release-source, runtime-release, publish-cran-source."
     },
     {
       "path": "tools/check_versions.sh",

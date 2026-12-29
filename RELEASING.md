@@ -69,17 +69,19 @@ directly into the package, so users need no separate runtime download.
 shortcut that builds the lightweight bridge alone and expects `STANLI_RUNTIME`
 to point at a locally built runtime matching `STANLI_ABI_VERSION`.
 
-The `runtime-release` job currently attaches six runtime tarballs
-(`stanli-runtime-<os>-<arch>.tar.gz`, including `emscripten-wasm32` which
-`r/configure` fetches for webR cross-builds), the R source package, and the
-portable compiler `stanli-compiler.js` with its `.stamp` provenance file
-to the GitHub Release. The compiler is the js_of_ocaml build of the pinned
+The `runtime-release` job attaches `stanli-runtime-emscripten-wasm32.tar.gz`
+(which `r/configure` fetches for webR cross-builds), the R source package,
+the five CLI archives with `SHA256SUMS`, and the portable compiler
+`stanli-compiler.js` with its `.stamp` provenance file to the GitHub Release.
+Desktop `stanli-runtime-<os>-<arch>.tar.gz` tarballs are built only as
+internal workflow artifacts for CI testing and are no longer attached to
+GitHub Releases. The compiler is the js_of_ocaml build of the pinned
 stanc3 fork; it turns `.stan` source into the portable MIR that this
 release's runtime accepts. The same bytes are committed as
 `r/inst/js/stanc.js`. It attaches them while the release is still a draft,
-because a published release is immutable. R-universe's registry
-tracks `*release`, so a new release advances the package automatically,
-after R-universe's own platform builds finish.
+because a published release is immutable. After a verified `v*` or `r-v*`
+release, `publish-cran-source` builds the self-contained runtime+R source
+tree and force-pushes it to the orphan `cran-source` branch for R-universe.
 
 The R package builds from `r/` alone, so it carries a copy of
 `runtime/include/stanli/capi.h` in `r/src/stanli_capi.h`. Copy the header
@@ -110,12 +112,13 @@ git tag -a r-v0.33.0.1 -m "stanli R 0.33.0.1" && git push origin r-v0.33.0.1
 The `r-release` job runs only after `release-source` finds the R jobs green
 on `main` for the tagged commit. It then checks that the tag equals the
 `r/DESCRIPTION` version, that the version has the X.Y.Z.N form, and that
-`vX.Y.Z` is a published release. It builds and installs the package, downloads
-the matching `vX.Y.Z` runtime asset, and runs the installed tests against it
-via `STANLI_RUNTIME`.
-A package that needs a newer runtime fails here. Last, it publishes the
-release with the source package and marks it latest, which moves R-universe
-and `@*release` installs.
+`vX.Y.Z` is a published release. It builds and installs the package, extracts
+`stanli/_bin/libstanli.so` from the matching `stanli==X.Y.Z` manylinux wheel
+on PyPI, and runs the installed tests against it via `STANLI_RUNTIME`.
+A package that needs a newer runtime fails here. It then publishes the
+release with the lightweight source package and pinned `vX.Y.Z` CLI archives
+as latest, and `publish-cran-source` updates the orphan `cran-source` branch
+with the self-contained runtime+R source tree built from `HEAD`.
 
 The next full release bumps every version to X.Y.(Z+1) or later as usual.
 `tools/check_versions.sh` accepts an `r/DESCRIPTION` version equal to the
@@ -128,10 +131,10 @@ fresh directory on a small model, and package it with `LICENSE` and
 `THIRD_PARTY_LICENSES.md` as one of five archives:
 `stanli-cli-darwin-arm64.tar.gz`, `stanli-cli-darwin-x86_64.tar.gz`,
 `stanli-cli-linux-x86_64.tar.gz`, `stanli-cli-linux-aarch64.tar.gz` and
-`stanli-cli-windows-x86_64.zip`. `runtime-release` fails unless all five
-are present. It then writes `SHA256SUMS` (sha256sum's format, with bare
-file names) for the CLI archives and the runtime tarballs, and attaches
-the archives and `SHA256SUMS` to the draft release with the other assets.
+`stanli-cli-windows-x86_64.zip`. `runtime-release` fails unless all five are present. It then writes
+`SHA256SUMS` (sha256sum's format, with bare file names) for the five CLI
+archives and `stanli-runtime-emscripten-wasm32.tar.gz`, and attaches the
+archives and `SHA256SUMS` to the draft release with the other assets.
 `install.sh` reads `SHA256SUMS` from the release that it installs from and
 refuses an archive whose checksum does not match.
 

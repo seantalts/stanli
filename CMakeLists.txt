@@ -2388,8 +2388,8 @@ if(Python3_Interpreter_FOUND)
     set(STANLI_SIGNATURE_TIMEOUT_ARGS --timeout 860)
   endif()
   # A fixed subset of the signature models also carries the label
-  # signature_refs_smoke. The win_amd64 job runs only this subset on pull
-  # requests and all of the models after merge. Between them, the ten
+  # signature_refs_smoke. Pull requests run only this subset on Linux and
+  # Windows, and main/manual runs execute all 74 models. Between them, the ten
   # models cover scalar and vectorized builtins, matrix functions (Cholesky,
   # eigen, QR, quad_form), CDFs, LPDFs, LPMFs, GLMs and multivariate
   # densities. tests/test_ci_policy.py checks these stems against the
@@ -2421,7 +2421,7 @@ if(Python3_Interpreter_FOUND)
   # (3-4 models each, keeping every shard comfortably below the 900 s CTest
   # timeout under ASan/UBSan).
   # Every test carries signature_refs plus exactly one of signature_refs_smoke
-  # or signature_refs_full_only, letting PR Windows runs exclude only
+  # or signature_refs_full_only, letting PR runs exclude only
   # ^signature_refs_full_only$ in a single ctest invocation.
   set(STANLI_SIGNATURE_HEAVY_MODELS
       density_signatures_09 density_signatures_14 density_signatures_16)
@@ -2548,7 +2548,7 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tests/test_stanc3_good.py
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   if(STANLI_ENABLE_JIT)
-    set(STANLI_JIT_BITS_SHARDS 8)
+    set(STANLI_JIT_BITS_SHARDS 16)
     math(EXPR _jit_bits_last "${STANLI_JIT_BITS_SHARDS} - 1")
     foreach(_shard RANGE ${_jit_bits_last})
       add_test(NAME test_jit_bits_${_shard}
@@ -2782,14 +2782,6 @@ set(STANLI_LONG_TESTS
   test_blas_chains_gp_parallel_free 150
   test_blas_chains_gp_parallel_filled 150
   test_blas_chains_gp 120
-  test_jit_bits_0 100
-  test_jit_bits_1 100
-  test_jit_bits_2 100
-  test_jit_bits_3 100
-  test_jit_bits_4 100
-  test_jit_bits_5 100
-  test_jit_bits_6 100
-  test_jit_bits_7 100
   test_novar_p2_matrix 50
   test_write_array 45
   test_stdlib_density_0 45
