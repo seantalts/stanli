@@ -3,8 +3,10 @@
 
 CPUID-guarded rdrand/rdseed, tzcnt (which decodes as rep bsf on older CPUs),
 the CET shadow-stack no-ops, and non-FMA AVX/AVX2 instructions confined
-strictly to the explicitly allowlisted CPUID-guarded kernel symbols in
-stanli::avx2:: are allowed. FMA instructions are rejected everywhere.
+strictly to the dedicated .stanli_avx2 / __stanli_avx2 section (and, when
+unstripped, strictly to the explicitly allowlisted CPUID-guarded kernel
+symbols in stanli::avx2::) are allowed. FMA instructions are rejected
+everywhere.
 """
 
 import argparse
@@ -62,6 +64,8 @@ LOOKUP = {m: ext for ext, names in EXTENSIONS.items() for m in names}
 ROW = re.compile(r"^\s*([0-9a-f]+):\s*(.*)$")
 RAW_BYTES = re.compile(r"^(?:[0-9a-f]{2}\s*)+$")
 SYMBOL = re.compile(r"^[0-9a-f]+ <(.*)>:$")
+SECTION = re.compile(r"^Disassembly of section ([^:]+):$")
+ALLOWED_AVX2_SECTIONS = frozenset({".stanli_avx2", "__stanli_avx2", "__TEXT,__stanli_avx2"})
 
 
 def mnemonic_and_operands(text):
@@ -133,9 +137,15 @@ def is_guarded_avx2_symbol(symbol):
 def scan_lines_with_count(lines):
     hits = {}
     row_count = 0
+    section = None
     symbol = None
     for line in lines:
         line = line.rstrip("\n")
+        sec = SECTION.match(line)
+        if sec:
+            section = sec.group(1).strip()
+            symbol = None
+            continue
         sym = SYMBOL.match(line)
         if sym:
             symbol = sym.group(1)
@@ -149,7 +159,18 @@ def scan_lines_with_count(lines):
         row_count += 1
         extension = classify(mnemonic, operands)
         if extension:
-            if extension in ALLOWED_AVX_EXTENSIONS and is_guarded_avx2_symbol(symbol):
+            in_avx2_section = section in ALLOWED_AVX2_SECTIONS
+            stripped_or_guarded = (
+                symbol is None
+                or symbol == ""
+                or symbol == section
+                or is_guarded_avx2_symbol(symbol)
+            )
+            if (
+                extension in ALLOWED_AVX_EXTENSIONS
+                and in_avx2_section
+                and stripped_or_guarded
+            ):
                 continue
             hits.setdefault(extension, []).append(
                 (int(row.group(1), 16), line.strip(), symbol)

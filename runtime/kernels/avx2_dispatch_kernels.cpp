@@ -25,27 +25,59 @@
 namespace stanli {
 namespace avx2 {
 
+#if defined(__APPLE__)
+#define STANLI_AVX2_SECTION \
+  __attribute__((section("__TEXT,__stanli_avx2,regular,pure_instructions")))
+#else
+#define STANLI_AVX2_SECTION __attribute__((section(".stanli_avx2")))
+#endif
+
 // 4-lane AVX2 (non-FMA) adapter for veclift::math_formulas::exp_tab.
 struct Avx2F64x4Ops {
   using F = __m256d;
   using I = __m256i;
 
-  static inline F f(double v) noexcept { return _mm256_set1_pd(v); }
-  static inline I i(int64_t v) noexcept { return _mm256_set1_epi64x(v); }
-  static inline F add(F a, F b) noexcept { return _mm256_add_pd(a, b); }
-  static inline F sub(F a, F b) noexcept { return _mm256_sub_pd(a, b); }
-  static inline F mul(F a, F b) noexcept { return _mm256_mul_pd(a, b); }
-  static inline F unfused_madd(F a, F b, F c) noexcept {
+  static inline STANLI_AVX2_SECTION F f(double v) noexcept {
+    return _mm256_set1_pd(v);
+  }
+  static inline STANLI_AVX2_SECTION I i(int64_t v) noexcept {
+    return _mm256_set1_epi64x(v);
+  }
+  static inline STANLI_AVX2_SECTION F add(F a, F b) noexcept {
+    return _mm256_add_pd(a, b);
+  }
+  static inline STANLI_AVX2_SECTION F sub(F a, F b) noexcept {
+    return _mm256_sub_pd(a, b);
+  }
+  static inline STANLI_AVX2_SECTION F mul(F a, F b) noexcept {
+    return _mm256_mul_pd(a, b);
+  }
+  static inline STANLI_AVX2_SECTION F unfused_madd(F a, F b, F c) noexcept {
     return _mm256_add_pd(_mm256_mul_pd(a, b), c);
   }
-  static inline F madd(F a, F b, F c) noexcept { return unfused_madd(a, b, c); }
-  static inline I sub_i(I a, I b) noexcept { return _mm256_sub_epi64(a, b); }
-  static inline I add_i(I a, I b) noexcept { return _mm256_add_epi64(a, b); }
-  static inline I band(I a, I b) noexcept { return _mm256_and_si256(a, b); }
-  static inline I shl(I a, int k) noexcept { return _mm256_slli_epi64(a, k); }
-  static inline I f_to_i(F x) noexcept { return _mm256_castpd_si256(x); }
-  static inline F i_to_f(I x) noexcept { return _mm256_castsi256_pd(x); }
-  static inline void exp_tab_lookup(I idx, F& tail, I& sbits) noexcept {
+  static inline STANLI_AVX2_SECTION F madd(F a, F b, F c) noexcept {
+    return unfused_madd(a, b, c);
+  }
+  static inline STANLI_AVX2_SECTION I sub_i(I a, I b) noexcept {
+    return _mm256_sub_epi64(a, b);
+  }
+  static inline STANLI_AVX2_SECTION I add_i(I a, I b) noexcept {
+    return _mm256_add_epi64(a, b);
+  }
+  static inline STANLI_AVX2_SECTION I band(I a, I b) noexcept {
+    return _mm256_and_si256(a, b);
+  }
+  static inline STANLI_AVX2_SECTION I shl(I a, int k) noexcept {
+    return _mm256_slli_epi64(a, k);
+  }
+  static inline STANLI_AVX2_SECTION I f_to_i(F x) noexcept {
+    return _mm256_castpd_si256(x);
+  }
+  static inline STANLI_AVX2_SECTION F i_to_f(I x) noexcept {
+    return _mm256_castsi256_pd(x);
+  }
+  static inline STANLI_AVX2_SECTION void exp_tab_lookup(I idx, F& tail,
+                                                        I& sbits) noexcept {
     alignas(32) uint64_t idxs[4];
     alignas(32) double tbuf[4];
     alignas(32) uint64_t sbuf[4];
@@ -60,7 +92,7 @@ struct Avx2F64x4Ops {
   }
 };
 
-static inline double hsum256(__m256d v) noexcept {
+static inline STANLI_AVX2_SECTION double hsum256(__m256d v) noexcept {
   const __m128d lo = _mm256_castpd256_pd128(v);
   const __m128d hi = _mm256_extractf128_pd(v, 1);
   const __m128d sum2 = _mm_add_pd(lo, hi);
@@ -68,7 +100,8 @@ static inline double hsum256(__m256d v) noexcept {
   return _mm_cvtsd_f64(_mm_add_sd(sum2, shuf));
 }
 
-static inline double exp_tab_scalar_avx2(double x) noexcept {
+static inline STANLI_AVX2_SECTION double exp_tab_scalar_avx2(
+    double x) noexcept {
   if (std::fabs(x) <= veclift::math_tables::kExpTabMaxAbs) {
     alignas(32) double in4[4] = {x, 0.0, 0.0, 0.0};
     alignas(32) double out4[4];
@@ -80,7 +113,8 @@ static inline double exp_tab_scalar_avx2(double x) noexcept {
   return std::exp(x);
 }
 
-void exp_tab_vec(const double* in, double* out, size_t n) noexcept {
+STANLI_AVX2_SECTION void exp_tab_vec(const double* in, double* out,
+                                     size_t n) noexcept {
   const __m256d max_abs = _mm256_set1_pd(veclift::math_tables::kExpTabMaxAbs);
   const __m256d abs_mask =
       _mm256_castsi256_pd(_mm256_set1_epi64x(0x7FFFFFFFFFFFFFFFLL));
@@ -105,15 +139,18 @@ void exp_tab_vec(const double* in, double* out, size_t n) noexcept {
   }
 }
 
-static inline __m256d avx2_madd(__m256d a, __m256d b, __m256d c) noexcept {
+static inline STANLI_AVX2_SECTION __m256d avx2_madd(__m256d a, __m256d b,
+                                                    __m256d c) noexcept {
   return _mm256_add_pd(_mm256_mul_pd(a, b), c);
 }
 
-static inline __m256d avx2_fnmadd(__m256d a, __m256d b, __m256d c) noexcept {
+static inline STANLI_AVX2_SECTION __m256d avx2_fnmadd(__m256d a, __m256d b,
+                                                      __m256d c) noexcept {
   return _mm256_sub_pd(c, _mm256_mul_pd(a, b));
 }
 
-double gp_sq_dist(const double* a, const double* b, int64_t d) noexcept {
+STANLI_AVX2_SECTION double gp_sq_dist(const double* a, const double* b,
+                                      int64_t d) noexcept {
   __m256d acc0 = _mm256_setzero_pd();
   __m256d acc1 = _mm256_setzero_pd();
   int64_t k = 0;
@@ -138,8 +175,9 @@ double gp_sq_dist(const double* a, const double* b, int64_t d) noexcept {
   return sum;
 }
 
-void gp_iso_eval_arg(int kind, size_t pairs, double s, const double* src,
-                     double* arg) noexcept {
+STANLI_AVX2_SECTION void gp_iso_eval_arg(int kind, size_t pairs, double s,
+                                         const double* src,
+                                         double* arg) noexcept {
   const __m256d sv = _mm256_set1_pd(kind >= 2 ? -s : s);
   size_t p = 0;
   for (; p + 4 <= pairs; p += 4) {
@@ -149,8 +187,9 @@ void gp_iso_eval_arg(int kind, size_t pairs, double s, const double* src,
   for (; p < pairs; ++p) arg[p] = src[p] * sc;
 }
 
-static inline void store_c_col4(double* c, __m256d v, __m256d al, __m256d bt,
-                                bool beta_zero) noexcept {
+static inline STANLI_AVX2_SECTION void store_c_col4(double* c, __m256d v,
+                                                    __m256d al, __m256d bt,
+                                                    bool beta_zero) noexcept {
   if (beta_zero) {
     _mm256_storeu_pd(c, _mm256_mul_pd(al, v));
   } else {
@@ -159,10 +198,10 @@ static inline void store_c_col4(double* c, __m256d v, __m256d al, __m256d bt,
   }
 }
 
-static inline void gemm_col_block_8x4(int64_t k, const double* a, int64_t lda,
-                                      const double* b, int64_t bk, int64_t bn,
-                                      double* c, int64_t ldc, __m256d al,
-                                      __m256d bt, bool beta_zero) noexcept {
+static inline STANLI_AVX2_SECTION void gemm_col_block_8x4(
+    int64_t k, const double* a, int64_t lda, const double* b, int64_t bk,
+    int64_t bn, double* c, int64_t ldc, __m256d al, __m256d bt,
+    bool beta_zero) noexcept {
   __m256d c00 = _mm256_setzero_pd(), c10 = _mm256_setzero_pd();
   __m256d c01 = _mm256_setzero_pd(), c11 = _mm256_setzero_pd();
   __m256d c02 = _mm256_setzero_pd(), c12 = _mm256_setzero_pd();
@@ -195,10 +234,10 @@ static inline void gemm_col_block_8x4(int64_t k, const double* a, int64_t lda,
   store_c_col4(c + 3 * ldc + 4, c13, al, bt, beta_zero);
 }
 
-static inline void gemm_col_block_4x4(int64_t k, const double* a, int64_t lda,
-                                      const double* b, int64_t bk, int64_t bn,
-                                      double* c, int64_t ldc, __m256d al,
-                                      __m256d bt, bool beta_zero) noexcept {
+static inline STANLI_AVX2_SECTION void gemm_col_block_4x4(
+    int64_t k, const double* a, int64_t lda, const double* b, int64_t bk,
+    int64_t bn, double* c, int64_t ldc, __m256d al, __m256d bt,
+    bool beta_zero) noexcept {
   __m256d c0 = _mm256_setzero_pd(), c1 = _mm256_setzero_pd();
   __m256d c2 = _mm256_setzero_pd(), c3 = _mm256_setzero_pd();
   for (int64_t p = 0; p < k; ++p) {
@@ -215,9 +254,11 @@ static inline void gemm_col_block_4x4(int64_t k, const double* a, int64_t lda,
   store_c_col4(c + 3 * ldc, c3, al, bt, beta_zero);
 }
 
-void dgemm_into(double* out, int64_t m, int64_t n, int64_t k, const double* a,
-                int64_t lda, bool trans_a, const double* b, int64_t ldb,
-                bool trans_b, double alpha, double beta) noexcept {
+STANLI_AVX2_SECTION void dgemm_into(double* out, int64_t m, int64_t n,
+                                    int64_t k, const double* a, int64_t lda,
+                                    bool trans_a, const double* b, int64_t ldb,
+                                    bool trans_b, double alpha,
+                                    double beta) noexcept {
   const bool beta_zero = (beta == 0.0);
   const __m256d al = _mm256_set1_pd(alpha);
   const __m256d bt = _mm256_set1_pd(beta);
@@ -315,8 +356,9 @@ void dgemm_into(double* out, int64_t m, int64_t n, int64_t k, const double* a,
   }
 }
 
-void dgemv_into(double* out, int64_t m, int64_t k, const double* a, int64_t lda,
-                bool trans_a, const double* b, double alpha) noexcept {
+STANLI_AVX2_SECTION void dgemv_into(double* out, int64_t m, int64_t k,
+                                    const double* a, int64_t lda, bool trans_a,
+                                    const double* b, double alpha) noexcept {
   if (!trans_a) {
     for (int64_t j = 0; j < k; ++j) {
       const double bj = alpha * b[j];
@@ -350,7 +392,7 @@ void dgemv_into(double* out, int64_t m, int64_t k, const double* a, int64_t lda,
   }
 }
 
-bool cholesky_lower_inplace(double* a, int64_t n) noexcept {
+STANLI_AVX2_SECTION bool cholesky_lower_inplace(double* a, int64_t n) noexcept {
   double max_diag = 0.0;
   for (int64_t j = 0; j < n; ++j) {
     const double d = a[j + j * n];
