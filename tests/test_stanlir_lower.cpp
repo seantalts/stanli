@@ -4434,87 +4434,143 @@ model {
   }
 
   // Reversed order, other elementwise ops, Downfrom/All/matrix slices,
-  // 3-arg fma, assignment, and runtime IndexUpfrom against static vector.
-  const std::pair<const char*, const char*> variants[] = {
-      {"rt_plus_upfrom", "target += sum(z[idx + 1:idx + n] + mu[2:]);"},
-      {"upfrom_sub_rt", "target += sum(mu[2:] - z[idx + 1:idx + n]);"},
-      {"upfrom_mul_rt", "target += sum(mu[2:] .* z[idx + 1:idx + n]);"},
-      {"upfrom_div_rt", "target += sum(mu[2:] ./ z[idx + 1:idx + n]);"},
-      {"upfrom_pow_rt", "target += sum(mu[2:] .^ z[idx + 1:idx + n]);"},
-      {"downfrom_plus_rt", "target += sum(mu[:4] + z[idx + 1:idx + n]);"},
+  // 3-arg fma, assignment, empty slice, and runtime IndexUpfrom against static
+  // vector, each checked against independent analytical lp AND gradient (not
+  // just JIT-vs-interp parity).
+  struct AnalyticalCase {
+    const char* name;
+    const char* body;
+    double lp;
+    std::vector<double> grad;
+  };
+  const auto grad_slice_const = [](int start, double c) {
+    std::vector<double> g(8, 0.0);
+    for (int j = start; j < start + 4; ++j) g[(size_t)j] = c;
+    return g;
+  };
+  const std::vector<double> div_g = {0.0,
+                                     -0.5 / (0.2 * 0.2),
+                                     -0.5 / (0.3 * 0.3),
+                                     -0.5 / (0.4 * 0.4),
+                                     -0.5 / (0.5 * 0.5),
+                                     0.0,
+                                     0.0,
+                                     0.0};
+  const double log_half = std::log(0.5);
+  const double pow_lp = std::pow(0.5, 0.2) + std::pow(0.5, 0.3) +
+                        std::pow(0.5, 0.4) + std::pow(0.5, 0.5);
+  const std::vector<double> pow_g = {0.0,
+                                     std::pow(0.5, 0.2) * log_half,
+                                     std::pow(0.5, 0.3) * log_half,
+                                     std::pow(0.5, 0.4) * log_half,
+                                     std::pow(0.5, 0.5) * log_half,
+                                     0.0,
+                                     0.0,
+                                     0.0};
+  const double lse_sum =
+      std::exp(0.7) + std::exp(0.8) + std::exp(0.9) + std::exp(1.0);
+  const double lse_lp = std::log(lse_sum);
+  const std::vector<double> lse_g = {0.0,
+                                     std::exp(0.7) / lse_sum,
+                                     std::exp(0.8) / lse_sum,
+                                     std::exp(0.9) / lse_sum,
+                                     std::exp(1.0) / lse_sum,
+                                     0.0,
+                                     0.0,
+                                     0.0};
+  const std::vector<double> fma_g = {0.0, 0.5, 1.5, 1.5, 1.5, 1.0, 0.0, 0.0};
+  const std::vector<double> up_static_g = {0.0, 1.0, 1.0, 1.0,
+                                           1.0, 1.0, 1.0, 1.0};
+  const std::vector<double> zero_g(8, 0.0);
+  const AnalyticalCase variants[] = {
+      {"rt_plus_upfrom", "target += sum(z[idx + 1:idx + n] + mu[2:]);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"upfrom_sub_rt", "target += sum(mu[2:] - z[idx + 1:idx + n]);", 0.6,
+       grad_slice_const(1, -1.0)},
+      {"upfrom_mul_rt", "target += sum(mu[2:] .* z[idx + 1:idx + n]);", 0.7,
+       grad_slice_const(1, 0.5)},
+      {"upfrom_div_rt", "target += sum(mu[2:] ./ z[idx + 1:idx + n]);",
+       0.5 / 0.2 + 0.5 / 0.3 + 0.5 / 0.4 + 0.5 / 0.5, div_g},
+      {"upfrom_pow_rt", "target += sum(mu[2:] .^ z[idx + 1:idx + n]);", pow_lp,
+       pow_g},
+      {"downfrom_plus_rt", "target += sum(mu[:4] + z[idx + 1:idx + n]);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"rt_downfrom_plus_upfrom",
+       "int k = 3 + idx; target += sum(mu[2:] + z[:k]);", 3.0,
+       grad_slice_const(0, 1.0)},
+      {"rt_downfrom_rev", "int k = 3 + idx; target += sum(z[:k] + mu[2:]);",
+       3.0, grad_slice_const(0, 1.0)},
       {"all_plus_rt",
        "vector[4] w = rep_vector(0.5, 4);"
-       "target += sum(w[:] + z[idx + 1:idx + n]);"},
+       "target += sum(w[:] + z[idx + 1:idx + n]);",
+       3.4, grad_slice_const(1, 1.0)},
       {"mat_col_upfrom_plus_rt",
        "matrix[5, 2] M = rep_matrix(0.5, 5, 2);"
-       "target += sum(M[2:, 1] + z[idx + 1:idx + n]);"},
+       "target += sum(M[2:, 1] + z[idx + 1:idx + n]);",
+       3.4, grad_slice_const(1, 1.0)},
       {"assign_upfrom_plus_rt",
-       "vector[4] d = mu[2:] + z[idx + 1:idx + n]; target += sum(d);"},
+       "vector[4] d = mu[2:] + z[idx + 1:idx + n]; target += sum(d);", 3.4,
+       grad_slice_const(1, 1.0)},
       {"assign_between_plus_rt",
-       "vector[4] d = mu[2:5] + z[idx + 1:idx + n]; target += sum(d);"},
-      {"mean_upfrom_plus_rt", "target += mean(mu[2:] + z[idx + 1:idx + n]);"},
+       "vector[4] d = mu[2:5] + z[idx + 1:idx + n]; target += sum(d);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"mean_upfrom_plus_rt", "target += mean(mu[2:] + z[idx + 1:idx + n]);",
+       0.85, grad_slice_const(1, 0.25)},
       {"lse_upfrom_plus_rt",
-       "target += log_sum_exp(mu[2:] + z[idx + 1:idx + n]);"},
+       "target += log_sum_exp(mu[2:] + z[idx + 1:idx + n]);", lse_lp, lse_g},
       {"fma_rt_rt",
        "target += sum(fma(mu[2:], z[idx + 1:idx + n], z[idx + 2:idx + n + "
-       "1]));"},
+       "1]));",
+       2.5, fma_g},
       {"rt_upfrom_static",
-       "target += sum(rep_vector(0.5, 8 - idx) + z[idx + 1:]);"},
+       "target += sum(rep_vector(0.5, 8 - idx) + z[idx + 1:]);", 7.0,
+       up_static_g},
+      {"empty_slice_sum",
+       "int m = idx - 1; target += sum(mu[5:4] + z[idx + 1:idx + m]);", 0.0,
+       zero_g},
   };
-  for (const auto& [name, body] : variants) {
+  for (const AnalyticalCase& vc : variants) {
     const std::string code =
         "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
         "  vector[5] mu = rep_vector(0.5, 5);\n"
         "  int idx = 0, n = 4;\n"
         "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
-        std::string(body) + "\n}\n";
-    const SourceRun ri = run_source(name, code, R"({"obs":[1,0,1]})", z, false);
-    expect_true(std::string(name) + " (interp): " + ri.error, ri.error.empty());
-    if (jit_available()) {
-      const SourceRun rn =
-          run_source(name, code, R"({"obs":[1,0,1]})", z, true);
-      expect_true(std::string(name) + " (native): " + rn.error,
-                  rn.error.empty());
-      close(std::string(name) + ": lp", rn.lp, ri.lp, 1e-12);
+        std::string(vc.body) + "\n}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag =
+          std::string(vc.name) + (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source(vc.name, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(tag + ": " + r.error, r.error.empty());
+      close(tag + ": lp", r.lp, vc.lp, 1e-12);
       for (size_t j = 0; j < z.size(); ++j)
-        close(std::string(name) + ": grad[" + std::to_string(j) + "]",
-              rn.grad[j], ri.grad[j], 1e-12);
+        close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], vc.grad[j],
+              1e-12);
     }
   }
-  // Exact values for reversed order, sub, mul, mean, and mismatch/OOB errors.
-  const auto check_eval = [&](const char* nm, const char* body, double lp) {
+
+  // Size mismatch, upper-bound overflow, and lower-bound underflow rejections.
+  const auto check_fail = [&](const char* nm, int init_idx, int n_val) {
     const std::string code =
         "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
         "  vector[5] mu = rep_vector(0.5, 5);\n"
-        "  int idx = 0, n = 4;\n"
-        "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
-        std::string(body) + "\n}\n";
-    const SourceRun r = run_source(nm, code, R"({"obs":[1,0,1]})", z, true);
-    expect_true(std::string(nm) + ": ok: " + r.error, r.error.empty());
-    close(std::string(nm) + ": lp", r.lp, lp, 1e-12);
-  };
-  check_eval("exact_rev", "target += sum(z[idx + 1:idx + n] + mu[2:]);", 3.4);
-  check_eval("exact_sub", "target += sum(mu[2:] - z[idx + 1:idx + n]);", 0.6);
-  check_eval("exact_mul", "target += sum(mu[2:] .* z[idx + 1:idx + n]);", 0.7);
-  check_eval("exact_mean", "target += mean(mu[2:] + z[idx + 1:idx + n]);",
-             0.85);
-  check_eval("exact_fma",
-             "target += sum(fma(mu[2:], z[idx + 1:idx + n], "
-             "z[idx + 2:idx + n + 1]));",
-             2.5);
-  const auto check_fail = [&](const char* nm, int n_val) {
-    const std::string code =
-        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
-        "  vector[5] mu = rep_vector(0.5, 5);\n"
-        "  int idx = 0, n = " +
-        std::to_string(n_val) +
+        "  int idx = " +
+        std::to_string(init_idx) + ", n = " + std::to_string(n_val) +
         ";\n  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n"
         "  target += sum(mu[2:] + z[idx + 1:idx + n]);\n}\n";
-    const SourceRun r = run_source(nm, code, R"({"obs":[1,0,1]})", z, true);
-    expect_true(std::string(nm) + ": expected error", !r.error.empty());
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source(nm, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(std::string(nm) + (native ? " (native)" : " (interp)") +
+                      ": expected error",
+                  !r.error.empty());
+    }
   };
-  check_fail("mismatch_n3", 3);
-  check_fail("oob_n8", 8);
+  check_fail("mismatch_n3", 0, 3);
+  check_fail("oob_hi_n8", 0, 8);
+  check_fail("oob_lo_neg", -2, 4);  // idx = -2 + 1 = -1 -> lo = 0 < 1
 }
 
 void test_bounded_rowvec_vec_matmul_source() {
