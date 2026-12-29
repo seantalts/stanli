@@ -13163,8 +13163,20 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
       b = expr(e.args[1]);
       if (a.is_bounded() || b.is_bounded()) {
         const bool is_arr_app = slice.slice == BuiltinSlice::AppendArray;
-        const bool is_mat_app = !is_arr_app && (a.kind == ViewKind::Matrix ||
-                                                b.kind == ViewKind::Matrix);
+        const bool by_row = slice.slice == BuiltinSlice::AppendRow;
+        const auto is_s_or = [](const Val& v, ViewKind k) {
+          return v.scalar() || v.kind == k;
+        };
+        const bool is_eigen_1d = !is_arr_app && !(a.scalar() && b.scalar()) &&
+                                 (by_row ? (is_s_or(a, ViewKind::Vector) &&
+                                            is_s_or(b, ViewKind::Vector))
+                                         : (is_s_or(a, ViewKind::RowVector) &&
+                                            is_s_or(b, ViewKind::RowVector)));
+        const bool is_mat_app =
+            !is_arr_app && !is_eigen_1d && !(a.scalar() && b.scalar()) &&
+            (a.scalar() || is_vec_or_row(a.kind) ||
+             a.kind == ViewKind::Matrix) &&
+            (b.scalar() || is_vec_or_row(b.kind) || b.kind == ViewKind::Matrix);
         const auto elem_of = [&](const Val& v, ValueId off) {
           if (v.scalar()) {
             ValueId sv = materialize(integer ? v : to_real(v));
@@ -13173,10 +13185,9 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
           ValueId cv = materialize(integer ? v : to_real(v));
           return b_.extract(cv, {off});
         };
-        if (!is_mat_app &&
-            (!is_arr_app ||
-             (a.kind == ViewKind::Array && b.kind == ViewKind::Array &&
-              a.array_depth() == 1 && b.array_depth() == 1))) {
+        if (is_eigen_1d || (is_arr_app && a.kind == ViewKind::Array &&
+                            b.kind == ViewKind::Array && a.array_depth() == 1 &&
+                            b.array_depth() == 1)) {
           const int64_t cap_a = a.scalar() ? 1 : a.len;
           const int64_t cap_b = b.scalar() ? 1 : b.len;
           const ValueId rt_a = a.scalar() ? c1() : active_len(a);
@@ -13209,7 +13220,6 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
             if (v.scalar()) return {c1(), c1()};
             return {active_len(v), c1()};
           };
-          const bool by_row = slice.slice == BuiltinSlice::AppendRow;
           const pair<ValueId, ValueId> rca = mat_rc(a);
           const pair<ValueId, ValueId> rcb = mat_rc(b);
           const ValueId ra = rca.first, ca = rca.second;

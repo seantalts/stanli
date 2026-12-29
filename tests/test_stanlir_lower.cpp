@@ -4681,6 +4681,89 @@ model {
             1e-12);
   }
 
+  // Nonuniform weighted matrix append tests covering:
+  //   append_row(row_vector, row_vector) -> 2 x 4 matrix
+  //   append_col(vector, vector)         -> 4 x 2 matrix
+  //   append_row(matrix, row_vector)     -> 3 x 4 matrix
+  //   append_col(matrix, vector)         -> 4 x 3 matrix
+  //   append_row(matrix, matrix)         -> 4 x 2 matrix
+  //   empty matrix append (0 x 2)
+  const std::string mat_app_code = R"(
+data { array[3] int obs; }
+parameters { vector[8] z; }
+model {
+  int idx = 0, n = 4;
+  for (j in 1:3) { if (obs[j] == 0) idx += 1; }
+  row_vector[4] ra = [1.0, 2.0, 3.0, 4.0];
+  row_vector[n] rb = to_row_vector(z[idx + 1:idx + n]);
+  matrix[2, 4] mrr = append_row(ra, rb);
+  matrix[2, 4] w24 = [[1.0, 2.0, 3.0, 5.0], [7.0, 11.0, 13.0, 17.0]];
+
+  vector[4] va = [2.0, 3.0, 5.0, 7.0]';
+  vector[n] vb = z[idx + 1:idx + n];
+  matrix[4, 2] mcv = append_col(va, vb);
+  matrix[4, 2] w42 = [[1.0, 19.0], [2.0, 23.0], [3.0, 29.0], [4.0, 31.0]];
+
+  matrix[3, 4] m34 = append_row(mrr, ra);
+  matrix[4, 3] m43 = append_col(mcv, va);
+  matrix[4, 2] m42 = append_row(mcv[:2, :], mcv[3:4, :]);
+  matrix[0, 2] me = append_row(mcv[2:1, :], mcv[3:2, :]);
+
+  target += sum(mrr .* w24) + sum(mcv .* w42)
+          + m34[2, 3] * 37.0 + m43[4, 2] * 41.0 + m42[3, 2] * 43.0 + sum(me);
+}
+)";
+  // z[2:5] = [0.2, 0.3, 0.4, 0.5]
+  // sum(mrr .* w24) = (1+4+9+20) + (7*0.2+11*0.3+13*0.4+17*0.5) = 52.4
+  // sum(mcv .* w42) = (2+6+15+28) + (19*0.2+23*0.3+29*0.4+31*0.5) = 88.8
+  // m34[2, 3] * 37 = 14.8; m43[4, 2] * 41 = 20.5; m42[3, 2] * 43 = 17.2
+  const double mat_app_lp = 52.4 + 88.8 + 14.8 + 20.5 + 17.2;
+  const std::vector<double> mat_app_g = {0.0,
+                                         7.0 + 19.0,
+                                         11.0 + 23.0,
+                                         13.0 + 29.0 + 37.0 + 43.0,
+                                         17.0 + 31.0 + 41.0,
+                                         0.0,
+                                         0.0,
+                                         0.0};
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag = std::string("bounded_mat_append") +
+                            (native ? " (native)" : " (interp)");
+    const SourceRun r = run_source("bounded_mat_append", mat_app_code,
+                                   R"({"obs":[1,0,1]})", z, native != 0);
+    expect_true(tag + ": " + r.error, r.error.empty());
+    close(tag + ": lp", r.lp, mat_app_lp, 1e-11);
+    for (size_t j = 0; j < z.size(); ++j)
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], mat_app_g[j],
+            1e-11);
+  }
+  // Mismatch rejections for vector-pair matrix appends.
+  const std::pair<const char*, const char*> app_fails[] = {
+      {"append_row_rv_mismatch",
+       "row_vector[4] ra = [1.0, 2.0, 3.0, 4.0];"
+       "matrix[2, 4] m = append_row(ra, to_row_vector(z[idx + 1:idx + 3]));"
+       "target += sum(m);"},
+      {"append_col_v_mismatch",
+       "vector[4] va = [1.0, 2.0, 3.0, 4.0]';"
+       "matrix[4, 2] m = append_col(va, z[idx + 1:idx + 3]);"
+       "target += sum(m);"},
+  };
+  for (const auto& [nm, body] : app_fails) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  int idx = 0;\n  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
+        std::string(body) + "\n}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source(nm, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(std::string(nm) + (native ? " (native)" : " (interp)") +
+                      ": expected error",
+                  !r.error.empty());
+    }
+  }
+
   // Size mismatch, upper-bound overflow, and lower-bound underflow rejections.
   const auto check_fail = [&](const char* nm, int init_idx, int n_val) {
     const std::string code =
