@@ -456,15 +456,22 @@ void add_param_bounds(GeneratedCase& gc, int64_t count, double lo, double hi,
 // domain/edge cases on boundary points).
 ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
   static const UnaryOp kOps[] = {
-      UnaryOp::Neg,     UnaryOp::Square,   UnaryOp::Fabs,     UnaryOp::Exp,
-      UnaryOp::Expm1,   UnaryOp::Log1pExp, UnaryOp::InvLogit, UnaryOp::Sin,
-      UnaryOp::Cos,     UnaryOp::Tanh,     UnaryOp::Erfc,     UnaryOp::Sqrt,
-      UnaryOp::Log,     UnaryOp::Log1p,    UnaryOp::Log1m,    UnaryOp::Lgamma,
-      UnaryOp::Digamma,
+      UnaryOp::Neg,     UnaryOp::Exp,      UnaryOp::Log,   UnaryOp::Log1p,
+      UnaryOp::Expm1,   UnaryOp::Sin,      UnaryOp::Cos,   UnaryOp::Tan,
+      UnaryOp::Sqrt,    UnaryOp::Square,   UnaryOp::Fabs,  UnaryOp::Tanh,
+      UnaryOp::Sinh,    UnaryOp::Cosh,     UnaryOp::Atan,  UnaryOp::Asin,
+      UnaryOp::Acos,    UnaryOp::Lgamma,   UnaryOp::Erf,   UnaryOp::Erfc,
+      UnaryOp::Floor,   UnaryOp::Ceil,     UnaryOp::Trunc, UnaryOp::Round,
+      UnaryOp::Inv,     UnaryOp::InvLogit, UnaryOp::Logit, UnaryOp::Log1m,
+      UnaryOp::Digamma, UnaryOp::Log1pExp, UnaryOp::Phi,   UnaryOp::InvPhi,
   };
   const int idx = static_cast<int>(
       rng.uniform_int(0, static_cast<int64_t>(std::size(kOps)) - 1));
   const UnaryOp op = kOps[idx];
+  const Type tx = b.module().type(x);
+  auto bconst = [&](double v) {
+    return tx.rank == 0 ? b.constant(v) : b.broadcast(b.constant(v), tx);
+  };
   // Keep domain-restricted unary ops well-defined on smooth interior points
   // (while boundary inputs like NaN / +-Inf / extreme tails still hit edge
   // domains) so unread ops cannot produce 0 * NaN on smooth interior points.
@@ -472,61 +479,91 @@ ValueId emit_random_unary(Builder& b, Rng& rng, ValueId x) {
       op == UnaryOp::Digamma) {
     ValueId base = (op == UnaryOp::Lgamma) ? b.unary(UnaryOp::Tanh, x) : x;
     ValueId pos = b.unary(UnaryOp::Log1pExp, base);
-    const Type tx = b.module().type(x);
-    ValueId eps =
-        tx.rank == 0 ? b.constant(0.25) : b.broadcast(b.constant(0.25), tx);
-    return b.unary(op, b.binary(BinaryOp::Add, pos, eps));
+    return b.unary(op, b.binary(BinaryOp::Add, pos, bconst(0.25)));
   } else if (op == UnaryOp::Exp || op == UnaryOp::Expm1 ||
-             op == UnaryOp::Square) {
-    // Keep deep DAG chains from overflowing unread ops to +inf at smooth
-    // interior points (where 0 * inf = NaN in AD while FD only sees target).
+             op == UnaryOp::Square || op == UnaryOp::Sinh ||
+             op == UnaryOp::Cosh || op == UnaryOp::Tan) {
+    // Keep deep DAG chains from overflowing or hitting tan poles at smooth
+    // interior points.
     return b.unary(op, b.unary(UnaryOp::Tanh, x));
+  } else if (op == UnaryOp::Asin || op == UnaryOp::Acos) {
+    return b.unary(
+        op, b.binary(BinaryOp::Mul, b.unary(UnaryOp::Tanh, x), bconst(0.8)));
+  } else if (op == UnaryOp::Inv) {
+    ValueId denom =
+        b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, x), bconst(1.0));
+    return b.unary(op, denom);
+  } else if (op == UnaryOp::Logit || op == UnaryOp::InvPhi) {
+    ValueId p = b.binary(
+        BinaryOp::Add,
+        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x), bconst(0.8)),
+        bconst(0.1));
+    return b.unary(op, p);
   } else if (op == UnaryOp::Log1p) {
     ValueId pos = b.unary(UnaryOp::InvLogit, x);
     return b.unary(op, pos);
   } else if (op == UnaryOp::Log1m) {
-    const Type tx = b.module().type(x);
-    ValueId scale =
-        tx.rank == 0 ? b.constant(0.8) : b.broadcast(b.constant(0.8), tx);
     ValueId scaled =
-        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x), scale);
+        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x), bconst(0.8));
     return b.unary(op, scaled);
+  } else if (op == UnaryOp::Floor || op == UnaryOp::Ceil ||
+             op == UnaryOp::Trunc || op == UnaryOp::Round) {
+    // Keep piecewise-constant rounding ops smooth away from half/integer
+    // jumps on typical probe points by shifting slightly inside an interval.
+    ValueId s = b.binary(
+        BinaryOp::Add,
+        b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, x), bconst(0.2)),
+        bconst(0.15));
+    return b.unary(op, s);
   }
   return b.unary(op, x);
 }
 
 ValueId emit_random_binary(Builder& b, Rng& rng, ValueId a, ValueId c) {
   static const BinaryOp kOps[] = {
-      BinaryOp::Add,  BinaryOp::Sub,  BinaryOp::Mul,       BinaryOp::Div,
-      BinaryOp::Fmax, BinaryOp::Fmin, BinaryOp::LogSumExp, BinaryOp::Pow,
+      BinaryOp::Add,       BinaryOp::Sub,        BinaryOp::Mul,
+      BinaryOp::Div,       BinaryOp::Pow,        BinaryOp::Fmax,
+      BinaryOp::Fmin,      BinaryOp::Atan2,      BinaryOp::Hypot,
+      BinaryOp::LogSumExp, BinaryOp::LogDiffExp, BinaryOp::MultiplyLog,
+      BinaryOp::Lbeta,
   };
   const BinaryOp op =
       kOps[rng.uniform_int(0, static_cast<int64_t>(std::size(kOps)) - 1)];
+  const Type t = b.module().type(a);
+  auto bconst = [&](double v) {
+    return t.rank == 0 ? b.constant(v) : b.broadcast(b.constant(v), t);
+  };
   if (op == BinaryOp::Div) {
     // Keep denominator away from 0 at smooth points so unread Div ops
     // (pinned by mark_unread_ops) do not poison AD with 0/0 = NaN while FD
     // sees a smooth target.
-    const Type t = b.module().type(c);
-    ValueId one =
-        t.rank == 0 ? b.constant(1.0) : b.broadcast(b.constant(1.0), t);
-    c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, c), one);
+    c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Square, c), bconst(1.0));
   } else if (op == BinaryOp::Pow) {
-    const Type t = b.module().type(a);
     // Keep base positive and exponent bounded at smooth points so unread Pow
     // ops do not overflow to +inf and poison AD with 0 * inf = NaN; sometimes
     // use a small integer exponent to exercise pass_lower_pow_int.
-    ValueId half =
-        t.rank == 0 ? b.constant(0.5) : b.broadcast(b.constant(0.5), t);
-    a = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, a), half);
+    a = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, a), bconst(0.5));
     if (t.rank == 1 && rng.coin(0.6)) {
       const double exp_k = static_cast<double>(rng.uniform_int(0, 5));
       std::vector<double> ev(static_cast<size_t>(t.dims[0]), exp_k);
       c = b.constant_vec(ev);
     } else {
-      ValueId k =
-          t.rank == 0 ? b.constant(0.5) : b.broadcast(b.constant(0.5), t);
-      c = b.binary(BinaryOp::Mul, b.unary(UnaryOp::Tanh, c), k);
+      c = b.binary(BinaryOp::Mul, b.unary(UnaryOp::Tanh, c), bconst(0.5));
     }
+  } else if (op == BinaryOp::LogDiffExp) {
+    // Ensure a > c strictly so log_diff_exp(a, c) stays finite and smooth.
+    ValueId hi = b.binary(BinaryOp::Fmax, a, c);
+    ValueId lo = b.binary(BinaryOp::Fmin, a, c);
+    a = b.binary(BinaryOp::Add, hi, bconst(1.0));
+    c = lo;
+  } else if (op == BinaryOp::MultiplyLog) {
+    c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, c), bconst(0.5));
+  } else if (op == BinaryOp::Lbeta) {
+    a = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, a), bconst(0.5));
+    c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Log1pExp, c), bconst(0.5));
+  } else if (op == BinaryOp::Atan2 || op == BinaryOp::Hypot) {
+    a = b.binary(BinaryOp::Add, b.unary(UnaryOp::Tanh, a), bconst(1.5));
+    c = b.binary(BinaryOp::Add, b.unary(UnaryOp::Tanh, c), bconst(1.5));
   }
   return b.binary(op, a, c);
 }
@@ -599,7 +636,23 @@ GeneratedCase gen_arith_vector_dag(Rng& rng, int max_ops) {
       ValueId a = rng.pick(scalars);
       ValueId c = rng.pick(scalars);
       ValueId d = rng.pick(scalars);
-      scalars.push_back(b.fma(a, c, d));
+      if (rng.coin(0.5)) {
+        scalars.push_back(b.fma(a, c, d));
+      } else {
+        ValueId p =
+            b.binary(BinaryOp::Add,
+                     b.binary(BinaryOp::Mul, b.unary(UnaryOp::InvLogit, a),
+                              b.constant(0.8)),
+                     b.constant(0.1));
+        Type ty = Type::scalar(Elem::F64);
+        ty.flags = static_cast<uint8_t>((b.module().type(p).flags |
+                                         b.module().type(c).flags |
+                                         b.module().type(d).flags) &
+                                        kStaticVar);
+        scalars.push_back(b.emit1(OpKind::Ternary,
+                                  static_cast<uint16_t>(TernaryOp::LogMix),
+                                  {p, c, d}, ty));
+      }
     } else if (choice == 3) {
       ValueId v = rng.pick(vecs);
       vecs.push_back(emit_random_unary(b, rng, v));
@@ -625,9 +678,16 @@ GeneratedCase gen_arith_vector_dag(Rng& rng, int max_ops) {
       if (rng.coin(0.6)) g = emit_random_unary(b, rng, g);
       vecs.push_back(g);
     } else {
-      // Reduce vector to scalar.
+      // Reduce vector to scalar (cover all ReduceOps).
       ValueId v = rng.pick(vecs);
-      const ReduceOp rop = rng.coin(0.7) ? ReduceOp::Sum : ReduceOp::LogSumExp;
+      static const ReduceOp kReduceOps[] = {
+          ReduceOp::Sum,
+          ReduceOp::Max,
+          ReduceOp::Min,
+          ReduceOp::LogSumExp,
+      };
+      const ReduceOp rop = kReduceOps[rng.uniform_int(
+          0, static_cast<int64_t>(std::size(kReduceOps)) - 1)];
       scalars.push_back(b.reduce(rop, v));
     }
   }

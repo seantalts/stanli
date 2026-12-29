@@ -37,6 +37,7 @@ from function_signature_common import (  # noqa: E402
     registry_by_name,
     resolve_registry_spec,
     unwrap_data,
+    verify_stanc3_ledger,
     write_generated_outputs,
 )
 
@@ -71,6 +72,7 @@ def surface_type(value: StanType) -> str:
 def density_signatures(stanc: pathlib.Path, registry: pathlib.Path) \
         -> tuple[list[Signature], list[dict[str, str]], object]:
     inventory = load_inventory(stanc)
+    verify_stanc3_ledger(inventory, registry)
     specs = registry_by_name(registry, "density")
     selected: list[Signature] = []
     excluded: list[dict[str, str]] = []

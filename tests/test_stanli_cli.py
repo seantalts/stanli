@@ -380,8 +380,8 @@ def check_model_inputs(work):
     source = ROOT / "tests/fixtures/gq_rng_stream.stan"
     mir = source.with_suffix(".mir")
     if not mir.exists():
-        print("SKIP portable MIR: build stanli_mir_fixtures first")
-        return
+        raise AssertionError(
+            f"missing portable MIR fixture {mir}; build stanli_mir_fixtures first")
     empty = work / "empty.json"
     empty.write_text("{}")
     assert (run(mir, empty, *common).stdout ==
@@ -912,14 +912,20 @@ def check_cmdstanpy(work, files):
 
 
 def check_cmdstanr(work, sample_files):
+    require = os.environ.get("STANLI_REQUIRE_CMDSTANR") == "1"
     rscript = shutil.which("Rscript")
     if not rscript:
+        if require:
+            raise AssertionError("STANLI_REQUIRE_CMDSTANR=1 but Rscript is missing")
         print("SKIP cmdstanr: no Rscript")
         return
     probe = subprocess.run([rscript, "-e",
                             "cat(requireNamespace('cmdstanr', quietly=TRUE))"],
                            capture_output=True, text=True, timeout=120)
     if probe.stdout.strip() != "TRUE":
+        if require:
+            raise AssertionError(
+                "STANLI_REQUIRE_CMDSTANR=1 but cmdstanr is not installed")
         print("SKIP cmdstanr: not installed")
         return
     model_vars = "mu sigma y_rep"

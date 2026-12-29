@@ -20,7 +20,7 @@ REPO = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "harnesses"))
 sys.path.insert(0, str(REPO / "tests" / "function_coverage"))
 from conformance.generate import generated_inventory
-from conformance.signatures import inventory_from_dump
+from conformance.signatures import inventory_from_dump, load_inventory
 from recipes import GROUPS, HELPERS, PREAMBLE
 
 DEST = REPO / "tests" / "function_coverage"
@@ -35,7 +35,30 @@ def signature_names():
             for name in model["functions"]}
 
 
-def render():
+def check_live_stanc_coverage(stanc_path, covered, focused, refusals):
+    """Fail loudly if a live stanc executable exposes any function name not
+    covered by function_coverage, signature manifests, focused tests, or
+    tools/stanc3_signature_ledger.json."""
+    ledger = json.loads((REPO / "tools/stanc3_signature_ledger.json").read_text())
+    accounted = (
+        covered
+        | signature_names()
+        | set(focused)
+        | set(refusals)
+        | set(ledger.get("handled_outside_registry", {}))
+        | set(ledger.get("unsupported_allowlist", {}))
+    )
+    live = load_inventory(pathlib.Path(stanc_path))
+    live_names = {s.name for s in live.signatures}
+    missing = sorted(live_names - accounted)
+    if missing:
+        raise ValueError(
+            "Live stanc exposes unaccounted function names (add recipes or "
+            "update tools/stanc3_signature_ledger.json): " + ", ".join(missing)
+        )
+
+
+def render(stanc_path=None):
     baseline = json.loads(gzip.decompress(
         (REPO / "docs/internal/artifacts/conformance-baseline.json.gz").read_bytes()))
     rows = baseline["classifications"]
@@ -255,6 +278,8 @@ def render():
                - set(focused))
     if missing:
         raise ValueError("Runtime functions need coverage recipes: " + ", ".join(sorted(missing)))
+    if stanc_path is not None:
+        check_live_stanc_coverage(stanc_path, covered, focused, refusals)
     manifest["recognized_but_unsupported"] = refusals
     manifest["focused_coverage"] = focused
     manifest["scope"] = {
@@ -281,9 +306,12 @@ def render():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--stanc", default="",
+                        help="optional live stanc/stanli-compile binary to check "
+                             "against all live signatures")
     args = parser.parse_args()
     stale = []
-    for name, contents in render().items():
+    for name, contents in render(args.stanc or None).items():
         path = DEST / name
         if args.check:
             if not path.exists() or path.read_text() != contents:

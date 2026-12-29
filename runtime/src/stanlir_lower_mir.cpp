@@ -7165,10 +7165,16 @@ Lowerer::Selection Lowerer::select(const Val& base, const vector<Expr>& idx,
       const size_t q = (size_t)dyn_slot[a];
       // (values[j] - 1) * stride for each cell's position j.
       ValueId t = b_.gather(dyn_values[q], b_.constant_ivec(dyn_of_cell[q]));
-      t = b_.binary(BinaryOp::Sub, t, b_.constant(1.0));
-      if (stride[a] != 1)
-        t = b_.binary(BinaryOp::Mul, t, b_.constant((double)stride[a]));
-      t = to_i32(b_, t);
+      if (m_.type(t).elem == Elem::I32) {
+        t = b_.binary(BinaryOp::ISub, t, c1());
+        if (stride[a] != 1)
+          t = b_.binary(BinaryOp::IMul, t, b_.constant_i32((int32_t)stride[a]));
+      } else {
+        t = b_.binary(BinaryOp::Sub, t, b_.constant(1.0));
+        if (stride[a] != 1)
+          t = b_.binary(BinaryOp::Mul, t, b_.constant((double)stride[a]));
+        t = to_i32(b_, t);
+      }
       sel.cell_shift =
           sel.cell_shift.valid() ? i32_add(b_, sel.cell_shift, t) : t;
     }

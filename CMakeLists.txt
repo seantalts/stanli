@@ -975,10 +975,18 @@ if(NOT _stanli_stanc_default AND EXISTS "${_stanli_stanc_legacy}")
 endif()
 set(STANLI_STANC_EXECUTABLE "${_stanli_stanc_default}" CACHE FILEPATH
     "Compiler executable (stanli-compile or pinned stanc) used by the signature model generators")
+option(STANLI_REQUIRE_SIGNATURE_CHECKS
+       "Fail configure when STANLI_STANC_EXECUTABLE is missing for signature checks"
+       OFF)
 if(STANLI_STANC_EXECUTABLE STREQUAL _stanli_stanc_legacy
    AND EXISTS "${_stanli_stanc_legacy}")
   stanli_check_default_stanc("${_stanli_stanc_legacy}")
 elseif(NOT STANLI_STANC_EXECUTABLE OR NOT EXISTS "${STANLI_STANC_EXECUTABLE}")
+  if(STANLI_REQUIRE_SIGNATURE_CHECKS)
+    message(FATAL_ERROR
+      "STANLI_REQUIRE_SIGNATURE_CHECKS=ON but no stanli-compile or pinned stanc "
+      "found; pass -DSTANLI_STANC_EXECUTABLE=...")
+  endif()
   message(WARNING
     "No stanli-compile or pinned stanc found for signature model generation; "
     "runtime object targets still configure, or pass -DSTANLI_STANC_EXECUTABLE=...")
@@ -2145,6 +2153,7 @@ if(Python3_Interpreter_FOUND)
            COMMAND ${Python3_EXECUTABLE} tests/test_stanli_cli.py
                    $<TARGET_FILE:stanli_cli> $<TARGET_FILE:stanli_run>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_dependencies(stanli_cli stanli_mir_fixtures)
   set_tests_properties(test_stanli_cli PROPERTIES TIMEOUT 600)
   # install.sh, the Homebrew formula generator and the Python entry point.
   add_test(NAME test_cli_packaging

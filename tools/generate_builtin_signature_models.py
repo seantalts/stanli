@@ -44,6 +44,7 @@ from function_signature_common import (  # noqa: E402
     registry_by_name,
     resolve_registry_spec,
     unwrap_data,
+    verify_stanc3_ledger,
     write_generated_outputs,
 )
 
@@ -277,6 +278,7 @@ def generate(stanc: pathlib.Path, registry: pathlib.Path,
              manifest_path: pathlib.Path, check: bool) -> bool:
     descriptors = registry_by_name(registry, "builtin")
     inventory = load_inventory(stanc)
+    verify_stanc3_ledger(inventory, registry)
     selected: list[tuple[Signature, RegistrySpec]] = []
     excluded: list[dict[str, str]] = []
     dumped_names: set[str] = set()
