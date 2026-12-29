@@ -169,12 +169,18 @@ void compare(uint16_t opcode, const std::string& name, Runner& runner,
                 want_grad[i]);
     } else {
       const double g = got.grad[i], w = want_grad[i];
-      const bool ok = (g == w) || (std::isnan(g) && std::isnan(w)) ||
-                      (std::isfinite(g) && std::isfinite(w) &&
-                       std::abs(g - w) <= 1e-13 * (1.0 + std::abs(w)));
-      if (!ok)
-        report_mismatch(name + " grad[" + std::to_string(i) + "]", g, w,
-                        "over avx2 summation tolerance");
+      const std::string what = name + " grad[" + std::to_string(i) + "]";
+      if (std::isnan(g) || std::isnan(w)) {
+        report_mismatch(what, g, w, "NaN");
+      } else if (g == 0.0 && w == 0.0) {
+        if (std::signbit(g) != std::signbit(w))
+          report_mismatch(what, g, w, "signed zero differs");
+      } else if (g == w) {
+        // Exact match (including matching-sign infinities).
+      } else if (!(std::isfinite(g) && std::isfinite(w) &&
+                   std::abs(g - w) <= 1e-13 * (1.0 + std::abs(w)))) {
+        report_mismatch(what, g, w, "over avx2 summation tolerance");
+      }
     }
   }
 }

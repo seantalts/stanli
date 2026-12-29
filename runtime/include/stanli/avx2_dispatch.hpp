@@ -28,10 +28,13 @@ namespace avx2 {
 // definition regardless of private compile definitions.
 bool available() noexcept;
 
-#ifdef STANLI_AVX2_DISPATCH_ACTIVE
-
 // Vectorized table-driven exp matching block_math::exp_tab_vec (<= 1 ULP).
+// Declared unconditionally so inline callers in block_math_prim.hpp share one
+// ODR-safe definition across runtime, IR, and test TUs (stubbed when
+// !STANLI_AVX2_DISPATCH_ACTIVE, unreachable since available() is false).
 void exp_tab_vec(const double* in, double* out, size_t n) noexcept;
+
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
 
 // Pairwise squared Euclidean distance sum_{k=0}^{d-1} (a[k] - b[k])^2.
 double gp_sq_dist(const double* a, const double* b, int64_t d) noexcept;

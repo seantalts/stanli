@@ -59,6 +59,7 @@ bool available() noexcept {
 }
 #else
 bool available() noexcept { return false; }
+void exp_tab_vec(const double*, double*, size_t) noexcept {}
 #endif
 }  // namespace avx2
 namespace {
