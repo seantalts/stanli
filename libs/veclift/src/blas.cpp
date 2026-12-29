@@ -135,6 +135,17 @@ bool has_nonzero_tau(const double* tau, int64_t count,
 }
 #endif
 
+template <bool UnitStride>
+inline void apply_reflector_col(int64_t vlen, double t, const double* v_tail,
+                                double* c, int64_t stride) noexcept {
+  const int64_t s = UnitStride ? 1 : stride;
+  double dot = c[0];  // implicit leading 1
+  for (int64_t r = 0; r < vlen; ++r) dot += v_tail[r] * c[(r + 1) * s];
+  const double alpha = t * dot;
+  c[0] -= alpha;
+  for (int64_t r = 0; r < vlen; ++r) c[(r + 1) * s] -= alpha * v_tail[r];
+}
+
 // Applies H = I - t * v * v^T from the left to C (rows x cols), where v has an
 // implicit leading 1.0 and tail v_tail[0..rows-2]. Read-only on v_tail.
 void apply_reflector_left(int64_t rows, int64_t cols, double t,
@@ -142,14 +153,8 @@ void apply_reflector_left(int64_t rows, int64_t cols, double t,
                           int64_t ldc) noexcept {
   if (t == 0.0 || rows <= 0 || cols <= 0) return;
   const int64_t vlen = rows - 1;
-  for (int64_t col = 0; col < cols; ++col) {
-    double* cc = c + col * ldc;
-    double dot = cc[0];  // implicit leading 1
-    for (int64_t r = 0; r < vlen; ++r) dot += v_tail[r] * cc[r + 1];
-    const double s = t * dot;
-    cc[0] -= s;
-    for (int64_t r = 0; r < vlen; ++r) cc[r + 1] -= s * v_tail[r];
-  }
+  for (int64_t col = 0; col < cols; ++col)
+    apply_reflector_col<true>(vlen, t, v_tail, c + col * ldc, 1);
 }
 
 // Apply reflectors in [j0, j0 + jb) individually, skipping tau[i] == 0.0 so a
@@ -169,15 +174,8 @@ void orm2r_block(bool left, bool trans, int64_t nq, int64_t m, int64_t n,
       apply_reflector_left(nq - i, n, t, v, c + i, ldc);
     } else {
       const int64_t vlen = nq - i - 1;
-      for (int64_t row = 0; row < m; ++row) {
-        double dot = c[row + i * ldc];  // implicit leading 1
-        for (int64_t r = 0; r < vlen; ++r)
-          dot += c[row + (i + 1 + r) * ldc] * v[r];
-        const double s = t * dot;
-        c[row + i * ldc] -= s;
-        for (int64_t r = 0; r < vlen; ++r)
-          c[row + (i + 1 + r) * ldc] -= s * v[r];
-      }
+      for (int64_t row = 0; row < m; ++row)
+        apply_reflector_col<false>(vlen, t, v, c + row + i * ldc, ldc);
     }
   }
 }
@@ -189,6 +187,17 @@ inline void fill_identity_tail(int64_t m, int64_t n, int64_t k, double* a,
     for (int64_t i = 0; i < m; ++i) a[i + j * lda] = 0.0;
     if (j < m) a[j + j * lda] = 1.0;
   }
+}
+
+template <bool Scaled>
+inline double sum_sq(int64_t len, const double* x, int64_t incx,
+                     double scale) noexcept {
+  double s = 0.0;
+  for (int64_t i = 0; i < len; ++i) {
+    const double t = Scaled ? (x[i * incx] / scale) : x[i * incx];
+    s += t * t;
+  }
+  return s;
 }
 
 void larfg(int64_t n, double* alpha, double* x, int64_t incx, double* tau,
@@ -223,11 +232,7 @@ void larfg(int64_t n, double* alpha, double* x, int64_t incx, double* tau,
     // Unscaled Householder reflector for <=4x4 matrices in the safe normal
     // range matches small-linalg JIT QR and Eigen HouseholderQR bit-for-bit
     // when the JIT is disabled.
-    double tail_sq = 0.0;
-    for (int64_t i = 0; i < n - 1; ++i) {
-      const double xi = x[i * incx];
-      tail_sq += xi * xi;
-    }
+    const double tail_sq = sum_sq<false>(n - 1, x, incx, 1.0);
     if (tail_sq <= std::numeric_limits<double>::min()) {
       *tau = 0.0;
       *alpha = a0;
@@ -240,11 +245,7 @@ void larfg(int64_t n, double* alpha, double* x, int64_t incx, double* tau,
     return;
   }
   if (nonfinite || !std::isfinite(scale) || scale == 0.0) {
-    double xnorm_sq = 0.0;
-    for (int64_t i = 0; i < n - 1; ++i) {
-      const double xi = x[i * incx];
-      xnorm_sq += xi * xi;
-    }
+    const double xnorm_sq = sum_sq<false>(n - 1, x, incx, 1.0);
     finish(a0, -std::copysign(std::hypot(a0, std::sqrt(xnorm_sq)), a0), 1.0,
            1.0);
     return;
@@ -252,21 +253,13 @@ void larfg(int64_t n, double* alpha, double* x, int64_t incx, double* tau,
   // Divide directly by scale (not * 1/scale) so subnormals like 1e-315 work
   // without reciprocal overflow, and huge inputs like 1e200 never overflow.
   const double sa = a0 / scale;
-  double ssq = 0.0;
-  for (int64_t i = 0; i < n - 1; ++i) {
-    const double t = x[i * incx] / scale;
-    ssq += t * t;
-  }
+  const double ssq = sum_sq<true>(n - 1, x, incx, scale);
   double sbeta;
   if (ssq == 0.0 && x_max > 0.0) {
     // Extreme dynamic range (|a0| >> x_max): rescale x by x_max, then keep
     // beta, tau, and denom scaled by `scale` so large |a0| (e.g. 1e308) cannot
     // overflow beta - a0 or a0 - beta.
-    double xssq = 0.0;
-    for (int64_t i = 0; i < n - 1; ++i) {
-      const double t = x[i * incx] / x_max;
-      xssq += t * t;
-    }
+    const double xssq = sum_sq<true>(n - 1, x, incx, x_max);
     const double sxnorm = (std::sqrt(xssq) * x_max) / scale;
     sbeta = -std::copysign(std::hypot(sa, sxnorm), a0);
   } else {
@@ -2013,28 +2006,27 @@ bool has_any_zero_tau(const double* tau, int64_t count) noexcept {
   return false;
 }
 
-void gemm_impl(const GebpKernels* mk, bool trans_a, bool trans_b, int64_t m,
-               int64_t n, int64_t k, double alpha, const double* a, int64_t lda,
-               const double* b, int64_t ldb, double beta, double* c,
-               int64_t ldc, GemmWorkspace* ws) {
-  if (m <= 0 || n <= 0) return;
-  if (k <= 0 || alpha == 0.0) {
-    unblocked::scale_col_major(m, n, beta, c, ldc);
-    return;
-  }
+template <bool IsSyrk>
+void packed_gemm_loop(const GebpKernels* mk, bool trans_a, bool trans_b,
+                      bool lower, int64_t m, int64_t n, int64_t k, double alpha,
+                      const double* a, int64_t lda, const double* b,
+                      int64_t ldb, double beta, double* c, int64_t ldc,
+                      GemmWorkspace* ws) {
   const int64_t mr = mk->info.mr;
   const int64_t nr = mk->info.nr;
   const int64_t kc_max = std::min(kKc, k);
   const int64_t mc_max = std::min(kMc, ((m + mr - 1) / mr) * mr);
-  const int64_t nc_max = std::min(kNc, ((n + nr - 1) / nr) * nr);
+  const int64_t nc_pad = ((n + nr - 1) / nr) * nr;
+  const int64_t nc_max = IsSyrk ? n : std::min(kNc, nc_pad);
 
   double* a_pack = ws->a_buf.ensure(static_cast<size_t>(mc_max * kc_max));
-  double* b_pack = ws->b_buf.ensure(static_cast<size_t>(kc_max * nc_max));
+  double* b_pack = ws->b_buf.ensure(
+      static_cast<size_t>(kc_max * (IsSyrk ? nc_pad : nc_max)));
   alignas(64) double c_tmp[kMaxMr * kMaxNr];
   const double ab_one[2] = {alpha, 0.0};
 
   for (int64_t jc = 0; jc < n; jc += nc_max) {
-    const int64_t nc = std::min(nc_max, n - jc);
+    const int64_t nc = IsSyrk ? n : std::min(nc_max, n - jc);
     for (int64_t pc = 0; pc < k; pc += kc_max) {
       const int64_t kc = std::min(kc_max, k - pc);
       const double beta_p = (pc == 0) ? beta : 1.0;
@@ -2053,27 +2045,55 @@ void gemm_impl(const GebpKernels* mk, bool trans_a, bool trans_b, int64_t m,
 
         for (int64_t jr = 0; jr < nc; jr += nr) {
           const int64_t jb = std::min(nr, nc - jr);
+          if constexpr (IsSyrk) {
+            if (lower ? (jr >= ic + mc) : (jr + jb <= ic)) continue;
+          }
           const double* bp = b_pack + jr * kc;
           for (int64_t ir = 0; ir < mc; ir += mr) {
+            const int64_t row0 = ic + ir;
             const int64_t ib = std::min(mr, mc - ir);
+            if constexpr (IsSyrk) {
+              if (lower ? (row0 + ib <= jr) : (row0 >= jr + jb)) continue;
+            }
             const double* ap = a_pack + ir * kc;
-            double* cp = c + (ic + ir) + (jc + jr) * ldc;
-            if (ib == mr && jb == nr) {
+            double* cp = c + row0 + (jc + jr) * ldc;
+            const bool full_in = !IsSyrk || (lower ? (row0 >= jr + jb - 1)
+                                                   : (row0 + ib - 1 <= jr));
+            if (ib == mr && jb == nr && full_in) {
               call_entry(micro, kc, ap, bp, cp, ldc, ab);
             } else {
               call_entry(mk->beta0, kc, ap, bp, c_tmp, mr, ab_one);
-              for (int64_t jj = 0; jj < jb; ++jj)
+              for (int64_t jj = 0; jj < jb; ++jj) {
+                const int64_t col = jr + jj;
                 for (int64_t ii = 0; ii < ib; ++ii) {
+                  if constexpr (IsSyrk) {
+                    const int64_t row = row0 + ii;
+                    if (!(lower ? (row >= col) : (row <= col))) continue;
+                  }
                   const double v = c_tmp[ii + jj * mr];
                   cp[ii + jj * ldc] =
                       b_zero ? v : (v + beta_p * cp[ii + jj * ldc]);
                 }
+              }
             }
           }
         }
       }
     }
   }
+}
+
+void gemm_impl(const GebpKernels* mk, bool trans_a, bool trans_b, int64_t m,
+               int64_t n, int64_t k, double alpha, const double* a, int64_t lda,
+               const double* b, int64_t ldb, double beta, double* c,
+               int64_t ldc, GemmWorkspace* ws) {
+  if (m <= 0 || n <= 0) return;
+  if (k <= 0 || alpha == 0.0) {
+    unblocked::scale_col_major(m, n, beta, c, ldc);
+    return;
+  }
+  packed_gemm_loop<false>(mk, trans_a, trans_b, false, m, n, k, alpha, a, lda,
+                          b, ldb, beta, c, ldc, ws);
 }
 
 template <bool IsTrsm>
@@ -2232,70 +2252,8 @@ void syrk_impl(const GebpKernels* mk, bool lower, bool trans, int64_t n,
     unblocked::scale_tri(lower, n, beta, c, ldc);
     return;
   }
-  const int64_t mr = mk->info.mr;
-  const int64_t nr = mk->info.nr;
-  const int64_t kc_max = std::min(kKc, k);
-  const int64_t mc_max = std::min(kMc, ((n + mr - 1) / mr) * mr);
-
-  double* a_pack = ws->a_buf.ensure(static_cast<size_t>(mc_max * kc_max));
-  double* b_pack =
-      ws->b_buf.ensure(static_cast<size_t>(kc_max * ((n + nr - 1) / nr) * nr));
-  alignas(64) double c_tmp[kMaxMr * kMaxNr];
-
-  const bool trans_a = trans;
-  const bool trans_b = !trans;
-  const double ab_one[2] = {alpha, 0.0};
-
-  for (int64_t pc = 0; pc < k; pc += kc_max) {
-    const int64_t kc = std::min(kc_max, k - pc);
-    const double beta_p = (pc == 0) ? beta : 1.0;
-    const bool b_zero = (beta_p == 0.0);
-    const double ab[2] = {alpha, beta_p};
-    const GebpFn micro = b_zero ? mk->beta0 : mk->betagen;
-
-    const double* b_ptr = trans_b ? (a + pc * lda) : (a + pc);
-    pack_panel(trans_b, n, kc, b_ptr, lda, nr, b_pack);
-
-    for (int64_t ic = 0; ic < n; ic += mc_max) {
-      const int64_t mc = std::min(mc_max, n - ic);
-      const double* a_ptr = trans_a ? (a + pc + ic * lda) : (a + ic + pc * lda);
-      pack_panel(!trans_a, mc, kc, a_ptr, lda, mr, a_pack);
-
-      for (int64_t jr = 0; jr < n; jr += nr) {
-        const int64_t jb = std::min(nr, n - jr);
-        if (lower && jr >= ic + mc) continue;
-        if (!lower && jr + jb <= ic) continue;
-        const double* bp = b_pack + jr * kc;
-        for (int64_t ir = 0; ir < mc; ir += mr) {
-          const int64_t row0 = ic + ir;
-          const int64_t ib = std::min(mr, mc - ir);
-          if (lower && row0 + ib <= jr) continue;
-          if (!lower && row0 >= jr + jb) continue;
-
-          const double* ap = a_pack + ir * kc;
-          double* cp = c + row0 + jr * ldc;
-          const bool strictly_in =
-              lower ? (row0 >= jr + jb - 1) : (row0 + ib - 1 <= jr);
-          if (ib == mr && jb == nr && strictly_in) {
-            call_entry(micro, kc, ap, bp, cp, ldc, ab);
-          } else {
-            call_entry(mk->beta0, kc, ap, bp, c_tmp, mr, ab_one);
-            for (int64_t jj = 0; jj < jb; ++jj) {
-              const int64_t col = jr + jj;
-              for (int64_t ii = 0; ii < ib; ++ii) {
-                const int64_t row = row0 + ii;
-                if (lower ? (row >= col) : (row <= col)) {
-                  const double v = c_tmp[ii + jj * mr];
-                  cp[ii + jj * ldc] =
-                      b_zero ? v : (v + beta_p * cp[ii + jj * ldc]);
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  }
+  packed_gemm_loop<true>(mk, trans, !trans, lower, n, n, k, alpha, a, lda, a,
+                         lda, beta, c, ldc, ws);
 }
 
 void larft_forward(int64_t m, int64_t jb, const double* v, int64_t ldv,
