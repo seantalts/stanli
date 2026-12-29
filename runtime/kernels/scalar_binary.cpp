@@ -129,19 +129,15 @@ struct BetaRule {
   static void chain(double a, double b, double val, double g, double& la,
                     double& lb) {
     using stan::math::digamma;
+    const double digamma_ab = digamma(a + b);
     if constexpr (A0 && A1) {
-      const double digamma_ab = digamma(a + b);
-      const double digamma_a = digamma(a) - digamma_ab;
-      const double digamma_b = digamma(b) - digamma_ab;
       const double adj_val = g * val;
-      la += adj_val * digamma_a;
-      lb += adj_val * digamma_b;
+      la += adj_val * (digamma(a) - digamma_ab);
+      lb += adj_val * (digamma(b) - digamma_ab);
     } else if constexpr (A0) {
-      const double digamma_ab = digamma(a) - digamma(a + b);
-      la += g * digamma_ab * val;
+      la += g * (digamma(a) - digamma_ab) * val;
     } else {
-      const double digamma_ab = (digamma(b) - digamma(a + b)) * val;
-      lb += g * digamma_ab;
+      lb += g * ((digamma(b) - digamma_ab) * val);
     }
   }
 };
@@ -173,15 +169,11 @@ struct FmodRule {
       if constexpr (A1) lb = stan::math::NOT_A_NUMBER;
       return;
     }
-    if constexpr (A0 && A1) {
-      la += g;
-      lb -= g * std::trunc(a / b);
-    } else if constexpr (A0) {
-      la += g;
-    } else {
+    if constexpr (A0) la += g;
+    if constexpr (A1) {
+      const double q = std::trunc(a / b);
       // The dv overload truncates the quotient to an int.
-      int d = static_cast<int>(std::trunc(a / b));
-      lb -= g * d;
+      lb -= g * (A0 ? q : static_cast<int>(q));
     }
   }
 };
@@ -251,15 +243,9 @@ struct LbetaRule {
   static void chain(double a, double b, double, double g, double& la,
                     double& lb) {
     using stan::math::digamma;
-    if constexpr (A0 && A1) {
-      const double digamma_ab = digamma(a + b);
-      la += g * (digamma(a) - digamma_ab);
-      lb += g * (digamma(b) - digamma_ab);
-    } else if constexpr (A0) {
-      la += g * (digamma(a) - digamma(a + b));
-    } else {
-      lb += g * (digamma(b) - digamma(a + b));
-    }
+    const double digamma_ab = digamma(a + b);
+    if constexpr (A0) la += g * (digamma(a) - digamma_ab);
+    if constexpr (A1) lb += g * (digamma(b) - digamma_ab);
   }
 };
 
@@ -369,14 +355,8 @@ struct LogRisingFactorialRule {
   static void chain(double a, double b, double, double g, double& la,
                     double& lb) {
     using stan::math::digamma;
-    if constexpr (A0 && A1) {
-      la += g * (digamma(a + b) - digamma(a));
-      lb += g * digamma(a + b);
-    } else if constexpr (A0) {
-      la += g * (digamma(a + b) - digamma(a));
-    } else {
-      lb += g * digamma(b + a);
-    }
+    if constexpr (A0) la += g * (digamma(a + b) - digamma(a));
+    if constexpr (A1) lb += g * digamma(A0 ? a + b : b + a);
   }
 };
 
