@@ -465,6 +465,33 @@ void test_d1_large_magnitude_no_overflow() {
               std::fabs(c_adj[0] + 0.5) <= 1e-15);
   expect_true("d=1 neg big bwd a_adj == -0.5",
               std::fabs(a_adj[0] + 0.5) <= 1e-15);
+  // Small A = 1e-308, seed = 2 (z = 1e308): avoid intermediate -2 * z overflow.
+  const double tiny = 1.0e-308;
+  a_data[0] = tiny;
+  c_data[0] = tiny;
+  g_data[0] = 2.0;
+  a_adj[0] = 0.0;
+  c_adj[0] = 0.0;
+  kern->forward(ctx);
+  expect_true("d=1 tiny fwd == 0.5", std::fabs(x_data[0] - 0.5) <= 1e-15);
+  kern->backward(ctx);
+  expect_true(
+      "d=1 tiny bwd c_adj == 1e308",
+      std::isfinite(c_adj[0]) && std::fabs(c_adj[0] - big) <= 1e-14 * big);
+  expect_true(
+      "d=1 tiny bwd a_adj == -1e308",
+      std::isfinite(a_adj[0]) && std::fabs(a_adj[0] + big) <= 1e-14 * big);
+  c_data[0] = 0.0;
+  a_adj[0] = 0.0;
+  c_adj[0] = 0.0;
+  kern->forward(ctx);
+  expect_true("d=1 tiny zero-C fwd == 0", x_data[0] == 0.0);
+  kern->backward(ctx);
+  expect_true(
+      "d=1 tiny zero-C bwd c_adj == 1e308",
+      std::isfinite(c_adj[0]) && std::fabs(c_adj[0] - big) <= 1e-14 * big);
+  expect_true("d=1 tiny zero-C bwd a_adj == 0",
+              std::isfinite(a_adj[0]) && a_adj[0] == 0.0);
 }
 
 }  // namespace

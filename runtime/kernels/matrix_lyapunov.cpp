@@ -288,9 +288,13 @@ void solve_lyapunov_bwd(KernelCtx& ctx) {
     const bool large = std::fabs(a00) >= 1.0;
     const double z00 = large ? 0.5 * (g00 / a00) : g00 / (2.0 * a00);
     if (ctx.in_adj[1].data) ctx.in_adj[1].data[0] += z00;
-    if (ctx.in_adj[0].data)
+    if (ctx.in_adj[0].data) {
+      const double x00 = X(0, 0);
       ctx.in_adj[0].data[0] +=
-          large ? -(g00 / a00) * X(0, 0) : -2.0 * z00 * X(0, 0);
+          large ? -(g00 / a00) * x00
+                : (std::fabs(x00) <= 1.0 ? -(2.0 * x00) * z00
+                                         : -2.0 * (z00 * x00));
+    }
     return;
   }
 
