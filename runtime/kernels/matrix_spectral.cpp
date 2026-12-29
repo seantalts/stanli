@@ -1,5 +1,6 @@
 // The symmetric eigendecomposition and matrix_exp, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
+#include <stanli/avx2_dispatch.hpp>
 #include <stanli/eigen_instances.hpp>  // first: see the header
 #include "matrix_exp_impl.hpp"
 #include <stanli/math_checks.hpp>
@@ -57,6 +58,22 @@ void eigvals_bwd(KernelCtx& ctx) {
   if (n == 0) return;
   CMapM eigenvecs(ctx.scratch, n, n);
   CMapV eigenvals_adj(ctx.out_adj_vec.data, n);
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+  if (n >= 16 && avx2::available()) {
+    ScratchMark mark(ctx_scratch(ctx));
+    double* scaled =
+        mark.alloc<double>(static_cast<size_t>(n) * static_cast<size_t>(n));
+    for (int64_t j = 0; j < n; ++j) {
+      const double aj = eigenvals_adj[j];
+      const double* src = ctx.scratch + j * n;
+      double* dst = scaled + j * n;
+      for (int64_t i = 0; i < n; ++i) dst[i] = src[i] * aj;
+    }
+    avx2::dgemm_into(ctx.in_adj[0].data, n, n, n, scaled, n, false, ctx.scratch,
+                     n, true, 1.0, 1.0);
+    return;
+  }
+#endif
   // stan/math/rev/fun/eigenvalues_sym.hpp, in the same association order.
   MapM(ctx.in_adj[0].data, n, n) +=
       eigenvecs * eigenvals_adj.asDiagonal() * eigenvecs.transpose();
@@ -114,6 +131,21 @@ void eigvecs_bwd(KernelCtx& ctx) {
     for (int64_t i = 0; i < n; ++i)
       fcol[i] = (i == j) ? 0.0 : (1.0 / (lj - eigenvals(i)));
   }
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+  if (n >= 16 && avx2::available()) {
+    double* t1 = mark.alloc<double>(nn);
+    double* t2 = mark.alloc<double>(nn);
+    avx2::dgemm_into(t1, n, n, n, ctx.out.data, n, true, ctx.out_adj_vec.data,
+                     n, false, 1.0, 0.0);
+    double* fp = f.data();
+    for (size_t i = 0; i < nn; ++i) t1[i] *= fp[i];
+    avx2::dgemm_into(t2, n, n, n, ctx.out.data, n, false, t1, n, false, 1.0,
+                     0.0);
+    avx2::dgemm_into(ctx.in_adj[0].data, n, n, n, t2, n, false, ctx.out.data, n,
+                     true, 1.0, 1.0);
+    return;
+  }
+#endif
   MapM(ctx.in_adj[0].data, n, n) +=
       eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
       eigenvecs.transpose();

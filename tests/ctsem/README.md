@@ -6,10 +6,11 @@ state-space models. All of its Stan fits go through one generic template,
 inside one loop. It is the model behind the loop-lowering work in
 [issue #248](https://github.com/seantalts/stanli/issues/248).
 
-[`ctsem_ctsm.stan`](ctsem_ctsm.stan) is that file, checked in unmodified:
+[`ctsem_ctsm.stan`](ctsem_ctsm.stan) is derived from that file:
 
-- revision `cdriveraus/ctsem@a0f1e69b7282c1dcaed820919ae0d8b280d076c4`
-- SHA-256 `b148f5b3f129f981e7a3bfbd966e825c28fbc7314d14e2896d18c7c6bc1b01d2`
+- upstream revision `cdriveraus/ctsem@a0f1e69b7282c1dcaed820919ae0d8b280d076c4`
+- upstream SHA-256 `b148f5b3f129f981e7a3bfbd966e825c28fbc7314d14e2896d18c7c6bc1b01d2`
+- local modification: line 754 replaces `ksolve(JAx[derrind,derrind], DIFFUSIONcov[derrind,derrind],verbose)` with `get_real(solve_lyapunov(JAx[derrind,derrind], -DIFFUSIONcov[derrind,derrind]))` (all three `ctsem_ctsm*.stan` copies remain byte-identical, SHA-256 `18f04ceaa4891527d47ce66c91fa41bc004c21379b66bdd7f3ce5b9c9376d61a`; the recorded CmdStan 2.40.0 reference points in `corpus-refs.json.gz` and `benchmark-points.json.gz` are mathematically unchanged)
 - URL `https://raw.githubusercontent.com/cdriveraus/ctsem/a0f1e69b7282c1dcaed820919ae0d8b280d076c4/inst/stan/ctsm.stan`
 - license GPL-3, text in [`licenses/GPL-3`](licenses/GPL-3) and
   [`THIRD_PARTY_LICENSES.md`](../../THIRD_PARTY_LICENSES.md)

@@ -4,6 +4,7 @@
 // Pullbacks reuse cached pairwise squared distances / distances for
 // fixed-location isotropic calls and replay Stan Math's reverse sweeps for
 // ARD and active-location paths.
+#include <stanli/avx2_dispatch.hpp>
 #include <stanli/block_math_prim.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/gp_dist_table.hpp>
@@ -61,6 +62,9 @@ inline void for_gp_blocks_rev(int64_t n, bool include_diag, F&& fn) {
 }
 
 inline double gp_sq_dist(const double* a, const double* b, int64_t d) {
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+  if (d >= 8 && avx2::available()) return avx2::gp_sq_dist(a, b, d);
+#endif
   return (CMapV(a, d) - CMapV(b, d)).squaredNorm();
 }
 
@@ -337,22 +341,42 @@ inline void eval_iso_gp_cov(GpCov family, int64_t n, double sigma_sq,
   switch (family) {
     case kGpExpQuad: {
       const double s = -0.5 / (rho * rho);
-      for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * s;
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+      if (pairs >= 8 && avx2::available())
+        avx2::gp_iso_eval_arg(0, pairs, s, d2, arg);
+      else
+#endif
+        for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * s;
       break;
     }
     case kGpExponential: {
       const double s = -1.0 / rho;
-      for (size_t p = 0; p < pairs; ++p) arg[p] = dist[p] * s;
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+      if (pairs >= 8 && avx2::available())
+        avx2::gp_iso_eval_arg(1, pairs, s, dist, arg);
+      else
+#endif
+        for (size_t p = 0; p < pairs; ++p) arg[p] = dist[p] * s;
       break;
     }
     case kGpMatern32: {
       const double s = std::sqrt(3.0) / rho;
-      for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+      if (pairs >= 8 && avx2::available())
+        avx2::gp_iso_eval_arg(2, pairs, s, dist, arg);
+      else
+#endif
+        for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
       break;
     }
     default: {
       const double s = std::sqrt(5.0) / rho;
-      for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+      if (pairs >= 8 && avx2::available())
+        avx2::gp_iso_eval_arg(3, pairs, s, dist, arg);
+      else
+#endif
+        for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
       break;
     }
   }

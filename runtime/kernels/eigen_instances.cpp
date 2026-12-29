@@ -2,6 +2,7 @@
 // runtime/include/stanli/eigen_instances.hpp declares `extern template` in
 // the other sources.
 #define STANLI_EIGEN_INSTANCES_DEFINE
+#include <stanli/avx2_dispatch.hpp>
 #include <stanli/dense_blas.hpp>
 #include <stanli/eigen_instances.hpp>
 
@@ -52,6 +53,13 @@ struct StackGemmBlocking : Eigen::internal::level3_blocking<double, double> {
 void eigen_dgemv_into(double* out, int64_t m, int64_t k, const double* a,
                       int64_t lda, bool trans_a, const double* b, int64_t ldb,
                       bool trans_b, double alpha) {
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+  if (m >= 24 && k >= 16 && m * k >= 512 && !(trans_b && ldb != 1) &&
+      avx2::available()) {
+    avx2::dgemv_into(out, m, k, a, lda, trans_a, b, alpha);
+    return;
+  }
+#endif
   using Eigen::ColMajor;
   using Eigen::Index;
   using Eigen::RowMajor;
@@ -264,6 +272,14 @@ void eigen_dgemm_into(double* out, int64_t m, int64_t n, int64_t k,
           small_dgemm_jit(out, m, n, k, a, lda, trans_a, b, ldb, trans_b, alpha,
                           beta))
         return;
+#endif
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+      if (m >= 16 && n >= 8 && k >= 8 && m * n * k >= 2048 &&
+          avx2::available()) {
+        avx2::dgemm_into(out, m, n, k, a, lda, trans_a, b, ldb, trans_b, alpha,
+                         beta);
+        return;
+      }
 #endif
     }
   }

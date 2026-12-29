@@ -552,6 +552,31 @@ endif()
 if(STANLI_ENABLE_JIT)
   target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT_BLAS=1)
 endif()
+# Selective runtime AVX2 dispatch (non-FMA): only avx2_dispatch_kernels.cpp
+# compiles with -mavx2 -mno-fma; the rest of the runtime stays baseline
+# x86-64 (SSE2) and preserves IEEE mul+add rounding parity.
+# Respect CMAKE_OSX_ARCHITECTURES so arm64/universal macOS builds on Intel
+# hosts never receive x86-only flags.
+set(_stanli_avx2_arch_ok FALSE)
+if(CMAKE_OSX_ARCHITECTURES)
+  if(CMAKE_OSX_ARCHITECTURES MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_stanli_avx2_arch_ok TRUE)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(_stanli_avx2_arch_ok TRUE)
+endif()
+if(_stanli_avx2_arch_ok AND
+   NOT EMSCRIPTEN AND
+   (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang") AND
+   NOT STANLI_NO_AVX2_DISPATCH)
+  target_sources(stanli_runtime_objects PRIVATE
+    runtime/kernels/avx2_dispatch_kernels.cpp)
+  set_source_files_properties(
+    runtime/kernels/avx2_dispatch_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mno-fma")
+  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_AVX2_DISPATCH=1)
+  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_AVX2_DISPATCH=1)
+endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.

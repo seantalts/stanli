@@ -383,6 +383,82 @@ void emit_tri_sub(Builder& b, const Loops& loops, const Mat& T, Vec& x,
     loops.for_rev(b, z, loops.end(), step);
 }
 
+// Non-trapping lower-Cholesky factorization returning an i32 flag (1 on
+// non-symmetric, non-finite, non-PD, or severely cancelled diagonal
+// s <= 1e-4 * A_jj; 0 on success) so callers can branch once to a cold
+// fallback.
+inline Value emit_potrf_regs_checked(Builder& b, int n, const RegMat& A,
+                                     bool check_sym, Value sym_tol, RegMat& L) {
+  Value bad = b.ci32(0);
+  if (check_sym) {
+    for (int c = 0; c < n; ++c)
+      for (int r = c + 1; r < n; ++r)
+        bad = b.bor(bad, ir_is_not_sym(b, A.v[r][c], A.v[c][r], sym_tol));
+  }
+  for (int j = 0; j < n; ++j) {
+    const Value ajj = A.v[j][j];
+    bad = b.bor(bad, ir_is_not_finite(b, ajj));
+    Value s = ajj;
+    for (int p = 0; p < j; ++p) s = b.sub(s, b.mul(L.v[j][p], L.v[j][p]));
+    bad = b.bor(bad, ir_is_not_pos_finite(b, s));
+    bad = b.bor(
+        bad, b.bxor(b.cmp(Cond::Gt, s, b.mul(b.cf64(1e-4), ajj)), b.ci32(1)));
+    const Value ljj = b.sqrt(s);
+    bad = b.bor(bad, ir_is_not_pos_finite(b, ljj));
+    L.v[j][j] = ljj;
+    for (int i = j + 1; i < n; ++i) {
+      const Value aij = A.v[i][j];
+      bad = b.bor(bad, ir_is_not_finite(b, aij));
+      Value t = aij;
+      for (int p = 0; p < j; ++p) t = b.sub(t, b.mul(L.v[i][p], L.v[j][p]));
+      L.v[i][j] = b.div(t, ljj);
+    }
+  }
+  return bad;
+}
+
+inline Value emit_potrf_dyn_checked(Builder& b, Value n, const StackMat& A,
+                                    StackMat& L, bool check_sym,
+                                    Value sym_tol) {
+  const Value z = b.ci64(0);
+  const Value bad_sym =
+      check_sym
+          ? ir_fold(b, z, n, b.ci32(0),
+                    [&](Value c, Value acc_c) {
+                      return ir_fold(
+                          b, b.add(c, b.ci64(1)), n, acc_c,
+                          [&](Value r, Value acc_r) {
+                            return b.bor(
+                                acc_r, ir_is_not_sym(b, A.load(b, r, c),
+                                                     A.load(b, c, r), sym_tol));
+                          });
+                    })
+          : b.ci32(0);
+  return ir_fold(b, z, n, bad_sym, [&](Value j, Value bad_j) {
+    const Value ajj = A.load(b, j, j);
+    Value bj = b.bor(bad_j, ir_is_not_finite(b, ajj));
+    const Value s = ir_fold(b, z, j, ajj, [&](Value p, Value acc) {
+      const Value ljp = L.load(b, j, p);
+      return b.sub(acc, b.mul(ljp, ljp));
+    });
+    bj = b.bor(bj, ir_is_not_pos_finite(b, s));
+    bj = b.bor(bj,
+               b.bxor(b.cmp(Cond::Gt, s, b.mul(b.cf64(1e-4), ajj)), b.ci32(1)));
+    const Value ljj = b.sqrt(s);
+    bj = b.bor(bj, ir_is_not_pos_finite(b, ljj));
+    L.store(b, j, j, ljj);
+    return ir_fold(b, b.add(j, b.ci64(1)), n, bj, [&](Value i, Value bad_i) {
+      const Value aij = A.load(b, i, j);
+      const Value bi = b.bor(bad_i, ir_is_not_finite(b, aij));
+      const Value t = ir_fold(b, z, j, aij, [&](Value p, Value acc) {
+        return b.sub(acc, b.mul(L.load(b, i, p), L.load(b, j, p)));
+      });
+      L.store(b, i, j, b.div(t, ljj));
+      return bi;
+    });
+  });
+}
+
 inline void emit_potrf_regs(Builder& b, int n, Value a_ptr, bool check_sym,
                             Value sym_tol, RegMat& L) {
   // Alias 0 keeps a_ptr == l_ptr safe for in-place callers.

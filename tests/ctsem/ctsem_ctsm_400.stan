@@ -751,7 +751,7 @@ if(verbose > 1) print ("below t0 row ", rowi);
       if(si==0 || statedep[3] || statedep[4]||statedep[52]||  //if first pass or state dependent
         whenmat[4,2] || whenmat[3,2] ||
         (T0check == 1 && (whenmat[3,5]  || whenmat[4,5]))){ //or first time step of new sub with ind difs
-        asymDIFFUSIONcov[derrind,derrind] = ksolve(JAx[derrind,derrind], DIFFUSIONcov[derrind,derrind],verbose);
+        asymDIFFUSIONcov[derrind,derrind] = get_real(solve_lyapunov(JAx[derrind,derrind], -DIFFUSIONcov[derrind,derrind]));
       }
       
       discreteDIFFUSION[derrind,derrind] =  asymDIFFUSIONcov[derrind,derrind] - 
