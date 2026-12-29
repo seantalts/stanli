@@ -482,20 +482,62 @@ template <int L, int H>
 #if defined(__clang__)
 #pragma clang fp reassociate(off) contract(off)
 #endif
-  const int64_t o0 = s0 * L + H;
-  const int64_t o1 = s1 * L + H + 1;
-  const int64_t o2 = s2 * L + H + 2;
-  const int64_t o3 = s3 * L + H + 3;
+  const int64_t o0 = s0 * L + H, o1 = s1 * L + H + 1;
+  const int64_t o2 = s2 * L + H + 2, o3 = s3 * L + H + 3;
+#if defined(__aarch64__) || defined(_M_ARM64)
+  const auto add2 = [](float64x2_t x, float64x2_t y) noexcept {
+    return vaddq_f64(x, y);
+  };
+  const auto sub2 = [](float64x2_t x, float64x2_t y) noexcept {
+    return vsubq_f64(x, y);
+  };
+  float64x2_t a01 = {sr[o0], sr[o1]}, a23 = {sr[o2], sr[o3]};
+  float64x2_t e01 = {er[o0], er[o1]}, e23 = {er[o2], er[o3]};
+  two_sum_into_vec(a01, float64x2_t{b0, b1}, e01, add2, sub2);
+  two_sum_into_vec(a23, float64x2_t{b2, b3}, e23, add2, sub2);
+  vst1q_lane_f64(sr + o0, a01, 0);
+  vst1q_lane_f64(sr + o1, a01, 1);
+  vst1q_lane_f64(sr + o2, a23, 0);
+  vst1q_lane_f64(sr + o3, a23, 1);
+  vst1q_lane_f64(er + o0, e01, 0);
+  vst1q_lane_f64(er + o1, e01, 1);
+  vst1q_lane_f64(er + o2, e23, 0);
+  vst1q_lane_f64(er + o3, e23, 1);
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  const auto loadp = [](const double* p, int64_t x, int64_t y) noexcept {
+    return _mm_loadh_pd(_mm_load_sd(p + x), p + y);
+  };
+  const auto storep = [](double* p, int64_t x, int64_t y, __m128d v) noexcept {
+    _mm_store_sd(p + x, v);
+    _mm_storeh_pd(p + y, v);
+  };
+  const auto add2 = [](__m128d x, __m128d y) noexcept {
+    return _mm_add_pd(x, y);
+  };
+  const auto sub2 = [](__m128d x, __m128d y) noexcept {
+    return _mm_sub_pd(x, y);
+  };
+  __m128d a01 = loadp(sr, o0, o1), a23 = loadp(sr, o2, o3);
+  __m128d e01 = loadp(er, o0, o1), e23 = loadp(er, o2, o3);
+  two_sum_into_vec(a01, _mm_set_pd(b1, b0), e01, add2, sub2);
+  two_sum_into_vec(a23, _mm_set_pd(b3, b2), e23, add2, sub2);
+  storep(sr, o0, o1, a01);
+  storep(sr, o2, o3, a23);
+  storep(er, o0, o1, e01);
+  storep(er, o2, o3, e23);
+#else
   const double a0 = sr[o0], a1 = sr[o1], a2 = sr[o2], a3 = sr[o3];
+  const double e0 = er[o0], e1 = er[o1], e2 = er[o2], e3 = er[o3];
   const double n0 = a0 + b0, n1 = a1 + b1, n2 = a2 + b2, n3 = a3 + b3;
   sr[o0] = n0;
   sr[o1] = n1;
   sr[o2] = n2;
   sr[o3] = n3;
-  er[o0] += two_sum_error(a0, b0, n0);
-  er[o1] += two_sum_error(a1, b1, n1);
-  er[o2] += two_sum_error(a2, b2, n2);
-  er[o3] += two_sum_error(a3, b3, n3);
+  er[o0] = e0 + two_sum_error(a0, b0, n0);
+  er[o1] = e1 + two_sum_error(a1, b1, n1);
+  er[o2] = e2 + two_sum_error(a2, b2, n2);
+  er[o3] = e3 + two_sum_error(a3, b3, n3);
+#endif
 }
 
 // O(1) run-structure check for scatter_add_comp. For short arrays, checks the
@@ -729,20 +771,19 @@ template <bool Persistent, bool CheckRuns, int L, typename Slot, typename Value>
       k += 4;
     }
   } else if constexpr (L == 8) {
-    // Two 4-lane halves keep all active offsets and TwoSum intermediates in
-    // registers (zero stack spills in the x86-64 inner loop) while preserving
+    // Two 4-lane halves keep TwoSum intermediates in registers while preserving
     // 8 independent lanes per slot to avoid forwarding collisions.
+    const auto step4 = [&](auto h_tag) {
+      const int64_t j = k + decltype(h_tag)::value;
+      scatter_add_4lane_step<8, decltype(h_tag)::value>(
+          sum, error, static_cast<int64_t>(slot(j)),
+          static_cast<int64_t>(slot(j + 1)), static_cast<int64_t>(slot(j + 2)),
+          static_cast<int64_t>(slot(j + 3)), value(j), value(j + 1),
+          value(j + 2), value(j + 3));
+    };
     while (k + 8 <= n) {
-      scatter_add_4lane_step<8, 0>(sum, error, static_cast<int64_t>(slot(k)),
-                                   static_cast<int64_t>(slot(k + 1)),
-                                   static_cast<int64_t>(slot(k + 2)),
-                                   static_cast<int64_t>(slot(k + 3)), value(k),
-                                   value(k + 1), value(k + 2), value(k + 3));
-      scatter_add_4lane_step<8, 4>(
-          sum, error, static_cast<int64_t>(slot(k + 4)),
-          static_cast<int64_t>(slot(k + 5)), static_cast<int64_t>(slot(k + 6)),
-          static_cast<int64_t>(slot(k + 7)), value(k + 4), value(k + 5),
-          value(k + 6), value(k + 7));
+      step4(std::integral_constant<int, 0>{});
+      step4(std::integral_constant<int, 4>{});
       k += 8;
     }
   } else {
@@ -881,10 +922,9 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     }
     return;
   }
-  // For very small slot counts (<= 16), 8 lanes fit within 2 KiB in L1 and
-  // reduce same-slot store-to-load forwarding collisions vs 4 lanes; for
-  // 17..512 slots, 4 lanes halve the scratch footprint and reduction work.
-  if (n_slots <= 16 && n >= 8 * n_slots) {
+  // For small/medium slot counts (<= 64), 8 lanes stay L1-resident and reduce
+  // same-slot store-to-load forwarding collisions vs 4 lanes.
+  if (n_slots <= 64 && n >= 8 * n_slots) {
     scatter_add_laned<true, false, 8>(slots, comp, n_slots, n, slot, value,
                                       scratch);
     return;
