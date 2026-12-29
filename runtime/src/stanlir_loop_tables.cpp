@@ -117,7 +117,11 @@ ValueId emit_val(Module& m, Type t, OpKind kind, uint16_t sub,
 }
 
 ValueId emit_i32_const(Module& m, double d, vector<OpId>& out) {
-  return emit_const(m, out, Type::scalar(Elem::I32), &d);
+  Type t = Type::scalar(Elem::I32);
+  t.flags = kData;
+  const uint32_t at = (uint32_t)m.pool.size();
+  m.pool.push_back(d);
+  return emit_val(m, t, OpKind::Const, 0, {}, out, at);
 }
 
 ValueId emit_ivec_const(Module& m, const vector<int32_t>& idx,
