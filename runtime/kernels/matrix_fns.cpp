@@ -195,40 +195,45 @@ void grouped_unary_fwd(KernelCtx& ctx, F&& f) {
   }
 }
 
-void softmax_fwd(KernelCtx& ctx) {
+template <typename F>
+void grouped_softmax_fwd(KernelCtx& ctx, F&& f) {
   if (ctx.n_idata == 3) {
     const int64_t groups = ctx.idata[0], width = ctx.idata[1];
-    const bool interleaved = ctx.idata[2] != 0;
-    if (!interleaved) {
+    if (ctx.idata[2] == 0) {
       for (int64_t g = 0; g < groups; ++g)
-        softmax_contiguous(width, ctx.in[0].data + g * width,
-                           ctx.out.data + g * width);
+        f(width, ctx.in[0].data + g * width, ctx.out.data + g * width);
       return;
     }
-    grouped_unary_fwd(ctx, [](const auto& x, auto& out) {
-      softmax_contiguous(x.size(), x.data(), out.data());
+    grouped_unary_fwd(ctx, [&](const auto& x, auto& out) {
+      f(x.size(), x.data(), out.data());
     });
     return;
   }
-  softmax_contiguous(ctx.in[0].len, ctx.in[0].data, ctx.out.data);
+  f(ctx.in[0].len, ctx.in[0].data, ctx.out.data);
 }
-void softmax_bwd(KernelCtx& ctx) {
+
+template <typename Rule>
+void grouped_softmax_bwd(KernelCtx& ctx, Rule&& rule) {
   if (!ctx.in_adj[0].data) return;
+  const double* out_adj =
+      ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
   if (ctx.n_idata != 3) {
-    softmax_rule(ctx.in[0].len, ctx.out.data, ctx.out_adj_vec.data,
-                 ctx.in_adj[0].data);
+    rule(ctx.in[0].len, ctx.out.data, out_adj, ctx.in_adj[0].data, 1);
     return;
   }
   const int64_t groups = ctx.idata[0], width = ctx.idata[1];
   const bool interleaved = ctx.idata[2] != 0;
-  const double* out_adj =
-      ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
   for (int64_t g = 0; g < groups; ++g) {
     const int64_t base = interleaved ? g : g * width;
-    softmax_rule(width, ctx.out.data + base, out_adj + base,
-                 ctx.in_adj[0].data + base, interleaved ? groups : 1);
+    rule(width, ctx.out.data + base, out_adj + base, ctx.in_adj[0].data + base,
+         interleaved ? groups : 1);
   }
 }
+
+void softmax_fwd(KernelCtx& ctx) {
+  grouped_softmax_fwd(ctx, softmax_contiguous);
+}
+void softmax_bwd(KernelCtx& ctx) { grouped_softmax_bwd(ctx, softmax_rule); }
 inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
   if (n == 0) return;
   double max_x = x[0];
@@ -276,37 +281,10 @@ inline void log_softmax_contiguous(int64_t n, const double* x, double* out) {
   oa -= lse_shift;
 }
 void log_softmax_fwd(KernelCtx& ctx) {
-  if (ctx.n_idata == 3) {
-    const int64_t groups = ctx.idata[0], width = ctx.idata[1];
-    const bool interleaved = ctx.idata[2] != 0;
-    if (!interleaved) {
-      for (int64_t g = 0; g < groups; ++g)
-        log_softmax_contiguous(width, ctx.in[0].data + g * width,
-                               ctx.out.data + g * width);
-      return;
-    }
-    grouped_unary_fwd(ctx, [](const auto& x, auto& out) {
-      log_softmax_contiguous(x.size(), x.data(), out.data());
-    });
-    return;
-  }
-  log_softmax_contiguous(ctx.in[0].len, ctx.in[0].data, ctx.out.data);
+  grouped_softmax_fwd(ctx, log_softmax_contiguous);
 }
 void log_softmax_bwd(KernelCtx& ctx) {
-  if (!ctx.in_adj[0].data) return;
-  const double* out_adj =
-      ctx.out.len == 1 ? &ctx.out_adj : ctx.out_adj_vec.data;
-  if (ctx.n_idata != 3) {
-    log_softmax_rule(ctx.in[0].len, ctx.out.data, out_adj, ctx.in_adj[0].data);
-    return;
-  }
-  const int64_t groups = ctx.idata[0], width = ctx.idata[1];
-  const bool interleaved = ctx.idata[2] != 0;
-  for (int64_t g = 0; g < groups; ++g) {
-    const int64_t base = interleaved ? g : g * width;
-    log_softmax_rule(width, ctx.out.data + base, out_adj + base,
-                     ctx.in_adj[0].data + base, interleaved ? groups : 1);
-  }
+  grouped_softmax_bwd(ctx, log_softmax_rule);
 }
 
 }  // namespace

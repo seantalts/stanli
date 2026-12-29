@@ -90,33 +90,28 @@ void eigvecs_bwd(KernelCtx& ctx) {
   // stan/math/rev/fun/eigenvectors_sym.hpp, expression for expression.
   // Off-diagonal repeated eigenvalues (diff == 0) are non-differentiable and
   // must propagate non-finite gradients matching Stan Math (kronecker_gp pt 2).
-  if (n <= 8) {
-    using FMat8 =
-        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 8, 8>;
-    FMat8 f(n, n);
+  auto apply = [&](auto& f, const auto& v, const auto& g) {
     for (int64_t j = 0; j < n; ++j) {
       const double lj = eigenvals(j);
       for (int64_t i = 0; i < n; ++i)
         f(i, j) = (i == j) ? 0.0 : (1.0 / (lj - eigenvals(i)));
     }
-    FMat8 v = eigenvecs;
-    FMat8 g = eigenvecs_adj;
     MapM(ctx.in_adj[0].data, n, n) +=
         v * f.cwiseProduct(v.transpose() * g) * v.transpose();
+  };
+  if (n <= 8) {
+    using FMat8 =
+        Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, 0, 8, 8>;
+    FMat8 f(n, n);
+    FMat8 v = eigenvecs;
+    FMat8 g = eigenvecs_adj;
+    apply(f, v, g);
     return;
   }
   ScratchMark mark(ctx_scratch(ctx));
   const size_t nn = static_cast<size_t>(n) * static_cast<size_t>(n);
   MapM f(mark.alloc<double>(nn), n, n);
-  for (int64_t j = 0; j < n; ++j) {
-    const double lj = eigenvals(j);
-    double* fcol = f.data() + j * n;
-    for (int64_t i = 0; i < n; ++i)
-      fcol[i] = (i == j) ? 0.0 : (1.0 / (lj - eigenvals(i)));
-  }
-  MapM(ctx.in_adj[0].data, n, n) +=
-      eigenvecs * f.cwiseProduct(eigenvecs.transpose() * eigenvecs_adj) *
-      eigenvecs.transpose();
+  apply(f, eigenvecs, eigenvecs_adj);
 }
 
 int64_t eigvals_scratch(const KernelShape& shape) {

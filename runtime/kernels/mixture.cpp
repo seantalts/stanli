@@ -520,14 +520,12 @@ void special_ew_bwd(KernelCtx& ctx) {
   const int64_t n = ctx.out.len;
   if (id == STANLI_JIT_SPECIAL_LOG_MIX && ctx.n_in == 3 && n > 0) {
     const double* out_adj = ctx.out_adj_vec.data;
-    auto overlaps = [](const double* p1, int64_t l1, const double* p2,
-                       int64_t l2) {
-      if (!p1 || !p2 || l1 <= 0 || l2 <= 0) return false;
-      return p1 < p2 + l2 && p2 < p1 + l1;
-    };
-    if (!overlaps(ctx.in_adj[0].data, ctx.in_adj[0].len, out_adj, n) &&
-        !overlaps(ctx.in_adj[1].data, ctx.in_adj[1].len, out_adj, n) &&
-        !overlaps(ctx.in_adj[2].data, ctx.in_adj[2].len, out_adj, n)) {
+    if (!dense_blas::buffers_overlap(ctx.in_adj[0].data, ctx.in_adj[0].len,
+                                     out_adj, n) &&
+        !dense_blas::buffers_overlap(ctx.in_adj[1].data, ctx.in_adj[1].len,
+                                     out_adj, n) &&
+        !dense_blas::buffers_overlap(ctx.in_adj[2].data, ctx.in_adj[2].len,
+                                     out_adj, n)) {
       log_mix_bwd_fast(ctx);
       return;
     }
@@ -552,18 +550,16 @@ void special_ew_bwd(KernelCtx& ctx) {
   }
 }
 
-BackwardPrimalReads reduce_rows_primal_reads(uint8_t variant, uint8_t in_active,
-                                             int n_in) {
-  (void)in_active;
-  (void)n_in;
+BackwardPrimalReads reduce_rows_primal_reads(uint8_t variant,
+                                             [[maybe_unused]] uint8_t in_active,
+                                             [[maybe_unused]] int n_in) {
   if (variant == static_cast<uint8_t>(ir::ReduceOp::Sum))
     return BackwardPrimalReads{0, 0};
   return BackwardPrimalReads{};
 }
 
-BackwardPrimalReads special_binary_primal_reads(uint8_t variant,
-                                                uint8_t in_active, int n_in) {
-  (void)variant;
+BackwardPrimalReads special_binary_primal_reads(
+    [[maybe_unused]] uint8_t variant, uint8_t in_active, int n_in) {
   if (n_in != 2) return BackwardPrimalReads{};
   return BackwardPrimalReads{static_cast<uint8_t>(in_active ? 3u : 0u), 0};
 }
