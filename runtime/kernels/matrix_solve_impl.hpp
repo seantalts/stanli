@@ -429,6 +429,29 @@ inline void lu_solve_plain_fwd(KernelCtx& ctx, bool left, int64_t n, int64_t k,
   }
 }
 
+// Matches veclift::blas::small_ir::emit_tri_sub exactly (direct IEEE `/`
+// without reciprocal scaling) so the interpreter and inline JIT agree
+// bit-for-bit on both arm64 and x86-64 for 1 <= n, k <= 4.
+inline void tri_low_solve_small(int64_t n, int64_t k, bool trans,
+                                const double* a, double* y) noexcept {
+  for (int64_t c = 0; c < k; ++c) {
+    double* col = y + c * n;
+    if (!trans) {
+      for (int64_t i = 0; i < n; ++i) {
+        double s = col[i];
+        for (int64_t q = 0; q < i; ++q) s -= a[i + q * n] * col[q];
+        col[i] = s / a[i + i * n];
+      }
+    } else {
+      for (int64_t i = n - 1; i >= 0; --i) {
+        double s = col[i];
+        for (int64_t q = i + 1; q < n; ++q) s -= a[q + i * n] * col[q];
+        col[i] = s / a[i + i * n];
+      }
+    }
+  }
+}
+
 template <bool Left, SolveKind Kind = SolveKind::Plain>
 void solve_fwd(KernelCtx& ctx) {
   const int64_t n = ctx.idata[0], k = ctx.idata[1];
@@ -480,6 +503,18 @@ void solve_fwd(KernelCtx& ctx) {
     const bool overlap =
         dense_blas::buffers_overlap(ctx.out.data, br * bc, a, n * n);
     if (!overlap) {
+      if (n >= 1 && n <= 4 && k >= 1 && k <= 4) {
+        if constexpr (Left) {
+          copy_mat(ctx.out.data, b, n * k);
+          tri_low_solve_small(n, k, false, a, ctx.out.data);
+        } else {
+          double y[16];
+          copy_transpose(y, b, k, n);
+          tri_low_solve_small(n, k, true, a, y);
+          copy_transpose(ctx.out.data, y, n, k);
+        }
+        return;
+      }
       copy_mat(ctx.out.data, b, br * bc);
       dense_blas::trsm_or_portable(Left, true, false, false, br, bc, 1.0, a, n,
                                    ctx.out.data, br);
@@ -764,8 +799,11 @@ void solve_bwd_spd_or_tri(KernelCtx& ctx, int64_t n, int64_t k,
   } else {
     // Kind == SolveKind::TriLow
     if (dividend_var) {
-      dense_blas::trsm_or_portable(true, true, Left, false, n, k, 1.0, a_in, n,
-                                   y, n);
+      if (n >= 1 && n <= 4 && k >= 1 && k <= 4)
+        tri_low_solve_small(n, k, Left, a_in, y);
+      else
+        dense_blas::trsm_or_portable(true, true, Left, false, n, k, 1.0, a_in,
+                                     n, y, n);
       if constexpr (Left)
         add_inplace(adj_b, y, n * k);
       else
@@ -793,8 +831,11 @@ void solve_bwd_spd_or_tri(KernelCtx& ctx, int64_t n, int64_t k,
         dense_blas::gemm_or_portable(false, false, n, n, k, 1.0, y, n, x_in, k,
                                      0.0, rhs, n);
       }
-      dense_blas::trsm_or_portable(true, true, Left, false, n, n, 1.0, a_in, n,
-                                   rhs, n);
+      if (n >= 1 && n <= 4 && k >= 1 && k <= 4)
+        tri_low_solve_small(n, n, Left, a_in, rhs);
+      else
+        dense_blas::trsm_or_portable(true, true, Left, false, n, n, 1.0, a_in,
+                                     n, rhs, n);
       sub_lower_tri_inplace(adj_a, rhs, n, /*transpose_src=*/!Left);
     }
   }

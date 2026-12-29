@@ -22,6 +22,8 @@
 #include <veclift/blas.hpp>
 #include <veclift/math.hpp>
 
+#include "jit_veclift_small_linalg.hpp"
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -2050,51 +2052,10 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
     if (k.out2_adj >= 0)
       store_out_adj(k.out2_adj, (int32_t)offsetof(KernelCtx, out2_adj));
   }
-  const KernelFn fn = backward ? site.backward : site.forward;
-  const bool nothrow = fn != nullptr && calls_directly(site);
-  const KernelSlot* slot = ks.get();
-  code_.kernels.push_back(std::move(ks));
-  const auto emit_site_call = [&] {
-    Value rc;
-    if (nothrow)
-      b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
-    else
-      rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
-                    {ctx, ptr((const void*)fn), F_});
-    after();
-    if (!nothrow) check_rc(rc);
-  };
   const int32_t scratch_at = (int32_t)offsetof(KernelCtx, scratch);
   const int64_t len = k.scratch_len;
-  if (len > 0 && backward) {
-    // kernel_call's pop: the scratch block sits below the tape top, with
-    // its alignment pad as a double on top. Too short a tape takes
-    // h_kernel, which raises the interpreter's error.
-    const int64_t key = kKeyTapeTop;
-    const Value pos = getk(key);
-    const mj::Block slow = block({}, true), cont = block();
-    b().br_cond(b().cmp(Cond::Lt, pos, ci(len + 1)), slow, {}, cont, {});
-    const Env before = env_;
-    b().set_block(slow);
-    const Value src = b().call((const void*)&h_kernel, mj::sig_of(&h_kernel),
-                               {F_, ptr((const void*)slot)});
-    forget_frame();
-    check_rc(src);
-    std::vector<Arm> arms;
-    arms.push_back(Arm{b().current(), env_});
-    env_ = before;
-    b().set_block(cont);
-    const Value end = b().add(getk(kKeyTapeBase), b().shl(pos, ci(3)));
-    const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8, kTapeTag));
-    store_ptr(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at, kCtxTag);
-    putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
-    emit_site_call();
-    arms.push_back(Arm{b().current(), env_});
-    join(std::move(arms));
-    return true;
-  }
-  Value start, s0;
-  if (len > 0) {
+  Value start, s0, scratch_ptr;
+  if (len > 0 && !backward) {
     // kernel_call's forward: the scratch starts at the first multiple of
     // kScratchAlignment at or above the tape top, with room for the pad.
     start = getk(kKeyTapeTop);
@@ -2122,8 +2083,129 @@ bool Emitter::lower_kernel(OpId oi, const Op& op) {
       }
       join(std::move(arms));
     }
-    store_ptr(b().add(getk(kKeyTapeBase), b().shl(s0, ci(3))), ctx, scratch_at,
-              kCtxTag);
+    scratch_ptr = b().add(getk(kKeyTapeBase), b().shl(s0, ci(3)));
+    store_ptr(scratch_ptr, ctx, scratch_at, kCtxTag);
+  }
+  const auto inline_small_linalg = [&]() -> bool {
+#if defined(STANLI_HAS_JIT_BLAS) && !defined(__EMSCRIPTEN__) &&          \
+    (defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || \
+     defined(_M_X64))
+    const jit_blas::Info bi = jit_blas::info();
+    if (!bi.available || bi.lanes != b().lanes() ||
+        bi.has_fma != target_.has_fma)
+      return false;
+    const auto in_arr = [&](int q) -> std::pair<Value, mj::MemTag> {
+      if (k.in_src[q])
+        return {
+            load_ptr(ctx, (int32_t)(offsetof(KernelCtx, in) + q * sizeof(Desc)),
+                     kCtxTag),
+            mj::MemTag{}};
+      return {b().add(V_, ci(k.in_off[q] * 8)), vrun(k.in_off[q], k.in_len[q])};
+    };
+    const auto adj_arr = [&](int64_t at,
+                             int64_t n) -> std::pair<Value, mj::MemTag> {
+      return {b().add(A_, ci(at * 8)), arun(at, n)};
+    };
+    const KernelFn fb_fn = backward ? site.backward : site.forward;
+    if (!fb_fn) return false;
+    const bool fb_nothrow = calls_directly(site);
+    const auto with_fallback = [&](Value bad, auto&& ok_body) {
+      const mj::Block fb = block({}, true), ok = block();
+      b().br_cond(bad, fb, {}, ok, {});
+      const Env before = env_;
+      b().set_block(fb);
+      Value rc;
+      if (fb_nothrow)
+        b().call((const void*)fb_fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
+      else
+        rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
+                      {ctx, ptr((const void*)fb_fn), F_});
+      after();
+      if (!fb_nothrow) check_rc(rc);
+      std::vector<Arm> arms{Arm{b().current(), env_}};
+      env_ = before;
+      b().set_block(ok);
+      ok_body();
+      arms.push_back(Arm{b().current(), env_});
+      join(std::move(arms));
+    };
+    const auto vr = [&](int64_t off, int64_t len) { return vrun(off, len); };
+    const auto ar = [&](int64_t off, int64_t len) { return arun(off, len); };
+    if (site.opcode == OP_CHOLESKY)
+      return small_linalg_emit::emit_cholesky(b(), site, k, backward, V_, A_,
+                                              vr, ar, in_arr, adj_arr,
+                                              with_fallback);
+    if (site.opcode == OP_MDIVIDE_LEFT_TRI_LOW ||
+        site.opcode == OP_MDIVIDE_RIGHT_TRI_LOW ||
+        site.opcode == OP_MDIVIDE_LEFT_SPD ||
+        site.opcode == OP_MDIVIDE_RIGHT_SPD)
+      return small_linalg_emit::emit_small_solve(
+          b(), site, k, backward, V_, vr, in_arr, adj_arr, with_fallback);
+    if (!backward && site.opcode == OP_MULTI_NORMAL_CHOL_LPDF &&
+        (len == 0 || op.sub == (uint16_t)KernelCall::ForwardSaveScratch))
+      return small_linalg_emit::emit_mnc_fwd(
+          b(), site, k, V_, vr, len > 0 ? scratch_ptr : b().ci64(0),
+          len > 0 ? kTapeTag : mj::MemTag{}, len > 0, in_arr, with_fallback);
+    if (!backward && (site.opcode == OP_BOUNDED_CHOLESKY ||
+                      site.opcode == OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW ||
+                      site.opcode == OP_BOUNDED_MDIVIDE_LEFT_SPD))
+      return small_linalg_emit::emit_bounded_fwd(b(), site, k, V_, vr, in_arr,
+                                                 with_fallback);
+#endif
+    return false;
+  };
+  if (inline_small_linalg()) {
+    code_.kernels.push_back(std::move(ks));
+    if (!backward) forget_value(out(op, 0));
+    if (len > 0 && op.sub == (uint16_t)KernelCall::ForwardSaveScratch) {
+      forget_frame();
+      const Value top = b().add(s0, ci(len));
+      b().store_idx(b().i64_to_f64(b().sub(s0, start)), getk(kKeyTapeBase), top,
+                    3, kTapeTag);
+      putk(kKeyTapeTop, b().add(top, ci(1)));
+    }
+    return true;
+  }
+  const KernelFn fn = backward ? site.backward : site.forward;
+  const bool nothrow = fn != nullptr && calls_directly(site);
+  const KernelSlot* slot = ks.get();
+  code_.kernels.push_back(std::move(ks));
+  const auto emit_site_call = [&] {
+    Value rc;
+    if (nothrow)
+      b().call((const void*)fn, Sig{Type::Void, {Type::I64}, 0b1}, {ctx});
+    else
+      rc = b().call((const void*)&stanli_ir_call, mj::sig_of(&stanli_ir_call),
+                    {ctx, ptr((const void*)fn), F_});
+    after();
+    if (!nothrow) check_rc(rc);
+  };
+  if (len > 0 && backward) {
+    // kernel_call's pop: the scratch block sits below the tape top, with
+    // its alignment pad as a double on top. Too short a tape takes
+    // h_kernel, which raises the interpreter's error.
+    const int64_t key = kKeyTapeTop;
+    const Value pos = getk(key);
+    const mj::Block slow = block({}, true), cont = block();
+    b().br_cond(b().cmp(Cond::Lt, pos, ci(len + 1)), slow, {}, cont, {});
+    const Env before = env_;
+    b().set_block(slow);
+    const Value src = b().call((const void*)&h_kernel, mj::sig_of(&h_kernel),
+                               {F_, ptr((const void*)slot)});
+    forget_frame();
+    check_rc(src);
+    std::vector<Arm> arms;
+    arms.push_back(Arm{b().current(), env_});
+    env_ = before;
+    b().set_block(cont);
+    const Value end = b().add(getk(kKeyTapeBase), b().shl(pos, ci(3)));
+    const Value pad = b().f64_to_i64(b().load(Type::F64, end, -8, kTapeTag));
+    store_ptr(b().add(end, ci(-8 * (len + 1))), ctx, scratch_at, kCtxTag);
+    putk(key, b().sub(b().sub(pos, ci(len + 1)), pad));
+    emit_site_call();
+    arms.push_back(Arm{b().current(), env_});
+    join(std::move(arms));
+    return true;
   }
   emit_site_call();
   if (len > 0 && op.sub == (uint16_t)KernelCall::ForwardSaveScratch) {
