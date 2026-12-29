@@ -1770,8 +1770,7 @@ bool for_or_guard_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
   if (!or_for_parts(m, I, cond, &lo1, &hi1, &r1p, &iv1, &bad_i)) return false;
   const int64_t lx = len(m, x);
   const bool whole_vec = lx >= 1 && lo1 == 0 && hi1 == lx - 1;
-  const bool idx_ok =
-      !whole_vec && match_extract_in_range(m, I, x, lo1, hi1, &vec);
+  const bool idx_ok = match_extract_in_range(m, I, x, lo1, hi1, &vec);
   return for_cond_implies_goal(m, I, *r1p, iv1, lo1, hi1, bad_i, false, x, g,
                                whole_vec, idx_ok, vec);
 }
