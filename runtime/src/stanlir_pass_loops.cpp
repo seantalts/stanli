@@ -3327,9 +3327,11 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
 
     ValueId can_tile{};
     auto cmp_and = [&](CmpOp op, ValueId a, ValueId b) {
-      const ValueId c = lp_emit_cmp_i32(m, pre_ops, op, a, b);
+      const ValueId c = lp_emit_cmp_i32(m, pre_ops, op, a, b, Elem::I1);
       can_tile = can_tile.valid()
-                     ? lp_emit_bin_i32(m, pre_ops, BinaryOp::And, can_tile, c)
+                     ? lp_emit_val_op(m, pre_ops, OpKind::Binary,
+                                      (uint16_t)BinaryOp::And, {can_tile, c},
+                                      Type::scalar(Elem::I1))
                      : c;
     };
     // lo >= 0 && lo <= hi && hi >= (B - 1) && lo <= hi - (B - 1)

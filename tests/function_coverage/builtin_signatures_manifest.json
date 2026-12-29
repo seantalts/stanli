@@ -1,10 +1,14 @@
 {
-  "dumped_registry_name_count": 264,
+  "dumped_registry_name_count": 266,
   "excluded": {
     "arity mismatch": [
       "log10()=>real",
       "log2()=>real",
       "log_mix(real,real,real)=>real"
+    ],
+    "covered by tests/test_stanlir_lower.cpp (parity_builtins_source); preserves recorded signature reference partitions": [
+      "symmetrize_from_lower_tri(complex_matrix)=>complex_matrix",
+      "symmetrize_from_lower_tri(matrix)=>matrix"
     ],
     "needs sizes 3 and 2, not unit extents: tests/fixtures/library_functions.stan": [
       "hypergeometric_3F2(array[]real,array[]real,real)=>real",
@@ -121,6 +125,7 @@
       "rising_factorial(int,array[,]int)=>array[,]int",
       "rising_factorial(int,array[]int)=>array[]int",
       "rising_factorial(int,int)=>int",
+      "solve_lyapunov(matrix,matrix)=>complex_matrix",
       "sum(array[]int)=>int",
       "svd(matrix)=>tuple(matrix,vector,matrix)"
     ],
@@ -2753,6 +2758,9 @@
       "size(complex_matrix)=>int",
       "size(complex_row_vector)=>int",
       "size(complex_vector)=>int",
+      "solve_lyapunov(complex_matrix,complex_matrix)=>complex_matrix",
+      "solve_lyapunov(complex_matrix,matrix)=>complex_matrix",
+      "solve_lyapunov(matrix,complex_matrix)=>complex_matrix",
       "sqrt(complex)=>complex",
       "sub_col(complex_matrix,int,int,int)=>complex_vector",
       "sub_row(complex_matrix,int,int,int)=>complex_row_vector",
@@ -2809,7 +2817,7 @@
       "transpose(complex_vector)=>complex_row_vector"
     ]
   },
-  "excluded_signature_count": 2793,
+  "excluded_signature_count": 2799,
   "generator": "tools/generate_builtin_signature_models.py",
   "missing_from_stanc": [
     "Divide__",
@@ -3380,7 +3388,7 @@
       "source_sha256": "c60cbabe97f542ffe22977d766626fecd65b67ff37f5f6db22a48bb145b43d2c"
     }
   ],
-  "registry_name_count": 286,
+  "registry_name_count": 288,
   "signature_dump_sha256": "02afc46e411bda82594705e83d35a57e77ad46aa1cd2c5b290be7d77e5b22c50",
   "tested_case_count": 12758,
   "tested_signature_count": 7491

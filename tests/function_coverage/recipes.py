@@ -226,11 +226,7 @@ GROUPS = {
         "neg_binomial_2_rng": "neg_binomial_2_rng(2.0, 1.3)",
         "neg_binomial_2_log_rng": "neg_binomial_2_log_rng(theta[1], 1.3)",
         "multi_normal_rng": "multi_normal_rng(x, s)",
-        "multi_normal_prec_rng": "multi_normal_prec_rng(x, s)",
         "multi_normal_cholesky_rng": "multi_normal_cholesky_rng(x, l)",
-        "matrix_normal_prec_rng": (
-            "matrix_normal_prec_rng(m, s, [[2.0, 0.2, 0.0], [0.2, 2.0, 0.1], [0.0, 0.1, 2.0]])"
-        ),
         "categorical_rng": "categorical_rng(p)",
         "categorical_logit_rng": "categorical_logit_rng(x)",
         "gumbel_rng": "gumbel_rng(theta[1], 1.3)",

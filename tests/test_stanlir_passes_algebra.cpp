@@ -3970,36 +3970,38 @@ void test_seq_insert_lse_guards() {
     const ValueId base = b.constant_vec(std::vector<double>(20, 42.0));
     const ValueId c0 = b.constant(0.0);
     const ValueId c1 = b.constant(1.0);
-    const ValueId c2 = b.constant(2.0);
-    const ValueId c5 = b.constant(5.0);
-    const ValueId c19 = b.constant(19.0);
+    const ValueId ci0 = b.constant_i32(0);
+    const ValueId ci1 = b.constant_i32(1);
+    const ValueId ci2 = b.constant_i32(2);
+    const ValueId ci5 = b.constant_i32(5);
+    const ValueId ci19 = b.constant_i32(19);
     const ValueId y0 =
-        b.emit1(OpKind::Insert, 0, {base, c0, x}, Type::vec(20), 0);
+        b.emit1(OpKind::Insert, 0, {base, ci0, x}, Type::vec(20), 0);
     const ValueId y1 =
-        b.emit1(OpKind::Insert, 0, {y0, c1, b.binary(BinaryOp::Add, x, c1)},
+        b.emit1(OpKind::Insert, 0, {y0, ci1, b.binary(BinaryOp::Add, x, c1)},
                 Type::vec(20), 0);
     const std::vector<ValueId> w_res = b.while_loop(
-        {c2, y1, c0},
+        {ci2, y1, ci0},
         [&](const std::vector<ValueId>& args) {
-          ValueId keep = b.binary(BinaryOp::And, b.cmp(CmpOp::Eq, args[2], c0),
-                                  b.cmp(CmpOp::Lt, args[0], c5));
+          ValueId keep = b.binary(BinaryOp::And, b.cmp(CmpOp::Eq, args[2], ci0),
+                                  b.cmp(CmpOp::Lt, args[0], ci5));
           return std::make_pair(keep, args);
         },
         [&](const std::vector<ValueId>& args) {
-          ValueId k_next = b.binary(BinaryOp::IAdd, args[0], c1);
-          ValueId cond = b.cmp(CmpOp::Eq, args[2], c0);
+          ValueId k_next = b.binary(BinaryOp::IAdd, args[0], ci1);
+          ValueId cond = b.cmp(CmpOp::Eq, args[2], ci0);
           std::vector<ValueId> res = b.if_else(
               cond,
               [&]() -> std::vector<ValueId> {
-                ValueId idx = b.binary(BinaryOp::ISub, k_next, c1);
+                ValueId idx = b.binary(BinaryOp::ISub, k_next, ci1);
                 ValueId ins_v = b.emit1(OpKind::Insert, 0, {args[1], idx, x},
                                         Type::vec(20), 0);
-                return {ins_v, c0};
+                return {ins_v, ci0};
               },
-              [&]() -> std::vector<ValueId> { return {args[1], c1}; });
+              [&]() -> std::vector<ValueId> { return {args[1], ci1}; });
           if (read_vec_next) {
             ValueId tail =
-                b.emit1(OpKind::Extract, 0, {res[0], c19}, Type::scalar());
+                b.emit1(OpKind::Extract, 0, {res[0], ci19}, Type::scalar());
             b.target_add(tail);
           }
           return std::vector<ValueId>{k_next, res[0], res[1]};
@@ -4012,7 +4014,7 @@ void test_seq_insert_lse_guards() {
     lse_s.adjoint_mask = 1u;
     const uint32_t lse_id = b.add_site(std::move(lse_s));
     ValueId lse =
-        b.call_kernel(lse_id, {w_res_v, c1, w_res_k}, {Type::scalar()})[0];
+        b.call_kernel(lse_id, {w_res_v, ci1, w_res_k}, {Type::scalar()})[0];
     b.target_add(lse);
     if (escape_y0) m.functions[fn_idx].results.push_back(y0);
 

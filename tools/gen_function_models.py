@@ -283,6 +283,11 @@ def render(stanc_path=None):
         "tests/test_lyapunov.cpp exercises real Bartels-Stewart OP_SOLVE_LYAPUNOV "
         "on interp and native JIT including pullbacks, edge cases, and error checks"
     )
+    for name in ("multi_normal_prec_rng", "matrix_normal_prec_rng"):
+        focused[name] = (
+            "tests/test_rng.cpp and tests/test_stanlir_lower.cpp "
+            "(parity_builtins_source) exercise RNG parity and error checks"
+        )
     missing = (candidates - covered - signature_names() - set(refusals)
                - set(focused))
     if missing:

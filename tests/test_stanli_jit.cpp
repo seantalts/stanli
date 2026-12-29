@@ -1462,7 +1462,7 @@ void test_while_parallel_yield_wide() {
                                 std::vector<ValueId>{c[0], c[2], c[1]});
         },
         [&](const std::vector<ValueId>& f) {
-          const ValueId ni = b.binary(BinaryOp::Add, f[0], b.constant_i32(1));
+          const ValueId ni = b.binary(BinaryOp::IAdd, f[0], b.constant_i32(1));
           return std::vector<ValueId>{ni, f[1], f[2]};
         });
     b.target_add(b.binary(BinaryOp::Mul, b.reduce(ReduceOp::Sum, out[1]),

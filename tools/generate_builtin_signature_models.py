@@ -296,6 +296,11 @@ def generate(stanc: pathlib.Path, registry: pathlib.Path,
                              "reason": "needs sizes 3 and 2, not unit "
                                        "extents: tests/fixtures/"
                                        "library_functions.stan"})
+        elif signature.name == "symmetrize_from_lower_tri":
+            excluded.append({"signature": signature.canonical_id,
+                             "reason": "covered by tests/test_stanlir_lower.cpp "
+                                       "(parity_builtins_source); preserves "
+                                       "recorded signature reference partitions"})
         elif descriptor is not None and descriptor.layout == "rng":
             # _rng calls are illegal inside the generated pure-function
             # contexts, and draws are nondeterministic; the seeded census
