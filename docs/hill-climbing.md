@@ -39,15 +39,45 @@ layers of rules: **non-negotiable invariants** (floors that never regress) and
 - **Correctness:** reference suites (`tools/verify_refs.py`,
   `tools/check_jit_bits.py`), sanitizers, ULP ledger thresholds, and structural
   mutation fuzzing pass without weakening existing checks or tolerances.
-- **Full-corpus gate & no non-alignment regressions:** every performance or
-  compression PR must run the **entire benchmark corpus** using paired ABBA
-  timing (`harnesses/ab_bench_corpus.py`) against the default-branch baseline
-  before merge — `benchmarks/basis_idioms/` and `tools/bench_select.py` are
-  fast development-time iteration aids, never substitutes for the full corpus.
-  Require `0` confirmed regressions greater than `+5%` on either ARM64 or
-  x86-64. When a small model shifts past `+5%`, confirm whether it is real
-  extra work or `.text`/front-end alignment using hardware counters
-  (`perf stat` instruction/branch/cycle counts and symbol offsets).
+- **Full-corpus gate, family-deduplicated 10%-capped effective total time, and
+  per-model regression caps:** every performance or compression PR must run the
+  **entire benchmark corpus** using paired ABBA timing
+  (`harnesses/ab_bench_corpus.py`) against the default-branch baseline before
+  merge — `benchmarks/basis_idioms/` and `tools/bench_select.py` are fast
+  development-time iteration aids, never substitutes for the full corpus.
+  - **Family-deduplicated 10%-capped effective total-time gate
+    (`effective_total_delta_pct <= 0.0%`):** raw corpus wall-clock sums are
+    heavily distorted when a single slow model family appears multiple times —
+    for example, the three `ctsem_ctsm*` variants (`ctsem_ctsm`,
+    `ctsem_ctsm_400`, `ctsem_ctsm_post4_100`) account for roughly **73%** of raw
+    corpus runtime, so tiny noise on that one family can drown out broad
+    speedups across hundreds of other models (or mask widespread regressions).
+    `scorecard.py` therefore collapses multi-variant models into deterministic
+    families via `model_family(name)` (`ctsem_ctsm* -> ctsem_ctsm`,
+    `covid19imperial_* -> covid19imperial`, `radon_* -> radon`,
+    `mcycle_gp* -> mcycle_gp`, `eight_schools_* -> eight_schools`,
+    `brms_* -> brms_<subfamily>`, plus generic suffix stripping for `_100`,
+    `_400`, `_v2`, `_v3`, `_post4_100`, `_centered`, `_noncentered`, `_full`,
+    `_small`), averages baseline and candidate timings per family (`base_f`,
+    `cand_f`), computes baseline shares `w_f = base_f / sum(base_all)`, caps
+    every family at **`MAX_FAMILY_SHARE = 0.10` (10% of total baseline budget)**
+    with iterative proportional redistribution of excess weight to uncapped
+    families so `sum(w_f) == 1.0`, and computes:
+    `effective_total_delta_pct = (sum(w_f * (cand_f / base_f)) - 1.0) * 100.0`.
+    `compare_scorecard.py` rejects any candidate with
+    `effective_total_delta_pct > 0.0%`. **Family-weighted geomean**
+    (`family_geomean_pct`) and **raw total delta** (`raw_total_ms`,
+    `raw_total_pct`, informational) are reported alongside it for visibility.
+  - **Two-tier per-model regression cap (`<= +3.0%` verified, `> +5.0%` hard
+    fail):** any model shifting past **`+3.0%`** on either ARM64 or x86-64 is
+    flagged for a pinned 7-round or 15-round ABBA recheck
+    (`ab_bench_corpus.py --pin-cores ... --rounds 7` or `15`), and
+    `compare_scorecard.py` enforces **zero verified per-model regressions
+    `> +3.0%`** (`max_verified_model_delta_pct <= +3.0%`). Any per-model
+    regression **`> +5.0%`** remains an immediate hard fail. When a small model
+    shifts past `+3%`, confirm whether it is real extra work or `.text`/heap
+    placement noise using pinned rechecks and hardware PMU counters
+    (`perf stat` instruction/branch/cycle counts and symbol offsets).
 - **Binary size guardrails:** stripped `.text` / `__TEXT` size is **not** a
   Pareto compression objective; instead it is protected by two hard caps —
   at most **`+10%` growth per overnight session** (relative to session start,
@@ -80,7 +110,7 @@ repository utilities where available (`tools/binary_size.py`,
 
 | Dimension | Concrete metrics | Why it resists gaming |
 | --- | --- | --- |
-| **Performance** | ARM64 and x86-64 corpus median, geomean, **worst-10 vs CmdStan**, and basis-idiom geomean | Captures both typical throughput and long-tail cliffs |
+| **Performance** | ARM64 and x86-64 corpus median, geomean, **family-weighted geomean**, **10%-capped effective total (`effective_total_delta_pct <= 0.0%`)**, informational raw total (`raw_total_ms`, `raw_total_pct`), verified per-model regression cap (`<= +3.0%`), **worst-10 vs CmdStan**, and basis-idiom geomean | Captures both broad throughput and long-tail cliffs without letting duplicated slow families (like 3 `ctsem_ctsm*` variants = 73% of raw total) hijack the aggregate gate |
 | **Source simplicity** | Formatted non-comment LOC, `runtime/` + `libs/veclift/` LOC, and max function LOC (`.text` / `__TEXT` bytes from `tools/binary_size.py` are still measured for visibility and hard-cap guardrails, not as a Pareto objective) | Removing blank lines or compressing formatting cannot shrink formatted source complexity or max function length |
 | **Build & packaging cost** | Peak single-TU compile RSS, serial build time, and vendored header count | Directly penalizes C++ template bloat and heavy includes |
 | **Architectural unity** | Duplicate-path / mechanism count (AOT-vs-JIT mirrors, `OP_*` opcodes, `StanLIR` `OpKind`s and passes, dispatch tiers) | Measures conceptual surface area, not just file length |
@@ -264,6 +294,32 @@ families, and recent ledger outcomes alongside five forcing questions:
 
 When triggered by net LOC growth (`>= +1,000`), the next cycle after
 recording the reflection must be a pure Stroke-2 compression cycle (`-LOC`).
+
+### Architectural synthesis targets (v3 loop)
+
+To move beyond local peephole tweaks and keep gains compounding across the
+entire corpus, prioritize four structural synthesis targets during planning and
+reflection:
+
+1. **Unified live-interval buffer scheduling & working-set optimization:**
+   track peak working-set / Max RSS alongside gradient latency. Prefer unified
+   arena and live-interval buffer scheduling across `StanLIR` and runtime
+   execution over ad-hoc per-kernel heap allocations, scratch-buffer caches, or
+   one-off alignment tweaks.
+2. **Pushing hot kernels into `veclift`-compatible IR:** periodically audit the
+   hottest JIT→C++ runtime callouts across the profile corpus and express
+   eligible kernels in Stan stdlib / `StanLIR` / `veclift` IR instead of adding
+   bespoke C++ runtime helpers. Lowering hot kernels into IR unlocks
+   cross-kernel fusion, scalar replacement, and target-neutral SIMD codegen.
+3. **Warmup-cancelled hardware counter forensics:** pair pinned ABBA timing
+   (7-round / 15-round rechecks) with hardware PMU counters (`perf stat`
+   instructions, cycles, branches, cache/TLB misses, and symbol layout) after
+   steady-state warmup to separate genuine instruction and memory wins from
+   `.text` alignment or heap-placement noise.
+4. **Multi-metric hygiene:** keep binary `.text` growth within budget (at most
+   **`+10%` per overnight cycle** and a **`2×` anchor hard cap**) and maintain
+   net production source simplicity (`runtime/` + `libs/veclift/` LOC) across
+   paired Stroke-1 and Stroke-2 cycles.
 
 ## 5. Layout, operational loop, and autonomous guardrails
 
