@@ -303,130 +303,72 @@ inline const GpDistTable* prep_dist_table(const KernelCtx& ctx, int64_t n,
 }
 
 template <GpCov Family>
-inline void eval_iso_gp_cov_impl(int64_t n, double sigma_sq, double s,
-                                 const double* __restrict src,
-                                 double* __restrict out) {
-  constexpr int64_t kBlock = 10;
+inline void write_iso_gp_pairs(int64_t n, double sigma_sq,
+                               const double* __restrict arg,
+                               const double* __restrict ev,
+                               double* __restrict out) {
   constexpr double kThird = 1.0 / 3.0;
-  constexpr double kZeroCut = -746.0;
-  auto finish = [&](double a, double e) noexcept {
-    if constexpr (Family == kGpMatern32) return sigma_sq * (1.0 - a) * e;
-    if constexpr (Family == kGpMatern52)
-      return sigma_sq * ((1.0 - a) + (a * a) * kThird) * e;
-    return sigma_sq * e;
-  };
-  size_t p = 0;
-#if defined(__aarch64__) || defined(_M_ARM64)
-  auto exp_neg = [](double a) noexcept {
-    return std::fabs(a) <= block_math::kExpTabMaxAbs
-               ? block_math::exp_tab(a)
-               : (a < kZeroCut ? 0.0 : std::exp(a));
-  };
-  const float64x2_t sv = vdupq_n_f64(s);
-  const float64x2_t sig_v = vdupq_n_f64(sigma_sq);
-  const float64x2_t one_v = vdupq_n_f64(1.0);
-  const float64x2_t third_v = vdupq_n_f64(kThird);
-#endif
-  for (int64_t jb = 0; jb < n; jb += kBlock) {
-    const int64_t j_end = std::min(n, jb + kBlock);
-    for (int64_t ib = jb; ib < n; ib += kBlock) {
-      const int64_t i_end = std::min(n, ib + kBlock);
-      for (int64_t j = jb; j < j_end; ++j) {
-        const int64_t i0 = std::max(ib, j + 1);
-        double* __restrict col = out + j * n;
-#if defined(__aarch64__) || defined(_M_ARM64)
-        uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
-        const size_t p_col = p;
-        int64_t i = i0;
-        auto eval2 = [&](float64x2_t d) noexcept {
-          const float64x2_t a = vmulq_f64(d, sv);
-          const float64x2_t e = block_math::exp_tab_f64x2_checked(a, all_ok);
-          if constexpr (Family == kGpMatern32)
-            return vmulq_f64(vmulq_f64(sig_v, vsubq_f64(one_v, a)), e);
-          if constexpr (Family == kGpMatern52) {
-            const float64x2_t poly = vaddq_f64(
-                vsubq_f64(one_v, a), vmulq_f64(vmulq_f64(a, a), third_v));
-            return vmulq_f64(vmulq_f64(sig_v, poly), e);
-          }
-          return vmulq_f64(sig_v, e);
-        };
-        for (; i + 4 <= i_end; i += 4, p += 4) {
-          const float64x2_t v0 = eval2(vld1q_f64(src + p));
-          const float64x2_t v1 = eval2(vld1q_f64(src + p + 2));
-          vst1q_f64(col + i, v0);
-          vst1q_f64(col + i + 2, v1);
-          out[i * n + j] = vgetq_lane_f64(v0, 0);
-          out[(i + 1) * n + j] = vgetq_lane_f64(v0, 1);
-          out[(i + 2) * n + j] = vgetq_lane_f64(v1, 0);
-          out[(i + 3) * n + j] = vgetq_lane_f64(v1, 1);
-        }
-        for (; i + 2 <= i_end; i += 2, p += 2) {
-          const float64x2_t v0 = eval2(vld1q_f64(src + p));
-          vst1q_f64(col + i, v0);
-          out[i * n + j] = vgetq_lane_f64(v0, 0);
-          out[(i + 1) * n + j] = vgetq_lane_f64(v0, 1);
-        }
-        if (i < i_end) {
-          const double a = src[p++] * s;
-          col[i] = out[i * n + j] = finish(a, exp_neg(a));
-        }
-        if ((vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0)
-            [[unlikely]] {
-          for (int64_t ii = i0; ii < i_end; ++ii) {
-            const double a = src[p_col + static_cast<size_t>(ii - i0)] * s;
-            if (!(std::fabs(a) <= block_math::kExpTabMaxAbs) && !(a < kZeroCut))
-              col[ii] = out[ii * n + j] = finish(a, std::exp(a));
-          }
-        }
-#else
-        const int64_t m = i_end - i0;
-        double arg[kBlock], ev[kBlock];
-        uint32_t tail = 0;
-        for (int64_t t = 0; t < m; ++t) {
-          const double a = src[p + static_cast<size_t>(t)] * s;
-          arg[t] = a;
-          const bool ok = std::fabs(a) <= block_math::kExpTabMaxAbs;
-          const bool is_zero = a < kZeroCut;
-          tail |= (ok || is_zero) ? 0u : 1u;
-          ev[t] = is_zero ? 0.0 : block_math::exp_tab(ok ? a : 0.0);
-        }
-        if (tail) [[unlikely]] {
-          for (int64_t t = 0; t < m; ++t)
-            if (!(std::fabs(arg[t]) <= block_math::kExpTabMaxAbs) &&
-                !(arg[t] < kZeroCut))
-              ev[t] = std::exp(arg[t]);
-        }
-        for (int64_t t = 0; t < m; ++t)
-          col[i0 + t] = out[(i0 + t) * n + j] = finish(arg[t], ev[t]);
-        p += static_cast<size_t>(m);
-#endif
-      }
+  for_gp_blocks(n, [&](int64_t i, int64_t j, size_t p) {
+    double v = ev[p];
+    if constexpr (Family == kGpMatern32) {
+      const double r = -arg[p];
+      v = sigma_sq * (1.0 + r) * v;
+    } else if constexpr (Family == kGpMatern52) {
+      const double r = -arg[p];
+      v = sigma_sq * (1.0 + r + (r * r) * kThird) * v;
+    } else {
+      v *= sigma_sq;
     }
-  }
+    out[j * n + i] = v;
+    out[i * n + j] = v;
+  });
 }
 
 inline void eval_iso_gp_cov(GpCov family, int64_t n, double sigma_sq,
                             double diag_val, double rho,
                             const double* __restrict d2,
                             const double* __restrict dist, size_t pairs,
-                            double* __restrict out) {
+                            double* __restrict out, ScratchArena* scratch) {
   for (int64_t j = 0; j < n; ++j) out[j * n + j] = diag_val;
   if (pairs == 0) return;
+  ScratchMark mark(scratch);
+  double* __restrict arg = mark.arena()->alloc<double>(pairs);
+  double* __restrict ev = mark.arena()->alloc<double>(pairs);
+  switch (family) {
+    case kGpExpQuad: {
+      const double s = -0.5 / (rho * rho);
+      for (size_t p = 0; p < pairs; ++p) arg[p] = d2[p] * s;
+      break;
+    }
+    case kGpExponential: {
+      const double s = -1.0 / rho;
+      for (size_t p = 0; p < pairs; ++p) arg[p] = dist[p] * s;
+      break;
+    }
+    case kGpMatern32: {
+      const double s = std::sqrt(3.0) / rho;
+      for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
+      break;
+    }
+    default: {
+      const double s = std::sqrt(5.0) / rho;
+      for (size_t p = 0; p < pairs; ++p) arg[p] = -(s * dist[p]);
+      break;
+    }
+  }
+  block_math::exp_tab_vec(arg, ev, pairs);
   switch (family) {
     case kGpExpQuad:
-      eval_iso_gp_cov_impl<kGpExpQuad>(n, sigma_sq, -0.5 / (rho * rho), d2,
-                                       out);
+      write_iso_gp_pairs<kGpExpQuad>(n, sigma_sq, arg, ev, out);
       break;
     case kGpExponential:
-      eval_iso_gp_cov_impl<kGpExponential>(n, sigma_sq, -1.0 / rho, dist, out);
+      write_iso_gp_pairs<kGpExponential>(n, sigma_sq, arg, ev, out);
       break;
     case kGpMatern32:
-      eval_iso_gp_cov_impl<kGpMatern32>(n, sigma_sq, -std::sqrt(3.0) / rho,
-                                        dist, out);
+      write_iso_gp_pairs<kGpMatern32>(n, sigma_sq, arg, ev, out);
       break;
     default:
-      eval_iso_gp_cov_impl<kGpMatern52>(n, sigma_sq, -std::sqrt(5.0) / rho,
-                                        dist, out);
+      write_iso_gp_pairs<kGpMatern52>(n, sigma_sq, arg, ev, out);
       break;
   }
 }
@@ -573,7 +515,7 @@ void gp_cov_fwd(KernelCtx& ctx) {
     if (const GpDistTable* table = prep_dist_table(ctx, N, D, need_dist)) {
       eval_iso_gp_cov(mode.family, N, sigma_sq, diag_val, rho, table->d2.data(),
                       need_dist ? table->dist.data() : nullptr,
-                      table->d2.size(), ctx.out.data);
+                      table->d2.size(), ctx.out.data, ctx_scratch(ctx));
       return;
     }
     GpCovState local_state;
@@ -582,7 +524,7 @@ void gp_cov_fwd(KernelCtx& ctx) {
     st.ensure_d2(ctx.in[0].data, N, D, need_dist, fn);
     eval_iso_gp_cov(mode.family, N, sigma_sq, diag_val, rho, st.d2.data(),
                     need_dist ? st.dist.data() : nullptr, st.d2.size(),
-                    ctx.out.data);
+                    ctx.out.data, ctx_scratch(ctx));
     return;
   }
   // Zero-heap ARD fast path for square non-periodic kernels. If any input
