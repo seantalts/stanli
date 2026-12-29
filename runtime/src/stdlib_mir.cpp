@@ -602,12 +602,38 @@ std::vector<const StdlibDensity*> stdlib_densities() {
   return out;
 }
 
+namespace {
+template <int N>
+void ldlt_d_fixed(const double* data, double* out) {
+  Eigen::Map<Eigen::Matrix<double, N, 1>>{out} =
+      Eigen::LDLT<Eigen::Matrix<double, N, N>>(
+          Eigen::Map<const Eigen::Matrix<double, N, N>>(data))
+          .vectorD();
+}
+}  // namespace
+
 void stdlib_ldlt_d(const double* data, int64_t n, double* out) {
   if (n <= 0) return;
-  Eigen::Map<Eigen::VectorXd>(out, n) =
-      Eigen::LDLT<Eigen::MatrixXd>(
-          Eigen::Map<const Eigen::MatrixXd>(data, n, n))
-          .vectorD();
+  if (n == 1) {
+    out[0] = data[0];
+  } else if (n == 2) {
+    ldlt_d_fixed<2>(data, out);
+  } else if (n == 3) {
+    ldlt_d_fixed<3>(data, out);
+  } else if (n == 4) {
+    ldlt_d_fixed<4>(data, out);
+  } else if (n <= 16) {
+    using Mat16 = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic,
+                                Eigen::ColMajor, 16, 16>;
+    Eigen::Map<Eigen::VectorXd>(out, n) =
+        Eigen::LDLT<Mat16>(Eigen::Map<const Eigen::MatrixXd>(data, n, n))
+            .vectorD();
+  } else {
+    Eigen::Map<Eigen::VectorXd>(out, n) =
+        Eigen::LDLT<Eigen::MatrixXd>(
+            Eigen::Map<const Eigen::MatrixXd>(data, n, n))
+            .vectorD();
+  }
 }
 
 }  // namespace stanli

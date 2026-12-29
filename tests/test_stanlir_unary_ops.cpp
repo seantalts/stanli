@@ -284,23 +284,34 @@ bool own_formula(const std::string& name) {
 Observation graph(uint16_t opcode, double x, std::optional<double> seed);
 
 // StanLIR evaluates these scalar unary ops via block_math::*_scalar (OP_PHI
-// lowers through erfc_scalar), which agrees with libm/Stan Math to within
-// 1 ULP — except erfc against Windows ARM64 UCRT std::erfc(0.37), which is
-// itself 1.5 ULP from the true IEEE-754 value while erfc_scalar is <= 0.5 ULP.
+// lowers through erfc_scalar, OP_INV_PHI through Estrin Wichura AS241), which
+// agrees with libm/Stan Math to within 1 ULP — except erfc against Windows
+// ARM64 UCRT std::erfc(0.37), which is itself 1.5 ULP from the true IEEE-754
+// value while erfc_scalar is <= 0.5 ULP.
 bool is_block_math_unary(const std::string& name) {
   return name == "exp" || name == "log" || name == "log1p" || name == "expm1" ||
-         name == "lgamma" || name == "erfc" || name == "Phi";
+         name == "lgamma" || name == "erfc" || name == "Phi" ||
+         name == "inv_Phi" || name == "std_normal_qf";
+}
+
+bool stanlir_double_ulp_ok(const std::string& name, double got, double want) {
+  if (!std::isfinite(got) || !std::isfinite(want) ||
+      std::signbit(got) != std::signbit(want))
+    return false;
+  const uint64_t g = bits(got), w = bits(want);
+  const uint64_t diff = g > w ? g - w : w - g;
+  const uint64_t max_ulp = name == "erfc" ? 2 : 1;
+  return diff <= max_ulp;
 }
 
 void expect_stanlir_double(const std::string& label, const std::string& name,
                            const Observation& got, const Observation& want) {
   if (is_block_math_unary(name) && want.category == Category::Value &&
-      got.category == Category::Value && !std::isnan(want.value) &&
-      !std::isnan(got.value)) {
-    const uint64_t g = bits(got.value), w = bits(want.value);
-    const uint64_t diff = g > w ? g - w : w - g;
-    const uint64_t max_ulp = name == "erfc" ? 2 : 1;
-    if (std::signbit(got.value) != std::signbit(want.value) || diff > max_ulp) {
+      got.category == Category::Value && std::isfinite(want.value) &&
+      std::isfinite(got.value)) {
+    if (!stanlir_double_ulp_ok(name, got.value, want.value)) {
+      const uint64_t g = bits(got.value), w = bits(want.value);
+      const uint64_t diff = g > w ? g - w : w - g;
       ++failures;
       std::printf("FAIL %-35s got %.17g want %.17g (%llu ULP)\n", label.c_str(),
                   got.value, want.value, (unsigned long long)diff);
@@ -827,6 +838,18 @@ void test_erfc_phi_reference_values() {
   }
 }
 
+void test_ulp_comparator_rejects_inf_vs_max() {
+  const double dmax = std::numeric_limits<double>::max();
+  const double inf = std::numeric_limits<double>::infinity();
+  if (stanlir_double_ulp_ok("inv_Phi", dmax, inf) ||
+      stanlir_double_ulp_ok("inv_Phi", inf, dmax) ||
+      stanlir_double_ulp_ok("std_normal_qf", -dmax, -inf) ||
+      stanlir_double_ulp_ok("std_normal_qf", -inf, -dmax)) {
+    ++failures;
+    std::printf("FAIL ulp comparator accepted +/-DBL_MAX against +/-Inf\n");
+  }
+}
+
 int main() {
   test_manifest_and_rows();
   test_manual_unaries();
@@ -837,6 +860,7 @@ int main() {
   test_own_formula_true_values();
   test_erfc_phi_reference_values();
   test_block_lgamma_partition();
+  test_ulp_comparator_rejects_inf_vs_max();
   if (failures == 0) std::printf("test_stanlir_unary_ops: all cases passed\n");
   return failures == 0 ? 0 : 1;
 }

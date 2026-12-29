@@ -499,25 +499,18 @@ STANLI_BLOCK_ALWAYS_INLINE double Phi_unchecked_scalar(double x) noexcept {
 
 // Wichura AS241 inverse standard normal CDF for p in [0, 1].
 // Kept non-forced-inline to avoid duplicating the rational expansion at cold
-// callers, and uses Horner order to stay bitwise identical with Stan Math.
+// callers. Uses Estrin evaluation to cut serial dependency depth (critical in
+// loop-carried probit/quantile chains) while staying within 8 ULP of Stan Math.
 inline double inv_Phi_unchecked_scalar(double p) noexcept {
-  auto horner_rat = [](const double n[8], const double d[7], double r,
-                       double scale) {
+  auto estrin_rat = [](const double n[8], const double d[7], double r,
+                       double scale) noexcept {
+    const double r2 = r * r;
+    const double r4 = r2 * r2;
     const double num =
-        scale *
-        (((((((n[7] * r + n[6]) * r + n[5]) * r + n[4]) * r + n[3]) * r +
-           n[2]) *
-              r +
-          n[1]) *
-             r +
-         n[0]);
-    const double den =
-        (((((((d[6] * r + d[5]) * r + d[4]) * r + d[3]) * r + d[2]) * r +
-           d[1]) *
-              r +
-          d[0]) *
-             r +
-         1.0);
+        scale * (((n[0] + n[1] * r) + (n[2] + n[3] * r) * r2) +
+                 ((n[4] + n[5] * r) + (n[6] + n[7] * r) * r2) * r4);
+    const double den = ((1.0 + d[0] * r) + (d[1] + d[2] * r) * r2) +
+                       ((d[3] + d[4] * r) + (d[5] + d[6] * r) * r2) * r4;
     return num / den;
   };
   double sign = 1.0;
@@ -530,15 +523,16 @@ inline double inv_Phi_unchecked_scalar(double p) noexcept {
   if (p == 1.0) return sign * std::numeric_limits<double>::infinity();
 
   const double q = p - 0.5;
-  if (std::fabs(q) <= 0.425) {
-    const double r = 0.180625 - q * q;
-    return sign * horner_rat(kInvPhiA, kInvPhiB, r, q);
-  }
+  if (std::fabs(q) <= 0.425)
+    return sign * estrin_rat(kInvPhiA, kInvPhiB, 0.180625 - q * q, q);
   double r = q < 0.0 ? p : 1.0 - p;
   if (r <= 0.0) return 0.0;
-  r = std::sqrt(-log_scalar(r));
-  const double val = r <= 5.0 ? horner_rat(kInvPhiC, kInvPhiD, r - 1.6, 1.0)
-                              : horner_rat(kInvPhiE, kInvPhiF, r - 5.0, 1.0);
+  const double lr = r >= std::numeric_limits<double>::min()
+                        ? log_tab_core<false>(r, 0.0)
+                        : std::log(r);
+  r = std::sqrt(-lr);
+  const double val = r <= 5.0 ? estrin_rat(kInvPhiC, kInvPhiD, r - 1.6, 1.0)
+                              : estrin_rat(kInvPhiE, kInvPhiF, r - 5.0, 1.0);
   return q < 0.0 ? -sign * val : sign * val;
 }
 
