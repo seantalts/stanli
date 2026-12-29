@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -313,6 +314,46 @@ int main() {
                 stopped[c].interrupted ? 1 : 0, 1, 1);
       expect_in("par poll chain no error " + std::to_string(c),
                 stopped[c].error.empty() ? 1 : 0, 1, 1);
+    }
+
+    // Worker exception safety: std::runtime_error from on_stored fails only
+    // that chain, and a non-std::exception (throw 42) is captured on the
+    // worker and rethrown on the caller thread without calling std::terminate.
+    {
+      WalnutsConfig ecfg = cfg;
+      ecfg.warmup = 10;
+      ecfg.samples = 10;
+      auto partial = run_walnuts_chains(
+          execs, ecfg, kChains, {}, 0, {},
+          [](int chain, int64_t row, const double*, const SamplerRow&) {
+            if (chain == 1 && row == 2) throw std::runtime_error("boom");
+          });
+      for (int c = 0; c < kChains; ++c) {
+        if (c == 1) {
+          expect_in("par writer runtime_error recorded",
+                    partial[c].error == "boom" ? 1 : 0, 1, 1);
+        } else {
+          expect_in("par writer sibling ok " + std::to_string(c),
+                    partial[c].error.empty() &&
+                            (int)partial[c].draws.size() == ecfg.samples
+                        ? 1
+                        : 0,
+                    1, 1);
+        }
+      }
+
+      int caught_int = 0;
+      try {
+        (void)run_walnuts_chains(
+            execs, ecfg, kChains, [](int, int64_t, bool, int64_t, int64_t) {},
+            5, {},
+            [](int chain, int64_t row, const double*, const SamplerRow&) {
+              if (chain == 2 && row == 0) throw 42;
+            });
+      } catch (int v) {
+        caught_int = v;
+      }
+      expect_in("par worker non-std::exception rethrown", caught_int, 42, 42);
     }
   }
 

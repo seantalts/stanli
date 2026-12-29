@@ -120,9 +120,12 @@ void run_chains_parallel(size_t n_chains, int n_threads,
   };
   MessageQueue* const parent_message_queue = current_thread_message_queue();
 
+  std::vector<std::exception_ptr> worker_errors((size_t)threads);
+
   // Declared after all shared state so unwinding joins every launched worker
   // (e.g. if a later std::thread launch or a C++ poll callback throws) before
-  // any captured state or the caller's borrowed MessageQueue is destroyed.
+  // any captured state, worker_errors, or the caller's borrowed MessageQueue
+  // is destroyed.
   struct PoolJoinGuard {
     std::vector<std::thread>& pool;
     std::atomic<bool>* stop_flag;
@@ -145,30 +148,46 @@ void run_chains_parallel(size_t n_chains, int n_threads,
       ++live_workers;
     }
     try {
-      pool.emplace_back([&, x87] {
-        x87.apply_to_this_thread();
-        const ScopedThreadMessageQueue scoped_message_queue(
-            parent_message_queue);
-        const ParallelChainsScope parallel_chains(threads);
-        for (size_t c = next++; c < n_chains; c = next++) {
-          ProgressObserver one_progress;
-          if (progress)
-            one_progress = [&, c](int64_t i, bool warmup, int64_t ndiv,
-                                  int64_t ntd) {
-              if (!should_report(i, warmup)) return;
-              {
-                std::lock_guard<std::mutex> lock(progress_mutex);
-                progress_events.push_back({(int)c, i, warmup, ndiv, ntd});
-              }
-              progress_ready.notify_one();
-            };
-          run_one(c, one_progress, {});
-        }
+      pool.emplace_back([&, x87, t] {
         // Completion is part of the condition-variable predicate, so mutate
-        // it under the same mutex. Otherwise the final notify can race
-        // between the caller's predicate check and its wait and be lost.
-        dec_live_workers();
-        progress_ready.notify_one();
+        // it under the same mutex on EVERY exit path (normal or exception).
+        // Otherwise the final notify can race between the caller's predicate
+        // check and its wait and be lost.
+        struct WorkerDone {
+          std::mutex& mu;
+          std::condition_variable& cv;
+          int& live;
+          ~WorkerDone() {
+            {
+              std::lock_guard<std::mutex> lock(mu);
+              --live;
+            }
+            cv.notify_one();
+          }
+        } worker_done{progress_mutex, progress_ready, live_workers};
+        try {
+          x87.apply_to_this_thread();
+          const ScopedThreadMessageQueue scoped_message_queue(
+              parent_message_queue);
+          const ParallelChainsScope parallel_chains(threads);
+          for (size_t c = next++; c < n_chains; c = next++) {
+            ProgressObserver one_progress;
+            if (progress)
+              one_progress = [&, c](int64_t i, bool warmup, int64_t ndiv,
+                                    int64_t ntd) {
+                if (!should_report(i, warmup)) return;
+                {
+                  std::lock_guard<std::mutex> lock(progress_mutex);
+                  progress_events.push_back({(int)c, i, warmup, ndiv, ntd});
+                }
+                progress_ready.notify_one();
+              };
+            run_one(c, one_progress, {});
+          }
+        } catch (...) {
+          worker_errors[(size_t)t] = std::current_exception();
+          stop->store(true, std::memory_order_relaxed);
+        }
       });
     } catch (...) {
       dec_live_workers();
@@ -209,6 +228,8 @@ void run_chains_parallel(size_t n_chains, int n_threads,
   }
   for (auto& th : pool) th.join();
   join_guard.active = false;
+  for (auto& ex : worker_errors)
+    if (ex) std::rethrow_exception(ex);
   if (progress_error) std::rethrow_exception(progress_error);
 }
 
