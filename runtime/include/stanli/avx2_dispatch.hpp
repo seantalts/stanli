@@ -18,44 +18,17 @@
     (defined(__GNUC__) || defined(__clang__)) && !defined(__EMSCRIPTEN__) && \
     !defined(__wasm__)
 #define STANLI_AVX2_DISPATCH_ACTIVE 1
-#include <atomic>
-#include <cpuid.h>
-#include <cstdlib>
-#include <cstring>
 #endif
 
 namespace stanli {
 namespace avx2 {
 
+// Defined once in runtime/kernels/matrix_factor.cpp (baseline x86-64 /
+// portable on all targets) so runtime, IR, and test TUs share one ODR-safe
+// definition regardless of private compile definitions.
+bool available() noexcept;
+
 #ifdef STANLI_AVX2_DISPATCH_ACTIVE
-
-inline bool detect_avx2_env() noexcept {
-  const char* dis = std::getenv("STANLI_DISABLE_AVX2");
-  if (dis && dis[0] != '\0' && std::strcmp(dis, "0") != 0) return false;
-  const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
-  if (max_leaf < 7) return false;
-  unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-  __cpuid(1, eax, ebx, ecx, edx);
-  const bool osxsave = ((ecx >> 27) & 1u) != 0;
-  const bool avx_cpu = ((ecx >> 28) & 1u) != 0;
-  if (!osxsave || !avx_cpu) return false;
-  uint32_t lo = 0, hi = 0;
-  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
-  if ((lo & 0x06u) != 0x06u) return false;
-  __cpuid_count(7, 0, eax, ebx, ecx, edx);
-  return ((ebx >> 5) & 1u) != 0;
-}
-
-inline bool available() noexcept {
-  // 0 = uninitialized, 1 = disabled/unsupported, 2 = enabled.
-  static std::atomic<int> state{0};
-  int s = state.load(std::memory_order_acquire);
-  if (s == 0) {
-    s = detect_avx2_env() ? 2 : 1;
-    state.store(s, std::memory_order_release);
-  }
-  return s == 2;
-}
 
 // Vectorized table-driven exp matching block_math::exp_tab_vec (<= 1 ULP).
 void exp_tab_vec(const double* in, double* out, size_t n) noexcept;
@@ -84,15 +57,7 @@ void dgemv_into(double* out, int64_t m, int64_t k, const double* a, int64_t lda,
 // pivot so callers fall back cleanly to Eigen for error reporting.
 bool cholesky_lower_inplace(double* a, int64_t n) noexcept;
 
-#else
-
-inline constexpr bool available() noexcept { return false; }
-
 #endif  // STANLI_AVX2_DISPATCH_ACTIVE
-
-// Linkable query reflecting whether the compiled runtime library uses AVX2
-// dispatch (unlike available(), which depends on TU-private compile flags).
-bool runtime_available() noexcept;
 
 }  // namespace avx2
 }  // namespace stanli

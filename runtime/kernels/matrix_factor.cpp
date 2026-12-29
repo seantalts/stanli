@@ -12,6 +12,12 @@
 #endif
 #include <stanli/avx2_dispatch.hpp>
 #include <stanli/jit_small_linalg.hpp>
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+#include <atomic>
+#include <cpuid.h>
+#include <cstdlib>
+#include <cstring>
+#endif
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/abs.hpp>
 #include <stan/math/prim/fun/cholesky_decompose.hpp>
@@ -21,7 +27,39 @@
 
 namespace stanli {
 namespace avx2 {
-bool runtime_available() noexcept { return available(); }
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+namespace {
+bool detect_avx2_env() noexcept {
+  const char* dis = std::getenv("STANLI_DISABLE_AVX2");
+  if (dis && dis[0] != '\0' && std::strcmp(dis, "0") != 0) return false;
+  const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
+  if (max_leaf < 7) return false;
+  unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+  __cpuid(1, eax, ebx, ecx, edx);
+  const bool osxsave = ((ecx >> 27) & 1u) != 0;
+  const bool avx_cpu = ((ecx >> 28) & 1u) != 0;
+  if (!osxsave || !avx_cpu) return false;
+  uint32_t lo = 0, hi = 0;
+  __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+  if ((lo & 0x06u) != 0x06u) return false;
+  __cpuid_count(7, 0, eax, ebx, ecx, edx);
+  return ((ebx >> 5) & 1u) != 0;
+}
+}  // namespace
+
+bool available() noexcept {
+  // 0 = uninitialized, 1 = disabled/unsupported, 2 = enabled.
+  static std::atomic<int> state{0};
+  int s = state.load(std::memory_order_acquire);
+  if (s == 0) {
+    s = detect_avx2_env() ? 2 : 1;
+    state.store(s, std::memory_order_release);
+  }
+  return s == 2;
+}
+#else
+bool available() noexcept { return false; }
+#endif
 }  // namespace avx2
 namespace {
 

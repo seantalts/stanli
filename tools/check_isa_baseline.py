@@ -2,8 +2,9 @@
 """Fail when a binary contains instructions beyond the x86-64 baseline.
 
 CPUID-guarded rdrand/rdseed, tzcnt (which decodes as rep bsf on older CPUs),
-the CET shadow-stack no-ops, and avx/fma instructions confined strictly to
-CPUID-guarded stanli::avx2:: / stanli_avx2_ symbols are allowed.
+the CET shadow-stack no-ops, and non-FMA AVX/AVX2 instructions confined
+strictly to the explicitly allowlisted CPUID-guarded kernel symbols in
+stanli::avx2:: are allowed. FMA instructions are rejected everywhere.
 """
 
 import argparse
@@ -94,7 +95,20 @@ def classify(mnemonic, operands):
     return None
 
 
-ALLOWED_AVX_EXTENSIONS = frozenset({"avx", "fma"})
+ALLOWED_AVX_EXTENSIONS = frozenset({"avx"})
+GUARDED_AVX2_KERNELS = frozenset(
+    {
+        "exp_tab_vec",
+        "gp_sq_dist",
+        "gp_iso_eval_arg",
+        "dgemm_into",
+        "dgemv_into",
+        "cholesky_lower_inplace",
+    }
+)
+_MANGLED_AVX2_RE = re.compile(r"^_Z(?:NK?)?6stanli4avx2(\d+)([a-z0-9_]+)E.+")
+_DEMANGLED_AVX2_RE = re.compile(r"^stanli::avx2::([A-Za-z0-9_]+)(?:[<(.\s]|$)")
+_C_AVX2_RE = re.compile(r"^_?stanli_avx2_([A-Za-z0-9_]+?)(?:\.|$)")
 
 
 def is_guarded_avx2_symbol(symbol):
@@ -102,13 +116,18 @@ def is_guarded_avx2_symbol(symbol):
         return False
     # Handle Mach-O's extra leading underscore alongside ELF symbols.
     mangled = symbol[1:] if symbol.startswith("__Z") else symbol
-    return (
-        symbol.startswith("stanli::avx2::")
-        or symbol.startswith("stanli_avx2_")
-        or symbol.startswith("_stanli_avx2_")
-        or mangled.startswith("_ZN6stanli4avx2")
-        or mangled.startswith("_ZNK6stanli4avx2")
-    )
+    m = _MANGLED_AVX2_RE.match(mangled)
+    if m:
+        length = int(m.group(1))
+        name = m.group(2)
+        return len(name) == length and name in GUARDED_AVX2_KERNELS
+    m = _DEMANGLED_AVX2_RE.match(symbol)
+    if m:
+        return m.group(1) in GUARDED_AVX2_KERNELS
+    m = _C_AVX2_RE.match(symbol)
+    if m:
+        return m.group(1) in GUARDED_AVX2_KERNELS
+    return False
 
 
 def scan_lines_with_count(lines):

@@ -555,7 +555,17 @@ endif()
 # Selective runtime AVX2 dispatch (non-FMA): only avx2_dispatch_kernels.cpp
 # compiles with -mavx2 -mno-fma; the rest of the runtime stays baseline
 # x86-64 (SSE2) and preserves IEEE mul+add rounding parity.
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+# Respect CMAKE_OSX_ARCHITECTURES so arm64/universal macOS builds on Intel
+# hosts never receive x86-only flags.
+set(_stanli_avx2_arch_ok FALSE)
+if(CMAKE_OSX_ARCHITECTURES)
+  if(CMAKE_OSX_ARCHITECTURES MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_stanli_avx2_arch_ok TRUE)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+  set(_stanli_avx2_arch_ok TRUE)
+endif()
+if(_stanli_avx2_arch_ok AND
    NOT EMSCRIPTEN AND
    (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang") AND
    NOT STANLI_NO_AVX2_DISPATCH)

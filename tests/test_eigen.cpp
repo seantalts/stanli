@@ -162,7 +162,7 @@ void compare(uint16_t opcode, const std::string& name, Runner& runner,
   for (size_t i = 0; i < got.value.size(); ++i)
     expect_eq(name + " value[" + std::to_string(i) + "]", got.value[i],
               want_value[i]);
-  const bool exact_bwd = !(a.rows() >= 16 && stanli::avx2::runtime_available());
+  const bool exact_bwd = !(a.rows() >= 16 && stanli::avx2::available());
   for (size_t i = 0; i < got.grad.size(); ++i) {
     if (exact_bwd) {
       expect_eq(name + " grad[" + std::to_string(i) + "]", got.grad[i],
