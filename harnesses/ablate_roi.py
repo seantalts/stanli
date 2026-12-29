@@ -110,14 +110,34 @@ PROVENANCE_KEYS = (
 )
 
 
-def validate_or_prepare_out_dir(out_dir, arms, manifest, force):
+def record_status(arm, rec, expected_rounds=None):
+    base_s = rec.get("samples", {}).get("base", [])
+    abl_s = rec.get("samples", {}).get(arm, [])
+    if rec.get("timed_out"):
+        return "timeout"
+    if rec.get("errors"):
+        return "fail"
+    if not base_s or not abl_s:
+        return "fail"
+    if expected_rounds is not None and (
+        len(base_s) < expected_rounds or len(abl_s) < expected_rounds
+    ):
+        return "incomplete"
+    if any(not math.isfinite(x) or x <= 0.0 for x in base_s) or any(
+        not math.isfinite(x) or x <= 0.0 for x in abl_s
+    ):
+        return "fail"
+    return "ok"
+
+
+def validate_or_prepare_out_dir(out_dir, manifest, force):
     manifest_path = out_dir / "manifest.json"
-    existing_jsonl = [out_dir / f"{arm}.jsonl" for arm in arms if (out_dir / f"{arm}.jsonl").exists()]
+    all_jsonl = sorted(p for p in out_dir.glob("*.jsonl") if p.is_file())
+    result_jsonl = [p for p in all_jsonl if p.name != "events.jsonl"]
     if force:
-        if manifest_path.exists():
-            manifest_path.unlink()
-        for p in existing_jsonl:
-            p.unlink()
+        for p in [manifest_path, out_dir / "summary.json", out_dir / "summary.md", *all_jsonl]:
+            if p.exists():
+                p.unlink()
         return
     if manifest_path.exists():
         try:
@@ -135,8 +155,8 @@ def validate_or_prepare_out_dir(out_dir, arms, manifest, force):
                 f"refusing to resume {out_dir}: manifest provenance mismatch ({'; '.join(mismatches)}); "
                 "pass --force or choose a fresh out_dir"
             )
-    elif existing_jsonl:
-        names = ", ".join(p.name for p in existing_jsonl)
+    elif result_jsonl:
+        names = ", ".join(p.name for p in result_jsonl)
         raise SystemExit(
             f"refusing to resume {out_dir}: found existing result file(s) ({names}) without manifest.json; "
             "pass --force or choose a fresh out_dir"
@@ -158,27 +178,18 @@ def summarize_arm(arm, records, expected_rounds=None, requested_models=None, gra
     n_incomplete = 0
     n_timeout = 0
     for rec in filtered:
-        base_s = rec.get("samples", {}).get("base", [])
-        abl_s = rec.get("samples", {}).get(arm, [])
-        if rec.get("timed_out"):
+        status = record_status(arm, rec, expected_rounds=expected_rounds)
+        if status == "timeout":
             n_timeout += 1
             continue
-        if rec.get("errors"):
-            n_fail += 1
-            continue
-        if not base_s or not abl_s:
-            n_fail += 1
-            continue
-        if expected_rounds is not None and (
-            len(base_s) < expected_rounds or len(abl_s) < expected_rounds
-        ):
+        if status == "incomplete":
             n_incomplete += 1
             continue
-        if any(not math.isfinite(x) or x <= 0.0 for x in base_s) or any(
-            not math.isfinite(x) or x <= 0.0 for x in abl_s
-        ):
+        if status != "ok":
             n_fail += 1
             continue
+        base_s = rec["samples"]["base"]
+        abl_s = rec["samples"][arm]
         base_ms = statistics.median(base_s) / 1e6
         abl_ms = statistics.median(abl_s) / 1e6
         if base_ms <= 0.0 or abl_ms <= 0.0:
@@ -256,6 +267,22 @@ def summarize_arm(arm, records, expected_rounds=None, requested_models=None, gra
     )
 
 
+def completed_models(arm, out_path, expected_rounds):
+    if not out_path.exists():
+        return set()
+    by_model = {}
+    with out_path.open() as fh:
+        for line in fh:
+            if line.strip():
+                rec = json.loads(line)
+                by_model[rec["model"]] = rec
+    return {
+        name
+        for name, rec in by_model.items()
+        if record_status(arm, rec, expected_rounds=expected_rounds) == "ok"
+    }
+
+
 def run_ablation_arm(
     *,
     arm,
@@ -273,10 +300,7 @@ def run_ablation_arm(
     pin_cores,
     taskset_path,
 ):
-    done = set()
-    if out_path.exists():
-        with out_path.open() as fh:
-            done = {json.loads(line)["model"] for line in fh if line.strip()}
+    done = completed_models(arm, out_path, rounds)
     pending = [(i, name) for i, name in enumerate(selected) if name not in done]
     pauses = []
     lock = threading.Lock()
@@ -526,7 +550,7 @@ def main():
         shared_veclift_loc=shared_veclift_loc,
         started=time.ctime(),
     )
-    validate_or_prepare_out_dir(args.out_dir, arms, manifest, args.force)
+    validate_or_prepare_out_dir(args.out_dir, manifest, args.force)
     (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     summaries = []
