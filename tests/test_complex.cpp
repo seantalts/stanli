@@ -1703,6 +1703,30 @@ void test_empty_containers_and_div_validation() {
                 res.write_array[n - 9 + k], want[k], 1e-12);
 }
 
+void test_user_udf_solve_lyapunov() {
+  const std::string code = R"(
+    functions {
+      complex solve_lyapunov(real a, real b) {
+        return to_complex(a + 2.0 * b, a - b);
+      }
+    }
+    parameters {
+      real a;
+      real b;
+    }
+    model {
+      complex z = solve_lyapunov(a, b);
+      target += get_real(solve_lyapunov(a, b)) + get_imag(z);
+    }
+  )";
+  CompiledModel cm = compile_stan_model("udf_solve_lyapunov", code, "{}");
+  EvalResult res = eval_both_engines("udf_solve_lyapunov", cm, {1.5, -0.5});
+  // Re(z) = a + 2b = 0.5, Im(z) = a - b = 2.0 -> lp = 2.5, grad = (2.0, 1.0)
+  expect_near("udf_solve_lyapunov: lp", res.lp, 2.5, 1e-12);
+  expect_near("udf_solve_lyapunov: grad[0]", res.grad[0], 2.0, 1e-12);
+  expect_near("udf_solve_lyapunov: grad[1]", res.grad[1], 1.0, 1e-12);
+}
+
 }  // namespace
 
 int main() {
@@ -1722,5 +1746,6 @@ int main() {
   test_c99_kahan_probes();
   test_empty_containers_and_div_validation();
   test_fail_closed_refusals();
+  test_user_udf_solve_lyapunov();
   return finish("test_complex");
 }

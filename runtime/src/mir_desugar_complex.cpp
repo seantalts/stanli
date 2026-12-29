@@ -912,7 +912,8 @@ class Desugarer {
             });
     }
 
-    if (fn == "solve_lyapunov" && e.args.size() == 2) {
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "solve_lyapunov" &&
+        e.args.size() == 2) {
       if (is_complex_expr(e.args[0]) || is_complex_expr(e.args[1]))
         throw CompileError(
             "solve_lyapunov: complex matrix arguments are not supported yet");
@@ -1020,8 +1021,10 @@ class Desugarer {
                (inner->name == "FnDeepCopy" || inner->name == "FnToRef") &&
                inner->args.size() == 1)
           inner = &inner->args[0];
-        if (inner->kind == Expr::FunApp && inner->name == "solve_lyapunov" &&
-            inner->args.size() == 2 && !is_complex_expr(inner->args[0]) &&
+        if (inner->kind == Expr::FunApp &&
+            inner->fn_lib == Expr::Lib::StanLib &&
+            inner->name == "solve_lyapunov" && inner->args.size() == 2 &&
+            !is_complex_expr(inner->args[0]) &&
             !is_complex_expr(inner->args[1])) {
           Expr a = desugar_real_expr(inner->args[0], out);
           Expr c = desugar_real_expr(inner->args[1], out);

@@ -415,10 +415,63 @@ void test_zero_seed_and_errors() {
   }
 }
 
+void test_d1_large_magnitude_no_overflow() {
+  const Kernel* kern = find_kernel(OP_SOLVE_LYAPUNOV);
+  expect_true("d=1 big kernel registered",
+              kern && kern->forward && kern->backward);
+  if (!kern || !kern->forward || !kern->backward) return;
+  const double big = 1.0e308;
+  double a_data[1] = {big}, c_data[1] = {big}, x_data[1] = {0.0};
+  double g_data[1] = {big}, a_adj[1] = {0.0}, c_adj[1] = {0.0};
+  double scratch[1] = {0.0};
+  int idata[1] = {1};
+  KernelCtx ctx{};
+  ctx.in[0] = {a_data, 1};
+  ctx.in[1] = {c_data, 1};
+  ctx.in_adj[0] = {a_adj, 1};
+  ctx.in_adj[1] = {c_adj, 1};
+  ctx.out = {x_data, 1};
+  ctx.out_adj_vec = {g_data, 1};
+  ctx.scratch = scratch;
+  ctx.idata = idata;
+  ctx.n_in = 2;
+  ctx.n_idata = 1;
+  kern->forward(ctx);
+  expect_true("d=1 big fwd finite", std::isfinite(x_data[0]));
+  expect_true("d=1 big fwd == 0.5", std::fabs(x_data[0] - 0.5) <= 1e-15);
+  kern->backward(ctx);
+  expect_true("d=1 big bwd c_adj finite", std::isfinite(c_adj[0]));
+  expect_true("d=1 big bwd a_adj finite", std::isfinite(a_adj[0]));
+  expect_true("d=1 big bwd c_adj == 0.5", std::fabs(c_adj[0] - 0.5) <= 1e-15);
+  expect_true("d=1 big bwd a_adj == -0.5", std::fabs(a_adj[0] + 0.5) <= 1e-15);
+  // Also test unit seed (subnormal-adjacent finite result 0.5e-308).
+  g_data[0] = 1.0;
+  a_adj[0] = 0.0;
+  c_adj[0] = 0.0;
+  kern->backward(ctx);
+  expect_true("d=1 big unit-seed c_adj",
+              std::fabs(c_adj[0] - 0.5e-308) <= 1e-320);
+  expect_true("d=1 big unit-seed a_adj",
+              std::fabs(a_adj[0] + 0.5e-308) <= 1e-320);
+  // Also verify negative large A = -1e308, C = 1e308 -> X = -0.5.
+  a_data[0] = -big;
+  g_data[0] = big;
+  a_adj[0] = 0.0;
+  c_adj[0] = 0.0;
+  kern->forward(ctx);
+  expect_true("d=1 neg big fwd == -0.5", std::fabs(x_data[0] + 0.5) <= 1e-15);
+  kern->backward(ctx);
+  expect_true("d=1 neg big bwd c_adj == -0.5",
+              std::fabs(c_adj[0] + 0.5) <= 1e-15);
+  expect_true("d=1 neg big bwd a_adj == -0.5",
+              std::fabs(a_adj[0] + 0.5) <= 1e-15);
+}
+
 }  // namespace
 
 int main() {
   test_dimensions_and_edge_cases();
   test_zero_seed_and_errors();
+  test_d1_large_magnitude_no_overflow();
   return finish("test_lyapunov");
 }

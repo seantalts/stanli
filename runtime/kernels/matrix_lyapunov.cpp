@@ -217,7 +217,8 @@ void solve_lyapunov_fwd(KernelCtx& ctx) {
     const double a00 = A(0, 0);
     if (a00 == 0.0)
       throw std::domain_error("solve_lyapunov: system is singular");
-    const double x00 = C(0, 0) / (2.0 * a00);
+    const double x00 =
+        std::fabs(a00) >= 1.0 ? 0.5 * (C(0, 0) / a00) : C(0, 0) / (2.0 * a00);
     if (!std::isfinite(x00))
       throw std::domain_error("solve_lyapunov: solution is non-finite");
     X(0, 0) = x00;
@@ -282,9 +283,14 @@ void solve_lyapunov_bwd(KernelCtx& ctx) {
   const CMapM G(gp, n, n);
 
   if (n == 1) {
-    const double z00 = G(0, 0) / (2.0 * ctx.scratch[0]);
+    const double a00 = ctx.scratch[0];
+    const double g00 = G(0, 0);
+    const bool large = std::fabs(a00) >= 1.0;
+    const double z00 = large ? 0.5 * (g00 / a00) : g00 / (2.0 * a00);
     if (ctx.in_adj[1].data) ctx.in_adj[1].data[0] += z00;
-    if (ctx.in_adj[0].data) ctx.in_adj[0].data[0] -= 2.0 * z00 * X(0, 0);
+    if (ctx.in_adj[0].data)
+      ctx.in_adj[0].data[0] +=
+          large ? -(g00 / a00) * X(0, 0) : -2.0 * z00 * X(0, 0);
     return;
   }
 
