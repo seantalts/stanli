@@ -120,6 +120,7 @@ enum class BuiltinMatrixOp : uint8_t {
   CholeskyDecompose,
   MatrixExp,
   SolveLyapunov,
+  SymmetrizeFromLowerTri,
   Inverse,
   InverseSpd,
   LogDeterminant,

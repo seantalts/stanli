@@ -1047,6 +1047,7 @@ BuiltinMatrixMap builtin_matrix_map(
   switch (op) {
     case M::CholeskyDecompose:
     case M::MatrixExp:
+    case M::SymmetrizeFromLowerTri:
     case M::Inverse:
     case M::InverseSpd:
     case M::EigenvectorsSym:
