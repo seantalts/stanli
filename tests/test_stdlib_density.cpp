@@ -87,6 +87,43 @@ void test_student_t_midpoint_grad() {
                   params_only, 1, /*values_only=*/true);
   check(lccdf_pos.error.empty() && lccdf_pos.lp == -INFINITY,
         "student_t_lccdf +inf: " + show(lccdf_pos));
+
+  // Extreme sigma (0 * Inf guard) and huge nu (no lgamma cancellation).
+  for (uint16_t op :
+       {OP_STUDENT_T_CDF, OP_STUDENT_T_LCDF, OP_STUDENT_T_LCCDF}) {
+    const double want_lp = op == OP_STUDENT_T_CDF ? 0.5 : -std::log(2.0);
+    const double sign = op == OP_STUDENT_T_LCCDF ? -1.0 : 1.0;
+    const double scale = op == OP_STUDENT_T_CDF ? 1.0 : 2.0;
+
+    // sigma = 1e-310: primal must stay exact finite 0.5 / -log(2) (no NaN).
+    const Call tiny_val =
+        run_density(op, {}, {{0.0}, {1.0}, {0.0}, {1e-310}}, all_active, 1,
+                    /*values_only=*/true);
+    check(tiny_val.error.empty() && close(tiny_val.lp, want_lp, 1e-13),
+          "student_t tiny sigma primal: " + show(tiny_val));
+
+    // sigma = 1e-300: finite primal and exact ±(scale/pi)/sigma gradient.
+    const double f_tiny = (1.0 / kPi) / 1e-300;
+    const Call tiny_g =
+        run_density(op, {}, {{0.0}, {1.0}, {0.0}, {1e-300}}, all_active, 1);
+    check(tiny_g.error.empty() && close(tiny_g.lp, want_lp, 1e-13) &&
+              rel_close(tiny_g.grad[0][0], sign * scale * f_tiny, 1e-12) &&
+              rel_close(tiny_g.grad[2][0], -sign * scale * f_tiny, 1e-12) &&
+              tiny_g.grad[1][0] == 0.0 && tiny_g.grad[3][0] == 0.0,
+          "student_t 1e-300 sigma grad: " + show(tiny_g));
+
+    // nu = 1e16 and nu = 1e300: matches normal midpoint density 1/sqrt(2*pi).
+    const double inv_sqrt_2pi = 1.0 / std::sqrt(2.0 * kPi);
+    for (double big_nu : {1e16, 1e300}) {
+      const Call huge_g =
+          run_density(op, {}, {{0.0}, {big_nu}, {0.0}, {1.0}}, all_active, 1);
+      check(huge_g.error.empty() && close(huge_g.lp, want_lp, 1e-13) &&
+                close(huge_g.grad[0][0], sign * scale * inv_sqrt_2pi, 1e-12) &&
+                close(huge_g.grad[2][0], -sign * scale * inv_sqrt_2pi, 1e-12) &&
+                huge_g.grad[1][0] == 0.0 && huge_g.grad[3][0] == 0.0,
+            "student_t huge nu grad: " + show(huge_g));
+    }
+  }
 }
 
 void test_weibull_overflow() {

@@ -402,15 +402,16 @@ void bmn_fwd_impl(KernelCtx& ctx) {
   check_finite_vec(fn, "mu", mu);
   const double base_lp =
       mode.propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * k;
-  if (mode.propto && (mode.active & 0x7u) == 0u) {
-    ctx.out.data[0] = base_lp;
-    return;
-  }
+  const bool skip = mode.propto && (mode.active & 0x7u) == 0u;
   ScratchMark mark(ctx_scratch(ctx));
-  Eigen::Map<VecD> y(mark.alloc<double>(static_cast<size_t>(k)), k);
-  y = y_in - mu;
   double lp = base_lp;
   if constexpr (Chol) {
+    if (skip) {
+      ctx.out.data[0] = base_lp;
+      return;
+    }
+    Eigen::Map<VecD> y(mark.alloc<double>(static_cast<size_t>(k)), k);
+    y = y_in - mu;
     const CSMap L(ctx.in[2].data, k, k, Stride(max_n));
     if (!mode.propto || mode.is_active(2))
       lp -= L.diagonal().array().log().sum();
@@ -420,6 +421,12 @@ void bmn_fwd_impl(KernelCtx& ctx) {
     MapM M = alloc_mat(mark, k, k);
     const auto llt =
         factor_spd(fn, "Sigma", CSMap(ctx.in[2].data, k, k, Stride(max_n)), M);
+    if (skip) {
+      ctx.out.data[0] = base_lp;
+      return;
+    }
+    Eigen::Map<VecD> y(mark.alloc<double>(static_cast<size_t>(k)), k);
+    y = y_in - mu;
     if (!mode.propto || mode.is_active(2))
       lp -= M.diagonal().array().log().sum();
     Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(k)), k);
