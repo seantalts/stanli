@@ -331,16 +331,32 @@ class UniqueRows {
     return !normal || len(t->sigma) == 1;
   }
 
+  bool prepend_design_cols(Term* t) const {
+    const double* X = values(t->X);
+    if (!X || !all_finite(X, t->N * t->P)) return false;
+    std::vector<const double*> key;
+    key.reserve((size_t)t->P + t->key.size());
+    for (int64_t k = 0; k < t->P; ++k) key.push_back(X + k * t->N);
+    key.insert(key.end(), t->key.begin(), t->key.end());
+    t->key = std::move(key);
+    return true;
+  }
+
+  bool load_y_vec(const Op& op, Term* t) const {
+    const ValueId yv = m_.in(op, 0);
+    const double* y = len(yv) == t->N ? values(yv) : nullptr;
+    if (!y) return false;
+    t->y.assign(y, y + t->N);
+    return true;
+  }
+
   bool vector_term(const Op& op, const KernelSite& s, Term* t) const {
     ValueId mu;
     if (t->family == Family::Normal) {
       if (op.n_in != 3) return false;
       mu = m_.in(op, 1);
       t->N = len(mu);
-      const double* y =
-          len(m_.in(op, 0)) == t->N ? values(m_.in(op, 0)) : nullptr;
-      if (!y) return false;
-      t->y.assign(y, y + t->N);
+      if (!load_y_vec(op, t)) return false;
       t->sigma = m_.in(op, 2);
       t->sigma_active = t->mode.is_active(2);
     } else {
@@ -365,14 +381,7 @@ class UniqueRows {
     }
     t->mu = mu;
     // The design's columns come first in the key.
-    if (t->N < kMinRows || !location(mu, t)) return false;
-    const double* X = values(t->X);
-    if (!all_finite(X, t->N * t->P)) return false;
-    std::vector<const double*> key;
-    for (int64_t k = 0; k < t->P; ++k) key.push_back(X + k * t->N);
-    key.insert(key.end(), t->key.begin(), t->key.end());
-    t->key = std::move(key);
-    return true;
+    return t->N >= kMinRows && location(mu, t) && prepend_design_cols(t);
   }
 
   bool glm_term(const Op& op, const KernelSite& s, Term* t) const {
@@ -388,21 +397,16 @@ class UniqueRows {
     t->X = m_.in(op, x);
     t->alpha = m_.in(op, x + 1);
     t->beta = m_.in(op, x + 2);
-    const double* X = values(t->X);
-    if (!X || len(t->X) != t->N * t->P || len(t->beta) != t->P ||
-        !all_finite(X, t->N * t->P))
+    if (len(t->X) != t->N * t->P || len(t->beta) != t->P ||
+        !prepend_design_cols(t))
       return false;
-    for (int64_t k = 0; k < t->P; ++k) t->key.push_back(X + k * t->N);
     if (len(t->alpha) != 1) {
       const double* a = len(t->alpha) == t->N ? values(t->alpha) : nullptr;
       if (!a || !all_finite(a, t->N)) return false;
       t->key.push_back(a);
     }
     if (normal) {
-      const double* y =
-          len(m_.in(op, 0)) == t->N ? values(m_.in(op, 0)) : nullptr;
-      if (!y || L.n_outcomes != 0) return false;
-      t->y.assign(y, y + t->N);
+      if (L.n_outcomes != 0 || !load_y_vec(op, t)) return false;
       t->sigma = m_.in(op, 4);
       t->sigma_active = t->mode.is_active(4);
       return true;
@@ -717,6 +721,37 @@ class UniqueRows {
     m_.region(r).ops = std::move(ops);
   }
 
+  RegionId new_region() {
+    const RegionId r{(uint32_t)m_.regions.size()};
+    m_.regions.emplace_back();
+    return r;
+  }
+
+  template <typename EmitThen>
+  void finish_fallback_if(Builder& b, RegionId tmp, OpId oi,
+                          const std::vector<OpId>& moved, ValueId ok,
+                          EmitThen&& emit_then) {
+    const RegionId rt = new_region();
+    const RegionId re = new_region();
+    const Op op = m_.op(oi);
+    const ValueId out = m_.out(op, 0);
+    b.set_region(rt);
+    b.emit(OpKind::Yield, 0, {emit_then(out)}, {});
+    // The fallback: the original chain and op, on every row.
+    const ValueId inner = b.new_value(m_.type(out));
+    m_.operands[op.first_out] = inner;
+    m_.region(re).ops = moved;
+    m_.region(re).ops.push_back(oi);
+    b.set_region(re);
+    b.emit(OpKind::Yield, 0, {inner}, {});
+    b.set_region(tmp);
+    b.emit(OpKind::If, 0, {ok}, {out}, 0, 0, 0, 2, rt);
+    std::vector<OpId> with = std::move(m_.region(tmp).ops);
+    m_.region(tmp).ops.clear();
+    splice(region_of_[oi.v], oi, moved, with);
+    fallback_.push_back(re.v);
+  }
+
   bool collapse(const Term& t) {
     // A group costs more than a row of the original, because the guard and
     // the collapsed term each pass over every group. A normal GLM with
@@ -726,9 +761,7 @@ class UniqueRows {
     const bool normal = t.family == Family::Normal;
     std::optional<NormalData> nd;
     if (normal && !(nd = normal_data(t, *g))) return false;
-    const RegionId home = region_of_[t.op.v];
-    const RegionId tmp{(uint32_t)m_.regions.size()};
-    m_.regions.emplace_back();
+    const RegionId tmp = new_region();
     Builder b(m_);
     b.set_region(tmp);
     const ValueId pu = product_u(b, t.X, t.beta, t.N, t.P, *g, 1.0);
@@ -751,30 +784,11 @@ class UniqueRows {
                    : b.binary(BinaryOp::Add, pu, alpha);
     }
     const ValueId ok = guard(b, t, eta, ns);
-    const RegionId rt{(uint32_t)m_.regions.size()};
-    const RegionId re{rt.v + 1};
-    m_.regions.emplace_back();
-    m_.regions.emplace_back();
-    b.set_region(rt);
-    b.emit(OpKind::Yield, 0, {collapsed(b, t, eta, *g, ns)}, {});
-    // The fallback: the original chain and term, on every row.
-    const Op op = m_.op(t.op);
-    const ValueId out = m_.out(op, 0);
-    const ValueId inner = b.new_value(m_.type(out));
-    m_.operands[op.first_out] = inner;
-    m_.region(re).ops = t.moved;
-    m_.region(re).ops.push_back(t.op);
-    b.set_region(re);
-    b.emit(OpKind::Yield, 0, {inner}, {});
-    b.set_region(tmp);
-    b.emit(OpKind::If, 0, {ok}, {out}, 0, 0, 0, 2, rt);
-    std::vector<OpId> with = std::move(m_.region(tmp).ops);
-    m_.region(tmp).ops.clear();
-    splice(home, t.op, t.moved, with);
-    fallback_.push_back(re.v);
+    finish_fallback_if(b, tmp, t.op, t.moved, ok,
+                       [&](ValueId) { return collapsed(b, t, eta, *g, ns); });
     if (debug_env("STANLI_UNIQUE_ROW_DIAG"))
       emit_diagnosticf("[unique_rows] collapse %s%s N=%lld P=%lld U=%lld",
-                       opcode_name(m_.site(op.site_id()).opcode),
+                       opcode_name(m_.site(m_.op(t.op).site_id()).opcode),
                        t.mode.propto ? " propto" : "", (long long)t.N,
                        (long long)t.P, (long long)g->count());
     return true;
@@ -831,41 +845,23 @@ class UniqueRows {
     if (need > 0x1p52) return false;
     double scale = 2.0;
     while (scale < need) scale *= 2.0;
-    const RegionId tmp{(uint32_t)m_.regions.size()};
-    m_.regions.emplace_back();
+    const RegionId tmp = new_region();
     Builder b(m_);
     b.set_region(tmp);
     const ValueId pu =
         product_u(b, m_.in(op, 0), m_.in(op, 1), N, P, *g, scale);
     const ValueId ok = all_finite_ir(b, pu);
-    const RegionId rt{(uint32_t)m_.regions.size()};
-    const RegionId re{rt.v + 1};
-    m_.regions.emplace_back();
-    m_.regions.emplace_back();
-    const ValueId out = m_.out(op, 0);
-    b.set_region(rt);
-    const ValueId wide = b.new_value(m_.type(out));
-    if (U == 1) {
-      const ValueId e = b.extract(pu, {b.constant_i32(0)});
-      b.emit(OpKind::Broadcast, 0, {e}, {wide});
-    } else {
-      const ValueId idx = b.constant_ivec(g->group_of);
-      b.emit(OpKind::Gather, 0, {pu, idx}, {wide}, 0, 0, kMayThrow);
-    }
-    b.emit(OpKind::Yield, 0,
-           {b.binary(BinaryOp::Mul, wide, b.constant(1.0 / scale))}, {});
-    // The fallback: the original product.
-    const ValueId inner = b.new_value(m_.type(out));
-    m_.operands[op.first_out] = inner;
-    m_.region(re).ops = {oi};
-    b.set_region(re);
-    b.emit(OpKind::Yield, 0, {inner}, {});
-    b.set_region(tmp);
-    b.emit(OpKind::If, 0, {ok}, {out}, 0, 0, 0, 2, rt);
-    std::vector<OpId> with = std::move(m_.region(tmp).ops);
-    m_.region(tmp).ops.clear();
-    splice(region_of_[oi.v], oi, {}, with);
-    fallback_.push_back(re.v);
+    finish_fallback_if(b, tmp, oi, {}, ok, [&](ValueId out) {
+      const ValueId wide = b.new_value(m_.type(out));
+      if (U == 1) {
+        const ValueId e = b.extract(pu, {b.constant_i32(0)});
+        b.emit(OpKind::Broadcast, 0, {e}, {wide});
+      } else {
+        const ValueId idx = b.constant_ivec(g->group_of);
+        b.emit(OpKind::Gather, 0, {pu, idx}, {wide}, 0, 0, kMayThrow);
+      }
+      return b.binary(BinaryOp::Mul, wide, b.constant(1.0 / scale));
+    });
     if (debug_env("STANLI_UNIQUE_ROW_DIAG"))
       emit_diagnosticf("[unique_rows] product N=%lld P=%lld U=%lld",
                        (long long)N, (long long)P, (long long)U);

@@ -361,6 +361,11 @@ void check_rng_broadcast_sizes(ScalarRng family, const RngArgument* args,
   throw e;
 }
 
+Eigen::VectorXd opt_rng_vec(const double* data, size_t size) {
+  return size ? Eigen::VectorXd(RealMap(data, static_cast<Eigen::Index>(size)))
+              : Eigen::VectorXd();
+}
+
 template <class T>
 void copy_rng_result(const T& result, double* output, size_t size) {
   if constexpr (std::is_arithmetic_v<T>) {
@@ -565,9 +570,7 @@ int vector_integer_rng_draw(const double* probabilities, size_t size,
                             WaRng& rng, uint8_t variant) {
   if (size != 0 && probabilities == nullptr)
     throw std::logic_error("malformed categorical RNG arguments");
-  const Eigen::VectorXd theta =
-      size ? Eigen::VectorXd(RealMap(probabilities, (Eigen::Index)size))
-           : Eigen::VectorXd();
+  const Eigen::VectorXd theta = opt_rng_vec(probabilities, size);
   switch (variant) {
     case kCategoricalRngVariant:
       return stan::math::categorical_rng(theta, rng.gen());
@@ -605,10 +608,7 @@ void multi_normal_rng_draw(const double* location, size_t location_size,
         "Size of location parameter", location_size,
         "rows of covariance parameter", covariance_rows);
 
-  const Eigen::VectorXd mu =
-      location_size
-          ? Eigen::VectorXd(RealMap(location, (Eigen::Index)location_size))
-          : Eigen::VectorXd();
+  const Eigen::VectorXd mu = opt_rng_vec(location, location_size);
   const Eigen::MatrixXd sigma =
       covariance_size ? Eigen::MatrixXd(Eigen::Map<const Eigen::MatrixXd>(
                             covariance, (Eigen::Index)covariance_rows,
@@ -626,9 +626,7 @@ void dirichlet_rng_draw(const double* alpha, size_t alpha_size, double* output,
   if ((alpha_size != 0 && alpha == nullptr) ||
       (output_size != 0 && output == nullptr) || output_size != alpha_size)
     throw std::logic_error("malformed dirichlet RNG arguments");
-  const Eigen::VectorXd a =
-      alpha_size ? Eigen::VectorXd(RealMap(alpha, (Eigen::Index)alpha_size))
-                 : Eigen::VectorXd();
+  const Eigen::VectorXd a = opt_rng_vec(alpha, alpha_size);
   // Stan Math reads the first element of an empty vector.
   stan::math::check_nonzero_size("dirichlet_rng", "prior sample sizes", a);
   const Eigen::VectorXd draw = stan::math::dirichlet_rng(a, rng.gen());

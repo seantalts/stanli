@@ -527,7 +527,6 @@ void ChunkPartials::merge(ir::ParForTeam* team, int threads, void* state,
   std::vector<Tile> heap_tiles;
   Tile* tiles = stack_tiles;
   if (n_tiles > kStackTiles) {
-    heap_tiles.reserve(n_tiles);
     heap_tiles.resize(n_tiles);
     tiles = heap_tiles.data();
   }

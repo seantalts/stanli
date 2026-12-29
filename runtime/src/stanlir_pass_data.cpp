@@ -1629,15 +1629,13 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
       //    unbounded TargetAdd in the loop (since trip 0's unbounded residual
       //    could overflow target before the later trip adds +/-Inf).
       bool changed = true;
+      const auto is_unb = [](const TargetEntry& te) {
+        return te.accepted ? te.residual_unbounded : te.orig_unbounded;
+      };
       while (changed) {
         changed = false;
-        bool any_unbounded = false;
-        for (const TargetEntry& te : entries) {
-          if (te.accepted ? te.residual_unbounded : te.orig_unbounded) {
-            any_unbounded = true;
-            break;
-          }
-        }
+        const bool any_unbounded =
+            std::any_of(entries.begin(), entries.end(), is_unb);
         bool prior_unbounded = false;
         for (TargetEntry& te : entries) {
           if (te.accepted && ((prior_unbounded && !te.all_hoisted_finite) ||
@@ -1645,8 +1643,7 @@ int fold_loop_target_terms_once(Module& m, uint32_t fn_idx,
             te.accepted = false;
             changed = true;
           }
-          if (te.accepted ? te.residual_unbounded : te.orig_unbounded)
-            prior_unbounded = true;
+          if (is_unb(te)) prior_unbounded = true;
         }
         // Prevent opposite-sign B2 MultiplyLog pullbacks on the same active
         // invariant `inv` from overflowing to (+Inf) + (-Inf) = NaN when `inv`
@@ -2040,15 +2037,13 @@ int fold_carried_add_invariant_loops(Module& m, uint32_t fn_idx,
       [&](Builder& b, RegionId, const CarriedPlan& p) {
         const ValueId scaled =
             b.binary(BinaryOp::Mul, b.constant((double)p.N), p.term);
-        double init_c = 0.0;
-        const bool init_sum_pos_zero =
-            const_scalar(m, I, p.init_sum, &init_c) && init_c == 0.0 &&
-            !std::signbit(init_c);
+        const auto is_pos_zero = [&](ValueId v) {
+          double c = 0.0;
+          return const_scalar(m, I, v, &c) && c == 0.0 && !std::signbit(c);
+        };
+        const bool init_sum_pos_zero = is_pos_zero(p.init_sum);
         if (p.is_twosum) {
-          double comp_c = 0.0;
-          const bool init_comp_pos_zero =
-              const_scalar(m, I, p.init_comp, &comp_c) && comp_c == 0.0 &&
-              !std::signbit(comp_c);
+          const bool init_comp_pos_zero = is_pos_zero(p.init_comp);
           if (init_sum_pos_zero && init_comp_pos_zero) {
             b.emit(OpKind::Copy, 0, {scaled}, {p.orig_out_sum});
             b.emit(OpKind::Copy, 0, {b.constant(0.0)}, {p.orig_out_comp});

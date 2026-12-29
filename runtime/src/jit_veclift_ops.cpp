@@ -252,6 +252,15 @@ MjLogisticOps<BlockFn, ColdBlockFn, CfFn, ExpFn> make_mj_logistic_ops(
 }
 }  // namespace
 
+template <typename Fn>
+void emit_in_cold(mj::Builder& b, mj::Block cold, bool ret_fail, Fn&& body) {
+  const mj::Block cont = b.current();
+  b.set_block(cold);
+  body();
+  if (ret_fail) b.ret(b.ci32(1));
+  b.set_block(cont);
+}
+
 int64_t Emitter::elementwise_len(const Op& op) const {
   if (op.n_out != 1) return -1;
   const int64_t n = L(out(op));
@@ -449,13 +458,12 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
                               b().cmp(Cond::Le, hi, cf((double)size))),
                      b().band(b().cmp(Cond::Eq, b().i64_to_f64(lo_i), lo),
                               b().cmp(Cond::Eq, b().i64_to_f64(hi_i), hi)));
-        const mj::Block bad = branch_cold(b().cmp(Cond::Eq, ok, ci32(0)));
-        const mj::Block cont = b().current();
-        b().set_block(bad);
-        store_cold_lp();
-        b().call((const void*)&h_throw_range, mj::sig_of(&h_throw_range), {F_});
-        fail_now();
-        b().set_block(cont);
+        emit_in_cold(b(), branch_cold(b().cmp(Cond::Eq, ok, ci32(0))), true,
+                     [&] {
+                       store_cold_lp();
+                       b().call((const void*)&h_throw_range,
+                                mj::sig_of(&h_throw_range), {F_});
+                     });
         const Value begin = b().sub(lo_i, ci(1));
         const Value len = b().sub(hi_i, begin);
         const Value dst = b().add(adj_addr(c * 8), b().shl(begin, ci(3)));
@@ -497,14 +505,11 @@ bool Emitter::lower_arg(const Op& op) {
   const int64_t len = L(y);
   if (len <= 0) return true;
   const Value data = load_ptr(F_, fo::data, kFramePtrTag);
-  const mj::Block cold = branch_cold(b().cmp(Cond::Eq, data, ci(0)));
-  const mj::Block cont = b().current();
-  b().set_block(cold);
-  store_cold_lp();
-  b().call((const void*)&h_throw_logic, mj::sig_of(&h_throw_logic),
-           {F_, ptr("StanLIR: no data bound")});
-  fail_now();
-  b().set_block(cont);
+  emit_in_cold(b(), branch_cold(b().cmp(Cond::Eq, data, ci(0))), true, [&] {
+    store_cold_lp();
+    b().call((const void*)&h_throw_logic, mj::sig_of(&h_throw_logic),
+             {F_, ptr("StanLIR: no data bound")});
+  });
   const Value src = b().add(data, ci((int64_t)op.aux * 8));
   if (len <= 4) {
     for (int64_t k = 0; k < len; ++k)
@@ -717,15 +722,12 @@ bool Emitter::lower_unary(const Op& op) {
       // must not see the stores that call_helper's flush would make on the
       // cold path alone.
       const auto cold_throw_unary = [&](Value bad, Value x, int64_t k) {
-        const mj::Block cold = branch_cold(bad);
-        const mj::Block cont = b().current();
-        b().set_block(cold);
-        store_cold_lp();
-        b().call((const void*)&h_unary, mj::sig_of(&h_unary),
-                 {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
-                  b().add(V_, ci((voff(out(op)) + k) * 8))});
-        fail_now();
-        b().set_block(cont);
+        emit_in_cold(b(), branch_cold(bad), true, [&] {
+          store_cold_lp();
+          b().call((const void*)&h_unary, mj::sig_of(&h_unary),
+                   {F_, ci32((int32_t)op.sub), ci32((int32_t)op.aux), x,
+                    b().add(V_, ci((voff(out(op)) + k) * 8))});
+        });
       };
       const bool checked_log1p = u == UnaryOp::Log1p && op.aux == kLog1pChecked;
       if (checked_log1p || u == UnaryOp::Log1m) {
@@ -883,15 +885,12 @@ bool Emitter::lower_binary(const Op& op) {
           b().bor(b().cmp(Cond::Lt, a, cf(0.0)), b().cmp(Cond::Lt, z, cf(0.0)));
       const Value no_nan =
           b().band(b().cmp(Cond::Eq, a, a), b().cmp(Cond::Eq, z, z));
-      const mj::Block cold = branch_cold(b().band(neg, no_nan));
-      const mj::Block cont = b().current();
-      b().set_block(cold);
-      store_cold_lp();
-      b().call((const void*)&h_binary, mj::sig_of(&h_binary),
-               {F_, ci32((int32_t)op.sub), a, z,
-                b().add(V_, ci(voff(out(op)) * 8))});
-      fail_now();
-      b().set_block(cont);
+      emit_in_cold(b(), branch_cold(b().band(neg, no_nan)), true, [&] {
+        store_cold_lp();
+        b().call((const void*)&h_binary, mj::sig_of(&h_binary),
+                 {F_, ci32((int32_t)op.sub), a, z,
+                  b().add(V_, ci(voff(out(op)) * 8))});
+      });
       put(out(op), 0,
           call_nomem((const void*)&block_math::lbeta_unchecked_scalar_fn,
                      kSigBinary, {a, z}));
@@ -984,14 +983,11 @@ Value Emitter::checked_index_val(Value raw, int64_t size) {
   const Value back = b().i64_to_f64(x);
   const Value bad =
       b().bor(b().cmp(Cond::Ne, back, raw), b().cmp(Cond::Uge, x, ci(size)));
-  const mj::Block cold = branch_cold(bad);
-  const mj::Block cont = b().current();
-  b().set_block(cold);
-  store_cold_lp();
-  b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
-           {F_, raw, ci(size)});
-  fail_now();
-  b().set_block(cont);
+  emit_in_cold(b(), branch_cold(bad), true, [&] {
+    store_cold_lp();
+    b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+             {F_, raw, ci(size)});
+  });
   return x;
 }
 
@@ -999,14 +995,11 @@ Value Emitter::checked_index_of(ValueId v, int64_t size) {
   if (const int64_t k = const_index(v, size); k >= 0) return ci(k);
   if (const Value ctr = iv_in_range(v, size); ctr.valid()) return ctr;
   auto check_u64 = [&](Value x) {
-    const mj::Block cold = branch_cold(b().cmp(Cond::Uge, x, ci(size)));
-    const mj::Block cont = b().current();
-    b().set_block(cold);
-    store_cold_lp();
-    b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
-             {F_, b().i64_to_f64(x), ci(size)});
-    fail_now();
-    b().set_block(cont);
+    emit_in_cold(b(), branch_cold(b().cmp(Cond::Uge, x, ci(size))), true, [&] {
+      store_cold_lp();
+      b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+               {F_, b().i64_to_f64(x), ci(size)});
+    });
     return x;
   };
   for (const LoopIv& iv : loop_ivs_)
@@ -1022,14 +1015,11 @@ Value Emitter::checked_index_of(ValueId v, int64_t size) {
 Value Emitter::checked_run_start(ValueId idx, int64_t size, int64_t n) {
   const Value s = checked_index_of(idx, size);
   const Value bad = b().cmp(Cond::Gt, ci(n), b().sub(ci(size), s));
-  const mj::Block cold = branch_cold(bad);
-  const mj::Block cont = b().current();
-  b().set_block(cold);
-  store_cold_lp();
-  b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
-           {F_, cf((double)size), ci(size)});
-  fail_now();
-  b().set_block(cont);
+  emit_in_cold(b(), branch_cold(bad), true, [&] {
+    store_cold_lp();
+    b().call((const void*)&h_throw_index, mj::sig_of(&h_throw_index),
+             {F_, cf((double)size), ci(size)});
+  });
   return s;
 }
 
@@ -1094,14 +1084,12 @@ bool Emitter::lower_check_index(const Op& op) {
   const Value bad =
       b().bor(b().cmp(Cond::Ne, b().cmp(Cond::Ge, r, cf(1.0)), ci32(1)),
               b().cmp(Cond::Gt, r, cf((double)op.aux)));
-  const mj::Block cold = branch_cold(bad);
-  const mj::Block cont = b().current();
-  b().set_block(cold);
-  store_cold_lp();
-  b().call((const void*)&h_throw_check_index, mj::sig_of(&h_throw_check_index),
-           {F_, r, ci((int64_t)op.aux), ci32((int32_t)op.sub)});
-  fail_now();
-  b().set_block(cont);
+  emit_in_cold(b(), branch_cold(bad), true, [&] {
+    store_cold_lp();
+    b().call((const void*)&h_throw_check_index,
+             mj::sig_of(&h_throw_check_index),
+             {F_, r, ci((int64_t)op.aux), ci32((int32_t)op.sub)});
+  });
   if (op.n_out > 0 && voff(out(op)) != voff(in(op, 0))) {
     Value iv;
     const bool exact = get_exact_int(in(op, 0), 0, &iv);
@@ -1760,11 +1748,8 @@ bool Emitter::lower_pop_f64(const Op& op) {
   const bool big = total > kTapeInline;
   const int64_t key = read ? kKeyTapeCur : kKeyTapeTop;
   const Value pos = getk(key);
-  const mj::Block cold = branch_cold(b().cmp(Cond::Lt, pos, ci(total)));
-  const mj::Block cont = b().current();
-  b().set_block(cold);
-  emit_throw_tape_underflow(0);
-  b().set_block(cont);
+  emit_in_cold(b(), branch_cold(b().cmp(Cond::Lt, pos, ci(total))), false,
+               [&] { emit_throw_tape_underflow(0); });
   const Value np = b().sub(pos, ci(total));
   putk(key, np);
   const Value at = b().add(getk(kKeyTapeBase), b().shl(np, ci(3)));

@@ -185,29 +185,25 @@ double pareto_khat(std::vector<double> log_ratios) {
   const size_t grid = 30 + (size_t)std::sqrt(N);
   const double xstar = x[(size_t)std::floor(N / 4.0 + 0.5) - 1];
   if (!(xstar > 0) || !(mean_x > 0)) return 0.0;
-  std::vector<double> theta(grid), k(grid), profile(grid);
+  const double flat_profile = N * (-std::log(mean_x) - 1.0);
+  std::vector<double> theta(grid), profile(grid);
   for (size_t j = 0; j < grid; ++j) {
     theta[j] =
         1.0 / x.back() +
         (1.0 - std::sqrt((double)grid / ((double)j + 0.5))) / (3 * xstar);
     if (theta[j] * x.back() >= 1.0) {
-      k[j] = 0.0;
       profile[j] = -std::numeric_limits<double>::infinity();
       continue;
     }
     if (std::fabs(theta[j]) * x.back() < 1e-12) {
-      k[j] = 0.0;
-      profile[j] = N * (-std::log(mean_x) - 1.0);
+      profile[j] = flat_profile;
       continue;
     }
     double mean = 0;
     for (double v : x) mean += std::log1p(-theta[j] * v);
-    k[j] = mean / N;
-    if (!(k[j] != 0.0)) {
-      profile[j] = N * (-std::log(mean_x) - 1.0);
-    } else {
-      profile[j] = N * (std::log(-theta[j] / k[j]) - k[j] - 1);
-    }
+    const double kj = mean / N;
+    profile[j] =
+        !(kj != 0.0) ? flat_profile : N * (std::log(-theta[j] / kj) - kj - 1);
   }
   const double top = *std::max_element(profile.begin(), profile.end());
   if (!std::isfinite(top)) return kNaN;

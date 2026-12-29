@@ -1100,6 +1100,10 @@ namespace {
 
 namespace mj = ::veclift;
 
+mj::Sig void_i64_sig(size_t n, uint32_t ptr_mask) {
+  return {mj::Type::Void, std::vector<mj::Type>(n, mj::Type::I64), ptr_mask};
+}
+
 bool compile_kernel_opt(mj::Function& fn, const mj::Target& target,
                         mj::Code& code, std::string* err) {
   mj::CompileOptions opt;
@@ -1212,10 +1216,7 @@ bool build_gebp_kernel(const mj::Target& target, int mr, int nr, bool beta_zero,
   const int nacc = nvec * nr;
 
   mj::Function fn;
-  const mj::Sig sig{mj::Type::Void,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64, mj::Type::I64},
-                    0b101110};
+  const mj::Sig sig = void_i64_sig(6, 0b101110);
   mj::Builder b(fn, lanes, sig);
 
   const mj::Value k_in = b.arg(0);
@@ -1469,10 +1470,7 @@ bool build_gemv_n4_kernel(const mj::Target& target, bool beta_zero,
                           mj::Code& code, std::string* err) {
   const int lanes = target.f64_lanes();
   mj::Function fn;
-  const mj::Sig sig{mj::Type::Void,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64, mj::Type::I64},
-                    0b111010};
+  const mj::Sig sig = void_i64_sig(6, 0b111010);
   mj::Builder b(fn, lanes, sig);
 
   const mj::MemTag tag_a{/*alias=*/1, /*readonly=*/true, /*movable=*/false};
@@ -1520,10 +1518,7 @@ bool build_gemv_t_dot4_kernel(const mj::Target& target, mj::Code& code,
                               std::string* err) {
   const int lanes = target.f64_lanes();
   mj::Function fn;
-  const mj::Sig sig{mj::Type::Void,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64},
-                    0b11010};
+  const mj::Sig sig = void_i64_sig(5, 0b11010);
   mj::Builder b(fn, lanes, sig);
 
   const mj::MemTag tag_a{/*alias=*/1, /*readonly=*/true, /*movable=*/false};
@@ -1790,10 +1785,7 @@ bool compile_small_gemv_kernel(const mj::Target& target, mj::Code& code,
                                std::string* err, EmitBody&& emit_body) {
   const int w = target.f64_lanes();
   mj::Function fn;
-  const mj::Sig sig{mj::Type::Void,
-                    {mj::Type::I64, mj::Type::I64, mj::Type::I64, mj::Type::I64,
-                     mj::Type::I64},
-                    0b11100};
+  const mj::Sig sig = void_i64_sig(5, 0b11100);
   mj::Builder b(fn, w, sig);
   const mj::Value rows = b.arg(0), cols = b.arg(1);
   const mj::Block non_empty = b.block(), ret_blk = b.block();

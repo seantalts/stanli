@@ -321,6 +321,34 @@ class X64Emitter final : public Emitter {
     as_.movapd(d, a);
     as_.sse(P_66, M_0F, op, d, -1, 0, &m);
   }
+  void unpckhpd(int d, int s) {
+    if (t_.vex) {
+      as_.sse(P_66, M_0F, 0x15, d, s, s, nullptr);
+    } else {
+      as_.movapd(d, s);
+      as_.sse(P_66, M_0F, 0x15, d, -1, d, nullptr);
+    }
+  }
+  void cvt_sd_int(uint8_t op, int d, int vvvv, int a, bool is64) {
+    if (t_.avx512)
+      as_.evexop(P_F2, M_0F, is64, 0, op, d, vvvv, a, nullptr, 0);
+    else
+      as_.sse(P_F2, M_0F, op, d, vvvv < 0 ? -1 : vvvv, a, nullptr, false, is64);
+  }
+  void cmppd_mask(int d, int a, int b, const Mem* m, uint8_t pred, bool l,
+                  bool comm = false) {
+    if (t_.avx512) {
+      as_.evexop(P_66, M_0F, true, l ? 2 : 0, 0xC2, 1, a, b, m, 1, 0, false,
+                 m ? (l ? 64 : 16) : 0);
+      as_.b8(pred);
+      as_.vpmovm2q(d, 1);
+    } else if (m) {
+      as_.sse(P_66, M_0F, 0xC2, d, t_.vex ? a : -1, 0, m, l && t_.vex, false,
+              pred);
+    } else {
+      bin(P_66, 0xC2, d, a, b, l, comm, M_0F, pred);
+    }
+  }
   void round(int d, int a, int imm, bool l) {
     if (t_.avx512) {
       if (l) {
@@ -438,29 +466,11 @@ void X64Emitter::round_away(int d, int a, bool l) {
   const int t = scratch(1, 1), y = scratch(1, 2);
   round(t, a, 11, l);
   bin(P_66, 0x5C, y, a, t, l, false);  // y = a - t (a is dead after this)
-  {
-    const Mem sign = as_.lit(as_.splat_literal(0x8000000000000000ull));
-    if (t_.vex)
-      as_.sse(P_66, M_0F, 0x55, d, y, 0, &sign, l);  // d = ~y & sign
-    else {
-      as_.movapd(d, y);
-      as_.sse(P_66, M_0F, 0x55, d, -1, 0, &sign);
-    }
-  }
+  bin_lit(0x55, d, y, 0x8000000000000000ull, l);  // d = ~y & sign
   bin_lit(0x56, d, d, 0x3FF0000000000000ull, l);  // d = copysign(1, -(a - t))
   bin_lit(0x54, y, y, 0x7FFFFFFFFFFFFFFFull, l);  // y = |a - t|
-  {
-    const Mem half = as_.lit(as_.splat_literal(0x3FE0000000000000ull));
-    if (t_.avx512) {
-      as_.evexop(P_66, M_0F, true, l ? 2 : 0, 0xC2, 1, y, 0, &half, 1, 0, false,
-                 l ? 64 : 16);
-      as_.b8(5);  // !(y < 0.5)
-      as_.vpmovm2q(y, 1);
-    } else if (t_.vex)
-      as_.sse(P_66, M_0F, 0xC2, y, y, 0, &half, l, false, 5);  // !(y < 0.5)
-    else
-      as_.sse(P_66, M_0F, 0xC2, y, -1, 0, &half, false, false, 5);
-  }
+  const Mem half = as_.lit(as_.splat_literal(0x3FE0000000000000ull));
+  cmppd_mask(y, y, 0, &half, 5, l);    // !(y < 0.5)
   bin(P_66, 0x54, d, d, y, l, true);   // d = mask & d
   bin(P_66, 0x5C, d, t, d, l, false);  // d = t - d
 }
@@ -620,13 +630,7 @@ void X64Emitter::emit_cmp(uint32_t id, const Inst& in) {
   };
   const CmpSpec s = (size_t)c < 12 ? kVecCmp[(size_t)c] : kVecCmp[11];
   const int pa = s.swap ? b : a, pb = s.swap ? a : b;
-  if (t_.avx512) {
-    as_.evexop(P_66, M_0F, true, L256(st) ? 2 : 0, 0xC2, 1, pa, pb, nullptr, 1);
-    as_.b8(s.pred);
-    as_.vpmovm2q(d, 1);
-  } else {
-    bin(P_66, 0xC2, d, pa, pb, L256(st), s.comm, M_0F, s.pred);
-  }
+  cmppd_mask(d, pa, pb, nullptr, s.pred, L256(st), s.comm);
   return W(id, d);
 }
 
@@ -785,14 +789,10 @@ void X64Emitter::emit_vextract(uint32_t id, const Inst& in, Type t) {
     lane -= 2;
   }
   const int x = t == Type::F64 ? D(id, 1) : scratch(1, 2);
-  if (lane == 0) {
+  if (lane == 0)
     as_.movapd(x, h);
-  } else if (t_.vex) {
-    as_.sse(P_66, M_0F, 0x15, x, h, h, nullptr);  // vunpckhpd
-  } else {
-    as_.movapd(x, h);
-    as_.sse(P_66, M_0F, 0x15, x, -1, x, nullptr);
-  }
+  else
+    unpckhpd(x, h);
   if (t == Type::F64) return W(id, x);
   const int d = D(id, 0);
   as_.movq_rx(d, x);
@@ -862,12 +862,7 @@ void X64Emitter::emit_vhadd(uint32_t id, const Inst& in) {
     as_.sse(P_66, M_0F, 0x58, s1, s1, a, nullptr);
     a = s1;
   }
-  if (t_.vex) {
-    as_.sse(P_66, M_0F, 0x15, hi, a, a, nullptr);
-  } else {
-    as_.movapd(hi, a);
-    as_.sse(P_66, M_0F, 0x15, hi, -1, hi, nullptr);
-  }
+  unpckhpd(hi, a);
   bin(P_F2, 0x58, d, a, hi, false, true);
   return W(id, d);
 }
@@ -1006,12 +1001,7 @@ void X64Emitter::inst(uint32_t id) {
       // writer. Zeroing d first (an idiom with no latency) breaks that
       // dependency, which a loop otherwise carries from one trip to the next.
       as_.sse(P_66, M_0F, 0x57, d, d, d, nullptr);  // xorpd d, d
-      if (t_.avx512)
-        as_.evexop(P_F2, M_0F, in.op == Op::I64ToF64, 0, 0x2A, d, d, a, nullptr,
-                   0);
-      else
-        as_.sse(P_F2, M_0F, 0x2A, d, d, a, nullptr, false,
-                in.op == Op::I64ToF64);
+      cvt_sd_int(0x2A, d, d, a, in.op == Op::I64ToF64);
       return W(id, d);
     }
     case Op::F64ToI32:
@@ -1019,12 +1009,7 @@ void X64Emitter::inst(uint32_t id) {
       // cvttsd2si gives the minimum integer for NaN and out-of-range
       // inputs, which is the IR's rule.
       const int a = F(in.a, 0), d = D(id, 0);
-      if (t_.avx512)
-        as_.evexop(P_F2, M_0F, in.op == Op::F64ToI64, 0, 0x2C, d, 0, a, nullptr,
-                   0);
-      else
-        as_.sse(P_F2, M_0F, 0x2C, d, -1, a, nullptr, false,
-                in.op == Op::F64ToI64);
+      cvt_sd_int(0x2C, d, t_.avx512 ? 0 : -1, a, in.op == Op::F64ToI64);
       return W(id, d);
     }
     case Op::Load:
