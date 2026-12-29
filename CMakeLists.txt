@@ -1964,6 +1964,11 @@ if(STANLI_EMBED_OBJECT)
   stanli_embed_stanc(test_solver_runtime)
   set_tests_properties(test_solver_runtime PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+  # First-class --ablate-pass bitmask parsing, pass gating, and gradient parity.
+  stanli_add_test(test_ablate_pass)
+  stanli_embed_stanc(test_ablate_pass)
+  set_tests_properties(test_ablate_pass PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
 endif()
 # The parts of these two that check the environment switches themselves,
 # which only a build that reads the switches can run.
@@ -2756,7 +2761,7 @@ set(STANLI_SAN_PR_TESTS
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
   test_stdlib_gp test_stdlib_gp_jit
   test_cf_matrix test_bounded_containers test_solver_runtime test_bounded_linalg
-  test_lyapunov)
+  test_lyapunov test_ablate_pass)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
     set_property(TEST ${_stanli_san_pr_test} APPEND PROPERTY

@@ -387,6 +387,8 @@ struct CompileOptions {
   // When set, counts the terms that the pass collapsed and the products
   // that it deduplicated, for tests.
   ir::UniqueRowStats* unique_row_stats = nullptr;
+  // Bitmask of stanli::AblatePass flags to skip during compilation (0 = none).
+  uint32_t ablate_passes = 0;
   // Test/fuzzing hook: override ModelPasses::enabled for unoptimized vs
   // optimized differential checks on real lowered models.
   bool optimize_ir = true;

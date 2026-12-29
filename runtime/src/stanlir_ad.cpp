@@ -2720,6 +2720,7 @@ void ReverseAd::plan_saves() {
     if (op.kind != OpKind::If || !tape_repeated_[info_.op_region[oi.v].v] ||
         !has_reverse(oi))
       continue;
+    if (!opt_.enable_remat) continue;
     const ValueId c = m_.in(op, 0);
     const OpId d = info_.def_op[c.v];
     if (!d.valid()) continue;
@@ -2734,7 +2735,7 @@ void ReverseAd::plan_saves() {
   // from its successor, which must then be available too.
   bool changed = true;
   while (changed) {
-    changed = plan_remat();
+    changed = opt_.enable_remat ? plan_remat() : false;
     for (OpId oi : info_.ops) {
       if (!in_place_[oi.v] || save_old_[oi.v]) continue;
       const Op op = m_.op(oi);
@@ -2745,7 +2746,7 @@ void ReverseAd::plan_saves() {
       changed = true;
     }
   }
-  plan_remat_alu();
+  if (opt_.enable_remat) plan_remat_alu();
   saves_.assign(m_.regions.size(), {});
   std::vector<uint8_t> seen(m_.types.size(), 0);
   for (RegionId r : info_.regions) {

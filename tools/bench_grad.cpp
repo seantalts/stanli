@@ -3,6 +3,7 @@
 // --gradients N,N,... of them). The timed modes compile StanLIR programs
 // inline, so that warmup ends with compiled code; --prep compiles as a
 // sampler does, in the background.
+#include <stanli/ablate_pass.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -48,11 +49,33 @@ static std::string slurp(const char* p) {
 
 int benchmark_main(int argc, char** argv) {
   stanli::ParallelWriteArray parallel_wa = stanli::ParallelWriteArray::Auto;
+  uint32_t ablate_mask = 0;
   std::vector<char*> kept;
   std::vector<long> checkpoints;
   for (int i = 0; i < argc; ++i) {
     const std::string arg = argv[i];
-    if (i >= 4 && arg.rfind("--parallel-wa=", 0) == 0) {
+    if (i >= 1 &&
+        (arg == "--ablate-pass" || arg.rfind("--ablate-pass=", 0) == 0)) {
+      std::string spec;
+      if (arg == "--ablate-pass") {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr, "bench_grad: --ablate-pass requires a value\n");
+          return 2;
+        }
+        spec = argv[++i];
+      } else {
+        spec = arg.substr(sizeof("--ablate-pass=") - 1);
+      }
+      if (spec == "list") {
+        stanli::print_ablate_passes(stdout);
+        return 0;
+      }
+      std::string err;
+      if (!stanli::parse_ablate_passes(spec, &ablate_mask, &err)) {
+        std::fprintf(stderr, "bench_grad: %s\n", err.c_str());
+        return 2;
+      }
+    } else if (i >= 4 && arg.rfind("--parallel-wa=", 0) == 0) {
       const std::string mode = arg.substr(sizeof("--parallel-wa=") - 1);
       if (mode == "auto") {
         parallel_wa = stanli::ParallelWriteArray::Auto;
@@ -86,6 +109,7 @@ int benchmark_main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: bench_grad model.mir data.json N|--prep|--timed "
                  "[--parallel-wa=auto|off|force] "
+                 "[--ablate-pass NAME[,NAME...]|list] "
                  "[--gradients N,N,... (with --prep)] [--warmup-ms N "
                  "--measure-ms N --points N | "
                  "--points-file PATH]\n");
@@ -94,6 +118,8 @@ int benchmark_main(int argc, char** argv) {
   const bool prep_only = std::string(argv[3]) == "--prep";
   const bool timed = std::string(argv[3]) == "--timed";
   const int N = prep_only || timed ? 0 : std::atoi(argv[3]);
+  ablate_mask |= stanli::ablate_passes_from_env();
+  stanli::apply_runtime_ablate_env(ablate_mask);
   if (!prep_only)
     stanli::ir::set_jit_compile_default(stanli::ir::JitCompile::Inline);
   if (!prep_only && !timed && N <= 0) {
@@ -138,6 +164,7 @@ int benchmark_main(int argc, char** argv) {
     pt = prep_now();
     stanli::CompileOptions compile_options;
     compile_options.parallel_write_array = parallel_wa;
+    compile_options.ablate_passes = ablate_mask;
     // bench_grad measures single-threaded (threads_per_chain=1) execution,
     // which skips OP_PAR_FOR outlining.
     compile_options.outline_parfor = false;

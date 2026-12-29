@@ -292,6 +292,8 @@ struct ModelPasses {
   // False skips outlining so loops execute inline when threads_per_chain == 1
   // is explicitly pinned.
   bool outline_parfor = true;
+  // Bitmask of stanli::AblatePass flags to skip during compilation (0 = none).
+  uint32_t ablate_passes = 0;
   UniqueRowStats* unique_row_stats = nullptr;
   // STANLI_DUMP_PASSES-style hook: called with each stage's name after it
   // runs (may be empty).

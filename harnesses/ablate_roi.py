@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""Reproducible paired-ABBA optimization ROI ablation sweep using bench_grad.
+
+Example:
+  python3 harnesses/ablate_roi.py PDB OUT_DIR \\
+      --bin build-rel/bench_grad \\
+      --rounds 3 --pin-cores 0,2,4,6 --load-limit 3.0 \\
+      --arms loop_data_tables,unique_rows,inline_stdlib,block_loops
+
+For each arm, runs paired ABBA rounds interleaving baseline (`bench_grad`) and
+ablated (`bench_grad --ablate-pass <arm>`) on the exact same binary and pinned
+CPU core, writes full raw per-model JSONL to OUT_DIR/<arm>.jsonl, and computes
+family-deduplicated capped effective total via tools/hillclimb/scorecard.py.
+"""
+import argparse
+import hashlib
+import json
+import math
+import pathlib
+import queue
+import shutil
+import statistics
+import sys
+import threading
+import time
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "harnesses"))
+
+from ab_bench_corpus import (  # noqa: E402
+    append_result,
+    external_load,
+    parse_pin_cores,
+    pin_command,
+    rotation,
+    wait_for_quiet,
+)
+from corpus_bench import PhaseFailure, Runner, STANLI_COMPILE, parse_timing  # noqa: E402
+from corpus_inventory import corpus_cases, materialize_data  # noqa: E402
+from tools.hillclimb.scorecard import compute_family_metrics  # noqa: E402
+
+DEFAULT_ARMS = [
+    "jit",
+    "block_loops",
+    "inline_stdlib",
+    "vectorize_loops",
+    "loop_data_hoist",
+    "fused_glm",
+    "algebra",
+    "fold_target_terms",
+    "hoist_inv_div",
+    "hoist_unary_gather",
+    "partition_selects",
+    "reroll_densities",
+    "loop_data_tables",
+    "small_matrix",
+    "sroa",
+    "unique_rows",
+    "remat_tape",
+    "sparse_mv",
+    "row_panel",
+    "avx2",
+]
+
+# Own-pass source files (relative to repo root), kept distinct from shared
+# libs/veclift core infrastructure.
+ARM_OWN_FILES = {
+    "jit": ["runtime/src/jit_veclift.cpp", "runtime/src/jit_veclift_ops.cpp",
+            "runtime/src/jit_veclift_vec.cpp", "runtime/src/jit_veclift_block.cpp",
+            "runtime/src/jit_veclift_emit.hpp"],
+    "block_loops": ["runtime/src/stanlir_block_plan.cpp",
+                    "runtime/include/stanli/stanlir_block_plan.hpp"],
+    "inline_stdlib": ["runtime/src/stanlir_stdlib_inline.cpp"],
+    "vectorize_loops": ["runtime/src/stanlir_pass_loops.cpp"],
+    "loop_data_hoist": ["runtime/src/stanlir_pass_data.cpp"],
+    "partition_selects": ["runtime/src/stanlir_pass_data.cpp"],
+    "fold_target_terms": ["runtime/src/stanlir_pass_data.cpp"],
+    "hoist_inv_div": ["runtime/src/stanlir_pass_loops.cpp"],
+    "hoist_unary_gather": ["runtime/src/stanlir_pass_algebra.cpp"],
+    "fused_glm": ["runtime/src/stanlir_fuse_glm.cpp",
+                  "runtime/kernels/fused_glm_gather.cpp"],
+    "algebra": ["runtime/src/stanlir_pass_algebra.cpp"],
+    "reroll_densities": ["runtime/src/stanlir_reroll.cpp"],
+    "loop_data_tables": ["runtime/src/stanlir_loop_tables.cpp"],
+    "small_matrix": ["runtime/src/stanlir_small_matrix.cpp"],
+    "sroa": ["runtime/src/stanlir_pass_sroa.cpp"],
+    "unique_rows": ["runtime/src/stanlir_unique_row.cpp"],
+    "remat_tape": ["runtime/src/stanlir_ad.cpp"],
+    "sparse_mv": ["runtime/src/stanlir_sparse_mv.cpp"],
+    "row_panel": ["runtime/src/stanlir_row_panel.cpp",
+                  "runtime/kernels/row_panel.cpp"],
+    "avx2": ["runtime/kernels/avx2_dispatch_kernels.cpp",
+             "runtime/include/stanli/avx2_dispatch.hpp"],
+}
+
+SHARED_VECLIFT_FILES = sorted(
+    str(p.relative_to(REPO))
+    for p in (REPO / "libs/veclift").rglob("*")
+    if p.is_file() and p.suffix in {".hpp", ".cpp"}
+)
+
+
+def count_lines(rel_paths):
+    total = 0
+    for rel in rel_paths:
+        p = REPO / rel
+        if p.exists():
+            with p.open("rb") as fh:
+                total += sum(1 for _ in fh)
+    return total
+
+
+def geomean(vals):
+    pos = [v for v in vals if v > 0.0 and math.isfinite(v)]
+    if not pos:
+        return float("nan")
+    return math.exp(sum(math.log(v) for v in pos) / len(pos))
+
+
+def summarize_arm(arm, records):
+    ok_rows = []
+    n_fail = 0
+    n_timeout = 0
+    for rec in records:
+        base_s = rec.get("samples", {}).get("base", [])
+        abl_s = rec.get("samples", {}).get(arm, [])
+        if rec.get("timed_out"):
+            n_timeout += 1
+            continue
+        if not base_s or not abl_s:
+            n_fail += 1
+            continue
+        base_ms = statistics.median(base_s) / 1e6
+        abl_ms = statistics.median(abl_s) / 1e6
+        if base_ms <= 0.0 or abl_ms <= 0.0:
+            n_fail += 1
+            continue
+        ok_rows.append(
+            dict(
+                model=rec["model"],
+                base_ms=base_ms,
+                cand_ms=abl_ms,
+                ratio=abl_ms / base_ms,
+                delta_pct=(abl_ms / base_ms - 1.0) * 100.0,
+            )
+        )
+
+    ratios = [r["ratio"] for r in ok_rows]
+    all_gm = geomean(ratios)
+    helped_gt5 = sum(1 for x in ratios if x > 1.05)
+    helped_gt20 = sum(1 for x in ratios if x > 1.20)
+    helped_gt2x = sum(1 for x in ratios if x > 2.0)
+    regressed_lt95 = sum(1 for x in ratios if x < 0.95)
+    regressed_lt80 = sum(1 for x in ratios if x < 0.80)
+
+    legacy_base_s = sum(r["base_ms"] for r in ok_rows) / 1000.0
+    legacy_abl_s = sum(r["cand_ms"] for r in ok_rows) / 1000.0
+    legacy_saved_s = legacy_abl_s - legacy_base_s
+    legacy_saved_pct = (
+        100.0 * legacy_saved_s / legacy_abl_s if legacy_abl_s > 0 else 0.0
+    )
+
+    fam_metrics = compute_family_metrics(ok_rows) if ok_rows else {}
+    fam_gm = (
+        1.0 + fam_metrics["family_geomean_pct"] / 100.0
+        if fam_metrics.get("family_geomean_pct") is not None
+        else float("nan")
+    )
+    eff_pct = fam_metrics.get("effective_total_delta_pct")
+
+    top3 = sorted(ok_rows, key=lambda r: r["ratio"], reverse=True)[:3]
+    own_loc = count_lines(ARM_OWN_FILES.get(arm, []))
+    return dict(
+        arm=arm,
+        own_loc=own_loc,
+        own_files=ARM_OWN_FILES.get(arm, []),
+        n_ok=len(ok_rows),
+        n_fail=n_fail,
+        n_timeout=n_timeout,
+        all_gm_ratio=all_gm,
+        all_gm_pct=(all_gm - 1.0) * 100.0 if math.isfinite(all_gm) else None,
+        fam_gm_ratio=fam_gm,
+        fam_gm_pct=fam_metrics.get("family_geomean_pct"),
+        eff_total_pct=eff_pct,
+        capped_families=fam_metrics.get("capped_families", []),
+        legacy_saved_s=legacy_saved_s,
+        legacy_saved_pct=legacy_saved_pct,
+        helped_gt5=helped_gt5,
+        helped_gt20=helped_gt20,
+        helped_gt2x=helped_gt2x,
+        regressed_lt95=regressed_lt95,
+        regressed_lt80=regressed_lt80,
+        top3=[
+            dict(model=r["model"], ratio=round(r["ratio"], 3)) for r in top3
+        ],
+    )
+
+
+def run_ablation_arm(
+    *,
+    arm,
+    binary,
+    selected,
+    cases,
+    out_path,
+    work,
+    runner,
+    rounds,
+    warmup_ms,
+    measure_ms,
+    timeout,
+    load_limit,
+    pin_cores,
+    taskset_path,
+):
+    done = set()
+    if out_path.exists():
+        with out_path.open() as fh:
+            done = {json.loads(line)["model"] for line in fh if line.strip()}
+    pending = [(i, name) for i, name in enumerate(selected) if name not in done]
+    pauses = []
+    lock = threading.Lock()
+    active_lock = threading.Lock()
+    active = [0]
+    stop_event = threading.Event()
+    errors = []
+
+    def run_one(index, name, core_id):
+        case = cases[name]
+        rec = dict(
+            model=name,
+            arm=arm,
+            core=core_id,
+            samples={"base": [], arm: []},
+            order=[],
+            timed_out=False,
+            errors={},
+        )
+        mir_path = work / f"{name}.sexp"
+        data_path = work / f"{name}.json"
+        if not data_path.exists():
+            case_dir = work / name
+            case_dir.mkdir(exist_ok=True)
+            shutil.copyfile(materialize_data(case, case_dir), data_path)
+        if not mir_path.exists():
+            source_path = work / f"{name}.stan"
+            source_path.write_bytes(case.source.read_bytes())
+            runner.require(
+                f"{name}/mir",
+                pin_command(
+                    [str(STANLI_COMPILE), "--output", str(mir_path),
+                     str(source_path)],
+                    core_id,
+                    taskset_path,
+                ),
+                timeout,
+            )
+        names = ["base", arm]
+        for r in range(rounds):
+            wait_for_quiet(
+                load_limit,
+                pauses,
+                active_workers_fn=lambda: active[0],
+                log_lock=lock,
+                stop_event=stop_event,
+            )
+            order = rotation(names, r)
+            rec["order"].append(order)
+            for tag in order:
+                cmd = [
+                    str(binary),
+                    str(mir_path),
+                    str(data_path),
+                    "--timed",
+                    "--warmup-ms",
+                    str(warmup_ms),
+                    "--measure-ms",
+                    str(measure_ms),
+                    "--points",
+                    "1",
+                ]
+                if tag != "base":
+                    cmd.extend(["--ablate-pass", arm])
+                cmd = pin_command(cmd, core_id, taskset_path)
+                try:
+                    with active_lock:
+                        active[0] += 1
+                    event = runner.require(
+                        f"{name}/gradient/{r}/{tag}",
+                        cmd,
+                        timeout,
+                    )
+                    timing = parse_timing(
+                        runner.text(event), warmup_ms, measure_ms, 1
+                    )
+                    point = timing["points"][0]
+                    ns = point["elapsed_ns"] / point["iterations"]
+                    rec["samples"][tag].append(float(ns))
+                except (PhaseFailure, ValueError) as exc:
+                    if "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
+                        rec["timed_out"] = True
+                    rec["errors"][tag] = str(exc)
+                finally:
+                    with active_lock:
+                        active[0] -= 1
+        append_result(out_path, rec, lock=lock)
+
+    if not pin_cores:
+        for index, name in pending:
+            run_one(index, name, None)
+    else:
+        q = queue.Queue()
+        for item in pending:
+            q.put(item)
+
+        def worker(core_id):
+            while not stop_event.is_set():
+                try:
+                    index, name = q.get_nowait()
+                except queue.Empty:
+                    return
+                try:
+                    run_one(index, name, core_id)
+                except Exception as exc:
+                    with lock:
+                        errors.append((core_id, name, exc))
+                    stop_event.set()
+                finally:
+                    q.task_done()
+
+        threads = [
+            threading.Thread(target=worker, args=(cid,), daemon=True)
+            for cid in pin_cores
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors:
+            cid, name, exc = errors[0]
+            raise RuntimeError(f"worker core {cid} failed on {name}: {exc}") from exc
+
+    records = []
+    if out_path.exists():
+        with out_path.open() as fh:
+            records = [json.loads(line) for line in fh if line.strip()]
+    return records
+
+
+def format_markdown(summaries, shared_veclift_loc):
+    lines = [
+        f"Shared `libs/veclift/` core (excluded from per-pass own LOC): **{shared_veclift_loc}** LOC.",
+        "",
+        "| Arm | Own LOC | OK/Fail/TO | All GM | Fam GM | v3 Eff % | 409 Saved (s / %) | Helped (>5/>20/>2x) | Regr (<0.95/<0.80) | Top 3 (`off/on`) |",
+        "|---|---:|---|---:|---:|---:|---:|---|---|---|",
+    ]
+    for s in sorted(
+        summaries,
+        key=lambda x: x["all_gm_ratio"] if math.isfinite(x["all_gm_ratio"]) else 0.0,
+        reverse=True,
+    ):
+        top3 = ", ".join(f"{t['model']} {t['ratio']:.2f}x" for t in s["top3"])
+        eff = f"{s['eff_total_pct']:+.2f}%" if s["eff_total_pct"] is not None else "n/a"
+        fam_gm = f"{s['fam_gm_ratio']:.3f}x" if math.isfinite(s["fam_gm_ratio"]) else "n/a"
+        all_gm = f"{s['all_gm_ratio']:.3f}x" if math.isfinite(s["all_gm_ratio"]) else "n/a"
+        lines.append(
+            f"| `{s['arm']}` | {s['own_loc']} | {s['n_ok']}/{s['n_fail']}/{s['n_timeout']} "
+            f"| {all_gm} | {fam_gm} | {eff} "
+            f"| {s['legacy_saved_s']:+.1f}s ({s['legacy_saved_pct']:+.1f}%) "
+            f"| {s['helped_gt5']}/{s['helped_gt20']}/{s['helped_gt2x']} "
+            f"| {s['regressed_lt95']}/{s['regressed_lt80']} | {top3} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("pdb", type=pathlib.Path)
+    ap.add_argument("out_dir", type=pathlib.Path)
+    ap.add_argument("--bin", type=pathlib.Path, required=True, help="path to bench_grad")
+    ap.add_argument("--arms", default="", help="comma-separated list (default: all)")
+    ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--warmup-ms", type=int, default=150)
+    ap.add_argument("--measure-ms", type=int, default=200)
+    ap.add_argument("--timeout", type=float, default=30.0)
+    ap.add_argument("--load-limit", type=float, default=3.0)
+    ap.add_argument("--filter", default="")
+    ap.add_argument("--models-limit", type=int, default=0)
+    ap.add_argument("--pin-cores", default=None, metavar="CORES")
+    args = ap.parse_args()
+
+    binary = args.bin.resolve()
+    arms = (
+        [a.strip() for a in args.arms.split(",") if a.strip()]
+        if args.arms
+        else list(DEFAULT_ARMS)
+    )
+    pin_cores = parse_pin_cores(args.pin_cores) if args.pin_cores else None
+    taskset_path = shutil.which("taskset") if pin_cores else None
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    work = args.out_dir / "work"
+    work.mkdir(exist_ok=True)
+    cases = corpus_cases(args.pdb, "all")
+    selected = [n for n in sorted(cases) if args.filter in n]
+    if args.models_limit:
+        selected = selected[: args.models_limit]
+
+    runner = Runner(args.out_dir)
+    shared_veclift_loc = count_lines(SHARED_VECLIFT_FILES)
+    manifest = dict(
+        binary=str(binary),
+        binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+        arms=arms,
+        n_models=len(selected),
+        rounds=args.rounds,
+        warmup_ms=args.warmup_ms,
+        measure_ms=args.measure_ms,
+        pin_cores=pin_cores,
+        shared_veclift_loc=shared_veclift_loc,
+        started=time.ctime(),
+    )
+    (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
+
+    summaries = []
+    for arm in arms:
+        print(f"=== ablate_roi: {arm} ({len(selected)} models, {args.rounds}r) ===", flush=True)
+        out_path = args.out_dir / f"{arm}.jsonl"
+        records = run_ablation_arm(
+            arm=arm,
+            binary=binary,
+            selected=selected,
+            cases=cases,
+            out_path=out_path,
+            work=work,
+            runner=runner,
+            rounds=args.rounds,
+            warmup_ms=args.warmup_ms,
+            measure_ms=args.measure_ms,
+            timeout=args.timeout,
+            load_limit=args.load_limit,
+            pin_cores=pin_cores,
+            taskset_path=taskset_path,
+        )
+        summaries.append(summarize_arm(arm, records))
+
+    md = format_markdown(summaries, shared_veclift_loc)
+    (args.out_dir / "summary.json").write_text(
+        json.dumps(
+            dict(shared_veclift_loc=shared_veclift_loc, arms=summaries),
+            indent=2,
+        )
+    )
+    (args.out_dir / "summary.md").write_text(md)
+    print(md, flush=True)
+
+
+if __name__ == "__main__":
+    main()
