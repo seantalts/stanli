@@ -89,6 +89,34 @@ void diag_multiply_bwd(KernelCtx& ctx) {
         m_adj[j * rows + i] += (pre ? v[i] : v[j]) * g[j * rows + i];
 }
 
+// ---- symmetrize_from_lower_tri(M) -----------------------------------------
+// Copies the lower triangle of a square matrix onto its upper triangle;
+// backward folds symmetric adjoints onto the lower triangle and diagonal.
+void symmetrize_from_lower_tri_fwd(KernelCtx& ctx) {
+  const int64_t n = ctx.idata[0];
+  MapM out(ctx.out.data, n, n);
+  CMapM m(ctx.in[0].data, n, n);
+  for (int64_t j = 0; j < n; ++j) {
+    out(j, j) = m(j, j);
+    for (int64_t i = j + 1; i < n; ++i) {
+      const double v = m(i, j);
+      out(i, j) = v;
+      out(j, i) = v;
+    }
+  }
+}
+void symmetrize_from_lower_tri_bwd(KernelCtx& ctx) {
+  if (!ctx.in_adj[0].data) return;
+  const int64_t n = ctx.idata[0];
+  const double* g = ctx.out_adj_vec.data;
+  double* a = ctx.in_adj[0].data;
+  for (int64_t j = 0; j < n; ++j) {
+    a[j * n + j] += g[j * n + j];
+    for (int64_t i = j + 1; i < n; ++i)
+      a[j * n + i] += g[j * n + i] + g[i * n + j];
+  }
+}
+
 void add_diag_fwd(KernelCtx& ctx) {
   const int64_t rows = ctx.idata[0], cols = ctx.idata[1];
   MapM out(ctx.out.data, rows, cols);
@@ -334,10 +362,15 @@ void register_matrix_kernels() {
                          backward_reads_bilinear});
   register_kernel(OP_TRANSPOSE, Kernel{transpose_fwd, transpose_bwd, nullptr,
                                        nullptr, backward_reads_none});
+  register_kernel(
+      OP_SYMMETRIZE_FROM_LOWER_TRI,
+      Kernel{symmetrize_from_lower_tri_fwd, symmetrize_from_lower_tri_bwd,
+             nullptr, nullptr, backward_reads_none});
   register_solve_kernels();
   register_matrix_product_kernels();
   register_matrix_factor_kernels();
   register_matrix_spectral_kernels();
+  register_matrix_lyapunov_kernels();
   register_matrix_gp_kernels();
   register_matrix_mvn_kernels();
   register_matrix_ordered_kernels();

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "description": "Explicit allowlist for stanc3_good models whose CmdStan reference outcome is no_data. Fails loudly if any new no_data model appears or any entry becomes stale.",
+  "models": {
+    "code-gen/laplace_neg_binomial_2_log.stan": "CmdStan 2.40 stanc predates this Laplace overload; higher-order Laplace not yet supported in stanli.",
+    "code-gen/laplace_nested_tuple.stan": "CmdStan 2.40 stanc predates nested-tuple Laplace overload; higher-order Laplace not yet supported in stanli.",
+    "compiler-optimizations/autovectorizer/not_vectorizable/target_lp_expression_call_blocks_density_widening.stan": "CmdStan 2.40 C++ compilation failed on this test fixture.",
+    "compiler-optimizations/autovectorizer/profile_block_write_then_read_hoists.stan": "CmdStan 2.40 stanc rejected this newer stanc3 fixture syntax.",
+    "fun-return-typ5.stan": "CmdStan 2.40 stanc rejected return-type checking edge case in this fixture.",
+    "function-signatures/math/matrix/diag_matrix.stan": "CmdStan 2.40 predates diag_matrix(row_vector).",
+    "function-signatures/math/matrix/solve_lyapunov.stan": "CmdStan 2.40 predates solve_lyapunov; now supported natively in stanli via OP_SOLVE_LYAPUNOV.",
+    "function-signatures/math/matrix/solve_sylvester.stan": "CmdStan 2.40 predates solve_sylvester; complex Sylvester solver not yet implemented.",
+    "function-signatures/math/matrix/zip_index.stan": "CmdStan 2.40 predates zip_index; now supported natively in stanli via bounds-checked gather loop.",
+    "lang/good_annotations.stan": "CmdStan 2.40 stanc predates @annotation syntax.",
+    "warning/unknown_annotation.stan": "CmdStan 2.40 stanc predates @annotation syntax."
+  }
+}

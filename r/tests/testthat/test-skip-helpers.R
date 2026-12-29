@@ -17,3 +17,19 @@ test_that("a runtime bundled into the package skips the user-cache tests", {
                         .package = "stanli")
   expect_no_condition(skip_if_runtime_bundled())
 })
+
+test_that("STANLI_REQUIRE_JS=1 turns a missing JS compiler into a failure", {
+  old <- Sys.getenv("STANLI_REQUIRE_JS", unset = NA)
+  on.exit(if (is.na(old)) Sys.unsetenv("STANLI_REQUIRE_JS")
+          else Sys.setenv(STANLI_REQUIRE_JS = old))
+  Sys.unsetenv("STANLI_REQUIRE_JS")
+  expect_condition(skip_without_js_compiler(engines = character(), js_path = ""),
+                   class = "skip")
+  expect_condition(skip_without_js_compiler(engines = "V8", js_path = ""),
+                   class = "skip")
+  Sys.setenv(STANLI_REQUIRE_JS = "1")
+  expect_error(skip_without_js_compiler(engines = character(), js_path = ""),
+               "STANLI_REQUIRE_JS")
+  expect_error(skip_without_js_compiler(engines = "V8", js_path = ""),
+               "STANLI_REQUIRE_JS")
+})

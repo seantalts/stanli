@@ -899,6 +899,20 @@ void check_digamma_and_specials() {
   expect_true("lbeta_unchecked scaled rel err < 1e-13",
               worst_lbeta_abs < 1e-13);
 
+  // Verify Stirling cutoff band [7.5, 11.0] matches Stan Math closely (guards
+  // beta_binomial_lpmf differences near alpha/beta in [8, 10)).
+  uint64_t worst_lbeta_band = 0;
+  for (double a = 7.5; a <= 11.0; a += 0.25) {
+    for (double b = 7.5; b <= 11.0; b += 0.25) {
+      const double got = lbeta_unchecked_scalar(a, b);
+      const double want = stan::math::lbeta(a, b);
+      worst_lbeta_band = std::max(worst_lbeta_band, ulps(got, want));
+    }
+  }
+  print_ulp_measure(kTest, "lbeta_unchecked [7.5,11] vs Stan Math",
+                    (double)worst_lbeta_band, 8);
+  expect_true("lbeta_unchecked [7.5,11] within 8 ulp", worst_lbeta_band <= 8);
+
   // Phi_unchecked_scalar vs stan::math::Phi.
   // Skip [-5.0, -1.0) where stan::math::Phi uses 0.5*(1 + erf(x/sqrt(2))) and
   // loses up to ~20 bits to cancellation; 0.5*erfc(-x/sqrt(2)) has <= 2 ULP.

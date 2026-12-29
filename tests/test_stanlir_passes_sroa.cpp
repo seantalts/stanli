@@ -1651,10 +1651,12 @@ void test_local_short_lse_dead_drop_chain() {
                     const auto inner = b.for_loop(
                         i32(b, 0), i32(b, 2), {mc[0]},
                         [&](ValueId i, const std::vector<ValueId>& ic) {
-                          const ValueId idx = add(b,
-                                                  add(b, mul(b, t, i32(b, 9)),
-                                                      mul(b, j, i32(b, 3))),
-                                                  i);
+                          const ValueId idx = b.binary(
+                              BinaryOp::IAdd,
+                              b.binary(BinaryOp::IAdd,
+                                       b.binary(BinaryOp::IMul, t, i32(b, 9)),
+                                       b.binary(BinaryOp::IMul, j, i32(b, 3))),
+                              i);
                           const ValueId prev = b.extract(mc[1], {idx});
                           const ValueId term =
                               add(b, prev,
@@ -1665,7 +1667,9 @@ void test_local_short_lse_dead_drop_chain() {
                               b.insert(ic[0], {i}, term)};
                         });
                     const ValueId lse = b.reduce(ReduceOp::LogSumExp, inner[0]);
-                    const ValueId out_idx = add(b, mul(b, t, i32(b, 3)), j);
+                    const ValueId out_idx =
+                        b.binary(BinaryOp::IAdd,
+                                 b.binary(BinaryOp::IMul, t, i32(b, 3)), j);
                     return std::vector<ValueId>{
                         inner[0], b.insert(mc[1], {out_idx}, lse)};
                   });

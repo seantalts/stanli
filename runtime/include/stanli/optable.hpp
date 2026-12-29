@@ -55,6 +55,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_ORDERED_LOGISTIC_GLM_LPMF)     \
   X(OP_NORMAL_ID_GLM_LPDF)            \
   X(OP_TRANSPOSE)                     \
+  X(OP_SYMMETRIZE_FROM_LOWER_TRI)     \
   X(OP_ALGEBRA_SOLVER)                \
   X(OP_QUADRATURE)                    \
   X(OP_ODE)                           \
@@ -112,6 +113,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_RUNTIME_INT_DENSITY)           \
   X(OP_PROD_VEC)                      \
   X(OP_MATRIX_EXP)                    \
+  X(OP_SOLVE_LYAPUNOV)                \
   X(OP_QUAD_FORM_SYM)                 \
   X(OP_INVERSE)                       \
   X(OP_INVERSE_SPD)                   \

@@ -1047,6 +1047,7 @@ BuiltinMatrixMap builtin_matrix_map(
   switch (op) {
     case M::CholeskyDecompose:
     case M::MatrixExp:
+    case M::SymmetrizeFromLowerTri:
     case M::Inverse:
     case M::InverseSpd:
     case M::EigenvectorsSym:
@@ -1183,6 +1184,17 @@ BuiltinMatrixMap builtin_matrix_map(
       for (const BuiltinArgumentShape& part : map.parts)
         total += part.storage_size;
       map.result = vec_s(total);
+      return map;
+    }
+    case M::SolveLyapunov: {
+      const int64_t n = req_sq(a);
+      const auto [cr, cc] = req_mat(shapes[1]);
+      if (cr != n || cc != n)
+        throw std::invalid_argument(
+            "solve_lyapunov: C must have the same dimensions as A");
+      map.idata = {n};
+      map.active_variant = kMatrixActiveForward;
+      map.result = mat_s(n, n);
       return map;
     }
     case M::MatrixExpMultiply:

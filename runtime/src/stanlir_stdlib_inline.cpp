@@ -529,7 +529,7 @@ bool cond_proves_vec_abs_bounded(const Module& m,
                cop, [&](ValueId v) { return is_i32_val(v, 0); }, &bad_v) &&
            def_op(bad_v, &fop) &&
            match_accum_loop(
-               fop, [&](ValueId v) { return is_i32_val(v, 0); }, BinaryOp::Add,
+               fop, [&](ValueId v) { return is_i32_val(v, 0); }, BinaryOp::IAdd,
                &iv, &step_v) &&
            def_op(step_v, &sel_op) && sel_op.kind == OpKind::Select &&
            sel_op.n_in == 3 && is_i32_val(m.in(sel_op, 1), 0) &&

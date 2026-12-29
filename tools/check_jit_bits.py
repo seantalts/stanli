@@ -119,6 +119,47 @@ def fixture_cases():
     return cases, skipped
 
 
+def check_skipped_inline_allowlist(expected):
+    """Fail loudly if any skipped inline-data MIR fixture is neither
+    referenced by a C++/Python test nor listed in skipped_inline_allowlist,
+    or if an allowlist entry is stale."""
+    skipped = []
+    for mir in sorted(FIXTURES.glob("*.mir")):
+        data = fixture_data(mir)
+        if (data is None or _is_empty_json(data)) and needs_inline_data(mir):
+            skipped.append(mir.stem)
+    corpus_text = "\n".join(
+        p.read_text(errors="ignore")
+        for base in (REPO / "tests", REPO / "tools")
+        for p in base.glob("*.cpp")
+    ) + "\n" + "\n".join(
+        p.read_text(errors="ignore")
+        for base in (REPO / "tests", REPO / "tools")
+        for p in base.glob("*.hpp")
+    ) + "\n" + "\n".join(
+        p.read_text(errors="ignore")
+        for base in (REPO / "tests", REPO / "tools")
+        for p in base.glob("*.py")
+        if p.name != "check_jit_bits.py"
+    )
+    unreferenced = {s for s in skipped if s not in corpus_text}
+    allowed = set(expected.get("skipped_inline_allowlist", []))
+    unexpected = sorted(unreferenced - allowed)
+    if unexpected:
+        return (
+            "unreferenced skipped inline-data MIR fixtures (wire them, delete "
+            "them, or record in skipped_inline_allowlist): "
+            + ", ".join(unexpected)
+        )
+    stale = sorted(allowed - unreferenced)
+    if stale:
+        return (
+            "stale skipped_inline_allowlist entries (now referenced, populated, "
+            "or deleted): " + ", ".join(stale)
+        )
+    return None
+
+
 POINTS = "0,1,2,3,4"
 SWITCHES = ("STANLI_DISABLE_JIT", "STANLI_JIT_FORCE", "STANLI_JIT_STATS",
             "STANLI_JIT_SYNC")
@@ -335,6 +376,10 @@ def main():
                      if k.startswith("fixtures/") and k not in fixtures)
     if unknown:
         sys.exit(f"check_jit_bits_expected.json names no fixture {unknown}")
+    if not a.no_fixtures and not a.models:
+        skip_err = check_skipped_inline_allowlist(expected)
+        if skip_err:
+            sys.exit(skip_err)
     names = sorted(cases)[i::n]
     cpus = (sorted(os.sched_getaffinity(0))
             if hasattr(os, "sched_setaffinity") else [None])

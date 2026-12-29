@@ -3003,7 +3003,7 @@ ValueId emit_vec_abs_bound_check(Module& m, ValueId v, double bound,
       ps_emit_val_op(m, bops, i1_t, OpKind::Cmp, (uint16_t)cmp, {av, c_bound});
   const ValueId nxt =
       count_i32 ? ps_emit_val_op(
-                      m, bops, i32_t, OpKind::Binary, (uint16_t)BinaryOp::Add,
+                      m, bops, i32_t, OpKind::Binary, (uint16_t)BinaryOp::IAdd,
                       {acc, ps_emit_val_op(m, bops, i32_t, OpKind::Select, 0,
                                            {in_range, c_lo, c_one})})
                 : ps_emit_val_op(m, bops, i1_t, OpKind::Binary,

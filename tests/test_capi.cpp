@@ -9296,6 +9296,14 @@ void test_capi_null_handle_matrix() {
   }
 }
 
+static void test_accelerated_kernels_api() {
+  const int first = stanli_accelerated_kernels();
+  const int second = stanli_accelerated_kernels();
+  expect_true("stanli_accelerated_kernels returns boolean 0 or 1",
+              first == 0 || first == 1);
+  expect_true("stanli_accelerated_kernels is deterministic", first == second);
+}
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -9416,6 +9424,7 @@ int main() {
   test_cran_limit_cores_parser();
   test_abi9_struct_size_has_print_and_grad();
   test_capi_null_handle_matrix();
+  test_accelerated_kernels_api();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;

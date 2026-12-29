@@ -4427,6 +4427,99 @@ model {
             j < 3 ? 2.0 : 0.0, 1e-12);
   }
 }
+
+void test_parity_builtins_source() {
+  const std::string code = R"(
+data {
+  int<lower=0> N;
+  array[N] int r;
+  array[N] int c;
+  int a;
+  int b;
+}
+parameters {
+  matrix[3, 3] M;
+}
+model {
+  matrix[3, 3] S = symmetrize_from_lower_tri(M);
+  matrix[3, 3] W = [[1.0, 2.0, 3.0],
+                    [5.0, 7.0, 11.0],
+                    [13.0, 17.0, 19.0]];
+  target += sum(W .* S);
+  vector[N] z = zip_index(M, r, c);
+  for (i in 1:N) target += (i + 0.5) * z[i];
+  target += modulus(a, b) + modulus(-7, 3) + modulus(12, 4);
+}
+generated quantities {
+  matrix[2, 2] Mu = [[0.1, -0.2], [0.3, 0.4]];
+  matrix[2, 2] Om = [[2.0, 0.3], [0.3, 1.5]];
+  matrix[2, 2] draw_mn = matrix_normal_prec_rng(Mu, Om, Om);
+  vector[2] draw_mvn = multi_normal_prec_rng([0.5, -0.5]', Om);
+}
+)";
+  const std::vector<double> q = {1.0, 2.0,   3.0,   100.0, 4.0,
+                                 5.0, 200.0, 300.0, 6.0};
+  const double want_lp =
+      (1.0 * 1.0 + 2.0 * 2.0 + 3.0 * 3.0 + 5.0 * 2.0 + 7.0 * 4.0 + 11.0 * 5.0 +
+       13.0 * 3.0 + 17.0 * 5.0 + 19.0 * 6.0) +
+      (1.5 * 100.0 + 2.5 * 3.0 + 3.5 * 4.0 + 4.5 * 3.0) + (2.0 - 1.0 + 0.0);
+  const std::vector<double> want_grad = {1.0,  7.0, 23.0, 1.5, 10.5,
+                                         28.0, 0.0, 0.0,  19.0};
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("parity_builtins") + (native ? " (native)" : " (interp)");
+    const SourceRun r = run_source(
+        "parity_builtins", code,
+        R"({"N":4,"r":[1,3,2,3],"c":[2,1,2,1],"a":17,"b":5})", q, native != 0);
+    expect_true(tag + ": ok: " + r.error, r.error.empty());
+    close(tag + ": lp", r.lp, want_lp, 1e-12);
+    for (size_t j = 0; j < want_grad.size(); ++j)
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], want_grad[j],
+            1e-12);
+    const SourceRun empty =
+        run_source("parity_builtins_empty", code,
+                   R"({"N":0,"r":[],"c":[],"a":17,"b":5})", q, native != 0);
+    expect_true(tag + " empty: ok: " + empty.error, empty.error.empty());
+    const SourceRun oob_r =
+        run_source("parity_builtins_oob_r", code,
+                   R"({"N":1,"r":[4],"c":[1],"a":17,"b":5})", q, native != 0);
+    expect_true(tag + " oob_r rejects", !oob_r.error.empty());
+    const SourceRun oob_c =
+        run_source("parity_builtins_oob_c", code,
+                   R"({"N":1,"r":[1],"c":[0],"a":17,"b":5})", q, native != 0);
+    expect_true(tag + " oob_c rejects", !oob_c.error.empty());
+    const SourceRun mod0 =
+        run_source("parity_builtins_mod0", code,
+                   R"({"N":0,"r":[],"c":[],"a":5,"b":0})", q, native != 0);
+    expect_true(tag + " mod0 rejects", !mod0.error.empty());
+  }
+  const SourceRun mm = run_source(
+      "parity_builtins_mm",
+      "data { array[2] int r; array[3] int c; } parameters { matrix[2,2] M; } "
+      "model { target += sum(zip_index(M, r, c)); }",
+      R"({"r":[1,2],"c":[1,2,1]})", {1, 2, 3, 4}, false);
+  expect_true("parity_builtins zip_index mismatch rejects", !mm.error.empty());
+  bool ns_rejected = false;
+  try {
+    const SourceRun ns =
+        run_source("parity_builtins_ns",
+                   "parameters { matrix[2,3] M; } model { target += "
+                   "sum(symmetrize_from_lower_tri(M)); }",
+                   "{}", {1, 2, 3, 4, 5, 6}, false);
+    ns_rejected = !ns.error.empty();
+  } catch (const std::exception&) {
+    ns_rejected = true;
+  }
+  expect_true("parity_builtins non-square symmetrize rejects", ns_rejected);
+  const SourceRun z0 =
+      run_source("parity_builtins_z0",
+                 "parameters { matrix[0,0] M; } model { target += "
+                 "sum(symmetrize_from_lower_tri(M)); }",
+                 "{}", {}, false);
+  expect_true("parity_builtins 0x0 symmetrize ok: " + z0.error,
+              z0.error.empty());
+}
 #endif
 
 void test_log_sum_exp_nan() {
@@ -5797,6 +5890,7 @@ int main() {
       {"tuple_return_udf_source", test_tuple_return_udf_source},
       {"bounded_rowvec_vec_matmul_source",
        test_bounded_rowvec_vec_matmul_source},
+      {"parity_builtins_source", test_parity_builtins_source},
 #endif
       {"log_sum_exp_nan", test_log_sum_exp_nan},
       {"slice_assign_in_place", test_slice_assign_in_place},

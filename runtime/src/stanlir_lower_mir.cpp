@@ -7165,10 +7165,16 @@ Lowerer::Selection Lowerer::select(const Val& base, const vector<Expr>& idx,
       const size_t q = (size_t)dyn_slot[a];
       // (values[j] - 1) * stride for each cell's position j.
       ValueId t = b_.gather(dyn_values[q], b_.constant_ivec(dyn_of_cell[q]));
-      t = b_.binary(BinaryOp::Sub, t, b_.constant(1.0));
-      if (stride[a] != 1)
-        t = b_.binary(BinaryOp::Mul, t, b_.constant((double)stride[a]));
-      t = to_i32(b_, t);
+      if (m_.type(t).elem == Elem::I32) {
+        t = b_.binary(BinaryOp::ISub, t, c1());
+        if (stride[a] != 1)
+          t = b_.binary(BinaryOp::IMul, t, b_.constant_i32((int32_t)stride[a]));
+      } else {
+        t = b_.binary(BinaryOp::Sub, t, b_.constant(1.0));
+        if (stride[a] != 1)
+          t = b_.binary(BinaryOp::Mul, t, b_.constant((double)stride[a]));
+        t = to_i32(b_, t);
+      }
       sel.cell_shift =
           sel.cell_shift.valid() ? i32_add(b_, sel.cell_shift, t) : t;
     }
@@ -12853,6 +12859,43 @@ Val Lowerer::call(const Expr& e) {
         b_.emit1(OpKind::Ternary, (uint16_t)TernaryOp::LogMix, {x, y, z}, ty));
   }
 
+  if (e.name == "zip_index" && e.args.size() == 3) {
+    const Val mat = to_real(expr(e.args[0]));
+    const Val ri = expr(e.args[1]);
+    const Val ci = expr(e.args[2]);
+    if (mat.kind != ViewKind::Matrix || ri.kind != ViewKind::Array ||
+        ri.dims.size() != 1 || !ri.is_int || ci.kind != ViewKind::Array ||
+        ci.dims.size() != 1 || !ci.is_int)
+      refuse_cat("zip_index", ": expected (matrix, array[] int, array[] int)");
+    if (ri.len != ci.len)
+      defer_domain("zip_index: row and column index arrays must match in size");
+    const int64_t n = std::min(ri.len, ci.len);
+    if (n == 0) return as_known_empty(make_vec_val(ViewKind::Vector, 0));
+    const ValueId mv = materialize(mat);
+    const ValueId rv = materialize(ri);
+    const ValueId cv = materialize(ci);
+    const ValueId one = b_.constant_i32(1);
+    const ValueId rows_v = b_.constant_i32((int32_t)mat.rows);
+    const vector<ValueId> loop_out = b_.for_loop(
+        b_.constant_i32(0), b_.constant_i32((int32_t)(n - 1)),
+        {b_.constant_vec(vector<double>((size_t)n, 0.0))},
+        [&](ValueId k, const vector<ValueId>& cur) {
+          const ValueId r1 = b_.check_index(b_.extract(rv, {k}), mat.rows,
+                                            "zip_index row index");
+          const ValueId c1 = b_.check_index(b_.extract(cv, {k}), mat.cols,
+                                            "zip_index col index");
+          const ValueId r0 = b_.binary(BinaryOp::ISub, r1, one);
+          const ValueId c0 = b_.binary(BinaryOp::ISub, c1, one);
+          const ValueId flat = b_.binary(
+              BinaryOp::IAdd, b_.binary(BinaryOp::IMul, c0, rows_v), r0);
+          const ValueId elem = b_.extract(mv, {flat});
+          return vector<ValueId>{b_.insert(cur[0], {k}, elem)};
+        });
+    Val res = make_vec_val(ViewKind::Vector, n);
+    res.v = loop_out[0];
+    return res;
+  }
+
   if (e.args.size() == 2) return call_binary_op(e);
 
   if ((e.name == "csr_extract_w" || e.name == "csr_extract_v" ||
@@ -13666,14 +13709,15 @@ Val Lowerer::call_binary_op(const Expr& e) {
       {"log_sum_exp", BinaryOp::LogSumExp, BinaryOp::LogSumExp},
       {"log_diff_exp", BinaryOp::LogDiffExp, BinaryOp::LogDiffExp},
   };
-  if (e.name == "IntDivide__" || e.name == "Modulo__" ||
+  if (e.name == "IntDivide__" || e.name == "Modulo__" || e.name == "modulus" ||
       (e.name == "Divide__" && a.is_int && b.is_int && a.scalar() &&
        b.scalar())) {
     // Integer operators: stanc types a promoted result as real, but the
     // operation is on the integers, and the promotion comes after.
     if (!a.is_int || !b.is_int) refuse_cat(e.name, " of a real operand");
-    const Val r = elementwise_binary(
-        e.name == "Modulo__" ? BinaryOp::IMod : BinaryOp::IDiv, a, b, 0, true);
+    const bool is_mod = e.name == "Modulo__" || e.name == "modulus";
+    const Val r = elementwise_binary(is_mod ? BinaryOp::IMod : BinaryOp::IDiv,
+                                     a, b, 0, true);
     return integer ? r : to_real(r);
   }
   if (e.name == "Pow__" || e.name == "pow") {

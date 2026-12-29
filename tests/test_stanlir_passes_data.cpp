@@ -1312,6 +1312,51 @@ void test_codex_adversarial_and_edge_cases() {
     }
   }
 
+  // 15b. Failing outer loop nest caps its recording attempt at half the
+  //      remaining budget so its inner loop still records into a table.
+  {
+    std::vector<double> data(20, 0.25);
+    const Prog before = build(
+        [&](Builder& b) {
+          const ValueId th = b.param(Type::vec(1));
+          const ValueId t0 = b.extract(th, {i32(b, 0)});
+          const ValueId d = b.data(Type::vec(20), 0);
+          const auto outer = b.for_loop(
+              i32(b, 0), i32(b, 19), {b.constant(0.0)},
+              [&](ValueId i, const std::vector<ValueId>& oc) {
+                // Keep outer resolved_ high and recorded_ low so it runs until
+                // hitting the recording budget instead of failing the ratio
+                // guard after two trips.
+                ValueId dsum = b.constant(0.0);
+                for (int k = 0; k < 6; ++k) {
+                  const ValueId idx = b.binary(BinaryOp::IAdd, i, i32(b, k));
+                  const ValueId cidx = b.select(
+                      b.cmp(CmpOp::Lt, idx, i32(b, 20)), idx, i32(b, 0));
+                  dsum =
+                      add(b, dsum, b.unary(UnaryOp::Exp, b.extract(d, {cidx})));
+                }
+                const auto inner = b.for_loop(
+                    i32(b, 0), i32(b, 4), {b.constant(0.0)},
+                    [&](ValueId j, const std::vector<ValueId>& ic) {
+                      const ValueId w =
+                          b.unary(UnaryOp::Exp, b.extract(d, {j}));
+                      return std::vector<ValueId>{add(b, ic[0], mul(b, t0, w))};
+                    });
+                return std::vector<ValueId>{
+                    add(b, oc[0], add(b, dsum, inner[0]))};
+              });
+          b.target_add(outer[0]);
+        },
+        data);
+    LoopTableOptions tight;
+    tight.max_evals = 250;
+    PassStats st;
+    const Prog after = recorded(before, nullptr, tight, &st);
+    expect_count("outer budget cap: inner loop still recorded",
+                 st.recorded_loops, 1);
+    check_bits("outer budget cap", before, after, {std::vector<double>{0.7}});
+  }
+
   // 16. Codex R3 Must-Fix #1: long scalar spread (T=8, L=2, T*L=16 >= kMinLen)
   //     through pass_gather_kernels uses OP_GATHER variant 2 (grouped=1 for
   //     loop-local Extract), returning finite [1e308, 0] in interp and JIT.
@@ -2881,7 +2926,7 @@ void test_unified_loop_data_eval() {
           b.for_loop(b.constant_i32(-10), b.constant_i32(9), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
                        const ValueId idx = b.emit1(
-                           OpKind::Binary, (uint16_t)BinaryOp::Add, {iv, ten},
+                           OpKind::Binary, (uint16_t)BinaryOp::IAdd, {iv, ten},
                            Type::scalar(Elem::I32), 0, 0, 0u);
                        const ValueId yi = b.emit1(OpKind::Extract, 0, {y, idx},
                                                   Type::scalar(), 0, 0, 0u);

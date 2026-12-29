@@ -69,9 +69,13 @@ void validate_funapp_arity(const Expr& e) {
     return;
   }
 
-  if (named(e, {"Modulo__", "diag_pre_multiply", "diag_post_multiply",
-                "quad_form_diag"})) {
+  if (named(e, {"Modulo__", "modulus", "diag_pre_multiply",
+                "diag_post_multiply", "quad_form_diag"})) {
     require_arity(e, 2);
+    return;
+  }
+  if (e.name == "zip_index") {
+    require_arity(e, 3);
     return;
   }
   if (named(e, {"PPlus__", "plus", "prod", "categorical_rng", "tcrossprod"})) {

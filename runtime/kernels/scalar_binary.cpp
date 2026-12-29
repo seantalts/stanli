@@ -25,6 +25,7 @@
 // propagates to it. Each rule therefore takes the activity of both sides as
 // template arguments and follows the vv, vd or dv overload.
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/block_math_special.hpp>
 #include <stanli/math_checks.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 #include <stanli/builtin_registry.hpp>
@@ -683,11 +684,12 @@ static bool log_bessel_i_series(double v, double z, double* out_val,
     };
     const double lgam = (v >= 2.0 && v <= 20.0 && v == std::floor(v))
                             ? kLogFact[static_cast<int>(v)]
-                            : std::lgamma(v + 1.0);
-    const double log_s = (log_scale == 0.0)
-                             ? std::log1p(sum_tail)
-                             : std::log(scale + sum_tail) + log_scale;
-    const double val = v * std::log(0.5 * z) - lgam + log_s;
+                            : block_math::lgamma_scalar(v + 1.0);
+    const double log_s =
+        (log_scale == 0.0)
+            ? block_math::log1p_scalar(sum_tail)
+            : block_math::log_scalar(scale + sum_tail) + log_scale;
+    const double val = v * block_math::log_scalar(0.5 * z) - lgam + log_s;
     if (!std::isfinite(val)) return false;
     *out_val = val;
   }

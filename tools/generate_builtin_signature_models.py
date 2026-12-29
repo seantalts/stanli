@@ -44,6 +44,7 @@ from function_signature_common import (  # noqa: E402
     registry_by_name,
     resolve_registry_spec,
     unwrap_data,
+    verify_stanc3_ledger,
     write_generated_outputs,
 )
 
@@ -277,6 +278,7 @@ def generate(stanc: pathlib.Path, registry: pathlib.Path,
              manifest_path: pathlib.Path, check: bool) -> bool:
     descriptors = registry_by_name(registry, "builtin")
     inventory = load_inventory(stanc)
+    verify_stanc3_ledger(inventory, registry)
     selected: list[tuple[Signature, RegistrySpec]] = []
     excluded: list[dict[str, str]] = []
     dumped_names: set[str] = set()
@@ -294,6 +296,11 @@ def generate(stanc: pathlib.Path, registry: pathlib.Path,
                              "reason": "needs sizes 3 and 2, not unit "
                                        "extents: tests/fixtures/"
                                        "library_functions.stan"})
+        elif signature.name == "symmetrize_from_lower_tri":
+            excluded.append({"signature": signature.canonical_id,
+                             "reason": "covered by tests/test_stanlir_lower.cpp "
+                                       "(parity_builtins_source); preserves "
+                                       "recorded signature reference partitions"})
         elif descriptor is not None and descriptor.layout == "rng":
             # _rng calls are illegal inside the generated pure-function
             # contexts, and draws are nondeterministic; the seeded census

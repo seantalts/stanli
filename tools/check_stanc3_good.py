@@ -44,6 +44,7 @@ CORPUS = REPO / "deps" / "stanc3-src" / "test" / "integration" / "good"
 DATA = SUITE / "data.json.gz"
 REFERENCES = SUITE / "references.json.xz"
 LEDGER = SUITE / "ledger.json"
+NO_DATA_ALLOWLIST = SUITE / "no_data_allowlist.json"
 OVERRIDES = SUITE / "overrides.json"
 POINTS = (0, 1, 2, 3, 4)
 MAX_REL = 1e-9
@@ -536,7 +537,22 @@ def replay(models, ctx, jobs, verbose=False, batch=False):
     return failures
 
 
-def inventory_problems(models, refs, ledger, overrides):
+def no_data_problems(refs, allowlist):
+    """Fail loudly on any unlisted or stale no_data model."""
+    actual = {p for p, r in refs["models"].items() if r.get("outcome") == "no_data"}
+    allowed = allowlist.get("models", {})
+    problems = [f"unlisted no_data model (add to no_data_allowlist.json): {p}"
+                for p in sorted(actual - set(allowed))]
+    problems += [f"stale no_data_allowlist.json entry: {p}"
+                 for p in sorted(set(allowed) - actual)]
+    problems += [f"no_data_allowlist.json entry {p} needs a named reason"
+                 for p, reason in sorted(allowed.items())
+                 if not isinstance(reason, str) or not reason.strip()
+                 or reason.strip().startswith("UNTRIAGED")]
+    return problems
+
+
+def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
     known = set(models)
     problems = [f"reference for unknown model {p}"
                 for p in sorted(set(refs["models"]) - known)]
@@ -545,6 +561,8 @@ def inventory_problems(models, refs, ledger, overrides):
                  for p in sorted(set(ledger) - known)]
     problems += [f"override for unknown model {p}"
                  for p in sorted(set(overrides) - known)]
+    if no_data_allowlist is not None:
+        problems += no_data_problems(refs, no_data_allowlist)
     for path, entry in overrides.items():
         copy = entry.get("copy")
         if copy and path in known and (
@@ -888,7 +906,10 @@ def main(argv=None):
     problems = []
     if ctx["refs"].get("schema", SCHEMA) != SCHEMA:
         problems.append("unknown reference schema")
-    problems += inventory_problems(models, ctx["refs"], ledger, overrides)
+    no_data_allowlist = (json.loads(NO_DATA_ALLOWLIST.read_text())
+                         if NO_DATA_ALLOWLIST.exists() else {"models": {}})
+    problems += inventory_problems(models, ctx["refs"], ledger, overrides,
+                                   no_data_allowlist=no_data_allowlist)
     for p in problems:
         print("FAIL", p)
     if not ctx["check"].exists():

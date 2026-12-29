@@ -10,7 +10,100 @@ import pathlib
 import subprocess
 from typing import Sequence, TypeVar
 
-from conformance.signatures import ArrayType, AtomicType, DataType, StanType
+from conformance.signatures import (
+    ArrayType,
+    AtomicType,
+    DataType,
+    FunctionType,
+    StanType,
+    TupleType,
+)
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+LEDGER_PATH = REPO_ROOT / "tools" / "stanc3_signature_ledger.json"
+
+
+def signature_leaf_partition(inventory) -> dict[str, list[str]]:
+    """Explicitly partition signatures into numeric, complex, tuple, or other
+    so non-real overloads are never silently dropped."""
+    parts: dict[str, list[str]] = {
+        "numeric": [],
+        "complex": [],
+        "tuple": [],
+        "higher_order": [],
+        "other": [],
+    }
+    for sig in inventory.signatures:
+        types = list(sig.arguments) + [sig.result]
+        has_tuple = False
+        has_complex = False
+        has_fn = False
+        for t in types:
+            cur, _ = unwrap_data(t)
+            while isinstance(cur, ArrayType):
+                cur, _ = unwrap_data(cur.element)
+            if isinstance(cur, FunctionType):
+                has_fn = True
+            elif isinstance(cur, TupleType):
+                has_tuple = True
+            elif isinstance(cur, AtomicType) and cur.name.startswith("complex"):
+                has_complex = True
+        if has_fn:
+            parts["higher_order"].append(sig.canonical_id)
+        elif has_tuple:
+            parts["tuple"].append(sig.canonical_id)
+        elif has_complex:
+            parts["complex"].append(sig.canonical_id)
+        elif all(numeric_leaf_kind(t) is not None for t in types):
+            parts["numeric"].append(sig.canonical_id)
+        else:
+            parts["other"].append(sig.canonical_id)
+    return parts
+
+
+def verify_stanc3_ledger(inventory, registry: pathlib.Path,
+                         ledger_path: pathlib.Path = LEDGER_PATH) -> dict[str, int]:
+    """Fail loudly if any stanc3 function name is unaccounted for outside
+    FunctionSpec or if any ledger entry is stale or now registered."""
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    handled = set(ledger.get("handled_outside_registry", {}))
+    unsupported = set(ledger.get("unsupported_allowlist", {}))
+    overlap = sorted(handled & unsupported)
+    if overlap:
+        raise RuntimeError(
+            "stanc3_signature_ledger.json lists names in both "
+            "handled_outside_registry and unsupported_allowlist: "
+            + ", ".join(overlap)
+        )
+    specs = load_registry(registry)
+    registered = {spec.name for spec in specs if spec.family in ("builtin", "density")}
+    dumped = {sig.name for sig in inventory.signatures}
+    accounted = registered | handled | unsupported
+    unaccounted = sorted(dumped - accounted)
+    if unaccounted:
+        raise RuntimeError(
+            "unaccounted stanc3 function names outside FunctionSpec and "
+            "tools/stanc3_signature_ledger.json: " + ", ".join(unaccounted)
+        )
+    stale_missing = sorted((handled | unsupported) - dumped)
+    if stale_missing:
+        raise RuntimeError(
+            "stale stanc3_signature_ledger.json entries no longer in stanc3: "
+            + ", ".join(stale_missing)
+        )
+    stale_registered = sorted((handled | unsupported) & registered)
+    if stale_registered:
+        raise RuntimeError(
+            "stale stanc3_signature_ledger.json entries now in FunctionSpec: "
+            + ", ".join(stale_registered)
+        )
+    parts = signature_leaf_partition(inventory)
+    if parts["other"]:
+        raise RuntimeError(
+            "signatures with unclassified leaf types: "
+            + ", ".join(sorted(parts["other"])[:10])
+        )
+    return {k: len(v) for k, v in parts.items()}
 
 
 @dataclasses.dataclass(frozen=True)

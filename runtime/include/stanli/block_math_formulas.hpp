@@ -132,9 +132,9 @@ using veclift::math_tables::kDigammaSmallC0Lo;
 using veclift::math_tables::kDigammaSmallD;
 using veclift::math_tables::kDigammaSmallN;
 
-// Stirling difference constants (DLMF 5.11.1, extended through B_14 so
-// x >= 8.0 stays within ~3.7 ULP without calling lgamma).
-inline constexpr double kLbetaStirlingUseful = 8.0;
+// Stirling difference constants (DLMF 5.11.1, matches Stan Math's cutoff
+// x >= 10.0 with B_14 included for < 0.1 ULP truncation error).
+inline constexpr double kLbetaStirlingUseful = 10.0;
 inline constexpr double kLbetaHalfLogTwoPi = 0.9189385332046727417803297364056;
 inline constexpr double kLbetaStirling[7] = {
     0.0833333333333333333333333,   -0.00277777777777777777777778,

@@ -4519,8 +4519,8 @@ void test_table_read_ranges() {
             [&](ValueId k, const std::vector<ValueId>& c) {
               ValueId at = b.extract(t, {k});
               if (one_based)
-                at = b.binary(BinaryOp::Sub, b.check_index(at, kLen),
-                              b.constant(1.0));
+                at = b.binary(BinaryOp::ISub, b.check_index(at, kLen),
+                              b.constant_i32(1));
               const ValueId l = b.unary(UnaryOp::Log, b.extract(pv, {at}));
               return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], l)};
             });
@@ -5233,17 +5233,18 @@ void test_block_simd_parity() {
     const ValueId x = b.param(Type::vec(N), true, false);
     const ValueId a = b.param(Type::vec(1), true, false);
     const double scalar_log = unary_value_of<UnaryOp::Log>(0, 0.02096);
-    b.for_loop(
-        b.constant_i32(0), b.constant_i32(N - 1), {},
-        [&](ValueId iv, const std::vector<ValueId>&) {
-          const ValueId xi = b.extract(x, {iv});
-          const ValueId lx = b.unary(UnaryOp::Log, xi);
-          const ValueId ne = b.cmp(CmpOp::Ne, lx, b.constant(scalar_log));
-          const ValueId idx = b.binary(BinaryOp::Mul, b.constant(2.0), ne);
-          const ValueId v = b.extract(a, {idx});
-          b.target_add(b.binary(BinaryOp::Add, v, lx));
-          return std::vector<ValueId>{};
-        });
+    b.for_loop(b.constant_i32(0), b.constant_i32(N - 1), {},
+               [&](ValueId iv, const std::vector<ValueId>&) {
+                 const ValueId xi = b.extract(x, {iv});
+                 const ValueId lx = b.unary(UnaryOp::Log, xi);
+                 const ValueId ne =
+                     b.cmp(CmpOp::Ne, lx, b.constant(scalar_log));
+                 const ValueId idx = b.binary(BinaryOp::Mul, b.constant(2.0),
+                                              b.cast(CastOp::ToF64, ne));
+                 const ValueId v = b.extract(a, {idx});
+                 b.target_add(b.binary(BinaryOp::Add, v, lx));
+                 return std::vector<ValueId>{};
+               });
     mark_blocks(*M, M->lp);
     M->ad = build_reverse_ad(M->m, M->lp);
     lower_to_core(M->m);
@@ -6163,9 +6164,10 @@ void test_block_op_traits_and_plan() {
       run_iops(
           tag,
           [bop](Builder& b, ValueId iv, ValueId a, ValueId c) {
-            const ValueId r = b.binary(bop, a, c);
-            return b.binary(BinaryOp::Mul, r,
-                            b.cast(CastOp::ToF64, b.binary(BinaryOp::Add, iv,
+            const ValueId r = b.binary(bop, b.cast(CastOp::ToI32, a),
+                                       b.cast(CastOp::ToI32, c));
+            return b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, r),
+                            b.cast(CastOp::ToF64, b.binary(BinaryOp::IAdd, iv,
                                                            b.constant_i32(1))));
           },
           data);
@@ -6173,9 +6175,9 @@ void test_block_op_traits_and_plan() {
     run_iops(
         "traits_iops INeg",
         [](Builder& b, ValueId iv, ValueId a, ValueId) {
-          const ValueId r = b.unary(UnaryOp::INeg, a);
-          return b.binary(BinaryOp::Mul, r,
-                          b.cast(CastOp::ToF64, b.binary(BinaryOp::Add, iv,
+          const ValueId r = b.unary(UnaryOp::INeg, b.cast(CastOp::ToI32, a));
+          return b.binary(BinaryOp::Mul, b.cast(CastOp::ToF64, r),
+                          b.cast(CastOp::ToF64, b.binary(BinaryOp::IAdd, iv,
                                                          b.constant_i32(1))));
         },
         data);
@@ -6187,22 +6189,29 @@ void test_block_op_traits_and_plan() {
       const double lp = run_iops(tag, fn, neg0_data);
       expect_true(tag + " is +0.0", lp == 0.0 && !std::signbit(lp));
     };
-    check_pos0("traits_iops IAdd neg0",
-               [](Builder& b, ValueId, ValueId a, ValueId c) {
-                 return b.binary(BinaryOp::IAdd, a, c);
-               });
-    check_pos0("traits_iops ISub neg0",
-               [](Builder& b, ValueId, ValueId a, ValueId c) {
-                 return b.binary(BinaryOp::ISub, a, c);
-               });
-    check_pos0("traits_iops IMul neg0",
-               [](Builder& b, ValueId, ValueId a, ValueId c) {
-                 return b.binary(BinaryOp::IMul, a, c);
-               });
-    check_pos0("traits_iops INeg neg0",
-               [](Builder& b, ValueId, ValueId a, ValueId) {
-                 return b.unary(UnaryOp::INeg, a);
-               });
+    check_pos0(
+        "traits_iops IAdd neg0", [](Builder& b, ValueId, ValueId a, ValueId c) {
+          return b.cast(CastOp::ToF64,
+                        b.binary(BinaryOp::IAdd, b.cast(CastOp::ToI32, a),
+                                 b.cast(CastOp::ToI32, c)));
+        });
+    check_pos0(
+        "traits_iops ISub neg0", [](Builder& b, ValueId, ValueId a, ValueId c) {
+          return b.cast(CastOp::ToF64,
+                        b.binary(BinaryOp::ISub, b.cast(CastOp::ToI32, a),
+                                 b.cast(CastOp::ToI32, c)));
+        });
+    check_pos0(
+        "traits_iops IMul neg0", [](Builder& b, ValueId, ValueId a, ValueId c) {
+          return b.cast(CastOp::ToF64,
+                        b.binary(BinaryOp::IMul, b.cast(CastOp::ToI32, a),
+                                 b.cast(CastOp::ToI32, c)));
+        });
+    check_pos0(
+        "traits_iops INeg neg0", [](Builder& b, ValueId, ValueId a, ValueId) {
+          return b.cast(CastOp::ToF64,
+                        b.unary(UnaryOp::INeg, b.cast(CastOp::ToI32, a)));
+        });
 
     // Proven-range fast path (CheckIndex + CastI32 + Const + Select).
     std::vector<double> idx_data(2 * N);
@@ -6222,9 +6231,10 @@ void test_block_op_traits_and_plan() {
           const ValueId cond = b.cmp(CmpOp::Lt, cc, b.constant_i32(9));
           return b.binary(
               BinaryOp::Add,
-              b.binary(BinaryOp::Mul, b.select(cond, s, n),
+              b.binary(BinaryOp::Mul,
+                       b.cast(CastOp::ToF64, b.select(cond, s, n)),
                        b.cast(CastOp::ToF64,
-                              b.binary(BinaryOp::Add, iv, b.constant_i32(1)))),
+                              b.binary(BinaryOp::IAdd, iv, b.constant_i32(1)))),
               b.constant(0.0));
         },
         idx_data);

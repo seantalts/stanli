@@ -912,6 +912,23 @@ class Desugarer {
             });
     }
 
+    if (e.fn_lib == Expr::Lib::StanLib && fn == "solve_lyapunov" &&
+        e.args.size() == 2) {
+      if (is_complex_expr(e.args[0]) || is_complex_expr(e.args[1]))
+        throw CompileError(
+            "solve_lyapunov: complex matrix arguments are not supported yet");
+      Expr a = desugar_real_expr(e.args[0], out);
+      Expr c = desugar_real_expr(e.args[1], out);
+      Expr x = bind_temp(mk_call("solve_lyapunov", {std::move(a), std::move(c)},
+                                 rv, Expr::Lib::StanLib),
+                         out);
+      Expr im = mk_call(
+          "rep_matrix",
+          {mk_real(0.0), mk_unary("rows", x, kInt), mk_unary("cols", x, kInt)},
+          rv, Expr::Lib::StanLib);
+      return {std::move(x), std::move(im)};
+    }
+
     throw CompileError("complex function '" + fn + "' is not supported yet");
   }
 
@@ -994,6 +1011,27 @@ class Desugarer {
     const std::string& fn = e.name;
     // Projections & shape queries (P1-5: bind dropped half if non-trivial).
     if ((fn == "get_real" || fn == "get_imag") && e.args.size() == 1) {
+      // Real solve_lyapunov(A, C) yields a real matrix with zero imaginary
+      // part; unwrap directly so get_real(solve_lyapunov(A, -Q)) emits no
+      // unused imaginary matrix.
+      if (fn == "get_real") {
+        const Expr* inner = &e.args[0];
+        while (inner->kind == Expr::FunApp &&
+               inner->fn_lib == Expr::Lib::Internal &&
+               (inner->name == "FnDeepCopy" || inner->name == "FnToRef") &&
+               inner->args.size() == 1)
+          inner = &inner->args[0];
+        if (inner->kind == Expr::FunApp &&
+            inner->fn_lib == Expr::Lib::StanLib &&
+            inner->name == "solve_lyapunov" && inner->args.size() == 2 &&
+            !is_complex_expr(inner->args[0]) &&
+            !is_complex_expr(inner->args[1])) {
+          Expr a = desugar_real_expr(inner->args[0], out);
+          Expr c = desugar_real_expr(inner->args[1], out);
+          return mk_call("solve_lyapunov", {std::move(a), std::move(c)},
+                         e.unsized, Expr::Lib::StanLib);
+        }
+      }
       Pair z = desugar_complex_expr(e.args[0], out);
       (void)bind_temp(fn == "get_real" ? z.im : z.re, out);
       return fn == "get_real" ? std::move(z.re) : std::move(z.im);

@@ -34,6 +34,7 @@ void register_solve_kernels();
 void register_matrix_product_kernels();
 void register_matrix_factor_kernels();
 void register_matrix_spectral_kernels();
+void register_matrix_lyapunov_kernels();
 void register_matrix_gp_kernels();
 void register_matrix_mvn_kernels();
 void register_matrix_ordered_kernels();

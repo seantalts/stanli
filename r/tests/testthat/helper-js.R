@@ -4,11 +4,22 @@ installed_js_engines <- function() {
 }
 
 # For tests that run the bundled stanc.js through whichever engine is found.
-skip_without_js_compiler <- function() {
-  skip_if(!length(installed_js_engines()), "neither V8 nor QuickJSR is installed")
-  skip_if(!nzchar(stanli:::stanc_js_path()) ||
-            !file.exists(stanli:::stanc_js_path()),
-          "stanc.js is not in this installation")
+# STANLI_REQUIRE_JS=1 turns a missing engine or stanc.js into a failure.
+skip_without_js_compiler <- function(
+    engines = installed_js_engines(),
+    js_path = stanli:::stanc_js_path()) {
+  require_js <- identical(Sys.getenv("STANLI_REQUIRE_JS"), "1")
+  if (!length(engines)) {
+    if (require_js)
+      stop("STANLI_REQUIRE_JS=1 but neither V8 nor QuickJSR is installed")
+    skip("neither V8 nor QuickJSR is installed")
+  }
+  if (!nzchar(js_path) || !file.exists(js_path)) {
+    if (require_js)
+      stop("STANLI_REQUIRE_JS=1 but stanc.js is not in this installation")
+    skip("stanc.js is not in this installation")
+  }
+  invisible()
 }
 
 # A JavaScript context with nothing loaded. eval() runs code in the global

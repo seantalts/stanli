@@ -350,16 +350,35 @@ struct Verifier {
     }
     if (op.kind == OpKind::Unary || op.kind == OpKind::Reshape ||
         op.kind == OpKind::Copy) {
-      const int64_t lx = len_of(m.in(op, 0)), ly = len_of(m.out(op, 0));
-      return lx == ly || failf(fn_id, r, oi,
-                               "%s input length (%lld) != output length (%lld)",
-                               op_kind_name(op.kind), ll(lx), ll(ly));
+      const Type& xt = m.types[m.in(op, 0).v];
+      const Type& yt = m.types[m.out(op, 0).v];
+      const int64_t lx = xt.size(), ly = yt.size();
+      if (lx != ly)
+        return failf(fn_id, r, oi,
+                     "%s input length (%lld) != output length (%lld)",
+                     op_kind_name(op.kind), ll(lx), ll(ly));
+      if (op.kind == OpKind::Unary) {
+        const UnaryOp uop = static_cast<UnaryOp>(op.sub);
+        if (uop < UnaryOp::Count_) {
+          const Elem want = (uop == UnaryOp::INeg || uop == UnaryOp::IAbs)
+                                ? Elem::I32
+                            : (uop == UnaryOp::Not) ? Elem::I1
+                                                    : Elem::F64;
+          if (xt.elem != want || yt.elem != want)
+            return failf(
+                fn_id, r, oi, "Unary %s requires %s input and output",
+                unary_op_name(uop),
+                want == Elem::I32 ? "I32" : (want == Elem::I1 ? "I1" : "F64"));
+        }
+      }
+      return true;
     }
     if (op.kind == OpKind::Binary || op.kind == OpKind::Cmp ||
         op.kind == OpKind::Ternary || op.kind == OpKind::Select) {
       const int n_chk =
           (op.kind == OpKind::Binary || op.kind == OpKind::Cmp) ? 2 : 3;
-      const int64_t ly = len_of(m.out(op, 0));
+      const Type& yt = m.types[m.out(op, 0).v];
+      const int64_t ly = yt.size();
       for (int k = 0; k < n_chk; ++k) {
         const int64_t lk = len_of(m.in(op, k));
         if (!broadcast_len_ok(lk, ly))
@@ -367,6 +386,30 @@ struct Verifier {
                        "%s operand %lld length (%lld) incompatible with "
                        "output length (%lld)",
                        op_kind_name(op.kind), ll(k), ll(lk), ll(ly));
+      }
+      if (op.kind == OpKind::Binary) {
+        const BinaryOp bop = static_cast<BinaryOp>(op.sub);
+        if (bop < BinaryOp::Count_) {
+          const bool is_int = bop == BinaryOp::IAdd || bop == BinaryOp::ISub ||
+                              bop == BinaryOp::IMul || bop == BinaryOp::IDiv ||
+                              bop == BinaryOp::IMod ||
+                              bop == BinaryOp::TripCount;
+          const bool is_bool = bop == BinaryOp::And || bop == BinaryOp::Or;
+          const Elem want =
+              is_int ? Elem::I32 : (is_bool ? Elem::I1 : Elem::F64);
+          if (m.types[m.in(op, 0).v].elem != want ||
+              m.types[m.in(op, 1).v].elem != want || yt.elem != want) {
+            auto ename = [](Elem e) -> const char* {
+              return e == Elem::F64 ? "F64" : (e == Elem::I32 ? "I32" : "I1");
+            };
+            return failf(fn_id, r, oi,
+                         "Binary %s requires %s operands and output "
+                         "(got %s, %s -> %s)",
+                         binary_op_name(bop), ename(want),
+                         ename(m.types[m.in(op, 0).v].elem),
+                         ename(m.types[m.in(op, 1).v].elem), ename(yt.elem));
+          }
+        }
       }
       return true;
     }
@@ -385,9 +428,26 @@ struct Verifier {
                      cast_op_name(cop));
       return true;
     }
-    if (op.kind == OpKind::Reduce)
-      return len_of(m.out(op, 0)) == 1 ||
-             fail("Reduce output must be scalar", fn_id, r, oi);
+    if (op.kind == OpKind::Reduce) {
+      const Type& xt = m.types[m.in(op, 0).v];
+      const Type& yt = m.types[m.out(op, 0).v];
+      if (yt.size() != 1)
+        return fail("Reduce output must be scalar", fn_id, r, oi);
+      const ReduceOp rop = static_cast<ReduceOp>(op.sub);
+      if (rop == ReduceOp::LogSumExp) {
+        if (xt.elem != Elem::F64 || yt.elem != Elem::F64)
+          return fail("Reduce LogSumExp requires F64 input and output", fn_id,
+                      r, oi);
+      } else if (rop < ReduceOp::Count_) {
+        if (xt.elem != yt.elem ||
+            (xt.elem != Elem::F64 && xt.elem != Elem::I32))
+          return failf(
+              fn_id, r, oi,
+              "Reduce %s requires matching F64 or I32 input and output",
+              reduce_op_name(rop));
+      }
+      return true;
+    }
     if (op.kind == OpKind::Extract) {
       const Type& xt = m.types[m.in(op, 0).v];
       if (len_of(m.out(op, 0)) != 1)
