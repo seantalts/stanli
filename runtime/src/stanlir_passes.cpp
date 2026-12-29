@@ -3148,18 +3148,14 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt) {
           !ps_is_binop(mul_op, BinaryOp::Mul))
         return false;
 
-      ValueId s{}, L_data{};
       const ValueId a = m.in(mul_op, 0), b = m.in(mul_op, 1);
-      if (len(m, a) == 1 && len(m, b) == n * n && f64(m, a) && f64(m, b)) {
-        s = a;
-        L_data = b;
-      } else if (len(m, b) == 1 && len(m, a) == n * n && f64(m, b) &&
-                 f64(m, a)) {
-        s = b;
-        L_data = a;
-      } else {
-        return false;
-      }
+      auto match_scale = [&](ValueId sv, ValueId lv) {
+        return len(m, sv) == 1 && len(m, lv) == n * n && f64(m, sv) &&
+               f64(m, lv);
+      };
+      if (!match_scale(a, b) && !match_scale(b, a)) return false;
+      const ValueId s = match_scale(a, b) ? a : b;
+      const ValueId L_data = match_scale(a, b) ? b : a;
       if (!I.active[s.v] || I.active[L_data.v]) return false;
 
       const double* L_ptr = static_buffer_of(m, I, L_data, data, data_size);
@@ -3432,45 +3428,33 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
   const auto check = [&](const char* pass_name) {
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
   };
+  const auto run_if = [&](bool cond, const char* name, auto&& fn) {
+    if (cond) {
+      fn();
+      check(name);
+    }
+  };
   check("run_stanlir_passes:entry");
-  if (opt.dce) {
-    pass_dce_and_cleanup(m, fn_idx, &st);
-    check("dce_and_cleanup");
-  }
+  run_if(opt.dce, "dce_and_cleanup",
+         [&] { pass_dce_and_cleanup(m, fn_idx, &st); });
   if (opt.target_sums && role == FunctionRole::LogProb &&
       hoist_counted_terms(m, fn_idx, &st)) {
     check("hoist_counted_terms");
-    if (opt.dce) {
-      pass_dce_and_cleanup(m, fn_idx, &st);
-      check("dce_after_hoist_counted_terms");
-    }
+    run_if(opt.dce, "dce_after_hoist_counted_terms",
+           [&] { pass_dce_and_cleanup(m, fn_idx, &st); });
   }
-  if (opt.target_sums && role == FunctionRole::LogProb) {
-    pass_split_target_sums(m, fn_idx, opt, &st);
-    check("split_target_sums");
-  }
+  run_if(opt.target_sums && role == FunctionRole::LogProb, "split_target_sums",
+         [&] { pass_split_target_sums(m, fn_idx, opt, &st); });
   for (int round = 0; round < 3; ++round) {
     const PassStats before = st;
-    if (opt.store_forward) {
-      pass_forward_stores_and_inplace(m, fn_idx, opt, &st);
-      check("forward_stores_and_inplace");
-    }
-    if (opt.const_fold || opt.licm) {
-      pass_const_fold_and_licm(m, fn_idx, opt, &st);
-      check("const_fold_and_licm");
-    }
-    if (opt.licm) {
-      collapse_idempotent_loops(m, fn_idx, &st);
-      check("collapse_idempotent_loops");
-    }
-    if (opt.dce) {
-      pass_dce_and_cleanup(m, fn_idx, &st);
-      check("dce_round");
-    }
-    if (opt.cse) {
-      pass_cse(m, fn_idx, opt, &st);
-      check("cse");
-    }
+    run_if(opt.store_forward, "forward_stores_and_inplace",
+           [&] { pass_forward_stores_and_inplace(m, fn_idx, opt, &st); });
+    run_if(opt.const_fold || opt.licm, "const_fold_and_licm",
+           [&] { pass_const_fold_and_licm(m, fn_idx, opt, &st); });
+    run_if(opt.licm, "collapse_idempotent_loops",
+           [&] { collapse_idempotent_loops(m, fn_idx, &st); });
+    run_if(opt.dce, "dce_round", [&] { pass_dce_and_cleanup(m, fn_idx, &st); });
+    run_if(opt.cse, "cse", [&] { pass_cse(m, fn_idx, opt, &st); });
     if (std::memcmp(&before, &st, sizeof st) == 0) break;
   }
   // CSE can make TargetAdds of one value out of TargetAdds of different
@@ -3480,10 +3464,9 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     pass_split_target_sums(m, fn_idx, opt, &st);
     check("split_target_sums_post_cse");
     // Scaling terms leaves nothing dead when none were scaled.
-    if (opt.dce && st.target_terms_scaled != before.target_terms_scaled) {
-      pass_dce_and_cleanup(m, fn_idx, &st);
-      check("dce_post_split_target_sums");
-    }
+    run_if(opt.dce && st.target_terms_scaled != before.target_terms_scaled,
+           "dce_post_split_target_sums",
+           [&] { pass_dce_and_cleanup(m, fn_idx, &st); });
   }
   // After the rounds, so that LICM has moved loop-invariant conditions out
   // of their loops. CSE then merges what the copies compute alike.
@@ -3492,23 +3475,18 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
     if (opt.cse) {
       pass_cse(m, fn_idx, opt, &st);
       check("cse_post_unswitch");
-      if (opt.dce) {
-        pass_dce_and_cleanup(m, fn_idx, &st);
-        check("dce_post_unswitch");
-      }
+      run_if(opt.dce, "dce_post_unswitch",
+             [&] { pass_dce_and_cleanup(m, fn_idx, &st); });
     }
   }
   // After CSE, which would merge the Selects of equal values and so make
   // density calls share an operand that reroll_add_chains needs distinct.
-  if (hoist_check_loops_to_leaf_guards(m, fn_idx, &st) > 0) {
+  if (hoist_check_loops_to_leaf_guards(m, fn_idx, &st) > 0)
     check("hoist_check_loops_to_leaf_guards");
-  }
   st.branches_folded += ifs_to_selects(m, fn_idx);
   check("ifs_to_selects");
-  if (opt.gp_cov_fusion) {
-    pass_fuse_gp_diagonal_updates(m, fn_idx, &st);
-    check("fuse_gp_diagonal_updates");
-  }
+  run_if(opt.gp_cov_fusion, "fuse_gp_diagonal_updates",
+         [&] { pass_fuse_gp_diagonal_updates(m, fn_idx, &st); });
   // Unified forward matrix-structure lattice (MatProp) propagation and
   // zero-matcher specialization of OP_CHOLESKY, OP_GEMM, and OP_QUAD_FORM_SYM.
   {
@@ -3658,17 +3636,17 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
       uint8_t new_variant = m.sites[site_idx].variant;
       {
         const KernelSite& site = m.sites[site_idx];
+        const auto tag_exact_sym = [&](uint8_t flag) {
+          if (!(site.variant & flag) &&
+              has_mat_prop(prop_of(m.in(op, 0), site.idata[0]), kMatExactSym))
+            new_variant = static_cast<uint8_t>(site.variant | flag);
+        };
         if (site.opcode == OP_CHOLESKY && op.n_in == 1 &&
-            site.idata.size() == 1 && site.idata[0] > 0 &&
-            !(site.variant & kCholKnownSymmetric)) {
-          if (has_mat_prop(prop_of(m.in(op, 0), site.idata[0]), kMatExactSym))
-            new_variant =
-                static_cast<uint8_t>(site.variant | kCholKnownSymmetric);
+            site.idata.size() == 1 && site.idata[0] > 0) {
+          tag_exact_sym(kCholKnownSymmetric);
         } else if (site.opcode == OP_QUAD_FORM_SYM && op.n_in == 2 &&
-                   site.idata.size() >= 1 && site.idata[0] > 0 &&
-                   !(site.variant & kQfsExactSym)) {
-          if (has_mat_prop(prop_of(m.in(op, 0), site.idata[0]), kMatExactSym))
-            new_variant = static_cast<uint8_t>(site.variant | kQfsExactSym);
+                   site.idata.size() >= 1 && site.idata[0] > 0) {
+          tag_exact_sym(kQfsExactSym);
         } else if (site.opcode == OP_GEMM && op.n_in == 2 && site.n_in == 2 &&
                    site.variant == 0 && site.udata == nullptr &&
                    site.idata.size() == 3 && site.idata[0] > 0 &&
@@ -3776,25 +3754,16 @@ PassStats run_stanlir_passes(Module& m, uint32_t fn_idx,
       }
     }
   }
-  if (opt.eigen_share) {
-    pass_eigen_share(m, fn_idx, &st);
-    check("eigen_share");
-  }
-  if (opt.const_fold && rewrite_scaled_mnc(m, fn_idx, opt) > 0) {
-    check("rewrite_scaled_mnc");
-  }
-  if (opt.vectorize_for_interp) {
-    vectorize_for_interp(m, fn_idx, &st, opt.block_loops);
-    check("vectorize_for_interp");
-  }
-  if (opt.const_fold &&
-      pass_detail::rewrite_binomial_inv_logit(m, fn_idx) > 0) {
-    check("rewrite_binomial_inv_logit");
-  }
-  if (opt.dce) {
-    pass_dce_and_cleanup(m, fn_idx, &st);
-    check("dce_final");
-  }
+  run_if(opt.eigen_share, "eigen_share",
+         [&] { pass_eigen_share(m, fn_idx, &st); });
+  run_if(opt.const_fold && rewrite_scaled_mnc(m, fn_idx, opt) > 0,
+         "rewrite_scaled_mnc", [] {});
+  run_if(opt.vectorize_for_interp, "vectorize_for_interp",
+         [&] { vectorize_for_interp(m, fn_idx, &st, opt.block_loops); });
+  run_if(
+      opt.const_fold && pass_detail::rewrite_binomial_inv_logit(m, fn_idx) > 0,
+      "rewrite_binomial_inv_logit", [] {});
+  run_if(opt.dce, "dce_final", [&] { pass_dce_and_cleanup(m, fn_idx, &st); });
   return st;
 }
 namespace pass_detail {

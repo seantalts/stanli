@@ -9119,10 +9119,8 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
   // 0..K-1 so per-call memory and runtime stay O(local_ops log local_ops)
   // regardless of m.types.size().
   vector<uint32_t> local_ids;
-  for (const auto& [v, bits] : seed_deps) {
-    (void)bits;
-    if (v.valid()) local_ids.push_back(v.v);
-  }
+  for (const auto& entry : seed_deps)
+    if (entry.first.valid()) local_ids.push_back(entry.first.v);
   local_ids.push_back(result.v);
   auto for_each_op = [&](auto&& self, RegionId r, size_t from,
                          auto&& fn) -> void {
@@ -9166,18 +9164,13 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
     if (v.valid())
       if (const size_t idx = idx_of(v); idx < n_local) dep[idx] |= bits;
 
-  auto dep_of = [&](ValueId v) -> uint32_t {
+  auto get_at = [&](const auto& vec, ValueId v) {
     const size_t idx = idx_of(v);
-    return idx < n_local ? dep[idx] : 0u;
+    return idx < n_local ? vec[idx] : 0u;
   };
-  auto nf_of = [&](ValueId v) -> bool {
-    const size_t idx = idx_of(v);
-    return idx < n_local && nonfinite[idx] != 0;
-  };
-  auto uses_of = [&](ValueId v) -> uint32_t {
-    const size_t idx = idx_of(v);
-    return idx < n_local ? use_count[idx] : 0u;
-  };
+  auto dep_of = [&](ValueId v) -> uint32_t { return get_at(dep, v); };
+  auto nf_of = [&](ValueId v) -> bool { return get_at(nonfinite, v) != 0; };
+  auto uses_of = [&](ValueId v) -> uint32_t { return get_at(use_count, v); };
   auto join_val = [&](ValueId to, uint32_t d, bool nf, bool& changed) {
     const size_t idx = idx_of(to);
     if (idx >= n_local) return;
@@ -9230,18 +9223,15 @@ ValueId prune_additive_terms(Module& m, Builder& b, size_t start_op,
       const OpId oi = ops[i];
       const Op op = m.op(oi);
       switch (op.kind) {
-        case OpKind::Const: {
-          const ValueId out = m.out(op, 0);
-          const bool nf =
-              op.aux < m.pool.size() && !std::isfinite(m.pool[op.aux]);
-          join_val(out, 0u, nf, changed);
+        case OpKind::Const:
+          join_val(m.out(op, 0), 0u,
+                   op.aux < m.pool.size() && !std::isfinite(m.pool[op.aux]),
+                   changed);
           break;
-        }
-        case OpKind::Rng: {
+        case OpKind::Rng:
           for (int j = 0; j < op.n_out; ++j)
             join_val(m.out(op, j), ~0u, false, changed);
           break;
-        }
         case OpKind::If: {
           for (int k = 0; k < op.n_regions; ++k)
             self(self, op.region_id(k), 0, changed);
