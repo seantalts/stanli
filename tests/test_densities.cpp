@@ -3133,5 +3133,36 @@ int main() {
     expect_true("hypergeometric_lpmf large population matches Stan Math",
                 std::fabs(got - want) <= 1e-12 * std::fabs(want));
   }
+  // End-to-end Stan models with empty array[0] int y.
+  for (const char* stem : {"oprobit_empty_y", "ologistic_empty_y"}) {
+    std::ifstream in(std::string("tests/fixtures/") + stem + ".mir");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string mir = ss.str();
+    expect_eq_or_both_nan(std::string(stem) + " e2e mir loaded", !mir.empty(),
+                          true);
+    if (!mir.empty()) {
+      CompiledModel cm = compile_model(mir, DataMap::from_json("{\"y\": []}"));
+      Executor ex(std::move(cm.program));
+      const int np = ex.n_params();
+      const int c_off = np - 2;
+      if (c_off > 0) ex.params_data()[0] = 0.3;
+      ex.params_data()[c_off] = -0.5;
+      ex.params_data()[c_off + 1] = 0.0;
+      std::vector<double> grad((size_t)np, 99.0);
+      // ordered[2] contributes a Jacobian of c_raw[2] = 0.0 -> log_jacobian=0.
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y val",
+                            ex.gradient(grad.data()), 0.0);
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y val-only",
+                            ex.forward_value_only(), 0.0);
+      if (c_off > 0)
+        expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dlambda",
+                              grad[0], 0.0);
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dc0",
+                            grad[(size_t)c_off], 0.0);
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dc1",
+                            grad[(size_t)(c_off + 1)], 1.0);
+    }
+  }
   return finish("test_densities");
 }

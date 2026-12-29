@@ -1,6 +1,8 @@
-// ordered_logistic_lpmf(y | lambda, c) for both single-vector and
-// array-of-vectors cutpoints, after Stan Math's
-// prim/prob/ordered_logistic_lpmf.hpp.
+// ordered_logistic_lpmf(y | lambda, c) with an array of cutpoint vectors,
+// after Stan Math's prim/prob/ordered_logistic_lpmf.hpp. A call with one
+// cutpoint vector runs a C++ kernel instead
+// (runtime/kernels/matrix_ordered.cpp), whose closed-form partials the
+// ordered_logistic_glm kernel shares.
 //
 // Outcome k of K has probability inv_logit(lambda - c[k - 1]) -
 // inv_logit(lambda - c[k]), with c[0] = -inf and c[K] = +inf. For a middle
@@ -15,66 +17,6 @@
 // An array that holds one cutpoint vector serves every outcome. Stan Math
 // checks the number of vectors against N only when there are several, then
 // reads c[i] for every i, past the end of a one-vector array.
-
-real ordered_logistic_term(int y, real lambda, vector c) {
-  int K = rows(c) + 1;
-  if (y == 1)
-    return log1m_inv_logit(lambda - c[1]);
-  else if (y == K)
-    return log_inv_logit(lambda - c[K - 1]);
-  else
-    return log_inv_logit(lambda - c[y - 1]) + log1m_exp(c[y - 1] - c[y])
-           + log1m_inv_logit(lambda - c[y]);
-}
-
-void ordered_logistic_check_cut(vector c) {
-  int K = rows(c) + 1;
-  check_ordered_vector("ordered_logistic", "Cut-points", c);
-  if (K > 2) check_finite("ordered_logistic", "Final cut-point", c[K - 1]);
-  if (K > 1) check_finite("ordered_logistic", "First cut-point", c[1]);
-}
-
-real ordered_logistic_lpmf(int y, real lambda, vector c) {
-  check_finite("ordered_logistic", "Location parameter", lambda);
-  int K = rows(c) + 1;
-  if (!(y >= 1 && y <= K))
-    reject("ordered_logistic: Random variable is ", y,
-           ", but must be in the interval [1, ", K, "]");
-  ordered_logistic_check_cut(c);
-  if (K == 1) return 0;
-  return ordered_logistic_term(y, lambda, c);
-}
-
-real ordered_logistic_lpmf(int y, vector lambda, vector c) {
-  int N = rows(lambda);
-  check_finite_vector("ordered_logistic", "Location parameter", lambda);
-  if (N == 0) return 0;
-  int K = rows(c) + 1;
-  if (!(y >= 1 && y <= K))
-    reject("ordered_logistic: Random variable is ", y,
-           ", but must be in the interval [1, ", K, "]");
-  ordered_logistic_check_cut(c);
-  if (K == 1) return 0;
-  real lp = 0;
-  for (i in 1:N) lp += ordered_logistic_term(y, lambda[i], c);
-  return lp;
-}
-
-real ordered_logistic_lpmf(array[] int y, vector lambda, vector c) {
-  int N = rows(lambda);
-  check_consistent_sizes_mvt("ordered_logistic", "Integers", size(y),
-                             "Locations", N);
-  check_finite_vector("ordered_logistic", "Location parameter", lambda);
-  if (N == 0) return 0;
-  int K = rows(c) + 1;
-  check_bounded_int_array("ordered_logistic", "Random variable", y, 1, K);
-  ordered_logistic_check_cut(c);
-  if (K == 1) return 0;
-  real lp = 0;
-  for (i in 1:N) lp += ordered_logistic_term(y[i], lambda[i], c);
-  return lp;
-}
-
 real ordered_logistic_lpmf(array[] int y, vector lambda, array[] vector c) {
   int N = rows(lambda);
   int C = size(c);
@@ -88,13 +30,24 @@ real ordered_logistic_lpmf(array[] int y, vector lambda, array[] vector c) {
   int K = rows(c[1]) + 1;
   check_bounded_int_array("ordered_logistic", "Random variable", y, 1, K);
   for (i in 1:C) {
-    check_size_match("ordered_logistic", "One cutpoint set", rows(c[i]),
-                     "First cutpoint set", K - 1);
-    ordered_logistic_check_cut(c[i]);
+    check_size_match("ordered_logistic", "One cutpoint set", rows(c[i]), "First cutpoint set", K - 1);
+    check_ordered_vector("ordered_logistic", "Cut-points", c[i]);
+    if (K > 2)
+      check_finite("ordered_logistic", "Final cut-point", c[i][K - 1]);
+    if (K > 1) check_finite("ordered_logistic", "First cut-point", c[i][1]);
   }
   if (K == 1) return 0;
   real lp = 0;
-  for (i in 1:N)
-    lp += ordered_logistic_term(y[i], lambda[i], c[C == 1 ? 1 : i]);
+  for (i in 1:N) {
+    int j = C == 1 ? 1 : i;
+    if (y[i] == 1)
+      lp += log1m_inv_logit(lambda[i] - c[j][1]);
+    else if (y[i] == K)
+      lp += log_inv_logit(lambda[i] - c[j][K - 1]);
+    else
+      lp += log_inv_logit(lambda[i] - c[j][y[i] - 1])
+            + log1m_exp(c[j][y[i] - 1] - c[j][y[i]])
+            + log1m_inv_logit(lambda[i] - c[j][y[i]]);
+  }
   return lp;
 }

@@ -648,9 +648,10 @@ constexpr DensityRow kDensityRows[] = {
    {code, nreal + 1, 1, false, DensityShape::Plain, (1 << nreal) - 1, true}},
                             STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_ENTRY)
 #undef STANLI_TAIL_INT_CDF_ENTRY
-                                {"categorical_lpmf",
-                                 {OP_CATEGORICAL, 2, 0, false,
-                                  DensityShape::Categorical}},
+                                {"ordered_logistic_lpmf",
+                                 ordered_lpmf_spec(OP_ORDERED_LOGISTIC_LPMF)},
+    {"categorical_lpmf",
+     {OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical}},
     {"categorical_logit_lpmf", categorical_logit_spec()},
     {"poisson_log_glm_lpmf", glm_spec(OP_POISSON_LOG_GLM_LPMF, 4)},
     {"neg_binomial_2_log_glm_lpmf",
@@ -688,7 +689,6 @@ constexpr DensityRow kDensityRows[] = {
     {"inv_wishart_lpdf", {OP_COUNT_, 3, 0}},
     {"wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
     {"inv_wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
-    {"ordered_logistic_lpmf", {OP_COUNT_, 3, 1}},
 };
 
 #undef FR_AI
