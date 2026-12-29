@@ -497,6 +497,13 @@ void check_glm_argument_size(const char* function, const char* name,
   }
 }
 
+bool is_vec_or_vec_array(const DensityArgumentShape& arg) {
+  const FunctionContainerKind leaf = function_leaf(arg);
+  return (leaf == FunctionContainerKind::Vector ||
+          leaf == FunctionContainerKind::RowVector) &&
+         arg.dimensions.size() == (size_t)arg.array_depth + 1;
+}
+
 // multi_normal, multi_normal_cholesky and multi_normal_prec compare the
 // random variable with the location and then with the matrix, in this order.
 void check_multi_normal_sizes(
@@ -504,11 +511,7 @@ void check_multi_normal_sizes(
   int64_t sizes[2];
   for (size_t k = 0; k < 2; ++k) {
     const DensityArgumentShape& arg = arguments[k];
-    const FunctionContainerKind leaf = function_leaf(arg);
-    if ((leaf != FunctionContainerKind::Vector &&
-         leaf != FunctionContainerKind::RowVector) ||
-        arg.dimensions.size() != (size_t)arg.array_depth + 1)
-      return;
+    if (!is_vec_or_vec_array(arg)) return;
     for (size_t d = 0; d < arg.array_depth; ++d)
       if (arg.dimensions[d] == 0) return;
     sizes[k] = arg.dimensions.back();
@@ -559,11 +562,7 @@ VectorizedDensityLayout vectorized_density_layout(
   for (size_t k = 0; k < arguments.size(); ++k) {
     if ((spec.vectorized_vector_args & (uint8_t)(1u << k)) == 0) continue;
     const DensityArgumentShape& arg = arguments[k];
-    const FunctionContainerKind leaf = function_leaf(arg);
-    if ((leaf != FunctionContainerKind::Vector &&
-         leaf != FunctionContainerKind::RowVector) ||
-        arg.dimensions.size() != (size_t)arg.array_depth + 1 ||
-        arg.dimensions.empty() ||
+    if (!is_vec_or_vec_array(arg) || arg.dimensions.empty() ||
         (width >= 0 && arg.dimensions.back() != width))
       throw std::invalid_argument(
           "vectorized argument must be a matching vector or array of vectors");
@@ -627,9 +626,11 @@ DensityCallPlan density_call_plan(
   bool scalar_outcome = false;
   // Records where each integer value sits in idata (see integer_slots).
   // GLM and poisson_binomial layouts rebuild idata below and drop them.
-  const auto add_slots = [&](size_t at, size_t count, int32_t first) {
+  const auto add_slots = [&](size_t at, size_t count, int32_t first,
+                             bool bcast = false) {
     for (size_t e = 0; e < count; ++e)
-      plan.integer_slots.emplace_back((int32_t)(at + e), first + (int32_t)e);
+      plan.integer_slots.emplace_back((int32_t)(at + e),
+                                      first + (bcast ? 0 : (int32_t)e));
   };
   if (spec.integer_args == 1) {
     plan.idata = arguments[0].integers;
@@ -727,8 +728,7 @@ DensityCallPlan density_call_plan(
       const int outcome = plan.idata[0];
       plan.idata.assign(static_cast<size_t>(lanes), outcome);
       plan.integer_slots.clear();
-      for (int64_t p = 0; p < lanes; ++p)
-        plan.integer_slots.emplace_back((int32_t)p, 0);
+      add_slots(0, static_cast<size_t>(lanes), 0, true);
     }
   }
 
@@ -784,10 +784,7 @@ DensityCallPlan density_call_plan(
         if (static_cast<int64_t>(group.size()) != instances)
           throw std::invalid_argument(
               "integer density argument does not match matrix rows");
-        const size_t at = plan.idata.size();
-        for (size_t e = 0; e < group.size(); ++e)
-          plan.integer_slots.emplace_back((int32_t)(at + e),
-                                          src_base + (bcast ? 0 : (int32_t)e));
+        add_slots(plan.idata.size(), group.size(), src_base, bcast);
         src_base += src_count;
         plan.idata.insert(plan.idata.end(), group.begin(), group.end());
       }
