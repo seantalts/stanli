@@ -61,7 +61,8 @@ void inc_beta_bwd(KernelCtx& ctx) {
   const double adj = ctx.out_adj;
   if (a > 0.0 && std::isfinite(a) && b > 0.0 && std::isfinite(b) && c > 0.0 &&
       c < 1.0) {
-    const double I = stan::math::inc_beta(a, b, c);
+    const double I =
+        ctx.out.data ? ctx.out.data[0] : stan::math::inc_beta(a, b, c);
     double dlog_c = 0.0, dlog_a = 0.0, dlog_b = 0.0;
     if (std::isnormal(I) &&
         dens::log_inc_beta_grad(a, b, c, false, I, dlog_c, dlog_a, dlog_b)) {

@@ -1,0 +1,21 @@
+// student_t_lccdf(y | nu, mu, sigma), after Stan Math's
+// prim/prob/student_t_lccdf.hpp.
+real student_t_lccdf(real y, real nu, real mu, real sigma) {
+  check_not_nan("student_t_lccdf", "Random variable", y);
+  check_positive_finite("student_t_lccdf", "Degrees of freedom parameter", nu);
+  check_finite("student_t_lccdf", "Location parameter", mu);
+  check_positive_finite("student_t_lccdf", "Scale parameter", sigma);
+  if (any_empty()) return 0;
+  if (y == positive_infinity()) return negative_infinity();
+  real inf_neg = y == negative_infinity() ? 1.0 : 0.0;
+  real y_fin = inf_neg != 0.0 ? mu : y;
+  real t = (y_fin - mu) / sigma;
+  real q = nu / (t * t);
+  real r = 1.0 / (1.0 + q);
+  real small_q = q < 2.0 ? 1.0 : 0.0;
+  real z = small_q != 0.0 ? inc_beta(0.5 * nu, 0.5, 1.0 - r)
+                          : (1.0 - inc_beta(0.5, 0.5 * nu, r));
+  real p = t > 0.0 ? (0.5 * z) : (1.0 - 0.5 * z);
+  real lp = log(inf_neg != 0.0 ? 1.0 : p);
+  return inf_neg != 0.0 ? 0.0 : lp;
+}

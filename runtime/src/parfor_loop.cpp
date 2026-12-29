@@ -399,11 +399,10 @@ double kernel_site_work_ns(const KernelSite& s) {
   if (s.opcode == OP_WIENER_LPDF || s.opcode == OP_WIENER_PACKED_LPDF)
     return 2500.0;
   static constexpr uint16_t kSlow500[] = {
-      OP_BETA_LCDF,          OP_BETA_LCCDF,        OP_GAMMA_LCDF,
-      OP_GAMMA_LCCDF,        OP_STUDENT_T_LCDF,    OP_STUDENT_T_LCCDF,
-      OP_BINOMIAL_LCDF,      OP_BINOMIAL_LCCDF,    OP_NEG_BINOMIAL_LCDF,
-      OP_NEG_BINOMIAL_LCCDF, OP_POISSON_LCDF,      OP_POISSON_LCCDF,
-      OP_BETA_BINOMIAL_LPMF, OP_HYPERGEOMETRIC_PFQ};
+      OP_BETA_LCDF,         OP_BETA_LCCDF,         OP_GAMMA_LCDF,
+      OP_GAMMA_LCCDF,       OP_BINOMIAL_LCDF,      OP_BINOMIAL_LCCDF,
+      OP_NEG_BINOMIAL_LCDF, OP_NEG_BINOMIAL_LCCDF, OP_POISSON_LCDF,
+      OP_POISSON_LCCDF,     OP_BETA_BINOMIAL_LPMF, OP_HYPERGEOMETRIC_PFQ};
   if (in_table(kSlow500, s.opcode)) return 500.0;
   double elems = (double)std::max<int64_t>(1, s.out_len);
   for (uint8_t j = 0; j < s.n_in && j < s.in_len.size(); ++j)

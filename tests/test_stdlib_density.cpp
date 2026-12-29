@@ -1158,6 +1158,7 @@ void test_registered() {
   for (uint16_t op : kStdlibOps) has_density(op);
   for (uint16_t op : kStdlibLpmfOps) has_density(op);
   for (uint16_t op : kStdlibCdfOps) has_density(op);
+  for (uint16_t op : kStdlibIntCdfOps) has_density(op);
   check(stanli::stdlib_densities().size() == n,
         "runtime/stdlib defines a density for each stdlib kernel");
 }
@@ -1973,8 +1974,8 @@ void cdf_check(std::mt19937_64& rng, std::integral_constant<int, K>,
 }
 
 void test_cdf_std_normal() {
-  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 49,
-        "49 stdlib CDF/LCDF/LCCDFs registered");
+  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 54,
+        "54 stdlib CDF/LCDF/LCCDFs registered");
   std::mt19937_64 rng(2001);
   auto K1 = std::integral_constant<int, 1>{};
   auto K2 = std::integral_constant<int, 2>{};
@@ -3091,6 +3092,8 @@ void test_every_family() {
   std::vector<uint16_t> ops(std::begin(kStdlibOps), std::end(kStdlibOps));
   ops.insert(ops.end(), std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps));
   ops.insert(ops.end(), std::begin(kStdlibCdfOps), std::end(kStdlibCdfOps));
+  ops.insert(ops.end(), std::begin(kStdlibIntCdfOps),
+             std::end(kStdlibIntCdfOps));
   const double reals[] = {0.3, 0.6, 1.5, 2.5, 0.1};
   const int ints[][2] = {{2, 5}, {1, 3}, {0, 4}, {3, 3}};
   size_t checked = 0;

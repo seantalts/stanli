@@ -1,0 +1,9 @@
+// bernoulli_cdf(n | theta), after Stan Math's prim/prob/bernoulli_cdf.hpp.
+real bernoulli_cdf(int n, real theta) {
+  check_bounded("bernoulli_cdf", "Probability parameter", theta, 0, 1);
+  if (any_empty()) return 1;
+  real is_zero = n == 0 ? 1.0 : 0.0;
+  real t_safe = is_zero != 0.0 ? theta : 0.0;
+  real p = 1.0 - t_safe;
+  return n < 0 ? 0.0 : (is_zero != 0.0 ? p : 1.0);
+}

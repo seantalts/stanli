@@ -178,19 +178,16 @@ void test_const_fold_scalar_and_vector() {
 // still rejects as CmdStan does.
 void test_const_fold_kernel_calls() {
   KernelSite site;
-  if (!bind_kernel_site(OP_STUDENT_T_LCCDF, 0, {1, 1, 1, 1}, 1, {}, nullptr,
-                        &site))
-    throw std::logic_error("no OP_STUDENT_T_LCCDF kernel");
+  if (!bind_kernel_site(OP_GAMMA_LCCDF, 0, {1, 1, 1}, 1, {}, nullptr, &site))
+    throw std::logic_error("no OP_GAMMA_LCCDF kernel");
   for (bool bad : {false, true}) {
     const std::string tag = bad ? "throwing " : "";
     const Prog before = build([&](Builder& b) {
       const ValueId th = b.param(Type::scalar());
       const uint32_t s = b.add_site(site);
-      const ValueId c =
-          b.call_kernel(s,
-                        {b.constant(0.0), b.constant(3.0), b.constant(0.0),
-                         b.constant(bad ? -2.5 : 2.5)},
-                        {Type::scalar()})[0];
+      const ValueId c = b.call_kernel(
+          s, {b.constant(1.5), b.constant(2.0), b.constant(bad ? -1.0 : 1.0)},
+          {Type::scalar()})[0];
       b.target_add(b.binary(BinaryOp::Sub, mul(b, th, th), c));
     });
     Prog p = before;
