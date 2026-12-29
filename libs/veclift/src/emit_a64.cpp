@@ -6,35 +6,19 @@
 namespace veclift {
 namespace {
 
-using a64::AL;
-using a64::Asm;
-using a64::EQ;
-using a64::GE;
-using a64::GT;
-using a64::HI;
-using a64::HS;
-using a64::LE;
-using a64::LO;
-using a64::LS;
-using a64::LT;
-using a64::MI;
-using a64::NE;
-using a64::SP;
-using a64::VC;
-using a64::VS;
-using a64::ZR;
+using namespace a64;  // NOLINT: the encoder's names do not clash here
 
-a64::Cond int_cond(Cond c) {
-  static_assert((int)Cond::Uno == 11, "cond order");
+a64::Cond int_cond(veclift::Cond c) {
+  static_assert((int)veclift::Cond::Uno == 11, "cond order");
   static const a64::Cond kMap[] = {EQ, NE, LT, LE, GT, GE,
                                    LO, LS, HI, HS, AL, AL};
-  return (unsigned)c <= (unsigned)Cond::Uno ? kMap[(int)c] : AL;
+  return (unsigned)c <= (unsigned)veclift::Cond::Uno ? kMap[(int)c] : AL;
 }
 // After fcmp: unordered sets C and V.
-a64::Cond fp_cond(Cond c) {
+a64::Cond fp_cond(veclift::Cond c) {
   static const a64::Cond kMap[] = {EQ, NE, MI, LS, GT, GE,
                                    AL, AL, AL, AL, VC, VS};
-  return (unsigned)c <= (unsigned)Cond::Uno ? kMap[(int)c] : AL;
+  return (unsigned)c <= (unsigned)veclift::Cond::Uno ? kMap[(int)c] : AL;
 }
 
 class A64Emitter final : public Emitter {
@@ -103,10 +87,7 @@ class A64Emitter final : public Emitter {
   void jump(int l) override { as_.b(l); }
   void branch(uint32_t v, bool nz, int l) override {
     const int r = G(v, 0);
-    if (nz)
-      as_.cbnz(false, r, l);
-    else
-      as_.cbz(false, r, l);
+    nz ? as_.cbnz(false, r, l) : as_.cbz(false, r, l);
   }
   void load_imm(int r, uint64_t v) override { as_.mov_imm(r, v); }
   void branch_cmp(uint32_t id, bool t, int l) override {
@@ -190,12 +171,7 @@ class A64Emitter final : public Emitter {
       as_.mov_imm(r, bits);
   }
   void emit_reg_move(int d, int s, int cls, int bytes) override {
-    if (cls)
-      as_.vmov(d, s);
-    else if (bytes == 4)
-      as_.mov_w(d, s);
-    else
-      as_.mov(d, s);
+    cls ? as_.vmov(d, s) : (bytes == 4 ? as_.mov_w(d, s) : as_.mov(d, s));
   }
   void emit_mem_move(bool load, int r, Loc slot, int cls, int bytes) override {
     const int sz = cls ? (bytes > 8 ? Asm::Q16 : Asm::D8)
@@ -248,10 +224,10 @@ class A64Emitter final : public Emitter {
   a64::Cond cmp_flags(const Inst& in) {
     if (I(in.a).type == Type::F64) {
       as_.fcmp(F(in.a, 0), F(in.b, 1));
-      return fp_cond((Cond)in.aux);
+      return fp_cond((veclift::Cond)in.aux);
     }
     int_cmp(in);
-    return int_cond((Cond)in.aux);
+    return int_cond((veclift::Cond)in.aux);
   }
   // Sets the flags as cmp of the integer operands a and b.
   void int_cmp(const Inst& in) {
@@ -275,29 +251,21 @@ void A64Emitter::fconst(int d, uint64_t bits) {
 
 void A64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool x) {
   int64_t k;
-  if ((t == Type::I32 || t == Type::I64) && imm_b(*fn_, in, ri_, &k)) {
+  if (is_int_scalar(t) && imm_b(*fn_, in, ri_, &k)) {
     const int a = G(in.a, 0), d = D(id, 0);
     const uint32_t u = (uint32_t)(k < 0 ? -k : k);
-    switch (in.op) {
-      case Op::Add:
-        k < 0 ? (void)as_.sub_imm(x, d, a, u) : (void)as_.add_imm(x, d, a, u);
-        break;
-      case Op::Sub:
-        k < 0 ? (void)as_.add_imm(x, d, a, u) : (void)as_.sub_imm(x, d, a, u);
-        break;
-      case Op::Shl:
-        as_.lsl_imm(x, d, a, u);
-        break;
-      case Op::Lshr:
-        as_.lsr_imm(x, d, a, u);
-        break;
-      default:
-        as_.asr_imm(x, d, a, u);
-        break;
-    }
+    if (in.op == Op::Add || in.op == Op::Sub)
+      (in.op == Op::Add) == (k >= 0) ? as_.add_imm(x, d, a, u)
+                                     : as_.sub_imm(x, d, a, u);
+    else if (in.op == Op::Shl)
+      as_.lsl_imm(x, d, a, u);
+    else if (in.op == Op::Lshr)
+      as_.lsr_imm(x, d, a, u);
+    else
+      as_.asr_imm(x, d, a, u);
     return W(id, d);
   }
-  if (t == Type::I32 || t == Type::I64) {
+  if (is_int_scalar(t)) {
     static_assert((int)Op::Ashr - (int)Op::Add == 9, "bin op order");
     using BinFn = void (Asm::*)(bool, int, int, int);
     static const BinFn kInt[] = {&Asm::add,  &Asm::sub, &Asm::mul, &Asm::sdiv,
@@ -341,7 +309,7 @@ void A64Emitter::emit_binop(uint32_t id, const Inst& in, Type t, bool x) {
 }
 
 void A64Emitter::emit_unary(uint32_t id, const Inst& in, Type t, bool x) {
-  if (in.op == Op::Neg && (t == Type::I32 || t == Type::I64)) {
+  if (in.op == Op::Neg && is_int_scalar(t)) {
     const int a = G(in.a, 0), d = D(id, 0);
     as_.neg(x, d, a);
     return W(id, d);
@@ -387,8 +355,8 @@ void A64Emitter::emit_fma(uint32_t id, const Inst& in, Type t) {
 
 void A64Emitter::emit_cmp(uint32_t id, const Inst& in) {
   const Type st = I(in.a).type;
-  const Cond c = (Cond)in.aux;
-  if (st == Type::I32 || st == Type::I64) {
+  const veclift::Cond c = (veclift::Cond)in.aux;
+  if (is_int_scalar(st)) {
     int_cmp(in);
     const int d = D(id, 0);
     as_.cset(d, int_cond(c));
@@ -401,34 +369,19 @@ void A64Emitter::emit_cmp(uint32_t id, const Inst& in) {
     return W(id, d);
   }
   const int a = F(in.a, 0), b = F(in.b, 1), d = D(id, 1);
-  switch (c) {
-    case Cond::Eq:
-      as_.rrr(Asm::VFCMEQ, d, a, b);
-      break;
-    case Cond::Ne:
-      as_.rrr(Asm::VFCMEQ, d, a, b);
-      as_.f1(Asm::VNOT, d, d);
-      break;
-    case Cond::Lt:
-      as_.rrr(Asm::VFCMGT, d, b, a);
-      break;
-    case Cond::Le:
-      as_.rrr(Asm::VFCMGE, d, b, a);
-      break;
-    case Cond::Gt:
-      as_.rrr(Asm::VFCMGT, d, a, b);
-      break;
-    case Cond::Ge:
-      as_.rrr(Asm::VFCMGE, d, a, b);
-      break;
-    default: {  // Ord / Uno
-      const int t2 = scratch(1, 2);
-      as_.rrr(Asm::VFCMEQ, t2, a, a);
-      as_.rrr(Asm::VFCMEQ, d, b, b);
-      as_.rrr(Asm::VAND, d, d, t2);
-      if (c == Cond::Uno) as_.f1(Asm::VNOT, d, d);
-      break;
-    }
+  if (c == veclift::Cond::Eq || c == veclift::Cond::Ne) {
+    as_.rrr(Asm::VFCMEQ, d, a, b);
+    if (c == veclift::Cond::Ne) as_.f1(Asm::VNOT, d, d);
+  } else if (c == veclift::Cond::Ord || c == veclift::Cond::Uno) {
+    const int t2 = scratch(1, 2);
+    as_.rrr(Asm::VFCMEQ, t2, a, a);
+    as_.rrr(Asm::VFCMEQ, d, b, b);
+    as_.rrr(Asm::VAND, d, d, t2);
+    if (c == veclift::Cond::Uno) as_.f1(Asm::VNOT, d, d);
+  } else {
+    const bool gt = c == veclift::Cond::Lt || c == veclift::Cond::Gt;
+    const bool sw = c == veclift::Cond::Lt || c == veclift::Cond::Le;
+    as_.rrr(gt ? Asm::VFCMGT : Asm::VFCMGE, d, sw ? b : a, sw ? a : b);
   }
   return W(id, d);
 }
@@ -536,13 +489,11 @@ void A64Emitter::emit_vmask_pred(uint32_t id, const Inst& in) {
   const int m = F(in.a, 0), d = D(id, 0), s = scratch(1, 2);
   as_.f1(Asm::ADDP_D, s, m);  // lanes are 0 or -1: sum 0, -1 or -2
   as_.f1(Asm::FMOV_XD, d, s);
-  if (in.op == Op::Vany) {
+  if (in.op == Op::Vany)
     as_.cmp_imm(true, d, 0);
-    as_.cset(d, NE);
-  } else {
+  else
     as_.cmn_imm(true, d, 2);
-    as_.cset(d, EQ);
-  }
+  as_.cset(d, in.op == Op::Vany ? NE : EQ);
   return W(id, d);
 }
 

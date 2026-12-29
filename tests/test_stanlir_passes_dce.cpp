@@ -1175,6 +1175,39 @@ void test_unified_goal_guards() {
     }
   }
 
+  // 4c. Single-iteration OR-reduction loop (iv = 0..0) guarding Extract(v, 0)
+  //     keeps the extract-proof fallback even though len(x) == 1 makes
+  //     whole_vec == true for lo1 == 0 && hi1 == 0.
+  {
+    const Prog before = build([&](Builder& b) {
+      const ValueId v = b.param(Type::vec(2));
+      const ValueId i0 = b.constant_i32(0);
+      const uint32_t f0_off = (uint32_t)b.module().pool.size();
+      b.module().pool.push_back(0.0);
+      const ValueId f0 =
+          b.emit1(OpKind::Const, 0, {}, Type::scalar(Elem::I1), f0_off);
+      auto scan = b.for_loop(
+          i0, i0, {f0}, [&](ValueId iv, const std::vector<ValueId>& acc) {
+            const ValueId vi = b.extract(v, {iv});
+            const ValueId bad = b.binary(BinaryOp::Or, b.cmp(CmpOp::Ne, vi, vi),
+                                         b.cmp(CmpOp::Le, vi, b.constant(0.0)));
+            return std::vector<ValueId>{b.binary(BinaryOp::Or, acc[0], bad)};
+          });
+      reject_if(b, scan[0], "non-positive");
+      const ValueId v0 = b.extract(v, {i0});
+      const ValueId p_bound = b.cmp(CmpOp::Gt, v0, b.constant(0.0));
+      b.target_add(b.select(p_bound, v0, b.constant(-5.0)));
+    });
+    Prog after = before;
+    pass_const_fold_and_licm(after.m, after.fn, PassOptions{});
+    pass_dce_and_cleanup(after.m, after.fn);
+    // Guard loop retains its 2 Cmp ops; the redundant v0 > 0.0 probe folds.
+    expect_count("or-loop iv=0..0 extract guard: cmps left",
+                 count(after, OpKind::Cmp), 2);
+    check_parity("or-loop iv=0..0 extract guard", before, after,
+                 {{1.0, -2.0}, {-1.0, 2.0}, {kNan, 2.0}}, 0.0);
+  }
+
   // 4b. Constant out-of-bounds Extract after a whole-vector guard preserves
   //     the original index out-of-bounds error.
   {

@@ -149,13 +149,10 @@ class ValMap {
     return vals_[idx];
   }
   const T& operator[](uint32_t v) const {
-    const int32_t idx = index_.find(v);
-    return idx < 0 ? def_ : vals_[(size_t)idx];
+    const T* p = find(v);
+    return p ? *p : def_;
   }
-  T* find(uint32_t v) {
-    const int32_t idx = index_.find(v);
-    return idx < 0 ? nullptr : &vals_[(size_t)idx];
-  }
+  T* find(uint32_t v) { return const_cast<T*>(std::as_const(*this).find(v)); }
   const T* find(uint32_t v) const {
     const int32_t idx = index_.find(v);
     return idx < 0 ? nullptr : &vals_[(size_t)idx];
@@ -244,23 +241,22 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   const auto len = [&](ValueId v) { return (int64_t)m.types[v.v].size(); };
   if (len(iv_val) != 1) return false;
 
-  const auto adj_offset = [&](ValueId v) -> int64_t {
-    return fn_adj_offset(m, fn, v);
-  };
+  const auto adj_offset = [&](ValueId v) { return fn_adj_offset(m, fn, v); };
   const auto has_c = [&](ValueId v) { return adj_offset(v) != kNo; };
   const auto comp_offset = [&](ValueId v) -> int64_t {
     if (!has_c(v) || fn.comp_cell.empty()) return kNo;
     const uint32_t ci = fn.val_to_adj_cell[v.v];
-    if (ci >= fn.comp_cell.size()) return kNo;
-    const uint32_t ec = fn.comp_cell[ci];
-    if (ec == kNone || ec >= fn.adj_cell_offset.size()) return kNo;
-    return fn.adj_cell_offset[ec];
+    if (ci >= fn.comp_cell.size() || fn.comp_cell[ci] == kNone ||
+        fn.comp_cell[ci] >= fn.adj_cell_offset.size())
+      return kNo;
+    return fn.adj_cell_offset[fn.comp_cell[ci]];
+  };
+  const auto is_nop_yield = [&](const Op& x) {
+    return x.kind == OpKind::Yield && x.n_in == 0;
   };
   const auto is_empty = [&](uint32_t r) {
     const auto& rops = m.regions[r].ops;
-    return rops.empty() ||
-           (rops.size() == 1 && m.op(rops[0]).kind == OpKind::Yield &&
-            m.op(rops[0]).n_in == 0);
+    return rops.empty() || (rops.size() == 1 && is_nop_yield(m.op(rops[0])));
   };
   const auto is_reject_only = [&](uint32_t r) {
     bool has_rej = false;
@@ -268,8 +264,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       const Op x = m.op(oi);
       if (x.kind == OpKind::Reject)
         has_rej = true;
-      else if (x.kind != OpKind::Const &&
-               !(x.kind == OpKind::Yield && x.n_in == 0))
+      else if (x.kind != OpKind::Const && !is_nop_yield(x))
         return false;
     }
     return has_rej;
@@ -283,25 +278,22 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   ValMap<int64_t> cint(kNo);
   std::vector<int64_t> cells;
 
-  const auto is_cell = [&](int64_t off) {
-    return std::binary_search(cells.begin(), cells.end(), off);
+  const auto is_cell = [&](int64_t o) {
+    return std::binary_search(cells.begin(), cells.end(), o);
   };
-  const auto add_cell = [&](int64_t off) {
-    const auto it = std::lower_bound(cells.begin(), cells.end(), off);
-    if (it == cells.end() || *it != off) cells.insert(it, off);
+  const auto add_cell = [&](int64_t o) {
+    const auto it = std::lower_bound(cells.begin(), cells.end(), o);
+    if (it == cells.end() || *it != o) cells.insert(it, o);
   };
   const auto mark_body_val = [&](ValueId v) {
-    if (!body_vals[v.v]) {
-      body_vals[v.v] = 1;
-      if (out) plan.body_vals.push_back(v.v);
-    }
+    if (!body_vals[v.v] && ((body_vals[v.v] = 1), out))
+      plan.body_vals.push_back(v.v);
   };
   const auto record_affine = [&](ValueId v, int32_t off, bool wrapped) {
     aff[v.v] = (int64_t)off;
     aff_wrapped[v.v] = wrapped ? 1 : 0;
     if (out) plan.affine_iv.push_back({v.v, off, wrapped});
   };
-
   mark_body_val(iv_val);
   record_affine(iv_val, 0, false);
 
@@ -354,6 +346,18 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
   const auto scalar_io = [&](const Op& x, int ni) {
     return x.n_in == ni && x.n_out == 1 && lens(x, 0, ni);
   };
+  const auto safe_cast = [](CastOp c) {
+    return c == CastOp::ToF64 || c == CastOp::ToI1;
+  };
+  const auto has_pair_alias = [&](const Op& x, int n, const bool* act) {
+    for (int a = 0; a < n; ++a)
+      for (int b = a + 1; b < n; ++b)
+        if (act[a] && act[b]) {
+          const int64_t oa = adj_offset(m.in(x, a));
+          if (oa != kNo && oa == adj_offset(m.in(x, b))) return true;
+        }
+    return false;
+  };
 
   size_t n_vals = 0;
   const auto check_pure = [&](uint32_t r) {
@@ -365,42 +369,42 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
       if ((x.flags & kMayThrow) || x.n_out != 1 || !lens(x, 0, x.n_in) ||
           len(m.out(x, 0)) != 1)
         return false;
-      bool ok = false;
       switch (x.kind) {
         case OpKind::Const:
           if (x.aux >= m.pool.size()) return false;
           mark_body_val(m.out(x, 0));
           continue;
         case OpKind::Unary:
-          ok = x.n_in == 1 && (unary_block_inline((UnaryOp)x.sub) ||
-                               (UnaryOp)x.sub == UnaryOp::INeg);
+          if (x.n_in != 1 || !(unary_block_inline((UnaryOp)x.sub) ||
+                               (UnaryOp)x.sub == UnaryOp::INeg))
+            return false;
           break;
         case OpKind::Binary:
-          ok = x.n_in == 2 && (binary_block_inline((BinaryOp)x.sub) ||
+          if (x.n_in != 2 || !(binary_block_inline((BinaryOp)x.sub) ||
                                (BinaryOp)x.sub == BinaryOp::IAdd ||
                                (BinaryOp)x.sub == BinaryOp::ISub ||
-                               (BinaryOp)x.sub == BinaryOp::IMul);
+                               (BinaryOp)x.sub == BinaryOp::IMul))
+            return false;
           break;
         case OpKind::Ternary:
-          ok = x.n_in == 3 && (TernaryOp)x.sub == TernaryOp::Fma &&
-               (x.aux & kFmaContracted) != 0;
+          if (x.n_in != 3 || (TernaryOp)x.sub != TernaryOp::Fma ||
+              (x.aux & kFmaContracted) == 0)
+            return false;
           break;
         case OpKind::Cmp:
-          ok = x.n_in == 2 && x.sub <= (uint16_t)CmpOp::Ne;
+          if (x.n_in != 2 || x.sub > (uint16_t)CmpOp::Ne) return false;
           break;
         case OpKind::Select:
-          ok = x.n_in == 3;
+          if (x.n_in != 3) return false;
           break;
         case OpKind::Cast:
           // CastOp::ToI32 may throw on NaN/out-of-range, so never
           // speculatively execute it inside a pure If arm.
-          ok = x.n_in == 1 && ((CastOp)x.sub == CastOp::ToF64 ||
-                               (CastOp)x.sub == CastOp::ToI1);
+          if (x.n_in != 1 || !safe_cast((CastOp)x.sub)) return false;
           break;
         default:
-          break;
+          return false;
       }
-      if (!ok) return false;
       mark_body_val(m.out(x, 0));
       ++n_vals;
     }
@@ -458,19 +462,14 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         const ValueId a = m.in(x, 0), b = m.in(x, 1), y = m.out(x, 0);
         const auto bop = (BinaryOp)x.sub;
         if (bop == BinaryOp::IAdd || bop == BinaryOp::ISub) {
-          const auto aff_step = [&](int64_t av, int64_t cv, bool sub) {
-            if (av != kNo && cv != kNo)
-              record_affine(
-                  y,
-                  (int32_t)(sub ? (uint32_t)(int32_t)av - (uint32_t)(int32_t)cv
-                                : (uint32_t)(int32_t)av +
-                                      (uint32_t)(int32_t)cv),
-                  true);
-          };
-          if (bop == BinaryOp::ISub || aff[a.v] != kNo)
-            aff_step(aff[a.v], cint[b.v], bop == BinaryOp::ISub);
-          else
-            aff_step(aff[b.v], cint[a.v], false);
+          const bool sub = bop == BinaryOp::ISub;
+          const int64_t av = (sub || aff[a.v] != kNo) ? aff[a.v] : aff[b.v];
+          const int64_t cv = (sub || aff[a.v] != kNo) ? cint[b.v] : cint[a.v];
+          if (av != kNo && cv != kNo) {
+            const uint32_t ua = (uint32_t)(int32_t)av;
+            const uint32_t uc = (uint32_t)(int32_t)cv;
+            record_affine(y, (int32_t)(sub ? ua - uc : ua + uc), true);
+          }
         }
         emit_val(y);
         break;
@@ -500,8 +499,7 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
         if (!scalar_io(x, 1)) return false;
         if ((CastOp)x.sub == CastOp::ToI32) {
           if (in_active_if || !cpu_has_native_round()) return false;
-        } else if ((CastOp)x.sub != CastOp::ToF64 &&
-                   (CastOp)x.sub != CastOp::ToI1) {
+        } else if (!safe_cast((CastOp)x.sub)) {
           return false;
         }
         emit_val(m.out(x, 0));
@@ -603,19 +601,26 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           if (out) plan.shadow_writes.push_back({oi.v, occ, d.v, off, comp});
           return true;
         };
+        const auto check_rule_dsts = [&](int n, const bool* act,
+                                         bool no_alias) {
+          if (no_alias && has_pair_alias(x, n, act)) return false;
+          for (int k = 0; k < n; ++k)
+            if (act[k] && !reg_dst(m.in(x, k), (uint8_t)k)) return false;
+          return true;
+        };
         switch ((AdjMode)x.sub) {
           case AdjMode::Whole:
           case AdjMode::Assign:
-            if (x.n_in != 2 || !lens(x, 1, 1) || !reg_dst(m.in(x, 0), 0))
-              return false;
-            break;
           case AdjMode::Lp:
-            if (x.n_in != 1 || !reg_dst(m.in(x, 0), 0)) return false;
-            break;
-          case AdjMode::SelectRoute:
-            if (x.n_in != 3 || !lens(x, 1, 2) || !reg_dst(m.in(x, 0), 0))
+          case AdjMode::SelectRoute: {
+            const auto mode = (AdjMode)x.sub;
+            const int ni = mode == AdjMode::Lp            ? 1
+                           : mode == AdjMode::SelectRoute ? 3
+                                                          : 2;
+            if (x.n_in != ni || !lens(x, 1, ni - 1) || !reg_dst(m.in(x, 0), 0))
               return false;
             break;
+          }
           case AdjMode::Index: {
             if (in_active_if || x.n_in != 3) return false;
             // Only allow compensated AdjMode::Index on runtime-bound For loops
@@ -656,39 +661,25 @@ bool plan_block_loop(const Module& m, const Function& fn, uint32_t body_reg,
           }
           case AdjMode::BinaryRule: {
             const auto bop = (BinaryOp)(x.aux & 0xFFFFu);
-            const bool act_a = ((x.aux >> 16) & 1u) != 0,
-                       act_b = ((x.aux >> 17) & 1u) != 0;
-            if (x.n_in < 6 || !binary_block_pb_ok(bop) || !lens(x, 2, 4))
-              return false;
-            if (act_a && act_b &&
-                (bop == BinaryOp::Div || binary_block_pb_lane_call(bop))) {
-              const int64_t ca = adj_offset(m.in(x, 0));
-              if (ca != kNo && ca == adj_offset(m.in(x, 1))) return false;
-            }
-            if ((act_a && !reg_dst(m.in(x, 0), 0)) ||
-                (act_b && !reg_dst(m.in(x, 1), 1)))
+            const bool act[2] = {((x.aux >> 16) & 1u) != 0,
+                                 ((x.aux >> 17) & 1u) != 0};
+            if (x.n_in < 6 || !binary_block_pb_ok(bop) || !lens(x, 2, 4) ||
+                !check_rule_dsts(
+                    2, act,
+                    bop == BinaryOp::Div || binary_block_pb_lane_call(bop)))
               return false;
             break;
           }
           case AdjMode::TernaryRule: {
             const auto top = (TernaryOp)(x.aux & 0xFFFFu);
-            if (x.n_in < 8 ||
-                (top != TernaryOp::Fma && top != TernaryOp::LogMix) ||
-                !lens(x, 3, 5))
-              return false;
             const bool act[3] = {((x.aux >> 16) & 1u) != 0,
                                  ((x.aux >> 17) & 1u) != 0,
                                  ((x.aux >> 18) & 1u) != 0};
-            if (top == TernaryOp::LogMix) {
-              for (int a = 0; a < 3; ++a)
-                for (int b = a + 1; b < 3; ++b)
-                  if (act[a] && act[b]) {
-                    const int64_t oa = adj_offset(m.in(x, a));
-                    if (oa != kNo && oa == adj_offset(m.in(x, b))) return false;
-                  }
-            }
-            for (int k = 0; k < 3; ++k)
-              if (act[k] && !reg_dst(m.in(x, k), (uint8_t)k)) return false;
+            if (x.n_in < 8 ||
+                (top != TernaryOp::Fma && top != TernaryOp::LogMix) ||
+                !lens(x, 3, 5) ||
+                !check_rule_dsts(3, act, top == TernaryOp::LogMix))
+              return false;
             break;
           }
           default:
@@ -778,17 +769,27 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   const auto scalar = [&](ValueId v, Elem e) {
     return m.types[v.v].size() == 1 && m.types[v.v].elem == e;
   };
-  const auto bin = [&](ValueId v, BinaryOp b) -> std::optional<Op> {
+  const auto match_op = [&](ValueId v, OpKind k,
+                            uint16_t sub) -> std::optional<Op> {
     const auto x = top(v);
-    if (!x || x->kind != OpKind::Binary || (BinaryOp)x->sub != b ||
-        x->n_in != 2 || x->law != 0)
-      return std::nullopt;
-    return x;
+    return (x && x->kind == k && x->sub == sub) ? x : std::nullopt;
+  };
+  const auto konst_eq = [&](ValueId v, double val) {
+    const auto c = konst(v);
+    return c && *c == val;
+  };
+  const auto bin = [&](ValueId v, BinaryOp b) -> std::optional<Op> {
+    const auto x = match_op(v, OpKind::Binary, (uint16_t)b);
+    return (x && x->n_in == 2 && x->law == 0) ? x : std::nullopt;
   };
   const auto other_in = [&](const Op& op, ValueId a, ValueId* out_b) {
     if (m.in(op, 0) == a) return *out_b = m.in(op, 1), true;
     if (m.in(op, 1) == a) return *out_b = m.in(op, 0), true;
     return false;
+  };
+  const auto is_bin_eq = [&](ValueId v, BinaryOp b, ValueId a0, ValueId a1) {
+    const auto op = bin(v, b);
+    return op && m.in(*op, 0) == a0 && m.in(*op, 1) == a1;
   };
   ReduceLoopShape shape;
   shape.carries.resize((size_t)nc);
@@ -812,22 +813,16 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
       if (!c_op || !scalar(comp, Elem::F64) || n_uses(comp) != 1 ||
           !other_in(*c_op, comp, &es))
         continue;
-      const auto es_op = top(es);
-      const auto zero = es_op && es_op->kind == OpKind::Select
-                            ? konst(m.in(*es_op, 2))
-                            : std::nullopt;
+      const auto es_op = match_op(es, OpKind::Select, 0);
+      if (!es_op || !konst_eq(m.in(*es_op, 2), 0.0)) continue;
       const auto fin =
-          zero && *zero == 0.0 ? top(m.in(*es_op, 0)) : std::nullopt;
-      const auto inf =
-          fin && fin->kind == OpKind::Cmp && (CmpOp)fin->sub == CmpOp::Lt
-              ? konst(m.in(*fin, 1))
-              : std::nullopt;
-      const auto abs = inf && *inf == std::numeric_limits<double>::infinity()
-                           ? top(m.in(*fin, 0))
-                           : std::nullopt;
-      if (!abs || abs->kind != OpKind::Unary ||
-          (UnaryOp)abs->sub != UnaryOp::Fabs || m.in(*abs, 0) != s)
+          match_op(m.in(*es_op, 0), OpKind::Cmp, (uint16_t)CmpOp::Lt);
+      if (!fin ||
+          !konst_eq(m.in(*fin, 1), std::numeric_limits<double>::infinity()))
         continue;
+      const auto abs =
+          match_op(m.in(*fin, 0), OpKind::Unary, (uint16_t)UnaryOp::Fabs);
+      if (!abs || m.in(*abs, 0) != s) continue;
       // e = (sum - (s - v)) + (term - v), v = s - sum.
       const ValueId e = m.in(*es_op, 1);
       const auto e_op = bin(e, BinaryOp::Add);
@@ -842,10 +837,8 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
           continue;
         vv = m.in(*r_op, 1);
         svv = m.in(*l_op, 1);
-        const auto v_op = bin(vv, BinaryOp::Sub),
-                   sv_op = bin(svv, BinaryOp::Sub);
-        ok = v_op && sv_op && m.in(*v_op, 0) == s && m.in(*v_op, 1) == sum &&
-             m.in(*sv_op, 0) == s && m.in(*sv_op, 1) == vv;
+        ok = is_bin_eq(vv, BinaryOp::Sub, s, sum) &&
+             is_bin_eq(svv, BinaryOp::Sub, s, vv);
       }
       if (!ok) continue;
       // The step's values feed only the step and the Yield.
@@ -946,9 +939,9 @@ ArmFact arm_neg(ArmFact a) {
 ArmFact arm_mul(const ArmFact& a, const ArmFact& b) {
   if (a.kind == ArmFact::kExact && b.kind == ArmFact::kExact)
     return arm_with(arm_fact(ArmFact::kExact, a.k * b.k), a, b);
-  if ((a.is_zero() && b.is_finite()) || (b.is_zero() && a.is_finite()))
-    return arm_with(arm_fact(ArmFact::kZero), a, b);
-  return {};
+  return ((a.is_zero() && b.is_finite()) || (b.is_zero() && a.is_finite()))
+             ? arm_with(arm_fact(ArmFact::kZero), a, b)
+             : ArmFact{};
 }
 
 // a + b, or a - b when `sub`.
@@ -963,9 +956,9 @@ ArmFact arm_add(const ArmFact& a, const ArmFact& b, bool sub) {
     return arm_with(b, a, b);
   if (a.is_zero() && b.is_zero())
     return arm_with(arm_fact(ArmFact::kZero), a, b);
-  if ((a.is_zero() && b.is_finite()) || (b.is_zero() && a.is_finite()))
-    return arm_with(arm_fact(ArmFact::kFinite), a, b);
-  return {};
+  return ((a.is_zero() && b.is_finite()) || (b.is_zero() && a.is_finite()))
+             ? arm_with(arm_fact(ArmFact::kFinite), a, b)
+             : ArmFact{};
 }
 
 ArmFact arm_join(const ArmFact& a, const ArmFact& b) {
@@ -974,13 +967,19 @@ ArmFact arm_join(const ArmFact& a, const ArmFact& b) {
     return arm_with(a, a, b);
   if (a.is_zero() && b.is_zero())
     return arm_with(arm_fact(ArmFact::kZero), a, b);
-  if (a.is_finite() && b.is_finite())
-    return arm_with(arm_fact(ArmFact::kFinite), a, b);
-  return {};
+  return (a.is_finite() && b.is_finite())
+             ? arm_with(arm_fact(ArmFact::kFinite), a, b)
+             : ArmFact{};
 }
 
 class ArmAnalysis {
  public:
+  template <class Fn>
+  void for_each_if_op(const Op& x, Fn&& fn) const {
+    for (int a = 0; a < x.n_regions; ++a)
+      for (OpId roi : m_.region(x.region_id(a)).ops) fn(m_.op(roi));
+  }
+
   ArmAnalysis(const Module& m, const Function& fn, const Region& body,
               const BlockLoopPlan& plan, const FnConsts& consts)
       : m_(m), fn_(fn), body_(body), plan_(plan), consts_(consts) {
@@ -988,12 +987,10 @@ class ArmAnalysis {
       const Op x = m.op(body.ops[i]);
       for (int k = 0; k < x.n_out; ++k) def_pos_[m.out(x, k).v] = (int64_t)i;
       if (x.kind == OpKind::If)
-        for (int a = 0; a < x.n_regions; ++a)
-          for (OpId roi : m.region(x.region_id(a)).ops) {
-            const Op y = m.op(roi);
-            for (int k = 0; k < y.n_out; ++k)
-              def_pos_[m.out(y, k).v] = (int64_t)i;
-          }
+        for_each_if_op(x, [&](const Op& y) {
+          for (int k = 0; k < y.n_out; ++k)
+            def_pos_[m.out(y, k).v] = (int64_t)i;
+        });
     }
   }
 
@@ -1033,11 +1030,9 @@ class ArmAnalysis {
         return;
       case OpKind::If:
         r.push_back(m_.in(x, 0));
-        for (int a = 0; a < x.n_regions; ++a)
-          for (OpId roi : m_.region(x.region_id(a)).ops) {
-            const Op y = m_.op(roi);
-            for (int k = 0; k < y.n_in; ++k) r.push_back(m_.in(y, k));
-          }
+        for_each_if_op(x, [&](const Op& y) {
+          for (int k = 0; k < y.n_in; ++k) r.push_back(m_.in(y, k));
+        });
         return;
       default:
         for (int k = 0; k < x.n_in; ++k) r.push_back(m_.in(x, k));
@@ -1145,6 +1140,10 @@ class ArmAnalysis {
         if (a.val == v.v) return true;
       return false;
     };
+    const auto cell_is_live = [&](ValueId v) {
+      const int64_t c = cell_of(v);
+      return c < 0 || cell_live[c];
+    };
     // A cell that a live op reads keeps every write to it, even one after
     // the read, so the pass repeats until the live cells settle.
     for (bool again = true; again;) {
@@ -1170,16 +1169,12 @@ class ArmAnalysis {
           case OpKind::If:
             live = x.n_out == 0;
             for (int k = 0; k < x.n_out; ++k) live |= need[m_.out(x, k).v] != 0;
-            if (live && x.n_out == 0) {
-              for (int a = 0; a < x.n_regions; ++a)
-                for (OpId roi : m_.region(x.region_id(a)).ops) {
-                  const Op y = m_.op(roi);
-                  if (y.kind == OpKind::AdjRead && y.n_in == 1) {
-                    const int64_t c = cell_of(m_.in(y, 0));
-                    if (c >= 0) cell_live[c] = 1;
-                  }
-                }
-            }
+            if (live && x.n_out == 0)
+              for_each_if_op(x, [&](const Op& y) {
+                if (y.kind == OpKind::AdjRead && y.n_in == 1)
+                  if (const int64_t c = cell_of(m_.in(y, 0)); c >= 0)
+                    cell_live[c] = 1;
+              });
             break;
           case OpKind::Cast:
             live = (CastOp)x.sub == CastOp::ToI32 || need[m_.out(x, 0).v];
@@ -1189,11 +1184,9 @@ class ArmAnalysis {
             // block.
             live = !affine(m_.in(x, 1)) || need[m_.out(x, 0).v];
             break;
-          case OpKind::AdjZero: {
-            const int64_t c = cell_of(m_.in(x, 0));
-            live = c < 0 || cell_live[c];
+          case OpKind::AdjZero:
+            live = cell_is_live(m_.in(x, 0));
             break;
-          }
           case OpKind::AdjRead: {
             live = need[m_.out(x, 0).v] != 0;
             const int64_t c = cell_of(m_.in(x, 0));
@@ -1212,8 +1205,7 @@ class ArmAnalysis {
             }
             if (mode == AdjMode::SelectRoute || mode == AdjMode::Lp) {
               // Into a shadow these always run (a SelectRoute marks lanes).
-              const int64_t c = cell_of(m_.in(x, 0));
-              live = c < 0 || cell_live[c];
+              live = cell_is_live(m_.in(x, 0));
               break;
             }
             uint8_t mask = 0;
