@@ -155,35 +155,21 @@ class DaeSolve {
     const int ns = (int)ns_;
     if (!cache_.mem || cache_.n_states != n || cache_.n_sens != ns) {
       cache_.reset();
-      cache_.nv_yy = N_VNew_Serial(n, cache_.context);
-      if (!cache_.nv_yy) throw std::bad_alloc();
-      cache_.nv_yp = N_VNew_Serial(n, cache_.context);
-      if (!cache_.nv_yp) {
-        cache_.reset();
-        throw std::bad_alloc();
-      }
-      cache_.mem = IDACreate(cache_.context);
-      if (!cache_.mem) {
-        cache_.reset();
-        throw std::bad_alloc();
-      }
-      cache_.A = SUNDenseMatrix(n, n, cache_.context);
-      if (!cache_.A) {
-        cache_.reset();
-        throw std::bad_alloc();
-      }
-      cache_.LS = SUNLinSol_Dense(cache_.nv_yy, cache_.A, cache_.context);
-      if (!cache_.LS) {
-        cache_.reset();
-        throw std::bad_alloc();
-      }
-      if (ns > 0) {
-        cache_.nv_yys = N_VCloneVectorArray(ns, cache_.nv_yy);
-        cache_.nv_yps = N_VCloneVectorArray(ns, cache_.nv_yp);
-        if (!cache_.nv_yys || !cache_.nv_yps) {
+      auto req = [&](auto ptr) {
+        if (!ptr) {
           cache_.reset();
           throw std::bad_alloc();
         }
+        return ptr;
+      };
+      cache_.nv_yy = req(N_VNew_Serial(n, cache_.context));
+      cache_.nv_yp = req(N_VNew_Serial(n, cache_.context));
+      cache_.mem = req(IDACreate(cache_.context));
+      cache_.A = req(SUNDenseMatrix(n, n, cache_.context));
+      cache_.LS = req(SUNLinSol_Dense(cache_.nv_yy, cache_.A, cache_.context));
+      if (ns > 0) {
+        cache_.nv_yys = req(N_VCloneVectorArray(ns, cache_.nv_yy));
+        cache_.nv_yps = req(N_VCloneVectorArray(ns, cache_.nv_yp));
       }
       cache_.n_states = n;
       cache_.n_sens = ns;

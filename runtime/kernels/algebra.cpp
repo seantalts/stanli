@@ -192,17 +192,16 @@ class KinsolSolve {
     if (!cache_.nv_template || cache_.N != N) {
       cache_.reset();
       try {
-        cache_.nv_template = N_VNew_Serial(N, cache_.context);
-        if (!cache_.nv_template) throw std::bad_alloc();
-        cache_.J = SUNDenseMatrix(N, N, cache_.context);
-        if (!cache_.J) throw std::bad_alloc();
+        auto req = [](auto ptr) {
+          if (!ptr) throw std::bad_alloc();
+          return ptr;
+        };
+        cache_.nv_template = req(N_VNew_Serial(N, cache_.context));
+        cache_.J = req(SUNDenseMatrix(N, N, cache_.context));
         cache_.LS =
-            SUNLinSol_Dense(cache_.nv_template, cache_.J, cache_.context);
-        if (!cache_.LS) throw std::bad_alloc();
-        cache_.scaling = N_VNew_Serial(N, cache_.context);
-        if (!cache_.scaling) throw std::bad_alloc();
-        cache_.nv_x = N_VNew_Serial(N, cache_.context);
-        if (!cache_.nv_x) throw std::bad_alloc();
+            req(SUNLinSol_Dense(cache_.nv_template, cache_.J, cache_.context));
+        cache_.scaling = req(N_VNew_Serial(N, cache_.context));
+        cache_.nv_x = req(N_VNew_Serial(N, cache_.context));
         cache_.N = N;
       } catch (...) {
         cache_.reset();

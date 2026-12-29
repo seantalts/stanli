@@ -8,6 +8,20 @@ namespace stanli {
 namespace dlm {
 namespace {
 
+struct DlmParams {
+  const double *F, *G, *V, *W, *m0, *C0;
+};
+
+DlmParams unpack_dlm_params(const DlmDims& d, const double* p) {
+  const int64_t nr = d.n * d.r, nn = d.n * d.n;
+  const double* F = p;
+  const double* G = F + nr;
+  const double* V = G + nn;
+  const double* W = V + d.v_size;
+  const double* m0 = W + nn;
+  return {F, G, V, W, m0, m0 + d.n};
+}
+
 // The closed-form backward reads the forward's stash. When the forward kept
 // none (no scratch), or its value or the seed is not finite, replay the
 // forward into a local stash and run the same backward on it, so a NaN or
@@ -20,18 +34,7 @@ void gaussian_dlm_obs_bwd_replay(KernelCtx& ctx, const DlmDims& d) {
   ScratchMark scratch(ctx_scratch(ctx));
   const size_t stash_len = static_cast<size_t>(d.T * per_step);
   double* stash = scratch.arena()->alloc<double>(stash_len);
-  const double* p = ctx.in[1].data;
-  const double* const F_ptr = p;
-  p += d.n * d.r;
-  const double* const G_ptr = p;
-  p += d.n * d.n;
-  const double* const V_ptr = p;
-  p += d.v_size;
-  const double* const W_ptr = p;
-  p += d.n * d.n;
-  const double* const m0_ptr = p;
-  p += d.n;
-  const double* const C0_ptr = p;
+  const DlmParams pr = unpack_dlm_params(d, ctx.in[1].data);
   KernelCtx replay = ctx;
   replay.scratch = stash;
   const bool unit_seed = !std::isfinite(ctx.out_adj);
@@ -51,13 +54,13 @@ void gaussian_dlm_obs_bwd_replay(KernelCtx& ctx, const DlmDims& d) {
     }
   }
   if (d.v_matrix) {
-    mat_forward(replay, d, true, ctx.in[0].data, F_ptr, G_ptr, V_ptr, W_ptr,
-                m0_ptr, C0_ptr);
-    mat_backward(replay, d, F_ptr, G_ptr);
+    mat_forward(replay, d, true, ctx.in[0].data, pr.F, pr.G, pr.V, pr.W, pr.m0,
+                pr.C0);
+    mat_backward(replay, d, pr.F, pr.G);
   } else {
-    vec_forward(replay, d, true, ctx.in[0].data, F_ptr, G_ptr, V_ptr, W_ptr,
-                m0_ptr, C0_ptr);
-    vec_backward(replay, d, F_ptr, G_ptr);
+    vec_forward(replay, d, true, ctx.in[0].data, pr.F, pr.G, pr.V, pr.W, pr.m0,
+                pr.C0);
+    vec_backward(replay, d, pr.F, pr.G);
   }
   if (!unit_seed) return;
   if (y_grad) {
@@ -120,20 +123,9 @@ void gaussian_dlm_obs_fwd(KernelCtx& ctx) {
   const DlmDims d = parse_dims_or_throw(ctx);
 
   const double* const y_ptr = ctx.in[0].data;
-  const double* p = ctx.in[1].data;
-  const double* const F_ptr = p;
-  p += d.n * d.r;
-  const double* const G_ptr = p;
-  p += d.n * d.n;
-  const double* const V_ptr = p;
-  p += d.v_size;
-  const double* const W_ptr = p;
-  p += d.n * d.n;
-  const double* const m0_ptr = p;
-  p += d.n;
-  const double* const C0_ptr = p;
+  const DlmParams pr = unpack_dlm_params(d, ctx.in[1].data);
 
-  validate_inputs(d, y_ptr, F_ptr, G_ptr, V_ptr, W_ptr, m0_ptr, C0_ptr);
+  validate_inputs(d, y_ptr, pr.F, pr.G, pr.V, pr.W, pr.m0, pr.C0);
 
   if (d.r == 0 || d.T == 0 || !d.include_body) {
     ctx.out.data[0] = 0.0;
@@ -146,11 +138,11 @@ void gaussian_dlm_obs_fwd(KernelCtx& ctx) {
   double lp = 0.0;
 
   if (d.v_matrix) {
-    lp = mat_forward(ctx, d, need_stash, y_ptr, F_ptr, G_ptr, V_ptr, W_ptr,
-                     m0_ptr, C0_ptr);
+    lp = mat_forward(ctx, d, need_stash, y_ptr, pr.F, pr.G, pr.V, pr.W, pr.m0,
+                     pr.C0);
   } else {
-    lp = vec_forward(ctx, d, need_stash, y_ptr, F_ptr, G_ptr, V_ptr, W_ptr,
-                     m0_ptr, C0_ptr);
+    lp = vec_forward(ctx, d, need_stash, y_ptr, pr.F, pr.G, pr.V, pr.W, pr.m0,
+                     pr.C0);
   }
 
   ctx.out.data[0] = lp;

@@ -145,28 +145,18 @@ inline void check_psd_fast(const char* name, const double* data, int64_t k) {
   }
   double dummy = 0.0;
   const Eigen::Map<const Eigen::MatrixXd> m(k > 0 ? data : &dummy, k, k);
-  if (k == 2) {
+  auto check_fixed = [&](auto mat) {
     stanli::checks::check_symmetric(kDlmFn, name, m);
     stanli::checks::check_not_nan(kDlmFn, name, m);
-    const Eigen::Matrix2d mat = m;
-    const Eigen::LDLT<Eigen::Matrix2d> ldlt(mat);
+    mat = m;
+    const Eigen::LDLT<decltype(mat)> ldlt(mat);
     if (ldlt.info() != Eigen::Success || (ldlt.vectorD().array() < 0.0).any()) {
       stanli::checks::throw_domain_error(kDlmFn, name,
                                          "is not positive semi-definite.", "");
     }
-    return;
-  }
-  if (k == 3) {
-    stanli::checks::check_symmetric(kDlmFn, name, m);
-    stanli::checks::check_not_nan(kDlmFn, name, m);
-    const Eigen::Matrix3d mat = m;
-    const Eigen::LDLT<Eigen::Matrix3d> ldlt(mat);
-    if (ldlt.info() != Eigen::Success || (ldlt.vectorD().array() < 0.0).any()) {
-      stanli::checks::throw_domain_error(kDlmFn, name,
-                                         "is not positive semi-definite.", "");
-    }
-    return;
-  }
+  };
+  if (k == 2) return check_fixed(Eigen::Matrix2d());
+  if (k == 3) return check_fixed(Eigen::Matrix3d());
   stanli::checks::check_pos_semidefinite(kDlmFn, name, m);
 }
 
