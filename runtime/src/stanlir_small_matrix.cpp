@@ -223,20 +223,18 @@ std::optional<Call> classify(const Module& m, const FnInfo& I, const Op& op) {
         return c;
       }
       if (op.n_in != 6) return std::nullopt;
-      const auto lo0 = const_int64(m, I, m.in(op, 2));
-      const auto hi0 = const_int64(m, I, m.in(op, 3));
-      const auto lo1 = const_int64(m, I, m.in(op, 4));
-      const auto hi1 = const_int64(m, I, m.in(op, 5));
-      if (!lo0 || !hi0 || !lo1 || !hi1) return std::nullopt;
-      const int64_t len0 = len(m, m.in(op, 0)), len1 = len(m, m.in(op, 1));
-      if (*lo0 < 1 || *hi0 > len0 || *hi0 < *lo0 - 1 || *lo1 < 1 ||
-          *hi1 > len1 || *hi1 < *lo1 - 1)
-        return std::nullopt;
-      const int64_t n0 = *hi0 - *lo0 + 1, n1 = *hi1 - *lo1 + 1;
-      if (n0 != n1 || n0 < 0 || n0 > kSmallDotMaxLen) return std::nullopt;
+      const auto rng = [&](int k, int64_t lim, int64_t* off) {
+        const auto lo = const_int64(m, I, m.in(op, k));
+        const auto hi = const_int64(m, I, m.in(op, k + 1));
+        if (!lo || !hi || *lo < 1 || *hi > lim || *hi < *lo - 1)
+          return int64_t{-1};
+        *off = *lo - 1;
+        return *hi - *lo + 1;
+      };
+      const int64_t n0 = rng(2, len(m, m.in(op, 0)), &c.dot_off0);
+      const int64_t n1 = rng(4, len(m, m.in(op, 1)), &c.dot_off1);
+      if (n0 < 0 || n0 != n1 || n0 > kSmallDotMaxLen) return std::nullopt;
       c.inner = c.flops = n0;
-      c.dot_off0 = *lo0 - 1;
-      c.dot_off1 = *lo1 - 1;
       return c;
     }
     default:

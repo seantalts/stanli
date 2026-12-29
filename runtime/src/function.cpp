@@ -547,16 +547,13 @@ bool body_has_print(const stanli::mir::FunDef& f,
 
 bool any_matching_fn_has_print(const std::vector<stanli::mir::FunDef>& fun_defs,
                                std::set<const stanli::mir::FunDef*>* seen,
-                               const std::string& name,
-                               const std::string* key) {
-  for (const auto& f : fun_defs) {
-    const bool match =
-        key ? (key->empty()
-                   ? f.name == name
-                   : stanli::mir::function_key(f) == *key || f.name == name)
-            : (f.name == name);
-    if (match && body_has_print(f, fun_defs, seen)) return true;
-  }
+                               std::string_view name,
+                               std::string_view key = {}) {
+  for (const auto& f : fun_defs)
+    if ((f.name == name ||
+         (!key.empty() && stanli::mir::function_key(f) == key)) &&
+        body_has_print(f, fun_defs, seen))
+      return true;
   return false;
 }
 
@@ -571,10 +568,11 @@ bool stmt_has_print(const stanli::mir::Stmt& s,
   });
   if (found) return true;
   if (s.kind == stanli::mir::Stmt::NRFunApp &&
-      s.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
-    const std::string key = stanli::mir::function_key(s.fn_name, s.fn_overload);
-    if (any_matching_fn_has_print(fun_defs, seen, s.fn_name, &key)) return true;
-  }
+      s.fn_lib == stanli::mir::Expr::Lib::UserDefined &&
+      any_matching_fn_has_print(
+          fun_defs, seen, s.fn_name,
+          stanli::mir::function_key(s.fn_name, s.fn_overload)))
+    return true;
   for (const auto& child : s.body)
     if (stmt_has_print(child, fun_defs, seen)) return true;
   return false;
@@ -584,13 +582,13 @@ bool expr_has_print(const stanli::mir::Expr& e,
                     const std::vector<stanli::mir::FunDef>& fun_defs,
                     std::set<const stanli::mir::FunDef*>* seen) {
   if (e.kind == stanli::mir::Expr::Var &&
-      any_matching_fn_has_print(fun_defs, seen, e.name, nullptr))
+      any_matching_fn_has_print(fun_defs, seen, e.name))
     return true;
   if (e.kind == stanli::mir::Expr::FunApp &&
-      e.fn_lib == stanli::mir::Expr::Lib::UserDefined) {
-    const std::string key = stanli::mir::function_key(e);
-    if (any_matching_fn_has_print(fun_defs, seen, e.name, &key)) return true;
-  }
+      e.fn_lib == stanli::mir::Expr::Lib::UserDefined &&
+      any_matching_fn_has_print(fun_defs, seen, e.name,
+                                stanli::mir::function_key(e)))
+    return true;
   for (const auto& a : e.args)
     if (expr_has_print(a, fun_defs, seen)) return true;
   return false;

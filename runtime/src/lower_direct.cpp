@@ -125,15 +125,14 @@ void constrain_kernel(Lowering& lo, const mir::Stmt& s,
       break;
     }
     default: {
-      bool found = false;
+      opcode = 0;
       for (const Entry& e : kMap)
         if (e.kind == tr.kind) {
           opcode = e.op;
           meta = e.meta;
-          found = true;
           break;
         }
-      if (!found)
+      if (!opcode)
         lo.fail("this parameter constraint is not supported yet", tr.raw);
     }
   }
