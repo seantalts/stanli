@@ -104,13 +104,17 @@ function makeMockWasm(overrides = {}) {
     ["stanli_pathfinder_opts", "chain_id", 8, 4, 128],
     ["stanli_pathfinder_opts", "num_paths", 12, 4, 128],
     ["stanli_pathfinder_opts", "num_draws", 16, 4, 128],
-    ["stanli_walnuts_opts", "struct_size", 0, 4, 40],
-    ["stanli_walnuts_opts", "seed", 4, 4, 40],
-    ["stanli_walnuts_opts", "chain_id", 8, 4, 40],
-    ["stanli_walnuts_opts", "warmup", 12, 4, 40],
-    ["stanli_walnuts_opts", "samples", 16, 4, 40],
-    ["stanli_walnuts_opts", "max_error", 24, 8, 40],
-    ["stanli_walnuts_opts", "init_radius", 32, 8, 40],
+    ["stanli_walnuts_opts", "struct_size", 0, 4, 56],
+    ["stanli_walnuts_opts", "seed", 4, 4, 56],
+    ["stanli_walnuts_opts", "chains", 8, 4, 56],
+    ["stanli_walnuts_opts", "chain_id", 12, 4, 56],
+    ["stanli_walnuts_opts", "warmup", 16, 4, 56],
+    ["stanli_walnuts_opts", "samples", 20, 4, 56],
+    ["stanli_walnuts_opts", "max_error", 24, 8, 56],
+    ["stanli_walnuts_opts", "init_radius", 32, 8, 56],
+    ["stanli_walnuts_opts", "init", 40, 4, 56],
+    ["stanli_walnuts_opts", "num_threads", 44, 4, 56],
+    ["stanli_walnuts_opts", "refresh", 48, 4, 56],
     ["stanli_run_callbacks", "struct_size", 0, 4, 32],
     ["stanli_run_callbacks", "poll", 4, 4, 32],
     ["stanli_run_callbacks", "progress", 8, 4, 32],
@@ -216,17 +220,20 @@ function makeMockWasm(overrides = {}) {
       new Uint32Array(buf, ptr, 1)[0] = 32;
     },
     _stanli_walnuts_opts_init: (ptr) => {
-      new Uint8Array(buf, ptr, 40).fill(0);
-      new Uint32Array(buf, ptr, 1)[0] = 40;
+      new Uint8Array(buf, ptr, 56).fill(0);
+      new Uint32Array(buf, ptr, 1)[0] = 56;
+      new Int32Array(buf, ptr + 8, 1)[0] = 1;
+      new Int32Array(buf, ptr + 12, 1)[0] = 1;
       new Float64Array(buf, ptr + 32, 1)[0] = 2.0;
+      new Int32Array(buf, ptr + 44, 1)[0] = 1;
     },
     // As in capi.cpp: the worker asks for no draws, no stats, and no init,
     // and writes output rows into valuesPtr BEFORE firing the step callback.
     _stanli_sample_walnuts: (_m, wOptsPtr, drawsPtr, statsPtr, valuesPtr,
-                             runCbPtr, errPtr, errLen) => {
-      const chainId = new Int32Array(buf, wOptsPtr + 8, 1)[0];
-      const warmup = new Int32Array(buf, wOptsPtr + 12, 1)[0];
-      const samples = new Int32Array(buf, wOptsPtr + 16, 1)[0];
+                             _chainSecondsPtr, runCbPtr, errPtr, errLen) => {
+      const chainId = new Int32Array(buf, wOptsPtr + 12, 1)[0];
+      const warmup = new Int32Array(buf, wOptsPtr + 16, 1)[0];
+      const samples = new Int32Array(buf, wOptsPtr + 20, 1)[0];
       const initRadius = new Float64Array(buf, wOptsPtr + 32, 1)[0];
       const cbPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 20, 1)[0] : 0;
       const pollPtr = runCbPtr ? new Uint32Array(buf, runCbPtr + 4, 1)[0] : 0;

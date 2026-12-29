@@ -436,7 +436,7 @@ function sampleWalnuts(M, model, req, warmup, samples, width, live,
     // The start is drawn in (-2, 2) as for NUTS. WALNUTS has no
     // counterpart for most NUTS sampler columns, so it returns no stats.
     const rc = M._stanli_sample_walnuts(
-        model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
+        model, wOptsPtr, 0, 0, valuesPtr, 0, runCbPtr, errPtr, errLen);
     if (rc !== 0) throw new Error(M.UTF8ToString(errPtr));
     return {
       cols: transposeCols(M, valuesPtr, samples, width),

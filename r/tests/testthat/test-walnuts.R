@@ -308,3 +308,35 @@ test_that("sample_walnuts selects columns after transformed-data RNG rebuild", {
   expect_identical(dim(fit_x$draws)[3L], length(expected_x))
   expect_identical(dimnames(fit_x$draws)[[3L]], expected_x)
 })
+
+test_that("sample_walnuts parallel_chains matches sequential bitwise", {
+  skip_without_runtime()
+  model <- walnuts_model()
+  seq_fit <- walnuts_fit(model, chains = 4, seed = 42, warmup = 80,
+                         samples = 40, parallel_chains = 1)
+  par2_fit <- walnuts_fit(model, chains = 4, seed = 42, warmup = 80,
+                          samples = 40, parallel_chains = 2)
+  par4_fit <- walnuts_fit(model, chains = 4, seed = 42, warmup = 80,
+                          samples = 40, parallel_chains = 4)
+  def_fit <- walnuts_fit(model, chains = 4, seed = 42, warmup = 80,
+                         samples = 40)
+  for (fit in list(par2_fit, par4_fit, def_fit)) {
+    expect_identical(fit$draws, seq_fit$draws)
+    expect_identical(fit$unconstrained, seq_fit$unconstrained)
+    expect_identical(fit$sampler, seq_fit$sampler)
+    expect_length(fit$report$sampling_seconds, 4L)
+    expect_true(all(is.finite(fit$report$sampling_seconds) &
+                    fit$report$sampling_seconds >= 0))
+  }
+  loud <- capture.output(
+    walnuts_fit(model, chains = 2, seed = 42, warmup = 20, samples = 20,
+                parallel_chains = 2, refresh = 20)
+  )
+  expect_true(any(grepl("Chain [1] Iteration:   40 / 40 [100%]  (Sampling)",
+                        loud, fixed = TRUE)))
+  expect_true(any(grepl("Chain [2] Iteration:   40 / 40 [100%]  (Sampling)",
+                        loud, fixed = TRUE)))
+  expect_error(walnuts_fit(model, parallel_chains = 0), "parallel_chains")
+  expect_error(walnuts_fit(model, parallel_chains = -1), "parallel_chains")
+  expect_error(walnuts_fit(model, parallel_chains = 1.5), "parallel_chains")
+})

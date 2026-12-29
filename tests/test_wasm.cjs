@@ -230,7 +230,7 @@ createStanli().then((M) => {
   new Int32Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.samples, 1)[0] = samples;
   new Float64Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.max_error, 1)[0] = 0;
   new Float64Array(M.HEAPF64.buffer, wOptsPtr + woLayout.fields.init_radius, 1)[0] = 2;
-  const rcW = M._stanli_sample_walnuts(model, wOptsPtr, drawsPtr, 0, 0, 0,
+  const rcW = M._stanli_sample_walnuts(model, wOptsPtr, drawsPtr, 0, 0, 0, 0,
                                        errPtr, errLen);
   if (rcW !== 0) fail("walnuts: " + M.UTF8ToString(errPtr));
   let muSumW = 0;
@@ -261,7 +261,7 @@ createStanli().then((M) => {
   new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.step, 1)[0] = wCb;
   new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.interrupted, 1)[0] = intrPtr;
   const rcWV = M._stanli_sample_walnuts(
-      model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
+      model, wOptsPtr, 0, 0, valuesPtr, 0, runCbPtr, errPtr, errLen);
   M.removeFunction(wCb);
   if (rcWV !== 0) fail("sample_walnuts values: " + M.UTF8ToString(errPtr));
   if (new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] !== 0)
@@ -275,7 +275,7 @@ createStanli().then((M) => {
   new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.poll, 1)[0] = stopPoll;
   new Uint32Array(M.HEAPF64.buffer, runCbPtr + coLayout.fields.interrupted, 1)[0] = intrPtr;
   const rcWP = M._stanli_sample_walnuts(
-      model, wOptsPtr, 0, 0, valuesPtr, runCbPtr, errPtr, errLen);
+      model, wOptsPtr, 0, 0, valuesPtr, 0, runCbPtr, errPtr, errLen);
   M.removeFunction(stopPoll);
   if (rcWP !== 0 || new Int32Array(M.HEAPF64.buffer, intrPtr, 1)[0] !== 1 ||
       pollCalls < 1)

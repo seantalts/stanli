@@ -56,7 +56,7 @@ test_that("option-bearing .Call entry points validate named option lists", {
   )
   walnuts_opts <- list(
     seed = 7L, chains = 1L, warmup = 10L, samples = 4L, max_error = 0.3,
-    refresh = 0L, chain_id = 1L, init_radius = 2
+    refresh = 0L, chain_id = 1L, init_radius = 2, num_threads = 1L
   )
   laplace_opts <- list(
     seed = 7L, draws = 5L, jacobian = TRUE, calculate_lp = TRUE, refresh = 0L
@@ -183,7 +183,7 @@ test_that("swapped-order named option lists produce identical results", {
 
   w_opts <- list(
     seed = 19L, chains = 1L, warmup = 15L, samples = 6L, max_error = 0.3,
-    refresh = 0L, chain_id = 1L, init_radius = 2
+    refresh = 0L, chain_id = 1L, init_radius = 2, num_threads = 1L
   )
   w1 <- .Call("stanli_r_walnuts", model$ptr, w_opts, numeric(0), NULL,
               PACKAGE = "stanli")

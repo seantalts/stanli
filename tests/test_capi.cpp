@@ -359,8 +359,8 @@ static int abi9_sample_walnuts_stream(stanli_model* m, uint32_t seed,
   wo.max_error = max_err;
   auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, step,
                     step_user);
-  return stanli_sample_walnuts(m, &wo, draws, nullptr, nullptr, &cb, err,
-                               err_len);
+  return stanli_sample_walnuts(m, &wo, draws, nullptr, nullptr, nullptr, &cb,
+                               err, err_len);
 }
 static int abi9_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
                                           int chain_id, int warmup, int samples,
@@ -380,7 +380,7 @@ static int abi9_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
   wo.init = init;
   auto cb = abi9_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, step,
                     step_user);
-  return stanli_sample_walnuts(m, &wo, draws, stats, nullptr, &cb, err,
+  return stanli_sample_walnuts(m, &wo, draws, stats, nullptr, nullptr, &cb, err,
                                err_len);
 }
 static int abi9_sample_walnuts_values_with_poll(
@@ -400,7 +400,8 @@ static int abi9_sample_walnuts_values_with_poll(
   wo.init = init;
   auto cb = abi9_cb(poll, poll_user, nullptr, nullptr, nullptr, nullptr, step,
                     step_user, nullptr, nullptr, interrupted);
-  return stanli_sample_walnuts(m, &wo, draws, stats, values, &cb, err, err_len);
+  return stanli_sample_walnuts(m, &wo, draws, stats, values, nullptr, &cb, err,
+                               err_len);
 }
 static char* abi9_stan_to_mir_with_opts(const char* code,
                                         const char* const* inc, size_t inc_n,
@@ -2625,6 +2626,163 @@ void expect_walnuts_values_and_poll() {
                       sizeof cerr) == 0);
       expect_true("walnuts gq values match write_array before callback",
                   gcb.samp_seen == 10 && gcb.all_match && gvals == gexp);
+      stanli_model_free(gq_model);
+    }
+  }
+}
+
+void expect_walnuts_parallel_chains() {
+  const std::string mir = slurp("tests/fixtures/es.mir");
+  const std::string data = slurp("tests/fixtures/es.json");
+  char err[8192]{};
+  auto* model = stanli_model_new_with_opts(mir.c_str(), data.c_str(), nullptr,
+                                           err, sizeof err);
+  expect_true("walnuts parallel model", model != nullptr);
+  if (!model) return;
+
+  const int chains = 4, warmup = 60, samples = 30;
+  const int64_t n = stanli_n_unconstrained(model);
+  const int64_t width = stanli_n_output_columns(model);
+  const size_t dlen = (size_t)(chains * samples * n);
+  const size_t slen = (size_t)(chains * samples * STANLI_N_SAMPLER_COLS);
+  const size_t vlen = (size_t)(chains * samples * width);
+
+  auto run_par = [&](stanli_model* m, int n_threads, std::vector<double>& draws,
+                     std::vector<double>& stats, std::vector<double>& values,
+                     std::vector<double>& seconds, int refresh,
+                     stanli_sample_progress_cb prog, void* prog_user,
+                     stanli_sample_poll_cb poll, void* poll_user,
+                     int* interrupted) {
+    stanli_walnuts_opts wo;
+    stanli_walnuts_opts_init(&wo);
+    wo.seed = 987;
+    wo.chains = chains;
+    wo.chain_id = 2;
+    wo.warmup = warmup;
+    wo.samples = samples;
+    wo.num_threads = n_threads;
+    wo.refresh = refresh;
+    stanli_run_callbacks cb;
+    stanli_run_callbacks_init(&cb);
+    cb.progress = prog;
+    cb.progress_user = prog_user;
+    cb.poll = poll;
+    cb.poll_user = poll_user;
+    cb.interrupted = interrupted;
+    err[0] = '\0';
+    return stanli_sample_walnuts(m, &wo, draws.data(), stats.data(),
+                                 values.data(), seconds.data(), &cb, err,
+                                 sizeof err);
+  };
+
+  std::vector<double> d1(dlen), s1(slen), v1(vlen), t1((size_t)chains, -1.0);
+  std::vector<double> d4(dlen), s4(slen), v4(vlen), t4((size_t)chains, -1.0);
+  expect_true("walnuts multi sequential succeeds",
+              run_par(model, 1, d1, s1, v1, t1, 0, nullptr, nullptr, nullptr,
+                      nullptr, nullptr) == 0);
+
+  struct ProgState {
+    std::thread::id main_tid;
+    bool all_main = true;
+    int seen_mask = 0;
+    int count = 0;
+  } pstate{std::this_thread::get_id()};
+  auto on_prog = [](int32_t cid, int64_t iter, int64_t total, int32_t wu,
+                    int64_t, int64_t, void* user) {
+    auto* st = static_cast<ProgState*>(user);
+    if (std::this_thread::get_id() != st->main_tid) st->all_main = false;
+    if (cid >= 2 && cid < 6) st->seen_mask |= (1 << (cid - 2));
+    if (iter >= 1 && iter <= total && (wu == 0 || wu == 1)) ++st->count;
+  };
+  expect_true("walnuts multi parallel succeeds",
+              run_par(model, 4, d4, s4, v4, t4, 30, on_prog, &pstate, nullptr,
+                      nullptr, nullptr) == 0);
+  expect_true("walnuts parallel draws bitwise identical to sequential",
+              d1 == d4);
+  expect_true("walnuts parallel values bitwise identical to sequential",
+              v1 == v4);
+  bool stats_match = true;
+  for (size_t i = 0; i < (size_t)(chains * samples); ++i) {
+    const double* a = s1.data() + i * STANLI_N_SAMPLER_COLS;
+    const double* b = s4.data() + i * STANLI_N_SAMPLER_COLS;
+    if (std::memcmp(&a[0], &b[0], sizeof(double)) != 0 ||
+        std::memcmp(&a[2], &b[2], sizeof(double)) != 0 || !std::isnan(b[1]))
+      stats_match = false;
+  }
+  expect_true("walnuts parallel stats bitwise identical to sequential",
+              stats_match);
+  bool times_ok = true;
+  for (int c = 0; c < chains; ++c)
+    if (!(t1[(size_t)c] >= 0.0 && std::isfinite(t1[(size_t)c]) &&
+          t4[(size_t)c] >= 0.0 && std::isfinite(t4[(size_t)c])))
+      times_ok = false;
+  expect_true("walnuts chain_seconds populated", times_ok);
+  expect_true("walnuts parallel progress runs on main thread for all chains",
+              pstate.all_main && pstate.seen_mask == 0xF && pstate.count > 0);
+
+  // Cooperative poll stops parallel WALNUTS cleanly.
+  int poll_calls = 0;
+  int interrupted = 0;
+  auto stop_now = [](void* user) -> int {
+    ++(*static_cast<int*>(user));
+    return 1;
+  };
+  expect_true("walnuts parallel poll interrupts cleanly",
+              run_par(model, 4, d4, s4, v4, t4, 0, nullptr, nullptr, stop_now,
+                      &poll_calls, &interrupted) == 0);
+  expect_true("walnuts parallel poll set interrupted=1",
+              interrupted == 1 && poll_calls >= 1);
+
+  // Validation of new multi-chain options.
+  {
+    stanli_walnuts_opts bad;
+    stanli_walnuts_opts_init(&bad);
+    bad.chains = 0;
+    expect_true("walnuts rejects chains = 0",
+                stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, err, sizeof err) < 0);
+    stanli_walnuts_opts_init(&bad);
+    bad.refresh = -1;
+    expect_true("walnuts rejects refresh = -1",
+                stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, err, sizeof err) < 0);
+    stanli_walnuts_opts_init(&bad);
+    bad.max_error = -0.5;
+    expect_true("walnuts rejects negative max_error",
+                stanli_sample_walnuts(model, &bad, nullptr, nullptr, nullptr,
+                                      nullptr, nullptr, err, sizeof err) < 0);
+  }
+  stanli_model_free(model);
+
+  // Generated quantities model: write_array values are bitwise identical across
+  // num_threads = 1 and num_threads = 4.
+  if (stanli_has_embedded_stanc()) {
+    const std::string gq_stan = R"(
+      parameters { real mu; real<lower=0> sigma; }
+      model { mu ~ normal(2, 1); sigma ~ exponential(1); }
+      generated quantities { real y_rep = normal_rng(mu, sigma); }
+    )";
+    char cerr[8192]{};
+    auto* gq_model = abi9_model_new_from_stan(gq_stan.c_str(), "{}", nullptr,
+                                              cerr, sizeof cerr);
+    expect_true(std::string("walnuts parallel gq model: ") + cerr,
+                gq_model != nullptr);
+    if (gq_model != nullptr) {
+      const int64_t gn = stanli_n_unconstrained(gq_model);
+      const int64_t gw = stanli_n_output_columns(gq_model);
+      std::vector<double> gd1((size_t)(chains * samples * gn)),
+          gs1((size_t)(chains * samples * STANLI_N_SAMPLER_COLS)),
+          gv1((size_t)(chains * samples * gw)), gt1((size_t)chains);
+      std::vector<double> gd4(gd1.size()), gs4(gs1.size()), gv4(gv1.size()),
+          gt4((size_t)chains);
+      expect_true("walnuts parallel gq seq",
+                  run_par(gq_model, 1, gd1, gs1, gv1, gt1, 0, nullptr, nullptr,
+                          nullptr, nullptr, nullptr) == 0);
+      expect_true("walnuts parallel gq par",
+                  run_par(gq_model, 4, gd4, gs4, gv4, gt4, 0, nullptr, nullptr,
+                          nullptr, nullptr, nullptr) == 0);
+      expect_true("walnuts parallel gq draws bitwise identical", gd1 == gd4);
+      expect_true("walnuts parallel gq values bitwise identical", gv1 == gv4);
       stanli_model_free(gq_model);
     }
   }
@@ -8661,8 +8819,8 @@ void test_cran_limit_cores_parser() {
 }
 
 void test_abi9_struct_size_has_print_and_grad() {
-  expect_true("ABI version is 10",
-              STANLI_ABI_VERSION == 10 && stanli_abi_version() == 10);
+  expect_true("ABI version is 11",
+              STANLI_ABI_VERSION == 11 && stanli_abi_version() == 11);
   {
     // stanli_ebfmi: chain-major (n_chains, n_draws, STANLI_N_SAMPLER_COLS).
     const double e0[4] = {1.0, 2.0, 1.0, 0.0};
@@ -9102,7 +9260,8 @@ void test_capi_null_handle_matrix() {
                               nullptr, nullptr, nullptr, nullptr, err,
                               sizeof err) != 0 &&
                 stanli_sample_walnuts(nullptr, nullptr, nullptr, nullptr,
-                                      nullptr, nullptr, err, sizeof err) != 0 &&
+                                      nullptr, nullptr, nullptr, err,
+                                      sizeof err) != 0 &&
                 stanli_pathfinder_inits(nullptr, 1, 1, 1, nullptr, nullptr,
                                         nullptr, err, sizeof err) != 0 &&
                 stanli_pathfinder_mean(nullptr, 1, 1, 1, nullptr, nullptr, err,
@@ -9245,6 +9404,7 @@ int main() {
   expect_streaming_stats();
   expect_walnuts_chain_and_stats();
   expect_walnuts_values_and_poll();
+  expect_walnuts_parallel_chains();
   expect_sample_options_validated();
   expect_summary_stats();
   expect_diagnose_text();

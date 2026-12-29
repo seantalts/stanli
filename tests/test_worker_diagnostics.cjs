@@ -110,7 +110,7 @@ function nativeDraws(M, mir, dataJson, sampler, seed, chainId, warmup,
       new Float64Array(M.HEAPF64.buffer, wOpts + wo.fields.init_radius, 1)[0] = 2;
       const draws = malloc(8 * samples * n);
       assert.equal(M._stanli_sample_walnuts(
-          model, wOpts, draws, 0, 0, 0, err, 4096), 0, M.UTF8ToString(err));
+          model, wOpts, draws, 0, 0, 0, 0, err, 4096), 0, M.UTF8ToString(err));
       for (let s = 0; s < samples; ++s)
         assert.equal(M._stanli_constrain(model, draws + 8 * s * n,
                                          rows + 8 * s * width), 0);

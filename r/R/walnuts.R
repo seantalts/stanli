@@ -8,9 +8,11 @@
 #' posteriors whose curvature changes from place to place. [sample_model()]
 #' stays the default sampler.
 #'
-#' The chains run one after another on the calling thread, because the
-#' runtime samples one WALNUTS chain at a time on one model. Each chain uses
-#' the model's `threads_per_chain`.
+#' Chains run in parallel by default (`parallel_chains = NULL` runs up to
+#' `chains` chains concurrently, capped at 2 under `_R_CHECK_LIMIT_CORES_`),
+#' using the same thread pool as [sample_model()]. Draws are bitwise identical
+#' across values of `parallel_chains` for a fixed `seed`. Each chain uses the
+#' model's `threads_per_chain`.
 #'
 #' Chain `c` uses the random stream for `(seed, chain_id + c - 1)`, as in
 #' [sample_model()]. Without `pathfinder_init`, a run of chains 1 to 4 gives
@@ -73,6 +75,8 @@
 #' @param pars Optional names of variables to keep, as in [sample_model()].
 #' @param include If `TRUE` (default), keep only `pars`; if `FALSE`, drop
 #'   `pars`.
+#' @param parallel_chains Chains to run at once. Defaults to all of them
+#'   (capped at 2 under `_R_CHECK_LIMIT_CORES_`), as in [sample_model()].
 #' @param ... Not used. Options that WALNUTS lacks, such as `thin` or
 #'   `delta`, are an error.
 #' @details Interrupting R (Ctrl-C, or the stop button in RStudio) stops the
@@ -88,7 +92,7 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                            samples = 1000, max_error = 0.5, init = NULL,
                            init_radius = 2, chain_id = 1L, refresh = 100,
                            pathfinder_init = NULL, pars = NULL,
-                           include = TRUE, ...) {
+                           include = TRUE, parallel_chains = NULL, ...) {
   if (!inherits(model, "stanli_model"))
     stop("model must be a stanli_model", call. = FALSE)
   extra <- names(list(...))
@@ -98,7 +102,8 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                  if (length(extra) > 1L) "are" else "is"),
          " not available in sample_walnuts(): supported arguments are ",
          "model, chains, seed, warmup, samples, max_error, init, init_radius, ",
-         "chain_id, refresh, pathfinder_init, pars and include", call. = FALSE)
+         "chain_id, refresh, pathfinder_init, pars, include and ",
+         "parallel_chains", call. = FALSE)
   seed <- resolve_run_seed(seed)
   chains <- check_integer(chains, "chains", min = 1L)
   chain_id <- check_chain_id(chain_id, chains)
@@ -109,6 +114,10 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
   refresh <- check_integer(refresh, "refresh", min = 0L)
   pathfinder_init <- check_pathfinder_init(init, pathfinder_init)
   load_runtime()
+  if (is.null(parallel_chains)) {
+    parallel_chains <- default_parallel_chains(chains)
+  }
+  parallel_chains <- check_integer(parallel_chains, "parallel_chains", min = 1L)
   model <- with_run_seed(model, seed)
   selection <- select_sample_columns(model, pars, include)
   if (!is.null(pathfinder_init))
@@ -118,7 +127,8 @@ sample_walnuts <- function(model, chains = 4, seed = NULL, warmup = 1000,
                list(seed = as.integer(seed), chains = chains, warmup = warmup,
                     samples = samples, max_error = max_error,
                     refresh = refresh, chain_id = chain_id,
-                    init_radius = init_radius), starts, selection$indices)
+                    init_radius = init_radius, num_threads = parallel_chains),
+               starts, selection$indices)
   algorithm_interrupt(res, "sampling")
   dimnames(res$draws) <- list(NULL, NULL, selection$columns)
   dimnames(res$sampler) <- list(NULL, NULL, c("lp__", "stepsize__"))

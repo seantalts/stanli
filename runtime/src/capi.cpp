@@ -2282,78 +2282,313 @@ int stanli_hessian(stanli_model* m, const double* q, double* lp, double* grad,
   });
 }
 
+namespace {
+
+// Per-run multi-chain executor clones, reduce/parfor teams, CRAN 2-core cap,
+// and RAII restoration of chain 0's context. Shared by NUTS and WALNUTS.
+struct ChainExecSetup {
+  int req_threads = 1;
+  int max_workers = 1;
+  // Teams outlive the clones that borrow them; restore_context runs first so
+  // chain 0's executor stops borrowing spare_teams[0] before teardown.
+  std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> reduce_teams;
+  std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> spare_teams;
+  std::vector<std::unique_ptr<stanli::Executor>> clones;
+  std::vector<stanli::Executor*> execs;
+  struct RestoreContext {
+    stanli::Executor& ex;
+    stanli::ReduceExecutionContext* context;
+    bool active = false;
+    ~RestoreContext() {
+      if (active) ex.set_reduce_context(context);
+    }
+  } restore_context;
+
+  ChainExecSetup(stanli_model& m, int n_chains, int requested_threads)
+      : restore_context{*m.ex, m.reduce_team.get()} {
+    const bool cran_limit = stanli::cran_limit_cores();
+    req_threads = cran_limit ? std::min(2, std::max(1, requested_threads))
+                             : std::max(1, requested_threads);
+    max_workers =
+        stanli::thread_safe_build() ? std::min(n_chains, req_threads) : 1;
+    clones = stanli::clone_executors(*m.ex, n_chains - 1);
+    if (m.wants_team()) {
+      const int chain_team_threads =
+          cran_limit
+              ? (max_workers >= 2 ? 1 : std::min(2, m.meta.threads_per_chain))
+              : m.meta.threads_per_chain;
+      if (cran_limit && max_workers >= 2 && m.reduce_team != nullptr) {
+        restore_context.active = true;
+        m.ex->set_reduce_context(nullptr);
+      }
+      for (auto& clone : clones) {
+        if (chain_team_threads > 1) {
+          reduce_teams.push_back(
+              std::make_unique<stanli::ReduceExecutionContext>(
+                  chain_team_threads));
+          clone->set_reduce_context(reduce_teams.back().get());
+        } else {
+          clone->set_reduce_context(nullptr);
+        }
+      }
+    }
+    execs.reserve((size_t)n_chains);
+    execs.push_back(m.ex.get());
+    for (auto& c : clones) execs.push_back(c.get());
+    // threads_per_chain on auto: when the chains that run at once leave cores
+    // free, each chain gets a context whose team only outlined loops use, and
+    // only once a loop measures as long (parfor_loop.hpp). A model without
+    // such a loop, STAN_NUM_THREADS in the environment, or a build without
+    // threads gets nothing.
+    if (stanli::thread_safe_build() && m.meta.threads_auto &&
+        m.meta.parfor_count > 0 && !stanli::stan_num_threads_pinned()) {
+      // The chains of other sampling calls that run now count too; each team
+      // also shares the cores with every chain that runs when it dispatches
+      // (row_threads).
+      const int concurrent = max_workers + stanli::running_chains();
+      const int spare = stanli_auto_threads_per_chain(concurrent);
+      if (spare > 1) {
+        // Every context exists before any executor borrows one, and the guard
+        // is armed before the first does, so an exception here never leaves
+        // chain 0's executor holding a freed context.
+        spare_teams.reserve(execs.size());
+        for (size_t c = 0; c < execs.size(); ++c)
+          spare_teams.push_back(
+              std::make_unique<stanli::ReduceExecutionContext>(
+                  spare, stanli::ReduceExecutionContext::ParForOnly{}));
+        restore_context.active = true;
+        for (size_t c = 0; c < execs.size(); ++c)
+          execs[c]->set_reduce_context(spare_teams[c].get());
+      }
+    }
+  }
+  ChainExecSetup(const ChainExecSetup&) = delete;
+  ChainExecSetup& operator=(const ChainExecSetup&) = delete;
+};
+
+struct WaSlot {
+  stanli::Executor* ex = nullptr;
+  std::vector<double> buf;
+};
+
+// Bounded pool of write_array executors (and optional scratch buffers) for
+// concurrent chains, respecting the 1 GiB copy budget and
+// STANLI_SHARE_WRITE_ARRAY. Shared by NUTS and WALNUTS.
+class WaPool {
+ public:
+  class Lease {
+   public:
+    Lease(WaPool& pool, WaSlot* slot) : pool_(&pool), slot_(slot) {}
+    ~Lease() {
+      if (pool_ != nullptr) pool_->checkin(slot_);
+    }
+    Lease(const Lease&) = delete;
+    Lease& operator=(const Lease&) = delete;
+    WaSlot* get() const { return slot_; }
+    WaSlot* operator->() const { return slot_; }
+    explicit operator bool() const { return slot_ != nullptr; }
+
+   private:
+    WaPool* pool_;
+    WaSlot* slot_;
+  };
+
+  WaPool(stanli_model& m, int max_workers, bool want_values, bool need_scratch,
+         int64_t width)
+      : max_workers_(max_workers) {
+    if (!want_values || (!m.wa_ex && !need_scratch)) return;
+    // Only as many write_array executors as concurrent worker threads can run
+    // at once, bounded by the 1 GiB copy budget when sharing is not forced.
+    const bool share_wa =
+        m.wa_ex && stanli::share_across_chains(*m.wa_ex, max_workers);
+    int pool_size = max_workers;
+    if (m.wa_ex && share_wa) {
+      const char* forced = stanli::debug_env("STANLI_SHARE_WRITE_ARRAY");
+      constexpr int64_t kCopyBudget = int64_t{1} << 30;
+      const int64_t extra =
+          kCopyBudget / std::max<int64_t>(1, m.wa_ex->storage_bytes());
+      pool_size =
+          (forced != nullptr && forced[0] == '1')
+              ? 1
+              : static_cast<int>(std::min<int64_t>(max_workers, extra + 1));
+    }
+    slots_.resize((size_t)pool_size);
+    pool_.reserve((size_t)pool_size);
+    for (int k = 0; k < pool_size; ++k) {
+      auto& slot = slots_[(size_t)k];
+      if (m.wa_ex) {
+        if (k > 0)
+          clones_.push_back(std::make_unique<stanli::Executor>(*m.wa_ex));
+        slot.ex = k == 0 ? m.wa_ex.get() : clones_.back().get();
+      }
+      if (need_scratch) slot.buf.resize((size_t)width);
+      pool_.push_back(&slot);
+    }
+  }
+  WaPool(const WaPool&) = delete;
+  WaPool& operator=(const WaPool&) = delete;
+
+  Lease checkout() {
+    if (slots_.empty()) return Lease(*this, nullptr);
+    if (max_workers_ <= 1) return Lease(*this, pool_[0]);
+    std::unique_lock<std::mutex> lk(mu_);
+    cv_.wait(lk, [&] { return !pool_.empty(); });
+    WaSlot* slot = pool_.back();
+    pool_.pop_back();
+    return Lease(*this, slot);
+  }
+
+ private:
+  void checkin(WaSlot* slot) {
+    if (slot == nullptr || max_workers_ <= 1) return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      pool_.push_back(slot);
+    }
+    cv_.notify_one();
+  }
+
+  int max_workers_ = 1;
+  std::vector<std::unique_ptr<stanli::Executor>> clones_;
+  std::vector<WaSlot> slots_;
+  std::vector<WaSlot*> pool_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+};
+
+}  // namespace
+
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o) {
   if (!reset_sized(o)) return;
   o->seed = 1;
+  o->chains = 1;
   o->chain_id = 1;
   o->warmup = 1000;
   o->samples = 1000;
   o->init_radius = 2.0;
+  o->num_threads = 1;
+  o->refresh = 0;
 }
 
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           double* draws, double* stats, double* values,
+                          double* chain_seconds,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len) {
-  return run_with_opts(
-      opts, stanli_walnuts_opts_init, "stanli_walnuts_opts",
-      [&](const stanli_walnuts_opts* o, char* e, size_t n) {
-        require_model(m);
-        Rules r;
-        r.chain_ids(o->chain_id, 1);
-        r.at_least("warmup", o->warmup, 0);
-        r.at_least("samples", o->samples, 0);
-        r.init_radius(o->init_radius);
-        return r.report(e, n);
-      },
-      callbacks, err, err_len,
-      [&](const stanli_walnuts_opts& o, const stanli_run_callbacks& cb) {
-        const int64_t n = m->ex->n_params();
-        const int64_t width = row_width(*m);
-        bool was_interrupted = false;
-        stanli::WalnutsConfig cfg;
-        cfg.seed = o.seed;
-        cfg.chain_id = o.chain_id;
-        cfg.warmup = o.warmup;
-        cfg.samples = o.samples;
-        if (o.max_error > 0) cfg.max_error = o.max_error;
-        cfg.init_radius = o.init_radius;
-        cfg.init = o.init;
-        cfg.poll = make_poll_fn(cb);
-        cfg.interrupted = &was_interrupted;
-        stanli::WaRng wa_rng(o.seed, static_cast<unsigned>(o.chain_id));
-        stanli::DrawObserver observe;
-        const bool write_in_observe =
-            (cb.step != nullptr) || (values != nullptr);
-        if (write_in_observe) {
-          observe = [&](int64_t i, bool wu, const double* q) {
-            if (!wu) {
-              if (draws != nullptr) copy_doubles(draws + i * n, q, n);
-              if (values != nullptr) {
-                double* row = values + i * width;
-                write_row_or_nan(*m, *m->ex, m->wa_ex.get(), q, row, width,
-                                 wa_rng, i);
-              }
-            }
-            if (cb.step != nullptr)
-              cb.step((int32_t)i, wu ? 1 : 0, cb.step_user);
-          };
+  if (opts == nullptr) return -null_options(err, err_len);
+  stanli_walnuts_opts o;
+  stanli_run_callbacks cb;
+  if (!read_sized_opts(opts, &o, stanli_walnuts_opts_init,
+                       "stanli_walnuts_opts", err, err_len) ||
+      !read_callbacks(callbacks, &cb, err, err_len))
+    return -1;
+  return guarded_interruptible(err, err_len, -1, cb.interrupted, [&] {
+    require_model(m);
+    Rules r;
+    r.at_least("chains", o.chains, 1);
+    r.chain_ids(o.chain_id, o.chains);
+    r.at_least("warmup", o.warmup, 0);
+    r.at_least("samples", o.samples, 0);
+    r.init_radius(o.init_radius);
+    r.at_least("refresh", o.refresh, 0);
+    r.require(
+        o.max_error == 0.0 || (o.max_error > 0.0 && std::isfinite(o.max_error)),
+        "max_error must be a finite number >= 0");
+    if (!r.ok()) {
+      r.report(err, err_len);
+      return -1;
+    }
+
+    const int n_chains = o.chains;
+    const int64_t n = m->ex->n_params();
+    const int64_t n_stored = o.samples;
+    const int64_t width = row_width(*m);
+
+    stanli::WalnutsConfig cfg;
+    cfg.seed = o.seed;
+    cfg.chain_id = o.chain_id;
+    cfg.warmup = o.warmup;
+    cfg.samples = o.samples;
+    if (o.max_error > 0) cfg.max_error = o.max_error;
+    cfg.init_radius = o.init_radius;
+    cfg.retain_draws = false;
+
+    struct FlushStdout {
+      ~FlushStdout() {
+#ifndef STANLI_NO_STDIO
+        std::fflush(stdout);
+#endif
+      }
+    } flush_stdout;
+
+    ChainExecSetup setup(*m, n_chains, o.num_threads);
+    WaPool wa_pool(*m, setup.max_workers, values != nullptr, false, width);
+
+    std::vector<stanli::WaRng> wa_rngs;
+    if (values != nullptr) {
+      wa_rngs.reserve((size_t)n_chains);
+      for (int c = 0; c < n_chains; ++c)
+        wa_rngs.emplace_back(o.seed, static_cast<unsigned>(o.chain_id + c));
+    }
+
+    stanli::ChainProgressObserver progress_observer;
+    if (cb.progress != nullptr && o.refresh > 0) {
+      progress_observer = [&](int chain, int64_t i, bool warmup, int64_t ndiv,
+                              int64_t ntd) {
+        const int64_t completed = warmup ? i + 1 : (int64_t)cfg.warmup + i + 1;
+        cb.progress(cfg.chain_id + chain, completed,
+                    (int64_t)cfg.warmup + cfg.samples, warmup ? 1 : 0, ndiv,
+                    ntd, cb.progress_user);
+      };
+    }
+
+    stanli::DrawObserver step_observer;
+    if (n_chains == 1 && cb.step != nullptr) {
+      step_observer = [&](int64_t i, bool wu, const double*) {
+        cb.step((int32_t)i, wu ? 1 : 0, cb.step_user);
+      };
+    }
+
+    stanli::WalnutsStoredDrawWriter writer;
+    if (draws != nullptr || stats != nullptr || values != nullptr) {
+      writer = [&](int c, int64_t row, const double* q,
+                   const stanli::SamplerRow& sampler_row) {
+        if (row >= n_stored) return;
+        const int64_t at = (int64_t)c * n_stored + row;
+        if (draws != nullptr) copy_doubles(draws + at * n, q, n);
+        if (stats != nullptr)
+          copy_out(stats + at * STANLI_N_SAMPLER_COLS, sampler_row);
+        if (values != nullptr) {
+          auto lease = wa_pool.checkout();
+          double* out = values + at * width;
+          write_row_or_nan(*m, *setup.execs[(size_t)c],
+                           lease ? lease->ex : nullptr, q, out, width,
+                           wa_rngs[(size_t)c], row);
         }
-        stanli::SamplerStats sampler_stats;
-        auto out = stanli::run_walnuts(
-            *m->ex, cfg, stats ? &sampler_stats : nullptr, observe);
-        if (was_interrupted) {
-          if (cb.interrupted != nullptr) *cb.interrupted = 1;
-          return 0;
-        }
-        if (draws != nullptr && !write_in_observe)
-          for (size_t s = 0; s < out.size(); ++s)
-            copy_doubles(draws + s * n, out[s].data(), n);
-        if (stats)
-          for (size_t s = 0; s < sampler_stats.rows.size(); ++s)
-            copy_out(stats + s * STANLI_N_SAMPLER_COLS, sampler_stats.rows[s]);
-        return 0;
-      });
+      };
+    }
+
+    std::vector<stanli::WalnutsChainResult> res = stanli::run_walnuts_chains(
+        setup.execs, cfg, setup.req_threads, progress_observer, o.refresh,
+        make_poll_fn(cb), writer, o.init, step_observer);
+
+    int failed = 0;
+    std::string first_error;
+    for (int c = 0; c < n_chains; ++c) {
+      const auto& chain_res = res[(size_t)c];
+      if (chain_seconds != nullptr) chain_seconds[c] = chain_res.seconds;
+      if (cb.interrupted != nullptr && chain_res.interrupted)
+        *cb.interrupted = 1;
+      if (!chain_res.error.empty() && failed++ == 0) {
+        first_error = n_chains == 1
+                          ? chain_res.error
+                          : "chain " + std::to_string(cfg.chain_id + c) + ": " +
+                                chain_res.error;
+      }
+    }
+    if (failed) put_err(err, err_len, first_error.c_str());
+    return failed;
+  });
 }
 
 void stanli_pathfinder_init_opts_init(stanli_pathfinder_init_opts* o) {
@@ -2803,74 +3038,7 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
       stanli::validate_metric_config(probe, n);
     }
 
-    // Chain 0 samples on the model's own executor; the rest get clones.
-    // Teams outlive the clones that borrow them. Chain 0 already owns a team.
-    const bool cran_limit = stanli::cran_limit_cores();
-    const int req_threads = cran_limit ? std::min(2, std::max(1, o.num_threads))
-                                       : std::max(1, o.num_threads);
-    const int max_workers =
-        stanli::thread_safe_build() ? std::min(n_chains, req_threads) : 1;
-    std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> reduce_teams;
-    std::vector<std::unique_ptr<stanli::ReduceExecutionContext>> spare_teams;
-    auto clones = stanli::clone_executors(*m->ex, n_chains - 1);
-    // Chain 0's own context comes back when the run ends.
-    struct RestoreContext {
-      stanli::Executor& ex;
-      stanli::ReduceExecutionContext* context;
-      bool active = false;
-      ~RestoreContext() {
-        if (active) ex.set_reduce_context(context);
-      }
-    } restore_context{*m->ex, m->reduce_team.get()};
-    if (m->wants_team()) {
-      const int chain_team_threads =
-          cran_limit
-              ? (max_workers >= 2 ? 1 : std::min(2, m->meta.threads_per_chain))
-              : m->meta.threads_per_chain;
-      if (cran_limit && max_workers >= 2 && m->reduce_team != nullptr) {
-        restore_context.active = true;
-        m->ex->set_reduce_context(nullptr);
-      }
-      for (auto& clone : clones) {
-        if (chain_team_threads > 1) {
-          reduce_teams.push_back(
-              std::make_unique<stanli::ReduceExecutionContext>(
-                  chain_team_threads));
-          clone->set_reduce_context(reduce_teams.back().get());
-        } else {
-          clone->set_reduce_context(nullptr);
-        }
-      }
-    }
-    std::vector<stanli::Executor*> execs;
-    execs.push_back(m->ex.get());
-    for (auto& c : clones) execs.push_back(c.get());
-    // threads_per_chain on auto: when the chains that run at once leave
-    // cores free, each chain gets a context whose team only outlined loops
-    // use, and only once a loop measures as long (parfor_loop.hpp). A model
-    // without such a loop, STAN_NUM_THREADS in the environment, or a build
-    // without threads gets nothing.
-    if (stanli::thread_safe_build() && m->meta.threads_auto &&
-        m->meta.parfor_count > 0 && !stanli::stan_num_threads_pinned()) {
-      // The chains of other sampling calls that run now count too; each
-      // team also shares the cores with every chain that runs when it
-      // dispatches (row_threads).
-      const int concurrent = max_workers + stanli::running_chains();
-      const int spare = stanli_auto_threads_per_chain(concurrent);
-      if (spare > 1) {
-        // Every context exists before any executor borrows one, and the
-        // guard is armed before the first does, so an exception here never
-        // leaves chain 0's executor holding a freed context.
-        spare_teams.reserve(execs.size());
-        for (size_t c = 0; c < execs.size(); ++c)
-          spare_teams.push_back(
-              std::make_unique<stanli::ReduceExecutionContext>(
-                  spare, stanli::ReduceExecutionContext::ParForOnly{}));
-        restore_context.active = true;
-        for (size_t c = 0; c < execs.size(); ++c)
-          execs[c]->set_reduce_context(spare_teams[c].get());
-      }
-    }
+    ChainExecSetup setup(*m, n_chains, o.num_threads);
 
     stanli::ChainProgressObserver progress_observer;
     if (cb.progress != nullptr && refresh > 0) {
@@ -2889,62 +3057,7 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
         values != nullptr || (cb.draw != nullptr && o.compute_values != 0);
     const bool need_scratch = values == nullptr && cb.draw != nullptr &&
                               o.compute_values != 0 && width > 0;
-    struct WaSlot {
-      stanli::Executor* ex = nullptr;
-      std::vector<double> buf;
-    };
-    std::vector<std::unique_ptr<stanli::Executor>> wa_clones;
-    std::vector<WaSlot> wa_slots;
-    std::vector<WaSlot*> wa_pool;
-    // Only as many write_array executors as concurrent worker threads can run
-    // at once, bounded by the 1 GiB copy budget when sharing is not forced.
-    const bool share_wa =
-        m->wa_ex && stanli::share_across_chains(*m->wa_ex, max_workers);
-    int wa_pool_size = 0;
-    if (want_values && (m->wa_ex || need_scratch)) {
-      wa_pool_size = max_workers;
-      if (m->wa_ex && share_wa) {
-        const char* forced = stanli::debug_env("STANLI_SHARE_WRITE_ARRAY");
-        constexpr int64_t kCopyBudget = int64_t{1} << 30;
-        const int64_t extra =
-            kCopyBudget / std::max<int64_t>(1, m->wa_ex->storage_bytes());
-        wa_pool_size =
-            (forced != nullptr && forced[0] == '1')
-                ? 1
-                : static_cast<int>(std::min<int64_t>(max_workers, extra + 1));
-      }
-      wa_slots.resize((size_t)wa_pool_size);
-      wa_pool.reserve((size_t)wa_pool_size);
-      for (int k = 0; k < wa_pool_size; ++k) {
-        auto& slot = wa_slots[(size_t)k];
-        if (m->wa_ex) {
-          if (k > 0)
-            wa_clones.push_back(std::make_unique<stanli::Executor>(*m->wa_ex));
-          slot.ex = k == 0 ? m->wa_ex.get() : wa_clones.back().get();
-        }
-        if (need_scratch) slot.buf.resize((size_t)width);
-        wa_pool.push_back(&slot);
-      }
-    }
-    std::mutex wa_mu;
-    std::condition_variable wa_cv;
-    const auto checkout_wa = [&]() -> WaSlot* {
-      if (wa_pool_size <= 0) return nullptr;
-      if (max_workers <= 1) return wa_pool[0];
-      std::unique_lock<std::mutex> lk(wa_mu);
-      wa_cv.wait(lk, [&] { return !wa_pool.empty(); });
-      WaSlot* slot = wa_pool.back();
-      wa_pool.pop_back();
-      return slot;
-    };
-    const auto checkin_wa = [&](WaSlot* slot) {
-      if (slot == nullptr || max_workers <= 1) return;
-      {
-        std::lock_guard<std::mutex> lk(wa_mu);
-        wa_pool.push_back(slot);
-      }
-      wa_cv.notify_one();
-    };
+    WaPool wa_pool(*m, setup.max_workers, want_values, need_scratch, width);
 
     // Every stored draw goes straight into the caller's buffers or callback,
     // so no copy of the run is held beside them.
@@ -2965,18 +3078,13 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
                     nullptr, cb.draw_user);
           return;
         }
-        WaSlot* slot = checkout_wa();
-        struct WaGuard {
-          const decltype(checkin_wa)& fn;
-          WaSlot* slot;
-          ~WaGuard() { fn(slot); }
-        } wa_guard{checkin_wa, slot};
-        double* out = values != nullptr ? values + at * width
-                      : slot != nullptr && !slot->buf.empty() ? slot->buf.data()
-                                                              : nullptr;
+        auto lease = wa_pool.checkout();
+        double* out = values != nullptr              ? values + at * width
+                      : lease && !lease->buf.empty() ? lease->buf.data()
+                                                     : nullptr;
         std::string wa_error_msg;
         const bool rejected = write_row_or_nan(
-            *m, *execs[(size_t)c], slot != nullptr ? slot->ex : nullptr, q, out,
+            *m, *setup.execs[(size_t)c], lease ? lease->ex : nullptr, q, out,
             width, rng, row, &wa_error_msg);
         const char* wa_error = rejected ? wa_error_msg.c_str() : nullptr;
         if (cb.draw != nullptr)
@@ -2991,8 +3099,8 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
                            : 0.0;
     const int64_t chain0_grad0 = m->ex->n_grad_evals();
     std::vector<stanli::ChainResult> res = stanli::run_nuts_chains(
-        execs, cfg, req_threads, progress_observer, refresh, make_poll_fn(cb),
-        writer, o.inits, mo.inv_metric,
+        setup.execs, cfg, setup.req_threads, progress_observer, refresh,
+        make_poll_fn(cb), writer, o.inits, mo.inv_metric,
         resumes.empty() ? nullptr : resumes.data());
 
     int failed = 0;
@@ -3007,8 +3115,8 @@ int stanli_sample(stanli_model* m, const stanli_sample_opts* opts,
         rep.sampling_seconds = r.report.sampling_seconds;
         rep.n_divergent = r.report.n_divergent;
         rep.n_max_treedepth = r.report.n_max_treedepth;
-        rep.n_grad_evals =
-            execs[(size_t)c]->n_grad_evals() - (c == 0 ? chain0_grad0 : 0);
+        rep.n_grad_evals = setup.execs[(size_t)c]->n_grad_evals() -
+                           (c == 0 ? chain0_grad0 : 0);
         rep.setup_seconds = setup_s;
         std::memcpy(report_base + (size_t)c * report_stride, &rep,
                     report_stride);
@@ -3575,8 +3683,10 @@ const stanli_field_layout kFieldLayouts[] = {
               init_alpha, tol_obj, tol_rel_obj),
     STANLI_F6(stanli_optimize_opts, tol_grad, tol_rel_grad, tol_param,
               history_size, init_radius, init),
-    STANLI_F8(stanli_walnuts_opts, struct_size, seed, chain_id, warmup, samples,
-              max_error, init_radius, init),
+    STANLI_F6(stanli_walnuts_opts, struct_size, seed, chains, chain_id, warmup,
+              samples),
+    STANLI_F5(stanli_walnuts_opts, max_error, init_radius, init, num_threads,
+              refresh),
     STANLI_F8(stanli_fixed_param_opts, struct_size, seed, chains, chain_id,
               samples, thin, init_radius, inits),
     STANLI_F1(stanli_fixed_param_opts, refresh),
