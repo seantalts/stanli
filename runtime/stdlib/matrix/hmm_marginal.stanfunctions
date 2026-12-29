@@ -39,12 +39,13 @@ real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
   int K = rows(log_omegas);
   int T = cols(log_omegas);
   matrix[K, K] Gt = Gamma';
-  vector[K] alpha = exp(log_omegas[, 1]) .* rho;
+  matrix[K, T] omegas = exp(log_omegas);
+  vector[K] alpha = omegas[, 1] .* rho;
   real norm = stop_grad(max(alpha));
   alpha = alpha / norm;
   real log_norm = log(norm);
   for (t in 2:T) {
-    alpha = exp(log_omegas[, t]) .* (Gt * alpha);
+    alpha = omegas[, t] .* (Gt * alpha);
     real col_norm = stop_grad(max(alpha));
     alpha = alpha / col_norm;
     log_norm = log(col_norm) + log_norm;

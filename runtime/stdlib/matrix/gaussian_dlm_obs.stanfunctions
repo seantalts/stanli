@@ -92,11 +92,13 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
     real G1 = G[1, 1];
     real V1 = V[1, 1];
     real W1 = W[1, 1];
+    real acc = 0;
     for (t in 1:T) {
       real a = G1 * m;
       real R = G1 * C * G1 + W1;
       real f = F1 * a;
-      real Q = F1 * R * F1 + V1;
+      real p = R * F1;
+      real Q = F1 * p + V1;
       if (!(Q > 0.0))
         reject("inverse_spd: matrix not positive definite");
       if (Q <= 1e-16)
@@ -104,11 +106,72 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
                "matrix is negative definite");
       real Q_inv = 1.0 / Q;
       real e = y[1, t] - f;
-      real A = R * F1 * Q_inv;
+      real A = p * Q_inv;
       m = a + A * e;
-      C = R - A * Q * A;
-      lp -= 0.5 * (log(Q) + e * e * Q_inv);
+      C = R - p * A;
+      acc += log(Q) + e * e * Q_inv;
     }
+    lp = -0.5 * acc;
+  } else if (r == 2 && n == 2) {
+    // Scalarized 2x2 Kalman filter using unpivoted LDLT of Q and 3-entry
+    // symmetric state covariance C.
+    real f00 = F[1, 1]; real f10 = F[2, 1];
+    real f01 = F[1, 2]; real f11 = F[2, 2];
+    real g00 = G[1, 1]; real g10 = G[2, 1];
+    real g01 = G[1, 2]; real g11 = G[2, 2];
+    real v00 = V[1, 1]; real v10 = 0.5 * (V[2, 1] + V[1, 2]); real v11 = V[2, 2];
+    real w00 = W[1, 1]; real w10 = 0.5 * (W[2, 1] + W[1, 2]); real w11 = W[2, 2];
+    real m0_s = m0[1]; real m1_s = m0[2];
+    real c00 = C0[1, 1]; real c10 = 0.5 * (C0[2, 1] + C0[1, 2]); real c11 = C0[2, 2];
+    real acc = 0;
+    for (t in 1:T) {
+      real a0 = g00 * m0_s + g01 * m1_s;
+      real a1 = g10 * m0_s + g11 * m1_s;
+      real gc00 = g00 * c00 + g01 * c10;
+      real gc01 = g00 * c10 + g01 * c11;
+      real gc10 = g10 * c00 + g11 * c10;
+      real gc11 = g10 * c10 + g11 * c11;
+      real r00 = gc00 * g00 + gc01 * g01 + w00;
+      real r10 = gc10 * g00 + gc11 * g01 + w10;
+      real r11 = gc10 * g10 + gc11 * g11 + w11;
+      real p00 = r00 * f00 + r10 * f10;
+      real p10 = r10 * f00 + r11 * f10;
+      real p01 = r00 * f01 + r10 * f11;
+      real p11 = r10 * f01 + r11 * f11;
+      real q00 = f00 * p00 + f10 * p10 + v00;
+      real q10 = f01 * p00 + f11 * p10 + v10;
+      real q11 = f01 * p01 + f11 * p11 + v11;
+      real d0 = q00;
+      if (!(d0 > 1e-16))
+        reject("log_determinant_spd: matrix argument is 0, ",
+               "matrix is negative definite");
+      real id0 = 1.0 / d0;
+      real l10 = q10 * id0;
+      real d1 = q11 - l10 * q10;
+      if (!(d1 > 1e-16))
+        reject("log_determinant_spd: matrix argument is 0, ",
+               "matrix is negative definite");
+      real id1 = 1.0 / d1;
+      real e0 = y[1, t] - (f00 * a0 + f10 * a1);
+      real e1 = y[2, t] - (f01 * a0 + f11 * a1);
+      real z0 = e0;
+      real z1 = e1 - l10 * z0;
+      real wz0 = z0 * id0;
+      real wz1 = z1 * id1;
+      acc += log(d0) + log(d1) + z0 * wz0 + z1 * wz1;
+      real u00 = p00;
+      real u10 = p01 - l10 * u00;
+      real u01 = p10;
+      real u11 = p11 - l10 * u01;
+      real iu00 = u00 * id0; real iu10 = u10 * id1;
+      real iu01 = u01 * id0; real iu11 = u11 * id1;
+      m0_s = a0 + u00 * wz0 + u10 * wz1;
+      m1_s = a1 + u01 * wz0 + u11 * wz1;
+      c00 = r00 - (iu00 * u00 + iu10 * u10);
+      c10 = r10 - (iu01 * u00 + iu11 * u10);
+      c11 = r11 - (iu01 * u01 + iu11 * u11);
+    }
+    lp = -0.5 * acc;
   } else if (r == 3 && n == 3) {
     // Scalarized 3x3 Kalman filter using unpivoted LDLT of Q and 6-entry
     // symmetric state covariance C, avoiding matrix temporaries and kernel
@@ -129,6 +192,7 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
     real c00 = C0[1, 1]; real c10 = 0.5 * (C0[2, 1] + C0[1, 2]);
     real c20 = 0.5 * (C0[3, 1] + C0[1, 3]); real c11 = C0[2, 2];
     real c21 = 0.5 * (C0[3, 2] + C0[2, 3]); real c22 = C0[3, 3];
+    real acc = 0;
     for (t in 1:T) {
       // a = G * m
       real a0 = g00 * m0_s + g01 * m1_s + g02 * m2_s;
@@ -199,8 +263,8 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       real wz0 = z0 * id0;
       real wz1 = z1 * id1;
       real wz2 = z2 * id2;
-      lp -= 0.5 * (log(d0) + log(d1) + log(d2)
-                   + z0 * wz0 + z1 * wz1 + z2 * wz2);
+      acc += log(d0) + log(d1) + log(d2)
+             + z0 * wz0 + z1 * wz1 + z2 * wz2;
       // U = L^{-1} * P' (3x3, row k of U is u_{k, i} for state i = 0,1,2)
       real u00 = p00;
       real u10 = p01 - l10 * u00;
@@ -223,16 +287,20 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       c21 = r21 - (u02 * u01 * id0 + u12 * u11 * id1 + u22 * u21 * id2);
       c22 = r22 - (u02 * u02 * id0 + u12 * u12 * id1 + u22 * u22 * id2);
     }
+    lp = -0.5 * acc;
   } else {
     matrix[r, n] Ft = F';
     matrix[n, n] Gt = G';
     vector[n] m = m0;
-    matrix[n, n] C = C0;
+    matrix[n, n] C = symmetric_part(C0);
+    matrix[n, n] Ws = symmetric_part(W);
+    matrix[r, r] Vs = symmetric_part(V);
+    real acc = 0;
     for (t in 1:T) {
       vector[n] a = G * m;
-      matrix[n, n] R = symmetric_part(G * C * Gt) + W;
+      matrix[n, n] R = G * C * Gt + Ws;
       vector[r] f = Ft * a;
-      matrix[r, r] Q = symmetric_part(Ft * R * F) + V;
+      matrix[r, r] Q = Ft * R * F + Vs;
       vector[r] e = y[, t] - f;
       if (r == 1) {
         real q = Q[1, 1];
@@ -247,11 +315,11 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
           vector[n] RF = R * F[, 1];
           vector[n] A = RF * q_inv;
           m = a + A * e1;
-          C = symmetric_part(R - (RF * A'));
+          C = R - RF * A';
         }
-        lp -= 0.5 * (log(q) + e1 * e1 * q_inv);
+        acc += log(q) + e1 * e1 * q_inv;
       } else {
-        matrix[r, r] L = cholesky_decompose(symmetric_part(Q));
+        matrix[r, r] L = cholesky_decompose(Q);
         vector[r] dL = diagonal(L);
         real log_det = 0;
         for (k in 1:r) {
@@ -265,11 +333,12 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
         if (t < T) {
           matrix[r, n] U = mdivide_left_tri_low(L, Ft * R);
           m = a + U' * z;
-          C = symmetric_part(R - U' * U);
+          C = R - U' * U;
         }
-        lp -= log_det + 0.5 * dot_self(z);
+        acc += 2.0 * log_det + dot_self(z);
       }
     }
+    lp = -0.5 * acc;
   }
   lp += -0.91893853320467274178 * r * T;
   return lp;
@@ -348,13 +417,156 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       }
     }
     lp = -0.5 * acc;
+  } else if (n == 2) {
+    real m0_s = m0[1]; real m1_s = m0[2];
+    real c00 = C0[1, 1]; real c10 = 0.5 * (C0[2, 1] + C0[1, 2]); real c11 = C0[2, 2];
+    real g00 = G[1, 1]; real g10 = G[2, 1];
+    real g01 = G[1, 2]; real g11 = G[2, 2];
+    real w00 = W[1, 1]; real w10 = 0.5 * (W[2, 1] + W[1, 2]); real w11 = W[2, 2];
+    real acc = 0;
+    real a0 = g00 * m0_s + g01 * m1_s;
+    real a1 = g10 * m0_s + g11 * m1_s;
+    real gc00 = g00 * c00 + g01 * c10;
+    real gc01 = g00 * c10 + g01 * c11;
+    real gc10 = g10 * c00 + g11 * c10;
+    real gc11 = g10 * c10 + g11 * c11;
+    m0_s = a0; m1_s = a1;
+    c00 = gc00 * g00 + gc01 * g01 + w00;
+    c10 = gc10 * g00 + gc11 * g01 + w10;
+    c11 = gc10 * g10 + gc11 * g11 + w11;
+    for (j in 1:r) {
+      real fj0 = F[1, j]; real fj1 = F[2, j];
+      real f = fj0 * m0_s + fj1 * m1_s;
+      real p0 = c00 * fj0 + c10 * fj1;
+      real p1 = c10 * fj0 + c11 * fj1;
+      real Q = fj0 * p0 + fj1 * p1 + V[j];
+      check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
+      real Q_inv = 1.0 / Q;
+      real e = y[j, 1] - f;
+      real A0 = p0 * Q_inv; real A1 = p1 * Q_inv;
+      m0_s += A0 * e; m1_s += A1 * e;
+      c00 -= p0 * A0; c10 -= p1 * A0; c11 -= p1 * A1;
+      acc += log(Q) + e * e * Q_inv;
+    }
+    for (t in 2:T) {
+      a0 = g00 * m0_s + g01 * m1_s;
+      a1 = g10 * m0_s + g11 * m1_s;
+      gc00 = g00 * c00 + g01 * c10;
+      gc01 = g00 * c10 + g01 * c11;
+      gc10 = g10 * c00 + g11 * c10;
+      gc11 = g10 * c10 + g11 * c11;
+      m0_s = a0; m1_s = a1;
+      c00 = gc00 * g00 + gc01 * g01 + w00;
+      c10 = gc10 * g00 + gc11 * g01 + w10;
+      c11 = gc10 * g10 + gc11 * g11 + w11;
+      for (j in 1:r) {
+        real fj0 = F[1, j]; real fj1 = F[2, j];
+        real f = fj0 * m0_s + fj1 * m1_s;
+        real p0 = c00 * fj0 + c10 * fj1;
+        real p1 = c10 * fj0 + c11 * fj1;
+        real Q = fj0 * p0 + fj1 * p1 + V[j];
+        real Q_inv = 1.0 / Q;
+        real e = y[j, t] - f;
+        real A0 = p0 * Q_inv; real A1 = p1 * Q_inv;
+        m0_s += A0 * e; m1_s += A1 * e;
+        c00 -= p0 * A0; c10 -= p1 * A0; c11 -= p1 * A1;
+        acc += log(Q) + e * e * Q_inv;
+      }
+    }
+    lp = -0.5 * acc;
+  } else if (n == 3) {
+    real m0_s = m0[1]; real m1_s = m0[2]; real m2_s = m0[3];
+    real c00 = C0[1, 1]; real c10 = 0.5 * (C0[2, 1] + C0[1, 2]);
+    real c20 = 0.5 * (C0[3, 1] + C0[1, 3]); real c11 = C0[2, 2];
+    real c21 = 0.5 * (C0[3, 2] + C0[2, 3]); real c22 = C0[3, 3];
+    real g00 = G[1, 1]; real g10 = G[2, 1]; real g20 = G[3, 1];
+    real g01 = G[1, 2]; real g11 = G[2, 2]; real g21 = G[3, 2];
+    real g02 = G[1, 3]; real g12 = G[2, 3]; real g22 = G[3, 3];
+    real w00 = W[1, 1]; real w10 = 0.5 * (W[2, 1] + W[1, 2]);
+    real w20 = 0.5 * (W[3, 1] + W[1, 3]); real w11 = W[2, 2];
+    real w21 = 0.5 * (W[3, 2] + W[2, 3]); real w22 = W[3, 3];
+    real acc = 0;
+    real a0 = g00 * m0_s + g01 * m1_s + g02 * m2_s;
+    real a1 = g10 * m0_s + g11 * m1_s + g12 * m2_s;
+    real a2 = g20 * m0_s + g21 * m1_s + g22 * m2_s;
+    real gc00 = g00 * c00 + g01 * c10 + g02 * c20;
+    real gc01 = g00 * c10 + g01 * c11 + g02 * c21;
+    real gc02 = g00 * c20 + g01 * c21 + g02 * c22;
+    real gc10 = g10 * c00 + g11 * c10 + g12 * c20;
+    real gc11 = g10 * c10 + g11 * c11 + g12 * c21;
+    real gc12 = g10 * c20 + g11 * c21 + g12 * c22;
+    real gc20 = g20 * c00 + g21 * c10 + g22 * c20;
+    real gc21 = g20 * c10 + g21 * c11 + g22 * c21;
+    real gc22 = g20 * c20 + g21 * c21 + g22 * c22;
+    m0_s = a0; m1_s = a1; m2_s = a2;
+    c00 = gc00 * g00 + gc01 * g01 + gc02 * g02 + w00;
+    c10 = gc10 * g00 + gc11 * g01 + gc12 * g02 + w10;
+    c20 = gc20 * g00 + gc21 * g01 + gc22 * g02 + w20;
+    c11 = gc10 * g10 + gc11 * g11 + gc12 * g12 + w11;
+    c21 = gc20 * g10 + gc21 * g11 + gc22 * g12 + w21;
+    c22 = gc20 * g20 + gc21 * g21 + gc22 * g22 + w22;
+    for (j in 1:r) {
+      real fj0 = F[1, j]; real fj1 = F[2, j]; real fj2 = F[3, j];
+      real f = fj0 * m0_s + fj1 * m1_s + fj2 * m2_s;
+      real p0 = c00 * fj0 + c10 * fj1 + c20 * fj2;
+      real p1 = c10 * fj0 + c11 * fj1 + c21 * fj2;
+      real p2 = c20 * fj0 + c21 * fj1 + c22 * fj2;
+      real Q = fj0 * p0 + fj1 * p1 + fj2 * p2 + V[j];
+      check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
+      real Q_inv = 1.0 / Q;
+      real e = y[j, 1] - f;
+      real A0 = p0 * Q_inv; real A1 = p1 * Q_inv; real A2 = p2 * Q_inv;
+      m0_s += A0 * e; m1_s += A1 * e; m2_s += A2 * e;
+      c00 -= p0 * A0; c10 -= p1 * A0; c20 -= p2 * A0;
+      c11 -= p1 * A1; c21 -= p2 * A1; c22 -= p2 * A2;
+      acc += log(Q) + e * e * Q_inv;
+    }
+    for (t in 2:T) {
+      a0 = g00 * m0_s + g01 * m1_s + g02 * m2_s;
+      a1 = g10 * m0_s + g11 * m1_s + g12 * m2_s;
+      a2 = g20 * m0_s + g21 * m1_s + g22 * m2_s;
+      gc00 = g00 * c00 + g01 * c10 + g02 * c20;
+      gc01 = g00 * c10 + g01 * c11 + g02 * c21;
+      gc02 = g00 * c20 + g01 * c21 + g02 * c22;
+      gc10 = g10 * c00 + g11 * c10 + g12 * c20;
+      gc11 = g10 * c10 + g11 * c11 + g12 * c21;
+      gc12 = g10 * c20 + g11 * c21 + g12 * c22;
+      gc20 = g20 * c00 + g21 * c10 + g22 * c20;
+      gc21 = g20 * c10 + g21 * c11 + g22 * c21;
+      gc22 = g20 * c20 + g21 * c21 + g22 * c22;
+      m0_s = a0; m1_s = a1; m2_s = a2;
+      c00 = gc00 * g00 + gc01 * g01 + gc02 * g02 + w00;
+      c10 = gc10 * g00 + gc11 * g01 + gc12 * g02 + w10;
+      c20 = gc20 * g00 + gc21 * g01 + gc22 * g02 + w20;
+      c11 = gc10 * g10 + gc11 * g11 + gc12 * g12 + w11;
+      c21 = gc20 * g10 + gc21 * g11 + gc22 * g12 + w21;
+      c22 = gc20 * g20 + gc21 * g21 + gc22 * g22 + w22;
+      for (j in 1:r) {
+        real fj0 = F[1, j]; real fj1 = F[2, j]; real fj2 = F[3, j];
+        real f = fj0 * m0_s + fj1 * m1_s + fj2 * m2_s;
+        real p0 = c00 * fj0 + c10 * fj1 + c20 * fj2;
+        real p1 = c10 * fj0 + c11 * fj1 + c21 * fj2;
+        real p2 = c20 * fj0 + c21 * fj1 + c22 * fj2;
+        real Q = fj0 * p0 + fj1 * p1 + fj2 * p2 + V[j];
+        real Q_inv = 1.0 / Q;
+        real e = y[j, t] - f;
+        real A0 = p0 * Q_inv; real A1 = p1 * Q_inv; real A2 = p2 * Q_inv;
+        m0_s += A0 * e; m1_s += A1 * e; m2_s += A2 * e;
+        c00 -= p0 * A0; c10 -= p1 * A0; c20 -= p2 * A0;
+        c11 -= p1 * A1; c21 -= p2 * A1; c22 -= p2 * A2;
+        acc += log(Q) + e * e * Q_inv;
+      }
+    }
+    lp = -0.5 * acc;
   } else {
     matrix[n, n] Gt = G';
     vector[n] m = m0;
-    matrix[n, n] C = C0;
+    matrix[n, n] C = symmetric_part(C0);
+    matrix[n, n] Ws = symmetric_part(W);
+    real acc = 0;
     for (t in 1:T) {
       m = G * m;
-      C = symmetric_part(G * C * Gt) + W;
+      C = G * C * Gt + Ws;
       for (j in 1:r) {
         vector[n] Fj = F[, j];
         real f = dot_product(Fj, m);
@@ -364,13 +576,12 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
         real Q_inv = 1.0 / Q;
         real e = y[j, t] - f;
         vector[n] A = p * Q_inv;
-        if (t < T || j < r) {
-          m += A * e;
-          C = symmetric_part(C - Q * (A * A'));
-        }
-        lp -= 0.5 * (log(Q) + e * e * Q_inv);
+        m += A * e;
+        C -= p * A';
+        acc += log(Q) + e * e * Q_inv;
       }
     }
+    lp = -0.5 * acc;
   }
   lp += -0.91893853320467274178 * r * T;
   return lp;
