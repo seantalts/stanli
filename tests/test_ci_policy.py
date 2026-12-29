@@ -79,7 +79,8 @@ class Context(dict):
 
 
 def enabled(item, event, heavy="true", ref="refs/heads/main",
-            mac_replay="false", san_pr="false", build="success"):
+            mac_replay="false", san_pr="false", r_changed="false",
+            build="success"):
     return expression(item.get("if", "true"), Context({
         "github.event_name": event,
         "github.ref": ref,
@@ -87,6 +88,7 @@ def enabled(item, event, heavy="true", ref="refs/heads/main",
         "needs.changes.outputs.artifact_run": "",
         "needs.changes.outputs.mac_replay": mac_replay,
         "needs.changes.outputs.san_pr": san_pr,
+        "needs.changes.outputs.r_changed": r_changed,
         "matrix.runtime": "linux-x86_64",
         "matrix.plat": "manylinux_2_28_x86_64",
         "steps.bs-models.outputs.cache-hit": "true",
@@ -343,6 +345,7 @@ class CiPolicyTest(unittest.TestCase):
             bin_dir = Path(tmp) / "bin"
             bin_dir.mkdir()
             (Path(tmp) / "build-rel").mkdir()
+            (Path(tmp) / "tools").symlink_to(ROOT / "tools")
             log = Path(tmp) / "calls"
             tests = Path(tmp) / "tests.json"
             tests.write_text(json.dumps(inventory))
@@ -432,10 +435,16 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         self.assertIn("duplicate --model", result.stderr)
         self.assertEqual(calls, [])
 
-        # The manylinux build runs every signature model on pull requests too.
-        run = self.step("build", "Tests")["run"]
-        self.assertIn("ctest --test-dir build-rel", run)
-        self.assertNotRegex(run, r"\s-L")
+        # The manylinux PR build uses the same signature smoke filter; main and
+        # Intel macOS run every signature model.
+        run = self.step("build", "Tests")
+        self.assertEqual(run["env"]["SIGNATURE_SMOKE_ONLY"],
+                         "${{ github.event_name == 'pull_request' }}")
+        self.assertIn("check_ctest_signature_smoke.py", run["run"])
+        self.assertIn("--no-tests=error -LE '^signature_refs_full_only$'", run["run"])
+        mac_x64 = self.step("build-macos-x64", "Tests")["run"]
+        self.assertIn("ctest --test-dir build-rel", mac_x64)
+        self.assertNotRegex(mac_x64, r"\s-L")
 
     def test_windows_waits_for_the_compiler_only_when_it_is_not_cached(self):
         probe, embed, windows = (self.jobs[name] for name in (
@@ -539,8 +548,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             "build": ("Tests", "Corpus verification against CmdStan references",
                       "Wheel", "Install the wheel and run the Python tests"),
             "r-tests": ("Build and check",
-                        "Bundled portable compiler through V8 and the current runtime",
-                        "R ecosystem acceptance (no skips)"),
+                        "Bundled portable compiler through V8 and the current runtime"),
             "browser-compiler": ("Native and JavaScript compilers emit identical bytes",
                                  "R compiler helper in webR"),
             "windows": ("Configure and build", "Tests", "Build the wheel",
@@ -549,6 +557,12 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             for name in names:
                 with self.subTest(job=job, step=name):
                     self.assertTrue(enabled(self.step(job, name), "pull_request"))
+        # R ecosystem acceptance runs on main/manual runs and PRs touching r/**.
+        eco = self.step("r-tests", "R ecosystem acceptance (no skips)")
+        self.assertFalse(enabled(eco, "pull_request", r_changed="false"))
+        self.assertTrue(enabled(eco, "pull_request", r_changed="true"))
+        self.assertTrue(enabled(eco, "push"))
+        self.assertTrue(enabled(eco, "workflow_dispatch"))
         self.assertNotIn("pull_request", workflow("rethinking.yml")["on"])
         self.assertEqual(workflow("rethinking.yml")["on"]["push"]["branches"], ["main"])
         self.assertNotIn("pull_request", workflow("dev-setup-windows.yml")["on"])
@@ -787,7 +801,10 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
     # job, which then saved nothing, so most hits of the readers come from
     # the seed's files.
     TRIM_JOBS = {
-        ("wheels.yml", "build"): {("wheels.yml", "mac-replay")},
+        ("wheels.yml", "build"): {("wheels.yml", "mac-replay"),
+                                  ("wheels.yml", "build-macos-x64")},
+        ("wheels.yml", "build-macos-x64"): {("wheels.yml", "build"),
+                                            ("wheels.yml", "mac-replay")},
         ("wheels.yml", "windows"): set(),
         ("wheels.yml", "tsan"): {("wheels.yml", "san-pr-tsan")},
         ("wheels.yml", "asan"): {("wheels.yml", "san-pr-asan"),
@@ -795,8 +812,8 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         ("clang-ccache-seed.yml", "seed-asan"): {("wheels.yml", "asan"),
                                                  ("wheels.yml", "san-pr-asan")},
     }
-    FAMILY = {"build": "release-v4", "windows": "release-v2",
-              "tsan": "tsan-clang-o1-g1-v1",
+    FAMILY = {"build": "release-v4", "build-macos-x64": "release-v4",
+              "windows": "release-v2", "tsan": "tsan-clang-o1-g1-v1",
               "asan": "asan-clang-o1-g1-v4", "seed-asan": "asan-clang-o1-g1-v4"}
 
     def test_main_trims_only_caches_whose_saver_builds_everything(self):
@@ -832,13 +849,20 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                         ("push", "refs/heads/main", True),
                         ("workflow_dispatch", "refs/heads/feature", False)):
                     context = CacheBudgetTest.Run({"github.event_name": event,
-                                                   "github.ref": ref})
+                                                   "github.ref": ref,
+                                                   "matrix.shard": "core"})
                     runs = expression(job.get("if", "true"), context)
                     self.assertEqual(bool(runs and expression(trim["if"], context)), trims)
                     self.assertEqual(bool(runs and expression(save["if"], context)), trims)
+                if name == "asan":
+                    sig_ctx = CacheBudgetTest.Run({"github.event_name": "push",
+                                                   "github.ref": "refs/heads/main",
+                                                   "matrix.shard": "signatures"})
+                    self.assertFalse(expression(trim["if"], sig_ctx))
+                    self.assertFalse(expression(save["if"], sig_ctx))
                 # Every restore of this family is the saver's or a listed reader's.
                 marker = f"ccache-{self.FAMILY[name]}" if name not in (
-                    "build", "windows") else self.FAMILY[name]
+                    "build", "build-macos-x64", "windows") else self.FAMILY[name]
                 users = set()
                 for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
                     for other, job in workflow(path.name)["jobs"].items():
@@ -855,7 +879,9 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                         commands(("san-pr-tsan",
                                   "Build tsan_threaded targets under TSan (JIT on)")))
         build_run = self.step("build", "Configure and build")["run"]
-        self.assertIn("macosx_11_0_arm64|macosx_10_15_x86_64) ccache_maxsize=700M", build_run)
+        self.assertIn("macosx_11_0_arm64) ccache_maxsize=700M", build_run)
+        intel_run = self.step("build-macos-x64", "Configure and build")["run"]
+        self.assertIn("CCACHE_MAXSIZE=700M", intel_run)
 
     def cache_step(self, steps, name):
         return next(step for step in steps if step.get("name") == name)
@@ -937,6 +963,9 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             (["notes/performance/results.json", "notes/probe.patch"], "false", "false", "false"),
             (["docs/internal/archive/plans/plan.md", "web/index.html"], "false", "false", "false"),
             (["web/index.html", "web/group_plots.mjs"], "false", "false", "false"),
+            (["tools/hillclimb/scorecard.py", "docs/hill-climbing.md",
+              "tests/test_hillclimb.py"], "false", "false", "false"),
+            (["tests/test_hillclimb_scorecard.py"], "false", "false", "false"),
             (["runtime/src/executor.cpp"], "true", "true", "true"),
             (["libs/veclift/src/emit_x64.cpp"], "true", "true", "true"),
             (["tools/stdlib_emit/density_points.py"], "true", "false", "true"),
@@ -987,17 +1016,19 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         for collection in LOCAL_COLLECTIONS + ("educational", "regressions"):
             cases.append(([f"tests/{collection}/model.stan"], "true", "true", "false"))
         for paths, heavy, mac_replay, san_pr in cases:
+            r_changed = "true" if any(p.startswith("r/") for p in paths) else "false"
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths),
                                  {"heavy": heavy, "artifact_run": "",
                                   "mac_replay": mac_replay,
-                                  "san_pr": san_pr})
+                                  "san_pr": san_pr,
+                                  "r_changed": r_changed})
 
     def test_r_only_changes_reuse_a_matching_main_run(self):
         reuse = {"heavy": "false", "artifact_run": "101",
-                 "mac_replay": "false", "san_pr": "false"}
+                 "mac_replay": "false", "san_pr": "false", "r_changed": "true"}
         full = {"heavy": "true", "artifact_run": "",
-                "mac_replay": "false", "san_pr": "false"}
+                "mac_replay": "false", "san_pr": "false", "r_changed": "true"}
         for paths in (["r/R/fit.R"], ["r/R/fit.R", "README.md", "r/tests/t.R"]):
             with self.subTest(paths=paths):
                 self.assertEqual(self.scope(paths, main_diff=paths + ["docs/x.md"]),
@@ -1195,26 +1226,25 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                     if step.get("name", "").startswith("System packages")]
 
         build_steps = system_steps("build")
+        intel_steps = system_steps("build-macos-x64")
         replay_steps = system_steps("mac-replay")
         self.assertEqual(len(replay_steps), 1)
+        self.assertEqual(len(intel_steps), 1)
         self.assertGreaterEqual(len(build_steps), 1)
-        for step in build_steps + replay_steps:
+        for step in build_steps + intel_steps + replay_steps:
             with self.subTest(step=step["name"]):
                 self.assertEqual(step.get("timeout-minutes"), "10")
 
-        def enabled_run(plat):
-            context = {"matrix.container": "", "matrix.plat": plat,
-                       "github.event_name": "push"}
-            runs = [step["run"] for step in build_steps
-                    if expression(step.get("if", "true"), context)]
-            self.assertEqual(len(runs), 1, plat)
-            return runs[0]
-
-        intel = enabled_run("macosx_10_15_x86_64")
+        intel = intel_steps[0]["run"]
         self.assertNotIn("brew install", intel)
         self.assertIn("shasum -a 256 -c", intel)
         self.assertIn("GITHUB_PATH", intel)
-        self.assertIn("brew install ccache", enabled_run("macosx_11_0_arm64"))
+        context = {"matrix.container": "", "matrix.plat": "macosx_11_0_arm64",
+                   "github.event_name": "push"}
+        arm_runs = [step["run"] for step in build_steps
+                    if expression(step.get("if", "true"), context)]
+        self.assertEqual(len(arm_runs), 1)
+        self.assertIn("brew install ccache", arm_runs[0])
 
     def test_required_gate_for_r_only_needs_the_r_tests(self):
         expected = {"changes": "success", "static_checks": "success",
@@ -1407,7 +1437,7 @@ class CacheBudgetTest(unittest.TestCase):
                                   step.get("if", "") + job.get("if", ""))
                     following = steps[index + 1] if index + 1 < len(steps) else {}
                     self.assertEqual(following.get("uses"), self.DROP)
-        self.assertEqual(covered, 13)
+        self.assertEqual(covered, 14)
 
     def drop_script(self):
         action = yaml.load((ROOT / ".github/actions/drop-superseded-caches/action.yml")
@@ -1664,7 +1694,8 @@ class ReleasePromotionTest(unittest.TestCase):
         "build (manylinux_2_28_aarch64)",
         "developer-switch tests",
         "win_amd64",
-        "ctest under AddressSanitizer and UBSan signed overflow",
+        "ctest under AddressSanitizer and UBSan signed overflow (core)",
+        "ctest under AddressSanitizer and UBSan signed overflow (signatures)",
         "threaded tests under ThreadSanitizer",
         "runtime without stdio",
         "wasm (browser build)",
@@ -1680,11 +1711,6 @@ class ReleasePromotionTest(unittest.TestCase):
         "wheel-manylinux_2_28_x86_64",
         "wheel-manylinux_2_28_aarch64",
         "wheel-win_amd64",
-        "runtime-darwin-arm64",
-        "runtime-darwin-x86_64",
-        "runtime-linux-x86_64",
-        "runtime-linux-arm64",
-        "runtime-windows-x86_64",
         "runtime-emscripten-wasm32",
         "cli-darwin-arm64",
         "cli-darwin-x86_64",
@@ -1797,6 +1823,9 @@ class ReleasePromotionTest(unittest.TestCase):
             elif key == "r-platform-tests":
                 for leg in r_plat_legs:
                     actual_jobs.add(name.replace("${{ matrix.runtime }}", leg["runtime"]))
+            elif key == "asan":
+                for shard in job["strategy"]["matrix"]["shard"]:
+                    actual_jobs.add(name.replace("${{ matrix.shard }}", shard))
             else:
                 actual_jobs.add(name)
 
@@ -1919,7 +1948,7 @@ class ReleasePromotionTest(unittest.TestCase):
         self.assertIn("win_amd64=failure", msg)
 
         asan_bad = [dict(j, conclusion="failure")
-                    if j["name"] == "ctest under AddressSanitizer and UBSan signed overflow"
+                    if j["name"] == "ctest under AddressSanitizer and UBSan signed overflow (core)"
                     else j for j in self.ok_jobs(self.v_jobs)]
         code, out, msg = self.run_locator(
             "refs/tags/v0.34.0",
@@ -2005,12 +2034,13 @@ class ReleasePromotionTest(unittest.TestCase):
 
 
 class RuntimeReleaseAssetsTest(unittest.TestCase):
-    """runtime-release attaches the five CLI archives and one SHA256SUMS
-    that install.sh and tools/gen_homebrew_formula.py read."""
+    """runtime-release attaches the five CLI archives, the emscripten-wasm32
+    runtime tarball for webR cross-builds, and one SHA256SUMS."""
 
     cli = ["stanli-cli-darwin-arm64.tar.gz", "stanli-cli-darwin-x86_64.tar.gz",
            "stanli-cli-linux-x86_64.tar.gz", "stanli-cli-linux-aarch64.tar.gz",
            "stanli-cli-windows-x86_64.zip"]
+    wasm_runtime = "stanli-runtime-emscripten-wasm32.tar.gz"
 
     @classmethod
     def setUpClass(cls):
@@ -2023,6 +2053,9 @@ class RuntimeReleaseAssetsTest(unittest.TestCase):
         self.assertEqual(len(cli), 1)
         self.assertEqual(cli[0]["with"]["path"], "cli")
         self.assertTrue(cli[0]["with"]["merge-multiple"])
+        rt = [s for s in downloads if s["with"].get("path") == "runtime"]
+        self.assertEqual(len(rt), 1)
+        self.assertEqual(rt[0]["with"]["name"], "runtime-emscripten-wasm32")
 
     def attach(self, cli):
         step = next(s for s in self.job["steps"]
@@ -2031,8 +2064,7 @@ class RuntimeReleaseAssetsTest(unittest.TestCase):
             tmp = Path(tmp)
             (tmp / "runtime").mkdir()
             (tmp / "cli").mkdir()
-            for i in range(6):
-                (tmp / "runtime" / f"stanli-runtime-{i}.tar.gz").write_text(f"r{i}")
+            (tmp / "runtime" / self.wasm_runtime).write_text("wasm-rt")
             for name in cli:
                 (tmp / "cli" / name).write_text(name)
             (tmp / "stanli_1.0.0.tar.gz").write_text("r source")
@@ -2061,9 +2093,7 @@ class RuntimeReleaseAssetsTest(unittest.TestCase):
         self.assertEqual(status, 0)
         expected = {name: hashlib.sha256(name.encode()).hexdigest()
                     for name in self.cli}
-        expected.update({f"stanli-runtime-{i}.tar.gz":
-                         hashlib.sha256(f"r{i}".encode()).hexdigest()
-                         for i in range(6)})
+        expected[self.wasm_runtime] = hashlib.sha256(b"wasm-rt").hexdigest()
         found = {}
         for line in sums.splitlines():
             digest, name = line.split("  ", 1)
@@ -2077,6 +2107,7 @@ class RuntimeReleaseAssetsTest(unittest.TestCase):
         self.assertLess(upload, publish)
         for name in self.cli:
             self.assertIn("cli/" + name, lines[upload])
+        self.assertIn("runtime/" + self.wasm_runtime, lines[upload])
         self.assertIn(" SHA256SUMS ", lines[upload])
 
     def test_a_missing_cli_archive_publishes_nothing(self):
@@ -2122,8 +2153,9 @@ class RReleaseTest(unittest.TestCase):
 
     def test_tests_use_the_downloaded_runtime_and_fail_on_skips(self):
         install = self.step("Install the matching runtime")
-        self.assertIn("gh release download", install["run"])
-        self.assertIn("stanli-runtime-linux-x86_64.tar.gz", install["run"])
+        self.assertIn("pip download", install["run"])
+        self.assertIn("stanli==${base_version}", install["run"])
+        self.assertIn("stanli/_bin/libstanli.so", install["run"])
         self.assertIn("STANLI_RUNTIME=", install["run"])
         step = self.step("Run the installed tests against that runtime")
         self.assertEqual(step["env"]["STANLI_REQUIRE_RUNTIME"], "1")
@@ -2303,12 +2335,15 @@ class CheckVersionsTest(unittest.TestCase):
 
 class MpmathRequiredTest(unittest.TestCase):
     def test_the_matrix_tests_install_and_require_mpmath(self):
-        steps = workflow("wheels.yml")["jobs"]["build"]["steps"]
-        names = [step.get("name") for step in steps]
-        self.assertLess(names.index("Install mpmath"), names.index("Tests"))
-        self.assertIn("mpmath", steps[names.index("Install mpmath")]["run"])
-        self.assertEqual(steps[names.index("Tests")]["env"],
-                         {"STANLI_REQUIRE_MPMATH": "1"})
+        jobs = workflow("wheels.yml")["jobs"]
+        for job_name in ("build", "build-macos-x64"):
+            with self.subTest(job=job_name):
+                steps = jobs[job_name]["steps"]
+                names = [step.get("name") for step in steps]
+                self.assertLess(names.index("Install mpmath"), names.index("Tests"))
+                self.assertIn("mpmath", steps[names.index("Install mpmath")]["run"])
+                self.assertEqual(
+                    steps[names.index("Tests")]["env"]["STANLI_REQUIRE_MPMATH"], "1")
 
 
 
@@ -2542,6 +2577,32 @@ class SilentFailureGuardTest(unittest.TestCase):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
             with self.subTest(file=str(path.relative_to(ROOT))):
                 self.assertNotIn("STANLI_EMBED_STANC_DIR", path.read_text(encoding="utf-8"))
+
+    def test_every_python_test_file_is_wired(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        wf_text = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((ROOT / ".github/workflows").glob("*.yml"))
+        )
+        static_stems = set()
+        for match in re.finditer(r"for test in (.*?);\s*do", wf_text, re.S):
+            static_stems.update(
+                re.findall(r"[a-z0-9_]+", match.group(1).replace("\\\n", " "))
+            )
+        allow_unwired = set()
+        orphans = []
+        for path in sorted((ROOT / "tests").glob("test_*.py")):
+            if path.name in allow_unwired:
+                continue
+            stem = path.stem[len("test_"):]
+            if (
+                path.name not in cmake
+                and path.name not in wf_text
+                and stem not in static_stems
+            ):
+                orphans.append(path.name)
+        self.assertEqual(orphans, [], f"unwired Python tests: {orphans}")
+
 
 if __name__ == "__main__":
     unittest.main()

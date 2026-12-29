@@ -76,6 +76,7 @@ jobs:
       artifact_run: ${{ steps.scope.outputs.artifact_run }}
       mac_replay: ${{ steps.scope.outputs.mac_replay }}
       san_pr: ${{ steps.scope.outputs.san_pr }}
+      r_changed: ${{ steps.scope.outputs.r_changed }}
     steps:
       - uses: actions/checkout@v4
       - name: Select the validation scope
@@ -101,6 +102,8 @@ jobs:
               tests/test_benchmark_points.py|tests/test_corpus_inventory.py|tests/test_corpus_reports.py|tests/test_gen_web_models.py|tests/test_numerical_gates.py|tests/test_testing_table.py|tests/test_benchmark_charts.py)
                 echo docs ;;
               tests/test_check_protocol.py|tests/test_web_share_link.cjs)
+                echo docs ;;
+              tools/hillclimb/*.py|tools/hillclimb/*/*.py|tests/test_hillclimb.py|tests/test_hillclimb*.py)
                 echo docs ;;
               r/inst/js/*) echo full ;;
               r/*) echo r ;;
@@ -147,16 +150,19 @@ jobs:
           artifact_run=
           mac_replay=false
           san_pr=false
+          r_changed=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
             changed_files="$RUNNER_TEMP/stanli-changed-files"
             git diff --no-renames --name-only "$BASE_SHA" HEAD \
               > "$changed_files"
             heavy=false
-            r_changed=false
             while IFS= read -r path; do
+              case "$path" in
+                r/*) r_changed=true ;;
+              esac
               case "$(classify "$path")" in
-                r) r_changed=true ;;
+                r) ;;
                 full) heavy=true ;;
               esac
               if [ "$(replays "$path")" = true ]; then mac_replay=true; fi
@@ -201,6 +207,7 @@ jobs:
           echo "artifact_run=$artifact_run" | tee -a "$GITHUB_OUTPUT"
           echo "mac_replay=$mac_replay" | tee -a "$GITHUB_OUTPUT"
           echo "san_pr=$san_pr" | tee -a "$GITHUB_OUTPUT"
+          echo "r_changed=$r_changed" | tee -a "$GITHUB_OUTPUT"
 
   # This is intentionally independent of the compiled runtime. In particular,
   # generated prose and the web index should not need a 30-minute C++ build to
@@ -250,8 +257,13 @@ jobs:
           for test in bench_select corpus_bench corpus_bench_cache \
               benchmark_points corpus_inventory corpus_reports \
               gen_web_models numerical_gates testing_table corpus_sampling toolchain \
-              benchmark_charts check_protocol check_jit_bits build_cran_tarball; do
+              benchmark_charts check_protocol check_jit_bits build_cran_tarball \
+              hillclimb fuzz_stan_mutations run_four_way_corpus stanc_provenance; do
             python3 "tests/test_$test.py"
+          done
+          for path in tests/test_hillclimb_*.py; do
+            [ -e "$path" ] || continue
+            python3 "$path"
           done
       - name: Check static packaging inputs
         run: test -s LICENSE && test -s THIRD_PARTY_LICENSES.md
@@ -406,7 +418,7 @@ jobs:
         include: >-
           ${{ fromJSON(github.event_name == 'pull_request'
               && '[{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":3,"runtime":"linux-x86_64","cli":"linux-x86_64"}]'
-              || '[{"os":"macos-26","plat":"macosx_11_0_arm64","macos_target":"11.0","opam_arch":"arm64-macos","build_jobs":4,"runtime":"darwin-arm64","cli":"darwin-arm64"},{"os":"macos-15-intel","plat":"macosx_10_15_x86_64","macos_target":"10.15","opam_arch":"x86_64-macos","build_jobs":4,"runtime":"darwin-x86_64","cli":"darwin-x86_64"},{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":2,"runtime":"linux-x86_64","cli":"linux-x86_64"},{"os":"ubuntu-24.04-arm","plat":"manylinux_2_28_aarch64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-aarch64","opam_arch":"arm64-linux","build_jobs":2,"runtime":"linux-arm64","cli":"linux-aarch64"}]') }}
+              || '[{"os":"macos-26","plat":"macosx_11_0_arm64","macos_target":"11.0","opam_arch":"arm64-macos","build_jobs":4,"runtime":"darwin-arm64","cli":"darwin-arm64"},{"os":"ubuntu-24.04","plat":"manylinux_2_28_x86_64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-x86_64","opam_arch":"x86_64-linux","build_jobs":2,"runtime":"linux-x86_64","cli":"linux-x86_64"},{"os":"ubuntu-24.04-arm","plat":"manylinux_2_28_aarch64","container":"ghcr.io/seantalts/stanli-manylinux:2_28-aarch64","opam_arch":"arm64-linux","build_jobs":2,"runtime":"linux-arm64","cli":"linux-aarch64"}]') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -456,30 +468,6 @@ jobs:
         run: |
           brew list cmake >/dev/null 2>&1 || brew install cmake
           brew list ccache >/dev/null 2>&1 || brew install ccache
-
-      # Homebrew no longer builds bottles for Intel macOS, so brew install
-      # compiles ccache and its toolchain from source and runs past the job
-      # timeout. Use the ccache project's universal binary instead.
-      - name: System packages (macOS Intel)
-        if: matrix.plat == 'macosx_10_15_x86_64'
-        timeout-minutes: 10
-        env:
-          CCACHE_VERSION: 4.14.4
-          CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
-        run: |
-          if ! command -v cmake >/dev/null; then
-            echo "cmake is not installed on this runner image." >&2
-            echo "Homebrew would build it from source here, so install it another way." >&2
-            exit 1
-          fi
-          name="ccache-$CCACHE_VERSION-darwin"
-          archive="$RUNNER_TEMP/$name.tar.gz"
-          tools/with_retry.sh curl -fsSL -o "$archive" \
-            "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$name.tar.gz"
-          echo "$CCACHE_SHA256  $archive" | shasum -a 256 -c
-          tar -xzf "$archive" -C "$RUNNER_TEMP"
-          "$RUNNER_TEMP/$name/ccache" --version
-          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
 
       # Not the runner's system python: Homebrew marks it externally
       # managed, so pip refuses to install the build tooling into it.
@@ -564,7 +552,7 @@ jobs:
           # 178.7 MB in gh cache list), so give both macOS builds 700M. Keep
           # arm64 equal to mac-replay's, which shares it.
           case "${{ matrix.plat }}" in
-            macosx_11_0_arm64|macosx_10_15_x86_64) ccache_maxsize=700M ;;
+            macosx_11_0_arm64) ccache_maxsize=700M ;;
             *) ccache_maxsize=600M ;;
           esac
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE="$ccache_maxsize"
@@ -692,10 +680,22 @@ jobs:
       - name: Tests
         env:
           STANLI_REQUIRE_MPMATH: '1'
+          SIGNATURE_SMOKE_ONLY: ${{ github.event_name == 'pull_request' }}
         run: |
           cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)
           echo "runner: $cores cores, testing -j$cores"
-          ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure
+          if [ "$SIGNATURE_SMOKE_ONLY" != true ]; then
+            ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure
+            exit
+          fi
+          ctest --test-dir build-rel --timeout 600 --show-only=json-v1 > build-rel/ctest-all.json
+          ctest --test-dir build-rel --timeout 600 --show-only=json-v1 \
+            -LE '^signature_refs_full_only$' > build-rel/ctest-pr.json
+          python3 tools/check_ctest_signature_smoke.py \
+            build-rel/ctest-all.json build-rel/ctest-pr.json
+          echo "The other signature_refs models run on main and manual runs."
+          ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure \
+            --no-tests=error -LE '^signature_refs_full_only$'
 
       # ctest hides the output of a passing test. These lines give the distance
       # that each ULP bound measured on this platform.
@@ -1014,6 +1014,7 @@ jobs:
       # Linux. The smoke test runs the binary from a fresh directory that
       # holds only the unpacked archive, so it cannot lean on the build tree.
       - name: CLI archive
+        if: github.event_name != 'pull_request'
         env:
           COPYFILE_DISABLE: '1'
         run: |
@@ -1057,6 +1058,7 @@ jobs:
           test "$(grep -vc '^#' out.csv)" -eq 21
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: cli-${{ matrix.cli }}
           path: cli-dist/*.tar.gz
@@ -1064,6 +1066,278 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: r-oracle-cli-${{ matrix.runtime }}
+          path: build-rel/stanli_run
+
+  # Split Intel macOS off the main build matrix so r-tests and r-platform-tests
+  # do not wait ~38m for Intel macOS before starting.
+  build-macos-x64:
+    name: build (macosx_10_15_x86_64)
+    permissions:
+      contents: read
+      packages: read
+      actions: write
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '10.15'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/pins
+
+      - name: Fingerprint the selected C++ compiler
+        id: toolchain
+        shell: bash
+        run: |
+          fingerprint=$(c++ --version | shasum -a 256 | cut -d' ' -f1)
+          echo "id=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the compiler cache
+        id: compiler-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: >-
+            ccache-macosx_10_15_x86_64-release-v4-${{ steps.toolchain.outputs.id }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/**/*.cpp', 'tests/**/*.hpp', 'tools/**/*.cpp', 'tools/**/*.hpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-macosx_10_15_x86_64-release-v4-${{ steps.toolchain.outputs.id }}-
+
+      # Homebrew no longer builds bottles for Intel macOS, so brew install
+      # compiles ccache and its toolchain from source and runs past the job
+      # timeout. Use the ccache project's universal binary instead.
+      - name: System packages (macOS Intel)
+        timeout-minutes: 10
+        env:
+          CCACHE_VERSION: 4.14.4
+          CCACHE_SHA256: de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72
+        run: |
+          if ! command -v cmake >/dev/null; then
+            echo "cmake is not installed on this runner image." >&2
+            echo "Homebrew would build it from source here, so install it another way." >&2
+            exit 1
+          fi
+          name="ccache-$CCACHE_VERSION-darwin"
+          archive="$RUNNER_TEMP/$name.tar.gz"
+          tools/with_retry.sh curl -fsSL -o "$archive" \
+            "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/$name.tar.gz"
+          echo "$CCACHE_SHA256  $archive" | shasum -a 256 -c
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/ccache" --version
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build tooling
+        run: python3 -m pip install --upgrade pip setuptools wheel
+
+      - name: Install mpmath
+        run: python3 -m pip install mpmath==1.3.0
+
+      - name: Restore the vendored dependencies
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            deps/math
+            deps/stan
+          key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
+
+      - name: Vendored dependencies
+        run: ./deps/fetch.sh
+
+      - name: Restore or build the embedded stanc3 object
+        uses: ./.github/actions/stanc-embed
+        with:
+          plat: macosx_10_15_x86_64
+          opam-arch: x86_64-macos
+          key: >-
+            stanc-embed-v4-macosx_10_15_x86_64-${{ env.STANC3_SRC_SHA }}-ocaml${{ env.OCAML_VERSION }}-dune${{ env.DUNE_VERSION }}-${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}-hostdeps-v2-${{ hashFiles('.github/macos/**') }}
+          setup-hash: ${{ hashFiles('.github/manylinux/**', 'harnesses/conformance/build_stanc.sh', 'tools/dev_setup.sh', 'deps/pins.env') }}
+          overlay-hash: ${{ hashFiles('compiler/native/**', 'compiler/ocaml/**', 'tools/stanc_embed/**') }}
+
+      - name: Snapshot main's compiler cache
+        id: ccache-snapshot
+        env:
+          MAIN_KEY: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+        run: python3 tools/ccache_delta.py snapshot .ccache "$RUNNER_TEMP/ccache-build-macos-x64.snapshot"
+
+      - name: Configure and build
+        id: build
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=700M
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
+          ccache -z
+          cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DSTANLI_DEBUG_SWITCHES=OFF \
+            -DSTANLI_ENABLE_JIT=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DSTANLI_EMBED_STANC=ON
+          cores=$(sysctl -n hw.ncpu 2>/dev/null || echo '?')
+          echo "runner: $cores cores, building -j4"
+          cmake --build build-rel -j 4
+          ccache -s
+
+      - name: Trim the compiler cache to the files this build used
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 tools/ccache_delta.py trim .ccache "$RUNNER_TEMP/ccache-build-macos-x64.snapshot"
+          CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=5G ccache -c
+
+      - name: Save the completed compiler cache
+        id: save-ccache
+        if: github.ref == 'refs/heads/main' && steps.compiler-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+
+      - name: Fetch stanc3's test models
+        run: |
+          if [ ! -d deps/stanc3-src/.git ]; then
+            if [ -e deps/stanc3-src ]; then mv deps/stanc3-src deps/stanc3-src.build; fi
+            tools/with_retry.sh git clone --filter=blob:none --no-checkout \
+              "$STANC3_SRC_REPO" deps/stanc3-src
+            git -C deps/stanc3-src sparse-checkout set test/integration
+            git -C deps/stanc3-src checkout -q --detach "$STANC3_SRC_SHA"
+          fi
+          test "$(git -C deps/stanc3-src rev-parse HEAD)" = "$STANC3_SRC_SHA"
+
+      - name: Tests
+        env:
+          STANLI_REQUIRE_MPMATH: '1'
+        run: |
+          cores=$(sysctl -n hw.ncpu 2>/dev/null || echo 2)
+          echo "runner: $cores cores, testing -j$cores"
+          ctest --test-dir build-rel --timeout 600 --parallel "$cores" --output-on-failure
+
+      - name: Measured ULP distances
+        if: always()
+        run: grep -h '^ULP_MEASURE' build-rel/Testing/Temporary/LastTest.log || true
+
+      - name: Restore posteriordb (models and data only)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: ./.github/actions/posteriordb
+        with:
+          sha: ${{ env.PDB_SHA }}
+
+      - name: Every demo model has a description
+        run: python3 tools/gen_web_models.py --check
+
+      - name: Corpus verification against CmdStan references
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          STANLI_VERIFY_IR: '1'
+        run: |
+          python3 tools/check_rethinking.py
+          python3 tools/verify_refs.py deps/posteriordb \
+            --check build-rel/stanli_check --jobs 4 --timeout 600
+
+      - name: Wheel
+        run: ./tools/build_wheel.sh
+
+      - name: The macOS tag is true
+        run: |
+          dylib=python/stanli/_bin/libstanli.dylib
+          got=$(otool -l "$dylib" |
+                awk '/LC_BUILD_VERSION/,/minos/ {if ($1=="minos") print $2}' |
+                head -1)
+          echo "minos $got, tag promises $MACOSX_DEPLOYMENT_TARGET"
+          [ "$got" = "$MACOSX_DEPLOYMENT_TARGET" ]
+
+      - name: Install the wheel and run the Python tests
+        run: |
+          python3 -m venv /tmp/wheeltest
+          /tmp/wheeltest/bin/pip install dist/*.whl
+          /tmp/wheeltest/bin/python tests/test_python.py
+          /tmp/wheeltest/bin/python tests/test_bridgestan_embed.py
+          /tmp/wheeltest/bin/python tests/test_wheel_jit.py
+          (
+            cli=/tmp/wheeltest/bin/stanli
+            mkdir -p "$RUNNER_TEMP/wheel-cli" && cd "$RUNNER_TEMP/wheel-cli"
+            "$cli" --version
+            printf 'parameters { real x; }\nmodel { x ~ normal(0, 1); }\n' > tiny.stan
+            "$cli" tiny.stan --chains 2 --samples 20 --warmup 20 \
+              --refresh 0 -o out.csv
+            "$cli" summary out_1.csv out_2.csv | grep '2 chains, 20 draws each'
+            "$cli" diagnose out_1.csv out_2.csv
+          )
+
+      - name: Laplace whitening and annotation tests
+        run: |
+          /tmp/wheeltest/bin/pip install numpy scipy
+          /tmp/wheeltest/bin/python tests/test_whiten.py
+          /tmp/wheeltest/bin/python tests/test_laplace_whiten.py
+          /tmp/wheeltest/bin/python tests/test_sparse_laplace.py
+          /tmp/wheeltest/bin/python tests/test_laplace_pattern.py
+          /tmp/wheeltest/bin/python tests/test_annotations.py
+          /tmp/wheeltest/bin/python tests/test_bridgestan_whiten.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macosx_10_15_x86_64
+          path: dist/*.whl
+
+      - name: Runtime tarball
+        env:
+          COPYFILE_DISABLE: '1'
+        run: |
+          mkdir -p runtime-dist
+          tar czf "runtime-dist/stanli-runtime-darwin-x86_64.tar.gz" \
+            -C python/stanli/_bin .
+          tar tzf "runtime-dist/stanli-runtime-darwin-x86_64.tar.gz"
+          ls -la runtime-dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-darwin-x86_64
+          path: runtime-dist/*.tar.gz
+
+      - name: CLI archive
+        env:
+          COPYFILE_DISABLE: '1'
+        run: |
+          stage="$RUNNER_TEMP/cli-stage"
+          rm -rf "$stage" && mkdir -p "$stage" cli-dist
+          cp build-rel/stanli "$stage/stanli"
+          strip -x "$stage/stanli"
+          otool -L "$stage/stanli"
+          if otool -L "$stage/stanli" | tail -n +2 |
+               grep -vE '^[[:space:]]*(/usr/lib/|/System/Library/)'; then
+            echo "stanli links a library outside the OS" >&2
+            exit 1
+          fi
+          cp LICENSE THIRD_PARTY_LICENSES.md "$stage/"
+          archive="cli-dist/stanli-cli-darwin-x86_64.tar.gz"
+          tar czf "$archive" -C "$stage" stanli LICENSE THIRD_PARTY_LICENSES.md
+          tar tzf "$archive"
+          ls -la cli-dist/
+          smoke="$RUNNER_TEMP/cli-smoke"
+          rm -rf "$smoke" && mkdir -p "$smoke"
+          tar xzf "$archive" -C "$smoke"
+          cd "$smoke"
+          ./stanli --version
+          printf 'parameters { real x; }\nmodel { x ~ normal(0, 1); }\n' > tiny.stan
+          ./stanli tiny.stan sample num_samples=20 num_warmup=20 \
+            output file=out.csv refresh=0
+          test "$(grep -vc '^#' out.csv)" -eq 21
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-darwin-x86_64
+          path: cli-dist/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r-oracle-cli-darwin-x86_64
           path: build-rel/stanli_run
 
   # build-rel is the shipped configuration: no developer switches, so ctest
@@ -1484,12 +1758,15 @@ jobs:
             https://stan-dev.r-universe.dev
 
       # V8 and jsonlite exercise the compiler the R package actually ships.
+      # Match macOS/Windows: run the heavy ecosystem packages (and apt sysreqs)
+      # only on main/manual runs and PRs touching r/**.
       - uses: r-lib/actions/setup-r-dependencies@v2
         with:
           working-directory: r
           extra-packages: >-
-            any::testthat, any::posterior, any::rstantools, any::V8, any::QuickJSR, any::jsonlite,
-            any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr
+            ${{ (github.event_name != 'pull_request' || needs.changes.outputs.r_changed == 'true')
+                && 'any::testthat, any::posterior, any::rstantools, any::V8, any::QuickJSR, any::jsonlite, any::bayesplot, any::loo, any::bridgesampling, any::tidybayes, any::callr, any::rstan, any::shinystan, any::cmdstanr'
+                || 'any::testthat, any::posterior, any::V8, any::QuickJSR, any::jsonlite' }}
           dependencies: '"hard"'
 
       # Through R CMD check rather than testthat directly, so the tests run
@@ -1499,10 +1776,16 @@ jobs:
         working-directory: r
         # A check whose tests all skipped is green and worthless, which is
         # the exact failure this job exists to prevent. The runtime is
-        # installed above, so its skips become failures.
+        # installed above, so its skips become failures. When the ecosystem
+        # acceptance step runs right after, skip those 6 files here so they
+        # are not executed twice.
         env:
           _R_CHECK_FORCE_SUGGESTS_: 'false'
           STANLI_REQUIRE_RUNTIME: '1'
+          STANLI_TEST_INVERT_FILTER: >-
+            ${{ (github.event_name != 'pull_request' || needs.changes.outputs.r_changed == 'true')
+                && 'bayesplot|bridgesampling|loo|posterior-ecosystem|ecosystem-registration|stanfit'
+                || '' }}
         run: |
           R CMD build .
           R CMD check --no-manual --ignore-vignettes stanli_*.tar.gz
@@ -1518,6 +1801,7 @@ jobs:
             Rscript ../tests/test_r_portable_compiler.R
 
       - name: R ecosystem acceptance (no skips)
+        if: github.event_name != 'pull_request' || needs.changes.outputs.r_changed == 'true'
         run: |
           export R_LIBS_USER="$PWD/r-current-library${R_LIBS_USER:+:$R_LIBS_USER}"
           Rscript tools/test_r_ecosystem.R
@@ -1983,6 +2267,9 @@ jobs:
         run: |
           # 900M: one build filled the old 600M cap.
           export CCACHE_DIR="$PWD/.ccache" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=900M
+          # Match build/asan/dev-setup-windows: regenerated PCHs get fresh mtimes
+          # after checkout, so ignore file timestamps while still hashing contents.
+          export CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
           ccache -z
           # An explicit STANLI_ENABLE_JIT=ON makes a host without JIT
           # support an error instead of an interpreter-only wheel.
@@ -2062,65 +2349,9 @@ jobs:
           }
           show > build-rel/ctest-all.json
           show -LE '^signature_refs_full_only$' > build-rel/ctest-pr.json
-          python3 -c '
-          import json, sys
-
-          def load(path):
-              with open(path, encoding="utf-8") as f:
-                  inventory = json.load(f)["tests"]
-              out = {}
-              for t in inventory:
-                  labels = next((p["value"] for p in t.get("properties", [])
-                                 if p["name"] == "LABELS"), [])
-                  cmd = t.get("command", [])
-                  models = [cmd[i + 1] for i in range(len(cmd) - 1)
-                            if cmd[i] == "--model"]
-                  out[t["name"]] = (labels, models)
-              return out
-
-          every, selected = (load(path) for path in sys.argv[1:])
-          sig_labels = {"signature_refs", "signature_refs_smoke",
-                        "signature_refs_full_only"}
-          signatures = {n for n in every if n.startswith("signature_refs_")}
-          omitted = set(every) - set(selected)
-          problems = []
-          all_models, smoke_models, full_models = [], [], []
-          for name, (labels, models) in sorted(every.items()):
-              bad_labels = set(labels) & sig_labels
-              if name in signatures:
-                  has_smoke = "signature_refs_smoke" in labels
-                  has_full = "signature_refs_full_only" in labels
-                  if "signature_refs" not in labels or has_smoke == has_full:
-                      problems.append(f"{name} has invalid signature labels: {labels}")
-                  if not models:
-                      problems.append(f"{name} lists no --model arguments")
-                  all_models.extend(models)
-                  (smoke_models if has_smoke else full_models).extend(models)
-              elif bad_labels:
-                  problems.append(f"{name} carries signature label(s): {sorted(bad_labels)}")
-          expected_full = {n for n in signatures
-                           if "signature_refs_full_only" in every[n][0]}
-          if len(all_models) != len(set(all_models)):
-              problems.append("duplicate --model entries across signature_refs tests")
-          if len(set(all_models)) != 74:
-              problems.append(f"signature_refs covers {len(set(all_models))} models, not 74")
-          if len(set(smoke_models)) != 10:
-              problems.append(f"{len(set(smoke_models))} signature models carry signature_refs_smoke, not 10")
-          if len(set(full_models)) != 64:
-              problems.append(f"{len(set(full_models))} signature models carry signature_refs_full_only, not 64")
-          if omitted != expected_full:
-              problems.append("omitted tests mismatch: " + ", ".join(sorted(omitted ^ expected_full)))
-          if not (set(selected) - signatures):
-              problems.append("-LE selects no non-signature tests")
-          for problem in problems:
-              print("error:", problem, file=sys.stderr)
-          if problems:
-              sys.exit(1)
-          print(f"Pull request: {len(set(selected) - signatures)} tests outside signature_refs, "
-                f"and {len(set(smoke_models))} of the {len(set(all_models))} signature_refs models "
-                f"(label signature_refs_smoke).")
-          ' build-rel/ctest-all.json build-rel/ctest-pr.json
-          echo "The other signature_refs models run in the manylinux build and on win_amd64 after merge."
+          python3 tools/check_ctest_signature_smoke.py \
+            build-rel/ctest-all.json build-rel/ctest-pr.json
+          echo "The other signature_refs models run on main and manual runs."
           ctest --test-dir build-rel --timeout 600 --parallel 4 --output-on-failure \
             --no-tests=error -LE '^signature_refs_full_only$'
 
@@ -2213,6 +2444,7 @@ jobs:
       # As above, for the R package. Like the Unix runtimes, this _bin/
       # holds only the library, which embeds the compiler.
       - name: Runtime tarball
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p runtime-dist
           tar czf runtime-dist/stanli-runtime-windows-x86_64.tar.gz \
@@ -2224,6 +2456,7 @@ jobs:
           test "$(printf '%s\n' "$members" | grep -vc '/$')" -eq 1
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: runtime-windows-x86_64
           path: runtime-dist/*.tar.gz
@@ -2233,6 +2466,7 @@ jobs:
       # no MinGW runtime DLL; the smoke test runs it from a fresh directory
       # that holds only the unpacked zip.
       - name: CLI archive
+        if: github.event_name != 'pull_request'
         run: |
           temp=$(cygpath -u "$RUNNER_TEMP")
           stage="$temp/cli-stage"
@@ -2261,17 +2495,20 @@ jobs:
           test "$(grep -vc '^#' out.csv)" -eq 21
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: cli-windows-x86_64
           path: cli-dist/*.zip
 
       - name: Stage the CSV oracle CLI and its MinGW runtime dependencies
+        if: github.event_name != 'pull_request'
         run: |
           mkdir -p r-oracle-cli
           cp build-rel/stanli_run.exe r-oracle-cli/
           cp /ucrt64/bin/libstdc++-6.dll /ucrt64/bin/libgcc_s_seh-1.dll \
              /ucrt64/bin/libwinpthread-1.dll r-oracle-cli/
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: r-oracle-cli-windows-x86_64
           path: r-oracle-cli/
@@ -2350,7 +2587,7 @@ jobs:
   # no conformance, no wheel -- because those are covered by jobs that are
   # not paying for instrumentation, and the CTest suite is the target.
   asan:
-    name: ctest under AddressSanitizer and UBSan signed overflow
+    name: ctest under AddressSanitizer and UBSan signed overflow (${{ matrix.shard }})
     permissions:
       contents: read
       packages: read
@@ -2360,6 +2597,10 @@ jobs:
       github.event_name != 'pull_request' &&
       startsWith(github.ref, 'refs/tags/') == false
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, signatures]
     env:
       CC: clang
       CXX: clang++
@@ -2503,7 +2744,11 @@ jobs:
           # On failure, dump the capacity picture BEFORE exiting: five
           # attempts in, every theory so far died for want of exactly the
           # number a failed run did not print.
-          /usr/bin/time -v cmake --build build-asan -j2 2>/tmp/build.err ||
+          target_args=()
+          if [ "${{ matrix.shard }}" = signatures ]; then
+            target_args=(--target stanli_check)
+          fi
+          /usr/bin/time -v cmake --build build-asan -j2 "${target_args[@]}" 2>/tmp/build.err ||
             { cat /tmp/build.err
               df -h /; du -sh build-asan 2>/dev/null
               du -sh build-asan/* 2>/dev/null | sort -rh | head -15
@@ -2523,10 +2768,12 @@ jobs:
           du -sh build-asan
           ccache -s
       # Main only, before saving: this build compiles every target of the
-      # seed and of san-pr-asan with the same flags.
+      # seed and of san-pr-asan with the same flags. Only the core shard builds
+      # all targets and owns saving/trimming the shared ASan cache.
       - name: Trim the compiler cache to the files this build used
         if: >-
           always() && github.ref == 'refs/heads/main' &&
+          matrix.shard == 'core' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         run: |
@@ -2538,6 +2785,7 @@ jobs:
         id: save-ccache
         if: >-
           always() && github.ref == 'refs/heads/main' &&
+          matrix.shard == 'core' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2555,6 +2803,7 @@ jobs:
       - name: Save partial compiler progress
         if: >-
           always() && github.ref == 'refs/heads/main' &&
+          matrix.shard == 'core' &&
           steps.asan_build.outcome == 'failure' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2563,7 +2812,14 @@ jobs:
           key: >-
             ${{ steps.asan-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
       - name: ctest
-        run: ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" --output-on-failure
+        run: |
+          if [ "${{ matrix.shard }}" = signatures ]; then
+            ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
+              --output-on-failure --no-tests=error -L '^signature_refs$'
+          else
+            ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
+              --output-on-failure --no-tests=error -LE '^signature_refs$'
+          fi
         env:
           # LeakSanitizer, which is a separate tool that ASan turns on by
           # default on Linux. What it would find is stan-math's autodiff
@@ -3581,7 +3837,8 @@ jobs:
                   "build (manylinux_2_28_aarch64)",
                   "developer-switch tests",
                   "win_amd64",
-                  "ctest under AddressSanitizer and UBSan signed overflow",
+                  "ctest under AddressSanitizer and UBSan signed overflow (core)",
+                  "ctest under AddressSanitizer and UBSan signed overflow (signatures)",
                   "threaded tests under ThreadSanitizer",
                   "runtime without stdio",
                   "wasm (browser build)",
@@ -3597,11 +3854,6 @@ jobs:
                   "wheel-manylinux_2_28_x86_64",
                   "wheel-manylinux_2_28_aarch64",
                   "wheel-win_amd64",
-                  "runtime-darwin-arm64",
-                  "runtime-darwin-x86_64",
-                  "runtime-linux-x86_64",
-                  "runtime-linux-arm64",
-                  "runtime-windows-x86_64",
                   "runtime-emscripten-wasm32",
                   "cli-darwin-arm64",
                   "cli-darwin-x86_64",
@@ -3819,13 +4071,14 @@ jobs:
           ls -la js/
           cd js && npm publish
 
-  # The R package's runtime distribution channel. The small R bridge is built
-  # by the package repository; external runtime tarballs are published here
-  # for STANLI_RUNTIME and webR builds.
+  # The R package's runtime distribution channel. Prebuilt R-universe binaries
+  # and CRAN source builds compile the runtime into the package; only the
+  # emscripten-wasm32 runtime tarball is published here for r/configure webR
+  # cross-builds. Desktop runtime tarballs remain internal workflow artifacts.
   #
   # Tag-gated with the same reasoning as PyPI, and it uploads the R source
   # tarball too, so GitHub installs and the release record use the same package
-  # source R-universe follows.
+  # source.
   runtime-release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [release-source]
@@ -3839,9 +4092,8 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
+          name: runtime-emscripten-wasm32
           path: runtime
-          pattern: runtime-*
-          merge-multiple: true
           run-id: ${{ needs.release-source.outputs.run_id }}
           github-token: ${{ github.token }}
 
@@ -3882,12 +4134,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           ls -la runtime/
-          # Six platforms, one asset each. A partial upload is worse
-          # than none: releases/latest/download resolves for five
-          # platforms and 404s for the sixth, and nothing says which.
+          # Only the webR cross-build tarball is published externally.
           n=$(ls runtime/*.tar.gz | wc -l)
           echo "$n runtime assets"
-          [ "$n" -eq 6 ]
+          [ "$n" -eq 1 ]
+          test -f runtime/stanli-runtime-emscripten-wasm32.tar.gz
           # Five CLI platforms: four tarballs and the Windows zip.
           ls -la cli/
           [ "$(ls cli/stanli-cli-*.tar.gz | wc -l)" -eq 4 ]
@@ -3901,10 +4152,10 @@ jobs:
           # tools/gen_homebrew_formula.py read it, and both expect bare
           # file names in sha256sum's "<hex>  <name>" format.
           mkdir checksums
-          cp cli/stanli-cli-* runtime/*.tar.gz checksums/
+          cp cli/stanli-cli-* runtime/stanli-runtime-emscripten-wasm32.tar.gz checksums/
           (cd checksums && sha256sum -- * > ../SHA256SUMS)
           cat SHA256SUMS
-          [ "$(wc -l < SHA256SUMS)" -eq 11 ]
+          [ "$(wc -l < SHA256SUMS)" -eq 6 ]
           # Immutable releases freeze their assets the moment they are
           # published, so everything must attach while the release is a
           # draft and publishing is the last step. Publishing first and
@@ -3921,7 +4172,7 @@ jobs:
               --title "stanli ${GITHUB_REF_NAME#v}" --generate-notes
           fi
           gh release upload "$GITHUB_REF_NAME" \
-            runtime/*.tar.gz stanli_*.tar.gz \
+            runtime/stanli-runtime-emscripten-wasm32.tar.gz stanli_*.tar.gz \
             cli/stanli-cli-* SHA256SUMS \
             browser-compilers/stanli-compiler.js \
             browser-compilers/stanli-compiler.js.stamp --clobber
@@ -3990,19 +4241,25 @@ jobs:
           R CMD INSTALL --install-tests --library="$RUNNER_TEMP/r-library" \
             stanli_*.tar.gz
 
-      # Download the matching runtime release asset and pass it via
-      # STANLI_RUNTIME to test the R package against the released runtime.
+      # Extract libstanli.so from the matching published manylinux wheel on
+      # PyPI and pass it via STANLI_RUNTIME to test the R package against the
+      # released runtime without needing desktop runtime tarballs on GitHub Releases.
       - name: Install the matching runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(sed -n 's/^Version: *\([^ ]*\) *$/\1/p' r/DESCRIPTION)
-          runtime="v$(echo "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          base_version=$(echo "$version" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')
           mkdir -p "$RUNNER_TEMP/r-runtime"
-          gh release download "$runtime" --dir "$RUNNER_TEMP/r-runtime" \
-            --pattern 'stanli-runtime-linux-x86_64.tar.gz'
-          tar xzf "$RUNNER_TEMP/r-runtime/stanli-runtime-linux-x86_64.tar.gz" \
-            -C "$RUNNER_TEMP/r-runtime"
+          python3 -m pip download --no-deps --only-binary=:all: \
+            --platform manylinux_2_28_x86_64 --python-version 3.12 \
+            -d "$RUNNER_TEMP/r-runtime" "stanli==${base_version}"
+          python3 - "$RUNNER_TEMP/r-runtime" <<'PY'
+          import pathlib, sys, zipfile
+          out = pathlib.Path(sys.argv[1])
+          wheels = list(out.glob("stanli-*.whl"))
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              (out / "libstanli.so").write_bytes(zf.read("stanli/_bin/libstanli.so"))
+          PY
           echo "STANLI_RUNTIME=$RUNNER_TEMP/r-runtime/libstanli.so" >> "$GITHUB_ENV"
 
       # An R package that needs a newer runtime than its release fails here
