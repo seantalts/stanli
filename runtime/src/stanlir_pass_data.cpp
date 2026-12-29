@@ -746,142 +746,98 @@ void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
   }
 }
 namespace {
-// Each trip's value of a data-only scalar op of a loop body, from the trip
-// index `iv` (lo + t on trip t), constants, elements of constant and data
-// containers at such indices, integer arithmetic, casts and comparisons.
-// False when the op is not one of these or some trip's value is not
-// defined (an index out of range, a cast that would throw).
-bool trip_values(const Module& m, const FnInfo& I, const Op& op, ValueId iv,
-                 int64_t lo, int64_t trip, vector<vector<double>>& known) {
-  auto of = [&](ValueId v) -> const vector<double>* {
-    if (!known[v.v].empty()) return &known[v.v];
-    vector<double> x((size_t)trip);
-    double c;
-    if (v == iv) {
-      for (int64_t t = 0; t < trip; ++t) x[(size_t)t] = (double)(lo + t);
-    } else if (const_scalar(m, I, v, &c)) {
-      x.assign((size_t)trip, c);
-    } else {
-      return nullptr;
-    }
-    return &(known[v.v] = std::move(x));
+// Whether `op` is a pure data-only scalar op (or passing CheckIndex / constant
+// container) whose values depend only on `iv`, constants, data tables, and
+// earlier prefix values recorded in `defined`.
+bool is_counted_data_op(const Module& m, const FnInfo& I, const Op& op,
+                        ValueId iv, const vector<uint8_t>& defined) {
+  auto ok_scalar = [&](ValueId v) {
+    double c = 0.0;
+    return v == iv || (v.v < defined.size() && defined[v.v]) ||
+           const_scalar(m, I, v, &c);
   };
-  auto table = [&](ValueId v) -> const double* {
-    return pd_table_ptr(m, I, v, len(m, v));
-  };
-  if (op.kind == OpKind::CheckIndex) {
-    // Passes on every trip.
-    const vector<double>* x = op.n_in == 1 ? of(m.in(op, 0)) : nullptr;
-    return x && std::all_of(x->begin(), x->end(), [&](double i) {
-             return i >= 1.0 && i <= (double)op.aux;
-           });
-  }
-  // A constant container: a table that Extracts read.
+  if (op.kind == OpKind::CheckIndex)
+    return op.n_in == 1 && ok_scalar(m.in(op, 0));
   if (op.kind == OpKind::Const && op.n_out == 1 && len(m, m.out(op, 0)) != 1)
     return true;
   if (op.n_out != 1 || len(m, m.out(op, 0)) != 1 || (op.flags & kEffect))
     return false;
-  vector<double> y((size_t)trip);
   switch (op.kind) {
     case OpKind::Const: {
-      double c;
-      if (!const_scalar(m, I, m.out(op, 0), &c)) return false;
-      y.assign((size_t)trip, c);
-      break;
+      double c = 0.0;
+      return const_scalar(m, I, m.out(op, 0), &c);
     }
     case OpKind::Extract: {
       const ValueId x = m.in(op, 0);
-      const double* p = table(x);
-      const vector<double>* at = op.n_in == 2 ? of(m.in(op, 1)) : nullptr;
-      if (!p || !at || m.type(x).rank > 1) return false;
-      for (int64_t t = 0; t < trip; ++t) {
-        const double j = (*at)[(size_t)t];
-        if (!(j >= 0 && j < (double)len(m, x))) return false;
-        y[(size_t)t] = p[(int64_t)j];
-      }
-      break;
+      return op.n_in == 2 && m.type(x).rank <= 1 &&
+             pd_table_ptr(m, I, x, len(m, x)) != nullptr &&
+             ok_scalar(m.in(op, 1));
     }
-    case OpKind::Cast: {
-      const vector<double>* a = of(m.in(op, 0));
-      if (!a) return false;
-      for (int64_t t = 0; t < trip; ++t) {
-        const double v = (*a)[(size_t)t];
-        switch ((CastOp)op.sub) {
-          case CastOp::ToF64:
-            y[(size_t)t] = v;
-            break;
-          case CastOp::ToI32:
-            if (!(v >= (double)INT_MIN && v <= (double)INT_MAX)) return false;
-            y[(size_t)t] = std::trunc(v);
-            break;
-          case CastOp::ToI1:
-            y[(size_t)t] = v != 0 ? 1.0 : 0.0;
-            break;
-          default:
-            return false;
-        }
-      }
-      break;
-    }
+    case OpKind::Cast:
+      return ((CastOp)op.sub == CastOp::ToF64 ||
+              (CastOp)op.sub == CastOp::ToI32 ||
+              (CastOp)op.sub == CastOp::ToI1) &&
+             ok_scalar(m.in(op, 0));
+    case OpKind::Cmp:
+      return op.n_in == 2 &&
+             ((CmpOp)op.sub == CmpOp::Lt || (CmpOp)op.sub == CmpOp::Le ||
+              (CmpOp)op.sub == CmpOp::Gt || (CmpOp)op.sub == CmpOp::Ge ||
+              (CmpOp)op.sub == CmpOp::Eq || (CmpOp)op.sub == CmpOp::Ne) &&
+             ok_scalar(m.in(op, 0)) && ok_scalar(m.in(op, 1));
     case OpKind::Binary:
-    case OpKind::Cmp: {
-      const vector<double>* a = of(m.in(op, 0));
-      const vector<double>* b = op.n_in == 2 ? of(m.in(op, 1)) : nullptr;
-      if (!a || !b) return false;
-      for (int64_t t = 0; t < trip; ++t) {
-        const double u = (*a)[(size_t)t], w = (*b)[(size_t)t];
-        double r;
-        if (op.kind == OpKind::Cmp) {
-          switch ((CmpOp)op.sub) {
-            case CmpOp::Lt:
-              r = u < w;
-              break;
-            case CmpOp::Le:
-              r = u <= w;
-              break;
-            case CmpOp::Gt:
-              r = u > w;
-              break;
-            case CmpOp::Ge:
-              r = u >= w;
-              break;
-            case CmpOp::Eq:
-              r = u == w;
-              break;
-            case CmpOp::Ne:
-              r = u != w;
-              break;
-            default:
-              return false;
-          }
-        } else {
-          const int64_t i = (int64_t)u, j = (int64_t)w;
-          int64_t z;
-          switch ((BinaryOp)op.sub) {
-            case BinaryOp::IAdd:
-              z = i + j;
-              break;
-            case BinaryOp::ISub:
-              z = i - j;
-              break;
-            case BinaryOp::IMul:
-              z = i * j;
-              break;
-            default:
-              return false;
-          }
-          if (!fits_i32(z)) return false;
-          r = (double)z;
-        }
-        y[(size_t)t] = r;
-      }
-      break;
-    }
+      return op.n_in == 2 &&
+             ((BinaryOp)op.sub == BinaryOp::IAdd ||
+              (BinaryOp)op.sub == BinaryOp::ISub ||
+              (BinaryOp)op.sub == BinaryOp::IMul) &&
+             ok_scalar(m.in(op, 0)) && ok_scalar(m.in(op, 1));
     default:
       return false;
   }
-  known[m.out(op, 0).v] = std::move(y);
-  return true;
+}
+
+// Evaluates `prefix` across `lo .. lo + trip - 1` using FoldEvaluator.
+// When `cond_v` is valid, returns the number of trips where `cond_v` is
+// nonzero; otherwise verifies all prefix ops pass and returns `trip`.
+// Returns -1 if any op throws or `cond_v` is not defined by `prefix`.
+int64_t count_taken_trips(Module& m, const FnInfo& I,
+                          const vector<OpId>& prefix, ValueId iv, int64_t lo,
+                          int64_t trip, ValueId cond_v,
+                          const vector<uint8_t>& defined) {
+  if (cond_v.valid() && (cond_v.v >= defined.size() || !defined[cond_v.v]))
+    return -1;
+  vector<OpId> eval_ops, setup;
+  vector<uint8_t> seen_op(m.num_ops(), 0);
+  for (OpId oi : prefix) {
+    const Op op = m.op(oi);
+    for (int k = 0; k < op.n_in; ++k) {
+      const OpId d = I.def(m.in(op, k));
+      if (d.valid() && !seen_op[d.v] &&
+          (m.op(d).kind == OpKind::Const || m.op(d).kind == OpKind::Arg)) {
+        seen_op[d.v] = 1;
+        setup.push_back(d);
+      }
+    }
+  }
+  eval_ops = setup;
+  eval_ops.insert(eval_ops.end(), prefix.begin(), prefix.end());
+  const double* data = m.data_pool.empty() ? nullptr : m.data_pool.data();
+  vector<ValueId> extra{iv};
+  FoldEvaluator ev(m, data, eval_ops, nullptr, &extra);
+  for (OpId d : setup)
+    if (m.op(d).kind == OpKind::Const && !ev.run_one(d)) return -1;
+  int64_t count = 0;
+  for (int64_t t = 0; t < trip; ++t) {
+    const double iv_val = (double)(lo + t);
+    ev.set(iv, &iv_val);
+    for (OpId oi : prefix)
+      if (m.op(oi).kind != OpKind::Const && !ev.run_one(oi)) return -1;
+    if (cond_v.valid()) {
+      const double* cv = ev.value(cond_v);
+      if (!cv) return -1;
+      count += (*cv != 0.0) ? 1 : 0;
+    }
+  }
+  return cond_v.valid() ? count : trip;
 }
 
 // A loop of at most this many trips may evaluate its data-only ops for
@@ -890,9 +846,9 @@ constexpr int64_t kCountedTripsMax = int64_t{1} << 16;
 }  // namespace
 namespace pass_detail {
 // Default and Fast. A For loop with constant bounds and no carried values
-// whose body computes data-only values (trip_values) and then adds one
-// loop-invariant term to the target, alone or under an If on those values
-// with an empty else branch, adds that term on the k trips where the
+// whose body computes data-only values (evaluated via FoldEvaluator) and then
+// adds one loop-invariant term to the target, alone or under an If on those
+// values with an empty else branch, adds that term on the k trips where the
 // condition holds, which the data decide. It becomes the term's ops, run
 // once where the loop was, and one TargetAdd of k times the term: nothing
 // when k is 0. The first trip that adds the term runs before anything
@@ -919,22 +875,32 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
     const Region& body = m.region(loop, 0);
     if (body.args.size() != 1 || body.ops.empty()) continue;
     const ValueId iv = body.args[0];
-    vector<vector<double>> known(n_orig_vals);
+    vector<uint8_t> defined(n_orig_vals, 0);
     // Data-only ops first, then the term, alone or as the then branch of
     // an If on them whose else branch is empty.
     const vector<OpId>& bops = body.ops;
+    vector<OpId> prefix;
     size_t pos = 0;
     while (pos + 1 < bops.size() &&
-           trip_values(m, I, m.op(bops[pos]), iv, lo, trip, known))
+           is_counted_data_op(m, I, m.op(bops[pos]), iv, defined)) {
+      const Op po = m.op(bops[pos]);
+      if (po.n_out == 1 && po.kind != OpKind::Const)
+        defined[m.out(po, 0).v] = 1;
+      else if (po.kind == OpKind::Const && po.n_out == 1 &&
+               len(m, m.out(po, 0)) == 1)
+        defined[m.out(po, 0).v] = 1;
+      prefix.push_back(bops[pos]);
       ++pos;
-    vector<double> taken((size_t)trip, 1.0);
+    }
+    ValueId cond_v{};
+    bool has_if = false;
     vector<OpId> tops(bops.begin() + (ptrdiff_t)pos, bops.end() - 1);
     const Op at = m.op(bops[pos]);
     if (pos + 2 == bops.size() && at.kind == OpKind::If && at.n_out == 0 &&
         at.n_regions == 2 && m.region(at, 1).ops.size() == 1) {
-      const uint32_t cv = m.in(at, 0).v;
-      if (cv >= known.size() || known[cv].empty()) continue;
-      taken = known[cv];
+      cond_v = m.in(at, 0);
+      if (cond_v.v >= defined.size() || !defined[cond_v.v]) continue;
+      has_if = true;
       const vector<OpId>& then = m.region(at, 0).ops;
       if (then.empty() || m.op(then.back()).kind != OpKind::Yield ||
           m.op(then.back()).n_in != 0)
@@ -975,8 +941,12 @@ int hoist_counted_terms(Module& m, uint32_t fn_idx, PassStats* stats) {
       moved.push_back(oi);
     }
     if (!ok || !target.valid()) continue;
-    int64_t k = 0;
-    for (double t : taken) k += t != 0;
+    const int64_t k =
+        (has_if || !prefix.empty())
+            ? count_taken_trips(m, I, prefix, iv, lo, trip,
+                                has_if ? cond_v : ValueId{}, defined)
+            : trip;
+    if (k < 0) continue;
     vector<OpId> ops;
     if (k > 0) {
       ops = moved;

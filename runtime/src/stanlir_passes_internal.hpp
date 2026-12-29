@@ -854,6 +854,7 @@ struct DenseValueMap {
     return v.valid() ? v : fallback;
   }
   bool contains(uint32_t k) const { return get(k).valid(); }
+  bool count(uint32_t k) const { return contains(k); }
   void promote_(uint32_t extra_k) {
     uint32_t max_k = extra_k;
     for (const auto& kv : small_)
@@ -904,6 +905,36 @@ struct DenseValueMap {
     } else {
       small_.clear();
     }
+  }
+};
+
+struct DenseBitSet {
+  std::vector<uint8_t> bits;
+  std::vector<uint32_t> keys;
+  size_t count_ = 0;
+  explicit DenseBitSet(size_t n = 0) : bits(n, 0) {}
+  bool empty() const { return count_ == 0; }
+  bool count(uint32_t k) const { return k < bits.size() && bits[k] != 0; }
+  bool has(uint32_t k) const { return count(k); }
+  bool insert(uint32_t k) {
+    if (k >= bits.size()) bits.resize(k + 1, 0);
+    if (bits[k]) return false;
+    bits[k] = 1;
+    keys.push_back(k);
+    ++count_;
+    return true;
+  }
+  bool add(uint32_t k) { return insert(k); }
+  void erase(uint32_t k) {
+    if (k < bits.size() && bits[k]) {
+      bits[k] = 0;
+      --count_;
+    }
+  }
+  void clear() {
+    for (uint32_t k : keys) bits[k] = 0;
+    keys.clear();
+    count_ = 0;
   }
 };
 

@@ -531,45 +531,6 @@ ValueId lp_emit_elem_op(Module& m, vector<OpId>& out, const Op& op, Type out_t,
 
 namespace {
 using std::vector;
-
-struct DenseValueIdMap {
-  vector<ValueId> vals;
-  ValueId get(uint32_t k) const {
-    return k < vals.size() ? vals[k] : ValueId{};
-  }
-  bool count(uint32_t k) const { return get(k).valid(); }
-  ValueId& operator[](uint32_t k) {
-    if (k >= vals.size()) vals.resize(k + 1);
-    return vals[k];
-  }
-};
-
-struct DenseBitSet {
-  vector<uint8_t> bits;
-  vector<uint32_t> keys;
-  size_t count_ = 0;
-  bool empty() const { return count_ == 0; }
-  bool count(uint32_t k) const { return k < bits.size() && bits[k] != 0; }
-  bool insert(uint32_t k) {
-    if (k >= bits.size()) bits.resize(k + 1, 0);
-    if (bits[k]) return false;
-    bits[k] = 1;
-    keys.push_back(k);
-    ++count_;
-    return true;
-  }
-  void erase(uint32_t k) {
-    if (k < bits.size() && bits[k]) {
-      bits[k] = 0;
-      --count_;
-    }
-  }
-  void clear() {
-    for (uint32_t k : keys) bits[k] = 0;
-    keys.clear();
-    count_ = 0;
-  }
-};
 inline void lp_collect_outs(const Module& m, const Op& op, DenseBitSet& out) {
   for (int k = 0; k < op.n_out; ++k) out.insert(m.out(op, k).v);
 }
@@ -594,9 +555,8 @@ struct DenseUniformMap {
   }
 };
 [[gnu::noinline]] ValueId lp_emit_spread_scalar(
-    Module& m, vector<OpId>& idx_out, vector<OpId>& out,
-    DenseValueIdMap& spread, ValueId& zero_index, ValueId v, int64_t width,
-    Type dst_t, bool reshape) {
+    Module& m, vector<OpId>& idx_out, vector<OpId>& out, DenseValueMap& spread,
+    ValueId& zero_index, ValueId v, int64_t width, Type dst_t, bool reshape) {
   ValueId& g = spread[v.v];
   if (!g.valid()) {
     if (!zero_index.valid()) {
@@ -964,7 +924,7 @@ LP_NOINLINE bool emit_interleaved_chains(
     auto index_const = [&](const vector<double>& x) {
       return emit_const(m, emitted, lp_vec_type(n, Elem::I32), x.data());
     };
-    DenseValueIdMap lv, wide;
+    DenseValueMap lv, wide;
     auto shared = [&](ValueId v, bool lane_op, ValueId* w) {
       ValueId u;
       if (!operand(v, &u, false)) return false;
@@ -1515,10 +1475,10 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         t.flags = flags;
         return t;
       };
-      DenseValueIdMap vec;  // lane scalar -> container
-      DenseValueIdMap materialized;
+      DenseValueMap vec;  // lane scalar -> container
+      DenseValueMap materialized;
       // Gather indices, by the index value that the trips' Extracts read.
-      DenseValueIdMap gather_index;
+      DenseValueMap gather_index;
       // Sliding-window kGatherRun slices waiting for OP_SUM_VEC / Reduce(Sum).
       struct SlidingGather {
         uint32_t key;
@@ -1548,7 +1508,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       // lanes in descending order, as the loop's backward added its trips,
       // where a broadcast operand's pullback would add them ascending: a long
       // sum that cancels can round differently in the two orders.
-      DenseValueIdMap spread;
+      DenseValueMap spread;
       DenseBitSet spread_vals;
       ValueId zero_index;
       auto spread_value = [&](ValueId w) { return spread_vals.count(w.v); };
@@ -1645,7 +1605,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         return true;
       };
       // Row lanes (see above), by the per-trip vector.
-      DenseValueIdMap rows;
+      DenseValueMap rows;
       vector<std::pair<std::pair<uint32_t, int64_t>, ValueId>> spread_rows;
       auto row_type = [&](const Type& like, int64_t w) {
         return lp_vec_type(tile_len * w, like.elem,
@@ -1669,7 +1629,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
       // its elements end to end, so element k of row r is at k * tile_len + r.
       // OP_REDUCE_ROWS reads them in place; any other reader takes them
       // trip-major through one Gather (trip_major).
-      DenseValueIdMap column_rows;
+      DenseValueMap column_rows;
       auto trip_major = [&](ValueId v) -> ValueId {
         if (const ValueId rv = rows.get(v.v); rv.valid()) return rv;
         const ValueId cv = column_rows.get(v.v);
@@ -3344,8 +3304,8 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
 
     // Cache Gather(kGatherRun) per (container, base) and scalar broadcasts.
     vector<std::pair<BaseKey, ValueId>> gather_cache;
-    DenseValueIdMap vec;
-    DenseValueIdMap spread;
+    DenseValueMap vec;
+    DenseValueMap spread;
     ValueId zero_index{};
     auto lane_type = [&](Elem e, uint8_t flags) {
       return lp_vec_type(B, e, (uint8_t)(flags & kStaticVar));

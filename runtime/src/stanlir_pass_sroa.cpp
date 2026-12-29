@@ -377,23 +377,8 @@ bool is_slot_for(const Module& m, const Op& op) {
 }
 
 // Reusable sparse-reset bitset backed by a touched-ID list.
-struct MarkSet {
-  vector<uint8_t> bits;
-  vector<uint32_t> touched;
-  explicit MarkSet(size_t n = 0) : bits(n, 0) {}
-  bool has(uint32_t id) const { return has_bit(bits, id); }
-  bool add(uint32_t id) {
-    if (id >= bits.size()) bits.resize(id + 1, 0);
-    if (bits[id]) return false;
-    bits[id] = 1;
-    touched.push_back(id);
-    return true;
-  }
-  void clear() {
-    for (uint32_t id : touched) bits[id] = 0;
-    touched.clear();
-  }
-};
+// Map from local id to boolean flag using pass_detail::DenseBitSet.
+using MarkSet = DenseBitSet;
 
 // Validates that `v` is a Const vector (I32 when `require_i32` is true) whose
 // entries are finite integers in [lo, hi] (if `out` is non-null, appends them).
@@ -1561,7 +1546,7 @@ int hoist_simplex_log_extracts(Module& m, uint32_t fn_idx,
         continue;
       local_need.clear();
       if (!slice_ok(idx, local_need)) continue;
-      for (uint32_t nid : local_need.touched) slice_ops[nid] = 1;
+      for (uint32_t nid : local_need.keys) slice_ops[nid] = 1;
       if (base_slot[base.v] == ~size_t{0}) {
         base_slot[base.v] = base_order.size();
         base_order.push_back(base);
@@ -1685,7 +1670,7 @@ int hoist_simplex_log_extracts(Module& m, uint32_t fn_idx,
                          [&](OpId oi) { return has_eff_or_throw(m.op(oi)); });
       if (drop) dead_ext.add(s.ext_oi.v);
     }
-    if (!dead_ext.touched.empty())
+    if (!dead_ext.keys.empty())
       kept2.erase(std::remove_if(kept2.begin(), kept2.end(),
                                  [&](OpId oi) { return dead_ext.has(oi.v); }),
                   kept2.end());
@@ -1901,7 +1886,7 @@ STANLI_SROA_COLD int drop_write_only_carried_slots(
 
         drop_op.clear();
         for (OpId oi : dead_ops) drop_op.add(oi.v);
-        for (uint32_t vid : member.touched) {
+        for (uint32_t vid : member.keys) {
           const OpId d = I.def(ValueId{vid});
           if (!d.valid() || !inside(I.op_region[d.v])) continue;
           const OpKind dk = m.op(d).kind;
