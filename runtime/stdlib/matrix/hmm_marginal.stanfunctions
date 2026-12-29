@@ -56,10 +56,10 @@ real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
       if (!is_inf(s0) && !is_nan(s0)) {
         init_s = s0;
         for (k in 1:K) {
-          if (rho[k] > 0.0)
-            a0[k] = exp(log_omegas[k, 1] - init_s) * rho[k];
-          else
+          if (rho[k] == 0.0 && log_omegas[k, 1] - init_s > 700.0)
             a0[k] = 0.0;
+          else
+            a0[k] = exp(log_omegas[k, 1] - init_s) * rho[k];
         }
         n0 = stop_grad(max(a0));
       }
@@ -81,10 +81,10 @@ real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
         if (!is_inf(s_col) && !is_nan(s_col)) {
           col_s = s_col;
           for (k in 1:K) {
-            if (prev[k] > 0.0)
-              alpha[k] = exp(log_omegas[k, t] - col_s) * prev[k];
-            else
+            if (prev[k] == 0.0 && log_omegas[k, t] - col_s > 700.0)
               alpha[k] = 0.0;
+            else
+              alpha[k] = exp(log_omegas[k, t] - col_s) * prev[k];
           }
           col_norm = stop_grad(max(alpha));
         }

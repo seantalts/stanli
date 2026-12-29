@@ -417,6 +417,54 @@ void test_extreme_and_nonfinite() {
     check_hmm_val("subnorm_t2_dead_700: g_lo[2]", grad[2], 1.0);
     check_hmm_val("subnorm_t2_dead_700: g_lo[3]", grad[3], 0.0);
   }
+  // Finite shifted emissions on zero-weight states must preserve active-weight
+  // derivatives (d(lp)/drho[2] and d(lp)/dGamma[1,2] == exp(1)).
+  {
+    const std::string src = hmm_model_src(2, 1, 7u);
+    CompiledModel cm =
+        compile_model(stanc("subnorm_grad_t1", src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    p[0] = -720.0;
+    p[1] = -719.0;
+    p[2] = 1.0;
+    p[3] = 0.0;
+    p[4] = 0.0;
+    p[5] = 1.0;
+    p[6] = 1.0;
+    p[7] = 0.0;
+    std::vector<double> grad(8, 0.0);
+    const double lp = ex.gradient(grad.data());
+    check_hmm_val("subnorm_grad_t1: val", lp, -720.0);
+    check_hmm_val("subnorm_grad_t1: g_lo[0]", grad[0], 1.0);
+    check_hmm_val("subnorm_grad_t1: g_lo[1]", grad[1], 0.0);
+    check_hmm_val("subnorm_grad_t1: g_r[1]", grad[7], std::exp(1.0));
+  }
+  {
+    const std::string src = hmm_model_src(2, 2, 7u);
+    CompiledModel cm =
+        compile_model(stanc("subnorm_grad_t2", src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    // log_omegas (2x2 col-major): t=1 [-1, -1], t=2 [-720, -719]
+    p[0] = -1.0;
+    p[1] = -1.0;
+    p[2] = -720.0;
+    p[3] = -719.0;
+    // Gamma = I (col-major: Gamma[1,2] is at index 2 -> p[6])
+    p[4] = 1.0;
+    p[5] = 0.0;
+    p[6] = 0.0;
+    p[7] = 1.0;
+    // rho = [1, 0] (rho[2] is p[9])
+    p[8] = 1.0;
+    p[9] = 0.0;
+    std::vector<double> grad(10, 0.0);
+    const double lp = ex.gradient(grad.data());
+    check_hmm_val("subnorm_grad_t2: val", lp, -721.0);
+    check_hmm_val("subnorm_grad_t2: g_G[1,2]", grad[6], std::exp(1.0));
+    check_hmm_val("subnorm_grad_t2: g_r[1]", grad[9], std::exp(1.0));
+  }
 }
 
 void test_error_handling() {
