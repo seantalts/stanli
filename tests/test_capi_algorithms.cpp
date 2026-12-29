@@ -188,7 +188,7 @@ static int call_sample_walnuts_stats_init(stanli_model* m, uint32_t seed,
   wo.init = init;
   auto cb = make_cb(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
                     nullptr, step, step_user);
-  return stanli_sample_walnuts(m, &wo, draws, stats, nullptr, &cb, err,
+  return stanli_sample_walnuts(m, &wo, draws, stats, nullptr, nullptr, &cb, err,
                                err_len);
 }
 static int call_sample_stream_stats_init(stanli_model* m, uint32_t seed,

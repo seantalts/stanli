@@ -268,12 +268,15 @@ static const stanli_field_layout k_layouts[] = {
   LAYOUT(stanli_run_callbacks, interrupted),
   LAYOUT(stanli_walnuts_opts, struct_size),
   LAYOUT(stanli_walnuts_opts, seed),
+  LAYOUT(stanli_walnuts_opts, chains),
   LAYOUT(stanli_walnuts_opts, chain_id),
   LAYOUT(stanli_walnuts_opts, warmup),
   LAYOUT(stanli_walnuts_opts, samples),
   LAYOUT(stanli_walnuts_opts, max_error),
   LAYOUT(stanli_walnuts_opts, init_radius),
   LAYOUT(stanli_walnuts_opts, init),
+  LAYOUT(stanli_walnuts_opts, num_threads),
+  LAYOUT(stanli_walnuts_opts, refresh),
   LAYOUT(stanli_optimize_opts, struct_size),
   LAYOUT(stanli_optimize_opts, seed),
   LAYOUT(stanli_optimize_opts, chain_id),
@@ -2406,77 +2409,35 @@ SEXP stanli_r_fixed_param(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols,
   return out;
 }
 
-static double walnuts_wall_seconds(void) {
-#ifdef _WIN32
-  return (double)GetTickCount64() / 1000.0;
-#else
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-#endif
-}
-
-typedef struct {
-  int32_t chain;
-  int32_t warmup;
-  int32_t samples;
-  int32_t refresh;
-  int interrupted;
-  int can_poll;
-  clock_t polled;
-} walnuts_run;
-
-static void walnuts_progress(int32_t i, int32_t warmup, void* user) {
-  walnuts_run* run = (walnuts_run*)user;
-  if (!run->can_poll) {
-    if (run->interrupted) return;
-    const clock_t now = clock();
-    if (now - run->polled >= CLOCKS_PER_SEC / 10) {
-      run->polled = now;
-      if (poll_stop()) {
-        run->interrupted = 1;
-        return;
-      }
-    }
-  }
-  if (run->refresh <= 0) return;
-  const int64_t completed = (int64_t)i + 1;
-  const int64_t phase_total = warmup ? run->warmup : run->samples;
-  if (completed != 1 && completed != phase_total &&
-      completed % run->refresh != 0)
-    return;
-  int max_depth = 0;
-  sample_progress(run->chain, warmup ? completed : run->warmup + completed,
-                  (int64_t)run->warmup + run->samples, warmup, 0, 0,
-                  &max_depth);
-}
-
-/* Multi-chain WALNUTS with C-side 3D draw assembly and cooperative mid-chain
- * polling when supported by the loaded runtime.
+/* Multi-chain WALNUTS with parallel chains, C-side 3D draw assembly, and
+ * main-thread progress and cooperative polling.
  * optlist: seed, chains, warmup, samples, max_error, refresh, chain_id,
- * init_radius. `inits` is empty for random starts, or chains * n doubles. */
+ * init_radius, num_threads. `inits` is empty for random starts, or
+ * chains * n doubles. */
 SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   require_loaded();
   poll_reset();
   stanli_model* mm = model_ptr(m);
-  static const char* const keys[] = {"seed",     "chains",     "warmup",
-                                     "samples",  "max_error",  "refresh",
-                                     "chain_id", "init_radius"};
+  static const char* const keys[] = {"seed",     "chains",      "warmup",
+                                     "samples",  "max_error",   "refresh",
+                                     "chain_id", "init_radius", "num_threads"};
   SEXP fields = PROTECT(
       extract_named_options(optlist, "stanli_r_walnuts", keys,
                             (R_xlen_t)(sizeof(keys) / sizeof(keys[0]))));
   const uint32_t seed = (uint32_t)asInteger(VECTOR_ELT(fields, 0));
   const int32_t nchain = asInteger(VECTOR_ELT(fields, 1));
-  walnuts_run run;
-  run.warmup = asInteger(VECTOR_ELT(fields, 2));
-  run.samples = asInteger(VECTOR_ELT(fields, 3));
+  const int32_t warmup = asInteger(VECTOR_ELT(fields, 2));
+  const int32_t samples = asInteger(VECTOR_ELT(fields, 3));
   const double max_error = asReal(VECTOR_ELT(fields, 4));
-  run.refresh = asInteger(VECTOR_ELT(fields, 5));
+  const int32_t refresh = asInteger(VECTOR_ELT(fields, 5));
   const int32_t first_chain = asInteger(VECTOR_ELT(fields, 6));
   const double init_radius = asReal(VECTOR_ELT(fields, 7));
+  const int32_t num_threads = asInteger(VECTOR_ELT(fields, 8));
   UNPROTECT(1);
-  if (nchain < 1 || run.warmup < 0 || run.samples < 1)
-    error("chains and samples must be positive and warmup nonnegative");
+  if (nchain < 1 || warmup < 0 || samples < 1 || num_threads < 1)
+    error(
+        "chains, samples and num_threads must be positive and warmup "
+        "nonnegative");
 
   const int64_t n = p_n_unconstrained(mm);
   const int has_inits = XLENGTH(inits) > 0;
@@ -2495,75 +2456,74 @@ SEXP stanli_r_walnuts(SEXP m, SEXP optlist, SEXP inits, SEXP keep_cols) {
   if (lp_col < 0 || step_col < 0)
     error("runtime does not report lp__ and stepsize__ sampler columns");
 
-  const size_t raw_len =
-      checked_draw_count(nchain, run.samples, n, "walnuts raw");
+  const size_t raw_len = checked_draw_count(nchain, samples, n, "walnuts raw");
   const size_t vals_len =
-      checked_draw_count(nchain, run.samples, width, "walnuts draws");
-  const size_t chain_stats_len =
-      checked_draw_count(1, run.samples, ncols, "walnuts stats");
+      checked_draw_count(nchain, samples, width, "walnuts draws");
+  const size_t stats_len =
+      checked_draw_count(nchain, samples, ncols, "walnuts stats");
   double* raw_buf = (double*)R_alloc(raw_len > 0 ? raw_len : 1, sizeof(double));
   double* vals_buf =
       (double*)R_alloc(vals_len > 0 ? vals_len : 1, sizeof(double));
-  double* chain_stats = (double*)R_alloc(
-      chain_stats_len > 0 ? chain_stats_len : 1, sizeof(double));
+  double* stats_buf =
+      (double*)R_alloc(stats_len > 0 ? stats_len : 1, sizeof(double));
 
-  SEXP sampler =
-      PROTECT(alloc3DArray(REALSXP, (int)run.samples, (int)nchain, 2));
+  SEXP sampler = PROTECT(alloc3DArray(REALSXP, (int)samples, (int)nchain, 2));
   double* samp_out = REAL(sampler);
-  const R_xlen_t plane = (R_xlen_t)run.samples * (R_xlen_t)nchain;
+  const R_xlen_t plane = (R_xlen_t)samples * (R_xlen_t)nchain;
   SEXP seconds = PROTECT(allocVector(REALSXP, (R_xlen_t)nchain));
 
+  stanli_walnuts_opts wo;
+  p_walnuts_opts_init(&wo);
+  wo.seed = seed;
+  wo.chains = nchain;
+  wo.chain_id = first_chain;
+  wo.warmup = warmup;
+  wo.samples = samples;
+  wo.max_error = max_error;
+  wo.init_radius = init_radius;
+  wo.init = has_inits ? REAL(inits) : NULL;
+  wo.num_threads = num_threads;
+  wo.refresh = refresh;
+
+  int interrupted = 0;
+  int max_depth = 0;
+  stanli_run_callbacks cb;
+  p_run_callbacks_init(&cb);
+  if (refresh > 0) {
+    cb.progress = sample_progress;
+    cb.progress_user = &max_depth;
+  }
+  cb.poll = sample_poll;
+  cb.interrupted = &interrupted;
+
+  char err[4096];
+  err[0] = '\0';
+  const int rc = p_sample_walnuts(mm, &wo, raw_buf, stats_buf, vals_buf,
+                                  REAL(seconds), &cb, err, sizeof err);
+  flush_messages();
+  if (rc != 0) {
+    UNPROTECT(2);
+    error("WALNUTS failed: %s", err[0] ? err : "(no message)");
+  }
+  if (interrupted || poll_aborted) {
+    UNPROTECT(2);
+    return interrupted_result();
+  }
+
   for (int32_t ch = 0; ch < nchain; ++ch) {
-    run.chain = first_chain + ch;
-    run.interrupted = 0;
-    run.can_poll = 1;
-    run.polled = clock();
-    const double* init_ch =
-        has_inits ? REAL(inits) + (size_t)ch * (size_t)n : NULL;
-    double* raw_ch = raw_buf + (size_t)ch * (size_t)run.samples * (size_t)n;
-    double* vals_ch =
-        vals_buf + (size_t)ch * (size_t)run.samples * (size_t)width;
-    char err[4096];
-    err[0] = '\0';
-    stanli_walnuts_opts wo;
-    p_walnuts_opts_init(&wo);
-    wo.seed = seed;
-    wo.chain_id = run.chain;
-    wo.warmup = run.warmup;
-    wo.samples = run.samples;
-    wo.max_error = max_error;
-    wo.init_radius = init_radius;
-    wo.init = init_ch;
-    stanli_run_callbacks cb;
-    p_run_callbacks_init(&cb);
-    cb.step = walnuts_progress;
-    cb.step_user = &run;
-    cb.poll = sample_poll;
-    cb.interrupted = &run.interrupted;
-    const double t0 = walnuts_wall_seconds();
-    const int rc = p_sample_walnuts(mm, &wo, raw_ch, chain_stats, vals_ch, &cb,
-                                    err, sizeof err);
-    REAL(seconds)[ch] = walnuts_wall_seconds() - t0;
-    flush_messages();
-    if (rc != 0) {
-      UNPROTECT(2);
-      error("WALNUTS failed: %s", err[0] ? err : "(no message)");
-    }
-    if (run.interrupted || poll_aborted) {
-      UNPROTECT(2);
-      return interrupted_result();
-    }
-    const R_xlen_t col_off = (R_xlen_t)ch * (R_xlen_t)run.samples;
-    for (int64_t s = 0; s < run.samples; ++s) {
+    const R_xlen_t col_off = (R_xlen_t)ch * (R_xlen_t)samples;
+    const double* chain_stats =
+        stats_buf + (size_t)ch * (size_t)samples * (size_t)ncols;
+    for (int64_t s = 0; s < samples; ++s) {
       samp_out[col_off + s] = chain_stats[s * ncols + lp_col];
       samp_out[plane + col_off + s] = chain_stats[s * ncols + step_col];
     }
   }
 
-  SEXP draws = PROTECT(transpose_draws_3d_buf(vals_buf, nchain, run.samples,
-                                              width, col_idx, n_keep));
+  SEXP draws = PROTECT(transpose_draws_3d_buf(vals_buf, nchain, samples, width,
+                                              col_idx, n_keep));
   SEXP raw =
-      PROTECT(transpose_draws_3d_buf(raw_buf, nchain, run.samples, n, NULL, n));
+      PROTECT(transpose_draws_3d_buf(raw_buf, nchain, samples, n, NULL, n));
   SEXP values[4] = {draws, sampler, raw, seconds};
   const char* names[] = {"draws", "sampler", "unconstrained", "seconds"};
   SEXP out = named_list(4, names, values);

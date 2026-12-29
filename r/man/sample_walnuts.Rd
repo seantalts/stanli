@@ -18,6 +18,7 @@ sample_walnuts(
   pathfinder_init = NULL,
   pars = NULL,
   include = TRUE,
+  parallel_chains = NULL,
   ...
 )
 }
@@ -59,6 +60,9 @@ resampling.}
 \item{include}{If \code{TRUE} (default), keep only \code{pars}; if \code{FALSE}, drop
 \code{pars}.}
 
+\item{parallel_chains}{Chains to run at once. Defaults to all of them
+(capped at 2 under \code{_R_CHECK_LIMIT_CORES_}), as in \code{\link[=sample_model]{sample_model()}}.}
+
 \item{...}{Not used. Options that WALNUTS lacks, such as \code{thin} or
 \code{delta}, are an error.}
 }
@@ -77,9 +81,11 @@ posteriors whose curvature changes from place to place. \code{\link[=sample_mode
 stays the default sampler.
 }
 \details{
-The chains run one after another on the calling thread, because the
-runtime samples one WALNUTS chain at a time on one model. Each chain uses
-the model's \code{threads_per_chain}.
+Chains run in parallel by default (\code{parallel_chains = NULL} runs up to
+\code{chains} chains concurrently, capped at 2 under \code{_R_CHECK_LIMIT_CORES_}),
+using the same thread pool as \code{\link[=sample_model]{sample_model()}}. Draws are bitwise identical
+across values of \code{parallel_chains} for a fixed \code{seed}. Each chain uses the
+model's \code{threads_per_chain}.
 
 Chain \code{c} uses the random stream for \verb{(seed, chain_id + c - 1)}, as in
 \code{\link[=sample_model]{sample_model()}}. Without \code{pathfinder_init}, a run of chains 1 to 4 gives

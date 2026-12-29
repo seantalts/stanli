@@ -2,10 +2,12 @@
 #define STANLI_WALNUTS_HPP
 
 #include <stanli/stanlir_model_runner.hpp>
-#include <stanli/nuts.hpp>  // DrawObserver, shared with NUTS on purpose
+#include <stanli/nuts.hpp>  // DrawObserver, ProgressObserver, shared with NUTS
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <vector>
 
 namespace stanli {
@@ -34,20 +36,56 @@ struct WalnutsConfig {
   // gradient required, or an explicit point.
   double init_radius = 2.0;
   const double* init = nullptr;
-  // Optional cooperative interrupt callback, asked periodically; returning
-  // true abandons the run cleanly and sets *interrupted (when non-null).
+  // Optional cooperative interruption, matching NutsConfig: `stop` is read
+  // across chains and `poll` is asked periodically; setting `stop` or
+  // returning true abandons the run cleanly and sets *interrupted (when
+  // non-null).
+  std::atomic<bool>* stop = nullptr;
   std::function<bool()> poll;
   bool* interrupted = nullptr;
+  // Streaming consumers can omit the returned unconstrained draw matrix.
+  // `stats`, `on_stored`, `observe`, and `progress` still receive every draw.
+  bool retain_draws = true;
+  // Called on the chain's own thread right after a post-warmup draw is
+  // produced, before `observe` and `progress`. A throw fails the chain.
+  std::function<void(int64_t row, const double* q, const SamplerRow& stats)>
+      on_stored;
 };
 
 // Runs adaptive-walnuts warmup then fixed-parameter WALNUTS sampling.
-// Returns one unconstrained parameter vector per stored draw. `stats`,
-// when non-null, receives per-draw rows shaped like SamplerStats but
-// with WALNUTS's own diagnostics (see walnuts.cpp for the columns).
-std::vector<std::vector<double>> run_walnuts(Executor& ex,
-                                             const WalnutsConfig& cfg,
-                                             SamplerStats* stats = nullptr,
-                                             const DrawObserver& observe = {});
+// Returns one unconstrained parameter vector per stored draw (empty when
+// `cfg.retain_draws` is false). `stats`, when non-null, receives per-draw rows
+// shaped like SamplerStats with WALNUTS's own diagnostics (see walnuts.cpp).
+std::vector<std::vector<double>> run_walnuts(
+    Executor& ex, const WalnutsConfig& cfg, SamplerStats* stats = nullptr,
+    const DrawObserver& observe = {}, const ProgressObserver& progress = {});
+
+// ---- multi-chain -----------------------------------------------------------
+
+// Called on the chain's OWN thread as each post-warmup draw is stored.
+using WalnutsStoredDrawWriter = std::function<void(
+    int chain, int64_t row, const double* q, const SamplerRow& stats)>;
+
+struct WalnutsChainResult {
+  std::vector<std::vector<double>> draws;
+  SamplerStats stats;
+  double seconds = 0.0;
+  bool interrupted = false;
+  // Empty on success. A chain that fails records its message here and leaves
+  // the remaining chains intact, matching ChainResult in nuts.hpp.
+  std::string error;
+};
+
+// Run one WALNUTS chain per executor using the same parallel chain runner as
+// run_nuts_chains(). Chain c uses (seed, chain_id + c) for both initialization
+// and transitions, producing bitwise-identical draws for any n_threads.
+// `observe`, when non-null, is forwarded only when execs.size() == 1.
+std::vector<WalnutsChainResult> run_walnuts_chains(
+    const std::vector<Executor*>& execs, const WalnutsConfig& cfg,
+    int n_threads = 1, const ChainProgressObserver& progress = {},
+    int progress_refresh = 1, const std::function<bool()>& poll = {},
+    const WalnutsStoredDrawWriter& write = {}, const double* inits = nullptr,
+    const DrawObserver& observe = {});
 
 }  // namespace stanli
 

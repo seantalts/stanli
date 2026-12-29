@@ -49,7 +49,7 @@ typedef struct stanli_model stanli_model;
  * from the wrong seed with the wrong step size. A binding must compare
  * this against the value it was compiled against before calling
  * anything, and refuse on a mismatch. */
-#define STANLI_ABI_VERSION 10
+#define STANLI_ABI_VERSION 11
 int stanli_abi_version(void);
 
 /* 1 if this build embeds stanc3, else 0. */
@@ -140,7 +140,8 @@ void stanli_model_opts_init(stanli_model_opts* o);
  *
  * poll: asked on the calling thread about every 100 ms; nonzero stops the run
  *   and sets *interrupted = 1 when interrupted is non-null.
- * progress: completed NUTS transitions selected by refresh (on calling thread).
+ * progress: completed NUTS/WALNUTS transitions selected by refresh (on calling
+ *   thread).
  * log: service log lines (level 0 info, 1 warning, 2 error; on calling thread).
  * draw: per-stored-draw streaming callback for NUTS (may run on worker thread).
  * step: per-transition callback for single-chain WALNUTS.
@@ -1047,26 +1048,41 @@ const char* stanli_param_block_name(const stanli_model* m, int64_t i);
 int64_t stanli_param_block_size(const stanli_model* m, int64_t i);
 int stanli_constrain(stanli_model* m, const double* q, double* out);
 
-/* WALNUTS (within-orbit adaptive step-length NUTS, arXiv:2506.18746) single
- * chain. Call stanli_walnuts_opts_init before setting fields.
- * `draws`, `stats`, `values`, and `callbacks` may each be null.
- * `callbacks->step`, when non-null, fires after each transition (rows [0, i]
- * already written into `draws` / `values` post-warmup).
+/* WALNUTS (within-orbit adaptive step-length NUTS, arXiv:2506.18746)
+ * multi-chain sampler. Call stanli_walnuts_opts_init before setting fields:
+ * seed 1, chains 1, chain_id 1, warmup 1000, samples 1000, max_error 0
+ * (runtime default 0.5), init_radius 2, random starts, 1 thread, refresh 0.
+ *
+ * `draws`, `stats`, and `values` are chain-major and each may be null.
+ * `chain_seconds`, when non-null, receives `opts->chains` per-chain wall
+ * times (warmup + sampling, in seconds). `callbacks` may be null.
+ * `callbacks->step`, when non-null and `opts->chains == 1`, fires after each
+ * transition (rows [0, i] already written into `draws` / `stats` / `values`
+ * post-warmup). `callbacks->progress`, when non-null and `opts->refresh > 0`,
+ * fires on the calling thread at CmdStan refresh intervals.
  * `callbacks->poll`, when non-null, stops the run and sets
- * `*callbacks->interrupted = 1`. */
+ * `*callbacks->interrupted = 1`.
+ *
+ * Returns 0 when every chain succeeded (including when interrupted via
+ * callbacks->poll), the number of failed chains (> 0) on chain failure, or
+ * -1 if the run could not start. */
 typedef struct {
   size_t struct_size;
   uint32_t seed;
-  int chain_id;
+  int chains;   /* number of chains (default 1) */
+  int chain_id; /* id of the first chain; chain c uses chain_id + c */
   int warmup;
   int samples;
-  double max_error;
-  double init_radius;
-  const double* init;
+  double max_error;   /* <= 0 uses the runtime default (0.5) */
+  double init_radius; /* uniform(-r, r) on the unconstrained scale */
+  const double* init; /* chains * n_unconstrained, or null for random starts */
+  int num_threads;    /* honoured only when stanli_thread_safe(); default 1 */
+  int refresh;        /* progress interval; 0 disables progress callbacks */
 } stanli_walnuts_opts;
 void stanli_walnuts_opts_init(stanli_walnuts_opts* o);
 int stanli_sample_walnuts(stanli_model* m, const stanli_walnuts_opts* opts,
                           double* draws, double* stats, double* values,
+                          double* chain_seconds,
                           const stanli_run_callbacks* callbacks, char* err,
                           size_t err_len);
 

@@ -5,9 +5,12 @@
 #include "models.hpp"
 
 #include <stanli/walnuts.hpp>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int failures = 0;
@@ -242,6 +245,74 @@ int main() {
                 want);
       expect_in("stats stepsize__ positive", stats.rows[s][2] > 0 ? 1 : 0, 1,
                 1);
+    }
+  }
+
+  // ---- multi-chain parallel vs sequential: bitwise identity, progress, poll
+  {
+    auto m = testmodels::eight_schools();
+    OpListRunner base(std::move(m.graph));
+    testmodels::fill_eight_schools_data(m, base);
+    const int kChains = 4;
+    auto clones = clone_executors(base.executor(), kChains - 1);
+    std::vector<Executor*> execs;
+    execs.push_back(&base.executor());
+    for (auto& c : clones) execs.push_back(c.get());
+
+    WalnutsConfig cfg;
+    cfg.seed = 20261229;
+    cfg.chain_id = 3;
+    cfg.warmup = 80;
+    cfg.samples = 40;
+
+    auto seq = run_walnuts_chains(execs, cfg, 1);
+    const std::thread::id main_tid = std::this_thread::get_id();
+    bool progress_on_main = true;
+    int progress_events = 0;
+    auto par = run_walnuts_chains(
+        execs, cfg, kChains,
+        [&](int /*chain*/, int64_t /*i*/, bool /*wu*/, int64_t /*ndiv*/,
+            int64_t /*ntd*/) {
+          if (std::this_thread::get_id() != main_tid) progress_on_main = false;
+          ++progress_events;
+        },
+        40);
+
+    expect_in("par progress on main thread", progress_on_main ? 1 : 0, 1, 1);
+    expect_in("par progress events > 0", progress_events > 0 ? 1 : 0, 1, 1);
+    for (int c = 0; c < kChains; ++c) {
+      expect_in("seq chain ok " + std::to_string(c), seq[c].error.empty(), 1,
+                1);
+      expect_in("par chain ok " + std::to_string(c), par[c].error.empty(), 1,
+                1);
+      expect_in("par seconds >= 0", par[c].seconds >= 0.0 ? 1 : 0, 1, 1);
+      const bool draws_same = seq[c].draws == par[c].draws;
+      expect_in("par draws bitwise identical chain " + std::to_string(c),
+                draws_same ? 1 : 0, 1, 1);
+      bool stats_same = seq[c].stats.rows.size() == par[c].stats.rows.size();
+      for (size_t s = 0; stats_same && s < seq[c].stats.rows.size(); ++s) {
+        const auto& a = seq[c].stats.rows[s];
+        const auto& b = par[c].stats.rows[s];
+        if (std::memcmp(&a[0], &b[0], sizeof(double)) != 0 ||
+            std::memcmp(&a[2], &b[2], sizeof(double)) != 0)
+          stats_same = false;
+      }
+      expect_in("par stats bitwise identical chain " + std::to_string(c),
+                stats_same ? 1 : 0, 1, 1);
+    }
+
+    // Cooperative poll stops parallel chains cleanly.
+    std::atomic<int> poll_calls{0};
+    auto stopped = run_walnuts_chains(execs, cfg, kChains, {}, 0, [&]() {
+      poll_calls.fetch_add(1, std::memory_order_relaxed);
+      return true;
+    });
+    expect_in("par poll called", poll_calls.load() >= 1 ? 1 : 0, 1, 1);
+    for (int c = 0; c < kChains; ++c) {
+      expect_in("par poll chain interrupted " + std::to_string(c),
+                stopped[c].interrupted ? 1 : 0, 1, 1);
+      expect_in("par poll chain no error " + std::to_string(c),
+                stopped[c].error.empty() ? 1 : 0, 1, 1);
     }
   }
 

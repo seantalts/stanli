@@ -4,7 +4,9 @@
 // stan-math, only the executor interface and Eigen, so the newer
 // standard never touches the rest of the build.
 #include <stanli/rejection.hpp>
+#include <stanli/row_kernel.hpp>
 #include <stanli/walnuts.hpp>
+#include "chain_runner.hpp"
 #include "service_poll.hpp"
 
 #include <Eigen/Dense>
@@ -13,6 +15,8 @@
 #include <walnutpie/config.hpp>
 #include <walnutpie/walnuts.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -29,6 +33,7 @@ namespace {
 // way the LogpGrad concept wants; the arenas are per-evaluation state.
 struct ExecLogpGrad {
   Executor* ex;
+  std::atomic<bool>* stop = nullptr;
   detail::ThrottledPoll* throttle = nullptr;
   bool* stopped = nullptr;
   void operator()(const Eigen::VectorXd& x, double& logp,
@@ -40,8 +45,13 @@ struct ExecLogpGrad {
       grad.setZero();
     };
     if ((stopped != nullptr && *stopped) ||
-        (throttle != nullptr && throttle->stop_requested())) {
+        (stop != nullptr && stop->load(std::memory_order_relaxed))) {
       if (stopped != nullptr) *stopped = true;
+      return reject();
+    }
+    if (throttle != nullptr && throttle->stop_requested()) {
+      if (stopped != nullptr) *stopped = true;
+      if (stop != nullptr) stop->store(true, std::memory_order_relaxed);
       return reject();
     }
     for (int64_t i = 0; i < n; ++i) ex->params_data()[i] = x(i);
@@ -70,15 +80,19 @@ struct ExecLogpGrad {
 };
 
 // The chain handler walnutpie calls back on: collects stored draws,
-// per-draw stats, and forwards to the streaming observer. Stats rows
-// keep SamplerStats' 7-column CmdStan shape so consumers can share
+// per-draw stats, and forwards to the streaming and progress observers. Stats
+// rows keep SamplerStats' 7-column CmdStan shape so consumers can share
 // code with NUTS; columns WALNUTS has no analogue for are NaN.
 //   lp__, accept_stat__(NaN), stepsize__, treedepth__(NaN),
 //   n_leapfrog__(NaN), divergent__(NaN), energy__(NaN)
 struct CollectHandler {
   std::vector<std::vector<double>>* out;
+  bool retain_draws = true;
   SamplerStats* stats;
   const DrawObserver* observe;
+  const ProgressObserver* progress;
+  const std::function<void(int64_t, const double*, const SamplerRow&)>*
+      on_stored;
   bool* stopped = nullptr;
   int64_t warm_i = 0;
   int64_t samp_i = 0;
@@ -89,6 +103,7 @@ struct CollectHandler {
     if (stopped != nullptr && *stopped) return;
     cur_step = step;
     if (*observe) (*observe)(warm_i, true, q.data());
+    if (*progress) (*progress)(warm_i, true, 0, 0);
     ++warm_i;
   }
   void on_warmup_complete(double step, const Eigen::VectorXd& /*inv_mass*/) {
@@ -96,12 +111,13 @@ struct CollectHandler {
   }
   void on_sample(const Eigen::VectorXd& q, double lp) {
     if (stopped != nullptr && *stopped) return;
-    out->emplace_back(q.data(), q.data() + q.size());
-    if (stats) {
-      const double nan = std::numeric_limits<double>::quiet_NaN();
-      stats->rows.push_back({lp, nan, cur_step, nan, nan, nan, nan});
-    }
+    if (retain_draws) out->emplace_back(q.data(), q.data() + q.size());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const SamplerRow row{lp, nan, cur_step, nan, nan, nan, nan};
+    if (stats) stats->rows.push_back(row);
+    if (on_stored != nullptr && *on_stored) (*on_stored)(samp_i, q.data(), row);
     if (*observe) (*observe)(samp_i, false, q.data());
+    if (*progress) (*progress)(samp_i, false, 0, 0);
     ++samp_i;
   }
   // walnutpie treats a throwing density as logp = -inf, which rejects the
@@ -122,17 +138,33 @@ struct CollectHandler {
 std::vector<std::vector<double>> run_walnuts(Executor& ex,
                                              const WalnutsConfig& cfg,
                                              SamplerStats* stats,
-                                             const DrawObserver& observe) {
+                                             const DrawObserver& observe,
+                                             const ProgressObserver& progress) {
+  const ActiveChainScope running;
   const int64_t n = ex.n_params();
   if (cfg.interrupted != nullptr) *cfg.interrupted = false;
+  if (stats) stats->rows.clear();
   bool stopped = false;
-  detail::ThrottledPoll throttle(&cfg.poll);
+  detail::ThrottledPoll throttle(cfg.poll ? &cfg.poll : nullptr);
   std::vector<std::vector<double>> draws;
   const auto finish_interrupted = [&]() {
     if (cfg.interrupted != nullptr) *cfg.interrupted = true;
     return draws;
   };
-  if (cfg.poll && throttle.stop_requested()) return finish_interrupted();
+  const auto check_stop = [&]() -> bool {
+    if (stopped) return true;
+    if (cfg.stop != nullptr && cfg.stop->load(std::memory_order_relaxed)) {
+      stopped = true;
+      return true;
+    }
+    if (throttle.stop_requested()) {
+      stopped = true;
+      if (cfg.stop != nullptr) cfg.stop->store(true, std::memory_order_relaxed);
+      return true;
+    }
+    return false;
+  };
+  if (check_stop()) return finish_interrupted();
 
   // The sampler's generator, a distinct stream per (seed, chain) pair.
   // The INIT does not come from here -- it comes from the CmdStan stream
@@ -153,12 +185,15 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   // upstream instead.)
   const std::vector<double> q0 =
       cmdstan_init_point(ex, cfg.seed, cfg.chain_id, cfg.init_radius, cfg.init);
+  if (check_stop()) return finish_interrupted();
   Eigen::VectorXd q =
       Eigen::Map<const Eigen::VectorXd>(q0.data(), (Eigen::Index)n);
 
-  draws.reserve((size_t)cfg.samples);
-  CollectHandler handler{&draws, stats, &observe, &stopped};
-  ExecLogpGrad logp_grad{&ex, cfg.poll ? &throttle : nullptr, &stopped};
+  if (cfg.retain_draws) draws.reserve((size_t)cfg.samples);
+  CollectHandler handler{&draws,    cfg.retain_draws, stats,   &observe,
+                         &progress, &cfg.on_stored,   &stopped};
+  ExecLogpGrad logp_grad{&ex, cfg.stop, cfg.poll ? &throttle : nullptr,
+                         &stopped};
 
   // Stan's find_reasonable_epsilon, on the unit metric: one leapfrog step
   // from the init, double or halve until the Hamiltonian error crosses
@@ -177,6 +212,7 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
     double lp_q;
     Eigen::VectorXd g(n);
     logp_grad(q, lp_q, g);
+    if (check_stop()) return finish_interrupted();
     const double h0 = lp_q - 0.5 * rho.squaredNorm();
     const auto h_err = [&](double step) {
       Eigen::VectorXd r = rho + 0.5 * step * g;
@@ -189,18 +225,19 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
     };
     const double thresh = std::log(2.0);
     const bool shrink = !(std::fabs(h_err(step0)) < thresh);
+    if (check_stop()) return finish_interrupted();
     constexpr double kMaxStep = 1e7;
     constexpr double kMinStep = 1e-16;
     for (int it = 0; it < 60; ++it) {
-      if (stopped) return finish_interrupted();
+      if (check_stop()) return finish_interrupted();
       const double err = std::fabs(h_err(step0));
-      if (stopped) return finish_interrupted();
+      if (check_stop()) return finish_interrupted();
       if (shrink ? (err < thresh) : (!(err <= thresh))) break;
       const double next = step0 * (shrink ? 0.5 : 2.0);
       if (shrink ? (next < kMinStep) : (next > kMaxStep)) break;
       step0 = next;
     }
-    if (stopped) return finish_interrupted();
+    if (check_stop()) return finish_interrupted();
     // Growing overshoots by construction: the loop stops at the first
     // step past the threshold, so hand back the last one under it.
     if (!shrink) step0 *= 0.5;
@@ -226,10 +263,10 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
       adaptive(rng, handler, logp_grad, init_cfg, warmup_cfg, sampling_cfg);
   auto run_steps = [&](const int& count, auto&& step) {
     for (int i = 0; i < count; ++i) {
-      if (stopped || (cfg.poll && throttle.stop_requested())) return false;
+      if (check_stop()) return false;
       step();
       handler.rethrow_fatal();
-      if (stopped) return false;
+      if (check_stop()) return false;
     }
     return true;
   };
@@ -242,6 +279,52 @@ std::vector<std::vector<double>> run_walnuts(Executor& ex,
   if (!run_steps(cfg.samples, sampler)) return finish_interrupted();
 
   return draws;
+}
+
+std::vector<WalnutsChainResult> run_walnuts_chains(
+    const std::vector<Executor*>& execs, const WalnutsConfig& cfg,
+    int n_threads, const ChainProgressObserver& progress, int progress_refresh,
+    const std::function<bool()>& poll, const WalnutsStoredDrawWriter& write,
+    const double* inits, const DrawObserver& observe) {
+  const size_t n_chains = execs.size();
+  std::vector<WalnutsChainResult> out(n_chains);
+  std::atomic<bool> local_stop{false};
+  std::atomic<bool>* const stop = cfg.stop ? cfg.stop : &local_stop;
+
+  const auto run_one = [&](size_t c, const ProgressObserver& one_progress,
+                           const std::function<bool()>& chain_poll) {
+    WalnutsConfig cc = cfg;
+    cc.chain_id = cfg.chain_id + (int)c;
+    if (inits) cc.init = inits + (int64_t)c * execs[c]->n_params();
+    cc.stop = stop;
+    cc.poll = chain_poll;
+    cc.interrupted = &out[c].interrupted;
+    if (write)
+      cc.on_stored = [&write, c](int64_t row, const double* q,
+                                 const SamplerRow& stats) {
+        write((int)c, row, q, stats);
+      };
+    const DrawObserver chain_observe = n_chains == 1 ? observe : DrawObserver{};
+    const auto started = std::chrono::steady_clock::now();
+    try {
+      out[c].draws = run_walnuts(*execs[c], cc, &out[c].stats, chain_observe,
+                                 one_progress);
+    } catch (const std::exception& e) {
+      out[c].error = e.what();
+    }
+    out[c].seconds = std::chrono::duration<double>(
+                         std::chrono::steady_clock::now() - started)
+                         .count();
+  };
+
+  detail::run_chains_parallel(
+      n_chains, n_threads, stop, progress,
+      [&](int64_t i, bool warmup) {
+        return detail::should_report_chain_progress(
+            cfg.warmup, cfg.samples, 0, i, warmup, progress_refresh);
+      },
+      poll, run_one);
+  return out;
 }
 
 }  // namespace stanli

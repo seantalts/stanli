@@ -9,7 +9,7 @@ import ctypes
 
 # Constants: #define values and enum members.
 # runtime/include/stanli/capi.h
-STANLI_ABI_VERSION = 10
+STANLI_ABI_VERSION = 11
 STANLI_THREADS_PER_CHAIN_AUTO = 0
 STANLI_N_SAMPLER_COLS = 7
 STANLI_PATHFINDER_KHAT = 0
@@ -313,12 +313,15 @@ stanli_optimize_opts._fields_ = [
 stanli_walnuts_opts._fields_ = [
     ("struct_size", ctypes.c_size_t),
     ("seed", ctypes.c_uint32),
+    ("chains", ctypes.c_int),
     ("chain_id", ctypes.c_int),
     ("warmup", ctypes.c_int),
     ("samples", ctypes.c_int),
     ("max_error", ctypes.c_double),
     ("init_radius", ctypes.c_double),
     ("init", ctypes.POINTER(ctypes.c_double)),
+    ("num_threads", ctypes.c_int),
+    ("refresh", ctypes.c_int),
 ]
 
 stanli_pathfinder_init_opts._fields_ = [
@@ -699,8 +702,8 @@ PROTOTYPES = {
     "stanli_sample_walnuts": (ctypes.c_int, [
         ctypes.c_void_p, ctypes.POINTER(stanli_walnuts_opts),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(stanli_run_callbacks),
-        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(stanli_run_callbacks), ctypes.c_char_p, ctypes.c_size_t,
     ]),
     "stanli_pathfinder_init_opts_init": (None, [
         ctypes.POINTER(stanli_pathfinder_init_opts),
