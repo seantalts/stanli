@@ -827,12 +827,7 @@ class IrGlmFuser {
   // Whether v holds finite values whenever it is data: a constant or the
   // module's data.
   bool finite_if_data(ValueId v) const {
-    const std::optional<ir::Op> d = op_of(v);
-    const double* p = nullptr;
-    if (d && d->kind == OpKind::Const) p = &m_.pool[d->aux];
-    if (d && d->kind == OpKind::Arg &&
-        (int64_t)d->aux + len(v) <= (int64_t)m_.data_pool.size())
-      p = m_.data_pool.data() + d->aux;
+    const double* p = ir::pass_detail::const_or_data_pool_ptr(m_, def(v), v);
     for (int64_t k = 0; p && k < len(v); ++k)
       if (!std::isfinite(p[k])) return false;
     return true;

@@ -43,14 +43,31 @@ namespace {
 struct ModuleSnapshot {
   Module& m;
   size_t n_types, n_ops, n_operands, n_pool, n_sites, n_regions;
-  explicit ModuleSnapshot(Module& mod)
+  uint32_t fn_idx = kNone;
+  vector<Type> saved_types;
+  vector<Op> saved_ops;
+  vector<ValueId> saved_operands;
+  vector<Region> saved_regions;
+  vector<ValueId> saved_results;
+  explicit ModuleSnapshot(Module& mod, bool full = false, uint32_t fn = kNone)
       : m(mod),
         n_types(mod.types.size()),
         n_ops(mod.num_ops()),
         n_operands(mod.operands.size()),
         n_pool(mod.pool.size()),
         n_sites(mod.sites.size()),
-        n_regions(mod.regions.size()) {}
+        n_regions(mod.regions.size()),
+        fn_idx(fn) {
+    if (full) {
+      saved_types = mod.types;
+      saved_ops.reserve(n_ops);
+      for (size_t i = 0; i < n_ops; ++i)
+        saved_ops.push_back(mod.op(OpId{(uint32_t)i}));
+      saved_operands = mod.operands;
+      saved_regions = mod.regions;
+      if (fn_idx != kNone) saved_results = mod.functions[fn_idx].results;
+    }
+  }
   void restore() const {
     m.types.resize(n_types);
     m.truncate_ops(n_ops);
@@ -58,6 +75,14 @@ struct ModuleSnapshot {
     m.pool.resize(n_pool);
     m.sites.resize(n_sites);
     m.regions.resize(n_regions);
+    if (!saved_ops.empty()) {
+      m.types = saved_types;
+      for (size_t i = 0; i < n_ops; ++i)
+        m.replace_op(OpId{(uint32_t)i}, saved_ops[i]);
+      m.operands = saved_operands;
+      m.regions = saved_regions;
+      if (fn_idx != kNone) m.functions[fn_idx].results = saved_results;
+    }
   }
 };
 
@@ -3755,25 +3780,27 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
   int vectorized = no_vectorize ? 0 : -1;
   std::set<uint32_t> owners;
   if (!no_vectorize) owners = inner_unroll_owners(m, fn_idx);
-  while (!owners.empty()) {
-    Module trial = m;
-    PassStats ts = stats ? *stats : PassStats{};
-    unroll_inner_loops(trial, fn_idx, owners, &ts);
-    const int n = vectorize_loops(trial, fn_idx, &ts, block_loops);
-    // A vectorized loop is no longer in the function; op indices are
-    // stable, since the passes only append ops.
-    const FnInfo T = analyze(trial, fn_idx);
-    std::set<uint32_t> kept = owners;
-    for (OpId oi : T.ops) kept.erase(oi.v);
-    if (kept == owners) {
-      m = std::move(trial);
-      if (stats) *stats = ts;
-      vectorized = n;
-      break;
+  if (!owners.empty()) {
+    ModuleSnapshot snap(m, /*full=*/true, fn_idx);
+    while (!owners.empty()) {
+      PassStats ts = stats ? *stats : PassStats{};
+      unroll_inner_loops(m, fn_idx, owners, &ts);
+      const int n = vectorize_loops(m, fn_idx, &ts, block_loops);
+      // A vectorized loop is no longer in the function; op indices are
+      // stable, since the passes only append ops.
+      const FnInfo T = analyze(m, fn_idx);
+      std::set<uint32_t> kept = owners;
+      for (OpId oi : T.ops) kept.erase(oi.v);
+      if (kept == owners) {
+        if (stats) *stats = ts;
+        vectorized = n;
+        break;
+      }
+      snap.restore();
+      // Retry with only the loops that vectorized: the others may have
+      // been the reason that some of them did not.
+      owners = std::move(kept);
     }
-    // Retry with only the loops that vectorized: the others may have
-    // been the reason that some of them did not.
-    owners = std::move(kept);
   }
   if (vectorized < 0)
     vectorized = vectorize_loops(m, fn_idx, stats, block_loops);
@@ -3782,20 +3809,23 @@ void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
     // seen the passes that ran before: fold what depends only on data,
     // merge repeated reads and forward stores into the new containers.
     PassOptions o;
-    pass_const_fold_and_licm(m, fn_idx, o, stats);
+    AnalysisCache C(m, fn_idx);
+    const_fold_and_licm(m, fn_idx, C, o, stats);
     if (vectorized) {
       pass_cse(m, fn_idx, o, stats);
-      pass_forward_stores_and_inplace(m, fn_idx, o, stats);
+      C.invalidate();
+      forward_stores_and_inplace(m, fn_idx, C, o, stats);
     }
-    pass_dce_and_cleanup(m, fn_idx, stats);
+    dce_and_cleanup(m, fn_idx, C, stats);
   }
   distinct_data_operands(m, fn_idx);
   if (!no_vectorize) {
     const int sm = stripmine_runtime_loops(m, fn_idx, stats, block_loops);
     if (sm > 0) {
       PassOptions o;
-      pass_const_fold_and_licm(m, fn_idx, o, stats);
-      pass_dce_and_cleanup(m, fn_idx, stats);
+      AnalysisCache C(m, fn_idx);
+      const_fold_and_licm(m, fn_idx, C, o, stats);
+      dce_and_cleanup(m, fn_idx, C, stats);
     }
     fold_runtime_sum_to_target(m, fn_idx, block_loops);
   }

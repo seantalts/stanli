@@ -376,6 +376,21 @@ struct FnInfo {
   }
 };
 
+inline const double* const_or_data_pool_ptr(const Module& m, OpId def_id,
+                                            ValueId v) {
+  if (!def_id.valid()) return nullptr;
+  const Op op = m.op(def_id);
+  const int64_t n = m.type(v).size();
+  if (op.kind == OpKind::Const &&
+      static_cast<size_t>(op.aux) + static_cast<size_t>(n) <= m.pool.size())
+    return m.pool.data() + op.aux;
+  if (op.kind == OpKind::Arg &&
+      static_cast<size_t>(op.aux) + static_cast<size_t>(n) <=
+          m.data_pool.size())
+    return m.data_pool.data() + op.aux;
+  return nullptr;
+}
+
 inline const double* const_pool_data(const Module& m, const FnInfo& I,
                                      ValueId v, int64_t expected_len) {
   if (m.type(v).size() != expected_len) return nullptr;
