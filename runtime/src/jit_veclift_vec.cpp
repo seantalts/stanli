@@ -1026,6 +1026,7 @@ struct VecGen {
       return true;
     }
     if (bo == BinaryOp::Div && adj_div(op, n, sa, sb)) return true;
+    if (bo == BinaryOp::Pow && adj_pow(op, n, sa, sb)) return true;
     if ((bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) &&
         adj_extremum(op, bo == BinaryOp::Fmax, n, sa, sb))
       return true;
@@ -1104,6 +1105,49 @@ struct VecGen {
       lanes(n, emit_step);
     else
       loop(n, [&](Value k) { emit_step(k, Type::F64); });
+    wrote_adj();
+    return true;
+  }
+
+  // h_adj_bin_of<Pow> inline (pow_rule per element, in descending order when a
+  // scalar side is active so scalar adjoints match a loop's reverse order):
+  // with m = t y, a += m b / a and b += m log(a), each into its active cell, or
+  // into 0.0 when overwriting. An element with a zero base, or whose rule
+  // takes pow_rule's subnormal branch, calls h_pow_pb1 in a cold block.
+  // The cells of a and b must not overlap, and an overwritten cell must
+  // step with the elements.
+  bool adj_pow(const Op& op, int64_t n, int sa, int sb) {
+    BinRuleCtx c;
+    if (!init_binary_rule(op, n, sa, sb, true, c)) return false;
+    const PureUnary log_fn = &std_log_pure;
+    const bool desc = (c.act_a && !sa) || (c.act_b && !sb);
+    loop(
+        n,
+        [&](Value k) {
+          const Value a = elem(c.va, c.ra, k, Type::F64),
+                      bx = elem(c.vb, c.rb, k, Type::F64);
+          const Value yk = b().load_idx(Type::F64, c.ya, k, 3, vt(c.y));
+          const Value t = b().load_idx(Type::F64, c.sv, k, 3, vt(c.s));
+          const auto cell = [&](Value base, int st) {
+            return !base.valid() ? ci(0) : st ? at(base, k) : base;
+          };
+          emit_pow_pullback(
+              b(), [&] { return e.block(); }, [&] { return e.block({}, true); },
+              [&](double cv) { return e.cf(cv); }, a, bx, yk, t, c.act_a,
+              c.act_b,
+              [&](Value x) { add_into(c.ca, sa, c.ta, k, Type::F64, c.ow, x); },
+              [&](Value x) { add_into(c.cb, sb, c.tb, k, Type::F64, c.ow, x); },
+              [&](Value arg) {
+                return e.call_nomem((const void*)log_fn, mj::sig_of(log_fn),
+                                    {arg});
+              },
+              [&] {
+                b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
+                         {cell(c.ca, sa), cell(c.cb, sb), a, bx, yk, t,
+                          e.ci32((int32_t)op.law), e.ci32(c.ow ? 1 : 0)});
+              });
+        },
+        desc);
     wrote_adj();
     return true;
   }
