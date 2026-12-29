@@ -131,6 +131,72 @@ test_that("the R JavaScript compiler uses Stan's nested include semantics", {
                      log_prob_grad(stanli_model(code = f$expanded, seed = 41), 0.3))
 })
 
+test_that("relative parent-directory includes work across JS engines and native runtime", {
+  skip_without_js_compiler()
+  root <- tempfile("stanli includes parent ")
+  model_dir <- file.path(root, "model_pkg", "stan")
+  sib_dir <- file.path(root, "model_pkg", "shared", "stan")
+  top_dir <- file.path(root, "top_shared")
+  dir.create(model_dir, recursive = TRUE)
+  dir.create(sib_dir, recursive = TRUE)
+  dir.create(top_dir, recursive = TRUE)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+
+  writeLines("real sib_fn(real x) { return x + 1.5; }",
+             file.path(sib_dir, "util.stanfunctions"))
+  writeLines("real top_fn() { return 2.5; }",
+             file.path(top_dir, "leaf.stanfunctions"))
+  writeLines("real loc_fn() { return 0.5; }",
+             file.path(model_dir, "local.stanfunctions"))
+
+  model_file <- file.path(model_dir, "model.stan")
+  code <- paste0(
+    "functions {\n",
+    "  #include ../shared/stan/util.stanfunctions\n",
+    '  #include "../../top_shared/leaf.stanfunctions"\n',
+    '  #include "./local.stanfunctions"\n',
+    "}\n",
+    "parameters { real theta; }\n",
+    "model { target += normal_lpdf(theta | sib_fn(loc_fn()) + top_fn(), 1.0); }\n"
+  )
+  expanded <- paste0(
+    "functions {\n",
+    "  real sib_fn(real x) { return x + 1.5; }\n",
+    "  real top_fn() { return 2.5; }\n",
+    "  real loc_fn() { return 0.5; }\n",
+    "}\n",
+    "parameters { real theta; }\n",
+    "model { target += normal_lpdf(theta | sib_fn(loc_fn()) + top_fn(), 1.0); }\n"
+  )
+  writeBin(charToRaw(enc2utf8(code)), model_file)
+  paths <- stanli:::resolve_include_paths(code, file = model_file)
+
+  # Direct lookup accepts relative ../ and ./ while rejecting absolute paths.
+  expect_true(is.character(stanli:::lookup_include_file("../shared/stan/util.stanfunctions", paths)))
+  expect_true(is.character(stanli:::lookup_include_file("../../top_shared/leaf.stanfunctions", paths)))
+  expect_true(is.character(stanli:::lookup_include_file("./local.stanfunctions", paths)))
+  expect_null(stanli:::lookup_include_file(file.path(top_dir, "leaf.stanfunctions"), paths))
+  expect_null(stanli:::lookup_include_file("C:/secret.stan", paths))
+  expect_null(stanli:::lookup_include_file("\\\\server\\share\\secret.stan", paths))
+
+  # Quoted and unquoted relative parent includes compile in every installed JS engine.
+  mirs <- list()
+  for (eng in stanli:::js_engines) {
+    if (!requireNamespace(eng, quietly = TRUE)) next
+    mir <- stanli:::mir_from_js(code, include_paths = paths, file = model_file,
+                                 engine = eng, model_only = TRUE)
+    expect_true(startsWith(mir, "STANLI6:"), info = eng)
+    mirs[[eng]] <- mir
+  }
+  if (stanli_available()) {
+    want <- log_prob_grad(stanli_model(code = expanded, seed = 41), 0.3)
+    expect_identical(log_prob_grad(stanli_model(file = model_file, seed = 41), 0.3), want)
+    for (eng in names(mirs))
+      expect_identical(log_prob_grad(stanli_model(mir = mirs[[eng]], seed = 41), 0.3),
+                       want, info = eng)
+  }
+})
+
 test_that("webR resolves nested include files in one pass via Module.FS", {
   skip_if_not_installed("V8")
   f <- include_fixture()

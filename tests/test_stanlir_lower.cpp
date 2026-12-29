@@ -4395,6 +4395,128 @@ model {
   }
 }
 
+void test_runtime_slice_mixed_bounds_source() {
+  const std::vector<double> z = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8};
+  // Exact regression for mixed Upfrom + runtime Between slices inside sum().
+  const std::string base = R"(
+data { array[3] int obs; }
+parameters { vector[8] z; }
+model {
+  vector[5] mu = rep_vector(0.5, 5);
+  int idx = 0, n = 4;
+  for (j in 1:3) { if (obs[j] == 0) idx += 1; }
+  target += sum(mu[2:] + z[idx + 1:idx + n]);
+}
+)";
+  struct ObsCase {
+    const char* json;
+    int idx;
+    double lp;
+  };
+  const ObsCase obs_cases[] = {
+      {R"({"obs":[1,0,1]})", 1, 3.4},
+      {R"({"obs":[1,1,1]})", 0, 3.0},
+      {R"({"obs":[0,0,0]})", 3, 4.2},
+  };
+  for (const ObsCase& oc : obs_cases) {
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = "mixed_slice_add_idx" + std::to_string(oc.idx) +
+                              (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source("mixed_slice_add", base, oc.json, z, native != 0);
+      expect_true(tag + ": ok: " + r.error, r.error.empty());
+      close(tag + ": lp", r.lp, oc.lp, 1e-12);
+      for (int j = 0; j < 8; ++j)
+        close(tag + ": grad[" + std::to_string(j) + "]", r.grad[(size_t)j],
+              (j >= oc.idx && j < oc.idx + 4) ? 1.0 : 0.0, 1e-12);
+    }
+  }
+
+  // Reversed order, other elementwise ops, Downfrom/All/matrix slices,
+  // 3-arg fma, assignment, and runtime IndexUpfrom against static vector.
+  const std::pair<const char*, const char*> variants[] = {
+      {"rt_plus_upfrom", "target += sum(z[idx + 1:idx + n] + mu[2:]);"},
+      {"upfrom_sub_rt", "target += sum(mu[2:] - z[idx + 1:idx + n]);"},
+      {"upfrom_mul_rt", "target += sum(mu[2:] .* z[idx + 1:idx + n]);"},
+      {"upfrom_div_rt", "target += sum(mu[2:] ./ z[idx + 1:idx + n]);"},
+      {"upfrom_pow_rt", "target += sum(mu[2:] .^ z[idx + 1:idx + n]);"},
+      {"downfrom_plus_rt", "target += sum(mu[:4] + z[idx + 1:idx + n]);"},
+      {"all_plus_rt",
+       "vector[4] w = rep_vector(0.5, 4);"
+       "target += sum(w[:] + z[idx + 1:idx + n]);"},
+      {"mat_col_upfrom_plus_rt",
+       "matrix[5, 2] M = rep_matrix(0.5, 5, 2);"
+       "target += sum(M[2:, 1] + z[idx + 1:idx + n]);"},
+      {"assign_upfrom_plus_rt",
+       "vector[4] d = mu[2:] + z[idx + 1:idx + n]; target += sum(d);"},
+      {"assign_between_plus_rt",
+       "vector[4] d = mu[2:5] + z[idx + 1:idx + n]; target += sum(d);"},
+      {"mean_upfrom_plus_rt", "target += mean(mu[2:] + z[idx + 1:idx + n]);"},
+      {"lse_upfrom_plus_rt",
+       "target += log_sum_exp(mu[2:] + z[idx + 1:idx + n]);"},
+      {"fma_rt_rt",
+       "target += sum(fma(mu[2:], z[idx + 1:idx + n], z[idx + 2:idx + n + "
+       "1]));"},
+      {"rt_upfrom_static",
+       "target += sum(rep_vector(0.5, 8 - idx) + z[idx + 1:]);"},
+  };
+  for (const auto& [name, body] : variants) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  int idx = 0, n = 4;\n"
+        "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
+        std::string(body) + "\n}\n";
+    const SourceRun ri = run_source(name, code, R"({"obs":[1,0,1]})", z, false);
+    expect_true(std::string(name) + " (interp): " + ri.error, ri.error.empty());
+    if (jit_available()) {
+      const SourceRun rn =
+          run_source(name, code, R"({"obs":[1,0,1]})", z, true);
+      expect_true(std::string(name) + " (native): " + rn.error,
+                  rn.error.empty());
+      close(std::string(name) + ": lp", rn.lp, ri.lp, 1e-12);
+      for (size_t j = 0; j < z.size(); ++j)
+        close(std::string(name) + ": grad[" + std::to_string(j) + "]",
+              rn.grad[j], ri.grad[j], 1e-12);
+    }
+  }
+  // Exact values for reversed order, sub, mul, mean, and mismatch/OOB errors.
+  const auto check_eval = [&](const char* nm, const char* body, double lp) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  int idx = 0, n = 4;\n"
+        "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
+        std::string(body) + "\n}\n";
+    const SourceRun r = run_source(nm, code, R"({"obs":[1,0,1]})", z, true);
+    expect_true(std::string(nm) + ": ok: " + r.error, r.error.empty());
+    close(std::string(nm) + ": lp", r.lp, lp, 1e-12);
+  };
+  check_eval("exact_rev", "target += sum(z[idx + 1:idx + n] + mu[2:]);", 3.4);
+  check_eval("exact_sub", "target += sum(mu[2:] - z[idx + 1:idx + n]);", 0.6);
+  check_eval("exact_mul", "target += sum(mu[2:] .* z[idx + 1:idx + n]);", 0.7);
+  check_eval("exact_mean", "target += mean(mu[2:] + z[idx + 1:idx + n]);",
+             0.85);
+  check_eval("exact_fma",
+             "target += sum(fma(mu[2:], z[idx + 1:idx + n], "
+             "z[idx + 2:idx + n + 1]));",
+             2.5);
+  const auto check_fail = [&](const char* nm, int n_val) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  int idx = 0, n = " +
+        std::to_string(n_val) +
+        ";\n  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n"
+        "  target += sum(mu[2:] + z[idx + 1:idx + n]);\n}\n";
+    const SourceRun r = run_source(nm, code, R"({"obs":[1,0,1]})", z, true);
+    expect_true(std::string(nm) + ": expected error", !r.error.empty());
+  };
+  check_fail("mismatch_n3", 3);
+  check_fail("oob_n8", 8);
+}
+
 void test_bounded_rowvec_vec_matmul_source() {
   const std::string code = R"(
 parameters {
@@ -5876,6 +5998,8 @@ int main() {
       {"runtime_range_dot_source", test_runtime_range_dot_source},
       {"svd_single_factors_source", test_svd_single_factors_source},
       {"tuple_return_udf_source", test_tuple_return_udf_source},
+      {"runtime_slice_mixed_bounds_source",
+       test_runtime_slice_mixed_bounds_source},
       {"bounded_rowvec_vec_matmul_source",
        test_bounded_rowvec_vec_matmul_source},
       {"parity_builtins_source", test_parity_builtins_source},

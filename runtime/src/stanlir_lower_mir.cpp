@@ -2332,7 +2332,8 @@ class Lowerer {
                                                          const Val& rhs);
   STANLI_LOWER_NOINLINE optional<Val> try_bounded_shape_query(
       const Expr& e, const BuiltinSpec& q, const Val& v);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_reduction(const Expr& e);
+  STANLI_LOWER_NOINLINE optional<Val> try_bounded_reduction(
+      const Expr& e, bool include_1d_slices = false);
   STANLI_LOWER_NOINLINE optional<Val> try_bounded_elementwise(const Expr& e);
   STANLI_LOWER_NOINLINE optional<Val> try_bounded_linalg(const Expr& e);
 #undef STANLI_LOWER_NOINLINE
@@ -11228,11 +11229,13 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
         (a.args.size() == 3 && a.args[0].unsized.leaf == UnsizedLeaf::Matrix);
     if (check_rt_slice) {
       for (size_t k = 1; k < a.args.size(); ++k) {
-        if (a.args[k].kind == Expr::IndexBetween &&
-            a.args[k].args.size() == 2) {
-          if (!is_known_int(a.args[k].args[0]) ||
-              !is_known_int(a.args[k].args[1]))
+        const Expr& ix = a.args[k];
+        if (ix.kind == Expr::IndexBetween && ix.args.size() == 2) {
+          if (!is_known_int(ix.args[0]) || !is_known_int(ix.args[1]))
             return true;
+        } else if (ix.kind == Expr::IndexUpfrom && ix.args.size() == 1 &&
+                   !is_known_int(ix.args[0])) {
+          return true;
         }
       }
     }
@@ -11265,7 +11268,8 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
   return false;
 }
 
-optional<Val> Lowerer::try_bounded_reduction(const Expr& e) {
+optional<Val> Lowerer::try_bounded_reduction(const Expr& e,
+                                             bool include_1d_slices) {
   if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return nullopt;
   const string& nm = e.name;
   const ReductionKind kind = classify_reduction(nm);
@@ -11275,7 +11279,7 @@ optional<Val> Lowerer::try_bounded_reduction(const Expr& e) {
   if (e.args.size() != (r2 ? 2u : 1u)) return nullopt;
   // Zero-effect check: only intercept if at least one arg may contain a bounded
   // container (otherwise let static/U3/U3b paths run untouched).
-  if (!any_arg_may_contain_bounded(e)) return nullopt;
+  if (!any_arg_may_contain_bounded(e, include_1d_slices)) return nullopt;
 
   const Val a = expr(e.args[0]);
   Val b;
@@ -11587,12 +11591,13 @@ bool is_elementwise_slice_funapp(const Expr& e);
 }
 
 optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
-  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty() || e.args.size() > 2)
+  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty() || e.args.size() > 3)
     return nullopt;
   if (!is_elementwise_slice_funapp(e)) return nullopt;
-  // Zero-effect peek: only intercept when an operand may contain a bounded
-  // container so static models incur zero cost.
-  if (!any_arg_may_contain_bounded(e)) return nullopt;
+  // Zero-effect peek: intercept when an operand may contain a bounded
+  // container or a runtime 1D/2D slice (elementwise ops have no ranged-kernel
+  // fallback below, so missing a runtime 1D slice drops its bounds).
+  if (!any_arg_may_contain_bounded(e, true)) return nullopt;
 
   bool any_bounded = false;
   vector<Val> args = eval_args_checked_bounded(e, &any_bounded);
@@ -11606,9 +11611,14 @@ optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
   const bool is_mat = shape.kind == ViewKind::Matrix;
   const ValueId rt_r = active_rows(shape);
   const ValueId rt_c = active_cols(shape);
-  if (args.size() == 2 && !args[0].scalar() && !args[1].scalar())
-    reject_bounded_shape_mismatch(args[0], args[1], is_mat,
-                                  e.name + ": bounded operands differ in size");
+  if (args.size() >= 2 && !shape.scalar()) {
+    for (size_t k = 0; k < args.size(); ++k) {
+      if (k != shape_idx && !args[k].scalar())
+        reject_bounded_shape_mismatch(
+            args[k], shape, is_mat,
+            e.name + ": bounded operands differ in size");
+    }
+  }
   Val out = bounded_zero_container(
       shape.kind, shape.leaf, shape.rows, shape.cols, shape.len, shape.dims,
       e.unsized.leaf == UnsizedLeaf::Int, rt_r, is_mat ? rt_c : ValueId{});
@@ -12619,6 +12629,9 @@ Val Lowerer::call(const Expr& e) {
     if (optional<Val> red = ranged_reduction(e)) return *red;
     if (optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
     if (optional<Val> sl = runtime_slice_loop(e)) return *sl;
+    // Catch reductions over mixed expressions containing runtime 1D slices
+    // (e.g. sum(mu[2:] + z[idx+1:idx+n])) that ranged/slice loops declined.
+    if (optional<Val> br = try_bounded_reduction(e, true)) return *br;
   }
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
