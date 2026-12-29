@@ -1095,6 +1095,13 @@ void copy_out(T* to, const Vec& from) {
     std::memcpy(to, from.data(), sizeof(T) * static_cast<size_t>(from.size()));
 }
 
+void copy_alg_outputs(const stanli::AlgorithmResult& r, double* values,
+                      double* lp, double* lp_approx) {
+  copy_out(values, r.values);
+  copy_out(lp, r.lp);
+  copy_out(lp_approx, r.lp_approx);
+}
+
 template <typename T>
 void copy_csc_fields(const T& x, int64_t* perm, int64_t* col_ptr,
                      int64_t* row_idx, double* values) {
@@ -1899,8 +1906,7 @@ stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
         if (m == nullptr || q_start == nullptr || latent == nullptr)
           throw std::invalid_argument(
               "stanli_laplace_whiten needs a model, a starting point and a "
-              "latent "
-              "index");
+              "latent index");
         stanli_laplace_whiten_opts o;
         if (!read_sized_opts(opts, &o, stanli_laplace_whiten_opts_init,
                              "stanli_laplace_whiten_opts", err, err_len))
@@ -2104,24 +2110,21 @@ bool batch_dims_fit(int64_t n_draws, int64_t n) {
 int stanli_log_prob_batch(stanli_model* m, const double* q, int64_t n_draws,
                           int jacobian, int n_threads, double* lp, int* status,
                           char* err, size_t err_len) {
-  if (m == nullptr || n_draws < 0 || (n_draws > 0 && lp == nullptr)) {
-    put_err(err, err_len,
-            m == nullptr  ? "null model in stanli_log_prob_batch"
-            : n_draws < 0 ? "negative n_draws in stanli_log_prob_batch"
-                          : "null lp in stanli_log_prob_batch");
+  auto fail_bad = [&](const char* msg) {
+    put_err(err, err_len, msg);
     return STANLI_EVAL_FAILED;
-  }
+  };
+  if (m == nullptr || n_draws < 0 || (n_draws > 0 && lp == nullptr))
+    return fail_bad(m == nullptr  ? "null model in stanli_log_prob_batch"
+                    : n_draws < 0 ? "negative n_draws in stanli_log_prob_batch"
+                                  : "null lp in stanli_log_prob_batch");
   const int64_t n = m->ex->n_params();
-  if (!batch_dims_fit(n_draws, n)) {
-    put_err(err, err_len,
-            "n_draws in stanli_log_prob_batch is too large: the buffers it "
-            "needs would not fit in memory");
-    return STANLI_EVAL_FAILED;
-  }
-  if (n_draws > 0 && n > 0 && q == nullptr) {
-    put_err(err, err_len, "null parameter matrix in stanli_log_prob_batch");
-    return STANLI_EVAL_FAILED;
-  }
+  if (!batch_dims_fit(n_draws, n))
+    return fail_bad(
+        "n_draws in stanli_log_prob_batch is too large: the buffers it "
+        "needs would not fit in memory");
+  if (n_draws > 0 && n > 0 && q == nullptr)
+    return fail_bad("null parameter matrix in stanli_log_prob_batch");
   if (n_draws == 0) return STANLI_EVAL_OK;
   const auto fail_all = [&](int code, const char* message) {
     std::fill(lp, lp + n_draws, -std::numeric_limits<double>::infinity());
@@ -3343,9 +3346,7 @@ int stanli_laplace_sample(stanli_model* m, const stanli_laplace_opts* opts,
         const int rc =
             finish_alg_result(r, cb, cfg.draws, true, "laplace", err, err_len);
         if (rc != 0 || r.interrupted) return rc;
-        copy_out(values, r.values);
-        copy_out(lp, r.lp);
-        copy_out(lp_approx, r.lp_approx);
+        copy_alg_outputs(r, values, lp, lp_approx);
         return 0;
       });
 }
@@ -3385,9 +3386,7 @@ int stanli_pathfinder(stanli_model* m, const stanli_pathfinder_opts* opts,
             finish_alg_result(r, cb, stanli::pathfinder_max_draws(cfg), false,
                               "pathfinder", err, err_len);
         if (rc != 0 || r.interrupted) return rc;
-        copy_out(values, r.values);
-        copy_out(lp, r.lp);
-        copy_out(lp_approx, r.lp_approx);
+        copy_alg_outputs(r, values, lp, lp_approx);
         copy_out(path, r.path);
         if (n_draws != nullptr) *n_draws = r.rows();
         if (summary != nullptr) {
@@ -3426,9 +3425,7 @@ int stanli_variational(stanli_model* m, const stanli_variational_opts* opts,
                                          "variational", err, err_len);
         if (rc != 0 || r.interrupted) return rc;
         copy_out(mean, r.mean);
-        copy_out(values, r.values);
-        copy_out(lp, r.lp);
-        copy_out(lp_approx, r.lp_approx);
+        copy_alg_outputs(r, values, lp, lp_approx);
         return 0;
       });
 }
@@ -3445,17 +3442,19 @@ int64_t stanli_n_param_blocks(const stanli_model* m) {
   return m == nullptr || m->whiten ? 0 : (int64_t)m->meta.cm.unc_params.size();
 }
 
+static const stanli::CompiledModel::UncParam* param_block_at(
+    const stanli_model* m, int64_t i) {
+  return (m == nullptr || m->whiten) ? nullptr
+                                     : at_or_null(m->meta.cm.unc_params, i);
+}
+
 const char* stanli_param_block_name(const stanli_model* m, int64_t i) {
-  const auto* p = (m == nullptr || m->whiten)
-                      ? nullptr
-                      : at_or_null(m->meta.cm.unc_params, i);
+  const auto* p = param_block_at(m, i);
   return p == nullptr ? nullptr : p->name.c_str();
 }
 
 int64_t stanli_param_block_size(const stanli_model* m, int64_t i) {
-  const auto* p = (m == nullptr || m->whiten)
-                      ? nullptr
-                      : at_or_null(m->meta.cm.unc_params, i);
+  const auto* p = param_block_at(m, i);
   return p == nullptr ? -1 : p->len;
 }
 
