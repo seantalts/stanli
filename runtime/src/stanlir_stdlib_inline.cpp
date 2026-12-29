@@ -438,251 +438,11 @@ DensityCallOf density_call_of(const KernelSite& site) {
   return dc;
 }
 
-bool is_all_ones_group(const IntGroup& g) {
-  for (int64_t i = 0; i < g.count; ++i)
-    if (g.values[i] != 1) return false;
-  return g.count > 0;
-}
-
-bool cond_proves_vec_abs_bounded(const Module& m,
-                                 const pass_detail::FnInfo& info, ValueId cond,
-                                 ValueId eta) {
-  auto def_op = [&](ValueId v, Op* out) -> bool {
-    const OpId id = info.def(v);
-    if (!id.valid()) return false;
-    *out = m.op(id);
-    return true;
-  };
-  Op cop{};
-  if (!def_op(cond, &cop)) return false;
-  auto is_const_where = [&](ValueId v, Elem elem, auto pred) {
-    double val = 0.0;
-    return m.type(v).elem == elem && m.type(v).size() == 1 &&
-           pass_detail::const_scalar(m, info, v, &val) && pred(val);
-  };
-  auto is_finite_const = [&](ValueId v) {
-    return is_const_where(
-        v, Elem::F64, [](double x) { return std::isfinite(x) && x >= 0.0; });
-  };
-  auto is_i32_val = [&](ValueId v, int64_t expected) {
-    return is_const_where(v, Elem::I32,
-                          [&](double x) { return (int64_t)x == expected; });
-  };
-  auto is_i1_const_true = [&](ValueId v) {
-    return is_const_where(v, Elem::I1, [](double x) { return x != 0.0; });
-  };
-  auto comm_other = [&](const Op& op, auto pred, ValueId* other) -> bool {
-    for (int k = 0; k < 2; ++k)
-      if (pred(m.in(op, k))) {
-        *other = m.in(op, 1 - k);
-        return true;
-      }
-    return false;
-  };
-  auto is_elem_abs_cmp = [&](ValueId cmp_v, ValueId iv) -> bool {
-    Op cmp_op{}, fabs_op{}, ext_op{};
-    if (!def_op(cmp_v, &cmp_op) || cmp_op.kind != OpKind::Cmp ||
-        ((CmpOp)cmp_op.sub != CmpOp::Lt && (CmpOp)cmp_op.sub != CmpOp::Le) ||
-        cmp_op.n_in != 2 || !is_finite_const(m.in(cmp_op, 1)))
-      return false;
-    if (!def_op(m.in(cmp_op, 0), &fabs_op) || fabs_op.kind != OpKind::Unary ||
-        (UnaryOp)fabs_op.sub != UnaryOp::Fabs || fabs_op.n_in != 1)
-      return false;
-    if (!iv.valid()) return m.in(fabs_op, 0) == eta;
-    return def_op(m.in(fabs_op, 0), &ext_op) &&
-           ext_op.kind == OpKind::Extract && ext_op.n_in == 2 &&
-           m.in(ext_op, 0) == eta && m.in(ext_op, 1) == iv;
-  };
-
-  const int64_t n = m.type(eta).size();
-  if (n == 0) return is_i1_const_true(cond);
-  if (n == 1) return is_elem_abs_cmp(cond, ValueId{});
-
-  auto match_accum_loop = [&](const Op& fop, auto init_ok, BinaryOp bin_op,
-                              ValueId* iv_out, ValueId* other_out) -> bool {
-    if (fop.kind != OpKind::For || fop.n_regions != 1 || fop.n_in != 3 ||
-        fop.n_out != 1 || !is_i32_val(m.in(fop, 0), 0) ||
-        !is_i32_val(m.in(fop, 1), n - 1) || !init_ok(m.in(fop, 2)))
-      return false;
-    const Region& body = m.region(fop.region_id(0));
-    if (body.args.size() != 2 || body.ops.empty()) return false;
-    const ValueId acc = body.args[1];
-    const Op yop = m.op(body.ops.back());
-    Op bop{};
-    if (yop.kind != OpKind::Yield || yop.n_in != 1 ||
-        !def_op(m.in(yop, 0), &bop) || bop.kind != OpKind::Binary ||
-        (BinaryOp)bop.sub != bin_op || bop.n_in != 2)
-      return false;
-    if (!comm_other(bop, [&](ValueId v) { return v == acc; }, other_out))
-      return false;
-    *iv_out = body.args[0];
-    return true;
-  };
-
-  ValueId iv{}, step_v{};
-  // Case 1: Elem::I32 violation-count loop (`bad == 0`, emitted by
-  // emit_vec_abs_bound_check for n >= 16).
-  if (cop.kind == OpKind::Cmp && (CmpOp)cop.sub == CmpOp::Eq && cop.n_in == 2) {
-    ValueId bad_v{};
-    Op fop{}, sel_op{};
-    return comm_other(
-               cop, [&](ValueId v) { return is_i32_val(v, 0); }, &bad_v) &&
-           def_op(bad_v, &fop) &&
-           match_accum_loop(
-               fop, [&](ValueId v) { return is_i32_val(v, 0); }, BinaryOp::IAdd,
-               &iv, &step_v) &&
-           def_op(step_v, &sel_op) && sel_op.kind == OpKind::Select &&
-           sel_op.n_in == 3 && is_i32_val(m.in(sel_op, 1), 0) &&
-           is_i32_val(m.in(sel_op, 2), 1) &&
-           is_elem_abs_cmp(m.in(sel_op, 0), iv);
-  }
-
-  // Case 2: Elem::I1 And reduction loop (used for 2 <= n < 16 or n >
-  // INT32_MAX).
-  return match_accum_loop(cop, is_i1_const_true, BinaryOp::And, &iv, &step_v) &&
-         is_elem_abs_cmp(step_v, iv);
-}
-
-// Finds `ta_oi` after `start_idx` in `r` when it is a single-input TargetAdd
-// consuming `out` with no nested-region or pinned op between them; returns
-// `ops.size()` otherwise.
-size_t find_sinkable_target_add(const Module& m, RegionId r, size_t start_idx,
-                                ValueId out, OpId ta_oi) {
-  const auto& ops = m.region(r).ops;
-  const Op ta_op = m.op(ta_oi);
-  if (ta_op.kind != OpKind::TargetAdd || ta_op.n_in != 1 ||
-      m.in(ta_op, 0) != out)
-    return ops.size();
-  for (size_t j = start_idx + 1; j < ops.size(); ++j) {
-    if (ops[j] == ta_oi) return j;
-    const Op mid = m.op(ops[j]);
-    if (mid.n_regions > 0 || op_is_pinned(mid)) break;
-  }
-  return ops.size();
-}
-
-// Rewrites the hot `then` branch of a finite-guarded
-// `binomial_lpmf(y | 1, inv_logit(eta))` diamond from
-// OP_BINOMIAL_LOGIT_LPMF(y | 1, eta) to OP_BERNOULLI_LOGIT_LPMF(y | eta),
-// dropping lchoose(1, y) and reusing the Bernoulli-logit specialization.
-int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
-                                                    uint32_t fn_idx) {
-  const pass_detail::FnInfo info =
-      pass_detail::analyze(m, fn_idx, /*activity=*/false);
-  int rewritten = 0;
-  auto sink_target_add = [&](RegionId r, size_t if_idx, OpId if_oi,
-                             const Op& if_op) {
-    const ValueId out = m.out(if_op, 0);
-    if (info.n_uses(out) != 1 || info.users[out.v].empty()) return false;
-    auto& ops = m.region(r).ops;
-    const size_t ta_idx =
-        find_sinkable_target_add(m, r, if_idx, out, info.users[out.v][0].first);
-    if (ta_idx == ops.size()) return false;
-    const RegionId then_r = if_op.region_id(0);
-    const RegionId else_r = if_op.region_id(1);
-    const auto ty = pass_detail::yield_of(m, m.region(then_r));
-    const auto ey = pass_detail::yield_of(m, m.region(else_r));
-    if (!ty || ty->n_in != 1 || !ey || ey->n_in != 1) return false;
-    const ValueId tv = m.in(*ty, 0), ev = m.in(*ey, 0);
-    Builder b(m);
-    for (auto [arm, val] : {std::pair{then_r, tv}, std::pair{else_r, ev}}) {
-      m.region(arm).ops.pop_back();
-      b.set_region(arm);
-      b.target_add(val);
-      b.emit(OpKind::Yield, 0, {}, {});
-    }
-    Op new_if = if_op;
-    new_if.n_out = 0;
-    m.replace_op(if_oi, new_if);
-    ops.erase(ops.begin() + (ptrdiff_t)ta_idx);
-    return true;
-  };
-  auto walk = [&](auto&& self, RegionId r) -> void {
-    const vector<OpId> snapshot = m.region(r).ops;
-    for (size_t i = 0; i < snapshot.size(); ++i) {
-      const OpId oi = snapshot[i];
-      const Op if_op = m.op(oi);
-      auto recurse_regions = [&]() {
-        for (int k = 0; k < if_op.n_regions; ++k)
-          self(self, if_op.region_id(k));
-      };
-      if (if_op.kind != OpKind::If || if_op.n_regions != 2 ||
-          if_op.n_out != 1 || if_op.n_in != 1) {
-        recurse_regions();
-        continue;
-      }
-      const auto& t_ops = m.region(if_op.region_id(0)).ops;
-      const auto& e_ops = m.region(if_op.region_id(1)).ops;
-      if (t_ops.size() != 2 || e_ops.size() < 2 ||
-          !pass_detail::yield_of(m, m.region(if_op.region_id(0))) ||
-          !pass_detail::yield_of(m, m.region(if_op.region_id(1)))) {
-        recurse_regions();
-        continue;
-      }
-      const Op t_call = m.op(t_ops[0]);
-      const Op e_call = m.op(e_ops[e_ops.size() - 2]);
-      if (!is_fwd_kernel(t_call, true, 1) || !is_fwd_kernel(e_call, false, 1))
-        continue;
-      const KernelSite t_site = m.site(t_call.site_id());
-      const KernelSite e_site = m.site(e_call.site_id());
-      if (t_site.opcode != OP_BINOMIAL_LOGIT_LPMF ||
-          e_site.opcode != OP_BINOMIAL_LPMF || t_site.udata != nullptr ||
-          e_site.udata != nullptr || t_site.stateful ||
-          t_site.make_state != nullptr || t_site.variant != e_site.variant ||
-          t_site.idata != e_site.idata)
-        continue;
-      const ValueId eta = m.in(t_call, 0);
-      const OpId inv_id = info.def(m.in(e_call, 0));
-      if (!inv_id.valid()) continue;
-      const Op inv_op = m.op(inv_id);
-      if (inv_op.kind != OpKind::Unary ||
-          (UnaryOp)inv_op.sub != UnaryOp::InvLogit || inv_op.n_in != 1 ||
-          m.in(inv_op, 0) != eta)
-        continue;
-      if (!cond_proves_vec_abs_bounded(m, info, m.in(if_op, 0), eta)) continue;
-      IntGroups groups;
-      if (!try_int_groups(t_site.idata.data(), (int64_t)t_site.idata.size(), 2,
-                          &groups))
-        continue;
-      const int64_t eta_len = m.type(eta).size();
-      const auto& g0 = groups.group[0];
-      const auto& g1 = groups.group[1];
-      if (g0.count <= 0 || !is_all_ones_group(g1) ||
-          (!g0.scalar && g0.count != eta_len) ||
-          (!g1.scalar && g1.count != eta_len) ||
-          (!g0.scalar && !g1.scalar && g0.count != g1.count))
-        continue;
-      std::vector<int32_t> bern_idata(g0.values, g0.values + g0.count);
-      KernelSite bern_ks;
-      if (!bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF, t_site.variant, {eta_len},
-                            1, bern_idata, nullptr, &bern_ks))
-        continue;
-      bern_ks.adjoint_mask = t_site.adjoint_mask;
-      const uint32_t new_site = static_cast<uint32_t>(m.sites.size());
-      const bool may_throw = bern_ks.may_throw;
-      m.sites.push_back(std::move(bern_ks));
-      Op w = t_call;
-      w.aux = new_site;
-      w.flags = may_throw ? (uint8_t)(w.flags | kMayThrow)
-                          : (uint8_t)(w.flags & ~kMayThrow);
-      m.replace_op(t_ops[0], w);
-      const auto& ops = m.region(r).ops;
-      const auto pos = std::find(ops.begin(), ops.end(), oi);
-      if (pos != ops.end())
-        sink_target_add(r, static_cast<size_t>(pos - ops.begin()), oi, if_op);
-      ++rewritten;
-    }
-  };
-  walk(walk, m.functions[fn_idx].body);
-  return rewritten;
-}
-
 }  // namespace
 
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
-  rewrite_guarded_binomial_one_to_bernoulli_logit(m, fn_idx);
   // Most programs (and every program that finish_program sees after the
   // model pipeline) have no density call: skip the analysis.
   bool any_density_call = false;
@@ -806,6 +566,21 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 
   Builder b(m);
   int n_inlined = 0;
+  auto find_sinkable_target_add = [](const Module& mod, RegionId r,
+                                     size_t start_idx, ValueId out,
+                                     OpId ta_oi) -> size_t {
+    const auto& ops = mod.region(r).ops;
+    const Op ta_op = mod.op(ta_oi);
+    if (ta_op.kind != OpKind::TargetAdd || ta_op.n_in != 1 ||
+        mod.in(ta_op, 0) != out)
+      return ops.size();
+    for (size_t j = start_idx + 1; j < ops.size(); ++j) {
+      if (ops[j] == ta_oi) return j;
+      const Op mid = mod.op(ops[j]);
+      if (mid.n_regions > 0 || op_is_pinned(mid)) break;
+    }
+    return ops.size();
+  };
   auto rewrite = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> orig_ops = m.region(r).ops;
     // A summed vectorized call whose only use is a TargetAdd that follows it

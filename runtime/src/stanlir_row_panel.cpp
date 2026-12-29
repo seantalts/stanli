@@ -39,102 +39,19 @@ namespace ir {
 namespace {
 namespace rp_detail {
 
-// Compact ID->value map without std::unordered_map or template instantiation
-// bloat: keeps <= 32 entries inline in a flat vector (zero global-ID
-// allocation) and promotes to direct-indexed storage above 32 entries.
-struct SmallIdMap {
-  static constexpr size_t kFlatLimit = 32;
-  std::vector<std::pair<uint32_t, uint64_t>> flat;
-  std::vector<uint8_t> present;
-  std::vector<uint64_t> vals;
-  bool dense = false;
+using pass_detail::const_pool_data;
+using pass_detail::DenseValueMap;
+using pass_detail::is_fwd_call;
+using pass_detail::is_matmul_site;
+using pass_detail::is_plain_site;
 
-  [[gnu::noinline]] ~SmallIdMap() = default;
-
-  [[gnu::noinline]] void ensure_dense(uint32_t k) {
-    const bool was_dense = dense;
-    uint32_t max_id = k;
-    if (!was_dense)
-      for (const auto& kv : flat) max_id = std::max(max_id, kv.first);
-    if (!was_dense || k >= present.size()) {
-      present.resize(static_cast<size_t>(max_id) + 1, 0);
-      vals.resize(static_cast<size_t>(max_id) + 1);
-    }
-    if (!was_dense) {
-      for (const auto& kv : flat) {
-        present[kv.first] = 1;
-        vals[kv.first] = kv.second;
-      }
-      dense = true;
-    }
-  }
-
-  [[gnu::noinline]] const uint64_t* find(uint32_t k) const {
-    if (dense) return (k < present.size() && present[k]) ? &vals[k] : nullptr;
-    for (const auto& kv : flat)
-      if (kv.first == k) return &kv.second;
-    return nullptr;
-  }
-
-  bool contains(uint32_t k) const { return find(k) != nullptr; }
-
-  uint64_t at(uint32_t k) const {
-    const uint64_t* p = find(k);
-    return p ? *p : 0;
-  }
-
-  int64_t at_i64(uint32_t k) const { return static_cast<int64_t>(at(k)); }
-
-  ValueId at_val(uint32_t k) const {
-    return ValueId{static_cast<uint32_t>(at(k))};
-  }
-
-  [[gnu::noinline]] bool set(uint32_t k, uint64_t v) {
-    if (!dense) {
-      for (auto& kv : flat)
-        if (kv.first == k) {
-          kv.second = v;
-          return false;
-        }
-      if (flat.size() < kFlatLimit) {
-        flat.emplace_back(k, v);
-        return true;
-      }
-    }
-    ensure_dense(k);
-    const bool is_new = present[k] == 0;
-    if (is_new) {
-      present[k] = 1;
-      flat.emplace_back(k, v);
-    }
-    vals[k] = v;
-    return is_new;
-  }
-
-  bool insert(uint32_t k) { return set(k, 1); }
-};
-
-[[gnu::noinline]] ValueId rp_add_value(Module& m, Type t) {
-  return pass_detail::add_value(m, t);
-}
-
-[[gnu::noinline]] OpId rp_add_op(Module& m, OpKind kind, uint16_t sub,
-                                 std::initializer_list<ValueId> ins,
-                                 std::initializer_list<ValueId> outs,
-                                 uint32_t aux = 0, uint8_t law = 0,
-                                 uint8_t flags = 0) {
-  return pass_detail::add_op(m, kind, sub, ins, outs, aux, law, flags);
-}
-
-[[gnu::noinline]] std::pair<OpId, ValueId> rp_new_const(Module& m, Type t,
-                                                        const double* x) {
-  return pass_detail::new_const(m, t, x);
-}
-
-[[gnu::noinline]] uint32_t rp_push_site(Module& m, KernelSite s) {
-  const uint32_t id = (uint32_t)m.sites.size();
-  m.sites.push_back(std::move(s));
-  return id;
+bool is_cat_logit_op(const Module& m, const Op& op, bool want_rows) {
+  if (!is_fwd_call(op, 2)) return false;
+  const KernelSite& cs = m.sites[op.aux];
+  constexpr uint8_t kBase = kCategoricalScalarOutcome | kCategoricalLogit;
+  const bool has_rows = (cs.variant & kCategoricalRows) != 0;
+  return cs.opcode == OP_CATEGORICAL && (cs.variant & kBase) == kBase &&
+         has_rows == want_rows && !cs.stateful && !cs.make_state;
 }
 
 [[gnu::noinline]] OpId rp_emit_site_call(
@@ -160,8 +77,9 @@ struct SmallIdMap {
   size_t k = 0;
   for (int64_t len : in_lens) s.in_len[k++] = len;
   s.out_len = out_len;
-  return rp_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, ins,
-                   {out}, rp_push_site(m, std::move(s)));
+  return pass_detail::add_op(m, OpKind::CallKernel,
+                             (uint16_t)KernelCall::Forward, ins, {out},
+                             pass_detail::push_site(m, std::move(s)));
 }
 
 [[gnu::noinline]] OpId rp_emit_cat_logit(Module& m, int64_t rows, int64_t K,
@@ -172,47 +90,6 @@ struct SmallIdMap {
       0, act_v ? 0x2 : 0x0, true,
       std::make_shared<RowPanelCatLogitDesc>(RowPanelCatLogitDesc{rows, K}),
       {rows, rows * K}, 1, {y_p, v_p}, o_new, &rp_cat_logit_reads, rows);
-}
-
-bool is_fwd_call(const Op& op, int n_in, int n_out = 1) {
-  return op.kind == OpKind::CallKernel &&
-         static_cast<KernelCall>(op.sub) == KernelCall::Forward &&
-         (n_in < 0 || op.n_in == n_in) && op.n_out == n_out;
-}
-
-bool is_plain_site(const KernelSite& s) {
-  return !s.stateful && !s.make_state && s.udata == nullptr;
-}
-
-bool is_matmul_site(const KernelSite& s, int64_t want_n = -1) {
-  if (!is_plain_site(s)) return false;
-  const bool ok =
-      (s.opcode == OP_GEMM && (s.variant & kGemmLeftLowerTri) == 0 &&
-       s.idata.size() >= 3) ||
-      (s.opcode == OP_MATVEC && s.idata.size() >= 2);
-  return ok && (want_n < 0 || s.idata[0] == want_n);
-}
-
-const double* const_pool_data(const Module& m, const FnInfo& I, ValueId v,
-                              int64_t expected_len) {
-  if (m.type(v).size() != expected_len) return nullptr;
-  const OpId id = I.def(v);
-  if (!id.valid()) return nullptr;
-  const Op op = m.op(id);
-  if (op.kind != OpKind::Const ||
-      static_cast<size_t>(op.aux) + static_cast<size_t>(expected_len) >
-          m.pool.size())
-    return nullptr;
-  return m.pool.data() + op.aux;
-}
-
-bool is_cat_logit_op(const Module& m, const Op& op, bool want_rows) {
-  if (!is_fwd_call(op, 2)) return false;
-  const KernelSite& cs = m.sites[op.aux];
-  constexpr uint8_t kBase = kCategoricalScalarOutcome | kCategoricalLogit;
-  const bool has_rows = (cs.variant & kCategoricalRows) != 0;
-  return cs.opcode == OP_CATEGORICAL && (cs.variant & kBase) == kBase &&
-         has_rows == want_rows && !cs.stateful && !cs.make_state;
 }
 
 bool is_row_major_transpose_gather(const Module& m, const FnInfo& I, OpId oi,
@@ -440,13 +317,13 @@ struct PanelPlan {
   OpId sink{};  // TargetAdd op where the tiled loop is placed
   // Ordered list of top-level ops sunk into the panel (excluding `sink`).
   std::vector<OpId> sunk_ops;
-  SmallIdMap sunk_op_set;
+  DenseValueMap sunk_op_set;
   // Sunk value -> (rows=N, cols).
-  SmallIdMap sunk_cols;
+  DenseValueMap sunk_cols;
   // If non-empty, this Gather op is skipped and its OP_CATEGORICAL consumer
   // reads the column-major source directly through rp_cat_logit_fwd/bwd.
-  SmallIdMap cat_transpose_src;
-  SmallIdMap cat_ops;
+  DenseValueMap cat_transpose_src;
+  DenseValueMap cat_ops;
   // Literal For(lo, hi) categorical_logit consumer loops lowered directly to
   // rp_cat_logit_fwd/bwd inside the panel.
   struct ForCatConsumer {
@@ -507,7 +384,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   std::vector<ValueId> work;
   int64_t total_cols = 0;
   // Map scalar value (from OP_CATEGORICAL / density / dot_self) to op.
-  SmallIdMap scalar_sunk_vals;
+  DenseValueMap scalar_sunk_vals;
   // Record (mul_op, other_operand) for post-traversal invariance checking.
   std::vector<std::pair<OpId, ValueId>> scalar_muls;
   OpId target_add_sink{};
@@ -519,7 +396,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   auto sink_op = [&](OpId uoi, ValueId uo, int64_t cols) {
     record_sunk(uoi);
     if (cols > 0) {
-      plan.sunk_cols.set(uo.v, cols);
+      if (cols > UINT32_MAX) return;
+      plan.sunk_cols.set(uo.v, ValueId{static_cast<uint32_t>(cols)});
       total_cols += cols;
     } else {
       scalar_sunk_vals.insert(uo.v);
@@ -553,7 +431,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         if (!scalar_sunk_vals.contains(v.v) && owner.valid() &&
             I.op_region[owner.v] == fn.body &&
             m.op(owner).kind == OpKind::For &&
-            try_for_cat(owner, v, plan.sunk_cols.at_i64(v.v)))
+            try_for_cat(owner, v,
+                        static_cast<int64_t>(plan.sunk_cols.get(v.v).v)))
           continue;
         return false;
       }
@@ -587,7 +466,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         return false;
       }
 
-      const int64_t v_cols = plan.sunk_cols.at_i64(v.v);
+      const int64_t v_cols = static_cast<int64_t>(plan.sunk_cols.get(v.v).v);
 
       // 1. Elementwise op preserving row count N.
       if (is_pure_panel_elemwise(uop)) {
@@ -661,7 +540,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         const ValueId c_out = m.out(cop, 0);
         if (m.type(c_out).size() != 1) return false;
         record_sunk(uoi);
-        plan.cat_transpose_src.set(g_out.v, v.v);
+        plan.cat_transpose_src.set(g_out.v, v);
         plan.cat_ops.insert(cat_oi.v);
         sink_op(cat_oi, c_out, 0);
         continue;
@@ -719,7 +598,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   for (const auto& [mul_oi, other] : scalar_muls) {
     (void)mul_oi;
     std::vector<ValueId> bwork{other};
-    SmallIdMap seen;
+    DenseValueMap seen;
     while (!bwork.empty()) {
       const ValueId cur = bwork.back();
       bwork.pop_back();
@@ -773,17 +652,21 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   if (N < 2 * plan.B_n) return false;
 
   // Verify no external op outside sunk_ops reads any sunk value.
-  auto no_external_users = [&](const SmallIdMap& vals, bool allow_for_cat) {
-    for (const auto& [vv, _] : vals.flat)
+  auto no_external_users = [&](const DenseValueMap& vals, bool allow_for_cat) {
+    bool ok = true;
+    vals.for_each_key([&](uint32_t vv) {
+      if (!ok) return;
       for (const auto& [uoi, _a] : I.users[vv]) {
         if (plan.sunk_op_set.contains(uoi.v) || uoi == plan.sink) continue;
         if (allow_for_cat &&
             I.region_owner[I.op_region[uoi.v].v] == plan.sink &&
             m.op(uoi).kind == OpKind::Gather)
           continue;
-        return false;
+        ok = false;
+        return;
       }
-    return true;
+    });
+    return ok;
   };
   if (!no_external_users(plan.sunk_cols, !plan.for_cat_consumers.empty()) ||
       !no_external_users(scalar_sunk_vals, false))
@@ -807,30 +690,28 @@ Type panel_type(const Type& orig, int64_t N, int64_t rows) {
 void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
                     int64_t rows, int64_t base_row, ValueId p_val,
                     std::vector<OpId>& out_ops) {
-  SmallIdMap vmap;
-  SmallIdMap sliced_ext;
+  DenseValueMap vmap;
+  DenseValueMap sliced_ext;
 
   // Slice an external N-row value (memoized per panel).
   auto slice_ext = [&](ValueId orig) -> ValueId {
-    if (const uint64_t* p = sliced_ext.find(orig.v))
-      return ValueId{static_cast<uint32_t>(*p)};
+    if (const ValueId p = sliced_ext.get(orig.v); p.valid()) return p;
     const Type ot = m.type(orig);
     const int64_t c = panel_cols(ot, plan.N);
     const bool act = I.act(orig);
-    const ValueId pv = rp_add_value(m, panel_type(ot, plan.N, rows));
+    const ValueId pv = pass_detail::add_value(m, panel_type(ot, plan.N, rows));
     out_ops.push_back(
         rp_emit_site_call(m, 0, &rp_slice_fwd, act ? &rp_slice_bwd : nullptr,
                           0x2, act ? 0x1 : 0x0, false,
                           std::make_shared<RowPanelSliceDesc>(RowPanelSliceDesc{
                               plan.N, c, plan.B_n, rows, base_row}),
                           {ot.size(), 1}, rows * c, {orig, p_val}, pv));
-    sliced_ext.set(orig.v, pv.v);
+    sliced_ext.set(orig.v, pv);
     return pv;
   };
 
   auto resolve_in = [&](ValueId orig) -> ValueId {
-    if (const uint64_t* p = vmap.find(orig.v))
-      return ValueId{static_cast<uint32_t>(*p)};
+    if (const ValueId p = vmap.get(orig.v); p.valid()) return p;
     if (m.type(orig).size() == 1) return orig;
     if (panel_cols(m.type(orig), plan.N) > 0 &&
         (m.type(orig).rank == 1 || m.type(orig).dims[0] == plan.N))
@@ -842,7 +723,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     const Type ot = (m.type(o_orig).size() == 1)
                         ? m.type(o_orig)
                         : panel_type(m.type(o_orig), plan.N, rows);
-    return rp_add_value(m, ot);
+    return pass_detail::add_value(m, ot);
   };
 
   for (OpId oi : plan.sunk_ops) {
@@ -857,7 +738,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       const bool act_x = I.act(X), act_b = I.act(B);
       const ValueId o_orig = m.out(op, 0);
       const ValueId o_new =
-          rp_add_value(m, panel_type(m.type(o_orig), plan.N, rows));
+          pass_detail::add_value(m, panel_type(m.type(o_orig), plan.N, rows));
       out_ops.push_back(rp_emit_site_call(
           m, as.opcode, is_gemm ? &rp_gemm_fwd : &rp_matvec_fwd,
           is_gemm ? &rp_gemm_bwd : &rp_matvec_bwd,
@@ -867,7 +748,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
           std::make_shared<RowPanelGemmDesc>(
               RowPanelGemmDesc{N, ca, cb, plan.B_n, rows, base_row}),
           {N * ca, ca * cb, 1}, rows * cb, {X, B, p_val}, o_new));
-      vmap.set(o_orig.v, o_new.v);
+      vmap.set(o_orig.v, o_new);
       continue;
     }
 
@@ -881,15 +762,16 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     if (plan.cat_ops.contains(oi.v)) {
       const ValueId y_orig = m.in(op, 0);
       const ValueId g_orig = m.in(op, 1);
-      const ValueId v_src_orig = plan.cat_transpose_src.at_val(g_orig.v);
+      const ValueId v_src_orig = plan.cat_transpose_src.get(g_orig.v);
       const ValueId y_p = resolve_in(y_orig);
-      const ValueId v_p = vmap.at_val(v_src_orig.v);
-      const int64_t K = plan.sunk_cols.at_i64(v_src_orig.v);
+      const ValueId v_p = vmap.get(v_src_orig.v);
+      const int64_t K =
+          static_cast<int64_t>(plan.sunk_cols.get(v_src_orig.v).v);
       const bool act_v = I.act(v_src_orig);
       const ValueId o_orig = m.out(op, 0);
-      const ValueId o_new = rp_add_value(m, m.type(o_orig));
+      const ValueId o_new = pass_detail::add_value(m, m.type(o_orig));
       out_ops.push_back(rp_emit_cat_logit(m, rows, K, act_v, y_p, v_p, o_new));
-      vmap.set(o_orig.v, o_new.v);
+      vmap.set(o_orig.v, o_new);
       continue;
     }
 
@@ -945,14 +827,14 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
         ns.noexcept_call = orig_s.noexcept_call;
         ns.primal_read_mask = orig_s.primal_read_mask;
       }
-      op_aux = rp_push_site(m, std::move(ns));
+      op_aux = pass_detail::push_site(m, std::move(ns));
     } else {
       for (int k = 0; k < op.n_in; ++k) ins.push_back(resolve_in(m.in(op, k)));
       o_new = make_panel_out(o_orig);
     }
     out_ops.push_back(pass_detail::add_op(m, op.kind, op.sub, ins, {o_new},
                                           op_aux, op.law, op.flags));
-    vmap.set(o_orig.v, o_new.v);
+    vmap.set(o_orig.v, o_new);
   }
 
   // Emit TargetAdd sink (or fused column-major For categorical_logit consumer)
@@ -960,19 +842,21 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
   if (!plan.for_cat_consumers.empty()) {
     for (const auto& fc : plan.for_cat_consumers) {
       const ValueId y_p = resolve_in(fc.y_val);
-      const ValueId v_p = vmap.at_val(fc.v_src.v);
+      const ValueId v_p = vmap.get(fc.v_src.v);
       const bool act_v = I.act(fc.v_src);
-      const ValueId lp_p = rp_add_value(m, Type::scalar(Elem::F64));
+      const ValueId lp_p = pass_detail::add_value(m, Type::scalar(Elem::F64));
       out_ops.push_back(
           rp_emit_cat_logit(m, rows, fc.K, act_v, y_p, v_p, lp_p));
-      out_ops.push_back(rp_add_op(m, OpKind::TargetAdd, 0, {lp_p}, {}));
+      out_ops.push_back(
+          pass_detail::add_op(m, OpKind::TargetAdd, 0, {lp_p}, {}));
     }
     return;
   }
   const Op sop = m.op(plan.sink);
   const ValueId sink_in = resolve_in(m.in(sop, 0));
-  out_ops.push_back(rp_add_op(m, OpKind::TargetAdd, sop.sub, {sink_in}, {},
-                              sop.aux, sop.law, sop.flags));
+  out_ops.push_back(pass_detail::add_op(m, OpKind::TargetAdd, sop.sub,
+                                        {sink_in}, {}, sop.aux, sop.law,
+                                        sop.flags));
 }
 
 bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
@@ -986,21 +870,22 @@ bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
   const double d_zero = 0.0;
   const double d_hi = static_cast<double>(n_full - 1);
   const auto [c_lo_op, c_lo] =
-      rp_new_const(m, Type::scalar(Elem::I32), &d_zero);
-  const auto [c_hi_op, c_hi] = rp_new_const(m, Type::scalar(Elem::I32), &d_hi);
+      pass_detail::new_const(m, Type::scalar(Elem::I32), &d_zero);
+  const auto [c_hi_op, c_hi] =
+      pass_detail::new_const(m, Type::scalar(Elem::I32), &d_hi);
 
   // Build full panel loop body region.
   const RegionId body_r{static_cast<uint32_t>(m.regions.size())};
   m.regions.emplace_back();
-  const ValueId iv = rp_add_value(m, Type::scalar(Elem::I32));
+  const ValueId iv = pass_detail::add_value(m, Type::scalar(Elem::I32));
   m.region(body_r).args.push_back(iv);
   std::vector<OpId> body_ops;
   emit_panel_ops(m, I, plan, plan.B_n, /*base_row=*/0, iv, body_ops);
-  body_ops.push_back(rp_add_op(m, OpKind::Yield, 0, {}, {}));
+  body_ops.push_back(pass_detail::add_op(m, OpKind::Yield, 0, {}, {}));
   m.region(body_r).ops = std::move(body_ops);
 
-  const OpId for_op =
-      rp_add_op(m, OpKind::For, 0, {c_lo, c_hi}, {}, 0, kForRowPanel, 0);
+  const OpId for_op = pass_detail::add_op(m, OpKind::For, 0, {c_lo, c_hi}, {},
+                                          0, kForRowPanel, 0);
   m.set_op_region(for_op, body_r, 1);
 
   std::vector<OpId> replacement{c_lo_op, c_hi_op, for_op};

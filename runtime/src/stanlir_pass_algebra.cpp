@@ -1839,8 +1839,9 @@ IndexRel compare_index(const Module& m, const FnInfo& I, const Op& a, int fa,
   return IndexRel::Unknown;
 }
 
-int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
+int forward_stores(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                   PassStats* st) {
+  const FnInfo& I = C.info(/*activity=*/true);
   Remap rm;
   int n = 0;
   for (OpId oi : I.ops) {
@@ -1926,8 +1927,9 @@ int forward_stores(Module& m, uint32_t fn_idx, PassStats* st) {
 // version, becomes Insert(base, i, v2). The inner Insert goes even when its
 // index may be out of range, provided nothing with an effect runs between
 // the two: the outer one then throws the same error.
-int elide_overwritten_stores(Module& m, uint32_t fn_idx, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx, false);
+int elide_overwritten_stores(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                             PassStats* st) {
+  const FnInfo& I = C.info(/*activity=*/false);
   vector<uint8_t> drop(m.num_ops(), 0);
   int n = 0;
   for (OpId oi : I.ops) {
@@ -1963,8 +1965,9 @@ int elide_overwritten_stores(Module& m, uint32_t fn_idx, PassStats* st) {
 
 // A chain of single-use Inserts with constant indices that writes every
 // element of its container becomes one Concat of the values that remain.
-int concat_full_extent_stores(Module& m, uint32_t fn_idx, PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx);
+int concat_full_extent_stores(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                              PassStats* st) {
+  const FnInfo& I = C.info(/*activity=*/true);
   vector<std::pair<OpId, OpId>>
       replace;  // tail op -> (concat op, reshape op or invalid)
   bool any_replace = false;
@@ -2068,10 +2071,10 @@ bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
 }
 }  // namespace pass_detail
 
-void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
-                              const PassOptions& opt, PassStats* stats) {
-  // One set of analyses serves each pass until one changes the IR.
-  AnalysisCache C(m, fn_idx);
+namespace pass_detail {
+int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                        const PassOptions& opt, PassStats* stats) {
+  int total = 0;
   for (int round = 0; round < 4; ++round) {
     int changed = 0;
     changed += C.changed(prove_no_throw(m, fn_idx, C, stats));
@@ -2082,14 +2085,25 @@ void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
       changed += C.changed(scalarize_uniform_vectors(m, fn_idx, C));
       const int dead = dead_code(m, fn_idx, C);
       if (stats) stats->ops_removed += dead;
+      changed += dead;
     }
     if (opt.licm) {
       const int up = C.changed(Licm(m, fn_idx, C).run());
       if (stats) stats->licm_hoisted += up;
       changed += up;
     }
+    total += changed;
     if (!changed) break;
   }
+  return total;
+}
+}  // namespace pass_detail
+
+void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
+                              const PassOptions& opt, PassStats* stats) {
+  // One set of analyses serves each pass until one changes the IR.
+  AnalysisCache C(m, fn_idx);
+  pass_detail::const_fold_and_licm(m, fn_idx, C, opt, stats);
 }
 
 void run_post_ad_passes(Module& m, uint32_t fn_idx) {
@@ -2229,8 +2243,9 @@ STANLI_ALG_NOINLINE ValueId emit_anchored_i32_const(
 // scalar Extract. Eliminates dead vector temporaries and their vector adjoint
 // buffers without changing evaluation order, bounds checks, or rounding.
 STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
+                                                AnalysisCache& C,
                                                 PassStats* st) {
-  const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+  const FnInfo& I = C.info(/*activity=*/false);
   const size_t n_orig_ops = m.num_ops();
   vector<std::pair<uint32_t, int64_t>> ok_cache, bad_cache;
   Remap rm;
@@ -2379,18 +2394,29 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
 #undef STANLI_ALG_NOINLINE
 }  // namespace
 
-void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
-                                     const PassOptions& opt, PassStats* stats) {
+namespace pass_detail {
+int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                               const PassOptions& opt, PassStats* stats) {
+  int total = 0;
   if (opt.store_forward) {
     for (int round = 0; round < 4; ++round) {
-      int changed = forward_stores(m, fn_idx, stats);
-      changed += elide_overwritten_stores(m, fn_idx, stats);
-      changed += concat_full_extent_stores(m, fn_idx, stats);
-      changed += scalarize_extracted_ops(m, fn_idx, stats);
+      int changed = C.changed(forward_stores(m, fn_idx, C, stats));
+      changed += C.changed(elide_overwritten_stores(m, fn_idx, C, stats));
+      changed += C.changed(concat_full_extent_stores(m, fn_idx, C, stats));
+      changed += C.changed(scalarize_extracted_ops(m, fn_idx, C, stats));
+      total += changed;
       if (!changed) break;
-      dead_code(m, fn_idx);
+      dead_code(m, fn_idx, C);
     }
   }
+  return total;
+}
+}  // namespace pass_detail
+
+void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
+                                     const PassOptions& opt, PassStats* stats) {
+  AnalysisCache C(m, fn_idx);
+  pass_detail::forward_stores_and_inplace(m, fn_idx, C, opt, stats);
 }
 
 }  // namespace ir

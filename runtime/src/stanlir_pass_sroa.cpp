@@ -146,9 +146,7 @@ bool match_iadd_sub_const(const Module& m, const FnInfo& I, ValueId v,
 // only when the logits are autodiff values.
 bool is_fwd_kernel(const Module& m, const Op& op, uint16_t opcode,
                    int n_in = 1) {
-  return op.kind == OpKind::CallKernel &&
-         (KernelCall)op.sub == KernelCall::Forward && op.n_in == n_in &&
-         op.n_out == 1 && op.n_regions == 0 && !(op.flags & kEffect) &&
+  return is_fwd_call(op, n_in, 1, /*no_regions=*/true, /*pure=*/true) &&
          m.site(op.site_id()).opcode == opcode;
 }
 bool is_f64_elem(const Module& m, ValueId v) {
@@ -1389,8 +1387,8 @@ std::optional<LocalShortLseMatch> find_local_short_lse(const Module& m,
 
 int hoist_simplex_log_extracts(Module& m, uint32_t fn_idx,
                                const vector<uint8_t>& rewritten_outers) {
-  const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
-  const FnInfo I_act = analyze(m, fn_idx, /*activity=*/true);
+  const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
+  const FnInfo& I_act = I;
   Remap log_rm;
   int hoisted_loops = 0;
   for (OpId li : I.ops) {
@@ -1699,12 +1697,12 @@ int hoist_simplex_log_extracts(Module& m, uint32_t fn_idx,
   return hoisted_loops;
 }
 
-int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
+int lower_local_short_lse_loops(Module& m, uint32_t fn_idx, AnalysisCache& C,
                                 const PassOptions& opt, int64_t min_k = 1) {
   int done = 0;
   vector<uint8_t> rewritten_outers(m.num_ops(), 0);
   for (int round = 0; round < 32; ++round) {
-    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const FnInfo& I = C.info(/*activity=*/false);
     const auto match = find_local_short_lse(m, I, min_k);
     if (!match) break;
     const LocalShortLseMatch& hit = *match;
@@ -1770,6 +1768,7 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
       erase_loop_slot(m, hit.drop_chain[di].first, hit.drop_chain[di].second,
                       /*erase_yield=*/di > 0);
     apply_remap(m, fn_idx, rm);
+    C.invalidate();
     if (hit.outer.v >= rewritten_outers.size())
       rewritten_outers.resize(hit.outer.v + 1, 0);
     rewritten_outers[hit.outer.v] = 1;
@@ -1777,19 +1776,22 @@ int lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
   }
   if (done > 0) {
     hoist_simplex_log_extracts(m, fn_idx, rewritten_outers);
-    pass_const_fold_and_licm(m, fn_idx, opt);
+    C.invalidate();
+    const_fold_and_licm(m, fn_idx, C, opt);
     if (opt.cse) pass_cse(m, fn_idx, opt);
-    pass_dce_and_cleanup(m, fn_idx);
+    C.invalidate();
+    dce_and_cleanup(m, fn_idx, C);
     mark_block_loops(m, fn_idx);
+    C.invalidate();
   }
   return done;
 }
 
 // Drop unread scalar Extract(Insert(base, idx, val), idx) in the same
 // non-pullback region: Insert already checked the identical index and length.
-STANLI_SROA_COLD int drop_dead_extract_after_insert(Module& m,
-                                                    uint32_t fn_idx) {
-  const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+STANLI_SROA_COLD int drop_dead_extract_after_insert(Module& m, uint32_t fn_idx,
+                                                    AnalysisCache& C) {
+  const FnInfo& I = C.info(/*activity=*/false);
   int done = 0;
   for (RegionId r : I.regions) {
     if (I.in_pullback[r.v]) continue;
@@ -1812,18 +1814,18 @@ STANLI_SROA_COLD int drop_dead_extract_after_insert(Module& m,
         ops.end());
     done += (int)(before - ops.size());
   }
-  return done;
+  return C.changed(done);
 }
 
 // Eliminate For-carried rank-1 F64 slots that are purely write-only (never
 // read inside or after the loop), keeping bounds guards for unproven Inserts.
 STANLI_SROA_COLD int drop_write_only_carried_slots(
-    Module& m, uint32_t fn_idx, vector<std::pair<int64_t, ValueId>>& guards,
-    vector<OpId>& guard_ops) {
+    Module& m, uint32_t fn_idx, AnalysisCache& C,
+    vector<std::pair<int64_t, ValueId>>& guards, vector<OpId>& guard_ops) {
   int done = 0;
   MarkSet member, drop_op;
   for (int round = 0; round < 32; ++round) {
-    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const FnInfo& I = C.info(/*activity=*/false);
     bool changed = false;
     for (OpId li : I.ops) {
       const Op loop = m.op(li);
@@ -1942,6 +1944,7 @@ STANLI_SROA_COLD int drop_write_only_carried_slots(
           if (rchanged) m.region(r).ops = std::move(kept);
         }
         erase_loop_slot(m, li, slot);
+        C.invalidate();
         changed = true;
         ++done;
         break;
@@ -2026,12 +2029,14 @@ STANLI_SROA_COLD ValueId emit_scalar_lane(Module& m, const FnInfo& I,
 //    law == 0 Sum) replaces the entire cluster with scalars and lets DCE/block
 //    planning clean up.
 STANLI_SROA_COLD int scalarize_short_concats(
-    Module& m, uint32_t fn_idx, vector<std::pair<int64_t, ValueId>>& guards,
-    vector<OpId>& guard_ops, bool* touched_cumsum) {
+    Module& m, uint32_t fn_idx, AnalysisCache& C,
+    vector<std::pair<int64_t, ValueId>>& guards, vector<OpId>& guard_ops,
+    bool* touched_cumsum) {
   int done = 0;
   // Pass 1: inline law == 0 Sum over short Concat of F64 scalars.
   {
-    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const FnInfo& I = C.info(/*activity=*/false);
+    bool any_changed = false;
     for (RegionId r : I.regions) {
       if (I.in_pullback[r.v]) continue;
       const vector<OpId> old = m.region(r).ops;
@@ -2062,12 +2067,16 @@ STANLI_SROA_COLD int scalarize_short_concats(
         }
         out.push_back(oi);
       }
-      if (changed) m.region(r).ops = std::move(out);
+      if (changed) {
+        m.region(r).ops = std::move(out);
+        any_changed = true;
+      }
     }
+    if (any_changed) C.invalidate();
   }
   // Pass 2: short 1D OP_CUMSUM + Concat -> scalars (one Concat per round).
   for (int round = 0; round < 16; ++round) {
-    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const FnInfo& I = C.info(/*activity=*/false);
     RegionId hit_r{};
     OpId hit_ci{};
     int64_t hit_K = 0;
@@ -2198,6 +2207,7 @@ STANLI_SROA_COLD int scalarize_short_concats(
     }
     m.region(hit_r).ops = std::move(out);
     apply_remap(m, fn_idx, rm);
+    C.invalidate();
     *touched_cumsum = true;
     ++done;
   }
@@ -2210,17 +2220,19 @@ STANLI_SROA_COLD int scalarize_short_concats(
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                             const PassOptions& opt,
                                             int64_t min_k) {
-  return lower_local_short_lse_loops(m, fn_idx, opt, min_k);
+  AnalysisCache C(m, fn_idx);
+  return lower_local_short_lse_loops(m, fn_idx, C, opt, min_k);
 }
 
-int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
-                            const PassOptions& opt) {
+namespace pass_detail {
+int sroa_small_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                       const PassOptions& opt) {
   if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   int done = 0;
   vector<std::pair<int64_t, ValueId>> guards;
   vector<OpId> guard_ops;
   for (int round = 0; round < 64; ++round) {
-    const FnInfo I = analyze(m, fn_idx, /*activity=*/false);
+    const FnInfo& I = C.info(/*activity=*/false);
     std::optional<Web> web;
     for (OpId li : I.ops) {
       const Op op = m.op(li);
@@ -2235,24 +2247,39 @@ int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
     guard_ops.insert(guard_ops.end(), rw.guard_ops_.begin(),
                      rw.guard_ops_.end());
     apply_remap(m, fn_idx, rm);
+    C.invalidate();
     ++done;
   }
   if (done > 0) {
     prepend_top_ops(m, fn_idx, guard_ops);
     if (opt.cse) pass_cse(m, fn_idx, opt);
-    pass_dce_and_cleanup(m, fn_idx);
+    C.invalidate();
+    dce_and_cleanup(m, fn_idx, C);
   }
-  done += lower_local_short_lse_loops(m, fn_idx, opt);
-  int extra = drop_dead_extract_after_insert(m, fn_idx);
+  done += lower_local_short_lse_loops(m, fn_idx, C, opt);
+  int extra = drop_dead_extract_after_insert(m, fn_idx, C);
   vector<OpId> post_guard_ops;
-  extra += drop_write_only_carried_slots(m, fn_idx, guards, post_guard_ops);
+  extra += drop_write_only_carried_slots(m, fn_idx, C, guards, post_guard_ops);
   bool touched_cumsum = false;
-  extra += scalarize_short_concats(m, fn_idx, guards, post_guard_ops,
+  extra += scalarize_short_concats(m, fn_idx, C, guards, post_guard_ops,
                                    &touched_cumsum);
-  prepend_top_ops(m, fn_idx, post_guard_ops);
-  if (extra > 0) pass_dce_and_cleanup(m, fn_idx);
-  if (touched_cumsum) mark_block_loops(m, fn_idx);
+  if (!post_guard_ops.empty()) {
+    prepend_top_ops(m, fn_idx, post_guard_ops);
+    C.invalidate();
+  }
+  if (extra > 0) dce_and_cleanup(m, fn_idx, C);
+  if (touched_cumsum) {
+    mark_block_loops(m, fn_idx);
+    C.invalidate();
+  }
   return done;
+}
+}  // namespace pass_detail
+
+int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
+                            const PassOptions& opt) {
+  AnalysisCache C(m, fn_idx);
+  return pass_detail::sroa_small_vectors(m, fn_idx, C, opt);
 }
 
 }  // namespace ir

@@ -9,6 +9,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include "stanlir_passes_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -258,11 +259,7 @@ class IrGlmFuser {
   bool is_var(ValueId v) const { return m_.type(v).has(ir::kStaticVar); }
   static bool is_fwd_kernel(const ir::Op& op, int n_in, int n_out,
                             bool no_regions = false, bool pure = false) {
-    return op.kind == OpKind::CallKernel &&
-           (KernelCall)op.sub == KernelCall::Forward &&
-           (n_in < 0 || op.n_in == n_in) && (n_out < 0 || op.n_out == n_out) &&
-           (!no_regions || op.n_regions == 0) &&
-           (!pure || (op.flags & ir::kEffect) == 0);
+    return ir::pass_detail::is_fwd_call(op, n_in, n_out, no_regions, pure);
   }
   bool try_glm_layout(const std::vector<int32_t>& idata, GlmLayout* out) const {
     try {

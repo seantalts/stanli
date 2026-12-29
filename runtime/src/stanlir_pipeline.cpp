@@ -59,7 +59,7 @@ class ModelPipeline {
     // preparation time and code size of copying loops.
     opt_.unswitch = !forward_only;
     if (forward_only) {
-      run_stanlir_passes(m_, fn_, opt_);
+      pass_detail::run_stanlir_passes_cached(m_, fn_, cache_, opt_);
       stage("stanlir_passes");
       pass_inline_stdlib_densities(m_, fn_, opt_);
       stage("inline_stdlib_densities");
@@ -114,8 +114,7 @@ class ModelPipeline {
   }
 
   void prove_no_throw_pass() {
-    pass_detail::AnalysisCache C(m_, fn_);
-    pass_detail::prove_no_throw(m_, fn_, C, nullptr);
+    pass_detail::prove_no_throw(m_, fn_, cache_, nullptr);
   }
 
   // 2. Prep-Data.
@@ -125,11 +124,14 @@ class ModelPipeline {
     prove_no_throw_pass();
     pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
                                               &prep_budget_);
+    cache_.invalidate();
     stage("loop_data_tables");
     if (hoist_and_spec()) {
+      cache_.invalidate();
       stage("loop_data_hoist_and_spec");
       pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
                                                 &prep_budget_);
+      cache_.invalidate();
       stage("loop_data_tables_post_hoist");
     }
   }
@@ -139,13 +141,18 @@ class ModelPipeline {
     // An unrolled loop of scalar density calls becomes one vector call
     // before the other passes merge or hoist parts of its trips.
     pass_reroll_densities(m_, fn_);
+    cache_.invalidate();
     stage("reroll_densities");
-    run_stanlir_passes(m_, fn_, opt_);
+    run_stanlir_passes_cached_step();
     stage("stanlir_passes");
-    if (fold_loop_target_terms()) stage("fold_loop_target_terms");
+    if (fold_loop_target_terms()) {
+      cache_.invalidate();
+      stage("fold_loop_target_terms");
+    }
     // An unrolled loop of scalar density calls adds its terms as the vector
     // call that the graph engine rerolled it into did.
     pass_sum_density_runs(m_, fn_);
+    cache_.invalidate();
     stage("sum_density_runs");
     // Before the GLM fusion, which then sees the whole-container ops of a
     // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
@@ -156,37 +163,47 @@ class ModelPipeline {
     // the vectorized short_lse_rows kernel (faster and matches Stan Math
     // log_sum_exp accuracy on ldaK2).
     if (pass_detail_lower_local_short_lse_loops(m_, fn_, opt_,
-                                                /*min_k=*/3) > 0)
+                                                /*min_k=*/3) > 0) {
+      cache_.invalidate();
       stage("local_short_lse_pre_vec");
+    }
     if (passes_.vectorize_for_interp) {
       pass_vectorize_for_interp(m_, fn_, nullptr, opt_.block_loops);
+      cache_.invalidate();
       stage("vectorize_for_interp");
       // Vectorization can expose binomial_lpmf(n, N, inv_logit(eta)) patterns
       // that were still loops when run_stanlir_passes ran.
       if (opt_.const_fold &&
-          pass_detail::rewrite_binomial_inv_logit(m_, fn_) > 0)
+          pass_detail::rewrite_binomial_inv_logit(m_, fn_, &cache_) > 0) {
+        cache_.invalidate();
         stage("rewrite_binomial_inv_logit");
+      }
     }
     // Before the GLM fusion, which would take the GLM calls that this
     // collapses, and before stdlib inlining, which turns the densities into
     // loops.
     if (passes_.unique_rows &&
-        pass_unique_rows(m_, fn_, passes_.unique_row_stats) > 0)
+        pass_unique_rows(m_, fn_, passes_.unique_row_stats) > 0) {
+      cache_.invalidate();
       stage("unique_rows");
+    }
     // The rows that pass_reroll_densities and the loop vectorizer batch from
     // the trips of a rating scale or partial credit model.
     const FuseGlmOptions glm = fuse_glm_options_from_env();
     if (glm.enabled) {
       pass_fuse_categorical_glm(m_, fn_);
-      stage("fuse_categorical_glm");
       pass_fuse_glm_gather(m_, fn_, glm);
+      cache_.invalidate();
+      stage("fuse_categorical_glm");
       stage("fuse_glm_gather");
     }
     pass_fuse_run_dots(m_, fn_, true);
+    cache_.invalidate();
     stage("fuse_run_dots");
     if (m_.functions[fn_].role == FunctionRole::LogProb &&
         pass_detail_row_panel_tile(m_, fn_) > 0) {
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
       stage("row_panel_tile");
     }
   }
@@ -194,13 +211,18 @@ class ModelPipeline {
   // 4. Stdlib-Inline. Returns the number of densities inlined.
   int stdlib_inline() {
     const int n_inlined = pass_inline_stdlib_densities(m_, fn_, opt_);
+    cache_.invalidate();
     stage("inline_stdlib_densities");
     if (n_inlined == 0) return 0;
     // Run prove_no_throw before hoist_and_spec drops passing data-only checks
     // so dominating check_* guards clear kMayThrow on OP_LCHOOSE/Lbeta.
     prove_no_throw_pass();
-    if (hoist_and_spec()) stage("loop_data_hoist_and_spec_post_stdlib");
-    pass_const_fold_and_licm(m_, fn_, opt_);
+    if (hoist_and_spec()) {
+      cache_.invalidate();
+      stage("loop_data_hoist_and_spec_post_stdlib");
+    }
+    const int post_licm_changes =
+        pass_detail::const_fold_and_licm(m_, fn_, cache_, opt_);
     // The inlined loops select on conditions that LICM has just moved out
     // of them, such as a range of a scalar parameter (von_mises_lpdf's
     // kappa >= 7.75). run_stanlir_passes unswitched the loops that existed
@@ -208,20 +230,23 @@ class ModelPipeline {
     // copy runs only the arm that its condition takes.
     if (opt_.unswitch && pass_unswitch_loops(m_, fn_, opt_, nullptr) > 0) {
       if (opt_.cse) pass_cse(m_, fn_, opt_);
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
       stage("unswitch_post_stdlib");
     }
     if (opt_.target_sums && m_.functions[fn_].role == FunctionRole::LogProb &&
         pass_sink_target_add_twosum(m_, fn_) > 0) {
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
       stage("sink_target_add_twosum");
     }
-    pass_dce_and_cleanup(m_, fn_);
+    if (post_licm_changes > 0) pass_detail::dce_and_cleanup(m_, fn_, cache_);
     stage("licm_post_stdlib_hoist");
     if (partition_data_selects()) {
       stage("partition_data_select_loops");
       pass_cse(m_, fn_, opt_);
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
       stage("cse_post_partition");
     }
     return n_inlined;
@@ -230,8 +255,10 @@ class ModelPipeline {
   // 4b. Small-Matrix. After the fixed point, whose fusions match the kernel
   // calls, and before the loop cleanup, which hoists the scalars.
   void small_matrix() {
-    if (pass_inline_small_matrix(m_, fn_, opt_) > 0)
+    if (pass_inline_small_matrix(m_, fn_, opt_) > 0) {
+      cache_.invalidate();
       stage("inline_small_matrix");
+    }
   }
 
   // 4c. SROA: a short vector that a trial loop carries becomes one carried
@@ -239,29 +266,39 @@ class ModelPipeline {
   // the GLM fusions, which match the categorical_logit calls that it
   // inlines, and before the loop cleanup.
   void sroa() {
-    if (pass_sroa_small_vectors(m_, fn_, opt_) > 0) stage("sroa_small_vectors");
+    if (pass_detail::sroa_small_vectors(m_, fn_, cache_, opt_) > 0)
+      stage("sroa_small_vectors");
   }
 
   // 5. Loop cleanup.
   void loop_cleanup(int n_inlined) {
     const int n_fused = pass_fuse_loops(m_, fn_, opt_, kFuseAll);
-    if (n_fused > 0) stage("fuse_elementwise_into_loops");
+    if (n_fused > 0) {
+      cache_.invalidate();
+      stage("fuse_elementwise_into_loops");
+    }
     if ((n_inlined > 0 || n_fused > 0) && fold_loop_target_terms()) {
       stage("fold_loop_target_terms_post_stdlib");
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
     }
     if (pass_guard_inv_target_loops(m_, fn_) > 0) {
       stage("guard_inv_target_loops");
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
     }
     if (pass_hoist_loop_inv_div(m_, fn_) > 0) {
       stage("hoist_loop_inv_div");
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
     }
-    if (pass_hoist_unary_past_gather(m_, fn_) > 0)
+    if (pass_hoist_unary_past_gather(m_, fn_) > 0) {
+      cache_.invalidate();
       stage("hoist_unary_past_gather");
+    }
     if (pass_lower_pow_int(m_, fn_) > 0) {
-      pass_dce_and_cleanup(m_, fn_);
+      cache_.invalidate();
+      pass_detail::dce_and_cleanup(m_, fn_, cache_);
       stage("lower_pow_int");
     }
     pass_gather_kernels(m_, fn_);
@@ -273,11 +310,16 @@ class ModelPipeline {
     if (pass_sparse_data_products(m_, fn_) > 0) stage("sparse_data_products");
   }
 
+  void run_stanlir_passes_cached_step() {
+    pass_detail::run_stanlir_passes_cached(m_, fn_, cache_, opt_);
+  }
+
   Module& m_;
   const uint32_t fn_;
   const ModelPasses& passes_;
   PassOptions opt_;
   pass_detail::PrepEvalBudget prep_budget_;
+  pass_detail::AnalysisCache cache_{m_, fn_};
 };
 
 }  // namespace

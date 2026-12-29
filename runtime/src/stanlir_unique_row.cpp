@@ -201,10 +201,7 @@ class UniqueRows {
   // A forward OP_MATVEC of a data matrix: its rows, columns and design.
   bool matvec(OpId d, int64_t* rows, int64_t* cols) const {
     const Op op = m_.op(d);
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward || op.n_in != 2 ||
-        op.n_out != 1 || op.n_regions != 0)
-      return false;
+    if (!pass_detail::is_fwd_call(op, 2, 1, /*no_regions=*/true)) return false;
     const KernelSite& s = m_.site(op.site_id());
     if (s.opcode != OP_MATVEC || s.idata.size() != 2) return false;
     *rows = s.idata[0];

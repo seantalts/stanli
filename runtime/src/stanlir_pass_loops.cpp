@@ -40,9 +40,6 @@ namespace ir {
 using namespace pass_detail;
 
 namespace {
-[[gnu::noinline]] ValueId lp_add_value(Module& m, Type t) {
-  return pass_detail::add_value(m, t);
-}
 struct ModuleSnapshot {
   Module& m;
   size_t n_types, n_ops, n_operands, n_pool, n_sites, n_regions;
@@ -64,14 +61,6 @@ struct ModuleSnapshot {
   }
 };
 
-template <typename Fn>
-void lp_for_each_region(Module& m, uint32_t fn_idx, Fn&& fn) {
-  vector<RegionId> regions;
-  walk_regions(m, m.functions[fn_idx].body,
-               [&](RegionId r) { regions.push_back(r); });
-  for (RegionId r : regions) fn(r);
-}
-
 struct OpReplacer {
   vector<vector<OpId>> replace;
   vector<uint8_t> has_replace;
@@ -85,7 +74,7 @@ struct OpReplacer {
     has_replace[oi] = 1;
   }
   void apply(Module& m, uint32_t fn_idx) const {
-    lp_for_each_region(m, fn_idx, [&](RegionId r) {
+    for_each_region(m, fn_idx, [&](RegionId r) {
       vector<OpId> ops;
       for (OpId oi : m.region(r).ops)
         if (oi.v >= has_replace.size() || !has_replace[oi.v])
@@ -96,21 +85,6 @@ struct OpReplacer {
     });
   }
 };
-
-void lp_splice_before_in_regions(Module& m, uint32_t fn_idx,
-                                 const vector<vector<OpId>>& before,
-                                 const vector<uint8_t>* drop = nullptr) {
-  lp_for_each_region(m, fn_idx, [&](RegionId r) {
-    vector<OpId> out;
-    for (OpId oi : m.region(r).ops) {
-      if (drop && oi.v < drop->size() && (*drop)[oi.v]) continue;
-      if (oi.v < before.size() && !before[oi.v].empty())
-        out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
-      out.push_back(oi);
-    }
-    m.region(r).ops = std::move(out);
-  });
-}
 
 #if defined(__clang__)
 #define LC_COLD_SIZE __attribute__((minsize))
@@ -189,37 +163,8 @@ struct ValSpan {
 [[gnu::noinline]] OpId lp_add_op(Module& m, OpKind kind, uint16_t sub,
                                  ValSpan ins, ValSpan outs, uint32_t aux = 0,
                                  uint8_t law = 0, uint8_t flags = 0) {
-  Op op;
-  op.kind = kind;
-  op.sub = sub;
-  op.law = law;
-  op.flags = flags;
-  op.aux = aux;
-  op.n_in = (uint16_t)ins.n;
-  op.n_out = (uint16_t)outs.n;
-  op.first_in = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), ins.data(), ins.data() + ins.n);
-  op.first_out = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), outs.data(), outs.data() + outs.n);
-  return m.add_op(op);
-}
-[[gnu::noinline]] OpId lp_const_op_for(Module& m, ValueId y, const double* x) {
-  return const_op_for(m, y, x);
-}
-[[gnu::noinline]] std::pair<OpId, ValueId> lp_new_const(Module& m, Type t,
-                                                        const double* x) {
-  return new_const(m, t, x);
-}
-[[gnu::noinline]] uint32_t lp_push_site(Module& m, KernelSite s) {
-  const uint32_t id = (uint32_t)m.sites.size();
-  m.sites.push_back(std::move(s));
-  return id;
-}
-[[gnu::noinline]] ValueId lp_emit_const(Module& m, std::vector<OpId>& out,
-                                        Type t, const double* x) {
-  const auto c = lp_new_const(m, t, x);
-  out.push_back(c.first);
-  return c.second;
+  return add_op_span(m, kind, sub, ins.data(), ins.n, outs.data(), outs.n, aux,
+                     law, flags);
 }
 inline bool lp_is_i32_scalar(const Module& m, ValueId v) {
   return m.type(v).elem == Elem::I32 && len(m, v) == 1;
@@ -244,14 +189,14 @@ inline bool lp_eval_cmp(CmpOp op, double u, double w, bool* ok) {
   vector<ValueId> out;
   out.reserve((size_t)loop.n_out);
   for (int k = 0; k < loop.n_out; ++k)
-    out.push_back(lp_add_value(m, m.type(m.out(loop, k))));
+    out.push_back(add_value(m, m.type(m.out(loop, k))));
   return out;
 }
 [[gnu::noinline]] ValueId lp_emit_val_op(Module& m, std::vector<OpId>& out,
                                          OpKind kind, uint16_t sub, ValSpan ins,
                                          Type ot, uint32_t aux = 0,
                                          uint8_t law = 0, uint8_t flags = 0) {
-  const ValueId y = lp_add_value(m, ot);
+  const ValueId y = add_value(m, ot);
   out.push_back(lp_add_op(m, kind, sub, ins, {&y, 1}, aux, law, flags));
   return y;
 }
@@ -286,12 +231,12 @@ inline bool lp_is_unit_affine(const Module& m, const FnInfo& I, const Op& op,
 }
 [[gnu::noinline]] std::pair<OpId, ValueId> lp_new_i32(Module& m, int64_t val) {
   const double d = static_cast<double>(val);
-  return lp_new_const(m, Type::scalar(Elem::I32), &d);
+  return new_const(m, Type::scalar(Elem::I32), &d);
 }
 [[gnu::noinline]] ValueId lp_emit_i32(Module& m, std::vector<OpId>& out,
                                       int64_t val) {
   const double d = static_cast<double>(val);
-  return lp_emit_const(m, out, Type::scalar(Elem::I32), &d);
+  return emit_const(m, out, Type::scalar(Elem::I32), &d);
 }
 [[gnu::noinline]] ValueId lp_emit_bin_i32(Module& m, std::vector<OpId>& out,
                                           BinaryOp bop, ValueId a, ValueId b) {
@@ -385,7 +330,7 @@ inline bool lp_same_elem_meta(const Op& a, const Op& b) {
                                               const vector<ValueId>& ins,
                                               Type ot, uint8_t law = 0,
                                               uint8_t flags = 0) {
-  const uint32_t sid = lp_push_site(m, std::move(s));
+  const uint32_t sid = push_site(m, std::move(s));
   return lp_emit_val_op(m, out, OpKind::CallKernel, sub, ins, ot, sid, law,
                         flags);
 }
@@ -560,9 +505,8 @@ inline bool lp_is_plain_density(const KernelSite& s, uint16_t opcode,
                                               int64_t dyn_total,
                                               ValueId dyn_base, Elem e,
                                               const double* ptr, Type out_t) {
-  if (!tiled) return lp_emit_const(m, out, out_t, ptr);
-  const ValueId all_c =
-      lp_emit_const(m, pre_ops, lp_vec_type(dyn_total, e), ptr);
+  if (!tiled) return emit_const(m, out, out_t, ptr);
+  const ValueId all_c = emit_const(m, pre_ops, lp_vec_type(dyn_total, e), ptr);
   return lp_emit_val_op(m, out, OpKind::Gather, 0, {all_c, dyn_base}, out_t, 0,
                         kGatherRun);
 }
@@ -657,8 +601,8 @@ struct DenseUniformMap {
   if (!g.valid()) {
     if (!zero_index.valid()) {
       const vector<double> zeros((size_t)width, 0.0);
-      zero_index = lp_emit_const(m, idx_out, lp_vec_type(width, Elem::I32),
-                                 zeros.data());
+      zero_index =
+          emit_const(m, idx_out, lp_vec_type(width, Elem::I32), zeros.data());
     }
     const Type gt = lp_vec_type(width, dst_t.elem, dst_t.flags);
     g = lp_emit_val_op(m, out, OpKind::Gather, 0, {v, zero_index}, gt);
@@ -826,7 +770,7 @@ int lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
     } else {
       continue;
     }
-    lp_push_site(m, std::move(s));
+    push_site(m, std::move(s));
     Op w = op;
     w.kind = OpKind::CallKernel;
     w.sub = (uint16_t)KernelCall::Forward;
@@ -1018,7 +962,7 @@ LP_NOINLINE bool emit_interleaved_chains(
       return lp_vec_type(n, e, (uint8_t)(flags & kStaticVar));
     };
     auto index_const = [&](const vector<double>& x) {
-      return lp_emit_const(m, emitted, lp_vec_type(n, Elem::I32), x.data());
+      return emit_const(m, emitted, lp_vec_type(n, Elem::I32), x.data());
     };
     DenseValueIdMap lv, wide;
     auto shared = [&](ValueId v, bool lane_op, ValueId* w) {
@@ -1690,7 +1634,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         const Elem e = m.type(v).elem;
         if (is_uniform) {
           *out = materialized[v.v] =
-              lp_emit_const(m, hoisted, Type::scalar(e), span_ptr);
+              emit_const(m, hoisted, Type::scalar(e), span_ptr);
           return true;
         }
         const ValueId val =
@@ -1707,9 +1651,9 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         return lp_vec_type(tile_len * w, like.elem,
                            (uint8_t)(like.flags & kStaticVar));
       };
-      auto emit_const = [&](const vector<double>& x, Elem e) {
-        return lp_emit_const(m, hoisted, lp_vec_type((int64_t)x.size(), e),
-                             x.data());
+      auto emit_const_vec = [&](const vector<double>& x, Elem e) {
+        return pass_detail::emit_const(
+            m, hoisted, lp_vec_type((int64_t)x.size(), e), x.data());
       };
       RowEmitter re{m, tile_len,
                     [&](OpKind kind, uint16_t sub, const vector<ValueId>& ins,
@@ -1718,8 +1662,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                                             law, flags);
                     },
                     [&](const vector<int32_t>& idx) {
-                      return emit_const(vector<double>(idx.begin(), idx.end()),
-                                        Elem::I32);
+                      return emit_const_vec(
+                          vector<double>(idx.begin(), idx.end()), Elem::I32);
                     }};
       // Rows that an unrolled inner loop filled, column-major: the lanes of
       // its elements end to end, so element k of row r is at k * tile_len + r.
@@ -2205,8 +2149,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             }
             if (!composed.empty()) {
               const ValueId c =
-                  lp_emit_const(m, emitted, lp_vec_type(tile_len, Elem::I32),
-                                composed.data());
+                  emit_const(m, emitted, lp_vec_type(tile_len, Elem::I32),
+                             composed.data());
               vec[out0.v] =
                   emit_gather_lane(src, c, 0, lp_sflags(m, src), true);
               return true;
@@ -2499,7 +2443,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
             const uint8_t sflags = lp_sflags(m, vv);
             const Type vt = lp_vec_type(trip, slot_t.elem, sflags);
             const ValueId src = lp_emit_reshape_if(m, emitted, vv, vt);
-            const ValueId ic = lp_emit_const(
+            const ValueId ic = emit_const(
                 m, emitted, lp_vec_type(trip, Elem::I32), inv_perm.data());
             const ValueId g =
                 lp_emit_val_op(m, emitted, OpKind::Gather, 0, {src, ic}, vt);
@@ -2518,7 +2462,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                 if (count != 1.0)
                   term = lp_emit_val_op(
                       m, emitted, OpKind::Binary, (uint16_t)BinaryOp::Mul,
-                      {t, lp_emit_const(m, emitted, Type::scalar(), &count)},
+                      {t, emit_const(m, emitted, Type::scalar(), &count)},
                       m.type(t));
                 emitted.push_back(lp_add_op(m, OpKind::TargetAdd, 0, {term}, {},
                                             0, 0, op.flags));
@@ -2542,8 +2486,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
               if (rebind(elem_site, elem_site.opcode, d.variant, d.lens, 1,
                          &s)) {
                 s.unit_seed = orig_site.unit_seed;
-                const uint32_t sid = lp_push_site(m, std::move(s));
-                const ValueId lp = lp_add_value(m, m.type(d.out));
+                const uint32_t sid = push_site(m, std::move(s));
+                const ValueId lp = add_value(m, m.type(d.out));
                 emitted[d.at] =
                     lp_add_op(m, OpKind::CallKernel, dop.sub, ins_of(m, dop),
                               {lp}, sid, dop.law, dop.flags);
@@ -2668,7 +2612,7 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
                            dummy_slots, dummy_il, shared_uniform) &&
                 emit_tails();
       } else {
-        const ValueId tile_iv = lp_add_value(m, Type::scalar(Elem::I32));
+        const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
         const ValueId c_step = lp_emit_i32(m, pre_ops, tile_n);
         const ValueId tile_base =
             lp_emit_bin_i32(m, loop_ops, BinaryOp::IMul, tile_iv, c_step);
@@ -2871,7 +2815,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
       if (equal) return col[0];
       const Elem elem = m.type(col[0]).elem;
       if (consts)
-        return lp_emit_const(m, emitted, lp_vec_type(n, elem), xs.data());
+        return emit_const(m, emitted, lp_vec_type(n, elem), xs.data());
       if (depth < 16) {
         Op op0, opl;
         if (lp_def_op(m, I, col[0], &op0) && lp_is_elem_kind(op0.kind) &&
@@ -2956,7 +2900,7 @@ int reroll_add_chains(Module& m, uint32_t fn_idx) {
     ++n_chains;
   }
   if (!n_chains) return 0;
-  lp_splice_before_in_regions(m, fn_idx, before, &drop);
+  splice_before_in_regions(m, fn_idx, before, &drop);
   return n_chains;
 }
 
@@ -3052,14 +2996,14 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
       for (int64_t e = 0; e < n; ++e)
         idx[(size_t)e] = remap_slot[(size_t)slot_of[(size_t)e]];
       const ValueId u =
-          lp_add_value(m, lp_vec_type(d, Elem::F64, m.type(c).flags));
-      const OpId uc = lp_const_op_for(m, u, uniq.data());
-      const ValueId s = lp_add_value(m, lp_vec_type(d, Elem::F64, yt.flags));
+          add_value(m, lp_vec_type(d, Elem::F64, m.type(c).flags));
+      const OpId uc = const_op_for(m, u, uniq.data());
+      const ValueId s = add_value(m, lp_vec_type(d, Elem::F64, yt.flags));
       vector<ValueId> ins = ins_of(m, op);
       ins[(size_t)c_at] = u;
       const OpId small = lp_add_op(m, OpKind::Binary, op.sub, ins, {s}, op.aux,
                                    op.law, op.flags);
-      const auto ic = lp_new_const(m, lp_vec_type(n, Elem::I32), idx.data());
+      const auto ic = new_const(m, lp_vec_type(n, Elem::I32), idx.data());
       // The op itself becomes the Gather, so that its output keeps its id.
       Op g = op;
       g.kind = OpKind::Gather;
@@ -3383,14 +3327,14 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
         lp_emit_bin_i32(m, then_ops, BinaryOp::IDiv, span_m_b, c_b);
 
     // Tile loop body (t = 0 .. q inclusive).
-    const ValueId tile_iv = lp_add_value(m, Type::scalar(Elem::I32));
+    const ValueId tile_iv = add_value(m, Type::scalar(Elem::I32));
     vector<ValueId> tile_body_args = {tile_iv};
     vector<ValueId> tile_inits;
     vector<ValueId> tile_outs = lp_new_outs_like(m, loop);
     for (int k = 0; k < loop.n_out; ++k) {
       const ValueId init_v = m.in(loop, k + 2);
       tile_body_args.push_back(
-          lp_add_value(m, lp_scalar_type(Elem::F64, lp_sflags(m, init_v))));
+          add_value(m, lp_scalar_type(Elem::F64, lp_sflags(m, init_v))));
       tile_inits.push_back(init_v);
     }
     vector<OpId> tile_ops;
@@ -3935,7 +3879,7 @@ ValueId RowEmitter::elementwise(const Op& o, const vector<ValueId>& ins,
 ValueId RowEmitter::call(const Op& o, KernelSite site,
                          const vector<ValueId>& ins, Type out) {
   const bool throws = site.may_throw;
-  lp_push_site(m, std::move(site));
+  push_site(m, std::move(site));
   return op(OpKind::CallKernel, o.sub, ins, out, (uint32_t)m.sites.size() - 1,
             o.law, (uint8_t)(throws ? o.flags : o.flags & ~kMayThrow));
 }
@@ -4004,7 +3948,7 @@ OpId clone_op(Module& m, OpId oi, DenseValueMap& vmap) {
   for (ValueId& v : ins) v = map(v);
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m.out(op, k);
-    const ValueId ny = lp_add_value(m, m.type(y));
+    const ValueId ny = add_value(m, m.type(y));
     vmap[y.v] = ny;
     outs.push_back(ny);
   }
@@ -4033,7 +3977,7 @@ namespace {
 // site for each kernel call. Values defined outside `src` stay as they are.
 void clone_region(Module& m, RegionId src, RegionId dst, DenseValueMap& vmap) {
   for (ValueId a : m.region(src).args) {
-    const ValueId na = lp_add_value(m, m.type(a));
+    const ValueId na = add_value(m, m.type(a));
     vmap[a.v] = na;
     m.region(dst).args.push_back(na);
   }
@@ -4056,7 +4000,7 @@ void peel_trips(Module& m, const FnInfo& J, OpId oi, int64_t lo, int64_t hi) {
   vector<OpId> before;
   const auto make_ins = [&](int64_t t) {
     const double x = (double)t;
-    const ValueId c = lp_emit_const(m, before, tb, &x);
+    const ValueId c = emit_const(m, before, tb, &x);
     vector<ValueId> ins{c, c};
     ins.insert(ins.end(), carried.begin(), carried.end());
     return ins;
@@ -4313,7 +4257,7 @@ int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
   if (!fused) return 0;
   drop.resize(m.num_ops(), 0);
   drop_ops(m, fn_idx, drop);
-  if (any_before) lp_splice_before_in_regions(m, fn_idx, before);
+  if (any_before) splice_before_in_regions(m, fn_idx, before);
   if (stats) stats->dots_fused += fused;
   return fused;
 }
@@ -4548,7 +4492,7 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
       if (!ok) continue;
       if (!last_fv.valid() || last_R != ctx.R || last_fb != fb) {
         std::vector<double> vals((size_t)ctx.R, p[0]);
-        const auto c = lp_new_const(m, Type::vec((int32_t)ctx.R), vals.data());
+        const auto c = new_const(m, Type::vec((int32_t)ctx.R), vals.data());
         wb.pre_ops.push_back(c.first);
         last_fv = c.second;
         last_R = ctx.R;
@@ -4660,7 +4604,7 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
     vector<ValueId> loop_outs = outs_of(m, loop);
     for (uint32_t arm = 0; arm < 2; ++arm) {
       const double x = arm == 0 ? 1.0 : 0.0;
-      const auto [cop, c] = lp_new_const(m, m.type(cond), &x);
+      const auto [cop, c] = new_const(m, m.type(cond), &x);
       DenseValueMap vmap;
       vmap.set(cond.v, c);
       const OpId copy = clone_op(m, li, vmap);
@@ -4670,7 +4614,7 @@ int unswitch_round(Module& m, uint32_t fn_idx, int64_t* budget) {
           cop, copy, lp_add_op(m, OpKind::Yield, 0, ys, {})};
     }
     vector<ValueId> outs;
-    for (ValueId y : loop_outs) outs.push_back(lp_add_value(m, m.type(y)));
+    for (ValueId y : loop_outs) outs.push_back(add_value(m, m.type(y)));
     const OpId branch = lp_add_op(m, OpKind::If, 0, {cond}, outs);
     m.set_op_region(branch, arms, 2);
     // At once: a loop around this one may be copied later in this round,
@@ -5233,7 +5177,7 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
     const OpId call_oi =
         lp_add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward,
                   {x, sq_alpha, sq_rho, diag_val}, {m.out(tail, 0)},
-                  lp_push_site(m, std::move(s)));
+                  push_site(m, std::move(s)));
     vector<OpId> new_pops;
     new_pops.reserve(m.region(parent_reg).ops.size());
     for (OpId po : m.region(parent_reg).ops)
@@ -5306,7 +5250,7 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
     if (for_bounds(m, I, loop, &lo, &hi)) {
       if (hi <= lo) continue;  // no trip or one already
       const double one = (double)lo;
-      const auto c = lp_new_const(m, m.type(m.in(loop, 0)), &one);
+      const auto c = new_const(m, m.type(m.in(loop, 0)), &one);
       vector<ValueId> ins = ins_of(m, loop);
       ins[0] = ins[1] = c.second;
       set_ins(m, oi, ins);
@@ -5672,7 +5616,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
           // Fold affine index expressions (p_iv + k) / (p_iv - k) directly
           // against `c_iv + (p_lo - c_lo)` so unit-stride Extracts keep the
           // bare consumer induction variable `c_iv` instead of `(c_iv+1)-1`.
-          shifted_v = lp_add_value(m, Type::scalar(Elem::I32));
+          shifted_v = add_value(m, Type::scalar(Elem::I32));
           vmap[p_iv.v] = shifted_v;
         }
         for (size_t j = 0; j + 1 < p_body_ops.size(); ++j) {
@@ -6109,7 +6053,7 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
             nv = ko.kind == OpKind::Extract ? m.in(ko, 0)
                  : ko.kind == OpKind::Const
                      ? (vm[nv.v] =
-                            lp_emit_const(m, pre, m.type(nv), &m.pool[ko.aux]))
+                            emit_const(m, pre, m.type(nv), &m.pool[ko.aux]))
                      : self(self, kd);
           }
           av |= len(m, nv) == ftrip;
