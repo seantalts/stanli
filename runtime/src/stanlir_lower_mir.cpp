@@ -12880,10 +12880,10 @@ Val Lowerer::call(const Expr& e) {
         b_.constant_i32(0), b_.constant_i32((int32_t)(n - 1)),
         {b_.constant_vec(vector<double>((size_t)n, 0.0))},
         [&](ValueId k, const vector<ValueId>& cur) {
-          const ValueId r1 = b_.extract(rv, {k});
-          const ValueId c1 = b_.extract(cv, {k});
-          b_.check_index(r1, mat.rows, "zip_index row index");
-          b_.check_index(c1, mat.cols, "zip_index col index");
+          const ValueId r1 = b_.check_index(b_.extract(rv, {k}), mat.rows,
+                                            "zip_index row index");
+          const ValueId c1 = b_.check_index(b_.extract(cv, {k}), mat.cols,
+                                            "zip_index col index");
           const ValueId r0 = b_.binary(BinaryOp::ISub, r1, one);
           const ValueId c0 = b_.binary(BinaryOp::ISub, c1, one);
           const ValueId flat = b_.binary(

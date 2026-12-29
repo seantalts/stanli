@@ -2926,7 +2926,7 @@ void test_unified_loop_data_eval() {
           b.for_loop(b.constant_i32(-10), b.constant_i32(9), {},
                      [&](ValueId iv, const std::vector<ValueId>&) {
                        const ValueId idx = b.emit1(
-                           OpKind::Binary, (uint16_t)BinaryOp::Add, {iv, ten},
+                           OpKind::Binary, (uint16_t)BinaryOp::IAdd, {iv, ten},
                            Type::scalar(Elem::I32), 0, 0, 0u);
                        const ValueId yi = b.emit1(OpKind::Extract, 0, {y, idx},
                                                   Type::scalar(), 0, 0, 0u);

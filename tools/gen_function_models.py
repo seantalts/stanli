@@ -274,6 +274,15 @@ def render(stanc_path=None):
             "exercise front-door complex desugaring on interpreter and JIT "
             "against CmdStan and finite differences"
         )
+    for name in ("modulus", "symmetrize_from_lower_tri"):
+        focused[name] = (
+            "tests/test_stanlir_lower.cpp (parity_builtins_source) exercises "
+            "interp and native JIT lowering including error checks and pullbacks"
+        )
+    focused["solve_lyapunov"] = (
+        "tests/test_lyapunov.cpp exercises real Bartels-Stewart OP_SOLVE_LYAPUNOV "
+        "on interp and native JIT including pullbacks, edge cases, and error checks"
+    )
     missing = (candidates - covered - signature_names() - set(refusals)
                - set(focused))
     if missing:

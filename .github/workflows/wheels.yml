@@ -565,11 +565,16 @@ jobs:
           if [ -n "${CC:-}" ] && [ -n "${CXX:-}" ]; then
             compiler_args+=("-DCMAKE_C_COMPILER=$CC" "-DCMAKE_CXX_COMPILER=$CXX")
           fi
+          sig_args=()
+          if [ "$(uname -s)" = Linux ]; then
+            sig_args+=("-DSTANLI_REQUIRE_SIGNATURE_CHECKS=ON")
+          fi
           cmake -B build-rel -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DSTANLI_DEBUG_SWITCHES=OFF \
             -DSTANLI_ENABLE_JIT=ON \
             "${compiler_args[@]}" \
+            "${sig_args[@]}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DSTANLI_EMBED_STANC=ON
@@ -1786,6 +1791,7 @@ jobs:
         env:
           _R_CHECK_FORCE_SUGGESTS_: 'false'
           STANLI_REQUIRE_RUNTIME: '1'
+          STANLI_REQUIRE_JS: '1'
           STANLI_TEST_INVERT_FILTER: >-
             ${{ (github.event_name != 'pull_request' || needs.changes.outputs.r_changed == 'true')
                 && 'bayesplot|bridgesampling|loo|posterior-ecosystem|ecosystem-registration|stanfit'
@@ -1796,6 +1802,8 @@ jobs:
 
       - name: Bundled portable compiler through V8 and the current runtime
         working-directory: r
+        env:
+          STANLI_REQUIRE_JS: '1'
         run: |
           current_library="$PWD/../r-current-library"
           mkdir -p "$current_library"

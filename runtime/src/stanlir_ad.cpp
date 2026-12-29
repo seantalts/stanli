@@ -3226,7 +3226,8 @@ void ReverseAd::gen_reduce_for(const ReduceLoop& rl, ValueMap& map) {
   for (OpId boi : ops) {
     const Op x = m_.op(boi);
     if (red[boi.v] || x.kind == OpKind::Yield || x.kind == OpKind::If) continue;
-    if (x.kind == OpKind::CheckIndex) {
+    if (x.kind == OpKind::CheckIndex &&
+        m_.type(pv(map, m_.in(x, 0))).elem == m_.type(m_.out(x)).elem) {
       map.set(m_.out(x).v, pv(map, m_.in(x, 0)));
       continue;
     }
@@ -3447,7 +3448,8 @@ void ReverseAd::gen_region(RegionId r, const std::vector<Transfer>& transfers,
   for (OpId oi : std::vector<OpId>(m_.region(r).ops)) {
     const Op op = m_.op(oi);
     if (op.n_out != 1 || !remat_[m_.out(op).v]) continue;
-    if (op.kind == OpKind::CheckIndex) {
+    if (op.kind == OpKind::CheckIndex &&
+        m_.type(pv(map, m_.in(op, 0))).elem == m_.type(m_.out(op)).elem) {
       map.set(m_.out(op).v, pv(map, m_.in(op, 0)));
       continue;
     }
