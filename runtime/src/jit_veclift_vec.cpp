@@ -267,8 +267,27 @@ struct VecGen {
     body();
     b().set_block(cont);
   }
+  void comp_base(ValueId d, bool comp, int64_t n, Value& eb, mj::MemTag& etag) {
+    const int64_t eoff = comp ? e.comp_off(d) : -1;
+    eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
+    etag = eoff >= 0 ? e.arun(eoff / 8, n) : mj::MemTag{};
+  }
   Value cnst_of(Type ty, double c) {
     return ty == Type::F64V ? b().splat(e.cf(c)) : e.cf(c);
+  }
+  std::vector<Value> fold_scalar_loop(
+      Value cb, mj::MemTag dt, Value eb, mj::MemTag et, int64_t n,
+      FunctionRef<void(Value k, Value& c, Value& ee, bool has_comp)> step) {
+    std::vector<Value> init{b().load(Type::F64, cb, 0, dt)};
+    if (eb.valid()) init.push_back(b().load(Type::F64, eb, 0, et));
+    const std::vector<Value> r =
+        loop(ci(n), init, [&](Value k, std::vector<Value>& cc) {
+          Value dummy{};
+          step(k, cc[0], eb.valid() ? cc[1] : dummy, eb.valid());
+        });
+    b().store(r[0], cb, 0, dt);
+    if (eb.valid()) b().store(r[1], eb, 0, et);
+    return r;
   }
 
   // --- ops ------------------------------------------------------------------
@@ -657,9 +676,9 @@ struct VecGen {
     const bool run = (op.law & kGatherRun) != 0;
     if (run && n_idx != 1) return false;
     if (!run && ls != 1 && ls < n_idx) return false;
-    const int64_t eoff = comp ? e.comp_off(d) : -1;
-    const Value eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
-    const mj::MemTag etag = eoff >= 0 ? e.arun(eoff / 8, size) : mj::MemTag{};
+    Value eb;
+    mj::MemTag etag;
+    comp_base(d, comp, size, eb, etag);
     const mj::MemTag dtag = ct(d, size);
     in_mem(s);
     in_mem(idx);
@@ -720,10 +739,10 @@ struct VecGen {
     in_mem(idx);
     const Value cb = aaddr(e.coff(dst)), sb = vaddr(e.voff(src)),
                 ib = vaddr(e.voff(idx));
-    const int64_t eoff = comp ? e.comp_off(dst) : -1;
-    const Value eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
+    Value eb;
+    mj::MemTag etag;
+    comp_base(dst, comp, ld, eb, etag);
     const mj::MemTag dtag = ct(dst, ld);
-    const mj::MemTag etag = eoff >= 0 ? e.arun(eoff / 8, ld) : mj::MemTag{};
     loop(n_idx, [&](Value n) {
       const Value i =
           e.checked_index_val(b().load_idx(Type::F64, ib, n, 3, vt(idx)), size);
@@ -766,11 +785,11 @@ struct VecGen {
       return true;
     }
     const Value cb = aaddr(e.coff(d));
-    const int64_t eoff = comp ? e.comp_off(d) : -1;
-    const Value eb = eoff >= 0 ? b().add(e.A_, ci(eoff)) : Value{};
     const int64_t dn = ld == 1 ? 1 : len;
+    Value eb;
+    mj::MemTag et;
+    comp_base(d, comp, dn, eb, et);
     const mj::MemTag dt = ct(d, dn);
-    const mj::MemTag et = eoff >= 0 ? e.arun(eoff / 8, dn) : mj::MemTag{};
     if (!comp && len == 1) {
       const Value cv = lc == 1 ? c0 : b().load(Type::F64, ccb, 0, vt(c, 1));
       const Value old = b().load(Type::F64, cb, 0, dt);
@@ -780,22 +799,18 @@ struct VecGen {
       return true;
     }
     if (ld == 1) {
-      std::vector<Value> init{b().load(Type::F64, cb, 0, dt)};
-      if (eb.valid()) init.push_back(b().load(Type::F64, eb, 0, et));
-      const std::vector<Value> r =
-          loop(ci(len), init, [&](Value k, std::vector<Value>& cc) {
-            const Value tk = take(load_c(k)), x = load_s(k);
-            if (eb.valid()) {
-              Value nc = cc[0], ne = cc[1];
-              e.fold_add(nc, ne, x);
-              cc[0] = b().select(tk, nc, cc[0]);
-              cc[1] = b().select(tk, ne, cc[1]);
-            } else {
-              cc[0] = b().select(tk, b().add(cc[0], x), cc[0]);
-            }
-          });
-      b().store(r[0], cb, 0, dt);
-      if (eb.valid()) b().store(r[1], eb, 0, et);
+      fold_scalar_loop(cb, dt, eb, et, len,
+                       [&](Value k, Value& c0_acc, Value& e0, bool hc) {
+                         const Value tk = take(load_c(k)), x = load_s(k);
+                         if (hc) {
+                           Value nc = c0_acc, ne = e0;
+                           e.fold_add(nc, ne, x);
+                           c0_acc = b().select(tk, nc, c0_acc);
+                           e0 = b().select(tk, ne, e0);
+                         } else {
+                           c0_acc = b().select(tk, b().add(c0_acc, x), c0_acc);
+                         }
+                       });
       wrote_adj();
       return true;
     }
@@ -829,19 +844,70 @@ struct VecGen {
     e.code_.adj_rules.push_back(std::move(r));
     if (checked) e.check_rc(rc);
   }
-  void fill_fold_cell(ValueId d, int64_t& c, int64_t& ce) {
-    c = e.coff(d);
-    const int64_t eb = e.comp_off(d);  // bytes, or -1
-    ce = eb < 0 ? -1 : eb / 8;
+  void fill_rule_cell(AdjRuleSlot& r, int side, ValueId d, bool comp) {
+    int64_t* const cells[3] = {&r.ca, &r.cb, &r.cc};
+    int64_t* const comps[3] = {&r.ea, &r.eb, &r.ec};
+    *cells[side] = e.coff(d);
+    if (comp) {
+      const int64_t eb = e.comp_off(d);  // bytes, or -1
+      *comps[side] = eb < 0 ? -1 : eb / 8;
+    }
   }
-  void fill_log_mix_rule(AdjRuleSlot& r, const Op& op, int first_in) {
-    const auto st = [&](int k) { return (uint8_t)(e.L(e.in(op, k)) != 1); };
-    r.va = e.voff(e.in(op, first_in));
-    r.vb = e.voff(e.in(op, first_in + 1));
-    r.vc = e.voff(e.in(op, first_in + 2));
-    r.sa = st(first_in);
-    r.sb = st(first_in + 1);
-    r.sc = st(first_in + 2);
+  // Checks active side cells (sides 0..n_sides-1) using op.aux bits 16..18 and
+  // fills AdjRuleSlot cells (and compensation cells when comp).
+  bool pack_rule_cells(AdjRuleSlot& r, const Op& op, int n_sides, bool comp,
+                       bool throw_missing) {
+    for (int k = 0; k < n_sides; ++k) {
+      if (!((op.aux >> (16 + k)) & 1u)) continue;
+      const ValueId d = e.in(op, k);
+      if (!e.has_cell(d)) return throw_missing ? throw_no_cell() : false;
+      fill_rule_cell(r, k, d, comp);
+    }
+    return true;
+  }
+  void pack_ternary_inputs(AdjRuleSlot& r, const Op& op, int first_in,
+                           bool with_c, int seed_in, int y_in = -1) {
+    const ValueId va = e.in(op, first_in), vb = e.in(op, first_in + 1),
+                  vc = e.in(op, first_in + 2);
+    r.va = e.voff(va);
+    r.vb = e.voff(vb);
+    if (with_c) r.vc = e.voff(vc);
+    r.sa = e.L(va) == 1 ? 0 : 1;
+    r.sb = e.L(vb) == 1 ? 0 : 1;
+    r.sc = e.L(vc) == 1 ? 0 : 1;
+    if (y_in >= 0) r.vy = e.voff(e.in(op, y_in));
+    if (seed_in >= 0) {
+      const ValueId s = e.in(op, seed_in);
+      r.vseed = e.voff(s);
+      r.len = e.L(s);
+    }
+  }
+  void pack_binary_inputs(AdjRuleSlot& r, const Op& op, bool comp) {
+    const ValueId va = e.in(op, 2), vb = e.in(op, 3), y = e.in(op, 4),
+                  s = e.in(op, 5);
+    r.va = e.voff(va);
+    r.vb = e.voff(vb);
+    r.vy = e.voff(y);
+    r.vseed = e.voff(s);
+    r.len = e.L(s);
+    r.op_aux = op.aux & 0xFFFFu;
+    r.law = op.law;
+    r.sa = e.L(va) == 1 ? 0 : 1;
+    r.sb = e.L(vb) == 1 ? 0 : 1;
+    if (!comp) r.ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+  }
+  void pack_unary_inputs(AdjRuleSlot& r, const Op& op, bool comp) {
+    const ValueId d = e.in(op, 0), x = e.in(op, 1), y = e.in(op, 2),
+                  s = e.in(op, 3);
+    r.va = e.voff(x);
+    r.vy = e.voff(y);
+    r.vseed = e.voff(s);
+    r.len = e.L(s);
+    r.op_aux = op.aux;
+    if (comp)
+      r.sa = e.L(d) == 1 ? 0 : 1;
+    else
+      r.ow = (op.flags & kAdjOverwrite) ? 1 : 0;
   }
   bool check_elem_operands(ValueId y, int64_t n,
                            std::initializer_list<ValueId> ops,
@@ -910,13 +976,8 @@ struct VecGen {
       return true;
     }
     auto r = blank_rule();
-    r->ca = e.coff(d);
-    r->va = e.voff(x);
-    r->vy = e.voff(y);
-    r->vseed = e.voff(s);
-    r->len = e.L(s);
-    r->op_aux = op.aux;
-    r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+    fill_rule_cell(*r, 0, d, false);
+    pack_unary_inputs(*r, op, false);
     call_rule(std::move(r), adj_unary_v_fn(op.aux), true);
     return true;
   }
@@ -965,23 +1026,13 @@ struct VecGen {
       return true;
     }
     if (bo == BinaryOp::Div && adj_div(op, n, sa, sb)) return true;
-    if (bo == BinaryOp::Pow && adj_pow(op, n, sa, sb)) return true;
     if ((bo == BinaryOp::Fmax || bo == BinaryOp::Fmin) &&
         adj_extremum(op, bo == BinaryOp::Fmax, n, sa, sb))
       return true;
     auto r = blank_rule();
-    if (act_a) r->ca = e.coff(da);
-    if (act_b) r->cb = e.coff(db);
-    r->va = e.voff(va);
-    r->vb = e.voff(vb);
-    r->vy = e.voff(y);
-    r->vseed = e.voff(s);
-    r->len = n;
-    r->op_aux = (uint32_t)bo;
-    r->law = op.law;
-    r->sa = sa;
-    r->sb = sb;
-    r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
+    if (act_a) fill_rule_cell(*r, 0, da, false);
+    if (act_b) fill_rule_cell(*r, 1, db, false);
+    pack_binary_inputs(*r, op, false);
     call_rule(std::move(r), adj_bin_v_fn((uint32_t)bo), true);
     return true;
   }
@@ -1057,49 +1108,6 @@ struct VecGen {
     return true;
   }
 
-  // h_adj_bin_of<Pow> inline (pow_rule per element, in descending order when a
-  // scalar side is active so scalar adjoints match a loop's reverse order):
-  // with m = t y, a += m b / a and b += m log(a), each into its active cell, or
-  // into 0.0 when overwriting. An element with a zero base, or whose rule
-  // takes pow_rule's subnormal branch, calls h_pow_pb1 in a cold block.
-  // The cells of a and b must not overlap, and an overwritten cell must
-  // step with the elements.
-  bool adj_pow(const Op& op, int64_t n, int sa, int sb) {
-    BinRuleCtx c;
-    if (!init_binary_rule(op, n, sa, sb, true, c)) return false;
-    const PureUnary log_fn = &std_log_pure;
-    const bool desc = (c.act_a && !sa) || (c.act_b && !sb);
-    loop(
-        n,
-        [&](Value k) {
-          const Value a = elem(c.va, c.ra, k, Type::F64),
-                      bx = elem(c.vb, c.rb, k, Type::F64);
-          const Value yk = b().load_idx(Type::F64, c.ya, k, 3, vt(c.y));
-          const Value t = b().load_idx(Type::F64, c.sv, k, 3, vt(c.s));
-          const auto cell = [&](Value base, int st) {
-            return !base.valid() ? ci(0) : st ? at(base, k) : base;
-          };
-          emit_pow_pullback(
-              b(), [&] { return e.block(); }, [&] { return e.block({}, true); },
-              [&](double cv) { return e.cf(cv); }, a, bx, yk, t, c.act_a,
-              c.act_b,
-              [&](Value x) { add_into(c.ca, sa, c.ta, k, Type::F64, c.ow, x); },
-              [&](Value x) { add_into(c.cb, sb, c.tb, k, Type::F64, c.ow, x); },
-              [&](Value arg) {
-                return e.call_nomem((const void*)log_fn, mj::sig_of(log_fn),
-                                    {arg});
-              },
-              [&] {
-                b().call((const void*)&h_pow_pb1, mj::sig_of(&h_pow_pb1),
-                         {cell(c.ca, sa), cell(c.cb, sb), a, bx, yk, t,
-                          e.ci32((int32_t)op.law), e.ci32(c.ow ? 1 : 0)});
-              });
-        },
-        desc);
-    wrote_adj();
-    return true;
-  }
-
   bool adj_extremum(const Op& op, bool is_max, int64_t n, int sa, int sb) {
     BinRuleCtx c;
     if (!init_binary_rule(op, n, sa, sb, false, c)) return false;
@@ -1124,19 +1132,6 @@ struct VecGen {
     return true;
   }
 
-  void fill_fma_rule(AdjRuleSlot& r, const Op& op, ValueId va, ValueId vb,
-                     ValueId vc, ValueId s) {
-    r.va = e.voff(va);
-    r.vb = e.voff(vb);
-    r.vseed = e.voff(s);
-    r.len = e.L(s);
-    r.sa = e.L(va) == 1 ? 0 : 1;
-    r.sb = e.L(vb) == 1 ? 0 : 1;
-    r.sc = e.L(vc) == 1 ? 0 : 1;
-    r.neg_p = (op.aux & kRuleNegProduct) ? 1 : 0;
-    r.neg_c = (op.aux & kRuleNegAddend) ? 1 : 0;
-  }
-
   // The interpreter's AdjFmaRule (vm_adj_fma_rule): a TernaryRule that is
   // not LogMix.
   bool adj_fma_rule(const Op& op) {
@@ -1146,9 +1141,8 @@ struct VecGen {
                   s = e.in(op, 7);
     const bool act[3] = {((op.aux >> 16) & 1u) != 0, ((op.aux >> 17) & 1u) != 0,
                          ((op.aux >> 18) & 1u) != 0};
-    if ((act[0] && !e.has_cell(da)) || (act[1] && !e.has_cell(db)) ||
-        (act[2] && !e.has_cell(dc)))
-      return false;
+    auto r = blank_rule();
+    if (!pack_rule_cells(*r, op, 3, false, false)) return false;
     {
       // vm_adj_fma_rule inline, one loop per active side, when the sides'
       // cells do not overlap (so the order across sides does not matter).
@@ -1156,7 +1150,7 @@ struct VecGen {
       const int st[3] = {e.L(va) == 1 ? 0 : 1, e.L(vb) == 1 ? 0 : 1,
                          e.L(vc) == 1 ? 0 : 1};
       const ValueId cell[3] = {da, db, dc};
-      bool ok = e.L(s) > 1 && (st[0] == 0 || e.L(va) == n) &&
+      bool ok = n > 1 && (st[0] == 0 || e.L(va) == n) &&
                 (st[1] == 0 || e.L(vb) == n) && (st[2] == 0 || e.L(vc) == n);
       for (int i = 0; ok && i < 3; ++i)
         for (int j = i + 1; ok && j < 3; ++j)
@@ -1173,9 +1167,9 @@ struct VecGen {
         if (act[0]) in_mem(vb);
         const Value ra = act[1] ? scalar_of(va) : Value{};
         const Value rb = act[0] ? scalar_of(vb) : Value{};
-        const auto prod = [&](ValueId other, Value r) {
-          return [&, other, r](Value k, Type t) {
-            return b().mul(elem(s, Value{}, k, t), elem(other, r, k, t));
+        const auto prod = [&](ValueId other, Value rv) {
+          return [&, other, rv](Value k, Type t) {
+            return b().mul(elem(s, Value{}, k, t), elem(other, rv, k, t));
           };
         };
         const auto cell_tag = [&](int i) { return ct(cell[i], st[i] ? n : 1); };
@@ -1192,44 +1186,38 @@ struct VecGen {
         return true;
       }
     }
-    auto r = blank_rule();
-    if (act[0]) r->ca = e.coff(da);
-    if (act[1]) r->cb = e.coff(db);
-    if (act[2]) r->cc = e.coff(dc);
-    fill_fma_rule(*r, op, va, vb, vc, s);
+    pack_ternary_inputs(*r, op, 3, false, 7);
+    r->neg_p = (op.aux & kRuleNegProduct) ? 1 : 0;
+    r->neg_c = (op.aux & kRuleNegAddend) ? 1 : 0;
     r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
     call_rule(std::move(r), (const void*)&h_adj_fma_v, false);
     return true;
   }
 
-  // A compensated TernaryRule that is not LogMix: uses h_adj_fma_fold when
-  // active cells are distinct and non-overlapping, else h_adj_fma_fold_alias.
-  bool adj_fma_fold(const Op& op) {
-    if ((AdjMode)op.sub != AdjMode::TernaryRule ||
-        (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix)
-      return false;
-    const ValueId da = e.in(op, 0), db = e.in(op, 1), dc = e.in(op, 2);
-    const ValueId va = e.in(op, 3), vb = e.in(op, 4), vc = e.in(op, 5),
-                  s = e.in(op, 7);
-    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u,
-               act_c = (op.aux >> 18) & 1u;
-    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)) ||
-        (act_c && !e.has_cell(dc)))
-      return throw_no_cell();
-    if (e.L(s) == 0) return true;
+  // A compensated TernaryRule (FMA or LogMix).
+  bool adj_ternary_fold(const Op& op) {
+    if ((AdjMode)op.sub != AdjMode::TernaryRule) return false;
+    const bool is_mix = (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix;
+    if (is_mix && op.n_in != 8) return false;
     auto r = blank_rule();
-    if (act_a) fill_fold_cell(da, r->ca, r->ea);
-    if (act_b) fill_fold_cell(db, r->cb, r->eb);
-    if (act_c) fill_fold_cell(dc, r->cc, r->ec);
-    fill_fma_rule(*r, op, va, vb, vc, s);
+    if (!pack_rule_cells(*r, op, 3, true, !is_mix)) return !is_mix;
+    if (!is_mix && e.L(e.in(op, 7)) == 0) return true;
+    pack_ternary_inputs(*r, op, 3, is_mix, 7);
+    if (is_mix) {
+      call_rule(std::move(r), (const void*)&h_log_mix_fold, false);
+      return true;
+    }
+    r->neg_p = (op.aux & kRuleNegProduct) ? 1 : 0;
+    r->neg_c = (op.aux & kRuleNegAddend) ? 1 : 0;
     const int64_t len = r->len;
-    const bool distinct =
-        !(act_a && act_b &&
-          overlap(r->ca, r->sa ? len : 1, r->cb, r->sb ? len : 1)) &&
-        !(act_a && act_c &&
-          overlap(r->ca, r->sa ? len : 1, r->cc, r->sc ? len : 1)) &&
-        !(act_b && act_c &&
-          overlap(r->cb, r->sb ? len : 1, r->cc, r->sc ? len : 1));
+    const int64_t cells[3] = {r->ca, r->cb, r->cc};
+    const int64_t sts[3] = {r->sa, r->sb, r->sc};
+    bool distinct = true;
+    for (int i = 0; i < 3; ++i)
+      for (int j = i + 1; j < 3; ++j)
+        if (((op.aux >> (16 + i)) & 1u) && ((op.aux >> (16 + j)) & 1u) &&
+            overlap(cells[i], sts[i] ? len : 1, cells[j], sts[j] ? len : 1))
+          distinct = false;
     call_rule(std::move(r),
               distinct ? (const void*)&h_adj_fma_fold
                        : (const void*)&h_adj_fma_fold_alias,
@@ -1239,24 +1227,10 @@ struct VecGen {
 
   // Compensated BinaryRule (any op, any length): h_adj_bin_fold.
   bool adj_bin_fold(const Op& op) {
-    const ValueId da = e.in(op, 0), db = e.in(op, 1), va = e.in(op, 2),
-                  vb = e.in(op, 3), vy = e.in(op, 4), s = e.in(op, 5);
-    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u;
-    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)))
-      return throw_no_cell();
-    if (e.L(s) == 0) return true;
     auto r = blank_rule();
-    if (act_a) fill_fold_cell(da, r->ca, r->ea);
-    if (act_b) fill_fold_cell(db, r->cb, r->eb);
-    r->va = e.voff(va);
-    r->vb = e.voff(vb);
-    r->vy = e.voff(vy);
-    r->vseed = e.voff(s);
-    r->len = e.L(s);
-    r->op_aux = op.aux & 0xFFFFu;
-    r->law = op.law;
-    r->sa = e.L(va) == 1 ? 0 : 1;
-    r->sb = e.L(vb) == 1 ? 0 : 1;
+    if (!pack_rule_cells(*r, op, 2, true, true)) return true;
+    if (e.L(e.in(op, 5)) == 0) return true;
+    pack_binary_inputs(*r, op, true);
     call_rule(std::move(r), (const void*)&h_adj_bin_fold, true);
     return true;
   }
@@ -1290,13 +1264,8 @@ struct VecGen {
     if (ls < 1 || (ld != 1 && ld != ls) || e.L(x) != ls || e.L(y) != ls)
       return false;
     auto r = blank_rule();
-    fill_fold_cell(d, r->ca, r->ea);
-    r->va = e.voff(x);
-    r->vy = e.voff(y);
-    r->vseed = e.voff(s);
-    r->len = ls;
-    r->sa = ld == 1 ? 0 : 1;
-    r->op_aux = op.aux;
+    fill_rule_cell(*r, 0, d, true);
+    pack_unary_inputs(*r, op, true);
     call_rule(std::move(r), (const void*)&h_adj_unary_fold, true);
     return true;
   }
@@ -1377,22 +1346,15 @@ struct VecGen {
     const Value cb = aaddr(e.coff(d)), eb = ebase(), sb = vaddr(s_off);
     if (!c_steps) {
       // One cell: carry c (and e) through the loop.
-      const Value p = cb;
-      const mj::MemTag pt = ct(d, 1),
-                       et = eoff >= 0 ? e.arun(eoff / 8, 1) : mj::MemTag{};
-      std::vector<Value> init{b().load(Type::F64, p, 0, pt)};
-      if (eb.valid()) init.push_back(b().load(Type::F64, eb, 0, et));
-      const std::vector<Value> r =
-          loop(ci(n), init, [&](Value k, std::vector<Value>& cc) {
+      fold_scalar_loop(
+          cb, ct(d, 1), eb, eoff >= 0 ? e.arun(eoff / 8, 1) : mj::MemTag{}, n,
+          [&](Value k, Value& c0_acc, Value& e0, bool hc) {
             const Value x = b().load_idx(Type::F64, sb, k, 3, e.vrun(s_off, n));
-            if (eb.valid()) {
-              e.fold_add(cc[0], cc[1], x);
-            } else {
-              cc[0] = b().add(cc[0], x);
-            }
+            if (hc)
+              e.fold_add(c0_acc, e0, x);
+            else
+              c0_acc = b().add(c0_acc, x);
           });
-      b().store(r[0], p, 0, pt);
-      if (eb.valid()) b().store(r[1], eb, 0, et);
       wrote_adj();
       return true;
     }
@@ -1489,33 +1451,12 @@ struct VecGen {
     return true;
   }
 
-  // A compensated LogMix TernaryRule (h_log_mix_fold).
-  bool adj_log_mix_fold(const Op& op) {
-    if ((AdjMode)op.sub != AdjMode::TernaryRule ||
-        (TernaryOp)(op.aux & 0xFFFFu) != TernaryOp::LogMix || op.n_in != 8)
-      return false;
-    auto r = blank_rule();
-    int64_t* const cell[3] = {&r->ca, &r->cb, &r->cc};
-    int64_t* const comp[3] = {&r->ea, &r->eb, &r->ec};
-    for (int k = 0; k < 3; ++k) {
-      if (!((op.aux >> (16 + k)) & 1u)) continue;
-      const ValueId d = e.in(op, k);
-      if (!e.has_cell(d)) return false;
-      fill_fold_cell(d, *cell[k], *comp[k]);
-    }
-    fill_log_mix_rule(*r, op, 3);
-    r->vseed = e.voff(e.in(op, 7));
-    r->len = e.L(e.in(op, 7));
-    call_rule(std::move(r), (const void*)&h_log_mix_fold, false);
-    return true;
-  }
-
   // LogMix values and pullbacks through the interpreter's special functions.
   bool log_mix(const Op& op) {
     if (op.n_in != 3 || op.n_out != 1) return false;
     const ValueId y = e.out(op);
     auto r = blank_rule();
-    fill_log_mix_rule(*r, op, 0);
+    pack_ternary_inputs(*r, op, 0, true, -1);
     r->vy = e.voff(y);
     r->len = e.L(y);
     call_rule(std::move(r), (const void*)&h_log_mix_v, true);
@@ -1523,20 +1464,9 @@ struct VecGen {
     return true;
   }
   bool adj_log_mix(const Op& op) {
-    const ValueId da = e.in(op, 0), db = e.in(op, 1), dc = e.in(op, 2);
-    const bool act_a = (op.aux >> 16) & 1u, act_b = (op.aux >> 17) & 1u,
-               act_c = (op.aux >> 18) & 1u;
-    if ((act_a && !e.has_cell(da)) || (act_b && !e.has_cell(db)) ||
-        (act_c && !e.has_cell(dc)))
-      return false;
     auto r = blank_rule();
-    if (act_a) r->ca = e.coff(da);
-    if (act_b) r->cb = e.coff(db);
-    if (act_c) r->cc = e.coff(dc);
-    fill_log_mix_rule(*r, op, 3);
-    r->vy = e.voff(e.in(op, 6));
-    r->vseed = e.voff(e.in(op, 7));
-    r->len = e.L(e.in(op, 7));
+    if (!pack_rule_cells(*r, op, 3, false, false)) return false;
+    pack_ternary_inputs(*r, op, 3, true, 7, 6);
     r->ow = (op.flags & kAdjOverwrite) ? 1 : 0;
     call_rule(std::move(r), (const void*)&h_log_mix_pb, true);
     return true;
@@ -1612,8 +1542,7 @@ struct VecGen {
 
   bool adj_accum(const Op& op) {
     if ((AdjMode)op.sub == AdjMode::DotRule) return adj_dot(op);
-    if (op.flags & kCompensated)
-      return adj_fma_fold(op) || adj_log_mix_fold(op) || adj_fold(op);
+    if (op.flags & kCompensated) return adj_ternary_fold(op) || adj_fold(op);
     if ((AdjMode)op.sub == AdjMode::TernaryRule &&
         (TernaryOp)(op.aux & 0xFFFFu) == TernaryOp::LogMix)
       return adj_log_mix(op);
@@ -1728,45 +1657,24 @@ struct VecGen {
     return true;
   }
 
-  // A Binary op that pure_binary gives (Pow, Fmax, Fmin, Atan2, Hypot,
-  // LogSumExp, MultiplyLog) over a vector: one call per element, in
-  // order, as the interpreter's VBinGen loop calls binary_value. An operand
-  // may be y itself (the same run) but not overlap it otherwise.
+  // Inline Fmax/Fmin over a vector using SIMD lanes; other pure binary ops
+  // route through h_velem -> vmvec::velem_bin_dispatch.
   bool inline_pure_binary(const Op& op) {
     const BinaryOp bo = (BinaryOp)op.sub;
-    const bool is_ext = bo == BinaryOp::Fmax || bo == BinaryOp::Fmin;
-    const PureBinary f = is_ext ? nullptr : pure_binary(op.sub);
-    if (!is_ext && !f) return false;
+    if (bo != BinaryOp::Fmax && bo != BinaryOp::Fmin) return false;
     const ValueId y = e.out(op), a = e.in(op, 0), c = e.in(op, 1);
     const int64_t n = e.L(y);
-    const uint8_t strides = static_cast<uint8_t>(((e.L(a) == n) ? 2u : 0u) |
-                                                 ((e.L(c) == n) ? 1u : 0u));
-    if (!is_ext && vmvec::binary_uses_block_math(bo, n, strides))
-      return false;  // route through h_velem -> block_math
     if (!check_elem_operands(y, n, {a, c})) return false;
     in_mem(a);
     in_mem(c);
     const Value ra = scalar_of(a), rc = scalar_of(c);
     wrote(y);
     const Value yb = vaddr(e.voff(y));
-    if (is_ext) {
-      lanes(n, [&](Value k, Type t) {
-        b().store(
-            emit_extremum_value(
-                b(), t,
-                [&](double cv) {
-                  return t == Type::F64V ? b().splat(e.cf(cv)) : e.cf(cv);
-                },
-                bo == BinaryOp::Fmax, elem(a, ra, k, t), elem(c, rc, k, t)),
-            at(yb, k), 0, vt(y));
-      });
-      return true;
-    }
-    loop(n, [&](Value k) {
-      const Value r =
-          e.call_nomem((const void*)f, mj::sig_of(f),
-                       {elem(a, ra, k, Type::F64), elem(c, rc, k, Type::F64)});
-      b().store(r, at(yb, k), 0, vt(y));
+    lanes(n, [&](Value k, Type t) {
+      b().store(emit_extremum_value(
+                    b(), t, [&](double cv) { return cnst_of(t, cv); },
+                    bo == BinaryOp::Fmax, elem(a, ra, k, t), elem(c, rc, k, t)),
+                at(yb, k), 0, vt(y));
     });
     return true;
   }
