@@ -61,14 +61,11 @@ DataMap::Entry entry_from_graph(const ir::OuterValue& ov,
     } else {
       entry.r = std::move(graph_vals);
     }
-  } else if (ov.kind == ViewKind::Matrix) {
-    entry.dims = {ov.rows, ov.cols};
-    entry.r = std::move(graph_vals);
-  } else if (ov.kind == ViewKind::Vector || ov.kind == ViewKind::RowVector) {
-    entry.dims = {ov.len};
-    entry.r = std::move(graph_vals);
   } else {
-    entry.dims.clear();
+    if (ov.kind == ViewKind::Matrix)
+      entry.dims = {ov.rows, ov.cols};
+    else if (ov.kind == ViewKind::Vector || ov.kind == ViewKind::RowVector)
+      entry.dims = {ov.len};
     entry.r = std::move(graph_vals);
   }
   if (entry.is_int) {
@@ -1403,23 +1400,32 @@ std::vector<int> Lowering::const_ints(const mir::Expr& e) {
   for (double d : const_values(e)) out.push_back((int)d);
   return out;
 }
+namespace {
+template <class OnFun>
+unsigned expr_direct_effects(
+    const mir::Expr& e, const std::map<std::string, const mir::FunDef*>& funs,
+    OnFun&& on_fun) {
+  unsigned found = 0;
+  if (e.kind == mir::Expr::FunApp) {
+    if (mir::stateful_intrinsic_kind(e)) found |= Lowering::kStatefulEffect;
+    if (e.fn_suffix == mir::FnSuffix::Rng) found |= Lowering::kRngEffect;
+    if (e.fn_lib == mir::Expr::Lib::UserDefined)
+      found |= on_fun(mir::function_key(e));
+  } else if (e.kind == mir::Expr::Var) {
+    if (const mir::FunDef* callback = mir::find_function(funs, e))
+      found |= on_fun(mir::function_key(*callback));
+  }
+  return found;
+}
+}  // namespace
 unsigned Lowering::expr_effects(const mir::Expr& e) {
   if (e.kind == mir::Expr::LitInt || e.kind == mir::Expr::LitReal) return 0;
-  if (e.kind == mir::Expr::Var) {
-    if (fun_defs.empty()) return 0;
-    if (const mir::FunDef* callback = mir::find_function(fun_defs, e))
-      return fun_effects(mir::function_key(*callback));
-    return 0;
-  }
-  unsigned effects = 0;
-  if (e.kind == mir::Expr::FunApp) {
-    if (mir::stateful_intrinsic_kind(e)) effects |= kStatefulEffect;
-    if (e.fn_suffix == mir::FnSuffix::Rng) effects |= kRngEffect;
-    if (e.fn_lib == mir::Expr::Lib::UserDefined)
-      effects |= fun_effects(mir::function_key(e));
-    if (mir::is_reduce_sum(e) && reduce_sum_effectful(e))
-      effects |= kStatefulEffect;
-  }
+  if (e.kind == mir::Expr::Var && fun_defs.empty()) return 0;
+  unsigned effects = expr_direct_effects(
+      e, fun_defs, [&](const std::string& k) { return fun_effects(k); });
+  if (e.kind == mir::Expr::FunApp && mir::is_reduce_sum(e) &&
+      reduce_sum_effectful(e))
+    effects |= kStatefulEffect;
   for (const auto& a : e.args) effects |= expr_effects(a);
   return effects;
 }
@@ -1461,15 +1467,7 @@ unsigned Lowering::fun_effects(const std::string& name) {
   };
 
   visit_expr = [&](const mir::Expr& e) -> unsigned {
-    unsigned found = 0;
-    if (mir::stateful_intrinsic_kind(e)) found |= kStatefulEffect;
-    if (e.kind == mir::Expr::FunApp && e.fn_suffix == mir::FnSuffix::Rng)
-      found |= kRngEffect;
-    if (e.kind == mir::Expr::FunApp && e.fn_lib == mir::Expr::Lib::UserDefined)
-      found |= visit_fun(mir::function_key(e));
-    if (e.kind == mir::Expr::Var)
-      if (const mir::FunDef* callback = mir::find_function(fun_defs, e))
-        found |= visit_fun(mir::function_key(*callback));
+    unsigned found = expr_direct_effects(e, fun_defs, visit_fun);
     if (mir::is_reduce_sum(e)) {
       if (e.args.empty() || e.args[0].kind != mir::Expr::Var) {
         found |= kStatefulEffect;
