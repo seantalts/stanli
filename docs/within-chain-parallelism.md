@@ -151,7 +151,7 @@ cores, minimum of 21 interleaved rounds, **`bit_diff = 0`** across
 | --- | --- | ---: | ---: | ---: | ---: |
 | `cm_invgaussian` | Automatic `OP_PAR_FOR` (32 chunks) | 4,624 µs | 672 µs | **6.9×** (`6.88×`) | −85.5% |
 | `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (32 chunks) | 11,204 µs | 1,947 µs | **5.8×** (`5.75×`) | −82.6% |
-| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (32 chunks) | 1,315 µs | 233 µs | **5.6×** (`5.64×`) | −82.3% |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (32 chunks; currently serial under `kSegMaxCarried = 64`, `n_out = 76`) | 1,315 µs | 233 µs | **5.6×** (`5.64×`) | −82.3% |
 | `normal_mixture_k` | Automatic `OP_PAR_FOR` (22 chunks) | 157.6 µs | 28.5 µs | **5.5×** (`5.53×`) | −81.9% |
 | `cm_ddm` | Automatic `OP_PAR_FOR` (32 chunks) | 8,472.2 µs | 1,666.4 µs | **5.1×** (`5.08×`) | −80.3% |
 | `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (6 chunks) | 131.2 µs | 35.2 µs | **3.7×** (`3.73×`) | −73.2% |
@@ -165,9 +165,9 @@ at 2T/4T: `cm_invgaussian` `1.95×`/`3.71×`, `normal_mixture_k` `1.91×`/`3.16�
 
 These multi-thread speedups stack on top of stanli's single-threaded baseline
 against CmdStan (see [benchmarks.md](benchmarks.md)): before adding threads,
-`ctsem_ctsm_400` is **16.2×**, `ctsem_ctsm` **16.7×**, `normal_mixture_k`
+`ctsem_ctsm_400` is **18×**, `ctsem_ctsm` **16.7×**, `normal_mixture_k`
 **9.09×**, `cm_ddm` **8.57×**, `ldaK5` **4.23×**, `ctsem_ctsm_post4_100`
-**3.66×**, and `cm_invgaussian` **2.37×** faster than CmdStan. (Note: the
+**3.75×**, and `cm_invgaussian` **2.75×** faster than CmdStan. (Note: the
 `normal_mixture_k` 1T/8T scaling row above predates the latest single-thread
 speedup, which brought its gradient time below the 50 µs `auto` threshold.)
 

@@ -3251,18 +3251,13 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt,
 }  // namespace
 namespace pass_detail {
 // Rewrites binomial_lpmf(n, N, inv_logit(eta)) to a finite-guarded
-// binomial_logit_lpmf(n, N, eta) (or bernoulli_logit_lpmf(n, eta) directly
-// when every N == 1) so finite inputs skip inv_logit + log + log1m while
-// eta = +-Inf / NaN preserve exact binomial_lpmf semantics.
+// binomial_logit_lpmf(n, N, eta) so finite inputs skip inv_logit + log + log1m
+// while eta = +-Inf / NaN preserve exact binomial_lpmf(n, N, inv_logit(eta))
+// semantics (including no domain_error on +-Inf).
 int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx, AnalysisCache* C) {
   std::optional<AnalysisCache> local_C;
   if (!C) local_C.emplace(m, fn_idx);
   const FnInfo& I = (C ? *C : *local_C).info(/*activity=*/false);
-  auto is_all_ones_group = [](const IntGroup& g) {
-    for (int64_t i = 0; i < g.count; ++i)
-      if (g.values[i] != 1) return false;
-    return g.count > 0;
-  };
   int changed = 0;
   vector<uint8_t> moved_ops;
   vector<uint32_t> moved_keys;
@@ -3284,8 +3279,7 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx, AnalysisCache* C) {
         return false;
       const Op t_call = m.op(t_ops[t_ops.size() - 2]);
       const Op e_call = m.op(e_ops[e_ops.size() - 2]);
-      if ((!is_fwd_kernel_op(m, t_call, OP_BINOMIAL_LOGIT_LPMF, 1) &&
-           !is_fwd_kernel_op(m, t_call, OP_BERNOULLI_LOGIT_LPMF, 1)) ||
+      if (!is_fwd_kernel_op(m, t_call, OP_BINOMIAL_LOGIT_LPMF, 1) ||
           !is_fwd_kernel_op(m, e_call, OP_BINOMIAL_LPMF, 1))
         return false;
       Op inv_op;
@@ -3325,29 +3319,10 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx, AnalysisCache* C) {
       const ValueId eta = m.in(inv_op, 0);
       if (!f64(m, eta) || len(m, eta) != len(m, p) || m.type(eta).rank > 1)
         return false;
-      const int64_t eta_len = len(m, eta);
       KernelSite logit_ks, orig_ks;
-      bool use_bern = false;
-      IntGroups groups;
-      if (try_int_groups(old_site.idata.data(), (int64_t)old_site.idata.size(),
-                         2, &groups)) {
-        const auto& g0 = groups.group[0];
-        const auto& g1 = groups.group[1];
-        if (g0.count > 0 && is_all_ones_group(g1) &&
-            (g0.scalar || g0.count == eta_len) &&
-            (g1.scalar || g1.count == eta_len) &&
-            (g0.scalar || g1.scalar || g0.count == g1.count)) {
-          std::vector<int32_t> bern_idata(g0.values, g0.values + g0.count);
-          if (bind_kernel_site(OP_BERNOULLI_LOGIT_LPMF, old_site.variant,
-                               {eta_len}, 1, bern_idata, nullptr, &logit_ks)) {
-            logit_ks.adjoint_mask = old_site.adjoint_mask;
-            use_bern = true;
-          }
-        }
-      }
-      if ((!use_bern && !bind_kernel_site(
-                            OP_BINOMIAL_LOGIT_LPMF, old_site.variant, {eta_len},
-                            1, old_site.idata, nullptr, &logit_ks)) ||
+      if (!bind_kernel_site(OP_BINOMIAL_LOGIT_LPMF, old_site.variant,
+                            {len(m, eta)}, 1, old_site.idata, nullptr,
+                            &logit_ks) ||
           !bind_kernel_site(OP_BINOMIAL_LPMF, old_site.variant, {len(m, p)}, 1,
                             old_site.idata, nullptr, &orig_ks))
         return false;
@@ -3362,14 +3337,12 @@ int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx, AnalysisCache* C) {
 
       const auto [then_id, else_id] = alloc_if_branches(m);
 
-      // Then branch: bernoulli_logit_lpmf(n, eta) (when N == 1) or
-      // binomial_logit_lpmf(n, N, eta).
-      const uint8_t then_flags = logit_ks.may_throw ? kMayThrow : 0;
+      // Then branch: binomial_logit_lpmf(n, N, eta).
       const uint32_t logit_site = push_site(m, std::move(logit_ks));
       const ValueId lp_then = add_value(m, Type::scalar());
       m.regions[then_id.v].ops = {
           add_op(m, OpKind::CallKernel, (uint16_t)KernelCall::Forward, {eta},
-                 {lp_then}, logit_site, 0, then_flags),
+                 {lp_then}, logit_site, 0, kMayThrow),
           add_op(m, OpKind::Yield, 0, {lp_then}, {})};
 
       // Else branch: move single-use local inv_logit into the cold branch.
