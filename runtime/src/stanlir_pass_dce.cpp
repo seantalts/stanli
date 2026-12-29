@@ -529,9 +529,10 @@ int64_t compact_pool(Module& m) {
   return removed;
 }
 
-void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
-  // One set of analyses serves each pass until one changes the IR.
-  AnalysisCache C(m, fn_idx);
+namespace pass_detail {
+int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                    PassStats* stats) {
+  int total = 0;
   for (int round = 0; round < 8; ++round) {
     int changed = C.changed(fold_control(m, fn_idx, C, stats));
     const int pruned = C.changed(prune_carried(m, fn_idx, C));
@@ -541,8 +542,17 @@ void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
     const int removed = dead_code(m, fn_idx, C);
     if (stats) stats->ops_removed += removed;
     changed += removed;
+    total += changed;
     if (!changed) break;
   }
+  return total;
+}
+}  // namespace pass_detail
+
+void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
+  // One set of analyses serves each pass until one changes the IR.
+  AnalysisCache C(m, fn_idx);
+  dce_and_cleanup(m, fn_idx, C, stats);
 }
 namespace pass_detail {
 // An op computed by a Stan Math function that may reject its arguments

@@ -555,17 +555,11 @@ endif()
 # Selective runtime AVX2 dispatch (non-FMA): only avx2_dispatch_kernels.cpp
 # compiles with -mavx2 -mno-fma; the rest of the runtime stays baseline
 # x86-64 (SSE2) and preserves IEEE mul+add rounding parity.
-# Respect CMAKE_OSX_ARCHITECTURES so arm64/universal macOS builds on Intel
-# hosts never receive x86-only flags.
-set(_stanli_avx2_arch_ok FALSE)
-if(CMAKE_OSX_ARCHITECTURES)
-  if(CMAKE_OSX_ARCHITECTURES MATCHES "^(x86_64|AMD64|amd64)$")
-    set(_stanli_avx2_arch_ok TRUE)
-  endif()
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  set(_stanli_avx2_arch_ok TRUE)
-endif()
-if(_stanli_avx2_arch_ok AND
+# macOS already uses Apple Accelerate (and Intel macOS x86-64 Clang+Accelerate
+# drifts past kronecker_gp's 3.3e-2 eigenvectors_sym gate under AVX2 dispatch),
+# so restrict selective AVX2 dispatch to non-Apple x86-64 GCC/Clang builds.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+   NOT APPLE AND
    NOT EMSCRIPTEN AND
    (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang") AND
    NOT STANLI_NO_AVX2_DISPATCH)
@@ -1798,7 +1792,6 @@ set(STANLI_TESTS
   test_lower_views
   test_native_matrix_pullbacks test_bounded_linalg test_lyapunov
   test_novar_p1
-  test_dlm_obs
   test_data test_e2e test_sampling
   test_ode_prog test_stanlir_program_conformance test_fixed_nvector
   test_ode_adjoint_direct
@@ -1828,7 +1821,6 @@ set(STANLI_TESTS
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_novar_p2_constrain
   test_csr_times_vector
-  test_hmm_marginal
   test_laplace
   test_sparse_indicator_mv
   test_stdlib_programs)
@@ -1945,6 +1937,10 @@ if(STANLI_EMBED_OBJECT)
   stanli_add_engine_test(test_stdlib_custom_vjp VERIFY)
   # runtime/stdlib GP covariance edge-case and parity tests on interp and JIT.
   stanli_add_engine_test(test_stdlib_gp VERIFY)
+  # runtime/stdlib gaussian_dlm_obs_lpdf and hmm_marginal parity tests on
+  # interp and JIT.
+  stanli_add_engine_test(test_dlm_obs VERIFY)
+  stanli_add_engine_test(test_hmm_marginal VERIFY)
   # pass_unique_rows: each collapsed likelihood and deduplicated product
   # against the same model compiled without it, and the interpreter's bits
   # on the JIT (the test picks the engine for each program itself).

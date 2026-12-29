@@ -84,36 +84,110 @@ inline ValueId add_value(Module& m, Type t) {
   return ValueId{(uint32_t)m.types.size() - 1};
 }
 
-inline OpId add_op(Module& m, OpKind kind, uint16_t sub,
-                   const std::vector<ValueId>& ins,
-                   const std::vector<ValueId>& outs, uint32_t aux = 0,
-                   uint8_t law = 0, uint8_t flags = 0) {
+inline OpId add_op_span(Module& m, OpKind kind, uint16_t sub,
+                        const ValueId* ins, size_t n_in, const ValueId* outs,
+                        size_t n_out, uint32_t aux = 0, uint8_t law = 0,
+                        uint8_t flags = 0) {
   Op op;
   op.kind = kind;
   op.sub = sub;
   op.law = law;
   op.flags = flags;
   op.aux = aux;
-  op.n_in = (uint16_t)ins.size();
-  op.n_out = (uint16_t)outs.size();
+  op.n_in = (uint16_t)n_in;
+  op.n_out = (uint16_t)n_out;
   op.first_in = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), ins.begin(), ins.end());
+  if (n_in) m.operands.insert(m.operands.end(), ins, ins + n_in);
   op.first_out = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), outs.begin(), outs.end());
+  if (n_out) m.operands.insert(m.operands.end(), outs, outs + n_out);
   return m.add_op(op);
+}
+
+inline OpId add_op(Module& m, OpKind kind, uint16_t sub,
+                   const std::vector<ValueId>& ins,
+                   const std::vector<ValueId>& outs, uint32_t aux = 0,
+                   uint8_t law = 0, uint8_t flags = 0) {
+  return add_op_span(m, kind, sub, ins.data(), ins.size(), outs.data(),
+                     outs.size(), aux, law, flags);
+}
+
+inline OpId add_op(Module& m, OpKind kind, uint16_t sub,
+                   std::initializer_list<ValueId> ins,
+                   std::initializer_list<ValueId> outs, uint32_t aux = 0,
+                   uint8_t law = 0, uint8_t flags = 0) {
+  return add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.begin(),
+                     outs.size(), aux, law, flags);
 }
 
 inline OpId const_op_for(Module& m, ValueId y, const double* x) {
   const uint32_t at = (uint32_t)m.pool.size();
   const std::vector<double> v(x, x + m.type(y).size());
   m.pool.insert(m.pool.end(), v.begin(), v.end());
-  return add_op(m, OpKind::Const, 0, {}, {y}, at);
+  return add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at);
 }
 
 inline std::pair<OpId, ValueId> new_const(Module& m, Type t, const double* x) {
   t.flags = kData;
   const ValueId y = add_value(m, t);
   return {const_op_for(m, y, x), y};
+}
+
+inline ValueId emit_const(Module& m, std::vector<OpId>& out, Type t,
+                          const double* x) {
+  const auto c = new_const(m, t, x);
+  out.push_back(c.first);
+  return c.second;
+}
+
+inline ValueId emit_val_op(Module& m, std::vector<OpId>& out, Type t,
+                           OpKind kind, uint16_t sub,
+                           std::initializer_list<ValueId> ins, uint32_t aux = 0,
+                           uint8_t law = 0, uint8_t flags = 0) {
+  const ValueId y = add_value(m, t);
+  out.push_back(add_op_span(m, kind, sub, ins.begin(), ins.size(), &y, 1, aux,
+                            law, flags));
+  return y;
+}
+
+inline ValueId emit_val_op(Module& m, std::vector<OpId>& out, Type t,
+                           OpKind kind, uint16_t sub,
+                           const std::vector<ValueId>& ins, uint32_t aux = 0,
+                           uint8_t law = 0, uint8_t flags = 0) {
+  const ValueId y = add_value(m, t);
+  out.push_back(add_op_span(m, kind, sub, ins.data(), ins.size(), &y, 1, aux,
+                            law, flags));
+  return y;
+}
+
+inline uint32_t push_site(Module& m, KernelSite s) {
+  const uint32_t id = (uint32_t)m.sites.size();
+  m.sites.push_back(std::move(s));
+  return id;
+}
+
+inline void prepend_ops(Module& m, RegionId r, const std::vector<OpId>& ops) {
+  if (ops.empty()) return;
+  std::vector<OpId>& dst = m.region(r).ops;
+  dst.insert(dst.begin(), ops.begin(), ops.end());
+}
+
+inline bool is_fwd_call(const Op& op, int n_in = -1, int n_out = 1,
+                        bool no_regions = false, bool pure = false) {
+  return op.kind == OpKind::CallKernel &&
+         static_cast<KernelCall>(op.sub) == KernelCall::Forward &&
+         (n_in < 0 || op.n_in == n_in) && (n_out < 0 || op.n_out == n_out) &&
+         (!no_regions || op.n_regions == 0) &&
+         (!pure || (op.flags & kEffect) == 0);
+}
+
+inline bool is_fwd_kernel_op(const Module& m, const Op& op, uint16_t opcode,
+                             int n_in = -1, int n_out = -1) {
+  return is_fwd_call(op, n_in, n_out) && op.aux < m.sites.size() &&
+         m.sites[op.aux].opcode == opcode;
+}
+
+inline bool is_plain_site(const KernelSite& s) {
+  return !s.stateful && !s.make_state && s.udata == nullptr;
 }
 
 inline bool fits_i32(int64_t x) { return narrow<int32_t>(x).has_value(); }
@@ -166,6 +240,38 @@ inline void walk_regions(const Module& m, RegionId r, F&& f) {
   walk_regions_impl(
       m, r, [](void* ctx, RegionId rr) { (*static_cast<Fn*>(ctx))(rr); },
       const_cast<void*>(static_cast<const void*>(&f)));
+}
+
+template <typename F>
+inline void for_each_region(Module& m, uint32_t fn_idx, F&& f) {
+  std::vector<RegionId> regions;
+  walk_regions(m, m.functions[fn_idx].body,
+               [&](RegionId rr) { regions.push_back(rr); });
+  for (RegionId rr : regions) f(rr);
+}
+
+inline void splice_before_in_regions(
+    Module& m, uint32_t fn_idx, const std::vector<std::vector<OpId>>& before,
+    const std::vector<uint8_t>* drop = nullptr) {
+  for_each_region(m, fn_idx, [&](RegionId r) {
+    std::vector<OpId> out;
+    for (OpId oi : m.region(r).ops) {
+      if (drop && oi.v < drop->size() && (*drop)[oi.v]) continue;
+      if (oi.v < before.size() && !before[oi.v].empty())
+        out.insert(out.end(), before[oi.v].begin(), before[oi.v].end());
+      out.push_back(oi);
+    }
+    m.region(r).ops = std::move(out);
+  });
+}
+
+inline bool is_matmul_site(const KernelSite& s, int64_t want_n = -1) {
+  if (!is_plain_site(s)) return false;
+  const bool ok =
+      (s.opcode == OP_GEMM && (s.variant & kGemmLeftLowerTri) == 0 &&
+       s.idata.size() >= 3) ||
+      (s.opcode == OP_MATVEC && s.idata.size() >= 2);
+  return ok && (want_n < 0 || s.idata[0] == want_n);
 }
 
 struct UserLists {
@@ -269,6 +375,34 @@ struct FnInfo {
     return false;
   }
 };
+
+inline const double* const_or_data_pool_ptr(const Module& m, OpId def_id,
+                                            ValueId v) {
+  if (!def_id.valid()) return nullptr;
+  const Op op = m.op(def_id);
+  const int64_t n = m.type(v).size();
+  if (op.kind == OpKind::Const &&
+      static_cast<size_t>(op.aux) + static_cast<size_t>(n) <= m.pool.size())
+    return m.pool.data() + op.aux;
+  if (op.kind == OpKind::Arg &&
+      static_cast<size_t>(op.aux) + static_cast<size_t>(n) <=
+          m.data_pool.size())
+    return m.data_pool.data() + op.aux;
+  return nullptr;
+}
+
+inline const double* const_pool_data(const Module& m, const FnInfo& I,
+                                     ValueId v, int64_t expected_len) {
+  if (m.type(v).size() != expected_len) return nullptr;
+  const OpId id = I.def(v);
+  if (!id.valid()) return nullptr;
+  const Op op = m.op(id);
+  if (op.kind != OpKind::Const ||
+      static_cast<size_t>(op.aux) + static_cast<size_t>(expected_len) >
+          m.pool.size())
+    return nullptr;
+  return m.pool.data() + op.aux;
+}
 
 // Calls edge(a, b) for each forward edge from value a to value b along
 // which a derivative can flow, over the non-pullback ops of `info`.
@@ -633,7 +767,19 @@ bool prove_prop_at(const Module& m, const FnInfo& I, OpId at_oi, ValueId x,
 // Passes that one pass file runs and another schedules. Each returns the
 // number of changes it made.
 int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C, PassStats* st);
-int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx);
+int rewrite_binomial_inv_logit(Module& m, uint32_t fn_idx,
+                               AnalysisCache* C = nullptr);
+int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                    PassStats* stats = nullptr);
+int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                        const PassOptions& opt, PassStats* stats = nullptr);
+int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                               const PassOptions& opt,
+                               PassStats* stats = nullptr);
+PassStats run_stanlir_passes_cached(Module& m, uint32_t fn_idx,
+                                    AnalysisCache& C, const PassOptions& opt);
+int sroa_small_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C,
+                       const PassOptions& opt);
 int hoist_check_loops_to_leaf_guards(Module& m, uint32_t fn_idx, PassStats* st);
 int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
                          const PassOptions& opt, PassStats* st);
@@ -723,6 +869,7 @@ struct DenseValueMap {
     return v.valid() ? v : fallback;
   }
   bool contains(uint32_t k) const { return get(k).valid(); }
+  bool count(uint32_t k) const { return contains(k); }
   void promote_(uint32_t extra_k) {
     uint32_t max_k = extra_k;
     for (const auto& kv : small_)
@@ -751,7 +898,21 @@ struct DenseValueMap {
     return vals_[k];
   }
   void set(uint32_t k, ValueId v) { (*this)[k] = v; }
+  bool insert(uint32_t k, ValueId v = ValueId{1}) {
+    ValueId& slot = (*this)[k];
+    const bool is_new = !slot.valid();
+    slot = v;
+    return is_new;
+  }
   ValueId at(uint32_t k) const { return get(k); }
+  template <typename F>
+  void for_each_key(F&& f) const {
+    if (dense_) {
+      for (uint32_t k : keys_) f(k);
+    } else {
+      for (const auto& kv : small_) f(kv.first);
+    }
+  }
   void clear() {
     if (dense_) {
       for (uint32_t k : keys_) vals_[k] = ValueId{};
@@ -759,6 +920,36 @@ struct DenseValueMap {
     } else {
       small_.clear();
     }
+  }
+};
+
+struct DenseBitSet {
+  std::vector<uint8_t> bits;
+  std::vector<uint32_t> keys;
+  size_t count_ = 0;
+  explicit DenseBitSet(size_t n = 0) : bits(n, 0) {}
+  bool empty() const { return count_ == 0; }
+  bool count(uint32_t k) const { return k < bits.size() && bits[k] != 0; }
+  bool has(uint32_t k) const { return count(k); }
+  bool insert(uint32_t k) {
+    if (k >= bits.size()) bits.resize(k + 1, 0);
+    if (bits[k]) return false;
+    bits[k] = 1;
+    keys.push_back(k);
+    ++count_;
+    return true;
+  }
+  bool add(uint32_t k) { return insert(k); }
+  void erase(uint32_t k) {
+    if (k < bits.size() && bits[k]) {
+      bits[k] = 0;
+      --count_;
+    }
+  }
+  void clear() {
+    for (uint32_t k : keys) bits[k] = 0;
+    keys.clear();
+    count_ = 0;
   }
 };
 

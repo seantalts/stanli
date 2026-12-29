@@ -26,16 +26,16 @@ multiply-add) are permitted, while domain checks, rejection behavior, and
 
 ## What speeds up automatically (no edits to your `.stan` file)
 
-| Model pattern | Optimization | Real corpus speedup |
+| Model pattern | Optimization | Speedup |
 | --- | --- | ---: |
-| Repeated rows / sufficient-statistic GLM (`ch12_m12_4`) | Sufficient-statistic / repeated-row collapse | **4,120×** vs. CmdStan (1T) |
-| Discrete / logit design matrix (`nes_logit_model`) | Sufficient-statistic / repeated-row collapse | **59.5×** vs. CmdStan (1T) |
-| Vectorized likelihoods (`radon_pooled`) | Stdlib inlining, staging & SIMD fusion | **33.7×** vs. CmdStan (1T) |
-| User-defined densities (`brms_com_poisson`) | Stan function inlining + hoisting + static AD + `veclift` JIT | **27.6×** vs. CmdStan (1T) |
-| Small fixed-size matrix ops (`ctsem_ctsm_400`) | Inline small-matrix lowering | **16.2×** vs. CmdStan (1T) |
+| Discrete outcomes with shared params (`ch12_m12_4`) | Outcome-frequency / sufficient-statistic collapse (`pass_vectorize_for_interp`) | **4,190×** vs. CmdStan (1T) |
+| Repeated design-matrix rows (`nes_logit_model`) | Sufficient-statistic / repeated-row GLM collapse (`pass_unique_rows`) | **57.5×** vs. CmdStan (1T) |
+| Scalar likelihood loop (`radon_pooled`) | Loop vectorization, stdlib inlining, loop fusion, hoisting & SIMD blocks | **34.1×** vs. CmdStan (1T) |
+| User-defined densities (`brms_com_poisson`) | Stan function inlining + hoisting + static AD + `veclift` JIT | **31×** vs. CmdStan (1T) |
+| Small fixed-size matrix state-space (`ctsem_ctsm_400`) | Loop-table specialization + inline small-matrix lowering + `veclift` JIT | **18×** vs. CmdStan (1T) |
 | Heavy independent per-observation loop (`cm_invgaussian`) | Automatic `OP_PAR_FOR` | **6.9×** (1T → 8T) |
 | Multi-subject resetting recurrence (`ctsem_ctsm_post4_100`) | Data-segmented `OP_PAR_FOR` | **5.8×** (1T → 8T) |
-| Hand-written scalar likelihood loop (5,000-term Student-t) | 64-lane SIMD block loop fusion | **3×** (75.6 → 25.2 µs) |
+| Hand-written scalar likelihood loop (5,000-term Student-t, synthetic) | 64-lane SIMD block loop fusion (`kForBlock` vs. whole-container) | **~1.9×** (46.0 → 23.8 µs) |
 
 All single-threaded ratios match [benchmarks.md](benchmarks.md); 1T → 8T scaling
 ratios match [within-chain-parallelism.md](within-chain-parallelism.md#measured-scaling).
@@ -192,7 +192,7 @@ for (n in 1:N)
   block form for every op and its derivative, stays a loop: the 64-element
   block engines run its forward and reverse passes together, where the
   whole-container form writes and reads a container per op. A hand-written
-  Student-t likelihood of 5000 terms runs 3x faster that way. Such a loop
+  Student-t likelihood of 5000 terms runs ~2× faster that way. Such a loop
   must not read a real value defined in an `if` branch or one real
   container at two indices; reverse mode would run either one trip at a
   time.
@@ -434,13 +434,13 @@ for (i in 1:N_subjects)
 
 | Model | Optimization family | Speedup |
 | --- | --- | ---: |
-| `ch12_m12_4` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **4,120×** |
-| `nes_logit_model` | Sufficient-statistic / repeated-row collapse (vs. CmdStan, 1T) | **59.5×** |
-| `radon_pooled` | Stdlib inlining, staging & SIMD fusion (vs. CmdStan, 1T) | **33.7×** |
-| `brms_com_poisson` | Stan function inlining + hoisting + static AD + `veclift` JIT (vs. CmdStan, 1T) | **27.6×** |
-| `ctsem_ctsm_400` | Inline small-matrix lowering (vs. CmdStan, 1T) | **16.2×** |
+| `ch12_m12_4` | Outcome-frequency / sufficient-statistic collapse (`pass_vectorize_for_interp`, vs. CmdStan, 1T) | **4,190×** |
+| `nes_logit_model` | Sufficient-statistic / repeated-row GLM collapse (`pass_unique_rows`, vs. CmdStan, 1T) | **57.5×** |
+| `radon_pooled` | Loop vectorization, stdlib inlining, loop fusion, hoisting & SIMD blocks (vs. CmdStan, 1T) | **34.1×** |
+| `brms_com_poisson` | Stan function inlining + hoisting + static AD + `veclift` JIT (vs. CmdStan, 1T) | **31×** |
+| `ctsem_ctsm_400` | Loop-table specialization + inline small-matrix lowering + `veclift` JIT (vs. CmdStan, 1T) | **18×** |
 | `ctsem_ctsm_post4_100` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.8×** |
-| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **5.6×** |
+| `ctsem_ctsm_400` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64; currently serial under `kSegMaxCarried = 64`, `n_out = 76`) | **5.6×** |
 | `ctsem_ctsm` | Data-segmented `OP_PAR_FOR` (1T → 8T on Mac ARM64) | **3.7×** |
 
 Single-threaded vs. CmdStan ratios come from [benchmarks.md](benchmarks.md);

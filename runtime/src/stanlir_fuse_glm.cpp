@@ -9,6 +9,7 @@
 #include <stanli/pairwise_sum.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_passes.hpp>
+#include "stanlir_passes_internal.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -258,11 +259,7 @@ class IrGlmFuser {
   bool is_var(ValueId v) const { return m_.type(v).has(ir::kStaticVar); }
   static bool is_fwd_kernel(const ir::Op& op, int n_in, int n_out,
                             bool no_regions = false, bool pure = false) {
-    return op.kind == OpKind::CallKernel &&
-           (KernelCall)op.sub == KernelCall::Forward &&
-           (n_in < 0 || op.n_in == n_in) && (n_out < 0 || op.n_out == n_out) &&
-           (!no_regions || op.n_regions == 0) &&
-           (!pure || (op.flags & ir::kEffect) == 0);
+    return ir::pass_detail::is_fwd_call(op, n_in, n_out, no_regions, pure);
   }
   bool try_glm_layout(const std::vector<int32_t>& idata, GlmLayout* out) const {
     try {
@@ -830,12 +827,7 @@ class IrGlmFuser {
   // Whether v holds finite values whenever it is data: a constant or the
   // module's data.
   bool finite_if_data(ValueId v) const {
-    const std::optional<ir::Op> d = op_of(v);
-    const double* p = nullptr;
-    if (d && d->kind == OpKind::Const) p = &m_.pool[d->aux];
-    if (d && d->kind == OpKind::Arg &&
-        (int64_t)d->aux + len(v) <= (int64_t)m_.data_pool.size())
-      p = m_.data_pool.data() + d->aux;
+    const double* p = ir::pass_detail::const_or_data_pool_ptr(m_, def(v), v);
     for (int64_t k = 0; p && k < len(v); ++k)
       if (!std::isfinite(p[k])) return false;
     return true;

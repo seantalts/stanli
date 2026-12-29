@@ -116,21 +116,19 @@ ValueId emit_val(Module& m, Type t, OpKind kind, uint16_t sub,
   return y;
 }
 
-ValueId emit_const(Module& m, Type t, const double* x, vector<OpId>& out) {
-  const auto c = new_const(m, t, x);
-  out.push_back(c.first);
-  return c.second;
-}
-
 ValueId emit_i32_const(Module& m, double d, vector<OpId>& out) {
-  return emit_const(m, Type::scalar(Elem::I32), &d, out);
+  Type t = Type::scalar(Elem::I32);
+  t.flags = kData;
+  const uint32_t at = (uint32_t)m.pool.size();
+  m.pool.push_back(d);
+  return emit_val(m, t, OpKind::Const, 0, {}, out, at);
 }
 
 ValueId emit_ivec_const(Module& m, const vector<int32_t>& idx,
                         vector<OpId>& out) {
   vector<double> fi(idx.begin(), idx.end());
-  return emit_const(m, Type::vec((int32_t)idx.size(), Elem::I32), fi.data(),
-                    out);
+  return emit_const(m, out, Type::vec((int32_t)idx.size(), Elem::I32),
+                    fi.data());
 }
 
 ValueId emit_i32_bin(Module& m, BinaryOp op, ValueId a, ValueId b,
@@ -151,12 +149,6 @@ void emit_run_gather(Module& m, ValueId src, ValueId idx, ValueId dst,
       dt.rank == 1 ? dst : add_value(m, vec_type(elem_len, dt.elem, fl));
   out.push_back(add_op(m, OpKind::Gather, 0, {src, start}, {g}, 0, kGatherRun));
   if (g != dst) out.push_back(add_op(m, OpKind::Reshape, 0, {g}, {dst}));
-}
-
-void prepend_ops(Module& m, RegionId r, const vector<OpId>& ops) {
-  if (ops.empty()) return;
-  vector<OpId>& dst = m.region(r).ops;
-  dst.insert(dst.begin(), ops.begin(), ops.end());
 }
 
 int run_dead_code(Module& m, uint32_t fn_idx, PassStats* stats) {
@@ -1333,7 +1325,7 @@ class Recorder {
     const Op fo = m_.op(p.nest);
     const int64_t N = (int64_t)p.shape.size();
     const auto constant = [&](Type t, const double* x) {
-      return emit_const(m_, t, x, entry);
+      return emit_const(m_, entry, t, x);
     };
     const Type ti = Type::scalar(Elem::I32);
     vector<int32_t> slot_pos(p.slots.size(), -1);

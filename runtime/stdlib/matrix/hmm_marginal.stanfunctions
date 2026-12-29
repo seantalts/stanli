@@ -1,0 +1,109 @@
+// hmm_marginal(log_omegas, Gamma, rho), after Stan Math's
+// rev/fun/hmm_marginal.hpp and prim/err/hmm_check.hpp.
+//
+// The forward algorithm rescales each column by stop_grad(max(alpha)). Because
+// log(sum(alpha / c)) + log(c) == log(sum(alpha)) for any positive constant c,
+// detaching c with stop_grad keeps reverse-mode AD exact without a custom VJP
+// for the whole HMM and without propagating gradients through max().
+
+void hmm_check_consistent_size(string fn, string arg, int actual,
+                               int expected) {
+  if (actual != expected)
+    fatal_error(
+        fn, ": ", arg, " has dimension = ", actual,
+        ", expecting dimension = ", expected,
+        "; a function was called with arguments of different scalar, array, ",
+        "vector, or matrix types, and they were not consistently sized;  all ",
+        "arguments must be scalars or multidimensional values of the same ",
+        "shape.");
+}
+
+void hmm_check_args(string fn, matrix log_omegas, matrix Gamma, vector rho) {
+  int K = rows(log_omegas);
+  hmm_check_consistent_size(fn, "rho", rows(rho), K);
+  check_square(fn, "Gamma", Gamma);
+  if (rows(Gamma) == 0)
+    fatal_error(fn, ": Gamma has size 0, but must have a non-zero size");
+  if (cols(Gamma) != K)
+    fatal_error(fn, ": Columns of Gamma (", cols(Gamma),
+                ") and rows of log_omegas (", K, ") must match in size");
+  if (cols(log_omegas) <= 0)
+    fatal_error(fn, ": log_omegas must have at least one column");
+  check_simplex(fn, "rho", rho);
+  for (i in 1:rows(Gamma))
+    check_simplex(fn, "Gamma[i, ]", Gamma[i, ]');
+}
+
+real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
+  hmm_check_args("hmm_marginal", log_omegas, Gamma, rho);
+  int K = rows(log_omegas);
+  int T = cols(log_omegas);
+  matrix[K, K] Gt = Gamma';
+  // Keep the hot forward loop branch-free. Only enter the shifted log-space
+  // path when an emission approaches IEEE-754 subnormal range (exp(-690)
+  // ~ 2.2e-300), where dividing by stop_grad(norm) would overflow 1 / norm
+  // in reverse-mode AD.
+  if (min(log_omegas) < -690.0) {
+    real init_s = 0.0;
+    vector[K] a0 = exp(log_omegas[, 1]) .* rho;
+    real n0 = stop_grad(max(a0));
+    if (n0 > 0.0 && n0 <= 1e-300) {
+      real s0 = negative_infinity();
+      for (k in 1:K) {
+        if (rho[k] > 0.0 && log_omegas[k, 1] > s0) s0 = log_omegas[k, 1];
+      }
+      s0 = stop_grad(s0);
+      if (!is_inf(s0) && !is_nan(s0)) {
+        init_s = s0;
+        for (k in 1:K) {
+          if (rho[k] == 0.0 && log_omegas[k, 1] - init_s > 700.0)
+            a0[k] = 0.0;
+          else
+            a0[k] = exp(log_omegas[k, 1] - init_s) * rho[k];
+        }
+        n0 = stop_grad(max(a0));
+      }
+    }
+    vector[K] alpha = a0 / n0;
+    real log_norm = init_s + log(n0);
+    for (t in 2:T) {
+      vector[K] prev = Gt * alpha;
+      alpha = exp(log_omegas[, t]) .* prev;
+      real col_norm = stop_grad(max(alpha));
+      real col_s = 0.0;
+      if (col_norm > 0.0 && col_norm <= 1e-300) {
+        real s_col = negative_infinity();
+        for (k in 1:K) {
+          if (prev[k] > 0.0 && log_omegas[k, t] > s_col)
+            s_col = log_omegas[k, t];
+        }
+        s_col = stop_grad(s_col);
+        if (!is_inf(s_col) && !is_nan(s_col)) {
+          col_s = s_col;
+          for (k in 1:K) {
+            if (prev[k] == 0.0 && log_omegas[k, t] - col_s > 700.0)
+              alpha[k] = 0.0;
+            else
+              alpha[k] = exp(log_omegas[k, t] - col_s) * prev[k];
+          }
+          col_norm = stop_grad(max(alpha));
+        }
+      }
+      alpha = alpha / col_norm;
+      log_norm = col_s + log(col_norm) + log_norm;
+    }
+    return log(sum(alpha)) + log_norm;
+  }
+  matrix[K, T] omegas = exp(log_omegas);
+  vector[K] alpha = omegas[, 1] .* rho;
+  real norm = stop_grad(max(alpha));
+  alpha = alpha / norm;
+  real log_norm = log(norm);
+  for (t in 2:T) {
+    alpha = omegas[, t] .* (Gt * alpha);
+    real col_norm = stop_grad(max(alpha));
+    alpha = alpha / col_norm;
+    log_norm = log(col_norm) + log_norm;
+  }
+  return log(sum(alpha)) + log_norm;
+}

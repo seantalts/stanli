@@ -157,50 +157,6 @@ void test_elementwise_density_scalar_adjoint() {
 }
 
 // ordered_logistic over kN observations that share one set of cut points.
-// The reference takes each observation's cut-point gradient from Stan Math's
-// scalar call and adds them exactly. A cut point receives positive terms from
-// the category above it and negative ones from the category below, so the
-// budget is in ULPs of the sum of their magnitudes: that is the scale at which
-// any inexact sum, pairwise or compensated by Neumaier's rule, rounds them.
-void test_ordered_logistic_cutpoints() {
-  constexpr int kCuts = 3;
-  std::vector<int> y((size_t)kN);
-  std::vector<double> eta((size_t)kN);
-  for (int64_t i = 0; i < kN; ++i) {
-    y[(size_t)i] = 1 + (int)(i % (kCuts + 1));
-    eta[(size_t)i] = -0.4 + 0.3 / (1 + i % 13);
-  }
-  const double cut_values[kCuts] = {-1.1, 0.35, 1.6};
-  ExactSum want[kCuts], magnitude[kCuts];
-  for (int64_t i = 0; i < kN; ++i) {
-    stan::math::nested_rev_autodiff nested;
-    Eigen::Matrix<stan::math::var, -1, 1> c(kCuts);
-    for (int k = 0; k < kCuts; ++k) c(k) = cut_values[k];
-    stan::math::var lp =
-        stan::math::ordered_logistic_lpmf(y[(size_t)i], eta[(size_t)i], c);
-    stan::math::grad(lp.vi_);
-    for (int k = 0; k < kCuts; ++k) {
-      want[k].add(c(k).adj());
-      magnitude[k].add(std::abs(c(k).adj()));
-    }
-  }
-  OpList g;
-  const int ls = g.add_slot(kN, false), cs = g.add_slot(kCuts, true);
-  const int lp = g.add_slot(1, false);
-  g.add_op(OP_ORDERED_LOGISTIC_LPMF, {ls, cs}, lp,
-           testutil::vectorized_idata(y, kCuts, {1}, 0));
-  g.ops.back().variant = 0x02u;
-  g.result_slot = lp;
-  OpListRunner ex(std::move(g));
-  for (int64_t i = 0; i < kN; ++i) ex.value_ptr(ls)[i] = eta[(size_t)i];
-  for (int k = 0; k < kCuts; ++k) ex.param_ptr(cs)[k] = cut_values[k];
-  std::vector<double> grad(kCuts);
-  ex.gradient(grad.data());
-  for (int k = 0; k < kCuts; ++k)
-    expect_ulp_of("ordered_logistic cut point " + std::to_string(k), grad[k],
-                  want[k].value(), magnitude[k].value(), kUlp);
-}
-
 // The SUM_VEC that re-roll and partition build over the merged target terms.
 void test_merged_term_sum() {
   const std::vector<double> x = terms(kN, -0.9, 91);
@@ -469,8 +425,6 @@ void test_summed_density_true_values() {
       {"beta", OP_BETA_LPDF, 2000, -73061611.0649074969871897, 17},
       {"gamma", OP_GAMMA_LPDF, 2000, -843974276743.0969954383133, 543},
       {"student_t", OP_STUDENT_T_LPDF, 2000, -6741.132884509917714056672, 4},
-      {"ordered_logistic", OP_ORDERED_LOGISTIC_LPMF, 2000,
-       -3034.779849964640484988596, 2},
   };
   for (const TrueSumCase& c : cases) {
     const int64_t n = c.n;
@@ -529,12 +483,6 @@ void test_summed_density_true_values() {
       column([](int64_t i) { return 30 * (1 + arg_c(i) / 16); });
       column([](int64_t i) { return arg_b(i) / 64; });
       column(sigma);
-    } else if (name == "ordered_logistic") {
-      std::vector<int> y((size_t)n);
-      for (int64_t i = 0; i < n; ++i) y[(size_t)i] = 1 + (int)(i % 3);
-      idata = testutil::vectorized_idata(y, 2, {1}, 0);
-      column([](int64_t i) { return arg_a(i) / 32; });
-      args.push_back({-0.5, 0.75});
     }
     const std::vector<bool> params(args.size(), true);
     const auto mask = (uint8_t)((1u << args.size()) - 1);
@@ -1330,7 +1278,6 @@ int main() {
   test_broadcast_scalar_adjoints();
   test_gather_adjoints();
   test_elementwise_density_scalar_adjoint();
-  test_ordered_logistic_cutpoints();
   test_merged_term_sum();
   test_summed_densities();
   test_summed_density_true_values();

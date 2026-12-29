@@ -806,6 +806,21 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
 
   Builder b(m);
   int n_inlined = 0;
+  auto find_sinkable_target_add = [](const Module& mod, RegionId r,
+                                     size_t start_idx, ValueId out,
+                                     OpId ta_oi) -> size_t {
+    const auto& ops = mod.region(r).ops;
+    const Op ta_op = mod.op(ta_oi);
+    if (ta_op.kind != OpKind::TargetAdd || ta_op.n_in != 1 ||
+        mod.in(ta_op, 0) != out)
+      return ops.size();
+    for (size_t j = start_idx + 1; j < ops.size(); ++j) {
+      if (ops[j] == ta_oi) return j;
+      const Op mid = mod.op(ops[j]);
+      if (mid.n_regions > 0 || op_is_pinned(mid)) break;
+    }
+    return ops.size();
+  };
   auto rewrite = [&](auto&& self, RegionId r) -> void {
     const vector<OpId> orig_ops = m.region(r).ops;
     // A summed vectorized call whose only use is a TargetAdd that follows it

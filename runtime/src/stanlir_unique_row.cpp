@@ -177,17 +177,8 @@ class UniqueRows {
 
   // The values of v when an Arg (the bound data) or a Const defines it.
   const double* values(ValueId v) const {
-    const OpId d = def(v);
-    if (!d.valid() || m_.type(v).elem != Elem::F64) return nullptr;
-    const Op op = m_.op(d);
-    const int64_t n = len(v);
-    if (op.kind == OpKind::Const &&
-        (int64_t)op.aux + n <= (int64_t)m_.pool.size())
-      return m_.pool.data() + op.aux;
-    if (op.kind == OpKind::Arg &&
-        (int64_t)op.aux + n <= (int64_t)m_.data_pool.size())
-      return m_.data_pool.data() + op.aux;
-    return nullptr;
+    if (m_.type(v).elem != Elem::F64) return nullptr;
+    return pass_detail::const_or_data_pool_ptr(m_, def(v), v);
   }
   static bool all_finite(const double* p, int64_t n) {
     for (int64_t k = 0; k < n; ++k)
@@ -201,10 +192,7 @@ class UniqueRows {
   // A forward OP_MATVEC of a data matrix: its rows, columns and design.
   bool matvec(OpId d, int64_t* rows, int64_t* cols) const {
     const Op op = m_.op(d);
-    if (op.kind != OpKind::CallKernel ||
-        (KernelCall)op.sub != KernelCall::Forward || op.n_in != 2 ||
-        op.n_out != 1 || op.n_regions != 0)
-      return false;
+    if (!pass_detail::is_fwd_call(op, 2, 1, /*no_regions=*/true)) return false;
     const KernelSite& s = m_.site(op.site_id());
     if (s.opcode != OP_MATVEC || s.idata.size() != 2) return false;
     *rows = s.idata[0];

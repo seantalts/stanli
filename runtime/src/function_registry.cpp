@@ -478,7 +478,7 @@ constexpr BuiltinRow kBuiltinRowsBeforeRng[] = {
     FR_MAT("hypergeometric_3F2", BM::Hypergeometric3F2, OP_HYPERGEOMETRIC_3F2,
            3),
     FR_MAT("log_mix", BM::LogMix, OP_LOG_MIX_VEC, 2),
-    FR_MAT("hmm_marginal", BM::HmmMarginal, OP_HMM_MARGINAL, 3),
+    FR_MAT("hmm_marginal", BM::None, OP_COUNT_, 3),
     FR_MAT("hmm_hidden_state_prob", BM::HmmHiddenStateProb,
            OP_HMM_HIDDEN_STATE_PROB, 3),
     FR_MAT("hypergeometric_pFq", BM::HypergeometricPFq, OP_HYPERGEOMETRIC_PFQ,
