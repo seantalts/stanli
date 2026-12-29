@@ -810,18 +810,28 @@ struct BlockGen {
     pd = Pend{};
     if (c.valid()) fail_if(it, c);
   }
-  // Emit a simple counted loop i = 0, step, 2*step, ... while i < n.
-  void for_lanes(Value n, int64_t step, FunctionRef<void(Value)> body_fn) {
+  // Emit a simple counted loop i = start, start + step, ... while i < n.
+  // Returns the final i when `out_end` is true (used for W > 4 vector tails).
+  Value for_lanes_from(Value start, Value n, int64_t step,
+                       FunctionRef<void(Value)> body_fn, bool cond_le = false,
+                       bool need_end = false) {
     const mj::Block head = e.block({Type::I64}), body = e.block(),
-                    done = e.block();
-    b().br(head, {ci(0)});
+                    done = need_end ? e.block({Type::I64}) : e.block();
+    b().br(head, {start});
     b().set_block(head);
     const Value i = b().param(head, 0);
-    b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {});
+    const Value go = cond_le ? b().cmp(Cond::Le, b().add(i, ci(step)), n)
+                             : b().cmp(Cond::Lt, i, n);
+    b().br_cond(go, body, {}, done,
+                need_end ? std::vector<Value>{i} : std::vector<Value>{});
     b().set_block(body);
     body_fn(i);
     b().br(head, {b().add(i, ci(step))});
     b().set_block(done);
+    return need_end ? b().param(done, 0) : Value{};
+  }
+  void for_lanes(Value n, int64_t step, FunctionRef<void(Value)> body_fn) {
+    for_lanes_from(ci(0), n, step, body_fn);
   }
   // Collect params [first, first + count) of block `blk`.
   std::vector<Value> blk_params(mj::Block blk, size_t first, size_t count) {
@@ -830,6 +840,44 @@ struct BlockGen {
     for (size_t k = 0; k < count; ++k)
       out.push_back(b().param(blk, (int)(first + k)));
     return out;
+  }
+  static std::vector<Type> carry_types(size_t n) {
+    std::vector<Type> types{Type::I64};
+    types.insert(types.end(), n, Type::F64);
+    return types;
+  }
+  static std::vector<Value> prepend_val(Value first,
+                                        const std::vector<Value>& rest) {
+    std::vector<Value> out{first};
+    out.insert(out.end(), rest.begin(), rest.end());
+    return out;
+  }
+  DenseTileMap<Value> collect_run_splats(size_t first, size_t last) {
+    DenseTileMap<Value> splats;
+    std::vector<int32_t> r;
+    for (size_t k = first; k < last; ++k) {
+      reads_of(p.code[k], r);
+      for (int32_t t : r)
+        if (const Value* iv = inv.get(t); iv && !splats.count(t))
+          splats[t] = b().splat(*iv);
+    }
+    return splats;
+  }
+  void store_deferred_scatters(Iter& it, size_t first, size_t last,
+                               DenseTileSet& stored) {
+    for (size_t k = first; k < last; ++k) {
+      const Instr& I = p.code[k];
+      if (I.k != K::AccIndex || scatter_inline[k]) continue;
+      if (stored.insert(I.a)) step_st(it, get(it, I.a), I.a);
+      if (I.b != p.iv && stored.insert(I.b)) step_st(it, get(it, I.b), I.b);
+    }
+  }
+  void update_aff(Iter& it, const Instr& I, bool is_add) {
+    int64_t c = 0;
+    if (it.aff.count(I.a) && int_const(I.b, &c))
+      it.aff[I.y] = it.aff[I.a] + (is_add ? c : -c);
+    else if (is_add && it.aff.count(I.b) && int_const(I.a, &c))
+      it.aff[I.y] = it.aff[I.b] + c;
   }
   // The interpreter's index_in_bounds for each lane of raw: an exact int in
   // [0, size); the i64 index of lane j.
@@ -846,13 +894,9 @@ struct BlockGen {
     // An invariant operand's tile holds its value in every lane.
     const Value x = get(it, I.a), z = get(it, I.b);
     {
-      int64_t c = 0;
       const auto o = (BinaryOp)I.sub;
-      if ((o == BinaryOp::Add || o == BinaryOp::Sub) && it.aff.count(I.a) &&
-          int_const(I.b, &c))
-        it.aff[I.y] = it.aff[I.a] + (o == BinaryOp::Add ? c : -c);
-      else if (o == BinaryOp::Add && it.aff.count(I.b) && int_const(I.a, &c))
-        it.aff[I.y] = it.aff[I.b] + c;
+      if (o == BinaryOp::Add || o == BinaryOp::Sub)
+        update_aff(it, I, o == BinaryOp::Add);
     }
     Value y;
     switch ((BinaryOp)I.sub) {
@@ -916,11 +960,7 @@ struct BlockGen {
         const int64_t lo = both ? (is_add ? rx.lo + rz.lo : rx.lo - rz.hi) : 0;
         const int64_t hi = both ? (is_add ? rx.hi + rz.hi : rx.hi - rz.lo) : 0;
         if (both && lo >= INT32_MIN && hi <= INT32_MAX) {
-          int64_t c = 0;
-          if (it.aff.count(I.a) && int_const(I.b, &c))
-            it.aff[I.y] = it.aff[I.a] + (is_add ? c : -c);
-          else if (is_add && it.aff.count(I.b) && int_const(I.a, &c))
-            it.aff[I.y] = it.aff[I.b] + c;
+          update_aff(it, I, is_add);
           if (lo <= 0 && hi >= 0 &&
               (is_add ? (rx.may_neg0 && rz.may_neg0) : rx.may_neg0))
             s = b().add(s, vsplat(0.0));
@@ -1275,24 +1315,14 @@ struct BlockGen {
   // remainder step when W == 8 and n is 4 mod 8).
   void fused_run(size_t first, size_t last, int run, Value s, Value n,
                  mj::Block fail, bool hoisted) {
-    DenseTileMap<Value> splats;
-    std::vector<int32_t> r;
-    for (size_t k = first; k < last; ++k) {
-      reads_of(p.code[k], r);
-      for (int32_t t : r) {
-        if (const Value* iv = inv.get(t); iv && !splats.count(t))
-          splats[t] = b().splat(*iv);
-      }
-    }
+    DenseTileMap<Value> splats = collect_run_splats(first, last);
     const bool commit = single_run_commit && !hoisted;
     std::vector<Value> init;
     if (commit) init = commit_init();
-    std::vector<Type> types{Type::I64};
-    for (size_t k = 0; k < init.size(); ++k) types.push_back(Type::F64);
+    const std::vector<Type> types = carry_types(init.size());
     const mj::Block head = e.block(types), body = e.block(),
                     done = e.block(types);
-    std::vector<Value> args{ci(0)};
-    args.insert(args.end(), init.begin(), init.end());
+    const std::vector<Value> args = prepend_val(ci(0), init);
     prime_vconst();
     SmallMap<PtrKey, Value> pre;
     if (!hoisted) pre = run_ptrs(first, last, s);
@@ -1339,12 +1369,7 @@ struct BlockGen {
         if (hoisted || live_out(t, run)) step_st(it, it.cur[t], t);
       if (commit && has_deferred_scatter) {
         DenseTileSet stored;
-        for (size_t k = first; k < last; ++k) {
-          const Instr& I = p.code[k];
-          if (I.k != K::AccIndex || scatter_inline[k]) continue;
-          if (stored.insert(I.a)) step_st(it, get(it, I.a), I.a);
-          if (I.b != p.iv && stored.insert(I.b)) step_st(it, get(it, I.b), I.b);
-        }
+        store_deferred_scatters(it, first, last, stored);
       }
       if (commit) {
         for (int j = 0; j < step_lanes; ++j)
@@ -1357,32 +1382,29 @@ struct BlockGen {
     b().br(head, args);
     b().set_block(head);
     const Value i = b().param(head, 0);
-    std::vector<Value> c = blk_params(head, 1, init.size()), out{i};
-    out.insert(out.end(), c.begin(), c.end());
+    std::vector<Value> c = blk_params(head, 1, init.size());
+    const std::vector<Value> out = prepend_val(i, c);
     const Value go = W > 4 ? b().cmp(Cond::Le, b().add(i, ci(W)), n)
                            : b().cmp(Cond::Lt, i, n);
     b().br_cond(go, body, {}, done, out);
     b().set_block(body);
     emit_step(i, c, out, W);
-    std::vector<Value> back{b().add(i, ci(W))};
-    if (commit) back.insert(back.end(), c.begin(), c.end());
-    b().br(head, back);
+    b().br(head, commit ? prepend_val(b().add(i, ci(W)), c)
+                        : std::vector<Value>{b().add(i, ci(W))});
 
     mj::Block final_done = done;
     if (W > 4 && !hoisted) {
       b().set_block(done);
       const Value rem_i = b().param(done, 0);
-      std::vector<Value> rem_c = blk_params(done, 1, init.size()),
-                         rem_out{rem_i};
-      rem_out.insert(rem_out.end(), rem_c.begin(), rem_c.end());
+      std::vector<Value> rem_c = blk_params(done, 1, init.size());
+      const std::vector<Value> rem_out = prepend_val(rem_i, rem_c);
       const mj::Block rem4 = e.block();
       final_done = e.block(types);
       b().br_cond(b().cmp(Cond::Lt, rem_i, n), rem4, {}, final_done, rem_out);
       b().set_block(rem4);
       emit_step(rem_i, rem_c, rem_out, 4);
-      std::vector<Value> rem_done{b().add(rem_i, ci(4))};
-      if (commit) rem_done.insert(rem_done.end(), rem_c.begin(), rem_c.end());
-      b().br(final_done, rem_done);
+      b().br(final_done, commit ? prepend_val(b().add(rem_i, ci(4)), rem_c)
+                                : std::vector<Value>{b().add(rem_i, ci(4))});
     }
 
     if (commit) {
@@ -1400,6 +1422,13 @@ struct BlockGen {
     vconst.clear();  // other code need not follow this loop's entry
   }
 
+  void call_tile_fn(const void* fn, int n_ptrs, bool i64_cnt, bool has_i32,
+                    std::vector<Value> args) {
+    std::vector<Type> params((size_t)n_ptrs, Type::I64);
+    params.push_back(i64_cnt ? Type::I64 : Type::I32);
+    if (has_i32) params.push_back(Type::I32);
+    b().call(fn, Sig{Type::Void, std::move(params), (1u << n_ptrs) - 1u}, args);
+  }
   // A call of the program's lane loop or BLOCK_* callout for I.
   // When `off` is valid, runs a single lane at byte offset `off`.
   void emit_instr_call(const Instr& I, Value n, bool full, Value off) {
@@ -1407,40 +1436,21 @@ struct BlockGen {
       return off.valid() ? b().add(tile_addr(t), off) : tile_addr(t);
     };
     const bool use_callout = !off.valid() && full && I.callout;
-    const Value cnt = off.valid() ? ci(1) : n;
-    const Value n32 = use_callout ? b().narrow(n) : Value{};
+    const Value cnt = use_callout ? b().narrow(n) : (off.valid() ? ci(1) : n);
+    const void* fn = use_callout ? I.callout : (const void*)I.lane;
     switch (I.k) {
-      case K::Unary:
-        if (use_callout)
-          b().call(I.callout,
-                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
-                   {T(I.a), T(I.y), n32});
-        else
-          b().call((const void*)I.lane,
-                   Sig{Type::Void,
-                       {Type::I64, Type::I64, Type::I64, Type::I32},
-                       0b11},
-                   {T(I.a), T(I.y), cnt, e.ci32((int32_t)I.aux)});
+      case K::Unary: {
+        std::vector<Value> args{T(I.a), T(I.y), cnt};
+        if (!use_callout) args.push_back(e.ci32((int32_t)I.aux));
+        call_tile_fn(fn, 2, !use_callout, !use_callout, std::move(args));
         return;
+      }
       case K::Binary:
-        if (use_callout)
-          b().call(I.callout,
-                   Sig{Type::Void,
-                       {Type::I64, Type::I64, Type::I64, Type::I32},
-                       0b111},
-                   {T(I.a), T(I.b), T(I.y), n32});
-        else
-          b().call((const void*)I.lane,
-                   Sig{Type::Void,
-                       {Type::I64, Type::I64, Type::I64, Type::I64},
-                       0b111},
-                   {T(I.a), T(I.b), T(I.y), cnt});
+        call_tile_fn(fn, 3, !use_callout, false, {T(I.a), T(I.b), T(I.y), cnt});
         return;
       case K::AccUnary:
         if (use_callout) {
-          b().call(I.callout,
-                   Sig{Type::Void, {Type::I64, Type::I64, Type::I32}, 0b11},
-                   {T(I.a), T(p.scratch), n32});
+          call_tile_fn(I.callout, 2, false, false, {T(I.a), T(p.scratch), cnt});
           for_lanes(n, W, [&](Value i) {
             const Value t = lane_ld(Type::F64V, I.c, i);
             const Value sl = lane_ld(Type::F64V, p.scratch, i);
@@ -1448,46 +1458,24 @@ struct BlockGen {
                     i);
           });
         } else {
-          b().call(
-              (const void*)I.lane,
-              Sig{Type::Void,
-                  {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                   Type::I32},
-                  0b1111},
+          call_tile_fn(
+              (const void*)I.lane, 4, true, true,
               {T(I.a), T(I.b), T(I.c), T(I.da), cnt, e.ci32((int32_t)I.aux)});
         }
         return;
       case K::AccBinary:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                      Type::I64, Type::I64, Type::I32},
-                     0b111111},
-                 {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), cnt,
-                  e.ci32((int32_t)I.law)});
+        call_tile_fn((const void*)I.lane, 6, true, true,
+                     {T(I.a), T(I.b), T(I.c), T(I.d), T(I.da), T(I.db), cnt,
+                      e.ci32((int32_t)I.law)});
         return;
       case K::LogMix:
-        if (use_callout)
-          b().call(I.callout,
-                   Sig{Type::Void,
-                       {Type::I64, Type::I64, Type::I64, Type::I64, Type::I32},
-                       0b1111},
-                   {T(I.a), T(I.b), T(I.c), T(I.y), n32});
-        else
-          b().call((const void*)I.lane,
-                   Sig{Type::Void,
-                       {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64},
-                       0b1111},
-                   {T(I.a), T(I.b), T(I.c), T(I.y), cnt});
+        call_tile_fn(fn, 4, !use_callout, false,
+                     {T(I.a), T(I.b), T(I.c), T(I.y), cnt});
         return;
       case K::AccLogMix:
-        b().call((const void*)I.lane,
-                 Sig{Type::Void,
-                     {Type::I64, Type::I64, Type::I64, Type::I64, Type::I64,
-                      Type::I64, Type::I64, Type::I64, Type::I64},
-                     0b11111111},
-                 {T(I.a), T(I.b), T(I.c), T(I.d), T(I.y), T(I.da), T(I.db),
-                  T(I.dc), cnt});
+        call_tile_fn((const void*)I.lane, 8, true, false,
+                     {T(I.a), T(I.b), T(I.c), T(I.d), T(I.y), T(I.da), T(I.db),
+                      T(I.dc), cnt});
         return;
       default:
         e.fail("block: unexpected call instruction");
@@ -1583,26 +1571,38 @@ struct BlockGen {
       b().store(c[q++], e.A_, (int32_t)off, adj_word(off));
   }
   // One lane of commit_lanes; lane(t) is the lane's value of tile t.
-  void commit_lane(std::vector<Value>& c, FunctionRef<Value(int32_t)> lane) {
+  // When tmasks/smasks are provided (p.has_if_mask), gate each update on bit l.
+  void commit_lane(std::vector<Value>& c, FunctionRef<Value(int32_t)> lane,
+                   const std::vector<Value>* tmasks = nullptr,
+                   const std::vector<Value>* smasks = nullptr,
+                   Value l = Value{}) {
+    const auto bit_take = [&](Value mask) {
+      return b().cmp(Cond::Ne, b().band(b().lshr(mask, l), ci(1)), ci(0));
+    };
     const size_t c0 =
         plan.target_adds.empty() ? 0 : (any_comp_target() ? 2 : 1);
     for (size_t k = 0; k < plan.target_adds.size(); ++k) {
+      const Value take =
+          tmasks && (*tmasks)[k].valid() ? bit_take((*tmasks)[k]) : Value{};
       const Value v = lane(p.target_tiles[k]);
-      if (plan.target_adds[k].compensated)
-        fold(c[0], &c[1], v, Value{});
+      Value* ee = plan.target_adds[k].compensated ? &c[1] : nullptr;
+      if (take.valid() || ee)
+        fold(c[0], ee, v, take);
       else
         c[0] = b().add(c[0], v);
     }
     for (int32_t k = 0; k < n_sh; ++k) {
       Value take;
-      if (p.shadow_partial[(size_t)k])
+      if (smasks && (*smasks)[(size_t)k].valid())
+        take = bit_take((*smasks)[(size_t)k]);
+      else if (p.shadow_partial[(size_t)k])
         take = b().cmp(Cond::Ne, lane(mask0 + k), cf(0.0));
       const Value v = lane(p.shadow0 + k);
       Value& cell = c[c0 + (size_t)carried_index(sh_cell[(size_t)k])];
-      if (sh_comp[(size_t)k] >= 0)
-        fold(cell, &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])], v, take);
-      else
-        fold(cell, nullptr, v, take);
+      Value* ee = sh_comp[(size_t)k] >= 0
+                      ? &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])]
+                      : nullptr;
+      fold(cell, ee, v, take);
     }
   }
 
@@ -1662,85 +1662,26 @@ struct BlockGen {
           smasks[(size_t)k] =
               ref_mask_i64(p.shadow_mask[(size_t)k], n, all_mask);
     }
-    std::vector<Type> types{Type::I64};
-    for (size_t k = 0; k < init.size(); ++k) types.push_back(Type::F64);
+    const std::vector<Type> types = carry_types(init.size());
     const mj::Block head = e.block(types), body = e.block(),
                     done = e.block(types);
-    std::vector<Value> args{ci(0)};
-    args.insert(args.end(), init.begin(), init.end());
-    b().br(head, args);
+    b().br(head, prepend_val(ci(0), init));
     b().set_block(head);
     const Value l = b().param(head, 0);
-    std::vector<Value> c = blk_params(head, 1, init.size()), out{l};
-    out.insert(out.end(), c.begin(), c.end());
-    b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, out);
+    std::vector<Value> c = blk_params(head, 1, init.size());
+    b().br_cond(b().cmp(Cond::Lt, l, n), body, {}, done, prepend_val(l, c));
     b().set_block(body);
-    if (p.has_if_mask) {
-      const size_t c0 =
-          plan.target_adds.empty() ? 0 : (any_comp_target() ? 2 : 1);
-      for (size_t k = 0; k < plan.target_adds.size(); ++k) {
-        Value take;
-        if (tmasks[k].valid())
-          take =
-              b().cmp(Cond::Ne, b().band(b().lshr(tmasks[k], l), ci(1)), ci(0));
-        const Value v = lane_ld(Type::F64, p.target_tiles[k], l);
-        if (plan.target_adds[k].compensated)
-          fold(c[0], &c[1], v, take);
-        else
-          fold(c[0], nullptr, v, take);
-      }
-      for (int32_t k = 0; k < n_sh; ++k) {
-        Value take;
-        if (smasks[(size_t)k].valid())
-          take = b().cmp(
-              Cond::Ne, b().band(b().lshr(smasks[(size_t)k], l), ci(1)), ci(0));
-        else if (p.shadow_partial[(size_t)k])
-          take = b().cmp(Cond::Ne, lane_ld(Type::F64, mask0 + k, l), cf(0.0));
-        const Value v = lane_ld(Type::F64, p.shadow0 + k, l);
-        Value& cell = c[c0 + (size_t)carried_index(sh_cell[(size_t)k])];
-        if (sh_comp[(size_t)k] >= 0)
-          fold(cell, &c[c0 + (size_t)carried_index(sh_comp[(size_t)k])], v,
-               take);
-        else
-          fold(cell, nullptr, v, take);
-      }
-    } else {
-      commit_lane(c, [&](int32_t t) { return lane_ld(Type::F64, t, l); });
-    }
-    std::vector<Value> back{b().add(l, ci(1))};
-    back.insert(back.end(), c.begin(), c.end());
-    b().br(head, back);
+    commit_lane(
+        c, [&](int32_t t) { return lane_ld(Type::F64, t, l); },
+        p.has_if_mask ? &tmasks : nullptr, p.has_if_mask ? &smasks : nullptr,
+        l);
+    b().br(head, prepend_val(b().add(l, ci(1)), c));
     b().set_block(done);
     commit_store(blk_params(done, 1, init.size()));
   }
 
-  // chunk_reduce_64_plain of 64 lanes filtered by a 64-bit uint64_t mask.
-  // Untaken lanes substitute -0.0 (identity of IEEE +; prevents 0*Inf=NaN).
-  Value chunk_reduce_mask64(int32_t t, Value mask64) {
-    const int nacc = 8 / W;
-    std::vector<Value> acc((size_t)nacc, vsplat(-0.0));
-    const Value zero = vsplat(0.0), one = cf(1.0), zf = cf(0.0);
-    for (int k = 0; k < 64; k += 8)
-      for (int q = 0; q < nacc; ++q) {
-        const int64_t lane = k + q * W;
-        Value v =
-            b().load(Type::F64V, tile_addr(t), (int32_t)(lane * 8), bank_tag);
-        Value mv = zero;
-        for (int j = 0; j < W; ++j) {
-          const Value bit = b().cmp(
-              Cond::Ne, b().band(b().lshr(mask64, ci(lane + j)), ci(1)), ci(0));
-          mv = b().insert(mv, b().select(bit, one, zf), j);
-        }
-        const Value m = b().cmp(Cond::Ne, mv, zero);
-        v = b().vselect(m, v, vsplat(-0.0));
-        acc[(size_t)q] = b().add(acc[(size_t)q], v);
-      }
-    return chunk_tree(acc);
-  }
-  // chunk_reduce_64_plain of 64 lanes at `base` (bytes), lanes where `mask`
-  // (a mask tile, or -1) is zero counting as -0.0; `any` gets whether some
-  // mask lane is set (i32).
-  Value chunk_reduce(int32_t t, int32_t mask, Value* any) {
+  Value chunk_reduce_loop(int32_t t, FunctionRef<Value(int64_t)> lane_mask,
+                          Value* any) {
     const int nacc = 8 / W;
     std::vector<Value> acc((size_t)nacc, vsplat(-0.0));
     Value seen;
@@ -1749,18 +1690,48 @@ struct BlockGen {
         const int64_t lane = k + q * W;
         Value v =
             b().load(Type::F64V, tile_addr(t), (int32_t)(lane * 8), bank_tag);
-        if (mask >= 0) {
-          const Value m = b().cmp(Cond::Ne,
-                                  b().load(Type::F64V, tile_addr(mask),
-                                           (int32_t)(lane * 8), bank_tag),
-                                  vsplat(0.0));
+        const Value m = lane_mask(lane);
+        if (m.valid()) {
           v = b().vselect(m, v, vsplat(-0.0));
-          seen = seen.valid() ? b().bor(seen, m) : m;
+          if (any) seen = seen.valid() ? b().bor(seen, m) : m;
         }
         acc[(size_t)q] = b().add(acc[(size_t)q], v);
       }
     if (any) *any = b().any(seen);
     return chunk_tree(acc);
+  }
+  // chunk_reduce_64_plain of 64 lanes filtered by a 64-bit uint64_t mask.
+  // Untaken lanes substitute -0.0 (identity of IEEE +; prevents 0*Inf=NaN).
+  Value chunk_reduce_mask64(int32_t t, Value mask64) {
+    const Value zero = vsplat(0.0), one = cf(1.0), zf = cf(0.0);
+    return chunk_reduce_loop(
+        t,
+        [&](int64_t lane) {
+          Value mv = zero;
+          for (int j = 0; j < W; ++j) {
+            const Value bit =
+                b().cmp(Cond::Ne,
+                        b().band(b().lshr(mask64, ci(lane + j)), ci(1)), ci(0));
+            mv = b().insert(mv, b().select(bit, one, zf), j);
+          }
+          return b().cmp(Cond::Ne, mv, zero);
+        },
+        nullptr);
+  }
+  // chunk_reduce_64_plain of 64 lanes at `base` (bytes), lanes where `mask`
+  // (a mask tile, or -1) is zero counting as -0.0; `any` gets whether some
+  // mask lane is set (i32).
+  Value chunk_reduce(int32_t t, int32_t mask, Value* any) {
+    return chunk_reduce_loop(
+        t,
+        [&](int64_t lane) {
+          return mask >= 0 ? b().cmp(Cond::Ne,
+                                     b().load(Type::F64V, tile_addr(mask),
+                                              (int32_t)(lane * 8), bank_tag),
+                                     vsplat(0.0))
+                           : Value{};
+        },
+        mask >= 0 ? any : nullptr);
   }
   // chunk_reduce_64_plain's tree over its eight partial sums, which the
   // 8 / W accumulators hold in lane order.
@@ -1818,15 +1789,18 @@ struct BlockGen {
       }
     };
     const Value all64 = ci(-1);
+    const auto reduce_if = [&](int32_t tile, const blk::Prog::MaskRef& mr,
+                               Value& any) {
+      const Value am = ref_mask_i64(mr, ci(64), all64);
+      any = b().cmp(Cond::Ne, am, ci(0));
+      return chunk_reduce_mask64(tile, am);
+    };
     for (size_t k = 0; k < plan.target_adds.size(); ++k) {
-      Value any, cs;
-      if (p.has_if_mask && p.target_masks[k].slot >= 0) {
-        const Value am = ref_mask_i64(p.target_masks[k], ci(64), all64);
-        any = b().cmp(Cond::Ne, am, ci(0));
-        cs = chunk_reduce_mask64(p.target_tiles[k], am);
-      } else {
-        cs = red(p.target_tiles[k], -1, nullptr);
-      }
+      Value any;
+      const Value cs =
+          (p.has_if_mask && p.target_masks[k].slot >= 0)
+              ? reduce_if(p.target_tiles[k], p.target_masks[k], any)
+              : red(p.target_tiles[k], -1, nullptr);
       combine_masked(tlp, tlpc, cs, plan.target_adds[k].compensated, any);
     }
     // One tentative sum per distinct cell.
@@ -1852,16 +1826,13 @@ struct BlockGen {
     }
     for (int32_t k = 0; k < n_sh; ++k) {
       Tent& tc = tents[(size_t)tent_of[(size_t)k]];
-      Value any, cs;
-      if (p.has_if_mask && p.shadow_mask[(size_t)k].slot >= 0) {
-        const Value am = ref_mask_i64(p.shadow_mask[(size_t)k], ci(64), all64);
-        any = b().cmp(Cond::Ne, am, ci(0));
-        cs = chunk_reduce_mask64(p.shadow0 + k, am);
-      } else {
-        const bool partial = p.shadow_partial[(size_t)k] != 0;
-        cs = red(p.shadow0 + k, partial ? mask0 + k : -1,
-                 partial ? &any : nullptr);
-      }
+      Value any;
+      const bool partial = p.shadow_partial[(size_t)k] != 0;
+      const Value cs =
+          (p.has_if_mask && p.shadow_mask[(size_t)k].slot >= 0)
+              ? reduce_if(p.shadow0 + k, p.shadow_mask[(size_t)k], any)
+              : red(p.shadow0 + k, partial ? mask0 + k : -1,
+                    partial ? &any : nullptr);
       combine_masked(tc.s, tc.e, cs, sh_comp[(size_t)k] >= 0, any);
     }
     const mj::Block yes = e.block(), no = e.block(), done = e.block();
@@ -1945,15 +1916,7 @@ struct BlockGen {
         else
           run_overflow.push_back(&cs);
       }
-      DenseTileMap<Value> splats;
-      std::vector<int32_t> r;
-      for (size_t k = R.first; k < R.last; ++k) {
-        reads_of(p.code[k], r);
-        for (int32_t t : r) {
-          if (const Value* iv = inv.get(t); iv && !splats.count(t))
-            splats[t] = b().splat(*iv);
-        }
-      }
+      DenseTileMap<Value> splats = collect_run_splats(R.first, R.last);
       // Per in_reg sum: its tile, its mask (or -1), and where its accumulators
       // and its any-lane flag sit in the loop's parameters.
       struct Sum {
@@ -2031,12 +1994,7 @@ struct BlockGen {
         // Inline non-conflicting scatters run now; deferred scatters store
         // their value (and non-iv index) tiles to the bank for commit_deferred.
         scatter_step(it, R.first, R.last, /*inline_only=*/true);
-        for (size_t k = R.first; k < R.last; ++k) {
-          const Instr& I = p.code[k];
-          if (I.k != K::AccIndex || scatter_inline[k]) continue;
-          if (stored.insert(I.a)) step_st(it, get(it, I.a), I.a);
-          if (I.b != p.iv && stored.insert(I.b)) step_st(it, get(it, I.b), I.b);
-        }
+        store_deferred_scatters(it, R.first, R.last, stored);
         for (const Sum& su : sums) {
           Value v = get(it, su.t);
           if (su.mask >= 0) {
@@ -2283,6 +2241,14 @@ struct BlockGen {
     b().store(s_val, pd, 0, dt);
     b().store(e_val, pc, 0, cdt);
   }
+  void emit_scatter_acc(Value pd, Value cbase, Value offb, Value xv,
+                        mj::MemTag dt, mj::MemTag cdt, bool comp,
+                        Type ty = Type::F64) {
+    if (comp)
+      emit_fold_at(pd, b().add(cbase, offb), xv, dt, cdt);
+    else
+      b().store(b().add(b().load(ty, pd, 0, dt), xv), pd, 0, dt);
+  }
   void emit_fold_vec(Value pd, Value pc, Value xv, mj::MemTag dt,
                      mj::MemTag cdt) {
     const Value cv = b().load(Type::F64V, pd, 0, dt);
@@ -2350,11 +2316,7 @@ struct BlockGen {
         const Value at = b().f64_to_i64(b().extract(ix, j));
         const Value offb = b().shl(at, ci(3));
         const Value pd = b().add(base, offb);
-        if (comp)
-          emit_fold_at(pd, b().add(cbase, offb), b().extract(v, j), dt, cdt);
-        else
-          b().store(b().add(b().load(Type::F64, pd, 0, dt), b().extract(v, j)),
-                    pd, 0, dt);
+        emit_scatter_acc(pd, cbase, offb, b().extract(v, j), dt, cdt, comp);
       }
     }
   }
@@ -2432,47 +2394,18 @@ struct BlockGen {
           const auto step = [&](Value idx, bool vec) {
             const Value off = b().shl(idx, ci(3));
             const Value pd = b().add(d, off);
-            if (I->aux) {
-              if (vec)
-                emit_fold_vec(
-                    pd, b().add(c, off),
-                    b().load(Type::F64V, b().add(v, off), 0, bank_tag), dt,
-                    cdt);
-              else
-                emit_fold_at(pd, b().add(c, off),
-                             b().load(Type::F64, b().add(v, off), 0, bank_tag),
-                             dt, cdt);
-            } else {
-              const Type ty = vec ? Type::F64V : Type::F64;
-              b().store(b().add(b().load(ty, pd, 0, dt),
-                                b().load(ty, b().add(v, off), 0, bank_tag)),
-                        pd, 0, dt);
-            }
+            const Type ty = vec ? Type::F64V : Type::F64;
+            const Value xv = b().load(ty, b().add(v, off), 0, bank_tag);
+            if (I->aux && vec)
+              emit_fold_vec(pd, b().add(c, off), xv, dt, cdt);
+            else
+              emit_scatter_acc(pd, c, off, xv, dt, cdt, I->aux != 0, ty);
           };
-          const mj::Block head = e.block({Type::I64}), body = e.block(),
-                          done = e.block({Type::I64});
-          b().br(head, {ci(0)});
-          b().set_block(head);
-          const Value idx = b().param(head, 0);
-          const Value go = W > 4 ? b().cmp(Cond::Le, b().add(idx, ci(W)), n)
-                                 : b().cmp(Cond::Lt, idx, n);
-          b().br_cond(go, body, {}, done, {idx});
-          b().set_block(body);
-          step(idx, true);
-          b().br(head, {b().add(idx, ci(W))});
-          b().set_block(done);
-          if (W > 4) {
-            const mj::Block thead = e.block({Type::I64}), tbody = e.block(),
-                            tdone = e.block();
-            b().br(thead, {b().param(done, 0)});
-            b().set_block(thead);
-            const Value ti = b().param(thead, 0);
-            b().br_cond(b().cmp(Cond::Lt, ti, n), tbody, {}, tdone, {});
-            b().set_block(tbody);
-            step(ti, false);
-            b().br(thead, {b().add(ti, ci(1))});
-            b().set_block(tdone);
-          }
+          const Value rem = for_lanes_from(
+              ci(0), n, W, [&](Value idx) { step(idx, true); },
+              /*cond_le=*/W > 4, /*need_end=*/W > 4);
+          if (W > 4)
+            for_lanes_from(rem, n, 1, [&](Value ti) { step(ti, false); });
         }
         continue;
       }
@@ -2480,16 +2413,11 @@ struct BlockGen {
         for (const Instr* I : group) {
           const Value offb = b().shl(scatter_index(*I, s, l), ci(3));
           const Value pd = b().add(cell_base(*I), offb);
-          const mj::MemTag dt = cell_tag(ValueId{I->v});
-          if (I->aux) {
-            const int64_t c_byte = e.comp_off(ValueId{I->v});
-            emit_fold_at(pd, b().add(b().add(e.A_, ci(c_byte)), offb),
-                         lane_ld(Type::F64, I->a, l), dt, adj_word(c_byte));
-          } else {
-            b().store(b().add(b().load(Type::F64, pd, 0, dt),
-                              lane_ld(Type::F64, I->a, l)),
-                      pd, 0, dt);
-          }
+          const int64_t c_byte = I->aux ? e.comp_off(ValueId{I->v}) : -1;
+          emit_scatter_acc(
+              pd, I->aux ? b().add(e.A_, ci(c_byte)) : Value{}, offb,
+              lane_ld(Type::F64, I->a, l), cell_tag(ValueId{I->v}),
+              I->aux ? adj_word(c_byte) : mj::MemTag{}, I->aux != 0);
         }
       });
     }
@@ -2734,26 +2662,23 @@ struct BlockGen {
           chunk_run(s, fail, relanes);
           if (!e.err_.empty()) return true;
           b().br(committed, {});
-          b().set_block(clanes);
-          emit_tiles(s, n, fail);
-          if (!e.err_.empty()) return true;
-          if (!single_run_commit) {
-            commit_lanes(n);
-            commit_deferred(s, n);
-          }
-          b().br(committed, {});
-          if (chunk_scatter) {
-            b().set_block(relanes);
-            no_scatter = true;
+          const auto emit_lane_fallback = [&](mj::Block blk, bool skip_inline,
+                                              bool deferred_only) {
+            b().set_block(blk);
+            if (skip_inline) no_scatter = true;
             emit_tiles(s, n, fail);
-            no_scatter = false;
-            if (!e.err_.empty()) return true;
+            if (skip_inline) no_scatter = false;
+            if (!e.err_.empty()) return false;
             if (!single_run_commit) {
               commit_lanes(n);
-              commit_deferred(s, n, /*deferred_only=*/true);
+              commit_deferred(s, n, deferred_only);
             }
             b().br(committed, {});
-          }
+            return true;
+          };
+          if (!emit_lane_fallback(clanes, false, false)) return true;
+          if (chunk_scatter && !emit_lane_fallback(relanes, true, true))
+            return true;
           b().set_block(committed);
         } else {
           emit_tiles(s, n, fail);
