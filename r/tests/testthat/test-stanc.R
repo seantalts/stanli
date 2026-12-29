@@ -759,7 +759,7 @@ test_that("each JavaScript path reports a missing stanc.js the same way", {
                "the bundled stanc.js is missing", fixed = TRUE)
 })
 
-test_that("stanc.js host lookup handles nested includes, ignores comments, and blocks traversal", {
+test_that("stanc.js host lookup handles nested and relative parent includes, ignores comments, and blocks absolute paths", {
   skip_without_js_compiler()
   root <- tempfile("stanli-stanc-includes-")
   outside <- tempfile("stanli-stanc-outside-")
@@ -840,16 +840,19 @@ test_that("stanc.js host lookup handles nested includes, ignores comments, and b
   )
   expect_identical(requested, "absent_header.stan")
 
-  # Traversal and absolute paths are refused by lookup_include_file.
-  rel_escape <- file.path("..", basename(outside), "secret.stan")
+  # Relative parent includes resolve (matching stanc3/CmdStan); absolute paths remain refused.
+  rel_sibling <- file.path("..", basename(outside), "secret.stan")
   abs_escape <- file.path(outside, "secret.stan")
-  expect_null(stanli:::lookup_include_file(rel_escape, root))
-  expect_null(stanli:::lookup_include_file(abs_escape, root))
-  expect_error(
-    stanli:::mir_from_js(sprintf("#include \"%s\"\nmodel {}", rel_escape),
+  expect_true(is.character(stanli:::lookup_include_file(rel_sibling, root)))
+  expect_true(startsWith(
+    stanli:::mir_from_js(sprintf("functions {\n#include \"%s\"\n}\nmodel {}", rel_sibling),
                          include_paths = root),
-    "Could not find include file", fixed = TRUE
-  )
+    "STANLI6:"
+  ))
+  for (bad_abs in c(abs_escape, "C:/secret.stan", "C:secret.stan",
+                    "//server/share/secret.stan", "\\\\server\\share\\secret.stan")) {
+    expect_null(stanli:::lookup_include_file(bad_abs, root), info = bad_abs)
+  }
   expect_error(
     stanli:::mir_from_js(sprintf("#include \"%s\"\nmodel {}", abs_escape),
                          include_paths = root),

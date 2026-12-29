@@ -131,6 +131,94 @@ test_that("the R JavaScript compiler uses Stan's nested include semantics", {
                      log_prob_grad(stanli_model(code = f$expanded, seed = 41), 0.3))
 })
 
+test_that("include resolution parity matrix holds across JS engines and native compiler", {
+  skip_without_js_compiler()
+  root <- tempfile("stanli includes matrix ")
+  model_dir <- file.path(root, "model_pkg", "stan")
+  sub_dir <- file.path(model_dir, "sub")
+  sib_dir <- file.path(root, "model_pkg", "shared", "stan")
+  top_dir <- file.path(root, "top_shared")
+  alt_dir <- file.path(root, "alt_override")
+  dir.create(sub_dir, recursive = TRUE)
+  dir.create(sib_dir, recursive = TRUE)
+  dir.create(top_dir, recursive = TRUE)
+  dir.create(alt_dir, recursive = TRUE)
+  on.exit(unlink(root, recursive = TRUE), add = TRUE)
+
+  writeLines("real fn_a() { return 1.0; }", file.path(model_dir, "local.stanfunctions"))
+  writeLines("real fn_b() { return 2.0; }", file.path(sub_dir, "child.stanfunctions"))
+  writeLines("real fn_c() { return 3.0; }", file.path(sib_dir, "util.stanfunctions"))
+  writeLines("real fn_d() { return 4.0; }", file.path(top_dir, "leaf.stanfunctions"))
+  writeLines("#include sub/child.stanfunctions\nreal fn_nest() { return fn_b() + 0.5; }",
+             file.path(sib_dir, "nested_ok.stanfunctions"))
+  # Relative to model_dir, NOT sib_dir (matching stanc3/CmdStan semantics).
+  writeLines("#include ../nonexistent/x.stanfunctions\nreal fn_bad() { return 0.0; }",
+             file.path(sib_dir, "nested_miss.stanfunctions"))
+  # Override file for include_paths precedence check.
+  writeLines("real fn_a() { return 10.0; }", file.path(alt_dir, "local.stanfunctions"))
+
+  model_file <- file.path(model_dir, "model.stan")
+  file.create(model_file)
+  paths <- stanli:::resolve_include_paths("#include", file = model_file)
+
+  cases <- list(
+    list(name = "sibling bare",       path = "local.stanfunctions",                quote = "",   fn = "fn_a()",    ok = TRUE),
+    list(name = "sibling quoted",     path = "local.stanfunctions",                quote = '"',  fn = "fn_a()",    ok = TRUE),
+    list(name = "dot-slash bare",     path = "./local.stanfunctions",              quote = "",   fn = "fn_a()",    ok = TRUE),
+    list(name = "dot-slash quoted",   path = "./local.stanfunctions",              quote = '"',  fn = "fn_a()",    ok = TRUE),
+    list(name = "subdir bare",        path = "sub/child.stanfunctions",            quote = "",   fn = "fn_b()",    ok = TRUE),
+    list(name = "parent sib bare",    path = "../shared/stan/util.stanfunctions",  quote = "",   fn = "fn_c()",    ok = TRUE),
+    list(name = "parent sib quoted",  path = "../shared/stan/util.stanfunctions",  quote = '"',  fn = "fn_c()",    ok = TRUE),
+    list(name = "grandparent bare",   path = "../../top_shared/leaf.stanfunctions", quote = "",  fn = "fn_d()",    ok = TRUE),
+    list(name = "grandparent quoted", path = "../../top_shared/leaf.stanfunctions", quote = '"', fn = "fn_d()",    ok = TRUE),
+    list(name = "nested via roots",   path = "../shared/stan/nested_ok.stanfunctions", quote = '"', fn = "fn_nest()", ok = TRUE),
+    list(name = "nested miss",        path = "../shared/stan/nested_miss.stanfunctions", quote = '"', fn = "fn_bad()", ok = FALSE),
+    list(name = "missing file",       path = "does_not_exist.stanfunctions",       quote = '"',  fn = "1.0",       ok = FALSE),
+    list(name = "abs unix",           path = file.path(top_dir, "leaf.stanfunctions"), quote = '"', fn = "fn_d()", ok = FALSE),
+    list(name = "abs etc",            path = "/etc/passwd",                        quote = '"',  fn = "1.0",       ok = FALSE),
+    list(name = "win drive slash",    path = "C:/secret.stan",                     quote = '"',  fn = "1.0",       ok = FALSE),
+    list(name = "win drive relative", path = "C:secret.stan",                      quote = '"',  fn = "1.0",       ok = FALSE),
+    list(name = "unc slash",          path = "//server/share/secret.stan",         quote = '"',  fn = "1.0",       ok = FALSE),
+    list(name = "unc backslash",      path = "\\\\server\\share\\secret.stan",     quote = '"',  fn = "1.0",       ok = FALSE)
+  )
+
+  installed_engines <- Filter(function(eng) requireNamespace(eng, quietly = TRUE),
+                              stanli:::js_engines)
+  for (tc in cases) {
+    inc_expr <- paste0(tc$quote, tc$path, tc$quote)
+    code <- sprintf("functions {\n#include %s\n}\nparameters { real theta; }\nmodel { target += normal_lpdf(theta | %s, 1.0); }\n",
+                    inc_expr, tc$fn)
+    if (tc$ok) {
+      expect_true(is.character(stanli:::lookup_include_file(tc$path, paths)), info = tc$name)
+      mirs <- list()
+      for (eng in installed_engines) {
+        mir <- stanli:::mir_from_js(code, include_paths = paths, file = model_file,
+                                    engine = eng, model_only = TRUE)
+        expect_true(startsWith(mir, "STANLI6:"), info = paste(tc$name, eng))
+        mirs[[eng]] <- mir
+      }
+      if (length(mirs) >= 2L)
+        expect_identical(mirs[[1L]], mirs[[2L]], info = paste(tc$name, "engine parity"))
+    } else {
+      if (!identical(tc$name, "nested miss"))
+        expect_null(stanli:::lookup_include_file(tc$path, paths), info = tc$name)
+      for (eng in installed_engines) {
+        expect_error(
+          stanli:::mir_from_js(code, include_paths = paths, file = model_file,
+                               engine = eng, model_only = TRUE),
+          "Could not find include file", fixed = TRUE,
+          info = paste(tc$name, eng))
+      }
+    }
+  }
+
+  # Explicit include_paths precedence: alt_dir overrides model_dir.
+  prec_paths <- stanli:::resolve_include_paths("#include", include_paths = alt_dir,
+                                               file = model_file)
+  expect_match(stanli:::lookup_include_file("local.stanfunctions", prec_paths),
+               "10.0", fixed = TRUE)
+})
+
 test_that("webR resolves nested include files in one pass via Module.FS", {
   skip_if_not_installed("V8")
   f <- include_fixture()

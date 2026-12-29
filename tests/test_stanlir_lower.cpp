@@ -4395,6 +4395,398 @@ model {
   }
 }
 
+void test_runtime_slice_mixed_bounds_source() {
+  const std::vector<double> z = {0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8};
+  // Exact regression for mixed Upfrom + runtime Between slices inside sum().
+  const std::string base = R"(
+data { array[3] int obs; }
+parameters { vector[8] z; }
+model {
+  vector[5] mu = rep_vector(0.5, 5);
+  int idx = 0, n = 4;
+  for (j in 1:3) { if (obs[j] == 0) idx += 1; }
+  target += sum(mu[2:] + z[idx + 1:idx + n]);
+}
+)";
+  struct ObsCase {
+    const char* json;
+    int idx;
+    double lp;
+  };
+  const ObsCase obs_cases[] = {
+      {R"({"obs":[1,0,1]})", 1, 3.4},
+      {R"({"obs":[1,1,1]})", 0, 3.0},
+      {R"({"obs":[0,0,0]})", 3, 4.2},
+  };
+  for (const ObsCase& oc : obs_cases) {
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = "mixed_slice_add_idx" + std::to_string(oc.idx) +
+                              (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source("mixed_slice_add", base, oc.json, z, native != 0);
+      expect_true(tag + ": ok: " + r.error, r.error.empty());
+      close(tag + ": lp", r.lp, oc.lp, 1e-12);
+      for (int j = 0; j < 8; ++j)
+        close(tag + ": grad[" + std::to_string(j) + "]", r.grad[(size_t)j],
+              (j >= oc.idx && j < oc.idx + 4) ? 1.0 : 0.0, 1e-12);
+    }
+  }
+
+  // Reversed order, other elementwise ops, Downfrom/All/matrix slices,
+  // 3-arg fma, assignment, empty slice, and runtime IndexUpfrom against static
+  // vector, each checked against independent analytical lp AND gradient (not
+  // just JIT-vs-interp parity).
+  struct AnalyticalCase {
+    const char* name;
+    const char* body;
+    double lp;
+    std::vector<double> grad;
+  };
+  const auto grad_slice_const = [](int start, double c) {
+    std::vector<double> g(8, 0.0);
+    for (int j = start; j < start + 4; ++j) g[(size_t)j] = c;
+    return g;
+  };
+  const std::vector<double> div_g = {0.0,
+                                     -0.5 / (0.2 * 0.2),
+                                     -0.5 / (0.3 * 0.3),
+                                     -0.5 / (0.4 * 0.4),
+                                     -0.5 / (0.5 * 0.5),
+                                     0.0,
+                                     0.0,
+                                     0.0};
+  const double log_half = std::log(0.5);
+  const double pow_lp = std::pow(0.5, 0.2) + std::pow(0.5, 0.3) +
+                        std::pow(0.5, 0.4) + std::pow(0.5, 0.5);
+  const std::vector<double> pow_g = {0.0,
+                                     std::pow(0.5, 0.2) * log_half,
+                                     std::pow(0.5, 0.3) * log_half,
+                                     std::pow(0.5, 0.4) * log_half,
+                                     std::pow(0.5, 0.5) * log_half,
+                                     0.0,
+                                     0.0,
+                                     0.0};
+  const double lse_sum =
+      std::exp(0.7) + std::exp(0.8) + std::exp(0.9) + std::exp(1.0);
+  const double lse_lp = std::log(lse_sum);
+  const std::vector<double> lse_g = {0.0,
+                                     std::exp(0.7) / lse_sum,
+                                     std::exp(0.8) / lse_sum,
+                                     std::exp(0.9) / lse_sum,
+                                     std::exp(1.0) / lse_sum,
+                                     0.0,
+                                     0.0,
+                                     0.0};
+  const std::vector<double> fma_g = {0.0, 0.5, 1.5, 1.5, 1.5, 1.0, 0.0, 0.0};
+  const std::vector<double> up_static_g = {0.0, 1.0, 1.0, 1.0,
+                                           1.0, 1.0, 1.0, 1.0};
+  const std::vector<double> zero_g(8, 0.0);
+  const AnalyticalCase variants[] = {
+      {"rt_plus_upfrom", "target += sum(z[idx + 1:idx + n] + mu[2:]);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"upfrom_sub_rt", "target += sum(mu[2:] - z[idx + 1:idx + n]);", 0.6,
+       grad_slice_const(1, -1.0)},
+      {"upfrom_mul_rt", "target += sum(mu[2:] .* z[idx + 1:idx + n]);", 0.7,
+       grad_slice_const(1, 0.5)},
+      {"upfrom_div_rt", "target += sum(mu[2:] ./ z[idx + 1:idx + n]);",
+       0.5 / 0.2 + 0.5 / 0.3 + 0.5 / 0.4 + 0.5 / 0.5, div_g},
+      {"upfrom_pow_rt", "target += sum(mu[2:] .^ z[idx + 1:idx + n]);", pow_lp,
+       pow_g},
+      {"downfrom_plus_rt", "target += sum(mu[:4] + z[idx + 1:idx + n]);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"rt_downfrom_plus_upfrom",
+       "int k = 3 + idx; target += sum(mu[2:] + z[:k]);", 3.0,
+       grad_slice_const(0, 1.0)},
+      {"rt_downfrom_rev", "int k = 3 + idx; target += sum(z[:k] + mu[2:]);",
+       3.0, grad_slice_const(0, 1.0)},
+      {"all_plus_rt",
+       "vector[4] w = rep_vector(0.5, 4);"
+       "target += sum(w[:] + z[idx + 1:idx + n]);",
+       3.4, grad_slice_const(1, 1.0)},
+      {"mat_col_upfrom_plus_rt",
+       "matrix[5, 2] M = rep_matrix(0.5, 5, 2);"
+       "target += sum(M[2:, 1] + z[idx + 1:idx + n]);",
+       3.4, grad_slice_const(1, 1.0)},
+      {"assign_upfrom_plus_rt",
+       "vector[4] d = mu[2:] + z[idx + 1:idx + n]; target += sum(d);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"assign_between_plus_rt",
+       "vector[4] d = mu[2:5] + z[idx + 1:idx + n]; target += sum(d);", 3.4,
+       grad_slice_const(1, 1.0)},
+      {"mean_upfrom_plus_rt", "target += mean(mu[2:] + z[idx + 1:idx + n]);",
+       0.85, grad_slice_const(1, 0.25)},
+      {"lse_upfrom_plus_rt",
+       "target += log_sum_exp(mu[2:] + z[idx + 1:idx + n]);", lse_lp, lse_g},
+      {"fma_rt_rt",
+       "target += sum(fma(mu[2:], z[idx + 1:idx + n], z[idx + 2:idx + n + "
+       "1]));",
+       2.5, fma_g},
+      {"rt_upfrom_static",
+       "target += sum(rep_vector(0.5, 8 - idx) + z[idx + 1:]);", 7.0,
+       up_static_g},
+      {"empty_slice_sum",
+       "int m = idx - 1; target += sum(mu[5:4] + z[idx + 1:idx + m]);", 0.0,
+       zero_g},
+  };
+  for (const AnalyticalCase& vc : variants) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  int idx = 0, n = 4;\n"
+        "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
+        std::string(vc.body) + "\n}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag =
+          std::string(vc.name) + (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source(vc.name, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(tag + ": " + r.error, r.error.empty());
+      close(tag + ": lp", r.lp, vc.lp, 1e-12);
+      for (size_t j = 0; j < z.size(); ++j)
+        close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], vc.grad[j],
+              1e-12);
+    }
+  }
+
+  // Programmatic Cartesian slice matrix over 11 operand forms (each yielding
+  // a known length-4 vector) x 2-arg consumers in both LR and RL orders, plus
+  // 1-arg consumers and bounded append_row/append_col/append_array, checked
+  // against exact analytical lp and full 8-element gradient in interp and JIT.
+  struct SliceForm {
+    const char* name;
+    const char* expr;
+    int z_start;  // -1 means constant 0.5 vector; >= 0 means z[z_start..+4)
+    double cval;
+  };
+  const SliceForm forms[] = {
+      {"static_between", "mu[2:5]", -1, 0.5},
+      {"rt_between", "z[idx + 1:idx + n]", 1, 0.0},
+      {"static_upfrom", "mu[2:]", -1, 0.5},
+      {"rt_upfrom", "z5[idx + 1:]", 1, 0.0},
+      {"static_downfrom", "mu[:4]", -1, 0.5},
+      {"rt_downfrom", "z[:k]", 0, 0.0},
+      {"all", "w[:]", -1, 0.5},
+      {"mat_col_static", "M[2:, 1]", -1, 0.5},
+      {"mat_col_rt", "M[idx + 1:idx + n, 1]", -1, 0.5},
+      {"bounded_local", "b", 0, 0.0},
+      {"segment", "segment(z, idx + 1, n)", 1, 0.0},
+  };
+  const auto form_vals = [&](const SliceForm& f) {
+    std::vector<double> v(4, f.cval);
+    if (f.z_start >= 0)
+      for (int i = 0; i < 4; ++i) v[(size_t)i] = z[(size_t)(f.z_start + i)];
+    return v;
+  };
+  const auto add_form_grad = [](std::vector<double>& g, const SliceForm& f,
+                                int lane, double d) {
+    if (f.z_start >= 0) g[(size_t)(f.z_start + lane)] += d;
+  };
+  // Pack all 11 forms x 2 partners (mu[2:] and z[idx+1:idx+n]) x {+, -, .*}
+  // in BOTH LR and RL orders into one model per consumer for fast execution!
+  const auto check_cartesian_bin = [&](const char* op_name, const char* op_sym,
+                                       int op_kind) {
+    std::string body;
+    double want_lp = 0.0;
+    std::vector<double> want_g(8, 0.0);
+    const SliceForm partners[] = {forms[2], forms[1]};  // mu[2:], rt_between
+    for (const SliceForm& f : forms) {
+      for (const SliceForm& pt : partners) {
+        const auto fv = form_vals(f);
+        const auto pv = form_vals(pt);
+        for (int rev = 0; rev < 2; ++rev) {
+          const SliceForm& A = rev ? pt : f;
+          const SliceForm& B = rev ? f : pt;
+          const auto& av = rev ? pv : fv;
+          const auto& bv = rev ? fv : pv;
+          body += "  target += sum((" + std::string(A.expr) + ") " + op_sym +
+                  " (" + std::string(B.expr) + "));\n";
+          for (int i = 0; i < 4; ++i) {
+            const double x = av[(size_t)i], y = bv[(size_t)i];
+            if (op_kind == 0) {
+              want_lp += x + y;
+              add_form_grad(want_g, A, i, 1.0);
+              add_form_grad(want_g, B, i, 1.0);
+            } else if (op_kind == 1) {
+              want_lp += x - y;
+              add_form_grad(want_g, A, i, 1.0);
+              add_form_grad(want_g, B, i, -1.0);
+            } else {
+              want_lp += x * y;
+              add_form_grad(want_g, A, i, y);
+              add_form_grad(want_g, B, i, x);
+            }
+          }
+        }
+      }
+    }
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  vector[4] w = rep_vector(0.5, 4);\n"
+        "  matrix[5, 2] M = rep_matrix(0.5, 5, 2);\n"
+        "  int idx = 0, n = 4;\n"
+        "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n"
+        "  int k = 3 + idx;\n"
+        "  vector[5] z5 = z[1:5];\n"
+        "  vector[k] b = z[1:k];\n" +
+        body + "}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = std::string("cartesian_") + op_name +
+                              (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source(op_name, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(tag + ": " + r.error, r.error.empty());
+      close(tag + ": lp", r.lp, want_lp, 1e-11);
+      for (size_t j = 0; j < z.size(); ++j)
+        close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], want_g[j],
+              1e-11);
+    }
+  };
+  check_cartesian_bin("add", "+", 0);
+  check_cartesian_bin("sub", "-", 1);
+  check_cartesian_bin("mul", ".*", 2);
+
+  // Bounded append_row / append_col / append_array (both operand orders,
+  // scalars, matrices, and direct assignment) verified analytically.
+  const std::string app_code = R"(
+data { array[3] int obs; }
+parameters { vector[8] z; }
+model {
+  vector[5] mu = rep_vector(0.5, 5);
+  int idx = 0, n = 4;
+  for (j in 1:3) { if (obs[j] == 0) idx += 1; }
+  vector[8] u1 = append_row(mu[2:], z[idx + 1:idx + n]);
+  vector[8] u2 = append_row(z[idx + 1:idx + n], mu[2:]);
+  vector[5] u3 = append_row(1.0, z[idx + 1:idx + n]);
+  row_vector[8] r1 = append_col(to_row_vector(mu[2:]), to_row_vector(z[idx + 1:idx + n]));
+  array[8] real a1 = append_array(to_array_1d(mu[2:]), to_array_1d(z[idx + 1:idx + n]));
+  target += sum(u1) + sum(u2) + sum(u3) + sum(r1) + sum(a1);
+}
+)";
+  const double app_lp = 3.4 + 3.4 + 2.4 + 3.4 + 3.4;  // 16.0
+  const std::vector<double> app_g = {0.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0};
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("bounded_append") + (native ? " (native)" : " (interp)");
+    const SourceRun r = run_source("bounded_append", app_code,
+                                   R"({"obs":[1,0,1]})", z, native != 0);
+    expect_true(tag + ": " + r.error, r.error.empty());
+    close(tag + ": lp", r.lp, app_lp, 1e-12);
+    for (size_t j = 0; j < z.size(); ++j)
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], app_g[j],
+            1e-12);
+  }
+
+  // Nonuniform weighted matrix append tests covering:
+  //   append_row(row_vector, row_vector) -> 2 x 4 matrix
+  //   append_col(vector, vector)         -> 4 x 2 matrix
+  //   append_row(matrix, row_vector)     -> 3 x 4 matrix
+  //   append_col(matrix, vector)         -> 4 x 3 matrix
+  //   append_row(matrix, matrix)         -> 4 x 2 matrix
+  //   empty matrix append (0 x 2)
+  const std::string mat_app_code = R"(
+data { array[3] int obs; }
+parameters { vector[8] z; }
+model {
+  int idx = 0, n = 4;
+  for (j in 1:3) { if (obs[j] == 0) idx += 1; }
+  row_vector[4] ra = [1.0, 2.0, 3.0, 4.0];
+  row_vector[n] rb = to_row_vector(z[idx + 1:idx + n]);
+  matrix[2, 4] mrr = append_row(ra, rb);
+  matrix[2, 4] w24 = [[1.0, 2.0, 3.0, 5.0], [7.0, 11.0, 13.0, 17.0]];
+
+  vector[4] va = [2.0, 3.0, 5.0, 7.0]';
+  vector[n] vb = z[idx + 1:idx + n];
+  matrix[4, 2] mcv = append_col(va, vb);
+  matrix[4, 2] w42 = [[1.0, 19.0], [2.0, 23.0], [3.0, 29.0], [4.0, 31.0]];
+
+  matrix[3, 4] m34 = append_row(mrr, ra);
+  matrix[4, 3] m43 = append_col(mcv, va);
+  matrix[4, 2] m42 = append_row(mcv[:2, :], mcv[3:4, :]);
+  matrix[0, 2] me = append_row(mcv[2:1, :], mcv[3:2, :]);
+
+  target += sum(mrr .* w24) + sum(mcv .* w42)
+          + m34[2, 3] * 37.0 + m43[4, 2] * 41.0 + m42[3, 2] * 43.0 + sum(me);
+}
+)";
+  // z[2:5] = [0.2, 0.3, 0.4, 0.5]
+  // sum(mrr .* w24) = (1+4+9+20) + (7*0.2+11*0.3+13*0.4+17*0.5) = 52.4
+  // sum(mcv .* w42) = (2+6+15+28) + (19*0.2+23*0.3+29*0.4+31*0.5) = 88.8
+  // m34[2, 3] * 37 = 14.8; m43[4, 2] * 41 = 20.5; m42[3, 2] * 43 = 17.2
+  const double mat_app_lp = 52.4 + 88.8 + 14.8 + 20.5 + 17.2;
+  const std::vector<double> mat_app_g = {0.0,
+                                         7.0 + 19.0,
+                                         11.0 + 23.0,
+                                         13.0 + 29.0 + 37.0 + 43.0,
+                                         17.0 + 31.0 + 41.0,
+                                         0.0,
+                                         0.0,
+                                         0.0};
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag = std::string("bounded_mat_append") +
+                            (native ? " (native)" : " (interp)");
+    const SourceRun r = run_source("bounded_mat_append", mat_app_code,
+                                   R"({"obs":[1,0,1]})", z, native != 0);
+    expect_true(tag + ": " + r.error, r.error.empty());
+    close(tag + ": lp", r.lp, mat_app_lp, 1e-11);
+    for (size_t j = 0; j < z.size(); ++j)
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], mat_app_g[j],
+            1e-11);
+  }
+  // Mismatch rejections for vector-pair matrix appends.
+  const std::pair<const char*, const char*> app_fails[] = {
+      {"append_row_rv_mismatch",
+       "row_vector[4] ra = [1.0, 2.0, 3.0, 4.0];"
+       "matrix[2, 4] m = append_row(ra, to_row_vector(z[idx + 1:idx + 3]));"
+       "target += sum(m);"},
+      {"append_col_v_mismatch",
+       "vector[4] va = [1.0, 2.0, 3.0, 4.0]';"
+       "matrix[4, 2] m = append_col(va, z[idx + 1:idx + 3]);"
+       "target += sum(m);"},
+  };
+  for (const auto& [nm, body] : app_fails) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  int idx = 0;\n  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n  " +
+        std::string(body) + "\n}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source(nm, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(std::string(nm) + (native ? " (native)" : " (interp)") +
+                      ": expected error",
+                  !r.error.empty());
+    }
+  }
+
+  // Size mismatch, upper-bound overflow, and lower-bound underflow rejections.
+  const auto check_fail = [&](const char* nm, int init_idx, int n_val) {
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  int idx = " +
+        std::to_string(init_idx) + ", n = " + std::to_string(n_val) +
+        ";\n  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n"
+        "  target += sum(mu[2:] + z[idx + 1:idx + n]);\n}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const SourceRun r =
+          run_source(nm, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(std::string(nm) + (native ? " (native)" : " (interp)") +
+                      ": expected error",
+                  !r.error.empty());
+    }
+  };
+  check_fail("mismatch_n3", 0, 3);
+  check_fail("oob_hi_n8", 0, 8);
+  check_fail("oob_lo_neg", -2, 4);  // idx = -2 + 1 = -1 -> lo = 0 < 1
+}
+
 void test_bounded_rowvec_vec_matmul_source() {
   const std::string code = R"(
 parameters {
@@ -5876,6 +6268,8 @@ int main() {
       {"runtime_range_dot_source", test_runtime_range_dot_source},
       {"svd_single_factors_source", test_svd_single_factors_source},
       {"tuple_return_udf_source", test_tuple_return_udf_source},
+      {"runtime_slice_mixed_bounds_source",
+       test_runtime_slice_mixed_bounds_source},
       {"bounded_rowvec_vec_matmul_source",
        test_bounded_rowvec_vec_matmul_source},
       {"parity_builtins_source", test_parity_builtins_source},

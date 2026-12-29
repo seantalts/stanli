@@ -2333,7 +2333,8 @@ class Lowerer {
                                                          const Val& rhs);
   STANLI_LOWER_NOINLINE optional<Val> try_bounded_shape_query(
       const Expr& e, const BuiltinSpec& q, const Val& v);
-  STANLI_LOWER_NOINLINE optional<Val> try_bounded_reduction(const Expr& e);
+  STANLI_LOWER_NOINLINE optional<Val> try_bounded_reduction(
+      const Expr& e, bool include_1d_slices = false);
   STANLI_LOWER_NOINLINE optional<Val> try_bounded_elementwise(const Expr& e);
   STANLI_LOWER_NOINLINE optional<Val> try_bounded_linalg(const Expr& e);
 #undef STANLI_LOWER_NOINLINE
@@ -11229,11 +11230,13 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
         (a.args.size() == 3 && a.args[0].unsized.leaf == UnsizedLeaf::Matrix);
     if (check_rt_slice) {
       for (size_t k = 1; k < a.args.size(); ++k) {
-        if (a.args[k].kind == Expr::IndexBetween &&
-            a.args[k].args.size() == 2) {
-          if (!is_known_int(a.args[k].args[0]) ||
-              !is_known_int(a.args[k].args[1]))
+        const Expr& ix = a.args[k];
+        if (ix.kind == Expr::IndexBetween && ix.args.size() == 2) {
+          if (!is_known_int(ix.args[0]) || !is_known_int(ix.args[1]))
             return true;
+        } else if (ix.kind == Expr::IndexUpfrom && ix.args.size() == 1 &&
+                   !is_known_int(ix.args[0])) {
+          return true;
         }
       }
     }
@@ -11266,7 +11269,8 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
   return false;
 }
 
-optional<Val> Lowerer::try_bounded_reduction(const Expr& e) {
+optional<Val> Lowerer::try_bounded_reduction(const Expr& e,
+                                             bool include_1d_slices) {
   if (e.fn_lib != Expr::Lib::StanLib || e.args.empty()) return nullopt;
   const string& nm = e.name;
   const ReductionKind kind = classify_reduction(nm);
@@ -11276,7 +11280,7 @@ optional<Val> Lowerer::try_bounded_reduction(const Expr& e) {
   if (e.args.size() != (r2 ? 2u : 1u)) return nullopt;
   // Zero-effect check: only intercept if at least one arg may contain a bounded
   // container (otherwise let static/U3/U3b paths run untouched).
-  if (!any_arg_may_contain_bounded(e)) return nullopt;
+  if (!any_arg_may_contain_bounded(e, include_1d_slices)) return nullopt;
 
   const Val a = expr(e.args[0]);
   Val b;
@@ -11588,12 +11592,13 @@ bool is_elementwise_slice_funapp(const Expr& e);
 }
 
 optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
-  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty() || e.args.size() > 2)
+  if (e.fn_lib != Expr::Lib::StanLib || e.args.empty() || e.args.size() > 3)
     return nullopt;
   if (!is_elementwise_slice_funapp(e)) return nullopt;
-  // Zero-effect peek: only intercept when an operand may contain a bounded
-  // container so static models incur zero cost.
-  if (!any_arg_may_contain_bounded(e)) return nullopt;
+  // Zero-effect peek: intercept when an operand may contain a bounded
+  // container or a runtime 1D/2D slice (elementwise ops have no ranged-kernel
+  // fallback below, so missing a runtime 1D slice drops its bounds).
+  if (!any_arg_may_contain_bounded(e, true)) return nullopt;
 
   bool any_bounded = false;
   vector<Val> args = eval_args_checked_bounded(e, &any_bounded);
@@ -11607,9 +11612,14 @@ optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
   const bool is_mat = shape.kind == ViewKind::Matrix;
   const ValueId rt_r = active_rows(shape);
   const ValueId rt_c = active_cols(shape);
-  if (args.size() == 2 && !args[0].scalar() && !args[1].scalar())
-    reject_bounded_shape_mismatch(args[0], args[1], is_mat,
-                                  e.name + ": bounded operands differ in size");
+  if (args.size() >= 2 && !shape.scalar()) {
+    for (size_t k = 0; k < args.size(); ++k) {
+      if (k != shape_idx && !args[k].scalar())
+        reject_bounded_shape_mismatch(
+            args[k], shape, is_mat,
+            e.name + ": bounded operands differ in size");
+    }
+  }
   Val out = bounded_zero_container(
       shape.kind, shape.leaf, shape.rows, shape.cols, shape.len, shape.dims,
       e.unsized.leaf == UnsizedLeaf::Int, rt_r, is_mat ? rt_c : ValueId{});
@@ -12620,6 +12630,9 @@ Val Lowerer::call(const Expr& e) {
     if (optional<Val> red = ranged_reduction(e)) return *red;
     if (optional<Val> dot = dot_product_of_runtime_ranges(e)) return *dot;
     if (optional<Val> sl = runtime_slice_loop(e)) return *sl;
+    // Catch reductions over mixed expressions containing runtime 1D slices
+    // (e.g. sum(mu[2:] + z[idx+1:idx+n])) that ranged/slice loops declined.
+    if (optional<Val> br = try_bounded_reduction(e, true)) return *br;
   }
   CallableTransformSpec transform_spec;
   if (callable_transform(e.name, &transform_spec))
@@ -13149,6 +13162,120 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
   try {
     if (append) {
       b = expr(e.args[1]);
+      if (a.is_bounded() || b.is_bounded()) {
+        const bool is_arr_app = slice.slice == BuiltinSlice::AppendArray;
+        const bool by_row = slice.slice == BuiltinSlice::AppendRow;
+        const auto is_s_or = [](const Val& v, ViewKind k) {
+          return v.scalar() || v.kind == k;
+        };
+        const bool is_eigen_1d = !is_arr_app && !(a.scalar() && b.scalar()) &&
+                                 (by_row ? (is_s_or(a, ViewKind::Vector) &&
+                                            is_s_or(b, ViewKind::Vector))
+                                         : (is_s_or(a, ViewKind::RowVector) &&
+                                            is_s_or(b, ViewKind::RowVector)));
+        const bool is_mat_app =
+            !is_arr_app && !is_eigen_1d && !(a.scalar() && b.scalar()) &&
+            (a.scalar() || is_vec_or_row(a.kind) ||
+             a.kind == ViewKind::Matrix) &&
+            (b.scalar() || is_vec_or_row(b.kind) || b.kind == ViewKind::Matrix);
+        const auto elem_of = [&](const Val& v, ValueId off) {
+          if (v.scalar()) {
+            ValueId sv = materialize(integer ? v : to_real(v));
+            return (v.is_int && integer) ? to_f64(b_, sv) : sv;
+          }
+          ValueId cv = materialize(integer ? v : to_real(v));
+          return b_.extract(cv, {off});
+        };
+        if (is_eigen_1d || (is_arr_app && a.kind == ViewKind::Array &&
+                            b.kind == ViewKind::Array && a.array_depth() == 1 &&
+                            b.array_depth() == 1)) {
+          const int64_t cap_a = a.scalar() ? 1 : a.len;
+          const int64_t cap_b = b.scalar() ? 1 : b.len;
+          const ValueId rt_a = a.scalar() ? c1() : active_len(a);
+          const ValueId rt_b = b.scalar() ? c1() : active_len(b);
+          const ValueId rt_tot = i32_add(b_, rt_a, rt_b);
+          const ViewKind out_kind = is_arr_app ? ViewKind::Array
+                                    : slice.slice == BuiltinSlice::AppendRow
+                                        ? ViewKind::Vector
+                                        : ViewKind::RowVector;
+          const bool out_int = is_arr_app && integer;
+          Val res = bounded_zero_container(out_kind, ViewKind::Flat, 0, 0,
+                                           cap_a + cap_b, {}, out_int, rt_tot,
+                                           ValueId{});
+          res.v =
+              bounded_1d_loop(b_, res.v, rt_a, [&](ValueId k, ValueId carried) {
+                return b_.insert(carried, {k}, elem_of(a, k));
+              });
+          res.v =
+              bounded_1d_loop(b_, res.v, rt_b, [&](ValueId k, ValueId carried) {
+                return b_.insert(carried, {i32_add(b_, rt_a, k)},
+                                 elem_of(b, k));
+              });
+          return res;
+        }
+        if (is_mat_app) {
+          const auto mat_rc = [&](const Val& v) -> pair<ValueId, ValueId> {
+            if (v.kind == ViewKind::Matrix)
+              return {active_rows(v), active_cols(v)};
+            if (v.kind == ViewKind::RowVector) return {c1(), active_len(v)};
+            if (v.scalar()) return {c1(), c1()};
+            return {active_len(v), c1()};
+          };
+          const pair<ValueId, ValueId> rca = mat_rc(a);
+          const pair<ValueId, ValueId> rcb = mat_rc(b);
+          const ValueId ra = rca.first, ca = rca.second;
+          const ValueId rb = rcb.first, cb = rcb.second;
+          const ValueId match_ext =
+              by_row ? reject_if_args_pass(
+                           b_, b_.cmp(CmpOp::Ne, ca, cb), ca,
+                           MessageError::InvalidArgument,
+                           {e.name + ": columns of A (", ") and columns of B (",
+                            ") must match in size"},
+                           {ca, cb}, true)
+                     : reject_if_args_pass(
+                           b_, b_.cmp(CmpOp::Ne, ra, rb), ra,
+                           MessageError::InvalidArgument,
+                           {e.name + ": rows of A (", ") and rows of B (",
+                            ") must match in size"},
+                           {ra, rb}, true);
+          const int64_t a_r = a.kind == ViewKind::Matrix   ? a.rows
+                              : a.kind == ViewKind::Vector ? a.len
+                                                           : 1;
+          const int64_t a_c = a.kind == ViewKind::Matrix      ? a.cols
+                              : a.kind == ViewKind::RowVector ? a.len
+                                                              : 1;
+          const int64_t b_r = b.kind == ViewKind::Matrix   ? b.rows
+                              : b.kind == ViewKind::Vector ? b.len
+                                                           : 1;
+          const int64_t b_c = b.kind == ViewKind::Matrix      ? b.cols
+                              : b.kind == ViewKind::RowVector ? b.len
+                                                              : 1;
+          const int64_t max_r = by_row ? a_r + b_r : std::max(a_r, b_r);
+          const int64_t max_c = by_row ? std::max(a_c, b_c) : a_c + b_c;
+          const ValueId rt_r = by_row ? i32_add(b_, ra, rb) : match_ext;
+          const ValueId rt_c = by_row ? match_ext : i32_add(b_, ca, cb);
+          Val res = bounded_zero_container(ViewKind::Matrix, ViewKind::Flat,
+                                           max_r, max_c, max_r * max_c, {},
+                                           false, rt_r, rt_c);
+          const ValueId out_ld = i32_k(b_, max_r);
+          const ValueId a_ld = i32_k(b_, a_r);
+          const ValueId b_ld = i32_k(b_, b_r);
+          res.v = bounded_mat_2d_loop(
+              b_, res.v, ra, ca, [&](ValueId i, ValueId j, ValueId inner_c) {
+                return b_.insert(inner_c, {mat_offset_2d(b_, i, j, out_ld)},
+                                 elem_of(a, mat_offset_2d(b_, i, j, a_ld)));
+              });
+          res.v = bounded_mat_2d_loop(
+              b_, res.v, rb, cb, [&](ValueId i, ValueId j, ValueId inner_c) {
+                const ValueId oi = by_row ? i32_add(b_, ra, i) : i;
+                const ValueId oj = by_row ? j : i32_add(b_, ca, j);
+                return b_.insert(inner_c, {mat_offset_2d(b_, oi, oj, out_ld)},
+                                 elem_of(b, mat_offset_2d(b_, i, j, b_ld)));
+              });
+          return res;
+        }
+        refuse_cat(e.name, ": unsupported operation on bounded container");
+      }
       map =
           builtin_append_map(slice, shape_of(a, integer), shape_of(b, integer));
     } else {
@@ -13285,7 +13412,7 @@ Val Lowerer::call_slice_view(const Expr& e, const BuiltinSpec& slice) {
   Val out = shaped(Val{}, map.result);
   out.is_int = integer;
   if (out.scalar()) out.len = 1;
-  if (a.is_bounded()) {
+  if (a.is_bounded() || (append && b.is_bounded())) {
     if (map.kind == BuiltinSliceMap::Kind::Transpose) {
       if (is_vec_or_row(a.kind)) return alias_val(out, a, true);
       if (a.kind == ViewKind::Matrix && out.kind == ViewKind::Matrix) {

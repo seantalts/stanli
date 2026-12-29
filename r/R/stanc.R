@@ -45,9 +45,11 @@ resolve_include_paths <- function(code, include_paths = NULL, file = NULL) {
 }
 
 # Look up one #include target requested by stanc.js within include_paths.
-# Canonicalizes candidate paths and refuses escapes outside include_paths
-# (e.g. ".." traversal or absolute paths). Returns NULL when absent or unsafe
-# so stanc3 reports the missing include with its own source location.
+# Matches stanc3/CmdStan relative path semantics (including "../" traversal
+# relative to dirname(file) or an entry of include_paths), while continuing to
+# reject absolute Unix or Windows drive/UNC paths. WebR's __stanli_webr_lookup
+# keeps its stricter Emscripten VFS prefix-containment check. Returns NULL when
+# absent or rejected so stanc3 reports the missing include with source location.
 lookup_include_file <- function(name, include_paths) {
   if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name))
     return(NULL)
@@ -61,8 +63,6 @@ lookup_include_file <- function(name, include_paths) {
     candidate <- paste0(root, "/", name)
     if (!file.exists(candidate) || dir.exists(candidate)) next
     resolved <- normalizePath(candidate, winslash = "/", mustWork = FALSE)
-    prefix <- if (endsWith(root, "/")) root else paste0(root, "/")
-    if (!startsWith(resolved, prefix)) next
     source <- tryCatch(read_utf8_file(resolved), error = function(e) NULL)
     if (!is.null(source)) return(source)
   }
