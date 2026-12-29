@@ -10,12 +10,17 @@ real student_t_lccdf(real y, real nu, real mu, real sigma) {
   real inf_neg = y == negative_infinity() ? 1.0 : 0.0;
   real y_fin = inf_neg != 0.0 ? mu : y;
   real t = (y_fin - mu) / sigma;
-  real q = nu / (t * t);
+  real t_zero = t == 0.0 ? 1.0 : 0.0;
+  real t_safe = t_zero != 0.0 ? 1.0 : t;
+  real q = nu / (t_safe * t_safe);
   real r = 1.0 / (1.0 + q);
   real small_q = q < 2.0 ? 1.0 : 0.0;
   real z = small_q != 0.0 ? inc_beta(0.5 * nu, 0.5, 1.0 - r)
                           : (1.0 - inc_beta(0.5, 0.5 * nu, r));
-  real p = t > 0.0 ? (0.5 * z) : (1.0 - 0.5 * z);
-  real lp = log(inf_neg != 0.0 ? 1.0 : p);
+  real p = t_safe > 0.0 ? (0.5 * z) : (1.0 - 0.5 * z);
+  real f_mu = exp(lgamma(0.5 * (nu + 1.0)) - lgamma(0.5 * nu) -
+                  0.5 * log(nu * pi()) - log(sigma));
+  real p_mid = t_zero != 0.0 ? (0.5 - (y_fin - mu) * f_mu) : p;
+  real lp = log(inf_neg != 0.0 ? 1.0 : p_mid);
   return inf_neg != 0.0 ? 0.0 : lp;
 }

@@ -18,6 +18,8 @@ real student_t_cdf(real y, real nu, real mu, real sigma) {
   real z = small_q != 0.0 ? inc_beta(0.5 * nu, 0.5, 1.0 - r)
                           : (1.0 - inc_beta(0.5, 0.5 * nu, r));
   real p = t_safe > 0.0 ? (1.0 - 0.5 * z) : (0.5 * z);
-  real p_mid = t_zero != 0.0 ? 0.5 : p;
+  real f_mu = exp(lgamma(0.5 * (nu + 1.0)) - lgamma(0.5 * nu) -
+                  0.5 * log(nu * pi()) - log(sigma));
+  real p_mid = t_zero != 0.0 ? (0.5 + (y_fin - mu) * f_mu) : p;
   return inf_neg != 0.0 ? 0.0 : (inf_pos != 0.0 ? 1.0 : p_mid);
 }

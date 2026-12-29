@@ -15,6 +15,80 @@
 
 namespace stdlib_density_test {
 
+void test_student_t_midpoint_grad() {
+  constexpr double kPi = 3.14159265358979323846;
+  struct Case {
+    const char* name;
+    double y, nu, mu, sigma;
+  };
+  const Case cases[] = {
+      {"cauchy_origin", 0.0, 1.0, 0.0, 1.0},
+      {"nu3_shifted_scaled", 1.5, 3.0, 1.5, 2.5},
+  };
+  const DensityMode all_active{0x0F, false, false};
+  for (const Case& c : cases) {
+    const double f_mu =
+        std::exp(std::lgamma(0.5 * (c.nu + 1.0)) - std::lgamma(0.5 * c.nu) -
+                 0.5 * std::log(c.nu * kPi) - std::log(c.sigma));
+    const In in{{c.y}, {c.nu}, {c.mu}, {c.sigma}};
+    {
+      const Call g = run_density(OP_STUDENT_T_CDF, {}, in, all_active, 1);
+      check(g.error.empty() && close(g.lp, 0.5, 1e-13) &&
+                close(g.grad[0][0], f_mu, 1e-13) &&
+                close(g.grad[1][0], 0.0, 1e-13) &&
+                close(g.grad[2][0], -f_mu, 1e-13) &&
+                close(g.grad[3][0], 0.0, 1e-13),
+            std::string("student_t_cdf midpoint ") + c.name + ": " + show(g));
+    }
+    {
+      const Call g = run_density(OP_STUDENT_T_LCDF, {}, in, all_active, 1);
+      check(g.error.empty() && close(g.lp, -std::log(2.0), 1e-13) &&
+                close(g.grad[0][0], 2.0 * f_mu, 1e-13) &&
+                close(g.grad[1][0], 0.0, 1e-13) &&
+                close(g.grad[2][0], -2.0 * f_mu, 1e-13) &&
+                close(g.grad[3][0], 0.0, 1e-13),
+            std::string("student_t_lcdf midpoint ") + c.name + ": " + show(g));
+    }
+    {
+      const Call g = run_density(OP_STUDENT_T_LCCDF, {}, in, all_active, 1);
+      check(g.error.empty() && close(g.lp, -std::log(2.0), 1e-13) &&
+                close(g.grad[0][0], -2.0 * f_mu, 1e-13) &&
+                close(g.grad[1][0], 0.0, 1e-13) &&
+                close(g.grad[2][0], 2.0 * f_mu, 1e-13) &&
+                close(g.grad[3][0], 0.0, 1e-13),
+            std::string("student_t_lccdf midpoint ") + c.name + ": " + show(g));
+    }
+  }
+  const DensityMode params_only{0x0E, false, false};
+  for (const auto& tc : {
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_CDF, -INFINITY,
+                                                0.0},
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_CDF, INFINITY,
+                                                1.0},
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_LCDF, INFINITY,
+                                                0.0},
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_LCCDF, -INFINITY,
+                                                0.0},
+       }) {
+    const auto [op, yv, want] = tc;
+    const Call g =
+        run_density(op, {}, {{yv}, {3.0}, {1.5}, {2.5}}, params_only, 1);
+    check(g.error.empty() && g.lp == want && g.grad[1][0] == 0.0 &&
+              g.grad[2][0] == 0.0 && g.grad[3][0] == 0.0,
+          "student_t inf endpoint: " + show(g));
+  }
+  const Call lcdf_neg =
+      run_density(OP_STUDENT_T_LCDF, {}, {{-INFINITY}, {3.0}, {1.5}, {2.5}},
+                  params_only, 1, /*values_only=*/true);
+  check(lcdf_neg.error.empty() && lcdf_neg.lp == -INFINITY,
+        "student_t_lcdf -inf: " + show(lcdf_neg));
+  const Call lccdf_pos =
+      run_density(OP_STUDENT_T_LCCDF, {}, {{INFINITY}, {3.0}, {1.5}, {2.5}},
+                  params_only, 1, /*values_only=*/true);
+  check(lccdf_pos.error.empty() && lccdf_pos.lp == -INFINITY,
+        "student_t_lccdf +inf: " + show(lccdf_pos));
+}
+
 void test_weibull_overflow() {
   // Power overflow with zero remainder (p = +inf, c = 0) and quotient overflow
   // (z = y / sigma = +inf) must both produce -inf, not NaN.
@@ -3465,6 +3539,7 @@ int main(int argc, char** argv) {
       test_family<BetaProportion>,
       test_family<VonMises>,
       test_von_mises_extremes,
+      test_student_t_midpoint_grad,
   };
   const int n_groups = (int)(sizeof(groups) / sizeof(groups[0]));
   for (int g = shard_index; g < n_groups; g += shard_count) groups[g]();
