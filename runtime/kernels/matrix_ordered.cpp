@@ -1,6 +1,7 @@
-// ordered_logistic and ordered_probit with one cutpoint vector, and
-// categorical_logit_glm and ordered_logistic_glm, split from matrix_fns.cpp;
+// ordered_logistic_glm and categorical_logit_glm, split from matrix_fns.cpp;
 // see matrix_fns_impl.hpp.
+// Non-GLM ordered_logistic_lpmf and ordered_probit_lpmf run from
+// runtime/stdlib/matrix/.
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
 #include <cmath>
@@ -13,41 +14,16 @@
 
 // Some Stan Math headers below call these without including them.
 #include <stan/math/prim/fun/binomial_coefficient_log.hpp>
-#include <stan/math/prim/fun/log_diff_exp.hpp>
-#include <stan/math/prim/fun/size_mvt.hpp>
 #include <stan/math/prim/fun/value_of_rec.hpp>
 #include <stan/math/prim/functor/operands_and_partials.hpp>
 #include <stan/math/prim/functor/partials_propagator.hpp>
 #include <stan/math/prim/prob/categorical_logit_glm_lpmf.hpp>
 #include <stan/math/prim/prob/ordered_logistic_glm_lpmf.hpp>
-#include <stan/math/prim/prob/ordered_logistic_lpmf.hpp>
-#include <stan/math/prim/prob/ordered_probit_lpmf.hpp>
-#include <stan/math/prim/prob/std_normal_lcdf.hpp>
-#include "std_normal_lcdf.hpp"
 
 namespace stanli {
 namespace {
 
-// ordered_logistic/ordered_probit(y | lambda, c) with one cutpoint vector:
-// the integer outcomes prefix idata, followed by the shared vector-layout
-// payload. A call with an array of cutpoint vectors runs
-// runtime/stdlib/matrix/ordered_logistic.stanfunctions or
-// ordered_probit.stanfunctions instead.
-enum OrderedKind { kOrderedLogistic, kOrderedProbit };
-
-VectorizedLayout ordered_layout(const KernelCtx& ctx) {
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
-  if (layout.is_array(0) || layout.width != ctx.in[1].len)
-    throw std::logic_error(
-        "an ordered density with an array of cutpoint vectors runs the "
-        "stdlib");
-  return layout;
-}
-
-// Validate cutpoints and scalar location when y is empty for ordered_probit:
-// Stan supports ordered_probit(array[] int | real, vector), whereas Stan Math's
-// ordered_probit_lpmf sets N = size(lambda) and would index y[0] out of bounds
-// for empty y with scalar lambda.
+// Check cutpoints are strictly increasing and endpoints are finite.
 void check_cuts_ordered_finite(const char* fn, const CMapV& cuts,
                                const char* final_label,
                                const char* first_label) {
@@ -57,80 +33,11 @@ void check_cuts_ordered_finite(const char* fn, const CMapV& cuts,
   if (nc > 0) stanli::checks::check_finite(fn, first_label, cuts(0));
 }
 
-void validate_oprobit_empty_y(const KernelCtx& ctx) {
-  static constexpr const char* fn = "ordered_probit";
-  const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
-  stanli::checks::check_nonzero_size(fn, "Cut-points", cutpoints);
-  stanli::checks::check_nonzero_size(fn, "First cutpoint set", cutpoints);
-  check_cuts_ordered_finite(fn, cutpoints, "Final cut point",
-                            "First cut point");
-  stanli::checks::check_finite(fn, "Location parameter", ctx.in[0].data[0]);
-}
-
-// Stan Math on doubles, for the calls that the closed forms below leave to
-// it: ordered_logistic with every argument data under propto, which gives 0
-// after the checks, and ordered_probit with no locations. Neither has a
-// derivative to propagate.
-template <typename Fn>
-inline void with_scalar_or_vec(const CMapV& v, Fn&& fn) {
-  if (v.size() == 1)
-    fn(v(0));
-  else
-    fn(v);
-}
-
 inline double* pick_buf(bool need, int64_t len, int64_t cap, double* stk,
                         ScratchMark& mark) {
   return need ? ((len <= cap) ? stk
                               : mark.alloc<double>(static_cast<size_t>(len)))
               : nullptr;
-}
-
-template <OrderedKind Kind>
-double ordered_prim(const KernelCtx& ctx) {
-  const VectorizedLayout layout = ordered_layout(ctx);
-  const int64_t N = layout.n_outcomes;
-  if (N == 0 && ctx.in[0].len == 1) {
-    if constexpr (Kind == kOrderedLogistic) {
-      // Stan has no ordered_logistic(array[] int | real, ...) signature, so
-      // len == 1 here is vector[1] lambda; match CmdStan's size check before
-      // any cutpoint check or indexing of empty y.
-      stanli::checks::check_size_match("ordered_logistic", "Integers", 0,
-                                       "Locations", 1);
-    } else {
-      validate_oprobit_empty_y(ctx);
-    }
-    return 0.0;
-  }
-  const std::vector<int> y(ctx.idata, ctx.idata + N);
-  const CMapV location(ctx.in[0].data, ctx.in[0].len);
-  const CMapV cutpoints(ctx.in[1].data, ctx.in[1].len);
-  double res = 0.0;
-  with_scalar_or_vec(location, [&](const auto& loc) {
-    if constexpr (Kind == kOrderedLogistic)
-      res = stan::math::ordered_logistic_lpmf<true>(y, loc, cutpoints);
-    else
-      res = stan::math::ordered_probit_lpmf<false>(y, loc, cutpoints);
-  });
-  return res;
-}
-
-struct OrderedOut {
-  double* lambda_buf;
-  int64_t lambda_len;
-  double* cut_buf;
-  int64_t cut_len;
-  double* connected;
-  double* value;
-};
-
-void zero_ordered(const OrderedOut& o) {
-  *o.value = 0.0;
-  if (o.lambda_buf) {
-    std::fill_n(o.lambda_buf, static_cast<std::size_t>(o.lambda_len), 0.0);
-    std::fill_n(o.cut_buf, static_cast<std::size_t>(o.cut_len), 0.0);
-    *o.connected = 0.0;
-  }
 }
 
 // The fewest observations in a chunk of ordered_logistic_loop that take
@@ -621,247 +528,10 @@ double ordered_logistic_core(const double* loc, const int* y, int64_t N,
     finalize_cuts(d_cuts, cut_sum, cut_err, n_cuts, use_comp);
   return logp;
 }
-void ordered_logistic_lpmf_fused(KernelCtx& ctx,
-                                 const VectorizedLayout& layout) {
-  static constexpr const char* function = "ordered_logistic";
-  const int64_t n = layout.n_outcomes;
-  const int* y = ctx.idata;
-  const int64_t L = ctx.in[0].len, C = ctx.in[1].len;
-  const double* lambda = ctx.in[0].data;
-  const double* cut = ctx.in[1].data;
-  OrderedOut o{ctx.scratch,         L,           ctx.scratch + L, C,
-               ctx.scratch + L + C, ctx.out.data};
-  const bool scalar_lambda = L == 1;
-  if (n == 0 && scalar_lambda)
-    stanli::checks::check_size_match(function, "Integers", 0, "Locations", 1);
-  const Eigen::Map<const Eigen::ArrayXd> lambda_vec(lambda, L);
-  const auto yvec = [&] { return std::vector<int>(y, y + n); };
-  if (!scalar_lambda && n != L)
-    stanli::checks::check_consistent_sizes(function, "Integers", yvec(),
-                                           "Locations", lambda_vec);
-  const bool lambda_ok =
-      scalar_lambda ? std::isfinite(lambda[0]) : lambda_vec.isFinite().all();
-  if (!lambda_ok)
-    with_scalar_or_vec(CMapV(lambda, L), [&](const auto& v) {
-      stanli::checks::check_finite(function, "Location parameter", v);
-    });
-  if (L == 0) {
-    zero_ordered(o);
-    return;
-  }
-  const int K = static_cast<int>(C) + 1;
-  if (!outcomes_in_bounds(y, n, K))
-    stanli::checks::check_bounded(function, "Random variable", yvec(), 1, K);
-  if (!cuts_ordered_finite(cut, C))
-    check_cuts_ordered_finite(function, CMapV(cut, C), "Final cut-point",
-                              "First cut-point");
-  if (n != (scalar_lambda ? 1 : L))
-    stanli::checks::check_size_match(function, "Integers", n, "Locations", L);
-  const int64_t N = scalar_lambda ? 1 : L;
-  const bool need_grad = !values_only(ctx) && ctx.scratch != nullptr;
-  *o.value =
-      ordered_logistic_core(lambda, y, N, /*scalar_y=*/false, cut, C,
-                            need_grad ? o.lambda_buf : nullptr,
-                            need_grad ? o.cut_buf : nullptr, ctx_scratch(ctx));
-  if (need_grad) *o.connected = 1.0;
-}
-
-void ologistic_fwd(KernelCtx& ctx) {
-  // The fused kernel writes its partials straight to scratch; no autodiff
-  // tape or second density evaluation is needed.
-  const VectorizedLayout layout = ordered_layout(ctx);
-  if (density_mode(ctx).propto && (density_mode(ctx).active & 0x3u) == 0) {
-    ctx.out.data[0] = ordered_prim<kOrderedLogistic>(ctx);
-    return;
-  }
-  ordered_logistic_lpmf_fused(ctx, layout);
-}
-void ologistic_bwd(KernelCtx& ctx) { recorded_tail_bwd<2>(ctx); }
-// Shared-vector validation follows prim/prob/ordered_probit_lpmf.hpp.
-// Called only when the zero-alloc fast path rejects an input.
-[[gnu::noinline]] void oprobit_validate_slow(const KernelCtx& ctx,
-                                             const VectorizedLayout& layout) {
-  const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
-  const std::vector<int> outcomes(layout.outcomes,
-                                  layout.outcomes + layout.n_outcomes);
-  const CMapV cuts(ctx.in[1].data, width), locations(ctx.in[0].data, n);
-  constexpr const char* fn = "ordered_probit";
-  stanli::checks::check_nonzero_size(fn, "Cut-points", cuts);
-  with_scalar_or_vec(locations, [&](const auto& loc) {
-    stanli::checks::check_consistent_sizes(fn, "Integers", outcomes,
-                                           "Locations", loc);
-  });
-  stanli::checks::check_bounded(fn, "Random variable", outcomes, 1, width + 1);
-  stanli::checks::check_nonzero_size(fn, "First cutpoint set", cuts);
-  check_cuts_ordered_finite(fn, cuts, "Final cut point", "First cut point");
-  with_scalar_or_vec(locations, [&](const auto& loc) {
-    stanli::checks::check_finite(fn, "Location parameter", loc);
-  });
-}
-// For shared cutpoints retain the primitive CDF partials and log-difference
-// denominators. The weighted reverse follows rev/fun/log_diff_exp.hpp before
-// multiplying the CDF partial, preserving its division/rounding order.
 inline unsigned effective_active(const KernelCtx& ctx, unsigned mask) {
   const DensityMode mode = density_mode(ctx);
   const unsigned raw = mode.active & mask;
   return (!mode.propto && raw == 0) ? mask : raw;
-}
-
-void oprobit_fwd(KernelCtx& ctx) {
-  const VectorizedLayout layout = ordered_layout(ctx);
-  // No locations: Stan Math's checks, and nothing to differentiate.
-  if (ctx.in[0].len == 0) {
-    ctx.out.data[0] = ordered_prim<kOrderedProbit>(ctx);
-    return;
-  }
-  const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
-  if (layout.n_outcomes == 0 && n == 1) {
-    validate_oprobit_empty_y(ctx);
-    ctx.out.data[0] = 0.0;
-    return;
-  }
-  const double* locs = ctx.in[0].data;
-  const double* cut = ctx.in[1].data;
-  bool ok = width > 0 && layout.n_outcomes > 0 &&
-            (n == 1 || layout.n_outcomes == n || layout.n_outcomes == 1) &&
-            outcomes_in_bounds(layout.outcomes, layout.n_outcomes,
-                               static_cast<int>(width) + 1) &&
-            cuts_ordered_finite(cut, width) && all_finite_buf(locs, n);
-  if (!ok) oprobit_validate_slow(ctx, layout);
-  if (layout.n_outcomes == 0) {
-    ctx.out.data[0] = 0.0;
-    return;
-  }
-  // Stan Math's ordered_probit_lpmf<true> has no all-data shortcut: always
-  // evaluate the density, but skip gradient scratch work when active_mask == 0.
-  const unsigned active_mask = effective_active(ctx, 0x3u);
-  const bool need_grad =
-      !values_only(ctx) && ctx.scratch != nullptr && active_mask != 0;
-  const bool scalar_y = layout.n_outcomes == 1;
-  // The cumulative probabilities, a chunk of elements at a time, from
-  // std_normal_lcdf.hpp (Stan Math's value and dncdf derivative).
-  constexpr int64_t kChunk = 64;
-  alignas(64) double xs[2 * kChunk], vs[2 * kChunk], ds[2 * kChunk];
-  alignas(64) double diff_buf[kChunk], em_buf[kChunk], neg_em_buf[kChunk],
-      log_buf[kChunk];
-  double value = 0;
-  for (int64_t i0 = 0; i0 < n; i0 += kChunk) {
-    const int64_t i1 = std::min(n, i0 + kChunk);
-    int64_t m = 0;
-    for (int64_t i = i0; i < i1; ++i) {
-      const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
-      const double location = locs[i];
-      if (outcome == 1) {
-        xs[m++] = cut[0] - location;
-      } else if (outcome == width + 1) {
-        xs[m++] = location - cut[width - 1];
-      } else {
-        xs[m++] = cut[outcome - 1] - location;
-        xs[m++] = cut[outcome - 2] - location;
-      }
-    }
-    std_normal_lcdf_val_deriv_block(xs, vs, need_grad ? ds : nullptr,
-                                    static_cast<int>(m));
-    // Collect interior diffs (lower - upper) for batched expm1 + log.
-    int64_t mi = 0, n_int = 0;
-    for (int64_t i = i0; i < i1; ++i) {
-      const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
-      if (outcome == 1 || outcome == width + 1) {
-        ++mi;
-        continue;
-      }
-      double upper = vs[mi], lower = vs[mi + 1];
-      if (upper - lower < 1e-8 && xs[mi] > xs[mi + 1]) [[unlikely]] {
-        // Preserve accurate interval log-probability/gradients when closely
-        // spaced cutpoints suffer cancellation after block rounding.
-        upper =
-            std_normal_lcdf_val_deriv(xs[mi], need_grad ? &ds[mi] : nullptr);
-        lower = std_normal_lcdf_val_deriv(xs[mi + 1],
-                                          need_grad ? &ds[mi + 1] : nullptr);
-        vs[mi] = upper;
-        vs[mi + 1] = lower;
-      }
-      diff_buf[n_int++] = lower - upper;
-      mi += 2;
-    }
-    if (n_int > 0) {
-      block_math::block_expm1(diff_buf, em_buf, static_cast<int>(n_int));
-      for (int64_t k = 0; k < n_int; ++k) neg_em_buf[k] = -em_buf[k];
-      block_math::block_log(neg_em_buf, log_buf, static_cast<int>(n_int));
-    }
-    m = 0;
-    int64_t ki = 0;
-    for (int64_t i = i0; i < i1; ++i) {
-      double* state = need_grad ? (ctx.scratch + 4 * i) : nullptr;
-      const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
-      if (outcome == 1 || outcome == width + 1) {
-        value += vs[m];
-        if (state) state[0] = ds[m];
-        ++m;
-        continue;
-      }
-      const double upper = vs[m], lower = vs[m + 1];
-      const double d = diff_buf[ki], em = em_buf[ki], lg = log_buf[ki];
-      ++ki;
-      // Keep log(-expm1(d)) and -em / (1 + em) strictly inside (-ln(2), -1e-8]
-      // where em in (-0.5, 0) avoids both near-zero and near-(-1) cancellation.
-      if (std::isfinite(d) && d > -0.693 && d <= -1e-8 && em > -0.5 &&
-          em < 0.0 && std::isfinite(lg)) {
-        value += upper + lg;
-        if (state) {
-          state[2] = em;
-          state[3] = -em / (1.0 + em);
-        }
-      } else {
-        value += stan::math::log_diff_exp(upper, lower);
-        if (state) {
-          state[2] = std::expm1(lower - upper);
-          state[3] = std::expm1(upper - lower);
-        }
-      }
-      if (state) {
-        state[0] = ds[m];
-        state[1] = ds[m + 1];
-      }
-      m += 2;
-    }
-  }
-  ctx.out.data[0] = value;
-}
-void oprobit_bwd(KernelCtx& ctx) {
-  const int64_t n = ctx.in[0].len, width = ctx.in[1].len;
-  if (n == 0) return;
-  const VectorizedLayout layout = vectorized_layout(ctx.idata, ctx.n_idata, 1);
-  if (layout.n_outcomes == 0) return;
-  const bool scalar_y = layout.n_outcomes == 1;
-  double* locations = ctx.scratch + 4 * n;
-  double* cuts = locations + n;
-  std::fill_n(locations, n + width, 0.0);
-  for (int64_t i = n; i-- > 0;) {
-    const double* state = ctx.scratch + 4 * i;
-    const int outcome = scalar_y ? layout.outcomes[0] : layout.outcomes[i];
-    if (outcome == 1 || outcome == width + 1) {
-      const double g = 0.0 + ctx.out_adj * state[0];
-      const double s = outcome == 1 ? 1.0 : -1.0;
-      cuts[outcome == 1 ? 0 : width - 1] += s * g;
-      locations[i] -= s * g;
-    } else {
-      const double lower = 0.0 + (0.0 - ctx.out_adj / state[3]) * state[1];
-      const double upper = 0.0 + (0.0 - ctx.out_adj / state[2]) * state[0];
-      cuts[outcome - 2] += lower;
-      locations[i] -= lower;
-      cuts[outcome - 1] += upper;
-      locations[i] -= upper;
-    }
-  }
-  // Match the replay's final scatter, including aliased caller edges.
-  if (ctx.in_adj[0].data)
-    for (int64_t i = 0; i < n; ++i) ctx.in_adj[0].data[i] += locations[i];
-  if (ctx.in_adj[1].data)
-    for (int64_t i = 0; i < width; ++i) ctx.in_adj[1].data[i] += cuts[i];
-}
-int64_t oprobit_scratch(const KernelShape& shape) {
-  return 5 * shape.in_len[0] + shape.in_len[1];
 }
 
 // ---- categorical_logit_glm and ordered_logistic_glm ----------------------
@@ -2104,10 +1774,6 @@ bool adj_overwrite_first_n(uint8_t variant, int k, int64_t orig_len,
 }  // namespace
 
 void register_matrix_ordered_kernels() {
-  register_kernel(OP_ORDERED_LOGISTIC_LPMF, Kernel{ologistic_fwd, ologistic_bwd,
-                                                   recorded_tail_scratch<2>});
-  register_kernel(OP_ORDERED_PROBIT_LPMF,
-                  Kernel{oprobit_fwd, oprobit_bwd, oprobit_scratch});
   register_kernel(OP_CATEGORICAL_LOGIT_GLM_LPMF,
                   Kernel{clglm_fwd, clglm_bwd, clglm_scratch, nullptr,
                          backward_reads_none, adj_overwrite_first_n<3>});

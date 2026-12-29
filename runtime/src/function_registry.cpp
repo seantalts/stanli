@@ -252,20 +252,6 @@ constexpr DensitySpec vectorized_mvt_spec(uint16_t opcode, int arity,
   return spec;
 }
 
-constexpr DensitySpec ordered_lpmf_spec(uint16_t opcode) {
-  return {opcode,
-          3,
-          1,
-          false,
-          DensityShape::VectorizedVectors,
-          -1,
-          false,
-          0,
-          DensityEvaluationPolicy::GraphKernel,
-          AllIntegerDensity::None,
-          0x2};
-}
-
 constexpr DensitySpec glm_spec(uint16_t opcode, int arity, int n_int = 1,
                                uint8_t matrix_arg = 0) {
   return {opcode, arity,      n_int,     true, DensityShape::Plain,
@@ -648,10 +634,9 @@ constexpr DensityRow kDensityRows[] = {
    {code, nreal + 1, 1, false, DensityShape::Plain, (1 << nreal) - 1, true}},
                             STANLI_TAIL_INT_CDF_LIST(STANLI_TAIL_INT_CDF_ENTRY)
 #undef STANLI_TAIL_INT_CDF_ENTRY
-                                {"ordered_logistic_lpmf",
-                                 ordered_lpmf_spec(OP_ORDERED_LOGISTIC_LPMF)},
-    {"categorical_lpmf",
-     {OP_CATEGORICAL, 2, 0, false, DensityShape::Categorical}},
+                                {"categorical_lpmf",
+                                 {OP_CATEGORICAL, 2, 0, false,
+                                  DensityShape::Categorical}},
     {"categorical_logit_lpmf", categorical_logit_spec()},
     {"poisson_log_glm_lpmf", glm_spec(OP_POISSON_LOG_GLM_LPMF, 4)},
     {"neg_binomial_2_log_glm_lpmf",
@@ -663,7 +648,6 @@ constexpr DensityRow kDensityRows[] = {
     {"multi_normal_cholesky_lpdf",
      vectorized_mvt_spec(OP_MULTI_NORMAL_CHOL_LPDF, 3, 0x3)},
     {"multi_normal_lpdf", vectorized_mvt_spec(OP_MULTI_NORMAL_LPDF, 3, 0x3)},
-    {"ordered_probit_lpmf", ordered_lpmf_spec(OP_ORDERED_PROBIT_LPMF)},
     {"wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain}},
     // Stdlib-migrated densities (inlined from runtime/stdlib/matrix/; no C++
     // kernel opcode; retained here for mir_reader arity validation and
@@ -689,6 +673,8 @@ constexpr DensityRow kDensityRows[] = {
     {"inv_wishart_lpdf", {OP_COUNT_, 3, 0}},
     {"wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
     {"inv_wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
+    {"ordered_logistic_lpmf", {OP_COUNT_, 3, 1}},
+    {"ordered_probit_lpmf", {OP_COUNT_, 3, 1}},
 };
 
 #undef FR_AI

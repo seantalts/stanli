@@ -4985,18 +4985,6 @@ void test_model_rolled_discrete_outcomes() {
                      0,
                      lp});
   }
-  {
-    Expr call = fun("ordered_logistic_lpmf",
-                    {at_i("yo", kIntArr, true), var("a"), var("c", kVec)});
-    call.fn_suffix = mir::FnSuffix::Lpmf;
-    Eigen::VectorXd c(2);
-    c << cuts[0], cuts[1];
-    double lp = 0;
-    for (int i = 0; i < N; ++i)
-      lp += stan::math::ordered_logistic_lpmf((int)yo[i], a, c);
-    cases.push_back(
-        {"ordered_logistic", call, OP_ORDERED_LOGISTIC_LPMF, {}, 3, lp});
-  }
   for (const Case& cv : cases) {
     const std::string what = "rolled discrete outcomes " + cv.name;
     std::vector<Stmt> body = {
