@@ -47,6 +47,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_MDIVIDE_RIGHT_TRI_LOW)         \
   X(OP_LOG_SOFTMAX)                   \
   X(OP_CONSTRAIN_CHOL_CORR)           \
+  X(OP_ORDERED_PROBIT_LPMF)           \
   X(OP_WIENER_LPDF)                   \
   X(OP_WIENER_PACKED_LPDF)            \
   X(OP_CATEGORICAL_LOGIT_GLM_LPMF)    \
@@ -1065,8 +1066,7 @@ constexpr uint8_t kMergeableAnyDensity =
 // Immediates after a kMergeableIdataDensity op's outcomes: the vectorized
 // layout's header (density_layout.hpp), identical in every scalar lane.
 constexpr int64_t outcome_idata_header(uint16_t opcode) {
-  (void)opcode;
-  return 0;
+  return (opcode == OP_ORDERED_PROBIT_LPMF) ? 3 : 0;
 }
 
 // Whether an integer-outcome density carries per-call integer group counts
@@ -1089,10 +1089,13 @@ constexpr uint8_t op_traits(uint16_t opcode) {
     return op_trait::kMergeableDensity;
 
     // Integer-outcome lpmfs whose scalar-lane idata can be concatenated.
+    // ordered_probit carries outcomes followed by a shared cutpoint header
+    // (outcome_idata_header).
+    case OP_ORDERED_PROBIT_LPMF:
 #define STANLI_STDLIB_LPMF_TRAIT(code, fn, n_int, n_real) case code:
-    STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_TRAIT)
+      STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_TRAIT)
 #undef STANLI_STDLIB_LPMF_TRAIT
-    return op_trait::kMergeableIdataDensity;
+      return op_trait::kMergeableIdataDensity;
 
     default:
       return 0;

@@ -1,6 +1,7 @@
-// ordered_probit_lpmf(y | lambda, c) for both single-vector and
-// array-of-vectors cutpoints, after Stan Math's
-// prim/prob/ordered_probit_lpmf.hpp.
+// ordered_probit_lpmf(y | lambda, c) with an array of cutpoint vectors,
+// after Stan Math's prim/prob/ordered_probit_lpmf.hpp. A call with one
+// cutpoint vector runs a C++ kernel instead
+// (runtime/kernels/matrix_ordered.cpp).
 //
 // Outcome k of K has probability Phi(c[k] - lambda) - Phi(c[k - 1] -
 // lambda), with c[0] = -inf and c[K] = +inf, computed from the two log CDFs
@@ -22,15 +23,8 @@ real ordered_probit_term(int k, real x, vector c) {
   return log_diff_exp(std_normal_lcdf(c[k] - x), std_normal_lcdf(c[k - 1] - x));
 }
 
-void ordered_probit_check_cut_vec(vector c) {
-  int K = rows(c) + 1;
-  check_ordered_vector("ordered_probit", "Cut-points", c);
-  if (K > 2) check_finite("ordered_probit", "Final cut point", c[K - 1]);
-  check_finite("ordered_probit", "First cut point", c[1]);
-}
-
 // The checks of Stan Math's ordered_probit_lpmf after its size checks,
-// which differ between the overloads.
+// which differ between the two overloads.
 void ordered_probit_check_cuts(array[] int y, array[] vector c) {
   int K = rows(c[1]) + 1;
   check_bounded_int_array("ordered_probit", "Random variable", y, 1, K);
@@ -42,65 +36,10 @@ void ordered_probit_check_cuts(array[] int y, array[] vector c) {
       fatal_error("ordered_probit: One cutpoint set (", K - 1,
                   ") and First cutpoint set (", rows(c[i]),
                   ") must match in size");
-    ordered_probit_check_cut_vec(c[i]);
+    check_ordered_vector("ordered_probit", "Cut-points", c[i]);
+    if (K > 2) check_finite("ordered_probit", "Final cut point", c[i][K - 1]);
+    check_finite("ordered_probit", "First cut point", c[i][1]);
   }
-}
-
-real ordered_probit_lpmf(int y, real lambda, vector c) {
-  if (rows(c) == 0)
-    fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
-                "non-zero size");
-  int K = rows(c) + 1;
-  if (!(y >= 1 && y <= K))
-    reject("ordered_probit: Random variable is ", y,
-           ", but must be in the interval [1, ", K, "]");
-  ordered_probit_check_cut_vec(c);
-  check_finite("ordered_probit", "Location parameter", lambda);
-  return ordered_probit_term(y, lambda, c);
-}
-
-real ordered_probit_lpmf(int y, vector lambda, vector c) {
-  if (rows(c) == 0)
-    fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
-                "non-zero size");
-  int N = rows(lambda);
-  int K = rows(c) + 1;
-  if (!(y >= 1 && y <= K))
-    reject("ordered_probit: Random variable is ", y,
-           ", but must be in the interval [1, ", K, "]");
-  ordered_probit_check_cut_vec(c);
-  check_finite_vector("ordered_probit", "Location parameter", lambda);
-  real lp = 0;
-  for (i in 1:N) lp += ordered_probit_term(y, lambda[i], c);
-  return lp;
-}
-
-real ordered_probit_lpmf(array[] int y, real lambda, vector c) {
-  if (rows(c) == 0)
-    fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
-                "non-zero size");
-  int K = rows(c) + 1;
-  check_bounded_int_array("ordered_probit", "Random variable", y, 1, K);
-  ordered_probit_check_cut_vec(c);
-  check_finite("ordered_probit", "Location parameter", lambda);
-  if (size(y) == 0) return 0;
-  return ordered_probit_term(y[1], lambda, c);
-}
-
-real ordered_probit_lpmf(array[] int y, vector lambda, vector c) {
-  if (rows(c) == 0)
-    fatal_error("ordered_probit: Cut-points has size 0, but must have a ",
-                "non-zero size");
-  int N = rows(lambda);
-  int K = rows(c) + 1;
-  check_consistent_sizes_mvt("ordered_probit", "Integers", size(y),
-                             "Locations", N);
-  check_bounded_int_array("ordered_probit", "Random variable", y, 1, K);
-  ordered_probit_check_cut_vec(c);
-  check_finite_vector("ordered_probit", "Location parameter", lambda);
-  real lp = 0;
-  for (i in 1:N) lp += ordered_probit_term(y[i], lambda[i], c);
-  return lp;
 }
 
 real ordered_probit_lpmf(array[] int y, vector lambda, array[] vector c) {

@@ -11838,7 +11838,8 @@ bool is_slice_loop_density(const DensitySpec& spec, const Expr& e) {
   if (spec.shape != DensityShape::Plain || spec.glm_layout ||
       spec.vectorized_vector_args != 0)
     return false;
-  if (spec.opcode == OP_CATEGORICAL || spec.opcode == OP_MULTI_NORMAL_LPDF ||
+  if (spec.opcode == OP_ORDERED_PROBIT_LPMF || spec.opcode == OP_CATEGORICAL ||
+      spec.opcode == OP_MULTI_NORMAL_LPDF ||
       spec.opcode == OP_MULTI_NORMAL_CHOL_LPDF ||
       spec.opcode == OP_WIENER_LPDF || spec.opcode == OP_WIENER_PACKED_LPDF)
     return false;

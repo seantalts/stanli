@@ -252,6 +252,20 @@ constexpr DensitySpec vectorized_mvt_spec(uint16_t opcode, int arity,
   return spec;
 }
 
+constexpr DensitySpec ordered_lpmf_spec(uint16_t opcode) {
+  return {opcode,
+          3,
+          1,
+          false,
+          DensityShape::VectorizedVectors,
+          -1,
+          false,
+          0,
+          DensityEvaluationPolicy::GraphKernel,
+          AllIntegerDensity::None,
+          0x2};
+}
+
 constexpr DensitySpec glm_spec(uint16_t opcode, int arity, int n_int = 1,
                                uint8_t matrix_arg = 0) {
   return {opcode, arity,      n_int,     true, DensityShape::Plain,
@@ -648,6 +662,7 @@ constexpr DensityRow kDensityRows[] = {
     {"multi_normal_cholesky_lpdf",
      vectorized_mvt_spec(OP_MULTI_NORMAL_CHOL_LPDF, 3, 0x3)},
     {"multi_normal_lpdf", vectorized_mvt_spec(OP_MULTI_NORMAL_LPDF, 3, 0x3)},
+    {"ordered_probit_lpmf", ordered_lpmf_spec(OP_ORDERED_PROBIT_LPMF)},
     {"wiener_lpdf", {OP_WIENER_LPDF, 5, 0, false, DensityShape::Plain}},
     // Stdlib-migrated densities (inlined from runtime/stdlib/matrix/; no C++
     // kernel opcode; retained here for mir_reader arity validation and
@@ -674,7 +689,6 @@ constexpr DensityRow kDensityRows[] = {
     {"wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
     {"inv_wishart_cholesky_lpdf", {OP_COUNT_, 3, 0}},
     {"ordered_logistic_lpmf", {OP_COUNT_, 3, 1}},
-    {"ordered_probit_lpmf", {OP_COUNT_, 3, 1}},
 };
 
 #undef FR_AI
