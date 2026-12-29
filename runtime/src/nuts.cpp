@@ -158,17 +158,14 @@ const NutsSamplerOps& nuts_sampler_ops() {
       [](void* p, const Eigen::VectorXd& q) {
         static_cast<Sampler*>(p)->seed(q);
       },
-      [](void* p, const double* m, Eigen::Index n) {
+      []([[maybe_unused]] void* p, [[maybe_unused]] const double* m,
+         [[maybe_unused]] Eigen::Index n) {
         if constexpr (M == Metric::Diag) {
           static_cast<Sampler*>(p)->set_metric(
               Eigen::VectorXd(Eigen::Map<const Eigen::VectorXd>(m, n)));
         } else if constexpr (M == Metric::Dense) {
           static_cast<Sampler*>(p)->set_metric(
               Eigen::MatrixXd(Eigen::Map<const Eigen::MatrixXd>(m, n, n)));
-        } else {
-          (void)p;
-          (void)m;
-          (void)n;
         }
       },
       [](void* p, double init_step, double jitter, double delta, double gamma,
@@ -184,18 +181,13 @@ const NutsSamplerOps& nuts_sampler_ops() {
         sa.set_t0(t0);
         s->set_max_depth(max_depth);
       },
-      [](void* p, int warmup, int init_buf, int term_buf, int window,
-         stan::callbacks::logger& logger) {
+      []([[maybe_unused]] void* p, [[maybe_unused]] int warmup,
+         [[maybe_unused]] int init_buf, [[maybe_unused]] int term_buf,
+         [[maybe_unused]] int window,
+         [[maybe_unused]] stan::callbacks::logger& logger) {
         if constexpr (M != Metric::Unit && has_metric_windows<Sampler>::value) {
           static_cast<Sampler*>(p)->set_window_params(warmup, init_buf,
                                                       term_buf, window, logger);
-        } else {
-          (void)p;
-          (void)warmup;
-          (void)init_buf;
-          (void)term_buf;
-          (void)window;
-          (void)logger;
         }
       },
       [](void* p) { static_cast<Sampler*>(p)->engage_adaptation(); },
@@ -210,13 +202,10 @@ const NutsSamplerOps& nuts_sampler_ops() {
       },
       [](void* p) { static_cast<Sampler*>(p)->disengage_adaptation(); },
       [](void* p) { return static_cast<Sampler*>(p)->get_nominal_stepsize(); },
-      [](void* p, std::vector<double>& out) {
+      []([[maybe_unused]] void* p, [[maybe_unused]] std::vector<double>& out) {
         if constexpr (M != Metric::Unit) {
           const auto& inv = static_cast<Sampler*>(p)->z().inv_e_metric_;
           out.assign(inv.data(), inv.data() + inv.size());
-        } else {
-          (void)p;
-          (void)out;
         }
       },
   };
@@ -490,13 +479,18 @@ std::vector<std::vector<double>> run_nuts_impl(
   };
   bool interrupted = false;
 
+  const auto run_phase = [&](int count, bool warmup, auto&& keep) {
+    for (int i = 0; i < count && !interrupted; ++i) {
+      if (stopping())
+        interrupted = true;
+      else
+        step(i, warmup, keep(i));
+    }
+  };
+
   const auto warmup_started = Clock::now();
-  for (int i = 0; i < cfg.warmup && !interrupted; ++i) {
-    if (stopping())
-      interrupted = true;
-    else
-      step(i, true, cfg.save_warmup && (i % thin == 0));
-  }
+  run_phase(cfg.warmup, true,
+            [&](int i) { return cfg.save_warmup && (i % thin == 0); });
   const auto warmup_finished = Clock::now();
   if (report)
     report->warmup_seconds =
@@ -507,12 +501,8 @@ std::vector<std::vector<double>> run_nuts_impl(
     if (ops.has_inv_metric) ops.copy_inv_metric(sampler, report->inv_metric);
   }
   const auto sampling_started = Clock::now();
-  for (int i = 0; i < cfg.samples && !interrupted; ++i) {
-    if (stopping())
-      interrupted = true;
-    else
-      step(i, false, (cfg.sample_offset + i) % thin == 0);
-  }
+  run_phase(cfg.samples, false,
+            [&](int i) { return (cfg.sample_offset + i) % thin == 0; });
   if (report) {
     report->sampling_seconds =
         std::chrono::duration<double>(Clock::now() - sampling_started).count();

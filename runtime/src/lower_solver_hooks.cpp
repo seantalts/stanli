@@ -20,6 +20,38 @@ ir::RegionValue region_vector(ir::ValueId v, int64_t len) {
   return r;
 }
 
+ir::OuterValue ode_grid_view(int64_t N, int64_t S, ViewKind leaf) {
+  ir::OuterValue v;
+  v.kind = ViewKind::Array;
+  v.len = N * S;
+  v.dims = {N, S};
+  v.leaf = leaf;
+  return v;
+}
+
+void check_grid_size(ir::RegionCalls& c, const mir::Expr& e, int64_t N,
+                     int64_t S) {
+  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
+    c.refuse(e.name + ": result is too large");
+}
+
+ir::RegionValue finish_algebra_solver(
+    Lowering& host, ir::RegionCalls& c, const mir::Expr& e,
+    const std::shared_ptr<AlgebraSpec>& spec, const ir::RegionValue& x,
+    const ir::RegionValue& theta, bool runtime_controls,
+    const ir::RegionValue& controls, uint8_t active, bool in_write_array) {
+  if (!spec->prog)
+    host.refuse_callback("the algebraic system " + spec->system_name,
+                         spec->prog_why);
+  ir::OuterValue result;
+  result.kind = ViewKind::Vector;
+  result.len = x.view.len;
+  std::vector<ir::RegionValue> inputs{x, theta};
+  if (runtime_controls) inputs.push_back(controls);
+  return c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,
+                  in_write_array ? 0u : 0x2u, {}, spec, e.name);
+}
+
 // Solver controls [begin, begin + count) packed into one vector.
 ir::RegionValue region_solver_controls(ir::RegionCalls& c, const mir::Expr& e,
                                        size_t begin, size_t count = 3) {
@@ -253,17 +285,8 @@ LSH_COLD bool Lowering::region_variadic_algebra(const mir::Expr& e,
   compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
                            (int)x.view.len, spec->args,
                            active == 0 || c.values_only(), higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the algebraic system " + spec->system_name,
-                    spec->prog_why);
-
-  ir::OuterValue result;
-  result.kind = ViewKind::Vector;
-  result.len = x.view.len;
-  std::vector<ir::RegionValue> inputs{x, theta};
-  if (runtime_controls) inputs.push_back(controls);
-  *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,
-                  in_write_array ? 0u : 0x2u, {}, spec, e.name);
+  *out = finish_algebra_solver(*this, c, e, spec, x, theta, runtime_controls,
+                               controls, active, in_write_array);
   return true;
 }
 
@@ -388,15 +411,12 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
     spec->ts.resize((size_t)ts.view.len);
   }
   const int64_t N = call->legacy ? (int64_t)spec->ts.size() : ts.view.len;
-  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
-    c.refuse(e.name + ": result is too large");
+  check_grid_size(c, e, N, S);
+  const ViewKind leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
   if (c.unreachable()) {
     // An earlier error always throws first, as Stan's does, so the solver
     // never runs and its right-hand side need not compile.
-    out->view.kind = ViewKind::Array;
-    out->view.len = N * S;
-    out->view.dims = {N, S};
-    out->view.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
+    out->view = ode_grid_view(N, S, leaf);
     out->known = true;
     out->kv.assign((size_t)(N * S), std::numeric_limits<double>::quiet_NaN());
     return true;
@@ -410,10 +430,7 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
                      " has size 0, but must have a non-zero size"};
     reject.error = MessageError::InvalidArgument;
     c.builder().message(ir::OpKind::Reject, reject, {});
-    out->view.kind = ViewKind::Array;
-    out->view.len = 0;
-    out->view.dims = {N, S};
-    out->view.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
+    out->view = ode_grid_view(N, S, leaf);
     out->known = true;
     out->kv.clear();
     return true;
@@ -489,11 +506,7 @@ LSH_COLD bool Lowering::region_ode(const mir::Expr& e, ir::RegionCalls& c,
         spec->direct_rk && !debug_env("STANLI_NO_ODE_DIRECT_RK");
   }
 
-  ir::OuterValue result;
-  result.kind = ViewKind::Array;
-  result.len = N * S;
-  result.dims = {N, S};
-  result.leaf = call->legacy ? ViewKind::Flat : ViewKind::Vector;
+  const ir::OuterValue result = ode_grid_view(N, S, leaf);
   std::vector<ir::RegionValue> inputs{z0, theta};
   if (!call->legacy) {
     inputs.push_back(t0);
@@ -564,8 +577,7 @@ LSH_COLD bool Lowering::region_ode_adjoint(const mir::Expr& e,
       ((int64_t)spec->absolute_tolerance_forward.size() != S ||
        (int64_t)spec->absolute_tolerance_backward.size() != S))
     c.refuse(e.name + ": absolute tolerance vectors must match state size");
-  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
-    c.refuse(e.name + ": result is too large");
+  check_grid_size(c, e, N, S);
 
   ir::RegionValue controls;
   if (runtime_controls) {
@@ -601,11 +613,7 @@ LSH_COLD bool Lowering::region_ode_adjoint(const mir::Expr& e,
     refuse_callback("the adjoint ODE right-hand side " + spec->rhs_name,
                     spec->prog_why);
 
-  ir::OuterValue result;
-  result.kind = ViewKind::Array;
-  result.len = N * S;
-  result.dims = {N, S};
-  result.leaf = ViewKind::Vector;
+  const ir::OuterValue result = ode_grid_view(N, S, ViewKind::Vector);
   std::vector<ir::RegionValue> inputs{y0, t0, ts, theta};
   if (runtime_controls) inputs.push_back(controls);
   *out =
@@ -657,8 +665,7 @@ LSH_COLD bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
     c.refuse(e.name + ": initial state and derivative sizes differ");
   const int64_t S = y0.view.len;
   const int64_t N = ts.view.len;
-  if (S < 0 || N < 0 || (N && S > std::numeric_limits<int32_t>::max() / N))
-    c.refuse(e.name + ": result is too large");
+  check_grid_size(c, e, N, S);
 
   int parameter_count = 0;
   const ir::RegionValue theta = region_callback_theta(
@@ -675,11 +682,7 @@ LSH_COLD bool Lowering::region_dae(const mir::Expr& e, ir::RegionCalls& c,
   if (!spec->prog)
     refuse_callback("the DAE residual " + spec->residual_name, spec->prog_why);
 
-  ir::OuterValue result;
-  result.kind = ViewKind::Array;
-  result.len = N * S;
-  result.dims = {N, S};
-  result.leaf = ViewKind::Vector;
+  const ir::OuterValue result = ode_grid_view(N, S, ViewKind::Vector);
   std::vector<ir::RegionValue> inputs{y0, yp0, theta, t0, ts};
   if (runtime_controls) inputs.push_back(controls);
   *out = c.kernel(OP_DAE, inputs, result, SolverActivity{activity}.byte(),
@@ -757,17 +760,8 @@ LSH_COLD bool Lowering::region_higher_order(const mir::Expr& e,
   compile_callback_program(*spec, CallbackFamily::Algebra, *system, fun_defs,
                            (int)x.view.len, args,
                            active == 0 || c.values_only(), higher_order_hook());
-  if (!spec->prog)
-    refuse_callback("the algebraic system " + spec->system_name,
-                    spec->prog_why);
-
-  ir::OuterValue result;
-  result.kind = ViewKind::Vector;
-  result.len = x.view.len;
-  std::vector<ir::RegionValue> inputs{x, y};
-  if (runtime_controls) inputs.push_back(controls);
-  *out = c.kernel(OP_ALGEBRA_SOLVER, inputs, result, active,
-                  in_write_array ? 0u : 0x2u, {}, spec, e.name);
+  *out = finish_algebra_solver(*this, c, e, spec, x, y, runtime_controls,
+                               controls, active, in_write_array);
   return true;
 }
 
