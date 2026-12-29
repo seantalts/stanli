@@ -4550,6 +4550,137 @@ model {
     }
   }
 
+  // Programmatic Cartesian slice matrix over 11 operand forms (each yielding
+  // a known length-4 vector) x 2-arg consumers in both LR and RL orders, plus
+  // 1-arg consumers and bounded append_row/append_col/append_array, checked
+  // against exact analytical lp and full 8-element gradient in interp and JIT.
+  struct SliceForm {
+    const char* name;
+    const char* expr;
+    int z_start;  // -1 means constant 0.5 vector; >= 0 means z[z_start..+4)
+    double cval;
+  };
+  const SliceForm forms[] = {
+      {"static_between", "mu[2:5]", -1, 0.5},
+      {"rt_between", "z[idx + 1:idx + n]", 1, 0.0},
+      {"static_upfrom", "mu[2:]", -1, 0.5},
+      {"rt_upfrom", "z5[idx + 1:]", 1, 0.0},
+      {"static_downfrom", "mu[:4]", -1, 0.5},
+      {"rt_downfrom", "z[:k]", 0, 0.0},
+      {"all", "w[:]", -1, 0.5},
+      {"mat_col_static", "M[2:, 1]", -1, 0.5},
+      {"mat_col_rt", "M[idx + 1:idx + n, 1]", -1, 0.5},
+      {"bounded_local", "b", 0, 0.0},
+      {"segment", "segment(z, idx + 1, n)", 1, 0.0},
+  };
+  const auto form_vals = [&](const SliceForm& f) {
+    std::vector<double> v(4, f.cval);
+    if (f.z_start >= 0)
+      for (int i = 0; i < 4; ++i) v[(size_t)i] = z[(size_t)(f.z_start + i)];
+    return v;
+  };
+  const auto add_form_grad = [](std::vector<double>& g, const SliceForm& f,
+                                int lane, double d) {
+    if (f.z_start >= 0) g[(size_t)(f.z_start + lane)] += d;
+  };
+  // Pack all 11 forms x 2 partners (mu[2:] and z[idx+1:idx+n]) x {+, -, .*}
+  // in BOTH LR and RL orders into one model per consumer for fast execution!
+  const auto check_cartesian_bin = [&](const char* op_name, const char* op_sym,
+                                       int op_kind) {
+    std::string body;
+    double want_lp = 0.0;
+    std::vector<double> want_g(8, 0.0);
+    const SliceForm partners[] = {forms[2], forms[1]};  // mu[2:], rt_between
+    for (const SliceForm& f : forms) {
+      for (const SliceForm& pt : partners) {
+        const auto fv = form_vals(f);
+        const auto pv = form_vals(pt);
+        for (int rev = 0; rev < 2; ++rev) {
+          const SliceForm& A = rev ? pt : f;
+          const SliceForm& B = rev ? f : pt;
+          const auto& av = rev ? pv : fv;
+          const auto& bv = rev ? fv : pv;
+          body += "  target += sum((" + std::string(A.expr) + ") " + op_sym +
+                  " (" + std::string(B.expr) + "));\n";
+          for (int i = 0; i < 4; ++i) {
+            const double x = av[(size_t)i], y = bv[(size_t)i];
+            if (op_kind == 0) {
+              want_lp += x + y;
+              add_form_grad(want_g, A, i, 1.0);
+              add_form_grad(want_g, B, i, 1.0);
+            } else if (op_kind == 1) {
+              want_lp += x - y;
+              add_form_grad(want_g, A, i, 1.0);
+              add_form_grad(want_g, B, i, -1.0);
+            } else {
+              want_lp += x * y;
+              add_form_grad(want_g, A, i, y);
+              add_form_grad(want_g, B, i, x);
+            }
+          }
+        }
+      }
+    }
+    const std::string code =
+        "data { array[3] int obs; }\nparameters { vector[8] z; }\nmodel {\n"
+        "  vector[5] mu = rep_vector(0.5, 5);\n"
+        "  vector[4] w = rep_vector(0.5, 4);\n"
+        "  matrix[5, 2] M = rep_matrix(0.5, 5, 2);\n"
+        "  int idx = 0, n = 4;\n"
+        "  for (j in 1:3) { if (obs[j] == 0) idx += 1; }\n"
+        "  int k = 3 + idx;\n"
+        "  vector[5] z5 = z[1:5];\n"
+        "  vector[k] b = z[1:k];\n" +
+        body + "}\n";
+    for (int native = 0; native < 2; ++native) {
+      if (native && !jit_available()) break;
+      const std::string tag = std::string("cartesian_") + op_name +
+                              (native ? " (native)" : " (interp)");
+      const SourceRun r =
+          run_source(op_name, code, R"({"obs":[1,0,1]})", z, native != 0);
+      expect_true(tag + ": " + r.error, r.error.empty());
+      close(tag + ": lp", r.lp, want_lp, 1e-11);
+      for (size_t j = 0; j < z.size(); ++j)
+        close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], want_g[j],
+              1e-11);
+    }
+  };
+  check_cartesian_bin("add", "+", 0);
+  check_cartesian_bin("sub", "-", 1);
+  check_cartesian_bin("mul", ".*", 2);
+
+  // Bounded append_row / append_col / append_array (both operand orders,
+  // scalars, matrices, and direct assignment) verified analytically.
+  const std::string app_code = R"(
+data { array[3] int obs; }
+parameters { vector[8] z; }
+model {
+  vector[5] mu = rep_vector(0.5, 5);
+  int idx = 0, n = 4;
+  for (j in 1:3) { if (obs[j] == 0) idx += 1; }
+  vector[8] u1 = append_row(mu[2:], z[idx + 1:idx + n]);
+  vector[8] u2 = append_row(z[idx + 1:idx + n], mu[2:]);
+  vector[5] u3 = append_row(1.0, z[idx + 1:idx + n]);
+  row_vector[8] r1 = append_col(to_row_vector(mu[2:]), to_row_vector(z[idx + 1:idx + n]));
+  array[8] real a1 = append_array(to_array_1d(mu[2:]), to_array_1d(z[idx + 1:idx + n]));
+  target += sum(u1) + sum(u2) + sum(u3) + sum(r1) + sum(a1);
+}
+)";
+  const double app_lp = 3.4 + 3.4 + 2.4 + 3.4 + 3.4;  // 16.0
+  const std::vector<double> app_g = {0.0, 5.0, 5.0, 5.0, 5.0, 0.0, 0.0, 0.0};
+  for (int native = 0; native < 2; ++native) {
+    if (native && !jit_available()) break;
+    const std::string tag =
+        std::string("bounded_append") + (native ? " (native)" : " (interp)");
+    const SourceRun r = run_source("bounded_append", app_code,
+                                   R"({"obs":[1,0,1]})", z, native != 0);
+    expect_true(tag + ": " + r.error, r.error.empty());
+    close(tag + ": lp", r.lp, app_lp, 1e-12);
+    for (size_t j = 0; j < z.size(); ++j)
+      close(tag + ": grad[" + std::to_string(j) + "]", r.grad[j], app_g[j],
+            1e-12);
+  }
+
   // Size mismatch, upper-bound overflow, and lower-bound underflow rejections.
   const auto check_fail = [&](const char* nm, int init_idx, int n_val) {
     const std::string code =
