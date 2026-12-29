@@ -99,8 +99,12 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       real f = F1 * a;
       real p = R * F1;
       real Q = F1 * p + V1;
-      if (!(Q > 0.0))
-        reject("inverse_spd: matrix not positive definite");
+      if (!(Q > 0.0)) {
+        if (Q < 0.0)
+          reject("invese_spd: matrix not positive definite");
+        reject("inverse_spd: matrix not positive definite[1] is ", Q,
+               ", but must be positive!");
+      }
       if (Q <= 1e-16)
         reject("log_determinant_spd: matrix argument is 0, ",
                "matrix is negative definite");
@@ -325,8 +329,12 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       vector[r] e = y[, t] - f;
       if (r == 1) {
         real q = Q[1, 1];
-        if (!(q > 0.0))
-          reject("inverse_spd: matrix not positive definite");
+        if (!(q > 0.0)) {
+          if (q < 0.0)
+            reject("invese_spd: matrix not positive definite");
+          reject("inverse_spd: matrix not positive definite[1] is ", q,
+                 ", but must be positive!");
+        }
         if (q <= 1e-16)
           reject("log_determinant_spd: matrix argument is 0, ",
                  "matrix is negative definite");

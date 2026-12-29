@@ -366,6 +366,29 @@ void test_empty_and_errors() {
     DlmInputs d = make_random(1, 3, 1, true, 2008, true, true);
     d.V_mat(0, 0) = 0.0;
     expect_domain("zero_Q0_mat", d);
+    // Exact Stan Math inverse_spd message for 1x1 Q == 0 (both n==1 and n>1).
+    for (int n_dim : {1, 2}) {
+      DlmInputs d0 = make_random(1, 3, n_dim, true, 2008 + n_dim, true, true);
+      d0.V_mat(0, 0) = 0.0;
+      const std::string tag = "zero_Q0_mat_msg_n" + std::to_string(n_dim);
+      const std::string src =
+          dlm_model_src(d0.r, d0.T, d0.n, d0.v_matrix, false);
+      CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+      Executor ex(std::move(cm.program));
+      const std::vector<double> theta = d0.flatten_params();
+      std::copy(theta.begin(), theta.end(), ex.params_data());
+      std::string msg;
+      try {
+        (void)ex.forward();
+      } catch (const std::domain_error& e) {
+        msg = e.what();
+      }
+      const std::string want =
+          "inverse_spd: matrix not positive definite[1] is 0, "
+          "but must be positive!";
+      expect_true(tag + ": exact inverse_spd message (" + msg + ")",
+                  msg == want);
+    }
   }
   // Permutation-invariant pivoted LDLT rejection on borderline matrices
   // (2x2, 3x3, and 4x4 general Cholesky paths).
