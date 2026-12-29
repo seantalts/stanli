@@ -1,12 +1,13 @@
-// Selective AVX2+FMA kernels compiled as a single isolated translation unit
-// with `-mavx2 -mfma` on x86-64 GCC/Clang (non-WASM, non-CRAN).
+// Selective AVX2 kernels (non-FMA) compiled as a single isolated translation
+// unit with `-mavx2 -mno-fma` on x86-64 GCC/Clang (non-WASM, non-CRAN).
 //
 // Rules for this TU:
 // - Never include Eigen headers here (avoids ODR/COMDAT collisions where the
 //   linker could select an AVX2 Eigen template for SSE2 callers).
 // - Keep every function (including internal helpers) inside namespace
-//   stanli::avx2 so tools/check_isa_baseline.py verifies 100% of AVX2/FMA
+//   stanli::avx2 so tools/check_isa_baseline.py verifies 100% of AVX2
 //   instructions stay confined to CPUID-guarded stanli::avx2::* symbols.
+// - Use unfused mul+add/sub (no FMA) to match baseline SSE2 IEEE rounding.
 #include <stanli/avx2_dispatch.hpp>
 
 #ifdef STANLI_AVX2_DISPATCH_ACTIVE
@@ -24,7 +25,7 @@
 namespace stanli {
 namespace avx2 {
 
-// 4-lane AVX2+FMA adapter for veclift::math_formulas::exp_tab.
+// 4-lane AVX2 (non-FMA) adapter for veclift::math_formulas::exp_tab.
 struct Avx2F64x4Ops {
   using F = __m256d;
   using I = __m256i;
@@ -37,9 +38,7 @@ struct Avx2F64x4Ops {
   static inline F unfused_madd(F a, F b, F c) noexcept {
     return _mm256_add_pd(_mm256_mul_pd(a, b), c);
   }
-  static inline F madd(F a, F b, F c) noexcept {
-    return _mm256_fmadd_pd(a, b, c);
-  }
+  static inline F madd(F a, F b, F c) noexcept { return unfused_madd(a, b, c); }
   static inline I sub_i(I a, I b) noexcept { return _mm256_sub_epi64(a, b); }
   static inline I add_i(I a, I b) noexcept { return _mm256_add_epi64(a, b); }
   static inline I band(I a, I b) noexcept { return _mm256_and_si256(a, b); }
@@ -106,6 +105,14 @@ void exp_tab_vec(const double* in, double* out, size_t n) noexcept {
   }
 }
 
+static inline __m256d avx2_madd(__m256d a, __m256d b, __m256d c) noexcept {
+  return _mm256_add_pd(_mm256_mul_pd(a, b), c);
+}
+
+static inline __m256d avx2_fnmadd(__m256d a, __m256d b, __m256d c) noexcept {
+  return _mm256_sub_pd(c, _mm256_mul_pd(a, b));
+}
+
 double gp_sq_dist(const double* a, const double* b, int64_t d) noexcept {
   __m256d acc0 = _mm256_setzero_pd();
   __m256d acc1 = _mm256_setzero_pd();
@@ -115,13 +122,13 @@ double gp_sq_dist(const double* a, const double* b, int64_t d) noexcept {
         _mm256_sub_pd(_mm256_loadu_pd(a + k), _mm256_loadu_pd(b + k));
     const __m256d d1 =
         _mm256_sub_pd(_mm256_loadu_pd(a + k + 4), _mm256_loadu_pd(b + k + 4));
-    acc0 = _mm256_fmadd_pd(d0, d0, acc0);
-    acc1 = _mm256_fmadd_pd(d1, d1, acc1);
+    acc0 = avx2_madd(d0, d0, acc0);
+    acc1 = avx2_madd(d1, d1, acc1);
   }
   for (; k + 4 <= d; k += 4) {
     const __m256d d0 =
         _mm256_sub_pd(_mm256_loadu_pd(a + k), _mm256_loadu_pd(b + k));
-    acc0 = _mm256_fmadd_pd(d0, d0, acc0);
+    acc0 = avx2_madd(d0, d0, acc0);
   }
   double sum = hsum256(_mm256_add_pd(acc0, acc1));
   for (; k < d; ++k) {
@@ -147,8 +154,8 @@ static inline void store_c_col4(double* c, __m256d v, __m256d al, __m256d bt,
   if (beta_zero) {
     _mm256_storeu_pd(c, _mm256_mul_pd(al, v));
   } else {
-    _mm256_storeu_pd(
-        c, _mm256_fmadd_pd(al, v, _mm256_mul_pd(bt, _mm256_loadu_pd(c))));
+    _mm256_storeu_pd(c,
+                     avx2_madd(al, v, _mm256_mul_pd(bt, _mm256_loadu_pd(c))));
   }
 }
 
@@ -169,14 +176,14 @@ static inline void gemm_col_block_8x4(int64_t k, const double* a, int64_t lda,
     const __m256d b1 = _mm256_set1_pd(bp[bn]);
     const __m256d b2 = _mm256_set1_pd(bp[2 * bn]);
     const __m256d b3 = _mm256_set1_pd(bp[3 * bn]);
-    c00 = _mm256_fmadd_pd(a0, b0, c00);
-    c10 = _mm256_fmadd_pd(a1, b0, c10);
-    c01 = _mm256_fmadd_pd(a0, b1, c01);
-    c11 = _mm256_fmadd_pd(a1, b1, c11);
-    c02 = _mm256_fmadd_pd(a0, b2, c02);
-    c12 = _mm256_fmadd_pd(a1, b2, c12);
-    c03 = _mm256_fmadd_pd(a0, b3, c03);
-    c13 = _mm256_fmadd_pd(a1, b3, c13);
+    c00 = avx2_madd(a0, b0, c00);
+    c10 = avx2_madd(a1, b0, c10);
+    c01 = avx2_madd(a0, b1, c01);
+    c11 = avx2_madd(a1, b1, c11);
+    c02 = avx2_madd(a0, b2, c02);
+    c12 = avx2_madd(a1, b2, c12);
+    c03 = avx2_madd(a0, b3, c03);
+    c13 = avx2_madd(a1, b3, c13);
   }
   store_c_col4(c, c00, al, bt, beta_zero);
   store_c_col4(c + 4, c10, al, bt, beta_zero);
@@ -197,10 +204,10 @@ static inline void gemm_col_block_4x4(int64_t k, const double* a, int64_t lda,
   for (int64_t p = 0; p < k; ++p) {
     const __m256d a0 = _mm256_loadu_pd(a + p * lda);
     const double* bp = b + p * bk;
-    c0 = _mm256_fmadd_pd(a0, _mm256_set1_pd(bp[0]), c0);
-    c1 = _mm256_fmadd_pd(a0, _mm256_set1_pd(bp[bn]), c1);
-    c2 = _mm256_fmadd_pd(a0, _mm256_set1_pd(bp[2 * bn]), c2);
-    c3 = _mm256_fmadd_pd(a0, _mm256_set1_pd(bp[3 * bn]), c3);
+    c0 = avx2_madd(a0, _mm256_set1_pd(bp[0]), c0);
+    c1 = avx2_madd(a0, _mm256_set1_pd(bp[bn]), c1);
+    c2 = avx2_madd(a0, _mm256_set1_pd(bp[2 * bn]), c2);
+    c3 = avx2_madd(a0, _mm256_set1_pd(bp[3 * bn]), c3);
   }
   store_c_col4(c, c0, al, bt, beta_zero);
   store_c_col4(c + ldc, c1, al, bt, beta_zero);
@@ -218,7 +225,7 @@ void dgemm_into(double* out, int64_t m, int64_t n, int64_t k, const double* a,
   const int64_t bn = trans_b ? 1 : ldb;
 
   // For trans_a, pack 8-row panels of A^T into contiguous column-major strips
-  // so the inner loop reuses the exact same 8x4/4x4 AVX2+FMA micro-kernels.
+  // so the inner loop reuses the exact same 8x4/4x4 AVX2 micro-kernels.
   alignas(32) double a_pack[8 * 256];
   int64_t i = 0;
   for (; i + 8 <= m; i += 8) {
@@ -245,8 +252,8 @@ void dgemm_into(double* out, int64_t m, int64_t n, int64_t k, const double* a,
         const double* bp = b + (trans_b ? (p0 * ldb + j) : (j * ldb + p0));
         for (int64_t p = 0; p < pk; ++p) {
           const __m256d bv = _mm256_set1_pd(bp[p * bk]);
-          c0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap + p * plda), bv, c0);
-          c1 = _mm256_fmadd_pd(_mm256_loadu_pd(ap + p * plda + 4), bv, c1);
+          c0 = avx2_madd(_mm256_loadu_pd(ap + p * plda), bv, c0);
+          c1 = avx2_madd(_mm256_loadu_pd(ap + p * plda + 4), bv, c1);
         }
         store_c_col4(out + j * m + i, c0, al, bt_step, b0);
         store_c_col4(out + j * m + i + 4, c1, al, bt_step, b0);
@@ -276,8 +283,8 @@ void dgemm_into(double* out, int64_t m, int64_t n, int64_t k, const double* a,
         __m256d c0 = _mm256_setzero_pd();
         const double* bp = b + (trans_b ? (p0 * ldb + j) : (j * ldb + p0));
         for (int64_t p = 0; p < pk; ++p)
-          c0 = _mm256_fmadd_pd(_mm256_loadu_pd(ap + p * plda),
-                               _mm256_set1_pd(bp[p * bk]), c0);
+          c0 = avx2_madd(_mm256_loadu_pd(ap + p * plda),
+                         _mm256_set1_pd(bp[p * bk]), c0);
         store_c_col4(out + j * m + i, c0, al, bt_step, b0);
       }
     }
@@ -292,8 +299,8 @@ void dgemm_into(double* out, int64_t m, int64_t n, int64_t k, const double* a,
           __m256d acc = _mm256_setzero_pd();
           int64_t p = 0;
           for (; p + 4 <= k; p += 4)
-            acc = _mm256_fmadd_pd(_mm256_loadu_pd(ap + p),
-                                  _mm256_loadu_pd(bp + p), acc);
+            acc = avx2_madd(_mm256_loadu_pd(ap + p), _mm256_loadu_pd(bp + p),
+                            acc);
           s = hsum256(acc);
           for (; p < k; ++p) s += ap[p] * bp[p];
         } else {
@@ -317,8 +324,8 @@ void dgemv_into(double* out, int64_t m, int64_t k, const double* a, int64_t lda,
       const double* col = a + j * lda;
       int64_t i = 0;
       for (; i + 4 <= m; i += 4) {
-        _mm256_storeu_pd(out + i, _mm256_fmadd_pd(_mm256_loadu_pd(col + i), bv,
-                                                  _mm256_loadu_pd(out + i)));
+        _mm256_storeu_pd(out + i, avx2_madd(_mm256_loadu_pd(col + i), bv,
+                                            _mm256_loadu_pd(out + i)));
       }
       for (; i < m; ++i) out[i] += col[i] * bj;
     }
@@ -330,14 +337,12 @@ void dgemv_into(double* out, int64_t m, int64_t k, const double* a, int64_t lda,
     __m256d acc1 = _mm256_setzero_pd();
     int64_t p = 0;
     for (; p + 8 <= k; p += 8) {
-      acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(col + p), _mm256_loadu_pd(b + p),
-                             acc0);
-      acc1 = _mm256_fmadd_pd(_mm256_loadu_pd(col + p + 4),
-                             _mm256_loadu_pd(b + p + 4), acc1);
+      acc0 = avx2_madd(_mm256_loadu_pd(col + p), _mm256_loadu_pd(b + p), acc0);
+      acc1 = avx2_madd(_mm256_loadu_pd(col + p + 4), _mm256_loadu_pd(b + p + 4),
+                       acc1);
     }
     for (; p + 4 <= k; p += 4) {
-      acc0 = _mm256_fmadd_pd(_mm256_loadu_pd(col + p), _mm256_loadu_pd(b + p),
-                             acc0);
+      acc0 = avx2_madd(_mm256_loadu_pd(col + p), _mm256_loadu_pd(b + p), acc0);
     }
     double s = hsum256(_mm256_add_pd(acc0, acc1));
     for (; p < k; ++p) s += col[p] * b[p];
@@ -356,15 +361,14 @@ bool cholesky_lower_inplace(double* a, int64_t n) noexcept {
     const double ljj = std::sqrt(s);
     a[j + j * n] = ljj;
     double* col_j = a + j * n;
-    // Update rows i = j+1..n-1 using 4-wide AVX2+FMA column AXPY.
+    // Update rows i = j+1..n-1 using 4-wide AVX2 column AXPY.
     for (int64_t k = 0; k < j; ++k) {
       const __m256d ljk = _mm256_set1_pd(a[j + k * n]);
       const double* col_k = a + k * n;
       int64_t i = j + 1;
       for (; i + 4 <= n; i += 4) {
-        _mm256_storeu_pd(col_j + i,
-                         _mm256_fnmadd_pd(_mm256_loadu_pd(col_k + i), ljk,
-                                          _mm256_loadu_pd(col_j + i)));
+        _mm256_storeu_pd(col_j + i, avx2_fnmadd(_mm256_loadu_pd(col_k + i), ljk,
+                                                _mm256_loadu_pd(col_j + i)));
       }
       for (; i < n; ++i) col_j[i] -= col_k[i] * a[j + k * n];
     }

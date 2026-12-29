@@ -611,7 +611,7 @@ inline void exp_tab_vec(const double* __restrict in, double* __restrict out,
                         size_t n) noexcept {
   if (n == 0) return;
 #ifdef STANLI_AVX2_DISPATCH_ACTIVE
-  if (n >= 8 && stanli::avx2::available()) {
+  if (n >= 16 && stanli::avx2::available()) {
     stanli::avx2::exp_tab_vec(in, out, n);
     return;
   }

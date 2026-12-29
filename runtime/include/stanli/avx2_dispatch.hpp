@@ -1,9 +1,10 @@
-// Selective runtime AVX2+FMA dispatch for hot dense linear algebra and GP
+// Selective runtime AVX2 dispatch (non-FMA) for hot dense linear algebra and GP
 // kernels on x86-64 GCC/Clang (Linux and Windows MinGW).
 //
 // Keeps the rest of the runtime 100% baseline x86-64 (SSE2) compatible for
-// pre-2013 CPUs and small-matrix code. Every AVX2/FMA instruction lives in
+// pre-2013 CPUs and small-matrix code. Every AVX2 instruction lives in
 // runtime/kernels/avx2_dispatch_kernels.cpp inside namespace stanli::avx2.
+// Non-FMA preserves IEEE mul+add rounding parity with baseline SSE2 Eigen.
 // Honors STANLI_DISABLE_AVX2=1 for testing/fallback. No-op on ARM64, WASM,
 // MSVC, and CRAN source builds.
 #ifndef STANLI_AVX2_DISPATCH_HPP
@@ -28,7 +29,7 @@ namespace avx2 {
 
 #ifdef STANLI_AVX2_DISPATCH_ACTIVE
 
-inline bool detect_avx2_fma_env() noexcept {
+inline bool detect_avx2_env() noexcept {
   const char* dis = std::getenv("STANLI_DISABLE_AVX2");
   if (dis && dis[0] != '\0' && std::strcmp(dis, "0") != 0) return false;
   const unsigned int max_leaf = __get_cpuid_max(0, nullptr);
@@ -37,8 +38,7 @@ inline bool detect_avx2_fma_env() noexcept {
   __cpuid(1, eax, ebx, ecx, edx);
   const bool osxsave = ((ecx >> 27) & 1u) != 0;
   const bool avx_cpu = ((ecx >> 28) & 1u) != 0;
-  const bool fma_cpu = ((ecx >> 12) & 1u) != 0;
-  if (!osxsave || !avx_cpu || !fma_cpu) return false;
+  if (!osxsave || !avx_cpu) return false;
   uint32_t lo = 0, hi = 0;
   __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
   if ((lo & 0x06u) != 0x06u) return false;
@@ -51,7 +51,7 @@ inline bool available() noexcept {
   static std::atomic<int> state{0};
   int s = state.load(std::memory_order_acquire);
   if (s == 0) {
-    s = detect_avx2_fma_env() ? 2 : 1;
+    s = detect_avx2_env() ? 2 : 1;
     state.store(s, std::memory_order_release);
   }
   return s == 2;
