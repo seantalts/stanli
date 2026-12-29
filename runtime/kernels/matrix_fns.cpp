@@ -338,6 +338,7 @@ void register_matrix_kernels() {
   register_matrix_product_kernels();
   register_matrix_factor_kernels();
   register_matrix_spectral_kernels();
+  register_matrix_lyapunov_kernels();
   register_matrix_gp_kernels();
   register_matrix_mvn_kernels();
   register_matrix_ordered_kernels();

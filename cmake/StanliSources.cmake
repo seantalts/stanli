@@ -15,6 +15,7 @@ set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/matrix_mvn.cpp
   runtime/kernels/matrix_product.cpp
   runtime/kernels/matrix_spectral.cpp
+  runtime/kernels/matrix_lyapunov.cpp
   runtime/kernels/unity_matrix_gp.cpp
   runtime/kernels/elementwise.cpp
   runtime/kernels/unity_matrix_glm.cpp

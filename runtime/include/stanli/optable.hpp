@@ -112,6 +112,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_RUNTIME_INT_DENSITY)           \
   X(OP_PROD_VEC)                      \
   X(OP_MATRIX_EXP)                    \
+  X(OP_SOLVE_LYAPUNOV)                \
   X(OP_QUAD_FORM_SYM)                 \
   X(OP_INVERSE)                       \
   X(OP_INVERSE_SPD)                   \
