@@ -351,13 +351,22 @@ void dgemv_into(double* out, int64_t m, int64_t k, const double* a, int64_t lda,
 }
 
 bool cholesky_lower_inplace(double* a, int64_t n) noexcept {
+  double max_diag = 0.0;
+  for (int64_t j = 0; j < n; ++j) {
+    const double d = a[j + j * n];
+    if (!std::isfinite(d) || d <= 0.0) return false;
+    max_diag = std::max(max_diag, d);
+  }
+  // Fall back to Eigen LLT on ill-conditioned or near-singular pivots so
+  // adjoint amplification and borderline PD rejection match Stan Math.
+  const double min_pivot = 1e-4 * max_diag;
   for (int64_t j = 0; j < n; ++j) {
     double s = a[j + j * n];
     for (int64_t k = 0; k < j; ++k) {
       const double ljk = a[j + k * n];
       s -= ljk * ljk;
     }
-    if (!(s > 0.0) || !std::isfinite(s)) return false;
+    if (!std::isfinite(s) || !(s > 0.0) || !(s >= min_pivot)) return false;
     const double ljj = std::sqrt(s);
     a[j + j * n] = ljj;
     double* col_j = a + j * n;
