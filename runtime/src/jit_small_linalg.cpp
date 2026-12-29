@@ -658,34 +658,45 @@ int spd_solve_right_fwd(int64_t n, int64_t k, const double* a, int64_t lda,
 #endif
 }
 
+static int spd_solve_bwd(bool left, int64_t n, int64_t k, const double* a,
+                         int64_t lda, const double* x, int64_t ldx,
+                         const double* g, int64_t ldg, bool divisor_var,
+                         bool dividend_var, double* adj_a, int64_t ld_aa,
+                         double* adj_b, int64_t ld_ab) noexcept {
+#ifdef STANLI_JIT_SMALL_AD_BACKEND
+  if (jit_disabled_by_env()) return -1;
+  if (!divisor_var && !dividend_var) return 0;
+  const int64_t min_ld = left ? n : k;
+  if (n < 1 || n > kMaxDim || k < 0 || !a || !g || lda < n || ldg < min_ld)
+    return -1;
+  if (divisor_var && (!adj_a || !x || ld_aa < n || ldx < min_ld)) return -1;
+  if (dividend_var && (!adj_b || ld_ab < min_ld)) return -1;
+  const StanSmallKernels* sk = get_stan_kernels();
+  if (!sk) return -1;
+  const int32_t flags = (divisor_var ? 1 : 0) | (dividend_var ? 2 : 0);
+  if (n <= 4 && lda == n && (!divisor_var || (ldx == min_ld && ld_aa == n)) &&
+      ldg == min_ld && (!dividend_var || ld_ab == min_ld)) {
+    return mj::call_entry((left ? sk->spd_l_bwd : sk->spd_r_bwd)[n], k, a, x, g,
+                          adj_a, adj_b, flags);
+  }
+  const GenSpdBwdArgs args{n,   k,     a,     lda,   x,     ldx,  g,
+                           ldg, adj_a, ld_aa, adj_b, ld_ab, flags};
+  return mj::call_entry(left ? sk->spd_l_bwd_gen : sk->spd_r_bwd_gen, &args);
+#else
+  (void)left, (void)n, (void)k, (void)a, (void)lda, (void)x, (void)ldx;
+  (void)g, (void)ldg, (void)divisor_var, (void)dividend_var, (void)adj_a;
+  (void)ld_aa, (void)adj_b, (void)ld_ab;
+  return -1;
+#endif
+}
+
 int spd_solve_left_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
                        const double* x, int64_t ldx, const double* g,
                        int64_t ldg, bool divisor_var, bool dividend_var,
                        double* adj_a, int64_t ld_aa, double* adj_b,
                        int64_t ld_ab) noexcept {
-#ifdef STANLI_JIT_SMALL_AD_BACKEND
-  if (jit_disabled_by_env()) return -1;
-  if (!divisor_var && !dividend_var) return 0;
-  if (n < 1 || n > kMaxDim || k < 0 || !a || !g || lda < n || ldg < n)
-    return -1;
-  if (divisor_var && (!adj_a || !x || ld_aa < n || ldx < n)) return -1;
-  if (dividend_var && (!adj_b || ld_ab < n)) return -1;
-  const StanSmallKernels* sk = get_stan_kernels();
-  if (!sk) return -1;
-  const int32_t flags = (divisor_var ? 1 : 0) | (dividend_var ? 2 : 0);
-  if (n <= 4 && lda == n && (!divisor_var || (ldx == n && ld_aa == n)) &&
-      ldg == n && (!dividend_var || ld_ab == n)) {
-    return mj::call_entry(sk->spd_l_bwd[n], k, a, x, g, adj_a, adj_b, flags);
-  }
-  const GenSpdBwdArgs args{n,   k,     a,     lda,   x,     ldx,  g,
-                           ldg, adj_a, ld_aa, adj_b, ld_ab, flags};
-  return mj::call_entry(sk->spd_l_bwd_gen, &args);
-#else
-  (void)n, (void)k, (void)a, (void)lda, (void)x, (void)ldx, (void)g, (void)ldg;
-  (void)divisor_var, (void)dividend_var, (void)adj_a, (void)ld_aa, (void)adj_b;
-  (void)ld_ab;
-  return -1;
-#endif
+  return spd_solve_bwd(true, n, k, a, lda, x, ldx, g, ldg, divisor_var,
+                       dividend_var, adj_a, ld_aa, adj_b, ld_ab);
 }
 
 int spd_solve_right_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
@@ -693,29 +704,8 @@ int spd_solve_right_bwd(int64_t n, int64_t k, const double* a, int64_t lda,
                         int64_t ldg, bool divisor_var, bool dividend_var,
                         double* adj_a, int64_t ld_aa, double* adj_b,
                         int64_t ld_ab) noexcept {
-#ifdef STANLI_JIT_SMALL_AD_BACKEND
-  if (jit_disabled_by_env()) return -1;
-  if (!divisor_var && !dividend_var) return 0;
-  if (n < 1 || n > kMaxDim || k < 0 || !a || !g || lda < n || ldg < k)
-    return -1;
-  if (divisor_var && (!adj_a || !x || ld_aa < n || ldx < k)) return -1;
-  if (dividend_var && (!adj_b || ld_ab < k)) return -1;
-  const StanSmallKernels* sk = get_stan_kernels();
-  if (!sk) return -1;
-  const int32_t flags = (divisor_var ? 1 : 0) | (dividend_var ? 2 : 0);
-  if (n <= 4 && lda == n && (!divisor_var || (ldx == k && ld_aa == n)) &&
-      ldg == k && (!dividend_var || ld_ab == k)) {
-    return mj::call_entry(sk->spd_r_bwd[n], k, a, x, g, adj_a, adj_b, flags);
-  }
-  const GenSpdBwdArgs args{n,   k,     a,     lda,   x,     ldx,  g,
-                           ldg, adj_a, ld_aa, adj_b, ld_ab, flags};
-  return mj::call_entry(sk->spd_r_bwd_gen, &args);
-#else
-  (void)n, (void)k, (void)a, (void)lda, (void)x, (void)ldx, (void)g, (void)ldg;
-  (void)divisor_var, (void)dividend_var, (void)adj_a, (void)ld_aa, (void)adj_b;
-  (void)ld_ab;
-  return -1;
-#endif
+  return spd_solve_bwd(false, n, k, a, lda, x, ldx, g, ldg, divisor_var,
+                       dividend_var, adj_a, ld_aa, adj_b, ld_ab);
 }
 
 int geqrf(int64_t m, int64_t n, double* a, int64_t lda, double* tau) noexcept {
