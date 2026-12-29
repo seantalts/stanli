@@ -4,12 +4,6 @@
 
 #include <algorithm>
 #include <cstddef>
-#if defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
-#elif defined(__AVX2__) || defined(__SSE2__) || defined(__x86_64__) || \
-    defined(_M_X64)
-#include <immintrin.h>
-#endif
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/abs.hpp>
@@ -32,9 +26,11 @@ void chol_dense_bwd(KernelCtx& ctx) {
   const double* L = ctx.out.data;
   ScratchMark mark(ctx_scratch(ctx));
   double* W = mark.arena()->alloc<double>(static_cast<size_t>(n * n));
-  for (int64_t c = 0; c < n; ++c)
-    for (int64_t r = 0; r < n; ++r)
-      W[r + c * n] = r >= c ? ctx.out_adj_vec.data[r + c * n] : 0.0;
+  const double* G = ctx.out_adj_vec.data;
+  for (int64_t c = 0; c < n; ++c) {
+    std::fill_n(W + c * n, c, 0.0);
+    std::copy_n(G + c * n + c, n - c, W + c * n + c);
+  }
   const auto at = [n](auto* base, int64_t r, int64_t c) {
     return base + r + c * n;
   };
@@ -52,22 +48,32 @@ void chol_dense_bwd(KernelCtx& ctx) {
     double* C_adj = at(W, k, j);
     if (mb > 0) {
       dense_blas::trsm_lower(false, false, mb, nb, 1.0, D, n, C_adj, n);
-      dense_blas::gemm(false, false, mb, j, nb, -1.0, C_adj, n, R, n, 1.0,
-                       B_adj, n);
+      if (j > 0)
+        dense_blas::gemm(false, false, mb, j, nb, -1.0, C_adj, n, R, n, 1.0,
+                         B_adj, n);
       dense_blas::gemm(true, false, nb, nb, mb, -1.0, C_adj, n, C, n, 1.0,
                        D_adj, n);
     }
     // D_adj = D' * tril(D_adj), then copy its lower triangle to the upper.
-    for (int64_t c = 1; c < nb; ++c)
-      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = 0.0;
+    auto mirror_upper = [&] {
+      for (int64_t c = 1; c < nb; ++c)
+        for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = D_adj[c + r * n];
+    };
+    for (int64_t c = 1; c < nb; ++c) std::fill_n(D_adj + c * n, c, 0.0);
     dense_blas::trmm_lower_left(true, nb, nb, 1.0, D, n, D_adj, n);
-    for (int64_t c = 1; c < nb; ++c)
-      for (int64_t r = 0; r < c; ++r) D_adj[r + c * n] = D_adj[c + r * n];
+    mirror_upper();
     dense_blas::trsm_lower(true, true, nb, nb, 1.0, D, n, D_adj, n);
     dense_blas::trsm_lower(false, false, nb, nb, 1.0, D, n, D_adj, n);
-    dense_blas::gemm(true, false, nb, j, mb, -1.0, C_adj, n, B, n, 1.0, R_adj,
-                     n);
-    dense_blas::symm_lower_left(nb, j, -1.0, D_adj, n, R, n, 1.0, R_adj, n);
+    if (j > 0) {
+      if (mb > 0)
+        dense_blas::gemm(true, false, nb, j, mb, -1.0, C_adj, n, B, n, 1.0,
+                         R_adj, n);
+      // Mirror lower->upper in place and call gemm directly: avoids DSYMM
+      // scratch allocation (Accelerate) and full-matrix copy (veclift).
+      mirror_upper();
+      dense_blas::gemm(false, false, nb, j, nb, -1.0, D_adj, n, R, n, 1.0,
+                       R_adj, n);
+    }
     for (int64_t d = 0; d < nb; ++d) D_adj[d + d * n] *= 0.5;
   }
   double* adj = ctx.in_adj[0].data;

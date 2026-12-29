@@ -3,6 +3,12 @@
 // matrix_fns_impl.hpp.
 #include <stanli/eigen_instances.hpp>  // first: see the header
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#elif defined(__AVX2__) || defined(__SSE2__) || defined(__x86_64__) || \
+    defined(_M_X64)
+#include <immintrin.h>
+#endif
 #include <algorithm>
 #include "matrix_fns_impl.hpp"
 
@@ -413,6 +419,45 @@ void gemm_fwd_right_tri(KernelCtx& ctx, int64_t ra, int64_t n) {
                      [&] { return A * B.triangularView<Tri>(); });
 }
 
+struct RectSimd {
+#if defined(__aarch64__) || defined(_M_ARM64)
+  static constexpr int64_t kW = 2;
+  using Vec = float64x2_t;
+  static Vec load(const double* p) { return vld1q_f64(p); }
+  static void store(double* p, Vec v) { vst1q_f64(p, v); }
+  static Vec splat(double x) { return vdupq_n_f64(x); }
+  // Non-FMA add(a, mul(ok, vb)) preserves IEEE rounding (-ffp-contract=off).
+  static Vec macc(Vec a, Vec ok, Vec vb) {
+    return vaddq_f64(a, vmulq_f64(ok, vb));
+  }
+#elif defined(__AVX2__)
+  static constexpr int64_t kW = 4;
+  using Vec = __m256d;
+  static Vec load(const double* p) { return _mm256_loadu_pd(p); }
+  static void store(double* p, Vec v) { _mm256_storeu_pd(p, v); }
+  static Vec splat(double x) { return _mm256_set1_pd(x); }
+  static Vec macc(Vec a, Vec ok, Vec vb) {
+    return _mm256_add_pd(a, _mm256_mul_pd(ok, vb));
+  }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+  static constexpr int64_t kW = 2;
+  using Vec = __m128d;
+  static Vec load(const double* p) { return _mm_loadu_pd(p); }
+  static void store(double* p, Vec v) { _mm_storeu_pd(p, v); }
+  static Vec splat(double x) { return _mm_set1_pd(x); }
+  static Vec macc(Vec a, Vec ok, Vec vb) {
+    return _mm_add_pd(a, _mm_mul_pd(ok, vb));
+  }
+#else
+  static constexpr int64_t kW = 1;
+  using Vec = double;
+  static Vec load(const double* p) { return *p; }
+  static void store(double* p, Vec v) { *p = v; }
+  static Vec splat(double x) { return x; }
+  static Vec macc(Vec a, Vec ok, Vec vb) { return a + ok * vb; }
+#endif
+};
+
 void accum_left_tri_dA(double* __restrict dA_ptr,
                        const double* __restrict B_ptr,
                        const double* __restrict dO_ptr, int64_t n, int64_t cb,
@@ -443,7 +488,33 @@ void accum_left_tri_dA(double* __restrict dA_ptr,
       b2[k] = B_ptr[off + 2];
       b3[k] = B_ptr[off + 3];
     }
-    for (int64_t i = i_lo; i < i_hi; ++i) {
+    int64_t i = i_lo;
+    if constexpr (RectSimd::kW > 1) {
+      using S = RectSimd;
+      S::Vec vb0[8], vb1[8], vb2[8], vb3[8];
+      for (int64_t k = 0; k < cb; ++k) {
+        vb0[k] = S::splat(b0[k]);
+        vb1[k] = S::splat(b1[k]);
+        vb2[k] = S::splat(b2[k]);
+        vb3[k] = S::splat(b3[k]);
+      }
+      for (; i + S::kW <= i_hi; i += S::kW) {
+        S::Vec a0 = S::load(c0 + i), a1 = S::load(c1 + i);
+        S::Vec a2 = S::load(c2 + i), a3 = S::load(c3 + i);
+        for (int64_t k = 0; k < cb; ++k) {
+          const S::Vec ok = S::load(dO_cols[k] + i);
+          a0 = S::macc(a0, ok, vb0[k]);
+          a1 = S::macc(a1, ok, vb1[k]);
+          a2 = S::macc(a2, ok, vb2[k]);
+          a3 = S::macc(a3, ok, vb3[k]);
+        }
+        S::store(c0 + i, a0);
+        S::store(c1 + i, a1);
+        S::store(c2 + i, a2);
+        S::store(c3 + i, a3);
+      }
+    }
+    for (; i < i_hi; ++i) {
       double a0 = c0[i], a1 = c1[i], a2 = c2[i], a3 = c3[i];
       for (int64_t k = 0; k < cb; ++k) {
         const double ok = dO_cols[k][i];
