@@ -947,6 +947,195 @@ static void check_wiener_single_evaluation() {
 // The shared-cutpoint kernels versus Stan Math's var path. A call with an
 // array of cutpoint vectors runs the stdlib, which test_stdlib_matrix
 // compares with Stan Math.
+static void check_ordered_density(bool scalar_location, bool propto,
+                                  double weight, int width, bool probit = false,
+                                  double shift = 0, int n_obs = 4) {
+  using namespace stanli;
+  using stan::math::var;
+  const int n = scalar_location ? 1 : n_obs;
+  const int nc = 1;
+  std::vector<int> y;
+  for (int i = 0; i < n; ++i) y.push_back(1 + i % (width + 1));
+  const auto layout = testutil::vectorized_idata(y, width, {nc}, 0);
+  OpList g;
+  const int ls = g.add_slot(n, true), cs = g.add_slot(width * nc, true);
+  const int ws = g.add_slot(1, false), out = g.add_slot(1, false);
+  const int scaled = g.add_slot(1, false);
+  g.add_op(probit ? OP_ORDERED_PROBIT_LPMF : OP_ORDERED_LOGISTIC_LPMF, {ls, cs},
+           out, layout);
+  g.ops.back().variant = propto ? 0x83u : 0x03u;
+  g.add_op(OP_MUL, {out, ws}, scaled);
+  g.result_slot = scaled;
+  OpListRunner ex(std::move(g));
+  ex.value_ptr(ws)[0] = weight;
+  stan::math::nested_rev_autodiff nested;
+  Eigen::Matrix<var, -1, 1> location(n);
+  std::vector<Eigen::Matrix<var, -1, 1>> cuts(nc);
+  for (int i = 0; i < n; ++i)
+    location(i) = ex.param_ptr(ls)[i] = shift - 0.6 + 0.7 * (i % 7);
+  for (int j = 0; j < nc; ++j) {
+    cuts[j].resize(width);
+    for (int k = 0; k < width; ++k)
+      cuts[j](k) = ex.param_ptr(cs)[j * width + k] = -1.2 + k + 0.1 * j;
+  }
+  std::vector<double> grad(n + width * nc);
+  const double got = ex.gradient(grad.data());
+  const auto call = [&](const auto& l, const auto& c) {
+    if (probit)
+      return propto ? stan::math::ordered_probit_lpmf<true>(y, l, c)
+                    : stan::math::ordered_probit_lpmf<false>(y, l, c);
+    return propto ? stan::math::ordered_logistic_lpmf<true>(y, l, c)
+                  : stan::math::ordered_logistic_lpmf<false>(y, l, c);
+  };
+  const var density =
+      scalar_location ? call(location(0), cuts[0]) : call(location, cuts[0]);
+  var ref = density * weight;
+  stan::math::grad(ref.vi_);
+  // ordered_logistic_core evaluates log1m_exp(cut[k] - cut[k+1]) directly
+  // instead of (lambda - c1) - (lambda - c2) and d_loc without d1 - d2
+  // cancellation; measured max vs Stan Math is 3 ULP val, 8 ULP loc, 6 ULP cut.
+  // ordered_probit uses block_erfc (<= 2 ULP vs truth, where platform libm
+  // erfc can differ by up to 6 ULP); compare finite values within 10 ULP like
+  // ordered_logistic.
+  if (std::isfinite(ref.val()))
+    expect_ulp("ordered value", got, ref.val(), 10);
+  else
+    expect_eq_or_both_nan("ordered value", got, ref.val());
+  const auto compare_gradient = [&](const char* name, double actual,
+                                    double expected) {
+    // The recorder and var CDF instantiations can differ in the far-tail
+    // approximation's rounding; at +/-30 the observed relative error is
+    // 6e-14. Keep a stricter gate than the 1e-9 external corpus oracle.
+    if (probit && std::isfinite(expected))
+      expect_eq_or_both_nan(
+          name, std::abs(actual - expected) <= 1e-12 * (1 + std::abs(expected)),
+          true);
+    else if (!probit && std::isfinite(expected))
+      expect_ulp(name, actual, expected, 10);
+    else
+      expect_eq_or_both_nan(name, actual, expected);
+  };
+  for (int i = 0; i < n; ++i)
+    compare_gradient("ordered location", grad[i], location(i).adj());
+  for (int j = 0; j < nc; ++j)
+    for (int k = 0; k < width; ++k)
+      compare_gradient("ordered cutpoint", grad[n + j * width + k],
+                       cuts[j](k).adj());
+
+  // Validation must still run, including after a preceding successful call.
+  if (width > 1) {
+    ex.param_ptr(cs)[1] = ex.param_ptr(cs)[0];
+    bool threw = false;
+    try {
+      ex.gradient(grad.data());
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_eq_or_both_nan("ordered invalid cutpoints", threw, true);
+    ex.param_ptr(cs)[1] += 1.0;
+    expect_eq_or_both_nan("ordered recovery after error",
+                          ex.gradient(grad.data()), got);
+  }
+}
+
+static void check_probit_alias() {
+  using namespace stanli;
+  using stan::math::var;
+  for (double weight : {1.0, -2.75, 0.0}) {
+    OpList g;
+    const int input = g.add_slot(3, true), w = g.add_slot(1, false);
+    const int lp = g.add_slot(1, false), scaled = g.add_slot(1, false);
+    const std::vector<int> outcomes{1, 2, 4};
+    stanli::testutil::add_density(
+        g, OP_ORDERED_PROBIT_LPMF, {input, input}, lp,
+        testutil::vectorized_idata({1, 2, 4}, 3, {1}, 0));
+    g.add_op(OP_MUL, {lp, w}, scaled);
+    g.result_slot = scaled;
+    OpListRunner ex(std::move(g));
+    ex.value_ptr(w)[0] = weight;
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> locations(3), cuts(3);
+    for (int i = 0; i < 3; ++i)
+      locations(i) = cuts(i) = ex.param_ptr(input)[i] = -1.0 + 1.5 * i;
+    // Bind independent copies, matching the legacy kernel's two input edges,
+    // then scatter both into the aliased caller slot.
+    for (int i = 0; i < 3; ++i) cuts(i) = cuts(i).val();
+    var ref =
+        stan::math::ordered_probit_lpmf(outcomes, locations, cuts) * weight;
+    stan::math::grad(ref.vi_);
+    double gradient[3];
+    expect_eq_or_both_nan("probit aliased value", ex.gradient(gradient),
+                          ref.val());
+    for (int i = 0; i < 3; ++i) {
+      const double expected = locations(i).adj() + cuts(i).adj();
+      expect_eq_or_both_nan(
+          "probit aliased gradient",
+          std::abs(gradient[i] - expected) <= 1e-12 * (1 + std::abs(expected)),
+          true);
+    }
+  }
+}
+
+static void check_probit_close_cutpoints() {
+  using namespace stanli;
+  using stan::math::var;
+  const std::pair<double, double> pairs[] = {
+      {0.6153347755343237, 0.6153347755343238},
+      {1.2, 1.2000000000000002},
+      {-1.2, -1.1999999999999993},
+      {0.6, 0.6 + 1e-12},
+      {-1.2, -1.2 + 1e-12},
+  };
+  int finite_checked = 0;
+  for (const auto& [c0, c1] : pairs) {
+    OpList g;
+    const int loc = g.add_slot(4, true), cut = g.add_slot(2, true);
+    const int lp = g.add_slot(1, false);
+    const std::vector<int> outcomes{2, 2, 2, 2};
+    stanli::testutil::add_density(
+        g, OP_ORDERED_PROBIT_LPMF, {loc, cut}, lp,
+        testutil::vectorized_idata(outcomes, 2, {1}, 0));
+    g.result_slot = lp;
+    OpListRunner ex(std::move(g));
+    for (int i = 0; i < 4; ++i) ex.param_ptr(loc)[i] = 0.0;
+    ex.param_ptr(cut)[0] = c0;
+    ex.param_ptr(cut)[1] = c1;
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> locations = Eigen::Matrix<var, -1, 1>::Zero(4);
+    Eigen::Matrix<var, -1, 1> cuts(2);
+    cuts << c0, c1;
+    var ref = stan::math::ordered_probit_lpmf<false>(outcomes, locations, cuts);
+    stan::math::grad(ref.vi_);
+    double grad[6];
+    const double got = ex.gradient(grad);
+    expect_eq_or_both_nan("probit close cutpoints finite", std::isfinite(got),
+                          std::isfinite(ref.val()));
+    expect_ulp("probit close cutpoints value", got, ref.val(), 10);
+    if (!std::isfinite(ref.val())) continue;
+    ++finite_checked;
+    const double loc_scale = 1.0 + std::abs(cuts(0).adj());
+    for (int i = 0; i < 4; ++i) {
+      const double expected = locations(i).adj();
+      // loc grad is the difference of two ~1e15 cutpoint partials.
+      expect_eq_or_both_nan(
+          "probit close cutpoints loc grad",
+          std::isfinite(grad[i]) &&
+              std::abs(grad[i] - expected) <= 1e-12 * loc_scale,
+          true);
+    }
+    for (int k = 0; k < 2; ++k) {
+      const double expected = cuts(k).adj();
+      expect_eq_or_both_nan(
+          "probit close cutpoints cut grad",
+          std::isfinite(grad[4 + k]) && std::abs(grad[4 + k] - expected) <=
+                                            1e-12 * (1 + std::abs(expected)),
+          true);
+    }
+  }
+  expect_eq_or_both_nan("probit close cutpoints checked finite cases",
+                        finite_checked >= 2, true);
+}
+
 static void check_wiener_fixed_observation() {
   using namespace stanli;
   using stan::math::var;
@@ -1360,6 +1549,328 @@ static void check_fused_cdf_edge_cases() {
 // all piecewise std_normal_lcdf regions, 0-len/1-len/scalar-y shapes,
 // NaN/±Inf validation, extreme finite overflow, values_only, multi-call
 // Executor state reuse, and parallel cloned-Executor thread safety.
+static void check_ordered_probit_edges() {
+  using namespace stanli;
+  using stan::math::var;
+  const double inf = std::numeric_limits<double>::infinity();
+  const double nan_v = std::numeric_limits<double>::quiet_NaN();
+
+  // Sweep all 12 piecewise std_normal_lcdf regions (scaled_y from -70 to +30)
+  // across y == 1, interior y, and y == width + 1.
+  const std::vector<double> locs = {
+      -100.0, -45.0, -30.0, -25.0, -18.0, -12.0, -8.0, -5.8, -4.5, -3.5, -2.0,
+      -0.5,   0.0,   0.5,   1.5,   2.5,   3.2,   3.8,  5.0,  10.0, 40.0};
+  const std::vector<double> cuts = {-1.25, 0.35, 1.85};
+  const int width = static_cast<int>(cuts.size());
+  for (int y_val : {1, 2, 3, 4}) {
+    const int n = static_cast<int>(locs.size());
+    std::vector<int> ys((size_t)n, y_val);
+    OpList g;
+    const int ls = g.add_slot(n, true), cs = g.add_slot(width, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata(ys, width, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    OpListRunner ex(std::move(g));
+    std::copy(locs.begin(), locs.end(), ex.param_ptr(ls));
+    std::copy(cuts.begin(), cuts.end(), ex.param_ptr(cs));
+
+    std::vector<double> grad((size_t)(n + width), 0.0);
+    const double got = ex.gradient(grad.data());
+    const double got_val_only = ex.forward_value_only();
+    expect_eq_or_both_nan("oprobit sweep value-only", got_val_only, got);
+
+    stan::math::nested_rev_autodiff nested;
+    Eigen::Matrix<var, -1, 1> lv(n), cv(width);
+    for (int i = 0; i < n; ++i) lv(i) = locs[(size_t)i];
+    for (int k = 0; k < width; ++k) cv(k) = cuts[(size_t)k];
+    var ref = stan::math::ordered_probit_lpmf<false>(ys, lv, cv);
+    stan::math::grad(ref.vi_);
+    expect_eq_or_both_nan("oprobit sweep value", got, ref.val());
+    for (int i = 0; i < n; ++i) {
+      const double e = lv(i).adj();
+      if (std::isfinite(e))
+        expect_eq_or_both_nan(
+            "oprobit sweep dloc",
+            std::abs(grad[(size_t)i] - e) <= 1e-12 * (1.0 + std::abs(e)), true);
+      else
+        expect_eq_or_both_nan("oprobit sweep dloc nonfinite", grad[(size_t)i],
+                              e);
+    }
+    for (int k = 0; k < width; ++k) {
+      const double e = cv(k).adj();
+      if (std::isfinite(e))
+        expect_eq_or_both_nan(
+            "oprobit sweep dcut",
+            std::abs(grad[(size_t)(n + k)] - e) <= 1e-12 * (1.0 + std::abs(e)),
+            true);
+      else
+        expect_eq_or_both_nan("oprobit sweep dcut nonfinite",
+                              grad[(size_t)(n + k)], e);
+    }
+  }
+
+  // 0-len locations (n == 0) must return 0 and zero gradient cleanly.
+  {
+    OpList g;
+    const int ls = g.add_slot(0, true), cs = g.add_slot(2, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata({}, 2, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    OpListRunner ex(std::move(g));
+    ex.param_ptr(cs)[0] = -0.5;
+    ex.param_ptr(cs)[1] = 0.5;
+    double grad[2] = {99.0, 99.0};
+    expect_eq_or_both_nan("oprobit 0-len val", ex.gradient(grad), 0.0);
+    expect_eq_or_both_nan("oprobit 0-len val-only", ex.forward_value_only(),
+                          0.0);
+    expect_eq_or_both_nan("oprobit 0-len g0", grad[0], 0.0);
+    expect_eq_or_both_nan("oprobit 0-len g1", grad[1], 0.0);
+  }
+
+  // Empty outcome array (n_outcomes == 0) with len == 1 location:
+  // - ordered_probit supports (array[] int | real, vector) and must never index
+  //   layout.outcomes[0], returning 0.0 with zero gradients on valid inputs
+  //   while rejecting invalid cuts/loc.
+  // - ordered_logistic has no (array[] int | real, ...) signature, so len == 1
+  //   is vector[1] lambda and must throw invalid_argument (matching CmdStan).
+  for (uint16_t op : {OP_ORDERED_PROBIT_LPMF, OP_ORDERED_LOGISTIC_LPMF}) {
+    const bool is_probit = op == OP_ORDERED_PROBIT_LPMF;
+    const char* name = is_probit ? "oprobit" : "ologistic";
+    // An array of cutpoint vectors runs the stdlib (test_stdlib_matrix).
+    for (int array_mask : {0}) {
+      for (uint8_t variant : {uint8_t{0x03u}, uint8_t{0x80u}}) {
+        const bool active = (variant & 0x03u) != 0;
+        OpList g;
+        const int ls = g.add_slot(1, active), cs = g.add_slot(2, active);
+        const int out = g.add_slot(1, false);
+        g.add_op(op, {ls, cs}, out,
+                 testutil::vectorized_idata({}, 2, {1}, array_mask));
+        g.ops.back().variant = variant;
+        g.result_slot = out;
+        OpListRunner ex(std::move(g));
+        double* lp = active ? ex.param_ptr(ls) : ex.value_ptr(ls);
+        double* cp = active ? ex.param_ptr(cs) : ex.value_ptr(cs);
+        lp[0] = 0.25;
+        cp[0] = -0.5;
+        cp[1] = 0.5;
+        double grad[3] = {99.0, 99.0, 99.0};
+        const std::string tag = std::string(name) + " empty-y " +
+                                (array_mask ? "array-c" : "shared-c") +
+                                (active ? "" : " propto0");
+        if (!is_probit) {
+          bool threw_grad = false, threw_val = false;
+          try {
+            (void)ex.gradient(active ? grad : nullptr);
+          } catch (const std::invalid_argument&) {
+            threw_grad = true;
+          }
+          try {
+            (void)ex.forward_value_only();
+          } catch (const std::invalid_argument&) {
+            threw_val = true;
+          }
+          expect_eq_or_both_nan(tag + " grad throws", threw_grad, true);
+          expect_eq_or_both_nan(tag + " val throws", threw_val, true);
+          continue;
+        }
+        expect_eq_or_both_nan(tag + " val",
+                              ex.gradient(active ? grad : nullptr), 0.0);
+        expect_eq_or_both_nan(tag + " val-only", ex.forward_value_only(), 0.0);
+        if (active) {
+          expect_eq_or_both_nan(tag + " dloc", grad[0], 0.0);
+          expect_eq_or_both_nan(tag + " dc0", grad[1], 0.0);
+          expect_eq_or_both_nan(tag + " dc1", grad[2], 0.0);
+        }
+
+        // Invalid cutpoints (unordered) and non-finite location must throw.
+        const auto expect_bad = [&](const char* what) {
+          bool threw = false;
+          try {
+            (void)ex.forward_value_only();
+          } catch (const std::domain_error&) {
+            threw = true;
+          } catch (const std::invalid_argument&) {
+            threw = true;
+          }
+          expect_eq_or_both_nan(tag + " " + what, threw, true);
+        };
+        cp[0] = 0.8;
+        cp[1] = 0.2;
+        expect_bad("unordered cuts");
+        cp[0] = -0.5;
+        cp[1] = 0.5;
+        lp[0] = std::numeric_limits<double>::quiet_NaN();
+        expect_bad("nan loc");
+      }
+    }
+    // Empty cutpoint vector (width == 0) must still be rejected.
+    {
+      OpList g;
+      const int ls = g.add_slot(1, true), cs = g.add_slot(0, true);
+      const int out = g.add_slot(1, false);
+      g.add_op(op, {ls, cs}, out, testutil::vectorized_idata({}, 0, {1}, 0));
+      g.ops.back().variant = 0x03u;
+      g.result_slot = out;
+      OpListRunner ex(std::move(g));
+      ex.param_ptr(ls)[0] = 0.25;
+      bool threw = false;
+      try {
+        (void)ex.forward_value_only();
+      } catch (const std::invalid_argument&) {
+        threw = true;
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_eq_or_both_nan(std::string(name) + " empty-y empty-cuts", threw,
+                            true);
+    }
+  }
+
+  // End-to-end Stan models with empty array[0] int y.
+  for (const char* stem : {"oprobit_empty_y", "ologistic_empty_y"}) {
+    std::ifstream in(std::string("tests/fixtures/") + stem + ".mir");
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string mir = ss.str();
+    expect_eq_or_both_nan(std::string(stem) + " e2e mir loaded", !mir.empty(),
+                          true);
+    if (!mir.empty()) {
+      CompiledModel cm = compile_model(mir, DataMap::from_json("{\"y\": []}"));
+      Executor ex(std::move(cm.program));
+      const int np = ex.n_params();
+      const int c_off = np - 2;
+      if (c_off > 0) ex.params_data()[0] = 0.3;
+      ex.params_data()[c_off] = -0.5;
+      ex.params_data()[c_off + 1] = 0.0;
+      std::vector<double> grad((size_t)np, 99.0);
+      // ordered[2] contributes a Jacobian of c_raw[2] = 0.0 -> log_jacobian=0.
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y val",
+                            ex.gradient(grad.data()), 0.0);
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y val-only",
+                            ex.forward_value_only(), 0.0);
+      if (c_off > 0)
+        expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dlambda",
+                              grad[0], 0.0);
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dc0",
+                            grad[(size_t)c_off], 0.0);
+      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dc1",
+                            grad[(size_t)(c_off + 1)], 1.0);
+    }
+  }
+
+  // Multi-call reuse + NaN/±Inf/unordered rejection + recovery + parallel
+  // cloned Executors.
+  {
+    const std::vector<int> ys = {1, 2, 3, 4};
+    OpList g;
+    const int ls = g.add_slot(4, true), cs = g.add_slot(3, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata(ys, 3, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    OpListRunner ex(std::move(g));
+    const double base_l[4] = {-0.7, 0.2, 0.9, 1.8};
+    const double base_c[3] = {-1.0, 0.4, 1.6};
+    // The parameter vector holds the 4 locations, then the 3 cut points.
+    auto load_base = [&](auto& e) {
+      double* p = e.params_data();
+      for (int i = 0; i < 4; ++i) p[i] = base_l[i];
+      for (int k = 0; k < 3; ++k) p[4 + k] = base_c[k];
+    };
+    load_base(ex);
+    double g_first[7] = {};
+    const double v_first = ex.gradient(g_first);
+
+    const auto expect_throws = [&](const char* label) {
+      double tmp[7] = {};
+      bool threw = false;
+      try {
+        (void)ex.gradient(tmp);
+      } catch (const std::domain_error&) {
+        threw = true;
+      }
+      expect_eq_or_both_nan(label, threw, true);
+    };
+    ex.param_ptr(ls)[1] = nan_v;
+    expect_throws("oprobit nan loc");
+    ex.param_ptr(ls)[1] = inf;
+    expect_throws("oprobit +inf loc");
+    ex.param_ptr(ls)[1] = -inf;
+    expect_throws("oprobit -inf loc");
+    load_base(ex);
+    ex.param_ptr(cs)[0] = -inf;
+    expect_throws("oprobit -inf cut0");
+    load_base(ex);
+    ex.param_ptr(cs)[2] = inf;
+    expect_throws("oprobit +inf cut_last");
+    load_base(ex);
+    ex.param_ptr(cs)[1] = nan_v;
+    expect_throws("oprobit nan cut");
+    load_base(ex);
+    ex.param_ptr(cs)[1] = ex.param_ptr(cs)[0] - 0.1;
+    expect_throws("oprobit unordered cuts");
+
+    load_base(ex);
+    double g_rec[7] = {};
+    expect_eq_or_both_nan("oprobit recover val", ex.gradient(g_rec), v_first);
+    for (int i = 0; i < 7; ++i)
+      expect_eq_or_both_nan("oprobit recover grad", g_rec[i], g_first[i]);
+    expect_eq_or_both_nan("oprobit val-only", ex.forward_value_only(), v_first);
+    ex.param_ptr(ls)[0] = 2.5;
+    (void)ex.gradient(g_rec);
+    load_base(ex);
+    expect_eq_or_both_nan("oprobit reuse val", ex.gradient(g_rec), v_first);
+    for (int i = 0; i < 7; ++i)
+      expect_eq_or_both_nan("oprobit reuse grad", g_rec[i], g_first[i]);
+
+    std::vector<std::thread> threads;
+    double tv[4] = {};
+    double tg[4][7] = {};
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        Executor copy(ex.executor());
+        load_base(copy);
+        for (int iter = 0; iter < 50; ++iter) tv[t] = copy.gradient(tg[t]);
+      });
+    }
+    for (auto& th : threads) th.join();
+    for (int t = 0; t < 4; ++t) {
+      expect_eq_or_both_nan("oprobit mt val", tv[t], v_first);
+      for (int i = 0; i < 7; ++i)
+        expect_eq_or_both_nan("oprobit mt grad", tg[t][i], g_first[i]);
+    }
+  }
+
+  // Out-of-range outcome throws std::domain_error.
+  for (int bad_y : {0, 5}) {
+    OpList g;
+    const int ls = g.add_slot(1, true), cs = g.add_slot(3, true);
+    const int out = g.add_slot(1, false);
+    g.add_op(OP_ORDERED_PROBIT_LPMF, {ls, cs}, out,
+             testutil::vectorized_idata({bad_y}, 3, {1}, 0));
+    g.ops.back().variant = 0x03u;
+    g.result_slot = out;
+    OpListRunner ex(std::move(g));
+    ex.param_ptr(ls)[0] = 0.0;
+    ex.param_ptr(cs)[0] = -1.0;
+    ex.param_ptr(cs)[1] = 0.0;
+    ex.param_ptr(cs)[2] = 1.0;
+    double grad[4] = {};
+    bool threw = false;
+    try {
+      (void)ex.gradient(grad);
+    } catch (const std::domain_error&) {
+      threw = true;
+    }
+    expect_eq_or_both_nan("oprobit bad outcome", threw, true);
+  }
+}
+
 static void check_collapsed_legacy_cdfs() {
   using namespace stanli;
   using stan::math::var;
@@ -2973,7 +3484,26 @@ int main() {
     }
   }
 
-  // ordered_logistic and ordered_probit run from runtime/stdlib/matrix/.
+  // lkj_corr and lkj_corr_cholesky are runtime/stdlib Stan functions, which
+  // test_stdlib_matrix compares with Stan Math, eta's derivative included.
+
+  for (bool scalar_location : {false, true})
+    for (bool propto : {false, true})
+      for (double weight : {1.0, -2.75, 0.0})
+        for (int width : {0, 1, 3}) {
+          check_ordered_density(scalar_location, propto, weight, width);
+          if (width)
+            for (double shift : {-30.0, 0.0, 30.0})
+              check_ordered_density(scalar_location, propto, weight, width,
+                                    true, shift);
+        }
+  // Shared cutpoints with more observations than ordered_probit's chunk
+  // of 64 and ordered_logistic's compensated threshold (kPairwiseBlock = 8),
+  // so that chunks end on each outcome kind and compensated summation runs.
+  for (bool probit : {false, true})
+    for (bool propto : {false, true})
+      for (int width : {1, 3})
+        check_ordered_density(false, propto, 1.0, width, probit, 0.0, 150);
   // Pure-double GLM edge cases: scalar Poisson normalization, extreme NB2
   // (phi=1e300, eta=-100 and eta=1000), and scalar intercept NaN diagnostic.
   {
@@ -3073,7 +3603,10 @@ int main() {
                   std::fabs(r.grad[0] - want) <= 2.0);
     }
   }
+  check_probit_alias();
+  check_probit_close_cutpoints();
   check_wiener_fixed_observation();
+  check_ordered_probit_edges();
   check_collapsed_legacy_cdfs();
   {
     // Extreme-rate gamma_cdf derivative must multiply by beta before dividing
@@ -3132,37 +3665,6 @@ int main() {
         stan::math::hypergeometric_lpmf<false>(1, 1, 1000000000, 1000000000);
     expect_true("hypergeometric_lpmf large population matches Stan Math",
                 std::fabs(got - want) <= 1e-12 * std::fabs(want));
-  }
-  // End-to-end Stan models with empty array[0] int y.
-  for (const char* stem : {"oprobit_empty_y", "ologistic_empty_y"}) {
-    std::ifstream in(std::string("tests/fixtures/") + stem + ".mir");
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    const std::string mir = ss.str();
-    expect_eq_or_both_nan(std::string(stem) + " e2e mir loaded", !mir.empty(),
-                          true);
-    if (!mir.empty()) {
-      CompiledModel cm = compile_model(mir, DataMap::from_json("{\"y\": []}"));
-      Executor ex(std::move(cm.program));
-      const int np = ex.n_params();
-      const int c_off = np - 2;
-      if (c_off > 0) ex.params_data()[0] = 0.3;
-      ex.params_data()[c_off] = -0.5;
-      ex.params_data()[c_off + 1] = 0.0;
-      std::vector<double> grad((size_t)np, 99.0);
-      // ordered[2] contributes a Jacobian of c_raw[2] = 0.0 -> log_jacobian=0.
-      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y val",
-                            ex.gradient(grad.data()), 0.0);
-      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y val-only",
-                            ex.forward_value_only(), 0.0);
-      if (c_off > 0)
-        expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dlambda",
-                              grad[0], 0.0);
-      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dc0",
-                            grad[(size_t)c_off], 0.0);
-      expect_eq_or_both_nan(std::string(stem) + " e2e empty-y dc1",
-                            grad[(size_t)(c_off + 1)], 1.0);
-    }
   }
   return finish("test_densities");
 }

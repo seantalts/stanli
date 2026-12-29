@@ -398,6 +398,28 @@ void test_empty_and_errors() {
         "borderline_ldlt_perm_" + std::to_string(k) + "x" + std::to_string(k),
         make_borderline(k, true));
   }
+  // Scaled borderline absolute 1e-16 matrices where unpivoted pivots exceed
+  // relative 1e-4 * max_diag but pivoted residual (9e-17) is <= 1e-16.
+  for (int k : {3, 4}) {
+    DlmInputs d;
+    d.r = k;
+    d.T = 1;
+    d.n = k;
+    d.v_matrix = true;
+    d.y = Eigen::MatrixXd::Zero(k, 1);
+    d.F = Eigen::MatrixXd::Zero(k, k);
+    d.G = Eigen::MatrixXd::Zero(k, k);
+    d.W = Eigen::MatrixXd::Zero(k, k);
+    d.m0 = Eigen::VectorXd::Zero(k);
+    d.C0 = Eigen::MatrixXd::Identity(k, k);
+    d.V_mat = Eigen::MatrixXd::Identity(k, k) * 2e-16;
+    d.V_mat(0, 0) = 1.5e-16;
+    d.V_mat(1, 1) = 2.0e-16;
+    d.V_mat(0, 1) = 1e-16 * std::sqrt(1.2);
+    d.V_mat(1, 0) = d.V_mat(0, 1);
+    expect_domain(
+        "borderline_scaled_" + std::to_string(k) + "x" + std::to_string(k), d);
+  }
 }
 
 void test_executor_reuse_and_threads() {

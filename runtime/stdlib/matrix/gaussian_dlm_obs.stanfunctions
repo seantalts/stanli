@@ -260,7 +260,8 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
       if (!(d2 > 1e-16))
         reject("log_determinant_spd: matrix argument is 0, ",
                "matrix is negative definite");
-      if (!(d0 > 1e-4 * max_d && d1 > 1e-4 * max_d && d2 > 1e-4 * max_d)) {
+      if (!(d0 > 1e-4 * max_d && d1 > 1e-4 * max_d && d2 > 1e-4 * max_d) ||
+          d0 <= 1e-12 || d1 <= 1e-12 || d2 <= 1e-12 || max_d <= 1e-12) {
         matrix[3, 3] Qm;
         Qm[1, 1] = q00; Qm[2, 1] = q10; Qm[3, 1] = q20;
         Qm[1, 2] = q10; Qm[2, 2] = q11; Qm[3, 2] = q21;
@@ -349,7 +350,7 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
           if (!(dk > 1e-8))
             reject("log_determinant_spd: matrix argument is 0, ",
                    "matrix is negative definite");
-          if (!(dk > 1e-4 * max_dL)) near_sing = 1;
+          if (!(dk > 1e-4 * max_dL) || dk <= 1e-6) near_sing = 1;
           log_det += log(dk);
         }
         if (near_sing) {

@@ -365,6 +365,58 @@ void test_extreme_and_nonfinite() {
     check_hmm_val("subnorm_2x1: g_r[0]", grad[6], r_v(0).adj());
     check_hmm_val("subnorm_2x1: g_r[1]", grad[7], r_v(1).adj());
   }
+  // Subnormal reachable state alongside zero-weight state with much larger
+  // emission (must not shift by the unreachable state's log_omega).
+  for (double dead_lo : {0.0, 700.0}) {
+    const std::string tag =
+        dead_lo == 0.0 ? "subnorm_dead_0" : "subnorm_dead_700";
+    const std::string src = hmm_model_src(2, 1, 7u);
+    CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    p[0] = -720.0;
+    p[1] = dead_lo;
+    p[2] = 1.0;
+    p[3] = 0.0;
+    p[4] = 0.0;
+    p[5] = 1.0;
+    p[6] = 1.0;
+    p[7] = 0.0;
+    std::vector<double> grad(8, 0.0);
+    const double lp = ex.gradient(grad.data());
+    check_hmm_val(tag + ": val", lp, -720.0);
+    check_hmm_val(tag + ": g_lo[0]", grad[0], 1.0);
+    check_hmm_val(tag + ": g_lo[1]", grad[1], 0.0);
+    check_hmm_val(tag + ": g_r[0]", grad[6], 1.0);
+  }
+  // Same unreachable-state shift case at t == 2 (zero transition weight).
+  {
+    const std::string src = hmm_model_src(2, 2, 7u);
+    CompiledModel cm =
+        compile_model(stanc("subnorm_t2_dead_700", src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+    double* p = ex.params_data();
+    // log_omegas (2x2 col-major): t=1 [-1, 700], t=2 [-720, 700]
+    p[0] = -1.0;
+    p[1] = 700.0;
+    p[2] = -720.0;
+    p[3] = 700.0;
+    // Gamma = I (state 1 stays in state 1, zero transition to state 2)
+    p[4] = 1.0;
+    p[5] = 0.0;
+    p[6] = 0.0;
+    p[7] = 1.0;
+    // rho = [1, 0]
+    p[8] = 1.0;
+    p[9] = 0.0;
+    std::vector<double> grad(10, 0.0);
+    const double lp = ex.gradient(grad.data());
+    check_hmm_val("subnorm_t2_dead_700: val", lp, -721.0);
+    check_hmm_val("subnorm_t2_dead_700: g_lo[0]", grad[0], 1.0);
+    check_hmm_val("subnorm_t2_dead_700: g_lo[1]", grad[1], 0.0);
+    check_hmm_val("subnorm_t2_dead_700: g_lo[2]", grad[2], 1.0);
+    check_hmm_val("subnorm_t2_dead_700: g_lo[3]", grad[3], 0.0);
+  }
 }
 
 void test_error_handling() {
