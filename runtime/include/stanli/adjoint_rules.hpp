@@ -219,6 +219,36 @@ inline void log_softmax_rule(int64_t n, const double* out,
   }
 }
 
+namespace detail {
+inline constexpr double kBesselI0AsymMid[22] = {
+    3.98942280401425088e-01,  4.98677850604961985e-02,
+    2.80506233928312623e-02,  2.92211225166047873e-02,
+    4.44207299493659561e-02,  1.30970574605856719e-01,
+    -3.35052280231727022e+00, 2.33025711583514727e+02,
+    -1.13366350697172355e+04, 4.24057674317867331e+05,
+    -1.23157028595698731e+07, 2.80231938155267516e+08,
+    -5.01883999713777929e+09, 7.08029243015109113e+10,
+    -7.84261082124811106e+11, 6.76825737854096565e+12,
+    -4.49034849696138065e+13, 2.24155239966958995e+14,
+    -8.13426467865659318e+14, 2.02391097391687777e+15,
+    -3.08675715295370878e+15, 2.17587543863819074e+15};
+inline constexpr double kBesselI0AsymFar[5] = {
+    3.98942280401432905e-01, 4.98677850491434560e-02, 2.80506308916506102e-02,
+    2.92179096853915176e-02, 4.53371208762579442e-02};
+
+template <size_t N>
+inline double horner_val_and_deriv(const double (&p)[N], double x, double& dp) {
+  static_assert(N >= 2);
+  double v = p[N - 1];
+  dp = static_cast<double>(N - 1) * p[N - 1];
+  for (size_t i = N - 1; i-- > 1;) {
+    v = v * x + p[i];
+    dp = dp * x + static_cast<double>(i) * p[i];
+  }
+  return v * x + p[0];
+}
+}  // namespace detail
+
 // 1 - d/dz log(I_0(z)) = 1 - I_1(z)/I_0(z) for z >= 0, evaluated directly
 // from Stan Math's asymptotic polynomial for z >= 7.75 to avoid cancellation
 // in log(I_1(z)) - log(I_0(z)) and in 1 - I_1(z)/I_0(z).
@@ -229,41 +259,11 @@ inline double one_minus_log_bessel_i0_deriv(double z) {
                           cold_log_modified_bessel_first_kind(0.0, z));
   }
   const double inv_z = 1.0 / z;
-  double p = 0.0;
   double dp = 0.0;
-  if (z < 500.0) {
-    static constexpr double P[22] = {
-        3.98942280401425088e-01,  4.98677850604961985e-02,
-        2.80506233928312623e-02,  2.92211225166047873e-02,
-        4.44207299493659561e-02,  1.30970574605856719e-01,
-        -3.35052280231727022e+00, 2.33025711583514727e+02,
-        -1.13366350697172355e+04, 4.24057674317867331e+05,
-        -1.23157028595698731e+07, 2.80231938155267516e+08,
-        -5.01883999713777929e+09, 7.08029243015109113e+10,
-        -7.84261082124811106e+11, 6.76825737854096565e+12,
-        -4.49034849696138065e+13, 2.24155239966958995e+14,
-        -8.13426467865659318e+14, 2.02391097391687777e+15,
-        -3.08675715295370878e+15, 2.17587543863819074e+15};
-    p = P[21];
-    dp = 21.0 * P[21];
-    for (int i = 20; i >= 1; --i) {
-      p = p * inv_z + P[i];
-      dp = dp * inv_z + static_cast<double>(i) * P[i];
-    }
-    p = p * inv_z + P[0];
-  } else {
-    static constexpr double P[5] = {
-        3.98942280401432905e-01, 4.98677850491434560e-02,
-        2.80506308916506102e-02, 2.92179096853915176e-02,
-        4.53371208762579442e-02};
-    p = P[4];
-    dp = 4.0 * P[4];
-    for (int i = 3; i >= 1; --i) {
-      p = p * inv_z + P[i];
-      dp = dp * inv_z + static_cast<double>(i) * P[i];
-    }
-    p = p * inv_z + P[0];
-  }
+  const double p =
+      z < 500.0
+          ? detail::horner_val_and_deriv(detail::kBesselI0AsymMid, inv_z, dp)
+          : detail::horner_val_and_deriv(detail::kBesselI0AsymFar, inv_z, dp);
   return 0.5 * inv_z + (inv_z * inv_z) * (dp / p);
 }
 
@@ -458,17 +458,15 @@ inline void log_mix_rule(double t, double va, double vb, double vc,
 template <int Opcode>
 struct UnaryRule;
 
-#define STANLI_DEFINE_UNARY_RULE(code, name, VAL, DELTA, TOPOLOGY) \
-  template <>                                                      \
-  struct UnaryRule<code> {                                         \
-    static constexpr UnaryTopology topology = TOPOLOGY;            \
-    static double value(double x) { return (VAL); }                \
-    static double delta(double x, double y, double seed) {         \
-      (void)x;                                                     \
-      (void)y;                                                     \
-      (void)seed;                                                  \
-      return (DELTA);                                              \
-    }                                                              \
+#define STANLI_DEFINE_UNARY_RULE(code, name, VAL, DELTA, TOPOLOGY)            \
+  template <>                                                                 \
+  struct UnaryRule<code> {                                                    \
+    static constexpr UnaryTopology topology = TOPOLOGY;                       \
+    static double value(double x) { return (VAL); }                           \
+    static double delta([[maybe_unused]] double x, [[maybe_unused]] double y, \
+                        [[maybe_unused]] double seed) {                       \
+      return (DELTA);                                                         \
+    }                                                                         \
   };
 STANLI_SCALAR_UNARY_LIST(STANLI_DEFINE_UNARY_RULE)
 #undef STANLI_DEFINE_UNARY_RULE

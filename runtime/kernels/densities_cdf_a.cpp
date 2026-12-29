@@ -122,19 +122,23 @@ inline IntSpan int_span_single(const KernelCtx& ctx) noexcept {
   return {ctx.idata, ctx.n_idata, ctx.n_idata == 1};
 }
 
-template <typename CheckFn>
-STANLI_CDF_ALWAYS_INLINE void with_real_check(const RealSpan& s,
-                                              CheckFn&& check) {
-  if (s.is_scalar())
-    check(s.data[0]);
-  else
-    check(Eigen::Map<const Eigen::VectorXd>(s.data, s.len));
+template <typename F>
+STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const RealSpan& s,
+                                                      F&& f) {
+  if (s.is_scalar()) return f(s.data[0]);
+  return f(Eigen::Map<const Eigen::VectorXd>(s.data, s.len));
+}
+
+template <typename F>
+STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const IntSpan& s, F&& f) {
+  if (s.is_scalar()) return f(s.data[0]);
+  return f(Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
 }
 
 #define STANLI_DEF_REAL_CHECK(fn_name, check_expr, fast_cond)                 \
   STANLI_BLOCK_NOINLINE void fn_name##_slow(const char* fn, const char* name, \
                                             const RealSpan& s) {              \
-    with_real_check(s, [&](const auto& v) { check_expr; });                   \
+    with_size_arg(s, [&](const auto& v) { check_expr; });                     \
   }                                                                           \
   inline void fn_name(const char* fn, const char* name, const RealSpan& s) {  \
     if (s.is_scalar() && (fast_cond)) return;                                 \
@@ -158,13 +162,7 @@ STANLI_DEF_REAL_CHECK(chk_not_nan, stanli::checks::check_not_nan(fn, name, v),
 #define STANLI_DEF_INT_CHECK(fn_name, check_expr, fast_cond)                  \
   STANLI_BLOCK_NOINLINE void fn_name##_slow(const char* fn, const char* name, \
                                             const IntSpan& s) {               \
-    if (s.is_scalar()) {                                                      \
-      const int v = s.data[0];                                                \
-      check_expr;                                                             \
-    } else {                                                                  \
-      const Eigen::Map<const Eigen::VectorXi> v(s.data, s.len);               \
-      check_expr;                                                             \
-    }                                                                         \
+    with_size_arg(s, [&](const auto& v) { check_expr; });                     \
   }                                                                           \
   inline void fn_name(const char* fn, const char* name, const IntSpan& s) {   \
     if (s.is_scalar() && (fast_cond)) return;                                 \
@@ -180,7 +178,7 @@ STANLI_DEF_INT_CHECK(chk_not_nan_int,
 
 STANLI_BLOCK_NOINLINE void chk_less_slow(const char* fn, const char* name,
                                          const RealSpan& s, double hi) {
-  with_real_check(
+  with_size_arg(
       s, [&](const auto& v) { stanli::checks::check_less(fn, name, v, hi); });
 }
 
@@ -193,7 +191,7 @@ inline void chk_less(const char* fn, const char* name, const RealSpan& s,
 STANLI_BLOCK_NOINLINE void chk_bounded_slow(const char* fn, const char* name,
                                             const RealSpan& s, double lo,
                                             double hi) {
-  with_real_check(s, [&](const auto& v) {
+  with_size_arg(s, [&](const auto& v) {
     stanli::checks::check_bounded(fn, name, v, lo, hi);
   });
 }
@@ -202,19 +200,6 @@ inline void chk_bounded(const char* fn, const char* name, const RealSpan& s,
                         double lo, double hi) {
   if (s.is_scalar() && s.data[0] >= lo && s.data[0] <= hi) return;
   chk_bounded_slow(fn, name, s, lo, hi);
-}
-
-template <typename F>
-STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const RealSpan& s,
-                                                      F&& f) {
-  if (s.is_scalar()) return f(s.data[0]);
-  return f(Eigen::Map<const Eigen::VectorXd>(s.data, s.len));
-}
-
-template <typename F>
-STANLI_CDF_ALWAYS_INLINE decltype(auto) with_size_arg(const IntSpan& s, F&& f) {
-  if (s.is_scalar()) return f(s.data[0]);
-  return f(Eigen::Map<const Eigen::VectorXi>(s.data, s.len));
 }
 
 inline bool all_scalars() noexcept { return true; }
@@ -355,9 +340,6 @@ struct CdfOut {
 constexpr double cdf_int_max_val(CdfMode m) noexcept {
   return m == CdfMode::kLccdf ? stan::math::NEGATIVE_INFTY : one_prob_val(m);
 }
-
-template <int NArgs>
-struct CdfOut;
 
 template <CdfMode M, int NArgs>
 inline bool cdf_early_empty(CdfOut<NArgs>& out,
