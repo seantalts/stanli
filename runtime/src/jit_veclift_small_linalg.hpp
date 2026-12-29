@@ -330,6 +330,10 @@ bool emit_mnc_fwd(mj::Builder& b, const KernelSite& site, const KernelSlot& k,
   const int n = static_cast<int>(n64);
   const DensityMode mode = DensityMode::of(site.variant);
   const unsigned mask = mode.active & 7u;
+  // Recording L partials (invL + pbuf + s + h + L) exceeds 16 XMM registers
+  // at n >= 3 on x86-64; keep n <= 2 register-resident inline and delegate
+  // larger active-L calls to the C++ mnc_fwd_small kernel.
+  if (record && (mask & 4u) && n > 2) return false;
   const bool propto = mode.propto;
   const Value out_ptr = b.add(V_, b.ci64(k.out_off * 8));
   const mj::MemTag out_tag = vrun(k.out_off, 1);
