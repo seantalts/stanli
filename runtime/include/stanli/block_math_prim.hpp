@@ -44,6 +44,9 @@
 #include <limits>
 
 #include <stanli/block_math_formulas.hpp>
+#ifdef STANLI_HAS_AVX2_DISPATCH
+#include <stanli/avx2_dispatch.hpp>
+#endif
 #include <veclift/math_formulas.hpp>
 #include <veclift/math_tables.hpp>
 
@@ -607,6 +610,12 @@ exp_tab_f64x2_checked(float64x2_t d, uint64x2_t& all_ok) noexcept {
 inline void exp_tab_vec(const double* __restrict in, double* __restrict out,
                         size_t n) noexcept {
   if (n == 0) return;
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+  if (n >= 8 && stanli::avx2::available()) {
+    stanli::avx2::exp_tab_vec(in, out, n);
+    return;
+  }
+#endif
 #if defined(__aarch64__) || defined(_M_ARM64)
   const float64x2_t max_abs = vdupq_n_f64(kExpTabMaxAbs);
   const float64x2_t zero = vdupq_n_f64(0.0);

@@ -552,6 +552,20 @@ endif()
 if(STANLI_ENABLE_JIT)
   target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_JIT_BLAS=1)
 endif()
+# Selective runtime AVX2+FMA dispatch: only avx2_dispatch_kernels.cpp compiles
+# with -mavx2 -mfma; the rest of the runtime stays baseline x86-64 (SSE2).
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+   NOT EMSCRIPTEN AND
+   (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang") AND
+   NOT STANLI_NO_AVX2_DISPATCH)
+  target_sources(stanli_runtime_objects PRIVATE
+    runtime/kernels/avx2_dispatch_kernels.cpp)
+  set_source_files_properties(
+    runtime/kernels/avx2_dispatch_kernels.cpp
+    PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
+  target_compile_definitions(stanli_runtime_objects PRIVATE STANLI_HAS_AVX2_DISPATCH=1)
+  target_compile_definitions(stanli_ir_objects PRIVATE STANLI_HAS_AVX2_DISPATCH=1)
+endif()
 if(NOT EMSCRIPTEN)
   # Preserve Threads::Threads' compile requirements (notably -pthread on
   # Linux) now that these sources are compiled outside their final targets.

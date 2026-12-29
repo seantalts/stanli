@@ -114,6 +114,81 @@ class ScanLinesTest(unittest.TestCase):
         self.assertEqual(hits[0][0], 0x40100F)
         self.assertIn("popcntq", hits[0][1])
 
+    def test_guarded_avx2_symbols_allow_avx_and_fma_only(self):
+        for sym in (
+            "_ZN6stanli4avx210dgemm_intoEPdlllPKdlbS2_lbdd",
+            "__ZN6stanli4avx211exp_tab_vecEPKdPdm",
+            "_ZNK6stanli4avx210dgemm_intoEv.part.0",
+            "stanli::avx2::gp_sq_dist(double const*, double const*, long)",
+            "stanli_avx2_exp_tab_vec",
+            "_stanli_avx2_exp_tab_vec",
+        ):
+            with self.subTest(sym=sym):
+                rows = [
+                    f"0000000000401000 <{sym}>:",
+                    "  401000: \tvaddpd\t%ymm1, %ymm2, %ymm3",
+                    "  401005: \tvfmadd231pd\t%ymm1, %ymm2, %ymm3",
+                ]
+                self.assertFalse(classes(rows), sym)
+                # AVX-512 and non-AVX extensions remain forbidden even inside
+                # guarded stanli::avx2:: symbols.
+                self.assertEqual(
+                    classes(
+                        [
+                            f"0000000000401000 <{sym}>:",
+                            "  401000: \tvpaddd\t%zmm1, %zmm2, %zmm3",
+                            "  401005: \tpopcntq\t%rdi, %rax",
+                        ]
+                    ),
+                    {"avx512", "popcnt"},
+                )
+
+    def test_avx_and_fma_outside_guarded_symbols_fail(self):
+        for header in (
+            [],
+            ["0000000000401000 <other_func>:"],
+            ["0000000000401000 <_ZN6stanli4avx3fooEv>:"],
+        ):
+            rows = header + [
+                "  401000: \tvaddpd\t%ymm1, %ymm2, %ymm3",
+                "  401005: \tvfmadd231pd\t%ymm1, %ymm2, %ymm3",
+            ]
+            self.assertEqual(classes(rows), {"avx", "fma"})
+
+    def test_guarded_avx2_control_object(self):
+        compiler = find_tool("clang")
+        objdump = find_tool("llvm-objdump", "objdump")
+        self.assertTrue(
+            compiler and objdump,
+            "clang and objdump (or llvm-objdump) must be on PATH",
+        )
+        src_text = """
+double _ZN6stanli4avx23dotEPKdS1_l(const double* a, const double* b, long n) {
+  double s = 0;
+  for (long i = 0; i < n; ++i) s += a[i] * b[i];
+  return s;
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp, "t.c")
+            obj = pathlib.Path(tmp, "t.o")
+            src.write_text(src_text)
+            subprocess.run(
+                [
+                    compiler,
+                    "--target=x86_64-linux-gnu",
+                    "-O3",
+                    "-mavx2",
+                    "-mfma",
+                    "-c",
+                    str(src),
+                    "-o",
+                    str(obj),
+                ],
+                check=True,
+            )
+            self.assertFalse(check.scan_file(str(obj), objdump))
+
     def test_zero_decoded_rows_fails_cli(self):
         with tempfile.TemporaryDirectory() as tmp:
             fake_objdump = pathlib.Path(tmp, "objdump")

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Fail when a binary contains instructions beyond the x86-64 baseline.
 
-CPUID-guarded rdrand/rdseed, tzcnt (which decodes as rep bsf on older CPUs)
-and the CET shadow-stack no-ops are allowed.
+CPUID-guarded rdrand/rdseed, tzcnt (which decodes as rep bsf on older CPUs),
+the CET shadow-stack no-ops, and avx/fma instructions confined strictly to
+CPUID-guarded stanli::avx2:: / stanli_avx2_ symbols are allowed.
 """
 
 import argparse
@@ -93,6 +94,23 @@ def classify(mnemonic, operands):
     return None
 
 
+ALLOWED_AVX_EXTENSIONS = frozenset({"avx", "fma"})
+
+
+def is_guarded_avx2_symbol(symbol):
+    if not symbol:
+        return False
+    # Handle Mach-O's extra leading underscore alongside ELF symbols.
+    mangled = symbol[1:] if symbol.startswith("__Z") else symbol
+    return (
+        symbol.startswith("stanli::avx2::")
+        or symbol.startswith("stanli_avx2_")
+        or symbol.startswith("_stanli_avx2_")
+        or mangled.startswith("_ZN6stanli4avx2")
+        or mangled.startswith("_ZNK6stanli4avx2")
+    )
+
+
 def scan_lines_with_count(lines):
     hits = {}
     row_count = 0
@@ -112,6 +130,8 @@ def scan_lines_with_count(lines):
         row_count += 1
         extension = classify(mnemonic, operands)
         if extension:
+            if extension in ALLOWED_AVX_EXTENSIONS and is_guarded_avx2_symbol(symbol):
+                continue
             hits.setdefault(extension, []).append(
                 (int(row.group(1), 16), line.strip(), symbol)
             )

@@ -84,6 +84,8 @@ EXCLUDED_SOURCES = {
         "the embedded stanc3 compiler; R compiles models with inst/js/stanc.js",
     "runtime/src/tbb_stub.cpp":
         "stub for TBB symbols in standalone builds; R links RcppParallel",
+    "runtime/kernels/avx2_dispatch_kernels.cpp":
+        "isolated x86-64 -mavx2 -mfma dispatch TU; CRAN builds stay portable",
     "libs/veclift/src/emit_wasm.cpp":
         "the WebAssembly back end, which only an Emscripten build calls",
     "libs/veclift/src/interp.cpp":

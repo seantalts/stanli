@@ -10,6 +10,7 @@
     defined(_M_X64)
 #include <immintrin.h>
 #endif
+#include <stanli/avx2_dispatch.hpp>
 #include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/abs.hpp>
@@ -126,6 +127,15 @@ void chol_fwd(KernelCtx& ctx) {
     if (jit_small_linalg::potrf_lower(
             n, a.data(), n, l, n, stanli::checks::kConstraintTolerance) == 0)
       return;
+  }
+#endif
+#ifdef STANLI_AVX2_DISPATCH_ACTIVE
+  if (n >= 16 && ctx.out.data != a.data() && avx2::available()) {
+    check_cholesky_input(ctx, kCholFn, a, n);
+    double* l = ctx.out.data;
+    std::copy(a.data(), a.data() + n * n, l);
+    if (avx2::cholesky_lower_inplace(l, n)) return;
+    std::copy(a.data(), a.data() + n * n, l);
   }
 #endif
   // Stan Math's cholesky_decompose: the same checks and Eigen's LLT, which
