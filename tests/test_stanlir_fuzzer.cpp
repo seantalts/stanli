@@ -2376,7 +2376,9 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
       auto attach_jit = [&](const std::shared_ptr<const StanLirProgram>& prog,
                             const char* tag, bool joint,
                             std::unique_ptr<InterpRunner>& runner,
-                            std::shared_ptr<const JitRunner>& code) -> bool {
+                            std::shared_ptr<const JitRunner>& code,
+                            std::string& fallback_out) -> bool {
+        fallback_out.clear();
         if (!prog || !prog->module) return false;
         runner = std::make_unique<InterpRunner>(*prog->module, prog->ad,
                                                 prog->plain_fn);
@@ -2393,7 +2395,13 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
           ent.bwd = prog->ad.bwd_fn;
         }
         code = JitRunner::compile(*prog->module, ent, pol, tag);
-        if (!code || !code->compiled()) return false;
+        if (!code || !code->compiled()) {
+          fallback_out = code ? code->fallback() : "(null)";
+          std::printf("  JIT fallback [%s]: %s (ops=%zu operands=%zu)\n", tag,
+                      fallback_out.c_str(), prog->module->num_ops(),
+                      prog->module->operands.size());
+          return false;
+        }
         runner->set_jit(code);
         ++stats.jit_compiles;
         return true;
@@ -2401,14 +2409,25 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
 
       std::unique_ptr<InterpRunner> u_jit, o_jit;
       std::shared_ptr<const JitRunner> u_code, o_code;
+      bool u_jit_ok = false, o_jit_ok = false;
       if (use_jit) {
-        if (!attach_jit(u_prog, "corpus_unopt", u_joint, u_jit, u_code) ||
-            !attach_jit(o_prog, "corpus_opt", o_joint, o_jit, o_code)) {
+        std::string u_fb, o_fb;
+        u_jit_ok =
+            attach_jit(u_prog, "corpus_unopt", u_joint, u_jit, u_code, u_fb);
+        o_jit_ok =
+            attach_jit(o_prog, "corpus_opt", o_joint, o_jit, o_code, o_fb);
+        // Unoptimized lowering can legitimately exceed STANLI_JIT_MAX_IR_BYTES
+        // on large nested-loop models; keep fuzzing corpus_opt JIT + both
+        // interpreters instead of failing the model.
+        const bool u_expected_skip = !u_jit_ok && u_fb == "too_large";
+        if ((!u_jit_ok && !u_expected_skip) || !o_jit_ok) {
           ++failures;
           ++stats.cases_failed;
           std::printf("FAIL [model=%s seed=%" PRIu64
-                      " mutation=%s] JIT compile failed\n",
-                      model_name.c_str(), mut_seed, mutation_name(mut));
+                      " mutation=%s] JIT compile failed (unopt=%s opt=%s)\n",
+                      model_name.c_str(), mut_seed, mutation_name(mut),
+                      u_jit_ok ? "ok" : u_fb.c_str(),
+                      o_jit_ok ? "ok" : o_fb.c_str());
           continue;
         }
       }
@@ -2459,13 +2478,18 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
         }
 
         if (use_jit) {
-          const int64_t uj0 = u_code->jit_runs(), ui0 = u_code->interp_runs();
+          const int64_t uj0 = u_jit_ok ? u_code->jit_runs() : 0;
+          const int64_t ui0 = u_jit_ok ? u_code->interp_runs() : 0;
           const int64_t oj0 = o_code->jit_runs(), oi0 = o_code->interp_runs();
-          const EvalOutcome u_jit_out = run_eval(*u_jit, u_joint, pt.x, false);
+          EvalOutcome u_jit_out;
+          if (u_jit_ok) {
+            u_jit_out = run_eval(*u_jit, u_joint, pt.x, false);
+            stats.jit_native_runs += u_code->jit_runs() - uj0;
+          }
           const EvalOutcome o_jit_out = run_eval(*o_jit, o_joint, pt.x, false);
-          stats.jit_native_runs +=
-              (u_code->jit_runs() - uj0) + (o_code->jit_runs() - oj0);
-          if (u_code->jit_runs() == uj0 || u_code->interp_runs() > ui0 ||
+          stats.jit_native_runs += o_code->jit_runs() - oj0;
+          if ((u_jit_ok &&
+               (u_code->jit_runs() == uj0 || u_code->interp_runs() > ui0)) ||
               o_code->jit_runs() == oj0 || o_code->interp_runs() > oi0) {
             ++failures;
             ++stats.cases_failed;
@@ -2480,10 +2504,11 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
                                      pt.label + " (corpus-opt)", reason,
                                      /*allow_invalid_arg=*/true,
                                      /*allow_eval_error=*/is_nan_pt) ||
-                !check_interp_vs_jit(u_interp_out, u_jit_out,
-                                     pt.label + " (corpus-unopt)", reason,
-                                     /*allow_invalid_arg=*/true,
-                                     /*allow_eval_error=*/is_nan_pt)) {
+                (u_jit_ok &&
+                 !check_interp_vs_jit(u_interp_out, u_jit_out,
+                                      pt.label + " (corpus-unopt)", reason,
+                                      /*allow_invalid_arg=*/true,
+                                      /*allow_eval_error=*/is_nan_pt))) {
               ++failures;
               ++stats.cases_failed;
               std::printf("FAIL [model=%s seed=%" PRIu64
@@ -2493,7 +2518,8 @@ int run_corpus_fuzz(const FuzzConfig& cfg, FuzzStats& stats) {
               break;
             }
           }
-          if (!check_unopt_vs_opt(u_jit_out, o_jit_out, opt_rtol,
+          if (u_jit_ok &&
+              !check_unopt_vs_opt(u_jit_out, o_jit_out, opt_rtol,
                                   pt.label + " (corpus-jit)", reason,
                                   /*allow_invalid_arg=*/true,
                                   /*allow_eval_error=*/is_nan_pt)) {
