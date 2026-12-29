@@ -553,10 +553,8 @@ struct Wiener5NodeCache {
     log_a = std::log(a_val);
     two_log_a = 2.0 * log_a;
     log_error = log_err;
-    if (slots.empty()) {
-      slots.resize(kSlots);
-      y_slots.resize(kYSlots);
-    }
+    if (slots.empty()) slots.resize(kSlots);
+    if (y_slots.empty()) y_slots.resize(kYSlots);
     if (++gen == 0) {
       for (Entry& e : slots) e.gen = 0;
       for (YEntry& ye : y_slots) ye.gen = 0;
