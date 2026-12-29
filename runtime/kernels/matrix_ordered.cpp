@@ -272,11 +272,12 @@ template <bool NeedGrad>
 // probability. Compacts only active cutpoint differences (1 for end classes, 2
 // for interior), since end classes account for 27-64% of typical ordered
 // datasets. On AArch64, evaluates exp(-|d|), log1p(e), and (when NeedGrad)
-// e / (1 + e) in separate 2-lane NEON loops (avoiding register spills seen
-// when fusing exp_tab and log1p_unit), with a cold exp_span/log1p_span
-// fallback when any lane falls outside exp_tab's fast domain; other targets
-// use block_math::exp_span and log1p_span directly. Every e1 and e2 lies in
-// [0, 1].
+// e / (1 + e) in 4-wide (2x2-lane) NEON loops (keeping exp_tab separate to
+// avoid register spills seen when fusing exp_tab and log1p_unit, and issuing
+// e / (1 + e) before log1p_unit_u1 so both divisions overlap), with a cold
+// exp_span/log1p_span fallback when any lane falls outside exp_tab's fast
+// domain; other targets use block_math::exp_span and log1p_span directly.
+// Every e1 and e2 lies in [0, 1].
 #if defined(__aarch64__) || defined(_M_ARM64)
 [[gnu::noinline, gnu::cold]] void ordered_chunk_exp_log1p_fallback(
     const double* __restrict cs, double* __restrict es, double* __restrict ls,
@@ -388,26 +389,51 @@ template <bool NeedGrad, bool ScalarY>
     };
     OrderedNeonOps ops;
     uint64x2_t all_ok = vdupq_n_u64(~uint64_t{0});
-    // Separate exp_tab, log1p_unit, and 1/(1+e) loops to avoid NEON register
-    // spills observed when fusing exp_tab and log1p_unit in a single loop.
-    for (int j = 0; j < cnt_even; j += 2) {
+    // Keep exp_tab in its own 4-wide loop to avoid NEON register spills, and
+    // fuse log1p_unit_u1 with e/(1+e), issuing e/(1+e) first so both
+    // divisions overlap in the pipeline.
+    int j = 0;
+    for (; j + 4 <= cnt_even; j += 4) {
+      const float64x2_t d0 = vnegq_f64(vabsq_f64(vld1q_f64(cs + j)));
+      const float64x2_t d1 = vnegq_f64(vabsq_f64(vld1q_f64(cs + j + 2)));
+      vst1q_f64(es + j, block_math::exp_tab_f64x2_checked(d0, all_ok));
+      vst1q_f64(es + j + 2, block_math::exp_tab_f64x2_checked(d1, all_ok));
+    }
+    for (; j < cnt_even; j += 2) {
       const float64x2_t d = vnegq_f64(vabsq_f64(vld1q_f64(cs + j)));
       vst1q_f64(es + j, block_math::exp_tab_f64x2_checked(d, all_ok));
     }
     if (__builtin_expect(
             (vgetq_lane_u64(all_ok, 0) & vgetq_lane_u64(all_ok, 1)) == 0, 0)) {
       ordered_chunk_exp_log1p_fallback(cs, es, ls, cnt);
-    } else {
-      for (int j = 0; j < cnt_even; j += 2) {
-        vst1q_f64(ls + j,
-                  veclift::math_formulas::log1p_unit(ops, vld1q_f64(es + j)));
+      if constexpr (NeedGrad) {
+        const float64x2_t one = vdupq_n_f64(1.0);
+        for (int jj = 0; jj < cnt_even; jj += 2) {
+          const float64x2_t ev = vld1q_f64(es + jj);
+          vst1q_f64(rs + jj, vdivq_f64(ev, vaddq_f64(one, ev)));
+        }
       }
-    }
-    if constexpr (NeedGrad) {
+    } else {
       const float64x2_t one = vdupq_n_f64(1.0);
-      for (int j = 0; j < cnt_even; j += 2) {
-        const float64x2_t ev = vld1q_f64(es + j);
-        vst1q_f64(rs + j, vdivq_f64(ev, vaddq_f64(one, ev)));
+      int jj = 0;
+      for (; jj + 4 <= cnt_even; jj += 4) {
+        const float64x2_t e0 = vld1q_f64(es + jj);
+        const float64x2_t e1 = vld1q_f64(es + jj + 2);
+        const float64x2_t u0 = vaddq_f64(one, e0);
+        const float64x2_t u1 = vaddq_f64(one, e1);
+        if constexpr (NeedGrad) {
+          vst1q_f64(rs + jj, vdivq_f64(e0, u0));
+          vst1q_f64(rs + jj + 2, vdivq_f64(e1, u1));
+        }
+        vst1q_f64(ls + jj, veclift::math_formulas::log1p_unit_u1(ops, e0, u0));
+        vst1q_f64(ls + jj + 2,
+                  veclift::math_formulas::log1p_unit_u1(ops, e1, u1));
+      }
+      for (; jj < cnt_even; jj += 2) {
+        const float64x2_t e0 = vld1q_f64(es + jj);
+        const float64x2_t u0 = vaddq_f64(one, e0);
+        if constexpr (NeedGrad) vst1q_f64(rs + jj, vdivq_f64(e0, u0));
+        vst1q_f64(ls + jj, veclift::math_formulas::log1p_unit_u1(ops, e0, u0));
       }
     }
   }
@@ -957,12 +983,12 @@ struct ClglmRows {
 
 // The forward of categorical_logit_glm, row by row, for
 // clglm_rows_compensated and clglm_rows_fwd: forms the logits
-// X * beta + alpha, their exps (exp_span, block_spans.hpp, which differs
-// from Stan Math's std::exp in the last bits), and row i's log probability
-// into row_lp[i]. When a row's log probability is not finite, Stan Math's
-// finite checks run. The outcomes must have been checked. The buffers come
-// from `scratch` and live as long as it does. Out of line, so that its loops
-// get registers of their own (see clglm_rows_fwd).
+// X * beta + alpha, their exps (exp_tab_vec, <= 1 ULP vs libm std::exp), and
+// row i's log probability into row_lp[i] (log_scalar, <= 1 ULP vs std::log).
+// When a row's log probability is not finite, Stan Math's finite checks run.
+// The outcomes must have been checked. The buffers come from `scratch` and live
+// as long as it does. Out of line, so that its loops get registers of their own
+// (see clglm_rows_fwd).
 [[gnu::noinline]] ClglmRows clglm_eval_rows(const KernelCtx& ctx,
                                             ScratchMark& scratch, const int* y,
                                             bool scalar_y, int64_t rows,
@@ -1010,19 +1036,22 @@ struct ClglmRows {
     lin_max = lin.col(0);
     for (int64_t k = 1; k < classes; ++k)
       lin_max = lin_max.cwiseMax(lin.col(k));
+    alignas(64) double dbuf[64];
     for (int64_t k = 0; k < classes; ++k) {
       const double* l = lin.col(k).data();
       double* e = exp_lin.col(k).data();
-      for (int64_t i = 0; i < rows; ++i) e[i] = l[i] - lin_max(i);
+      for (int64_t i0 = 0; i0 < rows; i0 += 64) {
+        const int64_t m = std::min<int64_t>(64, rows - i0);
+        for (int64_t i = 0; i < m; ++i) dbuf[i] = l[i0 + i] - lin_max(i0 + i);
+        block_math::exp_tab_vec(dbuf, e + i0, static_cast<size_t>(m));
+      }
     }
-    block_math::exp_span(exp_lin.data(), exp_lin.data(),
-                         static_cast<int64_t>(rc));
     inv_sum = exp_lin.col(0);
     for (int64_t k = 1; k < classes; ++k) inv_sum += exp_lin.col(k);
     inv_sum = inv_sum.cwiseInverse();
     for (int64_t i = 0; i < rows; ++i) {
       const double l = lin(i, (scalar_y ? y[0] : y[i]) - 1);
-      row_lp[i] = std::log(inv_sum(i)) + (l - lin_max(i));
+      row_lp[i] = block_math::log_scalar(inv_sum(i)) + (l - lin_max(i));
       finite = finite && std::isfinite(row_lp[i]);
     }
   } else {
