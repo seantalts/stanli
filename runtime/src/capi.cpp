@@ -573,6 +573,11 @@ void copy_text_out(const std::string& text, char* out, size_t out_len) {
   out[k] = '\0';
 }
 
+int64_t return_text(const std::string& text, char* out, size_t out_len) {
+  copy_text_out(text, out, out_len);
+  return (int64_t)text.size() + 1;
+}
+
 template <typename T>
 bool check_report_size(const T* dst, size_t count, size_t* out_stride,
                        const char* type_name, char* err, size_t err_len) {
@@ -644,13 +649,14 @@ stanli::AlgorithmHost algorithm_host(stanli_model* m, stanli_log_cb log,
 // the failure and its message.
 template <typename R>
 int algorithm_status(const R& r, int* interrupted, char* err, size_t err_len,
-                     const char* what) {
+                     const char* what, const std::string& prefix = {}) {
   if (r.interrupted) {
     if (interrupted != nullptr) *interrupted = 1;
     return 0;
   }
   if (r.return_code != 0)
-    put_err(err, err_len, r.message.empty() ? what : r.message.c_str());
+    put_err(err, err_len,
+            (prefix + (r.message.empty() ? what : r.message)).c_str());
   return r.return_code;
 }
 
@@ -706,6 +712,25 @@ void copy_opt_fields(Dst& dst, const Src& src) {
   dst.iter = src.iter;
   copy_flag(dst.jacobian, src.jacobian);
   copy_lbfgs_fields(dst, src);
+}
+
+template <typename Dst, typename Src>
+void copy_whiten_fields(Dst& dst, const Src& src) {
+  dst.seed = src.seed;
+  dst.max_outer = src.max_outer;
+  dst.inner_iter = src.inner_iter;
+  dst.pattern_tolerance = src.pattern_tolerance;
+  dst.threshold = src.threshold;
+  dst.clip = src.clip;
+}
+
+template <typename Dst, typename Src>
+void copy_fixed_param_fields(Dst& dst, const Src& src) {
+  dst.seed = src.seed;
+  dst.samples = src.samples;
+  dst.thin = src.thin;
+  dst.init_radius = src.init_radius;
+  dst.refresh = src.refresh;
 }
 
 template <typename Dst, typename Src>
@@ -1079,6 +1104,15 @@ void copy_csc_fields(const T& x, int64_t* perm, int64_t* col_ptr,
   copy_out(values, x.values);
 }
 
+template <typename Fn>
+int guarded_row(const stanli_model* m, int64_t out_width, const double* q,
+                double* out, Fn&& fn) {
+  if (m == nullptr || (m->ex->n_params() > 0 && q == nullptr) ||
+      (out_width > 0 && out == nullptr))
+    return 1;
+  return guarded(nullptr, 0, 1, std::forward<Fn>(fn));
+}
+
 }  // namespace
 
 extern "C" {
@@ -1125,10 +1159,9 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
         // Draws always carry the whole section, so a model whose write_array
         // could not be lowered is refused here, with the reason.
         if (md.cm.write_array) md.cm.write_array->require();
-        if (md.cm.program.jacobian_terms) {
+        if (md.cm.program.jacobian_terms)
           m->source = std::make_shared<const stanli_model::Source>(
               stanli_model::Source{mir_text, std::move(data), seed, options});
-        }
         data = stanli::DataMap();
         // Resume records name the posterior they continue: the program text,
         // the data text, the v1 mode byte (always 0 now that --fast-math is
@@ -1254,12 +1287,11 @@ stanli_compilation* stanli_compile_stan(const char* stan_code,
       c->error = "Stan source or include_paths is null";
       return c.release();
     }
-    for (size_t i = 0; i < include_path_count; ++i) {
+    for (size_t i = 0; i < include_path_count; ++i)
       if (include_paths[i] == nullptr) {
         c->error = "include_paths contains a null path";
         return c.release();
       }
-    }
 #ifdef STANLI_EMBED_STANC
     stanli::StancResult compiled = stanli::embedded_stanc_compile(
         stan_code, filename, include_paths, include_path_count, flags);
@@ -1770,14 +1802,8 @@ struct stanli_whitening {
 
 void stanli_laplace_whiten_opts_init(stanli_laplace_whiten_opts* o) {
   if (!reset_sized(o)) return;
-  const stanli::laplace::Options d;
-  o->seed = d.seed;
-  o->max_outer = d.max_outer;
-  o->inner_iter = d.inner_iter;
-  o->pattern_tolerance = d.pattern_tolerance;
-  o->threshold = d.threshold;
+  copy_whiten_fields(*o, stanli::laplace::Options{});
   o->repair = STANLI_WHITEN_REPAIR_ABS;
-  o->clip = d.clip;
 }
 
 int stanli_resolve_latent_indices(const stanli_model* m, int64_t n_names,
@@ -1903,17 +1929,12 @@ stanli_whitening* stanli_laplace_whiten(stanli_model* m, const double* q_start,
           iu.push_back((int)latent[k]);
         }
         stanli::laplace::Options lo;
-        lo.seed = o.seed;
-        lo.max_outer = o.max_outer;
-        lo.inner_iter = o.inner_iter;
-        lo.pattern_tolerance = o.pattern_tolerance;
-        lo.threshold = o.threshold;
+        copy_whiten_fields(lo, o);
         lo.repair = o.repair == STANLI_WHITEN_REPAIR_ABS
                         ? stanli::laplace::Repair::abs
                     : o.repair == STANLI_WHITEN_REPAIR_ABS_DENSE
                         ? stanli::laplace::Repair::abs_dense
                         : stanli::laplace::Repair::clip;
-        lo.clip = o.clip;
         lo.dense_pattern = o.dense_pattern != 0;
         lo.dense_hessian = o.dense_hessian != 0;
         lo.keep_precision = o.keep_precision != 0;
@@ -3038,9 +3059,10 @@ void read_summary_fields(const double* r, stanli::ParamSummary& p) {
 
 int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
                          int64_t n_cols, double* out) {
-  if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 1;
-  if (n_cols > 0 && out == nullptr) return 1;
-  if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 1;
+  if (n_chains < 0 || n_draws < 0 || n_cols < 0 ||
+      (n_cols > 0 && out == nullptr) ||
+      (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr))
+    return 1;
   return guarded(nullptr, 0, 1, [&] {
     const auto s = stanli::summarize({draws, n_chains, n_draws, n_cols}, {});
     for (size_t j = 0; j < s.size(); ++j)
@@ -3051,9 +3073,9 @@ int stanli_summary_stats(const double* draws, int64_t n_chains, int64_t n_draws,
 
 int stanli_ebfmi(const double* stats, int64_t n_chains, int64_t n_draws,
                  double* out) {
-  if (n_chains < 0 || n_draws < 0) return 1;
-  if (n_chains > 0 && out == nullptr) return 1;
-  if (n_chains > 0 && n_draws > 0 && stats == nullptr) return 1;
+  if (n_chains < 0 || n_draws < 0 || (n_chains > 0 && out == nullptr) ||
+      (n_chains > 0 && n_draws > 0 && stats == nullptr))
+    return 1;
   return guarded(nullptr, 0, 1, [&] {
     for (int64_t c = 0; c < n_chains; ++c) {
       if (n_draws == 0) {
@@ -3079,9 +3101,7 @@ int64_t stanli_format_summary(const char* const* names, const double* stats,
       p.name = names[j] != nullptr ? names[j] : "";
       read_summary_fields(stats + j * STANLI_N_SUMMARY_STATS, p);
     }
-    const std::string text = stanli::format_summary(rows);
-    copy_text_out(text, out, out_len);
-    return (int64_t)text.size() + 1;
+    return return_text(stanli::format_summary(rows), out, out_len);
   });
 }
 
@@ -3114,10 +3134,10 @@ int64_t stanli_sampling_warnings(const stanli_sample_opts* opts,
                             stanli::COL_ENERGY,
                         kept_samples, STANLI_N_SAMPLER_COLS);
     }
-    const std::string text = stanli::format_sampling_warnings(
-        chains, opts->samples, opts->max_depth > 0 ? opts->max_depth : 10);
-    copy_text_out(text, out, out_len);
-    return (int64_t)text.size() + 1;
+    return return_text(
+        stanli::format_sampling_warnings(
+            chains, opts->samples, opts->max_depth > 0 ? opts->max_depth : 10),
+        out, out_len);
   });
 }
 
@@ -3126,16 +3146,16 @@ int64_t stanli_diagnose_report(const double* draws, int64_t n_chains,
                                const char* const* names, const double* stats,
                                int max_depth, int* n_failed, int* n_unavailable,
                                char* out, size_t out_len) {
-  if (n_chains < 0 || n_draws < 0 || n_cols < 0) return 0;
-  if (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr) return 0;
+  if (n_chains < 0 || n_draws < 0 || n_cols < 0 ||
+      (n_chains > 0 && n_draws > 0 && n_cols > 0 && draws == nullptr))
+    return 0;
   return guarded(nullptr, 0, int64_t{0}, [&]() -> int64_t {
     stanli::DrawSet d{draws, n_chains, n_draws, n_cols};
     const auto report = stanli::diagnostic_report(
         stanli::diagnose_draws(d, names, stats, max_depth));
     if (n_failed != nullptr) *n_failed = report.failed;
     if (n_unavailable != nullptr) *n_unavailable = report.unavailable;
-    copy_text_out(report.text, out, out_len);
-    return (int64_t)report.text.size() + 1;
+    return return_text(report.text, out, out_len);
   });
 }
 
@@ -3242,13 +3262,9 @@ int stanli_optimize(stanli_model* m, const stanli_optimize_opts* opts,
 void stanli_fixed_param_opts_init(stanli_fixed_param_opts* o) {
   if (!reset_sized(o)) return;
   const stanli::FixedParamConfig d;
-  o->seed = d.seed;
+  copy_fixed_param_fields(*o, d);
   o->chains = 4;
   o->chain_id = d.chain_id;
-  o->samples = d.samples;
-  o->thin = d.thin;
-  o->init_radius = d.init_radius;
-  o->refresh = d.refresh;
 }
 
 int64_t stanli_fixed_param_n_draws(const stanli_fixed_param_opts* o) {
@@ -3269,11 +3285,7 @@ int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
         const int64_t rows = stanli_fixed_param_n_draws(&o);
         const int64_t width = row_width(*m);
         stanli::FixedParamConfig cfg;
-        cfg.seed = o.seed;
-        cfg.samples = o.samples;
-        cfg.thin = o.thin;
-        cfg.init_radius = o.init_radius;
-        cfg.refresh = o.refresh;
+        copy_fixed_param_fields(cfg, o);
         for (int c = 0; c < o.chains; ++c) {
           cfg.chain_id = o.chain_id + c;
           cfg.init = o.inits ? o.inits + (int64_t)c * n : nullptr;
@@ -3284,17 +3296,11 @@ int stanli_fixed_param(stanli_model* m, const stanli_fixed_param_opts* opts,
             seconds[c] = std::chrono::duration<double>(
                              std::chrono::steady_clock::now() - started)
                              .count();
-          if (r.interrupted || r.return_code != 0) {
-            const std::string what =
-                "chain " + std::to_string(cfg.chain_id) + ": " +
-                (r.message.empty() ? "fixed_param failed" : r.message);
-            if (r.interrupted) {
-              if (cb.interrupted != nullptr) *cb.interrupted = 1;
-              return 0;
-            }
-            put_err(err, err_len, what.c_str());
-            return r.return_code;
-          }
+          if (r.interrupted || r.return_code != 0)
+            return algorithm_status(
+                r, cb.interrupted, err, err_len, "fixed_param failed",
+                r.interrupted ? std::string{}
+                              : "chain " + std::to_string(cfg.chain_id) + ": ");
           if (r.rows() != rows || r.n_columns != width)
             throw std::runtime_error("fixed_param wrote " +
                                      std::to_string(r.rows()) +
@@ -3696,21 +3702,14 @@ void stanli_wa_seed(stanli_model* m, uint32_t seed, uint32_t chain) {
 
 int stanli_wa_row(stanli_model* m, const double* q, double* out) {
   if (m == nullptr || !m->wa_ex) return 1;
-  if ((m->ex->n_params() > 0 && q == nullptr) ||
-      (m->meta.wa_n > 0 && out == nullptr))
-    return 1;
-  return guarded(nullptr, 0, 1, [&] {
+  return guarded_row(m, m->meta.wa_n, q, out, [&] {
     write_row(*m, *m->ex, m->wa_ex.get(), q, out, m->wa_rng);
     return 0;
   });
 }
 
 int stanli_constrain(stanli_model* m, const double* q, double* out) {
-  if (m == nullptr) return 1;
-  if ((m->ex->n_params() > 0 && q == nullptr) ||
-      (m->meta.n_con > 0 && out == nullptr))
-    return 1;
-  return guarded(nullptr, 0, 1, [&] {
+  return guarded_row(m, m ? m->meta.n_con : 0, q, out, [&] {
     constrained_row(*m->ex, m->meta.cm, q, out);
     return 0;
   });

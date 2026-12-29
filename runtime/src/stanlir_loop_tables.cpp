@@ -446,7 +446,7 @@ class Recorder {
           }
           if (moves) checks_.push_back(oi);
         } else {
-          for (int j = 0; j < o.n_out; ++j) bind_[m_.out(o, j).v] = kSelf;
+          set_outs_self(o);
         }
         return;
     }
@@ -457,7 +457,7 @@ class Recorder {
       for (ValueId a : m_.region(rr).args) bind_[a.v] = kSelf;
       outside(rr);
     }
-    for (int j = 0; j < o.n_out; ++j) bind_[m_.out(o, j).v] = kSelf;
+    set_outs_self(o);
   }
 
   // A known value outside the recorded loops, to become a constant.
@@ -477,13 +477,16 @@ class Recorder {
     return o.kind == OpKind::Unary || o.kind == OpKind::CallKernel;
   }
 
-  void set_known(ValueId v) {
-    bind_[v.v] = kKnown;
-    stamp_[v.v] = epoch_;
-  }
+  void set_known(ValueId v) { set_bind(v, kKnown); }
   void set_bind(ValueId v, int32_t b) {
     bind_[v.v] = b;
     stamp_[v.v] = epoch_;
+  }
+  void set_outs_known(const Op& o) {
+    for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
+  }
+  void set_outs_self(const Op& o) {
+    for (int j = 0; j < o.n_out; ++j) bind_[m_.out(o, j).v] = kSelf;
   }
   bool known_scalar(ValueId v, double* x) {
     if (bind_[v.v] != kKnown || len(m_, v) != 1) return false;
@@ -991,7 +994,7 @@ class Recorder {
   bool eval(OpId oi) {
     if (!ev_->run_one(oi)) return false;
     const Op o = m_.op(oi);
-    for (int j = 0; j < o.n_out; ++j) set_known(m_.out(o, j));
+    set_outs_known(o);
     resolved_ += computes(o);
     return true;
   }
@@ -1014,7 +1017,7 @@ class Recorder {
     int64_t n = 0;
     walk_op_regions(m_, w, [&](OpId, RegionId) { ++n; });
     whole_ops_ += trips * n;
-    for (int j = 0; j < w.n_out; ++j) set_known(m_.out(w, j));
+    set_outs_known(w);
     return true;
   }
 
@@ -1103,13 +1106,13 @@ class Recorder {
     cur_.ins.resize(in_at + n_vals);
     for (uint32_t j = 0; j < n_vals; ++j)
       if (!read(vals[j], &cur_.ins[in_at + j])) return -1;
-    RecInst& x = cur_.insts.emplace_back();
-    x.oi = oi;
-    x.parent = arm_ < 0 ? -1 : arm_ / 2;
-    x.arm = (uint8_t)(arm_ < 0 ? 0 : arm_ % 2);
-    x.opaque = opaque;
-    x.in_at = in_at;
-    x.n_in = n_vals;
+    cur_.insts.push_back(RecInst{oi,
+                                 arm_ < 0 ? -1 : arm_ / 2,
+                                 (uint8_t)(arm_ < 0 ? 0 : arm_ % 2),
+                                 opaque,
+                                 in_at,
+                                 n_vals,
+                                 {0, 0}});
     ++recorded_;
     const int32_t at = (int32_t)cur_.insts.size() - 1;
     local_syms(o, at);
@@ -1354,7 +1357,7 @@ class Recorder {
     for (size_t pos = 0; pos + 1 < D; ++pos) {
       vector<double> x((size_t)N, 0.0);
       for (int32_t e : p.entries[(size_t)p.order[pos]]) x[(size_t)e] = 1.0;
-      cond[pos] = constant(Type::vec((int32_t)N, Elem::I1), x.data());
+      cond[pos] = constant(vec_type(N, Elem::I1), x.data());
     }
     vector<OpId> loop_ops;
     ValueId rank = k;
@@ -1362,9 +1365,9 @@ class Recorder {
       vector<double> x((size_t)N, 0.0);
       for (const auto& es : p.entries)
         for (size_t r = 0; r < es.size(); ++r) x[(size_t)es[r]] = (double)r;
-      rank = emit_val(m_, ti, OpKind::Extract, 0,
-                      {constant(Type::vec((int32_t)N, Elem::I32), x.data()), k},
-                      loop_ops);
+      rank =
+          emit_val(m_, ti, OpKind::Extract, 0,
+                   {constant(vec_type(N, Elem::I32), x.data()), k}, loop_ops);
     }
     std::map<std::pair<size_t, int32_t>, ValueId> col_val;
     const auto column = [&](size_t sh, const RecIn& in, vector<OpId>& ops) {
@@ -1487,6 +1490,7 @@ class Recorder {
             continue;
           }
           vector<ValueId> ys;
+          ys.reserve((size_t)o.n_out);
           for (int j = 0; j < o.n_out; ++j)
             ys.push_back(add_value(m_, m_.type(m_.out(o, j))));
           uint32_t aux = o.aux;
@@ -1529,6 +1533,7 @@ class Recorder {
                       : self(self, pos + 1, slot_vals, arm_ops);
       });
       vector<ValueId> ys;
+      ys.reserve(slot_vals.size());
       for (ValueId v : slot_vals) ys.push_back(add_value(m_, m_.type(v)));
       const OpId br = add_op(m_, OpKind::If, 0, {c}, ys);
       m_.set_op_region(br, rr, 2);
@@ -1970,10 +1975,9 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
       // loop.
       for (const auto& usr : alias.uses_of(u)) {
         if (!in_body_op(usr.first) || usr.first == use_oi ||
-            (usr.first.v < replace.size() && replace[usr.first.v].valid()))
-          continue;
-        if (I.op_region[usr.first.v] == body &&
-            I.op_pos[usr.first.v] > I.op_pos[use_oi.v])
+            (usr.first.v < replace.size() && replace[usr.first.v].valid()) ||
+            (I.op_region[usr.first.v] == body &&
+             I.op_pos[usr.first.v] > I.op_pos[use_oi.v]))
           continue;
         return false;
       }
@@ -2020,7 +2024,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     const int64_t L = len(m, y);
     if (L < 2 || T > INT32_MAX / L || m.type(y).rank != 1 || !f64(m, y))
       continue;
-    if (op.kind == OpKind::Gather && op.law == kGatherRun && op.n_in == 2) {
+    if (is_gather2(op) && op.law == kGatherRun) {
       const ValueId x = m.in(op, 0);
       int64_t s0 = 0;
       if (!invariant(x) || !f64(m, x) || m.type(x).rank != 1 ||
@@ -2052,15 +2056,6 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     };
     const Slice* first = nullptr;
     bool ok = true;
-    for (int k = 0; ok && k < op.n_in; ++k) {
-      const ValueId u = m.in(op, k);
-      if (const Slice* sl = slice_of_len(u)) {
-        if (!first) first = sl;
-        continue;
-      }
-      ok = scalars_ok && len(m, u) == 1 && f64(m, u);
-    }
-    if (!ok || !first) continue;
     // Phase 1: validate every slice and scalar operand and check kernel
     // rebinding before mutating Module.
     vector<ActiveScalar> active_scalars((size_t)op.n_in);
@@ -2069,9 +2064,12 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     for (int k = 0; ok && k < op.n_in; ++k) {
       const ValueId u = m.in(op, k);
       if (const Slice* sl = slice_of_len(u)) {
+        if (!first) first = sl;
         if (I.act(u)) ok = check_active_slice(oi, u, *sl, L);
         continue;
       }
+      ok = scalars_ok && len(m, u) == 1 && f64(m, u);
+      if (!ok) break;
       if (!I.act(u)) {
         ok = can_outside(can_outside, u, 0);
       } else {
@@ -2086,8 +2084,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
         ok = ok &&
              new_cells.insert({alias.find(as.base), as.flat_idx}).second &&
              as.flat_idx >= 0 && as.flat_idx < base_len &&
-             as.flat_idx <= INT32_MAX && fits_i32(base_len) && T <= INT32_MAX &&
-             L <= INT32_MAX &&
+             as.flat_idx <= INT32_MAX && fits_i32(base_len) &&
              bind_kernel_site(OP_GATHER, /*variant=*/2, {base_len}, total_len,
                               {(int32_t)as.flat_idx, (int32_t)T, (int32_t)L,
                                (as.grouped ? 1 : 0) | (pairwise ? 2 : 0)},
@@ -2098,7 +2095,7 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
         }
       }
     }
-    if (!ok) continue;
+    if (!ok || !first) continue;
     // Phase 2: commit — guaranteed to succeed.
     vector<ValueId> ins;
     ins.reserve((size_t)op.n_in);
@@ -2129,9 +2126,8 @@ int hoist_trip_slices(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
   }
   if (!n) return 0;
   vector<OpId>& bops = m.region(body).ops;
-  for (OpId& oi : bops) {
+  for (OpId& oi : bops)
     if (oi.v < replace.size() && replace[oi.v].valid()) oi = replace[oi.v];
-  }
   prepend_ops(m, body, body_prefix);
   vector<OpId>& pops = m.region(I.op_region[for_oi.v]).ops;
   pops.insert(pops.begin() + (ptrdiff_t)I.op_pos[for_oi.v], before.begin(),
@@ -2157,8 +2153,8 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
   const RegionId body = fo.region_id(0);
   const Region& R = m.region(body);
   if (R.args.size() != 2 || R.ops.empty()) return 0;
-  const Op yi = m.op(R.ops.back());
-  if (yi.kind != OpKind::Yield || yi.n_in != 1) return 0;
+  const std::optional<Op> yi = yield_of(m, R);
+  if (!yi || yi->n_in != 1) return 0;
   const ValueId x = R.args[1], init = m.in(fo, 2), out = m.out(fo, 0);
   const Type xt = m.type(x);
   if (!f64(m, x)) return 0;
@@ -2240,7 +2236,7 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
     if (!ok) return 0;
     moved[m.out(op, 0).v] = 1;
   }
-  if (!moved_value(m.in(yi, 0))) return 0;
+  if (!moved_value(m.in(*yi, 0))) return 0;
   for (ValueId v : sources)
     if (data_read[v.v]) return 0;
   int64_t total = 0;
@@ -2377,6 +2373,11 @@ int gather_copy_loop(Module& m, uint32_t fn_idx, OpId for_oi, const FnInfo& I,
 int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
   const FnInfo I = analyze(m, fn_idx, /*activity=*/true);
   const AliasClasses alias = build_alias_classes(m, fn_idx, I);
+  auto read_i32_at = [&](size_t off, int32_t* out_v) {
+    if (off >= m.pool.size() || !is_int_double(m.pool[off])) return false;
+    const auto n = narrow<int32_t>(m.pool[off]);
+    return n && (*out_v = *n, true);
+  };
   const auto const_gather_indices = [&](const Op& g, int64_t src_len,
                                         vector<int32_t>* out) -> bool {
     if (!is_gather2(g)) return false;
@@ -2387,11 +2388,10 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
     if (!idx_def.valid() || m.op(idx_def).kind != OpKind::Const) return false;
     const Op co = m.op(idx_def);
     if (g.law & kGatherRun) {
-      if (len(m, idx_v) != 1 || co.aux >= m.pool.size()) return false;
-      const double s = m.pool[co.aux];
-      if (!is_int_double(s) || !narrow<int32_t>(s)) return false;
-      const int64_t s0 = (int64_t)s;
-      if (s0 < 0 || out_len > src_len - s0) return false;
+      int32_t s0 = 0;
+      if (len(m, idx_v) != 1 || !read_i32_at(co.aux, &s0) || s0 < 0 ||
+          out_len > src_len - s0)
+        return false;
       out->resize((size_t)out_len);
       for (int64_t k = 0; k < out_len; ++k)
         (*out)[(size_t)k] = (int32_t)(s0 + k);
@@ -2402,11 +2402,10 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
       return false;
     out->resize((size_t)out_len);
     for (int64_t k = 0; k < out_len; ++k) {
-      const double v = m.pool[co.aux + (size_t)k];
-      if (!is_int_double(v) || !narrow<int32_t>(v) || v < 0 ||
-          v >= (double)src_len)
+      int32_t e = 0;
+      if (!read_i32_at(co.aux + (size_t)k, &e) || e < 0 || e >= src_len)
         return false;
-      (*out)[(size_t)k] = (int32_t)v;
+      (*out)[(size_t)k] = e;
     }
     return true;
   };
@@ -2476,11 +2475,11 @@ int fuse_const_gathers(Module& m, uint32_t fn_idx, int64_t* rem_doubles) {
     bool place_at_g1 = false;
     if (active_default) {
       if (!is_injective(idx1) || !is_injective(idx2)) continue;
-      if (I.op_region[g1_id.v] != I.op_region[oi.v]) continue;
-      bool hops_same_region = true;
-      for (OpId h : hop_ops)
-        if (I.op_region[h.v] != I.op_region[oi.v]) hops_same_region = false;
-      if (!hops_same_region) continue;
+      if (I.op_region[g1_id.v] != I.op_region[oi.v] ||
+          std::any_of(hop_ops.begin(), hop_ops.end(), [&](OpId h) {
+            return I.op_region[h.v] != I.op_region[oi.v];
+          }))
+        continue;
       // Proof A: sole-use intermediate alias classes -> place fused Gather at
       // g1's exact position (preserving x_bar accumulation order even if x has
       // other consumers).
@@ -2890,10 +2889,10 @@ LoopDataEvalSummary LoopDataSliceEvaluator::eval_scalar_summary(
     ValueId root, RegionId body_r, ValueId iv, int64_t lo, int64_t N) {
   LoopDataEvalSummary res;
   LoopDataSlice slice;
-  if (!prepare_slice(*this, {root}, body_r, iv, N, false, &slice, budget_,
-                     [this](const vector<OpId>& ops, int64_t c) {
-                       return check_and_eval_outer(ops, c);
-                     }))
+  const auto eo = [this](const vector<OpId>& ops, int64_t c) {
+    return check_and_eval_outer(ops, c);
+  };
+  if (!prepare_slice(*this, {root}, body_r, iv, N, false, &slice, budget_, eo))
     return res;
   FoldEvaluator& fe = ensure_ev();
 
@@ -2944,10 +2943,10 @@ bool LoopDataSliceEvaluator::eval_any_conjunction(const vector<ValueId>& roots,
                                                   bool* any_true) {
   *any_true = false;
   LoopDataSlice slice;
-  if (!prepare_slice(*this, roots, body_r, iv, N, false, &slice, budget_,
-                     [this](const vector<OpId>& ops, int64_t c) {
-                       return check_and_eval_outer(ops, c);
-                     }))
+  const auto eo = [this](const vector<OpId>& ops, int64_t c) {
+    return check_and_eval_outer(ops, c);
+  };
+  if (!prepare_slice(*this, roots, body_r, iv, N, false, &slice, budget_, eo))
     return false;
   FoldEvaluator& fe = ensure_ev();
   for (int64_t t = 0; t < N; ++t) {
@@ -2973,10 +2972,10 @@ bool LoopDataSliceEvaluator::eval_partition(ValueId cond, RegionId body_r,
   idx_true->clear();
   idx_false->clear();
   LoopDataSlice slice;
-  if (!prepare_slice(*this, {cond}, body_r, iv, N, true, &slice, budget_,
-                     [this](const vector<OpId>& ops, int64_t c) {
-                       return check_and_eval_outer(ops, c);
-                     }))
+  const auto eo = [this](const vector<OpId>& ops, int64_t c) {
+    return check_and_eval_outer(ops, c);
+  };
+  if (!prepare_slice(*this, {cond}, body_r, iv, N, true, &slice, budget_, eo))
     return false;
   FoldEvaluator& fe = ensure_ev();
   idx_true->reserve((size_t)N);
@@ -3169,12 +3168,9 @@ class LoopDataHoistAndSpec {
     if (pv->uniform) return pv;
     if (!sc.inherit_nonuniform) return nullptr;
     // Project parent non-uniform entry along sc.parent_map.
-    ValEntry proj;
-    proj.heavy_count = pv->heavy_count;
-    proj.elem_len = pv->elem_len;
-    proj.iv_deps = pv->iv_deps;
-    proj.cone_cost = pv->cone_cost;
-    proj.data.resize((size_t)(sc.T * pv->elem_len));
+    ValEntry proj{false,         pv->heavy_count,
+                  pv->elem_len,  pv->iv_deps,
+                  pv->cone_cost, vector<double>((size_t)(sc.T * pv->elem_len))};
     for (int64_t t = 0; t < sc.T; ++t) {
       const int32_t pt = sc.parent_map[(size_t)t];
       std::copy_n(pv->data.data() + (int64_t)pt * pv->elem_len, pv->elem_len,
@@ -3473,6 +3469,19 @@ class LoopDataHoistAndSpec {
            outs_uniform;
   }
 
+  ValEntry& finalize_entry(ValueId y, ValEntry ve, int64_t n_eval, Scope& sc,
+                           vector<double>& uval, bool* all_uniform,
+                           bool* all_valid) const {
+    if (collapse_if_uniform(ve, n_eval)) {
+      if (!valid_const_elements(m_.type(y).elem, ve.data.data(), ve.elem_len))
+        *all_valid = false;
+      uval = ve.data;
+    } else {
+      *all_uniform = false;
+    }
+    return sc.local_vals.insert_or_assign(y.v, std::move(ve)).first->second;
+  }
+
   bool record_eval_outputs(OpId oi, const Op& op, RegionId r,
                            vector<vector<double>>& out_bufs, int64_t n_eval,
                            int heavy, uint64_t deps, int cone, Scope& sc,
@@ -3481,23 +3490,13 @@ class LoopDataHoistAndSpec {
     vector<vector<double>> uvals((size_t)op.n_out);
     for (int j = 0; j < op.n_out; ++j) {
       const ValueId y = m_.out(op, j);
-      const int64_t L = len(m_, y);
-      ValEntry ve;
-      ve.elem_len = L;
-      ve.data = std::move(out_bufs[(size_t)j]);
-      if (collapse_if_uniform(ve, n_eval)) {
-        if (!valid_const_elements(m_.type(y).elem, ve.data.data(), L))
-          all_valid = false;
-        uvals[(size_t)j] = ve.data;
-      } else {
-        all_uniform = false;
-        ve.heavy_count = heavy;
-        ve.iv_deps = deps;
-        ve.cone_cost = cone;
-      }
-      auto [it, _] = sc.local_vals.emplace(y.v, std::move(ve));
-      if (!it->second.uniform && op.n_out == 1)
-        try_record_table_cand(oi, op, r, it->second, sc);
+      ValEntry ve{false, heavy, len(m_, y),
+                  deps,  cone,  std::move(out_bufs[(size_t)j])};
+      const ValEntry& stored =
+          finalize_entry(y, std::move(ve), n_eval, sc, uvals[(size_t)j],
+                         &all_uniform, &all_valid);
+      if (!stored.uniform && op.n_out == 1)
+        try_record_table_cand(oi, op, r, stored, sc);
     }
     if (all_uniform_out) *all_uniform_out = all_uniform;
     if (all_uniform && all_valid) {
@@ -3605,14 +3604,8 @@ class LoopDataHoistAndSpec {
       };
       scatter(then_idx, vt);
       scatter(else_idx, ve);
-      if (collapse_if_uniform(merged, sc.T)) {
-        if (!valid_const_elements(m_.type(out_v).elem, merged.data.data(), L))
-          all_outs_valid = false;
-        uvals[(size_t)j] = merged.data;
-      } else {
-        all_outs_uniform = false;
-      }
-      sc.local_vals[out_v.v] = std::move(merged);
+      finalize_entry(out_v, std::move(merged), sc.T, sc, uvals[(size_t)j],
+                     &all_outs_uniform, &all_outs_valid);
     }
     if (all_outs_uniform && all_outs_valid) {
       add_uniform_fold(oi.v, std::move(uvals));
@@ -3721,6 +3714,9 @@ class LoopDataHoistAndSpec {
 
   void walk_for(OpId oi, const Op& op, RegionId r, Scope& sc) {
     if ((op.law & kForReverse) || op.n_regions != 1) return;
+    int64_t lo = 0, hi = 0, trip = -1;
+    const bool has_bounds = uniform_for_bounds(
+        lookup(m_.in(op, 0), sc), lookup(m_.in(op, 1), sc), &lo, &hi, &trip);
 
     // Subcase 1: Entire For loop is a pure Stage::Data (or data-only check)
     // subtree!
@@ -3740,13 +3736,9 @@ class LoopDataHoistAndSpec {
       // per output rather than an N-element table, so lift the 4096 trip cap.
       const bool o1_space =
           reads.all_uniform && (op.n_out == 0 || all_scalar_outs);
-      int64_t lo_i = 0, hi_i = 0, known_trip = -1;
-      uniform_for_bounds(lookup(m_.in(op, 0), sc), lookup(m_.in(op, 1), sc),
-                         &lo_i, &hi_i, &known_trip);
       const bool trip_within_cap =
-          known_trip < 0 ||
-          known_trip <= (o1_space ? budget_->max_zero_table_trips
-                                  : budget_->max_1d_tuples);
+          trip < 0 || trip <= (o1_space ? budget_->max_zero_table_trips
+                                        : budget_->max_1d_tuples);
       if (all_known && trip_within_cap &&
           (reads.all_uniform || sc.T * sum_out <= 65536)) {
         const int64_t n_eval = reads.all_uniform ? 1 : sc.T;
@@ -3768,17 +3760,13 @@ class LoopDataHoistAndSpec {
     }
 
     // Subcase 2: Check whether loop bounds are uniform constants.
-    const ValueId lo_v = m_.in(op, 0), hi_v = m_.in(op, 1);
-    const ValEntry* lo_e = lookup(lo_v, sc);
-    const ValEntry* hi_e = lookup(hi_v, sc);
     maybe_replace_uniform_operands(oi, op, sc);
 
     const RegionId body_r = op.region_id(0);
     const Region& body = m_.region(body_r);
     const std::optional<Op> yop = yield_of(m_, body);
 
-    int64_t lo = 0, hi = 0, trip = 0;
-    if (uniform_for_bounds(lo_e, hi_e, &lo, &hi, &trip)) {
+    if (has_bounds) {
       if (trip == 0) {
         for (int j = 0; j < op.n_out; ++j) {
           const ValEntry* iv = lookup(m_.in(op, 2 + j), sc);
@@ -4274,20 +4262,18 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
       if (budget.eval_exhausted()) break;
       const Op loop = m.op(li);
       int64_t lo = 0, hi = -1;
-      if (loop.kind != OpKind::For ||
+      if (!const_fwd_for(m, I, li, &lo, &hi) || !fits_i32(lo) ||
+          !fits_i32(hi) ||
           (loop.n_out != 0 && loop.n_out != 1 && loop.n_out != 2) ||
-          (loop.law & (kForReverse | kLoopPushTrip)) != 0 ||
-          loop.n_regions != 1 || !for_bounds(m, I, loop, &lo, &hi) || hi < lo ||
-          !fits_i32(lo) || !fits_i32(hi))
+          (loop.law & kLoopPushTrip) != 0)
         continue;
       const int64_t N = hi - lo + 1;
       if (N < 1 || N > kMaxTrips) continue;
 
       const RegionId body_r = loop.region_id(0);
       const Region& body = m.region(body_r);
-      if (body.ops.empty()) continue;
-      const Op y_op = m.op(body.ops.back());
-      if (y_op.kind != OpKind::Yield) continue;
+      const std::optional<Op> y_op = yield_of(m, body);
+      if (!y_op) continue;
 
       const bool is_carried_add = (loop.n_out == 1 || loop.n_out == 2);
       const bool is_twosum_carried = (loop.n_out == 2);
@@ -4297,13 +4283,13 @@ int partition_data_select_loops_once(Module& m, uint32_t fn_idx,
       ValueId yield_val{};
       ValueId yield_comp{};
       if (loop.n_out == 0) {
-        if (body.args.size() != 1 || y_op.n_in != 0) continue;
+        if (body.args.size() != 1 || y_op->n_in != 0) continue;
       } else if (loop.n_out == 1) {
-        if (body.args.size() != 2 || y_op.n_in != 1) continue;
+        if (body.args.size() != 2 || y_op->n_in != 1) continue;
         acc_v = body.args[1];
         if (len(m, acc_v) != 1 || !f64(m, acc_v) || I.n_uses(acc_v) != 1)
           continue;
-        yield_val = m.in(y_op, 0);
+        yield_val = m.in(*y_op, 0);
         const OpId add_oi = I.def(yield_val);
         if (!add_oi.valid() || I.region_of(yield_val) != body_r) continue;
         const Op add_op = m.op(add_oi);

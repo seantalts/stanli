@@ -52,22 +52,20 @@ struct SmallIdMap {
   [[gnu::noinline]] ~SmallIdMap() = default;
 
   [[gnu::noinline]] void ensure_dense(uint32_t k) {
-    if (!dense) {
-      uint32_t max_id = k;
-      for (const auto& kv : flat)
-        if (kv.first > max_id) max_id = kv.first;
-      present.assign(static_cast<size_t>(max_id) + 1, 0);
+    const bool was_dense = dense;
+    uint32_t max_id = k;
+    if (!was_dense)
+      for (const auto& kv : flat) max_id = std::max(max_id, kv.first);
+    if (!was_dense || k >= present.size()) {
+      present.resize(static_cast<size_t>(max_id) + 1, 0);
       vals.resize(static_cast<size_t>(max_id) + 1);
+    }
+    if (!was_dense) {
       for (const auto& kv : flat) {
         present[kv.first] = 1;
         vals[kv.first] = kv.second;
       }
       dense = true;
-      return;
-    }
-    if (k >= present.size()) {
-      present.resize(static_cast<size_t>(k) + 1, 0);
-      vals.resize(static_cast<size_t>(k) + 1);
     }
   }
 
@@ -120,52 +118,17 @@ struct SmallIdMap {
   return pass_detail::add_value(m, t);
 }
 
-[[gnu::noinline]] OpId rp_add_op_span(Module& m, OpKind kind, uint16_t sub,
-                                      const ValueId* ins, size_t n_in,
-                                      const ValueId* outs, size_t n_out,
-                                      uint32_t aux = 0, uint8_t law = 0,
-                                      uint8_t flags = 0) {
-  Op op;
-  op.kind = kind;
-  op.sub = sub;
-  op.law = law;
-  op.flags = flags;
-  op.aux = aux;
-  op.n_in = (uint16_t)n_in;
-  op.n_out = (uint16_t)n_out;
-  op.first_in = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), ins, ins + n_in);
-  op.first_out = (uint32_t)m.operands.size();
-  m.operands.insert(m.operands.end(), outs, outs + n_out);
-  return m.add_op(op);
-}
-
 [[gnu::noinline]] OpId rp_add_op(Module& m, OpKind kind, uint16_t sub,
                                  std::initializer_list<ValueId> ins,
                                  std::initializer_list<ValueId> outs,
                                  uint32_t aux = 0, uint8_t law = 0,
                                  uint8_t flags = 0) {
-  return rp_add_op_span(m, kind, sub, ins.begin(), ins.size(), outs.begin(),
-                        outs.size(), aux, law, flags);
-}
-
-[[gnu::noinline]] OpId rp_add_op_vec(Module& m, OpKind kind, uint16_t sub,
-                                     const std::vector<ValueId>& ins,
-                                     const std::vector<ValueId>& outs,
-                                     uint32_t aux = 0, uint8_t law = 0,
-                                     uint8_t flags = 0) {
-  return rp_add_op_span(m, kind, sub, ins.data(), ins.size(), outs.data(),
-                        outs.size(), aux, law, flags);
+  return pass_detail::add_op(m, kind, sub, ins, outs, aux, law, flags);
 }
 
 [[gnu::noinline]] std::pair<OpId, ValueId> rp_new_const(Module& m, Type t,
                                                         const double* x) {
-  t.flags = kData;
-  const ValueId y = rp_add_value(m, t);
-  const uint32_t at = (uint32_t)m.pool.size();
-  const std::vector<double> tmp(x, x + m.type(y).size());
-  m.pool.insert(m.pool.end(), tmp.begin(), tmp.end());
-  return {rp_add_op_span(m, OpKind::Const, 0, nullptr, 0, &y, 1, at), y};
+  return pass_detail::new_const(m, t, x);
 }
 
 [[gnu::noinline]] uint32_t rp_push_site(Module& m, KernelSite s) {
@@ -270,16 +233,32 @@ bool is_row_major_transpose_gather(const Module& m, const FnInfo& I, OpId oi,
   return true;
 }
 
+template <class T>
+bool in_list(T v, std::initializer_list<T> list) {
+  return std::find(list.begin(), list.end(), v) != list.end();
+}
+
+struct MatmulDims {
+  int64_t n, ca, cb;
+  bool is_gemm;
+};
+MatmulDims matmul_dims(const KernelSite& s) {
+  const bool g = s.opcode == OP_GEMM;
+  return {s.idata[0], s.idata[1], g ? s.idata[2] : 1, g};
+}
+
+int64_t panel_cols(const Type& t, int64_t N) {
+  const int64_t sz = t.size();
+  if (sz <= 0 || sz % N != 0) return 0;
+  if (t.rank == 2 && t.dims[0] != N) return 0;
+  return sz / N;
+}
+
 bool is_pure_panel_elemwise(const Op& op) {
-  if (op.n_regions != 0 || op.n_out != 1 || (op.flags & kMayThrow) != 0)
-    return false;
-  static constexpr OpKind kKinds[] = {
-      OpKind::Unary, OpKind::Binary,  OpKind::Ternary,
-      OpKind::Cmp,   OpKind::Select,  OpKind::Cast,
-      OpKind::Copy,  OpKind::Reshape, OpKind::Broadcast};
-  for (OpKind k : kKinds)
-    if (op.kind == k) return true;
-  return false;
+  return op.n_regions == 0 && op.n_out == 1 && (op.flags & kMayThrow) == 0 &&
+         in_list(op.kind, {OpKind::Unary, OpKind::Binary, OpKind::Ternary,
+                           OpKind::Cmp, OpKind::Select, OpKind::Cast,
+                           OpKind::Copy, OpKind::Reshape, OpKind::Broadcast});
 }
 
 // Matches a literal `For(lo, hi)` consumer loop whose body extracts y[r],
@@ -405,13 +384,10 @@ bool is_scalar_target_density(const Module& m, const Op& op) {
 }
 
 bool is_nonthrowing_panel_kernel(const KernelSite& s) {
-  if (!is_plain_site(s)) return false;
-  static constexpr uint16_t kOps[] = {
-      OP_GEMM,   OP_MATVEC, OP_DOT, OP_TANHV, OP_INV_LOGIT, OP_NEG, OP_EXPV,
-      OP_SQUARE, OP_ABS,    OP_ADD, OP_SUB,   OP_MUL,       OP_DIV};
-  for (uint16_t op : kOps)
-    if (s.opcode == op) return true;
-  return false;
+  return is_plain_site(s) &&
+         in_list<uint16_t>(s.opcode, {OP_GEMM, OP_MATVEC, OP_DOT, OP_TANHV,
+                                      OP_INV_LOGIT, OP_NEG, OP_EXPV, OP_SQUARE,
+                                      OP_ABS, OP_ADD, OP_SUB, OP_MUL, OP_DIV});
 }
 
 template <class Pred>
@@ -513,10 +489,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   if (!is_fwd_call(aop, 2)) return false;
   const KernelSite& as = m.sites[aop.aux];
   if (!is_matmul_site(as)) return false;
-  const bool is_gemm = as.opcode == OP_GEMM;
-  const int64_t N = as.idata[0];
-  const int64_t ca = as.idata[1];
-  const int64_t cb = is_gemm ? as.idata[2] : 1;
+  const MatmulDims ad = matmul_dims(as);
+  const int64_t N = ad.n, ca = ad.ca, cb = ad.cb;
   if (N <= 0 || ca <= 0 || cb <= 0) return false;
   if (m.type(m.in(aop, 0)).size() != N * ca ||
       m.type(m.in(aop, 1)).size() != ca * cb ||
@@ -538,9 +512,12 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   std::vector<std::pair<OpId, ValueId>> scalar_muls;
   OpId target_add_sink{};
 
-  auto sink_op = [&](OpId uoi, ValueId uo, int64_t cols) {
+  auto record_sunk = [&](OpId uoi) {
     plan.sunk_ops.push_back(uoi);
     plan.sunk_op_set.insert(uoi.v);
+  };
+  auto sink_op = [&](OpId uoi, ValueId uo, int64_t cols) {
+    record_sunk(uoi);
     if (cols > 0) {
       plan.sunk_cols.set(uo.v, cols);
       total_cols += cols;
@@ -617,14 +594,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         const ValueId uo = m.out(uop, 0);
         const Type& ut = m.type(uo);
         if (ut.elem != Elem::F64) return false;
-        int64_t u_cols = 0;
-        if (ut.rank == 1 && ut.dims[0] == N)
-          u_cols = 1;
-        else if (ut.rank == 2 && ut.dims[0] == N && ut.dims[1] > 0)
-          u_cols = ut.dims[1];
-        else if (ut.rank == 1 && ut.dims[0] == N * v_cols)
-          u_cols = v_cols;
-        else
+        const int64_t u_cols = panel_cols(ut, N);
+        if (ut.rank < 1 || ut.rank > 2 || u_cols == 0 ||
+            (ut.rank == 1 && u_cols != 1 && u_cols != v_cols))
           return false;
         // Check all inputs are either scalar, sunk N-row with matching shape,
         // or external N-row with matching shape (to be sliced).
@@ -643,18 +615,16 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
       if (uop.kind == OpKind::Concat && uop.n_out == 1 && uop.n_in >= 2) {
         const ValueId uo = m.out(uop, 0);
         const Type& ut = m.type(uo);
-        if (ut.elem != Elem::F64 || ut.size() % N != 0 || ut.size() <= 0)
-          return false;
+        const int64_t ut_cols = panel_cols(ut, N);
+        if (ut.elem != Elem::F64 || ut_cols == 0) return false;
         int64_t sum_c = 0;
         for (int k = 0; k < uop.n_in; ++k) {
           const Type& it = m.type(m.in(uop, k));
-          if (it.elem != Elem::F64 || it.size() <= 0 || it.size() % N != 0)
-            return false;
-          if (it.rank == 2 && it.dims[0] != N) return false;
-          sum_c += it.size() / N;
+          const int64_t ic = panel_cols(it, N);
+          if (it.elem != Elem::F64 || ic == 0) return false;
+          sum_c += ic;
         }
-        if (sum_c != ut.size() / N) return false;
-        if (ut.rank == 2 && ut.dims[0] != N) return false;
+        if (sum_c != ut_cols) return false;
         sink_op(uoi, uo, sum_c);
         continue;
       }
@@ -665,8 +635,8 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
         if (is_matmul_site(us, N)) {
           const ValueId rhs = m.in(uop, 1);
           if (plan.sunk_cols.contains(rhs.v)) return false;
-          const int64_t uc = us.opcode == OP_GEMM ? us.idata[2] : 1;
-          const int64_t ca_u = us.idata[1];
+          const auto [un, ca_u, uc, u_gemm] = matmul_dims(us);
+          (void)un, (void)u_gemm;
           const ValueId uo = m.out(uop, 0);
           if (ca_u != v_cols || uc <= 0 || m.type(uo).size() != N * uc)
             return false;
@@ -690,8 +660,7 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
           return false;
         const ValueId c_out = m.out(cop, 0);
         if (m.type(c_out).size() != 1) return false;
-        plan.sunk_ops.push_back(uoi);
-        plan.sunk_op_set.insert(uoi.v);
+        record_sunk(uoi);
         plan.cat_transpose_src.set(g_out.v, v.v);
         plan.cat_ops.insert(cat_oi.v);
         sink_op(cat_oi, c_out, 0);
@@ -749,8 +718,6 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
   // operand depends on a sunk value (e.g. dot_self(-v) * dot_self(exp(v))).
   for (const auto& [mul_oi, other] : scalar_muls) {
     (void)mul_oi;
-    if (plan.sunk_cols.contains(other.v) || scalar_sunk_vals.contains(other.v))
-      return false;
     std::vector<ValueId> bwork{other};
     SmallIdMap seen;
     while (!bwork.empty()) {
@@ -828,10 +795,9 @@ bool build_plan(const Module& m, uint32_t fn_idx, const FnInfo& I,
 
 Type panel_type(const Type& orig, int64_t N, int64_t rows) {
   Type t = orig;
-  if ((t.rank == 1 || t.rank == 2) && t.dims[0] == N)
-    t.dims[0] = rows;
-  else if (t.rank == 1 && t.dims[0] % N == 0)
-    t.dims[0] = rows * (t.dims[0] / N);
+  if (t.rank >= 1 && t.rank <= 2)
+    if (const int64_t c = panel_cols(t, N); c > 0)
+      t.dims[0] = (t.rank == 2) ? rows : rows * c;
   return t;
 }
 
@@ -849,9 +815,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     if (const uint64_t* p = sliced_ext.find(orig.v))
       return ValueId{static_cast<uint32_t>(*p)};
     const Type ot = m.type(orig);
-    const int64_t c = (ot.rank == 2 && ot.dims[0] == plan.N)
-                          ? ot.dims[1]
-                          : ot.size() / plan.N;
+    const int64_t c = panel_cols(ot, plan.N);
     const bool act = I.act(orig);
     const ValueId pv = rp_add_value(m, panel_type(ot, plan.N, rows));
     out_ops.push_back(
@@ -868,7 +832,7 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     if (const uint64_t* p = vmap.find(orig.v))
       return ValueId{static_cast<uint32_t>(*p)};
     if (m.type(orig).size() == 1) return orig;
-    if (m.type(orig).size() > 0 && m.type(orig).size() % plan.N == 0 &&
+    if (panel_cols(m.type(orig), plan.N) > 0 &&
         (m.type(orig).rank == 1 || m.type(orig).dims[0] == plan.N))
       return slice_ext(orig);
     return orig;
@@ -887,12 +851,9 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
     // Anchor OP_GEMM / OP_MATVEC -> zero-copy strided panel kernel.
     if (oi == plan.anchor) {
       const KernelSite as = m.sites[op.aux];
-      const bool is_gemm = as.opcode == OP_GEMM;
+      const auto [N, ca, cb, is_gemm] = matmul_dims(as);
       const ValueId X = m.in(op, 0);
       const ValueId B = m.in(op, 1);
-      const int64_t N = as.idata[0];
-      const int64_t ca = as.idata[1];
-      const int64_t cb = is_gemm ? as.idata[2] : 1;
       const bool act_x = I.act(X), act_b = I.act(B);
       const ValueId o_orig = m.out(op, 0);
       const ValueId o_new =
@@ -960,8 +921,8 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
 
       KernelSite ns;
       if (is_downstream_matmul) {
-        const bool is_gemm = orig_s.opcode == OP_GEMM;
-        const int64_t ca = orig_s.idata[1], cb = is_gemm ? orig_s.idata[2] : 1;
+        const auto [dn, ca, cb, is_gemm] = matmul_dims(orig_s);
+        (void)dn;
         ns = orig_s;
         ns.idata = is_gemm ? std::vector<int32_t>{(int32_t)rows, (int32_t)ca,
                                                   (int32_t)cb}
@@ -989,8 +950,8 @@ void emit_panel_ops(Module& m, const FnInfo& I, const PanelPlan& plan,
       for (int k = 0; k < op.n_in; ++k) ins.push_back(resolve_in(m.in(op, k)));
       o_new = make_panel_out(o_orig);
     }
-    out_ops.push_back(rp_add_op_vec(m, op.kind, op.sub, ins, {o_new}, op_aux,
-                                    op.law, op.flags));
+    out_ops.push_back(pass_detail::add_op(m, op.kind, op.sub, ins, {o_new},
+                                          op_aux, op.law, op.flags));
     vmap.set(o_orig.v, o_new.v);
   }
 
