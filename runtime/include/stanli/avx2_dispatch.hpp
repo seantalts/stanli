@@ -90,6 +90,10 @@ inline constexpr bool available() noexcept { return false; }
 
 #endif  // STANLI_AVX2_DISPATCH_ACTIVE
 
+// Linkable query reflecting whether the compiled runtime library uses AVX2
+// dispatch (unlike available(), which depends on TU-private compile flags).
+bool runtime_available() noexcept;
+
 }  // namespace avx2
 }  // namespace stanli
 

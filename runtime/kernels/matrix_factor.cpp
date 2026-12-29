@@ -20,6 +20,9 @@
 #include <stan/math/prim/fun/log_determinant.hpp>
 
 namespace stanli {
+namespace avx2 {
+bool runtime_available() noexcept { return available(); }
+}  // namespace avx2
 namespace {
 
 // ---- cholesky_decompose(A) ------------------------------------------------
