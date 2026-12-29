@@ -153,13 +153,9 @@ bool is_pure_single_out(const Op& op) {
 }
 
 bool is_uniform_const_bits(const double* p, int64_t n) {
-  uint64_t b0 = 0;
-  std::memcpy(&b0, p, sizeof b0);
-  for (int64_t j = 1; j < n; ++j) {
-    uint64_t bj = 0;
-    std::memcpy(&bj, p + j, sizeof bj);
-    if (bj != b0) return false;
-  }
+  const uint64_t b0 = bits_of(p[0]);
+  for (int64_t j = 1; j < n; ++j)
+    if (bits_of(p[j]) != b0) return false;
   return true;
 }
 
@@ -269,13 +265,8 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
     ++n;
   };
   const auto emit_const = [&](OpId old_op, ValueId y, double val) {
-    const int64_t ny = len(m, y);
-    if (ny == 1) {
-      emit_rep(old_op, const_op_for(m, y, &val));
-    } else {
-      const vector<double> fill((size_t)ny, val);
-      emit_rep(old_op, const_op_for(m, y, fill.data()));
-    }
+    const vector<double> fill((size_t)len(m, y), val);
+    emit_rep(old_op, const_op_for(m, y, fill.data()));
   };
   const auto emit_not = [&](OpId old_op, ValueId x, ValueId y) {
     emit_rep(old_op,
@@ -1287,14 +1278,9 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     vector<OpId> entry_consts;
     for (size_t c = 0; c < candidates.size(); ++c)
       if (ok[candidates[c].v]) emit_needed(c, entry_consts);
-    vector<RegionId> regions;
-    walk_regions(m, fn_body, [&](RegionId r) { regions.push_back(r); });
-    for (RegionId r : regions) {
-      vector<OpId>& ops = m.region(r).ops;
-      ops.erase(std::remove_if(ops.begin(), ops.end(),
-                               [&](OpId oi) { return ok[oi.v] != 0; }),
-                ops.end());
-    }
+    replace_ops_in_regions(m, fn_idx, [&](OpId oi, vector<OpId>& ops) {
+      if (!ok[oi.v]) ops.push_back(oi);
+    });
     if (!entry_consts.empty()) {
       vector<OpId>& eops = m.region(fn_body).ops;
       eops.insert(eops.begin(), entry_consts.begin(), entry_consts.end());
@@ -2250,7 +2236,7 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
   Remap rm;
   vector<std::pair<OpId, OpId>> inserts;
   vector<int64_t> uniq_k;
-  vector<std::pair<OpId, uint32_t>> use_slots;
+  vector<std::pair<OpId, int64_t>> use_slots;
   vector<ValueId> scalars;
   int n = 0;
 
@@ -2294,22 +2280,17 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
         break;
       }
       const auto it = std::find(uniq_k.begin(), uniq_k.end(), k);
-      const uint32_t slot = (uint32_t)(it - uniq_k.begin());
       if (it == uniq_k.end()) uniq_k.push_back(k);
-      use_slots.push_back({u_oi, slot});
+      use_slots.push_back({u_oi, k});
     }
     if (!all_ok || (uniq_k.size() > 4 && (int64_t)uniq_k.size() * 2 > len_y))
       continue;
     // Emit in ascending lane order so reverse AD accumulates in descending
     // lane order (matching AdjAccum::Scatter with kDescending for Gather).
-    if (uniq_k.size() > 1) {
-      std::sort(uniq_k.begin(), uniq_k.end());
-      for (auto& [u_oi, slot] : use_slots) {
-        const int64_t k = const_flat_index(m, I, m.op(u_oi), 1, 1, yt);
-        slot = (uint32_t)(std::lower_bound(uniq_k.begin(), uniq_k.end(), k) -
-                          uniq_k.begin());
-      }
-    }
+    if (uniq_k.size() > 1) std::sort(uniq_k.begin(), uniq_k.end());
+    for (auto& [u_oi, slot] : use_slots)
+      slot =
+          std::lower_bound(uniq_k.begin(), uniq_k.end(), slot) - uniq_k.begin();
 
     const Type skt = scalar_with_flags(yt.elem, yt.flags);
     scalars.clear();

@@ -173,24 +173,6 @@ inline bool lp_is_heavy_op(const Op& op) {
           binary_is_heavy(static_cast<BinaryOp>(op.sub)));
 }
 
-bool lp_fresh_producer_body_ok(const Module& m, const vector<OpId>& ops,
-                               OpId skip1, OpId skip2, bool* has_heavy) {
-  *has_heavy = false;
-  for (OpId boi : ops) {
-    if (boi == skip1 || boi == skip2) continue;
-    const Op bop = m.op(boi);
-    if (is_control(bop.kind) || bop.kind == OpKind::CallKernel ||
-        bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
-        bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
-        bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
-        bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0 ||
-        op_can_ever_throw(m, bop) || calls_checked_math(bop))
-      return false;
-    if (lp_is_heavy_op(bop)) *has_heavy = true;
-  }
-  return true;
-}
-
 struct ValSpan {
   const ValueId* p = nullptr;
   size_t n = 0;
@@ -222,16 +204,11 @@ struct ValSpan {
   return m.add_op(op);
 }
 [[gnu::noinline]] OpId lp_const_op_for(Module& m, ValueId y, const double* x) {
-  const uint32_t at = (uint32_t)m.pool.size();
-  const std::vector<double> tmp(x, x + m.type(y).size());
-  m.pool.insert(m.pool.end(), tmp.begin(), tmp.end());
-  return lp_add_op(m, OpKind::Const, 0, {}, {&y, 1}, at);
+  return const_op_for(m, y, x);
 }
 [[gnu::noinline]] std::pair<OpId, ValueId> lp_new_const(Module& m, Type t,
                                                         const double* x) {
-  t.flags = kData;
-  const ValueId y = lp_add_value(m, t);
-  return {lp_const_op_for(m, y, x), y};
+  return new_const(m, t, x);
 }
 [[gnu::noinline]] uint32_t lp_push_site(Module& m, KernelSite s) {
   const uint32_t id = (uint32_t)m.sites.size();
@@ -254,23 +231,14 @@ inline bool lp_is_uniform_const(const double* p, int64_t n) {
   return std::all_of(p, p + n, [&](double x) { return x == p[0]; });
 }
 inline bool lp_eval_cmp(CmpOp op, double u, double w, bool* ok) {
-  switch (op) {
-    case CmpOp::Lt:
-      return u < w;
-    case CmpOp::Le:
-      return u <= w;
-    case CmpOp::Gt:
-      return u > w;
-    case CmpOp::Ge:
-      return u >= w;
-    case CmpOp::Eq:
-      return u == w;
-    case CmpOp::Ne:
-      return u != w;
-    default:
-      *ok = false;
-      return false;
-  }
+  if (op == CmpOp::Lt) return u < w;
+  if (op == CmpOp::Le) return u <= w;
+  if (op == CmpOp::Gt) return u > w;
+  if (op == CmpOp::Ge) return u >= w;
+  if (op == CmpOp::Eq) return u == w;
+  if (op == CmpOp::Ne) return u != w;
+  *ok = false;
+  return false;
 }
 [[gnu::noinline]] vector<ValueId> lp_new_outs_like(Module& m, const Op& loop) {
   vector<ValueId> out;
@@ -278,14 +246,6 @@ inline bool lp_eval_cmp(CmpOp op, double u, double w, bool* ok) {
   for (int k = 0; k < loop.n_out; ++k)
     out.push_back(lp_add_value(m, m.type(m.out(loop, k))));
   return out;
-}
-[[gnu::noinline]] void lp_replace_op_seq(Module& m, RegionId r, OpId target,
-                                         const vector<OpId>& repl) {
-  vector<OpId>& ops = m.region(r).ops;
-  const auto at = std::find(ops.begin(), ops.end(), target);
-  const auto pos = at - ops.begin();
-  ops.erase(at);
-  ops.insert(ops.begin() + pos, repl.begin(), repl.end());
 }
 [[gnu::noinline]] ValueId lp_emit_val_op(Module& m, std::vector<OpId>& out,
                                          OpKind kind, uint16_t sub, ValSpan ins,
@@ -485,20 +445,6 @@ bool lp_match_sum_acc(const Module& m, const FnInfo& I, RegionId body_r,
   *out_lane = lane;
   return true;
 }
-bool lp_is_fresh_insert_yield(const Module& m, const FnInfo& I, RegionId body_r,
-                              ValueId iv, ValueId cur_vec, ValueId y_in,
-                              int64_t lo, const Type& pt, OpId* out_ins) {
-  const OpId ins_oi = lp_def_in(I, y_in, body_r);
-  if (!ins_oi.valid()) return false;
-  const Op ins_op = m.op(ins_oi);
-  if (ins_op.kind != OpKind::Insert || ins_op.n_in != 3 ||
-      (ins_op.law & (kInsertRun | kInsertSaveOld)) ||
-      m.in(ins_op, 0) != cur_vec || I.users[cur_vec.v].size() != 1 ||
-      !lp_is_unit_affine(m, I, ins_op, 1, 1, pt, iv, lo))
-    return false;
-  *out_ins = ins_oi;
-  return true;
-}
 [[gnu::noinline]] RegionId lp_new_yield_region(Module& m, vector<OpId> ops,
                                                const vector<ValueId>& ys) {
   ops.push_back(lp_add_op(m, OpKind::Yield, 0, ys, {}));
@@ -526,11 +472,27 @@ inline bool lp_is_fresh_prod_for(const Module& m, const FnInfo& I,
   if (!lp_match_for_body(m, loop, kForReverse, true, &body, &yoi, &y, 2))
     return false;
   const Region& br = m.region(body);
-  OpId ins{};
-  if (!lp_is_fresh_insert_yield(m, I, body, br.args[0], br.args[1], m.in(y, 0),
-                                lo, pt, &ins) ||
-      !lp_fresh_producer_body_ok(m, br.ops, ins, yoi, out_heavy))
+  const OpId ins = lp_def_in(I, m.in(y, 0), body);
+  if (!ins.valid()) return false;
+  const Op ins_op = m.op(ins);
+  if (ins_op.kind != OpKind::Insert || ins_op.n_in != 3 ||
+      (ins_op.law & (kInsertRun | kInsertSaveOld)) ||
+      m.in(ins_op, 0) != br.args[1] || I.users[br.args[1].v].size() != 1 ||
+      !lp_is_unit_affine(m, I, ins_op, 1, 1, pt, br.args[0], lo))
     return false;
+  *out_heavy = false;
+  for (OpId boi : br.ops) {
+    if (boi == ins || boi == yoi) continue;
+    const Op bop = m.op(boi);
+    if (is_control(bop.kind) || bop.kind == OpKind::CallKernel ||
+        bop.kind == OpKind::TargetAdd || bop.kind == OpKind::Print ||
+        bop.kind == OpKind::Rng || bop.kind == OpKind::Reject ||
+        bop.kind == OpKind::FatalError || bop.kind == OpKind::Insert ||
+        bop.kind == OpKind::CheckIndex || (bop.flags & kMayThrow) != 0 ||
+        op_can_ever_throw(m, bop) || calls_checked_math(bop))
+      return false;
+    if (lp_is_heavy_op(bop)) *out_heavy = true;
+  }
   if (out_lo) *out_lo = lo;
   if (out_trip) *out_trip = trip;
   if (out_body) *out_body = body;
@@ -3064,11 +3026,7 @@ int distinct_data_operands(Module& m, uint32_t fn_idx) {
       const ValueId c = m.in(op, c_at);
       const double* cv = &m.pool[m.op(I.def(c)).aux];
       vector<std::pair<uint64_t, int64_t>> tagged((size_t)n);
-      for (int64_t e = 0; e < n; ++e) {
-        uint64_t bits;
-        std::memcpy(&bits, &cv[e], sizeof bits);
-        tagged[(size_t)e] = {bits, e};
-      }
+      for (int64_t e = 0; e < n; ++e) tagged[(size_t)e] = {bits_of(cv[e]), e};
       std::sort(tagged.begin(), tagged.end());
       vector<int64_t> first_pos;
       vector<int32_t> slot_of((size_t)n);
@@ -4094,23 +4052,23 @@ void peel_trips(Module& m, const FnInfo& J, OpId oi, int64_t lo, int64_t hi) {
   vector<ValueId> all_ins = ins_of(m, orig);
   vector<ValueId> carried(all_ins.begin() + 2, all_ins.end());
   vector<OpId> before;
-  for (int64_t t = lo; t < hi; ++t) {
+  const auto make_ins = [&](int64_t t) {
     const double x = (double)t;
     const ValueId c = lp_emit_const(m, before, tb, &x);
+    vector<ValueId> ins{c, c};
+    ins.insert(ins.end(), carried.begin(), carried.end());
+    return ins;
+  };
+  for (int64_t t = lo; t < hi; ++t) {
+    const vector<ValueId> ins = make_ins(t);
     DenseValueMap vmap;
     const RegionId r = lp_new_region(m);
     clone_region(m, orig.region_id(0), r, vmap);
-    vector<ValueId> ins{c, c};
-    ins.insert(ins.end(), carried.begin(), carried.end());
     vector<ValueId> outs = lp_new_outs_like(m, orig);
     before.push_back(lp_new_for(m, ins, outs, r));
     carried = outs;
   }
-  const double last = (double)hi;
-  const ValueId c = lp_emit_const(m, before, tb, &last);
-  vector<ValueId> ins{c, c};
-  ins.insert(ins.end(), carried.begin(), carried.end());
-  set_ins(m, oi, ins);
+  set_ins(m, oi, make_ins(hi));
   vector<OpId>& pops = m.region(parent).ops;
   pops.insert(pops.begin() + J.op_pos[oi.v], before.begin(), before.end());
 }
@@ -4564,14 +4522,9 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
         continue;
       const double* p = const_data(m, I, init_v);
       if (!p) continue;
-      uint64_t fb = 0;
-      std::memcpy(&fb, p, sizeof(double));
+      const uint64_t fb = bits_of(p[0]);
       bool uniform = true;
-      for (int64_t i = 1; uniform && i < N; ++i) {
-        uint64_t bi = 0;
-        std::memcpy(&bi, p + i, sizeof(double));
-        uniform = bi == fb;
-      }
+      for (int64_t i = 1; uniform && i < N; ++i) uniform = bits_of(p[i]) == fb;
       if (!uniform) continue;
       const ValueId arg_v = m.region(body_r).args[(size_t)k + 1];
       wb.chain.assign(1, arg_v);
@@ -4883,7 +4836,11 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
       sel.push_back(lp_add_op(m, OpKind::Select, 0,
                               {m.in(op, 0), m.in(ty, k), m.in(ey, k)},
                               {m.out(op, k)}));
-    lp_replace_op_seq(m, I.op_region[oi.v], oi, sel);
+    auto& ops = m.region(I.op_region[oi.v]).ops;
+    const auto at = std::find(ops.begin(), ops.end(), oi);
+    const auto pos = at - ops.begin();
+    ops.erase(at);
+    ops.insert(ops.begin() + pos, sel.begin(), sel.end());
     ++done;
   }
   return done;
@@ -5091,11 +5048,10 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
       if (!is_isub1(m.in(op, s), row, n) ||
           !lp_def_bin(m, I, m.in(op, 1 - s), BinaryOp::IMul, &mul))
         continue;
-      if ((is_isub1(m.in(mul, 0), col, n) &&
-           lp_i32_const_is(m, I, m.in(mul, 1), n)) ||
-          (is_isub1(m.in(mul, 1), col, n) &&
-           lp_i32_const_is(m, I, m.in(mul, 0), n)))
-        return true;
+      for (int t = 0; t < 2; ++t)
+        if (is_isub1(m.in(mul, t), col, n) &&
+            lp_i32_const_is(m, I, m.in(mul, 1 - t), n))
+          return true;
     }
     return false;
   };
@@ -5125,15 +5081,13 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
     }
     return false;
   };
-  auto is_simple_for = [&](const Op& f) {
-    return f.kind == OpKind::For && f.law == 0 && f.n_regions == 1 &&
-           f.n_in == 3 && f.n_out == 1;
-  };
-
   for (OpId outer_oi : I.ops) {
     const Op outer = m.op(outer_oi);
-    if (!is_simple_for(outer)) continue;
-    const RegionId outer_body_id = outer.region_id(0);
+    RegionId outer_body_id{};
+    Op oy{};
+    if (outer.n_out != 1 || !lp_match_for_body(m, outer, 0xFF, true,
+                                               &outer_body_id, nullptr, &oy, 2))
+      continue;
     int64_t lo = 0, hi = 0;
     if (I.in_pullback[outer_body_id.v] || !for_bounds(m, I, outer, &lo, &hi) ||
         lo != 1 || hi < 1)
@@ -5158,15 +5112,15 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
       continue;
 
     const Region& obody = m.region(outer_body_id);
-    if (obody.args.size() != 2 || obody.ops.size() < 2) continue;
     const ValueId i_iv = obody.args[0], k_out_arg = obody.args[1];
-    const Op oy = m.op(obody.ops.back());
-    if (oy.kind != OpKind::Yield || oy.n_in != 1) continue;
     const OpId inner_oi = lp_def_in(I, m.in(oy, 0), outer_body_id);
     if (!inner_oi.valid()) continue;
     const Op inner = m.op(inner_oi);
-    Op add1;
-    if (!is_simple_for(inner) ||
+    RegionId inner_body_id{};
+    Op iy{}, add1{};
+    if (inner.n_out != 1 ||
+        !lp_match_for_body(m, inner, 0xFF, true, &inner_body_id, nullptr, &iy,
+                           2) ||
         !lp_def_bin(m, I, m.in(inner, 0), BinaryOp::IAdd, &add1) ||
         !((m.in(add1, 0) == i_iv && lp_i32_const_is(m, I, m.in(add1, 1), 1)) ||
           (m.in(add1, 1) == i_iv && lp_i32_const_is(m, I, m.in(add1, 0), 1))) ||
@@ -5193,12 +5147,8 @@ LP_NOINLINE int collapse_sym_cov_exp_loops(Module& m, uint32_t fn_idx) {
         });
     if (!obody_ok) continue;
 
-    const RegionId inner_body_id = inner.region_id(0);
     const Region& ibody = m.region(inner_body_id);
-    if (ibody.args.size() != 2 || ibody.ops.size() < 2) continue;
     const ValueId j_iv = ibody.args[0], k_in_arg = ibody.args[1];
-    const Op iy = m.op(ibody.ops.back());
-    if (iy.kind != OpKind::Yield || iy.n_in != 1) continue;
     const OpId k2_oi = lp_def_in(I, m.in(iy, 0), inner_body_id);
     Op k2, k1;
     if (!check_insert3(k2_oi, &k2) || !is_col_major(m.in(k2, 1), j_iv, i_iv, n))
@@ -5314,7 +5264,6 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
       ok = op.n_regions == 0 && pure_kind(m, op) &&
            (!active || unit_partials(op));
     }
-    DenseBitSet chain;
     for (int c = 0; ok && c < loop.n_out; ++c) {
       const ValueId arg = body.args[(size_t)c + 1];
       std::set<int64_t> written, read;
@@ -5332,7 +5281,6 @@ int collapse_idempotent_loops(Module& m, uint32_t fn_idx, PassStats* stats) {
             const_flat_index(m, I, w, 1, w.n_in - 2, m.type(m.in(w, 0)));
         if (k < 0) ok = false;
         written.insert(k);
-        chain.insert(d.v);
         first = d;
         cur = m.in(w, 0);
       }
@@ -5521,9 +5469,8 @@ bool fuse_try_merge_check_pair(Module& m, const FnInfo& I, RegionId r, size_t i,
   if (a.n_out == 0 && ka != FuseTripKind::Rejects) return false;
   if (b.n_out == 0 && kb != FuseTripKind::Rejects) return false;
   if (a.n_out == 0 && b.n_out == 0) return false;
-  for (const Op* x : {&a, &b})
-    if (x->n_out > 0 &&
-        !match_reduce_loop(m, x == &a ? a_oi : b_oi, nullptr, &I.def_op))
+  for (OpId lid : {a_oi, b_oi})
+    if (m.op(lid).n_out > 0 && !match_reduce_loop(m, lid, nullptr, &I.def_op))
       return false;
   DenseBitSet a_outs;
   lp_collect_outs(m, a, a_outs);
@@ -6070,11 +6017,8 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
         (op.kind != OpKind::Extract && op_is_pinned(op)) ||
         (op.flags & (kEffect | kKeepUnread | kRequiresCompensatedAdjoint)))
       return memo[v.v] = -1;
-    if (op.kind == OpKind::Const) {
-      uint64_t b = 0;
-      std::memcpy(&b, &m.pool[op.aux], sizeof b);
-      return put({3, (uint64_t)m.type(v).elem, b}, {});
-    }
+    if (op.kind == OpKind::Const)
+      return put({3, (uint64_t)m.type(v).elem, bits_of(m.pool[op.aux])}, {});
     if (op.kind == OpKind::Extract) {
       const Type ct = m.type(m.in(op, 0));
       if (op.n_in != 2 || !out_of(lr.body, m.in(op, 0)) || ct.rank != 1 ||

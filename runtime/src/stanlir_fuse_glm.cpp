@@ -314,10 +314,9 @@ class IrGlmFuser {
   }
 
   bool const_scalar(ValueId v, double* x) const {
-    const OpId d = def(v);
-    if (!d.valid() || m_.op(d).kind != OpKind::Const || len(v) != 1)
-      return false;
-    *x = m_.pool[m_.op(d).aux];
+    const double* p = const_values(v);
+    if (!p || len(v) != 1) return false;
+    *x = *p;
     return true;
   }
 
@@ -377,14 +376,12 @@ class IrGlmFuser {
     const ir::Op op = m_.op(d);
     if (op.kind != OpKind::Extract || op.n_in != 2) return false;
     const ValueId c = m_.in(op, 0);
-    const OpId cd = def(c);
-    if (!cd.valid()) return false;
-    const ir::Op cop = m_.op(cd);
-    if (cop.kind != OpKind::Const || m_.type(c).rank != 1) return false;
+    const double* p = const_values(c);
+    if (!p || m_.type(c).rank != 1) return false;
     int64_t i;
     if (!ival(m_.in(op, 1), iv, n, &i, depth + 1) || i < 0 || i >= len(c))
       return false;
-    const double x = m_.pool[cop.aux + (size_t)i];
+    const double x = p[(size_t)i];
     if (x != std::trunc(x) || std::fabs(x) > 2147483647.0) return false;
     *out = (int64_t)x;
     return true;
@@ -695,9 +692,8 @@ class IrGlmFuser {
     if (m_.type(c).rank != 1 || m_.type(c).elem != Elem::F64 || len(c) < 1 ||
         m_.type(idx).elem != Elem::I32 || len(idx) != N)
       return false;
-    const OpId id = def(idx);
-    if (!id.valid() || m_.op(id).kind != OpKind::Const) return false;
-    const double* at = m_.pool.data() + m_.op(id).aux;
+    const double* at = const_values(idx);
+    if (!at) return false;
     J->resize((size_t)N);
     for (int64_t t = 0; t < N; ++t) {
       const double x = at[t];
@@ -1009,8 +1005,7 @@ class IrGlmFuser {
 
   bool fuse_rows(OpId oi);
   bool fuse_one(OpId oi);
-  bool emit_fused(OpId oi, const KernelSite& site, GlmFamily family,
-                  const GlmLayout& layout,
+  bool emit_fused(OpId oi, GlmFamily family, const GlmLayout& layout,
                   const std::vector<int32_t>& glm_idata, uint8_t glm_variant,
                   ValueId X, ValueId beta, ValueId y_val, ValueId aux_val,
                   const IrPeel& P, bool may_throw, int extra_flags,
@@ -1117,9 +1112,9 @@ bool IrGlmFuser::fuse_one(OpId oi) {
     const uint8_t glm_variant = DensityMode{mask, false, mode.propto}.byte();
     const int extra_flags =
         kFusedGlmSourceSemantics | (eta_a_first ? kFusedGlmEtaPlusAFirst : 0);
-    if (!emit_fused(oi, site, family, layout, glm_idata, glm_variant, X, beta,
-                    y_val, aux_val, P, site.may_throw || mv_may_throw,
-                    extra_flags, dead_ops))
+    if (!emit_fused(oi, family, layout, glm_idata, glm_variant, X, beta, y_val,
+                    aux_val, P, site.may_throw || mv_may_throw, extra_flags,
+                    dead_ops))
       return false;
     ++lifted_;
     return true;
@@ -1157,18 +1152,16 @@ bool IrGlmFuser::fuse_one(OpId oi) {
 
   const ValueId y_val = A.y >= 0 ? m_.in(glm, A.y) : ValueId{};
   const ValueId aux_val = A.aux >= 0 ? m_.in(glm, A.aux) : ValueId{};
-  return emit_fused(oi, site, family, layout, site.idata, site.variant, X, beta,
+  return emit_fused(oi, family, layout, site.idata, site.variant, X, beta,
                     y_val, aux_val, P, site.may_throw, 0, {});
 }
 
-bool IrGlmFuser::emit_fused(OpId oi, const KernelSite& site, GlmFamily family,
-                            const GlmLayout& layout,
+bool IrGlmFuser::emit_fused(OpId oi, GlmFamily family, const GlmLayout& layout,
                             const std::vector<int32_t>& glm_idata,
                             uint8_t glm_variant, ValueId X, ValueId beta,
                             ValueId y_val, ValueId aux_val, const IrPeel& P,
                             bool may_throw, int extra_flags,
                             const std::vector<OpId>& dead_ops) {
-  (void)site;
   const ir::Op glm = m_.op(oi);
   const int64_t N = layout.rows, K = layout.cols;
 
@@ -1384,6 +1377,7 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
   if (!c.valid()) return false;
   // Row r of c: 0, then d[e] = Q[q(r)] - V[t(r, j)] for one Sub d.
   ValueId d, Q, V;
+  ir::Op sub{};
   std::vector<Row> rows((size_t)n);
   for (int64_t r = 0; r < n; ++r) {
     ValueId leaf;
@@ -1396,14 +1390,14 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
       if (!trace(c, r * w + j, &leaf, &at, true)) return false;
       if (!d.valid()) {
         d = leaf;
-        const std::optional<ir::Op> sub = op_of(d);
-        if (!sub || sub->kind != OpKind::Binary ||
-            (BinaryOp)sub->sub != BinaryOp::Sub || sub->n_in != 2)
+        const std::optional<ir::Op> dop = op_of(d);
+        if (!dop || dop->kind != OpKind::Binary ||
+            (BinaryOp)dop->sub != BinaryOp::Sub || dop->n_in != 2)
           return false;
+        sub = *dop;
       }
       ValueId q, v;
       int64_t qa, va;
-      const ir::Op sub = *op_of(d);
       // A scalar operand of the Sub broadcasts.
       const ValueId a = m_.in(sub, 0), s = m_.in(sub, 1);
       if (leaf != d || !trace(a, len(a) == 1 ? 0 : at, &q, &qa) ||
