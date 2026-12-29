@@ -538,7 +538,14 @@ template <int Cols>
 #ifdef STANLI_FGLM_NEON
   float64x2_t v[Cols];
   for (int c = 0; c < Cols; ++c) v[c] = vld1q_f64(acc[c].a);
-  for (; i + 2 <= m; i += 2) {
+  for (; i + 4 <= m; i += 4) {
+    const float64x2_t d0 = vld1q_f64(d + i), d1 = vld1q_f64(d + i + 2);
+    for (int c = 0; c < Cols; ++c)
+      v[c] = vfmaq_f64(v[c], vld1q_f64(x[c] + i), d0);
+    for (int c = 0; c < Cols; ++c)
+      v[c] = vfmaq_f64(v[c], vld1q_f64(x[c] + i + 2), d1);
+  }
+  if (i + 2 <= m) {
     const float64x2_t dv = vld1q_f64(d + i);
     for (int c = 0; c < Cols; ++c)
       v[c] = vfmaq_f64(v[c], vld1q_f64(x[c] + i), dv);
@@ -547,7 +554,14 @@ template <int Cols>
 #elif defined(__SSE2__)
   __m128d v[Cols];
   for (int c = 0; c < Cols; ++c) v[c] = _mm_loadu_pd(acc[c].a);
-  for (; i + 2 <= m; i += 2) {
+  for (; i + 4 <= m; i += 4) {
+    const __m128d d0 = _mm_loadu_pd(d + i), d1 = _mm_loadu_pd(d + i + 2);
+    for (int c = 0; c < Cols; ++c)
+      v[c] = sse2_madd(_mm_loadu_pd(x[c] + i), d0, v[c]);
+    for (int c = 0; c < Cols; ++c)
+      v[c] = sse2_madd(_mm_loadu_pd(x[c] + i + 2), d1, v[c]);
+  }
+  if (i + 2 <= m) {
     const __m128d dv = _mm_loadu_pd(d + i);
     for (int c = 0; c < Cols; ++c)
       v[c] = sse2_madd(_mm_loadu_pd(x[c] + i), dv, v[c]);
@@ -665,10 +679,15 @@ void pair_columns_block(const double* X, int64_t N, int64_t k0, int64_t cols,
   static constexpr PairColsFn kPairFns[8] = {
       pair_columns<1>, pair_columns<2>, pair_columns<3>, pair_columns<4>,
       pair_columns<5>, pair_columns<6>, pair_columns<7>, pair_columns<8>};
-  for (int64_t k = k0; k < k0 + cols; k += 8) {
+  const int64_t end = k0 + cols;
+  const double* col = X + k0 * N;
+  for (int64_t k = k0; k < end; k += 8) {
     const double* x[8];
-    const int64_t n = std::min<int64_t>(k0 + cols - k, 8);
-    for (int64_t c = 0; c < n; ++c) x[c] = X + (k + c) * N + b;
+    const int64_t n = std::min<int64_t>(end - k, 8);
+    for (int64_t c = 0; c < n; ++c) {
+      x[c] = col + b;
+      col += N;
+    }
     kPairFns[n - 1](x, d, b, m, acc + k);
   }
 }
