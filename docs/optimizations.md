@@ -506,15 +506,16 @@ runtime layer, see [`lowering-walkthrough.md`](lowering-walkthrough.md).
 
 ---
 
-## 7. Optimization ROI (Paired-ABBA Corpus Ablation)
+## 7. Optimization ROI (Alternating Paired Corpus Ablation)
 
 To measure how much each optimization contributes relative to its code size,
 `stanli` ships a permanent `--ablate-pass <name>` flag (on `bench_grad` and
 `stanli_check`, working in shipped `STANLI_DEBUG_SWITCHES=OFF` Release builds
-with zero hot-path overhead) and a paired-ABBA harness
+with zero hot-path overhead) and an alternating paired harness
 ([`harnesses/ablate_roi.py`](../harnesses/ablate_roi.py)).
 
-The table below reports a **leave-one-out, paired 3-round ABBA sweep** across
+The table below reports a **leave-one-out, 3-round alternating paired sweep**
+(`AB / BA / AB`) across
 411 corpus models on Linux x86-64 (`9b38a7c01`, `STANLI_DEBUG_SWITCHES=OFF`,
 0 timeouts, 411/411 ok). Ratios are `ablated / baseline` (higher means the
 optimization saves more time), `Fam GM` and `v3 Eff %` use the iterative 10%

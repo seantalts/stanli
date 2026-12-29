@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible paired-ABBA optimization ROI ablation sweep using bench_grad.
+"""Reproducible alternating paired optimization ROI ablation sweep using bench_grad.
 
 Example:
   python3 harnesses/ablate_roi.py PDB OUT_DIR \\
@@ -7,10 +7,11 @@ Example:
       --rounds 3 --pin-cores 0,2,4,6 --load-limit 3.0 \\
       --arms loop_data_tables,unique_rows,inline_stdlib,block_loops
 
-For each arm, runs paired ABBA rounds interleaving baseline (`bench_grad`) and
-ablated (`bench_grad --ablate-pass <arm>`) on the exact same binary and pinned
-CPU core, writes full raw per-model JSONL to OUT_DIR/<arm>.jsonl, and computes
-family-deduplicated capped effective total via tools/hillclimb/scorecard.py.
+For each arm, runs alternating paired rounds (e.g. AB, BA, AB for --rounds 3)
+interleaving baseline (`bench_grad`) and ablated (`bench_grad --ablate-pass <arm>`)
+on the exact same binary and pinned CPU core, writes full raw per-model JSONL to
+OUT_DIR/<arm>.jsonl, and computes family-deduplicated capped effective total via
+tools/hillclimb/scorecard.py.
 """
 import argparse
 import hashlib
@@ -98,17 +99,84 @@ def geomean(vals):
     return math.exp(sum(math.log(v) for v in pos) / len(pos))
 
 
-def summarize_arm(arm, records, grad_counts=None):
+PROVENANCE_KEYS = (
+    "binary_sha256",
+    "rounds",
+    "warmup_ms",
+    "measure_ms",
+    "points",
+    "timeout",
+    "pin_cores",
+)
+
+
+def validate_or_prepare_out_dir(out_dir, arms, manifest, force):
+    manifest_path = out_dir / "manifest.json"
+    existing_jsonl = [out_dir / f"{arm}.jsonl" for arm in arms if (out_dir / f"{arm}.jsonl").exists()]
+    if force:
+        if manifest_path.exists():
+            manifest_path.unlink()
+        for p in existing_jsonl:
+            p.unlink()
+        return
+    if manifest_path.exists():
+        try:
+            existing = json.loads(manifest_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(
+                f"refusing to resume with unreadable {manifest_path}: {exc}; pass --force to overwrite"
+            ) from exc
+        mismatches = []
+        for key in PROVENANCE_KEYS:
+            if key not in existing or existing[key] != manifest[key]:
+                mismatches.append(f"{key}: existing={existing.get(key)!r} != current={manifest[key]!r}")
+        if mismatches:
+            raise SystemExit(
+                f"refusing to resume {out_dir}: manifest provenance mismatch ({'; '.join(mismatches)}); "
+                "pass --force or choose a fresh out_dir"
+            )
+    elif existing_jsonl:
+        names = ", ".join(p.name for p in existing_jsonl)
+        raise SystemExit(
+            f"refusing to resume {out_dir}: found existing result file(s) ({names}) without manifest.json; "
+            "pass --force or choose a fresh out_dir"
+        )
+
+
+def summarize_arm(arm, records, expected_rounds=None, requested_models=None, grad_counts=None):
+    by_model = {}
+    allowed = set(requested_models) if requested_models is not None else None
+    for rec in records:
+        name = rec.get("model")
+        if allowed is not None and name not in allowed:
+            continue
+        by_model[name] = rec
+    filtered = [by_model[n] for n in sorted(by_model)]
+
     ok_rows = []
     n_fail = 0
+    n_incomplete = 0
     n_timeout = 0
-    for rec in records:
+    for rec in filtered:
         base_s = rec.get("samples", {}).get("base", [])
         abl_s = rec.get("samples", {}).get(arm, [])
         if rec.get("timed_out"):
             n_timeout += 1
             continue
+        if rec.get("errors"):
+            n_fail += 1
+            continue
         if not base_s or not abl_s:
+            n_fail += 1
+            continue
+        if expected_rounds is not None and (
+            len(base_s) < expected_rounds or len(abl_s) < expected_rounds
+        ):
+            n_incomplete += 1
+            continue
+        if any(not math.isfinite(x) or x <= 0.0 for x in base_s) or any(
+            not math.isfinite(x) or x <= 0.0 for x in abl_s
+        ):
             n_fail += 1
             continue
         base_ms = statistics.median(base_s) / 1e6
@@ -167,6 +235,7 @@ def summarize_arm(arm, records, grad_counts=None):
         own_loc=own_loc,
         n_ok=len(ok_rows),
         n_fail=n_fail,
+        n_incomplete=n_incomplete,
         n_timeout=n_timeout,
         all_gm_ratio=all_gm,
         all_gm_pct=(all_gm - 1.0) * 100.0 if math.isfinite(all_gm) else None,
@@ -290,7 +359,7 @@ def run_ablation_arm(
                 except (PhaseFailure, ValueError) as exc:
                     if "timeout" in str(exc).lower() or "timed out" in str(exc).lower():
                         rec["timed_out"] = True
-                    rec["errors"][tag] = str(exc)
+                    rec["errors"][f"{r}/{tag}"] = str(exc)
                 finally:
                     with active_lock:
                         active[0] -= 1
@@ -360,7 +429,7 @@ def format_markdown(summaries, shared_veclift_loc, show_raw_seconds=False):
     lines = [
         f"Shared `libs/veclift/` core (excluded from per-pass own LOC): **{shared_veclift_loc}** LOC.",
         "",
-        f"| Arm | Own LOC | OK/Fail/TO | All GM | Fam GM | v3 Eff % |{raw_hdr} Helped (>5/>20/>2x) | Regr (<0.95/<0.80) | Top 3 (`off/on`) |",
+        f"| Arm | Own LOC | OK/Fail/Inc/TO | All GM | Fam GM | v3 Eff % |{raw_hdr} Helped (>5/>20/>2x) | Regr (<0.95/<0.80) | Top 3 (`off/on`) |",
         f"|---|---:|---|---:|---:|---:|{raw_sep}---|---|---|",
     ]
     for s in sorted(
@@ -379,7 +448,7 @@ def format_markdown(summaries, shared_veclift_loc, show_raw_seconds=False):
             else:
                 raw_col = " n/a |"
         lines.append(
-            f"| `{s['arm']}` | {s['own_loc']} | {s['n_ok']}/{s['n_fail']}/{s['n_timeout']} "
+            f"| `{s['arm']}` | {s['own_loc']} | {s['n_ok']}/{s['n_fail']}/{s['n_incomplete']}/{s['n_timeout']} "
             f"| {all_gm} | {fam_gm} | {eff} |{raw_col} "
             f"{s['helped_gt5']}/{s['helped_gt20']}/{s['helped_gt2x']} "
             f"| {s['regressed_lt95']}/{s['regressed_lt80']} | {top3} |"
@@ -401,6 +470,11 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--models-limit", type=int, default=0)
     ap.add_argument("--pin-cores", default=None, metavar="CORES")
+    ap.add_argument(
+        "--force",
+        action="store_true",
+        help="discard existing manifest.json and per-arm JSONL files before running",
+    )
     ap.add_argument(
         "--show-raw-seconds",
         action="store_true",
@@ -446,10 +520,13 @@ def main():
         rounds=args.rounds,
         warmup_ms=args.warmup_ms,
         measure_ms=args.measure_ms,
+        points=1,
+        timeout=args.timeout,
         pin_cores=pin_cores,
         shared_veclift_loc=shared_veclift_loc,
         started=time.ctime(),
     )
+    validate_or_prepare_out_dir(args.out_dir, arms, manifest, args.force)
     (args.out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2))
 
     summaries = []
@@ -472,7 +549,15 @@ def main():
             pin_cores=pin_cores,
             taskset_path=taskset_path,
         )
-        summaries.append(summarize_arm(arm, records, grad_counts=grad_counts))
+        summaries.append(
+            summarize_arm(
+                arm,
+                records,
+                expected_rounds=args.rounds,
+                requested_models=selected,
+                grad_counts=grad_counts,
+            )
+        )
 
     md = format_markdown(
         summaries, shared_veclift_loc, show_raw_seconds=args.show_raw_seconds

@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -108,6 +109,64 @@ void test_parser() {
   expect_true("reject unknown", !parse_ablate_passes("bogus_pass", &bad, &err));
 }
 
+struct ScopedEnvVar {
+  const char* name;
+  bool had = false;
+  std::string old_value;
+
+  explicit ScopedEnvVar(const char* n) : name(n) {
+    if (const char* v = std::getenv(name)) {
+      had = true;
+      old_value = v;
+    }
+  }
+  ~ScopedEnvVar() {
+    if (had)
+      stanli::set_ablate_env_var(name, old_value.c_str());
+    else
+      clear();
+  }
+  void set(const char* v) const { stanli::set_ablate_env_var(name, v); }
+  void clear() const {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    ::unsetenv(name);
+#endif
+  }
+};
+
+void test_env_ablate_pass() {
+  using namespace stanli;
+  ScopedEnvVar guard("STANLI_ABLATE_PASS");
+  guard.clear();
+  expect_true("env unset returns 0", ablate_passes_from_env() == 0u);
+
+  guard.set("");
+  expect_true("env empty returns 0", ablate_passes_from_env() == 0u);
+
+  guard.set("unique_rows, hoist_inv_div");
+  const uint32_t mask = ablate_passes_from_env();
+  expect_true("env valid sets unique_rows",
+              ablate_enabled(mask, AblatePass::UniqueRows));
+  expect_true("env valid sets hoist_inv_div",
+              ablate_enabled(mask, AblatePass::HoistInvDiv));
+  expect_true("env valid leaves sroa off",
+              !ablate_enabled(mask, AblatePass::Sroa));
+
+  guard.set("bogus_pass");
+  bool threw = false;
+  std::string msg;
+  try {
+    (void)ablate_passes_from_env();
+  } catch (const std::invalid_argument& e) {
+    threw = true;
+    msg = e.what();
+  }
+  expect_true("env invalid throws invalid_argument",
+              threw && msg.find("STANLI_ABLATE_PASS") != std::string::npos);
+}
+
 void test_ablate_unique_rows() {
   const char* stan = R"(
 data {
@@ -201,6 +260,7 @@ model {
 
 int main() {
   test_parser();
+  test_env_ablate_pass();
   test_ablate_unique_rows();
   test_ablate_inline_stdlib_block_loops_and_remat();
   return finish("test_ablate_pass");

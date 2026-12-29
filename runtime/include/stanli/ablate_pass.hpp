@@ -2,12 +2,10 @@
 // shipped Release builds (STANLI_DEBUG_SWITCHES=OFF).
 //
 // Checked once per pass during model compilation (zero hot-path gradient cost).
-// CLI flags (--ablate-pass) work in every build; STANLI_ABLATE_PASS is read
-// via debug_env() and merged with the CLI mask when debug switches are enabled.
+// Both CLI flags (--ablate-pass) and STANLI_ABLATE_PASS work in every build,
+// including shipped Release builds (STANLI_DEBUG_SWITCHES=OFF).
 #ifndef STANLI_ABLATE_PASS_HPP
 #define STANLI_ABLATE_PASS_HPP
-
-#include <stanli/debug_switch.hpp>
 
 #include <cstdint>
 #include <cstdio>
@@ -166,7 +164,7 @@ inline void print_ablate_passes(std::FILE* stream) {
 }
 
 inline uint32_t ablate_passes_from_env() {
-  const char* env = debug_env("STANLI_ABLATE_PASS");
+  const char* env = std::getenv("STANLI_ABLATE_PASS");
   if (!env || env[0] == '\0') return 0u;
   uint32_t mask = 0u;
   std::string err;
