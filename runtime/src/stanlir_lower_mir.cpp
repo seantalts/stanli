@@ -1786,6 +1786,85 @@ ValueId emit_fold_step(Builder& b, ReductionKind kind, bool integer,
   }
 }
 
+pair<ValueId, ValueId> checked_range_bounds(Builder& b, ValueId lo_raw,
+                                            ValueId hi_raw, int64_t len,
+                                            const char* lo_lbl,
+                                            const char* hi_lbl) {
+  return if_two(
+      b, b.cmp(CmpOp::Le, lo_raw, hi_raw),
+      [&] {
+        return pair<ValueId, ValueId>{b.check_index(lo_raw, len, lo_lbl),
+                                      b.check_index(hi_raw, len, hi_lbl)};
+      },
+      [&] { return pair<ValueId, ValueId>{lo_raw, hi_raw}; });
+}
+
+ValueId emit_reduction_loop(Builder& b, ReductionKind kind, bool integer,
+                            bool prop_nan, const string& nm, ValueId n_val,
+                            ValueId zero_i, ValueId nm1, ValueId is_nonempty,
+                            FunctionRef<ValueId(size_t, ValueId)> load_arg) {
+  const auto load_0 = [&](ValueId k) { return load_arg(0, k); };
+  switch (kind) {
+    case ReductionKind::Sum:
+    case ReductionKind::Prod:
+    case ReductionKind::Dot:
+    case ReductionKind::SqDist:
+    case ReductionKind::DotSelf: {
+      const bool is_prod = kind == ReductionKind::Prod;
+      const ValueId init_v = integer ? b.constant_i32(is_prod ? 1 : 0)
+                                     : b.constant(is_prod ? 1.0 : 0.0);
+      return if_one(
+          b, is_nonempty,
+          [&] {
+            return for_one(b, zero_i, nm1, init_v,
+                           [&](ValueId k, ValueId carried) {
+                             return emit_fold_step(
+                                 b, kind, integer, carried,
+                                 [&](size_t idx) { return load_arg(idx, k); });
+                           });
+          },
+          [&] { return init_v; });
+    }
+    case ReductionKind::Min:
+    case ReductionKind::Max: {
+      const bool is_max = kind == ReductionKind::Max;
+      const double empty_val = minmax_empty_val(is_max);
+      return if_one(
+          b, is_nonempty,
+          [&] {
+            return emit_minmax_body(b, zero_i, b.constant_i32(1), nm1, is_max,
+                                    prop_nan, load_0);
+          },
+          [&] {
+            if (integer) {
+              emit_reject(b, MessageError::InvalidArgument,
+                          {nm + ": x has size 0, but must have size > 0"});
+              return zero_i;
+            }
+            return b.constant(empty_val);
+          });
+    }
+    case ReductionKind::LogSumExp:
+      return emit_lse_ir(b, is_nonempty, zero_i, nm1, load_0);
+    default:  // Mean / Sd / Variance
+      return emit_moment_ir(b, nm, n_val, zero_i, kind, load_0);
+  }
+}
+
+ValueId emit_sum_loop_or_empty(Builder& b, ValueId is_nonempty, ValueId zero_i,
+                               ValueId nm1, FunctionRef<ValueId(ValueId)> lane,
+                               FunctionRef<ValueId()> empty_v) {
+  return if_one(
+      b, is_nonempty,
+      [&] {
+        return for_one(b, zero_i, nm1, b.constant(0.0),
+                       [&](ValueId k, ValueId carried) {
+                         return b.binary(BinaryOp::Add, carried, lane(k));
+                       });
+      },
+      empty_v);
+}
+
 struct Binding {
   Val val;
   // CmdStan holds the variable as a var.
@@ -8956,20 +9035,16 @@ Val Lowerer::bounded_density(const Expr& e, const DensitySpec& spec,
   };
   const ValueId zero_i = c0();
   const ValueId is_nonempty = b_.cmp(CmpOp::Gt, rt_len, zero_i);
+  const ValueId nm1 = i32_sub1(b_, rt_len);
   Val out;
-  out.v = if_one(
-      b_, is_nonempty,
-      [&] {
-        const ValueId nm1 = i32_sub1(b_, rt_len);
-        return for_one(
-            b_, zero_i, nm1, b_.constant(0.0), [&](ValueId k, ValueId carried) {
-              return b_.binary(BinaryOp::Add, carried,
-                               build_lane_call([&](size_t j, vector<bool>&) {
-                                 Val cv = evaluated[j];
-                                 cv.v = materialize(cv);
-                                 return extract_lane_val(b_, cv, k);
-                               }));
-            });
+  out.v = emit_sum_loop_or_empty(
+      b_, is_nonempty, zero_i, nm1,
+      [&](ValueId k) {
+        return build_lane_call([&](size_t j, vector<bool>&) {
+          Val cv = evaluated[j];
+          cv.v = materialize(cv);
+          return extract_lane_val(b_, cv, k);
+        });
       },
       [&] {
         return build_lane_call([&](size_t j, vector<bool>& as_empty) {
@@ -11315,57 +11390,11 @@ optional<Val> Lowerer::try_bounded_reduction(const Expr& e) {
   const ValueId is_nonempty = b_.cmp(CmpOp::Gt, n_val, zero_i);
   Val out;
   out.is_int = integer;
-  const auto load_a = [&](ValueId k) { return load_at(a, k); };
-  switch (kind) {
-    case ReductionKind::Sum:
-    case ReductionKind::Prod:
-    case ReductionKind::Dot:
-    case ReductionKind::SqDist:
-    case ReductionKind::DotSelf: {
-      const bool is_prod = kind == ReductionKind::Prod;
-      const ValueId init_v = integer ? b_.constant_i32(is_prod ? 1 : 0)
-                                     : b_.constant(is_prod ? 1.0 : 0.0);
-      out.v = if_one(
-          b_, is_nonempty,
-          [&] {
-            return for_one(
-                b_, zero_i, nm1, init_v, [&](ValueId k, ValueId carried) {
-                  return emit_fold_step(
-                      b_, kind, integer, carried,
-                      [&](size_t idx) { return load_at(idx ? b : a, k); });
-                });
-          },
-          [&] { return init_v; });
-      return out;
-    }
-    case ReductionKind::Min:
-    case ReductionKind::Max: {
-      const bool is_max = kind == ReductionKind::Max;
-      const double empty_val = minmax_empty_val(is_max);
-      const bool prop_nan = !integer && !autodiff(e.args[0]);
-      out.v = if_one(
-          b_, is_nonempty,
-          [&] {
-            return emit_minmax_body(b_, zero_i, c1(), nm1, is_max, prop_nan,
-                                    load_a);
-          },
-          [&] {
-            if (integer) {
-              emit_reject(b_, MessageError::InvalidArgument,
-                          {nm + ": x has size 0, but must have size > 0"});
-              return c0();
-            }
-            return b_.constant(empty_val);
-          });
-      return out;
-    }
-    case ReductionKind::LogSumExp:
-      out.v = emit_lse_ir(b_, is_nonempty, zero_i, nm1, load_a);
-      return out;
-    default:  // Mean / Sd / Variance
-      out.v = emit_moment_ir(b_, nm, n_val, zero_i, kind, load_a);
-      return out;
-  }
+  out.v = emit_reduction_loop(
+      b_, kind, integer, !integer && !autodiff(e.args[0]), nm, n_val, zero_i,
+      nm1, is_nonempty,
+      [&](size_t idx, ValueId k) { return load_at(idx ? b : a, k); });
+  return out;
 }
 
 optional<Val> Lowerer::try_bounded_linalg(const Expr& e) {
@@ -11704,16 +11733,9 @@ optional<Lowerer::RangeArgument> Lowerer::runtime_range(const Expr& arg) {
   // Stan checks both bounds of a non-empty range; chain the checked bounds
   // out of the If so downstream ranged kernels depend on the bounds checks.
   // Against an empty v, a non-empty range always throws.
-  const auto [lo_c, hi_c] = if_two(
-      b_, b_.cmp(CmpOp::Le, r.lo, r.hi),
-      [&] {
-        const ValueId lo_c =
-            b_.check_index(r.lo, r.base.len, "vector[min_max] min indexing");
-        const ValueId hi_c =
-            b_.check_index(r.hi, r.base.len, "vector[min_max] max indexing");
-        return pair<ValueId, ValueId>{lo_c, hi_c};
-      },
-      [&] { return pair<ValueId, ValueId>{r.lo, r.hi}; });
+  const auto [lo_c, hi_c] = checked_range_bounds(
+      b_, r.lo, r.hi, r.base.len, "vector[min_max] min indexing",
+      "vector[min_max] max indexing");
   r.lo = lo_c;
   r.hi = hi_c;
   return out;
@@ -12074,14 +12096,8 @@ struct Lowerer::RuntimeSliceCtx {
           is_arr ? "array[..., ...] index" : "vector[min_max] min indexing";
       const char* hi_lbl =
           is_arr ? "array[..., ...] index" : "vector[min_max] max indexing";
-      const auto [lo_c, hi_c] = if_two(
-          L.b_, L.b_.cmp(CmpOp::Le, lo_raw, hi_raw),
-          [&] {
-            return pair<ValueId, ValueId>{
-                L.b_.check_index(lo_raw, lf.base.len, lo_lbl),
-                L.b_.check_index(hi_raw, lf.base.len, hi_lbl)};
-          },
-          [&] { return pair<ValueId, ValueId>{lo_raw, hi_raw}; });
+      const auto [lo_c, hi_c] = checked_range_bounds(
+          L.b_, lo_raw, hi_raw, lf.base.len, lo_lbl, hi_lbl);
       lf.lo0 = i32_sub1(L.b_, lo_c);
       lf.len = i32_range_len(L.b_, lo_c, hi_c);
       return push_leaf(std::move(lf));
@@ -12229,40 +12245,6 @@ struct Lowerer::RuntimeSliceCtx {
     return L.materialize(L.to_real(r));
   }
 
-  ValueId emit_fold_loop(ValueId nm1, ValueId is_nonempty, ValueId zero_i) {
-    const double init_val = kind == ReductionKind::Prod ? 1.0 : 0.0;
-    return if_one(
-        L.b_, is_nonempty,
-        [&] {
-          return for_one(L.b_, zero_i, nm1, L.b_.constant(init_val),
-                         [&](ValueId k, ValueId carried) {
-                           if (is_density)
-                             return L.b_.binary(BinaryOp::Add, carried,
-                                                emit_density_lane(k));
-                           return emit_fold_step(
-                               L.b_, kind, false, carried, [&](size_t idx) {
-                                 return eval_lane_arg(idx, k, true);
-                               });
-                         });
-        },
-        [&] {
-          return is_density ? emit_empty_density() : L.b_.constant(init_val);
-        });
-  }
-
-  ValueId emit_minmax_loop(ValueId nm1, ValueId is_nonempty, ValueId zero_i) {
-    const bool is_max = kind == ReductionKind::Max;
-    const double empty_val = minmax_empty_val(is_max);
-    return if_one(
-        L.b_, is_nonempty,
-        [&] {
-          return emit_minmax_body(
-              L.b_, zero_i, L.c1(), nm1, is_max, !L.autodiff(e.args[0]),
-              [&](ValueId k) { return eval_lane_arg(0, k, true); });
-        },
-        [&] { return L.b_.constant(empty_val); });
-  }
-
   optional<Val> run() {
     if (!match_and_classify()) return nullopt;
     eval_and_rewrite();
@@ -12271,18 +12253,17 @@ struct Lowerer::RuntimeSliceCtx {
     const ValueId zero_i = L.c0();
     const ValueId nm1 = L.b_.binary(BinaryOp::ISub, n_val, L.c1());
     const ValueId is_nonempty = L.b_.cmp(CmpOp::Gt, n_val, zero_i);
-    const auto load_lane = [&](ValueId k) { return eval_lane_arg(0, k, true); };
     Val out;
-    if (is_density || kind == ReductionKind::Sum ||
-        kind == ReductionKind::Prod || kind == ReductionKind::Dot ||
-        kind == ReductionKind::SqDist || kind == ReductionKind::DotSelf)
-      out.v = emit_fold_loop(nm1, is_nonempty, zero_i);
-    else if (kind == ReductionKind::Min || kind == ReductionKind::Max)
-      out.v = emit_minmax_loop(nm1, is_nonempty, zero_i);
-    else if (kind == ReductionKind::LogSumExp)
-      out.v = emit_lse_ir(L.b_, is_nonempty, zero_i, nm1, load_lane);
-    else
-      out.v = emit_moment_ir(L.b_, name, n_val, zero_i, kind, load_lane);
+    out.v = is_density ? emit_sum_loop_or_empty(
+                             L.b_, is_nonempty, zero_i, nm1,
+                             [&](ValueId k) { return emit_density_lane(k); },
+                             [&] { return emit_empty_density(); })
+                       : emit_reduction_loop(
+                             L.b_, kind, /*integer=*/false,
+                             !L.autodiff(e.args[0]), name, n_val, zero_i, nm1,
+                             is_nonempty, [&](size_t idx, ValueId k) {
+                               return eval_lane_arg(idx, k, true);
+                             });
     return out;
   }
 };
