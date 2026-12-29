@@ -14,6 +14,7 @@
 // function starts a frame that sees only its own scopes. Control-flow flags
 // (break, continue, return) are I32 pseudo-names in the same scopes, so the
 // If and loop merges carry them like any other variable.
+#include <stanli/ablate_pass.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_core.hpp>
 #include <stanli/stanlir_verify.hpp>
@@ -13822,11 +13823,10 @@ bool has_op(const Module& m, std::initializer_list<OpKind> kinds) {
 }
 
 // Runs AD (unless the program only evaluates values) and wraps the module.
-std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
-                                               uint32_t fn, bool gradient,
-                                               bool multi_sweep,
-                                               bool fma = true,
-                                               bool joint = false) {
+std::shared_ptr<StanLirProgram> finish_program(
+    std::shared_ptr<Module> m, uint32_t fn, bool gradient, bool multi_sweep,
+    bool fma = true, bool joint = false, bool strip_block_loops = false,
+    bool enable_remat = true) {
   // A stdlib density has no kernel: every program inlines its calls,
   // including the programs (solver callbacks, islands) that run no model
   // pipeline. For a model's programs the pipeline has inlined them already.
@@ -13839,6 +13839,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
     opt.multi_sweep = multi_sweep;
     opt.contract_fma = fma;
     opt.joint = joint;
+    opt.enable_remat = enable_remat;
     p->ad = build_reverse_ad(*m, fn, opt);
   } else {
     note_strict_env_ignored();
@@ -13851,7 +13852,7 @@ std::shared_ptr<StanLirProgram> finish_program(std::shared_ptr<Module> m,
   }
   // Developer switch: run every loop one trip at a time, to compare the
   // block engines with the scalar loop on the same program.
-  if (debug_env("STANLI_NO_BLOCK_LOOPS"))
+  if (strip_block_loops || debug_env("STANLI_NO_BLOCK_LOOPS"))
     for (uint32_t i = 0; i < m->num_ops(); ++i) {
       const OpId oi{i};
       if (m->op(oi).kind == OpKind::For)
@@ -14330,7 +14331,10 @@ LowerResult lower_model_once(const vector<Stmt>& body,
   mark_unread_ops(*m, L.fn_, wa, &L.grad_values_);
   if (!wa && passes.pre_opt_hook) passes.pre_opt_hook(*m, L.fn_);
   run_model_pipeline(*m, L.fn_, passes, wa, !wa && passes.outline_parfor);
-  auto p = finish_program(m, L.fn_, !wa, false, true, !wa);
+  const uint32_t ablate_mask = passes.ablate_passes | ablate_passes_from_env();
+  auto p = finish_program(m, L.fn_, !wa, false, true, !wa,
+                          ablate_enabled(ablate_mask, AblatePass::BlockLoops),
+                          !ablate_enabled(ablate_mask, AblatePass::RematTape));
   if (wa) p->wa_fn = L.fn_;
   p->kind = ProgramKind::Model;
   p->ins = L.ins_;

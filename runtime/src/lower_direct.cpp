@@ -476,6 +476,7 @@ class DirectHost {
     mp.vectorize_for_interp = true;
     mp.unique_rows = lo_.compile_options.unique_rows;
     mp.outline_parfor = lo_.compile_options.outline_parfor;
+    mp.ablate_passes = lo_.compile_options.ablate_passes;
     mp.unique_row_stats = lo_.compile_options.unique_row_stats;
     mp.pre_opt_hook = lo_.compile_options.pre_opt_hook;
     return mp;

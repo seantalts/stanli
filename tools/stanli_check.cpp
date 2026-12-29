@@ -64,6 +64,7 @@
 #include "check_protocol.hpp"
 
 #include <stanli/builtin_registry.hpp>
+#include <stanli/ablate_pass.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/large_stack.hpp>
 #include <stanli/rng_draw.hpp>
@@ -1295,6 +1296,19 @@ int main(int argc, char** argv) {
 #endif
     return 0;
   }
+  uint32_t ablate_mask = 0;
+  for (int i = 1; i < argc; ++i) {
+    const std::string a = argv[i];
+    if (a == "--ablate-pass" && i + 1 < argc &&
+        std::string(argv[i + 1]) == "list") {
+      stanli::print_ablate_passes(stdout);
+      return 0;
+    }
+    if (a == "--ablate-pass=list") {
+      stanli::print_ablate_passes(stdout);
+      return 0;
+    }
+  }
   if (argc >= 2 && std::string(argv[1]) == "--batch") {
     std::string compiler;
     std::string passes;
@@ -1336,6 +1350,7 @@ int main(int argc, char** argv) {
                  "[--draw-variant N] [--cross-points N] [--cross-rel-tol T]\n"
                  "        [--cross-corpus] [--ledger PATH]]\n"
                  "       [--dump-passes=STAGES] [--dump-dir=DIR] "
+                 "[--ablate-pass NAME[,NAME...]|list] "
                  "[--status-json PATH]\n"
                  "       stanli_check --batch [--stanli-compile PATH] "
                  "[--passes SPEC]\n"
@@ -1393,7 +1408,24 @@ int main(int argc, char** argv) {
       status_path = argv[++i];
     else if (a == "--ledger" && i + 1 < argc)
       ledger_path = argv[++i];
-    else if (a == "--stanc") {
+    else if (a == "--ablate-pass" || a.rfind("--ablate-pass=", 0) == 0) {
+      std::string spec;
+      if (a == "--ablate-pass") {
+        if (i + 1 >= argc) {
+          std::fprintf(stderr,
+                       "stanli_check: --ablate-pass requires a value\n");
+          return 2;
+        }
+        spec = argv[++i];
+      } else {
+        spec = a.substr(sizeof("--ablate-pass=") - 1);
+      }
+      std::string err;
+      if (!stanli::parse_ablate_passes(spec, &ablate_mask, &err)) {
+        std::fprintf(stderr, "stanli_check: %s\n", err.c_str());
+        return 2;
+      }
+    } else if (a == "--stanc") {
       std::fprintf(stderr,
                    "stanli_check: --stanc was removed; stanli reads only "
                    "portable MIR from stanli-compile or the embedded "
@@ -1620,6 +1652,9 @@ int main(int argc, char** argv) {
     stanli::DataMap data = stanli::DataMap::from_json_file(argv[2]);
     stage = "model";
     stanli::CompileOptions compile_options;
+    compile_options.ablate_passes =
+        ablate_mask | stanli::ablate_passes_from_env();
+    stanli::apply_runtime_ablate_env(compile_options.ablate_passes);
     // Keep outline_parfor enabled (the CompileOptions default) so
     // check_jit_bits and verify_refs continue to test outlined OP_PAR_FOR
     // child programs alongside inline loops.

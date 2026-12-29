@@ -31,6 +31,7 @@
 // Each stage reports its name to ModelPasses::after_stage (--dump-passes).
 // A stage that changes nothing reports nothing when its pass says so. The
 // names are part of the dump format: keep them stable.
+#include <stanli/ablate_pass.hpp>
 #include <stanli/parfor_loop.hpp>
 #include <stanli/stanlir_fuse_glm.hpp>
 #include <stanli/stanlir_lower_mir.hpp>
@@ -50,7 +51,18 @@ namespace {
 class ModelPipeline {
  public:
   ModelPipeline(Module& m, uint32_t fn, const ModelPasses& passes)
-      : m_(m), fn_(fn), passes_(passes) {}
+      : m_(m),
+        fn_(fn),
+        passes_(passes),
+        ablate_(passes.ablate_passes | ablate_passes_from_env()) {
+    if (ablate(AblatePass::Algebra)) {
+      opt_.const_fold = false;
+      opt_.licm = false;
+      opt_.cse = false;
+      opt_.store_forward = false;
+    }
+    if (ablate(AblatePass::BlockLoops)) opt_.block_loops = false;
+  }
 
   void run(bool forward_only, bool outline_parfor) {
     stage("lower");
@@ -61,8 +73,10 @@ class ModelPipeline {
     if (forward_only) {
       pass_detail::run_stanlir_passes_cached(m_, fn_, cache_, opt_);
       stage("stanlir_passes");
-      pass_inline_stdlib_densities(m_, fn_, opt_);
-      stage("inline_stdlib_densities");
+      if (!ablate(AblatePass::InlineStdlib)) {
+        pass_inline_stdlib_densities(m_, fn_, opt_);
+        stage("inline_stdlib_densities");
+      }
       small_matrix();
       pass_fuse_run_dots(m_, fn_, false);
       stage("fuse_run_dots");
@@ -82,12 +96,17 @@ class ModelPipeline {
   }
 
  private:
+  bool ablate(AblatePass p) const noexcept {
+    return ablate_enabled(ablate_, p);
+  }
+
   void stage(const char* name) {
     assert_function_valid(m_, FuncId{fn_}, IrStage::High, name);
     if (passes_.after_stage) passes_.after_stage(name, m_, fn_);
   }
 
   bool hoist_and_spec() {
+    if (ablate(AblatePass::LoopDataHoist)) return false;
     pass_detail::StagedLoopEvalOptions sopt;
     sopt.hoist_and_spec = true;
     return pass_detail::run_staged_loop_partial_eval(m_, fn_, opt_, sopt,
@@ -96,6 +115,7 @@ class ModelPipeline {
   }
 
   bool partition_data_selects() {
+    if (ablate(AblatePass::PartitionSelects)) return false;
     pass_detail::StagedLoopEvalOptions sopt;
     sopt.partition_selects = true;
     return pass_detail::run_staged_loop_partial_eval(m_, fn_, opt_, sopt,
@@ -104,6 +124,7 @@ class ModelPipeline {
   }
 
   bool fold_loop_target_terms() {
+    if (ablate(AblatePass::FoldTargetTerms)) return false;
     pass_detail::StagedLoopEvalOptions sopt;
     sopt.fold_target_terms = true;
     sopt.fold_carried_add_inv = true;
@@ -122,17 +143,21 @@ class ModelPipeline {
     // Prove domain safety (e.g. OP_LCHOOSE / BinaryOp::Lbeta under dominating
     // guards) before hoist_and_spec removes passing data-only checks.
     prove_no_throw_pass();
-    pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
-                                              &prep_budget_);
-    cache_.invalidate();
-    stage("loop_data_tables");
-    if (hoist_and_spec()) {
-      cache_.invalidate();
-      stage("loop_data_hoist_and_spec");
+    if (!ablate(AblatePass::LoopDataTables)) {
       pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
                                                 &prep_budget_);
       cache_.invalidate();
-      stage("loop_data_tables_post_hoist");
+      stage("loop_data_tables");
+    }
+    if (hoist_and_spec()) {
+      cache_.invalidate();
+      stage("loop_data_hoist_and_spec");
+      if (!ablate(AblatePass::LoopDataTables)) {
+        pass_detail::loop_data_tables_with_budget(m_, fn_, opt_, {}, nullptr,
+                                                  &prep_budget_);
+        cache_.invalidate();
+        stage("loop_data_tables_post_hoist");
+      }
     }
   }
 
@@ -140,9 +165,11 @@ class ModelPipeline {
   void scalar_and_loop() {
     // An unrolled loop of scalar density calls becomes one vector call
     // before the other passes merge or hoist parts of its trips.
-    pass_reroll_densities(m_, fn_);
-    cache_.invalidate();
-    stage("reroll_densities");
+    if (!ablate(AblatePass::RerollDensities)) {
+      pass_reroll_densities(m_, fn_);
+      cache_.invalidate();
+      stage("reroll_densities");
+    }
     run_stanlir_passes_cached_step();
     stage("stanlir_passes");
     if (fold_loop_target_terms()) {
@@ -151,9 +178,11 @@ class ModelPipeline {
     }
     // An unrolled loop of scalar density calls adds its terms as the vector
     // call that the graph engine rerolled it into did.
-    pass_sum_density_runs(m_, fn_);
-    cache_.invalidate();
-    stage("sum_density_runs");
+    if (!ablate(AblatePass::RerollDensities)) {
+      pass_sum_density_runs(m_, fn_);
+      cache_.invalidate();
+      stage("sum_density_runs");
+    }
     // Before the GLM fusion, which then sees the whole-container ops of a
     // vectorized loop (mu[n] += r[J[n]] * Z[n]) as it sees those that the
     // compiler vectorized.
@@ -162,12 +191,13 @@ class ModelPipeline {
     // into multi-pass OP_GATHER + Concat + OP_REDUCE_ROWS. Leave K == 2 for
     // the vectorized short_lse_rows kernel (faster and matches Stan Math
     // log_sum_exp accuracy on ldaK2).
-    if (pass_detail_lower_local_short_lse_loops(m_, fn_, opt_,
+    if (!ablate(AblatePass::VectorizeLoops) &&
+        pass_detail_lower_local_short_lse_loops(m_, fn_, opt_,
                                                 /*min_k=*/3) > 0) {
       cache_.invalidate();
       stage("local_short_lse_pre_vec");
     }
-    if (passes_.vectorize_for_interp) {
+    if (passes_.vectorize_for_interp && !ablate(AblatePass::VectorizeLoops)) {
       pass_vectorize_for_interp(m_, fn_, nullptr, opt_.block_loops);
       cache_.invalidate();
       stage("vectorize_for_interp");
@@ -182,7 +212,7 @@ class ModelPipeline {
     // Before the GLM fusion, which would take the GLM calls that this
     // collapses, and before stdlib inlining, which turns the densities into
     // loops.
-    if (passes_.unique_rows &&
+    if (passes_.unique_rows && !ablate(AblatePass::UniqueRows) &&
         pass_unique_rows(m_, fn_, passes_.unique_row_stats) > 0) {
       cache_.invalidate();
       stage("unique_rows");
@@ -190,7 +220,7 @@ class ModelPipeline {
     // The rows that pass_reroll_densities and the loop vectorizer batch from
     // the trips of a rating scale or partial credit model.
     const FuseGlmOptions glm = fuse_glm_options_from_env();
-    if (glm.enabled) {
+    if (glm.enabled && !ablate(AblatePass::FusedGlm)) {
       pass_fuse_categorical_glm(m_, fn_);
       pass_fuse_glm_gather(m_, fn_, glm);
       cache_.invalidate();
@@ -200,7 +230,8 @@ class ModelPipeline {
     pass_fuse_run_dots(m_, fn_, true);
     cache_.invalidate();
     stage("fuse_run_dots");
-    if (m_.functions[fn_].role == FunctionRole::LogProb &&
+    if (!ablate(AblatePass::RowPanel) &&
+        m_.functions[fn_].role == FunctionRole::LogProb &&
         pass_detail_row_panel_tile(m_, fn_) > 0) {
       cache_.invalidate();
       pass_detail::dce_and_cleanup(m_, fn_, cache_);
@@ -210,6 +241,7 @@ class ModelPipeline {
 
   // 4. Stdlib-Inline. Returns the number of densities inlined.
   int stdlib_inline() {
+    if (ablate(AblatePass::InlineStdlib)) return 0;
     const int n_inlined = pass_inline_stdlib_densities(m_, fn_, opt_);
     cache_.invalidate();
     stage("inline_stdlib_densities");
@@ -222,7 +254,9 @@ class ModelPipeline {
       stage("loop_data_hoist_and_spec_post_stdlib");
     }
     const int post_licm_changes =
-        pass_detail::const_fold_and_licm(m_, fn_, cache_, opt_);
+        ablate(AblatePass::Algebra)
+            ? 0
+            : pass_detail::const_fold_and_licm(m_, fn_, cache_, opt_);
     // The inlined loops select on conditions that LICM has just moved out
     // of them, such as a range of a scalar parameter (von_mises_lpdf's
     // kappa >= 7.75). run_stanlir_passes unswitched the loops that existed
@@ -244,7 +278,7 @@ class ModelPipeline {
     stage("licm_post_stdlib_hoist");
     if (partition_data_selects()) {
       stage("partition_data_select_loops");
-      pass_cse(m_, fn_, opt_);
+      if (opt_.cse) pass_cse(m_, fn_, opt_);
       cache_.invalidate();
       pass_detail::dce_and_cleanup(m_, fn_, cache_);
       stage("cse_post_partition");
@@ -255,7 +289,8 @@ class ModelPipeline {
   // 4b. Small-Matrix. After the fixed point, whose fusions match the kernel
   // calls, and before the loop cleanup, which hoists the scalars.
   void small_matrix() {
-    if (pass_inline_small_matrix(m_, fn_, opt_) > 0) {
+    if (!ablate(AblatePass::SmallMatrix) &&
+        pass_inline_small_matrix(m_, fn_, opt_) > 0) {
       cache_.invalidate();
       stage("inline_small_matrix");
     }
@@ -266,7 +301,8 @@ class ModelPipeline {
   // the GLM fusions, which match the categorical_logit calls that it
   // inlines, and before the loop cleanup.
   void sroa() {
-    if (pass_detail::sroa_small_vectors(m_, fn_, cache_, opt_) > 0)
+    if (!ablate(AblatePass::Sroa) &&
+        pass_detail::sroa_small_vectors(m_, fn_, cache_, opt_) > 0)
       stage("sroa_small_vectors");
   }
 
@@ -287,12 +323,14 @@ class ModelPipeline {
       cache_.invalidate();
       pass_detail::dce_and_cleanup(m_, fn_, cache_);
     }
-    if (pass_hoist_loop_inv_div(m_, fn_) > 0) {
+    if (!ablate(AblatePass::HoistInvDiv) &&
+        pass_hoist_loop_inv_div(m_, fn_) > 0) {
       stage("hoist_loop_inv_div");
       cache_.invalidate();
       pass_detail::dce_and_cleanup(m_, fn_, cache_);
     }
-    if (pass_hoist_unary_past_gather(m_, fn_) > 0) {
+    if (!ablate(AblatePass::HoistUnaryGather) &&
+        pass_hoist_unary_past_gather(m_, fn_) > 0) {
       cache_.invalidate();
       stage("hoist_unary_past_gather");
     }
@@ -307,7 +345,8 @@ class ModelPipeline {
   }
 
   void sparse_data_products() {
-    if (pass_sparse_data_products(m_, fn_) > 0) stage("sparse_data_products");
+    if (!ablate(AblatePass::SparseMv) && pass_sparse_data_products(m_, fn_) > 0)
+      stage("sparse_data_products");
   }
 
   void run_stanlir_passes_cached_step() {
@@ -317,6 +356,7 @@ class ModelPipeline {
   Module& m_;
   const uint32_t fn_;
   const ModelPasses& passes_;
+  const uint32_t ablate_;
   PassOptions opt_;
   pass_detail::PrepEvalBudget prep_budget_;
   pass_detail::AnalysisCache cache_{m_, fn_};

@@ -17,6 +17,8 @@ struct AdOptions {
   bool contract_fma = true;
   // Emit one joint FunctionRole::FwdBwd function instead of separate Fwd/Bwd.
   bool joint = false;
+  // Enable reverse-AD tape rematerialization (plan_remat / plan_remat_alu).
+  bool enable_remat = true;
 };
 struct AdResult {
   uint32_t fwd_fn = kNone;
