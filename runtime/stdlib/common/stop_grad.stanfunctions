@@ -1,0 +1,12 @@
+// stop_grad(x): identity in the forward pass whose pullback returns zero,
+// detaching x from reverse-mode differentiation. Used where a normalizing shift
+// or scale (such as max(alpha) in hmm_marginal) cancels mathematically so its
+// gradient must not flow back through the non-differentiable max.
+real stop_grad_vjp(real x, real y, real dy) {
+  return 0.0;
+}
+
+@vjp(stop_grad_vjp)
+real stop_grad(real x) {
+  return x;
+}

@@ -150,9 +150,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_HYPERGEOMETRIC_3F2)            \
   X(OP_HYPERGEOMETRIC_PFQ)            \
   X(OP_LOG_MIX_VEC)                   \
-  X(OP_HMM_MARGINAL)                  \
   X(OP_HMM_HIDDEN_STATE_PROB)         \
-  X(OP_GAUSSIAN_DLM_OBS_LPDF)         \
   X(OP_QUANTILE)                      \
   X(OP_CHECK_LUB_FREE)                \
   X(OP_QR)                            \

@@ -21,7 +21,6 @@ set(STANLI_MATRIX_KERNEL_SOURCES
   runtime/kernels/unity_matrix_glm.cpp
   runtime/kernels/unity_matrix_solve.cpp
   runtime/kernels/unity_matrix_solve_extra.cpp
-  runtime/kernels/dlm_obs.cpp
   # The one copy of Eigen's dense double kernels (see stanli/eigen_instances.hpp),
   # listed here so that it compiles with the same options as the kernels above.
   runtime/kernels/eigen_instances.cpp)
@@ -67,7 +66,6 @@ set(STANLI_RUNTIME_SOURCES
   runtime/kernels/fused_glm_gather.cpp
   runtime/kernels/densities_cdf_a.cpp
   ${STANLI_MATRIX_KERNEL_SOURCES}
-  runtime/kernels/unity_dlm_obs.cpp
   runtime/kernels/unity_algebra.cpp
   runtime/kernels/unity_library_fns.cpp
   runtime/kernels/unity_library_matrix_exp.cpp

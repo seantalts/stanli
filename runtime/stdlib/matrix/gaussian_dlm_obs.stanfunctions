@@ -1,0 +1,377 @@
+// gaussian_dlm_obs_lpdf(y | F, G, V, W, m0, C0), after Stan Math's
+// prim/prob/gaussian_dlm_obs_lpdf.hpp.
+//
+// Two overloads: full observation covariance matrix V (Cholesky-based Kalman
+// filter) and diagonal observation variance vector V (sequential filter).
+// Specialized scalar paths handle n == 1, r == 1 (matrix V) and n == 1
+// (vector V) without matrix temporaries.
+//
+// The constant term -0.5 * log(2 * pi) * r * T is added as a top-level
+// additive term after the filter loop so propto (~ / _lupdf) prunes it
+// cleanly while explicit _lpdf preserves it.
+
+void dlm_check_finite_matrix(string fn, string arg, matrix y) {
+  for (j in 1:cols(y)) {
+    for (i in 1:rows(y)) {
+      if (is_inf(y[i, j]) || is_nan(y[i, j]))
+        reject(fn, ": ", arg, "[", i, ", ", j, "] is ", y[i, j],
+               ", but must be finite!");
+    }
+  }
+}
+
+void dlm_check_not_nan_matrix(string fn, string arg, matrix y) {
+  for (j in 1:cols(y)) {
+    for (i in 1:rows(y)) {
+      if (is_nan(y[i, j]))
+        reject(fn, ": ", arg, "[", i, ", ", j, "] is ", y[i, j],
+               ", but must be not nan!");
+    }
+  }
+}
+
+void dlm_check_nonnegative_vector(string fn, string arg, vector x) {
+  for (i in 1:rows(x)) {
+    if (!(x[i] >= 0))
+      reject(fn, ": ", arg, "[", i, "] is ", x[i], ", but must be nonnegative!");
+  }
+}
+
+void dlm_check_pos_semidefinite(string fn, string arg, matrix y) {
+  check_symmetric(fn, arg, y);
+  if (!(rows(y) > 0))
+    fatal_error(fn, ": ", arg, " rows is ", rows(y), ", but must be positive!");
+  dlm_check_not_nan_matrix(fn, arg, y);
+  if (rows(y) == 1) {
+    if (!(y[1, 1] >= 0.0))
+      reject(fn, ": ", arg, " is not positive semi-definite.");
+  } else {
+    vector[rows(y)] d = ldlt_d(y);
+    if (first_negative(d) > 0)
+      reject(fn, ": ", arg, " is not positive semi-definite.");
+  }
+}
+
+real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, matrix V, matrix W,
+                           vector m0, matrix C0) {
+  check_size_match("gaussian_dlm_obs_lpdf", "columns of F", cols(F),
+                   "rows of y", rows(y));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of F", rows(F), "rows of G",
+                   rows(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of V", rows(V), "rows of y",
+                   rows(y));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of W", rows(W), "rows of G",
+                   rows(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "size of m0", rows(m0),
+                   "rows of G", rows(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of C0", rows(C0),
+                   "rows of G", rows(G));
+  check_square("gaussian_dlm_obs_lpdf", "G", G);
+
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "y", y);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "F", F);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "G", G);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "V", V);
+  dlm_check_pos_semidefinite("gaussian_dlm_obs_lpdf", "V", V);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "W", W);
+  dlm_check_pos_semidefinite("gaussian_dlm_obs_lpdf", "W", W);
+  check_finite_vector("gaussian_dlm_obs_lpdf", "m0", m0);
+  dlm_check_pos_semidefinite("gaussian_dlm_obs_lpdf", "C0", C0);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "C0", C0);
+
+  int r = rows(y);
+  int T = cols(y);
+  int n = rows(G);
+  if (r == 0 || T == 0) return 0;
+
+  real lp = 0;
+  if (r == 1 && n == 1) {
+    real m = m0[1];
+    real C = C0[1, 1];
+    real F1 = F[1, 1];
+    real G1 = G[1, 1];
+    real V1 = V[1, 1];
+    real W1 = W[1, 1];
+    for (t in 1:T) {
+      real a = G1 * m;
+      real R = G1 * C * G1 + W1;
+      real f = F1 * a;
+      real Q = F1 * R * F1 + V1;
+      if (!(Q > 0.0))
+        reject("inverse_spd: matrix not positive definite");
+      if (Q <= 1e-16)
+        reject("log_determinant_spd: matrix argument is 0, ",
+               "matrix is negative definite");
+      real Q_inv = 1.0 / Q;
+      real e = y[1, t] - f;
+      real A = R * F1 * Q_inv;
+      m = a + A * e;
+      C = R - A * Q * A;
+      lp -= 0.5 * (log(Q) + e * e * Q_inv);
+    }
+  } else if (r == 3 && n == 3) {
+    // Scalarized 3x3 Kalman filter using unpivoted LDLT of Q and 6-entry
+    // symmetric state covariance C, avoiding matrix temporaries and kernel
+    // dispatch inside the time loop.
+    real f00 = F[1, 1]; real f10 = F[2, 1]; real f20 = F[3, 1];
+    real f01 = F[1, 2]; real f11 = F[2, 2]; real f21 = F[3, 2];
+    real f02 = F[1, 3]; real f12 = F[2, 3]; real f22 = F[3, 3];
+    real g00 = G[1, 1]; real g10 = G[2, 1]; real g20 = G[3, 1];
+    real g01 = G[1, 2]; real g11 = G[2, 2]; real g21 = G[3, 2];
+    real g02 = G[1, 3]; real g12 = G[2, 3]; real g22 = G[3, 3];
+    real v00 = V[1, 1]; real v10 = 0.5 * (V[2, 1] + V[1, 2]);
+    real v20 = 0.5 * (V[3, 1] + V[1, 3]); real v11 = V[2, 2];
+    real v21 = 0.5 * (V[3, 2] + V[2, 3]); real v22 = V[3, 3];
+    real w00 = W[1, 1]; real w10 = 0.5 * (W[2, 1] + W[1, 2]);
+    real w20 = 0.5 * (W[3, 1] + W[1, 3]); real w11 = W[2, 2];
+    real w21 = 0.5 * (W[3, 2] + W[2, 3]); real w22 = W[3, 3];
+    real m0_s = m0[1]; real m1_s = m0[2]; real m2_s = m0[3];
+    real c00 = C0[1, 1]; real c10 = 0.5 * (C0[2, 1] + C0[1, 2]);
+    real c20 = 0.5 * (C0[3, 1] + C0[1, 3]); real c11 = C0[2, 2];
+    real c21 = 0.5 * (C0[3, 2] + C0[2, 3]); real c22 = C0[3, 3];
+    for (t in 1:T) {
+      // a = G * m
+      real a0 = g00 * m0_s + g01 * m1_s + g02 * m2_s;
+      real a1 = g10 * m0_s + g11 * m1_s + g12 * m2_s;
+      real a2 = g20 * m0_s + g21 * m1_s + g22 * m2_s;
+      // GC = G * C (symmetric C)
+      real gc00 = g00 * c00 + g01 * c10 + g02 * c20;
+      real gc01 = g00 * c10 + g01 * c11 + g02 * c21;
+      real gc02 = g00 * c20 + g01 * c21 + g02 * c22;
+      real gc10 = g10 * c00 + g11 * c10 + g12 * c20;
+      real gc11 = g10 * c10 + g11 * c11 + g12 * c21;
+      real gc12 = g10 * c20 + g11 * c21 + g12 * c22;
+      real gc20 = g20 * c00 + g21 * c10 + g22 * c20;
+      real gc21 = g20 * c10 + g21 * c11 + g22 * c21;
+      real gc22 = g20 * c20 + g21 * c21 + g22 * c22;
+      // R = sym(GC * G') + W
+      real r00 = gc00 * g00 + gc01 * g01 + gc02 * g02 + w00;
+      real r10 = gc10 * g00 + gc11 * g01 + gc12 * g02 + w10;
+      real r20 = gc20 * g00 + gc21 * g01 + gc22 * g02 + w20;
+      real r11 = gc10 * g10 + gc11 * g11 + gc12 * g12 + w11;
+      real r21 = gc20 * g10 + gc21 * g11 + gc22 * g12 + w21;
+      real r22 = gc20 * g20 + gc21 * g21 + gc22 * g22 + w22;
+      // P = R * F (symmetric R, column-major: p_{i,j})
+      real p00 = r00 * f00 + r10 * f10 + r20 * f20;
+      real p10 = r10 * f00 + r11 * f10 + r21 * f20;
+      real p20 = r20 * f00 + r21 * f10 + r22 * f20;
+      real p01 = r00 * f01 + r10 * f11 + r20 * f21;
+      real p11 = r10 * f01 + r11 * f11 + r21 * f21;
+      real p21 = r20 * f01 + r21 * f11 + r22 * f21;
+      real p02 = r00 * f02 + r10 * f12 + r20 * f22;
+      real p12 = r10 * f02 + r11 * f12 + r21 * f22;
+      real p22 = r20 * f02 + r21 * f12 + r22 * f22;
+      // Q = sym(F' * P) + V
+      real q00 = f00 * p00 + f10 * p10 + f20 * p20 + v00;
+      real q10 = f01 * p00 + f11 * p10 + f21 * p20 + v10;
+      real q20 = f02 * p00 + f12 * p10 + f22 * p20 + v20;
+      real q11 = f01 * p01 + f11 * p11 + f21 * p21 + v11;
+      real q21 = f02 * p01 + f12 * p11 + f22 * p21 + v21;
+      real q22 = f02 * p02 + f12 * p12 + f22 * p22 + v22;
+      // Unpivoted 3x3 LDLT of Q: Q = L * D * L'
+      real d0 = q00;
+      if (!(d0 > 1e-16))
+        reject("log_determinant_spd: matrix argument is 0, ",
+               "matrix is negative definite");
+      real id0 = 1.0 / d0;
+      real l10 = q10 * id0;
+      real l20 = q20 * id0;
+      real d1 = q11 - l10 * q10;
+      if (!(d1 > 1e-16))
+        reject("log_determinant_spd: matrix argument is 0, ",
+               "matrix is negative definite");
+      real id1 = 1.0 / d1;
+      real s21 = q21 - l20 * q10;
+      real l21 = s21 * id1;
+      real d2 = q22 - l20 * q20 - l21 * s21;
+      if (!(d2 > 1e-16))
+        reject("log_determinant_spd: matrix argument is 0, ",
+               "matrix is negative definite");
+      real id2 = 1.0 / d2;
+      // e = y[, t] - F' * a
+      real e0 = y[1, t] - (f00 * a0 + f10 * a1 + f20 * a2);
+      real e1 = y[2, t] - (f01 * a0 + f11 * a1 + f21 * a2);
+      real e2 = y[3, t] - (f02 * a0 + f12 * a1 + f22 * a2);
+      // z = L^{-1} * e, w = D^{-1} * z
+      real z0 = e0;
+      real z1 = e1 - l10 * z0;
+      real z2 = e2 - l20 * z0 - l21 * z1;
+      real wz0 = z0 * id0;
+      real wz1 = z1 * id1;
+      real wz2 = z2 * id2;
+      lp -= 0.5 * (log(d0) + log(d1) + log(d2)
+                   + z0 * wz0 + z1 * wz1 + z2 * wz2);
+      // U = L^{-1} * P' (3x3, row k of U is u_{k, i} for state i = 0,1,2)
+      real u00 = p00;
+      real u10 = p01 - l10 * u00;
+      real u20 = p02 - l20 * u00 - l21 * u10;
+      real u01 = p10;
+      real u11 = p11 - l10 * u01;
+      real u21 = p12 - l20 * u01 - l21 * u11;
+      real u02 = p20;
+      real u12 = p21 - l10 * u02;
+      real u22 = p22 - l20 * u02 - l21 * u12;
+      // m = a + U' * (D^{-1} * z)
+      m0_s = a0 + u00 * wz0 + u10 * wz1 + u20 * wz2;
+      m1_s = a1 + u01 * wz0 + u11 * wz1 + u21 * wz2;
+      m2_s = a2 + u02 * wz0 + u12 * wz1 + u22 * wz2;
+      // C = R - U' * D^{-1} * U
+      c00 = r00 - (u00 * u00 * id0 + u10 * u10 * id1 + u20 * u20 * id2);
+      c10 = r10 - (u01 * u00 * id0 + u11 * u10 * id1 + u21 * u20 * id2);
+      c20 = r20 - (u02 * u00 * id0 + u12 * u10 * id1 + u22 * u20 * id2);
+      c11 = r11 - (u01 * u01 * id0 + u11 * u11 * id1 + u21 * u21 * id2);
+      c21 = r21 - (u02 * u01 * id0 + u12 * u11 * id1 + u22 * u21 * id2);
+      c22 = r22 - (u02 * u02 * id0 + u12 * u12 * id1 + u22 * u22 * id2);
+    }
+  } else {
+    matrix[r, n] Ft = F';
+    matrix[n, n] Gt = G';
+    vector[n] m = m0;
+    matrix[n, n] C = C0;
+    for (t in 1:T) {
+      vector[n] a = G * m;
+      matrix[n, n] R = symmetric_part(G * C * Gt) + W;
+      vector[r] f = Ft * a;
+      matrix[r, r] Q = symmetric_part(Ft * R * F) + V;
+      vector[r] e = y[, t] - f;
+      if (r == 1) {
+        real q = Q[1, 1];
+        if (!(q > 0.0))
+          reject("inverse_spd: matrix not positive definite");
+        if (q <= 1e-16)
+          reject("log_determinant_spd: matrix argument is 0, ",
+                 "matrix is negative definite");
+        real q_inv = 1.0 / q;
+        real e1 = e[1];
+        if (t < T) {
+          vector[n] RF = R * F[, 1];
+          vector[n] A = RF * q_inv;
+          m = a + A * e1;
+          C = symmetric_part(R - (RF * A'));
+        }
+        lp -= 0.5 * (log(q) + e1 * e1 * q_inv);
+      } else {
+        matrix[r, r] L = cholesky_decompose(symmetric_part(Q));
+        vector[r] dL = diagonal(L);
+        real log_det = 0;
+        for (k in 1:r) {
+          real dk = dL[k];
+          if (!(dk > 1e-8))
+            reject("log_determinant_spd: matrix argument is 0, ",
+                   "matrix is negative definite");
+          log_det += log(dk);
+        }
+        vector[r] z = mdivide_left_tri_low(L, e);
+        if (t < T) {
+          matrix[r, n] U = mdivide_left_tri_low(L, Ft * R);
+          m = a + U' * z;
+          C = symmetric_part(R - U' * U);
+        }
+        lp -= log_det + 0.5 * dot_self(z);
+      }
+    }
+  }
+  lp += -0.91893853320467274178 * r * T;
+  return lp;
+}
+
+real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
+                           vector m0, matrix C0) {
+  check_size_match("gaussian_dlm_obs_lpdf", "columns of F", cols(F),
+                   "rows of y", rows(y));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of F", rows(F), "rows of G",
+                   rows(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of G", rows(G),
+                   "columns of G", cols(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "size of V", rows(V), "rows of y",
+                   rows(y));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of W", rows(W), "rows of G",
+                   rows(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "size of m0", rows(m0),
+                   "rows of G", rows(G));
+  check_size_match("gaussian_dlm_obs_lpdf", "rows of C0", rows(C0),
+                   "rows of G", rows(G));
+
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "y", y);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "F", F);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "G", G);
+  dlm_check_nonnegative_vector("gaussian_dlm_obs_lpdf", "V", V);
+  check_finite_vector("gaussian_dlm_obs_lpdf", "V", V);
+  dlm_check_pos_semidefinite("gaussian_dlm_obs_lpdf", "W", W);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "W", W);
+  check_finite_vector("gaussian_dlm_obs_lpdf", "m0", m0);
+  dlm_check_pos_semidefinite("gaussian_dlm_obs_lpdf", "C0", C0);
+  dlm_check_finite_matrix("gaussian_dlm_obs_lpdf", "C0", C0);
+
+  int r = rows(y);
+  int T = cols(y);
+  int n = rows(G);
+  if (r == 0 || T == 0) return 0;
+
+  real lp = 0;
+  if (n == 1) {
+    real m = m0[1];
+    real C = C0[1, 1];
+    real G1 = G[1, 1];
+    real W1 = W[1, 1];
+    real acc = 0;
+    // Step t = 1: validate Q0 > 0 once outside the hot loop.
+    m = G1 * m;
+    C = G1 * C * G1 + W1;
+    for (j in 1:r) {
+      real Fj = F[1, j];
+      real f = Fj * m;
+      real p = C * Fj;
+      real Q = Fj * p + V[j];
+      check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
+      real Q_inv = 1.0 / Q;
+      real e = y[j, 1] - f;
+      real A = p * Q_inv;
+      m += A * e;
+      C -= p * A;
+      acc += log(Q) + e * e * Q_inv;
+    }
+    for (t in 2:T) {
+      m = G1 * m;
+      C = G1 * C * G1 + W1;
+      for (j in 1:r) {
+        real Fj = F[1, j];
+        real f = Fj * m;
+        real p = C * Fj;
+        real Q = Fj * p + V[j];
+        real Q_inv = 1.0 / Q;
+        real e = y[j, t] - f;
+        real A = p * Q_inv;
+        m += A * e;
+        C -= p * A;
+        acc += log(Q) + e * e * Q_inv;
+      }
+    }
+    lp = -0.5 * acc;
+  } else {
+    matrix[n, n] Gt = G';
+    vector[n] m = m0;
+    matrix[n, n] C = C0;
+    for (t in 1:T) {
+      m = G * m;
+      C = symmetric_part(G * C * Gt) + W;
+      for (j in 1:r) {
+        vector[n] Fj = F[, j];
+        real f = dot_product(Fj, m);
+        vector[n] p = C * Fj;
+        real Q = dot_product(Fj, p) + V[j];
+        if (t == 1) check_positive("gaussian_dlm_obs_lpdf", "Q0", Q);
+        real Q_inv = 1.0 / Q;
+        real e = y[j, t] - f;
+        vector[n] A = p * Q_inv;
+        if (t < T || j < r) {
+          m += A * e;
+          C = symmetric_part(C - Q * (A * A'));
+        }
+        lp -= 0.5 * (log(Q) + e * e * Q_inv);
+      }
+    }
+  }
+  lp += -0.91893853320467274178 * r * T;
+  return lp;
+}

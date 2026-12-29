@@ -13,7 +13,6 @@
 #include "complex_scalar.cpp"       // NOLINT(bugprone-suspicious-include)
 #include "eltwise_expr.cpp"         // NOLINT(bugprone-suspicious-include)
 #include "message.cpp"              // NOLINT(bugprone-suspicious-include)
-#include "hmm_marginal.cpp"         // NOLINT(bugprone-suspicious-include)
 #include "mixture.cpp"              // NOLINT(bugprone-suspicious-include)
 #include "scalar_unary_ad.cpp"      // NOLINT(bugprone-suspicious-include)
 #include "sparse_data_product.cpp"  // NOLINT(bugprone-suspicious-include)

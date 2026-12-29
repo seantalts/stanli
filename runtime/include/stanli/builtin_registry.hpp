@@ -154,7 +154,6 @@ enum class BuiltinMatrixOp : uint8_t {
   Hypergeometric3F2,
   HypergeometricPFq,
   LogMix,
-  HmmMarginal,
   HmmHiddenStateProb,
   Quantile,
   // Functions returning a tuple of matrices and vectors, each result packed

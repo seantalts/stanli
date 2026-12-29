@@ -1798,7 +1798,6 @@ set(STANLI_TESTS
   test_lower_views
   test_native_matrix_pullbacks test_bounded_linalg test_lyapunov
   test_novar_p1
-  test_dlm_obs
   test_data test_e2e test_sampling
   test_ode_prog test_stanlir_program_conformance test_fixed_nvector
   test_ode_adjoint_direct
@@ -1828,7 +1827,6 @@ set(STANLI_TESTS
   test_structured_arrays test_pathfinder test_algorithms test_unconstrain
   test_init_interp test_constrain_structured test_novar_p2_constrain
   test_csr_times_vector
-  test_hmm_marginal
   test_laplace
   test_sparse_indicator_mv
   test_stdlib_programs)
@@ -1945,6 +1943,10 @@ if(STANLI_EMBED_OBJECT)
   stanli_add_engine_test(test_stdlib_custom_vjp VERIFY)
   # runtime/stdlib GP covariance edge-case and parity tests on interp and JIT.
   stanli_add_engine_test(test_stdlib_gp VERIFY)
+  # runtime/stdlib gaussian_dlm_obs_lpdf and hmm_marginal parity tests on
+  # interp and JIT.
+  stanli_add_engine_test(test_dlm_obs VERIFY)
+  stanli_add_engine_test(test_hmm_marginal VERIFY)
   # pass_unique_rows: each collapsed likelihood and deduplicated product
   # against the same model compiled without it, and the interpreter's bits
   # on the JIT (the test picks the engine for each program itself).

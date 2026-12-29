@@ -12504,34 +12504,6 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
                       b_.gather(b_.concat({materialize(w), materialize(zero)}),
                                 b_.constant_ivec(gather)));
   }
-  if (e.name == "gaussian_dlm_obs_lpdf" && e.args.size() == 7) {
-    vector<Val> a;
-    bool active = false;
-    for (const Expr& x : e.args) {
-      a.push_back(to_real(expr(x)));
-      active = active || autodiff(x);
-    }
-    if (a[0].kind != ViewKind::Matrix || a[2].kind != ViewKind::Matrix)
-      refuse_cat(e.name, ": y and G must be matrices");
-    // A kernel call takes six inputs, so the six model matrices travel as one.
-    vector<ValueId> parts;
-    int64_t len = 0;
-    for (size_t k = 1; k < 7; ++k) {
-      parts.push_back(materialize(a[k]));
-      len += a[k].scalar() ? 1 : a[k].len;
-    }
-    Val packed = vec_val(len);
-    packed.v = b_.concat(parts);
-    const bool propto = propto_active(e);
-    Val out;
-    return kernel(OP_GAUSSIAN_DLM_OBS_LPDF, {a[0], packed}, out,
-                  (uint8_t)((propto ? 1u : 0u) |
-                            (propto && active ? kMatrixActiveForward : 0u)),
-                  0x3,
-                  {(int32_t)a[0].rows, (int32_t)a[0].cols, (int32_t)a[2].rows,
-                   a[3].kind == ViewKind::Matrix ? 1 : 0},
-                  e.name);
-  }
   return nullopt;
 }
 

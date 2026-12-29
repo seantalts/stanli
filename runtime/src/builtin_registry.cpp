@@ -1246,12 +1246,11 @@ BuiltinMatrixMap builtin_matrix_map(
       map.result = real_scalar_shape();
       return map;
     }
-    case M::HmmMarginal:
     case M::HmmHiddenStateProb: {
       const auto [wr, wc] = req_mat(a);
       map.idata = {wr, wc};
       map.active_variant = kMatrixActiveForward;
-      map.result = op == M::HmmMarginal ? real_scalar_shape() : mat_s(wr, wc);
+      map.result = mat_s(wr, wc);
       return map;
     }
     case M::Quantile: {

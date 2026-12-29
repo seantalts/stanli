@@ -1,0 +1,53 @@
+// hmm_marginal(log_omegas, Gamma, rho), after Stan Math's
+// rev/fun/hmm_marginal.hpp and prim/err/hmm_check.hpp.
+//
+// The forward algorithm rescales each column by stop_grad(max(alpha)). Because
+// log(sum(alpha / c)) + log(c) == log(sum(alpha)) for any positive constant c,
+// detaching c with stop_grad keeps reverse-mode AD exact without a custom VJP
+// for the whole HMM and without propagating gradients through max().
+
+void hmm_check_consistent_size(string fn, string arg, int actual,
+                               int expected) {
+  if (actual != expected)
+    fatal_error(
+        fn, ": ", arg, " has dimension = ", actual,
+        ", expecting dimension = ", expected,
+        "; a function was called with arguments of different scalar, array, ",
+        "vector, or matrix types, and they were not consistently sized;  all ",
+        "arguments must be scalars or multidimensional values of the same ",
+        "shape.");
+}
+
+void hmm_check_args(string fn, matrix log_omegas, matrix Gamma, vector rho) {
+  int K = rows(log_omegas);
+  hmm_check_consistent_size(fn, "rho", rows(rho), K);
+  check_square(fn, "Gamma", Gamma);
+  if (rows(Gamma) == 0)
+    fatal_error(fn, ": Gamma has size 0, but must have a non-zero size");
+  if (cols(Gamma) != K)
+    fatal_error(fn, ": Columns of Gamma (", cols(Gamma),
+                ") and rows of log_omegas (", K, ") must match in size");
+  if (cols(log_omegas) <= 0)
+    fatal_error(fn, ": log_omegas must have at least one column");
+  check_simplex(fn, "rho", rho);
+  for (i in 1:rows(Gamma))
+    check_simplex(fn, "Gamma[i, ]", Gamma[i, ]');
+}
+
+real hmm_marginal(matrix log_omegas, matrix Gamma, vector rho) {
+  hmm_check_args("hmm_marginal", log_omegas, Gamma, rho);
+  int K = rows(log_omegas);
+  int T = cols(log_omegas);
+  matrix[K, K] Gt = Gamma';
+  vector[K] alpha = exp(log_omegas[, 1]) .* rho;
+  real norm = stop_grad(max(alpha));
+  alpha = alpha / norm;
+  real log_norm = log(norm);
+  for (t in 2:T) {
+    alpha = exp(log_omegas[, t]) .* (Gt * alpha);
+    real col_norm = stop_grad(max(alpha));
+    alpha = alpha / col_norm;
+    log_norm = log(col_norm) + log_norm;
+  }
+  return log(sum(alpha)) + log_norm;
+}

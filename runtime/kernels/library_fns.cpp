@@ -1,12 +1,9 @@
 // Closed-form double kernels from Stan Math's library: determinant,
 // log_determinant_spd, chol2inv, the trace forms, norms, distance,
 // log_mix, the CSR products, hmm_hidden_state_prob and quantile.
-// register_library_kernels() registers these, gaussian_dlm_obs (dlm_obs.cpp),
-// hmm_marginal (hmm_marginal.cpp) and the library functions on a nested var
-// tape (library_special.cpp, library_matrix_exp.cpp, library_qr.cpp,
-// library_spectral.cpp, library_ginv.cpp).
-#include "dlm_obs.hpp"
-#include "hmm_marginal.hpp"
+// register_library_kernels() registers these and the library functions on a
+// nested var tape (library_special.cpp, library_matrix_exp.cpp,
+// library_qr.cpp, library_spectral.cpp, library_ginv.cpp).
 
 #include "library_fns_impl.hpp"
 
@@ -493,10 +490,8 @@ void quantile_bwd(KernelCtx&) {}
 
 void register_library_kernels() {
   register_kernel(OP_QUANTILE, Kernel{quantile_fwd, quantile_bwd, nullptr});
-  register_kernel(OP_GAUSSIAN_DLM_OBS_LPDF, make_gaussian_dlm_obs_kernel());
   register_kernel(OP_LOG_MIX_VEC,
                   Kernel{log_mix_vec_fwd, log_mix_vec_bwd, nullptr});
-  register_hmm_marginal_kernel();
   register_kernel(
       OP_HMM_HIDDEN_STATE_PROB,
       Kernel{hmm_hidden_state_prob_fwd, hmm_hidden_state_prob_bwd, nullptr});
