@@ -503,3 +503,51 @@ STANLI_FUSED_GLM_DIAG=1 ./build-rel/bench_grad my_model.mir my_data.json 10
 
 For a step-by-step trace of three complete models through every compiler and
 runtime layer, see [`lowering-walkthrough.md`](lowering-walkthrough.md).
+
+---
+
+## 7. Optimization ROI (Paired-ABBA Corpus Ablation)
+
+To measure how much each optimization contributes relative to its code size,
+`stanli` ships a permanent `--ablate-pass <name>` flag (on `bench_grad` and
+`stanli_check`, working in shipped `STANLI_DEBUG_SWITCHES=OFF` Release builds
+with zero hot-path overhead) and a paired-ABBA harness
+([`harnesses/ablate_roi.py`](../harnesses/ablate_roi.py)).
+
+The table below reports a **leave-one-out, paired 3-round ABBA sweep** across
+411 corpus models on Linux x86-64 (`9b38a7c01`, `STANLI_DEBUG_SWITCHES=OFF`,
+0 timeouts, 411/411 ok). Ratios are `ablated / baseline` (higher means the
+optimization saves more time), `Fam GM` and `v3 Eff %` use the iterative 10%
+family-cap weighting in `tools/hillclimb/scorecard.py:compute_family_metrics()`,
+and `Own LOC` excludes the shared `libs/veclift/` compiler backend
+(`14,195` LOC).
+
+| Optimization | Pass (`--ablate-pass`) | Own LOC | All-411 GM | Fam GM | v3 Eff % | Helped (`>5%` / `>20%` / `>2×`) | Regr (`<0.95` / `<0.80`) | Top 3 Beneficiaries (`off/on`) |
+| --- | --- | ---: | ---: | ---: | ---: | --- | --- | --- |
+| Whole-model `veclift` JIT | `jit` | 10,860 | **5.787×** | 5.916× | +374.70% | 393 / 384 / 363 | 0 / 0 | `brms_asymlaplace` 37.87×, `brms_zi_asymlaplace` 34.83×, `cm_lba2` 31.13× |
+| Constant fold, LICM, CSE, store forward | `algebra` | 2,397 | **1.374×** | 1.361× | +32.43% | 222 / 130 / 64 | 12 / 0 | `aalto_poisson_hurdle` 284.46×, `ch12_m12_3` 110.70×, `aalto_poisson_simple` 72.29× |
+| 64-element SIMD block loops | `block_loops` | 5,995 | **1.307×** | 1.308× | +12.90% | 176 / 136 / 61 | 1 / 0 | `radon_pooled` 7.99×, `logearn_logheight_male` 7.83×, `logearn_interaction` 7.59× |
+| Stdlib density inlining | `inline_stdlib` | 1,170 | **1.182×** | 1.188× | +14.32% | 170 / 103 / 24 | 8 / 0 | `aalto_poisson_simple` 56.11×, `casestudies_scr_marginalized` 7.29×, `brms_binomial` 7.13× |
+| Loop vectorization & stripmine | `vectorize_loops` | 3,560 | **1.175×** | 1.154× | +45.70% | 90 / 68 / 40 | 8 / 0 | `ch12_m12_4` 2,123.48×, `ch12_m12_5` 11.33×, `ch12_m12_7` 11.29× |
+| Loop-data hoist & specialize | `loop_data_hoist` | 1,006 | **1.053×** | 1.046× | +10.26% | 117 / 25 / 4 | 3 / 0 | `Survey_model` 4.66×, `casestudies_scr_marginalized` 4.43×, `brms_zi_binomial` 2.76× |
+| Fused GLM + gather kernels | `fused_glm` | 4,481 | **1.040×** | 1.039× | +3.43% | 33 / 26 / 12 | 10 / 3 | `gpcm_latent_reg_irt` 4.47×, `wells_dist100_model` 3.20×, `grsm_latent_reg_irt` 2.76× |
+| Fold loop target terms | `fold_target_terms` | 1,223 | **1.034×** | 1.038× | +0.33% | 74 / 7 / 3 | 7 / 0 | `aalto_poisson_simple` 54.19×, `ch11_m_pois` 4.64×, `ch11_m11_9` 3.62× |
+| Hoist loop-invariant division | `hoist_inv_div` | 311 | **1.032×** | 1.029× | +0.24% | 66 / 29 / 0 | 1 / 0 | `radon_pooled` 1.66×, `log10earn_height` 1.54×, `earn_height` 1.53× |
+| Density rerolling & sum runs | `reroll_densities` | 2,283 | **1.027×** | 1.033× | +149.02% | 16 / 12 / 4 | 6 / 1 | `casestudies_scr_marginalized` 84.38×, `gpcm_latent_reg_irt` 10.94×, `dogs` 3.15× |
+| Prep-time loop data tables | `loop_data_tables` | 2,814 | **1.026×** | 1.022× | +112.83% | 32 / 17 / 1 | 9 / 1 | `ctsem_ctsm_post4_100` 13.56×, `examplemodels_ms` 1.94×, `brms_cratio_cs` 1.77× |
+| Small-matrix scalarization | `small_matrix` | 839 | **1.022×** | 1.020× | +3.03% | 24 / 14 / 5 | 3 / 0 | `bmgarch_bekk_arma` 3.36×, `casestudies_stanecon_joint_iv` 3.27×, `ctsem_ctsm` 2.27× |
+| SROA small carried vectors | `sroa` | 2,209 | **1.013×** | 1.012× | +2.89% | 13 / 6 / 3 | 2 / 0 | `normal_mixture_k` 4.88×, `hbayesdm_prl_rp` 2.61×, `brms_acat` 2.19× |
+| Repeated-row GLM collapse | `unique_rows` | 989 | **1.010×** | 1.011× | +0.05% | 7 / 3 / 1 | 1 / 0 | `nes_logit_model` 24.56×, `prophet` 1.36×, `brms_pois_fixed` 1.25× |
+| AD tape rematerialization | `remat_tape` | 210 | **1.006×** | 1.007× | +2.18% | 23 / 3 / 0 | 3 / 0 | `examplemodels_cjs_cov_raneff` 1.28×, `examplemodels_ms` 1.24×, `irt_2pl` 1.24× |
+| Partition data-select loops | `partition_selects` | 517 | **1.003×** | 1.004× | -0.04% | 5 / 2 / 1 | 3 / 0 | `aalto_bern` 3.00×, `Mt_model` 1.42×, `diamonds` 1.15× |
+| Sparse data matrix-vector | `sparse_mv` | 164 | **1.002×** | 1.002× | +0.57% | 5 / 2 / 0 | 2 / 0 | `nn_rbm1bJ10` 1.77×, `irt_2pl` 1.24×, `diamonds` 1.13× |
+| Selective runtime AVX2 dispatch | `avx2` | 514 | **1.001×** | 1.000× | -0.09% | 4 / 1 / 0 | 1 / 0 | `kronecker_gp` 1.21×, `brms_gp_matern32` 1.10×, `gp_fit_multi_output` 1.06× |
+| Hoist unary ops past gather | `hoist_unary_gather` | 540 | **1.000×** | 1.000× | +0.05% | 6 / 1 / 0 | 5 / 0 | `ldaK2` 1.34×, `diamonds` 1.15×, `radon_variable_slope_noncentered` 1.09× |
+| Row-panel L1 tiling | `row_panel` | 1,264 | **1.000×** | 1.000× | +0.94% | 4 / 0 / 0 | 2 / 0 | `diamonds` 1.16×, `nn_rbm1bJ100` 1.08×, `arK` 1.06× |
+
+### Methodology & Caveats
+
+- **Reproducing:** `python3 harnesses/ablate_roi.py <posteriordb> <out_dir> --bin build-rel/bench_grad --rounds 3` (each arm interleaves baseline and ablated evaluations round-by-round on the same binary, writing full raw per-model JSONL files under `<out_dir>`).
+- **Leave-one-out interactions:** Passes interact rather than add independently. `jit` disables whole-model JIT while leaving microkernel JITs active; `inline_stdlib` exposes loops to `block_loops` and `fold_target_terms` (so models like `aalto_poisson_simple` show up in multiple arms); `vectorize_loops` and `reroll_densities` feed downstream `fused_glm` and `unique_rows` passes.
+- **LOC accounting:** `Own LOC` counts each pass's own implementation lines (splitting sub-passes inside `stanlir_loop_tables.cpp`, `stanlir_pass_data.cpp`, and `stanlir_pass_loops.cpp`). The shared `libs/veclift/` compiler backend (`14,195` LOC) is reported separately rather than charged to `jit` or `block_loops`.
+- **Non-speed goals & multi-threading:** `remat_tape` primarily reduces reverse-AD tape memory rather than warm latency; `loop_data_tables` trades preparation time and table memory for warm-gradient speed. Because `bench_grad` runs single-threaded (`outline_parfor = false`), multi-threaded `OP_PAR_FOR` 1T → 8T scaling is documented separately in [`within-chain-parallelism.md`](within-chain-parallelism.md).

@@ -63,52 +63,32 @@ DEFAULT_ARMS = [
     "avx2",
 ]
 
-# Own-pass source files (relative to repo root), kept distinct from shared
-# libs/veclift core infrastructure.
-ARM_OWN_FILES = {
-    "jit": ["runtime/src/jit_veclift.cpp", "runtime/src/jit_veclift_ops.cpp",
-            "runtime/src/jit_veclift_vec.cpp", "runtime/src/jit_veclift_block.cpp",
-            "runtime/src/jit_veclift_emit.hpp"],
-    "block_loops": ["runtime/src/stanlir_block_plan.cpp",
-                    "runtime/include/stanli/stanlir_block_plan.hpp"],
-    "inline_stdlib": ["runtime/src/stanlir_stdlib_inline.cpp"],
-    "vectorize_loops": ["runtime/src/stanlir_pass_loops.cpp"],
-    "loop_data_hoist": ["runtime/src/stanlir_pass_data.cpp"],
-    "partition_selects": ["runtime/src/stanlir_pass_data.cpp"],
-    "fold_target_terms": ["runtime/src/stanlir_pass_data.cpp"],
-    "hoist_inv_div": ["runtime/src/stanlir_pass_loops.cpp"],
-    "hoist_unary_gather": ["runtime/src/stanlir_pass_algebra.cpp"],
-    "fused_glm": ["runtime/src/stanlir_fuse_glm.cpp",
-                  "runtime/kernels/fused_glm_gather.cpp"],
-    "algebra": ["runtime/src/stanlir_pass_algebra.cpp"],
-    "reroll_densities": ["runtime/src/stanlir_reroll.cpp"],
-    "loop_data_tables": ["runtime/src/stanlir_loop_tables.cpp"],
-    "small_matrix": ["runtime/src/stanlir_small_matrix.cpp"],
-    "sroa": ["runtime/src/stanlir_pass_sroa.cpp"],
-    "unique_rows": ["runtime/src/stanlir_unique_row.cpp"],
-    "remat_tape": ["runtime/src/stanlir_ad.cpp"],
-    "sparse_mv": ["runtime/src/stanlir_sparse_mv.cpp"],
-    "row_panel": ["runtime/src/stanlir_row_panel.cpp",
-                  "runtime/kernels/row_panel.cpp"],
-    "avx2": ["runtime/kernels/avx2_dispatch_kernels.cpp",
-             "runtime/include/stanli/avx2_dispatch.hpp"],
+# Audited per-pass own C++ LOC (excluding shared libs/veclift core, 14,195 LOC).
+# Sub-passes that live inside a shared source file are accounted by their own
+# line ranges rather than the entire parent file.
+SHARED_VECLIFT_CORE_LOC = 14195
+ARM_OWN_LOC = {
+    "jit": 10860,               # non-block frontend (+14,195 shared veclift core)
+    "block_loops": 5995,        # jit_veclift_block + block_plan + block_prog + formulas + mark_block_loops
+    "fused_glm": 4481,          # stanlir_fuse_glm.{cpp,hpp} + fused_glm_gather.cpp + fused_glm_math.hpp
+    "vectorize_loops": 3560,    # vectorize/unroll/stripmine/runtime-sum-fold slice of stanlir_pass_loops.cpp
+    "loop_data_tables": 2814,   # stanlir_loop_tables.cpp:1-2756,3001-3058
+    "algebra": 2397,            # stanlir_pass_algebra.cpp
+    "reroll_densities": 2283,   # stanlir_reroll.cpp (1,793) + pass_sum_density_runs (~490)
+    "sroa": 2209,               # stanlir_pass_sroa.cpp:1-2209
+    "row_panel": 1264,          # stanlir_row_panel.cpp + kernels/row_panel.cpp
+    "fold_target_terms": 1223,  # stanlir_pass_data.cpp:1057-2279
+    "inline_stdlib": 1170,      # stanlir_stdlib_inline.cpp
+    "loop_data_hoist": 1006,    # stanlir_loop_tables.cpp:3059-4064
+    "unique_rows": 989,         # stanlir_unique_row.{cpp,hpp}
+    "small_matrix": 839,        # stanlir_small_matrix.{cpp,hpp}
+    "hoist_unary_gather": 540,  # stanlir_pass_data.cpp:2752-3291
+    "partition_selects": 517,   # stanlir_loop_tables.cpp:4065-4581
+    "avx2": 514,                # avx2_dispatch_kernels.cpp + avx2_dispatch.hpp
+    "hoist_inv_div": 311,       # stanlir_pass_data.cpp:3574-3884
+    "remat_tape": 210,          # stanlir_ad.cpp remat helpers
+    "sparse_mv": 164,           # stanlir_sparse_mv.cpp
 }
-
-SHARED_VECLIFT_FILES = sorted(
-    str(p.relative_to(REPO))
-    for p in (REPO / "libs/veclift").rglob("*")
-    if p.is_file() and p.suffix in {".hpp", ".cpp"}
-)
-
-
-def count_lines(rel_paths):
-    total = 0
-    for rel in rel_paths:
-        p = REPO / rel
-        if p.exists():
-            with p.open("rb") as fh:
-                total += sum(1 for _ in fh)
-    return total
 
 
 def geomean(vals):
@@ -118,7 +98,7 @@ def geomean(vals):
     return math.exp(sum(math.log(v) for v in pos) / len(pos))
 
 
-def summarize_arm(arm, records):
+def summarize_arm(arm, records, grad_counts=None):
     ok_rows = []
     n_fail = 0
     n_timeout = 0
@@ -154,12 +134,23 @@ def summarize_arm(arm, records):
     regressed_lt95 = sum(1 for x in ratios if x < 0.95)
     regressed_lt80 = sum(1 for x in ratios if x < 0.80)
 
-    legacy_base_s = sum(r["base_ms"] for r in ok_rows) / 1000.0
-    legacy_abl_s = sum(r["cand_ms"] for r in ok_rows) / 1000.0
-    legacy_saved_s = legacy_abl_s - legacy_base_s
-    legacy_saved_pct = (
-        100.0 * legacy_saved_s / legacy_abl_s if legacy_abl_s > 0 else 0.0
-    )
+    legacy_saved_s = None
+    legacy_saved_pct = None
+    if grad_counts:
+        base_s_tot = sum(
+            r["base_ms"] * grad_counts[r["model"]] / 1000.0
+            for r in ok_rows
+            if r["model"] in grad_counts
+        )
+        abl_s_tot = sum(
+            r["cand_ms"] * grad_counts[r["model"]] / 1000.0
+            for r in ok_rows
+            if r["model"] in grad_counts
+        )
+        legacy_saved_s = abl_s_tot - base_s_tot
+        legacy_saved_pct = (
+            100.0 * legacy_saved_s / abl_s_tot if abl_s_tot > 0 else 0.0
+        )
 
     fam_metrics = compute_family_metrics(ok_rows) if ok_rows else {}
     fam_gm = (
@@ -170,11 +161,10 @@ def summarize_arm(arm, records):
     eff_pct = fam_metrics.get("effective_total_delta_pct")
 
     top3 = sorted(ok_rows, key=lambda r: r["ratio"], reverse=True)[:3]
-    own_loc = count_lines(ARM_OWN_FILES.get(arm, []))
+    own_loc = ARM_OWN_LOC.get(arm, 0)
     return dict(
         arm=arm,
         own_loc=own_loc,
-        own_files=ARM_OWN_FILES.get(arm, []),
         n_ok=len(ok_rows),
         n_fail=n_fail,
         n_timeout=n_timeout,
@@ -348,12 +338,30 @@ def run_ablation_arm(
     return records
 
 
-def format_markdown(summaries, shared_veclift_loc):
+def load_grad_counts(path):
+    import gzip
+
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rt") as fh:
+        data = json.load(fh)
+    models = data.get("models", data)
+    out = {}
+    for name, entry in models.items():
+        if isinstance(entry, dict):
+            grads = entry.get("gradients", {})
+            if isinstance(grads, dict) and isinstance(grads.get("total"), (int, float)):
+                out[name] = float(grads["total"])
+    return out
+
+
+def format_markdown(summaries, shared_veclift_loc, show_raw_seconds=False):
+    raw_hdr = " Raw Saved (s / %) |" if show_raw_seconds else ""
+    raw_sep = "---:|" if show_raw_seconds else ""
     lines = [
         f"Shared `libs/veclift/` core (excluded from per-pass own LOC): **{shared_veclift_loc}** LOC.",
         "",
-        "| Arm | Own LOC | OK/Fail/TO | All GM | Fam GM | v3 Eff % | 409 Saved (s / %) | Helped (>5/>20/>2x) | Regr (<0.95/<0.80) | Top 3 (`off/on`) |",
-        "|---|---:|---|---:|---:|---:|---:|---|---|---|",
+        f"| Arm | Own LOC | OK/Fail/TO | All GM | Fam GM | v3 Eff % |{raw_hdr} Helped (>5/>20/>2x) | Regr (<0.95/<0.80) | Top 3 (`off/on`) |",
+        f"|---|---:|---|---:|---:|---:|{raw_sep}---|---|---|",
     ]
     for s in sorted(
         summaries,
@@ -364,11 +372,16 @@ def format_markdown(summaries, shared_veclift_loc):
         eff = f"{s['eff_total_pct']:+.2f}%" if s["eff_total_pct"] is not None else "n/a"
         fam_gm = f"{s['fam_gm_ratio']:.3f}x" if math.isfinite(s["fam_gm_ratio"]) else "n/a"
         all_gm = f"{s['all_gm_ratio']:.3f}x" if math.isfinite(s["all_gm_ratio"]) else "n/a"
+        raw_col = ""
+        if show_raw_seconds:
+            if s["legacy_saved_s"] is not None:
+                raw_col = f" {s['legacy_saved_s']:+.1f}s ({s['legacy_saved_pct']:+.1f}%) |"
+            else:
+                raw_col = " n/a |"
         lines.append(
             f"| `{s['arm']}` | {s['own_loc']} | {s['n_ok']}/{s['n_fail']}/{s['n_timeout']} "
-            f"| {all_gm} | {fam_gm} | {eff} "
-            f"| {s['legacy_saved_s']:+.1f}s ({s['legacy_saved_pct']:+.1f}%) "
-            f"| {s['helped_gt5']}/{s['helped_gt20']}/{s['helped_gt2x']} "
+            f"| {all_gm} | {fam_gm} | {eff} |{raw_col} "
+            f"{s['helped_gt5']}/{s['helped_gt20']}/{s['helped_gt2x']} "
             f"| {s['regressed_lt95']}/{s['regressed_lt80']} | {top3} |"
         )
     return "\n".join(lines) + "\n"
@@ -388,6 +401,17 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--models-limit", type=int, default=0)
     ap.add_argument("--pin-cores", default=None, metavar="CORES")
+    ap.add_argument(
+        "--show-raw-seconds",
+        action="store_true",
+        help="include optional total seconds saved weighted by benchmark-points.json.gz gradients.total",
+    )
+    ap.add_argument(
+        "--benchmark-points",
+        type=pathlib.Path,
+        default=REPO / "docs/internal/artifacts/benchmark-points.json.gz",
+        help="gradient-count artifact used when --show-raw-seconds is set",
+    )
     args = ap.parse_args()
 
     binary = args.bin.resolve()
@@ -398,6 +422,11 @@ def main():
     )
     pin_cores = parse_pin_cores(args.pin_cores) if args.pin_cores else None
     taskset_path = shutil.which("taskset") if pin_cores else None
+    grad_counts = (
+        load_grad_counts(args.benchmark_points)
+        if args.show_raw_seconds and args.benchmark_points.exists()
+        else None
+    )
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     work = args.out_dir / "work"
@@ -408,7 +437,7 @@ def main():
         selected = selected[: args.models_limit]
 
     runner = Runner(args.out_dir)
-    shared_veclift_loc = count_lines(SHARED_VECLIFT_FILES)
+    shared_veclift_loc = SHARED_VECLIFT_CORE_LOC
     manifest = dict(
         binary=str(binary),
         binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
@@ -443,9 +472,11 @@ def main():
             pin_cores=pin_cores,
             taskset_path=taskset_path,
         )
-        summaries.append(summarize_arm(arm, records))
+        summaries.append(summarize_arm(arm, records, grad_counts=grad_counts))
 
-    md = format_markdown(summaries, shared_veclift_loc)
+    md = format_markdown(
+        summaries, shared_veclift_loc, show_raw_seconds=args.show_raw_seconds
+    )
     (args.out_dir / "summary.json").write_text(
         json.dumps(
             dict(shared_veclift_loc=shared_veclift_loc, arms=summaries),
