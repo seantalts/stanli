@@ -543,15 +543,47 @@ void layout_values(Module& m) {
   // an Eigen reduction over an unaligned Map peels scalars up to the first
   // aligned packet, so its grouping, and thus its rounding, would depend on
   // where the value sits (the storage itself is malloc'ed, 16-byte aligned).
+  // Pack roots referenced by AD functions ahead of other live roots and dead
+  // roots so the hot working set stays contiguous in cache and TLB while
+  // keeping distinct root spans disjoint.
+  std::vector<uint8_t> root_tier(nv, 0);  // 0=dead, 1=other live, 2=AD live
+  auto mark_val = [&](ValueId v, uint8_t tier) {
+    if (!v.valid() || v.v >= nv) return;
+    uint8_t& slot = root_tier[storage_root(m, v.v)];
+    if (tier > slot) slot = tier;
+  };
+  auto mark_region = [&](auto&& self, RegionId rid, uint8_t tier) -> void {
+    if (!rid.valid() || rid.v >= m.regions.size()) return;
+    const Region& r = m.regions[rid.v];
+    for (ValueId a : r.args) mark_val(a, tier);
+    for (OpId oi : r.ops) {
+      const Op& op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k), tier);
+      for (int k = 0; k < op.n_out; ++k) mark_val(m.out(op, k), tier);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), tier);
+    }
+  };
+  for (const Function& f : m.functions) {
+    const uint8_t tier =
+        (f.role == FunctionRole::FwdBwd || f.role == FunctionRole::Fwd ||
+         f.role == FunctionRole::Bwd)
+            ? 2
+            : 1;
+    for (ValueId v : f.params) mark_val(v, tier);
+    for (ValueId v : f.results) mark_val(v, tier);
+    mark_region(mark_region, f.body, tier);
+  }
   constexpr int64_t kAlign = 2;
   int64_t n = 0;
-  for (size_t v = 0; v < nv; ++v)
-    if (storage_root(m, (uint32_t)v) == v) {
-      const int64_t size = m.types[v].size();
-      if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
-      m.val_offset[v] = n;
-      n += size;
-    }
+  for (uint8_t want : {uint8_t{2}, uint8_t{1}, uint8_t{0}}) {
+    for (size_t v = 0; v < nv; ++v)
+      if (storage_root(m, (uint32_t)v) == v && root_tier[v] == want) {
+        const int64_t size = m.types[v].size();
+        if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
+        m.val_offset[v] = n;
+        n += size;
+      }
+  }
   for (size_t v = 0; v < nv; ++v)
     m.val_offset[v] = m.val_offset[storage_root(m, (uint32_t)v)];
   m.n_vals = n;
@@ -4442,11 +4474,14 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
     fn.n_adj_entry = new_entry;
   }
 
-  // Loop-local kRegionOwned cells in flat non-kForBlock For loops.
+  // Region-local kRegionOwned cells in non-kForBlock For bodies and If arms.
   {
     std::vector<uint32_t> owner;
     init_local_owner(owner);
-    std::vector<RegionId> flat_for_bodies;
+    std::vector<RegionId> local_regions;
+    // Skip regions nested inside kForBlock loops so we do not mark
+    // kAdjOverwrite on ops that plan_block_loop expects to stay additive.
+    std::vector<uint8_t> in_block_for(m.regions.size(), 0);
     for_each_touch(
         fn.body,
         [&](uint32_t c, RegionId r) {
@@ -4455,22 +4490,23 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
                          ? kIneligible
                          : r.v;
         },
-        [&](RegionId, const Op& op) {
-          if (op.kind != OpKind::For || (op.law & kForBlock) ||
-              op.n_regions != 1)
+        [&](RegionId cr, const Op& op) {
+          if (in_block_for[cr.v] ||
+              (op.kind == OpKind::For && (op.law & kForBlock))) {
+            for (int k = 0; k < op.n_regions; ++k)
+              in_block_for[op.region_id(k).v] = 1;
             return;
-          const RegionId body = op.region_id(0);
-          bool flat = true;
-          for (OpId boi : m.regions[body.v].ops)
-            if (m.op(boi).n_regions > 0) {
-              flat = false;
-              break;
-            }
-          if (flat) flat_for_bodies.push_back(body);
+          }
+          if (op.kind == OpKind::For && op.n_regions == 1) {
+            local_regions.push_back(op.region_id(0));
+          } else if (op.kind == OpKind::If && op.n_regions == 2) {
+            local_regions.push_back(op.region_id(0));
+            local_regions.push_back(op.region_id(1));
+          }
         });
     std::vector<uint8_t> lstate(nc);
     std::vector<std::vector<OpId>> leading_zeros(nc), trailing_zeros(nc);
-    for (RegionId r : flat_for_bodies) {
+    for (RegionId r : local_regions) {
       std::vector<uint32_t> local_cells;
       lstate.assign(nc, 3);  // 3=non-local, 0=untouched, 1=ow, 2=zero
       for (uint32_t c = 0; c < nc; ++c)
@@ -4485,6 +4521,8 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
       for (OpId oi : m.regions[r.v].ops) {
         const Op op = m.op(oi);
         if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) break;
+        // owner[c] == r.v excludes cells touched in any nested sub-region.
+        if (op.n_regions > 0) continue;
         const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
         if (is_full_adj_zero(op, eff)) {
           const uint32_t c = eff.writes[0].cell;
