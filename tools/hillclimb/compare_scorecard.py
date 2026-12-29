@@ -8,10 +8,13 @@ Verdicts follow docs/hill-climbing.md:
   - LAYER_LOWER: passes all hard invariants, adds bounded code only when it
     delivers a general speed win, reduces a higher-layer mechanism count, or
     explicitly records unlocked deletions for the next cycle.
-  - REJECT: fails correctness, causes a >+5% regression, fails the blind
-    held-out aggregate veto, exceeds binary `.text` growth/hard-cap guardrails
-    (>+10% per overnight session or >2x anchor by default), or adds complexity
-    without qualifying gain.
+  - REJECT: fails correctness, regresses family-deduplicated 10%-capped
+    effective total time (`effective_total_delta_pct > 0.0%`), has a verified
+    per-model regression >+3.0% (models >+3.0% are flagged for pinned 7r/15r
+    recheck) or any >+5.0% hard regression, fails the blind held-out aggregate
+    veto, exceeds binary `.text` growth/hard-cap guardrails (>+10% per
+    overnight session or >2x anchor by default), or adds complexity without
+    qualifying gain.
 
 Optionally appends a structured entry to a JSONL ledger so kept and rejected
 hypotheses are never silently lost or repeated.
@@ -88,7 +91,15 @@ def compute_deltas(base: dict[str, Any], cand: dict[str, Any]) -> dict[str, Any]
       perf[arch] = {
           "median_pct": entry.get("median_pct"),
           "geomean_pct": entry.get("geomean_pct"),
+          "family_geomean_pct": entry.get("family_geomean_pct"),
+          "effective_total_delta_pct": entry.get("effective_total_delta_pct"),
+          "raw_total_ms": entry.get("raw_total_ms"),
+          "raw_total_pct": entry.get("raw_total_pct"),
+          "n_gt_3pct": entry.get("n_gt_3pct"),
           "n_gt_5pct": entry.get("n_gt_5pct", 0),
+          "models_gt_3pct": entry.get("models_gt_3pct"),
+          "n_verified_gt_3pct": entry.get("n_verified_gt_3pct"),
+          "max_verified_model_delta_pct": entry.get("max_verified_model_delta_pct"),
           "n_fail": entry.get("n_fail", 0),
           "worst_delta_pct": entry.get("worst_delta_pct"),
       }
@@ -175,12 +186,110 @@ def _is_pos_int(v: Any) -> bool:
   return isinstance(v, int) and not isinstance(v, bool) and v >= 1
 
 
+def _check_v3_perf_gates(
+    arch: str,
+    p: dict[str, Any],
+    *,
+    max_regression_pct: float,
+    max_verified_regression_pct: float,
+    max_effective_total_delta_pct: float,
+) -> tuple[list[str], list[dict[str, Any]]]:
+  """Enforce v3 effective total-time and verified per-model regression caps."""
+  errs: list[str] = []
+  recheck_flags: list[dict[str, Any]] = []
+
+  eff_total = p.get("effective_total_delta_pct")
+  if eff_total is not None:
+    if not _is_finite_num(eff_total):
+      errs.append(f"{arch}_nonfinite_effective_total_delta_pct")
+    elif float(eff_total) > max_effective_total_delta_pct:
+      errs.append(
+          f"{arch}_effective_total_regression:"
+          f"{float(eff_total):+.4f}%>{max_effective_total_delta_pct:+.2f}%"
+      )
+
+  fam_geo = p.get("family_geomean_pct")
+  if fam_geo is not None and not _is_finite_num(fam_geo):
+    errs.append(f"{arch}_nonfinite_family_geomean_pct")
+
+  n_ver_gt3 = p.get("n_verified_gt_3pct")
+  if n_ver_gt3 is not None:
+    if not _is_nonneg_int(n_ver_gt3):
+      errs.append(f"{arch}_invalid_n_verified_gt_3pct")
+    elif n_ver_gt3 > 0:
+      errs.append(
+          f"{arch}_verified_regressions_gt_{max_verified_regression_pct:g}pct:{n_ver_gt3}"
+      )
+
+  max_ver = p.get("max_verified_model_delta_pct")
+  if max_ver is not None:
+    if not _is_finite_num(max_ver):
+      errs.append(f"{arch}_nonfinite_max_verified_model_delta_pct")
+    elif float(max_ver) > max_verified_regression_pct:
+      errs.append(
+          f"{arch}_max_verified_model_delta:"
+          f"{float(max_ver):+.2f}%>{max_verified_regression_pct:g}%"
+      )
+
+  n_gt3 = p.get("n_gt_3pct")
+  if n_gt3 is not None and not _is_nonneg_int(n_gt3):
+    errs.append(f"{arch}_invalid_n_gt_3pct")
+
+  raw_flagged = p.get("models_gt_3pct")
+  unverified_models: list[dict[str, Any]] = []
+  if isinstance(raw_flagged, list):
+    for item in raw_flagged:
+      if not isinstance(item, dict):
+        continue
+      d_val = item.get("delta_pct")
+      if not _is_finite_num(d_val) or float(d_val) <= max_verified_regression_pct:
+        continue
+      if item.get("verified") is True:
+        if n_ver_gt3 is None and max_ver is None:
+          errs.append(
+              f"{arch}_verified_model_regression:{item.get('model', '<unknown>')}"
+              f"={float(d_val):+.2f}%>{max_verified_regression_pct:g}%"
+          )
+      else:
+        unverified_models.append(item)
+
+  ver_count = n_ver_gt3 if _is_nonneg_int(n_ver_gt3) else 0
+  unverified_count = (
+      len(unverified_models)
+      if unverified_models
+      else (max(0, n_gt3 - ver_count) if _is_nonneg_int(n_gt3) else 0)
+  )
+  worst = p.get("worst_delta_pct")
+  if (
+      unverified_count == 0
+      and n_gt3 is None
+      and raw_flagged is None
+      and max_ver is None
+      and n_ver_gt3 is None
+      and _is_finite_num(worst)
+      and max_verified_regression_pct < float(worst) <= max_regression_pct
+  ):
+    unverified_count = 1
+
+  if unverified_count > 0:
+    recheck_flags.append({
+        "arch": arch,
+        "reason": f"{arch}_needs_pinned_recheck_gt_{max_verified_regression_pct:g}pct",
+        "count": unverified_count,
+        "models": unverified_models,
+        "recommended_rounds": [7, 15],
+    })
+
+  return errs, recheck_flags
+
+
 def _validate_heldout(
     heldout: dict[str, Any] | None,
     *,
     max_regression_pct: float,
     heldout_max_geomean_pct: float,
     require_heldout: bool,
+    max_effective_total_delta_pct: float = 0.0,
 ) -> list[str]:
   if heldout is None:
     return ["heldout_veto:missing_evidence"] if require_heldout else []
@@ -228,6 +337,12 @@ def _validate_heldout(
     errs.append("heldout_veto:missing_or_invalid_n_gt_5pct")
   elif ng5 > 0:
     errs.append(f"heldout_veto:n_gt_5pct={ng5}")
+  heff = heldout.get("effective_total_delta_pct")
+  if heff is not None:
+    if not _is_finite_num(heff):
+      errs.append("heldout_veto:nonfinite_effective_total_delta_pct")
+    elif float(heff) > max_effective_total_delta_pct:
+      errs.append(f"heldout_veto:effective_total_delta_pct={float(heff):+.2f}%")
   return errs
 
 
@@ -365,6 +480,8 @@ def evaluate_track(
     track: dict[str, Any],
     *,
     max_regression_pct: float = 5.0,
+    max_verified_regression_pct: float = 3.0,
+    max_effective_total_delta_pct: float = 0.0,
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
@@ -526,6 +643,16 @@ def evaluate_track(
       if not has_agg:
         hard_fail = True
         reasons.append(f"{arch}_missing_aggregate_perf_metric")
+      v3_errs, _ = _check_v3_perf_gates(
+          arch,
+          p,
+          max_regression_pct=max_regression_pct,
+          max_verified_regression_pct=max_verified_regression_pct,
+          max_effective_total_delta_pct=max_effective_total_delta_pct,
+      )
+      if v3_errs:
+        hard_fail = True
+        reasons.extend(v3_errs)
 
   if idioms_d is not None:
     speed_deltas.append(float(idioms_d))
@@ -716,6 +843,8 @@ def evaluate_tracks(
     tracks: list[dict[str, Any]],
     *,
     max_regression_pct: float = 5.0,
+    max_verified_regression_pct: float = 3.0,
+    max_effective_total_delta_pct: float = 0.0,
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
@@ -745,6 +874,8 @@ def evaluate_tracks(
       evaluate_track(
           t,
           max_regression_pct=max_regression_pct,
+          max_verified_regression_pct=max_verified_regression_pct,
+          max_effective_total_delta_pct=max_effective_total_delta_pct,
           compress_speed_tol_pct=compress_speed_tol_pct,
           layer_lower_win_pct=layer_lower_win_pct,
           max_layer_lower_loc=max_layer_lower_loc,
@@ -786,6 +917,8 @@ def classify(
     heldout: dict[str, Any] | None = None,
     tracks: list[dict[str, Any]] | None = None,
     max_regression_pct: float = 5.0,
+    max_verified_regression_pct: float = 3.0,
+    max_effective_total_delta_pct: float = 0.0,
     compress_speed_tol_pct: float = 0.5,
     layer_lower_win_pct: float = 1.0,
     max_layer_lower_loc: int = 400,
@@ -803,6 +936,7 @@ def classify(
   """Classify candidate relative to baseline under Pareto + hard ratchets."""
   deltas = compute_deltas(base, cand)
   reasons: list[str] = []
+  recheck_flags: list[dict[str, Any]] = []
   hard_fail = False
   provisional = False
 
@@ -880,6 +1014,17 @@ def classify(
     if _is_finite_num(worst) and worst > max_regression_pct:
       hard_fail = True
       reasons.append(f"{arch}_worst_delta:{worst:+.2f}%")
+    v3_errs, arch_flags = _check_v3_perf_gates(
+        arch,
+        p,
+        max_regression_pct=max_regression_pct,
+        max_verified_regression_pct=max_verified_regression_pct,
+        max_effective_total_delta_pct=max_effective_total_delta_pct,
+    )
+    if v3_errs:
+      hard_fail = True
+      reasons.extend(v3_errs)
+    recheck_flags.extend(arch_flags)
 
   # 3. Blind held-out aggregate veto (fail closed unless explicitly waived).
   ho_errs = _validate_heldout(
@@ -887,6 +1032,7 @@ def classify(
       max_regression_pct=max_regression_pct,
       heldout_max_geomean_pct=heldout_max_geomean_pct,
       require_heldout=require_heldout and not allow_partial,
+      max_effective_total_delta_pct=max_effective_total_delta_pct,
   )
   if ho_errs:
     hard_fail = True
@@ -933,6 +1079,8 @@ def classify(
       track_accounting = evaluate_tracks(
           tracks,
           max_regression_pct=max_regression_pct,
+          max_verified_regression_pct=max_verified_regression_pct,
+          max_effective_total_delta_pct=max_effective_total_delta_pct,
           compress_speed_tol_pct=compress_speed_tol_pct,
           layer_lower_win_pct=layer_lower_win_pct,
           max_layer_lower_loc=max_layer_lower_loc,
@@ -1015,19 +1163,25 @@ def classify(
             f"stroke1_roi_exceeds_cap:{roi:.1f}>{max_loc_per_geomean_pct:.1f}_loc_per_pct"
         )
 
-  if hard_fail:
-    out = {
-        "verdict": REJECT,
-        "cycle_stroke": norm_stroke,
+  def _result(verdict: str, out_reasons: list[str], *, include_stroke: bool = True) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "verdict": verdict,
         "provisional": provisional,
-        "reasons": reasons,
+        "reasons": out_reasons,
+        "recheck_required": bool(recheck_flags),
+        "recheck_flags": recheck_flags,
         "generalization_ratio": gen_ratio,
         "binary_size_guardrail": binary_size_info,
         "deltas": deltas,
     }
+    if include_stroke:
+      payload["cycle_stroke"] = norm_stroke
     if track_accounting is not None:
-      out["track_accounting"] = track_accounting
-    return out
+      payload["track_accounting"] = track_accounting
+    return payload
+
+  if hard_fail:
+    return _result(REJECT, reasons)
 
   # Evaluate speed signals across measured architectures & basis idioms.
   speed_deltas: list[float] = []
@@ -1080,49 +1234,16 @@ def classify(
         scoped_loc_d is not None and scoped_loc_d < 0
     ):
       reasons.append(f"strict_stroke2:loc={scoped_loc_d:+}")
-      out = {
-          "verdict": COMPRESS,
-          "cycle_stroke": norm_stroke,
-          "provisional": provisional,
-          "reasons": reasons,
-          "generalization_ratio": gen_ratio,
-          "binary_size_guardrail": binary_size_info,
-          "deltas": deltas,
-      }
-      if track_accounting is not None:
-        out["track_accounting"] = track_accounting
-      return out
+      return _result(COMPRESS, reasons)
     if not speed_flat_or_faster:
       reasons.append("speed_regression_beyond_tolerance")
     if non_loc_regressed:
       reasons.append("compression_axis_regressed:" + ",".join(non_loc_regressed))
-    out = {
-        "verdict": REJECT,
-        "cycle_stroke": norm_stroke,
-        "provisional": provisional,
-        "reasons": reasons or ["stroke2_failed"],
-        "generalization_ratio": gen_ratio,
-        "binary_size_guardrail": binary_size_info,
-        "deltas": deltas,
-    }
-    if track_accounting is not None:
-      out["track_accounting"] = track_accounting
-    return out
+    return _result(REJECT, reasons or ["stroke2_failed"])
 
   if speed_flat_or_faster and reduced_axes and not regressed_axes:
     reasons.append("pareto_compression:" + ",".join(reduced_axes))
-    out = {
-        "verdict": COMPRESS,
-        "cycle_stroke": norm_stroke,
-        "provisional": provisional,
-        "reasons": reasons,
-        "generalization_ratio": gen_ratio,
-        "binary_size_guardrail": binary_size_info,
-        "deltas": deltas,
-    }
-    if track_accounting is not None:
-      out["track_accounting"] = track_accounting
-    return out
+    return _result(COMPRESS, reasons)
 
   if loc_added <= max_layer_lower_loc and (
       has_speed_win or higher_layer_reduced or unlocked_loc > 0
@@ -1133,17 +1254,7 @@ def classify(
       reasons.append("higher_layer_mechanism_reduced")
     if unlocked_loc > 0:
       reasons.append(f"unlocked_deletions_loc:{unlocked_loc}")
-    out = {
-        "verdict": LAYER_LOWER,
-        "provisional": provisional,
-        "reasons": reasons,
-        "generalization_ratio": gen_ratio,
-        "binary_size_guardrail": binary_size_info,
-        "deltas": deltas,
-    }
-    if track_accounting is not None:
-      out["track_accounting"] = track_accounting
-    return out
+    return _result(LAYER_LOWER, reasons)
 
   # When per-track accounting was supplied, every individual track passed its
   # own COMPRESS or LAYER_LOWER Pareto rule, and track deltas reconciled with
@@ -1162,15 +1273,7 @@ def classify(
           if s["n_layer_lower"] > 0
           else COMPRESS
       )
-      return {
-          "verdict": overall,
-          "provisional": provisional,
-          "reasons": reasons,
-          "generalization_ratio": gen_ratio,
-          "binary_size_guardrail": binary_size_info,
-          "deltas": deltas,
-          "track_accounting": track_accounting,
-      }
+      return _result(overall, reasons, include_stroke=False)
 
   if loc_added > max_layer_lower_loc:
     reasons.append(f"loc_growth_exceeds_cap:{loc_added}>{max_layer_lower_loc}")
@@ -1180,17 +1283,7 @@ def classify(
     reasons.append("compression_axis_regressed:" + ",".join(regressed_axes))
   if not reduced_axes and not has_speed_win and not higher_layer_reduced:
     reasons.append("no_pareto_or_layer_lowering_gain")
-  out = {
-      "verdict": REJECT,
-      "provisional": provisional,
-      "reasons": reasons or ["no_qualifying_improvement"],
-      "generalization_ratio": gen_ratio,
-      "binary_size_guardrail": binary_size_info,
-      "deltas": deltas,
-  }
-  if track_accounting is not None:
-    out["track_accounting"] = track_accounting
-  return out
+  return _result(REJECT, reasons or ["no_qualifying_improvement"])
 
 
 def append_ledger(
@@ -1227,6 +1320,11 @@ def format_markdown(result: dict[str, Any], hypothesis: str = "") -> str:
   lines.append(f"- Reasons: {', '.join(result['reasons'])}")
   if result.get("generalization_ratio") is not None:
     lines.append(f"- Generalization ratio: `{result['generalization_ratio']}`")
+  if result.get("recheck_flags"):
+    flag_desc = ", ".join(
+        f"{f['arch']}:{f['count']} model(s)" for f in result["recheck_flags"]
+    )
+    lines.append(f"- Pinned 7r/15r recheck required (>+3%): {flag_desc}")
   lines.extend(["", "| Metric | Delta |", "| --- | ---: |"])
   if d.get("text_bytes") is not None:
     pct = f" ({d['text_pct']:+.2f}%)" if d.get("text_pct") is not None else ""
@@ -1246,6 +1344,20 @@ def format_markdown(result: dict[str, Any], hypothesis: str = "") -> str:
     p = d["performance"][arch]
     if p and p.get("geomean_pct") is not None:
       lines.append(f"| {arch} geomean (%) | `{p['geomean_pct']:+.3f}%` |")
+    if p and p.get("family_geomean_pct") is not None:
+      lines.append(f"| {arch} family geomean (%) | `{p['family_geomean_pct']:+.3f}%` |")
+    if p and p.get("effective_total_delta_pct") is not None:
+      lines.append(
+          f"| {arch} effective total (10%-capped, %) | `{p['effective_total_delta_pct']:+.3f}%` |"
+      )
+    if p and p.get("raw_total_pct") is not None:
+      raw_ms = p.get("raw_total_ms")
+      ms_part = f"{raw_ms:+.3f} ms, " if raw_ms is not None else ""
+      lines.append(f"| {arch} raw total (info) | `{ms_part}{p['raw_total_pct']:+.3f}%` |")
+    if p and p.get("max_verified_model_delta_pct") is not None:
+      lines.append(
+          f"| {arch} max verified model Δ (%) | `{p['max_verified_model_delta_pct']:+.2f}%` |"
+      )
   for k, v in d["unity"].items():
     if v is not None:
       lines.append(f"| unity.{k} | `{v:+d}` |")
@@ -1297,6 +1409,18 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--note", default="")
   ap.add_argument("--ledger", type=pathlib.Path, default=None)
   ap.add_argument("--max-regression-pct", type=float, default=5.0)
+  ap.add_argument(
+      "--max-verified-regression-pct",
+      type=float,
+      default=3.0,
+      help="Maximum allowed verified per-model regression percentage after pinned 7r/15r recheck (default: 3.0).",
+  )
+  ap.add_argument(
+      "--max-effective-total-delta-pct",
+      type=float,
+      default=0.0,
+      help="Maximum allowed family-deduplicated 10%%-capped effective total delta percentage (default: 0.0).",
+  )
   ap.add_argument("--max-layer-lower-loc", type=int, default=400)
   ap.add_argument(
       "--night-start-text-bytes",
@@ -1368,6 +1492,8 @@ def main(argv: list[str] | None = None) -> int:
       heldout=heldout,
       tracks=tracks,
       max_regression_pct=args.max_regression_pct,
+      max_verified_regression_pct=args.max_verified_regression_pct,
+      max_effective_total_delta_pct=args.max_effective_total_delta_pct,
       max_layer_lower_loc=args.max_layer_lower_loc,
       require_heldout=not args.allow_missing_heldout,
       allow_partial=args.allow_partial,

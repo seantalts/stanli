@@ -38,6 +38,28 @@ import binary_size  # noqa: E402
 
 SCHEMA_VERSION = 1
 
+MAX_FAMILY_SHARE = 0.10
+RECHECK_REGRESSION_PCT = 3.0
+HARD_FAIL_REGRESSION_PCT = 5.0
+MIN_PINNED_RECHECK_ROUNDS = 7
+
+# Deterministic prefix-to-family map for known multi-variant corpus families.
+# Entries are (prefix, family_name, require_underscore_boundary), checked in
+# order before generic variant-suffix stripping.
+MODEL_FAMILY_PREFIXES: tuple[tuple[str, str, bool], ...] = (
+    ("ctsem_ctsm", "ctsem_ctsm", False),
+    ("covid19imperial", "covid19imperial", True),
+    ("eight_schools", "eight_schools", True),
+    ("mcycle_gp", "mcycle_gp", False),
+    ("radon", "radon", True),
+)
+
+# Generic right-anchored variant suffixes stripped iteratively for models not
+# matched by an explicit prefix family above.
+RE_VARIANT_SUFFIX = re.compile(
+    r"(?:_post\d+_\d+|_post\d+|_v\d+|_\d{3,}|_noncentered|_centered|_full|_small)$"
+)
+
 SOURCE_EXTS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"}
 SKIP_DIR_NAMES = {
     ".git",
@@ -507,28 +529,260 @@ def measure_library(lib: pathlib.Path | None) -> dict[str, Any]:
   }
 
 
+def model_family(name: str) -> str:
+  """Map a corpus model name to its deterministic family identifier.
+
+  Collapses multi-variant corpus families (``ctsem_ctsm*``,
+  ``covid19imperial_*``, ``radon_*``, ``mcycle_gp*``, ``eight_schools_*``),
+  groups ``brms_<subfamily>_*`` to ``brms_<subfamily>``, and strips common
+  variant suffixes (``_100``, ``_400``, ``_v2``, ``_v3``, ``_post4_100``,
+  ``_centered``, ``_noncentered``, ``_full``, ``_small``).
+  """
+  raw = str(name).strip()
+  if raw.endswith(".stan"):
+    raw = raw[:-5]
+  if not raw:
+    return raw
+  for prefix, family, require_sep in MODEL_FAMILY_PREFIXES:
+    if raw == prefix:
+      return family
+    if require_sep:
+      if raw.startswith(prefix + "_"):
+        return family
+    elif raw.startswith(prefix):
+      return family
+  if raw.startswith("brms_"):
+    parts = raw.split("_")
+    if len(parts) >= 2 and parts[1]:
+      return f"brms_{parts[1]}"
+  cur = raw
+  while True:
+    nxt = RE_VARIANT_SUFFIX.sub("", cur)
+    if not nxt or nxt == cur:
+      break
+    cur = nxt
+  return cur
+
+
+def cap_family_weights(
+    family_base: dict[str, float],
+    *,
+    max_family_share: float = MAX_FAMILY_SHARE,
+) -> dict[str, float]:
+  """Compute baseline family weights capped at max_family_share, summing to 1.0.
+
+  Uncapped weights are ``w_f = base_f / sum(base_all)``. Any family exceeding
+  ``max_family_share`` is pinned to the cap and its excess weight is
+  iteratively redistributed proportionally across remaining uncapped families
+  until convergence. If ``len(family_base) * max_family_share <= 1.0``, returns
+  uniform ``1 / len(family_base)`` weights so total weight remains 1.0.
+  """
+  if not family_base:
+    return {}
+  if not (math.isfinite(max_family_share) and max_family_share > 0.0):
+    raise ValueError(
+        f"max_family_share must be positive and finite (got {max_family_share!r})"
+    )
+  for fam, val in family_base.items():
+    if not (math.isfinite(val) and val > 0.0):
+      raise ValueError(f"family {fam!r} must have positive finite baseline (got {val!r})")
+
+  n = len(family_base)
+  cap = float(max_family_share)
+  if n * cap <= 1.0 + 1e-12:
+    return {fam: 1.0 / n for fam in family_base}
+  if cap >= 1.0:
+    total = sum(family_base.values())
+    return {fam: val / total for fam, val in family_base.items()}
+
+  capped: set[str] = set()
+  weights: dict[str, float] = {}
+  while True:
+    remaining_budget = 1.0 - cap * len(capped)
+    uncapped = [fam for fam in family_base if fam not in capped]
+    if not uncapped:
+      break
+    uncapped_sum = sum(family_base[fam] for fam in uncapped)
+    newly_capped: list[str] = []
+    for fam in uncapped:
+      w = remaining_budget * (family_base[fam] / uncapped_sum)
+      if w > cap + 1e-15:
+        newly_capped.append(fam)
+      else:
+        weights[fam] = w
+    if not newly_capped:
+      break
+    for fam in newly_capped:
+      capped.add(fam)
+      weights[fam] = cap
+
+  for fam in capped:
+    weights[fam] = cap
+  return weights
+
+
+def compute_family_metrics(
+    rows: list[dict[str, Any]],
+    *,
+    max_family_share: float = MAX_FAMILY_SHARE,
+    recheck_pct: float = RECHECK_REGRESSION_PCT,
+    hard_fail_pct: float = HARD_FAIL_REGRESSION_PCT,
+) -> dict[str, Any]:
+  """Compute family-deduplicated capped effective total, family geomean, and caps."""
+  if not rows:
+    raise ValueError("cannot compute family metrics on empty row list")
+
+  by_family: dict[str, list[dict[str, Any]]] = {}
+  for row in rows:
+    fam = model_family(row["model"])
+    by_family.setdefault(fam, []).append(row)
+
+  has_timings = all(
+      row.get("base_ms") is not None
+      and row.get("cand_ms") is not None
+      and math.isfinite(float(row["base_ms"]))
+      and math.isfinite(float(row["cand_ms"]))
+      and float(row["base_ms"]) > 0.0
+      and float(row["cand_ms"]) > 0.0
+      for row in rows
+  )
+
+  family_ratios: dict[str, float] = {}
+  effective_total_delta_pct: float | None = None
+  raw_total_ms: float | None = None
+  raw_total_pct: float | None = None
+  capped_families: list[str] = []
+  weights: dict[str, float] | None = None
+
+  if has_timings:
+    family_base: dict[str, float] = {}
+    family_cand: dict[str, float] = {}
+    for fam, f_rows in by_family.items():
+      base_f = sum(float(r["base_ms"]) for r in f_rows) / len(f_rows)
+      cand_f = sum(float(r["cand_ms"]) for r in f_rows) / len(f_rows)
+      family_base[fam] = base_f
+      family_cand[fam] = cand_f
+      family_ratios[fam] = cand_f / base_f
+
+    weights = cap_family_weights(family_base, max_family_share=max_family_share)
+    eff_ratio = sum(weights[fam] * family_ratios[fam] for fam in family_base)
+    effective_total_delta_pct = round((eff_ratio - 1.0) * 100.0, 4) + 0.0
+
+    raw_base_ms = sum(float(r["base_ms"]) for r in rows)
+    raw_cand_ms = sum(float(r["cand_ms"]) for r in rows)
+    raw_total_ms = round(raw_cand_ms - raw_base_ms, 4) + 0.0
+    raw_total_pct = round((raw_cand_ms / raw_base_ms - 1.0) * 100.0, 4) + 0.0
+
+    base_sum = sum(family_base.values())
+    eff_cap = max(float(max_family_share), 1.0 / len(family_base))
+    capped_families = sorted(
+        fam
+        for fam, b_val in family_base.items()
+        if (b_val / base_sum) > eff_cap + 1e-12
+    )
+  else:
+    for fam, f_rows in by_family.items():
+      ratios_m = [max(1e-9, 1.0 + float(r["delta_pct"]) / 100.0) for r in f_rows]
+      family_ratios[fam] = math.exp(sum(math.log(x) for x in ratios_m) / len(ratios_m))
+
+  family_geomean_pct = (
+      round(
+          (
+              math.exp(
+                  sum(math.log(max(1e-9, r)) for r in family_ratios.values())
+                  / len(family_ratios)
+              )
+              - 1.0
+          )
+          * 100.0,
+          4,
+      )
+      + 0.0
+  )
+
+  models_gt_3pct = sorted(
+      [
+          {
+              "model": str(r["model"]),
+              "family": model_family(r["model"]),
+              "delta_pct": round(float(r["delta_pct"]), 4),
+              "verified": bool(r.get("verified", False)),
+          }
+          for r in rows
+          if float(r["delta_pct"]) > recheck_pct
+      ],
+      key=lambda x: (-x["delta_pct"], x["model"]),
+  )
+  verified_deltas = [float(r["delta_pct"]) for r in rows if r.get("verified")]
+  n_verified_gt_3pct = sum(1 for d in verified_deltas if d > recheck_pct)
+  max_verified = round(max(verified_deltas), 4) if verified_deltas else None
+
+  return {
+      "n_families": len(by_family),
+      "family_geomean_pct": family_geomean_pct,
+      "effective_total_delta_pct": effective_total_delta_pct,
+      "max_family_share": max_family_share if has_timings else None,
+      "capped_families": capped_families,
+      "raw_total_ms": raw_total_ms,
+      "raw_total_pct": raw_total_pct,
+      "n_gt_3pct": len(models_gt_3pct),
+      "n_gt_5pct": sum(1 for r in rows if float(r["delta_pct"]) > hard_fail_pct),
+      "models_gt_3pct": models_gt_3pct,
+      "n_verified_gt_3pct": n_verified_gt_3pct,
+      "max_verified_model_delta_pct": max_verified,
+      "family_weights": weights,
+  }
+
+
 def _median(vals: list[float]) -> float:
   s = sorted(vals)
   mid = len(s) // 2
   return s[mid] if len(s) % 2 else 0.5 * (s[mid - 1] + s[mid])
 
 
-def _summarize_deltas(deltas: list[float], n_fail: int, path: pathlib.Path) -> dict[str, Any]:
-  if not deltas:
+def _summarize_rows(
+    rows: list[dict[str, Any]],
+    n_fail: int,
+    path: pathlib.Path,
+    *,
+    max_family_share: float = MAX_FAMILY_SHARE,
+) -> dict[str, Any]:
+  if not rows:
     raise ValueError(f"no valid numeric delta rows found in {path} (n_fail={n_fail})")
+  deltas = [float(r["delta_pct"]) for r in rows]
   median = _median(deltas)
   ratios = [max(1e-9, 1.0 + d / 100.0) for d in deltas]
   geomean = (math.exp(sum(math.log(r) for r in ratios) / len(ratios)) - 1.0) * 100.0
+  fam = compute_family_metrics(rows, max_family_share=max_family_share)
   return {
       "median_pct": round(median, 4),
       "geomean_pct": round(geomean, 4),
+      "family_geomean_pct": fam["family_geomean_pct"],
+      "effective_total_delta_pct": fam["effective_total_delta_pct"],
+      "max_family_share": fam["max_family_share"],
+      "n_families": fam["n_families"],
+      "capped_families": fam["capped_families"],
+      "raw_total_ms": fam["raw_total_ms"],
+      "raw_total_pct": fam["raw_total_pct"],
       "worst10_vs_cmdstan": None,
       "n_ok": len(deltas),
       "n_fail": n_fail,
-      "n_gt_5pct": sum(1 for d in deltas if d > 5.0),
+      "n_gt_3pct": fam["n_gt_3pct"],
+      "n_gt_5pct": fam["n_gt_5pct"],
+      "models_gt_3pct": fam["models_gt_3pct"],
+      "n_verified_gt_3pct": fam["n_verified_gt_3pct"],
+      "max_verified_model_delta_pct": fam["max_verified_model_delta_pct"],
       "worst_delta_pct": round(max(deltas), 4),
       "source": str(path),
   }
+
+
+def _summarize_deltas(deltas: list[float], n_fail: int, path: pathlib.Path) -> dict[str, Any]:
+  rows = [
+      {"model": f"model_{i}", "delta_pct": d, "base_ms": None, "cand_ms": None, "verified": False}
+      for i, d in enumerate(deltas)
+  ]
+  return _summarize_rows(rows, n_fail, path)
 
 
 def _resolve_arms(
@@ -578,13 +832,14 @@ def _is_jsonl_input(path: pathlib.Path, raw: str, non_empty: list[str]) -> bool:
   return len(non_empty) >= 2 and non_empty[0].lstrip().startswith("{")
 
 
-def parse_abba_summary(
+def _parse_abba_rows(
     path: pathlib.Path,
     *,
     base_arm: str | None = None,
     cand_arm: str | None = None,
-) -> dict[str, Any]:
-  """Parse JSON summary, ab_bench_corpus.py JSONL records, or TSV deltas."""
+    force_verified: bool = False,
+) -> tuple[list[dict[str, Any]] | None, int, dict[str, Any] | None]:
+  """Parse per-model ABBA rows from JSONL/TSV, or return a pre-summarized JSON dict."""
   raw = path.read_text(encoding="utf-8", errors="replace").strip()
   if not raw:
     raise ValueError(f"empty ABBA input: {path}")
@@ -594,9 +849,9 @@ def parse_abba_summary(
 
   # Per-model JSONL emitted by harnesses/ab_bench_corpus.py (results.jsonl).
   if _is_jsonl_input(path, raw, non_empty):
-    deltas: list[float] = []
+    rows: list[dict[str, Any]] = []
     n_fail = 0
-    for ln in non_empty:
+    for idx, ln in enumerate(non_empty):
       try:
         rec = json.loads(ln)
       except json.JSONDecodeError:
@@ -635,24 +890,50 @@ def parse_abba_summary(
         n_fail += 1
         continue
       ma, mb = _median(fa), _median(fb)
-      deltas.append((mb / ma - 1.0) * 100.0)
-    return _summarize_deltas(deltas, n_fail, path)
+      model_name = str(rec.get("model") or f"model_{idx}")
+      # ab_bench_corpus.py records ns/grad in samples; convert to ms for raw_total_ms.
+      unit_scale = 1.0 if rec.get("unit") == "ms" else 1e-6
+      is_pinned_recheck = (
+          rec.get("core") is not None
+          and min(len(fa), len(fb)) >= MIN_PINNED_RECHECK_ROUNDS
+      )
+      is_verified = bool(force_verified or rec.get("verified") is True or is_pinned_recheck)
+      rows.append({
+          "model": model_name,
+          "delta_pct": (mb / ma - 1.0) * 100.0,
+          "base_ms": ma * unit_scale,
+          "cand_ms": mb * unit_scale,
+          "verified": is_verified,
+      })
+    return rows, n_fail, None
 
   # Single JSON summary object (compact or pretty-printed).
   if raw.startswith("{"):
     data = json.loads(raw)
-    return {
+    summary = {
         "median_pct": data.get("median_pct"),
         "geomean_pct": data.get("geomean_pct"),
+        "family_geomean_pct": data.get("family_geomean_pct"),
+        "effective_total_delta_pct": data.get("effective_total_delta_pct"),
+        "max_family_share": data.get("max_family_share"),
+        "n_families": data.get("n_families"),
+        "capped_families": data.get("capped_families"),
+        "raw_total_ms": data.get("raw_total_ms"),
+        "raw_total_pct": data.get("raw_total_pct"),
         "worst10_vs_cmdstan": data.get("worst10_vs_cmdstan"),
         "n_ok": data.get("n_ok"),
         "n_fail": data.get("n_fail", 0),
+        "n_gt_3pct": data.get("n_gt_3pct"),
         "n_gt_5pct": data.get("n_gt_5pct", 0),
+        "models_gt_3pct": data.get("models_gt_3pct"),
+        "n_verified_gt_3pct": data.get("n_verified_gt_3pct"),
+        "max_verified_model_delta_pct": data.get("max_verified_model_delta_pct"),
         "worst_delta_pct": data.get("worst_delta_pct"),
         "source": str(path),
     }
+    return None, 0, summary
 
-  # Parse TSV rows: expect header with delta percentage column.
+  # Parse TSV rows: expect delta percentage column and/or base/cand timing columns.
   header = non_empty[0].split("\t")
   col = {name.strip().lower(): i for i, name in enumerate(header)}
   pct_col = None
@@ -660,30 +941,122 @@ def parse_abba_summary(
     if candidate in col:
       pct_col = col[candidate]
       break
-  if pct_col is None:
+  base_ms_col = col.get("base_ms")
+  cand_ms_col = col.get("cand_ms")
+  time_scale = 1.0
+  if base_ms_col is None or cand_ms_col is None:
+    if "base_ns" in col and "cand_ns" in col:
+      base_ms_col = col["base_ns"]
+      cand_ms_col = col["cand_ns"]
+      time_scale = 1e-6
+    else:
+      base_ms_col = None
+      cand_ms_col = None
+  if pct_col is None and (base_ms_col is None or cand_ms_col is None):
     raise ValueError(f"cannot find delta percentage column in {path}: {header}")
-  deltas = []
-  n_fail = 0
+  model_col = col.get("model") if "model" in col else col.get("name")
   status_col = col.get("status")
-  for ln in non_empty[1:]:
+  verified_col = col.get("verified")
+  rows = []
+  n_fail = 0
+  for idx, ln in enumerate(non_empty[1:]):
     parts = ln.split("\t")
     if status_col is not None:
       if status_col >= len(parts) or parts[status_col].strip().upper() not in ("OK", "PASS"):
         n_fail += 1
         continue
-    if pct_col >= len(parts):
-      n_fail += 1
-      continue
-    try:
-      val = float(parts[pct_col].strip().rstrip("%"))
-    except ValueError:
-      n_fail += 1
-      continue
-    if not math.isfinite(val):
-      n_fail += 1
-      continue
-    deltas.append(val)
-  return _summarize_deltas(deltas, n_fail, path)
+    base_ms: float | None = None
+    cand_ms: float | None = None
+    if base_ms_col is not None and cand_ms_col is not None:
+      if base_ms_col >= len(parts) or cand_ms_col >= len(parts):
+        n_fail += 1
+        continue
+      try:
+        b_val = float(parts[base_ms_col].strip()) * time_scale
+        c_val = float(parts[cand_ms_col].strip()) * time_scale
+      except ValueError:
+        n_fail += 1
+        continue
+      if not (math.isfinite(b_val) and b_val > 0 and math.isfinite(c_val) and c_val > 0):
+        n_fail += 1
+        continue
+      base_ms, cand_ms = b_val, c_val
+    if pct_col is not None:
+      if pct_col >= len(parts):
+        n_fail += 1
+        continue
+      try:
+        val = float(parts[pct_col].strip().rstrip("%"))
+      except ValueError:
+        n_fail += 1
+        continue
+      if not math.isfinite(val):
+        n_fail += 1
+        continue
+    else:
+      assert base_ms is not None and cand_ms is not None
+      val = (cand_ms / base_ms - 1.0) * 100.0
+    model_name = (
+        parts[model_col].strip()
+        if model_col is not None and model_col < len(parts) and parts[model_col].strip()
+        else f"model_{idx}"
+    )
+    row_verified = force_verified
+    if not row_verified and verified_col is not None and verified_col < len(parts):
+      row_verified = parts[verified_col].strip().lower() in ("true", "1", "yes")
+    rows.append({
+        "model": model_name,
+        "delta_pct": val,
+        "base_ms": base_ms,
+        "cand_ms": cand_ms,
+        "verified": row_verified,
+    })
+  return rows, n_fail, None
+
+
+def parse_abba_summary(
+    path: pathlib.Path,
+    *,
+    base_arm: str | None = None,
+    cand_arm: str | None = None,
+    recheck_path: pathlib.Path | None = None,
+    max_family_share: float = MAX_FAMILY_SHARE,
+) -> dict[str, Any]:
+  """Parse JSON summary, ab_bench_corpus.py JSONL records, or TSV deltas.
+
+  When ``recheck_path`` is supplied (e.g. a pinned 7-round or 15-round recheck
+  on flagged ``>+3%`` models), matching models are updated with the verified
+  recheck timings before computing summary metrics.
+  """
+  rows, n_fail, summary = _parse_abba_rows(path, base_arm=base_arm, cand_arm=cand_arm)
+  if summary is not None:
+    return summary
+  assert rows is not None
+  if recheck_path is not None:
+    recheck_rows, recheck_fail, recheck_summary = _parse_abba_rows(
+        recheck_path, base_arm=base_arm, cand_arm=cand_arm, force_verified=True
+    )
+    n_fail += recheck_fail
+    if recheck_rows:
+      by_model = {r["model"]: r for r in recheck_rows}
+      merged: list[dict[str, Any]] = []
+      seen: set[str] = set()
+      for r in rows:
+        m = r["model"]
+        seen.add(m)
+        merged.append(by_model[m] if m in by_model else r)
+      for r in recheck_rows:
+        if r["model"] not in seen:
+          merged.append(r)
+      rows = merged
+    elif recheck_summary is not None:
+      res = _summarize_rows(rows, n_fail, path, max_family_share=max_family_share)
+      if recheck_summary.get("max_verified_model_delta_pct") is not None:
+        res["max_verified_model_delta_pct"] = recheck_summary["max_verified_model_delta_pct"]
+      if recheck_summary.get("n_verified_gt_3pct") is not None:
+        res["n_verified_gt_3pct"] = recheck_summary["n_verified_gt_3pct"]
+      return res
+  return _summarize_rows(rows, n_fail, path, max_family_share=max_family_share)
 
 
 def load_json_optional(path: pathlib.Path | None) -> dict[str, Any] | None:
@@ -713,6 +1086,8 @@ def build_scorecard(
     lib: pathlib.Path | None = None,
     abba_arm64: pathlib.Path | None = None,
     abba_x64: pathlib.Path | None = None,
+    recheck_arm64: pathlib.Path | None = None,
+    recheck_x64: pathlib.Path | None = None,
     base_arm: str | None = None,
     cand_arm: str | None = None,
     idioms_json: pathlib.Path | None = None,
@@ -732,12 +1107,16 @@ def build_scorecard(
   hdrs = count_headers(repo)
 
   arm64 = (
-      parse_abba_summary(abba_arm64, base_arm=base_arm, cand_arm=cand_arm)
+      parse_abba_summary(
+          abba_arm64, base_arm=base_arm, cand_arm=cand_arm, recheck_path=recheck_arm64
+      )
       if abba_arm64
       else None
   )
   x64 = (
-      parse_abba_summary(abba_x64, base_arm=base_arm, cand_arm=cand_arm)
+      parse_abba_summary(
+          abba_x64, base_arm=base_arm, cand_arm=cand_arm, recheck_path=recheck_x64
+      )
       if abba_x64
       else None
   )
@@ -785,6 +1164,8 @@ def main(argv: list[str] | None = None) -> int:
   ap.add_argument("--lib", type=pathlib.Path, default=None)
   ap.add_argument("--abba-arm64", type=pathlib.Path, default=None)
   ap.add_argument("--abba-x64", type=pathlib.Path, default=None)
+  ap.add_argument("--recheck-arm64", type=pathlib.Path, default=None)
+  ap.add_argument("--recheck-x64", type=pathlib.Path, default=None)
   ap.add_argument("--base-arm", default=None)
   ap.add_argument("--cand-arm", default=None)
   ap.add_argument("--idioms", type=pathlib.Path, default=None)
@@ -811,6 +1192,8 @@ def main(argv: list[str] | None = None) -> int:
       lib=args.lib.resolve() if args.lib else None,
       abba_arm64=args.abba_arm64,
       abba_x64=args.abba_x64,
+      recheck_arm64=args.recheck_arm64,
+      recheck_x64=args.recheck_x64,
       base_arm=args.base_arm,
       cand_arm=args.cand_arm,
       idioms_json=args.idioms,
