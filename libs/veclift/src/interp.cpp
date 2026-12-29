@@ -59,29 +59,22 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
     const uint8_t cls = alias_class(in);
     const bool ro = !is_st && (in.aux2 & kMemReadonly) != 0;
     const uintptr_t base_addr = (uintptr_t)ptr;
+    auto tag_fail = [&](const std::string& msg) {
+      if (err) *err = "memory tag violation: " + msg;
+      return false;
+    };
     for (int i = 0; i < nbytes; ++i) {
       ByteTag& t = byte_tags[base_addr + (uintptr_t)i];
-      if (cls != 0 && t.alias != 0 && t.alias != cls) {
-        if (err)
-          *err = "memory tag violation: conflicting alias classes (" +
-                 std::to_string(t.alias) + " vs " + std::to_string(cls) +
-                 " at v" + std::to_string(inst_id) + ")";
-        return false;
-      }
-      if (is_st && t.readonly_seen) {
-        if (err)
-          *err = "memory tag violation: store to readonly byte (v" +
-                 std::to_string(inst_id) + ")";
-        return false;
-      }
-      if (ro && t.written) {
-        if (err)
-          *err =
-              "memory tag violation: readonly load of previously stored byte "
-              "(v" +
-              std::to_string(inst_id) + ")";
-        return false;
-      }
+      if (cls != 0 && t.alias != 0 && t.alias != cls)
+        return tag_fail("conflicting alias classes (" +
+                        std::to_string(t.alias) + " vs " + std::to_string(cls) +
+                        " at v" + std::to_string(inst_id) + ")");
+      if (is_st && t.readonly_seen)
+        return tag_fail("store to readonly byte (v" + std::to_string(inst_id) +
+                        ")");
+      if (ro && t.written)
+        return tag_fail("readonly load of previously stored byte (v" +
+                        std::to_string(inst_id) + ")");
       if (cls != 0) t.alias = cls;
       if (is_st) t.written = true;
       if (ro) t.readonly_seen = true;
@@ -191,55 +184,44 @@ bool interp(const Function& fn, int W, const uint64_t* args, uint64_t* ret,
                             ? (int64_t)(v[in.b].l[0] << in.aux)
                             : (int64_t)(int32_t)in.b;
           uint8_t* p = const_cast<uint8_t*>(base) + off;
-          if (in.op == Op::Load8Z) {
-            if (!check_mem_access(p, 1, false, id, in)) return false;
-            uint8_t x;
-            std::memcpy(&x, p, 1);
-            r.l[0] = (uint64_t)x;
-            break;
-          }
-          if (in.op == Op::Load16Z) {
-            if (!check_mem_access(p, 2, false, id, in)) return false;
-            uint16_t x;
-            std::memcpy(&x, p, 2);
-            r.l[0] = (uint64_t)x;
-            break;
-          }
-          if (in.op == Op::Store8) {
-            if (!check_mem_access(p, 1, true, id, in)) return false;
-            const uint8_t x = (uint8_t)v[in.c].l[0];
-            std::memcpy(p, &x, 1);
-            break;
-          }
-          if (in.op == Op::Store16) {
-            if (!check_mem_access(p, 2, true, id, in)) return false;
-            const uint16_t x = (uint16_t)v[in.c].l[0];
-            std::memcpy(p, &x, 2);
-            break;
-          }
-          const Type lane = sem::lane_type(in.type);
-          const int sz = lane == Type::I32 ? 4 : 8;
-          const int cnt = is_vector(in.type) ? W : 1;
-          if (!check_mem_access(p, sz * cnt, in.op != Op::Load, id, in))
-            return false;
-          if (in.op == Op::Load) {
-            for (int k = 0; k < cnt; ++k) {
-              if (sz == 4) {
+          const bool is_ld = is_load(in.op);
+          const bool narrow = in.op == Op::Load8Z || in.op == Op::Load16Z ||
+                              in.op == Op::Store8 || in.op == Op::Store16;
+          const int sz = (in.op == Op::Load8Z || in.op == Op::Store8)     ? 1
+                         : (in.op == Op::Load16Z || in.op == Op::Store16) ? 2
+                         : sem::lane_type(in.type) == Type::I32           ? 4
+                                                                          : 8;
+          const int cnt = !narrow && is_vector(in.type) ? W : 1;
+          if (!check_mem_access(p, sz * cnt, !is_ld, id, in)) return false;
+          for (int k = 0; k < cnt; ++k) {
+            uint8_t* slot = p + sz * k;
+            if (is_ld) {
+              if (sz == 1) {
+                uint8_t x;
+                std::memcpy(&x, slot, 1);
+                r.l[k] = x;
+              } else if (sz == 2) {
+                uint16_t x;
+                std::memcpy(&x, slot, 2);
+                r.l[k] = x;
+              } else if (sz == 4) {
                 uint32_t x;
-                std::memcpy(&x, p + 4 * k, 4);
+                std::memcpy(&x, slot, 4);
                 r.l[k] = sem::i32(x);
               } else {
-                std::memcpy(&r.l[k], p + 8 * k, 8);
+                std::memcpy(&r.l[k], slot, 8);
               }
-            }
-          } else {
-            for (int k = 0; k < cnt; ++k) {
-              if (sz == 4) {
-                const uint32_t x = (uint32_t)v[in.c].l[k];
-                std::memcpy(p + 4 * k, &x, 4);
-              } else {
-                std::memcpy(p + 8 * k, &v[in.c].l[k], 8);
-              }
+            } else if (sz == 1) {
+              const uint8_t x = (uint8_t)v[in.c].l[k];
+              std::memcpy(slot, &x, 1);
+            } else if (sz == 2) {
+              const uint16_t x = (uint16_t)v[in.c].l[k];
+              std::memcpy(slot, &x, 2);
+            } else if (sz == 4) {
+              const uint32_t x = (uint32_t)v[in.c].l[k];
+              std::memcpy(slot, &x, 4);
+            } else {
+              std::memcpy(slot, &v[in.c].l[k], 8);
             }
           }
           break;
