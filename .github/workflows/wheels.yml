@@ -2758,7 +2758,7 @@ jobs:
           # number a failed run did not print.
           target_args=()
           if [ "${{ matrix.shard }}" = signatures ]; then
-            target_args=(--target stanli_check)
+            target_args=(--target stanli_check stanli_signature_models)
           fi
           /usr/bin/time -v cmake --build build-asan -j2 "${target_args[@]}" 2>/tmp/build.err ||
             { cat /tmp/build.err

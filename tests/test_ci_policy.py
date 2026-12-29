@@ -2458,6 +2458,7 @@ class SilentFailureGuardTest(unittest.TestCase):
             if s.get("name") == "Compile the san_pr object graph under ASan+UBSan"
         )["run"]
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", asan_build)
+        self.assertIn("--target stanli_check stanli_signature_models", asan_build)
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", san_pr_build)
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", seed_build)
 
