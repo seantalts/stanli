@@ -543,15 +543,47 @@ void layout_values(Module& m) {
   // an Eigen reduction over an unaligned Map peels scalars up to the first
   // aligned packet, so its grouping, and thus its rounding, would depend on
   // where the value sits (the storage itself is malloc'ed, 16-byte aligned).
+  // Pack roots referenced by AD functions ahead of other live roots and dead
+  // roots so the hot working set stays contiguous in cache and TLB while
+  // keeping distinct root spans disjoint.
+  std::vector<uint8_t> root_tier(nv, 0);  // 0=dead, 1=other live, 2=AD live
+  auto mark_val = [&](ValueId v, uint8_t tier) {
+    if (!v.valid() || v.v >= nv) return;
+    uint8_t& slot = root_tier[storage_root(m, v.v)];
+    if (tier > slot) slot = tier;
+  };
+  auto mark_region = [&](auto&& self, RegionId rid, uint8_t tier) -> void {
+    if (!rid.valid() || rid.v >= m.regions.size()) return;
+    const Region& r = m.regions[rid.v];
+    for (ValueId a : r.args) mark_val(a, tier);
+    for (OpId oi : r.ops) {
+      const Op& op = m.op(oi);
+      for (int k = 0; k < op.n_in; ++k) mark_val(m.in(op, k), tier);
+      for (int k = 0; k < op.n_out; ++k) mark_val(m.out(op, k), tier);
+      for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k), tier);
+    }
+  };
+  for (const Function& f : m.functions) {
+    const uint8_t tier =
+        (f.role == FunctionRole::FwdBwd || f.role == FunctionRole::Fwd ||
+         f.role == FunctionRole::Bwd)
+            ? 2
+            : 1;
+    for (ValueId v : f.params) mark_val(v, tier);
+    for (ValueId v : f.results) mark_val(v, tier);
+    mark_region(mark_region, f.body, tier);
+  }
   constexpr int64_t kAlign = 2;
   int64_t n = 0;
-  for (size_t v = 0; v < nv; ++v)
-    if (storage_root(m, (uint32_t)v) == v) {
-      const int64_t size = m.types[v].size();
-      if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
-      m.val_offset[v] = n;
-      n += size;
-    }
+  for (uint8_t want : {uint8_t{2}, uint8_t{1}, uint8_t{0}}) {
+    for (size_t v = 0; v < nv; ++v)
+      if (storage_root(m, (uint32_t)v) == v && root_tier[v] == want) {
+        const int64_t size = m.types[v].size();
+        if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
+        m.val_offset[v] = n;
+        n += size;
+      }
+  }
   for (size_t v = 0; v < nv; ++v)
     m.val_offset[v] = m.val_offset[storage_root(m, (uint32_t)v)];
   m.n_vals = n;
