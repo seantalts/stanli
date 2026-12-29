@@ -84,6 +84,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <tuple>
 #include <type_traits>
@@ -507,23 +508,123 @@ struct Wiener5Base {
   double log_error_term;
 };
 
+// Bit-exact memo of (yi, w) -> (Wiener5Base fields, p5) within one
+// wiener7_lpdf_lane call so kY/kA/kW/kV/kSv/kSw/kSt0 reuse kDensity's
+// evaluations with zero numerical change.
+struct Wiener5NodeCache {
+  static constexpr size_t kSlots = 8192;
+  static constexpr size_t kYSlots = 256;
+  struct Entry {
+    uint64_t ky = 0;
+    uint64_t kw = 0;
+    double p5 = 0.0;
+    double log_y = 0.0;
+    double log_err_term = 0.0;
+    uint32_t gen = 0;
+  };
+  struct YEntry {
+    uint64_t ky = 0;
+    double log_y = 0.0;
+    double log_op = 0.0;
+    uint32_t gen = 0;
+  };
+  double a = 0.0;
+  double log_a = 0.0;
+  double two_log_a = 0.0;
+  double log_error = 0.0;
+  uint32_t gen = 0;
+  std::vector<Entry> slots;
+  std::vector<YEntry> y_slots;
+
+  static uint64_t bits(double x) noexcept {
+    uint64_t u;
+    std::memcpy(&u, &x, sizeof(u));
+    return u;
+  }
+  static size_t index(uint64_t ky, uint64_t kw) noexcept {
+    return static_cast<size_t>(
+        ((ky * 0x9e3779b97f4a7c15ULL) ^ (kw * 0xbf58476d1ce4e5b9ULL)) >> 51);
+  }
+  static size_t y_index(uint64_t ky) noexcept {
+    return static_cast<size_t>((ky * 0x9e3779b97f4a7c15ULL) >> 56);
+  }
+  void init(double a_val, double log_err) {
+    a = a_val;
+    log_a = std::log(a_val);
+    two_log_a = 2.0 * log_a;
+    log_error = log_err;
+    if (slots.empty()) slots.resize(kSlots);
+    if (y_slots.empty()) y_slots.resize(kYSlots);
+    if (++gen == 0) {
+      for (Entry& e : slots) e.gen = 0;
+      for (YEntry& ye : y_slots) ye.gen = 0;
+      gen = 1;
+    }
+  }
+  void get_y_logs(double yi, double one_plus, double& log_y, double& log_op) {
+    const uint64_t ky = bits(yi);
+    YEntry& ye = y_slots[y_index(ky)];
+    if (ye.gen == gen && ye.ky == ky) {
+      log_y = ye.log_y;
+      log_op = ye.log_op;
+      return;
+    }
+    log_y = std::log(yi);
+    log_op = std::log(one_plus);
+    ye = {ky, log_y, log_op, gen};
+  }
+  const Entry* find(double yi, double w, double log_err) const noexcept {
+    if (log_err != log_error) return nullptr;
+    const uint64_t ky = bits(yi), kw = bits(w);
+    const Entry& e = slots[index(ky, kw)];
+    return (e.gen == gen && e.ky == ky && e.kw == kw) ? &e : nullptr;
+  }
+  void store(double yi, double w, double log_err, double p5,
+             const Wiener5Base& b) noexcept {
+    if (log_err != log_error) return;
+    const uint64_t ky = bits(yi), kw = bits(w);
+    slots[index(ky, kw)] = {ky, kw, p5, b.log_y, b.log_error_term, gen};
+  }
+};
+
 [[gnu::always_inline]] inline Wiener5Base wiener5_make_base(
-    double y, double a, double v, double w, double sv) noexcept {
+    double y, double a, double v, double w, double sv,
+    Wiener5NodeCache* cache = nullptr) noexcept {
   const double one_m_w = 1.0 - w;
   const double neg_v = -v;
   const double sv_sqr = sv * sv;
   const double one_plus_svsqr_y = 1.0 + sv_sqr * y;
   const double two_avw = 2.0 * a * neg_v * one_m_w;
-  const double log_a = std::log(a);
-  const double two_log_a = 2.0 * log_a;
-  const double log_y = std::log(y);
+  const double log_a = cache ? cache->log_a : std::log(a);
+  const double two_log_a = cache ? cache->two_log_a : (2.0 * log_a);
+  double log_y, log_op;
+  if (cache) {
+    cache->get_y_logs(y, one_plus_svsqr_y, log_y, log_op);
+  } else {
+    log_y = std::log(y);
+    log_op = std::log(one_plus_svsqr_y);
+  }
   const double a_omw = a * one_m_w;
   const double log_error_term =
       (sv_sqr * (a_omw * a_omw) - two_avw - (neg_v * neg_v) * y) / 2.0 /
           one_plus_svsqr_y -
-      two_log_a - 0.5 * std::log(one_plus_svsqr_y);
+      two_log_a - 0.5 * log_op;
   return {y,         a,     y / (a * a),       one_m_w,       log_a,
           two_log_a, log_y, log_y - two_log_a, log_error_term};
+}
+
+[[gnu::always_inline]] inline Wiener5Base wiener5_base_from_cache(
+    double y, double a, double w, const Wiener5NodeCache& cache,
+    const Wiener5NodeCache::Entry& e) noexcept {
+  return {y,
+          a,
+          y / (a * a),
+          1.0 - w,
+          cache.log_a,
+          cache.two_log_a,
+          e.log_y,
+          e.log_y - cache.two_log_a,
+          e.log_err_term};
 }
 
 [[gnu::always_inline]] inline double wiener5_n_small_fast(
@@ -747,7 +848,18 @@ inline double wiener5_density_fast_pre(const Wiener5Base& b, double log_err,
 template <bool NaturalScale>
 inline double wiener5_density_fast(double y, double a, double v, double w,
                                    double sv, double log_err,
-                                   bool fast_small_t = false) noexcept {
+                                   bool fast_small_t = false,
+                                   Wiener5NodeCache* cache = nullptr) noexcept {
+  if (cache) {
+    if (const auto* e = cache->find(y, w, log_err)) {
+      if constexpr (NaturalScale) return e->p5;
+    }
+    const Wiener5Base b = wiener5_make_base(y, a, v, w, sv, cache);
+    const double res =
+        wiener5_density_fast_pre<NaturalScale>(b, log_err, fast_small_t);
+    if constexpr (NaturalScale) cache->store(y, w, log_err, res, b);
+    return res;
+  }
   return wiener5_density_fast_pre<NaturalScale>(
       wiener5_make_base(y, a, v, w, sv), log_err, fast_small_t);
 }
@@ -756,8 +868,12 @@ inline double wiener5_density_fast(double y, double a, double v, double w,
 template <bool IsT, bool WrtLog>
 inline double wiener5_grad_ta_fast(double y, double a, double v, double w,
                                    double sv, double log_err,
-                                   bool fast_small_t = false) noexcept {
-  const Wiener5Base b = wiener5_make_base(y, a, v, w, sv);
+                                   bool fast_small_t = false,
+                                   Wiener5NodeCache* cache = nullptr) noexcept {
+  const Wiener5NodeCache::Entry* e =
+      cache ? cache->find(y, w, log_err) : nullptr;
+  const Wiener5Base b = e ? wiener5_base_from_cache(y, a, w, *cache, *e)
+                          : wiener5_make_base(y, a, v, w, sv, cache);
   const double sv_sqr = sv * sv, one_plus = 1.0 + sv_sqr * b.y;
   const double a_omw = b.a * b.one_m_w;
   const double dp1 =
@@ -860,28 +976,37 @@ inline double wiener5_grad_w_fast_base(const Wiener5Base& b, double v,
 // fn(y, a, v, w, s, log_error), where s is sv for the wiener5 functions and
 // the four-parameter cdf for the cdf partials.
 inline double call6(Fn7 fn, double y, double a, double v, double w, double s,
-                    double log_error, bool fast_small_t = false) {
+                    double log_error, bool fast_small_t = false,
+                    Wiener5NodeCache* cache = nullptr) {
   namespace smi = stan::math::internal;
   switch (fn) {
     case Fn7::W5Density:
-      return wiener5_density_fast<true>(y, a, v, w, s, log_error, fast_small_t);
+      return wiener5_density_fast<true>(y, a, v, w, s, log_error, fast_small_t,
+                                        cache);
     case Fn7::W5GradT:
       return wiener5_grad_ta_fast<true, true>(y, a, v, w, s, log_error,
-                                              fast_small_t);
+                                              fast_small_t, cache);
     case Fn7::W5GradA:
       return wiener5_grad_ta_fast<false, true>(y, a, v, w, s, log_error,
-                                               fast_small_t);
+                                               fast_small_t, cache);
     case Fn7::W5GradW:
     case Fn7::W5GradV:
     case Fn7::W5GradSv: {
-      const Wiener5Base b = wiener5_make_base(y, a, v, w, s);
+      const Wiener5NodeCache::Entry* e =
+          cache ? cache->find(y, w, log_error) : nullptr;
+      const Wiener5Base b = e ? wiener5_base_from_cache(y, a, w, *cache, *e)
+                              : wiener5_make_base(y, a, v, w, s, cache);
       const double g =
           fn == Fn7::W5GradW
               ? wiener5_grad_w_fast_base(b, v, s, log_error, fast_small_t)
               : (fn == Fn7::W5GradV
                      ? smi::wiener5_grad_v<false>(y, a, v, w, s, log_error)
                      : smi::wiener5_grad_sv<false>(y, a, v, w, s, log_error));
-      return g * wiener5_density_fast_pre<true>(b, log_error, fast_small_t);
+      const double p5 =
+          e ? e->p5
+            : wiener5_density_fast_pre<true>(b, log_error, fast_small_t);
+      if (!e && cache) cache->store(y, w, log_error, p5, b);
+      return g * p5;
     }
     case Fn7::W4CdfGradA:
       return smi::wiener4_cdf_grad_a(y, a, v, w, s, log_error);
@@ -915,6 +1040,7 @@ struct LpdfSpec {
   bool grad_sw;  // GradSW: wiener7_grad_sw, which takes sw as well
   Weight7 weight;
   bool fast_small_t = false;
+  Wiener5NodeCache* cache = nullptr;
 };
 inline double lpdf_integrand(const void* spec, const double* x,
                              const double* p) {
@@ -925,11 +1051,11 @@ inline double lpdf_integrand(const void* spec, const double* x,
   const double new_t0 = t0 + st0 * x[(sw_val != 0) ? 1 : 0];
   if (y - new_t0 <= 0) return 0.0;
   const double new_w = w + sw_val * (x[0] - 0.5);
-  const double value =
-      s.grad_sw
-          ? stan::math::internal::wiener7_grad_sw(y - new_t0, a, v, new_w, sv,
-                                                  sw, log_error)
-          : call6(s.fn, y - new_t0, a, v, new_w, sv, log_error, s.fast_small_t);
+  const double value = s.grad_sw
+                           ? stan::math::internal::wiener7_grad_sw(
+                                 y - new_t0, a, v, new_w, sv, sw, log_error)
+                           : call6(s.fn, y - new_t0, a, v, new_w, sv, log_error,
+                                   s.fast_small_t, s.cache);
   switch (s.weight) {
     case Weight7::Sw:
       return (x[0] - 0.5) * value;
@@ -1148,9 +1274,17 @@ double wiener7_lpdf_lane(const double* arg, double precision, unsigned active,
                sw_value = arg[kSw], st0_value = arg[kSt0];
   Wiener7Ctx c = wiener7_make_ctx(arg, precision, 0.0);
   constexpr bool kFastSmallT = std::is_same_v<Cubature, FixedCubature>;
+  Wiener5NodeCache* cache_ptr = nullptr;
+  if constexpr (kFastSmallT) {
+    if (grad && active != 0u) {
+      thread_local Wiener5NodeCache node_cache;
+      node_cache.init(a_value, std::get<8>(c.params));
+      cache_ptr = &node_cache;
+    }
+  }
   const auto integrate = [&](int site, Fn7 fn, bool grad_w7 = false,
                              Weight7 weight = Weight7::None) {
-    const LpdfSpec spec{fn, false, weight, kFastSmallT};
+    const LpdfSpec spec{fn, false, weight, kFastSmallT, cache_ptr};
     return wiener7_integrate(cubature, site, spec, grad_w7, c.hcubature_err,
                              c.params, c.dim, c.xmin, c.xmax, kMaxEval7, 0.0,
                              c.rel_err_half);
