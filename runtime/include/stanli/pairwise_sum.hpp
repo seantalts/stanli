@@ -770,25 +770,21 @@ template <bool Persistent, bool CheckRuns, int L, typename Slot, typename Value>
                                    value(k + 1), value(k + 2), value(k + 3));
       k += 4;
     }
-  } else if constexpr (L == 8 || L == 16) {
-    // 4-lane halves keep TwoSum intermediates in registers while preserving
-    // L independent lanes per slot to avoid forwarding collisions.
+  } else if constexpr (L == 8) {
+    // Two 4-lane halves keep TwoSum intermediates in registers while preserving
+    // 8 independent lanes per slot to avoid forwarding collisions.
     const auto step4 = [&](auto h_tag) {
       const int64_t j = k + decltype(h_tag)::value;
-      scatter_add_4lane_step<L, decltype(h_tag)::value>(
+      scatter_add_4lane_step<8, decltype(h_tag)::value>(
           sum, error, static_cast<int64_t>(slot(j)),
           static_cast<int64_t>(slot(j + 1)), static_cast<int64_t>(slot(j + 2)),
           static_cast<int64_t>(slot(j + 3)), value(j), value(j + 1),
           value(j + 2), value(j + 3));
     };
-    while (k + L <= n) {
+    while (k + 8 <= n) {
       step4(std::integral_constant<int, 0>{});
       step4(std::integral_constant<int, 4>{});
-      if constexpr (L == 16) {
-        step4(std::integral_constant<int, 8>{});
-        step4(std::integral_constant<int, 12>{});
-      }
-      k += L;
+      k += 8;
     }
   } else {
     while (k + L <= n) {
@@ -926,14 +922,8 @@ void scatter_add_comp(double* slots, double* comp, int64_t n_slots, int64_t n,
     }
     return;
   }
-  // Small slot counts use wider lane counts (16 for <= 8, 8 for <= 64) to
-  // cut same-slot store-to-load forwarding collisions while staying
-  // L1-resident.
-  if (n_slots <= 8 && n >= 16 * n_slots) {
-    scatter_add_laned<true, false, 16>(slots, comp, n_slots, n, slot, value,
-                                       scratch);
-    return;
-  }
+  // For small/medium slot counts (<= 64), 8 lanes stay L1-resident and reduce
+  // same-slot store-to-load forwarding collisions vs 4 lanes.
   if (n_slots <= 64 && n >= 8 * n_slots) {
     scatter_add_laned<true, false, 8>(slots, comp, n_slots, n, slot, value,
                                       scratch);
