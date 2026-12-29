@@ -485,22 +485,20 @@ template <int L, int H>
   const int64_t o0 = s0 * L + H, o1 = s1 * L + H + 1;
   const int64_t o2 = s2 * L + H + 2, o3 = s3 * L + H + 3;
 #if defined(__aarch64__) || defined(_M_ARM64)
-  const float64x2_t b01 = {b0, b1}, b23 = {b2, b3};
-  const float64x2_t a01 = {sr[o0], sr[o1]}, a23 = {sr[o2], sr[o3]};
-  const float64x2_t n01 = vaddq_f64(a01, b01);
-  const float64x2_t n23 = vaddq_f64(a23, b23);
-  vst1q_lane_f64(sr + o0, n01, 0);
-  vst1q_lane_f64(sr + o1, n01, 1);
-  vst1q_lane_f64(sr + o2, n23, 0);
-  vst1q_lane_f64(sr + o3, n23, 1);
-  const float64x2_t bp01 = vsubq_f64(n01, a01);
-  const float64x2_t bp23 = vsubq_f64(n23, a23);
-  const float64x2_t d01 =
-      vaddq_f64(vsubq_f64(a01, vsubq_f64(n01, bp01)), vsubq_f64(b01, bp01));
-  const float64x2_t d23 =
-      vaddq_f64(vsubq_f64(a23, vsubq_f64(n23, bp23)), vsubq_f64(b23, bp23));
-  const float64x2_t e01 = vaddq_f64(float64x2_t{er[o0], er[o1]}, d01);
-  const float64x2_t e23 = vaddq_f64(float64x2_t{er[o2], er[o3]}, d23);
+  const auto add2 = [](float64x2_t x, float64x2_t y) noexcept {
+    return vaddq_f64(x, y);
+  };
+  const auto sub2 = [](float64x2_t x, float64x2_t y) noexcept {
+    return vsubq_f64(x, y);
+  };
+  float64x2_t a01 = {sr[o0], sr[o1]}, a23 = {sr[o2], sr[o3]};
+  float64x2_t e01 = {er[o0], er[o1]}, e23 = {er[o2], er[o3]};
+  two_sum_into_vec(a01, float64x2_t{b0, b1}, e01, add2, sub2);
+  two_sum_into_vec(a23, float64x2_t{b2, b3}, e23, add2, sub2);
+  vst1q_lane_f64(sr + o0, a01, 0);
+  vst1q_lane_f64(sr + o1, a01, 1);
+  vst1q_lane_f64(sr + o2, a23, 0);
+  vst1q_lane_f64(sr + o3, a23, 1);
   vst1q_lane_f64(er + o0, e01, 0);
   vst1q_lane_f64(er + o1, e01, 1);
   vst1q_lane_f64(er + o2, e23, 0);
@@ -513,18 +511,20 @@ template <int L, int H>
     _mm_store_sd(p + x, v);
     _mm_storeh_pd(p + y, v);
   };
-  const __m128d b01 = _mm_set_pd(b1, b0), b23 = _mm_set_pd(b3, b2);
-  const __m128d a01 = loadp(sr, o0, o1), a23 = loadp(sr, o2, o3);
-  const __m128d n01 = _mm_add_pd(a01, b01), n23 = _mm_add_pd(a23, b23);
-  storep(sr, o0, o1, n01);
-  storep(sr, o2, o3, n23);
-  const __m128d bp01 = _mm_sub_pd(n01, a01), bp23 = _mm_sub_pd(n23, a23);
-  const __m128d d01 =
-      _mm_add_pd(_mm_sub_pd(a01, _mm_sub_pd(n01, bp01)), _mm_sub_pd(b01, bp01));
-  const __m128d d23 =
-      _mm_add_pd(_mm_sub_pd(a23, _mm_sub_pd(n23, bp23)), _mm_sub_pd(b23, bp23));
-  storep(er, o0, o1, _mm_add_pd(loadp(er, o0, o1), d01));
-  storep(er, o2, o3, _mm_add_pd(loadp(er, o2, o3), d23));
+  const auto add2 = [](__m128d x, __m128d y) noexcept {
+    return _mm_add_pd(x, y);
+  };
+  const auto sub2 = [](__m128d x, __m128d y) noexcept {
+    return _mm_sub_pd(x, y);
+  };
+  __m128d a01 = loadp(sr, o0, o1), a23 = loadp(sr, o2, o3);
+  __m128d e01 = loadp(er, o0, o1), e23 = loadp(er, o2, o3);
+  two_sum_into_vec(a01, _mm_set_pd(b1, b0), e01, add2, sub2);
+  two_sum_into_vec(a23, _mm_set_pd(b3, b2), e23, add2, sub2);
+  storep(sr, o0, o1, a01);
+  storep(sr, o2, o3, a23);
+  storep(er, o0, o1, e01);
+  storep(er, o2, o3, e23);
 #else
   const double a0 = sr[o0], a1 = sr[o1], a2 = sr[o2], a3 = sr[o3];
   const double e0 = er[o0], e1 = er[o1], e2 = er[o2], e3 = er[o3];
