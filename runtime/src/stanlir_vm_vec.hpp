@@ -656,6 +656,27 @@ template <BinaryOp OP>
     yv[n] = vbin_apply<OP>(av[n * sa], bv[n * sb]);
 }
 
+// Hoist the BinaryOp dispatch outside the element loop for non-block-math ops.
+[[gnu::noinline]] inline void velem_bin_scalar_loop(double* yv,
+                                                    const double* av,
+                                                    const double* bv,
+                                                    uint32_t len, BinaryOp bop,
+                                                    uint32_t sa, uint32_t sb) {
+  if (len == 0) return;
+  switch (bop) {
+#define STANLI_VELEM_BIN_CASE(name, id, reads, pb, ow, bf)             \
+  case BinaryOp::name:                                                 \
+    for (uint32_t n = 0; n < len; ++n)                                 \
+      yv[n] = binary_value_of<BinaryOp::name>(av[n * sa], bv[n * sb]); \
+    return;
+    STANLI_IR_BINARY_OPS(STANLI_VELEM_BIN_CASE)
+#undef STANLI_VELEM_BIN_CASE
+    case BinaryOp::Count_:
+      break;
+  }
+  (void)binary_value(bop, 0.0, 0.0);
+}
+
 // Elementwise binary vector dispatch shared by the interpreter and JIT helper.
 [[gnu::always_inline]] inline void velem_bin_dispatch(
     double* yv, const double* av, const double* bv, uint32_t len, BinaryOp bop,
@@ -712,8 +733,7 @@ template <BinaryOp OP>
             break;
         }
       }
-      for (uint32_t n = 0; n < len; ++n)
-        yv[n] = binary_value(bop, av[n * sa], bv[n * sb]);
+      velem_bin_scalar_loop(yv, av, bv, len, bop, sa, sb);
       return;
     }
   }

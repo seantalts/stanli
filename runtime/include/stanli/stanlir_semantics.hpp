@@ -6,6 +6,7 @@
 #define STANLI_STANLIR_SEMANTICS_HPP
 
 #include <stanli/adjoint_rules.hpp>
+#include <stanli/block_math.hpp>
 #include <stanli/block_math_special.hpp>
 #include <stanli/int_arith.hpp>
 #include <stanli/optable.hpp>
@@ -453,7 +454,7 @@ STANLI_FOLD_OP inline double binary_value_of(double a, double b) {
     return stan::math::multiply_log(a, b);
   } else if constexpr (op == BinaryOp::Lbeta) {
     if (a < 0.0 || b < 0.0) return stan::math::lbeta(a, b);
-    return stanli::block_math::lbeta_unchecked_scalar(a, b);
+    return stanli::block_math::lbeta_unchecked_scalar_fn(a, b);
   } else {
     (void)a;
     (void)b;
