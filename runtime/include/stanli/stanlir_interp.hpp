@@ -9,8 +9,10 @@
 #include <stanli/stanlir_module.hpp>
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -307,11 +309,18 @@ class InterpRunner {
   void poison_all_adj() noexcept;
 #endif
 
+  struct FreeDeleter {
+    void operator()(void* p) const noexcept { std::free(p); }
+  };
+
   const Module& m_;
   AdResult ad_;
   uint32_t lp_fn_;
   uint32_t wa_fn_;
-  std::vector<double> vals_;
+  // Allocated with std::calloc so dead tail roots stay on untouched demand-zero
+  // pages until written (avoids faulting/zeroing unused value slots).
+  std::unique_ptr<double[], FreeDeleter> vals_;
+  size_t n_vals_ = 0;
   std::vector<double> adj_;
 #ifdef STANLI_HAVE_POISON_SCRATCH
   // Non-prefilled [begin, end) double ranges of vals_ poisoned before every

@@ -3010,7 +3010,7 @@ void InterpRunner::fill_args() {
   // was bound, the Arg ops copied that data into these slots.
   if (own)
     for (const Prefill::Fill& a : p.args)
-      std::memcpy(vals_.data() + a.off, frame_.data + a.src,
+      std::memcpy(vals_.get() + a.off, frame_.data + a.src,
                   (size_t)a.len * sizeof(double));
   p.data = own ? frame_.data : nullptr;
 }
@@ -4239,8 +4239,14 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
       sites_(m) {
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
-  vals_.assign((size_t)m.n_vals, 0.0);
-  poison_doubles(vals_.data(), vals_.size());
+  if (m.n_vals < 0) throw std::length_error("StanLIR: negative n_vals");
+  n_vals_ = static_cast<size_t>(m.n_vals);
+  if (n_vals_ > 0) {
+    void* raw = std::calloc(n_vals_, sizeof(double));
+    if (!raw) throw std::bad_alloc();
+    vals_.reset(static_cast<double*>(raw));
+    poison_doubles(vals_.get(), n_vals_);
+  }
   const auto values = [&](const std::vector<ValueId>& vs) {
     std::vector<CellAt> out;
     out.reserve(vs.size());
@@ -4318,8 +4324,8 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
     plain_param_vals_ = values(m.functions[lp_fn_].params);
     plain_result_vals_ = values(m.functions[lp_fn_].results);
   }
-  frame_.vals = vals_.data();
-  frame_.n_vals = (int64_t)vals_.size();
+  frame_.vals = vals_.get();
+  frame_.n_vals = (int64_t)n_vals_;
   frame_.adj = adj_.data();
   frame_.n_adj = (int64_t)adj_.size();
   sites_.bind(m, frame_, eval_);
@@ -4338,7 +4344,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
       const Op op = m.op(OpId{oi});
       const int64_t off = m.val_offset[y.v], len = m.types[y.v].size();
       if (skip[oi] == 1)
-        std::memcpy(vals_.data() + off, m.pool.data() + op.aux,
+        std::memcpy(vals_.get() + off, m.pool.data() + op.aux,
                     (size_t)len * sizeof(double));
       else if ((size_t)op.aux + (size_t)len <= m.data_pool.size())
         prefill_->args.push_back({off, len, op.aux});
@@ -4359,11 +4365,11 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
   }
 #ifdef STANLI_HAVE_POISON_SCRATCH
   for (const CellAt& p : param_cells_) n_total_params_ += p.len;
-  if (poison_scratch_enabled() && !vals_.empty()) {
+  if (poison_scratch_enabled() && n_vals_ > 0) {
     if (!prefill_) {
-      poison_vals_ranges_.emplace_back(0, static_cast<int64_t>(vals_.size()));
+      poison_vals_ranges_.emplace_back(0, static_cast<int64_t>(n_vals_));
     } else {
-      std::vector<uint8_t> keep(vals_.size(), 0);
+      std::vector<uint8_t> keep(n_vals_, 0);
       for (uint32_t oi = 0; oi < (uint32_t)prefill_->skip.size(); ++oi) {
         if (!prefill_->skip[oi]) continue;
         const ValueId y = m.out(m.op(OpId{oi}), 0);
@@ -4412,7 +4418,7 @@ inline void poison_grad_if_safe(double* dst, const double* src,
 
 void InterpRunner::poison_working_vals() noexcept {
   if (!poison_scratch_enabled()) return;
-  poison_val_ranges(vals_.data(), poison_vals_ranges_.data(),
+  poison_val_ranges(vals_.get(), poison_vals_ranges_.data(),
                     poison_vals_ranges_.size());
 }
 
@@ -4569,7 +4575,7 @@ inline void copy_fn_results(const Module& m, uint32_t fn, const double* vals,
 void InterpRunner::load_params(const Function& fn, const double* params) {
   for (ValueId p : fn.params) {
     const int64_t len = m_.type(p).size();
-    copy_values(vals_.data() + m_.val_offset[p.v], params, len);
+    copy_values(vals_.get() + m_.val_offset[p.v], params, len);
     params += len;
   }
 }
@@ -4625,15 +4631,14 @@ struct FastStateBase {
   size_t n_param_cells = 0;
 
   void bind_common(IrFrame* f, EvalState* e, const JitDirect& d,
-                   const std::vector<double>& vals_buf,
-                   const std::vector<double>& adj_buf, int64_t adj_zero_count,
-                   const std::vector<CellAt>& pv,
+                   double* vals_buf, const std::vector<double>& adj_buf,
+                   int64_t adj_zero_count, const std::vector<CellAt>& pv,
                    const std::vector<CellAt>& pc) noexcept {
     frame = f;
     eval = e;
     base = d.base;
     expected_data = f->data;
-    vals = const_cast<double*>(vals_buf.data());
+    vals = vals_buf;
     adj = const_cast<double*>(adj_buf.data());
     adj_zero = static_cast<size_t>(adj_zero_count);
     param_vals = pv.data();
@@ -4759,8 +4764,8 @@ void InterpRunner::update_fast_grad() {
     return;
   if (!fast_grad_) fast_grad_ = std::make_shared<FastGradState>();
   FastGradState* s = fast_grad_.get();
-  s->bind_common(&frame_, &eval_, direct_, vals_, adj_, adj_zero_, param_vals_,
-                 param_cells_);
+  s->bind_common(&frame_, &eval_, direct_, vals_.get(), adj_, adj_zero_,
+                 param_vals_, param_cells_);
   s->fwd = direct_.fwd;
   s->bwd = ad_.fwdbwd_fn != kNone ? nullptr : direct_.bwd;
 #ifdef STANLI_HAVE_POISON_SCRATCH
@@ -4894,8 +4899,8 @@ void InterpRunner::update_fast_callback() {
   if (!fast_cb_) fast_cb_ = std::make_shared<FastCallbackState>();
   FastCallbackState* s = fast_cb_.get();
   s->owner = this;
-  s->bind_common(&frame_, &eval_, direct_, vals_, adj_, adj_zero_, param_vals_,
-                 param_cells_);
+  s->bind_common(&frame_, &eval_, direct_, vals_.get(), adj_, adj_zero_,
+                 param_vals_, param_cells_);
   s->fn.ctx = s;
 #ifdef STANLI_HAVE_POISON_SCRATCH
   s->bind_poison(adj_.size(), static_cast<size_t>(n_total_params_),
@@ -5004,7 +5009,7 @@ double InterpRunner::forward(const double* params) {
     poison_working_vals();
     poison_all_adj();
 #endif
-    load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+    load_cell_ranges(vals_.get(), param_vals_.data(), param_vals_.size(),
                      params);
     zero_values(adj_.data(), (size_t)adj_zero_);
     frame_.lp_adj = 1.0;
@@ -5018,7 +5023,7 @@ double InterpRunner::forward(const double* params) {
 #endif
   if (ad_.bwd_fn != kNone) {
     // param_vals_ holds the forward's parameters (the constructor's).
-    load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+    load_cell_ranges(vals_.get(), param_vals_.data(), param_vals_.size(),
                      params);
     STANLI_RUN_DIRECT(fwd, ad_.fwd_fn);
   } else {
@@ -5042,8 +5047,7 @@ double InterpRunner::gradient(const double* params, double lp_adj,
   poison_all_adj();
   poison_grad_if_safe(grad, params, static_cast<size_t>(n_total_params_));
 #endif
-  load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
-                   params);
+  load_cell_ranges(vals_.get(), param_vals_.data(), param_vals_.size(), params);
   zero_values(adj_.data(), (size_t)adj_zero_);
   frame_.lp_adj = lp_adj;
   STANLI_RUN_DIRECT(fwd, ad_.fwdbwd_fn);
@@ -5072,7 +5076,7 @@ bool InterpRunner::gradient_chunk_add(const double* params, bool reload_all,
 #ifdef STANLI_HAVE_POISON_SCRATCH
     poison_working_vals();
 #endif
-    load_cell_ranges(vals_.data(), param_vals_.data(), param_vals_.size(),
+    load_cell_ranges(vals_.get(), param_vals_.data(), param_vals_.size(),
                      params);
   } else {
     vals_[param_vals_[0].off] = params[0];
@@ -5172,7 +5176,7 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_working_vals();
 #endif
-  load_cell_ptrs(vals_.data(), param_vals_.data(), param_vals_.size(),
+  load_cell_ptrs(vals_.get(), param_vals_.data(), param_vals_.size(),
                  io.inputs);
   if (native) {
     if (stanli::call_jit(direct_.fwd, &frame_, direct_.base) != 0)
@@ -5189,7 +5193,7 @@ void InterpRunner::callback_jacobian(const JacobianIo& io) {
   }
   frame_.reverse_ready = true;
   if (double* out = io.results)
-    copy_cell_vals(out, vals_.data(), result_vals_.data(), result_vals_.size());
+    copy_cell_vals(out, vals_.get(), result_vals_.data(), result_vals_.size());
   if (!jac_zero_ready_) {
     const Function& fwd = m_.functions[ad_.fwd_fn];
     std::vector<ValueId> ends = fwd.params;
@@ -5263,10 +5267,10 @@ void InterpRunner::read_results(uint32_t fn, double* out) const {
   if ((fn == ad_.fwdbwd_fn && ad_.fwdbwd_fn != kNone) ||
       (fn == ad_.fwd_fn && ad_.bwd_fn != kNone)) {
     // result_vals_ holds the forward's results (the constructor's).
-    copy_cell_vals(out, vals_.data(), result_vals_.data(), result_vals_.size());
+    copy_cell_vals(out, vals_.get(), result_vals_.data(), result_vals_.size());
     return;
   }
-  copy_fn_results(m_, fn, vals_.data(), out);
+  copy_fn_results(m_, fn, vals_.get(), out);
 }
 
 double InterpRunner::forward_double(const double* params, WaRng* rng) {
@@ -5306,12 +5310,12 @@ void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
   run_or_throw(wa_fn_);
   frame_.tape.reset();
   sites_.reset_state_stacks();
-  copy_fn_results(m_, wa_fn_, vals_.data(), out);
+  copy_fn_results(m_, wa_fn_, vals_.get(), out);
 }
 
 void InterpRunner::callback_forward(const double* params, double* results) {
   forward(params);
-  copy_fn_results(m_, ad_.fwd_fn, vals_.data(), results);
+  copy_fn_results(m_, ad_.fwd_fn, vals_.get(), results);
 }
 
 void InterpRunner::callback_backward(const double* seeds, double* grad) {

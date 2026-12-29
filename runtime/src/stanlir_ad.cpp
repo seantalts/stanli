@@ -4474,11 +4474,14 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
     fn.n_adj_entry = new_entry;
   }
 
-  // Loop-local kRegionOwned cells in flat non-kForBlock For loops.
+  // Region-local kRegionOwned cells in non-kForBlock For bodies and If arms.
   {
     std::vector<uint32_t> owner;
     init_local_owner(owner);
-    std::vector<RegionId> flat_for_bodies;
+    std::vector<RegionId> local_regions;
+    // Skip regions nested inside kForBlock loops so we do not mark
+    // kAdjOverwrite on ops that plan_block_loop expects to stay additive.
+    std::vector<uint8_t> in_block_for(m.regions.size(), 0);
     for_each_touch(
         fn.body,
         [&](uint32_t c, RegionId r) {
@@ -4487,22 +4490,23 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
                          ? kIneligible
                          : r.v;
         },
-        [&](RegionId, const Op& op) {
-          if (op.kind != OpKind::For || (op.law & kForBlock) ||
-              op.n_regions != 1)
+        [&](RegionId cr, const Op& op) {
+          if (in_block_for[cr.v] ||
+              (op.kind == OpKind::For && (op.law & kForBlock))) {
+            for (int k = 0; k < op.n_regions; ++k)
+              in_block_for[op.region_id(k).v] = 1;
             return;
-          const RegionId body = op.region_id(0);
-          bool flat = true;
-          for (OpId boi : m.regions[body.v].ops)
-            if (m.op(boi).n_regions > 0) {
-              flat = false;
-              break;
-            }
-          if (flat) flat_for_bodies.push_back(body);
+          }
+          if (op.kind == OpKind::For && op.n_regions == 1) {
+            local_regions.push_back(op.region_id(0));
+          } else if (op.kind == OpKind::If && op.n_regions == 2) {
+            local_regions.push_back(op.region_id(0));
+            local_regions.push_back(op.region_id(1));
+          }
         });
     std::vector<uint8_t> lstate(nc);
     std::vector<std::vector<OpId>> leading_zeros(nc), trailing_zeros(nc);
-    for (RegionId r : flat_for_bodies) {
+    for (RegionId r : local_regions) {
       std::vector<uint32_t> local_cells;
       lstate.assign(nc, 3);  // 3=non-local, 0=untouched, 1=ow, 2=zero
       for (uint32_t c = 0; c < nc; ++c)
@@ -4517,6 +4521,8 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
       for (OpId oi : m.regions[r.v].ops) {
         const Op op = m.op(oi);
         if (op.kind == OpKind::Reject || op.kind == OpKind::FatalError) break;
+        // owner[c] == r.v excludes cells touched in any nested sub-region.
+        if (op.n_regions > 0) continue;
         const AdjOpEffects eff = decode_adj_op_effects(m, fn, cell_len, op);
         if (is_full_adj_zero(op, eff)) {
           const uint32_t c = eff.writes[0].cell;
