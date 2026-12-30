@@ -321,8 +321,8 @@ struct InstallGuard {
 #else
 struct InstallGuard {
   static std::mutex& mu() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex();
+    return *m;
   }
   InstallGuard() noexcept { mu().lock(); }
   ~InstallGuard() noexcept { mu().unlock(); }

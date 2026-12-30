@@ -233,8 +233,8 @@ struct SlotLock {
 #else
 struct SlotLock {
   static std::mutex& mu() {
-    static std::mutex m;
-    return m;
+    static auto* m = new std::mutex();
+    return *m;
   }
   SlotLock() noexcept { mu().lock(); }
   ~SlotLock() noexcept { mu().unlock(); }

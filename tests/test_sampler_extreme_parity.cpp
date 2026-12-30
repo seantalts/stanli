@@ -1025,10 +1025,16 @@ void test_walnuts_exception_and_diagnose_regressions() {
 
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  stan::math::ChainableStack ad_stack;
+  std::printf("START NUTS\n");
   test_nuts_extreme_parity();
+  std::printf("START Pathfinder\n");
   test_pathfinder_pareto_khat_exact_parity();
+  std::printf("START L-BFGS\n");
   test_lbfgs_parity();
+  std::printf("START Laplace\n");
   test_dense_laplace_parity();
+  std::printf("START WALNUTS\n");
   test_walnuts_exception_and_diagnose_regressions();
   if (g_failures > 0) {
     std::printf("%d failures\n", g_failures);
