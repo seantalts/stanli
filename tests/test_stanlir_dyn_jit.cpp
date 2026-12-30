@@ -434,6 +434,60 @@ void suite_parity(EvidenceReporter& rep) {
     AdResult ad;
     check_wa_exact(rep, m, ad, fn, {3.5}, 5, "tape_credit_dyn_boundary_64");
   }
+  // Deterministic non-ASan check: execute push-only sequence directly from an
+  // empty TapeArena and assert tape.f64_top == 65 && tape.f64_cap >= 65 so an
+  // OOB write at slot 64 is caught even without ASan.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId s = b.param(Type::scalar());
+    const ValueId d56 = b.dyn_alloc({b.constant_i32(56)}, Elem::F64,
+                                    DynInitKind::ScalarFill, s);
+    const ValueId d56_b = b.dyn_store(
+        d56, {b.constant_i32(0)}, b.binary(BinaryOp::Add, s, b.constant(7.0)));
+    m.or_op_law(m.regions[m.functions[fn].body.v].ops.back(),
+                kDynStoreInPlace | kDynStoreSaveOld);
+    const ValueId a1 = b.binary(BinaryOp::Add, s, b.constant(1.0));
+    b.emit(OpKind::TapePushF64, 0, {a1}, {}, 0, 0, kEffect);
+    b.emit(OpKind::TapePushF64, 0, {d56_b}, {}, 0, 0, kEffect);
+    const ValueId a2 = b.binary(BinaryOp::Add, s, b.constant(2.0));
+    b.emit(OpKind::TapePushF64, 0, {a2}, {}, 0, 0, kEffect);
+    b.set_results({});
+    lower_to_core(m);
+    layout_values(m);
+    AdResult ad;
+    auto jit = compile_dyn_jit(rep, m, ad, fn, "tape_credit_cap_65", false);
+    std::vector<double> vals(static_cast<size_t>(m.n_vals), 0.0);
+    for (OpId oi : m.regions[m.functions[fn].body.v].ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::Const || op.n_out != 1) continue;
+      const ValueId y = m.out(op, 0);
+      if (!m.type(y).is_dyn())
+        std::memcpy(vals.data() + m.val_offset[y.v], m.pool.data() + op.aux,
+                    static_cast<size_t>(m.type(y).size()) * sizeof(double));
+    }
+    vals[static_cast<size_t>(m.val_offset[s.v])] = 3.5;
+    stanli::DynStoragePool pool;
+    IrFrame frame{};
+    frame.vals = vals.data();
+    frame.n_vals = m.n_vals;
+    frame.pool = m.pool.empty() ? nullptr : m.pool.data();
+    frame.dyn_pool = &pool;
+    frame.module = &m;
+    const int32_t rc = jit ? jit->run(m, fn, frame) : 1;
+    rep.record_check(rc == 0, "tape_credit_cap_65 run rc==0");
+    rep.record_check(frame.tape.f64_top == 65, "tape_credit_cap_65 top==65",
+                     "got=" + std::to_string(frame.tape.f64_top));
+    rep.record_check(frame.tape.f64_cap >= 65, "tape_credit_cap_65 cap>=65",
+                     "got=" + std::to_string(frame.tape.f64_cap));
+    if (frame.tape.f64 && frame.tape.f64_cap >= 65 &&
+        frame.tape.f64_top >= 65) {
+      check_bits(rep, frame.tape.f64[0], 3.5, "tape_credit_cap_65 slot 0");
+      check_bits(rep, frame.tape.f64[1], 4.5, "tape_credit_cap_65 slot 1");
+      check_bits(rep, frame.tape.f64[64], 5.5, "tape_credit_cap_65 slot 64");
+    }
+  }
 
   // 6. P1 regression: h_dyn_op writing a static output that aliases a clean
   //    cached env_ entry (DynNarrowToStatic and mixed TapePopF64).
