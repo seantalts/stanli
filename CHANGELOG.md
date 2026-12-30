@@ -1,5 +1,98 @@
 # Changelog
 
+## 0.47.0
+
+`0.47.0` adds native `solve_lyapunov(A, C)` with an $O(d^3)$ Real Schur forward
+and exact implicit pullback, parallel multi-chain `sample_walnuts()` on C ABI
+11, inline small dense linear algebra in the `veclift` JIT with selective
+non-FMA AVX2 dispatch, 12 further hill-climbing cycles across kernels, `veclift`,
+and `StanLIR`, major `.stanfunctions` kernel migrations (DLM, HMM, and 8 CDFs)
+and pass consolidation, plus a comprehensive deep-audit hardening wave across
+math numerics, bounded lowering, concurrency/fork-safety, parsers, C ABI,
+frontends, and extreme Stan-vs-Stanli sampler parity testing.
+
+### Performance
+
+- **Native `solve_lyapunov(A, C)` and `ctsem` migration (#997, #998):**
+  - Implemented an $O(d^3)$ Bartels–Stewart Real Schur continuous-time Lyapunov
+    solver with an exact implicit-function reverse pullback that reuses the
+    forward Schur factorization, replacing the $O(d^6)$ Stan-loop `ksolve` in
+    `ctsem` models.
+- **Inline small dense linear algebra in `veclift` JIT and selective non-FMA AVX2 dispatch (#998):**
+  - Inlined small Cholesky, triangular/SPD solves, and `multi_normal_cholesky`
+    forward paths directly in the `veclift` JIT.
+  - Added runtime-dispatched `-mavx2 -mno-fma` hot kernels on x86-64 while
+    keeping the rest of the runtime on baseline x86-64.
+- **Hill-climbing v2 Cycles 63–75 (#980, #981, #982, #983, #984, #985, #986, #988, #990, #991, #992, #993):**
+  - 0-ULP per-lane Wiener5 node memoization in `wiener7_lpdf_lane` (`cm_ddm`
+    **-9.73%**), live-value root packing + region-local `AdjZero` elision +
+    `calloc`-backed `vals_` (**-21.6%** RSS), 4-row unrolled GLM gather and
+    4-lane vectorized scatter `TwoSum`, stack `stdlib_ldlt_d` and Estrin
+    `inv_Phi`, outlined `Lbeta` and hoisted `velem_bin_dispatch` switch, plus
+    over `1,500` net lines removed across cold compiler, `veclift`, and runtime
+    files (reverting Cycles 66A/66D after Linux x86-64 bisect).
+- **`.stanfunctions` kernel migrations and StanLIR pass consolidation (#999, #1004):**
+  - Migrated DLM, HMM, and 8 scalar CDF/CCDF kernels from hand-written C++ to
+    `.stanfunctions`, consolidated overlapping StanLIR passes, unified
+    JIT/`veclift` helpers, and cut ~`1,000` net LOC in #1004.
+
+### Features
+
+- **Native `solve_lyapunov(A, C)` builtin (#997):**
+  - Exposed `solve_lyapunov` end-to-end through the embedded `stanc3` compiler,
+    StanLIR, and runtime kernels.
+- **Parallel multi-chain `sample_walnuts()` on C ABI 11 (#994):**
+  - Unified WALNUTS onto the shared multi-chain runner for parallel chain
+    execution across C, Python, and R.
+- **Permanent `--ablate-pass` flag and paired pass-ROI harness (#1002):**
+  - Added `--ablate-pass` to ablate individual StanLIR passes in any build for
+    soundness checks and optimization ROI measurement.
+
+### Fixes
+
+- **Deep-audit stdlib numerical, derivative, and GLM fixes (#1007):**
+  - Fixed `exp_mod_normal_{cdf,lcdf,lccdf}` extreme-tail cancellation and
+    compile-time blowup, `lkj_constant`, `symmetric_part`, `wishart`, `weibull`,
+    `loglogistic`, `frechet`, `pareto_lcdf`, `normal_{lcdf,lccdf}`
+    (`sigma > 1e300`), and `propto=true` finiteness checks in both standard and
+    fused GLM gather kernels.
+- **Fail-closed bounded extents, 1D runtime slices, and R `#include` (#1003, #1005, #1007):**
+  - Made bounded `Val` extents fail-closed (preserving static-extent lowering
+    on whole assignments), fixed runtime 1D slices in elementwise and reduction
+    lowering, hardened PostAD `remat_tape` verifier LIFO/cursor provenance
+    checks, and fixed relative parent `#include` resolution in R `stanc.js`.
+- **Concurrency, fork-safety, C ABI, parser, and frontend hardening (#1007):**
+  - Added `pthread_atfork`-safe POSIX JIT locks, immortal heap mutexes on
+    Windows/Emscripten, child `ExecMem` `munmap`, atomic `STANLI_CPP_JIT_COUNT`,
+    iterative MIR/tuple teardown, `portable_mir_reader` reserve cap, JSON
+    raw-NUL and trailing-garbage rejection, C ABI zero-column generated
+    quantities and `noexcept` guards, R `R_ExecWithCleanup`, Python complex
+    tuple unpacking, and JS `-0.0`, cross-realm `diagnose`, and `share_link`
+    `MAX_CHAINS` guards.
+- **Sampler and diagnostics edge-case fixes (#1007):**
+  - Caught non-`std::exception` throws across WALNUTS `noexcept` boundaries,
+    added `std::isfinite`/bounds guards with `-1` unavailable sentinels in
+    `diagnose.cpp`, fixed the Pathfinder PSIS excess formula, and fixed NUTS
+    `get_max_depth()` saturation reporting for `max_depth = 0`.
+- **Missing real builtins and nightly CI fixes (#997):**
+  - Closed missing real-argument builtin coverage gaps and fixed all three
+    nightly suites.
+
+### Docs and Internal
+
+- **Simplified install documentation and optimization ROI analysis (#979, #999, #1002):**
+  - Updated install docs to lead with self-contained installs and refreshed
+    `docs/optimizations.md` with paired corpus pass-ablation ROI findings.
+- **Expanded parity, metamorphic, and sanitizer coverage (#1005, #1006, #1007):**
+  - Added `test_sampler_extreme_parity` (direct Stan-vs-Stanli NUTS, PSIS,
+    L-BFGS, Laplace, WALNUTS, and diagnostics parity), metamorphic
+    bounded-container and pass-ablation soundness suites, tighter test oracles,
+    and sanitizer/coverage gap closures.
+- **CI modernization and hill-climber v3 (#995, #996):**
+  - Slimmed PR R tests, added 2-way ASan sharding, fixed Windows `ccache`
+    deltas, retired redundant desktop runtime tarballs, and introduced
+    family-deduplicated 10%-capped total-time gating.
+
 ## 0.46.0
 
 `0.46.0` lifts the full **415-model** Apple M3 Ultra corpus to **4.34x
