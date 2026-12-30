@@ -1842,6 +1842,152 @@ void test_option2_acceptance() {
           check_close("opt2__nested_while_no_reject lp", e.lp, 10.0, 1e-12);
         });
   });
+
+  // 10. Mixed static/dynamic ND-array assign checks every logical dim, not flat len.
+  opt2_check_case("opt2__r1_nd_shape_mismatch", [] {
+    const std::string src = R"(
+      data { int n; }
+      parameters { real x; }
+      model {
+        array[3, 2] real src = {{1, 2}, {3, 4}, {5, 6}};
+        array[n, 3] real dst;
+        dst = src;
+        target += x;
+      }
+    )";
+    check_throws("opt2__r1_nd_shape_mismatch", src, R"({"n": 2})", {0.5});
+  });
+
+  // 11. Dynamic multi_student_t_lupdf drops constant quad term when all args are data.
+  opt2_check_case("opt2__r1_mst_lupdf_all_data", [] {
+    const std::string src = R"(
+      data { int k; vector[k] y; vector[k] mu; matrix[k, k] S; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += multi_student_t_lupdf(y[1:kk] | 4.0, mu[1:kk], S[1:kk, 1:kk]) + x;
+      }
+    )";
+    check_eval(
+        "opt2__r1_mst_lupdf_all_data", src,
+        R"({"k": 2, "y": [0.5, 0.5], "mu": [0, 0], "S": [[1, 0], [0, 1]]})",
+        {1.25, 0.0}, [](const Eval& e) {
+          check_close("opt2__r1_mst_lupdf_all_data lp", e.lp, 1.25, 1e-12);
+        });
+  });
+
+  // 12. Mixed dynamic/static 2D array elementwise op preserves outer-major layout.
+  opt2_check_case("opt2__r1_mixed_2d_array_fmax", [] {
+    const std::string src = R"(
+      data { int n; }
+      parameters { real x; }
+      model {
+        int nn = 0;
+        while (nn < n) nn += 1;
+        array[nn, 3] real a;
+        a[1, 1] = 1.0; a[1, 2] = 20.0; a[1, 3] = 3.0;
+        a[2, 1] = 4.0; a[2, 2] = 5.0;  a[2, 3] = 60.0;
+        array[2, 3] real b = {{10.0, 2.0, 30.0}, {40.0, 50.0, 6.0}};
+        array[nn, 3] real c = fmax(a, b);
+        // Outer-major: c[1,2]=fmax(20,2)=20, c[2,1]=fmax(4,40)=40, c[2,3]=fmax(60,6)=60.
+        target += c[1, 2] + 2.0 * c[2, 1] + 3.0 * c[2, 3] + x;
+      }
+    )";
+    check_eval("opt2__r1_mixed_2d_array_fmax", src, R"({"n": 2})", {0.5},
+               [](const Eval& e) {
+                 const double want = 20.0 + 2.0 * 40.0 + 3.0 * 60.0 + 0.5;
+                 check_close("opt2__r1_mixed_2d_array_fmax lp", e.lp, want, 1e-12);
+               });
+  });
+
+  // 13. Dirichlet NaN/Inf checks & multi_student_t NaN/Inf/empty-y parity.
+  opt2_check_case("opt2__r1_dirichlet_mst_domain_empty", [] {
+    const std::string dir_src = R"(
+      data { int k; real t1; real a1; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] th = rep_vector(0.5, kk);
+        th[1] = t1;
+        vector[kk] al = rep_vector(1.0, kk);
+        al[1] = a1;
+        target += dirichlet_lpdf(th | al) + x;
+      }
+    )";
+    check_throws("opt2__r1_dirichlet_zero_alpha", dir_src,
+                 R"({"k": 2, "t1": 0.5, "a1": 0.0})", {0.0, 0.0});
+    const std::string dir_nan_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] th = rep_vector(0.5, kk);
+        th[1] = not_a_number();
+        vector[kk] al = rep_vector(1.0, kk);
+        target += dirichlet_lpdf(th | al) + x;
+      }
+    )";
+    check_throws("opt2__r1_dirichlet_nan_th_val", dir_nan_src, R"({"k": 2})", {0.0, 0.0});
+    const std::string dir_inf_a_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] th = rep_vector(0.5, kk);
+        vector[kk] al = rep_vector(1.0, kk);
+        al[1] = positive_infinity();
+        target += dirichlet_lpdf(th | al) + x;
+      }
+    )";
+    check_throws("opt2__r1_dirichlet_inf_alpha", dir_inf_a_src, R"({"k": 2})", {0.0, 0.0});
+
+    const std::string mst_empty_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = rep_matrix(0.0, kk, kk);
+        target += multi_student_t_lpdf(y | 4.0, mu, S) + x;
+      }
+    )";
+    check_eval("opt2__r1_mst_empty_y", mst_empty_src, R"({"k": 0})", {2.5, 0.0},
+               [](const Eval& e) {
+                 check_close("opt2__r1_mst_empty_y lp", e.lp, 2.5, 1e-12);
+               });
+    const std::string mst_nan_nu_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = rep_matrix(0.0, kk, kk);
+        target += multi_student_t_lpdf(y | not_a_number(), mu, S) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_nan_nu_empty_y", mst_nan_nu_src, R"({"k": 0})", {0.0, 0.0});
+    const std::string mst_inf_nu_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = rep_matrix(0.0, kk, kk);
+        target += multi_student_t_lpdf(y | positive_infinity(), mu, S) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_inf_nu_empty_y", mst_inf_nu_src, R"({"k": 0})", {0.0, 0.0});
+  });
 }
 
 }  // namespace

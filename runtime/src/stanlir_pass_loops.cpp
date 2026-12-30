@@ -1272,7 +1272,8 @@ int vectorize_loops(Module& m, uint32_t fn_idx, PassStats* stats,
   for (OpId li : I.ops) {
     const Op loop = m.op(li);
     int64_t lo, hi;
-    if (loop.kind != OpKind::For || op_tree_has_dyn(m, loop) ||
+    if (loop.kind != OpKind::For ||
+        op_tree_has_dyn(m, loop, I.region_has_dyn) ||
         !for_bounds(m, I, loop, &lo, &hi) || hi < lo)
       continue;
     const int64_t trip = hi - lo + 1;
@@ -3033,7 +3034,7 @@ int stripmine_runtime_loops(Module& m, uint32_t fn_idx, PassStats* stats,
     if (loop.kind != OpKind::For || loop.n_regions != 1 ||
         loop.n_in != 2 + loop.n_out ||
         (loop.law & (kForReverse | kForBlock | kForChunkReduce)) ||
-        op_tree_has_dyn(m, loop))
+        op_tree_has_dyn(m, loop, I.region_has_dyn))
       continue;
     // Never touch static-bound loops (handled by vectorize_loops).
     int64_t static_lo = 0, static_hi = 0;
@@ -3539,7 +3540,7 @@ int fold_runtime_sum_to_target(Module& m, uint32_t fn_idx, bool block_loops) {
   const auto body_eligible = [&](OpId li, RegionId body_r, OpId* out_add_op,
                                  ValueId* out_lane) -> bool {
     const Op loop = m.op(li);
-    if (op_tree_has_dyn(m, loop) ||
+    if (op_tree_has_dyn(m, loop, I.region_has_dyn) ||
         !lp_match_for_body(m, loop,
                            kForReverse | kLoopPushTrip | kForBlock |
                                kForChunkReduce | kForRowPanel,
@@ -3743,13 +3744,15 @@ namespace pass_detail {
 // values from outside the loop.
 int mark_block_loops(Module& m, uint32_t fn_idx) {
   if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
+  const vector<uint8_t> reg_dyn =
+      compute_region_has_dyn(m, m.functions[fn_idx].body);
   int n = 0;
   walk_region(m, m.functions[fn_idx].body, [&](OpId li, RegionId) {
     const Op loop = m.op(li);
     if (loop.kind != OpKind::For) return;
     bool ok = !(loop.law & kForReverse) && loop.n_out == 0 &&
               loop.n_regions == 1 && m.region(loop, 0).args.size() == 1 &&
-              !op_tree_has_dyn(m, loop);
+              !op_tree_has_dyn(m, loop, reg_dyn);
     if (ok) {
       walk_region(m, loop.region_id(0), [&](OpId oi, RegionId) {
         const Op op = m.op(oi);
@@ -4438,7 +4441,7 @@ LC_NOINLINE_SIZE int localize_dead_col_carried(Module& m, uint32_t fn_idx) {
     const Op fo = m.op(foi);
     RegionId body_r{};
     OpId yield_oi{};
-    if (op_tree_has_dyn(m, fo) ||
+    if (op_tree_has_dyn(m, fo, I.region_has_dyn) ||
         !lp_match_for_body(m, fo, kForReverse | kLoopPushTrip, true, &body_r,
                            &yield_oi) ||
         fo.n_out < 1)
@@ -4750,7 +4753,8 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
     };
     if (!safe_then_yield(t) || !safe_then_yield(e) ||
         t.ops.size() + e.ops.size() - 2 > 12 ||
-        op_tree_has_dyn(m, op) || m.type(m.in(op, 0)).elem != Elem::I1 ||
+        op_tree_has_dyn(m, op, I.region_has_dyn) ||
+        m.type(m.in(op, 0)).elem != Elem::I1 ||
         len(m, m.in(op, 0)) != 1)
       continue;
     const Op ty = m.op(t.ops.back());
@@ -5473,7 +5477,8 @@ int fuse_check_loops_impl(Module& m, uint32_t fn_idx) {
       bool done = false;
       for (size_t i = 0; i < ops.size() && !done; ++i) {
         const Op a = m.op(ops[i]);
-        if (a.kind != OpKind::For || op_tree_has_dyn(m, a)) continue;
+        if (a.kind != OpKind::For || op_tree_has_dyn(m, a, I.region_has_dyn))
+          continue;
         a_outs.clear();
         lp_collect_outs(m, a, a_outs);
         size_t j = i + 1;
@@ -5515,7 +5520,7 @@ int fuse_producer_loops_impl(Module& m, uint32_t fn_idx) {
       RegionId p_body{};
       OpId ins_oi{};
       bool body_has_heavy = false;
-      if (op_tree_has_dyn(m, p_op) ||
+      if (op_tree_has_dyn(m, p_op, I.region_has_dyn) ||
           !lp_is_fresh_prod_for(m, I, fn, p_op, &p_lo, &trip, &p_body, nullptr,
                                 &ins_oi, &body_has_heavy))
         continue;

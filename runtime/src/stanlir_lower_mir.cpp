@@ -11336,29 +11336,34 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
 }
 
 void Lowerer::check_dyn_shape_eq(const Val& a, const Val& b, const string& msg) {
-  if (a.is_dyn() && b.is_dyn()) {
-    if (a.dyn_rank() != b.dyn_rank()) {
-      emit_reject(b_, MessageError::InvalidArgument, {msg});
-      return;
+  auto logical_dims = [&](const Val& v) -> vector<ValueId> {
+    if (v.is_dyn()) {
+      vector<ValueId> ds;
+      const uint8_t rk = v.dyn_rank();
+      ds.reserve(rk);
+      for (uint32_t k = 0; k < rk; ++k) ds.push_back(b_.dyn_dim(v.v, k));
+      return ds;
     }
-    for (uint32_t k = 0; k < a.dyn_rank(); ++k) {
-      const ValueId da = b_.dyn_dim(a.v, k), db = b_.dyn_dim(b.v, k);
-      reject_if_args(b_, b_.cmp(CmpOp::Ne, da, db),
-                     MessageError::InvalidArgument, {msg});
+    if (v.kind == ViewKind::Matrix)
+      return {active_rows(v), active_cols(v)};
+    if (v.kind == ViewKind::Array && !v.is_bounded() &&
+        v.static_dims().size() >= 2) {
+      vector<ValueId> ds;
+      for (int64_t d : v.static_dims()) ds.push_back(i32_k(b_, d));
+      return ds;
     }
+    return {active_len(v)};
+  };
+  const vector<ValueId> da = logical_dims(a);
+  const vector<ValueId> db = logical_dims(b);
+  if (da.size() != db.size()) {
+    emit_reject(b_, MessageError::InvalidArgument, {msg});
     return;
   }
-  if (a.kind == ViewKind::Matrix || b.kind == ViewKind::Matrix) {
-    reject_if_args(
-        b_,
-        b_.binary(BinaryOp::Or,
-                  b_.cmp(CmpOp::Ne, active_rows(a), active_rows(b)),
-                  b_.cmp(CmpOp::Ne, active_cols(a), active_cols(b))),
-        MessageError::InvalidArgument, {msg});
-    return;
+  for (size_t k = 0; k < da.size(); ++k) {
+    reject_if_args(b_, b_.cmp(CmpOp::Ne, da[k], db[k]),
+                   MessageError::InvalidArgument, {msg});
   }
-  reject_if_args(b_, b_.cmp(CmpOp::Ne, active_len(a), active_len(b)),
-                 MessageError::InvalidArgument, {msg});
 }
 
 Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
@@ -12670,6 +12675,9 @@ optional<Val> Lowerer::try_dyn_elementwise(const Expr& e) {
       check_dyn_shape_eq(args[k], shape,
                          e.name + ": dynamic operands differ in size");
     if (!args[k].is_int) args[k] = to_real(args[k]);
+    if (!args[k].scalar() && !args[k].is_dyn())
+      args[k] = to_dyn(args[k], natural_dyn_rank(args[k]),
+                       args[k].is_int ? Elem::I32 : Elem::F64);
   }
   const uint8_t rk = shape.dyn_rank();
   vector<ValueId> dims;
@@ -12758,24 +12766,30 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
         b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
           const ValueId tk = b_.dyn_load(theta.v, {k});
           reject_if_args(
-              b_, b_.cmp(CmpOp::Lt, tk, b_.constant(0.0)),
+              b_, b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Ge, tk, b_.constant(0.0))),
               MessageError::Domain,
               {dnm + ": theta element is ", ", but must be >= 0"}, {tk});
           return b_.binary(BinaryOp::Add, acc, tk);
         });
-    const ValueId simplex_bad = b_.cmp(
-        CmpOp::Gt,
-        b_.unary(UnaryOp::Fabs, b_.binary(BinaryOp::Sub, sum_th, b_.constant(1.0))),
-        b_.constant(1e-8));
+    const ValueId simplex_bad = b_.unary(
+        UnaryOp::Not,
+        b_.cmp(CmpOp::Le,
+               b_.unary(UnaryOp::Fabs,
+                        b_.binary(BinaryOp::Sub, sum_th, b_.constant(1.0))),
+               b_.constant(1e-8)));
     reject_if_args(b_, simplex_bad, MessageError::Domain,
                    {dnm + ": theta is not a valid simplex"});
     const ValueId sum_a = bounded_1d_loop(
         b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
           const ValueId ak = b_.dyn_load(alpha.v, {k});
+          const ValueId ak_bad = b_.binary(
+              BinaryOp::Or,
+              b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Gt, ak, b_.constant(0.0))),
+              b_.cmp(CmpOp::Eq, ak, b_.constant(INFINITY)));
           reject_if_args(
-              b_, b_.cmp(CmpOp::Le, ak, b_.constant(0.0)),
-              MessageError::Domain,
-              {dnm + ": alpha element is ", ", but must be > 0"}, {ak});
+              b_, ak_bad, MessageError::Domain,
+              {dnm + ": alpha element is ", ", but must be positive finite"},
+              {ak});
           return b_.binary(BinaryOp::Add, acc, ak);
         });
     ValueId lp = b_.constant(0.0);
@@ -12814,9 +12828,6 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     const Val mu = to_dyn(to_real(evaluated[2]), 1, Elem::F64);
     const Val S = to_dyn(to_real(evaluated[3]), 2, Elem::F64);
     const ValueId n = b_.dyn_dim(y.v, 0);
-    reject_if_args(b_, b_.cmp(CmpOp::Eq, n, c0()),
-                   MessageError::InvalidArgument,
-                   {dnm + ": size must be positive"});
     reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(mu.v, 0)),
                    MessageError::InvalidArgument,
                    {dnm + ": y and mu dimensions must match"});
@@ -12826,77 +12837,95 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                              b_.cmp(CmpOp::Ne, n, b_.dyn_dim(S.v, 1))),
                    MessageError::InvalidArgument,
                    {dnm + ": Sigma dimensions must match y"});
-    reject_if_args(b_, b_.cmp(CmpOp::Le, nu, b_.constant(0.0)),
-                   MessageError::Domain,
-                   {dnm + ": nu is ", ", but must be > 0"}, {nu});
-    // diff = y - mu
-    Val diff = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {n}, false,
-                             DynInitKind::Zero);
-    diff.v = bounded_1d_loop(b_, diff.v, n, [&](ValueId k, ValueId acc) {
-      return b_.dyn_store(
-          acc, {k},
-          b_.binary(BinaryOp::Sub, b_.dyn_load(y.v, {k}),
-                    b_.dyn_load(mu.v, {k})));
-    });
-    // L = cholesky_decompose(S)
-    KernelSite chol_site;
-    if (!bind_kernel_site(OP_CHOLESKY, 0, {1}, 1, {1}, nullptr, &chol_site))
-      refuse("cholesky_decompose kernel unavailable");
-    chol_site.adjoint_mask = autodiff(e.args[3]) ? 1 : 0;
-    const uint32_t csid = b_.add_site(std::move(chol_site));
-    const ValueId L_v =
-        b_.call_kernel(csid, {S.v}, {Type::dyn_mat(Elem::F64)})[0];
-    // z = mdivide_left_tri_low(L, diff)
-    KernelSite tri_site;
-    if (!bind_kernel_site(OP_MDIVIDE_LEFT_TRI_LOW, 0, {1, 1}, 1, {1, 1},
-                          nullptr, &tri_site))
-      refuse("mdivide_left_tri_low kernel unavailable");
-    tri_site.adjoint_mask =
-        (uint8_t)((autodiff(e.args[3]) ? 1u : 0u) |
-                  ((autodiff(e.args[0]) || autodiff(e.args[2])) ? 2u : 0u));
-    const uint32_t tsid = b_.add_site(std::move(tri_site));
-    const ValueId z_v =
-        b_.call_kernel(tsid, {L_v, diff.v}, {Type::dyn_vec(Elem::F64)})[0];
-    // log_det_S = 2 * sum_i log(L[i, i])
-    const ValueId log_det_half = bounded_1d_loop(
-        b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
-          return b_.binary(BinaryOp::Add, acc,
-                           b_.unary(UnaryOp::Log, b_.dyn_load(L_v, {k, k})));
+    const ValueId nu_bad = b_.binary(
+        BinaryOp::Or,
+        b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Gt, nu, b_.constant(0.0))),
+        b_.cmp(CmpOp::Eq, nu, b_.constant(INFINITY)));
+    reject_if_args(b_, nu_bad, MessageError::Domain,
+                   {dnm + ": nu is ", ", but must be positive finite"}, {nu});
+    const bool inc_quad = !propto || autodiff(e.args[0]) ||
+                          autodiff(e.args[1]) || autodiff(e.args[2]) ||
+                          autodiff(e.args[3]);
+    const ValueId lp = if_one(
+        b_, b_.cmp(CmpOp::Eq, n, c0()), [&]() { return b_.constant(0.0); },
+        [&]() {
+          // diff = y - mu
+          Val diff = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {n}, false,
+                                   DynInitKind::Zero);
+          diff.v = bounded_1d_loop(b_, diff.v, n, [&](ValueId k, ValueId acc) {
+            return b_.dyn_store(
+                acc, {k},
+                b_.binary(BinaryOp::Sub, b_.dyn_load(y.v, {k}),
+                          b_.dyn_load(mu.v, {k})));
+          });
+          // L = cholesky_decompose(S)
+          KernelSite chol_site;
+          if (!bind_kernel_site(OP_CHOLESKY, 0, {1}, 1, {1}, nullptr,
+                                &chol_site))
+            refuse("cholesky_decompose kernel unavailable");
+          chol_site.adjoint_mask = autodiff(e.args[3]) ? 1 : 0;
+          const uint32_t csid = b_.add_site(std::move(chol_site));
+          const ValueId L_v =
+              b_.call_kernel(csid, {S.v}, {Type::dyn_mat(Elem::F64)})[0];
+          // z = mdivide_left_tri_low(L, diff)
+          KernelSite tri_site;
+          if (!bind_kernel_site(OP_MDIVIDE_LEFT_TRI_LOW, 0, {1, 1}, 1, {1, 1},
+                                nullptr, &tri_site))
+            refuse("mdivide_left_tri_low kernel unavailable");
+          tri_site.adjoint_mask =
+              (uint8_t)((autodiff(e.args[3]) ? 1u : 0u) |
+                        ((autodiff(e.args[0]) || autodiff(e.args[2])) ? 2u
+                                                                      : 0u));
+          const uint32_t tsid = b_.add_site(std::move(tri_site));
+          const ValueId z_v = b_.call_kernel(tsid, {L_v, diff.v},
+                                             {Type::dyn_vec(Elem::F64)})[0];
+          // log_det_S = 2 * sum_i log(L[i, i])
+          const ValueId log_det_half = bounded_1d_loop(
+              b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+                return b_.binary(
+                    BinaryOp::Add, acc,
+                    b_.unary(UnaryOp::Log, b_.dyn_load(L_v, {k, k})));
+              });
+          const ValueId kf = to_f64(b_, n);
+          const ValueId half = b_.constant(0.5);
+          const ValueId half_nu = b_.binary(BinaryOp::Mul, half, nu);
+          const ValueId half_nu_k =
+              b_.binary(BinaryOp::Mul, half, b_.binary(BinaryOp::Add, nu, kf));
+          ValueId lp_in = b_.constant(0.0);
+          if (!propto || autodiff(e.args[1])) {
+            lp_in = b_.binary(
+                BinaryOp::Add, lp_in,
+                b_.binary(BinaryOp::Sub, b_.unary(UnaryOp::Lgamma, half_nu_k),
+                          b_.unary(UnaryOp::Lgamma, half_nu)));
+            lp_in = b_.binary(
+                BinaryOp::Sub, lp_in,
+                b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Mul, half, kf),
+                          b_.unary(UnaryOp::Log, nu)));
+          }
+          if (!propto) {
+            lp_in = b_.binary(
+                BinaryOp::Sub, lp_in,
+                b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Mul, half, kf),
+                          b_.constant(std::log(M_PI))));
+          }
+          if (!propto || autodiff(e.args[3]))
+            lp_in = b_.binary(BinaryOp::Sub, lp_in, log_det_half);
+          if (inc_quad) {
+            const ValueId quad = bounded_1d_loop(
+                b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+                  const ValueId zk = b_.dyn_load(z_v, {k});
+                  return b_.binary(BinaryOp::Add, acc,
+                                   b_.binary(BinaryOp::Mul, zk, zk));
+                });
+            lp_in = b_.binary(
+                BinaryOp::Sub, lp_in,
+                b_.binary(
+                    BinaryOp::Mul, half_nu_k,
+                    b_.unary(UnaryOp::Log1p,
+                             b_.binary(BinaryOp::Div, quad, nu))));
+          }
+          return lp_in;
         });
-    // quad = sum_i z[i]^2
-    const ValueId quad = bounded_1d_loop(
-        b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
-          const ValueId zk = b_.dyn_load(z_v, {k});
-          return b_.binary(BinaryOp::Add, acc,
-                           b_.binary(BinaryOp::Mul, zk, zk));
-        });
-    const ValueId kf = to_f64(b_, n);
-    const ValueId half = b_.constant(0.5);
-    const ValueId half_nu = b_.binary(BinaryOp::Mul, half, nu);
-    const ValueId half_nu_k = b_.binary(BinaryOp::Mul, half, b_.binary(BinaryOp::Add, nu, kf));
-    ValueId lp = b_.constant(0.0);
-    if (!propto || autodiff(e.args[1])) {
-      lp = b_.binary(
-          BinaryOp::Add, lp,
-          b_.binary(BinaryOp::Sub, b_.unary(UnaryOp::Lgamma, half_nu_k),
-                    b_.unary(UnaryOp::Lgamma, half_nu)));
-      lp = b_.binary(
-          BinaryOp::Sub, lp,
-          b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Mul, half, kf),
-                    b_.unary(UnaryOp::Log, nu)));
-    }
-    if (!propto) {
-      lp = b_.binary(
-          BinaryOp::Sub, lp,
-          b_.binary(BinaryOp::Mul, b_.binary(BinaryOp::Mul, half, kf),
-                    b_.constant(std::log(M_PI))));
-    }
-    if (!propto || autodiff(e.args[3]))
-      lp = b_.binary(BinaryOp::Sub, lp, log_det_half);
-    lp = b_.binary(
-        BinaryOp::Sub, lp,
-        b_.binary(BinaryOp::Mul, half_nu_k,
-                  b_.unary(UnaryOp::Log1p, b_.binary(BinaryOp::Div, quad, nu))));
     return make_val(lp);
   }
   if (!spec || !is_slice_loop_density(*spec, e)) return nullopt;

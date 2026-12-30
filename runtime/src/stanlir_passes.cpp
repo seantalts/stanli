@@ -322,6 +322,7 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity) {
   in.region_repeated.assign(nr, 0);
   in.in_fn.assign(nr, 0);
   in.in_pullback.assign(nr, 0);
+  in.region_has_dyn.assign(nr, 0);
   in.op_region.assign(no, RegionId{});
   in.op_pos.assign(no, 0);
   const Function& fn = m.functions[fn_idx];
@@ -347,6 +348,35 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity) {
       for (int k = 0; k < op.n_in; ++k)
         in.users.list[at[m.in(op, k).v]++] = {oi, k};
     }
+  }
+  // Bottom-up propagation of dynamic container/op presence (in.regions is
+  // pre-order, so reverse iteration visits children before parents).
+  for (size_t i = in.regions.size(); i-- > 0;) {
+    const RegionId r = in.regions[i];
+    const Region& reg = m.regions[r.v];
+    uint8_t d = 0;
+    for (ValueId a : reg.args) {
+      if (value_is_dyn(m, a)) {
+        d = 1;
+        break;
+      }
+    }
+    for (OpId oi : reg.ops) {
+      if (d) break;
+      const Op& op = m.op(oi);
+      if (op_has_dyn(m, op)) {
+        d = 1;
+        break;
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid() && sub.v < nr && in.region_has_dyn[sub.v]) {
+          d = 1;
+          break;
+        }
+      }
+    }
+    in.region_has_dyn[r.v] = d;
   }
   if (activity) info_activity(m, fn_idx, in);
   in.has_activity = activity;

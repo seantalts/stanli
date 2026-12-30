@@ -1130,6 +1130,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
   vector<OpId> candidates;  // outermost foldable ops, pre-order
   vector<uint8_t> cand_kind;
 
+  const vector<uint8_t> reg_dyn = compute_region_has_dyn(m, fn_body);
   auto foldable_op = [&](const Op& op) {
     if (op.kind == OpKind::Yield || op_has_dyn(m, op)) return false;
     if (post_ad) {
@@ -1139,7 +1140,8 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     }
     if (op.kind == OpKind::CheckIndex) return true;
     if (op.kind == OpKind::For && (op.law & kForReverse)) return false;
-    if (is_control(op.kind)) return !op_tree_has_dyn(m, op) && pure_subtree(m, op, true);
+    if (is_control(op.kind))
+      return !op_tree_has_dyn(m, op, reg_dyn) && pure_subtree(m, op, true);
     return pure_kind(m, op);
   };
   auto for_each_read = [&](const Op& op, auto&& fn) {

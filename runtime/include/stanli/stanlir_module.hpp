@@ -389,6 +389,10 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
       }
       case AdjMode::DotRule:
         return (k == 2 && !(op.law & 2u)) || (k == 4 && !(op.law & 1u));
+      case AdjMode::DynViewPull:
+      case AdjMode::DynGatherPull:
+      case AdjMode::DynScatterAddPull:
+        return k == 1 && !m.type(m.in(op, 0)).is_dyn();
       case AdjMode::Whole:
       case AdjMode::Assign:
       case AdjMode::Index:
@@ -398,10 +402,7 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
       case AdjMode::InsertPull:
       case AdjMode::Lp:
       case AdjMode::SelectRoute:
-      case AdjMode::DynViewPull:
-      case AdjMode::DynGatherPull:
-      case AdjMode::DynScatterAddPull:
-        return k == 1 && !m.type(m.in(op, 0)).is_dyn();
+        return false;
       case AdjMode::DynScatterAssignPull:
         return (k == 2 && !m.type(m.in(op, 0)).is_dyn()) ||
                (k == 3 && !m.type(m.in(op, 1)).is_dyn());
@@ -468,6 +469,62 @@ inline bool region_has_dyn(const Module& m, RegionId r,
         }
       }
     }
+  }
+  return false;
+}
+
+inline std::vector<uint8_t> compute_region_has_dyn(const Module& m,
+                                                   RegionId root) {
+  std::vector<uint8_t> has_dyn(m.regions.size(), 0);
+  if (!root.valid() || root.v >= m.regions.size()) return has_dyn;
+  std::vector<RegionId> order;
+  order.push_back(root);
+  for (size_t i = 0; i < order.size(); ++i) {
+    const Region& reg = m.regions[order[i].v];
+    for (OpId oi : reg.ops) {
+      const Op& op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid() && sub.v < m.regions.size()) order.push_back(sub);
+      }
+    }
+  }
+  for (size_t i = order.size(); i-- > 0;) {
+    const RegionId r = order[i];
+    const Region& reg = m.regions[r.v];
+    uint8_t d = 0;
+    for (ValueId a : reg.args) {
+      if (value_is_dyn(m, a)) {
+        d = 1;
+        break;
+      }
+    }
+    for (OpId oi : reg.ops) {
+      if (d) break;
+      const Op& op = m.op(oi);
+      if (op_has_dyn(m, op)) {
+        d = 1;
+        break;
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid() && sub.v < has_dyn.size() && has_dyn[sub.v]) {
+          d = 1;
+          break;
+        }
+      }
+    }
+    has_dyn[r.v] = d;
+  }
+  return has_dyn;
+}
+
+inline bool op_tree_has_dyn(const Module& m, const Op& op,
+                            const std::vector<uint8_t>& reg_dyn) noexcept {
+  if (op_has_dyn(m, op)) return true;
+  for (int k = 0; k < op.n_regions; ++k) {
+    const RegionId sub = op.region_id(k);
+    if (sub.valid() && sub.v < reg_dyn.size() && reg_dyn[sub.v]) return true;
   }
   return false;
 }

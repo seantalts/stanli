@@ -2222,7 +2222,7 @@ int sroa_small_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C,
     for (OpId li : I.ops) {
       const Op op = m.op(li);
       if (!is_slot_for(m, op) || I.in_pullback[I.op_region[li.v].v] ||
-          op_tree_has_dyn(m, op))
+          op_tree_has_dyn(m, op, I.region_has_dyn))
         continue;
       for (int s = 0; s < op.n_out && !web; ++s) web = find_web(m, I, li, s);
       if (web) break;

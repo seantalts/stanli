@@ -216,7 +216,8 @@ def record_refs(fixtures_dir: pathlib.Path, out_path: pathlib.Path,
             return name, {
                 "stan_sha256": _sha256_file(stan),
                 "data_sha256": _sha256_file(data),
-                "outcome": "ok" if pts else f"run_fail_rc_{run.returncode}",
+                "outcome": ("ok" if (run.returncode == 0 and set(pts.keys()) == set(points))
+                            else f"run_fail_rc_{run.returncode}_pts_{len(pts)}_{len(points)}"),
                 "points": {str(k): v for k, v in sorted(pts.items())},
             }
 
@@ -295,6 +296,10 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
                 failed += 1
                 continue
 
+            if proc.returncode != 0:
+                print(f"  FAIL {name:30s} EXIT rc={proc.returncode}")
+                failed += 1
+                continue
             status = check_status.read(status_path)
             if status.compile is None or not status.compile.get("ok"):
                 msg = (status.compile or {}).get("message") or proc.stderr.strip().splitlines()[-1:] or ["compile failed"]
@@ -306,6 +311,10 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
 
             got_pts = _parse_jsonl_points(status_path)
             model_errs: list[str] = []
+            want_keys = {int(k) for k in ref["points"].keys()}
+            extra_keys = sorted(set(got_pts.keys()) - want_keys)
+            if extra_keys:
+                model_errs.append(f"unexpected extra points: {extra_keys}")
             for p_str, ref_pt in sorted(ref["points"].items(), key=lambda kv: int(kv[0])):
                 p_idx = int(p_str)
                 got_pt = got_pts.get(p_idx)

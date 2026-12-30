@@ -740,6 +740,41 @@ void suite_verify(EvidenceReporter& rep) {
     expect_valid(rep, m, IrStage::PostAD,
                  "valid multi-result LIFO DynVal tape pair");
   }
+  {
+    // Out-of-scope operand 1 (seed) on static AdjAccum::Whole must fail dominance.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Mul, x, x));
+    const AdResult ad = build_reverse_ad(m, fn);
+    b.set_region(m.functions[ad.fwd_fn].body);
+    const ValueId oos_seed = b.new_value(Type::scalar());
+    b.set_region(m.functions[ad.bwd_fn].body);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole),
+           {x, oos_seed}, {});
+    VerifyError err;
+    rep.record_check(!verify_module(m, IrStage::PostAD, &err, "whole oos seed"),
+                     "out-of-scope static AdjAccum::Whole seed rejected by verifier");
+  }
+  {
+    // Out-of-scope operand 1 (condition) on static AdjAccum::SelectRoute must fail dominance.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Mul, x, x));
+    const AdResult ad = build_reverse_ad(m, fn);
+    b.set_region(m.functions[ad.fwd_fn].body);
+    const ValueId oos_cond = b.new_value(Type::scalar(Elem::I1));
+    const ValueId seed = b.constant(1.0);
+    b.set_region(m.functions[ad.bwd_fn].body);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::SelectRoute),
+           {x, oos_cond, seed}, {});
+    VerifyError err;
+    rep.record_check(!verify_module(m, IrStage::PostAD, &err, "selroute oos cond"),
+                     "out-of-scope static AdjAccum::SelectRoute cond rejected by verifier");
+  }
   rep.end_case();
 }
 
