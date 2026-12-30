@@ -533,7 +533,18 @@ struct Val {
   void set_cap_cols(int64_t c) { cols_ = c; }
   // Arrays: the outer extents, then the leaf's (the register-program Range
   // convention).
-  vector<int64_t> dims;
+ private:
+  vector<int64_t> dims_;
+
+ public:
+  const vector<int64_t>& static_dims() const {
+    if (is_bounded())
+      refuse("bounded container reached static-only lowering path");
+    return dims_;
+  }
+  const vector<int64_t>& cap_dims() const { return dims_; }
+  vector<int64_t>& mut_cap_dims() { return dims_; }
+  void set_cap_dims(vector<int64_t> d) { dims_ = std::move(d); }
   vector<double> kv;
   // Rare metadata (integer bounds and bounded-container runtime extents) kept
   // out-of-line so Val stays compact in deeply recursive lowering frames.
@@ -577,7 +588,7 @@ struct Val {
     maybe_reset_meta();
   }
   size_t array_depth() const {
-    return kind == ViewKind::Array ? dims.size() - leaf_rank(leaf) : 0;
+    return kind == ViewKind::Array ? dims_.size() - leaf_rank(leaf) : 0;
   }
 };
 
@@ -635,21 +646,24 @@ Val val_of(const OuterValue& ov) {
   v.set_cap_len(ov.len);
   v.set_cap_rows(ov.rows);
   v.set_cap_cols(ov.cols);
-  v.dims = ov.dims;
-  if (v.kind == ViewKind::Array && v.dims.empty()) v.dims = {v.cap_len()};
+  v.set_cap_dims(ov.dims);
+  if (v.kind == ViewKind::Array && v.cap_dims().empty())
+    v.set_cap_dims({v.cap_len()});
   v.is_int = ov.is_int;
   return v;
 }
 
 // The shape of a value as the caller sees it.
 OuterValue outer_of(const Val& v) {
+  if (v.is_bounded())
+    refuse("bounded container cannot cross static value boundary");
   OuterValue o;
   o.kind = v.kind;
   o.leaf = v.leaf;
-  o.len = v.scalar() ? 1 : v.cap_len();
-  o.rows = v.cap_rows();
-  o.cols = v.cap_cols();
-  o.dims = v.dims;
+  o.len = v.scalar() ? 1 : v.static_len();
+  o.rows = v.static_rows();
+  o.cols = v.static_cols();
+  o.dims = v.static_dims();
   o.is_int = v.is_int;
   return o;
 }
@@ -672,6 +686,8 @@ Val known_scalar(double x, bool is_int) {
 // int, as Stan initializes it.
 Val filler(Val shape) {
   shape.v = ValueId{};
+  shape.set_rt_rows(ValueId{});
+  shape.set_rt_cols(ValueId{});
   shape.known = true;
   shape.kv.assign(shape.scalar() ? 1 : (size_t)shape.cap_len(),
                   shape.is_int ? (double)INT_MIN
@@ -682,8 +698,9 @@ Val filler(Val shape) {
 // An array's extents; a caller may describe a one-dimensional array by its
 // length alone.
 vector<int64_t> array_dims(const Val& v) {
-  if (v.kind == ViewKind::Array && v.dims.empty()) return {v.static_len()};
-  return v.dims;
+  if (v.kind == ViewKind::Array && v.static_dims().empty())
+    return {v.static_len()};
+  return v.static_dims();
 }
 
 // The extents stan::model::assign compares: the array extents, then the
@@ -730,15 +747,61 @@ string whole_assign_message(const string& name, const Val& dst,
                               dst_dims, assign_dims(src));
 }
 
-bool same_shape(const Val& a, const Val& b) {
-  if (a.kind != b.kind || a.leaf != b.leaf || a.cap_len() != b.cap_len() ||
-      a.rt_rows() != b.rt_rows() || a.rt_cols() != b.rt_cols())
+vector<int64_t> cap_array_dims(const Val& v) {
+  if (v.kind == ViewKind::Array && v.cap_dims().empty()) return {v.cap_len()};
+  return v.cap_dims();
+}
+
+// Backing layout compatibility for control-flow merges / loop carry.
+// Equal flattened capacity is NOT enough: matrix column stride (cap_rows) and
+// array dims must match identically.
+bool merge_shape_compatible(const Val& a, const Val& b) {
+  if (a.kind != b.kind || a.leaf != b.leaf || a.cap_len() != b.cap_len())
     return false;
-  // An array's dims hold its leaf's extents too; a literal of matrices
-  // also records rows and cols, and a declared array does not.
-  if (a.kind == ViewKind::Array) return array_dims(a) == array_dims(b);
+  if (a.kind == ViewKind::Array) return cap_array_dims(a) == cap_array_dims(b);
   return a.cap_rows() == b.cap_rows() && a.cap_cols() == b.cap_cols() &&
-         array_dims(a) == array_dims(b);
+         cap_array_dims(a) == cap_array_dims(b);
+}
+
+bool same_shape(const Val& a, const Val& b) {
+  if (a.rt_rows() != b.rt_rows() || a.rt_cols() != b.rt_cols()) return false;
+  return merge_shape_compatible(a, b);
+}
+
+struct RegionPackSpec {
+  Val shape;
+  bool carry_rt_rows = false;
+  bool carry_rt_cols = false;
+  bool init_known_int = false;
+};
+
+RegionPackSpec make_region_pack(const Val& a, const Val& b) {
+  RegionPackSpec s;
+  s.shape = a;
+  s.init_known_int = a.known && a.is_int;
+  s.shape.known = false;
+  s.shape.kv.clear();
+  s.shape.clear_int_range();
+  s.carry_rt_rows = a.rt_rows().valid() || b.rt_rows().valid();
+  s.carry_rt_cols = a.rt_cols().valid() || b.rt_cols().valid();
+  return s;
+}
+
+template <typename LowererT>
+void append_region_pack_vals(LowererT& L, const RegionPackSpec& spec,
+                             const Val& v, vector<ValueId>* out) {
+  out->push_back(L.materialize(v));
+  if (spec.carry_rt_rows) out->push_back(L.active_rows(v));
+  if (spec.carry_rt_cols) out->push_back(L.active_cols(v));
+}
+
+Val unpack_region_pack_val(const RegionPackSpec& spec,
+                           const vector<ValueId>& outs, size_t* cursor) {
+  Val v = spec.shape;
+  v.v = outs[(*cursor)++];
+  v.set_rt_rows(spec.carry_rt_rows ? outs[(*cursor)++] : ValueId{});
+  v.set_rt_cols(spec.carry_rt_cols ? outs[(*cursor)++] : ValueId{});
+  return v;
 }
 
 // Two bindings hold the same value: the same StanLIR value, or the same
@@ -758,13 +821,14 @@ bool same_value(const Val& a, const Val& b) {
 FunctionArgumentShape shape_of(const Val& v, bool integer) {
   return make_view_function_shape(
       integer ? FunctionArgumentKind::Integer : FunctionArgumentKind::Real,
-      v.kind, v.leaf, v.dims, v.static_len(), v.static_rows(), v.static_cols());
+      v.kind, v.leaf, v.static_dims(), v.static_len(), v.static_rows(),
+      v.static_cols());
 }
 
 FunctionArgumentShape cap_shape_of(const Val& v, bool integer) {
   return make_view_function_shape(
       integer ? FunctionArgumentKind::Integer : FunctionArgumentKind::Real,
-      v.kind, v.leaf, v.dims, v.cap_len(), v.cap_rows(), v.cap_cols());
+      v.kind, v.leaf, v.cap_dims(), v.cap_len(), v.cap_rows(), v.cap_cols());
 }
 
 // The view of a result the registries describe.
@@ -772,14 +836,14 @@ Val shaped(Val out, const FunctionArgumentShape& shape) {
   out.kind = function_view_kind(shape.container);
   out.set_cap_rows(0);
   out.set_cap_cols(0);
-  out.dims.clear();
+  out.mut_cap_dims().clear();
   out.leaf = ViewKind::Flat;
   out.set_cap_len(shape.storage_size);
   if (out.kind == ViewKind::Matrix) {
     out.set_cap_rows(shape.dimensions[0]);
     out.set_cap_cols(shape.dimensions[1]);
   } else if (out.kind == ViewKind::Array) {
-    out.dims = shape.dimensions;
+    out.set_cap_dims(shape.dimensions);
     out.leaf = function_view_kind(shape.array_leaf);
   }
   return out;
@@ -845,7 +909,7 @@ Val make_csr_part_val(vector<double> kv, bool is_int) {
   Val out;
   out.kind = is_int ? ViewKind::Array : ViewKind::Vector;
   out.set_cap_len((int64_t)kv.size());
-  if (is_int) out.dims = {out.cap_len()};
+  if (is_int) out.set_cap_dims({out.cap_len()});
   out.is_int = is_int;
   out.known = true;
   out.kv = std::move(kv);
@@ -1265,12 +1329,12 @@ Val empty_unsized_val(const mir::UnsizedView& unsized, bool is_int,
   if (unsized.depth > 0) {
     empty.kind = ViewKind::Array;
     empty.leaf = leaf;
-    empty.dims.assign(unsized.depth + leaf_rank(leaf), 0);
+    empty.mut_cap_dims().assign(unsized.depth + leaf_rank(leaf), 0);
   } else if (leaf != ViewKind::Flat) {
     empty.kind = leaf;
   } else if (fallback_ctor) {
     empty.kind = view_of_container_kind(*fallback_ctor);
-    if (empty.kind == ViewKind::Array) empty.dims = {0};
+    if (empty.kind == ViewKind::Array) empty.set_cap_dims({0});
   } else {
     return known_scalar(0, is_int);
   }
@@ -1434,7 +1498,7 @@ bool is_vec_or_row(ViewKind k) {
 
 bool is_1d_container(const Val& v) {
   return is_vec_or_row(v.kind) ||
-         (v.kind == ViewKind::Array && v.dims.size() == 1 &&
+         (v.kind == ViewKind::Array && v.cap_dims().size() == 1 &&
           v.leaf == ViewKind::Flat);
 }
 
@@ -1481,7 +1545,7 @@ void copy_view_shape(Val& dst, const Val& src) {
   dst.leaf = src.leaf;
   dst.set_cap_rows(src.cap_rows());
   dst.set_cap_cols(src.cap_cols());
-  dst.dims = src.dims;
+  dst.set_cap_dims(src.static_dims());
 }
 
 void require_read_data_args(const Stmt& s) {
@@ -1515,7 +1579,7 @@ Expr make_temp_var_expr(const string& name, bool is_int,
 }
 
 vector<int64_t> dims_of_val_free(const Val& v) {
-  if (v.kind == ViewKind::Array) return v.dims;
+  if (v.kind == ViewKind::Array) return v.static_dims();
   if (v.kind == ViewKind::Matrix) return {v.static_rows(), v.static_cols()};
   if (v.kind == ViewKind::Vector || v.kind == ViewKind::RowVector)
     return {v.static_len()};
@@ -1528,7 +1592,7 @@ Val make_empty_density_arg(bool is_int_arg) {
   empty.set_cap_len(0);
   empty.is_int = is_int_arg;
   empty.kind = is_int_arg ? ViewKind::Array : ViewKind::Vector;
-  if (is_int_arg) empty.dims = {0};
+  if (is_int_arg) empty.set_cap_dims({0});
   return empty;
 }
 
@@ -1646,9 +1710,9 @@ Val build_structured_out_val(const vector<int64_t>& dims, size_t outer_rank,
   if (outer_rank != 0) {
     out.kind = ViewKind::Array;
     out.leaf = out_leaf;
-    out.dims.assign(dims.begin(), dims.begin() + (long)outer_rank);
-    out.dims.push_back(rows);
-    if (out_leaf == ViewKind::Matrix) out.dims.push_back(cols);
+    out.mut_cap_dims().assign(dims.begin(), dims.begin() + (long)outer_rank);
+    out.mut_cap_dims().push_back(rows);
+    if (out_leaf == ViewKind::Matrix) out.mut_cap_dims().push_back(cols);
   } else {
     out.kind = out_leaf == ViewKind::Matrix      ? ViewKind::Matrix
                : out_leaf == ViewKind::RowVector ? ViewKind::RowVector
@@ -1674,6 +1738,7 @@ enum class ReductionKind {
   DotSelf,
   Dot,
   SqDist,
+  Dist,
 };
 
 ReductionKind classify_reduction(string_view name) {
@@ -1689,6 +1754,7 @@ ReductionKind classify_reduction(string_view name) {
       {"dot_self", ReductionKind::DotSelf},
       {"dot_product", ReductionKind::Dot},
       {"squared_distance", ReductionKind::SqDist},
+      {"distance", ReductionKind::Dist},
   };
   for (const auto& entry : kMap)
     if (name == entry.first) return entry.second;
@@ -1696,7 +1762,8 @@ ReductionKind classify_reduction(string_view name) {
 }
 
 bool is_binary_reduction(ReductionKind k) {
-  return k == ReductionKind::Dot || k == ReductionKind::SqDist;
+  return k == ReductionKind::Dot || k == ReductionKind::SqDist ||
+         k == ReductionKind::Dist;
 }
 
 bool is_unary_reduction(ReductionKind k) {
@@ -1814,7 +1881,8 @@ ValueId emit_fold_step(Builder& b, ReductionKind kind, bool integer,
     case ReductionKind::Dot:
       return b.binary(BinaryOp::Add, carried,
                       b.binary(BinaryOp::Mul, x, eval_arg(1)));
-    case ReductionKind::SqDist: {
+    case ReductionKind::SqDist:
+    case ReductionKind::Dist: {
       const ValueId d = b.binary(BinaryOp::Sub, x, eval_arg(1));
       return b.binary(BinaryOp::Add, carried, b.binary(BinaryOp::Mul, d, d));
     }
@@ -1846,11 +1914,12 @@ ValueId emit_reduction_loop(Builder& b, ReductionKind kind, bool integer,
     case ReductionKind::Prod:
     case ReductionKind::Dot:
     case ReductionKind::SqDist:
+    case ReductionKind::Dist:
     case ReductionKind::DotSelf: {
       const bool is_prod = kind == ReductionKind::Prod;
       const ValueId init_v = integer ? b.constant_i32(is_prod ? 1 : 0)
                                      : b.constant(is_prod ? 1.0 : 0.0);
-      return if_one(
+      const ValueId acc = if_one(
           b, is_nonempty,
           [&] {
             return for_one(b, zero_i, nm1, init_v,
@@ -1861,6 +1930,7 @@ ValueId emit_reduction_loop(Builder& b, ReductionKind kind, bool integer,
                            });
           },
           [&] { return init_v; });
+      return kind == ReductionKind::Dist ? b.unary(UnaryOp::Sqrt, acc) : acc;
     }
     case ReductionKind::Min:
     case ReductionKind::Max: {
@@ -3567,21 +3637,26 @@ void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
       const string key = result_key(k);
       const Binding* r1 = branch_binding(env1, Key{si, key});
       const Binding* r2 = branch_binding(env2, Key{si, key});
-      if (!scope0.count(key) && (r1 || r2))
-        merges.push_back(Merge{si, key, r1 ? r1->val : filler(r2->val),
-                               r2 ? r2->val : filler(r1->val)});
+      if (!scope0.count(key) && (r1 || r2)) {
+        const Val v1 = r1 ? r1->val : filler(r2->val);
+        const Val v2 = r2 ? r2->val : filler(r1->val);
+        const bool mr = v1.rt_rows().valid() || v2.rt_rows().valid();
+        const bool mc = v1.rt_cols().valid() || v2.rt_cols().valid();
+        merges.push_back(Merge{si, key, v1, v2, mr, mc});
+      }
     }
   }
+  vector<RegionPackSpec> specs;
+  specs.reserve(merges.size());
+  for (const Merge& mg : merges) specs.push_back(make_region_pack(mg.a, mg.b));
   const auto pack_yield = [&](bool first) {
     vector<ValueId> y;
-    for (Merge& mg : merges) {
-      if (first && (!same_shape(mg.a, mg.b) || mg.a.is_int != mg.b.is_int))
+    for (size_t k = 0; k < merges.size(); ++k) {
+      const Merge& mg = merges[k];
+      if (first &&
+          (!merge_shape_compatible(mg.a, mg.b) || mg.a.is_int != mg.b.is_int))
         refuse_cat("the branches leave ", mg.name, " with different types");
-      y.push_back(materialize(first ? mg.a : mg.b));
-    }
-    for (Merge& mg : merges) {
-      if (mg.merge_rt_r) y.push_back(active_rows(first ? mg.a : mg.b));
-      if (mg.merge_rt_c) y.push_back(active_cols(first ? mg.a : mg.b));
+      append_region_pack_vals(*this, specs[k], first ? mg.a : mg.b, &y);
     }
     b_.emit(OpKind::Yield, 0, y, {});
     return y;
@@ -3596,12 +3671,10 @@ void Lowerer::runtime_if(ValueId c, FunctionRef<void()> then_branch,
   for (size_t k = 0; k < y1.size(); ++k)
     outs.push_back(b_.new_value(merge_if_type(m_, y1[k], y2[k])));
   b_.emit(OpKind::If, 0, {c}, outs, 0, 0, 0, 2, rt);
-  size_t rt_cursor = n_vals;
+  size_t cursor = 0;
   for (size_t k = 0; k < n_vals; ++k) {
-    Val v = with_value(merges[k].a, outs[k]);
+    Val v = unpack_region_pack_val(specs[k], outs, &cursor);
     if (is_int_scalar(v)) v = union_int_bounds(v, merges[k].a, merges[k].b);
-    if (merges[k].merge_rt_r) v.set_rt_rows(outs[rt_cursor++]);
-    if (merges[k].merge_rt_c) v.set_rt_cols(outs[rt_cursor++]);
     Scope& scope = scopes_[merges[k].scope];
     auto it = scope.find(merges[k].name);
     if (it != scope.end())
@@ -3620,8 +3693,13 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   b_.set_region(rt);
   const size_t rejects = rejects_;
   Val a = then_value();
-  ValueId ya = materialize(a);
-  b_.emit(OpKind::Yield, 0, {ya}, {});
+  const bool a_has_r = a.rt_rows().valid();
+  const bool a_has_c = a.rt_cols().valid();
+  vector<ValueId> y1;
+  y1.push_back(materialize(a));
+  if (a_has_r) y1.push_back(active_rows(a));
+  if (a_has_c) y1.push_back(active_cols(a));
+  b_.emit(OpKind::Yield, 0, y1, {});
   const bool then_rejects = rejects_ != rejects;
   // The arm's own region holds the error, so the arm always throws.
   const bool then_always = then_rejects && reject_region_ == rt;
@@ -3630,35 +3708,44 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
   b_.set_region(re);
   Val e = else_value();
   const bool else_always = rejects_ != else_rejects && reject_region_ == re;
+  bool re_emit_rt = false;
   // An arm that always throws yields nothing that a run reads, so it takes
   // the other arm's shape (a structured transform's refused size gives an
   // empty placeholder): the program then rejects only when that arm runs.
-  if ((!same_shape(a, e) || a.is_int != e.is_int) &&
+  if ((!merge_shape_compatible(a, e) || a.is_int != e.is_int) &&
       then_always != else_always) {
     if (then_always) {
       a = filler(e);
-      b_.set_region(rt);
-      m_.region(rt).ops.pop_back();  // the Yield
-      ya = materialize(a);
-      b_.emit(OpKind::Yield, 0, {ya}, {});
-      b_.set_region(re);
+      re_emit_rt = true;
     } else {
       e = filler(a);
     }
   }
-  if (!same_shape(a, e) || a.is_int != e.is_int) {
+  if (!merge_shape_compatible(a, e) || a.is_int != e.is_int) {
     // An arm whose own error (such as add's size check) gave it the wrong
     // view: name that error, which Stan throws when the arm runs.
     if (then_rejects && !then_error.empty()) refuse(then_error);
     if (rejects_ != rejects && !last_deferred_.empty()) refuse(last_deferred_);
     refuse("conditional arms of different logical views");
   }
-  const ValueId ye = materialize(e);
-  b_.emit(OpKind::Yield, 0, {ye}, {});
+  const RegionPackSpec spec = make_region_pack(a, e);
+  if (re_emit_rt || spec.carry_rt_rows != a_has_r ||
+      spec.carry_rt_cols != a_has_c) {
+    b_.set_region(rt);
+    m_.region(rt).ops.pop_back();  // the Yield
+    y1.clear();
+    append_region_pack_vals(*this, spec, a, &y1);
+    b_.emit(OpKind::Yield, 0, y1, {});
+    b_.set_region(re);
+  }
+  vector<ValueId> y2;
+  append_region_pack_vals(*this, spec, e, &y2);
+  b_.emit(OpKind::Yield, 0, y2, {});
   b_.set_region(parent);
   // Both arms give the same known value and do nothing else (`c && 0`):
   // the value is known, and the If, which nothing reads, is left out.
-  if (a.known && e.known && a.is_int == e.is_int && same_value(a, e)) {
+  if (a.known && e.known && a.is_int == e.is_int && same_value(a, e) &&
+      !spec.carry_rt_rows && !spec.carry_rt_cols) {
     bool work = false;
     for (RegionId r : {rt, re})
       for (OpId oi : m_.region(r).ops)
@@ -3670,9 +3757,13 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
       return a;
     }
   }
-  const ValueId out = b_.new_value(merge_if_type(m_, ya, ye));
-  b_.emit(OpKind::If, 0, {c}, {out}, 0, 0, 0, 2, rt);
-  return with_value(a, out);
+  vector<ValueId> outs;
+  outs.reserve(y1.size());
+  for (size_t k = 0; k < y1.size(); ++k)
+    outs.push_back(b_.new_value(merge_if_type(m_, y1[k], y2[k])));
+  b_.emit(OpKind::If, 0, {c}, outs, 0, 0, 0, 2, rt);
+  size_t cursor = 0;
+  return unpack_region_pack_val(spec, outs, &cursor);
 }
 
 // A stdlib function's `c ? a : b` evaluates both arms and selects when
@@ -4273,39 +4364,41 @@ void Lowerer::unroll(const Stmt& s, long k, long hi) {
 
 template <typename LowererT>
 void collect_carried_vals(LowererT& L, const vector<string>& names,
-                          vector<Val>* shapes, vector<ValueId>* init) {
-  shapes->reserve(names.size());
+                          vector<RegionPackSpec>* specs,
+                          vector<ValueId>* init) {
+  specs->reserve(names.size());
   init->reserve(names.size());
   for (const string& name : names) {
-    shapes->push_back(L.lookup(name)->val);
-    init->push_back(L.materialize(shapes->back()));
+    const Val& cur = L.lookup(name)->val;
+    RegionPackSpec spec = make_region_pack(cur, cur);
+    append_region_pack_vals(L, spec, cur, init);
+    specs->push_back(std::move(spec));
   }
 }
 
 template <typename LowererT>
 void rebind_carried_vals(LowererT& L, const vector<string>& names,
-                         const vector<Val>& shapes,
+                         const vector<RegionPackSpec>& specs,
                          const vector<ValueId>& values) {
-  for (size_t k = 0; k < names.size(); ++k) {
-    Val v = shapes[k];
-    v.known = false;
-    v.kv.clear();
-    v.clear_int_range();
-    v.v = values[k];
-    L.lookup(names[k])->val = v;
-  }
+  size_t cursor = 0;
+  for (size_t k = 0; k < names.size(); ++k)
+    L.lookup(names[k])->val = unpack_region_pack_val(specs[k], values, &cursor);
 }
 
 template <typename LowererT>
 vector<ValueId> yield_carried_vals(LowererT& L, const vector<string>& names,
-                                   const vector<Val>& shapes) {
+                                   const vector<RegionPackSpec>& specs) {
   vector<ValueId> ys;
   ys.reserve(names.size());
   for (size_t k = 0; k < names.size(); ++k) {
     const Val cur = L.lookup(names[k])->val;
-    if (!same_shape(cur, shapes[k]) || cur.is_int != shapes[k].is_int)
+    if (!merge_shape_compatible(cur, specs[k].shape) ||
+        cur.is_int != specs[k].shape.is_int)
       L.refuse_cat("loop changes the type of ", names[k]);
-    ys.push_back(L.materialize(cur));
+    if ((cur.rt_rows().valid() && !specs[k].carry_rt_rows) ||
+        (cur.rt_cols().valid() && !specs[k].carry_rt_cols))
+      L.refuse_cat("loop changes boundedness of ", names[k]);
+    append_region_pack_vals(L, specs[k], cur, &ys);
   }
   return ys;
 }
@@ -4359,7 +4452,7 @@ void prebind_data_names(LowererT& L, const std::set<string>& names,
 void Lowerer::rolled_for(const Stmt& s, const Val& lo, const Val& hi) {
   Stmt body = make_slist(s.body);
   const vector<string> names = carried_names(body);
-  vector<Val> shapes;
+  vector<RegionPackSpec> shapes;
   vector<ValueId> init;
   collect_carried_vals(*this, names, &shapes, &init);
   const ValueId lo_v = materialize(lo), hi_v = materialize(hi);
@@ -4379,8 +4472,8 @@ void Lowerer::rolled_for(const Stmt& s, const Val& lo, const Val& hi) {
       });
   rebind_carried_vals(*this, names, shapes, outs);
   if (temp_mir_depth_ == 0)
-    for (const Val& before : shapes)
-      if (before.known && before.is_int) {
+    for (const RegionPackSpec& before : shapes)
+      if (before.init_known_int) {
         int_loops_.push_back(origin(&s));
         break;
       }
@@ -4417,7 +4510,7 @@ void Lowerer::while_loop(const Stmt* loop, const Stmt& body,
         missing_result = true;
     }
   }
-  vector<Val> shapes;
+  vector<RegionPackSpec> shapes;
   vector<ValueId> init;
   collect_carried_vals(*this, names, &shapes, &init);
   const vector<ValueId> outs = b_.while_loop(
@@ -4737,7 +4830,8 @@ void Lowerer::stmt(const Stmt& s) {
       const auto store_return = [&](const string& key, const Binding* prior,
                                     const Val& v, bool check_type) {
         if (check_type && prior &&
-            (!same_shape(prior->val, v) || prior->val.is_int != v.is_int))
+            (!merge_shape_compatible(prior->val, v) ||
+             prior->val.is_int != v.is_int))
           refuse("function returns values of different types");
         scopes_[frame().scope_base][key] = Binding{v, false};
       };
@@ -4772,12 +4866,13 @@ void Lowerer::stmt(const Stmt& s) {
           if (prior && !same_shape(prior->val, v) &&
               prior->val.kind == ViewKind::Array && v.kind == ViewKind::Array &&
               prior->val.leaf == v.leaf && prior->val.static_len() == 0 &&
-              v.static_len() == 0 && prior->val.dims.size() == v.dims.size() &&
+              v.static_len() == 0 &&
+              prior->val.static_dims().size() == v.static_dims().size() &&
               prior->val.is_int == v.is_int) {
             bool after_matching_zero = false;
-            for (size_t d = 0; d < prior->val.dims.size(); ++d) {
-              if (prior->val.dims[d] != v.dims[d]) break;
-              if (prior->val.dims[d] == 0) {
+            for (size_t d = 0; d < prior->val.static_dims().size(); ++d) {
+              if (prior->val.static_dims()[d] != v.static_dims()[d]) break;
+              if (prior->val.static_dims()[d] == 0) {
                 after_matching_zero = true;
                 break;
               }
@@ -4848,7 +4943,7 @@ void Lowerer::declare(const Stmt& s) {
     v.is_int = view.leaf == UnsizedLeaf::Int;
     v.set_cap_len(0);
     if (v.kind == ViewKind::Array)
-      v.dims.assign(view.depth + leaf_rank(leaf), 0);
+      v.mut_cap_dims().assign(view.depth + leaf_rank(leaf), 0);
     if (s.has_init && s.init.kind != Expr::Unsupported) {
       Val init = expr(s.init);
       if (!v.is_int) init = to_real(init);
@@ -4890,14 +4985,14 @@ void Lowerer::declare(const Stmt& s) {
     v.set_cap_len(1);
     for (const Expr& d : type.dims) {
       const long n = int_of(d);
-      v.dims.push_back(n < 0 ? 0 : n);
+      v.mut_cap_dims().push_back(n < 0 ? 0 : n);
       v.set_cap_len(v.static_len() * (n < 0 ? 0 : n));
     }
-    if (v.dims.size() <= leaf_rank(leaf))
+    if (v.cap_dims().size() <= leaf_rank(leaf))
       refuse("array declaration without its leaf extents");
     if (leaf == ViewKind::Matrix) {
-      v.set_cap_rows(v.dims[v.dims.size() - 2]);
-      v.set_cap_cols(v.dims.back());
+      v.set_cap_rows(v.cap_dims()[v.cap_dims().size() - 2]);
+      v.set_cap_cols(v.cap_dims().back());
     }
   } else {
     refuse_cat("declaration of type ", type.base);
@@ -5178,7 +5273,7 @@ void Lowerer::assign_value(const Stmt& s, Val rhs) {
       if (local) {
         if (rhs.kind != base.kind || rhs.leaf != base.leaf ||
             (base.kind == ViewKind::Array &&
-             rhs.dims.size() != base.dims.size()))
+             rhs.static_dims().size() != base.static_dims().size()))
           refuse_cat("assignment to ", s.lhs, " changes its type");
         if (local && !zd->second.read &&
             zd->second.scope_level == target_level &&
@@ -5431,9 +5526,10 @@ void Lowerer::target_add(const Stmt& s) {
   if (rank == 0)
     return add_term(opts.in_write_array ? v : sum(v, false, grouping));
   int64_t unit = 1;
-  for (size_t d = v.dims.size() - std::min(rank, v.dims.size());
-       d < v.dims.size(); ++d)
-    unit *= v.dims[d];
+  for (size_t d =
+           v.static_dims().size() - std::min(rank, v.static_dims().size());
+       d < v.static_dims().size(); ++d)
+    unit *= v.static_dims()[d];
   if (unit <= 0 || v.static_len() % unit != 0)
     refuse("target +=: array of containers with a ragged layout");
   // write_array evaluated the term above; when nothing reads target(),
@@ -5648,10 +5744,11 @@ bool Lowerer::bind_read_data_value(const string& name, const string& key,
              " values, expected " + to_string(expected_len));
     return false;
   }
-  if (v->kind == ViewKind::Array && v->dims.size() > 1 && !vals.empty()) {
+  if (v->kind == ViewKind::Array && v->static_dims().size() > 1 &&
+      !vals.empty()) {
     const size_t outer_rank =
-        v->dims.size() - (v->leaf == ViewKind::Matrix ? 2u : 0u);
-    vals = graph_container_order(vals, v->dims, outer_rank);
+        v->static_dims().size() - (v->leaf == ViewKind::Matrix ? 2u : 0u);
+    vals = graph_container_order(vals, v->static_dims(), outer_rank);
   }
   if (vals.empty() || v->scalar() || v->is_int || opts.fold_reals) {
     v->known = true;
@@ -6019,7 +6116,7 @@ void Lowerer::check(const Stmt& s) {
                  : "structured FnCheck requires a vector or matrix");
     spec->dims =
         value.kind == ViewKind::Array
-            ? value.dims
+            ? value.static_dims()
             : (value.kind == ViewKind::Vector
                    ? vector<int64_t>{value.static_len()}
                    : vector<int64_t>{value.static_rows(), value.static_cols()});
@@ -6235,7 +6332,7 @@ Val known_int_array(const vector<long>& values, vector<int64_t> dims) {
   }
   Val r;
   r.kind = ViewKind::Array;
-  r.dims = dims;
+  r.set_cap_dims(dims);
   r.set_cap_len((int64_t)values.size());
   r.is_int = true;
   r.known = true;
@@ -7015,7 +7112,7 @@ Lowerer::Selection Lowerer::select(const Val& base, const vector<Expr>& idx,
   size_t depth = 0;
   ViewKind leaf = ViewKind::Flat;
   if (base.kind == ViewKind::Array) {
-    ext = base.dims;
+    ext = base.static_dims();
     leaf = base.leaf;
     depth = ext.size() - leaf_rank(leaf);
   } else if (base.kind == ViewKind::Matrix) {
@@ -7337,8 +7434,9 @@ Lowerer::Selection Lowerer::select(const Val& base, const vector<Expr>& idx,
   if (!kept.empty()) {
     shape.kind = ViewKind::Array;
     shape.leaf = rleaf;
-    shape.dims = kept;
-    shape.dims.insert(shape.dims.end(), leaf_dims.begin(), leaf_dims.end());
+    shape.set_cap_dims(kept);
+    shape.mut_cap_dims().insert(shape.mut_cap_dims().end(), leaf_dims.begin(),
+                                leaf_dims.end());
   } else {
     shape.kind = rleaf;
   }
@@ -7383,7 +7481,8 @@ ValueId Lowerer::slice_position_shift(const string& name, BuiltinSlice slice,
   };
   if (slice == BuiltinSlice::Segment) {
     const bool array = matrix.kind == ViewKind::Array;
-    const int64_t outer = array ? matrix.dims.front() : matrix.static_len();
+    const int64_t outer =
+        array ? matrix.static_dims().front() : matrix.static_len();
     const int64_t width = (array && matrix.static_len() > 0 && outer > 0)
                               ? matrix.static_len() / outer
                               : 1;
@@ -7608,7 +7707,7 @@ Val Lowerer::reduce_sum(const Expr& e) {
     refuse("reduce_sum: partial-sum arity does not match the call");
 
   const Val slice = expr(e.args[1]);
-  if (slice.kind != ViewKind::Array || slice.dims.empty())
+  if (slice.kind != ViewKind::Array || slice.static_dims().empty())
     refuse("reduce_sum: the sliced argument is not an array");
   const Val grainsize = expr(e.args[2]);
   if (!is_int_scalar(grainsize))
@@ -7619,8 +7718,10 @@ Val Lowerer::reduce_sum(const Expr& e) {
   vector<bool> vars{autodiff(e.args[1]), false, false};
   for (size_t k = 3; k < e.args.size(); ++k) {
     args.push_back(expr(e.args[k]));
+    check_unbounded(e.name, args.back());
     vars.push_back(!args.back().is_int && autodiff(e.args[k]));
   }
+  check_unbounded(e.name, slice);
   const string positive = "reduce_sum grainsize must be positive";
   if (grainsize.known) {
     if (grainsize.kv[0] < 1) defer_domain(positive);
@@ -7629,7 +7730,7 @@ Val Lowerer::reduce_sum(const Expr& e) {
         b_.cmp(CmpOp::Lt, materialize(grainsize), c1()),
         [&] { defer_domain(positive); }, [] {});
   }
-  const int64_t n = slice.dims.front();
+  const int64_t n = slice.static_dims().front();
   const ReduceSumPolicy& policy = opts.reduce_sum;
   if (n == 0) {
     if (policy.enabled && policy.thread_safe)
@@ -7767,7 +7868,7 @@ optional<Val> Lowerer::parallel_reduce_sum(const Expr& e, const mir::FunDef& f,
     vector<Val> chunk_args = view;
     vector<bool> live(args.size(), false);
     Val& part = chunk_args[0];
-    part.dims[0] = last - first;
+    part.mut_cap_dims()[0] = last - first;
     part.set_cap_len((last - first) * elem);
     if (slice.known)
       part.kv.assign(slice.kv.begin() + first * elem,
@@ -7894,6 +7995,10 @@ Val Lowerer::map_rect(const Expr& e) {
   const Val jobs = expr(e.args[2]);
   const Val real_data = expr(e.args[3]);
   const Val ints = expr(e.args[4]);
+  check_unbounded("map_rect", shared);
+  check_unbounded("map_rect", jobs);
+  check_unbounded("map_rect", real_data);
+  check_unbounded("map_rect", ints);
   if (shared.kind != ViewKind::Vector)
     refuse("map_rect: shared parameters are not a vector");
   const vector<int64_t> job_dims = array_dims(jobs);
@@ -7930,7 +8035,7 @@ Val Lowerer::map_rect(const Expr& e) {
     job_shape.kind = ViewKind::Vector;
     Val real_shape;
     real_shape.kind = ViewKind::Array;
-    real_shape.dims = {real_width};
+    real_shape.set_cap_dims({real_width});
     vector<Val> args{
         shared, sub_range(jobs, job * job_width, job_width, job_shape),
         sub_range(real_data, job * real_width, real_width, real_shape)};
@@ -7942,7 +8047,7 @@ Val Lowerer::map_rect(const Expr& e) {
     } else {
       Val int_shape;
       int_shape.kind = ViewKind::Array;
-      int_shape.dims = {int_width};
+      int_shape.set_cap_dims({int_width});
       int_shape.is_int = true;
       args.push_back(sub_range(ints, job * int_width, int_width, int_shape));
     }
@@ -8108,7 +8213,8 @@ Val Lowerer::rng(const Expr& e) {
   const auto is_loc_array = [](const Val& v, bool require_nonempty) {
     return v.kind == ViewKind::Array && v.array_depth() == 1 &&
            is_vec_or_row(v.leaf) &&
-           (!require_nonempty || (!v.dims.empty() && v.dims[0] > 0));
+           (!require_nonempty ||
+            (!v.static_dims().empty() && v.static_dims()[0] > 0));
   };
   const auto emit_rng = [&](uint8_t var, const vector<ValueId>& k_ins,
                             const vector<int64_t>& k_lens, int64_t out_len,
@@ -8123,7 +8229,7 @@ Val Lowerer::rng(const Expr& e) {
     out.kind = ViewKind::Array;
     out.is_int = is_int;
     out.set_cap_len(n);
-    out.dims = {n};
+    out.set_cap_dims({n});
   };
   if (scalar_fam) {
     // Draws stay runtime values: nothing folds them, and an integer draw
@@ -8270,8 +8376,8 @@ Val Lowerer::rng(const Expr& e) {
       if (matrix && args[k].kind == ViewKind::RowVector)
         push_pair(1, (int32_t)args[k].static_len());
       else if (location_array)
-        push_pair((int32_t)args[k].dims[0],
-                  (int32_t)(args[k].static_len() / args[k].dims[0]));
+        push_pair((int32_t)args[k].static_dims()[0],
+                  (int32_t)(args[k].static_len() / args[k].static_dims()[0]));
       else
         push_pair(matrix ? (int32_t)args[k].static_rows() : 0,
                   matrix ? (int32_t)args[k].static_cols() : 0);
@@ -8332,8 +8438,8 @@ Val Lowerer::rng(const Expr& e) {
         if (locations || prec_locations) {
           out.kind = ViewKind::Array;
           out.leaf = ViewKind::Vector;
-          out.dims = locations ? vector<int64_t>{idata[2], idata[3]}
-                               : vector<int64_t>{idata[0], idata[1]};
+          out.set_cap_dims(locations ? vector<int64_t>{idata[2], idata[3]}
+                                     : vector<int64_t>{idata[0], idata[1]});
         }
         break;
       case RngResultKind::Matrix:
@@ -8385,7 +8491,7 @@ Val Lowerer::rng(const Expr& e) {
       // Stan Math checks every location, factors the covariance once and
       // then draws each location's normals in order: the same values as
       // one draw per location.
-      const int64_t k_locations = args[0].dims.at(0);
+      const int64_t k_locations = args[0].static_dims().at(0);
       const int64_t n =
           k_locations > 0 ? args[0].static_len() / k_locations : 0;
       if (n <= 0 || args[1].static_rows() != n || args[1].static_cols() != n)
@@ -8790,20 +8896,23 @@ Val Lowerer::make_array(const Expr& e) {
   for (const Val& q : parts) total += q.scalar() ? 1 : q.static_len();
   out.set_cap_len(total);
   if (!row_vec) {
-    out.dims = {(int64_t)parts.size()};
+    out.set_cap_dims({(int64_t)parts.size()});
     if (!parts.empty() && !parts.front().scalar()) {
       const Val& f = parts.front();
       for (const Val& q : parts)
         if (!same_shape(q, f)) refuse("array literal elements differ");
       out.leaf = f.kind == ViewKind::Array ? f.leaf : f.kind;
       if (f.kind == ViewKind::Array) {
-        out.dims.insert(out.dims.end(), f.dims.begin(), f.dims.end());
+        out.mut_cap_dims().insert(out.mut_cap_dims().end(),
+                                  f.static_dims().begin(),
+                                  f.static_dims().end());
       } else if (f.kind == ViewKind::Matrix) {
         out.set_cap_rows(f.static_rows());
         out.set_cap_cols(f.static_cols());
-        out.dims.insert(out.dims.end(), {f.static_rows(), f.static_cols()});
+        out.mut_cap_dims().insert(out.mut_cap_dims().end(),
+                                  {f.static_rows(), f.static_cols()});
       } else {
-        out.dims.push_back(f.static_len());
+        out.mut_cap_dims().push_back(f.static_len());
       }
     } else {
       for (const Val& q : parts)
@@ -8894,7 +9003,7 @@ Val Lowerer::builtin_kernel(const Expr& e, const BuiltinSpec& spec,
         is_vec_or_row(leaf_of_unsized(e.unsized.leaf))) {
       v.kind = leaf_of_unsized(e.unsized.leaf);
       v.leaf = ViewKind::Flat;
-      v.dims.clear();
+      v.mut_cap_dims().clear();
       v.set_cap_rows(0);
       v.set_cap_cols(0);
     }
@@ -8928,11 +9037,11 @@ Val Lowerer::builtin_kernel(const Expr& e, const BuiltinSpec& spec,
     out.kind = ViewKind::Flat;
     out.set_cap_rows(0);
     out.set_cap_cols(0);
-    out.dims.clear();
+    out.mut_cap_dims().clear();
     out.leaf = ViewKind::Flat;
     if (spec.ordering != BuiltinOrdering::Rank) {
       out.kind = ViewKind::Array;
-      out.dims = {out.static_len()};
+      out.set_cap_dims({out.static_len()});
     } else {
       out.set_cap_len(1);
     }
@@ -9745,15 +9854,15 @@ optional<Val> Lowerer::stdlib_call(const Expr& e, const mir::FunDef& f,
       if (elementwise) {
         // Containers of different extents: Stan Math's size check rejects
         // the call (stdlib_overload).
-        if (shape &&
-            (shape->static_len() != v.static_len() ||
-             shape->static_rows() != v.static_rows() ||
-             shape->static_cols() != v.static_cols() || shape->dims != v.dims))
+        if (shape && (shape->static_len() != v.static_len() ||
+                      shape->static_rows() != v.static_rows() ||
+                      shape->static_cols() != v.static_cols() ||
+                      shape->static_dims() != v.static_dims()))
           return nullopt;
         if (!shape) shape = v;
         v.kind = ViewKind::Vector;
         v.leaf = ViewKind::Flat;
-        v.dims.clear();
+        v.mut_cap_dims().clear();
         v.set_cap_rows(0);
         v.set_cap_cols(0);
       }
@@ -10871,7 +10980,7 @@ Val Lowerer::bounded_zero_container(ViewKind kind, ViewKind leaf, int64_t max_r,
   out.set_cap_rows(max_r);
   out.set_cap_cols(max_c);
   out.set_cap_len(max_len);
-  out.dims = std::move(dims);
+  out.set_cap_dims(std::move(dims));
   out.is_int = is_int;
   out.set_rt_rows(rt_r);
   out.set_rt_cols(rt_c);
@@ -11267,7 +11376,7 @@ optional<Val> Lowerer::narrow_bounded_rhs(const string& lhs,
   reject_mismatch(b_.cmp(CmpOp::Ne, active_len(rhs), i32_k(b_, cells)));
   Val out = rhs;
   out.set_cap_len(cells);
-  if (out.kind == ViewKind::Array) out.dims = {cells};
+  if (out.kind == ViewKind::Array) out.set_cap_dims({cells});
   clear_runtime_bounds(out);
   if (cells != rhs.cap_len())
     out.v = b_.gather_run(materialize(rhs), c0(), (int32_t)cells);
@@ -11296,8 +11405,9 @@ optional<Val> Lowerer::try_bounded_shape_query(const Expr&,
           v.kind == ViewKind::Matrix ? v.cap_cols() : v.cap_len());
     case BuiltinShapeQueryKind::Size:
       if (v.kind == ViewKind::Array)
-        return bounded_int(active_rows(v),
-                           v.dims.empty() ? v.cap_len() : v.dims.front());
+        return bounded_int(active_rows(v), v.cap_dims().empty()
+                                               ? v.cap_len()
+                                               : v.cap_dims().front());
       return bounded_int(active_len(v), v.cap_len());
     case BuiltinShapeQueryKind::NumElements:
       return bounded_int(active_len(v), v.cap_len());
@@ -11322,7 +11432,7 @@ optional<Val> Lowerer::try_bounded_shape_query(const Expr&,
       out.leaf = ViewKind::Flat;
       out.is_int = true;
       out.set_cap_len((int64_t)ds.size());
-      out.dims = {out.cap_len()};
+      out.set_cap_dims({out.cap_len()});
       vector<ValueId> fds;
       fds.reserve(ds.size());
       for (ValueId d : ds) fds.push_back(to_f64(b_, d));
@@ -11732,8 +11842,8 @@ optional<Val> Lowerer::try_bounded_elementwise(const Expr& e) {
   }
   Val out = bounded_zero_container(
       shape.kind, shape.leaf, shape.cap_rows(), shape.cap_cols(),
-      shape.cap_len(), shape.dims, e.unsized.leaf == UnsizedLeaf::Int, rt_r,
-      is_mat ? rt_c : ValueId{});
+      shape.cap_len(), shape.cap_dims(), e.unsized.leaf == UnsizedLeaf::Int,
+      rt_r, is_mat ? rt_c : ValueId{});
   const ValueId zero_i = c0();
   const auto emit_scalar_op = [&](const vector<Val>& s_args) -> ValueId {
     TempBindingGuard guard(*this);
@@ -12295,7 +12405,8 @@ struct Lowerer::RuntimeSliceCtx {
   Val emit_empty_result() {
     if (is_density) return with_value(Val{}, emit_empty_density());
     if (kind == ReductionKind::Sum || kind == ReductionKind::Dot ||
-        kind == ReductionKind::SqDist || kind == ReductionKind::DotSelf)
+        kind == ReductionKind::SqDist || kind == ReductionKind::Dist ||
+        kind == ReductionKind::DotSelf)
       return known_scalar(0.0, false);
     if (kind == ReductionKind::Prod) return known_scalar(1.0, false);
     if (kind == ReductionKind::LogSumExp || kind == ReductionKind::Max ||
@@ -12496,8 +12607,8 @@ optional<Val> Lowerer::matrix_function(const Expr& e) {
     vector<Val> args;
     for (const Expr& a : e.args) args.push_back(to_real(expr(a)));
     const auto points = [](const Val& v) -> pair<int64_t, int64_t> {
-      if (v.kind == ViewKind::Array && v.dims.size() == 2)
-        return {v.dims[0], v.dims[1]};
+      if (v.kind == ViewKind::Array && v.static_dims().size() == 2)
+        return {v.static_dims()[0], v.static_dims()[1]};
       return {v.scalar() ? 1 : v.static_len(), 1};
     };
     const auto [N, D] = points(args[0]);
@@ -12919,8 +13030,9 @@ Val Lowerer::call(const Expr& e) {
     const Val ri = expr(e.args[1]);
     const Val ci = expr(e.args[2]);
     if (mat.kind != ViewKind::Matrix || ri.kind != ViewKind::Array ||
-        ri.dims.size() != 1 || !ri.is_int || ci.kind != ViewKind::Array ||
-        ci.dims.size() != 1 || !ci.is_int)
+        ri.static_dims().size() != 1 || !ri.is_int ||
+        ci.kind != ViewKind::Array || ci.static_dims().size() != 1 ||
+        !ci.is_int)
       refuse_cat("zip_index", ": expected (matrix, array[] int, array[] int)");
     if (ri.static_len() != ci.static_len())
       defer_domain("zip_index: row and column index arrays must match in size");
@@ -12979,7 +13091,7 @@ Val make_ctor_shape(FunctionContainerKind kind, int64_t len, bool is_int,
     out.set_cap_rows(dims.size() >= 2 ? dims[0] : len);
     out.set_cap_cols(dims.size() >= 2 ? dims[1] : len);
   } else if (out.kind == ViewKind::Array) {
-    out.dims = dims.empty() ? vector<int64_t>{len} : dims;
+    out.set_cap_dims(dims.empty() ? vector<int64_t>{len} : dims);
   }
   return out;
 }
@@ -13600,13 +13712,15 @@ Val Lowerer::call_builtin(const Expr& e, const BuiltinSpec& builtin) {
     if (op == OP_LOGV && !a.scalar() && a.static_len() > 1 &&
         !autodiff(e.args[0])) {
       int64_t unit = a.static_len();
-      if (a.kind == ViewKind::Array && !a.dims.empty()) {
+      if (a.kind == ViewKind::Array && !a.static_dims().empty()) {
         const size_t rank = leaf_rank(a.leaf);
-        const size_t from =
-            rank == 0 ? a.dims.size() - 1
-                      : (a.dims.size() >= rank ? a.dims.size() - rank : 0);
+        const size_t from = rank == 0 ? a.static_dims().size() - 1
+                                      : (a.static_dims().size() >= rank
+                                             ? a.static_dims().size() - rank
+                                             : 0);
         unit = 1;
-        for (size_t d = from; d < a.dims.size(); ++d) unit *= a.dims[d];
+        for (size_t d = from; d < a.static_dims().size(); ++d)
+          unit *= a.static_dims()[d];
         if (unit <= 0 || a.static_len() % unit != 0) unit = a.static_len();
       }
       return kernel(op, {to_real(a)}, with_value(to_real(a), ValueId{}),
@@ -14153,10 +14267,11 @@ Val callback_view(const mir::UnsizedView& view, int64_t len,
     inferred.len = (int)len;
     v.kind = ViewKind::Array;
     v.leaf = leaf_of_unsized(view.leaf);
-    v.dims = callback_array_dimensions(argument ? *argument : inferred, view);
+    v.set_cap_dims(
+        callback_array_dimensions(argument ? *argument : inferred, view));
     if (v.leaf == ViewKind::Matrix) {
-      v.set_cap_rows(v.dims[v.dims.size() - 2]);
-      v.set_cap_cols(v.dims.back());
+      v.set_cap_rows(v.cap_dims()[v.cap_dims().size() - 2]);
+      v.set_cap_cols(v.cap_dims().back());
     }
   } else if (view.leaf == UnsizedLeaf::Vector) {
     v.kind = ViewKind::Vector;
@@ -14185,7 +14300,7 @@ Val make_known_callback_int(const CallbackArg& a, const mir::UnsizedView& view,
         refuse("integer array values do not match its length");
       Val v;
       v.kind = ViewKind::Array;
-      v.dims = callback_array_dimensions(a, view);
+      v.set_cap_dims(callback_array_dimensions(a, view));
       v.set_cap_len(a.len);
       v.is_int = true;
       v.known = true;
