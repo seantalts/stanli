@@ -178,6 +178,14 @@ struct AnalyticTarget {
 };
 
 void analytic_fwd(stanli::KernelCtx& ctx) {
+  static bool once = false;
+  if (!once) {
+    once = true;
+    std::printf("DIAG fwd udata=%d in0=%d scratch=%d out=%d vo=%d\n",
+                ctx.udata != nullptr, ctx.in[0].data != nullptr,
+                ctx.scratch != nullptr, ctx.out.data != nullptr,
+                stanli::values_only(ctx) ? 1 : 0);
+  }
   const auto* t = static_cast<const AnalyticTarget*>(ctx.udata);
   const double* q = t->n > 0 ? ctx.in[0].data : nullptr;
   double* grad =
@@ -186,6 +194,13 @@ void analytic_fwd(stanli::KernelCtx& ctx) {
 }
 
 void analytic_bwd(stanli::KernelCtx& ctx) {
+  static bool once = false;
+  if (!once) {
+    once = true;
+    std::printf("DIAG bwd udata=%d in_adj0=%d scratch=%d\n",
+                ctx.udata != nullptr, ctx.in_adj[0].data != nullptr,
+                ctx.scratch != nullptr);
+  }
   const auto* t = static_cast<const AnalyticTarget*>(ctx.udata);
   for (int64_t i = 0; i < t->n; ++i)
     ctx.in_adj[0].data[i] += ctx.out_adj * ctx.scratch[i];
@@ -275,11 +290,22 @@ bool compare_nuts(const std::string& label, int64_t n, const TargetFn& fn,
                   const stanli::NutsConfig& cfg,
                   bool verify_depth_effective_5 = false) {
   using stanli::Metric;
+  const bool diag = (label == "NUTS nondefault+jitter unit");
+  if (diag) std::printf("DIAG 1: make_analytic_executor\n");
   auto ours = make_analytic_executor(n, fn);
   auto reference = make_analytic_executor(n, fn);
 
+  if (diag) {
+    std::printf("DIAG 2: single gradient (interp)\n");
+    std::vector<double> g(static_cast<size_t>(n > 0 ? n : 1), 0.0);
+    for (int64_t i = 0; i < n; ++i) ours.params_data()[i] = 0.0;
+    const double lp0 = ours.gradient(n > 0 ? g.data() : nullptr);
+    std::printf("DIAG 2b: done single gradient lp=%.17g\n", lp0);
+  }
+
   stanli::SamplerStats stats;
   stanli::SamplingReport report;
+  if (diag) std::printf("DIAG 3: run_nuts\n");
   const auto draws = stanli::run_nuts(ours, cfg, &stats, {}, {}, &report);
 
   stanli::ExtremeExecutorModel model(reference);
@@ -292,12 +318,14 @@ bool compare_nuts(const std::string& label, int64_t n, const TargetFn& fn,
 
   int status = -1;
   if (cfg.metric == Metric::Unit) {
+    if (diag) std::printf("DIAG 4: hmc_nuts_unit_e_adapt\n");
     status = stan::services::sample::hmc_nuts_unit_e_adapt(
         model, init, cfg.seed, cfg.chain_id, cfg.init_radius, cfg.warmup,
         cfg.samples, cfg.thin, cfg.save_warmup, 0, cfg.step_size,
         cfg.stepsize_jitter, cfg.max_depth, cfg.delta, cfg.gamma, cfg.kappa,
         cfg.t0, interrupt, logger, init_writer, writer, diagnostic_writer,
         captured);
+    if (diag) std::printf("DIAG 5: done hmc_nuts_unit_e_adapt\n");
   } else if (cfg.metric == Metric::Diag) {
     status = stan::services::sample::hmc_nuts_diag_e_adapt(
         model, init, cfg.seed, cfg.chain_id, cfg.init_radius, cfg.warmup,
