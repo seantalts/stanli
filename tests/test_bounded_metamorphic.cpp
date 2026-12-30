@@ -185,7 +185,38 @@ Expect expect_for(const std::string& id) {
 }
 
 bool is_intended_refusal_msg(const std::string& msg) {
-  return msg.find("cannot be compiled:") != std::string::npos;
+  const std::string prefix = "cannot be compiled:";
+  const size_t pos = msg.find(prefix);
+  if (pos == std::string::npos) return false;
+  return msg.size() > pos + prefix.size() + 2;
+}
+
+std::string refusal_token_for(const std::string& id) {
+  // Specific expected refusal tokens checked in addition to "cannot be
+  // compiled:" for architecture-gated refusals.
+  if (id.find("map_rect") != std::string::npos) return "map_rect";
+  if (id.find("reduce_sum") != std::string::npos) return "reduce_sum";
+  if (id.find("categorical_logit") != std::string::npos) return "categorical";
+  if (id.find("ordered_logistic") != std::string::npos) return "ordered";
+  if (id.find("student_t_cdf") != std::string::npos) return "student_t_cdf";
+  if (id.find("diff_cap") != std::string::npos ||
+      id.find("diff_mat_stride") != std::string::npos)
+    return "conditional arms of different logical views";
+  if (id.find("softmax") != std::string::npos ||
+      id.find("sort_") != std::string::npos ||
+      id.find("gp_exp_quad_cov") != std::string::npos ||
+      id.find("trace") != std::string::npos)
+    return "bounded container reached static-only lowering path";
+  return "";
+}
+
+bool refusal_matches(const std::string& id, const std::string& msg,
+                     const std::string& explicit_substr = "") {
+  if (!is_intended_refusal_msg(msg)) return false;
+  const std::string tok =
+      explicit_substr.empty() ? refusal_token_for(id) : explicit_substr;
+  if (tok.empty()) return true;
+  return msg.find(tok) != std::string::npos;
 }
 
 bool is_stanc_err_msg(const std::string& msg) {
@@ -294,8 +325,8 @@ void run_pair(const std::string& name, const std::string& oracle_src,
               const std::string& target_src, const std::string& target_data,
               const std::vector<double>& target_p,
               const std::vector<size_t>& map_idx,
-              const std::vector<uint8_t>& is_poison,
-              Expect exp = Expect::Pass) {
+              const std::vector<uint8_t>& is_poison, Expect exp = Expect::Pass,
+              const std::string& refusal_substr = "") {
   if (!should_run(name)) return;
   Eval o_interp, o_jit;
   try {
@@ -328,7 +359,14 @@ void run_pair(const std::string& name, const std::string& oracle_src,
     } else if (!is_intended_refusal_msg(msg)) {
       record(name, Outcome::EvalError, "non-refusal compile error: " + msg);
     } else if (exp == Expect::BoundedRefused) {
-      record(name, Outcome::ExpectedRefusal, msg);
+      if (!refusal_matches(name, msg, refusal_substr))
+        record(name, Outcome::EvalError,
+               "refusal reason mismatch (expected '" +
+                   (refusal_substr.empty() ? refusal_token_for(name)
+                                           : refusal_substr) +
+                   "'): " + msg);
+      else
+        record(name, Outcome::ExpectedRefusal, msg);
     } else {
       record(name, Outcome::UnexpectedRefusal, msg);
     }
@@ -378,8 +416,142 @@ void run_pair(const std::string& name, const std::string& oracle_src,
   record(name, Outcome::Pass, "");
 }
 
+std::vector<double> eval_write_array_section(const CompiledModel& cm,
+                                             const std::vector<double>& params,
+                                             bool is_gq, bool use_jit,
+                                             const std::string& label) {
+  if (!cm.write_array)
+    throw std::runtime_error(label + ": missing write_array program");
+  cm.write_array->require();
+  const auto& wa = *cm.write_array;
+  const size_t start = is_gq ? wa.n_gq_start : wa.n_tp_start;
+  const auto& prog = *wa.program.program;
+  if (!use_jit) {
+    Executor wex(wa.program);
+    std::copy(params.begin(), params.end(), wex.params_data());
+    wex.run_forward_only();
+    std::vector<double> out;
+    for (size_t i = start; i < wa.columns.size(); ++i) {
+      const auto& col = wa.columns[i];
+      const double* val = wex.value_ptr(col.slot);
+      out.insert(out.end(), val, val + col.len);
+    }
+    return out;
+  }
+  ir::InterpRunner runner(*prog.module, prog.ad, prog.plain_fn, prog.plain_fn);
+  ir::JitPolicy policy;
+  policy.mode = ir::JitMode::Force;
+  policy.count_runs = true;
+  ir::JitEntries e;
+  e.write_array = prog.plain_fn;
+  auto jit = ir::JitRunner::compile(*prog.module, e, policy, label + "_wa");
+  if (!jit || !jit->compiled())
+    throw std::runtime_error(label + ": write_array JIT compile failed");
+  runner.set_jit(jit);
+  int64_t total_len = 0;
+  for (const auto& col : wa.columns) total_len += col.len;
+  std::vector<double> full(static_cast<size_t>(total_len), 0.0);
+  runner.write_array(params.data(), full.data());
+  if (jit->jit_runs() == 0)
+    throw std::runtime_error(label + ": write_array JIT did not run");
+  int64_t off = 0;
+  for (size_t i = 0; i < start; ++i) off += wa.columns[i].len;
+  return std::vector<double>(full.begin() + off, full.end());
+}
+
+void run_pair_write_array(
+    const std::string& name, const std::string& oracle_src,
+    const std::string& oracle_data, const std::vector<double>& oracle_p,
+    const std::string& target_src, const std::string& target_data,
+    const std::vector<double>& target_p, const std::vector<size_t>& map_idx,
+    const std::vector<uint8_t>& is_poison, bool is_gq) {
+  if (!should_run(name)) return;
+  try {
+    const CompiledModel o_cm =
+        compile_source(name + "_oracle", oracle_src, oracle_data);
+    const CompiledModel t_cm =
+        compile_source(name + "_target", target_src, target_data);
+    const Eval o_i = eval_interp(*o_cm.program.program, oracle_p);
+    const Eval t_i = eval_interp(*t_cm.program.program, target_p);
+    const std::string mi =
+        compare_evals("interp", o_i, t_i, map_idx, is_poison);
+    if (!mi.empty()) {
+      record(name, Outcome::SilentMismatch, mi);
+      return;
+    }
+    const auto o_wa_i =
+        eval_write_array_section(o_cm, oracle_p, is_gq, false, name + "_o");
+    const auto t_wa_i =
+        eval_write_array_section(t_cm, target_p, is_gq, false, name + "_t");
+    if (o_wa_i.size() != t_wa_i.size() || o_wa_i.empty()) {
+      record(name, Outcome::SilentMismatch,
+             "write_array interp size mismatch: oracle=" +
+                 std::to_string(o_wa_i.size()) +
+                 " target=" + std::to_string(t_wa_i.size()));
+      return;
+    }
+    for (size_t i = 0; i < o_wa_i.size(); ++i) {
+      if (!std::isfinite(o_wa_i[i]) || !std::isfinite(t_wa_i[i]) ||
+          std::fabs(t_wa_i[i] - o_wa_i[i]) >
+              std::max(kAbsTol, kRelTol * std::fabs(o_wa_i[i]))) {
+        std::ostringstream os;
+        os << std::setprecision(15) << "write_array interp col[" << i
+           << "]: oracle=" << o_wa_i[i] << " target=" << t_wa_i[i];
+        record(name, Outcome::SilentMismatch, os.str());
+        return;
+      }
+    }
+    if (ir::jit_available()) {
+      bool oran = false, tran = false;
+      const Eval o_j =
+          eval_jit(*o_cm.program.program, oracle_p, name + "_o", &oran);
+      const Eval t_j =
+          eval_jit(*t_cm.program.program, target_p, name + "_t", &tran);
+      if (!oran || !tran) {
+        record(name, Outcome::EvalError, "JIT did not run");
+        return;
+      }
+      const std::string mj = compare_evals("jit", o_j, t_j, map_idx, is_poison);
+      if (!mj.empty()) {
+        record(name, Outcome::SilentMismatch, mj);
+        return;
+      }
+      const auto o_wa_j =
+          eval_write_array_section(o_cm, oracle_p, is_gq, true, name + "_o");
+      const auto t_wa_j =
+          eval_write_array_section(t_cm, target_p, is_gq, true, name + "_t");
+      if (o_wa_j.size() != t_wa_j.size()) {
+        record(name, Outcome::SilentMismatch, "write_array jit size mismatch");
+        return;
+      }
+      for (size_t i = 0; i < o_wa_j.size(); ++i) {
+        if (!std::isfinite(o_wa_j[i]) || !std::isfinite(t_wa_j[i]) ||
+            std::fabs(t_wa_j[i] - o_wa_j[i]) >
+                std::max(kAbsTol, kRelTol * std::fabs(o_wa_j[i]))) {
+          std::ostringstream os;
+          os << std::setprecision(15) << "write_array jit col[" << i
+             << "]: oracle=" << o_wa_j[i] << " target=" << t_wa_j[i];
+          record(name, Outcome::SilentMismatch, os.str());
+          return;
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    const std::string msg = e.what();
+    if (is_stanc_err_msg(msg))
+      record(name, Outcome::StancError, msg);
+    else if (is_intended_refusal_msg(msg))
+      record(name, Outcome::UnexpectedRefusal, msg);
+    else
+      record(name, Outcome::EvalError, msg);
+    return;
+  }
+  record(name, Outcome::Pass, "");
+}
+
 void run_refusal_only(const std::string& name, const std::string& target_src,
-                      const std::string& target_data) {
+                      const std::string& target_data,
+                      const std::string& refusal_substr = "") {
   if (!should_run(name)) return;
   try {
     (void)compile_source(name, target_src, target_data);
@@ -387,9 +559,16 @@ void run_refusal_only(const std::string& name, const std::string& target_src,
     const std::string msg = e.what();
     if (is_stanc_err_msg(msg))
       record(name, Outcome::StancError, msg);
-    else if (is_intended_refusal_msg(msg))
-      record(name, Outcome::ExpectedRefusal, msg);
-    else
+    else if (is_intended_refusal_msg(msg)) {
+      if (!refusal_matches(name, msg, refusal_substr))
+        record(name, Outcome::EvalError,
+               "refusal reason mismatch (expected '" +
+                   (refusal_substr.empty() ? refusal_token_for(name)
+                                           : refusal_substr) +
+                   "'): " + msg);
+      else
+        record(name, Outcome::ExpectedRefusal, msg);
+    } else
       record(name, Outcome::EvalError, "non-refusal compile error: " + msg);
     return;
   }
@@ -1357,32 +1536,36 @@ void sweep_bounded_refusals_and_rejections() {
       R"({"k_in":2})");
   {
     const auto pv = pad_vec(8, 1, 4, 0.25, kPoisonNeg);
-    run_pair("write_array__tp_bounded",
-             "parameters { vector[4] v; }\n"
-             "transformed parameters { vector[4] b = v; }\n"
-             "model { target += sum(square(b)); }\n",
-             "{}", pv.oracle,
-             "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
-             "transformed parameters {\n"
-             "  vector[4] b;\n"
-             "  {\n" +
-                 hide("lo", "lo_in") + hide("hi", "hi_in") +
-                 "    b = v[lo:hi];\n  }\n}\n"
-                 "model { target += sum(square(b)); }\n",
-             R"({"lo_in":2,"hi_in":5})", pv.target, pv.map_idx, pv.poison);
-    run_pair("write_array__gq_bounded",
-             "parameters { vector[4] v; }\n"
-             "model { target += sum(square(v)); }\n"
-             "generated quantities { vector[4] b = v; }\n",
-             "{}", pv.oracle,
-             "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
-             "model { target += sum(square(v[2:5])); }\n"
-             "generated quantities {\n"
-             "  vector[4] b;\n"
-             "  {\n" +
-                 hide("lo", "lo_in") + hide("hi", "hi_in") +
-                 "    b = v[lo:hi];\n  }\n}\n",
-             R"({"lo_in":2,"hi_in":5})", pv.target, pv.map_idx, pv.poison);
+    run_pair_write_array(
+        "write_array__tp_bounded",
+        "parameters { vector[4] v; }\n"
+        "transformed parameters { vector[4] b = v; }\n"
+        "model { target += sum(square(b)); }\n",
+        "{}", pv.oracle,
+        "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
+        "transformed parameters {\n"
+        "  vector[4] b;\n"
+        "  {\n" +
+            hide("lo", "lo_in") + hide("hi", "hi_in") +
+            "    b = v[lo:hi];\n  }\n}\n"
+            "model { target += sum(square(b)); }\n",
+        R"({"lo_in":2,"hi_in":5})", pv.target, pv.map_idx, pv.poison,
+        /*is_gq=*/false);
+    run_pair_write_array(
+        "write_array__gq_bounded",
+        "parameters { vector[4] v; }\n"
+        "model { target += sum(square(v)); }\n"
+        "generated quantities { vector[4] b = v; }\n",
+        "{}", pv.oracle,
+        "data { int lo_in; int hi_in; }\nparameters { vector[8] v; }\n"
+        "model { target += sum(square(v[2:5])); }\n"
+        "generated quantities {\n"
+        "  vector[4] b;\n"
+        "  {\n" +
+            hide("lo", "lo_in") + hide("hi", "hi_in") +
+            "    b = v[lo:hi];\n  }\n}\n",
+        R"({"lo_in":2,"hi_in":5})", pv.target, pv.map_idx, pv.poison,
+        /*is_gq=*/true);
   }
   {
     const auto pv = pad_vec(8, 0, 6, 0.15, kPoisonPos);
@@ -1457,6 +1640,433 @@ void sweep_bounded_refusals_and_rejections() {
              R"({"lo_in":2,"hi_in":4})", std::vector<double>(13, 0.5));
 }
 
+// ---------------------------------------------------------------------------
+// Option 2 Acceptance Suite (all IDs prefixed `opt2__`).
+// Covers every producer/consumer/edge-size/mutation gap identified for
+// dynamic containers (Issue #1010, Fable + Codex audits).
+// Filter with META_ONLY=opt2__ or META_SKIP=opt2__.
+// ---------------------------------------------------------------------------
+void sweep_option2_acceptance() {
+  // 1. Exact GitHub Issue #1010 pattern: y[keep[1:nk]] (nk counted in loop)
+  //    at nk = 0, 1, 3, N, plus OOB element rejection in keep[1:nk].
+  {
+    const auto pv = pad_vec(8, 0, 8, 0.35);
+    const std::string issue_1010_src =
+        "data { int N; array[N] int cond; }\n"
+        "parameters { vector[N] y; vector[N] mu; real sigma; }\n"
+        "model {\n"
+        "  array[N] int keep = rep_array(0, N);\n"
+        "  int nk = 0;\n"
+        "  for (i in 1:N) if (cond[i] || y[1] > 1e9) { nk += 1; keep[nk] = i; "
+        "}\n"
+        "  y[keep[1:nk]] ~ normal(mu[keep[1:nk]], sigma);\n"
+        "}\n";
+    auto p1010 = [&](const std::vector<int>& keep_idx) {
+      Padded out;
+      const auto py = pad_vec(8, 0, 8, 0.25);
+      const auto pmu = pad_vec(8, 0, 8, 0.95);
+      std::vector<double> t = py.target;
+      t.insert(t.end(), pmu.target.begin(), pmu.target.end());
+      t.push_back(1.2);
+      std::vector<double> o;
+      std::vector<size_t> map_idx;
+      std::vector<uint8_t> poison(17, 1);
+      poison[16] = 0;  // sigma
+      for (int idx : keep_idx) {
+        o.push_back(py.oracle[idx - 1]);
+        map_idx.push_back(static_cast<size_t>(idx - 1));
+        poison[idx - 1] = 0;
+      }
+      for (int idx : keep_idx) {
+        o.push_back(pmu.oracle[idx - 1]);
+        map_idx.push_back(static_cast<size_t>(8 + idx - 1));
+        poison[8 + idx - 1] = 0;
+      }
+      o.push_back(1.2);
+      map_idx.push_back(16);
+      out.oracle = o;
+      out.target = t;
+      out.map_idx = map_idx;
+      out.poison = poison;
+      return out;
+    };
+    const std::string o_empty =
+        "parameters { real sigma; }\n"
+        "model { if (sigma <= 0) reject(\"bad\"); }\n";
+    {
+      const auto pd = p1010({});
+      run_pair("opt2__cons__issue1010_nk0", o_empty, "{}", {1.2},
+               issue_1010_src, R"({"N":8,"cond":[0,0,0,0,0,0,0,0]})", pd.target,
+               {16}, pd.poison);
+    }
+    for (const auto& [tag, cond_json, keep] :
+         std::vector<std::tuple<std::string, std::string, std::vector<int>>>{
+             {"nk1", "[0,0,1,0,0,0,0,0]", {3}},
+             {"nk3", "[1,0,0,1,0,0,1,0]", {1, 4, 7}},
+             {"nkN", "[1,1,1,1,1,1,1,1]", {1, 2, 3, 4, 5, 6, 7, 8}}}) {
+      const auto pd = p1010(keep);
+      const std::string k = std::to_string(keep.size());
+      const std::string o_src = "parameters { vector[" + k + "] y; vector[" +
+                                k +
+                                "] mu; real sigma; }\n"
+                                "model { y ~ normal(mu, sigma); }\n";
+      run_pair("opt2__cons__issue1010_" + tag, o_src, "{}", pd.oracle,
+               issue_1010_src, R"({"N":8,"cond":)" + cond_json + "}", pd.target,
+               pd.map_idx, pd.poison);
+    }
+    // OOB element in active slice of keep[1:nk] must reject at runtime.
+    std::vector<double> p_oob(17, 0.5);
+    p_oob[16] = 1.2;
+    run_throws(
+        "opt2__cons__issue1010_oob_elem",
+        "data { int N; int nk_in; array[N] int keep; }\n"
+        "parameters { vector[N] y; vector[N] mu; real<lower=0> sigma; }\n"
+        "model {\n" +
+            hide("nk", "nk_in", "y[1]") +
+            "  y[keep[1:nk]] ~ normal(mu[keep[1:nk]], sigma);\n}\n",
+        R"({"N":8,"nk_in":2,"keep":[2,9,1,1,1,1,1,1]})", p_oob);
+  }
+
+  // 2. LHS scatter writes: y[S] = rhs and y[S] += rhs, including duplicate
+  //    indices in S (last-write-wins for `=`, accumulate for `+=`).
+  {
+    const auto pv = pad_vec(6, 0, 6, 0.4);
+    const std::string o_assign =
+        "parameters { vector[6] y; vector[3] rhs; }\n"
+        "model {\n"
+        "  vector[6] buf = y;\n"
+        "  buf[2] = rhs[1];\n"
+        "  buf[5] = rhs[2];\n"
+        "  buf[2] = rhs[3];\n"
+        "  target += sum(square(buf));\n}\n";
+    const std::string o_plus_eq =
+        "parameters { vector[6] y; vector[3] rhs; }\n"
+        "model {\n"
+        "  vector[6] buf = y;\n"
+        "  buf[2] += rhs[1];\n"
+        "  buf[5] += rhs[2];\n"
+        "  buf[2] += rhs[3];\n"
+        "  target += sum(square(buf));\n}\n";
+    const auto p_rhs = pad_vec(6, 0, 3, 1.3);
+    Padded pd = cat_params({pv, p_rhs});
+    pd.oracle = pv.oracle;
+    pd.oracle.insert(pd.oracle.end(), p_rhs.oracle.begin(), p_rhs.oracle.end());
+    const std::string t_assign =
+        "data { int nk_in; array[6] int keep; }\n"
+        "parameters { vector[6] y; vector[6] rhs; }\n"
+        "model {\n" +
+        hide("nk", "nk_in", "y[1]") +
+        "  vector[6] buf = y;\n"
+        "  buf[keep[1:nk]] = rhs[1:nk];\n"
+        "  target += sum(square(buf));\n}\n";
+    const std::string t_plus_eq =
+        "data { int nk_in; array[6] int keep; }\n"
+        "parameters { vector[6] y; vector[6] rhs; }\n"
+        "model {\n" +
+        hide("nk", "nk_in", "y[1]") +
+        "  vector[6] buf = y;\n"
+        "  buf[keep[1:nk]] += rhs[1:nk];\n"
+        "  target += sum(square(buf));\n}\n";
+    run_pair("opt2__cons__scatter_assign_dup", o_assign, "{}", pd.oracle,
+             t_assign, R"({"nk_in":3,"keep":[2,5,2,99,99,99]})", pd.target,
+             pd.map_idx, pd.poison);
+    run_pair("opt2__cons__scatter_pluseq_dup", o_plus_eq, "{}", pd.oracle,
+             t_plus_eq, R"({"nk_in":3,"keep":[2,5,2,99,99,99]})", pd.target,
+             pd.map_idx, pd.poison);
+    // nk == 0 no-op scatter.
+    run_pair("opt2__cons__scatter_assign_nk0",
+             "parameters { vector[6] y; }\nmodel { target += sum(square(y)); "
+             "}\n",
+             "{}", pv.oracle,
+             "data { int nk_in; array[6] int keep; }\n"
+             "parameters { vector[6] y; vector[6] rhs; }\n"
+             "model {\n" +
+                 hide("nk", "nk_in", "y[1]") +
+                 "  vector[6] buf = y;\n"
+                 "  buf[keep[1:nk]] = rhs[1:nk];\n"
+                 "  target += sum(square(buf));\n}\n",
+             R"({"nk_in":0,"keep":[99,99,99,99,99,99]})", pd.target,
+             {0, 1, 2, 3, 4, 5}, {0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1});
+  }
+
+  // 3. 2D matrix multi-index (M[S, :], M[:, S], M[S, S2]), nested xs[g][S],
+  //    chained indirect a[b[S]], and IndexUpfrom y[lo:].
+  {
+    const auto pm = pad_mat(5, 4, 0, 5, 0, 4, 0.25);
+    const std::string t_pre_m =
+        "data { int nk_in; int nc_in; array[5] int rs; array[4] int cs; }\n"
+        "parameters { matrix[5, 4] M; }\nmodel {\n" +
+        hide("nk", "nk_in", "M[1,1]") + hide("nc", "nc_in", "M[1,1]");
+    const std::string mdata =
+        R"({"nk_in":2,"nc_in":2,"rs":[2,4,99,99,99],"cs":[1,3,99,99]})";
+    // M[rs[1:nk], :] -> rows {2,4}, all 4 cols
+    {
+      std::vector<double> o;
+      std::vector<size_t> mp;
+      std::vector<uint8_t> ps(20, 1);
+      for (int c = 0; c < 4; ++c)
+        for (int r : {1, 3}) {
+          const size_t ti = static_cast<size_t>(r + c * 5);
+          o.push_back(pm.target[ti]);
+          mp.push_back(ti);
+          ps[ti] = 0;
+        }
+      run_pair("opt2__cons__mat_multi_rows",
+               "parameters { matrix[2, 4] A; }\nmodel { target += "
+               "sum(square(A)); }\n",
+               "{}", o,
+               t_pre_m + "  target += sum(square(M[rs[1:nk], :]));\n}\n", mdata,
+               pm.target, mp, ps);
+    }
+    // M[:, cs[1:nc]] -> all 5 rows, cols {1,3}
+    {
+      std::vector<double> o;
+      std::vector<size_t> mp;
+      std::vector<uint8_t> ps(20, 1);
+      for (int c : {0, 2})
+        for (int r = 0; r < 5; ++r) {
+          const size_t ti = static_cast<size_t>(r + c * 5);
+          o.push_back(pm.target[ti]);
+          mp.push_back(ti);
+          ps[ti] = 0;
+        }
+      run_pair("opt2__cons__mat_multi_cols",
+               "parameters { matrix[5, 2] A; }\nmodel { target += "
+               "sum(square(A)); }\n",
+               "{}", o,
+               t_pre_m + "  target += sum(square(M[:, cs[1:nc]]));\n}\n", mdata,
+               pm.target, mp, ps);
+    }
+    // M[rs[1:nk], cs[1:nc]] -> rows {2,4}, cols {1,3}
+    {
+      std::vector<double> o;
+      std::vector<size_t> mp;
+      std::vector<uint8_t> ps(20, 1);
+      for (int c : {0, 2})
+        for (int r : {1, 3}) {
+          const size_t ti = static_cast<size_t>(r + c * 5);
+          o.push_back(pm.target[ti]);
+          mp.push_back(ti);
+          ps[ti] = 0;
+        }
+      run_pair("opt2__cons__mat_multi_both",
+               "parameters { matrix[2, 2] A; }\nmodel { target += "
+               "sum(square(A)); }\n",
+               "{}", o,
+               t_pre_m + "  target += sum(square(M[rs[1:nk], cs[1:nc]]));\n}\n",
+               mdata, pm.target, mp, ps);
+    }
+    // Nested xs[g][keep[1:nk]] (leading IndexSingle on array of vectors).
+    {
+      const auto p1 = pad_vec(5, 0, 5, 0.2), p2 = pad_vec(5, 0, 5, 1.1);
+      Padded pxs = cat_params({p1, p2});
+      std::vector<double> o;
+      std::vector<size_t> mp;
+      std::vector<uint8_t> ps(10, 1);
+      for (int idx : {2, 4}) {
+        const size_t ti = static_cast<size_t>(5 + idx - 1);
+        o.push_back(pxs.target[ti]);
+        mp.push_back(ti);
+        ps[ti] = 0;
+      }
+      run_pair(
+          "opt2__cons__nested_xs_g_multi",
+          "parameters { vector[2] v; }\nmodel { target += sum(exp(v)); }\n",
+          "{}", o,
+          "data { int g_in; int nk_in; array[5] int keep; }\n"
+          "parameters { array[2] vector[5] xs; }\nmodel {\n" +
+              hide("g", "g_in", "xs[1][1]") + hide("nk", "nk_in", "xs[1][1]") +
+              "  target += sum(exp(xs[g][keep[1:nk]]));\n}\n",
+          R"({"g_in":2,"nk_in":2,"keep":[2,4,99,99,99]})", pxs.target, mp, ps);
+    }
+    // Chained indirect gather a[b[keep[1:nk]]].
+    {
+      const auto pa = pad_vec(6, 0, 6, 0.5);
+      // b = [3, 6, 1, 4, 2, 5], keep = [2, 4] -> b[keep] = [6, 4] -> a[6], a[4]
+      std::vector<double> o = {pa.target[5], pa.target[3]};
+      std::vector<size_t> mp = {5, 3};
+      std::vector<uint8_t> ps(6, 1);
+      ps[5] = 0;
+      ps[3] = 0;
+      run_pair(
+          "opt2__cons__indirect_a_b_multi",
+          "parameters { vector[2] v; }\nmodel { target += sum(exp(v)); }\n",
+          "{}", o,
+          "data { int nk_in; array[6] int b; array[6] int keep; }\n"
+          "parameters { vector[6] a; }\nmodel {\n" +
+              hide("nk", "nk_in", "a[1]") +
+              "  target += sum(exp(a[b[keep[1:nk]]]));\n}\n",
+          R"({"nk_in":2,"b":[3,6,1,4,2,5],"keep":[2,4,99,99,99,99]})",
+          pa.target, mp, ps);
+    }
+    // IndexUpfrom y[lo:] on bounded local vector.
+    {
+      const auto pv = pad_vec(8, 1, 4, 0.3);
+      std::vector<double> o(pv.oracle.begin() + 1, pv.oracle.end());
+      std::vector<size_t> mp(pv.map_idx.begin() + 1, pv.map_idx.end());
+      auto ps = pv.poison;
+      ps[pv.map_idx[0]] = 1;
+      run_pair(
+          "opt2__cons__bounded_upfrom",
+          "parameters { vector[3] v; }\nmodel { target += sum(exp(v)); }\n",
+          "{}", o,
+          "data { int lo_in; int hi_in; int s_in; }\n"
+          "parameters { vector[8] v; }\nmodel {\n" +
+              hide("lo", "lo_in") + hide("hi", "hi_in") + hide("s", "s_in") +
+              "  int k = hi - lo + 1;\n"
+              "  vector[k] b = v[lo:hi];\n"
+              "  target += sum(exp(b[s:]));\n}\n",
+          R"({"lo_in":2,"hi_in":5,"s_in":2})", pv.target, mp, ps);
+    }
+  }
+
+  // 4. Expanded producers (keep[lo:hi], array[k] int, array[k] real,
+  //    row_vector[k], matrix[kr,kc], rep_array, append_array, M[lo:hi,:],
+  //    UDF-returned dynamic, loop-carried dynamic, while-grown unbounded)
+  //    at k = 0, 1, cap, and cap == 0.
+  {
+    const auto pv = pad_vec(6, 0, 6, 0.45);
+    const std::string t_k =
+        "data { int k_in; }\nparameters { vector[6] v; }\nmodel {\n" +
+        hide("k", "k_in", "v[1]");
+    for (int k : {0, 1, 6}) {
+      const std::string sk = std::to_string(k);
+      const std::string kd = "{\"k_in\":" + sk + "}";
+      std::vector<double> o_k(pv.oracle.begin(), pv.oracle.begin() + k);
+      std::vector<size_t> mp_k(pv.map_idx.begin(), pv.map_idx.begin() + k);
+      std::vector<uint8_t> ps_k(6, 1);
+      for (int i = 0; i < k; ++i) ps_k[i] = 0;
+      const std::string o_src =
+          k == 0 ? "parameters { vector[1] d; }\nmodel { target += 0.0; }\n"
+                 : "parameters { vector[" + sk +
+                       "] v; }\nmodel { target += sum(v); }\n";
+      const std::vector<double> o_p = k == 0 ? std::vector<double>{0.0} : o_k;
+      const std::vector<size_t> o_mp = k == 0 ? std::vector<size_t>{} : mp_k;
+
+      run_pair("opt2__prod__row_vector_k" + sk, o_src, "{}", o_p,
+               t_k +
+                   "  row_vector[k] rv = v[1:k]';\n"
+                   "  target += sum(rv);\n}\n",
+               kd, pv.target, o_mp, ps_k);
+      run_pair("opt2__prod__real_array_k" + sk, o_src, "{}", o_p,
+               t_k +
+                   "  array[k] real ar;\n"
+                   "  for (i in 1:k) ar[i] = v[i];\n"
+                   "  target += sum(ar);\n}\n",
+               kd, pv.target, o_mp, ps_k);
+      run_pair("opt2__prod__int_array_k" + sk,
+               "parameters { vector[1] d; }\nmodel { target += " +
+                   std::to_string(k * (k + 1) / 2) + ".0; }\n",
+               "{}", {0.0},
+               "data { int k_in; }\nparameters { vector[1] d; }\nmodel {\n" +
+                   hide("k", "k_in", "d[1]") +
+                   "  array[k] int ai;\n"
+                   "  for (i in 1:k) ai[i] = i;\n"
+                   "  target += sum(ai);\n}\n",
+               kd, {0.0}, {}, {1});
+      run_pair("opt2__prod__rep_array_real_k" + sk,
+               k == 0 ? "parameters { real x; }\nmodel { target += 0.0; }\n"
+                      : "parameters { real x; }\nmodel { target += sum("
+                        "rep_array(x, " +
+                            sk + ")); }\n",
+               "{}", {1.3},
+               "data { int k_in; }\nparameters { real x; }\nmodel {\n" +
+                   hide("k", "k_in", "x") +
+                   "  target += sum(rep_array(x, k));\n}\n",
+               kd, {1.3}, {0}, {0});
+      run_pair(
+          "opt2__prod__rep_array_int_k" + sk,
+          "parameters { real x; }\nmodel { target += " + std::to_string(3 * k) +
+              ".0; }\n",
+          "{}", {1.0},
+          "data { int k_in; }\nparameters { real x; }\nmodel {\n" +
+              hide("k", "k_in", "x") + "  target += sum(rep_array(3, k));\n}\n",
+          kd, {1.0}, {}, {1});
+      run_pair("opt2__prod__udf_return_dyn_k" + sk, o_src, "{}", o_p,
+               "functions { vector make_v(vector v, int k) {\n"
+               "  vector[k] out = v[1:k]; return out; } }\n" +
+                   t_k + "  target += sum(make_v(v, k));\n}\n",
+               kd, pv.target, o_mp, ps_k);
+    }
+    // cap == 0 static-zero bounded producers.
+    run_pair("opt2__prod__cap0_vec",
+             "parameters { real x; }\nmodel { target += 0.0; }\n", "{}", {0.5},
+             "parameters { real x; }\nmodel {\n"
+             "  int k = 0; if (x > 1e9) k = 0;\n"
+             "  vector[k] z;\n"
+             "  target += sum(z) + size(z);\n}\n",
+             "{}", {0.5}, {0}, {0});
+    run_pair("opt2__prod__cap0_int_arr",
+             "parameters { real x; }\nmodel { target += 0.0; }\n", "{}", {0.5},
+             "parameters { real x; }\nmodel {\n"
+             "  int k = 0; if (x > 1e9) k = 0;\n"
+             "  array[k] int z;\n"
+             "  target += sum(z) + size(z);\n}\n",
+             "{}", {0.5}, {0}, {0});
+    // matrix[kr, kc] and M[lo:hi, :] row-slice producer.
+    {
+      const auto pm = pad_mat(5, 3, 1, 3, 0, 3, 0.5);
+      run_pair("opt2__prod__mat_row_slice",
+               "parameters { matrix[3, 3] A; }\nmodel { target += "
+               "sum(exp(A)); }\n",
+               "{}", pm.oracle,
+               "data { int lo_in; int hi_in; }\n"
+               "parameters { matrix[5, 3] M; }\nmodel {\n" +
+                   hide("lo", "lo_in", "M[1,1]") +
+                   hide("hi", "hi_in", "M[1,1]") +
+                   "  target += sum(exp(M[lo:hi, :]));\n}\n",
+               R"({"lo_in":2,"hi_in":4})", pm.target, pm.map_idx, pm.poison);
+    }
+    // while-grown dynamic size with NO compile-time upper bound!
+    run_pair("opt2__prod__while_grown_unbounded",
+             "parameters { real x; }\n"
+             "model { vector[8] v = rep_vector(x, 8); target += dot_self(v); "
+             "}\n",
+             "{}", {1.5},
+             "data { int target_n; }\nparameters { real x; }\nmodel {\n"
+             "  int tn = target_n; if (x > 1e9) tn = target_n + 1;\n"
+             "  int k = 1;\n"
+             "  while (k < tn) k *= 2;\n"
+             "  vector[k] v = rep_vector(x, k);\n"
+             "  target += dot_self(v);\n}\n",
+             R"({"target_n":5})", {1.5}, {0}, {0});
+  }
+
+  // 5. Non-core consumers across multiple producer kinds (not just rt_between).
+  {
+    const std::vector<std::pair<std::string, std::string>> non_core = {
+        {"exp", "sum(exp(S))"},
+        {"mean", "mean(S)"},
+        {"sd", "sd(S)"},
+        {"variance", "variance(S)"},
+        {"min", "min(S)"},
+        {"max", "max(S)"},
+        {"prod", "prod(S)"},
+        {"scalar_add_l", "sum(2.5 + S)"},
+        {"to_vector", "sum(to_vector(S))"},
+        {"to_row_vector", "sum(to_row_vector(S))"},
+        {"to_array_1d", "sum(to_array_1d(S))"},
+    };
+    const auto all_p = build_producers();
+    for (const auto& p : all_p) {
+      if (p.name != "rt_upfrom" && p.name != "bounded_local_vec" &&
+          p.name != "bounded_append_row" && p.name != "if_else_merge")
+        continue;
+      for (const auto& [cn, ce] : non_core) {
+        const std::string id = "opt2__noncore__" + p.name + "__" + cn;
+        run_pair(id,
+                 "parameters { " + p.o_param + " }\nmodel { target += " +
+                     subst(ce, "S", p.o_expr) + "; }\n",
+                 "{}", p.p.oracle,
+                 "data { " + p.data_decl + " }\nparameters { " + p.t_param +
+                     " }\nmodel {\n" + p.prelude +
+                     "  target += " + subst(ce, "S", p.t_expr) + ";\n}\n",
+                 p.data_json, p.p.target, p.p.map_idx, p.p.poison);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1474,6 +2084,7 @@ int main() {
   sweep_densities_and_suspects();
   sweep_control_flow_assign_udf_and_edges();
   sweep_bounded_refusals_and_rejections();
+  sweep_option2_acceptance();
   const double secs =
       std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
           .count();

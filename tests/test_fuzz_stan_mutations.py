@@ -42,6 +42,7 @@ class TestFuzzStanMutations(unittest.TestCase):
             "runtime_slice": "seed_slice_reductions",
             "bounded_container": "seed_matrix_mvn",
             "bounded_slice_linalg": "seed_matrix_mvn",
+            "bounded_int_index_multi": "seed_normal_loop",
             "for_to_while": "seed_normal_loop",
             "while_to_for": "seed_while_acc",
             "effectful_lp_helper": "seed_normal_loop",
@@ -462,6 +463,8 @@ class TestFuzzStanMutations(unittest.TestCase):
             "meta_bounded_vector_container": "seed_normal_loop",
             "meta_bounded_matrix_container": "seed_matrix_mvn",
             "meta_bounded_padded_local": "seed_normal_loop",
+            "meta_bounded_int_index_multi": "seed_normal_loop",
+            "meta_bounded_empty_slice": "seed_normal_loop",
             "meta_materialize_subexpr": "seed_slice_reductions",
             "meta_propto_diff": "seed_normal_loop",
             "meta_for_to_while": "seed_normal_loop",
@@ -510,6 +513,14 @@ class TestFuzzStanMutations(unittest.TestCase):
 
         m_mixed, _ = fsm.meta_mixed_slice_poisoned(s_norm, random.Random(3), 9)
         self.assertTrue("[2:]" in m_mixed or "[:]" in m_mixed)
+
+        m_idx, m_idx_data = fsm.meta_bounded_int_index_multi(s_norm, random.Random(3), 10)
+        self.assertIn("fz_idxk_10[1:fz_ink_10]", m_idx)
+        self.assertEqual(m_idx_data["fz_idxk_10"][-2:], [0, 999999])
+
+        m_empty, _ = fsm.meta_bounded_empty_slice(s_norm, random.Random(3), 11)
+        self.assertIn("fz_ekeep_11[1:fz_ek_11]", m_empty)
+        self.assertIn("vector[fz_ek_11]", m_empty)
 
     def test_compare_eval_results(self):
         ok, err = fsm.compare_eval_results(1.5, [0.25, -0.5], 1.5 + 1e-12, [0.25, -0.5 - 1e-12])

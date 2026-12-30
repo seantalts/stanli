@@ -1082,6 +1082,68 @@ def mut_effectful_lp_in_loop(
     return True
 
 
+def mut_bounded_int_index_multi(
+    blk: dict[str, str], data: dict, rng: random.Random, tag: int
+) -> bool:
+    """Inject bounded/dynamic array[] int multi-index gather/scatter (incl. k==0)."""
+    if "model" not in blk:
+        return False
+    p = _pick_param_expr(blk, rng)
+    dvecs = find_data_vecs(blk, data)
+    k = fresh_name("ik", tag)
+    keep = fresh_name("keep", tag)
+    buf = fresh_name("ibuf", tag)
+    rhs = fresh_name("irhs", tag)
+    idx = fresh_name("ii", tag)
+    if dvecs:
+        vname, dim_expr, vlen = rng.choice(dvecs)
+        src_decl = ""
+        src_name = vname
+    else:
+        vlen = rng.choice([4, 5, 6])
+        dim_expr = str(vlen)
+        src_name = fresh_name("isrc", tag)
+        src_decl = f"  vector[{vlen}] {src_name} = rep_vector({p}, {vlen});\n"
+    mode = rng.choice(["gather_density", "scatter_assign", "empty_slice"])
+    if mode == "gather_density":
+        snippet = (
+            f"{{\n"
+            f"{src_decl}"
+            f"  array[{dim_expr}] int {keep} = rep_array(0, {dim_expr});\n"
+            f"  int {k} = 0;\n"
+            f"  for ({idx} in 1:{dim_expr}) {{\n"
+            f"    if ({idx} % 2 == 1 || {p} > 1e9) {{ {k} += 1; {keep}[{k}] = {idx}; }}\n"
+            f"  }}\n"
+            f"  target += normal_lpdf({src_name}[{keep}[1:{k}]] | {p}, 1.5);\n"
+            f"}}"
+        )
+    elif mode == "scatter_assign":
+        snippet = (
+            f"{{\n"
+            f"{src_decl}"
+            f"  vector[{dim_expr}] {buf} = {src_name};\n"
+            f"  vector[{dim_expr}] {rhs} = rep_vector(0.25 * {p}, {dim_expr});\n"
+            f"  array[{dim_expr}] int {keep} = rep_array(0, {dim_expr});\n"
+            f"  int {k} = ({p} > 1e9) ? 0 : min(2, {vlen});\n"
+            f"  for ({idx} in 1:{k}) {keep}[{idx}] = {idx};\n"
+            f"  {buf}[{keep}[1:{k}]] = {rhs}[1:{k}];\n"
+            f"  target += sum(square({buf}));\n"
+            f"}}"
+        )
+    else:
+        snippet = (
+            f"{{\n"
+            f"{src_decl}"
+            f"  array[{dim_expr}] int {keep} = rep_array(0, {dim_expr});\n"
+            f"  int {k} = 0;\n"
+            f"  if ({p} > 1e9) {k} = 1;\n"
+            f"  target += sum({src_name}[{keep}[1:{k}]]) + normal_lpdf({p} | 0.0, 2.0);\n"
+            f"}}"
+        )
+    _append_model(blk, snippet)
+    return True
+
+
 MutatorFn = Callable[[dict[str, str], dict, random.Random, int], bool]
 
 MUTATORS: tuple[tuple[str, MutatorFn], ...] = (
@@ -1092,6 +1154,7 @@ MUTATORS: tuple[tuple[str, MutatorFn], ...] = (
     ("runtime_slice", mut_static_slice_to_runtime_slice),
     ("bounded_container", mut_bounded_container_inject),
     ("bounded_slice_linalg", mut_bounded_slice_and_linalg),
+    ("bounded_int_index_multi", mut_bounded_int_index_multi),
     ("for_to_while", mut_for_to_while_swap),
     ("while_to_for", mut_while_to_for_swap),
     ("effectful_lp_helper", mut_inject_effectful_lp_helper),
@@ -1672,6 +1735,74 @@ def meta_while_to_for(
     return render_blocks(blk), data
 
 
+def meta_bounded_int_index_multi(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Gather via bounded array[] int keep[1:nk] with poisoned tail indices."""
+    blk = stan_source.blocks(seed_model.code)
+    if "model" not in blk or "data" not in blk:
+        return None
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    if not tvecs:
+        return None
+    _kind, vname, dim_expr, vlen = rng.choice(tvecs)
+    p = _pick_param_expr(blk, rng)
+    keep = fresh_name("idxk", tag)
+    nk = fresh_name("ink", tag)
+    idx = fresh_name("idi", tag)
+    ref = fresh_name("idref", tag)
+    got = fresh_name("idgot", tag)
+    keep_len = vlen + 2
+    keep_vals = list(range(1, vlen + 1)) + [0, 999999]
+    new_data = dict(seed_model.data)
+    new_data[keep] = keep_vals
+    _append_data(blk, f"array[{keep_len}] int {keep};")
+    snippet = (
+        f"{{\n"
+        f"  int {nk} = {dim_expr};\n"
+        f"  if (abs({p}) > 1e9 && {vlen} >= 2) {nk} = 1;\n"
+        f"  real {ref} = 0.0;\n"
+        f"  for ({idx} in 1:{dim_expr}) {ref} += {vname}[{idx}] + {p};\n"
+        f"  real {got} = sum({vname}[{keep}[1:{nk}]] + {p});\n"
+        f"  target += {got} - {ref};\n"
+        f"}}"
+    )
+    _append_model(blk, snippet)
+    return render_blocks(blk), new_data
+
+
+def meta_bounded_empty_slice(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Exercise k==0 empty slices and empty bounded array[] int with poison tails."""
+    blk = stan_source.blocks(seed_model.code)
+    if "model" not in blk or "data" not in blk:
+        return None
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    if not tvecs:
+        return None
+    _kind, vname, dim_expr, vlen = rng.choice(tvecs)
+    p = _pick_param_expr(blk, rng)
+    lo = fresh_name("elo", tag)
+    hi = fresh_name("ehi", tag)
+    ek = fresh_name("ek", tag)
+    evec = fresh_name("evec", tag)
+    ekeep = fresh_name("ekeep", tag)
+    snippet = (
+        f"{{\n"
+        f"  int {lo} = 2;\n"
+        f"  int {hi} = 1;\n"
+        f"  int {ek} = 0;\n"
+        f"  if (abs({p}) > 1e9 && {vlen} >= 2) {{ {hi} = 2; {ek} = 1; }}\n"
+        f"  vector[{ek}] {evec};\n"
+        f"  array[{dim_expr}] int {ekeep} = rep_array(0, {dim_expr});\n"
+        f"  target += sum({vname}[{lo}:{hi}]) + sum({evec}) + sum({vname}[{ekeep}[1:{ek}]]);\n"
+        f"}}"
+    )
+    _append_model(blk, snippet)
+    return render_blocks(blk), dict(seed_model.data)
+
+
 MetamorphicFn = Callable[[SeedModel, random.Random, int], Optional[tuple[str, dict]]]
 
 METAMORPHIC_MUTATORS: tuple[tuple[str, MetamorphicFn], ...] = (
@@ -1680,6 +1811,8 @@ METAMORPHIC_MUTATORS: tuple[tuple[str, MetamorphicFn], ...] = (
     ("meta_bounded_vector_container", meta_bounded_vector_container),
     ("meta_bounded_matrix_container", meta_bounded_matrix_container),
     ("meta_bounded_padded_local", meta_bounded_padded_local),
+    ("meta_bounded_int_index_multi", meta_bounded_int_index_multi),
+    ("meta_bounded_empty_slice", meta_bounded_empty_slice),
     ("meta_materialize_subexpr", meta_materialize_subexpr),
     ("meta_propto_diff", meta_propto_diff),
     ("meta_for_to_while", meta_for_to_while),
