@@ -4,6 +4,11 @@ real normal_lcdf(real y, real mu, real sigma) {
   check_finite("normal_lcdf", "Location parameter", mu);
   check_positive("normal_lcdf", "Scale parameter", sigma);
   if (any_empty()) return 0;
-  real inv_sqrt2 = 0.707106781186547524400844362104849039;
-  return std_normal_lcdf_scaled(((y - mu) / sigma) * inv_sqrt2);
+  real z;
+  if (sigma > 1e300) {
+    z = ((y - mu) / sigma) * 0.707106781186547524400844362104849039;
+  } else {
+    z = (y - mu) / (sigma * 1.414213562373095048801688724209698079);
+  }
+  return std_normal_lcdf_scaled(z);
 }
