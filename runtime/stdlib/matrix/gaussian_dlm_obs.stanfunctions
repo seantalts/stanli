@@ -519,7 +519,8 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
         real e = y[j, t] - f;
         real A = p * Q_inv;
         m += A * e;
-        C -= p * A;
+        real k = 1.0 - A * Fj;
+        C = k * C * k + A * V[j] * A;
         acc += log(Q) + e * e * Q_inv;
       }
     }
@@ -552,7 +553,14 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       real e = y[j, 1] - f;
       real A0 = p0 * Q_inv; real A1 = p1 * Q_inv;
       m0_s += A0 * e; m1_s += A1 * e;
-      c00 -= p0 * A0; c10 -= p1 * A0; c11 -= p1 * A1;
+      real k00 = 1.0 - A0 * fj0; real k01 = -A0 * fj1;
+      real k10 = -A1 * fj0; real k11 = 1.0 - A1 * fj1;
+      real kc00 = k00 * c00 + k01 * c10; real kc01 = k00 * c10 + k01 * c11;
+      real kc10 = k10 * c00 + k11 * c10; real kc11 = k10 * c10 + k11 * c11;
+      real vj = V[j];
+      c00 = kc00 * k00 + kc01 * k01 + vj * A0 * A0;
+      c10 = kc10 * k00 + kc11 * k01 + vj * A1 * A0;
+      c11 = kc10 * k10 + kc11 * k11 + vj * A1 * A1;
       acc += log(Q) + e * e * Q_inv;
     }
     for (t in 2:T) {
@@ -631,8 +639,25 @@ real gaussian_dlm_obs_lpdf(matrix y, matrix F, matrix G, vector V, matrix W,
       real e = y[j, 1] - f;
       real A0 = p0 * Q_inv; real A1 = p1 * Q_inv; real A2 = p2 * Q_inv;
       m0_s += A0 * e; m1_s += A1 * e; m2_s += A2 * e;
-      c00 -= p0 * A0; c10 -= p1 * A0; c20 -= p2 * A0;
-      c11 -= p1 * A1; c21 -= p2 * A1; c22 -= p2 * A2;
+      real k00 = 1.0 - A0 * fj0; real k01 = -A0 * fj1; real k02 = -A0 * fj2;
+      real k10 = -A1 * fj0; real k11 = 1.0 - A1 * fj1; real k12 = -A1 * fj2;
+      real k20 = -A2 * fj0; real k21 = -A2 * fj1; real k22 = 1.0 - A2 * fj2;
+      real kc00 = k00 * c00 + k01 * c10 + k02 * c20;
+      real kc01 = k00 * c10 + k01 * c11 + k02 * c21;
+      real kc02 = k00 * c20 + k01 * c21 + k02 * c22;
+      real kc10 = k10 * c00 + k11 * c10 + k12 * c20;
+      real kc11 = k10 * c10 + k11 * c11 + k12 * c21;
+      real kc12 = k10 * c20 + k11 * c21 + k12 * c22;
+      real kc20 = k20 * c00 + k21 * c10 + k22 * c20;
+      real kc21 = k20 * c10 + k21 * c11 + k22 * c21;
+      real kc22 = k20 * c20 + k21 * c21 + k22 * c22;
+      real vj = V[j];
+      c00 = kc00 * k00 + kc01 * k01 + kc02 * k02 + vj * A0 * A0;
+      c10 = kc10 * k00 + kc11 * k01 + kc12 * k02 + vj * A1 * A0;
+      c20 = kc20 * k00 + kc21 * k01 + kc22 * k02 + vj * A2 * A0;
+      c11 = kc10 * k10 + kc11 * k11 + kc12 * k12 + vj * A1 * A1;
+      c21 = kc20 * k10 + kc21 * k11 + kc22 * k12 + vj * A2 * A1;
+      c22 = kc20 * k20 + kc21 * k21 + kc22 * k22 + vj * A2 * A2;
       acc += log(Q) + e * e * Q_inv;
     }
     for (t in 2:T) {
