@@ -2064,6 +2064,150 @@ void sweep_option2_acceptance() {
                  p.data_json, p.p.target, p.p.map_idx, p.p.poison);
       }
     }
+    // 6. Overlapping slice self-assignments (both directions), nested view
+    //    overlap, and overlap + duplicate scatter indices.
+    {
+      const auto pv = pad_vec(6, 0, 6, 0.35);
+      // Forward shift: x[2:6] = x[1:5] -> [x1, x1, x2, x3, x4, x5]
+      const std::string o_fwd =
+          "parameters { vector[6] v; }\n"
+          "model {\n"
+          "  vector[6] w;\n"
+          "  w[1] = v[1];\n"
+          "  for (i in 2:6) w[i] = v[i - 1];\n"
+          "  target += sum(square(w));\n}\n";
+      const std::string t_fwd =
+          "data { int n_in; }\nparameters { vector[6] v; }\nmodel {\n" +
+          hide("n", "n_in", "v[1]") +
+          "  vector[6] x = v;\n"
+          "  x[2:n] = x[1:(n - 1)];\n"
+          "  target += sum(square(x));\n}\n";
+      run_pair("opt2__cons__overlap_assign_fwd", o_fwd, "{}", pv.oracle, t_fwd,
+               R"({"n_in":6})", pv.target, pv.map_idx, pv.poison);
+
+      // Backward shift: x[1:5] = x[2:6] -> [x2, x3, x4, x5, x6, x6]
+      const std::string o_bwd =
+          "parameters { vector[6] v; }\n"
+          "model {\n"
+          "  vector[6] w;\n"
+          "  for (i in 1:5) w[i] = v[i + 1];\n"
+          "  w[6] = v[6];\n"
+          "  target += sum(square(w));\n}\n";
+      const std::string t_bwd =
+          "data { int n_in; }\nparameters { vector[6] v; }\nmodel {\n" +
+          hide("n", "n_in", "v[1]") +
+          "  vector[6] x = v;\n"
+          "  x[1:(n - 1)] = x[2:n];\n"
+          "  target += sum(square(x));\n}\n";
+      run_pair("opt2__cons__overlap_assign_bwd", o_bwd, "{}", pv.oracle, t_bwd,
+               R"({"n_in":6})", pv.target, pv.map_idx, pv.poison);
+
+      // Overlap + duplicate indices: x[keep[1:nk]] = x[keep2[1:nk]]
+      // keep=[2,3,2], keep2=[3,2,4] -> x[2]=old x[3], x[3]=old x[2], x[2]=old
+      // x[4]
+      const std::string o_od =
+          "parameters { vector[6] v; }\n"
+          "model {\n"
+          "  vector[6] w = v;\n"
+          "  w[2] = v[4];\n"
+          "  w[3] = v[2];\n"
+          "  target += sum(square(w));\n}\n";
+      const std::string t_od =
+          "data { int nk_in; array[6] int k1; array[6] int k2; }\n"
+          "parameters { vector[6] v; }\nmodel {\n" +
+          hide("nk", "nk_in", "v[1]") +
+          "  vector[6] x = v;\n"
+          "  x[k1[1:nk]] = x[k2[1:nk]];\n"
+          "  target += sum(square(x));\n}\n";
+      run_pair("opt2__cons__overlap_dup_scatter", o_od, "{}", pv.oracle, t_od,
+               R"({"nk_in":3,"k1":[2,3,2,99,99,99],"k2":[3,2,4,99,99,99]})",
+               pv.target, pv.map_idx, pv.poison);
+
+      // Nested view overlap on bounded local vector: b = v[lo:hi]; b[1:k-1] =
+      // b[2:k]
+      const std::string o_nv =
+          "parameters { vector[4] v; }\n"
+          "model {\n"
+          "  vector[4] w = [v[2], v[3], v[4], v[4]]';\n"
+          "  target += sum(square(w));\n}\n";
+      const auto pv8 = pad_vec(8, 1, 4, 0.3);
+      run_pair("opt2__cons__nested_view_overlap", o_nv, "{}", pv8.oracle,
+               "data { int lo_in; int hi_in; }\n"
+               "parameters { vector[8] v; }\nmodel {\n" +
+                   hide("lo", "lo_in") + hide("hi", "hi_in") +
+                   "  int k = hi - lo + 1;\n"
+                   "  vector[k] b = v[lo:hi];\n"
+                   "  b[1:(k - 1)] = b[2:k];\n"
+                   "  target += sum(square(b));\n}\n",
+               R"({"lo_in":2,"hi_in":5})", pv8.target, pv8.map_idx, pv8.poison);
+    }
+
+    // 7. Rank 3 and rank 4 dynamic containers.
+    run_pair("opt2__prod__rank3_dyn",
+             "parameters { real x; }\n"
+             "model { target += 2.0 * 3.0 * 2.0 * (x * x); }\n",
+             "{}", {1.25},
+             "data { int a_in; int b_in; int c_in; }\n"
+             "parameters { real x; }\nmodel {\n" +
+                 hide("a", "a_in", "x") + hide("b", "b_in", "x") +
+                 hide("c", "c_in", "x") +
+                 "  array[a, b, c] real t;\n"
+                 "  for (i in 1:a) for (j in 1:b) for (k in 1:c)\n"
+                 "    t[i, j, k] = x;\n"
+                 "  real acc = 0.0;\n"
+                 "  for (i in 1:a) for (j in 1:b) for (k in 1:c)\n"
+                 "    acc += t[i, j, k] * t[i, j, k];\n"
+                 "  target += acc;\n}\n",
+             R"({"a_in":2,"b_in":3,"c_in":2})", {1.25}, {0}, {0});
+    run_pair("opt2__prod__rank4_dyn",
+             "parameters { real x; }\n"
+             "model { target += 2.0 * 2.0 * 2.0 * 3.0 * (x * x); }\n",
+             "{}", {0.75},
+             "data { int d1_in; int d2_in; int d3_in; int d4_in; }\n"
+             "parameters { real x; }\nmodel {\n" +
+                 hide("d1", "d1_in", "x") + hide("d2", "d2_in", "x") +
+                 hide("d3", "d3_in", "x") + hide("d4", "d4_in", "x") +
+                 "  array[d1, d2, d3, d4] real t;\n"
+                 "  for (i in 1:d1) for (j in 1:d2)\n"
+                 "    for (k in 1:d3) for (l in 1:d4) t[i, j, k, l] = x;\n"
+                 "  real acc = 0.0;\n"
+                 "  for (i in 1:d1) for (j in 1:d2)\n"
+                 "    for (k in 1:d3) for (l in 1:d4) acc += square(t[i, j, k, "
+                 "l]);\n"
+                 "  target += acc;\n}\n",
+             R"({"d1_in":2,"d2_in":2,"d3_in":2,"d4_in":3})", {0.75}, {0}, {0});
+
+    // 8. Nested while combining break / continue / return + shape changes +
+    //    early reject().
+    run_pair("opt2__cf__nested_while_bcr_shapes",
+             "parameters { real x; }\n"
+             "model { target += 1.0 * x + 2.0 * x + 4.0 * x; }\n",
+             "{}", {1.5},
+             "functions {\n"
+             "  real run_it(real x, int stop_at) {\n"
+             "    int outer = 0;\n"
+             "    real acc = 0.0;\n"
+             "    while (outer < 5) {\n"
+             "      outer += 1;\n"
+             "      if (outer == 3) continue;\n"
+             "      if (x < -100.0) reject(\"bad\");\n"
+             "      int k = outer;\n"
+             "      vector[k] v = rep_vector(x, k);\n"
+             "      int inner = 0;\n"
+             "      while (inner < k) {\n"
+             "        inner += 1;\n"
+             "        acc += v[inner];\n"
+             "        if (inner == 2 && outer == 2) break;\n"
+             "      }\n"
+             "      if (outer == stop_at) return acc;\n"
+             "    }\n"
+             "    return acc;\n"
+             "  }\n"
+             "}\n"
+             "data { int stop_in; }\n"
+             "parameters { real x; }\nmodel {\n" +
+                 hide("st", "stop_in", "x") + "  target += run_it(x, st);\n}\n",
+             R"({"stop_in":4})", {1.5}, {0}, {0});
   }
 }
 
@@ -2072,6 +2216,14 @@ void sweep_option2_acceptance() {
 int main() {
   const char* only = std::getenv("META_ONLY");
   const char* skip = std::getenv("META_SKIP");
+  const char* req_full = std::getenv("STANLI_REQUIRE_FULL_ACCEPTANCE");
+  if (req_full && req_full[0] == '1' &&
+      ((only && only[0]) || (skip && skip[0]))) {
+    std::fprintf(
+        stderr,
+        "FAIL: STANLI_REQUIRE_FULL_ACCEPTANCE=1 forbids META_ONLY/META_SKIP\n");
+    return 2;
+  }
   if ((only && only[0]) || (skip && skip[0])) {
     std::printf("[FILTERED RUN] META_ONLY='%s' META_SKIP='%s'\n",
                 only ? only : "", skip ? skip : "");

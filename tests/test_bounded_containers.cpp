@@ -1716,6 +1716,114 @@ void test_option2_acceptance() {
         },
         /*check_fd=*/true);
   });
+
+  // 7. Changing rank-3/rank-4 multidimensional shapes across repeated evals.
+  opt2_check_case("opt2__rank3_changing_shapes", [] {
+    const std::string src = R"(
+      data { int max_d; }
+      parameters { real s1; real s2; real s3; real x; }
+      model {
+        int a = (s1 > 0.5) ? 3 : ((s1 < -0.5) ? 0 : 2);
+        int b = (s2 > 0.0) ? 3 : 2;
+        int c = (s3 > 0.0) ? 2 : 1;
+        array[a, b, c] real t;
+        for (i in 1:a) for (j in 1:b) for (k in 1:c)
+          t[i, j, k] = x + 0.1 * i;
+        real acc = 0.0;
+        for (i in 1:a) for (j in 1:b) for (k in 1:c)
+          acc += t[i, j, k];
+        target += acc + 0.0 * max_d;
+      }
+    )";
+    const CompiledModel cm =
+        compile_source("opt2__rank3_changing_shapes", src, R"({"max_d":3})");
+    ir::InterpRunner runner(*cm.program.program->module, cm.program.program->ad,
+                            cm.program.program->plain_fn);
+    // Sequence: 2x3x2 -> 2x2x1 -> 0x2x1 -> 3x2x2
+    struct ShapePt {
+      std::vector<double> p;
+      int a, b, c;
+    };
+    const std::vector<ShapePt> pts = {
+        {{0.0, 1.0, 1.0, 0.5}, 2, 3, 2},
+        {{0.0, -1.0, -1.0, 0.5}, 2, 2, 1},
+        {{-1.0, -1.0, -1.0, 0.5}, 0, 2, 1},
+        {{1.0, -1.0, 1.0, 0.5}, 3, 2, 2},
+    };
+    for (const auto& pt : pts) {
+      std::vector<double> g(4, 0.0);
+      const double lp = runner.gradient(pt.p.data(), 1.0, g.data());
+      double want = 0.0;
+      for (int i = 1; i <= pt.a; ++i) want += pt.b * pt.c * (pt.p[3] + 0.1 * i);
+      check_close("opt2__rank3_changing_shapes lp", lp, want, 1e-12);
+      check_close("opt2__rank3_changing_shapes gx", g[3],
+                  static_cast<double>(pt.a * pt.b * pt.c), 1e-12);
+    }
+    ++g_cases;
+  });
+
+  // 8. print() ordering/count and untaken-branch silence with dynamic slices.
+  opt2_check_case("opt2__print_ordering_and_untaken", [] {
+    const std::string src = R"(
+      data { int lo_in; int hi_in; }
+      parameters { vector[5] v; real flag; }
+      model {
+        int lo = lo_in; int hi = hi_in;
+        if (flag > 1e9) { lo = 1; hi = 2; }
+        print("A=", lo);
+        if (flag > 0.0) {
+          print("B=", sum(v[lo:hi]));
+        } else {
+          print("NEVER=", sum(v[lo:hi]));
+        }
+        print("C=", hi);
+        target += sum(v[lo:hi]);
+      }
+    )";
+    const CompiledModel cm = compile_source("opt2__print_dyn_slice", src,
+                                            R"({"lo_in":2,"hi_in":4})");
+    ir::InterpRunner runner(*cm.program.program->module, cm.program.program->ad,
+                            cm.program.program->plain_fn);
+    std::string sink;
+    runner.set_print_sink(&sink);
+    const std::vector<double> p{99.0, 1.0, 2.0, 3.0, 99.0, 1.0};
+    std::vector<double> g(6, 0.0);
+    const double lp = runner.gradient(p.data(), 1.0, g.data());
+    check_close("opt2__print_dyn_slice lp", lp, 6.0, 1e-12);
+    const size_t pa = sink.find("A=2");
+    const size_t pb = sink.find("B=6");
+    const size_t pc = sink.find("C=4");
+    expect_true("opt2__print_dyn_slice saw A,B,C in order",
+                pa != std::string::npos && pb != std::string::npos &&
+                    pc != std::string::npos && pa < pb && pb < pc);
+    expect_true("opt2__print_dyn_slice untaken silent",
+                sink.find("NEVER=") == std::string::npos);
+    ++g_cases;
+  });
+
+  // 9. Early reject() inside nested while with shape change.
+  opt2_check_case("opt2__nested_while_early_reject", [] {
+    const std::string src = R"(
+      parameters { real x; }
+      model {
+        int i = 0;
+        real acc = 0.0;
+        while (i < 4) {
+          i += 1;
+          int k = i;
+          vector[k] v = rep_vector(x, k);
+          if (i == 2 && x < 0.0) reject("reject: early_neg");
+          acc += sum(v);
+        }
+        target += acc;
+      }
+    )";
+    check_throws("opt2__nested_while_early_reject", src, "{}", {-1.0});
+    check_eval(
+        "opt2__nested_while_no_reject", src, "{}", {1.0}, [](const Eval& e) {
+          check_close("opt2__nested_while_no_reject lp", e.lp, 10.0, 1e-12);
+        });
+  });
 }
 
 }  // namespace
@@ -1723,6 +1831,14 @@ void test_option2_acceptance() {
 int main() {
   const char* only = std::getenv("BOUNDED_ONLY");
   const char* skip = std::getenv("BOUNDED_SKIP");
+  const char* req_full = std::getenv("STANLI_REQUIRE_FULL_ACCEPTANCE");
+  if (req_full && req_full[0] == '1' &&
+      ((only && only[0]) || (skip && skip[0]))) {
+    std::fprintf(stderr,
+                 "FAIL: STANLI_REQUIRE_FULL_ACCEPTANCE=1 forbids "
+                 "BOUNDED_ONLY/BOUNDED_SKIP\n");
+    return 2;
+  }
   if ((only && only[0]) || (skip && skip[0])) {
     std::printf("[FILTERED RUN] BOUNDED_ONLY='%s' BOUNDED_SKIP='%s'\n",
                 only ? only : "", skip ? skip : "");

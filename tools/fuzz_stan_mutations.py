@@ -1112,7 +1112,7 @@ def mut_bounded_int_index_multi(
             f"  array[{dim_expr}] int {keep} = rep_array(0, {dim_expr});\n"
             f"  int {k} = 0;\n"
             f"  for ({idx} in 1:{dim_expr}) {{\n"
-            f"    if ({idx} % 2 == 1 || {p} > 1e9) {{ {k} += 1; {keep}[{k}] = {idx}; }}\n"
+            f"    if ({idx} % 2 == 1 || {p} > 0.0) {{ {k} += 1; {keep}[{k}] = {idx}; }}\n"
             f"  }}\n"
             f"  target += normal_lpdf({src_name}[{keep}[1:{k}]] | {p}, 1.5);\n"
             f"}}"
@@ -1124,7 +1124,7 @@ def mut_bounded_int_index_multi(
             f"  vector[{dim_expr}] {buf} = {src_name};\n"
             f"  vector[{dim_expr}] {rhs} = rep_vector(0.25 * {p}, {dim_expr});\n"
             f"  array[{dim_expr}] int {keep} = rep_array(0, {dim_expr});\n"
-            f"  int {k} = ({p} > 1e9) ? 0 : min(2, {vlen});\n"
+            f"  int {k} = ({p} > 0.0) ? 0 : min(2, {vlen});\n"
             f"  for ({idx} in 1:{k}) {keep}[{idx}] = {idx};\n"
             f"  {buf}[{keep}[1:{k}]] = {rhs}[1:{k}];\n"
             f"  target += sum(square({buf}));\n"
@@ -1136,7 +1136,7 @@ def mut_bounded_int_index_multi(
             f"{src_decl}"
             f"  array[{dim_expr}] int {keep} = rep_array(0, {dim_expr});\n"
             f"  int {k} = 0;\n"
-            f"  if ({p} > 1e9) {k} = 1;\n"
+            f"  if ({p} > 0.0) {{ {k} = 1; {keep}[1] = 1; }}\n"
             f"  target += sum({src_name}[{keep}[1:{k}]]) + normal_lpdf({p} | 0.0, 2.0);\n"
             f"}}"
         )
@@ -1459,34 +1459,32 @@ def meta_bounded_padded_local(
     idx = fresh_name("bi", tag)
     ref = fresh_name("bref", tag)
     expr = fresh_name("bexp", tag)
-    sent_init = ";\n  ".join(
-        f"{buf}[{dim_expr} + {j + 1}] = {POISON_SENTINELS[(tag + j) % len(POISON_SENTINELS)]}"
-        for j in range(pad_r)
-    )
     mode = rng.choice(["sum", "mean", "normal_lpdf"])
     if mode == "sum":
         expr_rhs = f"sum({buf}[{lo}:{hi}] + {p})"
         loop_acc = f"{ref} += {vname}[{idx}] + {p};"
     elif mode == "mean":
         expr_rhs = f"mean({buf}[{lo}:{hi}] + {p})"
-        loop_acc = f"{ref} += ({vname}[{idx}] + {p}) / ({dim_expr} * 1.0);"
+        loop_acc = f"{ref} += ({vname}[{idx}] + {p}) / ({hi} * 1.0);"
     else:
         expr_rhs = f"normal_lpdf({buf}[{lo}:{hi}] | {p}, 1.5)"
         loop_acc = f"{ref} += normal_lpdf({vname}[{idx}] | {p}, 1.5);"
     snippet = (
         f"{{\n"
         f"  int {cap} = {dim_expr} + {pad_r};\n"
-        f"  if (abs({p}) > 1e9) {cap} = {dim_expr};\n"
+        f"  if (abs({p}) > 0.2) {cap} = {dim_expr};\n"
         f"  int {lo} = 1;\n"
         f"  int {hi} = {dim_expr};\n"
-        f"  if (abs({p}) > 1e9 && {vlen} >= 2) {hi} = 1;\n"
+        f"  if (abs({p}) > 0.2 && {vlen} >= 2) {hi} = 1;\n"
         f"  vector[{cap}] {buf};\n"
         f"  for ({idx} in 1:{dim_expr}) {{\n"
         f"    {buf}[{idx}] = {vname}[{idx}];\n"
         f"  }}\n"
-        f"  {sent_init};\n"
+        f"  for ({idx} in ({dim_expr} + 1):{cap}) {{\n"
+        f"    {buf}[{idx}] = {POISON_SENTINELS[tag % len(POISON_SENTINELS)]};\n"
+        f"  }}\n"
         f"  real {ref} = 0.0;\n"
-        f"  for ({idx} in 1:{dim_expr}) {{\n"
+        f"  for ({idx} in 1:{hi}) {{\n"
         f"    {loop_acc}\n"
         f"  }}\n"
         f"  real {expr} = {expr_rhs};\n"
@@ -1760,9 +1758,9 @@ def meta_bounded_int_index_multi(
     snippet = (
         f"{{\n"
         f"  int {nk} = {dim_expr};\n"
-        f"  if (abs({p}) > 1e9 && {vlen} >= 2) {nk} = 1;\n"
+        f"  if (abs({p}) > 0.2 && {vlen} >= 2) {nk} = 1;\n"
         f"  real {ref} = 0.0;\n"
-        f"  for ({idx} in 1:{dim_expr}) {ref} += {vname}[{idx}] + {p};\n"
+        f"  for ({idx} in 1:{nk}) {ref} += {vname}[{keep}[{idx}]] + {p};\n"
         f"  real {got} = sum({vname}[{keep}[1:{nk}]] + {p});\n"
         f"  target += {got} - {ref};\n"
         f"}}"
@@ -1788,19 +1786,35 @@ def meta_bounded_empty_slice(
     ek = fresh_name("ek", tag)
     evec = fresh_name("evec", tag)
     ekeep = fresh_name("ekeep", tag)
+    eref = fresh_name("eref", tag)
     snippet = (
         f"{{\n"
         f"  int {lo} = 2;\n"
         f"  int {hi} = 1;\n"
         f"  int {ek} = 0;\n"
-        f"  if (abs({p}) > 1e9 && {vlen} >= 2) {{ {hi} = 2; {ek} = 1; }}\n"
-        f"  vector[{ek}] {evec};\n"
+        f"  real {eref} = 0.0;\n"
         f"  array[{dim_expr}] int {ekeep} = rep_array(0, {dim_expr});\n"
-        f"  target += sum({vname}[{lo}:{hi}]) + sum({evec}) + sum({vname}[{ekeep}[1:{ek}]]);\n"
+        f"  if (abs({p}) > 0.2 && {vlen} >= 2) {{\n"
+        f"    {hi} = 2;\n"
+        f"    {ek} = 1;\n"
+        f"    {ekeep}[1] = 1;\n"
+        f"    {eref} = {vname}[2] + {vname}[1];\n"
+        f"  }}\n"
+        f"  vector[{ek}] {evec} = rep_vector(0.0, {ek});\n"
+        f"  target += (sum({vname}[{lo}:{hi}]) + sum({evec}) + sum({vname}[{ekeep}[1:{ek}]])) - {eref};\n"
         f"}}"
     )
     _append_model(blk, snippet)
     return render_blocks(blk), dict(seed_model.data)
+
+
+DYNAMIC_META_OPS: frozenset[str] = frozenset({
+    "meta_bounded_vector_container",
+    "meta_bounded_matrix_container",
+    "meta_bounded_padded_local",
+    "meta_bounded_int_index_multi",
+    "meta_bounded_empty_slice",
+})
 
 
 MetamorphicFn = Callable[[SeedModel, random.Random, int], Optional[tuple[str, dict]]]
@@ -2144,6 +2158,7 @@ class StanliLib:
         n_points: int = 2,
         rel_tol: float = 1e-9,
         abs_tol: float = 1e-10,
+        require_checked: bool = False,
     ) -> tuple[bool, Optional[str], int]:
         """Compare (lp, grad) of oracle and mutant at random points."""
         err_o = ctypes.create_string_buffer(2048)
@@ -2155,6 +2170,9 @@ class StanliLib:
             len(err_o),
         )
         if not mo:
+            if require_checked:
+                msg = err_o.value.decode("utf-8", errors="replace")
+                return False, f"oracle model creation failed: {msg}", 0
             return True, None, 0
         try:
             err_m = ctypes.create_string_buffer(2048)
@@ -2166,6 +2184,9 @@ class StanliLib:
                 len(err_m),
             )
             if not mm:
+                if require_checked:
+                    msg = err_m.value.decode("utf-8", errors="replace")
+                    return False, f"mutant model creation failed: {msg}", 0
                 return True, None, 0
             try:
                 p_o = int(self.lib.stanli_n_unconstrained(mo))
@@ -2177,6 +2198,8 @@ class StanliLib:
                         0,
                     )
                 if p_o <= 0:
+                    if require_checked:
+                        return False, f"oracle has zero unconstrained params ({p_o})", 0
                     return True, None, 0
                 rng = random.Random(seed)
                 checked = 0
@@ -2234,6 +2257,8 @@ class StanliLib:
                     if not ok:
                         return False, f"{detail} at theta={theta}", checked
                     checked += 1
+                if require_checked and checked == 0:
+                    return False, "zero valid points checked", 0
                 return True, None, checked
             finally:
                 self.lib.stanli_model_free(mm)
@@ -3060,22 +3085,31 @@ def _run_metamorphic_worker(
             _signal.setitimer(_signal.ITIMER_REAL, per_model_timeout)
         try:
             mode = entry.get("mode", "equiv")
-            checker = (
-                slib.check_propto_diff
-                if mode == "propto_diff"
-                else slib.check_metamorphic_pair
-            )
-            ok, reason, points = checker(
-                name,
-                oracle_mir,
-                oracle_json,
-                mutant_mir,
-                mutant_json,
-                seed=int(entry["seed"]),
-                n_points=n_points,
-                rel_tol=rel_tol,
-                abs_tol=abs_tol,
-            )
+            if mode == "propto_diff":
+                ok, reason, points = slib.check_propto_diff(
+                    name,
+                    oracle_mir,
+                    oracle_json,
+                    mutant_mir,
+                    mutant_json,
+                    seed=int(entry["seed"]),
+                    n_points=n_points,
+                    rel_tol=rel_tol,
+                    abs_tol=abs_tol,
+                )
+            else:
+                ok, reason, points = slib.check_metamorphic_pair(
+                    name,
+                    oracle_mir,
+                    oracle_json,
+                    mutant_mir,
+                    mutant_json,
+                    seed=int(entry["seed"]),
+                    n_points=n_points,
+                    rel_tol=rel_tol,
+                    abs_tol=abs_tol,
+                    require_checked=bool(entry.get("require_checked", False)),
+                )
         finally:
             if use_alarm and per_model_timeout > 0:
                 _signal.setitimer(_signal.ITIMER_REAL, 0.0)
@@ -3120,6 +3154,7 @@ def _run_metamorphic_checks_subprocess(
                 "name": name,
                 "op": op_name,
                 "mode": METAMORPHIC_MODE.get(op_name, "equiv"),
+                "require_checked": op_name in DYNAMIC_META_OPS,
                 "oracle_mir": str(o_mir_p),
                 "oracle_json": str(o_json_p),
                 "mutant_mir": str(m_mir_p),

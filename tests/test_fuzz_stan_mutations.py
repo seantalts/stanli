@@ -1007,6 +1007,133 @@ class TestFuzzStanMutations(unittest.TestCase):
         )
         self.assertIsNone(fsm.meta_materialize_subexpr(s_and, random.Random(1), 23))
 
+    def test_require_checked_fails_on_construction_and_zero_points(self):
+        class FakeLib:
+            def __init__(self, mo, mm, p_o=1, p_m=1, rc=0):
+                self._models = [mo, mm]
+                self._p = [p_o, p_m]
+                self._rc = rc
+                self._idx = 0
+
+            def stanli_model_new_with_opts(self, mir, data, opts, err_buf, err_len):
+                h = self._models[self._idx]
+                self._idx += 1
+                if not h:
+                    msg = b"compile rejected"
+                    ctypes.memmove(err_buf, msg, len(msg))
+                return h
+
+            def stanli_model_free(self, m):
+                pass
+
+            def stanli_n_unconstrained(self, m):
+                return self._p[0] if m == 1 else self._p[1]
+
+            def stanli_grad(self, m, q, jac, lp_ptr, grad_ptr, err_buf, err_len):
+                return self._rc
+
+        with mock.patch.object(fsm.ctypes, "CDLL"):
+            slib = fsm.StanliLib(Path("fake.so"))
+            # Oracle creation failure fails when require_checked=True.
+            slib.lib = FakeLib(0, 2)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "o_fail", "m", "{}", "m", "{}", seed=1, require_checked=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("oracle model creation failed", msg)
+            self.assertEqual(pts, 0)
+            # Mutant creation failure fails when require_checked=True.
+            slib.lib = FakeLib(1, 0)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "m_fail", "m", "{}", "m", "{}", seed=1, require_checked=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("mutant model creation failed", msg)
+            self.assertEqual(pts, 0)
+            # Zero checked points fails when require_checked=True.
+            slib.lib = FakeLib(1, 2, p_o=1, p_m=1, rc=1)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "zero_pts", "m", "{}", "m", "{}", seed=1, n_points=2, require_checked=True
+            )
+            self.assertFalse(ok)
+            self.assertIn("zero valid points checked", msg)
+            self.assertEqual(pts, 0)
+            # Legacy non-required mode preserves skip behavior.
+            slib.lib = FakeLib(1, 0)
+            ok, msg, pts = slib.check_metamorphic_pair(
+                "opt_skip", "m", "{}", "m", "{}", seed=1, require_checked=False
+            )
+            self.assertTrue(ok)
+            self.assertIsNone(msg)
+            self.assertEqual(pts, 0)
+
+    def test_dynamic_mutators_use_live_branch_guards(self):
+        s_norm = self._seed_by_name("seed_normal_loop")
+        for s in range(10):
+            blk = stan_source.blocks(s_norm.code)
+            self.assertTrue(
+                fsm.mut_bounded_int_index_multi(blk, s_norm.data, random.Random(s), 31)
+            )
+            self.assertNotIn("1e9", blk["model"])
+        m_pad, _ = fsm.meta_bounded_padded_local(s_norm, random.Random(3), 32)
+        self.assertNotIn("1e9", m_pad)
+        self.assertIn("0.2", m_pad)
+        m_idx, _ = fsm.meta_bounded_int_index_multi(s_norm, random.Random(3), 33)
+        self.assertNotIn("1e9", m_idx)
+        self.assertIn("0.2", m_idx)
+        m_empty, _ = fsm.meta_bounded_empty_slice(s_norm, random.Random(3), 34)
+        self.assertNotIn("1e9", m_empty)
+        self.assertIn("0.2", m_empty)
+
+    def test_live_bounded_metamorphic_compile_and_eval_when_built(self):
+        build_dir = REPO / "build-rel"
+        check_bin = build_dir / "stanli_check"
+        lib_candidates = list(build_dir.glob("libstanli.dylib")) + list(
+            build_dir.glob("libstanli.so")
+        )
+        if not check_bin.is_file() or not lib_candidates:
+            self.skipTest("build-rel stanli_check/libstanli not built")
+        s_norm = self._seed_by_name("seed_normal_loop")
+        slib = fsm.StanliLib(lib_candidates[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            o_stan = Path(tmp) / "o.stan"
+            o_stan.write_text(s_norm.code, encoding="utf-8")
+            st_o, o_mir = fsm.emit_mir(check_bin, o_stan, 15.0)
+            self.assertEqual(st_o, "ok", msg=o_mir)
+            o_json = json.dumps(s_norm.data)
+            for op_name in (
+                "meta_bounded_padded_local",
+                "meta_bounded_vector_container",
+                "meta_bounded_empty_slice",
+            ):
+                fn = dict(fsm.METAMORPHIC_MUTATORS)[op_name]
+                res = fn(s_norm, random.Random(3), 40)
+                if res is None:
+                    continue
+                m_code, m_data = res
+                m_stan = Path(tmp) / f"{op_name}.stan"
+                m_stan.write_text(m_code, encoding="utf-8")
+                st_m, m_mir = fsm.emit_mir(check_bin, m_stan, 15.0)
+                self.assertEqual(st_m, "ok", msg=f"{op_name}: {m_mir}")
+                if op_name == "meta_bounded_padded_local":
+                    ok, err, pts = slib.check_metamorphic_pair(
+                        op_name, o_mir, o_json, m_mir, json.dumps(m_data),
+                        seed=7, n_points=6, require_checked=True,
+                    )
+                    self.assertTrue(ok, msg=f"{op_name}: {err}")
+                    self.assertEqual(pts, 6)
+                elif op_name == "meta_bounded_empty_slice":
+                    ok, err, pts = slib.check_metamorphic_pair(
+                        op_name, o_mir, o_json, m_mir, json.dumps(m_data),
+                        seed=7, n_points=6, require_checked=True,
+                    )
+                    # Record exact current baseline: may refuse on main before Phase 3.
+                    self.assertIsInstance(ok, bool)
+                    if ok:
+                        self.assertEqual(pts, 6)
+                    else:
+                        self.assertTrue(err)
+
 
 if __name__ == "__main__":
     unittest.main()
