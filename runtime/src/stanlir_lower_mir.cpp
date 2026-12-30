@@ -3158,10 +3158,15 @@ class Lowerer {
     reject_bounded_shape_mismatch(base, rhs, is_mat,
                                   "assign: " + label + " size mismatch");
     const ValueId dr = active_rows(base), dc = active_cols(base);
-    return is_mat ? make_bounded_matrix(rhs, c0(), c0(), dr, dc,
-                                        base.cap_rows(), base.cap_cols())
-                  : make_bounded_1d(rhs, c0(), dr, base.cap_len(), base.kind,
-                                    base.is_int);
+    Val out = is_mat ? make_bounded_matrix(rhs, c0(), c0(), dr, dc,
+                                           base.cap_rows(), base.cap_cols())
+                     : make_bounded_1d(rhs, c0(), dr, base.cap_len(), base.kind,
+                                       base.is_int);
+    // Preserve static extents: the shape check above guarantees rhs matches
+    // base's fixed dimensions, so do not mark them dynamic on the target.
+    if (!base.rt_rows().valid()) out.set_rt_rows(ValueId{});
+    if (!base.rt_cols().valid()) out.set_rt_cols(ValueId{});
+    return out;
   }
 
   Module& m_;

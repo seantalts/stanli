@@ -1238,6 +1238,96 @@ void test_bounded_rep_and_fill_constructors() {
       /*check_fd=*/false);
 }
 
+void test_bounded_to_static_whole_assign() {
+  // Assigning a bounded RHS (e.g. from which()'s w[1:(c-1)]) into a target
+  // with compile-time fixed extents checks the shape match and must preserve
+  // staticness on the target so downstream IndexMulti does not throw
+  // static-only refusals or trigger unnecessary loop unrolling.
+  const std::string static_idx_src = R"(
+    functions {
+      array[] int pick_eq(array[] int x, int y) {
+        int n = num_elements(x);
+        array[n] int w;
+        int c = 1;
+        for (i in 1:n) {
+          if (x[i] == y) {
+            w[c] = i;
+            c += 1;
+          }
+        }
+        return w[1:(c - 1)];
+      }
+    }
+    data {
+      int<lower=1> N;
+      int<lower=1> K;
+      array[N] int flag;
+      vector[N] vals;
+    }
+    parameters {
+      vector[N] beta;
+    }
+    model {
+      array[K] int idx = pick_eq(flag, 1);
+      target += dot_product(vals[idx], beta[idx]);
+    }
+  )";
+  check_eval(
+      "bounded_to_static_int_array_index_multi", static_idx_src,
+      R"({"N": 5, "K": 3, "flag": [1, 0, 1, 0, 1], "vals": [2.0, 9.0, 3.0, 8.0, 4.0]})",
+      {0.1, 0.2, 0.3, 0.4, 0.5}, [](const Eval& e) {
+        check_close("bounded_to_static_int_array_index_multi lp", e.lp,
+                    2.0 * 0.1 + 3.0 * 0.3 + 4.0 * 0.5, 1e-12);
+        check_close("bounded_to_static_int_array_index_multi g0", e.grad[0],
+                    2.0, 1e-12);
+        check_close("bounded_to_static_int_array_index_multi g1", e.grad[1],
+                    0.0, 1e-12);
+        check_close("bounded_to_static_int_array_index_multi g2", e.grad[2],
+                    3.0, 1e-12);
+        check_close("bounded_to_static_int_array_index_multi g3", e.grad[3],
+                    0.0, 1e-12);
+        check_close("bounded_to_static_int_array_index_multi g4", e.grad[4],
+                    4.0, 1e-12);
+      });
+  check_throws(
+      "bounded_to_static_int_array_mismatch", static_idx_src,
+      R"({"N": 5, "K": 2, "flag": [1, 0, 1, 0, 1], "vals": [2.0, 9.0, 3.0, 8.0, 4.0]})",
+      {0.1, 0.2, 0.3, 0.4, 0.5});
+
+  // Also cover bounded -> static vector and matrix whole assignments.
+  const std::string static_vm_src = R"(
+    data {
+      int<lower=1> N;
+      int<lower=1> K;
+      vector[N] a;
+      matrix[N, 2] M;
+    }
+    parameters {
+      real s;
+    }
+    model {
+      int m = to_int(a[1]);
+      vector[K] v = a[1:m];
+      matrix[K, 2] B = M[1:m, :];
+      target += s * (sum(v) + sum(B));
+    }
+  )";
+  check_eval(
+      "bounded_to_static_vec_mat_ok", static_vm_src,
+      R"({"N": 4, "K": 2, "a": [2.0, 3.0, 5.0, 7.0], "M": [[1, 2], [3, 4], [5, 6], [7, 8]]})",
+      {1.5}, [](const Eval& e) {
+        const double want_s = (2.0 + 3.0) + (1.0 + 2.0 + 3.0 + 4.0);
+        check_close("bounded_to_static_vec_mat_ok lp", e.lp, 1.5 * want_s,
+                    1e-12);
+        check_close("bounded_to_static_vec_mat_ok g0", e.grad[0], want_s,
+                    1e-12);
+      });
+  check_throws(
+      "bounded_to_static_vec_mat_mismatch", static_vm_src,
+      R"({"N": 4, "K": 3, "a": [2.0, 3.0, 5.0, 7.0], "M": [[1, 2], [3, 4], [5, 6], [7, 8]]})",
+      {1.5});
+}
+
 }  // namespace
 
 int main() {
@@ -1249,6 +1339,7 @@ int main() {
   test_bounded_r2_regressions();
   test_bounded_r3_regressions();
   test_bounded_rep_and_fill_constructors();
+  test_bounded_to_static_whole_assign();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }
