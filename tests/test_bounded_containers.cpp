@@ -2317,7 +2317,8 @@ void test_option2_acceptance() {
                     "segment:");
   });
 
-  // 20. v0.35 parity ops: empty (k=0), block/sub_row/sub_col, and domain checks.
+  // 20. v0.35 parity ops: empty (k=0), block/sub_row/sub_col, and domain
+  // checks.
   opt2_check_case("opt2__v035_parity_ops_edges_and_checks", [] {
     const std::string empty_src = R"(
       data { int k; }
@@ -2434,12 +2435,12 @@ void test_option2_acceptance() {
     )",
                R"({"k": 2, "y": 2})", {1000.0, 0.0, 1.0, 2.0, 3.0, 0.0},
                [](const Eval& e) {
-                 const double want =
-                     std::log(-std::expm1(-1.0)) - 999.0;
+                 const double want = std::log(-std::expm1(-1.0)) - 999.0;
                  check_close("r1_ol_extreme_eta lp", e.lp, want, 1e-9);
                  check_close("r1_ol_extreme_eta deta", e.grad[0], -1.0, 1e-9);
                });
-    // R1 P2 #6: ordered_logistic K==1 (0 cutpoints) -> 0.0; empty cat_logit -> 0.0.
+    // R1 P2 #6: ordered_logistic K==1 (0 cutpoints) -> 0.0; empty cat_logit ->
+    // 0.0.
     check_eval("r1_ol_k1_zero_cuts", R"(
       data { int k; }
       parameters { real eta; vector[2] c; real fk; }
@@ -2480,7 +2481,8 @@ void test_option2_acceptance() {
       }
     )",
                  R"({"k": 3})", {0.0, 0.0, 0.0, 1.0, 2.0, 0.0});
-    // R1 P1 #2: gp_exp_quad_cov diagonal == sigma^2 for tiny length_scale=1e-200.
+    // R1 P1 #2: gp_exp_quad_cov diagonal == sigma^2 for tiny
+    // length_scale=1e-200.
     check_eval("r1_gp_tiny_ls", R"(
       data { int k; }
       parameters { vector[3] x; real sigma; real fk; }
@@ -2536,7 +2538,8 @@ void test_option2_acceptance() {
       }
     )",
                  R"({"k": 0})", {0.1, 0.2, -1.0, 0.0});
-    // R1 P2 #11: block zero-extent lower endpoint i=1, nrows=0 -> i+nrows-1=0 rejected.
+    // R1 P2 #11: block zero-extent lower endpoint i=1, nrows=0 -> i+nrows-1=0
+    // rejected.
     check_throws("r1_block_zero_ext_i1", R"(
       data { int k; }
       parameters { matrix[4, 4] M; real fk; }
@@ -2561,7 +2564,8 @@ void test_option2_acceptance() {
       }
     )",
                  R"({"k": 1})", {1.0, 0.0});
-    // R1 P2 #12: norm2([0, 0]) gives primal 0.0 and NaN grad (matches Stan Math).
+    // R1 P2 #12: norm2([0, 0]) gives primal 0.0 and NaN grad (matches Stan
+    // Math).
     {
       const std::string n2_src = R"(
         data { int k; }

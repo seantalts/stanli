@@ -11318,10 +11318,9 @@ bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
             sl->slice == BuiltinSlice::RepRowVector ||
             sl->slice == BuiltinSlice::RepMatrix ||
             sl->slice == BuiltinSlice::RepArray ||
-            (include_1d_slices &&
-             (sl->slice == BuiltinSlice::Head ||
-              sl->slice == BuiltinSlice::Tail ||
-              sl->slice == BuiltinSlice::Segment))) {
+            (include_1d_slices && (sl->slice == BuiltinSlice::Head ||
+                                   sl->slice == BuiltinSlice::Tail ||
+                                   sl->slice == BuiltinSlice::Segment))) {
           for (size_t k = 1; k < a.args.size(); ++k)
             if (!is_known_int(a.args[k])) return true;
         }
@@ -12112,10 +12111,10 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
   bool any_dyn = false;
   vector<Val> args = eval_args_checked_dyn(e, &any_dyn);
   if (!any_dyn) return fallthrough_with_pre_eval(e, std::move(args));
-  const bool keep_int =
-      kind == DL::Reverse || kind == DL::CumSum || kind == DL::SortAsc ||
-      kind == DL::SortDesc || kind == DL::Block || kind == DL::SubRow ||
-      kind == DL::SubCol;
+  const bool keep_int = kind == DL::Reverse || kind == DL::CumSum ||
+                        kind == DL::SortAsc || kind == DL::SortDesc ||
+                        kind == DL::Block || kind == DL::SubRow ||
+                        kind == DL::SubCol;
   if (!keep_int) {
     for (Val& v : args) v = to_real(v);
   }
@@ -12129,8 +12128,8 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                             DynInitKind::Zero);
     out.v = bounded_mat_2d_loop(
         b_, out.v, c, c, [&](ValueId i, ValueId j, ValueId acc) {
-          const ValueId s =
-              bounded_1d_loop(b_, b_.constant(0.0), r, [&](ValueId k, ValueId p) {
+          const ValueId s = bounded_1d_loop(
+              b_, b_.constant(0.0), r, [&](ValueId k, ValueId p) {
                 return b_.binary(
                     BinaryOp::Add, p,
                     b_.binary(BinaryOp::Mul, b_.dyn_load(A.v, {k, i}),
@@ -12147,8 +12146,8 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                             DynInitKind::Zero);
     out.v = bounded_mat_2d_loop(
         b_, out.v, r, r, [&](ValueId i, ValueId j, ValueId acc) {
-          const ValueId s =
-              bounded_1d_loop(b_, b_.constant(0.0), c, [&](ValueId k, ValueId p) {
+          const ValueId s = bounded_1d_loop(
+              b_, b_.constant(0.0), c, [&](ValueId k, ValueId p) {
                 return b_.binary(
                     BinaryOp::Add, p,
                     b_.binary(BinaryOp::Mul, b_.dyn_load(A.v, {i, k}),
@@ -12164,17 +12163,15 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     if (args[1].kind == ViewKind::Matrix) {
       const Val M = to_dyn(args[1], 2, Elem::F64);
       const ValueId r = b_.dyn_dim(M.v, 0), c = b_.dyn_dim(M.v, 1);
-      reject_if_args(b_, b_.cmp(CmpOp::Ne, n, r),
-                     MessageError::InvalidArgument,
+      reject_if_args(b_, b_.cmp(CmpOp::Ne, n, r), MessageError::InvalidArgument,
                      {"diag_pre_multiply: dimensions must match"});
       Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {r, c}, false,
                               DynInitKind::Zero);
       out.v = bounded_mat_2d_loop(
           b_, out.v, r, c, [&](ValueId i, ValueId j, ValueId acc) {
-            return b_.dyn_store(
-                acc, {i, j},
-                b_.binary(BinaryOp::Mul, b_.dyn_load(v.v, {i}),
-                          b_.dyn_load(M.v, {i, j})));
+            return b_.dyn_store(acc, {i, j},
+                                b_.binary(BinaryOp::Mul, b_.dyn_load(v.v, {i}),
+                                          b_.dyn_load(M.v, {i, j})));
           });
       return out;
     }
@@ -12185,10 +12182,9 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     Val out = dyn_alloc_val(args[1].kind, ViewKind::Flat, {n}, false,
                             DynInitKind::Zero);
     out.v = bounded_1d_loop(b_, out.v, n, [&](ValueId i, ValueId acc) {
-      return b_.dyn_store(
-          acc, {i},
-          b_.binary(BinaryOp::Mul, b_.dyn_load(v.v, {i}),
-                    b_.dyn_load(M.v, {i})));
+      return b_.dyn_store(acc, {i},
+                          b_.binary(BinaryOp::Mul, b_.dyn_load(v.v, {i}),
+                                    b_.dyn_load(M.v, {i})));
     });
     return out;
   }
@@ -12246,9 +12242,8 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
               c0(), i32_sub1(b_, n), {out.v, zero_v},
               [&](ValueId i, const vector<ValueId>& cur) -> vector<ValueId> {
                 const ValueId el = b_.dyn_load(a.v, {i});
-                const ValueId next =
-                    b_.binary(is_int ? BinaryOp::IAdd : BinaryOp::Add, cur[1],
-                              el);
+                const ValueId next = b_.binary(
+                    is_int ? BinaryOp::IAdd : BinaryOp::Add, cur[1], el);
                 return {b_.dyn_store(cur[0], {i}, next), next};
               });
           return {st[0], st[1]};
@@ -12264,10 +12259,9 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
         b_, b_.cmp(CmpOp::Gt, n, c0()),
         [&]() {
           const ValueId x0 = b_.dyn_load(x.v, {c0()});
-          return bounded_1d_loop(
-              b_, x0, n, [&](ValueId i, ValueId acc) {
-                return b_.binary(BinaryOp::Fmax, acc, b_.dyn_load(x.v, {i}));
-              });
+          return bounded_1d_loop(b_, x0, n, [&](ValueId i, ValueId acc) {
+            return b_.binary(BinaryOp::Fmax, acc, b_.dyn_load(x.v, {i}));
+          });
         },
         [&]() { return b_.constant(0.0); });
     const ValueId sum_exp =
@@ -12312,10 +12306,10 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     out.v = bounded_1d_loop(b_, out.v, n, [&](ValueId i, ValueId acc) {
       const ValueId el = b_.dyn_load(a.v, {i});
       if (!is_int) {
-        reject_if_args(b_, b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Eq, el, el)),
-                       MessageError::Domain,
-                       {string(sfnm) + ": element is ", ", but must not be nan"},
-                       {el});
+        reject_if_args(
+            b_, b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Eq, el, el)),
+            MessageError::Domain,
+            {string(sfnm) + ": element is ", ", but must not be nan"}, {el});
       }
       return b_.dyn_store(acc, {i}, el);
     });
@@ -12414,12 +12408,12 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                     [&]() {
                       const ValueId inv_2r2 =
                           b_.binary(BinaryOp::Div, b_.constant(-0.5), rho2);
-                      const ValueId d = b_.binary(BinaryOp::Sub,
-                                                  b_.dyn_load(x.v, {i}),
-                                                  b_.dyn_load(x.v, {j}));
-                      const ValueId arg = b_.binary(
-                          BinaryOp::Mul, inv_2r2,
-                          b_.binary(BinaryOp::Mul, d, d));
+                      const ValueId d =
+                          b_.binary(BinaryOp::Sub, b_.dyn_load(x.v, {i}),
+                                    b_.dyn_load(x.v, {j}));
+                      const ValueId arg =
+                          b_.binary(BinaryOp::Mul, inv_2r2,
+                                    b_.binary(BinaryOp::Mul, d, d));
                       return if_one(
                           b_, b_.cmp(CmpOp::Lt, arg, b_.constant(-746.0)),
                           [&]() { return b_.constant(0.0); },
@@ -12455,16 +12449,14 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     const ValueId ri = i32_sub1(b_, i0), ci = i32_sub1(b_, j0);
     const ValueId r_end = i32_add(b_, ri, nr);
     const ValueId c_end = i32_add(b_, ci, nc);
-    reject_if_args(
-        b_,
-        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, r_end, c1()),
-                  b_.cmp(CmpOp::Gt, r_end, r)),
-        MessageError::OutOfRange, {"block: i+nrows-1 out of range"});
-    reject_if_args(
-        b_,
-        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, c_end, c1()),
-                  b_.cmp(CmpOp::Gt, c_end, c)),
-        MessageError::OutOfRange, {"block: j+ncols-1 out of range"});
+    reject_if_args(b_,
+                   b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, r_end, c1()),
+                             b_.cmp(CmpOp::Gt, r_end, r)),
+                   MessageError::OutOfRange, {"block: i+nrows-1 out of range"});
+    reject_if_args(b_,
+                   b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, c_end, c1()),
+                             b_.cmp(CmpOp::Gt, c_end, c)),
+                   MessageError::OutOfRange, {"block: j+ncols-1 out of range"});
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {nr, nc}, is_int,
                             DynInitKind::Zero);
     out.v = bounded_mat_2d_loop(
@@ -12482,12 +12474,12 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     const ValueId r = b_.dyn_dim(M.v, 0), c = b_.dyn_dim(M.v, 1);
     const ValueId i0 = materialize(args[1]), j0 = materialize(args[2]);
     const ValueId len = materialize(args[3]);
-    reject_if_args(b_,
-                   b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, i0, c1()),
-                             b_.cmp(CmpOp::Gt, i0, r)),
-                   MessageError::OutOfRange,
-                   {string(is_row ? "sub_row" : "sub_col") +
-                    ": row index out of range"});
+    reject_if_args(
+        b_,
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, i0, c1()),
+                  b_.cmp(CmpOp::Gt, i0, r)),
+        MessageError::OutOfRange,
+        {string(is_row ? "sub_row" : "sub_col") + ": row index out of range"});
     reject_if_args(b_,
                    b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, j0, c1()),
                              b_.cmp(CmpOp::Gt, j0, c)),
@@ -12495,21 +12487,20 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                    {string(is_row ? "sub_row" : "sub_col") +
                     ": column index out of range"});
     const ValueId ri = i32_sub1(b_, i0), ci = i32_sub1(b_, j0);
-    const ValueId rem =
-        is_row ? b_.binary(BinaryOp::ISub, c, ci) : b_.binary(BinaryOp::ISub, r, ri);
-    reject_if_args(b_,
-                   b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, len, c0()),
-                             b_.cmp(CmpOp::Gt, len, rem)),
-                   MessageError::OutOfRange,
-                   {string(is_row ? "sub_row" : "sub_col") +
-                    ": length out of range"});
+    const ValueId rem = is_row ? b_.binary(BinaryOp::ISub, c, ci)
+                               : b_.binary(BinaryOp::ISub, r, ri);
+    reject_if_args(
+        b_,
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, len, c0()),
+                  b_.cmp(CmpOp::Gt, len, rem)),
+        MessageError::OutOfRange,
+        {string(is_row ? "sub_row" : "sub_col") + ": length out of range"});
     Val out = dyn_alloc_val(is_row ? ViewKind::RowVector : ViewKind::Vector,
                             ViewKind::Flat, {len}, is_int, DynInitKind::Zero);
     out.v = bounded_1d_loop(b_, out.v, len, [&](ValueId k, ValueId acc) {
-      return b_.dyn_store(
-          acc, {k},
-          b_.dyn_load(M.v, {is_row ? ri : i32_add(b_, ri, k),
-                            is_row ? i32_add(b_, ci, k) : ci}));
+      return b_.dyn_store(acc, {k},
+                          b_.dyn_load(M.v, {is_row ? ri : i32_add(b_, ri, k),
+                                            is_row ? i32_add(b_, ci, k) : ci}));
     });
     return out;
   }
@@ -12895,24 +12886,24 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     const bool inc = !propto || autodiff(e.args[1]);
     (void)bounded_1d_loop(b_, c0(), K, [&](ValueId k, ValueId acc) {
       const ValueId bk = b_.dyn_load(beta.v, {k});
-      const ValueId bad_b = b_.unary(
-          UnaryOp::Not,
-          b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, bk), b_.constant(INFINITY)));
-      reject_if_args(
-          b_, bad_b, MessageError::Domain,
-          {dnm + ": log odds parameter is ", ", but must be finite"}, {bk});
+      const ValueId bad_b =
+          b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, bk),
+                                        b_.constant(INFINITY)));
+      reject_if_args(b_, bad_b, MessageError::Domain,
+                     {dnm + ": log odds parameter is ", ", but must be finite"},
+                     {bk});
       return acc;
     });
     const auto eval_with_beta = [&](const auto& with_lse) -> ValueId {
       return if_one(
           b_, b_.cmp(CmpOp::Gt, K, c0()),
           [&]() {
-            const ValueId mx = bounded_1d_loop(
-                b_, b_.dyn_load(beta.v, {c0()}), K,
-                [&](ValueId k, ValueId acc) {
-                  return b_.binary(BinaryOp::Fmax, acc,
-                                   b_.dyn_load(beta.v, {k}));
-                });
+            const ValueId mx =
+                bounded_1d_loop(b_, b_.dyn_load(beta.v, {c0()}), K,
+                                [&](ValueId k, ValueId acc) {
+                                  return b_.binary(BinaryOp::Fmax, acc,
+                                                   b_.dyn_load(beta.v, {k}));
+                                });
             const ValueId sum_exp = bounded_1d_loop(
                 b_, b_.constant(0.0), K, [&](ValueId k, ValueId acc) {
                   return b_.binary(
@@ -12928,9 +12919,8 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
           [&]() { return b_.constant(0.0); });
     };
     const auto check_y = [&](ValueId yi) {
-      const ValueId bad_y =
-          b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, yi, c1()),
-                    b_.cmp(CmpOp::Gt, yi, K));
+      const ValueId bad_y = b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, yi, c1()),
+                                      b_.cmp(CmpOp::Gt, yi, K));
       reject_if_args(b_, bad_y, MessageError::Domain,
                      {dnm + ": y is ", ", but must be in [1, K]"}, {yi});
     };
@@ -12939,8 +12929,8 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
       check_y(yi);
       if (!inc) return make_val(b_.constant(0.0));
       return make_val(eval_with_beta([&](ValueId lse) {
-        return b_.binary(BinaryOp::Sub,
-                         b_.dyn_load(beta.v, {i32_sub1(b_, yi)}), lse);
+        return b_.binary(BinaryOp::Sub, b_.dyn_load(beta.v, {i32_sub1(b_, yi)}),
+                         lse);
       }));
     }
     const Val y = to_dyn(evaluated[0], 1, Elem::I32);
@@ -12977,9 +12967,9 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     // Validate all cutpoints are finite and strictly ordered.
     (void)bounded_1d_loop(b_, c0(), nm_cuts, [&](ValueId k, ValueId acc) {
       const ValueId ck = b_.dyn_load(c.v, {k});
-      const ValueId bad_c = b_.unary(
-          UnaryOp::Not,
-          b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, ck), b_.constant(INFINITY)));
+      const ValueId bad_c =
+          b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, ck),
+                                        b_.constant(INFINITY)));
       reject_if_args(b_, bad_c, MessageError::Domain,
                      {dnm + ": cutpoint is ", ", but must be finite"}, {ck});
       return acc;
@@ -13010,12 +13000,11 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
       const ValueId eta_bad = b_.unary(
           UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, etai),
                                b_.constant(INFINITY)));
-      reject_if_args(
-          b_, eta_bad, MessageError::Domain,
-          {dnm + ": Location parameter is ", ", but must be finite"}, {etai});
-      const ValueId bad_y =
-          b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, yi, c1()),
-                    b_.cmp(CmpOp::Gt, yi, K));
+      reject_if_args(b_, eta_bad, MessageError::Domain,
+                     {dnm + ": Location parameter is ", ", but must be finite"},
+                     {etai});
+      const ValueId bad_y = b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, yi, c1()),
+                                      b_.cmp(CmpOp::Gt, yi, K));
       reject_if_args(b_, bad_y, MessageError::Domain,
                      {dnm + ": y is ", ", but must be in [1, K]"}, {yi});
       if (!inc) return b_.constant(0.0);
@@ -13053,10 +13042,10 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                             log1m_inv_logit(b_.binary(BinaryOp::Sub, etai, hi));
                         const ValueId log1m_exp_lohi = b_.unary(
                             UnaryOp::Log,
-                            b_.unary(UnaryOp::Neg,
-                                     b_.unary(UnaryOp::Expm1,
-                                              b_.binary(BinaryOp::Sub, lo,
-                                                        hi))));
+                            b_.unary(
+                                UnaryOp::Neg,
+                                b_.unary(UnaryOp::Expm1,
+                                         b_.binary(BinaryOp::Sub, lo, hi))));
                         return b_.binary(BinaryOp::Add,
                                          b_.binary(BinaryOp::Add, t1, t2),
                                          log1m_exp_lohi);
@@ -13286,7 +13275,8 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
       spec->vectorized_vector_args == 0 && (int)e.args.size() == spec->arity &&
       ((dnm.size() >= 4 && dnm.compare(dnm.size() - 4, 4, "_cdf") == 0) ||
        (dnm.size() >= 5 && dnm.compare(dnm.size() - 5, 5, "_ccdf") == 0));
-  if (!spec || (!is_slice_loop_density(*spec, e) && !is_cdf_prod)) return nullopt;
+  if (!spec || (!is_slice_loop_density(*spec, e) && !is_cdf_prod))
+    return nullopt;
   ValueId rt_len;
   vector<bool> is_container(evaluated.size(), false);
   vector<bool> orig_ad(evaluated.size(), false);
