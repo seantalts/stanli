@@ -1846,7 +1846,7 @@ bool verify_uncontracted_fma_match(
   const EvalOutcome contracted_opt =
       run_eval(contracted_runner, opt_cp.joint, x, run_double, seed);
   if (!check_unopt_vs_opt(contracted_opt, opt, rtol, label, unused_err, false,
-                          false, hoisted_unary_past_gather)) {
+                          false, false)) {
     return false;
   }
   Module uncontracted = *opt_cp.m;
