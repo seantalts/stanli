@@ -1696,8 +1696,7 @@ bool has_contracted_fma(const Module& m) {
   for (const Region& r : m.regions) {
     for (OpId oi : r.ops) {
       const Op op = m.op(oi);
-      if (op.kind == OpKind::Ternary &&
-          (TernaryOp)op.sub == TernaryOp::Fma &&
+      if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
           (op.aux & kFmaContracted) != 0)
         return true;
     }
@@ -1723,8 +1722,7 @@ void expand_contracted_fmas(Module& m) {
     new_ops.reserve(r.ops.size());
     for (OpId oi : r.ops) {
       const Op op = m.op(oi);
-      if (op.kind != OpKind::Ternary ||
-          (TernaryOp)op.sub != TernaryOp::Fma ||
+      if (op.kind != OpKind::Ternary || (TernaryOp)op.sub != TernaryOp::Fma ||
           (op.aux & kFmaContracted) == 0 || op.n_in != 3 || op.n_out != 1) {
         new_ops.push_back(oi);
         continue;
@@ -1833,14 +1831,11 @@ bool within_fma_cancel_bound(const EvalOutcome& unopt, const EvalOutcome& opt,
   return true;
 }
 
-bool verify_uncontracted_fma_match(const EvalOutcome& unopt,
-                                   const EvalOutcome& opt,
-                                   const CompiledProgram& opt_cp, uint32_t fn,
-                                   const std::vector<double>& x, double rtol,
-                                   bool run_double, double seed,
-                                   const std::string& label,
-                                   bool hoisted_unary_past_gather,
-                                   std::string& err_out) {
+bool verify_uncontracted_fma_match(
+    const EvalOutcome& unopt, const EvalOutcome& opt,
+    const CompiledProgram& opt_cp, uint32_t fn, const std::vector<double>& x,
+    double rtol, bool run_double, double seed, const std::string& label,
+    bool hoisted_unary_past_gather, std::string& err_out) {
   if (!has_contracted_fma(*opt_cp.m) || !within_fma_cancel_bound(unopt, opt, x))
     return false;
   std::string unused_err;
