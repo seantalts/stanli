@@ -335,6 +335,7 @@ struct FnInfo {
   // A region inside a CustomVjp's pullback: the reverse sweep copies its
   // ops (gen_custom_vjp), and the planners leave them alone.
   std::vector<uint8_t> in_pullback;
+  std::vector<uint8_t> region_has_dyn;
   std::vector<RegionId> op_region;
   std::vector<uint32_t> op_pos;
   std::vector<RegionId> regions;

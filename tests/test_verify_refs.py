@@ -1905,8 +1905,7 @@ class SchemaTest(unittest.TestCase):
     def test_every_local_model_carries_a_reference(self):
         # The replay iterates the reference file, so a model that failed to
         # record is not a failure anywhere: it is simply never run.
-        models = self._models
-        self.assertFalse(set(local_cases()) - set(models))
+        self.assertFalse(set(local_cases()) - set(self._models))
 
     def test_the_main_replay_runs_every_corpus_case(self):
         # A posteriordb case with no reference used to be left out of the

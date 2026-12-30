@@ -322,6 +322,7 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity) {
   in.region_repeated.assign(nr, 0);
   in.in_fn.assign(nr, 0);
   in.in_pullback.assign(nr, 0);
+  in.region_has_dyn.assign(nr, 0);
   in.op_region.assign(no, RegionId{});
   in.op_pos.assign(no, 0);
   const Function& fn = m.functions[fn_idx];
@@ -347,6 +348,35 @@ FnInfo analyze(const Module& m, uint32_t fn_idx, bool activity) {
       for (int k = 0; k < op.n_in; ++k)
         in.users.list[at[m.in(op, k).v]++] = {oi, k};
     }
+  }
+  // Bottom-up propagation of dynamic container/op presence (in.regions is
+  // pre-order, so reverse iteration visits children before parents).
+  for (size_t i = in.regions.size(); i-- > 0;) {
+    const RegionId r = in.regions[i];
+    const Region& reg = m.regions[r.v];
+    uint8_t d = 0;
+    for (ValueId a : reg.args) {
+      if (value_is_dyn(m, a)) {
+        d = 1;
+        break;
+      }
+    }
+    for (OpId oi : reg.ops) {
+      if (d) break;
+      const Op& op = m.op(oi);
+      if (op_has_dyn(m, op)) {
+        d = 1;
+        break;
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid() && sub.v < nr && in.region_has_dyn[sub.v]) {
+          d = 1;
+          break;
+        }
+      }
+    }
+    in.region_has_dyn[r.v] = d;
   }
   if (activity) info_activity(m, fn_idx, in);
   in.has_activity = activity;
@@ -408,6 +438,7 @@ const FnInfo& AnalysisCache::info(bool activity) {
 // Constants and integer ranges
 
 bool const_scalar(const Module& m, const FnInfo& I, ValueId v, double* x) {
+  if (value_is_dyn(m, v)) return false;
   const double* p = const_data(m, I, v);
   if (!p || len(m, v) != 1) return false;
   *x = p[0];
@@ -429,7 +460,9 @@ bool for_bounds(const Module& m, const FnInfo& I, const Op& op, int64_t* lo,
 }
 bool affine_of(const Module& m, const FnInfo& I, ValueId v, Affine* out,
                int depth) {
-  if (depth > 32 || m.type(v).elem != Elem::I32 || len(m, v) != 1) return false;
+  if (depth > 32 || value_is_dyn(m, v) || m.type(v).elem != Elem::I32 ||
+      len(m, v) != 1)
+    return false;
   double x;
   if (const_scalar(m, I, v, &x)) {
     const auto k = narrow<int32_t>(x);
@@ -618,6 +651,7 @@ namespace {
 
 // A Gather or ScatterAdd whose constant indices are all in range.
 bool gather_indices_in_range(const Module& m, const FnInfo& I, const Op& op) {
+  if (op_has_dyn(m, op)) return false;
   const ValueId idx = m.in(op, 1);
   const int64_t size =
       op.kind == OpKind::Gather ? len(m, m.in(op, 0)) : len(m, m.out(op, 0));
@@ -639,6 +673,7 @@ DerivedFacts derive_facts_unmasked(const Module& m, const FnInfo& I, ValueId v,
                                    uint8_t want, int depth) {
   constexpr double kInf = INFINITY;
   DerivedFacts r;
+  if (value_is_dyn(m, v)) return r;
   if (const double* p = const_data(m, I, v)) {
     const int64_t n = len(m, v);
     r.not_inf = true;
@@ -784,7 +819,7 @@ const double* const_or_data_ptr(const Module& m, const FnInfo& I, ValueId v,
     data = m.data_pool.data();
     data_size = (int64_t)m.data_pool.size();
   }
-  if (!data) return nullptr;
+  if (!data || value_is_dyn(m, v)) return nullptr;
   const OpId d = I.def(v);
   if (!d.valid()) return nullptr;
   const Op op = m.op(d);
@@ -796,6 +831,7 @@ const double* const_or_data_ptr(const Module& m, const FnInfo& I, ValueId v,
 namespace pass_detail {
 const ValueFacts* value_facts(const Module& m, const FnInfo& I, ValueId v,
                               const double* data, int64_t data_size) {
+  if (value_is_dyn(m, v)) return nullptr;
   auto it = I.facts.find(v.v);
   if (it == I.facts.end()) {
     ValueFacts f;
@@ -1316,9 +1352,11 @@ bool unary_prop_req(UnaryOp u, ValProp prop, ValProp* need) {
 bool extract_var_cmp_const(const Module& m, const FnInfo& I, ValueId lhs,
                            ValueId rhs, CmpOp* cmp, ValueId* x, double* c) {
   const double* cp = nullptr;
-  if (len(m, rhs) == 1 && (cp = const_data(m, I, rhs)) != nullptr) {
+  if (!value_is_dyn(m, rhs) && len(m, rhs) == 1 &&
+      (cp = const_data(m, I, rhs)) != nullptr) {
     *x = lhs;
-  } else if (len(m, lhs) == 1 && (cp = const_data(m, I, lhs)) != nullptr) {
+  } else if (!value_is_dyn(m, lhs) && len(m, lhs) == 1 &&
+             (cp = const_data(m, I, lhs)) != nullptr) {
     *x = rhs;
     *cmp = flip_cmp(*cmp);
   }
@@ -1331,8 +1369,12 @@ bool cond_implies_goal(const Module& m, const FnInfo& I, ValueId cond,
                        bool want_true, ValueId x, const Goal& g,
                        int depth = 0) {
   if (depth > 8) return false;
-  if (len(m, cond) != 1 || len(m, x) != 1) return false;
-  if (g.kind == Goal::LeVal && (!g.rhs_val.valid() || len(m, g.rhs_val) != 1))
+  if (value_is_dyn(m, cond) || value_is_dyn(m, x) || len(m, cond) != 1 ||
+      len(m, x) != 1)
+    return false;
+  if (g.kind == Goal::LeVal &&
+      (!g.rhs_val.valid() || value_is_dyn(m, g.rhs_val) ||
+       len(m, g.rhs_val) != 1))
     return false;
   if (g.kind == Goal::Neq && std::isnan(g.bound)) return false;
   const OpId d = I.def(cond);
@@ -1815,7 +1857,8 @@ bool density_kernel_always_checks(const Module& m, const Op& g) {
       (KernelCall)g.sub != KernelCall::Forward || g.aux >= m.sites.size())
     return false;
   const KernelSite& site = m.sites[g.aux];
-  if (site.out_len <= 0 || g.n_out < 1 || len(m, m.out(g, 0)) <= 0)
+  if (op_has_dyn(m, g) || site.out_len <= 0 || g.n_out < 1 ||
+      len(m, m.out(g, 0)) <= 0)
     return false;
   for (int k = 0; k < site.n_in; ++k) {
     if (k >= (int)site.in_len.size() || site.in_len[(size_t)k] <= 0)
@@ -1834,7 +1877,9 @@ bool density_kernel_always_checks(const Module& m, const Op& g) {
 // Extract/Gather of that operand).
 bool call_kernel_implies_goal(const Module& m, const FnInfo& I, const Op& g,
                               ValueId x, const Goal& goal) {
-  if (!density_kernel_always_checks(m, g)) return false;
+  if (op_has_dyn(m, g) || value_is_dyn(m, x) ||
+      !density_kernel_always_checks(m, g))
+    return false;
   if (goal.kind == Goal::Bound && !goal.is_lower) return false;
   enum : uint8_t {
     kNone = 0,
@@ -2338,7 +2383,6 @@ bool op_can_ever_throw(const Module& m, const Op& op) {
 
 int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
                    PassStats* st) {
-  if (has_dyn_types(m, fn_idx)) return 0;
   const FnInfo& I = C.info(false);
   vector<uint8_t> drop(m.num_ops(), 0);
   vector<std::pair<OpId, OpId>> const_replace;
@@ -2346,6 +2390,7 @@ int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
   int changed = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
+    if (op_has_dyn(m, op)) continue;
     DomainBound dom[2];
     if (domain_of(op, dom) > 0 || is_lchoose_kernel(m, op)) {
       // The checked Log1p has an unchecked form; the other ops keep checking
@@ -3074,7 +3119,8 @@ int rewrite_scaled_mnc(Module& m, uint32_t fn_idx, const PassOptions& opt,
 
     auto try_rewrite = [&](OpId oi) -> bool {
       const Op op = m.op(oi);
-      if (!is_fwd_kernel_call(m, op, OP_MULTI_NORMAL_CHOL_LPDF, 3, 1))
+      if (op_has_dyn(m, op) ||
+          !is_fwd_kernel_call(m, op, OP_MULTI_NORMAL_CHOL_LPDF, 3, 1))
         return false;
       const KernelSite old_site = m.sites[op.aux];
       const DensityMode dm = DensityMode::of(old_site.variant);
@@ -3378,7 +3424,7 @@ PassStats run_stanlir_passes_cached(Module& m, uint32_t fn_idx,
                                     AnalysisCache& C, const PassOptions& opt) {
   PassStats st;
   const FunctionRole role = m.functions.at(fn_idx).role;
-  if (is_post_ad_role(role) || has_dyn_types(m, fn_idx)) return st;
+  if (is_post_ad_role(role)) return st;
   const auto check = [&](const char* pass_name) {
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
   };
@@ -3524,6 +3570,7 @@ PassStats run_stanlir_passes_cached(Module& m, uint32_t fn_idx,
     // entries finite) before omitting kMatTriNeedsCheck; value_never_inf does
     // not exclude NaN (e.g. Sin(NaN) or InvLogit(NaN)).
     const auto const_all_finite = [&](ValueId v) -> bool {
+      if (value_is_dyn(m, v)) return false;
       const int64_t n = len(m, v);
       const double* p = const_pool_ptr(v, n);
       if (!p) return false;
@@ -3554,6 +3601,7 @@ PassStats run_stanlir_passes_cached(Module& m, uint32_t fn_idx,
     };
     for (OpId oi : info.ops) {
       const Op op = m.op(oi);
+      if (op_has_dyn(m, op)) continue;
       if (op.kind == OpKind::Const && op.n_out == 1) {
         const ValueId v = m.out(op, 0);
         const int64_t n = square_dim(v);

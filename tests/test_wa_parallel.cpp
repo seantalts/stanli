@@ -474,8 +474,7 @@ void test_errors(const std::vector<Fixture>& fixtures) {
   if (!lp || !wa || !both) return;
   const int before = live_threads();
   const std::string lp_message =
-      "log_prob cannot be compiled: an extent or index is not an integer known "
-      "at compile time";
+      "log_prob cannot be compiled: cholesky_decompose: needs a square matrix";
 
   // log_prob fails; write_array lowers cleanly beside it.
   same_thrown_both_ways(*lp, "log_prob error", lp_message);

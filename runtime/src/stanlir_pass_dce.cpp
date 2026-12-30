@@ -532,7 +532,6 @@ int64_t compact_pool(Module& m) {
 namespace pass_detail {
 int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
                     PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   for (int round = 0; round < 8; ++round) {
     int changed = C.changed(fold_control(m, fn_idx, C, stats));
@@ -551,7 +550,6 @@ int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
 }  // namespace pass_detail
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return;
   // One set of analyses serves each pass until one changes the IR.
   AnalysisCache C(m, fn_idx);
   dce_and_cleanup(m, fn_idx, C, stats);

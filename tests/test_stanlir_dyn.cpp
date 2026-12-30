@@ -740,6 +740,66 @@ void suite_verify(EvidenceReporter& rep) {
     expect_valid(rep, m, IrStage::PostAD,
                  "valid multi-result LIFO DynVal tape pair");
   }
+  {
+    // Defined-but-out-of-scope operand 1 (seed) on static AdjAccum::Whole in
+    // joint FwdBwd must exercise is_unused_primal_operand() and fail dominance.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Mul, x, x));
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, opt);
+    b.set_region(m.functions[ad.fwdbwd_fn].body);
+    ValueId oos_seed;
+    (void)b.for_loop(b.constant_i32(0), b.constant_i32(0), {},
+                     [&](ValueId, const std::vector<ValueId>&) {
+                       oos_seed = b.binary(BinaryOp::Add, x, b.constant(1.0));
+                       return std::vector<ValueId>{};
+                     });
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::Whole),
+           {x, oos_seed}, {});
+    VerifyError err;
+    const bool rejected =
+        !verify_module(m, IrStage::PostAD, &err, "whole oos seed");
+    rep.record_check(
+        rejected && err.message.find("SSA dominance violation in FwdBwd") !=
+                        std::string::npos,
+        "out-of-scope static AdjAccum::Whole seed rejected by FwdBwd "
+        "dominance");
+  }
+  {
+    // Defined-but-out-of-scope operand 1 (condition) on static
+    // AdjAccum::SelectRoute in joint FwdBwd must exercise
+    // is_unused_primal_operand() and fail dominance.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    b.target_add(b.binary(BinaryOp::Mul, x, x));
+    AdOptions opt;
+    opt.joint = true;
+    const AdResult ad = build_reverse_ad(m, fn, opt);
+    b.set_region(m.functions[ad.fwdbwd_fn].body);
+    ValueId oos_cond;
+    (void)b.for_loop(b.constant_i32(0), b.constant_i32(0), {},
+                     [&](ValueId, const std::vector<ValueId>&) {
+                       oos_cond = b.cmp(CmpOp::Gt, x, b.constant(0.0));
+                       return std::vector<ValueId>{};
+                     });
+    const ValueId seed = b.constant(1.0);
+    b.emit(OpKind::AdjAccum, static_cast<uint16_t>(AdjMode::SelectRoute),
+           {x, oos_cond, seed}, {});
+    VerifyError err;
+    const bool rejected =
+        !verify_module(m, IrStage::PostAD, &err, "selroute oos cond");
+    rep.record_check(
+        rejected && err.message.find("SSA dominance violation in FwdBwd") !=
+                        std::string::npos,
+        "out-of-scope static AdjAccum::SelectRoute cond rejected by FwdBwd "
+        "dominance");
+  }
   rep.end_case();
 }
 

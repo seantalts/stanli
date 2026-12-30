@@ -87,11 +87,11 @@ constexpr double kI32Min = (double)std::numeric_limits<int32_t>::min();
 constexpr double kI32Max = (double)std::numeric_limits<int32_t>::max();
 
 bool is_f64_vec(const Type& t, int64_t exact_n = -1) {
-  return t.elem == Elem::F64 && t.rank == 1 && t.size() >= 1 &&
+  return !t.is_dyn() && t.elem == Elem::F64 && t.rank == 1 && t.size() >= 1 &&
          (exact_n < 0 || t.size() == exact_n);
 }
 bool is_f64_scalar(const Type& t) {
-  return t.elem == Elem::F64 && t.rank == 0 && t.size() == 1;
+  return !t.is_dyn() && t.elem == Elem::F64 && t.rank == 0 && t.size() == 1;
 }
 bool sroa_type(const Type& t) {
   return is_f64_vec(t) && t.size() <= kSroaMaxLen;
@@ -2205,7 +2205,6 @@ STANLI_SROA_COLD int scalarize_short_concats(
 int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
                                             const PassOptions& opt,
                                             int64_t min_k) {
-  if (has_dyn_types(m, fn_idx)) return 0;
   AnalysisCache C(m, fn_idx);
   return lower_local_short_lse_loops(m, fn_idx, C, opt, min_k);
 }
@@ -2213,8 +2212,7 @@ int pass_detail_lower_local_short_lse_loops(Module& m, uint32_t fn_idx,
 namespace pass_detail {
 int sroa_small_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C,
                        const PassOptions& opt) {
-  if (is_post_ad_role(m.functions.at(fn_idx).role) || has_dyn_types(m, fn_idx))
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   int done = 0;
   vector<std::pair<int64_t, ValueId>> guards;
   vector<OpId> guard_ops;
@@ -2223,7 +2221,9 @@ int sroa_small_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C,
     std::optional<Web> web;
     for (OpId li : I.ops) {
       const Op op = m.op(li);
-      if (!is_slot_for(m, op) || I.in_pullback[I.op_region[li.v].v]) continue;
+      if (!is_slot_for(m, op) || I.in_pullback[I.op_region[li.v].v] ||
+          op_tree_has_dyn(m, op, I.region_has_dyn))
+        continue;
       for (int s = 0; s < op.n_out && !web; ++s) web = find_web(m, I, li, s);
       if (web) break;
     }
@@ -2265,7 +2265,6 @@ int sroa_small_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C,
 
 int pass_sroa_small_vectors(Module& m, uint32_t fn_idx,
                             const PassOptions& opt) {
-  if (has_dyn_types(m, fn_idx)) return 0;
   AnalysisCache C(m, fn_idx);
   return pass_detail::sroa_small_vectors(m, fn_idx, C, opt);
 }

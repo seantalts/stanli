@@ -718,12 +718,11 @@ class Inliner {
 
 int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
-  if (is_post_ad_role(m.functions.at(fn_idx).role) || has_dyn_types(m, fn_idx))
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   bool any = false;
   pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);
-    if (op.kind == OpKind::CallKernel &&
+    if (!op_has_dyn(m, op) && op.kind == OpKind::CallKernel &&
         shape_for_opcode(m.site(op.site_id()).opcode).has_value())
       any = true;
   });

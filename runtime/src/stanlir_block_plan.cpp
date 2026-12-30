@@ -736,6 +736,10 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
   if (body.args.size() != (size_t)nc + 1 || body.ops.empty()) return false;
   const Op y = m.op(body.ops.back());
   if (y.kind != OpKind::Yield || y.n_in != nc) return false;
+  for (int k = 0; k < nc; ++k)
+    if (m.types[m.out(loop, k).v].is_dyn() ||
+        m.types[m.in(loop, 2 + k).v].is_dyn())
+      return false;
   // The body's own definitions and uses (If arms included).
   ValMap<OpId> def;
   ValMap<std::vector<OpId>> uses;
@@ -758,7 +762,7 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
         x ? *def.find(v.v)
           : (def_op && v.v < def_op->size() ? (*def_op)[v.v] : OpId{});
     if (!id.valid() || m.op(id).kind != OpKind::Const ||
-        m.types[v.v].size() != 1)
+        m.types[v.v].is_dyn() || m.types[v.v].size() != 1)
       return std::nullopt;
     return m.pool[m.op(id).aux];
   };
@@ -767,7 +771,8 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
     return it ? it->size() : size_t{0};
   };
   const auto scalar = [&](ValueId v, Elem e) {
-    return m.types[v.v].size() == 1 && m.types[v.v].elem == e;
+    return !m.types[v.v].is_dyn() && m.types[v.v].size() == 1 &&
+           m.types[v.v].elem == e;
   };
   const auto match_op = [&](ValueId v, OpKind k,
                             uint16_t sub) -> std::optional<Op> {
@@ -863,7 +868,7 @@ bool match_reduce_loop(const Module& m, OpId loop_oi, ReduceLoopShape* out,
     if (done[(size_t)k]) continue;
     const ValueId a = body.args[(size_t)k + 1];
     const ValueId yv = m.in(y, k);
-    if (m.types[a.v].size() > 1) {
+    if (m.types[a.v].is_dyn() || m.types[a.v].size() > 1) {
       // v = Insert(v, iv, term): the trip's own element.
       const auto ins = top(yv);
       if (!ins || ins->kind != OpKind::Insert || ins->n_in != 3 ||

@@ -2712,6 +2712,17 @@ if(Python3_Interpreter_FOUND)
                    --check $<TARGET_FILE:stanli_check>
                    --fixture-passes
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  add_test(NAME test_dyn_cmdstan_parity
+           COMMAND ${Python3_EXECUTABLE} tests/test_dyn_cmdstan_parity.py
+                   --replay --stanli-check $<TARGET_FILE:stanli_check>
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  if(TARGET stanli_run)
+    add_test(NAME test_dyn_e2e_bindings
+             COMMAND ${Python3_EXECUTABLE} tests/test_dyn_e2e_bindings.py
+                     --stanli-check $<TARGET_FILE:stanli_check>
+                     --stanli-run $<TARGET_FILE:stanli_run>
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  endif()
   # Friendly local entry points. These deliberately invoke CTest rather than
   # duplicating discovery in a shell script, so a developer runs exactly the
   # same per-file tests and labels as CI. STANLI_LIT_JOBS is a cache setting
@@ -2878,7 +2889,8 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   # Suites configured with STANLI_POISON_SCRATCH=1: must also run in the
   # debug_switches build where scratch poisoning is compiled in (non-ASan
   # Release builds with STANLI_DEBUG_SWITCHES=OFF compile it out).
-  test_cf_matrix test_bounded_containers test_solver_runtime test_ablate_pass
+  test_cf_matrix test_bounded_containers test_bounded_metamorphic
+  test_solver_runtime test_ablate_pass
   test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})

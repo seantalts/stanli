@@ -389,6 +389,10 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
       }
       case AdjMode::DotRule:
         return (k == 2 && !(op.law & 2u)) || (k == 4 && !(op.law & 1u));
+      case AdjMode::DynViewPull:
+      case AdjMode::DynGatherPull:
+      case AdjMode::DynScatterAddPull:
+        return k == 1 && !m.type(m.in(op, 0)).is_dyn();
       case AdjMode::Whole:
       case AdjMode::Assign:
       case AdjMode::Index:
@@ -398,14 +402,14 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
       case AdjMode::InsertPull:
       case AdjMode::Lp:
       case AdjMode::SelectRoute:
+        return false;
+      case AdjMode::DynScatterAssignPull:
+        return (k == 2 && !m.type(m.in(op, 0)).is_dyn()) ||
+               (k == 3 && !m.type(m.in(op, 1)).is_dyn());
       case AdjMode::DynFillPull:
-      case AdjMode::DynViewPull:
       case AdjMode::DynLoadPull:
       case AdjMode::DynStorePull:
       case AdjMode::DynSkipIdx:
-      case AdjMode::DynGatherPull:
-      case AdjMode::DynScatterAddPull:
-      case AdjMode::DynScatterAssignPull:
       case AdjMode::DynZeroSlot:
       case AdjMode::Count_:
         return false;
@@ -430,6 +434,105 @@ inline bool is_dyn_op(OpKind k) noexcept {
   return static_cast<uint16_t>(k) >= static_cast<uint16_t>(OpKind::DynAlloc) &&
          static_cast<uint16_t>(k) <=
              static_cast<uint16_t>(OpKind::DynNarrowToStatic);
+}
+
+inline bool value_is_dyn(const Module& m, ValueId v) noexcept {
+  return v.v < m.types.size() && m.types[v.v].is_dyn();
+}
+
+inline bool op_has_dyn(const Module& m, const Op& op) noexcept {
+  if (is_dyn_op(op.kind)) return true;
+  for (int k = 0; k < op.n_in; ++k)
+    if (value_is_dyn(m, m.in(op, k))) return true;
+  for (int k = 0; k < op.n_out; ++k)
+    if (value_is_dyn(m, m.out(op, k))) return true;
+  return false;
+}
+
+inline bool region_has_dyn(const Module& m, RegionId r, bool recursive = true) {
+  if (!r.valid() || r.v >= m.regions.size()) return false;
+  std::vector<RegionId> stack;
+  stack.push_back(r);
+  while (!stack.empty()) {
+    const Region& reg = m.regions[stack.back().v];
+    stack.pop_back();
+    for (ValueId a : reg.args)
+      if (value_is_dyn(m, a)) return true;
+    for (OpId oi : reg.ops) {
+      const Op& op = m.op(oi);
+      if (op_has_dyn(m, op)) return true;
+      if (recursive) {
+        for (int k = 0; k < op.n_regions; ++k) {
+          const RegionId sub = op.region_id(k);
+          if (sub.valid() && sub.v < m.regions.size()) stack.push_back(sub);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+inline std::vector<uint8_t> compute_region_has_dyn(const Module& m,
+                                                   RegionId root) {
+  std::vector<uint8_t> has_dyn(m.regions.size(), 0);
+  if (!root.valid() || root.v >= m.regions.size()) return has_dyn;
+  std::vector<RegionId> order;
+  order.push_back(root);
+  for (size_t i = 0; i < order.size(); ++i) {
+    const Region& reg = m.regions[order[i].v];
+    for (OpId oi : reg.ops) {
+      const Op& op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid() && sub.v < m.regions.size()) order.push_back(sub);
+      }
+    }
+  }
+  for (size_t i = order.size(); i-- > 0;) {
+    const RegionId r = order[i];
+    const Region& reg = m.regions[r.v];
+    uint8_t d = 0;
+    for (ValueId a : reg.args) {
+      if (value_is_dyn(m, a)) {
+        d = 1;
+        break;
+      }
+    }
+    for (OpId oi : reg.ops) {
+      if (d) break;
+      const Op& op = m.op(oi);
+      if (op_has_dyn(m, op)) {
+        d = 1;
+        break;
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId sub = op.region_id(k);
+        if (sub.valid() && sub.v < has_dyn.size() && has_dyn[sub.v]) {
+          d = 1;
+          break;
+        }
+      }
+    }
+    has_dyn[r.v] = d;
+  }
+  return has_dyn;
+}
+
+inline bool op_tree_has_dyn(const Module& m, const Op& op,
+                            const std::vector<uint8_t>& reg_dyn) noexcept {
+  if (op_has_dyn(m, op)) return true;
+  for (int k = 0; k < op.n_regions; ++k) {
+    const RegionId sub = op.region_id(k);
+    if (sub.valid() && sub.v < reg_dyn.size() && reg_dyn[sub.v]) return true;
+  }
+  return false;
+}
+
+inline bool op_tree_has_dyn(const Module& m, const Op& op) {
+  if (op_has_dyn(m, op)) return true;
+  for (int k = 0; k < op.n_regions; ++k)
+    if (region_has_dyn(m, op.region_id(k), /*recursive=*/true)) return true;
+  return false;
 }
 
 inline bool has_dyn_ir(const Module& m) noexcept {

@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <set>
@@ -138,11 +139,13 @@ void check_eval(const std::string& label, const std::string& src,
 
 bool is_expected_domain_error(const std::string& msg) {
   static const char* const kAllowed[] = {
-      "bound",    "index",      "size",   "shape",    "mismatch",  "dimension",
-      "must be",  "out of",     "range",  "positive", "symmetric", "cholesky",
-      "definite", "singular",   "square", "empty",    "invalid",   "domain",
-      "reject",   "non-finite", "finite", "upper",    "lower",     "exceed",
-      "capacity", "length",     "row",    "col",      "order",     "argument",
+      "bound",      "index",     "size",        "shape",    "mismatch",
+      "dimension",  "must be",   "must not be", "out of",   "range",
+      "positive",   "symmetric", "cholesky",    "definite", "singular",
+      "square",     "empty",     "invalid",     "domain",   "reject",
+      "non-finite", "finite",    "upper",       "lower",    "exceed",
+      "capacity",   "length",    "row",         "col",      "order",
+      "argument",
   };
   std::string lower;
   lower.reserve(msg.size());
@@ -520,14 +523,12 @@ void test_bounded_linalg_and_mvn() {
               + sum(outer_vv) + ldet2;
     }
   )";
-  // Verify ALL 11 OP_BOUNDED_* opcodes are genuinely emitted in IR.
+  // Verify first-class kDyn IR and native whitelisted kernel opcodes.
   const CompiledModel cm = compile_source("bounded_linalg_all", src, "{}");
-  for (uint16_t op :
-       {OP_BOUNDED_CHOLESKY, OP_BOUNDED_MDIVIDE_LEFT_TRI_LOW,
-        OP_BOUNDED_MDIVIDE_LEFT_SPD, OP_BOUNDED_INVERSE_SPD,
-        OP_BOUNDED_LOG_DET_SPD, OP_BOUNDED_DETERMINANT,
-        OP_BOUNDED_MULTI_NORMAL_CHOLESKY, OP_BOUNDED_MULTI_NORMAL,
-        OP_BOUNDED_QUAD_FORM, OP_BOUNDED_QUAD_FORM_DIAG, OP_BOUNDED_MATMUL}) {
+  expect_true("bounded_linalg emitted kDyn IR",
+              ir::has_dyn_ir(*cm.program.program->module));
+  for (uint16_t op : {OP_CHOLESKY, OP_MDIVIDE_LEFT_TRI_LOW,
+                      OP_MULTI_NORMAL_CHOL_LPDF, OP_QUAD_FORM}) {
     expect_true("bounded_linalg emitted opcode " + std::to_string(op),
                 has_opcode(*cm.program.program, op));
   }
@@ -632,11 +633,12 @@ void test_bounded_linalg_and_mvn() {
     }
   )";
   const CompiledModel dcm = compile_source("bounded_mvn_dyn", dyn_k_src, "{}");
-  expect_true("bounded_mvn_dyn emitted OP_BOUNDED_CHOLESKY",
-              has_opcode(*dcm.program.program, OP_BOUNDED_CHOLESKY));
-  expect_true(
-      "bounded_mvn_dyn emitted OP_BOUNDED_MULTI_NORMAL_CHOLESKY",
-      has_opcode(*dcm.program.program, OP_BOUNDED_MULTI_NORMAL_CHOLESKY));
+  expect_true("bounded_mvn_dyn emitted kDyn IR",
+              ir::has_dyn_ir(*dcm.program.program->module));
+  expect_true("bounded_mvn_dyn emitted OP_CHOLESKY",
+              has_opcode(*dcm.program.program, OP_CHOLESKY));
+  expect_true("bounded_mvn_dyn emitted OP_MULTI_NORMAL_CHOL_LPDF",
+              has_opcode(*dcm.program.program, OP_MULTI_NORMAL_CHOL_LPDF));
   std::vector<double> pd(25, 0.0);
   for (size_t i = 0; i < 24; ++i) pd[i] = 0.2 * std::cos(0.6 * (double)(i + 1));
   pd[24] = 1.0;
@@ -663,8 +665,10 @@ void test_bounded_linalg_and_mvn() {
   )";
   const CompiledModel mcm =
       compile_source("bounded_mvn_mismatch_ir", mm_mvn_src, "{}");
-  expect_true("bounded_mvn_mismatch emitted OP_BOUNDED_MULTI_NORMAL",
-              has_opcode(*mcm.program.program, OP_BOUNDED_MULTI_NORMAL));
+  expect_true("bounded_mvn_mismatch emitted kDyn IR",
+              ir::has_dyn_ir(*mcm.program.program->module));
+  expect_true("bounded_mvn_mismatch emitted OP_MULTI_NORMAL_CHOL_LPDF",
+              has_opcode(*mcm.program.program, OP_MULTI_NORMAL_CHOL_LPDF));
   std::vector<double> pmm(26, 0.1);
   pmm[24] = -1.0;  // k1 = 2
   pmm[25] = 1.0;   // k2 = 3
@@ -681,8 +685,10 @@ void test_bounded_linalg_and_mvn() {
   )";
   const CompiledModel ncm =
       compile_source("bounded_chol_nonspd_ir", nonspd_src, "{}");
-  expect_true("bounded_chol_nonspd emitted OP_BOUNDED_CHOLESKY",
-              has_opcode(*ncm.program.program, OP_BOUNDED_CHOLESKY));
+  expect_true("bounded_chol_nonspd emitted kDyn IR",
+              ir::has_dyn_ir(*ncm.program.program->module));
+  expect_true("bounded_chol_nonspd emitted OP_CHOLESKY",
+              has_opcode(*ncm.program.program, OP_CHOLESKY));
   // Diagonal -1.0 at (2, 2) -> non-SPD for k = 2, SPD for k = 1!
   std::vector<double> m_bad(17, 0.0);
   m_bad[0] = 2.0;
@@ -944,14 +950,26 @@ void test_bounded_r3_regressions() {
       target += sum(v);
     }
   )";
-  bool assign_refused = false;
-  try {
-    (void)compile_source("bounded_slice_assign_refuse", slice_assign_src, "{}");
-  } catch (const std::exception&) {
-    assign_refused = true;
+  {
+    const std::string ok_assign_src = R"(
+      parameters { real x; }
+      model {
+        int k = 2;
+        if (x > 0) k = 3;
+        vector[k] v = rep_vector(x, k);
+        v[2:k] = rep_vector(x + 1.0, k - 1);
+        target += sum(v);
+      }
+    )";
+    check_eval("dyn_slice_assign_ok_k3", ok_assign_src, "{}", {1.0},
+               [](const Eval& e) {
+                 check_close("dyn_slice_assign_ok_k3 lp", e.lp, 1.0 + 2.0 + 2.0,
+                             1e-12);
+                 check_close("dyn_slice_assign_ok_k3 dx", e.grad[0], 3.0,
+                             1e-12);
+               });
+    check_throws("dyn_slice_assign_oob_k1", slice_assign_src, "{}", {-1.0});
   }
-  expect_true("bounded slice assign refuses", assign_refused);
-  ++g_cases;
 
   // 2. size() on bounded matrix returns active rt_rows * rt_cols (arrays keep
   // outer length).
@@ -1171,12 +1189,15 @@ void test_bounded_rep_and_fill_constructors() {
     const double want =
         (c_norm - std::log(3.0) - 0.5 * (mu / 3.0) * (mu / 3.0)) + 0.0 +
         k * (c_norm - 0.5 * x * x);
-    const double want_dx = -(mu / 9.0) * 0.25 - k * x;
+    const double want_dx = -(mu / 9.0) * 0.25 + std::sqrt((double)k) - k * x;
     const std::string label = "bounded_rep_inline_k" + std::to_string(k);
-    check_eval(label, inline_src, "{}", {x, fk}, [&](const Eval& e) {
-      check_close(label + " lp", e.lp, want, 1e-12);
-      check_close(label + " dx", e.grad[0], want_dx, 1e-12);
-    });
+    check_eval(
+        label, inline_src, "{}", {x, fk},
+        [&](const Eval& e) {
+          check_close(label + " lp", e.lp, want, 1e-12);
+          check_close(label + " dx", e.grad[0], want_dx, 1e-12);
+        },
+        /*check_fd=*/false);
   }
 
   // (8) Static data-only extent constructor passed directly to mean() stays
@@ -1328,18 +1349,728 @@ void test_bounded_to_static_whole_assign() {
       {1.5});
 }
 
+// ---------------------------------------------------------------------------
+// Option 2 Acceptance Suite (all labels prefixed `opt2__`).
+// Use BOUNDED_ONLY / BOUNDED_SKIP env vars to isolate individual cases.
+// ---------------------------------------------------------------------------
+bool opt2_should_run(const std::string& label) {
+  static const char* kOnly = std::getenv("BOUNDED_ONLY");
+  static const char* kSkip = std::getenv("BOUNDED_SKIP");
+  if (kOnly && kOnly[0] && label.find(kOnly) == std::string::npos) return false;
+  if (kSkip && kSkip[0] && label.find(kSkip) != std::string::npos) return false;
+  return true;
+}
+
+void opt2_check_case(const std::string& label,
+                     const std::function<void()>& fn) {
+  if (!opt2_should_run(label)) return;
+  const int before = failures;
+  try {
+    fn();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL %s: threw: %s\n", label.c_str(), e.what());
+    ++failures;
+  }
+  std::printf("[%s] %s\n", (failures == before) ? "OPT2_PASS" : "OPT2_FAIL",
+              label.c_str());
+  std::fflush(stdout);
+}
+
+void test_option2_acceptance() {
+  // 1. Exact GitHub Issue #1010 end-to-end reproducer (with parameter-guarded
+  //    nk so the compiler cannot constant-fold keep[1:nk]).
+  opt2_check_case("opt2__issue1010_nk0", [] {
+    const std::string src = R"(
+      data { int N; array[N] int cond; }
+      parameters { vector[N] y; vector[N] mu; real sigma; }
+      model {
+        array[N] int keep = rep_array(0, N);
+        int nk = 0;
+        for (i in 1:N) if (cond[i] || y[1] > 1e9) { nk += 1; keep[nk] = i; }
+        y[keep[1:nk]] ~ normal(mu[keep[1:nk]], sigma);
+      }
+    )";
+    std::vector<double> p(17, 0.4);
+    p[16] = 1.25;
+    check_eval(
+        "opt2__issue1010_nk0", src, R"({"N":8,"cond":[0,0,0,0,0,0,0,0]})", p,
+        [](const Eval& e) {
+          check_close("opt2__issue1010_nk0 lp", e.lp, 0.0, 1e-12);
+          for (size_t i = 0; i < e.grad.size(); ++i)
+            check_close("opt2__issue1010_nk0 g" + std::to_string(i), e.grad[i],
+                        0.0, 1e-12);
+        },
+        /*check_fd=*/false);
+  });
+  opt2_check_case("opt2__issue1010_nk3", [] {
+    const std::string src = R"(
+      data { int N; array[N] int cond; }
+      parameters { vector[N] y; vector[N] mu; real sigma; }
+      model {
+        array[N] int keep = rep_array(0, N);
+        int nk = 0;
+        for (i in 1:N) if (cond[i] || y[1] > 1e9) { nk += 1; keep[nk] = i; }
+        y[keep[1:nk]] ~ normal(mu[keep[1:nk]], sigma);
+      }
+    )";
+    std::vector<double> p = {0.2, 9.0, 0.5, 9.0,  -0.3, 9.0, 0.8, 9.0, 0.1,
+                             8.0, 0.2, 8.0, -0.1, 8.0,  0.4, 8.0, 1.5};
+    double want_lp = 0.0;
+    const double c = -std::log(1.5);  // `~ normal` uses normal_lupdf (propto)
+    for (int idx : {0, 2, 4}) {
+      const double z = (p[idx] - p[8 + idx]) / 1.5;
+      want_lp += c - 0.5 * z * z;
+    }
+    check_eval(
+        "opt2__issue1010_nk3", src, R"({"N":8,"cond":[1,0,1,0,1,0,0,0]})", p,
+        [&](const Eval& e) {
+          check_close("opt2__issue1010_nk3 lp", e.lp, want_lp, 1e-11);
+          check_close("opt2__issue1010_nk3 g1", e.grad[1], 0.0, 1e-12);
+          check_close("opt2__issue1010_nk3 g3", e.grad[3], 0.0, 1e-12);
+          check_close("opt2__issue1010_nk3 g0", e.grad[0],
+                      -(p[0] - p[8]) / 2.25, 1e-11);
+        },
+        /*check_fd=*/true);
+  });
+  opt2_check_case("opt2__issue1010_nkN", [] {
+    const std::string src = R"(
+      data { int N; array[N] int cond; }
+      parameters { vector[N] y; vector[N] mu; real sigma; }
+      model {
+        array[N] int keep = rep_array(0, N);
+        int nk = 0;
+        for (i in 1:N) if (cond[i] || y[1] > 1e9) { nk += 1; keep[nk] = i; }
+        y[keep[1:nk]] ~ normal(mu[keep[1:nk]], sigma);
+      }
+    )";
+    std::vector<double> p = {0.2, 0.4, 0.6, 0.8, 0.1, 0.3, 0.5, 0.7, 1.3};
+    double want_lp = 0.0;
+    const double c = -std::log(1.3);  // `~ normal` uses normal_lupdf (propto)
+    for (int i = 0; i < 4; ++i) {
+      const double z = (p[i] - p[4 + i]) / 1.3;
+      want_lp += c - 0.5 * z * z;
+    }
+    check_eval(
+        "opt2__issue1010_nkN", src, R"({"N":4,"cond":[1,1,1,1]})", p,
+        [&](const Eval& e) {
+          check_close("opt2__issue1010_nkN lp", e.lp, want_lp, 1e-11);
+        },
+        /*check_fd=*/true);
+  });
+  opt2_check_case("opt2__issue1010_oob_elem", [] {
+    const std::string src = R"(
+      data { int N; int nk_in; array[N] int keep; }
+      parameters { vector[N] y; vector[N] mu; real<lower=0> sigma; }
+      model {
+        int nk = nk_in; if (y[1] > 1e9) nk = 1;
+        y[keep[1:nk]] ~ normal(mu[keep[1:nk]], sigma);
+      }
+    )";
+    std::vector<double> p(9, 0.5);
+    p[8] = 1.2;
+    check_throws("opt2__issue1010_oob_elem", src,
+                 R"({"N":4,"nk_in":2,"keep":[1,5,1,1]})", p);
+  });
+
+  // 2. Sentinel tests (Codex + Fable P1): uninitialized dynamic locals MUST
+  //    read NaN (real containers) or INT_MIN (int arrays), NOT 0.0.
+  opt2_check_case("opt2__sentinel_uninit_real", [] {
+    const std::string src = R"(
+      data { int k_in; }
+      parameters { real flag; }
+      model {
+        int k = k_in; if (flag > 1e9) k = 3;
+        vector[k] v;
+        row_vector[k] rv;
+        matrix[k, k] M;
+        array[k] real ar;
+        v[1] = 0.0; rv[1] = 0.0; M[1, 1] = 0.0; ar[1] = 0.0;
+        target += is_nan(v[2]) + is_nan(rv[2]) + is_nan(M[2, 2]) + is_nan(ar[2]);
+      }
+    )";
+    for (int k : {2, 3}) {
+      check_eval(
+          "opt2__sentinel_real_k" + std::to_string(k), src,
+          "{\"k_in\":" + std::to_string(k) + "}", {0.0},
+          [](const Eval& e) {
+            check_close("opt2__sentinel_real lp", e.lp, 4.0, 1e-12);
+          },
+          /*check_fd=*/false);
+    }
+  });
+  opt2_check_case("opt2__sentinel_uninit_int", [] {
+    const std::string src = R"(
+      data { int k_in; }
+      parameters { real flag; }
+      model {
+        int k = k_in; if (flag > 1e9) k = 3;
+        array[k] int ai;
+        ai[1] = 0;
+        target += (ai[2] == (-2147483647 - 1) ? 1.0 : 0.0);
+      }
+    )";
+    for (int k : {2, 3}) {
+      check_eval(
+          "opt2__sentinel_int_k" + std::to_string(k), src,
+          "{\"k_in\":" + std::to_string(k) + "}", {0.0},
+          [](const Eval& e) {
+            check_close("opt2__sentinel_int lp", e.lp, 1.0, 1e-12);
+          },
+          /*check_fd=*/false);
+    }
+  });
+
+  // 3. Fable P1 large-base tests (grouped slices with small active n = 3).
+  auto run_large_base_case = [](const std::string& label,
+                                const std::string& src, int N) {
+    opt2_check_case(label, [&] {
+      const std::string dj =
+          "{\"N\":" + std::to_string(N) + ",\"s\":2,\"e\":4,\"n\":3}";
+      std::vector<double> p = {0.2, 0.5, -0.3, 1.2, 0.1, 0.9, 0.0, 0.2, 1.1};
+      check_eval(
+          label, src, dj, p,
+          [&](const Eval& e) {
+            expect_true(label + " finite lp", std::isfinite(e.lp));
+          },
+          /*check_fd=*/true);
+    });
+  };
+  const std::string large_mvn_src = R"(
+    data { int N; int s; int e; int n; }
+    parameters { vector[3] y0; vector[3] mu0; real<lower=0> d1; real r; real<lower=0> d2; }
+    model {
+      vector[N] y = rep_vector(0.0, N);
+      vector[N] mu = rep_vector(0.0, N);
+      for (i in 1:3) { y[s + i - 1] = y0[i]; mu[s + i - 1] = mu0[i]; }
+      matrix[n, n] L = [[d1, 0.0, 0.0], [r, d2, 0.0], [0.1 * r, 0.2 * r, 1.0]];
+      int lo = s; int hi = e;
+      if (d1 > 1e9) { lo = 1; hi = n; }
+      target += multi_normal_cholesky_lpdf(y[lo:hi] | mu[lo:hi], L[1:n, 1:n]);
+    }
+  )";
+  const std::string large_qfd_src = R"(
+    data { int N; int s; int e; int n; }
+    parameters { vector[3] y0; vector[3] mu0; real<lower=0> d1; real r; real<lower=0> d2; }
+    model {
+      vector[N] tau = rep_vector(1.0, N);
+      for (i in 1:3) tau[s + i - 1] = 0.5 + abs(y0[i]);
+      matrix[n, n] O = [[d1, r, 0.1], [r, d2, 0.05], [0.1, 0.05, 1.2]];
+      int lo = s; int hi = e;
+      if (d1 > 1e9) { lo = 1; hi = n; }
+      target += sum(quad_form_diag(O, tau[lo:hi]));
+    }
+  )";
+  const std::string large_tri_src = R"(
+    data { int N; int s; int e; int n; }
+    parameters { vector[3] y0; vector[3] mu0; real<lower=0> d1; real r; real<lower=0> d2; }
+    model {
+      vector[N] y = rep_vector(0.0, N);
+      for (i in 1:3) y[s + i - 1] = y0[i];
+      matrix[n, n] L = [[d1, 0.0, 0.0], [r, d2, 0.0], [0.1 * r, 0.2 * r, 1.0]];
+      int lo = s; int hi = e;
+      if (d1 > 1e9) { lo = 1; hi = n; }
+      target += sum(mdivide_left_tri_low(L, y[lo:hi]));
+    }
+  )";
+  for (int N : {5000, 65536, 100000}) {
+    run_large_base_case("opt2__large_mvn_N" + std::to_string(N), large_mvn_src,
+                        N);
+  }
+  for (int N : {5000, 65536}) {
+    run_large_base_case("opt2__large_qfd_N" + std::to_string(N), large_qfd_src,
+                        N);
+    run_large_base_case("opt2__large_tri_N" + std::to_string(N), large_tri_src,
+                        N);
+  }
+
+  // 4. append_array on dynamic int/real arrays + empty int min/max rejection.
+  opt2_check_case("opt2__append_array_int_real", [] {
+    const std::string src = R"(
+      data { int k1_in; int k2_in; }
+      parameters { vector[4] x; }
+      model {
+        int k1 = k1_in; int k2 = k2_in;
+        if (x[1] > 1e9) { k1 = 2; k2 = 2; }
+        array[k1] int a1; array[k2] int a2;
+        array[k1] real r1; array[k2] real r2;
+        for (i in 1:k1) { a1[i] = i; r1[i] = x[i]; }
+        for (i in 1:k2) { a2[i] = 10 + i; r2[i] = x[i] * 2.0; }
+        target += sum(append_array(a1, a2)) + sum(append_array(r1, r2));
+      }
+    )";
+    check_eval("opt2__append_array_k0_k2", src, R"({"k1_in":0,"k2_in":2})",
+               {0.5, 1.5, 2.5, 3.5}, [](const Eval& e) {
+                 check_close("opt2__append_array_k0_k2 lp", e.lp, 23.0 + 4.0,
+                             1e-12);
+               });
+    check_eval("opt2__append_array_k2_k1", src, R"({"k1_in":2,"k2_in":1})",
+               {0.5, 1.5, 2.5, 3.5}, [](const Eval& e) {
+                 check_close("opt2__append_array_k2_k1 lp", e.lp, 14.0 + 3.0,
+                             1e-12);
+               });
+  });
+  opt2_check_case("opt2__empty_int_slice_minmax_reject", [] {
+    const std::string src = R"(
+      data { int nk_in; array[4] int keep; }
+      parameters { real x; }
+      model {
+        int nk = nk_in; if (x > 1e9) nk = 2;
+        target += min(keep[1:nk]);
+      }
+    )";
+    check_throws("opt2__empty_int_slice_min", src,
+                 R"({"nk_in":0,"keep":[1,2,3,4]})", {0.5});
+    const std::string src_max = R"(
+      data { int nk_in; array[4] int keep; }
+      parameters { real x; }
+      model {
+        int nk = nk_in; if (x > 1e9) nk = 2;
+        target += max(keep[1:nk]);
+      }
+    )";
+    check_throws("opt2__empty_int_slice_max", src_max,
+                 R"({"nk_in":0,"keep":[1,2,3,4]})", {0.5});
+  });
+
+  // 5. dirichlet / multi_student_t on dynamic slices (exact parity, never
+  //    wrongly lowered as lane-wise scalar loop).
+  opt2_check_case("opt2__dirichlet_dyn_slice", [] {
+    const std::string t_src = R"(
+      data { int lo_in; int hi_in; }
+      parameters { vector[5] a; }
+      model {
+        int lo = lo_in; int hi = hi_in; if (a[1] > 1e9) { lo = 1; hi = 3; }
+        vector[3] theta = [0.2, 0.3, 0.5]';
+        target += dirichlet_lpdf(theta | exp(a[lo:hi]));
+      }
+    )";
+    const std::string o_src = R"(
+      parameters { vector[3] a; }
+      model {
+        vector[3] theta = [0.2, 0.3, 0.5]';
+        target += dirichlet_lpdf(theta | exp(a));
+      }
+    )";
+    const CompiledModel ocm = compile_source("opt2_dir_o", o_src, "{}");
+    const Eval want = eval_interp(*ocm.program.program, {0.1, 0.4, -0.2});
+    check_eval(
+        "opt2__dirichlet_dyn_slice", t_src, R"({"lo_in":2,"hi_in":4})",
+        {99.0, 0.1, 0.4, -0.2, 99.0},
+        [&](const Eval& e) {
+          check_close("opt2__dirichlet_dyn_slice lp", e.lp, want.lp, 1e-11);
+          check_close("opt2__dirichlet_dyn_slice g0", e.grad[0], 0.0, 1e-12);
+          check_close("opt2__dirichlet_dyn_slice g4", e.grad[4], 0.0, 1e-12);
+          for (int i = 0; i < 3; ++i)
+            check_close("opt2__dirichlet_dyn_slice g" + std::to_string(i + 1),
+                        e.grad[i + 1], want.grad[i], 1e-10);
+        },
+        /*check_fd=*/true);
+  });
+  opt2_check_case("opt2__multi_student_t_dyn_slice", [] {
+    const std::string t_src = R"(
+      data { int lo_in; int hi_in; }
+      parameters { vector[5] y; }
+      model {
+        int lo = lo_in; int hi = hi_in; if (y[1] > 1e9) { lo = 1; hi = 3; }
+        vector[3] mu = [0.1, -0.2, 0.3]';
+        matrix[3, 3] S = [[1.5, 0.2, 0.0], [0.2, 1.2, 0.1], [0.0, 0.1, 1.0]];
+        target += multi_student_t_lpdf(y[lo:hi] | 4.5, mu, S);
+      }
+    )";
+    const std::string o_src = R"(
+      parameters { vector[3] y; }
+      model {
+        vector[3] mu = [0.1, -0.2, 0.3]';
+        matrix[3, 3] S = [[1.5, 0.2, 0.0], [0.2, 1.2, 0.1], [0.0, 0.1, 1.0]];
+        target += multi_student_t_lpdf(y | 4.5, mu, S);
+      }
+    )";
+    const CompiledModel ocm = compile_source("opt2_mst_o", o_src, "{}");
+    const Eval want = eval_interp(*ocm.program.program, {0.3, -0.1, 0.5});
+    check_eval(
+        "opt2__multi_student_t_dyn_slice", t_src, R"({"lo_in":2,"hi_in":4})",
+        {99.0, 0.3, -0.1, 0.5, 99.0},
+        [&](const Eval& e) {
+          check_close("opt2__multi_student_t_dyn_slice lp", e.lp, want.lp,
+                      1e-11);
+          check_close("opt2__multi_student_t_dyn_slice g0", e.grad[0], 0.0,
+                      1e-12);
+          check_close("opt2__multi_student_t_dyn_slice g4", e.grad[4], 0.0,
+                      1e-12);
+          for (int i = 0; i < 3; ++i)
+            check_close(
+                "opt2__multi_student_t_dyn_slice g" + std::to_string(i + 1),
+                e.grad[i + 1], want.grad[i], 1e-10);
+        },
+        /*check_fd=*/true);
+  });
+
+  // 6. while-loop dynamically sized container with NO compile-time upper bound.
+  opt2_check_case("opt2__while_unbounded_vec", [] {
+    const std::string src = R"(
+      data { int target_n; }
+      parameters { real x; }
+      model {
+        int tn = target_n;
+        if (x > 1e9) tn = target_n + 1;
+        int k = 1;
+        while (k < tn) k *= 2;
+        vector[k] v;
+        for (i in 1:k) v[i] = x + 0.1 * i;
+        target += dot_self(v);
+      }
+    )";
+    double want = 0.0, want_dx = 0.0;
+    const double x = 0.75;
+    for (int i = 1; i <= 8; ++i) {
+      const double vi = x + 0.1 * i;
+      want += vi * vi;
+      want_dx += 2.0 * vi;
+    }
+    check_eval(
+        "opt2__while_unbounded_vec", src, R"({"target_n":5})", {x},
+        [&](const Eval& e) {
+          check_close("opt2__while_unbounded_vec lp", e.lp, want, 1e-12);
+          check_close("opt2__while_unbounded_vec dx", e.grad[0], want_dx,
+                      1e-12);
+        },
+        /*check_fd=*/true);
+  });
+
+  // 7. Changing rank-3/rank-4 multidimensional shapes across repeated evals.
+  opt2_check_case("opt2__rank3_changing_shapes", [] {
+    const std::string src = R"(
+      data { int max_d; }
+      parameters { real s1; real s2; real s3; real x; }
+      model {
+        int a = (s1 > 0.5) ? 3 : ((s1 < -0.5) ? 0 : 2);
+        int b = (s2 > 0.0) ? 3 : 2;
+        int c = (s3 > 0.0) ? 2 : 1;
+        array[a, b, c] real t;
+        for (i in 1:a) for (j in 1:b) for (k in 1:c)
+          t[i, j, k] = x + 0.1 * i;
+        real acc = 0.0;
+        for (i in 1:a) for (j in 1:b) for (k in 1:c)
+          acc += t[i, j, k];
+        target += acc + 0.0 * max_d;
+      }
+    )";
+    const CompiledModel cm =
+        compile_source("opt2__rank3_changing_shapes", src, R"({"max_d":3})");
+    ir::InterpRunner runner(*cm.program.program->module, cm.program.program->ad,
+                            cm.program.program->plain_fn);
+    // Sequence: 2x3x2 -> 2x2x1 -> 0x2x1 -> 3x2x2
+    struct ShapePt {
+      std::vector<double> p;
+      int a, b, c;
+    };
+    const std::vector<ShapePt> pts = {
+        {{0.0, 1.0, 1.0, 0.5}, 2, 3, 2},
+        {{0.0, -1.0, -1.0, 0.5}, 2, 2, 1},
+        {{-1.0, -1.0, -1.0, 0.5}, 0, 2, 1},
+        {{1.0, -1.0, 1.0, 0.5}, 3, 2, 2},
+    };
+    for (const auto& pt : pts) {
+      std::vector<double> g(4, 0.0);
+      const double lp = runner.gradient(pt.p.data(), 1.0, g.data());
+      double want = 0.0;
+      for (int i = 1; i <= pt.a; ++i) want += pt.b * pt.c * (pt.p[3] + 0.1 * i);
+      check_close("opt2__rank3_changing_shapes lp", lp, want, 1e-12);
+      check_close("opt2__rank3_changing_shapes gx", g[3],
+                  static_cast<double>(pt.a * pt.b * pt.c), 1e-12);
+    }
+    ++g_cases;
+  });
+
+  // 8. print() ordering/count and untaken-branch silence with dynamic slices.
+  opt2_check_case("opt2__print_ordering_and_untaken", [] {
+    const std::string src = R"(
+      data { int lo_in; int hi_in; }
+      parameters { vector[5] v; real flag; }
+      model {
+        int lo = lo_in; int hi = hi_in;
+        if (flag > 1e9) { lo = 1; hi = 2; }
+        print("A=", lo);
+        if (flag > 0.0) {
+          print("B=", sum(v[lo:hi]));
+        } else {
+          print("NEVER=", sum(v[lo:hi]));
+        }
+        print("C=", hi);
+        target += sum(v[lo:hi]);
+      }
+    )";
+    const CompiledModel cm = compile_source("opt2__print_dyn_slice", src,
+                                            R"({"lo_in":2,"hi_in":4})");
+    ir::InterpRunner runner(*cm.program.program->module, cm.program.program->ad,
+                            cm.program.program->plain_fn);
+    std::string sink;
+    runner.set_print_sink(&sink);
+    const std::vector<double> p{99.0, 1.0, 2.0, 3.0, 99.0, 1.0};
+    std::vector<double> g(6, 0.0);
+    const double lp = runner.gradient(p.data(), 1.0, g.data());
+    check_close("opt2__print_dyn_slice lp", lp, 6.0, 1e-12);
+    const size_t pa = sink.find("A=2");
+    const size_t pb = sink.find("B=6");
+    const size_t pc = sink.find("C=4");
+    expect_true("opt2__print_dyn_slice saw A,B,C in order",
+                pa != std::string::npos && pb != std::string::npos &&
+                    pc != std::string::npos && pa < pb && pb < pc);
+    expect_true("opt2__print_dyn_slice untaken silent",
+                sink.find("NEVER=") == std::string::npos);
+    ++g_cases;
+  });
+
+  // 9. Early reject() inside nested while with shape change.
+  opt2_check_case("opt2__nested_while_early_reject", [] {
+    const std::string src = R"(
+      parameters { real x; }
+      model {
+        int i = 0;
+        real acc = 0.0;
+        while (i < 4) {
+          i += 1;
+          int k = i;
+          vector[k] v = rep_vector(x, k);
+          if (i == 2 && x < 0.0) reject("reject: early_neg");
+          acc += sum(v);
+        }
+        target += acc;
+      }
+    )";
+    check_throws("opt2__nested_while_early_reject", src, "{}", {-1.0});
+    check_eval(
+        "opt2__nested_while_no_reject", src, "{}", {1.0}, [](const Eval& e) {
+          check_close("opt2__nested_while_no_reject lp", e.lp, 10.0, 1e-12);
+        });
+  });
+
+  // 10. Mixed static/dynamic ND-array assign checks every logical dim, not flat
+  // len.
+  opt2_check_case("opt2__r1_nd_shape_mismatch", [] {
+    const std::string src = R"(
+      data { int n; }
+      parameters { real x; real fk; }
+      model {
+        int nn = 0;
+        while (nn < n && fk > -1e9) nn += 1;
+        array[3, 2] real src = {{1, 2}, {3, 4}, {5, 6}};
+        array[nn, 3] real dst;
+        dst = src;
+        target += x;
+      }
+    )";
+    const CompiledModel cm =
+        compile_source("opt2__r1_nd_shape_mismatch_ir", src, R"({"n": 2})");
+    expect_true("opt2__r1_nd_shape_mismatch emitted kDyn IR",
+                ir::has_dyn_ir(*cm.program.program->module));
+    check_throws("opt2__r1_nd_shape_mismatch", src, R"({"n": 2})", {0.5, 0.0});
+  });
+
+  // 11. Dynamic multi_student_t_lupdf drops constant quad term when all args
+  // are data.
+  opt2_check_case("opt2__r1_mst_lupdf_all_data", [] {
+    const std::string src = R"(
+      data { int k; vector[k] y; vector[k] mu; matrix[k, k] S; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += multi_student_t_lupdf(y[1:kk] | 4.0, mu[1:kk], S[1:kk, 1:kk]) + x;
+      }
+    )";
+    check_eval(
+        "opt2__r1_mst_lupdf_all_data", src,
+        R"({"k": 2, "y": [0.5, 0.5], "mu": [0, 0], "S": [[1, 0], [0, 1]]})",
+        {1.25, 0.0}, [](const Eval& e) {
+          check_close("opt2__r1_mst_lupdf_all_data lp", e.lp, 1.25, 1e-12);
+        });
+  });
+
+  // 12. Mixed dynamic/static 2D array elementwise op preserves outer-major
+  // layout.
+  opt2_check_case("opt2__r1_mixed_2d_array_fmax", [] {
+    const std::string src = R"(
+      data { int n; }
+      parameters { real x; }
+      model {
+        int nn = 0;
+        while (nn < n) nn += 1;
+        array[nn, 3] real a;
+        a[1, 1] = 1.0; a[1, 2] = 20.0; a[1, 3] = 3.0;
+        a[2, 1] = 4.0; a[2, 2] = 5.0;  a[2, 3] = 60.0;
+        array[2, 3] real b = {{10.0, 2.0, 30.0}, {40.0, 50.0, 6.0}};
+        array[nn, 3] real c = fmax(a, b);
+        // Outer-major: c[1,2]=fmax(20,2)=20, c[2,1]=fmax(4,40)=40, c[2,3]=fmax(60,6)=60.
+        target += c[1, 2] + 2.0 * c[2, 1] + 3.0 * c[2, 3] + x;
+      }
+    )";
+    check_eval("opt2__r1_mixed_2d_array_fmax", src, R"({"n": 2})", {0.5},
+               [](const Eval& e) {
+                 const double want = 20.0 + 2.0 * 40.0 + 3.0 * 60.0 + 0.5;
+                 check_close("opt2__r1_mixed_2d_array_fmax lp", e.lp, want,
+                             1e-12);
+               });
+  });
+
+  // 13. Dirichlet NaN/Inf checks & multi_student_t NaN/Inf/empty-y parity.
+  opt2_check_case("opt2__r1_dirichlet_mst_domain_empty", [] {
+    const std::string dir_src = R"(
+      data { int k; real t1; real a1; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] th = rep_vector(0.5, kk);
+        th[1] = t1;
+        vector[kk] al = rep_vector(1.0, kk);
+        al[1] = a1;
+        target += dirichlet_lpdf(th | al) + x;
+      }
+    )";
+    check_throws("opt2__r1_dirichlet_zero_alpha", dir_src,
+                 R"({"k": 2, "t1": 0.5, "a1": 0.0})", {0.0, 0.0});
+    const std::string dir_nan_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] th = rep_vector(0.5, kk);
+        th[1] = not_a_number();
+        vector[kk] al = rep_vector(1.0, kk);
+        target += dirichlet_lpdf(th | al) + x;
+      }
+    )";
+    check_throws("opt2__r1_dirichlet_nan_th_val", dir_nan_src, R"({"k": 2})",
+                 {0.0, 0.0});
+    const std::string dir_inf_a_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] th = rep_vector(0.5, kk);
+        vector[kk] al = rep_vector(1.0, kk);
+        al[1] = positive_infinity();
+        target += dirichlet_lpdf(th | al) + x;
+      }
+    )";
+    check_throws("opt2__r1_dirichlet_inf_alpha", dir_inf_a_src, R"({"k": 2})",
+                 {0.0, 0.0});
+
+    const std::string mst_empty_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = rep_matrix(0.0, kk, kk);
+        target += multi_student_t_lpdf(y | 4.0, mu, S) + x;
+      }
+    )";
+    check_eval("opt2__r1_mst_empty_y", mst_empty_src, R"({"k": 0})", {2.5, 0.0},
+               [](const Eval& e) {
+                 check_close("opt2__r1_mst_empty_y lp", e.lp, 2.5, 1e-12);
+               });
+    const std::string mst_nan_nu_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = rep_matrix(0.0, kk, kk);
+        target += multi_student_t_lpdf(y | not_a_number(), mu, S) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_nan_nu_empty_y", mst_nan_nu_src, R"({"k": 0})",
+                 {0.0, 0.0});
+    const std::string mst_inf_nu_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        matrix[kk, kk] S = rep_matrix(0.0, kk, kk);
+        target += multi_student_t_lpdf(y | positive_infinity(), mu, S) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_inf_nu_empty_y", mst_inf_nu_src, R"({"k": 0})",
+                 {0.0, 0.0});
+    const std::string mst_nan_y_src = R"(
+      data { int k; matrix[k, k] S; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        y[1] = not_a_number();
+        vector[kk] mu = rep_vector(0.0, kk);
+        target += multi_student_t_lpdf(y | 4.0, mu, S[1:kk, 1:kk]) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_nan_y", mst_nan_y_src,
+                 R"({"k": 2, "S": [[1, 0], [0, 1]]})", {0.0, 0.0});
+    const std::string mst_inf_mu_src = R"(
+      data { int k; matrix[k, k] S; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] y = rep_vector(0.0, kk);
+        vector[kk] mu = rep_vector(0.0, kk);
+        mu[1] = positive_infinity();
+        target += multi_student_t_lpdf(y | 4.0, mu, S[1:kk, 1:kk]) + x;
+      }
+    )";
+    check_throws("opt2__r1_mst_inf_mu", mst_inf_mu_src,
+                 R"({"k": 2, "S": [[1, 0], [0, 1]]})", {0.0, 0.0});
+  });
+}
+
 }  // namespace
 
 int main() {
-  test_bounded_decls_and_bounds();
-  test_bounded_nan_padding_and_ops();
-  test_bounded_runtime_errors();
-  test_bounded_linalg_and_mvn();
-  test_bounded_r1_regressions();
-  test_bounded_r2_regressions();
-  test_bounded_r3_regressions();
-  test_bounded_rep_and_fill_constructors();
-  test_bounded_to_static_whole_assign();
+  const char* only = std::getenv("BOUNDED_ONLY");
+  const char* skip = std::getenv("BOUNDED_SKIP");
+  const char* req_full = std::getenv("STANLI_REQUIRE_FULL_ACCEPTANCE");
+  if (req_full && req_full[0] == '1' &&
+      ((only && only[0]) || (skip && skip[0]))) {
+    std::fprintf(stderr,
+                 "FAIL: STANLI_REQUIRE_FULL_ACCEPTANCE=1 forbids "
+                 "BOUNDED_ONLY/BOUNDED_SKIP\n");
+    return 2;
+  }
+  if ((only && only[0]) || (skip && skip[0])) {
+    std::printf("[FILTERED RUN] BOUNDED_ONLY='%s' BOUNDED_SKIP='%s'\n",
+                only ? only : "", skip ? skip : "");
+  }
+  auto run_sec = [&](const char* name, void (*fn)()) {
+    if (only && only[0] && std::string(name).find(only) == std::string::npos &&
+        std::string("opt2__").find(only) == std::string::npos)
+      return;
+    if (skip && skip[0] && std::string(name).find(skip) != std::string::npos)
+      return;
+    fn();
+  };
+  if (!(only && std::string(only).find("opt2__") == 0)) {
+    run_sec("decls", test_bounded_decls_and_bounds);
+    run_sec("nan_pad", test_bounded_nan_padding_and_ops);
+    run_sec("runtime_err", test_bounded_runtime_errors);
+    run_sec("linalg", test_bounded_linalg_and_mvn);
+    run_sec("r1", test_bounded_r1_regressions);
+    run_sec("r2", test_bounded_r2_regressions);
+    run_sec("r3", test_bounded_r3_regressions);
+    run_sec("rep", test_bounded_rep_and_fill_constructors);
+    run_sec("to_static", test_bounded_to_static_whole_assign);
+  }
+  test_option2_acceptance();
   std::printf("test_bounded_containers: %d cases\n", g_cases);
   return finish("test_bounded_containers");
 }

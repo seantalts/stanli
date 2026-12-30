@@ -917,9 +917,7 @@ bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
 
 int pass_detail_row_panel_tile(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
-  if (m.functions[fn_idx].role != FunctionRole::LogProb ||
-      has_dyn_types(m, fn_idx))
-    return 0;
+  if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
   int tiled = 0;
   for (int round = 0; round < 16; ++round) {
     const pass_detail::FnInfo I =
@@ -927,6 +925,7 @@ int pass_detail_row_panel_tile(Module& m, uint32_t fn_idx) {
     const std::vector<OpId> top = m.region(m.functions[fn_idx].body).ops;
     bool did = false;
     for (OpId oi : top) {
+      if (op_tree_has_dyn(m, m.op(oi), I.region_has_dyn)) continue;
       rp_detail::PanelPlan plan;
       if (rp_detail::build_plan(m, fn_idx, I, oi, &plan) &&
           rp_detail::apply_plan(m, fn_idx, I, plan)) {

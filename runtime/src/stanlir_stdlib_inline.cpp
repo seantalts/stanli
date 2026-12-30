@@ -681,8 +681,7 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
 
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
-  if (is_post_ad_role(m.functions.at(fn_idx).role) || has_dyn_types(m, fn_idx))
-    return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
   rewrite_guarded_binomial_one_to_bernoulli_logit(m, fn_idx);
   // Most programs (and every program that finish_program sees after the
   // model pipeline) have no density call: skip the analysis.
@@ -717,6 +716,10 @@ int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
   auto classify = [&](const Op& op) -> CallShape {
     CallShape no;
     if (!is_fwd_kernel(op, true)) return no;
+    for (int k = 0; k < op.n_in; ++k)
+      if (m.type(m.in(op, k)).is_dyn()) return no;
+    for (int k = 0; k < op.n_out; ++k)
+      if (m.type(m.out(op, k)).is_dyn()) return no;
     // No density site is stateful.
     const KernelSite& site = m.site(op.site_id());
     if (site.stateful || site.make_state != nullptr) return no;
