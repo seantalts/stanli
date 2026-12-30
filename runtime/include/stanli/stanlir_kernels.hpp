@@ -117,9 +117,16 @@ struct DynKernelSpec {
                              uint8_t variant, bool unit_seed) = nullptr;
   int64_t (*fill_idata)(const DynKernelShape* ins, int n_in, uint8_t variant,
                         int32_t* dst, int64_t cap) = nullptr;
+  bool may_use_scratch = false;
 };
 
 const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept;
+
+// Optional dynamic-op execution telemetry (compiled out unless
+// STANLI_DYN_TELEMETRY=1 is defined).
+void dyn_telemetry_reset() noexcept;
+uint64_t dyn_telemetry_ops_executed() noexcept;
+uint64_t dyn_telemetry_kernels_executed() noexcept;
 
 }  // namespace ir
 }  // namespace stanli

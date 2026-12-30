@@ -2677,6 +2677,7 @@ int loop_data_tables_with_budget(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt,
                                  const LoopTableOptions& topt, PassStats* stats,
                                  PrepEvalBudget* budget) {
+  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return 0;
   LoopTableOptions eff_topt = topt;
   if (budget) {
     eff_topt.max_evals =
@@ -4576,7 +4577,7 @@ StagedLoopEvalResult run_staged_loop_partial_eval(
     const StagedLoopEvalOptions& sopt, PrepEvalBudget* budget,
     PassStats* stats) {
   StagedLoopEvalResult res;
-  if (fn_idx >= m.functions.size()) return res;
+  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return res;
   if (is_post_ad_role(m.functions[fn_idx].role)) return res;
 
   PrepEvalBudget local_budget;

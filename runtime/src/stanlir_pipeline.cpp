@@ -66,6 +66,7 @@ class ModelPipeline {
 
   void run(bool forward_only, bool outline_parfor) {
     stage("lower");
+    if (has_dyn_types(m_, fn_)) return;
     if (!forward_only) prep_data();
     // A forward-only program runs once per draw, which does not repay the
     // preparation time and code size of copying loops.

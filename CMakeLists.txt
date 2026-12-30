@@ -182,6 +182,11 @@ endif()
 # switch skips itself (tests/env_helpers.hpp), and a test whose every case
 # needs one is built but not registered with CTest; tools/dev_setup.sh
 # configures ON. STANLI_NO_INTERPRETER is not a developer switch.
+option(STANLI_DYN_TELEMETRY "Enable dynamic-container op execution counters" OFF)
+if(STANLI_DYN_TELEMETRY)
+  add_compile_definitions(STANLI_DYN_TELEMETRY=1)
+endif()
+
 option(STANLI_DEBUG_SWITCHES
   "Read the developer STANLI_* environment switches" OFF)
 if(NOT STANLI_DEBUG_SWITCHES)

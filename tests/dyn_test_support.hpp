@@ -29,8 +29,12 @@ using namespace stanli::ir;
 struct CaseRecord {
   std::string id;
   std::string backend;
+  std::string config;
+  std::string run_id;
   bool passed = false;
   int oracle_checks = 0;
+  uint64_t dyn_ops_executed = 0;
+  uint64_t dyn_kernels_executed = 0;
   std::string note;
 };
 
@@ -38,7 +42,18 @@ class EvidenceReporter {
  public:
   void begin_case(const std::string& id,
                   const std::string& backend = "interp") {
-    cur_ = CaseRecord{id, backend, true, 0, {}};
+    const char* cfg = std::getenv("STANLI_DYN_CONFIG");
+    const char* rid = std::getenv("STANLI_DYN_RUN_ID");
+    cur_ = CaseRecord{id,
+                      backend,
+                      (cfg && *cfg) ? cfg : "default",
+                      (rid && *rid) ? rid : "local",
+                      true,
+                      0,
+                      0,
+                      0,
+                      {}};
+    dyn_telemetry_reset();
     active_ = true;
     cur_failures_ = 0;
   }
@@ -72,21 +87,10 @@ class EvidenceReporter {
     }
   }
 
-  void check_near_or_both_nan(double got, double want, double tol,
-                              const std::string& label) {
-    if (std::isnan(got) && std::isnan(want)) {
-      record_check(true);
-      return;
-    }
-    if (got == want) {
-      record_check(true);
-      return;
-    }
-    check_near(got, want, tol, label);
-  }
-
   bool end_case(bool require_nonzero_checks = true) {
     if (!active_) return false;
+    cur_.dyn_ops_executed = dyn_telemetry_ops_executed();
+    cur_.dyn_kernels_executed = dyn_telemetry_kernels_executed();
     if (require_nonzero_checks && cur_.oracle_checks == 0) {
       cur_.passed = false;
       cur_.note = "zero oracle checks executed";
@@ -124,10 +128,13 @@ class EvidenceReporter {
     };
     for (const CaseRecord& rec : records_) {
       out << "{\"id\":\"" << esc(rec.id) << "\",\"backend\":\""
-          << esc(rec.backend)
+          << esc(rec.backend) << "\",\"config\":\"" << esc(rec.config)
+          << "\",\"run_id\":\"" << esc(rec.run_id)
           << "\",\"passed\":" << (rec.passed ? "true" : "false")
-          << ",\"oracle_checks\":" << rec.oracle_checks << ",\"note\":\""
-          << esc(rec.note) << "\"}\n";
+          << ",\"oracle_checks\":" << rec.oracle_checks
+          << ",\"dyn_ops_executed\":" << rec.dyn_ops_executed
+          << ",\"dyn_kernels_executed\":" << rec.dyn_kernels_executed
+          << ",\"note\":\"" << esc(rec.note) << "\"}\n";
     }
     return static_cast<bool>(out);
   }
@@ -233,7 +240,8 @@ inline int count_dyn_ops(const Module& m, uint32_t fn_idx) {
   return count;
 }
 
-// Independent column-major reference array model for semantic oracles.
+// Reference array model matching StanLIR's indexing layout:
+// column-major for rank 1/2 (vectors/matrices), row-major for rank 3/4.
 struct RefArray {
   uint32_t rank = 1;
   int32_t dims[4] = {0, 1, 1, 1};
@@ -253,13 +261,14 @@ struct RefArray {
 
   int64_t lin0(const std::vector<int32_t>& idx) const {
     if (idx.size() != rank) throw std::invalid_argument("RefArray: rank");
-    int64_t off = 0, stride = 1;
     for (uint32_t k = 0; k < rank; ++k) {
       if (idx[k] < 0 || idx[k] >= dims[k])
         throw std::out_of_range("RefArray: OOB");
-      off += static_cast<int64_t>(idx[k]) * stride;
-      stride *= dims[k];
     }
+    if (rank == 1) return idx[0];
+    if (rank == 2) return idx[0] + static_cast<int64_t>(idx[1]) * dims[0];
+    int64_t off = 0;
+    for (uint32_t k = 0; k < rank; ++k) off = off * dims[k] + idx[k];
     return off;
   }
 

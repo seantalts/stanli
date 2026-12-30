@@ -2338,6 +2338,7 @@ bool op_can_ever_throw(const Module& m, const Op& op) {
 
 int prove_no_throw(Module& m, uint32_t fn_idx, AnalysisCache& C,
                    PassStats* st) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   const FnInfo& I = C.info(false);
   vector<uint8_t> drop(m.num_ops(), 0);
   vector<std::pair<OpId, OpId>> const_replace;
@@ -3377,7 +3378,7 @@ PassStats run_stanlir_passes_cached(Module& m, uint32_t fn_idx,
                                     AnalysisCache& C, const PassOptions& opt) {
   PassStats st;
   const FunctionRole role = m.functions.at(fn_idx).role;
-  if (is_post_ad_role(role)) return st;
+  if (is_post_ad_role(role) || has_dyn_types(m, fn_idx)) return st;
   const auto check = [&](const char* pass_name) {
     assert_function_valid(m, FuncId{fn_idx}, IrStage::High, pass_name);
   };

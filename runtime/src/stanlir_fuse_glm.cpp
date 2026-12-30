@@ -1506,14 +1506,18 @@ bool IrGlmFuser::fuse_rows(OpId oi) {
 int pass_fuse_glm_gather(ir::Module& m, uint32_t fn_idx,
                          const FuseGlmOptions& options) {
   if (!options.enabled || fn_idx >= m.functions.size()) return 0;
-  if (ir::is_post_ad_role(m.functions[fn_idx].role)) return 0;
+  if (ir::is_post_ad_role(m.functions[fn_idx].role) ||
+      ir::has_dyn_types(m, fn_idx))
+    return 0;
   return IrGlmFuser(m, fn_idx, options).run();
 }
 
 int pass_fuse_categorical_glm(ir::Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
   const ir::FunctionRole role = m.functions[fn_idx].role;
-  if (ir::is_post_ad_role(role) || role == ir::FunctionRole::Callback) return 0;
+  if (ir::is_post_ad_role(role) || role == ir::FunctionRole::Callback ||
+      ir::has_dyn_types(m, fn_idx))
+    return 0;
   // Only the batching passes make rows calls.
   if (std::none_of(m.sites.begin(), m.sites.end(), [](const ir::KernelSite& s) {
         return s.opcode == OP_CATEGORICAL && (s.variant & kCategoricalRows);

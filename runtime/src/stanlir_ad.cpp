@@ -2911,7 +2911,18 @@ bool ReverseAd::plan_rev(OpId oi) {
     if (m_.sites[op.aux].stateful &&
         info_.region_repeated[info_.op_region[oi.v].v])
       m_.sites[op.aux].state_stack = true;
-    if (m_.sites[op.aux].scratch_len > 0 || m_.sites[op.aux].state_stack)
+    bool dyn_may_scratch = false;
+    bool any_dyn = false;
+    for (int k = 0; k < op.n_in; ++k)
+      if (m_.type(m_.in(op, k)).is_dyn()) any_dyn = true;
+    for (int k = 0; k < op.n_out; ++k)
+      if (m_.type(m_.out(op, k)).is_dyn()) any_dyn = true;
+    if (any_dyn) {
+      const DynKernelSpec* ds = dyn_kernel_spec(m_.sites[op.aux].opcode);
+      dyn_may_scratch = ds && ds->may_use_scratch;
+    }
+    if (m_.sites[op.aux].scratch_len > 0 || m_.sites[op.aux].state_stack ||
+        dyn_may_scratch)
       scratch_push_[oi.v] = 1;
   }
   rev_[oi.v] = rev ? 1 : 0;

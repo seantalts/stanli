@@ -89,7 +89,7 @@ struct Call {
 
 bool static_f64(const Module& m, ValueId v) {
   const Type& t = m.type(v);
-  return t.elem == Elem::F64 && t.rank <= 2;
+  return !t.is_dyn() && t.elem == Elem::F64 && t.rank <= 2;
 }
 
 bool small(int64_t d) { return d >= 1 && d <= kSmallMatrixMaxDim; }
@@ -718,7 +718,8 @@ class Inliner {
 
 int pass_inline_small_matrix(Module& m, uint32_t fn_idx,
                              const PassOptions& opt) {
-  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role) || has_dyn_types(m, fn_idx))
+    return 0;
   bool any = false;
   pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
     const Op op = m.op(oi);

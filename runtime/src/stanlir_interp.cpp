@@ -58,6 +58,37 @@ extern "C" void jit_binary_pullback(uint32_t op, uint32_t law, double a,
 namespace stanli {
 namespace ir {
 
+#ifdef STANLI_DYN_TELEMETRY
+namespace {
+std::atomic<uint64_t> g_dyn_ops_executed{0};
+std::atomic<uint64_t> g_dyn_kernels_executed{0};
+inline void count_dyn_op_exec() noexcept {
+  g_dyn_ops_executed.fetch_add(1, std::memory_order_relaxed);
+}
+inline void count_dyn_kernel_exec() noexcept {
+  g_dyn_kernels_executed.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+void dyn_telemetry_reset() noexcept {
+  g_dyn_ops_executed.store(0, std::memory_order_relaxed);
+  g_dyn_kernels_executed.store(0, std::memory_order_relaxed);
+}
+uint64_t dyn_telemetry_ops_executed() noexcept {
+  return g_dyn_ops_executed.load(std::memory_order_relaxed);
+}
+uint64_t dyn_telemetry_kernels_executed() noexcept {
+  return g_dyn_kernels_executed.load(std::memory_order_relaxed);
+}
+#else
+namespace {
+inline void count_dyn_op_exec() noexcept {}
+inline void count_dyn_kernel_exec() noexcept {}
+}  // namespace
+void dyn_telemetry_reset() noexcept {}
+uint64_t dyn_telemetry_ops_executed() noexcept { return 0; }
+uint64_t dyn_telemetry_kernels_executed() noexcept { return 0; }
+#endif
+
 // ---------------------------------------------------------------------------
 // TapeArena
 
@@ -1988,6 +2019,7 @@ struct ColdCtx {
       throw std::logic_error(
           std::string("StanLIR: kernel opcode not in dynamic whitelist: ") +
           opcode_name(site.opcode));
+    count_dyn_kernel_exec();
     KernelCtx& ctx = f_.ctxs[op.aux];
     init_kernel_ctx_meta(ctx, site, unit_seed(op, site), f_.eval_state,
                          nullptr);
@@ -2021,9 +2053,21 @@ struct ColdCtx {
         throw std::invalid_argument(
             std::string("StanLIR: invalid dynamic shape for ") +
             opcode_name(site.opcode));
+      if (op.n_out > 1)
+        throw std::logic_error(
+            "StanLIR: multi-output kernels are refused on dynamic operands");
       if (op.n_out > 0) {
         const ValueId o0 = out(op, 0);
-        if (m_.type(o0).is_dyn()) {
+        const Type& ot = m_.type(o0);
+        if (ot.is_dyn()) {
+          if (out_shape.rank != ot.rank)
+            throw std::invalid_argument(
+                "StanLIR: dynamic kernel output rank mismatch");
+          for (uint32_t d = 0; d < ot.rank; ++d) {
+            if (ot.dims[d] != kDyn && out_shape.dims[d] != ot.dims[d])
+              throw std::invalid_argument(
+                  "StanLIR: dynamic kernel fixed output dim mismatch");
+          }
           const HomeId h = primal_home(o0);
           double* p = dyn_pool().resize(h.id, out_shape.len);
           store_dyn_buf(V(o0),
@@ -2059,18 +2103,20 @@ struct ColdCtx {
         ctx.scratch = tape.f64 + start + pad;
         poison_doubles(ctx.scratch, static_cast<size_t>(live_scratch));
       } else {
+        if (spec->may_use_scratch && call == KernelCall::ForwardSaveScratch)
+          tape.reserve_f64(saved_top + 2);
         ctx.scratch = nullptr;
       }
       const int32_t status = stanli_ir_call(&ctx, site.forward, &f_);
-      if (status != 0) return status;
-      if (live_scratch > 0 && call == KernelCall::ForwardSaveScratch) {
-        tape.f64[saved_top + pad + live_scratch] = (double)live_scratch;
-        tape.f64[saved_top + pad + live_scratch + 1] = (double)pad;
-        tape.f64_top = saved_top + pad + live_scratch + 2;
-      } else if (call == KernelCall::ForwardSaveScratch &&
-                 spec->scratch_doubles(in_shapes, n, site.variant,
-                                       site.unit_seed) == 0) {
+      if (status != 0) {
         tape.f64_top = saved_top;
+        return status;
+      }
+      if (spec->may_use_scratch && call == KernelCall::ForwardSaveScratch) {
+        tape.f64[saved_top + pad + live_scratch] =
+            static_cast<double>(live_scratch);
+        tape.f64[saved_top + pad + live_scratch + 1] = static_cast<double>(pad);
+        tape.f64_top = saved_top + pad + live_scratch + 2;
       }
       return 0;
     }
@@ -2103,11 +2149,21 @@ struct ColdCtx {
     const ValueId out0 = in(op, 2 * n), val0 = in(op, 2 * n + k_out);
     if (m_.type(out0).is_dyn()) {
       const DynBuf vb0 = load_dyn_buf(K(val0));
+      const int64_t vlen = vb0.is_empty() ? 0 : vb0.len();
+      ctx.out = Desc{vb0.data(), vlen};
       const DynBuf ab0 = load_dyn_buf(C(out0));
-      ctx.out = Desc{vb0.data(), vb0.len()};
-      const int64_t ab0_len = ab0.is_empty() ? 0 : ab0.len();
-      ctx.out_adj_vec = Desc{ab0.data(), ab0_len};
-      ctx.out_adj = (ab0.data() && ab0.len() > 0) ? ab0.data()[0] : 0.0;
+      if (ab0.is_empty() && vlen > 0) {
+        double* ap = ensure_dyn_adj(out0, vb0.rank(), vb0.dims_ptr());
+        ctx.out_adj_vec = Desc{ap, vlen};
+        ctx.out_adj = 0.0;
+      } else {
+        const int64_t ab0_len = ab0.is_empty() ? 0 : ab0.len();
+        if (ab0_len != vlen)
+          throw std::invalid_argument(
+              "StanLIR: dynamic kernel output adjoint shape mismatch");
+        ctx.out_adj_vec = Desc{ab0.data(), ab0_len};
+        ctx.out_adj = (ab0.data() && ab0_len > 0) ? ab0.data()[0] : 0.0;
+      }
     } else {
       ctx.out = Desc{V(val0), L(val0)};
       const int64_t l0 = L(out0);
@@ -2137,15 +2193,23 @@ struct ColdCtx {
     }
     const int64_t expected_scratch =
         spec->scratch_doubles(in_shapes, n, site.variant, site.unit_seed);
-    if (expected_scratch > 0) {
+    if (spec->may_use_scratch) {
       int64_t& pos =
           call == KernelCall::BackwardRead ? tape.f64_cursor : tape.f64_top;
       if (pos < 2) throw std::logic_error("StanLIR: dyn scratch underflow");
-      const int64_t pad = static_cast<int64_t>(tape.f64[pos - 1]);
-      const int64_t slen = static_cast<int64_t>(tape.f64[pos - 2]);
+      const double raw_pad = tape.f64[pos - 1];
+      const double raw_slen = tape.f64[pos - 2];
+      if (!std::isfinite(raw_pad) || raw_pad != std::trunc(raw_pad) ||
+          raw_pad < 0.0 || raw_pad > static_cast<double>(kScratchAlignment) ||
+          !std::isfinite(raw_slen) || raw_slen != std::trunc(raw_slen) ||
+          raw_slen < 0.0 || raw_slen > static_cast<double>(pos - 2))
+        throw std::logic_error("StanLIR: dyn scratch metadata corrupt");
+      const int64_t pad = static_cast<int64_t>(raw_pad);
+      const int64_t slen = static_cast<int64_t>(raw_slen);
       if (slen != expected_scratch || pos < slen + pad + 2)
         throw std::logic_error("StanLIR: dyn scratch size mismatch");
-      ctx.scratch = tape.f64 + pos - 2 - slen;
+      ctx.scratch =
+          expected_scratch > 0 ? (tape.f64 + pos - 2 - slen) : nullptr;
       pos -= (slen + pad + 2);
     } else {
       ctx.scratch = nullptr;
@@ -3588,14 +3652,100 @@ struct DirectEval : ColdCtx {
                      bool parallel) {
     if (n == 0) return;
     double* const vals = f_.vals;
+    bool any_dyn = false;
+    for (size_t k = 0; k < n; ++k) {
+      if (m_.types[dst[k].v].is_dyn() || m_.types[src[k].v].is_dyn()) {
+        any_dyn = true;
+        break;
+      }
+    }
+    if (any_dyn) {
+      // Independent home-buffer ownership on carried/merged kDyn transfers:
+      // snapshot all dynamic sources whenever parallel or any src/dst share a
+      // slot or HomeId so swaps and self-updates never alias or UAF.
+      struct DynSnap {
+        bool is_empty = true;
+        uint32_t rank = 1;
+        int32_t dims[4] = {0, 1, 1, 1};
+        std::vector<double> data;
+      };
+      std::vector<DynSnap> snaps(n);
+      for (size_t k = 0; k < n; ++k) {
+        if (!m_.types[dst[k].v].is_dyn()) continue;
+        const DynBuf sb = load_dyn_buf(vals + voff(src[k]));
+        DynSnap sn;
+        if (sb.is_empty()) {
+          sn.is_empty = true;
+          sn.rank = m_.types[dst[k].v].rank;
+        } else {
+          sn.is_empty = false;
+          sn.rank = sb.rank();
+          for (uint32_t d = 0; d < 4; ++d) sn.dims[d] = sb.dims_ptr()[d];
+          const int64_t len = sb.len();
+          if (len > 0) sn.data.assign(sb.cdata(), sb.cdata() + len);
+        }
+        snaps[k] = std::move(sn);
+      }
+      // Snapshot static values too if parallel or overlapping.
+      std::vector<std::vector<double>> static_snaps;
+      bool static_snap_needed = false;
+      if (parallel && n > 1) {
+        for (size_t j = 0; j < n && !static_snap_needed; ++j) {
+          if (m_.types[dst[j].v].is_dyn()) continue;
+          const uint32_t d0 = voff(dst[j]);
+          const int64_t dlen = m_.types[dst[j].v].storage_doubles();
+          for (size_t k = j + 1; k < n && !static_snap_needed; ++k)
+            static_snap_needed = ranges_overlap(
+                d0, dlen, voff(src[k]), m_.types[src[k].v].storage_doubles());
+        }
+      }
+      if (static_snap_needed) {
+        static_snaps.resize(n);
+        for (size_t k = 0; k < n; ++k) {
+          if (m_.types[dst[k].v].is_dyn()) continue;
+          const int64_t len = m_.types[dst[k].v].storage_doubles();
+          const double* sp = vals + voff(src[k]);
+          if (len > 0) static_snaps[k].assign(sp, sp + len);
+        }
+      }
+      for (size_t k = 0; k < n; ++k) {
+        const uint32_t d = voff(dst[k]);
+        if (m_.types[dst[k].v].is_dyn()) {
+          const DynSnap& sn = snaps[k];
+          if (sn.is_empty) {
+            store_dyn_buf(vals + d, DynBuf::empty(sn.rank));
+          } else {
+            const HomeId h = primal_home(dst[k]);
+            const int64_t len = static_cast<int64_t>(sn.data.size());
+            double* p = dyn_pool().resize(h.id, len);
+            if (len > 0)
+              std::memcpy(p, sn.data.data(),
+                          static_cast<size_t>(len) * sizeof(double));
+            store_dyn_buf(vals + d, DynBuf::owned(p, h, sn.rank, sn.dims));
+          }
+        } else {
+          const int64_t len = m_.types[dst[k].v].storage_doubles();
+          if (static_snap_needed) {
+            if (len > 0)
+              std::memcpy(vals + d, static_snaps[k].data(),
+                          static_cast<size_t>(len) * sizeof(double));
+          } else {
+            const uint32_t s = voff(src[k]);
+            if (s != d) copy_small_or_mem(vals + d, vals + s, len);
+          }
+        }
+      }
+      return;
+    }
     if (parallel && n > 1) {
       bool overlap = false;
       for (size_t j = 0; j < n && !overlap; ++j) {
         const uint32_t d0 = voff(dst[j]), s0 = voff(src[j]);
         if (d0 == s0) continue;
-        const int64_t dlen = L(dst[j]);
+        const int64_t dlen = m_.types[dst[j].v].storage_doubles();
         for (size_t k = j + 1; k < n && !overlap; ++k)
-          overlap = ranges_overlap(d0, dlen, voff(src[k]), L(src[k]));
+          overlap = ranges_overlap(d0, dlen, voff(src[k]),
+                                   m_.types[src[k].v].storage_doubles());
       }
       if (overlap) {
         struct Pair {
@@ -4128,15 +4278,16 @@ struct DirectEval : ColdCtx {
           const ValueId x = in(op, k);
           if (m_.type(x).is_dyn()) {
             const DynBuf b = load_dyn_buf(K(x));
-            const int64_t len = b.len();
+            const int64_t len = b.is_empty() ? 0 : b.len();
+            const uint32_t rank = b.is_empty() ? m_.type(x).rank : b.rank();
+            const int32_t zdims[4] = {0, 1, 1, 1};
+            const int32_t* dp = b.is_empty() ? zdims : b.dims_ptr();
+            tape.reserve_f64(tape.f64_top + len + 6);
             if (len > 0) tape.push_f64(b.cdata(), len);
             double meta[6] = {
-                static_cast<double>(b.dims_ptr()[0]),
-                static_cast<double>(b.dims_ptr()[1]),
-                static_cast<double>(b.dims_ptr()[2]),
-                static_cast<double>(b.dims_ptr()[3]),
-                static_cast<double>(b.rank()),
-                static_cast<double>(len),
+                static_cast<double>(dp[0]), static_cast<double>(dp[1]),
+                static_cast<double>(dp[2]), static_cast<double>(dp[3]),
+                static_cast<double>(rank),  static_cast<double>(len),
             };
             tape.push_f64(meta, 6);
             continue;
@@ -4152,75 +4303,109 @@ struct DirectEval : ColdCtx {
       case OpKind::TapeReadF64: {
         int64_t& pos =
             op.kind == OpKind::TapeReadF64 ? tape.f64_cursor : tape.f64_top;
-        if (op.n_out > 1) {
-          int64_t scan = pos;
-          for (int k = op.n_out - 1; k >= 0; --k) {
-            const ValueId y = out(op, k);
-            if (m_.type(y).is_dyn()) {
-              if (scan < 6) [[unlikely]]
-                throw std::logic_error(
-                    "StanLIR: kDyn f64 tape underflow (meta)");
-              scan -= 6;
-              const int32_t dims[4] = {
-                  static_cast<int32_t>(tape.f64[scan + 0]),
-                  static_cast<int32_t>(tape.f64[scan + 1]),
-                  static_cast<int32_t>(tape.f64[scan + 2]),
-                  static_cast<int32_t>(tape.f64[scan + 3]),
-              };
-              const uint32_t rank = static_cast<uint32_t>(tape.f64[scan + 4]);
-              const int64_t len = static_cast<int64_t>(tape.f64[scan + 5]);
-              if (rank < 1 || rank > 4 ||
-                  checked_dyn_product(rank, dims) != len || scan < len)
-                throw std::logic_error(
-                    "StanLIR: kDyn f64 tape corrupt/underflow");
-              scan -= len;
-            } else {
-              const int64_t len = L(y);
-              if (len > 0 && scan < len) [[unlikely]]
-                throw std::logic_error("StanLIR: f64 tape underflow");
-              if (len > 0) scan -= len;
-            }
-          }
-        }
+        auto checked_tape_i32 = [](double raw, const char* what) -> int32_t {
+          if (!std::isfinite(raw) || raw != std::trunc(raw) ||
+              raw < static_cast<double>(INT32_MIN) ||
+              raw > static_cast<double>(INT32_MAX))
+            throw std::logic_error(std::string("StanLIR: corrupt tape ") +
+                                   what);
+          return static_cast<int32_t>(raw);
+        };
+        auto checked_tape_i64 = [](double raw, int64_t max_v,
+                                   const char* what) -> int64_t {
+          if (!std::isfinite(raw) || raw != std::trunc(raw) || raw < 0.0 ||
+              raw > static_cast<double>(max_v))
+            throw std::logic_error(std::string("StanLIR: corrupt tape ") +
+                                   what);
+          return static_cast<int64_t>(raw);
+        };
+        int64_t scan = pos;
         for (int k = op.n_out - 1; k >= 0; --k) {
           const ValueId y = out(op, k);
           if (m_.type(y).is_dyn()) {
-            if (pos < 6) [[unlikely]]
+            if (scan < 6) [[unlikely]]
               throw std::logic_error("StanLIR: kDyn f64 tape underflow (meta)");
-            pos -= 6;
+            scan -= 6;
             const int32_t dims[4] = {
-                static_cast<int32_t>(tape.f64[pos + 0]),
-                static_cast<int32_t>(tape.f64[pos + 1]),
-                static_cast<int32_t>(tape.f64[pos + 2]),
-                static_cast<int32_t>(tape.f64[pos + 3]),
+                checked_tape_i32(tape.f64[scan + 0], "dim0"),
+                checked_tape_i32(tape.f64[scan + 1], "dim1"),
+                checked_tape_i32(tape.f64[scan + 2], "dim2"),
+                checked_tape_i32(tape.f64[scan + 3], "dim3"),
             };
-            const uint32_t rank = static_cast<uint32_t>(tape.f64[pos + 4]);
-            const int64_t len = static_cast<int64_t>(tape.f64[pos + 5]);
-            if (rank < 1 || rank > 4 ||
-                checked_dyn_product(rank, dims) != len || pos < len)
+            const int32_t rank_i = checked_tape_i32(tape.f64[scan + 4], "rank");
+            if (rank_i < 1 || rank_i > 4 ||
+                static_cast<uint32_t>(rank_i) != m_.type(y).rank)
+              throw std::logic_error("StanLIR: kDyn f64 tape rank mismatch");
+            const uint32_t rank = static_cast<uint32_t>(rank_i);
+            const int64_t len =
+                checked_tape_i64(tape.f64[scan + 5], scan, "len");
+            if (checked_dyn_product(rank, dims) != len)
               throw std::logic_error(
-                  "StanLIR: kDyn f64 tape corrupt/underflow (rank=" +
-                  std::to_string(rank) + " len=" + std::to_string(len) +
-                  " pos=" + std::to_string(pos) +
-                  " val=" + std::to_string(y.v) + ")");
-            pos -= len;
+                  "StanLIR: kDyn f64 tape product/len mismatch");
+            scan -= len;
+          } else {
+            const int64_t len = L(y);
+            if (len > 0 && scan < len) [[unlikely]]
+              throw std::logic_error("StanLIR: f64 tape underflow");
+            if (len > 0) scan -= len;
+          }
+        }
+        // All metadata and lengths validated; pre-size dynamic home buffers
+        // before committing cursor update.
+        int64_t cur = pos;
+        struct DynTarget {
+          ValueId y;
+          double* dst;
+          int64_t src_off;
+          int64_t len;
+          uint32_t rank;
+          int32_t dims[4];
+        };
+        std::vector<DynTarget> dyn_targets;
+        for (int k = op.n_out - 1; k >= 0; --k) {
+          const ValueId y = out(op, k);
+          if (m_.type(y).is_dyn()) {
+            cur -= 6;
+            DynTarget dt;
+            dt.y = y;
+            for (int d = 0; d < 4; ++d)
+              dt.dims[d] = static_cast<int32_t>(tape.f64[cur + d]);
+            dt.rank = static_cast<uint32_t>(tape.f64[cur + 4]);
+            dt.len = static_cast<int64_t>(tape.f64[cur + 5]);
+            cur -= dt.len;
+            dt.src_off = cur;
             const HomeId h = primal_home(y);
-            double* dst = dyn_pool().resize(h.id, len);
-            if (len > 0)
-              std::memcpy(dst, tape.f64 + pos, (size_t)len * sizeof(double));
-            store_dyn_buf(V(y), DynBuf::owned(dst, h, rank, dims));
+            dt.dst = dyn_pool().resize(h.id, dt.len);
+            dyn_targets.push_back(dt);
+          } else {
+            const int64_t len = L(y);
+            if (len > 0) cur -= len;
+          }
+        }
+        // Commit writes & cursor atomically (no throwing ops below).
+        cur = pos;
+        size_t di = 0;
+        for (int k = op.n_out - 1; k >= 0; --k) {
+          const ValueId y = out(op, k);
+          if (m_.type(y).is_dyn()) {
+            const DynTarget& dt = dyn_targets[di++];
+            if (dt.len > 0)
+              std::memcpy(dt.dst, tape.f64 + dt.src_off,
+                          static_cast<size_t>(dt.len) * sizeof(double));
+            store_dyn_buf(
+                V(y), DynBuf::owned(dt.dst, primal_home(y), dt.rank, dt.dims));
+            cur = dt.src_off;
             continue;
           }
           const int64_t len = L(y);
           if (len <= 0) continue;
-          if (pos < len) [[unlikely]]
-            throw std::logic_error("StanLIR: f64 tape underflow");
-          pos -= len;
+          cur -= len;
           if (len == 1)
-            V(y)[0] = tape.f64[pos];
+            V(y)[0] = tape.f64[cur];
           else
-            std::memcpy(V(y), tape.f64 + pos, (size_t)len * sizeof(double));
+            std::memcpy(V(y), tape.f64 + cur, (size_t)len * sizeof(double));
         }
+        pos = cur;
         return 0;
       }
       case OpKind::TapePushBit:
@@ -4286,6 +4471,9 @@ struct DirectEval : ColdCtx {
     }
     const ValueId v = in(op, 0);
     if (m_.type(v).is_dyn()) {
+      if (op.n_in != 1 || (op.law & (kAdjZeroRange | kInsertRun)) != 0)
+        throw std::logic_error(
+            "StanLIR: partial/indexed/range AdjZero is unsupported on kDyn");
       store_dyn_buf(C(v), DynBuf::empty(m_.type(v).rank));
       return 0;
     }
@@ -4311,6 +4499,7 @@ struct DirectEval : ColdCtx {
   }
 
   int32_t exec_op(OpId oi, const Op& op) {
+    if (is_dyn_op(op.kind)) count_dyn_op_exec();
     TapeArena& tape = f_.tape;
     switch (op.kind) {
       case OpKind::Const:
@@ -4485,6 +4674,10 @@ struct DirectEval : ColdCtx {
       case OpKind::AdjRead: {
         const ValueId v = in(op, 0), y = out(op);
         if (m_.type(v).is_dyn()) {
+          if (op.n_in != 1 || !m_.type(y).is_dyn() ||
+              m_.type(y).rank != m_.type(v).rank)
+            throw std::logic_error(
+                "StanLIR: dynamic AdjRead requires matching dynamic result");
           // Deep-snapshot adjoint payload into y's own HomeId buffer so a
           // subsequent AdjZero on v cannot clobber this snapshot!
           const DynBuf sb = load_dyn_buf(C(v));
@@ -5098,20 +5291,20 @@ int64_t dk_qf_idata(const DynKernelShape* ins, int, uint8_t variant,
 
 const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
   static const DynKernelSpec kSpecs[] = {
-      {OP_DOT, dk_dot_shape, dk_zero_scratch, dk_no_idata},
-      {OP_SUM_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata},
-      {OP_PROD_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata},
-      {OP_LOG_SUM_EXP, dk_red1_shape, dk_lse_scratch, dk_no_idata},
-      {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata},
-      {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata},
-      {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata},
-      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata},
+      {OP_DOT, dk_dot_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_SUM_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_PROD_VEC, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_LOG_SUM_EXP, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_MEAN, dk_red1_shape, dk_zero_scratch, dk_no_idata, false},
+      {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
+      {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false},
       {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
-       dk_mvn_idata},
+       dk_mvn_idata, true},
       {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,
-       dk_tri_low_idata},
-      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata},
-      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata},
+       dk_tri_low_idata, false},
+      {OP_QUAD_FORM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false},
+      {OP_QUAD_FORM_SYM, dk_qf_shape, dk_zero_scratch, dk_qf_idata, false},
   };
   for (const DynKernelSpec& s : kSpecs)
     if (s.opcode == opcode) return &s;

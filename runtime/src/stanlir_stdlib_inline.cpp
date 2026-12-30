@@ -681,7 +681,8 @@ int rewrite_guarded_binomial_one_to_bernoulli_logit(Module& m,
 
 int pass_inline_stdlib_densities(Module& m, uint32_t fn_idx,
                                  const PassOptions& opt, PassStats* stats) {
-  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role) || has_dyn_types(m, fn_idx))
+    return 0;
   rewrite_guarded_binomial_one_to_bernoulli_logit(m, fn_idx);
   // Most programs (and every program that finish_program sees after the
   // model pipeline) have no density call: skip the analysis.

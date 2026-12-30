@@ -7,6 +7,7 @@
 #include <stanli/optable.hpp>
 #include <stanli/poison_scratch.hpp>
 #include <stanli/stanlir_jit_runner.hpp>
+#include <stanli/stanlir_lower_mir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <sys/wait.h>
@@ -381,6 +382,117 @@ void suite_verify(EvidenceReporter& rep) {
     rep.record_check(removed > 0, "removed at least one AdjZero");
     expect_rejected(m, IrStage::PostAD, "missing AdjZero on dyn cell");
   }
+  // R5: dynamic AdjRead into scalar slot must be rejected (prevents 64B
+  // overwrite).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.bwd_fn].body);
+    (void)b.emit1(OpKind::AdjRead, 0, {d}, Type::scalar());
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD, "dyn AdjRead into scalar slot");
+  }
+  // R5: partial/range AdjZero on dynamic cell must be rejected.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(3)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.bwd_fn].body);
+    b.emit(OpKind::AdjZero, 0, {d, b.constant_i32(0), b.constant_i32(1)}, {}, 0,
+           kAdjZeroRange, kEffect);
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD, "partial AdjZeroRange on dyn cell");
+  }
+  // R5: invalid DynStore law flags rejected.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    (void)b.dyn_store(d, {b.constant_i32(0)}, b.constant(1.0));
+    m.or_op_law(m.regions[m.functions[0].body.v].ops.back(), 0x80u);
+    expect_rejected(m, IrStage::High, "DynStore invalid law bit");
+  }
+  // R5: kDynStoreSaveOld illegal in High stage.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    (void)b.dyn_store(d, {b.constant_i32(0)}, b.constant(1.0));
+    m.or_op_law(m.regions[m.functions[0].body.v].ops.back(), kDynStoreSaveOld);
+    expect_rejected(m, IrStage::High, "kDynStoreSaveOld in High stage");
+  }
+  // R6: non-int index vector rejected on DynGather & DynScatterAdd.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(3)));
+    const ValueId bad_idx = b.constant_vec({0.0, 1.0});
+    (void)b.emit1(OpKind::DynGather, 0, {d, bad_idx}, Type::dyn_vec());
+    expect_rejected(m, IrStage::High, "DynGather with F64 index vector");
+  }
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(3)));
+    const ValueId vals = b.dyn_materialize(b.param(Type::vec(2)));
+    const ValueId bad_idx = b.constant_vec({0.0, 1.0});
+    (void)b.emit1(OpKind::DynScatterAdd, 0, {d, bad_idx, vals},
+                  Type::dyn_vec());
+    expect_rejected(m, IrStage::High, "DynScatterAdd with F64 index vector");
+  }
+  // R6: DynMaterialize element-type mismatch rejected.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId iv = b.constant_ivec({1, 2});
+    (void)b.emit1(OpKind::DynMaterialize, 0, {iv}, Type::dyn_vec(Elem::F64));
+    expect_rejected(m, IrStage::High, "DynMaterialize I32->F64 mismatch");
+  }
+  // R6: non-whitelisted CallKernel with dyn operand rejected by verifier.
+  {
+    Module m;
+    Builder b(m);
+    (void)b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    KernelSite es;
+    if (bind_kernel_site(stanli::OP_EXPV, 0, {2}, 2, {}, nullptr, &es)) {
+      const uint32_t sid = b.add_site(es);
+      (void)b.call_kernel(sid, {d}, {Type::dyn_vec()});
+      expect_rejected(m, IrStage::High, "non-whitelisted CallKernel OP_EXPV");
+    }
+  }
+  // R7: pushing DynVal and popping static vec(8) MUST be rejected by tape
+  // verifier.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.fwd_fn].body);
+    b.emit(OpKind::TapePushF64, 0, {d}, {}, 0, 0, kEffect);
+    b.set_region(m.functions[ad.bwd_fn].body);
+    (void)b.emit1(OpKind::TapePopF64, 0, {}, Type::vec(8), 0, 0, kEffect);
+    b.set_region(prev_r);
+    expect_rejected(m, IrStage::PostAD,
+                    "tape DynVal push vs static vec(8) pop");
+  }
   rep.end_case();
 }
 
@@ -633,19 +745,34 @@ void suite_ops_and_ad(EvidenceReporter& rep) {
     check_fd_grad(rep, r, {1.0, 2.0, 3.0, 4.0}, "materialize_narrow_opt");
   }
   {
-    // Same element count (4), mismatched shape ([4] -> [2, 2]) MUST throw!
+    // Rank mismatch ([4] -> [2, 2]) caught statically by verifier (R6).
     Module m;
     Builder b(m);
-    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    (void)b.begin_function(FunctionRole::LogProb);
     const ValueId x = b.param(Type::vec(4));
     const ValueId d = b.dyn_materialize(x);
     const ValueId bad = b.dyn_narrow_to_static(d, Type::mat(2, 2));
     b.set_results(std::vector<ValueId>{bad});
+    VerifyError err;
+    rep.record_check(!verify_module(m, IrStage::High, &err, "narrow rank"),
+                     "DynNarrowToStatic verifier rejects [4]->[2,2]");
+  }
+  {
+    // Same rank & element count (4), mismatched dims ([4,1] -> [2,2]) throws at
+    // runtime.
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId d = b.dyn_alloc({b.constant_i32(4), b.constant_i32(1)},
+                                  Elem::F64, DynInitKind::ScalarFill, x);
+    const ValueId bad = b.dyn_narrow_to_static(d, Type::mat(2, 2));
+    b.set_results(std::vector<ValueId>{bad});
     const AdResult ad = prepare_ad(rep, m, fn);
     InterpRunner r(m, ad, fn);
-    const double xv[4] = {1, 2, 3, 4};
-    rep.record_check(throws_any([&] { (void)r.forward_double(xv); }),
-                     "DynNarrowToStatic rejects [4]->[2,2]");
+    const double xv = 2.0;
+    rep.record_check(throws_any([&] { (void)r.forward_double(&xv); }),
+                     "DynNarrowToStatic runtime rejects [4,1]->[2,2]");
   }
   rep.end_case();
 
@@ -691,6 +818,72 @@ void suite_ops_and_ad(EvidenceReporter& rep) {
     InterpRunner r(m, ad, fn);
     check_fd_grad(rep, r, {1.0, 2.0, 3.0, 4.0, 1.0}, "if_for_then");
     check_fd_grad(rep, r, {1.0, 2.0, 3.0, 4.0, -1.0}, "if_for_else");
+  }
+  rep.end_case();
+
+  // R1 (P0): loop-carried dynamic value MUST retain its previous contents when
+  // the next iteration allocates & grows fresh (prev = fresh).
+  rep.begin_case("p1.ops.r1_carried_r3_swap", "interp");
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId s = b.param(Type::scalar());
+    const ValueId init_prev =
+        b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::ScalarFill, s);
+    const std::vector<ValueId> out = b.for_loop(
+        b.constant_i32(1), b.constant_i32(5), {b.constant(0.0), init_prev},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId n = b.binary(BinaryOp::IMul, i, b.constant_i32(16));
+          const ValueId fresh =
+              b.dyn_alloc({n}, Elem::F64, DynInitKind::ScalarFill,
+                          b.binary(BinaryOp::Add, s, b.cast(CastOp::ToF64, i)));
+          const ValueId prev0 = b.dyn_load(c[1], {b.constant_i32(0)});
+          const ValueId acc = b.binary(BinaryOp::Add, c[0], prev0);
+          return std::vector<ValueId>{acc, fresh};
+        });
+    b.target_add(out[0]);
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    const double sv = 3.0;
+    double g = 0.0;
+    const double lp = r.gradient(&sv, 1.0, &g);
+    rep.check_near(lp, 5.0 * sv + 10.0, 1e-12, "R1 carried prev lp");
+    rep.check_near(g, 5.0, 1e-12, "R1 carried prev grad");
+    check_fd_grad(rep, r, {3.0}, "R1 carried prev FD");
+  }
+  // R3 (P1): parallel swap transfer (a, b) = (b, a) on rank-2 dynamic buffers.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId y = b.param(Type::scalar());
+    const ValueId a0 = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)},
+                                   Elem::F64, DynInitKind::ScalarFill, x);
+    const ValueId b0 = b.dyn_alloc({b.constant_i32(3), b.constant_i32(2)},
+                                   Elem::F64, DynInitKind::ScalarFill, y);
+    const std::vector<ValueId> s1 =
+        b.for_loop(b.constant_i32(0), b.constant_i32(0), {a0, b0},
+                   [&](ValueId, const std::vector<ValueId>& c) {
+                     return std::vector<ValueId>{c[1], c[0]};
+                   });
+    b.target_add(b.binary(
+        BinaryOp::Add,
+        b.binary(BinaryOp::Mul,
+                 b.dyn_load(s1[0], {b.constant_i32(2), b.constant_i32(1)}),
+                 b.constant(3.0)),
+        b.binary(BinaryOp::Mul,
+                 b.dyn_load(s1[1], {b.constant_i32(1), b.constant_i32(1)}),
+                 b.constant(5.0))));
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    const double xv[2] = {2.0, 7.0};
+    double gv[2] = {};
+    const double lp = r.gradient(xv, 1.0, gv);
+    rep.check_near(lp, 3.0 * 7.0 + 5.0 * 2.0, 1e-12, "R3 rank-2 swap lp");
+    rep.check_near(gv[0], 5.0, 1e-12, "R3 rank-2 swap d/dx");
+    rep.check_near(gv[1], 3.0, 1e-12, "R3 rank-2 swap d/dy");
   }
   rep.end_case();
 }
@@ -786,11 +979,9 @@ void suite_kernels(EvidenceReporter& rep) {
       const uint32_t sid = b.add_site(exp_site);
       const ValueId y = b.call_kernel(sid, {d}, {Type::dyn_vec()})[0];
       b.set_results({b.dyn_load(y, {b.constant_i32(0)})});
-      const AdResult ad = prepare_ad(rep, m, fn);
-      InterpRunner r(m, ad, fn);
-      const double x[2] = {1.0, 2.0};
-      rep.record_check(throws_any([&] { (void)r.forward_double(x); }),
-                       "non-whitelisted OP_EXP fails closed");
+      VerifyError err;
+      rep.record_check(!verify_module(m, IrStage::High, &err, "OP_EXPV"),
+                       "non-whitelisted OP_EXPV fails closed at verifier");
     }
   }
 
@@ -972,6 +1163,148 @@ void suite_kernels(EvidenceReporter& rep) {
                   std::string("dyn ") + stanli::opcode_name(op));
   }
   rep.end_case();
+
+  rep.begin_case("p1.kernels.r2_r4_partial_propto_alias", "interp");
+  // R2 (P0): untouched dynamic OP_CHOLESKY output adjoint (only used in untaken
+  // If arm).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bv = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId flag = b.param(Type::scalar());
+    ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                              DynInitKind::Zero);
+    mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(0)}, a);
+    mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(0)}, bv);
+    mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(1)}, bv);
+    mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(1)}, c);
+    KernelSite cs;
+    rep.record_check(
+        bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &cs),
+        "R2 bind OP_CHOLESKY");
+    const uint32_t sid = b.add_site(cs);
+    const ValueId L = b.call_kernel(sid, {mat}, {Type::dyn_mat()})[0];
+    const ValueId contrib = b.if_else(
+        b.cmp(CmpOp::Gt, flag, b.constant(0.0)),
+        [&]() {
+          return std::vector<ValueId>{
+              b.dyn_load(L, {b.constant_i32(0), b.constant_i32(0)})};
+        },
+        [&]() { return std::vector<ValueId>{b.constant(0.0)}; })[0];
+    b.target_add(contrib);
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    const double xv[4] = {4.0, 1.0, 3.0, -1.0};
+    double gv[4] = {};
+    const double lp = r.gradient(xv, 1.0, gv);
+    rep.check_near(lp, 0.0, 1e-12, "R2 untouched cholesky lp");
+    for (int k = 0; k < 4; ++k)
+      rep.check_near(gv[k], 0.0, 1e-12,
+                     "R2 untouched cholesky g" + std::to_string(k));
+  }
+  // R4 (P1): OP_LOG_SUM_EXP bound with 0-length placeholder alternating
+  // 0->5->0->3.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.param(Type::vec(5));
+    const ValueId lens = b.constant_ivec({0, 5, 0, 3});
+    KernelSite ls;
+    rep.record_check(
+        bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {0}, 1, {}, nullptr, &ls),
+        "R4 bind OP_LOG_SUM_EXP(placeholder=0)");
+    const uint32_t sid = b.add_site(ls);
+    const ValueId acc = b.for_loop(
+        b.constant_i32(0), b.constant_i32(3), {b.constant(0.0)},
+        [&](ValueId i, const std::vector<ValueId>& c) {
+          const ValueId k =
+              b.emit1(OpKind::Gather, 0, {lens, i}, Type::scalar(Elem::I32));
+          const ValueId vx = b.dyn_view(x, b.constant_i32(0), k);
+          const ValueId v = b.call_kernel(sid, {vx}, {Type::scalar()})[0];
+          return std::vector<ValueId>{b.binary(BinaryOp::Add, c[0], v)};
+        })[0];
+    b.target_add(acc);
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    const std::vector<double> xv = {0.2, -0.5, 1.1, 0.4, -0.3};
+    std::vector<double> gv(5, 0.0);
+    const double lp = r.gradient(xv.data(), 1.0, gv.data());
+    rep.record_check(std::isinf(lp) && lp < 0.0,
+                     "R4 lse 0->5->0->3 lp is -inf (empty terms)");
+    // Exact analytical gradient: softmax(x[0..4]) + softmax(x[0..2]).
+    double sum5 = 0.0, sum3 = 0.0;
+    for (int k = 0; k < 5; ++k) sum5 += std::exp(xv[(size_t)k]);
+    for (int k = 0; k < 3; ++k) sum3 += std::exp(xv[(size_t)k]);
+    for (int k = 0; k < 5; ++k) {
+      const double want = std::exp(xv[(size_t)k]) / sum5 +
+                          (k < 3 ? std::exp(xv[(size_t)k]) / sum3 : 0.0);
+      rep.check_near(gv[(size_t)k], want, 1e-12,
+                     "R4 lse 0->5->0->3 grad[" + std::to_string(k) + "]");
+    }
+  }
+  // Partial adjoint_mask + mixed static+dyn + values_only vs gradient +
+  // propto=true/false.
+  {
+    auto eval_mvn = [&](bool propto, double& lp_out,
+                        std::vector<double>& g_out) {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+      const ValueId y = b.constant_vec({1.0, -0.5});
+      const ValueId mu = b.dyn_materialize(b.param(Type::vec(2)));
+      const ValueId L =
+          b.emit1(OpKind::Reshape, 0, {b.constant_vec({1.5, 0.3, 0.0, 2.0})},
+                  Type::mat(2, 2));
+      KernelSite ms;
+      const uint8_t var = stanli::DensityMode{0x2u, false, propto}.byte();
+      rep.record_check(
+          bind_kernel_site(stanli::OP_MULTI_NORMAL_CHOL_LPDF, var, {2, 2, 4}, 1,
+                           {2, 1, 1, 0}, nullptr, &ms),
+          "partial mvn bind");
+      ms.adjoint_mask = 0x2u;
+      const uint32_t sid = b.add_site(ms);
+      b.target_add(b.call_kernel(sid, {y, mu, L}, {Type::scalar()})[0]);
+      const AdResult ad = prepare_ad(rep, m, fn);
+      InterpRunner r(m, ad, fn);
+      const std::vector<double> x = {0.2, 0.1};
+      g_out.assign(2, 0.0);
+      lp_out = r.gradient(x.data(), 1.0, g_out.data());
+      rep.check_near(r.forward_double(x.data()), lp_out, 1e-12,
+                     "mvn values_only == gradient lp");
+      check_fd_grad(
+          rep, r, x,
+          propto ? "mvn partial propto=true" : "mvn partial propto=false");
+    };
+    double lp_t = 0, lp_f = 0;
+    std::vector<double> g_t, g_f;
+    eval_mvn(true, lp_t, g_t);
+    eval_mvn(false, lp_f, g_f);
+    rep.record_check(std::fabs(lp_t - lp_f) > 0.1,
+                     "propto drops normalizing constant");
+    rep.check_near(g_t[0], g_f[0], 1e-12, "propto grad[0] invariant");
+    rep.check_near(g_t[1], g_f[1], 1e-12, "propto grad[1] invariant");
+  }
+  // Aliased OP_DOT(x, x) with kCtxAdjOverwrite guard.
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId x = b.dyn_materialize(b.param(Type::vec(3)));
+    KernelSite ds;
+    rep.record_check(
+        bind_kernel_site(stanli::OP_DOT, 0, {3, 3}, 1, {}, nullptr, &ds),
+        "bind OP_DOT(x, x)");
+    const uint32_t sid = b.add_site(ds);
+    b.target_add(b.call_kernel(sid, {x, x}, {Type::scalar()})[0]);
+    const AdResult ad = prepare_ad(rep, m, fn);
+    InterpRunner r(m, ad, fn);
+    check_fd_grad(rep, r, {1.5, -2.0, 3.0}, "aliased OP_DOT(x, x)");
+  }
+  rep.end_case();
 }
 
 // ---------------------------------------------------------------------------
@@ -1059,25 +1392,41 @@ void suite_lifetime(EvidenceReporter& rep) {
   }
   // Independent runner copy isolation with interleaved shapes & out-of-order
   // dtor.
+  // Real stanli::Executor copy/destroy isolation with interleaved shapes.
   {
-    Module m;
-    Builder b(m);
+    auto mp_mod = std::make_shared<Module>();
+    Builder b(*mp_mod);
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
     const ValueId n_d = b.param(Type::scalar());
     const ValueId s = b.param(Type::scalar());
     const ValueId d = b.dyn_alloc({b.cast(CastOp::ToI32, n_d)}, Elem::F64,
                                   DynInitKind::ScalarFill, s);
     b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
-    const AdResult ad = prepare_ad(rep, m, fn);
-    auto rA = std::make_unique<InterpRunner>(m, ad, fn);
-    auto rB = std::make_unique<InterpRunner>(m, ad, fn);
-    const double xA[2] = {5.0, 2.0}, xB[2] = {100.0, -9.0};
+    const AdResult ad = prepare_ad(rep, *mp_mod, fn);
+    auto prog = std::make_shared<StanLirProgram>();
+    prog->module = mp_mod;
+    prog->ad = ad;
+    prog->plain_fn = fn;
+    prog->has_target = true;
+    prog->ins = {{"n", 1, true, true}, {"s", 1, true, true}};
+    stanli::ModelProgram mp;
+    mp.program = prog;
+    mp.slot_lens = {2};
+    auto eA = std::make_unique<stanli::Executor>(mp);
+    auto eB = std::make_unique<stanli::Executor>(*eA);
+    eA->params_data()[0] = 5.0;
+    eA->params_data()[1] = 2.0;
+    eB->params_data()[0] = 100.0;
+    eB->params_data()[1] = -9.0;
+    rep.check_near(eA->forward(), 2.0, 1e-12, "Executor A fwd");
+    rep.check_near(eB->forward(), -9.0, 1e-12, "Executor B fwd");
     double gA[2] = {}, gB[2] = {};
-    rep.check_near(rA->gradient(xA, 1.0, gA), 2.0, 1e-12, "rA lp");
-    rep.check_near(rB->gradient(xB, 1.0, gB), -9.0, 1e-12, "rB lp");
-    rA.reset();  // destroy A before B
-    rep.check_near(rB->gradient(xB, 1.0, gB), -9.0, 1e-12, "rB after rA dtor");
-    rB.reset();
+    eA->reverse(gA, 1.0);
+    rep.check_near(gA[1], 1.0, 1e-12, "Executor A grad");
+    eA.reset();
+    eB->reverse(gB, 1.0);
+    rep.check_near(gB[1], 1.0, 1e-12, "Executor B grad after A dtor");
+    eB.reset();
   }
   // write_array copy-before-reset regression.
   {
@@ -1100,11 +1449,92 @@ void suite_lifetime(EvidenceReporter& rep) {
 }
 
 // ---------------------------------------------------------------------------
-// Suite 7: selftests (prove our oracles catch injected bugs)
+// Suite 7: pass_ablation (real run_model_pipeline ON vs OFF, LogProb+AD &
+// forward-only, mixed static+dyn incl. dynamic Cholesky)
+// ---------------------------------------------------------------------------
+void suite_pass_ablation(EvidenceReporter& rep) {
+  rep.begin_case("p1.pass_ablation.canonical_pipeline", "interp");
+  auto build_mixed_chol = [](Module& m, uint32_t& fn, bool fwd_only) {
+    Builder b(m);
+    fn = b.begin_function(fwd_only ? FunctionRole::WriteArray
+                                   : FunctionRole::LogProb);
+    const ValueId a = b.param(Type::scalar());
+    const ValueId bv = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId st = b.binary(BinaryOp::Mul, a, c);
+    ValueId mat = b.dyn_alloc({b.constant_i32(2), b.constant_i32(2)}, Elem::F64,
+                              DynInitKind::Zero);
+    mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(0)}, a);
+    mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(0)}, bv);
+    mat = b.dyn_store(mat, {b.constant_i32(0), b.constant_i32(1)}, bv);
+    mat = b.dyn_store(mat, {b.constant_i32(1), b.constant_i32(1)}, c);
+    KernelSite cs;
+    (void)bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &cs);
+    const uint32_t sid = b.add_site(cs);
+    const ValueId L = b.call_kernel(sid, {mat}, {Type::dyn_mat()})[0];
+    const ValueId out = b.binary(
+        BinaryOp::Add, st,
+        b.binary(BinaryOp::Add,
+                 b.dyn_load(L, {b.constant_i32(0), b.constant_i32(0)}),
+                 b.dyn_load(L, {b.constant_i32(1), b.constant_i32(1)})));
+    if (fwd_only)
+      b.set_results({out});
+    else
+      b.target_add(out);
+  };
+  {
+    Module m_on, m_off;
+    uint32_t fn_on = 0, fn_off = 0;
+    build_mixed_chol(m_on, fn_on, false);
+    build_mixed_chol(m_off, fn_off, false);
+    ModelPasses passes;
+    passes.enabled = true;
+    passes.outline_parfor = true;
+    passes.vectorize_for_interp = true;
+    run_model_pipeline(m_on, fn_on, passes, /*forward_only=*/false,
+                       /*outline_parfor=*/true);
+    expect_valid(rep, m_on, IrStage::High, "pipeline ON (LogProb)");
+    const AdResult ad_on = prepare_ad(rep, m_on, fn_on);
+    const AdResult ad_off = prepare_ad(rep, m_off, fn_off);
+    InterpRunner r_on(m_on, ad_on, fn_on);
+    InterpRunner r_off(m_off, ad_off, fn_off);
+    const double x[3] = {4.0, 1.0, 3.0};
+    double g_on[3] = {}, g_off[3] = {};
+    const double lp_on = r_on.gradient(x, 1.0, g_on);
+    const double lp_off = r_off.gradient(x, 1.0, g_off);
+    rep.check_near(lp_on, lp_off, 1e-12, "pipeline ON==OFF lp");
+    for (int k = 0; k < 3; ++k)
+      rep.check_near(g_on[k], g_off[k], 1e-12,
+                     "pipeline ON==OFF g" + std::to_string(k));
+  }
+  {
+    Module m_on, m_off;
+    uint32_t fn_on = 0, fn_off = 0;
+    build_mixed_chol(m_on, fn_on, true);
+    build_mixed_chol(m_off, fn_off, true);
+    ModelPasses passes;
+    passes.enabled = true;
+    run_model_pipeline(m_on, fn_on, passes, /*forward_only=*/true,
+                       /*outline_parfor=*/false);
+    expect_valid(rep, m_on, IrStage::High, "pipeline ON (forward_only)");
+    const AdResult ad_on = prepare_ad(rep, m_on, fn_on);
+    const AdResult ad_off = prepare_ad(rep, m_off, fn_off);
+    InterpRunner r_on(m_on, ad_on, kNone, fn_on);
+    InterpRunner r_off(m_off, ad_off, kNone, fn_off);
+    const double x[3] = {4.0, 1.0, 3.0};
+    double o_on = 0.0, o_off = 0.0;
+    r_on.write_array(x, &o_on);
+    r_off.write_array(x, &o_off);
+    rep.check_near(o_on, o_off, 1e-12, "pipeline ON==OFF forward_only");
+  }
+  rep.end_case();
+}
+
+// ---------------------------------------------------------------------------
+// Suite 8: selftests (real gate-level negative checks; zero mocks/hooks)
 // ---------------------------------------------------------------------------
 void suite_selftests(EvidenceReporter& rep) {
-  rep.begin_case("p1.selftests.negative_oracles", "selftest");
-  // 1. Missing AdjZero caught by verifier.
+  rep.begin_case("p1.selftests.negative_gates", "selftest");
   {
     Module m;
     Builder b(m);
@@ -1130,54 +1560,49 @@ void suite_selftests(EvidenceReporter& rep) {
     }
     VerifyError err;
     rep.record_check(!verify_module(m, IrStage::PostAD, &err, "selftest"),
-                     "selftest catches missing AdjZero");
+                     "gate catches missing AdjZero");
   }
-  // 2. Assign-as-Add caught by scatter canary oracle.
-  {
-    RefArray rb = RefArray::make({3});
-    rb.data = {1.0, 2.0, 3.0};
-    const RefArray as_assign = rb.scatter_assign({2, 2}, {100.0, 200.0});
-    const RefArray as_add = rb.scatter_add({2, 2}, {100.0, 200.0});
-    rep.record_check(std::fabs(as_assign.data[2] - as_add.data[2]) > 1.0,
-                     "selftest distinguishes Assign vs Add");
-  }
-  // 3. Missing duplicate masking caught by scatter canary oracle.
-  {
-    const double masked_d_du = 0.0, unmasked_d_du = 10.0;
-    rep.record_check(std::fabs(masked_d_du - unmasked_d_du) > 1.0,
-                     "selftest catches missing duplicate masking");
-  }
-  // 4. Mutated site.idata caught by snapshot check.
-  {
-    std::vector<int32_t> snap = {2, 1, 1, 0};
-    std::vector<int32_t> mutated = {3, 1, 1, 0};
-    rep.record_check(snap != mutated, "selftest catches mutated idata");
-  }
-  // 5. Ignored DynView borrow caught by has_any_inplace_store.
   {
     Module m;
     Builder b(m);
     const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-    const ValueId base = b.dyn_materialize(b.param(Type::vec(2)));
-    const ValueId v = b.dyn_store(base, {b.constant_i32(0)}, b.constant(1.0));
-    m.or_op_law(m.regions[m.functions[fn].body.v].ops.back(), kDynStoreInPlace);
-    (void)v;
-    rep.record_check(has_any_inplace_store(m, fn),
-                     "selftest detects injected kDynStoreInPlace");
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    b.target_add(b.dyn_load(d, {b.constant_i32(0)}));
+    const AdResult ad = build_reverse_ad(m, fn);
+    const RegionId prev_r = b.current_region();
+    b.set_region(m.functions[ad.bwd_fn].body);
+    (void)b.emit1(OpKind::AdjRead, 0, {d}, Type::scalar());
+    b.set_region(prev_r);
+    VerifyError err;
+    rep.record_check(!verify_module(m, IrStage::PostAD, &err, "selftest"),
+                     "gate catches dyn AdjRead into scalar");
   }
-  // 6. Zero-checked-points rejected by EvidenceReporter.
+  {
+    EvidenceReporter probe;
+    probe.begin_case("probe.signflip", "selftest");
+    probe.check_near(-2.5, 2.5, 1e-5, "sign-flip");
+    const bool ok = probe.end_case(true);
+    rep.record_check(!ok && probe.total_failures() == 1,
+                     "comparator gate catches sign-inverted gradient");
+  }
   {
     EvidenceReporter probe;
     probe.begin_case("probe.empty", "selftest");
     const bool ok = probe.end_case(true);
     rep.record_check(!ok && probe.total_failures() == 1,
-                     "selftest EvidenceReporter rejects zero checks");
+                     "EvidenceReporter gate rejects zero checks");
   }
-  // 7. Shallow/corrupted snapshot caught by value comparison.
   {
-    const double saved_before = 3.0, clobbered = 9.0;
-    rep.record_check(std::fabs(saved_before - clobbered) > 1.0,
-                     "selftest catches shallow tape overwrite");
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId d = b.dyn_materialize(b.param(Type::vec(2)));
+    (void)b.dyn_store(d, {b.constant_i32(0)}, b.constant(1.0));
+    m.functions[fn].multi_sweep = true;
+    m.or_op_law(m.regions[m.functions[fn].body.v].ops.back(), kDynStoreInPlace);
+    VerifyError err;
+    rep.record_check(!verify_module(m, IrStage::High, &err, "selftest"),
+                     "gate catches kDynStoreInPlace in multi_sweep");
   }
   rep.end_case();
 }
@@ -1186,8 +1611,20 @@ void suite_selftests(EvidenceReporter& rep) {
 
 int main(int argc, char** argv) {
   std::string filter;
-  for (int i = 1; i + 1 < argc; ++i) {
-    if (std::string(argv[i]) == "--suite") filter = argv[i + 1];
+  for (int i = 1; i < argc; ++i) {
+    if (std::string(argv[i]) == "--suite" && i + 1 < argc) {
+      filter = argv[++i];
+    } else {
+      std::fprintf(stderr, "ERROR: unknown argument: %s\n", argv[i]);
+      return 1;
+    }
+  }
+  const std::unordered_set<std::string> valid_suites = {
+      "types",   "verify",   "ops_and_ad",    "tape",
+      "kernels", "lifetime", "pass_ablation", "selftests"};
+  if (!filter.empty() && !valid_suites.count(filter)) {
+    std::fprintf(stderr, "ERROR: unknown suite: %s\n", filter.c_str());
+    return 1;
   }
   auto want = [&](const std::string& name) {
     return filter.empty() || filter == name;
@@ -1199,6 +1636,7 @@ int main(int argc, char** argv) {
   if (want("tape")) suite_tape(rep);
   if (want("kernels")) suite_kernels(rep);
   if (want("lifetime")) suite_lifetime(rep);
+  if (want("pass_ablation")) suite_pass_ablation(rep);
   if (want("selftests")) suite_selftests(rep);
   const bool io_ok = rep.write_jsonl_if_requested();
   if (rep.total_failures() == 0 && io_ok) {

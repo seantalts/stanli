@@ -3770,6 +3770,7 @@ int mark_block_loops(Module& m, uint32_t fn_idx) {
 
 void vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
                           bool block_loops) {
+  if (has_dyn_types(m, fn_idx)) return;
   int rerolled = 0;
   if (m.functions[fn_idx].role != FunctionRole::Callback &&
       (rerolled = reroll_add_chains(m, fn_idx)) != 0)
@@ -3920,6 +3921,7 @@ void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
 }
 
 int pass_lower_elementwise_kernels(Module& m, uint32_t fn_idx) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   return lower_elementwise_kernels(m, fn_idx);
 }
 namespace {
@@ -4086,7 +4088,8 @@ int localize_dead_col_carried(Module& m, uint32_t fn_idx);
 
 int pass_fuse_run_dots(Module& m, uint32_t fn_idx, bool gradient,
                        PassStats* stats) {
-  if (is_post_ad_role(m.functions.at(fn_idx).role)) return 0;
+  if (is_post_ad_role(m.functions.at(fn_idx).role) || has_dyn_types(m, fn_idx))
+    return 0;
   const FnInfo I = analyze(m, fn_idx);
   // Whether region r runs more than once per call: it or an ancestor is a
   // loop body.
@@ -6085,7 +6088,7 @@ int hoist_shared_loop_cones(Module& m, uint32_t fn_idx) {
 
 int pass_fuse_loops(Module& m, uint32_t fn_idx, const PassOptions& opt,
                     uint32_t modes, PassStats* stats) {
-  if (fn_idx >= m.functions.size()) return 0;
+  if (fn_idx >= m.functions.size() || has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   if (modes & kFuseCheckLoops) total += fuse_check_loops_impl(m, fn_idx);
   if (modes & kFuseProducerLoops) total += fuse_producer_loops_impl(m, fn_idx);
