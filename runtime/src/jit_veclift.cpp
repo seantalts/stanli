@@ -398,7 +398,6 @@ Compiled compile(const Module& m,
     c.error = "unsupported target";
     return c;
   }
-  const bool module_has_dyn = has_dyn_ir(m);
   // Generated code addresses slots and adjoint cells with signed 32-bit
   // displacements from the frame's arrays. A frame whose byte offsets could
   // pass 2^31 (with room for a few vectors beyond a value's end) runs on the
@@ -418,8 +417,8 @@ Compiled compile(const Module& m,
     const bool has_state_stack =
         std::any_of(m.sites.begin(), m.sites.end(),
                     [](const KernelSite& s) { return s.state_stack; });
-    if (jacobian && !has_state_stack && !module_has_dyn && want[0] != kNone &&
-        want[1] != kNone) {
+    if (jacobian && !has_state_stack && want[0] != kNone && want[1] != kNone &&
+        !has_dyn_types(m, want[0]) && !has_dyn_types(m, want[1])) {
       auto plan = std::make_unique<JacPlan>();
       const Function& fwd = m.functions[want[0]];
       const Function& bwd = m.functions[want[1]];

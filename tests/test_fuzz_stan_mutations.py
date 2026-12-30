@@ -1182,5 +1182,20 @@ class TestFuzzStanMutations(unittest.TestCase):
                 slib.lib.stanli_model_free(mh)
 
 
+    def test_check_model_fd_reports_compile_failure(self):
+        class _FakeLib:
+            def stanli_model_new_with_opts(self, mir, data, opts, err_buf, err_len):
+                err_buf.value = b"synthetic compile failure"
+                return 0
+        slib = fsm.StanliLib.__new__(fsm.StanliLib)
+        slib.lib = _FakeLib()
+        ok, reason, comps = slib.check_model_fd("bad", "STANLI6:bad", "{}", seed=1)
+        self.assertFalse(ok)
+        self.assertEqual(comps, 0)
+        self.assertIsNotNone(reason)
+        self.assertTrue(reason.startswith("compile_fail:"))
+        self.assertIn("synthetic compile failure", reason)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -5287,6 +5287,14 @@ bool dk_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
   *out = ins[0];
   return true;
 }
+bool dk_det_shape(const DynKernelShape* ins, int n_in, uint8_t,
+                  DynKernelShape* out) {
+  if (n_in != 1 || ins[0].rank != 2 || ins[0].dims[0] != ins[0].dims[1] ||
+      ins[0].dims[0] < 0)
+    return false;
+  *out = DynKernelShape{0, {1, 1, 1, 1}, 1};
+  return true;
+}
 bool dk_mvn_chol_shape(const DynKernelShape* ins, int n_in, uint8_t,
                        DynKernelShape* out) {
   if (n_in != 3 || ins[0].rank != 1 || ins[1].rank != 1 || ins[2].rank != 2)
@@ -5386,6 +5394,7 @@ const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept {
       {OP_SD, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
       {OP_VARIANCE, dk_red1_shape, dk_lse_scratch, dk_no_idata, true},
       {OP_CHOLESKY, dk_chol_shape, dk_zero_scratch, dk_chol_idata, false},
+      {OP_DETERMINANT, dk_det_shape, dk_zero_scratch, dk_chol_idata, false},
       {OP_MULTI_NORMAL_CHOL_LPDF, dk_mvn_chol_shape, dk_mvn_scratch,
        dk_mvn_idata, true},
       {OP_MDIVIDE_LEFT_TRI_LOW, dk_tri_low_shape, dk_zero_scratch,

@@ -12,6 +12,7 @@ import contextlib
 import copy
 import inspect
 import io
+import json
 import math
 import os
 import pathlib
@@ -5507,6 +5508,21 @@ def test_complex_tuple_leaf_metadata():
     assert vals[0] == (1.5 - 2.5j, 3.0)
     leaves = _tuple_leaves("z", node)
     assert [name for name, _ in leaves] == ["z.1.real", "z.1.imag", "z.2"]
+
+
+def test_dyn_containers_e2e():
+    dyn_dir = FIXTURES / "dyn_e2e"
+    for name in ("issue1010_nk3", "all_four_blocks_wa_rng"):
+        code = (dyn_dir / f"{name}.stan").read_text(encoding="utf-8")
+        data = json.loads((dyn_dir / f"{name}.json").read_text(encoding="utf-8"))
+        m = stanli.Model(stan_code=code, data=data)
+        q = [0.1] * m.n_unconstrained
+        lp, grad = m.log_prob_grad(q)
+        assert math.isfinite(lp), f"{name}: non-finite lp {lp}"
+        assert len(grad) == m.n_unconstrained and all(math.isfinite(g) for g in grad), name
+        fit = m.sample(chains=1, warmup=30, samples=20, seed=17, refresh=0, show_messages=False)
+        draws = fit.draws()
+        assert draws.shape == (1, 20, len(fit.names)) and np.all(np.isfinite(draws)), name
 
 
 def main():

@@ -2133,6 +2133,189 @@ void test_option2_acceptance() {
                              0.0, 1e-12);
                });
   });
+
+  // 17. Dynamic determinant uses OP_DETERMINANT (Stan Math parity on singular
+  // zero-pivot matrices and ctx_scratch path for n > 8).
+  opt2_check_case("opt2__p4fix_det_singular_and_large", [] {
+    const std::string sing_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] A = rep_matrix(0.0, kk, kk);
+        A[1, 2] = 1.0;
+        A[2, 1] = x;
+        A[2, 2] = 1.0;
+        target += determinant(A);
+      }
+    )";
+    const CompiledModel cm =
+        compile_source("opt2__p4fix_det_sing_ir", sing_src, R"({"k": 2})");
+    expect_true("opt2__p4fix_det_sing emitted kDyn IR",
+                ir::has_dyn_ir(*cm.program.program->module));
+    expect_true("opt2__p4fix_det_sing emitted OP_DETERMINANT",
+                has_opcode(*cm.program.program, OP_DETERMINANT));
+    const Eval interp0 = eval_interp(*cm.program.program, {0.0, 0.0});
+    check_close("opt2__p4fix_det_sing x0 lp", interp0.lp, 0.0, 1e-12);
+    expect_true("opt2__p4fix_det_sing x0 grad is NaN (matches Stan Math)",
+                std::isnan(interp0.grad[0]));
+    if (ir::jit_available()) {
+      const Eval jit0 =
+          eval_jit(*cm.program.program, {0.0, 0.0}, "opt2__p4fix_det_sing x0");
+      check_close("opt2__p4fix_det_sing x0 jit lp", jit0.lp, 0.0, 1e-12);
+      expect_true("opt2__p4fix_det_sing x0 jit grad is NaN",
+                  std::isnan(jit0.grad[0]));
+    }
+    check_eval(
+        "opt2__p4fix_det_sing x=0.25", sing_src, R"({"k": 2})", {0.25, 0.0},
+        [](const Eval& e) {
+          check_close("opt2__p4fix_det_sing x=0.25 lp", e.lp, -0.25, 1e-12);
+          check_close("opt2__p4fix_det_sing x=0.25 g0", e.grad[0], -1.0, 1e-12);
+        });
+    const std::string large_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] A = diag_matrix(rep_vector(1.0 + x, kk));
+        target += determinant(A);
+      }
+    )";
+    check_eval("opt2__p4fix_det_large k=10", large_src, R"({"k": 10})",
+               {0.1, 0.0}, [](const Eval& e) {
+                 const double want = std::pow(1.1, 10.0);
+                 const double dwant = 10.0 * std::pow(1.1, 9.0);
+                 check_close("opt2__p4fix_det_large k10 lp", e.lp, want, 1e-11);
+                 check_close("opt2__p4fix_det_large k10 g0", e.grad[0], dwant,
+                             1e-11);
+               });
+    check_eval("opt2__p4fix_det_large k=0", large_src, R"({"k": 0})",
+               {0.1, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4fix_det_large k0 lp", e.lp, 1.0, 1e-12);
+                 check_close("opt2__p4fix_det_large k0 g0", e.grad[0], 0.0,
+                             1e-12);
+               });
+  });
+
+  // 18. try_dyn_declare evaluates effectful extent expressions at most once.
+  opt2_check_case("opt2__p4fix_dyn_declare_effect_once", [] {
+    const std::string vec_src = R"(
+      functions {
+        int extent_lp(real x) {
+          target += 10.0 * x;
+          return 3;
+        }
+      }
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        vector[extent_lp(x)] v = rep_vector(1.0, 3);
+        target += sum(v);
+      }
+    )";
+    check_eval("opt2__p4fix_decl_vec_effect_once", vec_src, R"({"k": 3})",
+               {1.5, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4fix_decl_vec_effect_once lp", e.lp, 18.0,
+                             1e-12);
+                 check_close("opt2__p4fix_decl_vec_effect_once g0", e.grad[0],
+                             10.0, 1e-12);
+               });
+    const std::string mat_src = R"(
+      functions {
+        int extent_lp(real x) {
+          target += 10.0 * x;
+          return 3;
+        }
+      }
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[extent_lp(x), kk] m = rep_matrix(1.0, 3, kk);
+        target += sum(m);
+      }
+    )";
+    check_eval("opt2__p4fix_decl_mat_effect_once", mat_src, R"({"k": 2})",
+               {1.5, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4fix_decl_mat_effect_once lp", e.lp, 21.0,
+                             1e-12);
+                 check_close("opt2__p4fix_decl_mat_effect_once g0", e.grad[0],
+                             10.0, 1e-12);
+               });
+  });
+
+  // 19. Dynamic head/tail/segment emit Stan-style bounds errors (not generic
+  // DynView range out of bounds).
+  opt2_check_case("opt2__p4fix_dyn_head_tail_segment_bounds", [] {
+    auto expect_stan_err = [](const std::string& label, const std::string& src,
+                              const std::string& data_json,
+                              const std::vector<double>& params,
+                              const std::string& tok) {
+      const CompiledModel cm = compile_source(label, src, data_json);
+      bool threw = false;
+      std::string msg;
+      try {
+        (void)eval_interp(*cm.program.program, params);
+      } catch (const std::exception& e) {
+        threw = true;
+        msg = e.what();
+      }
+      expect_true(label + " throws", threw);
+      expect_true(
+          label + " Stan-style message: " + msg,
+          msg.find(tok) != std::string::npos &&
+              msg.find("DynView range out of bounds") == std::string::npos);
+    };
+    expect_stan_err("dyn_head_oob", R"(
+      data { int k; int n; }
+      parameters { vector[k] x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = x[1:kk];
+        target += sum(head(v, n));
+      }
+    )",
+                    R"({"k": 4, "n": 6})", {1, 2, 3, 4, 0}, "head:");
+    expect_stan_err("dyn_tail_oob", R"(
+      data { int k; int n; }
+      parameters { vector[k] x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = x[1:kk];
+        target += sum(tail(v, n));
+      }
+    )",
+                    R"({"k": 4, "n": 6})", {1, 2, 3, 4, 0}, "tail:");
+    expect_stan_err("dyn_segment_oob", R"(
+      data { int k; int pos; int n; }
+      parameters { vector[k] x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = x[1:kk];
+        target += sum(segment(v, pos, n));
+      }
+    )",
+                    R"({"k": 4, "pos": 3, "n": 5})", {1, 2, 3, 4, 0},
+                    "segment:");
+    expect_stan_err("dyn_segment_pos0", R"(
+      data { int k; int pos; int n; }
+      parameters { vector[k] x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = x[1:kk];
+        target += sum(segment(v, pos, n));
+      }
+    )",
+                    R"({"k": 4, "pos": 0, "n": 1})", {1, 2, 3, 4, 0},
+                    "segment:");
+  });
 }
 
 }  // namespace

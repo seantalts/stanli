@@ -17,6 +17,9 @@
 #endif
 
 #include <cmath>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -1376,6 +1379,7 @@ void suite_kernels(EvidenceReporter& rep) {
       stanli::OP_SD,
       stanli::OP_VARIANCE,
       stanli::OP_CHOLESKY,
+      stanli::OP_DETERMINANT,
       stanli::OP_MULTI_NORMAL_CHOL_LPDF,
       stanli::OP_MDIVIDE_LEFT_TRI_LOW,
       stanli::OP_QUAD_FORM,
@@ -1769,6 +1773,91 @@ void suite_lifetime(EvidenceReporter& rep) {
         rep.record_check(
             r.dyn_pool_bytes() == bytes_t20 && r.dyn_pool_slots() == slots_t20,
             "pool bytes & slots strictly plateau T=20 -> T=2000");
+      }
+    }
+    // Per-trip vector[k] allocation inside T=20000 loop with varying k across
+    // evals (4 -> 32 -> 8 -> 64 -> 16): pool bytes must stay O(k_max) and
+    // plateau after max k=64 rather than growing as O(T * k).
+    {
+      Module m2;
+      Builder b2(m2);
+      const uint32_t fn2 = b2.begin_function(FunctionRole::LogProb);
+      const ValueId t_d2 = b2.param(Type::scalar());
+      const ValueId k_d2 = b2.param(Type::scalar());
+      const ValueId s2 = b2.param(Type::scalar());
+      const ValueId k_i = b2.cast(CastOp::ToI32, k_d2);
+      const ValueId n_end2 = b2.binary(
+          BinaryOp::ISub, b2.cast(CastOp::ToI32, t_d2), b2.constant_i32(1));
+      const ValueId acc_out = b2.for_loop(
+          b2.constant_i32(0), n_end2, {b2.constant(0.0)},
+          [&](ValueId, const std::vector<ValueId>& c) {
+            const ValueId tmp =
+                b2.dyn_alloc({k_i}, Elem::F64, DynInitKind::ScalarFill, s2);
+            const ValueId lv = b2.dyn_load(tmp, {b2.constant_i32(0)});
+            return std::vector<ValueId>{b2.binary(BinaryOp::Add, c[0], lv)};
+          })[0];
+      b2.target_add(acc_out);
+      const AdResult ad2 = prepare_ad(rep, m2, fn2);
+      InterpRunner r2(m2, ad2, fn2);
+      auto rss_bytes = []() -> size_t {
+#ifndef _WIN32
+        struct rusage ru{};
+        if (getrusage(RUSAGE_SELF, &ru) == 0) {
+#ifdef __APPLE__
+          return static_cast<size_t>(ru.ru_maxrss);
+#else
+          return static_cast<size_t>(ru.ru_maxrss) * 1024ULL;
+#endif
+        }
+#endif
+        return 0;
+      };
+      size_t bytes_at_max_k = 0, slots_at_max_k = 0;
+      size_t rss_after_max = 0;
+      for (int k : {4, 32, 8, 64}) {
+        const double x[3] = {20000.0, static_cast<double>(k), 0.25};
+        double g[3] = {};
+        const double lp = r2.gradient(x, 1.0, g);
+        rep.record_check(std::isfinite(lp) && std::abs(lp - 5000.0) < 1e-9 &&
+                             std::abs(g[2] - 20000.0) < 1e-9,
+                         "per-trip alloc T=20000 k=" + std::to_string(k));
+        if (k == 64) {
+          bytes_at_max_k = r2.dyn_pool_bytes();
+          slots_at_max_k = r2.dyn_pool_slots();
+          rss_after_max = rss_bytes();
+          rep.record_check(
+              bytes_at_max_k > 0 && bytes_at_max_k <= 64ULL * 1024ULL,
+              "T=20000 k=64 pool bytes O(k_max)",
+              "pool=" + std::to_string(bytes_at_max_k));
+        }
+      }
+      for (int k : {16, 64, 16, 64}) {
+        const double x[3] = {20000.0, static_cast<double>(k), 0.25};
+        double g[3] = {};
+        const double lp = r2.gradient(x, 1.0, g);
+        rep.record_check(std::isfinite(lp) && std::abs(lp - 5000.0) < 1e-9 &&
+                             std::abs(g[2] - 20000.0) < 1e-9,
+                         "per-trip alloc reuse T=20000 k=" + std::to_string(k));
+        rep.record_check(
+            r2.dyn_pool_bytes() == bytes_at_max_k &&
+                r2.dyn_pool_slots() == slots_at_max_k,
+            "T=20000 k=" + std::to_string(k) + " reuses k=64 pool capacity");
+      }
+      const size_t rss_end = rss_bytes();
+      if (rss_after_max > 0 && rss_end > rss_after_max) {
+        const size_t delta = rss_end - rss_after_max;
+#if defined(__SANITIZE_ADDRESS__)
+        constexpr bool kAsan = true;
+#elif defined(__has_feature)
+        constexpr bool kAsan = __has_feature(address_sanitizer);
+#else
+        constexpr bool kAsan = false;
+#endif
+        const size_t kMaxRssDelta = (kAsan ? 16ULL : 4ULL) * 1024ULL * 1024ULL;
+        rep.record_check(delta <= kMaxRssDelta,
+                         "T=20000 repeated evals steady-state RSS delta",
+                         "pool=" + std::to_string(bytes_at_max_k) +
+                             " rss_delta=" + std::to_string(delta));
       }
     }
     const size_t bytes_before = r.dyn_pool_bytes();

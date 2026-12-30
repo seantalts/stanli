@@ -327,6 +327,130 @@ int main() {
   rep.record_check(q.kernels >= kPrograms, "quota kernels");
   rep.end_case();
 
+  // Phase 2+ runtime-size fuzzing: dynamic container size and indices derived
+  // from runtime inputs; evaluate grow -> grow -> shrink -> zero -> grow on
+  // the SAME runner (pool reuse + bit-exact JIT==Interp + fallback==0).
+  rep.begin_case("p2.fuzzer.runtime_size_varying_evals", "interp-jit-fuzz");
+  constexpr int kRtPrograms = 16;
+  const std::array<int, 5> kSizes = {3, 9, 2, 0, 7};
+  for (int i = 0; i < kRtPrograms; ++i) {
+    const std::string tag = "rtfuzz#" + std::to_string(i);
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::LogProb);
+    const ValueId n_d = b.param(Type::scalar());
+    const ValueId a = b.param(Type::scalar());
+    const ValueId c = b.param(Type::scalar());
+    const ValueId n_i = b.cast(CastOp::ToI32, n_d);
+    ValueId v = b.dyn_alloc({n_i}, Elem::F64, DynInitKind::ScalarFill, a);
+    const ValueId has_elem = b.cmp(CmpOp::Gt, n_i, b.constant_i32(0));
+    const ValueId nm1 = b.binary(BinaryOp::ISub, n_i, b.constant_i32(1));
+    v = b.if_else(
+        has_elem,
+        [&]() {
+          ValueId cur = v;
+          if (i % 2 == 0) {
+            cur = b.for_loop(
+                b.constant_i32(0), nm1, {cur},
+                [&](ValueId j, const std::vector<ValueId>& st) {
+                  const ValueId oldv = b.dyn_load(st[0], {j});
+                  const ValueId nv = b.binary(
+                      BinaryOp::Add, b.binary(BinaryOp::Mul, oldv, c), a);
+                  return std::vector<ValueId>{b.dyn_store(st[0], {j}, nv)};
+                })[0];
+          } else {
+            const ValueId last = b.dyn_load(cur, {nm1});
+            cur = b.dyn_store(cur, {b.constant_i32(0)},
+                              b.binary(BinaryOp::Add, last, c));
+            const ValueId vw = b.dyn_view(cur, b.constant_i32(0), n_i);
+            const ValueId v0 = b.dyn_load(vw, {b.constant_i32(0)});
+            cur = b.dyn_store(cur, {nm1}, b.binary(BinaryOp::Mul, v0, a));
+          }
+          return std::vector<ValueId>{cur};
+        },
+        [&]() { return std::vector<ValueId>{v}; })[0];
+    KernelSite sum_site;
+    ValueId lp_out = b.constant(0.0);
+    if (i % 2 == 0) {
+      if (bind_kernel_site(stanli::OP_SUM_VEC, 0, {1}, 1, {}, nullptr,
+                           &sum_site)) {
+        const uint32_t sid = b.add_site(sum_site);
+        lp_out = b.call_kernel(sid, {v}, {Type::scalar()})[0];
+      }
+    } else {
+      KernelSite dot_site;
+      if (bind_kernel_site(stanli::OP_DOT, 0, {1, 1}, 1, {}, nullptr,
+                           &dot_site)) {
+        const uint32_t sid = b.add_site(dot_site);
+        lp_out = b.call_kernel(sid, {v, v}, {Type::scalar()})[0];
+      }
+    }
+    b.target_add(lp_out);
+
+    const AdResult ad = stanli_dyn_test::prepare_ad(rep, m, fn, {}, true);
+    InterpRunner r_i(m, ad, fn);
+    std::shared_ptr<const JitRunner> jit;
+    std::unique_ptr<InterpRunner> r_j;
+    if (jit_available()) {
+      JitEntries je;
+      if (ad.fwdbwd_fn != kNone) {
+        je.fwd = ad.fwdbwd_fn;
+      } else {
+        je.fwd = ad.fwd_fn;
+        je.bwd = ad.bwd_fn;
+      }
+      JitPolicy jp;
+      jp.mode = JitMode::Force;
+      jit = JitRunner::compile(m, je, jp, tag);
+      const bool jok = jit && jit->compiled() && jit->fallback().empty();
+      rep.record_check(jok, tag + " jit compiled (fallback==0)",
+                       jit ? jit->fallback() : "null");
+      if (jok) {
+        r_j = std::make_unique<InterpRunner>(m, ad, fn);
+        r_j->set_jit(jit);
+      }
+    }
+    auto same_bits = [](double x, double y) {
+      uint64_t ux = 0, uy = 0;
+      std::memcpy(&ux, &x, sizeof(ux));
+      std::memcpy(&uy, &y, sizeof(uy));
+      return ux == uy;
+    };
+    size_t peak_bytes = 0, peak_slots = 0;
+    for (size_t si = 0; si < kSizes.size(); ++si) {
+      const int sz = kSizes[si];
+      const double a_val = 0.25 + 0.1 * ((i + si) % 5);
+      const double c_val = -0.3 + 0.2 * ((i + si) % 4);
+      const std::vector<double> x = {static_cast<double>(sz), a_val, c_val};
+      std::vector<double> gi(3, 0.0);
+      const double lpi = r_i.gradient(x.data(), 1.0, gi.data());
+      rep.record_check(
+          std::isfinite(lpi) && std::isfinite(gi[1]) && std::isfinite(gi[2]),
+          tag + " n=" + std::to_string(sz) + " finite");
+      if (sz == 9) {
+        peak_bytes = r_i.dyn_pool_bytes();
+        peak_slots = r_i.dyn_pool_slots();
+      } else if (si > 1) {
+        rep.record_check(r_i.dyn_pool_bytes() == peak_bytes &&
+                             r_i.dyn_pool_slots() == peak_slots,
+                         tag + " n=" + std::to_string(sz) + " reuses n=9 pool");
+      }
+      if (r_j) {
+        std::vector<double> gj(3, 0.0);
+        const double lpj = r_j->gradient(x.data(), 1.0, gj.data());
+        rep.record_check(same_bits(lpj, lpi), tag + " n=" + std::to_string(sz) +
+                                                  " jit==interp lp bits");
+        for (size_t k = 0; k < 3; ++k) {
+          rep.record_check(same_bits(gj[k], gi[k]),
+                           tag + " n=" + std::to_string(sz) +
+                               " jit==interp g[" + std::to_string(k) +
+                               "] bits");
+        }
+      }
+    }
+  }
+  rep.end_case();
+
   const bool io_ok = rep.write_jsonl_if_requested();
   if (rep.total_failures() == 0 && io_ok) {
     std::printf(

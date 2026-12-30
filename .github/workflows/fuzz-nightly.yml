@@ -264,7 +264,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-diff-fuzz -j4 \
-            --target test_stanlir_fuzzer stanli_check stanli_shared stanli_mir_fixtures
+            --target test_stanlir_fuzzer test_stanlir_dyn_fuzzer stanli_check stanli_shared stanli_mir_fixtures
           ccache -s
 
       - name: Save the diff-fuzz compiler cache
@@ -294,6 +294,8 @@ jobs:
           build-diff-fuzz/test_stanlir_fuzzer --jit-only \
             --seed "$seed" --cases 500 --max-ops 32 \
             > fuzz-out/stanlir-diff/log.txt 2>&1
+          build-diff-fuzz/test_stanlir_dyn_fuzzer \
+            >> fuzz-out/stanlir-diff/log.txt 2>&1
           build-diff-fuzz/test_stanlir_fuzzer \
             --corpus-dir tests/fixtures --mutations 2 --seed "$seed" \
             >> fuzz-out/stanlir-diff/log.txt 2>&1
