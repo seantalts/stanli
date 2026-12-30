@@ -11369,14 +11369,16 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (std::all_of(type.dims.begin(), type.dims.end(),
                   [&](const Expr& d) { return is_pure_static_known_int(d); }))
     return false;
-  const LoopSnapshot snap = take_snapshot();
+  OpenSnapshot snap{*this, nullptr};
+  snap.at = std::make_unique<LoopSnapshot>(take_snapshot());
+  ++open_snapshots_;
   vector<ValueId> dims;
   dims.reserve(type.dims.size());
   bool any_runtime = false;
   for (const Expr& d : type.dims) {
     const Val dv = eval_extent_int(d);
     if (!is_int_scalar(dv)) {
-      restore_snapshot(snap);
+      restore_snapshot(*snap.at);
       return false;
     }
     if (dv.known) {
@@ -11391,7 +11393,7 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
     }
   }
   if (!any_runtime) {
-    restore_snapshot(snap);
+    restore_snapshot(*snap.at);
     return false;
   }
   const ViewKind kind = is_mat   ? ViewKind::Matrix
