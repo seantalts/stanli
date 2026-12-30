@@ -210,6 +210,35 @@ EXCEPTIONS: dict[str, ModelException] = {
             "it integrates past the end of the density's support. stanli's agrees with a "
             "finite difference."),
     ),
+    "examplemodels_dlm_fx_equicorr": ModelException(
+        bench_gate=Gate(1e-8, lp_only=True, reason=(
+            "stanli uses the Joseph covariance update in gaussian_dlm_obs, matching a "
+            "55-digit reference to 1.15e-15 across all 10 benchmark points (0.00 on 6/10); "
+            "CmdStan's non-Joseph update over T=2465 steps diverges by up to 2.88e-9 on lp "
+            "(pt 3) and 4.52e-4 on grad[1] (pt 2)")),
+        corpus_note=(
+            "stanli uses the Joseph covariance update (I - K*F)*R*(I - K*F)' + K*V*K' in "
+            "gaussian_dlm_obs. Against a 55-digit Decimal reference across all 10 benchmark "
+            "points (T=2465, r=3), stanli's max relative error is 1.15e-15 (0.00 on 6/10), "
+            "while CmdStan's non-Joseph update differs by up to 2.88e-9 on lp (point 3) and "
+            "4.52e-4 on grad[1] (point 2)."),
+    ),
+    "examplemodels_dlm_fx_factor": ModelException(
+        bench_gate=Gate(2e-5, lp_only=True, reason=(
+            "two distinct effects over the 10 benchmark points: (1) CmdStan declares the "
+            "local constant matrix identity as local_scalar_t__, so inv_wishart_lpdf<true> "
+            "keeps -nu*k*HALF_LOG_TWO (-0.34657359, 1.34e-5 relative) while stanli's propto "
+            "pruning drops it (after removing that constant, max lp diff is 9.17e-10); "
+            "(2) stanli's Joseph covariance update matches a 55-digit reference to 5.33e-15 "
+            "while CmdStan's non-Joseph update diverges by up to 1.28e-5 on grad[2] (pt 8)")),
+        corpus_note=(
+            "stanli uses the Joseph covariance update in gaussian_dlm_obs, matching a "
+            "55-digit Decimal reference to 5.33e-15 across all 10 benchmark points "
+            "(T=2465, r=3) while CmdStan's non-Joseph update differs by up to 1.28e-5 on "
+            "grad[2] (point 8). On lp, CmdStan keeps inv_wishart_lpdf's constant "
+            "-0.5*log(2) because identity is declared as local_scalar_t__, shifting lp by "
+            "1.34e-5 relative (9.17e-10 max after removing that constant)."),
+    ),
     "nn_rbm1bJ100": ModelException(
         bench_gate=Gate(1e-8, lp_only=False, reason=(
             "at the fixed points each gradient entry is a sum over 60,000 rows that cancel: after "

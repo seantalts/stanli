@@ -16,6 +16,10 @@ class TestRunFourWayCorpus(unittest.TestCase):
     def test_standard_model_uses_default_tolerance(self):
         self.assertIsNone(rf.opt_rel_tol_for("eight_schools_centered"))
 
+    def test_ode_opt_tol_overrides(self):
+        self.assertEqual(
+            rf.opt_rel_tol_for("casestudies_mixedsolver_twocpt"), 1e-7)
+
     def test_ill_conditioned_models_derive_from_gate(self):
         expected = 100.0 * ng.ILL_CONDITIONED_GATE
         for name, exc in ng.EXCEPTIONS.items():

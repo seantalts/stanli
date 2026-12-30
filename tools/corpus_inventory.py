@@ -90,6 +90,8 @@ def local_cases(include_language=True):
         collections.append("regressions")
     for collection in collections:
         for source in sorted((REPO / "tests" / collection).glob("*.stan")):
+            if source.name.endswith(".cmdstan.stan"):
+                continue
             data = source.with_suffix(".json")
             if not data.is_file():
                 raise ValueError(f"Missing corpus data: {data}")
