@@ -265,6 +265,7 @@ jobs:
             [ -e "$path" ] || continue
             python3 "$path"
           done
+          python3 tests/lit/test_run.py
       - name: Check static packaging inputs
         run: test -s LICENSE && test -s THIRD_PARTY_LICENSES.md
       - name: Check the R package's copy of capi.h

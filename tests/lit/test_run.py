@@ -28,6 +28,12 @@ class TestLitRunStatusJson(unittest.TestCase):
         self.assertTrue(res_bad_compile.startswith("MISSING_STATUS"))
         self.assertFalse(lit_run.matches("OK", res_bad_compile, 0))
 
+        res_false_compile = lit_run.result_from_status(
+            {"ok": False, "message": "failed"}, [], done, allow_nonfinite=False
+        )
+        self.assertEqual(res_false_compile, "MISSING_STATUS compile_ok=False")
+        self.assertFalse(lit_run.matches("OK", res_false_compile, 0))
+
     def test_complete_finite_status_passes_expect_ok(self):
         done = subprocess.CompletedProcess([], 0, stdout="OK -1.5 0.5\n", stderr="")
         res = lit_run.result_from_status(

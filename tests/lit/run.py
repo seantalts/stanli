@@ -83,10 +83,12 @@ def result_from_status(
     completed: subprocess.CompletedProcess[str],
     allow_nonfinite: bool,
 ) -> str:
-    if compile_rec is not None and compile_rec.get("ok") is False:
-        return f"COMPILE_FAIL {compile_rec.get('message', '').splitlines()[0] if compile_rec.get('message') else ''}".strip()
     if completed.returncode < 0:
         return f"CRASH signal={-completed.returncode}"
+    if compile_rec is not None and compile_rec.get("ok") is False:
+        if completed.returncode == 0:
+            return "MISSING_STATUS compile_ok=False"
+        return f"COMPILE_FAIL {compile_rec.get('message', '').splitlines()[0] if compile_rec.get('message') else ''}".strip()
     if compile_rec is None or not points:
         if completed.returncode == 0:
             return "MISSING_STATUS"
