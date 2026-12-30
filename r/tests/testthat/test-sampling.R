@@ -98,6 +98,23 @@ test_that("unconstrain turns constrained starting values into the free vector", 
   # sigma is log(1.25) because its only transform is the lower bound.
   expect_equal(q[2], log(1.25))
   expect_equal(q[1], 0.5)
+  # Verify simplex coordinates round-trip through constrain back to the input.
+  # Verify simplex coordinates match Stan's ILR simplex_free transform
+  # (deps/math/stan/math/prim/constraint/simplex_free.hpp).
+  s_in <- matrix(c(0.2, 0.3, 0.5, 0.1, 0.6, 0.3), nrow = 2, byrow = TRUE)
+  expect_length(q[3:6], 4L)
+  simplex_free_ref <- function(p) {
+    km1 <- length(p) - 1L
+    out <- numeric(km1)
+    cs <- 0.0
+    for (i in seq_len(km1)) {
+      cs <- cs + log(p[i])
+      out[i] <- (cs - i * log(p[i + 1L])) / sqrt(i * (i + 1))
+    }
+    out
+  }
+  expect_equal(q[3:4], simplex_free_ref(s_in[1, ]), tolerance = 1e-12)
+  expect_equal(q[5:6], simplex_free_ref(s_in[2, ]), tolerance = 1e-12)
 })
 
 test_that("unconstrain names a parameter it cannot use", {

@@ -2150,6 +2150,8 @@ static void test_library_pullbacks() {
 static void test_chol2inv_scales() {
   using namespace stanli;
   int checked = 0;
+  int skipped_nonfinite_ref = 0;
+  int inf_ref_checked = 0;
   for (int n : {2, 3})
     for (double diag : {1e-150, 1.0, 1e140})
       for (double off : {0.0, 1e-130, 1.0, 1e120})
@@ -2176,14 +2178,40 @@ static void test_chol2inv_scales() {
             for (int c = 0; c < n; ++c)
               for (int i = c; i < n; ++i) {
                 const double w = x(c * n + i).adj();
-                if (!std::isfinite(w)) continue;
-                got.push_back(r.adj[0][c * n + i]);
+                const double g = r.adj[0][c * n + i];
+                if (!std::isfinite(w)) {
+                  ++skipped_nonfinite_ref;
+                  if (std::isinf(w)) {
+                    const bool ok_inf =
+                        std::isfinite(g) ||
+                        (std::isinf(g) && std::signbit(g) == std::signbit(w));
+                    if (!ok_inf) {
+                      std::fprintf(stderr,
+                                   "FAIL %s inf-ref got=%.17g ref=%.17g\n", tag,
+                                   g, w);
+                      ++failures;
+                    } else {
+                      ++inf_ref_checked;
+                    }
+                  }
+                  continue;
+                }
+                expect_true(std::string(tag) + " finite got", std::isfinite(g));
+                if ((w > 0.0 && g < 0.0) || (w < 0.0 && g > 0.0)) {
+                  expect_true(std::string(tag) + " sign parity", false);
+                }
+                got.push_back(g);
                 want.push_back(w);
                 ++checked;
               }
             lib_close(tag, got, want, 1e-12);
           }
-  std::printf("chol2inv scales: %d finite Stan adjoints compared\n", checked);
+  expect_true("chol2inv scales checked > 100 finite adjoints", checked > 100);
+  expect_true("chol2inv scales inf-ref asserted > 0", inf_ref_checked > 0);
+  std::printf(
+      "chol2inv scales: %d finite Stan adjoints compared, %d nonfinite ref "
+      "skipped (%d inf-ref asserted)\n",
+      checked, skipped_nonfinite_ref, inf_ref_checked);
 }
 
 static void test_gemm_tri_variants_and_nonfinite() {

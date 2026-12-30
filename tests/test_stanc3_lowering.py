@@ -368,7 +368,7 @@ def run(source, data):
         proc = subprocess.run([check, str(stan), str(js), "--point", "0",
                                "--wa-values"],
                               capture_output=True, text=True, timeout=300)
-    return proc.stdout + proc.stderr
+    return proc.returncode, proc.stdout, proc.stdout + proc.stderr
 
 
 def ulp_diff(a, b):
@@ -384,7 +384,7 @@ def ulp_diff(a, b):
 
 failures = 0
 for name, source, data, want in CASES:
-    out = run(source, data)
+    rc, stdout, out = run(source, data)
     lines = {}
     for line in out.splitlines():
         key, _, rest = line.partition(" ")
@@ -392,40 +392,47 @@ for name, source, data, want in CASES:
     ok = True
     if "values" in want:
         got = [float(v) for v in lines.get("WAVALS", "").split()]
-        ok = "OK" in lines and len(got) == len(want["values"]) and all(
-            abs(g - w) <= 1e-12 * max(1.0, abs(w))
+        ok = rc == 0 and "OK" in lines and len(got) == len(want["values"]) and all(
+            math.isfinite(g) and abs(g - w) <= 1e-12 * max(1.0, abs(w))
             for g, w in zip(got, want["values"]))
     if "close" in want:
         got = [float(v) for v in lines.get("WAVALS", "").split()]
-        ok = "OK" in lines and len(got) == len(want["close"]) and all(
-            abs(g - w) <= want["rtol"] * abs(w)
+        ok = rc == 0 and "OK" in lines and len(got) == len(want["close"]) and all(
+            math.isfinite(g) and abs(g - w) <= want["rtol"] * abs(w)
             for g, w in zip(got, want["close"]))
     if "lp_grad" in want:
         got = [float(v) for v in lines.get("OK", "").split()]
-        ok = len(got) == len(want["lp_grad"]) and all(
-            abs(g - w) <= want["rtol"] * abs(w)
+        ok = rc == 0 and len(got) == len(want["lp_grad"]) and all(
+            math.isfinite(g) and abs(g - w) <= want["rtol"] * abs(w)
             for g, w in zip(got, want["lp_grad"]))
     if "same_as" in want:
-        ref = run(want["same_as"], data)
+        ref_rc, _, ref = run(want["same_as"], data)
         got_ok = [line for line in out.splitlines() if line.startswith("OK ")]
         ref_ok = [line for line in ref.splitlines() if line.startswith("OK ")]
         if "same_as_ulp" in want:
             max_ulp = want["same_as_ulp"]
-            ok = ("\nOK " in "\n" + out and len(got_ok) == len(ref_ok) and
+            ok = (rc == 0 and ref_rc == 0 and "\nOK " in "\n" + out and
+                  len(got_ok) == len(ref_ok) and
                   all(len(g.split()) == len(r.split()) and all(
                       ulp_diff(float(a), float(b)) <= max_ulp
                       for a, b in zip(g.split()[1:], r.split()[1:]))
                       for g, r in zip(got_ok, ref_ok)))
         else:
-            ok = "\nOK " in "\n" + out and got_ok == ref_ok
+            ok = (rc == 0 and ref_rc == 0 and "\nOK " in "\n" + out and
+                  got_ok == ref_ok)
     if "eval_fail" in want:
-        ok = want["eval_fail"] in lines.get("EVAL_FAIL", "")
+        ok = rc != 0 and want["eval_fail"] in lines.get("EVAL_FAIL", "")
     if "wa_fail" in want:
         ok = want["wa_fail"] in lines.get("WANAMES", "")
     if "compile_fail" in want:
-        ok = want["compile_fail"] in lines.get("COMPILE_FAIL", "")
+        ok = rc != 0 and want["compile_fail"] in lines.get("COMPILE_FAIL", "")
     if "stdout" in want:
-        ok = ok and want["stdout"] in out
+        # Compare all non-protocol stdout lines against expected print output.
+        non_proto = "\n".join(
+            ln for ln in stdout.splitlines()
+            if not ln.startswith(("OK ", "WANAMES", "WAVALS", "COMPILE_FAIL ", "EVAL_FAIL "))
+        )
+        ok = ok and rc == 0 and non_proto == want["stdout"]
     if not ok:
         failures += 1
         print(f"FAIL {name}\n{out}")

@@ -1,5 +1,5 @@
 // STANLI-LIT: PASS
-// STANLI-LIT-EXPECT: OK
+// STANLI-LIT-EXPECT: WA_FAIL hmm_latent_rng: log_omegas has size 0, but must have a non-zero size
 // STANLI-LIT-WANAMES: FAIL hmm_latent_rng: log_omegas has size 0, but must have a non-zero size
 parameters { real k; }
 model { k ~ normal(0, 1); }

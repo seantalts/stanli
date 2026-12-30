@@ -30,6 +30,11 @@
 #endif
 
 #include <stanli/capi.h>
+#ifndef STANLI_EMBED_STANC
+#include "../tools/stanc_process.hpp"
+#include <filesystem>
+#include <fstream>
+#endif
 
 #include <cerrno>
 #include <chrono>
@@ -84,10 +89,55 @@ void set_env_var(const char* name, const char* val) {
 #endif
 
 struct Api {
+#ifdef STANLI_EMBED_STANC
   decltype(&stanli_model_new_from_stan) model_new = nullptr;
+#else
+  decltype(&stanli_model_new_with_opts) model_new_mir = nullptr;
+#endif
   decltype(&stanli_grad) grad = nullptr;
   decltype(&stanli_model_free) model_free = nullptr;
 };
+
+#ifndef STANLI_EMBED_STANC
+std::string compile_mir_portable(const std::string& code) {
+  static std::string cached_mir;
+  if (!cached_mir.empty()) return cached_mir;
+  std::string compiler;
+  if (const char* env = std::getenv("STANLI_PORTABLE_COMPILER"); env && *env)
+    compiler = env;
+  else {
+    compiler = stanli::tooling::find_portable_compiler(
+        stanli::tooling::executable_directory());
+#ifdef STANLI_PORTABLE_COMPILER_PATH
+    if (compiler.empty()) compiler = STANLI_PORTABLE_COMPILER_PATH;
+#endif
+  }
+  if (compiler.empty()) {
+    std::printf("FAIL no portable stanli-compile found\n");
+    return {};
+  }
+  const auto tmp_path =
+      std::filesystem::temp_directory_path() /
+      ("stanli_jit_unload_" +
+       std::to_string(
+           std::chrono::steady_clock::now().time_since_epoch().count()) +
+       ".stan");
+  {
+    std::ofstream out(tmp_path, std::ios::binary);
+    out << code;
+  }
+  try {
+    const auto r =
+        stanli::tooling::run_portable_compiler(compiler, tmp_path.string());
+    if (r.mir) cached_mir = *r.mir;
+  } catch (const std::exception& e) {
+    std::printf("FAIL portable compile: %s\n", e.what());
+  }
+  std::error_code ec;
+  std::filesystem::remove(tmp_path, ec);
+  return cached_mir;
+}
+#endif
 
 // A program long enough to compile at its first run, and slow enough to
 // compile (about 40 ms on an M3) that the unload comes while it runs.
@@ -125,20 +175,36 @@ bool one_round(const char* path, bool free_model, int pre_unload_ms,
     return false;
   }
   Api api;
+#ifdef STANLI_EMBED_STANC
   api.model_new = reinterpret_cast<decltype(api.model_new)>(
       lib_symbol(lib, "stanli_model_new_from_stan"));
+#else
+  api.model_new_mir = reinterpret_cast<decltype(api.model_new_mir)>(
+      lib_symbol(lib, "stanli_model_new_with_opts"));
+#endif
   api.grad =
       reinterpret_cast<decltype(api.grad)>(lib_symbol(lib, "stanli_grad"));
   api.model_free = reinterpret_cast<decltype(api.model_free)>(
       lib_symbol(lib, "stanli_model_free"));
+#ifdef STANLI_EMBED_STANC
   if (!api.model_new || !api.grad || !api.model_free) {
+#else
+  if (!api.model_new_mir || !api.grad || !api.model_free) {
+#endif
     std::printf("FAIL symbol lookup\n");
     return false;
   }
   char err[4096] = {0};
   const std::string code = model_code();
+#ifdef STANLI_EMBED_STANC
   stanli_model* m =
       api.model_new(code.c_str(), nullptr, "{}", nullptr, err, sizeof err);
+#else
+  const std::string mir = compile_mir_portable(code);
+  if (mir.empty()) return false;
+  stanli_model* m =
+      api.model_new_mir(mir.c_str(), "{}", nullptr, err, sizeof err);
+#endif
   if (!m) {
     std::printf("FAIL model: %s\n", err);
     return false;

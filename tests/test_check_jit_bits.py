@@ -110,5 +110,20 @@ class FixtureEligibility(unittest.TestCase):
             self.assertEqual(cases["fixtures/has_include"].data, check_jit_bits.EMPTY_DATA)
 
 
+class EmptySelection(unittest.TestCase):
+    def test_empty_selection_exits_nonzero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = pathlib.Path(tmp) / "expected.json"
+            exp.write_text('{"rejected": {}, "drift": {}}')
+            one = {"only_one": Case()}
+            with mock.patch.object(check_jit_bits, "fixture_cases", return_value=({}, 0)), \
+                 mock.patch.object(check_jit_bits, "corpus_cases", return_value=one), \
+                 mock.patch.object(check_jit_bits, "EXPECTED", exp), \
+                 mock.patch.object(sys, "argv", ["check_jit_bits.py", "--check", "stanli_check", "--no-fixtures", "--shard", "1/2"]):
+                with self.assertRaises(SystemExit) as ctx:
+                    check_jit_bits.main()
+            self.assertIn("empty model selection", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

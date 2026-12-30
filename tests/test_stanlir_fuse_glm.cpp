@@ -2058,11 +2058,15 @@ void check_rating_scale_models() {
       fx.params_data()[k] = sx.params_data()[k] = 0.4 * std::sin(1.7 * k);
     const double flp = fx.gradient(fg.data()), slp = sx.gradient(sg.data());
     expect_true(tag + " lp", std::fabs(flp - slp) <= 1e-12 * std::fabs(slp));
+    bool grad_ok = std::isfinite(flp) && std::isfinite(slp);
     double scale = 0, worst = 0;
-    for (int64_t k = 0; k < n; ++k) scale = std::max(scale, std::fabs(sg[k]));
+    for (int64_t k = 0; k < n; ++k) {
+      if (!std::isfinite(fg[k]) || !std::isfinite(sg[k])) grad_ok = false;
+      scale = std::max(scale, std::fabs(sg[k]));
+    }
     for (int64_t k = 0; k < n; ++k)
       worst = std::max(worst, std::fabs(fg[k] - sg[k]));
-    expect_true(tag + " gradient", worst <= 1e-12 * scale);
+    expect_true(tag + " gradient", grad_ok && worst <= 1e-12 * scale);
   }
 }
 

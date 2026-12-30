@@ -246,8 +246,8 @@ void check_analysis() {
           std::fabs(lp - oracle_lp) <= 1e-11 * (1.0 + std::fabs(oracle_lp)));
       int bad = 0;
       for (size_t i = 0; i < grad.size(); ++i)
-        if (std::fabs(grad[i] - oracle_grad[i]) >
-            1e-11 * (1.0 + std::fabs(oracle_grad[i])))
+        if (!(std::fabs(grad[i] - oracle_grad[i]) <=
+              1e-11 * (1.0 + std::fabs(oracle_grad[i]))))
           ++bad;
       expect_true(tag + " grad matches oracle", bad == 0);
       if (ref_grad.empty()) {

@@ -19,6 +19,7 @@
 #include <Eigen/LU>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -199,26 +200,61 @@ void check_zero_pad(const std::string& label, const std::vector<double>& out,
       }
 }
 
+bool is_expected_domain_error(const std::string& msg) {
+  static const char* const kAllowed[] = {
+      "bound",    "index",      "size",   "shape",    "mismatch",  "dimension",
+      "must be",  "out of",     "range",  "positive", "symmetric", "cholesky",
+      "definite", "singular",   "square", "empty",    "invalid",   "domain",
+      "reject",   "non-finite", "finite", "upper",    "lower",     "exceed",
+      "capacity", "length",     "row",    "col",      "order",     "argument",
+      "spd",
+  };
+  std::string lower;
+  lower.reserve(msg.size());
+  for (char c : msg) lower.push_back((char)std::tolower((unsigned char)c));
+  if (lower.find("internal error") != std::string::npos ||
+      lower.find("invariant") != std::string::npos ||
+      lower.find("assertion") != std::string::npos) {
+    return false;
+  }
+  for (const char* tok : kAllowed) {
+    if (lower.find(tok) != std::string::npos) return true;
+  }
+  return false;
+}
+
 void check_throws(const std::string& label, const KernelProg& kp,
                   const std::vector<double>& params) {
   bool threw_i = false;
+  std::string msg_i;
   try {
     std::vector<double> out((size_t)kp.out_len, 0.0);
     std::vector<double> adj((size_t)kp.out_len, 1.0);
     (void)run_prog(kp, params, adj, false, label);
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
     threw_i = true;
+    msg_i = e.what();
   }
   expect_true(label + " interp threw", threw_i);
+  if (threw_i) {
+    expect_true(label + " interp domain error: " + msg_i,
+                is_expected_domain_error(msg_i));
+  }
   if (ir::jit_available()) {
     bool threw_j = false;
+    std::string msg_j;
     try {
       std::vector<double> adj((size_t)kp.out_len, 1.0);
       (void)run_prog(kp, params, adj, true, label + "_jit");
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
       threw_j = true;
+      msg_j = e.what();
     }
     expect_true(label + " jit threw", threw_j);
+    if (threw_j) {
+      expect_true(label + " jit domain error: " + msg_j,
+                  is_expected_domain_error(msg_j));
+    }
   }
 }
 

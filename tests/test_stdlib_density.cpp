@@ -386,8 +386,12 @@ void test_codex_regressions() {
               " vs " + show(gv));
     double gv_eta_sum = 0.0;
     for (double x : gv.grad[0]) gv_eta_sum += x;
-    check(close(gs.grad[0][0], gv_eta_sum, 1e-12) &&
-              close(gs.grad[0][0], -8e-20, 1e-6),
+    auto close_rel = [](double a, double b, double rtol) {
+      return std::isfinite(a) && std::isfinite(b) &&
+             std::abs(a - b) <= rtol * std::max(std::abs(a), std::abs(b));
+    };
+    check(close_rel(gs.grad[0][0], gv_eta_sum, 1e-12) &&
+              close_rel(gs.grad[0][0], -8e-20, 1e-6),
           "neg_binomial_2_log sum y=2,eta=1e20,phi=1e-20 g_eta: " + show(gs) +
               " vs " + show(gv));
 

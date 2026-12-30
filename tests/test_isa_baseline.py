@@ -31,6 +31,9 @@ LLVM_ROWS = [
     "  40103c: \taesenc\t%xmm1, %xmm0",
     "  401041: \tmovddup\t%xmm1, %xmm0",
     "  401046: \troundsd\t$9, %xmm1, %xmm0",
+    "  40104a: \tkmovw\t%eax, %k1",
+    "  40104e: \tkandq\t%k1, %k2, %k3",
+    "  401052: \tkortestb\t%k1, %k2",
 ]
 GNU_ROWS = [
     "  401000:\tc4 e2 f1 b9 c2    \tvfmadd231sd %xmm2,%xmm1,%xmm0",

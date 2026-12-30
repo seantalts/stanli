@@ -96,6 +96,8 @@ def run(case, check):
         first = lines[0] if len(lines) > 1 else ""
         if proc.stdout != f"COMPILE_FAIL {first}\n":
             protocol = proc.stdout
+    elif proc.stdout.strip():
+        protocol = proc.stdout
     return label, proc.returncode, lines, protocol
 
 
@@ -130,6 +132,7 @@ def main():
         entry = ledger.get(label)
         if status == 0:
             compiled.append(label)
+            failures.append(f"{label}: stanli exited 0 on a model stanc rejects")
         if protocol is not None:
             failures.append(f"{label}: stdout is {protocol!r}, not "
                             f"'COMPILE_FAIL <first error line>'")

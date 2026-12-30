@@ -150,8 +150,10 @@ int main() {
       cfg.samples = 200;
       bool threw = false;
       int bad = 0;
+      size_t n_draws = 0;
       try {
         auto draws = run_walnuts(ex.executor(), cfg);
+        n_draws = draws.size();
         for (const auto& q : draws)
           if (!(q[0] < 0.0)) ++bad;  // outside support, or NaN
       } catch (const std::exception&) {
@@ -159,6 +161,7 @@ int main() {
       }
       const std::string tag = "nan-region seed " + std::to_string(seed);
       expect_in(tag + " threw", threw ? 1 : 0, 0, 0);
+      expect_in(tag + " draw count", (int)n_draws, cfg.samples, cfg.samples);
       expect_in(tag + " bad draws", bad, 0, 0);
     }
   }

@@ -313,10 +313,20 @@ void check(const std::string& name, std::vector<Arg> args, Expected expected) {
   ir::StanLirRunner run(r.program);
   std::vector<double> out((size_t)r.program->n_outputs());
   run.forward_values(flat_in.data(), out.data());
-  if (truth)
+  if (out.size() != ref.r.size()) {
+    ++failures;
+    std::printf("FAIL %-40s size mismatch: got %zu want %zu\n", name.c_str(),
+                out.size(), ref.r.size());
+    return;
+  }
+  if (truth) {
     expect_contract(name + " StanLIR", sum_r(out), sum_r(ref.r), truth->lp);
-  else
-    expect_close(name + " StanLIR", sum_r(out), sum_r(ref.r));
+  } else {
+    for (size_t i = 0; i < out.size(); ++i) {
+      expect_close(name + " StanLIR[" + std::to_string(i) + "]", out[i],
+                   ref.r[i]);
+    }
+  }
 }
 
 // Reference Stan Math evaluators for the discrete LPMF checks.

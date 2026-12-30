@@ -142,7 +142,7 @@ jobs:
           # these paths is also a full-build path.
           sanitizes() {
             case "$1" in
-              runtime/*|libs/*|CMakeLists.txt|tools/stdlib_emit/*) echo true ;;
+              runtime/*|libs/*|compiler/*|cmake/*|CMakeLists.txt|deps/pins.env|tools/stdlib_emit/*|.github/workflows/wheels.yml) echo true ;;
               *) echo false ;;
             esac
           }
@@ -265,6 +265,7 @@ jobs:
             [ -e "$path" ] || continue
             python3 "$path"
           done
+          python3 tests/lit/test_run.py
       - name: Check static packaging inputs
         run: test -s LICENSE && test -s THIRD_PARTY_LICENSES.md
       - name: Check the R package's copy of capi.h
@@ -1530,7 +1531,7 @@ jobs:
         run: |
           cores=$(nproc 2>/dev/null || echo 2)
           ctest --test-dir build-oracle --timeout 600 --parallel "$cores" \
-            --output-on-failure -L debug_switches
+            --no-tests=error --output-on-failure -L debug_switches
 
       # ctest hides the output of a passing test. These lines give the distance
       # that each ULP bound measured on this platform.
@@ -2963,8 +2964,8 @@ jobs:
           key: ${{ steps.tsan-cache.outputs.cache-primary-key }}
       - name: ctest
         run: >-
-          ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)" --output-on-failure
-          -L tsan_threaded -LE no_tsan
+          ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)"
+          --no-tests=error --output-on-failure -L tsan_threaded -LE no_tsan
 
   # Fast PR-time sanitizer gates: run the focused StanLIR + runtime unit-test
   # suite under ASan+UBSan (san_pr) and the threaded suite under TSan with JIT
@@ -3101,7 +3102,7 @@ jobs:
       - name: ctest (ASan+UBSan san_pr)
         run: >-
           ctest --test-dir build-asan --timeout 600 --parallel "$(nproc)"
-          --output-on-failure -L san_pr
+          --no-tests=error --output-on-failure -L san_pr
         env:
           ASAN_OPTIONS: detect_leaks=0
           UBSAN_OPTIONS: print_stacktrace=1
@@ -3227,7 +3228,7 @@ jobs:
       - name: ctest (TSan tsan_threaded)
         run: >-
           ctest --test-dir build-tsan --timeout 600 --parallel "$(nproc)"
-          --output-on-failure -L tsan_threaded -LE no_tsan
+          --no-tests=error --output-on-failure -L tsan_threaded -LE no_tsan
 
   # Build and link the browser runtime after merge, on demand, and on pull
   # requests that need a full build, where it runs in parallel with the
@@ -3305,6 +3306,10 @@ jobs:
             browser-compilers/stanli-compiler.js
           node tests/test_wasm_jit_parity.cjs build-wasm/stanli.js \
             browser-compilers/stanli-compiler.js --no-pdb
+          node tests/test_worker_diagnostics.cjs build-wasm/stanli.js \
+            browser-compilers/stanli-compiler.js
+          node tests/test_worker_progress.cjs build-wasm/stanli.js \
+            browser-compilers/stanli-compiler.js
       - uses: actions/upload-artifact@v4
         with:
           name: wasm

@@ -189,7 +189,8 @@ def accepted(lp_grad):
 
 
 def compare_values(want, got, field, labels=None,
-                   cmdstan_nan_zero_indices=None):
+                   cmdstan_nan_zero_indices=None,
+                   platform_nan_zero_indices=None):
     """Mismatch descriptions for two lists of value strings."""
     if len(want) != len(got):
         return [f"{field} width CmdStan {len(want)}, stanli {len(got)}"]
@@ -199,6 +200,11 @@ def compare_values(want, got, field, labels=None,
         if (cmdstan_nan_zero_indices and i >= 1 and
                 i in cmdstan_nan_zero_indices and
                 math.isnan(fa) and fb == 0.0):
+            continue
+        if (platform_nan_zero_indices and i >= 1 and
+                i in platform_nan_zero_indices and
+                ((math.isnan(fa) and fb == 0.0) or
+                 (fa == 0.0 and math.isnan(fb)))):
             continue
         rel, _ = pair_dev(fa, fb)
         if rel > MAX_REL:
@@ -223,7 +229,7 @@ def _wa_unsupported(record):
 
 
 def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
-                  lp_offset=0.0):
+                  lp_offset=0.0, platform_nan_zero_indices=None):
     """(verdict, details) for one point from its JSONL record."""
     if "threw" not in want and not accepted(want.get("lp_grad")):
         # An all-NaN row is how log_prob refuses without throwing.
@@ -253,7 +259,8 @@ def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
         got_lp_grad[0] = repr(float(got_lp_grad[0]) - lp_offset)
     details = compare_values(
         want["lp_grad"], got_lp_grad, "lp_grad",
-        cmdstan_nan_zero_indices=cmdstan_nan_zero_indices)
+        cmdstan_nan_zero_indices=cmdstan_nan_zero_indices,
+        platform_nan_zero_indices=platform_nan_zero_indices)
     wa_want = want.get("wa")
     wa_got = rec.get("wa")
     wa_meta = rec.get("write_array")
@@ -293,9 +300,10 @@ def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
 def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     """(status, points, details) for one model.
 
-    A value mismatch at a point in `unstable` counts as agreement: the
-    overrides' `platform_dependent` points, where CmdStan's own answer
-    depends on the platform's libm and long double. For a point in
+    A `platform_dependent` override (`unstable`) maps point str -> list of
+    `lp_grad` indices >= 1 where NaN <-> 0.0 variation is permitted across
+    platforms (libm/long-double cancellation); lp, unlisted or non-zero
+    values, and write_array are still checked strictly. For a point in
     `cmdstan_nan_grad` (mapping point str -> list of lp_grad indices >= 1),
     an exact 0.0 stanli gradient entry at a listed index counts as agreement
     where CmdStan produced NaN (e.g. erfc underflow to 0/0 on an unread
@@ -374,11 +382,12 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
             want = dict(want, wa=dict(want["wa"], names=ref["wa_names"]))
         nan_zero = (set(cmdstan_nan_grad.get(str(k), ()))
                     if cmdstan_nan_grad else None)
+        plat_nan_zero = (set(unstable.get(str(k), ()))
+                         if isinstance(unstable, dict) else None)
         verdict, why = point_verdict(
             want, records.points.get(k), section,
-            cmdstan_nan_zero_indices=nan_zero, lp_offset=lp_offset)
-        if verdict == "mismatch" and str(k) in unstable:
-            verdict, why = "ok", []
+            cmdstan_nan_zero_indices=nan_zero, lp_offset=lp_offset,
+            platform_nan_zero_indices=plat_nan_zero)
         verdicts[k] = verdict
         details += [f"point {k}: {w}" for w in why]
     bad = {str(k): v for k, v in verdicts.items()
@@ -391,7 +400,7 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     return "verified", {}, []
 
 
-def ledger_verdict(status, points, entry):
+def ledger_verdict(status, points, entry, details=None):
     """None when the computed result matches the ledger, else a message."""
     want = (("points", entry["points"]) if entry and "points" in entry
             else (entry["status"], {}) if entry and "status" in entry
@@ -400,6 +409,17 @@ def ledger_verdict(status, points, entry):
     if want == got:
         if entry and entry.get("cause", "").startswith("UNTRIAGED"):
             return "ledger entry has no named cause"
+        allowed = entry.get("allowed_mismatches") if entry else None
+        if allowed and details:
+            unexpected = []
+            for d in details:
+                _, sep, body = d.partition(": ")
+                msg = body if sep else d
+                if not any(msg.startswith(p) for p in allowed):
+                    unexpected.append(d)
+            if unexpected:
+                return ("REGRESSED: unexpected mismatch outside "
+                        f"allowed_mismatches: {unexpected[0]}")
         return None
     describe = (lambda w: "agrees" if w is None
                 else f"points {w[1]}" if w[0] == "points" else w[0])
@@ -467,9 +487,9 @@ def replay_one(path, ctx, worker=None, data_file=None):
         records = check_status.CheckStatus()
     override = ctx["overrides"].get(path, {})
     status, points, details = classify(
-        ref, run, set(override.get("platform_dependent", ())), records,
+        ref, run, override.get("platform_dependent"), records,
         override.get("cmdstan_nan_grad"))
-    problem = ledger_verdict(status, points, entry)
+    problem = ledger_verdict(status, points, entry, details)
     ctx["seconds"][path] = time.monotonic() - started
     return path, status, points, details, problem
 
@@ -564,6 +584,15 @@ def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
     if no_data_allowlist is not None:
         problems += no_data_problems(refs, no_data_allowlist)
     for path, entry in overrides.items():
+        if "platform_dependent" in entry:
+            pd = entry["platform_dependent"]
+            if (not isinstance(pd, dict) or not pd or any(
+                    not isinstance(idxs, list) or not idxs or any(
+                        not isinstance(i, int) or i < 1 for i in idxs)
+                    for idxs in pd.values())):
+                problems.append(
+                    f"override {path}: platform_dependent must map point str "
+                    "to non-empty list of lp_grad indices >= 1")
         copy = entry.get("copy")
         if copy and path in known and (
                 source_digest(SUITE / copy) != source_digest(CORPUS / path)):

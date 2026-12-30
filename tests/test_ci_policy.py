@@ -970,12 +970,12 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
             (["runtime/src/executor.cpp"], "true", "true", "true"),
             (["libs/veclift/src/emit_x64.cpp"], "true", "true", "true"),
             (["tools/stdlib_emit/density_points.py"], "true", "false", "true"),
-            (["compiler/ocaml/portable_mir.ml"], "true", "true", "false"),
+            (["compiler/ocaml/portable_mir.ml"], "true", "true", "true"),
             (["r/inst/js/stanc.js"], "true", "false", "false"),
             (["r/R/fit.R", "tests/fixtures/example.stan"], "true", "false", "false"),
             (["tests/fixtures/example.stan"], "true", "false", "false"),
             (["docs/internal/artifacts/corpus-refs.json.gz"], "true", "true", "false"),
-            ([".github/workflows/wheels.yml"], "true", "true", "false"),
+            ([".github/workflows/wheels.yml"], "true", "true", "true"),
             (["README.md", "unknown/new-file"], "true", "false", "false"),
             (["python/stanli/__init__.py", "tests/test_python.py"], "true", "false", "false"),
             (["output/corpus-performance/benchmark-summary.tsv",
@@ -1007,8 +1007,11 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                      ".github/workflows/wheels.yml", "tools/dev_setup.sh",
                      "harnesses/conformance/build_stanc.sh"):
             san_pr = "true" if (path.startswith(("runtime/", "libs/",
+                                                 "compiler/", "cmake/",
                                                  "tools/stdlib_emit/"))
-                                or path == "CMakeLists.txt") else "false"
+                                or path in ("CMakeLists.txt",
+                                            "deps/pins.env",
+                                            ".github/workflows/wheels.yml")) else "false"
             cases.append(([path], "true", "true", san_pr))
         # The replay reads every local corpus as well as posteriordb, and
         # only some of their references store the hashes of their inputs.

@@ -5,6 +5,7 @@
 #include <stanli/ablate_pass.hpp>
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>
+#include <stanli/poison_scratch.hpp>
 #include <stanli/stanc_result.hpp>
 #include <stanli/stanlir.hpp>
 #include <stanli/stanlir_model_runner.hpp>
@@ -74,6 +75,15 @@ int count_block_loops(const stanli::CompiledModel& cm) {
     if (op.kind == stanli::ir::OpKind::For &&
         (op.law & (stanli::ir::kForBlock | stanli::ir::kForChunkReduce)) != 0)
       ++count;
+  }
+  return count;
+}
+
+int count_op_kind(const stanli::CompiledModel& cm, stanli::ir::OpKind kind) {
+  int count = 0;
+  const auto& m = *cm.program.program->module;
+  for (uint32_t i = 0; i < m.num_ops(); ++i) {
+    if (m.op(stanli::ir::OpId{i}).kind == kind) ++count;
   }
   return count;
 }
@@ -247,18 +257,92 @@ model {
   opt_std.ablate_passes =
       static_cast<uint32_t>(stanli::AblatePass::InlineStdlib);
   const auto cm_std = stanli::compile_model(mir, data, 1, opt_std);
+  const bool std_changed =
+      count_op_kind(cm_std, stanli::ir::OpKind::CallKernel) !=
+          count_op_kind(cm_base, stanli::ir::OpKind::CallKernel) ||
+      count_op_kind(cm_std, stanli::ir::OpKind::For) !=
+          count_op_kind(cm_base, stanli::ir::OpKind::For) ||
+      cm_std.program.program->module->num_ops() !=
+          cm_base.program.program->module->num_ops();
+  expect_true("inline_stdlib ablation changes IR", std_changed);
   check_gradient_close("inline_stdlib", cm_base, cm_std);
 
+  // Rematerialization triggers on a tape-repeated loop containing a branch
+  // whose condition is a rematerializable data read (if_remat_ drops
+  // TapePushBit) and pure ALU intermediates consumed by nonlinear ops.
+  const char* remat_stan = R"(
+data {
+  int<lower=1> N;
+  vector[N] y;
+  array[N] int<lower=0, upper=1> flag;
+}
+parameters {
+  real a;
+  real b;
+}
+model {
+  real s = a;
+  int i = 1;
+  while (i <= N) {
+    real t = s * b + y[i];
+    real u = t * t + 0.25;
+    if (flag[i] == 1) {
+      s = log(u) + sin(t);
+    } else {
+      s = 0.5 * exp(0.1 * t) + cos(u);
+    }
+    if (s > 1e9) break;
+    i += 1;
+  }
+  target += normal_lpdf(s | 0.0, 2.0);
+}
+)";
+  std::ostringstream rjs;
+  rjs << "{\"N\": 64, \"y\": [";
+  for (int i = 0; i < 64; ++i) {
+    if (i) rjs << ", ";
+    rjs << (0.02 * (i - 32));
+  }
+  rjs << "], \"flag\": [";
+  for (int i = 0; i < 64; ++i) {
+    if (i) rjs << ", ";
+    rjs << ((i % 3 == 0) ? 1 : 0);
+  }
+  rjs << "]}";
+  const auto remat_data = stanli::DataMap::from_json(rjs.str());
+  const std::string remat_mir =
+      compile_mir("ablate_remat_loop.stan", remat_stan);
+  const auto cm_rbase = stanli::compile_model(remat_mir, remat_data, 1);
   stanli::CompileOptions opt_remat;
   opt_remat.ablate_passes =
       static_cast<uint32_t>(stanli::AblatePass::RematTape);
-  const auto cm_remat = stanli::compile_model(mir, data, 1, opt_remat);
-  check_gradient_close("remat_tape", cm_base, cm_remat);
+  const auto cm_remat =
+      stanli::compile_model(remat_mir, remat_data, 1, opt_remat);
+  const int bit_base = count_op_kind(cm_rbase, stanli::ir::OpKind::TapePushBit);
+  const int bit_remat =
+      count_op_kind(cm_remat, stanli::ir::OpKind::TapePushBit);
+  const int tape_base =
+      count_op_kind(cm_rbase, stanli::ir::OpKind::TapePushF64);
+  const int tape_remat =
+      count_op_kind(cm_remat, stanli::ir::OpKind::TapePushF64);
+  expect_true("remat_tape ablation changes tape ops",
+              bit_remat != bit_base || tape_remat != tape_base ||
+                  cm_remat.program.program->module->num_ops() !=
+                      cm_rbase.program.program->module->num_ops());
+  check_gradient_close("remat_tape", cm_rbase, cm_remat);
 }
 
 }  // namespace
 
 int main() {
+#ifdef STANLI_HAVE_POISON_SCRATCH
+  if (const char* ps = std::getenv("STANLI_POISON_SCRATCH")) {
+    if (std::string(ps) == "1") {
+      expect_true("poison_scratch_enabled when STANLI_POISON_SCRATCH=1",
+                  stanli::poison_scratch_enabled());
+    }
+  }
+#endif
   test_parser();
   test_env_ablate_pass();
   test_ablate_unique_rows();

@@ -311,29 +311,91 @@ class LedgerTest(unittest.TestCase):
         return ClassifyTest().classify(ref, pair, unstable, status,
                                        cmdstan_nan_grad)
 
-    def test_platform_dependent_point_tolerates_only_value_mismatches(self):
-        points = all_points("OK -1 0.5")
-        points[4] = ("OK -1 nan", WA)
-        self.assertEqual(self.classify(ref_ok(), stanli(points), {"4"})[0],
-                         "verified")
-        self.assertEqual(self.classify(ref_ok(), stanli(points), {"3"})[:2],
-                         ("points", {"4": "mismatch"}))
+    def test_platform_dependent_point_tolerates_only_scoped_nan_zero(self):
+        ref = ref_ok(lp_grad=("-1", "0.5", "0.25"))
+        points = all_points("OK -1 0 0.25")
+        # NaN <-> 0.0 at scoped index 1 agrees.
+        points[4] = ("OK -1 nan 0.25", WA)
+        ref_nan = ref_ok(lp_grad=("-1", "0", "0.25"))
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points), {"4": [1]})[0], "verified")
+        # Wrong point index fails.
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points), {"3": [1]})[:2],
+            ("points", {"4": "mismatch"}))
+        # Unlisted gradient index fails even if NaN <-> 0.0.
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points), {"4": [2]})[:2],
+            ("points", {"4": "mismatch"}))
+        # Corrupted lp on a platform_dependent point MUST FAIL.
+        points_bad_lp = all_points("OK -1 0 0.25")
+        points_bad_lp[4] = ("OK -99 0 0.25", WA)
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points_bad_lp), {"4": [1]})[:2],
+            ("points", {"4": "mismatch"}))
+        # Corrupted nonzero value at scoped index MUST FAIL.
+        points_bad_g = all_points("OK -1 0 0.25")
+        points_bad_g[4] = ("OK -1 0.123 0.25", WA)
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points_bad_g), {"4": [1]})[:2],
+            ("points", {"4": "mismatch"}))
+        # Corrupted write_array on a platform_dependent point MUST FAIL.
+        points_bad_wa = all_points("OK -1 0 0.25")
+        points_bad_wa[4] = ("OK -1 0 0.25", ["WANAMES a,b", "WAVALS 99 2"])
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points_bad_wa), {"4": [1]})[:2],
+            ("points", {"4": "mismatch"}))
+        # One-side throw still fails.
         points[4] = ("EVAL_FAIL boom", WA)
-        self.assertEqual(self.classify(ref_ok(), stanli(points), {"4"})[:2],
-                         ("points", {"4": "one_side_threw"}))
+        self.assertEqual(
+            self.classify(ref_nan, stanli(points), {"4": [1]})[:2],
+            ("points", {"4": "one_side_threw"}))
 
     def test_platform_dependent_comes_from_overrides(self):
-        points = all_points("OK -1 0.5")
+        ref = ref_ok(lp_grad=("-1", "0"))
+        points = all_points("OK -1 0")
         points[4] = ("OK -1 nan", WA)
-        for marked, want in (({"platform_dependent": ["4"], "note": "libm"},
+        for marked, want in (({"platform_dependent": {"4": [1]}, "note": "libm"},
                               None),
                              ({"note": "libm"}, "REGRESSED")):
-            problem = replay_stub({"m.stan": marked}, ref_ok(), None,
+            problem = replay_stub({"m.stan": marked}, ref, None,
                                   stanli(points))
             if want is None:
                 self.assertIsNone(problem)
             else:
                 self.assertIn(want, problem)
+
+    def test_ledger_allowed_mismatches_blocks_unrelated_corruption(self):
+        entry = {
+            "points": {"1": "mismatch"},
+            "allowed_mismatches": ["write_array[tp_c_rowvector."],
+            "cause": "singular",
+        }
+        self.assertIsNone(g.ledger_verdict(
+            "points", {"1": "mismatch"}, entry,
+            ["point 1: write_array[tp_c_rowvector.1.real] stanli=nan CmdStan=inf rel=inf"]))
+        bad = g.ledger_verdict(
+            "points", {"1": "mismatch"}, entry,
+            ["point 1: lp_grad[0] stanli=99 CmdStan=0 rel=inf"])
+        self.assertIsNotNone(bad)
+        self.assertIn("REGRESSED", bad)
+        bad_wa = g.ledger_verdict(
+            "points", {"1": "mismatch"}, entry,
+            ["point 1: write_array[other] stanli=99 CmdStan=1 rel=98"])
+        self.assertIsNotNone(bad_wa)
+        self.assertIn("REGRESSED", bad_wa)
+        names_entry = {
+            "points": {"0": "mismatch"},
+            "allowed_mismatches": ["write_array names differ:"],
+            "cause": "mangling",
+        }
+        self.assertIsNone(g.ledger_verdict(
+            "points", {"0": "mismatch"}, names_entry,
+            ["point 0: write_array names differ: CmdStan _stan_not stanli not"]))
+        self.assertIsNotNone(g.ledger_verdict(
+            "points", {"0": "mismatch"}, names_entry,
+            ["point 0: write_array names differ: ...",
+             "point 0: lp_grad[0] stanli=9 CmdStan=1 rel=8"]))
 
     def test_cmdstan_nan_grad_accepts_only_zero_at_marked_indices(self):
         ref = ref_ok(lp_grad=("-1", "nan", "0.5"))

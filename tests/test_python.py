@@ -2008,8 +2008,7 @@ def test_to_arviz_keeps_dims():
         import arviz  # noqa: F401
     except ImportError:
         # arviz is optional and the wheel jobs do not install it.
-        print("skip: arviz not installed, to_arviz not exercised")
-        return
+        raise unittest.SkipTest("arviz not installed, to_arviz not exercised")
     m = stanli.Model(stan_code=SHAPES_SOURCE)
     fit = m.sample(chains=2, seed=1, warmup=100, samples=50, refresh=0)
     assert fit.to_arviz().posterior["M"].shape == (2, 50, 2, 3)
@@ -4565,7 +4564,7 @@ def test_to_arviz_separates_saved_warmup():
     try:
         import arviz  # noqa: F401
     except ImportError:
-        return
+        raise unittest.SkipTest("arviz not installed; mock matrix ran, live check skipped")
     idata = with_w.to_arviz()
     assert idata.posterior["mu"].shape == (2, no_w.n_draws)
     assert np.array_equal(idata.posterior["mu"].values, no_w.draws("mu"))
