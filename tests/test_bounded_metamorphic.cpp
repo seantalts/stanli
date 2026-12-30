@@ -77,70 +77,7 @@ int g_pass = 0, g_exp_refused = 0, g_failures = 0;
 // Exact manifest of cells expected to fail closed with a bounded refusal.
 const std::set<std::string>& expected_refusals() {
   static const std::set<std::string> kRefused = {
-      "bounded_append_row__reverse",
-      "chained_slice__cumulative_sum",
-      "chained_slice__reverse",
-      "density__categorical_logit",
-      "density__log_softmax",
-      "density__ordered_logistic",
-      "density__softmax",
-      "density__student_t_cdf",
-      "if_else_merge__reverse",
-      "linalg__tcrossprod",
-      "mat_col_slice__cumulative_sum",
-      "mat_col_slice__reverse",
-      "mat_col_slice_static_c__cumulative_sum",
-      "mat_col_slice_static_c__reverse",
       "reduce_sum__bounded",
-      "rt_between__reverse",
-      "rt_downfrom__reverse",
-      "rt_head__cumulative_sum",
-      "rt_head__dot_self",
-      "rt_head__log",
-      "rt_head__reverse",
-      "rt_head__scalar_mul_l",
-      "rt_segment__cumulative_sum",
-      "rt_segment__dot_self",
-      "rt_segment__log",
-      "rt_segment__log_sum_exp",
-      "rt_segment__mean",
-      "rt_segment__reverse",
-      "rt_segment__scalar_mul_l",
-      "rt_segment__sum",
-      "rt_tail__cumulative_sum",
-      "rt_tail__dot_self",
-      "rt_tail__log",
-      "rt_tail__reverse",
-      "rt_tail__scalar_mul_l",
-      "rt_upfrom__cumulative_sum",
-      "rt_upfrom__reverse",
-      "bounded_local_vec__reverse",
-      "suspect__gp_exp_quad_cov",
-      "suspect__inv_softmax_like",
-      "suspect__log_softmax_bvec",
-      "suspect__rt_gp_exp_quad_cov",
-      "suspect__rt_sort_asc",
-      "suspect__softmax_bvec",
-      "suspect__sort_asc",
-      "suspect__sort_desc",
-      "suspect__rt_sort_desc",
-      "suspect__sort_desc_pos_poison",
-      "suspect__rt_sort_desc_pos_poison",
-      "suspect__norm1",
-      "suspect__rt_norm1",
-      "suspect__norm2",
-      "suspect__rt_norm2",
-      "suspect__cumulative_sum_bvec",
-      "suspect__diagonal_diag",
-      "rt_between__cumulative_sum",
-      "rt_downfrom__cumulative_sum",
-      "bounded_local_vec__cumulative_sum",
-      "bounded_append_row__cumulative_sum",
-      "if_else_merge__cumulative_sum",
-      "bounded_local_mat__crossprod",
-      "linalg__diag_pre_mul",
-      "linalg__crossprod",
-      "suspect__trace_bmat",
   };
   return kRefused;
 }
@@ -162,20 +99,9 @@ std::string refusal_token_for(const std::string& id) {
   if (id.find("map_rect") != std::string::npos) return "map_rect";
   if (id.find("reduce_sum") != std::string::npos)
     return "dynamic container reached static-only lowering path";
-  if (id.find("categorical_logit") != std::string::npos)
-    return "unsupported dynamic density call";
-  if (id.find("ordered_logistic") != std::string::npos)
-    return "unsupported dynamic density call";
-  if (id.find("student_t_cdf") != std::string::npos)
-    return "unsupported dynamic density call";
   if (id.find("diff_cap") != std::string::npos ||
       id.find("diff_mat_stride") != std::string::npos)
     return "conditional arms of different logical views";
-  if (id.find("softmax") != std::string::npos ||
-      id.find("sort_") != std::string::npos ||
-      id.find("gp_exp_quad_cov") != std::string::npos ||
-      id.find("trace") != std::string::npos)
-    return "dynamic container reached static-only lowering path";
   return "";
 }
 
@@ -1578,11 +1504,16 @@ void sweep_bounded_refusals_and_rejections() {
              "}\n",
              "{}", pv.target, pv.map_idx, pv.poison);
   }
-  run_refusal_only(
-      "suspect__trace_bmat",
-      "data { int k_in; }\nparameters { matrix[4, 4] M; }\nmodel {\n" +
-          hide("k", "k_in", "M[1,1]") + "  target += trace(M[1:k, 1:k]);\n}\n",
-      R"({"k_in":2})");
+  {
+    const auto pm = pad_mat(4, 4, 0, 2, 0, 2, 0.25);
+    run_pair("suspect__trace_bmat",
+             "parameters { matrix[2, 2] M; }\nmodel { target += trace(M); }\n",
+             "{}", pm.oracle,
+             "data { int k_in; }\nparameters { matrix[4, 4] M; }\nmodel {\n" +
+                 hide("k", "k_in", "M[1,1]") +
+                 "  target += trace(M[1:k, 1:k]);\n}\n",
+             R"({"k_in":2})", pm.target, pm.map_idx, pm.poison);
+  }
   run_refusal_only("reduce_sum__bounded",
                    "functions {\n"
                    "  real ps(array[] real ys, int s, int e, vector b) { "

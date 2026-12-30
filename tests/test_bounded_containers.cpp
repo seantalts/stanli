@@ -2316,6 +2316,112 @@ void test_option2_acceptance() {
                     R"({"k": 4, "pos": 0, "n": 1})", {1, 2, 3, 4, 0},
                     "segment:");
   });
+
+  // 20. v0.35 parity ops: empty (k=0), block/sub_row/sub_col, and domain checks.
+  opt2_check_case("opt2__v035_parity_ops_edges_and_checks", [] {
+    const std::string empty_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = rep_vector(x, kk);
+        matrix[kk, kk] M = diag_matrix(v);
+        target += sum(reverse(v)) + sum(cumulative_sum(v))
+                + sum(sort_asc(v)) + sum(sort_desc(v))
+                + norm1(v) + norm2(v) + trace(M)
+                + sum(diagonal(M)) + sum(crossprod(M)) + sum(tcrossprod(M))
+                + sum(diag_pre_multiply(v, M))
+                + sum(gp_exp_quad_cov(to_array_1d(v), 1.2, 0.8));
+      }
+    )";
+    check_eval("v035_edges k0", empty_src, R"({"k": 0})", {1.5, 0.0},
+               [](const Eval& e) {
+                 check_close("v035_edges k0 lp", e.lp, 0.0, 1e-12);
+                 check_close("v035_edges k0 g0", e.grad[0], 0.0, 1e-12);
+               });
+    const std::string sub_src = R"(
+      data { int k; }
+      parameters { matrix[4, 4] M; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] S = M[1:kk, 1:kk];
+        target += sum(block(S, 1, 1, kk, kk))
+                + sum(sub_row(S, 1, 1, kk))
+                + sum(sub_col(S, 1, 1, kk));
+      }
+    )";
+    check_eval("v035_sub_ops k3", sub_src, R"({"k": 3})",
+               std::vector<double>(17, 0.5), [](const Eval& e) {
+                 check_close("v035_sub_ops k3 lp", e.lp, 7.5, 1e-12);
+               });
+    check_eval("v035_softmax_empty", R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        vector[kk] v = rep_vector(x, kk);
+        target += sum(softmax(v)) + sum(log_softmax(v));
+      }
+    )",
+               R"({"k": 0})", {0.5, 0.0}, [](const Eval& e) {
+                 check_close("v035_softmax_empty lp", e.lp, 0.0, 1e-12);
+                 check_close("v035_softmax_empty g0", e.grad[0], 0.0, 1e-12);
+               });
+    check_throws("v035_cat_logit_oob", R"(
+      data { int k; int y; }
+      parameters { vector[4] beta; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += categorical_logit_lpmf(y | beta[1:kk]);
+      }
+    )",
+                 R"({"k": 3, "y": 4})", {0.1, 0.2, 0.3, 0.4, 0.0});
+    check_throws("v035_ordered_logistic_oob", R"(
+      data { int k; int y; }
+      parameters { real eta; vector[4] c; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += ordered_logistic_lpmf(y | eta, c[1:kk]);
+      }
+    )",
+                 R"({"k": 2, "y": 4})", {0.1, -0.5, 0.5, 1.0, 2.0, 0.0});
+    check_throws("v035_ordered_logistic_unordered", R"(
+      data { int k; int y; }
+      parameters { real eta; vector[4] c; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += ordered_logistic_lpmf(y | eta, c[1:kk]);
+      }
+    )",
+                 R"({"k": 2, "y": 1})", {0.1, 0.5, -0.5, 1.0, 2.0, 0.0});
+    check_throws("v035_block_oob", R"(
+      data { int k; }
+      parameters { matrix[4, 4] M; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] S = M[1:kk, 1:kk];
+        target += sum(block(S, 1, 1, kk + 1, kk));
+      }
+    )",
+                 R"({"k": 2})", std::vector<double>(17, 0.5));
+    check_throws("v035_gp_nonpos_rho", R"(
+      data { int k; }
+      parameters { vector[4] x; real rho; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        target += sum(gp_exp_quad_cov(to_array_1d(x[1:kk]), 1.0, rho));
+      }
+    )",
+                 R"({"k": 2})", {0.1, 0.2, 0.3, 0.4, -0.5, 0.0});
+  });
 }
 
 }  // namespace
