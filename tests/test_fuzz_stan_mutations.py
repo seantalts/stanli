@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic unit tests for tools/fuzz_stan_mutations.py."""
 import ctypes
+import json
 from pathlib import Path
 import random
 import signal
@@ -453,6 +454,283 @@ class TestFuzzStanMutations(unittest.TestCase):
             self.assertTrue(any("FAIL_FD_ABNORMAL" in f and "m1" in f for f in fails))
             self.assertTrue((out_dir / "repros" / "m1" / "meta.json").is_file())
             self.assertTrue((out_dir / "repros" / "m1" / "fd_output.txt").is_file())
+
+    def test_each_metamorphic_mutator_produces_valid_structure_and_preserves_seed(self):
+        expected_targets = {
+            "meta_runtime_slice_poisoned": "seed_slice_reductions",
+            "meta_mixed_slice_poisoned": "seed_normal_loop",
+            "meta_bounded_vector_container": "seed_normal_loop",
+            "meta_bounded_matrix_container": "seed_matrix_mvn",
+            "meta_bounded_padded_local": "seed_normal_loop",
+            "meta_for_to_while": "seed_normal_loop",
+            "meta_while_to_for": "seed_while_acc",
+        }
+        meta_map = dict(fsm.METAMORPHIC_MUTATORS)
+        self.assertEqual(set(meta_map), set(expected_targets))
+        for mname, sname in expected_targets.items():
+            seed = self._seed_by_name(sname)
+            orig_code = seed.code
+            orig_data = dict(seed.data)
+            res = meta_map[mname](seed, random.Random(77), 11)
+            self.assertIsNotNone(res, msg=f"{mname} did not apply to {sname}")
+            m_code, m_data = res
+            self.assertNotEqual(orig_code, m_code, msg=mname)
+            self.assertEqual(seed.code, orig_code, msg=f"{mname} mutated seed code")
+            self.assertEqual(seed.data, orig_data, msg=f"{mname} mutated seed data")
+            reparsed = stan_source.blocks(m_code)
+            self.assertIn("model", reparsed, msg=mname)
+            if mname in ("meta_runtime_slice_poisoned", "meta_mixed_slice_poisoned"):
+                added_keys = set(m_data) - set(orig_data)
+                self.assertTrue(added_keys, msg=f"{mname} should add poisoned data vector")
+                for k in added_keys:
+                    self.assertTrue(
+                        any(s in m_data[k] for s in fsm.POISON_SENTINELS),
+                        msg=f"{mname} padded vector {k} missing poison sentinels",
+                    )
+
+    def test_metamorphic_mutators_have_expected_markers(self):
+        s_slice = self._seed_by_name("seed_slice_reductions")
+        m_code, _ = fsm.meta_runtime_slice_poisoned(s_slice, random.Random(3), 5)
+        self.assertIn("fz_pv0_5[fz_lo0_5:fz_hi0_5]", m_code)
+        self.assertIn("1e9", m_code)
+
+        s_norm = self._seed_by_name("seed_normal_loop")
+        m_vec, _ = fsm.meta_bounded_vector_container(s_norm, random.Random(3), 6)
+        self.assertIn("vector[fz_bvk_6]", m_vec)
+
+        s_mvn = self._seed_by_name("seed_matrix_mvn")
+        m_mat, _ = fsm.meta_bounded_matrix_container(s_mvn, random.Random(3), 7)
+        self.assertIn("matrix[fz_bmk_7, fz_bmk_7]", m_mat)
+
+        m_loc, _ = fsm.meta_bounded_padded_local(s_norm, random.Random(3), 8)
+        self.assertIn("vector[fz_bcap_8] fz_bbuf_8", m_loc)
+        self.assertTrue(any(str(s) in m_loc for s in fsm.POISON_SENTINELS))
+
+        m_mixed, _ = fsm.meta_mixed_slice_poisoned(s_norm, random.Random(3), 9)
+        self.assertTrue("[2:]" in m_mixed or "[:]" in m_mixed)
+
+    def test_compare_eval_results(self):
+        ok, err = fsm.compare_eval_results(1.5, [0.25, -0.5], 1.5 + 1e-12, [0.25, -0.5 - 1e-12])
+        self.assertTrue(ok)
+        self.assertIsNone(err)
+        ok_lp, err_lp = fsm.compare_eval_results(1.5, [0.25], 1.501, [0.25])
+        self.assertFalse(ok_lp)
+        self.assertIn("lp mismatch", err_lp)
+        ok_g, err_g = fsm.compare_eval_results(1.5, [0.25, -0.5], 1.5, [0.25, -0.501])
+        self.assertFalse(ok_g)
+        self.assertIn("grad[1] mismatch", err_g)
+        ok_nf, err_nf = fsm.compare_eval_results(1.5, [0.0], float("nan"), [0.0])
+        self.assertFalse(ok_nf)
+        self.assertIn("finiteness", err_nf)
+        ok_len, err_len = fsm.compare_eval_results(1.5, [0.0], 1.5, [0.0, 0.0])
+        self.assertFalse(ok_len)
+        self.assertIn("length mismatch", err_len)
+
+    def test_negative_self_test_broken_slice_mutant_caught_by_metamorphic_oracle(self):
+        """Inject a broken-slice mutant (wrong length / tail bleed) and verify FAIL_META."""
+        class BrokenSliceFakeLib:
+            def __init__(self):
+                self._next = 1
+
+            def stanli_model_new_with_opts(self, mir, data_json, opts, err, err_len):
+                h = self._next
+                self._next += 1
+                self._is_broken = getattr(self, "_is_broken", {})
+                self._is_broken[h] = b"BROKEN_SLICE" in mir
+                return h
+
+            def stanli_model_free(self, m):
+                pass
+
+            def stanli_n_unconstrained(self, m):
+                return 2
+
+            def stanli_grad(self, m, q, jac, lp_ptr, grad_ptr, err_buf, err_len):
+                if self._is_broken[m]:
+                    # Simulates reading one poisoned tail element (-999.0).
+                    lp_ptr._obj.value = -2.5 - 999.0 * q[0]
+                    grad_ptr[0] = -999.0
+                    grad_ptr[1] = 0.25
+                else:
+                    lp_ptr._obj.value = -2.5
+                    grad_ptr[0] = 0.0
+                    grad_ptr[1] = 0.25
+                return 0
+
+        slib = object.__new__(fsm.StanliLib)
+        slib.lib = BrokenSliceFakeLib()
+        ok, reason, _ = slib.check_metamorphic_pair(
+            "broken_slice_neg_test",
+            "STANLI6:ORACLE",
+            "{}",
+            "STANLI6:BROKEN_SLICE",
+            "{}",
+            seed=42,
+            n_points=2,
+        )
+        self.assertFalse(ok)
+        self.assertIsNotNone(reason)
+        self.assertIn("lp mismatch", reason)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            fsm._save_metamorphic_repro(
+                out_dir,
+                "broken_slice_neg_test",
+                "meta_mixed_slice_poisoned",
+                "model {}",
+                {"N": 4, "a": [1.0, 2.0, 3.0, 4.0]},
+                "model { /* wrong slice length */ }",
+                {"N": 4, "a": [1.0, 2.0, 3.0, 4.0, -999.0]},
+                reason,
+            )
+            rdir = out_dir / "repros" / "broken_slice_neg_test"
+            self.assertTrue((rdir / "oracle.stan").is_file())
+            self.assertTrue((rdir / "oracle.json").is_file())
+            self.assertTrue((rdir / "mutant.stan").is_file())
+            self.assertTrue((rdir / "mutant.json").is_file())
+            meta = json.loads((rdir / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["kind"], "metamorphic")
+            self.assertIn("lp mismatch", meta["reason"])
+
+    def test_metamorphic_check_detects_dim_and_rc_mismatch(self):
+        class MismatchLib:
+            def __init__(self, p_m, rc_m):
+                self._next = 1
+                self._p_m = p_m
+                self._rc_m = rc_m
+                self._is_mut = {}
+
+            def stanli_model_new_with_opts(self, mir, *args):
+                h = self._next
+                self._next += 1
+                self._is_mut[h] = b"MUT" in mir
+                return h
+
+            def stanli_model_free(self, m):
+                pass
+
+            def stanli_n_unconstrained(self, m):
+                return self._p_m if self._is_mut[m] else 2
+
+            def stanli_grad(self, m, q, jac, lp_ptr, grad_ptr, err_buf, err_len):
+                if self._is_mut[m]:
+                    return self._rc_m
+                lp_ptr._obj.value = -1.0
+                grad_ptr[0] = 0.5
+                grad_ptr[1] = -0.25
+                return 0
+
+        slib_dim = object.__new__(fsm.StanliLib)
+        slib_dim.lib = MismatchLib(p_m=3, rc_m=0)
+        ok_d, reason_d, _ = slib_dim.check_metamorphic_pair(
+            "dim", "STANLI6:O", "{}", "STANLI6:MUT", "{}", seed=1, n_points=1
+        )
+        self.assertFalse(ok_d)
+        self.assertIn("dim mismatch", reason_d)
+
+        slib_rc = object.__new__(fsm.StanliLib)
+        slib_rc.lib = MismatchLib(p_m=2, rc_m=1)
+        ok_r, reason_r, _ = slib_rc.check_metamorphic_pair(
+            "rc", "STANLI6:O", "{}", "STANLI6:MUT", "{}", seed=1, n_points=1
+        )
+        self.assertFalse(ok_r)
+        self.assertIn("eval rc mismatch", reason_r)
+
+    def test_metamorphic_subprocess_crash_attributes_culprit_and_saves_repro(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            out_dir = root / "out"
+            work_dir.mkdir()
+            om = work_dir / "o.mir"
+            oj = work_dir / "o.json"
+            mm = work_dir / "m.mir"
+            mj = work_dir / "m.json"
+            for p, txt in [(om, "STANLI6:"), (oj, "{}"), (mm, "STANLI6:"), (mj, "{}")]:
+                p.write_text(txt, encoding="utf-8")
+            entries = [
+                ("mp1", "meta_runtime_slice_poisoned", om, oj, mm, mj,
+                 "model {}", {}, "model { /* mut */ }", {}),
+            ]
+            fake_out = '{"event": "start", "name": "mp1"}\n'
+            with mock.patch.object(
+                fsm.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], -signal.SIGSEGV, stdout=fake_out, stderr="segfault"
+                ),
+            ):
+                pairs, pts, fails, saved = fsm._run_metamorphic_checks_subprocess(
+                    lib_path=root / "libstanli.so",
+                    meta_entries=entries,
+                    work_dir=work_dir,
+                    out_dir=out_dir,
+                    seed=1,
+                    n_points=1,
+                    rel_tol=1e-9,
+                    abs_tol=1e-10,
+                    per_model_timeout=5.0,
+                    remaining_s=10.0,
+                    env={},
+                )
+            self.assertEqual((pairs, pts), (0, 0))
+            self.assertTrue(saved)
+            self.assertTrue(any("FAIL_META_ABNORMAL" in f and "mp1" in f for f in fails))
+            rdir = out_dir / "repros" / "mp1"
+            self.assertTrue((rdir / "oracle.stan").is_file())
+            self.assertTrue((rdir / "mutant.stan").is_file())
+            self.assertTrue((rdir / "meta_output.txt").is_file())
+            self.assertTrue((rdir / "meta.json").is_file())
+
+    def test_metamorphic_subprocess_mismatch_saves_repro(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_dir = root / "work"
+            out_dir = root / "out"
+            work_dir.mkdir()
+            om = work_dir / "o.mir"
+            oj = work_dir / "o.json"
+            mm = work_dir / "m.mir"
+            mj = work_dir / "m.json"
+            for p, txt in [(om, "STANLI6:"), (oj, "{}"), (mm, "STANLI6:"), (mj, "{}")]:
+                p.write_text(txt, encoding="utf-8")
+            entries = [
+                ("mp_bad", "meta_mixed_slice_poisoned", om, oj, mm, mj,
+                 "model {}", {"a": [1.0]}, "model { /* bad slice */ }", {"a": [1.0, -999.0]}),
+            ]
+            fake_out = (
+                '{"event": "start", "name": "mp_bad"}\n'
+                '{"event": "result", "name": "mp_bad", "ok": false, '
+                '"reason": "lp mismatch: oracle=1 mutant=-999", "points": 0}\n'
+            )
+            with mock.patch.object(
+                fsm.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout=fake_out, stderr=""),
+            ):
+                pairs, pts, fails, saved = fsm._run_metamorphic_checks_subprocess(
+                    lib_path=root / "libstanli.so",
+                    meta_entries=entries,
+                    work_dir=work_dir,
+                    out_dir=out_dir,
+                    seed=1,
+                    n_points=2,
+                    rel_tol=1e-9,
+                    abs_tol=1e-10,
+                    per_model_timeout=5.0,
+                    remaining_s=10.0,
+                    env={},
+                )
+            self.assertEqual((pairs, pts), (1, 0))
+            self.assertTrue(saved)
+            self.assertEqual(len(fails), 1)
+            self.assertIn("FAIL_META", fails[0])
+            self.assertIn("meta_mixed_slice_poisoned", fails[0])
+            rdir = out_dir / "repros" / "mp_bad"
+            self.assertTrue((rdir / "oracle.stan").is_file())
+            self.assertTrue((rdir / "mutant.stan").is_file())
+            self.assertTrue((rdir / "meta.json").is_file())
 
 
 if __name__ == "__main__":

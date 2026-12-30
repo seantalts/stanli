@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Seeded structural Stan-source mutation fuzzer with 4-way + FD checking.
+"""Seeded structural Stan-source mutation fuzzer with 4-way, FD, and metamorphic checking.
 
 Generates valid mutated Stan programs exercising control-flow x feature
 interactions:
@@ -12,12 +12,16 @@ interactions:
   - discrete integer densities on runtime-mutated local ints
   - runtime if / reject() guards and guarded domain expressions
 
+Also supports semantics-preserving metamorphic checks comparing static seed
+oracles against runtime-bounded / runtime-sliced / poisoned-tail /
+for<->while mutants via libstanli's public C ABI.
+
 Mutants are filtered through `stanli_check --emit-mir` (stanc3 frontend),
 verified via `test_stanlir_fuzzer --corpus-manifest` (opt-JIT == unopt-JIT ==
 opt-interp == unopt-interp, with STANLI_VERIFY_IR=1, STANLI_CPP_JIT_VERIFY=1,
-and STANLI_POISON_SCRATCH=1), and optionally checked against central finite differences via libstanli's
-public C ABI (`stanli_model_new_with_opts` / `stanli_grad` /
-`stanli_model_free`).
+and STANLI_POISON_SCRATCH=1), and optionally checked against central finite
+differences and static-vs-runtime metamorphic oracles via libstanli's public
+C ABI (`stanli_model_new_with_opts` / `stanli_grad` / `stanli_model_free`).
 
 Python 3.9+, standard library only.
 """
@@ -1115,6 +1119,371 @@ def apply_mutations(
 
 
 # ---------------------------------------------------------------------------
+# Semantics-preserving metamorphic mutators (static oracle vs runtime mutant).
+# ---------------------------------------------------------------------------
+
+POISON_SENTINELS: tuple[float, ...] = (
+    -999.0,
+    1.0e6,
+    -1234.5,
+    9876.5,
+    -555.25,
+    2.5e5,
+)
+
+DATA_VEC_TYPED_RE = re.compile(
+    r"^\s*(vector|row_vector)(?:\s*<[^>]*>)?\s*\[\s*([^\]]+)\s*\]\s*"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*;",
+    re.MULTILINE,
+)
+
+LOCAL_VEC_DECL_RE = re.compile(
+    r"^(\s*)vector\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]\s*"
+    r"([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+
+LOCAL_MAT_DECL_RE = re.compile(
+    r"^(\s*)matrix\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*\]\s*([A-Za-z_][A-Za-z0-9_]*)\b",
+    re.MULTILINE,
+)
+
+
+def _find_typed_data_vecs(
+    blk: dict[str, str], data: dict
+) -> list[tuple[str, str, str, int]]:
+    """Return list of (kind, name, dim_expr, length) for flat numeric data vectors."""
+    out: list[tuple[str, str, str, int]] = []
+    for kind, dim_expr, name in DATA_VEC_TYPED_RE.findall(blk.get("data", "")):
+        val = data.get(name)
+        if isinstance(val, list) and len(val) >= 2 and all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) for x in val
+        ):
+            out.append((kind, name, dim_expr.strip(), len(val)))
+    return out
+
+
+def _make_poisoned_data_vec(
+    orig: list[float], pad_l: int, pad_r: int, rng: random.Random
+) -> list[float]:
+    """Wrap `orig` with distinct sentinel values in prefix and suffix padding."""
+    sentinels = list(POISON_SENTINELS)
+    rng.shuffle(sentinels)
+    prefix = [sentinels[i % len(sentinels)] for i in range(pad_l)]
+    suffix = [sentinels[(pad_l + i) % len(sentinels)] for i in range(pad_r)]
+    return prefix + list(orig) + suffix
+
+
+def _append_data(blk: dict[str, str], decl: str) -> None:
+    cur = blk.get("data", "").rstrip()
+    blk["data"] = (cur + "\n" + _indent(decl, 2) + "\n") if cur.strip() else (_indent(decl, 2) + "\n")
+
+
+def _prepend_model_decls(blk: dict[str, str], decls: str) -> None:
+    cur = _ensure_model(blk).lstrip("\n")
+    blk["model"] = _indent(decls.strip("\n"), 2) + "\n" + cur
+
+
+def meta_runtime_slice_poisoned(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Rewrite static v[1:D] slices to runtime-bounded slices into poisoned data."""
+    blk = stan_source.blocks(seed_model.code)
+    model = blk.get("model")
+    if not model or "data" not in blk:
+        return None
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    if not tvecs:
+        return None
+    p = _pick_param_expr(blk, rng)
+    new_data = dict(seed_model.data)
+    rewritten_any = False
+    decls: list[str] = []
+    # Rewrite every vector that has a static v[1:D] slice in model.
+    for v_idx, (kind, vname, dim_expr, _vlen) in enumerate(tvecs):
+        static_re = re.compile(
+            rf"\b{re.escape(vname)}\s*\[\s*1\s*:\s*{re.escape(dim_expr)}\s*\]"
+        )
+        if not static_re.search(model):
+            continue
+        pad_l = rng.choice([1, 2])
+        pad_r = rng.choice([2, 3, 4])
+        pvec = fresh_name(f"pv{v_idx}", tag)
+        lo = fresh_name(f"lo{v_idx}", tag)
+        hi = fresh_name(f"hi{v_idx}", tag)
+        _append_data(blk, f"{kind}[{dim_expr} + {pad_l + pad_r}] {pvec};")
+        new_data[pvec] = _make_poisoned_data_vec(
+            new_data[vname], pad_l, pad_r, rng
+        )
+        # Ternary keeps these strictly declaration-only at the top of model.
+        decls.append(f"int {lo} = (abs({p}) > 1e9) ? 1 : {1 + pad_l};")
+        decls.append(
+            f"int {hi} = (abs({p}) > 1e9) ? 1 : ({dim_expr} + {pad_l});"
+        )
+        model = static_re.sub(f"{pvec}[{lo}:{hi}]", model)
+        rewritten_any = True
+    if not rewritten_any:
+        return None
+    blk["model"] = model
+    _prepend_model_decls(blk, "\n".join(decls))
+    return render_blocks(blk), new_data
+
+
+def meta_mixed_slice_poisoned(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Inject a zero-effect mixed-slice identity using poisoned padding.
+
+    Combines a runtime-bounded slice into a prefix+suffix poisoned backing
+    vector with IndexUpfrom (`v[2:]`) or IndexAll (`v[:]`), scalar ops, and
+    reductions or densities, checked against an elementwise scalar loop.
+    Any off-by-one extent, wrong length, or tail bleed corrupts lp and grad.
+    """
+    blk = stan_source.blocks(seed_model.code)
+    if "model" not in blk or "data" not in blk:
+        return None
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    if not tvecs:
+        return None
+    kind, vname, dim_expr, vlen = rng.choice(tvecs)
+    p = _pick_param_expr(blk, rng)
+    pad_l = rng.choice([1, 2])
+    pad_r = rng.choice([2, 3, 4])
+    pvec = fresh_name("mpv", tag)
+    lo = fresh_name("mlo", tag)
+    hi = fresh_name("mhi", tag)
+    ref = fresh_name("mref", tag)
+    expr = fresh_name("mexp", tag)
+    idx = fresh_name("mi", tag)
+    new_data = dict(seed_model.data)
+    _append_data(blk, f"{kind}[{dim_expr} + {pad_l + pad_r}] {pvec};")
+    new_data[pvec] = _make_poisoned_data_vec(
+        new_data[vname], pad_l, pad_r, rng
+    )
+    variants = ["all_sum", "all_normal", "all_dot"]
+    if vlen >= 3:
+        variants.extend(["upfrom_sum", "upfrom_mean", "upfrom_dot"])
+    mode = rng.choice(variants)
+    if mode == "upfrom_sum":
+        start = 2
+        expr_rhs = f"sum({vname}[2:] + {pvec}[{lo}:{hi}])"
+        loop_acc = f"{ref} += 2.0 * {vname}[{idx}];"
+        diff_term = f"({p} * ({expr} - {ref}))"
+    elif mode == "upfrom_mean":
+        start = 2
+        expr_rhs = f"mean({vname}[2:] + {pvec}[{lo}:{hi}])"
+        loop_acc = f"{ref} += 2.0 * {vname}[{idx}] / ({dim_expr} - 1.0);"
+        diff_term = f"({p} * ({expr} - {ref}))"
+    elif mode == "upfrom_dot":
+        start = 2
+        expr_rhs = f"dot_product({pvec}[{lo}:{hi}] * {p}, {vname}[2:])"
+        loop_acc = f"{ref} += ({vname}[{idx}] * {p}) * {vname}[{idx}];"
+        diff_term = f"({expr} - {ref})"
+    elif mode == "all_sum":
+        start = 1
+        expr_rhs = f"sum({vname}[:] + {pvec}[{lo}:{hi}])"
+        loop_acc = f"{ref} += 2.0 * {vname}[{idx}];"
+        diff_term = f"({p} * ({expr} - {ref}))"
+    elif mode == "all_dot":
+        start = 1
+        expr_rhs = f"dot_product({pvec}[{lo}:{hi}] * {p}, {vname}[:])"
+        loop_acc = f"{ref} += ({vname}[{idx}] * {p}) * {vname}[{idx}];"
+        diff_term = f"({expr} - {ref})"
+    else:  # all_normal
+        start = 1
+        expr_rhs = f"normal_lpdf({pvec}[{lo}:{hi}] | {p} + {vname}[:], 1.5)"
+        loop_acc = f"{ref} += normal_lpdf({vname}[{idx}] | {p} + {vname}[{idx}], 1.5);"
+        diff_term = f"({expr} - {ref})"
+    snippet = (
+        f"{{\n"
+        f"  int {lo} = {start + pad_l};\n"
+        f"  int {hi} = {dim_expr} + {pad_l};\n"
+        f"  if (abs({p}) > 1e9) {{\n"
+        f"    {lo} = 1;\n"
+        f"    {hi} = 1;\n"
+        f"  }}\n"
+        f"  real {ref} = 0.0;\n"
+        f"  for ({idx} in {start}:{dim_expr}) {{\n"
+        f"    {loop_acc}\n"
+        f"  }}\n"
+        f"  real {expr} = {expr_rhs};\n"
+        f"  target += {diff_term};\n"
+        f"}}"
+    )
+    _append_model(blk, snippet)
+    return render_blocks(blk), new_data
+
+
+def meta_bounded_vector_container(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Rewrite static local vector[N] declarations in model to bounded vector[k]."""
+    blk = stan_source.blocks(seed_model.code)
+    model = blk.get("model")
+    if not model:
+        return None
+    matches = list(LOCAL_VEC_DECL_RE.finditer(model))
+    if not matches:
+        return None
+    p = _pick_param_expr(blk, rng)
+    target_dim = matches[0].group(2)
+    k = fresh_name("bvk", tag)
+    # Rewrite matching local vector[D] declarations and rep_vector(..., D).
+    new_model = re.sub(
+        rf"\bvector\s*\[\s*{re.escape(target_dim)}\s*\]",
+        f"vector[{k}]",
+        model,
+    )
+    new_model = re.sub(
+        rf"\brep_vector\s*\(([^,]+),\s*{re.escape(target_dim)}\s*\)",
+        rf"rep_vector(\1, {k})",
+        new_model,
+    )
+    if new_model == model:
+        return None
+    blk["model"] = new_model
+    _prepend_model_decls(blk, f"int {k} = (abs({p}) > 1e9) ? 1 : {target_dim};")
+    return render_blocks(blk), dict(seed_model.data)
+
+
+def meta_bounded_matrix_container(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Rewrite static local matrix[K, K] declarations in model to matrix[k, k]."""
+    blk = stan_source.blocks(seed_model.code)
+    model = blk.get("model")
+    if not model:
+        return None
+    matches = [
+        m for m in LOCAL_MAT_DECL_RE.finditer(model)
+        if m.group(2) == m.group(3)
+    ]
+    if not matches:
+        return None
+    p = _pick_param_expr(blk, rng)
+    target_dim = matches[0].group(2)
+    k = fresh_name("bmk", tag)
+    new_model = re.sub(
+        rf"\bmatrix\s*\[\s*{re.escape(target_dim)}\s*,\s*{re.escape(target_dim)}\s*\]",
+        f"matrix[{k}, {k}]",
+        model,
+    )
+    if new_model == model:
+        return None
+    blk["model"] = new_model
+    _prepend_model_decls(blk, f"int {k} = (abs({p}) > 1e9) ? 1 : {target_dim};")
+    return render_blocks(blk), dict(seed_model.data)
+
+
+def meta_bounded_padded_local(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Allocate a runtime-bounded local vector with poisoned tail and slice it."""
+    blk = stan_source.blocks(seed_model.code)
+    if "model" not in blk or "data" not in blk:
+        return None
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    if not tvecs:
+        return None
+    _kind, vname, dim_expr, vlen = rng.choice(tvecs)
+    p = _pick_param_expr(blk, rng)
+    pad_r = rng.choice([2, 3, 4])
+    cap = fresh_name("bcap", tag)
+    lo = fresh_name("blo", tag)
+    hi = fresh_name("bhi", tag)
+    buf = fresh_name("bbuf", tag)
+    idx = fresh_name("bi", tag)
+    ref = fresh_name("bref", tag)
+    expr = fresh_name("bexp", tag)
+    sent_init = ";\n  ".join(
+        f"{buf}[{dim_expr} + {j + 1}] = {POISON_SENTINELS[(tag + j) % len(POISON_SENTINELS)]}"
+        for j in range(pad_r)
+    )
+    mode = rng.choice(["sum", "mean", "normal_lpdf"])
+    if mode == "sum":
+        expr_rhs = f"sum({buf}[{lo}:{hi}] + {p})"
+        loop_acc = f"{ref} += {vname}[{idx}] + {p};"
+    elif mode == "mean":
+        expr_rhs = f"mean({buf}[{lo}:{hi}] + {p})"
+        loop_acc = f"{ref} += ({vname}[{idx}] + {p}) / ({dim_expr} * 1.0);"
+    else:
+        expr_rhs = f"normal_lpdf({buf}[{lo}:{hi}] | {p}, 1.5)"
+        loop_acc = f"{ref} += normal_lpdf({vname}[{idx}] | {p}, 1.5);"
+    snippet = (
+        f"{{\n"
+        f"  int {cap} = {dim_expr} + {pad_r};\n"
+        f"  if (abs({p}) > 1e9) {cap} = {dim_expr};\n"
+        f"  int {lo} = 1;\n"
+        f"  int {hi} = {dim_expr};\n"
+        f"  if (abs({p}) > 1e9 && {vlen} >= 2) {hi} = 1;\n"
+        f"  vector[{cap}] {buf};\n"
+        f"  for ({idx} in 1:{dim_expr}) {{\n"
+        f"    {buf}[{idx}] = {vname}[{idx}];\n"
+        f"  }}\n"
+        f"  {sent_init};\n"
+        f"  real {ref} = 0.0;\n"
+        f"  for ({idx} in 1:{dim_expr}) {{\n"
+        f"    {loop_acc}\n"
+        f"  }}\n"
+        f"  real {expr} = {expr_rhs};\n"
+        f"  target += {expr} - {ref};\n"
+        f"}}"
+    )
+    _append_model(blk, snippet)
+    return render_blocks(blk), dict(seed_model.data)
+
+
+def meta_for_to_while(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Semantics-preserving for -> while loop swap."""
+    blk = stan_source.blocks(seed_model.code)
+    data = dict(seed_model.data)
+    if not mut_for_to_while_swap(blk, data, rng, tag):
+        return None
+    return render_blocks(blk), data
+
+
+def meta_while_to_for(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Semantics-preserving while -> for loop swap."""
+    blk = stan_source.blocks(seed_model.code)
+    data = dict(seed_model.data)
+    if not mut_while_to_for_swap(blk, data, rng, tag):
+        return None
+    return render_blocks(blk), data
+
+
+MetamorphicFn = Callable[[SeedModel, random.Random, int], Optional[tuple[str, dict]]]
+
+METAMORPHIC_MUTATORS: tuple[tuple[str, MetamorphicFn], ...] = (
+    ("meta_runtime_slice_poisoned", meta_runtime_slice_poisoned),
+    ("meta_mixed_slice_poisoned", meta_mixed_slice_poisoned),
+    ("meta_bounded_vector_container", meta_bounded_vector_container),
+    ("meta_bounded_matrix_container", meta_bounded_matrix_container),
+    ("meta_bounded_padded_local", meta_bounded_padded_local),
+    ("meta_for_to_while", meta_for_to_while),
+    ("meta_while_to_for", meta_while_to_for),
+)
+
+
+def generate_metamorphic_pair(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, str, dict]]:
+    """Pick a random applicable metamorphic mutator; return (op, code, data)."""
+    mut_list = list(METAMORPHIC_MUTATORS)
+    rng.shuffle(mut_list)
+    for mname, fn in mut_list:
+        res = fn(seed_model, rng, tag)
+        if res is not None:
+            mcode, mdata = res
+            return mname, mcode, mdata
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Optional corpus seed loading from tests/fixtures/*.stan + *.json
 # ---------------------------------------------------------------------------
 
@@ -1293,6 +1662,162 @@ class StanliLib:
         finally:
             self.lib.stanli_model_free(m)
 
+    def check_metamorphic_pair(
+        self,
+        name: str,
+        oracle_mir: str,
+        oracle_data_json: str,
+        mutant_mir: str,
+        mutant_data_json: str,
+        seed: int,
+        n_points: int = 2,
+        rel_tol: float = 1e-9,
+        abs_tol: float = 1e-10,
+    ) -> tuple[bool, Optional[str], int]:
+        """Compare (lp, grad) of oracle and mutant at random points."""
+        err_o = ctypes.create_string_buffer(2048)
+        mo = self.lib.stanli_model_new_with_opts(
+            oracle_mir.encode("utf-8"),
+            oracle_data_json.encode("utf-8"),
+            None,
+            err_o,
+            len(err_o),
+        )
+        if not mo:
+            return True, None, 0
+        try:
+            err_m = ctypes.create_string_buffer(2048)
+            mm = self.lib.stanli_model_new_with_opts(
+                mutant_mir.encode("utf-8"),
+                mutant_data_json.encode("utf-8"),
+                None,
+                err_m,
+                len(err_m),
+            )
+            if not mm:
+                return True, None, 0
+            try:
+                p_o = int(self.lib.stanli_n_unconstrained(mo))
+                p_m = int(self.lib.stanli_n_unconstrained(mm))
+                if p_o != p_m:
+                    return (
+                        False,
+                        f"unconstrained dim mismatch: oracle={p_o} mutant={p_m}",
+                        0,
+                    )
+                if p_o <= 0:
+                    return True, None, 0
+                rng = random.Random(seed)
+                checked = 0
+                for _ in range(n_points):
+                    theta = []
+                    for _i in range(p_o):
+                        mag = rng.uniform(0.08, 0.45)
+                        theta.append(mag if rng.random() < 0.5 else -mag)
+                    buf = (ctypes.c_double * p_o)(*theta)
+                    grad_o = (ctypes.c_double * p_o)()
+                    grad_m = (ctypes.c_double * p_o)()
+                    lp_o = ctypes.c_double()
+                    lp_m = ctypes.c_double()
+                    rc_o = self.lib.stanli_grad(
+                        mo, buf, 1, ctypes.byref(lp_o), grad_o, err_o, len(err_o)
+                    )
+                    rc_m = self.lib.stanli_grad(
+                        mm, buf, 1, ctypes.byref(lp_m), grad_m, err_m, len(err_m)
+                    )
+                    if rc_o == STANLI_EVAL_INTERNAL_ERROR:
+                        msg = err_o.value.decode("utf-8", errors="replace")
+                        return (
+                            False,
+                            f"oracle STANLI_EVAL_INTERNAL_ERROR at theta={theta}: {msg}",
+                            checked,
+                        )
+                    if rc_m == STANLI_EVAL_INTERNAL_ERROR:
+                        msg = err_m.value.decode("utf-8", errors="replace")
+                        return (
+                            False,
+                            f"mutant STANLI_EVAL_INTERNAL_ERROR at theta={theta}: {msg}",
+                            checked,
+                        )
+                    if rc_o != rc_m:
+                        msg_o = err_o.value.decode("utf-8", errors="replace")
+                        msg_m = err_m.value.decode("utf-8", errors="replace")
+                        return (
+                            False,
+                            f"eval rc mismatch at theta={theta}: "
+                            f"oracle={rc_o} ({msg_o}) mutant={rc_m} ({msg_m})",
+                            checked,
+                        )
+                    if rc_o != 0:
+                        continue
+                    g_o = [grad_o[i] for i in range(p_o)]
+                    g_m = [grad_m[i] for i in range(p_o)]
+                    ok, detail = compare_eval_results(
+                        lp_o.value,
+                        g_o,
+                        lp_m.value,
+                        g_m,
+                        rel_tol=rel_tol,
+                        abs_tol=abs_tol,
+                    )
+                    if not ok:
+                        return False, f"{detail} at theta={theta}", checked
+                    checked += 1
+                return True, None, checked
+            finally:
+                self.lib.stanli_model_free(mm)
+        finally:
+            self.lib.stanli_model_free(mo)
+
+
+def compare_eval_results(
+    lp_o: float,
+    g_o: list[float],
+    lp_m: float,
+    g_m: list[float],
+    rel_tol: float = 1e-9,
+    abs_tol: float = 1e-10,
+) -> tuple[bool, Optional[str]]:
+    """Pure comparison helper for metamorphic (lp, grad) equality."""
+    if len(g_o) != len(g_m):
+        return False, f"grad length mismatch: oracle={len(g_o)} mutant={len(g_m)}"
+    if math.isfinite(lp_o) != math.isfinite(lp_m):
+        return (
+            False,
+            f"lp finiteness mismatch: oracle={lp_o:.12g} mutant={lp_m:.12g}",
+        )
+    if not math.isfinite(lp_o):
+        if not (math.isnan(lp_o) and math.isnan(lp_m)) and lp_o != lp_m:
+            return False, f"lp non-finite mismatch: oracle={lp_o} mutant={lp_m}"
+    else:
+        tol = abs_tol + rel_tol * max(1.0, abs(lp_o), abs(lp_m))
+        diff = abs(lp_o - lp_m)
+        if diff > tol:
+            return (
+                False,
+                f"lp mismatch: oracle={lp_o:.15g} mutant={lp_m:.15g} "
+                f"diff={diff:.3e} tol={tol:.3e}",
+            )
+    for i, (vo, vm) in enumerate(zip(g_o, g_m)):
+        if math.isfinite(vo) != math.isfinite(vm):
+            return (
+                False,
+                f"grad[{i}] finiteness mismatch: oracle={vo:.12g} mutant={vm:.12g}",
+            )
+        if not math.isfinite(vo):
+            if not (math.isnan(vo) and math.isnan(vm)) and vo != vm:
+                return False, f"grad[{i}] non-finite mismatch: oracle={vo} mutant={vm}"
+            continue
+        tol = abs_tol + rel_tol * max(1.0, abs(vo), abs(vm))
+        diff = abs(vo - vm)
+        if diff > tol:
+            return (
+                False,
+                f"grad[{i}] mismatch: oracle={vo:.15g} mutant={vm:.15g} "
+                f"diff={diff:.3e} tol={tol:.3e}",
+            )
+    return True, None
+
 
 def _central_fd_one(
     slib: StanliLib, m: int, theta: list[float], idx: int, eps: float
@@ -1405,11 +1930,20 @@ def parse_args(argv=None):
     ap.add_argument("--no-fd", action="store_true",
                     help="Skip central finite-difference checks")
     ap.add_argument("--fd-points", type=int, default=2)
+    ap.add_argument("--metamorphic", action="store_true", default=True,
+                    help="Enable static-vs-runtime metamorphic oracle checks (default: on when libstanli is available)")
+    ap.add_argument("--no-metamorphic", action="store_true",
+                    help="Skip static-vs-runtime metamorphic oracle checks")
+    ap.add_argument("--meta-points", type=int, default=2)
+    ap.add_argument("--meta-rel-tol", type=float, default=1e-9)
+    ap.add_argument("--meta-abs-tol", type=float, default=1e-10)
     ap.add_argument("--per-model-timeout", type=float, default=20.0)
     ap.add_argument("--keep-all", action="store_true",
                     help="Keep all generated mutants in out-dir")
     ap.add_argument("--fd-worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--fd-manifest", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--meta-worker", action="store_true", help=argparse.SUPPRESS)
+    ap.add_argument("--meta-manifest", default="", help=argparse.SUPPRESS)
     return ap.parse_args(argv)
 
 
@@ -1587,6 +2121,227 @@ def _save_repro(
     )
 
 
+def _save_metamorphic_repro(
+    out_dir: Path,
+    name: str,
+    op_name: str,
+    oracle_code: str,
+    oracle_data: dict,
+    mutant_code: str,
+    mutant_data: dict,
+    reason: str,
+) -> None:
+    repro_dir = out_dir / "repros" / name
+    repro_dir.mkdir(parents=True, exist_ok=True)
+    (repro_dir / "oracle.stan").write_text(oracle_code, encoding="utf-8")
+    (repro_dir / "oracle.json").write_text(json.dumps(oracle_data, indent=2), encoding="utf-8")
+    (repro_dir / "mutant.stan").write_text(mutant_code, encoding="utf-8")
+    (repro_dir / "mutant.json").write_text(json.dumps(mutant_data, indent=2), encoding="utf-8")
+    (repro_dir / "meta.json").write_text(
+        json.dumps(
+            {
+                "name": name,
+                "kind": "metamorphic",
+                "mutation": op_name,
+                "reason": reason,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _run_metamorphic_worker(
+    lib_path: Path,
+    manifest_path: Path,
+    n_points: int,
+    per_model_timeout: float,
+    rel_tol: float,
+    abs_tol: float,
+) -> int:
+    """Internal subprocess entry point: run metamorphic checks and stream JSONL."""
+    import signal as _signal
+
+    slib = StanliLib(lib_path)
+    entries = json.loads(manifest_path.read_text(encoding="utf-8"))
+    use_alarm = hasattr(_signal, "setitimer") and hasattr(_signal, "ITIMER_REAL")
+    for entry in entries:
+        name = entry["name"]
+        oracle_mir = Path(entry["oracle_mir"]).read_text(encoding="utf-8")
+        oracle_json = Path(entry["oracle_json"]).read_text(encoding="utf-8")
+        mutant_mir = Path(entry["mutant_mir"]).read_text(encoding="utf-8")
+        mutant_json = Path(entry["mutant_json"]).read_text(encoding="utf-8")
+        print(json.dumps({"event": "start", "name": name}), flush=True)
+        if use_alarm and per_model_timeout > 0:
+            _signal.setitimer(_signal.ITIMER_REAL, per_model_timeout)
+        try:
+            ok, reason, points = slib.check_metamorphic_pair(
+                name,
+                oracle_mir,
+                oracle_json,
+                mutant_mir,
+                mutant_json,
+                seed=int(entry["seed"]),
+                n_points=n_points,
+                rel_tol=rel_tol,
+                abs_tol=abs_tol,
+            )
+        finally:
+            if use_alarm and per_model_timeout > 0:
+                _signal.setitimer(_signal.ITIMER_REAL, 0.0)
+        print(
+            json.dumps(
+                {
+                    "event": "result",
+                    "name": name,
+                    "ok": ok,
+                    "reason": reason,
+                    "points": points,
+                }
+            ),
+            flush=True,
+        )
+    return 0
+
+
+def _run_metamorphic_checks_subprocess(
+    lib_path: Path,
+    meta_entries: list[tuple[str, str, Path, Path, Path, Path, str, dict, str, dict]],
+    work_dir: Path,
+    out_dir: Path,
+    seed: int,
+    n_points: int,
+    rel_tol: float,
+    abs_tol: float,
+    per_model_timeout: float,
+    remaining_s: Optional[float],
+    env: dict[str, str],
+) -> tuple[int, int, list[str], bool]:
+    """Run static-vs-runtime metamorphic checks in an isolated timed subprocess."""
+    meta_manifest = work_dir / "meta_manifest.json"
+    by_name: dict[str, tuple[str, str, dict, str, dict]] = {}
+    payload = []
+    for idx, (
+        name, op_name, o_mir_p, o_json_p, m_mir_p, m_json_p,
+        o_code, o_data, m_code, m_data,
+    ) in enumerate(meta_entries):
+        payload.append(
+            {
+                "name": name,
+                "op": op_name,
+                "oracle_mir": str(o_mir_p),
+                "oracle_json": str(o_json_p),
+                "mutant_mir": str(m_mir_p),
+                "mutant_json": str(m_json_p),
+                "seed": seed ^ ((idx + 1) * 0x85EBCA6B),
+            }
+        )
+        by_name[name] = (op_name, o_code, o_data, m_code, m_data)
+    meta_manifest.write_text(json.dumps(payload), encoding="utf-8")
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--meta-worker",
+        "--lib",
+        str(lib_path),
+        "--meta-manifest",
+        str(meta_manifest),
+        "--meta-points",
+        str(n_points),
+        "--meta-rel-tol",
+        str(rel_tol),
+        "--meta-abs-tol",
+        str(abs_tol),
+        "--per-model-timeout",
+        str(per_model_timeout),
+    ]
+    meta_rc = 0
+    raw_out = ""
+    raw_err = ""
+    try:
+        proc = subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=remaining_s,
+        )
+        meta_rc = proc.returncode
+        raw_out = proc.stdout or ""
+        raw_err = proc.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        meta_rc = 124
+        out_s = exc.stdout or ""
+        err_s = exc.stderr or ""
+        raw_out = out_s.decode("utf-8", errors="replace") if isinstance(out_s, bytes) else out_s
+        raw_err = err_s.decode("utf-8", errors="replace") if isinstance(err_s, bytes) else err_s
+
+    checked_pairs = 0
+    checked_points = 0
+    meta_fails: list[str] = []
+    saved_repro = False
+    last_started: Optional[str] = None
+    finished: set[str] = set()
+    for line in raw_out.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        kind = ev.get("event")
+        if kind == "start":
+            last_started = ev.get("name")
+        elif kind == "result":
+            name = ev.get("name", "")
+            finished.add(name)
+            checked_pairs += 1
+            checked_points += int(ev.get("points", 0))
+            if not ev.get("ok", True):
+                reason = ev.get("reason") or "metamorphic check failed"
+                op_name = by_name[name][0] if name in by_name else ""
+                msg = f"FAIL_META [model={name}] [op={op_name}] {reason}"
+                print(msg, flush=True)
+                meta_fails.append(msg)
+                if name in by_name:
+                    op_name, o_code, o_data, m_code, m_data = by_name[name]
+                    _save_metamorphic_repro(
+                        out_dir, name, op_name, o_code, o_data, m_code, m_data, msg
+                    )
+                    saved_repro = True
+
+    if meta_rc != 0:
+        culprit = last_started if (last_started and last_started not in finished) else None
+        detail = f"signal {-meta_rc}" if meta_rc < 0 else (
+            "timeout" if meta_rc == 124 else f"rc={meta_rc}"
+        )
+        msg = (
+            f"FAIL_META_ABNORMAL {detail}"
+            + (f" [model={culprit}]" if culprit else "")
+        )
+        print(msg, flush=True)
+        meta_fails.append(msg)
+        crash_dir = out_dir / "repros" / (culprit or "_meta_crash")
+        crash_dir.mkdir(parents=True, exist_ok=True)
+        (crash_dir / "meta_output.txt").write_text(
+            raw_out + ("\n" + raw_err if raw_err else ""), encoding="utf-8"
+        )
+        if culprit and culprit in by_name:
+            op_name, o_code, o_data, m_code, m_data = by_name[culprit]
+            _save_metamorphic_repro(
+                out_dir, culprit, op_name, o_code, o_data, m_code, m_data, msg
+            )
+        else:
+            shutil.copytree(work_dir, crash_dir / "work", dirs_exist_ok=True)
+            (crash_dir / "meta.json").write_text(
+                json.dumps({"rc": meta_rc, "cmd": cmd, "culprit": culprit}, indent=2),
+                encoding="utf-8",
+            )
+        saved_repro = True
+
+    return checked_pairs, checked_points, meta_fails, saved_repro
+
+
 def _default_lib_path(fuzzer_path: Path) -> Optional[Path]:
     for cand in ("libstanli.dylib", "libstanli.so"):
         p = fuzzer_path.parent / cand
@@ -1605,6 +2360,17 @@ def main(argv=None) -> int:
             Path(args.fd_manifest).resolve(),
             args.fd_points,
             args.per_model_timeout,
+        )
+    if args.meta_worker:
+        if not args.lib or not args.meta_manifest:
+            sys.exit("--meta-worker requires --lib and --meta-manifest")
+        return _run_metamorphic_worker(
+            Path(args.lib).resolve(),
+            Path(args.meta_manifest).resolve(),
+            args.meta_points,
+            args.per_model_timeout,
+            args.meta_rel_tol,
+            args.meta_abs_tol,
         )
     t0 = time.monotonic()
     deadline = (t0 + args.max_seconds) if args.max_seconds > 0 else float("inf")
@@ -1643,8 +2409,9 @@ def main(argv=None) -> int:
         if not fuzzer.is_file():
             sys.exit(f"missing --fuzzer: {fuzzer}")
 
+        want_meta = bool(args.metamorphic) and not args.no_metamorphic
         lib_path: Optional[Path] = None
-        if not args.no_fd:
+        if (not args.no_fd) or want_meta:
             if args.lib:
                 cand_lib = Path(args.lib).resolve()
                 if not cand_lib.is_file():
@@ -1833,13 +2600,118 @@ def main(argv=None) -> int:
             )
             saved_repro = saved_repro or fd_saved
 
+        # Static-vs-runtime metamorphic oracle checks in an isolated subprocess.
+        meta_checked_pairs = 0
+        meta_checked_points = 0
+        meta_fails: list[str] = []
+        meta_op_counts: dict[str, int] = {}
+        if lib_path is not None and want_meta:
+            meta_dir = work_dir / "metamorphic"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            meta_rng = random.Random(args.seed ^ 0x517CC1B7)
+            oracle_cache: dict[str, Optional[tuple[Path, Path]]] = {}
+            meta_entries: list[
+                tuple[str, str, Path, Path, Path, Path, str, dict, str, dict]
+            ] = []
+            meta_target = args.target_valid
+            meta_max_attempts = max(meta_target * 3, 12)
+            meta_attempts = 0
+            while len(meta_entries) < meta_target and meta_attempts < meta_max_attempts:
+                if time.monotonic() >= deadline:
+                    break
+                sm = meta_rng.choice(seeds)
+                pair = generate_metamorphic_pair(sm, meta_rng, meta_attempts + 1)
+                meta_attempts += 1
+                if pair is None:
+                    continue
+                op_name, m_code, m_data = pair
+                # Compile & cache oracle once per seed.
+                if sm.name not in oracle_cache:
+                    o_stan_p = meta_dir / f"oracle_{sm.name}.stan"
+                    o_json_p = meta_dir / f"oracle_{sm.name}.json"
+                    o_mir_p = meta_dir / f"oracle_{sm.name}.mir"
+                    o_stan_p.write_text(sm.code, encoding="utf-8")
+                    o_json_p.write_text(json.dumps(sm.data), encoding="utf-8")
+                    o_status, o_payload = emit_mir(
+                        stanli_check, o_stan_p, args.per_model_timeout
+                    )
+                    if o_status == "ok":
+                        o_mir_p.write_text(o_payload, encoding="utf-8")
+                        oracle_cache[sm.name] = (o_mir_p, o_json_p)
+                    else:
+                        oracle_cache[sm.name] = None
+                        if o_status == "crash":
+                            line = f"FAIL_COMPILER [model=oracle_{sm.name}] {o_payload}"
+                            print(line, flush=True)
+                            compiler_crashes.append(line)
+                            _save_repro(out_dir, f"oracle_{sm.name}", sm.code, sm.data, ["oracle"], line)
+                            saved_repro = True
+                cached = oracle_cache[sm.name]
+                if cached is None:
+                    continue
+                o_mir_p, o_json_p = cached
+                m_name = f"meta_{args.seed}_{meta_attempts:04d}_{op_name}"
+                m_stan_p = meta_dir / f"{m_name}.stan"
+                m_json_p = meta_dir / f"{m_name}.json"
+                m_mir_p = meta_dir / f"{m_name}.mir"
+                m_stan_p.write_text(m_code, encoding="utf-8")
+                m_json_p.write_text(json.dumps(m_data), encoding="utf-8")
+                m_status, m_payload = emit_mir(
+                    stanli_check, m_stan_p, args.per_model_timeout
+                )
+                if m_status == "crash":
+                    line = f"FAIL_COMPILER [model={m_name}] {m_payload}"
+                    print(line, flush=True)
+                    compiler_crashes.append(line)
+                    _save_metamorphic_repro(
+                        out_dir, m_name, op_name, sm.code, sm.data, m_code, m_data, line
+                    )
+                    saved_repro = True
+                    continue
+                if m_status != "ok":
+                    continue
+                m_mir_p.write_text(m_payload, encoding="utf-8")
+                meta_entries.append(
+                    (m_name, op_name, o_mir_p, o_json_p, m_mir_p, m_json_p,
+                     sm.code, sm.data, m_code, m_data)
+                )
+                meta_op_counts[op_name] = meta_op_counts.get(op_name, 0) + 1
+            if meta_entries:
+                meta_remaining = (
+                    None
+                    if math.isinf(deadline)
+                    else max(1.0, deadline - time.monotonic())
+                )
+                meta_checked_pairs, meta_checked_points, meta_fails, meta_saved = (
+                    _run_metamorphic_checks_subprocess(
+                        lib_path=lib_path,
+                        meta_entries=meta_entries,
+                        work_dir=work_dir,
+                        out_dir=out_dir,
+                        seed=args.seed,
+                        n_points=args.meta_points,
+                        rel_tol=args.meta_rel_tol,
+                        abs_tol=args.meta_abs_tol,
+                        per_model_timeout=args.per_model_timeout,
+                        remaining_s=meta_remaining,
+                        env=env,
+                    )
+                )
+                saved_repro = saved_repro or meta_saved
+            print(
+                f"fuzz_stan_mutations: meta_ops={json.dumps(meta_op_counts, sort_keys=True)}",
+                flush=True,
+            )
+
         total_s = time.monotonic() - t0
         print(
             f"fuzz_stan_mutations: DONE valid={len(valid_entries)} "
             f"compiler_crashes={len(compiler_crashes)} "
             f"4way_rc={fuzzer_rc} 4way_fails={len(four_way_fails)} "
             f"fd_models={fd_checked_models} fd_comps={fd_checked_comps} "
-            f"fd_fails={len(fd_fails)} elapsed={total_s:.2f}s",
+            f"fd_fails={len(fd_fails)} "
+            f"meta_pairs={meta_checked_pairs} meta_points={meta_checked_points} "
+            f"meta_fails={len(meta_fails)} elapsed={total_s:.2f}s",
             flush=True,
         )
         if args.keep_all and out_dir != tmp_root:
@@ -1849,6 +2721,7 @@ def main(argv=None) -> int:
             and fuzzer_rc == 0
             and not four_way_fails
             and not fd_fails
+            and not meta_fails
         )
         return 0 if ok_all else 1
     finally:
