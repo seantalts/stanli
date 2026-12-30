@@ -190,13 +190,24 @@ def accepted(lp_grad):
 
 def compare_values(want, got, field, labels=None,
                    cmdstan_nan_zero_indices=None,
-                   platform_nan_zero_indices=None):
+                   platform_nan_zero_indices=None,
+                   truth_overrides=None):
     """Mismatch descriptions for two lists of value strings."""
     if len(want) != len(got):
         return [f"{field} width CmdStan {len(want)}, stanli {len(got)}"]
     out = []
+    seen_truth = set()
     for i, (a, b) in enumerate(zip(want, got)):
         fa, fb = float(a), float(b)
+        label = labels[i] if labels else str(i)
+        if truth_overrides and label in truth_overrides:
+            seen_truth.add(label)
+            ft = float(truth_overrides[label])
+            rel, _ = pair_dev(ft, fb)
+            if rel > MAX_REL:
+                out.append(f"{field}[{label}] stanli={b} "
+                           f"truth={truth_overrides[label]} rel={rel:.3g}")
+            continue
         if (cmdstan_nan_zero_indices and i >= 1 and
                 i in cmdstan_nan_zero_indices and
                 math.isnan(fa) and fb == 0.0):
@@ -208,9 +219,11 @@ def compare_values(want, got, field, labels=None,
             continue
         rel, _ = pair_dev(fa, fb)
         if rel > MAX_REL:
-            label = labels[i] if labels else str(i)
             out.append(f"{field}[{label}] stanli={b} CmdStan={a} "
                        f"rel={rel:.3g}")
+    if truth_overrides:
+        for label in sorted(set(truth_overrides) - seen_truth):
+            out.append(f"{field} missing truth override column {label!r}")
     return out
 
 
@@ -229,7 +242,8 @@ def _wa_unsupported(record):
 
 
 def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
-                  lp_offset=0.0, platform_nan_zero_indices=None):
+                  lp_offset=0.0, platform_nan_zero_indices=None,
+                  write_array_truth=None):
     """(verdict, details) for one point from its JSONL record."""
     if "threw" not in want and not accepted(want.get("lp_grad")):
         # An all-NaN row is how log_prob refuses without throwing.
@@ -293,11 +307,17 @@ def point_verdict(want, rec, section, cmdstan_nan_zero_indices=None,
                            f"{','.join(wa_got['names'])[:120]}")
         else:
             details += compare_values(wa_want["values"], wa_got["values"],
-                                      "write_array", wa_want["names"])
+                                      "write_array", wa_want["names"],
+                                      truth_overrides=write_array_truth)
+    elif write_array_truth:
+        for label in sorted(write_array_truth):
+            details.append(
+                f"write_array missing truth override column {label!r}")
     return ("mismatch" if details else "ok"), details
 
 
-def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
+def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None,
+             write_array_truth=None):
     """(status, points, details) for one model.
 
     A `platform_dependent` override (`unstable`) maps point str -> list of
@@ -308,7 +328,10 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
     an exact 0.0 stanli gradient entry at a listed index counts as agreement
     where CmdStan produced NaN (e.g. erfc underflow to 0/0 on an unread
     transformed parameter), while lp, unlisted or non-zero values and
-    write_array are still checked strictly.
+    write_array are still checked strictly. For a point in `write_array_truth`
+    (mapping point str -> {col_name: true_value_str}), listed write_array
+    columns are checked strictly (MAX_REL) against the stored mathematical
+    true value instead of a catastrophically canceled CmdStan reference.
 
     status is one of the status groups above; points maps each non-ok point
     to its verdict when the status is "points". `run` is (returncode, stdout,
@@ -384,10 +407,13 @@ def classify(ref, run, unstable=(), status=None, cmdstan_nan_grad=None):
                     if cmdstan_nan_grad else None)
         plat_nan_zero = (set(unstable.get(str(k), ()))
                          if isinstance(unstable, dict) else None)
+        wa_truth = (write_array_truth.get(str(k))
+                    if isinstance(write_array_truth, dict) else None)
         verdict, why = point_verdict(
             want, records.points.get(k), section,
             cmdstan_nan_zero_indices=nan_zero, lp_offset=lp_offset,
-            platform_nan_zero_indices=plat_nan_zero)
+            platform_nan_zero_indices=plat_nan_zero,
+            write_array_truth=wa_truth)
         verdicts[k] = verdict
         details += [f"point {k}: {w}" for w in why]
     bad = {str(k): v for k, v in verdicts.items()
@@ -488,7 +514,8 @@ def replay_one(path, ctx, worker=None, data_file=None):
     override = ctx["overrides"].get(path, {})
     status, points, details = classify(
         ref, run, override.get("platform_dependent"), records,
-        override.get("cmdstan_nan_grad"))
+        override.get("cmdstan_nan_grad"),
+        override.get("write_array_truth"))
     problem = ledger_verdict(status, points, entry, details)
     ctx["seconds"][path] = time.monotonic() - started
     return path, status, points, details, problem
@@ -593,6 +620,32 @@ def inventory_problems(models, refs, ledger, overrides, no_data_allowlist=None):
                 problems.append(
                     f"override {path}: platform_dependent must map point str "
                     "to non-empty list of lp_grad indices >= 1")
+        if "write_array_truth" in entry:
+            wat = entry["write_array_truth"]
+            ok_wat = isinstance(wat, dict) and bool(wat)
+            if ok_wat:
+                for pt_k, cols in wat.items():
+                    if (not isinstance(pt_k, str) or pt_k not in {str(p) for p in POINTS}
+                            or not isinstance(cols, dict) or not cols):
+                        ok_wat = False
+                        break
+                    for col, val in cols.items():
+                        if not isinstance(col, str) or not col or not isinstance(val, str):
+                            ok_wat = False
+                            break
+                        try:
+                            if not math.isfinite(float(val)):
+                                ok_wat = False
+                                break
+                        except ValueError:
+                            ok_wat = False
+                            break
+                    if not ok_wat:
+                        break
+            if not ok_wat:
+                problems.append(
+                    f"override {path}: write_array_truth must map point str "
+                    "to non-empty dict of col_name -> finite numeric str")
         copy = entry.get("copy")
         if copy and path in known and (
                 source_digest(SUITE / copy) != source_digest(CORPUS / path)):

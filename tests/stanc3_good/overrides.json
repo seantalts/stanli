@@ -46,7 +46,12 @@
     15
    ]
   },
-  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-3.745158203238329420270351987879940495810128779614446197"
+   }
+  }
  },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_ccdf_log_2.stan": {
   "cmdstan_nan_grad": {
@@ -57,7 +62,12 @@
     15
    ]
   },
-  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-3.746167162626979075052908556423827908118920398942095551"
+   }
+  }
  },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_ccdf_log_3.stan": {
   "cmdstan_nan_grad": {
@@ -105,7 +115,12 @@
     19
    ]
   },
-  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "0.009992950444219194150125864968185461430782078258603494263"
+   }
+  }
  },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_2.stan": {
   "cmdstan_nan_grad": {
@@ -131,7 +146,12 @@
     19
    ]
   },
-  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "0.00997925115844444620953146916173746784522391502119443399"
+   }
+  }
  },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_3.stan": {
   "cmdstan_nan_grad": {
@@ -206,7 +226,12 @@
     19
    ]
   },
-  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-4.60587539016419606181576880631399297671666592422510939"
+   }
+  }
  },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_log_2.stan": {
   "cmdstan_nan_grad": {
@@ -232,7 +257,12 @@
     19
    ]
   },
-  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-4.607247225697976042624223038856803429009544367242065911"
+   }
+  }
  },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_log_3.stan": {
   "cmdstan_nan_grad": {
