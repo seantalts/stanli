@@ -7,5 +7,6 @@ real loglogistic_cdf(real y, real alpha, real beta) {
   if (any_empty()) return 1;
   real ys = y == 0.0 ? 1.0 : y;
   real p = inv(1.0 + pow(alpha / ys, beta));
-  return y == 0.0 ? 0.0 : p;
+  real zero_p = beta == 1.0 ? (y / alpha) : 0.0;
+  return y == 0.0 ? zero_p : p;
 }

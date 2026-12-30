@@ -548,6 +548,27 @@ static const char* file_label(SEXP file) {
  * keeps its order. */
 static int messages_shown = 1;
 
+typedef struct {
+  char* text;
+  size_t len;
+  char* copy;
+} flush_msg_ctx;
+
+static SEXP copy_message_body(void* data) {
+  flush_msg_ctx* ctx = (flush_msg_ctx*)data;
+  ctx->copy = R_alloc(ctx->len + 1, 1);
+  memcpy(ctx->copy, ctx->text, ctx->len + 1);
+  return R_NilValue;
+}
+
+static void free_message_text_cleanup(void* data) {
+  flush_msg_ctx* ctx = (flush_msg_ctx*)data;
+  if (ctx->text != NULL) {
+    p_string_free(ctx->text);
+    ctx->text = NULL;
+  }
+}
+
 static void flush_messages(void) {
   char* text = p_take_messages();
   if (text == NULL) return;
@@ -556,17 +577,37 @@ static void flush_messages(void) {
     return;
   }
   const void* vmax = vmaxget();
-  const size_t len = strlen(text);
-  char* copy = R_alloc(len + 1, 1);
-  memcpy(copy, text, len + 1);
-  p_string_free(text);
-  Rprintf("%s", copy);
+  flush_msg_ctx ctx = {text, strlen(text), NULL};
+  R_ExecWithCleanup(copy_message_body, &ctx, free_message_text_cleanup, &ctx);
+  Rprintf("%s", ctx.copy);
   vmaxset(vmax);
 }
 
 static void flush_messages_cb(void* unused) {
   (void)unused;
   flush_messages();
+}
+
+typedef struct {
+  stanli_model* m;
+} owned_model_ctx;
+
+static SEXP wrap_model_body(void* data) {
+  owned_model_ctx* ctx = (owned_model_ctx*)data;
+  flush_messages();
+  SEXP ext = PROTECT(R_MakeExternalPtr(ctx->m, R_NilValue, R_NilValue));
+  R_RegisterCFinalizerEx(ext, model_finalizer, TRUE);
+  ctx->m = NULL;
+  UNPROTECT(1);
+  return ext;
+}
+
+static void wrap_model_cleanup(void* data) {
+  owned_model_ctx* ctx = (owned_model_ctx*)data;
+  if (ctx->m != NULL) {
+    p_model_free(ctx->m);
+    ctx->m = NULL;
+  }
 }
 
 SEXP stanli_r_model_new(SEXP mir, SEXP data_json, SEXP seed,
@@ -585,12 +626,12 @@ SEXP stanli_r_model_new(SEXP mir, SEXP data_json, SEXP seed,
   opts.threads_per_chain = threads;
   opts.parallel_blas = asLogical(parallel_blas) == TRUE;
   stanli_model* m = p_model_new_with_opts(text, data, &opts, err, sizeof err);
-  flush_messages();
-  if (m == NULL) error("%s", err[0] ? err : "stanli: model compilation failed");
-  SEXP ext = PROTECT(R_MakeExternalPtr(m, R_NilValue, R_NilValue));
-  R_RegisterCFinalizerEx(ext, model_finalizer, TRUE);
-  UNPROTECT(1);
-  return ext;
+  if (m == NULL) {
+    flush_messages();
+    error("%s", err[0] ? err : "stanli: model compilation failed");
+  }
+  owned_model_ctx ctx = {m};
+  return R_ExecWithCleanup(wrap_model_body, &ctx, wrap_model_cleanup, &ctx);
 }
 
 SEXP stanli_r_reduce_sum_count(SEXP m) {
@@ -661,6 +702,33 @@ SEXP stanli_r_has_embedded_stanc(void) {
   return ScalarLogical(p_has_embedded_stanc());
 }
 
+typedef struct {
+  stanli_compilation* c;
+  const char* mir;
+} owned_compilation_ctx;
+
+static SEXP stan_to_mir_body(void* data) {
+  owned_compilation_ctx* ctx = (owned_compilation_ctx*)data;
+  flush_messages();
+  SEXP result = PROTECT(ScalarString(mkCharCE(ctx->mir, CE_UTF8)));
+  const int64_t n_messages = p_compilation_n_messages(ctx->c);
+  SEXP messages = PROTECT(compiler_messages(n_messages));
+  for (int64_t i = 0; i < n_messages; ++i)
+    set_compiler_message(messages, i, p_compilation_message_kind(ctx->c, i),
+                         p_compilation_message(ctx->c, i));
+  setAttrib(result, install("messages"), messages);
+  UNPROTECT(2);
+  return result;
+}
+
+static void stan_to_mir_cleanup(void* data) {
+  owned_compilation_ctx* ctx = (owned_compilation_ctx*)data;
+  if (ctx->c != NULL) {
+    p_compilation_free(ctx->c);
+    ctx->c = NULL;
+  }
+}
+
 SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP file,
                           SEXP model_only) {
   require_loaded();
@@ -671,8 +739,10 @@ SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP file,
   stanli_compilation* c = p_compile_stan(
       Rf_translateCharUTF8(STRING_ELT(code, 0)), file_label(file), paths, count,
       asLogical(model_only) == TRUE);
-  flush_messages();
-  if (c == NULL) error("stanli: out of memory compiling Stan source");
+  if (c == NULL) {
+    flush_messages();
+    error("stanli: out of memory compiling Stan source");
+  }
   const char* mir = p_compilation_mir(c);
   if (mir == NULL) {
     const char* e = p_compilation_error(c);
@@ -680,18 +750,11 @@ SEXP stanli_r_stan_to_mir(SEXP code, SEXP include_paths, SEXP file,
     snprintf(err, sizeof err, "%s",
              e && e[0] ? e : "Stan source compilation failed");
     p_compilation_free(c);
+    flush_messages();
     error("%s", err);
   }
-  SEXP result = PROTECT(ScalarString(mkCharCE(mir, CE_UTF8)));
-  const int64_t n_messages = p_compilation_n_messages(c);
-  SEXP messages = PROTECT(compiler_messages(n_messages));
-  for (int64_t i = 0; i < n_messages; ++i)
-    set_compiler_message(messages, i, p_compilation_message_kind(c, i),
-                         p_compilation_message(c, i));
-  p_compilation_free(c);
-  setAttrib(result, install("messages"), messages);
-  UNPROTECT(2);
-  return result;
+  owned_compilation_ctx ctx = {c, mir};
+  return R_ExecWithCleanup(stan_to_mir_body, &ctx, stan_to_mir_cleanup, &ctx);
 }
 /* One declared type as cmdstanr's model$variables() gives it: `type` is
  * the kind's name, or for a tuple a list of its parts' declarations, and
@@ -732,15 +795,13 @@ static SEXP declared_type(const stanli_data_declarations* d, int64_t type) {
   return out;
 }
 
-/* A block's declarations, by name, or NULL for a runtime without them. */
-static SEXP declarations(SEXP mir,
-                         __typeof__(stanli_data_declarations_new)* make) {
-  require_loaded();
-  if (make == NULL || p_data_declarations_n == NULL) return R_NilValue;
-  char err[8192];
-  err[0] = '\0';
-  stanli_data_declarations* d = make(CHAR(STRING_ELT(mir, 0)), err, sizeof err);
-  if (d == NULL) error("%s", err[0] ? err : "stanli: cannot read the MIR");
+typedef struct {
+  stanli_data_declarations* d;
+} owned_decls_ctx;
+
+static SEXP declarations_body(void* data) {
+  owned_decls_ctx* ctx = (owned_decls_ctx*)data;
+  stanli_data_declarations* d = ctx->d;
   const int64_t n = p_data_declarations_n(d);
   SEXP out = PROTECT(allocVector(VECSXP, (R_xlen_t)n));
   SEXP names = PROTECT(allocVector(STRSXP, (R_xlen_t)n));
@@ -751,9 +812,29 @@ static SEXP declarations(SEXP mir,
                    declared_type(d, p_data_declaration_type(d, i)));
   }
   setAttrib(out, R_NamesSymbol, names);
-  p_data_declarations_free(d);
   UNPROTECT(2);
   return out;
+}
+
+static void declarations_cleanup(void* data) {
+  owned_decls_ctx* ctx = (owned_decls_ctx*)data;
+  if (ctx->d != NULL) {
+    p_data_declarations_free(ctx->d);
+    ctx->d = NULL;
+  }
+}
+
+/* A block's declarations, by name, or NULL for a runtime without them. */
+static SEXP declarations(SEXP mir,
+                         __typeof__(stanli_data_declarations_new)* make) {
+  require_loaded();
+  if (make == NULL || p_data_declarations_n == NULL) return R_NilValue;
+  char err[8192];
+  err[0] = '\0';
+  stanli_data_declarations* d = make(CHAR(STRING_ELT(mir, 0)), err, sizeof err);
+  if (d == NULL) error("%s", err[0] ? err : "stanli: cannot read the MIR");
+  owned_decls_ctx ctx = {d};
+  return R_ExecWithCleanup(declarations_body, &ctx, declarations_cleanup, &ctx);
 }
 
 SEXP stanli_r_data_declarations(SEXP mir) {

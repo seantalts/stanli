@@ -417,5 +417,60 @@ int main() {
   }
   check(threw, "missing name reported");
 
+  // Embedded raw NUL bytes and trailing bytes after a complete root must be
+  // rejected on length-aware string and file APIs.
+  auto expect_json_reject = [&](const std::string& bad, const char* label) {
+    bool rejected = false;
+    try {
+      (void)DataMap::from_json(bad);
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    check(rejected, label);
+  };
+  {
+    const char raw_nul_garbage[] = "{\"x\":1}\0THIS IS NOT JSON";
+    expect_json_reject(
+        std::string(raw_nul_garbage, sizeof(raw_nul_garbage) - 1),
+        "from_json rejects embedded NUL with trailing garbage");
+    const char raw_nul_end[] = "{\"x\":1}\0";
+    expect_json_reject(std::string(raw_nul_end, sizeof(raw_nul_end) - 1),
+                       "from_json rejects trailing raw NUL");
+    const char ws_raw_nul[] = "{\"x\":1}  \n\0";
+    expect_json_reject(std::string(ws_raw_nul, sizeof(ws_raw_nul) - 1),
+                       "from_json rejects whitespace followed by raw NUL");
+    expect_json_reject("{\"x\":1} 2", "from_json rejects trailing token");
+
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto tag =
+        std::to_string((unsigned long long)std::chrono::steady_clock::now()
+                           .time_since_epoch()
+                           .count()) +
+        "_" +
+        std::to_string(
+            (unsigned long long)std::hash<const void*>{}(raw_nul_garbage));
+    const auto tmp_path = tmp_dir / ("stanli_test_data_nul_" + tag + ".json");
+    const std::string tmp_path_str = tmp_path.string();
+    std::FILE* f = std::fopen(tmp_path_str.c_str(), "wb");
+    check(f != nullptr, "open temp file for raw NUL JSON test");
+    if (f) {
+      const size_t nbytes = sizeof(raw_nul_garbage) - 1;
+      const size_t wrote = std::fwrite(raw_nul_garbage, 1, nbytes, f);
+      const int closed = std::fclose(f);
+      check(wrote == nbytes && closed == 0,
+            "write temp file for raw NUL JSON test");
+      bool file_rejected = false;
+      try {
+        (void)DataMap::from_json_file(tmp_path_str);
+      } catch (const std::exception&) {
+        file_rejected = true;
+      }
+      std::error_code ec;
+      std::filesystem::remove(tmp_path, ec);
+      check(file_rejected,
+            "from_json_file rejects embedded NUL with trailing garbage");
+    }
+  }
+
   return finish("test_data");
 }

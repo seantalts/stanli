@@ -203,8 +203,14 @@ class Reader {
   std::vector<T> list(Read read) {
     Depth depth(*this);
     const uint32_t size = begin_list_count();
+    // Cap upfront reservation so a malformed list count cannot request
+    // gigabytes for large node types (e.g. Stmt) before decoding the first
+    // item.
+    constexpr size_t kMaxInitialReserveBytes = 4u * 1024u * 1024u;
+    const size_t initial_cap = std::min<size_t>(
+        size, std::max<size_t>(1u, kMaxInitialReserveBytes / sizeof(T)));
     std::vector<T> result;
-    result.reserve(size);
+    result.reserve(initial_cap);
     for (uint32_t i = 0; i < size; ++i) result.push_back(read());
     return result;
   }

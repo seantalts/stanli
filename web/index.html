@@ -278,7 +278,7 @@ StanLIR, JIT-compiles it to WebAssembly SIMD128 code and runs Stan Dynamic HMC,
            autocomplete="off" spellcheck="false">
     <ul id="modellist" role="listbox" hidden></ul>
   </label>
-  <label>chains <input id="chains" type="number" min="1" inputmode="numeric" value="4"></label>
+  <label>chains <input id="chains" type="number" min="1" max="32" inputmode="numeric" value="4"></label>
   <label>warmup <input id="warmup" type="number" min="0" inputmode="numeric" value="1000"></label>
   <label>samples <input id="samples" type="number" min="1" inputmode="numeric" value="1000"></label>
   <label>seed <input id="seed" type="number" inputmode="numeric" value="1"></label>
@@ -1125,6 +1125,7 @@ function showDiagnostics(parent, f) {
 // Run nChains chains of one sampler from already-compiled MIR, streaming
 // live draws into `onLive(chain, msg)`. Returns {fit, ms}.
 async function runChains(sampler, opts, nChains, seed, onLive) {
+  nChains = Math.min(ShareLink.MAX_CHAINS, Math.max(1, nChains | 0));
   const results = await Promise.all(
       Array.from({ length: nChains }, (_, c) => sample({
         ...opts, code: undefined, seed, chainId: c + 1, sampler,
@@ -1143,6 +1144,7 @@ async function runChains(sampler, opts, nChains, seed, onLive) {
 }
 
 function newLive(nChains) {
+  nChains = Math.min(ShareLink.MAX_CHAINS, Math.max(1, nChains | 0));
   // lo/hi track the first parameter's range incrementally as chunks
   // arrive. Rescanning every stored row on each repaint reads as
   // simpler, but at a few hundred thousand draws it pins the main
@@ -1289,7 +1291,8 @@ $("run").onclick = async () => {
     const v = parseFloat(raw);
     return Number.isNaN(v) ? fallback : v;
   };
-  const nChains = Math.max(1, parseIntOr($("chains").value, 4));
+  const nChains = Math.min(ShareLink.MAX_CHAINS,
+                           Math.max(1, parseIntOr($("chains").value, 4)));
   const seed = parseIntOr($("seed").value, 1);
   const opts = {
     code: $("code").value,

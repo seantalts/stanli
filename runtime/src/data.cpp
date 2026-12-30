@@ -306,13 +306,31 @@ class ByteStream {
 
   Ch Peek() {
     if (cur_ == end_ && !refill()) return '\0';
+    if (*cur_ == '\0') saw_nul_ = true;
     return *cur_;
   }
 
   Ch Take() {
     if (cur_ == end_ && !refill()) return '\0';
+    if (*cur_ == '\0') saw_nul_ = true;
     ++offset_;
     return *cur_++;
+  }
+
+  bool at_physical_eof() { return cur_ == end_ && !refill(); }
+  bool saw_nul() const { return saw_nul_; }
+  bool read_error() const { return read_error_; }
+
+  void skip_json_ws() {
+    while (!at_physical_eof()) {
+      const char c = *cur_;
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+        ++offset_;
+        ++cur_;
+      } else {
+        break;
+      }
+    }
   }
 
   size_t Tell() const { return offset_; }
@@ -333,6 +351,7 @@ class ByteStream {
     if (file_ == nullptr || eof_) return false;
     const size_t n = std::fread(buf_, 1, buf_size_, file_);
     if (n == 0) {
+      if (std::ferror(file_)) read_error_ = true;
       eof_ = true;
       return false;
     }
@@ -348,6 +367,8 @@ class ByteStream {
   std::FILE* file_ = nullptr;
   size_t offset_ = 0;
   bool eof_ = false;
+  bool saw_nul_ = false;
+  bool read_error_ = false;
 };
 
 // Single handler adapter forwarding RapidJSON parse events to either
@@ -412,7 +433,29 @@ std::string parse_stream(ByteStream& input, JsonDispatch& dispatch,
                          const std::string& handler_message) {
   stanli_rapidjson::Reader reader;
   try {
-    if (reader.Parse<kDataParseFlags>(input, dispatch)) return {};
+    if (reader.Parse<kDataParseFlags>(input, dispatch)) {
+      if (input.read_error())
+        return parse_error_message(
+            input.Tell(), stanli_rapidjson::kParseErrorNone, "I/O read error");
+      if (input.saw_nul())
+        return parse_error_message(input.Tell(),
+                                   stanli_rapidjson::kParseErrorValueInvalid,
+                                   "unexpected NUL byte in JSON input");
+      input.skip_json_ws();
+      if (input.read_error())
+        return parse_error_message(
+            input.Tell(), stanli_rapidjson::kParseErrorNone, "I/O read error");
+      if (!input.at_physical_eof()) {
+        if (input.Peek() == '\0')
+          return parse_error_message(input.Tell(),
+                                     stanli_rapidjson::kParseErrorValueInvalid,
+                                     "unexpected NUL byte in JSON input");
+        return parse_error_message(
+            input.Tell(), stanli_rapidjson::kParseErrorDocumentRootNotSingular,
+            "");
+      }
+      return {};
+    }
   } catch (const RapidjsonAssertion&) {
     return parse_error_message(input.Tell(),
                                stanli_rapidjson::kParseErrorValueInvalid, "");

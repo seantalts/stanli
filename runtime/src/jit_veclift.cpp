@@ -23,8 +23,12 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+#include <pthread.h>
+#endif
 
 namespace stanli {
 namespace ir {
@@ -285,21 +289,53 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
 Code::~Code() {
 #ifndef STANLI_NO_STDIO
   for (const auto& c : block_counts)
-    std::fprintf(stderr,
-                 "cppjit-blockcount: op=%u entries=%llu check_fails=%llu "
-                 "blocks=%llu replays=%llu\n",
-                 c->op, (unsigned long long)c->n[0],
-                 (unsigned long long)c->n[1], (unsigned long long)c->n[2],
-                 (unsigned long long)c->n[3]);
+    std::fprintf(
+        stderr,
+        "cppjit-blockcount: op=%u entries=%llu check_fails=%llu "
+        "blocks=%llu replays=%llu\n",
+        c->op, (unsigned long long)__atomic_load_n(&c->n[0], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&c->n[1], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&c->n[2], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&c->n[3], __ATOMIC_RELAXED));
 #endif
 }
+
+namespace {
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// Serialize Code::installs mutation against fork() so a child can never
+// snapshot another thread mid-push_back() reallocation.
+pthread_mutex_t g_install_mu = PTHREAD_MUTEX_INITIALIZER;
+std::once_flag g_install_atfork_once;
+void install_atfork_prepare() { pthread_mutex_lock(&g_install_mu); }
+void install_atfork_release() { pthread_mutex_unlock(&g_install_mu); }
+struct InstallGuard {
+  InstallGuard() noexcept {
+    std::call_once(g_install_atfork_once, [] {
+      pthread_atfork(install_atfork_prepare, install_atfork_release,
+                     install_atfork_release);
+    });
+    pthread_mutex_lock(&g_install_mu);
+  }
+  ~InstallGuard() noexcept { pthread_mutex_unlock(&g_install_mu); }
+};
+#else
+struct InstallGuard {
+  static std::mutex& mu() {
+    static auto* m = new std::mutex();
+    return *m;
+  }
+  InstallGuard() noexcept { mu().lock(); }
+  ~InstallGuard() noexcept { mu().unlock(); }
+};
+#endif
+}  // namespace
 
 const ExecMem* Code::current() const noexcept {
   if (target.isa == mj::Isa::Wasm) return nullptr;  // JavaScript runs it
   const ExecMem* e = exec.load(std::memory_order_acquire);
   if (e && is_current(*e)) return e;
   // First run after a fork (or a refused install): install the code again.
-  std::lock_guard<std::mutex> lock(install_mu);
+  InstallGuard lock;
   e = exec.load(std::memory_order_relaxed);
   if (e && is_current(*e)) return e;
   try {

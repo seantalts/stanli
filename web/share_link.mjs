@@ -30,6 +30,7 @@ export const CODEC_RAW = 0;
 export const CODEC_DEFLATE_RAW = 1;
 export const WARN_HASH_CHARS = 32768;
 export const MAX_DECODE_BYTES = 4 * 1024 * 1024;
+export const MAX_CHAINS = 32;
 
 export const VALID_SAMPLERS = new Set([
   "nuts", "walnuts", "both", "pathfinder", "nutspf",
@@ -52,7 +53,7 @@ export const DEFAULT_OPTS = Object.freeze({
 });
 
 const INT_OPT_RULES = {
-  chains: { min: 1 },
+  chains: { min: 1, max: MAX_CHAINS },
   warmup: { min: 0 },
   samples: { min: 1 },
   seed: { min: -2147483648, max: 4294967295 },

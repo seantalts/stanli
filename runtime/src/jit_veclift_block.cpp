@@ -47,6 +47,10 @@ using mj::Type;
 using mj::Value;
 using Sig = mj::Sig;
 
+extern "C" void h_bump_block_count(uint64_t* p) noexcept {
+  __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);
+}
+
 namespace {
 constexpr int64_t kTileBytes = blk::kTile * 8;
 // Banks up to this size live on the machine stack; larger ones in a
@@ -2396,8 +2400,8 @@ struct BlockGen {
   // Adds one to counter k of this loop (STANLI_CPP_JIT_COUNT).
   void bump(int k) {
     if (!counts) return;
-    const Value at = e.ptr(&counts->n[k]);
-    b().store(b().add(b().load(Type::I64, at), ci(1)), at);
+    b().call((const void*)&h_bump_block_count, mj::sig_of(&h_bump_block_count),
+             {e.ptr(&counts->n[k])});
   }
 
   bool emit() {

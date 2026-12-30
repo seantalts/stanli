@@ -35,6 +35,8 @@
 #ifndef STANLI_JIT_VECLIFT_HPP
 #define STANLI_JIT_VECLIFT_HPP
 
+#include <atomic>
+#include <thread>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 
@@ -255,8 +257,6 @@ struct Code {
   std::vector<uint8_t> wasm;
   uint32_t wasm_frame[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {0, 0, 0, 0};
 
-  // The installed copy for the current fork epoch.
-  mutable std::mutex install_mu;
   mutable std::atomic<const ExecMem*> exec{nullptr};
   mutable std::vector<std::unique_ptr<ExecMem>> installs;
   ~Code();

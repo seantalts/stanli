@@ -444,16 +444,46 @@ void fill_sampler_diagnostics(const DrawSet& d, const double* stats,
     fd.ebfmi_by_chain.assign((size_t)d.n_chains, kNaN);
     fd.stepsize_by_chain.assign((size_t)d.n_chains, kNaN);
     fd.accept_stat_by_chain.assign((size_t)d.n_chains, kNaN);
+    bool any_div_missing = false;
+    bool any_td_missing = false;
     for (int64_t c = 0; c < d.n_chains; ++c) {
       if (d.n_draws <= 0) continue;
       const double* base = stats + c * d.n_draws * N_SAMPLER_COLS;
       double acc = 0;
+      bool has_div = true;
+      bool has_td = true;
+      int64_t div_c = 0;
+      int64_t td_c = 0;
       for (int64_t i = 0; i < d.n_draws; ++i) {
         const double* row = base + i * N_SAMPLER_COLS;
-        if (row[COL_DIVERGENT] != 0) fd.divergent_by_chain[(size_t)c]++;
-        if ((int)row[COL_TREEDEPTH] >= max_depth)
-          fd.max_treedepth_by_chain[(size_t)c]++;
+        const double dv = row[COL_DIVERGENT];
+        if (!std::isfinite(dv)) {
+          has_div = false;
+        } else if (dv != 0.0) {
+          ++div_c;
+        }
+        const double td = row[COL_TREEDEPTH];
+        if (!std::isfinite(td) || td < 0.0 ||
+            td > (double)std::numeric_limits<int>::max()) {
+          has_td = false;
+        } else if ((int)td >= max_depth) {
+          ++td_c;
+        }
         acc += row[COL_ACCEPT_STAT];
+      }
+      if (has_div) {
+        fd.divergent_by_chain[(size_t)c] = div_c;
+        fd.n_divergent += div_c;
+      } else {
+        fd.divergent_by_chain[(size_t)c] = -1;
+        any_div_missing = true;
+      }
+      if (has_td) {
+        fd.max_treedepth_by_chain[(size_t)c] = td_c;
+        fd.n_max_treedepth += td_c;
+      } else {
+        fd.max_treedepth_by_chain[(size_t)c] = -1;
+        any_td_missing = true;
       }
       fd.accept_stat_by_chain[(size_t)c] = acc / (double)d.n_draws;
       // The adapted stepsize is constant post-warmup; the last row
@@ -462,9 +492,9 @@ void fill_sampler_diagnostics(const DrawSet& d, const double* stats,
           base[(d.n_draws - 1) * N_SAMPLER_COLS + COL_STEPSIZE];
       fd.ebfmi_by_chain[(size_t)c] =
           ebfmi(base + COL_ENERGY, d.n_draws, N_SAMPLER_COLS);
-      fd.n_divergent += fd.divergent_by_chain[(size_t)c];
-      fd.n_max_treedepth += fd.max_treedepth_by_chain[(size_t)c];
     }
+    if (any_div_missing) fd.n_divergent = -1;
+    if (any_td_missing) fd.n_max_treedepth = -1;
   }
 }
 
@@ -906,7 +936,10 @@ DiagnosticReport diagnostic_report(const FitDiagnostics& d) {
   };
   const int64_t n_total = d.n_chains * d.n_draws;
   if (!d.divergent_by_chain.empty()) {
-    if (d.n_divergent > 0) {
+    if (d.n_divergent < 0) {
+      ++unavailable;
+      line("Divergent transition counts are unavailable.");
+    } else if (d.n_divergent > 0) {
       ++problems;
       linef(
           "%lld of %lld transitions (%.1f%%) diverged. The posterior is "
@@ -917,7 +950,10 @@ DiagnosticReport diagnostic_report(const FitDiagnostics& d) {
     } else {
       line("No divergent transitions.");
     }
-    if (d.n_max_treedepth > 0) {
+    if (d.n_max_treedepth < 0) {
+      ++unavailable;
+      line("Treedepth saturation counts are unavailable.");
+    } else if (d.n_max_treedepth > 0) {
       ++problems;
       linef(
           "%lld of %lld transitions saturated the maximum treedepth of %d. "

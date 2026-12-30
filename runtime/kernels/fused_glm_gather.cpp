@@ -1096,16 +1096,32 @@ bool early_checks(const Site& s) {
         for (int64_t n = 0; n < N; ++n)
           bad |= static_cast<unsigned>(s.y_int[n]) > 1u;
       if (bad) expect_throw(s);
-      return propto && !s.active(s.bits.x) && !s.active(s.bits.alpha) &&
-             !s.active(s.bits.beta);
+      if (propto && !s.active(s.bits.x) && !s.active(s.bits.alpha) &&
+          !s.active(s.bits.beta)) {
+        bool nf = false;
+        for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
+        for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
+        if (nf) expect_throw(s);
+        return true;
+      }
+      return false;
     }
     case GlmFamily::PoissonLog: {
       bool bad = false;
       if (!(s.flags & kFusedGlmOutcomesValid))
         for (int64_t n = 0; n < N; ++n) bad |= s.y_int[n] < 0;
       if (bad) expect_throw(s);
-      return propto && !s.active(s.bits.x) && !s.active(s.bits.alpha) &&
-             !s.active(s.bits.beta);
+      if (propto && !s.active(s.bits.x) && !s.active(s.bits.alpha) &&
+          !s.active(s.bits.beta)) {
+        bool nf = false;
+        for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
+        for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
+        if (nf) expect_throw(s);
+        return true;
+      }
+      return false;
     }
     case GlmFamily::NormalId: {
       const int64_t ns = s.aux_vec ? N : 1;
@@ -1113,9 +1129,18 @@ bool early_checks(const Site& s) {
       for (int64_t n = 0; n < ns; ++n)
         bad |= !(s.aux[n] > 0.0 && std::isfinite(s.aux[n]));
       if (bad) expect_throw(s);
-      return propto && !s.active(s.bits.y) && !s.active(s.bits.x) &&
-             !s.active(s.bits.alpha) && !s.active(s.bits.beta) &&
-             !s.active(s.bits.aux);
+      if (propto && !s.active(s.bits.y) && !s.active(s.bits.x) &&
+          !s.active(s.bits.alpha) && !s.active(s.bits.beta) &&
+          !s.active(s.bits.aux)) {
+        bool nf = false;
+        for (int64_t k = 0; k < s.K; ++k) nf |= !std::isfinite(s.beta[k]);
+        for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(alpha_at(s, n));
+        for (int64_t n = 0; n < N; ++n) nf |= !std::isfinite(s.y_real[n]);
+        for (int64_t i = 0; i < N * s.K; ++i) nf |= !std::isfinite(s.X[i]);
+        if (nf) expect_throw(s);
+        return true;
+      }
+      return false;
     }
     case GlmFamily::NegBinomial2Log: {
       // beta and alpha first, then y and phi, all before the propto return.

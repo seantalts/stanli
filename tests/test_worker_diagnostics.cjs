@@ -346,6 +346,46 @@ async function checkModelReuse(compile, sample, configure, dispose) {
   await checkChainIds(compile, sample, regression, regressionData);
   await checkModelReuse(compile, sample, configure, dispose);
 
+  // Worker-side diagnose validation must reject malformed direct payloads
+  // before writing into WASM memory.
+  {
+    const w = new Worker(pathToFileURL(path.resolve(path.dirname(wrapper), "worker.js")));
+    const send = (msg) => new Promise((resolve) => {
+      w.onmessage = ({ data }) => resolve(data);
+      w.postMessage(msg);
+    });
+    const baseReq = {
+      cmd: "diagnose",
+      names: ["x"],
+      samples: 2,
+      chains: [{ x: new Float64Array([1, 2]) }],
+      stats: [new Float64Array(14)],
+      maxDepth: 10,
+    };
+    const over = await send({ ...baseReq, stats: [new Float64Array(30)] });
+    assert.match(over.error || "", /diagnose: stats\[0\] must have length 14/);
+    const under = await send({ ...baseReq, stats: [new Float64Array(13)] });
+    assert.match(under.error || "", /diagnose: stats\[0\] must have length 14/);
+    const badCol = await send({ ...baseReq, chains: [{ x: new Float64Array([1]) }] });
+    assert.match(badCol.error || "", /diagnose: chains\[0\]\[x\] must have length 2/);
+    w.terminate();
+  }
+
+  // Negative zero in JS data objects must survive serialization to Stan.
+  {
+    const nz = await sample({
+      code: `data { real x; }
+             generated quantities { real angle = atan2(x, -1.0); }`,
+      data: { x: -0 },
+      sampler: "nuts",
+      warmup: 1,
+      samples: 1,
+      seed: 1,
+    });
+    assert(Math.abs(nz.columns.angle[0] + Math.PI) < 1e-12,
+           `expected atan2(-0, -1) == -pi, got ${nz.columns.angle[0]}`);
+  }
+
   console.log("test_worker_diagnostics OK: clean, failing, short, and " +
               "unsupported fits, chain ids");
 })().catch((error) => {

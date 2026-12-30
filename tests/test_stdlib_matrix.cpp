@@ -813,12 +813,54 @@ void compare(const std::string& what, int family, const std::vector<Arg>& args,
       for (Eigen::Index i = 0; i < std::min(j, l.rows()); ++i)
         upper_of_l[(size_t)(at + j * l.rows() + i)] = true;
   }
-  for (size_t i = 0; i < want.grad.size() && i < got.grad.size(); ++i)
+  // Stan Math skips wishart's 0.5 * (nu - k - 1) * log|W| branch at
+  // nu == k + 1 and uses a double-only do_lkj_constant branch at eta == 1.0,
+  // dropping d/d(nu) and d/d(eta) even when nu/eta are parameters. Verify that
+  // single derivative against a central finite difference of Stan Math's lp
+  // at +-h (off the equality branch); every other entry still matches Stan
+  // Math to kTol.
+  int fd_param_arg = -1;
+  if (std::isfinite(got.lp)) {
+    const int bf = base_family(family);
+    if (bf == kWishart && ((mask >> 1) & 1) != 0 &&
+        args[1].r == double(args[0].m.rows() + 1)) {
+      fd_param_arg = 1;
+    } else if ((bf == kLkjCorr || bf == kLkjCorrChol) &&
+               ((mask >> 1) & 1) != 0 && args[1].r == 1.0) {
+      fd_param_arg = 1;
+    } else if (bf == kLkjCov && ((mask >> 3) & 1) != 0 && args[3].r == 1.0) {
+      fd_param_arg = 3;
+    }
+  }
+  const int64_t fd_grad_idx =
+      fd_param_arg >= 0 ? offset(args, fd_param_arg) : -1;
+  for (size_t i = 0; i < want.grad.size() && i < got.grad.size(); ++i) {
+    if (static_cast<int64_t>(i) == fd_grad_idx) {
+      constexpr double h = 1e-6;
+      std::vector<Arg> args_p = args, args_m = args;
+      args_p[(size_t)fd_param_arg].r += h;
+      args_m[(size_t)fd_param_arg].r -= h;
+      const Outcome wp = run_stan_math(family, args_p, mask, propto);
+      const Outcome wm = run_stan_math(family, args_m, mask, propto);
+      const double fd = (wp.lp - wm.lp) / (2.0 * h);
+      const bool ok = wp.status == 0 && wm.status == 0 && std::isfinite(fd)
+                          ? std::isfinite(got.grad[i]) &&
+                                std::fabs(got.grad[i] - fd) <=
+                                    1e-6 * std::max(1.0, std::fabs(fd))
+                          : near(got.grad[i], want.grad[i]);
+      if (!ok) {
+        ++failures;
+        std::printf("FAIL %s: gradient %zu got %.17g want fd %.17g\n",
+                    at.c_str(), i, got.grad[i], fd);
+      }
+      continue;
+    }
     if (upper_of_l[i] ? got.grad[i] != 0.0 : !near(got.grad[i], want.grad[i])) {
       ++failures;
       std::printf("FAIL %s: gradient %zu got %.17g want %.17g\n", at.c_str(), i,
                   got.grad[i], want.grad[i]);
     }
+  }
 }
 
 // Whether the fixture has a branch for this mask. An overload with a row

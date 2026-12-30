@@ -37,6 +37,285 @@
   "data": "overrides/fun-var-constraints.json",
   "note": "stanc cannot evaluate the bound foo(). CmdStan still rejects this data: transformed data bt is never assigned."
  },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_ccdf_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    9,
+    15
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-3.745158203238329420270351987879940495810128779614446197"
+   }
+  }
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_ccdf_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    9,
+    15
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-3.746167162626979075052908556423827908118920398942095551"
+   }
+  }
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_ccdf_log_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    9,
+    15
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_ccdf_log_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    9,
+    15
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "0.009992950444219194150125864968185461430782078258603494263"
+   }
+  }
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "0.00997925115844444620953146916173746784522391502119443399"
+   }
+  }
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    3,
+    4,
+    5,
+    6,
+    7,
+    9,
+    10,
+    11,
+    12,
+    13,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-4.60587539016419606181576880631399297671666592422510939"
+   }
+  }
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad; additionally Stan Math's 1 + erf(-v/sqrt(2)) suffers catastrophic cancellation in write_array for transformed_param_real. stanli's stabilized log-space tail formula stays finite with exact gradient 0 and matches the 80-digit mpmath true value.",
+  "write_array_truth": {
+   "4": {
+    "transformed_param_real": "-4.607247225697976042624223038856803429009544367242065911"
+   }
+  }
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_log_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_cdf_log_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 Stan Math's exp_mod_normal_{cdf,lcdf,lccdf} overflows exp(v) to inf and computes 0 * inf = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized log-space tail formula stays finite and produces the exact gradient 0."
+ },
  "function-signatures/distributions/univariate/continuous/exp_mod_normal/exp_mod_normal_log_1.stan": {
   "cmdstan_nan_grad": {
    "4": [
@@ -323,49 +602,209 @@
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_1.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_2.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_3.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_4.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_log_1.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_log_2.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_log_3.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_cdf_log_4.stan": {
   "note": "At point 4 some elements of Stan Math's skew_normal cdf underflow: 0.5*erfc(-h/sqrt 2) - 2*owens_t(h, alpha) cancels to rounding noise near h = -37, and the gradient divides by it. Which elements come out exactly 0, and so NaN, depends on the last bit of the platform's erfc and of Boost's long-double owens_t, so CmdStan's own NaN pattern differs between Mac, Linux and Windows.",
   "platform_dependent": {
-   "4": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
   }
  },
  "function-signatures/distributions/univariate/continuous/skew_normal/skew_normal_log_1.stan": {

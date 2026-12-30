@@ -131,15 +131,17 @@ class ImportTest(unittest.TestCase):
 
 class ClassifyTest(unittest.TestCase):
     def classify(self, ref, pair, unstable=(), status=None,
-                 cmdstan_nan_grad=None):
+                 cmdstan_nan_grad=None, write_array_truth=None):
         if pair is None:
-            return g.classify(ref, None, unstable, status, cmdstan_nan_grad)
+            return g.classify(ref, None, unstable, status, cmdstan_nan_grad,
+                              write_array_truth)
         if isinstance(pair, tuple) and len(pair) == 2 and isinstance(
                 pair[1], check_status.CheckStatus):
             run, default_status = pair
             return g.classify(ref, run, unstable, status or default_status,
-                              cmdstan_nan_grad)
-        return g.classify(ref, pair, unstable, status, cmdstan_nan_grad)
+                              cmdstan_nan_grad, write_array_truth)
+        return g.classify(ref, pair, unstable, status, cmdstan_nan_grad,
+                          write_array_truth)
 
     def test_verified(self):
         self.assertEqual(self.classify(ref_ok(), stanli(all_points("OK -1 0.5")))[0],
@@ -297,6 +299,38 @@ class ClassifyTest(unittest.TestCase):
                          "verified")
         self.assertEqual(self.classify(empty, no_row, (), compiled(empty_pts))[0],
                          "points")
+
+    def test_write_array_truth(self):
+        ref = ref_ok()
+        points = all_points("OK -1 0.5")
+        points[4] = ("OK -1 0.5", ["WANAMES a,b", "WAVALS 0.25 2"])
+        # CmdStan has 1 at point 4; Stanli has 0.25.
+        wa_col = ref["points"]["4"]["wa"]["names"][0]
+        # Agreement with truth passes.
+        ok = self.classify(ref, stanli(points),
+                           write_array_truth={"4": {wa_col: "0.25"}})
+        self.assertEqual(ok[0], "verified", ok)
+        # Disagreement with truth fails.
+        bad = self.classify(ref, stanli(points),
+                            write_array_truth={"4": {wa_col: "0.5"}})
+        self.assertEqual((bad[0], bad[1]), ("points", {"4": "mismatch"}))
+        self.assertIn("truth=0.5", bad[2][0])
+        # Missing column fails.
+        miss = self.classify(ref, stanli(points),
+                             write_array_truth={"4": {"nonexistent": "0.25"}})
+        self.assertEqual((miss[0], miss[1]), ("points", {"4": "mismatch"}))
+        self.assertTrue(
+            any("missing truth override column" in d for d in miss[2]),
+            miss[2])
+        # Schema validation rejects malformed write_array_truth.
+        for bad_wat in ({}, {"9": {wa_col: "0.25"}}, {"4": {}},
+                        {"4": {wa_col: "nan"}}, {"4": {wa_col: 0.25}}):
+            probs = g.inventory_problems(
+                ["m.stan"], {"models": {"m.stan": ref}}, {},
+                {"m.stan": {"write_array_truth": bad_wat}})
+            self.assertTrue(
+                any("write_array_truth" in p for p in probs),
+                (bad_wat, probs))
 
     def test_timeouts_and_crashes(self):
         self.assertEqual(self.classify(ref_ok(), None)[0], "timeout")

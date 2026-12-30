@@ -153,21 +153,27 @@ int main() {
   }
 
   // ---- pareto_khat -----------------------------------------------------
-  // An exponential sample has an exactly exponential tail, which is the
-  // generalized Pareto with shape 0.
+  // Input is log importance ratios; psis_smooth_tail fits generalized Pareto
+  // to exponentiated weight excesses exp(l_i - m) - exp(cutoff - m).
   {
     std::mt19937 rng(5);
     std::exponential_distribution<double> exp1(1.0);
-    std::vector<double> x(4000);
-    for (double& v : x) v = exp1(rng);
-    expect_in("khat of an exponential tail", pareto_khat(x), -0.2, 0.2);
+    // Log of exponential weights has an exponential weight tail (shape ~0).
+    std::vector<double> log_exp(4000);
+    for (double& v : log_exp) v = std::log(exp1(rng));
+    expect_in("khat of log(exp) weights", pareto_khat(log_exp), -0.2, 0.2);
 
-    // A Cauchy tail is Pareto with shape 1: heavy enough that importance
-    // weights have no variance.
+    // Exponential log ratios produce Pareto(shape=1) weights.
+    std::vector<double> exp_lr(4000);
+    for (double& v : exp_lr) v = exp1(rng);
+    expect_in("khat of exp log-ratios (Pareto weights)", pareto_khat(exp_lr),
+              0.7, 1.3);
+
+    // Log of Cauchy weights has Pareto(shape=1) weight tail.
     std::cauchy_distribution<double> cauchy(0.0, 1.0);
     std::vector<double> c(4000);
-    for (double& v : c) v = cauchy(rng);
-    expect_in("khat of a Cauchy tail", pareto_khat(c), 0.7, 1.4);
+    for (double& v : c) v = std::log(std::fabs(cauchy(rng)) + 1e-12);
+    expect_in("khat of log|Cauchy| weights", pareto_khat(c), 0.7, 1.4);
 
     expect("khat of too few points is not a number",
            std::isnan(pareto_khat(std::vector<double>{1.0, 2.0, 3.0})));
@@ -183,11 +189,11 @@ int main() {
              std::isnan(pareto_khat(r_inf)));
     }
     {
-      // S=80 -> M=16, grid=34, j=8 hits theta[8] == 0 exactly when xstar=1,
-      // xmax=3.
+      // S=80 -> M=16, grid=34, j=8 hits theta[8] == 0 exactly when weight
+      // excesses have xstar=1 and xmax=3 (before shifting by max log ratio).
       std::vector<double> r_zero_k(80, 0.0);
-      for (size_t i = 64; i < 79; ++i) r_zero_k[i] = 1.0;
-      r_zero_k[79] = 3.0;
+      for (size_t i = 64; i < 79; ++i) r_zero_k[i] = std::log(2.0);
+      r_zero_k[79] = std::log(4.0);
       const double kh = pareto_khat(r_zero_k);
       expect("khat at exact theta==0 grid point stays finite",
              std::isfinite(kh));

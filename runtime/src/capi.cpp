@@ -58,10 +58,25 @@
 
 namespace {
 
-void put_err(char* err, size_t err_len, const char* what) {
+void put_err(char* err, size_t err_len, const char* what) noexcept {
   if (err == nullptr || err_len == 0) return;
   std::strncpy(err, what, err_len - 1);
   err[err_len - 1] = '\0';
+}
+
+void put_err_pair(char* err, size_t err_len, const char* prefix,
+                  const char* suffix) noexcept {
+  if (err == nullptr || err_len == 0) return;
+  size_t pos = 0;
+  const size_t cap = err_len - 1;
+  if (prefix != nullptr) {
+    for (; prefix[pos] != '\0' && pos < cap; ++pos) err[pos] = prefix[pos];
+  }
+  if (suffix != nullptr) {
+    for (size_t i = 0; suffix[i] != '\0' && pos < cap; ++i, ++pos)
+      err[pos] = suffix[i];
+  }
+  err[pos] = '\0';
 }
 
 // Exception barrier for extern "C" entry points. Catches detail::Interrupted
@@ -404,14 +419,15 @@ int64_t kept_before(int64_t t, int64_t thin) {
 }
 
 bool struct_size_err(const char* prefix, const char* type_name, char* err,
-                     size_t err_len) {
-  put_err(err, err_len, (std::string(prefix) + type_name).c_str());
+                     size_t err_len) noexcept {
+  put_err_pair(err, err_len, prefix, type_name);
   return false;
 }
 
 template <typename T>
 bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
-                     const char* type_name, char* err, size_t err_len) {
+                     const char* type_name, char* err,
+                     size_t err_len) noexcept {
   if (src == nullptr) {
     init_fn(dst);
     return true;
@@ -429,7 +445,7 @@ bool read_sized_opts(const T* src, T* dst, void (*init_fn)(T*),
 }
 
 bool read_callbacks(const stanli_run_callbacks* src, stanli_run_callbacks* dst,
-                    char* err, size_t err_len) {
+                    char* err, size_t err_len) noexcept {
   if (!read_sized_opts(src, dst, stanli_run_callbacks_init,
                        "stanli_run_callbacks", err, err_len))
     return false;
@@ -580,7 +596,8 @@ int64_t return_text(const std::string& text, char* out, size_t out_len) {
 
 template <typename T>
 bool check_report_size(const T* dst, size_t count, size_t* out_stride,
-                       const char* type_name, char* err, size_t err_len) {
+                       const char* type_name, char* err,
+                       size_t err_len) noexcept {
   if (dst == nullptr || count == 0) {
     if (out_stride != nullptr) *out_stride = 0;
     return true;
@@ -686,14 +703,16 @@ void lbfgs_rules(Rules& r, const Opts& x) {
 
 template <typename T, typename Fn>
 int check_opts(const T* o, char* err, size_t err_len, Fn&& fn,
-               const char* null_msg = "null options") {
-  if (o == nullptr) {
-    put_err(err, err_len, null_msg);
-    return 1;
-  }
-  Rules r;
-  fn(r, *o);
-  return r.report(err, err_len);
+               const char* null_msg = "null options") noexcept {
+  return guarded(err, err_len, 1, [&] {
+    if (o == nullptr) {
+      put_err(err, err_len, null_msg);
+      return 1;
+    }
+    Rules r;
+    fn(r, *o);
+    return r.report(err, err_len);
+  });
 }
 
 template <typename Dst, typename Src>
@@ -1194,13 +1213,15 @@ static stanli_model* model_new(const char* mir_text, const char* data_json,
         attach_team(*m, threads_per_chain);
         md.n_con = populate_vars(md.cm.views, md.cm.annotations, md.flat_names,
                                  md.con_vars);
-        if (md.cm.write_array && !md.cm.write_array->columns.empty()) {
+        if (md.cm.write_array && !md.cm.write_array->truncated) {
           auto& wa = *md.cm.write_array;
           m->wa_ex = std::make_unique<stanli::Executor>(std::move(wa.program));
           md.wa_cols = wa.columns;
-          md.wa_n = populate_vars(wa.columns, md.cm.annotations, md.wa_names,
-                                  md.wa_vars);
-          md.wa_gq_start = scalar_column_start(wa.columns, wa.n_gq_start);
+          if (!wa.columns.empty()) {
+            md.wa_n = populate_vars(wa.columns, md.cm.annotations, md.wa_names,
+                                    md.wa_vars);
+            md.wa_gq_start = scalar_column_start(wa.columns, wa.n_gq_start);
+          }
         }
         stanli::report_execution_host("capi", md.cm, m->wa_ex != nullptr,
                                       "unavailable_or_empty");
@@ -1467,7 +1488,8 @@ stanli_data_declarations* declarations_new(const char* mir, bool parameters,
       err, err_len, static_cast<stanli_data_declarations*>(nullptr),
       [&]() -> stanli_data_declarations* {
         if (mir == nullptr) throw std::invalid_argument("mir is null");
-        const stanli::mir::Program p = stanli::decode_program(mir);
+        const stanli::SafeProgram safe_p(stanli::decode_program(mir));
+        const stanli::mir::Program& p = *safe_p;
         std::vector<std::pair<std::string, const stanli::mir::SizedType*>> vars;
         if (parameters) {
           for (const stanli::mir::OutputVar& out : p.output_vars)
@@ -2756,7 +2778,9 @@ static int sample_opts_check_impl(const stanli_sample_opts* o,
 
 int stanli_sample_opts_check(const stanli_sample_opts* o, char* err,
                              size_t err_len) {
-  return sample_opts_check_impl(o, false, err, err_len);
+  return guarded(err, err_len, 1, [&] {
+    return sample_opts_check_impl(o, false, err, err_len);
+  });
 }
 
 static int sample_check_impl(const stanli_sample_opts* o,
@@ -2789,7 +2813,9 @@ static int sample_check_impl(const stanli_sample_opts* o,
 int stanli_sample_check(const stanli_sample_opts* o,
                         const stanli_metric_opts* metric, char* err,
                         size_t err_len) {
-  return sample_check_impl(o, metric, nullptr, false, err, err_len);
+  return guarded(err, err_len, 1, [&] {
+    return sample_check_impl(o, metric, nullptr, false, err, err_len);
+  });
 }
 
 int64_t stanli_n_stored_draws(const stanli_sample_opts* o) {
@@ -3742,7 +3768,8 @@ int stanli_mir_has_transformed_data_rng(const char* mir, char* err,
                                         size_t err_len) {
   return guarded(err, err_len, -1, [&] {
     if (mir == nullptr) throw std::invalid_argument("mir is null");
-    const stanli::mir::Program p = stanli::decode_program(mir);
+    const stanli::SafeProgram safe_p(stanli::decode_program(mir));
+    const stanli::mir::Program& p = *safe_p;
     std::vector<uint8_t> visited(p.fun_defs.size(), 0);
     std::vector<const stanli::mir::Stmt*> work;
     work.reserve(p.prepare_data.size());

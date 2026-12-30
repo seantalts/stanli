@@ -351,15 +351,58 @@ function pathfinderInitOptions(value) {
 }
 
 // JSON.stringify writes null for a non-finite number, which Stan's data
-// reader rejects. It takes these quoted tokens.
+// reader rejects (it takes these quoted tokens), and drops the sign of -0.
 function stanNumber(key, value) {
   if (typeof value !== "number" || Number.isFinite(value)) return value;
   if (Number.isNaN(value)) return "NaN";
   return value > 0 ? "Infinity" : "-Infinity";
 }
 
+function stringifyStanValue(value, seen, key) {
+  if (value != null && typeof value.toJSON === "function")
+    value = value.toJSON(key);
+  value = stanNumber(key, value);
+  if (value === null) return "null";
+  const t = typeof value;
+  if (t === "number")
+    return Object.is(value, -0) ? "-0.0" : JSON.stringify(value);
+  if (t === "string" || t === "boolean") return JSON.stringify(value);
+  if (t !== "object") return undefined;
+  if (value instanceof Number) {
+    const n = stanNumber(key, value.valueOf());
+    return typeof n === "number"
+        ? (Object.is(n, -0) ? "-0.0" : JSON.stringify(n))
+        : JSON.stringify(n);
+  }
+  if (value instanceof String) return JSON.stringify(value.valueOf());
+  if (value instanceof Boolean) return JSON.stringify(value.valueOf());
+  if (seen.has(value))
+    throw new TypeError("Converting circular structure to JSON");
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const parts = new Array(value.length);
+      for (let i = 0; i < value.length; ++i) {
+        const item = stringifyStanValue(value[i], seen, String(i));
+        parts[i] = item === undefined ? "null" : item;
+      }
+      return "[" + parts.join(",") + "]";
+    }
+    const parts = [];
+    for (const k of Object.keys(value)) {
+      const item = stringifyStanValue(value[k], seen, k);
+      if (item !== undefined) parts.push(JSON.stringify(k) + ":" + item);
+    }
+    return "{" + parts.join(",") + "}";
+  } finally {
+    seen.delete(value);
+  }
+}
+
 function serializeData(data) {
-  return typeof data === "string" ? data : JSON.stringify(data || {}, stanNumber);
+  if (typeof data === "string") return data;
+  const out = stringifyStanValue(data || {}, new Set(), "");
+  return out === undefined ? "{}" : out;
 }
 
 /** Create an isolated stanli runtime with its own compiler worker, sampling

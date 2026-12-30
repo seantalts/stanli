@@ -2150,21 +2150,45 @@ void test_cdf_exp_mod_normal() {
             [](const auto& y, const auto& m, const auto& s, const auto& l) {
               return stan::math::exp_mod_normal_cdf(y, m, s, l);
             });
-  // exp_mod_normal_{lcdf,lccdf} evaluate 1 + erf(x) in the negative tail
-  // (x ~ -5), amplifying the <= 2 ULP difference between block_erf and host
-  // libm std::erf (which itself reaches ~2.75 ULP on macOS) into ~1e-11 lp.
+  // Compare exp_mod_normal_{lcdf,lccdf} against a non-canceling erfc
+  // reference (Stan Math's own 0.5 * (1 + erf(s2)) loses ~6-11 digits in the
+  // negative tail where our stdlib uses exact 0.5 * erfc(-s2)).
+  auto emn_erfc_ref = [](const auto& y, const auto& m, const auto& s,
+                         const auto& l, bool comp) {
+    using std::erfc;
+    using std::exp;
+    using std::log;
+    constexpr double kInvSqrt2 = 0.707106781186547524400844362104849039;
+    using T =
+        stan::return_type_t<decltype(y), decltype(m), decltype(s), decltype(l)>;
+    const size_t N = stan::math::max_size(y, m, s, l);
+    stan::scalar_seq_view<decltype(y)> yv(y);
+    stan::scalar_seq_view<decltype(m)> mv(m);
+    stan::scalar_seq_view<decltype(s)> sv(s);
+    stan::scalar_seq_view<decltype(l)> lv(l);
+    T total = 0;
+    for (size_t i = 0; i < N; ++i) {
+      const T diff = yv[i] - mv[i];
+      const T v = lv[i] * sv[i];
+      const T s1 = (diff / sv[i]) * kInvSqrt2;
+      const T s2 = s1 - v * kInvSqrt2;
+      const T term = exp(0.5 * v * v - lv[i] * diff) * (0.5 * erfc(-s2));
+      total += log(comp ? (0.5 * erfc(s1) + term) : (0.5 * erfc(-s1) - term));
+    }
+    return total;
+  };
   cdf_check(
       rng, K4, "exp_mod_normal_lcdf", OP_EXP_MOD_NORMAL_LCDF,
       {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
-      [](const auto& y, const auto& m, const auto& s, const auto& l) {
-        return stan::math::exp_mod_normal_lcdf(y, m, s, l);
+      [&](const auto& y, const auto& m, const auto& s, const auto& l) {
+        return emn_erfc_ref(y, m, s, l, false);
       },
       1e-10);
   cdf_check(
       rng, K4, "exp_mod_normal_lccdf", OP_EXP_MOD_NORMAL_LCCDF,
       {{-2.0, 4.0}, {-1.0, 1.0}, {0.5, 2.0}, {0.2, 2.0}},
-      [](const auto& y, const auto& m, const auto& s, const auto& l) {
-        return stan::math::exp_mod_normal_lccdf(y, m, s, l);
+      [&](const auto& y, const auto& m, const auto& s, const auto& l) {
+        return emn_erfc_ref(y, m, s, l, true);
       },
       1e-10);
 }
@@ -3581,6 +3605,66 @@ int main(int argc, char** argv) {
       test_family<VonMises>,
       test_von_mises_extremes,
       test_student_t_midpoint_grad,
+      []() {
+        // Tail cancellation, boundary derivatives, unused-arm overflow, and
+        // extreme-scale regressions.
+        const DensityMode all4{0xFu, false, false};
+        const DensityMode all3{0x7u, false, false};
+        const auto emn10 = run_kernel(OP_EXP_MOD_NORMAL_CDF,
+                                      {{0.0}, {0.0}, {1.0}, {10.0}}, all4);
+        check(
+            emn10.error.empty() && close(emn10.lp, 0.46049330589861415, 1e-12),
+            "exp_mod_normal_cdf(0,0,1,10): " + show(emn10));
+        const auto emn40 = run_kernel(OP_EXP_MOD_NORMAL_CDF,
+                                      {{0.0}, {0.0}, {1.0}, {40.0}}, all4);
+        check(emn40.error.empty() &&
+                  close(emn40.lp, 0.49003266481169994, 1e-6) &&
+                  std::isfinite(emn40.grad[0][0]) &&
+                  std::isfinite(emn40.grad[3][0]),
+              "exp_mod_normal_cdf(0,0,1,40): " + show(emn40));
+        const auto w_cdf0 =
+            run_kernel(OP_WEIBULL_CDF, {{0.0}, {1.0}, {2.0}}, all3);
+        check(w_cdf0.error.empty() && w_cdf0.lp == 0.0 &&
+                  close(w_cdf0.grad[0][0], 0.5, 1e-14),
+              "weibull_cdf(0,1,2) d/dy: " + show(w_cdf0));
+        const auto w_lccdf0 =
+            run_kernel(OP_WEIBULL_LCCDF, {{0.0}, {1.0}, {2.0}}, all3);
+        check(w_lccdf0.error.empty() && w_lccdf0.lp == 0.0 &&
+                  close(w_lccdf0.grad[0][0], -0.5, 1e-14),
+              "weibull_lccdf(0,1,2) d/dy: " + show(w_lccdf0));
+        const auto ll_cdf0 =
+            run_kernel(OP_LOGLOGISTIC_CDF, {{0.0}, {2.0}, {1.0}}, all3);
+        check(ll_cdf0.error.empty() && ll_cdf0.lp == 0.0 &&
+                  close(ll_cdf0.grad[0][0], 0.5, 1e-14),
+              "loglogistic_cdf(0,2,1) d/dy: " + show(ll_cdf0));
+        const auto w_ovf =
+            run_kernel(OP_WEIBULL_LCCDF, {{0.0}, {1000.0}, {0.01}}, all3);
+        check(w_ovf.error.empty() && w_ovf.lp == 0.0 &&
+                  w_ovf.grad[1][0] == 0.0 && w_ovf.grad[2][0] == 0.0,
+              "weibull_lccdf(0,1000,0.01) unused exp: " + show(w_ovf));
+        const auto f_ovf = run_kernel(
+            OP_FRECHET_LCDF,
+            {{std::numeric_limits<double>::infinity()}, {1000.0}, {100.0}},
+            all3);
+        check(f_ovf.error.empty() && f_ovf.lp == 0.0 &&
+                  f_ovf.grad[1][0] == 0.0 && f_ovf.grad[2][0] == 0.0,
+              "frechet_lcdf(+inf,1000,100) unused exp: " + show(f_ovf));
+        const auto p_near =
+            run_kernel(OP_PARETO_LCDF, {{1e16 + 2.0}, {1e16}, {1.0}}, all3);
+        check(
+            p_near.error.empty() && close(p_near.lp, -36.14821430734479, 1e-12),
+            "pareto_lcdf(1e16+2,1e16,1): " + show(p_near));
+        const auto n_lcdf =
+            run_kernel(OP_NORMAL_LCDF, {{1e308}, {0.0}, {1.5e308}}, all3);
+        check(n_lcdf.error.empty() &&
+                  close(n_lcdf.lp, -0.29101099055230867, 1e-12),
+              "normal_lcdf(1e308,0,1.5e308): " + show(n_lcdf));
+        const auto n_lccdf =
+            run_kernel(OP_NORMAL_LCCDF, {{-1e308}, {0.0}, {1.5e308}}, all3);
+        check(n_lccdf.error.empty() &&
+                  close(n_lccdf.lp, -0.29101099055230867, 1e-12),
+              "normal_lccdf(-1e308,0,1.5e308): " + show(n_lccdf));
+      },
   };
   const int n_groups = (int)(sizeof(groups) / sizeof(groups[0]));
   for (int g = shard_index; g < n_groups; g += shard_count) groups[g]();

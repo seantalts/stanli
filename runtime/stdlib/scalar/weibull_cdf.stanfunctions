@@ -22,5 +22,6 @@ real weibull_cdf(real y, real alpha, real sigma) {
   real u = use_pow != 0.0 ? u_pow : u_exp;
   real p = -expm1(-u);
   real inf_or_p = y_inf != 0.0 ? 1.0 : p;
-  return y_zero != 0.0 ? 0.0 : inf_or_p;
+  real zero_p = alpha == 1.0 ? (y / sigma) : 0.0;
+  return y_zero != 0.0 ? zero_p : inf_or_p;
 }

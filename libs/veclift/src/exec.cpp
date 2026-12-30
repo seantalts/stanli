@@ -235,9 +235,10 @@ bool install_supported() noexcept {
 
 void release(ExecMem& m) noexcept {
 #if defined(VECLIFT_POSIX)
-  // A child never unmaps what its parent mapped: the pages are copies, but
-  // a later mapping of its own may reuse the address.
-  if (m.mem && m.epoch == fork_epoch()) munmap(m.mem, m.len);
+  // munmap only modifies this process's own page tables, so releasing an
+  // inherited mapping in a forked child cannot affect the parent while
+  // preventing address-space leaks across fork/destroy cycles.
+  if (m.mem && m.len) munmap(m.mem, m.len);
 #elif defined(VECLIFT_WIN64)
   if (m.unwind_table)
     RtlDeleteFunctionTable(static_cast<RUNTIME_FUNCTION*>(m.unwind_table));

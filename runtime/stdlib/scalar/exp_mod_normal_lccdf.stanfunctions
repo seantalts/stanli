@@ -10,14 +10,51 @@ real exp_mod_normal_lccdf(real y, real mu, real sigma, real lambda) {
   real is_neg_inf = y == negative_infinity() ? 1.0 : 0.0;
   real ys = is_neg_inf != 0.0 ? mu : y;
   real inv_sqrt2 = 0.707106781186547524400844362104849039;
-  real inv_sigma = inv(sigma);
+  real inv_sqrt_pi = 0.564189583547756286948079451560772586;
   real diff = ys - mu;
   real v = lambda * sigma;
-  real scaled_diff = diff * inv_sqrt2 * inv_sigma;
-  real scaled_diff_diff = scaled_diff - v * inv_sqrt2;
-  real erf_calc = 0.5 * (1.0 + erf(scaled_diff_diff));
-  real exp_term = exp(0.5 * square(v) - lambda * diff);
-  real ccdf_n = 0.5 - 0.5 * erf(scaled_diff) + exp_term * erf_calc;
-  real lp = log(ccdf_n);
+  real z = is_inf(diff) ? ((ys / sigma) - (mu / sigma)) : (diff / sigma);
+  real s1 = z * inv_sqrt2;
+  real s2 = s1 - v * inv_sqrt2;
+  real exp_arg = 0.5 * square(v) - lambda * diff;
+  // Far right tail where exp(exp_arg) would underflow while s2 > 0.
+  real use_rt = (s2 > 0.0 && exp_arg < -500.0) ? 1.0 : 0.0;
+  real far_left = s1 < -20.0 ? 1.0 : 0.0;
+  real far_right = s1 > 20.0 ? 1.0 : 0.0;
+  real x1 = far_left != 0.0 ? -s1 : (far_right != 0.0 ? s1 : 20.0);
+  real u1 = 0.5 / square(x1);
+  real ex1 = (inv_sqrt_pi / x1)
+             * (1.0 - u1 * (1.0 - u1 * (3.0 - u1 * (15.0 - u1 * (105.0 - u1 * (945.0 - 10395.0 * u1))))));
+  real s2_rt = use_rt != 0.0 ? s2 : 0.0;
+  real rt_sum = 0.5 * erfc(-s2_rt) + 0.5 * exp(-square(s2_rt)) * ex1;
+  real rt_lp = use_rt != 0.0 ? (exp_arg + log(rt_sum)) : 0.0;
+  // Direct form is safe whenever s2 > -20 (implies exp_arg < 400).
+  real use_direct = (use_rt == 0.0 && s2 > -20.0) ? 1.0 : 0.0;
+  real exp_arg_c = use_direct != 0.0 ? exp_arg : 0.0;
+  real direct_ccdf = 0.5 * erfc(s1) + exp(exp_arg_c) * (0.5 * erfc(-s2));
+  real direct_lp = log(use_direct != 0.0 ? direct_ccdf : 1.0);
+  // Asymptotic erfcx(x) = exp(x^2) * erfc(x) to < 1e-15 for x >= 20, using
+  // exp_arg - s2^2 == -s1^2 so exp(exp_arg)*erfc(-s2) == exp(-s1^2)*erfcx(-s2).
+  real x2 = s2 <= -20.0 ? -s2 : 20.0;
+  real u2 = 0.5 / square(x2);
+  real ex2 = (inv_sqrt_pi / x2)
+             * (1.0 - u2 * (1.0 - u2 * (3.0 - u2 * (15.0 - u2 * (105.0 - u2 * (945.0 - 10395.0 * u2))))));
+  real s1_mid = (s2 <= -20.0 && far_left == 0.0 && far_right == 0.0) ? s1 : 0.0;
+  real mid_ccdf = 0.5 * erfc(s1_mid) + 0.5 * exp(-square(s1_mid)) * ex2;
+  real mid_lp = log((s2 <= -20.0 && far_left == 0.0 && far_right == 0.0)
+                        ? mid_ccdf
+                        : 1.0);
+  real fr_lp = far_right != 0.0
+                   ? (-0.69314718055994530942 - square(s1) + log(ex1 + ex2))
+                   : 0.0;
+  real diff_ex = far_left != 0.0 ? (ex1 - ex2) : 1.0;
+  real diff_ok = diff_ex > 0.0 ? 1.0 : 0.0;
+  real diff_s = diff_ok != 0.0 ? diff_ex : 1.0;
+  real fl_lp = (far_left != 0.0 && diff_ok != 0.0)
+                   ? log1p(-exp(-0.69314718055994530942 - square(s1)
+                                + log(diff_s)))
+                   : 0.0;
+  real tail_lp = far_left != 0.0 ? fl_lp : (far_right != 0.0 ? fr_lp : mid_lp);
+  real lp = use_rt != 0.0 ? rt_lp : (use_direct != 0.0 ? direct_lp : tail_lp);
   return is_neg_inf != 0.0 ? 0.0 : lp;
 }
