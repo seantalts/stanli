@@ -424,9 +424,9 @@ int main() {
       const std::vector<double> x = {static_cast<double>(sz), a_val, c_val};
       std::vector<double> gi(3, 0.0);
       const double lpi = r_i.gradient(x.data(), 1.0, gi.data());
-      rep.record_check(std::isfinite(lpi) && std::isfinite(gi[1]) &&
-                           std::isfinite(gi[2]),
-                       tag + " n=" + std::to_string(sz) + " finite");
+      rep.record_check(
+          std::isfinite(lpi) && std::isfinite(gi[1]) && std::isfinite(gi[2]),
+          tag + " n=" + std::to_string(sz) + " finite");
       if (sz == 9) {
         peak_bytes = r_i.dyn_pool_bytes();
         peak_slots = r_i.dyn_pool_slots();
@@ -438,12 +438,13 @@ int main() {
       if (r_j) {
         std::vector<double> gj(3, 0.0);
         const double lpj = r_j->gradient(x.data(), 1.0, gj.data());
-        rep.record_check(same_bits(lpj, lpi),
-                         tag + " n=" + std::to_string(sz) + " jit==interp lp bits");
+        rep.record_check(same_bits(lpj, lpi), tag + " n=" + std::to_string(sz) +
+                                                  " jit==interp lp bits");
         for (size_t k = 0; k < 3; ++k) {
           rep.record_check(same_bits(gj[k], gi[k]),
                            tag + " n=" + std::to_string(sz) +
-                               " jit==interp g[" + std::to_string(k) + "] bits");
+                               " jit==interp g[" + std::to_string(k) +
+                               "] bits");
         }
       }
     }

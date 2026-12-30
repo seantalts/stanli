@@ -2161,19 +2161,18 @@ void test_option2_acceptance() {
     expect_true("opt2__p4fix_det_sing x0 grad is NaN (matches Stan Math)",
                 std::isnan(interp0.grad[0]));
     if (ir::jit_available()) {
-      const Eval jit0 = eval_jit(*cm.program.program, {0.0, 0.0},
-                                 "opt2__p4fix_det_sing x0");
+      const Eval jit0 =
+          eval_jit(*cm.program.program, {0.0, 0.0}, "opt2__p4fix_det_sing x0");
       check_close("opt2__p4fix_det_sing x0 jit lp", jit0.lp, 0.0, 1e-12);
       expect_true("opt2__p4fix_det_sing x0 jit grad is NaN",
                   std::isnan(jit0.grad[0]));
     }
-    check_eval("opt2__p4fix_det_sing x=0.25", sing_src, R"({"k": 2})",
-               {0.25, 0.0}, [](const Eval& e) {
-                 check_close("opt2__p4fix_det_sing x=0.25 lp", e.lp, -0.25,
-                             1e-12);
-                 check_close("opt2__p4fix_det_sing x=0.25 g0", e.grad[0], -1.0,
-                             1e-12);
-               });
+    check_eval(
+        "opt2__p4fix_det_sing x=0.25", sing_src, R"({"k": 2})", {0.25, 0.0},
+        [](const Eval& e) {
+          check_close("opt2__p4fix_det_sing x=0.25 lp", e.lp, -0.25, 1e-12);
+          check_close("opt2__p4fix_det_sing x=0.25 g0", e.grad[0], -1.0, 1e-12);
+        });
     const std::string large_src = R"(
       data { int k; }
       parameters { real x; real fk; }
@@ -2265,10 +2264,10 @@ void test_option2_acceptance() {
         msg = e.what();
       }
       expect_true(label + " throws", threw);
-      expect_true(label + " Stan-style message: " + msg,
-                  msg.find(tok) != std::string::npos &&
-                      msg.find("DynView range out of bounds") ==
-                          std::string::npos);
+      expect_true(
+          label + " Stan-style message: " + msg,
+          msg.find(tok) != std::string::npos &&
+              msg.find("DynView range out of bounds") == std::string::npos);
     };
     expect_stan_err("dyn_head_oob", R"(
       data { int k; int n; }
@@ -2279,7 +2278,8 @@ void test_option2_acceptance() {
         vector[kk] v = x[1:kk];
         target += sum(head(v, n));
       }
-    )", R"({"k": 4, "n": 6})", {1, 2, 3, 4, 0}, "head:");
+    )",
+                    R"({"k": 4, "n": 6})", {1, 2, 3, 4, 0}, "head:");
     expect_stan_err("dyn_tail_oob", R"(
       data { int k; int n; }
       parameters { vector[k] x; real fk; }
@@ -2289,7 +2289,8 @@ void test_option2_acceptance() {
         vector[kk] v = x[1:kk];
         target += sum(tail(v, n));
       }
-    )", R"({"k": 4, "n": 6})", {1, 2, 3, 4, 0}, "tail:");
+    )",
+                    R"({"k": 4, "n": 6})", {1, 2, 3, 4, 0}, "tail:");
     expect_stan_err("dyn_segment_oob", R"(
       data { int k; int pos; int n; }
       parameters { vector[k] x; real fk; }
@@ -2299,7 +2300,9 @@ void test_option2_acceptance() {
         vector[kk] v = x[1:kk];
         target += sum(segment(v, pos, n));
       }
-    )", R"({"k": 4, "pos": 3, "n": 5})", {1, 2, 3, 4, 0}, "segment:");
+    )",
+                    R"({"k": 4, "pos": 3, "n": 5})", {1, 2, 3, 4, 0},
+                    "segment:");
     expect_stan_err("dyn_segment_pos0", R"(
       data { int k; int pos; int n; }
       parameters { vector[k] x; real fk; }
@@ -2309,7 +2312,9 @@ void test_option2_acceptance() {
         vector[kk] v = x[1:kk];
         target += sum(segment(v, pos, n));
       }
-    )", R"({"k": 4, "pos": 0, "n": 1})", {1, 2, 3, 4, 0}, "segment:");
+    )",
+                    R"({"k": 4, "pos": 0, "n": 1})", {1, 2, 3, 4, 0},
+                    "segment:");
   });
 }
 

@@ -12911,9 +12911,8 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
   if (e.name == "head" && e.args.size() == 2 && a.dyn_rank() == 1) {
     const ValueId len = b_.dyn_dim(a.v, 0);
     ValueId n = materialize(eval_extent_int(e.args[1]));
-    const ValueId bad_n =
-        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, n, c0()),
-                  b_.cmp(CmpOp::Gt, n, len));
+    const ValueId bad_n = b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, n, c0()),
+                                    b_.cmp(CmpOp::Gt, n, len));
     n = reject_if_args_pass(b_, bad_n, n, MessageError::OutOfRange,
                             {"head: n ", " out of range"}, {n}, true);
     return make_dyn_val(
@@ -12923,9 +12922,8 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
   if (e.name == "tail" && e.args.size() == 2 && a.dyn_rank() == 1) {
     const ValueId len = b_.dyn_dim(a.v, 0);
     ValueId n = materialize(eval_extent_int(e.args[1]));
-    const ValueId bad_n =
-        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, n, c0()),
-                  b_.cmp(CmpOp::Gt, n, len));
+    const ValueId bad_n = b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, n, c0()),
+                                    b_.cmp(CmpOp::Gt, n, len));
     n = reject_if_args_pass(b_, bad_n, n, MessageError::OutOfRange,
                             {"tail: n ", " out of range"}, {n}, true);
     const ValueId lo0 = b_.binary(BinaryOp::ISub, len, n);
@@ -12943,17 +12941,16 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
     pos = reject_if_args_pass(b_, bad_pos, pos, MessageError::Domain,
                               {"segment: i is ", ", but must be in [1, len]"},
                               {pos}, true);
-    n = reject_if_args_pass(b_, b_.cmp(CmpOp::Lt, n, c0()), n,
-                            MessageError::Domain,
-                            {"segment: n is ", ", but must be >= 0"}, {n},
-                            true);
+    n = reject_if_args_pass(
+        b_, b_.cmp(CmpOp::Lt, n, c0()), n, MessageError::Domain,
+        {"segment: n is ", ", but must be >= 0"}, {n}, true);
     const ValueId lo0 = i32_sub1(b_, pos);
     const ValueId rem = b_.binary(BinaryOp::ISub, len, lo0);
     const ValueId bad_end = b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, n, c0()),
                                       b_.cmp(CmpOp::Gt, n, rem));
-    n = reject_if_args_pass(
-        b_, bad_end, n, MessageError::Domain,
-        {"segment: i+n-1 exceeds vector size (n=", ")"}, {n}, true);
+    n = reject_if_args_pass(b_, bad_end, n, MessageError::Domain,
+                            {"segment: i+n-1 exceeds vector size (n=", ")"},
+                            {n}, true);
     return make_dyn_val(
         b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
         ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);
