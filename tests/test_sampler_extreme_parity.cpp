@@ -34,7 +34,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -45,16 +44,6 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
-
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#endif
 
 namespace stanli {
 
@@ -286,20 +275,12 @@ bool compare_nuts(const std::string& label, int64_t n, const TargetFn& fn,
                   const stanli::NutsConfig& cfg,
                   bool verify_depth_effective_5 = false) {
   using stanli::Metric;
-  const bool diag = label.rfind("NUTS nondefault+jitter ", 0) == 0;
   auto ours = make_analytic_executor(n, fn);
   auto reference = make_analytic_executor(n, fn);
 
   stanli::SamplerStats stats;
   stanli::SamplingReport report;
-  if (diag) std::printf("[case=%s] before run_nuts\n", label.c_str());
   const auto draws = stanli::run_nuts(ours, cfg, &stats, {}, {}, &report);
-  if (diag) {
-    const double inv0 = report.inv_metric.empty() ? 0.0 : report.inv_metric[0];
-    std::printf("[case=%s] after run_nuts (step=%.17g inv_sz=%zu inv0=%.17g)\n",
-                label.c_str(), report.step_size, report.inv_metric.size(),
-                inv0);
-  }
 
   stanli::ExtremeExecutorModel model(reference);
   stan::io::empty_var_context init;
@@ -309,7 +290,6 @@ bool compare_nuts(const std::string& label, int64_t n, const TargetFn& fn,
   Rows writer;
   MetricCapture captured;
 
-  if (diag) std::printf("[case=%s] before stan_service\n", label.c_str());
   int status = -1;
   if (cfg.metric == Metric::Unit) {
     status = stan::services::sample::hmc_nuts_unit_e_adapt(
@@ -332,13 +312,6 @@ bool compare_nuts(const std::string& label, int64_t n, const TargetFn& fn,
         cfg.stepsize_jitter, cfg.max_depth, cfg.delta, cfg.gamma, cfg.kappa,
         cfg.t0, cfg.init_buffer, cfg.term_buffer, cfg.window, interrupt, logger,
         init_writer, writer, diagnostic_writer, captured);
-  }
-  if (diag) {
-    const double inv0 = captured.inv.empty() ? 0.0 : captured.inv[0];
-    std::printf(
-        "[case=%s] after stan_service (status=%d step=%.17g inv_sz=%zu "
-        "inv0=%.17g)\n",
-        label.c_str(), status, captured.step, captured.inv.size(), inv0);
   }
 
   const int thin = cfg.thin > 0 ? cfg.thin : 1;
@@ -548,7 +521,7 @@ TargetFn flaky_boundary_target(int mode) {
 
 // ---- Test sections --------------------------------------------------------
 
-void run_nondefault_jitter_three_metrics() {
+void test_nuts_extreme_parity() {
   using stanli::Metric;
   // 1. All 3 metrics with nondefault adaptation controls + stepsize_jitter.
   for (Metric m : {Metric::Unit, Metric::Diag, Metric::Dense}) {
@@ -573,11 +546,6 @@ void run_nondefault_jitter_three_metrics() {
                                                  : "dense");
     compare_nuts(tag, 2, correlated_2d_gaussian(0.75, 0.2, -0.3), cfg);
   }
-}
-
-void test_nuts_extreme_parity() {
-  using stanli::Metric;
-  run_nondefault_jitter_three_metrics();
 
   // Re-run with true 2D (note above passed n=3; correlated_2d_gaussian uses
   // indices 0,1 so let's test a 2D target explicitly as well).
@@ -1055,168 +1023,13 @@ void test_walnuts_exception_and_diagnose_regressions() {
 
 }  // namespace
 
-#ifdef _WIN32
-void crash_print_both(const char* buf) {
-  std::fputs(buf, stderr);
-  std::fflush(stderr);
-  std::fputs(buf, stdout);
-  std::fflush(stdout);
-}
-
-LONG WINAPI win_crash_filter(EXCEPTION_POINTERS* ep) {
-  char buf[2048];
-  const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
-  const CONTEXT* ctx = ep->ContextRecord;
-  const uintptr_t rip =
-#if defined(_M_X64) || defined(__x86_64__)
-      static_cast<uintptr_t>(ctx->Rip);
-#else
-      reinterpret_cast<uintptr_t>(rec->ExceptionAddress);
-#endif
-  const uintptr_t rsp =
-#if defined(_M_X64) || defined(__x86_64__)
-      static_cast<uintptr_t>(ctx->Rsp);
-#else
-      0;
-#endif
-  const uintptr_t rbp =
-#if defined(_M_X64) || defined(__x86_64__)
-      static_cast<uintptr_t>(ctx->Rbp);
-#else
-      0;
-#endif
-  const unsigned long long info0 =
-      rec->NumberParameters > 0
-          ? static_cast<unsigned long long>(rec->ExceptionInformation[0])
-          : 0ULL;
-  const unsigned long long info1 =
-      rec->NumberParameters > 1
-          ? static_cast<unsigned long long>(rec->ExceptionInformation[1])
-          : 0ULL;
-  std::snprintf(
-      buf, sizeof(buf),
-      "CRASH code=0x%08lx addr=0x%llx rip=0x%llx rsp=0x%llx rbp=0x%llx "
-      "rsp_mod16=%llu nparams=%lu info0=0x%llx info1=0x%llx\n",
-      static_cast<unsigned long>(rec->ExceptionCode),
-      static_cast<unsigned long long>(
-          reinterpret_cast<uintptr_t>(rec->ExceptionAddress)),
-      static_cast<unsigned long long>(rip),
-      static_cast<unsigned long long>(rsp),
-      static_cast<unsigned long long>(rbp),
-      static_cast<unsigned long long>(rsp % 16),
-      static_cast<unsigned long>(rec->NumberParameters), info0, info1);
-  crash_print_both(buf);
-
-  MEMORY_BASIC_INFORMATION mbi{};
-  if (VirtualQuery(rec->ExceptionAddress, &mbi, sizeof(mbi)) == sizeof(mbi)) {
-    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
-    const uintptr_t off =
-        reinterpret_cast<uintptr_t>(rec->ExceptionAddress) - base;
-    const char* type_str = (mbi.Type == MEM_IMAGE)     ? "MEM_IMAGE"
-                           : (mbi.Type == MEM_PRIVATE) ? "MEM_PRIVATE"
-                           : (mbi.Type == MEM_MAPPED)  ? "MEM_MAPPED"
-                                                       : "OTHER";
-    std::snprintf(
-        buf, sizeof(buf),
-        "VQ type=%s state=0x%lx protect=0x%lx alloc_base=0x%llx off=0x%llx\n",
-        type_str, static_cast<unsigned long>(mbi.State),
-        static_cast<unsigned long>(mbi.Protect),
-        static_cast<unsigned long long>(base),
-        static_cast<unsigned long long>(off));
-    crash_print_both(buf);
-
-    const bool readable =
-        mbi.State == MEM_COMMIT && (mbi.Protect & PAGE_GUARD) == 0 &&
-        (mbi.Protect & PAGE_NOACCESS) == 0 &&
-        (mbi.Protect &
-         (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
-          PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
-    if (readable && rip != 0) {
-      const auto* bytes = reinterpret_cast<const unsigned char*>(rip);
-      int pos = std::snprintf(buf, sizeof(buf), "INSN16:");
-      for (int i = 0; i < 16 && pos < static_cast<int>(sizeof(buf)) - 8; ++i) {
-        pos += std::snprintf(buf + pos, sizeof(buf) - static_cast<size_t>(pos),
-                             " %02x", bytes[i]);
-      }
-      if (pos < static_cast<int>(sizeof(buf)) - 2) {
-        buf[pos++] = '\n';
-        buf[pos] = '\0';
-      }
-      crash_print_both(buf);
-    }
-  }
-
-  void* frames[16] = {};
-  const USHORT n_frames = CaptureStackBackTrace(0, 16, frames, nullptr);
-  std::snprintf(buf, sizeof(buf), "BT n=%u\n", static_cast<unsigned>(n_frames));
-  crash_print_both(buf);
-  for (USHORT i = 0; i < n_frames; ++i) {
-    MEMORY_BASIC_INFORMATION fmbi{};
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(frames[i]);
-    if (VirtualQuery(frames[i], &fmbi, sizeof(fmbi)) == sizeof(fmbi)) {
-      const uintptr_t base = reinterpret_cast<uintptr_t>(fmbi.AllocationBase);
-      std::snprintf(buf, sizeof(buf), "  #%u 0x%llx (base=0x%llx +0x%llx)\n",
-                    static_cast<unsigned>(i),
-                    static_cast<unsigned long long>(addr),
-                    static_cast<unsigned long long>(base),
-                    static_cast<unsigned long long>(addr - base));
-    } else {
-      std::snprintf(buf, sizeof(buf), "  #%u 0x%llx\n",
-                    static_cast<unsigned>(i),
-                    static_cast<unsigned long long>(addr));
-    }
-    crash_print_both(buf);
-  }
-  return EXCEPTION_CONTINUE_SEARCH;
-}
-#endif
-
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
-  std::setvbuf(stderr, nullptr, _IONBF, 0);
-#ifdef _WIN32
-  SetUnhandledExceptionFilter(win_crash_filter);
-#endif
   stan::math::ChainableStack ad_stack;
-#ifdef _WIN32
-  {
-    std::printf("=== MODE A (DISABLE_JIT) ===\n");
-    _putenv_s("STANLI_DISABLE_JIT", "1");
-    _putenv_s("STANLI_JIT_FORCE", "");
-    _putenv_s("STANLI_JIT_SYNC", "");
-    const int before_a = g_failures;
-    run_nondefault_jitter_three_metrics();
-    std::printf("=== MODE A DONE (new_failures=%d) ===\n",
-                g_failures - before_a);
-
-    std::printf("=== MODE B (JIT_FORCE+SYNC) ===\n");
-    _putenv_s("STANLI_DISABLE_JIT", "");
-    _putenv_s("STANLI_JIT_FORCE", "1");
-    _putenv_s("STANLI_JIT_SYNC", "1");
-    const int before_b = g_failures;
-    run_nondefault_jitter_three_metrics();
-    std::printf("=== MODE B DONE (new_failures=%d) ===\n",
-                g_failures - before_b);
-
-    std::printf("=== MODE C (DEFAULT) ===\n");
-    _putenv_s("STANLI_DISABLE_JIT", "");
-    _putenv_s("STANLI_JIT_FORCE", "");
-    _putenv_s("STANLI_JIT_SYNC", "");
-    const int before_c = g_failures;
-    run_nondefault_jitter_three_metrics();
-    std::printf("=== MODE C DONE (new_failures=%d) ===\n",
-                g_failures - before_c);
-  }
-#endif
-  std::printf("START NUTS\n");
   test_nuts_extreme_parity();
-  std::printf("START Pathfinder\n");
   test_pathfinder_pareto_khat_exact_parity();
-  std::printf("START L-BFGS\n");
   test_lbfgs_parity();
-  std::printf("START Laplace\n");
   test_dense_laplace_parity();
-  std::printf("START WALNUTS\n");
   test_walnuts_exception_and_diagnose_regressions();
   if (g_failures > 0) {
     std::printf("%d failures\n", g_failures);

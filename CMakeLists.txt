@@ -1843,6 +1843,14 @@ foreach(STANLI_TEST IN LISTS STANLI_TESTS)
 endforeach()
 stanli_add_test(test_novar_p2_matrix OPTIMIZED)
 stanli_add_test(test_sampler_extreme_parity OPTIMIZED)
+if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  # MinGW-w64 GCC miscompiles upstream deps/stan hmc_nuts_* service templates
+  # (23-27 arguments + deeply inlined Boost mixmax/Eigen) at -O3 (non-canonical
+  # RNG pointer in mixmax_engine::operator() even with STANLI_DISABLE_JIT=1).
+  # Compile only this test TU at -O1 while still exercising the full -O3
+  # runtime and Win64 JIT.
+  target_compile_options(test_sampler_extreme_parity PRIVATE -O1)
+endif()
 stanli_add_test(test_wa_parallel NO_REGISTER)
 set(STANLI_WA_PARALLEL_SHARDS 4)
 math(EXPR _wa_parallel_last "${STANLI_WA_PARALLEL_SHARDS} - 1")
