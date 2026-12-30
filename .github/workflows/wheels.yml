@@ -2687,7 +2687,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
@@ -2916,7 +2916,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       # For the trim step below. san-pr-tsan reads this cache and builds
       # the same target with the same flags.
@@ -3012,7 +3012,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Swap, so an ASan cache miss degrades instead of OOM-killing
         run: |
@@ -3137,7 +3137,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Restore the TSan compiler cache
         id: tsan-cache

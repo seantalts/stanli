@@ -2970,8 +2970,8 @@ if(TARGET test_wa_parallel)
   list(APPEND _stanli_debug_switch_targets test_wa_parallel)
 endif()
 foreach(_stanli_dbg_helper
-        test_pass_dump stanli_check stanli_run execution_manifest
-        capi_rng_reference)
+        test_pass_dump test_jit_tier1 stanli_check stanli_run
+        execution_manifest capi_rng_reference)
   if(TARGET ${_stanli_dbg_helper})
     list(APPEND _stanli_debug_switch_targets ${_stanli_dbg_helper})
   endif()
