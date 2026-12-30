@@ -346,8 +346,11 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
 def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
     """Verify issue1010_keep_multi_index at m=0.5..4.5 (nk=4..0) via libstanli."""
     import ctypes
-    lib_candidates = list(check_bin.parent.glob("libstanli.dylib")) + list(
-        check_bin.parent.glob("libstanli.so")
+    lib_candidates = (
+        list(check_bin.parent.glob("libstanli.dylib"))
+        + list(check_bin.parent.glob("libstanli.so"))
+        + list(check_bin.parent.glob("stanli.dll"))
+        + list(check_bin.parent.glob("libstanli.dll"))
     )
     stan = REGRESSIONS_DIR / "issue1010_keep_multi_index.stan"
     data_path = REGRESSIONS_DIR / "issue1010_keep_multi_index.json"
