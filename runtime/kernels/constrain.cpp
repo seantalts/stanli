@@ -129,50 +129,47 @@ int64_t structured_output_width(const KernelCtx& ctx) {
     return ctx.idata[2];
 }
 
-// The pinned cholesky_corr_constrain algorithm with scalar tanh, keeping
-// each step's values in `retained` for cholesky_corr_bwd_batch. Writes the
-// K x K column-major result straight into `out`.
+// Cancellation-free cholesky_corr_constrain matching Stan Math PR #3452
+// (prim overload used by Eigen::Matrix<var, -1, 1>: log_cosh Jacobian and
+// exp(-acc) product), keeping tanh_y and d_own in `retained` for
+// cholesky_corr_bwd_batch. Writes the K x K column-major result into `out`.
 void cholesky_corr_rev_values(const Eigen::Map<const Eigen::VectorXd>& y, int K,
                               double& lp, double* retained, bool& eligible,
-                              double* out, ScratchArena* arena) {
+                              double* out, ScratchArena* /*arena*/) {
   stanli::checks::check_size_match("cholesky_corr_constrain", "y.size()",
                                    y.size(), "k_choose_2", (K * (K - 1)) / 2);
-  ScratchMark scratch(arena);
-  double* z = scratch.arena()->alloc<double>(static_cast<size_t>(y.size()));
-  double* prefixes = retained + y.size();
-  double* roots = prefixes + y.size();
-  double* diagonal = roots + y.size();
+  double* tanh_y = retained;
+  double* d_own = retained + y.size();
   double jacobian = 0.0;
-  for (Eigen::Index i = 0; i < y.size(); ++i) {
-    z[i] = std::tanh(y(i));
-    retained[i] = z[i];
-    eligible = eligible && std::isfinite(z[i]) && z[i] * z[i] < 1.0;
-    jacobian += stan::math::log1m(stan::math::square(z[i]));
+  for (int row = 1; row < K; ++row) {
+    const double row_d = static_cast<double>(row);
+    for (int col = 0; col < row; ++col) {
+      const Eigen::Index pos = (row * (row - 1)) / 2 + col;
+      jacobian += (row_d + 1.0 - static_cast<double>(col)) *
+                  constraint_double::log_cosh_double(y.coeff(pos));
+    }
   }
-  lp += jacobian;
+  lp -= jacobian;
   if (K == 0) return;
   Eigen::Map<Eigen::MatrixXd> x(out, K, K);
   x.setZero();
   x(0, 0) = 1.0;
-  int k = 0;
-  for (int i = 1; i < K; ++i) {
-    prefixes[k] = 0.0;
-    roots[k] = 1.0;
-    x(i, 0) = z[k++];
-    double sum_sqs = stan::math::square(x(i, 0));
-    for (int j = 1; j < i; ++j) {
-      lp += 0.5 * stan::math::log1m(sum_sqs);
-      prefixes[k] = sum_sqs;
-      roots[k] = std::sqrt(1.0 - sum_sqs);
-      eligible = eligible && std::isfinite(roots[k]) && roots[k] > 0.0;
-      x(i, j) = z[k] * roots[k];
-      ++k;
-      sum_sqs += stan::math::square(x(i, j));
+  for (int row = 1; row < K; ++row) {
+    double acc = 0.0;
+    for (int col = 0; col < row; ++col) {
+      const Eigen::Index pos = (row * (row - 1)) / 2 + col;
+      const double y_val = y.coeff(pos);
+      const double c = std::cosh(y_val);
+      const double th = std::tanh(y_val);
+      const double e = std::exp(-acc);
+      tanh_y[pos] = th;
+      d_own[pos] = (1.0 / (c * c)) * e;
+      x(row, col) = th * e;
+      acc += constraint_double::log_cosh_double(y_val);
     }
-    x(i, i) = std::sqrt(1.0 - sum_sqs);
-    diagonal[i] = x(i, i);
-    eligible = eligible && std::isfinite(diagonal[i]) && diagonal[i] > 0.0;
+    x(row, row) = std::exp(-acc);
   }
+  eligible = true;
 }
 
 // cov_matrix_constrain: L * L' of the lower triangular L that y fills, with
@@ -287,9 +284,9 @@ void structured_fwd(KernelCtx& ctx) {
       } else if constexpr (K == CallableTransformKind::CorrMatrix) {
         const Eigen::Index k_dim = static_cast<Eigen::Index>(ctx.idata[2]);
         const size_t work_n =
-            k_dim >= 2 ? static_cast<size_t>((k_dim * (k_dim - 1)) / 2 +
-                                             (k_dim - 1) + k_dim * k_dim)
-                       : 0;
+            k_dim >= 2
+                ? static_cast<size_t>(k_dim * (k_dim - 1) + k_dim * k_dim)
+                : 0;
         ScratchMark scratch(ctx_scratch(ctx));
         double* work =
             work_n > 0 ? scratch.arena()->alloc<double>(work_n) : nullptr;
@@ -467,187 +464,83 @@ Eigen::Map<Eigen::MatrixXd> lower_tri_self_transpose_bwd(
   return L_adj;
 }
 
-// The reverse pass of prim corr_matrix_constrain(x, K, lp) over scalar
-// vars: corr_constrain (tanh, and lp += sum(log1m(square(z)))), then
-// read_corr_L's Jacobian term, then read_corr_L itself, then the reverse
-// callback of rev multiply_lower_tri_self_transpose. Each step below
-// undoes one of those in reverse order, with the arithmetic of the scalar
-// var operator that the forward used.
+// Cancellation-free corr_matrix_constrain reverse pass matching Stan Math
+// PR #3452 (CorrOrder::column, log_cosh Jacobian, sech product).
 void corr_matrix_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
                            int64_t inner_con) {
   const int64_t K = ctx.idata[2];
   const double* y = ctx.in[0].data + b * raw;
   const double* seed = ctx.out_adj_vec.data + b * inner_con;
   const double lp_adj = 0.0 + ctx.out2_adj;
+  double* y_adj = ctx.in_adj[0].data + b * raw;
   ScratchMark scratch(ctx_scratch(ctx));
   ScratchArena* arena = scratch.arena();
-  double* z = arena->alloc<double>(static_cast<size_t>(raw));
-  double* z_adj = arena->alloc_zero<double>(static_cast<size_t>(raw));
-  for (int64_t i = 0; i < raw; ++i) z[i] = std::tanh(y[i]);
-
-  // read_corr_L(CPCs, K) forward, keeping the values that the reverse pass
-  // reads. acc has K - 1 entries; iteration i (1 <= i <= K - 2) multiplies
-  // entries i..K-2 by 1 - temp^2 after reading their square roots.
+  double* tanh_y = arena->alloc<double>(static_cast<size_t>(raw));
+  double* d_own = arena->alloc<double>(static_cast<size_t>(raw));
   const int64_t cells = K * K;
   Eigen::Map<Eigen::MatrixXd> L(
       arena->alloc_zero<double>(static_cast<size_t>(cells)), K, K);
+  auto col_pos = [K](int64_t row, int64_t col) -> int64_t {
+    return col * (K - 1) - (col * (col - 1)) / 2 + (row - col - 1);
+  };
   L(0, 0) = 1.0;
-  double* acc = arena->alloc<double>(static_cast<size_t>(K - 1));
-  for (int64_t e = 0; e < K - 1; ++e) {
-    L(e + 1, 0) = z[e];
-    acc[e] = 1.0 - z[e] * z[e];
-  }
-  // Per iteration i and tail entry t: acc before the update, sqrt of it and
-  // the factor 1 - temp^2.
-  double* acc_before = arena->alloc<double>(static_cast<size_t>(cells));
-  double* root = arena->alloc<double>(static_cast<size_t>(cells));
-  double* factor = arena->alloc<double>(static_cast<size_t>(cells));
-  int64_t* first = arena->alloc_zero<int64_t>(static_cast<size_t>(K));
-  int64_t position = 0, pull = K - 1;
-  for (int64_t i = 1; i < K - 1; ++i) {
-    position += pull;
-    --pull;
-    first[i] = position;
-    L(i, i) = std::sqrt(acc[i - 1]);
-    for (int64_t t = 0; t < pull; ++t) {
-      const int64_t e = i + t, cell = i * K + t;
-      const double temp = z[position + t];
-      acc_before[cell] = acc[e];
-      root[cell] = std::sqrt(acc[e]);
-      L(i + 1 + t, i) = temp * root[cell];
+  for (int64_t row = 1; row < K; ++row) {
+    double acc = 0.0;
+    for (int64_t col = 0; col < row; ++col) {
+      const int64_t pos = col_pos(row, col);
+      const double y_val = y[pos];
+      const double c = std::cosh(y_val);
+      const double th = std::tanh(y_val);
+      const double e = std::exp(-acc);
+      tanh_y[pos] = th;
+      d_own[pos] = (1.0 / (c * c)) * e;
+      L(row, col) = th * e;
+      acc += constraint_double::log_cosh_double(y_val);
     }
-    for (int64_t t = 0; t < pull; ++t) {
-      const int64_t e = i + t, cell = i * K + t;
-      const double temp = z[position + t];
-      factor[cell] = 1.0 - temp * temp;
-      acc[e] = acc[e] * factor[cell];
-    }
+    L(row, row) = std::exp(-acc);
   }
-  L(K - 1, K - 1) = std::sqrt(acc[K - 2]);
 
   Eigen::Map<Eigen::MatrixXd> L_adj =
       lower_tri_self_transpose_bwd(arena, L, seed, K);
-  for (int64_t e = 0; e < K - 1; ++e) z_adj[e] += L_adj(e + 1, 0);
-
-  // read_corr_L(CPCs, K), reversed. acc_adj holds the adjoint of the latest
-  // var of each acc entry.
-  double* acc_adj = arena->alloc_zero<double>(static_cast<size_t>(K - 1));
-  const auto sqrt_reverse = [](double& target, double value, double adj) {
-    if (value != 0.0) target += adj / (2.0 * value);
-  };
-  sqrt_reverse(acc_adj[K - 2], L(K - 1, K - 1), 0.0 + L_adj(K - 1, K - 1));
-  for (int64_t i = K - 2; i >= 1; --i) {
-    const int64_t n = K - 1 - i;
-    const int64_t pos = first[i];
-    // acc.tail(n) *= 1 - temp.square()
-    for (int64_t t = n - 1; t >= 0; --t) {
-      const int64_t e = i + t, cell = i * K + t;
-      const double m_adj = acc_adj[e];
-      const double d_adj = 0.0 + acc_before[cell] * m_adj;
-      acc_adj[e] = 0.0 + factor[cell] * m_adj;
-      const double sq_adj = 0.0 - d_adj;
-      const double temp = z[pos + t];
-      z_adj[pos + t] += temp * sq_adj;
-      z_adj[pos + t] += temp * sq_adj;
-    }
-    // L.col(i).tail(n) = temp * acc.tail(n).sqrt()
-    for (int64_t t = n - 1; t >= 0; --t) {
-      const int64_t e = i + t, cell = i * K + t;
-      const double l_adj = 0.0 + L_adj(i + 1 + t, i);
-      z_adj[pos + t] += root[cell] * l_adj;
-      const double root_adj = 0.0 + z[pos + t] * l_adj;
-      sqrt_reverse(acc_adj[e], root[cell], root_adj);
-    }
-    // L(i, i) = sqrt(acc(i - 1))
-    sqrt_reverse(acc_adj[i - 1], L(i, i), 0.0 + L_adj(i, i));
-  }
-  // acc.tail(K - 1) = 1 - temp.square()
-  for (int64_t e = K - 2; e >= 0; --e) {
-    const double sq_adj = 0.0 - acc_adj[e];
-    z_adj[e] += z[e] * sq_adj;
-    z_adj[e] += z[e] * sq_adj;
-  }
-
-  // read_corr_L's Jacobian: log_prob += 0.5 * sum over all but the last CPC
-  // of (K - k - 1) * log1m(square(CPC)).
-  const auto add_log1m_sq = [&](int64_t p, double log_adj) {
-    const double sq_adj = 0.0 + log_adj / (z[p] * z[p] - 1.0);
-    z_adj[p] += sq_adj * 2.0 * z[p];
-  };
-  if (K > 2) {
-    const double acc_lp_adj = 0.0 + (0.0 + lp_adj) * 0.5;
-    int64_t pos = raw - 2;
-    for (int64_t k = K - 2; k >= 1; --k) {
-      for (int64_t i = K; i >= k + 1; --i, --pos) {
-        const int64_t f = K - k - 1;
-        const double term_adj = 0.0 + acc_lp_adj;
-        add_log1m_sq(pos, f == 1 ? term_adj : 0.0 + term_adj * (double)f);
-      }
+  for (int64_t row = 1; row < K; ++row) {
+    double running_sum = L_adj(row, row) * L(row, row);
+    for (int64_t col = row - 1; col >= 0; --col) {
+      const int64_t pos = col_pos(row, col);
+      const double adj_rc = L_adj(row, col);
+      y_adj[pos] += adj_rc * d_own[pos] - tanh_y[pos] * running_sum;
+      running_sum += adj_rc * L(row, col);
     }
   }
-
-  // corr_constrain: lp += sum(log1m(square(tanh(y)))), then tanh.
-  double* y_adj = ctx.in_adj[0].data + b * raw;
-  const double log_adj = 0.0 + (0.0 + lp_adj);
-  for (int64_t i = raw - 1; i >= 0; --i) add_log1m_sq(i, log_adj);
-  for (int64_t i = raw - 1; i >= 0; --i) {
-    const double c = std::cosh(y[i]);
-    y_adj[i] += 0.0 + z_adj[i] / (c * c);
+  for (int64_t col = 0; col < K - 1; ++col) {
+    const double coeff = static_cast<double>(K - col);
+    for (int64_t row = col + 1; row < K; ++row) {
+      const int64_t pos = col_pos(row, col);
+      y_adj[pos] -= lp_adj * coeff * tanh_y[pos];
+    }
   }
 }
 
-// Reverse the pinned scalar-var primitive sequence, retaining each prefix
-// instead of reconstructing it from rounded output squares. A square root
-// of zero passes no adjoint back, as rev sqrt skips it.
+// Reverse pass of cancellation-free cholesky_corr_constrain (PR #3452).
 void cholesky_corr_bwd_batch(KernelCtx& ctx, int64_t b, int64_t raw,
                              int64_t inner_con) {
   const int size = ctx.idata[2];
-  const double* z = ctx.scratch + 1 + b * (3 * raw + size);
-  const double* prefix = z + raw;
-  const double* root = prefix + raw;
-  const double* diagonal = root + raw;
+  const double* tanh_y = ctx.scratch + 1 + b * (3 * raw + size);
+  const double* d_own = tanh_y + raw;
+  const double* out = ctx.out.data + b * inner_con;
   const double* seed = ctx.out_adj_vec.data + b * inner_con;
-  const double* y = ctx.in[0].data + b * raw;
   double* adjoint = ctx.in_adj[0].data + b * raw;
   const double lp_adj = 0.0 + ctx.out2_adj;
-  const auto scatter = [&](int64_t k, double z_adj) {
-    // corr_constrain's log1m(square(z)) contribution runs after the
-    // Cholesky arithmetic, followed by scalar tanh's cosh-based derivative.
-    const double square_adj = 0.0 + lp_adj / (z[k] * z[k] - 1.0);
-    z_adj += square_adj * 2.0 * z[k];
-    const double c = std::cosh(y[k]);
-    adjoint[k] += 0.0 + z_adj / (c * c);
-  };
-  const auto sqrt_adj = [](double value, double adj) {
-    return value != 0.0 ? 0.0 + adj / (2.0 * value) : 0.0;
-  };
-  int64_t k = raw;
-  for (int i = size - 1; i > 0; --i) {
-    const double diagonal_adj = 0.0 + seed[i * size + i];
-    const double difference_adj = sqrt_adj(diagonal[i], diagonal_adj);
-    double sum_adj = 0.0 - difference_adj;
-    for (int j = i - 1; j > 0; --j) {
-      --k;
-      const double x = z[k] * root[k];
-      // sum_next = sum_previous + square(x): both edges accumulate
-      // into fresh zero adjoints before the multiply/sqrt/log1m reverse.
-      const double square_adj = 0.0 + sum_adj;
-      double previous_adj = 0.0 + sum_adj;
-      double x_adj = 0.0 + seed[j * size + i];
-      x_adj += square_adj * 2.0 * x;
-      const double z_adj = 0.0 + x_adj * root[k];
-      const double root_adj = 0.0 + x_adj * z[k];
-      const double difference_adj = sqrt_adj(root[k], root_adj);
-      previous_adj -= difference_adj;
-      const double log_adj = 0.0 + lp_adj * 0.5;
-      previous_adj += log_adj / (prefix[k] - 1.0);
-      sum_adj = previous_adj;
-      scatter(k, z_adj);
+  for (int row = 1; row < size; ++row) {
+    double running_sum = seed[row * size + row] * out[row * size + row];
+    const double row_d = static_cast<double>(row);
+    for (int col = row - 1; col >= 0; --col) {
+      const int64_t pos = (row * (row - 1)) / 2 + col;
+      const double adj_rc = seed[col * size + row];
+      adjoint[pos] += adj_rc * d_own[pos] - tanh_y[pos] * running_sum;
+      adjoint[pos] -=
+          lp_adj * (row_d + 1.0 - static_cast<double>(col)) * tanh_y[pos];
+      running_sum += adj_rc * out[col * size + row];
     }
-    --k;
-    double z_adj = 0.0 + seed[i];
-    z_adj += sum_adj * 2.0 * z[k];
-    scatter(k, z_adj);
   }
 }
 

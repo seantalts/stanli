@@ -1352,7 +1352,13 @@ void multinomials() {
   errors("neg count", kMultinomialLogit, {A({1, -1, 2}), V(logits3)});
   VecD bad_logit = logits3;
   bad_logit(1) = kInf;
-  errors("logit inf", kMultinomialLogit, {A({1, 2, 3}), V(bad_logit)});
+  // Stan Math v2.41 allows +/-inf in the double (data) overload while still
+  // rejecting non-finite logits in autodiff (var); .stanfunctions cannot
+  // overload on data vs var, so keep check_finite_vector for safety and
+  // verify parameter (mask=1) rejection matches upstream.
+  for (bool propto : {false, true})
+    compare("logit inf", kMultinomialLogit, {A({1, 2, 3}), V(bad_logit)}, 1,
+            propto);
   // Logits near 1e8: Stan Math adds n_i * (beta_i - log_sum_exp(beta)).
   // dot(n, beta) - sum(n) * log_sum_exp(beta) differs from that by 3e-9 to
   // 2e-8 relative here, which the comparison's 1e-12 would catch.
@@ -1406,7 +1412,9 @@ void categoricals() {
   errors("outcome 4", kCategoricalLogit, {A({1, 4}), V(logits3)});
   VecD bad_logit = logits3;
   bad_logit(1) = kInf;
-  errors("logit inf", kCategoricalLogit, {A({1, 2}), V(bad_logit)});
+  for (bool propto : {false, true})
+    compare("logit inf", kCategoricalLogit, {A({1, 2}), V(bad_logit)}, 1,
+            propto);
 }
 
 // ordered_logistic and ordered_probit with an array of cutpoint vectors,

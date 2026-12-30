@@ -1019,39 +1019,60 @@ static void test_rp_cat_logit_parity() {
     }
     expect_true("rp_cat_logit rejects malformed outcome", rejected);
   }
-  // Data-only propto calls (without kCategoricalArgAutodiff) must still
-  // validate outcome bounds and finite logits before returning 0.0.
+  // Stan Math v2.41 allows +/-inf in data-only categorical_logit_lpmf
+  // (rejecting NaN and all -inf), while autodiff args must stay finite.
   {
-    const auto run_propto = [&](double outcome, double* arg, int len) {
+    const auto run_propto = [&](double outcome, double* arg, int len,
+                                uint8_t extra = 0) {
       double out = -1.0;
       KernelCtx ctx{};
       ctx.n_in = 2;
       ctx.in[0] = Desc{&outcome, 1};
       ctx.in[1] = Desc{arg, len};
       ctx.out = Desc{&out, 1};
-      ctx.variant =
-          kCategoricalScalarOutcome | kCategoricalLogit | kCategoricalPropto;
+      ctx.variant = kCategoricalScalarOutcome | kCategoricalLogit |
+                    kCategoricalPropto | extra;
       kernel->forward(ctx);
       return out;
     };
     double valid_logits[2] = {0.25, -0.5};
     double inf_logits[2] = {0.25, std::numeric_limits<double>::infinity()};
+    double nan_logits[2] = {0.25, std::numeric_limits<double>::quiet_NaN()};
+    double all_neginf[2] = {-std::numeric_limits<double>::infinity(),
+                            -std::numeric_limits<double>::infinity()};
     expect_eq("categorical logit propto valid returns 0",
               run_propto(2.0, valid_logits, 2), 0.0);
-    bool threw_oob = false, threw_inf = false;
+    expect_eq("categorical logit data propto accepts +inf logit",
+              run_propto(1.0, inf_logits, 2), 0.0);
+    bool threw_oob = false, threw_nan = false, threw_all_neginf = false,
+         threw_ad_inf = false;
     try {
       (void)run_propto(3.0, valid_logits, 2);
     } catch (const std::domain_error&) {
       threw_oob = true;
     }
     try {
-      (void)run_propto(1.0, inf_logits, 2);
+      (void)run_propto(1.0, nan_logits, 2);
     } catch (const std::domain_error&) {
-      threw_inf = true;
+      threw_nan = true;
+    }
+    try {
+      (void)run_propto(1.0, all_neginf, 2);
+    } catch (const std::domain_error&) {
+      threw_all_neginf = true;
+    }
+    try {
+      (void)run_propto(1.0, inf_logits, 2, kCategoricalArgAutodiff);
+    } catch (const std::domain_error&) {
+      threw_ad_inf = true;
     }
     expect_true("categorical logit propto rejects out-of-support outcome",
                 threw_oob);
-    expect_true("categorical logit propto rejects non-finite logit", threw_inf);
+    expect_true("categorical logit data propto rejects NaN logit", threw_nan);
+    expect_true("categorical logit data propto rejects all -inf logits",
+                threw_all_neginf);
+    expect_true("categorical logit autodiff propto rejects non-finite logit",
+                threw_ad_inf);
   }
 }
 

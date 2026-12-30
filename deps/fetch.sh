@@ -21,23 +21,6 @@ fetch math https://github.com/stan-dev/math.git "$MATH_SHA" stan lib
 fetch stan https://github.com/stan-dev/stan.git "$STAN_SHA" src/stan lib/rapidjson_1.1.0
 fetch fmt https://github.com/fmtlib/fmt.git "$FMT_SHA" include
 
-# The adjoint ODE's backward quadrature callback accumulates into the CVODES
-# output vector without assigning it first, so it inherits whatever the
-# vector held: uninitialized memory on the first call, the previous step's
-# correction after that.
-git -C math apply <<'EOF'
---- a/stan/math/rev/functor/cvodes_integrator_adjoint.hpp
-+++ b/stan/math/rev/functor/cvodes_integrator_adjoint.hpp
-@@ -641,6 +641,7 @@ class cvodes_integrator_adjoint_vari : public vari_base {
-                      f_y_t_vars.size(), "states", N_);
-     f_y_t_vars.adj() = -Eigen::Map<Eigen::VectorXd>(NV_DATA_S(yB), N_);
-     grad();
-+    Eigen::Map<Eigen::VectorXd>(NV_DATA_S(qBdot), num_args_vars_).setZero();
-     math::apply(
-         [&qBdot](auto&&... args) {
-           accumulate_adjoints(NV_DATA_S(qBdot), args...);
-EOF
-
 # grad() reloads the thread-local stack pointer after every virtual chain()
 # call. In a Linux shared library each reload is a TLS lookup. Load it once.
 git -C math apply <<'EOF'

@@ -277,8 +277,10 @@ class TimingTests(unittest.TestCase):
 
     def test_published_gates(self):
         self.assertEqual((gate("some_model").limit, gate("some_model").lp_only), (1e-9, False))
+        self.assertEqual((gate("stanguide_ode_adjoint").limit,
+                          gate("stanguide_ode_adjoint").lp_only), (1e-9, False))
+        self.assertNotIn("stanguide_ode_adjoint", GATES)
         for model, limit, lp_only in (("kronecker_gp", 1e-9, True),
-                                      ("stanguide_ode_adjoint", 1e-9, True),
                                       ("examplemodels_gp_fit_multi_output", 3e-7, True),
                                       ("nn_rbm1bJ100", 1e-8, False)):
             with self.subTest(model):

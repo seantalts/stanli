@@ -132,6 +132,11 @@ class ExtremeExecutorModel {
                        std::ostream* = nullptr) const {
     throw std::runtime_error("unexpected constrained init");
   }
+  void unconstrain_array(const std::vector<double>& params_constrained_r,
+                         std::vector<double>& params_r,
+                         std::ostream* = nullptr) const {
+    params_r.assign(params_constrained_r.begin(), params_constrained_r.end());
+  }
 
  private:
   Executor* ex_;

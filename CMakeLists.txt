@@ -385,6 +385,7 @@ include(cmake/StanliSources.cmake)
 # CmdStan compiles, minus the profiler and the Fortran shims. Built once
 # into a static library and linked into both stanli targets.
 file(GLOB SUNDIALS_SRC
+  ${_sundials}/src/arkode/*.c
   ${_sundials}/src/cvodes/*.c
   ${_sundials}/src/idas/*.c
   ${_sundials}/src/kinsol/*.c

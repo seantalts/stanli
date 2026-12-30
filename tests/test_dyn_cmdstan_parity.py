@@ -29,6 +29,7 @@ sys.path.insert(0, str(REPO / "tools"))
 
 import check_status  # noqa: E402
 import cmdstan_ref  # noqa: E402
+import toolchain  # noqa: E402
 
 FIXTURES_DIR = REPO / "tests" / "fixtures" / "dyn_e2e"
 REGRESSIONS_DIR = REPO / "tests" / "regressions"
@@ -236,10 +237,17 @@ def record_refs(fixtures_dir: pathlib.Path, out_path: pathlib.Path,
             print(f"    detail: {entry.get('error', '')[:200]}")
             bad += 1
 
+    pins = toolchain.pins()
     payload = {
         "schema": 1,
         "points": list(points),
         "ref_driver_sha256": cmdstan_ref.driver_digest(driver)[:16],
+        "recorded": {
+            "cmdstan": pins["CMDSTAN_SHA"],
+            "stan": pins["STAN_SHA"],
+            "math": pins["MATH_SHA"],
+            "stanc3": pins["STANC3_UPSTREAM_SHA"],
+        },
         "models": models,
     }
     out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -254,6 +262,21 @@ def replay_refs(fixtures_dir: pathlib.Path, refs_path: pathlib.Path,
     if not check_bin.is_file():
         raise SystemExit(f"stanli_check not found: {check_bin}")
     refs = json.loads(refs_path.read_text(encoding="utf-8"))
+    recorded = refs.get("recorded")
+    if isinstance(recorded, dict):
+        pins = toolchain.pins()
+        pin_map = (
+            ("cmdstan", "CMDSTAN_SHA"),
+            ("stan", "STAN_SHA"),
+            ("math", "MATH_SHA"),
+            ("stanc3", "STANC3_UPSTREAM_SHA"),
+        )
+        for key, pin_key in pin_map:
+            if recorded.get(key) and recorded[key] != pins[pin_key]:
+                raise SystemExit(
+                    f"{refs_path}: recorded against {key} {recorded[key][:12]}, "
+                    f"deps/pins.env pins {pins[pin_key][:12]}; re-run --record"
+                )
     models_ref = refs["models"]
     points = refs.get("points", list(DEFAULT_POINTS))
     pt_arg = ",".join(map(str, points))

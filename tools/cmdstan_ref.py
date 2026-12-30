@@ -71,7 +71,7 @@ def link_prebuilt_exe(model_o, driver_o, link_tail, exe, *, run=_plain):
     return res
 
 
-SUNDIALS_LIBS = ("cvodes", "idas", "kinsol", "nvecserial")
+SUNDIALS_LIBS = ("arkode", "cvodes", "idas", "kinsol", "nvecserial")
 
 
 def includes(cs):
