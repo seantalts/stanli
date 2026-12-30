@@ -1925,7 +1925,7 @@ set(STANLI_TESTS
   test_sum_accuracy
   test_lower
   test_lower_views
-  test_native_matrix_pullbacks test_bounded_linalg test_lyapunov
+  test_native_matrix_pullbacks test_lyapunov
   test_novar_p1
   test_data test_e2e test_sampling
   test_ode_prog test_stanlir_program_conformance test_fixed_nvector
@@ -2723,6 +2723,9 @@ if(Python3_Interpreter_FOUND)
                      --stanli-run $<TARGET_FILE:stanli_run>
              WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   endif()
+  add_test(NAME test_dyn_retirement
+           COMMAND ${Python3_EXECUTABLE} tests/test_dyn_retirement.py
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Friendly local entry points. These deliberately invoke CTest rather than
   # duplicating discovery in a shell script, so a developer runs exactly the
   # same per-file tests and labels as CI. STANLI_LIT_JOBS is a cache setting
@@ -2962,7 +2965,7 @@ set(STANLI_SAN_PR_TESTS
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
   test_stdlib_gp test_stdlib_gp_jit
   test_cf_matrix test_bounded_containers test_bounded_metamorphic
-  test_solver_runtime test_bounded_linalg
+  test_solver_runtime
   test_novar_p3 test_quadrature test_jit_unload
   test_lyapunov test_ablate_pass)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)

@@ -140,7 +140,6 @@ const std::set<std::string>& expected_refusals() {
       "bounded_local_mat__crossprod",
       "linalg__diag_pre_mul",
       "linalg__crossprod",
-      "unary__diag_matrix",
       "suspect__trace_bmat",
   };
   return kRefused;
@@ -164,11 +163,11 @@ std::string refusal_token_for(const std::string& id) {
   if (id.find("reduce_sum") != std::string::npos)
     return "dynamic container reached static-only lowering path";
   if (id.find("categorical_logit") != std::string::npos)
-    return "dynamic container reached static-only lowering path";
+    return "unsupported dynamic density call";
   if (id.find("ordered_logistic") != std::string::npos)
-    return "dynamic container reached static-only lowering path";
+    return "unsupported dynamic density call";
   if (id.find("student_t_cdf") != std::string::npos)
-    return "dynamic container reached static-only lowering path";
+    return "unsupported dynamic density call";
   if (id.find("diff_cap") != std::string::npos ||
       id.find("diff_mat_stride") != std::string::npos)
     return "conditional arms of different logical views";
