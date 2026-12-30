@@ -103,9 +103,11 @@ void compare(const std::string& name, const std::string& what, double got,
         (std::isinf(got) && std::isinf(want) &&
          std::signbit(got) == std::signbit(want)))
       return;
-    const double tol =
-        std::max(1e-13, 1e-12 * std::max(std::fabs(got), std::fabs(want)));
-    if (std::fabs(got - want) <= tol) return;
+    if (std::isfinite(got) && std::isfinite(want)) {
+      const double tol =
+          std::max(1e-13, 1e-12 * std::max(std::fabs(got), std::fabs(want)));
+      if (std::fabs(got - want) <= tol) return;
+    }
   }
   if (d > budget_of(name)) {
     ++failures;

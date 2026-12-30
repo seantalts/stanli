@@ -185,6 +185,16 @@ void check_cholesky_reverse(int size, int batches, double magnitude,
     if (std::isinf(got) && std::isinf(want) &&
         std::signbit(got) == std::signbit(want))
       return;
+    if (!std::isfinite(got) || !std::isfinite(want)) {
+      ++failures;
+      if (failures < 25)
+        std::printf(
+            "FAIL chol size=%d batches=%d magnitude=%g jac=%g seed=%g %s %.17g "
+            "!= %.17g (nonfinite mismatch)\n",
+            size, batches, magnitude, jacobian_seed, value_seed, what.c_str(),
+            got, want);
+      return;
+    }
     const double tol =
         std::max(1e-13, 1e-12 * std::max(std::fabs(got), std::fabs(want)));
     if (!(std::fabs(got - want) <= tol)) {
