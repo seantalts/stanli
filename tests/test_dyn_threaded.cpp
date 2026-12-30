@@ -3,6 +3,7 @@
 // own InterpRunner / DynStoragePool, synchronized via barriers, with distinct
 // per-worker shapes, failure injection on one worker, and subsequent reuse.
 #include "dyn_test_support.hpp"
+#include <stanli/stanlir_jit_runner.hpp>
 
 #include <atomic>
 #include <condition_variable>
@@ -43,6 +44,7 @@ struct SharedModel {
   Module m;
   uint32_t fn = 0;
   AdResult ad;
+  std::shared_ptr<const JitRunner> jit;
 
   explicit SharedModel(EvidenceReporter& rep) {
     Builder b(m);
@@ -70,12 +72,26 @@ struct SharedModel {
         });
     b.target_add(acc[0]);
     ad = stanli_dyn_test::prepare_ad(rep, m, fn);
+    if (jit_available()) {
+      JitEntries je;
+      if (ad.fwdbwd_fn != kNone) {
+        je.fwd = ad.fwdbwd_fn;
+      } else {
+        je.fwd = ad.fwd_fn;
+        je.bwd = ad.bwd_fn;
+      }
+      JitPolicy jp;
+      jp.mode = JitMode::Force;
+      jit = JitRunner::compile(m, je, jp, "dyn_threaded");
+      rep.record_check(jit && jit->compiled() && jit->fallback().empty(),
+                       "dyn_threaded jit compiled (fallback==0)");
+    }
   }
 };
 
 void run_workers(EvidenceReporter& rep, const SharedModel& sm, size_t n_threads,
-                 const std::string& case_id) {
-  rep.begin_case(case_id, "interp-mt");
+                 const std::string& case_id, bool use_jit = false) {
+  rep.begin_case(case_id, use_jit ? "jit-mt" : "interp-mt");
   Barrier bar(n_threads);
   std::atomic<int> ok_checks{0};
   std::atomic<int> failures{0};
@@ -86,6 +102,7 @@ void run_workers(EvidenceReporter& rep, const SharedModel& sm, size_t n_threads,
     threads.emplace_back([&, tid] {
       try {
         InterpRunner r(sm.m, sm.ad, sm.fn);
+        if (use_jit && sm.jit) r.set_jit(sm.jit);
         bar.wait();
 
         const double n = static_cast<double>(3 + tid * 5);
@@ -163,6 +180,11 @@ int main() {
   run_workers(rep, sm, 1, "p1.threaded.1w");
   run_workers(rep, sm, 2, "p1.threaded.2w");
   run_workers(rep, sm, 8, "p1.threaded.8w");
+  if (sm.jit && sm.jit->compiled()) {
+    run_workers(rep, sm, 1, "p2.threaded.jit.1w", true);
+    run_workers(rep, sm, 2, "p2.threaded.jit.2w", true);
+    run_workers(rep, sm, 8, "p2.threaded.jit.8w", true);
+  }
   const bool io_ok = rep.write_jsonl_if_requested();
   if (rep.total_failures() == 0 && io_ok) {
     std::printf("test_dyn_threaded: ALL PASSED\n");

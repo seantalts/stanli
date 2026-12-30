@@ -253,6 +253,17 @@ int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept {
   }
 }
 
+int32_t h_dyn_op(IrFrame* f, uint32_t fn_idx, uint32_t op_id) noexcept {
+  const Module& m = *static_cast<const Module*>(f->module);
+  return interpret_op(m, fn_idx, *f, OpId{op_id});
+}
+
+int32_t h_dyn_assign(IrFrame* f, const DynAssignSlot* s) noexcept {
+  const Module& m = *static_cast<const Module*>(f->module);
+  return interpret_assign_values(m, s->fn_idx, *f, s->src.data(), s->dst.data(),
+                                 s->src.size(), s->parallel != 0);
+}
+
 int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept {
   try {
     const Module& m = *static_cast<const Module*>(f->module);

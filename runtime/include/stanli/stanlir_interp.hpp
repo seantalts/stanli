@@ -28,6 +28,13 @@ int32_t interpret(const Module& m, uint32_t fn_idx, IrFrame& frame) noexcept;
 // Returns 0, or 1 with frame.exception set.
 int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
                      OpId oi) noexcept;
+// Deep-copies src[0..n) -> dst[0..n) with snapshot-before-write ownership
+// semantics matching DirectEval::assign_values() (for dynamic kDyn transfers).
+// Returns 0, or 1 with frame.exception set.
+int32_t interpret_assign_values(const Module& m, uint32_t fn_idx,
+                                IrFrame& frame, const ValueId* src,
+                                const ValueId* dst, size_t n,
+                                bool parallel) noexcept;
 
 class JitRunner;
 

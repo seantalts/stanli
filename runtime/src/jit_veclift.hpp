@@ -140,6 +140,14 @@ struct CopyParallelSlot {
   std::vector<CopyPair> pairs;
 };
 
+// Dynamic (kDyn) carried/parallel assignment metadata (uses assign_values()).
+struct DynAssignSlot {
+  uint32_t fn_idx = 0;
+  uint8_t parallel = 0;
+  std::vector<ValueId> src;
+  std::vector<ValueId> dst;
+};
+
 // Cold Print / Reject / FatalError op metadata.
 struct MessageSlot {
   int32_t kind = 0;  // 0: Print, 1: Reject, 2: FatalError
@@ -245,6 +253,7 @@ struct Code {
   std::vector<std::unique_ptr<AdjRuleSlot>> adj_rules;
   std::vector<std::unique_ptr<VElemSlot>> velems;
   std::vector<std::unique_ptr<CopyParallelSlot>> copy_parallels;
+  std::vector<std::unique_ptr<DynAssignSlot>> dyn_assigns;
   std::vector<std::unique_ptr<MessageSlot>> messages;
   std::vector<std::unique_ptr<InsertVecSlot>> insert_vecs;
   std::vector<std::unique_ptr<DensityBwdSlot>> density_bwds;
@@ -315,6 +324,8 @@ int32_t h_push_trip(IrFrame* f, int64_t t) noexcept;
 void h_copy(double* dst, const double* src, int64_t n) noexcept;
 void h_zero(double* dst, int64_t n) noexcept;
 int32_t h_copy_parallel(IrFrame* f, const CopyParallelSlot* s) noexcept;
+int32_t h_dyn_op(IrFrame* f, uint32_t fn_idx, uint32_t op_id) noexcept;
+int32_t h_dyn_assign(IrFrame* f, const DynAssignSlot* s) noexcept;
 int32_t h_message(IrFrame* f, const MessageSlot* s) noexcept;
 int32_t h_insert_vec(IrFrame* f, const InsertVecSlot* s) noexcept;
 

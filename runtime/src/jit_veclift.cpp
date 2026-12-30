@@ -398,10 +398,7 @@ Compiled compile(const Module& m,
     c.error = "unsupported target";
     return c;
   }
-  if (has_dyn_ir(m)) {
-    c.error = "dynamic containers fall back to interpreter in phase 1";
-    return c;
-  }
+  const bool module_has_dyn = has_dyn_ir(m);
   // Generated code addresses slots and adjoint cells with signed 32-bit
   // displacements from the frame's arrays. A frame whose byte offsets could
   // pass 2^31 (with room for a few vectors beyond a value's end) runs on the
@@ -421,7 +418,8 @@ Compiled compile(const Module& m,
     const bool has_state_stack =
         std::any_of(m.sites.begin(), m.sites.end(),
                     [](const KernelSite& s) { return s.state_stack; });
-    if (jacobian && !has_state_stack && want[0] != kNone && want[1] != kNone) {
+    if (jacobian && !has_state_stack && !module_has_dyn && want[0] != kNone &&
+        want[1] != kNone) {
       auto plan = std::make_unique<JacPlan>();
       const Function& fwd = m.functions[want[0]];
       const Function& bwd = m.functions[want[1]];
@@ -447,13 +445,17 @@ Compiled compile(const Module& m,
     for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
       if (skip[oi] != 2) continue;
       const Op op = m.op(OpId{oi});
+      if (m.types[m.out(op, 0).v].is_dyn()) {
+        skip[oi] = 0;
+        continue;
+      }
       const int64_t len = m.types[m.out(op, 0).v].size();
       if ((size_t)op.aux + (size_t)len > m.data_pool.size()) skip[oi] = 0;
     }
     for (uint32_t oi = 0; oi < (uint32_t)skip.size(); ++oi) {
       if (!skip[oi]) continue;
       const ValueId y = m.out(m.op(OpId{oi}), 0);
-      if (m.types[y.v].size() < 2) continue;
+      if (m.types[y.v].is_dyn() || m.types[y.v].size() < 2) continue;
       if (code->source.empty()) code->source.assign(m.types.size(), -1);
       code->source[y.v] = (int32_t)oi;
     }
@@ -628,7 +630,8 @@ Emitter::Emitter(const Module& m, uint32_t fn_idx, Code& code, Stats& st,
     if (skip_[oi] != 1) continue;
     const Op op = m.op(OpId{oi});
     const ValueId y = m.out(op, 0);
-    if (m.types[y.v].size() == 1) fn_consts_.vals.emplace(y.v, m.pool[op.aux]);
+    if (!m.types[y.v].is_dyn() && m.types[y.v].size() == 1)
+      fn_consts_.vals.emplace(y.v, m.pool[op.aux]);
   }
   collect_table_reads();
   build_alias_ranges();
@@ -645,6 +648,7 @@ void Emitter::collect_table_reads() {
     if (skip_[oi] != 1) continue;
     const Op op = m_.op(OpId{oi});
     const ValueId y = m_.out(op, 0);
+    if (m_.types[y.v].is_dyn()) continue;
     const int64_t n = m_.types[y.v].size();
     int64_t lo = INT32_MAX, hi = INT32_MIN;
     bool ok = n >= 1;
@@ -683,7 +687,8 @@ void Emitter::collect_table_reads() {
     if (op.kind == OpKind::Extract && op.n_in == 2 && op.n_out == 1) {
       const ValueId y = m_.out(op, 0);
       const uint32_t tv = m_.in(op, 0).v;
-      if (is_table[tv] && m_.types[y.v].size() == 1) {
+      if (is_table[tv] && !m_.types[y.v].is_dyn() &&
+          m_.types[y.v].size() == 1) {
         if (!is_found[y.v]) {
           is_found[y.v] = 1;
           found[y.v] = tables[tv];
@@ -701,13 +706,14 @@ void Emitter::collect_table_reads() {
   // only then does its slot hold one of its tables' elements at every read.
   std::vector<std::pair<int64_t, int64_t>> by_start;
   for (uint32_t v = 0; v < (uint32_t)nv; ++v)
-    if (m_.types[v].size() > 0)
+    if (m_.types[v].storage_doubles() > 0)
       by_start.emplace_back(m_.val_offset[v], (int64_t)v);
   std::sort(by_start.begin(), by_start.end());
   int64_t reach = INT64_MIN;
   for (size_t i = 0; i < by_start.size(); ++i) {
     const uint32_t v = (uint32_t)by_start[i].second;
-    const int64_t off = by_start[i].first, end = off + m_.types[v].size();
+    const int64_t off = by_start[i].first,
+                  end = off + m_.types[v].storage_doubles();
     if (off < reach || (i + 1 < by_start.size() && by_start[i + 1].first < end))
       bad[v] = 1;
     reach = std::max(reach, end);
@@ -799,7 +805,7 @@ void walk_region_ops(const Module& m, RegionId root, Fn&& fn) {
 void Emitter::build_alias_ranges() {
   std::vector<std::pair<int64_t, int64_t>> r;
   for (size_t v = 0; v < m_.types.size() && v < m_.val_offset.size(); ++v) {
-    const int64_t n = m_.types[v].size();
+    const int64_t n = m_.types[v].storage_doubles();
     if (n >= 2) r.push_back({m_.val_offset[v], m_.val_offset[v] + n});
   }
   vals_multi_ = merge_runs(std::move(r));
@@ -925,7 +931,8 @@ void Emitter::build_defer() {
   defer_.ok.assign(nv, 0);
   for (size_t v = 0; v < nv; ++v)
     defer_.ok[v] = !code_.defer_shared[v] && def[v] >= 0 &&
-                   defer_.readers[v] > 0 && m_.types[v].size() == 1;
+                   defer_.readers[v] > 0 && !m_.types[v].is_dyn() &&
+                   m_.types[v].size() == 1;
 }
 
 void Emitter::read_by(const Op& op) {
@@ -1024,6 +1031,10 @@ void Emitter::store_key(int64_t key, Value v) {
 }
 
 Value Emitter::get(ValueId v, int64_t k) {
+  if (is_dyn(v)) {
+    fail("kDyn value accessed as F64 register");
+    return cf(0.0);
+  }
   if (L(v) == 1) {
     const auto c = fn_consts_.vals.find(v.v);
     if (c != fn_consts_.vals.end()) return cf(c->second);
@@ -1037,6 +1048,7 @@ Value Emitter::get(ValueId v, int64_t k) {
 }
 
 bool Emitter::get_exact_int(ValueId v, int64_t k, Value* i) {
+  if (is_dyn(v)) return false;
   if (L(v) == 1) {
     for (const LoopIv& iv : loop_ivs_)
       if (iv.v == v.v && iv.known && iv.lo >= INT32_MIN && iv.hi <= INT32_MAX) {
@@ -1079,6 +1091,10 @@ Value Emitter::geti(ValueId v, int64_t k) {
 }
 
 void Emitter::put(ValueId v, int64_t k, Value x, Value iv, bool exact) {
+  if (is_dyn(v)) {
+    fail("kDyn value stored as F64 register");
+    return;
+  }
   const int64_t slot = voff(v) + k;
   env_[slot] = Ent{x, iv, iv.valid() && exact, true, L(v) == 1 ? v.v : kNone};
 }
@@ -1283,7 +1299,7 @@ void Emitter::scan_region(RegionId r, RegionInfo& ri,
     if (wrote_buf_[v.v]) return;
     wrote_buf_[v.v] = 1;
     wrote_touched_.push_back(v.v);
-    for (int64_t k = 0; k < L(v); ++k) ri.writes.push_back(voff(v) + k);
+    for (int64_t k = 0; k < slot_len(v); ++k) ri.writes.push_back(voff(v) + k);
   };
   for (ValueId a : reg.args) {
     mark_def(a.v);
@@ -1297,13 +1313,14 @@ void Emitter::scan_region(RegionId r, RegionInfo& ri,
         continue;
       read_buf_[v.v] = 1;
       read_touched_.push_back(v.v);
-      for (int64_t j = 0; j < L(v); ++j)
+      for (int64_t j = 0; j < slot_len(v); ++j)
         ri.reads_outside.push_back(voff(v) + j);
     }
     for (int k = 0; k < op.n_out; ++k) {
       mark_def(out(op, k).v);
       write_val(out(op, k));
     }
+    if (is_dyn_op(op.kind) || op_has_dyn(op)) ri.helper = true;
     switch (op.kind) {
       case OpKind::TargetAdd:
         ri.writes.push_back(kKeyLp);
@@ -1429,7 +1446,7 @@ std::vector<int64_t> Emitter::loop_keys(const std::vector<RegionId>& body,
 std::vector<int64_t> Emitter::int_keys(const ValueId* vs, size_t n) const {
   std::vector<int64_t> keys;
   for (size_t k = 0; k < n; ++k)
-    if (L(vs[k]) == 1 && m_.type(vs[k]).elem == Elem::I32)
+    if (!is_dyn(vs[k]) && L(vs[k]) == 1 && m_.type(vs[k]).elem == Elem::I32)
       keys.push_back(voff(vs[k]));
   sort_unique(keys);
   return keys;
@@ -1531,7 +1548,33 @@ Value Emitter::truth01(ValueId v) {
   return flag(flag, i.id, 3) ? i : b().cmp(mj::Cond::Ne, i, ci32(0));
 }
 
+bool Emitter::emit_dyn_assign(const ValueId* src, const ValueId* dst, size_t n,
+                              bool parallel) {
+  for (size_t k = 0; k < n; ++k) {
+    flush_range(voff(src[k]), voff(src[k]) + slot_len(src[k]));
+    flush_range(voff(dst[k]), voff(dst[k]) + slot_len(dst[k]));
+  }
+  auto slot = std::make_unique<DynAssignSlot>();
+  slot->fn_idx = fn_idx_;
+  slot->parallel = parallel ? 1 : 0;
+  slot->src.assign(src, src + n);
+  slot->dst.assign(dst, dst + n);
+  const Value rc = b().call((const void*)&h_dyn_assign,
+                            mj::sig_of(&h_dyn_assign), {F_, ptr(slot.get())});
+  code_.dyn_assigns.push_back(std::move(slot));
+  check_rc(rc);
+  for (size_t k = 0; k < n; ++k)
+    forget_range(voff(dst[k]), voff(dst[k]) + slot_len(dst[k]));
+  return true;
+}
+
 void Emitter::copy_values(const ValueId* src, const ValueId* dst, size_t n) {
+  for (size_t k = 0; k < n; ++k) {
+    if (is_dyn(src[k]) || is_dyn(dst[k])) {
+      emit_dyn_assign(src, dst, n, false);
+      return;
+    }
+  }
   for (size_t k = 0; k < n; ++k) {
     const int64_t len = L(dst[k]);
     if (voff(src[k]) == voff(dst[k])) continue;
@@ -1574,6 +1617,12 @@ bool Emitter::sequential_ok(const ValueId* src, const ValueId* dst,
 // longer overlapping values go through h_copy_parallel.
 void Emitter::copy_values_parallel(const ValueId* src, const ValueId* dst,
                                    size_t n) {
+  for (size_t k = 0; k < n; ++k) {
+    if (is_dyn(src[k]) || is_dyn(dst[k])) {
+      emit_dyn_assign(src, dst, n, true);
+      return;
+    }
+  }
   if (sequential_ok(src, dst, n)) {
     copy_values(src, dst, n);
     return;
@@ -1795,7 +1844,8 @@ bool Emitter::lower_while(const Op& op, int depth) {
   if (nb > 0) copy_values_parallel(init, before.args.data(), nb);
   std::vector<int64_t> must;
   for (size_t k = 0; k < nb; ++k)
-    if (L(before.args[k]) == 1) must.push_back(voff(before.args[k]));
+    if (!is_dyn(before.args[k]) && L(before.args[k]) == 1)
+      must.push_back(voff(before.args[k]));
   const std::vector<int64_t> keys =
       loop_keys({op.region_id(0), op.region_id(1)}, must);
   const std::vector<int64_t> ints = int_keys(before.args.data(), nb);
@@ -1848,7 +1898,8 @@ void Emitter::plain_loop(const Op& op, int depth, Value from, Value end) {
   const ValueId* carried = body.args.data() + 1;
   std::vector<int64_t> must;
   for (size_t k = 0; k < n_carried; ++k)
-    if (L(carried[k]) == 1) must.push_back(voff(carried[k]));
+    if (!is_dyn(carried[k]) && L(carried[k]) == 1)
+      must.push_back(voff(carried[k]));
   // The loop variable is set at the top of each trip; its old value is dead.
   const int64_t s = voff(body.args[0]);
   if (auto it = env_.find(s); it != env_.end()) {
@@ -1963,7 +2014,8 @@ bool Emitter::unroll_fits(const Op& op, int64_t n) const {
 bool Emitter::lower_unrolled_for(const Op& op, int depth) {
   int64_t lo = 0, hi = 0;
   if (op.n_regions != 1 || (op.law & kForReverse) ||
-      !const_bounds(fn_consts_, m_, op, lo, hi))
+      !const_bounds(fn_consts_, m_, op, lo, hi) ||
+      region_touches_dyn(op.region_id(0)))
     return false;
   // As the VM's ForFwdInit: the counter runs from (int64)lo for max(0, hi - lo
   // + 1) trips.
@@ -2044,6 +2096,7 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
       !(op.law & kLoopPushTrip) && op.n_out == 0 && op.n_regions == 1;
   const bool block_ok =
       plain_shape && (op.law & kForBlock) &&
+      !region_touches_dyn(op.region_id(0)) &&
       find_or_plan_block_loop(m_, fn_, oi, op, block_plans_).eligible;
   if (block_ok && !no_block_ && lower_block_for(oi, op, depth)) return true;
   if (block_ok && (op.law & kForChunkReduce)) {
@@ -2075,6 +2128,26 @@ bool Emitter::lower_for(OpId oi, const Op& op, int depth) {
 // The walker
 // ===========================================================================
 
+bool Emitter::region_touches_dyn(RegionId r) const {
+  bool found = false;
+  walk_region_ops(m_, r, [&](const Region& g) {
+    for (ValueId a : g.args)
+      if (is_dyn(a)) {
+        found = true;
+        return false;
+      }
+    for (OpId oi : g.ops) {
+      const Op o = m_.op(oi);
+      if (is_dyn_op(o.kind) || op_has_dyn(o)) {
+        found = true;
+        return false;
+      }
+    }
+    return true;
+  });
+  return found;
+}
+
 void Emitter::plan_adj_read_aliases() {
   if (force_slow_) return;
   const size_t nv = m_.types.size();
@@ -2100,7 +2173,9 @@ void Emitter::plan_adj_read_aliases() {
       for (int k = 0; k < op.n_regions; ++k) self(self, op.region_id(k));
       if (op.kind != OpKind::AdjRead || op.n_in != 1 || op.n_out != 1) continue;
       const ValueId v = in(op, 0), y = out(op, 0);
-      if (!has_cell(v) || L(y) < 16 || L(v) < L(y) || defs[y.v] != 1) continue;
+      if (!has_cell(v) || is_dyn(v) || is_dyn(y) || L(y) < 16 || L(v) < L(y) ||
+          defs[y.v] != 1)
+        continue;
       const int64_t vc0 = coff(v);
       struct Span {
         int64_t lo, hi;
@@ -2167,9 +2242,15 @@ void Emitter::scan_tape_need(RegionId r, TapeNeed& out) const {
     const Op op = m_.op(oi);
     if (op.kind == OpKind::Yield) return;
     if (op.kind == OpKind::TapePushF64) {
+      if (op_has_dyn(op)) {
+        out.complete = false;
+        return;
+      }
       int64_t sum = 0;
       for (int k = 0; k < op.n_in; ++k) sum += L(in(op, k));
       add(out.f64, out.n_f64, sum);
+    } else if (op.kind == OpKind::DynStore && (op.law & kDynStoreSaveOld)) {
+      add(out.f64, out.n_f64, 1);
     } else if (op.kind == OpKind::Insert && (op.law & kInsertSaveOld)) {
       if (!(op.law & kInsertRun) && op.n_in == 3 &&
           m_.type(in(op, 1)).rank >= 1) {
@@ -2180,9 +2261,14 @@ void Emitter::scan_tape_need(RegionId r, TapeNeed& out) const {
       add(out.f64, out.n_f64, n);
     } else if (op.kind == OpKind::CallKernel &&
                (op.sub == (uint16_t)KernelCall::Forward ||
-                op.sub == (uint16_t)KernelCall::ForwardSaveScratch) &&
-               op.aux < m_.sites.size() && m_.sites[op.aux].scratch_len > 0) {
-      add(out.f64, out.n_f64, m_.sites[op.aux].scratch_len + kScratchAlignment);
+                op.sub == (uint16_t)KernelCall::ForwardSaveScratch)) {
+      if (op_has_dyn(op)) {
+        out.complete = false;
+        return;
+      }
+      if (op.aux < m_.sites.size() && m_.sites[op.aux].scratch_len > 0)
+        add(out.f64, out.n_f64,
+            m_.sites[op.aux].scratch_len + kScratchAlignment);
     } else if (op.kind == OpKind::If) {
       if (!cold_if_shape(op)) {
         TapeNeed a, c;
@@ -2289,11 +2375,11 @@ void Emitter::emit_op(OpId oi, const Op& op, int depth) {
   if (list_ops_) {
     std::string ins, outs;
     for (int k = 0; k < op.n_in; ++k)
-      ins += std::to_string(in(op, k).v) + ":" + std::to_string(L(in(op, k))) +
-             " ";
+      ins += std::to_string(in(op, k).v) + ":" +
+             std::to_string(slot_len(in(op, k))) + " ";
     for (int k = 0; k < op.n_out; ++k)
       outs += std::to_string(out(op, k).v) + ":" +
-              std::to_string(L(out(op, k))) + " ";
+              std::to_string(slot_len(out(op, k))) + " ";
     std::fprintf(
         stderr,
         "cppjit-op: %u d%d %s.%u law=%u fl=%u aux=%u in=[%s] out=[%s]\n", oi.v,

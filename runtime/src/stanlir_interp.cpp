@@ -5222,6 +5222,21 @@ int32_t interpret_op(const Module& m, uint32_t fn_idx, IrFrame& frame,
   }
 }
 
+int32_t interpret_assign_values(const Module& m, uint32_t fn_idx,
+                                IrFrame& frame, const ValueId* src,
+                                const ValueId* dst, size_t n,
+                                bool parallel) noexcept {
+  try {
+    VmScratch sc;
+    DirectEval eval(m, fn_idx, frame, Skips{}, sc);
+    eval.assign_values(src, dst, n, parallel);
+    return 0;
+  } catch (...) {
+    frame.exception = std::current_exception();
+    return 1;
+  }
+}
+
 struct InterpRunner::VmCache {
   std::vector<BlockPlanCache> block_plans;
   VmScratch scratch;

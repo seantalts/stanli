@@ -184,15 +184,6 @@
       "min_dyn_ops_executed": 1
     },
     {
-      "id": "p2.jit.parity",
-      "phase": 2,
-      "backends": [
-        "jit"
-      ],
-      "min_oracle_checks": 1,
-      "min_dyn_ops_executed": 1
-    },
-    {
       "id": "p3.stan.lowering",
       "phase": 3,
       "backends": [
@@ -209,6 +200,71 @@
       ],
       "min_oracle_checks": 1,
       "min_dyn_ops_executed": 0
+    },
+    {
+      "id": "p2.jit.parity_ops_ad_kernels",
+      "phase": 2,
+      "backends": [
+        "jit"
+      ],
+      "min_oracle_checks": 40,
+      "min_dyn_ops_executed": 1,
+      "min_dyn_kernels_executed": 1
+    },
+    {
+      "id": "p2.jit.abi_spills_and_mixed",
+      "phase": 2,
+      "backends": [
+        "jit"
+      ],
+      "min_oracle_checks": 20,
+      "min_dyn_ops_executed": 1,
+      "min_dyn_kernels_executed": 1
+    },
+    {
+      "id": "p2.jit.raw_bits_nan_payloads",
+      "phase": 2,
+      "backends": [
+        "jit"
+      ],
+      "min_oracle_checks": 12,
+      "min_dyn_ops_executed": 1
+    },
+    {
+      "id": "p2.jit.reject_oob_recovery",
+      "phase": 2,
+      "backends": [
+        "jit"
+      ],
+      "min_oracle_checks": 12,
+      "min_dyn_ops_executed": 1
+    },
+    {
+      "id": "p2.threaded.jit.1w",
+      "phase": 2,
+      "backends": [
+        "jit-mt"
+      ],
+      "min_oracle_checks": 1,
+      "min_dyn_ops_executed": 1
+    },
+    {
+      "id": "p2.threaded.jit.2w",
+      "phase": 2,
+      "backends": [
+        "jit-mt"
+      ],
+      "min_oracle_checks": 1,
+      "min_dyn_ops_executed": 1
+    },
+    {
+      "id": "p2.threaded.jit.8w",
+      "phase": 2,
+      "backends": [
+        "jit-mt"
+      ],
+      "min_oracle_checks": 1,
+      "min_dyn_ops_executed": 1
     }
   ]
 }

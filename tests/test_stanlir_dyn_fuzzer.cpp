@@ -5,6 +5,8 @@
 //   3. Unoptimized vs optimized (run_passes + post-pass verify_module)
 //   4. Scratch poisoning compatibility (STANLI_POISON_SCRATCH=1)
 #include "dyn_test_support.hpp"
+#include <stanli/stanlir_jit_runner.hpp>
+#include <cstring>
 
 #include <stanli/poison_scratch.hpp>
 
@@ -276,6 +278,40 @@ int main() {
 
     // Oracle 1: dual-step central finite differences (h and h/2).
     stanli_dyn_test::check_fd_dual_step(rep, r_u, bp_unopt.x, tag, 1e-5, 1e-4);
+
+    // Phase 2 Oracle: bit-exact JIT == Interp parity (fallback == 0).
+    if (jit_available()) {
+      JitEntries je;
+      if (ad_u.fwdbwd_fn != kNone) {
+        je.fwd = ad_u.fwdbwd_fn;
+      } else {
+        je.fwd = ad_u.fwd_fn;
+        je.bwd = ad_u.bwd_fn;
+      }
+      JitPolicy jp;
+      jp.mode = JitMode::Force;
+      auto jit = JitRunner::compile(bp_unopt.m, je, jp, tag);
+      const bool jok = jit && jit->compiled() && jit->fallback().empty();
+      rep.record_check(jok, tag + " jit compiled (fallback==0)",
+                       jit ? jit->fallback() : "null");
+      if (jok) {
+        InterpRunner r_j(bp_unopt.m, ad_u, bp_unopt.fn);
+        r_j.set_jit(jit);
+        std::vector<double> g_j(bp_unopt.x.size(), 0.0);
+        const double lp_j = r_j.gradient(bp_unopt.x.data(), 1.0, g_j.data());
+        auto same_bits = [](double a, double b) {
+          uint64_t ua = 0, ub = 0;
+          std::memcpy(&ua, &a, sizeof(ua));
+          std::memcpy(&ub, &b, sizeof(ub));
+          return ua == ub;
+        };
+        rep.record_check(same_bits(lp_j, lp_u), tag + " jit==interp lp bits");
+        for (size_t k = 0; k < g_u.size(); ++k)
+          rep.record_check(
+              same_bits(g_j[k], g_u[k]),
+              tag + " jit==interp g[" + std::to_string(k) + "] bits");
+      }
+    }
   }
 
   // Feature-quota assertions so no feature silently drops out of fuzzing.

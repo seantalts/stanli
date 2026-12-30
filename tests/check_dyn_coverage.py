@@ -138,24 +138,24 @@ def main() -> int:
             rec = matches[0]
             if not rec["passed"]:
                 errors.append(
-                    f"FAILED case {cid} (backend={backend}, config={rec[config]}): "
-                    f"{rec[note]}"
+                    f"FAILED case {cid} (backend={backend}, config={rec['config']}): "
+                    f"{rec['note']}"
                 )
             if rec["oracle_checks"] < min_checks:
                 errors.append(
-                    f"UNDER-CHECKED case {cid} (backend={backend}, config={rec[config]}): "
-                    f"{rec[oracle_checks]} < {min_checks}"
+                    f"UNDER-CHECKED case {cid} (backend={backend}, config={rec['config']}): "
+                    f"{rec['oracle_checks']} < {min_checks}"
                 )
             if args.require_telemetry:
                 if rec["dyn_ops_executed"] < min_dyn_ops:
                     errors.append(
-                        f"NO-EXECUTION case {cid} (backend={backend}, config={rec[config]}): "
-                        f"dyn_ops_executed={rec[dyn_ops_executed]} < {min_dyn_ops}"
+                        f"NO-EXECUTION case {cid} (backend={backend}, config={rec['config']}): "
+                        f"dyn_ops_executed={rec['dyn_ops_executed']} < {min_dyn_ops}"
                     )
                 if rec["dyn_kernels_executed"] < min_dyn_kernels:
                     errors.append(
-                        f"NO-KERNEL-EXECUTION case {cid} (backend={backend}, config={rec[config]}): "
-                        f"dyn_kernels_executed={rec[dyn_kernels_executed]} < {min_dyn_kernels}"
+                        f"NO-KERNEL-EXECUTION case {cid} (backend={backend}, config={rec['config']}): "
+                        f"dyn_kernels_executed={rec['dyn_kernels_executed']} < {min_dyn_kernels}"
                     )
 
     if errors:

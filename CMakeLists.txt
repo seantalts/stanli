@@ -192,7 +192,8 @@ if(STANLI_DYN_TELEMETRY)
       "STANLI_DYN_TELEMETRY is excluded from Release builds "
       "(CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE})")
   endif()
-  add_compile_definitions(STANLI_DYN_TELEMETRY=1)
+  add_compile_definitions(
+    $<$<NOT:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>>:STANLI_DYN_TELEMETRY=1>)
 endif()
 
 option(STANLI_DEBUG_SWITCHES
@@ -1147,7 +1148,7 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_dyn_threaded test_rapidjson_ns test_reduce_sum test_rejectprint
   test_row_kernel test_sampling test_solve_reuse test_solver_runtime
   test_sparse_indicator_mv test_stanlir_background_jit
-  test_stanlir_dyn test_stanlir_dyn_fuzzer
+  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit
   test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_passes_algebra
   test_stanlir_passes_data test_stanlir_passes_dce
   test_stanlir_passes_loops test_stanlir_passes_sroa test_stanlir_reroll
@@ -1942,7 +1943,7 @@ set(STANLI_TESTS
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
-  test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_threaded
+  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded
   test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
   test_stanlir_fuzzer
@@ -2878,7 +2879,7 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   # debug_switches build where scratch poisoning is compiled in (non-ASan
   # Release builds with STANLI_DEBUG_SWITCHES=OFF compile it out).
   test_cf_matrix test_bounded_containers test_solver_runtime test_ablate_pass
-  test_stanlir_dyn test_stanlir_dyn_fuzzer)
+  test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})
     set_property(TEST ${_stanli_switch_test} APPEND PROPERTY
@@ -2933,7 +2934,7 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
-  test_stanlir_stage test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_threaded test_stanlir_verify
+  test_stanlir_stage test_stanlir_dyn test_stanlir_dyn_fuzzer test_stanlir_dyn_jit test_dyn_threaded test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
@@ -3014,6 +3015,9 @@ foreach(_stanli_dyn_p1_test test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_th
     set_property(TEST ${_stanli_dyn_p1_test} APPEND PROPERTY LABELS dyn_p1)
   endif()
 endforeach()
+if(TEST test_stanlir_dyn_jit)
+  set_property(TEST test_stanlir_dyn_jit APPEND PROPERTY LABELS dyn_p2)
+endif()
 
 
 # ctest starts the tests with the highest COST first. Without timing data
