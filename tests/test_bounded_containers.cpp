@@ -432,8 +432,8 @@ bool has_opcode(const ir::StanLirProgram& prog, uint16_t opcode) {
 }
 
 void test_bounded_linalg_and_mvn() {
-  // End-to-end Stan-source tests for all 11 dynamic linear-algebra operations with
-  // genuinely runtime parameter-driven (k, r, c) (never constant-folded),
+  // End-to-end Stan-source tests for all 11 dynamic linear-algebra operations
+  // with genuinely runtime parameter-driven (k, r, c) (never constant-folded),
   // NaN-poisoned unused padding lanes, k = 0, 1, 3, 4, exact opcode presence
   // assertions, and parity against static Stan reference models + central FD.
   const std::string src = R"(
@@ -2050,17 +2050,15 @@ void test_option2_acceptance() {
         compile_source("opt2__p4_diag_matrix_dyn_ir", src, R"({"k": 3})");
     expect_true("opt2__p4_diag_matrix_dyn emitted kDyn IR",
                 ir::has_dyn_ir(*cm.program.program->module));
-    check_eval("opt2__p4_diag_matrix_dyn k3", src, R"({"k": 3})",
-               {1.5, -2.0, 3.0, 0.0}, [](const Eval& e) {
-                 check_close("opt2__p4_diag_matrix_dyn k3 lp", e.lp,
-                             2.25 + 4.0 + 9.0, 1e-12);
-                 check_close("opt2__p4_diag_matrix_dyn k3 g0", e.grad[0], 3.0,
-                             1e-12);
-                 check_close("opt2__p4_diag_matrix_dyn k3 g1", e.grad[1], -4.0,
-                             1e-12);
-                 check_close("opt2__p4_diag_matrix_dyn k3 g2", e.grad[2], 6.0,
-                             1e-12);
-               });
+    check_eval(
+        "opt2__p4_diag_matrix_dyn k3", src, R"({"k": 3})",
+        {1.5, -2.0, 3.0, 0.0}, [](const Eval& e) {
+          check_close("opt2__p4_diag_matrix_dyn k3 lp", e.lp, 2.25 + 4.0 + 9.0,
+                      1e-12);
+          check_close("opt2__p4_diag_matrix_dyn k3 g0", e.grad[0], 3.0, 1e-12);
+          check_close("opt2__p4_diag_matrix_dyn k3 g1", e.grad[1], -4.0, 1e-12);
+          check_close("opt2__p4_diag_matrix_dyn k3 g2", e.grad[2], 6.0, 1e-12);
+        });
     check_eval("opt2__p4_diag_matrix_dyn k0", src, R"({"k": 0})",
                {1.5, -2.0, 3.0, 0.0}, [](const Eval& e) {
                  check_close("opt2__p4_diag_matrix_dyn k0 lp", e.lp, 0.0,

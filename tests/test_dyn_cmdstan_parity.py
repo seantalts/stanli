@@ -367,7 +367,7 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
     try:
         lib = ctypes.CDLL(str(lib_candidates[0]))
     except OSError as exc:
-        msg = str(exc)
+        msg = str(exc).replace(str(lib_candidates[0]), "")
         san_tokens = (
             "undefined symbol: __asan_",
             "undefined symbol: __ubsan_",

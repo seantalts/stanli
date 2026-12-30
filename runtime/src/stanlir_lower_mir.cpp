@@ -841,7 +841,6 @@ FunctionArgumentShape shape_of(const Val& v, bool integer) {
       v.static_cols());
 }
 
-
 // The view of a result the registries describe.
 Val shaped(Val out, const FunctionArgumentShape& shape) {
   out.kind = function_view_kind(shape.container);
@@ -2503,7 +2502,8 @@ class Lowerer {
   ValueId active_len(const Val& v);
   struct Selection;
   // One-shot memo for operands already evaluated by a conservative
-  // any_arg_may_contain_dyn() peek so fallthrough lowering never re-evaluates them.
+  // any_arg_may_contain_dyn() peek so fallthrough lowering never re-evaluates
+  // them.
   std::map<const Expr*, Val> pre_eval_;
   const Expr* skip_bounded_expr_ = nullptr;
   Val fallthrough_with_pre_eval(const Expr& e, vector<Val> args);
@@ -4084,8 +4084,7 @@ void Lowerer::for_stmt(const Stmt& s) {
          e.name == "cols" || e.name == "num_elements")) {
       size_t level = 0;
       if (const Binding* b = find_local(e.args[0].name, &level, false))
-        if (!b->val.is_dyn() && !b->val.scalar() &&
-            b->val.static_len() > 0 &&
+        if (!b->val.is_dyn() && !b->val.scalar() && b->val.static_len() > 0 &&
             !zero_decls_.count({level, e.args[0].name}) &&
             !adopted_.count({level, e.args[0].name}))
           return false;
@@ -5073,7 +5072,6 @@ EvalExprOptions Lowerer::base_eval_opts(bool allow_rng, WaRng* rng) const {
   ev_opts.higher_order = opts.higher_order;
   return ev_opts;
 }
-
 
 optional<Lowerer::CsrTriple> Lowerer::extract_csr_expr(const Expr& mat_expr,
                                                        const string& name) {
@@ -9038,8 +9036,7 @@ Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
       const Expr& source = e.args[k];
       DensityCallArgument argument;
       if (is_density_int_arg(spec, k)) {
-        const Val v =
-            (maybe_dyn) ? evaluated[k] : expr(source);
+        const Val v = (maybe_dyn) ? evaluated[k] : expr(source);
         if (!maybe_dyn) evaluated.push_back(v);
         if (!v.known && v.is_int && opts.in_write_array &&
             spec.shape != DensityShape::Categorical)
@@ -11033,8 +11030,7 @@ void Lowerer::check_dyn_shape_eq(const Val& a, const Val& b,
       return ds;
     }
     if (v.kind == ViewKind::Matrix) return {active_rows(v), active_cols(v)};
-    if (v.kind == ViewKind::Array &&
-        v.static_dims().size() >= 2) {
+    if (v.kind == ViewKind::Array && v.static_dims().size() >= 2) {
       vector<ValueId> ds;
       for (int64_t d : v.static_dims()) ds.push_back(i32_k(b_, d));
       return ds;
@@ -11247,8 +11243,7 @@ bool Lowerer::is_pure_static_known_int(const Expr& ex, int depth) {
                         : lookup_extern_int_array(ex.args[0], b);
     if (!ev || !ev->known || !ev->is_int) return false;
     for (size_t k = 1; k < ex.args.size(); ++k) {
-      if (ex.args[k].kind != Expr::IndexSingle ||
-          ex.args[k].args.size() != 1 ||
+      if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
           !is_pure_static_known_int(ex.args[k].args[0], depth + 1))
         return false;
     }
@@ -11273,7 +11268,8 @@ bool Lowerer::is_pure_static_known_int(const Expr& ex, int depth) {
       }
       return false;
     }
-    if (ex.args.size() == 1 && ex.name == "sum" && ex.args[0].kind == Expr::Var) {
+    if (ex.args.size() == 1 && ex.name == "sum" &&
+        ex.args[0].kind == Expr::Var) {
       Binding* b = find_local(ex.args[0].name);
       const Val* ev = (b && b->val.known && b->val.is_int)
                           ? &b->val
@@ -13751,7 +13747,7 @@ Val Lowerer::call(const Expr& e) {
     if (reduction->opcode != OP_SUM_VEC &&
         reduction->opcode != OP_LOG_SUM_EXP) {
       const Val a = to_real(expr(e.args[0]));
-        try_map_fn(e.name, true, [&] {
+      try_map_fn(e.name, true, [&] {
         (void)builtin_layout(*reduction, {shape_of(a, false)}, e.name,
                              any_autodiff(e));
       });
@@ -14103,9 +14099,8 @@ Val Lowerer::call_constructor(const Expr& e, const BuiltinSpec& ctor) {
         const bool is_arr = kind == ViewKind::Array;
         const bool is_ones = ctor.constructor == BuiltinConstructor::Ones;
         const ValueId fill =
-            !is_ones
-                ? ValueId{}
-                : (integer_result ? b_.constant_i32(1) : b_.constant(1.0));
+            !is_ones ? ValueId{}
+                     : (integer_result ? b_.constant_i32(1) : b_.constant(1.0));
         return dyn_alloc_val(
             kind, ViewKind::Flat, {n_checked}, integer_result,
             is_ones ? DynInitKind::ScalarFill : DynInitKind::Zero, fill,
