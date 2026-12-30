@@ -1,0 +1,10 @@
+// bernoulli_lcdf(n | theta), after Stan Math's prim/prob/bernoulli_lcdf.hpp.
+real bernoulli_lcdf(int n, real theta) {
+  check_bounded("bernoulli_lcdf", "Probability parameter", theta, 0, 1);
+  if (any_empty()) return 0;
+  if (n < 0) return negative_infinity();
+  real is_zero = n == 0 ? 1.0 : 0.0;
+  real t_safe = is_zero != 0.0 ? theta : 0.0;
+  real lp = log1m(t_safe);
+  return is_zero != 0.0 ? lp : 0.0;
+}

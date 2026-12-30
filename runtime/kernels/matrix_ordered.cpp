@@ -19,7 +19,6 @@
 #include <stan/math/prim/functor/operands_and_partials.hpp>
 #include <stan/math/prim/functor/partials_propagator.hpp>
 #include <stan/math/prim/prob/categorical_logit_glm_lpmf.hpp>
-#include <stan/math/prim/prob/ordered_logistic_glm_lpmf.hpp>
 #include <stan/math/prim/prob/ordered_logistic_lpmf.hpp>
 #include <stan/math/prim/prob/ordered_probit_lpmf.hpp>
 #include <stan/math/prim/prob/std_normal_lcdf.hpp>

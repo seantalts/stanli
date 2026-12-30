@@ -1999,6 +1999,7 @@ class MpmathArbitrationWithoutMpmathTests(unittest.TestCase):
 # evaluator to tools/hp removes a name here; a new gap fails the test.
 HP_UNCOVERED_STDLIB = frozenset({
     "beta_neg_binomial_lpmf",
+    "beta_proportion_lccdf", "beta_proportion_lcdf",
     "double_exponential_cdf", "double_exponential_lccdf",
     "double_exponential_lcdf", "exp_mod_normal_cdf", "exp_mod_normal_lccdf",
     "exp_mod_normal_lcdf", "frechet_cdf", "frechet_lccdf", "frechet_lcdf",
@@ -2188,7 +2189,7 @@ class LiveMpmathTests(unittest.TestCase):
         for name, ints, reals in re.findall(
                 r"X\(OP_\w+,\s*(\w+),\s*(\d+),\s*(\d+)\)", lpmf):
             arities[name] = (int(ints), int(reals))
-        self.assertEqual(len(arities), 88)
+        self.assertEqual(len(arities), 93)
         uncovered = set()
         for name, (ints, reals) in sorted(arities.items()):
             if not has_hp_evaluator(name):

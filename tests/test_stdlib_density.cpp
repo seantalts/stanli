@@ -15,6 +15,117 @@
 
 namespace stdlib_density_test {
 
+void test_student_t_midpoint_grad() {
+  constexpr double kPi = 3.14159265358979323846;
+  struct Case {
+    const char* name;
+    double y, nu, mu, sigma;
+  };
+  const Case cases[] = {
+      {"cauchy_origin", 0.0, 1.0, 0.0, 1.0},
+      {"nu3_shifted_scaled", 1.5, 3.0, 1.5, 2.5},
+  };
+  const DensityMode all_active{0x0F, false, false};
+  for (const Case& c : cases) {
+    const double f_mu =
+        std::exp(std::lgamma(0.5 * (c.nu + 1.0)) - std::lgamma(0.5 * c.nu) -
+                 0.5 * std::log(c.nu * kPi) - std::log(c.sigma));
+    const In in{{c.y}, {c.nu}, {c.mu}, {c.sigma}};
+    {
+      const Call g = run_density(OP_STUDENT_T_CDF, {}, in, all_active, 1);
+      check(g.error.empty() && close(g.lp, 0.5, 1e-13) &&
+                close(g.grad[0][0], f_mu, 1e-13) &&
+                close(g.grad[1][0], 0.0, 1e-13) &&
+                close(g.grad[2][0], -f_mu, 1e-13) &&
+                close(g.grad[3][0], 0.0, 1e-13),
+            std::string("student_t_cdf midpoint ") + c.name + ": " + show(g));
+    }
+    {
+      const Call g = run_density(OP_STUDENT_T_LCDF, {}, in, all_active, 1);
+      check(g.error.empty() && close(g.lp, -std::log(2.0), 1e-13) &&
+                close(g.grad[0][0], 2.0 * f_mu, 1e-13) &&
+                close(g.grad[1][0], 0.0, 1e-13) &&
+                close(g.grad[2][0], -2.0 * f_mu, 1e-13) &&
+                close(g.grad[3][0], 0.0, 1e-13),
+            std::string("student_t_lcdf midpoint ") + c.name + ": " + show(g));
+    }
+    {
+      const Call g = run_density(OP_STUDENT_T_LCCDF, {}, in, all_active, 1);
+      check(g.error.empty() && close(g.lp, -std::log(2.0), 1e-13) &&
+                close(g.grad[0][0], -2.0 * f_mu, 1e-13) &&
+                close(g.grad[1][0], 0.0, 1e-13) &&
+                close(g.grad[2][0], 2.0 * f_mu, 1e-13) &&
+                close(g.grad[3][0], 0.0, 1e-13),
+            std::string("student_t_lccdf midpoint ") + c.name + ": " + show(g));
+    }
+  }
+  const DensityMode params_only{0x0E, false, false};
+  for (const auto& tc : {
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_CDF, -INFINITY,
+                                                0.0},
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_CDF, INFINITY,
+                                                1.0},
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_LCDF, INFINITY,
+                                                0.0},
+           std::tuple<uint16_t, double, double>{OP_STUDENT_T_LCCDF, -INFINITY,
+                                                0.0},
+       }) {
+    const auto [op, yv, want] = tc;
+    const Call g =
+        run_density(op, {}, {{yv}, {3.0}, {1.5}, {2.5}}, params_only, 1);
+    check(g.error.empty() && g.lp == want && g.grad[1][0] == 0.0 &&
+              g.grad[2][0] == 0.0 && g.grad[3][0] == 0.0,
+          "student_t inf endpoint: " + show(g));
+  }
+  const Call lcdf_neg =
+      run_density(OP_STUDENT_T_LCDF, {}, {{-INFINITY}, {3.0}, {1.5}, {2.5}},
+                  params_only, 1, /*values_only=*/true);
+  check(lcdf_neg.error.empty() && lcdf_neg.lp == -INFINITY,
+        "student_t_lcdf -inf: " + show(lcdf_neg));
+  const Call lccdf_pos =
+      run_density(OP_STUDENT_T_LCCDF, {}, {{INFINITY}, {3.0}, {1.5}, {2.5}},
+                  params_only, 1, /*values_only=*/true);
+  check(lccdf_pos.error.empty() && lccdf_pos.lp == -INFINITY,
+        "student_t_lccdf +inf: " + show(lccdf_pos));
+
+  // Extreme sigma (0 * Inf guard) and huge nu (no lgamma cancellation).
+  for (uint16_t op :
+       {OP_STUDENT_T_CDF, OP_STUDENT_T_LCDF, OP_STUDENT_T_LCCDF}) {
+    const double want_lp = op == OP_STUDENT_T_CDF ? 0.5 : -std::log(2.0);
+    const double sign = op == OP_STUDENT_T_LCCDF ? -1.0 : 1.0;
+    const double scale = op == OP_STUDENT_T_CDF ? 1.0 : 2.0;
+
+    // sigma = 1e-310: primal must stay exact finite 0.5 / -log(2) (no NaN).
+    const Call tiny_val =
+        run_density(op, {}, {{0.0}, {1.0}, {0.0}, {1e-310}}, all_active, 1,
+                    /*values_only=*/true);
+    check(tiny_val.error.empty() && close(tiny_val.lp, want_lp, 1e-13),
+          "student_t tiny sigma primal: " + show(tiny_val));
+
+    // sigma = 1e-300: finite primal and exact ±(scale/pi)/sigma gradient.
+    const double f_tiny = (1.0 / kPi) / 1e-300;
+    const Call tiny_g =
+        run_density(op, {}, {{0.0}, {1.0}, {0.0}, {1e-300}}, all_active, 1);
+    check(tiny_g.error.empty() && close(tiny_g.lp, want_lp, 1e-13) &&
+              rel_close(tiny_g.grad[0][0], sign * scale * f_tiny, 1e-12) &&
+              rel_close(tiny_g.grad[2][0], -sign * scale * f_tiny, 1e-12) &&
+              tiny_g.grad[1][0] == 0.0 && tiny_g.grad[3][0] == 0.0,
+          "student_t 1e-300 sigma grad: " + show(tiny_g));
+
+    // nu = 1e16 and nu = 1e300: matches normal midpoint density 1/sqrt(2*pi).
+    const double inv_sqrt_2pi = 1.0 / std::sqrt(2.0 * kPi);
+    for (double big_nu : {1e16, 1e300}) {
+      const Call huge_g =
+          run_density(op, {}, {{0.0}, {big_nu}, {0.0}, {1.0}}, all_active, 1);
+      check(huge_g.error.empty() && close(huge_g.lp, want_lp, 1e-13) &&
+                close(huge_g.grad[0][0], sign * scale * inv_sqrt_2pi, 1e-12) &&
+                close(huge_g.grad[2][0], -sign * scale * inv_sqrt_2pi, 1e-12) &&
+                huge_g.grad[1][0] == 0.0 && huge_g.grad[3][0] == 0.0,
+            "student_t huge nu grad: " + show(huge_g));
+    }
+  }
+}
+
 void test_weibull_overflow() {
   // Power overflow with zero remainder (p = +inf, c = 0) and quotient overflow
   // (z = y / sigma = +inf) must both produce -inf, not NaN.
@@ -1158,6 +1269,7 @@ void test_registered() {
   for (uint16_t op : kStdlibOps) has_density(op);
   for (uint16_t op : kStdlibLpmfOps) has_density(op);
   for (uint16_t op : kStdlibCdfOps) has_density(op);
+  for (uint16_t op : kStdlibIntCdfOps) has_density(op);
   check(stanli::stdlib_densities().size() == n,
         "runtime/stdlib defines a density for each stdlib kernel");
 }
@@ -1973,8 +2085,8 @@ void cdf_check(std::mt19937_64& rng, std::integral_constant<int, K>,
 }
 
 void test_cdf_std_normal() {
-  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 49,
-        "49 stdlib CDF/LCDF/LCCDFs registered");
+  check(sizeof(kStdlibCdfOps) / sizeof(kStdlibCdfOps[0]) == 54,
+        "54 stdlib CDF/LCDF/LCCDFs registered");
   std::mt19937_64 rng(2001);
   auto K1 = std::integral_constant<int, 1>{};
   auto K2 = std::integral_constant<int, 2>{};
@@ -3091,6 +3203,8 @@ void test_every_family() {
   std::vector<uint16_t> ops(std::begin(kStdlibOps), std::end(kStdlibOps));
   ops.insert(ops.end(), std::begin(kStdlibLpmfOps), std::end(kStdlibLpmfOps));
   ops.insert(ops.end(), std::begin(kStdlibCdfOps), std::end(kStdlibCdfOps));
+  ops.insert(ops.end(), std::begin(kStdlibIntCdfOps),
+             std::end(kStdlibIntCdfOps));
   const double reals[] = {0.3, 0.6, 1.5, 2.5, 0.1};
   const int ints[][2] = {{2, 5}, {1, 3}, {0, 4}, {3, 3}};
   size_t checked = 0;
@@ -3462,6 +3576,7 @@ int main(int argc, char** argv) {
       test_family<BetaProportion>,
       test_family<VonMises>,
       test_von_mises_extremes,
+      test_student_t_midpoint_grad,
   };
   const int n_groups = (int)(sizeof(groups) / sizeof(groups[0]));
   for (int g = shard_index; g < n_groups; g += shard_count) groups[g]();

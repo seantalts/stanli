@@ -271,23 +271,21 @@ double cold_binomial_coefficient_log(double n, double k);
 // like that would change the value and leave the partials describing the
 // old one. rvar has no arithmetic operators precisely so this fails to
 // compile instead.
-#define STANLI_SCALAR_CDF_LIST_A(X)                     \
-  X(OP_BETA_CDF, beta_cdf, 3)                           \
-  X(OP_BETA_LCCDF, beta_lccdf, 3)                       \
-  X(OP_BETA_LCDF, beta_lcdf, 3)                         \
-  X(OP_BETA_PROPORTION_LCCDF, beta_proportion_lccdf, 3) \
-  X(OP_BETA_PROPORTION_LCDF, beta_proportion_lcdf, 3)   \
-  X(OP_CHI_SQUARE_CDF, chi_square_cdf, 2)               \
-  X(OP_CHI_SQUARE_LCCDF, chi_square_lccdf, 2)           \
-  X(OP_CHI_SQUARE_LCDF, chi_square_lcdf, 2)             \
-  X(OP_GAMMA_CDF, gamma_cdf, 3)                         \
-  X(OP_GAMMA_LCCDF, gamma_lccdf, 3)                     \
-  X(OP_GAMMA_LCDF, gamma_lcdf, 3)                       \
-  X(OP_INV_CHI_SQUARE_CDF, inv_chi_square_cdf, 2)       \
-  X(OP_INV_CHI_SQUARE_LCCDF, inv_chi_square_lccdf, 2)   \
-  X(OP_INV_CHI_SQUARE_LCDF, inv_chi_square_lcdf, 2)     \
-  X(OP_INV_GAMMA_CDF, inv_gamma_cdf, 3)                 \
-  X(OP_INV_GAMMA_LCCDF, inv_gamma_lccdf, 3)             \
+#define STANLI_SCALAR_CDF_LIST_A(X)                   \
+  X(OP_BETA_CDF, beta_cdf, 3)                         \
+  X(OP_BETA_LCCDF, beta_lccdf, 3)                     \
+  X(OP_BETA_LCDF, beta_lcdf, 3)                       \
+  X(OP_CHI_SQUARE_CDF, chi_square_cdf, 2)             \
+  X(OP_CHI_SQUARE_LCCDF, chi_square_lccdf, 2)         \
+  X(OP_CHI_SQUARE_LCDF, chi_square_lcdf, 2)           \
+  X(OP_GAMMA_CDF, gamma_cdf, 3)                       \
+  X(OP_GAMMA_LCCDF, gamma_lccdf, 3)                   \
+  X(OP_GAMMA_LCDF, gamma_lcdf, 3)                     \
+  X(OP_INV_CHI_SQUARE_CDF, inv_chi_square_cdf, 2)     \
+  X(OP_INV_CHI_SQUARE_LCCDF, inv_chi_square_lccdf, 2) \
+  X(OP_INV_CHI_SQUARE_LCDF, inv_chi_square_lcdf, 2)   \
+  X(OP_INV_GAMMA_CDF, inv_gamma_cdf, 3)               \
+  X(OP_INV_GAMMA_LCCDF, inv_gamma_lccdf, 3)           \
   X(OP_INV_GAMMA_LCDF, inv_gamma_lcdf, 3)
 
 #define STANLI_SCALAR_CDF_LIST_B(X)                                 \
@@ -296,10 +294,7 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_SCALED_INV_CHI_SQUARE_LCDF, scaled_inv_chi_square_lcdf, 3)   \
   X(OP_SKEW_NORMAL_CDF, skew_normal_cdf, 4)                         \
   X(OP_SKEW_NORMAL_LCCDF, skew_normal_lccdf, 4)                     \
-  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)                       \
-  X(OP_STUDENT_T_CDF, student_t_cdf, 4)                             \
-  X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                         \
-  X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
+  X(OP_SKEW_NORMAL_LCDF, skew_normal_lcdf, 4)
 
 // Elementary CDF/LCDF/LCCDFs that the Stan standard library defines
 // (runtime/stdlib/scalar), with no kernel, as above.
@@ -354,7 +349,19 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_LOGLOGISTIC_CDF, loglogistic_cdf, 3)                             \
   X(OP_DOUBLE_EXPONENTIAL_CDF, double_exponential_cdf, 3)               \
   X(OP_DOUBLE_EXPONENTIAL_LCDF, double_exponential_lcdf, 3)             \
-  X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3)
+  X(OP_DOUBLE_EXPONENTIAL_LCCDF, double_exponential_lccdf, 3)           \
+  X(OP_BETA_PROPORTION_LCCDF, beta_proportion_lccdf, 3)                 \
+  X(OP_BETA_PROPORTION_LCDF, beta_proportion_lcdf, 3)                   \
+  X(OP_STUDENT_T_CDF, student_t_cdf, 4)                                 \
+  X(OP_STUDENT_T_LCCDF, student_t_lccdf, 4)                             \
+  X(OP_STUDENT_T_LCDF, student_t_lcdf, 4)
+
+// Integer-outcome CDF/LCDFs that the Stan standard library defines
+// (runtime/stdlib/scalar), with no C++ kernel and no additive-merge trait.
+#define STANLI_STDLIB_INT_CDF_LIST(X)        \
+  X(OP_BERNOULLI_CDF, bernoulli_cdf, 1, 1)   \
+  X(OP_BERNOULLI_LCDF, bernoulli_lcdf, 1, 1) \
+  X(OP_YULE_SIMON_CDF, yule_simon_cdf, 1, 1)
 
 #define STANLI_STDLIB_CDF_LIST(X) \
   STANLI_STDLIB_CDF_LIST_A(X)     \
@@ -377,9 +384,7 @@ double cold_binomial_coefficient_log(double n, double k);
 // down, so those three keep waiting for a layout rather than a list line.
 // The binomials carry a second int group and have their own list below.
 #define STANLI_INT_CDF_LIST(X)                              \
-  X(OP_BERNOULLI_CDF, bernoulli_cdf, 1)                     \
   X(OP_BERNOULLI_LCCDF, bernoulli_lccdf, 1)                 \
-  X(OP_BERNOULLI_LCDF, bernoulli_lcdf, 1)                   \
   X(OP_BETA_NEG_BINOMIAL_CDF, beta_neg_binomial_cdf, 3)     \
   X(OP_BETA_NEG_BINOMIAL_LCCDF, beta_neg_binomial_lccdf, 3) \
   X(OP_BETA_NEG_BINOMIAL_LCDF, beta_neg_binomial_lcdf, 3)   \
@@ -390,7 +395,6 @@ double cold_binomial_coefficient_log(double n, double k);
   X(OP_POISSON_CDF, poisson_cdf, 1)                         \
   X(OP_POISSON_LCCDF, poisson_lccdf, 1)                     \
   X(OP_POISSON_LCDF, poisson_lcdf, 1)                       \
-  X(OP_YULE_SIMON_CDF, yule_simon_cdf, 1)                   \
   X(OP_YULE_SIMON_LCCDF, yule_simon_lccdf, 1)               \
   X(OP_YULE_SIMON_LCDF, yule_simon_lcdf, 1)
 
@@ -922,12 +926,13 @@ enum StdlibDensityId : uint16_t {
   STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_ID_ENUM)
       STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_ID_ENUM)
           STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_ID_ENUM)
+              STANLI_STDLIB_INT_CDF_LIST(STANLI_STDLIB_ID_ENUM)
 #undef STANLI_STDLIB_ID_ENUM
-              kStdlibDensityEnd_
+                  kStdlibDensityEnd_
 };
 static_assert((uint16_t)OP_COUNT_ < kStdlibDensityBase,
               "Opcode enum collided with StdlibDensityId range");
-static_assert(kStdlibDensityEnd_ - kStdlibDensityBase == 88,
+static_assert(kStdlibDensityEnd_ - kStdlibDensityBase == 96,
               "unexpected stdlib density identifier count");
 
 inline constexpr bool is_stdlib_density_id(uint16_t opcode) {
@@ -945,6 +950,7 @@ inline constexpr int stdlib_density_real_arity(uint16_t opcode) {
     STANLI_STDLIB_DENSITY_LIST(STANLI_STDLIB_REAL_ARITY)
     STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_REAL_ARITY)
     STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_REAL_ARITY)
+    STANLI_STDLIB_INT_CDF_LIST(STANLI_STDLIB_LPMF_REAL_ARITY)
 #undef STANLI_STDLIB_LPMF_REAL_ARITY
 #undef STANLI_STDLIB_REAL_ARITY
     default:

@@ -58,8 +58,6 @@ constexpr double kInf = std::numeric_limits<double>::infinity();
 template <typename K, typename V>
 struct SmallMap {
   std::vector<std::pair<K, V>> entries;
-  bool empty() const { return entries.empty(); }
-  size_t size() const { return entries.size(); }
   void clear() { entries.clear(); }
   std::pair<K, V>* find(const K& k) {
     for (auto& kv : entries)
@@ -70,11 +68,6 @@ struct SmallMap {
     return const_cast<SmallMap*>(this)->find(k);
   }
   bool count(const K& k) const { return find(k) != nullptr; }
-  V* get(const K& k) {
-    auto* p = find(k);
-    return p ? &p->second : nullptr;
-  }
-  const V* get(const K& k) const { return const_cast<SmallMap*>(this)->get(k); }
   V& operator[](const K& k) {
     if (auto* p = find(k)) return p->second;
     entries.push_back({k, V{}});
@@ -85,33 +78,28 @@ struct SmallMap {
 };
 
 // Small flat map for <= 32 non-negative int32_t tile IDs; promotes to O(1)
-// direct-indexed storage beyond 32 entries.
+// direct-indexed storage beyond 32 entries while preserving keys_.
 template <typename V>
 struct DenseTileMap {
   static constexpr size_t kSmallCap = 32;
-  std::vector<std::pair<int32_t, V>> small_;
+  std::vector<int32_t> keys_;
   std::vector<V> vals_;
   std::vector<uint8_t> has_;
-  std::vector<int32_t> keys_;
   bool dense_ = false;
   void promote_(int32_t extra_k) {
     int32_t max_k = extra_k;
-    for (const auto& kv : small_)
-      if (kv.first > max_k) max_k = kv.first;
+    for (int32_t k : keys_)
+      if (k > max_k) max_k = k;
     const size_t sz = (size_t)std::max<int32_t>(0, max_k) + 1;
-    vals_.assign(sz, V{});
+    std::vector<V> nvals(sz, V{});
     has_.assign(sz, 0);
-    keys_.reserve(small_.size() + 1);
-    for (auto& kv : small_) {
-      if (kv.first >= 0) {
-        if (!has_[(size_t)kv.first]) {
-          has_[(size_t)kv.first] = 1;
-          keys_.push_back(kv.first);
-        }
-        vals_[(size_t)kv.first] = std::move(kv.second);
-      }
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      const int32_t k = keys_[i];
+      if (k < 0) continue;
+      has_[(size_t)k] = 1;
+      nvals[(size_t)k] = std::move(vals_[i]);
     }
-    small_.clear();
+    vals_ = std::move(nvals);
     dense_ = true;
   }
   V* get(int32_t k) {
@@ -119,20 +107,25 @@ struct DenseTileMap {
       return (k >= 0 && (size_t)k < has_.size() && has_[(size_t)k])
                  ? &vals_[(size_t)k]
                  : nullptr;
-    for (auto& kv : small_)
-      if (kv.first == k) return &kv.second;
+    for (size_t i = 0; i < keys_.size(); ++i)
+      if (keys_[i] == k) return &vals_[i];
     return nullptr;
   }
   const V* get(int32_t k) const {
     return const_cast<DenseTileMap*>(this)->get(k);
   }
   bool count(int32_t k) const { return get(k) != nullptr; }
-  V& operator[](int32_t k) {
+  V& slot_(int32_t k, bool* inserted) {
     if (!dense_) {
-      if (V* p = get(k)) return *p;
-      if (k >= 0 && small_.size() < kSmallCap) {
-        small_.push_back({k, V{}});
-        return small_.back().second;
+      if (V* p = get(k)) {
+        if (inserted) *inserted = false;
+        return *p;
+      }
+      if (k >= 0 && keys_.size() < kSmallCap) {
+        keys_.push_back(k);
+        vals_.emplace_back();
+        if (inserted) *inserted = true;
+        return vals_.back();
       }
       promote_(k);
     }
@@ -140,72 +133,39 @@ struct DenseTileMap {
       vals_.resize((size_t)k + 1);
       has_.resize((size_t)k + 1, 0);
     }
-    if (!has_[(size_t)k]) {
+    const bool fresh = !has_[(size_t)k];
+    if (fresh) {
       has_[(size_t)k] = 1;
       keys_.push_back(k);
     }
+    if (inserted) *inserted = fresh;
     return vals_[(size_t)k];
   }
+  V& operator[](int32_t k) { return slot_(k, nullptr); }
   void erase(int32_t k) {
     if (dense_) {
       if (k >= 0 && (size_t)k < has_.size()) has_[(size_t)k] = 0;
       return;
     }
-    for (size_t i = 0; i < small_.size(); ++i) {
-      if (small_[i].first == k) {
-        small_[i] = small_.back();
-        small_.pop_back();
+    for (size_t i = 0; i < keys_.size(); ++i) {
+      if (keys_[i] == k) {
+        keys_[i] = keys_.back();
+        keys_.pop_back();
+        vals_[i] = std::move(vals_.back());
+        vals_.pop_back();
         return;
       }
     }
   }
-  void clear() {
-    if (dense_) {
-      for (int32_t k : keys_) has_[(size_t)k] = 0;
-      keys_.clear();
-    } else {
-      small_.clear();
-    }
-  }
 };
 
-// Small flat set for <= 32 non-negative int32_t IDs; promotes to O(1)
-// direct-indexed membership beyond 32 entries while preserving keys_.
-struct DenseTileSet {
-  static constexpr size_t kSmallCap = 32;
-  std::vector<int32_t> keys_;
-  std::vector<uint8_t> has_;
-  bool dense_ = false;
-  void promote_(int32_t extra_k) {
-    int32_t max_k = extra_k;
-    for (int32_t k : keys_)
-      if (k > max_k) max_k = k;
-    has_.assign((size_t)std::max<int32_t>(0, max_k) + 1, 0);
-    for (int32_t k : keys_)
-      if (k >= 0) has_[(size_t)k] = 1;
-    dense_ = true;
-  }
-  bool count(int32_t k) const {
-    if (dense_) return k >= 0 && (size_t)k < has_.size() && has_[(size_t)k];
-    for (int32_t x : keys_)
-      if (x == k) return true;
-    return false;
-  }
+// Key-only DenseTileMap (erase is unused, so keys_ holds unique entries).
+struct DenseTileSet : private DenseTileMap<uint8_t> {
+  bool count(int32_t k) const { return DenseTileMap::count(k); }
   bool insert(int32_t k) {
-    if (!dense_) {
-      for (int32_t x : keys_)
-        if (x == k) return false;
-      if (k >= 0 && keys_.size() < kSmallCap) {
-        keys_.push_back(k);
-        return true;
-      }
-      promote_(k);
-    }
-    if ((size_t)k >= has_.size()) has_.resize((size_t)k + 1, 0);
-    if (has_[(size_t)k]) return false;
-    has_[(size_t)k] = 1;
-    keys_.push_back(k);
-    return true;
+    bool inserted = false;
+    slot_(k, &inserted) = 1;
+    return inserted;
   }
   size_t size() const { return keys_.size(); }
   auto begin() const { return keys_.begin(); }
@@ -1488,9 +1448,8 @@ struct BlockGen {
       return;
     }
     const Value all_mask = all_mask_i64(n);
-    const Value m = ensure_if_mask(cur_if_slot, n);
     const Value arm_mask =
-        cur_if_want_true ? m : b().band(b().bxor(m, ci(-1)), all_mask);
+        ref_mask_i64({cur_if_slot, cur_if_want_true}, n, all_mask);
     const mj::Block all_b = e.block(), mix_b = e.block(), done_b = e.block();
     b().br_cond(b().cmp(Cond::Eq, arm_mask, all_mask), all_b, {}, mix_b, {});
     b().set_block(all_b);
@@ -1606,6 +1565,11 @@ struct BlockGen {
     }
   }
 
+  Value cond_movemask(int32_t cond_tile, Value i, Value lane_bits) {
+    const Value cv = lane_ld(Type::F64V, cond_tile, i);
+    return b().band(b().movemask(b().cmp(Cond::Ne, cv, vsplat(0.0))),
+                    lane_bits);
+  }
   // Returns the 64-bit active mask for `cond_tile` over `n` lanes (1 I64 reg).
   Value eval_cond_mask64(int32_t cond_tile, Value n) {
     if (const Value* it_inv = inv.get(cond_tile)) {
@@ -1621,9 +1585,7 @@ struct BlockGen {
     const Value acc = b().param(head, 1);
     b().br_cond(b().cmp(Cond::Lt, i, n), body, {}, done, {acc});
     b().set_block(body);
-    const Value cv = lane_ld(Type::F64V, cond_tile, i);
-    const Value mm = b().zext(b().band(
-        b().movemask(b().cmp(Cond::Ne, cv, vsplat(0.0))), e.ci32(all_bits)));
+    const Value mm = b().zext(cond_movemask(cond_tile, i, e.ci32(all_bits)));
     b().br(head, {b().add(i, ci(W)), b().bor(acc, b().shl(mm, i))});
     b().set_block(done);
     const Value raw = b().param(done, 0);
@@ -1884,20 +1846,24 @@ struct BlockGen {
       lane_st(v, p.iv, i);
     });
   }
+  void init_shadow_tiles(Value n, FunctionRef<bool(int32_t)> is_reg) {
+    for (int32_t k = 0; k < n_sh; ++k) {
+      if (is_reg(k)) continue;
+      if (p.shadow_fill[(size_t)k] && !sh_in_reg[(size_t)k])
+        bcast_tile(p.shadow0 + k, -0.0, n);
+      if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
+    }
+  }
   void chunk_run(Value s, mj::Block fail, mj::Block lanes) {
     emit_iv_tile(s, ci(blk::kTile));
     const int nacc = 8 / W;
     // Initialize any non-in_reg shadow tiles (including those written by
     // callout runs, whose prod_run is -1!) before running any run.
-    for (int32_t k = 0; k < n_sh; ++k) {
-      bool is_reg = false;
+    init_shadow_tiles(ci(blk::kTile), [&](int32_t k) {
       for (const ChunkSum& cs : chunk_sums)
-        if (cs.t == p.shadow0 + k && cs.in_reg) is_reg = true;
-      if (!is_reg && p.shadow_fill[(size_t)k] && !sh_in_reg[(size_t)k])
-        bcast_tile(p.shadow0 + k, -0.0, ci(blk::kTile));
-      if (!is_reg && p.shadow_partial[(size_t)k])
-        bcast_tile(mask0 + k, 0.0, ci(blk::kTile));
-    }
+        if (cs.t == p.shadow0 + k && cs.in_reg) return true;
+      return false;
+    });
     DenseTileMap<std::pair<Value, Value>> sum_of;
     for (size_t ri = 0; ri < runs.size(); ++ri) {
       const Run& R = runs[ri];
@@ -2954,14 +2920,12 @@ struct BlockGen {
         b().select(b().cmp(Cond::Eq, st, e.ci32(0)), e.ci32(1), e.ci32(2));
     b().br_cond(b().cmp(Cond::Ge, i, n), done, {end_res}, body, {});
     b().set_block(body);
-    const Value cv = lane_ld(Type::F64V, cond_tile, i);
     Value lane_bits = e.ci32(all_bits);
     if (W > 4) {
       lane_bits = b().select(b().cmp(Cond::Le, b().add(i, ci(W)), n),
                              e.ci32(all_bits), e.ci32(0xF));
     }
-    const Value mm =
-        b().band(b().movemask(b().cmp(Cond::Ne, cv, vsplat(0.0))), lane_bits);
+    const Value mm = cond_movemask(cond_tile, i, lane_bits);
     const Value nst = b().bor(st, mm);
     const Value nsf = b().bor(sf, b().bxor(mm, lane_bits));
     b().br(head, {b().add(i, ci(W)), nst, nsf});
@@ -3018,11 +2982,7 @@ struct BlockGen {
   // run_tiles(s, n, true): the shadows' start, then each run.
   void emit_tiles(Value s, Value n, mj::Block fail) {
     emit_iv_tile(s, n);
-    for (int32_t k = 0; k < n_sh && !single_run_commit; ++k) {
-      if (p.shadow_fill[(size_t)k] && !sh_in_reg[(size_t)k])
-        bcast_tile(p.shadow0 + k, -0.0, n);
-      if (p.shadow_partial[(size_t)k]) bcast_tile(mask0 + k, 0.0, n);
-    }
+    if (!single_run_commit) init_shadow_tiles(n, [](int32_t) { return false; });
     if (p.has_if_mask) {
       if_cond_ready.assign(p.if_conds.size(), 0);
       cur_if_cond_tile = -1;
@@ -3037,10 +2997,8 @@ struct BlockGen {
       const Run& R = runs[r];
       if (R.last == R.first + 1 && p.code[R.first].k == K::IfBegin) {
         const Instr& I = p.code[R.first];
-        const Value all_mask = all_mask_i64(n);
-        const Value m = ensure_if_mask(I.d, n);
         const Value arm_mask =
-            I.flag ? b().band(b().bxor(m, ci(-1)), all_mask) : m;
+            ref_mask_i64({I.d, I.flag == 0}, n, all_mask_i64(n));
         // Find matching IfEnd run.
         size_t end_r = r + 1;
         while (end_r < runs.size() &&

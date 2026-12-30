@@ -141,25 +141,17 @@ bool doubles_bits_equal(const double* a, const double* b, size_t n) {
 
 bool as_int(double d, int64_t* out) {
   const auto n = ir::narrow<int64_t>(d);
-  if (!n) return false;
-  *out = *n;
-  return true;
+  return n ? (*out = *n, true) : false;
 }
 
 bool const_int_value(const Module& m, const std::vector<OpId>& def, ValueId v,
                      int64_t* out) {
-  if (!v.valid() || v.v >= def.size()) return false;
-  const OpId id = def[v.v];
-  if (!id.valid()) return false;
-  const Op op = m.op(id);
-  if (op.kind != OpKind::Const) return false;
+  if (!v.valid() || v.v >= def.size() || !def[v.v].valid()) return false;
+  const Op op = m.op(def[v.v]);
   const Type t = m.type(v);
-  if (t.rank != 0 || t.size() != 1) return false;
-  if (op.aux >= m.pool.size()) return false;
-  return as_int(m.pool[op.aux], out);
+  return op.kind == OpKind::Const && t.rank == 0 && t.size() == 1 &&
+         op.aux < m.pool.size() && as_int(m.pool[op.aux], out);
 }
-
-bool fits_int32(int64_t v) { return pass_detail::fits_i32(v); }
 
 using DropMaskTable = std::vector<std::pair<uint32_t, BitVec>>;
 
@@ -399,11 +391,10 @@ double kernel_site_work_ns(const KernelSite& s) {
   if (s.opcode == OP_WIENER_LPDF || s.opcode == OP_WIENER_PACKED_LPDF)
     return 2500.0;
   static constexpr uint16_t kSlow500[] = {
-      OP_BETA_LCDF,          OP_BETA_LCCDF,        OP_GAMMA_LCDF,
-      OP_GAMMA_LCCDF,        OP_STUDENT_T_LCDF,    OP_STUDENT_T_LCCDF,
-      OP_BINOMIAL_LCDF,      OP_BINOMIAL_LCCDF,    OP_NEG_BINOMIAL_LCDF,
-      OP_NEG_BINOMIAL_LCCDF, OP_POISSON_LCDF,      OP_POISSON_LCCDF,
-      OP_BETA_BINOMIAL_LPMF, OP_HYPERGEOMETRIC_PFQ};
+      OP_BETA_LCDF,         OP_BETA_LCCDF,         OP_GAMMA_LCDF,
+      OP_GAMMA_LCCDF,       OP_BINOMIAL_LCDF,      OP_BINOMIAL_LCCDF,
+      OP_NEG_BINOMIAL_LCDF, OP_NEG_BINOMIAL_LCCDF, OP_POISSON_LCDF,
+      OP_POISSON_LCCDF,     OP_BETA_BINOMIAL_LPMF, OP_HYPERGEOMETRIC_PFQ};
   if (in_table(kSlow500, s.opcode)) return 500.0;
   double elems = (double)std::max<int64_t>(1, s.out_len);
   for (uint8_t j = 0; j < s.n_in && j < s.in_len.size(); ++j)
@@ -473,8 +464,8 @@ struct BodyCheck {
         case OpKind::For: {
           int64_t lo = 0, hi = 0, trips = kUnknownTrips;
           if (const_int_value(m, def, m.in(op, 0), &lo) &&
-              const_int_value(m, def, m.in(op, 1), &hi) && fits_int32(lo) &&
-              fits_int32(hi))
+              const_int_value(m, def, m.in(op, 1), &hi) &&
+              pass_detail::fits_i32(lo) && pass_detail::fits_i32(hi))
             trips = hi >= lo ? (hi - lo + 1) : 0;
           ns += (double)trips *
                 walk_region(m, def, op.region_id(0), check_safety);
@@ -557,7 +548,7 @@ bool match_for_bounds(const Module& m, const std::vector<OpId>& def,
   }
   // Stan loop bounds are 32-bit ints. Holding to that range keeps the trip
   // count, the chunk partition and the row-window proof free of overflow.
-  if (!fits_int32(*lo) || !fits_int32(*hi)) {
+  if (!pass_detail::fits_i32(*lo) || !pass_detail::fits_i32(*hi)) {
     *reason = "For bounds are outside the 32-bit int range";
     return false;
   }
@@ -660,10 +651,10 @@ std::optional<int64_t> iv_offset(const Module& m, const std::vector<OpId>& def,
   // k must be a 32-bit int, so that -k and iv + k cannot overflow.
   if (sub == BinaryOp::IAdd || sub == BinaryOp::ISub) {
     if (m.in(op, 0) == iv && const_int_value(m, def, m.in(op, 1), &k) &&
-        fits_int32(k))
+        pass_detail::fits_i32(k))
       return sub == BinaryOp::IAdd ? k : -k;
     if (sub == BinaryOp::IAdd && m.in(op, 1) == iv &&
-        const_int_value(m, def, m.in(op, 0), &k) && fits_int32(k))
+        const_int_value(m, def, m.in(op, 0), &k) && pass_detail::fits_i32(k))
       return k;
   }
   return std::nullopt;
@@ -704,7 +695,8 @@ std::optional<std::pair<int64_t, int64_t>> row_window(
   };
   walk(walk, for_.region_id(0));
   if (!ok || kmin > kmax) return std::nullopt;
-  if (!fits_int32(lo) || !fits_int32(hi)) return std::nullopt;
+  if (!pass_detail::fits_i32(lo) || !pass_detail::fits_i32(hi))
+    return std::nullopt;
   if (lo + kmin < 0 || hi + kmax >= t.size()) return std::nullopt;
   return std::make_pair(kmin, kmax);
 }
@@ -1474,25 +1466,18 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
   };
   add_carrier(m.region(body_r).args[1 + (size_t)slot].v);
 
-  struct Owner {
-    OpId op{};
-    int arm = -1;
-  };
-  std::vector<Owner> reg_owner(m.regions.size());
-  std::vector<uint8_t> body_ops(m.num_ops(), 0);
-  if (body_r.v < reg_owner.size()) reg_owner[body_r.v] = {for_op, 0};
-  pass_detail::walk_region(m, body_r, [&](OpId oi, RegionId) {
-    body_ops[oi.v] = 1;
-    const Op op = m.op(oi);
-    for (int k = 0; k < op.n_regions; ++k) {
-      const uint32_t rid = op.region_id(k).v;
-      if (rid < reg_owner.size()) reg_owner[rid] = {oi, k};
-    }
-  });
-
   auto op_reg = [&](OpId oi) -> RegionId {
     return oi.v < fn_info.op_region.size() ? fn_info.op_region[oi.v]
                                            : RegionId{};
+  };
+  auto owner_of = [&](RegionId r) -> std::pair<OpId, int> {
+    if (!r.valid() || r.v >= fn_info.region_owner.size()) return {{}, -1};
+    const OpId oid = fn_info.region_owner[r.v];
+    if (!oid.valid()) return {{}, -1};
+    const Op o = m.op(oid);
+    for (int k = 0; k < o.n_regions; ++k)
+      if (o.region_id(k) == r) return {oid, k};
+    return {oid, -1};
   };
 
   bool changed = true;
@@ -1515,26 +1500,24 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
     for (uint32_t cv : cur) {
       if (fn_info.n_uses(ValueId{cv}) != users[cv].size()) return false;
       for (const auto& [uoi, idx] : users[cv]) {
-        if (!body_ops[uoi.v]) return false;
+        if (!fn_info.within(op_reg(uoi), body_r)) return false;
         const Op u = m.op(uoi);
         if (u.kind == OpKind::Insert && idx == 0) {
           if (add_carrier(m.out(u, 0).v)) changed = true;
         } else if (u.kind == OpKind::Extract && idx == 0) {
           // Allowed only if matched as old + delta below.
         } else if (u.kind == OpKind::Yield) {
-          const RegionId ur = op_reg(uoi);
-          if (!ur.valid() || ur.v >= reg_owner.size() ||
-              !reg_owner[ur.v].op.valid())
-            return false;
-          const Owner ow = reg_owner[ur.v];
-          const Op owner = m.op(ow.op);
+          const auto [ow_op, ow_arm] = owner_of(op_reg(uoi));
+          if (!ow_op.valid()) return false;
+          (void)ow_arm;
+          const Op owner = m.op(ow_op);
           if (owner.kind == OpKind::If) {
             if (idx < 0 || idx >= owner.n_out) return false;
             if (add_carrier(m.out(owner, idx).v)) changed = true;
-            mark_drop(plan->drop_if_outs, ow.op, owner.n_out, idx);
+            mark_drop(plan->drop_if_outs, ow_op, owner.n_out, idx);
           } else if (owner.kind == OpKind::For) {
-            if (ow.op != for_op) {
-              if (!add_for_slot(ow.op, owner, idx)) return false;
+            if (ow_op != for_op) {
+              if (!add_for_slot(ow_op, owner, idx)) return false;
             } else if (idx != slot) {
               return false;
             }
@@ -1611,12 +1594,12 @@ bool analyze_scatter_sum_slot(const Module& m, const FnInfo& fn_info,
 
   auto chain = [&](RegionId r) {
     std::vector<std::pair<uint32_t, int>> out;
-    for (int d = 0;
-         d < 256 && r.v < reg_owner.size() && reg_owner[r.v].op.valid(); ++d) {
-      const Owner ow = reg_owner[r.v];
-      out.push_back({ow.op.v, ow.arm});
+    for (int d = 0; d < 256; ++d) {
+      const auto [ow_op, ow_arm] = owner_of(r);
+      if (!ow_op.valid()) break;
+      out.push_back({ow_op.v, ow_arm});
       if (r == body_r) break;
-      r = op_reg(ow.op);
+      r = op_reg(ow_op);
       if (!r.valid()) break;
     }
     return out;
@@ -1655,12 +1638,19 @@ struct SlotTrack {
 struct OverlayRef {
   int slot = -1;
   std::vector<uint8_t> written;
+  int64_t bytes() const {
+    return (int64_t)sizeof(*this) + (int64_t)written.size();
+  }
 };
 
 struct LocalMaskRef {
   int copy_slot = -1;
   std::vector<uint8_t> is_nan;
   std::vector<uint8_t> copied;
+  int64_t bytes() const {
+    return (int64_t)sizeof(*this) + (int64_t)is_nan.size() +
+           (int64_t)copied.size();
+  }
 };
 
 // Lightweight 8-byte symbolic tag per ValueId. Concrete doubles live directly
@@ -1676,6 +1666,52 @@ struct SymTag {
   int32_t id = -1;  // overlay_id or mask_id when Overlay/LocalMask
 };
 
+template <typename T, SymTag::Kind TagKind>
+struct SymPool {
+  std::vector<T> items;
+  int64_t bytes = 0;
+
+  size_t size() const { return items.size(); }
+  void clear() {
+    items.clear();
+    bytes = 0;
+  }
+  T& operator[](size_t i) { return items[i]; }
+  const T& operator[](size_t i) const { return items[i]; }
+
+  int push(T item, int64_t avail_bytes) {
+    const int64_t add = item.bytes();
+    if (add > avail_bytes) return -1;
+    bytes += add;
+    items.push_back(std::move(item));
+    return (int)items.size() - 1;
+  }
+
+  void compact(size_t mark, std::initializer_list<std::vector<SymTag>*> live) {
+    if (items.size() <= mark) return;
+    int64_t old_bytes = 0, kept_bytes = 0;
+    for (size_t i = mark; i < items.size(); ++i) old_bytes += items[i].bytes();
+    std::vector<T> kept;
+    std::vector<int> remap(items.size() - mark, -1);
+    for (auto* vec : live) {
+      if (!vec) continue;
+      for (SymTag& st : *vec) {
+        if (st.kind != TagKind || (size_t)st.id < mark) continue;
+        int& slot = remap[(size_t)st.id - mark];
+        if (slot < 0) {
+          slot = (int)(mark + kept.size());
+          kept.push_back(std::move(items[(size_t)st.id]));
+        }
+        st.id = slot;
+      }
+    }
+    for (const T& item : kept) kept_bytes += item.bytes();
+    bytes = std::max<int64_t>(0, bytes - (old_bytes - kept_bytes));
+    items.resize(mark);
+    for (auto& item : kept) items.push_back(std::move(item));
+  }
+};
+
 // Abstract reset-independence tracer backed by pass_detail::FoldEvaluator.
 struct SegTracer {
   Module& m;
@@ -1686,8 +1722,8 @@ struct SegTracer {
   FoldEvaluator& ev;
   int K = 0;
 
-  std::vector<OverlayRef> overlays;
-  std::vector<LocalMaskRef> local_masks;
+  SymPool<OverlayRef, SymTag::Overlay> overlays;
+  SymPool<LocalMaskRef, SymTag::LocalMask> local_masks;
   std::vector<SymTag> cur_sym;
   std::vector<uint8_t> cur_present;
   std::vector<uint32_t> cur_dirty;
@@ -1711,8 +1747,6 @@ struct SegTracer {
   bool track_scatter_indices_ = false;
   std::vector<uint8_t> scatter_has_last_idx_;
   std::vector<int64_t> scatter_last_idx_;
-  int64_t overlay_bytes_ = 0;
-  int64_t local_mask_bytes_ = 0;
 
   void ensure_sym_capacity() {
     const size_t nv = m.types.size();
@@ -1769,75 +1803,28 @@ struct SegTracer {
     return ev.value(v);
   }
 
-  static int64_t overlay_byte_cost(const OverlayRef& ov) {
-    return (int64_t)sizeof(OverlayRef) + (int64_t)ov.written.size();
-  }
-
-  static int64_t local_mask_byte_cost(const LocalMaskRef& lm) {
-    return (int64_t)sizeof(LocalMaskRef) + (int64_t)lm.is_nan.size() +
-           (int64_t)lm.copied.size();
-  }
-
-  template <typename T, typename CostFn>
-  int alloc_budgeted(std::vector<T>& pool, int64_t& used, CostFn&& cost_fn,
-                     T item) {
-    const int64_t add = cost_fn(item);
-    if (add > kSegMaxOverlayBytes - (overlay_bytes_ + local_mask_bytes_)) {
-      fail("staging overlay mask memory budget exceeded");
-      return -1;
-    }
-    used += add;
-    const int id = (int)pool.size();
-    pool.push_back(std::move(item));
-    return id;
+  int64_t pool_avail() const {
+    return kSegMaxOverlayBytes - (overlays.bytes + local_masks.bytes);
   }
 
   int new_overlay(int slot, std::vector<uint8_t> w) {
-    return alloc_budgeted(overlays, overlay_bytes_, overlay_byte_cost,
-                          OverlayRef{slot, std::move(w)});
+    const int id = overlays.push({slot, std::move(w)}, pool_avail());
+    if (id < 0) fail("staging overlay mask memory budget exceeded");
+    return id;
   }
 
   int new_local_mask(int copy_slot, std::vector<uint8_t> is_nan,
                      std::vector<uint8_t> copied) {
-    return alloc_budgeted(
-        local_masks, local_mask_bytes_, local_mask_byte_cost,
-        LocalMaskRef{copy_slot, std::move(is_nan), std::move(copied)});
-  }
-
-  template <typename T, typename CostFn>
-  static void compact_pool(std::vector<T>& pool, int64_t& bytes, size_t mark,
-                           SymTag::Kind kind, CostFn&& cost_fn,
-                           std::initializer_list<std::vector<SymTag>*> live) {
-    if (pool.size() <= mark) return;
-    int64_t old_bytes = 0;
-    for (size_t i = mark; i < pool.size(); ++i) old_bytes += cost_fn(pool[i]);
-    std::vector<T> kept;
-    std::vector<int> remap(pool.size() - mark, -1);
-    for (auto* vec : live) {
-      if (!vec) continue;
-      for (SymTag& st : *vec) {
-        if (st.kind != kind || (size_t)st.id < mark) continue;
-        int& slot = remap[(size_t)st.id - mark];
-        if (slot < 0) {
-          slot = (int)(mark + kept.size());
-          kept.push_back(std::move(pool[(size_t)st.id]));
-        }
-        st.id = slot;
-      }
-    }
-    int64_t kept_bytes = 0;
-    for (const T& item : kept) kept_bytes += cost_fn(item);
-    bytes = std::max<int64_t>(0, bytes - (old_bytes - kept_bytes));
-    pool.resize(mark);
-    for (auto& item : kept) pool.push_back(std::move(item));
+    const int id = local_masks.push(
+        {copy_slot, std::move(is_nan), std::move(copied)}, pool_avail());
+    if (id < 0) fail("staging overlay mask memory budget exceeded");
+    return id;
   }
 
   void compact_symvals_to(size_t ov_mark, size_t lm_mark,
                           std::initializer_list<std::vector<SymTag>*> live) {
-    compact_pool(overlays, overlay_bytes_, ov_mark, SymTag::Overlay,
-                 overlay_byte_cost, live);
-    compact_pool(local_masks, local_mask_bytes_, lm_mark, SymTag::LocalMask,
-                 local_mask_byte_cost, live);
+    overlays.compact(ov_mark, live);
+    local_masks.compact(lm_mark, live);
   }
 
   void rollback_and_compact(size_t mark, size_t ov_mark, size_t lm_mark,
@@ -2265,6 +2252,17 @@ struct SegTracer {
     set_sym(out.v, SymTag{});
   }
 
+  void read_overlay_elem_or_all(ValueId base, const Op& op, int n_idx,
+                                bool is_run, int64_t run_len) {
+    const SymTag bsv = lookup_sym(base);
+    if (bsv.kind != SymTag::Overlay) return;
+    const OverlayRef& ov = overlays[(size_t)bsv.id];
+    visit_indexed(
+        op, base, n_idx, is_run, run_len, ov.slot,
+        [&](int64_t e) { mark_rbw_elem(ov.slot, e, ov.written); },
+        [&]() { mark_rbw_all(ov.slot, ov.written); });
+  }
+
   void trace_extract(OpId oi, const Op& op) {
     if (try_fold_pure(oi, op)) return;
     const ValueId base = m.in(op, 0);
@@ -2277,39 +2275,23 @@ struct SegTracer {
           (size_t)flat < lm.is_nan.size()) {
         if (lm.is_nan[(size_t)flat]) {
           const double qnan = std::numeric_limits<double>::quiet_NaN();
-          set_data(m.out(op, 0), &qnan);
-          return;
+          return set_data(m.out(op, 0), &qnan);
         }
         mark_local_mask_copied_rbw(lm, flat);
       } else {
         mark_local_mask_copied_rbw(lm);
       }
-      set_sym(m.out(op, 0).v, SymTag{});
-      return;
-    }
-    if (bsv.kind == SymTag::Overlay) {
-      const OverlayRef& ov = overlays[(size_t)bsv.id];
-      int64_t flat = 0;
-      if (eval_flat_idx(op, 1, op.n_in - 1, m.type(base), &flat))
-        mark_rbw_elem(ov.slot, flat, ov.written);
-      else
-        mark_rbw_all(ov.slot, ov.written);
+    } else if (bsv.kind == SymTag::Overlay) {
+      read_overlay_elem_or_all(base, op, op.n_in - 1, false, 0);
     }
     set_sym(m.out(op, 0).v, SymTag{});
   }
 
   void trace_gather(OpId oi, const Op& op) {
     if (try_fold_pure(oi, op)) return;
-    const ValueId base = m.in(op, 0);
     read_whole(m.in(op, 1));
-    const SymTag bsv = lookup_sym(base);
-    if (bsv.kind == SymTag::Overlay) {
-      const OverlayRef& ov = overlays[(size_t)bsv.id];
-      visit_indexed(
-          op, base, 1, (op.law & kGatherRun) != 0, m.type(m.out(op, 0)).size(),
-          ov.slot, [&](int64_t e) { mark_rbw_elem(ov.slot, e, ov.written); },
-          [&]() { mark_rbw_all(ov.slot, ov.written); });
-    }
+    read_overlay_elem_or_all(m.in(op, 0), op, 1, (op.law & kGatherRun) != 0,
+                             m.type(m.out(op, 0)).size());
     set_sym(m.out(op, 0).v, SymTag{});
   }
 
@@ -2675,9 +2657,9 @@ struct SegTracer {
     const double* lo_d = lookup_data(m.in(op, 0));
     const double* hi_d = lookup_data(m.in(op, 1));
     int64_t ilo = 0, ihi = 0;
-    const bool known_bounds = lo_d && hi_d && as_int(lo_d[0], &ilo) &&
-                              as_int(hi_d[0], &ihi) && fits_int32(ilo) &&
-                              fits_int32(ihi);
+    const bool known_bounds =
+        lo_d && hi_d && as_int(lo_d[0], &ilo) && as_int(hi_d[0], &ihi) &&
+        pass_detail::fits_i32(ilo) && pass_detail::fits_i32(ihi);
     const Region& br = m.region(op, 0);
     const int n_carry = op.n_out;
     const SavedMarks mk = save_marks();
@@ -2841,8 +2823,6 @@ struct SegTracer {
     ensure_sym_capacity();
     overlays.clear();
     local_masks.clear();
-    overlay_bytes_ = 0;
-    local_mask_bytes_ = 0;
     clear_sym();
     in_nan_guard_ = false;
     approved_nan_bool_ = ValueId{};
@@ -3136,8 +3116,8 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
       if (o.kind == OpKind::For) {
         int64_t fl = 0, fh = 0;
         if (!as_int(*ev.value(m.in(o, 0)), &fl) ||
-            !as_int(*ev.value(m.in(o, 1)), &fh) || !fits_int32(fl) ||
-            !fits_int32(fh) || fh < fl ||
+            !as_int(*ev.value(m.in(o, 1)), &fh) || !pass_detail::fits_i32(fl) ||
+            !pass_detail::fits_i32(fh) || fh < fl ||
             (fh - fl + 1) > kSegMaxInnerForTrips ||
             !region_is_fold_pure(m, o.region_id(0)))
           continue;
@@ -3492,22 +3472,17 @@ SegPlan analyze_segmented_parfor_impl(Module& m, const StageMap& stage,
   return p_none;
 }
 
-void remap_value_in_fn(Module& m, uint32_t fn_idx, ValueId from, ValueId to) {
-  pass_detail::walk_region(m, m.functions[fn_idx].body, [&](OpId oi, RegionId) {
-    const Op op = m.op(oi);
-    for (int k = 0; k < op.n_in; ++k)
-      if (m.in(op, k) == from) m.operands[op.first_in + (uint32_t)k] = to;
-  });
-  if (fn_idx < m.functions.size())
-    for (ValueId& rv : m.functions[fn_idx].results)
-      if (rv == from) rv = to;
-}
-
-void erase_op_in_fn(Module& m, uint32_t fn_idx, OpId target) {
+void erase_ops_in_fn(Module& m, uint32_t fn_idx,
+                     const std::vector<OpId>& targets) {
+  if (targets.empty()) return;
   pass_detail::walk_regions(m, m.functions[fn_idx].body, [&](RegionId r) {
     auto& ops = m.regions[r.v].ops;
-    auto it = std::find(ops.begin(), ops.end(), target);
-    if (it != ops.end()) ops.erase(it);
+    ops.erase(std::remove_if(ops.begin(), ops.end(),
+                             [&](OpId id) {
+                               return std::find(targets.begin(), targets.end(),
+                                                id) != targets.end();
+                             }),
+              ops.end());
   });
 }
 
@@ -3889,18 +3864,18 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
   if (!res_v.valid()) return false;
 
   const uint8_t tadd_flags = kEffect | (cc.any_compensated ? kCompensated : 0);
-  std::vector<std::pair<ValueId, ValueId>> remaps;
+  pass_detail::Remap remaps;
   std::vector<OpId> erases;
   for (int k = 0; k < K; ++k) {
     const size_t sk = (size_t)k;
     const SlotClass sc = plan.slot_class[sk];
     if (sc == SlotClass::ReadOnly && plan.out_used_outside[sk]) {
-      remaps.push_back({m.out(orig_for, k), prol_vals[sk]});
+      remaps.set(m.out(orig_for, k), prol_vals[sk]);
     } else if (sc == SlotClass::DataCarried && plan.out_used_outside[sk]) {
-      const ValueId cv = emit_const_pool(m, m.type(m.out(orig_for, k)),
-                                         plan.final_data[sk].data(),
-                                         plan.final_data[sk].size(), &pre_ops);
-      remaps.push_back({m.out(orig_for, k), cv});
+      remaps.set(m.out(orig_for, k),
+                 emit_const_pool(m, m.type(m.out(orig_for, k)),
+                                 plan.final_data[sk].data(),
+                                 plan.final_data[sk].size(), &pre_ops));
     } else if (sc == SlotClass::ScatterSum) {
       const auto& sp = plan.scatter_plans[sk];
       erases.push_back(sp.sum_op);
@@ -3923,7 +3898,7 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
               emit_simple_op(m, OpKind::Binary, (uint16_t)BinaryOp::Add,
                              {psum_v, res_v}, add_t, &pre_ops, nullptr, false);
         }
-        remaps.push_back({sp.sum_out, total_v});
+        remaps.set(sp.sum_out, total_v);
       }
     }
   }
@@ -3933,8 +3908,8 @@ bool stage_and_outline_segmented_loop(Module& m, uint32_t fn_idx,
 
   if (!replace_op_with_ops(m, parent_region, plan.for_op, pre_ops))
     return false;
-  for (const auto& [from, to] : remaps) remap_value_in_fn(m, fn_idx, from, to);
-  for (OpId eop : erases) erase_op_in_fn(m, fn_idx, eop);
+  if (!remaps.empty()) pass_detail::apply_remap(m, fn_idx, remaps);
+  erase_ops_in_fn(m, fn_idx, erases);
   return true;
 }
 
@@ -4358,11 +4333,8 @@ struct ParForState : KernelState {
 
   void ensure_chunk_grads() {
     if (chunk_grads.size() == (size_t)spec.chunks) return;
-    std::vector<std::vector<double>> tmp;
-    tmp.reserve((size_t)spec.chunks);
-    for (int64_t c = 0; c < spec.chunks; ++c)
-      tmp.emplace_back((size_t)n_inputs, 0.0);
-    chunk_grads = std::move(tmp);
+    chunk_grads.assign((size_t)spec.chunks,
+                       std::vector<double>((size_t)n_inputs, 0.0));
   }
 
   WorkerSlot& acquire_worker() {

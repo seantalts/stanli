@@ -1,0 +1,31 @@
+// student_t_cdf(y | nu, mu, sigma), after Stan Math's
+// prim/prob/student_t_cdf.hpp.
+real student_t_cdf(real y, real nu, real mu, real sigma) {
+  check_not_nan("student_t_cdf", "Random variable", y);
+  check_positive_finite("student_t_cdf", "Degrees of freedom parameter", nu);
+  check_finite("student_t_cdf", "Location parameter", mu);
+  check_positive_finite("student_t_cdf", "Scale parameter", sigma);
+  if (any_empty()) return 1;
+  real inf_neg = y == negative_infinity() ? 1.0 : 0.0;
+  real inf_pos = y == positive_infinity() ? 1.0 : 0.0;
+  real y_fin = (inf_neg != 0.0 || inf_pos != 0.0) ? mu : y;
+  real t = (y_fin - mu) / sigma;
+  real t_zero = t == 0.0 ? 1.0 : 0.0;
+  real t_safe = t_zero != 0.0 ? 1.0 : t;
+  real q = nu / (t_safe * t_safe);
+  real r = 1.0 / (1.0 + q);
+  real small_q = q < 2.0 ? 1.0 : 0.0;
+  real z = small_q != 0.0 ? inc_beta(0.5 * nu, 0.5, 1.0 - r)
+                          : (1.0 - inc_beta(0.5, 0.5 * nu, r));
+  real p = t_safe > 0.0 ? (1.0 - 0.5 * z) : (0.5 * z);
+  real big_nu = nu > 1e4 ? 1.0 : 0.0;
+  real nu_safe = big_nu != 0.0 ? 1.0 : nu;
+  real f_small = exp(lgamma(0.5 * (nu_safe + 1.0)) - lgamma(0.5 * nu_safe) -
+                     0.5 * log(nu_safe * pi()));
+  real inv_nu = 1.0 / nu;
+  real f_big = (1.0 / sqrt(2.0 * pi())) *
+               (1.0 - 0.25 * inv_nu + (1.0 / 32.0) * inv_nu * inv_nu);
+  real f_std = big_nu != 0.0 ? f_big : f_small;
+  real p_mid = t_zero != 0.0 ? (0.5 + t * f_std) : p;
+  return inf_neg != 0.0 ? 0.0 : (inf_pos != 0.0 ? 1.0 : p_mid);
+}

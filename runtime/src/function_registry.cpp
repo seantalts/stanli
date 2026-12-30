@@ -623,14 +623,15 @@ constexpr DensityRow kDensityRows[] = {
     FR_AI("discrete_range_lcdf", 3, AllIntegerDensity::DiscreteRangeLcdf),
     FR_AI("discrete_range_lccdf", 3, AllIntegerDensity::DiscreteRangeLccdf),
 #define STANLI_DENSITY_ENTRY(code, fn, n) {#fn, {code, n, 0}},
-    STANLI_STDLIB_DENSITY_LIST(STANLI_DENSITY_ENTRY)
-        STANLI_SCALAR_CDF_LIST(STANLI_DENSITY_ENTRY)
+    STANLI_STDLIB_DENSITY_LIST(STANLI_DENSITY_ENTRY) STANLI_SCALAR_CDF_LIST(
+        STANLI_DENSITY_ENTRY)
 #undef STANLI_DENSITY_ENTRY
 #define STANLI_STDLIB_LPMF_ENTRY(code, fn, n_int, n_real)            \
   {#fn,                                                              \
    {code, (n_int) + (n_real), n_int, false, DensityShape::Plain, -1, \
     (n_int) == 1}},
-            STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_ENTRY)
+        STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_LPMF_ENTRY)
+            STANLI_STDLIB_INT_CDF_LIST(STANLI_STDLIB_LPMF_ENTRY)
 #undef STANLI_STDLIB_LPMF_ENTRY
 #define STANLI_INT_CDF_ENTRY(code, fn, nreal) \
   {#fn, {code, nreal + 1, 1, false, DensityShape::Plain, -1, true}},

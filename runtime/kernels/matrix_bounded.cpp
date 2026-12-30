@@ -12,6 +12,7 @@
 //     active gradients.
 #include "matrix_fns_impl.hpp"
 
+#include <stanli/jit_small_linalg.hpp>
 #include <stanli/math_checks.hpp>
 #include <stan/math/prim/fun/constants.hpp>
 
@@ -26,7 +27,9 @@ namespace stanli {
 namespace {
 namespace bounded_detail {
 
-using MapV = Eigen::Map<VecD>;
+using SMap = Eigen::Map<MatD, 0, Eigen::OuterStride<>>;
+using CSMap = Eigen::Map<const MatD, 0, Eigen::OuterStride<>>;
+using Stride = Eigen::OuterStride<>;
 
 int64_t checked_dim(const char* fn, const char* name, const Desc& d,
                     int64_t max_dim) {
@@ -56,6 +59,50 @@ bool has_adj2(const KernelCtx& ctx) {
   return has_adj(ctx, 0) || has_adj(ctx, 1);
 }
 void fill_zero(double* dst, int64_t len) { std::fill_n(dst, len, 0.0); }
+
+void zero_pad_rect(double* dst, int64_t max_r, int64_t max_c, int64_t r,
+                   int64_t c) {
+  if (r < max_r)
+    for (int64_t j = 0; j < c; ++j)
+      std::fill_n(dst + j * max_r + r, max_r - r, 0.0);
+  if (c < max_c) std::fill_n(dst + c * max_r, (max_c - c) * max_r, 0.0);
+}
+
+void copy_rect(double* dst, int64_t ld_dst, const double* src, int64_t ld_src,
+               int64_t r, int64_t c) {
+  if (dst == src && ld_dst == ld_src) return;
+  for (int64_t j = 0; j < c; ++j)
+    std::copy_n(src + j * ld_src, r, dst + j * ld_dst);
+}
+
+MapM alloc_mat(ScratchMark& mark, int64_t r, int64_t c) {
+  return MapM(mark.alloc<double>(static_cast<size_t>(r * c)), r, c);
+}
+
+MapM alloc_rect(ScratchMark& mark, const double* src, int64_t ld, int64_t r,
+                int64_t c) {
+  MapM dst = alloc_mat(mark, r, c);
+  copy_rect(dst.data(), r, src, ld, r, c);
+  return dst;
+}
+
+MapM alloc_lower(ScratchMark& mark, const double* src, int64_t ld, int64_t k) {
+  MapM dst = alloc_mat(mark, k, k);
+  dst.setZero();
+  for (int64_t j = 0; j < k; ++j)
+    for (int64_t i = j; i < k; ++i) dst(i, j) = src[i + j * ld];
+  return dst;
+}
+
+template <bool Lower = false, typename MatT>
+void accum_sub(double* dst, int64_t ld, const MatT& g) {
+  if constexpr (Lower) {
+    SMap(dst, g.rows(), g.rows(), Stride(ld)).triangularView<Eigen::Lower>() +=
+        g;
+  } else {
+    SMap(dst, g.rows(), g.cols(), Stride(ld)).noalias() += g;
+  }
+}
 
 int64_t req_dim(const char* fn, const KernelCtx& ctx, int ii, int ai,
                 const char* name) {
@@ -95,94 +142,56 @@ bool prep1_bwd(const char* fn, const KernelCtx& ctx, int64_t& max_n,
   return k > 0;
 }
 
-MapM alloc_mat(ScratchMark& mark, int64_t r, int64_t c) {
-  return MapM(mark.alloc<double>(static_cast<size_t>(r * c)), r, c);
+void gemm_s(bool ta, bool tb, int64_t m, int64_t n, int64_t k, double alpha,
+            const double* a, int64_t lda, const double* b, int64_t ldb,
+            double beta, double* c, int64_t ldc) {
+  if (dense_blas::use_gemm(m, n, k) &&
+      dense_blas::gemm(ta, tb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc))
+    return;
+  const CSMap A(a, ta ? k : m, ta ? m : k, Stride(lda));
+  const CSMap B(b, tb ? n : k, tb ? k : n, Stride(ldb));
+  SMap C(c, m, n, Stride(ldc));
+  auto apply = [&](const auto& prod) {
+    if (beta == 0.0) {
+      if (alpha == 1.0)
+        C.noalias() = prod;
+      else
+        C.noalias() = alpha * prod;
+    } else if (beta == 1.0 && alpha == 1.0) {
+      C.noalias() += prod;
+    } else {
+      C.noalias() = beta * C + alpha * prod;
+    }
+  };
+  if (!ta && !tb)
+    apply(A * B);
+  else if (ta && !tb)
+    apply(A.transpose() * B);
+  else if (!ta && tb)
+    apply(A * B.transpose());
+  else
+    apply(A.transpose() * B.transpose());
 }
 
-MapM alloc_id(ScratchMark& mark, int64_t k) {
-  MapM id = alloc_mat(mark, k, k);
-  id.setIdentity();
-  return id;
-}
-
-MapM pack_rect(ScratchMark& mark, const double* src, int64_t ld, int64_t r,
-               int64_t c) {
-  MapM dst = alloc_mat(mark, r, c);
-  for (int64_t j = 0; j < c; ++j)
-    std::copy_n(src + j * ld, r, dst.data() + j * r);
-  return dst;
-}
-
-MapM pack_lower(ScratchMark& mark, const double* src, int64_t ld, int64_t k) {
-  MapM dst = alloc_mat(mark, k, k);
-  dst.setZero();
-  for (int64_t j = 0; j < k; ++j)
-    for (int64_t i = j; i < k; ++i) dst(i, j) = src[i + j * ld];
-  return dst;
-}
-
-MapV pack_vec(ScratchMark& mark, const double* src, int64_t k) {
-  MapV dst(mark.alloc<double>(static_cast<size_t>(k)), k);
-  std::copy_n(src, k, dst.data());
-  return dst;
-}
-
-template <typename MatT>
-void scatter_rect_zero(const MatT& src, double* dst, int64_t max_r,
-                       int64_t max_c) {
-  fill_zero(dst, max_r * max_c);
-  const int64_t r = src.rows(), c = src.cols();
-  for (int64_t j = 0; j < c; ++j)
-    std::copy_n(src.data() + j * r, r, dst + j * max_r);
-}
-
-template <typename MatT>
-void accum_rect(const MatT& g, double* dst, int64_t ld) {
-  for (int64_t j = 0; j < g.cols(); ++j)
-    for (int64_t i = 0; i < g.rows(); ++i) dst[i + j * ld] += g(i, j);
-}
-
-template <typename MatT>
-void accum_lower(const MatT& g, double* dst, int64_t ld) {
-  for (int64_t j = 0; j < g.rows(); ++j)
-    for (int64_t i = j; i < g.rows(); ++i) dst[i + j * ld] += g(i, j);
-}
-
-template <typename VecT>
-void accum_vec(const VecT& g, double* dst) {
-  for (int64_t i = 0; i < g.size(); ++i) dst[i] += g[i];
-}
-
-MapM dgemm_alloc(ScratchMark& mark, int64_t r, int64_t c, int64_t k,
-                 const double* a, int64_t lda, bool ta, const double* b,
-                 int64_t ldb, bool tb, double alpha = 1.0) {
-  MapM out = alloc_mat(mark, r, c);
-  eigen_dgemm_into(out.data(), r, c, k, a, lda, ta, b, ldb, tb, alpha, 0.0);
-  return out;
-}
-
-MapM symmetrize_half(ScratchMark& mark, const MapM& a) {
-  MapM sym = alloc_mat(mark, a.rows(), a.rows());
-  sym.noalias() = 0.5 * a + 0.5 * a.transpose();
-  return sym;
-}
-
-Eigen::LLT<Eigen::Ref<MatD>> factor_spd_inplace(const char* fn, const char* arg,
-                                                MapM& A,
-                                                MapM* sym_out = nullptr) {
+template <typename MatA, typename MatL>
+Eigen::LLT<Eigen::Ref<MatD, 0, Stride>> factor_spd(const char* fn,
+                                                   const char* arg,
+                                                   const MatA& A, MatL& out,
+                                                   bool sym = false) {
   stanli::checks::check_symmetric(fn, arg, A);
   stanli::checks::check_not_nan(fn, arg, A);
-  if (sym_out) sym_out->noalias() = 0.5 * A + 0.5 * A.transpose();
-  MapM& target = sym_out ? *sym_out : A;
-  Eigen::LLT<Eigen::Ref<MatD>> llt(target);
-  if (llt.info() != Eigen::Success || !(target.diagonal().array() > 0.0).all())
+  if (sym)
+    out.noalias() = 0.5 * A + 0.5 * A.transpose();
+  else if (out.data() != A.data())
+    out.noalias() = A;
+  Eigen::LLT<Eigen::Ref<MatD, 0, Stride>> llt(out);
+  if (llt.info() != Eigen::Success || !(out.diagonal().array() > 0.0).all())
     stanli::checks::throw_domain_error(fn, "Matrix",
                                        " is not positive definite", arg);
   return llt;
 }
 
-void check_finite_vec(const char* fn, const char* arg,
-                      const Eigen::Ref<const VecD>& v) {
+void check_finite_vec(const char* fn, const char* arg, const CMapV& v) {
   for (int64_t i = 0; i < v.size(); ++i)
     if (!std::isfinite(v[i]))
       stanli::checks::throw_domain_error(fn, arg, v[i],
@@ -194,23 +203,23 @@ void bchol_fwd(KernelCtx& ctx) {
   static constexpr const char* fn = "cholesky_decompose";
   int64_t max_n, k;
   if (!prep1_fwd(fn, ctx, max_n, k, 0.0, true)) return;
-  ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
-  (void)factor_spd_inplace(fn, "m", A);
-  A.triangularView<Eigen::StrictlyUpper>().setZero();
-  scatter_rect_zero(A, ctx.out.data, max_n, max_n);
+  const CSMap A(ctx.in[0].data, k, k, Stride(max_n));
+  SMap L(ctx.out.data, k, k, Stride(max_n));
+  (void)factor_spd(fn, "m", A, L);
+  L.triangularView<Eigen::StrictlyUpper>().setZero();
+  zero_pad_rect(ctx.out.data, max_n, max_n, k, k);
 }
 
 void bchol_bwd(KernelCtx& ctx) {
   int64_t max_n, k;
   if (!prep1_bwd("cholesky_decompose", ctx, max_n, k)) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM L = pack_lower(mark, ctx.out.data, max_n, k);
-  MapM G = pack_lower(mark, ctx.out_adj_vec.data, max_n, k);
+  MapM L = alloc_lower(mark, ctx.out.data, max_n, k);
+  MapM G = alloc_lower(mark, ctx.out_adj_vec.data, max_n, k);
   MapM dA = alloc_mat(mark, k, k);
   dA.setZero();
   chol_bwd_lower(L.data(), G.data(), k, dA.data(), mark.arena());
-  accum_lower(dA, ctx.in_adj[0].data, max_n);
+  accum_sub<true>(ctx.in_adj[0].data, max_n, dA);
 }
 
 // 2 & 3. OP_BOUNDED_MDIVIDE_LEFT_{TRI_LOW,SPD}
@@ -223,23 +232,38 @@ void bsolve_fwd(KernelCtx& ctx) {
     fill_zero(ctx.out.data, max_n * max_m);
     return;
   }
-  ScratchMark mark(ctx_scratch(ctx));
-  MapM A = Spd ? pack_rect(mark, ctx.in[0].data, max_n, k, k)
-               : pack_lower(mark, ctx.in[0].data, max_n, k);
   if constexpr (Spd) {
-    const Eigen::LLT<Eigen::Ref<MatD>> llt = factor_spd_inplace(fn, "A", A);
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+    if (m > 0 && k <= 4 &&
+        jit_small_linalg::spd_solve_left_fwd(
+            k, m, ctx.in[0].data, max_n, ctx.in[1].data, max_n, ctx.out.data,
+            max_n, checks::kConstraintTolerance) == 0) {
+      zero_pad_rect(ctx.out.data, max_n, max_m, k, m);
+      return;
+    }
+#endif
+    ScratchMark mark(ctx_scratch(ctx));
+    MapM L = alloc_mat(mark, k, k);
+    const auto llt =
+        factor_spd(fn, "A", CSMap(ctx.in[0].data, k, k, Stride(max_n)), L);
     if (m == 0) {
       fill_zero(ctx.out.data, max_n * max_m);
       return;
     }
-    MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
-    llt.solveInPlace(B);
-    scatter_rect_zero(B, ctx.out.data, max_n, max_m);
+    copy_rect(ctx.out.data, max_n, ctx.in[1].data, max_n, k, m);
+    SMap X(ctx.out.data, k, m, Stride(max_n));
+    llt.solveInPlace(X);
+    zero_pad_rect(ctx.out.data, max_n, max_m, k, m);
     return;
   }
-  MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
-  A.triangularView<Eigen::Lower>().solveInPlace(B);
-  scatter_rect_zero(B, ctx.out.data, max_n, max_m);
+  const double* A_ptr = ctx.in[0].data;
+  ScratchMark mark(ctx.out.data == A_ptr ? ctx_scratch(ctx) : nullptr);
+  if (ctx.out.data == A_ptr) A_ptr = alloc_lower(mark, A_ptr, max_n, k).data();
+  const int64_t lda = (ctx.out.data == ctx.in[0].data) ? k : max_n;
+  copy_rect(ctx.out.data, max_n, ctx.in[1].data, max_n, k, m);
+  dense_blas::trsm_or_portable(true, true, false, false, k, m, 1.0, A_ptr, lda,
+                               ctx.out.data, max_n);
+  zero_pad_rect(ctx.out.data, max_n, max_m, k, m);
 }
 
 template <bool Spd>
@@ -249,23 +273,31 @@ void bsolve_bwd(KernelCtx& ctx) {
   const auto [k, m] = req_dims<2>(fn, ctx, {"k", "m"});
   const int64_t max_n = ctx.idata[0];
   if (k == 0 || m == 0) return;
+#if defined(STANLI_HAS_JIT_SMALL_LINALG)
+  if constexpr (Spd) {
+    if (k <= 4 &&
+        jit_small_linalg::spd_solve_left_bwd(
+            k, m, ctx.in[0].data, max_n, ctx.out.data, max_n,
+            ctx.out_adj_vec.data, max_n, has_adj(ctx, 0), has_adj(ctx, 1),
+            ctx.in_adj[0].data, max_n, ctx.in_adj[1].data, max_n) == 0)
+      return;
+  }
+#endif
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = Spd ? pack_rect(mark, ctx.in[0].data, max_n, k, k)
-               : pack_lower(mark, ctx.in[0].data, max_n, k);
-  MapM X = pack_rect(mark, ctx.out.data, max_n, k, m);
-  MapM dB = pack_rect(mark, ctx.out_adj_vec.data, max_n, k, m);
-  if constexpr (Spd)
+  MapM dB = alloc_rect(mark, ctx.out_adj_vec.data, max_n, k, m);
+  if constexpr (Spd) {
+    MapM A = alloc_rect(mark, ctx.in[0].data, max_n, k, k);
     Eigen::LLT<Eigen::Ref<MatD>>(A).solveInPlace(dB);
-  else
-    A.triangularView<Eigen::Lower>().transpose().solveInPlace(dB);
-  if (has_adj(ctx, 1)) accum_rect(dB, ctx.in_adj[1].data, max_n);
+  } else {
+    dense_blas::trsm_or_portable(true, true, true, false, k, m, 1.0,
+                                 ctx.in[0].data, max_n, dB.data(), k);
+  }
+  if (has_adj(ctx, 1)) accum_sub(ctx.in_adj[1].data, max_n, dB);
   if (has_adj(ctx, 0)) {
-    MapM dA = dgemm_alloc(mark, k, k, m, dB.data(), k, false, X.data(), k, true,
-                          -1.0);
-    if constexpr (Spd)
-      accum_rect(dA, ctx.in_adj[0].data, max_n);
-    else
-      accum_lower(dA, ctx.in_adj[0].data, max_n);
+    MapM dA = alloc_mat(mark, k, k);
+    gemm_s(false, true, k, k, m, -1.0, dB.data(), k, ctx.out.data, max_n, 0.0,
+           dA.data(), k);
+    accum_sub<!Spd>(ctx.in_adj[0].data, max_n, dA);
   }
 }
 
@@ -275,27 +307,28 @@ void binv_spd_fwd(KernelCtx& ctx) {
   int64_t max_n, k;
   if (!prep1_fwd(fn, ctx, max_n, k, 0.0, true)) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
+  MapM sym = alloc_mat(mark, k, k);
   // Symmetrize before factoring so forward matches inverse_spd and
   // binv_spd_bwd when off-diagonal entries differ within check_symmetric tol.
-  MapM sym = alloc_mat(mark, k, k);
-  auto llt = factor_spd_inplace(fn, "m", A, &sym);
-  MapM Inv = alloc_id(mark, k);
+  const auto llt = factor_spd(
+      fn, "m", CSMap(ctx.in[0].data, k, k, Stride(max_n)), sym, true);
+  SMap Inv(ctx.out.data, k, k, Stride(max_n));
+  Inv.setIdentity();
   llt.solveInPlace(Inv);
-  scatter_rect_zero(Inv, ctx.out.data, max_n, max_n);
+  zero_pad_rect(ctx.out.data, max_n, max_n, k, k);
 }
 
 void binv_spd_bwd(KernelCtx& ctx) {
   int64_t max_n, k;
   if (!prep1_bwd("inverse_spd", ctx, max_n, k)) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM Inv = pack_rect(mark, ctx.out.data, max_n, k, k);
-  MapM dInv = pack_rect(mark, ctx.out_adj_vec.data, max_n, k, k);
-  MapM tmp =
-      dgemm_alloc(mark, k, k, k, Inv.data(), k, true, dInv.data(), k, false);
-  MapM adj_m = dgemm_alloc(mark, k, k, k, tmp.data(), k, false, Inv.data(), k,
-                           true, -1.0);
-  accum_rect(symmetrize_half(mark, adj_m), ctx.in_adj[0].data, max_n);
+  MapM tmp = alloc_mat(mark, k, k);
+  MapM adj_m = alloc_mat(mark, k, k);
+  gemm_s(true, false, k, k, k, 1.0, ctx.out.data, max_n, ctx.out_adj_vec.data,
+         max_n, 0.0, tmp.data(), k);
+  gemm_s(false, true, k, k, k, -1.0, tmp.data(), k, ctx.out.data, max_n, 0.0,
+         adj_m.data(), k);
+  accum_sub(ctx.in_adj[0].data, max_n, 0.5 * adj_m + 0.5 * adj_m.transpose());
 }
 
 // 5. OP_BOUNDED_LOG_DET_SPD: in=(A, k), idata={max_n} -> scalar
@@ -304,7 +337,7 @@ void blogdet_spd_fwd(KernelCtx& ctx) {
   int64_t max_n, k;
   if (!prep1_fwd(fn, ctx, max_n, k, 0.0)) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
+  MapM A = alloc_rect(mark, ctx.in[0].data, max_n, k, k);
   stanli::checks::check_symmetric("log_determinant", "M", A);
   const Eigen::LDLT<Eigen::Ref<MatD>> ldlt(A);
   constexpr double y = 0;
@@ -321,34 +354,31 @@ void blogdet_spd_bwd(KernelCtx& ctx) {
   int64_t max_n, k;
   if (!prep1_bwd("log_determinant_spd", ctx, max_n, k)) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
+  MapM A = alloc_rect(mark, ctx.in[0].data, max_n, k, k);
   Eigen::LDLT<Eigen::Ref<MatD>> ldlt(A);
-  MapM Inv = alloc_id(mark, k);
+  MapM Inv = alloc_mat(mark, k, k);
+  Inv.setIdentity();
   ldlt.solveInPlace(Inv);
-  MapM grad = alloc_mat(mark, k, k);
-  grad.noalias() = ctx.out_adj * Inv.transpose();
-  accum_rect(grad, ctx.in_adj[0].data, max_n);
+  accum_sub(ctx.in_adj[0].data, max_n, ctx.out_adj * Inv.transpose());
 }
 
 // 6. OP_BOUNDED_DETERMINANT: in=(A, k), idata={max_n} -> scalar
 void bdet_fwd(KernelCtx& ctx) {
-  static constexpr const char* fn = "determinant";
   int64_t max_n, k;
-  if (!prep1_fwd(fn, ctx, max_n, k, 1.0)) return;
-  ScratchMark mark(ctx_scratch(ctx));
+  if (!prep1_fwd("determinant", ctx, max_n, k, 1.0)) return;
   ctx.out.data[0] =
-      pack_rect(mark, ctx.in[0].data, max_n, k, k).partialPivLu().determinant();
+      CSMap(ctx.in[0].data, k, k, Stride(max_n)).partialPivLu().determinant();
 }
 
 void bdet_bwd(KernelCtx& ctx) {
   int64_t max_n, k;
   if (!prep1_bwd("determinant", ctx, max_n, k)) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
+  const CSMap A(ctx.in[0].data, k, k, Stride(max_n));
   MapM dA = alloc_mat(mark, k, k);
   dA.noalias() =
-      ctx.out_adj * ctx.out.data[0] * A.partialPivLu().inverse().transpose();
-  accum_rect(dA, ctx.in_adj[0].data, max_n);
+      (ctx.out_adj * ctx.out.data[0]) * A.partialPivLu().inverse().transpose();
+  accum_sub(ctx.in_adj[0].data, max_n, dA);
 }
 
 // 7 & 8. OP_BOUNDED_MULTI_NORMAL{,_CHOLESKY}
@@ -367,36 +397,42 @@ void bmn_fwd_impl(KernelCtx& ctx) {
     stanli::checks::check_positive(fn, "Covariance matrix rows", k);
   }
   const DensityMode mode = DensityMode::of(ctx.variant);
-  ScratchMark mark(ctx_scratch(ctx));
-  MapV y = pack_vec(mark, ctx.in[0].data, k);
-  MapV mu = pack_vec(mark, ctx.in[1].data, k);
-  MapM M = Chol ? pack_lower(mark, ctx.in[2].data, max_n, k)
-                : pack_rect(mark, ctx.in[2].data, max_n, k, k);
-  stanli::checks::check_not_nan(fn, "y", y);
+  const CMapV y_in(ctx.in[0].data, k), mu(ctx.in[1].data, k);
+  stanli::checks::check_not_nan(fn, "y", y_in);
   check_finite_vec(fn, "mu", mu);
   const double base_lp =
       mode.propto ? 0.0 : stan::math::NEG_LOG_SQRT_TWO_PI * k;
   const bool skip = mode.propto && (mode.active & 0x7u) == 0u;
+  ScratchMark mark(ctx_scratch(ctx));
   double lp = base_lp;
-  auto finish_lp = [&](auto&& quad) {
-    if (skip) return;
+  if constexpr (Chol) {
+    if (skip) {
+      ctx.out.data[0] = base_lp;
+      return;
+    }
+    Eigen::Map<VecD> y(mark.alloc<double>(static_cast<size_t>(k)), k);
+    y = y_in - mu;
+    const CSMap L(ctx.in[2].data, k, k, Stride(max_n));
+    if (!mode.propto || mode.is_active(2))
+      lp -= L.diagonal().array().log().sum();
+    L.triangularView<Eigen::Lower>().solveInPlace(y);
+    lp -= 0.5 * y.dot(y);
+  } else {
+    MapM M = alloc_mat(mark, k, k);
+    const auto llt =
+        factor_spd(fn, "Sigma", CSMap(ctx.in[2].data, k, k, Stride(max_n)), M);
+    if (skip) {
+      ctx.out.data[0] = base_lp;
+      return;
+    }
+    Eigen::Map<VecD> y(mark.alloc<double>(static_cast<size_t>(k)), k);
+    y = y_in - mu;
     if (!mode.propto || mode.is_active(2))
       lp -= M.diagonal().array().log().sum();
-    y -= mu;
-    lp -= 0.5 * quad();
-  };
-  if constexpr (Chol) {
-    finish_lp([&] {
-      M.triangularView<Eigen::Lower>().solveInPlace(y);
-      return y.dot(y);
-    });
-  } else {
-    const Eigen::LLT<Eigen::Ref<MatD>> llt = factor_spd_inplace(fn, "Sigma", M);
-    finish_lp([&] {
-      MapV half = pack_vec(mark, y.data(), k);
-      llt.solveInPlace(half);
-      return y.dot(half);
-    });
+    Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(k)), k);
+    half = y;
+    llt.solveInPlace(half);
+    lp -= 0.5 * y.dot(half);
   }
   ctx.out.data[0] = lp;
 }
@@ -410,59 +446,59 @@ void bmn_bwd_impl(KernelCtx& ctx) {
   if (k == 0) return;
   const DensityMode mode = DensityMode::of(ctx.variant);
   ScratchMark mark(ctx_scratch(ctx));
-  MapV y = pack_vec(mark, ctx.in[0].data, k);
-  MapV mu = pack_vec(mark, ctx.in[1].data, k);
-  MapM M = Chol ? pack_lower(mark, ctx.in[2].data, max_n, k)
-                : pack_rect(mark, ctx.in[2].data, max_n, k, k);
-  y -= mu;
+  Eigen::Map<VecD> y(mark.alloc<double>(static_cast<size_t>(k)), k);
+  y = CMapV(ctx.in[0].data, k) - CMapV(ctx.in[1].data, k);
   const double w = ctx.out_adj;
-  auto emit_vec = [&](const MapV& half) {
+  auto emit_vec = [&](const Eigen::Map<VecD>& half) {
     if (has_adj(ctx, 0) && mode.is_active(0))
-      accum_vec(-w * half, ctx.in_adj[0].data);
+      Eigen::Map<VecD>(ctx.in_adj[0].data, k) -= w * half;
     if (has_adj(ctx, 1) && mode.is_active(1))
-      accum_vec(w * half, ctx.in_adj[1].data);
+      Eigen::Map<VecD>(ctx.in_adj[1].data, k) += w * half;
   };
   if constexpr (Chol) {
-    M.triangularView<Eigen::Lower>().solveInPlace(y);
-    MapV half = pack_vec(mark, y.data(), k);
-    M.triangularView<Eigen::Lower>().transpose().solveInPlace(half);
+    const CSMap L(ctx.in[2].data, k, k, Stride(max_n));
+    L.triangularView<Eigen::Lower>().solveInPlace(y);
+    Eigen::Map<VecD> half(mark.alloc<double>(static_cast<size_t>(k)), k);
+    half = y;
+    L.triangularView<Eigen::Lower>().transpose().solveInPlace(half);
     emit_vec(half);
     if (has_adj(ctx, 2) && mode.is_active(2)) {
       MapM dL = alloc_mat(mark, k, k);
       dL.noalias() = half * y.transpose();
-      for (int64_t i = 0; i < k; ++i) dL(i, i) -= 1.0 / M(i, i);
-      accum_lower(w * dL, ctx.in_adj[2].data, max_n);
+      for (int64_t i = 0; i < k; ++i) dL(i, i) -= 1.0 / L(i, i);
+      accum_sub<true>(ctx.in_adj[2].data, max_n, w * dL);
     }
   } else {
+    MapM M = alloc_rect(mark, ctx.in[2].data, max_n, k, k);
     Eigen::LLT<Eigen::Ref<MatD>> llt(M);
     llt.solveInPlace(y);
     emit_vec(y);
     if (has_adj(ctx, 2) && mode.is_active(2)) {
-      MapM Inv = alloc_id(mark, k);
+      MapM Inv = alloc_mat(mark, k, k);
+      Inv.setIdentity();
       llt.solveInPlace(Inv);
       MapM dS = alloc_mat(mark, k, k);
-      dS.noalias() = 0.5 * (y * y.transpose() - Inv);
-      accum_rect(w * dS, ctx.in_adj[2].data, max_n);
+      dS.noalias() = (0.5 * w) * (y * y.transpose() - Inv);
+      accum_sub(ctx.in_adj[2].data, max_n, dS);
     }
   }
 }
 
 // 9. OP_BOUNDED_QUAD_FORM: in=(A, B, k, m), idata={max_n, max_m} -> C
 void bqf_fwd(KernelCtx& ctx) {
-  static constexpr const char* fn = "quad_form";
-  const auto [k, m] = req_dims<2>(fn, ctx, {"k", "m"}, true);
+  const auto [k, m] = req_dims<2>("quad_form", ctx, {"k", "m"}, true);
   const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
   if (k == 0 || m == 0) {
     fill_zero(ctx.out.data, max_m * max_m);
     return;
   }
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
-  MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
-  MapM tmp = dgemm_alloc(mark, m, k, k, B.data(), k, true, A.data(), k, false);
-  scatter_rect_zero(
-      dgemm_alloc(mark, m, m, k, tmp.data(), m, false, B.data(), k, false),
-      ctx.out.data, max_m, max_m);
+  MapM tmp = alloc_mat(mark, m, k);
+  gemm_s(true, false, m, k, k, 1.0, ctx.in[1].data, max_n, ctx.in[0].data,
+         max_n, 0.0, tmp.data(), m);
+  gemm_s(false, false, m, m, k, 1.0, tmp.data(), m, ctx.in[1].data, max_n, 0.0,
+         ctx.out.data, max_m);
+  zero_pad_rect(ctx.out.data, max_m, max_m, m, m);
 }
 
 void bqf_bwd(KernelCtx& ctx) {
@@ -471,42 +507,46 @@ void bqf_bwd(KernelCtx& ctx) {
   const int64_t max_n = ctx.idata[0], max_m = ctx.idata[1];
   if (k == 0 || m == 0) return;
   ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_n, k, k);
-  MapM B = pack_rect(mark, ctx.in[1].data, max_n, k, m);
-  MapM dC = pack_rect(mark, ctx.out_adj_vec.data, max_m, m, m);
+  const double* A = ctx.in[0].data;
+  const double* B = ctx.in[1].data;
+  const double* dC = ctx.out_adj_vec.data;
   if (has_adj(ctx, 0)) {
-    MapM bd =
-        dgemm_alloc(mark, k, m, m, B.data(), k, false, dC.data(), m, false);
-    accum_rect(
-        dgemm_alloc(mark, k, k, m, bd.data(), k, false, B.data(), k, true),
-        ctx.in_adj[0].data, max_n);
+    MapM bd = alloc_mat(mark, k, m);
+    MapM dA = alloc_mat(mark, k, k);
+    gemm_s(false, false, k, m, m, 1.0, B, max_n, dC, max_m, 0.0, bd.data(), k);
+    gemm_s(false, true, k, k, m, 1.0, bd.data(), k, B, max_n, 0.0, dA.data(),
+           k);
+    accum_sub(ctx.in_adj[0].data, max_n, dA);
   }
   if (has_adj(ctx, 1)) {
-    MapM ab =
-        dgemm_alloc(mark, k, m, k, A.data(), k, false, B.data(), k, false);
-    MapM dB =
-        dgemm_alloc(mark, k, m, m, ab.data(), k, false, dC.data(), m, true);
-    MapM atb =
-        dgemm_alloc(mark, k, m, k, A.data(), k, true, B.data(), k, false);
-    eigen_dgemm_into(dB.data(), k, m, m, atb.data(), k, false, dC.data(), m,
-                     false, 1.0, 1.0);
-    accum_rect(dB, ctx.in_adj[1].data, max_n);
+    MapM ab = alloc_mat(mark, k, m);
+    MapM dB = alloc_mat(mark, k, m);
+    MapM atb = alloc_mat(mark, k, m);
+    gemm_s(false, false, k, m, k, 1.0, A, max_n, B, max_n, 0.0, ab.data(), k);
+    gemm_s(false, true, k, m, m, 1.0, ab.data(), k, dC, max_m, 0.0, dB.data(),
+           k);
+    gemm_s(true, false, k, m, k, 1.0, A, max_n, B, max_n, 0.0, atb.data(), k);
+    gemm_s(false, false, k, m, m, 1.0, atb.data(), k, dC, max_m, 1.0, dB.data(),
+           k);
+    accum_sub(ctx.in_adj[1].data, max_n, dB);
   }
 }
 
 // 10. OP_BOUNDED_QUAD_FORM_DIAG: in=(M, v, k), idata={max_n} -> C
 void bqf_diag_fwd(KernelCtx& ctx) {
-  static constexpr const char* fn = "quad_form_diag";
-  check_idata(fn, ctx, 1);
+  check_idata("quad_form_diag", ctx, 1);
   const int64_t max_n = ctx.idata[0];
-  const int64_t k = req_dim(fn, ctx, 0, 2, "k");
-  fill_zero(ctx.out.data, max_n * max_n);
-  if (k == 0) return;
+  const int64_t k = req_dim("quad_form_diag", ctx, 0, 2, "k");
+  if (k == 0) {
+    fill_zero(ctx.out.data, max_n * max_n);
+    return;
+  }
   const double* M = ctx.in[0].data;
   const double* v = ctx.in[1].data;
   for (int64_t j = 0; j < k; ++j)
     for (int64_t i = 0; i < k; ++i)
       ctx.out.data[i + j * max_n] = v[i] * M[i + j * max_n] * v[j];
+  zero_pad_rect(ctx.out.data, max_n, max_n, k, k);
 }
 
 void bqf_diag_bwd(KernelCtx& ctx) {
@@ -534,20 +574,16 @@ void bqf_diag_bwd(KernelCtx& ctx) {
 
 // 11. OP_BOUNDED_MATMUL: in=(A, B, r, k, c), idata={max_r, max_k, max_c} -> C
 void bmm_fwd(KernelCtx& ctx) {
-  static constexpr const char* fn = "multiply";
-  const auto [r, k, c] = req_dims<3>(fn, ctx, {"r", "k", "c"}, true);
+  const auto [r, k, c] = req_dims<3>("multiply", ctx, {"r", "k", "c"}, true);
   const int64_t max_r = ctx.idata[0], max_k = ctx.idata[1],
                 max_c = ctx.idata[2];
   if (r == 0 || k == 0 || c == 0) {
     fill_zero(ctx.out.data, max_r * max_c);
     return;
   }
-  ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_r, r, k);
-  MapM B = pack_rect(mark, ctx.in[1].data, max_k, k, c);
-  scatter_rect_zero(
-      dgemm_alloc(mark, r, c, k, A.data(), r, false, B.data(), k, false),
-      ctx.out.data, max_r, max_c);
+  gemm_s(false, false, r, c, k, 1.0, ctx.in[0].data, max_r, ctx.in[1].data,
+         max_k, 0.0, ctx.out.data, max_r);
+  zero_pad_rect(ctx.out.data, max_r, max_c, r, c);
 }
 
 void bmm_bwd(KernelCtx& ctx) {
@@ -555,18 +591,12 @@ void bmm_bwd(KernelCtx& ctx) {
   const auto [r, k, c] = req_dims<3>("multiply", ctx, {"r", "k", "c"});
   const int64_t max_r = ctx.idata[0], max_k = ctx.idata[1];
   if (r == 0 || k == 0 || c == 0) return;
-  ScratchMark mark(ctx_scratch(ctx));
-  MapM A = pack_rect(mark, ctx.in[0].data, max_r, r, k);
-  MapM B = pack_rect(mark, ctx.in[1].data, max_k, k, c);
-  MapM dC = pack_rect(mark, ctx.out_adj_vec.data, max_r, r, c);
   if (has_adj(ctx, 0))
-    accum_rect(
-        dgemm_alloc(mark, r, k, c, dC.data(), r, false, B.data(), k, true),
-        ctx.in_adj[0].data, max_r);
+    gemm_s(false, true, r, k, c, 1.0, ctx.out_adj_vec.data, max_r,
+           ctx.in[1].data, max_k, 1.0, ctx.in_adj[0].data, max_r);
   if (has_adj(ctx, 1))
-    accum_rect(
-        dgemm_alloc(mark, k, c, r, A.data(), r, true, dC.data(), r, false),
-        ctx.in_adj[1].data, max_k);
+    gemm_s(true, false, k, c, r, 1.0, ctx.in[0].data, max_r,
+           ctx.out_adj_vec.data, max_r, 1.0, ctx.in_adj[1].data, max_k);
 }
 
 }  // namespace bounded_detail

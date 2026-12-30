@@ -828,6 +828,42 @@ void test_errors() {
                     std::isinf(rjinf.out[0]) && rjinf.out[0] < 0.0);
       }
     }
+    // Inactive proportional bounded multi_normal must still validate Sigma.
+    auto kp_bad = build_kernel_prog(
+        OP_BOUNDED_MULTI_NORMAL, {mn, mn, mn * mn, 1},
+        {false, false, false, false}, 1, {(int)mn}, propto_inactive);
+    struct BadCov {
+      const char* name;
+      double k;
+      std::vector<double> m;
+    };
+    const BadCov bad_covs[] = {
+        {"non-PD 1x1", 1.0, {-1.0, kNaN, kNaN, kNaN}},
+        {"asymmetric 2x2", 2.0, {1.0, 2.0, 0.0, 1.0}},
+        {"NaN 1x1", 1.0, {kNaN, kNaN, kNaN, kNaN}},
+    };
+    const std::vector<double> y2{1.0, 2.0}, mu2{0.0, 0.0};
+    for (const BadCov& bc : bad_covs) {
+      const auto& yv = bc.k == 2.0 ? y2 : y1;
+      const auto& mv = bc.k == 2.0 ? mu2 : mu0;
+      auto expect_throws = [&](bool jit, const char* tag) {
+        bool threw = false;
+        try {
+          (void)run_prog(kp_bad, pack({yv, mv, bc.m, {bc.k}}), {1.0}, jit, tag);
+        } catch (const std::exception& ex) {
+          const std::string msg = ex.what();
+          threw = msg.find("Sigma") != std::string::npos ||
+                  msg.find("symmetric") != std::string::npos ||
+                  msg.find("positive") != std::string::npos ||
+                  msg.find("finite") != std::string::npos;
+        }
+        expect_true(std::string("mvn propto inactive rejects ") + bc.name +
+                        (jit ? " (jit)" : " (interp)"),
+                    threw);
+      };
+      expect_throws(false, "mn_bad_p0");
+      if (ir::jit_available()) expect_throws(true, "mn_bad_p0_jit");
+    }
   }
 }
 

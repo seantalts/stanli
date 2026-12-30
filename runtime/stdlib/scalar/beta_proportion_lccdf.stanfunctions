@@ -1,0 +1,11 @@
+// beta_proportion_lccdf(y | mu, kappa), after Stan Math's
+// prim/prob/beta_proportion_lccdf.hpp.
+real beta_proportion_lccdf(real y, real mu, real kappa) {
+  if (any_empty()) return 0;
+  check_positive("beta_proportion_lccdf", "Location parameter", mu);
+  check_less("beta_proportion_lccdf", "Location parameter", mu, 1);
+  check_positive_finite("beta_proportion_lccdf", "Precision parameter", kappa);
+  check_bounded("beta_proportion_lccdf", "Random variable", y, 0, 1);
+  real mk = mu * kappa;
+  return log(inc_beta(kappa - mk, mk, 1.0 - y));
+}

@@ -664,6 +664,8 @@ inline constexpr uint16_t kStdlibLpmfOps[] = {
     STANLI_STDLIB_LPMF_LIST(STANLI_STDLIB_OPCODE)};
 inline constexpr uint16_t kStdlibCdfOps[] = {
     STANLI_STDLIB_CDF_LIST(STANLI_STDLIB_OPCODE)};
+inline constexpr uint16_t kStdlibIntCdfOps[] = {
+    STANLI_STDLIB_INT_CDF_LIST(STANLI_STDLIB_OPCODE)};
 #undef STANLI_STDLIB_OPCODE
 
 // The default tier's bound (tools/hp/contract.py) with no floor: y is
