@@ -1434,112 +1434,204 @@ def meta_bounded_padded_local(
     return render_blocks(blk), dict(seed_model.data)
 
 
+def _iter_top_level_stmt_spans(body: str) -> list[tuple[int, int]]:
+    """Return (start, end) spans of top-level statements inside a block body."""
+    spans: list[tuple[int, int]] = []
+    n = len(body)
+    depth = 0
+    start = 0
+    i = 0
+    while i < n:
+        c = body[i]
+        if c == '"':
+            i = stan_source._skip_string(body, i)
+            continue
+        if c == "/" and i + 1 < n and body[i + 1] == "/":
+            nl = body.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if c == "/" and i + 1 < n and body[i + 1] == "*":
+            end_c = body.find("*/", i + 2)
+            i = n if end_c < 0 else end_c + 2
+            continue
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth = max(0, depth - 1)
+            if depth == 0 and c == "}":
+                if body[start:i + 1].strip():
+                    spans.append((start, i + 1))
+                start = i + 1
+        elif c == ";" and depth == 0:
+            if body[start:i + 1].strip():
+                spans.append((start, i + 1))
+            start = i + 1
+        i += 1
+    return spans
+
+
+def _is_control_stmt(stmt: str) -> bool:
+    return bool(re.match(r"^\s*(?:if|else|for|while|profile)\b", stmt))
+
+
+def _has_ternary(stmt: str) -> bool:
+    return "?" in stmt
+
+
+def _leading_indent(body: str, pos: int) -> str:
+    line_start = body.rfind("\n", 0, pos) + 1
+    # Take whitespace from the first non-blank line of the span.
+    seg = body[line_start:pos + 1]
+    if seg.strip():
+        return re.match(r"^[ \t]*", body[line_start:]).group(0)
+    m = re.match(r"^[\s\n]*?([ \t]*)\S", body[pos:])
+    return m.group(1) if m else "  "
+
+
 def meta_materialize_subexpr(
     seed_model: SeedModel, rng: random.Random, tag: int
 ) -> Optional[tuple[str, dict]]:
-    """Hoist a slice, call argument, or target expression into a typed local."""
-    blk = stan_source.blocks(seed_model.code)
-    model = blk.get("model")
-    if not model:
-        return None
-    local = fresh_name("mat", tag)
+    """Hoist a slice or target RHS inside a top-level non-control statement.
 
-    # 1. Prefer hoisting a static slice v[1:D] into a typed vector/row_vector local
-    #    to expose view/slice/fusion/alias bugs.
-    tvecs = _find_typed_data_vecs(blk, seed_model.data)
-    for kind, vname, dim_expr, _vlen in tvecs:
-        static_re = re.compile(
-            rf"\b{re.escape(vname)}\s*\[\s*1\s*:\s*{re.escape(dim_expr)}\s*\]"
-        )
-        m = static_re.search(model)
-        if m:
-            new_model = static_re.sub(local, model)
-            blk["model"] = new_model
-            _prepend_model_decls(
-                blk, f"{kind}[{dim_expr}] {local} = {vname}[1:{dim_expr}];"
-            )
-            return render_blocks(blk), dict(seed_model.data)
-
-    # 2. Hoist a runtime slice v[lo:hi] inside a target += statement or call.
-    rt_slice_re = re.compile(
-        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]"
-    )
-    tvec_kinds = {name: kind for kind, name, _, _ in tvecs}
-    for m in rt_slice_re.finditer(model):
-        vname, lo_e, hi_e = m.group(1), m.group(2), m.group(3)
-        if vname not in tvec_kinds:
-            continue
-        # Find the enclosing line start so we insert right before the statement.
-        line_start = model.rfind("\n", 0, m.start()) + 1
-        prefix = model[line_start:m.start()]
-        if prefix.lstrip().startswith("for "):
-            continue
-        kind = tvec_kinds[vname]
-        indent = re.match(r"^\s*", prefix).group(0)
-        decl = f"{indent}{kind}[({hi_e}) - ({lo_e}) + 1] {local} = {m.group(0)};\n"
-        new_model = (
-            model[:line_start]
-            + decl
-            + model[line_start:m.start()]
-            + local
-            + model[m.end():]
-        )
-        blk["model"] = new_model
-        return render_blocks(blk), dict(seed_model.data)
-
-    # 3. Fall back to hoisting the RHS of a `target += <expr>;` statement.
-    tgt_re = re.compile(r"^([ \t]*)target\s*\+=\s*([^;]+);", re.MULTILINE)
-    matches = list(tgt_re.finditer(model))
-    if not matches:
-        return None
-    m = rng.choice(matches)
-    indent, rhs = m.group(1), m.group(2).strip()
-    replacement = f"{indent}real {local} = {rhs};\n{indent}target += {local};"
-    blk["model"] = model[:m.start()] + replacement + model[m.end():]
-    return render_blocks(blk), dict(seed_model.data)
-
-
-_PROPDF_RE = re.compile(r"(target\s*\+=\s*)([A-Za-z0-9_]+)_(lpdf|lpmf)\s*\(")
-
-
-def meta_propto_diff(
-    seed_model: SeedModel, rng: random.Random, tag: int
-) -> Optional[tuple[str, dict]]:
-    """Rewrite direct target += _lpdf/_lpmf calls to _lupdf/_lupmf.
-
-    Only rewrites top-level additive `target += dist_lpdf(...)` /
-    `target += dist_lpmf(...)` terms so constant offsets remain strictly
-    additive (never inside `log_mix`/`log_sum_exp`/nonlinear expressions).
+    Never hoists out of `if`/`else`/`for`/`while` blocks or ternary arms, and
+    always places the hoisted declaration immediately before the exact
+    statement that uses it (preserving lexical scope and `lo`/`hi` ordering).
     """
     blk = stan_source.blocks(seed_model.code)
     model = blk.get("model")
     if not model:
         return None
-    matches = list(_PROPDF_RE.finditer(model))
-    if not matches:
+    local = fresh_name("mat", tag)
+    spans = _iter_top_level_stmt_spans(model)
+    tvecs = _find_typed_data_vecs(blk, seed_model.data)
+    tvec_dims = {name: (kind, dim_expr) for kind, name, dim_expr, _ in tvecs}
+
+    # 1. Static slice v[1:D] inside a standalone non-control, non-ternary stmt.
+    for s, e in spans:
+        stmt = model[s:e]
+        if _is_control_stmt(stmt) or _has_ternary(stmt):
+            continue
+        for kind, vname, dim_expr, _vlen in tvecs:
+            static_re = re.compile(
+                rf"\b{re.escape(vname)}\s*\[\s*1\s*:\s*{re.escape(dim_expr)}\s*\]"
+            )
+            if static_re.search(stmt):
+                indent = _leading_indent(model, s)
+                lead_ws = stmt[:len(stmt) - len(stmt.lstrip())]
+                body_stmt = stmt[len(lead_ws):]
+                decl = f"{lead_ws}{kind}[{dim_expr}] {local} = {vname}[1:{dim_expr}];\n{indent}"
+                new_stmt = decl + static_re.sub(local, body_stmt)
+                blk["model"] = model[:s] + new_stmt + model[e:]
+                return render_blocks(blk), dict(seed_model.data)
+
+    # 2. Runtime slice v[lo:hi] inside a standalone non-control, non-ternary stmt.
+    rt_slice_re = re.compile(
+        r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]"
+    )
+    for s, e in spans:
+        stmt = model[s:e]
+        if _is_control_stmt(stmt) or _has_ternary(stmt):
+            continue
+        for m in rt_slice_re.finditer(stmt):
+            vname, lo_e, hi_e = m.group(1), m.group(2), m.group(3)
+            if vname not in tvec_dims:
+                continue
+            kind, _ = tvec_dims[vname]
+            indent = _leading_indent(model, s)
+            lead_ws = stmt[:len(stmt) - len(stmt.lstrip())]
+            body_stmt = stmt[len(lead_ws):]
+            rel_s = m.start() - len(lead_ws)
+            rel_e = m.end() - len(lead_ws)
+            decl = f"{lead_ws}{kind}[({hi_e}) - ({lo_e}) + 1] {local} = {m.group(0)};\n{indent}"
+            new_stmt = decl + body_stmt[:rel_s] + local + body_stmt[rel_e:]
+            blk["model"] = model[:s] + new_stmt + model[e:]
+            return render_blocks(blk), dict(seed_model.data)
+
+    # 3. Standalone top-level `target += <expr>;` statement.
+    tgt_re = re.compile(r"^([\s]*)target\s*\+=\s*([^;]+);$", re.DOTALL)
+    cands: list[tuple[int, int, str, str]] = []
+    for s, e in spans:
+        stmt = model[s:e]
+        if _is_control_stmt(stmt):
+            continue
+        tm = tgt_re.match(stmt)
+        if tm:
+            cands.append((s, e, tm.group(1), tm.group(2).strip()))
+    if not cands:
         return None
+    s, e, lead_ws, rhs = rng.choice(cands)
+    indent = _leading_indent(model, s)
+    replacement = f"{lead_ws}real {local} = {rhs};\n{indent}target += {local};"
+    blk["model"] = model[:s] + replacement + model[e:]
+    return render_blocks(blk), dict(seed_model.data)
 
-    def _repl(match: re.Match) -> str:
-        prefix, dist, kind = match.group(1), match.group(2), match.group(3)
-        new_kind = "lupdf" if kind == "lpdf" else "lupmf"
-        return f"{prefix}{dist}_{new_kind}("
 
-    # Rewrite all _lpdf/_lpmf calls (or a random non-empty subset) to _lupdf/_lupmf.
-    if len(matches) == 1 or rng.random() < 0.7:
-        new_model = _PROPDF_RE.sub(_repl, model)
+_STANDALONE_TARGET_PDF_RE = re.compile(
+    r"^(\s*target\s*\+=\s*)([A-Za-z0-9_]+)_(lpdf|lpmf)\s*\("
+)
+
+
+def _match_standalone_target_pdf(stmt: str) -> Optional[tuple[str, str, str, int]]:
+    """Match strictly `target += <dist>_(lpdf|lpmf)(<args>);` with no tail ops."""
+    m = _STANDALONE_TARGET_PDF_RE.match(stmt)
+    if not m:
+        return None
+    open_paren = m.end() - 1
+    try:
+        close_paren = stan_source.find_closing(stmt, open_paren)
+    except ValueError:
+        return None
+    # Reject any trailing multiplier/expression such as `* x;` or `+ foo;`.
+    tail = stmt[close_paren:].strip()
+    if tail != ";":
+        return None
+    return m.group(1), m.group(2), m.group(3), m.end()
+
+
+def meta_propto_diff(
+    seed_model: SeedModel, rng: random.Random, tag: int
+) -> Optional[tuple[str, dict]]:
+    """Rewrite standalone top-level `target += _lpdf/_lpmf(...);` to `_lupdf/_lupmf`.
+
+    Strictly skips:
+      - calls nested inside `log_mix`/`log_sum_exp`/nonlinear expressions
+      - calls with any trailing multiplier/expression (e.g. `* x;`)
+      - calls inside `if`/`else`/`while`/`profile` control blocks
+      - calls inside `for` loops (unless top-level? Strictly top-level additive
+        only so parameter-dependent loop bounds can never break propto diff.)
+    """
+    blk = stan_source.blocks(seed_model.code)
+    model = blk.get("model")
+    if not model:
+        return None
+    cands: list[tuple[int, int, str, str, str, int]] = []
+    for s, e in _iter_top_level_stmt_spans(model):
+        stmt = model[s:e]
+        if _is_control_stmt(stmt):
+            continue
+        parsed = _match_standalone_target_pdf(stmt)
+        if parsed is not None:
+            prefix, dist, kind, end_off = parsed
+            cands.append((s, e, prefix, dist, kind, end_off))
+    if not cands:
+        return None
+    if len(cands) == 1 or rng.random() < 0.7:
+        chosen = set(range(len(cands)))
     else:
-        chosen = {rng.randrange(len(matches))}
-        parts: list[str] = []
-        last = 0
-        for idx, m in enumerate(matches):
-            parts.append(model[last:m.start()])
-            if idx in chosen:
-                parts.append(_repl(m))
-            else:
-                parts.append(m.group(0))
-            last = m.end()
-        parts.append(model[last:])
-        new_model = "".join(parts)
+        chosen = {rng.randrange(len(cands))}
+    parts: list[str] = []
+    last = 0
+    for idx, (s, e, prefix, dist, kind, end_off) in enumerate(cands):
+        parts.append(model[last:s])
+        stmt = model[s:e]
+        if idx in chosen:
+            new_kind = "lupdf" if kind == "lpdf" else "lupmf"
+            parts.append(f"{prefix}{dist}_{new_kind}(" + stmt[end_off:])
+        else:
+            parts.append(stmt)
+        last = e
+    parts.append(model[last:])
+    new_model = "".join(parts)
     if new_model == model:
         return None
     blk["model"] = new_model
@@ -2053,6 +2145,14 @@ def compare_eval_results(
     return True, None
 
 
+def _nonfinite_kind(v: float) -> str:
+    if math.isfinite(v):
+        return "finite"
+    if math.isnan(v):
+        return "nan"
+    return "+inf" if v > 0 else "-inf"
+
+
 def compare_propto_pair(
     lp_o1: float,
     g_o1: list[float],
@@ -2067,16 +2167,19 @@ def compare_propto_pair(
 ) -> tuple[bool, Optional[str]]:
     """Pure check: lp_o(p1)-lp_o(p2)==lp_m(p1)-lp_m(p2) and grad equality."""
     for label, lp_a, lp_b in (("p1", lp_o1, lp_m1), ("p2", lp_o2, lp_m2)):
-        if math.isfinite(lp_a) != math.isfinite(lp_b):
+        ka, kb = _nonfinite_kind(lp_a), _nonfinite_kind(lp_b)
+        if ka != kb:
             return (
                 False,
-                f"propto {label} lp finiteness mismatch: oracle={lp_a:.12g} mutant={lp_b:.12g}",
+                f"propto {label} lp non-finite/kind mismatch: "
+                f"oracle={lp_a:.12g} ({ka}) mutant={lp_b:.12g} ({kb})",
             )
     if math.isfinite(lp_o1) and math.isfinite(lp_o2):
         d_o = lp_o1 - lp_o2
         d_m = lp_m1 - lp_m2
-        scale = max(1.0, abs(lp_o1), abs(lp_o2), abs(lp_m1), abs(lp_m2))
-        tol = abs_tol + rel_tol * scale
+        # Scale tolerance strictly against the difference magnitude, not a
+        # huge constant absolute LP offset.
+        tol = abs_tol + rel_tol * max(abs(d_o), abs(d_m), 1.0)
         diff = abs(d_o - d_m)
         if diff > tol:
             return (
@@ -2088,14 +2191,14 @@ def compare_propto_pair(
         if len(go) != len(gm):
             return False, f"propto {label} grad length mismatch: oracle={len(go)} mutant={len(gm)}"
         for i, (vo, vm) in enumerate(zip(go, gm)):
-            if math.isfinite(vo) != math.isfinite(vm):
+            ko, km = _nonfinite_kind(vo), _nonfinite_kind(vm)
+            if ko != km:
                 return (
                     False,
-                    f"propto {label} grad[{i}] finiteness mismatch: oracle={vo:.12g} mutant={vm:.12g}",
+                    f"propto {label} grad[{i}] non-finite/kind mismatch: "
+                    f"oracle={vo:.12g} ({ko}) mutant={vm:.12g} ({km})",
                 )
-            if not math.isfinite(vo):
-                if not (math.isnan(vo) and math.isnan(vm)) and vo != vm:
-                    return False, f"propto {label} grad[{i}] non-finite mismatch: oracle={vo} mutant={vm}"
+            if ko != "finite":
                 continue
             tol = abs_tol + rel_tol * max(1.0, abs(vo), abs(vm))
             diff = abs(vo - vm)
@@ -2109,92 +2212,160 @@ def compare_propto_pair(
 
 
 # ---------------------------------------------------------------------------
-# Domain-rejection parity helper (propto x active x interp/JIT).
+# Domain-rejection parity helper (propto x real active/data-only x interp/JIT).
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class DomainRejectionCase:
     name: str
-    code: str
+    active_code: str
+    active_propto_code: str
+    inactive_code: str
+    inactive_propto_code: str
     data: dict
-    propto_code: str
-    theta: tuple[float, ...]
+    active_theta: tuple[float, ...]
+    inactive_theta: tuple[float, ...]
+    inactive_data: Optional[dict] = None
+
+    def code_for(self, propto: bool, active: bool) -> str:
+        if active:
+            return self.active_propto_code if propto else self.active_code
+        return self.inactive_propto_code if propto else self.inactive_code
+
+    def data_for(self, active: bool) -> dict:
+        if not active and self.inactive_data is not None:
+            return self.inactive_data
+        return self.data
+
+    def theta_for(self, active: bool) -> tuple[float, ...]:
+        return self.active_theta if active else self.inactive_theta
 
 
 DEFAULT_DOMAIN_REJECTION_CASES: tuple[DomainRejectionCase, ...] = (
     DomainRejectionCase(
-        name="nan_param",
-        code="parameters { real x; } model { target += normal_lpdf(x | 0, 1); }",
-        propto_code="parameters { real x; } model { target += normal_lupdf(x | 0, 1); }",
+        name="nan_input",
+        active_code="parameters { real x; } model { target += normal_lpdf(x | 0, 1); }",
+        active_propto_code="parameters { real x; } model { target += normal_lupdf(x | 0, 1); }",
+        inactive_code="data { real d; } parameters { real x; } model { target += normal_lpdf(d | 0, 1); }",
+        inactive_propto_code="data { real d; } parameters { real x; } model { target += normal_lupdf(d | 0, 1); }",
         data={},
-        theta=(float("nan"),),
+        inactive_data={"d": float("nan")},
+        active_theta=(float("nan"),),
+        inactive_theta=(0.1,),
     ),
     DomainRejectionCase(
         name="non_pd_cov",
-        code=(
+        active_code=(
             "data { matrix[1, 1] S; } parameters { vector[1] y; } "
             "model { target += multi_normal_lpdf(y | [0.0]', S); }"
         ),
-        propto_code=(
+        active_propto_code=(
             "data { matrix[1, 1] S; } parameters { vector[1] y; } "
             "model { target += multi_normal_lupdf(y | [0.0]', S); }"
         ),
+        inactive_code=(
+            "data { matrix[1, 1] S; } parameters { real x; } "
+            "model { target += multi_normal_lpdf([0.1]' | [0.0]', S); }"
+        ),
+        inactive_propto_code=(
+            "data { matrix[1, 1] S; } parameters { real x; } "
+            "model { target += multi_normal_lupdf([0.1]' | [0.0]', S); }"
+        ),
         data={"S": [[-1.0]]},
-        theta=(0.1,),
+        active_theta=(0.1,),
+        inactive_theta=(0.1,),
     ),
     DomainRejectionCase(
         name="asymmetric_cov",
-        code=(
+        active_code=(
             "data { matrix[2, 2] S; } parameters { vector[2] y; } "
             "model { target += multi_normal_lpdf(y | [0.0, 0.0]', S); }"
         ),
-        propto_code=(
+        active_propto_code=(
             "data { matrix[2, 2] S; } parameters { vector[2] y; } "
             "model { target += multi_normal_lupdf(y | [0.0, 0.0]', S); }"
         ),
+        inactive_code=(
+            "data { matrix[2, 2] S; } parameters { real x; } "
+            "model { target += multi_normal_lpdf([0.1, -0.1]' | [0.0, 0.0]', S); }"
+        ),
+        inactive_propto_code=(
+            "data { matrix[2, 2] S; } parameters { real x; } "
+            "model { target += multi_normal_lupdf([0.1, -0.1]' | [0.0, 0.0]', S); }"
+        ),
         data={"S": [[1.0, 2.0], [0.0, 1.0]]},
-        theta=(0.1, -0.1),
+        active_theta=(0.1, -0.1),
+        inactive_theta=(0.1,),
     ),
     DomainRejectionCase(
         name="slice_lo_zero",
-        code=(
+        active_code=(
             "data { int<lower=2> N; vector[N] y; int lo; } parameters { real mu; } "
             "model { target += normal_lpdf(y[lo:N] | mu, 1.0); }"
         ),
-        propto_code=(
+        active_propto_code=(
             "data { int<lower=2> N; vector[N] y; int lo; } parameters { real mu; } "
             "model { target += normal_lupdf(y[lo:N] | mu, 1.0); }"
         ),
+        inactive_code=(
+            "data { int<lower=2> N; vector[N] y; int lo; } parameters { real x; } "
+            "model { target += normal_lpdf(y[lo:N] | 0.0, 1.0); }"
+        ),
+        inactive_propto_code=(
+            "data { int<lower=2> N; vector[N] y; int lo; } parameters { real x; } "
+            "model { target += normal_lupdf(y[lo:N] | 0.0, 1.0); }"
+        ),
         data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4], "lo": 0},
-        theta=(0.1,),
+        active_theta=(0.1,),
+        inactive_theta=(0.1,),
     ),
     DomainRejectionCase(
         name="slice_hi_oob",
-        code=(
+        active_code=(
             "data { int<lower=2> N; vector[N] y; int hi; } parameters { real mu; } "
             "model { target += normal_lpdf(y[1:hi] | mu, 1.0); }"
         ),
-        propto_code=(
+        active_propto_code=(
             "data { int<lower=2> N; vector[N] y; int hi; } parameters { real mu; } "
             "model { target += normal_lupdf(y[1:hi] | mu, 1.0); }"
         ),
+        inactive_code=(
+            "data { int<lower=2> N; vector[N] y; int hi; } parameters { real x; } "
+            "model { target += normal_lpdf(y[1:hi] | 0.0, 1.0); }"
+        ),
+        inactive_propto_code=(
+            "data { int<lower=2> N; vector[N] y; int hi; } parameters { real x; } "
+            "model { target += normal_lupdf(y[1:hi] | 0.0, 1.0); }"
+        ),
         data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4], "hi": 5},
-        theta=(0.1,),
+        active_theta=(0.1,),
+        inactive_theta=(0.1,),
     ),
     DomainRejectionCase(
         name="shape_mismatch",
-        code=(
+        active_code=(
             "data { int<lower=2> N; vector[N] a; int<lower=2> M; vector[M] b; } "
             "parameters { real mu; } "
             "model { target += normal_lpdf(a + b | mu, 1.0); }"
         ),
-        propto_code=(
+        active_propto_code=(
             "data { int<lower=2> N; vector[N] a; int<lower=2> M; vector[M] b; } "
             "parameters { real mu; } "
             "model { target += normal_lupdf(a + b | mu, 1.0); }"
         ),
+        inactive_code=(
+            "data { int<lower=2> N; vector[N] a; int<lower=2> M; vector[M] b; } "
+            "parameters { real x; } "
+            "model { target += normal_lpdf(a + b | 0.0, 1.0); }"
+        ),
+        inactive_propto_code=(
+            "data { int<lower=2> N; vector[N] a; int<lower=2> M; vector[M] b; } "
+            "parameters { real x; } "
+            "model { target += normal_lupdf(a + b | 0.0, 1.0); }"
+        ),
         data={"N": 3, "a": [0.1, 0.2, 0.3], "M": 4, "b": [0.1, 0.2, 0.3, 0.4]},
-        theta=(0.1,),
+        active_theta=(0.1,),
+        inactive_theta=(0.1,),
     ),
 )
 
@@ -2206,8 +2377,9 @@ def check_domain_rejection_matrix(
     """Verify invalid cases reject consistently across propto x active x backend.
 
     `eval_fn(case, propto, active, backend)` returns `(stage, rc, message)` where
-    `stage` is `'compile'` or `'eval'`. A valid rejection is `rc != 0` and
-    `rc != STANLI_EVAL_INTERNAL_ERROR` (for `'eval'`).
+    `stage` is `'stanc_crash'`, `'compile'`, `'eval'`, or `'internal'`.
+    Valid rejections are non-zero `rc` from `'compile'` or `'eval'` (never
+    `STANLI_EVAL_INTERNAL_ERROR` and never `'stanc_crash'`/`'internal'`).
     """
     failures: list[str] = []
     for case in cases:
@@ -2217,7 +2389,13 @@ def check_domain_rejection_matrix(
                 for active in (0, 1):
                     stage, rc, msg = eval_fn(case, propto, active, backend)
                     observed[(propto, active, backend)] = (stage, rc, msg)
-                    if rc == 0:
+                    if stage in ("stanc_crash", "internal"):
+                        failures.append(
+                            f"FAIL_DOMAIN_INTERNAL [{case.name}] "
+                            f"propto={propto} active={active} backend={backend}: "
+                            f"stage={stage} {msg}"
+                        )
+                    elif rc == 0:
                         failures.append(
                             f"FAIL_DOMAIN_ACCEPT [{case.name}] "
                             f"propto={propto} active={active} backend={backend}: "
@@ -2228,13 +2406,19 @@ def check_domain_rejection_matrix(
                             f"FAIL_DOMAIN_INTERNAL [{case.name}] "
                             f"propto={propto} active={active} backend={backend}: {msg}"
                         )
-        # Verify stage parity across the entire matrix for each case.
-        stages = {k: v[0] for k, v in observed.items()}
-        unique_stages = set(stages.values())
-        if len(unique_stages) > 1:
-            failures.append(
-                f"FAIL_DOMAIN_PARITY [{case.name}] inconsistent stages: {stages}"
-            )
+        # Verify stage parity across propto={False,True} and backend={interp,jit}
+        # for each active mode independently (data-only vs param-dependent).
+        for active in (0, 1):
+            slice_stages = {
+                (p, b): observed[(p, active, b)][0]
+                for p in (False, True)
+                for b in ("interp", "jit")
+            }
+            if len(set(slice_stages.values())) > 1:
+                failures.append(
+                    f"FAIL_DOMAIN_PARITY [{case.name}] active={active} "
+                    f"inconsistent stages: {slice_stages}"
+                )
     return not failures, failures
 
 
@@ -2242,20 +2426,27 @@ def run_domain_rejection_parity(
     stanli_check: Path,
     lib_path: Path,
     cases: tuple[DomainRejectionCase, ...] = DEFAULT_DOMAIN_REJECTION_CASES,
+    timeout_s: float = 60.0,
 ) -> tuple[bool, list[str]]:
-    """Run DEFAULT_DOMAIN_REJECTION_CASES via stanli_check + libstanli subprocesses."""
+    """Run DEFAULT_DOMAIN_REJECTION_CASES with real active vs data-only MIRs."""
     with tempfile.TemporaryDirectory(prefix="stanli-domain-parity-") as tmp:
         root = Path(tmp)
-        mir_cache: dict[tuple[str, bool], tuple[bool, str]] = {}
+        mir_cache: dict[tuple[str, bool, int], tuple[str, str]] = {}
         for case in cases:
-            for propto in (False, True):
-                sp = root / f"{case.name}_{int(propto)}.stan"
-                sp.write_text(case.propto_code if propto else case.code, encoding="utf-8")
-                status, payload = emit_mir(stanli_check, sp, 20.0)
-                mir_cache[(case.name, propto)] = (status == "ok", payload)
+            for active in (0, 1):
+                for propto in (False, True):
+                    sp = root / f"{case.name}_a{active}_p{int(propto)}.stan"
+                    sp.write_text(case.code_for(propto, bool(active)), encoding="utf-8")
+                    status, payload = emit_mir(stanli_check, sp, 20.0)
+                    if status == "crash":
+                        mir_cache[(case.name, propto, active)] = ("stanc_crash", payload)
+                    elif status != "ok":
+                        mir_cache[(case.name, propto, active)] = ("compile", payload)
+                    else:
+                        mir_cache[(case.name, propto, active)] = ("ok", payload)
 
         script = (
-            "import ctypes, json, sys\n"
+            "import ctypes, json, os, sys\n"
             "sys.path.insert(0, sys.argv[1])\n"
             "import fuzz_stan_mutations as fsm\n"
             "slib = fsm.StanliLib(sys.argv[2])\n"
@@ -2273,26 +2464,25 @@ def run_domain_rejection_parity(
             "    p = len(th)\n"
             "    buf = (ctypes.c_double * p)(*th)\n"
             "    lp = ctypes.c_double()\n"
-            "    grad = (ctypes.c_double * p)() if item['active'] else None\n"
+            "    grad = (ctypes.c_double * p)()\n"
             "    rc = slib.lib.stanli_grad(m, buf, 1, ctypes.byref(lp), grad, err, len(err))\n"
             "    out.append(['eval', int(rc), err.value.decode('utf-8', 'replace')])\n"
             "  finally:\n"
             "    slib.lib.stanli_model_free(m)\n"
-            "print(json.dumps(out))\n"
+            "print(json.dumps({'backend_env': os.environ.get('STANLI_DISABLE_JIT', '0'), 'rows': out}))\n"
         )
         req_items = []
         keys = []
         for case in cases:
-            for propto in (False, True):
-                ok_mir, payload = mir_cache[(case.name, propto)]
-                if not ok_mir:
-                    continue
-                for active in (0, 1):
+            for active in (0, 1):
+                for propto in (False, True):
+                    st, payload = mir_cache[(case.name, propto, active)]
+                    if st != "ok":
+                        continue
                     req_items.append({
                         "mir": payload,
-                        "data": json.dumps(case.data),
-                        "theta": list(case.theta),
-                        "active": active,
+                        "data": json.dumps(case.data_for(bool(active))),
+                        "theta": list(case.theta_for(bool(active))),
                     })
                     keys.append((case.name, propto, active))
         req_json = json.dumps(req_items)
@@ -2305,22 +2495,36 @@ def run_domain_rejection_parity(
                 env["STANLI_DISABLE_JIT"] = "1"
             else:
                 env.pop("STANLI_DISABLE_JIT", None)
-            proc = subprocess.run(
-                [sys.executable, "-c", script, str(Path(__file__).resolve().parent), str(lib_path)],
-                input=req_json,
-                env=env,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            rows = json.loads(proc.stdout)
-            for k, row in zip(keys, rows):
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", script, str(Path(__file__).resolve().parent), str(lib_path)],
+                    input=req_json,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_s,
+                )
+            except subprocess.TimeoutExpired:
+                return False, [f"FAIL_DOMAIN_TIMEOUT backend={backend} after {timeout_s:.1f}s"]
+            if proc.returncode != 0:
+                return False, [
+                    f"FAIL_DOMAIN_INTERNAL backend={backend} rc={proc.returncode}: "
+                    f"{(proc.stderr or proc.stdout).strip()[-400:]}"
+                ]
+            payload_obj = json.loads(proc.stdout)
+            expected_flag = "1" if backend == "interp" else "0"
+            if payload_obj.get("backend_env") != expected_flag:
+                return False, [
+                    f"FAIL_DOMAIN_INTERNAL backend={backend} env mismatch: "
+                    f"got STANLI_DISABLE_JIT={payload_obj.get('backend_env')!r}"
+                ]
+            for k, row in zip(keys, payload_obj["rows"]):
                 results[(k[0], k[1], k[2], backend)] = (row[0], row[1], row[2])
 
         def _lookup(case: DomainRejectionCase, propto: bool, active: int, backend: str):
-            ok_mir, payload = mir_cache[(case.name, propto)]
-            if not ok_mir:
-                return ("compile", 1, payload)
+            st, payload = mir_cache[(case.name, propto, active)]
+            if st != "ok":
+                return (st, 1, payload)
             return results[(case.name, propto, active, backend)]
 
         return check_domain_rejection_matrix(cases, _lookup)
@@ -2444,6 +2648,8 @@ def parse_args(argv=None):
     ap.add_argument("--meta-points", type=int, default=2)
     ap.add_argument("--meta-rel-tol", type=float, default=1e-9)
     ap.add_argument("--meta-abs-tol", type=float, default=1e-10)
+    ap.add_argument("--check-domain-rejection", action="store_true",
+                    help="Run real active vs data-only domain-rejection parity matrix")
     ap.add_argument("--per-model-timeout", type=float, default=20.0)
     ap.add_argument("--keep-all", action="store_true",
                     help="Keep all generated mutants in out-dir")
@@ -3217,6 +3423,16 @@ def main(argv=None) -> int:
                 flush=True,
             )
 
+        domain_fails: list[str] = []
+        if args.check_domain_rejection and lib_path is not None:
+            _dom_ok, domain_fails = run_domain_rejection_parity(
+                stanli_check=stanli_check,
+                lib_path=lib_path,
+                timeout_s=max(30.0, args.per_model_timeout * len(DEFAULT_DOMAIN_REJECTION_CASES)),
+            )
+            for line in domain_fails:
+                print(line, flush=True)
+
         total_s = time.monotonic() - t0
         print(
             f"fuzz_stan_mutations: DONE valid={len(valid_entries)} "
@@ -3225,7 +3441,8 @@ def main(argv=None) -> int:
             f"fd_models={fd_checked_models} fd_comps={fd_checked_comps} "
             f"fd_fails={len(fd_fails)} "
             f"meta_pairs={meta_checked_pairs} meta_points={meta_checked_points} "
-            f"meta_fails={len(meta_fails)} elapsed={total_s:.2f}s",
+            f"meta_fails={len(meta_fails)} "
+            f"domain_fails={len(domain_fails)} elapsed={total_s:.2f}s",
             flush=True,
         )
         if args.keep_all and out_dir != tmp_root:
@@ -3236,6 +3453,7 @@ def main(argv=None) -> int:
             and not four_way_fails
             and not fd_fails
             and not meta_fails
+            and not domain_fails
         )
         return 0 if ok_all else 1
     finally:

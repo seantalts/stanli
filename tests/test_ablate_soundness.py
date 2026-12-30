@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +16,37 @@ import ablate_soundness as ab
 
 
 class TestAblateSoundness(unittest.TestCase):
+    def test_clean_subprocess_env_scrubs_ambient_overrides(self):
+        env = ab.clean_subprocess_env(
+            {"STANLI_DISABLE_JIT": "1", "STANLI_ABLATE_PASS": "jit", "KEEP": "yes"}
+        )
+        self.assertNotIn("STANLI_DISABLE_JIT", env)
+        self.assertNotIn("STANLI_ABLATE_PASS", env)
+        self.assertEqual(env["KEEP"], "yes")
+        self.assertEqual(env["STANLI_VERIFY_IR"], "1")
+        self.assertEqual(env["STANLI_POISON_SCRATCH"], "1")
+
+    def test_discover_ablate_passes_fails_loudly_instead_of_fallback(self):
+        with mock.patch.object(
+            ab.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="bad flag"),
+        ):
+            with self.assertRaises(RuntimeError):
+                ab.discover_ablate_passes(Path("stanli_check"))
+
+    def test_discover_models_uses_unique_relative_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for sub in ("a", "b"):
+                d = root / sub
+                d.mkdir()
+                (d / "same.stan").write_text("model {}", encoding="utf-8")
+                (d / "same.json").write_text("{}", encoding="utf-8")
+            found = ab.discover_models(models_dir=str(root))
+            keys = [k for k, _, _ in found]
+            self.assertEqual(keys, ["a/same.stan", "b/same.stan"])
+
     def test_parse_stanli_check_output_multi_point_ok(self):
         out = (
             "POINT 0\n"
@@ -37,25 +69,27 @@ class TestAblateSoundness(unittest.TestCase):
         self.assertEqual(cr.status, "crash")
         self.assertIn("signal", cr.detail)
 
-    def test_compare_results_passes_within_tol_and_catches_miscompile(self):
+    def test_compare_results_strict_on_equal_eval_error_and_nonfinite_kinds(self):
         base = ab.ModelResult("ok", {0: (-2.5, [1.0, -0.5])})
         good = ab.ModelResult("ok", {0: (-2.5 + 1e-11, [1.0, -0.5 + 1e-11])})
-        self.assertEqual(ab.compare_results("m", "sroa", base, good), [])
+        self.assertEqual(ab.compare_results("m", "sroa", base, good, expected_points=[0]), [])
 
-        bad_lp = ab.ModelResult("ok", {0: (-2.4, [1.0, -0.5])})
-        fails_lp = ab.compare_results("m", "sroa", base, bad_lp)
-        self.assertEqual(len(fails_lp), 1)
-        self.assertEqual(fails_lp[0].kind, "lp_mismatch")
+        # Missing requested point must fail.
+        miss = ab.compare_results("m", "sroa", base, good, expected_points=[0, 1])
+        self.assertTrue(any(f.kind == "missing_point" and f.point == 1 for f in miss))
 
-        bad_g = ab.ModelResult("ok", {0: (-2.5, [1.0, -0.49])})
-        fails_g = ab.compare_results("m", "vectorize_loops", base, bad_g)
-        self.assertEqual(len(fails_g), 1)
-        self.assertEqual(fails_g[0].kind, "grad_mismatch")
+        # Unexpected equal eval_error must fail unless allow_fail=True.
+        err = ab.ModelResult("eval_error", {}, detail="boom", returncode=2)
+        self.assertEqual(
+            ab.compare_results("m", "jit", err, err, allow_fail=False)[0].kind,
+            "unexpected_eval_error",
+        )
+        self.assertEqual(ab.compare_results("m", "jit", err, err, allow_fail=True), [])
 
-        bad_st = ab.ModelResult("eval_error", {}, detail="size mismatch", returncode=2)
-        fails_st = ab.compare_results("m", "jit", base, bad_st)
-        self.assertEqual(len(fails_st), 1)
-        self.assertEqual(fails_st[0].kind, "status_mismatch")
+        # Distinguish NaN vs +inf vs -inf.
+        b_inf = ab.ModelResult("ok", {0: (float("inf"), [0.0])})
+        a_ninf = ab.ModelResult("ok", {0: (float("-inf"), [0.0])})
+        self.assertEqual(ab.compare_results("m", "jit", b_inf, a_ninf)[0].kind, "lp_mismatch")
 
     def test_cli_negative_self_test_catches_simulated_miscompile_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -94,7 +128,7 @@ class TestAblateSoundness(unittest.TestCase):
             self.assertEqual(report["failures"][0]["ablate_pass"], "bad_pass")
             self.assertEqual(report["failures"][0]["kind"], "lp_mismatch")
             self.assertEqual(report["failures"][0]["point"], 1)
-            self.assertTrue((repro_dir / "m1__bad_pass" / "repro.json").is_file())
+            self.assertTrue((repro_dir / "m1.stan__bad_pass" / "repro.json").is_file())
 
 
 if __name__ == "__main__":

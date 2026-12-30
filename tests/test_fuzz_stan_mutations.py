@@ -754,6 +754,57 @@ class TestFuzzStanMutations(unittest.TestCase):
             self.assertIn("normal_lpdf(y[n] | mu1, sigma)", m_mix)
             self.assertIn("normal_lpdf(y[n] | mu2, sigma + 0.3)", m_mix)
 
+        # Negative generator tests: trailing multiplier or control-flow branch MUST NOT rewrite.
+        s_mult = fsm.SeedModel(
+            name="neg_mult",
+            code="parameters { real x; } model { target += normal_lpdf(x | 0, 1) * x; }",
+            data={},
+        )
+        self.assertIsNone(fsm.meta_propto_diff(s_mult, random.Random(1), 20))
+
+        s_branch = fsm.SeedModel(
+            name="neg_branch",
+            code="parameters { real x; } model { if (x > 0) target += normal_lpdf(x | 0, 1); }",
+            data={},
+        )
+        self.assertIsNone(fsm.meta_propto_diff(s_branch, random.Random(1), 21))
+
+        # Negative generator tests for meta_materialize_subexpr: never hoist out of
+        # if-branch, ternary, or above local lo/hi declarations.
+        s_if_slice = fsm.SeedModel(
+            name="neg_if_slice",
+            code=(
+                "data { int<lower=2> N; vector[N] y; } parameters { real x; } "
+                "model { if (x > 0) { target += normal_lpdf(y[1:N] | 0, 1); } }"
+            ),
+            data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4]},
+        )
+        self.assertIsNone(fsm.meta_materialize_subexpr(s_if_slice, random.Random(1), 22))
+
+        s_tern = fsm.SeedModel(
+            name="neg_tern_slice",
+            code=(
+                "data { int<lower=2> N; vector[N] y; } parameters { real x; } "
+                "model { real s = x > 0 ? sum(y[1:N]) : 0.0; target += s; }"
+            ),
+            data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4]},
+        )
+        m_tern, _ = fsm.meta_materialize_subexpr(s_tern, random.Random(1), 23)
+        self.assertIn("x > 0 ? sum(y[1:N]) : 0.0", m_tern)
+        self.assertNotIn("fz_mat_23 = y[1:N]", m_tern)
+
+        s_rt_after_decl = fsm.SeedModel(
+            name="pos_rt_after_decl",
+            code=(
+                "data { int<lower=2> N; vector[N] y; } parameters { real x; } "
+                "model {\n  int lo = 1;\n  int hi = N;\n"
+                "  target += normal_lpdf(y[lo:hi] | x, 1.0);\n}"
+            ),
+            data={"N": 4, "y": [0.1, 0.2, 0.3, 0.4]},
+        )
+        m_rt, _ = fsm.meta_materialize_subexpr(s_rt_after_decl, random.Random(1), 24)
+        self.assertLess(m_rt.index("int hi = N;"), m_rt.index("fz_mat_24"))
+
     def test_compare_propto_pair_and_check_propto_diff(self):
         # Constant offset C = 12.345 cancels in lp(p1)-lp(p2).
         c = 12.345
@@ -779,6 +830,30 @@ class TestFuzzStanMutations(unittest.TestCase):
         )
         self.assertFalse(ok_g)
         self.assertIn("grad[0] mismatch", err_g)
+
+        # Non-finite kind mismatch: NaN vs +inf vs -inf must ALL be caught.
+        ok_nf1, err_nf1 = fsm.compare_propto_pair(
+            float("nan"), [0.0], -1.0, [0.0],
+            float("inf"), [0.0], -1.0, [0.0],
+        )
+        self.assertFalse(ok_nf1)
+        self.assertIn("non-finite/kind", err_nf1)
+
+        ok_nf2, err_nf2 = fsm.compare_propto_pair(
+            float("inf"), [0.0], -1.0, [0.0],
+            float("-inf"), [0.0], -1.0, [0.0],
+        )
+        self.assertFalse(ok_nf2)
+        self.assertIn("non-finite/kind", err_nf2)
+
+        # Huge constant offset must NOT inflate tolerance for a real diff drift!
+        big_c = 1.0e12
+        ok_big, err_big = fsm.compare_propto_pair(
+            -1.0, [0.5], -2.0, [0.5],
+            -1.0 + big_c, [0.5], -2.0 + big_c + 1e-4, [0.5],
+        )
+        self.assertFalse(ok_big)
+        self.assertIn("lp diff mismatch", err_big)
 
         class ProptoFakeLib:
             def __init__(self, drop_param_term: bool):
@@ -836,6 +911,13 @@ class TestFuzzStanMutations(unittest.TestCase):
         self.assertTrue(ok_all)
         self.assertEqual(fails_all, [])
 
+        # Verify every case has genuinely distinct active vs inactive Stan code.
+        for c in cases:
+            self.assertNotEqual(c.active_code, c.inactive_code, msg=c.name)
+            self.assertNotEqual(c.active_propto_code, c.inactive_propto_code, msg=c.name)
+            self.assertNotEqual(c.active_code, c.active_propto_code, msg=c.name)
+            self.assertNotEqual(c.inactive_code, c.inactive_propto_code, msg=c.name)
+
         # Simulate silent accept on propto=True, active=0, jit.
         def accept_one(c, p, a, b):
             if c.name == "non_pd_cov" and p and a == 0 and b == "jit":
@@ -848,13 +930,13 @@ class TestFuzzStanMutations(unittest.TestCase):
 
         # Simulate internal error on NaN.
         def internal_one(c, p, a, b):
-            if c.name == "nan_param" and b == "interp":
+            if c.name == "nan_input" and b == "interp":
                 return ("eval", fsm.STANLI_EVAL_INTERNAL_ERROR, "boom")
             return ("eval", 2, "domain error")
 
         ok_int, fails_int = fsm.check_domain_rejection_matrix(cases, internal_one)
         self.assertFalse(ok_int)
-        self.assertTrue(any("FAIL_DOMAIN_INTERNAL" in f and "nan_param" in f for f in fails_int))
+        self.assertTrue(any("FAIL_DOMAIN_INTERNAL" in f and "nan_input" in f for f in fails_int))
 
         # Simulate stage mismatch (compile vs eval) between interp and jit.
         def parity_drift(c, p, a, b):
