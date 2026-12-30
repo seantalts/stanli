@@ -1996,7 +1996,8 @@ class StanliLib:
             len(err_buf),
         )
         if not m:
-            return True, None, 0  # compile exclusions handled by 4-way fuzzer
+            msg = err_buf.value.decode("utf-8", errors="replace").strip() or "model compile failed"
+            return False, f"compile_fail: {msg}", 0
         try:
             p = int(self.lib.stanli_n_unconstrained(m))
             if p <= 0:
@@ -3022,7 +3023,8 @@ def _run_fd_checks_subprocess(
             checked_comps += int(ev.get("comps", 0))
             if not ev.get("ok", True):
                 reason = ev.get("reason") or "FD check failed"
-                msg = f"FAIL_FD [model={name}] {reason}"
+                prefix = "FAIL_FD_COMPILE" if str(reason).startswith("compile_fail:") else "FAIL_FD"
+                msg = f"{prefix} [model={name}] {reason}"
                 print(msg, flush=True)
                 fd_fails.append(msg)
                 if name in by_name:
@@ -3397,6 +3399,8 @@ def main(argv=None) -> int:
         rejected_stanc = 0
         attempts = 0
         op_counts: dict[str, int] = {}
+        mutator_attempts: dict[str, int] = {}
+        mutator_refusals: dict[str, int] = {}
 
         # Generate and filter mutants through stanc3 in batches until target_valid.
         # Results are applied strictly in generation order so identical seeds
@@ -3444,8 +3448,12 @@ def main(argv=None) -> int:
                     _save_repro(out_dir, name, code, sm.data, ops, line)
                     saved_repro = True
                     continue
+                for op in ops:
+                    mutator_attempts[op] = mutator_attempts.get(op, 0) + 1
                 if status != "ok":
                     rejected_stanc += 1
+                    for op in ops:
+                        mutator_refusals[op] = mutator_refusals.get(op, 0) + 1
                     continue
                 if len(valid_entries) >= args.target_valid:
                     continue
@@ -3459,7 +3467,9 @@ def main(argv=None) -> int:
             f"fuzz_stan_mutations: seed={args.seed} attempts={attempts} "
             f"valid={len(valid_entries)} stanc_rejected={rejected_stanc} "
             f"compiler_crashes={len(compiler_crashes)} "
-            f"gen_elapsed={gen_s:.2f}s ops={json.dumps(op_counts, sort_keys=True)}",
+            f"gen_elapsed={gen_s:.2f}s ops={json.dumps(op_counts, sort_keys=True)} "
+            f"mutator_attempts={json.dumps(mutator_attempts, sort_keys=True)} "
+            f"mutator_refusals={json.dumps(mutator_refusals, sort_keys=True)}",
             flush=True,
         )
         if not valid_entries:

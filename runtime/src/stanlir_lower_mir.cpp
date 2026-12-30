@@ -136,7 +136,6 @@ struct AdoptShape {
 enum class UnrollSite {
   RangedReduction,        // sum / mean / sd / variance / min / max over range
   RangedLseOrProd,        // log_sum_exp / prod (dedicated rolled kernels)
-  RuntimeSliceLoop,       // composed runtime-slice reductions and densities
   BoundedDeclare,         // dynamic container declaration with static cap
   BoundedSlice,           // 1D/2D runtime slice on non-bounded base
   BoundedLinalg,          // dynamic-dimension linalg and MVN
@@ -2213,7 +2212,6 @@ class Lowerer {
       case UnrollSite::RangedLseOrProd:
         return false;
       case UnrollSite::RangedReduction:
-      case UnrollSite::RuntimeSliceLoop:
       case UnrollSite::BoundedDeclare:
       case UnrollSite::BoundedSlice:
       case UnrollSite::BoundedLinalg:
@@ -2535,7 +2533,8 @@ class Lowerer {
                        int depth = 0);
   vector<Val> eval_args_checked_dyn(const Expr& e, bool* any_dyn);
   bool try_dyn_declare(const Stmt& s);
-  optional<Val> try_dyn_indexed(const Val& base, const vector<Expr>& idx);
+  optional<Val> try_dyn_indexed(const Val& base, const vector<Expr>& idx,
+                                bool base_data_only = false);
   bool try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
                       const Val& rhs);
   optional<Val> try_dyn_shape_query(const Expr& e, const BuiltinSpec& q,
@@ -6946,7 +6945,8 @@ Val Lowerer::indexed(const Expr& e) {
   Val owned_base;
   const Val& base = cached_base ? *cached_base : (owned_base = expr(base_e));
   const vector<Expr> idx(e.args.begin() + 1, e.args.end());
-  if (optional<Val> dv = try_dyn_indexed(base, idx)) return *dv;
+  if (optional<Val> dv = try_dyn_indexed(base, idx, base_e.data_only))
+    return *dv;
   const Selection sel = select(base, idx, false);
   Val r = gather(base, sel);
   if (!r.known && r.is_int && r.scalar() && base.known && base.is_int &&
@@ -11366,18 +11366,13 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   const ViewKind leaf = is_arr ? leaf_of_base(type.elem_base) : ViewKind::Flat;
   if (is_arr && leaf != ViewKind::Flat) return false;
   if (type.dims.empty() || type.dims.size() > 4) return false;
-  long sv = 0;
   if (std::all_of(type.dims.begin(), type.dims.end(),
-                  [&](const Expr& d) { return try_int(d, &sv); }))
+                  [&](const Expr& d) { return is_pure_static_known_int(d); }))
     return false;
   vector<ValueId> dims;
   dims.reserve(type.dims.size());
   bool any_runtime = false;
   for (const Expr& d : type.dims) {
-    if (try_int(d, &sv)) {
-      dims.push_back(i32_k(b_, std::max<int64_t>(0, sv)));
-      continue;
-    }
     const Val dv = eval_extent_int(d);
     if (!is_int_scalar(dv)) return false;
     if (dv.known) {
@@ -11415,8 +11410,8 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   return true;
 }
 
-optional<Val> Lowerer::try_dyn_indexed(const Val& base,
-                                       const vector<Expr>& idx) {
+optional<Val> Lowerer::try_dyn_indexed(const Val& base, const vector<Expr>& idx,
+                                       bool base_data_only) {
   if (base.scalar() || idx.empty()) return nullopt;
   const bool is_1d = is_1d_container(base);
   const bool is_mat = base.kind == ViewKind::Matrix;
@@ -11446,6 +11441,17 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
   if (in_prepare_data_ && !base.is_dyn()) return nullopt;
   if (!base.is_dyn() && should_prefer_unroll(UnrollSite::BoundedSlice))
     return nullopt;
+  if (!base.is_dyn() && base_data_only && !unroll_.in_rolled_loop() &&
+      !int_loops_.empty() && unroll_loops_ && refusal_catchers_ == 0 &&
+      !unroll_loops_->count(int_loops_.back())) {
+    bool all_data_only = true;
+    for (const Expr& ix : idx)
+      for (const Expr& sub : ix.args)
+        if (!sub.data_only) all_data_only = false;
+    if (all_data_only)
+      refuse_unknown_int(
+          "a data-only slice bound depends on a rolled integer loop");
+  }
   // Static base with multi-index where index itself is statically known:
   // still fine to route through DynGather ONLY if the index is dynamic/bounded;
   // keep pure static multi-index on static path for zero regression.
@@ -11462,8 +11468,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
   // Array-of-container with leading IndexSingle (e.g. xs[g][keep[1:nk]]):
   // peel one outer dimension via a zero-padding DynView slice, then recurse.
   if (base.kind == ViewKind::Array && base.leaf != ViewKind::Flat &&
-      idx.size() >= 2 && idx[0].kind == Expr::IndexSingle && !base.is_dyn() &&
-      true) {
+      idx.size() >= 2 && idx[0].kind == Expr::IndexSingle && !base.is_dyn()) {
     const vector<int64_t>& ds = base.static_dims();
     const size_t ad = base.array_depth();
     if (ad >= 1 && ds.size() > ad) {
@@ -12197,91 +12202,17 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     return make_val(b_.binary(BinaryOp::Mul, b_.constant(2.0), s));
   }
   if (kind == DL::Det) {
-    // Gaussian elimination with partial pivoting on a copied dynamic matrix.
     const Val A = to_dyn(args[0], 2, Elem::F64);
     const ValueId n = b_.dyn_dim(A.v, 0);
     reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(A.v, 1)),
                    MessageError::InvalidArgument,
                    {"determinant: matrix must be square"});
-    Val U = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
-                          DynInitKind::Zero);
-    U.v = bounded_mat_2d_loop(
-        b_, U.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
-          return b_.dyn_store(acc, {i, j}, b_.dyn_load(A.v, {i, j}));
-        });
-    const ValueId init_det = b_.constant(1.0);
-    const auto lu = if_two(
-        b_, b_.cmp(CmpOp::Gt, n, c0()),
-        [&]() -> pair<ValueId, ValueId> {
-          const auto res = b_.for_loop(
-              c0(), i32_sub1(b_, n), {U.v, init_det},
-              [&](ValueId k, const vector<ValueId>& st) -> vector<ValueId> {
-                const ValueId cur_u = st[0], cur_det = st[1];
-                // Find pivot row p in [k, n) with maximum |U[r, k]|.
-                const ValueId rem = b_.binary(BinaryOp::ISub, n, k);
-                const auto piv = b_.for_loop(
-                    c0(), i32_sub1(b_, rem),
-                    {k, b_.unary(UnaryOp::Fabs, b_.dyn_load(cur_u, {k, k}))},
-                    [&](ValueId off,
-                        const vector<ValueId>& ps) -> vector<ValueId> {
-                      const ValueId r = i32_add(b_, k, off);
-                      const ValueId av =
-                          b_.unary(UnaryOp::Fabs, b_.dyn_load(cur_u, {r, k}));
-                      const ValueId better = b_.cmp(CmpOp::Gt, av, ps[1]);
-                      return {b_.select(better, r, ps[0]),
-                              b_.select(better, av, ps[1])};
-                    });
-                const ValueId p = piv[0];
-                const ValueId need_swap = b_.cmp(CmpOp::Ne, p, k);
-                const auto sw = if_two(
-                    b_, need_swap,
-                    [&]() -> pair<ValueId, ValueId> {
-                      ValueId su = bounded_1d_loop(
-                          b_, cur_u, n, [&](ValueId j, ValueId acc) {
-                            const ValueId vk = b_.dyn_load(acc, {k, j});
-                            const ValueId vp = b_.dyn_load(acc, {p, j});
-                            acc = b_.dyn_store(acc, {k, j}, vp);
-                            return b_.dyn_store(acc, {p, j}, vk);
-                          });
-                      return {su, b_.unary(UnaryOp::Neg, cur_det)};
-                    },
-                    [&]() -> pair<ValueId, ValueId> {
-                      return {cur_u, cur_det};
-                    });
-                const ValueId diag = b_.dyn_load(sw.first, {k, k});
-                const ValueId next_det =
-                    b_.binary(BinaryOp::Mul, sw.second, diag);
-                const ValueId is_zero =
-                    b_.cmp(CmpOp::Eq, diag, b_.constant(0.0));
-                const ValueId next_u = if_one(
-                    b_, is_zero, [&] { return sw.first; },
-                    [&] {
-                      const ValueId tail =
-                          b_.binary(BinaryOp::ISub, i32_sub1(b_, n), k);
-                      return bounded_1d_loop(
-                          b_, sw.first, tail, [&](ValueId off, ValueId acc) {
-                            const ValueId r =
-                                i32_add(b_, i32_add(b_, k, c1()), off);
-                            const ValueId fac = b_.binary(
-                                BinaryOp::Div, b_.dyn_load(acc, {r, k}), diag);
-                            return bounded_1d_loop(
-                                b_, acc, tail, [&](ValueId coff, ValueId a2) {
-                                  const ValueId c =
-                                      i32_add(b_, i32_add(b_, k, c1()), coff);
-                                  const ValueId nv = b_.binary(
-                                      BinaryOp::Sub, b_.dyn_load(a2, {r, c}),
-                                      b_.binary(BinaryOp::Mul, fac,
-                                                b_.dyn_load(a2, {k, c})));
-                                  return b_.dyn_store(a2, {r, c}, nv);
-                                });
-                          });
-                    });
-                return {next_u, next_det};
-              });
-          return {res[0], res[1]};
-        },
-        [&]() -> pair<ValueId, ValueId> { return {U.v, init_det}; });
-    return make_val(lu.second);
+    KernelSite site;
+    if (!bind_kernel_site(OP_DETERMINANT, 0, {1}, 1, {1}, nullptr, &site))
+      refuse("determinant kernel unavailable");
+    site.adjoint_mask = ad[0] ? 1 : 0;
+    const uint32_t sid = b_.add_site(std::move(site));
+    return make_val(b_.call_kernel(sid, {A.v}, {Type::scalar(Elem::F64)})[0]);
   }
   if (kind == DL::Mn) {
     const Val y = to_dyn(args[0], 1, Elem::F64);
@@ -12969,22 +12900,51 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
     }
   }
   if (e.name == "head" && e.args.size() == 2 && a.dyn_rank() == 1) {
-    const ValueId n = materialize(eval_extent_int(e.args[1]));
+    const ValueId len = b_.dyn_dim(a.v, 0);
+    ValueId n = materialize(eval_extent_int(e.args[1]));
+    const ValueId bad_n =
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, n, c0()),
+                  b_.cmp(CmpOp::Gt, n, len));
+    n = reject_if_args_pass(b_, bad_n, n, MessageError::OutOfRange,
+                            {"head: n ", " out of range"}, {n}, true);
     return make_dyn_val(
         b_.dyn_view(a.v, c0(), n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
         ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);
   }
   if (e.name == "tail" && e.args.size() == 2 && a.dyn_rank() == 1) {
-    const ValueId n = materialize(eval_extent_int(e.args[1]));
-    const ValueId lo0 = b_.binary(BinaryOp::ISub, b_.dyn_dim(a.v, 0), n);
+    const ValueId len = b_.dyn_dim(a.v, 0);
+    ValueId n = materialize(eval_extent_int(e.args[1]));
+    const ValueId bad_n =
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Lt, n, c0()),
+                  b_.cmp(CmpOp::Gt, n, len));
+    n = reject_if_args_pass(b_, bad_n, n, MessageError::OutOfRange,
+                            {"tail: n ", " out of range"}, {n}, true);
+    const ValueId lo0 = b_.binary(BinaryOp::ISub, len, n);
     return make_dyn_val(
         b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
         ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);
   }
   if (e.name == "segment" && e.args.size() == 3 && a.dyn_rank() == 1) {
-    const ValueId pos = materialize(eval_extent_int(e.args[1]));
-    const ValueId n = materialize(eval_extent_int(e.args[2]));
+    const ValueId len = b_.dyn_dim(a.v, 0);
+    ValueId pos = materialize(eval_extent_int(e.args[1]));
+    ValueId n = materialize(eval_extent_int(e.args[2]));
+    const ValueId bad_pos =
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Le, pos, c0()),
+                  b_.cmp(CmpOp::Gt, pos, len));
+    pos = reject_if_args_pass(b_, bad_pos, pos, MessageError::Domain,
+                              {"segment: i is ", ", but must be in [1, len]"},
+                              {pos}, true);
+    n = reject_if_args_pass(b_, b_.cmp(CmpOp::Lt, n, c0()), n,
+                            MessageError::Domain,
+                            {"segment: n is ", ", but must be >= 0"}, {n},
+                            true);
     const ValueId lo0 = i32_sub1(b_, pos);
+    const ValueId rem = b_.binary(BinaryOp::ISub, len, lo0);
+    const ValueId bad_end = b_.binary(BinaryOp::And, b_.cmp(CmpOp::Gt, n, c0()),
+                                      b_.cmp(CmpOp::Gt, n, rem));
+    n = reject_if_args_pass(
+        b_, bad_end, n, MessageError::Domain,
+        {"segment: i+n-1 exceeds vector size (n=", ")"}, {n}, true);
     return make_dyn_val(
         b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
         ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);

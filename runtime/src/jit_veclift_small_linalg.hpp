@@ -45,17 +45,6 @@ inline bool spans_overlap(int64_t a, int64_t na, int64_t c, int64_t nc) {
 
 inline Value is_nan(mj::Builder& b, Value x) { return b.cmp(Cond::Ne, x, x); }
 
-inline Value is_bad_bounded_dim(mj::Builder& b, Value raw, int64_t max_dim,
-                                Value& safe_i) {
-  Value bad = ir_is_not_finite(b, raw);
-  bad = b.bor(bad, b.cmp(Cond::Lt, raw, b.cf64(0.0)));
-  bad = b.bor(bad, b.cmp(Cond::Gt, raw, b.cf64(static_cast<double>(max_dim))));
-  // Clamp before f64_to_i64 so NaN/Inf/out-of-range inputs never trigger UB.
-  safe_i = b.f64_to_i64(b.select(bad, b.cf64(0.0), raw));
-  bad = b.bor(bad, b.cmp(Cond::Ne, b.i64_to_f64(safe_i), raw));
-  return bad;
-}
-
 inline void load_reg_mat(mj::Builder& b, int n, Value ptr, mj::MemTag tag,
                          bool sym_upper, RegMat& M) {
   for (int c = 0; c < n; ++c)

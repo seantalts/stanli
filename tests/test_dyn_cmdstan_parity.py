@@ -108,11 +108,19 @@ def compare_point(ref_pt: dict, got_pt: dict, rel_tol: float = REL_TOL,
         )
         return errs
     if not ref_ok:
-        # Both rejected: ensure stanli did not fail with an internal error.
+        # Both rejected: ensure stanli did not fail with an internal error and
+        # matches CmdStan's rejection class (domain_error vs out_of_range /
+        # invalid_argument).
+        rerr = str(ref_pt.get("error", "")).lower()
         gerr = str(got_pt.get("error", "")).lower()
         gmsg = str(got_pt.get("message", "")).lower()
         if "internal" in gerr or "internal error" in gmsg or "invariant" in gmsg:
             errs.append(f"stanli rejected with internal error: {got_pt.get('error')}: {got_pt.get('message')}")
+        elif rerr and gerr != rerr:
+            errs.append(
+                f"rejection class mismatch: cmdstan={rerr} ({str(ref_pt.get('message', ''))[:80]}) "
+                f"vs stanli={gerr} ({str(got_pt.get('message', ''))[:80]})"
+            )
         return errs
 
     ref_lpg = ref_pt.get("lp_grad") or []
