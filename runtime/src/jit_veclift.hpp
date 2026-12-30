@@ -35,6 +35,8 @@
 #ifndef STANLI_JIT_VECLIFT_HPP
 #define STANLI_JIT_VECLIFT_HPP
 
+#include <atomic>
+#include <thread>
 #include <stanli/stanli_jit.h>
 #include <stanli/stanlir.hpp>
 
@@ -255,8 +257,35 @@ struct Code {
   std::vector<uint8_t> wasm;
   uint32_t wasm_frame[STANLI_JIT_FUNCTION_ENTRY_COUNT] = {0, 0, 0, 0};
 
-  // The installed copy for the current fork epoch.
-  mutable std::mutex install_mu;
+  // The installed copy for the current fork epoch. Uses an epoch-tagged lock
+  // so a forked child can immediately reclaim a lock held by a parent thread.
+  struct InstallLock {
+    mutable std::atomic<uint64_t> held_epoch{0};
+    void lock() const noexcept {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+      uint64_t expected = 0;
+      while (!held_epoch.compare_exchange_weak(
+          expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+        expected = 0;
+        std::this_thread::yield();
+      }
+#else
+      const uint64_t me = veclift::fork_epoch();
+      for (;;) {
+        uint64_t cur = held_epoch.load(std::memory_order_relaxed);
+        if (cur != me &&
+            held_epoch.compare_exchange_weak(cur, me, std::memory_order_acquire,
+                                             std::memory_order_relaxed))
+          return;
+        std::this_thread::yield();
+      }
+#endif
+    }
+    void unlock() const noexcept {
+      held_epoch.store(0, std::memory_order_release);
+    }
+  };
+  mutable InstallLock install_mu;
   mutable std::atomic<const ExecMem*> exec{nullptr};
   mutable std::vector<std::unique_ptr<ExecMem>> installs;
   ~Code();

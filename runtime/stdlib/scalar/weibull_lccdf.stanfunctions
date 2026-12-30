@@ -7,6 +7,9 @@ real weibull_lccdf(real y, real alpha, real sigma) {
   if (any_empty()) return 0;
   if (is_inf(y)) return negative_infinity();
   real ys = y == 0.0 ? 1.0 : y;
-  real neg_u = -exp(alpha * (log(ys) - log(sigma)));
-  return y == 0.0 ? 0.0 : neg_u;
+  real log_u = alpha * (log(ys) - log(sigma));
+  real log_u_c = y == 0.0 ? 0.0 : log_u;
+  real neg_u = -exp(log_u_c);
+  real zero_p = alpha == 1.0 ? -(y / sigma) : 0.0;
+  return y == 0.0 ? zero_p : neg_u;
 }

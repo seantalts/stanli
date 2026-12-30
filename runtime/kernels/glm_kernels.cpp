@@ -234,6 +234,15 @@ void bernoulli_logit_glm_fwd(KernelCtx& ctx) {
   const DensityMode mode = density_mode(ctx);
   const unsigned mask = mode.active & 0x7u;
   if ((mode.propto && mask == 0) || s.n_instances == 0) {
+    if (mode.propto && mask == 0 && s.n_instances > 0) {
+      stanli::checks::check_finite(
+          kFn, "Weight vector",
+          Eigen::Map<const Eigen::VectorXd>(ctx.in[2].data, ctx.in[2].len));
+      check_finite_intercept(kFn, ctx.in[1]);
+      stanli::checks::check_finite(
+          kFn, "Matrix of independent variables",
+          Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, ctx.in[0].len));
+    }
     ctx.out.data[0] = 0.0;
     set_glm_disconnected(ctx, 3);
     return;
@@ -375,6 +384,15 @@ void poisson_log_glm_fwd(KernelCtx& ctx) {
   const DensityMode mode = density_mode(ctx);
   const unsigned mask = mode.active & 0x7u;
   if ((mode.propto && mask == 0) || s.n_instances == 0) {
+    if (mode.propto && mask == 0 && s.n_instances > 0) {
+      stanli::checks::check_finite(
+          kFn, "Weight vector",
+          Eigen::Map<const Eigen::VectorXd>(ctx.in[2].data, ctx.in[2].len));
+      check_finite_intercept(kFn, ctx.in[1]);
+      stanli::checks::check_finite(
+          kFn, "Matrix of independent variables",
+          Eigen::Map<const Eigen::VectorXd>(ctx.in[0].data, ctx.in[0].len));
+    }
     ctx.out.data[0] = 0.0;
     set_glm_disconnected(ctx, 3);
     return;
@@ -761,6 +779,15 @@ void normal_id_glm_fwd(KernelCtx& ctx) {
   double* d_beta = record ? d_alpha + alpha.len : nullptr;
   double* d_sigma = record ? d_beta + beta.len : nullptr;
   if (y.len == 0 || sigma.len == 0 || (mode.propto && mask == 0)) {
+    if (mode.propto && mask == 0 && y.len > 0 && sigma.len > 0) {
+      stanli::checks::check_finite(kFn, "Weight vector",
+                                   GlmCVec(beta.data, beta.len));
+      check_finite_intercept(kFn, alpha);
+      stanli::checks::check_finite(kFn, "Matrix of independent variables",
+                                   GlmCVec(x.data, x.len));
+      stanli::checks::check_finite(kFn, "Vector of dependent variables",
+                                   GlmCVec(y.data, y.len));
+    }
     ctx.out.data[0] = 0.0;
     return;
   }

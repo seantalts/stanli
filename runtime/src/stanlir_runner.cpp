@@ -30,6 +30,7 @@
 #elif defined(STANLI_HAS_JIT) && !defined(__EMSCRIPTEN__)
 #include <pthread.h>
 #include <signal.h>
+#include <unistd.h>
 #endif
 
 namespace stanli {
@@ -212,9 +213,34 @@ namespace {
 
 // The program's slot, made with the policy of the environment when its
 // first runner is built; null when the JIT is off.
+struct SlotLock {
+  std::atomic<uint64_t> held_epoch{0};
+  void lock() noexcept {
+#if defined(_WIN32) || defined(__EMSCRIPTEN__)
+    uint64_t expected = 0;
+    while (!held_epoch.compare_exchange_weak(
+        expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+      expected = 0;
+      std::this_thread::yield();
+    }
+#else
+    const uint64_t me = static_cast<uint64_t>(::getpid());
+    for (;;) {
+      uint64_t cur = held_epoch.load(std::memory_order_relaxed);
+      if (cur != me &&
+          held_epoch.compare_exchange_weak(cur, me, std::memory_order_acquire,
+                                           std::memory_order_relaxed))
+        return;
+      std::this_thread::yield();
+    }
+#endif
+  }
+  void unlock() noexcept { held_epoch.store(0, std::memory_order_release); }
+};
+
 std::shared_ptr<JitSlot> jit_slot(const StanLirProgram& program) {
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
+  static SlotLock mu;
+  std::lock_guard<SlotLock> lock(mu);
   if (!program.native_code) {
     auto slot = std::make_shared<JitSlot>();
     slot->policy.compile = jit_compile_default();

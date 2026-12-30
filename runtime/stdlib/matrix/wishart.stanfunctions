@@ -20,8 +20,7 @@ real wishart_lpdf(matrix W, real nu, matrix S) {
   // trace(S \ W) = trace(L_S \ (L_S \ W)') for S = L_S L_S'.
   lp -= 0.5 * trace(mdivide_left_tri_low(L_S,
                                          mdivide_left_tri_low(L_S, W)'));
-  if (nu != k + 1)
-    lp += 0.5 * (nu - k - 1.0)
-          * log_determinant_chol(cholesky_decompose(symmetric_part(W)));
+  lp += 0.5 * (nu - k - 1.0)
+        * log_determinant_chol(cholesky_decompose(symmetric_part(W)));
   return lp;
 }

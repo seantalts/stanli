@@ -2776,6 +2776,8 @@ struct Verifier {
       const ValueId sidx = seq_lse::strip_check(v.m, def_op, idx);
       if (!has_def(sidx)) return false;
       const Op sd = v.m.op(def_op[sidx.v]);
+      if (sd.kind == OpKind::TapePopF64 || sd.kind == OpKind::TapeReadF64)
+        return true;
       if (sd.kind != OpKind::Binary ||
           static_cast<BinaryOp>(sd.sub) != BinaryOp::ISub || sd.n_in != 2 ||
           !seq_lse::is_const_eq(v.m, def_op, v.m.in(sd, 1), 1.0))

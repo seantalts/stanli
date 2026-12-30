@@ -285,12 +285,14 @@ bool build_jacobian(const JacPlan& plan, const mj::Target& target,
 Code::~Code() {
 #ifndef STANLI_NO_STDIO
   for (const auto& c : block_counts)
-    std::fprintf(stderr,
-                 "cppjit-blockcount: op=%u entries=%llu check_fails=%llu "
-                 "blocks=%llu replays=%llu\n",
-                 c->op, (unsigned long long)c->n[0],
-                 (unsigned long long)c->n[1], (unsigned long long)c->n[2],
-                 (unsigned long long)c->n[3]);
+    std::fprintf(
+        stderr,
+        "cppjit-blockcount: op=%u entries=%llu check_fails=%llu "
+        "blocks=%llu replays=%llu\n",
+        c->op, (unsigned long long)__atomic_load_n(&c->n[0], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&c->n[1], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&c->n[2], __ATOMIC_RELAXED),
+        (unsigned long long)__atomic_load_n(&c->n[3], __ATOMIC_RELAXED));
 #endif
 }
 
@@ -299,7 +301,7 @@ const ExecMem* Code::current() const noexcept {
   const ExecMem* e = exec.load(std::memory_order_acquire);
   if (e && is_current(*e)) return e;
   // First run after a fork (or a refused install): install the code again.
-  std::lock_guard<std::mutex> lock(install_mu);
+  std::lock_guard<Code::InstallLock> lock(install_mu);
   e = exec.load(std::memory_order_relaxed);
   if (e && is_current(*e)) return e;
   try {
