@@ -2638,8 +2638,8 @@ void ReverseAd::plan_remat_alu() {
       const ValueId y = m_.out(op);
       const RegionId r = info_.op_region[oi.v];
       if (!needed_[y.v] || remat_[y.v] || !tape_repeated_[r.v] ||
-          m_.type(y).is_dyn() || op_has_dyn(m_, op) ||
-          is_overwritten(y) || !remat_alu_op(oi))
+          m_.type(y).is_dyn() || op_has_dyn(m_, op) || is_overwritten(y) ||
+          !remat_alu_op(oi))
         continue;
       const int64_t saved_words = m_.type(y).size();
       if (saved_words <= 0) continue;
@@ -3965,8 +3965,7 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
     return accum(AdjMode::DynFillPull, {in(op.n_in - 1), adj_read(y)});
   if (op.kind == OpKind::DynView)
     return accum(AdjMode::DynViewPull,
-                 {in(0), P(in(0)),
-                  adj_read(y), P(in(1))});
+                 {in(0), P(in(0)), adj_read(y), P(in(1))});
   if (op.kind == OpKind::DynLoad) {
     std::vector<ValueId> ins{in(0), P(in(0)), seed};
     for (int k = 1; k < op.n_in; ++k) ins.push_back(P(in(k)));
@@ -3974,23 +3973,19 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   }
   if (op.kind == OpKind::DynGather)
     return accum(AdjMode::DynGatherPull,
-                 {in(0), P(in(0)),
-                  adj_read(y), P(in(1))});
+                 {in(0), P(in(0)), adj_read(y), P(in(1))});
   if (op.kind == OpKind::DynScatterAdd) {
     const ValueId sy = adj_read(y);
     if (act(in(0))) accum(AdjMode::Whole, {in(0), sy});
     if (act(in(2)))
-      accum(AdjMode::DynScatterAddPull,
-            {in(2), P(in(2)), sy, P(in(1))});
+      accum(AdjMode::DynScatterAddPull, {in(2), P(in(2)), sy, P(in(1))});
     return;
   }
   if (op.kind == OpKind::DynScatterAssign) {
     const bool aa = act(in(0)), ab = act(in(2));
-    return accum(
-        AdjMode::DynScatterAssignPull,
-        {in(0), in(2), P(in(0)),
-         P(in(2)), adj_read(y), P(in(1))},
-        0, static_cast<uint8_t>((aa ? 1u : 0u) | (ab ? 2u : 0u)));
+    return accum(AdjMode::DynScatterAssignPull,
+                 {in(0), in(2), P(in(0)), P(in(2)), adj_read(y), P(in(1))}, 0,
+                 static_cast<uint8_t>((aa ? 1u : 0u) | (ab ? 2u : 0u)));
   }
   if (op.kind == OpKind::DynMaterialize ||
       op.kind == OpKind::DynNarrowToStatic) {

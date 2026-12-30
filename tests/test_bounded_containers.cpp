@@ -139,11 +139,13 @@ void check_eval(const std::string& label, const std::string& src,
 
 bool is_expected_domain_error(const std::string& msg) {
   static const char* const kAllowed[] = {
-      "bound",    "index",      "size",   "shape",    "mismatch",  "dimension",
-      "must be",  "must not be", "out of", "range", "positive", "symmetric", "cholesky",
-      "definite", "singular",   "square", "empty",    "invalid",   "domain",
-      "reject",   "non-finite", "finite", "upper",    "lower",     "exceed",
-      "capacity", "length",     "row",    "col",      "order",     "argument",
+      "bound",      "index",     "size",        "shape",    "mismatch",
+      "dimension",  "must be",   "must not be", "out of",   "range",
+      "positive",   "symmetric", "cholesky",    "definite", "singular",
+      "square",     "empty",     "invalid",     "domain",   "reject",
+      "non-finite", "finite",    "upper",       "lower",    "exceed",
+      "capacity",   "length",    "row",         "col",      "order",
+      "argument",
   };
   std::string lower;
   lower.reserve(msg.size());
@@ -1843,7 +1845,8 @@ void test_option2_acceptance() {
         });
   });
 
-  // 10. Mixed static/dynamic ND-array assign checks every logical dim, not flat len.
+  // 10. Mixed static/dynamic ND-array assign checks every logical dim, not flat
+  // len.
   opt2_check_case("opt2__r1_nd_shape_mismatch", [] {
     const std::string src = R"(
       data { int n; }
@@ -1864,7 +1867,8 @@ void test_option2_acceptance() {
     check_throws("opt2__r1_nd_shape_mismatch", src, R"({"n": 2})", {0.5, 0.0});
   });
 
-  // 11. Dynamic multi_student_t_lupdf drops constant quad term when all args are data.
+  // 11. Dynamic multi_student_t_lupdf drops constant quad term when all args
+  // are data.
   opt2_check_case("opt2__r1_mst_lupdf_all_data", [] {
     const std::string src = R"(
       data { int k; vector[k] y; vector[k] mu; matrix[k, k] S; }
@@ -1883,7 +1887,8 @@ void test_option2_acceptance() {
         });
   });
 
-  // 12. Mixed dynamic/static 2D array elementwise op preserves outer-major layout.
+  // 12. Mixed dynamic/static 2D array elementwise op preserves outer-major
+  // layout.
   opt2_check_case("opt2__r1_mixed_2d_array_fmax", [] {
     const std::string src = R"(
       data { int n; }
@@ -1903,7 +1908,8 @@ void test_option2_acceptance() {
     check_eval("opt2__r1_mixed_2d_array_fmax", src, R"({"n": 2})", {0.5},
                [](const Eval& e) {
                  const double want = 20.0 + 2.0 * 40.0 + 3.0 * 60.0 + 0.5;
-                 check_close("opt2__r1_mixed_2d_array_fmax lp", e.lp, want, 1e-12);
+                 check_close("opt2__r1_mixed_2d_array_fmax lp", e.lp, want,
+                             1e-12);
                });
   });
 
@@ -1936,7 +1942,8 @@ void test_option2_acceptance() {
         target += dirichlet_lpdf(th | al) + x;
       }
     )";
-    check_throws("opt2__r1_dirichlet_nan_th_val", dir_nan_src, R"({"k": 2})", {0.0, 0.0});
+    check_throws("opt2__r1_dirichlet_nan_th_val", dir_nan_src, R"({"k": 2})",
+                 {0.0, 0.0});
     const std::string dir_inf_a_src = R"(
       data { int k; }
       parameters { real x; real fk; }
@@ -1949,7 +1956,8 @@ void test_option2_acceptance() {
         target += dirichlet_lpdf(th | al) + x;
       }
     )";
-    check_throws("opt2__r1_dirichlet_inf_alpha", dir_inf_a_src, R"({"k": 2})", {0.0, 0.0});
+    check_throws("opt2__r1_dirichlet_inf_alpha", dir_inf_a_src, R"({"k": 2})",
+                 {0.0, 0.0});
 
     const std::string mst_empty_src = R"(
       data { int k; }
@@ -1979,7 +1987,8 @@ void test_option2_acceptance() {
         target += multi_student_t_lpdf(y | not_a_number(), mu, S) + x;
       }
     )";
-    check_throws("opt2__r1_mst_nan_nu_empty_y", mst_nan_nu_src, R"({"k": 0})", {0.0, 0.0});
+    check_throws("opt2__r1_mst_nan_nu_empty_y", mst_nan_nu_src, R"({"k": 0})",
+                 {0.0, 0.0});
     const std::string mst_inf_nu_src = R"(
       data { int k; }
       parameters { real x; real fk; }
@@ -1992,7 +2001,8 @@ void test_option2_acceptance() {
         target += multi_student_t_lpdf(y | positive_infinity(), mu, S) + x;
       }
     )";
-    check_throws("opt2__r1_mst_inf_nu_empty_y", mst_inf_nu_src, R"({"k": 0})", {0.0, 0.0});
+    check_throws("opt2__r1_mst_inf_nu_empty_y", mst_inf_nu_src, R"({"k": 0})",
+                 {0.0, 0.0});
     const std::string mst_nan_y_src = R"(
       data { int k; matrix[k, k] S; }
       parameters { real x; real fk; }

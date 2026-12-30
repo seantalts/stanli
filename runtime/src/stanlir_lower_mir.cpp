@@ -513,22 +513,19 @@ struct Val {
 
  public:
   int64_t static_len() const {
-    if (is_dyn())
-      refuse("dynamic container reached static-only lowering path");
+    if (is_dyn()) refuse("dynamic container reached static-only lowering path");
     if (is_bounded())
       refuse("bounded container reached static-only lowering path");
     return len_;
   }
   int64_t static_rows() const {
-    if (is_dyn())
-      refuse("dynamic container reached static-only lowering path");
+    if (is_dyn()) refuse("dynamic container reached static-only lowering path");
     if (is_bounded())
       refuse("bounded container reached static-only lowering path");
     return rows_;
   }
   int64_t static_cols() const {
-    if (is_dyn())
-      refuse("dynamic container reached static-only lowering path");
+    if (is_dyn()) refuse("dynamic container reached static-only lowering path");
     if (is_bounded())
       refuse("bounded container reached static-only lowering path");
     return cols_;
@@ -546,8 +543,7 @@ struct Val {
 
  public:
   const vector<int64_t>& static_dims() const {
-    if (is_dyn())
-      refuse("dynamic container reached static-only lowering path");
+    if (is_dyn()) refuse("dynamic container reached static-only lowering path");
     if (is_bounded())
       refuse("bounded container reached static-only lowering path");
     return dims_;
@@ -844,8 +840,8 @@ template <typename LowererT>
 void append_region_pack_vals(LowererT& L, const RegionPackSpec& spec,
                              const Val& v, vector<ValueId>* out) {
   if (spec.carry_dyn) {
-    const Val dv = L.to_dyn(v, spec.dyn_rank,
-                            spec.shape.is_int ? Elem::I32 : Elem::F64);
+    const Val dv =
+        L.to_dyn(v, spec.dyn_rank, spec.shape.is_int ? Elem::I32 : Elem::F64);
     out->push_back(dv.v);
     return;
   }
@@ -2644,7 +2640,8 @@ class Lowerer {
   optional<Val> try_dyn_elementwise(const Expr& e);
   optional<Val> try_dyn_density(const Expr& e, const DensitySpec* spec,
                                 const vector<Val>& evaluated);
-  optional<Val> try_dyn_rep_append(const Expr& e, const BuiltinSpec& slice, const Val& a);
+  optional<Val> try_dyn_rep_append(const Expr& e, const BuiltinSpec& slice,
+                                   const Val& a);
   optional<Val> try_dyn_matrix_fn(const Expr& e);
 
   // --- scopes and flags
@@ -3864,8 +3861,8 @@ Val Lowerer::value_if(ValueId c, FunctionRef<Val()> then_value,
     if (rejects_ != rejects && !last_deferred_.empty()) refuse(last_deferred_);
     refuse("conditional arms of different logical views");
   }
-  const bool carry_td =
-      td_active && (!same_value(td_then, td_pre) || !same_value(td_else, td_pre));
+  const bool carry_td = td_active && (!same_value(td_then, td_pre) ||
+                                      !same_value(td_else, td_pre));
   const RegionPackSpec spec = make_region_pack(a, e);
   if (re_emit_rt || carry_td || spec.carry_dyn != a.is_dyn() ||
       spec.carry_rt_rows != a_has_r || spec.carry_rt_cols != a_has_c) {
@@ -9253,7 +9250,8 @@ Val Lowerer::density(const Expr& e, const DensitySpec& spec) {
       const Expr& source = e.args[k];
       DensityCallArgument argument;
       if (is_density_int_arg(spec, k)) {
-        const Val v = (maybe_dyn || maybe_bounded) ? evaluated[k] : expr(source);
+        const Val v =
+            (maybe_dyn || maybe_bounded) ? evaluated[k] : expr(source);
         if (!maybe_dyn && !maybe_bounded) evaluated.push_back(v);
         if (!v.known && v.is_int && opts.in_write_array &&
             spec.shape != DensityShape::Categorical)
@@ -11118,12 +11116,11 @@ void Lowerer::refine_int_bounds(const Expr& cond, bool negate) {
     apply(cond.args[1].name, kFlip[(int)*rel], cond.args[0]);
 }
 
-
 // ============================================================================
 namespace {
 bool is_slice_loop_density(const DensitySpec& spec, const Expr& e);
 bool is_elementwise_slice_funapp(const Expr& e);
-}
+}  // namespace
 
 // First-class kDyn container lowering (Option 2 Phase 3)
 // ============================================================================
@@ -11214,15 +11211,13 @@ Val Lowerer::dyn_convert_elem(const Val& x, bool want_int) {
 
 Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
                     optional<Elem> target_elem) {
-  const bool want_int =
-      target_elem ? (*target_elem == Elem::I32) : x.is_int;
+  const bool want_int = target_elem ? (*target_elem == Elem::I32) : x.is_int;
   if (x.is_dyn()) {
     if (target_rank == 0 || x.dyn_rank() == target_rank)
       return dyn_convert_elem(x, want_int);
     refuse("dynamic rank mismatch during conversion");
   }
-  if (x.scalar())
-    refuse("internal: scalar passed to to_dyn");
+  if (x.scalar()) refuse("internal: scalar passed to to_dyn");
   if (x.is_bounded()) {
     const uint8_t r = x.kind == ViewKind::Matrix ? 2 : 1;
     if (target_rank != 0 && target_rank != r)
@@ -11254,8 +11249,8 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
   if (r == 1) {
     const int64_t n = x.static_len();
     const ValueId xv = materialize(x);
-    if (!want_int && m_.type(xv).elem == Elem::F64 &&
-        m_.type(xv).rank == 1 && n >= 0) {
+    if (!want_int && m_.type(xv).elem == Elem::F64 && m_.type(xv).rank == 1 &&
+        n >= 0) {
       const ValueId dv = b_.dyn_materialize(xv, Elem::F64);
       return make_dyn_val(dv, x.kind, x.leaf, 1, false,
                           x.kind == ViewKind::Array ? 1 : 0);
@@ -11274,7 +11269,9 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
     const ValueId xv = materialize(x);
     if (!want_int && m_.type(xv).elem == Elem::F64) {
       const ValueId m2 =
-          m_.type(xv).rank == 2 ? xv : b_.reshape(xv, Type::mat((int32_t)rr, (int32_t)cc));
+          m_.type(xv).rank == 2
+              ? xv
+              : b_.reshape(xv, Type::mat((int32_t)rr, (int32_t)cc));
       return make_dyn_val(b_.dyn_materialize(m2, Elem::F64), ViewKind::Matrix,
                           ViewKind::Flat, 2, false);
     }
@@ -11303,7 +11300,8 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
       const ValueId d1 = dv[1];
       out.v = bounded_mat_2d_loop(
           b_, out.v, dv[0], dv[1], [&](ValueId i, ValueId j, ValueId acc) {
-            const ValueId off = i32_add(b_, b_.binary(BinaryOp::IMul, i, d1), j);
+            const ValueId off =
+                i32_add(b_, b_.binary(BinaryOp::IMul, i, d1), j);
             const ValueId e = b_.extract(xv, {off});
             return b_.dyn_store(acc, {i, j}, want_int ? to_i32(b_, e) : e);
           });
@@ -11316,16 +11314,24 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
         return bounded_1d_loop(b_, a1, d2, [&](ValueId i2, ValueId a2) {
           if (r == 3) {
             const ValueId off = i32_add(
-                b_, b_.binary(BinaryOp::IMul, i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1), d2), i2);
+                b_,
+                b_.binary(BinaryOp::IMul,
+                          i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1),
+                          d2),
+                i2);
             const ValueId e = b_.extract(xv, {off});
             return b_.dyn_store(a2, {i0, i1, i2}, want_int ? to_i32(b_, e) : e);
           }
           return bounded_1d_loop(b_, a2, d3, [&](ValueId i3, ValueId a3) {
-            const ValueId o01 = i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1);
-            const ValueId o012 = i32_add(b_, b_.binary(BinaryOp::IMul, o01, d2), i2);
-            const ValueId off = i32_add(b_, b_.binary(BinaryOp::IMul, o012, d3), i3);
+            const ValueId o01 =
+                i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1);
+            const ValueId o012 =
+                i32_add(b_, b_.binary(BinaryOp::IMul, o01, d2), i2);
+            const ValueId off =
+                i32_add(b_, b_.binary(BinaryOp::IMul, o012, d3), i3);
             const ValueId e = b_.extract(xv, {off});
-            return b_.dyn_store(a3, {i0, i1, i2, i3}, want_int ? to_i32(b_, e) : e);
+            return b_.dyn_store(a3, {i0, i1, i2, i3},
+                                want_int ? to_i32(b_, e) : e);
           });
         });
       });
@@ -11335,7 +11341,8 @@ Val Lowerer::to_dyn(const Val& x, uint8_t target_rank,
   refuse("unsupported static->dyn conversion");
 }
 
-void Lowerer::check_dyn_shape_eq(const Val& a, const Val& b, const string& msg) {
+void Lowerer::check_dyn_shape_eq(const Val& a, const Val& b,
+                                 const string& msg) {
   auto logical_dims = [&](const Val& v) -> vector<ValueId> {
     if (v.is_dyn()) {
       vector<ValueId> ds;
@@ -11344,8 +11351,7 @@ void Lowerer::check_dyn_shape_eq(const Val& a, const Val& b, const string& msg) 
       for (uint32_t k = 0; k < rk; ++k) ds.push_back(b_.dyn_dim(v.v, k));
       return ds;
     }
-    if (v.kind == ViewKind::Matrix)
-      return {active_rows(v), active_cols(v)};
+    if (v.kind == ViewKind::Matrix) return {active_rows(v), active_cols(v)};
     if (v.kind == ViewKind::Array && !v.is_bounded() &&
         v.static_dims().size() >= 2) {
       vector<ValueId> ds;
@@ -11375,7 +11381,8 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
       emit_reject(b_, MessageError::InvalidArgument, {msg});
       return target_shape;
     }
-    const int64_t r = target_shape.static_rows(), c = target_shape.static_cols();
+    const int64_t r = target_shape.static_rows(),
+                  c = target_shape.static_cols();
     reject_if_args(
         b_,
         b_.binary(BinaryOp::Or,
@@ -11383,8 +11390,10 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
                   b_.cmp(CmpOp::Ne, b_.dyn_dim(src.v, 1), i32_k(b_, c))),
         MessageError::InvalidArgument, {msg});
     if (r * c == 0) return as_known_empty(target_shape);
-    const ValueId m2 = b_.dyn_narrow_to_static(src.v, Type::mat((int32_t)r, (int32_t)c));
-    return with_value(target_shape, b_.reshape(m2, Type::vec((int32_t)(r * c))));
+    const ValueId m2 =
+        b_.dyn_narrow_to_static(src.v, Type::mat((int32_t)r, (int32_t)c));
+    return with_value(target_shape,
+                      b_.reshape(m2, Type::vec((int32_t)(r * c))));
   }
   if (target_shape.kind == ViewKind::Array &&
       target_shape.static_dims().size() >= 2) {
@@ -11394,21 +11403,23 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
       return target_shape;
     }
     for (size_t k = 0; k < ds.size(); ++k)
-      reject_if_args(b_,
-                     b_.cmp(CmpOp::Ne, b_.dyn_dim(src.v, (uint32_t)k),
-                            i32_k(b_, ds[k])),
-                     MessageError::InvalidArgument, {msg});
+      reject_if_args(
+          b_,
+          b_.cmp(CmpOp::Ne, b_.dyn_dim(src.v, (uint32_t)k), i32_k(b_, ds[k])),
+          MessageError::InvalidArgument, {msg});
     const int64_t total = target_shape.static_len();
     if (total == 0) return as_known_empty(target_shape);
     ValueId acc = b_.broadcast(b_.constant(0.0), Type::vec((int32_t)total));
     const ValueId d0 = i32_k(b_, ds[0]), d1 = i32_k(b_, ds[1]);
     if (ds.size() == 2) {
-      acc = bounded_mat_2d_loop(b_, acc, d0, d1, [&](ValueId i, ValueId j, ValueId cur) {
-        const ValueId off = i32_add(b_, b_.binary(BinaryOp::IMul, i, d1), j);
-        ValueId e = b_.dyn_load(src.v, {i, j});
-        if (src.is_int) e = to_f64(b_, e);
-        return b_.insert(cur, {off}, e);
-      });
+      acc = bounded_mat_2d_loop(
+          b_, acc, d0, d1, [&](ValueId i, ValueId j, ValueId cur) {
+            const ValueId off =
+                i32_add(b_, b_.binary(BinaryOp::IMul, i, d1), j);
+            ValueId e = b_.dyn_load(src.v, {i, j});
+            if (src.is_int) e = to_f64(b_, e);
+            return b_.insert(cur, {off}, e);
+          });
       return with_value(target_shape, acc);
     }
     const ValueId d2 = i32_k(b_, ds[2]);
@@ -11418,15 +11429,22 @@ Val Lowerer::dyn_narrow_to_static(const Val& src, const Val& target_shape,
         return bounded_1d_loop(b_, a1, d2, [&](ValueId i2, ValueId a2) {
           if (ds.size() == 3) {
             const ValueId off = i32_add(
-                b_, b_.binary(BinaryOp::IMul, i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1), d2), i2);
+                b_,
+                b_.binary(BinaryOp::IMul,
+                          i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1),
+                          d2),
+                i2);
             ValueId e = b_.dyn_load(src.v, {i0, i1, i2});
             if (src.is_int) e = to_f64(b_, e);
             return b_.insert(a2, {off}, e);
           }
           return bounded_1d_loop(b_, a2, d3, [&](ValueId i3, ValueId a3) {
-            const ValueId o01 = i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1);
-            const ValueId o012 = i32_add(b_, b_.binary(BinaryOp::IMul, o01, d2), i2);
-            const ValueId off = i32_add(b_, b_.binary(BinaryOp::IMul, o012, d3), i3);
+            const ValueId o01 =
+                i32_add(b_, b_.binary(BinaryOp::IMul, i0, d1), i1);
+            const ValueId o012 =
+                i32_add(b_, b_.binary(BinaryOp::IMul, o01, d2), i2);
+            const ValueId off =
+                i32_add(b_, b_.binary(BinaryOp::IMul, o012, d3), i3);
             ValueId e = b_.dyn_load(src.v, {i0, i1, i2, i3});
             if (src.is_int) e = to_f64(b_, e);
             return b_.insert(a3, {off}, e);
@@ -11486,8 +11504,8 @@ Val Lowerer::dyn_eval_idx_vec0(const Val& idx_val, ValueId ext,
                           DynInitKind::Zero, ValueId{}, 1);
   const ValueId iv = idx_val.is_dyn() ? idx_val.v : materialize(idx_val);
   out.v = bounded_1d_loop(b_, out.v, n, [&](ValueId k, ValueId acc) {
-    const ValueId raw =
-        idx_val.is_dyn() ? b_.dyn_load(iv, {k}) : to_i32(b_, b_.extract(iv, {k}));
+    const ValueId raw = idx_val.is_dyn() ? b_.dyn_load(iv, {k})
+                                         : to_i32(b_, b_.extract(iv, {k}));
     const ValueId checked1 = check_idx_1_to(b_, raw, ext, label);
     return b_.dyn_store(acc, {k}, i32_sub1(b_, checked1));
   });
@@ -11506,8 +11524,8 @@ Val Lowerer::dyn_eval_axis_idx0(const Expr& ax, ValueId ext,
     const auto [lo_c, hi_c] = check_range_1_to(
         b_, materialize(lo_v), materialize(hi_v), ext, lbl_min, lbl_max);
     const ValueId len = i32_range_len(b_, lo_c, hi_c);
-    const ValueId lo0 = b_.select(b_.cmp(CmpOp::Gt, len, c0()),
-                                  i32_sub1(b_, lo_c), c0());
+    const ValueId lo0 =
+        b_.select(b_.cmp(CmpOp::Gt, len, c0()), i32_sub1(b_, lo_c), c0());
     return dyn_range_idx0_buf(lo0, len);
   }
   if (ax.kind == Expr::IndexUpfrom && ax.args.size() == 1) {
@@ -11516,8 +11534,8 @@ Val Lowerer::dyn_eval_axis_idx0(const Expr& ax, ValueId ext,
     const auto [lo_c, hi_c] =
         check_range_1_to(b_, materialize(lo_v), ext, ext, lbl_min, lbl_max);
     const ValueId len = i32_range_len(b_, lo_c, hi_c);
-    const ValueId lo0 = b_.select(b_.cmp(CmpOp::Gt, len, c0()),
-                                  i32_sub1(b_, lo_c), c0());
+    const ValueId lo0 =
+        b_.select(b_.cmp(CmpOp::Gt, len, c0()), i32_sub1(b_, lo_c), c0());
     return dyn_range_idx0_buf(lo0, len);
   }
   if (ax.kind == Expr::IndexMulti && ax.args.size() == 1) {
@@ -11551,7 +11569,8 @@ bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
                           : lookup_extern_int_array(ex.args[0], b);
       if (!ev || !ev->known || !ev->is_int) return false;
       for (size_t k = 1; k < ex.args.size(); ++k)
-        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+        if (ex.args[k].kind != Expr::IndexSingle ||
+            ex.args[k].args.size() != 1 ||
             !self(self, ex.args[k].args[0], d + 1))
           return false;
       return true;
@@ -11571,7 +11590,8 @@ bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
       const Expr& ix = a.args[k];
       if (ix.kind == Expr::IndexMulti) return true;
       if (include_1d_slices ||
-          (a.args.size() == 3 && a.args[0].unsized.leaf == UnsizedLeaf::Matrix)) {
+          (a.args.size() == 3 &&
+           a.args[0].unsized.leaf == UnsizedLeaf::Matrix)) {
         if (ix.kind == Expr::IndexBetween && ix.args.size() == 2) {
           if (!is_known_int(ix.args[0]) || !is_known_int(ix.args[1]))
             return true;
@@ -11683,12 +11703,13 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
   if (base.scalar() || idx.empty()) return nullopt;
   const bool is_1d = is_1d_container(base);
   const bool is_mat = base.kind == ViewKind::Matrix;
-  const bool is_nd_arr =
-      base.kind == ViewKind::Array && base.leaf == ViewKind::Flat &&
-      ((base.is_dyn() && base.dyn_rank() >= 2) ||
-       (!base.is_dyn() && base.cap_dims().size() >= 2));
+  const bool is_nd_arr = base.kind == ViewKind::Array &&
+                         base.leaf == ViewKind::Flat &&
+                         ((base.is_dyn() && base.dyn_rank() >= 2) ||
+                          (!base.is_dyn() && base.cap_dims().size() >= 2));
 
-  auto is_static_known_int = [&](auto&& self, const Expr& ex, int depth) -> bool {
+  auto is_static_known_int = [&](auto&& self, const Expr& ex,
+                                 int depth) -> bool {
     if (depth > 4) return false;
     long v = 0;
     if (try_int(ex, &v)) return true;
@@ -11704,7 +11725,8 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
                           : lookup_extern_int_array(ex.args[0], b);
       if (!ev || !ev->known || !ev->is_int) return false;
       for (size_t k = 1; k < ex.args.size(); ++k) {
-        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+        if (ex.args[k].kind != Expr::IndexSingle ||
+            ex.args[k].args.size() != 1 ||
             !self(self, ex.args[k].args[0], depth + 1))
           return false;
       }
@@ -11749,20 +11771,19 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
   // Array-of-container with leading IndexSingle (e.g. xs[g][keep[1:nk]]):
   // peel one outer dimension via a zero-padding DynView slice, then recurse.
   if (base.kind == ViewKind::Array && base.leaf != ViewKind::Flat &&
-      idx.size() >= 2 && idx[0].kind == Expr::IndexSingle &&
-      !base.is_dyn() && !base.is_bounded()) {
+      idx.size() >= 2 && idx[0].kind == Expr::IndexSingle && !base.is_dyn() &&
+      !base.is_bounded()) {
     const vector<int64_t>& ds = base.static_dims();
     const size_t ad = base.array_depth();
     if (ad >= 1 && ds.size() > ad) {
       const Val iv = expr(idx[0].args[0]);
       if (!is_int_scalar(iv)) refuse("array index must be an integer");
-      const ValueId c_i =
-          check_idx_1_to(b_, materialize(iv), i32_k(b_, ds[0]),
-                         "array[uni] indexing");
+      const ValueId c_i = check_idx_1_to(b_, materialize(iv), i32_k(b_, ds[0]),
+                                         "array[uni] indexing");
       int64_t stride = 1;
       for (size_t k = 1; k < ds.size(); ++k) stride *= ds[k];
-      const ValueId lo0 = b_.binary(BinaryOp::IMul, i32_sub1(b_, c_i),
-                                    i32_k(b_, stride));
+      const ValueId lo0 =
+          b_.binary(BinaryOp::IMul, i32_sub1(b_, c_i), i32_k(b_, stride));
       const ValueId len0 = i32_k(b_, stride);
       const Elem elem = base.is_int ? Elem::I32 : Elem::F64;
       Val elem_v;
@@ -11818,13 +11839,12 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       const Val hi_v = expr(idx[0].args[1]);
       if (!is_int_scalar(lo_v) || !is_int_scalar(hi_v))
         refuse("range bounds must be integers");
-      const auto [lo_c, hi_c] =
-          check_range_1_to(b_, materialize(lo_v), materialize(hi_v), ext,
-                           "vector[min_max] min indexing",
-                           "vector[min_max] max indexing");
+      const auto [lo_c, hi_c] = check_range_1_to(
+          b_, materialize(lo_v), materialize(hi_v), ext,
+          "vector[min_max] min indexing", "vector[min_max] max indexing");
       const ValueId len = i32_range_len(b_, lo_c, hi_c);
-      const ValueId lo0 = b_.select(b_.cmp(CmpOp::Gt, len, c0()),
-                                    i32_sub1(b_, lo_c), c0());
+      const ValueId lo0 =
+          b_.select(b_.cmp(CmpOp::Gt, len, c0()), i32_sub1(b_, lo_c), c0());
       const ValueId bv = base.is_dyn() ? base.v : materialize(base);
       const Elem elem = base.is_int ? Elem::I32 : Elem::F64;
       if (base.is_int && !base.is_dyn()) {
@@ -11840,13 +11860,12 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
     if (idx[0].kind == Expr::IndexUpfrom && idx[0].args.size() == 1) {
       const Val lo_v = expr(idx[0].args[0]);
       if (!is_int_scalar(lo_v)) refuse("range bound must be an integer");
-      const auto [lo_c, hi_c] =
-          check_range_1_to(b_, materialize(lo_v), ext, ext,
-                           "vector[min_max] min indexing",
-                           "vector[min_max] max indexing");
+      const auto [lo_c, hi_c] = check_range_1_to(
+          b_, materialize(lo_v), ext, ext, "vector[min_max] min indexing",
+          "vector[min_max] max indexing");
       const ValueId len = i32_range_len(b_, lo_c, hi_c);
-      const ValueId lo0 = b_.select(b_.cmp(CmpOp::Gt, len, c0()),
-                                    i32_sub1(b_, lo_c), c0());
+      const ValueId lo0 =
+          b_.select(b_.cmp(CmpOp::Gt, len, c0()), i32_sub1(b_, lo_c), c0());
       const Elem elem = base.is_int ? Elem::I32 : Elem::F64;
       const ValueId bv = (base.is_int && !base.is_dyn())
                              ? to_dyn(base, 1, Elem::I32).v
@@ -11867,8 +11886,7 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       if (m_.type(bv).rank < 1)
         bv = to_dyn(base, 1, base.is_int ? Elem::I32 : Elem::F64).v;
       return make_dyn_val(b_.dyn_gather(bv, idx0.v), base.kind, ViewKind::Flat,
-                          1, base.is_int,
-                          base.kind == ViewKind::Array ? 1 : 0);
+                          1, base.is_int, base.kind == ViewKind::Array ? 1 : 0);
     }
   }
 
@@ -11882,21 +11900,21 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       const Val rv = expr(idx[0].args[0]), cv = expr(idx[1].args[0]);
       if (!is_int_scalar(rv) || !is_int_scalar(cv))
         refuse("matrix indices must be integers");
-      const ValueId ri = i32_sub1(
-          b_, check_idx_1_to(b_, materialize(rv), rr,
-                             "matrix[uni,uni] row indexing"));
-      const ValueId ci = i32_sub1(
-          b_, check_idx_1_to(b_, materialize(cv), cc,
-                             "matrix[uni,uni] column indexing"));
+      const ValueId ri =
+          i32_sub1(b_, check_idx_1_to(b_, materialize(rv), rr,
+                                      "matrix[uni,uni] row indexing"));
+      const ValueId ci =
+          i32_sub1(b_, check_idx_1_to(b_, materialize(cv), cc,
+                                      "matrix[uni,uni] column indexing"));
       return make_val(b_.dyn_load(db.v, {ri, ci}));
     }
     if (idx[0].kind == Expr::IndexSingle &&
         (idx.size() == 1 || idx[1].kind != Expr::IndexSingle)) {
       const Val rv = expr(idx[0].args[0]);
       if (!is_int_scalar(rv)) refuse("matrix row index must be integer");
-      const ValueId ri = i32_sub1(
-          b_, check_idx_1_to(b_, materialize(rv), rr,
-                             "matrix[uni,...] row indexing"));
+      const ValueId ri =
+          i32_sub1(b_, check_idx_1_to(b_, materialize(rv), rr,
+                                      "matrix[uni,...] row indexing"));
       const Val col_idx =
           idx.size() == 1
               ? dyn_range_idx0_buf(c0(), cc)
@@ -11916,12 +11934,11 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
     if (idx.size() == 2 && idx[1].kind == Expr::IndexSingle) {
       const Val cv = expr(idx[1].args[0]);
       if (!is_int_scalar(cv)) refuse("matrix column index must be integer");
-      const ValueId ci = i32_sub1(
-          b_, check_idx_1_to(b_, materialize(cv), cc,
-                             "matrix[...,uni] column indexing"));
+      const ValueId ci =
+          i32_sub1(b_, check_idx_1_to(b_, materialize(cv), cc,
+                                      "matrix[...,uni] column indexing"));
       const Val row_idx =
-          dyn_eval_axis_idx0(idx[0], rr,
-                             "matrix[multi, uni] row indexing",
+          dyn_eval_axis_idx0(idx[0], rr, "matrix[multi, uni] row indexing",
                              "matrix[min_max, uni] min row indexing",
                              "matrix[min_max, uni] max row indexing");
       const ValueId nr = b_.dyn_dim(row_idx.v, 0);
@@ -11933,16 +11950,15 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       });
       return out;
     }
-    const Val row_idx =
-        dyn_eval_axis_idx0(idx[0], rr, "matrix[multi,...] row indexing",
-                           "matrix[min_max] min row indexing",
-                           "matrix[min_max] max row indexing");
+    const Val row_idx = dyn_eval_axis_idx0(
+        idx[0], rr, "matrix[multi,...] row indexing",
+        "matrix[min_max] min row indexing", "matrix[min_max] max row indexing");
     const Val col_idx =
-        idx.size() < 2
-            ? dyn_range_idx0_buf(c0(), cc)
-            : dyn_eval_axis_idx0(idx[1], cc, "matrix[...,multi] column indexing",
-                                 "matrix[..., min_max] min column indexing",
-                                 "matrix[..., min_max] max column indexing");
+        idx.size() < 2 ? dyn_range_idx0_buf(c0(), cc)
+                       : dyn_eval_axis_idx0(
+                             idx[1], cc, "matrix[...,multi] column indexing",
+                             "matrix[..., min_max] min column indexing",
+                             "matrix[..., min_max] max column indexing");
     const ValueId nr = b_.dyn_dim(row_idx.v, 0);
     const ValueId nc = b_.dyn_dim(col_idx.v, 0);
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {nr, nc}, false,
@@ -11969,9 +11985,9 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       for (size_t k = 0; k < idx.size(); ++k) {
         const Val iv = expr(idx[k].args[0]);
         if (!is_int_scalar(iv)) refuse("array index must be an integer");
-        const ValueId c = check_idx_1_to(b_, materialize(iv),
-                                         b_.dyn_dim(db.v, (uint32_t)k),
-                                         "array[uni] indexing");
+        const ValueId c =
+            check_idx_1_to(b_, materialize(iv), b_.dyn_dim(db.v, (uint32_t)k),
+                           "array[uni] indexing");
         i0s.push_back(i32_sub1(b_, c));
       }
       Val out;
@@ -11989,7 +12005,8 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
   const bool whole =
       std::all_of(s.lhs_idx.begin(), s.lhs_idx.end(),
                   [](const Expr& i) { return i.kind == Expr::IndexAll; });
-  auto is_static_known_int = [&](auto&& self, const Expr& ex, int depth) -> bool {
+  auto is_static_known_int = [&](auto&& self, const Expr& ex,
+                                 int depth) -> bool {
     if (depth > 4) return false;
     long v = 0;
     if (try_int(ex, &v)) return true;
@@ -12005,7 +12022,8 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
                           : lookup_extern_int_array(ex.args[0], b);
       if (!ev || !ev->known || !ev->is_int) return false;
       for (size_t k = 1; k < ex.args.size(); ++k) {
-        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+        if (ex.args[k].kind != Expr::IndexSingle ||
+            ex.args[k].args.size() != 1 ||
             !self(self, ex.args[k].args[0], depth + 1))
           return false;
       }
@@ -12054,7 +12072,8 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
     if (rhs.is_dyn()) {
       if (base.scalar()) refuse_cat("assignment of container to ", s.lhs);
       if (base.static_len() == 0) {
-        bool outer_var = frames_.size() == 1 && scopes_.front().count(s.lhs) != 0;
+        bool outer_var =
+            frames_.size() == 1 && scopes_.front().count(s.lhs) != 0;
         for (size_t k = 1; outer_var && k < scopes_.size(); ++k)
           if (scopes_[k].count(s.lhs)) outer_var = false;
         size_t lvl = 0;
@@ -12096,20 +12115,19 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
       if (base.is_int && m_.type(rv).elem != Elem::I32) rv = to_i32(b_, rv);
       if (!base.is_int && m_.type(rv).elem != Elem::F64) rv = to_f64(b_, rv);
       db.v = b_.dyn_store(db.v, {i32_sub1(b_, c)}, rv);
-      target->val =
-          was_static ? dyn_narrow_to_static(db, base, s.lhs) : db;
+      target->val = was_static ? dyn_narrow_to_static(db, base, s.lhs) : db;
       return true;
     }
     if (ix.kind == Expr::IndexBetween || ix.kind == Expr::IndexUpfrom ||
         ix.kind == Expr::IndexMulti) {
-      const Val idx0 = dyn_eval_axis_idx0(
-          ix, ext, "vector[multi] assign", "vector[min_max] min assign",
-          "vector[min_max] max assign");
+      const Val idx0 = dyn_eval_axis_idx0(ix, ext, "vector[multi] assign",
+                                          "vector[min_max] min assign",
+                                          "vector[min_max] max assign");
       const ValueId n_idx = b_.dyn_dim(idx0.v, 0);
       if (rhs.scalar()) {
-        const Val rv = dyn_alloc_val(ViewKind::Array, ViewKind::Flat, {c1()},
-                                     base.is_int, DynInitKind::ScalarFill,
-                                     materialize(rhs), 1);
+        const Val rv =
+            dyn_alloc_val(ViewKind::Array, ViewKind::Flat, {c1()}, base.is_int,
+                          DynInitKind::ScalarFill, materialize(rhs), 1);
         db.v = b_.dyn_scatter_assign(db.v, idx0.v, rv.v);
       } else {
         const Val rv = to_dyn(rhs, 1, elem);
@@ -12118,8 +12136,7 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
                        {"assign: " + s.lhs + " size mismatch"});
         db.v = b_.dyn_scatter_assign(db.v, idx0.v, rv.v);
       }
-      target->val =
-          was_static ? dyn_narrow_to_static(db, base, s.lhs) : db;
+      target->val = was_static ? dyn_narrow_to_static(db, base, s.lhs) : db;
       return true;
     }
   }
@@ -12146,8 +12163,7 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
       if (base.is_int && m_.type(rv).elem != Elem::I32) rv = to_i32(b_, rv);
       if (!base.is_int && m_.type(rv).elem != Elem::F64) rv = to_f64(b_, rv);
       db.v = b_.dyn_store(db.v, i0s, rv);
-      target->val =
-          was_static ? dyn_narrow_to_static(db, base, s.lhs) : db;
+      target->val = was_static ? dyn_narrow_to_static(db, base, s.lhs) : db;
       return true;
     }
   }
@@ -12227,13 +12243,22 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
     uint16_t k_op = 0;
     uint8_t variant = 0;
     if (r1 && a.is_dyn()) {
-      if (kind == ReductionKind::Sum) k_op = OP_SUM_VEC;
-      else if (kind == ReductionKind::Prod) k_op = OP_PROD_VEC;
-      else if (kind == ReductionKind::LogSumExp) k_op = OP_LOG_SUM_EXP;
-      else if (kind == ReductionKind::Mean) k_op = OP_MEAN;
-      else if (kind == ReductionKind::Sd) k_op = OP_SD;
-      else if (kind == ReductionKind::Variance) k_op = OP_VARIANCE;
-      else if (kind == ReductionKind::DotSelf) { k_op = OP_DOT; variant = 1; }
+      if (kind == ReductionKind::Sum)
+        k_op = OP_SUM_VEC;
+      else if (kind == ReductionKind::Prod)
+        k_op = OP_PROD_VEC;
+      else if (kind == ReductionKind::LogSumExp)
+        k_op = OP_LOG_SUM_EXP;
+      else if (kind == ReductionKind::Mean)
+        k_op = OP_MEAN;
+      else if (kind == ReductionKind::Sd)
+        k_op = OP_SD;
+      else if (kind == ReductionKind::Variance)
+        k_op = OP_VARIANCE;
+      else if (kind == ReductionKind::DotSelf) {
+        k_op = OP_DOT;
+        variant = 1;
+      }
     } else if (r2 && nm == "dot_product") {
       k_op = OP_DOT;
       variant = 0;
@@ -12242,16 +12267,16 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
       vector<ValueId> ins;
       vector<int64_t> lens;
       for (const Val& av : args) {
-        const Val dv = av.is_dyn() ? av : to_dyn(av, natural_dyn_rank(av), Elem::F64);
+        const Val dv =
+            av.is_dyn() ? av : to_dyn(av, natural_dyn_rank(av), Elem::F64);
         ins.push_back(dv.v);
         lens.push_back(1);
       }
       if (r2) check_dyn_shape_eq(args[0], args[1], nm + ": sizes must match");
       KernelSite site;
       if (bind_kernel_site(k_op, variant, lens, 1, {}, nullptr, &site)) {
-        site.adjoint_mask =
-            (uint8_t)((autodiff(e.args[0]) ? 1u : 0u) |
-                      ((r2 && autodiff(e.args[1])) ? 2u : 0u));
+        site.adjoint_mask = (uint8_t)((autodiff(e.args[0]) ? 1u : 0u) |
+                                      ((r2 && autodiff(e.args[1])) ? 2u : 0u));
         const uint32_t sid = b_.add_site(std::move(site));
         return make_val(b_.call_kernel(sid, ins, {Type::scalar(Elem::F64)})[0]);
       }
@@ -12267,9 +12292,8 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
         elem = b_.dyn_load(v.v, {k});
       } else if (rk == 2) {
         const ValueId rr = b_.dyn_dim(v.v, 0);
-        elem = b_.dyn_load(
-            v.v, {b_.binary(BinaryOp::IMod, k, rr),
-                  b_.binary(BinaryOp::IDiv, k, rr)});
+        elem = b_.dyn_load(v.v, {b_.binary(BinaryOp::IMod, k, rr),
+                                 b_.binary(BinaryOp::IDiv, k, rr)});
       } else {
         refuse("dynamic reduction unsupported for rank > 2");
       }
@@ -12304,17 +12328,36 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
   const string& nm = e.name;
   const size_t arity = e.args.size();
   enum class DL {
-    None, Chol, Tri, Spd, InvSpd, LogDet, Det, Qf, QfSym, MnChol, Mn, MatMul
+    None,
+    Chol,
+    Tri,
+    Spd,
+    InvSpd,
+    LogDet,
+    Det,
+    Qf,
+    QfSym,
+    MnChol,
+    Mn,
+    MatMul
   };
   DL kind = DL::None;
-  if (nm == "cholesky_decompose" && arity == 1) kind = DL::Chol;
-  else if (nm == "mdivide_left_tri_low" && arity == 2) kind = DL::Tri;
-  else if (nm == "mdivide_left_spd" && arity == 2) kind = DL::Spd;
-  else if (nm == "inverse_spd" && arity == 1) kind = DL::InvSpd;
-  else if (nm == "log_determinant_spd" && arity == 1) kind = DL::LogDet;
-  else if (nm == "determinant" && arity == 1) kind = DL::Det;
-  else if (nm == "quad_form" && arity == 2) kind = DL::Qf;
-  else if (nm == "quad_form_sym" && arity == 2) kind = DL::QfSym;
+  if (nm == "cholesky_decompose" && arity == 1)
+    kind = DL::Chol;
+  else if (nm == "mdivide_left_tri_low" && arity == 2)
+    kind = DL::Tri;
+  else if (nm == "mdivide_left_spd" && arity == 2)
+    kind = DL::Spd;
+  else if (nm == "inverse_spd" && arity == 1)
+    kind = DL::InvSpd;
+  else if (nm == "log_determinant_spd" && arity == 1)
+    kind = DL::LogDet;
+  else if (nm == "determinant" && arity == 1)
+    kind = DL::Det;
+  else if (nm == "quad_form" && arity == 2)
+    kind = DL::Qf;
+  else if (nm == "quad_form_sym" && arity == 2)
+    kind = DL::QfSym;
   else if ((nm == "multi_normal_cholesky_lpdf" ||
             nm == "multi_normal_cholesky_log") &&
            arity == 3)
@@ -12345,8 +12388,9 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
       refuse("cholesky_decompose kernel unavailable");
     site.adjoint_mask = ad_mask_of(ad);
     const uint32_t sid = b_.add_site(std::move(site));
-    return make_dyn_val(b_.call_kernel(sid, {A.v}, {Type::dyn_mat(Elem::F64)})[0],
-                        ViewKind::Matrix, ViewKind::Flat, 2, false);
+    return make_dyn_val(
+        b_.call_kernel(sid, {A.v}, {Type::dyn_mat(Elem::F64)})[0],
+        ViewKind::Matrix, ViewKind::Flat, 2, false);
   }
   if (kind == DL::Tri) {
     const Val A = to_dyn(args[0], 2, Elem::F64);
@@ -12375,19 +12419,23 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     site.adjoint_mask = ad_mask_of(ad);
     const uint32_t sid = b_.add_site(std::move(site));
     if (b_vec)
-      return make_val(b_.call_kernel(sid, {A.v, B.v}, {Type::scalar(Elem::F64)})[0]);
-    return make_dyn_val(b_.call_kernel(sid, {A.v, B.v}, {Type::dyn_mat(Elem::F64)})[0],
-                        ViewKind::Matrix, ViewKind::Flat, 2, false);
+      return make_val(
+          b_.call_kernel(sid, {A.v, B.v}, {Type::scalar(Elem::F64)})[0]);
+    return make_dyn_val(
+        b_.call_kernel(sid, {A.v, B.v}, {Type::dyn_mat(Elem::F64)})[0],
+        ViewKind::Matrix, ViewKind::Flat, 2, false);
   }
-  // Helpers for SPD / determinant decompositions composed on whitelisted kDyn ops.
+  // Helpers for SPD / determinant decompositions composed on whitelisted kDyn
+  // ops.
   const auto emit_chol = [&](const Val& A, uint8_t mask) -> Val {
     KernelSite site;
     if (!bind_kernel_site(OP_CHOLESKY, 0, {1}, 1, {1}, nullptr, &site))
       refuse("cholesky_decompose kernel unavailable");
     site.adjoint_mask = mask;
     const uint32_t sid = b_.add_site(std::move(site));
-    return make_dyn_val(b_.call_kernel(sid, {A.v}, {Type::dyn_mat(Elem::F64)})[0],
-                        ViewKind::Matrix, ViewKind::Flat, 2, false);
+    return make_dyn_val(
+        b_.call_kernel(sid, {A.v}, {Type::dyn_mat(Elem::F64)})[0],
+        ViewKind::Matrix, ViewKind::Flat, 2, false);
   };
   const auto emit_tri_low = [&](const Val& L, const Val& B, bool b_vec,
                                 uint8_t mask) -> Val {
@@ -12424,15 +12472,15 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
         const ValueId sum = bounded_1d_loop(
             b_, b_.constant(0.0), step, [&](ValueId s_idx, ValueId acc) {
               const ValueId k = i32_add(b_, i32_add(b_, i, c1()), s_idx);
-              const ValueId xv = b_vec ? b_.dyn_load(cur, {k})
-                                       : b_.dyn_load(cur, {k, j});
+              const ValueId xv =
+                  b_vec ? b_.dyn_load(cur, {k}) : b_.dyn_load(cur, {k, j});
               return b_.binary(
                   BinaryOp::Add, acc,
                   b_.binary(BinaryOp::Mul, b_.dyn_load(L.v, {k, i}), xv));
             });
-        const ValueId val = b_.binary(BinaryOp::Div,
-                                      b_.binary(BinaryOp::Sub, rhs_ij, sum),
-                                      b_.dyn_load(L.v, {i, i}));
+        const ValueId val =
+            b_.binary(BinaryOp::Div, b_.binary(BinaryOp::Sub, rhs_ij, sum),
+                      b_.dyn_load(L.v, {i, i}));
         return b_vec ? b_.dyn_store(cur, {i}, val)
                      : b_.dyn_store(cur, {i, j}, val);
       });
@@ -12455,15 +12503,17 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     // Return Linv^T * Linv.
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
                             DynInitKind::Zero);
-    out.v = bounded_mat_2d_loop(b_, out.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
-      const ValueId s = bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId sum) {
-        return b_.binary(
-            BinaryOp::Add, sum,
-            b_.binary(BinaryOp::Mul, b_.dyn_load(Linv.v, {k, i}),
-                      b_.dyn_load(Linv.v, {k, j})));
-      });
-      return b_.dyn_store(acc, {i, j}, s);
-    });
+    out.v = bounded_mat_2d_loop(
+        b_, out.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
+          const ValueId s = bounded_1d_loop(
+              b_, b_.constant(0.0), n, [&](ValueId k, ValueId sum) {
+                return b_.binary(
+                    BinaryOp::Add, sum,
+                    b_.binary(BinaryOp::Mul, b_.dyn_load(Linv.v, {k, i}),
+                              b_.dyn_load(Linv.v, {k, j})));
+              });
+          return b_.dyn_store(acc, {i, j}, s);
+        });
     return out;
   }
   if (kind == DL::LogDet) {
@@ -12473,10 +12523,11 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                    MessageError::InvalidArgument,
                    {"log_determinant_spd: matrix must be square"});
     const Val L = emit_chol(A, ad[0] ? 1 : 0);
-    const ValueId s = bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId i, ValueId sum) {
-      return b_.binary(BinaryOp::Add, sum,
-                       b_.unary(UnaryOp::Log, b_.dyn_load(L.v, {i, i})));
-    });
+    const ValueId s =
+        bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId i, ValueId sum) {
+          return b_.binary(BinaryOp::Add, sum,
+                           b_.unary(UnaryOp::Log, b_.dyn_load(L.v, {i, i})));
+        });
     return make_val(b_.binary(BinaryOp::Mul, b_.constant(2.0), s));
   }
   if (kind == DL::Det) {
@@ -12488,9 +12539,10 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                    {"determinant: matrix must be square"});
     Val U = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
                           DynInitKind::Zero);
-    U.v = bounded_mat_2d_loop(b_, U.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
-      return b_.dyn_store(acc, {i, j}, b_.dyn_load(A.v, {i, j}));
-    });
+    U.v = bounded_mat_2d_loop(
+        b_, U.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
+          return b_.dyn_store(acc, {i, j}, b_.dyn_load(A.v, {i, j}));
+        });
     const ValueId init_det = b_.constant(1.0);
     const auto lu = if_two(
         b_, b_.cmp(CmpOp::Gt, n, c0()),
@@ -12504,7 +12556,8 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                 const auto piv = b_.for_loop(
                     c0(), i32_sub1(b_, rem),
                     {k, b_.unary(UnaryOp::Fabs, b_.dyn_load(cur_u, {k, k}))},
-                    [&](ValueId off, const vector<ValueId>& ps) -> vector<ValueId> {
+                    [&](ValueId off,
+                        const vector<ValueId>& ps) -> vector<ValueId> {
                       const ValueId r = i32_add(b_, k, off);
                       const ValueId av =
                           b_.unary(UnaryOp::Fabs, b_.dyn_load(cur_u, {r, k}));
@@ -12526,25 +12579,36 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
                           });
                       return {su, b_.unary(UnaryOp::Neg, cur_det)};
                     },
-                    [&]() -> pair<ValueId, ValueId> { return {cur_u, cur_det}; });
+                    [&]() -> pair<ValueId, ValueId> {
+                      return {cur_u, cur_det};
+                    });
                 const ValueId diag = b_.dyn_load(sw.first, {k, k});
-                const ValueId next_det = b_.binary(BinaryOp::Mul, sw.second, diag);
-                const ValueId is_zero = b_.cmp(CmpOp::Eq, diag, b_.constant(0.0));
+                const ValueId next_det =
+                    b_.binary(BinaryOp::Mul, sw.second, diag);
+                const ValueId is_zero =
+                    b_.cmp(CmpOp::Eq, diag, b_.constant(0.0));
                 const ValueId next_u = if_one(
                     b_, is_zero, [&] { return sw.first; },
                     [&] {
-                      const ValueId tail = b_.binary(BinaryOp::ISub, i32_sub1(b_, n), k);
-                      return bounded_1d_loop(b_, sw.first, tail, [&](ValueId off, ValueId acc) {
-                        const ValueId r = i32_add(b_, i32_add(b_, k, c1()), off);
-                        const ValueId fac = b_.binary(BinaryOp::Div, b_.dyn_load(acc, {r, k}), diag);
-                        return bounded_1d_loop(b_, acc, tail, [&](ValueId coff, ValueId a2) {
-                          const ValueId c = i32_add(b_, i32_add(b_, k, c1()), coff);
-                          const ValueId nv = b_.binary(
-                              BinaryOp::Sub, b_.dyn_load(a2, {r, c}),
-                              b_.binary(BinaryOp::Mul, fac, b_.dyn_load(a2, {k, c})));
-                          return b_.dyn_store(a2, {r, c}, nv);
-                        });
-                      });
+                      const ValueId tail =
+                          b_.binary(BinaryOp::ISub, i32_sub1(b_, n), k);
+                      return bounded_1d_loop(
+                          b_, sw.first, tail, [&](ValueId off, ValueId acc) {
+                            const ValueId r =
+                                i32_add(b_, i32_add(b_, k, c1()), off);
+                            const ValueId fac = b_.binary(
+                                BinaryOp::Div, b_.dyn_load(acc, {r, k}), diag);
+                            return bounded_1d_loop(
+                                b_, acc, tail, [&](ValueId coff, ValueId a2) {
+                                  const ValueId c =
+                                      i32_add(b_, i32_add(b_, k, c1()), coff);
+                                  const ValueId nv = b_.binary(
+                                      BinaryOp::Sub, b_.dyn_load(a2, {r, c}),
+                                      b_.binary(BinaryOp::Mul, fac,
+                                                b_.dyn_load(a2, {k, c})));
+                                  return b_.dyn_store(a2, {r, c}, nv);
+                                });
+                          });
                     });
                 return {next_u, next_det};
               });
@@ -12593,42 +12657,54 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
   const Val& B = args[1];
   const bool a_mat = A.kind == ViewKind::Matrix;
   const bool b_mat = B.kind == ViewKind::Matrix;
-  const bool outer = A.kind == ViewKind::Vector && B.kind == ViewKind::RowVector;
+  const bool outer =
+      A.kind == ViewKind::Vector && B.kind == ViewKind::RowVector;
   const Val dA = to_dyn(A, a_mat ? 2 : 1, Elem::F64);
   const Val dB = to_dyn(B, b_mat ? 2 : 1, Elem::F64);
-  const ValueId ra = a_mat ? b_.dyn_dim(dA.v, 0) : (outer ? b_.dyn_dim(dA.v, 0) : c1());
-  const ValueId ka = a_mat ? b_.dyn_dim(dA.v, 1) : (outer ? c1() : b_.dyn_dim(dA.v, 0));
-  const ValueId kb = b_mat ? b_.dyn_dim(dB.v, 0) : (outer ? c1() : b_.dyn_dim(dB.v, 0));
-  const ValueId cb = b_mat ? b_.dyn_dim(dB.v, 1) : (outer ? b_.dyn_dim(dB.v, 0) : c1());
+  const ValueId ra =
+      a_mat ? b_.dyn_dim(dA.v, 0) : (outer ? b_.dyn_dim(dA.v, 0) : c1());
+  const ValueId ka =
+      a_mat ? b_.dyn_dim(dA.v, 1) : (outer ? c1() : b_.dyn_dim(dA.v, 0));
+  const ValueId kb =
+      b_mat ? b_.dyn_dim(dB.v, 0) : (outer ? c1() : b_.dyn_dim(dB.v, 0));
+  const ValueId cb =
+      b_mat ? b_.dyn_dim(dB.v, 1) : (outer ? b_.dyn_dim(dB.v, 0) : c1());
   if (!outer)
     reject_if_args(b_, b_.cmp(CmpOp::Ne, ka, kb), MessageError::InvalidArgument,
                    {nm + ": inner dimensions must match"});
   const auto read_a = [&](ValueId i, ValueId k) {
-    return a_mat ? b_.dyn_load(dA.v, {i, k}) : b_.dyn_load(dA.v, {outer ? i : k});
+    return a_mat ? b_.dyn_load(dA.v, {i, k})
+                 : b_.dyn_load(dA.v, {outer ? i : k});
   };
   const auto read_b = [&](ValueId k, ValueId j) {
-    return b_mat ? b_.dyn_load(dB.v, {k, j}) : b_.dyn_load(dB.v, {outer ? j : k});
+    return b_mat ? b_.dyn_load(dB.v, {k, j})
+                 : b_.dyn_load(dB.v, {outer ? j : k});
   };
   if (a_mat || outer) {
     if (b_mat || outer) {
       Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {ra, cb}, false,
                               DynInitKind::Zero);
-      out.v = bounded_mat_2d_loop(b_, out.v, ra, cb, [&](ValueId i, ValueId j, ValueId acc) {
-        const ValueId s = bounded_1d_loop(b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
-          return b_.binary(BinaryOp::Add, sum,
-                           b_.binary(BinaryOp::Mul, read_a(i, k), read_b(k, j)));
-        });
-        return b_.dyn_store(acc, {i, j}, s);
-      });
+      out.v = bounded_mat_2d_loop(
+          b_, out.v, ra, cb, [&](ValueId i, ValueId j, ValueId acc) {
+            const ValueId s = bounded_1d_loop(
+                b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
+                  return b_.binary(
+                      BinaryOp::Add, sum,
+                      b_.binary(BinaryOp::Mul, read_a(i, k), read_b(k, j)));
+                });
+            return b_.dyn_store(acc, {i, j}, s);
+          });
       return out;
     }
     Val out = dyn_alloc_val(ViewKind::Vector, ViewKind::Flat, {ra}, false,
                             DynInitKind::Zero);
     out.v = bounded_1d_loop(b_, out.v, ra, [&](ValueId i, ValueId acc) {
-      const ValueId s = bounded_1d_loop(b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
-        return b_.binary(BinaryOp::Add, sum,
-                         b_.binary(BinaryOp::Mul, read_a(i, k), read_b(k, c0())));
-      });
+      const ValueId s = bounded_1d_loop(
+          b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
+            return b_.binary(
+                BinaryOp::Add, sum,
+                b_.binary(BinaryOp::Mul, read_a(i, k), read_b(k, c0())));
+          });
       return b_.dyn_store(acc, {i}, s);
     });
     return out;
@@ -12637,19 +12713,23 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
     Val out = dyn_alloc_val(ViewKind::RowVector, ViewKind::Flat, {cb}, false,
                             DynInitKind::Zero);
     out.v = bounded_1d_loop(b_, out.v, cb, [&](ValueId j, ValueId acc) {
-      const ValueId s = bounded_1d_loop(b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
-        return b_.binary(BinaryOp::Add, sum,
-                         b_.binary(BinaryOp::Mul, read_a(c0(), k), read_b(k, j)));
-      });
+      const ValueId s = bounded_1d_loop(
+          b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
+            return b_.binary(
+                BinaryOp::Add, sum,
+                b_.binary(BinaryOp::Mul, read_a(c0(), k), read_b(k, j)));
+          });
       return b_.dyn_store(acc, {j}, s);
     });
     return out;
   }
   // row_vector * vector -> scalar dot product
-  const ValueId s = bounded_1d_loop(b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
-    return b_.binary(BinaryOp::Add, sum,
-                     b_.binary(BinaryOp::Mul, read_a(c0(), k), read_b(k, c0())));
-  });
+  const ValueId s =
+      bounded_1d_loop(b_, b_.constant(0.0), ka, [&](ValueId k, ValueId sum) {
+        return b_.binary(
+            BinaryOp::Add, sum,
+            b_.binary(BinaryOp::Mul, read_a(c0(), k), read_b(k, c0())));
+      });
   return make_val(s);
 }
 
@@ -12683,9 +12763,9 @@ optional<Val> Lowerer::try_dyn_elementwise(const Expr& e) {
   vector<ValueId> dims;
   dims.reserve(rk);
   for (uint32_t d = 0; d < rk; ++d) dims.push_back(b_.dyn_dim(shape.v, d));
-  Val out = dyn_alloc_val(shape.kind, shape.leaf, dims, out_int,
-                          DynInitKind::Zero, ValueId{},
-                          shape.cap_dims().size());
+  Val out =
+      dyn_alloc_val(shape.kind, shape.leaf, dims, out_int, DynInitKind::Zero,
+                    ValueId{}, shape.cap_dims().size());
 
   const auto emit_scalar_op = [&](const vector<Val>& s_args) -> ValueId {
     TempBindingGuard guard(*this);
@@ -12713,8 +12793,9 @@ optional<Val> Lowerer::try_dyn_elementwise(const Expr& e) {
       return sv;
     }
     const ValueId off =
-        idx.size() == 1 ? idx[0]
-                        : mat_offset_2d(b_, idx[0], idx[1], i32_k(b_, v.static_rows()));
+        idx.size() == 1
+            ? idx[0]
+            : mat_offset_2d(b_, idx[0], idx[1], i32_k(b_, v.static_rows()));
     Val sv;
     sv.is_int = v.is_int;
     ValueId e0 = b_.extract(materialize(v), {off});
@@ -12761,12 +12842,14 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                    MessageError::InvalidArgument,
                    {dnm + ": size must be positive"});
     const bool inc_alpha = !propto || autodiff(e.args[1]);
-    const bool inc_theta = !propto || autodiff(e.args[0]) || autodiff(e.args[1]);
-    const ValueId sum_th = bounded_1d_loop(
-        b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+    const bool inc_theta =
+        !propto || autodiff(e.args[0]) || autodiff(e.args[1]);
+    const ValueId sum_th =
+        bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
           const ValueId tk = b_.dyn_load(theta.v, {k});
           reject_if_args(
-              b_, b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Ge, tk, b_.constant(0.0))),
+              b_,
+              b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Ge, tk, b_.constant(0.0))),
               MessageError::Domain,
               {dnm + ": theta element is ", ", but must be >= 0"}, {tk});
           return b_.binary(BinaryOp::Add, acc, tk);
@@ -12779,8 +12862,8 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                b_.constant(1e-8)));
     reject_if_args(b_, simplex_bad, MessageError::Domain,
                    {dnm + ": theta is not a valid simplex"});
-    const ValueId sum_a = bounded_1d_loop(
-        b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+    const ValueId sum_a =
+        bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
           const ValueId ak = b_.dyn_load(alpha.v, {k});
           const ValueId ak_bad = b_.binary(
               BinaryOp::Or,
@@ -12794,19 +12877,19 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
         });
     ValueId lp = b_.constant(0.0);
     if (inc_alpha) {
-      const ValueId sum_lg_a = bounded_1d_loop(
-          b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+      const ValueId sum_lg_a =
+          bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
             return b_.binary(
                 BinaryOp::Add, acc,
                 b_.unary(UnaryOp::Lgamma, b_.dyn_load(alpha.v, {k})));
           });
-      lp = b_.binary(BinaryOp::Add, lp,
-                     b_.binary(BinaryOp::Sub, b_.unary(UnaryOp::Lgamma, sum_a),
-                               sum_lg_a));
+      lp = b_.binary(
+          BinaryOp::Add, lp,
+          b_.binary(BinaryOp::Sub, b_.unary(UnaryOp::Lgamma, sum_a), sum_lg_a));
     }
     if (inc_theta) {
-      const ValueId th_term = bounded_1d_loop(
-          b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
+      const ValueId th_term =
+          bounded_1d_loop(b_, b_.constant(0.0), n, [&](ValueId k, ValueId acc) {
             const ValueId tk = b_.dyn_load(theta.v, {k});
             const ValueId ak = b_.dyn_load(alpha.v, {k});
             return b_.binary(
@@ -12831,12 +12914,12 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     reject_if_args(b_, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(mu.v, 0)),
                    MessageError::InvalidArgument,
                    {dnm + ": y and mu dimensions must match"});
-    reject_if_args(b_,
-                   b_.binary(BinaryOp::Or,
-                             b_.cmp(CmpOp::Ne, n, b_.dyn_dim(S.v, 0)),
-                             b_.cmp(CmpOp::Ne, n, b_.dyn_dim(S.v, 1))),
-                   MessageError::InvalidArgument,
-                   {dnm + ": Sigma dimensions must match y"});
+    reject_if_args(
+        b_,
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, n, b_.dyn_dim(S.v, 0)),
+                  b_.cmp(CmpOp::Ne, n, b_.dyn_dim(S.v, 1))),
+        MessageError::InvalidArgument,
+        {dnm + ": Sigma dimensions must match y"});
     const ValueId nu_bad = b_.binary(
         BinaryOp::Or,
         b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Gt, nu, b_.constant(0.0))),
@@ -12856,9 +12939,8 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
             const ValueId yk = b_.dyn_load(y.v, {k});
             const ValueId mk = b_.dyn_load(mu.v, {k});
             const ValueId mu_bad = b_.unary(
-                UnaryOp::Not,
-                b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, mk),
-                       b_.constant(INFINITY)));
+                UnaryOp::Not, b_.cmp(CmpOp::Lt, b_.unary(UnaryOp::Fabs, mk),
+                                     b_.constant(INFINITY)));
             reject_if_args(
                 b_, mu_bad, MessageError::Domain,
                 {dnm + ": Location parameter is ", ", but must be finite"},
@@ -12867,8 +12949,7 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                 b_.unary(UnaryOp::Not, b_.cmp(CmpOp::Eq, yk, yk));
             reject_if_args(
                 b_, y_bad, MessageError::Domain,
-                {dnm + ": Random variable is ", ", but must not be nan"},
-                {yk});
+                {dnm + ": Random variable is ", ", but must not be nan"}, {yk});
             return b_.dyn_store(acc, {k}, b_.binary(BinaryOp::Sub, yk, mk));
           });
           // L = cholesky_decompose(S)
@@ -12932,10 +13013,9 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
                 });
             lp_in = b_.binary(
                 BinaryOp::Sub, lp_in,
-                b_.binary(
-                    BinaryOp::Mul, half_nu_k,
-                    b_.unary(UnaryOp::Log1p,
-                             b_.binary(BinaryOp::Div, quad, nu))));
+                b_.binary(BinaryOp::Mul, half_nu_k,
+                          b_.unary(UnaryOp::Log1p,
+                                   b_.binary(BinaryOp::Div, quad, nu))));
           }
           return lp_in;
         });
@@ -12967,14 +13047,17 @@ optional<Val> Lowerer::try_dyn_density(const Expr& e, const DensitySpec* spec,
     vector<Expr> call_args;
     call_args.reserve(lane_vals.size());
     for (size_t j = 0; j < lane_vals.size(); ++j) {
-      const string nm = "\x01" "dd_" + to_string(j);
+      const string nm =
+          "\x01"
+          "dd_" +
+          to_string(j);
       const bool ad = orig_ad[j];
       guard.bind(nm, Binding{lane_vals[j], ad}, ad);
-      call_args.push_back(
-          make_temp_var_expr(nm, is_density_int_arg(*spec, j), as_empty[j], ad));
+      call_args.push_back(make_temp_var_expr(nm, is_density_int_arg(*spec, j),
+                                             as_empty[j], ad));
     }
-    return materialize(
-        to_real(density(make_scalar_call_expr(e, std::move(call_args)), *spec)));
+    return materialize(to_real(
+        density(make_scalar_call_expr(e, std::move(call_args)), *spec)));
   };
   const auto load_lane = [&](size_t j, ValueId k) -> Val {
     const Val& v = evaluated[j];
@@ -13028,11 +13111,10 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
                                           const Val& a) {
   if (in_prepare_data_) return nullopt;
   const bool integer = e.unsized.leaf == UnsizedLeaf::Int;
-  const auto is_rep =
-      slice.slice == BuiltinSlice::RepVector ||
-      slice.slice == BuiltinSlice::RepRowVector ||
-      slice.slice == BuiltinSlice::RepMatrix ||
-      slice.slice == BuiltinSlice::RepArray;
+  const auto is_rep = slice.slice == BuiltinSlice::RepVector ||
+                      slice.slice == BuiltinSlice::RepRowVector ||
+                      slice.slice == BuiltinSlice::RepMatrix ||
+                      slice.slice == BuiltinSlice::RepArray;
   const bool append = builtin_slice_is_append(slice.slice);
   if (is_rep) {
     bool any_rt_ext = false;
@@ -13069,7 +13151,8 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
         is_vec_or_row(a.kind)) {
       const bool by_rows = a.kind == ViewKind::RowVector;
       const Val da = to_dyn(a, 1, Elem::F64);
-      const ValueId cnt = dyn_check_nonneg_dim(materialize(exts[0]), "rep_matrix");
+      const ValueId cnt =
+          dyn_check_nonneg_dim(materialize(exts[0]), "rep_matrix");
       const ValueId rr = by_rows ? cnt : b_.dyn_dim(da.v, 0);
       const ValueId cc = by_rows ? b_.dyn_dim(da.v, 0) : cnt;
       Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {rr, cc}, false,
@@ -13096,8 +13179,8 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
         ValueId sv = materialize(out_int ? v : to_real(v));
         return out_int && m_.type(sv).elem != Elem::I32 ? to_i32(b_, sv) : sv;
       }
-      ValueId el = v.is_dyn() ? b_.dyn_load(v.v, {k})
-                              : b_.extract(materialize(v), {k});
+      ValueId el =
+          v.is_dyn() ? b_.dyn_load(v.v, {k}) : b_.extract(materialize(v), {k});
       if (out_int && m_.type(el).elem != Elem::I32) el = to_i32(b_, el);
       if (!out_int && m_.type(el).elem != Elem::F64) el = to_f64(b_, el);
       return el;
@@ -13116,9 +13199,9 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
       const ViewKind ok = is_arr_app ? ViewKind::Array
                           : by_row   ? ViewKind::Vector
                                      : ViewKind::RowVector;
-      Val out = dyn_alloc_val(ok, ViewKind::Flat, {i32_add(b_, na, nb)},
-                              out_int, DynInitKind::Zero, ValueId{},
-                              is_arr_app ? 1 : 0);
+      Val out =
+          dyn_alloc_val(ok, ViewKind::Flat, {i32_add(b_, na, nb)}, out_int,
+                        DynInitKind::Zero, ValueId{}, is_arr_app ? 1 : 0);
       out.v = bounded_1d_loop(b_, out.v, na, [&](ValueId k, ValueId acc) {
         return b_.dyn_store(acc, {k}, elem_1d(a, k));
       });
@@ -13154,14 +13237,17 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
       };
       Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {rr, cc}, false,
                               DynInitKind::Zero);
-      out.v = bounded_mat_2d_loop(b_, out.v, ra, ca, [&](ValueId i, ValueId j, ValueId acc) {
-        return b_.dyn_store(acc, {i, j}, rd(a, i, j));
-      });
-      out.v = bounded_mat_2d_loop(b_, out.v, rb, cb, [&](ValueId i, ValueId j, ValueId acc) {
-        return b_.dyn_store(acc, {by_row ? i32_add(b_, ra, i) : i,
-                                  by_row ? j : i32_add(b_, ca, j)},
-                            rd(b, i, j));
-      });
+      out.v = bounded_mat_2d_loop(
+          b_, out.v, ra, ca, [&](ValueId i, ValueId j, ValueId acc) {
+            return b_.dyn_store(acc, {i, j}, rd(a, i, j));
+          });
+      out.v = bounded_mat_2d_loop(
+          b_, out.v, rb, cb, [&](ValueId i, ValueId j, ValueId acc) {
+            return b_.dyn_store(acc,
+                                {by_row ? i32_add(b_, ra, i) : i,
+                                 by_row ? j : i32_add(b_, ca, j)},
+                                rd(b, i, j));
+          });
       return out;
     }
     return nullopt;
@@ -13172,17 +13258,18 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
   if (slice.slice == BuiltinSlice::Transpose) {
     if (is_vec_or_row(a.kind)) {
       Val out = a;
-      out.kind = a.kind == ViewKind::Vector ? ViewKind::RowVector
-                                            : ViewKind::Vector;
+      out.kind =
+          a.kind == ViewKind::Vector ? ViewKind::RowVector : ViewKind::Vector;
       return out;
     }
     if (a.kind == ViewKind::Matrix) {
       const ValueId rr = b_.dyn_dim(a.v, 0), cc = b_.dyn_dim(a.v, 1);
       Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {cc, rr},
                               a.is_int, DynInitKind::Zero);
-      out.v = bounded_mat_2d_loop(b_, out.v, rr, cc, [&](ValueId i, ValueId j, ValueId acc) {
-        return b_.dyn_store(acc, {j, i}, b_.dyn_load(a.v, {i, j}));
-      });
+      out.v = bounded_mat_2d_loop(
+          b_, out.v, rr, cc, [&](ValueId i, ValueId j, ValueId acc) {
+            return b_.dyn_store(acc, {j, i}, b_.dyn_load(a.v, {i, j}));
+          });
       return out;
     }
   }
@@ -13194,42 +13281,45 @@ optional<Val> Lowerer::try_dyn_rep_append(const Expr& e,
     if (a.dyn_rank() == 1) {
       Val out = a;
       out.kind = ok;
-      out.set_cap_dims(ok == ViewKind::Array ? vector<int64_t>{0} : vector<int64_t>{});
+      out.set_cap_dims(ok == ViewKind::Array ? vector<int64_t>{0}
+                                             : vector<int64_t>{});
       return out;
     }
     if (a.dyn_rank() == 2 && a.kind == ViewKind::Matrix) {
       const ValueId rr = b_.dyn_dim(a.v, 0), cc = b_.dyn_dim(a.v, 1);
       const ValueId tot = b_.binary(BinaryOp::IMul, rr, cc);
-      Val out = dyn_alloc_val(ok, ViewKind::Flat, {tot}, integer,
-                              DynInitKind::Zero, ValueId{},
-                              ok == ViewKind::Array ? 1 : 0);
-      out.v = bounded_mat_2d_loop(b_, out.v, rr, cc, [&](ValueId i, ValueId j, ValueId acc) {
-        const ValueId off = i32_add(b_, b_.binary(BinaryOp::IMul, j, rr), i);
-        return b_.dyn_store(acc, {off}, b_.dyn_load(a.v, {i, j}));
-      });
+      Val out =
+          dyn_alloc_val(ok, ViewKind::Flat, {tot}, integer, DynInitKind::Zero,
+                        ValueId{}, ok == ViewKind::Array ? 1 : 0);
+      out.v = bounded_mat_2d_loop(
+          b_, out.v, rr, cc, [&](ValueId i, ValueId j, ValueId acc) {
+            const ValueId off =
+                i32_add(b_, b_.binary(BinaryOp::IMul, j, rr), i);
+            return b_.dyn_store(acc, {off}, b_.dyn_load(a.v, {i, j}));
+          });
       return out;
     }
   }
   if (e.name == "head" && e.args.size() == 2 && a.dyn_rank() == 1) {
     const ValueId n = materialize(eval_extent_int(e.args[1]));
-    return make_dyn_val(b_.dyn_view(a.v, c0(), n, a.is_int ? Elem::I32 : Elem::F64),
-                        a.kind, ViewKind::Flat, 1, a.is_int,
-                        a.kind == ViewKind::Array ? 1 : 0);
+    return make_dyn_val(
+        b_.dyn_view(a.v, c0(), n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
+        ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);
   }
   if (e.name == "tail" && e.args.size() == 2 && a.dyn_rank() == 1) {
     const ValueId n = materialize(eval_extent_int(e.args[1]));
     const ValueId lo0 = b_.binary(BinaryOp::ISub, b_.dyn_dim(a.v, 0), n);
-    return make_dyn_val(b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64),
-                        a.kind, ViewKind::Flat, 1, a.is_int,
-                        a.kind == ViewKind::Array ? 1 : 0);
+    return make_dyn_val(
+        b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
+        ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);
   }
   if (e.name == "segment" && e.args.size() == 3 && a.dyn_rank() == 1) {
     const ValueId pos = materialize(eval_extent_int(e.args[1]));
     const ValueId n = materialize(eval_extent_int(e.args[2]));
     const ValueId lo0 = i32_sub1(b_, pos);
-    return make_dyn_val(b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64),
-                        a.kind, ViewKind::Flat, 1, a.is_int,
-                        a.kind == ViewKind::Array ? 1 : 0);
+    return make_dyn_val(
+        b_.dyn_view(a.v, lo0, n, a.is_int ? Elem::I32 : Elem::F64), a.kind,
+        ViewKind::Flat, 1, a.is_int, a.kind == ViewKind::Array ? 1 : 0);
   }
   refuse_cat(e.name, ": unsupported operation on dynamic container");
 }
@@ -13244,21 +13334,23 @@ optional<Val> Lowerer::try_dyn_matrix_fn(const Expr& e) {
     const Val M = to_dyn(to_real(args[0]), 2, Elem::F64);
     const Val v = to_dyn(to_real(args[1]), 1, Elem::F64);
     const ValueId n = b_.dyn_dim(v.v, 0);
-    reject_if_args(b_,
-                   b_.binary(BinaryOp::Or,
-                             b_.cmp(CmpOp::Ne, b_.dyn_dim(M.v, 0), n),
-                             b_.cmp(CmpOp::Ne, b_.dyn_dim(M.v, 1), n)),
-                   MessageError::InvalidArgument,
-                   {"quad_form_diag: matrix and vector dimensions must match"});
+    reject_if_args(
+        b_,
+        b_.binary(BinaryOp::Or, b_.cmp(CmpOp::Ne, b_.dyn_dim(M.v, 0), n),
+                  b_.cmp(CmpOp::Ne, b_.dyn_dim(M.v, 1), n)),
+        MessageError::InvalidArgument,
+        {"quad_form_diag: matrix and vector dimensions must match"});
     Val out = dyn_alloc_val(ViewKind::Matrix, ViewKind::Flat, {n, n}, false,
                             DynInitKind::Zero);
-    out.v = bounded_mat_2d_loop(b_, out.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
-      const ValueId val = b_.binary(
-          BinaryOp::Mul,
-          b_.binary(BinaryOp::Mul, b_.dyn_load(v.v, {i}), b_.dyn_load(M.v, {i, j})),
-          b_.dyn_load(v.v, {j}));
-      return b_.dyn_store(acc, {i, j}, val);
-    });
+    out.v = bounded_mat_2d_loop(
+        b_, out.v, n, n, [&](ValueId i, ValueId j, ValueId acc) {
+          const ValueId val =
+              b_.binary(BinaryOp::Mul,
+                        b_.binary(BinaryOp::Mul, b_.dyn_load(v.v, {i}),
+                                  b_.dyn_load(M.v, {i, j})),
+                        b_.dyn_load(v.v, {j}));
+          return b_.dyn_store(acc, {i, j}, val);
+        });
     return out;
   }
   return nullopt;
@@ -13812,7 +13904,8 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
                           : lookup_extern_int_array(ex.args[0], b);
       if (!ev || !ev->known || !ev->is_int) return false;
       for (size_t k = 1; k < ex.args.size(); ++k)
-        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+        if (ex.args[k].kind != Expr::IndexSingle ||
+            ex.args[k].args.size() != 1 ||
             !self(self, ex.args[k].args[0], d + 1))
           return false;
       return true;

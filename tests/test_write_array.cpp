@@ -3284,12 +3284,13 @@ void test_runtime_int_sum_is_not_compile_time() {
   }
 
   {
-    auto cm = compile_model(
-        after_total(pw::declare("shaped", "SVector", {total})),
-        reduction_data());
+    auto cm =
+        compile_model(after_total(pw::declare("shaped", "SVector", {total})),
+                      reduction_data());
     if (!cm.write_array || cm.write_array->truncated.has_value()) {
       ++failures;
-      std::printf("FAIL runtime sum shape did not compile under dynamic containers\n");
+      std::printf(
+          "FAIL runtime sum shape did not compile under dynamic containers\n");
     }
   }
 

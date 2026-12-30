@@ -764,10 +764,10 @@ void suite_verify(EvidenceReporter& rep) {
     const bool rejected =
         !verify_module(m, IrStage::PostAD, &err, "whole oos seed");
     rep.record_check(
-        rejected &&
-            err.message.find("SSA dominance violation in FwdBwd") !=
-                std::string::npos,
-        "out-of-scope static AdjAccum::Whole seed rejected by FwdBwd dominance");
+        rejected && err.message.find("SSA dominance violation in FwdBwd") !=
+                        std::string::npos,
+        "out-of-scope static AdjAccum::Whole seed rejected by FwdBwd "
+        "dominance");
   }
   {
     // Defined-but-out-of-scope operand 1 (condition) on static
@@ -795,10 +795,10 @@ void suite_verify(EvidenceReporter& rep) {
     const bool rejected =
         !verify_module(m, IrStage::PostAD, &err, "selroute oos cond");
     rep.record_check(
-        rejected &&
-            err.message.find("SSA dominance violation in FwdBwd") !=
-                std::string::npos,
-        "out-of-scope static AdjAccum::SelectRoute cond rejected by FwdBwd dominance");
+        rejected && err.message.find("SSA dominance violation in FwdBwd") !=
+                        std::string::npos,
+        "out-of-scope static AdjAccum::SelectRoute cond rejected by FwdBwd "
+        "dominance");
   }
   rep.end_case();
 }

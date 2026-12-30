@@ -757,8 +757,7 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     for (int k = 0; k < count; ++k) {
       const ValueId v = m.operands[first_in + (uint32_t)k];
       if (value_is_dyn(m, v) || len(m, v) < 2 || v.v >= info.size() ||
-          info[v.v].kind == 0 ||
-          I.act(v))
+          info[v.v].kind == 0 || I.act(v))
         continue;
       const ValueId s_v = materialize(materialize, v);
       if (!s_v.valid()) continue;
@@ -1999,8 +1998,7 @@ int concat_full_extent_stores(Module& m, uint32_t fn_idx, AnalysisCache& C,
     while (true) {
       const Op w = m.op(cur);
       if (op_has_dyn(m, w) || !single_element_insert(m, w) ||
-          (w.flags & kMayThrow) ||
-          I.op_region[cur.v] != I.op_region[tail.v] ||
+          (w.flags & kMayThrow) || I.op_region[cur.v] != I.op_region[tail.v] ||
           !same_shape(m.type(m.in(w, 0)), t))
         break;
       const int64_t k = const_flat_index(m, I, w, 1, w.n_in - 2, t);
@@ -2145,8 +2143,7 @@ void pass_cse(Module& m, uint32_t fn_idx, const PassOptions&,
 void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
   auto eligible = [&](const Op& op, int64_t* n) {
     if (op_has_dyn(m, op) || op.kind != OpKind::CallKernel || op.n_in != 1 ||
-        op.n_out != 1 ||
-        (KernelCall)op.sub != KernelCall::Forward)
+        op.n_out != 1 || (KernelCall)op.sub != KernelCall::Forward)
       return false;
     const KernelSite& s = m.sites[op.aux];
     if ((s.opcode != OP_EIGENVALUES_SYM && s.opcode != OP_EIGENVECTORS_SYM) ||

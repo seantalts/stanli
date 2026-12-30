@@ -449,8 +449,7 @@ inline bool op_has_dyn(const Module& m, const Op& op) noexcept {
   return false;
 }
 
-inline bool region_has_dyn(const Module& m, RegionId r,
-                           bool recursive = true) {
+inline bool region_has_dyn(const Module& m, RegionId r, bool recursive = true) {
   if (!r.valid() || r.v >= m.regions.size()) return false;
   std::vector<RegionId> stack;
   stack.push_back(r);

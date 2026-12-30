@@ -4754,8 +4754,7 @@ int ifs_to_selects(Module& m, uint32_t fn_idx) {
     if (!safe_then_yield(t) || !safe_then_yield(e) ||
         t.ops.size() + e.ops.size() - 2 > 12 ||
         op_tree_has_dyn(m, op, I.region_has_dyn) ||
-        m.type(m.in(op, 0)).elem != Elem::I1 ||
-        len(m, m.in(op, 0)) != 1)
+        m.type(m.in(op, 0)).elem != Elem::I1 || len(m, m.in(op, 0)) != 1)
       continue;
     const Op ty = m.op(t.ops.back());
     const Op ey = m.op(e.ops.back());

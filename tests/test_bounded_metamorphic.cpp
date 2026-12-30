@@ -161,10 +161,14 @@ std::string refusal_token_for(const std::string& id) {
   // Specific expected refusal tokens checked in addition to "cannot be
   // compiled:" for architecture-gated refusals.
   if (id.find("map_rect") != std::string::npos) return "map_rect";
-  if (id.find("reduce_sum") != std::string::npos) return "dynamic container reached static-only lowering path";
-  if (id.find("categorical_logit") != std::string::npos) return "dynamic container reached static-only lowering path";
-  if (id.find("ordered_logistic") != std::string::npos) return "dynamic container reached static-only lowering path";
-  if (id.find("student_t_cdf") != std::string::npos) return "dynamic container reached static-only lowering path";
+  if (id.find("reduce_sum") != std::string::npos)
+    return "dynamic container reached static-only lowering path";
+  if (id.find("categorical_logit") != std::string::npos)
+    return "dynamic container reached static-only lowering path";
+  if (id.find("ordered_logistic") != std::string::npos)
+    return "dynamic container reached static-only lowering path";
+  if (id.find("student_t_cdf") != std::string::npos)
+    return "dynamic container reached static-only lowering path";
   if (id.find("diff_cap") != std::string::npos ||
       id.find("diff_mat_stride") != std::string::npos)
     return "conditional arms of different logical views";
@@ -1508,16 +1512,17 @@ void sweep_bounded_refusals_and_rejections() {
     Padded pd = cat_params({pA, pB});
     pd.oracle = pA.oracle;
     pd.oracle.insert(pd.oracle.end(), pB.oracle.begin(), pB.oracle.end());
-    run_pair("merge__diff_mat_stride",
-             "parameters { matrix[2, 2] A; matrix[2, 2] B; }\n"
-             "model { target += sum(A); }\n",
-             "{}", pd.oracle,
-             "data { int k_in; }\nparameters { matrix[4, 3] A; matrix[3, 4] B; }\n"
-             "model {\n" +
-                 hide("k", "k_in", "A[1,1]") +
-                 "  int flag = 1; if (A[1,1] > 1e9) flag = 0;\n"
-                 "  target += sum(flag > 0 ? A[1:k, 1:k] : B[1:k, 1:k]);\n}\n",
-             R"({"k_in":2})", pd.target, pd.map_idx, pd.poison);
+    run_pair(
+        "merge__diff_mat_stride",
+        "parameters { matrix[2, 2] A; matrix[2, 2] B; }\n"
+        "model { target += sum(A); }\n",
+        "{}", pd.oracle,
+        "data { int k_in; }\nparameters { matrix[4, 3] A; matrix[3, 4] B; }\n"
+        "model {\n" +
+            hide("k", "k_in", "A[1,1]") +
+            "  int flag = 1; if (A[1,1] > 1e9) flag = 0;\n"
+            "  target += sum(flag > 0 ? A[1:k, 1:k] : B[1:k, 1:k]);\n}\n",
+        R"({"k_in":2})", pd.target, pd.map_idx, pd.poison);
   }
   {
     const auto pv = pad_vec(8, 1, 4, 0.25, kPoisonNeg);
@@ -1594,26 +1599,27 @@ void sweep_bounded_refusals_and_rejections() {
     Padded pd = cat_params({pv, pt});
     pd.oracle = pv.oracle;
     pd.oracle.insert(pd.oracle.end(), pt.oracle.begin(), pt.oracle.end());
-    run_pair("map_rect__bounded",
-             "functions {\n"
-             "  vector mr(vector phi, vector th, data array[] real xr, data array[] "
-             "int xi) {\n"
-             "    return [sum(phi) + sum(th)]'; }\n}\n"
-             "data { array[1, 1] real xr; array[1, 1] int xi; }\n"
-             "parameters { vector[4] v; array[1] vector[1] th; }\n"
-             "model { target += sum(map_rect(mr, v, th, xr, xi)); }\n",
-             R"({"xr":[[1.0]],"xi":[[1]]})", pd.oracle,
-             "functions {\n"
-             "  vector mr(vector phi, vector th, data array[] real xr, data array[] "
-             "int xi) {\n"
-             "    return [sum(phi) + sum(th)]'; }\n}\n"
-             "data { int lo_in; int hi_in; array[1, 1] real xr; array[1, 1] int xi; "
-             "}\n"
-             "parameters { vector[8] v; array[1] vector[1] th; }\nmodel {\n" +
-                 hide("lo", "lo_in") + hide("hi", "hi_in") +
-                 "  target += sum(map_rect(mr, v[lo:hi], th, xr, xi));\n}\n",
-             R"({"lo_in":2,"hi_in":5,"xr":[[1.0]],"xi":[[1]]})", pd.target,
-             pd.map_idx, pd.poison);
+    run_pair(
+        "map_rect__bounded",
+        "functions {\n"
+        "  vector mr(vector phi, vector th, data array[] real xr, data array[] "
+        "int xi) {\n"
+        "    return [sum(phi) + sum(th)]'; }\n}\n"
+        "data { array[1, 1] real xr; array[1, 1] int xi; }\n"
+        "parameters { vector[4] v; array[1] vector[1] th; }\n"
+        "model { target += sum(map_rect(mr, v, th, xr, xi)); }\n",
+        R"({"xr":[[1.0]],"xi":[[1]]})", pd.oracle,
+        "functions {\n"
+        "  vector mr(vector phi, vector th, data array[] real xr, data array[] "
+        "int xi) {\n"
+        "    return [sum(phi) + sum(th)]'; }\n}\n"
+        "data { int lo_in; int hi_in; array[1, 1] real xr; array[1, 1] int xi; "
+        "}\n"
+        "parameters { vector[8] v; array[1] vector[1] th; }\nmodel {\n" +
+            hide("lo", "lo_in") + hide("hi", "hi_in") +
+            "  target += sum(map_rect(mr, v[lo:hi], th, xr, xi));\n}\n",
+        R"({"lo_in":2,"hi_in":5,"xr":[[1.0]],"xi":[[1]]})", pd.target,
+        pd.map_idx, pd.poison);
   }
 
   // Runtime OOB / mismatch rejections.

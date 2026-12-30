@@ -4014,7 +4014,8 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
     for_each_if_for(
         m, m.functions[fn_idx].body,
         [&](RegionId r, OpId oi, const Op& op) {
-          if (op.n_out == 0 || (oi.v < skipped_ops.size() && skipped_ops[oi.v]) ||
+          if (op.n_out == 0 ||
+              (oi.v < skipped_ops.size() && skipped_ops[oi.v]) ||
               ir::op_tree_has_dyn(m, op, fn_info.region_has_dyn))
             return;
           if (override_chunks == 0 && (op.law & (kForBlock | kForRowPanel)))

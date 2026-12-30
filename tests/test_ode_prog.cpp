@@ -279,8 +279,10 @@ std::vector<double> reference_ode_rhs(const std::string& name, double t,
     for (int i = 1; i <= trips; ++i) pos = i;
     return {z[(size_t)(pos - 1)], z[1]};
   }
-  if (name == "f_runtime_for_shape" || name == "f_runtime_for_unbounded_shape") {
-    int trips = (name == "f_runtime_for_unbounded_shape") ? 2 : (t > 0.5 ? 3 : 0);
+  if (name == "f_runtime_for_shape" ||
+      name == "f_runtime_for_unbounded_shape") {
+    int trips =
+        (name == "f_runtime_for_unbounded_shape") ? 2 : (t > 0.5 ? 3 : 0);
     if (name == "f_runtime_for_unbounded_shape")
       while (t > trips) trips += 1;
     double value = z[0];
