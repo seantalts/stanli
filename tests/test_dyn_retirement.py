@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import sys
 
-FORBIDDEN = (
-    "matrix_bounded",
-    "OP_BOUNDED_",
-    "try_bounded_",
-    "kMaxBoundedCap",
-    "RuntimeSliceCtx",
-    "bounded_zero_container",
+FORBIDDEN_PATTERNS = (
+    ("matrix_bounded", re.compile(r"\bmatrix_bounded\b")),
+    ("OP_BOUNDED_", re.compile(r"\bOP_BOUNDED_\w*")),
+    ("try_bounded_", re.compile(r"\btry_bounded_\w*")),
+    ("kMaxBoundedCap", re.compile(r"\bkMaxBoundedCap\b")),
+    ("RuntimeSliceCtx", re.compile(r"\bRuntimeSliceCtx\b")),
+    ("bounded_zero_container", re.compile(r"\bbounded_zero_container\b")),
+    ("cap_shape_of", re.compile(r"\bcap_shape_of\b")),
+    ("may_contain_bounded", re.compile(r"\bmay_contain_bounded\b")),
+    ("narrow_bounded_rhs", re.compile(r"\bnarrow_bounded_rhs\b")),
+    ("runtime_slice_loop", re.compile(r"\bruntime_slice_loop\b")),
 )
 
 SCAN_DIRS = (
@@ -19,10 +24,13 @@ SCAN_DIRS = (
     "libs",
     "tools",
     "harnesses",
+    "cmake",
+    "python",
+    "compiler",
     "CMakeLists.txt",
 )
 
-SUFFIXES = {".h", ".hpp", ".c", ".cc", ".cpp", ".txt", ".cmake", ".py"}
+SUFFIXES = {".h", ".hpp", ".c", ".cc", ".cpp", ".inc", ".txt", ".cmake", ".py"}
 
 
 def iter_files(root: pathlib.Path):
@@ -46,9 +54,9 @@ def main() -> int:
             continue
         rel = path.relative_to(root).as_posix()
         for lineno, line in enumerate(text.splitlines(), 1):
-            for pat in FORBIDDEN:
-                if pat in line:
-                    hits.append(f"{rel}:{lineno}: contains forbidden symbol {pat!r}")
+            for label, pat in FORBIDDEN_PATTERNS:
+                if pat.search(line):
+                    hits.append(f"{rel}:{lineno}: contains forbidden symbol {label!r}")
     if hits:
         print("FAIL: legacy bounded-container references remain:", file=sys.stderr)
         for h in hits[:50]:
@@ -56,7 +64,7 @@ def main() -> int:
         if len(hits) > 50:
             print(f"  ... and {len(hits) - 50} more", file=sys.stderr)
         return 1
-    print(f"test_dyn_retirement: PASS (0 hits for {len(FORBIDDEN)} symbols)")
+    print(f"test_dyn_retirement: PASS (0 hits for {len(FORBIDDEN_PATTERNS)} symbols)")
     return 0
 
 

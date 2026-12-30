@@ -368,7 +368,20 @@ def check_issue1010_param_sweep(check_bin: pathlib.Path) -> bool:
         lib = ctypes.CDLL(str(lib_candidates[0]))
     except OSError as exc:
         msg = str(exc)
-        if any(tok in msg for tok in ("__asan", "__ubsan", "__tsan", "__msan", "asan", "ubsan", "tsan")):
+        san_tokens = (
+            "undefined symbol: __asan_",
+            "undefined symbol: __ubsan_",
+            "undefined symbol: __tsan_",
+            "undefined symbol: __msan_",
+            "undefined symbol: __sanitizer_",
+            "libasan.",
+            "libubsan.",
+            "libtsan.",
+            "libclang_rt.asan",
+            "libclang_rt.ubsan",
+            "libclang_rt.tsan",
+        )
+        if any(tok in msg for tok in san_tokens):
             print("  SKIP issue1010_sweep (sanitizer-instrumented libstanli cannot be dlopened by Python)")
             return True
         raise

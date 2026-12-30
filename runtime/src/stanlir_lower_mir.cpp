@@ -11326,6 +11326,17 @@ bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
             if (!is_known_int(a.args[k])) return true;
         }
       }
+      if (const BuiltinSpec* ctor = shaped_builtin_spec(
+              a.name, a.args.size(), BuiltinShapePolicy::Constructor)) {
+        if ((ctor->constructor == BuiltinConstructor::Zeros ||
+             ctor->constructor == BuiltinConstructor::Ones) &&
+            a.args.size() == 1 &&
+            (ctor->constructor_container == FunctionContainerKind::Vector ||
+             ctor->constructor_container == FunctionContainerKind::RowVector ||
+             ctor->constructor_container == FunctionContainerKind::Array) &&
+            !is_known_int(a.args[0]))
+          return true;
+      }
     }
     if (a.kind == Expr::FunApp && a.fn_lib == Expr::Lib::UserDefined &&
         !mir::language_scalar(a))

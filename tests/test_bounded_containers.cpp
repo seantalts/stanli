@@ -2109,6 +2109,31 @@ void test_option2_acceptance() {
                  check_close("opt2__p4_dyn_zeros_ones_ctor k4 g0", e.grad[0],
                              8.0, 1e-12);
                });
+    const std::string nested_src = R"(
+      data { int k; }
+      parameters { real x; real fk; }
+      model {
+        int kk = 0;
+        while (kk < k && fk > -1e9) kk += 1;
+        matrix[kk, kk] D = diag_matrix(ones_vector(kk));
+        target += (sum(ones_vector(kk)) + sum(zeros_vector(kk))
+                   + sum(ones_array(kk)) + sum(D * D)) * x;
+      }
+    )";
+    check_eval("opt2__p4_dyn_zeros_ones_nested k4", nested_src, R"({"k": 4})",
+               {1.5, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4_dyn_zeros_ones_nested k4 lp", e.lp, 18.0,
+                             1e-12);
+                 check_close("opt2__p4_dyn_zeros_ones_nested k4 g0", e.grad[0],
+                             12.0, 1e-12);
+               });
+    check_eval("opt2__p4_dyn_zeros_ones_nested k0", nested_src, R"({"k": 0})",
+               {1.5, 0.0}, [](const Eval& e) {
+                 check_close("opt2__p4_dyn_zeros_ones_nested k0 lp", e.lp, 0.0,
+                             1e-12);
+                 check_close("opt2__p4_dyn_zeros_ones_nested k0 g0", e.grad[0],
+                             0.0, 1e-12);
+               });
   });
 }
 
