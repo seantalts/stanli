@@ -598,16 +598,9 @@ class CmdstanJob:
         self.scratch = self.driver_scratch = None
 
 
-def cmdstan_source_for(stan):
-    """Return sibling `<stem>.cmdstan.stan` fallback when present."""
-    p = pathlib.Path(stan)
-    alt = p.with_name(f"{p.stem}.cmdstan.stan")
-    return alt if alt.is_file() else p
-
-
 def cmdstan_build(name, stan, work, runner, args, cache=None):
     """Build the CmdStan binaries for one model, or reuse the cached ones."""
-    job = CmdstanJob(name, cmdstan_source_for(stan), work, cache)
+    job = CmdstanJob(name, stan, work, cache)
     try:
         if not job.hit:
             job.stanc(runner, args)
@@ -628,9 +621,8 @@ def prebuild(inputs, directory, runner, args, cache=None):
     """
     leaders, twins, seen = [], [], set()
     for name, (stan, _) in inputs.items():
-        cs_stan = cmdstan_source_for(stan)
         try:
-            key = cache.key(cs_stan) if cache else name
+            key = cache.key(stan) if cache else name
         except OSError:
             key = name
         (twins if key in seen else leaders).append(name)
@@ -662,7 +654,7 @@ def prebuild(inputs, directory, runner, args, cache=None):
         for wave in (leaders, twins):
             for name in wave:
                 try:
-                    jobs[name] = CmdstanJob(name, cmdstan_source_for(inputs[name][0]), directory / name, cache)
+                    jobs[name] = CmdstanJob(name, inputs[name][0], directory / name, cache)
                 except Exception as exc:
                     broken(name, exc)
             misses = [n for n in wave if n in jobs and not jobs[n].hit]
@@ -1034,8 +1026,6 @@ def main(argv=None):
                                     "build_environment": {k: os.getenv(k) for k in
                                         ("CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "MAKEFLAGS")}},
                         inputs={m: {"stan": sha(s), "data": sha(d),
-                                    **({"cmdstan_stan": sha(cmdstan_source_for(s))}
-                                       if cmdstan_source_for(s) != s else {}),
                                     "collection": cases[m].collection,
                                     "point_source": staged[m]["source"],
                                     "gradient_count": staged[m]["gradient_count"],
@@ -1059,12 +1049,6 @@ def main(argv=None):
                     parser.error(f"retained input was modified: {copied}")
                 copied.write_bytes(source.read_bytes())
                 copies.append(copied)
-            cs_stan = cmdstan_source_for(stan)
-            if cs_stan != stan:
-                cs_copied = directory / "inputs" / (name + ".cmdstan.stan")
-                if cs_copied.exists() and sha(cs_copied) != sha(cs_stan):
-                    parser.error(f"retained input was modified: {cs_copied}")
-                cs_copied.write_bytes(cs_stan.read_bytes())
             inputs[name] = tuple(copies)
         references = {}
         for name, item in staged.items():
