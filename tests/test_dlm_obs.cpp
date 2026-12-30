@@ -510,11 +510,68 @@ void test_executor_reuse_and_threads() {
   }
 }
 
+void test_joseph_vector_v_scalar_and_small_n() {
+  // With W = 1e16 * I, V = [1, 1], F = [1, 1], G = I, C0 = 0, m0 = 0, y = 0:
+  // After the first observation at each t, the true posterior variance is
+  // C = W*V0 / (W+V0) = 1 - 1/(W+1) ~= 1. A subtractive update C -= p * A
+  // rounds to 0, shifting Q2 from 2 to 1 (+0.5*log(2) in lp per step, i.e.
+  // +0.34657359 at t=2 for n=1 and at t=1 for n=2,3).
+  for (int n : {1, 2, 3}) {
+    const int r = 2;
+    const int T = 2;
+    const double Wval = 1e16;
+    const std::string tag = "joseph_vec_v_n" + std::to_string(n);
+    const std::string src =
+        dlm_model_src(r, T, n, /*v_matrix=*/false, /*propto=*/true);
+    CompiledModel cm = compile_model(stanc(tag, src), DataMap{}, 1);
+    Executor ex(std::move(cm.program));
+
+    std::vector<double> theta;
+    // y (r x T)
+    theta.insert(theta.end(), r * T, 0.0);
+    // F (n x r): F[0, j] = 1 for j = 0..r-1, other state rows 0.
+    for (int col = 0; col < r; ++col) {
+      for (int row = 0; row < n; ++row) theta.push_back(row == 0 ? 1.0 : 0.0);
+    }
+    // G (n x n) = I
+    for (int col = 0; col < n; ++col)
+      for (int row = 0; row < n; ++row) theta.push_back(row == col ? 1.0 : 0.0);
+    // V (r) = 1
+    theta.insert(theta.end(), r, 1.0);
+    // W (n x n) = Wval * I
+    for (int col = 0; col < n; ++col)
+      for (int row = 0; row < n; ++row)
+        theta.push_back(row == col ? Wval : 0.0);
+    // m0 (n) = 0
+    theta.insert(theta.end(), n, 0.0);
+    // C0 (n x n) = 0
+    theta.insert(theta.end(), n * n, 0.0);
+
+    expect_eq(tag + ": n_params", ex.n_params(), (int64_t)theta.size());
+    std::copy(theta.begin(), theta.end(), ex.params_data());
+    std::vector<double> grad(theta.size(), 0.0);
+    const double lp = ex.gradient(grad.data());
+    const double vo = ex.forward_value_only();
+    check_close(tag + ": vo==lp", vo, lp, 0.0);
+    // Both t=1 and t=2 observe Q1 = Wval + 1, Q2 = 2 (since C = 1 after j=1).
+    const double expected_lp = -(std::log(Wval + 1.0) + std::log(2.0));
+    check_close(tag + ": lp", lp, expected_lp, 1e-12);
+    // d(lp)/dV0 ~= -0.5, d(lp)/dV1 = -0.5 (sum over T=2 steps).
+    const size_t v_off = static_cast<size_t>(r * T + n * r + n * n);
+    check_close(tag + ": dV0", grad[v_off], -0.5, 1e-12);
+    check_close(tag + ": dV1", grad[v_off + 1], -0.5, 1e-12);
+    for (size_t i = 0; i < grad.size(); ++i)
+      expect_true(tag + ": finite grad[" + std::to_string(i) + "]",
+                  std::isfinite(grad[i]));
+  }
+}
+
 }  // namespace
 
 int main() {
   test_differential_grid();
   test_empty_and_errors();
   test_executor_reuse_and_threads();
+  test_joseph_vector_v_scalar_and_small_n();
   return finish("test_dlm_obs");
 }
