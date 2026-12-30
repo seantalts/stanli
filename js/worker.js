@@ -147,22 +147,78 @@ function transposeCols(M, valuesPtr, samples, width) {
 // Reuse the native report (including rank-normalized R-hat and bulk/tail
 // ESS) across all chains. Pack the column-oriented JS draws into the C ABI's
 // chain/draw/column order. Keep this work off the UI thread.
+// Validate a worker `diagnose` payload before touching WASM memory.
+const MAX_WASM_ALLOC_BYTES = 0x7fffffff;
+
+function checkedBytes(label, ...factors) {
+  let total = 1;
+  for (const f of factors) {
+    if (!Number.isSafeInteger(f) || f < 0)
+      throw new RangeError(`diagnose: invalid ${label}`);
+    if (f === 0) return 0;
+    if (total > Math.floor(MAX_WASM_ALLOC_BYTES / f))
+      throw new RangeError(`diagnose: ${label} allocation overflows`);
+    total *= f;
+  }
+  return total;
+}
+
+function isNumericSeries(v) {
+  return v instanceof Float64Array || Array.isArray(v);
+}
+
 function diagnose(M, req) {
+  if (!req || typeof req !== "object")
+    throw new TypeError("diagnose: request must be an object");
+  const { names, samples, chains, stats, maxDepth } = req;
+  if (!Array.isArray(names) || names.length === 0 ||
+      !names.every((n) => typeof n === "string"))
+    throw new TypeError("diagnose: names must be a non-empty array of strings");
+  if (!Number.isSafeInteger(samples) || samples < 1)
+    throw new RangeError("diagnose: samples must be a positive integer");
+  if (!Array.isArray(chains) || chains.length < 1)
+    throw new TypeError("diagnose: chains must be a non-empty array");
+  if (!Array.isArray(stats) || stats.length !== chains.length)
+    throw new RangeError("diagnose: stats length must match chains length");
+  if (!Number.isSafeInteger(maxDepth) || maxDepth < 0)
+    throw new RangeError("diagnose: maxDepth must be a non-negative integer");
+  const nCols = names.length;
+  const nChains = chains.length;
+  const statsPerChain = samples * 7;
+  const drawsBytes = checkedBytes("draws", 8, nChains, samples, nCols);
+  const statsBytes = checkedBytes("stats", 8, nChains, samples, 7);
+  const namesBytes = checkedBytes("names", 4, nCols);
+  for (let c = 0; c < nChains; ++c) {
+    if (!isNumericSeries(stats[c]) || stats[c].length !== statsPerChain)
+      throw new RangeError(
+          `diagnose: stats[${c}] must have length ${statsPerChain}`);
+    if (!chains[c] || typeof chains[c] !== "object")
+      throw new TypeError(`diagnose: chains[${c}] must be an object`);
+    for (let j = 0; j < nCols; ++j) {
+      const col = chains[c][names[j]];
+      if (!isNumericSeries(col) || col.length !== samples)
+        throw new RangeError(
+            `diagnose: chains[${c}][${names[j]}] must have length ${samples}`);
+    }
+  }
   return withWasmScope(M, ({ alloc, cstr }) => {
-    const { names, samples, chains, stats, maxDepth } = req;
-    const nCols = names.length;
-    const drawsPtr = alloc(8 * chains.length * samples * nCols);
-    const statsPtr = alloc(8 * chains.length * samples * 7);
-    const namesPtr = alloc(4 * nCols);
+    const drawsPtr = alloc(drawsBytes);
+    const statsPtr = alloc(statsBytes);
+    const namesPtr = alloc(namesBytes);
     const namePtrs = names.map(cstr);
     // Allocations can grow WASM memory: acquire heap views only afterwards.
     new Uint32Array(M.HEAPF64.buffer, namesPtr, nCols).set(namePtrs);
-    for (let c = 0; c < chains.length; ++c) {
-      M.HEAPF64.set(stats[c], statsPtr / 8 + c * samples * 7);
-      for (let j = 0; j < nCols; ++j)
+    const drawsView = new Float64Array(
+        M.HEAPF64.buffer, drawsPtr, nChains * samples * nCols);
+    for (let c = 0; c < nChains; ++c) {
+      const chainStats = new Float64Array(
+          M.HEAPF64.buffer, statsPtr + c * statsPerChain * 8, statsPerChain);
+      chainStats.set(stats[c]);
+      for (let j = 0; j < nCols; ++j) {
+        const col = chains[c][names[j]];
         for (let s = 0; s < samples; ++s)
-          M.HEAPF64[drawsPtr / 8 + (c * samples + s) * nCols + j] =
-              chains[c][names[j]][s];
+          drawsView[(c * samples + s) * nCols + j] = col[s];
+      }
     }
     // One call gives the text and its verdict; only a report longer than
     // the first buffer needs a second call.
@@ -170,7 +226,7 @@ function diagnose(M, req) {
     let size = 8192;
     let outPtr = alloc(size);
     const report = () => Number(M._stanli_diagnose_report(
-        drawsPtr, BigInt(chains.length), BigInt(samples), BigInt(nCols),
+        drawsPtr, BigInt(nChains), BigInt(samples), BigInt(nCols),
         namesPtr, statsPtr, maxDepth, countsPtr, countsPtr + 4, outPtr, size));
     const needed = report();
     if (!needed) throw new Error("Could not compute sampling diagnostics");

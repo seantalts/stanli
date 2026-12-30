@@ -5485,6 +5485,30 @@ def test_model_frees_native_handle_immediately_without_cyclic_gc():
         stanli._runtime._lib.stanli_model_free = real_free
 
 
+def test_complex_tuple_leaf_metadata():
+    from stanli._variables import (
+        _bracket,
+        _tuple_leaves,
+        _tuple_path,
+        _tuple_values,
+        _variables_from_shapes,
+    )
+    assert _bracket("z:1.real") == "z.1.real"
+    assert _bracket("g.1:2.3.imag") == "g[1].2[3].imag"
+    assert _tuple_path("z:1.real") == ("z", [1, "real"])
+    assert _tuple_path("z.1:2.3.imag") == ("z", [(1,), 2, (3,), "imag"])
+    shapes = [("z:1.real", ()), ("z:1.imag", ()), ("z:2", ())]
+    variables = _variables_from_shapes(shapes)
+    assert "z" in variables
+    dims, node = variables["z"]
+    assert dims == ()
+    draws = np.array([[1.5, -2.5, 3.0]])
+    vals = _tuple_values(node, draws)
+    assert vals[0] == (1.5 - 2.5j, 3.0)
+    leaves = _tuple_leaves("z", node)
+    assert [name for name, _ in leaves] == ["z.1.real", "z.1.imag", "z.2"]
+
+
 def main():
     failed = 0
     for name, fn in sorted(globals().items()):

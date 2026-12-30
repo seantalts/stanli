@@ -2815,8 +2815,26 @@ void check_v2_rejections() {
   const mir::Program deep = decode_program(wire_envelope(nested_program(5000)));
   check(deep.log_prob.size() == 1 && deep.nesting > 5000,
         "v2 decodes a program nested past the calling thread's limit");
+  {
+    mir::Program deep_copy = deep;
+    destroy_program_safely(std::move(deep_copy));
+    check(deep_copy.log_prob.empty(),
+          "destroy_program_safely clears deeply nested program iteratively");
+  }
   expect_error(wire_envelope(nested_program(100000)), "nested too deeply",
                "v2 nesting limit");
+
+  // Malformed list claiming 1,000,000 Stmt entries with 1,000,000 bogus bytes
+  // must fail cleanly without reserving ~1.7 GB upfront.
+  {
+    std::string payload;
+    payload += static_cast<char>(mir::wire::kVersion);
+    append_u32(payload, 0);        // input_vars
+    append_u32(payload, 1000000);  // prepare_data (Stmt list)
+    payload.append(1000000, '\x7f');
+    expect_error(wire_envelope(payload), "portable mir",
+                 "huge malformed stmt list rejected without OOM");
+  }
 }
 
 }  // namespace

@@ -417,5 +417,45 @@ int main() {
   }
   check(threw, "missing name reported");
 
+  // Embedded raw NUL bytes and trailing bytes after a complete root must be
+  // rejected on length-aware string and file APIs.
+  auto expect_json_reject = [&](const std::string& bad, const char* label) {
+    bool rejected = false;
+    try {
+      (void)DataMap::from_json(bad);
+    } catch (const std::exception&) {
+      rejected = true;
+    }
+    check(rejected, label);
+  };
+  {
+    const char raw_nul_garbage[] = "{\"x\":1}\0THIS IS NOT JSON";
+    expect_json_reject(
+        std::string(raw_nul_garbage, sizeof(raw_nul_garbage) - 1),
+        "from_json rejects embedded NUL with trailing garbage");
+    const char raw_nul_end[] = "{\"x\":1}\0";
+    expect_json_reject(std::string(raw_nul_end, sizeof(raw_nul_end) - 1),
+                       "from_json rejects trailing raw NUL");
+    const char ws_raw_nul[] = "{\"x\":1}  \n\0";
+    expect_json_reject(std::string(ws_raw_nul, sizeof(ws_raw_nul) - 1),
+                       "from_json rejects whitespace followed by raw NUL");
+    expect_json_reject("{\"x\":1} 2", "from_json rejects trailing token");
+
+    const std::string tmp_path = "/tmp/stanli_test_data_nul.json";
+    if (std::FILE* f = std::fopen(tmp_path.c_str(), "wb")) {
+      std::fwrite(raw_nul_garbage, 1, sizeof(raw_nul_garbage) - 1, f);
+      std::fclose(f);
+      bool file_rejected = false;
+      try {
+        (void)DataMap::from_json_file(tmp_path);
+      } catch (const std::exception&) {
+        file_rejected = true;
+      }
+      std::remove(tmp_path.c_str());
+      check(file_rejected,
+            "from_json_file rejects embedded NUL with trailing garbage");
+    }
+  }
+
   return finish("test_data");
 }

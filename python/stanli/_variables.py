@@ -2,16 +2,27 @@
 import numpy as np
 
 
+def _split_part(part):
+    """Split a tuple segment into (head, numeric_indices, complex_component)."""
+    head, *index = part.split(".")
+    comp = None
+    if index and index[-1] in ("real", "imag"):
+        comp = index.pop()
+    return head, index, comp
+
+
 def _bracket(name):
     """CmdStan's CSV name in CmdStanPy's form: theta.1.2 -> theta[1,2],
-    g.1:2.3 -> g[1].2[3]."""
+    g.1:2.3 -> g[1].2[3], z:1.real -> z.1.real."""
     if "[" in name:
         return name
     parts = name.split(":")
     for i, part in enumerate(parts):
-        head, *index = part.split(".")
-        if index:
-            parts[i] = head + "[" + ",".join(index) + "]"
+        head, index, comp = _split_part(part)
+        rendered = head + ("[" + ",".join(index) + "]" if index else "")
+        if comp is not None:
+            rendered += "." + comp
+        parts[i] = rendered
     return ".".join(parts)
 
 
@@ -42,26 +53,41 @@ class _TupleArray:
         self.elements = elements
 
 
+class _ComplexLeaf:
+    """A complex leaf inside a tuple: its real and imaginary index arrays."""
+
+    def __init__(self, real, imag):
+        self.real = real
+        self.imag = imag
+
+
 def _tuple_path(name):
     """A CmdStan tuple column name as its base and its steps: an int for a
-    slot, a tuple of ints for an array index. h.1.2:2 -> h, [(1, 2), 2]."""
+    slot, a tuple of ints for an array index, or 'real'/'imag' for a complex
+    component. h.1.2:2 -> h, [(1, 2), 2]."""
     head, *rest = name.split(":")
-    base, *index = head.split(".")
+    base, index, comp = _split_part(head)
     path = [tuple(int(i) for i in index)] if index else []
+    if comp is not None:
+        path.append(comp)
     for part in rest:
-        slot, *index = part.split(".")
+        slot, index, comp = _split_part(part)
         path.append(int(slot))
         if index:
             path.append(tuple(int(i) for i in index))
+        if comp is not None:
+            path.append(comp)
     return base, path
 
 
 def _tuple_node(entries):
-    """A tuple (a Python tuple of nodes) or a _TupleArray from nested
-    {step: entry}; a leaf is its array of column indices."""
+    """A tuple (a Python tuple of nodes), a _ComplexLeaf, or a _TupleArray
+    from nested {step: entry}; a leaf is its array of column indices."""
     if not isinstance(entries, dict):
         return entries
     keys = list(entries)
+    if isinstance(keys[0], str):
+        return _ComplexLeaf(entries["real"], entries["imag"])
     if isinstance(keys[0], int):
         return tuple(_tuple_node(entries[k]) for k in sorted(keys))
     dims = tuple(max(k[d] for k in keys) for d in range(len(keys[0])))
@@ -72,6 +98,8 @@ def _tuple_node(entries):
 def _tuple_values(node, draws):
     """CmdStanPy's stan_variable values for a tuple node: an object array
     of (rows, *dims) from draws of (rows, columns)."""
+    if isinstance(node, _ComplexLeaf):
+        return draws[:, node.real] + 1j * draws[:, node.imag]
     if isinstance(node, np.ndarray):
         return draws[:, node]
     rows = draws.shape[0]
@@ -91,6 +119,8 @@ def _tuple_values(node, draws):
 
 def _tuple_leaves(name, node):
     """[(column-style name, column indices)] for each leaf of a tuple."""
+    if isinstance(node, _ComplexLeaf):
+        return [(f"{name}.real", node.real), (f"{name}.imag", node.imag)]
     if isinstance(node, np.ndarray):
         return [(name, node)]
     if isinstance(node, _TupleArray):

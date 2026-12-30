@@ -168,6 +168,13 @@ async function main() {
     initmethod: "invalid",
     pfradius: -1,
   }), Share.DEFAULT_OPTS);
+  // Excessively large chain counts from crafted share links fall back cleanly.
+  assert.equal(Share.normalizeOpts({ chains: Share.MAX_CHAINS + 1 }).chains,
+               Share.DEFAULT_OPTS.chains);
+  assert.equal(Share.normalizeOpts({ chains: 1_000_000_000 }).chains,
+               Share.DEFAULT_OPTS.chains);
+  assert.equal(Share.normalizeOpts({ chains: Share.MAX_CHAINS }).chains,
+               Share.MAX_CHAINS);
 
   // 6. Error handling for bad/corrupt/unsupported/oversized payloads.
   await assert.rejects(() => Share.decodeShareParam(""), /empty/);

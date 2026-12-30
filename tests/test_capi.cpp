@@ -9304,6 +9304,61 @@ static void test_accelerated_kernels_api() {
   expect_true("stanli_accelerated_kernels is deterministic", first == second);
 }
 
+static void test_zero_column_gq_executes() {
+  if (!stanli_has_embedded_stanc()) return;
+  stanli_model* m = from_stan(
+      "model {}\n"
+      "generated quantities {\n"
+      "  reject(\"GQ_ZERO_COL_REJECT\");\n"
+      "}\n");
+  if (m == nullptr) return;
+  expect_true("zero-column GQ model has 0 output columns",
+              stanli_n_output_columns(m) == 0);
+  stanli_fixed_param_opts opts;
+  stanli_fixed_param_opts_init(&opts);
+  opts.chains = 1;
+  opts.samples = 1;
+  std::string logs;
+  stanli_run_callbacks cb;
+  stanli_run_callbacks_init(&cb);
+  cb.log = [](int32_t, const char* text, void* user) {
+    if (text != nullptr) static_cast<std::string*>(user)->append(text);
+  };
+  cb.log_user = &logs;
+  char err[8192]{};
+  const int rc =
+      stanli_fixed_param(m, &opts, nullptr, nullptr, &cb, err, sizeof err);
+  expect_true(std::string("zero-column GQ reject ran; rc=") +
+                  std::to_string(rc) + " logs=" + logs + " err=" + err,
+              rc == 0 && logs.find("GQ_ZERO_COL_REJECT") != std::string::npos);
+  stanli_model_free(m);
+}
+
+static void test_capi_invalid_struct_size_and_checks() {
+  char err[256]{};
+  stanli_model_opts mo{};
+  mo.struct_size = 1;
+  expect_true(
+      "invalid model_opts struct_size fails cleanly",
+      stanli_model_new_with_opts("", "{}", &mo, err, sizeof err) == nullptr &&
+          std::string(err).find("stanli_model_opts") != std::string::npos);
+  stanli_sample_opts so;
+  stanli_sample_opts_init(&so);
+  so.chains = 0;
+  err[0] = '\0';
+  expect_true("sample_opts_check catches chains=0",
+              stanli_sample_opts_check(&so, err, sizeof err) != 0 &&
+                  std::string(err).find("chains") != std::string::npos);
+  stanli_sample_opts_init(&so);
+  stanli_metric_opts metric;
+  stanli_metric_opts_init(&metric);
+  metric.metric = 99;
+  err[0] = '\0';
+  expect_true("sample_check catches bad metric",
+              stanli_sample_check(&so, &metric, err, sizeof err) != 0 &&
+                  std::string(err).find("metric") != std::string::npos);
+}
+
 int main() {
   if (!embedded_stanc_matches_build() || !thread_safety_matches_build())
     return 1;
@@ -9425,6 +9480,8 @@ int main() {
   test_abi9_struct_size_has_print_and_grad();
   test_capi_null_handle_matrix();
   test_accelerated_kernels_api();
+  test_zero_column_gq_executes();
+  test_capi_invalid_struct_size_and_checks();
 
   if (failures == 0) std::printf("test_capi OK\n");
   return failures == 0 ? 0 : 1;
