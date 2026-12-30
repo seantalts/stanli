@@ -423,16 +423,44 @@ void note_strict_env_ignored() {
 }
 
 namespace {
+std::vector<RegionId> collect_reachable_regions_fma(const Module& m) {
+  std::vector<RegionId> out;
+  std::vector<uint8_t> seen(m.regions.size(), 0);
+  std::vector<RegionId> stack;
+  for (const Function& f : m.functions)
+    if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+  while (!stack.empty()) {
+    const RegionId rid = stack.back();
+    stack.pop_back();
+    if (!rid.valid() || rid.v >= m.regions.size() || seen[rid.v]) continue;
+    seen[rid.v] = 1;
+    out.push_back(rid);
+    const Region& r = m.regions[rid.v];
+    for (OpId oi : r.ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId cr = op.region_id(k);
+        if (cr.valid() && cr.v < m.regions.size()) stack.push_back(cr);
+      }
+    }
+  }
+  return out;
+}
+
 void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops) {
   // Moving a multiply to its add is safe because every value has its own
   // storage here: AD and version coalescing, which share storage, run later.
   for (size_t v = 0; v < m.storage_of.size(); ++v)
     if (m.storage_of[v] != v)
       throw std::logic_error("StanLIR: contract_fma after storage sharing");
-  // Uses of each value by the ops that regions run, plus function results.
+  // m.regions is append-only and can retain unreachable orphan regions that
+  // share an OpId moved into a live region. Walk only reachable regions.
+  const std::vector<RegionId> reachable = collect_reachable_regions_fma(m);
+  // Uses of each value by the ops that reachable regions run, plus function
+  // results.
   std::vector<uint32_t> uses(m.types.size(), 0);
-  for (const Region& r : m.regions)
-    for (OpId oi : r.ops) {
+  for (RegionId rid : reachable)
+    for (OpId oi : m.regions[rid.v].ops) {
       const Op op = m.op(oi);
       for (int k = 0; k < op.n_in; ++k) ++uses[m.in(op, k).v];
     }
@@ -444,7 +472,8 @@ void contract_fma_impl(Module& m, const std::vector<uint8_t>* skip_ops) {
            op.n_in == 2 && op.n_out == 1;
   };
   std::vector<uint32_t> def_pos(m.types.size(), kNone);
-  for (Region& r : m.regions) {
+  for (RegionId rid : reachable) {
+    Region& r = m.regions[rid.v];
     // The position in r.ops of each multiply that r defines.
     for (uint32_t i = 0; i < r.ops.size(); ++i) {
       const Op op = m.op(r.ops[i]);
