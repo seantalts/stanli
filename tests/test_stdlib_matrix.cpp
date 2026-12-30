@@ -297,8 +297,7 @@ std::string executor_cache_key(int family, const std::vector<Arg>& args,
   std::string s = std::to_string(fixture_id(family)) + "|" +
                   std::to_string(family) + "|" + std::to_string(mask) + "|" +
                   (propto ? "1" : "0");
-  const std::vector<int> a1 =
-      has_int_first ? args[0].a : std::vector<int>{};
+  const std::vector<int> a1 = has_int_first ? args[0].a : std::vector<int>{};
   s += "|A=" + int_array_json(a1);
   for (int k = 0; k < kSlots; ++k) {
     const bool has = k < (int)args.size();
@@ -306,8 +305,8 @@ std::string executor_cache_key(int family, const std::vector<Arg>& args,
     const char st = slot_type(a.type);
     const MatD m = st == 'M' ? a.m : MatD(0, 0);
     const VecD v = st == 'V' ? a.v : VecD(0);
-    s += "|" + std::to_string(m.rows()) + "x" + std::to_string(m.cols()) +
-         ":" + std::to_string(v.size());
+    s += "|" + std::to_string(m.rows()) + "x" + std::to_string(m.cols()) + ":" +
+         std::to_string(v.size());
     if (has && !is_active((size_t)k)) {
       if (st == 'M') s += ":M=" + matrix_json(m);
       if (st == 'V') s += ":V=" + vector_json(v);
