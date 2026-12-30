@@ -2819,10 +2819,11 @@ void test_adj_zero_range_verify() {
     expect_valid(good, IrStage::Core,
                  "taped InsertPull with matching pushed index slot accepted");
 
-    // Multi-push regression: pushing [ins_idx, bogus] then [bogus, bogus] in
-    // then_r and consuming the first pop's slot 0 (which comes from the later
-    // [bogus, bogus] push, not the earlier [ins_idx, bogus] push) must reject.
-    {
+    // Multi-push regression: (a) pushing [ins_idx, bogus] then [bogus, bogus]
+    // and consuming the first pop's slot 0 must reject; (b) mixing
+    // TapeReadF64 before TapePopF64 in pop_r must reject because they advance
+    // separate tape cursors.
+    auto build_multi_push = [&](bool mix_cursors) {
       Module m;
       Builder b(m);
       const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
@@ -2886,29 +2887,29 @@ void test_adj_zero_range_verify() {
       b.emit(OpKind::CallKernel, (uint16_t)KernelCall::BackwardPop,
              {lse_vec, lo_p, hi_p, lse_vec, lo_p, hi_p, out_adj, out_v}, {},
              lse_id, 3, kEffect);
-      b.for_loop(b.constant_i32(0), b.constant_i32(0), {},
-                 [&](ValueId, const std::vector<ValueId>&) {
-                   b.if_else(
-                       b.cmp(CmpOp::Eq, b.constant_i32(0), b.constant_i32(0)),
-                       [&] {
-                         ValueId top0 = b.new_value(Type::scalar());
-                         ValueId top1 = b.new_value(Type::scalar());
-                         ValueId bot0 = b.new_value(Type::scalar());
-                         ValueId bot1 = b.new_value(Type::scalar());
-                         b.emit(OpKind::TapePopF64, 0, {}, {top0, top1}, 0, 0,
-                                kEffect);
-                         b.emit(OpKind::TapePopF64, 0, {}, {bot0, bot1}, 0, 0,
-                                kEffect);
-                         b.emit(OpKind::AdjZero, 0, {dst}, {}, 0, 0, kEffect);
-                         // top0 comes from [bogus, bogus], NOT [ins_idx,
-                         // bogus]!
-                         b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::InsertPull,
-                                {dst, ins_v, top0}, {}, 0, 0, kEffect);
-                         return std::vector<ValueId>{};
-                       },
-                       [&] { return std::vector<ValueId>{}; });
-                   return std::vector<ValueId>{};
-                 });
+      b.for_loop(
+          b.constant_i32(0), b.constant_i32(0), {},
+          [&](ValueId, const std::vector<ValueId>&) {
+            b.if_else(
+                b.cmp(CmpOp::Eq, b.constant_i32(0), b.constant_i32(0)),
+                [&] {
+                  ValueId top0 = b.new_value(Type::scalar());
+                  ValueId top1 = b.new_value(Type::scalar());
+                  ValueId bot0 = b.new_value(Type::scalar());
+                  ValueId bot1 = b.new_value(Type::scalar());
+                  b.emit(mix_cursors ? OpKind::TapeReadF64 : OpKind::TapePopF64,
+                         0, {}, {top0, top1}, 0, 0, kEffect);
+                  b.emit(OpKind::TapePopF64, 0, {}, {bot0, bot1}, 0, 0,
+                         kEffect);
+                  b.emit(OpKind::AdjZero, 0, {dst}, {}, 0, 0, kEffect);
+                  b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::InsertPull,
+                         {dst, ins_v, mix_cursors ? bot0 : top0}, {}, 0, 0,
+                         kEffect);
+                  return std::vector<ValueId>{};
+                },
+                [&] { return std::vector<ValueId>{}; });
+            return std::vector<ValueId>{};
+          });
       Function& f = m.functions[fn];
       f.val_to_adj_cell.assign(m.types.size(), kNone);
       f.val_to_adj_cell[x.v] = 0;
@@ -2922,10 +2923,16 @@ void test_adj_zero_range_verify() {
       f.n_adj = 17;
       f.n_adj_entry = 8;
       f.comp_cell = {kNone, kNone, kNone};
-      expect_invalid(m, IrStage::Core,
-                     "taped InsertPull multi-push LIFO mismatch rejected",
-                     "reads uninitialized adjoint cell");
-    }
+      return m;
+    };
+    Module multi_bad = build_multi_push(/*mix_cursors=*/false);
+    expect_invalid(multi_bad, IrStage::Core,
+                   "taped InsertPull multi-push LIFO mismatch rejected",
+                   "reads uninitialized adjoint cell");
+    Module mixed_bad = build_multi_push(/*mix_cursors=*/true);
+    expect_invalid(mixed_bad, IrStage::Core,
+                   "taped InsertPull mixed TapeReadF64/TapePopF64 rejected",
+                   "reads uninitialized adjoint cell");
   }
 }
 

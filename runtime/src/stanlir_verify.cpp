@@ -2863,6 +2863,8 @@ struct Verifier {
             return false;
           if (qop.kind == OpKind::TapePopF64 ||
               qop.kind == OpKind::TapeReadF64) {
+            // TapePopF64 and TapeReadF64 advance separate tape cursors.
+            if (qop.kind != sd.kind) return false;
             int64_t w = 0;
             for (int k = 0; k < qop.n_out; ++k) {
               const ValueId qv = v.m.out(qop, k);
@@ -2874,7 +2876,12 @@ struct Verifier {
           } else if (qop.kind == OpKind::CallKernel &&
                      is_backward_kernel_call(qop.sub)) {
             const int64_t sl = v.kernel_scratch_len(qop);
-            if (sl > 0) bwd_items.push_back({qoi, sl, false});
+            if (sl > 0) {
+              const bool q_read =
+                  qop.sub == static_cast<uint16_t>(KernelCall::BackwardRead);
+              if (q_read != (sd.kind == OpKind::TapeReadF64)) return false;
+              bwd_items.push_back({qoi, sl, false});
+            }
           }
           if (qoi.v == sd_oi.v) {
             reached_sd = true;
