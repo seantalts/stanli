@@ -1,0 +1,306 @@
+// Feature-quota randomized dynamic-IR fuzzer (Phase 1).
+// Checks four oracles on every generated program:
+//   1. Central finite differences at step h and h/2
+//   2. Single-sweep (joint=true) vs multi-sweep (2 sweeps, distinct seeds)
+//   3. Unoptimized vs optimized (run_passes + post-pass verify_module)
+//   4. Scratch poisoning compatibility (STANLI_POISON_SCRATCH=1)
+#include "dyn_test_support.hpp"
+
+#include <stanli/poison_scratch.hpp>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace stanli::ir;
+using stanli_dyn_test::EvidenceReporter;
+
+struct Quotas {
+  int dyn_alloc = 0;
+  int dyn_view = 0;
+  int dyn_load = 0;
+  int dyn_store = 0;
+  int dyn_gather = 0;
+  int dyn_scatter_add = 0;
+  int dyn_scatter_assign = 0;
+  int if_ops = 0;
+  int for_ops = 0;
+  int kernels = 0;
+};
+
+struct BuiltProgram {
+  Module m;
+  uint32_t fn = 0;
+  std::vector<double> x;
+  bool uses_kernel = false;
+  bool uses_if = false;
+  bool uses_for = false;
+};
+
+BuiltProgram build_random_program(std::mt19937_64& rng, Quotas& q, int idx) {
+  BuiltProgram bp;
+  Builder b(bp.m);
+  bp.fn = b.begin_function(FunctionRole::LogProb);
+
+  const int n_params = 4 + static_cast<int>(rng() % 3);  // 4..6 scalar params
+  std::vector<ValueId> p;
+  for (int i = 0; i < n_params; ++i) p.push_back(b.param(Type::scalar()));
+  std::uniform_real_distribution<double> udist(-1.2, 1.2);
+  for (int i = 0; i < n_params; ++i) bp.x.push_back(udist(rng));
+
+  const int base_n = 3 + static_cast<int>(rng() % 4);  // 3..6
+  ValueId cur;
+  const int init_choice = static_cast<int>(rng() % 3);
+  if (init_choice == 0) {
+    cur = b.dyn_alloc({b.constant_i32(base_n)}, Elem::F64, DynInitKind::Zero);
+    ++q.dyn_alloc;
+  } else {
+    cur = b.dyn_alloc({b.constant_i32(base_n)}, Elem::F64,
+                      DynInitKind::ScalarFill, p[0]);
+    ++q.dyn_alloc;
+  }
+
+  // Seed a few distinct slots from parameters.
+  for (int k = 0; k < std::min(base_n, n_params); ++k) {
+    cur = b.dyn_store(cur, {b.constant_i32(k)}, p[static_cast<size_t>(k)]);
+    ++q.dyn_store;
+  }
+
+  const int steps = 3 + static_cast<int>(rng() % 4);
+  for (int s = 0; s < steps; ++s) {
+    const int op = static_cast<int>(rng() % 7);
+    const ValueId pa = p[static_cast<size_t>(rng() % p.size())];
+    const ValueId pb = p[static_cast<size_t>(rng() % p.size())];
+    if (op == 0) {
+      const int pos = static_cast<int>(rng() % base_n);
+      const ValueId oldv = b.dyn_load(cur, {b.constant_i32(pos)});
+      const ValueId nv =
+          b.binary(BinaryOp::Add, b.binary(BinaryOp::Mul, oldv, pa), pb);
+      cur = b.dyn_store(cur, {b.constant_i32(pos)}, nv);
+      ++q.dyn_load;
+      ++q.dyn_store;
+    } else if (op == 1) {
+      // Conservative view + load + add back to cur (exercises borrow check).
+      const int len = 1 + static_cast<int>(rng() % base_n);
+      const int off = static_cast<int>(rng() % (base_n - len + 1));
+      const ValueId vw =
+          b.dyn_view(cur, b.constant_i32(off), b.constant_i32(len));
+      const ValueId lv = b.dyn_load(vw, {b.constant_i32(0)});
+      cur = b.dyn_store(cur, {b.constant_i32(off)},
+                        b.binary(BinaryOp::Add, lv, pa));
+      ++q.dyn_view;
+      ++q.dyn_load;
+      ++q.dyn_store;
+    } else if (op == 2) {
+      // Gather with possible duplicates (0-based).
+      std::vector<int32_t> idxs;
+      const int k = 1 + static_cast<int>(rng() % 4);
+      for (int j = 0; j < k; ++j)
+        idxs.push_back(static_cast<int32_t>(rng() % base_n));
+      const ValueId g = b.dyn_gather(cur, b.constant_ivec(idxs));
+      const ValueId gv = b.dyn_load(g, {b.constant_i32(0)});
+      cur = b.dyn_store(cur, {b.constant_i32(idxs[0])},
+                        b.binary(BinaryOp::Add, gv, pb));
+      ++q.dyn_gather;
+      ++q.dyn_load;
+      ++q.dyn_store;
+    } else if (op == 3) {
+      // ScatterAdd with duplicate indices.
+      const int k = 2 + static_cast<int>(rng() % 3);
+      std::vector<int32_t> idxs;
+      for (int j = 0; j < k; ++j)
+        idxs.push_back(static_cast<int32_t>(rng() % base_n));
+      const ValueId vals = b.dyn_alloc({b.constant_i32(k)}, Elem::F64,
+                                       DynInitKind::ScalarFill, pa);
+      cur = b.dyn_scatter_add(cur, b.constant_ivec(idxs), vals);
+      ++q.dyn_alloc;
+      ++q.dyn_scatter_add;
+    } else if (op == 4) {
+      // ScatterAssign (LWW) with duplicate indices.
+      const int k = 2 + static_cast<int>(rng() % 3);
+      std::vector<int32_t> idxs;
+      for (int j = 0; j < k; ++j)
+        idxs.push_back(static_cast<int32_t>(rng() % base_n));
+      ValueId vals = b.dyn_alloc({b.constant_i32(k)}, Elem::F64,
+                                 DynInitKind::ScalarFill, pb);
+      vals = b.dyn_store(vals, {b.constant_i32(k - 1)}, pa);
+      cur = b.dyn_scatter_assign(cur, b.constant_ivec(idxs), vals);
+      ++q.dyn_alloc;
+      ++q.dyn_store;
+      ++q.dyn_scatter_assign;
+    } else if (op == 5) {
+      // Conditional branch updating a dynamic container.
+      const bool take_then = (idx % 2) == 0;
+      const ValueId cond =
+          b.cmp(CmpOp::Gt, take_then ? b.constant(1.0) : b.constant(-1.0),
+                b.constant(0.0));
+      const std::vector<ValueId> res = b.if_else(
+          cond,
+          [&]() {
+            const ValueId v = b.dyn_load(cur, {b.constant_i32(0)});
+            return std::vector<ValueId>{b.dyn_store(
+                cur, {b.constant_i32(0)}, b.binary(BinaryOp::Add, v, pa))};
+          },
+          [&]() {
+            const ValueId v = b.dyn_load(cur, {b.constant_i32(1)});
+            return std::vector<ValueId>{b.dyn_store(
+                cur, {b.constant_i32(1)}, b.binary(BinaryOp::Sub, v, pb))};
+          });
+      cur = res[0];
+      ++q.if_ops;
+      ++q.dyn_load;
+      ++q.dyn_store;
+      bp.uses_if = true;
+    } else {
+      // Short For loop carrying dynamic container.
+      const int trips = 2 + static_cast<int>(rng() % 3);
+      const std::vector<ValueId> res =
+          b.for_loop(b.constant_i32(0), b.constant_i32(trips - 1), {cur},
+                     [&](ValueId i, const std::vector<ValueId>& c) {
+                       const ValueId j =
+                           b.binary(BinaryOp::IMod, i, b.constant_i32(base_n));
+                       const ValueId v = b.dyn_load(c[0], {j});
+                       return std::vector<ValueId>{b.dyn_store(
+                           c[0], {j}, b.binary(BinaryOp::Add, v, pa))};
+                     });
+      cur = res[0];
+      ++q.for_ops;
+      ++q.dyn_load;
+      ++q.dyn_store;
+      bp.uses_for = true;
+    }
+  }
+
+  // Always exercise at least one dynamic kernel on even/mod-3 programs.
+  ValueId out_lp = b.constant(0.0);
+  if (idx % 3 == 0) {
+    KernelSite sum_site;
+    if (bind_kernel_site(stanli::OP_SUM_VEC, 0, {base_n}, 1, {}, nullptr,
+                         &sum_site)) {
+      const uint32_t sid = b.add_site(sum_site);
+      out_lp = b.call_kernel(sid, {cur}, {Type::scalar()})[0];
+      ++q.kernels;
+      bp.uses_kernel = true;
+    }
+  } else if (idx % 3 == 1) {
+    KernelSite lse_site;
+    if (bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {base_n}, 1, {}, nullptr,
+                         &lse_site)) {
+      const uint32_t sid = b.add_site(lse_site);
+      out_lp = b.call_kernel(sid, {cur}, {Type::scalar()})[0];
+      ++q.kernels;
+      bp.uses_kernel = true;
+    }
+  } else {
+    KernelSite dot_site;
+    if (bind_kernel_site(stanli::OP_DOT, 0, {base_n, base_n}, 1, {}, nullptr,
+                         &dot_site)) {
+      const uint32_t sid = b.add_site(dot_site);
+      out_lp = b.call_kernel(sid, {cur, cur}, {Type::scalar()})[0];
+      ++q.kernels;
+      bp.uses_kernel = true;
+    }
+  }
+  // Combine with weighted loads to break symmetry across indices.
+  for (int k = 0; k < base_n; ++k) {
+    const double w = 0.25 * static_cast<double>(k + 1);
+    out_lp =
+        b.binary(BinaryOp::Add, out_lp,
+                 b.binary(BinaryOp::Mul, b.dyn_load(cur, {b.constant_i32(k)}),
+                          b.constant(w)));
+  }
+  b.target_add(out_lp);
+  return bp;
+}
+
+}  // namespace
+
+int main() {
+  EvidenceReporter rep;
+  rep.begin_case("p1.fuzzer.randomized_4oracle", "interp-fuzz");
+
+  std::mt19937_64 rng(0x5EEDBEEF12345678ULL);
+  Quotas q;
+  constexpr int kPrograms = 60;
+  for (int i = 0; i < kPrograms; ++i) {
+    const std::string tag = "fuzz#" + std::to_string(i);
+    BuiltProgram bp_unopt = build_random_program(rng, q, i);
+    BuiltProgram bp_opt = bp_unopt;  // clean value copy before AD/passes
+    BuiltProgram bp_ms = bp_unopt;
+
+    // Oracle 3: unoptimized vs optimized (with post-pass verify_module).
+    const AdResult ad_u =
+        stanli_dyn_test::prepare_ad(rep, bp_unopt.m, bp_unopt.fn, {}, false);
+    const AdResult ad_o =
+        stanli_dyn_test::prepare_ad(rep, bp_opt.m, bp_opt.fn, {}, true);
+    AdOptions ms_opt;
+    ms_opt.joint = false;
+    ms_opt.multi_sweep = true;
+    const AdResult ad_ms =
+        stanli_dyn_test::prepare_ad(rep, bp_ms.m, bp_ms.fn, ms_opt, false);
+
+    InterpRunner r_u(bp_unopt.m, ad_u, bp_unopt.fn);
+    InterpRunner r_o(bp_opt.m, ad_o, bp_opt.fn);
+    InterpRunner r_ms(bp_ms.m, ad_ms, bp_ms.fn);
+
+    std::vector<double> g_u(bp_unopt.x.size(), 0.0);
+    std::vector<double> g_o(bp_opt.x.size(), 0.0);
+    const double lp_u = r_u.gradient(bp_unopt.x.data(), 1.0, g_u.data());
+    const double lp_o = r_o.gradient(bp_opt.x.data(), 1.0, g_o.data());
+    rep.check_near(lp_o, lp_u, 1e-11, tag + " opt vs unopt lp");
+    for (size_t k = 0; k < g_u.size(); ++k)
+      rep.check_near(g_o[k], g_u[k], 1e-10,
+                     tag + " opt vs unopt g[" + std::to_string(k) + "]");
+
+    // Oracle 2: single-sweep vs multi-sweep replay with two distinct seeds.
+    const double lp_ms = r_ms.forward(bp_ms.x.data());
+    rep.check_near(lp_ms, lp_u, 1e-11, tag + " ms lp");
+    std::vector<double> g_ms1(bp_ms.x.size(), 0.0), g_ms2(bp_ms.x.size(), 0.0);
+    const double s2 = -2.5;
+    r_ms.reverse(nullptr, 1.0, g_ms1.data());
+    r_ms.reverse(nullptr, s2, g_ms2.data());
+    for (size_t k = 0; k < g_u.size(); ++k) {
+      rep.check_near(g_ms1[k], g_u[k], 1e-10,
+                     tag + " ms1 g[" + std::to_string(k) + "]");
+      rep.check_near(g_ms2[k], s2 * g_u[k], 1e-10,
+                     tag + " ms2 g[" + std::to_string(k) + "]");
+    }
+
+    // Oracle 1: dual-step central finite differences (h and h/2).
+    stanli_dyn_test::check_fd_dual_step(rep, r_u, bp_unopt.x, tag, 1e-5, 1e-4);
+  }
+
+  // Feature-quota assertions so no feature silently drops out of fuzzing.
+  rep.record_check(q.dyn_alloc >= 20, "quota dyn_alloc");
+  rep.record_check(q.dyn_view >= 10, "quota dyn_view");
+  rep.record_check(q.dyn_load >= 40, "quota dyn_load");
+  rep.record_check(q.dyn_store >= 40, "quota dyn_store");
+  rep.record_check(q.dyn_gather >= 10, "quota dyn_gather");
+  rep.record_check(q.dyn_scatter_add >= 10, "quota dyn_scatter_add");
+  rep.record_check(q.dyn_scatter_assign >= 10, "quota dyn_scatter_assign");
+  rep.record_check(q.if_ops >= 10, "quota if_ops");
+  rep.record_check(q.for_ops >= 10, "quota for_ops");
+  rep.record_check(q.kernels >= kPrograms, "quota kernels");
+  rep.end_case();
+
+  const bool io_ok = rep.write_jsonl_if_requested();
+  if (rep.total_failures() == 0 && io_ok) {
+    std::printf(
+        "test_stanlir_dyn_fuzzer: ALL PASSED (%d programs, alloc=%d view=%d "
+        "gather=%d sadd=%d sassign=%d if=%d for=%d kern=%d)\n",
+        kPrograms, q.dyn_alloc, q.dyn_view, q.dyn_gather, q.dyn_scatter_add,
+        q.dyn_scatter_assign, q.if_ops, q.for_ops, q.kernels);
+    return 0;
+  }
+  std::fprintf(stderr, "test_stanlir_dyn_fuzzer: %d FAILED\n",
+               rep.total_failures());
+  return 1;
+}

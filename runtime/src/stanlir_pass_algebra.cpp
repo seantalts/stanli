@@ -2074,6 +2074,7 @@ bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
 namespace pass_detail {
 int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
                         const PassOptions& opt, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   for (int round = 0; round < 4; ++round) {
     int changed = 0;
@@ -2101,12 +2102,14 @@ int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
 
 void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
                               const PassOptions& opt, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   // One set of analyses serves each pass until one changes the IR.
   AnalysisCache C(m, fn_idx);
   pass_detail::const_fold_and_licm(m, fn_idx, C, opt, stats);
 }
 
 void run_post_ad_passes(Module& m, uint32_t fn_idx) {
+  if (has_dyn_types(m, fn_idx)) return;
   if (fn_idx >= m.functions.size() ||
       m.functions[fn_idx].role != FunctionRole::FwdBwd)
     return;
@@ -2130,11 +2133,13 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx) {
 
 void pass_cse(Module& m, uint32_t fn_idx, const PassOptions&,
               PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   const int n = Cse(m, fn_idx).run();
   if (stats) stats->cse_eliminated += n;
 }
 
 void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   auto eligible = [&](const Op& op, int64_t* n) {
     if (op.kind != OpKind::CallKernel || op.n_in != 1 || op.n_out != 1 ||
         (KernelCall)op.sub != KernelCall::Forward)
@@ -2397,6 +2402,7 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
 namespace pass_detail {
 int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
                                const PassOptions& opt, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   if (opt.store_forward) {
     for (int round = 0; round < 4; ++round) {
@@ -2415,6 +2421,7 @@ int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
 
 void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   AnalysisCache C(m, fn_idx);
   pass_detail::forward_stores_and_inplace(m, fn_idx, C, opt, stats);
 }

@@ -398,6 +398,10 @@ Compiled compile(const Module& m,
     c.error = "unsupported target";
     return c;
   }
+  if (has_dyn_ir(m)) {
+    c.error = "dynamic containers fall back to interpreter in phase 1";
+    return c;
+  }
   // Generated code addresses slots and adjoint cells with signed 32-bit
   // displacements from the frame's arrays. A frame whose byte offsets could
   // pass 2^31 (with room for a few vectors beyond a value's end) runs on the

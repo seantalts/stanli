@@ -81,7 +81,31 @@ const IdSpan* find_span_overlap(const std::vector<IdSpan>& spans) {
 }
 
 bool types_compatible(const Type& a, const Type& b) {
-  return a.elem == b.elem && a.size() == b.size();
+  if (a.elem != b.elem) return false;
+  if (a.is_dyn() || b.is_dyn())
+    return a.is_dyn() == b.is_dyn() && a.rank == b.rank;
+  return a.size() == b.size();
+}
+
+bool dyn_or_static_shape_compat(const Type& a, const Type& b) {
+  if (a.elem != b.elem || a.is_dyn() != b.is_dyn() || a.rank != b.rank)
+    return false;
+  if (!a.is_dyn()) return a.size() == b.size();
+  for (uint32_t d = 0; d < a.rank; ++d) {
+    if (a.dims[d] != kDyn && b.dims[d] != kDyn && a.dims[d] != b.dims[d])
+      return false;
+  }
+  return true;
+}
+
+bool op_allows_dyn_operand(const Op& op) noexcept {
+  if (is_dyn_op(op.kind)) return true;
+  const OpKind k = op.kind;
+  return k == OpKind::CallKernel || k == OpKind::Copy || k == OpKind::If ||
+         k == OpKind::For || k == OpKind::While || k == OpKind::Yield ||
+         k == OpKind::TapePushF64 || k == OpKind::TapePopF64 ||
+         k == OpKind::TapeReadF64 || k == OpKind::AdjAccum ||
+         k == OpKind::AdjZero || k == OpKind::AdjRead;
 }
 
 bool op_allows_compensated(OpKind kind) {
@@ -178,7 +202,8 @@ struct Verifier {
       return failf(fn, reg, op, "ValueId %lld has invalid rank %lld", ll(v.v),
                    ll(t.rank));
     for (int k = 0; k < t.rank; ++k) {
-      if (t.dims[static_cast<size_t>(k)] < 0)
+      if (t.dims[static_cast<size_t>(k)] < 0 &&
+          t.dims[static_cast<size_t>(k)] != kDyn)
         return failf(fn, reg, op, "ValueId %lld has negative dim %lld", ll(v.v),
                      ll(t.dims[static_cast<size_t>(k)]));
     }
@@ -348,8 +373,30 @@ struct Verifier {
       }
       return true;
     }
-    if (op.kind == OpKind::Unary || op.kind == OpKind::Reshape ||
-        op.kind == OpKind::Copy) {
+    if (op.kind == OpKind::Copy) {
+      const Type& xt = m.types[m.in(op, 0).v];
+      const Type& yt = m.types[m.out(op, 0).v];
+      if (xt.is_dyn() || yt.is_dyn()) {
+        if (!xt.is_dyn() || !yt.is_dyn())
+          return fail("Copy cannot mix dynamic and static types", fn_id, r, oi);
+        if (xt.elem != yt.elem || xt.rank != yt.rank)
+          return fail("Copy dynamic operands must match elem and rank", fn_id,
+                      r, oi);
+        for (uint32_t d = 0; d < xt.rank; ++d) {
+          if (xt.dims[d] != kDyn && yt.dims[d] != kDyn &&
+              xt.dims[d] != yt.dims[d])
+            return fail("Copy dynamic fixed dimension mismatch", fn_id, r, oi);
+        }
+        return true;
+      }
+      const int64_t lx = xt.size(), ly = yt.size();
+      if (lx != ly)
+        return failf(fn_id, r, oi,
+                     "Copy input length (%lld) != output length (%lld)", ll(lx),
+                     ll(ly));
+      return true;
+    }
+    if (op.kind == OpKind::Unary || op.kind == OpKind::Reshape) {
       const Type& xt = m.types[m.in(op, 0).v];
       const Type& yt = m.types[m.out(op, 0).v];
       const int64_t lx = xt.size(), ly = yt.size();
@@ -532,14 +579,63 @@ struct Verifier {
       if (site.make_state == nullptr) return true;
       for (int k = 0; k < n_in_chk && k < 6; ++k)
         if (site.in_len[static_cast<size_t>(k)] > 0 &&
+            !m.types[m.in(op, in_base + k).v].is_dyn() &&
             m.types[m.in(op, in_base + k).v].size() !=
                 site.in_len[static_cast<size_t>(k)])
           return failf(fn_id, r, oi, in_label, ll(k));
-      return !has_out || site.out_len <= 0 ||
+      return !has_out || site.out_len <= 0 || m.types[out_v.v].is_dyn() ||
              m.types[out_v.v].size() == site.out_len ||
              fail(out_label, fn_id, r, oi);
     };
     const bool is_bwd = is_backward_kernel_call(op.sub);
+    bool any_dyn = false;
+    for (int k = 0; k < op.n_in; ++k)
+      if (m.types[m.in(op, k).v].is_dyn()) any_dyn = true;
+    for (int k = 0; k < op.n_out; ++k)
+      if (m.types[m.out(op, k).v].is_dyn()) any_dyn = true;
+    if (any_dyn) {
+      if (site.stateful || site.make_state != nullptr)
+        return fail("stateful CallKernel is illegal with dynamic operands",
+                    fn_id, r, oi);
+      if (dyn_kernel_spec(site.opcode) == nullptr)
+        return failf(fn_id, r, oi,
+                     "CallKernel opcode %s is not in dynamic whitelist",
+                     opcode_name(site.opcode));
+      if (!is_bwd) {
+        if (op.n_out != 1)
+          return fail("dynamic CallKernel requires exactly 1 output", fn_id, r,
+                      oi);
+        for (int k = 0; k < op.n_in; ++k) {
+          if (m.types[m.in(op, k).v].elem != Elem::F64)
+            return fail("dynamic CallKernel requires F64 inputs", fn_id, r, oi);
+        }
+        if (m.types[m.out(op, 0).v].elem != Elem::F64)
+          return fail("dynamic CallKernel requires F64 output", fn_id, r, oi);
+      } else {
+        const int n_fwd_in = static_cast<int>(op.law);
+        if (2 * n_fwd_in > static_cast<int>(op.n_in) ||
+            (static_cast<int>(op.n_in) - 2 * n_fwd_in) != 2)
+          return fail(
+              "dynamic backward CallKernel requires exactly 1 output pair",
+              fn_id, r, oi);
+        for (int k = 0; k < n_fwd_in; ++k) {
+          const Type& orig_t = m.types[m.in(op, k).v];
+          const Type& val_t = m.types[m.in(op, n_fwd_in + k).v];
+          if (orig_t.elem != Elem::F64 || val_t.elem != Elem::F64 ||
+              !dyn_or_static_shape_compat(orig_t, val_t))
+            return fail(
+                "dynamic backward CallKernel input pair type/shape mismatch",
+                fn_id, r, oi);
+        }
+        const Type& out_t = m.types[m.in(op, 2 * n_fwd_in).v];
+        const Type& val_out_t = m.types[m.in(op, 2 * n_fwd_in + 1).v];
+        if (out_t.elem != Elem::F64 || val_out_t.elem != Elem::F64 ||
+            !dyn_or_static_shape_compat(out_t, val_out_t))
+          return fail(
+              "dynamic backward CallKernel output pair type/shape mismatch",
+              fn_id, r, oi);
+      }
+    }
     if (!is_bwd) {
       if (site.n_in != 0 && op.n_in != site.n_in)
         return failf(fn_id, r, oi, "CallKernel n_in (%lld) != site.n_in (%lld)",
@@ -635,14 +731,19 @@ struct Verifier {
     switch (mode) {
       case AdjMode::Whole:
         if (op.n_in != 2) return bad_arity("2");
-        if (len_of(0) < 0 || len_of(1) < 0 ||
-            !(len_of(0) == len_of(1) || len_of(0) == 1 || len_of(1) == 1))
+        if (!m.type(m.in(op, 0)).is_dyn() && !m.type(m.in(op, 1)).is_dyn() &&
+            (len_of(0) < 0 || len_of(1) < 0 ||
+             !(len_of(0) == len_of(1) || len_of(0) == 1 || len_of(1) == 1)))
           return fail("AdjAccum::Whole operand lengths incompatible", fn_id, r,
                       oi);
         break;
       case AdjMode::Assign:
         if (op.n_in != 2) return bad_arity("2");
-        if (len_of(0) <= 0 || len_of(0) != len_of(1))
+        if (m.type(m.in(op, 0)).is_dyn() != m.type(m.in(op, 1)).is_dyn())
+          return fail("AdjAccum::Assign cannot mix dynamic and static operands",
+                      fn_id, r, oi);
+        if (!m.type(m.in(op, 0)).is_dyn() &&
+            (len_of(0) <= 0 || len_of(0) != len_of(1)))
           return fail("AdjAccum::Assign operand lengths mismatch", fn_id, r,
                       oi);
         break;
@@ -765,6 +866,136 @@ struct Verifier {
         if (len_of(0) != len_of(1) || len_of(2) != 1 || len_of(3) != 1)
           return fail("AdjAccum::ReduceRule operand lengths incompatible",
                       fn_id, r, oi);
+        break;
+      case AdjMode::DynFillPull: {
+        if (op.n_in != 2) return bad_arity("2");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        if (t0.rank != 0 || !t1.is_dyn() || t0.elem != t1.elem)
+          return fail(
+              "AdjAccum::DynFillPull requires (scalar, matching-elem dyn)",
+              fn_id, r, oi);
+        break;
+      }
+      case AdjMode::DynViewPull: {
+        if (op.n_in != 4) return bad_arity("4");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        const Type& t2 = m.type(m.in(op, 2));
+        const Type& t3 = m.type(m.in(op, 3));
+        if (t0.rank < 1 || !dyn_or_static_shape_compat(t0, t1) ||
+            !t2.is_dyn() || t2.rank != 1 || t2.elem != t0.elem ||
+            t3.rank != 0 || t3.elem != Elem::I32)
+          return fail("AdjAccum::DynViewPull operand type/rank/shape mismatch",
+                      fn_id, r, oi);
+        break;
+      }
+      case AdjMode::DynGatherPull: {
+        if (op.n_in != 4) return bad_arity("4");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        const Type& t2 = m.type(m.in(op, 2));
+        const Type& t3 = m.type(m.in(op, 3));
+        if (t0.rank < 1 || !dyn_or_static_shape_compat(t0, t1) ||
+            !t2.is_dyn() || t2.rank != 1 || t2.elem != t0.elem || t3.rank < 1 ||
+            t3.elem != Elem::I32)
+          return fail(
+              "AdjAccum::DynGatherPull operand type/rank/shape mismatch", fn_id,
+              r, oi);
+        break;
+      }
+      case AdjMode::DynScatterAddPull: {
+        if (op.n_in != 4) return bad_arity("4");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        const Type& t2 = m.type(m.in(op, 2));
+        const Type& t3 = m.type(m.in(op, 3));
+        if (t0.rank < 1 || !dyn_or_static_shape_compat(t0, t1) ||
+            !t2.is_dyn() || t2.elem != t0.elem || t3.rank < 1 ||
+            t3.elem != Elem::I32)
+          return fail(
+              "AdjAccum::DynScatterAddPull operand type/rank/shape mismatch",
+              fn_id, r, oi);
+        break;
+      }
+      case AdjMode::DynScatterAssignPull: {
+        if (op.n_in != 6) return bad_arity("6");
+        if ((op.law & ~3u) != 0)
+          return fail("AdjAccum::DynScatterAssignPull invalid law mask", fn_id,
+                      r, oi);
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        const Type& t2 = m.type(m.in(op, 2));
+        const Type& t3 = m.type(m.in(op, 3));
+        const Type& t4 = m.type(m.in(op, 4));
+        const Type& t5 = m.type(m.in(op, 5));
+        if (!t0.is_dyn() || t0.rank < 1 ||
+            !dyn_or_static_shape_compat(t0, t2) ||
+            !dyn_or_static_shape_compat(t0, t4) || t1.rank < 1 ||
+            t1.elem != t0.elem || !dyn_or_static_shape_compat(t1, t3) ||
+            t5.rank < 1 || t5.elem != Elem::I32)
+          return fail(
+              "AdjAccum::DynScatterAssignPull operand type/rank/shape mismatch",
+              fn_id, r, oi);
+        break;
+      }
+      case AdjMode::DynLoadPull: {
+        if (op.n_in < 4 || op.n_in > 7) return bad_arity("4..7");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        const Type& t2 = m.type(m.in(op, 2));
+        if (!t0.is_dyn() || !dyn_or_static_shape_compat(t0, t1) ||
+            t0.rank != op.n_in - 3 || t2.rank != 0 || t2.elem != t0.elem)
+          return fail("AdjAccum::DynLoadPull base/seed type mismatch", fn_id, r,
+                      oi);
+        for (int k = 3; k < op.n_in; ++k)
+          if (m.type(m.in(op, k)).rank != 0 ||
+              m.type(m.in(op, k)).elem != Elem::I32)
+            return fail("AdjAccum::DynLoadPull index must be I32 scalar", fn_id,
+                        r, oi);
+        break;
+      }
+      case AdjMode::DynStorePull: {
+        if (op.n_in < 3 || op.n_in > 6) return bad_arity("3..6");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        if (t0.rank != 0 || !t1.is_dyn() || t0.elem != t1.elem ||
+            t1.rank != op.n_in - 2)
+          return fail("AdjAccum::DynStorePull operand type/rank mismatch",
+                      fn_id, r, oi);
+        for (int k = 2; k < op.n_in; ++k)
+          if (m.type(m.in(op, k)).rank != 0 ||
+              m.type(m.in(op, k)).elem != Elem::I32)
+            return fail("AdjAccum::DynStorePull index must be I32 scalar",
+                        fn_id, r, oi);
+        break;
+      }
+      case AdjMode::DynSkipIdx: {
+        if (op.n_in < 3 || op.n_in > 6) return bad_arity("3..6");
+        const Type& t0 = m.type(m.in(op, 0));
+        const Type& t1 = m.type(m.in(op, 1));
+        if (!t0.is_dyn() || !dyn_or_static_shape_compat(t0, t1) ||
+            t0.rank != op.n_in - 2)
+          return fail("AdjAccum::DynSkipIdx operand type/rank/shape mismatch",
+                      fn_id, r, oi);
+        for (int k = 2; k < op.n_in; ++k)
+          if (m.type(m.in(op, k)).rank != 0 ||
+              m.type(m.in(op, k)).elem != Elem::I32)
+            return fail("AdjAccum::DynSkipIdx index must be I32 scalar", fn_id,
+                        r, oi);
+        break;
+      }
+      case AdjMode::DynZeroSlot:
+        if (op.n_in < 2 || op.n_in > 5) return bad_arity("2..5");
+        if (!m.type(m.in(op, 0)).is_dyn() ||
+            m.type(m.in(op, 0)).rank != op.n_in - 1)
+          return fail("AdjAccum::DynZeroSlot base type/rank mismatch", fn_id, r,
+                      oi);
+        for (int k = 1; k < op.n_in; ++k)
+          if (m.type(m.in(op, k)).rank != 0 ||
+              m.type(m.in(op, k)).elem != Elem::I32)
+            return fail("AdjAccum::DynZeroSlot index must be I32 scalar", fn_id,
+                        r, oi);
         break;
       case AdjMode::DotRule: {
         if (op.n_in != 7) return bad_arity("7");
@@ -899,9 +1130,31 @@ struct Verifier {
                         m.regions.size(),
                         "op region slice out of regions bounds")))
         return false;
+      if (!op_allows_dyn_operand(op)) {
+        for (int k = 0; k < op.n_in; ++k)
+          if (m.operands[op.first_in + k].v < m.types.size() &&
+              m.types[m.operands[op.first_in + k].v].is_dyn())
+            return failf(fn_id, r, oi,
+                         "non-dynamic op %s cannot consume kDyn ValueId %u",
+                         op_kind_name(op.kind),
+                         u(m.operands[op.first_in + k].v));
+        for (int k = 0; k < op.n_out; ++k)
+          if (m.operands[op.first_out + k].v < m.types.size() &&
+              m.types[m.operands[op.first_out + k].v].is_dyn())
+            return failf(fn_id, r, oi,
+                         "non-dynamic op %s cannot produce kDyn ValueId %u",
+                         op_kind_name(op.kind),
+                         u(m.operands[op.first_out + k].v));
+      }
 
       // Op table stage & arity conformance.
-      if (!op_legal_in(op.kind, sm))
+      const bool dyn_copy_in_core =
+          stage == IrStage::Core && op.kind == OpKind::Copy && op.n_in == 1 &&
+          op.n_out == 1 && m.in(op, 0).valid() &&
+          m.in(op, 0).v < m.types.size() && m.out(op, 0).valid() &&
+          m.out(op, 0).v < m.types.size() &&
+          (m.types[m.in(op, 0).v].is_dyn() || m.types[m.out(op, 0).v].is_dyn());
+      if (!op_legal_in(op.kind, sm) && !dyn_copy_in_core)
         return failf(fn_id, r, oi, "op %s is illegal in stage %s",
                      op_kind_name(op.kind), ir_stage_name(stage));
       const OpTraits& tr = op_traits(op.kind);
@@ -1332,6 +1585,11 @@ struct Verifier {
           if (op.n_in < 1 || !has_adj_cell(f, m.in(op, 0)))
             return fail("AdjZero operand 0 has no valid adjoint cell", fn_id, r,
                         oi);
+          if (m.type(m.in(op, 0)).is_dyn() &&
+              (op.n_in != 1 || (op.law & (kAdjZeroRange | kInsertRun)) != 0))
+            return fail(
+                "partial/indexed/range AdjZero is illegal on dynamic cell",
+                fn_id, r, oi);
           if (op.law & kAdjZeroRange) {
             if (op.n_in != 3 || (op.law & kInsertRun) != 0 ||
                 m.type(m.in(op, 1)).size() != 1 ||
@@ -1348,6 +1606,16 @@ struct Verifier {
           if (op.n_in < 1 || !has_adj_cell(f, m.in(op, 0)))
             return fail("AdjRead operand 0 has no valid adjoint cell", fn_id, r,
                         oi);
+          if (m.type(m.in(op, 0)).is_dyn()) {
+            const Type& at = m.type(m.in(op, 0));
+            if (op.n_in != 1 || op.n_out != 1 ||
+                !m.type(m.out(op, 0)).is_dyn() ||
+                m.type(m.out(op, 0)).rank != at.rank ||
+                m.type(m.out(op, 0)).elem != at.elem)
+              return fail(
+                  "dynamic AdjRead requires n_in=1 and matching dynamic output",
+                  fn_id, r, oi);
+          }
           break;
         case OpKind::AdjAccum: {
           if (!verify_adj_mode(fn_id, f, r, oi, op)) return false;
@@ -1411,6 +1679,195 @@ struct Verifier {
         case OpKind::TapeReadBit:
         case OpKind::TapeReadTrip:
           break;
+        case OpKind::DynAlloc: {
+          if (op.law < 1 || op.law > 4)
+            return fail("DynAlloc rank (law) must be in 1..4", fn_id, r, oi);
+          if (op.aux > static_cast<uint32_t>(DynInitKind::ScalarFill))
+            return fail("DynAlloc invalid DynInitKind (aux)", fn_id, r, oi);
+          const auto init = static_cast<DynInitKind>(op.aux);
+          const int want_in =
+              op.law + (init == DynInitKind::ScalarFill ? 1 : 0);
+          if (op.n_in != want_in || op.n_out != 1)
+            return fail("DynAlloc operand count mismatch", fn_id, r, oi);
+          for (int k = 0; k < static_cast<int>(op.law); ++k) {
+            const Type& dt = m.type(m.in(op, k));
+            if (dt.rank != 0 || dt.elem != Elem::I32)
+              return fail("DynAlloc dim operand must be I32 scalar", fn_id, r,
+                          oi);
+          }
+          const Type& ot = m.type(m.out(op, 0));
+          if (!ot.is_dyn() || ot.rank != op.law)
+            return fail("DynAlloc output must be dynamic with rank == law",
+                        fn_id, r, oi);
+          if (init == DynInitKind::SentinelNaN && ot.elem != Elem::F64)
+            return fail("DynAlloc SentinelNaN requires F64 output", fn_id, r,
+                        oi);
+          if (init == DynInitKind::SentinelIntMin && ot.elem != Elem::I32)
+            return fail("DynAlloc SentinelIntMin requires I32 output", fn_id, r,
+                        oi);
+          if (init == DynInitKind::ScalarFill &&
+              m.type(m.in(op, op.law)).rank != 0)
+            return fail("DynAlloc ScalarFill value must be scalar", fn_id, r,
+                        oi);
+          break;
+        }
+        case OpKind::DynView: {
+          if ((op.n_in != 3 && op.n_in != 5) || op.n_out != 1)
+            return fail("DynView requires 3 or 5 inputs and 1 output", fn_id, r,
+                        oi);
+          if (m.type(m.in(op, 0)).rank < 1)
+            return fail("DynView base must be a container (rank >= 1)", fn_id,
+                        r, oi);
+          for (int k = 1; k < op.n_in; ++k) {
+            const Type& it = m.type(m.in(op, k));
+            if (it.rank != 0 || it.elem != Elem::I32)
+              return fail("DynView offset/extent must be I32 scalar", fn_id, r,
+                          oi);
+          }
+          const Type& bt = m.type(m.in(op, 0));
+          const Type& ot = m.type(m.out(op, 0));
+          const uint8_t want_rank = op.n_in == 5 ? 2 : 1;
+          if (bt.rank < want_rank || !ot.is_dyn() || ot.rank != want_rank ||
+              ot.elem != bt.elem)
+            return fail(
+                "DynView output must be dynamic with matching rank and elem",
+                fn_id, r, oi);
+          break;
+        }
+        case OpKind::DynDim: {
+          if (op.n_in != 1 || op.n_out != 1)
+            return fail("DynDim requires 1 input and 1 output", fn_id, r, oi);
+          const Type& bt = m.type(m.in(op, 0));
+          if (bt.rank < 1 || op.aux >= bt.rank)
+            return fail("DynDim axis (aux) out of range", fn_id, r, oi);
+          const Type& ot = m.type(m.out(op, 0));
+          if (ot.rank != 0 || ot.elem != Elem::I32)
+            return fail("DynDim output must be I32 scalar", fn_id, r, oi);
+          break;
+        }
+        case OpKind::DynLoad: {
+          if (op.n_in < 2 || op.n_in > 5 || op.n_out != 1)
+            return fail("DynLoad operand count invalid", fn_id, r, oi);
+          const Type& bt = m.type(m.in(op, 0));
+          if (!bt.is_dyn() || bt.rank != op.n_in - 1)
+            return fail("DynLoad requires dynamic base with rank == n_in - 1",
+                        fn_id, r, oi);
+          for (int k = 1; k < op.n_in; ++k) {
+            const Type& it = m.type(m.in(op, k));
+            if (it.rank != 0 || it.elem != Elem::I32)
+              return fail("DynLoad index must be I32 scalar", fn_id, r, oi);
+          }
+          const Type& ot = m.type(m.out(op, 0));
+          if (ot.rank != 0 || ot.elem != bt.elem)
+            return fail("DynLoad output must be scalar matching base elem",
+                        fn_id, r, oi);
+          break;
+        }
+        case OpKind::DynStore: {
+          if (op.n_in < 3 || op.n_in > 6 || op.n_out != 1)
+            return fail("DynStore operand count invalid", fn_id, r, oi);
+          const Type& bt = m.type(m.in(op, 0));
+          if (!bt.is_dyn() || bt.rank != op.n_in - 2)
+            return fail("DynStore requires dynamic base with rank == n_in - 2",
+                        fn_id, r, oi);
+          for (int k = 1; k + 1 < op.n_in; ++k) {
+            const Type& it = m.type(m.in(op, k));
+            if (it.rank != 0 || it.elem != Elem::I32)
+              return fail("DynStore index must be I32 scalar", fn_id, r, oi);
+          }
+          if ((op.law & ~(kDynStoreInPlace | kDynStoreSaveOld)) != 0)
+            return fail("DynStore has invalid law flags", fn_id, r, oi);
+          if ((op.law & kDynStoreSaveOld) != 0 &&
+              (stage == IrStage::High || f.multi_sweep))
+            return fail("kDynStoreSaveOld is illegal in High or multi_sweep",
+                        fn_id, r, oi);
+          if ((op.law & kDynStoreInPlace) != 0 &&
+              (stage == IrStage::High || f.multi_sweep))
+            return fail("kDynStoreInPlace is illegal in High or multi_sweep",
+                        fn_id, r, oi);
+          if ((op.law & kDynStoreSaveOld) != 0 &&
+              (op.law & kDynStoreInPlace) == 0)
+            return fail("kDynStoreSaveOld requires kDynStoreInPlace", fn_id, r,
+                        oi);
+          if ((op.law & kDynStoreInPlace) != 0 &&
+              (op.law & kDynStoreSaveOld) == 0 && f.role != FunctionRole::Bwd &&
+              f.role != FunctionRole::FwdBwd)
+            return fail(
+                "forward kDynStoreInPlace without kDynStoreSaveOld is illegal",
+                fn_id, r, oi);
+          const Type& vt = m.type(m.in(op, op.n_in - 1));
+          if (vt.rank != 0 || vt.elem != bt.elem)
+            return fail("DynStore value must be scalar matching base elem",
+                        fn_id, r, oi);
+          const Type& ot = m.type(m.out(op, 0));
+          if (!ot.is_dyn() || ot.rank != bt.rank || ot.elem != bt.elem)
+            return fail("DynStore output must match base dynamic rank and elem",
+                        fn_id, r, oi);
+          break;
+        }
+        case OpKind::DynGather: {
+          if (op.n_in != 2 || op.n_out != 1)
+            return fail("DynGather requires 2 inputs and 1 output", fn_id, r,
+                        oi);
+          const Type& bt = m.type(m.in(op, 0));
+          const Type& it = m.type(m.in(op, 1));
+          if (bt.rank < 1 || it.rank < 1 || it.elem != Elem::I32)
+            return fail("DynGather needs container base and I32 vector indices",
+                        fn_id, r, oi);
+          const Type& ot = m.type(m.out(op, 0));
+          if (!ot.is_dyn() || ot.rank != 1 || ot.elem != bt.elem)
+            return fail(
+                "DynGather output must be dynamic rank-1 matching base elem",
+                fn_id, r, oi);
+          break;
+        }
+        case OpKind::DynScatterAdd:
+        case OpKind::DynScatterAssign: {
+          if (op.n_in != 3 || op.n_out != 1)
+            return fail("DynScatter needs 3 inputs and 1 output", fn_id, r, oi);
+          const Type& bt = m.type(m.in(op, 0));
+          const Type& ot = m.type(m.out(op, 0));
+          const Type& it = m.type(m.in(op, 1));
+          const Type& vt = m.type(m.in(op, 2));
+          if (!bt.is_dyn() || !ot.is_dyn() || bt.rank != ot.rank ||
+              bt.elem != ot.elem)
+            return fail("DynScatter base/out must be matching dynamic types",
+                        fn_id, r, oi);
+          if (it.rank < 1 || it.elem != Elem::I32)
+            return fail("DynScatter index operand must be I32 vector", fn_id, r,
+                        oi);
+          if (vt.rank < 1 || vt.elem != bt.elem)
+            return fail(
+                "DynScatter values must be container matching base elem", fn_id,
+                r, oi);
+          break;
+        }
+        case OpKind::DynMaterialize: {
+          if (op.n_in != 1 || op.n_out != 1)
+            return fail("DynMaterialize requires 1 input and 1 output", fn_id,
+                        r, oi);
+          const Type& st = m.type(m.in(op, 0));
+          const Type& dt = m.type(m.out(op, 0));
+          if (st.is_dyn() || st.rank < 1 || !dt.is_dyn() ||
+              dt.rank != st.rank || dt.elem != st.elem)
+            return fail(
+                "DynMaterialize requires static->dynamic same rank and elem",
+                fn_id, r, oi);
+          break;
+        }
+        case OpKind::DynNarrowToStatic: {
+          if (op.n_in != 1 || op.n_out != 1)
+            return fail("DynNarrowToStatic requires 1 input and 1 output",
+                        fn_id, r, oi);
+          const Type& st = m.type(m.in(op, 0));
+          const Type& dt = m.type(m.out(op, 0));
+          if (!st.is_dyn() || dt.is_dyn() || dt.rank < 1 ||
+              dt.rank != st.rank || dt.elem != st.elem)
+            return fail(
+                "DynNarrowToStatic requires dynamic->static same rank and elem",
+                fn_id, r, oi);
+          break;
+        }
         case OpKind::CustomVjp: {
           // Inputs: aux differentiable arguments, then one primal result
           // per output. The pullback takes one adjoint per output and
@@ -1579,10 +2036,167 @@ struct Verifier {
                        f.role == FunctionRole::Bwd ? &bwd_defs : nullptr))
       return false;
 
+    if (stage != IrStage::High && !verify_dyn_store_inplace(fn_id, f))
+      return false;
+
     if (stage != IrStage::High &&
         (f.role == FunctionRole::Bwd || f.role == FunctionRole::FwdBwd) &&
         f.n_adj_entry >= 0 && f.n_adj_cells > 0) {
       if (!verify_adj_definite_init(fn_id, f)) return false;
+    }
+    return true;
+  }
+
+  // Independently verifies ownership and liveness invariants for every post-AD
+  // DynStore carrying kDynStoreInPlace (forward SaveOld|InPlace or reverse
+  // restore InPlace).
+  STANLI_V_COLD bool verify_dyn_store_inplace(FuncId fn_id, const Function& f) {
+    bool any_inplace = false;
+    std::vector<RegionId> stack;
+    std::vector<uint8_t> vis_reg(m.regions.size(), 0);
+    std::vector<OpId> fn_ops;
+    std::vector<RegionId> op_reg(m.num_ops(), RegionId{});
+    std::vector<uint32_t> op_pos(m.num_ops(), 0);
+    std::vector<OpId> def_op(m.types.size(), OpId{});
+    std::vector<RegionId> def_reg(m.types.size(), RegionId{});
+    auto index_fn = [&](const Function& fx, bool record_ops) {
+      std::vector<RegionId> st;
+      if (fx.body.valid() && fx.body.v < m.regions.size())
+        st.push_back(fx.body);
+      while (!st.empty()) {
+        const RegionId rid = st.back();
+        st.pop_back();
+        if (record_ops) {
+          if (vis_reg[rid.v]) continue;
+          vis_reg[rid.v] = 1;
+        }
+        const auto& ops = m.regions[rid.v].ops;
+        for (uint32_t p = 0; p < ops.size(); ++p) {
+          const OpId oi = ops[p];
+          const Op op = m.op(oi);
+          if (record_ops) {
+            fn_ops.push_back(oi);
+            op_reg[oi.v] = rid;
+            op_pos[oi.v] = p;
+            if (op.kind == OpKind::DynStore && (op.law & kDynStoreInPlace) != 0)
+              any_inplace = true;
+          }
+          for (int k = 0; k < op.n_out; ++k) {
+            const ValueId ov = m.out(op, k);
+            if (ov.valid() && ov.v < def_op.size() &&
+                (record_ops || !def_op[ov.v].valid())) {
+              def_op[ov.v] = oi;
+              def_reg[ov.v] = rid;
+            }
+          }
+          for (int k = 0; k < op.n_regions; ++k) {
+            const RegionId cr = op.region_id(k);
+            if (cr.valid() && cr.v < m.regions.size()) st.push_back(cr);
+          }
+        }
+      }
+    };
+    index_fn(f, true);
+    if (!any_inplace) return true;
+    // Also index non-self functions so Bwd restore DynStores can locate their
+    // matching Fwd DynStore(SaveOld|InPlace) definition.
+    for (uint32_t fi = 0; fi < static_cast<uint32_t>(m.functions.size()); ++fi)
+      if (fi != fn_id.v && m.functions[fi].role == FunctionRole::Fwd)
+        index_fn(m.functions[fi], false);
+
+    // Transitive DynView borrow set across the module.
+    std::vector<uint8_t> borrowed(m.types.size(), 0);
+    std::vector<ValueId> work;
+    for (const Region& reg : m.regions) {
+      for (OpId oi : reg.ops) {
+        const Op op = m.op(oi);
+        if (op.kind == OpKind::DynView && op.n_in >= 1) {
+          const ValueId base = m.in(op, 0);
+          if (base.valid() && base.v < borrowed.size() && !borrowed[base.v]) {
+            borrowed[base.v] = 1;
+            work.push_back(base);
+          }
+        }
+      }
+    }
+    while (!work.empty()) {
+      const ValueId cur = work.back();
+      work.pop_back();
+      const OpId doi = def_op[cur.v];
+      if (!doi.valid()) continue;
+      const Op dop = m.op(doi);
+      if ((dop.kind == OpKind::Copy || dop.kind == OpKind::Insert ||
+           dop.kind == OpKind::DynStore || dop.kind == OpKind::DynView) &&
+          dop.n_in >= 1) {
+        const ValueId src = m.in(dop, 0);
+        if (src.valid() && src.v < borrowed.size() && !borrowed[src.v]) {
+          borrowed[src.v] = 1;
+          work.push_back(src);
+        }
+      }
+    }
+
+    auto is_owning_dyn_def = [](OpKind k) {
+      return k == OpKind::DynAlloc || k == OpKind::DynMaterialize ||
+             k == OpKind::DynStore || k == OpKind::DynGather ||
+             k == OpKind::DynScatterAdd || k == OpKind::DynScatterAssign;
+    };
+
+    for (OpId oi : fn_ops) {
+      const Op op = m.op(oi);
+      if (op.kind != OpKind::DynStore || (op.law & kDynStoreInPlace) == 0)
+        continue;
+      const RegionId r = op_reg[oi.v];
+      const ValueId x = m.in(op, 0);
+      if (borrowed[x.v])
+        return fail(
+            "kDynStoreInPlace mutates transitively borrowed DynView base",
+            fn_id, r, oi);
+      const OpId doi = def_op[x.v];
+      if (!doi.valid())
+        return fail("kDynStoreInPlace base has no owning defining op", fn_id, r,
+                    oi);
+      const Op dop = m.op(doi);
+      if ((op.law & kDynStoreSaveOld) != 0) {
+        if (!is_owning_dyn_def(dop.kind) || def_reg[x.v] != r)
+          return fail(
+              "kDynStoreInPlace|SaveOld base must be defined in same region by "
+              "an owning dynamic op",
+              fn_id, r, oi);
+        for (OpId uoi : fn_ops) {
+          if (uoi == oi) continue;
+          const Op uop = m.op(uoi);
+          for (int k = 0; k < uop.n_in; ++k) {
+            if (m.in(uop, k) != x) continue;
+            if (is_cell_operand(uop, k) || is_unused_primal_operand(m, uop, k))
+              continue;
+            if (op_reg[uoi.v] != r || op_pos[uoi.v] >= op_pos[oi.v])
+              return fail(
+                  "kDynStoreInPlace|SaveOld mutates base with later/external "
+                  "primal use",
+                  fn_id, r, oi);
+          }
+        }
+      } else {
+        if (dop.kind != OpKind::DynStore || (dop.law & kDynStoreInPlace) == 0)
+          return fail(
+              "restore kDynStoreInPlace base must come from a "
+              "DynStore(InPlace)",
+              fn_id, r, oi);
+        for (OpId uoi : fn_ops) {
+          if (uoi == oi || op_reg[uoi.v] != r || op_pos[uoi.v] <= op_pos[oi.v])
+            continue;
+          const Op uop = m.op(uoi);
+          for (int k = 0; k < uop.n_in; ++k) {
+            if (m.in(uop, k) != x) continue;
+            if (is_cell_operand(uop, k) || is_unused_primal_operand(m, uop, k))
+              continue;
+            return fail(
+                "restore kDynStoreInPlace mutates base with later primal use",
+                fn_id, r, oi);
+          }
+        }
+      }
     }
     return true;
   }
@@ -1622,7 +2236,16 @@ struct Verifier {
   }
 
   struct TapeEv {
-    enum Kind : uint8_t { F64, Bit, Trip, If, For, While } kind;
+    enum Kind : uint8_t {
+      F64,
+      DynVal,
+      DynScratch,
+      Bit,
+      Trip,
+      If,
+      For,
+      While
+    } kind;
     int64_t f64_len = 0;
     bool has_flag = false;  // kIfPushBit on If; kLoopPushTrip on For/While.
     std::vector<TapeEv> a;
@@ -1660,7 +2283,8 @@ struct Verifier {
     const int n = is_out ? op.n_out : op.n_in;
     for (int k = 0; k < n; ++k) {
       const ValueId v = is_out ? m.out(op, k) : m.in(op, k);
-      if (v.valid() && v.v < m.types.size()) total += m.types[v.v].size();
+      if (v.valid() && v.v < m.types.size())
+        total += m.types[v.v].storage_doubles();
     }
     return total;
   }
@@ -1694,20 +2318,62 @@ struct Verifier {
     for (OpId oi : m.regions[r.v].ops) {
       const Op op = m.op(oi);
       const OpKind k = op.kind;
+      auto emit_f64_operands = [&](bool is_out, std::vector<TapeEv>& dst) {
+        const int n = is_out ? op.n_out : op.n_in;
+        for (int idx = 0; idx < n; ++idx) {
+          // TapePopF64 / TapeReadF64 pop outputs in reverse (LIFO) order.
+          const int j = is_out ? (n - 1 - idx) : idx;
+          const ValueId v = is_out ? m.out(op, j) : m.in(op, j);
+          if (!v.valid() || v.v >= m.types.size()) continue;
+          const Type& t = m.types[v.v];
+          if (t.is_dyn()) {
+            const int64_t tag = (static_cast<int64_t>(t.rank) << 8) |
+                                static_cast<int64_t>(t.elem);
+            append_tape_ev(dst, {TapeEv::DynVal, tag});
+          } else {
+            append_tape_ev(dst, {TapeEv::F64, t.size()});
+          }
+        }
+      };
+      auto kernel_dyn_scratch_tag = [&](const Op& kop) -> int64_t {
+        if (kop.aux >= m.sites.size()) return -1;
+        bool has_dyn = false;
+        for (int j = 0; j < kop.n_in; ++j)
+          if (m.types[m.in(kop, j).v].is_dyn()) has_dyn = true;
+        for (int j = 0; j < kop.n_out; ++j)
+          if (m.types[m.out(kop, j).v].is_dyn()) has_dyn = true;
+        if (!has_dyn) return -1;
+        const DynKernelSpec* ds = dyn_kernel_spec(m.sites[kop.aux].opcode);
+        return (ds && ds->may_use_scratch)
+                   ? static_cast<int64_t>(m.sites[kop.aux].opcode)
+                   : -1;
+      };
       if (const int tk_i = tape_op_kind(k, is_push); tk_i >= 0) {
         const auto tk = static_cast<TapeEv::Kind>(tk_i);
-        append_tape_ev(
-            out, {tk, tk == TapeEv::F64 ? sum_tape_operands(op, !is_push) : 0});
+        if (tk == TapeEv::F64)
+          emit_f64_operands(!is_push, out);
+        else
+          append_tape_ev(out, {tk, 0});
       } else if (k == OpKind::Insert) {
         if (is_push && (op.law & kInsertSaveOld))
           append_tape_ev(out, {TapeEv::F64, insert_save_len(op)});
+      } else if (k == OpKind::DynStore) {
+        if (is_push && (op.law & kDynStoreSaveOld))
+          append_tape_ev(out, {TapeEv::F64, 1});
       } else if (k == OpKind::CallKernel) {
         const bool match =
             is_push ? op.sub ==
                           static_cast<uint16_t>(KernelCall::ForwardSaveScratch)
                     : is_backward_kernel_call(op.sub);
-        const int64_t sl = match ? kernel_scratch_len(op) : 0;
-        if (sl > 0) append_tape_ev(out, {TapeEv::F64, sl});
+        if (match) {
+          const int64_t dtag = kernel_dyn_scratch_tag(op);
+          if (dtag >= 0) {
+            append_tape_ev(out, {TapeEv::DynScratch, dtag});
+          } else {
+            const int64_t sl = kernel_scratch_len(op);
+            if (sl > 0) append_tape_ev(out, {TapeEv::F64, sl});
+          }
+        }
       } else if (k == OpKind::If || k == OpKind::For || k == OpKind::While) {
         const bool push_flag =
             is_push && ((k == OpKind::If ? op.law & kIfPushBit
@@ -1785,6 +2451,20 @@ struct Verifier {
         case TapeEv::Bit:
           out += "Bit";
           break;
+        case TapeEv::DynVal: {
+          char buf[40];
+          std::snprintf(buf, sizeof buf, "DynVal(r=%lld,e=%lld)",
+                        ll(s[i].f64_len >> 8), ll(s[i].f64_len & 0xFF));
+          out += buf;
+          break;
+        }
+        case TapeEv::DynScratch: {
+          char buf[40];
+          std::snprintf(buf, sizeof buf, "DynScratch(op=%lld)",
+                        ll(s[i].f64_len));
+          out += buf;
+          break;
+        }
         case TapeEv::Trip:
           out += "Trip";
           break;
@@ -1840,6 +2520,17 @@ struct Verifier {
                         "tape f64 length mismatch at position %zu (pushed "
                         "%lld, popped %lld)",
                         i, ll(a[i].f64_len), ll(b[i].f64_len));
+      if (a[i].kind == TapeEv::DynVal && a[i].f64_len != b[i].f64_len)
+        return set_whyf(why,
+                        "tape DynVal type tag mismatch at position %zu "
+                        "(pushed r=%lld e=%lld, popped r=%lld e=%lld)",
+                        i, ll(a[i].f64_len >> 8), ll(a[i].f64_len & 0xFF),
+                        ll(b[i].f64_len >> 8), ll(b[i].f64_len & 0xFF));
+      if (a[i].kind == TapeEv::DynScratch && a[i].f64_len != b[i].f64_len)
+        return set_whyf(why,
+                        "tape DynScratch opcode mismatch at position %zu "
+                        "(pushed %lld, popped %lld)",
+                        i, ll(a[i].f64_len), ll(b[i].f64_len));
       if (!tape_streams_equal(a[i].a, b[i].a, why) ||
           !tape_streams_equal(a[i].b, b[i].b, why)) {
         return false;
@@ -1854,7 +2545,11 @@ struct Verifier {
       const std::vector<TapeEv>& src, TapeEv::Kind chan) {
     std::vector<TapeEv> out;
     for (const TapeEv& ev : src) {
-      if (ev.kind == chan) {
+      const bool keep_ev =
+          (ev.kind == chan) ||
+          (chan == TapeEv::F64 &&
+           (ev.kind == TapeEv::DynVal || ev.kind == TapeEv::DynScratch));
+      if (keep_ev) {
         append_tape_ev(out, ev);
       } else if (ev.kind == TapeEv::If || ev.kind == TapeEv::For ||
                  ev.kind == TapeEv::While) {
@@ -1977,31 +2672,93 @@ struct Verifier {
     for (OpId oi : m.regions[r.v].ops) {
       const Op op = m.op(oi);
       const OpKind k = op.kind;
+      auto pop_exact = [&](TapeEv::Kind want, int64_t tag,
+                           const char* label) -> bool {
+        if (!stack.empty() && stack.back().kind == TapeEv::While)
+          unpack_while_top(stack);
+        if (stack.empty() || stack.back().kind != want ||
+            stack.back().f64_len != tag) {
+          set_whyf(why, "tape %s mismatch", label);
+          return false;
+        }
+        stack.pop_back();
+        return true;
+      };
+      auto kernel_dyn_scratch_tag = [&](const Op& kop) -> int64_t {
+        if (kop.aux >= m.sites.size()) return -1;
+        bool has_dyn = false;
+        for (int j = 0; j < kop.n_in; ++j)
+          if (m.types[m.in(kop, j).v].is_dyn()) has_dyn = true;
+        for (int j = 0; j < kop.n_out; ++j)
+          if (m.types[m.out(kop, j).v].is_dyn()) has_dyn = true;
+        if (!has_dyn) return -1;
+        const DynKernelSpec* ds = dyn_kernel_spec(m.sites[kop.aux].opcode);
+        return (ds && ds->may_use_scratch)
+                   ? static_cast<int64_t>(m.sites[kop.aux].opcode)
+                   : -1;
+      };
       if (k == OpKind::TapePushF64) {
-        if (chan == TapeEv::F64)
-          append_tape_ev(stack, {TapeEv::F64, sum_tape_operands(op, false)});
+        if (chan == TapeEv::F64) {
+          for (int j = 0; j < op.n_in; ++j) {
+            const ValueId v = m.in(op, j);
+            if (!v.valid() || v.v >= m.types.size()) continue;
+            const Type& t = m.types[v.v];
+            if (t.is_dyn())
+              append_tape_ev(
+                  stack, {TapeEv::DynVal, (static_cast<int64_t>(t.rank) << 8) |
+                                              static_cast<int64_t>(t.elem)});
+            else
+              append_tape_ev(stack, {TapeEv::F64, t.size()});
+          }
+        }
       } else if (k == OpKind::TapePushBit || k == OpKind::TapePushTrip) {
         const auto tk = static_cast<TapeEv::Kind>(tape_op_kind(k, true));
         if (chan == tk) append_tape_ev(stack, {tk});
       } else if (k == OpKind::Insert) {
         if (chan == TapeEv::F64 && (op.law & kInsertSaveOld))
           append_tape_ev(stack, {TapeEv::F64, insert_save_len(op)});
+      } else if (k == OpKind::DynStore) {
+        if (chan == TapeEv::F64 && (op.law & kDynStoreSaveOld))
+          append_tape_ev(stack, {TapeEv::F64, 1});
       } else if (k == OpKind::TapePopF64 || k == OpKind::TapeReadF64) {
-        if (chan == TapeEv::F64 &&
-            !pop_tape_f64(stack, sum_tape_operands(op, true), why))
-          return false;
+        if (chan == TapeEv::F64) {
+          for (int j = op.n_out - 1; j >= 0; --j) {
+            const ValueId v = m.out(op, j);
+            if (!v.valid() || v.v >= m.types.size()) continue;
+            const Type& t = m.types[v.v];
+            if (t.is_dyn()) {
+              if (!pop_exact(TapeEv::DynVal,
+                             (static_cast<int64_t>(t.rank) << 8) |
+                                 static_cast<int64_t>(t.elem),
+                             "DynVal"))
+                return false;
+            } else if (t.size() > 0 && !pop_tape_f64(stack, t.size(), why)) {
+              return false;
+            }
+          }
+        }
       } else if (const int tk_i = tape_op_kind(k, false); tk_i >= 0) {
         const auto tk = static_cast<TapeEv::Kind>(tk_i);
         if (chan == tk && !pop_tape_kind(stack, tk, tape_channel_name(tk), why))
           return false;
       } else if (k == OpKind::CallKernel) {
-        const int64_t sl = chan == TapeEv::F64 ? kernel_scratch_len(op) : 0;
-        if (sl <= 0) continue;
-        if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch))
-          append_tape_ev(stack, {TapeEv::F64, sl});
-        else if (is_backward_kernel_call(op.sub) &&
-                 !pop_tape_f64(stack, sl, why))
-          return false;
+        if (chan != TapeEv::F64) continue;
+        const int64_t dtag = kernel_dyn_scratch_tag(op);
+        if (dtag >= 0) {
+          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch))
+            append_tape_ev(stack, {TapeEv::DynScratch, dtag});
+          else if (is_backward_kernel_call(op.sub) &&
+                   !pop_exact(TapeEv::DynScratch, dtag, "DynScratch"))
+            return false;
+        } else {
+          const int64_t sl = kernel_scratch_len(op);
+          if (sl <= 0) continue;
+          if (op.sub == static_cast<uint16_t>(KernelCall::ForwardSaveScratch))
+            append_tape_ev(stack, {TapeEv::F64, sl});
+          else if (is_backward_kernel_call(op.sub) &&
+                   !pop_tape_f64(stack, sl, why))
+            return false;
+        }
       } else if (k == OpKind::If) {
         const bool push_bit =
             (chan == TapeEv::Bit) && ((op.law & kIfPushBit) != 0);
@@ -2180,7 +2937,7 @@ struct Verifier {
       roots.reserve(nv);
       for (size_t id = 0; id < nv; ++id) {
         const int64_t off = m.val_offset[id];
-        const int64_t sz = m.types[id].size();
+        const int64_t sz = m.types[id].storage_doubles();
         if (off < 0 || sz < 0 || off > m.n_vals || sz > m.n_vals - off)
           return v.failf({}, {}, {},
                          "val_offset[%zu] range [%lld, +%lld) exceeds n_vals "
@@ -2218,13 +2975,13 @@ struct Verifier {
       root_head.assign(nv + 1, 0);
       if (all_root_spans_disjoint) {
         for (size_t id = 0; id < nv; ++id) {
-          if (m.types[id].size() > 0) ++root_head[root[id] + 1];
+          if (m.types[id].storage_doubles() > 0) ++root_head[root[id] + 1];
         }
         for (size_t r = 0; r < nv; ++r) root_head[r + 1] += root_head[r];
         root_members.resize(root_head[nv]);
         std::vector<uint32_t> cur = root_head;
         for (size_t id = 0; id < nv; ++id) {
-          if (m.types[id].size() > 0)
+          if (m.types[id].storage_doubles() > 0)
             root_members[cur[root[id]]++] = static_cast<uint32_t>(id);
         }
       }
@@ -2232,8 +2989,8 @@ struct Verifier {
     }
 
     bool overlaps(ValueId a, ValueId b) const {
-      const int64_t la = m.types[a.v].size();
-      const int64_t lb = m.types[b.v].size();
+      const int64_t la = m.types[a.v].storage_doubles();
+      const int64_t lb = m.types[b.v].storage_doubles();
       if (la <= 0 || lb <= 0) return false;
       return adj_offsets_overlap(m.val_offset[a.v], la, m.val_offset[b.v], lb);
     }
@@ -2350,18 +3107,17 @@ struct Verifier {
 
     STANLI_V_COLD bool check_def_vs_live(FuncId fn_id, RegionId r, OpId oi,
                                          const Op* op, ValueId def) {
-      if (m.types[def.v].size() <= 0) return true;
+      if (m.types[def.v].storage_doubles() <= 0) return true;
       const int64_t def_off = m.val_offset[def.v];
-      // CheckIndex intentionally shares storage with its input (identity
-      // check, no mutation). Same-offset CheckIndex alias pairs are valid.
-      const bool is_check_alias =
-          op && op->kind == OpKind::CheckIndex && op->n_in == 1 &&
-          op->n_out == 1 && m.val_offset[m.in(*op, 0).v] == def_off &&
-          m.types[m.in(*op, 0).v].size() == m.types[def.v].size();
+      const bool is_check_alias = op && op->kind == OpKind::CheckIndex &&
+                                  op->n_in == 1 && op->n_out == 1 &&
+                                  m.val_offset[m.in(*op, 0).v] == def_off &&
+                                  m.types[m.in(*op, 0).v].storage_doubles() ==
+                                      m.types[def.v].storage_doubles();
       auto check_candidate = [&](uint32_t lv) -> bool {
         if (lv == def.v) return true;
         if (is_check_alias && m.val_offset[lv] == def_off &&
-            m.types[lv].size() == m.types[def.v].size()) {
+            m.types[lv].storage_doubles() == m.types[def.v].storage_doubles()) {
           return true;
         }
         if (overlaps(def, ValueId{lv})) {

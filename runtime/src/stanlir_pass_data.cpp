@@ -289,6 +289,7 @@ void replace_region_ops_at(vector<OpId>& rops, size_t emit_pos,
 
 void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
                             PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   // Repeated terms of one region.
   vector<RegionId> regions;
   walk_regions(m, m.functions[fn_idx].body,
@@ -327,6 +328,7 @@ void pass_split_target_sums(Module& m, uint32_t fn_idx, const PassOptions&,
 }
 
 int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return 0;
   const RegionId body = m.functions[fn_idx].body;
   const FnInfo I = analyze(m, fn_idx);
   // The density call that defines a TargetAdd's term, when the term is a
@@ -478,6 +480,7 @@ int pass_sum_density_runs(Module& m, uint32_t fn_idx, PassStats* stats) {
 
 void pass_fuse_gp_diagonal_updates(Module& m, uint32_t fn_idx,
                                    PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   const FnInfo I = analyze(m, fn_idx);
   vector<uint8_t> drop(m.num_ops(), 0);
   // op -> ops to emit in its place (the fused kernel, maybe a constant).

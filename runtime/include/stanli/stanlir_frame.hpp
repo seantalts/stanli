@@ -136,6 +136,9 @@ struct IrFrame {
   // When nonzero, AdjZero(kAdjZeroPrefix) skips zeroing adj_[0..aux) because
   // the caller (OP_PAR_FOR serial chunk loop) already cleared the prefix.
   int32_t skip_adj_zero_prefix = 0;
+  // Per-runner non-copyable pool of growable 64B-aligned home buffers for
+  // dynamic container (DynBuf) primal storage roots and adjoint cells.
+  DynStoragePool* dyn_pool = nullptr;
 };
 
 static_assert(std::is_standard_layout<TapeArena>::value,

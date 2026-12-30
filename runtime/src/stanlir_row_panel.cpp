@@ -917,7 +917,9 @@ bool apply_plan(Module& m, uint32_t fn_idx, const FnInfo& I,
 
 int pass_detail_row_panel_tile(Module& m, uint32_t fn_idx) {
   if (fn_idx >= m.functions.size()) return 0;
-  if (m.functions[fn_idx].role != FunctionRole::LogProb) return 0;
+  if (m.functions[fn_idx].role != FunctionRole::LogProb ||
+      has_dyn_types(m, fn_idx))
+    return 0;
   int tiled = 0;
   for (int round = 0; round < 16; ++round) {
     const pass_detail::FnInfo I =

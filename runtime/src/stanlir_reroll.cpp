@@ -916,6 +916,16 @@ class Reroller {
         case OpKind::CheckIndex:
         case OpKind::DotRun:
         case OpKind::CustomVjp:
+        case OpKind::DynAlloc:
+        case OpKind::DynView:
+        case OpKind::DynDim:
+        case OpKind::DynLoad:
+        case OpKind::DynStore:
+        case OpKind::DynGather:
+        case OpKind::DynScatterAdd:
+        case OpKind::DynScatterAssign:
+        case OpKind::DynMaterialize:
+        case OpKind::DynNarrowToStatic:
         case OpKind::Count_:
           itself();
           break;
@@ -1782,7 +1792,7 @@ class Reroller {
 }  // namespace
 
 int pass_reroll_densities(Module& m, uint32_t fn_idx) {
-  if (!m.functions[fn_idx].body.valid()) return 0;
+  if (!m.functions[fn_idx].body.valid() || has_dyn_types(m, fn_idx)) return 0;
   Reroller r(m, fn_idx);
   const int runs = r.run();
   if (runs) pass_dce_and_cleanup(m, fn_idx);

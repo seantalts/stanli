@@ -195,9 +195,14 @@ void lower_to_core(Module& m) {
       visited_op[oi.v] = 1;
       const Op op = m.op(oi);
       if (op.kind == OpKind::Copy) {
-        Op repl = op;
-        repl.kind = OpKind::Reshape;
-        m.replace_op(oi, repl);
+        const bool is_dyn_copy =
+            (op.n_in > 0 && m.type(m.in(op, 0)).is_dyn()) ||
+            (op.n_out > 0 && m.type(m.out(op, 0)).is_dyn());
+        if (!is_dyn_copy) {
+          Op repl = op;
+          repl.kind = OpKind::Reshape;
+          m.replace_op(oi, repl);
+        }
       } else if (op.kind == OpKind::Reduce) {
         if (op.n_in < 1 || op.n_out < 1)
           throw std::logic_error("StanLIR: Reduce needs 1 input and 1 output");
@@ -266,7 +271,7 @@ std::vector<int64_t> compute_adj_cell_lengths(const Module& m,
   for (size_t v = 0; v < f.val_to_adj_cell.size() && v < m.types.size(); ++v) {
     const uint32_t c = f.val_to_adj_cell[v];
     if (c != kNone && c < f.n_adj_cells)
-      cell_len[c] = std::max(cell_len[c], m.types[v].size());
+      cell_len[c] = std::max(cell_len[c], m.types[v].storage_doubles());
   }
   // Compensation cells have no ValueId in val_to_adj_cell; their length equals
   // their partner cell's length.
@@ -285,8 +290,14 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
   auto valid_val = [&](ValueId v) -> bool {
     return v.valid() && v.v < m.types.size();
   };
+  auto is_dyn_val = [&](ValueId v) -> bool {
+    return valid_val(v) && m.types[v.v].is_dyn();
+  };
   auto val_len = [&](ValueId v) -> int64_t {
-    return valid_val(v) ? m.types[v.v].size() : -1;
+    return (valid_val(v) && !m.types[v.v].is_dyn()) ? m.types[v.v].size() : -1;
+  };
+  auto cell_len_of = [&](ValueId v) -> int64_t {
+    return valid_val(v) ? m.types[v.v].storage_doubles() : -1;
   };
   auto cell_of = [&](ValueId v) -> uint32_t {
     if (!v.valid() || v.v >= f.val_to_adj_cell.size()) return kNone;
@@ -330,7 +341,7 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
       const uint32_t c = cell_of(dst);
       if (c != kNone) {
         if (op.n_in == 1 && (op.law & kInsertRun) == 0) {
-          eff.writes.push_back({c, val_len(dst)});
+          eff.writes.push_back({c, cell_len_of(dst)});
           eff.unconditional_overwrite = true;
           eff.can_overwrite =
               (op.flags & kCompensated) == 0 && distinct_full_writes();
@@ -376,18 +387,36 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
       case AdjMode::Assign:
         eff.unconditional_overwrite = true;
         if (op.n_in >= 2) {
-          const int64_t ld = val_len(m.in(op, 0));
-          mode_ok = ld > 0 && ld == val_len(m.in(op, 1));
-          write_val(m.in(op, 0), mode_ok ? ld : 0);
+          const ValueId dst = m.in(op, 0), src = m.in(op, 1);
+          if (is_dyn_val(dst) && is_dyn_val(src)) {
+            const int64_t ld = cell_len_of(dst);
+            mode_ok = ld > 0 && ld == cell_len_of(src);
+            write_val(dst, mode_ok ? ld : 0);
+          } else if (!is_dyn_val(dst) && !is_dyn_val(src)) {
+            const int64_t ld = val_len(dst);
+            mode_ok = ld > 0 && ld == val_len(src);
+            write_val(dst, mode_ok ? ld : 0);
+          } else {
+            write_val(dst, 0);
+          }
         } else if (op.n_in >= 1) {
           write_val(m.in(op, 0), 0);
         }
         break;
       case AdjMode::Whole:
         if (op.n_in >= 2) {
-          const int64_t ld = val_len(m.in(op, 0)), ls = val_len(m.in(op, 1));
-          mode_ok = ld > 0 && ls > 0 && (ld == ls || ld == 1 || ls == 1);
-          write_val(m.in(op, 0), mode_ok ? ld : 0);
+          const ValueId dst = m.in(op, 0), src = m.in(op, 1);
+          if (is_dyn_val(dst) && is_dyn_val(src)) {
+            const int64_t ld = cell_len_of(dst);
+            mode_ok = ld > 0 && ld == cell_len_of(src);
+            write_val(dst, mode_ok ? ld : 0);
+          } else if (!is_dyn_val(dst) && !is_dyn_val(src)) {
+            const int64_t ld = val_len(dst), ls = val_len(src);
+            mode_ok = ld > 0 && ls > 0 && (ld == ls || ld == 1 || ls == 1);
+            write_val(dst, mode_ok ? ld : 0);
+          } else {
+            write_val(dst, 0);
+          }
         }
         break;
       case AdjMode::Slice:
@@ -424,6 +453,15 @@ AdjOpEffects decode_adj_op_effects(const Module& m, const Function& f,
       case AdjMode::InsertPull:
       case AdjMode::SelectRoute:
       case AdjMode::ReduceRule:
+      case AdjMode::DynFillPull:
+      case AdjMode::DynViewPull:
+      case AdjMode::DynLoadPull:
+      case AdjMode::DynStorePull:
+      case AdjMode::DynSkipIdx:
+      case AdjMode::DynGatherPull:
+      case AdjMode::DynScatterAddPull:
+      case AdjMode::DynScatterAssignPull:
+      case AdjMode::DynZeroSlot:
       case AdjMode::DotRule:
       case AdjMode::Count_:
         for (int k = 0; k < op.n_in; ++k)

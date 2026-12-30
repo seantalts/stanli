@@ -164,6 +164,8 @@ class SiteStorage {
   void reset_state_stacks() noexcept;
   // Rewinds every per-site state stack read cursor for a multi-sweep backward.
   void rewind_state_stacks() noexcept;
+  size_t dyn_pool_bytes() const noexcept { return dyn_pool_.bytes_allocated(); }
+  size_t dyn_pool_slots() const noexcept { return dyn_pool_.slot_count(); }
 
  private:
   std::vector<KernelCtx> ctxs_;
@@ -171,6 +173,7 @@ class SiteStorage {
   std::vector<KernelState*> state_ptrs_;
   std::vector<KernelStateStack> state_stacks_;
   ScratchArena scratch_;
+  DynStoragePool dyn_pool_;
   FrameOpCache op_cache_;
 };
 
@@ -230,6 +233,9 @@ class InterpRunner {
   // Parameter cell lengths in parameter order (used to validate direct
   // chunk accumulation bindings once at state construction).
   std::vector<int64_t> param_lengths() const;
+  // Dynamic container home-buffer pool telemetry (for lifetime/RSS tests).
+  size_t dyn_pool_bytes() const noexcept { return sites_.dyn_pool_bytes(); }
+  size_t dyn_pool_slots() const noexcept { return sites_.dyn_pool_slots(); }
   // log_prob<double>: the plain function, values only.
   double forward_double(const double* params, WaRng* rng = nullptr);
   void write_array(const double* params, double* out, WaRng* rng = nullptr);
@@ -317,6 +323,7 @@ class InterpRunner {
   AdResult ad_;
   uint32_t lp_fn_;
   uint32_t wa_fn_;
+  bool wa_has_dyn_ = false;
   // Allocated with std::calloc so dead tail roots stay on untouched demand-zero
   // pages until written (avoids faulting/zeroing unused value slots).
   std::unique_ptr<double[], FreeDeleter> vals_;

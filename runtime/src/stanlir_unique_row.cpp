@@ -873,7 +873,9 @@ class UniqueRows {
 }  // namespace
 
 int pass_unique_rows(Module& m, uint32_t fn_idx, UniqueRowStats* stats) {
-  if (m.functions.at(fn_idx).role != FunctionRole::LogProb) return 0;
+  if (m.functions.at(fn_idx).role != FunctionRole::LogProb ||
+      has_dyn_types(m, fn_idx))
+    return 0;
   UniqueRowStats local;
   return UniqueRows(m, fn_idx).run(stats ? stats : &local);
 }

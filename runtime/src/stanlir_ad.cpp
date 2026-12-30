@@ -533,6 +533,7 @@ void layout_values(Module& m) {
         continue;
       const ValueId in = m.in(op, 0), out = m.out(op, 0);
       if (m.storage_of[out.v] != out.v || is_const[in.v] ||
+          m.types[out.v].is_dyn() || m.types[in.v].is_dyn() ||
           m.types[out.v].size() != m.types[in.v].size())
         continue;
       const uint32_t root = storage_root(m, in.v);
@@ -578,7 +579,7 @@ void layout_values(Module& m) {
   for (uint8_t want : {uint8_t{2}, uint8_t{1}, uint8_t{0}}) {
     for (size_t v = 0; v < nv; ++v)
       if (storage_root(m, (uint32_t)v) == v && root_tier[v] == want) {
-        const int64_t size = m.types[v].size();
+        const int64_t size = m.types[v].storage_doubles();
         if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
         m.val_offset[v] = n;
         n += size;
@@ -1183,7 +1184,7 @@ bool block_safe_fused_body(const Module& m, RegionId r);
 class ReverseAd {
  public:
   ReverseAd(Module& m, uint32_t fn_idx, AdOptions opt)
-      : m_(m), fn_idx_(fn_idx), opt_(opt), b_(m) {}
+      : m_(m), fn_idx_(fn_idx), opt_(opt), b_(m), has_dyn_(has_dyn_ir(m)) {}
 
   AdResult run();
 
@@ -1508,6 +1509,7 @@ class ReverseAd {
   uint32_t fn_idx_;
   AdOptions opt_;
   Builder b_;
+  const bool has_dyn_;
   FnInfo info_;
   std::vector<OpId> overwriter_;  // value -> in-place Insert
   std::vector<uint8_t> in_place_, save_old_, scratch_push_, push_flag_;
@@ -1567,11 +1569,12 @@ bool ReverseAd::many(AdjMode mode, const std::vector<ValueId>& ins, int k) {
   const int seed = adj_seed_index(mode);
   if (seed < 0) return false;
   const ValueId dst = ins[(size_t)k];
+  if (m_.type(ins[(size_t)seed]).is_dyn()) return false;
   const int64_t terms = m_.type(ins[(size_t)seed]).size();
   if (terms < kFoldMinTerms) return false;
   // One element gets every term (a scatter's targets are its own business
   // unless the cell has one element).
-  if (m_.type(dst).size() != 1) return false;
+  if (m_.type(dst).is_dyn() || m_.type(dst).size() != 1) return false;
   return enqueue_pending(dst);
 }
 
@@ -1744,7 +1747,7 @@ int64_t ReverseAd::per_trip_terms(AdjMode mode, const std::vector<ValueId>& ins,
     if (law & kGatherRun) return 1;
     return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());
   }
-  if (m_.type(dst).size() == 1)
+  if (!m_.type(dst).is_dyn() && m_.type(dst).size() == 1)
     return std::max<int64_t>(1, m_.type(ins[(size_t)seed]).size());
   return 1;
 }
@@ -1778,8 +1781,9 @@ bool ReverseAd::fold(ValueId v, int64_t per_trip) {
       fn.role != FunctionRole::Callback && info_.def_op[v.v].valid() &&
       (m_.op(info_.def_op[v.v]).flags & kRequiresCompensatedAdjoint) != 0;
   if (!req_comp &&
-      !folds_compensated(fn.role, terms, m_.type(v).size(),
-                         inside(info_.def_region[v.v], loops_.front().body)))
+      (m_.type(v).is_dyn() ||
+       !folds_compensated(fn.role, terms, m_.type(v).size(),
+                          inside(info_.def_region[v.v], loops_.front().body))))
     return false;
   comp_value(v);
   // Added to the cell after the outermost open loop that v is outside of: the
@@ -1811,15 +1815,59 @@ bool ReverseAd::reads(const Op& op, uint8_t mask) const {
 void ReverseAd::plan_in_place() {
   const Function& fn = m_.functions[fn_idx_];
   const std::vector<uint8_t> pinned = mark_pinned(m_.types.size(), fn);
+  std::vector<uint8_t> borrowed(m_.types.size(), 0);
+  if (has_dyn_) {
+    std::vector<ValueId> work;
+    for (OpId oi : info_.ops) {
+      const Op op = m_.op(oi);
+      if (op.kind == OpKind::DynView && op.n_in >= 1) {
+        const ValueId base = m_.in(op, 0);
+        if (!borrowed[base.v]) {
+          borrowed[base.v] = 1;
+          work.push_back(base);
+        }
+      }
+    }
+    while (!work.empty()) {
+      const ValueId cur = work.back();
+      work.pop_back();
+      const OpId d = info_.def_op[cur.v];
+      if (!d.valid()) continue;
+      const Op dop = m_.op(d);
+      if ((dop.kind == OpKind::Copy || dop.kind == OpKind::Insert ||
+           dop.kind == OpKind::DynStore || dop.kind == OpKind::DynView) &&
+          dop.n_in >= 1) {
+        const ValueId src = m_.in(dop, 0);
+        if (!borrowed[src.v]) {
+          borrowed[src.v] = 1;
+          work.push_back(src);
+        }
+      }
+    }
+  }
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
-    if (op.kind != OpKind::Insert) continue;
+    if (op.kind != OpKind::Insert && op.kind != OpKind::DynStore) continue;
+    // multi_sweep replays backward without resetting forward buffers; keep
+    // DynStore copy-on-write so reverse sweeps never mutate live primals.
+    if (op.kind == OpKind::DynStore && opt_.multi_sweep) continue;
     const ValueId x = m_.in(op, 0), y = m_.out(op);
     const RegionId r = info_.op_region[oi.v];
     if (info_.in_pullback[r.v]) continue;
-    if (pinned[x.v] || info_.def_region[x.v] != r || overwriter_[x.v].valid() ||
-        m_.type(x).size() != m_.type(y).size())
+    if (pinned[x.v] || borrowed[x.v] || info_.def_region[x.v] != r ||
+        overwriter_[x.v].valid())
       continue;
+    if (op.kind == OpKind::Insert) {
+      if (m_.type(x).size() != m_.type(y).size()) continue;
+    } else {
+      if (!info_.def_op[x.v].valid()) continue;
+      const OpKind bk = m_.op(info_.def_op[x.v]).kind;
+      if (bk != OpKind::DynAlloc && bk != OpKind::DynMaterialize &&
+          bk != OpKind::DynStore && bk != OpKind::DynGather &&
+          bk != OpKind::DynScatterAdd && bk != OpKind::DynScatterAssign)
+        continue;
+      if (m_.type(x).rank != m_.type(y).rank) continue;
+    }
     if (info_.def_op[x.v].valid()) {
       const OpKind k = m_.op(info_.def_op[x.v]).kind;
       if (k == OpKind::Const || k == OpKind::Arg) continue;
@@ -1851,7 +1899,8 @@ void ReverseAd::plan_cells() {
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
     if (op.kind == OpKind::Copy ||
-        (op.kind == OpKind::Insert && in_place_[oi.v]))
+        ((op.kind == OpKind::Insert || op.kind == OpKind::DynStore) &&
+         in_place_[oi.v]))
       unite(m_.in(op, 0), m_.out(op));
   }
 }
@@ -1885,6 +1934,7 @@ void ReverseAd::plan_versions() {
     cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v] &&
                  !fused_outer_[v];
   }
+  if (has_dyn_) return;
   VersionCoalescer c(m_, fn_idx_, info_, excluded);
   if (c.empty()) return;
   c.run(&cell_ok);
@@ -1912,7 +1962,8 @@ void ReverseAd::plan_unit_seeds() {
   std::vector<uint8_t>& unit = unit_;
   for (ValueId r : fn.results) result[r.v] = 1;
   const auto scalar = [&](ValueId v) {
-    return m_.type(v).elem == Elem::F64 && m_.type(v).size() == 1;
+    return !m_.type(v).is_dyn() && m_.type(v).elem == Elem::F64 &&
+           m_.type(v).size() == 1;
   };
   // Uses follow definitions in the pre-order, so walking it backwards
   // settles an Add's output before the values that it adds. An If's
@@ -1961,7 +2012,8 @@ void ReverseAd::release_defs(OpId oi) {
   for (int k = 0; k < op.n_out; ++k) {
     const ValueId y = m_.out(op, k);
     if (!versioned_[y.v]) continue;
-    if ((op.kind == OpKind::Insert || is_inplace_linear_op(m_, op)) &&
+    if ((op.kind == OpKind::Insert || op.kind == OpKind::DynStore ||
+         is_inplace_linear_op(m_, op)) &&
         same_cell(m_.in(op, 0), y))
       continue;
     emit_adj_zero(y);
@@ -1980,7 +2032,8 @@ void ReverseAd::plan_values() {
   const std::vector<uint32_t> class_size = compute_class_sizes(uf_);
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
-    if (op.n_out != 1 || op.n_regions != 0 || op.kind == OpKind::CallKernel)
+    if (op.n_out != 1 || op.n_regions != 0 || op.kind == OpKind::CallKernel ||
+        is_dyn_op(op.kind))
       continue;
     const ValueId v = m_.out(op);
     const Type& t = m_.type(v);
@@ -2005,7 +2058,7 @@ bool ReverseAd::value_rule(OpId oi, int k) const {
   // A yielded value takes the adjoint of the region argument or result that
   // it becomes (gen_region's transfers).
   if (op.kind == OpKind::Yield) return true;
-  if (is_control(op.kind)) return false;
+  if (is_control(op.kind) || is_dyn_op(op.kind)) return false;
   if (!pb_[oi.v]) return true;
   // gen_custom_vjp contributes each pullback result as a value.
   if (op.kind == OpKind::CustomVjp) return true;
@@ -2113,7 +2166,7 @@ void ReverseAd::assign_cells() {
   auto assign_root = [&](uint32_t root) {
     class_id_[root] = (uint32_t)fn.adj_cell_offset.size();
     fn.adj_cell_offset.push_back(offset);
-    offset += m_.types[root].size();
+    offset += m_.types[root].storage_doubles();
   };
   auto entry_zeroed = [&](uint32_t root) {
     return class_owner[root] == fn.body || at_entry[root] != 0;
@@ -2171,6 +2224,26 @@ bool ReverseAd::pullback(const Op& op) const {
       return act_in(0);
     case OpKind::DotRun:
       return out_act && (act_in(0) || act_in(2));
+    case OpKind::DynAlloc:
+      return out_act &&
+             static_cast<DynInitKind>(op.aux) == DynInitKind::ScalarFill &&
+             act_in(op.n_in - 1);
+    case OpKind::DynView:
+      return out_act && act_in(0);
+    case OpKind::DynDim:
+      return false;
+    case OpKind::DynLoad:
+      return out_act && act_in(0);
+    case OpKind::DynStore:
+      return out_act && (act_in(0) || act_in(op.n_in - 1));
+    case OpKind::DynGather:
+      return out_act && act_in(0);
+    case OpKind::DynScatterAdd:
+    case OpKind::DynScatterAssign:
+      return out_act && (act_in(0) || act_in(2));
+    case OpKind::DynMaterialize:
+    case OpKind::DynNarrowToStatic:
+      return out_act && act_in(0);
     case OpKind::CallKernel:
     case OpKind::CustomVjp: {
       const bool is_k = op.kind == OpKind::CallKernel;
@@ -2192,7 +2265,7 @@ bool ReverseAd::is_scalar_one(ValueId v) const {
 
 void ReverseAd::plan_reciprocals() {
   op_recip_.assign(m_.num_ops(), ValueId{});
-  if (is_callback()) return;
+  if (is_callback() || has_dyn_) return;
   const Function& fn = m_.functions[fn_idx_];
   ValueMap empty;
   plan_reciprocals_region(fn.body, empty);
@@ -2329,6 +2402,33 @@ void ReverseAd::mark_reads(OpId oi) {
     case OpKind::Insert:
       for (int k = 1; k + 1 < op.n_in; ++k) need(m_.in(op, k));
       break;
+    case OpKind::DynAlloc:
+      break;
+    case OpKind::DynView:
+      if (m_.type(m_.in(op, 0)).is_dyn()) need(m_.in(op, 0));
+      need(m_.in(op, 1));
+      need(m_.in(op, 2));
+      break;
+    case OpKind::DynLoad:
+      need(m_.in(op, 0));
+      for (int k = 1; k < op.n_in; ++k) need(m_.in(op, k));
+      break;
+    case OpKind::DynStore:
+      for (int k = 1; k + 1 < op.n_in; ++k) need(m_.in(op, k));
+      break;
+    case OpKind::DynGather:
+      if (m_.type(m_.in(op, 0)).is_dyn()) need(m_.in(op, 0));
+      need(m_.in(op, 1));
+      break;
+    case OpKind::DynScatterAdd:
+      if (m_.type(m_.in(op, 2)).is_dyn()) need(m_.in(op, 2));
+      need(m_.in(op, 1));
+      break;
+    case OpKind::DynScatterAssign:
+      if (m_.type(m_.in(op, 0)).is_dyn()) need(m_.in(op, 0));
+      if (m_.type(m_.in(op, 2)).is_dyn()) need(m_.in(op, 2));
+      need(m_.in(op, 1));
+      break;
     case OpKind::DotRun:
       // The starts, and each side whose other side takes an adjoint.
       need(m_.in(op, 1));
@@ -2377,6 +2477,7 @@ bool ReverseAd::immutable_table(ValueId x) const {
 // same op from the same operands. A vector that a loop computes is never an
 // operand, since an Insert may overwrite it in place before the Bwd runs.
 bool ReverseAd::remat_op(OpId oi) const {
+  if (has_dyn_) return false;
   const Op op = m_.op(oi);
   if (op.n_out != 1 || op.n_regions != 0) return false;
   switch (op.kind) {
@@ -2489,6 +2590,7 @@ bool ReverseAd::remat_alu_op(OpId oi) const {
 // so needed_ is maximal, and applies identically to joint FwdBwd, split
 // Fwd/Bwd, and While-bearing regions.
 void ReverseAd::plan_remat_alu() {
+  if (has_dyn_) return;
   constexpr size_t kMaxRematClosure = 4;
   // Also skip if a needed value is overwritten in place (save_old_ owns it).
   auto is_overwritten = [&](ValueId v) {
@@ -2583,6 +2685,16 @@ bool ReverseAd::has_reverse(OpId oi) const {
 // that can execute Fwd and Bwd together inside one loop in
 // FunctionRole::FwdBwd.
 void ReverseAd::plan_fused_loops() {
+  if (has_dyn_) {
+    fused_for_.assign(m_.num_ops(), 0);
+    fused_outer_.assign(m_.types.size(), 0);
+    fused_body_.assign(m_.regions.size(), 0);
+    tape_repeated_ = info_.region_repeated;
+    enter_ord_.assign(m_.num_ops(), 0);
+    class_owner_.assign(m_.types.size(), RegionId{});
+    class_max_ord_.assign(m_.types.size(), 0);
+    return;
+  }
   const size_t nv = m_.types.size(), nr = m_.regions.size(), no = m_.num_ops();
   fused_for_.assign(no, 0);
   fused_body_.assign(nr, 0);
@@ -2800,7 +2912,18 @@ bool ReverseAd::plan_rev(OpId oi) {
     if (m_.sites[op.aux].stateful &&
         info_.region_repeated[info_.op_region[oi.v].v])
       m_.sites[op.aux].state_stack = true;
-    if (m_.sites[op.aux].scratch_len > 0 || m_.sites[op.aux].state_stack)
+    bool dyn_may_scratch = false;
+    bool any_dyn = false;
+    for (int k = 0; k < op.n_in; ++k)
+      if (m_.type(m_.in(op, k)).is_dyn()) any_dyn = true;
+    for (int k = 0; k < op.n_out; ++k)
+      if (m_.type(m_.out(op, k)).is_dyn()) any_dyn = true;
+    if (any_dyn) {
+      const DynKernelSpec* ds = dyn_kernel_spec(m_.sites[op.aux].opcode);
+      dyn_may_scratch = ds && ds->may_use_scratch;
+    }
+    if (m_.sites[op.aux].scratch_len > 0 || m_.sites[op.aux].state_stack ||
+        dyn_may_scratch)
       scratch_push_[oi.v] = 1;
   }
   rev_[oi.v] = rev ? 1 : 0;
@@ -2879,7 +3002,8 @@ void ReverseAd::plan_reduce_loops() {
   reduce_.clear();
   reduce_idx_.clear();
   const Function& fn = m_.functions[fn_idx_];
-  if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb)
+  if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb ||
+      has_dyn_)
     return;
   const auto const_value = [&](ValueId v, double* x) {
     return is_const_f64(m_, info_.def_op, v, x);
@@ -3354,6 +3478,11 @@ void ReverseAd::clone_into(RegionId src, RegionId dst, bool emit_yield) {
     } else if (op.kind == OpKind::Insert && save_old_[oi.v]) {
       op.law |= kInsertSaveOld;
       changed = true;
+    } else if (op.kind == OpKind::DynStore &&
+               (in_place_[oi.v] || save_old_[oi.v])) {
+      if (in_place_[oi.v]) op.law |= kDynStoreInPlace;
+      if (save_old_[oi.v]) op.law |= kDynStoreSaveOld;
+      changed = true;
     } else if (op.kind == OpKind::CallKernel &&
                (scratch_push_[oi.v] ||
                 (pb_[oi.v] && m_.sites[op.aux].state_stack))) {
@@ -3723,9 +3852,42 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
   }
   if (op.kind == OpKind::TargetAdd) return accum(AdjMode::Lp, {in(0)});
   if (op.kind == OpKind::Insert) return gen_insert_op(oi, op, map);
+  if (op.kind == OpKind::DynStore) {
+    const ValueId x = in(0), y = m_.out(op), val = in(op.n_in - 1);
+    std::vector<ValueId> idx;
+    for (int k = 1; k + 1 < op.n_in; ++k) idx.push_back(P(in(k)));
+    const bool ip = in_place_[oi.v] != 0;
+    if (pb_[oi.v]) {
+      const ValueId sy = adj_read(y);
+      if (act(val)) {
+        std::vector<ValueId> ins{val, sy};
+        ins.insert(ins.end(), idx.begin(), idx.end());
+        accum(AdjMode::DynStorePull, ins, 0, 0);
+      }
+      if (ip && act(x)) {
+        std::vector<ValueId> ins{y};
+        ins.insert(ins.end(), idx.begin(), idx.end());
+        accum(AdjMode::DynZeroSlot, ins, 0, 0);
+      } else if (!ip && act(x)) {
+        std::vector<ValueId> ins{x, sy};
+        ins.insert(ins.end(), idx.begin(), idx.end());
+        accum(AdjMode::DynSkipIdx, ins, 0, 0);
+      }
+    }
+    if (save_old_[oi.v]) {
+      const ValueId old = emit_tape_pop(OpKind::TapePopF64, OpKind::TapeReadF64,
+                                        Type::scalar(m_.type(val).elem));
+      std::vector<ValueId> ins{P(y)};
+      ins.insert(ins.end(), idx.begin(), idx.end());
+      ins.push_back(old);
+      map.set(x.v, b_.emit1(OpKind::DynStore, 0, ins, plain_type(x), 0,
+                            kDynStoreInPlace, kMayThrow));
+    }
+    return;
+  }
   if (!pb_[oi.v]) return;
   const ValueId y = m_.out(op);
-  const ValueId seed = seed_of(y);
+  const ValueId seed = m_.type(y).is_dyn() ? y : seed_of(y);
   auto cst = [&](double x) { return b_.constant(x); };
   if (op.kind == OpKind::Unary) return gen_unary_op(oi, op, y, seed, map);
   if (op.kind == OpKind::Binary) return gen_binary_op(oi, op, y, seed, map);
@@ -3777,6 +3939,41 @@ void ReverseAd::gen_op(OpId oi, ValueMap& map) {
                   aa ? P(in(2)) : in(2), P(in(3)), seed},
                  op.aux, (uint8_t)((aa ? 1u : 0u) | (ab ? 2u : 0u)));
   }
+  if (op.kind == OpKind::DynAlloc)
+    return accum(AdjMode::DynFillPull, {in(op.n_in - 1), adj_read(y)});
+  if (op.kind == OpKind::DynView)
+    return accum(AdjMode::DynViewPull,
+                 {in(0), m_.type(in(0)).is_dyn() ? P(in(0)) : in(0),
+                  adj_read(y), P(in(1))});
+  if (op.kind == OpKind::DynLoad) {
+    std::vector<ValueId> ins{in(0), P(in(0)), seed};
+    for (int k = 1; k < op.n_in; ++k) ins.push_back(P(in(k)));
+    return accum(AdjMode::DynLoadPull, ins);
+  }
+  if (op.kind == OpKind::DynGather)
+    return accum(AdjMode::DynGatherPull,
+                 {in(0), m_.type(in(0)).is_dyn() ? P(in(0)) : in(0),
+                  adj_read(y), P(in(1))});
+  if (op.kind == OpKind::DynScatterAdd) {
+    const ValueId sy = adj_read(y);
+    if (act(in(0))) accum(AdjMode::Whole, {in(0), sy});
+    if (act(in(2)))
+      accum(AdjMode::DynScatterAddPull,
+            {in(2), m_.type(in(2)).is_dyn() ? P(in(2)) : in(2), sy, P(in(1))});
+    return;
+  }
+  if (op.kind == OpKind::DynScatterAssign) {
+    const bool aa = act(in(0)), ab = act(in(2));
+    return accum(
+        AdjMode::DynScatterAssignPull,
+        {in(0), in(2), m_.type(in(0)).is_dyn() ? P(in(0)) : in(0),
+         m_.type(in(2)).is_dyn() ? P(in(2)) : in(2), adj_read(y), P(in(1))},
+        0, static_cast<uint8_t>((aa ? 1u : 0u) | (ab ? 2u : 0u)));
+  }
+  if (op.kind == OpKind::DynMaterialize ||
+      op.kind == OpKind::DynNarrowToStatic) {
+    return accum(AdjMode::Whole, {in(0), adj_read(y)});
+  }
   throw std::logic_error("StanLIR: no pullback for this op");
 }
 
@@ -3800,10 +3997,14 @@ bool summed_density_pullback(const Module& m, const Op& op) {
   if (!is_density_pullback(m, op)) return false;
   const KernelSite& s = m.sites[op.aux];
   if (DensityMode::of(s.variant).elementwise || s.unit_seed || s.stateful ||
-      s.make_state || m.type(m.out(op)).size() != 1)
+      s.make_state || m.type(m.out(op)).is_dyn() ||
+      m.type(m.out(op)).size() != 1)
     return false;
   int64_t partials = 0;
-  for (int k = 0; k < op.n_in; ++k) partials += m.type(m.in(op, k)).size();
+  for (int k = 0; k < op.n_in; ++k) {
+    if (m.type(m.in(op, k)).is_dyn()) return false;
+    partials += m.type(m.in(op, k)).size();
+  }
   return s.scratch_len == partials + 1;
 }
 
@@ -3907,12 +4108,15 @@ void ReverseAd::gen_kernel(const Op& op, ValueMap& map) {
   // loop's trips like an AdjAccum's (kCompensated).
   uint8_t fold_flag = 0;
   int64_t max_operand_len = std::max<int64_t>(1, s.out_len);
-  for (int j = 0; j < op.n_in; ++j)
-    max_operand_len =
-        std::max<int64_t>(max_operand_len, m_.type(m_.in(op, j)).size());
+  for (int j = 0; j < op.n_in; ++j) {
+    if (!m_.type(m_.in(op, j)).is_dyn())
+      max_operand_len =
+          std::max<int64_t>(max_operand_len, m_.type(m_.in(op, j)).size());
+  }
   for (int k = 0; k < op.n_in; ++k) {
     if (((s.adjoint_mask >> k) & 1u) == 0) continue;
     const ValueId in_v = m_.in(op, k);
+    if (m_.type(in_v).is_dyn()) continue;
     const int64_t in_size = std::max<int64_t>(1, m_.type(in_v).size());
     int64_t per_trip = 1;
     if (s.opcode == OP_GATHER) {
@@ -3966,7 +4170,8 @@ void mark_target_folds(Module& m, uint32_t fn_idx) {
   for (OpId oi : info.ops) {
     const Op op = m.op(oi);
     if (op.kind != OpKind::TargetAdd) continue;
-    int64_t terms = m.type(m.in(op, 0)).size();
+    int64_t terms =
+        m.type(m.in(op, 0)).is_dyn() ? -1 : m.type(m.in(op, 0)).size();
     for (RegionId r = info.op_region[oi.v]; r.valid() && terms >= 0;
          r = info.region_parent[r.v]) {
       if (!loop_of[r.v].valid()) continue;
@@ -4046,7 +4251,7 @@ void ReverseAd::gen_for(OpId oi, ValueMap& map) {
   for (int k = 0; k < n; ++k) {
     const ValueId a = args[(size_t)k], o = m_.out(op, k);
     if (!active(m_, a)) continue;
-    if (m_.type(a).size() == 0) {
+    if (!m_.type(a).is_dyn() && m_.type(a).size() == 0) {
       // AdjAccum::Assign requires positive length; mark cell initialized with
       // AdjZero instead of copying zero elements.
       emit_adj_zero(a);
@@ -4157,7 +4362,7 @@ void ReverseAd::gen_if(OpId oi, ValueMap& map) {
 //      popped bounds (lo_pop, hi_pop) already in scope narrows to
 //      kAdjZeroRange.
 void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
-  if (fn_idx == kNone || fn_idx >= m.functions.size()) return;
+  if (fn_idx == kNone || fn_idx >= m.functions.size() || has_dyn_ir(m)) return;
   Function& fn = m.functions[fn_idx];
   if (!fn.body.valid()) return;
   const size_t nv = m.types.size();
@@ -4364,7 +4569,7 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
                                const std::vector<ValueId>& io_results) {
   Function& fn = m.functions[fn_idx];
   if ((fn.role != FunctionRole::FwdBwd && fn.role != FunctionRole::Bwd) ||
-      fn.multi_sweep || fn.n_adj_cells == 0 || fn.n_adj <= 0 ||
+      fn.multi_sweep || fn.n_adj_cells == 0 || fn.n_adj <= 0 || has_dyn_ir(m) ||
       fn.n_adj_entry < 0)
     return;
   const uint32_t nc = fn.n_adj_cells;

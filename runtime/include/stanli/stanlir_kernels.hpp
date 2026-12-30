@@ -99,6 +99,35 @@ bool bind_kernel_site(uint16_t opcode, uint8_t variant,
                       std::vector<int32_t> idata,
                       std::shared_ptr<const void> udata, KernelSite* site);
 
+// Runtime shape descriptor passed to fail-closed DynKernelSpec callbacks.
+struct DynKernelShape {
+  uint32_t rank = 0;
+  int32_t dims[4] = {1, 1, 1, 1};
+  int64_t len = 0;
+};
+
+// Explicit whitelist entry for CallKernel opcodes permitted to run with kDyn
+// operands or outputs. Returns nullptr for anything not whitelisted. All three
+// function pointers are guaranteed non-null on every returned entry.
+struct DynKernelSpec {
+  uint16_t opcode = 0;
+  bool (*validate_and_shape)(const DynKernelShape* ins, int n_in,
+                             uint8_t variant, DynKernelShape* out) = nullptr;
+  int64_t (*scratch_doubles)(const DynKernelShape* ins, int n_in,
+                             uint8_t variant, bool unit_seed) = nullptr;
+  int64_t (*fill_idata)(const DynKernelShape* ins, int n_in, uint8_t variant,
+                        int32_t* dst, int64_t cap) = nullptr;
+  bool may_use_scratch = false;
+};
+
+const DynKernelSpec* dyn_kernel_spec(uint16_t opcode) noexcept;
+
+// Optional dynamic-op execution telemetry (compiled out unless
+// STANLI_DYN_TELEMETRY=1 is defined).
+void dyn_telemetry_reset() noexcept;
+uint64_t dyn_telemetry_ops_executed() noexcept;
+uint64_t dyn_telemetry_kernels_executed() noexcept;
+
 }  // namespace ir
 }  // namespace stanli
 
