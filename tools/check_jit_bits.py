@@ -381,6 +381,8 @@ def main():
         if skip_err:
             sys.exit(skip_err)
     names = sorted(cases)[i::n]
+    if not names:
+        sys.exit(f"check_jit_bits: empty model selection (shard={a.shard})")
     cpus = (sorted(os.sched_getaffinity(0))
             if hasattr(os, "sched_setaffinity") else [None])
     with tempfile.TemporaryDirectory() as tmp:

@@ -2696,7 +2696,11 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   test_wa_parallel_switches test_pass_dump_switches
   test_write_array_semantics
   callback_geometry
-  test_run_rng test_eigen)
+  test_run_rng test_eigen
+  # Suites configured with STANLI_POISON_SCRATCH=1: must also run in the
+  # debug_switches build where scratch poisoning is compiled in (non-ASan
+  # Release builds with STANLI_DEBUG_SWITCHES=OFF compile it out).
+  test_cf_matrix test_bounded_containers test_solver_runtime test_ablate_pass)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})
     set_property(TEST ${_stanli_switch_test} APPEND PROPERTY
@@ -2794,6 +2798,20 @@ foreach(_stanli_target
   endif()
 endforeach()
 add_custom_target(stanli_tsan_tests DEPENDS ${_stanli_tsan_targets})
+
+set(_stanli_debug_switch_targets)
+foreach(_stanli_target IN LISTS STANLI_DEBUG_SWITCH_TESTS)
+  if(TARGET ${_stanli_target})
+    list(APPEND _stanli_debug_switch_targets ${_stanli_target})
+  endif()
+endforeach()
+if(TARGET test_wa_parallel)
+  list(APPEND _stanli_debug_switch_targets test_wa_parallel)
+endif()
+if(TARGET test_pass_dump)
+  list(APPEND _stanli_debug_switch_targets test_pass_dump)
+endif()
+add_custom_target(stanli_debug_switch_tests DEPENDS ${_stanli_debug_switch_targets})
 
 set(_stanli_san_pr_targets)
 foreach(_stanli_target IN LISTS STANLI_SAN_PR_TESTS)

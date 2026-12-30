@@ -9,10 +9,12 @@
 
 #include <stan/io/dump.hpp>
 
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -299,8 +301,16 @@ int main() {
     // File path: DataMap::from_json_file on malformed and valid temp files.
     {
       const auto tmp_dir = std::filesystem::temp_directory_path();
-      const auto valid_path = tmp_dir / "stanli_test_data_valid.json";
-      const auto bad_path = tmp_dir / "stanli_test_data_bad.json";
+      const auto tag =
+          std::to_string((unsigned long long)std::chrono::steady_clock::now()
+                             .time_since_epoch()
+                             .count()) +
+          "_" +
+          std::to_string(
+              (unsigned long long)std::hash<const void*>{}(&tmp_dir));
+      const auto valid_path =
+          tmp_dir / ("stanli_test_data_valid_" + tag + ".json");
+      const auto bad_path = tmp_dir / ("stanli_test_data_bad_" + tag + ".json");
       {
         std::ofstream f(valid_path);
         f << R"({"a": [1, 2], "t": {"1": 3}})";

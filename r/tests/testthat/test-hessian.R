@@ -18,6 +18,10 @@ test_that("log_prob_hessian returns lp, gradient and a 3 x 3 matrix", {
   expect_identical(dim(out$hessian), c(3L, 3L))
   expect_lt(abs(out$hessian[3, 3] + 4), 1e-8)
   expect_lt(abs(out$hessian[1, 3]), 1e-8)
+  expect_lt(abs(out$hessian[2, 3]), 1e-8)
+  # Analytic -Sigma^{-1} for Sigma = [[1, 0.8], [0.8, 1]].
+  expected_xy <- -solve(matrix(c(1, 0.8, 0.8, 1), nrow = 2))
+  expect_equal(out$hessian[1:2, 1:2], expected_xy, tolerance = 1e-8)
   expect_identical(out$hessian, t(out$hessian))
 })
 

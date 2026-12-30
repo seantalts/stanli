@@ -14,6 +14,7 @@
 #include <stanli/stanlir_model_runner.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -135,26 +136,60 @@ void check_eval(const std::string& label, const std::string& src,
   }
 }
 
+bool is_expected_domain_error(const std::string& msg) {
+  static const char* const kAllowed[] = {
+      "bound",    "index",      "size",   "shape",    "mismatch",  "dimension",
+      "must be",  "out of",     "range",  "positive", "symmetric", "cholesky",
+      "definite", "singular",   "square", "empty",    "invalid",   "domain",
+      "reject",   "non-finite", "finite", "upper",    "lower",     "exceed",
+      "capacity", "length",     "row",    "col",      "order",     "argument",
+  };
+  std::string lower;
+  lower.reserve(msg.size());
+  for (char c : msg) lower.push_back((char)std::tolower((unsigned char)c));
+  if (lower.find("internal error") != std::string::npos ||
+      lower.find("invariant") != std::string::npos ||
+      lower.find("assertion") != std::string::npos) {
+    return false;
+  }
+  for (const char* tok : kAllowed) {
+    if (lower.find(tok) != std::string::npos) return true;
+  }
+  return false;
+}
+
 void check_throws(const std::string& label, const std::string& src,
                   const std::string& data_json,
                   const std::vector<double>& params) {
   const CompiledModel cm = compile_source(label, src, data_json);
   bool interp_threw = false;
+  std::string interp_msg;
   try {
     (void)eval_interp(*cm.program.program, params);
-  } catch (const std::exception&) {
+  } catch (const std::exception& e) {
     interp_threw = true;
+    interp_msg = e.what();
   }
   expect_true(label + " interp throws", interp_threw);
+  if (interp_threw) {
+    expect_true(label + " interp domain error: " + interp_msg,
+                is_expected_domain_error(interp_msg));
+  }
   ++g_cases;
   if (ir::jit_available()) {
     bool jit_threw = false;
+    std::string jit_msg;
     try {
       (void)eval_jit(*cm.program.program, params, label, /*expect_throw=*/true);
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
       jit_threw = true;
+      jit_msg = e.what();
     }
     expect_true(label + " jit throws", jit_threw);
+    if (jit_threw) {
+      expect_true(label + " jit domain error: " + jit_msg,
+                  is_expected_domain_error(jit_msg));
+    }
     ++g_cases;
   }
 }

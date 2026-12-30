@@ -184,6 +184,7 @@ test_that("include resolution parity matrix holds across JS engines and native c
 
   installed_engines <- Filter(function(eng) requireNamespace(eng, quietly = TRUE),
                               stanli:::js_engines)
+  has_native <- stanli_available()
   for (tc in cases) {
     inc_expr <- paste0(tc$quote, tc$path, tc$quote)
     code <- sprintf("functions {\n#include %s\n}\nparameters { real theta; }\nmodel { target += normal_lpdf(theta | %s, 1.0); }\n",
@@ -199,6 +200,12 @@ test_that("include resolution parity matrix holds across JS engines and native c
       }
       if (length(mirs) >= 2L)
         expect_identical(mirs[[1L]], mirs[[2L]], info = paste(tc$name, "engine parity"))
+      if (has_native) {
+        nm <- stanli_model(code = code, include_paths = paths, file = model_file, seed = 41L)
+        jm <- stanli_model(mir = mirs[[1L]], seed = 41L)
+        expect_identical(log_prob_grad(nm, 0.3), log_prob_grad(jm, 0.3),
+                         info = paste(tc$name, "native parity"))
+      }
     } else {
       if (!identical(tc$name, "nested miss"))
         expect_null(stanli:::lookup_include_file(tc$path, paths), info = tc$name)
@@ -208,6 +215,12 @@ test_that("include resolution parity matrix holds across JS engines and native c
                                engine = eng, model_only = TRUE),
           "Could not find include file", fixed = TRUE,
           info = paste(tc$name, eng))
+      }
+      if (has_native) {
+        expect_error(
+          stanli_model(code = code, include_paths = paths, file = model_file, seed = 41L),
+          "Could not find include file", fixed = TRUE,
+          info = paste(tc$name, "native"))
       }
     }
   }
