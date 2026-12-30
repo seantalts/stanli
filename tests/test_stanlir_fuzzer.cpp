@@ -1692,9 +1692,33 @@ bool check_unopt_vs_opt(const EvalOutcome& unopt, const EvalOutcome& opt,
   return true;
 }
 
-bool has_contracted_fma(const Module& m) {
-  for (const Region& r : m.regions) {
+std::vector<RegionId> reachable_regions(const Module& m) {
+  std::vector<RegionId> out;
+  std::vector<uint8_t> seen(m.regions.size(), 0);
+  std::vector<RegionId> stack;
+  for (const Function& f : m.functions)
+    if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+  while (!stack.empty()) {
+    const RegionId rid = stack.back();
+    stack.pop_back();
+    if (!rid.valid() || rid.v >= m.regions.size() || seen[rid.v]) continue;
+    seen[rid.v] = 1;
+    out.push_back(rid);
+    const Region& r = m.regions[rid.v];
     for (OpId oi : r.ops) {
+      const Op op = m.op(oi);
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId cr = op.region_id(k);
+        if (cr.valid() && cr.v < m.regions.size()) stack.push_back(cr);
+      }
+    }
+  }
+  return out;
+}
+
+bool has_contracted_fma(const Module& m) {
+  for (RegionId rid : reachable_regions(m)) {
+    for (OpId oi : m.regions[rid.v].ops) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::Ternary && (TernaryOp)op.sub == TernaryOp::Fma &&
           (op.aux & kFmaContracted) != 0)
@@ -1707,7 +1731,9 @@ bool has_contracted_fma(const Module& m) {
 // Rewrites every contracted TernaryOp::Fma back into separate Mul + Add/Sub
 // ops on a cloned Core module so we can verify that an extreme-input
 // unopt-vs-opt difference came strictly from IEEE-754 FMA contraction rather
-// than a semantic bug in any optimization pass.
+// than a semantic bug in any optimization pass. Walks only reachable regions
+// because m.regions is append-only and may hold unreachable orphan regions
+// sharing moved OpIds.
 void expand_contracted_fmas(Module& m) {
   auto alloc_val = [&](const Type& ty) -> ValueId {
     const ValueId id{static_cast<uint32_t>(m.types.size())};
@@ -1717,7 +1743,8 @@ void expand_contracted_fmas(Module& m) {
     m.n_vals += ty.size();
     return id;
   };
-  for (Region& r : m.regions) {
+  for (RegionId rid : reachable_regions(m)) {
+    Region& r = m.regions[rid.v];
     std::vector<OpId> new_ops;
     new_ops.reserve(r.ops.size());
     for (OpId oi : r.ops) {
@@ -1795,8 +1822,7 @@ void expand_contracted_fmas(Module& m) {
       }
       add.n_out = 1;
       add.first_out = op.first_out;
-      new_ops.push_back(oi);
-      m.replace_op(oi, add);
+      new_ops.push_back(m.add_op(add));
     }
     r.ops = std::move(new_ops);
   }

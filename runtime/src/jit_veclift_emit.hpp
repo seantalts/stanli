@@ -332,7 +332,16 @@ class Emitter {
   static constexpr mj::MemTag kConstTag{kAliasConst, true, false};
 
   int64_t voff(ValueId v) const { return m_.val_offset[v.v]; }
+  bool is_dyn(ValueId v) const { return m_.types[v.v].is_dyn(); }
+  int64_t slot_len(ValueId v) const { return m_.types[v.v].storage_doubles(); }
   int64_t L(ValueId v) const { return m_.types[v.v].size(); }
+  bool op_has_dyn(const Op& op) const {
+    for (int k = 0; k < op.n_in; ++k)
+      if (is_dyn(in(op, k))) return true;
+    for (int k = 0; k < op.n_out; ++k)
+      if (is_dyn(out(op, k))) return true;
+    return false;
+  }
   ValueId in(const Op& op, int k) const { return m_.in(op, k); }
   ValueId out(const Op& op, int k = 0) const { return m_.out(op, k); }
   bool has_cell(ValueId v) const {
@@ -575,6 +584,12 @@ class Emitter {
   bool lower_push_f64(const Op& op);
   bool lower_pop_f64(const Op& op);
   bool lower_kernel(OpId oi, const Op& op);
+  bool emit_dyn_helper(OpId oi);
+  bool emit_dyn_assign(const ValueId* src, const ValueId* dst, size_t n,
+                       bool parallel);
+  bool lower_dyn_dim(const Op& op);
+  bool lower_dyn_load(OpId oi, const Op& op);
+  bool region_touches_dyn(RegionId r) const;
   bool lower_if(const Op& op, int depth);
   bool lower_cold_if(const Op& op, int depth);
   bool lower_for(OpId oi, const Op& op, int depth);

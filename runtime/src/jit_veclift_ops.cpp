@@ -306,7 +306,7 @@ Value Emitter::contracted(Value a, Value x, Value c) {
 bool Emitter::explicit_fma_ok() const { return libm_fma_is_exact(); }
 
 bool Emitter::lower(OpId oi, const Op& op, int depth) {
-  if (op.n_out == 1 && L(out(op)) == 0 &&
+  if (op.n_out == 1 && !is_dyn(out(op)) && L(out(op)) == 0 &&
       (op.kind == OpKind::Const || op.kind == OpKind::Unary ||
        op.kind == OpKind::Binary || op.kind == OpKind::Ternary ||
        op.kind == OpKind::Cmp || op.kind == OpKind::Select ||
@@ -389,9 +389,11 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
     case OpKind::TargetAdd:
       return lower_target_add(oi, op);
     case OpKind::TapePushF64:
+      if (op_has_dyn(op)) return emit_dyn_helper(oi);
       return lower_push_f64(op);
     case OpKind::TapePopF64:
     case OpKind::TapeReadF64:
+      if (op_has_dyn(op)) return emit_dyn_helper(oi);
       return lower_pop_f64(op);
     case OpKind::TapePushBit:
       if (op.n_in < 1 || L(in(op, 0)) != 1) return false;
@@ -408,6 +410,9 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
                                : op.kind == OpKind::Reject ? 1
                                                            : 2);
     case OpKind::AdjRead: {
+      if (op.n_in == 1 && op.n_out == 1 &&
+          (is_dyn(in(op, 0)) || is_dyn(out(op, 0))))
+        return emit_dyn_helper(oi);
       if (op.n_in != 1 || !has_cell(in(op, 0))) return false;
       const int64_t n = L(out(op));
       if (n == 0) return true;
@@ -476,15 +481,38 @@ bool Emitter::lower(OpId oi, const Op& op, int depth) {
         return true;
       }
       if (op.n_in != 1 || !has_cell(in(op, 0))) return false;
+      if (is_dyn(in(op, 0))) return emit_dyn_helper(oi);
       const int64_t n = L(in(op, 0)), c = coff(in(op, 0));
       if (n > 0) emit_zero_adj(c, n, 16);
       return true;
     }
-    case OpKind::AdjAccum:
-      if ((AdjMode)op.sub == AdjMode::Index ||
-          (AdjMode)op.sub == AdjMode::InsertPull)
+    case OpKind::AdjAccum: {
+      const AdjMode dm = (AdjMode)op.sub;
+      if ((dm >= AdjMode::DynFillPull && dm <= AdjMode::DynZeroSlot) ||
+          op_has_dyn(op))
+        return emit_dyn_helper(oi);
+      if (dm == AdjMode::Index || dm == AdjMode::InsertPull)
         return lower_adj_indexed(op);
       return lower_adj_accum(op);
+    }
+    case OpKind::Copy:
+      if (op.n_in == 1 && op.n_out == 1 &&
+          (is_dyn(in(op, 0)) || is_dyn(out(op, 0))))
+        return emit_dyn_helper(oi);
+      return false;
+    case OpKind::DynDim:
+      return lower_dyn_dim(op);
+    case OpKind::DynLoad:
+      return lower_dyn_load(oi, op);
+    case OpKind::DynAlloc:
+    case OpKind::DynView:
+    case OpKind::DynStore:
+    case OpKind::DynGather:
+    case OpKind::DynScatterAdd:
+    case OpKind::DynScatterAssign:
+    case OpKind::DynMaterialize:
+    case OpKind::DynNarrowToStatic:
+      return emit_dyn_helper(oi);
     case OpKind::Insert:
       return lower_insert(op);
     case OpKind::CallKernel:
@@ -1840,7 +1868,100 @@ void Emitter::set_src(KernelSlot& k, int q, ValueId v) {
   k.in_aux[q] = sop.aux;
 }
 
+bool Emitter::emit_dyn_helper(OpId oi) {
+  const Op op = m_.op(oi);
+  flush();
+  forget_frame();
+  tape_credit_ = {};
+  last_adj_ = LastAdj{};
+  const Value rc = b().call((const void*)&h_dyn_op, mj::sig_of(&h_dyn_op),
+                            {F_, ci32((int32_t)fn_idx_), ci32((int32_t)oi.v)});
+  check_rc(rc);
+  for (int k = 0; k < op.n_out; ++k) {
+    const ValueId ov = out(op, k);
+    forget_range(voff(ov), voff(ov) + slot_len(ov));
+  }
+  return true;
+}
+
+bool Emitter::lower_dyn_dim(const Op& op) {
+  if (op.n_in != 1 || op.n_out != 1) return false;
+  const ValueId base = in(op, 0), y = out(op, 0);
+  if (!is_dyn(base)) {
+    const int32_t d = m_.type(base).dims[op.aux];
+    put(y, 0, cf((double)d), ci32(d), true);
+    return true;
+  }
+  const Value slot = b().add(V_, ci(voff(base) * 8));
+  const Value rank = b().load(Type::I32, slot, 24, {});
+  emit_in_cold(
+      b(), branch_cold(b().cmp(Cond::Ule, rank, ci32((int32_t)op.aux))), true,
+      [&] {
+        store_cold_lp();
+        b().call((const void*)&h_throw_range, mj::sig_of(&h_throw_range), {F_});
+      });
+  const Value dim = b().load(Type::I32, slot, (int32_t)(8 + op.aux * 4), {});
+  put(y, 0, b().i32_to_f64(dim), dim, true);
+  return true;
+}
+
+bool Emitter::lower_dyn_load(OpId oi, const Op& op) {
+  if (op.n_in < 2 || op.n_in > 5 || op.n_out != 1) return false;
+  const ValueId base = in(op, 0), y = out(op, 0);
+  if (!is_dyn(base)) return emit_dyn_helper(oi);
+  const int rank_n = op.n_in - 1;
+  const Value slot = b().add(V_, ci(voff(base) * 8));
+  const Value data_ptr = b().load(Type::I64, slot, 0, {});
+  const Value rank = b().load(Type::I32, slot, 24, {});
+  Value ok = b().band(b().cmp(Cond::Ne, data_ptr, ci(0)),
+                      b().cmp(Cond::Eq, rank, ci32(rank_n)));
+  Value idxs[4], dims[4];
+  for (int k = 0; k < rank_n; ++k) {
+    const ValueId iv = in(op, 1 + k);
+    dims[k] = b().sext(b().load(Type::I32, slot, (int32_t)(8 + k * 4), {}));
+    Value i32;
+    if (get_exact_int(iv, 0, &i32)) {
+      idxs[k] = b().sext(i32);
+    } else {
+      const Value raw = get(iv, 0);
+      const Value conv = b().f64_to_i32(raw);
+      ok = b().band(ok, b().cmp(Cond::Eq, b().i32_to_f64(conv), raw));
+      idxs[k] = b().sext(conv);
+    }
+    ok = b().band(ok, b().band(b().cmp(Cond::Ge, idxs[k], ci(0)),
+                               b().cmp(Cond::Lt, idxs[k], dims[k])));
+  }
+  const mj::Block slow = block({}, true), fast = block(), done = block();
+  b().br_cond(ok, fast, {}, slow, {});
+  b().set_block(slow);
+  const Env saved = env_;
+  flush();
+  forget_frame();
+  const Value rc = b().call((const void*)&h_dyn_op, mj::sig_of(&h_dyn_op),
+                            {F_, ci32((int32_t)fn_idx_), ci32((int32_t)oi.v)});
+  check_rc(rc);
+  b().br(done, {});
+  b().set_block(fast);
+  env_ = saved;
+  Value off = idxs[0];
+  if (rank_n == 2) {
+    off = b().add(idxs[0], b().mul(idxs[1], dims[0]));
+  } else if (rank_n > 2) {
+    for (int k = 1; k < rank_n; ++k)
+      off = b().add(b().mul(off, dims[k]), idxs[k]);
+  }
+  const Value bits = b().load_idx(Type::I64, data_ptr, off, 3, {});
+  forget_value(y);
+  b().store(bits, b().add(V_, ci(voff(y) * 8)), 0, {});
+  b().br(done, {});
+  b().set_block(done);
+  env_ = saved;
+  forget_value(y);
+  return true;
+}
+
 bool Emitter::lower_kernel(OpId oi, const Op& op) {
+  if (op_has_dyn(op)) return emit_dyn_helper(oi);
   if (op.sub > (uint16_t)KernelCall::BackwardRead) return false;
   if ((op.flags & kCompensated) && op.sub < (uint16_t)KernelCall::BackwardPop)
     return false;
