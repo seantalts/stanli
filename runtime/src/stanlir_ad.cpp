@@ -1184,7 +1184,7 @@ bool block_safe_fused_body(const Module& m, RegionId r);
 class ReverseAd {
  public:
   ReverseAd(Module& m, uint32_t fn_idx, AdOptions opt)
-      : m_(m), fn_idx_(fn_idx), opt_(opt), b_(m) {}
+      : m_(m), fn_idx_(fn_idx), opt_(opt), b_(m), has_dyn_(has_dyn_ir(m)) {}
 
   AdResult run();
 
@@ -1509,6 +1509,7 @@ class ReverseAd {
   uint32_t fn_idx_;
   AdOptions opt_;
   Builder b_;
+  const bool has_dyn_;
   FnInfo info_;
   std::vector<OpId> overwriter_;  // value -> in-place Insert
   std::vector<uint8_t> in_place_, save_old_, scratch_push_, push_flag_;
@@ -1815,7 +1816,7 @@ void ReverseAd::plan_in_place() {
   const Function& fn = m_.functions[fn_idx_];
   const std::vector<uint8_t> pinned = mark_pinned(m_.types.size(), fn);
   std::vector<uint8_t> borrowed(m_.types.size(), 0);
-  if (has_dyn_ir(m_)) {
+  if (has_dyn_) {
     std::vector<ValueId> work;
     for (OpId oi : info_.ops) {
       const Op op = m_.op(oi);
@@ -1933,7 +1934,7 @@ void ReverseAd::plan_versions() {
     cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v] &&
                  !fused_outer_[v];
   }
-  if (has_dyn_ir(m_)) return;
+  if (has_dyn_) return;
   VersionCoalescer c(m_, fn_idx_, info_, excluded);
   if (c.empty()) return;
   c.run(&cell_ok);
@@ -2264,7 +2265,7 @@ bool ReverseAd::is_scalar_one(ValueId v) const {
 
 void ReverseAd::plan_reciprocals() {
   op_recip_.assign(m_.num_ops(), ValueId{});
-  if (is_callback() || has_dyn_ir(m_)) return;
+  if (is_callback() || has_dyn_) return;
   const Function& fn = m_.functions[fn_idx_];
   ValueMap empty;
   plan_reciprocals_region(fn.body, empty);
@@ -2476,7 +2477,7 @@ bool ReverseAd::immutable_table(ValueId x) const {
 // same op from the same operands. A vector that a loop computes is never an
 // operand, since an Insert may overwrite it in place before the Bwd runs.
 bool ReverseAd::remat_op(OpId oi) const {
-  if (has_dyn_ir(m_)) return false;
+  if (has_dyn_) return false;
   const Op op = m_.op(oi);
   if (op.n_out != 1 || op.n_regions != 0) return false;
   switch (op.kind) {
@@ -2589,7 +2590,7 @@ bool ReverseAd::remat_alu_op(OpId oi) const {
 // so needed_ is maximal, and applies identically to joint FwdBwd, split
 // Fwd/Bwd, and While-bearing regions.
 void ReverseAd::plan_remat_alu() {
-  if (has_dyn_ir(m_)) return;
+  if (has_dyn_) return;
   constexpr size_t kMaxRematClosure = 4;
   // Also skip if a needed value is overwritten in place (save_old_ owns it).
   auto is_overwritten = [&](ValueId v) {
@@ -2684,7 +2685,7 @@ bool ReverseAd::has_reverse(OpId oi) const {
 // that can execute Fwd and Bwd together inside one loop in
 // FunctionRole::FwdBwd.
 void ReverseAd::plan_fused_loops() {
-  if (has_dyn_ir(m_)) {
+  if (has_dyn_) {
     fused_for_.assign(m_.num_ops(), 0);
     fused_outer_.assign(m_.types.size(), 0);
     fused_body_.assign(m_.regions.size(), 0);
@@ -3002,7 +3003,7 @@ void ReverseAd::plan_reduce_loops() {
   reduce_idx_.clear();
   const Function& fn = m_.functions[fn_idx_];
   if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb ||
-      has_dyn_ir(m_))
+      has_dyn_)
     return;
   const auto const_value = [&](ValueId v, double* x) {
     return is_const_f64(m_, info_.def_op, v, x);

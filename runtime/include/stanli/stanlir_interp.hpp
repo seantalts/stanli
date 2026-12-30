@@ -323,6 +323,7 @@ class InterpRunner {
   AdResult ad_;
   uint32_t lp_fn_;
   uint32_t wa_fn_;
+  bool wa_has_dyn_ = false;
   // Allocated with std::calloc so dead tail roots stay on untouched demand-zero
   // pages until written (avoids faulting/zeroing unused value slots).
   std::unique_ptr<double[], FreeDeleter> vals_;

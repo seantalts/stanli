@@ -5423,6 +5423,7 @@ InterpRunner::InterpRunner(const Module& m, AdResult ad, uint32_t logprob_fn,
       ad_(ad),
       lp_fn_(logprob_fn),
       wa_fn_(wa_fn),
+      wa_has_dyn_(wa_fn != kNone && has_dyn_types(m, wa_fn)),
       sites_(m) {
   if (m.val_offset.size() != m.types.size())
     throw std::logic_error("StanLIR: call layout_values before running");
@@ -6493,7 +6494,7 @@ void InterpRunner::write_array(const double* params, double* out, WaRng* rng) {
   const Function& fn = m_.functions[wa_fn_];
 #ifdef STANLI_HAVE_POISON_SCRATCH
   poison_working_vals();
-  if (out && !has_dyn_types(m_, wa_fn_)) {
+  if (out && !wa_has_dyn_) {
     const size_t wa_n_results =
         static_cast<size_t>(sum_value_sizes(m_, fn.results));
     const size_t wa_n_params =
