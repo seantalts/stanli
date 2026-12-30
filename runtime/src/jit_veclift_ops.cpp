@@ -1869,12 +1869,18 @@ void Emitter::set_src(KernelSlot& k, int q, ValueId v) {
 }
 
 bool Emitter::emit_dyn_helper(OpId oi) {
+  const Op op = m_.op(oi);
   flush();
   forget_frame();
+  tape_credit_ = {};
   last_adj_ = LastAdj{};
   const Value rc = b().call((const void*)&h_dyn_op, mj::sig_of(&h_dyn_op),
                             {F_, ci32((int32_t)fn_idx_), ci32((int32_t)oi.v)});
   check_rc(rc);
+  for (int k = 0; k < op.n_out; ++k) {
+    const ValueId ov = out(op, k);
+    forget_range(voff(ov), voff(ov) + slot_len(ov));
+  }
   return true;
 }
 

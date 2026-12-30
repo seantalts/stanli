@@ -324,7 +324,11 @@ void suite_parity(EvidenceReporter& rep) {
       const std::vector<int64_t> ilens = opc == stanli::OP_DOT
                                              ? std::vector<int64_t>{2, 2}
                                              : std::vector<int64_t>{2};
-      if (!bind_kernel_site(opc, 0, ilens, 1, {}, nullptr, &ks)) continue;
+      const bool bound_red =
+          bind_kernel_site(opc, 0, ilens, 1, {}, nullptr, &ks);
+      rep.record_check(bound_red, std::string("bind_kernel_site ") +
+                                      stanli::opcode_name(opc));
+      if (!bound_red) continue;
       const uint32_t sid = b.add_site(ks);
       const ValueId out =
           opc == stanli::OP_DOT
@@ -360,7 +364,8 @@ void suite_parity(EvidenceReporter& rep) {
       ValueId mu = b.dyn_alloc({d2}, Elem::F64, DynInitKind::ScalarFill,
                                b.constant(0.25));
       KernelSite sc, sm, st, sq, sqs;
-      if (bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &sc) &&
+      const bool bound_mat =
+          bind_kernel_site(stanli::OP_CHOLESKY, 0, {4}, 4, {2}, nullptr, &sc) &&
           bind_kernel_site(stanli::OP_MULTI_NORMAL_CHOL_LPDF,
                            stanli::DensityMode::all_active(3).byte(), {2, 2, 4},
                            1, {2, 1, 1, 0}, nullptr, &sm) &&
@@ -369,7 +374,9 @@ void suite_parity(EvidenceReporter& rep) {
           bind_kernel_site(stanli::OP_QUAD_FORM, 1, {4, 2}, 1, {2, 1}, nullptr,
                            &sq) &&
           bind_kernel_site(stanli::OP_QUAD_FORM_SYM, 1, {4, 2}, 1, {2, 1},
-                           nullptr, &sqs)) {
+                           nullptr, &sqs);
+      rep.record_check(bound_mat, "bind_kernel_site matrix_5");
+      if (bound_mat) {
         const ValueId L =
             b.call_kernel(b.add_site(sc), {M}, {Type::dyn_mat()})[0];
         const ValueId lp_m =
@@ -389,6 +396,112 @@ void suite_parity(EvidenceReporter& rep) {
     }
   }
 
+  // 5. P1 regression: stale tape_credit_ across saving DynStore -> static
+  //    scalar push -> 56-elem dynamic TapePushF64 -> static scalar push
+  //    (exact top==64==cap boundary from empty tape).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId s = b.param(Type::scalar());
+    const ValueId d56 = b.dyn_alloc({b.constant_i32(56)}, Elem::F64,
+                                    DynInitKind::ScalarFill, s);
+    // Saving DynStore pushes 1 double (old value) via h_dyn_op.
+    const ValueId d56_b = b.dyn_store(
+        d56, {b.constant_i32(0)}, b.binary(BinaryOp::Add, s, b.constant(7.0)));
+    m.or_op_law(m.regions[m.functions[fn].body.v].ops.back(),
+                kDynStoreInPlace | kDynStoreSaveOld);
+    const ValueId a1 = b.binary(BinaryOp::Add, s, b.constant(1.0));
+    b.emit(OpKind::TapePushF64, 0, {a1}, {}, 0, 0, kEffect);
+    // Dynamic push of 56 elems + 6 metadata words = 62 words (top = 1+1+62 =
+    // 64).
+    b.emit(OpKind::TapePushF64, 0, {d56_b}, {}, 0, 0, kEffect);
+    // Final static scalar push lands right at top == 64 == initial cap.
+    const ValueId a2 = b.binary(BinaryOp::Add, s, b.constant(2.0));
+    b.emit(OpKind::TapePushF64, 0, {a2}, {}, 0, 0, kEffect);
+    const ValueId p_a2 = b.new_value(Type::scalar());
+    b.emit(OpKind::TapePopF64, 0, {}, {p_a2}, 0, 0, kEffect);
+    const ValueId p_d56 = b.new_value(Type::dyn_vec());
+    b.emit(OpKind::TapePopF64, 0, {}, {p_d56}, 0, 0, kEffect);
+    const ValueId p_a1 = b.new_value(Type::scalar());
+    b.emit(OpKind::TapePopF64, 0, {}, {p_a1}, 0, 0, kEffect);
+    const ValueId p_old = b.new_value(Type::scalar());
+    b.emit(OpKind::TapePopF64, 0, {}, {p_old}, 0, 0, kEffect);
+    b.set_results({p_a2, b.dyn_load(p_d56, {b.constant_i32(0)}),
+                   b.dyn_load(p_d56, {b.constant_i32(55)}), p_a1, p_old});
+    lower_to_core(m);
+    layout_values(m);
+    AdResult ad;
+    check_wa_exact(rep, m, ad, fn, {3.5}, 5, "tape_credit_dyn_boundary_64");
+  }
+
+  // 6. P1 regression: h_dyn_op writing a static output that aliases a clean
+  //    cached env_ entry (DynNarrowToStatic and mixed TapePopF64).
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId old_v =
+        b.emit1(OpKind::Broadcast, 0,
+                {b.binary(BinaryOp::Add, x, b.constant(1.0))}, Type::vec(2));
+    // Warm clean cache for element 0 of old_v.
+    const ValueId pre0 =
+        b.emit1(OpKind::Extract, 0, {old_v, b.constant_i32(0)}, Type::scalar());
+    const ValueId dyn_new =
+        b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::ScalarFill,
+                    b.binary(BinaryOp::Add, x, b.constant(99.0)));
+    const ValueId nar = b.dyn_narrow_to_static(dyn_new, Type::vec(2));
+    const ValueId post0 =
+        b.emit1(OpKind::Extract, 0, {nar, b.constant_i32(0)}, Type::scalar());
+    b.set_results({pre0, post0});
+    lower_to_core(m);
+    layout_values(m);
+    // Alias dead-after-use old_v and nar via layout_values (and verify legal
+    // storage root if reused) so forget_range evicts clean cached entries.
+    if (m.val_offset[nar.v] != m.val_offset[old_v.v]) {
+      m.storage_of[nar.v] = m.storage_of[old_v.v];
+      m.val_offset[nar.v] = m.val_offset[old_v.v];
+    }
+    expect_valid(rep, m, IrStage::Core, "dyn_narrow alias Core valid");
+    AdResult ad;
+    check_wa_exact(rep, m, ad, fn, {2.0}, 2, "env_invalidate_dyn_narrow_alias");
+  }
+  {
+    Module m;
+    Builder b(m);
+    const uint32_t fn = b.begin_function(FunctionRole::WriteArray);
+    const ValueId x = b.param(Type::scalar());
+    const ValueId old_v =
+        b.emit1(OpKind::Broadcast, 0,
+                {b.binary(BinaryOp::Add, x, b.constant(1.0))}, Type::vec(2));
+    const ValueId pre0 =
+        b.emit1(OpKind::Extract, 0, {old_v, b.constant_i32(0)}, Type::scalar());
+    const ValueId src_s =
+        b.emit1(OpKind::Broadcast, 0,
+                {b.binary(BinaryOp::Add, x, b.constant(50.0))}, Type::vec(2));
+    const ValueId src_d =
+        b.dyn_alloc({b.constant_i32(2)}, Elem::F64, DynInitKind::ScalarFill,
+                    b.binary(BinaryOp::Add, x, b.constant(70.0)));
+    b.emit(OpKind::TapePushF64, 0, {src_s, src_d}, {}, 0, 0, kEffect);
+    const ValueId pop_s = b.new_value(Type::vec(2));
+    const ValueId pop_d = b.new_value(Type::dyn_vec());
+    b.emit(OpKind::TapePopF64, 0, {}, {pop_s, pop_d}, 0, 0, kEffect);
+    const ValueId post0 =
+        b.emit1(OpKind::Extract, 0, {pop_s, b.constant_i32(0)}, Type::scalar());
+    const ValueId post_d0 = b.dyn_load(pop_d, {b.constant_i32(0)});
+    b.set_results({pre0, post0, post_d0});
+    lower_to_core(m);
+    layout_values(m);
+    if (m.val_offset[pop_s.v] != m.val_offset[old_v.v]) {
+      m.storage_of[pop_s.v] = m.storage_of[old_v.v];
+      m.val_offset[pop_s.v] = m.val_offset[old_v.v];
+    }
+    expect_valid(rep, m, IrStage::Core, "mixed tape pop alias Core valid");
+    AdResult ad;
+    check_wa_exact(rep, m, ad, fn, {2.0}, 3, "env_invalidate_mixed_tape_pop");
+  }
+
   rep.end_case();
 }
 
@@ -401,15 +514,26 @@ void suite_abi_spills(EvidenceReporter& rep) {
   Module m;
   Builder b(m);
   const uint32_t fn = b.begin_function(FunctionRole::LogProb);
-  std::vector<ValueId> ps;
+  std::vector<ValueId> ps, live_ssa;
   for (int k = 0; k < 20; ++k) ps.push_back(b.param(Type::scalar()));
+  // Compute 20 distinct SSA values BEFORE the dynamic callouts so they must
+  // stay live across the callout boundary (forcing callee-saved/stack spills).
+  for (int k = 0; k < 20; ++k) {
+    live_ssa.push_back(
+        b.binary(BinaryOp::Add,
+                 b.binary(BinaryOp::Mul, ps[k], b.constant(1.25 + 0.07 * k)),
+                 b.unary(UnaryOp::Square, ps[(k + 1) % 20])));
+  }
   const ValueId d0 = b.dyn_alloc({b.constant_i32(4)}, Elem::F64,
-                                 DynInitKind::ScalarFill, ps[0]);
+                                 DynInitKind::ScalarFill, live_ssa[0]);
   ValueId cur = d0;
   for (int k = 0; k < 4; ++k)
-    cur = b.dyn_store(cur, {b.constant_i32(k)}, ps[k]);
+    cur = b.dyn_store(cur, {b.constant_i32(k)}, live_ssa[k]);
   KernelSite ks;
-  if (bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {4}, 1, {}, nullptr, &ks)) {
+  const bool bound_lse =
+      bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {4}, 1, {}, nullptr, &ks);
+  rep.record_check(bound_lse, "bind_kernel_site abi_spills LSE");
+  if (bound_lse) {
     const ValueId lse =
         b.call_kernel(b.add_site(ks), {cur}, {Type::scalar()})[0];
     const ValueId vw = b.dyn_view(cur, b.constant_i32(1), b.constant_i32(2));
@@ -419,16 +543,16 @@ void suite_abi_spills(EvidenceReporter& rep) {
         [&](ValueId i, const std::vector<ValueId>& c) {
           const ValueId fi = b.cast(CastOp::ToF64, i);
           return std::vector<ValueId>{b.binary(
-              BinaryOp::Add, c[0], b.binary(BinaryOp::Mul, fi, ps[19]))};
+              BinaryOp::Add, c[0], b.binary(BinaryOp::Mul, fi, live_ssa[19]))};
         })[0];
     ValueId live_sum = b.binary(BinaryOp::Add, lse, sl);
     live_sum =
         b.binary(BinaryOp::Add, live_sum, b.dyn_load(vw, {b.constant_i32(0)}));
-    // Use all 20 live scalars AFTER the dynamic callout boundary.
+    // Consume all 20 pre-computed SSA values AFTER the dynamic callouts.
     for (int k = 0; k < 20; ++k) {
-      live_sum =
-          b.binary(BinaryOp::Add, live_sum,
-                   b.binary(BinaryOp::Mul, ps[k], b.constant(1.0 + 0.1 * k)));
+      live_sum = b.binary(
+          BinaryOp::Add, live_sum,
+          b.binary(BinaryOp::Mul, live_ssa[k], b.constant(1.0 + 0.1 * k)));
     }
     b.target_add(live_sum);
     const AdResult ad = prepare_ad(rep, m, fn);
