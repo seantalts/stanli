@@ -550,6 +550,7 @@ int dce_and_cleanup(Module& m, uint32_t fn_idx, AnalysisCache& C,
 }  // namespace pass_detail
 
 void pass_dce_and_cleanup(Module& m, uint32_t fn_idx, PassStats* stats) {
+  if (has_dyn_types(m, fn_idx)) return;
   // One set of analyses serves each pass until one changes the IR.
   AnalysisCache C(m, fn_idx);
   dce_and_cleanup(m, fn_idx, C, stats);
@@ -628,6 +629,16 @@ bool calls_checked_math(const Op& op) {
     case OpKind::CheckIndex:
     case OpKind::DotRun:
     case OpKind::CustomVjp:
+    case OpKind::DynAlloc:
+    case OpKind::DynView:
+    case OpKind::DynDim:
+    case OpKind::DynLoad:
+    case OpKind::DynStore:
+    case OpKind::DynGather:
+    case OpKind::DynScatterAdd:
+    case OpKind::DynScatterAssign:
+    case OpKind::DynMaterialize:
+    case OpKind::DynNarrowToStatic:
     case OpKind::Count_:
       return false;
   }
@@ -693,6 +704,16 @@ bool value_dependent_pullback(const Module& m, const Op& op) {
     case OpKind::CheckIndex:
     case OpKind::DotRun:
     case OpKind::CustomVjp:
+    case OpKind::DynAlloc:
+    case OpKind::DynView:
+    case OpKind::DynDim:
+    case OpKind::DynLoad:
+    case OpKind::DynStore:
+    case OpKind::DynGather:
+    case OpKind::DynScatterAdd:
+    case OpKind::DynScatterAssign:
+    case OpKind::DynMaterialize:
+    case OpKind::DynNarrowToStatic:
     case OpKind::Count_:
       return false;
   }

@@ -3915,6 +3915,7 @@ bool rows_site(const KernelSite& s, int64_t rows, KernelSite* out,
 
 void pass_vectorize_for_interp(Module& m, uint32_t fn_idx, PassStats* stats,
                                bool block_loops) {
+  if (has_dyn_types(m, fn_idx)) return;
   vectorize_for_interp(m, fn_idx, stats, block_loops);
 }
 

@@ -375,6 +375,117 @@ ValueId Builder::scatter_add(ValueId base, ValueId idx, ValueId v) {
                plain(t, t.elem, static_var_of({base, v})), 0, 0, kMayThrow);
 }
 
+ValueId Builder::dyn_alloc(const std::vector<ValueId>& dims, Elem e,
+                           DynInitKind init, ValueId fill_scalar) {
+  if (dims.empty() || dims.size() > 4)
+    throw std::invalid_argument("Builder::dyn_alloc: rank must be in 1..4");
+  if (init == DynInitKind::SentinelNaN && e != Elem::F64)
+    throw std::invalid_argument(
+        "Builder::dyn_alloc: SentinelNaN requires Elem::F64");
+  if (init == DynInitKind::SentinelIntMin && e != Elem::I32)
+    throw std::invalid_argument(
+        "Builder::dyn_alloc: SentinelIntMin requires Elem::I32");
+  std::vector<ValueId> ins = dims;
+  if (init == DynInitKind::ScalarFill) {
+    if (!fill_scalar.valid())
+      throw std::invalid_argument(
+          "Builder::dyn_alloc: ScalarFill requires fill_scalar");
+    ins.push_back(fill_scalar);
+  }
+  Type out = Type::dyn(static_cast<uint8_t>(dims.size()), e);
+  out.flags = (e == Elem::F64 && init == DynInitKind::ScalarFill)
+                  ? static_var_of({fill_scalar})
+                  : uint8_t{0};
+  return emit1(OpKind::DynAlloc, 0, ins, out, static_cast<uint32_t>(init),
+               static_cast<uint8_t>(dims.size()), kMayThrow);
+}
+
+ValueId Builder::dyn_view(ValueId base, ValueId lo0, ValueId len0, Elem e) {
+  Type out = Type::dyn_vec(e);
+  out.flags = static_var_of({base});
+  return emit1(OpKind::DynView, 0, {base, lo0, len0}, out, 0, 0, kMayThrow);
+}
+
+ValueId Builder::dyn_view_2d(ValueId base, ValueId lo0, ValueId len0,
+                             ValueId d0, ValueId d1, Elem e) {
+  Type out = Type::dyn_mat(e);
+  out.flags = static_var_of({base});
+  return emit1(OpKind::DynView, 0, {base, lo0, len0, d0, d1}, out, 0, 0,
+               kMayThrow);
+}
+
+ValueId Builder::dyn_dim(ValueId buf, uint32_t axis) {
+  if (axis >= m_.type(buf).rank)
+    throw std::invalid_argument("Builder::dyn_dim: axis out of range");
+  return emit1(OpKind::DynDim, 0, {buf}, Type::scalar(Elem::I32), axis, 0, 0);
+}
+
+ValueId Builder::dyn_load(ValueId buf, const std::vector<ValueId>& idx0) {
+  if (idx0.empty() || idx0.size() > 4)
+    throw std::invalid_argument("Builder::dyn_load: bad index count");
+  std::vector<ValueId> ins;
+  ins.reserve(1 + idx0.size());
+  ins.push_back(buf);
+  ins.insert(ins.end(), idx0.begin(), idx0.end());
+  Type out = Type::scalar(m_.type(buf).elem);
+  out.flags = static_var_of({buf});
+  return emit1(OpKind::DynLoad, 0, ins, out, 0, 0, kMayThrow);
+}
+
+ValueId Builder::dyn_store(ValueId buf, const std::vector<ValueId>& idx0,
+                           ValueId val) {
+  if (idx0.empty() || idx0.size() > 4)
+    throw std::invalid_argument("Builder::dyn_store: bad index count");
+  std::vector<ValueId> ins;
+  ins.reserve(2 + idx0.size());
+  ins.push_back(buf);
+  ins.insert(ins.end(), idx0.begin(), idx0.end());
+  ins.push_back(val);
+  Type out = m_.type(buf);
+  out.flags = static_var_of({buf, val});
+  return emit1(OpKind::DynStore, 0, ins, out, 0, 0, kMayThrow);
+}
+
+ValueId Builder::dyn_gather(ValueId base, ValueId idx0) {
+  Type out = Type::dyn_vec(m_.type(base).elem);
+  out.flags = static_var_of({base});
+  return emit1(OpKind::DynGather, 0, {base, idx0}, out, 0, 0, kMayThrow);
+}
+
+ValueId Builder::dyn_scatter_add(ValueId base, ValueId idx0, ValueId vals) {
+  Type out = m_.type(base);
+  out.flags = static_var_of({base, vals});
+  return emit1(OpKind::DynScatterAdd, 0, {base, idx0, vals}, out, 0, 0,
+               kMayThrow);
+}
+
+ValueId Builder::dyn_scatter_assign(ValueId base, ValueId idx0, ValueId vals) {
+  Type out = m_.type(base);
+  out.flags = static_var_of({base, vals});
+  return emit1(OpKind::DynScatterAssign, 0, {base, idx0, vals}, out, 0, 0,
+               kMayThrow);
+}
+
+ValueId Builder::dyn_materialize(ValueId static_src, Elem e) {
+  const Type& st = m_.type(static_src);
+  if (st.is_dyn() || st.rank < 1)
+    throw std::invalid_argument(
+        "Builder::dyn_materialize: source must be a static container");
+  Type out = Type::dyn(st.rank, e);
+  out.flags = static_var_of({static_src});
+  return emit1(OpKind::DynMaterialize, 0, {static_src}, out, 0, 0, kMayThrow);
+}
+
+ValueId Builder::dyn_narrow_to_static(ValueId dyn_src, Type static_type) {
+  if (!m_.type(dyn_src).is_dyn() || static_type.is_dyn() ||
+      static_type.rank < 1)
+    throw std::invalid_argument(
+        "Builder::dyn_narrow_to_static: requires dyn source and static target");
+  static_type.flags = static_var_of({dyn_src});
+  return emit1(OpKind::DynNarrowToStatic, 0, {dyn_src}, static_type, 0, 0,
+               kMayThrow);
+}
+
 ValueId Builder::broadcast(ValueId x, Type t) {
   return emit1(OpKind::Broadcast, 0, {x},
                plain(t, m_.type(x).elem, static_var_of({x})));

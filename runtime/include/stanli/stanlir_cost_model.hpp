@@ -104,6 +104,16 @@ inline int64_t estimated_op_bytes(const Module& m, const Op& op) {
     case OpKind::For:
     case OpKind::While:
     case OpKind::If:
+    case OpKind::DynAlloc:
+    case OpKind::DynView:
+    case OpKind::DynDim:
+    case OpKind::DynLoad:
+    case OpKind::DynStore:
+    case OpKind::DynGather:
+    case OpKind::DynScatterAdd:
+    case OpKind::DynScatterAssign:
+    case OpKind::DynMaterialize:
+    case OpKind::DynNarrowToStatic:
     case OpKind::CustomVjp:
       return 16;
     case OpKind::Select:

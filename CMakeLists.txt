@@ -1131,9 +1131,10 @@ set(STANLI_TESTS_WITHOUT_PCH
   test_init_interp test_jit_fused_kernels test_jit_unload test_json_writer
   test_kernel_dynamic_length test_laplace_capi test_lower_views
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
-  test_rapidjson_ns test_reduce_sum test_rejectprint test_row_kernel
-  test_sampling test_solve_reuse test_solver_runtime
+  test_dyn_threaded test_rapidjson_ns test_reduce_sum test_rejectprint
+  test_row_kernel test_sampling test_solve_reuse test_solver_runtime
   test_sparse_indicator_mv test_stanlir_background_jit
+  test_stanlir_dyn test_stanlir_dyn_fuzzer
   test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_passes_algebra
   test_stanlir_passes_data test_stanlir_passes_dce
   test_stanlir_passes_loops test_stanlir_passes_sroa test_stanlir_reroll
@@ -1928,6 +1929,7 @@ set(STANLI_TESTS
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
+  test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_threaded
   test_stanlir_verify test_stanlir_lower test_stanlir_fuse_glm
   test_stanlir_small_matrix
   test_stanlir_fuzzer
@@ -2862,7 +2864,8 @@ list(APPEND STANLI_DEBUG_SWITCH_TESTS
   # Suites configured with STANLI_POISON_SCRATCH=1: must also run in the
   # debug_switches build where scratch poisoning is compiled in (non-ASan
   # Release builds with STANLI_DEBUG_SWITCHES=OFF compile it out).
-  test_cf_matrix test_bounded_containers test_solver_runtime test_ablate_pass)
+  test_cf_matrix test_bounded_containers test_solver_runtime test_ablate_pass
+  test_stanlir_dyn test_stanlir_dyn_fuzzer)
 foreach(_stanli_switch_test IN LISTS STANLI_DEBUG_SWITCH_TESTS)
   if(TEST ${_stanli_switch_test})
     set_property(TEST ${_stanli_switch_test} APPEND PROPERTY
@@ -2883,7 +2886,8 @@ set(STANLI_TSAN_THREADED_TESTS
   # Runs reduce_sum on 2 threads. It exists only with STANLI_EMBED_STANC,
   # which the CI sanitizer jobs do not set, so only a local sanitizer build
   # with the embedded stanc3 runs it.
-  test_custom_vjp)
+  test_custom_vjp
+  test_dyn_threaded)
 foreach(_stanli_tsan_test IN LISTS STANLI_TSAN_THREADED_TESTS)
   if(TEST ${_stanli_tsan_test})
     set_property(TEST ${_stanli_tsan_test} APPEND PROPERTY
@@ -2916,7 +2920,7 @@ set(STANLI_SAN_PR_TESTS
   test_stanlir_passes_algebra test_stanlir_passes_inline
   test_stanlir_passes_dce test_stanlir_passes_sroa test_stanlir_passes_data
   test_stanlir_passes_loops test_stanlir_passes_stanc
-  test_stanlir_stage test_stanlir_verify
+  test_stanlir_stage test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_threaded test_stanlir_verify
   test_stanlir_lower test_stanlir_fuse_glm test_stanlir_small_matrix test_stanlir_fuzzer
   test_stanlir_background_jit test_stanlir_reroll
   test_stanli_jit test_row_kernel test_parfor_loops test_reduce_sum
@@ -2990,6 +2994,13 @@ if(TARGET test_wa_parallel)
   list(APPEND _stanli_san_pr_targets test_wa_parallel)
 endif()
 add_custom_target(stanli_san_pr_tests DEPENDS ${_stanli_san_pr_targets})
+
+foreach(_stanli_dyn_p1_test test_stanlir_dyn test_stanlir_dyn_fuzzer test_dyn_threaded)
+  if(TEST ${_stanli_dyn_p1_test})
+    set_property(TEST ${_stanli_dyn_p1_test} APPEND PROPERTY LABELS dyn_p1)
+  endif()
+endforeach()
+
 
 # ctest starts the tests with the highest COST first. Without timing data
 # from an earlier run in the same build tree, which is the case in CI, all

@@ -74,8 +74,18 @@ inline bool is_cell_operand(const Op& op, int k) {
       case AdjMode::SelectRoute:
       case AdjMode::UnaryRule:
       case AdjMode::ReduceRule:
+      case AdjMode::DynFillPull:
+      case AdjMode::DynViewPull:
+      case AdjMode::DynLoadPull:
+      case AdjMode::DynStorePull:
+      case AdjMode::DynSkipIdx:
+      case AdjMode::DynGatherPull:
+      case AdjMode::DynScatterAddPull:
+      case AdjMode::DynZeroSlot:
       case AdjMode::Count_:
         return k == 0;
+      case AdjMode::DynScatterAssignPull:
+        return k < 2 && ((op.law >> k) & 1u);
     }
     return k == 0;
   }
@@ -322,7 +332,24 @@ inline BackwardPrimalReads kernel_primal_reads(const Module& m, const Op& op,
       in_active |= static_cast<uint8_t>(1u << k);
     }
   }
-  return eval_site_primal_reads(s, in_active, n_fwd_in);
+  BackwardPrimalReads r = eval_site_primal_reads(s, in_active, n_fwd_in);
+  // Dynamic operands must remain live on the backward pass so each runtime
+  // descriptor carries its exact shape (rank/dims/len) and payload.
+  const bool is_bwd = is_backward_kernel_call(op.sub);
+  for (int k = 0; k < n_fwd_in && k < op.n_in && k < 6; ++k) {
+    const ValueId orig = m.in(op, k);
+    if (orig.valid() && orig.v < m.types.size() && m.type(orig).is_dyn())
+      r.input_mask |= static_cast<uint8_t>(1u << k);
+  }
+  const int n_fwd_out =
+      is_bwd ? (op.n_in >= 2 * n_fwd_in ? (op.n_in - 2 * n_fwd_in) / 2 : 0)
+             : static_cast<int>(op.n_out);
+  for (int k = 0; k < n_fwd_out && k < 6; ++k) {
+    const ValueId orig = is_bwd ? m.in(op, 2 * n_fwd_in + k) : m.out(op, k);
+    if (orig.valid() && orig.v < m.types.size() && m.type(orig).is_dyn())
+      r.output_mask |= static_cast<uint8_t>(1u << k);
+  }
+  return r;
 }
 
 // Whether operand k of a post-AD op is an unread primal placeholder (emitted
@@ -371,6 +398,15 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
       case AdjMode::InsertPull:
       case AdjMode::Lp:
       case AdjMode::SelectRoute:
+      case AdjMode::DynFillPull:
+      case AdjMode::DynViewPull:
+      case AdjMode::DynLoadPull:
+      case AdjMode::DynStorePull:
+      case AdjMode::DynSkipIdx:
+      case AdjMode::DynGatherPull:
+      case AdjMode::DynScatterAddPull:
+      case AdjMode::DynScatterAssignPull:
+      case AdjMode::DynZeroSlot:
       case AdjMode::Count_:
         return false;
     }
@@ -386,6 +422,55 @@ inline bool is_unused_primal_operand(const Module& m, const Op& op, int k) {
     if (k >= n && k < 2 * n) return ((r.input_mask >> (k - n)) & 1u) == 0;
     if (k >= 2 * n + m_out && k < 2 * n + 2 * m_out)
       return ((r.output_mask >> (k - 2 * n - m_out)) & 1u) == 0;
+  }
+  return false;
+}
+
+inline bool is_dyn_op(OpKind k) noexcept {
+  return static_cast<uint16_t>(k) >= static_cast<uint16_t>(OpKind::DynAlloc) &&
+         static_cast<uint16_t>(k) <=
+             static_cast<uint16_t>(OpKind::DynNarrowToStatic);
+}
+
+inline bool has_dyn_ir(const Module& m) noexcept {
+  for (const Type& t : m.types)
+    if (t.is_dyn()) return true;
+  for (const Region& r : m.regions)
+    for (OpId oi : r.ops)
+      if (is_dyn_op(m.op(oi).kind)) return true;
+  return false;
+}
+
+inline bool has_dyn_types(const Module& m, uint32_t fn_idx) noexcept {
+  if (fn_idx >= m.functions.size()) return false;
+  const Function& f = m.functions[fn_idx];
+  for (ValueId v : f.params)
+    if (v.v < m.types.size() && m.types[v.v].is_dyn()) return true;
+  for (ValueId v : f.results)
+    if (v.v < m.types.size() && m.types[v.v].is_dyn()) return true;
+  std::vector<RegionId> stack;
+  if (f.body.valid() && f.body.v < m.regions.size()) stack.push_back(f.body);
+  while (!stack.empty()) {
+    const Region& r = m.regions[stack.back().v];
+    stack.pop_back();
+    for (ValueId a : r.args)
+      if (a.v < m.types.size() && m.types[a.v].is_dyn()) return true;
+    for (OpId oi : r.ops) {
+      const Op& op = m.op(oi);
+      if (is_dyn_op(op.kind)) return true;
+      for (int k = 0; k < op.n_in; ++k) {
+        const ValueId v = m.in(op, k);
+        if (v.v < m.types.size() && m.types[v.v].is_dyn()) return true;
+      }
+      for (int k = 0; k < op.n_out; ++k) {
+        const ValueId v = m.out(op, k);
+        if (v.v < m.types.size() && m.types[v.v].is_dyn()) return true;
+      }
+      for (int k = 0; k < op.n_regions; ++k) {
+        const RegionId cr = op.region_id(k);
+        if (cr.valid() && cr.v < m.regions.size()) stack.push_back(cr);
+      }
+    }
   }
   return false;
 }

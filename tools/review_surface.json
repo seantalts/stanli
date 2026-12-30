@@ -181,7 +181,8 @@
       "path": "runtime/include/stanli/stanlir_types.hpp",
       "category": "ir_spine",
       "invariant": "Core StanLIR scalar/container types, ID handles, Op, Region, and FunctionRole definitions.",
-      "check": "Type compactness, Op trivial copyability, and adj_writes/role predicates stay explicit."
+      "check": "Type compactness, Op trivial copyability, and adj_writes/role predicates stay explicit.",
+      "read_focus": "checked_dyn_product(), DynBuf descriptor layout/factories, Type::is_dyn()/static_size()/storage_doubles(), and adj_writes()."
     },
     {
       "path": "runtime/include/stanli/stanlir_module.hpp",

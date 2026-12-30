@@ -1,0 +1,105 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "p1.types.layout_and_pool",
+      "phase": 1,
+      "min_oracle_checks": 10
+    },
+    {
+      "id": "p1.types.death_size_on_dyn",
+      "phase": 1,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p1.verify.allowlist_and_negatives",
+      "phase": 1,
+      "min_oracle_checks": 10
+    },
+    {
+      "id": "p1.ops.ranks_init_and_lifecycle",
+      "phase": 1,
+      "min_oracle_checks": 10
+    },
+    {
+      "id": "p1.ops.view_transitive_borrow",
+      "phase": 1,
+      "min_oracle_checks": 5
+    },
+    {
+      "id": "p1.ops.scatter_canary_and_gather",
+      "phase": 1,
+      "min_oracle_checks": 10
+    },
+    {
+      "id": "p1.ops.materialize_narrow_and_gating",
+      "phase": 1,
+      "min_oracle_checks": 5
+    },
+    {
+      "id": "p1.ops.adj_cells_control_flow",
+      "phase": 1,
+      "min_oracle_checks": 5
+    },
+    {
+      "id": "p1.tape.deepcopy_and_multisweep",
+      "phase": 1,
+      "min_oracle_checks": 10
+    },
+    {
+      "id": "p1.kernels.whitelist_and_fail_closed",
+      "phase": 1,
+      "min_oracle_checks": 20
+    },
+    {
+      "id": "p1.lifetime.plateau_reject_executor_wa",
+      "phase": 1,
+      "min_oracle_checks": 10
+    },
+    {
+      "id": "p1.selftests.negative_oracles",
+      "phase": 1,
+      "min_oracle_checks": 6
+    },
+    {
+      "id": "p1.fuzzer.randomized_4oracle",
+      "phase": 1,
+      "min_oracle_checks": 100
+    },
+    {
+      "id": "p1.threaded.compile",
+      "phase": 1,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p1.threaded.1w",
+      "phase": 1,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p1.threaded.2w",
+      "phase": 1,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p1.threaded.8w",
+      "phase": 1,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p2.jit.parity",
+      "phase": 2,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p3.stan.lowering",
+      "phase": 3,
+      "min_oracle_checks": 1
+    },
+    {
+      "id": "p4.retirement.rss",
+      "phase": 4,
+      "min_oracle_checks": 1
+    }
+  ]
+}

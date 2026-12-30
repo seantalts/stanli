@@ -35,6 +35,18 @@ inline constexpr uint8_t kAdjZeroRange = 1u << 3;
 inline constexpr uint8_t kDescending = 1u << 0;
 inline constexpr uint8_t kGatherRun = 1u << 1;
 
+// Explicit initialization mode for DynAlloc (Op::aux).
+enum class DynInitKind : uint8_t {
+  Zero = 0,
+  SentinelNaN = 1,
+  SentinelIntMin = 2,
+  ScalarFill = 3,
+};
+
+// Law flags for DynStore (Op::law).
+inline constexpr uint8_t kDynStoreInPlace = 1u << 0;
+inline constexpr uint8_t kDynStoreSaveOld = 1u << 1;
+
 inline constexpr uint32_t kLog1pChecked = 1;
 inline constexpr uint32_t kFmaContracted = 1;
 inline constexpr uint32_t kFmaNegProduct = 2;
@@ -148,8 +160,18 @@ struct OpTraits {
   X(AdjRead,      37, kStagePostAD | kStageCore,              kTraitNone,                                                1,  5, 1,  1, 0) \
   X(Copy,         38, kStageHigh | kStagePostAD,              kTraitPure,                                                1,  1, 1,  1, 0) \
   X(CheckIndex,   39, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                            1,  1, 1,  1, 0) \
-  X(DotRun,       40, kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,                         4,  4, 1,  1, 0) \
-  X(CustomVjp,    41, kStageHigh,                             kTraitHasRegions,                                          2, -1, 1, -1, 1)
+  X(DotRun,            40, kStageHigh | kStagePostAD | kStageCore, kTraitPure | kTraitPassesPointers,                     4,  4, 1,  1, 0) \
+  X(CustomVjp,         41, kStageHigh,                             kTraitHasRegions,                                      2, -1, 1, -1, 1) \
+  X(DynAlloc,          42, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  5, 1,  1, 0) \
+  X(DynView,           43, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  5, 1,  1, 0) \
+  X(DynDim,            44, kStageHigh | kStagePostAD | kStageCore, kTraitPure,                                            1,  1, 1,  1, 0) \
+  X(DynLoad,           45, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow,                                        2,  5, 1,  1, 0) \
+  X(DynStore,          46, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  6, 1,  1, 0) \
+  X(DynGather,         47, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 2,  2, 1,  1, 0) \
+  X(DynScatterAdd,     48, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  3, 1,  1, 0) \
+  X(DynScatterAssign,  49, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 3,  3, 1,  1, 0) \
+  X(DynMaterialize,    50, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  1, 1,  1, 0) \
+  X(DynNarrowToStatic, 51, kStageHigh | kStagePostAD | kStageCore, kTraitMayThrow | kTraitPassesPointers,                 1,  1, 1,  1, 0)
 
 // X(name, id, reads, has_pullback, overwrites, block_flags)
 #define STANLI_IR_UNARY_OPS(X)                                                                           \
@@ -247,7 +269,7 @@ struct OpTraits {
   X(BinaryRule,  10, false)    \
   X(TernaryRule, 11, true)     \
   X(ReduceRule,  12, false)    \
-  X(DotRule,     13, false)
+  X(DotRule,              13, false)   X(DynFillPull,          14, false)   X(DynViewPull,          15, false)   X(DynLoadPull,          16, false)   X(DynStorePull,         17, false)   X(DynSkipIdx,           18, true)    X(DynGatherPull,        19, false)   X(DynScatterAddPull,    20, false)   X(DynScatterAssignPull, 21, false)   X(DynZeroSlot,          22, false)
 // clang-format on
 
 #define STANLI_ENUM_ENTRY_ID(name, id, ...) name = id,
@@ -532,7 +554,17 @@ inline constexpr bool adj_supports_overwrite(AdjMode mode, uint32_t aux) {
     case AdjMode::InsertPull:
     case AdjMode::SelectRoute:
     case AdjMode::ReduceRule:
+    case AdjMode::DynSkipIdx:
+      return true;
     case AdjMode::DotRule:
+    case AdjMode::DynFillPull:
+    case AdjMode::DynViewPull:
+    case AdjMode::DynLoadPull:
+    case AdjMode::DynStorePull:
+    case AdjMode::DynGatherPull:
+    case AdjMode::DynScatterAddPull:
+    case AdjMode::DynScatterAssignPull:
+    case AdjMode::DynZeroSlot:
     case AdjMode::Count_:
       return false;
   }

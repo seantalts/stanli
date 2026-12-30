@@ -506,6 +506,32 @@ void derivative_edges(const Module& m, const FnInfo& info, F&& edge_any) {
         for (int k = 0; k < op.n_out; ++k)
           for (int j = 0; j < op.n_in; ++j) edge(m.in(op, j), m.out(op, k));
         break;
+      case OpKind::DynAlloc:
+        if (static_cast<DynInitKind>(op.aux) == DynInitKind::ScalarFill &&
+            op.n_in >= 1 && op.n_out >= 1)
+          edge(m.in(op, op.n_in - 1), m.out(op, 0));
+        break;
+      case OpKind::DynView:
+      case OpKind::DynGather:
+      case OpKind::DynMaterialize:
+      case OpKind::DynNarrowToStatic:
+      case OpKind::DynLoad:
+        if (op.n_in >= 1 && op.n_out >= 1) edge(m.in(op, 0), m.out(op, 0));
+        break;
+      case OpKind::DynStore:
+        if (op.n_in >= 3 && op.n_out >= 1) {
+          edge(m.in(op, 0), m.out(op, 0));
+          edge(m.in(op, op.n_in - 1), m.out(op, 0));
+        }
+        break;
+      case OpKind::DynScatterAdd:
+      case OpKind::DynScatterAssign:
+        if (op.n_in >= 3 && op.n_out >= 1) {
+          edge(m.in(op, 0), m.out(op, 0));
+          edge(m.in(op, 2), m.out(op, 0));
+        }
+        break;
+      case OpKind::DynDim:
       case OpKind::Count_:
         break;
     }

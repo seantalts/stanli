@@ -269,6 +269,92 @@ class ScratchMark {
   std::unique_ptr<ScratchArena> fallback_;
 };
 
+// Per-runner pool of growable 64-byte-aligned home buffers indexed by strong
+// HomeId (1-based; HomeId{0} is unowned/empty). Non-copyable so runners and
+// workers can never accidentally shallow-copy payload ownership. Provides
+// O(slots) high-water-mark memory reuse across loop trips and evaluations.
+class DynStoragePool {
+ public:
+  static constexpr size_t kAlign = 64;
+
+  DynStoragePool() = default;
+  ~DynStoragePool() = default;
+  DynStoragePool(const DynStoragePool&) = delete;
+  DynStoragePool& operator=(const DynStoragePool&) = delete;
+  DynStoragePool(DynStoragePool&&) noexcept = default;
+  DynStoragePool& operator=(DynStoragePool&&) noexcept = default;
+
+  double* resize(uint32_t slot_id, int64_t n) {
+    if (slot_id == 0)
+      throw std::logic_error("DynStoragePool::resize: invalid HomeId 0");
+    if (n < 0)
+      throw std::domain_error("DynStoragePool::resize: negative element count");
+    if (n == 0) return nullptr;
+    if (static_cast<uint64_t>(n) >
+        static_cast<uint64_t>(static_cast<size_t>(-1) / sizeof(double)))
+      throw std::length_error("DynStoragePool::resize: byte size overflow");
+    const size_t idx = static_cast<size_t>(slot_id - 1);
+    if (idx >= slots_.size()) slots_.resize(idx + 1);
+    Slot& s = slots_[idx];
+    const size_t need = static_cast<size_t>(n);
+    if (s.cap >= need) return reinterpret_cast<double*>(s.ptr);
+    size_t grow = s.cap > 0 ? s.cap : 0;
+    if (grow > static_cast<size_t>(-1) / 2)
+      grow = need;
+    else
+      grow = std::max(need, grow * 2);
+    const size_t bytes = grow * sizeof(double);
+    if (bytes / sizeof(double) != grow) throw std::bad_alloc();
+    std::byte* raw = static_cast<std::byte*>(
+        ::operator new(bytes, std::align_val_t{kAlign}));
+    Slot next(raw, grow);
+    s = std::move(next);
+    return reinterpret_cast<double*>(s.ptr);
+  }
+
+  double* resize_zero(uint32_t slot_id, int64_t n) {
+    double* p = resize(slot_id, n);
+    if (p != nullptr)
+      std::memset(p, 0, static_cast<size_t>(n) * sizeof(double));
+    return p;
+  }
+
+  size_t bytes_allocated() const noexcept {
+    size_t total = 0;
+    for (const Slot& s : slots_) total += s.cap * sizeof(double);
+    return total;
+  }
+  size_t slot_count() const noexcept { return slots_.size(); }
+
+ private:
+  struct Slot {
+    std::byte* ptr = nullptr;
+    size_t cap = 0;
+    Slot() = default;
+    Slot(std::byte* p, size_t c) noexcept : ptr(p), cap(c) {}
+    ~Slot() {
+      if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{kAlign});
+    }
+    Slot(const Slot&) = delete;
+    Slot& operator=(const Slot&) = delete;
+    Slot(Slot&& o) noexcept : ptr(o.ptr), cap(o.cap) {
+      o.ptr = nullptr;
+      o.cap = 0;
+    }
+    Slot& operator=(Slot&& o) noexcept {
+      if (this != &o) {
+        if (ptr != nullptr) ::operator delete(ptr, std::align_val_t{kAlign});
+        ptr = o.ptr;
+        cap = o.cap;
+        o.ptr = nullptr;
+        o.cap = 0;
+      }
+      return *this;
+    }
+  };
+  std::vector<Slot> slots_;
+};
+
 // Per-evaluation resources that are neither graph structure nor arena state.
 // The caller owns every pointed-to resource. In particular, an RNG stream
 // belongs to one chain/drawing thread, never to a compiled model or executor.
