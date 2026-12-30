@@ -11535,8 +11535,26 @@ bool Lowerer::may_contain_dyn(const Expr& a, bool include_1d_slices,
     const Binding* b = lookup(nm);
     return b && b->val.scalar() && b->val.is_int && b->val.known;
   };
+  auto is_known_int_rec = [&](auto&& self, const Expr& ex, int d) -> bool {
+    if (d > 4) return false;
+    if (is_known_int_expr_pure(ex, known_int_var)) return true;
+    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
+        ex.args[0].kind == Expr::Var) {
+      Binding* b = find_local(ex.args[0].name);
+      const Val* ev = (b && b->val.known && b->val.is_int)
+                          ? &b->val
+                          : lookup_extern_int_array(ex.args[0], b);
+      if (!ev || !ev->known || !ev->is_int) return false;
+      for (size_t k = 1; k < ex.args.size(); ++k)
+        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+            !self(self, ex.args[k].args[0], d + 1))
+          return false;
+      return true;
+    }
+    return false;
+  };
   const auto is_known_int = [&](const Expr& ex) {
-    return is_known_int_expr_pure(ex, known_int_var);
+    return is_known_int_rec(is_known_int_rec, ex, 0);
   };
   if (a.kind == Expr::Var)
     if (const Binding* b = lookup(a.name)) return b->val.is_dyn();
@@ -11597,6 +11615,7 @@ vector<Val> Lowerer::eval_args_checked_dyn(const Expr& e, bool* any_dyn) {
 
 bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (in_prepare_data_) return false;
+  if (should_prefer_unroll(UnrollSite::BoundedDeclare)) return false;
   const mir::SizedType& type = s.decl_type;
   const bool is_vec = type.base == "SVector" || type.base == "SRowVector";
   const bool is_mat = type.base == "SMatrix";
@@ -11664,22 +11683,48 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
       ((base.is_dyn() && base.dyn_rank() >= 2) ||
        (!base.is_dyn() && base.cap_dims().size() >= 2));
 
+  auto is_static_known_int = [&](auto&& self, const Expr& ex, int depth) -> bool {
+    if (depth > 4) return false;
+    long v = 0;
+    if (try_int(ex, &v)) return true;
+    if (ex.kind == Expr::Var) {
+      const Binding* b = lookup(ex.name);
+      return b && b->val.scalar() && b->val.is_int && b->val.known;
+    }
+    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
+        ex.args[0].kind == Expr::Var) {
+      Binding* b = find_local(ex.args[0].name);
+      const Val* ev = (b && b->val.known && b->val.is_int)
+                          ? &b->val
+                          : lookup_extern_int_array(ex.args[0], b);
+      if (!ev || !ev->known || !ev->is_int) return false;
+      for (size_t k = 1; k < ex.args.size(); ++k) {
+        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+            !self(self, ex.args[k].args[0], depth + 1))
+          return false;
+      }
+      return true;
+    }
+    return false;
+  };
   bool has_multi = false;
   bool has_rt_range = false;
   for (const Expr& ix : idx) {
     if (ix.kind == Expr::IndexMulti) {
       has_multi = true;
     } else if (ix.kind == Expr::IndexBetween && ix.args.size() == 2) {
-      long l = 0, h = 0;
-      if (!try_int(ix.args[0], &l) || !try_int(ix.args[1], &h))
+      if (!is_static_known_int(is_static_known_int, ix.args[0], 0) ||
+          !is_static_known_int(is_static_known_int, ix.args[1], 0))
         has_rt_range = true;
     } else if (ix.kind == Expr::IndexUpfrom && ix.args.size() == 1) {
-      long l = 0;
-      if (!try_int(ix.args[0], &l)) has_rt_range = true;
+      if (!is_static_known_int(is_static_known_int, ix.args[0], 0))
+        has_rt_range = true;
     }
   }
   if (!base.is_dyn() && !has_multi && !has_rt_range) return nullopt;
   if (in_prepare_data_ && !base.is_dyn()) return nullopt;
+  if (!base.is_dyn() && should_prefer_unroll(UnrollSite::BoundedSlice))
+    return nullopt;
   // Static base with multi-index where index itself is statically known:
   // still fine to route through DynGather ONLY if the index is dynamic/bounded;
   // keep pure static multi-index on static path for zero regression.
@@ -11807,6 +11852,9 @@ optional<Val> Lowerer::try_dyn_indexed(const Val& base,
     }
     if (idx[0].kind == Expr::IndexMulti && idx[0].args.size() == 1) {
       const Val iv = expr(idx[0].args[0]);
+      if (!base.is_dyn() && !base.is_bounded() && !iv.is_dyn() &&
+          !iv.is_bounded() && idx[0].args[0].data_only)
+        return nullopt;
       const Val idx0 = dyn_eval_idx_vec0(iv, ext, "vector[multi] indexing");
       ValueId bv = (base.is_int && !base.is_dyn())
                        ? to_dyn(base, 1, Elem::I32).v
@@ -11936,20 +11984,47 @@ bool Lowerer::try_dyn_assign(const Stmt& s, Binding* target, const Val& base,
   const bool whole =
       std::all_of(s.lhs_idx.begin(), s.lhs_idx.end(),
                   [](const Expr& i) { return i.kind == Expr::IndexAll; });
+  auto is_static_known_int = [&](auto&& self, const Expr& ex, int depth) -> bool {
+    if (depth > 4) return false;
+    long v = 0;
+    if (try_int(ex, &v)) return true;
+    if (ex.kind == Expr::Var) {
+      const Binding* b = lookup(ex.name);
+      return b && b->val.scalar() && b->val.is_int && b->val.known;
+    }
+    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
+        ex.args[0].kind == Expr::Var) {
+      Binding* b = find_local(ex.args[0].name);
+      const Val* ev = (b && b->val.known && b->val.is_int)
+                          ? &b->val
+                          : lookup_extern_int_array(ex.args[0], b);
+      if (!ev || !ev->known || !ev->is_int) return false;
+      for (size_t k = 1; k < ex.args.size(); ++k) {
+        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+            !self(self, ex.args[k].args[0], depth + 1))
+          return false;
+      }
+      return true;
+    }
+    return false;
+  };
   bool has_multi = false, has_rt_range = false;
   for (const Expr& ix : s.lhs_idx) {
     if (ix.kind == Expr::IndexMulti) has_multi = true;
     if (ix.kind == Expr::IndexBetween && ix.args.size() == 2) {
-      long l = 0, h = 0;
-      if (!try_int(ix.args[0], &l) || !try_int(ix.args[1], &h))
+      if (!is_static_known_int(is_static_known_int, ix.args[0], 0) ||
+          !is_static_known_int(is_static_known_int, ix.args[1], 0))
         has_rt_range = true;
     }
     if (ix.kind == Expr::IndexUpfrom && ix.args.size() == 1) {
-      long l = 0;
-      if (!try_int(ix.args[0], &l)) has_rt_range = true;
+      if (!is_static_known_int(is_static_known_int, ix.args[0], 0))
+        has_rt_range = true;
     }
   }
   if (!base.is_dyn() && !rhs.is_dyn() && !has_multi && !has_rt_range)
+    return false;
+  if (!base.is_dyn() && !rhs.is_dyn() &&
+      should_prefer_unroll(UnrollSite::BoundedSlice))
     return false;
   if (!base.is_dyn() && !rhs.is_dyn() && has_multi && !has_rt_range) {
     bool idx_dyn = false;
@@ -12132,6 +12207,8 @@ optional<Val> Lowerer::try_dyn_reduction(const Expr& e,
   if (e.args.size() != (r2 ? 2u : 1u)) return nullopt;
   if (r1 && include_1d_slices && is_fixed_width_affine_slice_pure(e.args[0]))
     return nullopt;
+  if (include_1d_slices && should_prefer_unroll(UnrollSite::RangedReduction))
+    return nullopt;
   if (!any_arg_may_contain_dyn(e, include_1d_slices)) return nullopt;
 
   bool any_dyn = false;
@@ -12244,6 +12321,9 @@ optional<Val> Lowerer::try_dyn_linalg(const Expr& e) {
            !mir::language_scalar(e.args[0]) && !mir::language_scalar(e.args[1]))
     kind = DL::MatMul;
   if (kind == DL::None) return nullopt;
+  if (should_prefer_unroll(UnrollSite::BoundedLinalg) &&
+      !any_arg_may_contain_dyn(e, false))
+    return nullopt;
   if (!any_arg_may_contain_dyn(e, true)) return nullopt;
 
   bool any_dyn = false;
@@ -12572,6 +12652,9 @@ optional<Val> Lowerer::try_dyn_elementwise(const Expr& e) {
   if (e.fn_lib != Expr::Lib::StanLib || e.args.empty() || e.args.size() > 3)
     return nullopt;
   if (!is_elementwise_slice_funapp(e)) return nullopt;
+  if (should_prefer_unroll(UnrollSite::BoundedSlice) &&
+      !any_arg_may_contain_dyn(e, false))
+    return nullopt;
   if (!any_arg_may_contain_dyn(e, true)) return nullopt;
 
   bool any_dyn = false;
@@ -13676,8 +13759,26 @@ bool Lowerer::may_contain_bounded(const Expr& a, bool include_1d_slices,
     const Binding* b = lookup(nm);
     return b && b->val.scalar() && b->val.is_int && b->val.known;
   };
+  auto is_known_int_rec = [&](auto&& self, const Expr& ex, int d) -> bool {
+    if (d > 4) return false;
+    if (is_known_int_expr_pure(ex, known_int_var)) return true;
+    if (ex.kind == Expr::Indexed && !ex.args.empty() &&
+        ex.args[0].kind == Expr::Var) {
+      Binding* b = find_local(ex.args[0].name);
+      const Val* ev = (b && b->val.known && b->val.is_int)
+                          ? &b->val
+                          : lookup_extern_int_array(ex.args[0], b);
+      if (!ev || !ev->known || !ev->is_int) return false;
+      for (size_t k = 1; k < ex.args.size(); ++k)
+        if (ex.args[k].kind != Expr::IndexSingle || ex.args[k].args.size() != 1 ||
+            !self(self, ex.args[k].args[0], d + 1))
+          return false;
+      return true;
+    }
+    return false;
+  };
   const auto is_known_int = [&](const Expr& ex) {
-    return is_known_int_expr_pure(ex, known_int_var);
+    return is_known_int_rec(is_known_int_rec, ex, 0);
   };
   if (a.kind == Expr::Var)
     if (const Binding* b = lookup(a.name)) return b->val.is_bounded();
@@ -14106,7 +14207,8 @@ optional<Lowerer::RangeArgument> Lowerer::runtime_range(const Expr& arg) {
   const Expr& lo_e = arg.args[1].args[0];
   const Expr& hi_e = arg.args[1].args[1];
   if (arg.args[0].kind == Expr::Var) {
-    if (const Binding* b = lookup(arg.args[0].name); b && b->val.is_bounded())
+    if (const Binding* b = lookup(arg.args[0].name);
+        b && (b->val.is_bounded() || b->val.is_dyn()))
       return nullopt;
   }
   // Stan evaluates v, then lo, then hi, each once, and then checks the

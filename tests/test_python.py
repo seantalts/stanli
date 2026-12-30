@@ -3086,7 +3086,7 @@ def test_write_array_with_a_draw_dependent_loop_needs_no_interpreter():
 def test_construction_errors_raise_runtime_error():
     lp_error = (FIXTURES / "wapar_lp_error.stan").read_text()
     _, error, notes = _build_and_warn(lp_error, None)
-    assert error is not None and "log_prob cannot be compiled: an extent or index is not an integer known at compile time" in error, error
+    assert error is not None and "log_prob cannot be compiled: cholesky_decompose: needs a square matrix" in error, error
     assert notes == []
     with mock.patch.dict(os.environ, {"STANLI_NO_INTERPRETER": "1"}):
         _, strict_error, _ = _build_and_warn(lp_error, None)

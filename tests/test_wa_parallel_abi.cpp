@@ -161,8 +161,8 @@ int main() {
                  std::string::npos,
          "write_array needs no interpreter and the model samples");
   expect(sequential["wapar_lp_error"].find(
-             "log_prob cannot be compiled: an extent or index is not an "
-             "integer known at compile time") != std::string::npos,
+             "log_prob cannot be compiled: cholesky_decompose: needs a square "
+             "matrix") != std::string::npos,
          "the log_prob error reaches the binding");
 
   {
@@ -176,8 +176,8 @@ int main() {
     expect(want["wapar_wa_fallback"] == sequential["wapar_wa_fallback"],
            "the strict switch leaves a model without fallback unchanged");
     expect(want["wapar_both_error"].find(
-               "log_prob cannot be compiled: an extent or index is not an "
-               "integer known at compile time") != std::string::npos,
+               "log_prob cannot be compiled: cholesky_decompose: needs a "
+               "square matrix") != std::string::npos,
            "the log_prob error wins when both sides fail");
   }
 

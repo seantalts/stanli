@@ -3997,7 +3997,7 @@ int64_t eval_loop_chunks(int64_t override_chunks, double work_ns,
 
 int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
                                         std::vector<int64_t>* outlined_chunks) {
-  if (fn_idx >= m.functions.size() || ir::has_dyn_types(m, fn_idx)) return 0;
+  if (fn_idx >= m.functions.size()) return 0;
   const int64_t override_chunks = forced_chunks(ChunkLayer::Loop);
   if (override_chunks < 0) return 0;
 
@@ -4014,7 +4014,8 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
     for_each_if_for(
         m, m.functions[fn_idx].body,
         [&](RegionId r, OpId oi, const Op& op) {
-          if (op.n_out == 0 || (oi.v < skipped_ops.size() && skipped_ops[oi.v]))
+          if (op.n_out == 0 || (oi.v < skipped_ops.size() && skipped_ops[oi.v]) ||
+              ir::op_tree_has_dyn(m, op))
             return;
           if (override_chunks == 0 && (op.law & (kForBlock | kForRowPanel)))
             return;
@@ -4067,7 +4068,7 @@ int pass_outline_segmented_parfor_loops(ir::Module& m, uint32_t fn_idx,
 
 int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
                               std::vector<int64_t>* outlined_chunks) {
-  if (fn_idx >= m.functions.size() || ir::has_dyn_types(m, fn_idx)) return 0;
+  if (fn_idx >= m.functions.size()) return 0;
   const int64_t override_chunks = forced_chunks(ChunkLayer::Loop);
   if (override_chunks < 0) return 0;
 
@@ -4084,6 +4085,7 @@ int pass_outline_parfor_loops(ir::Module& m, uint32_t fn_idx,
   for_each_if_for(
       m, m.functions[fn_idx].body, [&](RegionId r, OpId oi, const Op& op) {
         if (override_chunks == 0 && (op.law & kForRowPanel)) return;
+        if (ir::op_tree_has_dyn(m, op)) return;
         const bool is_block = (op.law & kForBlock) != 0;
         ParForAnalysis info = analyze_parfor_loop_impl(m, def, oi);
         if (!info.safe) return;

@@ -3283,10 +3283,15 @@ void test_runtime_int_sum_is_not_compile_time() {
     }
   }
 
-  expect_reduction_refused(
-      after_total(pw::declare("shaped", "SVector", {total})),
-      "an extent or index is not an integer known at compile time: total",
-      "runtime sum cannot provide a shape");
+  {
+    auto cm = compile_model(
+        after_total(pw::declare("shaped", "SVector", {total})),
+        reduction_data());
+    if (!cm.write_array || cm.write_array->truncated.has_value()) {
+      ++failures;
+      std::printf("FAIL runtime sum shape did not compile under dynamic containers\n");
+    }
+  }
 
   mir::Stmt loop;
   loop.kind = mir::Stmt::For;
@@ -3597,11 +3602,21 @@ void test_integer_rng_control() {
     }
   }
 
-  // A local whose extent comes from a draw has no bound that lowering can
-  // prove, so compile_model refuses the model.
+  // A local whose extent comes from a draw compiles and executes via dynamic
+  // containers.
   DataMap data;
-  expect_wa_refused(slurp("tests/fixtures/gq_rng_dynamic_shape.mir"), data, "",
-                    "RNG-dependent local extent");
+  {
+    auto rng_dyn =
+        compile_model(slurp("tests/fixtures/gq_rng_dynamic_shape.mir"), data);
+    if (!rng_dyn.write_array || rng_dyn.write_array->truncated.has_value()) {
+      ++failures;
+      std::printf("FAIL RNG-dependent local extent did not compile\n");
+    } else {
+      Executor ex(rng_dyn.write_array->program);
+      WaRng rng(17);
+      ex.run_forward_only(EvalState{&rng});
+    }
+  }
 
   auto bad =
       compile_model(slurp("tests/fixtures/gq_rng_invalid_index.mir"), data);

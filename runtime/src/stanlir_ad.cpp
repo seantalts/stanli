@@ -812,7 +812,7 @@ class VersionCoalescer {
 
   void consider(ValueId v, const std::vector<uint8_t>& pinned,
                 const std::vector<uint8_t>& excluded) {
-    if (m_.type(v).size() < 2 || pinned[v.v] ||
+    if (m_.type(v).is_dyn() || m_.type(v).size() < 2 || pinned[v.v] ||
         (v.v < excluded.size() && excluded[v.v]) || kidx_[v.v] >= 0)
       return;
     kidx_[v.v] = (int32_t)vals_.size();
@@ -1057,7 +1057,9 @@ class VersionCoalescer {
   void merge(ValueId x, ValueId y, bool cell,
              const std::vector<uint8_t>* cell_ok) {
     const int a = k(x), b = k(y);
-    if (a < 0 || b < 0 || m_.type(x).size() != m_.type(y).size()) return;
+    if (a < 0 || b < 0 || m_.type(x).is_dyn() || m_.type(y).is_dyn() ||
+        m_.type(x).size() != m_.type(y).size())
+      return;
     auto merge_in = [&](std::vector<int>& root,
                         std::map<int, std::vector<int>>& classes,
                         bool check_storage) {
@@ -1100,7 +1102,6 @@ class VersionCoalescer {
 }  // namespace
 
 void coalesce_versions(Module& m, uint32_t fn_idx) {
-  if (has_dyn_types(m, fn_idx)) return;
   const FnInfo info = pass_detail::analyze(m, fn_idx, /*activity=*/false);
   VersionCoalescer c(m, fn_idx, info, {});
   if (c.empty()) return;
@@ -1961,10 +1962,9 @@ void ReverseAd::plan_versions() {
   std::vector<uint8_t> cell_ok(m_.types.size(), 0);
   for (size_t v = 0; v < uf_.size(); ++v) {
     const ValueId x{(uint32_t)v};
-    cell_ok[v] = active(m_, x) && class_size[cell_class(x)] == 1 && !va_[v] &&
-                 !fused_outer_[v];
+    cell_ok[v] = !m_.type(x).is_dyn() && active(m_, x) &&
+                 class_size[cell_class(x)] == 1 && !va_[v] && !fused_outer_[v];
   }
-  if (has_dyn_) return;
   VersionCoalescer c(m_, fn_idx_, info_, excluded);
   if (c.empty()) return;
   c.run(&cell_ok);
@@ -2295,7 +2295,7 @@ bool ReverseAd::is_scalar_one(ValueId v) const {
 
 void ReverseAd::plan_reciprocals() {
   op_recip_.assign(m_.num_ops(), ValueId{});
-  if (is_callback() || has_dyn_) return;
+  if (is_callback()) return;
   const Function& fn = m_.functions[fn_idx_];
   ValueMap empty;
   plan_reciprocals_region(fn.body, empty);
@@ -2507,8 +2507,8 @@ bool ReverseAd::immutable_table(ValueId x) const {
 // same op from the same operands. A vector that a loop computes is never an
 // operand, since an Insert may overwrite it in place before the Bwd runs.
 bool ReverseAd::remat_op(OpId oi) const {
-  if (has_dyn_) return false;
   const Op op = m_.op(oi);
+  if (op_has_dyn(m_, op)) return false;
   if (op.n_out != 1 || op.n_regions != 0) return false;
   switch (op.kind) {
     case OpKind::Extract:
@@ -2620,7 +2620,6 @@ bool ReverseAd::remat_alu_op(OpId oi) const {
 // so needed_ is maximal, and applies identically to joint FwdBwd, split
 // Fwd/Bwd, and While-bearing regions.
 void ReverseAd::plan_remat_alu() {
-  if (has_dyn_) return;
   constexpr size_t kMaxRematClosure = 4;
   // Also skip if a needed value is overwritten in place (save_old_ owns it).
   auto is_overwritten = [&](ValueId v) {
@@ -2639,6 +2638,7 @@ void ReverseAd::plan_remat_alu() {
       const ValueId y = m_.out(op);
       const RegionId r = info_.op_region[oi.v];
       if (!needed_[y.v] || remat_[y.v] || !tape_repeated_[r.v] ||
+          m_.type(y).is_dyn() || op_has_dyn(m_, op) ||
           is_overwritten(y) || !remat_alu_op(oi))
         continue;
       const int64_t saved_words = m_.type(y).size();
@@ -2715,16 +2715,6 @@ bool ReverseAd::has_reverse(OpId oi) const {
 // that can execute Fwd and Bwd together inside one loop in
 // FunctionRole::FwdBwd.
 void ReverseAd::plan_fused_loops() {
-  if (has_dyn_) {
-    fused_for_.assign(m_.num_ops(), 0);
-    fused_outer_.assign(m_.types.size(), 0);
-    fused_body_.assign(m_.regions.size(), 0);
-    tape_repeated_ = info_.region_repeated;
-    enter_ord_.assign(m_.num_ops(), 0);
-    class_owner_.assign(m_.types.size(), RegionId{});
-    class_max_ord_.assign(m_.types.size(), 0);
-    return;
-  }
   const size_t nv = m_.types.size(), nr = m_.regions.size(), no = m_.num_ops();
   fused_for_.assign(no, 0);
   fused_body_.assign(nr, 0);
@@ -2757,7 +2747,7 @@ void ReverseAd::plan_fused_loops() {
     for (OpId oi : m_.region(r).ops) {
       const Op op = m_.op(oi);
       if (!in_non_fused && op.kind == OpKind::For && !(op.law & kForReverse) &&
-          op.n_out == 0 && op.n_regions == 1 &&
+          op.n_out == 0 && op.n_regions == 1 && !op_tree_has_dyn(m_, op) &&
           m_.region(op, 0).args.size() == 1 && has_reverse(oi)) {
         const RegionId body = op.region_id(0);
         bool ok = true;
@@ -3032,8 +3022,7 @@ void ReverseAd::plan_reduce_loops() {
   reduce_.clear();
   reduce_idx_.clear();
   const Function& fn = m_.functions[fn_idx_];
-  if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb ||
-      has_dyn_)
+  if (!opt_.joint || opt_.multi_sweep || fn.role != FunctionRole::LogProb)
     return;
   const auto const_value = [&](ValueId v, double* x) {
     return is_const_f64(m_, info_.def_op, v, x);
@@ -3059,7 +3048,8 @@ void ReverseAd::plan_reduce_loops() {
   };
   for (OpId oi : info_.ops) {
     const Op op = m_.op(oi);
-    if (op.kind != OpKind::For || fused_for_[oi.v]) continue;
+    if (op.kind != OpKind::For || fused_for_[oi.v] || op_tree_has_dyn(m_, op))
+      continue;
     bool skip = false;
     for (RegionId r = info_.op_region[oi.v]; r.valid() && !skip;
          r = info_.region_parent[r.v])
@@ -4392,7 +4382,7 @@ void ReverseAd::gen_if(OpId oi, ValueMap& map) {
 //      popped bounds (lo_pop, hi_pop) already in scope narrows to
 //      kAdjZeroRange.
 void optimize_seq_insert_lse(Module& m, uint32_t fn_idx) {
-  if (fn_idx == kNone || fn_idx >= m.functions.size() || has_dyn_ir(m)) return;
+  if (fn_idx == kNone || fn_idx >= m.functions.size()) return;
   Function& fn = m.functions[fn_idx];
   if (!fn.body.valid()) return;
   const size_t nv = m.types.size();
@@ -4599,7 +4589,7 @@ void pass_optimize_adj_zeroing(Module& m, uint32_t fn_idx,
                                const std::vector<ValueId>& io_results) {
   Function& fn = m.functions[fn_idx];
   if ((fn.role != FunctionRole::FwdBwd && fn.role != FunctionRole::Bwd) ||
-      fn.multi_sweep || fn.n_adj_cells == 0 || fn.n_adj <= 0 || has_dyn_ir(m) ||
+      fn.multi_sweep || fn.n_adj_cells == 0 || fn.n_adj <= 0 ||
       fn.n_adj_entry < 0)
     return;
   const uint32_t nc = fn.n_adj_cells;

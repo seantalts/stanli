@@ -1905,8 +1905,17 @@ class SchemaTest(unittest.TestCase):
     def test_every_local_model_carries_a_reference(self):
         # The replay iterates the reference file, so a model that failed to
         # record is not a failure anywhere: it is simply never run.
-        models = self._models
-        self.assertFalse(set(local_cases()) - set(models))
+        # Dynamic-container regressions verified by test_dyn_cmdstan_parity carry
+        # their CmdStan references in tests/fixtures/dyn_cmdstan_refs.json.
+        dyn_refs = json.loads(
+            (REPO / "tests" / "fixtures" / "dyn_cmdstan_refs.json").read_text()
+        )["models"]
+        missing = set(local_cases()) - set(self._models)
+        for name in sorted(missing):
+            if name in dyn_refs:
+                self.assertTrue(set(str(p) for p in POINTS) <=
+                                set(dyn_refs[name]["points"]), name)
+        self.assertFalse(missing - set(dyn_refs))
 
     def test_the_main_replay_runs_every_corpus_case(self):
         # A posteriordb case with no reference used to be left out of the
@@ -1919,7 +1928,10 @@ class SchemaTest(unittest.TestCase):
                          "needs the posteriordb checkout")
     def test_every_posteriordb_case_carries_a_reference(self):
         cases = corpus_cases(REPO / "deps" / "posteriordb", include_language=True)
-        self.assertFalse(set(cases) - set(self._models))
+        dyn_refs = json.loads(
+            (REPO / "tests" / "fixtures" / "dyn_cmdstan_refs.json").read_text()
+        )["models"]
+        self.assertFalse(set(cases) - set(self._models) - set(dyn_refs))
 
     def test_imported_references_retain_identity_outputs_and_original_rig(self):
         models = self._models

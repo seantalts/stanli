@@ -168,7 +168,7 @@ bool eval_cmp_const(CmpOp cop, double x, double z) {
                             : cop == CmpOp::Ne && x != z;
 }
 bool is_scalar_i1(const Module& m, ValueId v) {
-  return len(m, v) == 1 && m.type(v).elem == Elem::I1;
+  return !value_is_dyn(m, v) && len(m, v) == 1 && m.type(v).elem == Elem::I1;
 }
 bool has_marked_in(const Module& m, const Op& op, const vector<uint8_t>& mark) {
   for (int k = 0; k < op.n_in; ++k)
@@ -282,7 +282,7 @@ int algebraic_identities(Module& m, uint32_t fn_idx, AnalysisCache& C,
   };
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
-    if (op.n_out != 1) continue;
+    if (op.n_out != 1 || op_has_dyn(m, op)) continue;
     const ValueId y = m.out(op, 0);
     switch (op.kind) {
       case OpKind::Binary: {
@@ -583,6 +583,7 @@ int scalarize_uniform_constants(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   int n = 0;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
+    if (op_has_dyn(m, op)) continue;
     const int count = elemwise_scalarize_arity(op);
     if (!count) continue;
     for (int k = 0; k < count; ++k) {
@@ -631,6 +632,7 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   vector<UniformInfo> info(n_orig_vals);
 
   auto is_uniform_or_scalar = [&](ValueId v) -> bool {
+    if (value_is_dyn(m, v)) return false;
     const int64_t nv = len(m, v);
     return nv == 1 || (nv >= 2 && v.v < info.size() && info[v.v].kind != 0);
   };
@@ -638,7 +640,7 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
   bool any_uniform = false;
   for (OpId oi : I.ops) {
     const Op op = m.op(oi);
-    if (!is_pure_single_out(op)) continue;
+    if (!is_pure_single_out(op) || op_has_dyn(m, op)) continue;
     const ValueId y = m.out(op, 0);
     if (len(m, y) < 2 || y.v >= info.size()) continue;
     if ((op.kind == OpKind::Broadcast || op.kind == OpKind::Copy ||
@@ -754,7 +756,8 @@ int scalarize_uniform_vectors(Module& m, uint32_t fn_idx, AnalysisCache& C) {
     const uint32_t first_in = op.first_in;
     for (int k = 0; k < count; ++k) {
       const ValueId v = m.operands[first_in + (uint32_t)k];
-      if (len(m, v) < 2 || v.v >= info.size() || info[v.v].kind == 0 ||
+      if (value_is_dyn(m, v) || len(m, v) < 2 || v.v >= info.size() ||
+          info[v.v].kind == 0 ||
           I.act(v))
         continue;
       const ValueId s_v = materialize(materialize, v);
@@ -1086,7 +1089,7 @@ void FoldEvaluator::layout(const vector<OpId>& ops,
   m_.val_offset.assign(nv, 0);
   int64_t n = 0;
   for (size_t v = 0; v < nv; ++v) {
-    if (!used[v]) continue;
+    if (!used[v] || m_.types[v].is_dyn()) continue;
     const int64_t size = m_.types[v].size();
     if (size >= kAlign) n = (n + kAlign - 1) / kAlign * kAlign;
     m_.val_offset[v] = n;
@@ -1128,7 +1131,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
   vector<uint8_t> cand_kind;
 
   auto foldable_op = [&](const Op& op) {
-    if (op.kind == OpKind::Yield) return false;
+    if (op.kind == OpKind::Yield || op_has_dyn(m, op)) return false;
     if (post_ad) {
       return op.kind != OpKind::CallKernel && op.n_out > 0 &&
              pure_kind(m, op) &&
@@ -1136,7 +1139,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     }
     if (op.kind == OpKind::CheckIndex) return true;
     if (op.kind == OpKind::For && (op.law & kForReverse)) return false;
-    if (is_control(op.kind)) return pure_subtree(m, op, true);
+    if (is_control(op.kind)) return !op_tree_has_dyn(m, op) && pure_subtree(m, op, true);
     return pure_kind(m, op);
   };
   auto for_each_read = [&](const Op& op, auto&& fn) {
@@ -1152,7 +1155,7 @@ int fold_constants_impl(Module& m, uint32_t fn_idx, const PassOptions& opt,
     for (OpId oi : m.region(r).ops) {
       const Op op = m.op(oi);
       if (op.kind == OpKind::Const || op.kind == OpKind::Arg) {
-        if (op.n_out != 1) continue;
+        if (op.n_out != 1 || op_has_dyn(m, op)) continue;
         const ValueId y = m.out(op, 0);
         const bool is_arg = op.kind == OpKind::Arg;
         if (!is_blocked(y) &&
@@ -1746,6 +1749,7 @@ class Cse {
       key = {(uint64_t)op.kind, op.sub, op.aux, m_.in(op, 0).v};
       return true;
     }
+    if (op_has_dyn(m_, op) && op.kind != OpKind::DynDim) return false;
     if (!pure_kind(m_, op) || op.n_out < 1) return false;
     if (post_ad_) {
       if (has_marked_out(m_, op, aliased_) || has_marked_in(m_, op, aliased_))
@@ -1846,14 +1850,15 @@ int forward_stores(Module& m, uint32_t fn_idx, AnalysisCache& C,
   int n = 0;
   for (OpId oi : I.ops) {
     const Op e = m.op(oi);
-    if (e.kind != OpKind::Extract || e.n_out != 1) continue;
+    if (e.kind != OpKind::Extract || e.n_out != 1 || op_has_dyn(m, e)) continue;
     const ValueId y = m.out(e, 0);
     const int count = e.n_in - 1;
     const Type& t = m.type(m.in(e, 0));
     ValueId src = m.in(e, 0);
     bool done = false;
     auto forward_scalar = [&](ValueId dst, ValueId src) {
-      if (len(m, src) == 1 && m.type(src).elem == m.type(dst).elem) {
+      if (!value_is_dyn(m, src) && len(m, src) == 1 &&
+          m.type(src).elem == m.type(dst).elem) {
         rm.set(dst, src);
         ++n;
       }
@@ -1991,7 +1996,8 @@ int concat_full_extent_stores(Module& m, uint32_t fn_idx, AnalysisCache& C,
     bool ok = false;
     while (true) {
       const Op w = m.op(cur);
-      if (!single_element_insert(m, w) || (w.flags & kMayThrow) ||
+      if (op_has_dyn(m, w) || !single_element_insert(m, w) ||
+          (w.flags & kMayThrow) ||
           I.op_region[cur.v] != I.op_region[tail.v] ||
           !same_shape(m.type(m.in(w, 0)), t))
         break;
@@ -2074,7 +2080,6 @@ bool rebind(const KernelSite& old, uint16_t opcode, uint8_t variant,
 namespace pass_detail {
 int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
                         const PassOptions& opt, PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   for (int round = 0; round < 4; ++round) {
     int changed = 0;
@@ -2102,14 +2107,12 @@ int const_fold_and_licm(Module& m, uint32_t fn_idx, AnalysisCache& C,
 
 void pass_const_fold_and_licm(Module& m, uint32_t fn_idx,
                               const PassOptions& opt, PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return;
   // One set of analyses serves each pass until one changes the IR.
   AnalysisCache C(m, fn_idx);
   pass_detail::const_fold_and_licm(m, fn_idx, C, opt, stats);
 }
 
 void run_post_ad_passes(Module& m, uint32_t fn_idx) {
-  if (has_dyn_types(m, fn_idx)) return;
   if (fn_idx >= m.functions.size() ||
       m.functions[fn_idx].role != FunctionRole::FwdBwd)
     return;
@@ -2133,15 +2136,14 @@ void run_post_ad_passes(Module& m, uint32_t fn_idx) {
 
 void pass_cse(Module& m, uint32_t fn_idx, const PassOptions&,
               PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return;
   const int n = Cse(m, fn_idx).run();
   if (stats) stats->cse_eliminated += n;
 }
 
 void pass_eigen_share(Module& m, uint32_t fn_idx, PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return;
   auto eligible = [&](const Op& op, int64_t* n) {
-    if (op.kind != OpKind::CallKernel || op.n_in != 1 || op.n_out != 1 ||
+    if (op_has_dyn(m, op) || op.kind != OpKind::CallKernel || op.n_in != 1 ||
+        op.n_out != 1 ||
         (KernelCall)op.sub != KernelCall::Forward)
       return false;
     const KernelSite& s = m.sites[op.aux];
@@ -2274,8 +2276,10 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
                            (op.law == 0 || op.law == kGatherRun);
     if (!is_binary && !is_gather) continue;
 
+    if (op_has_dyn(m, op)) continue;
     const ValueId y = m.out(op, 0);
     const Type yt = m.type(y);
+    if (yt.is_dyn()) continue;
     const int64_t len_y = yt.size();
     if (yt.rank != 1 || len_y < 2) continue;
 
@@ -2288,6 +2292,10 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
     bool all_ok = true;
     for (const auto& [u_oi, u_arg] : uses) {
       const Op uop = m.op(u_oi);
+      if (op_has_dyn(m, uop)) {
+        all_ok = false;
+        break;
+      }
       const ValueId uout = uop.n_out == 1 ? m.out(uop, 0) : ValueId{};
       const int64_t k = (uop.kind == OpKind::Extract && uop.n_in == 2)
                             ? const_flat_index(m, I, uop, 1, 1, yt)
@@ -2402,7 +2410,6 @@ STANLI_ALG_NOINLINE int scalarize_extracted_ops(Module& m, uint32_t fn_idx,
 namespace pass_detail {
 int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
                                const PassOptions& opt, PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return 0;
   int total = 0;
   if (opt.store_forward) {
     for (int round = 0; round < 4; ++round) {
@@ -2421,7 +2428,6 @@ int forward_stores_and_inplace(Module& m, uint32_t fn_idx, AnalysisCache& C,
 
 void pass_forward_stores_and_inplace(Module& m, uint32_t fn_idx,
                                      const PassOptions& opt, PassStats* stats) {
-  if (has_dyn_types(m, fn_idx)) return;
   AnalysisCache C(m, fn_idx);
   pass_detail::forward_stores_and_inplace(m, fn_idx, C, opt, stats);
 }

@@ -118,16 +118,14 @@ const double* data_values(const Module& m, const pass_detail::FnInfo& info,
 }  // namespace
 
 int pass_sparse_data_products(Module& m, uint32_t fn_idx) {
-  if (env_on(debug_env("STANLI_DISABLE_SPARSE_PRODUCTS")) ||
-      has_dyn_types(m, fn_idx))
-    return 0;
+  if (env_on(debug_env("STANLI_DISABLE_SPARSE_PRODUCTS"))) return 0;
   const bool diag = env_on(debug_env("STANLI_SPARSE_PRODUCTS_DIAG"));
   const pass_detail::FnInfo info =
       pass_detail::analyze(m, fn_idx, /*activity=*/false);
   int changed = 0;
   for (OpId oi : info.ops) {
     const Op op = m.op(oi);
-    if (op.kind != OpKind::CallKernel ||
+    if (op_has_dyn(m, op) || op.kind != OpKind::CallKernel ||
         (KernelCall)op.sub != KernelCall::Forward || op.n_in != 2 ||
         op.aux >= m.sites.size())
       continue;

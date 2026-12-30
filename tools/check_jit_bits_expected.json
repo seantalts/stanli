@@ -7,8 +7,8 @@
     "fixtures/view_matrix_ternary_mismatch": "log_prob cannot be compiled: conditional arms of different logical views",
     "fixtures/viewc_cholesky_zero_rect": "log_prob cannot be compiled: cholesky_decompose: needs a square matrix",
     "fixtures/viewc_eigen_zero_rect": "log_prob cannot be compiled: eigenvalues_sym: needs a square matrix",
-    "fixtures/wapar_both_error": "log_prob cannot be compiled: an extent or index is not an integer known at compile time: n",
-    "fixtures/wapar_lp_error": "log_prob cannot be compiled: an extent or index is not an integer known at compile time: n"
+    "fixtures/wapar_both_error": "log_prob cannot be compiled: cholesky_decompose: needs a square matrix",
+    "fixtures/wapar_lp_error": "log_prob cannot be compiled: cholesky_decompose: needs a square matrix"
   },
   "skipped_inline_allowlist": [
     "budget_carry",

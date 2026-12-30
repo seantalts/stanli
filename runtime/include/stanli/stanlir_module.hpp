@@ -435,6 +435,50 @@ inline bool is_dyn_op(OpKind k) noexcept {
              static_cast<uint16_t>(OpKind::DynNarrowToStatic);
 }
 
+inline bool value_is_dyn(const Module& m, ValueId v) noexcept {
+  return v.v < m.types.size() && m.types[v.v].is_dyn();
+}
+
+inline bool op_has_dyn(const Module& m, const Op& op) noexcept {
+  if (is_dyn_op(op.kind)) return true;
+  for (int k = 0; k < op.n_in; ++k)
+    if (value_is_dyn(m, m.in(op, k))) return true;
+  for (int k = 0; k < op.n_out; ++k)
+    if (value_is_dyn(m, m.out(op, k))) return true;
+  return false;
+}
+
+inline bool region_has_dyn(const Module& m, RegionId r,
+                           bool recursive = true) {
+  if (!r.valid() || r.v >= m.regions.size()) return false;
+  std::vector<RegionId> stack;
+  stack.push_back(r);
+  while (!stack.empty()) {
+    const Region& reg = m.regions[stack.back().v];
+    stack.pop_back();
+    for (ValueId a : reg.args)
+      if (value_is_dyn(m, a)) return true;
+    for (OpId oi : reg.ops) {
+      const Op& op = m.op(oi);
+      if (op_has_dyn(m, op)) return true;
+      if (recursive) {
+        for (int k = 0; k < op.n_regions; ++k) {
+          const RegionId sub = op.region_id(k);
+          if (sub.valid() && sub.v < m.regions.size()) stack.push_back(sub);
+        }
+      }
+    }
+  }
+  return false;
+}
+
+inline bool op_tree_has_dyn(const Module& m, const Op& op) {
+  if (op_has_dyn(m, op)) return true;
+  for (int k = 0; k < op.n_regions; ++k)
+    if (region_has_dyn(m, op.region_id(k), /*recursive=*/true)) return true;
+  return false;
+}
+
 inline bool has_dyn_ir(const Module& m) noexcept {
   for (const Type& t : m.types)
     if (t.is_dyn()) return true;

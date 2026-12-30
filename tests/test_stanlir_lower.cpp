@@ -891,9 +891,9 @@ void test_model_loop_refusal_no_tls() {
     Island is = lower_x(make_outer_int_loop(), passes, nullptr, 0.4);
     if (lowered("outer int-loop refusal", is)) {
       const size_t fors = count_fors(*is.res.program->module);
-      expect_true("outer int-loop unrolled", fors == 0);
-      expect_true("outer int-loop uses whole-model restart",
-                  is.res.restarts >= 1);
+      expect_true("outer int-loop handled with dynamic container", fors >= 1);
+      expect_true("outer int-loop avoids whole-model restart",
+                  is.res.restarts == 0);
       const Run r = run(is, is.inputs(), {});
       close("outer int-loop lp", r.lp, 10.0 * 0.4);
       close("outer int-loop grad", grad_of(is, r, "x"), 10.0);
@@ -1110,7 +1110,7 @@ void test_model_loop_refusal_no_tls() {
           if (!res.ok) ++thread_errors;
         } else if (mode == 4) {
           auto res = lower_mir_model(with_x(make_outer_int_loop()), o, passes);
-          if (!res.ok || count_fors(*res.program->module) != 0) ++thread_errors;
+          if (!res.ok || count_fors(*res.program->module) < 1) ++thread_errors;
         } else {
           // Genuine refusal unwinding through an active rolled loop.
           std::vector<Stmt> bad = with_x({for_(
