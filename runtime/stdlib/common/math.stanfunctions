@@ -17,11 +17,8 @@ real lkj_constant(real eta, int K) {
 // function of a symmetric matrix as Stan Math's LDLT_factor<var> spreads it
 // over both triangles.
 matrix symmetric_part(matrix a) {
-  // Halve before adding to avoid overflowing finite entries near DBL_MAX,
-  // and copy the diagonal directly to preserve subnormals.
-  matrix[rows(a), cols(a)] out = 0.5 * a + 0.5 * a';
-  for (i in 1:rows(a)) out[i, i] = a[i, i];
-  return out;
+  // Halve before adding to avoid overflowing finite entries near DBL_MAX.
+  return 0.5 * a + 0.5 * a';
 }
 
 // The log determinant of a symmetric positive-definite matrix from its

@@ -453,6 +453,102 @@ bool verify_jit_stats(const std::string& diag) {
   return true;
 }
 
+#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
+// Exercises the pthread_atfork-protected install/slot locks across a real
+// fork() without exec(): the child evaluates both an inherited compiled model
+// and a freshly built model, then exits cleanly with _exit().
+bool test_fork_without_exec(const char* path) {
+  Lib lib = lib_open(path);
+  if (!lib) {
+    std::printf("FAIL fork open: %s\n", lib_error().c_str());
+    return false;
+  }
+  Api api;
+#ifdef STANLI_EMBED_STANC
+  api.model_new = reinterpret_cast<decltype(api.model_new)>(
+      lib_symbol(lib, "stanli_model_new_from_stan"));
+#else
+  api.model_new_mir = reinterpret_cast<decltype(api.model_new_mir)>(
+      lib_symbol(lib, "stanli_model_new_with_opts"));
+#endif
+  api.grad =
+      reinterpret_cast<decltype(api.grad)>(lib_symbol(lib, "stanli_grad"));
+  api.model_free = reinterpret_cast<decltype(api.model_free)>(
+      lib_symbol(lib, "stanli_model_free"));
+#ifdef STANLI_EMBED_STANC
+  if (!api.model_new || !api.grad || !api.model_free) return false;
+#else
+  if (!api.model_new_mir || !api.grad || !api.model_free) return false;
+#endif
+  const std::string code = model_code();
+  const auto make_model = [&](char* err, size_t err_sz) -> stanli_model* {
+#ifdef STANLI_EMBED_STANC
+    return api.model_new(code.c_str(), nullptr, "{}", nullptr, err, err_sz);
+#else
+    const std::string mir = compile_mir_portable(code);
+    if (mir.empty()) return nullptr;
+    return api.model_new_mir(mir.c_str(), "{}", nullptr, err, err_sz);
+#endif
+  };
+  set_env_var("STANLI_JIT_SYNC", "1");
+  char err[4096] = {0};
+  stanli_model* inherited = make_model(err, sizeof err);
+  if (!inherited) {
+    std::printf("FAIL fork parent model: %s\n", err);
+    lib_close(lib);
+    return false;
+  }
+  const double q = 0.5;
+  double lp = 0.0, g = 0.0;
+  if (api.grad(inherited, &q, 1, &lp, &g, err, sizeof err) != 0 ||
+      !check_grad(q, lp, g)) {
+    std::printf("FAIL fork parent grad: %s\n", err);
+    api.model_free(inherited);
+    lib_close(lib);
+    return false;
+  }
+  const pid_t pid = fork();
+  if (pid < 0) {
+    std::printf("FAIL fork syscall\n");
+    api.model_free(inherited);
+    lib_close(lib);
+    return false;
+  }
+  if (pid == 0) {
+    double clp = 0.0, cg = 0.0;
+    char cerr[4096] = {0};
+    if (api.grad(inherited, &q, 1, &clp, &cg, cerr, sizeof cerr) != 0 ||
+        !check_grad(q, clp, cg))
+      _exit(10);
+    stanli_model* fresh = make_model(cerr, sizeof cerr);
+    if (!fresh) _exit(11);
+    if (api.grad(fresh, &q, 1, &clp, &cg, cerr, sizeof cerr) != 0 ||
+        !check_grad(q, clp, cg))
+      _exit(12);
+    api.model_free(fresh);
+    api.model_free(inherited);
+    _exit(0);
+  }
+  int status = 0;
+  pid_t w = -1;
+  do {
+    w = waitpid(pid, &status, 0);
+  } while (w < 0 && errno == EINTR);
+  const bool child_ok =
+      (w == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  if (!child_ok)
+    std::printf("FAIL fork child without exec status=%d\n", status);
+  // Also confirm parent's inherited model still evaluates cleanly after fork.
+  const bool parent_ok =
+      api.grad(inherited, &q, 1, &lp, &g, err, sizeof err) == 0 &&
+      check_grad(q, lp, g);
+  api.model_free(inherited);
+  lib_close(lib);
+  set_env_var("STANLI_JIT_SYNC", nullptr);
+  return child_ok && parent_ok;
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -498,6 +594,7 @@ int main(int argc, char** argv) {
   // delay across active background compilation and freeing every model cleanly.
   for (int k = 0; k < 10; ++k)
     if (!one_round(argv[1], true, (k % 5) * 4, k % 3 == 0 ? 2 : 0, 0)) return 1;
+  if (!test_fork_without_exec(argv[1])) return 1;
 #endif
   std::printf("test_jit_unload OK\n");
   return 0;

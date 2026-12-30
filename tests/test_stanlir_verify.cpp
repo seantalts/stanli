@@ -2818,6 +2818,114 @@ void test_adj_zero_range_verify() {
     Module good = build_taped_pull(/*use_unrelated_slot=*/false);
     expect_valid(good, IrStage::Core,
                  "taped InsertPull with matching pushed index slot accepted");
+
+    // Multi-push regression: pushing [ins_idx, bogus] then [bogus, bogus] in
+    // then_r and consuming the first pop's slot 0 (which comes from the later
+    // [bogus, bogus] push, not the earlier [ins_idx, bogus] push) must reject.
+    {
+      Module m;
+      Builder b(m);
+      const uint32_t fn = b.begin_function(FunctionRole::FwdBwd);
+      ValueId x = b.param(Type::vec(8));
+      ValueId base = b.constant_vec(std::vector<double>(8, 0.0));
+      ValueId v0 = b.constant(1.0);
+      ValueId v1 = b.constant(2.0);
+      ValueId c0 = b.insert(base, {b.constant_i32(0)}, v0);
+      ValueId c1 = b.insert(c0, {b.constant_i32(1)}, v1);
+      ValueId k0 = b.constant_i32(2);
+      ValueId stop0 = b.constant_i32(0);
+      ValueId ins_v{};
+      const std::vector<ValueId> wout = b.while_loop(
+          {k0, c1, stop0},
+          [&](const std::vector<ValueId>& args) {
+            return std::make_pair(b.cmp(CmpOp::Eq, args[2], b.constant_i32(0)),
+                                  args);
+          },
+          [&](const std::vector<ValueId>& args) {
+            ValueId k_next =
+                b.binary(BinaryOp::IAdd, args[0], b.constant_i32(1));
+            ValueId cond = b.cmp(CmpOp::Lt, args[0], b.constant_i32(8));
+            std::vector<ValueId> res = b.if_else(
+                cond,
+                [&] {
+                  ValueId ins_idx =
+                      b.binary(BinaryOp::ISub, k_next, b.constant_i32(1));
+                  ValueId bogus_val = b.constant(999.0);
+                  ins_v = b.insert(args[1], {ins_idx}, v0);
+                  b.emit(OpKind::TapePushF64, 0, {ins_idx, bogus_val}, {}, 0, 0,
+                         kEffect);
+                  b.emit(OpKind::TapePushF64, 0, {bogus_val, bogus_val}, {}, 0,
+                         0, kEffect);
+                  return std::vector<ValueId>{ins_v, b.constant_i32(0)};
+                },
+                [&] {
+                  return std::vector<ValueId>{args[1], b.constant_i32(1)};
+                });
+            return std::vector<ValueId>{k_next, res[0], res[1]};
+          });
+      ValueId k_out = wout[0], lse_vec = wout[1];
+      ValueId one = b.constant(1.0);
+      ValueId k_out_f = b.cast(CastOp::ToF64, k_out);
+      b.emit(OpKind::TapePushF64, 0, {one, k_out_f}, {}, 0, 0, kEffect);
+      KernelSite lse_s;
+      expect(bind_kernel_site(stanli::OP_LOG_SUM_EXP, 0, {8, 1, 1}, 1, {},
+                              nullptr, &lse_s),
+             "bind multi-push OP_LOG_SUM_EXP");
+      lse_s.adjoint_mask = 1u;
+      const uint32_t lse_id = b.add_site(std::move(lse_s));
+      ValueId out_v = b.new_value(Type::scalar());
+      b.emit(OpKind::CallKernel, (uint16_t)KernelCall::ForwardSaveScratch,
+             {lse_vec, one, k_out}, {out_v}, lse_id, 0, kEffect);
+      ValueId lo_p = b.new_value(Type::scalar());
+      ValueId hi_p = b.new_value(Type::scalar());
+      b.emit(OpKind::TapePopF64, 0, {}, {lo_p, hi_p}, 0, 0, kEffect);
+      ValueId dst = b.new_value(Type::scalar());
+      ValueId out_adj = b.constant(1.0);
+      b.emit(OpKind::AdjZero, 0, {ins_v, lo_p, hi_p}, {}, 0, kAdjZeroRange,
+             kEffect);
+      b.emit(OpKind::CallKernel, (uint16_t)KernelCall::BackwardPop,
+             {lse_vec, lo_p, hi_p, lse_vec, lo_p, hi_p, out_adj, out_v}, {},
+             lse_id, 3, kEffect);
+      b.for_loop(b.constant_i32(0), b.constant_i32(0), {},
+                 [&](ValueId, const std::vector<ValueId>&) {
+                   b.if_else(
+                       b.cmp(CmpOp::Eq, b.constant_i32(0), b.constant_i32(0)),
+                       [&] {
+                         ValueId top0 = b.new_value(Type::scalar());
+                         ValueId top1 = b.new_value(Type::scalar());
+                         ValueId bot0 = b.new_value(Type::scalar());
+                         ValueId bot1 = b.new_value(Type::scalar());
+                         b.emit(OpKind::TapePopF64, 0, {}, {top0, top1}, 0, 0,
+                                kEffect);
+                         b.emit(OpKind::TapePopF64, 0, {}, {bot0, bot1}, 0, 0,
+                                kEffect);
+                         b.emit(OpKind::AdjZero, 0, {dst}, {}, 0, 0, kEffect);
+                         // top0 comes from [bogus, bogus], NOT [ins_idx,
+                         // bogus]!
+                         b.emit(OpKind::AdjAccum, (uint16_t)AdjMode::InsertPull,
+                                {dst, ins_v, top0}, {}, 0, 0, kEffect);
+                         return std::vector<ValueId>{};
+                       },
+                       [&] { return std::vector<ValueId>{}; });
+                   return std::vector<ValueId>{};
+                 });
+      Function& f = m.functions[fn];
+      f.val_to_adj_cell.assign(m.types.size(), kNone);
+      f.val_to_adj_cell[x.v] = 0;
+      f.val_to_adj_cell[c0.v] = 1;
+      f.val_to_adj_cell[c1.v] = 1;
+      f.val_to_adj_cell[ins_v.v] = 1;
+      f.val_to_adj_cell[lse_vec.v] = 1;
+      f.val_to_adj_cell[dst.v] = 2;
+      f.adj_cell_offset = {0, 8, 16};
+      f.n_adj_cells = 3;
+      f.n_adj = 17;
+      f.n_adj_entry = 8;
+      f.comp_cell = {kNone, kNone, kNone};
+      expect_invalid(m, IrStage::Core,
+                     "taped InsertPull multi-push LIFO mismatch rejected",
+                     "reads uninitialized adjoint cell");
+    }
   }
 }
 
