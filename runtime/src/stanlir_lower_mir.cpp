@@ -11369,12 +11369,16 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
   if (std::all_of(type.dims.begin(), type.dims.end(),
                   [&](const Expr& d) { return is_pure_static_known_int(d); }))
     return false;
+  const LoopSnapshot snap = take_snapshot();
   vector<ValueId> dims;
   dims.reserve(type.dims.size());
   bool any_runtime = false;
   for (const Expr& d : type.dims) {
     const Val dv = eval_extent_int(d);
-    if (!is_int_scalar(dv)) return false;
+    if (!is_int_scalar(dv)) {
+      restore_snapshot(snap);
+      return false;
+    }
     if (dv.known) {
       const int64_t kv = (int64_t)dv.kv[0];
       if (kv < 0)
@@ -11386,7 +11390,10 @@ bool Lowerer::try_dyn_declare(const Stmt& s) {
       any_runtime = true;
     }
   }
-  if (!any_runtime) return false;
+  if (!any_runtime) {
+    restore_snapshot(snap);
+    return false;
+  }
   const ViewKind kind = is_mat   ? ViewKind::Matrix
                         : is_arr ? ViewKind::Array
                                  : leaf_of_base(type.base);
