@@ -1958,6 +1958,11 @@ if(STANLI_EMBED_OBJECT)
   stanli_embed_stanc(test_bounded_containers)
   set_tests_properties(test_bounded_containers PROPERTIES ENVIRONMENT
                        "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
+  # Metamorphic Producer x Consumer x Context oracle for bounded runtime slices.
+  stanli_add_test(test_bounded_metamorphic)
+  stanli_embed_stanc(test_bounded_metamorphic)
+  set_tests_properties(test_bounded_metamorphic PROPERTIES ENVIRONMENT
+                       "STANLI_VERIFY_IR=1;STANLI_POISON_SCRATCH=1")
   # Runtime solver controls, callback args, DAE times, map_rect int data,
   # nested/standalone/reduce_sum solvers, and @vjp callbacks.
   stanli_add_test(test_solver_runtime)
@@ -2760,7 +2765,8 @@ set(STANLI_SAN_PR_TESTS
   test_vectorize_annotation test_vectorize_annotation_jit
   test_stdlib_custom_vjp test_stdlib_custom_vjp_jit
   test_stdlib_gp test_stdlib_gp_jit
-  test_cf_matrix test_bounded_containers test_solver_runtime test_bounded_linalg
+  test_cf_matrix test_bounded_containers test_bounded_metamorphic
+  test_solver_runtime test_bounded_linalg
   test_lyapunov test_ablate_pass)
 foreach(_stanli_san_pr_test IN LISTS STANLI_SAN_PR_TESTS)
   if(TEST ${_stanli_san_pr_test})
