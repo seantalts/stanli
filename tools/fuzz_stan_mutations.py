@@ -768,7 +768,7 @@ def mut_bounded_container_inject(
         linalg_expr = rng.choice([
             f"sum(cholesky_decompose({mat}))",
             f"log_determinant_spd({mat})",
-            f"trace(inverse_spd({mat}))",
+            f"sum(inverse_spd({mat}))",
             f"multi_normal_lpdf({vec} | {vec} * 0.0, {mat})",
         ])
         snippet = (

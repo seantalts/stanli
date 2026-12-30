@@ -175,6 +175,7 @@ const std::set<std::string>& expected_refusals() {
       "linalg__diag_pre_mul",
       "linalg__crossprod",
       "unary__diag_matrix",
+      "suspect__trace_bmat",
   };
   return kRefused;
 }
@@ -1405,6 +1406,11 @@ void sweep_bounded_refusals_and_rejections() {
              "}\n",
              "{}", pv.target, pv.map_idx, pv.poison);
   }
+  run_refusal_only(
+      "suspect__trace_bmat",
+      "data { int k_in; }\nparameters { matrix[4, 4] M; }\nmodel {\n" +
+          hide("k", "k_in", "M[1,1]") + "  target += trace(M[1:k, 1:k]);\n}\n",
+      R"({"k_in":2})");
   run_refusal_only("reduce_sum__bounded",
                    "functions {\n"
                    "  real ps(array[] real ys, int s, int e, vector b) { "
