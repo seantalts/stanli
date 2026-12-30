@@ -457,6 +457,318 @@
   },
   "note": "At point 4 Stan Math's skew_normal_lpdf underflows erfc(x) to 0 and computes 0/0 = NaN partials on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's asymptotic log_erfc stays finite and produces the exact gradient 0."
  },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_ccdf_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_ccdf_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_ccdf_log_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_ccdf_log_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_log_1.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_log_2.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_log_3.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
+ "function-signatures/distributions/univariate/continuous/student_t/student_t_cdf_log_4.stan": {
+  "cmdstan_nan_grad": {
+   "4": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19
+   ]
+  },
+  "note": "At point 4 (y == mu, t == 0) Stan Math's student_t_{cdf,lcdf,lccdf} computes q = nu / (t * t) = inf, r = 0, and J = 2 * r * r * q / t = NaN on the unread transformed_param_real, so CmdStan's reverse sweep propagates 0 * NaN = NaN into lp_grad. stanli's stabilized midpoint formula stays finite and produces the exact gradient 0."
+ },
  "function-signatures/math/matrix/csr_extract_v.stan": {
   "data": "overrides/csr_extract_v.json",
   "note": "Generated dense data gives csr_extract_v twelve nonzeros where the model declares five; this matrix has five."
