@@ -176,6 +176,9 @@ jobs:
   # optimized JIT directly (with StanLIR and veclift verification enabled on
   # both arms) using a rotating nightly seed.
   stanlir-diff-fuzz:
+    permissions:
+      contents: read
+      actions: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -243,12 +246,40 @@ jobs:
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
 
+      - name: Restore the diff-fuzz compiler cache
+        id: diff-fuzz-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache-diff-fuzz
+          key: >-
+            ccache-diff-fuzz-gcc-v1-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'libs/**', 'tests/test_stanlir_fuzzer.cpp', 'tools/stanli_check.cpp', 'deps/fetch.sh', 'deps/pins.env') }}
+          restore-keys: ccache-diff-fuzz-gcc-v1-
+
       - name: Build test_stanlir_fuzzer, stanli_check, stanli_shared, and MIR fixtures
         run: |
+          export CCACHE_DIR="$PWD/.ccache-diff-fuzz" CCACHE_COMPRESS=1 CCACHE_MAXSIZE=600M
+          ccache -z
           cmake -S . -B build-diff-fuzz -G Ninja -DCMAKE_BUILD_TYPE=Release \
-            -DSTANLI_DEBUG_SWITCHES=ON -DSTANLI_ENABLE_JIT=ON
+            -DSTANLI_DEBUG_SWITCHES=ON -DSTANLI_ENABLE_JIT=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-diff-fuzz -j4 \
             --target test_stanlir_fuzzer stanli_check stanli_shared stanli_mir_fixtures
+          ccache -s
+
+      - name: Save the diff-fuzz compiler cache
+        id: save-diff-fuzz-ccache
+        if: github.ref == 'refs/heads/main' && steps.diff-fuzz-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache-diff-fuzz
+          key: ${{ steps.diff-fuzz-cache.outputs.cache-primary-key }}
+
+      - name: Delete the entries that this save supersedes
+        if: "!cancelled() && steps.save-diff-fuzz-ccache.outcome == 'success'"
+        uses: ./.github/actions/drop-superseded-caches
+        with:
+          key: ${{ steps.diff-fuzz-cache.outputs.cache-primary-key }}
 
       - name: Run differential JIT fuzzer (synthetic + 4-way corpus mutations)
         env:

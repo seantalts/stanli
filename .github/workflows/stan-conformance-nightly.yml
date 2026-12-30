@@ -175,6 +175,7 @@ jobs:
       # revalidation would then rebuild stanc from source, which needs
       # opam. On the ordinary path this binary is installed and unused.
       - name: opam (for a cold stanc build)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

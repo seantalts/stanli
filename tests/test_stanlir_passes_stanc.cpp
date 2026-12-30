@@ -1,5 +1,6 @@
 // End-to-end StanLIR pass tests that compile Stan source via embedded stanc3.
 #include "stanlir_pass_test_helpers.hpp"
+#include <stan/math.hpp>
 
 namespace {
 

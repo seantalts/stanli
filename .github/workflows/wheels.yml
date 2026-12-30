@@ -1493,7 +1493,7 @@ jobs:
             -DSTANLI_EMBED_STANC=ON
           # The memory limits of the build job apply: Clang at -j3 on pull
           # requests, GCC at -j2 after merge.
-          cmake --build build-oracle -j ${{ github.event_name == 'pull_request' && 3 || 2 }}
+          cmake --build build-oracle -j ${{ github.event_name == 'pull_request' && 3 || 2 }} --target stanli_debug_switch_tests
 
       # Keep successful compilation when a test fails, so its retry can
       # reuse these objects. Pull requests save only the delta below.
@@ -2613,7 +2613,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, signatures]
+        shard: [core-cpp, core-models, signatures]
     env:
       CC: clang
       CXX: clang++
@@ -2687,7 +2687,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
           deps/stanc3/stanli-compile tests/fixtures/es.stan > /tmp/es.portable-mir
           head -c 8 /tmp/es.portable-mir | grep -q '^STANLI6:'
@@ -2786,7 +2786,7 @@ jobs:
       - name: Trim the compiler cache to the files this build used
         if: >-
           always() && github.ref == 'refs/heads/main' &&
-          matrix.shard == 'core' &&
+          matrix.shard == 'core-cpp' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         run: |
@@ -2798,7 +2798,7 @@ jobs:
         id: save-ccache
         if: >-
           always() && github.ref == 'refs/heads/main' &&
-          matrix.shard == 'core' &&
+          matrix.shard == 'core-cpp' &&
           steps.asan_build.outcome == 'success' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2816,7 +2816,7 @@ jobs:
       - name: Save partial compiler progress
         if: >-
           always() && github.ref == 'refs/heads/main' &&
-          matrix.shard == 'core' &&
+          matrix.shard == 'core-cpp' &&
           steps.asan_build.outcome == 'failure' &&
           steps.asan-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -2826,12 +2826,19 @@ jobs:
             ${{ steps.asan-cache.outputs.cache-primary-key }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
       - name: ctest
         run: |
+          static_re='^(test_ci_policy|test_review_surface|test_python_abi|test_std_normal_lcdf_gen|test_stanc3_good_harness|test_signature_manifests|test_update_stanc3|test_dev_setup|test_windows_exports|test_isa_baseline|test_prune_caches|test_ccache_delta|test_signature_seed|test_hillclimb)'
+          models_re='^(test_blas_chains|test_blas_determinism|test_stdlib_density|test_stdlib_matrix|test_novar_p2_matrix|test_novar_p3|test_write_array|test_cross_path|test_lower|test_verify_refs|test_wa_parallel|test_mir_decode|test_laplace|test_density_signature_model_generation|test_cmdstan_replay|test_corpus_sampling|test_function_models|test_stanli_cli|test_stanc3_good_|test_stan_source|lit_)'
           if [ "${{ matrix.shard }}" = signatures ]; then
             ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
               --output-on-failure --no-tests=error -L '^signature_refs$'
+          elif [ "${{ matrix.shard }}" = core-models ]; then
+            ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
+              --output-on-failure --no-tests=error -LE '^signature_refs$' \
+              -R "$models_re" -E "$static_re"
           else
             ctest --test-dir build-asan --timeout 900 --parallel "$(nproc)" \
-              --output-on-failure --no-tests=error -LE '^signature_refs$'
+              --output-on-failure --no-tests=error -LE '^signature_refs$' \
+              -E "${models_re}|${static_re}"
           fi
         env:
           # LeakSanitizer, which is a separate tool that ASan turns on by
@@ -2858,7 +2865,7 @@ jobs:
       contents: read
       packages: read
       actions: write
-    needs: [stanc-linux, browser-compiler]
+    needs: [browser-compiler]
     if: >-
       github.event_name != 'pull_request' &&
       startsWith(github.ref, 'refs/tags/') == false
@@ -2897,16 +2904,6 @@ jobs:
           key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
-      - name: Install the pinned compiler from the native build
-        uses: actions/download-artifact@v4
-        with:
-          name: stanc-linux-x86_64
-          path: deps/stanc3
-      - name: Check compiler provenance
-        run: |
-          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
-          chmod +x deps/stanc3/stanc
-          ./deps/stanc3/stanc --version
       # The test MIR fixtures are compiled by stanli_check, which in this
       # build without the embedded compiler runs stanli-compile.
       - name: Install the portable compiler from the browser-compiler job
@@ -2919,7 +2916,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       # For the trim step below. san-pr-tsan reads this cache and builds
       # the same target with the same flags.
@@ -2974,7 +2971,7 @@ jobs:
   # Keep each ccache size equal to its main job's.
   san-pr-asan:
     name: fast PR ASan+UBSan (san_pr)
-    needs: [changes, stanc-linux, browser-compiler]
+    needs: [changes, browser-compiler]
     if: >-
       github.event_name == 'pull_request' &&
       needs.changes.outputs.san_pr == 'true'
@@ -3005,16 +3002,6 @@ jobs:
           key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
-      - name: Install the pinned compiler from the native build
-        uses: actions/download-artifact@v4
-        with:
-          name: stanc-linux-x86_64
-          path: deps/stanc3
-      - name: Check compiler provenance
-        run: |
-          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
-          chmod +x deps/stanc3/stanc
-          ./deps/stanc3/stanc --version
       - name: Install the portable compiler from the browser-compiler job
         uses: actions/download-artifact@v4
         with:
@@ -3025,7 +3012,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Swap, so an ASan cache miss degrades instead of OOM-killing
         run: |
@@ -3109,7 +3096,7 @@ jobs:
 
   san-pr-tsan:
     name: fast PR TSan (tsan_threaded, JIT on)
-    needs: [changes, stanc-linux, browser-compiler]
+    needs: [changes, browser-compiler]
     if: >-
       github.event_name == 'pull_request' &&
       needs.changes.outputs.san_pr == 'true'
@@ -3140,16 +3127,6 @@ jobs:
           key: deps-${{ runner.os }}-sources3-${{ hashFiles('deps/pins.env', 'deps/fetch.sh') }}
       - name: Fetch pinned dependencies
         run: ./deps/fetch.sh
-      - name: Install the pinned compiler from the native build
-        uses: actions/download-artifact@v4
-        with:
-          name: stanc-linux-x86_64
-          path: deps/stanc3
-      - name: Check compiler provenance
-        run: |
-          test "$(cat deps/stanc3/stanc.src)" = "$STANC3_SRC_SHA"
-          chmod +x deps/stanc3/stanc
-          ./deps/stanc3/stanc --version
       - name: Install the portable compiler from the browser-compiler job
         uses: actions/download-artifact@v4
         with:
@@ -3160,7 +3137,7 @@ jobs:
           source tools/stanc_embed/provenance.sh
           stanc_embed_artifact_matches browser-compilers/stanli-compile \
             "$STANC3_SRC_SHA" stancjs
-          install -m 755 browser-compilers/stanli-compile \
+          install -D -m 755 browser-compilers/stanli-compile \
             deps/stanc3/stanli-compile
       - name: Restore the TSan compiler cache
         id: tsan-cache
@@ -3544,13 +3521,6 @@ jobs:
             gzip -c deps/stanc3/stanli-compiler.js | wc -c
           } 2>&1 | tee /tmp/portable-mir-browser-measurements.txt
 
-      # Exercise the R/JavaScript bridge without the post-submit side-module
-      # build, so changes to compiler arguments are checked before merging.
-      - name: R compiler helper in webR
-        run: |
-          npm install --no-save --no-package-lock webr@0.6.0
-          node tests/test_webr.mjs --compiler-only deps/stanc3/stanli-compiler.js
-
       - name: Stage browser compilers
         run: |
           mkdir -p browser-dist
@@ -3563,6 +3533,13 @@ jobs:
         with:
           name: browser-compilers
           path: browser-dist/
+
+      # Exercise the R/JavaScript bridge without the post-submit side-module
+      # build, so changes to compiler arguments are checked before merging.
+      - name: R compiler helper in webR
+        run: |
+          npm install --no-save --no-package-lock webr@0.6.0
+          node tests/test_webr.mjs --compiler-only deps/stanc3/stanli-compiler.js
 
       - uses: actions/upload-artifact@v4
         with:
@@ -3854,7 +3831,8 @@ jobs:
                   "build (manylinux_2_28_aarch64)",
                   "developer-switch tests",
                   "win_amd64",
-                  "ctest under AddressSanitizer and UBSan signed overflow (core)",
+                  "ctest under AddressSanitizer and UBSan signed overflow (core-cpp)",
+                  "ctest under AddressSanitizer and UBSan signed overflow (core-models)",
                   "ctest under AddressSanitizer and UBSan signed overflow (signatures)",
                   "threaded tests under ThreadSanitizer",
                   "runtime without stdio",

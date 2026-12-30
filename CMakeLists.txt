@@ -64,8 +64,15 @@ set(STANLI_SANITIZE "" CACHE STRING
     "Sanitizers to build the tests with, e.g. `address` (empty: none)")
 if(STANLI_SANITIZE)
   # -g even in Release: a sanitizer report without a symbolized stack is a
-  # bug number nobody can act on.
-  add_compile_options(-fsanitize=${STANLI_SANITIZE} -fno-omit-frame-pointer -g)
+  # bug number nobody can act on. Respect an explicit -g* flag (such as -g1)
+  # so we do not upgrade line tables to full debug info.
+  set(_stanli_san_g_flag)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _stanli_bt_upper)
+  set(_stanli_cxx_flags_eff "${CMAKE_CXX_FLAGS} ${CMAKE_CXX_FLAGS_${_stanli_bt_upper}}")
+  if(NOT _stanli_cxx_flags_eff MATCHES "(^| )-g($| |[0-3]|gdb|line-tables-only)")
+    list(APPEND _stanli_san_g_flag -g)
+  endif()
+  add_compile_options(-fsanitize=${STANLI_SANITIZE} -fno-omit-frame-pointer ${_stanli_san_g_flag})
   add_link_options(-fsanitize=${STANLI_SANITIZE})
   # UndefinedBehaviorSanitizer prints and CARRIES ON by default, so a
   # suite that trips it still exits 0 and CI still goes green. Trap it
@@ -684,9 +691,20 @@ stanli_resolve_stanc_embed()
 # The embed object is a whole OCaml runtime, so it can only be linked into
 # one artifact at a time -- hence a function rather than adding it to the
 # static library every target shares.
+if(STANLI_EMBED_OBJECT)
+  add_library(stanli_stanc_embed_object OBJECT runtime/src/stanc_embed_c.cpp)
+  set_target_properties(stanli_stanc_embed_object PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    SKIP_PRECOMPILE_HEADERS ON)
+  target_include_directories(stanli_stanc_embed_object PRIVATE ${STANLI_EMBED_INCLUDE} runtime/include)
+  target_compile_definitions(stanli_stanc_embed_object PRIVATE STANLI_EMBED_STANC)
+  if(WIN32)
+    target_compile_definitions(stanli_stanc_embed_object PRIVATE CAMLDLLIMPORT=)
+  endif()
+endif()
 function(stanli_embed_stanc TGT)
   if(STANLI_EMBED_OBJECT)
-    target_sources(${TGT} PRIVATE runtime/src/stanc_embed_c.cpp)
+    target_sources(${TGT} PRIVATE $<TARGET_OBJECTS:stanli_stanc_embed_object>)
     if(WIN32)
       # This artifact is an archive on Windows. Treating it as a source
       # nests it inside CMake's objects.a with Makefile generators, which
@@ -803,7 +821,7 @@ endif()
 # sanitizer builds already use the shared `stanli` target above.
 set(_stanli_shared_test_runtime_default OFF)
 if(NOT EMSCRIPTEN AND NOT WIN32 AND
-   CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang)$")
+   CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang|GNU)$")
   set(_stanli_shared_test_runtime_default ON)
 endif()
 option(STANLI_SHARED_TEST_RUNTIME
@@ -1072,6 +1090,11 @@ set(STANLI_FAST_TEST_TUS OFF)
 if(NOT WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "^(AppleClang|Clang)$")
   set(STANLI_FAST_TEST_TUS ON)
 endif()
+set(STANLI_FAST_TEST_TUS_O0 OFF)
+if((NOT WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR
+   (MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"))
+  set(STANLI_FAST_TEST_TUS_O0 ON)
+endif()
 
 if(STANLI_FAST_TEST_TUS)
 # One precompiled header for the test targets, built once and reused.
@@ -1098,17 +1121,25 @@ set(STANLI_TEST_PCH_OPTIONS "SHELL:-Xclang -fno-pch-timestamp")
 # on their own headers. They compile in any build, PCH or not, so leaving a
 # test off this list costs compile time only.
 set(STANLI_TESTS_WITHOUT_PCH
-  test_algebra test_blas_backend test_bridgestan test_brmsmono
-  test_callback_values test_constrain_constant_bounds test_cross_path
-  test_custom_vjp
-  test_e2e test_grad_annotation test_vectorize_annotation test_execution_report test_executor test_fixed_nvector
-  test_function_shape test_init_interp test_json_writer test_lower_views
+  test_ablate_pass test_algebra test_benchmark_timer test_blas_backend
+  test_blas_chains test_blas_determinism test_bounded_containers
+  test_bounded_metamorphic test_bridgestan test_brmsmono
+  test_callback_values test_capi test_capi_algorithms test_cf_matrix
+  test_complex test_constrain_constant_bounds test_cross_path
+  test_custom_vjp test_e2e test_execution_report test_executor
+  test_fixed_nvector test_function test_function_shape test_grad_annotation
+  test_init_interp test_jit_fused_kernels test_jit_unload test_json_writer
+  test_kernel_dynamic_length test_laplace_capi test_lower_views
   test_multichain test_nuts test_parfor_loops test_pass_dump test_pool
-  test_rapidjson_ns test_reduce_sum test_rejectprint
-  test_row_kernel test_sampling test_solve_reuse test_stanlir_background_jit
-  test_stanlir_fuse_glm test_stanlir_fuzzer
-  test_stanlir_reroll test_stanlir_verify test_stdlib_programs
-  test_structured_arrays test_tile_calls test_udf_activity test_wa_parallel
+  test_rapidjson_ns test_reduce_sum test_rejectprint test_row_kernel
+  test_sampling test_solve_reuse test_solver_runtime
+  test_sparse_indicator_mv test_stanlir_background_jit
+  test_stanlir_fuse_glm test_stanlir_fuzzer test_stanlir_passes_algebra
+  test_stanlir_passes_data test_stanlir_passes_dce
+  test_stanlir_passes_loops test_stanlir_passes_sroa test_stanlir_reroll
+  test_stanlir_verify test_stateful_loops test_stdlib_programs
+  test_structured_arrays test_tile_calls test_udf_activity
+  test_vectorize_annotation test_wa_parallel test_wa_parallel_abi
   test_walnuts)
 
 # REUSE_FROM requires identical compiler flags between the PCH owner and its
@@ -1141,17 +1172,92 @@ endif()
 # -O2 without the shared PCH, which costs a little compile time.
 # DEBUG_SWITCHES_ONLY: every case of the test sets a developer switch, so a
 # build without the switches compiles it but does not register it.
+set(STANLI_TESTS_WITH_MIR_FIXTURES
+  test_ablate_pass
+  test_algebra
+  test_algorithms
+  test_bounded_containers
+  test_bounded_metamorphic
+  test_bridgestan
+  test_brmsmono
+  test_callback_runner_lifetime
+  test_callback_values
+  test_capi
+  test_capi_algorithms
+  test_cf_matrix
+  test_complex
+  test_constrain_constant_bounds
+  test_cross_path
+  test_csr_times_vector
+  test_custom_vjp
+  test_data
+  test_densities
+  test_dlm_obs
+  test_e2e
+  test_eigen
+  test_execution_report
+  test_function
+  test_grad_annotation
+  test_hmm_marginal
+  test_init_interp
+  test_jit_unload
+  test_lower
+  test_lower_views
+  test_mir_decode
+  test_model_adapter
+  test_newtrans
+  test_novar_p3
+  test_ode_adjoint_direct
+  test_ode_prog
+  test_odevariadic
+  test_parfor_loops
+  test_pass_dump
+  test_pool
+  test_quadrature
+  test_reduce_sum
+  test_rejectprint
+  test_rng
+  test_sampler_parity
+  test_sampling
+  test_solve
+  test_solver_runtime
+  test_sparse_indicator_mv
+  test_stanc_process
+  test_stanlir_eval
+  test_stanlir_fuse_glm
+  test_stanlir_fuzzer
+  test_stanlir_lower
+  test_stanlir_passes_stanc
+  test_stanlir_small_matrix
+  test_stanlir_unique_row
+  test_stateful_loops
+  test_stdlib_custom_vjp
+  test_stdlib_gp
+  test_stdlib_matrix
+  test_structured_arrays
+  test_structured_checks
+  test_udf_activity
+  test_vectorize_annotation
+  test_wa_parallel
+  test_wa_parallel_abi
+  test_write_array)
 function(stanli_add_test NAME)
   cmake_parse_arguments(PARSE_ARGV 1 _test "OPTIMIZED;DEBUG_SWITCHES_ONLY;NO_REGISTER" ""
                         "ARGS;SOURCES")
   add_executable(${NAME} tests/${NAME}.cpp ${_test_SOURCES}
     $<TARGET_OBJECTS:stanli_tbb_stub>)
-  add_dependencies(${NAME} stanli_mir_fixtures)
+  if(NAME IN_LIST STANLI_TESTS_WITH_MIR_FIXTURES)
+    add_dependencies(${NAME} stanli_mir_fixtures)
+  endif()
   target_link_libraries(${NAME} PRIVATE ${STANLI_TEST_RUNTIME_TARGET})
-  if(STANLI_FAST_TEST_TUS AND _test_OPTIMIZED AND NOT STANLI_SANITIZE)
+  if(_test_OPTIMIZED AND STANLI_SANITIZE)
+    target_compile_options(${NAME} PRIVATE -O1)
+  elseif((STANLI_FAST_TEST_TUS OR STANLI_FAST_TEST_TUS_O0) AND _test_OPTIMIZED)
     target_compile_options(${NAME} PRIVATE -O2)
   elseif(STANLI_FAST_TEST_TUS)
     stanli_configure_test_tu(${NAME})
+  elseif(STANLI_FAST_TEST_TUS_O0)
+    target_compile_options(${NAME} PRIVATE -O0)
   endif()
   if(MINGW AND CMAKE_BUILD_TYPE MATCHES "^(Debug|RelWithDebInfo)$")
     # Large DWARF sections can make Windows reject the test executable.
@@ -1798,7 +1904,7 @@ set(STANLI_TESTS
   test_mnc test_stan240
   test_eight_schools test_glm test_normal_glm test_nuts test_walnuts
   test_model_adapter test_sampler_parity
-  test_stanlir_eval test_mir_decode test_transforms test_eltwise test_sort test_scalar_binary
+  test_stanlir_eval test_transforms test_eltwise test_sort test_scalar_binary
   test_kernel_dynamic_length
   test_novar_p2
   test_sum_accuracy
@@ -1841,6 +1947,8 @@ set(STANLI_TESTS
 foreach(STANLI_TEST IN LISTS STANLI_TESTS)
   stanli_add_test(${STANLI_TEST})
 endforeach()
+# Deeply nested MIR decode/destroy trees overflow MinGW's 2 MB stack at -O0.
+stanli_add_test(test_mir_decode OPTIMIZED)
 stanli_add_test(test_novar_p2_matrix OPTIMIZED)
 stanli_add_test(test_sampler_extreme_parity OPTIMIZED)
 if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -1864,7 +1972,7 @@ endforeach()
 # each of which lowers its fixture): shard across 8 parallel CTest entries so
 # that slower CI runners and ASan stay well below CTest's per-test timeout.
 # With 4 shards, an ASan shard would take about 330 s on Linux CI.
-stanli_add_test(test_stdlib_matrix NO_REGISTER)
+stanli_add_test(test_stdlib_matrix OPTIMIZED NO_REGISTER)
 set(STANLI_STDLIB_MATRIX_SHARDS 8)
 math(EXPR _stdlib_matrix_last "${STANLI_STDLIB_MATRIX_SHARDS} - 1")
 foreach(_shard RANGE ${_stdlib_matrix_last})
@@ -1895,7 +2003,7 @@ add_test(NAME test_stanlir_stage COMMAND test_stanlir_stage
          WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 stanli_add_test(test_cross_path DEBUG_SWITCHES_ONLY)
 stanli_add_test(test_rapidjson_ns SOURCES tests/test_rapidjson_ns_stock.cpp)
-stanli_add_test(test_stdlib_density NO_REGISTER SOURCES
+stanli_add_test(test_stdlib_density OPTIMIZED NO_REGISTER SOURCES
   tests/test_stdlib_density_part1.cpp tests/test_stdlib_density_part2.cpp
   tests/test_stdlib_density_part3.cpp tests/test_stdlib_density_part4.cpp
   tests/test_stdlib_density_part5.cpp)
@@ -2294,32 +2402,35 @@ if(Python3_Interpreter_FOUND)
                    $<TARGET_FILE:stanli_check> $<TARGET_FILE:execution_manifest>
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # Only the preparation timings need to run alone; compiling the models
-  # is most of the work and can share the machine.
-  add_test(NAME test_prep_scaling_models
-           COMMAND ${Python3_EXECUTABLE} tests/test_prep_scaling.py compile
-                   $<TARGET_FILE:stanli_check>
-                   ${CMAKE_CURRENT_BINARY_DIR}/prep_scaling
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_prep_scaling_models PROPERTIES
-    FIXTURES_SETUP prep_scaling_models PROCESSORS 4)
-  add_test(NAME test_prep_scaling
-           COMMAND ${Python3_EXECUTABLE} tests/test_prep_scaling.py time
-                   $<TARGET_FILE:bench_grad>
-                   ${CMAKE_CURRENT_BINARY_DIR}/prep_scaling
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_prep_scaling PROPERTIES
-    RUN_SERIAL TRUE FIXTURES_REQUIRED prep_scaling_models)
-  add_test(NAME test_prep_data_calls
-           COMMAND ${Python3_EXECUTABLE} tests/test_prep_data_calls.py
-                   $<TARGET_FILE:stanli_check> $<TARGET_FILE:bench_grad>
-                   ${CMAKE_CURRENT_BINARY_DIR}/prep_data_calls
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_prep_data_calls PROPERTIES RUN_SERIAL TRUE)
-  add_test(NAME test_prep_loop_body
-           COMMAND ${Python3_EXECUTABLE} tests/test_prep_loop_body.py
-                   $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  set_tests_properties(test_prep_loop_body PROPERTIES RUN_SERIAL TRUE)
+  # is most of the work and can share the machine. Skip timing gates under
+  # sanitizers where instrumentation skews wall-clock ratios.
+  if(NOT STANLI_SANITIZE)
+    add_test(NAME test_prep_scaling_models
+             COMMAND ${Python3_EXECUTABLE} tests/test_prep_scaling.py compile
+                     $<TARGET_FILE:stanli_check>
+                     ${CMAKE_CURRENT_BINARY_DIR}/prep_scaling
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_prep_scaling_models PROPERTIES
+      FIXTURES_SETUP prep_scaling_models PROCESSORS 4)
+    add_test(NAME test_prep_scaling
+             COMMAND ${Python3_EXECUTABLE} tests/test_prep_scaling.py time
+                     $<TARGET_FILE:bench_grad>
+                     ${CMAKE_CURRENT_BINARY_DIR}/prep_scaling
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_prep_scaling PROPERTIES
+      RUN_SERIAL TRUE FIXTURES_REQUIRED prep_scaling_models)
+    add_test(NAME test_prep_data_calls
+             COMMAND ${Python3_EXECUTABLE} tests/test_prep_data_calls.py
+                     $<TARGET_FILE:stanli_check> $<TARGET_FILE:bench_grad>
+                     ${CMAKE_CURRENT_BINARY_DIR}/prep_data_calls
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_prep_data_calls PROPERTIES RUN_SERIAL TRUE)
+    add_test(NAME test_prep_loop_body
+             COMMAND ${Python3_EXECUTABLE} tests/test_prep_loop_body.py
+                     $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_prep_loop_body PROPERTIES RUN_SERIAL TRUE)
+  endif()
   add_test(NAME test_missing_data
            COMMAND ${Python3_EXECUTABLE} tests/test_missing_data.py
                    $<TARGET_FILE:bench_grad> $<TARGET_FILE:stanli_check>
@@ -2860,9 +2971,13 @@ endforeach()
 if(TARGET test_wa_parallel)
   list(APPEND _stanli_debug_switch_targets test_wa_parallel)
 endif()
-if(TARGET test_pass_dump)
-  list(APPEND _stanli_debug_switch_targets test_pass_dump)
-endif()
+foreach(_stanli_dbg_helper
+        test_pass_dump test_jit_tier1 stanli_check stanli_run
+        execution_manifest capi_rng_reference)
+  if(TARGET ${_stanli_dbg_helper})
+    list(APPEND _stanli_debug_switch_targets ${_stanli_dbg_helper})
+  endif()
+endforeach()
 add_custom_target(stanli_debug_switch_tests DEPENDS ${_stanli_debug_switch_targets})
 
 set(_stanli_san_pr_targets)
@@ -2914,7 +3029,22 @@ set(STANLI_LONG_TESTS
   test_wa_parallel_3 35
   test_mir_decode 30
   test_laplace 30
-  test_density_signature_model_generation 30)
+  test_density_signature_model_generation 30
+  test_stdlib_matrix_0 60
+  test_stdlib_matrix_1 60
+  test_stdlib_matrix_2 60
+  test_stdlib_matrix_3 60
+  test_stdlib_matrix_4 60
+  test_stdlib_matrix_5 60
+  test_stdlib_matrix_6 60
+  test_stdlib_matrix_7 60
+  test_stanli_cli 60
+  test_corpus_sampling 60
+  test_cmdstan_replay 60
+  test_cmdstan_replay_fixture_passes 30
+  test_function_models 45
+  test_stanlir 35
+  test_novar_p3 35)
 list(LENGTH STANLI_LONG_TESTS _stanli_long_count)
 math(EXPR _stanli_long_last "${_stanli_long_count} - 1")
 foreach(_index RANGE 0 ${_stanli_long_last} 2)

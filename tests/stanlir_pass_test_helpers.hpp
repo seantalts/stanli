@@ -26,7 +26,6 @@
 #include <stanli/stanlir_passes.hpp>
 #include <stanli/stanlir_verify.hpp>
 #include "../runtime/src/stanlir_passes_internal.hpp"
-#include <stan/math.hpp>
 #ifdef STANLI_EMBED_STANC
 #include <stanli/compile.hpp>
 #include <stanli/data.hpp>

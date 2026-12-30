@@ -629,15 +629,17 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         producer = self.jobs["stanc-linux"]
         self.assertEqual(producer["container"]["image"],
                          self.jobs["oracle"]["container"]["image"])
-        for name in ("asan", "tsan"):
+        for name, expected_needs in (
+                ("asan", ["browser-compiler", "stanc-linux"]),
+                ("tsan", ["browser-compiler"])):
             job = self.jobs[name]
             with self.subTest(job=name):
-                self.assertEqual(sorted(job["needs"]),
-                                 ["browser-compiler", "stanc-linux"])
+                self.assertEqual(sorted(job["needs"]), expected_needs)
                 for event in ("pull_request", "push", "workflow_dispatch"):
                     for ref in ("refs/heads/main", "refs/tags/v1.0.0"):
                         if enabled(job, event, ref=ref):
-                            self.assertTrue(enabled(producer, event, ref=ref))
+                            if "stanc-linux" in expected_needs:
+                                self.assertTrue(enabled(producer, event, ref=ref))
                             self.assertTrue(enabled(self.jobs["browser-compiler"],
                                                     event, ref=ref))
         # The nightly fuzz job downloads the same artifact from a main push.
@@ -661,14 +663,12 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
         for name, job in (("san-pr-asan", asan_job), ("san-pr-tsan", tsan_job)):
             with self.subTest(job=name):
                 self.assertEqual(sorted(job["needs"]),
-                                 ["browser-compiler", "changes", "stanc-linux"])
+                                 ["browser-compiler", "changes"])
                 for event in ("pull_request", "push", "workflow_dispatch"):
                     for selected in ("true", "false"):
                         active = event == "pull_request" and selected == "true"
                         self.assertEqual(enabled(job, event, san_pr=selected), active)
                         if active:
-                            self.assertTrue(enabled(self.jobs["stanc-linux"], event,
-                                                    san_pr=selected))
                             self.assertTrue(enabled(self.jobs["browser-compiler"],
                                                     event, san_pr=selected))
                 for tag in ("refs/tags/v1.0.0", "refs/tags/npm-v1.0.0"):
@@ -797,10 +797,7 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
     TRIM = "Trim the compiler cache to the files this build used"
     # Jobs whose main build compiles every target that any reader of its
     # cache family builds, with the same flags, and their readers, by
-    # (workflow, job). seed-asan is the exception: it builds a subset, but
-    # in recent main runs it saved the shared key before the wheels asan
-    # job, which then saved nothing, so most hits of the readers come from
-    # the seed's files.
+    # (workflow, job).
     TRIM_JOBS = {
         ("wheels.yml", "build"): {("wheels.yml", "mac-replay"),
                                   ("wheels.yml", "build-macos-x64")},
@@ -808,14 +805,11 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                                             ("wheels.yml", "mac-replay")},
         ("wheels.yml", "windows"): set(),
         ("wheels.yml", "tsan"): {("wheels.yml", "san-pr-tsan")},
-        ("wheels.yml", "asan"): {("wheels.yml", "san-pr-asan"),
-                                 ("clang-ccache-seed.yml", "seed-asan")},
-        ("clang-ccache-seed.yml", "seed-asan"): {("wheels.yml", "asan"),
-                                                 ("wheels.yml", "san-pr-asan")},
+        ("wheels.yml", "asan"): {("wheels.yml", "san-pr-asan")},
     }
     FAMILY = {"build": "release-v4", "build-macos-x64": "release-v4",
               "windows": "release-v2", "tsan": "tsan-clang-o1-g1-v1",
-              "asan": "asan-clang-o1-g1-v4", "seed-asan": "asan-clang-o1-g1-v4"}
+              "asan": "asan-clang-o1-g1-v4"}
 
     def test_main_trims_only_caches_whose_saver_builds_everything(self):
         for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
@@ -851,16 +845,19 @@ sys.stdout.buffer.write(out.replace("\\n", "\\r\\n").encode() + b"\\r\\n")
                         ("workflow_dispatch", "refs/heads/feature", False)):
                     context = CacheBudgetTest.Run({"github.event_name": event,
                                                    "github.ref": ref,
-                                                   "matrix.shard": "core"})
+                                                   "matrix.shard": "core-cpp"})
                     runs = expression(job.get("if", "true"), context)
                     self.assertEqual(bool(runs and expression(trim["if"], context)), trims)
                     self.assertEqual(bool(runs and expression(save["if"], context)), trims)
                 if name == "asan":
-                    sig_ctx = CacheBudgetTest.Run({"github.event_name": "push",
-                                                   "github.ref": "refs/heads/main",
-                                                   "matrix.shard": "signatures"})
-                    self.assertFalse(expression(trim["if"], sig_ctx))
-                    self.assertFalse(expression(save["if"], sig_ctx))
+                    for other_shard in ("core-models", "signatures"):
+                        other_ctx = CacheBudgetTest.Run({
+                            "github.event_name": "push",
+                            "github.ref": "refs/heads/main",
+                            "matrix.shard": other_shard,
+                        })
+                        self.assertFalse(expression(trim["if"], other_ctx))
+                        self.assertFalse(expression(save["if"], other_ctx))
                 # Every restore of this family is the saver's or a listed reader's.
                 marker = f"ccache-{self.FAMILY[name]}" if name not in (
                     "build", "build-macos-x64", "windows") else self.FAMILY[name]
@@ -1698,7 +1695,8 @@ class ReleasePromotionTest(unittest.TestCase):
         "build (manylinux_2_28_aarch64)",
         "developer-switch tests",
         "win_amd64",
-        "ctest under AddressSanitizer and UBSan signed overflow (core)",
+        "ctest under AddressSanitizer and UBSan signed overflow (core-cpp)",
+        "ctest under AddressSanitizer and UBSan signed overflow (core-models)",
         "ctest under AddressSanitizer and UBSan signed overflow (signatures)",
         "threaded tests under ThreadSanitizer",
         "runtime without stdio",
@@ -1952,7 +1950,7 @@ class ReleasePromotionTest(unittest.TestCase):
         self.assertIn("win_amd64=failure", msg)
 
         asan_bad = [dict(j, conclusion="failure")
-                    if j["name"] == "ctest under AddressSanitizer and UBSan signed overflow (core)"
+                    if j["name"] == "ctest under AddressSanitizer and UBSan signed overflow (core-cpp)"
                     else j for j in self.ok_jobs(self.v_jobs)]
         code, out, msg = self.run_locator(
             "refs/tags/v0.34.0",
@@ -2456,14 +2454,10 @@ class SilentFailureGuardTest(unittest.TestCase):
             s for s in jobs["san-pr-asan"]["steps"]
             if s.get("name") == "Build san_pr targets under ASan+UBSan"
         )["run"]
-        seed_build = next(
-            s for s in workflow("clang-ccache-seed.yml")["jobs"]["seed-asan"]["steps"]
-            if s.get("name") == "Compile the san_pr object graph under ASan+UBSan"
-        )["run"]
+        self.assertNotIn("seed-asan", workflow("clang-ccache-seed.yml")["jobs"])
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", asan_build)
         self.assertIn("--target stanli_check stanli_signature_models", asan_build)
         self.assertIn("-DSTANLI_ENABLE_JIT=ON", san_pr_build)
-        self.assertIn("-DSTANLI_ENABLE_JIT=ON", seed_build)
 
     def test_static_checks_verify_and_summarize_review_surface(self):
         steps = workflow("wheels.yml")["jobs"]["static_checks"]["steps"]
